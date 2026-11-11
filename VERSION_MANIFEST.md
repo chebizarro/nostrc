@@ -280,7 +280,7 @@ other components and all version/release/tag values are unchanged.
 | nip51 | `nips/nip51/` | 0.1.1 | Unreleased | — | `nips/nip51/CMakeLists.txt` (`declare_component_version`; initial installed packaging contract) |
 | nip78 | `nips/nip78/` | 0.1.2 | Unreleased | — | `nips/nip78/CMakeLists.txt` (`project` VERSION mirrored into `declare_component_version`; shared NIP packaging helper) |
 | nip98 | `nips/nip98/` | 0.1.1 | Unreleased | — | `nips/nip98/CMakeLists.txt` (`declare_component_version`; initial installed packaging contract) |
-| nip59 (NIP-59 gift-wrap core) | `nips/nip59/` | 0.2.1 | Unreleased | — | `nips/nip59/CMakeLists.txt` (`project(nip59 VERSION ...)`, mirrored into `declare_component_version`; installed static archive and .pc, existing OBJECT target retained) |
+| nip59 (NIP-59 gift-wrap core) | `nips/nip59/` | 0.3.0 | Unreleased | — | `nips/nip59/CMakeLists.txt` (`project(nip59 VERSION ...)`, mirrored into `declare_component_version`; installed static archive and .pc, existing OBJECT target retained) |
 | bud02 (Blossom authorization codec) | `nips/bud02/` | 0.1.1 | Unreleased | — | `nips/bud02/CMakeLists.txt` (`declare_component_version`) |
 | nip34 (NIP-34 git events) | `nips/nip34/` | 0.2.0 | Unreleased | — | `nips/nip34/CMakeLists.txt` (`declare_component_version`; SONAME `libnip34.so.0`) |
 | nip-communikeys | `nips/nip-communikeys/` | 3.0.0 | Unreleased | — | `nips/nip-communikeys/CMakeLists.txt` (`NIP_COMMUNIKEYS_VERSION`) |
@@ -330,6 +330,18 @@ other components and all version/release/tag values are unchanged.
 - **libgo, libjson and libnostr: no bump.** Their artifacts and public
   contracts are unchanged; the top-level build only adds optional consumers.
   No release tags are created and existing release columns remain unchanged.
+
+### NIP-AC protocol primitives (nostrc-mqrgk.2)
+
+- **libnostr 2.4.0 → 2.5.0: MINOR.** Add public constants for ephemeral
+  gift wrap 21059 and call signalling kinds 25050–25055; no ABI break.
+- **nip59 0.2.1 → 0.3.0: MINOR.** Add kind-selecting wrap, unwrap and
+  validation APIs, including binary-key variants. Kind 21059 encrypts the
+  signed inner event directly with a current outer timestamp; all existing
+  kind-1059 signatures, timestamp randomization and validation remain unchanged.
+- **nip17: no numeric bump.** Unversioned, with no shipped-artifact changes.
+  Other components are unchanged. No release/tag is published; release columns
+  remain unchanged.
 
 ### libnostr callback API and client TLS hardening (nostrc-a7p6i, nostrc-86xt, nostrc-mk7v1.3)
 
