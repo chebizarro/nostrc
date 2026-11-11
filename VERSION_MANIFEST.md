@@ -1843,6 +1843,7 @@ Decisions for components affected by another component's change (AGENTS.md,
 | YAML configuration host (nostrc-9keoz.2) | fipsd | 0.1.0 | No bump: the new schema, CLI loading and conservative SIGHUP logging reload fold into initial **0.1.0 Unreleased**; no published release or tag change. libfips-core/libgo APIs and versions are unchanged. |
 
 | First upstream pin-bump rehearsal (nostrc-f66sr.6): scratch exporter/capture orchestration, runbook and upstream findings | libfips-core | 0.1.0 | No bump: test/tooling/documentation only; identical fixtures, unchanged pin and no shipped artifact, API, ABI or wire change. fipsd is untouched. |
+| nostrc-mazyq: calls keep the explicitly named `openh264dec` H.264 receive decoder (never rank-selected `avdec_h264`); missing OpenH264/H.264 RTP plugins now disable only H.264, so Opus/VP8 calls still work and an H.264-only peer gets `H.264 unavailable`. Tests assert the decoder and decode 300 H.264 frames per peer under LSan. | groundhog | 0.13.0 | No bump: PATCH-class correction folded into unreleased 0.13.0; no public API, storage or wire-format change. The gst-libav investigation is docs-only. |
 
 ## Maintenance
 
