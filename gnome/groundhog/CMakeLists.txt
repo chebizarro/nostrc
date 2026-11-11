@@ -3498,6 +3498,8 @@ else()
   endif()
 endif()
 # --- end W27 voice messages ---
+# Optional call-stack capability gate; no signalling or call UI yet.
+include(cmake/GroundhogCalls.cmake)
 # --- W18 messaging polish (nostrc-qp24.75, .83, .84, .86, yp69, 9cho, lff5) ---
 #  - The conversation timeline's rows (nostrc-qp24.83): a message or a local
 #    event such as the disappearing timer's change (GhTimelineRow,
