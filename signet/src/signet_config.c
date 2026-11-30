@@ -294,7 +294,26 @@ void signet_config_clear(SignetConfig *cfg) {
 
 /* ----------------------------- file loader -------------------------------- */
 
-static void signet_config_load_keyfile(GKeyFile *kf, SignetConfig *cfg) {
+/* SG-06 (security review 2026-11-29): operational bounds for replay settings;
+ * negative INI integers previously wrapped into huge unsigned limits. */
+#define SIGNET_REPLAY_MAX_ENTRIES_LIMIT (4 * 1024 * 1024)
+#define SIGNET_REPLAY_MAX_TTL_SECONDS   (31 * 24 * 60 * 60)
+#define SIGNET_REPLAY_MAX_SKEW_SECONDS  (24 * 60 * 60)
+
+static int signet_config_get_bounded_int(GKeyFile *kf, const char *group,
+                                         const char *key, int min, int max,
+                                         int *out) {
+  GError *err = NULL;
+  gint n = g_key_file_get_integer(kf, group, key, &err);
+  if (err || n < min || n > max) {
+    g_clear_error(&err);
+    return -1;
+  }
+  *out = n;
+  return 0;
+}
+
+static int signet_config_load_keyfile(GKeyFile *kf, SignetConfig *cfg) {
   gchar *val = NULL;
 
   val = g_key_file_get_string(kf, "backend_admission", "authority_id", NULL);
@@ -375,13 +394,27 @@ static void signet_config_load_keyfile(GKeyFile *kf, SignetConfig *cfg) {
     cfg->rate_limit_rpm = (uint32_t)g_key_file_get_integer(kf, "policy_defaults", "rate_limit_rpm", NULL);
   }
 
-  /* [replay] */
-  if (g_key_file_has_key(kf, "replay", "max_entries", NULL))
-    cfg->replay_max_entries = (size_t)g_key_file_get_integer(kf, "replay", "max_entries", NULL);
-  if (g_key_file_has_key(kf, "replay", "ttl_seconds", NULL))
-    cfg->replay_ttl_seconds = (uint32_t)g_key_file_get_integer(kf, "replay", "ttl_seconds", NULL);
-  if (g_key_file_has_key(kf, "replay", "skew_seconds", NULL))
-    cfg->replay_skew_seconds = (uint32_t)g_key_file_get_integer(kf, "replay", "skew_seconds", NULL);
+  /* [replay] — validated: negative values must not wrap into huge unsigned
+   * limits, and absurd values are rejected (SG-06). */
+  int rv;
+  if (g_key_file_has_key(kf, "replay", "max_entries", NULL)) {
+    if (signet_config_get_bounded_int(kf, "replay", "max_entries",
+                                      1, SIGNET_REPLAY_MAX_ENTRIES_LIMIT, &rv) != 0)
+      return -1;
+    cfg->replay_max_entries = (size_t)rv;
+  }
+  if (g_key_file_has_key(kf, "replay", "ttl_seconds", NULL)) {
+    if (signet_config_get_bounded_int(kf, "replay", "ttl_seconds",
+                                      1, SIGNET_REPLAY_MAX_TTL_SECONDS, &rv) != 0)
+      return -1;
+    cfg->replay_ttl_seconds = (uint32_t)rv;
+  }
+  if (g_key_file_has_key(kf, "replay", "skew_seconds", NULL)) {
+    if (signet_config_get_bounded_int(kf, "replay", "skew_seconds",
+                                      0, SIGNET_REPLAY_MAX_SKEW_SECONDS, &rv) != 0)
+      return -1;
+    cfg->replay_skew_seconds = (uint32_t)rv;
+  }
 
   /* [audit] */
   val = g_key_file_get_string(kf, "audit", "path", NULL);
@@ -477,6 +510,7 @@ static void signet_config_load_keyfile(GKeyFile *kf, SignetConfig *cfg) {
   if (val) { signet_strlcpy(cfg->passkeys_sync_key, val, sizeof(cfg->passkeys_sync_key)); g_free(val); }
   val = g_key_file_get_string(kf, "passkeys", "sync_key_file", NULL);
   if (val) { signet_strlcpy(cfg->passkeys_sync_key_file, val, sizeof(cfg->passkeys_sync_key_file)); g_free(val); }
+  return 0;
 }
 
 /* -------------------------- env var overrides ----------------------------- */
@@ -662,7 +696,12 @@ int signet_config_load(const char *path, SignetConfig *out_cfg) {
           return -1;
         }
       }
-      signet_config_load_keyfile(kf, out_cfg);
+      if (signet_config_load_keyfile(kf, out_cfg) != 0) {
+        g_printerr("signet: cannot load config '%s' (out-of-range replay setting)\n", path);
+        g_key_file_free(kf);
+        signet_config_clear(out_cfg);
+        return -1;
+      }
     } else {
       /* Never print GKeyFile's parse error: it can contain secret values. */
       g_printerr("signet: cannot load config '%s' (%s)\n", path,

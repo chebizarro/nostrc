@@ -89,6 +89,9 @@ static void signet_replay_prune_expired_locked(SignetReplayCache *c, int64_t now
 SignetReplayCache *signet_replay_cache_new(const SignetReplayCacheConfig *cfg) {
   if (!cfg) return NULL;
   if (cfg->max_entries == 0) return NULL;
+  /* SG-06 (security review 2026-11-29): the 2u * skew_seconds TTL floor below
+   * must not wrap; validate independently of any config loader. */
+  if (cfg->skew_seconds > UINT32_MAX / 2u) return NULL;
 
   SignetReplayCache *c = g_new0(SignetReplayCache, 1);
   if (!c) return NULL;

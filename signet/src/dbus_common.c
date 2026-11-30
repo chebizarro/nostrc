@@ -91,11 +91,28 @@ static void handle_get_public_key(const SignetDbusDispatchContext *ctx,
       g_variant_new("(s)", pubkey_hex));
 }
 
+typedef struct {
+  NostrEvent *event;
+  const char *authenticated_pubkey; /* SG-01: proven session identity, or NULL */
+} DbusSignWork;
+
 static int sign_dbus_event(const uint8_t secret_key[32], void *user_data) {
-  NostrEvent *ev = user_data;
+  const DbusSignWork *work = user_data;
   char sk_hex[65];
   bytes_to_hex(secret_key, 32, sk_hex);
-  int rc = nostr_event_sign(ev, sk_hex);
+  int rc = -1;
+  if (!work->authenticated_pubkey) {
+    rc = nostr_event_sign(work->event, sk_hex);
+  } else {
+    /* SG-01 (security review 2026-11-29): the custody callback must verify the
+     * key it was handed still matches the identity this session proved at
+     * authentication time — checked inside custody, not before acquiring it,
+     * so a management rotation cannot re-key an old session. */
+    char *current = nostr_key_get_public(sk_hex);
+    if (current && g_ascii_strcasecmp(current, work->authenticated_pubkey) == 0)
+      rc = nostr_event_sign(work->event, sk_hex);
+    free(current);
+  }
   sodium_memzero(sk_hex, sizeof(sk_hex));
   return rc;
 }
@@ -115,13 +132,23 @@ static void handle_sign_event(const SignetDbusDispatchContext *ctx,
     return;
   }
 
+  DbusSignWork work = {
+    .event = ev,
+    .authenticated_pubkey = ctx->authenticated_pubkey,
+  };
   int sign_rc = signet_key_store_with_signing_key(ctx->keys, agent_id,
-                                                  NULL, sign_dbus_event, ev);
+                                                  NULL, sign_dbus_event, &work);
 
   if (sign_rc != 0) {
     nostr_event_free(ev);
-    g_dbus_method_invocation_return_dbus_error(
-        invocation, "net.signet.Error.Internal", "Signing failed");
+    if (ctx->authenticated_pubkey) {
+      g_dbus_method_invocation_return_dbus_error(
+          invocation, "net.signet.Error.Unauthenticated",
+          "Identity key rotated; re-authenticate");
+    } else {
+      g_dbus_method_invocation_return_dbus_error(
+          invocation, "net.signet.Error.Internal", "Signing failed");
+    }
     return;
   }
 

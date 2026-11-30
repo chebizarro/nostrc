@@ -58,10 +58,20 @@ static void challenge_route_limits(unsigned short port, const char *agent) {
                  response, sizeof(response)) == 400);
   char *escaped = g_uri_escape_string(agent, NULL, FALSE);
   char *path = g_strdup_printf("/challenge?agent_id=%s", escaped);
-  for (int i = 0; i < 4; i++)
-    CHECK(http_get(port, path, "X-Forwarded-Proto: https\r\n", response, sizeof(response)) == 200);
-  for (int i = 0; i < 12; i++)
-    CHECK(http_get(port, path, "X-Forwarded-Proto: https\r\n", response, sizeof(response)) == 200);
+  /* SG-04 (security review 2026-11-29): issuance succeeds up to the per-agent
+   * capacity (the fixture already holds one challenge for this agent), then
+   * rejects 429 instead of evicting live proofs. */
+  int ok = 0, limited = 0;
+  for (int i = 0; i < 20; i++) {
+    int st = http_get(port, path, "X-Forwarded-Proto: https\r\n", response, sizeof(response));
+    if (st == 200) ok++;
+    else if (st == 429) limited++;
+    else CHECK(0);
+  }
+  /* Issuance succeeds at most to the per-agent capacity (less any live
+   * challenges this agent already holds), then rejects 429. */
+  CHECK(ok >= 1 && ok <= SIGNET_CHALLENGE_MAX_PER_AGENT);
+  CHECK(limited > 0 && ok + limited == 20);
   g_free(path); g_free(escaped);
 }
 

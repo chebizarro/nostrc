@@ -94,6 +94,16 @@ struct SignetDenyList;
 void signet_nip46_server_set_deny_list(SignetNip46Server *s,
                                        struct SignetDenyList *deny);
 
+/**
+ * signet_nip46_server_set_unpaired_replay_cache:
+ * @s: the server
+ * @cache: (not nullable): replay cache charged by senders with no active
+ *   binding, so junk envelopes cannot exhaust the bound-client cache
+ *   (SG-02, security review 2026-11-29). The cache is owned by the caller.
+ */
+void signet_nip46_server_set_unpaired_replay_cache(SignetNip46Server *s,
+                                                   struct SignetReplayCache *cache);
+
 /* Free server. Safe on NULL. */
 /**
  * signet_nip46_server_free:

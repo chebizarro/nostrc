@@ -100,22 +100,19 @@ char *signet_challenge_issue(SignetChallengeStore *cs,
   g_mutex_lock(&cs->mu);
   signet_challenge_cleanup_locked(cs, now);
   unsigned int per_agent = 0;
-  SignetChallenge *oldest_for_agent = NULL;
   for (GList *it = cs->issuance_order.head; it; it = it->next) {
     SignetChallenge *ch = it->data;
-    if (strcmp(ch->agent_id, agent_id) == 0) {
-      if (!oldest_for_agent) oldest_for_agent = ch;
+    if (strcmp(ch->agent_id, agent_id) == 0)
       per_agent++;
-    }
   }
-  SignetChallenge *evict = NULL;
-  if (per_agent >= SIGNET_CHALLENGE_MAX_PER_AGENT)
-    evict = oldest_for_agent;
-  else if (g_hash_table_size(cs->challenges) >= SIGNET_CHALLENGE_MAX_TOTAL)
-    evict = g_queue_peek_head(&cs->issuance_order);
-  if (evict) {
-    g_queue_remove(&cs->issuance_order, evict);
-    g_hash_table_remove(cs->challenges, evict->challenge_hex);
+  /* SG-04 (security review 2026-11-29): reject at capacity instead of evicting
+   * a live challenge. The old policy let any caller invalidate a victim's
+   * outstanding proof by requesting challenges up to the per-agent or global
+   * limit; stale entries are already pruned by the cleanup above. */
+  if (per_agent >= SIGNET_CHALLENGE_MAX_PER_AGENT ||
+      g_hash_table_size(cs->challenges) >= SIGNET_CHALLENGE_MAX_TOTAL) {
+    g_mutex_unlock(&cs->mu);
+    return NULL;
   }
 
   /* Generate 32 random bytes → 64-char hex. */

@@ -115,7 +115,15 @@ typedef struct {
   char *agent_id;      /* set after successful auth */
   char *pubkey_hex;    /* set after successful auth */
   bool authenticated;
+  gint64 pending_since_us; /* SG-03: admission time for pre-auth expiry */
 } TcpConnState;
+
+/* SG-03 (security review 2026-11-29): admission bounds for the TCP transport.
+ * GDBus allows anonymous authentication, so without a Signet-level cap and a
+ * pre-authentication deadline, idle peers can exhaust descriptors/memory. */
+#define SIGNET_TCP_MAX_CONNECTIONS 64
+#define SIGNET_TCP_PENDING_TIMEOUT_US (30 * G_TIME_SPAN_SECOND)
+#define SIGNET_TCP_SWEEP_INTERVAL_SEC 5
 
 static void tcp_conn_state_free(gpointer p) {
   TcpConnState *s = (TcpConnState *)p;
@@ -143,6 +151,7 @@ struct SignetDbusTcpServer {
   GDBusNodeInfo *node_info;
   GHashTable *conn_states;  /* GDBusConnection* → TcpConnState* */
   GMutex mu;
+  guint sweep_source_id;    /* SG-03: pending-peer expiry sweep (0 = none) */
 };
 
 /* ----------------------------- Auth interface ----------------------------- */
@@ -243,17 +252,22 @@ static void signet_tcp_handle_method(GDBusConnection *connection,
   /* Transport-local auth: copy the authenticated agent id while holding the
    * connection-state mutex, then delegate shared Signer/Credentials dispatch. */
   char *agent_id = NULL;
+  char *authenticated_pubkey = NULL;
   g_mutex_lock(&ds->mu);
   TcpConnState *state = (TcpConnState *)g_hash_table_lookup(
       ds->conn_states, connection);
-  if (state && state->authenticated && state->agent_id)
+  if (state && state->authenticated && state->agent_id) {
     agent_id = g_strdup(state->agent_id);
+    if (state->pubkey_hex)
+      authenticated_pubkey = g_strdup(state->pubkey_hex);
+  }
   g_mutex_unlock(&ds->mu);
 
   if (!agent_id) {
     g_dbus_method_invocation_return_dbus_error(
         invocation, "net.signet.Error.Unauthenticated",
         "Must authenticate via net.signet.Auth.Authenticate first");
+    g_free(authenticated_pubkey);
     return;
   }
 
@@ -278,9 +292,11 @@ static void signet_tcp_handle_method(GDBusConnection *connection,
     .deny = ds->deny,
     .transport = "dbus_tcp",
     .session_jobs = &ds->session_jobs,
+    .authenticated_pubkey = authenticated_pubkey,
   };
   signet_dbus_dispatch_authenticated(&ctx, agent_id, interface_name,
                                       method_name, parameters, invocation);
+  g_free(authenticated_pubkey);
   g_free(agent_id);
 }
 
@@ -311,6 +327,37 @@ static void signet_tcp_on_closed(GDBusConnection *connection, gboolean remote,
   g_mutex_unlock(&ds->mu);
 }
 
+/* SG-03: close peers that never complete Signet authentication. Runs on the
+ * global default context; ds owns the source and removes it in server_stop. */
+static gboolean
+signet_tcp_pending_sweep(gpointer data) {
+  SignetDbusTcpServer *ds = (SignetDbusTcpServer *)data;
+  gint64 now = g_get_monotonic_time();
+  GPtrArray *expired = NULL;
+
+  g_mutex_lock(&ds->mu);
+  GHashTableIter iter;
+  gpointer key, value;
+  g_hash_table_iter_init(&iter, ds->conn_states);
+  while (g_hash_table_iter_next(&iter, &key, &value)) {
+    TcpConnState *state = (TcpConnState *)value;
+    if (!state->authenticated &&
+        state->pending_since_us > 0 &&
+        now - state->pending_since_us >= SIGNET_TCP_PENDING_TIMEOUT_US) {
+      if (!expired) expired = g_ptr_array_new_with_free_func(g_object_unref);
+      g_ptr_array_add(expired, g_object_ref(key));
+    }
+  }
+  g_mutex_unlock(&ds->mu);
+
+  if (expired) {
+    for (guint i = 0; i < expired->len; i++)
+      g_dbus_connection_close(expired->pdata[i], NULL, NULL, NULL);
+    g_ptr_array_free(expired, TRUE);
+  }
+  return G_SOURCE_CONTINUE;
+}
+
 static gboolean
 signet_tcp_on_new_connection(GDBusServer *server,
                               GDBusConnection *connection,
@@ -318,6 +365,20 @@ signet_tcp_on_new_connection(GDBusServer *server,
   (void)server;
   SignetDbusTcpServer *ds = (SignetDbusTcpServer *)user_data;
   GError *err = NULL;
+
+  /* SG-03: reserve an admission slot BEFORE registering any object; refuse
+   * past the cap instead of retaining the peer. Claiming a GDBusServer
+   * connection does not retain it, so we keep the reference until closed. */
+  g_mutex_lock(&ds->mu);
+  if (g_hash_table_size(ds->conn_states) >= SIGNET_TCP_MAX_CONNECTIONS) {
+    g_mutex_unlock(&ds->mu);
+    return FALSE;
+  }
+  TcpConnState *state = g_new0(TcpConnState, 1);
+  state->pending_since_us = g_get_monotonic_time();
+  g_hash_table_insert(ds->conn_states, g_object_ref(connection), state);
+  g_signal_connect(connection, "closed", G_CALLBACK(signet_tcp_on_closed), ds);
+  g_mutex_unlock(&ds->mu);
 
   /* Register Auth interface. */
   GDBusInterfaceInfo *auth_iface = ds->node_info->interfaces[0];
@@ -351,12 +412,6 @@ signet_tcp_on_new_connection(GDBusServer *server,
       &passkeys_vtable, ds, NULL, &err);
   if (err) { g_error_free(err); err = NULL; }
 
-  /* Claiming a GDBusServer connection does not retain it. Keep the reference
-   * for both unauthenticated challenge requests and the authenticated session. */
-  g_mutex_lock(&ds->mu);
-  g_hash_table_insert(ds->conn_states, g_object_ref(connection), g_new0(TcpConnState, 1));
-  g_signal_connect(connection, "closed", G_CALLBACK(signet_tcp_on_closed), ds);
-  g_mutex_unlock(&ds->mu);
   return TRUE;
 }
 
@@ -440,11 +495,19 @@ int signet_dbus_tcp_server_start(SignetDbusTcpServer *ds) {
                    G_CALLBACK(signet_tcp_on_new_connection), ds);
 
   g_dbus_server_start(ds->server);
+
+  /* SG-03: expire peers that never authenticate. */
+  ds->sweep_source_id = g_timeout_add_seconds(SIGNET_TCP_SWEEP_INTERVAL_SEC,
+                                              signet_tcp_pending_sweep, ds);
   return 0;
 }
 
 void signet_dbus_tcp_server_stop(SignetDbusTcpServer *ds) {
   if (!ds || !ds->server) return;
+  if (ds->sweep_source_id) {
+    g_source_remove(ds->sweep_source_id);
+    ds->sweep_source_id = 0;
+  }
   g_dbus_server_stop(ds->server);
   g_object_unref(ds->server);
   ds->server = NULL;

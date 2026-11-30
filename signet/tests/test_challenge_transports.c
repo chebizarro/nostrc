@@ -48,17 +48,28 @@ static gpointer client(gpointer data) {
     CHECK(result && !error && strstr(result, "agent not provisioned"));
     g_free(result); g_free(line); g_free(id);
   }
-  /* Repeated known-agent local requests cannot evict the public proof either. */
+  /* SG-04 (security review 2026-11-29): local issuance succeeds up to the
+   * per-agent capacity, then rejects instead of evicting live proofs; the
+   * public proof obtained before the flood must still authenticate below. */
   for (int i = 0; i < 32; i++) {
   GVariant *reply = g_dbus_connection_call_sync(dbus, NULL, SIGNET_TCP_OBJECT_PATH,
       "net.signet.Auth", "GetChallenge", g_variant_new("(s)", "known"), G_VARIANT_TYPE("(s)"),
       G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &error);
-  CHECK(reply && !error); const char *local_challenge; g_variant_get(reply, "(&s)", &local_challenge);
-  CHECK(strlen(local_challenge) == 64); g_variant_unref(reply);
+  if (i < SIGNET_CHALLENGE_MAX_PER_AGENT) {
+    CHECK(reply && !error); const char *local_challenge; g_variant_get(reply, "(&s)", &local_challenge);
+    CHECK(strlen(local_challenge) == 64); g_variant_unref(reply);
+  } else {
+    CHECK(!reply && error && g_dbus_error_is_remote_error(error)); g_clear_error(&error);
+  }
   const char *line = "{\"method\":\"get_challenge\",\"params\":[\"known\"]}\n";
   CHECK(g_output_stream_write_all(output, line, strlen(line), NULL, NULL, &error));
   char *result = g_data_input_stream_read_line(input, NULL, NULL, &error);
-  CHECK(result && !error && !strstr(result, "error")); g_free(result);
+  if (i < SIGNET_CHALLENGE_MAX_PER_AGENT) {
+    CHECK(result && !error && !strstr(result, "error"));
+  } else {
+    CHECK(result && !error && strstr(result, "failed to issue challenge"));
+  }
+  g_free(result);
 
   }
 

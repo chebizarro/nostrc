@@ -139,15 +139,34 @@ int main(void) {
   CHECK(redeem(port, wrong_pk, ev, response) == 403);
   check_standing_secret(store); free(wrong_pk); g_free(ch); g_free(ev);
 
-  /* An anonymous flood must not prevent the honest client obtaining its own
-   * fresh proof and completing the real bootstrap path below. */
-  for (int i = 0; i < 40; i++)
-    CHECK(http_get(port, "/challenge?agent_id=bootstrap-agent", HEADERS, response, sizeof(response)) == 200);
-  CHECK(http_get(port, "/challenge?agent_id=bootstrap-agent", HEADERS, response, sizeof(response)) == 200);
-  JsonParser *parser = parse_response(response);
-  JsonObject *obj = json_node_get_object(json_parser_get_root(parser));
-  ch = g_strdup(json_object_get_string_member(obj, "challenge")); CHECK(ch);
-  g_object_unref(parser);
+  /* SG-04 (security review 2026-11-29): an anonymous flood gets HTTP 429 once
+   * the per-agent issuance capacity is full, and it cannot evict the honest
+   * client's previously issued proof — the kept challenge below completes the
+   * real bootstrap path. */
+  char *kept_challenge = NULL;
+  int issued = 0, limited = 0;
+  for (int i = 0; i < 40; i++) {
+    int st = http_get(port, "/challenge?agent_id=bootstrap-agent", HEADERS, response, sizeof(response));
+    if (st == 200) {
+      issued++;
+      JsonParser *fp = parse_response(response);
+      JsonObject *fo = json_node_get_object(json_parser_get_root(fp));
+      g_free(kept_challenge);
+      kept_challenge = g_strdup(json_object_get_string_member(fo, "challenge"));
+      g_object_unref(fp);
+    } else {
+      CHECK(st == 429);
+      limited++;
+    }
+  }
+  /* Issuance succeeds at most to the per-agent capacity, then rejects 429;
+   * the kept challenge was issued before the cap filled and must stay valid. */
+  CHECK(issued >= 1 && issued <= SIGNET_CHALLENGE_MAX_PER_AGENT);
+  CHECK(limited > 0 && issued + limited == 40);
+  CHECK(kept_challenge);
+  ch = kept_challenge;
+  JsonParser *parser = NULL;
+  JsonObject *obj = NULL;
   ev = proof(boot_sk, ch, agent, "signet-bootstrap", token_hash);
   /* A bootstrap proof must not create a session lease through /auth. */
   CHECK(http_post(port, "/auth", HEADERS, ev, response, sizeof(response)) == 401);

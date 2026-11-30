@@ -15,6 +15,7 @@
 #include <inttypes.h>
 
 #include <glib.h>
+#include <sodium.h>
 #include <sqlite3.h>
 #include <nostr-event.h>
 #include <nostr/nip17/nip17.h>
@@ -59,6 +60,10 @@ int signet_bootstrap_send(const char *fleet_sk_hex,
   NostrEvent *gift_wrap = nostr_nip17_wrap_dm(fleet_sk_hex,
                                                 bootstrap_pubkey_hex,
                                                 content);
+  /* SG-05 (security review 2026-11-29): wipe the owned plaintext copy (it can
+   * carry a pairing token or bunker URI) after wrapping, including on wrap
+   * failure. The management caller wipes its own copy; this one is ours. */
+  sodium_memzero(content, strlen(content));
   g_free(content);
 
   if (!gift_wrap)

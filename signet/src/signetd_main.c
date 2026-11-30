@@ -697,6 +697,27 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  /* SG-02 (security review 2026-11-29): separate hard-capped budget for
+   * NIP-46 senders with no active binding, so junk envelopes cannot exhaust
+   * the bound-client replay cache (availability, not a replay bypass). */
+  size_t unpaired_max = cfg.replay_max_entries / 8;
+  if (unpaired_max < 1024) unpaired_max = 1024;
+  SignetReplayCacheConfig replay_unpaired_cfg = {
+    .max_entries = unpaired_max,
+    .ttl_seconds = cfg.replay_ttl_seconds,
+    .skew_seconds = cfg.replay_skew_seconds,
+    .max_entries_per_scope = 64,
+    .refuse_when_full = true,
+  };
+  SignetReplayCache *replay_unpaired = signet_replay_cache_new(&replay_unpaired_cfg);
+  if (!replay_unpaired) {
+    signet_replay_cache_free(replay);
+    sodium_free(db_key);
+    signet_audit_logger_free(audit);
+    signet_config_clear(&cfg);
+    return 1;
+  }
+
   /* 3) Key store (SQLCipher + mlock'd hot cache) */
   SignetKeyStoreConfig ks_cfg = {
     .db_path = cfg.db_path,
@@ -709,6 +730,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "signetd: persistent encrypted key store unavailable\n");
     signet_key_store_free(keys);
     signet_replay_cache_free(replay);
+    signet_replay_cache_free(replay_unpaired);
     signet_audit_logger_free(audit);
     signet_config_clear(&cfg);
     return 1;
@@ -834,6 +856,7 @@ bool passkeys_start_failed = false;
 #endif
     signet_key_store_free(keys);
     signet_replay_cache_free(replay);
+    signet_replay_cache_free(replay_unpaired);
     signet_audit_logger_free(audit);
     signet_config_clear(&cfg);
     return 1;
@@ -921,7 +944,8 @@ bool passkeys_start_failed = false;
     .fido = fido,
   };
   SignetNip46Server *nip46 = signet_nip46_server_new(relays, policy, keys, replay, audit, &n46_cfg);
-  dctx.nip46 = nip46;
+    signet_nip46_server_set_unpaired_replay_cache(nip46, replay_unpaired);
+    dctx.nip46 = nip46;
 
   /* 7b) Management handler */
   SignetMgmtHandlerConfig mgmt_cfg = {
@@ -1309,6 +1333,7 @@ cleanup:
   signet_key_store_free(keys);
 
   signet_replay_cache_free(replay);
+  signet_replay_cache_free(replay_unpaired);
 
   signet_deny_list_free(deny);
   signet_challenge_store_free(challenges);

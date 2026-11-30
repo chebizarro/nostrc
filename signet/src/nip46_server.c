@@ -387,6 +387,8 @@ struct SignetNip46Server {
   SignetPolicyEngine *policy;
   SignetKeyStore *keys;
   SignetReplayCache *replay;
+  SignetReplayCache *replay_unpaired; /* SG-02: hard-capped budget for senders
+                                         with no active binding (may be NULL) */
   SignetAuditLogger *audit;
   struct SignetFidoService *fido;
 
@@ -465,6 +467,15 @@ void signet_nip46_server_set_deny_list(SignetNip46Server *s,
                                        struct SignetDenyList *deny) {
   if (!s) return;
   s->deny = deny;
+}
+
+/* SG-02 (security review 2026-11-29): install a separate hard-capped replay
+ * budget for senders without an active binding, so junk envelopes cannot
+ * exhaust the bound-client cache. The cache is owned by the caller. */
+void signet_nip46_server_set_unpaired_replay_cache(SignetNip46Server *s,
+                                                   SignetReplayCache *cache) {
+  if (!s) return;
+  s->replay_unpaired = cache;
 }
 
 SignetNip46Server *signet_nip46_server_new(SignetRelayPool *relays,
@@ -581,9 +592,18 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
       !client_pubkey_hex || !ciphertext) return false;
 
   /* The signed outer author owns the quota even for junk ciphertext. Check
-   * before crypto so a repeated bad envelope cannot amplify work or replies. */
-  SignetReplayResult rr = s->replay
-    ? signet_replay_check_and_mark_scoped(s->replay, client_pubkey_hex,
+   * before crypto so a repeated bad envelope cannot amplify work or replies.
+   * SG-02: classify by active binding (a cheap store/cache read, no crypto);
+   * senders without one charge the separate unpaired budget, never the
+   * bound-client cache. Lookup errors charge the smaller unpaired budget. */
+  int bound = s->keys
+    ? signet_nip46_lookup_binding(s->keys, client_pubkey_hex, now, NULL, NULL, NULL)
+    : 1;
+  SignetReplayCache *budget = (bound == 0)
+    ? s->replay
+    : (s->replay_unpaired ? s->replay_unpaired : s->replay);
+  SignetReplayResult rr = budget
+    ? signet_replay_check_and_mark_scoped(budget, client_pubkey_hex,
                                           event_id_hex, created_at, now)
     : SIGNET_REPLAY_OK;
 

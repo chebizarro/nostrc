@@ -26,6 +26,12 @@ typedef struct {
   struct SignetDenyList *deny;   /* live deny list; deny > any capability */
   const char *transport;
   GSList **session_jobs; /* transport-owned; only accessed on dispatch context */
+  /* SG-01 (security review 2026-11-29): identity pubkey proved by the
+   * transport session at authentication time, or NULL when the transport did
+   * not prove one (Unix route keeps legacy behavior). When set, signing
+   * requires the key currently stored for agent_id to still match it — a
+   * management key rotation must not silently re-key an old session. */
+  const char *authenticated_pubkey;
 } SignetDbusDispatchContext;
 
 void signet_dbus_dispatch_authenticated(const SignetDbusDispatchContext *ctx,

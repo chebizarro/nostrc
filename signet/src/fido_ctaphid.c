@@ -148,7 +148,13 @@ typedef struct {
   size_t received;
   uint8_t next_seq;
   uint8_t *buf;
+  gint64 fragment_deadline_us; /* SG-07: monotonic expiry for reassembly */
 } ChannelState;
+
+/* SG-07 (security review 2026-11-29): incomplete CTAP-HID transactions hold a
+ * bounded channel slot and buffer; without an age check, abandoned fragments
+ * occupy slots indefinitely. Expire reassembly after a fixed deadline. */
+#define SIGNET_CTAPHID_FRAGMENT_TIMEOUT_US (5 * G_TIME_SPAN_SECOND)
 
 struct SignetFidoCtapHid {
   bool enabled;
@@ -470,6 +476,18 @@ static int process_complete(SignetFidoCtapHid *dev, uint32_t cid, uint8_t cmd,
 static int process_frame(SignetFidoCtapHid *dev, const uint8_t *frame, ByteBuf *responses) {
   uint32_t cid = frame_cid(frame);
   uint8_t tag = frame[4];
+
+  /* SG-07: sweep expired reassembly slots before any slot lookup. */
+  {
+    gint64 now_us = g_get_monotonic_time();
+    for (size_t i = 0; i < SIGNET_CTAPHID_MAX_CHANNELS; ++i) {
+      ChannelState *slot = &dev->channels[i];
+      if (slot->active && slot->fragment_deadline_us > 0 &&
+          now_us >= slot->fragment_deadline_us)
+        clear_channel(slot);
+    }
+  }
+
   if (tag & 0x80u) {
     uint8_t cmd = tag;
     size_t total = ((size_t)frame[5] << 8) | frame[6];
@@ -487,6 +505,8 @@ static int process_frame(SignetFidoCtapHid *dev, const uint8_t *frame, ByteBuf *
     ch->expected = total;
     ch->received = first;
     ch->next_seq = 0;
+    /* SG-07: fixed deadline set once on initial-fragment acceptance. */
+    ch->fragment_deadline_us = g_get_monotonic_time() + SIGNET_CTAPHID_FRAGMENT_TIMEOUT_US;
     memcpy(ch->buf, frame + 7, first);
     return 1;
   }
