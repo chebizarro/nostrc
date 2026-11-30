@@ -2,6 +2,25 @@
 
 ## 0.10.0 (Unreleased)
 
+Release candidate `signet-v0.10.0-rc.3` was published on 2026-11-30 from
+`2696e41ff` (release run 46464087277):
+`ghcr.io/chebizarro/nostrc-signet@sha256:7f051b3b67960dd537283dea4fb52b37e5d1f0713b938cb6fedcf864b25ba513`
+(default) and `@sha256:7c4e35772cd58261edf062ed09b4f555b6e98f36c6cdf2f7846fe1fe2a19a1f1`
+(passkeys), both with verified SLSA provenance and SPDX SBOM attestations. It has
+not been drilled on a Droplet; do not promote it before the deployment drills
+are rerun (nostrc-yen1w).
+
+Earlier 0.10.0 candidates must not be deployed:
+
+- `signet-v0.10.0-rc.1` (`3ff50b762`, published 2026-11-24, default
+  `@sha256:08200a3f5f4f…`, passkeys `@sha256:9203e883865c…`): deployment preflight
+  refuses the documented `SIGNET_MLOCK_MODE=required` line in `deploy.env`
+  (nostrc-vqbag). rc.3 accepts `required`, `best-effort` or `off`, refuses other
+  values and warns when production is not `required`.
+- `signet-v0.10.0-rc.2` (`ff9168d49`): the release was refused at the
+  vulnerability gate on libzstd1 CVE-2026-124851 and published nothing
+  (nostrc-umhg2). rc.3 runtime images apply Debian trixie security updates.
+
 ### Incompatible pre-1.0 production changes
 
 - When enabled, D-Bus TCP now binds to `127.0.0.1` instead of all IPv4

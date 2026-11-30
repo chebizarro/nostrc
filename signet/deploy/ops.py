@@ -119,10 +119,19 @@ def bundle(path=None):
     return p, m, e
 
 
+# Modes signetd's memory_hardening.c accepts; docker-compose.yml defaults to required.
+MLOCK_MODES = ('required', 'best-effort', 'off')
+
+
 def site():
-    return env_file(HOME / 'config/deploy.env',
-                    {'SIGNET_HEALTH_PORT', 'SIGNET_ENROLLMENT_HOST', 'SIGNET_UHID_GID',
-                     'SPACES_ENDPOINT', 'SPACES_BUCKET', 'SPACES_PREFIX'})
+    values = env_file(HOME / 'config/deploy.env',
+                      {'SIGNET_HEALTH_PORT', 'SIGNET_ENROLLMENT_HOST', 'SIGNET_UHID_GID',
+                       'SIGNET_MLOCK_MODE',
+                       'SPACES_ENDPOINT', 'SPACES_BUCKET', 'SPACES_PREFIX'})
+    if 'SIGNET_MLOCK_MODE' in values:
+        require(values['SIGNET_MLOCK_MODE'] in MLOCK_MODES,
+                f"SIGNET_MLOCK_MODE must be one of {', '.join(MLOCK_MODES)}")
+    return values
 
 
 def compose(p, m, *args, capture=False):
@@ -235,6 +244,9 @@ def preflight(path=None, starting=True, images=True):
     require(cfg.getint('replay', 'max_entries', fallback=50000) > 0,
             'production replay cache cannot be disabled')
     s = site()
+    if s.get('SIGNET_MLOCK_MODE', 'required') != 'required':
+        print(f"signet preflight: warning: SIGNET_MLOCK_MODE={s['SIGNET_MLOCK_MODE']} weakens "
+              'secret memory locking; production requires required', file=sys.stderr)
     require(cfg.get('store', 'db_path') == '/data/signet.db', 'unsupported DB path')
     require(cfg.get('policy_defaults', 'policy_file') == '/data/policies.conf', 'policy must be durable')
     require(cfg.get('audit', 'path') == '/data/audit.jsonl', 'audit must be durable')
