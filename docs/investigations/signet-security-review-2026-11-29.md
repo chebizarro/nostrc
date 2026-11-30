@@ -762,5 +762,3 @@ Ordered by risk-reduction value. Per-finding patched code is in the Investigator
 **Fuzzing (matches docs/fuzzing.md direction):** libFuzzer/AFL++ harnesses for `nostr_json_parse_string`, `nostr_envelope_deserialize_compact`, bech32/TLV decode (nip19), nip49 import, nip44 decrypt, and fido_cbor load — all are untrusted-input parsers. Add a frame-size-matrix fuzz seed corpus.
 
 **Process:** adopt the secure-wipe helper repo-wide (single primitive, e.g. libsodium `sodium_memzero`); document string ownership/transfer in headers at every libnostr↔nostr-gobject boundary (GOBJ/LN-13 class); require per-author + per-connection resource budgets at every unauthenticated admission point (SG-02/03/04, LN-08 pattern); CI gate that new network-admission code must name its resource bound.
-
-
