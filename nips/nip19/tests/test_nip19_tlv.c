@@ -88,12 +88,95 @@ static int test_nrelay_roundtrip(void) {
     free(bech); return ok ? 0 : -1;
 }
 
+/* nostrc-tjlmf: LN-05/06/07 strictness regression cases (2026-11-29 review). */
+static int test_tlv_strictness(void) {
+    int fails = 0;
+
+    /* A dangling byte after valid TLV entries must reject the whole entity. */
+    {
+        uint8_t tlv[2 + 32 + 1];
+        tlv[0] = 0; tlv[1] = 32; memset(tlv + 2, 0x11, 32); tlv[34] = 0x05;
+        char *bech = NULL;
+        if (nostr_nip19_encode_tlv("nevent", tlv, sizeof tlv, &bech) != 0) return -1;
+        NostrEventPointer *d = NULL;
+        int rc = nostr_nip19_decode_nevent(bech, &d);
+        free(bech);
+        if (rc == 0) { nostr_event_pointer_free(d); fails++; }
+    }
+    /* nevent without the required event id must reject. */
+    {
+        uint8_t tlv[2 + 4];
+        tlv[0] = 3; tlv[1] = 4; tlv[2] = 0; tlv[3] = 0; tlv[4] = 0; tlv[5] = 1;
+        char *bech = NULL;
+        if (nostr_nip19_encode_tlv("nevent", tlv, sizeof tlv, &bech) != 0) return -1;
+        NostrEventPointer *d = NULL;
+        int rc = nostr_nip19_decode_nevent(bech, &d);
+        free(bech);
+        if (rc == 0) { nostr_event_pointer_free(d); fails++; }
+    }
+    /* A relay URL containing an embedded NUL must reject. */
+    {
+        uint8_t tlv[2 + 32 + 2 + 4];
+        tlv[0] = 0; tlv[1] = 32; memset(tlv + 2, 0x11, 32);
+        tlv[34] = 1; tlv[35] = 4; tlv[36] = 'w'; tlv[37] = 0; tlv[38] = 's'; tlv[39] = 's';
+        char *bech = NULL;
+        if (nostr_nip19_encode_tlv("nevent", tlv, sizeof tlv, &bech) != 0) return -1;
+        NostrEventPointer *d = NULL;
+        int rc = nostr_nip19_decode_nevent(bech, &d);
+        free(bech);
+        if (rc == 0) { nostr_event_pointer_free(d); fails++; }
+    }
+    /* kind with the sign bit set must reject (unsigned shift + range check). */
+    {
+        uint8_t tlv[2 + 32 + 2 + 4];
+        tlv[0] = 0; tlv[1] = 32; memset(tlv + 2, 0x11, 32);
+        tlv[34] = 3; tlv[35] = 4; tlv[36] = 0xFF; tlv[37] = 0xFF; tlv[38] = 0xFF; tlv[39] = 0xFF;
+        char *bech = NULL;
+        if (nostr_nip19_encode_tlv("nevent", tlv, sizeof tlv, &bech) != 0) return -1;
+        NostrEventPointer *d = NULL;
+        int rc = nostr_nip19_decode_nevent(bech, &d);
+        free(bech);
+        if (rc == 0) { nostr_event_pointer_free(d); fails++; }
+    }
+    /* nrelay with zero relays must reject. */
+    {
+        uint8_t tlv[3] = { 9, 1, 0 }; /* unknown type only */
+        char *bech = NULL;
+        if (nostr_nip19_encode_tlv("nrelay", tlv, sizeof tlv, &bech) != 0) return -1;
+        char **arr = NULL; size_t cnt = 0;
+        int rc = nostr_nip19_decode_nrelay(bech, &arr, &cnt);
+        free(bech);
+        if (rc == 0) { for (size_t i = 0; i < cnt; ++i) free(arr[i]); free(arr); fails++; }
+    }
+    /* nprofile without the required pubkey must reject. */
+    {
+        uint8_t tlv[2 + 4] = { 1, 4, 'w', 's', ':', '/' }; /* relay entry only */
+        char *bech = NULL;
+        if (nostr_nip19_encode_tlv("nprofile", tlv, sizeof tlv, &bech) != 0) return -1;
+        NostrProfilePointer *q = NULL;
+        int rc = nostr_nip19_decode_nprofile(bech, &q);
+        free(bech);
+        if (rc == 0) { nostr_profile_pointer_free(q); fails++; }
+    }
+    /* Oversized bech32 input rejects before allocation/checksum work. */
+    {
+        char *big = (char *)malloc(5000);
+        if (!big) return -1;
+        memset(big, 'q', 4999); big[4999] = '\0';
+        char *hrp = NULL; uint8_t *d5 = NULL; size_t d5n = 0;
+        if (nostr_b32_decode(big, &hrp, &d5, &d5n) == 0) { free(hrp); free(d5); fails++; }
+        free(big);
+    }
+    return fails ? -1 : 0;
+}
+
 int main(void) {
     if (test_nprofile_roundtrip() != 0) { fprintf(stderr, "nprofile roundtrip failed\n"); return 1; }
     if (test_nevent_roundtrip() != 0) { fprintf(stderr, "nevent roundtrip failed\n"); return 1; }
     if (test_naddr_roundtrip() != 0) { fprintf(stderr, "naddr roundtrip failed\n"); return 1; }
     if (test_naddr_empty_identifier() != 0) { fprintf(stderr, "naddr empty identifier failed\n"); return 1; }
     if (test_nrelay_roundtrip() != 0) { fprintf(stderr, "nrelay roundtrip failed\n"); return 1; }
+    if (test_tlv_strictness() != 0) { fprintf(stderr, "tlv strictness failed\n"); return 1; }
     printf("test_nip19_tlv: OK\n");
     return 0;
 }

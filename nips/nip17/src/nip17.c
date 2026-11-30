@@ -350,7 +350,7 @@ NostrEvent *nostr_nip17_unwrap_gift_wrap(NostrEvent *gift_wrap,
     }
 
     if (!nostr_hex2bin(sender_pk, sender_pk_hex, 32)) {
-        memset(recipient_sk, 0, 32);
+        secure_wipe(recipient_sk, sizeof recipient_sk); /* LN-10 */
         return NULL;
     }
 
@@ -361,7 +361,7 @@ NostrEvent *nostr_nip17_unwrap_gift_wrap(NostrEvent *gift_wrap,
     int rc = nostr_nip44_decrypt_v2(recipient_sk, sender_pk,
                                      encrypted, &decrypted, &decrypted_len);
 
-    memset(recipient_sk, 0, 32);
+    secure_wipe(recipient_sk, sizeof recipient_sk); /* LN-10: non-elidable */
 
     if (rc != 0 || !decrypted) {
         return NULL;
@@ -425,7 +425,7 @@ NostrEvent *nostr_nip17_unwrap_seal(NostrEvent *seal,
     }
 
     if (!nostr_hex2bin(sender_pk, sender_pk_hex, 32)) {
-        memset(recipient_sk, 0, 32);
+        secure_wipe(recipient_sk, sizeof recipient_sk); /* LN-10 */
         return NULL;
     }
 
@@ -436,7 +436,7 @@ NostrEvent *nostr_nip17_unwrap_seal(NostrEvent *seal,
     int rc = nostr_nip44_decrypt_v2(recipient_sk, sender_pk,
                                      encrypted, &decrypted, &decrypted_len);
 
-    memset(recipient_sk, 0, 32);
+    secure_wipe(recipient_sk, sizeof recipient_sk); /* LN-10: non-elidable */
 
     if (rc != 0 || !decrypted) {
         return NULL;
@@ -445,6 +445,7 @@ NostrEvent *nostr_nip17_unwrap_seal(NostrEvent *seal,
     /* Parse rumor event from JSON */
     NostrEvent *rumor = nostr_event_new();
     if (!rumor) {
+        secure_wipe(decrypted, decrypted_len); /* LN-10: plaintext DM */
         free(decrypted);
         return NULL;
     }
@@ -452,20 +453,24 @@ NostrEvent *nostr_nip17_unwrap_seal(NostrEvent *seal,
     /* Null-terminate the decrypted content */
     char *json = malloc(decrypted_len + 1);
     if (!json) {
+        secure_wipe(decrypted, decrypted_len);
         free(decrypted);
         nostr_event_free(rumor);
         return NULL;
     }
     memcpy(json, decrypted, decrypted_len);
     json[decrypted_len] = '\0';
+    secure_wipe(decrypted, decrypted_len);
     free(decrypted);
 
     if (nostr_event_deserialize_unsigned(rumor, json, NULL) !=
         NOSTR_EVENT_VALIDATION_OK) {
+        secure_wipe(json, decrypted_len);
         free(json);
         nostr_event_free(rumor);
         return NULL;
     }
+    secure_wipe(json, decrypted_len);
     free(json);
 
     /* A wire rumor must declare its canonical identity. Computing an absent

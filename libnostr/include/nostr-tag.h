@@ -46,6 +46,10 @@ NOSTR_API void       nostr_tags_free(NostrTags *tags);
 NOSTR_API const char *nostr_tags_get_d(NostrTags *tags);
 NOSTR_API NostrTag  *nostr_tags_get_first(NostrTags *tags, NostrTag *prefix);
 NOSTR_API NostrTag  *nostr_tags_get_last(NostrTags *tags, NostrTag *prefix);
+/* Both filters return newly-allocated collections of DEEP-COPIED tags;
+ * the results are independent of the source and freed with nostr_tags_free().
+ * (They used to alias the source's NostrTag pointers — see LN-13, security
+ * review 2026-11-29.) */
 NOSTR_API NostrTags *nostr_tags_get_all(NostrTags *tags, NostrTag *prefix);
 NOSTR_API NostrTags *nostr_tags_filter_out(NostrTags *tags, NostrTag *prefix);
 NOSTR_API NostrTags *nostr_tags_append_unique(NostrTags *tags, NostrTag *tag);

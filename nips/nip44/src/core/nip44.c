@@ -118,11 +118,22 @@ int nostr_nip44_decrypt_v2_with_convkey(const uint8_t convkey[32],
     return -1;
   }
 
+  /* LN-09 (security review 2026-11-29): reject oversized input before the
+   * base64 helper's INT_MAX-guarded decode and its canonicalization copy.
+   * The two-byte padded length format caps plaintext at 65535, so the wire
+   * maximum is version(1) + nonce(32) + 2+65536 padded + MAC(32). */
+  enum { MAX_WIRE = 1 + 32 + 2 + 65536 + 32,
+         MAX_B64 = 4 * ((MAX_WIRE + 2) / 3) };
+  if (strnlen(base64_payload, MAX_B64 + 1) > MAX_B64) {
+    goto done;
+  }
+
   if (nip44_base64_decode(base64_payload, &payload, &payload_len) != 0) {
     goto done;
   }
   /* Minimum padded plaintext is two length bytes plus 32 padded bytes. */
-  if (payload_len < 1 + 32 + 34 + 32 || payload[0] != NOSTR_NIP44_V2) {
+  if (payload_len < 1 + 32 + 34 + 32 || payload_len > MAX_WIRE ||
+      payload[0] != NOSTR_NIP44_V2) {
     goto done;
   }
 

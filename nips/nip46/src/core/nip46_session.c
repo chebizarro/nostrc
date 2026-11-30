@@ -821,13 +821,16 @@ int nostr_nip46_client_set_secret(NostrNip46Session *s, const char *secret_hex) 
             return -1;
         }
     }
-    /* Clear and free existing secret */
+    /* LN-10 (security review 2026-11-29): duplicate first so a failed
+     * allocation cannot drop the existing secret; wipe with a non-elidable
+     * primitive (memset before free is a dead store the compiler may remove). */
+    char *replacement = strdup(secret_hex);
+    if (!replacement) return -1;
     if (s->secret) {
-        memset(s->secret, 0, strlen(s->secret));
+        secure_wipe(s->secret, strlen(s->secret));
         free(s->secret);
     }
-    s->secret = strdup(secret_hex);
-    if (!s->secret) return -1;
+    s->secret = replacement;
     return 0;
 }
 

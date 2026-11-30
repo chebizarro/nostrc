@@ -1,13 +1,28 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <stdint.h>
 #include "nostr/nip19/nip19.h"
+#include "secure_buf.h" /* secure_wipe */
 
 /* Spec: docs/nips/19.md (Bare keys and ids, lines 13–25)
  * Bech32 (not m) per BIP-0173. */
 
+/* LN-05 (security review 2026-11-29): bound attacker-controlled text before
+ * any allocation or checksum work. Generous versus real entities
+ * (nsec/note ~63 chars; naddr with relay URLs stays well below this). */
+#define NOSTR_B32_MAX_INPUT_LEN 4096
+
 static const char *CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-static int8_t CHARSET_REV[128];
+
+/* LN-06 (security review 2026-11-29): immutable symbol mapping. The old lazy
+ * reverse table was published (inited=1) before being populated, so first
+ * concurrent callers raced on partial/unsynchronized state. */
+static int lookup_symbol(unsigned char c) {
+    if (c == 0) return -1;
+    const char *p = strchr(CHARSET, (char)c);
+    return p ? (int)(p - CHARSET) : -1;
+}
 
 static uint32_t polymod(const uint8_t *values, size_t len) {
     uint32_t chk = 1;
@@ -23,57 +38,70 @@ static uint32_t polymod(const uint8_t *values, size_t len) {
     return chk;
 }
 
-static void hrp_expand(const char *hrp, uint8_t **out, size_t *out_len) {
+/* LN-05: returns -1 on overflow/allocation failure instead of
+ * dereferencing unchecked allocations. */
+static int hrp_expand(const char *hrp, uint8_t **out, size_t *out_len) {
     size_t hlen = strlen(hrp);
+    if (hlen > (SIZE_MAX - 1) / 2) return -1;
     uint8_t *buf = (uint8_t *)calloc(hlen * 2 + 1, 1);
+    if (!buf) return -1;
     for (size_t i = 0; i < hlen; ++i) buf[i] = (uint8_t)(tolower((unsigned char)hrp[i]) >> 5);
     buf[hlen] = 0;
     for (size_t i = 0; i < hlen; ++i) buf[hlen + 1 + i] = (uint8_t)(tolower((unsigned char)hrp[i]) & 31);
     *out = buf;
     *out_len = hlen * 2 + 1;
+    return 0;
 }
 
 static int verify_checksum(const char *hrp, const uint8_t *data, size_t data_len) {
     uint8_t *exp = NULL; size_t exp_len = 0;
-    hrp_expand(hrp, &exp, &exp_len);
+    if (hrp_expand(hrp, &exp, &exp_len) != 0) return -1;
+    if (data_len > SIZE_MAX - exp_len) { free(exp); return -1; }
     size_t n = exp_len + data_len;
     uint8_t *vals = (uint8_t *)malloc(n);
+    if (!vals) { free(exp); return -1; }
     memcpy(vals, exp, exp_len);
     memcpy(vals + exp_len, data, data_len);
     uint32_t pm = polymod(vals, n);
-    free(exp); free(vals);
+    free(exp);
+    secure_wipe(vals, n); /* workspace may hold 5-bit secret material (nsec) */
     return pm == 1 ? 0 : -1;
 }
 
-static void create_checksum(const char *hrp, const uint8_t *data, size_t data_len, uint8_t out[6]) {
+static int create_checksum(const char *hrp, const uint8_t *data, size_t data_len, uint8_t out[6]) {
     uint8_t *exp = NULL; size_t exp_len = 0;
-    hrp_expand(hrp, &exp, &exp_len);
+    if (hrp_expand(hrp, &exp, &exp_len) != 0) return -1;
+    if (data_len > SIZE_MAX - exp_len - 6) { free(exp); return -1; }
     size_t n = exp_len + data_len + 6;
     uint8_t *vals = (uint8_t *)malloc(n);
+    if (!vals) { free(exp); return -1; }
     memcpy(vals, exp, exp_len);
     memcpy(vals + exp_len, data, data_len);
     memset(vals + exp_len + data_len, 0, 6);
     uint32_t pm = polymod(vals, n) ^ 1;
-    free(exp); free(vals);
+    free(exp);
+    secure_wipe(vals, n);
     for (int i = 0; i < 6; ++i) out[i] = (pm >> (5 * (5 - i))) & 31;
-}
-
-static void ensure_rev_table(void) {
-    static int inited = 0; if (inited) return; inited = 1;
-    memset(CHARSET_REV, -1, sizeof(CHARSET_REV));
-    for (int i = 0; CHARSET[i]; ++i) CHARSET_REV[(int)CHARSET[i]] = i;
+    return 0;
 }
 
 int nostr_b32_encode(const char *hrp, const uint8_t *data5, size_t data5_len, char **out_bech) {
     if (!hrp || !data5 || !out_bech) return -1;
     *out_bech = NULL;
     size_t hlen = strlen(hrp);
+    if (hlen > NOSTR_B32_MAX_INPUT_LEN || data5_len > NOSTR_B32_MAX_INPUT_LEN) return -1;
+    if (data5_len > SIZE_MAX - hlen - 8) return -1;
     size_t out_len = hlen + 1 + data5_len + 6; // hrp + '1' + data + checksum
     char *out = (char *)malloc(out_len + 1);
+    if (!out) return -1;
     for (size_t i = 0; i < hlen; ++i) out[i] = (char)tolower((unsigned char)hrp[i]);
     out[hlen] = '1';
-    uint8_t sum[6]; create_checksum(hrp, data5, data5_len, sum);
-    for (size_t i = 0; i < data5_len; ++i) out[hlen + 1 + i] = CHARSET[data5[i]];
+    uint8_t sum[6];
+    if (create_checksum(hrp, data5, data5_len, sum) != 0) { free(out); return -1; }
+    for (size_t i = 0; i < data5_len; ++i) {
+        if (data5[i] > 31) { secure_wipe(out, out_len + 1); free(out); return -1; } /* LN-05: 5-bit range check */
+        out[hlen + 1 + i] = CHARSET[data5[i]];
+    }
     for (int i = 0; i < 6; ++i) out[hlen + 1 + data5_len + i] = CHARSET[sum[i]];
     out[out_len] = '\0';
     *out_bech = out;
@@ -92,11 +120,11 @@ static int is_bech32_data_char(char c) {
 int nostr_b32_decode(const char *bech, char **out_hrp, uint8_t **out_data5, size_t *out_data5_len) {
     if (!bech || !out_hrp || !out_data5) return -1;
     *out_hrp = NULL; *out_data5 = NULL; if (out_data5_len) *out_data5_len = 0;
-    ensure_rev_table();
 
     /* Find effective length by stopping at first non-bech32 character after data portion.
      * HRP can be any printable ASCII (33-126), followed by '1', then bech32 data chars. */
     size_t full_len = strlen(bech);
+    if (full_len > NOSTR_B32_MAX_INPUT_LEN) return -1; /* LN-05: bound before any work */
 
     /* First find the last '1' separator (HRP cannot contain it) */
     ssize_t pos1 = -1;
@@ -126,6 +154,7 @@ int nostr_b32_decode(const char *bech, char **out_hrp, uint8_t **out_data5, size
     // HRP
     size_t hlen = (size_t)pos1;
     char *hrp = (char *)malloc(hlen + 1);
+    if (!hrp) return -1;
     for (size_t i = 0; i < hlen; ++i) {
         char c = bech[i];
         if (c < 33 || c > 126) { free(hrp); return -1; }
@@ -137,18 +166,20 @@ int nostr_b32_decode(const char *bech, char **out_hrp, uint8_t **out_data5, size
     if (dlen < 6) { free(hrp); return -1; }
     size_t datalen = dlen - 6;
     uint8_t *data = (uint8_t *)malloc(dlen);
+    if (!data) { free(hrp); return -1; }
     for (size_t i = 0; i < dlen; ++i) {
-        unsigned char c = (unsigned char)bech[hlen + 1 + i];
-        int8_t v = (c <= 127) ? CHARSET_REV[(int)c] : -1;
+        int v = lookup_symbol((unsigned char)bech[hlen + 1 + i]);
         if (v < 0) { free(hrp); free(data); return -1; }
         data[i] = (uint8_t)v;
     }
-    if (verify_checksum(hrp, data, dlen) != 0) { free(hrp); free(data); return -1; }
+    if (verify_checksum(hrp, data, dlen) != 0) { free(hrp); secure_wipe(data, dlen); free(data); return -1; }
     uint8_t *payload = NULL;
     if (datalen > 0) {
         payload = (uint8_t *)malloc(datalen);
+        if (!payload) { free(hrp); secure_wipe(data, dlen); free(data); return -1; }
         memcpy(payload, data, datalen);
     }
+    secure_wipe(data, dlen);
     free(data);
     *out_hrp = hrp; *out_data5 = payload; if (out_data5_len) *out_data5_len = datalen;
     return 0;
@@ -156,8 +187,10 @@ int nostr_b32_decode(const char *bech, char **out_hrp, uint8_t **out_data5, size
 
 int nostr_b32_to_5bit(const uint8_t *in8, size_t in8_len, uint8_t **out5, size_t *out5_len) {
     if (!in8 || !out5) return -1; *out5 = NULL; if (out5_len) *out5_len = 0;
+    if (in8_len > (SIZE_MAX - 4) / 8) return -1; /* LN-05: overflow check */
     size_t outcap = (in8_len * 8 + 4) / 5;
     uint8_t *out = (uint8_t *)malloc(outcap);
+    if (!out) return -1;
     size_t outn = 0; uint32_t acc = 0; int bits = 0;
     for (size_t i = 0; i < in8_len; ++i) {
         acc = (acc << 8) | (uint32_t)in8[i]; bits += 8;
@@ -172,8 +205,10 @@ int nostr_b32_to_5bit(const uint8_t *in8, size_t in8_len, uint8_t **out5, size_t
 
 int nostr_b32_to_8bit(const uint8_t *in5, size_t in5_len, uint8_t **out8, size_t *out8_len) {
     if (!in5 || !out8) return -1; *out8 = NULL; if (out8_len) *out8_len = 0;
+    if (in5_len > SIZE_MAX / 5) return -1; /* LN-05: overflow check */
     size_t outcap = (in5_len * 5) / 8 + 1;
     uint8_t *out = (uint8_t *)malloc(outcap);
+    if (!out) return -1;
     size_t outn = 0; uint32_t acc = 0; int bits = 0;
     for (size_t i = 0; i < in5_len; ++i) {
         if (in5[i] >> 5) { free(out); return -1; }

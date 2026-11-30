@@ -238,24 +238,53 @@ char *nostr_tag_to_json(const NostrTag *tag) {
     return buffer;
 }
 
+/* Deep-copy a tag, including every element string. */
+static NostrTag *tag_copy_deep(const NostrTag *tag) {
+    if (!tag)
+        return NULL;
+    NostrTag *copy = nostr_tag_new(NULL, NULL);
+    if (!copy)
+        return NULL;
+    for (size_t i = 0; i < tag->size; i++) {
+        size_t before = copy->size;
+        nostr_tag_append(copy, tag->data[i] ? tag->data[i] : "");
+        if (copy->size != before + 1) { /* silent append OOM */
+            nostr_tag_free(copy);
+            return NULL;
+        }
+    }
+    return copy;
+}
+
+/* Verified-grow append for owned collections. */
+static int tags_append_checked(NostrTags *tags, NostrTag *tag) {
+    size_t before = nostr_tags_size(tags);
+    nostr_tags_append(tags, tag);
+    return nostr_tags_size(tags) == before + 1 ? 0 : -1;
+}
+
 NostrTags *nostr_tags_get_all(NostrTags *tags, NostrTag *prefix) {
     if (!tags || !prefix)
         return NULL;
 
-    /* nostrc-sub-uaf: Use nostr_tags_new(0) + reserve to avoid UB from
-     * reading phantom va_args in the variadic nostr_tags_new(). */
+    /* LN-13 (security review 2026-11-29): deep-copy matches. The old shallow
+     * copies aliased the source's NostrTag pointers, so freeing both
+     * collections double-freed every shared tag (and freeing only the source
+     * left this result dangling). */
     NostrTags *result = nostr_tags_new(0);
     if (!result)
         return NULL;
-    nostr_tags_reserve(result, nostr_tags_size(tags));
 
-    size_t count = 0;
     for (size_t i = 0; i < nostr_tags_size(tags); i++) {
         if (nostr_tag_starts_with(tags->data[i], prefix)) {
-            result->data[count++] = tags->data[i];
+            NostrTag *copy = tag_copy_deep(tags->data[i]);
+            if (!copy || tags_append_checked(result, copy) != 0) {
+                nostr_tag_free(copy);
+                nostr_tags_free(result);
+                return NULL;
+            }
         }
     }
-    result->count = count;
 
     return result;
 }
@@ -264,19 +293,20 @@ NostrTags *nostr_tags_filter_out(NostrTags *tags, NostrTag *prefix) {
     if (!tags || !prefix)
         return NULL;
 
-    /* nostrc-sub-uaf: Use nostr_tags_new(0) + reserve to avoid UB. */
     NostrTags *filtered = nostr_tags_new(0);
     if (!filtered)
         return NULL;
-    nostr_tags_reserve(filtered, nostr_tags_size(tags));
 
-    size_t count = 0;
     for (size_t i = 0; i < nostr_tags_size(tags); i++) {
         if (!nostr_tag_starts_with(tags->data[i], prefix)) {
-            filtered->data[count++] = tags->data[i];
+            NostrTag *copy = tag_copy_deep(tags->data[i]);
+            if (!copy || tags_append_checked(filtered, copy) != 0) {
+                nostr_tag_free(copy);
+                nostr_tags_free(filtered);
+                return NULL;
+            }
         }
     }
-    filtered->count = count;
 
     return filtered;
 }

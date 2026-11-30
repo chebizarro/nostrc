@@ -335,6 +335,44 @@ static void test_event_tag_element_limit(void) {
     nostr_event_free(ev);
 }
 
+static void test_tags_filter_collections_own_copies(void) {
+    /* nostrc-tjlmf / LN-13: nostr_tags_get_all / nostr_tags_filter_out return
+     * collections of deep copies; both must survive the source being freed
+     * first (they used to alias the source's NostrTag pointers). */
+    NostrTags *tags = nostr_tags_new(0);
+    assert(tags != NULL);
+    NostrTag *t1 = nostr_tag_new(NULL, NULL);
+    nostr_tag_append(t1, "e");
+    nostr_tag_append(t1, "a");
+    NostrTag *t2 = nostr_tag_new(NULL, NULL);
+    nostr_tag_append(t2, "p");
+    nostr_tag_append(t2, "b");
+    nostr_tags_append(tags, t1);
+    nostr_tags_append(tags, t2);
+
+    /* A two-element prefix ["e", ""] matches tags whose first element is "e"
+     * (nostr_tag_starts_with compares prefix_len - 1 elements). */
+    NostrTag *prefix = nostr_tag_new(NULL, NULL);
+    nostr_tag_append(prefix, "e");
+    nostr_tag_append(prefix, "");
+
+    NostrTags *all = nostr_tags_get_all(tags, prefix);
+    NostrTags *rest = nostr_tags_filter_out(tags, prefix);
+    assert(all != NULL && rest != NULL);
+    assert(nostr_tags_size(all) == 1);
+    assert(nostr_tags_size(rest) == 1);
+
+    /* Free the source first; the copies must remain valid and independent. */
+    nostr_tags_free(tags);
+    assert(strcmp(nostr_tag_get(nostr_tags_get(all, 0), 1), "a") == 0);
+    assert(strcmp(nostr_tag_get(nostr_tags_get(rest, 0), 1), "b") == 0);
+
+    /* Freeing both collections must not double-free anything (ASan-checked). */
+    nostr_tags_free(all);
+    nostr_tags_free(rest);
+    nostr_tag_free(prefix);
+}
+
 int main(void) {
     printf("libnostr parsing audit regression tests:\n");
     test_filter_escape_roundtrip();
@@ -344,6 +382,7 @@ int main(void) {
     test_json_string_rejects_decoded_nul();
     test_tag_serializers_indexed_output();
     test_event_tag_element_limit();
+    test_tags_filter_collections_own_copies();
     printf("All libnostr parsing audit tests passed.\n");
     return 0;
 }

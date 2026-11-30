@@ -35,6 +35,19 @@ static int valid_log_n(uint8_t log_n) {
   return (log_n >= 10 && log_n <= 31);
 }
 
+/* LN-08 (security review 2026-11-29): bound KDF cost before touching the
+ * password. With r=8, scrypt's principal workspace is ~1024 * N bytes, so the
+ * full wire range (10..31) would let an untrusted ncryptsec import request
+ * terabytes of work before any authentication. The default budget (1 GiB)
+ * permits log_n <= 20, generous versus real backups (typically 16..18). */
+#ifndef NOSTR_NIP49_MAX_SCRYPT_BYTES
+#define NOSTR_NIP49_MAX_SCRYPT_BYTES (UINT64_C(1) << 30)
+#endif
+static int import_cost_allowed(uint8_t log_n) {
+  if (!valid_log_n(log_n)) return 0;
+  return (UINT64_C(1) << log_n) <= NOSTR_NIP49_MAX_SCRYPT_BYTES / UINT64_C(1024);
+}
+
 static int ascii_only(const char *s) {
   for (const unsigned char *p = (const unsigned char*)s; *p; ++p) {
     if (*p >= 0x80) return 0;
@@ -78,6 +91,7 @@ int nostr_nip49_decrypt_secure(const char *ncryptsec_bech32,
   NostrNip49Payload p; nostr_nip49_payload_deserialize(buf, &p);
   if (p.version != 0x02) return NOSTR_NIP49_ERR_VERSION;
   if (!valid_log_n(p.log_n)) return NOSTR_NIP49_ERR_ARGS;
+  if (!import_cost_allowed(p.log_n)) return NOSTR_NIP49_ERR_KDF; /* LN-08 */
 
   // Normalize password
   char *pw_nfkc = NULL;
@@ -205,6 +219,7 @@ int nostr_nip49_decrypt(const char *ncryptsec_bech32,
   NostrNip49Payload p; nostr_nip49_payload_deserialize(buf, &p);
   if (p.version != 0x02) return NOSTR_NIP49_ERR_VERSION;
   if (!valid_log_n(p.log_n)) return NOSTR_NIP49_ERR_ARGS;
+  if (!import_cost_allowed(p.log_n)) return NOSTR_NIP49_ERR_KDF; /* LN-08 */
 
   // Normalize password
   char *pw_nfkc = NULL;
