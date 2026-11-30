@@ -10,6 +10,11 @@ Release candidate `signet-v0.10.0-rc.1` was published on 2026-11-24 from
 not been drilled on a Droplet; do not promote it before the deployment drills
 are rerun.
 
+`signet-v0.10.0-rc.1` deployment preflight refuses the documented
+`SIGNET_MLOCK_MODE=required` line in `deploy.env` (nostrc-vqbag); do not deploy rc.1.
+The fix accepts `required`, `best-effort` or `off`, refuses other values and warns
+when production is not `required`.
+
 ### Incompatible pre-1.0 production changes
 
 - When enabled, D-Bus TCP now binds to `127.0.0.1` instead of all IPv4

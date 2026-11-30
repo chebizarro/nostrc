@@ -114,6 +114,40 @@ class DeploymentContracts(unittest.TestCase):
             p.write_text('SIGNET_HEALTH_PORT=8080\n')
             self.assertEqual(ops.env_file(p, {'SIGNET_HEALTH_PORT'}), {'SIGNET_HEALTH_PORT': '8080'})
 
+    def documented_deploy_env(self):
+        """The deploy.env block the operator runbook tells owners to install."""
+        text = (DEPLOY / 'README.md').read_text()
+        marker = '`deploy.env` uses unquoted'
+        start = text.index('```dotenv\n', text.index(marker)) + len('```dotenv\n')
+        return text[start:text.index('```', start)]
+
+    def test_documented_deploy_env_accepted(self):
+        # nostrc-vqbag: preflight refused the runbook's SIGNET_MLOCK_MODE=required.
+        documented = self.documented_deploy_env()
+        self.assertIn('SIGNET_MLOCK_MODE=required', documented)
+        with tempfile.TemporaryDirectory() as t:
+            home = Path(t)
+            (home / 'config').mkdir()
+            (home / 'config/deploy.env').write_text(documented)
+            with patch.object(ops, 'HOME', home):
+                values = ops.site()
+        self.assertEqual(values['SIGNET_MLOCK_MODE'], 'required')
+        self.assertEqual(values['SIGNET_HEALTH_PORT'], '8080')
+
+    def test_mlock_mode_values(self):
+        with tempfile.TemporaryDirectory() as t:
+            home = Path(t)
+            (home / 'config').mkdir()
+            env = home / 'config/deploy.env'
+            with patch.object(ops, 'HOME', home):
+                for mode in ('required', 'best-effort', 'off'):
+                    env.write_text(f'SIGNET_HEALTH_PORT=8080\nSIGNET_MLOCK_MODE={mode}\n')
+                    self.assertEqual(ops.site()['SIGNET_MLOCK_MODE'], mode)
+                for bad in ('Required', 'required ', 'strict', ''):
+                    env.write_text(f'SIGNET_HEALTH_PORT=8080\nSIGNET_MLOCK_MODE={bad}\n')
+                    with self.subTest(mode=bad), self.assertRaises(RuntimeError):
+                        ops.site()
+
     def test_stop_quarantine_and_missing_receipt(self):
         with tempfile.TemporaryDirectory() as t:
             volume = Path(t)
