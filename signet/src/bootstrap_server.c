@@ -335,8 +335,8 @@ handle_challenge(SignetBootstrapServer *bs, struct MHD_Connection *conn) {
   int64_t now = signet_now_unix();
   char *challenge = signet_challenge_issue(bs->challenges, agent_id, now);
   if (!challenge)
-    return send_json(conn, MHD_HTTP_TOO_MANY_REQUESTS,
-                     json_error("challenge capacity reached"));
+    return send_json(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                     json_error("failed to issue challenge"));
 
   JsonObject *response = json_object_new();
   json_object_set_string_member(response, "challenge", challenge);

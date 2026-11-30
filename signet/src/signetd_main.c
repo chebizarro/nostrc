@@ -970,7 +970,7 @@ bool passkeys_start_failed = false;
    * config would be undone by the next SIGHUP. */
   signet_mgmt_handler_set_config_path(mgmt, config_path);
 
-  /* Separate transport budgets: local clients cannot evict public HTTP proofs. */
+  /* Independent MAC keys and replay sets isolate the three transports. */
   SignetChallengeStore *challenges = signet_challenge_store_new();
   SignetChallengeStore *tcp_challenges = signet_challenge_store_new();
   SignetChallengeStore *nip5l_challenges = signet_challenge_store_new();

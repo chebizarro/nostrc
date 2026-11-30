@@ -3,7 +3,7 @@
  * nostr_auth.c - Shared Nostr-signed challenge validator.
  *
  * Uses libnostr NostrEvent for deserialization and signature verification.
- * Challenge management is in-memory with TTL cleanup.
+ * Challenges are stateless; only successful redemptions are kept for replay protection.
  */
 
 #include "signet/nostr_auth.h"
@@ -23,40 +23,45 @@
 
 /* ----------------------------- challenge store --------------------------- */
 
+/* Lowercase hex of big-endian Unix seconds || nonce || HMAC-SHA256. */
+#define CHALLENGE_NONCE_BYTES 16
+#define CHALLENGE_PAYLOAD_BYTES (sizeof(uint64_t) + CHALLENGE_NONCE_BYTES)
+#define CHALLENGE_BYTES (CHALLENGE_PAYLOAD_BYTES + crypto_auth_hmacsha256_BYTES)
+#define CHALLENGE_HEX_LEN (2 * CHALLENGE_BYTES)
+/* Only authorized redemptions count. On daemon routes this requires the
+ * provisioned agent key, or the bootstrap key and token; issuance and failed
+ * proofs cannot fill the set. Never evict an entry to admit a live proof. */
+#define CHALLENGE_CONSUMED_MAX 4096
+
 struct SignetChallengeStore {
-  GHashTable *challenges;  /* challenge_hex → SignetChallenge* */
-  GQueue issuance_order; /* borrowed records, oldest first, including same-second issues */
-  GMutex mu;
+  unsigned char key[crypto_auth_hmacsha256_KEYBYTES];
+  GHashTable *consumed; /* canonical challenge hex -> issue time */
+  int64_t retired_through; /* greatest issue time pruned, or -1 */
+  GMutex mu; /* consumed and retired_through */
   GSource *cleanup_source;
   gint refs; /* caller + source callback; destruction waits for active dispatch */
 };
 
-static void signet_challenge_free(gpointer p) {
-  SignetChallenge *c = (SignetChallenge *)p;
-  if (!c) return;
-  g_free(c->challenge_hex);
-  g_free(c->agent_id);
-  g_free(c);
-}
-
-/* Caller holds cs->mu. Clock rollback also invalidates outstanding proofs. */
+/* Caller holds cs->mu. Keep future entries across a rollback, and never
+ * make a pruned proof live again if the wall clock moves back after cleanup. */
 static void signet_challenge_cleanup_locked(SignetChallengeStore *cs, int64_t now) {
-  for (GList *it = cs->issuance_order.head; it;) {
-    GList *next = it->next;
-    SignetChallenge *ch = it->data;
-    if (ch->consumed || now < ch->issued_at || now - ch->issued_at >= SIGNET_CHALLENGE_TTL_S) {
-      g_hash_table_remove(cs->challenges, ch->challenge_hex);
-      g_queue_delete_link(&cs->issuance_order, it);
+  GHashTableIter it;
+  gpointer value;
+  g_hash_table_iter_init(&it, cs->consumed);
+  while (g_hash_table_iter_next(&it, NULL, &value)) {
+    int64_t issued_at = *(const int64_t *)value;
+    if (now >= issued_at && now - issued_at >= SIGNET_CHALLENGE_TTL_S) {
+      cs->retired_through = MAX(cs->retired_through, issued_at);
+      g_hash_table_iter_remove(&it);
     }
-    it = next;
   }
 }
 
 static void signet_challenge_store_unref(gpointer data) {
   SignetChallengeStore *cs = data;
   if (!g_atomic_int_dec_and_test(&cs->refs)) return;
-  g_queue_clear(&cs->issuance_order);
-  g_hash_table_destroy(cs->challenges);
+  sodium_memzero(cs->key, sizeof(cs->key));
+  g_hash_table_destroy(cs->consumed);
   g_mutex_clear(&cs->mu);
   g_free(cs);
 }
@@ -67,11 +72,12 @@ static gboolean signet_challenge_cleanup_tick(gpointer data) {
 }
 
 SignetChallengeStore *signet_challenge_store_new(void) {
+  if (sodium_init() < 0) return NULL;
   SignetChallengeStore *cs = g_new0(SignetChallengeStore, 1);
-  if (!cs) return NULL;
+  crypto_auth_hmacsha256_keygen(cs->key);
   g_mutex_init(&cs->mu);
-  cs->challenges = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                          g_free, signet_challenge_free);
+  cs->consumed = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+  cs->retired_through = -1;
   /* The daemon dispatches the default GLib context even without HTTP enabled. */
   cs->refs = 2;
   cs->cleanup_source = g_timeout_source_new_seconds(5);
@@ -90,53 +96,83 @@ void signet_challenge_store_free(SignetChallengeStore *cs) {
   signet_challenge_store_unref(cs);
 }
 
+static void signet_challenge_mac(const SignetChallengeStore *cs,
+                                 const unsigned char *payload,
+                                 const char *agent_id, size_t agent_len,
+                                 unsigned char *mac) {
+  unsigned char input[CHALLENGE_PAYLOAD_BYTES + SIGNET_AUTH_AGENT_ID_MAX];
+  memcpy(input, payload, CHALLENGE_PAYLOAD_BYTES);
+  memcpy(input + CHALLENGE_PAYLOAD_BYTES, agent_id, agent_len);
+  crypto_auth_hmacsha256(mac, input, CHALLENGE_PAYLOAD_BYTES + agent_len, cs->key);
+}
+
 char *signet_challenge_issue(SignetChallengeStore *cs,
                               const char *agent_id,
                               int64_t now) {
-  if (!cs || !agent_id || !agent_id[0] || now < 0 ||
-      strnlen(agent_id, SIGNET_AUTH_AGENT_ID_MAX + 1) > SIGNET_AUTH_AGENT_ID_MAX)
-    return NULL;
+  if (!cs || !agent_id || !agent_id[0] || now < 0) return NULL;
+  size_t agent_len = strnlen(agent_id, SIGNET_AUTH_AGENT_ID_MAX + 1);
+  if (agent_len > SIGNET_AUTH_AGENT_ID_MAX) return NULL;
 
+  unsigned char raw[CHALLENGE_BYTES];
+  uint64_t issued_be = GUINT64_TO_BE((uint64_t)now);
+  memcpy(raw, &issued_be, sizeof(issued_be));
+  randombytes_buf(raw + sizeof(issued_be), CHALLENGE_NONCE_BYTES);
+  signet_challenge_mac(cs, raw, agent_id, agent_len, raw + CHALLENGE_PAYLOAD_BYTES);
+
+  char *hex = g_malloc(CHALLENGE_HEX_LEN + 1);
+  return sodium_bin2hex(hex, CHALLENGE_HEX_LEN + 1, raw, sizeof(raw));
+}
+
+static SignetAuthResult signet_challenge_validate(const SignetChallengeStore *cs,
+    const char *challenge, const char *agent_id, int64_t now, int64_t *issued_at) {
+  size_t agent_len = strnlen(agent_id, SIGNET_AUTH_AGENT_ID_MAX + 1);
+  unsigned char raw[CHALLENGE_BYTES];
+  /* Require the canonical encoding so the same MAC cannot have two replay keys. */
+  if (agent_len > SIGNET_AUTH_AGENT_ID_MAX ||
+      strnlen(challenge, CHALLENGE_HEX_LEN + 1) != CHALLENGE_HEX_LEN ||
+      strspn(challenge, "0123456789abcdef") != CHALLENGE_HEX_LEN ||
+      sodium_hex2bin(raw, sizeof(raw), challenge, CHALLENGE_HEX_LEN,
+                     NULL, NULL, NULL) != 0)
+    return SIGNET_AUTH_ERR_CHALLENGE_MISMATCH;
+
+  unsigned char mac[crypto_auth_hmacsha256_BYTES];
+  signet_challenge_mac(cs, raw, agent_id, agent_len, mac);
+  if (sodium_memcmp(mac, raw + CHALLENGE_PAYLOAD_BYTES, sizeof(mac)) != 0)
+    return SIGNET_AUTH_ERR_CHALLENGE_MISMATCH;
+
+  uint64_t issued_be;
+  memcpy(&issued_be, raw, sizeof(issued_be));
+  uint64_t issued = GUINT64_FROM_BE(issued_be);
+  if (now < 0 || issued > (uint64_t)now ||
+      (uint64_t)now - issued >= SIGNET_CHALLENGE_TTL_S)
+    return SIGNET_AUTH_ERR_CHALLENGE_EXPIRED;
+  *issued_at = (int64_t)issued;
+  return SIGNET_AUTH_OK;
+}
+
+/* Authorization has passed. Check and commit single use under one lock. */
+static SignetAuthResult signet_challenge_consume(SignetChallengeStore *cs,
+    const char *challenge, int64_t issued_at, int64_t now) {
+  SignetAuthResult result;
   g_mutex_lock(&cs->mu);
-  signet_challenge_cleanup_locked(cs, now);
-  unsigned int per_agent = 0;
-  for (GList *it = cs->issuance_order.head; it; it = it->next) {
-    SignetChallenge *ch = it->data;
-    if (strcmp(ch->agent_id, agent_id) == 0)
-      per_agent++;
+  if (issued_at <= cs->retired_through) {
+    result = SIGNET_AUTH_ERR_CHALLENGE_EXPIRED;
+  } else if (g_hash_table_contains(cs->consumed, challenge)) {
+    result = SIGNET_AUTH_ERR_CHALLENGE_REPLAYED;
+  } else {
+    if (g_hash_table_size(cs->consumed) >= CHALLENGE_CONSUMED_MAX)
+      signet_challenge_cleanup_locked(cs, now);
+    if (g_hash_table_size(cs->consumed) >= CHALLENGE_CONSUMED_MAX) {
+      result = SIGNET_AUTH_ERR_INTERNAL;
+    } else {
+      int64_t *stamp = g_new(int64_t, 1);
+      *stamp = issued_at;
+      g_hash_table_insert(cs->consumed, g_strdup(challenge), stamp);
+      result = SIGNET_AUTH_OK;
+    }
   }
-  /* SG-04 (security review 2026-11-29): reject at capacity instead of evicting
-   * a live challenge. The old policy let any caller invalidate a victim's
-   * outstanding proof by requesting challenges up to the per-agent or global
-   * limit; stale entries are already pruned by the cleanup above. */
-  if (per_agent >= SIGNET_CHALLENGE_MAX_PER_AGENT ||
-      g_hash_table_size(cs->challenges) >= SIGNET_CHALLENGE_MAX_TOTAL) {
-    g_mutex_unlock(&cs->mu);
-    return NULL;
-  }
-
-  /* Generate 32 random bytes → 64-char hex. */
-  uint8_t raw[32];
-  randombytes_buf(raw, sizeof(raw));
-
-  char *hex = g_malloc(65);
-  for (int i = 0; i < 32; i++) {
-    sprintf(hex + i * 2, "%02x", raw[i]);
-  }
-  hex[64] = '\0';
-  sodium_memzero(raw, sizeof(raw));
-
-  SignetChallenge *ch = g_new0(SignetChallenge, 1);
-  ch->challenge_hex = g_strdup(hex);
-  ch->agent_id = g_strdup(agent_id);
-  ch->issued_at = now;
-  ch->consumed = false;
-
-  g_hash_table_replace(cs->challenges, g_strdup(hex), ch);
-  g_queue_push_tail(&cs->issuance_order, ch);
   g_mutex_unlock(&cs->mu);
-
-  return hex;
+  return result;
 }
 
 /* ----------------------------- tag extraction ----------------------------- */
@@ -244,27 +280,10 @@ static SignetAuthResult signet_auth_verify_bound(SignetChallengeStore *cs,
     }
   }
 
-  /* 5. Challenge lookup and validation. */
-  g_mutex_lock(&cs->mu);
-  SignetChallenge *ch = (SignetChallenge *)g_hash_table_lookup(cs->challenges, challenge);
-
-  SignetAuthResult result = SIGNET_AUTH_OK;
-
-  if (!ch) {
-    result = SIGNET_AUTH_ERR_CHALLENGE_MISMATCH;
-  } else if (ch->consumed) {
-    result = SIGNET_AUTH_ERR_CHALLENGE_REPLAYED;
-  } else if (now < ch->issued_at || now - ch->issued_at >= SIGNET_CHALLENGE_TTL_S) {
-    result = SIGNET_AUTH_ERR_CHALLENGE_EXPIRED;
-  } else if (strcmp(ch->agent_id, agent_id) != 0) {
-    result = SIGNET_AUTH_ERR_CHALLENGE_MISMATCH;
-  }
-
-  if (result == SIGNET_AUTH_OK && ch) {
-    /* Mark consumed (single-use). */
-    ch->consumed = true;
-  }
-  g_mutex_unlock(&cs->mu);
+  /* 5. Verify the stateless challenge's MAC, agent binding and TTL. */
+  int64_t issued_at;
+  SignetAuthResult result = signet_challenge_validate(cs, challenge, agent_id, now,
+                                                      &issued_at);
 
   if (result != SIGNET_AUTH_OK) {
     nostr_event_free(evt);
@@ -302,6 +321,13 @@ static SignetAuthResult signet_auth_verify_bound(SignetChallengeStore *cs,
       nostr_event_free(evt);
       return SIGNET_AUTH_ERR_NOT_IN_FLEET;
     }
+  }
+
+  /* 7. Commit single use only after all proof and authorization checks. */
+  result = signet_challenge_consume(cs, challenge, issued_at, now);
+  if (result != SIGNET_AUTH_OK) {
+    nostr_event_free(evt);
+    return result;
   }
 
   /* Success — return agent_id and pubkey. */

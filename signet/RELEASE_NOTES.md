@@ -59,6 +59,12 @@ Earlier 0.10.0 candidates must not be deployed:
 
 ### Other operator-visible changes
 
+- Signet issues stateless, per-transport HMAC challenges. A request flood no
+  longer blocks issuance or invalidates outstanding challenges. The signed
+  event format is unchanged; clients must echo the opaque hex string unchanged.
+  Challenges remain single-use, expire after 30 seconds, and do not survive a
+  daemon restart (`nostrc-cn2fa`).
+
 - Both release images now use digest-pinned Debian 13 (trixie) for the build and runtime (`nostrc-y01id`).
 - `[nostr] reconnect_interval_s` is deprecated and ignored with a one-time
   warning. Reconnect timing continues to use libnostr backoff.

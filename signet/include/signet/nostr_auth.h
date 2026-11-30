@@ -52,9 +52,6 @@ extern "C" {
  */
 #define SIGNET_CHALLENGE_TTL_S 30
 
-/* Bound pending proofs; replace the oldest at capacity so issuance stays available. */
-#define SIGNET_CHALLENGE_MAX_TOTAL 1024
-#define SIGNET_CHALLENGE_MAX_PER_AGENT 4
 #define SIGNET_AUTH_AGENT_ID_MAX 128
 
 /* Session TTL in seconds (24 hours). */
@@ -107,7 +104,7 @@ typedef enum {
   SIGNET_AUTH_ERR_INTERNAL = -14,
 } SignetAuthResult;
 
-/* Issued challenge record. */
+/* Legacy issued challenge record, retained for source compatibility. */
 /**
  * SignetChallenge:
  * @challenge_hex: 32-byte random as 64-char hex.
@@ -126,10 +123,10 @@ typedef struct {
   bool consumed;
 } SignetChallenge;
 
-/* Challenge store — manages issued challenges (in-memory, TTL-cleaned). */
+/* Challenge store — owns a MAC key and a TTL-cleaned replay set. */
 /**
  * SignetChallengeStore:
- * Opaque in-memory challenge store.
+ * Opaque, per-transport key and replay state for stateless challenges.
  *
  * Since: 1.0
  */
@@ -162,11 +159,11 @@ typedef struct SignetFleetRegistry {
   void *user_data;
 } SignetFleetRegistry;
 
-/* Create a challenge store. Returns NULL on OOM. */
+/* Create a challenge store. Returns NULL if crypto initialization fails. */
 /**
  * signet_challenge_store_new:
  *
- * Create a challenge store. Returns NULL on OOM.
+ * Create a challenge store. Returns NULL if crypto initialization fails.
  *
  * Returns: (transfer full) (nullable): a newly allocated object, or %NULL on failure
  *
@@ -185,16 +182,14 @@ SignetChallengeStore *signet_challenge_store_new(void);
  */
 void signet_challenge_store_free(SignetChallengeStore *cs);
 
-/* Issue a new challenge for an agent_id.
- * Returns heap-allocated 64-char hex challenge string (caller frees with g_free).
- * Returns NULL on error, invalid agent_id. */
 /**
  * signet_challenge_issue:
  * @cs: (not nullable): a #SignetChallengeStore
  * @agent_id: (not nullable): agent identifier
  * @now: current Unix time in seconds
  *
- * Issue a new challenge for an agent_id. Returns heap-allocated 64-char hex challenge string (caller frees with g_free). Returns NULL on error.
+ * Issue a stateless challenge for an agent ID. Treat the returned hex string
+ * as opaque and echo it unchanged in the signed challenge tag.
  *
  * Returns: (transfer full) (nullable): a newly allocated string, or %NULL on failure
  *
@@ -229,13 +224,12 @@ SignetAuthResult signet_auth_verify(SignetChallengeStore *cs,
                                     char **out_agent_id,
                                     char **out_pubkey_hex);
 
-/* Clean up expired challenges (older than TTL). */
 /**
  * signet_challenge_store_cleanup:
  * @cs: (not nullable): a #SignetChallengeStore
  * @now: current Unix time in seconds
  *
- * Clean up expired challenges (older than TTL).
+ * Prune consumed challenges that have reached the TTL.
  *
  * Since: 1.0
  */

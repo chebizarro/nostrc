@@ -135,7 +135,7 @@ static gpointer client(gpointer data) {
   };
 
   char *challenge = call_result(&c, "get_challenge", "known", NULL);
-  CHECK(strlen(challenge) == 64);
+  CHECK(*challenge && strspn(challenge, "0123456789abcdef") == strlen(challenge));
 
   NostrEvent *ev = nostr_event_new();
   nostr_event_set_kind(ev, SIGNET_AUTH_KIND);

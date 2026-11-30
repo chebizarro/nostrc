@@ -114,8 +114,7 @@ int main(void) {
     CHECK(redeem(port, boot_pk, ev, response) == 403);
     CHECK(!strstr(response, "bunker://")); check_standing_secret(store);
     g_free(ev); g_free(ch);
-    signet_challenge_store_cleanup(cs, time(NULL) + SIGNET_CHALLENGE_TTL_S);
-  }
+    }
   char *ev = proof(boot_sk, "never-issued", agent, "signet-bootstrap", token_hash);
   CHECK(redeem(port, boot_pk, ev, response) == 403); g_free(ev);
   char *ch = signet_challenge_issue(cs, agent, time(NULL) - SIGNET_CHALLENGE_TTL_S); CHECK(ch);
@@ -139,32 +138,18 @@ int main(void) {
   CHECK(redeem(port, wrong_pk, ev, response) == 403);
   check_standing_secret(store); free(wrong_pk); g_free(ch); g_free(ev);
 
-  /* SG-04 (security review 2026-11-29): an anonymous flood gets HTTP 429 once
-   * the per-agent issuance capacity is full, and it cannot evict the honest
-   * client's previously issued proof — the kept challenge below completes the
-   * real bootstrap path. */
-  char *kept_challenge = NULL;
-  int issued = 0, limited = 0;
-  for (int i = 0; i < 40; i++) {
-    int st = http_get(port, "/challenge?agent_id=bootstrap-agent", HEADERS, response, sizeof(response));
-    if (st == 200) {
-      issued++;
-      JsonParser *fp = parse_response(response);
-      JsonObject *fo = json_node_get_object(json_parser_get_root(fp));
-      g_free(kept_challenge);
-      kept_challenge = g_strdup(json_object_get_string_member(fo, "challenge"));
-      g_object_unref(fp);
-    } else {
-      CHECK(st == 429);
-      limited++;
-    }
-  }
-  /* Issuance succeeds at most to the per-agent capacity, then rejects 429;
-   * the kept challenge was issued before the cap filled and must stay valid. */
-  CHECK(issued >= 1 && issued <= SIGNET_CHALLENGE_MAX_PER_AGENT);
-  CHECK(limited > 0 && issued + limited == 40);
-  CHECK(kept_challenge);
-  ch = kept_challenge;
+  /* Anonymous issuance neither refuses at a cap nor invalidates the first
+   * challenge, which must still complete the real bootstrap path below. */
+  CHECK(http_get(port, "/challenge?agent_id=bootstrap-agent", HEADERS,
+                 response, sizeof(response)) == 200);
+  JsonParser *first = parse_response(response);
+  ch = g_strdup(json_object_get_string_member(
+      json_node_get_object(json_parser_get_root(first)), "challenge"));
+  g_object_unref(first);
+  CHECK(ch);
+  for (int i = 0; i < 40; i++)
+    CHECK(http_get(port, "/challenge?agent_id=bootstrap-agent", HEADERS,
+                   response, sizeof(response)) == 200);
   JsonParser *parser = NULL;
   JsonObject *obj = NULL;
   ev = proof(boot_sk, ch, agent, "signet-bootstrap", token_hash);
@@ -210,7 +195,6 @@ int main(void) {
   sodium_bin2hex(token_hash, sizeof(token_hash), hash, sizeof(hash));
   CHECK(!signet_store_put_bootstrap_token(store, token_hash, agent, boot_pk,
                                          time(NULL), time(NULL) + 600));
-  signet_challenge_store_cleanup(cs, time(NULL) + SIGNET_CHALLENGE_TTL_S);
   cfg.bunker_pubkey_hex = NULL;
   bs = signet_bootstrap_server_new(&cfg); CHECK(bs && !signet_bootstrap_server_start(bs));
   port = signet_bootstrap_server_bound_port(bs); CHECK(port);

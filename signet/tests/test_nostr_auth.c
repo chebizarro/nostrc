@@ -3,7 +3,7 @@
  * test_nostr_auth.c - Tests for SignetChallengeStore: issuance, TTL, cleanup.
  */
 
-#include "signet/nostr_auth.h"
+#include "../src/nostr_auth_private.h"
 
 #include <nostr-event.h>
 #include <nostr-keys.h>
@@ -37,9 +37,9 @@ static char *tf_get_pubkey(const char *agent, void *ud) {
 }
 
 /* Build and sign a kind-28100 auth event with the given tags. */
-static char *build_auth_event(const char *sk_hex, int kind, const char *challenge,
-                              const char *agent_id, const char *purpose,
-                              int64_t created_at) {
+static char *build_auth_event_with_token(const char *sk_hex, int kind,
+    const char *challenge, const char *agent_id, const char *purpose,
+    const char *token, int64_t created_at) {
   NostrEvent *evt = nostr_event_new();
   if (!evt) return NULL;
   nostr_event_set_kind(evt, kind);
@@ -49,10 +49,18 @@ static char *build_auth_event(const char *sk_hex, int kind, const char *challeng
   if (challenge) nostr_tags_append(tags, nostr_tag_new("challenge", challenge, NULL));
   if (agent_id)  nostr_tags_append(tags, nostr_tag_new("agent", agent_id, NULL));
   if (purpose)   nostr_tags_append(tags, nostr_tag_new("purpose", purpose, NULL));
+  if (token)     nostr_tags_append(tags, nostr_tag_new("token", token, NULL));
   nostr_event_set_tags(evt, tags);
   char *json = (nostr_event_sign(evt, sk_hex) == 0) ? nostr_event_serialize_compact(evt) : NULL;
   nostr_event_free(evt);
   return json;
+}
+
+static char *build_auth_event(const char *sk_hex, int kind, const char *challenge,
+                              const char *agent_id, const char *purpose,
+                              int64_t created_at) {
+  return build_auth_event_with_token(sk_hex, kind, challenge, agent_id, purpose,
+                                     NULL, created_at);
 }
 
 /* Corrupt one hex char of the "sig" field to invalidate the signature. */
@@ -114,6 +122,7 @@ static void test_verify_negatives(void) {
     char *ev = build_auth_event(sk, SIGNET_AUTH_KIND, ch, "a", "signet-auth", now);
     char *bad = tamper_sig(ev);
     CHECK(signet_auth_verify(cs, &fl, bad, now, NULL, NULL) == SIGNET_AUTH_ERR_BAD_SIGNATURE);
+    CHECK(signet_auth_verify(cs, &fl, ev, now, NULL, NULL) == SIGNET_AUTH_OK);
     g_free(bad); g_free(ev); g_free(ch); signet_challenge_store_free(cs);
   }
 
@@ -171,6 +180,8 @@ static void test_verify_negatives(void) {
     SignetFleetRegistry fl = { tf_in_fleet, tf_denied, tf_get_pubkey, &fc };
     char *ev = build_auth_event(sk, SIGNET_AUTH_KIND, ch, "a", "signet-auth", now);
     CHECK(signet_auth_verify(cs, &fl, ev, now, NULL, NULL) == SIGNET_AUTH_ERR_DENIED);
+    fc.denied = false;
+    CHECK(signet_auth_verify(cs, &fl, ev, now, NULL, NULL) == SIGNET_AUTH_OK);
     g_free(ev); g_free(ch); signet_challenge_store_free(cs);
   }
 
@@ -182,6 +193,8 @@ static void test_verify_negatives(void) {
     SignetFleetRegistry fl = { tf_in_fleet, tf_denied, tf_get_pubkey, &fc };
     char *ev = build_auth_event(sk, SIGNET_AUTH_KIND, ch, "a", "signet-auth", now);
     CHECK(signet_auth_verify(cs, &fl, ev, now, NULL, NULL) == SIGNET_AUTH_ERR_PUBKEY_MISMATCH);
+    fc.wrong_pubkey = false;
+    CHECK(signet_auth_verify(cs, &fl, ev, now, NULL, NULL) == SIGNET_AUTH_OK);
     g_free(ev); g_free(ch); signet_challenge_store_free(cs);
   }
 
@@ -192,6 +205,8 @@ static void test_verify_negatives(void) {
     SignetFleetRegistry fl = { tf_in_fleet, tf_denied, tf_get_pubkey, &fc };
     char *ev = build_auth_event(sk, SIGNET_AUTH_KIND, ch, "unknown", "signet-auth", now);
     CHECK(signet_auth_verify(cs, &fl, ev, now, NULL, NULL) == SIGNET_AUTH_ERR_NOT_IN_FLEET);
+    fc.pubkey = pk;
+    CHECK(signet_auth_verify(cs, &fl, ev, now, NULL, NULL) == SIGNET_AUTH_OK);
     g_free(ev); g_free(ch); signet_challenge_store_free(cs);
   }
   free(pk); free(sk);
@@ -203,54 +218,77 @@ static void test_verify_negatives(void) {
 static void test_challenge_limits(void) {
   SignetChallengeStore *cs = signet_challenge_store_new();
   const int64_t now = 1700000000;
-  for (int i = 0; i < 4; i++) {
-    char *ch = signet_challenge_issue(cs, "limited", now); CHECK(ch); g_free(ch);
+  char *honest = signet_challenge_issue(cs, "honest", now); CHECK(honest);
+  for (int i = 0; i < 5000; i++) {
+    char *ch = signet_challenge_issue(cs, "honest", now); CHECK(ch);
+    g_free(ch);
+    char id[32];
+    g_snprintf(id, sizeof(id), "agent-%d", i);
+    ch = signet_challenge_issue(cs, id, now); CHECK(ch);
+    g_free(ch);
   }
-  char *replacement = signet_challenge_issue(cs, "limited", now); CHECK(replacement); g_free(replacement);
-  for (int i = 4; i < 1024; i++) {
-    char *id = g_strdup_printf("agent-%d", i);
-    char *ch = signet_challenge_issue(cs, id, now); CHECK(ch);
-    g_free(ch); g_free(id);
-  }
-  replacement = signet_challenge_issue(cs, "over-global-limit", now); CHECK(replacement); g_free(replacement);
+  char *sk = nostr_key_generate_private(); CHECK(sk);
+  char *ev = build_auth_event(sk, SIGNET_AUTH_KIND, honest, "honest", "signet-auth", now);
+  CHECK(signet_auth_verify(cs, NULL, ev, now, NULL, NULL) == SIGNET_AUTH_OK);
+  CHECK(signet_auth_verify(cs, NULL, ev, now, NULL, NULL) == SIGNET_AUTH_ERR_CHALLENGE_REPLAYED);
+  g_free(honest); g_free(ev); free(sk);
+
+  CHECK(!signet_challenge_issue(cs, "honest", -1));
   CHECK(!signet_challenge_issue(cs, "", now));
   char too_long[130]; memset(too_long, 'x', sizeof(too_long) - 1);
   too_long[sizeof(too_long) - 1] = 0;
   CHECK(!signet_challenge_issue(cs, too_long, now));
 
-  /* At the TTL boundary issuance recovers space, without evicting live proofs. */
-  char *ch = signet_challenge_issue(cs, "limited", now + SIGNET_CHALLENGE_TTL_S);
-  CHECK(ch); g_free(ch);
   signet_challenge_store_free(cs);
   printf("test_challenge_limits: PASS\n");
 }
 
-static void test_challenge_replacement(void) {
+static void test_challenge_binding(void) {
   SignetChallengeStore *cs = signet_challenge_store_new();
+  SignetChallengeStore *other = signet_challenge_store_new();
   char *sk = nostr_key_generate_private(); CHECK(sk);
   const int64_t now = 1700000000;
-  char *challenges[5];
-  for (int i = 0; i < 5; i++) {
-    /* Same second: eviction must follow issuance order, not hash-table order. */
-    challenges[i] = signet_challenge_issue(cs, "honest", now); CHECK(challenges[i]);
-  }
-  char *ev = build_auth_event(sk, SIGNET_AUTH_KIND, challenges[0], "honest", "signet-auth", now);
-  CHECK(signet_auth_verify(cs, NULL, ev, now, NULL, NULL) == SIGNET_AUTH_ERR_CHALLENGE_MISMATCH);
-  g_free(ev);
-  ev = build_auth_event(sk, SIGNET_AUTH_KIND, challenges[1], "honest", "signet-auth", now);
-  CHECK(signet_auth_verify(cs, NULL, ev, now, NULL, NULL) == SIGNET_AUTH_OK); g_free(ev);
-  /* A consumed entry must not evict another pending proof on the next issue. */
-  char *next = signet_challenge_issue(cs, "honest", now); CHECK(next); g_free(next);
-  ev = build_auth_event(sk, SIGNET_AUTH_KIND, challenges[2], "honest", "signet-auth", now);
-  CHECK(signet_auth_verify(cs, NULL, ev, now, NULL, NULL) == SIGNET_AUTH_OK); g_free(ev);
-  for (int i = 0; i < 5; i++) g_free(challenges[i]);
-  free(sk); signet_challenge_store_free(cs);
-  puts("test_challenge_replacement: PASS");
+  char *ch = signet_challenge_issue(cs, "honest", now); CHECK(ch);
+  char *ev = build_auth_event(sk, SIGNET_AUTH_KIND, ch, "honest", "signet-auth", now);
+  CHECK(signet_auth_verify(other, NULL, ev, now, NULL, NULL) == SIGNET_AUTH_ERR_CHALLENGE_MISMATCH);
+  CHECK(signet_auth_verify(cs, NULL, ev, now - 1, NULL, NULL) == SIGNET_AUTH_ERR_CHALLENGE_EXPIRED);
+  CHECK(signet_auth_verify(cs, NULL, ev, now + SIGNET_CHALLENGE_TTL_S, NULL, NULL) ==
+        SIGNET_AUTH_ERR_CHALLENGE_EXPIRED);
+
+  char *wrong_agent = build_auth_event(sk, SIGNET_AUTH_KIND, ch, "other", "signet-auth", now);
+  CHECK(signet_auth_verify(cs, NULL, wrong_agent, now, NULL, NULL) == SIGNET_AUTH_ERR_CHALLENGE_MISMATCH);
+  g_free(wrong_agent);
+  char *tampered = g_strdup(ch);
+  size_t last = strlen(tampered) - 1;
+  tampered[last] = tampered[last] == '0' ? '1' : '0'; /* final nibble of the MAC */
+  char *bad = build_auth_event(sk, SIGNET_AUTH_KIND, tampered, "honest", "signet-auth", now);
+  CHECK(signet_auth_verify(cs, NULL, bad, now, NULL, NULL) == SIGNET_AUTH_ERR_CHALLENGE_MISMATCH);
+  g_free(bad); g_free(tampered);
+
+  CHECK(signet_auth_verify(cs, NULL, ev, now + SIGNET_CHALLENGE_TTL_S - 1, NULL, NULL) == SIGNET_AUTH_OK);
+  signet_challenge_store_cleanup(cs, now - 1);
+  CHECK(signet_auth_verify(cs, NULL, ev, now, NULL, NULL) == SIGNET_AUTH_ERR_CHALLENGE_REPLAYED);
+  g_free(ch); g_free(ev); free(sk);
+  signet_challenge_store_free(other); signet_challenge_store_free(cs);
+  puts("test_challenge_binding: PASS");
 }
 
-static gboolean cleanup_watchdog(gpointer data) {
-  *(bool *)data = true;
-  return G_SOURCE_REMOVE;
+static void test_bootstrap_binding_before_consume(void) {
+  SignetChallengeStore *cs = signet_challenge_store_new();
+  char *sk = nostr_key_generate_private(); CHECK(sk);
+  char *pk = nostr_key_get_public(sk); CHECK(pk);
+  const int64_t now = 1700000000;
+  char *ch = signet_challenge_issue(cs, "agent", now); CHECK(ch);
+  char *ev = build_auth_event_with_token(sk, SIGNET_AUTH_KIND, ch, "agent",
+                                         "signet-bootstrap", "token-hash", now);
+  CHECK(signet_bootstrap_auth_verify(cs, ev, now, "agent", pk, "different-hash") ==
+        SIGNET_AUTH_ERR_INVALID_EVENT);
+  CHECK(signet_bootstrap_auth_verify(cs, ev, now, "agent", pk, "token-hash") == SIGNET_AUTH_OK);
+  CHECK(signet_bootstrap_auth_verify(cs, ev, now, "agent", pk, "token-hash") ==
+        SIGNET_AUTH_ERR_CHALLENGE_REPLAYED);
+  g_free(ch); g_free(ev); free(pk); free(sk);
+  signet_challenge_store_free(cs);
+  puts("test_bootstrap_binding_before_consume: PASS");
 }
 
 static void test_challenge_periodic_cleanup(void) {
@@ -261,14 +299,16 @@ static void test_challenge_periodic_cleanup(void) {
   CHECK(ch);
   char *ev = build_auth_event(sk, SIGNET_AUTH_KIND, ch, "idle", "signet-auth", now);
   CHECK(ev);
-  /* Dispatch the store's periodic source, not another issuance or explicit cleanup. */
-  bool timed_out = false;
-  guint watchdog = g_timeout_add_seconds(8, cleanup_watchdog, &timed_out);
-  CHECK(g_main_context_iteration(NULL, TRUE));
-  CHECK(!timed_out);
-  g_source_remove(watchdog);
-  CHECK(signet_auth_verify(cs, NULL, ev, time(NULL), NULL, NULL) ==
-        SIGNET_AUTH_ERR_CHALLENGE_MISMATCH);
+  int64_t issued_at = now - SIGNET_CHALLENGE_TTL_S;
+  CHECK(signet_auth_verify(cs, NULL, ev, issued_at, NULL, NULL) == SIGNET_AUTH_OK);
+  CHECK(signet_auth_verify(cs, NULL, ev, issued_at, NULL, NULL) == SIGNET_AUTH_ERR_CHALLENGE_REPLAYED);
+  /* Dispatch the store's actual periodic source, without waiting 5 seconds. */
+  GSource *source = g_main_context_find_source_by_user_data(NULL, cs);
+  CHECK(source);
+  g_source_set_ready_time(source, 0);
+  CHECK(g_main_context_iteration(NULL, FALSE));
+  /* Pretend the clock rolled back after pruning: the proof must stay retired. */
+  CHECK(signet_auth_verify(cs, NULL, ev, issued_at, NULL, NULL) == SIGNET_AUTH_ERR_CHALLENGE_EXPIRED);
   g_free(ev); g_free(ch); free(sk);
   signet_challenge_store_free(cs);
   printf("test_challenge_periodic_cleanup: PASS\n");
@@ -281,10 +321,10 @@ static void test_challenge_issue(void) {
   int64_t now = (int64_t)time(NULL);
   char *c1 = signet_challenge_issue(cs, "agent-1", now);
   CHECK(c1 != NULL);
-  CHECK(strlen(c1) == 64); /* 32 bytes → 64 hex chars */
+  CHECK(*c1 && strspn(c1, "0123456789abcdef") == strlen(c1));
 
   /* A second challenge for same agent should be different. */
-  char *c2 = signet_challenge_issue(cs, "agent-1", now + 1);
+  char *c2 = signet_challenge_issue(cs, "agent-1", now);
   CHECK(c2 != NULL);
   CHECK(strcmp(c1, c2) != 0);
 
@@ -309,27 +349,34 @@ static void test_challenge_different_agents(void) {
   printf("test_challenge_different_agents: PASS\n");
 }
 
-static void test_challenge_cleanup(void) {
+static void test_challenge_consumed_capacity(void) {
   SignetChallengeStore *cs = signet_challenge_store_new();
-  int64_t now = 1000000;
-
-  /* Issue challenges at 'now'. */
-  char *c1 = signet_challenge_issue(cs, "cleanup-a", now);
-  char *c2 = signet_challenge_issue(cs, "cleanup-b", now);
-  CHECK(c1 != NULL && c2 != NULL);
-  g_free(c1);
-  g_free(c2);
-
-  /* Cleanup with a time far in the future should purge them. */
-  signet_challenge_store_cleanup(cs, now + SIGNET_CHALLENGE_TTL_S + 10);
-
-  /* Issuing again should still work (store is functional after cleanup). */
-  char *c3 = signet_challenge_issue(cs, "cleanup-a", now + SIGNET_CHALLENGE_TTL_S + 20);
-  CHECK(c3 != NULL);
-  g_free(c3);
-
+  char *sk = nostr_key_generate_private(); CHECK(sk);
+  char *pk = nostr_key_get_public(sk); CHECK(pk);
+  FleetCtx fc = { pk, true, false, false };
+  SignetFleetRegistry fl = { tf_in_fleet, tf_denied, tf_get_pubkey, &fc };
+  const int64_t issued_at = 1700000000;
+  const int64_t now = issued_at + SIGNET_CHALLENGE_TTL_S - 1;
+  char *first = NULL;
+  /* Fill the defensive replay bound using successful, authorized proofs. */
+  for (int i = 0; i < 4096; i++) {
+    char *ch = signet_challenge_issue(cs, "agent", issued_at); CHECK(ch);
+    char *ev = build_auth_event(sk, SIGNET_AUTH_KIND, ch, "agent", "signet-auth", now);
+    CHECK(signet_auth_verify(cs, &fl, ev, now, NULL, NULL) == SIGNET_AUTH_OK);
+    if (i == 0) first = ev;
+    else g_free(ev);
+    g_free(ch);
+  }
+  char *ch = signet_challenge_issue(cs, "agent", now); CHECK(ch);
+  char *ev = build_auth_event(sk, SIGNET_AUTH_KIND, ch, "agent", "signet-auth", now);
+  CHECK(signet_auth_verify(cs, &fl, ev, now, NULL, NULL) == SIGNET_AUTH_ERR_INTERNAL);
+  CHECK(signet_auth_verify(cs, &fl, first, now, NULL, NULL) == SIGNET_AUTH_ERR_CHALLENGE_REPLAYED);
+  /* Once old challenges hit their issuance TTL, the refused proof can pass. */
+  CHECK(signet_auth_verify(cs, &fl, ev, now + 1, NULL, NULL) == SIGNET_AUTH_OK);
+  CHECK(signet_auth_verify(cs, &fl, first, now, NULL, NULL) == SIGNET_AUTH_ERR_CHALLENGE_EXPIRED);
+  g_free(ch); g_free(ev); g_free(first); free(pk); free(sk);
   signet_challenge_store_free(cs);
-  printf("test_challenge_cleanup: PASS\n");
+  puts("test_challenge_consumed_capacity: PASS");
 }
 
 /* ----------------------------- Auth verify error paths ------------------- */
@@ -397,11 +444,12 @@ static void test_null_safety(void) {
 int main(void) {
   test_null_safety();
   test_challenge_limits();
-  test_challenge_replacement();
+  test_challenge_binding();
+  test_bootstrap_binding_before_consume();
   test_challenge_periodic_cleanup();
   test_challenge_issue();
   test_challenge_different_agents();
-  test_challenge_cleanup();
+  test_challenge_consumed_capacity();
   test_verify_null_inputs();
   test_verify_valid_and_replay();
   test_verify_negatives();

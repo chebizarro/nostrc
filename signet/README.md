@@ -87,9 +87,10 @@ it must bind the token hash to an already-provisioned `agent_id` and the client'
 
 1. Fetch `GET /challenge?agent_id=<id>` over the configured TLS proxy. IDs must be
    provisioned, nonempty, and at most 128 bytes. Challenges expire after 30 seconds.
-   The store replaces the oldest pending proof above four per agent or 1,024
-   globally; consumed proofs do not occupy those budgets. Issuance and a five-second main-loop
-   cleanup source prune expired entries, even during idle periods.
+   Echo the opaque hex string unchanged. Issuance is stateless: it neither
+   fills a quota nor invalidates other challenges. Only verified redemptions
+   enter the per-transport replay set, which a five-second cleanup source prunes.
+   Outstanding challenges do not survive a daemon restart.
 2. Sign a `SIGNET_AUTH_KIND` event with the bootstrap private key, empty content,
    and tags `[["challenge", "<hex>"], ["agent", "<id>"],
    ["purpose", "signet-bootstrap"], ["token", "<SHA256(raw token) hex>"]]`.
@@ -164,7 +165,7 @@ Operator → provision → secret-bearing bunker URI → client pairing (no HTTP
 | **Bootstrap Server** | HTTP endpoints for agent onboarding                            |
 | **Session Broker**   | Exchanges stored credentials for session tokens                |
 | **Deny List**        | SQLCipher-backed pubkey deny list for revocation               |
-| **Challenge Store**  | In-memory challenge management with TTL cleanup                |
+| **Challenge Store**  | Stateless HMAC challenges with bounded in-memory replay protection |
 | **Replay Cache**     | Rolling window replay protection                               |
 
 ## Quick Start
