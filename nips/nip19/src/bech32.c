@@ -65,6 +65,7 @@ static int verify_checksum(const char *hrp, const uint8_t *data, size_t data_len
     uint32_t pm = polymod(vals, n);
     free(exp);
     secure_wipe(vals, n); /* workspace may hold 5-bit secret material (nsec) */
+    free(vals);
     return pm == 1 ? 0 : -1;
 }
 
@@ -81,6 +82,7 @@ static int create_checksum(const char *hrp, const uint8_t *data, size_t data_len
     uint32_t pm = polymod(vals, n) ^ 1;
     free(exp);
     secure_wipe(vals, n);
+    free(vals);
     for (int i = 0; i < 6; ++i) out[i] = (pm >> (5 * (5 - i))) & 31;
     return 0;
 }
