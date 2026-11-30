@@ -62,8 +62,12 @@ LABEL org.opencontainers.image.source=$SOURCE_URL \
       org.opencontainers.image.version=$VERSION \
       org.opencontainers.image.created=$CREATED \
       org.opencontainers.image.licenses=MIT
+# Apply Debian security updates published after the pinned base digest (e.g.
+# CVE-2026-124851 in libzstd1); runtime-packages.txt records the result.
 RUN case "$SIGNET_PASSKEYS" in ON|OFF) ;; *) exit 1;; esac \
- && apt-get update && apt-get install -y --no-install-recommends \
+ && apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends upgrade \
+ && apt-get install -y --no-install-recommends \
     libglib2.0-0t64 libjson-glib-1.0-0 libjansson4 libssl3t64 libsqlcipher1 \
     libsodium23 libmicrohttpd12t64 libsecp256k1-2 libnsync1t64 libwebsockets19t64 \
     libcurl4t64 ca-certificates curl sqlcipher \
