@@ -632,6 +632,15 @@ Two pair sessions failed with Codex provider lifecycle errors ("session not read
 - Verified SG-01 at store.c:3208-3232 (unfenced identities sign with currently-stored key regardless of session-proved key): **confirmed**.
 - **LN-11 RESOLVED to dead code:** `relay_optimized.c` is absent from libnostr/CMakeLists.txt (explicit source list, lines 50-80) and meson.build; `optimized_message_loop` has no header declaration and zero callers repo-wide (12,190 files searched). `assume_valid=true` is set by simplepool.c:1055 and 4 nostr-gobject sites, but the compiled relay.c message_loop never reads it for network events (relay.c:1754-1769 comment + code). Removed from the vulnerability register; retained as an informational landmine note.
 
+### Phase 8 — Fix batch 4 landed (nostrc-b207v, 2026-11-30)
+SG-01..07 fixed in signet (working tree): TCP session signing bound to the session-proved pubkey inside custody (rotation returns Unauthenticated); separate hard-capped unpaired NIP-46 replay budget + daemon wiring; TCP admission cap (64) + 30 s pre-auth expiry sweep; challenge issuance rejects at capacity (429) instead of evicting live proofs; bootstrap plaintext wipe; replay config range validation + constructor wrap guard; CTAP-HID fragment 5 s deadline. Version: signet stays 0.10.0 Unreleased (manifest entry). Verification: selection:signet 11/12 (1 failure = deployment_contract, missing python3-jsonschema capability — environmental, fails visibly per policy); all daemon integration tests pass (daemon_startup, dbus_tcp_daemon, dbus_tcp_authorized, dbus_credential_grants, backend_admission, memory_hardening, lease_prune); ASan clean on bootstrap_security/bootstrap_wipe/challenge_transports/dbus_tcp_authorized. Tests asserting the old challenge-eviction contract were updated to the rejection contract (flood → 429s; pre-flood proofs still authenticate). Residual noted in bead: pairing-admission traffic shares the unpaired budget (pairing DoS bounded to that class), and an id seen pre-pairing can execute once post-pairing (no cross-class contains API in the replay cache).
+
+### Phase 7 — Fix batch 3 landed (nostrc-m1z51, 2026-11-30)
+GOBJ-01..07 fixed in nostr-gobject (working tree): pool watcher weak-ref binding; deprecated publish_async owned event snapshot + cancellation check; gnostr_relay_publish core pin under core_lock + worker-runtime registration (fails G_IO_ERROR_CLOSED when closed); duplicate-before-replace in bip39/nip49/nip46-client setters; secure_wipe across NIP-49/NIP-19 secret paths incl. error paths; GError redaction for pairing URI + all 8 NIP-19 decode branches; NIP-11 size check in size_t, fail-closed on serialization failure. Version: nostr-gobject stays 3.1.0 Unreleased (manifest entry). Verification: 16/17 nostr-gobject ctest pass; the one failure (test_nostr_gobject_integ_event_flow SIGTRAP) was investigated to root cause: a latent third_party/nostrdb writer-thread double-free (nostrdb.c:8132) exposed — not authored — by batch-1 heap layout changes, confirmed via stash test and a pre-batch-1 worktree build; ASan trace captured; tracked as nostrc-y3myb. ASan+UBSan clean on relay_connect, relay_teardown, nip19, lifecycle_leaks, worker_shutdown, event binaries (incl. /pool/multi-sub/outlives-pool covering GOBJ-01).
+
+### Phase 6 — Fix batch 2 landed (nostrc-tjlmf, 2026-11-30)
+LN-05/06/07/08/09/10/13 + LN-11 cleanup fixed (working tree): bech32 hardening (input cap 4096, alloc checks, 5-bit symbol validation, immutable lookup replacing the racy lazy rev-table); TLV strictness in all four NIP-19 decoders (dangling/truncated rejects, required fields, NUL rejection, unsigned kind); nip46_session set_secret dup-first + secure_wipe; nip17 unwrap key/plaintext wipes (both unwrappers); nip49 scrypt budget 1 GiB (log_n ≤ 20) on both decrypt variants; nip44 decrypt entry caps (MAX_WIRE 65,603 / MAX_B64 87,472); nostr_tags_get_all/filter_out deep-copy (LN-13); relay_optimized.c deleted (LN-11). Versions: nip19 0.2.0, nip44 0.1.1, nip17 0.1.1, nip46 0.2.2, libnostr 2.5.0 — all stay Unreleased (manifest entry added). Verification: nip19/nip44/nip49/nip17/nip46/libnostr suites pass (120 tests incl. nip55l_nip44_b64 and gnostr-test-nip46-e2e downstream consumers); ASan+UBSan clean on nip19 + parsing suites; new regression cases (7 TLV/bech32 strictness cases, LN-13 free-both-orders).
+
 ### Phase 5 — Fix batch 1 landed (nostrc-c8vr2, 2026-11-30)
 LN-01/02/03/04/12 fixed in libnostr (working tree; pending commit at time of writing):
 - LN-01: invalid-signature author ban machinery removed from relay.c + relay-private.h (private helpers only; exported `nostr_limit_invalidsig_*` getters retained for ABI; `event_invalidsig_record` metric renamed `event_validation_rejected`, `event_ban_drop` gone).
@@ -694,33 +703,33 @@ void nostr_tags_free_shallow(NostrTags *tags) { /* borrowed elements */
 
 | # | Sev | CWE | Component | Defect | Detail |
 |---|-----|-----|-----------|--------|--------|
-| SG-01 | Medium | CWE-613 | signet | TCP session signs with replacement key after identity rotation | Investigator Findings: signet |
-| SG-02 | Medium | CWE-770 | signet | Unpaired relay senders consume shared signing replay budget | " |
-| SG-03 | Medium | CWE-770 | signet | Anonymous TCP peers retained without admission bound | " |
-| SG-04 | Medium | CWE-400 | signet | New unauthenticated challenges evict outstanding live proofs | " |
+| SG-01 | Medium | CWE-613 | signet | TCP session signs with replacement key after identity rotation — **FIXED (nostrc-b207v)** | Investigator Findings: signet |
+| SG-02 | Medium | CWE-770 | signet | Unpaired relay senders consume shared signing replay budget — **FIXED (nostrc-b207v)** | " |
+| SG-03 | Medium | CWE-770 | signet | Anonymous TCP peers retained without admission bound — **FIXED (nostrc-b207v)** | " |
+| SG-04 | Medium | CWE-400 | signet | New unauthenticated challenges evict outstanding live proofs — **FIXED (nostrc-b207v)** | " |
 | LN-01 | Medium | CWE-345 | libnostr | Invalid events poison local author ban via claimed pubkey — **FIXED (nostrc-c8vr2)** | Investigator Findings: libnostr + nips |
 | LN-02 | Medium | CWE-158 | libnostr | Decoded \\u0000 stored in JSON string; canonicalizer authenticates prefix only — **FIXED (nostrc-c8vr2)** | " |
 | LN-04 | Medium | CWE-476/401 | libnostr | Tag serializers crash/leak on allocation failure; realloc-loses-pointer — **FIXED (nostrc-c8vr2)** | " |
-| LN-05 | Medium | CWE-476 | nips/nip19 | Bech32 decode dereferences unchecked allocations on attacker text | " |
-| LN-08 | Medium | CWE-400 | nips/nip49 | Untrusted ncryptsec controls scrypt cost (log_n ≤ 31) pre-auth | " |
+| LN-05 | Medium | CWE-476 | nips/nip19 | Bech32 decode dereferences unchecked allocations on attacker text — **FIXED (nostrc-tjlmf)** | " |
+| LN-08 | Medium | CWE-400 | nips/nip49 | Untrusted ncryptsec controls scrypt cost (log_n ≤ 31) pre-auth — **FIXED (nostrc-tjlmf)** | " |
 | LN-12 | Medium | CWE-400 | libnostr | Pre-auth quadratic tag serialization (above) — **FIXED (nostrc-c8vr2)** | this section |
-| GOBJ-01 | Medium | CWE-416 | nostr-gobject | Relay watcher callback outlives pool (stale `self`) | Investigator Findings: nostr-gobject |
-| GOBJ-02 | Medium | CWE-416 | nostr-gobject | Legacy async publish retains no event reference | " |
-| GOBJ-03 | Medium | CWE-362/416 | nostr-gobject | Publish races relay dispose/shutdown (unpinned core pointer) | " |
-| GOBJ-04 | Medium | CWE-416 | nostr-gobject | Setter frees aliased buffer before duplicating (bip39/nip49/nip46) | " |
-| SG-05 | Low | CWE-244 | signet | Bootstrap handoff leaves plaintext pairing material in freed heap | signet section |
-| SG-06 | Low | CWE-195 | signet | Negative replay config values become huge unsigned limits | " |
+| GOBJ-01 | Medium | CWE-416 | nostr-gobject | Relay watcher callback outlives pool (stale `self`) — **FIXED (nostrc-m1z51)** | Investigator Findings: nostr-gobject |
+| GOBJ-02 | Medium | CWE-416 | nostr-gobject | Legacy async publish retains no event reference — **FIXED (nostrc-m1z51)** | " |
+| GOBJ-03 | Medium | CWE-362/416 | nostr-gobject | Publish races relay dispose/shutdown (unpinned core pointer) — **FIXED (nostrc-m1z51)** | " |
+| GOBJ-04 | Medium | CWE-416 | nostr-gobject | Setter frees aliased buffer before duplicating (bip39/nip49/nip46) — **FIXED (nostrc-m1z51)** | " |
+| SG-05 | Low | CWE-244 | signet | Bootstrap handoff leaves plaintext pairing material in freed heap — **FIXED (nostrc-b207v)** | signet section |
+| SG-06 | Low | CWE-195 | signet | Negative replay config values become huge unsigned limits — **FIXED (nostrc-b207v)** | " |
 | LN-03 | Low | CWE-158 | libnostr | Receive path truncates at raw embedded NUL — **FIXED (nostrc-c8vr2)** | libnostr+nips section |
-| LN-06 | Low | CWE-362 | nips/nip19 | Bech32 reverse table published before init (first-call race) | " |
-| LN-07 | Low | CWE-20/758 | nips/nip19 | Malformed TLV accepted; signed-shift kind parsing | " |
-| LN-09 | Low | CWE-400 | nips/nip44 | Oversized inputs admitted into base64 decode + MAC work | " |
-| LN-10 | Low | CWE-244/14 | nips + libnostr | Private-key representations freed without reliable wipe (memset elidable) | " |
-| LN-13 | Low | CWE-415 | libnostr | Tag filter collections alias + double-free (above) | this section |
-| GOBJ-05 | Low | CWE-244/14 | nostr-gobject | Key material not reliably erased (nsec/bip39/nip49) | nostr-gobject section |
-| GOBJ-06 | Low | CWE-209 | nostr-gobject | Pairing URI / key material echoed verbatim in GError text | " |
-| GOBJ-07 | Low | CWE-197 | nostr-gobject | Relay message-limit check narrows size_t to int | " |
-| SG-07 | SUSPECTED · Low | CWE-400 | signet | Abandoned CTAP-HID fragments occupy slots (stock daemon config blocks this) | signet section |
-| LN-11 | REMOVED | CWE-347 | libnostr | `relay_optimized.c` assume_valid bypass — **dead code, not compiled** (see note) | below |
+| LN-06 | Low | CWE-362 | nips/nip19 | Bech32 reverse table published before init (first-call race) — **FIXED (nostrc-tjlmf)** | " |
+| LN-07 | Low | CWE-20/758 | nips/nip19 | Malformed TLV accepted; signed-shift kind parsing — **FIXED (nostrc-tjlmf)** | " |
+| LN-09 | Low | CWE-400 | nips/nip44 | Oversized inputs admitted into base64 decode + MAC work — **FIXED (nostrc-tjlmf)** | " |
+| LN-10 | Low | CWE-244/14 | nips + libnostr | Private-key representations freed without reliable wipe (memset elidable) — **FIXED (nostrc-tjlmf)** | " |
+| LN-13 | Low | CWE-415 | libnostr | Tag filter collections alias + double-free (above) — **FIXED (nostrc-tjlmf)** | this section |
+| GOBJ-05 | Low | CWE-244/14 | nostr-gobject | Key material not reliably erased (nsec/bip39/nip49) — **FIXED (nostrc-m1z51)** | nostr-gobject section |
+| GOBJ-06 | Low | CWE-209 | nostr-gobject | Pairing URI / key material echoed verbatim in GError text — **FIXED (nostrc-m1z51)** | " |
+| GOBJ-07 | Low | CWE-197 | nostr-gobject | Relay message-limit check narrows size_t to int — **FIXED (nostrc-m1z51)** | " |
+| SG-07 | SUSPECTED · Low | CWE-400 | signet | Abandoned CTAP-HID fragments occupy slots — **hardening landed (nostrc-b207v)** | signet section |
+| LN-11 | REMOVED | CWE-347 | libnostr | `relay_optimized.c` assume_valid bypass — dead code; **file deleted (nostrc-tjlmf)** | below |
 
 **LN-11 landmine note (Informational):** `relay_optimized.c` is excluded from CMake/meson builds and `optimized_message_loop` has no callers, so its `verified = r->assume_valid || …` bypass (relay_optimized.c:266) is unreachable today. But `assume_valid=true` is set on live relays by `simplepool.c:1055` and four nostr-gobject sites (nostr_relay.c:618, nostr_simple_pool.c:527/745/1068) — if the file is ever added to a build, network signature verification is silently skipped. **Delete relay_optimized.c or #if 0 it with a build-breaking comment; do not leave it one CMake line away from a critical bypass.** The 2026-04-29 protocol audit's F01 (shared dispatch) was never completed.
 
