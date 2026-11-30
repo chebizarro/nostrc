@@ -14,6 +14,7 @@
 
 /* NIP-49 GLib thin wrapper (provides GError-based API + NFKC setup) */
 #include "nostr/nip49/nip49_g.h"
+#include "secure_buf.h" /* secure_wipe (GOBJ-05) */
 /* Core NIP-49 for security enum */
 #include "nostr/nip49/nip49.h"
 
@@ -176,6 +177,7 @@ gnostr_nip49_encrypt(GNostrNip49 *self,
     /* Convert hex to raw 32 bytes */
     guint8 privkey32[32];
     if (!hex_to_bytes_nip49(privkey_hex, privkey32, 32)) {
+        secure_wipe(privkey32, sizeof(privkey32)); /* GOBJ-05: partial conversion */
         g_set_error(error,
                     NOSTR_ERROR,
                     NOSTR_ERROR_INVALID_KEY,
@@ -191,8 +193,8 @@ gnostr_nip49_encrypt(GNostrNip49 *self,
                                          &ncryptsec,
                                          error);
 
-    /* Wipe raw key material */
-    memset(privkey32, 0, sizeof(privkey32));
+    /* GOBJ-05: non-elidable wipe of raw key material */
+    secure_wipe(privkey32, sizeof(privkey32));
 
     if (!ok)
         return NULL;
@@ -238,12 +240,17 @@ gnostr_nip49_decrypt(GNostrNip49 *self,
     /* Convert to hex */
     gchar *hex = bytes_to_hex_nip49(privkey32, 32);
 
-    /* Wipe raw key material */
-    memset(privkey32, 0, sizeof(privkey32));
+    /* GOBJ-05 (security review 2026-11-29): non-elidable wipe of raw key
+     * material (memset before free/return is a removable dead store). */
+    secure_wipe(privkey32, sizeof(privkey32));
+
+    /* GOBJ-04: duplicate before replacing — ncryptsec may alias the value
+     * returned by gnostr_nip49_get_ncryptsec(). */
+    gchar *replacement = g_strdup(ncryptsec);
 
     /* Update state */
     g_free(self->ncryptsec);
-    self->ncryptsec = g_strdup(ncryptsec);
+    self->ncryptsec = replacement;
     self->security = (GNostrNip49SecurityLevel)security_byte;
     self->log_n = log_n;
 
@@ -268,8 +275,8 @@ gnostr_nip49_decrypt_to_keys(GNostrNip49 *self,
 
     GNostrKeys *keys = gnostr_keys_new_from_hex(privkey_hex, error);
 
-    /* Securely wipe the hex key */
-    memset(privkey_hex, 0, strlen(privkey_hex));
+    /* GOBJ-05: non-elidable wipe of the hex key */
+    secure_wipe(privkey_hex, strlen(privkey_hex) + 1);
     g_free(privkey_hex);
 
     if (keys == NULL)

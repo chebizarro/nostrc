@@ -28,6 +28,8 @@ async_data_free(AsyncData *data)
 {
     if (data) {
         /* Don't unref relay - it's the source_object owned by GTask */
+        if (data->event)
+            nostr_event_free(data->event); /* GOBJ-02: owned snapshot */
         g_free(data);
     }
 }
@@ -89,6 +91,11 @@ nostr_relay_publish_async_thread(GTask        *task,
     AsyncData *data = (AsyncData *)task_data;
     g_autoptr(GError) error = NULL;
 
+    /* GOBJ-02 (security review 2026-11-29): check cancellation before
+     * publishing; a cancelled task must not emit network traffic. */
+    if (g_task_return_error_if_cancelled(task))
+        return;
+
     if (gnostr_relay_publish(self, data->event, &error)) {
         g_task_return_boolean(task, TRUE);
     } else {
@@ -109,8 +116,26 @@ nostr_relay_publish_async(GNostrRelay         *self,
 
     AsyncData *data = g_new0(AsyncData, 1);
     data->task = task;
-    data->event = event;
+
+    /* GOBJ-02 (security review 2026-11-29): the GTask retains the wrapper,
+     * not the caller's event; the header documents no borrow lasting through
+     * completion. Take an owned snapshot synchronously so the caller may
+     * release its event immediately. The snapshot is freed by
+     * async_data_free() on every path. */
+    char *wire = event ? nostr_event_serialize_compact(event) : NULL;
+    data->event = wire ? nostr_event_new() : NULL;
+    gboolean copied = data->event &&
+        nostr_event_deserialize_signed(data->event, wire, NULL) == NOSTR_EVENT_VALIDATION_OK;
+    free(wire);
+
     g_task_set_task_data(task, data, (GDestroyNotify)async_data_free);
+
+    if (!copied) {
+        g_task_return_new_error(task, NOSTR_ERROR, NOSTR_ERROR_INVALID_EVENT,
+                                "Cannot snapshot event for publication");
+        g_object_unref(task);
+        return;
+    }
 
     g_task_run_in_thread(task, nostr_relay_publish_async_thread);
     g_object_unref(task);

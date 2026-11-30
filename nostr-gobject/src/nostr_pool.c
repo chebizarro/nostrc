@@ -178,6 +178,25 @@ find_relay_index(GNostrPool *self, const gchar *url)
     return -1;
 }
 
+/* GOBJ-01 (security review 2026-11-29): bind the callback's pool
+ * pointer with a weak reference. watch_relay used to install a raw `self`;
+ * a relay removed from the (mutable, caller-visible) store kept the handler
+ * connected past pool finalization, so a later state transition ran the
+ * callback on a freed pool. The weak ref resolves to NULL once the pool is
+ * gone and the handler becomes a no-op. */
+typedef struct {
+    GWeakRef pool;
+} RelayWatch;
+
+static void
+relay_watch_free(gpointer data, GClosure *closure)
+{
+    RelayWatch *watch = data;
+    (void)closure;
+    g_weak_ref_clear(&watch->pool);
+    g_free(watch);
+}
+
 /**
  * Callback for relay state-changed signals. Re-emits as pool::relay-state-changed.
  */
@@ -187,10 +206,13 @@ on_relay_state_changed(GNostrRelay      *relay,
                        GNostrRelayState  new_state,
                        gpointer          user_data)
 {
-    GNostrPool *self = GNOSTR_POOL(user_data);
+    RelayWatch *watch = user_data;
+    g_autoptr(GNostrPool) pool = g_weak_ref_get(&watch->pool);
+    (void)old_state;
 
-    g_signal_emit(self, pool_signals[POOL_SIGNAL_RELAY_STATE_CHANGED], 0,
-                  relay, new_state);
+    if (pool)
+        g_signal_emit(pool, pool_signals[POOL_SIGNAL_RELAY_STATE_CHANGED], 0,
+                      relay, new_state);
 }
 
 /**
@@ -202,8 +224,11 @@ watch_relay(GNostrPool *self, GNostrRelay *relay)
     const gchar *url = gnostr_relay_get_url(relay);
     if (!url) return;
 
-    gulong handler_id = g_signal_connect(relay, "state-changed",
-                                         G_CALLBACK(on_relay_state_changed), self);
+    RelayWatch *watch = g_new0(RelayWatch, 1);
+    g_weak_ref_init(&watch->pool, self);
+    gulong handler_id = g_signal_connect_data(relay, "state-changed",
+                                              G_CALLBACK(on_relay_state_changed),
+                                              watch, relay_watch_free, 0);
     g_hash_table_insert(self->relay_handler_ids,
                         g_strdup(url),
                         GSIZE_TO_POINTER((gsize)handler_id));

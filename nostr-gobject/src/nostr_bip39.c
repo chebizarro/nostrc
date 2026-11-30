@@ -142,15 +142,20 @@ count_words(const gchar *str)
 static void
 update_mnemonic_state(GNostrBip39 *self, const gchar *mnemonic)
 {
+    /* GOBJ-04 (security review 2026-11-29): duplicate before replacing — the
+     * argument may alias the value returned by gnostr_bip39_get_mnemonic();
+     * wiping and freeing it first would make the later copy a use-after-free. */
+    gchar *next = g_strdup(mnemonic);
+
     /* Wipe old mnemonic */
     if (self->mnemonic != NULL) {
         secure_wipe(self->mnemonic, strlen(self->mnemonic) + 1);
         g_free(self->mnemonic);
     }
 
-    self->mnemonic = g_strdup(mnemonic);
-    self->word_count = count_words(mnemonic);
-    self->is_valid = (mnemonic != NULL) ? nostr_bip39_validate(mnemonic) : FALSE;
+    self->mnemonic = next;
+    self->word_count = count_words(next);
+    self->is_valid = (next != NULL) ? nostr_bip39_validate(next) : FALSE;
 
     g_object_notify_by_pspec(G_OBJECT(self), obj_properties[PROP_MNEMONIC]);
     g_object_notify_by_pspec(G_OBJECT(self), obj_properties[PROP_WORD_COUNT]);

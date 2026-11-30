@@ -1228,7 +1228,7 @@ gnostr_relay_publish(GNostrRelay *self, NostrEvent *event, GError **error)
 {
     g_return_val_if_fail(GNOSTR_IS_RELAY(self), FALSE);
 
-    if (!self->relay || !event) {
+    if (!event) {
         if (error) {
             g_set_error_literal(error,
                                 NOSTR_ERROR,
@@ -1238,14 +1238,36 @@ gnostr_relay_publish(GNostrRelay *self, NostrEvent *event, GError **error)
         return FALSE;
     }
 
-    if (gnostr_relay_get_state(self) != GNOSTR_RELAY_STATE_CONNECTED) {
-        if (error) {
-            g_set_error_literal(error,
-                                NOSTR_ERROR,
-                                NOSTR_ERROR_CONNECTION_FAILED,
-                                "not connected");
-        }
+    /* GOBJ-03 (security review 2026-11-29): pin the core relay under the same
+     * lock dispose() uses, and register with the worker runtime so terminal
+     * shutdown cannot overtake this publication. dispose() clears self->relay
+     * under core_lock and queues the core for release; a concurrent publisher
+     * used to read the field unlocked and could hand a stale or cleared
+     * pointer to libnostr. */
+    if (!gnostr_relay_worker_enter()) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CLOSED,
+                            "Relay runtime is closed");
         return FALSE;
+    }
+    g_mutex_lock(&self->core_lock);
+    NostrRelay *core = self->relay ? nostr_relay_ref(self->relay) : NULL;
+    g_mutex_unlock(&self->core_lock);
+    if (!core) {
+        gnostr_relay_worker_leave();
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CLOSED,
+                            "Relay is closed");
+        return FALSE;
+    }
+
+    gboolean ok = FALSE;
+    g_autoptr(GError) local_err = NULL;
+
+    if (gnostr_relay_get_state(self) != GNOSTR_RELAY_STATE_CONNECTED) {
+        g_set_error_literal(&local_err,
+                            NOSTR_ERROR,
+                            NOSTR_ERROR_CONNECTION_FAILED,
+                            "not connected");
+        goto done;
     }
 
 #ifdef ENABLE_NIP11
@@ -1254,7 +1276,7 @@ gnostr_relay_publish(GNostrRelay *self, NostrEvent *event, GError **error)
         RelayLimitationDocument *lim = self->nip11_info->limitation;
 
         NostrRelayAuthStatus auth = {0};
-        (void)nostr_relay_get_auth_status(self->relay, &auth);
+        (void)nostr_relay_get_auth_status(core, &auth);
         /* Signing and queueing AUTH are not relay acceptance. Do not send
          * the EVENT ahead of an asynchronous signer or a rejected AUTH.
          * The caller may retry after auth-result; this call queues no EVENT. */
@@ -1263,36 +1285,49 @@ gnostr_relay_publish(GNostrRelay *self, NostrEvent *event, GError **error)
                 g_autoptr(GError) auth_err = NULL;
                 (void)gnostr_relay_authenticate(self, &auth_err);
             }
-            g_set_error(error, NOSTR_ERROR, NOSTR_ERROR_AUTH_REQUIRED,
+            g_set_error(&local_err, NOSTR_ERROR, NOSTR_ERROR_AUTH_REQUIRED,
                         "relay %s requires accepted NIP-42 authentication (state %s)",
                         self->url, nostr_relay_auth_state_name(auth.state));
-            return FALSE;
+            goto done;
         }
 
         if (lim->payment_required) {
-            g_set_error(error, NOSTR_ERROR, NOSTR_ERROR_PAYMENT_REQUIRED,
+            g_set_error(&local_err, NOSTR_ERROR, NOSTR_ERROR_PAYMENT_REQUIRED,
                         "relay %s requires payment", self->url);
-            return FALSE;
+            goto done;
         }
 
         if (lim->max_message_length > 0) {
+            /* GOBJ-07 (security review 2026-11-29): fail closed when
+             * serialization fails (the old code skipped the size check and
+             * published), and compare in size_t instead of narrowing to int. */
             char *json = nostr_event_serialize_compact(event);
-            if (json) {
-                size_t len = strlen(json);
-                free(json);
-                if ((int)len > lim->max_message_length) {
-                    g_set_error(error, NOSTR_ERROR, NOSTR_ERROR_MESSAGE_TOO_LARGE,
-                                "event size %zu exceeds relay %s limit of %d bytes",
-                                len, self->url, lim->max_message_length);
-                    return FALSE;
-                }
+            if (!json) {
+                g_set_error_literal(&local_err, NOSTR_ERROR, NOSTR_ERROR_INVALID_EVENT,
+                                    "Cannot serialize event for size check");
+                goto done;
+            }
+            size_t len = strlen(json);
+            free(json);
+            if (len > (size_t)lim->max_message_length) {
+                g_set_error(&local_err, NOSTR_ERROR, NOSTR_ERROR_MESSAGE_TOO_LARGE,
+                            "event size %zu exceeds relay %s limit of %d bytes",
+                            len, self->url, lim->max_message_length);
+                goto done;
             }
         }
     }
 #endif
 
-    nostr_relay_publish(self->relay, event);
-    return TRUE;
+    nostr_relay_publish(core, event);
+    ok = TRUE;
+
+done:
+    nostr_relay_free(core);
+    gnostr_relay_worker_leave();
+    if (local_err)
+        g_propagate_error(error, g_steal_pointer(&local_err));
+    return ok;
 }
 
 GPtrArray *

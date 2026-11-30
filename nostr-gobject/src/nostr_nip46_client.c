@@ -267,13 +267,18 @@ gnostr_nip46_client_connect_to_bunker(GNostrNip46Client *self,
 
     int rc = nostr_nip46_client_connect(self->session, bunker_uri, perms);
     if (rc != 0) {
-        g_set_error(error, NOSTR_ERROR, NOSTR_ERROR_CONNECTION_FAILED,
-                    "Failed to parse bunker URI: %s", bunker_uri);
+        /* GOBJ-06 (security review 2026-11-29): do not echo the pairing URI
+         * into the error — it can carry the pairing secret. */
+        g_set_error_literal(error, NOSTR_ERROR, NOSTR_ERROR_CONNECTION_FAILED,
+                            "Invalid or unsupported pairing URI");
         return FALSE;
     }
 
+    /* GOBJ-04: duplicate before replacing — bunker_uri may alias the value
+     * returned by gnostr_nip46_client_get_bunker_uri(). */
+    gchar *replacement = g_strdup(bunker_uri);
     g_free(self->bunker_uri);
-    self->bunker_uri = g_strdup(bunker_uri);
+    self->bunker_uri = replacement;
     g_object_notify_by_pspec(G_OBJECT(self), obj_properties[PROP_BUNKER_URI]);
 
     update_remote_pubkey(self);

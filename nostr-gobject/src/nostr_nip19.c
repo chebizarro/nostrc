@@ -1,6 +1,7 @@
 #include "nostr_nip19.h"
 #include "nostr-error.h"
 #include <nostr/nip19/nip19.h>
+#include "secure_buf.h" /* secure_wipe (GOBJ-05) */
 #include <glib.h>
 #include <string.h>
 
@@ -179,6 +180,13 @@ gnostr_nip19_finalize(GObject *object)
 {
   GNostrNip19 *self = GNOSTR_NIP19(object);
 
+  /* GOBJ-05 (security review 2026-11-29): nsec entities carry private-key
+   * material in both representations; wipe before release. */
+  if (self->entity_type == GNOSTR_BECH32_NSEC) {
+    if (self->bech32) secure_wipe(self->bech32, strlen(self->bech32) + 1);
+    if (self->hex) secure_wipe(self->hex, strlen(self->hex) + 1);
+  }
+
   g_free(self->bech32);
   g_free(self->hex);
   g_free(self->pubkey);
@@ -254,7 +262,7 @@ gnostr_nip19_decode(const gchar *bech32, GError **error)
   NostrBech32Type ctype;
   if (nostr_nip19_inspect(bech32, &ctype) != 0) {
     g_set_error(error, NOSTR_ERROR, NOSTR_ERROR_PARSE_FAILED,
-                "Invalid NIP-19 bech32 string: %s", bech32);
+                "Invalid NIP-19 bech32 value");
     return NULL;
   }
 
@@ -267,7 +275,7 @@ gnostr_nip19_decode(const gchar *bech32, GError **error)
     guint8 pubkey[32];
     if (nostr_nip19_decode_npub(bech32, pubkey) != 0) {
       g_set_error(error, NOSTR_ERROR, NOSTR_ERROR_PARSE_FAILED,
-                  "Failed to decode npub: %s", bech32);
+                  "Failed to decode npub value");
       g_object_unref(self);
       return NULL;
     }
@@ -280,13 +288,14 @@ gnostr_nip19_decode(const gchar *bech32, GError **error)
     guint8 seckey[32];
     if (nostr_nip19_decode_nsec(bech32, seckey) != 0) {
       g_set_error(error, NOSTR_ERROR, NOSTR_ERROR_PARSE_FAILED,
-                  "Failed to decode nsec: %s", bech32);
+                  "Failed to decode nsec value");
       g_object_unref(self);
       return NULL;
     }
     self->hex = bytes_to_hex(seckey, 32);
-    /* Wipe the stack buffer */
-    memset(seckey, 0, 32);
+    /* GOBJ-05: non-elidable wipe of the stack key (memset is a removable
+     * dead store here). */
+    secure_wipe(seckey, sizeof seckey);
     break;
   }
 
@@ -294,7 +303,7 @@ gnostr_nip19_decode(const gchar *bech32, GError **error)
     guint8 event_id[32];
     if (nostr_nip19_decode_note(bech32, event_id) != 0) {
       g_set_error(error, NOSTR_ERROR, NOSTR_ERROR_PARSE_FAILED,
-                  "Failed to decode note: %s", bech32);
+                  "Failed to decode note value");
       g_object_unref(self);
       return NULL;
     }
@@ -307,7 +316,7 @@ gnostr_nip19_decode(const gchar *bech32, GError **error)
     NostrProfilePointer *pp = NULL;
     if (nostr_nip19_decode_nprofile(bech32, &pp) != 0 || pp == NULL) {
       g_set_error(error, NOSTR_ERROR, NOSTR_ERROR_PARSE_FAILED,
-                  "Failed to decode nprofile: %s", bech32);
+                  "Failed to decode nprofile value");
       g_object_unref(self);
       return NULL;
     }
@@ -321,7 +330,7 @@ gnostr_nip19_decode(const gchar *bech32, GError **error)
     NostrEventPointer *ep = NULL;
     if (nostr_nip19_decode_nevent(bech32, &ep) != 0 || ep == NULL) {
       g_set_error(error, NOSTR_ERROR, NOSTR_ERROR_PARSE_FAILED,
-                  "Failed to decode nevent: %s", bech32);
+                  "Failed to decode nevent value");
       g_object_unref(self);
       return NULL;
     }
@@ -337,7 +346,7 @@ gnostr_nip19_decode(const gchar *bech32, GError **error)
     NostrEntityPointer *ap = NULL;
     if (nostr_nip19_decode_naddr(bech32, &ap) != 0 || ap == NULL) {
       g_set_error(error, NOSTR_ERROR, NOSTR_ERROR_PARSE_FAILED,
-                  "Failed to decode naddr: %s", bech32);
+                  "Failed to decode naddr value");
       g_object_unref(self);
       return NULL;
     }
@@ -354,7 +363,7 @@ gnostr_nip19_decode(const gchar *bech32, GError **error)
     size_t count = 0;
     if (nostr_nip19_decode_nrelay(bech32, &relays, &count) != 0) {
       g_set_error(error, NOSTR_ERROR, NOSTR_ERROR_PARSE_FAILED,
-                  "Failed to decode nrelay: %s", bech32);
+                  "Failed to decode nrelay value");
       g_object_unref(self);
       return NULL;
     }
