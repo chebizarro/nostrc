@@ -32,6 +32,7 @@ NOSTR_API int64_t nostr_limit_verification_negative_ttl_seconds(void);
 
 NOSTR_API int64_t nostr_limit_max_tags_per_event(void);
 NOSTR_API int64_t nostr_limit_max_tag_depth(void);
+NOSTR_API int64_t nostr_limit_max_tag_elements(void);
 NOSTR_API int64_t nostr_limit_max_ids_per_filter(void);
 NOSTR_API int64_t nostr_limit_max_filters_per_req(void);
 

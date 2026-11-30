@@ -1,5 +1,6 @@
 #include "nostr-tag.h"
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -174,56 +175,66 @@ NostrTag *nostr_tags_get_last(NostrTags *tags, NostrTag *prefix) {
     return NULL;
 }
 
-// Marshal a single Tag to a JSON array
+/* Marshal a single Tag to a JSON array.
+ * Security review 2026-11-29 (LN-04/LN-12): indexed writes instead of strcat
+ * (strcat rescans the growing buffer per element: quadratic on adversarial
+ * tags reached pre-authentication during canonical serialization), checked
+ * size arithmetic, and no realloc into the sole live pointer. */
 char *nostr_tag_to_json(const NostrTag *tag) {
+    if (!tag)
+        return NULL;
+
     size_t capacity = 128;
     char *buffer = malloc(capacity);
     if (!buffer)
         return NULL;
 
-    strcpy(buffer, "["); // Start the JSON array
+    buffer[0] = '[';
     size_t len = 1;
 
     for (size_t i = 0; i < tag->size; i++) {
         char *escaped = nostr_escape_string(tag->data[i]);
+        if (!escaped) {
+            free(buffer);
+            return NULL;
+        }
         size_t escaped_len = strlen(escaped);
 
-        // Resize the buffer if necessary
-        while (len + escaped_len + 4 > capacity) {
-            capacity *= 2;
-            buffer = realloc(buffer, capacity);
-            if (!buffer) {
+        /* Room for: optional ',' + '"' + escaped + '"' + ']' + NUL. */
+        if (escaped_len > SIZE_MAX - len - 5) {
+            free(escaped);
+            free(buffer);
+            return NULL;
+        }
+        size_t need = len + (i > 0 ? 1 : 0) + escaped_len + 4;
+        if (need > capacity) {
+            size_t next = capacity;
+            while (next < need) {
+                if (next > SIZE_MAX / 2) { next = need; break; }
+                next *= 2;
+            }
+            char *tmp = realloc(buffer, next);
+            if (!tmp) {
                 free(escaped);
+                free(buffer);
                 return NULL;
             }
+            buffer = tmp;
+            capacity = next;
         }
 
-        if (i > 0) {
-            strcat(buffer, ","); // Add a comma between elements
-            len++;
-        }
-
-        strcat(buffer, "\"");
-        strcat(buffer, escaped);
-        strcat(buffer, "\"");
-        len += escaped_len + 2;
+        if (i > 0)
+            buffer[len++] = ',';
+        buffer[len++] = '"';
+        memcpy(buffer + len, escaped, escaped_len);
+        len += escaped_len;
+        buffer[len++] = '"';
 
         free(escaped);
     }
 
-    // Ensure space for closing ']' and terminating NUL
-    if (len + 2 > capacity) {
-        size_t new_capacity = capacity;
-        while (len + 2 > new_capacity) new_capacity *= 2;
-        char *nbuf = realloc(buffer, new_capacity);
-        if (!nbuf) {
-            free(buffer);
-            return NULL;
-        }
-        buffer = nbuf;
-        capacity = new_capacity;
-    }
-    strcat(buffer, "]"); // Close the JSON array
+    buffer[len++] = ']';
+    buffer[len] = '\0';
     return buffer;
 }
 
@@ -315,54 +326,59 @@ bool nostr_tags_contains_any(NostrTags *tags, const char *tag_name, char **value
     return false;
 }
 
-// Marshal multiple Tags (array of Tag) to a JSON array of arrays
+/* Marshal multiple Tags (array of Tag) to a JSON array of arrays.
+ * Same LN-04/LN-12 treatment as nostr_tag_to_json: linear indexed writes,
+ * NULL propagation from the inner serializer, checked arithmetic. */
 char *nostr_tags_to_json(NostrTags *tags) {
     size_t capacity = 256;
     char *buffer = malloc(capacity);
     if (!buffer)
         return NULL;
 
-    strcpy(buffer, "["); // Start the outer JSON array
+    buffer[0] = '[';
     size_t len = 1;
 
     for (size_t i = 0; i < nostr_tags_size(tags); i++) {
         char *tag_json = nostr_tag_to_json(nostr_tags_get(tags, i));
+        if (!tag_json) {
+            free(buffer);
+            return NULL;
+        }
         size_t tag_len = strlen(tag_json);
 
-        // Resize the buffer if necessary
-        while (len + tag_len + 3 > capacity) {
-            capacity *= 2;
-            buffer = realloc(buffer, capacity);
-            if (!buffer) {
+        /* Room for: optional ',' + tag_json + ']' + NUL. */
+        if (tag_len > SIZE_MAX - len - 3) {
+            free(tag_json);
+            free(buffer);
+            return NULL;
+        }
+        size_t need = len + (i > 0 ? 1 : 0) + tag_len + 2;
+        if (need > capacity) {
+            size_t next = capacity;
+            while (next < need) {
+                if (next > SIZE_MAX / 2) { next = need; break; }
+                next *= 2;
+            }
+            char *tmp = realloc(buffer, next);
+            if (!tmp) {
                 free(tag_json);
+                free(buffer);
                 return NULL;
             }
+            buffer = tmp;
+            capacity = next;
         }
 
-        if (i > 0) {
-            strcat(buffer, ","); // Add a comma between tag arrays
-            len++;
-        }
-
-        strcat(buffer, tag_json);
+        if (i > 0)
+            buffer[len++] = ',';
+        memcpy(buffer + len, tag_json, tag_len);
         len += tag_len;
 
         free(tag_json);
     }
 
-    // Ensure space for closing ']' and terminating NUL
-    if (len + 2 > capacity) {
-        size_t new_capacity = capacity;
-        while (len + 2 > new_capacity) new_capacity *= 2;
-        char *nbuf = realloc(buffer, new_capacity);
-        if (!nbuf) {
-            free(buffer);
-            return NULL;
-        }
-        buffer = nbuf;
-        capacity = new_capacity;
-    }
-    strcat(buffer, "]"); // Close the outer JSON array
+    buffer[len++] = ']';
+    buffer[len] = '\0';
     return buffer;
 }
 

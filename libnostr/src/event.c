@@ -288,6 +288,7 @@ static int nostr_event_deserialize_compact_impl(NostrEvent *event,
                     JFAIL_EV(NOSTR_JSON_ERR_ALLOC, t);
                 }
 
+                size_t element_count = 0;
                 t = nostr_json_skip_ws(t);
                 while (*t && *t != ']') {
                     if (*t != '"') {
@@ -301,8 +302,25 @@ static int nostr_event_deserialize_compact_impl(NostrEvent *event,
                         nostr_tags_free(parsed);
                         JFAIL_EV(NOSTR_JSON_ERR_BAD_STRING, t);
                     }
+                    /* LN-12: bound elements per tag (tag count is limited
+                     * above; element count was not). */
+                    if (++element_count > (size_t)nostr_limit_max_tag_elements()) {
+                        free(sv);
+                        nostr_tag_free(tag);
+                        nostr_tags_free(parsed);
+                        JFAIL_EV(NOSTR_JSON_ERR_TAG_LIMIT, t);
+                    }
+                    /* LN-04: nostr_tag_append can fail silently on OOM;
+                     * detect it so parsing fails instead of producing an
+                     * incomplete event. */
+                    size_t elems_before = nostr_tag_size(tag);
                     nostr_tag_append(tag, sv);
                     free(sv);
+                    if (nostr_tag_size(tag) != elems_before + 1) {
+                        nostr_tag_free(tag);
+                        nostr_tags_free(parsed);
+                        JFAIL_EV(NOSTR_JSON_ERR_ALLOC, t);
+                    }
 
                     t = nostr_json_skip_ws(t);
                     if (*t == ',') {
@@ -327,7 +345,14 @@ static int nostr_event_deserialize_compact_impl(NostrEvent *event,
                     JFAIL_EV(NOSTR_JSON_ERR_UNCLOSED_BRACE, t);
                 }
                 ++t; /* after one tag array */
+                /* LN-04: same silent-OOM detection for the collection append. */
+                size_t parsed_before = nostr_tags_size(parsed);
                 nostr_tags_append(parsed, tag);
+                if (nostr_tags_size(parsed) != parsed_before + 1) {
+                    nostr_tag_free(tag);
+                    nostr_tags_free(parsed);
+                    JFAIL_EV(NOSTR_JSON_ERR_ALLOC, t);
+                }
 
                 t = nostr_json_skip_ws(t);
                 if (*t == ',') {

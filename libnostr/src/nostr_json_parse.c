@@ -139,6 +139,15 @@ char *nostr_json_parse_string(const char **pp) {
                         free(buf); return NULL;
                     }
 
+                    /* LN-02 (security review 2026-11-29): a decoded NUL is
+                     * unrepresentable in the C-string result and would
+                     * silently truncate the value seen by canonical
+                     * serialization and other C-string consumers. Reject it. */
+                    if (cp == 0) {
+                        free(buf);
+                        return NULL;
+                    }
+
                     /* Ensure room for up to 4 UTF-8 bytes + null */
                     if (len + 4 >= cap) {
                         size_t ncap = cap * 2;

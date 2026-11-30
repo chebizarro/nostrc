@@ -307,6 +307,18 @@ static int websocket_callback(struct lws *wsi, enum lws_callback_reasons reason,
         len = priv->rx_reassembly_len;
 
 queue_message:;
+        /* LN-03 (security review 2026-11-29): reject messages containing an
+         * embedded raw NUL. The receive path hands buffers to C-string
+         * parsers; an embedded NUL would silently truncate the message and
+         * could admit a prefix that is not the complete frame the peer sent.
+         * Fail closed rather than parse a partial message. */
+        if (len != 0 && memchr(in, '\0', len) != NULL) {
+            nostr_rl_log(NLOG_WARN, "ws", "drop: embedded NUL in message (len=%zu)", len);
+            priv->rx_reassembly_len = 0;
+            lws_close_reason(wsi, LWS_CLOSE_STATUS_INVALID_PAYLOAD, NULL, 0);
+            priv_unref(priv);
+            return -1;
+        }
         // Allocate a copy buffer and queue as a WebSocketMessage
         WebSocketMessage *msg = (WebSocketMessage*)malloc(sizeof(WebSocketMessage));
         if (!msg) { priv->rx_reassembly_len = 0; priv_unref(priv); return -1; }

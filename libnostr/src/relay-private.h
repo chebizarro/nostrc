@@ -32,9 +32,6 @@ struct _NostrRelayPrivate {
     GoChannel *debug_raw; // optional: emits summary/raw strings for debugging
     GoChannel *reconnect_now; // buffered wake channel for immediate reconnect
     GoWaitGroup workers;
-    /* Security: invalid signature tracker (pubkey->counters/bans). Impl in relay.c */
-    void *invalid_sig_head;
-    int invalid_sig_count;    /* current number of nodes in list */
 
     /* Reconnection with exponential backoff (nostrc-4du) */
     NostrRelayConnectionState connection_state;
@@ -161,9 +158,6 @@ void nostr_relay_write_answer_release(GoChannel *answer);
  * receive path so optimized event verification/batching can stay local. */
 void nostr_relay_dispatch_control_envelope(struct NostrRelay *relay,
                                            NostrEnvelope *envelope);
-
-int nostr_invalidsig_is_banned(struct NostrRelay *relay, const char *pk);
-void nostr_invalidsig_record_fail(struct NostrRelay *relay, const char *pk);
 
 /* Worker thread argument struct (nostrc-o56)
  * Used to pass a pre-ref'd context to worker threads to eliminate the race

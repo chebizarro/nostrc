@@ -74,6 +74,7 @@ typedef struct {
   int64_t verification_negative_ttl_seconds;
   int64_t max_tags_per_event;
   int64_t max_tag_depth;
+  int64_t max_tag_elements;
   int64_t max_ids_per_filter;
   int64_t max_filters_per_req;
   int64_t invalidsig_window_seconds;
@@ -105,6 +106,7 @@ static void limits_init_once(void) {
   g_limits.verification_negative_ttl_seconds = read_ll_env("NOSTR_VERIFY_NEGATIVE_TTL_SECONDS", 30);
   g_limits.max_tags_per_event         = read_ll_env("NOSTR_MAX_TAGS_PER_EVENT", NOSTR_MAX_TAGS_PER_EVENT);
   g_limits.max_tag_depth              = read_ll_env("NOSTR_MAX_TAG_DEPTH", NOSTR_MAX_TAG_DEPTH);
+  g_limits.max_tag_elements           = read_ll_env("NOSTR_MAX_TAG_ELEMENTS", NOSTR_MAX_TAG_ELEMENTS);
   g_limits.max_ids_per_filter         = read_ll_env("NOSTR_MAX_IDS_PER_FILTER", NOSTR_MAX_IDS_PER_FILTER);
   g_limits.max_filters_per_req        = read_ll_env("NOSTR_MAX_FILTERS_PER_REQ", NOSTR_MAX_FILTERS_PER_REQ);
   g_limits.invalidsig_window_seconds  = read_ll_env("NOSTR_INVALID_SIG_WINDOW_SECONDS", NOSTR_INVALID_SIG_WINDOW_SECONDS);
@@ -181,6 +183,11 @@ int64_t nostr_limit_max_tags_per_event(void) {
 int64_t nostr_limit_max_tag_depth(void) {
   limits_ensure_init();
   return g_limits.max_tag_depth;
+}
+
+int64_t nostr_limit_max_tag_elements(void) {
+  limits_ensure_init();
+  return g_limits.max_tag_elements;
 }
 
 int64_t nostr_limit_max_ids_per_filter(void) {

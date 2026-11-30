@@ -13,7 +13,9 @@
 #include "nostr-event.h"
 #include "nostr-envelope.h"
 #include "nostr-filter.h"
+#include "nostr-json-parse.h"
 #include "nostr-relay-core.h"
+#include "security_limits_runtime.h"
 
 static const char *full_event_json(void) {
     return "{\"id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
@@ -210,12 +212,138 @@ static void test_serializers_escape_json_strings(void) {
     printf("  [ok] event and relay response serializers escape JSON strings\n");
 }
 
+/* nostrc-c8vr2: receive-path security fixes (2026-11-29 review). */
+
+static void test_json_string_rejects_decoded_nul(void) {
+    /* LN-02: \u0000 is unrepresentable in a C string and would silently
+     * truncate the value downstream (canonical serialization authenticates
+     * only the prefix). The parser must reject it. */
+    const char *p = "\"abc\\u0000def\"";
+    assert(nostr_json_parse_string(&p) == NULL);
+
+    /* Other decoded control bytes remain representable and are accepted. */
+    p = "\"abc\\u0001def\"";
+    char *s = nostr_json_parse_string(&p);
+    assert(s != NULL);
+    assert(memcmp(s, "abc\x01" "def", 8) == 0);
+    free(s);
+
+    /* Surrogate pairs still decode. */
+    p = "\"\\uD83D\\uDE00\"";
+    s = nostr_json_parse_string(&p);
+    assert(s != NULL);
+    assert(strcmp(s, "\xF0\x9F\x98\x80") == 0);
+    free(s);
+
+    /* Event level: content with a decoded NUL now fails deserialization. */
+    NostrEvent *ev = nostr_event_new();
+    assert(ev != NULL);
+    assert(nostr_event_deserialize_compact(ev,
+        "{\"kind\":1,\"content\":\"abc\\u0000def\"}", NULL) == 0);
+    assert(nostr_event_deserialize_compact(ev,
+        "{\"kind\":1,\"content\":\"abc\\u0001def\"}", NULL) == 1);
+    nostr_event_free(ev);
+}
+
+static void test_tag_serializers_indexed_output(void) {
+    /* LN-04/LN-12: serializers were rewritten with indexed writes, checked
+     * arithmetic and NULL propagation; pin exact output. */
+    NostrTag *tag = nostr_tag_new(NULL, NULL);
+    assert(tag != NULL);
+    nostr_tag_append(tag, "e");
+    nostr_tag_append(tag, "line\nbreak");
+    nostr_tag_append(tag, "quote\"inside");
+    char *j = nostr_tag_to_json(tag);
+    assert(j != NULL);
+    assert(strcmp(j, "[\"e\",\"line\\nbreak\",\"quote\\\"inside\"]") == 0);
+    free(j);
+    nostr_tag_free(tag);
+
+    /* Empty tag and empty collection serialize as [] */
+    NostrTag *empty = nostr_tag_new(NULL, NULL);
+    assert(empty != NULL);
+    j = nostr_tag_to_json(empty);
+    assert(j != NULL && strcmp(j, "[]") == 0);
+    free(j);
+    nostr_tag_free(empty);
+    j = nostr_tags_to_json(NULL);
+    assert(j != NULL && strcmp(j, "[]") == 0);
+    free(j);
+
+    /* Two tags: comma placement. */
+    NostrTags *tags = nostr_tags_new(0);
+    assert(tags != NULL);
+    NostrTag *t1 = nostr_tag_new(NULL, NULL);
+    nostr_tag_append(t1, "e");
+    nostr_tag_append(t1, "x");
+    NostrTag *t2 = nostr_tag_new(NULL, NULL);
+    nostr_tag_append(t2, "a");
+    nostr_tag_append(t2, "y");
+    nostr_tags_append(tags, t1);
+    nostr_tags_append(tags, t2);
+    j = nostr_tags_to_json(tags);
+    assert(j != NULL && strcmp(j, "[[\"e\",\"x\"],[\"a\",\"y\"]]") == 0);
+    free(j);
+    nostr_tags_free(tags);
+
+    /* Many-elements smoke: exact length (catches growth-math regressions). */
+    NostrTag *big = nostr_tag_new(NULL, NULL);
+    assert(big != NULL);
+    nostr_tag_append(big, "e");
+    for (int i = 0; i < 5000; i++) nostr_tag_append(big, "");
+    j = nostr_tag_to_json(big);
+    assert(j != NULL);
+    assert(strlen(j) == 4u + 5000u * 3u + 1u); /* ["e" + 5000x ,"" + ] */
+    free(j);
+    nostr_tag_free(big);
+}
+
+static char *make_event_with_tag_elements(int64_t elems) {
+    static const char head[] = "{\"kind\":1,\"tags\":[[\"e\"";
+    static const char tail[] = "]],\"content\":\"ok\"}";
+    size_t cap = strlen(head) + (size_t)elems * 3 + strlen(tail) + 1;
+    char *json = malloc(cap);
+    assert(json != NULL);
+    memcpy(json, head, strlen(head));
+    size_t n = strlen(head);
+    for (int64_t i = 0; i < elems; i++) {
+        memcpy(json + n, ",\"\"", 3);
+        n += 3;
+    }
+    memcpy(json + n, tail, strlen(tail) + 1);
+    return json;
+}
+
+static void test_event_tag_element_limit(void) {
+    /* LN-12: tag count was limited but element count was not; a tag with
+     * more than NOSTR_MAX_TAG_ELEMENTS strings must be rejected. */
+    int64_t lim = nostr_limit_max_tag_elements();
+    assert(lim > 0 && lim < (1 << 20));
+
+    NostrEvent *ev = nostr_event_new();
+    assert(ev != NULL);
+
+    /* The generated tag holds "e" plus (elems) empty strings. */
+    char *ok = make_event_with_tag_elements(lim - 1); /* exactly lim total */
+    assert(nostr_event_deserialize_compact(ev, ok, NULL) == 1);
+    free(ok);
+
+    char *over = make_event_with_tag_elements(lim); /* lim + 1 total */
+    assert(nostr_event_deserialize_compact(ev, over, NULL) == 0);
+    free(over);
+
+    nostr_event_free(ev);
+}
+
 int main(void) {
     printf("libnostr parsing audit regression tests:\n");
     test_filter_escape_roundtrip();
     test_event_parser_rejects_malformed();
     test_envelope_parser_rejects_malformed();
     test_serializers_escape_json_strings();
+    test_json_string_rejects_decoded_nul();
+    test_tag_serializers_indexed_output();
+    test_event_tag_element_limit();
     printf("All libnostr parsing audit tests passed.\n");
     return 0;
 }

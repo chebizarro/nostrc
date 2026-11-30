@@ -37,117 +37,12 @@ static int shutdown_dbg_enabled(void) {
     return shutdown_dbg_value;
 }
 
-/* === Security: invalid signature tracking (per-pubkey sliding window + ban) === */
-
-/* Max entries in invalid signature list to prevent unbounded memory growth.
- * When exceeded, expired entries are evicted. If still over limit, oldest entries removed. */
-#define INVALIDSIG_MAX_ENTRIES 10000
-
-typedef struct InvalidSigNode {
-    char *pk;                    /* hex npub (x-only hex) */
-    int count;                   /* fails in current window */
-    time_t window_start;         /* epoch seconds */
-    time_t banned_until;         /* epoch seconds; 0 if not banned */
-    struct InvalidSigNode *next;
-} InvalidSigNode;
-
-static time_t now_epoch_s(void) {
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-    return ts.tv_sec;
-}
-
-/* Caller should hold r->priv->mutex */
-static InvalidSigNode *invalidsig_find(InvalidSigNode *head, const char *pk) {
-    for (InvalidSigNode *n = head; n; n = n->next) {
-        if (n->pk && pk && strcmp(n->pk, pk) == 0) return n;
-    }
-    return NULL;
-}
-
-/* Evict expired/stale entries from the invalid signature list.
- * Caller should hold r->priv->mutex. */
-static void invalidsig_evict(NostrRelay *r) {
-    if (!r || !r->priv) return;
-    time_t now = now_epoch_s();
-    int64_t window_sec = nostr_limit_invalidsig_window_seconds();
-
-    /* First pass: remove entries that are not banned and have expired windows */
-    InvalidSigNode **pp = (InvalidSigNode **)&r->priv->invalid_sig_head;
-    while (*pp) {
-        InvalidSigNode *n = *pp;
-        int expired_window = (now - n->window_start > window_sec);
-        int not_banned = (n->banned_until <= now);
-        if (expired_window && not_banned) {
-            *pp = n->next;
-            free(n->pk);
-            free(n);
-            r->priv->invalid_sig_count--;
-        } else {
-            pp = &n->next;
-        }
-    }
-
-    /* If still over limit, remove oldest (tail) entries */
-    while (r->priv->invalid_sig_count > INVALIDSIG_MAX_ENTRIES / 2) {
-        /* Find and remove tail node - O(n) but only happens during eviction */
-        InvalidSigNode **tail_pp = (InvalidSigNode **)&r->priv->invalid_sig_head;
-        if (!*tail_pp) break;
-        while ((*tail_pp)->next) tail_pp = &(*tail_pp)->next;
-        InvalidSigNode *tail = *tail_pp;
-        *tail_pp = NULL;
-        free(tail->pk);
-        free(tail);
-        r->priv->invalid_sig_count--;
-    }
-}
-
-/* Caller should hold r->priv->mutex */
-static InvalidSigNode *invalidsig_get_or_add(NostrRelay *r, const char *pk) {
-    InvalidSigNode *head = (InvalidSigNode *)r->priv->invalid_sig_head;
-    InvalidSigNode *n = invalidsig_find(head, pk);
-    if (n) return n;
-
-    /* Evict if over limit before adding new entry */
-    if (r->priv->invalid_sig_count >= INVALIDSIG_MAX_ENTRIES) {
-        invalidsig_evict(r);
-    }
-
-    n = (InvalidSigNode *)calloc(1, sizeof(InvalidSigNode));
-    if (!n) return NULL;
-    n->pk = strdup(pk ? pk : "");
-    n->window_start = now_epoch_s();
-    n->next = (InvalidSigNode *)r->priv->invalid_sig_head;
-    r->priv->invalid_sig_head = n;
-    r->priv->invalid_sig_count++;
-    return n;
-}
-
-/* Public helpers used in message loop (locking done by caller) */
-int nostr_invalidsig_is_banned(NostrRelay *r, const char *pk) {
-    if (!r || !r->priv || !pk) return 0;
-    InvalidSigNode *n = invalidsig_find((InvalidSigNode *)r->priv->invalid_sig_head, pk);
-    if (!n) return 0;
-    time_t now = now_epoch_s();
-    return (n->banned_until > now) ? 1 : 0;
-}
-
-void nostr_invalidsig_record_fail(NostrRelay *r, const char *pk) {
-    if (!r || !r->priv || !pk) return;
-    InvalidSigNode *n = invalidsig_get_or_add(r, pk);
-    if (!n) return;
-    time_t now = now_epoch_s();
-    /* Slide window */
-    if (now - n->window_start > nostr_limit_invalidsig_window_seconds()) {
-        n->window_start = now;
-        n->count = 0;
-    }
-    n->count++;
-    if (n->count >= nostr_limit_invalidsig_threshold()) {
-        n->banned_until = now + nostr_limit_invalidsig_ban_seconds();
-        n->count = 0; /* reset after ban */
-        n->window_start = now;
-    }
-}
+/* LN-01 (security review 2026-11-29): the per-pubkey invalid-signature
+ * ban was removed. It attributed validation failures to the *claimed* author
+ * pubkey before verification, so any relay peer could suppress an arbitrary
+ * author on this client. Invalid EVENTs are simply dropped after validation
+ * fails; the nostr_limit_invalidsig_* getters remain exported for ABI
+ * compatibility but no longer gate the receive path. */
 
 // Forward declarations for workers and helpers used before their definition
 static void write_error(GoChannel *chan);
@@ -981,15 +876,6 @@ static void relay_free_impl(NostrRelay *relay) {
             relay->priv->ok_callbacks = NULL;
         }
         if (relay->priv->challenge) { free(relay->priv->challenge); relay->priv->challenge = NULL; }
-        // Free invalid signature tracking linked list
-        InvalidSigNode *node = (InvalidSigNode *)relay->priv->invalid_sig_head;
-        while (node) {
-            InvalidSigNode *next = node->next;
-            free(node->pk);
-            free(node);
-            node = next;
-        }
-        relay->priv->invalid_sig_head = NULL;
         // Use reference counting to safely free connection_context.
         // The context starts with refcount=1 from go_context_with_cancel.
         // go_context_unref decrements and frees when refcount hits 0.
@@ -1736,21 +1622,6 @@ read_again:
             NostrEventEnvelope *env = (NostrEventEnvelope *)envelope;
             NostrSubscription *subscription = relay_get_subscription_ref(r, nostr_sub_id_to_serial(env->subscription_id));
             if (subscription && env->event) {
-                /* Security: drop events from banned pubkeys early */
-                int banned = 0;
-                if (env->event->pubkey && *env->event->pubkey) {
-                    nsync_mu_lock(&r->priv->mutex);
-                    banned = nostr_invalidsig_is_banned(r, env->event->pubkey);
-                    nsync_mu_unlock(&r->priv->mutex);
-                }
-                if (banned) {
-                    // drop banned pubkey events (rate-limited log and metric)
-                    if (env->event->pubkey)
-                        nostr_rl_log(NLOG_WARN, "relay", "drop banned pk=%.8s", env->event->pubkey);
-                    nostr_metric_counter_add("event_ban_drop", 1);
-                    nostr_subscription_unref(subscription);
-                    break;
-                }
                 /* Network EVENT frames are never covered by assume_valid. The
                  * validator computes the hash once, binds it to the declared id,
                  * and verifies the Schnorr signature against that same hash. */
@@ -1769,12 +1640,9 @@ read_again:
                         nostr_event_validate(env->event, canonical_id);
                 }
                 if (validation_status != NOSTR_EVENT_VALIDATION_OK) {
-                    if (env->event->pubkey && *env->event->pubkey) {
-                        nsync_mu_lock(&r->priv->mutex);
-                        nostr_invalidsig_record_fail(r, env->event->pubkey);
-                        nsync_mu_unlock(&r->priv->mutex);
-                    }
-                    nostr_metric_counter_add("event_invalidsig_record", 1);
+                    /* LN-01: no per-author accounting here; a claimed pubkey is
+                     * not proof of authorship before validation succeeds. */
+                    nostr_metric_counter_add("event_validation_rejected", 1);
                     // drop invalid event
                     if (debug_incoming_cached) {
                         char tmp[256];

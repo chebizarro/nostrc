@@ -12,6 +12,10 @@
 #define NOSTR_MAX_EVENT_SIZE_BYTES (256 * 1024) /* 256KB */
 #define NOSTR_MAX_TAGS_PER_EVENT 100
 #define NOSTR_MAX_TAG_DEPTH 4
+/* Bound on string elements inside one tag. Generous versus legitimate tags
+ * (imeta etc. are < 32) but stops adversarial element floods; the event size
+ * cap bounds total bytes. (Security review 2026-11-29, LN-12.) */
+#define NOSTR_MAX_TAG_ELEMENTS 1024
 
 /* Filters */
 #define NOSTR_MAX_FILTERS_PER_REQ 20
