@@ -1,4 +1,4 @@
-#include "../app/gh-call-media-backend.h"
+#include "gh-call-media-backend.h"
 
 /* Available even in builds without the optional GStreamer call backend. */
 G_DEFINE_INTERFACE(GhCallMediaBackend, gh_call_media_backend, G_TYPE_OBJECT)

@@ -18,7 +18,7 @@
 #include "gh-store.h"
 #include <sqlite3.h>
 #endif
-#include "../../../../nips/nip59/tests/nipac_wire_vector.h"
+#include "nipac_wire_vector.h"
 
 static const gchar *CALL_ID = "123e4567-e89b-12d3-a456-426614174000";
 static const gchar *SDP = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n";
@@ -125,6 +125,7 @@ static void accepted_offer(Fixture *f, gconstpointer data)
 }
 static void hidden_offer(Fixture *f, gconstpointer data)
 {
+  (void)f;
   (void)data;
 #if GROUNDHOG_HAVE_MESSAGE_POLICY
   allow(f);

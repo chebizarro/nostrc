@@ -3,7 +3,7 @@
 #include <libsecret/secret.h>
 #include <string.h>
 #ifdef __APPLE__
-#include "../store/gh-profile-guard.h"
+#include "gh-profile-guard.h"
 #endif
 
 #define TURN_SERVICE "org.nostr.Groundhog.CallTurn"

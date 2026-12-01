@@ -1,6 +1,6 @@
 #ifndef GH_CALL_MEDIA_H
 #define GH_CALL_MEDIA_H
-#include "../app/gh-call-media-backend.h"
+#include "gh-call-media-backend.h"
 #include <gtk/gtk.h>
 #include <gst/gst.h>
 G_BEGIN_DECLS

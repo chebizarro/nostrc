@@ -181,7 +181,7 @@ find_tooltip_button(GtkWidget *root, const char *tooltip)
   return NULL;
 }
 
-static void
+G_GNUC_UNUSED static void
 assert_strv(Fixture *f, const char *key, const char *const *expected)
 {
   g_auto(GStrv) actual = g_settings_get_strv(f->settings, key);
@@ -514,7 +514,7 @@ secret_service_up(void)
   g_bus_unwatch_name(watcher);
 }
 
-static gboolean
+G_GNUC_UNUSED static gboolean
 toast_or_error(gpointer data)
 {
   Fixture *f = data;
@@ -522,7 +522,7 @@ toast_or_error(gpointer data)
          gtk_widget_get_visible(child(f, "turn_error"));
 }
 
-static gboolean
+G_GNUC_UNUSED static gboolean
 credential_saved(gpointer data)
 {
   return strstr(credential_status(data), "Saved for") != NULL;

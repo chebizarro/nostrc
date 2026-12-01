@@ -2,7 +2,7 @@
 #define TURN_TEST_KEYCHAIN_H
 #ifdef __APPLE__
 #include "gh-call-settings-private.h"
-#include "../../../../tests/common/nostrc-test-keychain-guard.h"
+#include "nostrc-test-keychain-guard.h"
 #include <glib/gstdio.h>
 
 static SecKeychainRef turn_test_keychain;

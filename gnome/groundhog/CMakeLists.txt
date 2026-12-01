@@ -4136,6 +4136,7 @@ if(TARGET groundhog-account-relays AND TARGET groundhog-conversations AND
       target_link_libraries(test-groundhog-calls PRIVATE groundhog-store-conversations)
       groundhog_store_link_sqlcipher_first(test-groundhog-calls)
     endif()
+    target_include_directories(test-groundhog-calls PRIVATE ${CMAKE_SOURCE_DIR}/nips/nip59/tests)
     target_compile_options(test-groundhog-calls PRIVATE -Wall -Wextra -Werror)
     target_compile_definitions(test-groundhog-calls PRIVATE GH_CALL_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
     add_dependencies(test-groundhog-calls groundhog-test-schemas)
