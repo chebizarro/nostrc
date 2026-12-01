@@ -49,20 +49,29 @@ class GroundhogGuiSanitizers(unittest.TestCase):
         self.assertEqual(targets.count("test_nostrdb_supersession"), 1)
         self.assertTrue(registrations.isdisjoint(targets))
 
-    def test_call_enrollment_maps_two_process_to_its_real_peer_executable(self):
+    def test_call_suites_are_enrolled_and_two_process_builds_its_real_peer(self):
         calls = {"groundhog-calls", "groundhog-call-capabilities", "groundhog-call-loopback",
                  "groundhog-call-media", "groundhog-call-media-two-process", "groundhog-call-settings",
                  "groundhog-call-settings-store-failure", "groundhog-call-ui", "groundhog-call-preferences"}
-        # The source-bearing voice branch enrolls these together. Do not invent
-        # registrations in a checkout where that branch has not landed.
-        candidate = self.workflow.replace("        groundhog-identity groundhog-account ",
-            "        " + " ".join(sorted(calls)) + "\n        groundhog-identity groundhog-account ", 1)
-        config = self.config(candidate)
-        self.assertTrue(calls <= set(config["GH_SAN_TESTS"]))
-        self.assertIn("test-groundhog-call-media", config["GH_SAN_TARGETS"])
-        self.assertNotIn("test-groundhog-call-media-two-process", config["GH_SAN_TARGETS"])
-        self.assertTrue({"test-" + name for name in calls - {"groundhog-call-media-two-process"}}
-                        <= set(config["GH_SAN_TARGETS"]))
+        # nostrc-44vhc: the workflow and the shared profile enroll them together.
+        config = self.adapter["configuration"](
+            ROOT / ".github/workflows/groundhog-ci.yml", str(ROOT),
+            ROOT / "tests/selection/inventory.json", "groundhog.linux.sanitizers",
+        )
+        self.assertLessEqual(calls, set(config["GH_SAN_TESTS"]))
+        targets = config["GH_SAN_TARGETS"]
+        self.assertEqual(targets.count("test-groundhog-call-media"), 1)
+        self.assertNotIn("test-groundhog-call-media-two-process", targets)
+        self.assertLessEqual({"test-" + name for name in calls - {"groundhog-call-media-two-process"}},
+                             set(targets))
+        env = dict(value.split("=", 1) for value in config["GH_SAN_ENV"])
+        self.assertEqual(env["GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME"], "1")
+        # Without its peer mapping the two-process suite would build a phantom target.
+        unmapped = self.workflow.replace(
+            "groundhog-call-media-two-process) targets+=(test-groundhog-call-media) ;; ", "", 1)
+        self.assertNotEqual(unmapped, self.workflow)
+        with self.assertRaises(self.adapter["WorkflowError"]):
+            self.config(unmapped)
 
     def test_withdrawn_nonmember_exemption_cannot_omit_gui_suites(self):
         policy = s.load_inventory(ROOT / "tests/selection/inventory.json")

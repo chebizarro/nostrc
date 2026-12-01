@@ -22,7 +22,7 @@ class GroundhogCallSelection(unittest.TestCase):
     def setUp(self):
         self.policy = s.load_inventory(ROOT / "tests/selection/inventory.json")
 
-    def test_authored_registrations_have_one_ordinary_owner_not_sanitizer_claims(self):
+    def test_authored_registrations_have_one_owner_in_ordinary_and_sanitizer_profiles(self):
         source = "\n".join((ROOT / path).read_text() for path in (
             "gnome/groundhog/CMakeLists.txt",
             "gnome/groundhog/cmake/GroundhogCalls.cmake",
@@ -34,13 +34,14 @@ class GroundhogCallSelection(unittest.TestCase):
                       if name in check.get("ctest_tests", {}).get("groundhog.linux", [])]
             self.assertEqual(len(owners), 1, name)
             check = owners[0]
-            self.assertEqual(check["profiles"], ["groundhog.linux"])
+            self.assertEqual(check["profiles"], ["groundhog.linux", "groundhog.linux.sanitizers"])
+            self.assertEqual(check["ctest_tests"]["groundhog.linux.sanitizers"], [name])
             self.assertEqual(check["expected_outcome"], "pass")
             target = "test-groundhog-call-media" if name.endswith("-two-process") else "test-" + name
             self.assertEqual(check["build_targets"], [target])
         sanitizer = self.policy["profiles"]["groundhog.linux.sanitizers"]["sanitizer_compatibility"]
-        # nostrc-44vhc: adding hosted call coverage requires a deliberate workflow change.
-        self.assertFalse(CALLS & set(sanitizer["GH_SAN_TESTS"]))
+        # nostrc-44vhc: the hosted sanitizer job runs every call suite.
+        self.assertLessEqual(CALLS, set(sanitizer["GH_SAN_TESTS"]))
         for suffix in ("ui", "preferences"):
             self.assertIn("display", self.policy["checks"]["groundhog.call_" + suffix]["requires"])
 

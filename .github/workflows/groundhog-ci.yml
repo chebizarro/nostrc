@@ -406,6 +406,8 @@ jobs:
     # library outside Groundhog that Groundhog cannot free is suppressed in
     # gnome/groundhog/tests/lsan.supp, each entry naming its bead; a leak in
     # Groundhog code is fixed instead. Widget tests run here too (nostrc-4bi6r).
+    # So do the call suites, with the required WebRTC/libnice runtime
+    # (nostrc-44vhc); the two-process peer runs test-groundhog-call-media.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     if: ${{ !inputs.affected }}
@@ -441,6 +443,9 @@ jobs:
         groundhog-voice-ui groundhog-attachment-ui groundhog-nip46-pair-dialog
         groundhog-report-ui groundhog-draft-sync-gui groundhog-lists-ui
         groundhog-social-sync-gui groundhog-emoji groundhog-poll-ui groundhog-gtk-lsan
+        groundhog-calls groundhog-call-capabilities groundhog-call-loopback groundhog-call-media
+        groundhog-call-media-two-process groundhog-call-settings groundhog-call-settings-store-failure
+        groundhog-call-ui groundhog-call-preferences
         nostrc-test-bus-selftest test_relay_teardown_leaks test_connection_recv_drain
         libnostr_subscription_enqueue
         nostrdb_supersession_crowded nostrdb_supersession_increasing nostrdb_supersession_missing-d
