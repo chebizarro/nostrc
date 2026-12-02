@@ -227,7 +227,7 @@ jobs:
             -DBUILD_APPS=ON -DBUILD_GNOSTR_APP=OFF -DBUILD_GROUNDHOG="$groundhog" \
             -DBUILD_TESTING=ON -DBUILD_SIGNER_TESTS=ON -DBUILD_NATIVE_HOST=ON \
             -DNIP55L_SECRET_BACKEND=libsecret -DGROUNDHOG_STORE_KEY_DEFAULT_BACKEND=secret-service \
-            -DBUILD_RELAYD=OFF -DSIGNET_ENABLE=OFF -DENABLE_TCP_IPC=ON -DNIP55L_TEST_TRUST_ENV=ON "${flags[@]}"
+            -DBUILD_RELAYD=OFF -DSIGNET_ENABLE=OFF -DBUILD_FIPS=OFF -DENABLE_TCP_IPC=ON -DNIP55L_TEST_TRUST_ENV=ON "${flags[@]}"
       - name: Build legacy broad / advisory / supplemental targets
         if: steps.gate.outputs.affected != 'true' || (matrix.mode == 'tsan' && steps.selection.outputs.has_checks == 'true') || steps.selection.outputs.grotto_frontend == 'true' || steps.selection.outputs.grotto_package == 'true'
         run: cmake --build build --parallel 2
