@@ -689,6 +689,7 @@
       "runtime_inputs": [
         "{source}/scripts/test-grotto-lsan-suppressions.py",
         "{source}/apps/grotto/tests/lsan.supp",
+        "{source}/nostr-gtk/tests/lsan.supp",
         "{source}/apps/grotto",
         "{source}/nips/nip55l",
         "{source}/nostr-gobject",
@@ -28301,6 +28302,15 @@
         "selection.contract"
       ],
       "reason": "Exact legacy macOS NIP-5F TCP applicability changes require broad validation."
+    },
+    {
+      "effect": "impact",
+      "exact": "scripts/test-grotto-lsan-suppressions.py",
+      "nodes": [
+        "grotto.gui",
+        "nostr.gtk"
+      ],
+      "reason": "GUI LSan counterfactual for the Grotto and nostr-gtk suppression files; selects their owners' checks, not broad validation."
     },
     {
       "effect": "global",
