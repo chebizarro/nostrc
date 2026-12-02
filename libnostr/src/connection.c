@@ -566,10 +566,12 @@ queue_message:;
             if (now_us - last_us > (uint64_t)read_to_s * 1000000ULL) {
                 nostr_rl_log(NLOG_WARN, "ws", "read timeout: no data for %llds", (long long)read_to_s);
                 nostr_metric_counter_add("ws_timeout_read", 1);
-                // Avoid closing from timer callback; just log and continue.
-                // The upper layers can decide to reconnect.
+                /* A read deadline is a disconnect: closing wakes the relay
+                 * reader, which reconnects and reissues the live REQs. This
+                 * used to log and return without re-arming the timer, so the
+                 * connection was never looked at again (nostrc-c8rjw). */
                 priv_unref(priv);
-                return 0;
+                return -1;
             }
         }
         /* nostrc-ping: progress violation check removed.
@@ -640,14 +642,16 @@ static const struct lws_protocols protocols[] = {
  * long after nostr_connection_new() has returned.  A local variable would
  * become a dangling pointer the moment the function exited, causing UB.
  *
- * secs_since_valid_ping=25  — send WS PING after 25s of silence
- * secs_since_valid_hangup=55 — close if no PONG/data within 55s of last ping
+ * secs_since_valid_ping   — send WS PING after this much silence (default 25s)
+ * secs_since_valid_hangup — close after this long without a PONG (default 55s)
+ * Both come from security_limits_runtime.h and are set once, before the first
+ * connection, by connection_runtime_init_once().
  *
  * Relay subscriptions carry zero application bytes when no events arrive.
  * PING/PONG is the only correct liveness signal for idle connections.
  */
 static const uint32_t g_retry_table[] = {1000, 2000, 3000};
-static const lws_retry_bo_t g_retry_bo = {
+static lws_retry_bo_t g_retry_bo = {
     .retry_ms_table       = g_retry_table,
     .retry_ms_table_count = LWS_ARRAY_SIZE(g_retry_table),
     .conceal_count        = 3,
@@ -676,6 +680,8 @@ static int g_lws_stopping = 0;
 static pthread_once_t g_runtime_once = PTHREAD_ONCE_INIT;
 
 static void connection_runtime_init_once(void) {
+    g_retry_bo.secs_since_valid_ping = (uint16_t)nostr_limit_ws_ping_seconds();
+    g_retry_bo.secs_since_valid_hangup = (uint16_t)nostr_limit_ws_hangup_seconds();
     /* Register crypto cleanup BEFORE network cleanup (atexit is LIFO). */
     OPENSSL_init_ssl(0, NULL);
     if (atexit(nostr_connection_shutdown) != 0) abort();

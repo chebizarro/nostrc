@@ -38,6 +38,11 @@ NOSTR_API int64_t nostr_limit_max_filters_per_req(void);
 
 /* WebSocket slowloris/timeouts */
 NOSTR_API int64_t nostr_limit_ws_read_timeout_seconds(void);
+/* Client keepalive: PING after this much silence, and drop the connection when
+ * nothing (PONG or data) has proven it alive for this long.
+ * NOSTR_WS_PING_SECONDS / NOSTR_WS_HANGUP_SECONDS, default 25 / 55. */
+NOSTR_API int64_t nostr_limit_ws_ping_seconds(void);
+NOSTR_API int64_t nostr_limit_ws_hangup_seconds(void);
 NOSTR_API int64_t nostr_limit_ws_progress_window_ms(void);
 NOSTR_API int64_t nostr_limit_ws_min_bytes_per_window(void);
 

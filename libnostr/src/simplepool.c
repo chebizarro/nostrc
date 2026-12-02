@@ -1654,7 +1654,21 @@ static void pool_drain_all(NostrSimplePool *pool,
         while (remaining && pool_sub_active(pool, sub)) {
             NostrOrderedDelivery delivery;
             NostrOrderedKind kind = nostr_subscription_next_ordered(sub, &delivery);
-            if (kind == NOSTR_ORDERED_NONE || kind == NOSTR_ORDERED_STOP) break;
+            if (kind == NOSTR_ORDERED_STOP) {
+                /* Cancelled and fully drained: a retired REQ is not live, so
+                 * it must neither count as this relay's subscription nor
+                 * accumulate (nostrc-c8rjw). */
+                pthread_mutex_lock(&pool->pool_mutex);
+                for (size_t j = 0; j < pool->subs_count; j++) {
+                    if (pool->subs[j] != sub) continue;
+                    nostr_subscription_free(sub);
+                    pool_remove_sub_locked(pool, j);
+                    break;
+                }
+                pthread_mutex_unlock(&pool->pool_mutex);
+                break;
+            }
+            if (kind == NOSTR_ORDERED_NONE) break;
             if (kind == NOSTR_ORDERED_EVENT) {
                 remaining--;
                 pool_collect_event(pool, sub, &delivery, batch, batch_len, batch_cap);

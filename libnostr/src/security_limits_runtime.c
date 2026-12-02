@@ -83,6 +83,8 @@ typedef struct {
   int64_t ws_read_timeout_seconds;
   int64_t ws_progress_window_ms;
   int64_t ws_min_bytes_per_window;
+  int64_t ws_ping_seconds;
+  int64_t ws_hangup_seconds;
 } nostr_limits_t;
 
 static nostr_limits_t g_limits;
@@ -115,6 +117,14 @@ static void limits_init_once(void) {
   g_limits.ws_read_timeout_seconds    = read_ll_env("NOSTR_WS_READ_TIMEOUT_SECONDS", 120);   /* default 120s */
   g_limits.ws_progress_window_ms      = read_ll_env("NOSTR_WS_PROGRESS_WINDOW_MS", 30000);    /* default 30s window */
   g_limits.ws_min_bytes_per_window    = read_ll_env("NOSTR_WS_MIN_BYTES_PER_WINDOW", 1);      /* default 1B */
+  g_limits.ws_ping_seconds            = read_ll_env("NOSTR_WS_PING_SECONDS", 25);
+  g_limits.ws_hangup_seconds          = read_ll_env("NOSTR_WS_HANGUP_SECONDS", 55);
+  /* lws compares both with a uint16_t and needs ping < hangup. */
+  if (g_limits.ws_ping_seconds < 1 || g_limits.ws_ping_seconds > 3600)
+    g_limits.ws_ping_seconds = 25;
+  if (g_limits.ws_hangup_seconds <= g_limits.ws_ping_seconds ||
+      g_limits.ws_hangup_seconds > 7200)
+    g_limits.ws_hangup_seconds = g_limits.ws_ping_seconds + 30;
 }
 
 static inline void limits_ensure_init(void) {
@@ -219,6 +229,16 @@ int64_t nostr_limit_invalidsig_ban_seconds(void) {
 int64_t nostr_limit_ws_read_timeout_seconds(void) {
   limits_ensure_init();
   return g_limits.ws_read_timeout_seconds;
+}
+
+int64_t nostr_limit_ws_ping_seconds(void) {
+  limits_ensure_init();
+  return g_limits.ws_ping_seconds;
+}
+
+int64_t nostr_limit_ws_hangup_seconds(void) {
+  limits_ensure_init();
+  return g_limits.ws_hangup_seconds;
 }
 
 int64_t nostr_limit_ws_progress_window_ms(void) {
