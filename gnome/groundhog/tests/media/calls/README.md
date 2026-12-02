@@ -131,12 +131,18 @@ Settings, owned by this backend (the Preferences page is separate work):
 
 libnice supports one active STUN endpoint; the first configured entry is used.
 The ordered list is retained for user choice, **not automatic STUN failover**.
-TURN credentials use the asynchronous `gh_call_turn_password_*` APIs and the
-platform Secret Service, keyed by exact URL and username. They are not stored
-in GSettings, logs or call history. This implementation does not access the
-macOS login keychain; a Secret Service is required on that development platform.
-Native TURN Keychain storage is tracked as `nostrc-zrvr8`; the existing store-key
-and NIP-46 abstractions have purpose-specific schemas and cannot store TURN passwords.
+TURN credentials use the asynchronous `gh_call_turn_password_*` lookup, store
+and delete APIs, keyed by exact URL and username. Native macOS Keychain storage
+(`nostrc-zrvr8`) uses a dedicated `org.nostr.Groundhog.CallTurn` generic-password
+service with the default application ACL and iCloud synchronization disabled;
+Linux uses Secret Service. macOS smoke builds configured with
+`GROUNDHOG_STORE_KEY_DEFAULT_BACKEND=secret-service` use Secret Service too.
+Credentials are not stored in GSettings, logs or call history. Preferences shows
+saved, missing or unavailable status and enables relay-only after a credential
+is saved; locked or denied Keychain access is reported as an error. Native tests
+use an explicitly referenced temporary Keychain and verify that the developer's
+default Keychain and search list are unchanged. Store-key and NIP-46 credentials
+retain their separate, purpose-specific schemas.
 Do not enable GStreamer protocol debugging for owner calls: upstream debugging
 can expose SDP or credential-bearing TURN URLs.
 
