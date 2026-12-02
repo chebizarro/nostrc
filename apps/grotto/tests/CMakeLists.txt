@@ -654,7 +654,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (GNOSTR_ENABLE_ASAN OR GO_ENABLE_ASAN)
   # fontconfig and libadwaita owners (nostrc-0cfsg.36.24); their recursive
   # stacks pass ASan's default 30 frames before the named owner.
   foreach(gui_suite signer/approval-integration signer/onboarding signer/ui-layout signer/ui-accessibility
-      signer/ui signer/approval-dialog signer/qr-scanner signer/desktop-contract)
+      signer/ui signer/approval-dialog signer/qr-scanner signer/desktop-contract
+      signer/remote-signing signer/profile-integration signer/dialog-sizing)
     if(TEST ${gui_suite})
       set_property(TEST ${gui_suite} APPEND PROPERTY ENVIRONMENT
         "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan.supp:print_suppressions=1")
@@ -662,7 +663,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (GNOSTR_ENABLE_ASAN OR GO_ENABLE_ASAN)
         "ASAN_OPTIONS=string_append::malloc_context_size=100")
     endif()
   endforeach()
-  foreach(gui_suite signer/ui-layout signer/ui-accessibility)
+  foreach(gui_suite signer/ui-layout signer/ui-accessibility signer/dialog-sizing)
     # CI's Xvfb has no hardware GL. Render the same GTK scene directly in
     # software rather than spending sanitizer time in Mesa's software GL path.
     set_property(TEST ${gui_suite} APPEND PROPERTY ENVIRONMENT

@@ -188,7 +188,7 @@ static int build_signed_event(NostrOtelProducer *producer, NostrOtelSignal signa
     }
     event->kind = nostr_otel_signal_kind(signal);
     event->created_at = (int64_t)time(NULL);
-    event->tags = tags;
+    nostr_event_set_tags(event, tags); /* frees the default empty tags */
     event->content = content; /* ownership moves into the event */
 
     if (producer->signer.sign(event, producer->signer.user_data) != 0) {

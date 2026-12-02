@@ -125,7 +125,7 @@ int default_deserialize_event(NostrEvent *event, const char *json_str) {
             }
             nostr_tags_append(tags, nt);
         }
-        event->tags = tags;
+        nostr_event_set_tags(event, tags); /* frees any default empty tags */
     }
 
     json_decref(root);

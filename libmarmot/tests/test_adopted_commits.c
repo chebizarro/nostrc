@@ -1020,7 +1020,9 @@ fz_state(Member *o, const char *name)
     NostrEvent *ev = nostr_event_new();
     CHECK(ev && nostr_event_deserialize_compact(ev, fork_event(name), NULL), "event");
     uint8_t id[32];
-    CHECK(marmot_hex_decode(nostr_event_get_id(ev), id, 32) == 0, "id");
+    char *id_hex = nostr_event_get_id(ev);
+    CHECK(id_hex && marmot_hex_decode(id_hex, id, 32) == 0, "id");
+    free(id_hex);
     nostr_event_free(ev);
     MarmotMessage *msg = NULL;
     int st = -1;

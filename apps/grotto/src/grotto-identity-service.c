@@ -103,7 +103,8 @@ static void default_done(GObject *source, GAsyncResult *result, gpointer data) {
   g_autoptr(GError) error = NULL;
   g_autoptr(GVariant) reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
   GDBusProxy *proxy = grotto_home_model_proxy(self->control);
-  if (!proxy || g_strcmp0(g_task_get_task_data(task), g_dbus_proxy_get_name_owner(proxy)))
+  g_autofree char *owner = proxy ? g_dbus_proxy_get_name_owner(proxy) : NULL;
+  if (!proxy || g_strcmp0(g_task_get_task_data(task), owner))
     g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Signer changed");
   else if (error) g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "Identity wasn't updated");
   else { refresh(self); g_task_return_boolean(task, TRUE); }
@@ -137,8 +138,8 @@ static void invoke(GrottoPanelsService *service, GrottoPanelCommand command, con
     g_object_unref(task); return;
   }
   GDBusProxy *proxy = grotto_home_model_proxy(self->control);
-  const char *owner = g_dbus_proxy_get_name_owner(proxy);
-  g_task_set_task_data(task, g_strdup(owner), g_free);
+  char *owner = g_dbus_proxy_get_name_owner(proxy);
+  g_task_set_task_data(task, owner, g_free); /* the task owns the name */
   g_dbus_connection_call(g_dbus_proxy_get_connection(proxy), owner,
     "/org/nostr/signer/grotto", "org.nostr.Grotto.Control1", "SetDefaultIdentityForLegacy",
     g_variant_new("(s)", args->public_key), G_VARIANT_TYPE_UNIT, G_DBUS_CALL_FLAGS_NO_AUTO_START,

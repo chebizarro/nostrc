@@ -812,13 +812,13 @@ static void profile_activate(GApplication *application, gpointer data) {
   NostrEvent *reviewed = nostr_event_new(); char reviewed_id[65]; g_assert_cmpint(nostr_event_deserialize(reviewed, approval.reviewed), ==, 0);
   g_assert_cmpstr(nostr_event_get_content(event), ==, nostr_event_get_content(reviewed));
   g_assert_cmpint(nostr_event_compute_id(reviewed, reviewed_id), ==, NOSTR_EVENT_VALIDATION_OK);
-  g_assert_cmpstr(nostr_event_get_id(event), ==, reviewed_id); g_assert_cmpuint(nostr_tags_size(nostr_event_get_tags(event)), ==, 0); nostr_event_free(reviewed);
+  { g_autofree char *event_id = nostr_event_get_id(event); g_assert_cmpstr(event_id, ==, reviewed_id); } g_assert_cmpuint(nostr_tags_size(nostr_event_get_tags(event)), ==, 0); nostr_event_free(reviewed);
   g_autoptr(JsonParser) content = json_parser_new(); g_assert_true(json_parser_load_from_data(content, nostr_event_get_content(event), -1, NULL));
   g_assert_true(json_object_get_boolean_member(json_object_get_object_member(json_node_get_object(json_parser_get_root(content)), "extension"), "keep"));
   g_assert_true(json_object_get_boolean_member(json_node_get_object(json_parser_get_root(content)), "bot"));
   g_assert_cmpuint(probe.requests, ==, bootstrap_requests);
   bunker_test_relay_stats(bootstrap, &bc, &br, &bp); g_assert_cmpuint(bp, ==, 2);
-  g_test_message("Published kind-0 event %s after exactly one review", nostr_event_get_id(event)); nostr_event_free(event);
+  { g_autofree char *event_id = nostr_event_get_id(event); g_test_message("Published kind-0 event %s after exactly one review", event_id); } nostr_event_free(event);
   g_autofree char *cache = g_strdup_printf("%s/grotto/profiles/%s-0.json", g_get_user_cache_dir(), hex);
   g_assert_true(g_file_test(cache, G_FILE_TEST_IS_REGULAR));
   g_assert_nonnull(find(panel, "Alice"));

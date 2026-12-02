@@ -685,7 +685,6 @@ query_thread_func(GTask         *task,
     } RelaySubItem;
 
     GPtrArray *items = g_ptr_array_new();
-    GoContext *bg = go_context_background();
 
     for (guint i = 0; i < n_relays; i++) {
         if (cancellable && g_cancellable_is_cancelled(cancellable))
@@ -721,7 +720,7 @@ query_thread_func(GTask         *task,
         POOL_QUERY_DEBUG("[POOL_QUERY] relay[%u] %s: connected OK in %lldms",
                          i, url, (long long)(dt / 1000));
 
-        struct NostrSubscription *sub = nostr_relay_prepare_subscription(core_relay, bg, filters);
+        struct NostrSubscription *sub = nostr_relay_prepare_subscription(core_relay, NULL, filters); /* ctx unused */
         if (!sub) {
             POOL_QUERY_DEBUG("[POOL_QUERY] relay[%u] %s: prepare_subscription FAILED (filters=%p count=%zu)",
                              i, url, (void *)filters, filters ? filters->count : 0);
@@ -1401,6 +1400,7 @@ multi_sub_subscribe_to_relay(GNostrPoolMultiSub *multi_sub, GNostrRelay *relay)
             g_warning("Multi-sub: failed to copy filter for %s", url);
             return FALSE;
         }
+        nostr_filter_free(f); /* contents moved; free the zeroed shell */
     }
     
     /* Create subscription for this relay */
@@ -1508,8 +1508,9 @@ gnostr_pool_subscribe_multi(GNostrPool                   *pool,
             g_free(multi_sub);
             return NULL;
         }
-        if (!nostr_filters_add(multi_sub->filters, filter_copy)) {
-            nostr_filter_free(filter_copy);
+        bool added = nostr_filters_add(multi_sub->filters, filter_copy);
+        nostr_filter_free(filter_copy); /* contents moved (or still owned) */
+        if (!added) {
             g_set_error_literal(error, NOSTR_ERROR, NOSTR_ERROR_CONNECTION_FAILED,
                                 "failed to add filter");
             nostr_filters_free(multi_sub->filters);

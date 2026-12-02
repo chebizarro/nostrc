@@ -17,7 +17,7 @@ static NostrEvent *make_event_with_tags(void) {
     NostrTags *ts = nostr_tags_new(0);
     ts = nostr_tags_append_unique(ts, t1);
     ts = nostr_tags_append_unique(ts, t2);
-    e->tags = ts;
+    nostr_event_set_tags(e, ts);
     return e;
 }
 

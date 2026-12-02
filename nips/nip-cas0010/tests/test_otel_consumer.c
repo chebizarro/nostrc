@@ -51,7 +51,7 @@ static NostrEvent *sign_event(const OtelTestSigner *ts, int kind, NostrTags *tag
     OTEL_CHECK(event != NULL, "event alloc");
     event->kind = kind;
     event->created_at = (int64_t)time(NULL);
-    event->tags = tags;
+    nostr_event_set_tags(event, tags);
     event->content = strdup(content);
     OTEL_CHECK(event->content != NULL, "content alloc");
     OTEL_CHECK(ts->signer.sign(event, ts->signer.user_data) == 0, "sign failed");

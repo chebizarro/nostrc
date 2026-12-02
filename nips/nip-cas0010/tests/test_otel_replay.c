@@ -47,7 +47,7 @@ static NostrEvent *sign_trace_event(const OtelTestSigner *ts, int64_t created_at
     OTEL_CHECK(event != NULL, "event alloc");
     event->kind = NOSTR_OTEL_KIND_TRACES;
     event->created_at = created_at;
-    event->tags = standard_tags();
+    nostr_event_set_tags(event, standard_tags());
     char *content = NULL;
     OTEL_CHECK_RC(nostr_otel_base64_encode((const uint8_t *)body, strlen(body), &content),
                   NOSTR_OTEL_OK);

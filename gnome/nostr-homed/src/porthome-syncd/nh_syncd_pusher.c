@@ -508,7 +508,7 @@ static int publish_via_libnostr(const nh_syncd_push_cfg *cfg,
         nostr_tag_new("d", d_tag, NULL),
         nostr_tag_new("client", "nostr-home-syncd", NULL));
     if (!tags) { nostr_event_free(e); free(content); return NH_SYNCD_ERR_OOM; }
-    e->tags = tags;
+    nostr_event_set_tags(e, tags); /* frees the default empty tags */
 
     if (nostr_event_sign(e, cfg->event_signer_nsec_hex) != 0) {
         nostr_event_free(e); free(content);

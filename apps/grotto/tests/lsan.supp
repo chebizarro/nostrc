@@ -1,6 +1,7 @@
 # Linux ASAN GUI workers only: approval-integration, onboarding, layout,
-# accessibility, ui, approval-dialog, qr-scanner, desktop-contract, and the
-# controller's presentation child (not its coordinator).
+# accessibility, ui, approval-dialog, qr-scanner, desktop-contract,
+# remote-signing, profile-integration, dialog-sizing, and the controller's
+# presentation child (not its coordinator).
 # detect_leaks=1 stays on; no application/fixture allocations are exempt.
 # No module, allocator, GObject, GVariant or wildcard suppressions.
 # Matching Ubuntu debug symbols are required (also for inlined/static frames).
@@ -33,3 +34,9 @@ leak:query_info_async_thread
 # transitions, then drops the pointer without unref in breakpoint_changed_tick_cb.
 # Match the breakpoint snapshot owner, never a generic GTK/GSK allocation.
 leak:adw_breakpoint_bin_snapshot
+
+# nostrc-0cfsg.36.24: GTK 4.14.5 gtk_widget_{add,remove}_mnemonic_label pass a
+# fresh gtk_widget_list_mnemonic_labels() GList to the ATContext, which does not
+# take ownership; GTK main now g_list_free()s it. Only that list is allocated.
+leak:gtk_widget_add_mnemonic_label
+leak:gtk_widget_remove_mnemonic_label

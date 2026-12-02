@@ -81,8 +81,7 @@ static inline NostrEvent *otel_test_event_copy(const NostrEvent *src) {
     copy->pubkey = src->pubkey ? strdup(src->pubkey) : NULL;
     copy->sig = src->sig ? strdup(src->sig) : NULL;
     copy->content = src->content ? strdup(src->content) : NULL;
-    copy->tags = nostr_tags_new(0);
-    OTEL_CHECK(copy->tags != NULL, "tags alloc");
+    OTEL_CHECK(copy->tags != NULL, "tags alloc"); /* nostr_event_new's empty list */
     size_t n = nostr_tags_size(src->tags);
     for (size_t i = 0; i < n; i++) {
         const NostrTag *tag = nostr_tags_get(src->tags, i);
