@@ -668,6 +668,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (GNOSTR_ENABLE_ASAN OR GO_ENABLE_ASAN)
     # software rather than spending sanitizer time in Mesa's software GL path.
     set_property(TEST ${gui_suite} APPEND PROPERTY ENVIRONMENT
       "GSK_RENDERER=cairo" "GDK_DISABLE=gl")
+    # Already RUN_SERIAL; hosted ASan wall time sits at 102-120 s of the native
+    # 120 s budget (PR #58 117 s, PR #61 118 s and one timeout), so under ASan
+    # only the limit scales for sanitizer overhead (nostrc-0cfsg.36.24).
+    set_tests_properties(${gui_suite} PROPERTIES TIMEOUT 240)
   endforeach()
 endif()
 

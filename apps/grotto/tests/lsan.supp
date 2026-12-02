@@ -40,3 +40,10 @@ leak:adw_breakpoint_bin_snapshot
 # take ownership; GTK main now g_list_free()s it. Only that list is allocated.
 leak:gtk_widget_add_mnemonic_label
 leak:gtk_widget_remove_mnemonic_label
+
+# nostrc-0cfsg.36.24: hosted ASan falls back to GTK 4.14.2 (4.14.5 has no amd64
+# dbgsym). Its GtkFileChooserWidget drops selection bitsets (selection_check,
+# update_chooser_entry, get_files, ...); upstream "filechooserwidget: Plug a
+# bunch of GtkBitset leaks" (d49816d2, in 4.14.5+) fixed them. Grotto code does
+# not allocate GtkBitsets; the rule also covers their roaring children.
+leak:gtk_bitset_new_empty
