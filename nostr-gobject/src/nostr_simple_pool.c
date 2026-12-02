@@ -507,7 +507,8 @@ static gpointer paginate_with_interval_thread(gpointer user_data) {
         if (next_until > 0) {
             nostr_filter_set_until_i64(f, (int64_t)next_until);
         }
-        nostr_filters_add(filters, f); /* moves f */
+        nostr_filters_add(filters, f); /* moves contents; free the zeroed shell */
+        nostr_filter_free(f);
 
         /* Prepare subs per URL */
         typedef struct { NostrRelay *relay; NostrSubscription *sub; gboolean eosed; } SubItem;
@@ -542,6 +543,7 @@ static gpointer paginate_with_interval_thread(gpointer user_data) {
             SubItem item = { .relay = relay, .sub = sub, .eosed = FALSE };
             g_ptr_array_add(subs, g_memdup2(&item, sizeof(SubItem)));
         }
+        go_context_unref(bg); /* each relay's connection context retains it */
 
         /* Drain page - nostrc-3gd6: replaced 1ms sleep with go_select_timeout */
         gboolean page_has_new = FALSE;
@@ -692,7 +694,6 @@ static gpointer subscribe_many_thread(gpointer user_data) {
     typedef struct { NostrRelay *relay; NostrSubscription *sub; gchar *url_copy; gboolean eosed; gboolean eose_pending; size_t eose_remaining; guint64 emitted; gint64 start_us; gint64 eose_us; } SubItem;
     GPtrArray *subs = g_ptr_array_new_with_free_func(NULL);
 
-    GoContext *bg = go_context_background();
     GNostrSimplePool *gobj_pool = GNOSTR_SIMPLE_POOL(ctx->self_obj);
     
     for (size_t i = 0; i < ctx->url_count; i++) {
@@ -758,7 +759,7 @@ static gpointer subscribe_many_thread(gpointer user_data) {
             }
         }
         
-        NostrSubscription *sub = nostr_relay_prepare_subscription(relay, bg, ctx->filters);
+        NostrSubscription *sub = nostr_relay_prepare_subscription(relay, NULL, ctx->filters);
         if (!sub) {
             g_debug("simple_pool: prepare_subscription failed for %s", url);
             /* DON'T free relay if it's in the pool! */
@@ -950,8 +951,9 @@ void gnostr_simple_pool_subscribe_many_async(GNostrSimplePool *self,
             for (size_t i = 0; i < filters->count; i++) {
                 NostrFilter *fc = nostr_filter_copy(&filters->filters[i]);
                 if (fc) {
-                    /* nostr_filters_add takes ownership and zeros fc */
+                    /* moves contents; free the zeroed shell */
                     nostr_filters_add(copy, fc);
+                    nostr_filter_free(fc);
                 }
             }
         }
@@ -1058,6 +1060,7 @@ static gpointer query_single_thread(gpointer user_data) {
             g_debug("query_single: relay %zu/%zu creating new connection to %s",
                     i + 1, ctx->url_count, url);
             relay = nostr_relay_new(gctx, url, &err);
+            go_context_unref(gctx); /* the relay's connection context retains it */
             if (!relay) {
                 g_debug("query_single: Failed to create relay for %s: %s", url,
                          err ? err->message : "unknown error");
@@ -1094,11 +1097,11 @@ static gpointer query_single_thread(gpointer user_data) {
         }
 
         // Create a subscription with the filter
-        GoContext *bg = go_context_background();
         NostrFilters *filters = nostr_filters_new();
         NostrFilter *fcopy = nostr_filter_copy(ctx->filter);
-        nostr_filters_add(filters, fcopy); /* moves fcopy contents */
-        NostrSubscription *sub = nostr_relay_prepare_subscription(relay, bg, filters);
+        nostr_filters_add(filters, fcopy); /* moves contents; free the zeroed shell */
+        nostr_filter_free(fcopy);
+        NostrSubscription *sub = nostr_relay_prepare_subscription(relay, NULL, filters);
 
         if (!sub) {
             g_debug("query_single: Failed to prepare subscription for %s", url);
@@ -1123,6 +1126,7 @@ static gpointer query_single_thread(gpointer user_data) {
             if (err) { free_error(err); err = NULL; }
             nostr_subscription_close(sub, NULL);
             nostr_subscription_free(sub);
+            nostr_filters_free(filters); /* borrowed by the subscription */
             continue;
         }
 
@@ -1224,6 +1228,7 @@ static gpointer query_single_thread(gpointer user_data) {
         nostr_subscription_unsubscribe(sub);
         nostr_subscription_close(sub, NULL);
         nostr_subscription_free(sub);
+        nostr_filters_free(filters); /* borrowed by the subscription */
 
         g_message("query_single: relay %zu/%zu done (%s), got %u events, total: %u",
                   i + 1, ctx->url_count, url, events_received, ctx->results->len);
@@ -1444,7 +1449,9 @@ static void *count_thread_func(void *arg) {
         /* For now, try the count and handle errors gracefully */
 
         /* Create a cancellable context for the count query */
-        CancelContextResult cancel_ctx = go_context_with_cancel(go_context_background());
+        GoContext *root_ctx = go_context_background();
+        CancelContextResult cancel_ctx = go_context_with_cancel(root_ctx);
+        go_context_unref(root_ctx); /* the child retains its parent */
         GoContext *query_ctx = cancel_ctx.context;
         if (!query_ctx) {
             g_debug("[COUNT] Failed to create context");
@@ -1736,7 +1743,9 @@ static void *fetch_profiles_goroutine(void *arg) {
               ctx->author_count, ctx->url_count);
     
     /* Create background context with cancel */
-    CancelContextResult cancel_ctx = go_context_with_cancel(go_context_background());
+    GoContext *root_ctx = go_context_background();
+    CancelContextResult cancel_ctx = go_context_with_cancel(root_ctx);
+    go_context_unref(root_ctx); /* the child retains its parent */
     GoContext *bg = cancel_ctx.context;
     CancelFunc cancel = cancel_ctx.cancel;
     
@@ -1758,7 +1767,8 @@ static void *fetch_profiles_goroutine(void *arg) {
             g_debug("[GOROUTINE]   ... and %zu more", ctx->author_count - 3);
         }
     }
-    nostr_filters_add(filters, f);
+    nostr_filters_add(filters, f); /* moves contents; free the zeroed shell */
+    nostr_filter_free(f);
     
     /* First pass: Ensure all relays exist and are connected.
      * This is CRITICAL - the goroutine was previously just looking for existing relays

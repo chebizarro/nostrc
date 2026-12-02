@@ -108,6 +108,18 @@ gn_media_probe_dimensions(GBytes *bytes, GnMediaFormats *out_format, guint *out_
   return TRUE;
 }
 
+/* The IEND chunk with its fixed CRC. Trailing bytes after it are tolerated. */
+static gboolean
+png_reaches_iend(GBytes *bytes)
+{
+  static const guint8 iend[] = { 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82 };
+  gsize len = 0;
+  const guint8 *d = g_bytes_get_data(bytes, &len);
+  for (gsize i = len >= sizeof iend ? len - sizeof iend + 1 : 0; i-- > 0;)
+    if (memcmp(d + i, iend, sizeof iend) == 0) return TRUE;
+  return FALSE;
+}
+
 static gboolean
 within(guint w, guint h, guint max_dimension, GError **error)
 {
@@ -170,6 +182,14 @@ gn_media_decode(GBytes *bytes, const GnMediaDecodeLimits *limits, GError **error
     }
     GdkTexture *still = gn_animated_image_decode_first_frame(bytes, max_dim, error);
     return still ? GDK_PAINTABLE(still) : NULL;
+  }
+  /* GTK's PNG loader (4.14, Ubuntu 24.04) loses its full-size pixel buffer
+   * when libpng fails mid-image: its setjmp handler frees stale NULL locals.
+   * Refuse a PNG that never reaches IEND, e.g. a cut-off download, before it
+   * gets there. Corrupt complete PNGs still can (nostrc-o86j8). */
+  if (format == GN_MEDIA_FORMAT_PNG && !png_reaches_iend(bytes)) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Truncated image");
+    return NULL;
   }
   /* PNG or JPEG by magic and within bounds: GTK's built-in loaders. */
   GdkTexture *texture = gdk_texture_new_from_bytes(bytes, error);

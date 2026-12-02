@@ -1892,15 +1892,44 @@ static void connection_link_actions(void) {
   g_assert_cmpint(g_application_run(G_APPLICATION(app), 0, NULL), ==, 0);
   g_clear_object(&app); WAIT(apps_gone == 1);
 }
-static gboolean has_active_folder_breadcrumb(GtkWidget *widget) {
+static GtkWidget *active_folder_breadcrumb(GtkWidget *widget) {
   if (GTK_IS_TOGGLE_BUTTON(widget) && gtk_widget_get_mapped(widget) &&
       gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget))) {
     for (GtkWidget *parent = gtk_widget_get_parent(widget); parent; parent = gtk_widget_get_parent(parent))
-      if (g_str_equal(gtk_widget_get_css_name(parent), "pathbar")) return TRUE;
+      if (g_str_equal(gtk_widget_get_css_name(parent), "pathbar")) return widget;
   }
-  for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child))
-    if (has_active_folder_breadcrumb(child)) return TRUE;
-  return FALSE;
+  for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child)) {
+    GtkWidget *crumb = active_folder_breadcrumb(child);
+    if (crumb) return crumb;
+  }
+  return NULL;
+}
+static const char *first_label_text(GtkWidget *widget) {
+  if (GTK_IS_LABEL(widget)) return gtk_label_get_text(GTK_LABEL(widget));
+  for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child)) {
+    const char *text = first_label_text(child);
+    if (text) return text;
+  }
+  return NULL;
+}
+/* GTK 4.14 builds breadcrumbs with one async query per folder: first "/" at
+ * construction, then the current folder (the working directory here). The
+ * first walk's crumb is active while the second still runs, and dismissing
+ * the chooser mid-walk trips GTK #8534 (nostrc-hmrgk). Crumbs map only when a
+ * walk completes, so wait for the active one to name the current folder. */
+static gboolean chooser_breadcrumbs_settled(GtkWindow *chooser) {
+  GtkWidget *crumb = active_folder_breadcrumb(GTK_WIDGET(chooser));
+  if (!crumb || gtk_widget_get_cursor(GTK_WIDGET(chooser))) return FALSE;
+  G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+  g_autoptr(GFile) folder = gtk_file_chooser_get_current_folder(GTK_FILE_CHOOSER(chooser));
+  G_GNUC_END_IGNORE_DEPRECATIONS
+  if (!folder) return FALSE;
+  g_autoptr(GFile) parent = g_file_get_parent(folder);
+  if (!parent) return TRUE; /* "/" reuses the construction-time crumb */
+  g_autoptr(GFileInfo) info = g_file_query_info(folder, G_FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME,
+                                                G_FILE_QUERY_INFO_NONE, NULL, NULL);
+  const char *label = first_label_text(crumb);
+  return info && label && g_str_equal(label, g_file_info_get_display_name(info));
 }
 static void backup_file_keyboard_activate(GApplication *application, gpointer data) {
   accounts_store_add(accounts_store_get_default(), npub, "My identity", NULL);
@@ -1933,7 +1962,7 @@ static void backup_file_keyboard_activate(GApplication *application, gpointer da
   g_autoptr(GtkWindow) chooser = NULL; WAIT((chooser = find_file_chooser()) != NULL);
   /* Mapping precedes the async folder and breadcrumb loads. Cancelling
    * either on GTK 4.14 can leave a modal error or a late pathbar callback. */
-  WAIT(has_active_folder_breadcrumb(GTK_WIDGET(chooser)) && !gtk_widget_get_cursor(GTK_WIDGET(chooser)));
+  WAIT(chooser_breadcrumbs_settled(chooser));
   g_assert_cmpuint(encrypted_exports, ==, before);
   g_assert_true(GTK_IS_DIALOG(chooser)); gtk_dialog_response(GTK_DIALOG(chooser), GTK_RESPONSE_CANCEL);
   WAIT(gtk_widget_is_sensitive(save) && !gtk_widget_get_mapped(GTK_WIDGET(chooser)));

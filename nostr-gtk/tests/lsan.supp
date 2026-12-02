@@ -1,0 +1,15 @@
+# Linux ASAN display tests of nostr-gtk only (see nostr-gtk/CMakeLists.txt).
+# detect_leaks=1 stays on; no nostr-gtk/test allocations are exempt.
+# Exact third-party function names only; the same source-proven rules as
+# apps/grotto/tests/lsan.supp, which carries the source proof. Matching Ubuntu
+# debug symbols are required. scripts/test-grotto-lsan-suppressions.py checks
+# that deliberate application leaks still fail with this file loaded.
+
+# nostrc-ydtdf: Pango 1.52.1 match_in_thread stores FcFontSetMatch results in
+# the font map's process-lived pattern cache.
+leak:match_in_thread
+# nostrc-ydtdf: pango_fc_font_map_load_fontset fills the same fontset/pattern caches.
+leak:pango_fc_font_map_load_fontset
+# nostrc-ydtdf: fontconfig 2.15.0 FcParsePattern appends parsed patterns to the
+# default configuration at first use.
+leak:FcParsePattern

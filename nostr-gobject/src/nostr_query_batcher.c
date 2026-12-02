@@ -99,8 +99,8 @@ static NostrFilters *combine_filters(GPtrArray *requests) {
         BatchedRequest *req = g_ptr_array_index(requests, i);
         if (!req->cancelled && req->filter) {
             NostrFilter *copy = nostr_filter_copy(req->filter);
-            nostr_filters_add(combined, copy);
-            /* nostr_filters_add takes ownership and zeros the source */
+            nostr_filters_add(combined, copy); /* moves contents */
+            nostr_filter_free(copy);             /* free the zeroed shell */
         }
     }
 

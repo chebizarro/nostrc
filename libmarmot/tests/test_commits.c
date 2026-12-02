@@ -8245,7 +8245,9 @@ stored_message_state(Member *x, const char *event_json)
     NostrEvent *ev = nostr_event_new();
     CHECK(ev && nostr_event_deserialize_compact(ev, event_json, NULL), "event");
     uint8_t id[32];
-    CHECK(marmot_hex_decode(nostr_event_get_id(ev), id, 32) == 0, "event id");
+    char *id_hex = nostr_event_get_id(ev);
+    CHECK(id_hex && marmot_hex_decode(id_hex, id, 32) == 0, "event id");
+    free(id_hex);
     nostr_event_free(ev);
     MarmotMessage *msg = NULL;
     OK(x->m->storage->find_message_by_id(x->m->storage->ctx, id, &msg));
@@ -8260,10 +8262,12 @@ result_invalidates(const MarmotMessageResult *r, const char *event_json)
 {
     NostrEvent *ev = nostr_event_new();
     CHECK(ev && nostr_event_deserialize_compact(ev, event_json, NULL), "event");
+    char *id_hex = nostr_event_get_id(ev);
+    CHECK(id_hex, "event id");
     bool found = false;
     for (size_t i = 0; i < r->convergence.invalidated_count; i++)
-        found = found || strcmp(r->convergence.invalidated_message_ids[i],
-                                nostr_event_get_id(ev)) == 0;
+        found = found || strcmp(r->convergence.invalidated_message_ids[i], id_hex) == 0;
+    free(id_hex);
     nostr_event_free(ev);
     return found;
 }

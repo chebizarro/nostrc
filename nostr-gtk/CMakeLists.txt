@@ -740,6 +740,26 @@ if(BUILD_TESTING)
     target_include_directories(${_gtk_fixture_test} PRIVATE
       ${CMAKE_SOURCE_DIR}/tests/common)
   endforeach()
+
+  # Every display test reaches Pango/fontconfig's process caches, the upstream
+  # leaks named in tests/lsan.supp (nostrc-ydtdf). Their recursive
+  # FcConfigValues stacks pass ASan's default 30 frames before the named owner.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (GNOSTR_ENABLE_ASAN OR GO_ENABLE_ASAN))
+    foreach(_gtk_display_test
+        test_nostr_gtk_portable test_nostr_gtk_og_preview_card
+        test_nostr_gtk_reference_card test_nostr_gtk_media
+        test_nostr_gtk_portable_i18n test_nostr_gtk_nip34_issue_view
+        test_nostr_gtk_standalone_core test_nostr_gtk_bind_latency_budget
+        test_nostr_gtk_bind_latency_perf test_nostr_gtk_listview_recycle_stress
+        test_nostr_gtk_widget_churn_leaks test_nostr_gtk_thread_view_bounded)
+      if(TEST ${_gtk_display_test})
+        set_property(TEST ${_gtk_display_test} APPEND PROPERTY ENVIRONMENT
+          "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan.supp:print_suppressions=1")
+        set_property(TEST ${_gtk_display_test} APPEND PROPERTY ENVIRONMENT_MODIFICATION
+          "ASAN_OPTIONS=string_append::malloc_context_size=100")
+      endif()
+    endforeach()
+  endif()
 endif()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/TestInventory.cmake")

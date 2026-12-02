@@ -33,7 +33,7 @@ int main(void) {
     assert(verified);
 
     NostrFilter *filter = nostr_filter_new();
-    string_array_add(&filter->authors, strdup(pubKey));
+    string_array_add(&filter->authors, pubKey); /* copies */
 
     bool matches = nostr_filter_matches(filter, event);
     assert(matches);
