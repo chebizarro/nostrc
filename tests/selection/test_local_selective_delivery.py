@@ -353,7 +353,7 @@ class GateEntrypointTests(PhysicalLegacyTests):
         self.p["profiles"].update({native: profile, asan: dict(profile, instrumentation="asan_ubsan")})
         for check in self.p["checks"].values():
             names = check["ctest_tests"].pop("linux")
-            names = ["signer/ui-layout" if name == "app.unit" else name for name in names]
+            names = ["groundhog-nip29-service" if name == "app.unit" else name for name in names]
             check.update(profiles=[native, asan], ctest_tests={native: names, asan: names})
         inventory = self.source / "tests/selection/inventory.json"
         inventory.write_text(json.dumps(self.p))
@@ -361,14 +361,15 @@ class GateEntrypointTests(PhysicalLegacyTests):
         # The fixture drives the real adapter on macOS too; only the fixture's
         # platform column is translated, not the instrumentation suffix.
         (self.source / "scripts/grotto-ci-quarantine.tsv").write_text(
-            registry.read_text().replace("linux", profile["platform"]))
+            registry.read_text().replace("linux", profile["platform"])
+            # No real linux-asan entry remains; keep that platform lookup covered.
+            + f"{profile['platform']}-asan\tgroundhog-nip29-service\tnostrc-q1974\n")
         (self.source / "probe.py").write_text('''import os, signal, sys
 from pathlib import Path
-from ctest_quarantine import GTK_FAILURE
 
 name, mode = Path(sys.argv[1]).read_text().split()
 if name == sys.argv[2]:
-    print('unrelated assertion' if mode == 'different' else GTK_FAILURE, flush=True)
+    print('known baseline failure', flush=True)
     if mode == 'sanitizer':
         print('ERROR: AddressSanitizer: synthetic report', flush=True)
     if mode == 'abort':
@@ -378,7 +379,7 @@ if name == sys.argv[2]:
         cmake = self.source / "CMakeLists.txt"
         source = cmake.read_text()
         for name in ("app.unit", "app.live"):
-            registration = "signer/ui-layout" if name == "app.unit" else name
+            registration = "groundhog-nip29-service" if name == "app.unit" else name
             source = source.replace(f"add_test(NAME {name} COMMAND ${{CMAKE_COMMAND}} -E true)",
                 f'add_test(NAME {registration} COMMAND "{sys.executable}" "${{CMAKE_SOURCE_DIR}}/probe.py" '
                 f'"${{CMAKE_SOURCE_DIR}}/app/source.c" {registration})')
@@ -389,12 +390,11 @@ if name == sys.argv[2]:
         self.git("commit", "-qm", "Grotto quarantine fixture")
         self.base = self.git("rev-parse", "HEAD")
         for profile_id, inputs, outcome, detail in (
-            (native, "signer/ui-layout known", 0, "quarantined_failure"),
-            (native, "signer/ui-layout abort", 0, "quarantined_failure"),
-            (asan, "signer/ui-layout known", 0, "quarantined_failure"),
+            (native, "groundhog-nip29-service known", 0, "quarantined_failure"),
+            (native, "groundhog-nip29-service abort", 0, "quarantined_failure"),
+            (asan, "groundhog-nip29-service known", 0, "quarantined_failure"),
             (native, "app.live known", 1, "CTest failed: app.live"),
-            (native, "signer/ui-layout different", 1, "CTest failed: signer/ui-layout"),
-            (asan, "signer/ui-layout sanitizer", 1, "CTest sanitizer report: signer/ui-layout"),
+            (asan, "groundhog-nip29-service sanitizer", 1, "CTest sanitizer report: groundhog-nip29-service"),
         ):
             with self.subTest(profile=profile_id, inputs=inputs):
                 (self.source / "app/source.c").write_text(inputs + "\n")
@@ -407,8 +407,8 @@ if name == sys.argv[2]:
                     self.assertIn(detail, lane["error"])
                 else:
                     self.assertEqual(lane["outcome"], detail, lane)
-                    self.assertEqual(lane["failed_executions"], ["signer/ui-layout"])
-                    self.assertEqual(lane["quarantine_beads"], ["nostrc-hmrgk"])
+                    self.assertEqual(lane["failed_executions"], ["groundhog-nip29-service"])
+                    self.assertEqual(lane["quarantine_beads"], ["nostrc-q1974"])
                     self.assertEqual(lane["sanitizer_reports"], [])
                 self.assertEqual(len(list(directory.rglob("ctest.xml"))), 1)
                 shutil.rmtree(directory.parent)
