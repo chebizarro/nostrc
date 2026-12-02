@@ -122,6 +122,21 @@ decode_limits(void)
   g_assert_true(GDK_IS_TEXTURE(texture));
   g_assert_cmpint(gdk_paintable_get_intrinsic_width(texture), ==, 3);
 
+  /* A cut-off PNG is refused before GTK's loader; bytes after IEND are not. */
+  gsize png_len = 0;
+  const guint8 *png_data = g_bytes_get_data(png, &png_len);
+  g_autoptr(GBytes) cut = g_bytes_new(png_data, png_len - 1);
+  g_assert_null(gn_media_decode(cut, &limits, &error));
+  g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+  g_clear_error(&error);
+  g_autoptr(GByteArray) padded = g_byte_array_new();
+  g_byte_array_append(padded, png_data, png_len);
+  g_byte_array_append(padded, (const guint8 *)"tail", 4);
+  g_autoptr(GBytes) padded_bytes = g_bytes_new(padded->data, padded->len);
+  g_autoptr(GdkPaintable) padded_texture = gn_media_decode(padded_bytes, &limits, &error);
+  g_assert_no_error(error);
+  g_assert_true(GDK_IS_TEXTURE(padded_texture));
+
   /* Over the byte limit: refused without looking further. */
   limits.max_bytes = g_bytes_get_size(png) / 2;
   g_assert_null(gn_media_decode(png, &limits, &error));
@@ -212,7 +227,8 @@ typedef GObjectClass FakeSourceClass;
 static void fake_source_iface_init(GnMediaSourceInterface *iface);
 G_DEFINE_TYPE_WITH_CODE(FakeSource, fake_source, G_TYPE_OBJECT,
                         G_IMPLEMENT_INTERFACE(GN_TYPE_MEDIA_SOURCE, fake_source_iface_init))
-G_DEFINE_AUTOPTR_CLEANUP_FUNC(FakeSource, g_object_unref)
+static void fake_source_release(FakeSource *self);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(FakeSource, fake_source_release)
 
 static GnMediaPolicy
 fake_policy(GnMediaSource *source, const char *url, GnMediaKind kind)
@@ -316,6 +332,24 @@ static void
 spin_idle(void)
 {
   for (int i = 0; i < 50; i++) g_main_context_iteration(NULL, FALSE);
+}
+
+/* Each pending task references the source. Settle the ones never answered,
+ * as a source honouring cancellation would, then require the source to go. */
+static void
+fake_source_release(FakeSource *self)
+{
+  spin_idle();
+  for (guint i = 0; i < self->pending->len; i++) {
+    GTask *task = g_ptr_array_index(self->pending, i);
+    if (!g_task_get_completed(task))
+      g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "test finished");
+  }
+  spin_idle();
+  g_ptr_array_set_size(self->pending, 0);
+  g_object_add_weak_pointer(G_OBJECT(self), (gpointer *)&self);
+  g_object_unref(self);
+  g_assert_null(self);
 }
 
 /* The OSD button named name (tooltip), or NULL. */

@@ -1,5 +1,6 @@
 # Linux ASAN GUI workers only: approval-integration, onboarding, layout,
-# accessibility, and the controller's presentation child (not its coordinator).
+# accessibility, ui, approval-dialog, qr-scanner, desktop-contract, and the
+# controller's presentation child (not its coordinator).
 # detect_leaks=1 stays on; no application/fixture allocations are exempt.
 # No module, allocator, GObject, GVariant or wildcard suppressions.
 # Matching Ubuntu debug symbols are required (also for inlined/static frames).

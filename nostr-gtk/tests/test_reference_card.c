@@ -252,6 +252,8 @@ static void card_inert_and_explicit_fetch(void) {
   gn_nostr_reference_card_set_reference(rc, NULL, GN_NOSTR_REFERENCE_CARD_ROLE_MENTION, NULL);
   g_assert_false(gtk_widget_get_visible(card));
   gtk_window_destroy(GTK_WINDOW(window));
+  /* The settled task's source object is the fake: release it so the fake goes. */
+  g_clear_object(&fake->pending);
 }
 
 static void card_local_and_embedded(void) {

@@ -10,12 +10,15 @@ import sys
 if len(sys.argv) != 2:
     raise SystemExit("usage: test-grotto-lsan-suppressions.py OUTPUT_DIR")
 root = Path(__file__).resolve().parents[1]
-supp = root / "apps/grotto/tests/lsan.supp"
-entries = [line for line in supp.read_text().splitlines() if line and not line.startswith("#")]
-assert entries and all(re.fullmatch(r"leak:[A-Za-z_][A-Za-z_0-9]*", line) for line in entries), \
-    "Only exact third-party function names, never module/path/wildcard patterns"
-assert not any(line.split(":")[1] in {"g_malloc", "g_malloc0", "g_object_new", "g_type_create_instance"}
-               or "variant" in line.lower() for line in entries), "No application allocators"
+# Grotto's GUI workers and nostr-gtk's display tests load these files.
+supps = {"grotto": root / "apps/grotto/tests/lsan.supp",
+         "nostr-gtk": root / "nostr-gtk/tests/lsan.supp"}
+for supp in supps.values():
+    entries = [line for line in supp.read_text().splitlines() if line and not line.startswith("#")]
+    assert entries and all(re.fullmatch(r"leak:[A-Za-z_][A-Za-z_0-9]*", line) for line in entries), \
+        f"{supp}: only exact third-party function names, never module/path/wildcard patterns"
+    assert not any(line.split(":")[1] in {"g_malloc", "g_malloc0", "g_object_new", "g_type_create_instance"}
+                   or "variant" in line.lower() for line in entries), f"{supp}: no application allocators"
 
 # The async GIO allocation stack cannot contain its consuming GTK callback.
 # Its exception is valid only while these GUI/library sources own no such query.
@@ -55,14 +58,16 @@ flags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "--libs",
 binary = out / "deliberate-leaks"
 subprocess.run([os.environ.get("CC", "cc"), "-g", "-O0", "-fno-omit-frame-pointer",
                 "-fsanitize=address", str(source), "-o", str(binary), *flags], check=True)
-env = dict(os.environ, ASAN_OPTIONS="detect_leaks=1:halt_on_error=1",
-           LSAN_OPTIONS=f"suppressions={supp}:print_suppressions=1")
-for case, symbol in [("variant", "grotto_deliberate_variant_leak"),
-                     ("bus", "grotto_deliberate_bus_leak"),
-                     ("file-info", "grotto_deliberate_file_info_leak")]:
-    result = subprocess.run([str(binary), case], env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True)
-    (out / f"{case}.log").write_text(result.stdout)
-    assert result.returncode != 0 and "LeakSanitizer: detected memory leaks" in result.stdout \
-        and symbol in result.stdout, f"{case}: leak was hidden or sanitizer did not execute; see {out}"
-    print(f"{case}: deliberate application/fixture leak still fails with GUI exceptions loaded")
+for name, supp in supps.items():
+    env = dict(os.environ, ASAN_OPTIONS="detect_leaks=1:halt_on_error=1",
+               LSAN_OPTIONS=f"suppressions={supp}:print_suppressions=1")
+    for case, symbol in [("variant", "grotto_deliberate_variant_leak"),
+                         ("bus", "grotto_deliberate_bus_leak"),
+                         ("file-info", "grotto_deliberate_file_info_leak")]:
+        result = subprocess.run([str(binary), case], env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        log = f"{case}.log" if name == "grotto" else f"{name}-{case}.log"
+        (out / log).write_text(result.stdout)
+        assert result.returncode != 0 and "LeakSanitizer: detected memory leaks" in result.stdout \
+            and symbol in result.stdout, f"{name} {case}: leak was hidden or sanitizer did not execute; see {out}"
+        print(f"{name} {case}: deliberate application/fixture leak still fails with GUI exceptions loaded")

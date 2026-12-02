@@ -234,7 +234,11 @@ static SecretStoreResult daemon_store_key(const gchar *key, const gchar *label, 
   if (daemon_refused("StoreKey")) return SECRET_STORE_ERR_PERMISSION;
   GError *err = NULL;
   g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &err);
-  if (!bus) return result_from_dbus_error("StoreKey (no session bus)", err);
+  if (!bus) {
+    SecretStoreResult r = result_from_dbus_error("StoreKey (no session bus)", err);
+    g_clear_error(&err);
+    return r;
+  }
   g_autoptr(GVariant) ret = g_dbus_connection_call_sync(bus, SIGNER_BUS_NAME, SIGNER_OBJ_PATH,
       SIGNER_BUS_NAME, "StoreKey", g_variant_new("(ss)", key, label ? label : ""),
       G_VARIANT_TYPE("(bs)"), G_DBUS_CALL_FLAGS_NONE, 10 * 60 * 1000 /* a keyring prompt */, NULL, &err);

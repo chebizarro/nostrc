@@ -84,6 +84,18 @@ static GtkWidget *find(GtkWidget *root, const char *name) {
   return NULL;
 }
 
+/* The card's dispose cancels its requests; settle what the fake still holds,
+ * as a real provider would, and require that nothing keeps the fake alive. */
+static void finish(GnOgPreviewCard *card, FakeProvider *fake) {
+  g_object_unref(card);
+  drop(&fake->pending_metadata);
+  drop(&fake->pending_image);
+  drain();
+  g_object_add_weak_pointer(G_OBJECT(fake), (gpointer *)&fake);
+  g_object_unref(fake);
+  g_assert_null(fake);
+}
+
 static GnOgPreviewCard *new_card(FakeProvider **fake_out) {
   GnOgPreviewCard *card = g_object_ref_sink(gn_og_preview_card_new());
   FakeProvider *fake = g_object_new(FAKE_TYPE_PROVIDER, NULL);
@@ -118,8 +130,7 @@ static void test_no_io_by_default(void) {
   g_object_unref(t);
   drain();
   g_assert_true(gtk_widget_get_visible(find(GTK_WIDGET(card), "og_image")));
-  g_object_unref(card);
-  g_object_unref(fake);
+  finish(card, fake);
 }
 
 static void test_auto_load(void) {
@@ -138,8 +149,7 @@ static void test_auto_load(void) {
   gn_og_preview_card_set_layout(card, GN_OG_PREVIEW_LAYOUT_STACKED);
   g_assert_null(find(GTK_WIDGET(card), "og_card"));
   g_assert_true(gtk_widget_get_parent(find(GTK_WIDGET(card), "og_title")) == GTK_WIDGET(card));
-  g_object_unref(card);
-  g_object_unref(fake);
+  finish(card, fake);
 }
 
 static void test_stale_result_ignored(void) {
@@ -155,8 +165,7 @@ static void test_stale_result_ignored(void) {
   drain();
   g_assert_false(gtk_widget_get_visible(find(GTK_WIDGET(card), "og_title")));
   g_assert_cmpstr(gn_og_preview_card_get_url(card), ==, "https://example.org/new");
-  g_object_unref(card);
-  g_object_unref(fake);
+  finish(card, fake);
 }
 
 static void test_parent_cancel_and_unbind(void) {
@@ -186,8 +195,7 @@ static void test_parent_cancel_and_unbind(void) {
   drain();
   g_assert_false(gtk_widget_get_visible(find(GTK_WIDGET(card), "og_title")));
   g_cancellable_cancel(parent2); /* disconnected: no effect, no crash */
-  g_object_unref(card);
-  g_object_unref(fake);
+  finish(card, fake);
 }
 
 static guint activations;
@@ -210,8 +218,7 @@ static void test_error_and_activate_signal(void) {
   g_assert_true(gtk_widget_get_visible(find(GTK_WIDGET(card), "og_load")));
   g_signal_emit_by_name(card, "activate", "https://example.org/x");
   g_assert_cmpuint(activations, ==, 1);
-  g_object_unref(card);
-  g_object_unref(fake);
+  finish(card, fake);
 }
 
 int main(int argc, char **argv) {

@@ -1764,8 +1764,13 @@ struct _MockBackupDialog {
 G_DECLARE_FINAL_TYPE(MockBackupDialog, mock_backup_dialog, MOCK, BACKUP_DIALOG, AdwDialog)
 G_DEFINE_TYPE(MockBackupDialog, mock_backup_dialog, ADW_TYPE_DIALOG)
 
+static void mock_backup_dialog_finalize(GObject *object) {
+  g_free(MOCK_BACKUP_DIALOG(object)->current_npub);
+  G_OBJECT_CLASS(mock_backup_dialog_parent_class)->finalize(object);
+}
+
 static void mock_backup_dialog_class_init(MockBackupDialogClass *klass) {
-  (void)klass;
+  G_OBJECT_CLASS(klass)->finalize = mock_backup_dialog_finalize;
 }
 
 static void on_backup_password_changed(GtkEditable *editable, gpointer user_data) {

@@ -121,7 +121,8 @@ static void test_bolt11_shape(void) {
   };
   for (gsize i = 0; i < G_N_ELEMENTS(bad); i++) g_assert_false(nm_webln_is_bolt11(bad[i]));
   g_assert_false(nm_webln_is_bolt11(mixed));
-  g_autofree gchar *huge = g_strconcat("lnbc1", g_strnfill(NM_WEBLN_MAX_BOLT11, 'q'), NULL);
+  g_autofree gchar *fill = g_strnfill(NM_WEBLN_MAX_BOLT11, 'q');
+  g_autofree gchar *huge = g_strconcat("lnbc1", fill, NULL);
   g_assert_false(nm_webln_is_bolt11(huge));
 }
 

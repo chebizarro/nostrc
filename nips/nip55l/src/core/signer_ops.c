@@ -1215,10 +1215,11 @@ int nostr_nip55l_nip44_encrypt(const char *plaintext, const char *peer_pub_hex,
                                const char *current_user, char **out_cipher_b64){
   if(!plaintext || !peer_pub_hex || !out_cipher_b64) return NOSTR_SIGNER_ERROR_INVALID_ARG;
   *out_cipher_b64=NULL;
-  int rc; nostr_secure_buf sb = {0}; rc = resolve_seckey_secure(current_user, &sb); if(rc!=0) return rc;
-  uint8_t *sk = (uint8_t*)sb.ptr;
+  /* Validate the peer before resolving the key, so no exit holds the secret. */
   if (!is_hex_64(peer_pub_hex)) return NOSTR_SIGNER_ERROR_INVALID_KEY;
   uint8_t pkx[32]; if (!nostr_hex2bin(pkx, peer_pub_hex, sizeof pkx)) return NOSTR_SIGNER_ERROR_INVALID_KEY;
+  int rc; nostr_secure_buf sb = {0}; rc = resolve_seckey_secure(current_user, &sb); if(rc!=0) return rc;
+  uint8_t *sk = (uint8_t*)sb.ptr;
   char *b64=NULL;
   if (nostr_nip44_encrypt_v2(sk, pkx, (const uint8_t*)plaintext, strlen(plaintext), &b64)!=0) { secure_free(&sb); return NOSTR_SIGNER_ERROR_CRYPTO_FAILED; }
   secure_free(&sb);
@@ -1229,10 +1230,11 @@ int nostr_nip55l_nip44_decrypt(const char *cipher_b64, const char *peer_pub_hex,
                                const char *current_user, char **out_plaintext){
   if(!cipher_b64 || !peer_pub_hex || !out_plaintext) return NOSTR_SIGNER_ERROR_INVALID_ARG;
   *out_plaintext=NULL;
-  int rc; nostr_secure_buf sb = {0}; rc = resolve_seckey_secure(current_user, &sb); if(rc!=0) return rc;
-  uint8_t *sk = (uint8_t*)sb.ptr;
+  /* Validate the peer before resolving the key, so no exit holds the secret. */
   if (!is_hex_64(peer_pub_hex)) return NOSTR_SIGNER_ERROR_INVALID_KEY;
   uint8_t pkx[32]; if (!nostr_hex2bin(pkx, peer_pub_hex, sizeof pkx)) return NOSTR_SIGNER_ERROR_INVALID_KEY;
+  int rc; nostr_secure_buf sb = {0}; rc = resolve_seckey_secure(current_user, &sb); if(rc!=0) return rc;
+  uint8_t *sk = (uint8_t*)sb.ptr;
   uint8_t *pt=NULL; size_t ptlen=0;
   if (nostr_nip44_decrypt_v2(sk, pkx, cipher_b64, &pt, &ptlen)!=0) { secure_free(&sb); return NOSTR_SIGNER_ERROR_CRYPTO_FAILED; }
   secure_free(&sb);
