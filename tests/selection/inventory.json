@@ -31157,6 +31157,7 @@
         "-DBUILD_RELAYD=OFF",
         "-DSIGNET_ENABLE=OFF",
         "-DBUILD_FIPS=OFF",
+        "-DGROUNDHOG_ENABLE_CALLS=OFF",
         "-DGNOSTR_ENABLE_ASAN=ON",
         "-DGNOSTR_ENABLE_UBSAN=ON",
         "-DENABLE_TCP_IPC=ON",
@@ -31923,6 +31924,7 @@
         "-DBUILD_RELAYD=OFF",
         "-DSIGNET_ENABLE=OFF",
         "-DBUILD_FIPS=OFF",
+        "-DGROUNDHOG_ENABLE_CALLS=OFF",
         "-DBUILD_APPS=ON",
         "-DBUILD_GNOSTR_APP=OFF",
         "-DENABLE_TCP_IPC=ON",
@@ -33235,9 +33237,9 @@
         "grotto.linux.asan_ubsan"
       ],
       "coverage_gap": "workflow_profile_union",
-      "source_sha256": "387441b6e6ed430cb9e4bd9defdef68a9fa4621f253928f6f913e8c70a7ab836",
+      "source_sha256": "f5c6d6e4e122370347410c0db313a25b917b256911750050b670a581a0d744a4",
       "unsupported_reason": "Only fixed ubuntu-24.04 native/ASan configure and signer CTest selection projections are authored, with fresh Linux/aarch64 name-surface evidence (not x86_64 acceptance). Native uses the complete regex, including aliases and registered conditionals. Authored build2/test1 is supported. Default-all selector build attestation/coverage (.34), full audits/nonmember admission, native Go/nak baseline/quarantine, Meson/deb/shell extension steps, ubuntu-latest and TSan instrumented-GLib/nsync/linkage/advisory execution remain unsupported. No whole-job parity or nonmember approval is implied.",
-      "workflow_sha256": "f07d41d6c8c142d75650513757b4eefb4cb71c0d1c68c53261c86815f5d17e8e",
+      "workflow_sha256": "a4351950c2deaab5a3df06c75e9021376b325790002455d000a7658f3b19cc3e",
       "unimplemented_variants": [
         {
           "runner": "ubuntu-latest",

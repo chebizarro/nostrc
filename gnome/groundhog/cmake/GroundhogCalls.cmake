@@ -33,7 +33,9 @@ function(groundhog_call_test_skip_policy)
     endif()
   endforeach()
 endfunction()
-if(BUILD_TESTING)
+# A deliberate OFF has no calls to test. ON without the dependencies still
+# registers the probe, so a missing runtime skips (or fails when required).
+if(BUILD_TESTING AND GROUNDHOG_ENABLE_CALLS)
   add_executable(test-groundhog-call-capabilities
     "${_gh_calls_root}/tests/media/test_call_capabilities.c")
   target_link_libraries(test-groundhog-call-capabilities PRIVATE groundhog-call-capabilities)

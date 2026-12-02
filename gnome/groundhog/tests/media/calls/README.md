@@ -18,7 +18,7 @@ negotiation, codec, device and teardown assertions remain hard failures.
 Use the single execution-time switch **`GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME=1`**
 for CI and packaging qualification: missing runtime then returns **1**, not 77.
 `0` (or unset) means optional; invalid values fail. This also applies to a build
-with calls disabled. The Linux CI Dockerfile and all Groundhog CI jobs set `1`;
+where calls are enabled but their development dependencies are missing. The Linux CI Dockerfile and all Groundhog CI jobs set `1`;
 the workflow installs the WebRTC headers and separate libnice plugin explicitly.
 Flatpak commands below pass it into the sandbox (host environment inheritance is
 not sufficient). Existing manifest `pkg-config`/`gst-inspect` checks remain hard
@@ -50,8 +50,10 @@ To verify a deliberately disabled build:
 ```sh
 cmake -S gnome/groundhog/tests/media/calls -B build-calls-off -G Ninja -DGROUNDHOG_ENABLE_CALLS=OFF
 cmake --build build-calls-off
-GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME=0 ctest --test-dir build-calls-off --output-on-failure
-# The capability test skips (77); setting the switch to 1 instead must fail.
+ctest --test-dir build-calls-off -N
+# No call tests are registered: an explicit OFF has nothing to probe. With the
+# default ON and missing dependencies the capability test is still registered:
+# it skips (77), or fails with GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME=1.
 ```
 
 ## Flatpak runtime check
