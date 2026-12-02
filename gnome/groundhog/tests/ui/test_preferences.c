@@ -1669,6 +1669,8 @@ test_minimum_size_layout(Fixture *f, gconstpointer data)
   gh_preferences_dialog_set_account(f->dialog, NPUB, "Alice");
   present(f, 360, 294);
   for (guint i = 0; i < G_N_ELEMENTS(pages); i++) {
+    if (!GH_FEATURE_CALLS && g_str_equal(pages[i], "calls"))
+      continue; /* the Calls page is hidden without call support */
     adw_preferences_dialog_set_visible_page_name(ADW_PREFERENCES_DIALOG(f->dialog), pages[i]);
     drain_idle();
     gtk_test_widget_wait_for_draw(GTK_WIDGET(f->window));
@@ -1781,6 +1783,8 @@ test_screenshots(Fixture *f, gconstpointer data)
   for (guint s = 0; s < G_N_ELEMENTS(schemes); s++) {
     adw_style_manager_set_color_scheme(style, schemes[s].scheme);
     for (guint p = 0; p < G_N_ELEMENTS(pages); p++) {
+      if (!GH_FEATURE_CALLS && g_str_equal(pages[p], "calls"))
+        continue; /* the Calls page is hidden without call support */
       g_autofree char *narrow = g_strdup_printf("%s-%s-narrow", pages[p], schemes[s].name);
       take_shot(f->settings, dir, pages[p], FALSE, 360, 720, narrow);
     }

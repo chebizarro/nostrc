@@ -1097,8 +1097,12 @@ sync_calls(GhPreferencesDialog *self)
     break;
   case GH_PREFERENCES_CREDENTIAL_UNAVAILABLE:
   default:
-    status = g_strdup_printf(_("Credential storage unavailable: %s"),
-                             self->credential_error ? self->credential_error : "");
+    /* Without calls (built or enabled) there is no credential store to be
+     * unavailable: keep the row's plain "not in this version" wording. */
+    status = (!GROUNDHOG_HAVE_CALLS || !(self->features & GH_PREFERENCES_FEATURE_CALLS))
+      ? g_strdup(_(NOT_AVAILABLE))
+      : g_strdup_printf(_("Credential storage unavailable: %s"),
+                        self->credential_error ? self->credential_error : "");
     break;
   }
   adw_action_row_set_subtitle(self->turn_credential_row, status);
