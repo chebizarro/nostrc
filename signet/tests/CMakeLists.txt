@@ -486,6 +486,27 @@ if(COMMAND nostrc_describe_test)
     INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/test_lease_prune_daemon.py")
 endif()
 
+# Live subscription continuity after EOSE (nostrc-c8rjw).
+signet_add_test_executable(live_sub_fixture)
+add_test(NAME live_sub_daemon COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/test_live_sub_daemon.py
+  $<TARGET_FILE:signetd> $<TARGET_FILE:live_sub_fixture>)
+set_tests_properties(live_sub_daemon PROPERTIES TIMEOUT 120)
+if(COMMAND nostrc_describe_test)
+  nostrc_describe_test(live_sub_daemon OWNER signet TARGETS signetd live_sub_fixture
+    INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/test_live_sub_daemon.py")
+endif()
+# The same proof over more than five minutes against a real Khatru relay. Needs
+# a Go toolchain and the pinned modules, so it is an explicit live run.
+option(SIGNET_KHATRU_LIVE_TESTS "Run the six-minute Khatru live-subscription test (needs Go)" OFF)
+add_test(NAME khatru_live_sub
+  COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/integration/test_khatru_live_sub.sh
+    $<TARGET_FILE:signetd> $<TARGET_FILE:signetctl>)
+set_tests_properties(khatru_live_sub PROPERTIES LABELS "live;manual" TIMEOUT 900)
+if (NOT SIGNET_KHATRU_LIVE_TESTS)
+  set_tests_properties(khatru_live_sub PROPERTIES DISABLED TRUE)
+endif()
+
 # Private HOME/XDG_* and NOSTRC_TEST_ISOLATION for every test above
 # (nostrc-wqn0u). Must stay last, after every add_test() in this directory.
 if (BUILD_TESTING)

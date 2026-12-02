@@ -436,6 +436,16 @@ pair, policy-permitted sign, denied operation, daemon/client restart reconnect,
 client revocation and writer owner/non-owner behavior. A local helper test is
 not this end-to-end evidence.
 
+Signet's live-subscription continuity has two tests. `live_sub_daemon` always
+runs (about 20 s, loopback). `khatru_live_sub` (label `live;manual`) drives one
+signetd against a real loopback Khatru relay for seven minutes or more; it needs
+Go with the pinned modules of `signet/tests/integration/khatru_live` available:
+
+```bash
+cmake -S . -B build -DSIGNET_KHATRU_LIVE_TESTS=ON   # Meson: -Dsignet_khatru_live_tests=true
+ctest --test-dir build -R '^khatru_live_sub$' --output-on-failure
+```
+
 The existing nostr-homed live test is CTest `homed_broker_login_nip46_live`
 (label `live;manual`). From a build configured with nostr-homed and its tests:
 

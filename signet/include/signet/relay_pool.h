@@ -125,6 +125,13 @@ typedef struct {
    * (e.g. wss://armada.sharegap.net set via RELAY_URL env on Khatru).
    * If NULL, the relay connection URL is used (default behaviour). */
   const char *auth_relay_tag_url;
+
+  /* Seconds a reconnect REQ's `since` reaches back from the local clock. Zero
+   * resumes from the newest event seen instead. Set it when the caller owns
+   * event-id deduplication and accepts events dated well before they are
+   * published (NIP-59 gift wraps), which an event-derived `since` would make
+   * the relay withhold. */
+  unsigned recovery_window_s;
 } SignetRelayPoolConfig;
 
 /* Create relay pool. Returns NULL on OOM. */
@@ -359,35 +366,19 @@ bool signet_relay_pool_dial_in_flight(SignetRelayPool *rp);
 bool signet_relay_pool_is_subscribed(SignetRelayPool *rp);
 
 /* NPA-06: Check if any active subscription has been closed by the relay.
- * Returns true if a CLOSED frame was detected — caller should re-subscribe.
- * Resets the closed flag after reporting. */
+ * Returns true if a CLOSED frame was detected. Reporting only: the pool
+ * reissues the REQ itself. Resets the closed flag after reporting. */
 /**
  * signet_relay_pool_check_sub_closed:
  * @rp: (not nullable): a #SignetRelayPool
  *
- * NPA-06: Check if any active subscription has been closed by the relay. Returns true if a CLOSED frame was detected — caller should re-subscribe. Resets the closed flag after reporting.
+ * NPA-06: Check if any active subscription has been closed by the relay. Returns true if a CLOSED frame was detected. Reporting only: the pool reissues the REQ itself. Resets the closed flag after reporting.
  *
  * Returns: %true if the condition is met, otherwise %false
  *
  * Since: 1.0
  */
 bool signet_relay_pool_check_sub_closed(SignetRelayPool *rp);
-
-/* NPA-03: Update the since filter to the latest event timestamp.
- * Call this before re-subscribing after reconnect to avoid reprocessing
- * events that the replay cache may have evicted. Uses a 60s skew margin.
- * Returns the since timestamp that was set (0 if no events seen yet). */
-/**
- * signet_relay_pool_update_since_from_latest:
- * @rp: (not nullable): a #SignetRelayPool
- *
- * NPA-03: Update the since filter to the latest event timestamp. Call this before re-subscribing after reconnect to avoid reprocessing events that the replay cache may have evicted. Uses a 60s skew margin. Returns the since timestamp that was set (0 if no events seen yet).
- *
- * Returns: operation-specific status or value as documented by the function
- *
- * Since: 1.0
- */
-int64_t signet_relay_pool_update_since_from_latest(SignetRelayPool *rp);
 
 /* Get the relay URL array (borrowed pointers). Returns NULL if pool is NULL.
  * Writes the count to *out_count. URLs are valid for the pool's lifetime. */

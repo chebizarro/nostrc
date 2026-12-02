@@ -184,6 +184,19 @@ lease_prune_fixture = executable('lease_prune_fixture', 'lease_prune_fixture.c',
 test('lease_prune_daemon', find_program('python3'),
   args: [files('test_lease_prune_daemon.py'), signetd_exe, lease_prune_fixture], timeout: 45)
 
+# Live subscription continuity after EOSE (nostrc-c8rjw).
+live_sub_fixture = executable('live_sub_fixture', 'live_sub_fixture.c',
+  link_with: signet_core, include_directories: signet_includes,
+  dependencies: signet_deps + [in_tree_dep], c_args: signet_test_c_args, install: false)
+test('live_sub_daemon', find_program('python3'),
+  args: [files('test_live_sub_daemon.py'), signetd_exe, live_sub_fixture], timeout: 120)
+if get_option('signet_khatru_live_tests')
+  test('khatru_live_sub', find_program('bash'),
+    args: [meson.current_source_dir() / 'integration/test_khatru_live_sub.sh',
+           signetd_exe.full_path(), signetctl_exe.full_path()],
+    depends: [signetd_exe, signetctl_exe], suite: ['live', 'manual'], timeout: 900)
+endif
+
 test_relay_pool = executable('test_relay_pool_protocol',
   'test_relay_pool_protocol.c',
   link_with: signet_core,
