@@ -28,13 +28,17 @@ if(GROUNDHOG_CALLS_AVAILABLE)
       add_test(NAME groundhog-call-settings-store-failure COMMAND test-groundhog-call-settings-store-failure)
       set_tests_properties(groundhog-call-settings-store-failure PROPERTIES TIMEOUT 20)
     endif()
-    add_executable(test-groundhog-call-settings "${_gh_calls_root}/tests/store/test_call_settings.c")
-    target_link_libraries(test-groundhog-call-settings PRIVATE groundhog-call-settings nostrc-test-bus)
-    target_compile_options(test-groundhog-call-settings PRIVATE -Wall -Wextra -Werror)
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    add_test(NAME groundhog-call-settings COMMAND test-groundhog-call-settings)
-    set_tests_properties(groundhog-call-settings PROPERTIES TIMEOUT 60
-      ENVIRONMENT "SECRET_SERVICE_SCRIPT=${_gh_calls_root}/tests/app/test_secret_service.py;SECRET_SERVICE_PYTHON=${Python3_EXECUTABLE}")
+    # Needs the main tree's private test bus (tests/common); the standalone
+    # packaging project in tests/media/calls has none (nostrc-yaxfo).
+    if(TARGET nostrc-test-bus)
+      add_executable(test-groundhog-call-settings "${_gh_calls_root}/tests/store/test_call_settings.c")
+      target_link_libraries(test-groundhog-call-settings PRIVATE groundhog-call-settings nostrc-test-bus)
+      target_compile_options(test-groundhog-call-settings PRIVATE -Wall -Wextra -Werror)
+      find_package(Python3 REQUIRED COMPONENTS Interpreter)
+      add_test(NAME groundhog-call-settings COMMAND test-groundhog-call-settings)
+      set_tests_properties(groundhog-call-settings PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SECRET_SERVICE_SCRIPT=${_gh_calls_root}/tests/app/test_secret_service.py;SECRET_SERVICE_PYTHON=${Python3_EXECUTABLE}")
+    endif()
   endif()
   pkg_check_modules(GH_CALL_MEDIA REQUIRED IMPORTED_TARGET
     gtk4 gio-2.0 gstreamer-app-1.0 gstreamer-video-1.0 libsecret-1)
