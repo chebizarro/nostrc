@@ -2,16 +2,20 @@
 
 ## 0.10.0 (Unreleased)
 
-Release candidate `signet-v0.10.0-rc.4` was published on 2026-11-30 from
-`97f2fcf6a` (release run 46554512397):
-`ghcr.io/chebizarro/nostrc-signet@sha256:764192ef17812f4c22a98b0052d9947cf5047711757089d31dc20c15a3c2e142`
-(default) and `@sha256:ef8b9181543a1e8cced59d583410ae56389b5cf55e25a767839ce5bb3c84b0dc`
+Release candidate `signet-v0.10.0-rc.5` was published on 2026-12-03 from
+`8fb9a5fcb` (release run 47026010430):
+`ghcr.io/chebizarro/nostrc-signet@sha256:252a17d8fd5eb58dd5f03632800deb6bb2cc9cbdd17899a18977a30ebd710362`
+(default) and `@sha256:85b2d48153a925b4347133d314569f1194ab7ef2269b338aac24c726120f6a90`
 (passkeys), both with verified SLSA provenance and SPDX SBOM attestations. It has
 not been drilled on a Droplet; do not promote it before the deployment drills
 are rerun (nostrc-yen1w).
 
 Earlier 0.10.0 candidates must not be deployed:
 
+- `signet-v0.10.0-rc.4` (`97f2fcf6a`, published 2026-11-30, default
+  `@sha256:764192ef1781…`, passkeys `@sha256:ef8b9181543a…`): a live NIP-46
+  subscription can stop delivering after a relay reconnect when a stored event is
+  dated ahead of the local clock; no CLOSED, readiness stays green (nostrc-c8rjw).
 - `signet-v0.10.0-rc.3` (`2696e41ff`, published 2026-11-30, default
   `@sha256:7f051b3b6796…`, passkeys `@sha256:7c4e35772cd5…`): lacks the 2026-11-29
   security-review fixes (SG/GOBJ/LN batches), stateless HMAC challenges
