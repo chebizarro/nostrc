@@ -1281,9 +1281,8 @@ static void relay_refire_subscriptions(NostrRelay *r, RefireCollector collector)
             continue;
         }
 
-        /* A reconnect starts a new stored-event phase for this REQ.  Preserve
-         * the cursor second inclusively; subscription dispatch suppresses IDs
-         * already enqueued at that second. */
+        /* A reconnect starts a new stored-event phase for this REQ.  Overlap
+         * the resume cursor; subscription dispatch suppresses replayed IDs. */
         int64_t last_seen = nostr_subscription_prepare_refire(sub);
         Error *err = NULL;
         bool fired = last_seen > 0

@@ -31,6 +31,9 @@
 #include <time.h>
 #include <sodium.h>
 
+#define SIGNET_CLOSED_RETRY_MIN_MS 1000u
+#define SIGNET_CLOSED_RETRY_MAX_MS 60000u
+
 typedef struct RelayState RelayState;
 static GPrivate callback_pool = G_PRIVATE_INIT(NULL);
 static void pool_release(SignetRelayPool *rp);
@@ -73,10 +76,7 @@ struct SignetRelayPool {
   /* NPA-04: Scoped filter parameters for post-AUTH re-subscribe replay */
   char  *filter_pubkey_hex;  /* #p tag value (owned, may be NULL) */
   int64_t filter_since;      /* since timestamp (0 = unset) */
-
-  /* NPA-03: Track latest event timestamp for since-based backfill on reconnect.
-   * Use 64-bit timestamp storage to avoid Y2038 overflow. */
-  gint64 last_event_ts;
+  unsigned recovery_window_s; /* reconnect REQ reaches back this far (0 = cursor) */
 
   GMutex mu;
   gboolean started;
@@ -155,17 +155,6 @@ static void signet_pool_event_middleware(NostrIncomingEvent *incoming, void *use
   ev.content = nostr_event_get_content(incoming->event);
   ev.event_json = nostr_event_serialize_compact(incoming->event);
 
-  /* NPA-03: Track latest event timestamp for since-based backfill.
-   * After reconnect, filter_since is updated to this value so we
-   * don't reprocess events the replay cache has already evicted. */
-  if (ev.created_at > 0) {
-    g_mutex_lock(&rp->mu);
-    if ((gint64)ev.created_at > rp->last_event_ts) {
-      rp->last_event_ts = (gint64)ev.created_at;
-    }
-    g_mutex_unlock(&rp->mu);
-  }
-
   gpointer previous_pool = g_private_get(&callback_pool);
   g_private_set(&callback_pool, rp);
   rp->on_event(&ev, rp->user_data);
@@ -212,6 +201,8 @@ struct RelayState {
   GHashTable *boundaries;     /* open REQ (owned ref) -> gint64 EOSE time on this connection */
   gboolean auth_pending;
   uint64_t subscription_revision;
+  guint closed_backoff_ms;    /* next re-REQ delay after a CLOSED libnostr leaves to us */
+  gboolean resubscribe_pending;
   gboolean attached;
 };
 
@@ -228,6 +219,7 @@ typedef struct {
   char *notification;
   char *reason;
   gboolean auth_complete;
+  gboolean resubscribe;
 } Deferred;
 
 static RelayState *relay_state_ref(RelayState *s) {
@@ -315,6 +307,7 @@ static GPtrArray *take_aborted_watches(RelayState *s) {
   s->ready = FALSE;
   g_hash_table_remove_all(s->boundaries);
   s->auth_pending = FALSE;
+  s->resubscribe_pending = FALSE; /* the reconnect reissues the REQ */
   g_clear_pointer(&s->challenge, g_free);
   if (s->required) nostr_subscription_unref(s->required);
   s->required = NULL;
@@ -362,12 +355,17 @@ static void capture_required_locked(SignetRelayPool *rp) {
       if (pool->subs[i] && nostr_subscription_get_relay(pool->subs[i]) == s->relay)
         latest = pool->subs[i];
     /* The newest filter replaces the old REQ, not the admission boundary.
-     * Close through libnostr; its worker retains ownership until drained. */
+     * Once the replacement reaches EOSE, frames the relay sent on the old REQ
+     * before its CLOSE have arrived: retire it then, or libnostr would refire
+     * it on every reconnect. The libnostr worker keeps ownership until its
+     * queued deliveries are drained. */
     for (size_t i = 0; i < pool->subs_count; i++) {
       NostrSubscription *old = pool->subs[i];
-      if (old && old != latest && nostr_subscription_get_relay(old) == s->relay &&
-          !nostr_subscription_is_closed(old))
-        nostr_subscription_close(old, NULL);
+      if (!old || old == latest || nostr_subscription_get_relay(old) != s->relay ||
+          nostr_subscription_is_closed(old))
+        continue;
+      nostr_subscription_close(old, NULL);
+      if (nostr_subscription_is_eosed(latest)) nostr_subscription_unsubscribe(old);
     }
     g_mutex_lock(&s->mu);
     /* The worker can remove a terminal REQ before the deferred CLOSED
@@ -432,6 +430,34 @@ static void defer_locked(RelayState *s, Deferred *d, guint timeout_ms) {
   g_hash_table_insert(rp->sources, GUINT_TO_POINTER(d->id), d);
 }
 
+/* Caller holds rp->mu and has set s->resubscribe_pending. */
+static void schedule_resubscribe_locked(RelayState *s) {
+  g_mutex_lock(&s->mu);
+  guint delay = s->closed_backoff_ms ? s->closed_backoff_ms : SIGNET_CLOSED_RETRY_MIN_MS;
+  s->closed_backoff_ms = MIN(delay * 2, SIGNET_CLOSED_RETRY_MAX_MS);
+  g_mutex_unlock(&s->mu);
+  Deferred *d = g_new0(Deferred, 1);
+  d->resubscribe = TRUE;
+  defer_locked(s, d, delay);
+}
+
+/* Caller holds rp->mu. A pool subscribe replaces the REQ on every relay, so a
+ * refusing relay must not churn one that is serving us. */
+static gboolean other_relay_ready_locked(SignetRelayPool *rp, RelayState *self) {
+  gboolean ready = FALSE;
+  GHashTableIter it;
+  gpointer value;
+  g_hash_table_iter_init(&it, rp->relay_states);
+  while (!ready && g_hash_table_iter_next(&it, NULL, &value)) {
+    RelayState *s = value;
+    if (s == self || s->owner_pool != rp->pool || !s->attached) continue;
+    g_mutex_lock(&s->mu);
+    ready = s->ready && nostr_relay_is_connected(s->relay);
+    g_mutex_unlock(&s->mu);
+  }
+  return ready;
+}
+
 static gboolean deferred_run(gpointer data) {
   Deferred *d = data;
   RelayState *s = d->state;
@@ -442,6 +468,11 @@ static gboolean deferred_run(gpointer data) {
   g_mutex_lock(&rp->mu);
   if (rp->stopping || rp->disposing || !s->attached ||
       (!d->event_id && d->generation != relay_generation(s->relay))) {
+    if (d->resubscribe) {
+      g_mutex_lock(&s->mu);
+      s->resubscribe_pending = FALSE;
+      g_mutex_unlock(&s->mu);
+    }
     g_mutex_unlock(&rp->mu);
     return G_SOURCE_REMOVE;
   }
@@ -465,9 +496,12 @@ static gboolean deferred_run(gpointer data) {
     g_mutex_unlock(&s->mu);
     cb = current ? rp->on_subscription : NULL;
     cb_data = rp->subscription_data;
-  } else if (d->auth_complete) {
+  } else if (d->resubscribe && other_relay_ready_locked(rp, s)) {
+    schedule_resubscribe_locked(s);
+  } else if (d->auth_complete || d->resubscribe) {
     g_mutex_lock(&s->mu);
-    s->auth_pending = FALSE;
+    if (d->auth_complete) s->auth_pending = FALSE;
+    else s->resubscribe_pending = FALSE;
     g_mutex_unlock(&s->mu);
     NostrFilters *filters = signet_relay_pool_build_filters_locked(rp);
     if (filters) {
@@ -717,7 +751,7 @@ static void subscription_changed(NostrRelay *relay, const char *state,
     g_mutex_lock(&s->mu);
     gboolean discover = source != s->required;
     g_mutex_unlock(&s->mu);
-    if (discover) capture_required_locked(rp);
+    if (discover || !strcmp(state, "EOSE")) capture_required_locked(rp);
     g_mutex_lock(&s->mu);
     gboolean closed = nostr_subscription_is_closed(source);
     /* Every REQ this pool holds on the relay becomes a live source at its
@@ -747,10 +781,21 @@ static void subscription_changed(NostrRelay *relay, const char *state,
       g_mutex_unlock(&rp->mu);
       return;
     }
+    gboolean retry = FALSE;
     if (closed) {
       g_free(s->closed_reason);
       s->closed_reason = g_strdup(reason);
       s->closed_unreported = TRUE;
+      /* libnostr reissues this REQ after AUTH, after its backoff or on a new
+       * connection. A refusal it would hold until reconnect must not leave
+       * the signer deaf on a healthy socket: retry with backoff. */
+      NostrPoolCallbackInfo info;
+      if (nostr_simple_pool_get_callback_info(rp->pool, &info) &&
+          info.recovery == NOSTR_POOL_RECOVERY_RECONNECT && !s->resubscribe_pending) {
+        retry = s->resubscribe_pending = TRUE;
+      }
+    } else if (!strcmp(state, "EOSE")) {
+      s->closed_backoff_ms = 0;
     }
     gboolean ready = !s->auth_pending && !closed && nostr_relay_is_connected(relay) &&
                        nostr_subscription_is_eosed(s->required);
@@ -759,6 +804,7 @@ static void subscription_changed(NostrRelay *relay, const char *state,
     g_mutex_unlock(&s->mu);
     if ((!strcmp(state, "EOSE") && newly_ready) || (!strcmp(state, "CLOSED") && closed))
       notify_locked(s, state, reason);
+    if (retry) schedule_resubscribe_locked(s);
   }
   g_mutex_unlock(&rp->mu);
 }
@@ -856,6 +902,8 @@ SignetRelayPool *signet_relay_pool_new(const SignetRelayPoolConfig *cfg) {
    * relying on a process-global pointer. */
   nostr_simple_pool_set_event_middleware_ex(rp->pool, signet_pool_event_middleware, rp);
   nostr_simple_pool_set_auto_unsub_on_eose(rp->pool, false);
+  rp->recovery_window_s = cfg->recovery_window_s;
+  nostr_simple_pool_set_recovery_window(rp->pool, rp->recovery_window_s);
 
   /* Store URLs and add relays to the pool */
   if (cfg->n_relays > 0 && cfg->relays) {
@@ -1609,6 +1657,7 @@ int signet_relay_pool_set_relays(SignetRelayPool *rp,
   nostr_simple_pool_set_event_middleware_ex(fresh, signet_pool_event_middleware,
                                             rp);
   nostr_simple_pool_set_auto_unsub_on_eose(fresh, false);
+  nostr_simple_pool_set_recovery_window(fresh, rp->recovery_window_s);
   nostr_simple_pool_set_subscription_callback(fresh, subscription_changed, rp);
 
   job->gen = ++rp->reconfig_gen;
@@ -1725,29 +1774,6 @@ bool signet_relay_pool_dial_in_flight(SignetRelayPool *rp) {
   }
   g_mutex_unlock(&rp->mu);
   return dialing;
-}
-
-int64_t signet_relay_pool_update_since_from_latest(SignetRelayPool *rp) {
-  if (!rp) return 0;
-
-  g_mutex_lock(&rp->mu);
-  int64_t latest = rp->last_event_ts;
-  if (latest <= 0) {
-    g_mutex_unlock(&rp->mu);
-    return 0;
-  }
-
-  /* Subtract 60s skew to ensure we don't miss events near the boundary.
-   * The replay cache handles any duplicates within this window. */
-  int64_t since = latest - 60;
-  if (since < 0) since = 0;
-
-  rp->filter_since = since;
-  g_mutex_unlock(&rp->mu);
-
-  g_message("[signetd] NPA-03: updated since filter to %" G_GINT64_FORMAT
-            " (latest_event=%" G_GINT64_FORMAT ", skew=60s)", since, latest);
-  return since;
 }
 
 bool signet_relay_pool_is_subscribed(SignetRelayPool *rp) {

@@ -5,6 +5,9 @@
 option('signet_deployment_live_tests', type: 'boolean', value: false,
   description: 'Run destructive operator-configured live deployment drill')
 
+option('signet_khatru_live_tests', type: 'boolean', value: false,
+  description: 'Run the six-minute Khatru live-subscription test (needs Go)')
+
 option('signet_enable_tests',
   type: 'boolean',
   value: true,

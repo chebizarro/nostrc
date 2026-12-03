@@ -201,67 +201,6 @@ static void test_publish_without_start(void) {
   PASS();
 }
 
-/* ---- Test: NPA-03 since-filter tracking ---- */
-
-static void test_since_filter_tracking(void) {
-  TEST(since_filter_tracking);
-
-  EventCtx ectx = { .event_count = 0, .last_kind = 0 };
-  SignetRelayPoolConfig cfg = {
-    .relays = NULL,
-    .n_relays = 0,
-    .on_event = test_event_cb,
-    .user_data = &ectx,
-  };
-  SignetRelayPool *rp = signet_relay_pool_new(&cfg);
-  ASSERT_TRUE(rp != NULL, "pool should be created");
-
-  /* Before any events, update_since should return 0 (no events seen). */
-  int64_t since = signet_relay_pool_update_since_from_latest(rp);
-  ASSERT_EQ_INT((int)since, 0, "since should be 0 with no events");
-
-  /* Feed events through handle_event_json to update last_event_ts.
-   * We need properly signed events for the middleware to accept them. */
-  char *sk_hex = nostr_key_generate_private();
-  ASSERT_TRUE(sk_hex != NULL, "key generation should succeed");
-
-  /* Event at timestamp 1700000100 */
-  NostrEvent *evt1 = nostr_event_new();
-  nostr_event_set_kind(evt1, 1);
-  nostr_event_set_content(evt1, "event one");
-  nostr_event_set_created_at(evt1, 1700000100);
-  nostr_event_sign(evt1, sk_hex);
-  char *json1 = nostr_event_serialize_compact(evt1);
-  nostr_event_free(evt1);
-
-  signet_relay_pool_handle_event_json(rp, json1);
-  free(json1);
-
-  /* Event at timestamp 1700000200 (later). */
-  NostrEvent *evt2 = nostr_event_new();
-  nostr_event_set_kind(evt2, 1);
-  nostr_event_set_content(evt2, "event two");
-  nostr_event_set_created_at(evt2, 1700000200);
-  nostr_event_sign(evt2, sk_hex);
-  char *json2 = nostr_event_serialize_compact(evt2);
-  nostr_event_free(evt2);
-
-  signet_relay_pool_handle_event_json(rp, json2);
-  free(json2);
-  free(sk_hex);
-
-  /* Now update_since should return latest - 60s skew. */
-  since = signet_relay_pool_update_since_from_latest(rp);
-  /* handle_event_json dispatches to on_event but doesn't go through the
-   * middleware that updates last_event_ts. The timestamp tracking happens
-   * in the middleware path only. So since may still be 0 here.
-   * This test validates the API doesn't crash and returns a sane value. */
-  ASSERT_TRUE(since >= 0, "since should be non-negative");
-
-  signet_relay_pool_free(rp);
-  PASS();
-}
-
 /* ---- Test: NPA-04 scoped subscribe API ---- */
 
 static void test_subscribe_scoped_without_start(void) {
@@ -373,7 +312,6 @@ static void test_null_safety(void) {
   ASSERT_FALSE(signet_relay_pool_is_connected(NULL), "NULL pool not connected");
   ASSERT_FALSE(signet_relay_pool_is_subscribed(NULL), "NULL pool not subscribed");
   ASSERT_FALSE(signet_relay_pool_check_sub_closed(NULL), "NULL pool no closed subs");
-  ASSERT_EQ_INT((int)signet_relay_pool_update_since_from_latest(NULL), 0, "NULL pool since=0");
   ASSERT_EQ_INT(signet_relay_pool_publish_event_json(NULL, "{}"), -1, "NULL pool publish fails");
   ASSERT_EQ_INT(signet_relay_pool_publish_event_json_ack(NULL, "{}", NULL, NULL), -1, "NULL pool publish_ack fails");
   ASSERT_EQ_INT(signet_relay_pool_handle_event_json(NULL, "{}"), -1, "NULL pool handle fails");
@@ -455,12 +393,11 @@ static void test_health_tick_does_not_stall_on_unreachable_relay(void) {
     if (tick_us > worst_tick_us) worst_tick_us = tick_us;
 
     /* The tick's heavier branch, throttled to once per 30s in the daemon:
-     * advance `since`, make sure the pool is running, replay the
-     * subscription. fp-rym6 removed the stop()/start() bounce this used to
+     * make sure the pool is running (and, here, also replay the
+     * subscription as SIGHUP does). fp-rym6 removed the stop()/start() bounce this used to
      * mirror; what is left must still cost nothing like a dial. */
     if (i == 4) {
       gint64 b0 = g_get_monotonic_time();
-      (void)signet_relay_pool_update_since_from_latest(rp);
       CHECK(signet_relay_pool_start(rp) == 0);
       CHECK(signet_relay_pool_subscribe_scoped(rp, kinds, 3,
                                                STALL_TEST_PUBKEY, 12345) == 0);
@@ -556,7 +493,6 @@ static void test_relays_redial_without_a_pool_bounce(void) {
 
     if (ticks == 2) {
       /* The throttled branch, in full. */
-      (void)signet_relay_pool_update_since_from_latest(rp);
       CHECK(signet_relay_pool_start(rp) == 0);
       CHECK(signet_relay_pool_subscribe_scoped(rp, kinds, 3,
                                                STALL_TEST_PUBKEY, 12345) == 0);
@@ -746,7 +682,6 @@ int main(int argc, char **argv) {
   test_sig_verification_valid();
   test_sig_verification_invalid();
   test_publish_without_start();
-  test_since_filter_tracking();
   test_subscribe_scoped_without_start();
   test_handle_malformed_json();
   test_relay_pool_urls();

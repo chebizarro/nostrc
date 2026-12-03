@@ -59,6 +59,8 @@ LimitCORE=0
 
 # Environment — security tunables (examples)
 #Environment=NOSTR_WS_READ_TIMEOUT_SECONDS=60
+#Environment=NOSTR_WS_PING_SECONDS=25
+#Environment=NOSTR_WS_HANGUP_SECONDS=55
 #Environment=NOSTR_WS_PROGRESS_WINDOW_MS=5000
 #Environment=NOSTR_WS_MIN_BYTES_PER_WINDOW=256
 #Environment=NOSTR_MAX_FRAME_LEN_BYTES=2097152

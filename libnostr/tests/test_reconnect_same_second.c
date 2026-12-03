@@ -1,5 +1,6 @@
-/* Loopback regression: an inclusive reconnect REQ replays the boundary second,
- * but an already delivered ID must not be delivered again. */
+/* Loopback regression: a reconnect REQ overlaps the resume cursor, but an
+ * already delivered ID must not be delivered again, and an event dated ahead of
+ * the local clock must never become the REQ's `since` (nostrc-c8rjw). */
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -34,7 +35,8 @@ typedef enum {
     FIXTURE_ORDERED,
     FIXTURE_NEWEST_FIRST,
     FIXTURE_EOSE_PRESSURE,
-    FIXTURE_HOSTILE
+    FIXTURE_HOSTILE,
+    FIXTURE_AHEAD
 } FixtureMode;
 
 typedef struct {
@@ -109,13 +111,33 @@ static int callback(struct lws *wsi, enum lws_callback_reasons reason,
             }
         } else if (round == 0) {
             enqueue(c, "EVENT", sid, sid_len, fx.events[0]);
+            if (fx.mode == FIXTURE_AHEAD)
+                enqueue(c, "EVENT", sid, sid_len, fx.events[1]);
             enqueue(c, "EOSE", sid, sid_len, NULL);
             c->close_after_queue = true;
-        } else if (round == 1) {
+        } else if (round == 1 && fx.mode == FIXTURE_AHEAD) {
+            /* A relay applies `since` to live events as well: events[2] comes
+             * from a publisher whose clock runs 5 s behind events[0]'s. */
             const char *since = strstr(end, "\"since\":");
             long long cursor = -1;
             if (!since || sscanf(since, "\"since\":%lld", &cursor) != 1 ||
-                cursor != fx.created_at)
+                cursor > fx.created_at - 5)
+                atomic_store(&fx.bad_cursor, true);
+            enqueue(c, "EVENT", sid, sid_len, fx.events[1]);
+            enqueue(c, "EVENT", sid, sid_len, fx.events[0]);
+            enqueue(c, "EOSE", sid, sid_len, NULL);
+            if (cursor <= fx.created_at - 5)
+                enqueue(c, "EVENT", sid, sid_len, fx.events[2]);
+            if (cursor <= fx.created_at + 1)
+                enqueue(c, "EVENT", sid, sid_len, fx.events[3]);
+        } else if (round == 1) {
+            const char *since = strstr(end, "\"since\":");
+            long long cursor = -1;
+            if (fx.mode == FIXTURE_HOSTILE) {
+                /* Every event so far is dated ahead of the local clock. */
+                if (since) atomic_store(&fx.bad_cursor, true);
+            } else if (!since || sscanf(since, "\"since\":%lld", &cursor) != 1 ||
+                cursor != fx.created_at - NOSTR_REFIRE_OVERLAP_SECONDS)
                 atomic_store(&fx.bad_cursor, true);
             if (fx.mode == FIXTURE_HOSTILE) {
                 /* The first replayed boundary ID is retained and suppressed.
@@ -323,10 +345,21 @@ static void run_case(FixtureMode mode, char *ids[4]) {
         expect_event(sub->events, ids[1]); /* unseen same-second ID survives */
         expect_event(sub->events, ids[2]);
         nsync_mu_lock(&sub->priv->sub_mutex);
-        CHECK(sub->priv->replay_boundary_events);
-        CHECK(sub->priv->replay_boundary_events->count == SEEN_CURSOR_CAPACITY);
-        CHECK(atomic_load(&sub->priv->last_seen_created_at) == fx.created_at + 1);
+        CHECK(sub->priv->seen_events);
+        CHECK(sub->priv->seen_events->count == SEEN_CURSOR_CAPACITY);
+        CHECK(atomic_load(&sub->priv->last_seen_created_at) == 0);
         nsync_mu_unlock(&sub->priv->sub_mutex);
+        CHECK(atomic_load(&fx.req_count) == 2);
+        CHECK(!atomic_load(&fx.bad_cursor));
+        void *extra = NULL;
+        CHECK(go_channel_try_receive(sub->events, &extra) != 0);
+    } else if (mode == FIXTURE_AHEAD) {
+        expect_event(sub->events, ids[0]);
+        expect_event(sub->events, ids[1]);
+        (void)receive(sub->end_of_stored_events);
+        (void)receive(sub->end_of_stored_events); /* both replays suppressed */
+        expect_event(sub->events, ids[2]);
+        expect_event(sub->events, ids[3]);
         CHECK(atomic_load(&fx.req_count) == 2);
         CHECK(!atomic_load(&fx.bad_cursor));
         void *extra = NULL;
@@ -402,6 +435,15 @@ int main(void) {
     }
     free(fx.stream_ids);
     free(fx.stream_events);
+    for (int i = 0; i < 4; i++) { free(ids[i]); free(fx.events[i]); }
+
+    /* One client's clock runs an hour ahead, another's five seconds behind. */
+    fx.created_at = (int64_t)time(NULL) - 1;
+    fx.events[0] = signed_event(sk, fx.created_at, "on time", &ids[0]);
+    fx.events[1] = signed_event(sk, fx.created_at + 3600, "ahead", &ids[1]);
+    fx.events[2] = signed_event(sk, fx.created_at - 5, "behind", &ids[2]);
+    fx.events[3] = signed_event(sk, fx.created_at + 1, "live barrier", &ids[3]);
+    run_case(FIXTURE_AHEAD, ids);
     for (int i = 0; i < 4; i++) { free(ids[i]); free(fx.events[i]); }
     free(sk);
     puts("test_reconnect_same_second: OK");

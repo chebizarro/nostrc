@@ -190,11 +190,10 @@ NostrSubscription *nostr_subscription_new(NostrRelay *relay, NostrFilters *filte
     atomic_store(&sub->priv->registered, false);
     atomic_store(&sub->priv->events_channel_closed, false);
     atomic_store(&sub->priv->last_seen_created_at, 0);
-    sub->priv->seen_cursor_events = NULL;
+    sub->priv->seen_events = NULL;
     sub->priv->deliver_duplicates = false;
     sub->priv->recovery_window = 0;
-    sub->priv->replay_boundary_created_at = 0;
-    sub->priv->replay_boundary_events = NULL;
+    sub->priv->refired = false;
     sub->priv->owns_filters = false;
 
     /* Ordered delivery is opt-in, but ordinary shutdown also reads the wake
@@ -355,8 +354,7 @@ static void subscription_destroy(NostrSubscription *sub) {
         sub->filters = NULL;
     }
     free(sub->priv->id);
-    free(sub->priv->seen_cursor_events);
-    free(sub->priv->replay_boundary_events);
+    free(sub->priv->seen_events);
     if (sub->priv->ordered_notify) go_channel_unref(sub->priv->ordered_notify);
     go_wait_group_destroy(&sub->priv->wg);
     free(sub->priv);
@@ -491,31 +489,33 @@ void nostr_subscription_dispatch_event(NostrSubscription *sub, NostrEvent *event
          * `event` after a successful send is a use-after-free. */
         int64_t ev_created_at = event->created_at;
         int64_t cursor = atomic_load(&sub->priv->last_seen_created_at);
-        int64_t boundary = sub->priv->replay_boundary_created_at;
-        SeenCursorEvents **ids = NULL;
-        if (ev_created_at == cursor && cursor > 0) {
-            ids = &sub->priv->seen_cursor_events;
-        } else if (ev_created_at == boundary && boundary > 0) {
-            ids = &sub->priv->replay_boundary_events;
-        }
+        /* nostrc-c8rjw: created_at is the publisher's claim. An event dated
+         * ahead of our clock is delivered but never moves the resume cursor:
+         * as a reconnect REQ's `since` it would make the relay withhold every
+         * live event until the wall clock caught up, with EOSE and no CLOSED. */
+        bool ahead = ev_created_at > (int64_t)time(NULL);
         char event_id[65];
-        bool track = !sub->priv->recovery_window &&
-            (ev_created_at >= cursor || ev_created_at == boundary) && ev_created_at > 0;
+        bool has_id = event->id && strlen(event->id) == 64;
+        bool track = !sub->priv->recovery_window && ev_created_at > 0;
         if (track) {
-            if (!event->id || strlen(event->id) != 64) {
+            if (!has_id && ev_created_at >= cursor) {
                 nsync_mu_unlock(&sub->priv->sub_mutex);
                 nostr_event_free(event);
                 atomic_fetch_add(&m->events_dropped, 1);
                 nostr_metric_counter_add("sub_event_invalid_id_drop", 1);
                 return;
             }
-            if (!sub->priv->deliver_duplicates && ids && seen_cursor_contains(*ids, event->id)) {
+            if (has_id && !sub->priv->deliver_duplicates &&
+                (sub->priv->refired || ev_created_at == cursor) &&
+                seen_cursor_contains(sub->priv->seen_events, event->id)) {
                 nsync_mu_unlock(&sub->priv->sub_mutex);
                 nostr_event_free(event);
                 nostr_metric_counter_add("sub_event_duplicate", 1);
                 return;
             }
-            memcpy(event_id, event->id, sizeof(event_id));
+            /* Older than any REQ we could reissue would ask for: not a replay. */
+            track = has_id && ev_created_at >= cursor - NOSTR_REFIRE_OVERLAP_SECONDS;
+            if (track) memcpy(event_id, event->id, sizeof(event_id));
         }
         // Non-blocking send; if full or closed or canceled, drop to avoid hang
         if (go_channel_try_send(sub->events, event) != 0) {
@@ -537,19 +537,10 @@ void nostr_subscription_dispatch_event(NostrSubscription *sub, NostrEvent *event
             }
 
             if (track) {
-                if (ev_created_at > cursor) {
-                    if (boundary > 0 && cursor == boundary) {
-                        /* The previous cursor second remains in the active
-                         * REQ's overlap even when newer events arrive first. */
-                        sub->priv->replay_boundary_events = sub->priv->seen_cursor_events;
-                    } else {
-                        free(sub->priv->seen_cursor_events);
-                    }
-                    sub->priv->seen_cursor_events = NULL;
+                if (!ahead && ev_created_at > cursor)
                     atomic_store(&sub->priv->last_seen_created_at, ev_created_at);
-                    ids = &sub->priv->seen_cursor_events;
-                }
-                if (ids && !seen_cursor_contains(*ids, event_id)) seen_cursor_add(ids, event_id);
+                if (!seen_cursor_contains(sub->priv->seen_events, event_id))
+                    seen_cursor_add(&sub->priv->seen_events, event_id);
             }
 
             /* Get actual channel depth for warnings (nostrc-dw3)
@@ -612,9 +603,9 @@ int64_t nostr_subscription_prepare_refire(NostrSubscription *sub) {
     int64_t cursor = sub->priv->recovery_window
         ? (int64_t)time(NULL) - sub->priv->recovery_window
         : atomic_load(&sub->priv->last_seen_created_at);
-    free(sub->priv->replay_boundary_events);
-    sub->priv->replay_boundary_events = NULL;
-    sub->priv->replay_boundary_created_at = cursor;
+    if (!sub->priv->recovery_window && cursor > NOSTR_REFIRE_OVERLAP_SECONDS)
+        cursor -= NOSTR_REFIRE_OVERLAP_SECONDS;
+    sub->priv->refired = true;
     atomic_store(&sub->priv->eosed, false);
     if (sub->priv->ordered_notify) {
         sub->priv->ordered_generation++;

@@ -54,8 +54,14 @@ typedef struct {
     _Atomic int64_t created_time_us;       // When subscription was created
 } QueueMetrics;
 
+/* nostrc-c8rjw: a reconnect REQ's `since` filters its live EVENTs too, not just
+ * its stored ones. Reach back this far before the resume cursor so a publisher
+ * whose clock runs behind ours is still delivered; replays are deduplicated by
+ * event id. */
+#define NOSTR_REFIRE_OVERLAP_SECONDS 60
+
 /* Fixed-size FIFO hash cache. An evicted ID may be delivered again on replay,
- * but an unseen same-second ID is never rejected by the dedup cache. */
+ * but an unseen ID is never rejected by the dedup cache. */
 #define SEEN_CURSOR_CAPACITY 1024
 #define SEEN_CURSOR_BUCKETS 2048
 
@@ -82,12 +88,13 @@ typedef struct _SubscriptionPrivate {
     _Atomic bool closed;
     _Atomic bool unsubbed;
     _Atomic bool events_channel_closed;
+    /* Newest event that was not dated ahead of the local clock on receipt. */
     _Atomic int64_t last_seen_created_at;
-    SeenCursorEvents *seen_cursor_events; /* guarded by sub_mutex */
+    /* IDs a reconnect REQ could replay: guarded by sub_mutex */
+    SeenCursorEvents *seen_events;
     bool deliver_duplicates; /* opt-in RPC response replay, guarded by sub_mutex */
     unsigned recovery_window; /* seconds; consumer owns admission/dedup, guarded by sub_mutex */
-    int64_t replay_boundary_created_at;  /* current REQ's inclusive since, guarded by sub_mutex */
-    SeenCursorEvents *replay_boundary_events; /* guarded by sub_mutex */
+    bool refired; /* the current REQ may replay delivered IDs, guarded by sub_mutex */
     CancelFunc cancel;
 
     /* Refcount for safe concurrent access (nostrc-nr96).

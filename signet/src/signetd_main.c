@@ -375,14 +375,11 @@ static gboolean signetd_health_tick(gpointer data) {
 
   /* NPA-06: CLOSED subscription detection. */
   if (snap.relay_connected && signet_relay_pool_check_sub_closed(ctx->relays)) {
-    g_warning("[signetd] subscription CLOSED by relay \u2014 re-subscribing");
-    signetd_subscribe_mgmt_kinds(ctx->relays,
-                                 ctx->cfg->remote_signer_pubkey_hex[0]
-                                   ? ctx->cfg->remote_signer_pubkey_hex : NULL,
-                                 signetd_mgmt_since_floor());
+    /* The pool reissues it: after AUTH, after backoff, or on reconnect. */
+    g_warning("[signetd] subscription CLOSED by relay \u2014 not ready until reissued");
   }
 
-  /* fp-rym6: re-subscription with a 30s throttle. Reconnecting is libnostr's.
+  /* fp-rym6: reconnecting and re-subscribing are libnostr's.
    *
    * This used to bounce the pool -- stop() then start() -- because before
    * fp-ieg8 that bounce, and specifically the subscribe that followed it, was
@@ -419,24 +416,18 @@ static gboolean signetd_health_tick(gpointer data) {
    * publishes the replacement pool as not-started and lets the reconfigure
    * worker or this tick claim the transition, whichever gets there first, and
    * the pool worker must be running for the reconcile pass to subscribe on
-   * relays as they come back. It is idempotent and dials nothing. The
-   * re-subscribe stays too: it republishes the filter set carrying the `since`
-   * just advanced above, so a relay that reconnects afterwards resumes from
-   * that floor instead of the one it was subscribed with. */
+   * relays as they come back. It is idempotent and dials nothing.
+   *
+   * nostrc-c8rjw: the re-subscribe that used to follow is gone. It added one
+   * more REQ per outage, and hid that the reconnect refire itself resumed from
+   * an event-derived `since`; the pool's recovery window now gives every
+   * refire the same floor, on every relay, whether or not this tick ran. */
   if (!snap.relay_connected) {
     int64_t now_ts = signet_now_unix();
     if (now_ts - ctx->last_reconnect_attempt >= 30) {
       ctx->last_reconnect_attempt = now_ts;
-      g_message("[signetd] relay disconnected — libnostr is redialling; "
-                "refreshing the subscription");
-      signet_relay_pool_update_since_from_latest(ctx->relays);
-      if (signet_relay_pool_start(ctx->relays) == 0) {
-        signetd_subscribe_mgmt_kinds(ctx->relays,
-                                     ctx->cfg->remote_signer_pubkey_hex[0]
-                                       ? ctx->cfg->remote_signer_pubkey_hex : NULL,
-                                     signetd_mgmt_since_floor());
-        g_message("[signetd] relay subscription refreshed");
-      }
+      g_message("[signetd] relay disconnected — libnostr is redialling");
+      (void)signet_relay_pool_start(ctx->relays);
       snap.relay_connected = signet_relay_pool_is_connected(ctx->relays);
     }
   }
@@ -926,6 +917,7 @@ bool passkeys_start_failed = false;
     .relays = (const char *const *)cfg.relays,
     .n_relays = cfg.n_relays,
     .on_event = signet_on_relay_event,
+    .recovery_window_s = (unsigned)SIGNET_MGMT_GIFT_WRAP_WINDOW_SEC,
     .user_data = &dctx,
     /* NIP-42: sign AUTH challenges with the bunker's own key */
     .auth_sk_hex = cfg.remote_signer_secret_key_hex[0]
@@ -1224,8 +1216,7 @@ bool passkeys_start_failed = false;
    * A 250ms GLib timeout source handles:
    * - Hourly pruning of expired leases
    * - Health snapshot updates
-   * - CLOSED subscription detection + re-subscribe
-   * - Relay reconnect with 30s throttle */
+   * - CLOSED subscription reporting (libnostr/relay_pool reissue it) */
   int64_t started_at = signet_now_unix();
 
   HealthTimerCtx htctx = {

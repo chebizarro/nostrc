@@ -233,8 +233,9 @@ NOSTR_API bool          nostr_subscription_is_closed(const NostrSubscription *su
  * @sub: (nullable): subscription
  *
  * Returns the highest event created_at timestamp successfully dispatched to
- * this subscription. Used to resume subscriptions after reconnect without
- * replaying already-delivered events.
+ * this subscription, excluding events dated ahead of the local clock when they
+ * arrived. A reconnect resumes the REQ from shortly before it and suppresses
+ * the already-delivered event ids it replays.
  *
  * Returns: Unix timestamp, or 0 if no event has been seen.
  */
