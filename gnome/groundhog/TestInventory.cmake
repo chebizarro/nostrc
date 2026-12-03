@@ -28,6 +28,14 @@ function(_gh_describe name target owner)
   endif()
 endfunction()
 
+_gh_describe(groundhog-calls test-groundhog-calls groundhog.unclassified REQUIRES private_bus
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/nipac-nospeak.json"
+    "${CMAKE_SOURCE_DIR}/nips/nip59/tests/nipac_wire_vector.h")
+
+# Calls UI (nostrc-mqrgk.7/.8): the window's call UI over the real service.
+_gh_describe(groundhog-call-ui test-groundhog-call-ui groundhog.unclassified REQUIRES display
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/data/ui/gh-call-view.blp")
+
 _gh_describe(groundhog-report test-groundhog-report groundhog.unclassified
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/src/store/gh-store-schema.c")
 _gh_describe(groundhog-emoji test-groundhog-emoji groundhog.unclassified REQUIRES display private_bus
@@ -56,6 +64,11 @@ _gh_describe(groundhog-draft-sync-gui test-groundhog-draft-sync groundhog.unclas
     "${CMAKE_CURRENT_SOURCE_DIR}/data/ui/gh-drafts-page.blp"
     "${CMAKE_CURRENT_SOURCE_DIR}/data/ui/gh-preferences-dialog.blp")
 _gh_describe(groundhog-social-sync-gui test-groundhog-social-sync groundhog.unclassified REQUIRES display private_bus)
+# Preferences › Calls (nostrc-mqrgk.5); the dialog's page, not the media stack.
+_gh_describe(groundhog-call-preferences test-groundhog-call-preferences groundhog.unclassified REQUIRES display private_bus
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/gh-preferences-dialog.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/ui/gh-preferences-dialog.blp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/test_secret_service.py")
 _gh_describe(groundhog-lists-ui test-groundhog-lists-ui groundhog.unclassified REQUIRES display
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/data/ui/gh-lists-page.blp"
     "${CMAKE_CURRENT_SOURCE_DIR}/data/ui/gh-list-editor-page.blp"
@@ -142,6 +155,13 @@ _gh_describe(groundhog-group-ui test-groundhog-group-ui groundhog.group_ui)
 _gh_describe(groundhog-group-ui-gui test-groundhog-group-ui groundhog.group_ui REQUIRES display)
 _gh_describe(groundhog-mls-media test-groundhog-mls-media groundhog.mls_media)
 _gh_describe(groundhog-mls-files test-groundhog-mls-files groundhog.mls_files)
+groundhog_call_test_skip_policy()
+_gh_describe(groundhog-call-capabilities test-groundhog-call-capabilities groundhog.media)
+_gh_describe(groundhog-call-loopback test-groundhog-call-loopback groundhog.media)
+# Concrete media backend (device-free transport and process-isolated peers).
+_gh_describe(groundhog-call-media test-groundhog-call-media groundhog.media)
+_gh_describe(groundhog-call-media-two-process test-groundhog-call-media groundhog.media
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/media/calls/two_process.py")
 _gh_describe(groundhog-voice test-groundhog-voice groundhog.voice
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/media/fixtures/voice")
 _gh_describe(groundhog-voice-ui test-groundhog-voice-ui groundhog.voice REQUIRES display

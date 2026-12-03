@@ -9104,7 +9104,11 @@
         "{source}/tests/selection/README.md",
         "{source}/tests/selection/groundhog_gui_sanitizer_support.py",
         "{source}/tests/selection/fixtures/groundhog_pre_gui_nonmembers_20261111.json",
-        "{source}/tests/selection/test_groundhog_gui_sanitizers.py"
+        "{source}/tests/selection/test_groundhog_gui_sanitizers.py",
+        "{source}/tests/selection/groundhog_call_support.py",
+        "{source}/tests/selection/test_groundhog_call_selection.py",
+        "{source}/gnome/groundhog/cmake/GroundhogCalls.cmake",
+        "{source}/gnome/groundhog/cmake/GroundhogCallMedia.cmake"
       ],
       "working_directory": "{source}",
       "requires": [
@@ -22501,6 +22505,319 @@
       ],
       "requirement": "blocking",
       "runtime_inputs": []
+    },
+    "groundhog.calls": {
+      "build_targets": [
+        "test-groundhog-calls"
+      ],
+      "cost": "ordinary",
+      "ctest_tests": {
+        "groundhog.linux": [
+          "groundhog-calls"
+        ],
+        "groundhog.linux.sanitizers": [
+          "groundhog-calls"
+        ]
+      },
+      "expected_outcome": "pass",
+      "kind": "ctest",
+      "nodes": [
+        "execution.groundhog",
+        "groundhog.account_relays",
+        "groundhog.conversations",
+        "groundhog.identity_auth",
+        "groundhog.net",
+        "groundhog.schema_inputs",
+        "groundhog.store",
+        "groundhog.unclassified",
+        "nip59",
+        "shared.tests",
+        "testing.common_inputs",
+        "testing.framework"
+      ],
+      "profiles": [
+        "groundhog.linux",
+        "groundhog.linux.sanitizers"
+      ],
+      "requirement": "blocking",
+      "runtime_inputs": [
+        "gnome/groundhog/tests/fixtures/nipac-nospeak.json",
+        "nips/nip59/tests/nipac_wire_vector.h"
+      ],
+      "requires": [
+        "private_bus"
+      ]
+    },
+    "groundhog.call_capabilities": {
+      "build_targets": [
+        "test-groundhog-call-capabilities"
+      ],
+      "cost": "ordinary",
+      "ctest_tests": {
+        "groundhog.linux": [
+          "groundhog-call-capabilities"
+        ],
+        "groundhog.linux.sanitizers": [
+          "groundhog-call-capabilities"
+        ]
+      },
+      "expected_outcome": "pass",
+      "kind": "ctest",
+      "nodes": [
+        "execution.groundhog",
+        "groundhog.media",
+        "groundhog.unclassified",
+        "testing.framework"
+      ],
+      "profiles": [
+        "groundhog.linux",
+        "groundhog.linux.sanitizers"
+      ],
+      "requirement": "blocking",
+      "runtime_inputs": []
+    },
+    "groundhog.call_loopback": {
+      "build_targets": [
+        "test-groundhog-call-loopback"
+      ],
+      "cost": "ordinary",
+      "ctest_tests": {
+        "groundhog.linux": [
+          "groundhog-call-loopback"
+        ],
+        "groundhog.linux.sanitizers": [
+          "groundhog-call-loopback"
+        ]
+      },
+      "expected_outcome": "pass",
+      "kind": "ctest",
+      "nodes": [
+        "execution.groundhog",
+        "groundhog.media",
+        "groundhog.unclassified",
+        "testing.framework"
+      ],
+      "profiles": [
+        "groundhog.linux",
+        "groundhog.linux.sanitizers"
+      ],
+      "requirement": "blocking",
+      "runtime_inputs": []
+    },
+    "groundhog.call_media": {
+      "build_targets": [
+        "test-groundhog-call-media"
+      ],
+      "cost": "ordinary",
+      "ctest_tests": {
+        "groundhog.linux": [
+          "groundhog-call-media"
+        ],
+        "groundhog.linux.sanitizers": [
+          "groundhog-call-media"
+        ]
+      },
+      "expected_outcome": "pass",
+      "kind": "ctest",
+      "nodes": [
+        "execution.groundhog",
+        "groundhog.media",
+        "groundhog.schema_inputs",
+        "groundhog.unclassified",
+        "testing.framework"
+      ],
+      "profiles": [
+        "groundhog.linux",
+        "groundhog.linux.sanitizers"
+      ],
+      "requirement": "blocking",
+      "runtime_inputs": [
+        "gnome/groundhog/data/org.nostr.Groundhog.gschema.xml"
+      ]
+    },
+    "groundhog.call_media_two_process": {
+      "build_targets": [
+        "test-groundhog-call-media"
+      ],
+      "cost": "ordinary",
+      "ctest_tests": {
+        "groundhog.linux": [
+          "groundhog-call-media-two-process"
+        ],
+        "groundhog.linux.sanitizers": [
+          "groundhog-call-media-two-process"
+        ]
+      },
+      "expected_outcome": "pass",
+      "kind": "ctest",
+      "nodes": [
+        "execution.groundhog",
+        "groundhog.media",
+        "groundhog.schema_inputs",
+        "groundhog.unclassified",
+        "testing.framework"
+      ],
+      "profiles": [
+        "groundhog.linux",
+        "groundhog.linux.sanitizers"
+      ],
+      "requirement": "blocking",
+      "runtime_inputs": [
+        "gnome/groundhog/data/org.nostr.Groundhog.gschema.xml",
+        "gnome/groundhog/tests/media/calls/two_process.py"
+      ]
+    },
+    "groundhog.call_settings": {
+      "build_targets": [
+        "test-groundhog-call-settings"
+      ],
+      "cost": "ordinary",
+      "ctest_tests": {
+        "groundhog.linux": [
+          "groundhog-call-settings"
+        ],
+        "groundhog.linux.sanitizers": [
+          "groundhog-call-settings"
+        ]
+      },
+      "expected_outcome": "pass",
+      "kind": "ctest",
+      "nodes": [
+        "execution.groundhog",
+        "groundhog.media",
+        "groundhog.unclassified",
+        "testing.common_inputs",
+        "testing.framework"
+      ],
+      "profiles": [
+        "groundhog.linux",
+        "groundhog.linux.sanitizers"
+      ],
+      "requirement": "blocking",
+      "runtime_inputs": [
+        "gnome/groundhog/tests/app/test_secret_service.py"
+      ],
+      "requires": [
+        "private_bus"
+      ]
+    },
+    "groundhog.call_settings_store_failure": {
+      "build_targets": [
+        "test-groundhog-call-settings-store-failure"
+      ],
+      "cost": "ordinary",
+      "ctest_tests": {
+        "groundhog.linux": [
+          "groundhog-call-settings-store-failure"
+        ],
+        "groundhog.linux.sanitizers": [
+          "groundhog-call-settings-store-failure"
+        ]
+      },
+      "expected_outcome": "pass",
+      "kind": "ctest",
+      "nodes": [
+        "execution.groundhog",
+        "groundhog.media",
+        "groundhog.unclassified",
+        "testing.framework"
+      ],
+      "profiles": [
+        "groundhog.linux",
+        "groundhog.linux.sanitizers"
+      ],
+      "requirement": "blocking",
+      "runtime_inputs": []
+    },
+    "groundhog.call_ui": {
+      "build_targets": [
+        "test-groundhog-call-ui"
+      ],
+      "cost": "ordinary",
+      "ctest_tests": {
+        "groundhog.linux": [
+          "groundhog-call-ui"
+        ],
+        "groundhog.linux.sanitizers": [
+          "groundhog-call-ui"
+        ]
+      },
+      "expected_outcome": "pass",
+      "kind": "ctest",
+      "nodes": [
+        "execution.groundhog",
+        "groundhog.account_relays",
+        "groundhog.conversations",
+        "groundhog.gresource_inputs",
+        "groundhog.identity_auth",
+        "groundhog.media",
+        "groundhog.net",
+        "groundhog.resources",
+        "groundhog.schema_inputs",
+        "groundhog.store",
+        "groundhog.unclassified",
+        "nip59",
+        "nostr.gtk",
+        "shared.tests",
+        "testing.common_inputs",
+        "testing.framework"
+      ],
+      "profiles": [
+        "groundhog.linux",
+        "groundhog.linux.sanitizers"
+      ],
+      "requirement": "blocking",
+      "runtime_inputs": [
+        "gnome/groundhog/data/ui/gh-call-view.blp"
+      ],
+      "requires": [
+        "display",
+        "private_bus"
+      ],
+      "build_only_nodes": [
+        "groundhog.identity_auth"
+      ],
+      "build_dependency_reason": "Links identity/auth implementations through groundhog-calls, but test_call_ui.c creates GhCallService with a NULL account controller and injects signed events. Identity API changes remain runtime inputs through the conversation/account-relay owners; concrete signer behavior is covered by groundhog.calls."
+    },
+    "groundhog.call_preferences": {
+      "build_targets": [
+        "test-groundhog-call-preferences"
+      ],
+      "cost": "ordinary",
+      "ctest_tests": {
+        "groundhog.linux": [
+          "groundhog-call-preferences"
+        ],
+        "groundhog.linux.sanitizers": [
+          "groundhog-call-preferences"
+        ]
+      },
+      "expected_outcome": "pass",
+      "kind": "ctest",
+      "nodes": [
+        "execution.groundhog",
+        "groundhog.gresource_inputs",
+        "groundhog.media",
+        "groundhog.relay",
+        "groundhog.resources",
+        "groundhog.schema_inputs",
+        "groundhog.unclassified",
+        "nostr.gtk",
+        "testing.common_inputs",
+        "testing.framework"
+      ],
+      "profiles": [
+        "groundhog.linux",
+        "groundhog.linux.sanitizers"
+      ],
+      "requirement": "blocking",
+      "runtime_inputs": [
+        "gnome/groundhog/tests/app/test_secret_service.py"
+      ],
+      "requires": [
+        "display",
+        "private_bus"
+      ]
     }
   },
   "coverage_gaps": [
@@ -30483,6 +30800,76 @@
       "reason": "Canonical source of shared NIP options and dependency ordering."
     },
     {
+      "exact": "docs/investigations/gst-libav-avpacket-leak-2026-11-11-repro.c",
+      "effect": "global",
+      "nodes": [
+        "build.global"
+      ],
+      "reason": "Standalone GStreamer/libav leak reproducer is executable investigation input, not documentation prose; retain conservative broad validation."
+    },
+    {
+      "exact": "gnome/groundhog/cmake/GroundhogCalls.cmake",
+      "effect": "impact",
+      "nodes": [
+        "execution.groundhog",
+        "groundhog.unclassified",
+        "groundhog.media",
+        "selection.contract"
+      ],
+      "reason": "Shared call target/registration and runtime skip-policy producer; select Groundhog consumers and metadata contracts."
+    },
+    {
+      "exact": "gnome/groundhog/cmake/GroundhogCallMedia.cmake",
+      "effect": "impact",
+      "nodes": [
+        "execution.groundhog",
+        "groundhog.unclassified",
+        "groundhog.media",
+        "selection.contract"
+      ],
+      "reason": "Shared call target/registration and runtime skip-policy producer; select Groundhog consumers and metadata contracts."
+    },
+    {
+      "exact": "gnome/groundhog/tests/media/test_call_capabilities.c",
+      "effect": "impact",
+      "nodes": [
+        "groundhog.media"
+      ],
+      "reason": "Call media/capability test input shared by ordinary call registrations."
+    },
+    {
+      "exact": "gnome/groundhog/tests/media/test_call_loopback.c",
+      "effect": "impact",
+      "nodes": [
+        "groundhog.media"
+      ],
+      "reason": "Call media/capability test input shared by ordinary call registrations."
+    },
+    {
+      "exact": "gnome/groundhog/tests/media/test_call_media.c",
+      "effect": "impact",
+      "nodes": [
+        "groundhog.media"
+      ],
+      "reason": "Call media/capability test input shared by ordinary call registrations."
+    },
+    {
+      "exact": "gnome/groundhog/tests/media/call_test_runtime.h",
+      "effect": "impact",
+      "nodes": [
+        "groundhog.media"
+      ],
+      "reason": "Call media/capability test input shared by ordinary call registrations."
+    },
+    {
+      "prefix": "gnome/groundhog/tests/media/calls",
+      "effect": "impact",
+      "nodes": [
+        "groundhog.media"
+      ],
+      "reason": "Focused call-media build, process peers and TURN test helpers."
+    },
+    {
       "effect": "impact",
       "exact": "nips/codec-internal.h",
       "nodes": [
@@ -30770,6 +31157,7 @@
         "-DBUILD_RELAYD=OFF",
         "-DSIGNET_ENABLE=OFF",
         "-DBUILD_FIPS=OFF",
+        "-DGROUNDHOG_ENABLE_CALLS=OFF",
         "-DGNOSTR_ENABLE_ASAN=ON",
         "-DGNOSTR_ENABLE_UBSAN=ON",
         "-DENABLE_TCP_IPC=ON",
@@ -30926,9 +31314,15 @@
       "build_parallelism": 2,
       "test_parallelism": 2,
       "phase_environments": {
-        "configure": {},
-        "build": {},
-        "test": {}
+        "configure": {
+          "GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME": "1"
+        },
+        "build": {
+          "GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME": "1"
+        },
+        "test": {
+          "GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME": "1"
+        }
       }
     },
     "core.linux.asan": {
@@ -31188,14 +31582,19 @@
       ],
       "environment": {},
       "phase_environments": {
-        "configure": {},
-        "build": {},
+        "configure": {
+          "GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME": "1"
+        },
+        "build": {
+          "GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME": "1"
+        },
         "test": {
-          "GROUNDHOG_SANITIZER_TESTS": "groundhog-identity groundhog-account groundhog-account-relays groundhog-dm-send groundhog-relay groundhog-relay-wire groundhog-relay-publish groundhog-relay-publish-wire groundhog-nip29 groundhog-conversations groundhog-dm-inbox groundhog-store-key groundhog-store-key-keyring groundhog-secret-service-sessions groundhog-nip46-credentials-keyring groundhog-store groundhog-store-sqlite groundhog-store-marmot groundhog-store-conversations groundhog-outbox groundhog-account-store groundhog-link-policy groundhog-background groundhog-notifier groundhog-inbox-setup groundhog-expiry groundhog-auth-policy groundhog-contact-directory groundhog-reactions groundhog-reaction-send groundhog-privacy-e2e groundhog-new-message groundhog-requests groundhog-privacy-summary groundhog-conversation-info groundhog-nip29-service groundhog-mls-service groundhog-privacy-mls groundhog-mls-kp-lifecycle groundhog-mls-kp-lifecycle-adopted groundhog-net groundhog-tls-resumption groundhog-group-ui groundhog-mls-ui groundhog-conversation-menu groundhog-multi-send groundhog-media groundhog-blossom groundhog-media-purge groundhog-relay-guard groundhog-media-cache-binding groundhog-attachments groundhog-mls-media groundhog-mls-files groundhog-mls-poll groundhog-voice groundhog-icons groundhog-message-reply groundhog-two-instance-acceptance groundhog-shell groundhog-account-ui groundhog-conversation-list groundhog-launch groundhog-bus-probe groundhog-two-instance groundhog-account-store-gui groundhog-conversation-view groundhog-background-gui groundhog-about-gui groundhog-preferences groundhog-onboarding groundhog-notifier-gui groundhog-composer groundhog-e2e-dm groundhog-requests-gui groundhog-conversation-info-gui groundhog-group-ui-gui groundhog-mls-ui-gui groundhog-conversation-menu-gui groundhog-voice-ui groundhog-attachment-ui groundhog-nip46-pair-dialog groundhog-report-ui groundhog-draft-sync-gui groundhog-lists-ui groundhog-social-sync-gui groundhog-emoji groundhog-poll-ui groundhog-gtk-lsan nostrc-test-bus-selftest test_relay_teardown_leaks test_connection_recv_drain libnostr_subscription_enqueue nostrdb_supersession_crowded nostrdb_supersession_increasing nostrdb_supersession_missing-d",
+          "GROUNDHOG_SANITIZER_TESTS": "groundhog-identity groundhog-account groundhog-account-relays groundhog-dm-send groundhog-relay groundhog-relay-wire groundhog-relay-publish groundhog-relay-publish-wire groundhog-nip29 groundhog-conversations groundhog-dm-inbox groundhog-store-key groundhog-store-key-keyring groundhog-secret-service-sessions groundhog-nip46-credentials-keyring groundhog-store groundhog-store-sqlite groundhog-store-marmot groundhog-store-conversations groundhog-outbox groundhog-account-store groundhog-link-policy groundhog-background groundhog-notifier groundhog-inbox-setup groundhog-expiry groundhog-auth-policy groundhog-contact-directory groundhog-reactions groundhog-reaction-send groundhog-privacy-e2e groundhog-new-message groundhog-requests groundhog-privacy-summary groundhog-conversation-info groundhog-nip29-service groundhog-mls-service groundhog-privacy-mls groundhog-mls-kp-lifecycle groundhog-mls-kp-lifecycle-adopted groundhog-net groundhog-tls-resumption groundhog-group-ui groundhog-mls-ui groundhog-conversation-menu groundhog-multi-send groundhog-media groundhog-blossom groundhog-media-purge groundhog-relay-guard groundhog-media-cache-binding groundhog-attachments groundhog-mls-media groundhog-mls-files groundhog-mls-poll groundhog-voice groundhog-icons groundhog-message-reply groundhog-two-instance-acceptance groundhog-shell groundhog-account-ui groundhog-conversation-list groundhog-launch groundhog-bus-probe groundhog-two-instance groundhog-account-store-gui groundhog-conversation-view groundhog-background-gui groundhog-about-gui groundhog-preferences groundhog-onboarding groundhog-notifier-gui groundhog-composer groundhog-e2e-dm groundhog-requests-gui groundhog-conversation-info-gui groundhog-group-ui-gui groundhog-mls-ui-gui groundhog-conversation-menu-gui groundhog-voice-ui groundhog-attachment-ui groundhog-nip46-pair-dialog groundhog-report-ui groundhog-draft-sync-gui groundhog-lists-ui groundhog-social-sync-gui groundhog-emoji groundhog-poll-ui groundhog-gtk-lsan groundhog-calls groundhog-call-capabilities groundhog-call-loopback groundhog-call-media groundhog-call-media-two-process groundhog-call-settings groundhog-call-settings-store-failure groundhog-call-ui groundhog-call-preferences nostrc-test-bus-selftest test_relay_teardown_leaks test_connection_recv_drain libnostr_subscription_enqueue nostrdb_supersession_crowded nostrdb_supersession_increasing nostrdb_supersession_missing-d",
           "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1:verify_asan_link_order=0:malloc_context_size=64",
           "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
           "G_SLICE": "always-malloc",
-          "LSAN_OPTIONS": "suppressions={source_root}/gnome/groundhog/tests/lsan.supp:print_suppressions=1"
+          "LSAN_OPTIONS": "suppressions={source_root}/gnome/groundhog/tests/lsan.supp:print_suppressions=1",
+          "GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME": "1"
         }
       },
       "feature_variants": [],
@@ -31297,6 +31696,15 @@
           "groundhog-emoji",
           "groundhog-poll-ui",
           "groundhog-gtk-lsan",
+          "groundhog-calls",
+          "groundhog-call-capabilities",
+          "groundhog-call-loopback",
+          "groundhog-call-media",
+          "groundhog-call-media-two-process",
+          "groundhog-call-settings",
+          "groundhog-call-settings-store-failure",
+          "groundhog-call-ui",
+          "groundhog-call-preferences",
           "nostrc-test-bus-selftest",
           "test_relay_teardown_leaks",
           "test_connection_recv_drain",
@@ -31387,6 +31795,14 @@
           "test-groundhog-emoji",
           "test-groundhog-poll-ui",
           "test-groundhog-gtk-lsan",
+          "test-groundhog-calls",
+          "test-groundhog-call-capabilities",
+          "test-groundhog-call-loopback",
+          "test-groundhog-call-media",
+          "test-groundhog-call-settings",
+          "test-groundhog-call-settings-store-failure",
+          "test-groundhog-call-ui",
+          "test-groundhog-call-preferences",
           "nostrc-test-bus-selftest",
           "test_relay_teardown_leaks",
           "test_connection_recv_drain",
@@ -31408,10 +31824,15 @@
           "-DGNOSTR_ENABLE_ASAN=ON",
           "-DGNOSTR_ENABLE_UBSAN=ON"
         ],
-        "GH_SAN_CONFIGURE_ENV": [],
-        "GH_SAN_BUILD_ENV": [],
+        "GH_SAN_CONFIGURE_ENV": [
+          "GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME=1"
+        ],
+        "GH_SAN_BUILD_ENV": [
+          "GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME=1"
+        ],
         "GH_SAN_ENV": [
-          "GROUNDHOG_SANITIZER_TESTS=groundhog-identity groundhog-account groundhog-account-relays groundhog-dm-send groundhog-relay groundhog-relay-wire groundhog-relay-publish groundhog-relay-publish-wire groundhog-nip29 groundhog-conversations groundhog-dm-inbox groundhog-store-key groundhog-store-key-keyring groundhog-secret-service-sessions groundhog-nip46-credentials-keyring groundhog-store groundhog-store-sqlite groundhog-store-marmot groundhog-store-conversations groundhog-outbox groundhog-account-store groundhog-link-policy groundhog-background groundhog-notifier groundhog-inbox-setup groundhog-expiry groundhog-auth-policy groundhog-contact-directory groundhog-reactions groundhog-reaction-send groundhog-privacy-e2e groundhog-new-message groundhog-requests groundhog-privacy-summary groundhog-conversation-info groundhog-nip29-service groundhog-mls-service groundhog-privacy-mls groundhog-mls-kp-lifecycle groundhog-mls-kp-lifecycle-adopted groundhog-net groundhog-tls-resumption groundhog-group-ui groundhog-mls-ui groundhog-conversation-menu groundhog-multi-send groundhog-media groundhog-blossom groundhog-media-purge groundhog-relay-guard groundhog-media-cache-binding groundhog-attachments groundhog-mls-media groundhog-mls-files groundhog-mls-poll groundhog-voice groundhog-icons groundhog-message-reply groundhog-two-instance-acceptance groundhog-shell groundhog-account-ui groundhog-conversation-list groundhog-launch groundhog-bus-probe groundhog-two-instance groundhog-account-store-gui groundhog-conversation-view groundhog-background-gui groundhog-about-gui groundhog-preferences groundhog-onboarding groundhog-notifier-gui groundhog-composer groundhog-e2e-dm groundhog-requests-gui groundhog-conversation-info-gui groundhog-group-ui-gui groundhog-mls-ui-gui groundhog-conversation-menu-gui groundhog-voice-ui groundhog-attachment-ui groundhog-nip46-pair-dialog groundhog-report-ui groundhog-draft-sync-gui groundhog-lists-ui groundhog-social-sync-gui groundhog-emoji groundhog-poll-ui groundhog-gtk-lsan nostrc-test-bus-selftest test_relay_teardown_leaks test_connection_recv_drain libnostr_subscription_enqueue nostrdb_supersession_crowded nostrdb_supersession_increasing nostrdb_supersession_missing-d",
+          "GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME=1",
+          "GROUNDHOG_SANITIZER_TESTS=groundhog-identity groundhog-account groundhog-account-relays groundhog-dm-send groundhog-relay groundhog-relay-wire groundhog-relay-publish groundhog-relay-publish-wire groundhog-nip29 groundhog-conversations groundhog-dm-inbox groundhog-store-key groundhog-store-key-keyring groundhog-secret-service-sessions groundhog-nip46-credentials-keyring groundhog-store groundhog-store-sqlite groundhog-store-marmot groundhog-store-conversations groundhog-outbox groundhog-account-store groundhog-link-policy groundhog-background groundhog-notifier groundhog-inbox-setup groundhog-expiry groundhog-auth-policy groundhog-contact-directory groundhog-reactions groundhog-reaction-send groundhog-privacy-e2e groundhog-new-message groundhog-requests groundhog-privacy-summary groundhog-conversation-info groundhog-nip29-service groundhog-mls-service groundhog-privacy-mls groundhog-mls-kp-lifecycle groundhog-mls-kp-lifecycle-adopted groundhog-net groundhog-tls-resumption groundhog-group-ui groundhog-mls-ui groundhog-conversation-menu groundhog-multi-send groundhog-media groundhog-blossom groundhog-media-purge groundhog-relay-guard groundhog-media-cache-binding groundhog-attachments groundhog-mls-media groundhog-mls-files groundhog-mls-poll groundhog-voice groundhog-icons groundhog-message-reply groundhog-two-instance-acceptance groundhog-shell groundhog-account-ui groundhog-conversation-list groundhog-launch groundhog-bus-probe groundhog-two-instance groundhog-account-store-gui groundhog-conversation-view groundhog-background-gui groundhog-about-gui groundhog-preferences groundhog-onboarding groundhog-notifier-gui groundhog-composer groundhog-e2e-dm groundhog-requests-gui groundhog-conversation-info-gui groundhog-group-ui-gui groundhog-mls-ui-gui groundhog-conversation-menu-gui groundhog-voice-ui groundhog-attachment-ui groundhog-nip46-pair-dialog groundhog-report-ui groundhog-draft-sync-gui groundhog-lists-ui groundhog-social-sync-gui groundhog-emoji groundhog-poll-ui groundhog-gtk-lsan groundhog-calls groundhog-call-capabilities groundhog-call-loopback groundhog-call-media groundhog-call-media-two-process groundhog-call-settings groundhog-call-settings-store-failure groundhog-call-ui groundhog-call-preferences nostrc-test-bus-selftest test_relay_teardown_leaks test_connection_recv_drain libnostr_subscription_enqueue nostrdb_supersession_crowded nostrdb_supersession_increasing nostrdb_supersession_missing-d",
           "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:verify_asan_link_order=0:malloc_context_size=64",
           "UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1",
           "G_SLICE=always-malloc",
@@ -31503,6 +31924,7 @@
         "-DBUILD_RELAYD=OFF",
         "-DSIGNET_ENABLE=OFF",
         "-DBUILD_FIPS=OFF",
+        "-DGROUNDHOG_ENABLE_CALLS=OFF",
         "-DBUILD_APPS=ON",
         "-DBUILD_GNOSTR_APP=OFF",
         "-DENABLE_TCP_IPC=ON",
@@ -31658,9 +32080,15 @@
         "selection": "source_bound_dependency_plan"
       },
       "phase_environments": {
-        "configure": {},
-        "build": {},
-        "test": {}
+        "configure": {
+          "GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME": "1"
+        },
+        "build": {
+          "GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME": "1"
+        },
+        "test": {
+          "GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME": "1"
+        }
       },
       "build_parallelism": 2,
       "test_parallelism": 2
@@ -32809,9 +33237,9 @@
         "grotto.linux.asan_ubsan"
       ],
       "coverage_gap": "workflow_profile_union",
-      "source_sha256": "387441b6e6ed430cb9e4bd9defdef68a9fa4621f253928f6f913e8c70a7ab836",
+      "source_sha256": "f5c6d6e4e122370347410c0db313a25b917b256911750050b670a581a0d744a4",
       "unsupported_reason": "Only fixed ubuntu-24.04 native/ASan configure and signer CTest selection projections are authored, with fresh Linux/aarch64 name-surface evidence (not x86_64 acceptance). Native uses the complete regex, including aliases and registered conditionals. Authored build2/test1 is supported. Default-all selector build attestation/coverage (.34), full audits/nonmember admission, native Go/nak baseline/quarantine, Meson/deb/shell extension steps, ubuntu-latest and TSan instrumented-GLib/nsync/linkage/advisory execution remain unsupported. No whole-job parity or nonmember approval is implied.",
-      "workflow_sha256": "f07d41d6c8c142d75650513757b4eefb4cb71c0d1c68c53261c86815f5d17e8e",
+      "workflow_sha256": "a4351950c2deaab5a3df06c75e9021376b325790002455d000a7658f3b19cc3e",
       "unimplemented_variants": [
         {
           "runner": "ubuntu-latest",
@@ -32912,9 +33340,9 @@
         "groundhog.mdk011"
       ],
       "coverage_gap": "workflow_profile_union",
-      "source_sha256": "0caa9deb5e88c90839e5fcbcbb8444c9f129cf29f8b3139aed8e847d906969ce",
+      "source_sha256": "5c8c7fa63a05995be94b3b49055c96f61e453addbcd69f396525561571d33fe6",
       "unsupported_reason": "Ordinary and live MDK011 registrations are separate diagnostic profiles. Ordinary selection does not claim live Docker lifecycle coverage; the dedicated live lane preserves docker/display/private_bus and visibly refuses without guarded custody. Full legacy job union, runtime/header audits and original image custody remain unaccepted.",
-      "workflow_sha256": "c55756d26f58782cdd42e3a2f1eaded081f223f4f358c7a409f16ead9b2f1463"
+      "workflow_sha256": "4a6c046eff343a5b9854804a48d37d55d5016ff7212376ccb86f24500bf5e0b5"
     },
     ".github/workflows/groundhog-ci.yml:groundhog-sanitizers": {
       "matrix_source": "",
@@ -32922,9 +33350,9 @@
         "groundhog.linux.sanitizers"
       ],
       "coverage_gap": "groundhog_sanitizer_execution_contract",
-      "source_sha256": "63daaaaae45a9afcb0aea235d80e69360880ba8016a818132a9824395d3a8589",
+      "source_sha256": "b8671a91a5bf084e0933bcd668f2cb712494f27ad58c78bb57b8539efcf7ab07",
       "unsupported_reason": "Ordinary Groundhog suite/MDK011 application configuration is authored but full registration/runtime/header closure and Docker image custody remain unaccepted.",
-      "workflow_sha256": "c55756d26f58782cdd42e3a2f1eaded081f223f4f358c7a409f16ead9b2f1463"
+      "workflow_sha256": "4a6c046eff343a5b9854804a48d37d55d5016ff7212376ccb86f24500bf5e0b5"
     },
     ".github/workflows/groundhog-release.yml:identity": {
       "matrix_source": "",
@@ -33505,8 +33933,8 @@
       "coverage_gap": "workflow_profile_union",
       "unsupported_reason": "The selected sanitizer runner executes affected checks; it is not unrestricted legacy sanitizer union or native attested profile acceptance.",
       "matrix_source": "",
-      "source_sha256": "5510dfb1a67e74540bd094a45022cc4c1b1ef4e836bfcd927953bac01b2998ee",
-      "workflow_sha256": "c55756d26f58782cdd42e3a2f1eaded081f223f4f358c7a409f16ead9b2f1463"
+      "source_sha256": "4eda2165fc5853779bbedeb97a06fd53255cd20ec7f64cf4e408d7b8d8d7ec60",
+      "workflow_sha256": "4a6c046eff343a5b9854804a48d37d55d5016ff7212376ccb86f24500bf5e0b5"
     },
     ".github/workflows/groundhog-release.yml:manual-broad": {
       "profiles": [],

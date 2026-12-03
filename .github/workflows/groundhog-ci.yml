@@ -23,6 +23,10 @@ on:
         default: true
   workflow_dispatch:
 
+# Unlike optional developer hosts, every Linux job promises the call runtime.
+env:
+  GROUNDHOG_CALL_TEST_REQUIRE_RUNTIME: '1'
+
 # This is a focused compile/test gate, not messaging-protocol or GNOME manual
 # accessibility acceptance. Groundhog builds encrypted groups by default.
 jobs:
@@ -87,6 +91,7 @@ jobs:
             gettext desktop-file-utils appstream xvfb xauth xdotool dbus-bin at-spi2-core python3-gi \
             blueprint-compiler gnome-keyring adwaita-icon-theme librsvg2-common \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-bad1.0-dev libnice-dev gstreamer1.0-nice \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-libav gdb
           # Ubuntu 24.04 ships blueprint-compiler 0.12, Groundhog's minimum;
@@ -401,6 +406,8 @@ jobs:
     # library outside Groundhog that Groundhog cannot free is suppressed in
     # gnome/groundhog/tests/lsan.supp, each entry naming its bead; a leak in
     # Groundhog code is fixed instead. Widget tests run here too (nostrc-4bi6r).
+    # So do the call suites, with the required WebRTC/libnice runtime
+    # (nostrc-44vhc); the two-process peer runs test-groundhog-call-media.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     if: ${{ !inputs.affected }}
@@ -436,6 +443,9 @@ jobs:
         groundhog-voice-ui groundhog-attachment-ui groundhog-nip46-pair-dialog
         groundhog-report-ui groundhog-draft-sync-gui groundhog-lists-ui
         groundhog-social-sync-gui groundhog-emoji groundhog-poll-ui groundhog-gtk-lsan
+        groundhog-calls groundhog-call-capabilities groundhog-call-loopback groundhog-call-media
+        groundhog-call-media-two-process groundhog-call-settings groundhog-call-settings-store-failure
+        groundhog-call-ui groundhog-call-preferences
         nostrc-test-bus-selftest test_relay_teardown_leaks test_connection_recv_drain
         libnostr_subscription_enqueue
         nostrdb_supersession_crowded nostrdb_supersession_increasing nostrdb_supersession_missing-d
@@ -468,6 +478,7 @@ jobs:
             libgit2-dev libsqlite3-dev libnsync-dev libsqlcipher-dev libqrencode-dev \
             gettext dbus-bin at-spi2-core blueprint-compiler gnome-keyring xvfb xauth xdotool python3-gi curl \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-bad1.0-dev libnice-dev gstreamer1.0-nice \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-libav
           # libsecret is stripped on Noble; LSan needs the matching build-id
@@ -623,6 +634,7 @@ jobs:
             libgit2-dev libsqlite3-dev libnsync-dev libsqlcipher-dev libqrencode-dev \
             gettext dbus-bin at-spi2-core blueprint-compiler gnome-keyring xvfb xauth xdotool python3-gi curl \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-bad1.0-dev libnice-dev gstreamer1.0-nice \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-libav
           version="$(dpkg-query -W -f='${Version}' libsecret-1-0)"

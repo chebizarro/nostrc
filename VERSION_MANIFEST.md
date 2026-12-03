@@ -280,7 +280,7 @@ other components and all version/release/tag values are unchanged.
 | nip51 | `nips/nip51/` | 0.1.1 | Unreleased | — | `nips/nip51/CMakeLists.txt` (`declare_component_version`; initial installed packaging contract) |
 | nip78 | `nips/nip78/` | 0.1.2 | Unreleased | — | `nips/nip78/CMakeLists.txt` (`project` VERSION mirrored into `declare_component_version`; shared NIP packaging helper) |
 | nip98 | `nips/nip98/` | 0.1.1 | Unreleased | — | `nips/nip98/CMakeLists.txt` (`declare_component_version`; initial installed packaging contract) |
-| nip59 (NIP-59 gift-wrap core) | `nips/nip59/` | 0.2.1 | Unreleased | — | `nips/nip59/CMakeLists.txt` (`project(nip59 VERSION ...)`, mirrored into `declare_component_version`; installed static archive and .pc, existing OBJECT target retained) |
+| nip59 (NIP-59 gift-wrap core) | `nips/nip59/` | 0.3.0 | Unreleased | — | `nips/nip59/CMakeLists.txt` (`project(nip59 VERSION ...)`, mirrored into `declare_component_version`; installed static archive and .pc, existing OBJECT target retained) |
 | bud02 (Blossom authorization codec) | `nips/bud02/` | 0.1.1 | Unreleased | — | `nips/bud02/CMakeLists.txt` (`declare_component_version`) |
 | nip34 (NIP-34 git events) | `nips/nip34/` | 0.2.0 | Unreleased | — | `nips/nip34/CMakeLists.txt` (`declare_component_version`; SONAME `libnip34.so.0`) |
 | nip-communikeys | `nips/nip-communikeys/` | 3.0.0 | Unreleased | — | `nips/nip-communikeys/CMakeLists.txt` (`NIP_COMMUNIKEYS_VERSION`) |
@@ -288,6 +288,21 @@ other components and all version/release/tag values are unchanged.
 | nostr-seal | `gnome/nostr-seal/` | 0.1.3 (format nsealed v1) | Unreleased | — | `gnome/nostr-seal/src/main.c` (`NOSTR_SEAL_VERSION`), `gnome/nostr-seal/include/nostr-seal.h` (`NSEAL_FORMAT_VERSION`) |
 | signet | `signet/` | 0.10.0 | 0.10.0-rc.4 | `signet-v0.10.0-rc.4` | `signet/meson.build`, `signet/src/signetd_main.c` (`SIGNET_VERSION`), `signet/src/signetctl_main.c` (`SIGNETCTL_VERSION`), `signet/CMakeLists.txt` (`project VERSION`); nostrc-xnptz: PATCH-class provisioning identity-preservation fix folded into unreleased 0.9.0, with no additional bump or release/tag change; nostrc-h70zw: PATCH-class legacy-envelope backup restore and Linux Meson security-gate parity (ported from Stew) fold into unreleased 0.9.0; nostrc-wwujv: MINOR-class configurable memory-locking policy (off/best-effort/required, ported from Stew) folds into unreleased 0.9.0 |
 
+
+### NIP-AC protocol primitives (nostrc-mqrgk.2)
+
+- **libnostr stays 2.5.3, Unreleased.** MINOR-class additive public constants
+  for ephemeral gift wrap 21059 and call signalling kinds 25050–25055 fold
+  into the existing unreleased minor (originally 2.4.0 → 2.5.0 on the feature
+  branch, before master's own 2.5.x line); no ABI break.
+- **nip59 0.2.1 → 0.3.0: MINOR.** Add kind-selecting wrap, unwrap and
+  validation APIs, including binary-key variants. Kind 21059 encrypts the
+  signed inner event directly with a current outer timestamp; all existing
+  kind-1059 signatures, timestamp randomization and validation remain unchanged.
+- **Groundhog stays 0.13.1, Unreleased.** NIP-AC voice/video calling
+  (nostrc-mqrgk.3–.8) folds into the existing unreleased version.
+- Other components, including nip17, are unchanged. No release/tag is
+  published; release columns remain unchanged.
 
 ### FIPS component skeletons (nostrc-s50dj.1)
 
@@ -1819,10 +1834,14 @@ Decisions for components affected by another component's change (AGENTS.md,
 | W31 (nostrc-8otj): the signer app gnostr-signer is renamed **Grotto** — application id `org.nostr.Grotto`, binaries `grotto` and `grotto-daemon`, source `apps/grotto`, GSettings schema/path, resource prefix, desktop/metainfo/service/icon ids, packaging, snap and workflow names. Unchanged: the D-Bus protocol `org.nostr.Signer` and the stored-key storage identifiers. Per-user config/data/cache directories move from the old name once at startup | grotto (was gnostr-signer) | unreleased | Rename before first public release: hard cut, no compatibility names |
 | nostrc-2hmd keychain guard: build options `NIP55L_SECRET_BACKEND` (auto/libsecret/keychain) and `GROUNDHOG_STORE_KEY_DEFAULT_BACKEND` (auto/secret-service) for smoke/test builds that must not write to a developer's login Keychain; defaults unchanged; read-only keychain-configuration guard in pre-push and in the Keychain tests | nip55l, groundhog | 0.6.0, 0.12.0 | No bump: build-time options with unchanged defaults, test and tooling only |
 | nostrc-5aaq1: close private signer connections on their owning main context and retain them through close completion and closed delivery; drain GIO listener and test-bus teardown without EBADF suppression | groundhog | 0.13.0 | no bump: lands in unreleased 0.13.0 |
+| nostrc-mazyq: calls keep the explicitly named `openh264dec` H.264 receive decoder (never rank-selected `avdec_h264`); missing OpenH264/H.264 RTP plugins now disable only H.264, so Opus/VP8 calls still work and an H.264-only peer gets `H.264 unavailable`. Tests assert the decoder and decode 300 H.264 frames per peer under LSan. | groundhog | 0.13.0 | No bump: PATCH-class correction folded into unreleased 0.13.0; no public API, storage or wire-format change. The gst-libav investigation is docs-only. |
 | nostrc-csn2w: deinitialize GStreamer after voice suites finish, with a default-pool TLS teardown regression check; preserve AAC decoding through libav and its transitive libsrt dependency | groundhog | 0.13.0 | no bump: test-only lifecycle correction; unreleased 0.13.0 unchanged |
 | nostrc-ia01m: inline audio attachments reuse the in-memory voice player instead of GTK's unsupported GStreamer input-stream path; missing audio support is shown without aborting | groundhog | 0.13.0 | PATCH-class shipped bug fix folded into unreleased 0.13.0; no additional bump, public API, storage or wire-format change. |
 | nostrc-gyf23: downloaded videos report unavailable playback instead of invoking GTK's GStreamer backend with an unsupported memory stream; Save As and other media backends are unchanged | groundhog | 0.13.0 | PATCH-class crash correction folded into unreleased 0.13.0; no additional bump or plaintext-on-disk workaround. |
 | nostrc-8jvnf: remove the unused Groundhog DM publisher and verify publishing through the outbox. | groundhog | 0.13.1 | No bump: non-installed API and test changes; no public behavior, storage, or wire-format change. |
+| nostrc-mqrgk (PR #60 CI): builds without call support show the plain “Not available in this version yet” credential status instead of wrapping it in “Credential storage unavailable”; call sources resolve headers through target include directories (package-boundary guard) | groundhog | 0.13.1 | No bump: PATCH-class wording and build corrections fold into unreleased 0.13.1; no public API, storage or wire-format change. |
+| nostrc-mqrgk (PR #60 CI): regenerated NIP-82 kind display catalogue for the NIP-AC call kinds 25050–25055 | Grotto | 0.1.3 | No bump: generated display data folds into unreleased 0.1.3 (full 0.1.3-alpha1); no release/tag change. |
+| same | grotto-panels | 0.1.2 | No bump: generated display data folds into unreleased 0.1.2; no ABI or release/tag change. |
 | MMP metrics, report codecs, delivery and path MTU (nostrc-f12v2.4) | libfips-core | 0.1.0 | No bump: additive MMP APIs fold into initial **0.1.0 Unreleased**; no published version or release-tag change. |
 | FIPS sanitizer/fuzz CI (nostrc-s50dj.4) | libfips-core | 0.1.0 | No bump: CI/test-only fuzz scaffold and sanitizer coverage; no shipped API, ABI or behavior change. |
 | same | fipsd | 0.1.0 | No bump: CI/test-only sanitizer lanes; no shipped artifact change. |
