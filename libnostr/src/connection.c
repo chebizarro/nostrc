@@ -73,7 +73,8 @@ static void conn_arm_read_check(struct lws *wsi, NostrConnectionPrivate *priv) {
 static void conn_apply_rx_flow_locked(NostrConnection *conn, NostrConnectionPrivate *priv,
                                       struct lws *wsi, bool immediate) {
     bool pause = priv->rx_queue_blocked || priv->rx_delivery_blocked;
-    if (pause == priv->rx_paused || atomic_load(&priv->recv_overflow)) return;
+    if (pause == priv->rx_paused || atomic_load(&priv->recv_overflow) ||
+        !conn->recv_channel || go_channel_is_closed(conn->recv_channel)) return;
     int flags = (pause ? LWS_RXFLOW_REASON_APPLIES_DISABLE : LWS_RXFLOW_REASON_APPLIES_ENABLE) |
                 LWS_RXFLOW_REASON_USER_BOOL;
     if (immediate) flags |= LWS_RXFLOW_REASON_FLAG_PROCESS_NOW;
@@ -599,7 +600,8 @@ queue_message:;
         NostrConnectionPrivate *priv = priv_try_ref(conn->priv);
         if (!priv) break;
         nsync_mu_lock(&priv->mutex);
-        if (priv->wsi != wsi) {
+        if (priv->wsi != wsi || !conn->recv_channel ||
+            go_channel_is_closed(conn->recv_channel)) {
             nsync_mu_unlock(&priv->mutex);
             priv_unref(priv);
             break;
@@ -904,7 +906,8 @@ bool nostr_connection_set_delivery_blocked(NostrConnection *conn, bool blocked) 
     if (!conn) return false;
     NostrConnectionPrivate *priv = conn->priv;
     nsync_mu_lock(&priv->mutex);
-    bool active = priv->established && priv->wsi && !atomic_load(&priv->recv_overflow);
+    bool active = priv->established && priv->wsi && !atomic_load(&priv->recv_overflow) &&
+                  conn->recv_channel && !go_channel_is_closed(conn->recv_channel);
     bool changed = priv->rx_delivery_blocked != blocked;
     if (active) priv->rx_delivery_blocked = blocked;
     nsync_mu_unlock(&priv->mutex);
@@ -1143,6 +1146,7 @@ static void *lws_service_loop(void *arg) {
             NostrConnection *conn = priv->close_conn;
             struct lws *wsi = priv->wsi; /* callbacks run on this same thread */
             if (wsi) {
+                lws_set_timer_usecs(wsi, LWS_SET_TIMER_USEC_CANCEL);
                 lws_set_opaque_user_data(wsi, NULL);
                 priv->wsi = NULL;
                 lws_wsi_close(wsi, LWS_TO_KILL_ASYNC);

@@ -603,7 +603,7 @@ static NostrOrderedKind await_ordered(NostrSubscription *sub, GoChannel *wake,
     return kind;
 }
 
-static void run_backpressure_case(FixtureMode mode) {
+static void run_backpressure_case(FixtureMode mode, bool cancel_while_paused) {
     fx.mode = mode;
     atomic_store(&fx.req_count, 0);
     fx.reader_parked = go_channel_create(1);
@@ -672,6 +672,30 @@ static void run_backpressure_case(FixtureMode mode) {
      * thread still makes round-trip progress. Only then let our reader drain. */
     send_fixture_command(peer, "[\"TEST-PEER\"]");
     (void)receive(fx.peer_progress);
+    if (cancel_while_paused) {
+        int open = nostr_connection_unreleased_count();
+        GoChannel *answers[8];
+        for (size_t i = 0; i < sizeof(answers) / sizeof(*answers); i++) {
+            answers[i] = nostr_relay_write(relay, "[\"CLOSE\",\"unused\"]");
+            CHECK(answers[i]);
+        }
+        /* Do not drain the subscription. Close must cancel the wait and
+         * dispose of the retained EVENT, not wait for another pool turn. */
+        CHECK(nostr_relay_close(relay, &err) && !err);
+        CHECK(nostr_connection_unreleased_count() == open - 1);
+        CHECK(go_channel_get_depth(relay->priv->write_queue) == 0);
+        CHECK(nostr_relay_get_queue_overflows(relay) == 0);
+        CHECK(go_channel_get_depth(sub->events) == 1); /* only the accepted EVENT */
+        for (size_t i = 0; i < sizeof(answers) / sizeof(*answers); i++) {
+            void *answer = NULL;
+            GoSelectCase c = { .op = GO_SELECT_RECEIVE, .chan = answers[i], .recv_buf = &answer };
+            GoSelectResult res = go_select_timeout(&c, 1, 10000);
+            CHECK(res.selected_case == 0 && res.ok);
+            if (answer) free_error(answer);
+            nostr_relay_write_answer_release(answers[i]);
+        }
+        goto cleanup;
+    }
     if (mode == FIXTURE_RECV_BACKPRESSURE)
         CHECK(go_channel_try_send(fx.reader_resume, NULL) == 0);
     for (size_t i = 0; i < fx.stream_count; i++) {
@@ -687,18 +711,20 @@ static void run_backpressure_case(FixtureMode mode) {
     CHECK(nostr_subscription_get_queue_overflows(sub) == 0);
     CHECK(atomic_load(&fx.req_count) == 1);
 
+cleanup:
     nostr_subscription_free(sub);
     go_channel_unref(ordered);
     nostr_filters_free(filters);
     nostr_relay_close(peer, NULL);
     nostr_relay_free(peer);
-    nostr_relay_close(relay, NULL);
+    if (!cancel_while_paused) nostr_relay_close(relay, NULL);
     nostr_relay_free(relay);
     fixture_stop();
     go_channel_free(fx.reader_parked);
     go_channel_free(fx.reader_resume);
     go_channel_free(fx.peer_progress);
-    printf("  [ok] ephemeral backpressure case %d\n", (int)mode);
+    printf("  [ok] ephemeral backpressure case %d%s\n", (int)mode,
+           cancel_while_paused ? " (close while paused)" : "");
 }
 
 int main(int argc, char **argv) {
@@ -716,8 +742,9 @@ int main(int argc, char **argv) {
             snprintf(content, sizeof(content), "ephemeral-%zu", i);
             messages[i] = signed_event_for_kind(sk, time(NULL), content, &ephemeral_ids[i], 24133);
         }
-        run_backpressure_case(FIXTURE_RECV_BACKPRESSURE);
-        run_backpressure_case(FIXTURE_SUB_BACKPRESSURE);
+        run_backpressure_case(FIXTURE_RECV_BACKPRESSURE, false);
+        run_backpressure_case(FIXTURE_SUB_BACKPRESSURE, false);
+        run_backpressure_case(FIXTURE_SUB_BACKPRESSURE, true);
         for (size_t i = 0; i < fx.stream_count; i++) { free(messages[i]); free(ephemeral_ids[i]); }
         free(sk);
         return 0;
