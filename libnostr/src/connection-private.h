@@ -24,6 +24,7 @@ struct _NostrConnectionPrivate {
     int enable_compression;
     struct lws_context *context;
     nsync_mu mutex;
+    atomic_bool recv_overflow; /* latched for this socket's lifetime */
     unsigned relay_leases; /* protected by the owning relay's mutex */
     pthread_t service_thread;
     int running;

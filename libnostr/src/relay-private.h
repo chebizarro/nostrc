@@ -25,6 +25,7 @@ struct _NostrRelayPrivate {
     char *challenge;
     uint64_t auth_generation; /* Changes on reconnect or a different challenge. */
     void (*notice_handler)(const char *);
+    uint64_t queue_overflows; /* protected by mutex */
     bool (*custom_handler)(const char *);
     GoHashMap *ok_callbacks; /* event_id -> NostrRelayOkWaiter* */
     GoChannel *write_queue;

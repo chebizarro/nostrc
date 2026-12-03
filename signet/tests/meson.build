@@ -184,6 +184,16 @@ lease_prune_fixture = executable('lease_prune_fixture', 'lease_prune_fixture.c',
 test('lease_prune_daemon', find_program('python3'),
   args: [files('test_lease_prune_daemon.py'), signetd_exe, lease_prune_fixture], timeout: 45)
 
+# Run the same real WebSocket queue-overflow regression against the libnostr
+# archive consumed by the standalone signer.
+if in_tree_found and ws_dep.found()
+  queue_overflow_test = executable('test_reconnect_same_second',
+    '../../libnostr/tests/test_reconnect_same_second.c',
+    include_directories: signet_includes, dependencies: signet_deps + [in_tree_dep],
+    install: false)
+  test('libnostr_queue_overflow', queue_overflow_test, args: ['overflow'], timeout: 45)
+endif
+
 # Live subscription continuity after EOSE (nostrc-c8rjw).
 live_sub_fixture = executable('live_sub_fixture', 'live_sub_fixture.c',
   link_with: signet_core, include_directories: signet_includes,

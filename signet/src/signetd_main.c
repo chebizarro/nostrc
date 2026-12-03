@@ -451,6 +451,7 @@ static gboolean signetd_health_tick(gpointer data) {
   snap.nip46_reply_ack_reject = reply_acks.rejected;
   snap.nip46_reply_ack_timeout = reply_acks.timed_out;
   snap.nip46_reply_ack_transport_aborted = reply_acks.transport_aborted;
+  snap.relay_queue_overflows = signet_relay_pool_get_queue_overflows(ctx->relays);
 
   snap.sign_total = (uint64_t)g_atomic_int_get(&g_signet_metrics.sign_total);
   snap.auth_total_ok = (uint64_t)g_atomic_int_get(&g_signet_metrics.auth_ok);

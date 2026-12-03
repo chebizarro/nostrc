@@ -25,6 +25,8 @@
 #include "nostr-subscription.h"
 #include "select.h"
 #include "../src/subscription-private.h"
+#include "../src/connection-private.h"
+#include "../src/relay-private.h"
 
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #expr); \
@@ -36,7 +38,9 @@ typedef enum {
     FIXTURE_NEWEST_FIRST,
     FIXTURE_EOSE_PRESSURE,
     FIXTURE_HOSTILE,
-    FIXTURE_AHEAD
+    FIXTURE_AHEAD,
+    FIXTURE_SUB_OVERFLOW,
+    FIXTURE_RECV_OVERFLOW
 } FixtureMode;
 
 typedef struct {
@@ -52,6 +56,12 @@ typedef struct {
     char **stream_events;
     char **stream_ids;
     size_t stream_count;
+    GoChannel *reader_parked;
+    GoChannel *reader_resume;
+    GoChannel *socket_closed;
+    GoChannel *overflow_notice;
+    GoChannel *replay_requested;
+    GoChannel *replay_allowed;
 } Fixture;
 
 typedef struct {
@@ -79,6 +89,26 @@ static void enqueue(FixtureConn *c, const char *type, const char *sid,
     c->queue[c->count++] = msg;
 }
 
+static void *receive(GoChannel *channel);
+
+static bool park_reader(const char *msg) {
+    CHECK(strcmp(msg, "park-reader") == 0);
+    CHECK(go_channel_try_send(fx.reader_parked, NULL) == 0);
+    (void)receive(fx.reader_resume);
+    return true;
+}
+
+static void overflow_state(NostrRelay *relay, NostrRelayConnectionState old_state,
+                           NostrRelayConnectionState state, void *data) {
+    (void)old_state;
+    (void)data;
+    if (state == NOSTR_RELAY_STATE_DISCONNECTED && nostr_relay_get_queue_overflows(relay)) {
+        CHECK(nostr_relay_get_queue_overflows(relay) == 1);
+        CHECK(!nostr_relay_is_connected(relay));
+        CHECK(go_channel_try_send(fx.overflow_notice, NULL) == 0);
+    }
+}
+
 static int callback(struct lws *wsi, enum lws_callback_reasons reason,
                     void *user, void *in, size_t len) {
     FixtureConn *c = user;
@@ -87,6 +117,14 @@ static int callback(struct lws *wsi, enum lws_callback_reasons reason,
         memset(c, 0, sizeof(*c));
         break;
     case LWS_CALLBACK_RECEIVE: {
+        const char fill[] = "[\"TEST-FILL\"]";
+        if (fx.mode == FIXTURE_RECV_OVERFLOW && len == sizeof(fill) - 1 &&
+            memcmp(in, fill, len) == 0) {
+            enqueue(c, "EOSE", c->sid, c->sid_len, NULL); /* fills capacity 1 */
+            enqueue(c, "EVENT", c->sid, c->sid_len, fx.events[1]);
+            lws_callback_on_writable(wsi);
+            break;
+        }
         const char prefix[] = "[\"REQ\",\"";
         if (len <= sizeof(prefix) - 1 ||
             memcmp(in, prefix, sizeof(prefix) - 1) != 0) break;
@@ -101,7 +139,34 @@ static int callback(struct lws *wsi, enum lws_callback_reasons reason,
         c->sid[sid_len] = '\0';
         c->sid_len = sid_len;
         int round = atomic_fetch_add(&fx.req_count, 1);
-        if (fx.mode == FIXTURE_EOSE_PRESSURE) {
+        if (fx.mode == FIXTURE_SUB_OVERFLOW || fx.mode == FIXTURE_RECV_OVERFLOW) {
+            if (round == 0) {
+                if (fx.mode == FIXTURE_SUB_OVERFLOW) {
+                    enqueue(c, "EOSE", sid, sid_len, NULL);
+                    enqueue(c, "EVENT", sid, sid_len, fx.events[0]);
+                    enqueue(c, "EVENT", sid, sid_len, fx.events[1]);
+                } else {
+                    enqueue(c, "EVENT", sid, sid_len, fx.events[0]);
+                    enqueue(c, "EOSE", sid, sid_len, NULL);
+                    c->queue[c->count++] = strdup("park-reader");
+                    CHECK(c->queue[c->count - 1]);
+                }
+            } else {
+                CHECK(round == 1);
+                const char *since = strstr(end, "\"since\":");
+                long long cursor = -1;
+                CHECK(since && sscanf(since, "\"since\":%lld", &cursor) == 1);
+                int64_t expected = fx.created_at - NOSTR_REFIRE_OVERLAP_SECONDS;
+                if (fx.mode == FIXTURE_SUB_OVERFLOW) expected--; /* missed an older EVENT */
+                CHECK(cursor == expected);
+                CHECK(go_channel_try_send(fx.replay_requested, NULL) == 0);
+                (void)receive(fx.replay_allowed);
+                enqueue(c, "EVENT", sid, sid_len, fx.events[0]); /* overlap */
+                enqueue(c, "EVENT", sid, sid_len, fx.events[1]); /* missed */
+                enqueue(c, "EVENT", sid, sid_len, fx.events[1]); /* replay duplicate */
+                enqueue(c, "EOSE", sid, sid_len, NULL);
+            }
+        } else if (fx.mode == FIXTURE_EOSE_PRESSURE) {
             if (round < 9) {
                 enqueue(c, "EOSE", sid, sid_len, NULL);
                 c->close_after_queue = true;
@@ -206,6 +271,8 @@ static int callback(struct lws *wsi, enum lws_callback_reasons reason,
         }
         break;
     case LWS_CALLBACK_CLOSED:
+        if (fx.mode == FIXTURE_RECV_OVERFLOW && atomic_load(&fx.req_count) == 1)
+            CHECK(go_channel_try_send(fx.socket_closed, NULL) == 0);
         for (size_t i = 0; i < c->count; i++) free(c->queue[i]);
         c->count = 0;
         break;
@@ -305,6 +372,15 @@ static void expect_event(GoChannel *channel, const char *id) {
 }
 
 static void run_case(FixtureMode mode, char *ids[4]) {
+    bool overflow_case = mode == FIXTURE_SUB_OVERFLOW || mode == FIXTURE_RECV_OVERFLOW;
+    GoChannel **gates[] = { &fx.reader_parked, &fx.reader_resume, &fx.socket_closed,
+                           &fx.overflow_notice, &fx.replay_requested, &fx.replay_allowed };
+    if (overflow_case) {
+        for (size_t i = 0; i < sizeof(gates) / sizeof(*gates); i++) {
+            *gates[i] = go_channel_create(1);
+            CHECK(*gates[i]);
+        }
+    }
     fx.mode = mode;
     atomic_store(&fx.req_count, 0);
     atomic_store(&fx.bad_cursor, false);
@@ -315,6 +391,9 @@ static void run_case(FixtureMode mode, char *ids[4]) {
     Error *err = NULL;
     NostrRelay *relay = nostr_relay_new(NULL, url, &err);
     CHECK(relay && !err);
+    if (overflow_case)
+        nostr_relay_set_state_callback_full(relay, overflow_state, NULL, NULL);
+    if (mode == FIXTURE_RECV_OVERFLOW) nostr_relay_set_custom_handler(relay, park_reader);
     CHECK(nostr_relay_connect(relay, &err));
     CHECK(nostr_relay_wait_established(relay, 10000, &err));
     CHECK(!err);
@@ -324,12 +403,77 @@ static void run_case(FixtureMode mode, char *ids[4]) {
     nostr_filter_set_kinds(filter, &kind, 1);
     CHECK(nostr_filters_add(filters, filter));
     nostr_filter_free(filter);
+    if (mode == FIXTURE_SUB_OVERFLOW) CHECK(setenv("NOSTR_SUB_EVENTS_CAP", "1", 1) == 0);
     NostrSubscription *sub = nostr_relay_prepare_subscription(relay, NULL, filters);
+    if (mode == FIXTURE_SUB_OVERFLOW) unsetenv("NOSTR_SUB_EVENTS_CAP");
     CHECK(sub);
+    GoChannel *ordered = NULL;
+    if (mode == FIXTURE_SUB_OVERFLOW) {
+        ordered = go_channel_create(1);
+        CHECK(ordered && nostr_subscription_enable_ordered(sub, ordered));
+        CHECK(sub->events->capacity == 1);
+    }
     CHECK(nostr_subscription_fire(sub, &err));
     CHECK(!err);
 
-    if (mode == FIXTURE_EOSE_PRESSURE) {
+    if (overflow_case) {
+        if (mode == FIXTURE_RECV_OVERFLOW) {
+            (void)receive(fx.reader_parked);
+            (void)receive(sub->end_of_stored_events);
+            /* The reader is in the custom callback, not borrowing the queue.
+             * The fixture cannot send more until the explicit fill command. */
+            NostrConnection *conn = relay->connection;
+            nsync_mu_lock(&conn->priv->mutex);
+            GoChannel *old = conn->recv_channel;
+            CHECK(go_channel_get_depth(old) == 0);
+            conn->recv_channel = go_channel_create(1);
+            CHECK(conn->recv_channel);
+            nsync_mu_unlock(&conn->priv->mutex);
+            go_channel_free(old);
+            GoChannel *answer = nostr_relay_write(relay, "[\"TEST-FILL\"]");
+            CHECK(answer);
+            nostr_relay_write_answer_release(answer);
+            (void)receive(fx.socket_closed);
+            CHECK(!nostr_relay_is_connected(relay));
+            CHECK(go_channel_try_send(fx.reader_resume, NULL) == 0);
+        }
+        (void)receive(fx.overflow_notice);
+        CHECK(!nostr_subscription_is_eosed(sub));
+        (void)receive(fx.replay_requested);
+        CHECK(go_channel_try_receive(sub->end_of_stored_events, NULL) != 0);
+        CHECK(nostr_relay_get_queue_overflows(relay) == 1);
+        NostrQueueMetrics metrics;
+        nostr_subscription_get_queue_metrics(sub, &metrics);
+        uint64_t sub_overflows = mode == FIXTURE_SUB_OVERFLOW ? 1 : 0;
+        CHECK(metrics.events_dropped == sub_overflows);
+        CHECK(nostr_subscription_get_queue_overflows(sub) == sub_overflows);
+        if (ordered) {
+            NostrOrderedDelivery out;
+            CHECK(nostr_subscription_next_ordered(sub, &out) == NOSTR_ORDERED_EVENT);
+            CHECK(out.generation == 0 && !strcmp(out.event->id, ids[0]));
+            nostr_event_free(out.event);
+            CHECK(nostr_subscription_next_ordered(sub, &out) == NOSTR_ORDERED_NONE);
+            CHECK(go_channel_try_send(fx.replay_allowed, NULL) == 0);
+            NostrOrderedKind kind;
+            while ((kind = nostr_subscription_next_ordered(sub, &out)) == NOSTR_ORDERED_NONE)
+                (void)receive(ordered);
+            CHECK(kind == NOSTR_ORDERED_EVENT && !strcmp(out.event->id, ids[1]));
+            CHECK(out.generation > 1 && out.live_since == 0);
+            nostr_event_free(out.event);
+            while ((kind = nostr_subscription_next_ordered(sub, &out)) == NOSTR_ORDERED_NONE)
+                (void)receive(ordered);
+            CHECK(kind == NOSTR_ORDERED_EOSE);
+        } else {
+            expect_event(sub->events, ids[0]);
+            CHECK(go_channel_try_send(fx.replay_allowed, NULL) == 0);
+            (void)receive(sub->end_of_stored_events);
+            expect_event(sub->events, ids[1]);
+        }
+        CHECK(go_channel_get_depth(sub->events) == 0);
+        CHECK(nostr_subscription_is_eosed(sub));
+        CHECK(atomic_load(&fx.req_count) == 2);
+        CHECK(nostr_relay_get_queue_overflows(relay) == 1);
+    } else if (mode == FIXTURE_EOSE_PRESSURE) {
         /* Nine disconnects with no EOSE consumer must not strand the reader
          * at the ninth signal. The tenth REQ supplies this event barrier. */
         expect_event_for(sub->events, ids[2], 30000);
@@ -385,14 +529,21 @@ static void run_case(FixtureMode mode, char *ids[4]) {
 
     nostr_subscription_unsubscribe(sub);
     nostr_subscription_free(sub);
+    if (ordered) go_channel_unref(ordered);
     nostr_filters_free(filters);
     nostr_relay_close(relay, NULL);
     nostr_relay_free(relay);
     fixture_stop();
+    if (overflow_case) {
+        for (size_t i = 0; i < sizeof(gates) / sizeof(*gates); i++) {
+            go_channel_free(*gates[i]);
+            *gates[i] = NULL;
+        }
+    }
     printf("  [ok] reconnect case %d\n", (int)mode);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     unsetenv("NOSTR_TEST_MODE");
     fx.created_at = 1700000000;
     char *sk = nostr_key_generate_private();
@@ -403,6 +554,18 @@ int main(void) {
     fx.events[2] = signed_event(sk, fx.created_at + 1, "next second", &ids[2]);
     fx.events[3] = signed_event(sk, fx.created_at + 2, "live barrier", &ids[3]);
     CHECK(strcmp(ids[0], ids[1]) != 0);
+
+    if (argc == 2 && strcmp(argv[1], "overflow") == 0) {
+        run_case(FIXTURE_RECV_OVERFLOW, ids);
+        free(ids[1]);
+        free(fx.events[1]);
+        fx.events[1] = signed_event(sk, fx.created_at - NOSTR_REFIRE_OVERLAP_SECONDS - 1,
+                                    "older live event", &ids[1]);
+        run_case(FIXTURE_SUB_OVERFLOW, ids);
+        for (int i = 0; i < 4; i++) { free(ids[i]); free(fx.events[i]); }
+        free(sk);
+        return 0;
+    }
 
     run_case(FIXTURE_ORDERED, ids);
     run_case(FIXTURE_NEWEST_FIRST, ids);

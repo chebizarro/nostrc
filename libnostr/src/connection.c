@@ -8,7 +8,6 @@
 #include "../include/nostr_log.h"
 #include <libwebsockets.h>
 #include <pthread.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,27 +63,25 @@ static void conn_set_writable_pending_locked(NostrConnectionPrivate *priv, int p
  *
  * Lock order: priv->mutex, then the channel's own.  try_send never blocks,
  * and nothing takes priv->mutex while holding a channel lock.  Non-blocking:
- * the lws service thread serves every connection, so a full channel is
- * retried a few times with brief yields (outside the mutex) and the frame is
- * then dropped (nostrc-j6h1, nostrc-8zpc).
+ * the lws service thread serves every connection. A full channel tears down
+ * this stream: later EOSE/OK frames cannot certify a stream with a hole.
  *
  * Returns 0 when queued, 1 when the channel stayed full, -1 when it is
  * detached or closed.  The caller frees msg unless it was queued. */
 static int recv_channel_enqueue(NostrConnection *conn, NostrConnectionPrivate *priv,
                                 WebSocketMessage *msg) {
-    for (int attempt = 0; attempt <= 10; attempt++) {
-        if (attempt > 0) sched_yield();
-        int rc;
-        nsync_mu_lock(&priv->mutex);
-        GoChannel *chan = conn->recv_channel;
-        if (!chan || chan->magic != GO_CHANNEL_MAGIC || go_channel_is_closed(chan))
-            rc = -1;
-        else
-            rc = go_channel_try_send(chan, msg) == 0 ? 0 : 1;
-        nsync_mu_unlock(&priv->mutex);
-        if (rc <= 0) return rc;
+    int rc = -1;
+    nsync_mu_lock(&priv->mutex);
+    GoChannel *chan = conn->recv_channel;
+    if (chan && chan->magic == GO_CHANNEL_MAGIC && !go_channel_is_closed(chan)) {
+        rc = go_channel_try_send(chan, msg) == 0 ? 0 : 1;
+        if (rc == 1) {
+            atomic_store(&priv->recv_overflow, true);
+            go_channel_close(chan); /* wake the relay reader even on transport teardown */
+        }
     }
-    return 1;
+    nsync_mu_unlock(&priv->mutex);
+    return rc;
 }
 
 void nostr_connection_recv_channel_free(GoChannel *chan) {
@@ -336,12 +333,13 @@ queue_message:;
         } else {
             if (queued > 0) {
                 nostr_metric_counter_add("ws_rx_drop_full", 1);
-                nostr_rl_log(NLOG_WARN, "ws", "drop: recv_channel full after retries (len=%zu)", len);
+                nostr_rl_log(NLOG_WARN, "ws", "receive queue overflow; closing stream");
             }
             free(msg->data);
             free(msg);
         }
         priv_unref(priv);
+        if (queued > 0) return -1;
         break;
     }
     case LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER: {
@@ -1189,6 +1187,7 @@ NostrConnection *nostr_connection_new_with_context(const char *url, GoContext *c
         return NULL;
     }
     conn->priv = priv;
+    atomic_init(&priv->recv_overflow, false);
     conn->priv->enable_compression = 0;
     /* nostrc-priv-refcount: Initialize refcount to 1 (owner's ref).
      * Callbacks will acquire additional refs via priv_try_ref().
@@ -1759,6 +1758,16 @@ void nostr_connection_read_message(NostrConnection *conn, GoContext *ctx, char *
             go_channel_unref(recv_chan);
             return;
         }
+    }
+
+    if (atomic_load(&conn->priv->recv_overflow)) {
+        if (err) *err = new_error(1, "receive queue overflow");
+        if (msg) {
+            free(msg->data);
+            free(msg);
+        }
+        go_channel_unref(recv_chan);
+        return;
     }
 
     if (msg) {

@@ -86,6 +86,9 @@ void signet_relay_pool_set_subscription_callback(SignetRelayPool *rp,
                                                  SignetSubscriptionCallback cb,
                                                  void *user_data);
 
+/* Local receive/delivery queue overflow incidents, including retired relays. */
+uint64_t signet_relay_pool_get_queue_overflows(SignetRelayPool *rp);
+
 /* Snapshot counters; independent of subscription readiness. */
 typedef struct {
   uint64_t accepted, rejected, timed_out, transport_aborted;
@@ -350,14 +353,14 @@ unsigned signet_relay_pool_dial_attempts(SignetRelayPool *rp);
  */
 bool signet_relay_pool_dial_in_flight(SignetRelayPool *rp);
 
-/* True only while a connected relay's current required subscription has
- * crossed EOSE. Replacement, reconnect, AUTH and CLOSED invalidate readiness. */
 /**
  * signet_relay_pool_is_subscribed:
  * @rp: (not nullable): a #SignetRelayPool
  *
  * Check the current required subscription's EOSE, never an older subscription.
- * Reconnect, AUTH, replacement and CLOSED invalidate readiness.
+ * Reconnect, AUTH, replacement and CLOSED invalidate that relay's readiness.
+ * At least one relay must be ready, and no configured relay may be waiting
+ * for its required subscription's EOSE after local queue overflow.
  *
  * Returns: %true if the condition is met, otherwise %false
  *

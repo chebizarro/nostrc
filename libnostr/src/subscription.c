@@ -194,6 +194,7 @@ NostrSubscription *nostr_subscription_new(NostrRelay *relay, NostrFilters *filte
     sub->priv->deliver_duplicates = false;
     sub->priv->recovery_window = 0;
     sub->priv->refired = false;
+    sub->priv->overflow_since = INT64_MAX;
     sub->priv->owns_filters = false;
 
     /* Ordered delivery is opt-in, but ordinary shutdown also reads the wake
@@ -467,14 +468,32 @@ void nostr_subscription_set_duplicate_delivery(NostrSubscription *sub, bool enab
     nsync_mu_unlock(&sub->priv->sub_mutex);
 }
 
-void nostr_subscription_dispatch_event(NostrSubscription *sub, NostrEvent *event) {
-    if (!sub || !event)
-        return;
+static void subscription_invalidate_eose_locked(NostrSubscription *sub) {
+    atomic_store(&sub->priv->eosed, false);
+    sub->priv->ordered_eose_pending = false;
+    sub->priv->ordered_eose_time = 0;
+    while (go_channel_try_receive(sub->end_of_stored_events, NULL) == 0) {}
+}
 
-    bool added = false;
-    if (!atomic_load(&sub->priv->eosed)) {
-        added = true;
-    }
+void nostr_subscription_invalidate_eose(NostrSubscription *sub) {
+    nsync_mu_lock(&sub->priv->sub_mutex);
+    subscription_invalidate_eose_locked(sub);
+    nsync_mu_unlock(&sub->priv->sub_mutex);
+}
+
+uint64_t nostr_subscription_get_queue_overflows(const NostrSubscription *sub) {
+    if (!sub || !sub->priv) return 0;
+    nsync_mu_lock(&sub->priv->sub_mutex);
+    uint64_t count = sub->priv->queue_overflows;
+    nsync_mu_unlock(&sub->priv->sub_mutex);
+    return count;
+}
+
+bool nostr_subscription_dispatch_event(NostrSubscription *sub, NostrEvent *event) {
+    if (!sub || !event)
+        return false;
+
+    bool overflow = false;
 
     QueueMetrics *m = &sub->priv->metrics;
 
@@ -503,7 +522,7 @@ void nostr_subscription_dispatch_event(NostrSubscription *sub, NostrEvent *event
                 nostr_event_free(event);
                 atomic_fetch_add(&m->events_dropped, 1);
                 nostr_metric_counter_add("sub_event_invalid_id_drop", 1);
-                return;
+                return false;
             }
             if (has_id && !sub->priv->deliver_duplicates &&
                 (sub->priv->refired || ev_created_at == cursor) &&
@@ -511,14 +530,21 @@ void nostr_subscription_dispatch_event(NostrSubscription *sub, NostrEvent *event
                 nsync_mu_unlock(&sub->priv->sub_mutex);
                 nostr_event_free(event);
                 nostr_metric_counter_add("sub_event_duplicate", 1);
-                return;
+                return false;
             }
-            /* Older than any REQ we could reissue would ask for: not a replay. */
-            track = has_id && ev_created_at >= cursor - NOSTR_REFIRE_OVERLAP_SECONDS;
+            /* An overflow can pin recovery before the normal cursor overlap. */
+            track = has_id;
             if (track) memcpy(event_id, event->id, sizeof(event_id));
         }
-        // Non-blocking send; if full or closed or canceled, drop to avoid hang
         if (go_channel_try_send(sub->events, event) != 0) {
+            overflow = !go_channel_is_closed(sub->events);
+            if (overflow) {
+                sub->priv->queue_overflows++;
+                int64_t since = ev_created_at > 0 ? ev_created_at : 0;
+                if (since < sub->priv->overflow_since)
+                    sub->priv->overflow_since = since;
+                subscription_invalidate_eose_locked(sub);
+            }
             if (getenv("NOSTR_DEBUG_SHUTDOWN")) {
                 fprintf(stderr, "[sub %s] dispatch_event: dropped (queue full/closed)\n", sub->priv->id);
             }
@@ -591,9 +617,7 @@ void nostr_subscription_dispatch_event(NostrSubscription *sub, NostrEvent *event
     }
     nsync_mu_unlock(&sub->priv->sub_mutex);
 
-    if (added) {
-        // Decrement stored event counter if needed
-    }
+    return overflow;
 }
 
 
@@ -605,6 +629,8 @@ int64_t nostr_subscription_prepare_refire(NostrSubscription *sub) {
         : atomic_load(&sub->priv->last_seen_created_at);
     if (!sub->priv->recovery_window && cursor > NOSTR_REFIRE_OVERLAP_SECONDS)
         cursor -= NOSTR_REFIRE_OVERLAP_SECONDS;
+    if (sub->priv->overflow_since < cursor)
+        cursor = sub->priv->overflow_since;
     sub->priv->refired = true;
     atomic_store(&sub->priv->eosed, false);
     if (sub->priv->ordered_notify) {
@@ -714,6 +740,7 @@ void nostr_subscription_dispatch_eose_info(NostrSubscription *sub, const NostrRe
     // Change the match behavior and signal the end of stored events.
     nsync_mu_lock(&sub->priv->sub_mutex);
     if (!atomic_load(&sub->priv->closed) && atomic_exchange(&sub->priv->eosed, true) == false) {
+        sub->priv->overflow_since = INT64_MAX;
         if (sub->priv->ordered_notify) {
             sub->priv->ordered_eose_position = sub->priv->ordered_enqueued;
             sub->priv->ordered_eose_time = (int64_t)time(NULL);

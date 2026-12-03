@@ -301,6 +301,10 @@ NOSTR_API void nostr_subscription_mark_event_consumed(NostrSubscription *sub, in
  */
 NOSTR_API void nostr_subscription_get_queue_metrics(const NostrSubscription *sub, NostrQueueMetrics *out);
 
+/* Delivery queue saturation only (unlike events_dropped). A receive-queue
+ * overflow has unknown subscription scope; see nostr_relay_get_queue_overflows. */
+NOSTR_API uint64_t nostr_subscription_get_queue_overflows(const NostrSubscription *sub);
+
 /* ========================================================================
  * Producer-side Rate Limiting (nostrc-7u2)
  * ======================================================================== */

@@ -152,6 +152,8 @@ int main(void) {
   CHECK(strstr(response, "\"provisioner_writeback_failed\":true"));
   CHECK(http_get(port, "/metrics", NULL, response, sizeof(response)) == 200);
   CHECK(strstr(response, "signet_provisioner_writeback_failures_total 3\n"));
+  CHECK(strstr(response, "# TYPE signet_relay_queue_overflows_total counter\n"));
+  CHECK(strstr(response, "signet_relay_queue_overflows_total 0\n"));
   CHECK(strstr(response, "# TYPE signet_nip46_reply_ack_total counter\n"));
   CHECK(strstr(response, "signet_nip46_reply_ack_total{result=\"accept\"} 0\n"));
   CHECK(strstr(response, "signet_nip46_reply_undelivered_total 0\n"));
@@ -172,9 +174,15 @@ int main(void) {
   CHECK(http_get(port, "/ready", NULL, response, sizeof(response)) == 200);
   CHECK(strstr(response, "\"ready\":true"));
   snap.fleet_synced = false;
+  snap.relay_queue_overflows = UINT64_C(4294967297);
   signet_health_server_set_snapshot(hs, &snap);
   CHECK(http_get(port, "/ready", NULL, response, sizeof(response)) == 503);
   CHECK(strstr(response, "\"ready\":false"));
+  CHECK(http_get(port, "/metrics", NULL, response, sizeof(response)) == 200);
+  CHECK(strstr(response, "signet_relay_queue_overflows_total 4294967297\n"));
+  snap.fleet_synced = true;
+  signet_health_server_set_snapshot(hs, &snap);
+  CHECK(http_get(port, "/ready", NULL, response, sizeof(response)) == 200);
   signet_health_server_free(hs);
   /* Listener free precedes every borrowed dependency. */
   signet_challenge_store_free(challenges);
