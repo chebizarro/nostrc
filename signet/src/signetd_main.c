@@ -656,6 +656,16 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  /* A finite durable TTL requires a timestamp window. Detect the same
+   * persistent-store selection as signet_key_store_new, before any writes. */
+  if (db_key && db_key[0] && cfg.db_path[0] && !cfg.replay_skew_seconds) {
+    fprintf(stderr, "signetd: configuration error: [replay] skew_seconds must be "
+                    "in 1..%d with a persistent store\n", SIGNET_REPLAY_MAX_SKEW_SECONDS);
+    sodium_free(db_key);
+    signet_config_clear(&cfg);
+    return 1;
+  }
+
   /* 1) Audit logger */
   SignetAuditLoggerConfig audit_cfg = {
     .path = cfg.audit_path,
@@ -672,18 +682,11 @@ int main(int argc, char **argv) {
   signet_audit_daemon_event(audit, SIGNET_AUDIT_EVENT_STARTUP, signet_now_unix(),
                             "startup", SIGNET_VERSION, config_path);
 
-  /* 2) Replay cache. A finite durable TTL requires a timestamp window.
-   * Interpret zero in persistent mode the same way management does: use
-   * the default window. Leave explicit cache-only behavior unchanged. */
-  uint32_t replay_skew = cfg.replay_skew_seconds;
-  if (!replay_skew && db_key && db_key[0] && cfg.db_path[0]) {
-    replay_skew = 120;
-    g_warning("[signetd] persistent replay protection uses 120 s skew instead of zero");
-  }
+  /* 2) Replay cache */
   SignetReplayCacheConfig replay_cfg = {
     .max_entries = cfg.replay_max_entries,
     .ttl_seconds = cfg.replay_ttl_seconds,
-    .skew_seconds = replay_skew,
+    .skew_seconds = cfg.replay_skew_seconds,
     .max_entries_per_scope = 512,
     .refuse_when_full = true,
   };
@@ -703,7 +706,7 @@ int main(int argc, char **argv) {
   SignetReplayCacheConfig replay_unpaired_cfg = {
     .max_entries = unpaired_max,
     .ttl_seconds = cfg.replay_ttl_seconds,
-    .skew_seconds = replay_skew,
+    .skew_seconds = cfg.replay_skew_seconds,
     .max_entries_per_scope = 64,
     .refuse_when_full = true,
   };

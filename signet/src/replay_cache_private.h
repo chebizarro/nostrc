@@ -5,6 +5,8 @@
 #include "signet/replay_cache.h"
 #include "signet/store.h"
 
+#define SIGNET_REPLAY_MAX_SKEW_SECONDS (24 * 60 * 60)
+
 /* Stable persisted lane IDs. Lanes isolate capacity, not identity: changing
  * sender class cannot make an already-executed event fresh again. */
 typedef enum {

@@ -50,6 +50,12 @@ with tempfile.TemporaryDirectory(prefix='signet-startup-') as tmp:
     assert b'requires wss://' in output, output
     assert not db.exists(), 'plaintext relay refusal happened after store creation'
     config()
+    cfg.write_text(cfg.read_text()+'\n[replay]\nskew_seconds=0\n')
+    output = refused('zero replay skew with persistent store',
+                     overrides={'SIGNET_REQUIRE_ENCRYPTED_DB':'false'})
+    assert b'configuration error: [replay] skew_seconds must be in 1..86400 with a persistent store' in output, output
+    assert not db.exists(), 'zero-skew refusal happened after store creation'
+    config()
     refused('empty master key', overrides={'SIGNET_DB_KEY_FILE':'', 'SIGNET_DB_KEY':''})
     refused('unavailable master key file', overrides={'SIGNET_DB_KEY_FILE':str(root/'absent')})
     refused('ambiguous master key', overrides={'SIGNET_DB_KEY':'value-must-not-be-logged'})

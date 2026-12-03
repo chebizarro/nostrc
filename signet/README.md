@@ -277,6 +277,8 @@ policy_file = /data/policies.conf
 allowed_kinds =
 rate_limit_rpm = 0
 
+# Persistent store: skew_seconds must be 1..86400 (default 120).
+# Supported deployment: preflight narrows this to 1..120.
 [replay]
 max_entries = 50000
 ttl_seconds = 600

@@ -240,14 +240,15 @@ Mutations reach the store only through the ContextVM management handler:
   operation; JSON-RPC ids only correlate replies. Backend admission has its own
   durable semantic command/op IDs. Markers expire only after their TTL and when
   outside the skew window; a persisted retirement cutoff prevents expiry from
-  reviving events after clock rollback or widened skew. With a persistent
-  store, setting `[replay] skew_seconds=0` uses the default 120-second window
-  instead of disabling time checks; finite markers alone cannot protect an
-  unbounded timestamp window.
+  reviving events after clock rollback or widened skew. Standalone persistent
+  stores require `[replay] skew_seconds` in 1..86400 (default 120); zero is a
+  startup error because a finite marker TTL needs a bounded timestamp window.
 - **Stop rule**: Same-store restarts reject previously admitted events without
   waiting out the skew window. Cache-only key stores have no durable markers;
   they still require **at least 270 seconds of downtime** with a 120-second
-  maximum skew (2 × 120 s plus margin). Keep the same stop rule for the first
+  maximum skew (2 × 120 s plus margin). Cache-only NIP-46 still accepts zero
+  skew as a way to disable timestamp checks; in that mode the stop rule cannot
+  protect NIP-46. Keep the same stop rule for the first
   upgrade from code without durable markers, restores/replaced stores, and
   rollbacks. The deployment still enforces it on supported starts — systemd
   (`RestartSec=275s`), `release.sh`/restore, and unclean reboot (uptime ≥ 270 s).

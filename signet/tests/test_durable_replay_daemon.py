@@ -37,7 +37,7 @@ def running(daemon, root, peer, env, generation):
         f'[server]\nhealth_port=0\n[store]\ndb_path={root}/signet.db\n'
         f'[nostr]\nrelays={relay.url}\nprovisioner_pubkeys={peer.ready["operator_pubkey"]}\n'
         f'[policy_defaults]\npolicy_file={root}/policies.conf\n'
-        '[replay]\nmax_entries=3\nskew_seconds=0\n[bootstrap]\nport=0\n'
+        '[replay]\nmax_entries=3\n[bootstrap]\nport=0\n'
         '[dbus]\nunix_enabled=false\ntcp_enabled=false\n[nip5l]\nenabled=false\n'
         '[ssh_agent]\nenabled=false\n[passkeys]\nenabled=false\nvirtual_ctap=false\n'
         '[audit]\nstdout=true\n')
@@ -169,7 +169,7 @@ def exercise(daemon, root, peer, env):
         assert answer.get('id') == 'barrier' and 'result' in answer, (
             'management replay replied after restart', answer.get('id'))
 
-        # Zero skew must not disable the persistent cache's time check.
+        # The default 120-second window still rejects stale requests.
         stale = nip46('stale', 'ping', offset=-121)
         send(stale)
         # Only one bound slot remains. An unparseable signed envelope must
