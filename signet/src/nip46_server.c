@@ -24,7 +24,7 @@
 #include "key_store_private.h" /* cache-only NIP-46 client bindings */
 #include "signet/store.h"      /* persistent NIP-46 client bindings */
 #include "signet/revocation.h" /* live deny list (suspension precedence) */
-#include "signet/replay_cache.h"
+#include "replay_cache_private.h"
 #include "signet/audit_logger.h"
 #include "signet/util.h"
 #ifdef SIGNET_ENABLE_PASSKEYS
@@ -550,6 +550,10 @@ typedef struct {
   bool *policy_ok;
   const char **code;
   char **error;
+  SignetReplayCache *durable_budget;
+  const char *event_id;
+  int64_t created_at;
+  SignetReplayResult *replay_result;
 } SignetConnectAdmission;
 
 /* The backend supplies the resolved identity, without spending its secret.
@@ -574,7 +578,34 @@ static bool signet_nip46_admit_connect(const char *agent_id,
     *w->error = g_strdup(w->policy->reason_code ? w->policy->reason_code : "denied");
     return false;
   }
+  if (w->durable_budget) {
+    *w->replay_result = signet_replay_mark_in_connect_tx(w->durable_budget,
+        w->client, w->event_id, w->created_at, w->now);
+    if (*w->replay_result != SIGNET_REPLAY_OK) return false;
+  }
   return true;
+}
+
+/* Minimum shape for the execution paths below. Rejected methods and missing
+ * parameters must not spend persistent replay quota. Backend-dependent
+ * validation still belongs to the operation, after the durable commit. */
+static const char *nip46_admission_error(const char *method, size_t n_params) {
+  static const struct { const char *method; size_t min_params; } methods[] = {
+    {"connect", 1}, {"ping", 0}, {"get_public_key", 0}, {"sign_event", 1},
+    {"nip04_encrypt", 2}, {"nip04_decrypt", 2}, {"nip44_encrypt", 2},
+    {"nip44_decrypt", 2}, {"nip44_encrypt_b64", 2}, {"nip44_decrypt_b64", 2},
+    {"switch_relays", 0}, {"logout", 0}, {"get_relays", 0},
+    {"webauthn_get_info", 0}, {"webauthn_make_credential", 1},
+    {"webauthn_get_assertion", 1}, {"webauthn_export", 1}, {"webauthn_import", 1},
+  };
+  for (size_t i = 0; i < G_N_ELEMENTS(methods); ++i) {
+    if (strcmp(method, methods[i].method) != 0) continue;
+#ifndef SIGNET_ENABLE_PASSKEYS
+    if (g_str_has_prefix(method, "webauthn_")) return "not_configured";
+#endif
+    return n_params < methods[i].min_params ? "invalid_params" : NULL;
+  }
+  return "unsupported_method";
 }
 
 /* ----------------------------- handle_event ------------------------------- */
@@ -591,9 +622,7 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
   if (!remote_signer_pubkey_hex || !remote_signer_secret_key_hex ||
       !client_pubkey_hex || !ciphertext) return false;
 
-  /* The signed outer author owns the quota even for junk ciphertext. Check
-   * before crypto so a repeated bad envelope cannot amplify work or replies.
-   * SG-02: classify by active binding (a cheap store/cache read, no crypto);
+  /* Classify by active binding (a cheap store/cache read, no crypto);
    * senders without one charge the separate unpaired budget, never the
    * bound-client cache. Lookup errors charge the smaller unpaired budget. */
   int bound = s->keys
@@ -602,10 +631,13 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
   SignetReplayCache *budget = (bound == 0)
     ? s->replay
     : (s->replay_unpaired ? s->replay_unpaired : s->replay);
-  SignetReplayResult rr = budget
-    ? signet_replay_check_and_mark_scoped(budget, client_pubkey_hex,
-                                          event_id_hex, created_at, now)
-    : SIGNET_REPLAY_OK;
+  /* Preserve the RAM-only early anti-amplification guard. The durable check
+   * here is read-only: junk must not consume persistent capacity. */
+  bool durable = signet_replay_is_durable(budget);
+  SignetReplayResult rr = durable
+    ? signet_replay_check(budget, event_id_hex, created_at, now)
+    : signet_replay_check_and_mark_scoped(budget, client_pubkey_hex,
+                                          event_id_hex, created_at, now);
 
   /* 2) Decrypt request content (NIP-44 v2) */
   char *plain = NULL;
@@ -685,8 +717,12 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
         bool secret_provided = (provided_secret && provided_secret[0]);
         SignetStore *st = signet_key_store_get_store(s->keys);
         if (secret_provided) {
-          SignetConnectAdmission admission = {s, client_pubkey_hex, now,
-                                               &pres, &policy_ok, &pre_code, &pre_err};
+          SignetConnectAdmission admission = {
+            .server = s, .client = client_pubkey_hex, .now = now,
+            .policy = &pres, .policy_ok = &policy_ok, .code = &pre_code, .error = &pre_err,
+            .durable_budget = durable ? budget : NULL, .event_id = event_id_hex,
+            .created_at = created_at, .replay_result = &rr,
+          };
           int rc = signet_key_store_admit_connect_client(s->keys, provided_secret,
               client_pubkey_hex, now, signet_nip46_admit_connect, &admission,
               &session_agent_id);
@@ -706,7 +742,7 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
          * the stale value a restarted client re-sends. An arbitrary wrong
          * secret stays auth_failed so misconfiguration/probing is surfaced
          * rather than silently ignored. */
-        if (!session_agent_id && !pre_err) {
+        if (!session_agent_id && !pre_err && rr == SIGNET_REPLAY_OK) {
           char *bound = NULL;
           char *bound_hash = NULL;
           if (signet_nip46_lookup_binding(s->keys, client_pubkey_hex, now,
@@ -819,6 +855,26 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
     pres.reason_code = "policy_engine_missing";
   }
 
+  /* Pairing committed its marker atomically with consumption/binding. For
+   * other operations, commit before dispatch (including logout). */
+  if (durable && rr == SIGNET_REPLAY_OK && !pairing_admitted && !pre_err &&
+      parse_ok && method && policy_ok && pres.decision == SIGNET_POLICY_DECISION_ALLOW) {
+    pre_code = nip46_admission_error(method, req.n_params);
+    if (pre_code) {
+      const char *message = "unsupported method";
+      if (strcmp(pre_code, "not_configured") == 0) message = "passkeys support not built";
+      else if (strcmp(pre_code, "invalid_params") == 0) {
+        if (strcmp(method, "sign_event") == 0) message = "sign_event requires event JSON param";
+        else if (g_str_has_prefix(method, "webauthn_")) message = "webauthn method requires JSON payload param";
+        else message = "crypto method requires [pubkey, input]";
+      }
+      pre_err = g_strdup(message);
+    } else {
+      rr = signet_replay_check_and_mark_scoped(budget, client_pubkey_hex,
+                                               event_id_hex, created_at, now);
+    }
+  }
+
   /* 5) Decide early errors (replay, decrypt, parse, session, deny) */
   const char *decision = "deny";
   const char *status = "error";
@@ -844,7 +900,7 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
     err_str = g_strdup("replay protection capacity exhausted");
   } else if (rr == SIGNET_REPLAY_INVALID) {
     code = "replay_invalid";
-    err_str = g_strdup("replay rejected (malformed event id/timestamp)");
+    err_str = g_strdup("replay protection could not validate the event");
   } else if (!dec_ok) {
     code = "decrypt_failed";
     err_str = g_strdup("decrypt failed");

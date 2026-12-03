@@ -817,6 +817,21 @@ SignetStore *signet_store_open(const SignetStoreConfig *cfg) {
     if (errmsg) sqlite3_free(errmsg);
     goto writer_schema_fail;
   }
+  /* Additive replay schema for both new and existing writable stores. A
+   * failure is fatal: never open a persistent store without replay state. */
+  if (sqlite3_exec(store->db,
+      "CREATE TABLE IF NOT EXISTS replay_markers ("
+      " family INTEGER NOT NULL, event_id TEXT NOT NULL, lane INTEGER NOT NULL,"
+      " sender TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,"
+      " PRIMARY KEY(family,event_id)) WITHOUT ROWID;"
+      "CREATE INDEX IF NOT EXISTS replay_expiry ON replay_markers(family,expires_at,created_at);"
+      "CREATE INDEX IF NOT EXISTS replay_quota ON replay_markers(lane,sender);"
+      "CREATE TABLE IF NOT EXISTS replay_retirement ("
+      " family INTEGER PRIMARY KEY, retired_through INTEGER NOT NULL);",
+      NULL, NULL, NULL) != SQLITE_OK) {
+    g_critical("[signet] failed to apply replay marker schema: %s", sqlite3_errmsg(store->db));
+    goto writer_schema_fail;
+  }
   if (sqlite3_exec(store->db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK)
     goto writer_schema_fail;
   goto writer_schema_done;
@@ -947,9 +962,9 @@ writer_schema_done:
     return NULL;
   }
 
-  /* Writer assignments must survive a crash before acquire returns. */
+  /* Writer assignments and replay markers must survive a crash after commit. */
   if (sqlite3_exec(store->db, "PRAGMA synchronous=FULL;", NULL, NULL, NULL) != SQLITE_OK) {
-    g_critical("[signet] failed to require durable lease commits");
+    g_critical("[signet] failed to require durable store commits");
     signet_store_close(store);
     return NULL;
   }

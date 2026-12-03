@@ -17,7 +17,7 @@
 #include "signet/relay_pool.h"
 #include "signet/audit_logger.h"
 #include "signet/revocation.h"
-#include "signet/replay_cache.h"
+#include "replay_cache_private.h"
 #include "signet/signet_config.h"
 #include "signet/store.h"
 #include "signet/store_audit.h"
@@ -724,6 +724,9 @@ int signet_mgmt_handler_enable_replay(SignetMgmtHandler *h,
     for (size_t i = 0; i < 3; i++) signet_replay_cache_free(c[i]);
     return -1;
   }
+  signet_replay_cache_attach(c[0], h->provisioner_store, SIGNET_REPLAY_MGMT_PROVISIONER);
+  signet_replay_cache_attach(c[1], h->provisioner_store, SIGNET_REPLAY_MGMT_SELF);
+  signet_replay_cache_attach(c[2], h->provisioner_store, SIGNET_REPLAY_MGMT_GRANT);
   for (size_t i = 0; i < 3; i++) {
     signet_replay_cache_free(h->owned_replay[i]);
     h->owned_replay[i] = c[i];
@@ -2094,9 +2097,9 @@ static int signet_mgmt_handler_handle_request_ex(
    * This runs AFTER parse (so the error ack can carry request_id) and BEFORE
    * execute (so non-idempotent commands — rotate-key, reissue-connect,
    * provision — never run twice on relay redelivery, republish of the same
-   * serialized event, or history replay). The id is the delivered event's;
-   * event_created_at is the request's own authenticated time (the rumor's
-   * for a gift wrap, whose outer created_at NIP-59 randomizes), checked
+   * serialized event, or history replay). A direct request uses the event's
+   * id and time; a gift wrap uses the authenticated rumor's, not the
+   * randomized outer envelope's. The request time is checked
    * against the cache's skew window, and ids outlive that window. Each
    * sender class has its own cache (provisioners, self-service agents,
    * delivery-grant requesters) and every non-provisioner id is charged to

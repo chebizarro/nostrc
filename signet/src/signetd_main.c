@@ -24,7 +24,7 @@
 #include "memory_hardening.h"
 #include "signet/config_reload.h"
 #include "signet/audit_logger.h"
-#include "signet/replay_cache.h"
+#include "replay_cache_private.h"
 #include "signet/key_store.h"
 #include "signet/policy_store.h"
 #include "signet/policy_engine.h"
@@ -672,11 +672,18 @@ int main(int argc, char **argv) {
   signet_audit_daemon_event(audit, SIGNET_AUDIT_EVENT_STARTUP, signet_now_unix(),
                             "startup", SIGNET_VERSION, config_path);
 
-  /* 2) Replay cache */
+  /* 2) Replay cache. A finite durable TTL requires a timestamp window.
+   * Interpret zero in persistent mode the same way management does: use
+   * the default window. Leave explicit cache-only behavior unchanged. */
+  uint32_t replay_skew = cfg.replay_skew_seconds;
+  if (!replay_skew && db_key && db_key[0] && cfg.db_path[0]) {
+    replay_skew = 120;
+    g_warning("[signetd] persistent replay protection uses 120 s skew instead of zero");
+  }
   SignetReplayCacheConfig replay_cfg = {
     .max_entries = cfg.replay_max_entries,
     .ttl_seconds = cfg.replay_ttl_seconds,
-    .skew_seconds = cfg.replay_skew_seconds,
+    .skew_seconds = replay_skew,
     .max_entries_per_scope = 512,
     .refuse_when_full = true,
   };
@@ -696,7 +703,7 @@ int main(int argc, char **argv) {
   SignetReplayCacheConfig replay_unpaired_cfg = {
     .max_entries = unpaired_max,
     .ttl_seconds = cfg.replay_ttl_seconds,
-    .skew_seconds = cfg.replay_skew_seconds,
+    .skew_seconds = replay_skew,
     .max_entries_per_scope = 64,
     .refuse_when_full = true,
   };
@@ -750,6 +757,8 @@ int main(int argc, char **argv) {
   }
 #endif
   SignetStore *base_store = signet_key_store_get_store(keys);
+  signet_replay_cache_attach(replay, base_store, SIGNET_REPLAY_NIP46_BOUND);
+  signet_replay_cache_attach(replay_unpaired, base_store, SIGNET_REPLAY_NIP46_UNPAIRED);
 
   /* Bootstrap seed for a database that has never carried provisioner policy.
    * From the first seed onward the persisted set is the source of truth for

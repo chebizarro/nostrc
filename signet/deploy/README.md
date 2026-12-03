@@ -1,12 +1,19 @@
 # Signet: single-host deployment and recovery
 
 This is the W3/W4 operator route for Linux/amd64 Ubuntu 24.04.
-The enforced stop rule is **270 seconds**: a request accepted 120 seconds in the
-future remains admissible for up to 240 seconds after execution. Quarantine covers
-twice the maximum 120-second replay skew plus 30 seconds of margin.
-Preflight bounds `[replay] skew_seconds` to
-1..120 seconds; zero/unbounded or larger settings are refused. It depends on the
-W1 strict config/file-key/loopback changes and W2 relay fixes. Packaging source
+Supported starts still enforce a **270-second stop rule**. Signet commits replay
+markers for admitted NIP-46 and management events to the live SQLCipher store
+before execution (atomically with pairing for a new NIP-46 binding). An ordinary
+restart on the same store does not need the stop rule to refuse events already
+recorded there. Keep the quarantine for the first upgrade from a daemon without
+markers, restored/replaced state, rollback to older code, and cache-only key
+stores (no persistent store, so restart loses the RAM replay caches).
+
+Quarantine covers twice the maximum 120-second replay skew plus 30 seconds of
+margin: a request accepted 120 seconds in the future remains admissible for up to
+240 seconds after execution. Preflight requires `[replay] skew_seconds` in
+1..120 seconds; zero/unbounded or larger settings are refused. The deployment
+depends on the W1 strict config/file-key/loopback changes and W2 relay fixes. Packaging source
 and local tests are **not** release acceptance. The owner must execute the live
 checks below on a disposable Droplet before approving the release. No cloud
 resource is created by CI. Bootstrap is disabled at first launch; CTAP is
@@ -403,7 +410,7 @@ sudo /opt/signet/current/signet/deploy/release.sh rollback-state \
 It preserves candidate DB/config, verifies backup checksums, restores through the
 previous image's ops service, restores only allowlisted config/state files,
 verifies audit/keys, and waits >=270 seconds before start. This **loses intervening
-grants, revocations, writer leases and bindings**. Owner confirmation and a
+grants, revocations, writer leases, bindings and replay markers**. Owner confirmation and a
 post-rollback authorization review are mandatory. Never run two versions on one
 store. Stop receipts are on the volume; crashes record a receipt in ExecStopPost,
 and unclean reboots require at least 270 seconds since boot. Direct `docker start`

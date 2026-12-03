@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * Crypto-only peer for the actual-daemon wire regression. No admission store,
+ * Crypto-only peer for the actual-daemon wire regressions. No admission store,
  * decision or method implementation lives in this executable.
  */
 #include "test_check.h"
@@ -9,6 +9,7 @@
 #include <nostr-kinds.h>
 #include <nostr-tag.h>
 #include <nostr/nip17/nip17.h>
+#include <nostr/nip44/nip44.h>
 #include <glib.h>
 #include <json-glib/json-glib.h>
 #include <sodium.h>
@@ -105,41 +106,91 @@ int main(int argc, char **argv) {
     const char *secret = !strcmp(actor, "operator") ? operator_secret : boot_secret;
     const char *pubkey = !strcmp(actor, "operator") ? operator_pubkey : boot_pubkey;
     JsonObject *output = json_object_new();
-    if (!strcmp(operation, "wrap")) {
+    if (!strcmp(operation, "wrap") || !strcmp(operation, "adopt-boot") ||
+        !strcmp(operation, "direct") || !strcmp(operation, "nip46")) {
       JsonObject *request = json_object_get_object_member(command, "request");
       CHECK(request);
+      if (!strcmp(operation, "adopt-boot")) {
+        JsonObject *params = json_object_get_object_member(request, "params");
+        CHECK(params);
+        json_object_set_string_member(params, "agent_nsec", boot_secret);
+      }
       char *content = encode(request);
+      if (!strcmp(operation, "adopt-boot"))
+        json_object_remove_member(json_object_get_object_member(request, "params"), "agent_nsec");
       int64_t at = json_object_has_member(command, "rumor_at")
           ? json_object_get_int_member(command, "rumor_at") : (int64_t)time(NULL);
-      /* A valid peer request is constructed explicitly, not by the daemon's
-       * convenience rumor builder whose output this regression is checking. */
-      NostrEvent *rumor = nostr_event_new();
-      CHECK(rumor);
-      nostr_event_set_pubkey(rumor, pubkey);
-      nostr_event_set_kind(rumor, NOSTR_KIND_DIRECT_MESSAGE);
-      nostr_event_set_created_at(rumor, at);
-      nostr_event_set_content(rumor, content);
-      NostrTag *recipient = nostr_tag_new("p", bunker_pubkey, NULL);
-      CHECK(recipient);
-      NostrTags *tags = nostr_tags_new(1, recipient);
-      CHECK(tags);
-      nostr_event_set_tags(rumor, tags);
-      rumor->id = nostr_event_get_id(rumor);
-      CHECK(rumor->id && nostr_event_validate_id(rumor, NULL) == NOSTR_EVENT_VALIDATION_OK);
-      NostrEvent *seal = nostr_nip17_create_seal(rumor, secret, bunker_pubkey);
-      CHECK(seal);
-      NostrEvent *gift = nostr_nip17_create_gift_wrap(seal, bunker_pubkey);
-      CHECK(gift);
-      char *event_json = nostr_event_serialize_compact(gift);
-      CHECK(event_json);
-      JsonObject *event = parse_object(event_json);
-      json_object_set_string_member(output, "type", "wrapped");
-      json_object_set_object_member(output, "event", event);
-      nostr_event_free(gift);
-      nostr_event_free(seal);
-      nostr_event_free(rumor);
-      free(event_json);
-      g_free(content);
+      if (!strcmp(operation, "direct") || !strcmp(operation, "nip46")) {
+        bool nip46 = !strcmp(operation, "nip46");
+        char *payload = NULL;
+        if (nip46 && !json_object_has_member(command, "junk")) {
+          uint8_t sk[32], pk[32];
+          CHECK(sodium_hex2bin(sk, sizeof sk, secret, 64, NULL, NULL, NULL) == 0);
+          CHECK(sodium_hex2bin(pk, sizeof pk, bunker_pubkey, 64, NULL, NULL, NULL) == 0);
+          CHECK(nostr_nip44_encrypt_v2(sk, pk, (const uint8_t *)content,
+                                       strlen(content), &payload) == 0);
+          sodium_memzero(sk, sizeof sk);
+        }
+        NostrEvent *event = nostr_event_new();
+        nostr_event_set_kind(event, nip46 ? 24133 : 25910);
+        nostr_event_set_created_at(event, at);
+        nostr_event_set_tags(event, nostr_tags_new(1, nostr_tag_new("p", bunker_pubkey, NULL)));
+        nostr_event_set_content(event, payload ? payload : content);
+        CHECK(nostr_event_sign(event, secret) == 0);
+        char *wire = nostr_event_serialize_compact(event);
+        json_object_set_object_member(output, "event", parse_object(wire));
+        nostr_event_free(event);
+        free(wire);
+        free(payload);
+        sodium_memzero(content, strlen(content));
+        g_free(content);
+      } else {
+        /* Build the unsigned rumor independently of the responder's builder. */
+        NostrEvent *rumor = nostr_event_new();
+        CHECK(rumor);
+        nostr_event_set_pubkey(rumor, pubkey);
+        nostr_event_set_kind(rumor, NOSTR_KIND_DIRECT_MESSAGE);
+        nostr_event_set_created_at(rumor, at);
+        nostr_event_set_content(rumor, content);
+        NostrTag *recipient = nostr_tag_new("p", bunker_pubkey, NULL);
+        CHECK(recipient);
+        NostrTags *tags = nostr_tags_new(1, recipient);
+        CHECK(tags);
+        nostr_event_set_tags(rumor, tags);
+        rumor->id = nostr_event_get_id(rumor);
+        CHECK(rumor->id && nostr_event_validate_id(rumor, NULL) == NOSTR_EVENT_VALIDATION_OK);
+        NostrEvent *seal = nostr_nip17_create_seal(rumor, secret, bunker_pubkey);
+        CHECK(seal);
+        NostrEvent *gift = nostr_nip17_create_gift_wrap(seal, bunker_pubkey);
+        CHECK(gift);
+        char *event_json = nostr_event_serialize_compact(gift);
+        CHECK(event_json);
+        JsonObject *event = parse_object(event_json);
+        json_object_set_string_member(output, "type", "wrapped");
+        json_object_set_object_member(output, "event", event);
+        nostr_event_free(gift);
+        nostr_event_free(seal);
+        if (rumor->content) sodium_memzero(rumor->content, strlen(rumor->content));
+        nostr_event_free(rumor);
+        free(event_json);
+        sodium_memzero(content, strlen(content));
+        g_free(content);
+      }
+    } else if (!strcmp(operation, "open-nip46")) {
+      JsonObject *event = json_object_get_object_member(command, "event");
+      const char *cipher = json_object_get_string_member(event, "content");
+      uint8_t sk[32], pk[32], *plain = NULL;
+      size_t len = 0;
+      CHECK(sodium_hex2bin(sk, sizeof sk, secret, 64, NULL, NULL, NULL) == 0);
+      CHECK(sodium_hex2bin(pk, sizeof pk, bunker_pubkey, 64, NULL, NULL, NULL) == 0);
+      CHECK(nostr_nip44_decrypt_v2(sk, pk, cipher, &plain, &len) == 0 && plain);
+      char *response = g_strndup((const char *)plain, len);
+      json_object_set_object_member(output, "response", parse_object(response));
+      sodium_memzero(response, len);
+      sodium_memzero(plain, len);
+      sodium_memzero(sk, sizeof sk);
+      g_free(response);
+      free(plain);
     } else {
       CHECK(!strcmp(operation, "open"));
       JsonObject *event = json_object_get_object_member(command, "event");
