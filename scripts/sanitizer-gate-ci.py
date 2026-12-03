@@ -69,10 +69,11 @@ SANITIZER_BUILD_PATHS = (
     "CMakeLists.txt",                 # the sanitizer switches, apply_sanitizers
     "NipOptions.cmake",
     "cmake/",                         # NostrcTestBus.cmake defines a test of the set
-    "Testing/CMakeLists.txt",         # configure-only: the root adds these
-    "Testing/TestInventory.cmake",
+    "Testing/",                      # mock-relay framework and its tests
     "benchmark/CMakeLists.txt",
     # The selected sanitizer job builds CMake's default target set before CTest.
+    "examples/json_provider_demo.c",
+    "examples/relay_smoke.c",
     "libhanami/",
     "libvault-marmot/",
     "tools/CMakeLists.txt",

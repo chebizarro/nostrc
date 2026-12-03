@@ -63,6 +63,9 @@ class SanitizerBuildInputs(unittest.TestCase):
     def test_selected_job_default_build_inputs_are_covered(self):
         check_inputs = runpy.run_path(str(ROOT / "scripts/sanitizer-gate-ci.py"))["check_inputs"]
         self.assertEqual(check_inputs([
+            "Testing/src/mock_relay.c",
+            "examples/json_provider_demo.c",
+            "examples/relay_smoke.c",
             "libhanami/src/hanami-backend-owner.c",
             "libhanami/tests/test_hanami_clone.c",
             "libvault-marmot/include/vault-marmot/vault-marmot.h",
