@@ -476,10 +476,14 @@ if(LIBNOSTR_BUILD_TESTS)
   target_include_directories(test_reconnect_same_second PRIVATE include src)
   add_test(NAME libnostr_reconnect_same_second COMMAND test_reconnect_same_second)
   set_tests_properties(libnostr_reconnect_same_second PROPERTIES TIMEOUT 60)
-  add_test(NAME libnostr_queue_overflow COMMAND test_reconnect_same_second overflow)
-  set_tests_properties(libnostr_queue_overflow PROPERTIES TIMEOUT 45)
-  add_test(NAME libnostr_rx_backpressure COMMAND test_reconnect_same_second backpressure)
-  set_tests_properties(libnostr_rx_backpressure PROPERTIES TIMEOUT 45)
+  # The Signet test tree registers these when present, to match its Meson
+  # suite. Keep the regressions runnable in a libnostr-only configuration.
+  if(NOT BUILD_TESTING OR NOT SIGNET_ENABLE OR NOT EXISTS "${CMAKE_SOURCE_DIR}/signet/CMakeLists.txt")
+    add_test(NAME libnostr_queue_overflow COMMAND test_reconnect_same_second overflow)
+    add_test(NAME libnostr_rx_backpressure COMMAND test_reconnect_same_second backpressure)
+    set_tests_properties(libnostr_queue_overflow libnostr_rx_backpressure PROPERTIES
+      TIMEOUT 45 LABELS "libnostr;integration")
+  endif()
 
   # nostrc-7i6w: NIP-42 session and pool CLOSED recovery against a private
   # in-process AUTH-required relay (loopback libwebsockets). No public relays.

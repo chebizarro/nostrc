@@ -224,6 +224,7 @@ endif()
 # Define testing before application subdirectories so their local security tests
 # can register with CTest.
 option(BUILD_TESTING "Build the testing tree" ON)
+option(SIGNET_ENABLE "Build Signet NIP-46 bunker service (signetd + signetctl)" ON)
 enable_testing()
 if(BUILD_TESTING)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
@@ -604,7 +605,6 @@ if(BUILD_TESTING)
 endif()
 
 # Layer 7 services and applications follow the libraries.
-option(SIGNET_ENABLE "Build Signet NIP-46 bunker service (signetd + signetctl)" ON)
 if (SIGNET_ENABLE AND EXISTS ${CMAKE_SOURCE_DIR}/signet/CMakeLists.txt)
   add_subdirectory(signet)
 endif()

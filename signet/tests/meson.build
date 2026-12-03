@@ -191,8 +191,10 @@ if in_tree_found and ws_dep.found()
     '../../libnostr/tests/test_reconnect_same_second.c',
     include_directories: signet_includes, dependencies: signet_deps + [in_tree_dep],
     install: false)
-  test('libnostr_queue_overflow', queue_overflow_test, args: ['overflow'], timeout: 45)
-  test('libnostr_rx_backpressure', queue_overflow_test, args: ['backpressure'], timeout: 45)
+  test('libnostr_queue_overflow', queue_overflow_test,
+    args: ['overflow'], timeout: 45, suite: ['libnostr', 'integration'])
+  test('libnostr_rx_backpressure', queue_overflow_test,
+    args: ['backpressure'], timeout: 45, suite: ['libnostr', 'integration'])
 endif
 
 # Live subscription continuity after EOSE (nostrc-c8rjw).
