@@ -478,6 +478,8 @@ if(LIBNOSTR_BUILD_TESTS)
   set_tests_properties(libnostr_reconnect_same_second PROPERTIES TIMEOUT 60)
   add_test(NAME libnostr_queue_overflow COMMAND test_reconnect_same_second overflow)
   set_tests_properties(libnostr_queue_overflow PROPERTIES TIMEOUT 45)
+  add_test(NAME libnostr_rx_backpressure COMMAND test_reconnect_same_second backpressure)
+  set_tests_properties(libnostr_rx_backpressure PROPERTIES TIMEOUT 45)
 
   # nostrc-7i6w: NIP-42 session and pool CLOSED recovery against a private
   # in-process AUTH-required relay (loopback libwebsockets). No public relays.
@@ -677,6 +679,7 @@ if(COMMAND nostrc_describe_test)
       "libnostr_subscription_dispatch|test_subscription_dispatch"
       "libnostr_reconnect_same_second|test_reconnect_same_second"
       "libnostr_queue_overflow|test_reconnect_same_second"
+      "libnostr_rx_backpressure|test_reconnect_same_second"
       "libnostr_relay_handshake|test_relay_handshake"
       "libnostr_relay_callback_lifetime|test_relay_callback_lifetime"
       "libnostr_relay_write_unsent|test_relay_write_unsent"

@@ -2,6 +2,9 @@
 #define CONNECTION_PRIVATE_H
 
 #define NOSTR_CONNECT_RESULT_TIMEOUT_MS 30000U
+/* Receive flow control also delays inbound WS control frames. Never wait on
+ * a slow consumer indefinitely, or extend the WebSocket keepalive policy. */
+#define NOSTR_RX_PAUSE_MS 1000U
 
 #include "../include/rate_limiter.h"
 #include "nostr-connection.h"
@@ -25,6 +28,13 @@ struct _NostrConnectionPrivate {
     struct lws_context *context;
     nsync_mu mutex;
     atomic_bool recv_overflow; /* latched for this socket's lifetime */
+    /* Receive-flow state under mutex; only the LWS service thread applies it. */
+    bool rx_managed;
+    bool rx_queue_blocked;
+    bool rx_delivery_blocked;
+    bool rx_paused;
+    bool rx_work_queued; /* these two fields are guarded by g_lws_mutex */
+    struct _NostrConnectionPrivate *rx_work_next;
     unsigned relay_leases; /* protected by the owning relay's mutex */
     pthread_t service_thread;
     int running;
@@ -61,6 +71,7 @@ struct _NostrConnectionPrivate {
 
 struct _NostrConnection;
 int nostr_connection_wait_handshake(struct _NostrConnection *conn, uint32_t timeout_ms);
+bool nostr_connection_set_delivery_blocked(struct _NostrConnection *conn, bool blocked);
 int nostr_connection_wait_handshake_with_context(struct _NostrConnection *conn,
                                                 uint32_t timeout_ms, GoContext *cancel);
 

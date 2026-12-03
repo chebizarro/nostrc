@@ -11,6 +11,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <libwebsockets.h>
+#include <nsync_mu_wait.h>
 /* libwebsockets < 4.3 (e.g. Debian bookworm) lacks this terminator macro. */
 #ifndef LWS_PROTOCOL_LIST_TERM
 #define LWS_PROTOCOL_LIST_TERM { .name = NULL, .callback = NULL }
@@ -40,7 +41,9 @@ typedef enum {
     FIXTURE_HOSTILE,
     FIXTURE_AHEAD,
     FIXTURE_SUB_OVERFLOW,
-    FIXTURE_RECV_OVERFLOW
+    FIXTURE_RECV_OVERFLOW,
+    FIXTURE_SUB_BACKPRESSURE,
+    FIXTURE_RECV_BACKPRESSURE
 } FixtureMode;
 
 typedef struct {
@@ -58,6 +61,7 @@ typedef struct {
     size_t stream_count;
     GoChannel *reader_parked;
     GoChannel *reader_resume;
+    GoChannel *peer_progress;
     GoChannel *socket_closed;
     GoChannel *overflow_notice;
     GoChannel *replay_requested;
@@ -98,6 +102,16 @@ static bool park_reader(const char *msg) {
     return true;
 }
 
+static bool peer_progress(const char *msg) {
+    CHECK(strcmp(msg, "peer-progress") == 0);
+    CHECK(go_channel_try_send(fx.peer_progress, NULL) == 0);
+    return true;
+}
+
+static bool backpressure_case(void) {
+    return fx.mode == FIXTURE_SUB_BACKPRESSURE || fx.mode == FIXTURE_RECV_BACKPRESSURE;
+}
+
 static void overflow_state(NostrRelay *relay, NostrRelayConnectionState old_state,
                            NostrRelayConnectionState state, void *data) {
     (void)old_state;
@@ -118,6 +132,19 @@ static int callback(struct lws *wsi, enum lws_callback_reasons reason,
         break;
     case LWS_CALLBACK_RECEIVE: {
         const char fill[] = "[\"TEST-FILL\"]";
+        const char peer[] = "[\"TEST-PEER\"]";
+        if (backpressure_case() && len == sizeof(peer) - 1 && memcmp(in, peer, len) == 0) {
+            CHECK(c->count == 0);
+            c->queue[c->count++] = strdup("peer-progress");
+            CHECK(c->queue[0]);
+            lws_callback_on_writable(wsi);
+            break;
+        }
+        if (backpressure_case() && len == sizeof(fill) - 1 && memcmp(in, fill, len) == 0) {
+            c->stream_active = true;
+            lws_callback_on_writable(wsi);
+            break;
+        }
         if (fx.mode == FIXTURE_RECV_OVERFLOW && len == sizeof(fill) - 1 &&
             memcmp(in, fill, len) == 0) {
             enqueue(c, "EOSE", c->sid, c->sid_len, NULL); /* fills capacity 1 */
@@ -139,7 +166,14 @@ static int callback(struct lws *wsi, enum lws_callback_reasons reason,
         c->sid[sid_len] = '\0';
         c->sid_len = sid_len;
         int round = atomic_fetch_add(&fx.req_count, 1);
-        if (fx.mode == FIXTURE_SUB_OVERFLOW || fx.mode == FIXTURE_RECV_OVERFLOW) {
+        if (backpressure_case()) {
+            CHECK(round == 0); /* ephemeral relay deliberately serves no replay */
+            enqueue(c, "EOSE", sid, sid_len, NULL);
+            if (fx.mode == FIXTURE_RECV_BACKPRESSURE) {
+                c->queue[c->count++] = strdup("park-reader");
+                CHECK(c->queue[c->count - 1]);
+            }
+        } else if (fx.mode == FIXTURE_SUB_OVERFLOW || fx.mode == FIXTURE_RECV_OVERFLOW) {
             if (round == 0) {
                 if (fx.mode == FIXTURE_SUB_OVERFLOW) {
                     enqueue(c, "EOSE", sid, sid_len, NULL);
@@ -243,6 +277,9 @@ static int callback(struct lws *wsi, enum lws_callback_reasons reason,
             if (c->stream_index < fx.stream_count) {
                 enqueue(c, "EVENT", sid, sid_len,
                         fx.stream_events[c->stream_index++]);
+            } else if (backpressure_case()) {
+                enqueue(c, "CLOSED", sid, sid_len, "\"test-complete\"");
+                c->stream_active = false;
             } else {
                 enqueue(c, "EVENT", sid, sid_len,
                         fx.stream_events[fx.stream_count - 1]); /* retained duplicate */
@@ -327,11 +364,11 @@ static void fixture_stop(void) {
     lws_context_destroy(fx.ctx);
 }
 
-static char *signed_event(const char *sk, int64_t created_at,
-                          const char *content, char **id) {
+static char *signed_event_for_kind(const char *sk, int64_t created_at,
+                                   const char *content, char **id, int kind) {
     NostrEvent *ev = nostr_event_new();
     CHECK(ev);
-    nostr_event_set_kind(ev, 1);
+    nostr_event_set_kind(ev, kind);
     nostr_event_set_created_at(ev, created_at);
     nostr_event_set_content(ev, content);
     CHECK(nostr_event_sign(ev, sk) == 0);
@@ -340,6 +377,11 @@ static char *signed_event(const char *sk, int64_t created_at,
     CHECK(*id && json);
     nostr_event_free(ev);
     return json;
+}
+
+static char *signed_event(const char *sk, int64_t created_at,
+                          const char *content, char **id) {
+    return signed_event_for_kind(sk, created_at, content, id, 1);
 }
 
 static void *receive_for(GoChannel *channel, uint64_t timeout_ms) {
@@ -543,11 +585,143 @@ static void run_case(FixtureMode mode, char *ids[4]) {
     printf("  [ok] reconnect case %d\n", (int)mode);
 }
 
+static void send_fixture_command(NostrRelay *relay, char *msg) {
+    GoChannel *answer = nostr_relay_write(relay, msg);
+    CHECK(answer);
+    nostr_relay_write_answer_release(answer);
+}
+
+static int rx_is_paused(const void *arg) {
+    return ((const NostrConnectionPrivate *)arg)->rx_paused;
+}
+
+static NostrOrderedKind await_ordered(NostrSubscription *sub, GoChannel *wake,
+                                      NostrOrderedDelivery *out) {
+    NostrOrderedKind kind;
+    while ((kind = nostr_subscription_next_ordered(sub, out)) == NOSTR_ORDERED_NONE)
+        (void)receive(wake);
+    return kind;
+}
+
+static void run_backpressure_case(FixtureMode mode) {
+    fx.mode = mode;
+    atomic_store(&fx.req_count, 0);
+    fx.reader_parked = go_channel_create(1);
+    fx.reader_resume = go_channel_create(1);
+    fx.peer_progress = go_channel_create(1);
+    CHECK(fx.reader_parked && fx.reader_resume && fx.peer_progress);
+    fixture_start();
+    char url[64];
+    snprintf(url, sizeof(url), "ws://127.0.0.1:%d", fx.port);
+    Error *err = NULL;
+    NostrRelay *relay = nostr_relay_new(NULL, url, &err);
+    CHECK(relay && !err);
+    if (mode == FIXTURE_RECV_BACKPRESSURE) nostr_relay_set_custom_handler(relay, park_reader);
+    CHECK(nostr_relay_connect(relay, &err) && nostr_relay_wait_established(relay, 10000, &err));
+    CHECK(!err);
+    NostrRelay *peer = nostr_relay_new(NULL, url, &err);
+    CHECK(peer && !err);
+    nostr_relay_set_custom_handler(peer, peer_progress);
+    CHECK(nostr_relay_connect(peer, &err) && nostr_relay_wait_established(peer, 10000, &err));
+    CHECK(!err);
+
+    NostrFilters *filters = nostr_filters_new();
+    NostrFilter *filter = nostr_filter_new();
+    int kind = 24133;
+    nostr_filter_set_kinds(filter, &kind, 1);
+    CHECK(nostr_filters_add(filters, filter));
+    nostr_filter_free(filter);
+    CHECK(setenv("NOSTR_SUB_EVENTS_CAP", mode == FIXTURE_SUB_BACKPRESSURE ? "1" : "32", 1) == 0);
+    NostrSubscription *sub = nostr_relay_prepare_subscription(relay, NULL, filters);
+    unsetenv("NOSTR_SUB_EVENTS_CAP");
+    CHECK(sub);
+    GoChannel *ordered = go_channel_create(1);
+    CHECK(ordered && nostr_subscription_enable_ordered(sub, ordered));
+    CHECK(nostr_subscription_fire(sub, &err) && !err);
+    NostrOrderedDelivery out;
+    CHECK(await_ordered(sub, ordered, &out) == NOSTR_ORDERED_EOSE);
+
+    nsync_mu_lock(&relay->priv->mutex);
+    NostrConnection *conn = relay->connection;
+    CHECK(conn);
+    conn->priv->relay_leases++;
+    nsync_mu_unlock(&relay->priv->mutex);
+    if (mode == FIXTURE_RECV_BACKPRESSURE) {
+        /* The reader is parked outside read_message before the burst starts. */
+        (void)receive(fx.reader_parked);
+        nsync_mu_lock(&conn->priv->mutex);
+        GoChannel *old = conn->recv_channel;
+        CHECK(go_channel_get_depth(old) == 0);
+        conn->recv_channel = go_channel_create(1);
+        CHECK(conn->recv_channel);
+        nsync_mu_unlock(&conn->priv->mutex);
+        go_channel_free(old);
+    }
+    send_fixture_command(relay, "[\"TEST-FILL\"]");
+    nsync_mu_lock(&conn->priv->mutex);
+    CHECK(nsync_mu_wait_with_deadline(&conn->priv->mutex, rx_is_paused, conn->priv, NULL,
+          nsync_time_add(nsync_time_now(), nsync_time_ms(10000)), NULL) == 0);
+    CHECK(mode == FIXTURE_RECV_BACKPRESSURE ? conn->priv->rx_queue_blocked :
+                                             conn->priv->rx_delivery_blocked);
+    nsync_mu_unlock(&conn->priv->mutex);
+    nsync_mu_lock(&relay->priv->mutex);
+    if (--conn->priv->relay_leases == 0) nsync_cv_broadcast(&relay->priv->conn_leases_cv);
+    nsync_mu_unlock(&relay->priv->mutex);
+
+    /* While this WSI is paused, another connection on the same service
+     * thread still makes round-trip progress. Only then let our reader drain. */
+    send_fixture_command(peer, "[\"TEST-PEER\"]");
+    (void)receive(fx.peer_progress);
+    if (mode == FIXTURE_RECV_BACKPRESSURE)
+        CHECK(go_channel_try_send(fx.reader_resume, NULL) == 0);
+    for (size_t i = 0; i < fx.stream_count; i++) {
+        CHECK(await_ordered(sub, ordered, &out) == NOSTR_ORDERED_EVENT);
+        CHECK(out.event->kind == 24133 && !strcmp(out.event->id, fx.stream_ids[i]));
+        CHECK(out.generation == 1 && out.live_since > 0);
+        nostr_event_free(out.event);
+    }
+    CHECK(await_ordered(sub, ordered, &out) == NOSTR_ORDERED_CLOSED);
+    CHECK(out.reason && !strcmp(out.reason, "test-complete"));
+    free(out.reason);
+    CHECK(nostr_relay_get_queue_overflows(relay) == 0);
+    CHECK(nostr_subscription_get_queue_overflows(sub) == 0);
+    CHECK(atomic_load(&fx.req_count) == 1);
+
+    nostr_subscription_free(sub);
+    go_channel_unref(ordered);
+    nostr_filters_free(filters);
+    nostr_relay_close(peer, NULL);
+    nostr_relay_free(peer);
+    nostr_relay_close(relay, NULL);
+    nostr_relay_free(relay);
+    fixture_stop();
+    go_channel_free(fx.reader_parked);
+    go_channel_free(fx.reader_resume);
+    go_channel_free(fx.peer_progress);
+    printf("  [ok] ephemeral backpressure case %d\n", (int)mode);
+}
+
 int main(int argc, char **argv) {
     unsetenv("NOSTR_TEST_MODE");
     fx.created_at = 1700000000;
     char *sk = nostr_key_generate_private();
     CHECK(sk);
+    if (argc == 2 && strcmp(argv[1], "backpressure") == 0) {
+        char *messages[12], *ephemeral_ids[12];
+        fx.stream_events = messages;
+        fx.stream_ids = ephemeral_ids;
+        fx.stream_count = sizeof(messages) / sizeof(*messages);
+        for (size_t i = 0; i < fx.stream_count; i++) {
+            char content[32];
+            snprintf(content, sizeof(content), "ephemeral-%zu", i);
+            messages[i] = signed_event_for_kind(sk, time(NULL), content, &ephemeral_ids[i], 24133);
+        }
+        run_backpressure_case(FIXTURE_RECV_BACKPRESSURE);
+        run_backpressure_case(FIXTURE_SUB_BACKPRESSURE);
+        for (size_t i = 0; i < fx.stream_count; i++) { free(messages[i]); free(ephemeral_ids[i]); }
+        free(sk);
+        return 0;
+    }
     char *ids[4];
     fx.events[0] = signed_event(sk, fx.created_at, "first", &ids[0]);
     fx.events[1] = signed_event(sk, fx.created_at, "second", &ids[1]);

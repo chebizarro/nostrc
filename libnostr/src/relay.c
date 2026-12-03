@@ -1643,18 +1643,29 @@ read_again:
                                  env->event->kind, pk, canonical_id);
                         relay_debug_emit(r, tmp);
                     }
+                    /* Pin this socket while a full delivery queue waits for
+                     * the ordered drain. Never hold the relay mutex across
+                     * delivery, or wait on the LWS service thread. */
+                    nsync_mu_lock(&r->priv->mutex);
+                    NostrConnection *delivery_conn =
+                        observed_installation == r->priv->connection_installation ? r->connection : NULL;
+                    if (delivery_conn) delivery_conn->priv->relay_leases++;
+                    nsync_mu_unlock(&r->priv->mutex);
                     /* All EVENTs go through the same admission path, including
                      * low-priority kinds. Queue pressure is not a filter. */
                     if (record_metrics) {
                         nostr_metric_timer t_dispatch = {0};
                         nostr_metric_timer_start(&t_dispatch);
-                        overflow = nostr_subscription_dispatch_event(subscription, env->event);
+                        overflow = nostr_subscription_dispatch_wire_event(subscription, env->event,
+                                                                         delivery_conn, ctx);
                         NOSTR_METRIC_HISTOGRAM(h_event_dispatch_ns, "event_dispatch_ns");
                         nostr_metric_timer_stop(&t_dispatch, h_event_dispatch_ns);
                         nostr_metric_counter_add("event_dispatch_sampled", metrics_sample_rate);
                     } else {
-                        overflow = nostr_subscription_dispatch_event(subscription, env->event);
+                        overflow = nostr_subscription_dispatch_wire_event(subscription, env->event,
+                                                                         delivery_conn, ctx);
                     }
+                    if (delivery_conn) relay_connection_unlease(r, delivery_conn);
                     env->event = NULL;
                     nostr_subscription_unref(subscription);
                 }

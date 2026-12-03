@@ -192,6 +192,7 @@ if in_tree_found and ws_dep.found()
     include_directories: signet_includes, dependencies: signet_deps + [in_tree_dep],
     install: false)
   test('libnostr_queue_overflow', queue_overflow_test, args: ['overflow'], timeout: 45)
+  test('libnostr_rx_backpressure', queue_overflow_test, args: ['backpressure'], timeout: 45)
 endif
 
 # Live subscription continuity after EOSE (nostrc-c8rjw).

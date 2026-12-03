@@ -50,6 +50,48 @@ static void conn_set_writable_pending_locked(NostrConnectionPrivate *priv, int p
     }
 }
 
+static void conn_mark_rx_gap_locked(NostrConnection *conn, NostrConnectionPrivate *priv) {
+    atomic_store(&priv->recv_overflow, true);
+    if (conn->recv_channel) go_channel_close(conn->recv_channel);
+}
+
+/* Keep the existing read deadline independent from the flow-control timer. */
+static void conn_arm_read_check(struct lws *wsi, NostrConnectionPrivate *priv) {
+    uint64_t delay = 30000000;
+    int64_t timeout = nostr_limit_ws_read_timeout_seconds();
+    if (timeout > 0 && priv->last_rx_ns) {
+        uint64_t elapsed = (uint64_t)lws_now_usecs() - priv->last_rx_ns;
+        uint64_t limit = (uint64_t)timeout * 1000000;
+        uint64_t remaining = elapsed < limit ? limit - elapsed : 1;
+        if (remaining < delay) delay = remaining;
+    }
+    lws_set_timer_usecs(wsi, delay);
+}
+
+/* Service thread only, with priv->mutex held. LWS's reason mask lets us
+ * lift our pause without modifying any receive restrictions owned by LWS. */
+static void conn_apply_rx_flow_locked(NostrConnection *conn, NostrConnectionPrivate *priv,
+                                      struct lws *wsi, bool immediate) {
+    bool pause = priv->rx_queue_blocked || priv->rx_delivery_blocked;
+    if (pause == priv->rx_paused || atomic_load(&priv->recv_overflow)) return;
+    int flags = (pause ? LWS_RXFLOW_REASON_APPLIES_DISABLE : LWS_RXFLOW_REASON_APPLIES_ENABLE) |
+                LWS_RXFLOW_REASON_USER_BOOL;
+    if (immediate) flags |= LWS_RXFLOW_REASON_FLAG_PROCESS_NOW;
+    if (lws_rx_flow_control(wsi, flags) != 0) {
+        conn_mark_rx_gap_locked(conn, priv);
+        nostr_metric_counter_add("ws_rx_flow_failed", 1);
+        return;
+    }
+    priv->rx_paused = pause;
+    if (pause) {
+        lws_set_timer_usecs(wsi, NOSTR_RX_PAUSE_MS * 1000U);
+        nostr_metric_counter_add("ws_rx_pauses", 1);
+    } else {
+        conn_arm_read_check(wsi, priv);
+        nostr_metric_counter_add("ws_rx_resumes", 1);
+    }
+}
+
 /* nostrc-lpvj: Queue a received frame on conn->recv_channel.
  *
  * Each try_send runs under priv->mutex, and only while conn->recv_channel
@@ -63,21 +105,24 @@ static void conn_set_writable_pending_locked(NostrConnectionPrivate *priv, int p
  *
  * Lock order: priv->mutex, then the channel's own.  try_send never blocks,
  * and nothing takes priv->mutex while holding a channel lock.  Non-blocking:
- * the lws service thread serves every connection. A full channel tears down
- * this stream: later EOSE/OK frames cannot certify a stream with a hole.
+ * the LWS service thread serves every connection. Pause managed sockets at
+ * capacity; if a frame still cannot be queued, fence the gapped stream.
  *
  * Returns 0 when queued, 1 when the channel stayed full, -1 when it is
  * detached or closed.  The caller frees msg unless it was queued. */
 static int recv_channel_enqueue(NostrConnection *conn, NostrConnectionPrivate *priv,
-                                WebSocketMessage *msg) {
+                                struct lws *wsi, WebSocketMessage *msg) {
     int rc = -1;
     nsync_mu_lock(&priv->mutex);
     GoChannel *chan = conn->recv_channel;
     if (chan && chan->magic == GO_CHANNEL_MAGIC && !go_channel_is_closed(chan)) {
         rc = go_channel_try_send(chan, msg) == 0 ? 0 : 1;
         if (rc == 1) {
-            atomic_store(&priv->recv_overflow, true);
-            go_channel_close(chan); /* wake the relay reader even on transport teardown */
+            conn_mark_rx_gap_locked(conn, priv);
+        } else if (priv->rx_managed) {
+            if (go_channel_get_depth(chan) >= chan->capacity)
+                priv->rx_queue_blocked = true;
+            conn_apply_rx_flow_locked(conn, priv, wsi, false);
         }
     }
     nsync_mu_unlock(&priv->mutex);
@@ -326,7 +371,7 @@ queue_message:;
         msg->data[len] = '\0';
         // Reset reassembly state
         priv->rx_reassembly_len = 0;
-        int queued = recv_channel_enqueue(conn, priv, msg);
+        int queued = recv_channel_enqueue(conn, priv, wsi, msg);
         if (queued == 0) {
             nostr_metric_counter_add("ws_rx_enqueued_bytes", (uint64_t)len);
             nostr_metric_counter_add("ws_rx_enqueued_messages", 1);
@@ -338,8 +383,9 @@ queue_message:;
             free(msg->data);
             free(msg);
         }
+        bool gap = atomic_load(&priv->recv_overflow);
         priv_unref(priv);
-        if (queued > 0) return -1;
+        if (gap) return -1;
         break;
     }
     case LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER: {
@@ -552,16 +598,31 @@ queue_message:;
     case LWS_CALLBACK_TIMER: {
         NostrConnectionPrivate *priv = priv_try_ref(conn->priv);
         if (!priv) break;
-        int should_process = 0;
         nsync_mu_lock(&priv->mutex);
-        if (priv->wsi == wsi) should_process = 1;
+        if (priv->wsi != wsi) {
+            nsync_mu_unlock(&priv->mutex);
+            priv_unref(priv);
+            break;
+        }
+        if (priv->rx_paused) {
+            if (priv->rx_queue_blocked || priv->rx_delivery_blocked) {
+                conn_mark_rx_gap_locked(conn, priv);
+                nsync_mu_unlock(&priv->mutex);
+                nostr_metric_counter_add("ws_rx_pause_expired", 1);
+                nostr_rl_log(NLOG_WARN, "ws", "receive pause expired; closing stream");
+                priv_unref(priv);
+                return -1;
+            }
+            conn_apply_rx_flow_locked(conn, priv, wsi, false);
+        }
+        bool gap = atomic_load(&priv->recv_overflow);
         nsync_mu_unlock(&priv->mutex);
-        if (!should_process) { priv_unref(priv); break; }
+        if (gap) { priv_unref(priv); return -1; }
         uint64_t now_us = (uint64_t)lws_now_usecs();
         int64_t read_to_s = nostr_limit_ws_read_timeout_seconds();
         if (read_to_s > 0) {
             uint64_t last_us = priv->last_rx_ns ? priv->last_rx_ns : now_us;
-            if (now_us - last_us > (uint64_t)read_to_s * 1000000ULL) {
+            if (now_us - last_us >= (uint64_t)read_to_s * 1000000ULL) {
                 nostr_rl_log(NLOG_WARN, "ws", "read timeout: no data for %llds", (long long)read_to_s);
                 nostr_metric_counter_add("ws_timeout_read", 1);
                 /* A read deadline is a disconnect: closing wakes the relay
@@ -593,7 +654,7 @@ queue_message:;
 
         /* Re-arm timer at 30s — read-timeout check is sufficient; no need
          * for per-second polling now that LWS handles keepalive. */
-        lws_set_timer_usecs(wsi, 30000000);
+        conn_arm_read_check(wsi, priv);
         priv_unref(priv);
         break;
     }
@@ -709,6 +770,7 @@ void nostr_connection_runtime_init(void) {
 }
 static pthread_mutex_t g_lws_mutex = PTHREAD_MUTEX_INITIALIZER;
 static NostrConnectionPrivate *g_close_requests = NULL; /* guarded by g_lws_mutex */
+static NostrConnectionPrivate *g_rx_work; /* pending receive-flow updates, same lock */
 
 /* ── priv graveyard (nostrc-3pcgj) ─────────────────────────────────────
  * priv_try_ref() has a read-then-ref window: a thread reads conn->priv and
@@ -823,6 +885,43 @@ static void priv_unref(NostrConnectionPrivate *priv) {
         }
         /* If closing is not set, someone else will free when they set closing */
     }
+}
+
+/* The reader only posts desired state; the service loop owns WSI calls.
+ * A work item owns a private-data ref, not a WSI or a connection pointer. */
+static void conn_schedule_rx_flow(NostrConnectionPrivate *priv) {
+    pthread_mutex_lock(&g_lws_mutex);
+    if (g_lws_context && g_lws_running && !priv->rx_work_queued && priv_try_ref(priv)) {
+        priv->rx_work_queued = true;
+        priv->rx_work_next = g_rx_work;
+        g_rx_work = priv;
+        lws_cancel_service(g_lws_context);
+    }
+    pthread_mutex_unlock(&g_lws_mutex);
+}
+
+bool nostr_connection_set_delivery_blocked(NostrConnection *conn, bool blocked) {
+    if (!conn) return false;
+    NostrConnectionPrivate *priv = conn->priv;
+    nsync_mu_lock(&priv->mutex);
+    bool active = priv->established && priv->wsi && !atomic_load(&priv->recv_overflow);
+    bool changed = priv->rx_delivery_blocked != blocked;
+    if (active) priv->rx_delivery_blocked = blocked;
+    nsync_mu_unlock(&priv->mutex);
+    if (active && changed) conn_schedule_rx_flow(priv);
+    return active;
+}
+
+static NostrConnectionPrivate *conn_pop_rx_work(void) {
+    pthread_mutex_lock(&g_lws_mutex);
+    NostrConnectionPrivate *priv = g_rx_work;
+    if (priv) {
+        g_rx_work = priv->rx_work_next;
+        priv->rx_work_queued = false;
+        priv->rx_work_next = NULL;
+    }
+    pthread_mutex_unlock(&g_lws_mutex);
+    return priv;
 }
 
 /* Mark priv as closing and release the owner's reference.
@@ -1090,6 +1189,21 @@ static void *lws_service_loop(void *arg) {
         // Service events without holding our mutex to avoid deadlocks with
         // threads calling lws_cancel_service() or other lws APIs.
         lws_service(ctx, 50);
+
+        NostrConnectionPrivate *rx;
+        while ((rx = conn_pop_rx_work()) != NULL) {
+            nsync_mu_lock(&rx->mutex);
+            struct lws *wsi = rx->wsi;
+            bool close_wsi = false;
+            if (wsi && !atomic_load(&rx->closing)) {
+                NostrConnection *conn = lws_get_opaque_user_data(wsi);
+                if (conn) conn_apply_rx_flow_locked(conn, rx, wsi, true);
+                close_wsi = atomic_load(&rx->recv_overflow);
+            }
+            nsync_mu_unlock(&rx->mutex);
+            if (close_wsi) lws_wsi_close(wsi, LWS_TO_KILL_ASYNC);
+            priv_unref(rx);
+        }
 
         /* Robustly flush queued outgoing frames. The per-connection
          * writable_pending drain runs in LWS_CALLBACK_EVENT_WAIT_CANCELLED and
@@ -1393,6 +1507,8 @@ void nostr_connection_shutdown(void) {
     if (join) pthread_join(g_lws_service_thread, NULL);
 
     /* With the service thread joined, its queue and WSIs are exclusively ours. */
+    NostrConnectionPrivate *rx;
+    while ((rx = conn_pop_rx_work()) != NULL) priv_unref(rx);
     ConnectionRequest *req = NULL;
     while (g_conn_request_queue &&
            go_channel_try_receive(g_conn_request_queue, (void **)&req) == 0) {
@@ -1697,6 +1813,7 @@ void nostr_connection_read_message(NostrConnection *conn, GoContext *ctx, char *
         if (conn->recv_channel && conn->recv_channel->magic == GO_CHANNEL_MAGIC) {
             recv_chan = conn->recv_channel;
             go_channel_ref(recv_chan);
+            conn->priv->rx_managed = true;
         }
         nsync_mu_unlock(&conn->priv->mutex);
     }
@@ -1760,7 +1877,14 @@ void nostr_connection_read_message(NostrConnection *conn, GoContext *ctx, char *
         }
     }
 
-    if (atomic_load(&conn->priv->recv_overflow)) {
+    NostrConnectionPrivate *priv = conn->priv;
+    nsync_mu_lock(&priv->mutex);
+    bool drained = priv->rx_queue_blocked && conn->recv_channel == recv_chan &&
+                   go_channel_get_depth(recv_chan) <= recv_chan->capacity / 2;
+    if (drained) priv->rx_queue_blocked = false;
+    nsync_mu_unlock(&priv->mutex);
+    if (drained) conn_schedule_rx_flow(priv);
+    if (atomic_load(&priv->recv_overflow)) {
         if (err) *err = new_error(1, "receive queue overflow");
         if (msg) {
             free(msg->data);

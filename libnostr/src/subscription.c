@@ -6,6 +6,7 @@
 #include "relay-private.h"
 #include "nostr-relay.h"
 #include "subscription-private.h"
+#include "connection-private.h"
 #include "nostr-relay.h"
 #include "nostr/metrics.h"
 #include "nostr_log.h"
@@ -194,12 +195,15 @@ NostrSubscription *nostr_subscription_new(NostrRelay *relay, NostrFilters *filte
     sub->priv->deliver_duplicates = false;
     sub->priv->recovery_window = 0;
     sub->priv->refired = false;
+    sub->priv->queue_overflows = 0;
     sub->priv->overflow_since = INT64_MAX;
     sub->priv->owns_filters = false;
 
     /* Ordered delivery is opt-in, but ordinary shutdown also reads the wake
      * channel. Initialize the entire state before publishing to the watcher. */
     sub->priv->ordered_notify = NULL;
+    sub->priv->ordered_drained = NULL;
+    sub->priv->ordered_waiting_for_drain = false;
     sub->priv->ordered_enqueued = 0;
     sub->priv->ordered_consumed = 0;
     sub->priv->ordered_generation = 0;
@@ -357,6 +361,7 @@ static void subscription_destroy(NostrSubscription *sub) {
     free(sub->priv->id);
     free(sub->priv->seen_events);
     if (sub->priv->ordered_notify) go_channel_unref(sub->priv->ordered_notify);
+    if (sub->priv->ordered_drained) go_channel_unref(sub->priv->ordered_drained);
     go_wait_group_destroy(&sub->priv->wg);
     free(sub->priv);
 
@@ -490,18 +495,30 @@ uint64_t nostr_subscription_get_queue_overflows(const NostrSubscription *sub) {
 }
 
 bool nostr_subscription_dispatch_event(NostrSubscription *sub, NostrEvent *event) {
+    return nostr_subscription_dispatch_wire_event(sub, event, NULL, NULL);
+}
+
+bool nostr_subscription_dispatch_wire_event(NostrSubscription *sub, NostrEvent *event,
+                                             NostrConnection *conn, GoContext *relay_ctx) {
     if (!sub || !event)
         return false;
 
     bool overflow = false;
+    bool tried_pause = false;
+    bool paused = false;
+    bool expired = false;
 
     QueueMetrics *m = &sub->priv->metrics;
 
     /* Keep the cursor and its IDs in the same critical section as enqueue.
      * The relay may replay the cursor second after a reconnect, including an
      * ID already delivered before the disconnect. */
+retry_enqueue:
     nsync_mu_lock(&sub->priv->sub_mutex);
-    if (atomic_load(&sub->priv->live) && !atomic_load(&sub->priv->closed)) {
+    if (tried_pause) sub->priv->ordered_waiting_for_drain = false;
+    if (atomic_load(&sub->priv->live) && !atomic_load(&sub->priv->closed) &&
+        (!tried_pause || (!go_context_is_canceled(sub->context) &&
+                          !go_context_is_canceled(relay_ctx)))) {
         /* nostrc-hmp: Capture fields BEFORE the send. On successful
          * try_send, ownership transfers to the consumer, which may pop
          * and free the event on another thread immediately — touching
@@ -518,25 +535,54 @@ bool nostr_subscription_dispatch_event(NostrSubscription *sub, NostrEvent *event
         bool track = !sub->priv->recovery_window && ev_created_at > 0;
         if (track) {
             if (!has_id && ev_created_at >= cursor) {
-                nsync_mu_unlock(&sub->priv->sub_mutex);
                 nostr_event_free(event);
                 atomic_fetch_add(&m->events_dropped, 1);
                 nostr_metric_counter_add("sub_event_invalid_id_drop", 1);
-                return false;
+                goto done;
             }
             if (has_id && !sub->priv->deliver_duplicates &&
                 (sub->priv->refired || ev_created_at == cursor) &&
                 seen_cursor_contains(sub->priv->seen_events, event->id)) {
-                nsync_mu_unlock(&sub->priv->sub_mutex);
                 nostr_event_free(event);
                 nostr_metric_counter_add("sub_event_duplicate", 1);
-                return false;
+                goto done;
             }
             /* An overflow can pin recovery before the normal cursor overlap. */
             track = has_id;
             if (track) memcpy(event_id, event->id, sizeof(event_id));
         }
-        if (go_channel_try_send(sub->events, event) != 0) {
+        if (expired || go_channel_try_send(sub->events, event) != 0) {
+            if (!tried_pause && conn && relay_ctx && sub->priv->ordered_notify &&
+                !go_channel_is_closed(sub->events)) {
+                if (!sub->priv->ordered_drained)
+                    sub->priv->ordered_drained = go_channel_create(1);
+                GoChannel *drained = sub->priv->ordered_drained;
+                if (drained) {
+                    /* Only next_ordered knows when it has freed space. Arm the
+                     * waiter under the producer lock, then release that lock
+                     * before waiting so the pool drain can make progress. */
+                    (void)go_channel_try_receive(drained, NULL);
+                    bool low = go_channel_get_depth(sub->events) <= sub->events->capacity / 2;
+                    sub->priv->ordered_waiting_for_drain = !low;
+                    nsync_mu_unlock(&sub->priv->sub_mutex);
+                    tried_pause = true;
+                    if (!low) {
+                        paused = nostr_connection_set_delivery_blocked(conn, true);
+                        if (paused) {
+                            GoSelectCase cases[] = {
+                                { .op = GO_SELECT_RECEIVE, .chan = drained },
+                                { .op = GO_SELECT_RECEIVE, .chan = go_context_done(sub->context) },
+                                { .op = GO_SELECT_RECEIVE, .chan = go_context_done(relay_ctx) },
+                            };
+                            GoSelectResult res = go_select_timeout(cases, 3, NOSTR_RX_PAUSE_MS);
+                            expired = res.selected_case != 0 || !res.ok;
+                        } else {
+                            expired = true;
+                        }
+                    }
+                    goto retry_enqueue;
+                }
+            }
             overflow = !go_channel_is_closed(sub->events);
             if (overflow) {
                 sub->priv->queue_overflows++;
@@ -615,8 +661,10 @@ bool nostr_subscription_dispatch_event(NostrSubscription *sub, NostrEvent *event
         nostr_rl_log(NLOG_INFO, "sub", "event drop: not live sid=%s", sub->priv->id);
         nostr_event_free(event);
     }
+done:
     nsync_mu_unlock(&sub->priv->sub_mutex);
-
+    /* On loss leave RX fenced; the relay reader retires this socket. */
+    if (paused && !overflow) (void)nostr_connection_set_delivery_blocked(conn, false);
     return overflow;
 }
 
@@ -694,6 +742,9 @@ NostrOrderedKind nostr_subscription_next_ordered(NostrSubscription *sub,
         void *event = NULL;
         if (go_channel_try_receive(sub->events, &event) == 0 && event) {
             p->ordered_consumed++;
+            if (p->ordered_waiting_for_drain &&
+                go_channel_get_depth(sub->events) <= sub->events->capacity / 2)
+                (void)go_channel_try_send(p->ordered_drained, NULL);
             out->event = event;
             if (p->ordered_consumed <= p->ordered_generation_start)
                 out->generation = 0; /* accepted before this REQ refired */
