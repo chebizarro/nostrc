@@ -72,12 +72,11 @@ SANITIZER_BUILD_PATHS = (
     "Testing/CMakeLists.txt",         # configure-only: the root adds these
     "Testing/TestInventory.cmake",
     "benchmark/CMakeLists.txt",
-    "libhanami/CMakeLists.txt",
-    "libhanami/TestInventory.cmake",
-    "libhanami/hanami.pc.in",
-    "libvault-marmot/CMakeLists.txt",   # configure-only: not a sanitizer build target
-    "libvault-marmot/vault-marmot.pc.in",
+    # The selected sanitizer job builds CMake's default target set before CTest.
+    "libhanami/",
+    "libvault-marmot/",
     "tools/CMakeLists.txt",
+    "tools/test_relay_eose.c",
     "gnome/groundhog/",
     "gnome/common/",                  # gn-status-notifier, compiled into groundhog (W32)
     "nostr-gtk/",                     # nostr_gtk_portable: Markdown, references, issue fields (alpha 6)

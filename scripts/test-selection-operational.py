@@ -9,6 +9,7 @@ pinned submodule checkouts and stay on full manual discovery.
 See tests/selection/README.md for module dispositions and manual-only reasons.
 """
 from pathlib import Path
+import runpy
 import sys
 import unittest
 
@@ -58,9 +59,24 @@ MODULES = (
 )
 
 
+class SanitizerBuildInputs(unittest.TestCase):
+    def test_selected_job_default_build_inputs_are_covered(self):
+        check_inputs = runpy.run_path(str(ROOT / "scripts/sanitizer-gate-ci.py"))["check_inputs"]
+        self.assertEqual(check_inputs([
+            "libhanami/src/hanami-backend-owner.c",
+            "libhanami/tests/test_hanami_clone.c",
+            "libvault-marmot/include/vault-marmot/vault-marmot.h",
+            "libvault-marmot/src/carrier.c",
+            "libvault-marmot/tests/test_grant_marmot.c",
+            "tools/test_relay_eose.c",
+            "tools/test_relay_eose.c.bak",
+        ]), ["tools/test_relay_eose.c.bak"])
+
+
 def main():
     sys.path.insert(0, str(ROOT / "tests/selection"))
     suite = unittest.defaultTestLoader.loadTestsFromNames(MODULES)
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(SanitizerBuildInputs))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
 
