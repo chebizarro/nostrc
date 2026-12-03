@@ -28,6 +28,19 @@ void signet_relay_pool_watch_publish_ok(SignetRelayPool *rp, NostrRelay *relay, 
 /* NIP-46 replies: already signed bytes, sequential failover to other connected
  * relays on reject/deadline; no request execution or signing in this path. */
 int signet_relay_pool_publish_reply(SignetRelayPool *rp, const char *event_json);
+uint64_t signet_relay_pool_get_nip46_undelivered(SignetRelayPool *rp);
+
+typedef enum {
+  SIGNET_PUBLISH_MGMT_REPLY,
+  SIGNET_PUBLISH_CAS_AUDIT,
+  SIGNET_PUBLISH_BOOTSTRAP,
+} SignetPublishPurpose;
+
+/* Broadcast and log terminal relay acceptance separately from submission.
+ * wait_for_ok is for bootstrap receipts only, off the GLib main/relay reader
+ * threads; zero then means at least one relay explicitly accepted the event. */
+int signet_relay_pool_publish_tracked(SignetRelayPool *rp, const char *event_json,
+                                      SignetPublishPurpose purpose, bool wait_for_ok);
 int signet_relay_pool_publish_selected_ack(SignetRelayPool *rp, const char *event_json,
                                            const char *relay_url,
                                            SignetPublishOkCallback cb, void *user_data);

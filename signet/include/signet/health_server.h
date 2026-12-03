@@ -143,6 +143,7 @@ typedef struct {
   bool provisioner_writeback_failed;
 
   /* Pool-owned per-relay NIP-46 reply outcomes; do not gate readiness. */
+  uint64_t nip46_reply_undelivered;
   uint64_t nip46_reply_ack_accept;
   uint64_t nip46_reply_ack_reject;
   uint64_t nip46_reply_ack_timeout;

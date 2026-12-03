@@ -91,9 +91,11 @@ typedef struct {
  * @msg: (not nullable): msg
  * @relay_pool: (not nullable): relay pool
  *
- * Send a bootstrap token to an agent via NIP-17 gift-wrapped DM. fleet_sk_hex: Fleet Commander's secret key (signs the DM). bootstrap_pubkey_hex: agent's throwaway bootstrap pubkey (recipient). msg: bootstrap message content to deliver. relay_pool: relay pool to publish the gift wrap event. Returns 0 on success, -1 on error.
+ * Send a bootstrap token via NIP-17 gift-wrapped DM. Waits at most ten
+ * seconds for relay acceptance; call off the GLib main and relay reader
+ * threads. Relay acceptance is not a recipient receipt.
  *
- * Returns: operation-specific status or value as documented by the function
+ * Returns: 0 if a relay answered OK true, negative on failure or no confirmation
  *
  * Since: 1.0
  */
@@ -132,9 +134,10 @@ int signet_bootstrap_receive(const char *gift_wrap_json,
  * @agent_id: (not nullable): agent identifier
  * @relay_pool: (not nullable): relay pool
  *
- * Send an ACK DM back to the Fleet Commander after successful bootstrap. agent_sk_hex: agent's (newly provisioned) secret key. fleet_pubkey_hex: Fleet Commander's pubkey. agent_id: agent identifier. relay_pool: relay pool to publish. Returns 0 on success, -1 on error.
+ * Send an ACK DM back to the Fleet Commander after successful bootstrap.
+ * Same relay acceptance deadline and threading rules as signet_bootstrap_send().
  *
- * Returns: operation-specific status or value as documented by the function
+ * Returns: 0 if a relay answered OK true, negative on failure or no confirmation
  *
  * Since: 1.0
  */

@@ -166,14 +166,15 @@ def run(binary, mode):
                 dead.close()
 
 
-def run_delivery_json(binary):
+def run_delivery_json(binary, accept):
     received = []
     done = Event()
 
     def handle(relay, frame):
         if frame[0] == 'EVENT':
             event = frame[1]
-            relay.send(['OK', event['id'], True, ''])
+            accepted = event['kind'] != 1059 or accept
+            relay.send(['OK', event['id'], accepted, '' if accepted else 'blocked: fixture'])
             if event['kind'] == 1059:
                 received.append(event['id'])
                 if len(received) == 2:
@@ -181,7 +182,8 @@ def run_delivery_json(binary):
 
     relay = Relay(handle)
     try:
-        result = subprocess.run([binary, '--delivery-json', relay.url],
+        result = subprocess.run([binary, '--delivery-json', relay.url,
+                                 'accept' if accept else 'reject'],
                                 capture_output=True, text=True, timeout=20)
         assert result.returncode == 0, result.stdout + result.stderr
         assert done.wait(timeout=3) and len(set(received)) == 2, received
@@ -191,7 +193,8 @@ def run_delivery_json(binary):
 
 if __name__ == '__main__':
     if sys.argv[2:] == ['--delivery-json']:
-        run_delivery_json(sys.argv[1])
+        run_delivery_json(sys.argv[1], True)
+        run_delivery_json(sys.argv[1], False)
         sys.exit(0)
     test_req_replay_order()
     test_fanout_order()

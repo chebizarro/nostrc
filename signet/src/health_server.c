@@ -32,18 +32,25 @@ struct SignetHealthServer {
 
   GMutex mu;
   SignetHealthSnapshot snap;
+  gint64 sampled_at_us;
   int64_t started_at_unix;
 };
+
+/* Eight nominal 250 ms producer ticks. Read this under hs->mu with the copy. */
+static bool snapshot_is_fresh(const SignetHealthServer *hs) {
+  return hs->sampled_at_us != 0 &&
+         g_get_monotonic_time() - hs->sampled_at_us < 2 * G_TIME_SPAN_SECOND;
+}
 
 /* ----------------------------- JSON builder ------------------------------ */
 
 static char *signet_build_health_json(const SignetHealthSnapshot *snap,
                                       int64_t now_unix,
-                                      uint64_t uptime_seconds) {
+                                      uint64_t uptime_seconds, bool fresh) {
   const char *db_s = (snap && snap->db_open) ? "open" : "closed";
 
   const char *overall = "ok";
-  if (!(snap && snap->db_open) || !(snap && snap->key_store_available)) {
+  if (!fresh || !(snap && snap->db_open) || !(snap && snap->key_store_available)) {
     overall = "error";
   } else if (!(snap && snap->relay_connected)) {
     overall = "degraded";
@@ -56,6 +63,9 @@ static char *signet_build_health_json(const SignetHealthSnapshot *snap,
 
   json_builder_set_member_name(b, "status");
   json_builder_add_string_value(b, overall);
+
+  json_builder_set_member_name(b, "snapshot_stale");
+  json_builder_add_boolean_value(b, !fresh);
 
   json_builder_set_member_name(b, "timestamp");
   json_builder_add_int_value(b, (gint64)now_unix);
@@ -106,14 +116,17 @@ signet_handle_ready(SignetHealthServer *hs, struct MHD_Connection *connection) {
   SignetHealthSnapshot snap_copy;
   g_mutex_lock(&hs->mu);
   snap_copy = hs->snap;
+  bool fresh = snapshot_is_fresh(hs);
   g_mutex_unlock(&hs->mu);
 
-  bool ready = signet_health_snapshot_is_ready(&snap_copy);
+  bool ready = fresh && signet_health_snapshot_is_ready(&snap_copy);
   unsigned int status = ready ? MHD_HTTP_OK : MHD_HTTP_SERVICE_UNAVAILABLE;
   char body[160];
   snprintf(body, sizeof(body),
-           "{\"ready\":%s,\"detail\":{\"provisioner_writeback_failed\":%s}}",
-           ready ? "true" : "false",
+           "{\"ready\":%s,\"detail\":{\"snapshot_stale\":%s,\"fleet_synced\":%s,"
+           "\"provisioner_writeback_failed\":%s}}",
+           ready ? "true" : "false", fresh ? "false" : "true",
+           fresh && snap_copy.fleet_synced ? "true" : "false",
            snap_copy.provisioner_writeback_failed ? "true" : "false");
 
   struct MHD_Response *resp = MHD_create_response_from_buffer(
@@ -176,6 +189,10 @@ static char *signet_build_metrics(const SignetHealthSnapshot *s, uint64_t uptime
                          s->nip46_reply_ack_timeout);
   g_string_append_printf(m, "signet_nip46_reply_ack_total{result=\"transport-aborted\"} %" G_GUINT64_FORMAT "\n",
                          s->nip46_reply_ack_transport_aborted);
+  g_string_append(m, "# HELP signet_nip46_reply_undelivered_total Replies without a confirmed relay acceptance.\n"
+                     "# TYPE signet_nip46_reply_undelivered_total counter\n");
+  g_string_append_printf(m, "signet_nip46_reply_undelivered_total %" G_GUINT64_FORMAT "\n",
+                         s->nip46_reply_undelivered);
 
   g_string_append_printf(m, "# HELP signet_revoke_total Revocations.\n");
   g_string_append_printf(m, "# TYPE signet_revoke_total counter\n");
@@ -303,6 +320,7 @@ signet_health_handler(void *cls,
   g_mutex_lock(&hs->mu);
   snap_copy = hs->snap;
   started_at = hs->started_at_unix;
+  bool fresh = snapshot_is_fresh(hs);
   g_mutex_unlock(&hs->mu);
 
   int64_t now = signet_now_unix();
@@ -310,7 +328,7 @@ signet_health_handler(void *cls,
                       ? (uint64_t)(now - started_at)
                       : snap_copy.uptime_sec;
 
-  char *json = signet_build_health_json(&snap_copy, now, uptime);
+  char *json = signet_build_health_json(&snap_copy, now, uptime, fresh);
   if (!json) {
     const char *err = "{\"status\":\"error\"}";
     struct MHD_Response *resp = MHD_create_response_from_buffer(
@@ -328,7 +346,7 @@ signet_health_handler(void *cls,
 
   unsigned int status = MHD_HTTP_OK;
   /* Return 503 if overall status is "error". */
-  if (!(snap_copy.db_open) || !(snap_copy.key_store_available)) {
+  if (!fresh || !snap_copy.db_open || !snap_copy.key_store_available) {
     status = MHD_HTTP_SERVICE_UNAVAILABLE;
   }
 
@@ -411,5 +429,6 @@ void signet_health_server_set_snapshot(SignetHealthServer *hs, const SignetHealt
   if (!hs || !snap) return;
   g_mutex_lock(&hs->mu);
   hs->snap = *snap;
+  hs->sampled_at_us = g_get_monotonic_time();
   g_mutex_unlock(&hs->mu);
 }

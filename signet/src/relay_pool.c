@@ -52,6 +52,7 @@ struct SignetRelayPool {
   uint64_t watch_serial;
   SignetReplyAckStats reply_acks;
   unsigned live_diag_budget; /* mutex-held, fixed nonsecret codes only */
+  uint64_t nip46_undelivered;
   SignetSubscriptionCallback on_subscription;
   void *subscription_data;
 
@@ -182,6 +183,10 @@ typedef struct OkWatch {
   SignetPublishOkCallback cb;
   void *data;
   GDestroyNotify destroy;
+  const char *retry_json; /* borrowed from the watch's owned delivery */
+  gboolean waiting_auth;
+  gboolean retried;
+  gint64 retry_deadline_us;
 } OkWatch;
 
 struct RelayState {
@@ -242,11 +247,21 @@ static void watch_free(gpointer data) {
 /* One wire OK resolves all callers watching the same signed event. */
 static gboolean insert_watch_locked(RelayState *s, OkWatch *w) {
   w->rp = s->rp;
-  w->key = g_strdup_printf("%" G_GUINT64_FORMAT ":%s", w->generation, w->event_id);
+  w->key = g_strdup_printf("%c:%" G_GUINT64_FORMAT ":%s",
+                           w->auth ? 'a' : 'e', w->generation, w->event_id);
   OkWatch *old = g_hash_table_lookup(s->watches, w->key);
   w->serial = old ? old->serial : ++s->rp->watch_serial;
   w->next = old;
-  if (old) g_hash_table_steal(s->watches, old->key);
+  if (old) {
+    /* Coalescing a waiter cannot reset a wire attempt's retry budget. */
+    if (old->retry_json) {
+      w->retry_json = old->retry_json;
+      w->retry_deadline_us = old->retry_deadline_us;
+      w->waiting_auth = old->waiting_auth;
+      w->retried = old->retried;
+    }
+    g_hash_table_steal(s->watches, old->key);
+  }
   g_hash_table_insert(s->watches, w->key, w);
   return old == NULL;
 }
@@ -536,7 +551,9 @@ static gboolean deferred_run(gpointer data) {
   }
   g_mutex_unlock(&rp->mu);
   if (expired) finish_watch(expired, FALSE,
-    d->generation == relay_generation(s->relay) ? "timeout:" : "transport-aborted:");
+    expired->generation != nostr_relay_get_connection_generation(s->relay)
+      ? "transport-aborted:"
+      : expired->waiting_auth ? "relay-rejected: auth-required:" : "timeout:");
   if (cb) {
     gpointer previous = g_private_get(&callback_pool);
     g_private_set(&callback_pool, rp);
@@ -553,39 +570,66 @@ static void notify_locked(RelayState *s, const char *state, const char *reason) 
   defer_locked(s, d, 0);
 }
 
+/* Called with both pool and state mutexes held. Retry only the original
+ * signed event, once, on the same connection after its AUTH OK. */
+static void retry_after_auth_locked(RelayState *s, OkWatch *w) {
+  if (!w->waiting_auth || w->retried ||
+      w->generation != nostr_relay_get_connection_generation(s->relay) ||
+      g_get_monotonic_time() >= w->retry_deadline_us) return;
+  w->waiting_auth = FALSE;
+  w->retried = TRUE;
+  NostrEvent *evt = nostr_event_new();
+  if (evt && nostr_event_deserialize_compact(evt, w->retry_json, NULL))
+    enqueue_event(s->relay, evt);
+  if (evt) nostr_event_free(evt);
+}
+
 static void ok_dispatch(const char *id, bool accepted, const char *reason, void *data) {
   RelayState *s = data;
-  OkWatch *w = NULL;
+  SignetRelayPool *rp = s->rp;
+  uint64_t auth_gen = relay_generation(s->relay);
+  uint64_t conn_gen = nostr_relay_get_connection_generation(s->relay);
+  NostrRelayFrameInfo frame;
+  if (nostr_relay_get_callback_frame(s->relay, &frame) &&
+      frame.connection_generation != conn_gen) return;
+  g_autofree char *auth_key = g_strdup_printf("a:%" G_GUINT64_FORMAT ":%s", auth_gen, id);
+  g_autofree char *event_key = g_strdup_printf("e:%" G_GUINT64_FORMAT ":%s", conn_gen, id);
+  g_mutex_lock(&rp->mu);
   g_mutex_lock(&s->mu);
-  char *key = g_strdup_printf("%" G_GUINT64_FORMAT ":%s", relay_generation(s->relay), id);
-  w = g_hash_table_lookup(s->watches, key);
-  if (!w) {
-    GHashTableIter it;
-    gpointer value;
-    g_hash_table_iter_init(&it, s->watches);
-    while (g_hash_table_iter_next(&it, NULL, &value)) {
-      OkWatch *old = value;
-      if (!strcmp(old->event_id, id)) { w = old; break; }
-    }
+  OkWatch *w = g_hash_table_lookup(s->watches, auth_key);
+  if (!w) w = g_hash_table_lookup(s->watches, event_key);
+  if (w && !w->auth && !accepted && reason && g_str_has_prefix(reason, "auth-required:") &&
+      w->retry_json && !w->retried && rp->auth_sk_hex[0] && s->attached &&
+      !rp->stopping && !rp->disposing) {
+    /* A refusal after an earlier AUTH OK may be followed by a new
+     * challenge. Only an AUTH accepted after this refusal can retry it. */
+    w->waiting_auth = TRUE;
+    w = NULL; /* the original operation deadline still applies */
   }
   if (w) g_hash_table_steal(s->watches, w->key); /* terminal exactly once */
-  g_free(key);
   g_mutex_unlock(&s->mu);
-  if (!w) return;
+  g_mutex_unlock(&rp->mu);
   while (w) {
     OkWatch *next = w->next;
     w->next = NULL;
-    if (w->generation != relay_generation(s->relay)) {
+    if (w->generation != (w->auth ? relay_generation(s->relay) :
+                         nostr_relay_get_connection_generation(s->relay))) {
       finish_watch(w, FALSE, "transport-aborted:");
       w = next;
       continue;
     }
     if (w->auth) {
-      SignetRelayPool *rp = s->rp;
       g_mutex_lock(&rp->mu);
       if (!rp->stopping && !rp->disposing && s->attached &&
           w->generation == relay_generation(s->relay)) {
         if (accepted) {
+          g_mutex_lock(&s->mu);
+          GHashTableIter it;
+          gpointer value;
+          g_hash_table_iter_init(&it, s->watches);
+          while (g_hash_table_iter_next(&it, NULL, &value))
+            retry_after_auth_locked(s, value);
+          g_mutex_unlock(&s->mu);
           Deferred *d = g_new0(Deferred, 1);
           d->auth_complete = TRUE;
           defer_locked(s, d, 0);
@@ -617,6 +661,15 @@ static void auth_challenge(NostrRelay *relay, const char *challenge, void *data)
   g_mutex_lock(&s->mu);
   gboolean duplicate = s->generation == generation && !g_strcmp0(s->challenge, challenge);
   if (!duplicate) {
+    /* Old AUTH OKs cannot settle this challenge; retire their watches now.
+     * EVENT watches belong to the connection and survive challenge rotation. */
+    GHashTableIter it;
+    gpointer value;
+    g_hash_table_iter_init(&it, s->watches);
+    while (g_hash_table_iter_next(&it, NULL, &value)) {
+      OkWatch *w = value;
+      if (w->auth && w->generation != generation) g_hash_table_iter_remove(&it);
+    }
     s->generation = generation;
     g_free(s->challenge);
     s->challenge = g_strdup(challenge); /* challenges are not truncated */
@@ -704,11 +757,14 @@ void signet_relay_pool_watch_auth_ok(SignetRelayPool *rp, NostrRelay *relay,
 }
 
 static void watch_publish_locked(SignetRelayPool *rp, NostrRelay *relay, const char *id,
-                                 SignetPublishOkCallback cb, void *data, GDestroyNotify destroy) {
+                                 SignetPublishOkCallback cb, void *data, GDestroyNotify destroy,
+                                 const char *retry_json, gint64 retry_deadline_us) {
   RelayState *s = ensure_state_locked(rp, relay);
   OkWatch *w = g_new0(OkWatch, 1);
   w->event_id = g_strdup(id);
-  w->generation = relay_generation(relay);
+  w->generation = nostr_relay_get_connection_generation(relay);
+  w->retry_json = retry_json;
+  w->retry_deadline_us = retry_deadline_us;
   w->cb = cb;
   w->data = data;
   w->destroy = destroy;
@@ -728,7 +784,7 @@ static void watch_publish_locked(SignetRelayPool *rp, NostrRelay *relay, const c
 void signet_relay_pool_watch_publish_ok(SignetRelayPool *rp, NostrRelay *relay,
                                         const char *id, SignetPublishOkCallback cb, void *data) {
   g_mutex_lock(&rp->mu);
-  watch_publish_locked(rp, relay, id, cb, data, NULL);
+  watch_publish_locked(rp, relay, id, cb, data, NULL, NULL, 0);
   g_mutex_unlock(&rp->mu);
 }
 
@@ -1277,7 +1333,7 @@ static int publish_ack(SignetRelayPool *rp, const char *event_json,
       }
       if (cb && eid) {
         /* Register before send; AUTH and other publishes retain their watches. */
-        watch_publish_locked(rp, relay, eid, cb, user_data, NULL);
+        watch_publish_locked(rp, relay, eid, cb, user_data, NULL, NULL, 0);
       }
       if (enqueue_event(relay, evt)) sent++;
     }
@@ -1300,94 +1356,11 @@ int signet_relay_pool_publish_selected_ack(SignetRelayPool *rp, const char *json
   return publish_ack(rp, json, cb, data, url);
 }
 
-typedef struct {
-  gint refs;
-  SignetRelayPool *rp;
-  char *json;
-  char *id;
-  GHashTable *attempted;
-} ReplyDelivery;
-typedef struct { ReplyDelivery *delivery; size_t relay_index; } ReplyAttempt;
+static int publish_delivery(SignetRelayPool *rp, const char *json,
+                            const char *purpose, gboolean nip46, bool wait);
 
-static void reply_delivery_unref(ReplyDelivery *d) {
-  if (!g_atomic_int_dec_and_test(&d->refs)) return;
-  sodium_memzero(d->json, strlen(d->json));
-  g_free(d->json);
-  free(d->id);
-  g_hash_table_destroy(d->attempted);
-  pool_release(d->rp);
-  g_free(d);
-}
-static void reply_attempt_free(gpointer data) {
-  ReplyAttempt *a = data;
-  reply_delivery_unref(a->delivery);
-  g_free(a);
-}
-static gboolean reply_next_locked(ReplyDelivery *d);
-static void reply_ok(const char *id, bool accepted, const char *reason, void *data) {
-  (void)id;
-  ReplyAttempt *a = data;
-  ReplyDelivery *d = a->delivery;
-  SignetRelayPool *rp = d->rp;
-  const char *result;
-  g_mutex_lock(&rp->mu);
-  if (accepted) { rp->reply_acks.accepted++; result = "accept"; }
-  else if (!g_strcmp0(reason, "timeout:")) { rp->reply_acks.timed_out++; result = "timeout"; }
-  else if (!g_strcmp0(reason, "transport-aborted:")) {
-    rp->reply_acks.transport_aborted++; result = "transport-aborted";
-  } else { rp->reply_acks.rejected++; result = "reject"; }
-  if (!accepted && rp->started && !rp->stopping && !rp->disposing)
-    reply_next_locked(d);
-  g_mutex_unlock(&rp->mu);
-  /* Only a stable relay index and fixed outcome labels: no ciphertext, request,
-   * signer identity, arbitrary relay reason or credential-bearing URL. */
-  g_message("[signetd] nip46-reply-ack relay=%zu result=%s", a->relay_index, result);
-}
-static gboolean reply_next_locked(ReplyDelivery *d) {
-  SignetRelayPool *rp = d->rp;
-  if (!rp->started || rp->stopping || rp->disposing) return FALSE;
-  NostrEvent *evt = nostr_event_new();
-  if (!evt || !nostr_event_deserialize_compact(evt, d->json, NULL)) {
-    if (evt) nostr_event_free(evt);
-    return FALSE;
-  }
-  gboolean sent = FALSE;
-  for (size_t i = 0; i < rp->pool->relay_count; i++) {
-    NostrRelay *relay = rp->pool->relays[i];
-    const char *url = relay ? nostr_relay_get_url_const(relay) : NULL;
-    if (!url || !nostr_relay_is_connected(relay) || g_hash_table_contains(d->attempted, url)) continue;
-    g_hash_table_add(d->attempted, g_strdup(url));
-    ReplyAttempt *a = g_new0(ReplyAttempt, 1);
-    a->delivery = d;
-    a->relay_index = i;
-    g_atomic_int_inc(&d->refs);
-    watch_publish_locked(rp, relay, d->id, reply_ok, a, reply_attempt_free);
-    sent = enqueue_event(relay, evt); /* same signed event; never re-sign */
-    break;
-  }
-  nostr_event_free(evt);
-  return sent;
-}
 int signet_relay_pool_publish_reply(SignetRelayPool *rp, const char *json) {
-  if (!rp || !json) return -1;
-  NostrEvent *evt = nostr_event_new();
-  if (!evt || !nostr_event_deserialize_compact(evt, json, NULL)) {
-    if (evt) nostr_event_free(evt);
-    return -1;
-  }
-  ReplyDelivery *d = g_new0(ReplyDelivery, 1);
-  d->refs = 1;
-  d->rp = rp;
-  g_atomic_int_inc(&rp->refs);
-  d->json = g_strdup(json);
-  d->id = nostr_event_get_id(evt);
-  d->attempted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-  nostr_event_free(evt);
-  g_mutex_lock(&rp->mu);
-  gboolean sent = reply_next_locked(d);
-  g_mutex_unlock(&rp->mu);
-  reply_delivery_unref(d);
-  return sent ? 0 : -2;
+  return publish_delivery(rp, json, "nip46-reply", TRUE, false);
 }
 void signet_relay_pool_get_reply_ack_stats(SignetRelayPool *rp, SignetReplyAckStats *out) {
   if (!rp || !out) return;
@@ -1815,4 +1788,169 @@ bool signet_relay_pool_check_sub_closed(SignetRelayPool *rp) {
   }
   g_mutex_unlock(&rp->mu);
   return closed;
+}
+
+/* ----------------------- Tracked publish delivery ----------------------- */
+
+typedef struct {
+  gint refs;
+  SignetRelayPool *rp;
+  char *json;
+  char *id;
+  GHashTable *attempted;
+  const char *purpose;
+  gboolean nip46;
+  guint pending;
+  gboolean done;
+  gboolean accepted;
+  GCond completed;            /* protected by rp->mu */
+  gint64 wait_deadline_us;    /* only used by synchronous bootstrap callers */
+} ReplyDelivery;
+typedef struct { ReplyDelivery *delivery; size_t relay_index; } ReplyAttempt;
+
+static void reply_delivery_unref(ReplyDelivery *d) {
+  if (!g_atomic_int_dec_and_test(&d->refs)) return;
+  sodium_memzero(d->json, strlen(d->json));
+  g_free(d->json);
+  free(d->id);
+  g_hash_table_destroy(d->attempted);
+  g_cond_clear(&d->completed);
+  pool_release(d->rp);
+  g_free(d);
+}
+static void reply_attempt_free(gpointer data) {
+  ReplyAttempt *a = data;
+  reply_delivery_unref(a->delivery);
+  g_free(a);
+}
+static gboolean reply_submit_locked(ReplyDelivery *d);
+
+static void delivery_finish_locked(ReplyDelivery *d, gboolean accepted) {
+  if (d->done) return;
+  d->done = TRUE;
+  d->accepted = accepted;
+  if (d->nip46 && !accepted) d->rp->nip46_undelivered++;
+  g_cond_broadcast(&d->completed);
+  g_message("[signetd] %s-publish result=%s", d->purpose,
+            accepted ? "accepted" : "not-confirmed");
+}
+
+static void reply_ok(const char *id, bool accepted, const char *reason, void *data) {
+  (void)id;
+  ReplyAttempt *a = data;
+  ReplyDelivery *d = a->delivery;
+  SignetRelayPool *rp = d->rp;
+  const char *result;
+  g_mutex_lock(&rp->mu);
+  if (accepted) {
+    if (d->nip46) rp->reply_acks.accepted++;
+    result = "accept";
+  } else if (!g_strcmp0(reason, "timeout:")) {
+    if (d->nip46) rp->reply_acks.timed_out++;
+    result = "timeout";
+  } else if (!g_strcmp0(reason, "transport-aborted:")) {
+    if (d->nip46) rp->reply_acks.transport_aborted++;
+    result = "transport-aborted";
+  } else {
+    if (d->nip46) rp->reply_acks.rejected++;
+    if (reason && g_str_has_prefix(reason, "relay-rejected: auth-required:")) result = "auth-required";
+    else if (reason && g_str_has_prefix(reason, "relay-rejected: rate-limited:")) result = "rate-limited";
+    else if (reason && g_str_has_prefix(reason, "relay-rejected: blocked:")) result = "blocked";
+    else result = "reject";
+  }
+  d->pending--;
+  if (!d->done) {
+    if (accepted) {
+      delivery_finish_locked(d, !d->wait_deadline_us ||
+                             g_get_monotonic_time() < d->wait_deadline_us);
+    } else if (!d->pending && (!d->nip46 || !reply_submit_locked(d))) {
+      delivery_finish_locked(d, FALSE);
+    }
+  }
+  g_mutex_unlock(&rp->mu);
+  /* Never log arbitrary relay text, payloads or credential-bearing URLs. */
+  g_message("[signetd] %s-ack relay=%zu result=%s", d->purpose, a->relay_index, result);
+}
+static gboolean reply_submit_locked(ReplyDelivery *d) {
+  SignetRelayPool *rp = d->rp;
+  if (!rp->started || rp->stopping || rp->disposing) return FALSE;
+  NostrEvent *evt = nostr_event_new();
+  if (!evt || !nostr_event_deserialize_compact(evt, d->json, NULL)) {
+    if (evt) nostr_event_free(evt);
+    return FALSE;
+  }
+  gboolean sent = FALSE;
+  for (size_t i = 0; i < rp->pool->relay_count; i++) {
+    NostrRelay *relay = rp->pool->relays[i];
+    const char *url = relay ? nostr_relay_get_url_const(relay) : NULL;
+    if (!url || !nostr_relay_is_connected(relay) || g_hash_table_contains(d->attempted, url)) continue;
+    g_hash_table_add(d->attempted, g_strdup(url));
+    /* ok_dispatch also takes rp->mu, so a fast OK cannot race registration. */
+    if (!enqueue_event(relay, evt)) continue;
+    ReplyAttempt *a = g_new0(ReplyAttempt, 1);
+    a->delivery = d;
+    a->relay_index = i;
+    g_atomic_int_inc(&d->refs);
+    gint64 deadline = d->wait_deadline_us ? d->wait_deadline_us :
+                    g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    watch_publish_locked(rp, relay, d->id, reply_ok, a, reply_attempt_free,
+                         d->json, deadline);
+    d->pending++;
+    sent = TRUE;
+    if (d->nip46) break;
+  }
+  nostr_event_free(evt);
+  return sent;
+}
+static int publish_delivery(SignetRelayPool *rp, const char *json,
+                            const char *purpose, gboolean nip46, bool wait) {
+  if (!rp || !json) return -1;
+  NostrEvent *evt = nostr_event_new();
+  if (!evt || !nostr_event_deserialize_compact(evt, json, NULL)) {
+    if (evt) nostr_event_free(evt);
+    return -1;
+  }
+  ReplyDelivery *d = g_new0(ReplyDelivery, 1);
+  d->refs = 1;
+  g_cond_init(&d->completed);
+  d->purpose = purpose;
+  d->nip46 = nip46;
+  if (wait) d->wait_deadline_us = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+  d->rp = rp;
+  g_atomic_int_inc(&rp->refs);
+  d->json = g_strdup(json);
+  d->id = nostr_event_get_id(evt);
+  d->attempted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  nostr_event_free(evt);
+  g_mutex_lock(&rp->mu);
+  gboolean sent = d->id && reply_submit_locked(d);
+  if (!sent) delivery_finish_locked(d, FALSE);
+  if (wait) {
+    while (!d->done) {
+      if (!g_cond_wait_until(&d->completed, &rp->mu, d->wait_deadline_us))
+        delivery_finish_locked(d, FALSE);
+    }
+    sent = d->accepted;
+  }
+  g_mutex_unlock(&rp->mu);
+  reply_delivery_unref(d);
+  return sent ? 0 : -2;
+}
+
+int signet_relay_pool_publish_tracked(SignetRelayPool *rp, const char *json,
+                                      SignetPublishPurpose purpose, bool wait) {
+  switch (purpose) {
+    case SIGNET_PUBLISH_MGMT_REPLY: return publish_delivery(rp, json, "mgmt-reply", FALSE, wait);
+    case SIGNET_PUBLISH_CAS_AUDIT: return publish_delivery(rp, json, "cas-audit", FALSE, wait);
+    case SIGNET_PUBLISH_BOOTSTRAP: return publish_delivery(rp, json, "bootstrap", FALSE, wait);
+  }
+  return -1;
+}
+
+uint64_t signet_relay_pool_get_nip46_undelivered(SignetRelayPool *rp) {
+  if (!rp) return 0;
+  g_mutex_lock(&rp->mu);
+  uint64_t n = rp->nip46_undelivered;
+  g_mutex_unlock(&rp->mu);
+  return n;
 }

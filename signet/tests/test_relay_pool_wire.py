@@ -185,6 +185,64 @@ def pool_wire(binary, timeout=False):
             os.close(replacement_write_fd)
 
 
+def bootstrap_wire(binary, mode):
+    events = []
+    auth_ids = []
+    rotating = mode == 'auth-rotate'
+    waiting_eose = []
+
+    def opened(relay):
+        if rotating:
+            relay.send(['AUTH', 'old-challenge'])
+
+    def handler(relay, frame):
+        if frame[0] == 'REQ':
+            assert frame[2]['kinds'] == [1059]
+            if rotating and not auth_ids:
+                waiting_eose.append(frame[1])
+            else:
+                relay.send(['EOSE', frame[1]])
+        elif frame[0] == 'EVENT':
+            event = frame[1]
+            assert event['kind'] == 1059
+            events.append(event)
+            if mode == 'reject':
+                relay.send(['OK', event['id'], False, 'rate-limited: fixture'])
+            elif mode.startswith('auth'):
+                if len(events) == 1:
+                    assert len(auth_ids) == int(rotating), auth_ids
+                    relay.send(['OK', event['id'], False, 'auth-required: fixture'])
+                    relay.send(['AUTH', 'bootstrap-publish-challenge'])
+                else:
+                    assert len(auth_ids) == 1 + int(rotating) and event == events[0], (auth_ids, events)
+                    relay.send(['OK', event['id'], True, ''])
+        elif frame[0] == 'AUTH':
+            assert mode.startswith('auth')
+            initial = rotating and not auth_ids
+            assert len(events) == (0 if initial else 1)
+            assert len(auth_ids) == (1 if rotating and not initial else 0)
+            event = frame[1]
+            challenge = 'old-challenge' if initial else 'bootstrap-publish-challenge'
+            assert ['challenge', challenge] in event['tags']
+            auth_ids.append(event['id'])
+            relay.send(['OK', event['id'], True, ''])
+            for sid in waiting_eose:
+                relay.send(['EOSE', sid])
+            waiting_eose.clear()
+
+    relay = Relay(handler, opened)
+    try:
+        result = subprocess.run([binary, '--wire-bootstrap', relay.url, mode],
+                                capture_output=True, text=True, timeout=18)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert len(events) == (2 if mode.startswith('auth') else 1), events
+        if mode == 'reject':
+            assert 'result=rate-limited' in result.stdout + result.stderr
+        print(result.stdout.strip())
+    finally:
+        relay.close()
+
+
 def reconnect_wire(binary):
     state = {'connections': 0, 'auth': 0}
 
@@ -285,5 +343,7 @@ if __name__ == '__main__':
     pool_wire(sys.argv[1])
     pool_wire(sys.argv[1], timeout=True)
     reconnect_wire(sys.argv[1])
+    for mode in ('reject', 'silent', 'auth', 'auth-rotate'):
+        bootstrap_wire(sys.argv[1], mode)
     cli_wire(sys.argv[2])
     cli_wire(sys.argv[2], cancel=True)

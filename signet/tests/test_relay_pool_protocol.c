@@ -14,6 +14,7 @@
  */
 
 #include "signet/relay_pool.h"
+#include "signet/bootstrap_delivery.h"
 #include "relay_pool_private.h"
 #include <time.h>
 
@@ -196,6 +197,19 @@ static void test_publish_without_start(void) {
   /* Ack-aware publish should also fail. */
   rc = signet_relay_pool_publish_event_json_ack(rp, "{\"id\":\"test\"}", NULL, NULL);
   ASSERT_EQ_INT(rc, -1, "publish_ack before start should return -1");
+
+  NostrEvent *reply = nostr_event_new();
+  CHECK(reply);
+  nostr_event_set_kind(reply, 24133);
+  nostr_event_set_content(reply, "fixture reply");
+  CHECK(nostr_event_sign(reply,
+    "0000000000000000000000000000000000000000000000000000000000000001") == 0);
+  char *json = nostr_event_serialize_compact(reply);
+  CHECK(json);
+  CHECK(signet_relay_pool_publish_reply(rp, json) != 0);
+  CHECK(signet_relay_pool_get_nip46_undelivered(rp) == 1);
+  free(json);
+  nostr_event_free(reply);
 
   signet_relay_pool_free(rp);
   PASS();
@@ -601,11 +615,76 @@ static void wire_subscription(const char *url, const char *state, const char *re
     CHECK(stats.accepted == 1);
     CHECK(stats.rejected == (w->expect_timeout ? 0 : 1));
     CHECK(stats.timed_out == (w->expect_timeout ? 1 : 0));
+    CHECK(signet_relay_pool_get_nip46_undelivered(w->pool) == 0);
     CHECK(g_atomic_int_get(&w->replied));
     w->complete = TRUE;
     g_main_loop_quit(w->loop);
   }
 }
+static const char fixture_sk[] =
+  "0000000000000000000000000000000000000000000000000000000000000001";
+
+typedef struct {
+  SignetRelayPool *pool;
+  GMainLoop *loop;
+  GThread *worker;
+  bool send_ack;
+  int result;
+} BootstrapWire;
+
+static gboolean bootstrap_complete(gpointer data) {
+  BootstrapWire *w = data;
+  g_main_loop_quit(w->loop);
+  return G_SOURCE_REMOVE;
+}
+
+static gpointer bootstrap_worker(gpointer data) {
+  BootstrapWire *w = data;
+  char *pk = nostr_key_get_public(fixture_sk);
+  CHECK(pk);
+  SignetBootstrapMessage msg = {.agent_id = "wire-test", .token = "fixture-token"};
+  w->result = w->send_ack
+    ? signet_bootstrap_send_ack(fixture_sk, pk, msg.agent_id, w->pool)
+    : signet_bootstrap_send(fixture_sk, pk, &msg, w->pool);
+  free(pk);
+  g_idle_add(bootstrap_complete, w);
+  return NULL;
+}
+
+static void bootstrap_subscription(const char *url, const char *state,
+                                    const char *reason, void *data) {
+  (void)url; (void)reason;
+  BootstrapWire *w = data;
+  if (!w->worker && !strcmp(state, "EOSE"))
+    w->worker = g_thread_new("bootstrap-send", bootstrap_worker, w);
+}
+
+static int test_bootstrap_wire(int argc, char **argv) {
+  CHECK(argc == 4);
+  const char *urls[] = {argv[2]};
+  bool expect_success = g_str_has_prefix(argv[3], "auth");
+  BootstrapWire w = {.send_ack = !strcmp(argv[3], "silent")};
+  SignetRelayPoolConfig cfg = {.relays = urls, .n_relays = 1,
+                               .auth_sk_hex = expect_success ? fixture_sk : NULL};
+  w.loop = g_main_loop_new(NULL, FALSE);
+  w.pool = signet_relay_pool_new(&cfg);
+  CHECK(w.pool);
+  signet_relay_pool_set_subscription_callback(w.pool, bootstrap_subscription, &w);
+  int kinds[] = {1059};
+  CHECK(!signet_relay_pool_subscribe_scoped(w.pool, kinds, 1,
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 313131));
+  CHECK(!signet_relay_pool_start(w.pool));
+  /* The outer fixture bounds the process if EOSE or the completion is lost. */
+  g_main_loop_run(w.loop);
+  CHECK(w.worker);
+  g_thread_join(w.worker);
+  signet_relay_pool_free(w.pool);
+  g_main_loop_unref(w.loop);
+  CHECK((w.result == 0) == expect_success);
+  printf("bootstrap wire: %s PASS\n", argv[3]);
+  return 0;
+}
+
 static int test_wire(int argc, char **argv) {
   CHECK(argc == 5);
   Wire w = {.expect_timeout = !strcmp(argv[1], "--wire-timeout"),
@@ -674,6 +753,7 @@ static int test_wire_reconnect(const char *url) {
 
 int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "--wire-reconnect")) return test_wire_reconnect(argv[2]);
+  if (argc > 1 && !strcmp(argv[1], "--wire-bootstrap")) return test_bootstrap_wire(argc, argv);
   if (argc > 1 && (!strcmp(argv[1], "--wire") || !strcmp(argv[1], "--wire-timeout")))
     return test_wire(argc, argv);
   printf("=== Signet Relay Pool Protocol Tests (NPA-11) ===\n");

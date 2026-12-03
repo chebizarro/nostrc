@@ -884,7 +884,7 @@ static gboolean delivery_relay_deadline(void *data) {
   return G_SOURCE_CONTINUE; /* removed by the caller */
 }
 
-static void test_mgmt_delivery_result_json(const char *url) {
+static void test_mgmt_delivery_result_json(const char *url, bool accepted) {
   SignetRelayPoolConfig cfg = { .relays = &url, .n_relays = 1 };
   SignetRelayPool *pool = signet_relay_pool_new(&cfg);
   CHECK(pool);
@@ -912,8 +912,16 @@ static void test_mgmt_delivery_result_json(const char *url) {
     signet_secret_gfree(params);
     CHECK(json_object_has_member(ack, "result"));
     JsonObject *res = json_object_get_object_member(ack, "result");
-    CHECK(res && json_object_get_boolean_member(res, "delivered"));
-    CHECK(json_object_get_int_member(res, "delivery_expires_at") == 1752380123);
+    CHECK(res && json_object_has_member(res, "delivered"));
+    CHECK(json_object_get_boolean_member(res, "delivered") == accepted);
+    if (accepted) {
+      CHECK(json_object_get_int_member(res, "delivery_expires_at") == 1752380123);
+    } else {
+      CHECK(!json_object_has_member(res, "delivery_expires_at"));
+      CHECK(!g_strcmp0(json_object_get_string_member(res, "delivery_status"), "unconfirmed"));
+      CHECK(!g_strcmp0(json_object_get_string_member(ack, "code"),
+                       i == 0 ? "provisioned_delivery_unconfirmed" : "adopted_delivery_unconfirmed"));
+    }
     CHECK(g_strcmp0(json_object_get_string_member(res, "agent_id"), agent) == 0);
     CHECK(g_str_has_prefix(json_object_get_string_member(res, "bunker_uri"), "bunker://"));
     if (i == 1) {
@@ -941,8 +949,8 @@ int main(int argc, char **argv) {
     test_mgmt_result_json();
     return 0;
   }
-  if (argc == 3 && strcmp(argv[1], "--delivery-json") == 0) {
-    test_mgmt_delivery_result_json(argv[2]);
+  if (argc == 4 && strcmp(argv[1], "--delivery-json") == 0) {
+    test_mgmt_delivery_result_json(argv[2], !strcmp(argv[3], "accept"));
     return 0;
   }
 #endif
