@@ -882,10 +882,39 @@ static void test_close_answers_writes_when_not_connected(void) {
     printf("  [ok] closing a relay that is not connected answers its queued writes\n");
 }
 
+/* nostrc-e7ajy: libnostr's lws objects must not bind to the process-global
+ * lws log context this loopback server uses. Its refcount is unlocked in
+ * common lws builds (LWS_MAX_SMP 1): libnostr's context, vhost and wsis,
+ * created and destroyed on its service thread, raced the server thread's
+ * updates until lwsl_refcount_cx()'s assert(refcount) aborted. Run first,
+ * while the server is idle and before libnostr's (never destroyed) context
+ * exists. Creating it may add at most one global tag: some builds (Homebrew's
+ * lws 5.x) bind lws's internal "system" vhost globally, once, before the
+ * service thread starts; Ubuntu's 4.3.x adds none. Without a private log
+ * context the context, its default vhost and service wsis all bind there. */
+static void test_client_context_uses_private_log_cx(void) {
+#if defined(LWS_LIBRARY_VERSION_NUMBER) && LWS_LIBRARY_VERSION_NUMBER >= 4003000
+    struct lws_log_cx *shared = lwsl_context_get_cx(srv.ctx);
+    CHECK(shared);
+    int32_t before = shared->refcount;
+    /* Nothing listens on port 1: the context is created and the dial fails. */
+    NostrConnection *refused = nostr_connection_new("ws://127.0.0.1:1");
+    /* Release, not close: close leaves the channels to their owner. */
+    if (refused) nostr_connection_release(refused);
+    int32_t added = shared->refcount - before;
+    CHECK(added >= 0 && added <= 1);
+    printf("  [ok] libnostr's lws context keeps its own log context (%d global tag)\n", (int)added);
+#else
+    printf("  [skip] lws < 4.3 has no per-context log context\n");
+#endif
+}
+
 int main(void) {
     unsetenv("NOSTR_TEST_MODE"); /* the real network path */
     lws_set_log_level(LLL_ERR, NULL);
     server_start();
+
+    test_client_context_uses_private_log_cx();
 
     test_reconnect_releases_replaced_connection();
     test_release_frees_frames_never_written();

@@ -674,6 +674,25 @@ static lws_retry_bo_t g_retry_bo = {
  * client TLS init failed and every later connection with it. Keeping one
  * context also spares each reconnect a context + TLS re-init. */
 static struct lws_context *g_lws_context = NULL;
+
+/* nostrc-e7ajy: libnostr's own lws log context. A context created without
+ * info.log_cx binds to lws's process-global log context, and every wsi/vhost
+ * lifecycle tag adjusts that context's refcount without a lock unless lws is
+ * built with LWS_MAX_SMP > 1 (Ubuntu's 4.3.x and Homebrew's 5.x are not).
+ * Another lws context serviced on another thread in the same process (an
+ * embedded server, or the loopback relays in our tests) then races us on that
+ * counter: an update is lost and lwsl_refcount_cx()'s assert(refcount) aborts.
+ * A private log context keeps our counter on our threads alone (it is touched
+ * only on context creation, before the service thread starts, and on the
+ * service thread), and stops us rewriting the host's global log level. */
+#define NOSTR_LWS_LOG_LEVEL (LLL_USER | LLL_ERR | LLL_HEADER | LLL_CLIENT)
+#if defined(LWS_LIBRARY_VERSION_NUMBER) && LWS_LIBRARY_VERSION_NUMBER >= 4003000
+#define NOSTR_LWS_HAVE_LOG_CX 1
+static lws_log_cx_t g_nostr_lws_log_cx = {
+    .u.emit = lwsl_emit_stderr,
+    .lll_flags = NOSTR_LWS_LOG_LEVEL,
+};
+#endif
 static pthread_t g_lws_service_thread;
 static int g_lws_running = 0;
 static int g_lws_stopping = 0;
@@ -1161,8 +1180,6 @@ NostrConnection *nostr_connection_new_with_context(const char *url, GoContext *c
      * (nostrc-3pcgj). */
     priv_graveyard_reap();
 
-    lws_set_log_level(LLL_USER | LLL_ERR | LLL_HEADER | LLL_CLIENT , NULL);
-
     /* Phase 1: Alloc + parse (no lock) */
     NostrConnection *conn = calloc(1, sizeof(NostrConnection));
     NostrConnectionPrivate *priv = calloc(1, sizeof(NostrConnectionPrivate));
@@ -1234,6 +1251,9 @@ NostrConnection *nostr_connection_new_with_context(const char *url, GoContext *c
     context_info.ssl_client_options_set = SSL_OP_NO_TICKET;
     context_info.fd_limit_per_thread = 4096;
     context_info.pt_serv_buf_size = 32 * 1024;
+#ifdef NOSTR_LWS_HAVE_LOG_CX
+    context_info.log_cx = &g_nostr_lws_log_cx; /* nostrc-e7ajy */
+#endif
 
     pthread_mutex_lock(&g_lws_mutex);
     if (g_lws_stopping) {
@@ -1241,6 +1261,10 @@ NostrConnection *nostr_connection_new_with_context(const char *url, GoContext *c
         goto fail;
     }
     if (!g_lws_context) {
+#ifndef NOSTR_LWS_HAVE_LOG_CX
+        /* Pre-4.3 lws has only the global level: set it once, not per dial. */
+        lws_set_log_level(NOSTR_LWS_LOG_LEVEL, NULL);
+#endif
         g_lws_context = lws_create_context(&context_info);
         if (!g_lws_context) {
             pthread_mutex_unlock(&g_lws_mutex);
