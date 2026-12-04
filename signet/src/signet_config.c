@@ -7,6 +7,7 @@
  */
 
 #include "http_listen.h"
+#include "replay_cache_private.h"
 #include "secret_input.h"
 #include <sodium.h>
 #include "signet/signet_config.h"
@@ -298,7 +299,6 @@ void signet_config_clear(SignetConfig *cfg) {
  * negative INI integers previously wrapped into huge unsigned limits. */
 #define SIGNET_REPLAY_MAX_ENTRIES_LIMIT (4 * 1024 * 1024)
 #define SIGNET_REPLAY_MAX_TTL_SECONDS   (31 * 24 * 60 * 60)
-#define SIGNET_REPLAY_MAX_SKEW_SECONDS  (24 * 60 * 60)
 
 static int signet_config_get_bounded_int(GKeyFile *kf, const char *group,
                                          const char *key, int min, int max,

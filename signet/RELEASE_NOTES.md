@@ -31,6 +31,12 @@ Earlier 0.10.0 candidates must not be deployed:
 
 ### Incompatible pre-1.0 production changes
 
+- Signet persists admitted NIP-46 and management replay markers across daemon
+  restarts. A persistent store now refuses startup with explicit
+  `[replay] skew_seconds = 0`; set it to 1..86400 or omit it for the 120-second
+  default. Supported deployment preflight still requires 1..120. Cache-only
+  behavior is unchanged: zero disables the NIP-46 timestamp check and does not
+  provide replay protection through the 270-second stop rule (nostrc-17ggo).
 - When enabled, D-Bus TCP now binds to `127.0.0.1` instead of all IPv4
   interfaces. LAN deployments must set `[dbus] tcp_host` (or
   `SIGNET_DBUS_TCP_HOST`) explicitly. TCP `GetToken` and `GetSession` are now

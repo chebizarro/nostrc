@@ -3,7 +3,7 @@
  * test_replay_cache.c - Replay cache tests
  */
 
-#include "signet/replay_cache.h"
+#include "../src/replay_cache_private.h"
 
 #include "test_check.h"
 #include <stdio.h>
@@ -11,6 +11,7 @@
 #include <time.h>
 
 #include <glib.h>
+#include <glib/gstdio.h>
 
 static void test_replay_basic(void) {
   SignetReplayCacheConfig cfg = {
@@ -179,12 +180,69 @@ static void test_replay_ttl_covers_skew(void) {
   printf("test_replay_ttl_covers_skew: PASS\n");
 }
 
+static void test_durable_bounds_and_retirement(void) {
+  g_autofree char *dir = g_dir_make_tmp("signet-replay-XXXXXX", NULL);
+  CHECK(dir != NULL);
+  g_autofree char *path = g_build_filename(dir, "signet.db", NULL);
+  SignetStoreConfig store_cfg = {
+    .db_path = path,
+    .master_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  };
+  SignetStore *store = signet_store_open(&store_cfg);
+  CHECK(store != NULL);
+  SignetReplayCacheConfig cfg = {
+    .max_entries = 2, .max_entries_per_scope = 1, .ttl_seconds = 1,
+    .skew_seconds = 10, .refuse_when_full = true,
+  };
+  SignetReplayCache *self = signet_replay_cache_new(&cfg);
+  SignetReplayCache *grant = signet_replay_cache_new(&cfg);
+  int64_t now = 2000000000;
+  signet_replay_cache_attach(self, store, SIGNET_REPLAY_MGMT_SELF);
+  signet_replay_cache_attach(grant, store, SIGNET_REPLAY_MGMT_GRANT);
+  CHECK(signet_replay_check_and_mark_scoped(self, "alice", "one", now + 10, now) == SIGNET_REPLAY_OK);
+  CHECK(signet_replay_check_and_mark_scoped(self, "alice", "two", now, now) == SIGNET_REPLAY_FULL);
+  CHECK(signet_replay_check_and_mark_scoped(self, "bob", "three", now, now) == SIGNET_REPLAY_OK);
+  CHECK(signet_replay_check_and_mark_scoped(self, "carol", "four", now, now) == SIGNET_REPLAY_FULL);
+  CHECK(signet_replay_check_and_mark_scoped(grant, "alice", "one", now + 10, now) == SIGNET_REPLAY_DUPLICATE);
+  CHECK(signet_replay_check_and_mark_scoped(grant, "alice", "five", now, now) == SIGNET_REPLAY_OK);
+  signet_replay_cache_free(self);
+  signet_replay_cache_free(grant);
+  signet_store_close(store);
+
+  store = signet_store_open(&store_cfg);
+  CHECK(store != NULL);
+  self = signet_replay_cache_new(&cfg);
+  signet_replay_cache_attach(self, store, SIGNET_REPLAY_MGMT_SELF);
+  /* Quota did not evict anyone, and the TTL floor includes the last second
+   * that a future-dated event can pass skew. The full lane survives reopen. */
+  CHECK(signet_replay_check_and_mark_scoped(self, "alice", "one", now + 10, now + 20) == SIGNET_REPLAY_DUPLICATE);
+  CHECK(signet_replay_check_and_mark_scoped(self, "carol", "four", now + 20, now + 20) == SIGNET_REPLAY_FULL);
+  CHECK(signet_replay_check_and_mark_scoped(self, "carol", "four", now + 21, now + 21) == SIGNET_REPLAY_OK);
+  /* Old markers were pruned to admit `four`, but neither a clock rollback
+   * nor a wider skew can revive their authenticated timestamps. */
+  CHECK(signet_replay_check(self, "one", now + 10, now) == SIGNET_REPLAY_TOO_OLD);
+  signet_replay_cache_free(self);
+  cfg.skew_seconds = 30;
+  self = signet_replay_cache_new(&cfg);
+  signet_replay_cache_attach(self, store, SIGNET_REPLAY_MGMT_SELF);
+  CHECK(signet_replay_check(self, "one", now + 10, now + 21) == SIGNET_REPLAY_TOO_OLD);
+  signet_replay_cache_free(self);
+  signet_store_close(store);
+  for (const char *const *suffix = (const char *const[]){"-wal", "-shm", NULL};
+       *suffix; ++suffix) {
+    g_autofree char *sidecar = g_strconcat(path, *suffix, NULL);
+    if (g_file_test(sidecar, G_FILE_TEST_EXISTS)) CHECK(g_remove(sidecar) == 0);
+  }
+  CHECK(g_remove(path) == 0 && g_rmdir(dir) == 0);
+}
+
 int main(void) {
   test_replay_basic();
   test_replay_ttl();
   test_replay_skew();
   test_replay_scoped_refusal();
   test_replay_ttl_covers_skew();
+  test_durable_bounds_and_retirement();
   printf("All replay cache tests passed!\n");
   return 0;
 }

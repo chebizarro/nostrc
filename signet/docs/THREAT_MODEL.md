@@ -227,21 +227,34 @@ Mutations reach the store only through the ContextVM management handler:
   `test_enabled_replay_classes`, `test_gift_wrap_uses_rumor_time`,
   `test_replay_cache.c`). Residual: colluding authorized senders of one class
   can fill that class's cache and have its requests refused until their ids
-  expire (2 * skew); they cannot evict another class's cached ids. Caches are
-  RAM-only and keyed by delivered event id, not durable logical-operation id.
-  Rewrapping (by the original sender, SR-03) or re-signing can repeat a
-  logical mutation; JSON-RPC ids only correlate replies. On restart the daemon
-  resubscribes up to 49 hours back. A request processed shortly before
-  stopping can execute again after a short restart while its authenticated
-  timestamp still passes the 120-second skew. **Every start must follow at
-  least 270 seconds of downtime** (2 × 120 s skew + margin, so future-dated
-  requests inside the skew are covered). The deployment enforces this on every
-  supported start path — systemd start/`Restart=on-failure` (`RestartSec=275s`),
-  `release.sh`/restore, and unclean reboot (uptime ≥ 270 s) — and preflight
-  bounds `[replay] skew_seconds` to ≤ 120. A manual `docker compose up` or
-  `docker start` bypasses it, and across a clean reboot only wall time is
-  compared (SR-02). Online daily backup avoids a daily restart. Changing skew
-  requires reassessing this rule. It is not durable exactly-once protection.
+  expire (2 * skew); they cannot evict another class's cached ids.
+- **Replay across restart (SR-02)**: With a persistent store, NIP-46 and
+  admitted management requests record markers in the same keyed database used
+  for custody. The marker commits before execution; for a new NIP-46 pairing
+  it commits in the same transaction as token consumption and binding. A crash
+  may leave a marker for an operation that did not finish; it must not allow a
+  second execution. Markers use the NIP-46/direct event id or the authenticated
+  rumor id (gift wraps). Deduplication spans the budget lanes within each
+  protocol, so a change of sender class or rewrapping the same rumor does not
+  reset protection. Re-signing or creating a new rumor can repeat a logical
+  operation; JSON-RPC ids only correlate replies. Backend admission has its own
+  durable semantic command/op IDs. Markers expire only after their TTL and when
+  outside the skew window; a persisted retirement cutoff prevents expiry from
+  reviving events after clock rollback or widened skew. Standalone persistent
+  stores require `[replay] skew_seconds` in 1..86400 (default 120); zero is a
+  startup error because a finite marker TTL needs a bounded timestamp window.
+- **Stop rule**: Same-store restarts reject previously admitted events without
+  waiting out the skew window. Cache-only key stores have no durable markers;
+  they still require **at least 270 seconds of downtime** with a 120-second
+  maximum skew (2 × 120 s plus margin). Cache-only NIP-46 still accepts zero
+  skew as a way to disable timestamp checks; in that mode the stop rule cannot
+  protect NIP-46. Keep the same stop rule for the first
+  upgrade from code without durable markers, restores/replaced stores, and
+  rollbacks. The deployment still enforces it on supported starts — systemd
+  (`RestartSec=275s`), `release.sh`/restore, and unclean reboot (uptime ≥ 270 s).
+  Preflight requires `[replay] skew_seconds` in 1..120. Manual `docker compose up`
+  or `docker start` bypasses the deployment check; across a clean reboot that
+  check uses wall time. Changing skew requires reassessing the stop rule.
 - **Lost replies**: enqueue success, relay ACK and recipient receipt differ.
   Rejection/no ACK may republish an already-signed reply to another relay, not
   re-sign or re-execute the request (the W2 contract). A client timeout does not

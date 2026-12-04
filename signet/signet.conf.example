@@ -91,6 +91,9 @@ rate_limit_rpm = 0
 # Replay protection. ttl_seconds and max_entries apply to NIP-46 requests;
 # management requests must be within skew_seconds of Signet's clock (by their
 # authenticated created_at) and their ids are kept for 2 * skew_seconds.
+# Persistent stores require skew_seconds in 1..86400 (default 120).
+# Supported deployment preflight limits it to 1..120. Cache-only zero still
+# disables the NIP-46 time check; do not use zero with the 270-second stop rule.
 [replay]
 max_entries = 50000
 ttl_seconds = 600

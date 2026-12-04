@@ -467,6 +467,17 @@ if(COMMAND nostrc_describe_test)
            "${CMAKE_CURRENT_SOURCE_DIR}/test_relay_pool_wire.py")
 endif()
 
+add_test(NAME durable_replay_daemon COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/test_durable_replay_daemon.py
+  $<TARGET_FILE:signetd> $<TARGET_FILE:backend_admission_fixture>)
+set_tests_properties(durable_replay_daemon PROPERTIES TIMEOUT 45)
+if(COMMAND nostrc_describe_test)
+  nostrc_describe_test(durable_replay_daemon OWNER signet TARGETS signetd backend_admission_fixture
+    INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/test_durable_replay_daemon.py"
+           "${CMAKE_CURRENT_SOURCE_DIR}/test_backend_admission_daemon.py"
+           "${CMAKE_CURRENT_SOURCE_DIR}/test_relay_pool_wire.py")
+endif()
+
 add_test(NAME memory_hardening_daemon COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/test_memory_hardening_daemon.py $<TARGET_FILE:signetd>)
 set_tests_properties(memory_hardening_daemon PROPERTIES TIMEOUT 30)

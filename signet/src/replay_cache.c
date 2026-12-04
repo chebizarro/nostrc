@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: MIT
  *
- * replay_cache.c - In-memory replay protection (Phase 2 implementation).
+ * replay_cache.c - Replay protection with optional durable store markers.
  */
 
-#include "signet/replay_cache.h"
+#include "replay_cache_private.h"
+#include <sqlite3.h>
 
 #include <glib.h>
 #include <stdbool.h>
@@ -22,6 +23,8 @@ struct SignetReplayCache {
   uint32_t skew_seconds;
   size_t max_entries_per_scope;
   bool refuse_when_full;
+  SignetStore *store;
+  SignetReplayLane lane;
 
   /* scope -> number of cached ids charged to it (GUINT_TO_POINTER) */
   GHashTable *scope_counts;
@@ -181,6 +184,143 @@ static bool signet_replay_skew_check(const SignetReplayCache *c,
   return true;
 }
 
+void signet_replay_cache_attach(SignetReplayCache *c, SignetStore *store,
+                                SignetReplayLane lane) {
+  c->store = store;
+  c->lane = lane;
+}
+
+bool signet_replay_is_durable(const SignetReplayCache *c) {
+  return c && c->store;
+}
+
+static int replay_family(const SignetReplayCache *c) {
+  return c->lane <= SIGNET_REPLAY_NIP46_UNPAIRED ? 1 : 2;
+}
+
+static SignetReplayResult replay_store_error(sqlite3 *db) {
+  if (db) g_warning("[signet] durable replay operation failed: %s", sqlite3_errmsg(db));
+  return SIGNET_REPLAY_INVALID;
+}
+
+static SignetReplayResult replay_check_db(SignetReplayCache *c, sqlite3 *db,
+    const char *id, int64_t created_at, int64_t now) {
+  sqlite3_stmt *st = NULL;
+  int rc = sqlite3_prepare_v2(db,
+      "SELECT 1 FROM replay_markers WHERE family=?1 AND event_id=?2 "
+      "UNION ALL SELECT 2 FROM replay_retirement WHERE family=?1 AND retired_through>=?3 "
+      "LIMIT 1;", -1, &st, NULL);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_int(st, 1, replay_family(c));
+  if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 2, id, -1, SQLITE_STATIC);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 3, created_at);
+  if (rc == SQLITE_OK) rc = sqlite3_step(st);
+  SignetReplayResult result = SIGNET_REPLAY_INVALID;
+  if (rc == SQLITE_ROW) {
+    result = sqlite3_column_int(st, 0) == 1 ? SIGNET_REPLAY_DUPLICATE : SIGNET_REPLAY_TOO_OLD;
+  } else if (rc == SQLITE_DONE) {
+    signet_replay_skew_check(c, created_at, now, &result);
+  } else {
+    result = replay_store_error(db);
+  }
+  sqlite3_finalize(st);
+  return result;
+}
+
+SignetReplayResult signet_replay_check(SignetReplayCache *c, const char *id,
+                                       int64_t created_at, int64_t now) {
+  if (!signet_replay_is_durable(c) || !c->skew_seconds || !id || !*id || strlen(id) > 256 ||
+      now <= 0 || now > INT64_MAX - c->ttl_seconds)
+    return SIGNET_REPLAY_INVALID;
+  sqlite3 *db = signet_store_get_db(c->store);
+  return db ? replay_check_db(c, db, id, created_at, now) : SIGNET_REPLAY_INVALID;
+}
+
+/* Retirement and deletion are atomic. Even if the operator widens the
+ * skew window or the clock moves backwards, a retired event stays too old.
+ * A previously recorded expiry is never shortened by a config change. */
+static bool replay_prune_db(SignetReplayCache *c, sqlite3 *db, int64_t now) {
+  const char *sql[] = {
+    "INSERT INTO replay_retirement(family,retired_through) "
+    "SELECT ?1, MAX(created_at) FROM replay_markers "
+    "WHERE family=?1 AND expires_at<?2 AND created_at<?3 HAVING COUNT(*)>0 "
+    "ON CONFLICT(family) DO UPDATE SET retired_through="
+    "MAX(retired_through,excluded.retired_through);",
+    "DELETE FROM replay_markers WHERE family=?1 AND expires_at<?2 AND created_at<?3;",
+  };
+  for (size_t i = 0; i < G_N_ELEMENTS(sql); ++i) {
+    sqlite3_stmt *st = NULL;
+    int rc = sqlite3_prepare_v2(db, sql[i], -1, &st, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_int(st, 1, replay_family(c));
+    if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 2, now);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 3, now - c->skew_seconds);
+    if (rc == SQLITE_OK) rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return false;
+  }
+  return true;
+}
+
+/* Prepared and stepped under the writer transaction; other connections
+ * cannot race either quota or the duplicate check with the insertion. */
+static SignetReplayResult replay_mark_db(SignetReplayCache *c, sqlite3 *db,
+    const char *sender, const char *id, int64_t created_at, int64_t now) {
+  if (!c->skew_seconds) return SIGNET_REPLAY_INVALID;
+  if (!replay_prune_db(c, db, now)) return replay_store_error(db);
+  SignetReplayResult result = replay_check_db(c, db, id, created_at, now);
+  if (result != SIGNET_REPLAY_OK) return result;
+
+  sqlite3_stmt *st = NULL;
+  int rc = sqlite3_prepare_v2(db,
+      "INSERT INTO replay_markers(family,event_id,lane,sender,created_at,expires_at) "
+      "SELECT ?1,?2,?3,?4,?5,?6 "
+      "WHERE (SELECT COUNT(*) FROM replay_markers WHERE lane=?3)<?7 "
+      "AND (?8=0 OR (SELECT COUNT(*) FROM replay_markers WHERE lane=?3 AND sender=?4)<?8);",
+      -1, &st, NULL);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_int(st, 1, replay_family(c));
+  if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 2, id, -1, SQLITE_STATIC);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_int(st, 3, c->lane);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 4, sender ? sender : "", -1, SQLITE_STATIC);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 5, created_at);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 6, now + c->ttl_seconds);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 7, (int64_t)c->max_entries);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 8, (int64_t)c->max_entries_per_scope);
+  if (rc == SQLITE_OK) rc = sqlite3_step(st);
+  result = rc == SQLITE_DONE
+      ? (sqlite3_changes(db) == 1 ? SIGNET_REPLAY_OK : SIGNET_REPLAY_FULL)
+      : replay_store_error(db);
+  sqlite3_finalize(st);
+  return result;
+}
+
+SignetReplayResult signet_replay_mark_in_connect_tx(SignetReplayCache *c,
+    const char *sender, const char *id, int64_t created_at, int64_t now) {
+  sqlite3 *db = signet_store_get_db(c->store);
+  if (!db || sqlite3_get_autocommit(db)) return replay_store_error(db);
+  return replay_mark_db(c, db, sender, id, created_at, now);
+}
+
+static SignetReplayResult replay_mark_durable(SignetReplayCache *c,
+    const char *sender, const char *id, int64_t created_at, int64_t now) {
+  if (now <= 0 || now > INT64_MAX - c->ttl_seconds) return SIGNET_REPLAY_INVALID;
+  sqlite3 *db = signet_store_get_db(c->store);
+  if (!db) return SIGNET_REPLAY_INVALID;
+  sqlite3_mutex *mu = sqlite3_db_mutex(db);
+  sqlite3_mutex_enter(mu);
+  SignetReplayResult result = SIGNET_REPLAY_INVALID;
+  if (sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) == SQLITE_OK) {
+    result = replay_mark_db(c, db, sender, id, created_at, now);
+    if (result == SIGNET_REPLAY_INVALID ||
+        sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
+      if (result != SIGNET_REPLAY_INVALID) result = replay_store_error(db);
+      (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    }
+  } else {
+    result = replay_store_error(db);
+  }
+  sqlite3_mutex_leave(mu);
+  return result;
+}
+
 SignetReplayResult signet_replay_check_and_mark(SignetReplayCache *c,
                                                 const char *event_id_hex,
                                                 int64_t event_created_at,
@@ -202,6 +342,8 @@ SignetReplayResult signet_replay_check_and_mark_scoped(SignetReplayCache *c,
    * An overlong id is malformed input, so fail closed rather than admit it. */
   if (strlen(event_id_hex) > 256) return SIGNET_REPLAY_INVALID;
   if (scope && strlen(scope) > 256) return SIGNET_REPLAY_INVALID;
+  if (signet_replay_is_durable(c))
+    return replay_mark_durable(c, scope, event_id_hex, event_created_at, now);
 
   g_mutex_lock(&c->mu);
 

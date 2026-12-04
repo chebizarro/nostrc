@@ -24,7 +24,7 @@
 #include "memory_hardening.h"
 #include "signet/config_reload.h"
 #include "signet/audit_logger.h"
-#include "signet/replay_cache.h"
+#include "replay_cache_private.h"
 #include "signet/key_store.h"
 #include "signet/policy_store.h"
 #include "signet/policy_engine.h"
@@ -656,6 +656,16 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  /* A finite durable TTL requires a timestamp window. Detect the same
+   * persistent-store selection as signet_key_store_new, before any writes. */
+  if (db_key && db_key[0] && cfg.db_path[0] && !cfg.replay_skew_seconds) {
+    fprintf(stderr, "signetd: configuration error: [replay] skew_seconds must be "
+                    "in 1..%d with a persistent store\n", SIGNET_REPLAY_MAX_SKEW_SECONDS);
+    sodium_free(db_key);
+    signet_config_clear(&cfg);
+    return 1;
+  }
+
   /* 1) Audit logger */
   SignetAuditLoggerConfig audit_cfg = {
     .path = cfg.audit_path,
@@ -750,6 +760,8 @@ int main(int argc, char **argv) {
   }
 #endif
   SignetStore *base_store = signet_key_store_get_store(keys);
+  signet_replay_cache_attach(replay, base_store, SIGNET_REPLAY_NIP46_BOUND);
+  signet_replay_cache_attach(replay_unpaired, base_store, SIGNET_REPLAY_NIP46_UNPAIRED);
 
   /* Bootstrap seed for a database that has never carried provisioner policy.
    * From the first seed onward the persisted set is the source of truth for

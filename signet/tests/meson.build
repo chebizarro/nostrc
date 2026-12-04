@@ -538,6 +538,10 @@ endif
     timeout: 45,
   )
 
+test('durable_replay_daemon', find_program('python3'),
+  args: [files('test_durable_replay_daemon.py'), signetd_exe, backend_admission_fixture],
+  timeout: 45)
+
 # Same deallocation-boundary regression as CMake; compile real management code.
 test_secret_json = executable('test_secret_json',
   'test_secret_json.c', '../src/secret_json.c',
