@@ -2,16 +2,21 @@
 
 ## 0.10.0 (Unreleased)
 
-Release candidate `signet-v0.10.0-rc.5` was published on 2026-12-03 from
-`8fb9a5fcb` (release run 47026010430):
-`ghcr.io/chebizarro/nostrc-signet@sha256:252a17d8fd5eb58dd5f03632800deb6bb2cc9cbdd17899a18977a30ebd710362`
-(default) and `@sha256:85b2d48153a925b4347133d314569f1194ab7ef2269b338aac24c726120f6a90`
+Release candidate `signet-v0.10.0-rc.6` was published on 2026-12-04 from
+`5485180e0` (release run 47417687691):
+`ghcr.io/chebizarro/nostrc-signet@sha256:291ba126a083d5580d782a11e7f082001dedba8410e36ed41a1586ad5c5eb8a4`
+(default) and `@sha256:b41752e0b5a3bcccff4b06576a003ada091a7a02d86f204f8888f0e9b6ca6d1e`
 (passkeys), both with verified SLSA provenance and SPDX SBOM attestations. It has
 not been drilled on a Droplet; do not promote it before the deployment drills
 are rerun (nostrc-yen1w).
 
 Earlier 0.10.0 candidates must not be deployed:
 
+- `signet-v0.10.0-rc.5` (`8fb9a5fcb`, published 2026-12-03, default
+  `@sha256:252a17d8fd5e…`, passkeys `@sha256:85b2d48153a9…`): lacks durable replay
+  protection (nostrc-17ggo), relay OK confirmation and readiness freshness
+  (nostrc-e1ipc, nostrc-4mcbw), and receive backpressure (nostrc-wrssm); its CVE
+  exceptions expire 2026-12-08.
 - `signet-v0.10.0-rc.4` (`97f2fcf6a`, published 2026-11-30, default
   `@sha256:764192ef1781…`, passkeys `@sha256:ef8b9181543a…`): a live NIP-46
   subscription can stop delivering after a relay reconnect when a stored event is
