@@ -298,8 +298,12 @@ if EXTRA_INPUT=../docs/new-input.cmake check_inputs > "$tmp/out" 2>&1; then
     fail "an input outside SANITIZER_BUILD_PATHS passed"
 fi
 grep -q '^  docs/new-input.cmake$' "$tmp/out" || fail "the uncovered input is not named: $(cat "$tmp/out")"
-for path in gnome/nostr-homed/src/w.c libvault-marmot/src/carrier.c \
-    Testing/tests/new-test.c libhanami/src/hanami.c libvault-extra/src/x.c; do
+for path in Testing/tests/test_mock_relay.c examples/json_provider_demo.c examples/relay_smoke.c \
+    libvault-marmot/src/carrier.c libhanami/src/hanami.c tools/test_relay_eose.c; do
+    EXTRA_INPUT="../$path" check_inputs > "$tmp/out" 2>&1 ||
+        fail "check-inputs rejected default-build input $path: $(cat "$tmp/out")"
+done
+for path in gnome/nostr-homed/src/w.c libvault-extra/src/x.c tools/test_relay_eose.c.bak; do
     if EXTRA_INPUT="../$path" check_inputs > /dev/null 2>&1; then
         fail "$path (not in the list) passed"
     fi
