@@ -136,12 +136,10 @@ int main(void) {
         }
     }
 
-    // Ensure at least one EOSE observed eventually
-    void *sig = NULL;
-    GoContext *rx_eose = ctx_with_timeout_ms(500);
-    int rc_eose = go_channel_receive_with_context(sub->end_of_stored_events, &sig, rx_eose);
-    go_context_free(rx_eose);
-    assert(rc_eose == 0 || rc_eose == -1); // it's fine if drained already
+    /* Overflow invalidates earlier EOSEs. This synthetic producer has no
+     * relay to send a new boundary, so publish it explicitly after the burst. */
+    nostr_subscription_dispatch_eose(sub);
+    assert(go_channel_try_receive(sub->end_of_stored_events, NULL) == 0);
 
     // NOTICE handler should have been called at least once during the run
     assert(atomic_load(&notice_count) > 0);

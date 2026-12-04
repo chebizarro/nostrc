@@ -476,6 +476,14 @@ if(LIBNOSTR_BUILD_TESTS)
   target_include_directories(test_reconnect_same_second PRIVATE include src)
   add_test(NAME libnostr_reconnect_same_second COMMAND test_reconnect_same_second)
   set_tests_properties(libnostr_reconnect_same_second PROPERTIES TIMEOUT 60)
+  # The Signet test tree registers these when present, to match its Meson
+  # suite. Keep the regressions runnable in a libnostr-only configuration.
+  if(NOT BUILD_TESTING OR NOT SIGNET_ENABLE OR NOT EXISTS "${CMAKE_SOURCE_DIR}/signet/CMakeLists.txt")
+    add_test(NAME libnostr_queue_overflow COMMAND test_reconnect_same_second overflow)
+    add_test(NAME libnostr_rx_backpressure COMMAND test_reconnect_same_second backpressure)
+    set_tests_properties(libnostr_queue_overflow libnostr_rx_backpressure PROPERTIES
+      TIMEOUT 45 LABELS "libnostr;integration")
+  endif()
 
   # nostrc-7i6w: NIP-42 session and pool CLOSED recovery against a private
   # in-process AUTH-required relay (loopback libwebsockets). No public relays.
@@ -552,6 +560,22 @@ if(LIBNOSTR_BUILD_TESTS)
   target_include_directories(test_connection_teardown_stress PRIVATE include src)
   add_test(NAME libnostr_connection_teardown_stress COMMAND test_connection_teardown_stress)
   set_tests_properties(libnostr_connection_teardown_stress PROPERTIES TIMEOUT 120)
+
+  # nostrc-wrssm: a close the service thread never took still frees its WSI
+  # at nostr_connection_shutdown(), including a socketless one between DNS
+  # retries. The leak shows under LeakSanitizer. Linux only: the test
+  # interposes getaddrinfo() from the executable (ELF symbol interposition).
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(test_connection_shutdown_close tests/test_connection_shutdown_close.c)
+    target_link_libraries(test_connection_shutdown_close PRIVATE ${_nostr_internal_test_lib}
+      Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(test_connection_shutdown_close PRIVATE include src)
+    if(COMMAND apply_sanitizers)
+      apply_sanitizers(test_connection_shutdown_close)
+    endif()
+    add_test(NAME libnostr_connection_shutdown_close COMMAND test_connection_shutdown_close)
+    set_tests_properties(libnostr_connection_shutdown_close PROPERTIES TIMEOUT 30 LABELS "libnostr")
+  endif()
 
   # nostrc-pnc7: explicit "limit":0 is preserved through parse/serialize/REQ.
   add_executable(test_filter_limit_zero tests/test_filter_limit_zero.c)
@@ -674,6 +698,8 @@ if(COMMAND nostrc_describe_test)
       "libnostr_event_validation|test_event_validation" "libnostr_networking_audit|test_networking_audit"
       "libnostr_subscription_dispatch|test_subscription_dispatch"
       "libnostr_reconnect_same_second|test_reconnect_same_second"
+      "libnostr_queue_overflow|test_reconnect_same_second"
+      "libnostr_rx_backpressure|test_reconnect_same_second"
       "libnostr_relay_handshake|test_relay_handshake"
       "libnostr_relay_callback_lifetime|test_relay_callback_lifetime"
       "libnostr_relay_write_unsent|test_relay_write_unsent"

@@ -558,12 +558,21 @@ bool nostr_relay_is_connected(NostrRelay *relay) {
              * Note: This returns true even before WebSocket handshake completes,
              * which allows messages to be queued for sending. The handshake
              * completes asynchronously and messages are sent once established. */
-            connected = (relay->connection->priv->wsi != NULL);
+            connected = relay->connection->priv->wsi != NULL &&
+                        !atomic_load(&relay->connection->priv->recv_overflow);
         }
         nsync_mu_unlock(&relay->connection->priv->mutex);
     }
     nsync_mu_unlock(&relay->priv->mutex);
     return connected;
+}
+
+uint64_t nostr_relay_get_queue_overflows(NostrRelay *relay) {
+    if (!relay || !relay->priv) return 0;
+    nsync_mu_lock(&relay->priv->mutex);
+    uint64_t count = relay->priv->queue_overflows;
+    nsync_mu_unlock(&relay->priv->mutex);
+    return count;
 }
 
 bool nostr_relay_is_established(NostrRelay *relay) {
@@ -722,7 +731,7 @@ static void relay_connection_unlease(NostrRelay *r, NostrConnection *conn) {
 /* nostrc-xfjg: releases @conn, which the caller has taken out of
  * relay->connection under the mutex. Closing its channels wakes a writer
  * blocked on a full send channel and a reader waiting for a frame; once no
- * writer holds a lease, nostr_connection_release() detaches, drains and frees
+ * user holds a lease, nostr_connection_release() detaches, drains and frees
  * both channels and hands the WSI to the service thread. Every path that drops
  * a published connection comes here: nostr_relay_close(), relay_free_impl()
  * and a reconnect (which used to only close the old connection and leave its
@@ -1490,9 +1499,7 @@ static void *message_loop(void *arg) {
      * silently dropped kind:0 profiles, kind:3 contacts, and kind:10002 relay
      * lists that exceeded 4KB, triggering spurious reconnects and channel backpressure. */
     char *buf = malloc(131072);
-    char *priority_buf = malloc(131072);
-    if (!buf || !priority_buf) {
-        free(buf); free(priority_buf);
+    if (!buf) {
         if (ctx) go_context_unref(ctx);
         relay_message_loop_retire(r, NULL);
         go_wait_group_done(&r->priv->workers);
@@ -1501,54 +1508,32 @@ static void *message_loop(void *arg) {
     const size_t buf_size = 131072;
     Error *err = NULL;
     uint64_t msg_count = 0;
-    int has_priority = 0;
     bool context_canceled = false;  /* Track if context was canceled (vs connection lost) */
 
     uint64_t observed_installation = 0;
 read_again:
     /* Outer loop for reconnection (nostrc-4du) */
     for (;;) {
+        bool overflow = false;
         /* Inner loop: process messages while connected */
         for (;;) {
             nsync_mu_lock(&r->priv->mutex);
             NostrConnection *conn = r->connection;
             observed_installation = r->priv->connection_installation;
+            if (conn) conn->priv->relay_leases++;
             nsync_mu_unlock(&r->priv->mutex);
             if (!conn) break;
 
-            // Validate connection's recv_channel before use to prevent use-after-free
-            // during shutdown or reconnection. The channel may be freed by another thread.
-            GoChannel *recv_ch = conn->recv_channel;
-            if (!recv_ch || recv_ch->magic != GO_CHANNEL_MAGIC) {
-                if (shutdown_dbg_enabled()) fprintf(stderr, "[shutdown] message_loop: recv_channel invalid, breaking\n");
+            buf[0] = '\0';
+            nostr_connection_read_message(conn, ctx, buf, buf_size, &err);
+            overflow = atomic_load(&conn->priv->recv_overflow);
+            relay_connection_unlease(r, conn);
+            if (err || overflow) {
+                if (err) free_error(err);
+                err = NULL;
                 break;
             }
-
-            // Check for priority message first if we have one pending
-            if (has_priority) {
-                strcpy(buf, priority_buf);
-                has_priority = 0;
-            } else {
-                // Validate context before use - exit if context is invalid/freed
-                if (!ctx->done || ctx->done->magic != GO_CHANNEL_MAGIC) {
-                    if (shutdown_dbg_enabled()) fprintf(stderr, "[shutdown] message_loop: context invalid, exiting\n");
-                    context_canceled = true;
-                    break;
-                }
-                // Check if context is canceled (relay is being closed)
-                if (go_context_is_canceled(ctx)) {
-                    context_canceled = true;
-                    break;
-                }
-                // Read next message
-                nostr_connection_read_message(conn, ctx, buf, buf_size, &err);
-                if (err) {
-                    free_error(err);
-                    err = NULL;
-                    break;
-                }
-                if (buf[0] == '\0') continue;
-            }
+            if (buf[0] == '\0') continue;
         
         msg_count++;
 
@@ -1658,48 +1643,30 @@ read_again:
                                  env->event->kind, pk, canonical_id);
                         relay_debug_emit(r, tmp);
                     }
-                    /* Producer-side rate limiting (nostrc-7u2):
-                     * Check queue pressure before dispatching.
-                     * - Critical events (DMs, zaps, mentions) always dispatched
-                     * - Low priority events (reactions) dropped under extreme pressure
-                     * - Throttle (sleep) when queue is filling up */
-                    uint32_t util = nostr_subscription_get_queue_utilization(subscription);
-                    NostrEventPriority priority = nostr_event_get_priority(env->event, NULL);
-
-                    /* Under extreme pressure (>95%), drop low priority events */
-                    if (util > 95 && priority == NOSTR_EVENT_PRIORITY_LOW) {
-                        nostr_metric_counter_add("event_drop_backpressure", 1);
-                        nostr_rl_log(NLOG_DEBUG, "relay", "drop low-priority event: queue %u%% full", util);
-                        /* Event dropped - will be freed by envelope cleanup */
+                    /* Pin this socket while a full delivery queue waits for
+                     * the ordered drain. Never hold the relay mutex across
+                     * delivery, or wait on the LWS service thread. */
+                    nsync_mu_lock(&r->priv->mutex);
+                    NostrConnection *delivery_conn =
+                        observed_installation == r->priv->connection_installation ? r->connection : NULL;
+                    if (delivery_conn) delivery_conn->priv->relay_leases++;
+                    nsync_mu_unlock(&r->priv->mutex);
+                    /* All EVENTs go through the same admission path, including
+                     * low-priority kinds. Queue pressure is not a filter. */
+                    if (record_metrics) {
+                        nostr_metric_timer t_dispatch = {0};
+                        nostr_metric_timer_start(&t_dispatch);
+                        overflow = nostr_subscription_dispatch_wire_event(subscription, env->event,
+                                                                         delivery_conn, ctx);
+                        NOSTR_METRIC_HISTOGRAM(h_event_dispatch_ns, "event_dispatch_ns");
+                        nostr_metric_timer_stop(&t_dispatch, h_event_dispatch_ns);
+                        nostr_metric_counter_add("event_dispatch_sampled", metrics_sample_rate);
                     } else {
-                        /* nostrc-b0h: REMOVED per-event usleep() throttle.
-                         * Throttling via sleep blocks the message_loop fiber/thread,
-                         * preventing ALL events (including critical ones) from being
-                         * processed during the sleep. Queue-based backpressure
-                         * (the drop path above) is the correct mechanism.
-                         * The throttle metric is still tracked for observability. */
-                        if (priority != NOSTR_EVENT_PRIORITY_CRITICAL) {
-                            uint64_t delay_us = nostr_subscription_get_throttle_delay_us(subscription);
-                            if (delay_us > 0) {
-                                nostr_metric_counter_add("relay_throttle_applied", 1);
-                                /* Previously: usleep(delay_us) — removed.
-                                 * Throttle is now advisory-only. */
-                            }
-                        }
-
-                        if (record_metrics) {
-                            nostr_metric_timer t_dispatch = {0};
-                            nostr_metric_timer_start(&t_dispatch);
-                            nostr_subscription_dispatch_event(subscription, env->event);
-                            NOSTR_METRIC_HISTOGRAM(h_event_dispatch_ns, "event_dispatch_ns");
-                            nostr_metric_timer_stop(&t_dispatch, h_event_dispatch_ns);
-                            nostr_metric_counter_add("event_dispatch_sampled", metrics_sample_rate);
-                        } else {
-                            nostr_subscription_dispatch_event(subscription, env->event);
-                        }
-                        // ownership passed to subscription; avoid double free
-                        env->event = NULL;
+                        overflow = nostr_subscription_dispatch_wire_event(subscription, env->event,
+                                                                         delivery_conn, ctx);
                     }
+                    if (delivery_conn) relay_connection_unlease(r, delivery_conn);
+                    env->event = NULL;
                     nostr_subscription_unref(subscription);
                 }
             } else if (subscription) {
@@ -1717,7 +1684,34 @@ read_again:
         }
 
         nostr_envelope_free(envelope);
+        if (overflow) break;
         }  /* end inner message processing loop */
+
+        if (overflow) {
+            /* Start recovery on a new socket: an EOSE buffered by the old
+             * stream must not be mistaken for the recovery REQ's EOSE. */
+            nsync_mu_lock(&r->priv->mutex);
+            bool replaced = observed_installation != r->priv->connection_installation;
+            NostrConnection *broken = replaced ? NULL : r->connection;
+            r->priv->queue_overflows++;
+            RefireCollector invalidated = {0};
+            if (!replaced) {
+                invalidated = relay_snapshot_subscriptions(r);
+                r->connection = NULL;
+            }
+            nsync_mu_unlock(&r->priv->mutex);
+            nostr_metric_counter_add("relay_queue_overflows", 1);
+            if (replaced) continue;
+            for (size_t i = 0; i < invalidated.count; i++) {
+                NostrSubscription *sub = invalidated.entries[i].sub;
+                nostr_subscription_invalidate_eose(sub);
+                nostr_subscription_unref(sub);
+            }
+            free(invalidated.entries);
+            relay_set_state(r, NOSTR_RELAY_STATE_DISCONNECTED);
+            relay_fail_pending_ok(r, "relay delivery queue overflow before OK");
+            relay_retire_connection(r, broken);
+        }
 
         /* ================================================================
          * Reconnection logic (nostrc-4du)
@@ -1806,7 +1800,6 @@ read_again:
         /* Attempt reconnection */
         if (relay_attempt_reconnect(r)) {
             /* Success! Reset counters and continue processing messages */
-            has_priority = 0;
             msg_count = 0;
             continue;  /* back to outer loop -> inner loop */
         }
@@ -1820,12 +1813,10 @@ read_again:
     /* The publisher saw an active reader and deliberately did not spawn one.
      * Adopt its connection under the same mutex instead of orphaning it. */
     if (!relay_message_loop_retire(r, &observed_installation)) {
-        has_priority = 0;
         goto read_again;
     }
     if (shutdown_dbg_enabled()) fprintf(stderr, "[shutdown] message_loop: exit\n");
     free(buf);
-    free(priority_buf);
     go_context_unref(ctx);  // Release context reference (nostrc-0q4)
     go_wait_group_done(&r->priv->workers);  // Use local 'r', not freed 'arg'
     return NULL;

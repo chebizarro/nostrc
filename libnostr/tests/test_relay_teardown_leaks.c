@@ -840,17 +840,19 @@ static void test_reconnect_adopts_without_lease_wait(void) {
     /* B's handshake completes: the writer drains and every write is answered. */
     atomic_store(&srv.paused, false);
     CHECK(nostr_relay_wait_established(relay, 10000, &err));
-    WAIT_FOR(relay_connection_leases(relay) == 0 &&
-             go_channel_get_depth(relay->priv->write_queue) == 0);
+    /* A live reader keeps a lease while waiting for frames. Each answer
+     * comes after the writer releases its lease, so wait for those instead. */
     for (int i = 0; i < N; i++) {
         void *got = (void *)1;
         WAIT_FOR(go_channel_get_depth(answers[i]) == 1 || go_channel_is_closed(answers[i]));
         CHECK(go_channel_try_receive(answers[i], &got) == 0 && got == NULL);
         nostr_relay_write_answer_release(answers[i]);
     }
+    CHECK(go_channel_get_depth(relay->priv->write_queue) == 0);
     nostr_relay_test_set_reconnect_hook(NULL, NULL);
-    nostr_relay_free(relay);
+    CHECK(nostr_relay_close(relay, &err) && !err);
     CHECK(nostr_connection_unreleased_count() == base);
+    nostr_relay_free(relay);
     WAIT_FOR(atomic_load(&srv.open) == 0);
     printf("  [ok] a reconnect adopts a published connection without a lease wait\n");
 }

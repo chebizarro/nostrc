@@ -148,6 +148,7 @@ typedef struct {
   uint64_t nip46_reply_ack_reject;
   uint64_t nip46_reply_ack_timeout;
   uint64_t nip46_reply_ack_transport_aborted;
+  uint64_t relay_queue_overflows;
 } SignetHealthSnapshot;
 
 /* Ready only when the signer can serve its authoritative Nostr request path:

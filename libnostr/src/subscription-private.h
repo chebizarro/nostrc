@@ -94,6 +94,8 @@ typedef struct _SubscriptionPrivate {
     SeenCursorEvents *seen_events;
     bool deliver_duplicates; /* opt-in RPC response replay, guarded by sub_mutex */
     unsigned recovery_window; /* seconds; consumer owns admission/dedup, guarded by sub_mutex */
+    uint64_t queue_overflows; /* guarded by sub_mutex */
+    int64_t overflow_since; /* oldest missed timestamp, or INT64_MAX when clear */
     bool refired; /* the current REQ may replay delivered IDs, guarded by sub_mutex */
     CancelFunc cancel;
 
@@ -107,6 +109,8 @@ typedef struct _SubscriptionPrivate {
      * All fields below are guarded by sub_mutex. The retained wake channel holds
      * no pool pointer and may safely outlive the pool while a sub is retained. */
     GoChannel *ordered_notify;
+    GoChannel *ordered_drained; /* coalesced low-water notification, lazy */
+    bool ordered_waiting_for_drain;
     uint64_t ordered_enqueued;
     uint64_t ordered_consumed;
     uint64_t ordered_generation;
@@ -145,7 +149,12 @@ typedef struct _SubscriptionPrivate {
 struct NostrSubscription; /* forward */
 struct NostrSubscription *nostr_subscription_new(NostrRelay *relay, NostrFilters *filters);
 void *nostr_subscription_start(void *arg);
-void nostr_subscription_dispatch_event(struct NostrSubscription *sub, NostrEvent *event);
+/* Consumes event; true means a full delivery queue broke continuity. */
+bool nostr_subscription_dispatch_event(struct NostrSubscription *sub, NostrEvent *event);
+struct _NostrConnection;
+bool nostr_subscription_dispatch_wire_event(struct NostrSubscription *sub, NostrEvent *event,
+                                             struct _NostrConnection *conn, GoContext *relay_ctx);
+void nostr_subscription_invalidate_eose(struct NostrSubscription *sub);
 void nostr_subscription_dispatch_eose(struct NostrSubscription *sub);
 
 /* Internal ordered consumption for SimplePool only. One consumer per managed

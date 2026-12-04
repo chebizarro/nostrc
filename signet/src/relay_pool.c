@@ -51,6 +51,7 @@ struct SignetRelayPool {
   GHashTable *sources;      /* source ID -> GSource, owns references */
   uint64_t watch_serial;
   SignetReplyAckStats reply_acks;
+  uint64_t queue_overflows;
   unsigned live_diag_budget; /* mutex-held, fixed nonsecret codes only */
   uint64_t nip46_undelivered;
   SignetSubscriptionCallback on_subscription;
@@ -203,6 +204,8 @@ struct RelayState {
   gboolean closed_unreported;
   NostrSubscription *required;
   gboolean ready;
+  uint64_t observed_queue_overflows; /* protected by rp->mu */
+  gboolean recovering_overflow; /* protected by rp->mu; cleared by current EOSE */
   GHashTable *boundaries;     /* open REQ (owned ref) -> gint64 EOSE time on this connection */
   gboolean auth_pending;
   uint64_t subscription_revision;
@@ -698,8 +701,14 @@ static void relay_changed(NostrRelay *relay, NostrRelayConnectionState old_state
   g_mutex_lock(&rp->mu);
   if (!rp->stopping && !rp->disposing && s->attached &&
       nostr_relay_get_connection_state(relay) == state) {
+    uint64_t overflows = nostr_relay_get_queue_overflows(relay);
+    uint64_t delta = overflows - s->observed_queue_overflows;
+    s->observed_queue_overflows = overflows;
+    rp->queue_overflows += delta;
+    if (delta) s->recovering_overflow = TRUE;
     if (state != NOSTR_RELAY_STATE_CONNECTED) aborted = take_aborted_watches(s);
-    notify_locked(s, state == NOSTR_RELAY_STATE_CONNECTED ? "CONNECTED" : "DISCONNECTED", NULL);
+    notify_locked(s, state == NOSTR_RELAY_STATE_CONNECTED ? "CONNECTED" : "DISCONNECTED",
+                  delta ? "local delivery queue overflow" : NULL);
     /* libnostr owns reconnect refire/reconcile. The delivering REQ is
      * captured at EOSE/CLOSED, even if it did not exist at CONNECTED. */
   }
@@ -857,6 +866,9 @@ static void subscription_changed(NostrRelay *relay, const char *state,
                        nostr_subscription_is_eosed(s->required);
     gboolean newly_ready = ready && !s->ready;
     s->ready = ready;
+    if (ready && !strcmp(state, "EOSE") &&
+        nostr_simple_pool_get_callback_live_since(rp->pool) > 0)
+      s->recovering_overflow = FALSE;
     g_mutex_unlock(&s->mu);
     if ((!strcmp(state, "EOSE") && newly_ready) || (!strcmp(state, "CLOSED") && closed))
       notify_locked(s, state, reason);
@@ -1362,6 +1374,14 @@ static int publish_delivery(SignetRelayPool *rp, const char *json,
 int signet_relay_pool_publish_reply(SignetRelayPool *rp, const char *json) {
   return publish_delivery(rp, json, "nip46-reply", TRUE, false);
 }
+uint64_t signet_relay_pool_get_queue_overflows(SignetRelayPool *rp) {
+  if (!rp) return 0;
+  g_mutex_lock(&rp->mu);
+  uint64_t count = rp->queue_overflows;
+  g_mutex_unlock(&rp->mu);
+  return count;
+}
+
 void signet_relay_pool_get_reply_ack_stats(SignetRelayPool *rp, SignetReplyAckStats *out) {
   if (!rp || !out) return;
   g_mutex_lock(&rp->mu);
@@ -1752,6 +1772,7 @@ bool signet_relay_pool_dial_in_flight(SignetRelayPool *rp) {
 bool signet_relay_pool_is_subscribed(SignetRelayPool *rp) {
   if (!rp) return false;
   gboolean ready = FALSE;
+  gboolean recovering = FALSE;
   g_mutex_lock(&rp->mu);
   GHashTableIter it;
   gpointer value;
@@ -1760,13 +1781,16 @@ bool signet_relay_pool_is_subscribed(SignetRelayPool *rp) {
     RelayState *s = value;
     if (s->owner_pool != rp->pool || !s->attached) continue;
     g_mutex_lock(&s->mu);
-    ready = s->ready && s->required && nostr_relay_is_connected(s->relay) &&
+    ready |= s->ready && s->required && nostr_relay_is_connected(s->relay) &&
       !nostr_subscription_is_closed(s->required) && nostr_subscription_is_eosed(s->required);
     g_mutex_unlock(&s->mu);
-    if (ready) break;
+    if (s->recovering_overflow) {
+      recovering = TRUE;
+      break;
+    }
   }
   g_mutex_unlock(&rp->mu);
-  return ready;
+  return ready && !recovering;
 }
 
 bool signet_relay_pool_check_sub_closed(SignetRelayPool *rp) {

@@ -497,6 +497,19 @@ if(COMMAND nostrc_describe_test)
     INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/test_lease_prune_daemon.py")
 endif()
 
+# Run the libnostr loopback regressions against the in-tree WebSocket stack,
+# matching the standalone Signet Meson suite.
+if(TARGET test_reconnect_same_second)
+  add_test(NAME libnostr_queue_overflow COMMAND test_reconnect_same_second overflow)
+  add_test(NAME libnostr_rx_backpressure COMMAND test_reconnect_same_second backpressure)
+  set_tests_properties(libnostr_queue_overflow libnostr_rx_backpressure PROPERTIES
+    TIMEOUT 45 LABELS "libnostr;integration")
+  if(COMMAND nostrc_describe_test)
+    nostrc_describe_test(libnostr_queue_overflow OWNER libnostr TARGETS test_reconnect_same_second)
+    nostrc_describe_test(libnostr_rx_backpressure OWNER libnostr TARGETS test_reconnect_same_second)
+  endif()
+endif()
+
 # Live subscription continuity after EOSE (nostrc-c8rjw).
 signet_add_test_executable(live_sub_fixture)
 add_test(NAME live_sub_daemon COMMAND ${Python3_EXECUTABLE}

@@ -51,6 +51,10 @@ NOSTR_API GoChannel *nostr_connection_get_send_channel(const NostrConnection *co
  * nostr_connection_get_recv_channel:
  * @conn: (nullable): connection
  *
+ * Direct consumers of this queue do not participate in the low-water
+ * notification used by nostr_connection_read_message(). Do not mix raw and
+ * managed reads on the same socket.
+ *
  * Returns: (transfer none) (nullable): internal receive channel owned by connection
  */
 NOSTR_API GoChannel *nostr_connection_get_recv_channel(const NostrConnection *conn);

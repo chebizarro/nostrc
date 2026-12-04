@@ -179,6 +179,10 @@ static char *signet_build_metrics(const SignetHealthSnapshot *s, uint64_t uptime
   g_string_append_printf(m, "# TYPE signet_sign_total counter\n");
   g_string_append_printf(m, "signet_sign_total %" G_GUINT64_FORMAT "\n", s->sign_total);
 
+  g_string_append(m, "# HELP signet_relay_queue_overflows_total Local relay receive or subscription delivery queue overflows.\n"
+                     "# TYPE signet_relay_queue_overflows_total counter\n");
+  g_string_append_printf(m, "signet_relay_queue_overflows_total %" G_GUINT64_FORMAT "\n",
+                         (guint64)s->relay_queue_overflows);
   g_string_append(m, "# HELP signet_nip46_reply_ack_total NIP-46 reply publication outcomes per relay.\n"
                      "# TYPE signet_nip46_reply_ack_total counter\n");
   g_string_append_printf(m, "signet_nip46_reply_ack_total{result=\"accept\"} %" G_GUINT64_FORMAT "\n",
