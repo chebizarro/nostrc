@@ -899,7 +899,8 @@ static void test_client_context_uses_private_log_cx(void) {
     int32_t before = shared->refcount;
     /* Nothing listens on port 1: the context is created and the dial fails. */
     NostrConnection *refused = nostr_connection_new("ws://127.0.0.1:1");
-    if (refused) nostr_connection_close(refused);
+    /* Release, not close: close leaves the channels to their owner. */
+    if (refused) nostr_connection_release(refused);
     int32_t added = shared->refcount - before;
     CHECK(added >= 0 && added <= 1);
     printf("  [ok] libnostr's lws context keeps its own log context (%d global tag)\n", (int)added);
