@@ -456,7 +456,8 @@ static void signet_nip46_publish_cas_audit(SignetNip46Server *s,
 #ifdef SIGNET_ENABLE_TEST_HOOKS
       if (s->outgoing_event_hook) s->outgoing_event_hook(s->outgoing_event_data, json);
 #endif
-      (void)signet_relay_pool_publish_event_json(s->relays, json);
+      (void)signet_relay_pool_publish_tracked(s->relays, json,
+                                              SIGNET_PUBLISH_CAS_AUDIT, false);
       free(json);
     }
   }
@@ -1153,7 +1154,7 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
   }
 
   /* 10) Build outer response event (signed) and publish */
-  bool published = false;
+  bool handled = false;
   if (enc_ok && enc_resp) {
     char *outer_err = NULL;
     char *outer_evt = signet_build_outer_response_event_json(
@@ -1163,10 +1164,11 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
 #ifdef SIGNET_ENABLE_TEST_HOOKS
       if (s->outgoing_event_hook) s->outgoing_event_hook(s->outgoing_event_data, outer_evt);
 #endif
+      handled = true;
       if (s->relays) {
-        /* Enqueue is neither relay acceptance nor recipient delivery. Failover
-         * retains these exact signed bytes; it never re-executes custody. */
-        published = (signet_relay_pool_publish_reply(s->relays, outer_evt) == 0);
+        /* The handler return reports handling, not relay acceptance. The
+         * tracked reply records terminal failure after exhausting failover. */
+        (void)signet_relay_pool_publish_reply(s->relays, outer_evt);
       }
       free(outer_evt);
     }
@@ -1199,5 +1201,5 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
 
   nostr_nip46_request_free(&req);
 
-  return published;
+  return handled;
 }

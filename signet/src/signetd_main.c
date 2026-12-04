@@ -28,7 +28,7 @@
 #include "signet/key_store.h"
 #include "signet/policy_store.h"
 #include "signet/policy_engine.h"
-#include "signet/relay_pool.h"
+#include "relay_pool_private.h"
 #include "signet/nip46_server.h"
 #include "signet/mgmt_protocol.h"
 #include "signet/cascadia.h"
@@ -446,6 +446,7 @@ static gboolean signetd_health_tick(gpointer data) {
 
   SignetReplyAckStats reply_acks = {0};
   signet_relay_pool_get_reply_ack_stats(ctx->relays, &reply_acks);
+  snap.nip46_reply_undelivered = signet_relay_pool_get_nip46_undelivered(ctx->relays);
   snap.nip46_reply_ack_accept = reply_acks.accepted;
   snap.nip46_reply_ack_reject = reply_acks.rejected;
   snap.nip46_reply_ack_timeout = reply_acks.timed_out;

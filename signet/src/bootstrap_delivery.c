@@ -8,7 +8,7 @@
 #include "signet/bootstrap_delivery.h"
 #include "signet/store.h"
 #include "signet/store_tokens.h"
-#include "signet/relay_pool.h"
+#include "relay_pool_private.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -76,7 +76,8 @@ int signet_bootstrap_send(const char *fleet_sk_hex,
   if (!event_json)
     return -1;
 
-  int rc = signet_relay_pool_publish_event_json(relay_pool, event_json);
+  int rc = signet_relay_pool_publish_tracked(relay_pool, event_json,
+                                             SIGNET_PUBLISH_BOOTSTRAP, true);
   free(event_json);
 
   return rc;
@@ -181,7 +182,8 @@ int signet_bootstrap_send_ack(const char *agent_sk_hex,
   if (!event_json)
     return -1;
 
-  int rc = signet_relay_pool_publish_event_json(relay_pool, event_json);
+  int rc = signet_relay_pool_publish_tracked(relay_pool, event_json,
+                                             SIGNET_PUBLISH_BOOTSTRAP, true);
   free(event_json);
 
   return rc;

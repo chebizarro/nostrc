@@ -14,7 +14,7 @@
 #include "signet/key_store.h"
 #include "agent_id.h"
 #include "signet/policy_store.h"
-#include "signet/relay_pool.h"
+#include "relay_pool_private.h"
 #include "signet/audit_logger.h"
 #include "signet/revocation.h"
 #include "replay_cache_private.h"
@@ -988,8 +988,9 @@ static void signet_mgmt_publish_contextvm_reply(SignetMgmtHandler *h,
   char *event_json = nostr_event_serialize_compact(gift);
   nostr_event_free(gift);
   if (event_json) {
-    int published=signet_relay_pool_publish_event_json(h->relays,event_json);
-    signet_mgmt_wire_diag(h,published==0?"reply_queued":"reply_publish_refused");
+    if (signet_relay_pool_publish_tracked(h->relays, event_json,
+                                          SIGNET_PUBLISH_MGMT_REPLY, false) != 0)
+      signet_mgmt_wire_diag(h, "reply_submit_refused");
     free(event_json);
   } else signet_mgmt_wire_diag(h,"reply_serialize_refused");
 }
@@ -1077,7 +1078,8 @@ static void signet_mgmt_publish_ack(SignetMgmtHandler *h,
   if (nostr_event_sign(evt, h->bunker_sk_hex) == 0) {
     char *json = nostr_event_serialize_compact(evt);
     if (json) {
-      (void)signet_relay_pool_publish_event_json(h->relays, json);
+      (void)signet_relay_pool_publish_tracked(h->relays, json,
+                                              SIGNET_PUBLISH_MGMT_REPLY, false);
       free(json);
     }
   }
@@ -1678,7 +1680,11 @@ static void signet_mgmt_publish_cas_audit(SignetMgmtHandler *h,
   }
   if (nostr_event_sign(evt, h->bunker_sk_hex) == 0) {
     char *json = nostr_event_serialize_compact(evt);
-    if (json) { (void)signet_relay_pool_publish_event_json(h->relays, json); free(json); }
+    if (json) {
+      (void)signet_relay_pool_publish_tracked(h->relays, json,
+                                              SIGNET_PUBLISH_CAS_AUDIT, false);
+      free(json);
+    }
   }
   nostr_event_free(evt);
 }
@@ -1881,9 +1887,15 @@ static char *signet_mgmt_identity_result(const char *agent_id, const char *pubke
     json_builder_set_member_name(b, "bunker_uri");
     json_builder_add_string_value(b, bunker_uri);
   }
-  if (delivery_expires_at > 0) {
+  if (delivery_expires_at != 0) {
     json_builder_set_member_name(b, "delivered");
-    json_builder_add_boolean_value(b, TRUE);
+    json_builder_add_boolean_value(b, delivery_expires_at > 0);
+  }
+  if (delivery_expires_at < 0) {
+    json_builder_set_member_name(b, "delivery_status");
+    json_builder_add_string_value(b, "unconfirmed");
+  }
+  if (delivery_expires_at > 0) {
     json_builder_set_member_name(b, "delivery_expires_at");
     json_builder_add_int_value(b, delivery_expires_at);
   }
@@ -2201,7 +2213,9 @@ static int signet_mgmt_handler_handle_request_ex(
         ok = true;
         code = "provisioned";
         message = g_strdup_printf("agent %s provisioned", req.agent_id);
-        int64_t delivery_expires_at = 0;
+        /* A committed identity operation is not rolled back on an ambiguous
+         * delivery outcome. Report it separately from the mutation. */
+        int64_t delivery_expires_at = req.deliver ? -1 : 0;
         if (req.deliver && req.bootstrap_pubkey && req.bootstrap_pubkey[0] && bunker_uri) {
           int64_t ttl = req.delivery_ttl > 0 ? req.delivery_ttl : 600;
           if (ttl > 900) ttl = 900;
@@ -2217,7 +2231,9 @@ static int signet_mgmt_handler_handle_request_ex(
         }
         result = signet_mgmt_identity_result(req.agent_id, pubkey_hex, NULL,
                                               bunker_uri, delivery_expires_at);
-        signet_mgmt_publish_cas_audit(h, "provision", req.agent_id, "ok", now);
+        if (delivery_expires_at < 0) code = "provisioned_delivery_unconfirmed";
+        signet_mgmt_publish_cas_audit(h, "provision", req.agent_id,
+                                      delivery_expires_at < 0 ? "delivery_unconfirmed" : "ok", now);
         signet_secret_gfree(bunker_uri);
       } else {
         code = "provision_failed";
@@ -2306,7 +2322,9 @@ static int signet_mgmt_handler_handle_request_ex(
         code = restoring ? "restored" : "adopted";
         message = g_strdup_printf("agent %s %s", req.agent_id,
                                   restoring ? "restored" : "adopted");
-        int64_t delivery_expires_at = 0;
+        /* A committed identity operation is not rolled back on an ambiguous
+         * delivery outcome. Report it separately from the mutation. */
+        int64_t delivery_expires_at = req.deliver ? -1 : 0;
         if (req.deliver && req.bootstrap_pubkey && req.bootstrap_pubkey[0] && bunker_uri) {
           int64_t ttl = req.delivery_ttl > 0 ? req.delivery_ttl : 600;
           if (ttl > 900) ttl = 900;
@@ -2323,9 +2341,11 @@ static int signet_mgmt_handler_handle_request_ex(
         result = signet_mgmt_identity_result(req.agent_id, pubkey_hex,
                                               restoring ? "restored" : "adopted",
                                               bunker_uri, delivery_expires_at);
+        if (delivery_expires_at < 0)
+          code = restoring ? "restored_delivery_unconfirmed" : "adopted_delivery_unconfirmed";
         signet_mgmt_publish_cas_audit(
             h, restoring ? "restore_existing" : "adopt_existing",
-            req.agent_id, "ok", now);
+            req.agent_id, delivery_expires_at < 0 ? "delivery_unconfirmed" : "ok", now);
       } else {
         switch (ar) {
           case SIGNET_ADOPT_ERR_INVALID_SECRET:  code = "invalid_secret"; break;

@@ -94,6 +94,9 @@ static void test_generation_and_abort(void) {
   signet_relay_pool_watch_auth_ok(rp, relay, ID_C, NULL);
   signet_relay_pool_watch_publish_ok(rp, relay, ID_A, outcome, &a);
   nsync_mu_lock(&relay->priv->mutex);
+  /* A reconnect invalidates both scopes. A new AUTH challenge on the same
+   * connection only invalidates AUTH watches, not outstanding EVENT OKs. */
+  relay->priv->connection_generation++;
   relay->priv->auth_generation++;
   nsync_mu_unlock(&relay->priv->mutex);
   Result fresh; result_init(&fresh);
