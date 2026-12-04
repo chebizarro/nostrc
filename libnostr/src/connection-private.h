@@ -74,6 +74,11 @@ int nostr_connection_wait_handshake(struct _NostrConnection *conn, uint32_t time
 bool nostr_connection_set_delivery_blocked(struct _NostrConnection *conn, bool blocked);
 int nostr_connection_wait_handshake_with_context(struct _NostrConnection *conn,
                                                 uint32_t timeout_ms, GoContext *cancel);
+/* nostrc-wrssm: test seam. When set, nostr_connection_shutdown() calls @hook
+ * after it has stopped the service loop and before it joins the service
+ * thread, so a test can hold that thread inside lws_service() until then. */
+typedef void (*NostrConnectionStopHook)(void *data);
+void nostr_connection_test_set_stop_hook(NostrConnectionStopHook hook, void *data);
 
 // Struct to hold WebSocket message
 typedef struct WebSocketMessage {

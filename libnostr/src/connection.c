@@ -1494,6 +1494,13 @@ fail:
     return NULL;
 }
 
+static _Atomic(NostrConnectionStopHook) g_stop_hook;
+static _Atomic(void *) g_stop_hook_data;
+void nostr_connection_test_set_stop_hook(NostrConnectionStopHook hook, void *data) {
+    atomic_store(&g_stop_hook_data, data);
+    atomic_store(&g_stop_hook, hook);
+}
+
 /* Terminal, never an ordinary last-socket close: some LWS plugin builds are
  * unsafe to destroy/recreate mid-process. Call after relay owners have drained.
  * No network thread may still run when OpenSSL performs global cleanup. */
@@ -1508,6 +1515,8 @@ void nostr_connection_shutdown(void) {
     g_lws_running = 0;
     if (g_lws_context) lws_cancel_service(g_lws_context);
     pthread_mutex_unlock(&g_lws_mutex);
+    NostrConnectionStopHook stop_hook = atomic_load(&g_stop_hook);
+    if (stop_hook) stop_hook(atomic_load(&g_stop_hook_data));
     if (join) pthread_join(g_lws_service_thread, NULL);
 
     /* With the service thread joined, its queue and WSIs are exclusively ours. */
@@ -1520,12 +1529,22 @@ void nostr_connection_shutdown(void) {
         go_channel_send(req->result, NULL);
         connection_request_unref(req);
     }
+    /* A close queued while the service thread was inside lws_service() for
+     * its last iteration was never taken. Free its WSI here, as the service
+     * thread would have: lws_context_destroy() closes only WSIs with a socket
+     * in the fd table, and a client between DNS retries has none yet, so a
+     * merely detached WSI leaked (nostrc-wrssm). Detached first, so its
+     * close callbacks find no connection. */
     while (g_close_requests) {
         NostrConnectionPrivate *priv = g_close_requests;
         g_close_requests = priv->close_next;
         NostrConnection *conn = priv->close_conn;
-        if (priv->wsi) lws_set_opaque_user_data(priv->wsi, NULL);
+        struct lws *wsi = priv->wsi;
         priv->wsi = NULL;
+        if (wsi) {
+            lws_set_opaque_user_data(wsi, NULL);
+            lws_wsi_close(wsi, LWS_TO_KILL_SYNC);
+        }
         conn->priv = NULL;
         priv_close_and_unref(priv);
         deferred_cleanup_add(conn, NULL);

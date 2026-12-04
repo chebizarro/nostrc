@@ -561,6 +561,22 @@ if(LIBNOSTR_BUILD_TESTS)
   add_test(NAME libnostr_connection_teardown_stress COMMAND test_connection_teardown_stress)
   set_tests_properties(libnostr_connection_teardown_stress PROPERTIES TIMEOUT 120)
 
+  # nostrc-wrssm: a close the service thread never took still frees its WSI
+  # at nostr_connection_shutdown(), including a socketless one between DNS
+  # retries. The leak shows under LeakSanitizer. Linux only: the test
+  # interposes getaddrinfo() from the executable (ELF symbol interposition).
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(test_connection_shutdown_close tests/test_connection_shutdown_close.c)
+    target_link_libraries(test_connection_shutdown_close PRIVATE ${_nostr_internal_test_lib}
+      Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(test_connection_shutdown_close PRIVATE include src)
+    if(COMMAND apply_sanitizers)
+      apply_sanitizers(test_connection_shutdown_close)
+    endif()
+    add_test(NAME libnostr_connection_shutdown_close COMMAND test_connection_shutdown_close)
+    set_tests_properties(libnostr_connection_shutdown_close PROPERTIES TIMEOUT 30 LABELS "libnostr")
+  endif()
+
   # nostrc-pnc7: explicit "limit":0 is preserved through parse/serialize/REQ.
   add_executable(test_filter_limit_zero tests/test_filter_limit_zero.c)
   target_link_libraries(test_filter_limit_zero PRIVATE nostr)
