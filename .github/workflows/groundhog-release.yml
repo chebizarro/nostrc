@@ -450,7 +450,20 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Checksums
-        run: cd dist && sha256sum -- * > SHA256SUMS
+        # GitHub renames uploaded assets, replacing characters it does not
+        # keep (Debian's "~" in 0.13.1~alpha1-1~debian13) with ".". Upload the
+        # names GitHub will show, so SHA256SUMS matches the download URLs.
+        run: |
+          set -euo pipefail
+          cd dist
+          for f in *; do
+            name=$(printf '%s' "$f" | sed 's/[^A-Za-z0-9._-]/./g')
+            if [ "$name" != "$f" ]; then
+              [ ! -e "$name" ] || { echo "asset name collision: $f -> $name" >&2; exit 1; }
+              mv -- "$f" "$name"
+            fi
+          done
+          sha256sum -- * > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/**

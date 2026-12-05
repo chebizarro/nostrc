@@ -183,7 +183,8 @@ fi
 
 # Asset names come from SHA256SUMS ("<sha256>  <name>"). Debian versions use
 # "~" (0.13.1~alpha1-1~debian13), which GitHub turns into "." in uploaded asset
-# names: match either, download by the asset name, verify by the listed name.
+# names. Releases since 0.13.1-alpha1 list the "." names; that release lists
+# "~": match either, download by the asset name, verify by the listed name.
 names=$(sed -n 's/^[0-9a-f]\{64\}  *\*\{0,1\}\(.*\)$/\1/p' "$work/SHA256SUMS")
 pick() { printf '%s\n' "$names" | grep -E "$1" || true; }
 
