@@ -521,12 +521,14 @@ if (TARGET nostr AND TARGET nip19)
     endif()
   endforeach()
   endif()
+  if(BUILD_TESTING)
     add_executable(test-groundhog-reactions tests/app/test_reactions.c)
     target_link_libraries(test-groundhog-reactions PRIVATE groundhog-conversations)
     target_compile_options(test-groundhog-reactions PRIVATE -Wall -Wextra -Werror)
     add_test(NAME groundhog-reactions COMMAND test-groundhog-reactions)
     set_tests_properties(groundhog-reactions PROPERTIES TIMEOUT 20
       ENVIRONMENT "G_DEBUG=fatal-criticals,fatal-warnings")
+  endif()
 
   # Tests that include nostrc-test-gdk-frame.h but do not link nostrc-test-bus
   # (which carries tests/common as a PUBLIC include directory).
@@ -545,7 +547,7 @@ if (TARGET nostr AND TARGET nip19)
   endforeach()
 
     # W26 slice B (nostrc-191r): NIP-17 reaction/deletion rumor builders.
-    if (TARGET groundhog-account-relays)
+    if (BUILD_TESTING AND TARGET groundhog-account-relays)
       add_executable(test-groundhog-reaction-send tests/app/test_reaction_send.c
         src/app/gh-nip17-envelope.c)
       target_link_libraries(test-groundhog-reaction-send PRIVATE groundhog-account-relays

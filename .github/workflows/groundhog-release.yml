@@ -217,8 +217,10 @@ jobs:
           rpmdev-setuptree
           panels_spec=$(echo groundhog-*/gnome/grotto-panels/packaging/rpm/grotto-panels.spec)
           dnf builddep -y -q "$panels_spec"
-          tar -czf ~/rpmbuild/SOURCES/grotto-panels-0.1.0.tar.gz \
-            --transform="s/^groundhog-${UPSTREAM_VERSION}/grotto-panels-0.1.0/" groundhog-*/
+          panels_version=$(sed -n 's/^Version:[[:space:]]*//p' "$panels_spec")
+          test -n "$panels_version"
+          tar -czf ~/rpmbuild/SOURCES/grotto-panels-${panels_version}.tar.gz \
+            --transform="s/^groundhog-${UPSTREAM_VERSION}/grotto-panels-${panels_version}/" groundhog-*/
           rpmbuild -ba "$panels_spec"
           dnf install -y -q ~/rpmbuild/RPMS/*/grotto-panels-*.rpm
           dnf builddep -y -q groundhog-*/packaging/rpm/groundhog.spec

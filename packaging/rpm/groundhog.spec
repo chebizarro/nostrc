@@ -127,6 +127,7 @@ Grotto is an alpha release; its interface may change.
     -DBUILD_RELAYD=OFF \
     -DBUILD_LIBHANAMI=OFF \
     -DSIGNET_ENABLE=OFF \
+    -DBUILD_FIPS=OFF \
     -DBUILD_TESTING=OFF \
     -DBUILD_TESTING_FRAMEWORK=OFF \
 %if %{with system_nsync}

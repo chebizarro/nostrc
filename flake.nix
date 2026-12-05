@@ -27,6 +27,7 @@
           "-DBUILD_RELAYD=OFF"
           "-DBUILD_LIBHANAMI=OFF"
           "-DSIGNET_ENABLE=OFF"
+          "-DBUILD_FIPS=OFF"
           "-DBUILD_TESTING=OFF"
           "-DBUILD_TESTING_FRAMEWORK=OFF"
           "-DNOSTR_USE_SYSTEM_NSYNC=ON"
@@ -35,6 +36,7 @@
         desktopNativeBuildInputs = with pkgs; [ cmake ninja pkg-config python3 glib gettext wrapGAppsHook4 ];
         desktopBuildInputs = with pkgs; [
           glib gtk4 libadwaita json-glib libsoup_3 libsecret sqlcipher libxml2
+          libsysprof-capture # glib-2.0.pc requires sysprof-capture-4
           gst_all_1.gstreamer gst_all_1.gst-plugins-base gst_all_1.gst-plugins-good
           openssl secp256k1 libsodium jansson libwebsockets nsync curl
           qrencode # Groundhog's NIP-46 pairing QR and Grotto's own QR UI
