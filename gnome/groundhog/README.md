@@ -72,9 +72,9 @@ kept in the Secret Service or Keychain, never in GSettings.
 
 Calls need GStreamer's WebRTC elements (gst-plugins-bad), the libnice
 GStreamer plugin, and the Opus and VP8 plugins. A build without them has no
-call buttons and no Calls page in Preferences. In 0.13.1-alpha1 only the
-Arch Linux packages and the Flatpak include calls; the Debian, Ubuntu and
-Fedora packages were built without them (`nostrc-98a7w`).
+call buttons and no Calls page in Preferences. The release packages include
+calls from 0.13.1-alpha2; in 0.13.1-alpha1 only the Arch Linux packages and
+the Flatpak did.
 
 More detail: [call signalling](../../docs/groundhog-call-signalling.md),
 [media and network policy](tests/media/calls/README.md) and the
@@ -157,7 +157,9 @@ ninja -C build
 
 Calls are built when the GStreamer WebRTC/SDP (1.20 or later) and libnice
 development files are found (`-DGROUNDHOG_ENABLE_CALLS=OFF` leaves them out);
-configure prints `Groundhog calls: TRUE` or `FALSE`. `-DBUILD_FIPS=OFF` skips
+configure prints `Groundhog calls: TRUE` or `FALSE`, and
+`-DGROUNDHOG_REQUIRE_CALLS=ON` (set by every package recipe) makes it fail
+instead of building without calls. `-DBUILD_FIPS=OFF` skips
 the FIPS daemon, which Groundhog does not use and which needs libyaml.
 
 See the top-level README for dependencies.

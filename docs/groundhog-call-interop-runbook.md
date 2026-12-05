@@ -168,9 +168,8 @@ screen.
    conversation (send one DM each way) or Groundhog's "Ring for Message
    Requests" must be on.
 2. **Groundhog build.** A packaged build of the commit under test, run with
-   `GROUNDHOG_CALL_TRACE` set: the Flatpak or the Arch package. The 0.13.1-alpha1
-   Debian, Ubuntu and Fedora packages were built without calls
-   (`nostrc-98a7w`). Note the commit, the
+   `GROUNDHOG_CALL_TRACE` set (0.13.1-alpha2 or later: in 0.13.1-alpha1 only
+   the Flatpak and the Arch package had calls). Note the commit, the
    package type and the GStreamer version inside it. Network mode: System
    Settings or No Proxy. Allow local network: off.
 3. **Media.** A headset or a build with the AEC plugins; a camera for the

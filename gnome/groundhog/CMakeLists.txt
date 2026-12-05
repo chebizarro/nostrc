@@ -8,7 +8,7 @@ project(groundhog VERSION 0.13.1 LANGUAGES C)
 # packaging/debian-desktop/changelog: the groundhog-packaging-version test
 # checks they agree, and the release workflow refuses a groundhog-v* tag that
 # does not equal GROUNDHOG_VERSION_FULL.
-set(GROUNDHOG_PRERELEASE "alpha1")
+set(GROUNDHOG_PRERELEASE "alpha2")
 set(GROUNDHOG_VERSION_FULL "${PROJECT_VERSION}")
 if (GROUNDHOG_PRERELEASE)
   string(APPEND GROUNDHOG_VERSION_FULL "-${GROUNDHOG_PRERELEASE}")

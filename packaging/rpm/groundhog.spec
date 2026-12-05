@@ -12,12 +12,12 @@
 # is linked statically and declared as bundled. `--with system_nsync` uses a
 # packaged one instead.
 
-%global upstream_version 0.13.1-alpha1
+%global upstream_version 0.13.1-alpha2
 %bcond_with system_nsync
 
 Name:           groundhog
 Version:        0.13.1
-Release:        0.1.alpha1%{?dist}
+Release:        0.2.alpha2%{?dist}
 Summary:        Private messaging on Nostr for GNOME (alpha)
 License:        MIT
 URL:            https://github.com/chebizarro/nostrc
@@ -43,6 +43,9 @@ BuildRequires:  pkgconfig(gstreamer-1.0) >= 1.20
 BuildRequires:  pkgconfig(gstreamer-app-1.0)
 # Grotto camera pairing (apps/grotto/CMakeLists.txt, Linux only)
 BuildRequires:  pkgconfig(gstreamer-video-1.0)
+BuildRequires:  pkgconfig(gstreamer-webrtc-1.0) >= 1.20
+BuildRequires:  pkgconfig(gstreamer-sdp-1.0) >= 1.20
+BuildRequires:  pkgconfig(nice)
 BuildRequires:  pkgconfig(zbar)
 BuildRequires:  pkgconfig(openssl) >= 3.0
 BuildRequires:  pkgconfig(libsecp256k1)
@@ -65,8 +68,9 @@ Requires:       qrencode-libs
 Requires:       hicolor-icon-theme
 Requires:       gstreamer1-plugins-base
 Requires:       gstreamer1-plugins-good
+Requires:       gstreamer1-plugins-bad-free
+Requires:       libnice-gstreamer1
 Recommends:     gnome-keyring
-Recommends:     gstreamer1-plugins-bad-free
 Recommends:     webp-pixbuf-loader
 Suggests:       grotto = %{version}-%{release}
 Suggests:       tor
@@ -128,6 +132,7 @@ Grotto is an alpha release; its interface may change.
     -DBUILD_LIBHANAMI=OFF \
     -DSIGNET_ENABLE=OFF \
     -DBUILD_FIPS=OFF \
+    -DGROUNDHOG_REQUIRE_CALLS=ON \
     -DBUILD_TESTING=OFF \
     -DBUILD_TESTING_FRAMEWORK=OFF \
 %if %{with system_nsync}
@@ -191,6 +196,9 @@ appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/org.nostr.Grou
 %doc %{_datadir}/doc/grotto/examples/*.conf.example
 
 %changelog
+* Sat Dec 05 2026 Biz <chebizarro@protonmail.com> - 0.13.1-0.2.alpha2
+- Build with voice and video calls: GStreamer WebRTC and libnice.
+
 * Fri Dec 04 2026 Biz <chebizarro@protonmail.com> - 0.13.1-0.1.alpha1
 - NIP-AC voice and video calls (Amethyst/Nospeak compatible), relay
   backpressure and libwebsockets teardown fixes.

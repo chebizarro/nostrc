@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Released
+- Groundhog 0.13.1-alpha2 (`groundhog-v0.13.1-alpha2`, 2026-12-05): the
+  Debian, Ubuntu, Fedora and Nix packages now include voice and video calls
+  (GStreamer WebRTC and libnice build and runtime dependencies), and every
+  package recipe sets `GROUNDHOG_REQUIRE_CALLS` so a build can no longer drop
+  calls silently (nostrc-98a7w).
 - Groundhog 0.13.1-alpha1 (`groundhog-v0.13.1-alpha1`, 2026-12-04), with
   Grotto 0.13.1-alpha1 and grotto-panels 0.1.2: packages for Ubuntu 24.04
   and 26.04, Debian 13, Fedora 42 and Arch Linux (x86_64 and aarch64), plus

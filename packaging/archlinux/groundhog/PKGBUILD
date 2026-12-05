@@ -11,7 +11,7 @@
 
 pkgbase=groundhog
 pkgname=('groundhog' 'grotto')
-_version=0.13.1-alpha1
+_version=0.13.1-alpha2
 pkgver=${_version//-/}
 pkgrel=1
 arch=('x86_64' 'aarch64')
@@ -38,6 +38,7 @@ build() {
     -DBUILD_GROUNDHOG=ON \
     -DGROUNDHOG_PACKAGE_CHANNEL=arch \
     -DGROUNDHOG_ENABLE_CALLS=ON \
+    -DGROUNDHOG_REQUIRE_CALLS=ON \
     -DBUILD_APPS=ON \
     -DBUILD_GNOSTR_APP=OFF \
     -DBUILD_NATIVE_HOST=OFF \

@@ -1,3 +1,10 @@
+groundhog (0.13.1~alpha2-1) unstable; urgency=medium
+
+  * Build with voice and video calls: GStreamer WebRTC and libnice
+    (0.13.1~alpha1 was built without them).
+
+ -- Biz <chebizarro@protonmail.com>  Sat, 05 Dec 2026 12:00:00 -0800
+
 groundhog (0.13.1~alpha1-1) unstable; urgency=medium
 
   * NIP-AC voice and video calls, compatible with Amethyst and Nospeak.

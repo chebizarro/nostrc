@@ -1,5 +1,8 @@
 # Shared by the application and the focused, device-free packaging tests.
 option(GROUNDHOG_ENABLE_CALLS "Enable GStreamer WebRTC call capabilities when available" ON)
+# Packaging sets this so a missing WebRTC/libnice development package fails the
+# build instead of shipping Groundhog without calls (nostrc-98a7w).
+option(GROUNDHOG_REQUIRE_CALLS "Fail configure unless calls can be built" OFF)
 set(_gh_calls_root "${CMAKE_CURRENT_LIST_DIR}/..")
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GH_CALL_GLIB REQUIRED IMPORTED_TARGET glib-2.0)
@@ -19,6 +22,9 @@ if(GROUNDHOG_ENABLE_CALLS)
   endif()
 endif()
 message(STATUS "Groundhog calls: ${GROUNDHOG_CALLS_AVAILABLE} (option=${GROUNDHOG_ENABLE_CALLS}; requires GStreamer WebRTC/SDP >= 1.20 and libnice; runtime plugins checked separately)")
+if(GROUNDHOG_REQUIRE_CALLS AND NOT GROUNDHOG_CALLS_AVAILABLE)
+  message(FATAL_ERROR "GROUNDHOG_REQUIRE_CALLS is ON but calls cannot be built: install the GStreamer WebRTC/SDP (>= 1.20) and libnice development files, and keep GROUNDHOG_ENABLE_CALLS ON")
+endif()
 if(TARGET groundhog)
   target_link_libraries(groundhog PRIVATE groundhog-call-capabilities)
 endif()
