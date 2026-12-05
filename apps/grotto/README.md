@@ -1,6 +1,8 @@
 # Grotto
 
 Native Linux is the primary distribution (GTK ≥4.14, libadwaita ≥1.5, GLib ≥2.80).
+Grotto ships with each Groundhog release; to install both, see
+[Installing](../../gnome/groundhog/README.md#installing).
 The single `grotto` package contains GUI and daemon and recommends the optional
 GNOME Shell extension. RPM/Arch/Nix recipes require installed-platform validation;
 Flatpak and AppImage signer bundles are **experimental, not release-supported**.
@@ -213,7 +215,7 @@ The application consists of two main components:
 ```bash
 # From the monorepo root, with submodules initialized:
 git submodule update --init --recursive
-cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr \
+cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_FIPS=OFF \
   -DBUILD_GNOSTR_APP=OFF -DBUILD_TESTING=OFF -DBUILD_SIGNER_TESTS=OFF
 cmake --build build --target apps/grotto/all
 ```

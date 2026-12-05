@@ -2,7 +2,8 @@
 
 Groundhog is a privacy-first Nostr messenger for GNOME, built with
 GTK 4 and libadwaita. It supports NIP-17 private messaging, NIP-29
-relay groups and Marmot (MLS) encrypted groups.
+relay groups, Marmot (MLS) encrypted groups, and one-to-one voice and video
+calls (NIP-AC).
 
 ## Installing
 
@@ -21,6 +22,7 @@ download against the release's `SHA256SUMS`, and installs them with apt, dnf
 or pacman. On other systems it installs the Groundhog Flatpak, which does not
 include Grotto. Use `--version` to install a specific release such as
 `0.13.1-alpha1`, and `--help` for the other options. Every release is an alpha.
+Grotto is needed only for Grotto-backed accounts (see below).
 
 ## Accounts and signers
 
@@ -43,6 +45,40 @@ the signer and may need a retry when it returns.
 Before downgrading to an alpha without remote-signer support, select a
 Grotto-backed account or read-only mode. Older versions cannot use a
 remote-only selection.
+
+## Voice and video calls
+
+Groundhog makes and receives one-to-one voice and video calls with NIP-AC.
+Call setup (offer, answer, network candidates, hang-up) travels as ephemeral,
+gift-wrapped Nostr events through each person's inbox relays (kind 10050).
+The audio and video go directly between the two devices over WebRTC,
+encrypted with DTLS-SRTP (Opus audio; VP8 or H.264 video). Calls are designed
+to work with the NIP-AC implementations in Amethyst and Nospeak, but testing
+with those apps is not finished yet, so expect rough edges.
+
+Start a call with Start Voice Call or Start Video Call in the header of a
+private conversation with one person; when a call can't be started, the
+button's tooltip says why. Calls from people whose message request you have
+not accepted are kept as missed calls without ringing, unless Preferences ›
+Calls › Ring for Message Requests is on.
+
+A call is a direct network connection, so the other person, and any STUN or
+TURN server you use, learn your IP address. For that reason calls are not
+available in Tor mode. Groundhog shares your local network addresses only
+when Allow Local Network is on. To hide your IP address from the other
+person, enter your own TURN server in Preferences › Calls and turn on Relay
+Every Call: every call then goes through that server. The TURN credential is
+kept in the Secret Service or Keychain, never in GSettings.
+
+Calls need GStreamer's WebRTC elements (gst-plugins-bad), the libnice
+GStreamer plugin, and the Opus and VP8 plugins. A build without them has no
+call buttons and no Calls page in Preferences. In 0.13.1-alpha1 only the
+Arch Linux packages and the Flatpak include calls; the Debian, Ubuntu and
+Fedora packages were built without them (`nostrc-98a7w`).
+
+More detail: [call signalling](../../docs/groundhog-call-signalling.md),
+[media and network policy](tests/media/calls/README.md) and the
+[cross-client test runbook](../../docs/groundhog-call-interop-runbook.md).
 
 ## Remote content and local networks
 
@@ -115,8 +151,13 @@ registers its application.
 ## Building
 
 ```sh
-cmake -S . -B build -G Ninja -DBUILD_GROUNDHOG=ON
+cmake -S . -B build -G Ninja -DBUILD_GROUNDHOG=ON -DBUILD_FIPS=OFF
 ninja -C build
 ```
+
+Calls are built when the GStreamer WebRTC/SDP (1.20 or later) and libnice
+development files are found (`-DGROUNDHOG_ENABLE_CALLS=OFF` leaves them out);
+configure prints `Groundhog calls: TRUE` or `FALSE`. `-DBUILD_FIPS=OFF` skips
+the FIPS daemon, which Groundhog does not use and which needs libyaml.
 
 See the top-level README for dependencies.

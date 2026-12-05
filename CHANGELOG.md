@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Released
+- Groundhog 0.13.1-alpha1 (`groundhog-v0.13.1-alpha1`, 2026-12-04), with
+  Grotto 0.13.1-alpha1 and grotto-panels 0.1.2: packages for Ubuntu 24.04
+  and 26.04, Debian 13, Fedora 42 and Arch Linux (x86_64 and aarch64), plus
+  a Groundhog Flatpak. First release with NIP-AC voice and video calls, but
+  only the Arch packages and the Flatpak include them; the Debian, Ubuntu and
+  Fedora packages were built without calls (nostrc-98a7w).
 - fipsd 0.1.0 (`fipsd-v0.1.0`, 2026-11-20): first release of the C FIPS
   daemon and its components (libfips-core, libfipsnative, fipsctl, fipstop,
   fips-gateway, fips-ble-agent, all 0.1.0), wire-compatible with upstream
@@ -23,6 +29,19 @@ All notable changes to this project will be documented in this file.
   See `fipsd/docs/release-notes-0.1.0.md`.
 
 ### Added
+- Groundhog: one-to-one voice and video calls over NIP-AC (nostrc-mqrgk).
+  Signalling uses ephemeral kind 21059 gift wraps of kinds 25050–25055 sent
+  to each person's kind 10050 inbox relays; media uses GStreamer webrtcbin
+  (Opus, VP8 or H.264, DTLS-SRTP) with STUN/TURN settings, a relay-only mode
+  and no local network addresses unless Allow Local Network is on. Calls are
+  unavailable in Tor mode. Built to interoperate with Amethyst and Nospeak;
+  cross-client testing (nostrc-mqrgk.6) is still open. libnostr adds the
+  call and ephemeral gift wrap kind constants; nip59 0.3.0 adds kind-selecting
+  wrap, unwrap and validation APIs.
+- `scripts/install-groundhog.sh` installs the newest Groundhog release with
+  Grotto and grotto-panels: it picks the native packages for Ubuntu, Debian,
+  Fedora or Arch (Flatpak elsewhere), verifies them against `SHA256SUMS` and
+  installs them with apt, dnf or pacman (nostrc-ok40v).
 - libnostr 2.4.0 (Unreleased): library-owned NIP-42 sessions (nostrc-7i6w).
   A per-relay, per-connection async signer (`nostr_relay_set_auth_signer_full`,
   cancellable `NostrRelayAuthRequest`, ON_CHALLENGE/ON_DEMAND policy) answers
@@ -66,6 +85,17 @@ All notable changes to this project will be documented in this file.
   future algorithm value (nostrc-v04jd.2).
 
 ### Fixed
+- libnostr 2.5.3 (Unreleased): the shared libwebsockets context uses its own
+  log context instead of the process-wide one, whose unlocked reference count
+  another libwebsockets context on another thread could corrupt until
+  `lwsl_refcount_cx()` aborted; libnostr no longer resets the global
+  libwebsockets log level on every connection (nostrc-e7ajy).
+- Groundhog release packaging: the desktop packages build without FIPS,
+  test-only targets no longer break non-testing builds, the Fedora job names
+  the grotto-panels source by its version, the Nix flake adds
+  `libsysprof-capture`, and the Groundhog RPM no longer claims grotto-panels'
+  Control1 interface file. `SHA256SUMS` lists assets under the names GitHub
+  publishes.
 - libnostr 2.4.0 (Unreleased): SimplePool no longer re-REQs CLOSED
   subscriptions every <=200 ms: `auth-required:` is reissued once after a later
   AUTH OK on the connection, `rate-limited:`/`error:` on a backoff ladder, and

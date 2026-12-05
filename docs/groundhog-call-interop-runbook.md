@@ -167,8 +167,10 @@ screen.
    relay must be reachable by both. Both accounts must accept each other's
    conversation (send one DM each way) or Groundhog's "Ring for Message
    Requests" must be on.
-2. **Groundhog build.** A packaged build (Flatpak or AppImage) of the commit
-   under test, run with `GROUNDHOG_CALL_TRACE` set. Note the commit, the
+2. **Groundhog build.** A packaged build of the commit under test, run with
+   `GROUNDHOG_CALL_TRACE` set: the Flatpak or the Arch package. The 0.13.1-alpha1
+   Debian, Ubuntu and Fedora packages were built without calls
+   (`nostrc-98a7w`). Note the commit, the
    package type and the GStreamer version inside it. Network mode: System
    Settings or No Proxy. Allow local network: off.
 3. **Media.** A headset or a build with the AEC plugins; a camera for the

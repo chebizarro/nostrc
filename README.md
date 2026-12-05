@@ -12,6 +12,25 @@ The Nostr C library provides an implementation of the Nostr protocol, including 
 - Optional memory management handled by the library
  - NIP-47 (Wallet Connect): canonical helpers for encrypt/decrypt supporting NIP-44 v2 (preferred) and NIP-04 fallback, with automatic key format handling (x-only and SEC1) and full tests/examples.
 
+## Applications
+
+The repository also builds GNOME desktop apps on these libraries:
+
+- **[Groundhog](gnome/groundhog/README.md)**, a private messenger: NIP-17
+  direct messages, NIP-29 relay groups, Marmot (MLS) encrypted groups, and
+  one-to-one voice and video calls (NIP-AC).
+- **[Grotto](apps/grotto/README.md)**, a local signer that keeps your keys
+  and signs for the apps you allow (NIP-55L, NIP-46).
+
+To install the newest Groundhog release with Grotto on Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/chebizarro/nostrc/master/scripts/install-groundhog.sh | sh
+```
+
+See [Installing](gnome/groundhog/README.md#installing) for the supported
+systems and options. Releases are alphas.
+
 ## Security Posture and Migration Notes
 
 Security boundaries are component-specific. The event library, relay client,
@@ -160,6 +179,7 @@ target_link_libraries(my_app PRIVATE ${NOSTR_LIB} ${NOSTR_JSON_LIB} ${NSYNC_LIB}
 - See `docs/SHUTDOWN.md` for libnostr/libgo shutdown order, invariants, and troubleshooting.
 - See `docs/NIP47.md` for NIP-47 (Wallet Connect) envelope helpers, negotiation, canonical crypto helpers (NIP-44 v2/NIP-04), accepted key formats (x-only/SEC1), sessions, GLib bindings, and examples.
 - See `docs/NIP04_MIGRATION.md` for migrating to NIP-04 AEAD v2 envelopes and deprecation details.
+- See `docs/groundhog-call-signalling.md` for Groundhog's NIP-AC call signalling and `docs/groundhog-call-interop-runbook.md` for testing calls with other clients.
 
 ## Installation
 

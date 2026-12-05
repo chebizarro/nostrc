@@ -7,8 +7,11 @@ architectures:
 
 | Architecture | Built on | Files |
 |---|---|---|
-| x86_64 | `archlinux:latest` | `groundhog-<ver>-1-x86_64.pkg.tar.zst`, `grotto-<ver>-1-x86_64.pkg.tar.zst` |
-| aarch64 | Arch Linux ARM (`menci/archlinuxarm`, pinned by digest) on an arm64 runner | `groundhog-<ver>-1-aarch64.pkg.tar.zst`, `grotto-<ver>-1-aarch64.pkg.tar.zst` |
+| x86_64 | `archlinux:latest` | `groundhog-<ver>-1-x86_64.pkg.tar.zst`, `grotto-<ver>-1-x86_64.pkg.tar.zst`, `grotto-panels-<panels-ver>-1-x86_64.pkg.tar.zst` |
+| aarch64 | Arch Linux ARM (`menci/archlinuxarm`, pinned by digest) on an arm64 runner | `groundhog-<ver>-1-aarch64.pkg.tar.zst`, `grotto-<ver>-1-aarch64.pkg.tar.zst`, `grotto-panels-<panels-ver>-1-aarch64.pkg.tar.zst` |
+
+`grotto` depends on `grotto-panels`, which the same job builds from
+`gnome/grotto-panels`.
 
 Both jobs run `scripts/ci/build-arch-package.sh`, which you can run by hand
 in either kind of container:
@@ -19,8 +22,10 @@ docker run --rm --platform linux/arm64 -v /tmp/gh:/w -v "$PWD/scripts/ci:/ci:ro"
   menci/archlinuxarm:base-devel sh /ci/build-arch-package.sh src/groundhog-0.0.0-local.tar.gz dist
 ```
 
-Install with `pacman -U groundhog-*.pkg.tar.zst grotto-*.pkg.tar.zst`
-(`grotto` is only needed for local, Grotto-backed accounts).
+Install with `pacman -U groundhog-*.pkg.tar.zst grotto-*.pkg.tar.zst grotto-panels-*.pkg.tar.zst`
+(`grotto` and `grotto-panels` are only needed for local, Grotto-backed
+accounts), or let `scripts/install-groundhog.sh` download, verify and install
+the newest release (see [Installing](../../../gnome/groundhog/README.md#installing)).
 Run `pacman -Syu` first: the packages are built against current Arch
 (Linux ARM) libraries, and a partially upgraded root (new `gtk4`, old
 `glib2`) fails with `undefined symbol: g_timeout_source_new_ns`.
@@ -51,7 +56,9 @@ root lacks, and what to do instead:
   dependencies (`gst-plugins-base`, `gst-plugins-good`); add
   `gst-plugins-bad`/`gst-libav` for AAC. Sound needs a PulseAudio server
   reachable from the root (Termux `pulseaudio` with
-  `PULSE_SERVER=127.0.0.1`).
+  `PULSE_SERVER=127.0.0.1`). Voice and video calls use the same audio path,
+  plus `gst-plugins-bad` and `libnice` (both `groundhog` dependencies) and a
+  camera for video.
 - **pacman sandbox.** pacman 7 downloads as a Landlock-sandboxed user, which
   proot and some kernels cannot provide. If `pacman` fails with a Landlock or
   "switching to sandbox user" error, add `DisableSandbox` under `[options]`
