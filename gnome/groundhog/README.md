@@ -4,6 +4,24 @@ Groundhog is a privacy-first Nostr messenger for GNOME, built with
 GTK 4 and libadwaita. It supports NIP-17 private messaging, NIP-29
 relay groups and Marmot (MLS) encrypted groups.
 
+## Installing
+
+To install the newest Groundhog release together with Grotto and
+grotto-panels, run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/chebizarro/nostrc/master/scripts/install-groundhog.sh | sh
+```
+
+The script lists the packages and asks before installing. Add `-s -- --yes`
+after `sh` to skip the question, or `-s -- --dry-run` to see the packages
+without installing anything. It picks the native packages for Ubuntu 24.04
+and 26.04, Debian 13, Fedora and Arch Linux on x86_64 or aarch64, checks each
+download against the release's `SHA256SUMS`, and installs them with apt, dnf
+or pacman. On other systems it installs the Groundhog Flatpak, which does not
+include Grotto. Use `--version` to install a specific release such as
+`0.13.1-alpha1`, and `--help` for the other options. Every release is an alpha.
+
 ## Accounts and signers
 
 An account can use the local Grotto signer (NIP-55L), or a NIP-46 remote
