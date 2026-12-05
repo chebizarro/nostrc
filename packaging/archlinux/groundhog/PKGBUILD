@@ -11,7 +11,7 @@
 
 pkgbase=groundhog
 pkgname=('groundhog' 'grotto')
-_version=0.13.1
+_version=0.13.1-alpha1
 pkgver=${_version//-/}
 pkgrel=1
 arch=('x86_64' 'aarch64')
