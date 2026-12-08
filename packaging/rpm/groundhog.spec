@@ -12,12 +12,12 @@
 # is linked statically and declared as bundled. `--with system_nsync` uses a
 # packaged one instead.
 
-%global upstream_version 0.13.1-alpha2
+%global upstream_version 0.13.1-alpha3
 %bcond_with system_nsync
 
 Name:           groundhog
 Version:        0.13.1
-Release:        0.2.alpha2%{?dist}
+Release:        0.3.alpha3%{?dist}
 Summary:        Private messaging on Nostr for GNOME (alpha)
 License:        MIT
 URL:            https://github.com/chebizarro/nostrc
@@ -196,6 +196,10 @@ appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/org.nostr.Grou
 %doc %{_datadir}/doc/grotto/examples/*.conf.example
 
 %changelog
+* Mon Dec 07 2026 Biz <chebizarro@protonmail.com> - 0.13.1-0.3.alpha3
+- Reach relays whose address has no path: messages to other people, issue
+  reports and group joins were never sent.
+
 * Sat Dec 05 2026 Biz <chebizarro@protonmail.com> - 0.13.1-0.2.alpha2
 - Build with voice and video calls: GStreamer WebRTC and libnice.
 

@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Released
+- Groundhog 0.13.1-alpha3 (`groundhog-v0.13.1-alpha3`, 2026-12-07): fixes
+  0.13.1-alpha1 and -alpha2 on Ubuntu 24.04, where messages to other people,
+  issue reports and NIP-29 group joins were never sent (nostrc-o7o3m).
 - Groundhog 0.13.1-alpha2 (`groundhog-v0.13.1-alpha2`, 2026-12-05): the
   Debian, Ubuntu, Fedora and Nix packages now include voice and video calls
   (GStreamer WebRTC and libnice build and runtime dependencies), and every
