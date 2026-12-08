@@ -396,8 +396,10 @@ ws_message(const gchar *url)
       (g_ascii_strcasecmp(scheme, "ws") != 0 && g_ascii_strcasecmp(scheme, "wss") != 0))
     return NULL;
   gboolean secure = g_ascii_strcasecmp(scheme, "wss") == 0;
-  g_autoptr(GUri) http = soup_uri_copy(uri, SOUP_URI_SCHEME, secure ? "https" : "http",
-                                       SOUP_URI_NONE);
+  g_autoptr(GUri) schemed = soup_uri_copy(uri, SOUP_URI_SCHEME, secure ? "https" : "http",
+                                          SOUP_URI_NONE);
+  /* "wss://relay.example.com" has no path: ask for "/" (nostrc-o7o3m). */
+  g_autoptr(GUri) http = schemed ? gh_net_http_request_uri(schemed) : NULL;
   SoupMessage *message = http ? soup_message_new_from_uri(SOUP_METHOD_GET, http) : NULL;
   if (message)
     gh_net_tls_no_resumption(message);

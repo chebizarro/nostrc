@@ -640,6 +640,14 @@ request_start(GhNetHttp *self, const GhNetHttpRequest *send, const gchar *uri,
                      callback, user_data);
 }
 
+GUri *
+gh_net_http_request_uri(GUri *uri)
+{
+  g_return_val_if_fail(uri != NULL, NULL);
+  const gchar *path = g_uri_get_path(uri);
+  return path && *path ? g_uri_ref(uri) : soup_uri_copy(uri, SOUP_URI_PATH, "/", SOUP_URI_NONE);
+}
+
 gboolean
 gh_net_http_allows_local_network(GhNetHttp *self)
 {
@@ -686,8 +694,9 @@ request_start_hops(GhNetHttp *self, const GhNetHttpRequest *send, const gchar *u
   request->mode = mode;
   request->max_bytes = max_bytes;
   request->session = g_object_ref(session);
+  g_autoptr(GUri) target = gh_net_http_request_uri(parsed);
   request->message = soup_message_new_from_uri(send && send->method ? send->method
-                                                                   : SOUP_METHOD_GET, parsed);
+                                                                   : SOUP_METHOD_GET, target);
   request->any_success = send != NULL;
   request->own_session = own_session;
   request->redirects_left = redirects;

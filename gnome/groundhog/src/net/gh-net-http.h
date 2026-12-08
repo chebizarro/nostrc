@@ -129,6 +129,13 @@ gboolean gh_net_address_is_public(GInetAddress *address);
 GSocketConnectable *gh_net_public_address_new(const gchar *hostname, guint16 port,
                                               const gchar *scheme);
 
+/* @uri for a SoupMessage (transfer full): the same URI, with "/" for an
+ * empty path. A URL without a path ("wss://relay.example.com", the usual
+ * spelling of a relay) parsed without G_URI_FLAGS_SCHEME_NORMALIZE keeps
+ * its empty path, and libsoup 3.4 then sends the request line
+ * "GET  HTTP/1.1", which servers refuse with 400 (nostrc-o7o3m). */
+GUri *gh_net_http_request_uri(GUri *uri);
+
 /* G21 (Blossom, charter §6): one request with a method, headers and a body,
  * made exactly like a GET above (network mode, Tor isolation, URL policy, no
  * redirect, cookie, cache or TLS resumption, max_bytes on the answer's body).

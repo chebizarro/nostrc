@@ -1170,6 +1170,99 @@ test_direct_untrusted_socket_filter(void)
   uninstall_session(session);
 }
 
+/* ---- the request line a URL without a path produces (nostrc-o7o3m) ------------- */
+
+typedef struct {
+  GSocketService *service;
+  guint16 port;
+  guint requests;
+  gchar *line; /* the last request's first line */
+} RequestLine;
+
+static void
+on_request_line(GObject *source, GAsyncResult *result, gpointer data)
+{
+  RequestLine *seen = data;
+  g_autoptr(GSocketConnection) connection = g_object_get_data(source, "connection");
+  g_object_steal_data(source, "connection");
+  gchar *line = g_data_input_stream_read_line_finish_utf8(G_DATA_INPUT_STREAM(source), result,
+                                                          NULL, NULL);
+  if (line) {
+    g_free(seen->line);
+    seen->line = g_strchomp(line);
+    seen->requests++;
+  }
+  /* No answer: the client sees a failed request, which is all it needs. */
+  (void)g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+  g_object_unref(source);
+}
+
+static gboolean
+on_request(GSocketService *service, GSocketConnection *connection, GObject *source,
+           gpointer data)
+{
+  (void)service;
+  (void)source;
+  GDataInputStream *in =
+    g_data_input_stream_new(g_io_stream_get_input_stream(G_IO_STREAM(connection)));
+  g_data_input_stream_set_newline_type(in, G_DATA_STREAM_NEWLINE_TYPE_CR_LF);
+  g_object_set_data(G_OBJECT(in), "connection", g_object_ref(connection));
+  g_data_input_stream_read_line_async(in, G_PRIORITY_DEFAULT, NULL, on_request_line, data);
+  return TRUE;
+}
+
+/* "wss://relay.example.com" is how relays are usually written. Its empty
+ * path must go out as "/": libsoup 3.4 otherwise sent "GET  HTTP/1.1", every
+ * server answered 400, and no recipient relay or issue relay was reachable
+ * (nostrc-o7o3m). Both request builders, over the libsoup transports. */
+static void
+test_rootless_url_requests_root(void)
+{
+  RequestLine seen = { 0 };
+  seen.service = g_socket_service_new();
+  seen.port = gh_test_listen_loopback(G_SOCKET_LISTENER(seen.service));
+  g_signal_connect(seen.service, "incoming", G_CALLBACK(on_request), &seen);
+  g_socket_service_start(seen.service);
+
+  g_autofree gchar *relay = g_strdup_printf("ws://127.0.0.1:%u", seen.port);
+  g_autofree gchar *json = signed_json("a relay URL without a path");
+  g_autoptr(GError) error = NULL;
+  PublishSeen sent = { 0 };
+  GhRelayPublish *publish =
+    gh_relay_publish_new_with_transport(3, json, &gh_relay_soup_publish_transport, NULL,
+                                        on_publish_update, on_publish_done, &sent, &error);
+  g_assert_no_error(error);
+  gh_relay_publish_set_deadline(publish, 15);
+  g_assert_true(gh_relay_publish_add_url(publish, relay, NULL));
+  g_assert_true(gh_relay_publish_start(publish, NULL));
+  wait_at_least(&sent.done, 1);
+  g_assert_cmpuint(seen.requests, ==, 1);
+  g_assert_cmpstr(seen.line, ==, "GET / HTTP/1.1");
+  gh_relay_publish_unref(publish);
+  g_free(sent.message);
+
+  g_autoptr(GSettings) settings = g_settings_new("org.nostr.Groundhog");
+  g_settings_set_string(settings, "network-mode", "none");
+  g_autoptr(GhNetHttp) net = gh_net_http_new(settings);
+  g_autofree gchar *http = g_strdup_printf("http://127.0.0.1:%u", seen.port);
+  Fetched fetched = { 0 };
+  gh_net_http_get_async(net, http, 1024, NULL, on_get, &fetched);
+  spin_until(fetched_done, &fetched);
+  g_assert_cmpuint(seen.requests, ==, 2);
+  g_assert_cmpstr(seen.line, ==, "GET / HTTP/1.1");
+  fetched_clear(&fetched);
+  g_clear_object(&net);
+  g_settings_reset(settings, "network-mode");
+
+  g_signal_handlers_disconnect_by_data(seen.service, &seen);
+  g_socket_service_stop(seen.service);
+  while (g_main_context_iteration(NULL, FALSE))
+    ;
+  g_socket_listener_close(G_SOCKET_LISTENER(seen.service));
+  g_clear_object(&seen.service);
+  g_free(seen.line);
+}
+
 static void
 test_upgrade_close_recovery(void)
 {
@@ -1915,6 +2008,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/net/mode-switch", test_mode_switch);
   g_test_add_func("/groundhog/net/isolation", test_isolation);
   g_test_add_func("/groundhog/net/upgrade-close-recovery", test_upgrade_close_recovery);
+  g_test_add_func("/groundhog/net/rootless-url-requests-root", test_rootless_url_requests_root);
   g_test_add_func("/groundhog/net/direct-untrusted-socket-filter", test_direct_untrusted_socket_filter);
   g_test_add_func("/groundhog/net/replayed-history-preserves-backoff", test_replayed_history_preserves_backoff);
   g_test_add_func("/groundhog/net/no-session-refuses", test_no_session_refuses);

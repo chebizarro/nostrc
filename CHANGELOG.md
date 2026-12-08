@@ -90,6 +90,12 @@ All notable changes to this project will be documented in this file.
   future algorithm value (nostrc-v04jd.2).
 
 ### Fixed
+- Groundhog: messages to other people, and issue reports, were never sent on
+  Ubuntu 24.04 (0.13.1-alpha1 and -alpha2). A relay address without a path,
+  such as `wss://relay.example.com`, was requested as `GET  HTTP/1.1` under
+  libsoup 3.4; the relay answered 400, every recipient relay showed "Couldn't
+  reach this relay" and the message stayed "Not sent yet · retrying". Relay
+  and HTTP requests now ask for `/` (nostrc-o7o3m).
 - libnostr 2.5.3 (Unreleased): the shared libwebsockets context uses its own
   log context instead of the process-wide one, whose unlocked reference count
   another libwebsockets context on another thread could corrupt until
