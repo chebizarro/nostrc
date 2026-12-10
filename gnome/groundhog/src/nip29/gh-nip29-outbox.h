@@ -105,7 +105,8 @@ const gchar *gh_nip29_op_get_signed_json(GhNip29Op *self);
 
 /* Return false to pause without changing the durable phase. */
 typedef gboolean (*GhNip29TargetGate)(const gchar *url, const gchar *group,
-                                      gint kind, const gchar *event_id, gboolean *user_selected, gpointer data);
+                                      gint kind, const gchar *event_id, const gchar *unsigned_json,
+                                      gboolean *user_selected, gpointer data);
 
 typedef struct {
   GhNip29TargetGate target_gate;

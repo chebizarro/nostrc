@@ -351,7 +351,54 @@ test_buzz_ui(void)
   g_assert_null(nip29_last_received(&f.relay, GH_BUZZ_KIND_TYPING));
   nostr_event_free(thread_event);
   g_assert_cmpuint(g_list_model_get_n_items(timeline), ==, visible_before);
+
+  g_test_message("A relay-signed archive disables thread replies and typing");
+  g_assert_true(gh_buzz_workspace_set_sharing(workspace, FALSE, TRUE, &error));
+  g_assert_no_error(error);
+  gh_buzz_workspace_select_ephemeral(workspace, TRUE, TRUE, BUZZ_CHAN, TRUE);
+  gh_buzz_workspace_user_activity(workspace);
+  UI_WAIT(f.relay.buzz_typing_writes == 1);
+  gh_clock_fake_advance(f.core.clock, 3 * G_USEC_PER_SEC);
+  f.core.mock.hold = TRUE;
+  gh_buzz_workspace_user_activity(workspace);
+  HeldWait held_typing = { &f.core.mock, 1 };
+  gh_test_spin_until(signer_held, &held_typing);
+  buzz_admin_extra(chat, "archived", "true");
+  nip29_publish_state(&f.relay, chat);
+  UI_WAIT(gh_nip29_room_get_buzz_read_only(room));
+  g_assert_false(gtk_widget_is_sensitive(thread_draft));
+  gtk_editable_set_text(GTK_EDITABLE(thread_draft), "Must not be sent");
+  g_assert_false(gtk_widget_is_sensitive(thread_send));
+  g_signal_emit_by_name(thread_send, "clicked");
+  g_assert_null(gh_nip29_room_send_thread_reply(room, gh_message_get_rumor_id(first),
+    gh_message_get_rumor_id(first), "Must not be queued", FALSE, &error));
+  g_clear_error(&error);
+  f.core.mock.hold = FALSE;
+  gh_test_signer_release_all(&f.core.mock);
+  gh_clock_fake_advance(f.core.clock, 3 * G_USEC_PER_SEC);
+  g_signal_emit_by_name(gh_content_page_get_composer(content), "user-activity");
+  gh_buzz_workspace_user_activity(workspace);
+  drain();
+  g_assert_cmpuint(f.relay.buzz_typing_writes, ==, 1);
+  g_assert_true(gh_buzz_workspace_set_sharing(workspace, FALSE, FALSE, &error));
+  g_assert_no_error(error);
+  buzz_admin_extra(chat, "archived", "false");
+  nip29_publish_state(&f.relay, chat);
+  UI_WAIT(!gh_nip29_room_get_buzz_read_only(room));
   adw_dialog_close(thread);
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+
+  f.relay.buzz_admin = TRUE;
+  nip29_set_member(&f.relay, chat, hex_alice, "owner");
+  UI_WAIT(gh_buzz_admin_can_delete(workspace, room));
+  g_assert_true(gh_buzz_ui_show_channel_info(window, conversation));
+  click_response(window, "_Channel Settings");
+  UI_WAIT(g_strcmp0(adw_dialog_get_title(buzz_dialog(window)), "Channel Settings") == 0);
+  click_response(window, "_Archive…");
+  click_response(window, "_Cancel");
+  UI_WAIT(g_strcmp0(adw_dialog_get_title(buzz_dialog(window)), "Channel Settings") == 0);
+  g_assert_null(nip29_last_received(&f.relay, 9002));
+  adw_dialog_close(buzz_dialog(window));
   UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
 
   AdwNavigationSplitView *split = gh_window_get_split(window);
@@ -365,6 +412,17 @@ test_buzz_ui(void)
   g_assert_true(gh_sidebar_page_get_panel(sidebar) == workspace_page);
 
   g_test_message("Open a DM using the roster, then move and hide it");
+  GtkWidget *new_channel = buzz_widget(GTK_WIDGET(workspace_page), "new_channel");
+  g_assert_true(gtk_widget_get_visible(new_channel));
+  g_assert_true(gtk_widget_activate_action(new_channel, "buzz.new-channel", NULL));
+  GtkWidget *create_dialog = GTK_WIDGET(buzz_dialog(window));
+  g_assert_false(gtk_widget_is_sensitive(buzz_widget(create_dialog, "submit")));
+  gtk_editable_set_text(GTK_EDITABLE(buzz_widget(create_dialog, "name")), "Duplicate");
+  click_response(window, "_Create");
+  UI_WAIT(gtk_widget_get_visible(buzz_widget(create_dialog, "name_error")));
+  click_response(window, "_Cancel");
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+
   GtkWidget *new_dm = buzz_widget(GTK_WIDGET(workspace_page), "buzz-dm-new");
   g_assert_true(gtk_widget_is_sensitive(new_dm));
   GtkWidget *sidebar_disclosure = buzz_widget(GTK_WIDGET(workspace_page), "buzz-dm-disclosure");
@@ -401,6 +459,7 @@ test_buzz_ui(void)
   g_assert_cmpstr(gh_message_get_content(gh_conversation_lookup_message(selected_dm, dm_root_id)),
                   ==, "<b>Private thread</b>");
   guint dm_visible = g_list_model_get_n_items(gh_conversation_view_get_timeline(view));
+  guint typing_before_dm = f.relay.buzz_typing_writes;
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(view), "win.buzz-thread", "(ss)",
     gh_conversation_get_room_id(selected_dm), dm_root_id));
   AdwDialog *dm_thread = buzz_dialog(window);
@@ -416,7 +475,7 @@ test_buzz_ui(void)
   }
   g_assert_cmpstr(gh_message_get_buzz_parent(dm_echo), ==, dm_root_id);
   UI_WAIT(nip29_stored(&f.relay, gh_message_get_rumor_id(dm_echo)));
-  g_assert_null(nip29_last_received(&f.relay, GH_BUZZ_KIND_TYPING));
+  g_assert_cmpuint(f.relay.buzz_typing_writes, ==, typing_before_dm);
   g_assert_cmpuint(g_list_model_get_n_items(gh_conversation_view_get_timeline(view)), ==, dm_visible);
   g_assert_cmpuint(g_list_model_get_n_items(gh_buzz_workspace_get_dms(workspace)), ==, 1);
   adw_dialog_close(dm_thread);

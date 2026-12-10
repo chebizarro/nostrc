@@ -2285,6 +2285,7 @@ test_nip11_local_denial(void)
 #include "../buzz/buzz-service-cases.h"
 #include "../buzz/buzz-presence-cases.h"
 #include "../buzz/buzz-dm-cases.h"
+#include "../buzz/buzz-admin-cases.h"
 #include "../buzz/buzz-thread-cases.h"
 #endif
 #ifdef GH_TEST_BUZZ_UI
@@ -2362,6 +2363,9 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/nip29-service/hide-admission", test_hide_admission);
   g_test_add_func("/groundhog/nip29-service/nip11-local-denial", test_nip11_local_denial);
 #ifdef GH_TEST_BUZZ
+  g_test_add_func("/groundhog/buzz-admin/create", buzz_admin_test_create);
+  g_test_add_func("/groundhog/buzz-admin/settings", buzz_admin_test_settings);
+  g_test_add_func("/groundhog/buzz-admin/non-admin", buzz_admin_test_non_admin);
   g_test_add_func("/groundhog/buzz-service/ephemeral/sharing", buzz_test_ephemeral_sharing);
   g_test_add_func("/groundhog/buzz-service/ephemeral/receive", buzz_test_ephemeral_receive);
   g_test_add_func("/groundhog/buzz-service/ephemeral/defaults", buzz_test_ephemeral_defaults);

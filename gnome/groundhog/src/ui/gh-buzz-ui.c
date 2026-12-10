@@ -1,6 +1,8 @@
 #include "gh-buzz-ui.h"
 #include "gh-buzz-presence-ui.h"
 #include "gh-buzz-dm-ui.h"
+#include "gh-buzz-admin-ui.h"
+#include "gh-buzz-admin.h"
 #include "gh-buzz-thread-ui.h"
 
 #include "gh-conversation-list.h"
@@ -28,6 +30,7 @@ typedef struct {
   GWeakRef window;
   gboolean browser;
   GtkListView *list;
+  GtkWidget *new_channel;
   GtkFilter *filter;
   GtkStack *stack;
   AdwStatusPage *empty;
@@ -127,6 +130,15 @@ gh_buzz_ui_is_workspace_room(GhWindow *window, GhConversation *conversation)
 
 static void present_dialog(GhWindow *window, AdwDialog *dialog);
 
+static void
+channel_info_response(AdwAlertDialog *dialog, const gchar *response, GhWindow *window)
+{
+  if (g_str_equal(response, "settings"))
+    gh_buzz_admin_ui_settings(window,
+      g_object_get_data(G_OBJECT(dialog), "workspace"),
+      g_object_get_data(G_OBJECT(dialog), "room"));
+}
+
 gboolean
 gh_buzz_ui_show_channel_info(GhWindow *window, GhConversation *conversation)
 {
@@ -146,6 +158,12 @@ gh_buzz_ui_show_channel_info(GhWindow *window, GhConversation *conversation)
   AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(gh_conversation_get_title(conversation), body));
   adw_alert_dialog_add_response(dialog, "close", _("_Close"));
   adw_alert_dialog_set_close_response(dialog, "close");
+  if (gh_buzz_admin_ui_has_settings(ui->room_workspace, ui->room)) {
+    adw_alert_dialog_add_response(dialog, "settings", _("_Channel Settings"));
+    g_object_set_data_full(G_OBJECT(dialog), "workspace", g_object_ref(ui->room_workspace), g_object_unref);
+    g_object_set_data_full(G_OBJECT(dialog), "room", g_object_ref(ui->room), g_object_unref);
+    g_signal_connect_object(dialog, "response", G_CALLBACK(channel_info_response), window, 0);
+  }
   present_dialog(window, ADW_DIALOG(dialog));
   return TRUE;
 }
@@ -473,6 +491,9 @@ sync_page(AdwNavigationPage *page)
   }
   set_banner(p->status, message, label, action);
   set_enabled(p, "browse", ready(p));
+  gboolean can_create = !p->browser && gh_buzz_admin_can_create(p->workspace);
+  set_enabled(p, "new-channel", can_create);
+  gtk_widget_set_visible(p->new_channel, can_create);
   set_enabled(p, "refresh", ready(p) && !p->read);
   set_enabled(p, "lookup", ready(p) && !p->read);
   const gboolean incomplete = gh_buzz_workspace_get_discovery_incomplete(p->workspace);
@@ -964,6 +985,8 @@ page_action(GSimpleAction *action, GVariant *parameter, gpointer data)
   const gchar *name = g_action_get_name(G_ACTION(action));
   if (g_str_equal(name, "browse"))
     show_workspace(window, p->workspace, TRUE, NULL);
+  else if (g_str_equal(name, "new-channel"))
+    gh_buzz_admin_ui_create(window, p->workspace);
   else if (g_str_equal(name, "members") || g_str_equal(name, "info"))
     adw_navigation_view_push(gh_sidebar_page_get_navigation(gh_window_get_sidebar(window)),
                              gh_buzz_presence_ui_page(p->workspace, g_str_equal(name, "members")));
@@ -1009,6 +1032,7 @@ show_workspace(GhWindow *window, GhBuzzWorkspace *workspace, gboolean browser, c
   p->actions = g_simple_action_group_new();
   const GActionEntry actions[] = {
     { .name = "browse", .activate = page_action }, { .name = "refresh", .activate = page_action },
+    { .name = "new-channel", .activate = page_action },
     { .name = "lookup", .activate = page_action }, { .name = "cancel", .activate = page_action },
     { .name = "retry", .activate = page_action }, { .name = "invite", .activate = page_action },
     { .name = "remove", .activate = page_action },
@@ -1018,6 +1042,7 @@ show_workspace(GhWindow *window, GhBuzzWorkspace *workspace, gboolean browser, c
   gtk_widget_insert_action_group(GTK_WIDGET(page), "buzz", G_ACTION_GROUP(p->actions));
   adw_navigation_page_set_tag(page, browser ? "workspace-channels" : "workspace");
   gtk_widget_set_visible(WIDGET(builder, "browse_channels"), !browser);
+  p->new_channel = WIDGET(builder, "new_channel");
   gtk_widget_set_visible(WIDGET(builder, "channel_tools"), browser);
   gtk_widget_set_visible(WIDGET(builder, "workspace_menu"), !browser);
   if (!browser)
@@ -1039,6 +1064,8 @@ show_workspace(GhWindow *window, GhBuzzWorkspace *workspace, gboolean browser, c
    * from the directory view but present in the Workspace channel model. */
   g_signal_connect_object(source, "items-changed", G_CALLBACK(channels_changed),
                           page, G_CONNECT_SWAPPED);
+  g_signal_connect_object(gh_buzz_workspace_get_roster(workspace), "items-changed",
+                          G_CALLBACK(channels_changed), page, G_CONNECT_SWAPPED);
   g_signal_connect_object(p->list, "activate", G_CALLBACK(channel_activate), page, 0);
   g_signal_connect_object(workspace, "notify", G_CALLBACK(workspace_changed), page, G_CONNECT_SWAPPED);
   sync_page(page);

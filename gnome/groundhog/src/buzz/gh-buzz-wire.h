@@ -61,6 +61,8 @@ NostrEvent *gh_buzz_wire_dm_hide(const gchar *channel);
 gchar *gh_buzz_wire_dm_response(const gchar *message, gboolean *created);
 /* A correlated 9030–9033 OK can confirm receipt, not a roster change. */
 gboolean gh_buzz_wire_admin_ok(int kind, gboolean accepted, const gchar *message);
+/* Takes the command-specific tags and adds the channel's h tag. */
+NostrEvent *gh_buzz_wire_channel_command(gint kind, const gchar *channel, NostrTags *tags);
 
 typedef struct {
   gchar root[65], parent[65]; /* empty if absent; lowercase */
