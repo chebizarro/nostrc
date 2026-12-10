@@ -132,6 +132,7 @@ typedef struct {
   const gchar *event_id;   /* EVENT, OK or AUTH_REFUSED; valid only during callback */
   const gchar *detail;     /* CLOSED, AUTH, OK, ERROR, AUTH_REFUSED or relay NOTICE;
                             * nullable, valid only during callback */
+  gboolean auth_retry_pending; /* CLOSED before the challenge; may still retry */
   gboolean authenticated;  /* EVENT/EOSE after matched AUTH OK on this connection */
   gboolean accepted;       /* relay-local OK, never upstream delivery */
   gboolean backfill;       /* EVENT received before this URL's EOSE */

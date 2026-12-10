@@ -295,3 +295,142 @@ buzz_test_eose_not_authority(void)
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(f.core.service)), ==, 0);
   buzz_down(&f);
 }
+
+typedef struct {
+  gboolean done;
+  GError *error;
+} BuzzReadResult;
+
+static gboolean
+buzz_read_done(gpointer data)
+{
+  return ((BuzzReadResult *)data)->done;
+}
+
+static void
+buzz_refresh_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  BuzzReadResult *read = data;
+  gh_buzz_workspace_refresh_channels_finish(GH_BUZZ_WORKSPACE(source), result, &read->error);
+  read->done = TRUE;
+}
+
+static void
+buzz_lookup_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  BuzzReadResult *read = data;
+  g_autoptr(GhBuzzChannelItem) item =
+    gh_buzz_workspace_lookup_channel_finish(GH_BUZZ_WORKSPACE(source), result, &read->error);
+  read->done = TRUE;
+}
+
+typedef struct {
+  Nip29Relay *relay;
+  gboolean named;
+  SoupWebsocketConnection *connection;
+} BuzzCatalog;
+
+static gboolean
+buzz_catalog_received(gpointer data)
+{
+  BuzzCatalog *catalog = data;
+  for (guint i = 0; i < catalog->relay->subs->len; i++) {
+    Nip29Sub *sub = g_ptr_array_index(catalog->relay->subs, i);
+    if (sub->filters->count == (catalog->named ? 2 : 1) &&
+        nostr_filter_kinds_get(&sub->filters->filters[0], 0) == NOSTR_KIND_SIMPLE_GROUP_METADATA) {
+      catalog->connection = sub->connection;
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static gboolean
+buzz_only_live(gpointer data)
+{
+  return ((Nip29Relay *)data)->subs->len == 1;
+}
+
+static void
+buzz_begin_held_discovery(BuzzFixture *f, GhBuzzWorkspace *workspace)
+{
+  /* Empty catalog: wait for the initial round to settle before withholding
+   * EOSE on the next subscription. Only the roster/notice scope stays live. */
+  BuzzReadResult initial = {0};
+  gh_buzz_workspace_refresh_channels_async(workspace, NULL, buzz_refresh_done, &initial);
+  gh_test_spin_until(buzz_read_done, &initial);
+  g_assert_no_error(initial.error);
+  gh_test_spin_until(buzz_only_live, &f->relay);
+  f->relay.hold_eose = TRUE;
+}
+
+static gboolean
+buzz_socket_closed(gpointer data)
+{
+  return soup_websocket_connection_get_state(data) == SOUP_WEBSOCKET_STATE_CLOSED;
+}
+
+static void
+buzz_test_catalog_disconnect(void)
+{
+  BuzzFixture f = {0};
+  buzz_up(&f);
+  f.relay.buzz_member = TRUE;
+  g_autoptr(GhBuzzWorkspace) workspace = buzz_add(&f);
+  buzz_wait_state(workspace, GH_BUZZ_READY);
+  buzz_begin_held_discovery(&f, workspace);
+
+  BuzzReadResult refresh = {0};
+  BuzzCatalog catalog = { .relay = &f.relay };
+  gh_buzz_workspace_refresh_channels_async(workspace, NULL, buzz_refresh_done, &refresh);
+  gh_test_spin_until(buzz_catalog_received, &catalog);
+  g_assert_false(refresh.done);
+  g_assert_false(gh_buzz_workspace_get_discovery_incomplete(workspace));
+
+  /* The directory and membership sockets both lack EOSE. Losing just the
+   * directory must finish the refresh without waiting for the other socket. */
+  g_assert_true(g_io_stream_close(soup_websocket_connection_get_io_stream(catalog.connection),
+                                  NULL, NULL));
+  gh_test_spin_until(buzz_read_done, &refresh);
+  g_assert_error(refresh.error, G_IO_ERROR, G_IO_ERROR_FAILED);
+  g_clear_error(&refresh.error);
+  g_assert_true(gh_buzz_workspace_get_discovery_incomplete(workspace));
+  g_assert_cmpint(gh_buzz_workspace_get_state(workspace), ==, GH_BUZZ_READY);
+  buzz_down(&f);
+}
+
+static void
+buzz_test_cancel_discovery(void)
+{
+  BuzzFixture f = {0};
+  buzz_up(&f);
+  f.relay.buzz_member = TRUE;
+  g_autoptr(GhBuzzWorkspace) workspace = buzz_add(&f);
+  buzz_wait_state(workspace, GH_BUZZ_READY);
+  buzz_begin_held_discovery(&f, workspace);
+
+  BuzzReadResult refresh = {0};
+  BuzzCatalog catalog = { .relay = &f.relay };
+  g_autoptr(GCancellable) refresh_cancel = g_cancellable_new();
+  gh_buzz_workspace_refresh_channels_async(workspace, refresh_cancel, buzz_refresh_done, &refresh);
+  gh_test_spin_until(buzz_catalog_received, &catalog);
+  g_assert_false(refresh.done);
+  g_cancellable_cancel(refresh_cancel);
+  gh_test_spin_until(buzz_read_done, &refresh);
+  g_assert_error(refresh.error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_clear_error(&refresh.error);
+  gh_test_spin_until(buzz_socket_closed, catalog.connection);
+
+  BuzzReadResult lookup = {0};
+  BuzzCatalog named = { .relay = &f.relay, .named = TRUE };
+  g_autoptr(GCancellable) lookup_cancel = g_cancellable_new();
+  gh_buzz_workspace_lookup_channel_async(workspace, BUZZ_CHAN, lookup_cancel, buzz_lookup_done, &lookup);
+  gh_test_spin_until(buzz_catalog_received, &named);
+  g_assert_false(lookup.done);
+  g_cancellable_cancel(lookup_cancel);
+  gh_test_spin_until(buzz_read_done, &lookup);
+  g_assert_error(lookup.error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_clear_error(&lookup.error);
+  gh_test_spin_until(buzz_socket_closed, named.connection);
+  buzz_down(&f);
+}

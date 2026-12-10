@@ -11,7 +11,6 @@
 #include <nostr-kinds.h>
 
 #define CATALOG_CAP (GH_NIP29_SERVICE_PAGE_LIMIT * GH_NIP29_SERVICE_MAX_PAGES)
-#define WATCHDOG_SECONDS 60
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(NostrEvent, nostr_event_free)
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(GhRelayScope, gh_relay_scope_unref)
@@ -112,13 +111,13 @@ struct _GhBuzzWorkspace {
   gchar *account, *detail, *roster_id, *named_id;
   gint64 roster_at;
   guint64 epoch, generation;
-  guint limit, watchdog, refresh_idle;
+  guint limit, refresh_idle;
   gboolean former_access, roster_listed, roster_available, incomplete, removing;
   gboolean round_partial, membership_done, directory_done, reprobe_on_live;
   GhBuzzWorkspaceState state;
   GCancellable *cancel;
   GhRelayScope *scopes[N_SCOPES];
-  GHashTable *directory, *members, *round_members, *notices, *round_notices, *named;
+  GHashTable *directory, *members, *round_members, *notices, *round_notices, *named, *notice_reads;
   Snapshot *named_members;
   GListStore *channels, *dms, *roster;
   GTask *refresh, *lookup;
@@ -231,6 +230,7 @@ clear_projections(GhBuzzWorkspace *self)
   g_hash_table_remove_all(self->round_notices);
   g_clear_pointer(&self->named_members, snapshot_free);
   g_hash_table_remove_all(self->named);
+  g_hash_table_remove_all(self->notice_reads);
   g_clear_pointer(&self->named_id, g_free);
   g_list_store_remove_all(self->channels);
   g_list_store_remove_all(self->roster);
@@ -248,7 +248,6 @@ gh_buzz_workspace_suspend(GhBuzzWorkspace *self)
   if (!self->store)
     return;
   self->epoch++;
-  g_clear_handle_id(&self->watchdog, g_source_remove);
   g_clear_handle_id(&self->refresh_idle, g_source_remove);
   if (self->cancel) {
     g_cancellable_cancel(self->cancel);
@@ -426,35 +425,6 @@ gh_buzz_workspace_auth_refused(GhBuzzWorkspace *self, const gchar *detail)
   }
 }
 
-static gboolean
-timeout_probe(gpointer data)
-{
-  GhBuzzWorkspace *self = data;
-  self->watchdog = 0;
-  if (self->state == GH_BUZZ_CONNECTING) {
-    gh_buzz_workspace_suspend(self);
-    state_set(self, GH_BUZZ_ERROR, "The Workspace did not finish its authenticated read");
-  } else {
-    close_scope(self, DIRECTORY);
-    close_scope(self, MEMBERS);
-    close_scope(self, NAMED);
-    self->membership_done = self->directory_done = TRUE;
-    g_clear_pointer(&self->named_id, g_free);
-    set_incomplete(self, TRUE);
-    finish_refresh(self, FALSE);
-    finish_lookup(self, NULL, FALSE);
-  }
-  return G_SOURCE_REMOVE;
-}
-
-static void
-set_watchdog(GhBuzzWorkspace *self)
-{
-  g_clear_handle_id(&self->watchdog, g_source_remove);
-  self->watchdog = g_timeout_add_seconds_full(G_PRIORITY_DEFAULT, WATCHDOG_SECONDS,
-    timeout_probe, g_object_ref(self), g_object_unref);
-}
-
 static void
 roster_event(GhBuzzWorkspace *self, const NostrEvent *event, const GhRelayUpdate *update)
 {
@@ -539,7 +509,6 @@ finish_round(GhBuzzWorkspace *self)
 {
   if (!self->directory_done || !self->membership_done)
     return;
-  g_clear_handle_id(&self->watchdog, g_source_remove);
   if (self->state != GH_BUZZ_READY)
     return;
   GHashTableIter iter;
@@ -570,6 +539,7 @@ gh_buzz_workspace_membership_changed(GhBuzzWorkspace *self, const gchar *id, gbo
     rebuild_channels(self);
   }
   g_hash_table_add(self->round_notices, g_strdup(id));
+  g_hash_table_add(self->notice_reads, g_strdup(id));
   g_hash_table_add(self->named, g_strdup(id));
   begin_named(self);
 }
@@ -598,6 +568,16 @@ apply_membership_round(GhBuzzWorkspace *self, gboolean complete)
 }
 
 static void
+stop_round(GhBuzzWorkspace *self)
+{
+  close_scope(self, DIRECTORY);
+  close_scope(self, MEMBERS);
+  self->directory_done = self->membership_done = TRUE;
+  set_incomplete(self, TRUE);
+  finish_refresh(self, FALSE);
+}
+
+static void
 scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
 {
   g_autoptr(GhBuzzWorkspace) self = g_object_ref(data);
@@ -611,14 +591,15 @@ scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
     gh_buzz_workspace_auth_refused(self, update->detail);
     return;
   }
-  if (update->notice == GH_RELAY_NOTICE_DISCONNECTED && which == LIVE) {
+  if (which == LIVE && (update->notice == GH_RELAY_NOTICE_DISCONNECTED ||
+                        update->notice == GH_RELAY_NOTICE_ERROR)) {
     /* Keep only the live connection's backoff/reconnect machinery. A fresh
      * authenticated EOSE there triggers a fresh NIP-11 and admission epoch. */
     gh_nip29_service_suspend_managed(self->groups, self->record.relay_url);
     for (ScopeKind k = DIRECTORY; k < N_SCOPES; k++)
       close_scope(self, k);
-    gh_relay_scope_end_backfill(scope, self->record.relay_url);
     self->reprobe_on_live = TRUE;
+    set_incomplete(self, TRUE);
     finish_refresh(self, FALSE);
     finish_lookup(self, NULL, FALSE);
     g_list_store_remove_all(self->channels);
@@ -630,8 +611,10 @@ scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
     if (gh_auth_policy_get_account_state(policy, self->record.relay_url) == GH_AUTH_ACCOUNT_STATE_DECLINED) {
       gh_buzz_workspace_suspend(self);
       state_set(self, GH_BUZZ_AUTH_REFUSED, "The signer declined Workspace sign-in");
+      return;
     }
-    return; /* CLOSED can precede the AUTH challenge or its matched refusal. */
+    if (update->auth_retry_pending)
+      return; /* The scope can still authenticate and reissue this REQ. */
   }
   if (update->notice == GH_RELAY_NOTICE_RELAY_NOTICE &&
       gh_buzz_wire_auth_refusal(update->detail) == GH_BUZZ_AUTH_FEDERATED_DENIAL) {
@@ -641,20 +624,22 @@ scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
   if (update->notice == GH_RELAY_NOTICE_ERROR || update->notice == GH_RELAY_NOTICE_CLOSED ||
       update->notice == GH_RELAY_NOTICE_DISCONNECTED) {
     if (which == LIVE || self->state == GH_BUZZ_CONNECTING) {
+      set_incomplete(self, TRUE);
       gh_buzz_workspace_suspend(self);
       state_set(self, GH_BUZZ_OFFLINE, "Workspace discovery was interrupted");
       return;
     }
-    set_incomplete(self, TRUE);
-    close_scope(self, which);
-    if (which == DIRECTORY) self->directory_done = TRUE;
-    if (which == MEMBERS) self->membership_done = TRUE;
     if (which == NAMED) {
+      set_incomplete(self, TRUE);
+      close_scope(self, NAMED);
       finish_lookup(self, self->named_id, FALSE);
+      g_hash_table_remove(self->notice_reads, self->named_id);
       g_clear_pointer(&self->named_id, g_free);
+      g_clear_pointer(&self->named_members, snapshot_free);
+      finish_refresh(self, FALSE);
       begin_named(self);
     } else {
-      finish_round(self);
+      stop_round(self);
     }
     return;
   }
@@ -706,6 +691,8 @@ scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
           g_hash_table_remove(self->members, self->named_id);
           gh_nip29_service_suspend_managed_room(self->groups, self->record.relay_url, self->named_id);
         }
+        if (!g_hash_table_contains(self->named, self->named_id))
+          g_hash_table_remove(self->notice_reads, self->named_id);
         g_clear_pointer(&self->named_members, snapshot_free);
         finish_lookup(self, self->named_id, complete &&
                       !g_hash_table_contains(self->named, self->named_id));
@@ -741,6 +728,7 @@ scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
         return;
       g_hash_table_replace(self->notices, g_strdup(id), snapshot_new(event, update));
       g_hash_table_add(self->round_notices, g_strdup(id));
+      g_hash_table_add(self->notice_reads, g_strdup(id));
       g_hash_table_add(self->named, g_strdup(id));
       if (self->state == GH_BUZZ_READY)
         gh_buzz_workspace_membership_changed(self, id, kind == GH_BUZZ_KIND_MEMBER_REMOVED);
@@ -824,7 +812,6 @@ begin_named(GhBuzzWorkspace *self)
   g_hash_table_iter_init(&iter, self->named);
   if (!g_hash_table_iter_next(&iter, &key, NULL)) {
     if (self->directory_done && self->membership_done) {
-      g_clear_handle_id(&self->watchdog, g_source_remove);
       finish_refresh(self, !self->incomplete);
     }
     return;
@@ -836,10 +823,9 @@ begin_named(GhBuzzWorkspace *self)
   const int kinds[] = {NOSTR_KIND_SIMPLE_GROUP_METADATA, NOSTR_KIND_SIMPLE_GROUP_MEMBERS};
   add_filter(self, filters, &kinds[0], 1, self->named_id, FALSE, FALSE, 1);
   add_filter(self, filters, &kinds[1], 1, self->named_id, FALSE, FALSE, 1);
-  if (!self->watchdog)
-    set_watchdog(self);
   if (!open_scope(self, NAMED, filters)) {
     finish_lookup(self, self->named_id, FALSE);
+    g_hash_table_remove(self->notice_reads, self->named_id);
     g_clear_pointer(&self->named_id, g_free);
     set_incomplete(self, TRUE);
     finish_refresh(self, FALSE);
@@ -860,7 +846,6 @@ begin_round(GhBuzzWorkspace *self)
   const int kinds[] = {NOSTR_KIND_SIMPLE_GROUP_METADATA, NOSTR_KIND_SIMPLE_GROUP_MEMBERS};
   add_filter(self, members, &kinds[1], 1, NULL, TRUE, TRUE, 0);
   add_filter(self, directory, &kinds[0], 1, NULL, FALSE, TRUE, 0);
-  set_watchdog(self);
   if (!open_scope(self, MEMBERS, members)) {
     nostr_filters_free(directory);
   } else if (open_scope(self, DIRECTORY, directory)) {
@@ -912,7 +897,6 @@ probed(GObject *source, GAsyncResult *result, gpointer data)
   add_filter(self, filters, &roster, 1, NULL, FALSE, FALSE, 1);
   add_filter(self, filters, notices, G_N_ELEMENTS(notices), NULL, TRUE, TRUE, self->limit);
   state_set(self, GH_BUZZ_CONNECTING, NULL);
-  set_watchdog(self);
   if (!open_scope(self, LIVE, filters)) {
     gh_buzz_workspace_suspend(self);
     state_set(self, GH_BUZZ_ERROR, "Could not open this Workspace");
@@ -1108,13 +1092,16 @@ refresh_cancelled(GCancellable *cancel, gpointer data)
 {
   (void)cancel;
   g_autoptr(GhBuzzWorkspace) self = g_object_ref(data);
-  close_scope(self, DIRECTORY);
-  close_scope(self, MEMBERS);
-  self->directory_done = self->membership_done = TRUE;
-  if (!self->scopes[NAMED])
-    g_clear_handle_id(&self->watchdog, g_source_remove);
-  set_incomplete(self, TRUE);
-  finish_refresh(self, FALSE);
+  if (self->directory_done && self->membership_done && self->named_id &&
+      g_strcmp0(self->lookup_id, self->named_id) != 0) {
+    close_scope(self, NAMED);
+    if (g_hash_table_contains(self->notice_reads, self->named_id))
+      g_hash_table_add(self->named, g_strdup(self->named_id));
+    g_clear_pointer(&self->named_id, g_free);
+    g_clear_pointer(&self->named_members, snapshot_free);
+  }
+  stop_round(self);
+  begin_named(self);
   return G_SOURCE_REMOVE;
 }
 
@@ -1123,9 +1110,22 @@ lookup_cancelled(GCancellable *cancel, gpointer data)
 {
   (void)cancel;
   g_autoptr(GhBuzzWorkspace) self = g_object_ref(data);
-  /* A named query may also be reconciling a membership notice. In that case
-   * the caller cancels its wait, not the shared authoritative read. */
+  const gchar *id = self->lookup_id;
+  gboolean reconcile = id && (g_hash_table_contains(self->notice_reads, id) ||
+    (g_hash_table_contains(self->members, id) && !g_hash_table_contains(self->directory, id)));
+  if (id && g_strcmp0(self->named_id, id) == 0) {
+    close_scope(self, NAMED);
+    g_clear_pointer(&self->named_id, g_free);
+    g_clear_pointer(&self->named_members, snapshot_free);
+  }
+  if (id) {
+    if (reconcile)
+      g_hash_table_add(self->named, g_strdup(id));
+    else
+      g_hash_table_remove(self->named, id);
+  }
   finish_lookup(self, NULL, FALSE);
+  begin_named(self);
   return G_SOURCE_REMOVE;
 }
 
@@ -1227,6 +1227,7 @@ gh_buzz_workspace_finalize(GObject *object)
   g_hash_table_unref(self->round_notices);
   g_clear_pointer(&self->named_members, snapshot_free);
   g_hash_table_unref(self->named);
+  g_hash_table_unref(self->notice_reads);
   g_object_unref(self->channels);
   g_object_unref(self->dms);
   g_object_unref(self->roster);
@@ -1265,6 +1266,7 @@ gh_buzz_workspace_init(GhBuzzWorkspace *self)
   self->notices = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, snapshot_free);
   self->round_notices = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
   self->named = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  self->notice_reads = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 }
 
 GhBuzzWorkspace *

@@ -2338,6 +2338,8 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/buzz-service/unsupported", buzz_test_unsupported);
   g_test_add_func("/groundhog/buzz-service/startup-resume", buzz_test_startup_and_resume);
   g_test_add_func("/groundhog/buzz-service/unauthenticated-eose", buzz_test_eose_not_authority);
+  g_test_add_func("/groundhog/buzz-service/catalog-disconnect", buzz_test_catalog_disconnect);
+  g_test_add_func("/groundhog/buzz-service/discovery-cancel", buzz_test_cancel_discovery);
   g_test_add_func("/groundhog/buzz-http-media/claim/policy", buzz_test_policy_claim);
   g_test_add_func("/groundhog/buzz-http-media/claim/remove", buzz_test_remove_claim);
   g_test_add_func("/groundhog/buzz-http-media/claim/lost-response", buzz_test_lost_response);

@@ -814,6 +814,9 @@ on_page_update(GhRelayScope *page, const GhRelayUpdate *update, gpointer data)
       emit_update(scope, update);
     break;
   case GH_RELAY_NOTICE_CLOSED:
+    if (update->auth_retry_pending)
+      break;
+    G_GNUC_FALLTHROUGH;
   case GH_RELAY_NOTICE_ERROR:
   case GH_RELAY_NOTICE_DISCONNECTED:
     g_debug("relay scope: an older page from %s failed: %s", endpoint->url,
@@ -1063,7 +1066,9 @@ gh_relay_scope_notice(GhRelayScope *scope, const gchar *url,
       !scope->cancelled) {
     GhRelayUpdate update = { .notice = notice, .url = url,
                              .event_id = event_id, .detail = detail,
-                             .accepted = accepted };
+                             .accepted = accepted,
+                             .auth_retry_pending = notice == GH_RELAY_NOTICE_CLOSED &&
+                                                   endpoint->auth_needed };
     if (notice == GH_RELAY_NOTICE_CLOSED && !endpoint->eose)
       reset_paging(endpoint);         /* no EOSE follows for this REQ */
     emit_update(scope, &update);
