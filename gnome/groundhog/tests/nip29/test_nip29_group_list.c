@@ -879,6 +879,62 @@ test_forget_and_refused(void)
   fixture_down(&f);
 }
 
+static void
+test_managed_url_is_excluded(void)
+{
+  Fixture f;
+  fixture_up(&f);
+  nip29_add_group(&f.group, "managed", "Managed");
+  const gchar *const managed[] = {"group", "managed", f.group.url, NULL};
+  const gchar *const generic[] = {"group", "generic", f.disc.url, NULL};
+  const gchar *const relay[] = {"r", f.group.url, NULL};
+  const gchar *const *const spec[] = {managed, generic, relay, NULL};
+  g_autoptr(GPtrArray) pub = tags_of(spec);
+  g_autofree gchar *existing = other_device_list(g_get_real_time() / G_USEC_PER_SEC - 30,
+                                                pub, NULL);
+  relay_put(&f.write, existing);
+  device_up(&f);
+  gh_nip29_service_register_managed(f.service, f.group.url);
+  wait_state(f.list, GH_NIP29_GROUP_LIST_SYNCED);
+  wait_restorable(f.list, 1);
+  g_autoptr(GPtrArray) offer = gh_nip29_group_list_dup_restorable(f.list);
+  GhNip29ListedGroup *listed = g_ptr_array_index(offer, 0);
+  g_assert_cmpstr(listed->group_id, ==, "generic");
+  GhNip29ListedGroup stale = {.relay_url = f.group.url, .group_id = "managed"};
+  g_autoptr(GPtrArray) chosen = g_ptr_array_new();
+  g_ptr_array_add(chosen, &stale);
+  g_assert_cmpuint(gh_nip29_group_list_restore(f.list, chosen, NULL), ==, 0);
+  g_assert_cmpuint(f.group.reqs, ==, 0);
+  g_autofree gchar *before = stored_list(&f.write);
+  g_assert_cmpstr(id_of(before), ==, id_of(existing));
+  nip29_add_group(&f.disc, "fresh", "Fresh generic group");
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNip29Room) fresh = gh_nip29_service_join(f.service, f.disc.url, "fresh",
+                                                     NULL, NULL, &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(fresh);
+  wait_join(fresh, GH_NIP29_JOIN_MEMBER);
+  wait_list(&f.write, id_of(existing));
+  g_autofree gchar *after = stored_list(&f.write);
+  NostrEvent *event = parse(after);
+  NostrTags *tags = nostr_event_get_tags(event);
+  gboolean kept_generic = FALSE;
+  for (gsize i = 0; i < nostr_tags_size(tags); i++) {
+    NostrTag *tag = nostr_tags_get(tags, i);
+    if (nostr_tag_size(tag) >= 2)
+      g_assert_cmpstr(nostr_tag_get(tag, 1), !=, f.group.url);
+    if (nostr_tag_size(tag) >= 3) {
+      g_assert_cmpstr(nostr_tag_get(tag, 2), !=, f.group.url);
+      kept_generic |= g_strcmp0(nostr_tag_get(tag, 2), f.disc.url) == 0;
+    }
+  }
+  g_assert_true(kept_generic);
+  g_autoptr(GPtrArray) private = private_items(event);
+  g_assert_true(has_tag(private, "group", "fresh", f.disc.url));
+  nostr_event_free(event);
+  fixture_down(&f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -895,6 +951,7 @@ main(int argc, char **argv)
                   test_local_group_survives_newer_list);
   g_test_add_func("/groundhog/nip29-group-list/forget-and-refused", test_forget_and_refused);
   g_test_add_func("/groundhog/nip29-group-list/fail-closed", test_fail_closed);
+  g_test_add_func("/groundhog/nip29-group-list/managed-exclusion", test_managed_url_is_excluded);
   gint rc = g_test_run();
   gh_test_bus_down(&shared_bus);
   g_free(hex_alice);

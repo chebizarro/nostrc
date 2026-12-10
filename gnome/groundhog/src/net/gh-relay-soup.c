@@ -260,8 +260,12 @@ scope_message(SoupHandle *handle, NostrEnvelope *envelope)
       gh_relay_scope_auth_challenge(handle->scope, handle->url, challenge);
     return;
   }
+  case NOSTR_ENVELOPE_NOTICE:
+    gh_relay_scope_notice(handle->scope, handle->url, GH_RELAY_NOTICE_RELAY_NOTICE, NULL,
+                          FALSE, nostr_notice_envelope_get_message((NostrNoticeEnvelope *)envelope));
+    return;
   default:
-    return; /* NOTICE and anything else: not logged (PD-10) */
+    return; /* Unrecognized frames are not logged (PD-10). */
   }
 }
 

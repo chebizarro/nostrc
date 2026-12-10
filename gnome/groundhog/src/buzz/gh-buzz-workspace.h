@@ -1,0 +1,62 @@
+#ifndef GH_BUZZ_WORKSPACE_H
+#define GH_BUZZ_WORKSPACE_H
+
+#include "gh-buzz-http.h"
+#include "gh-nip29-service.h"
+
+G_BEGIN_DECLS
+
+typedef enum {
+  GH_BUZZ_PROBING, GH_BUZZ_CONNECTING, GH_BUZZ_INVITE_REQUIRED, GH_BUZZ_CLAIMING,
+  GH_BUZZ_READY, GH_BUZZ_OFFLINE, GH_BUZZ_AUTH_REFUSED, GH_BUZZ_ACCESS_REMOVED,
+  GH_BUZZ_UNSUPPORTED, GH_BUZZ_ERROR
+} GhBuzzWorkspaceState;
+
+#define GH_TYPE_BUZZ_CHANNEL_ITEM (gh_buzz_channel_item_get_type())
+G_DECLARE_FINAL_TYPE(GhBuzzChannelItem, gh_buzz_channel_item, GH, BUZZ_CHANNEL_ITEM, GObject)
+/* All strings and the flags are borrowed from the immutable row. */
+const GhBuzzChannel *gh_buzz_channel_item_get_metadata(GhBuzzChannelItem *);
+GhNip29Room *gh_buzz_channel_item_dup_room(GhBuzzChannelItem *);
+
+#define GH_TYPE_BUZZ_MEMBER (gh_buzz_member_get_type())
+G_DECLARE_FINAL_TYPE(GhBuzzMember, gh_buzz_member, GH, BUZZ_MEMBER, GObject)
+const gchar *gh_buzz_member_get_pubkey(GhBuzzMember *);
+const gchar *gh_buzz_member_get_role(GhBuzzMember *);
+
+#define GH_TYPE_BUZZ_WORKSPACE (gh_buzz_workspace_get_type())
+G_DECLARE_FINAL_TYPE(GhBuzzWorkspace, gh_buzz_workspace, GH, BUZZ_WORKSPACE, GObject)
+
+const gchar *gh_buzz_workspace_get_relay_url(GhBuzzWorkspace *);
+const gchar *gh_buzz_workspace_get_display_name(GhBuzzWorkspace *);
+GhBuzzWorkspaceState gh_buzz_workspace_get_state(GhBuzzWorkspace *);
+const gchar *gh_buzz_workspace_get_detail(GhBuzzWorkspace *);
+gboolean gh_buzz_workspace_get_discovery_incomplete(GhBuzzWorkspace *);
+gboolean gh_buzz_workspace_get_roster_available(GhBuzzWorkspace *);
+/* Borrowed models; observe items-changed. DM model stays empty in W3. */
+GListModel *gh_buzz_workspace_get_channels(GhBuzzWorkspace *);
+GListModel *gh_buzz_workspace_get_dms(GhBuzzWorkspace *);
+GListModel *gh_buzz_workspace_get_roster(GhBuzzWorkspace *);
+void gh_buzz_workspace_retry(GhBuzzWorkspace *);
+
+void gh_buzz_workspace_policy_async(GhBuzzWorkspace *, GCancellable *,
+                                   GAsyncReadyCallback, gpointer);
+GhBuzzPolicy *gh_buzz_workspace_policy_finish(GhBuzzWorkspace *, GAsyncResult *, GError **);
+/* Accepted version must be from the policy explicitly shown to the user.
+ * NULL means no policy. Success means the HTTP claim was acknowledged;
+ * wait for READY before showing joined state. */
+void gh_buzz_workspace_claim_async(GhBuzzWorkspace *, const gchar *invite,
+                                  const gchar *accepted_version, gboolean age_confirmed,
+                                  GCancellable *, GAsyncReadyCallback, gpointer);
+gboolean gh_buzz_workspace_claim_finish(GhBuzzWorkspace *, GAsyncResult *, GError **);
+void gh_buzz_workspace_refresh_channels_async(GhBuzzWorkspace *, GCancellable *,
+                                              GAsyncReadyCallback, gpointer);
+gboolean gh_buzz_workspace_refresh_channels_finish(GhBuzzWorkspace *, GAsyncResult *, GError **);
+/* Named #d lookup, including unlisted open channels. Does not join. */
+void gh_buzz_workspace_lookup_channel_async(GhBuzzWorkspace *, const gchar *id, GCancellable *,
+                                            GAsyncReadyCallback, gpointer);
+GhBuzzChannelItem *gh_buzz_workspace_lookup_channel_finish(GhBuzzWorkspace *, GAsyncResult *,
+                                                          GError **);
+GhNip29Op *gh_buzz_workspace_join_channel(GhBuzzWorkspace *, const gchar *id, GError **);
+
+G_END_DECLS
+#endif

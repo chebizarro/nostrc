@@ -156,6 +156,8 @@ UNWAIVABLE = {"gsettings-allowlist", "app-id", "message-status", "relay-suggesti
 
 # (rule, path relative to GROUNDHOG_DIR, exact reported match) -> justification.
 EXCEPTIONS = {
+    ("url-literal", "src/buzz/gh-buzz-workspace.c", "https://github.com/block/buzz"):
+        "NIP-11 software identifier compared as a string; never a request destination",
     # F1: Connector guides are copied into user-approved installation prompts
     # or opened only by a deliberate Docs click. Groundhog never fetches them.
     ("url-literal", "data/agents/connectors.ini", "https://github.com/marmot-protocol/mdk/blob/master/crates/agent-connector/README.md"):
@@ -662,10 +664,11 @@ def check_sources(tree):
                               lambda s: f"{s} signs in as the account: only for a purpose "
                                         "§4.4 R1 allows; add the file to ACCOUNT_PURPOSE_FILES "
                                         "with its §4.3 purpose")
-        if not rel.startswith("src/app/gh-auth-policy."):
+        if (not rel.startswith("src/app/gh-auth-policy.") and
+                rel != "src/buzz/gh-buzz-workspace.c"):
             found += find_all("auth-policy", rel, code, re.compile(r"\bGH_AUTH_PURPOSE_BUZZ_WORKSPACE\b"),
                               lambda s: f"{s} needs a confirmed Workspace record; only its "
-                                        "definition is allowed until the admission entrypoint exists")
+                                        "admission service may select this purpose")
         if rel != NIP46_CLIENT_AUTH_SOURCE:
             for match in SIGNER_CONTROL_RE.finditer(code):
                 owner = "src/relay/gh-relay-" + ("scope" if "scope" in match.group() else "publish")

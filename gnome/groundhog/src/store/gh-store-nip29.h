@@ -128,5 +128,8 @@ gboolean gh_store_nip29_reset_latest(GhStoreNip29 *self, GhConversation *convers
 /* Detaches from the model and the store. Idempotent. */
 void gh_store_nip29_close(GhStoreNip29 *self);
 
+/* Restore only after fresh Workspace admission and room membership. */
+gboolean gh_store_nip29_restore_managed(GhStoreNip29 *, GhConversationStore *,
+                                        gint64, const gchar *, GError **);
 G_END_DECLS
 #endif

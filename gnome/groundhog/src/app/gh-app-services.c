@@ -260,6 +260,12 @@ account_attachment_servers(GObject *owner)
   return gh_social_lists_dup_servers(GH_SOCIAL_LISTS(owner), NULL);
 }
 #if GROUNDHOG_HAVE_ATTACHMENTS
+GObject *
+gh_app_services_get_buzz_service(GhAppServices *self)
+{
+  return self->outbox ? gh_app_outbox_get_buzz_service(self->outbox) : NULL;
+}
+
 static gboolean
 save_attachment_servers(GObject *owner, const gchar *const *servers, GError **error)
 {

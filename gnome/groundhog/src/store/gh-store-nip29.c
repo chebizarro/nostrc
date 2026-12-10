@@ -853,6 +853,8 @@ gh_store_nip29_attach(GhStoreNip29 *self, GhConversationStore *model, guint page
   sqlite3_stmt *stmt = prepare(store,
     "SELECT id, backend_key FROM conversations c WHERE backend = 2 AND "
     "EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id) "
+    "AND NOT EXISTS (SELECT 1 FROM nip29_groups g JOIN buzz_workspaces w USING(relay_url) "
+    "WHERE g.conversation_id = c.id) "
     "ORDER BY last_activity DESC, backend_key", error);
   if (!stmt)
     return FALSE;
@@ -1008,6 +1010,15 @@ gh_store_nip29_reset_latest(GhStoreNip29 *self, GhConversation *conversation,
   guint listed = 0;
   return restore_room(self, model, id, room_id, NULL, GH_CONVERSATION_WINDOW_OPEN,
                       TRUE, &listed, error);
+}
+
+gboolean
+gh_store_nip29_restore_managed(GhStoreNip29 *self, GhConversationStore *model,
+                              gint64 id, const gchar *room_id, GError **error)
+{
+  guint listed = 0;
+  return check_open(self, error) &&
+    restore_room(self, model, id, room_id, NULL, GH_STORE_NIP29_PAGE_SIZE, TRUE, &listed, error);
 }
 
 /* ---- Object ---------------------------------------------------------------------- */

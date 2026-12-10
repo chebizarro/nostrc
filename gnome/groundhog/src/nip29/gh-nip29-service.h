@@ -344,5 +344,26 @@ GhNip29Op *gh_nip29_service_send_with_tags(GhNip29Service *self, GhNip29Room *ro
 GhNip29Op *gh_nip29_service_send_reaction_with_tags(GhNip29Service *self, GhNip29Room *room,
     const gchar *target, const gchar *pubkey, const gchar *kind, const gchar *emoji,
     GhReactionStore *reactions, GPtrArray *tags, GError **error);
+/* Internal to the Workspace service. URL registration fences legacy state
+ * before the first probe. The key and epoch are only set after admission. */
+gboolean gh_nip29_service_is_managed(GhNip29Service *, const gchar *url);
+void gh_nip29_service_register_managed(GhNip29Service *, const gchar *url);
+void gh_nip29_service_suspend_managed(GhNip29Service *, const gchar *url);
+void gh_nip29_service_drop_managed_rooms(GhNip29Service *, const gchar *url);
+void gh_nip29_service_open_managed(GhNip29Service *, const gchar *url,
+                                    const gchar *key, guint64 generation, guint64 epoch,
+                                    guint page_limit);
+GhNip29Room *gh_nip29_service_adopt_managed(GhNip29Service *, const gchar *url,
+                                          guint64 generation, guint64 epoch,
+                                          const gchar *metadata, const gchar *members,
+                                          GError **);
+void gh_nip29_service_suspend_managed_room(GhNip29Service *, const gchar *url,
+                                           const gchar *id);
+GhNip29Op *gh_nip29_service_join_managed(GhNip29Service *, const gchar *url,
+                                        guint64 generation, guint64 epoch,
+                                        const gchar *metadata, GError **);
+gboolean gh_nip29_room_get_buzz_access(GhNip29Room *);
+gboolean gh_nip29_room_get_buzz_read_only(GhNip29Room *);
+/* "managed-auth-refused" (url, raw detail) is matched AUTH evidence. */
 G_END_DECLS
 #endif
