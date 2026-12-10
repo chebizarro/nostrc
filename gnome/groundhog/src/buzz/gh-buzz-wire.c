@@ -662,11 +662,11 @@ sidebar_rows(const json_t *list)
   json_t *row, *thread;
   json_array_foreach(list, i, row) {
     const json_t *threads = json_object_get(row, "threads");
-    if (json_object_size(row) != 6 || !is_uuid(field(row, "channel_id")) ||
+    if (!is_uuid(field(row, "channel_id")) ||
         !read_position(row) || !json_is_array(threads) || json_array_size(threads) > 25)
       return FALSE;
     json_array_foreach(threads, j, thread) {
-      if (json_object_size(thread) != 5 || !read_position(thread) ||
+      if (!read_position(thread) ||
           !is_hex(field(thread, "root_id")) || !json_is_true(json_object_get(thread, "unread")))
         return FALSE;
     }
@@ -679,7 +679,7 @@ read_outcomes(const json_t *doc)
 {
   const json_t *list = json_object_get(doc, "outcomes");
   const json_t *channels = json_object_get(doc, "channels");
-  if (json_object_size(doc) != (channels ? 2 : 1) || !json_is_array(list) ||
+  if (!json_is_array(list) ||
       json_array_size(list) == 0 || json_array_size(list) > 100 ||
       (channels && !sidebar_rows(channels)))
     return FALSE;
@@ -688,9 +688,9 @@ read_outcomes(const json_t *doc)
   json_array_foreach(list, i, row) {
     const gchar *status = field(row, "status");
     if (g_strcmp0(status, "unknown") == 0) {
-      if (json_object_size(row) != 2 || !json_is_true(json_object_get(row, "retryable")))
+      if (!json_is_true(json_object_get(row, "retryable")))
         return FALSE;
-    } else if (json_object_size(row) != 1 || !status ||
+    } else if (!status ||
                (strcmp(status, "applied") && strcmp(status, "blocked") && strcmp(status, "invalid"))) {
       return FALSE;
     }
@@ -789,7 +789,9 @@ gh_buzz_wire_json_shape(GhBuzzJsonShape shape, const gchar *wire)
       return FALSE;
     wire += strlen("members: ");
   }
-  json_auto_t *doc = load_object(wire, JSON_MAX);
+  gsize limit = (shape == GH_BUZZ_JSON_SIDEBAR || shape == GH_BUZZ_JSON_READ_OUTCOMES)
+    ? 1024 * 1024 : JSON_MAX;
+  json_auto_t *doc = load_object(wire, limit);
   if (!doc)
     return FALSE;
   switch (shape) {
@@ -809,7 +811,7 @@ gh_buzz_wire_json_shape(GhBuzzJsonShape shape, const gchar *wire)
     return read_capability(doc);
   case GH_BUZZ_JSON_SIDEBAR: {
     const json_t *cursor = json_object_get(doc, "next_cursor");
-    return json_object_size(doc) == 2 && sidebar_rows(json_object_get(doc, "channels")) &&
+    return sidebar_rows(json_object_get(doc, "channels")) &&
            (json_is_null(cursor) || is_uuid(json_string_value(cursor)));
   }
   case GH_BUZZ_JSON_READ_OUTCOMES:

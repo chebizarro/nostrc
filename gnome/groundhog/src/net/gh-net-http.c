@@ -726,7 +726,8 @@ request_start_hops(GhNetHttp *self, const GhNetHttpRequest *send, const gchar *u
   g_autoptr(GUri) target = gh_net_http_request_uri(parsed);
   request->message = soup_message_new_from_uri(send && send->method ? send->method
                                                                    : SOUP_METHOD_GET, target);
-  request->structured = source_tag == gh_net_http_post_json_async;
+  request->structured = source_tag == gh_net_http_post_json_async ||
+                        source_tag == gh_net_http_get_json_authorized_async;
   request->any_success = send != NULL;
   request->own_session = own_session;
   request->redirects_left = redirects;
@@ -844,6 +845,42 @@ gh_net_http_get_checked_async(GhNetHttp *self, const gchar *uri, const gchar *ac
 }
 
 void
+gh_net_http_get_json_authorized_async(GhNetHttp *self, const gchar *uri, const gchar *authorization,
+                                      gsize max_bytes, GCancellable *cancellable,
+                                      GAsyncReadyCallback callback, gpointer data)
+{
+  g_return_if_fail(GH_IS_NET_HTTP(self));
+  if (!uri || !authorization || !header_value_ok(authorization) || !max_bytes ||
+      max_bytes > GH_NET_HTTP_MAX_JSON_POST) {
+    g_task_report_new_error(self, callback, data, gh_net_http_get_json_authorized_async,
+                            G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid authorized GET request");
+    return;
+  }
+  GhNetHttpRequest request = { .method = SOUP_METHOD_GET, .authorization = authorization };
+  request_start_hops(self, &request, uri, "application/json", max_bytes, TRUE, FALSE, 0,
+                     gh_net_http_get_json_authorized_async, cancellable, callback, data);
+}
+
+GhNetHttpResponse *
+gh_net_http_get_json_authorized_finish(GhNetHttp *self, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+  g_return_val_if_fail(g_async_result_is_tagged(result, gh_net_http_get_json_authorized_async), NULL);
+  return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+gint64
+gh_net_http_retry_after_seconds(const gchar *value, gint64 now_unix)
+{
+  if (!value || !*value)
+    return -1;
+  if (strspn(value, "0123456789") == strlen(value))
+    return MIN(g_ascii_strtoull(value, NULL, 10), (guint64)(G_MAXINT64 / G_USEC_PER_SEC - 1));
+  g_autoptr(GDateTime) date = soup_date_time_new_from_http_string(value);
+  return date ? MAX(0, g_date_time_to_unix(date) - now_unix) : -1;
+}
+
+void
 gh_net_http_response_free(GhNetHttpResponse *response)
 {
   if (!response)
@@ -895,7 +932,8 @@ GBytes *
 gh_net_http_get_finish(GhNetHttp *self, GAsyncResult *result, GError **error)
 {
   g_return_val_if_fail(g_task_is_valid(result, self), NULL);
-  g_return_val_if_fail(!g_async_result_is_tagged(result, gh_net_http_post_json_async), NULL);
+  g_return_val_if_fail(!g_async_result_is_tagged(result, gh_net_http_post_json_async) &&
+                       !g_async_result_is_tagged(result, gh_net_http_get_json_authorized_async), NULL);
   return g_task_propagate_pointer(G_TASK(result), error);
 }
 

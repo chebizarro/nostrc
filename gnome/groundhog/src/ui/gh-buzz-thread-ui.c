@@ -1,4 +1,6 @@
 #include "gh-buzz-thread-ui.h"
+#include "gh-buzz-read-state-ui.h"
+#include "gh-store-buzz.h"
 
 #include <glib/gi18n.h>
 
@@ -7,8 +9,12 @@
 typedef struct {
   GhNip29Room *room;
   GhConversation *conversation;
+  GhBuzzWorkspace *workspace;
+  GWeakRef window;
+  GtkLabel *read_summary;
   gchar *root, *parent, *focus_id;
   GtkListBox *messages;
+  GtkWidget *viewport;
   GtkEntry *draft;
   GtkCheckButton *broadcast;
   GtkWidget *send;
@@ -37,6 +43,8 @@ thread_pane_free(gpointer data)
   g_clear_object(&pane->read);
   g_clear_object(&pane->room);
   g_clear_object(&pane->conversation);
+  g_clear_object(&pane->workspace);
+  g_weak_ref_clear(&pane->window);
   g_clear_pointer(&pane->shown, g_ptr_array_unref);
   g_free(pane->root);
   g_free(pane->parent);
@@ -120,6 +128,48 @@ append_message(ThreadPane *pane, GhMessage *message, AdwDialog *dialog)
 }
 
 static void
+sync_thread_read(AdwDialog *dialog)
+{
+  ThreadPane *pane = thread_pane(dialog);
+  if (pane->closed)
+    return;
+  const gchar *channel = gh_nip29_room_get_group_id(pane->room);
+  g_autoptr(GPtrArray) rows = gh_buzz_workspace_read_rows(pane->workspace, channel);
+  const GhStoreBuzzReadRow *position = NULL;
+  for (guint i = 0; rows && i < rows->len; i++) {
+    const GhStoreBuzzReadRow *row = g_ptr_array_index(rows, i);
+    if (g_str_equal(row->root_id, pane->root)) {
+      position = row;
+      break;
+    }
+  }
+  g_autofree gchar *summary = position
+    ? gh_buzz_read_state_ui_summary(position->unread != 0, position->mentions, FALSE) : NULL;
+  gtk_label_set_text(pane->read_summary, summary ? summary : "");
+  gtk_widget_set_visible(GTK_WIDGET(pane->read_summary), summary != NULL);
+  g_autoptr(GtkWindow) window = g_weak_ref_get(&pane->window);
+  /* Search positions this pane at a hit, not at the thread frontier. The
+   * normal thread-open action is the reading path, not history lookup. */
+  if (pane->focus_id || !position || !position->latest_id || !window || !gtk_window_is_active(window) ||
+      !gtk_widget_get_mapped(GTK_WIDGET(dialog)))
+    return;
+  for (guint i = 0; pane->shown && i < pane->shown->len; i++) {
+    GhMessage *message = g_ptr_array_index(pane->shown, i);
+    if (gh_message_is_signed(message) && g_str_equal(gh_message_get_rumor_id(message), position->latest_id)) {
+      for (GtkWidget *row = gtk_widget_get_first_child(GTK_WIDGET(pane->messages)); row;
+           row = gtk_widget_get_next_sibling(row)) {
+        if (!g_strcmp0(g_object_get_data(G_OBJECT(row), "event-id"), position->latest_id) &&
+            gh_buzz_read_state_ui_is_displayed(row, pane->viewport)) {
+          gh_buzz_workspace_mark_through(pane->workspace, channel, pane->root, position->latest_id);
+          break;
+        }
+      }
+      break;
+    }
+  }
+}
+
+static void
 refresh(AdwDialog *dialog)
 {
   ThreadPane *pane = thread_pane(dialog);
@@ -144,6 +194,7 @@ refresh(AdwDialog *dialog)
     append_message(pane, g_ptr_array_index(rows, i), dialog);
   g_clear_pointer(&pane->shown, g_ptr_array_unref);
   pane->shown = g_steal_pointer(&rows);
+  sync_thread_read(dialog);
   sync_composer(pane);
   gtk_label_set_text(pane->status, pane->read ? _("Loading thread history…") :
     error ? _("Could not read this thread") :
@@ -285,7 +336,8 @@ gh_buzz_thread_ui_cancel(AdwDialog *dialog)
 }
 
 AdwDialog *
-gh_buzz_thread_ui_new(GhNip29Room *room, GhConversation *conversation, const gchar *root)
+gh_buzz_thread_ui_new(GhNip29Room *room, GhConversation *conversation, const gchar *root,
+                      GhBuzzWorkspace *workspace, GtkWindow *window)
 {
   AdwDialog *dialog = ADW_DIALOG(adw_dialog_new());
   adw_dialog_set_title(dialog, _("Thread"));
@@ -294,6 +346,8 @@ gh_buzz_thread_ui_new(GhNip29Room *room, GhConversation *conversation, const gch
   ThreadPane *pane = g_new0(ThreadPane, 1);
   pane->room = g_object_ref(room);
   pane->conversation = g_object_ref(conversation);
+  pane->workspace = g_object_ref(workspace);
+  g_weak_ref_init(&pane->window, window);
   pane->root = g_strdup(root);
   pane->parent = g_strdup(root);
   g_object_set_data_full(G_OBJECT(dialog), THREAD_DATA, pane, thread_pane_free);
@@ -302,6 +356,15 @@ gh_buzz_thread_ui_new(GhNip29Room *room, GhConversation *conversation, const gch
   GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
   adw_toolbar_view_set_content(toolbar, content);
   adw_dialog_set_child(dialog, GTK_WIDGET(toolbar));
+  pane->read_summary = plain_label(NULL);
+  gtk_widget_set_margin_start(GTK_WIDGET(pane->read_summary), 12);
+  gtk_widget_set_margin_end(GTK_WIDGET(pane->read_summary), 12);
+  gtk_box_append(GTK_BOX(content), GTK_WIDGET(pane->read_summary));
+  g_signal_connect_object(workspace, "read-state-changed", G_CALLBACK(sync_thread_read),
+                          dialog, G_CONNECT_SWAPPED);
+  g_signal_connect_object(window, "notify::is-active", G_CALLBACK(sync_thread_read),
+                          dialog, G_CONNECT_SWAPPED);
+  g_signal_connect(dialog, "map", G_CALLBACK(sync_thread_read), NULL);
   pane->load = GTK_BUTTON(gtk_button_new_with_mnemonic(_("Load _Older Replies")));
   gtk_widget_set_name(GTK_WIDGET(pane->load), "thread_load");
   gtk_widget_set_halign(GTK_WIDGET(pane->load), GTK_ALIGN_CENTER);
@@ -313,10 +376,14 @@ gh_buzz_thread_ui_new(GhNip29Room *room, GhConversation *conversation, const gch
   GtkWidget *scroll = gtk_scrolled_window_new();
   gtk_widget_set_vexpand(scroll, TRUE);
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  pane->viewport = scroll;
   pane->messages = GTK_LIST_BOX(gtk_list_box_new());
   gtk_list_box_set_selection_mode(pane->messages, GTK_SELECTION_NONE);
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), GTK_WIDGET(pane->messages));
   gtk_box_append(GTK_BOX(content), scroll);
+  GtkAdjustment *thread_scroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll));
+  g_signal_connect_object(thread_scroll, "changed", G_CALLBACK(sync_thread_read), dialog, G_CONNECT_SWAPPED);
+  g_signal_connect_object(thread_scroll, "value-changed", G_CALLBACK(sync_thread_read), dialog, G_CONNECT_SWAPPED);
   GtkWidget *composer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
   gtk_widget_set_margin_start(composer, 12);
   gtk_widget_set_margin_end(composer, 12);

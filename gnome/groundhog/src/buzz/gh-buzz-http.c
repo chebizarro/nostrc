@@ -160,6 +160,7 @@ typedef struct {
   gboolean age;
   GAsyncReadyCallback received;
   gsize response_limit;
+  gboolean get;
 } Claim;
 
 static void
@@ -260,7 +261,7 @@ post_signed(GObject *source, GAsyncResult *result, gpointer data)
       g_strcmp0(nostr_event_get_pubkey(event), c->account) == 0 &&
       nostr_event_compute_id(event, id) == NOSTR_EVENT_VALIDATION_OK &&
       g_str_equal(id, c->expected_id) &&
-      nostr_nip98_validate_auth_event(event, c->url, "POST", &validation) == NOSTR_NIP98_OK)
+      nostr_nip98_validate_auth_event(event, c->url, c->get ? "GET" : "POST", &validation) == NOSTR_NIP98_OK)
     header = nostr_nip98_create_auth_header(event);
   nostr_event_free(event);
   if (!header) {
@@ -268,14 +269,17 @@ post_signed(GObject *source, GAsyncResult *result, gpointer data)
                             "The signer did not authorize this Workspace request");
     return;
   }
-  gh_net_http_post_json_async(g_task_get_source_object(task), c->url, c->bytes, header,
-                             c->response_limit, g_task_get_cancellable(task), c->received,
-                             g_object_ref(task));
+  if (c->get)
+    gh_net_http_get_json_authorized_async(g_task_get_source_object(task), c->url, header,
+      c->response_limit, g_task_get_cancellable(task), c->received, g_object_ref(task));
+  else
+    gh_net_http_post_json_async(g_task_get_source_object(task), c->url, c->bytes, header,
+      c->response_limit, g_task_get_cancellable(task), c->received, g_object_ref(task));
   free(header);
 }
 
 static void
-sign_post(GTask *task, const gchar *path, gchar *body)
+sign_request(GTask *task, const gchar *path, const gchar *query, gchar *body)
 {
   g_autofree gchar *owned_body = body;
   Claim *c = g_task_get_task_data(task);
@@ -287,13 +291,20 @@ sign_post(GTask *task, const gchar *path, gchar *body)
     g_task_return_error(task, g_steal_pointer(&error));
     return;
   }
-  if (!body) {
-    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid Workspace request");
-    return;
+  if (query) {
+    gchar *url = g_strconcat(c->url, "?", query, NULL);
+    g_free(c->url);
+    c->url = url;
   }
-  c->bytes = g_bytes_new_take(g_steal_pointer(&owned_body), strlen(body));
-  c->hash = g_compute_checksum_for_bytes(G_CHECKSUM_SHA256, c->bytes);
-  NostrEvent *event = nostr_nip98_create_auth_event(c->url, "POST", c->hash);
+  if (!c->get) {
+    if (!body) {
+      g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid Workspace request");
+      return;
+    }
+    c->bytes = g_bytes_new_take(g_steal_pointer(&owned_body), strlen(body));
+    c->hash = g_compute_checksum_for_bytes(G_CHECKSUM_SHA256, c->bytes);
+  }
+  NostrEvent *event = nostr_nip98_create_auth_event(c->url, c->get ? "GET" : "POST", c->hash);
   gchar *wire = NULL;
   if (event) {
     nostr_event_set_pubkey(event, c->account);
@@ -312,6 +323,12 @@ sign_post(GTask *task, const gchar *path, gchar *body)
   gh_account_controller_sign_with_cancellable_async(c->accounts, wire,
     g_task_get_cancellable(task), post_signed, g_object_ref(task));
   free(wire);
+}
+
+static void
+sign_post(GTask *task, const gchar *path, gchar *body)
+{
+  sign_request(task, path, NULL, body);
 }
 
 static void
@@ -475,6 +492,48 @@ gh_buzz_http_presence_async(GhNetHttp *http, GhAccountController *accounts,
 
 GPtrArray *
 gh_buzz_http_presence_finish(GAsyncResult *result, GError **error)
+{
+  return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+static void
+read_state_received(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GTask) task = data;
+  Claim *c = g_task_get_task_data(task);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNetHttpResponse) response = c->get
+    ? gh_net_http_get_json_authorized_finish(GH_NET_HTTP(source), result, &error)
+    : gh_net_http_post_json_finish(GH_NET_HTTP(source), result, &error);
+  if (!claim_current(task))
+    return;
+  if (response)
+    g_task_return_pointer(task, g_steal_pointer(&response), (GDestroyNotify)gh_net_http_response_free);
+  else
+    g_task_return_error(task, g_steal_pointer(&error));
+}
+
+void
+gh_buzz_http_read_state_async(GhNetHttp *http, GhAccountController *accounts,
+                             const gchar *account, guint64 generation, const gchar *relay,
+                             const gchar *query, const gchar *body, GCancellable *cancel,
+                             GAsyncReadyCallback callback, gpointer data)
+{
+  g_autoptr(GTask) task = g_task_new(http, cancel, callback, data);
+  Claim *c = g_new0(Claim, 1);
+  c->accounts = g_object_ref(accounts);
+  c->account = g_strdup(account);
+  c->generation = generation;
+  c->relay = g_strdup(relay);
+  c->get = query != NULL;
+  c->received = read_state_received;
+  c->response_limit = 1024 * 1024;
+  g_task_set_task_data(task, c, claim_free);
+  sign_request(task, c->get ? "/buzz/v1/me/sidebar" : "/buzz/v1/me/read-state", query, g_strdup(body));
+}
+
+GhNetHttpResponse *
+gh_buzz_http_read_state_finish(GAsyncResult *result, GError **error)
 {
   return g_task_propagate_pointer(G_TASK(result), error);
 }

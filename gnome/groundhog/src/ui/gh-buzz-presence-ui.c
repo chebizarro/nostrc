@@ -5,7 +5,7 @@
 
 typedef struct {
   GhBuzzWorkspace *workspace; /* page-owned */
-  AdwSwitchRow *presence, *typing;
+  AdwSwitchRow *presence, *typing, *read_sync;
   GtkLabel *error;
   gboolean updating;
 } Sharing;
@@ -28,6 +28,31 @@ sharing_changed(AdwSwitchRow *row, GParamSpec *pspec, Sharing *s)
     s->updating = FALSE;
   }
   gtk_widget_set_visible(GTK_WIDGET(s->error), !ok);
+}
+
+static void
+read_sync_changed(AdwSwitchRow *row, GParamSpec *pspec, Sharing *s)
+{
+  (void)pspec;
+  if (s->updating)
+    return;
+  gboolean ok = gh_buzz_workspace_set_read_sync(s->workspace, adw_switch_row_get_active(row), NULL);
+  if (!ok) {
+    s->updating = TRUE;
+    adw_switch_row_set_active(row, gh_buzz_workspace_get_read_sync(s->workspace));
+    s->updating = FALSE;
+  }
+  gtk_widget_set_visible(GTK_WIDGET(s->error), !ok);
+}
+
+static void
+read_sync_status(GhBuzzWorkspace *workspace, AdwSwitchRow *row)
+{
+  gboolean supported = gh_buzz_workspace_read_sync_supported(workspace);
+  gtk_widget_set_sensitive(GTK_WIDGET(row), supported);
+  adw_action_row_set_subtitle(ADW_ACTION_ROW(row), supported
+    ? _("Share your reading position with this workspace’s relay")
+    : _("This relay does not sync read state"));
 }
 
 static GtkWidget *
@@ -53,6 +78,13 @@ info_content(AdwNavigationPage *page, GhBuzzWorkspace *workspace)
   adw_preferences_row_set_title(ADW_PREFERENCES_ROW(s->typing), _("Share Typing"));
   adw_action_row_set_subtitle(ADW_ACTION_ROW(s->typing), _("Let people in a channel know when you’re typing"));
   adw_preferences_group_add(group, GTK_WIDGET(s->typing));
+  s->read_sync = ADW_SWITCH_ROW(adw_switch_row_new());
+  adw_preferences_row_set_title(ADW_PREFERENCES_ROW(s->read_sync), _("Sync Read State"));
+  adw_switch_row_set_active(s->read_sync, gh_buzz_workspace_get_read_sync(workspace));
+  read_sync_status(workspace, s->read_sync);
+  adw_preferences_group_add(group, GTK_WIDGET(s->read_sync));
+  g_signal_connect_object(workspace, "read-state-changed", G_CALLBACK(read_sync_status), s->read_sync, 0);
+  g_signal_connect(s->read_sync, "notify::active", G_CALLBACK(read_sync_changed), s);
   s->error = GTK_LABEL(gtk_label_new(_("Could not save workspace privacy settings")));
   gtk_label_set_wrap(s->error, TRUE);
   gtk_widget_add_css_class(GTK_WIDGET(s->error), "error");
