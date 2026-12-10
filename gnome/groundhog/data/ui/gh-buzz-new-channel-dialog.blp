@@ -1,0 +1,42 @@
+using Gtk 4.0;
+using Adw 1;
+
+Adw.Dialog dialog {
+  title: _("New Channel");
+  content-width: 400;
+  content-height: 440;
+  child: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {
+      show-end-title-buttons: false;
+      [start]
+      Button cancel { label: _("_Cancel"); use-underline: true; }
+      [end]
+      Button submit {
+        label: _("_Create");
+        use-underline: true;
+        styles ["suggested-action"]
+      }
+    }
+    content: Adw.PreferencesPage form {
+      Adw.PreferencesGroup {
+        Adw.EntryRow name { title: _("Name"); }
+        Adw.ActionRow name_error { visible: false; }
+        Adw.EntryRow about { title: _("Description"); }
+        Adw.ComboRow type {
+          title: _("Channel Type");
+          model: StringList { strings [_("Stream"), _("Forum")] };
+        }
+        Adw.ComboRow visibility {
+          title: _("Visibility");
+          model: StringList { strings [_("Open"), _("Private")] };
+        }
+        Adw.SwitchRow unlisted { title: _("Unlisted"); }
+        Adw.SwitchRow admin_adds { title: _("Only Admins Can Add People"); }
+      }
+      Adw.PreferencesGroup {
+        Adw.ActionRow status { visible: false; }
+      }
+    };
+  };
+}

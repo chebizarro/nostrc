@@ -111,6 +111,8 @@ typedef struct {
   SoupWebsocketConnection *buzz_search_connection;
   gchar *buzz_search_id;
   guint buzz_search_reqs;
+  gboolean buzz_admin, buzz_admin_hold_state;
+  const gchar *buzz_admin_refusal;
   GHashTable *buzz_claim_ids;
   gboolean hold_eose;       /* answer a REQ's stored events but never its EOSE */
   guint max_limit;          /* stored events per filter of a REQ's answer, at most; 0: none */
@@ -389,9 +391,16 @@ nip29_publish_state(Nip29Relay *relay, Nip29TestGroup *group)
     nostr_tags_append(members, nostr_tag_new("P", relay->pk, NULL));
   }
   g_hash_table_iter_init(&iter, group->members);
-  while (g_hash_table_iter_next(&iter, &key, NULL))
-    if (!group->partial_members || g_hash_table_contains(group->admins, key))
+  while (g_hash_table_iter_next(&iter, &key, NULL)) {
+    if (group->partial_members && !g_hash_table_contains(group->admins, key))
+      continue;
+    if (relay->buzz_admin) {
+      const gchar *role = g_hash_table_lookup(group->admins, key);
+      nostr_tags_append(members, nostr_tag_new("p", key, "", role ? role : "member", NULL));
+    } else {
       nostr_tags_append(members, nostr_tag_new("p", key, NULL));
+    }
+  }
   nip29_store(relay, nip29_relay_sign(relay, 39002, members, NULL));
 
   if (relay->buzz)
@@ -415,7 +424,8 @@ nip29_add_group(Nip29Relay *relay, const gchar *id, const gchar *name)
   group->invites = g_ptr_array_new_with_free_func(g_free);
   group->extra_tags = g_ptr_array_new_with_free_func((GDestroyNotify)g_strfreev);
   g_hash_table_replace(relay->groups, group->id, group);
-  nip29_publish_state(relay, group);
+  if (!(relay->buzz_admin && relay->buzz_admin_hold_state))
+    nip29_publish_state(relay, group);
   return group;
 }
 
@@ -516,6 +526,7 @@ nip29_role_allows(const gchar *role, gint kind)
 
 #ifdef GH_TEST_BUZZ
 #include "../buzz/buzz-dm-relay.h"
+#include "../buzz/buzz-admin-relay.h"
 #endif
 
 static G_GNUC_UNUSED void
@@ -527,6 +538,8 @@ nip29_on_event(Nip29Relay *relay, SoupWebsocketConnection *connection, NostrEven
     buzz_dm_command(relay, connection, event, kind);
     return;
   }
+  if (relay->buzz && relay->buzz_admin && buzz_admin_handle(relay, connection, event))
+    return;
 #endif
   const gchar *author = nostr_event_get_pubkey(event);
   Nip29TestGroup *group = g_hash_table_lookup(relay->groups, nip29_tag_value(event, "h")
