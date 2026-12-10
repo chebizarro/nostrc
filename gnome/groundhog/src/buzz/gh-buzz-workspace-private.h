@@ -15,6 +15,7 @@ GhBuzzWorkspace *gh_buzz_workspace_new(const GhStoreBuzzWorkspace *, GhStore *,
 void gh_buzz_workspace_detach(GhBuzzWorkspace *);
 void gh_buzz_workspace_suspend(GhBuzzWorkspace *);
 void gh_buzz_workspace_membership_changed(GhBuzzWorkspace *, const gchar *id, gboolean left);
+void gh_buzz_workspace_read_live(GhBuzzWorkspace *, const gchar *id, guint kind);
 void gh_buzz_workspace_auth_refused(GhBuzzWorkspace *, const gchar *detail);
 
 #endif

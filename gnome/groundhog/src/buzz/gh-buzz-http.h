@@ -51,6 +51,11 @@ void gh_buzz_http_edit_head_async(GhNetHttp *, GhAccountController *, const gcha
                                  guint64 generation, const gchar *relay, const gchar *channel,
                                  const gchar *target, GCancellable *, GAsyncReadyCallback, gpointer);
 GhBuzzEditHead *gh_buzz_http_edit_head_finish(GAsyncResult *, GError **);
+/* Internal to confirmed Workspace read-state. Query is constructed from validated UUIDs. */
+void gh_buzz_http_read_state_async(GhNetHttp *, GhAccountController *, const gchar *account,
+                                  guint64 generation, const gchar *relay, const gchar *query,
+                                  const gchar *body, GCancellable *, GAsyncReadyCallback, gpointer);
+GhNetHttpResponse *gh_buzz_http_read_state_finish(GAsyncResult *, GError **);
 
 G_END_DECLS
 #endif

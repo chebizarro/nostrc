@@ -40,6 +40,8 @@ GhBuzzSignInFailure gh_buzz_workspace_get_sign_in_failure(GhBuzzWorkspace *);
 const gchar *gh_buzz_workspace_get_detail(GhBuzzWorkspace *);
 gboolean gh_buzz_workspace_get_discovery_incomplete(GhBuzzWorkspace *);
 gboolean gh_buzz_workspace_get_roster_available(GhBuzzWorkspace *);
+/* Borrowed role from the verified workspace roster (if available). */
+const gchar *gh_buzz_workspace_get_member_role(GhBuzzWorkspace *, const gchar *pubkey);
 /* Borrowed models; observe items-changed. */
 GListModel *gh_buzz_workspace_get_channels(GhBuzzWorkspace *);
 GListModel *gh_buzz_workspace_get_dms(GhBuzzWorkspace *);
@@ -83,6 +85,12 @@ GhBuzzChannelItem *gh_buzz_workspace_lookup_channel_finish(GhBuzzWorkspace *, GA
                                                           GError **);
 GhNip29Op *gh_buzz_workspace_join_channel(GhBuzzWorkspace *, const gchar *id, GError **);
 
+gboolean gh_buzz_workspace_supports_extension(GhBuzzWorkspace *, const gchar *extension);
+GhNip29Room *gh_buzz_workspace_dup_channel_room(GhBuzzWorkspace *, const gchar *id);
+/* Backend seam for gh-buzz-admin, after validation of the command. */
+GhNip29Op *gh_buzz_workspace_enqueue_admin(GhBuzzWorkspace *, const gchar *id,
+                                           NostrEvent *, GError **);
+
 /* A verified hidden DM remains readable but is absent from the DM list. */
 const gchar *gh_buzz_workspace_get_account(GhBuzzWorkspace *);
 gboolean gh_buzz_workspace_get_dm_visibility_ready(GhBuzzWorkspace *);
@@ -107,6 +115,26 @@ void gh_buzz_workspace_save_edit_async(GhBuzzWorkspace *, GhNip29Room *, const g
 GhNip29Op *gh_buzz_workspace_save_edit_finish(GAsyncResult *, gchar **review_id,
                                              gchar **review_body, guint *review_attachments,
                                              gchar **review_media, GError **);
+/* Server rows only; NULL means no verified projection. The local counter
+ * is maintained independently. The array (including its rows) is owned. */
+GPtrArray *gh_buzz_workspace_read_rows(GhBuzzWorkspace *, const gchar *channel);
+void gh_buzz_workspace_refresh_read_state(GhBuzzWorkspace *);
+void gh_buzz_workspace_mark_through(GhBuzzWorkspace *, const gchar *channel, const gchar *root,
+                                    const gchar *observed_anchor);
+gboolean gh_buzz_workspace_read_sync_supported(GhBuzzWorkspace *);
+gboolean gh_buzz_workspace_get_read_sync(GhBuzzWorkspace *);
+gboolean gh_buzz_workspace_set_read_sync(GhBuzzWorkspace *, gboolean enabled, GError **);
+
+/* Completed search hits are owned by the caller and never admitted as history. */
+gboolean gh_buzz_workspace_can_search(GhBuzzWorkspace *self, GhNip29Room *room);
+void gh_buzz_workspace_search_async(GhBuzzWorkspace *self, GhNip29Room *room, const gchar *query,
+                                   GCancellable *cancel, GAsyncReadyCallback callback, gpointer data);
+/* Resolve exactly one signed event in the room without admitting it.
+ * Complete with search_finish; the array contains zero or one event. */
+void gh_buzz_workspace_lookup_search_message_async(GhBuzzWorkspace *self, GhNip29Room *room,
+                                                    const gchar *id, GCancellable *cancel,
+                                                    GAsyncReadyCallback callback, gpointer data);
+GPtrArray *gh_buzz_workspace_search_finish(GhBuzzWorkspace *self, GAsyncResult *result, GError **error);
 
 G_END_DECLS
 #endif

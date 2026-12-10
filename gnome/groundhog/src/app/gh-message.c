@@ -1,6 +1,7 @@
 #include "gh-message.h"
 #include "gh-agent-event.h"
 #include "gh-buzz-wire.h"
+#include "gh-buzz-workflow.h"
 
 #include <glib/gi18n.h>
 #include <nostr-gtk-1.0/gn-nostr-reference.h>
@@ -80,6 +81,7 @@ struct _GhMessage {
   gboolean buzz_edit_unavailable;
   gboolean buzz_quote;
   gboolean buzz_history;
+  gchar *buzz_workflow_owner;
   gboolean legacy_nip04; /* W33: a NIP-04 (kind 4) DM, kept as a local rumor */
 };
 
@@ -325,7 +327,7 @@ gh_message_get_content(GhMessage *self)
 
 gboolean gh_message_can_buzz_edit(GhMessage *self)
 {
-  return self->buzz_editable && !self->buzz_edit_unavailable && gh_message_is_self(self);
+  return self->buzz_editable && !self->buzz_workflow_owner && !self->buzz_edit_unavailable && gh_message_is_self(self);
 }
 
 gboolean gh_message_get_buzz_edit_unavailable(GhMessage *self) { return self->buzz_edit_unavailable; }
@@ -728,7 +730,8 @@ read_reply_id(const NostrEvent *event)
 
 static GhMessage *
 new_group_message(const gchar *account_pubkey, const gchar *relay_url,
-                  const gchar *event_json, gboolean buzz, GError **error)
+                  const gchar *event_json, gboolean buzz, const gchar *workflow_pin,
+                  GError **error)
 {
   if (!lower_hex64(account_pubkey) || !nip29_relay_valid(relay_url)) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
@@ -798,9 +801,12 @@ new_group_message(const gchar *account_pubkey, const gchar *relay_url,
   self->buzz = buzz;
   self->buzz_editable = buzz && is_signed && gh_buzz_wire_editable(event);
   self->is_signed = is_signed;
+  if (buzz && is_signed)
+    self->buzz_workflow_owner = g_strdup(gh_buzz_workflow_output_owner(event, workflow_pin));
   /* NIP-29 relays accept kind-9 group chat messages. A poll's NIP-88
    * definition/response tags live in that envelope with a poll marker. */
-  const gchar *poll_kind = kind == 9 ? first_tag_value(event, "poll", NULL) : NULL;
+  const gchar *poll_kind = kind == 9 && !self->buzz_workflow_owner
+    ? first_tag_value(event, "poll", NULL) : NULL;
   self->kind = g_strcmp0(poll_kind, "1068") == 0 ? GH_MESSAGE_MLS_POLL_KIND :
                g_strcmp0(poll_kind, "1018") == 0 ? GH_MESSAGE_MLS_POLL_VOTE_KIND : kind;
   self->account = g_strdup(account_pubkey);
@@ -841,14 +847,28 @@ GhMessage *
 gh_message_new_from_nip29_event(const gchar *account, const gchar *relay,
                                 const gchar *json, GError **error)
 {
-  return new_group_message(account, relay, json, FALSE, error);
+  return new_group_message(account, relay, json, FALSE, NULL, error);
 }
 
 GhMessage *
 gh_message_new_from_buzz_event(const gchar *account, const gchar *relay,
                                const gchar *json, GError **error)
 {
-  return new_group_message(account, relay, json, TRUE, error);
+  return new_group_message(account, relay, json, TRUE, NULL, error);
+}
+
+GhMessage *
+gh_message_new_from_managed_buzz_event(const gchar *account, const gchar *relay,
+                                       const gchar *json, const gchar *workflow_pin,
+                                       GError **error)
+{
+  return new_group_message(account, relay, json, TRUE, workflow_pin, error);
+}
+
+const gchar *
+gh_message_get_buzz_workflow_owner(GhMessage *self)
+{
+  return self->buzz_workflow_owner;
 }
 
 gboolean
@@ -1139,6 +1159,7 @@ gh_message_finalize(GObject *object)
   g_free(self->rumor_id);
   g_free(self->rumor_json);
   g_free(self->sender);
+  g_free(self->buzz_workflow_owner);
   g_strfreev(self->recipients);
   g_strfreev(self->participants);
   g_free(self->room_id);

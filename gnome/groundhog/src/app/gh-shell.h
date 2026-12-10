@@ -156,6 +156,7 @@ GhComposer *gh_content_page_get_composer(GhContentPage *self);
 GtkWidget *gh_content_page_get_call_button(GhContentPage *self, gboolean video);
 AdwBanner *gh_content_page_get_call_banner(GhContentPage *self);
 AdwBanner *gh_content_page_get_workspace_banner(GhContentPage *self);
+void gh_content_page_set_buzz_search_available(GhContentPage *self, gboolean available);
 void gh_content_page_set_workspace_typing(GhContentPage *self, const gchar *text);
 void gh_content_page_set_workspace_dm_privacy(GhContentPage *self, const gchar *disclosure);
 

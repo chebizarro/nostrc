@@ -1,4 +1,5 @@
 #include "gh-buzz-edit.h"
+#include "gh-buzz-workflow.h"
 #include "gh-store-nip29.h"
 #include "gh-nip29-template.h"
 
@@ -51,6 +52,34 @@ names_target(const NostrEvent *event, const gchar *target)
 }
 
 static gboolean
+pending_deletion_matches(const GhStoreBuzzEvidence *e, const gchar *channel, const gchar *id,
+                         const gchar *author)
+{
+  if (e->kind != GH_STORE_BUZZ_TOMBSTONE)
+    return FALSE;
+  g_autoptr(NostrEvent) deletion = signed_event(e->event_json);
+  return deletion && nostr_event_get_kind(deletion) == 5 && names_target(deletion, id) &&
+    gh_buzz_edit_channel_matches(deletion, channel, FALSE) &&
+    g_strcmp0(nostr_event_get_pubkey(deletion), author) == 0;
+}
+
+gboolean
+gh_buzz_edit_pending_deletion(GhStore *store, gint64 room, const gchar *channel,
+                            const gchar *id, const gchar *author, gboolean *deleted, GError **error)
+{
+  g_autoptr(GPtrArray) pending = gh_store_buzz_list_pending_evidence(store, room, id, error);
+  if (!pending)
+    return FALSE;
+  for (guint i = 0; i < pending->len; i++) {
+    if (pending_deletion_matches(g_ptr_array_index(pending, i), channel, id, author)) {
+      *deleted = TRUE;
+      break;
+    }
+  }
+  return TRUE;
+}
+
+static gboolean
 promote_deletions(GhStore *store, gint64 room, const gchar *channel, const gchar *id,
                   const gchar *author, GError **error)
 {
@@ -59,12 +88,7 @@ promote_deletions(GhStore *store, gint64 room, const gchar *channel, const gchar
     return FALSE;
   for (guint i = 0; i < pending->len; i++) {
     GhStoreBuzzEvidence *e = g_ptr_array_index(pending, i);
-    if (e->kind != GH_STORE_BUZZ_TOMBSTONE)
-      continue;
-    g_autoptr(NostrEvent) deletion = signed_event(e->event_json);
-    if (!deletion || nostr_event_get_kind(deletion) != 5 || !names_target(deletion, id) ||
-        !gh_buzz_edit_channel_matches(deletion, channel, FALSE) ||
-        g_strcmp0(nostr_event_get_pubkey(deletion), author) != 0)
+    if (!pending_deletion_matches(e, channel, id, author))
       continue;
     GhStoreBuzzEvidence admitted = *e;
     admitted.pending = FALSE;
@@ -92,7 +116,9 @@ gh_buzz_edit_restore(GhStore *store, gint64 room, GhMessage *message, GError **e
   gchar id[65];
   if (event && nostr_event_compute_id(event, id) == NOSTR_EVENT_VALIDATION_OK && gh_buzz_wire_edit(event, &edit) && g_strcmp0(edit.target, target) == 0 &&
       gh_message_nip29_room_split(gh_message_get_room_id(message), NULL, &channel) &&
-      g_strcmp0(edit.channel, channel) == 0)
+      g_strcmp0(edit.channel, channel) == 0 &&
+      (!gh_message_get_buzz_workflow_owner(message) ||
+       g_strcmp0(nostr_event_get_pubkey(event), gh_message_get_sender(message)) == 0))
     gh_message_set_buzz_edit(message, id, wire, edit.body);
   else
     gh_message_set_buzz_edit(message, NULL, NULL, NULL);
@@ -149,7 +175,7 @@ gh_buzz_edit_prepare_original(GhStore *store, gint64 room, GhMessage *message,
 
 gboolean
 gh_buzz_edit_receive(GhStore *store, gint64 room, const gchar *channel, const gchar *account,
-                    const gchar *relay, const NostrEvent *event, const gchar *wire,
+                    const gchar *relay, const gchar *workflow_pin, const NostrEvent *event, const gchar *wire,
                     gboolean strong, GhMessage **original, gboolean *accepted, gboolean *evicted, GError **error)
 {
   GhBuzzEdit edit;
@@ -172,10 +198,11 @@ gh_buzz_edit_receive(GhStore *store, gint64 room, const gchar *channel, const gc
     g_autoptr(NostrEvent) target = signed_event(row->raw_json);
     if (target) {
       if (!gh_buzz_edit_governs(nostr_event_get_kind(target)) ||
-          (!strong && g_strcmp0(nostr_event_get_pubkey(target), author) != 0) ||
+          ((!strong || gh_buzz_workflow_output_owner(target, workflow_pin)) &&
+           g_strcmp0(nostr_event_get_pubkey(target), author) != 0) ||
           !gh_buzz_edit_channel_matches(target, channel, FALSE))
         return TRUE;
-      *original = gh_message_new_from_buzz_event(account, relay, row->raw_json, error);
+      *original = gh_message_new_from_managed_buzz_event(account, relay, row->raw_json, workflow_pin, error);
       if (!*original)
         return FALSE;
       gh_message_set_seq(*original, MAX(row->seq, 0));
@@ -215,7 +242,13 @@ gh_buzz_edit_delete(GhStore *store, gint64 room, const gchar *channel, const Nos
     g_propagate_error(error, g_steal_pointer(&lookup_error));
     return FALSE;
   }
-  g_autoptr(NostrEvent) prior = signed_event(row ? row->raw_json : edit_wire);
+  g_autofree gchar *pending_wire = !row && !edit_wire
+    ? gh_store_buzz_lookup_pending_edit_event(store, room, target, &lookup_error) : NULL;
+  if (lookup_error) {
+    g_propagate_error(error, g_steal_pointer(&lookup_error));
+    return FALSE;
+  }
+  g_autoptr(NostrEvent) prior = signed_event(row ? row->raw_json : edit_wire ? edit_wire : pending_wire);
   gboolean known = prior != NULL;
   if (!gh_buzz_edit_channel_matches(event, channel, known))
     return TRUE;

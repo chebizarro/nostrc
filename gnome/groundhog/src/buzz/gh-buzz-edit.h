@@ -10,6 +10,8 @@ gboolean gh_buzz_edit_channel_matches(const NostrEvent *, const gchar *channel, 
 gboolean gh_buzz_edit_governs(gint kind);
 
 /* Reverify the stored winner and project it into a fresh message. */
+gboolean gh_buzz_edit_pending_deletion(GhStore *, gint64 room, const gchar *channel,
+                                       const gchar *id, const gchar *author, gboolean *deleted, GError **);
 gboolean gh_buzz_edit_restore(GhStore *, gint64 room, GhMessage *, GError **);
 /* Promote bounded pending evidence against a newly arrived signed original.
  * Caller owns the transaction and must not admit a tombstoned original. */
@@ -17,7 +19,7 @@ gboolean gh_buzz_edit_prepare_original(GhStore *, gint64 room, GhMessage *, gboo
                                       GError **);
 /* Caller owns the transaction; apply UI changes only after committing. */
 gboolean gh_buzz_edit_receive(GhStore *, gint64 room, const gchar *channel, const gchar *account,
-                              const gchar *relay, const NostrEvent *, const gchar *wire,
+                              const gchar *relay, const gchar *workflow_pin, const NostrEvent *, const gchar *wire,
                               gboolean strong, GhMessage **original, gboolean *accepted,
                               gboolean *evicted, GError **);
 gboolean gh_buzz_edit_delete(GhStore *, gint64 room, const gchar *channel, const NostrEvent *,

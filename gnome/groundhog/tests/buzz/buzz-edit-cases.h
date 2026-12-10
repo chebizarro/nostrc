@@ -9,6 +9,7 @@ buzz_edit_up(BuzzFixture *f, GhBuzzWorkspace **workspace)
   f->relay.buzz_edits = TRUE;
   Nip29TestGroup *group = nip29_add_group(&f->relay, BUZZ_CHAN, "Edit channel");
   nip29_set_member(&f->relay, group, hex_alice, NULL);
+  nip29_set_member(&f->relay, group, hex_bob, "admin");
   *workspace = buzz_add(f);
   buzz_wait_state(*workspace, GH_BUZZ_READY);
   BuzzCountWait rooms = { G_LIST_MODEL(f->core.service), 1 };
@@ -52,6 +53,14 @@ buzz_edit_pending(gpointer data)
   g_autoptr(GPtrArray) rows = gh_store_buzz_list_pending_evidence(wait->store, wait->room, wait->id, &error);
   g_assert_no_error(error);
   return rows && rows->len > 0;
+}
+
+static gboolean
+buzz_pending_edit_by_id(gpointer data)
+{
+  BuzzPendingWait *wait = data;
+  g_autofree gchar *json = gh_store_buzz_lookup_pending_edit_event(wait->store, wait->room, wait->id, NULL);
+  return json != NULL;
 }
 
 static gboolean
@@ -103,6 +112,25 @@ buzz_test_edit_fold(void)
   g_assert_true(gh_store_find_conversation(f.core.store, GH_STORE_BACKEND_NIP29,
     gh_nip29_room_get_room_id(room), &pending.room, NULL));
   gh_test_spin_until(buzz_edit_pending, &pending);
+  NostrEvent *gone = buzz_edit_signed(40003, at - 9, BUZZ_CHAN, id, "deleted pending edit", FALSE, KEY_BOB);
+  g_autofree gchar *gone_id = g_strdup(nip29_event_id(gone));
+  nip29_store(&f.relay, gone);
+  /* Wait for the pending candidate by its event ID, not another edit of id. */
+  BuzzPendingWait gone_wait = {f.core.store, pending.room, gone_id};
+  gh_test_spin_until(buzz_pending_edit_by_id, &gone_wait);
+  NostrEvent *routed = buzz_edit_signed(5, at - 8, BUZZ_CHAN, gone_id, "", FALSE, KEY_BOB);
+  NostrEvent *tagless = buzz_edit_signed(5, at - 8, NULL, gone_id, "", FALSE, KEY_BOB);
+  g_autofree gchar *tagless_wire = nip29_event_json(tagless);
+  for (guint i = 0; i < f.relay.subs->len; i++) {
+    Nip29Sub *sub = g_ptr_array_index(f.relay.subs, i);
+    if (!nostr_filters_match(sub->filters, routed))
+      continue;
+    g_autofree gchar *frame = g_strdup_printf("[\"EVENT\",\"%s\",%s]", sub->sub_id, tagless_wire);
+    nip29_send(sub->connection, frame);
+  }
+  nostr_event_free(routed);
+  nostr_event_free(tagless);
+  gh_test_spin_until(buzz_edit_tombstoned, &gone_wait);
   nip29_store(&f.relay, original);
   BuzzEditWait wait = {model, id, "first", older_id};
   gh_test_spin_until(buzz_edit_visible, &wait);
@@ -149,6 +177,11 @@ buzz_test_edit_fold(void)
   GhMessage *withheld = gh_conversation_lookup_message(model, id);
   g_assert_true(gh_message_get_buzz_edit_unavailable(withheld));
   g_assert_null(gh_message_get_buzz_effective_json(withheld));
+  g_autofree gchar *search_wire = nip29_event_json(original);
+  g_autoptr(GhMessage) hit = gh_nip29_room_decode_buzz_hit(room, search_wire);
+  g_assert_nonnull(hit);
+  g_assert_true(gh_message_get_buzz_edit_unavailable(hit));
+  g_clear_object(&hit);
   f.relay.buzz_hold_edit_head = FALSE;
   soup_server_message_unpause(f.relay.buzz_pending_edit_head);
   g_clear_object(&f.relay.buzz_pending_edit_head);
@@ -163,6 +196,9 @@ buzz_test_edit_fold(void)
   g_assert_cmpuint(commits, ==, 0);
   g_autoptr(GhStoreNip29BuzzMessage) stored = gh_store_nip29_get_buzz_message(f.core.store, pending.room, id, NULL);
   g_assert_cmpstr(stored->body, ==, other_body);
+  hit = gh_nip29_room_decode_buzz_hit(room, search_wire);
+  g_assert_nonnull(hit);
+  g_assert_cmpstr(gh_message_get_content(hit), ==, other_body);
   g_assert_true(gh_nip29_service_reset_latest(f.core.service, model, NULL));
   g_assert_true(buzz_edit_visible(&wait));
   NostrEvent *removed = buzz_edit_signed(40003, at + 2, BUZZ_CHAN, id, "deleted before delivery", TRUE, KEY_BOB);
@@ -174,6 +210,12 @@ buzz_test_edit_fold(void)
   gh_test_spin_until(buzz_edit_tombstoned, &pending_delete);
   g_assert_true(buzz_edit_visible(&wait));
   g_autofree gchar *notice = g_strdup_printf("{\"type\":\"message_deleted\",\"target_event_id\":\"%s\"}", id);
+  nip29_store(&f.relay, buzz_edit_signed(40099, at + 4, BUZZ_CHAN, NULL, notice, FALSE, KEY_BOB));
+  NostrEvent *barrier = buzz_edit_signed(40003, at + 5, BUZZ_CHAN, id, "still here", FALSE, KEY_BOB);
+  g_autofree gchar *barrier_id = g_strdup(nip29_event_id(barrier));
+  nip29_store(&f.relay, barrier);
+  BuzzEditWait still_here = {model, id, "still here", barrier_id};
+  gh_test_spin_until(buzz_edit_visible, &still_here);
   NostrEvent *moderated = buzz_edit_signed(40099, at + 4, BUZZ_CHAN, NULL, notice, FALSE, KEY_BOB);
   g_assert_cmpint(nostr_event_sign(moderated, f.relay.sk), ==, 0);
   nip29_store(&f.relay, moderated);
@@ -183,6 +225,16 @@ buzz_test_edit_fold(void)
   g_assert_true(gh_store_buzz_has_tombstone(f.core.store, pending.room, id, &deleted, NULL));
   g_assert_true(deleted);
   g_assert_null(gh_store_buzz_lookup_edit(f.core.store, pending.room, id, NULL));
+  g_assert_null(gh_nip29_room_decode_buzz_hit(room, search_wire));
+  NostrEvent *not_loaded = buzz_edit_signed(9, at, BUZZ_CHAN, NULL, "deleted before search", FALSE, KEY_BOB);
+  g_autofree gchar *not_loaded_id = g_strdup(nip29_event_id(not_loaded));
+  g_autofree gchar *not_loaded_wire = nip29_event_json(not_loaded);
+  nostr_event_free(not_loaded);
+  nip29_store(&f.relay, buzz_edit_signed(5, at + 5, BUZZ_CHAN, not_loaded_id, "", FALSE, KEY_BOB));
+  BuzzPendingWait before_search = {f.core.store, pending.room, not_loaded_id};
+  gh_test_spin_until(buzz_edit_pending, &before_search);
+  g_assert_null(gh_nip29_room_decode_buzz_hit(room, not_loaded_wire));
+  g_assert_false(buzz_edit_tombstoned(&before_search)); /* Search did not promote evidence. */
 
   NostrEvent *late = buzz_edit_signed(9, at, BUZZ_CHAN, NULL, "late original", FALSE, KEY_BOB);
   g_autofree gchar *late_id = g_strdup(nip29_event_id(late));
@@ -330,5 +382,46 @@ buzz_test_edit_save(void)
   g_assert_cmpuint(f.relay.buzz_edit_writes, ==, 3);
   g_free(wait.review_id);
   g_free(wait.review_body);
+  buzz_down(&f);
+}
+
+static gboolean
+buzz_edit_archived(gpointer data)
+{
+  return gh_nip29_room_get_buzz_read_only(data);
+}
+
+static void
+buzz_test_edit_archive(void)
+{
+  BuzzFixture f = {0};
+  g_autoptr(GhBuzzWorkspace) workspace = NULL;
+  g_autoptr(GhNip29Room) room = buzz_edit_up(&f, &workspace);
+  Nip29TestGroup *group = g_hash_table_lookup(f.relay.groups, BUZZ_CHAN);
+  g_assert_nonnull(group);
+  gint64 at = gh_clock_get_unix(f.core.clock);
+  NostrEvent *original = buzz_edit_signed(9, at - 1, BUZZ_CHAN, NULL, "before archive", FALSE, KEY_ALICE);
+  nip29_store(&f.relay, original);
+  f.core.mock.hold = TRUE;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNip29Op) op = gh_nip29_room_enqueue_buzz_edit(room, original, original,
+                                                          "queued edit", FALSE, &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(op);
+  HeldWait held = { &f.core.mock, 1 };
+  gh_test_spin_until(signer_held, &held);
+  buzz_admin_extra(group, "archived", "true");
+  nip29_publish_state(&f.relay, group);
+  gh_test_spin_until(buzz_edit_archived, room);
+  f.core.mock.hold = FALSE;
+  gh_test_signer_release_all(&f.core.mock);
+  g_assert_null(gh_nip29_room_enqueue_buzz_edit(room, original, original, "blocked", FALSE, &error));
+  g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+  g_assert_null(gh_nip29_op_get_signed_json(op));
+  g_assert_cmpuint(f.relay.buzz_edit_writes, ==, 0);
+  buzz_admin_extra(group, "archived", "false");
+  nip29_publish_state(&f.relay, group);
+  wait_op(op, GH_NIP29_OP_ACCEPTED);
+  g_assert_cmpuint(f.relay.buzz_edit_writes, ==, 1);
   buzz_down(&f);
 }

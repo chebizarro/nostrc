@@ -268,6 +268,27 @@ gh_buzz_wire_dm_add(const gchar *channel, const gchar *peer, GhBuzzDmHistory his
 }
 
 NostrEvent *
+gh_buzz_wire_channel_command(gint kind, const gchar *channel, NostrTags *tags)
+{
+  switch (kind) {
+  case NOSTR_KIND_SIMPLE_GROUP_CREATE_GROUP:
+  case NOSTR_KIND_SIMPLE_GROUP_EDIT_METADATA:
+  case NOSTR_KIND_SIMPLE_GROUP_ADD_USER:
+  case NOSTR_KIND_SIMPLE_GROUP_REMOVE_USER:
+  case NOSTR_KIND_SIMPLE_GROUP_DELETE_GROUP:
+    if (is_uuid(channel)) {
+      nostr_tags_append(tags, nostr_tag_new("h", channel, NULL));
+      return new_event(kind, "", tags);
+    }
+    break;
+  default:
+    break;
+  }
+  nostr_tags_free(tags);
+  return NULL;
+}
+
+NostrEvent *
 gh_buzz_wire_dm_hide(const gchar *channel)
 {
   return is_uuid(channel) ? new_event(GH_BUZZ_KIND_DM_HIDE, "",
@@ -320,7 +341,7 @@ gh_buzz_wire_thread(const NostrEvent *event, GhBuzzThread *out)
     const gchar *key = tag_at(tag, 0), *value = tag_at(tag, 1);
     if (g_strcmp0(key, "broadcast") == 0 && g_strcmp0(value, "1") == 0)
       result.broadcast = TRUE;
-    if (!key || g_ascii_strcasecmp(key, "e") != 0)
+    if (g_strcmp0(key, "e") != 0)
       continue;
     const gchar *marker = tag_at(tag, 3);
     if (!marker)
@@ -666,11 +687,11 @@ sidebar_rows(const json_t *list)
   json_t *row, *thread;
   json_array_foreach(list, i, row) {
     const json_t *threads = json_object_get(row, "threads");
-    if (json_object_size(row) != 6 || !is_uuid(field(row, "channel_id")) ||
+    if (!is_uuid(field(row, "channel_id")) ||
         !read_position(row) || !json_is_array(threads) || json_array_size(threads) > 25)
       return FALSE;
     json_array_foreach(threads, j, thread) {
-      if (json_object_size(thread) != 5 || !read_position(thread) ||
+      if (!read_position(thread) ||
           !is_hex(field(thread, "root_id")) || !json_is_true(json_object_get(thread, "unread")))
         return FALSE;
     }
@@ -683,7 +704,7 @@ read_outcomes(const json_t *doc)
 {
   const json_t *list = json_object_get(doc, "outcomes");
   const json_t *channels = json_object_get(doc, "channels");
-  if (json_object_size(doc) != (channels ? 2 : 1) || !json_is_array(list) ||
+  if (!json_is_array(list) ||
       json_array_size(list) == 0 || json_array_size(list) > 100 ||
       (channels && !sidebar_rows(channels)))
     return FALSE;
@@ -692,9 +713,9 @@ read_outcomes(const json_t *doc)
   json_array_foreach(list, i, row) {
     const gchar *status = field(row, "status");
     if (g_strcmp0(status, "unknown") == 0) {
-      if (json_object_size(row) != 2 || !json_is_true(json_object_get(row, "retryable")))
+      if (!json_is_true(json_object_get(row, "retryable")))
         return FALSE;
-    } else if (json_object_size(row) != 1 || !status ||
+    } else if (!status ||
                (strcmp(status, "applied") && strcmp(status, "blocked") && strcmp(status, "invalid"))) {
       return FALSE;
     }
@@ -761,26 +782,28 @@ static gboolean
 member_results(const json_t *doc)
 {
   g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-  const gchar *key;
-  json_t *list;
-  json_object_foreach((json_t *)doc, key, list) {
-    if (g_str_equal(key, "rejected")) {
-      if (!json_is_array(list) || !json_array_size(list))
+  const gchar *keys[] = { "added", "updated", "already_member" };
+  guint recognized = 0;
+  for (guint k = 0; k < G_N_ELEMENTS(keys); k++) {
+    json_t *list = json_object_get(doc, keys[k]);
+    if (list) {
+      if (!member_keys(list, seen))
         return FALSE;
-      size_t i;
-      json_t *group;
-      json_array_foreach(list, i, group) {
-        if (!field(group, "reason") || !member_keys(json_object_get(group, "pubkeys"), seen))
-          return FALSE;
-      }
-    } else if ((g_str_equal(key, "added") || g_str_equal(key, "updated") ||
-                g_str_equal(key, "already_member")) && member_keys(list, seen)) {
-      continue;
-    } else {
-      return FALSE;
+      recognized++;
     }
   }
-  return g_hash_table_size(seen) != 0;
+  json_t *rejected = json_object_get(doc, "rejected");
+  if (rejected) {
+    if (!json_is_array(rejected) || !json_array_size(rejected))
+      return FALSE;
+    size_t i;
+    json_t *group;
+    json_array_foreach(rejected, i, group)
+      if (!field(group, "reason") || !member_keys(json_object_get(group, "pubkeys"), seen))
+        return FALSE;
+    recognized++;
+  }
+  return recognized == json_object_size(doc) && g_hash_table_size(seen) != 0;
 }
 
 gboolean
@@ -791,7 +814,9 @@ gh_buzz_wire_json_shape(GhBuzzJsonShape shape, const gchar *wire)
       return FALSE;
     wire += strlen("members: ");
   }
-  json_auto_t *doc = load_object(wire, JSON_MAX);
+  gsize limit = (shape == GH_BUZZ_JSON_SIDEBAR || shape == GH_BUZZ_JSON_READ_OUTCOMES)
+    ? 1024 * 1024 : JSON_MAX;
+  json_auto_t *doc = load_object(wire, limit);
   if (!doc)
     return FALSE;
   switch (shape) {
@@ -811,7 +836,7 @@ gh_buzz_wire_json_shape(GhBuzzJsonShape shape, const gchar *wire)
     return read_capability(doc);
   case GH_BUZZ_JSON_SIDEBAR: {
     const json_t *cursor = json_object_get(doc, "next_cursor");
-    return json_object_size(doc) == 2 && sidebar_rows(json_object_get(doc, "channels")) &&
+    return sidebar_rows(json_object_get(doc, "channels")) &&
            (json_is_null(cursor) || is_uuid(json_string_value(cursor)));
   }
   case GH_BUZZ_JSON_READ_OUTCOMES:

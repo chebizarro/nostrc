@@ -133,6 +133,13 @@ static GParamSpec *props[N_PROPS];
 
 G_DEFINE_FINAL_TYPE(GhMessageRow, gh_message_row, GTK_TYPE_WIDGET)
 
+static gboolean
+has_literal_buzz_body(GhMessage *message)
+{
+  return gh_message_get_buzz_edit_id(message) || gh_message_get_buzz_edit_unavailable(message) ||
+         gh_message_is_buzz_rich(message) || gh_message_get_buzz_workflow_owner(message) != NULL;
+}
+
 static void update_avatar(GhMessageRow *self);
 static void update_web_images(GhMessageRow *self);
 
@@ -149,6 +156,12 @@ gchar *
 gh_message_row_sender_name(GhMessage *message)
 {
   g_return_val_if_fail(GH_IS_MESSAGE(message), NULL);
+  const gchar *owner = gh_message_get_buzz_workflow_owner(message);
+  if (owner) {
+    g_autofree gchar *name = gh_message_row_display_name(owner);
+    /* Translators: %s is the owner for whom the workflow ran. */
+    return g_strdup_printf(_("Workflow · run for %s"), name);
+  }
   return gh_message_is_self(message) ? g_strdup(_("You"))
                                      : gh_message_row_display_name(gh_message_get_sender(message));
 }
@@ -376,7 +389,8 @@ update_runs(GhMessageRow *self)
     update_avatar(self);
   gboolean outgoing = self->message && gh_message_is_self(self->message);
   gtk_widget_set_visible(GTK_WIDGET(self->sender_label),
-                         self->message && self->show_sender && !outgoing);
+                         self->message && ((self->show_sender && !outgoing) ||
+                           gh_message_get_buzz_workflow_owner(self->message)));
 }
 
 /* The meta line: always at the end of a run, and on any message whose
@@ -1000,7 +1014,7 @@ update_reference(GhMessageRow *self)
   const gchar *original = NULL;
   GnNostrReferenceCardRole role = GN_NOSTR_REFERENCE_CARD_ROLE_MENTION;
   gboolean visible = self->view && self->message && !self->undecryptable &&
-    !gh_message_is_buzz_rich(self->message) &&
+    !has_literal_buzz_body(self->message) &&
                      !gh_message_get_withdrawn(self->message) &&
                      (gh_message_get_expires_at(self->message) == 0 ||
                       gh_message_get_expires_at(self->message) >
@@ -1208,8 +1222,7 @@ refresh_body_markup(GhMessageRow *self)
   if (!self->message || self->undecryptable || gh_message_get_withdrawn(self->message))
     return;
   const gchar *body = gh_message_get_content(self->message);
-  if (gh_message_is_buzz_rich(self->message) || gh_message_get_buzz_edit_id(self->message) ||
-      gh_message_get_buzz_edit_unavailable(self->message)) {
+  if (has_literal_buzz_body(self->message)) {
     gtk_label_set_text(self->body_label, body);
     gh_bidi_label_follow_content(self->body_label);
     return;
@@ -1243,8 +1256,7 @@ refresh_preview_uri(GhMessageRow *self)
   g_clear_pointer(&self->preview_uri, g_free);
   g_clear_pointer(&self->image_uri, g_free);
   if (!self->view || !self->message || self->undecryptable ||
-      gh_message_get_withdrawn(self->message) || gh_message_is_buzz_rich(self->message) ||
-      gh_message_get_buzz_edit_id(self->message) || gh_message_get_buzz_edit_unavailable(self->message) ||
+      gh_message_get_withdrawn(self->message) || has_literal_buzz_body(self->message) ||
       !gtk_widget_get_visible(GTK_WIDGET(self->body_label)))
     return;
   self->preview_uri = g_strdup(gh_conversation_view_get_preview_uri(self->view,
@@ -1265,7 +1277,7 @@ update_emoji(GhMessageRow *self, gboolean show_body)
 {
   GhConversation *conversation = self->view ? gh_conversation_view_get_conversation(self->view) : NULL;
   gboolean allowed = show_body && conversation && self->message && !self->undecryptable &&
-    !gh_message_get_withdrawn(self->message) && !gh_message_is_buzz_rich(self->message) &&
+    !gh_message_get_withdrawn(self->message) && !has_literal_buzz_body(self->message) &&
     !gh_conversation_get_is_request(conversation);
   if (self->emoji_images && (!allowed || self->emoji_message != self->message)) {
     g_signal_handlers_disconnect_by_data(self->emoji_images, self);
@@ -1637,7 +1649,9 @@ build_menu(GhMessageRow *self)
     append_targeted(menu, _("Open _Thread"), "win.buzz-thread",
       g_variant_new("(ss)", gh_message_get_room_id(self->message), root ? root : rumor));
   }
-  if (rumor && gh_message_can_buzz_edit(self->message))
+  GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(self));
+  if (rumor && gh_message_can_buzz_edit(self->message) && G_IS_ACTION_GROUP(root) &&
+      g_action_group_get_action_enabled(G_ACTION_GROUP(root), "buzz-edit"))
     append_targeted(menu, _("_Edit Message…"), "win.buzz-edit",
       g_variant_new("(ss)", gh_message_get_room_id(self->message), rumor));
   GMenu *remove = g_menu_new();

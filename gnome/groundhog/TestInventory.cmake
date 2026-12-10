@@ -48,13 +48,23 @@ _gh_describe(groundhog-report-ui test-groundhog-report-ui groundhog.unclassified
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/data/ui/gh-report-dialog.blp")
 _gh_describe(groundhog-badges test-groundhog-badges groundhog.unclassified REQUIRES private_bus
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/src/store/gh-store-schema.c")
+_gh_describe(groundhog-buzz-admin test-groundhog-nip29-service groundhog.nip29
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-admin-cases.h"
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-admin-relay.h")
 _gh_describe(groundhog-buzz-service test-groundhog-nip29-service groundhog.nip29
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-dm-cases.h"
-         "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-dm-relay.h")
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-dm-relay.h"
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-search-cases.h")
+_gh_describe(groundhog-buzz-workflow test-groundhog-nip29-service groundhog.nip29
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-workflow-cases.h"
+         "${CMAKE_CURRENT_SOURCE_DIR}/src/buzz/gh-buzz-workflow.c")
 _gh_describe(groundhog-buzz-ui test-groundhog-nip29-service groundhog.group_ui REQUIRES display
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/data/ui/gh-buzz-workspace-page.blp"
          "${CMAKE_CURRENT_SOURCE_DIR}/data/ui/gh-content-page.blp")
 _gh_describe(groundhog-buzz-http-media test-groundhog-nip29-service groundhog.nip29)
+_gh_describe(groundhog-buzz-read-state test-groundhog-nip29-service groundhog.nip29
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-read-state-cases.h"
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/nip29/nip29-relay.h")
 _gh_describe(groundhog-buzz-store test-groundhog-buzz-store groundhog.store
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/src/store/gh-store-buzz.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/store/gh-store-buzz.h"

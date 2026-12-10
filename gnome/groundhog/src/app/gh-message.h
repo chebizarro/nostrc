@@ -162,6 +162,12 @@ gboolean gh_message_nip29_room_split(const gchar *room_id, gchar **relay_url,
 /* Managed room only. Callers must bind the verified envelope to their room. */
 GhMessage *gh_message_new_from_buzz_event(const gchar *account, const gchar *relay,
                                          const gchar *json, GError **error);
+/* Managed admission and restore only: NULL pin outside a verified workflow room. */
+GhMessage *gh_message_new_from_managed_buzz_event(const gchar *account, const gchar *relay,
+                                                  const gchar *json, const gchar *workflow_pin,
+                                                  GError **error);
+/* Attribution only; gh_message_get_sender() remains the verified signer. */
+const gchar *gh_message_get_buzz_workflow_owner(GhMessage *self);
 gboolean gh_message_is_buzz(GhMessage *self);
 gboolean gh_message_can_buzz_edit(GhMessage *self);
 void gh_message_confirm_buzz_echo(GhMessage *, GhMessage *verified);

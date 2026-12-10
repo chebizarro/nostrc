@@ -44,6 +44,7 @@ gboolean gh_store_buzz_prune_pending(GhStore *, const gchar *relay_url, guint *o
 /* Winning signed edit JSON (owned), or NULL if absent or on error. */
 gchar *gh_store_buzz_lookup_edit(GhStore *, gint64 room, const gchar *target_id, GError **);
 /* Reviewed deletion only; pending evidence never suppresses a target. */
+gchar *gh_store_buzz_lookup_pending_edit_event(GhStore *, gint64 room, const gchar *event_id, GError **);
 gchar *gh_store_buzz_lookup_edit_event(GhStore *, gint64 room, const gchar *event_id, GError **);
 gboolean gh_store_buzz_has_tombstone(GhStore *, gint64 room, const gchar *target_id,
                                      gboolean *out_deleted, GError **);
@@ -70,8 +71,14 @@ typedef struct {
 gboolean gh_store_buzz_queue_read(GhStore *, const gchar *relay_url, const GhStoreBuzzReadIntent *, GError **);
 GPtrArray *gh_store_buzz_list_intents(GhStore *, const gchar *relay_url, guint limit,
                                      gboolean *out_more, GError **);
+GPtrArray *gh_store_buzz_list_intents_after(GhStore *, const gchar *relay_url,
+                                           const GhStoreBuzzReadIntent *cursor, guint limit,
+                                           gboolean *out_more, GError **);
 /* Compare-and-delete: acknowledging an old value cannot drop a newer one. */
 gboolean gh_store_buzz_ack_read(GhStore *, const gchar *relay_url, const GhStoreBuzzReadIntent *, GError **);
+/* Same compare-and-delete, also reports whether the in-flight value was current. */
+gboolean gh_store_buzz_ack_read_current(GhStore *, const gchar *relay_url, const GhStoreBuzzReadIntent *,
+                                        gboolean *matched, GError **);
 
 typedef struct {
   const gchar *root_id, *read_through_id, *latest_id;
@@ -80,6 +87,13 @@ typedef struct {
 
 gboolean gh_store_buzz_put_read_row(GhStore *, gint64 room, const GhStoreBuzzReadRow *, GError **);
 GPtrArray *gh_store_buzz_list_read_rows(GhStore *, gint64 room, guint limit, gboolean *out_more, GError **);
+gboolean gh_store_buzz_clear_room_read_rows(GhStore *, gint64 room, GError **);
+/* Owned array of channel IDs with persisted rows or intents on this Workspace. */
+GPtrArray *gh_store_buzz_list_read_channels(GhStore *, const gchar *relay_url, GError **);
+/* Verified channel removal: delete both projections and queued operands. */
+gboolean gh_store_buzz_forget_channel_read_state(GhStore *, const gchar *relay_url,
+                                                const gchar *channel_id, GError **);
+gboolean gh_store_buzz_clear_read_intents(GhStore *, const gchar *relay_url, GError **);
 /* Clear cached rows at capability loss, not queued intents. */
 gboolean gh_store_buzz_clear_read_rows(GhStore *, const gchar *relay_url, GError **);
 

@@ -1,10 +1,16 @@
 #include "gh-buzz-ui.h"
 #include "gh-buzz-presence-ui.h"
 #include "gh-buzz-dm-ui.h"
+#include "gh-buzz-admin-ui.h"
+#include "gh-buzz-admin.h"
 #include "gh-buzz-thread-ui.h"
 #include "gh-buzz-edit-ui.h"
+#include "gh-buzz-read-state-ui.h"
+#include "gh-store-buzz.h"
+#include "gh-buzz-search-ui.h"
 
 #include "gh-conversation-list.h"
+#include "gh-timeline-row.h"
 #include "gh-link-policy.h"
 #include "gh-recipient.h"
 
@@ -22,6 +28,7 @@ typedef struct {
   GWeakRef dialog, edit_dialog;
   GhNip29Room *room;
   GhBuzzWorkspace *room_workspace, *ephemeral;
+  gboolean read_focused;
 } Ui;
 
 typedef struct {
@@ -29,6 +36,7 @@ typedef struct {
   GWeakRef window;
   gboolean browser;
   GtkListView *list;
+  GtkWidget *new_channel;
   GtkFilter *filter;
   GtkStack *stack;
   AdwStatusPage *empty;
@@ -129,6 +137,15 @@ gh_buzz_ui_is_workspace_room(GhWindow *window, GhConversation *conversation)
 
 static void present_dialog(GhWindow *window, AdwDialog *dialog);
 
+static void
+channel_info_response(AdwAlertDialog *dialog, const gchar *response, GhWindow *window)
+{
+  if (g_str_equal(response, "settings"))
+    gh_buzz_admin_ui_settings(window,
+      g_object_get_data(G_OBJECT(dialog), "workspace"),
+      g_object_get_data(G_OBJECT(dialog), "room"));
+}
+
 gboolean
 gh_buzz_ui_show_channel_info(GhWindow *window, GhConversation *conversation)
 {
@@ -148,6 +165,12 @@ gh_buzz_ui_show_channel_info(GhWindow *window, GhConversation *conversation)
   AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(gh_conversation_get_title(conversation), body));
   adw_alert_dialog_add_response(dialog, "close", _("_Close"));
   adw_alert_dialog_set_close_response(dialog, "close");
+  if (gh_buzz_admin_ui_has_settings(ui->room_workspace, ui->room)) {
+    adw_alert_dialog_add_response(dialog, "settings", _("_Channel Settings"));
+    g_object_set_data_full(G_OBJECT(dialog), "workspace", g_object_ref(ui->room_workspace), g_object_unref);
+    g_object_set_data_full(G_OBJECT(dialog), "room", g_object_ref(ui->room), g_object_unref);
+    g_signal_connect_object(dialog, "response", G_CALLBACK(channel_info_response), window, 0);
+  }
   present_dialog(window, ADW_DIALOG(dialog));
   return TRUE;
 }
@@ -185,6 +208,7 @@ close_dialog(GhWindow *window)
   if (dialog) {
     g_weak_ref_set(&ui->dialog, NULL);
     gh_buzz_thread_ui_cancel(dialog);
+    gh_buzz_search_ui_cancel(dialog);
     adw_dialog_force_close(dialog);
   }
 }
@@ -248,6 +272,58 @@ sync_typing(GhWindow *window)
   gh_content_page_set_workspace_typing(gh_window_get_content(window), text);
 }
 
+static GtkScrolledWindow *
+channel_scroller(GhWindow *window)
+{
+  GhConversationView *view = GH_CONVERSATION_VIEW(gh_content_page_get_view(gh_window_get_content(window)));
+  GtkWidget *list = GTK_WIDGET(gh_conversation_view_get_message_list(view));
+  return GTK_SCROLLED_WINDOW(gtk_widget_get_ancestor(list, GTK_TYPE_SCROLLED_WINDOW));
+}
+
+static gboolean
+channel_anchor_displayed(GhWindow *window, GhMessage *anchor)
+{
+  GhConversationView *view = GH_CONVERSATION_VIEW(gh_content_page_get_view(gh_window_get_content(window)));
+  GtkWidget *list = GTK_WIDGET(gh_conversation_view_get_message_list(view));
+  GtkWidget *viewport = GTK_WIDGET(channel_scroller(window));
+  for (GtkWidget *item = gtk_widget_get_first_child(list); viewport && item;
+       item = gtk_widget_get_next_sibling(item)) {
+    GtkWidget *child = gtk_widget_get_first_child(item);
+    GhMessageRow *row = GH_IS_TIMELINE_ROW(child)
+      ? gh_timeline_row_get_message_row(GH_TIMELINE_ROW(child)) : NULL;
+    if (row && gh_message_row_get_message(row) == anchor &&
+        gh_buzz_read_state_ui_is_displayed(GTK_WIDGET(row), viewport))
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static void
+sync_channel_read(GhWindow *window)
+{
+  Ui *ui = ui_of(window);
+  if (!ui || !ui->room || ui->room_workspace != ui->ephemeral ||
+      !gtk_window_is_active(GTK_WINDOW(window)) || !gh_window_get_content_visible(window) ||
+      !gh_content_page_get_conversation_shown(gh_window_get_content(window)))
+    return;
+  g_autoptr(AdwDialog) dialog = g_weak_ref_get(&ui->dialog);
+  if (dialog && gtk_widget_get_mapped(GTK_WIDGET(dialog)))
+    return;
+  GhConversation *conversation = gh_sidebar_page_get_selected(gh_window_get_sidebar(window));
+  if (!conversation || gh_conversation_get_has_newer(conversation) ||
+      g_strcmp0(gh_conversation_get_room_id(conversation), gh_nip29_room_get_room_id(ui->room)))
+    return;
+  const gchar *channel = gh_nip29_room_get_group_id(ui->room);
+  g_autoptr(GPtrArray) rows = gh_buzz_workspace_read_rows(ui->room_workspace, channel);
+  const GhStoreBuzzReadRow *row = rows && rows->len ? g_ptr_array_index(rows, 0) : NULL;
+  if (!row || *row->root_id || !row->latest_id)
+    return;
+  GhMessage *anchor = gh_conversation_lookup_message(conversation, row->latest_id);
+  if (anchor && gh_message_is_signed(anchor) && !gh_message_get_buzz_root(anchor) &&
+      channel_anchor_displayed(window, anchor))
+    gh_buzz_workspace_mark_through(ui->room_workspace, channel, NULL, row->latest_id);
+}
+
 static void
 sync_ephemeral_ui(GhWindow *window)
 {
@@ -267,17 +343,27 @@ sync_ephemeral_ui(GhWindow *window)
   if (ui->ephemeral != workspace) {
     if (ui->ephemeral) {
       g_signal_handlers_disconnect_by_func(ui->ephemeral, sync_typing, window);
+      g_signal_handlers_disconnect_by_func(ui->ephemeral, sync_channel_read, window);
       gh_buzz_workspace_select_ephemeral(ui->ephemeral, FALSE, FALSE, NULL, FALSE);
     }
+    ui->read_focused = FALSE;
     g_set_object(&ui->ephemeral, workspace);
-    if (workspace)
+    if (workspace) {
       g_signal_connect_object(workspace, "ephemeral-changed", G_CALLBACK(sync_typing),
                               window, G_CONNECT_SWAPPED);
+      g_signal_connect_object(workspace, "read-state-changed", G_CALLBACK(sync_channel_read),
+                              window, G_CONNECT_SWAPPED);
+    }
   }
   if (workspace)
     gh_buzz_workspace_select_ephemeral(workspace, TRUE, gtk_window_is_active(GTK_WINDOW(window)),
       channel ? gh_nip29_room_get_group_id(ui->room) : NULL,
       channel && !gh_nip29_room_get_buzz_read_only(ui->room));
+  gboolean focused = workspace && gtk_window_is_active(GTK_WINDOW(window));
+  if (focused && !ui->read_focused)
+    gh_buzz_workspace_refresh_read_state(workspace);
+  ui->read_focused = focused;
+  sync_channel_read(window);
   sync_typing(window);
 }
 
@@ -288,6 +374,14 @@ composer_activity(GhWindow *window)
   if (ui && ui->room && ui->ephemeral && ui->room_workspace == ui->ephemeral &&
       gh_nip29_room_get_buzz_access(ui->room) && !gh_nip29_room_get_buzz_read_only(ui->room))
     gh_buzz_workspace_user_activity(ui->ephemeral);
+}
+
+static void
+set_edit_available(GhWindow *window, gboolean available)
+{
+  GAction *action = g_action_map_lookup_action(G_ACTION_MAP(window), "buzz-edit");
+  if (action)
+    g_simple_action_set_enabled(G_SIMPLE_ACTION(action), available);
 }
 
 static void
@@ -308,6 +402,9 @@ sync_room(GhWindow *window)
     gh_sidebar_page_set_panel_selection(sidebar, NULL);
     return;
   }
+  set_edit_available(window, !gh_nip29_room_get_buzz_read_only(ui->room));
+  gh_content_page_set_buzz_search_available(gh_window_get_content(window),
+    gh_buzz_workspace_can_search(ui->room_workspace, ui->room));
   gh_content_page_set_workspace_dm_privacy(gh_window_get_content(window),
     gh_nip29_room_get_buzz_dm(ui->room) ? gh_buzz_dm_disclosure() : NULL);
   set_banner(gh_content_page_get_workspace_banner(gh_window_get_content(window)),
@@ -329,7 +426,8 @@ open_thread(GSimpleAction *action, GVariant *target, gpointer data)
       g_strcmp0(room_id, gh_nip29_room_get_room_id(ui->room)) ||
       g_strcmp0(room_id, gh_conversation_get_room_id(selected)))
     return;
-  AdwDialog *dialog = gh_buzz_thread_ui_new(ui->room, selected, root);
+  AdwDialog *dialog = gh_buzz_thread_ui_new(ui->room, selected, root, ui->room_workspace,
+                                            GTK_WINDOW(window));
   g_object_set_data(G_OBJECT(dialog), "gh-workspace-thread-dialog", GINT_TO_POINTER(1));
   present_dialog(window, dialog);
 }
@@ -358,19 +456,41 @@ open_edit(GSimpleAction *action, GVariant *target, gpointer data)
 }
 
 static void
+open_search(GSimpleAction *action, GVariant *target, gpointer data)
+{
+  (void)action;
+  (void)target;
+  GhWindow *window = data;
+  Ui *ui = ui_of(window);
+  GtkWidget *view = gh_content_page_get_view(gh_window_get_content(window));
+  if (!ui || !ui->room || !GH_IS_CONVERSATION_VIEW(view) ||
+      !gh_buzz_workspace_can_search(ui->room_workspace, ui->room))
+    return;
+  GhConversation *conversation = gh_conversation_view_get_conversation(GH_CONVERSATION_VIEW(view));
+  if (!conversation || g_strcmp0(gh_conversation_get_room_id(conversation), gh_nip29_room_get_room_id(ui->room)))
+    return;
+  AdwDialog *dialog = gh_buzz_search_ui_new(window, ui->room_workspace, ui->room, GH_CONVERSATION_VIEW(view));
+  g_object_set_data(G_OBJECT(dialog), "gh-workspace-search-dialog", GINT_TO_POINTER(1));
+  present_dialog(window, dialog);
+}
+
+static void
 clear_room(GhWindow *window)
 {
   Ui *ui = ui_of(window);
   if (ui->room) {
     close_edit_dialog(ui);
     g_autoptr(AdwDialog) dialog = g_weak_ref_get(&ui->dialog);
-    if (dialog && g_object_get_data(G_OBJECT(dialog), "gh-workspace-thread-dialog"))
+    if (dialog && (g_object_get_data(G_OBJECT(dialog), "gh-workspace-thread-dialog") ||
+                   g_object_get_data(G_OBJECT(dialog), "gh-workspace-search-dialog")))
       close_dialog(window);
     g_signal_handlers_disconnect_by_func(ui->room, sync_room, window);
     g_signal_handlers_disconnect_by_func(ui->room_workspace, sync_room, window);
     g_clear_object(&ui->room);
     g_clear_object(&ui->room_workspace);
   }
+  set_edit_available(window, FALSE);
+  gh_content_page_set_buzz_search_available(gh_window_get_content(window), FALSE);
   gh_content_page_set_workspace_dm_privacy(gh_window_get_content(window), NULL);
   set_banner(gh_content_page_get_workspace_banner(gh_window_get_content(window)), NULL, NULL, NULL);
   sync_ephemeral_ui(window);
@@ -442,6 +562,7 @@ row_unbind(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer data)
   if (binding)
     g_binding_unbind(binding);
   g_object_set_data(G_OBJECT(item), "name-binding", NULL);
+  gh_buzz_read_state_ui_unbind(item);
 }
 
 static void
@@ -453,6 +574,10 @@ channel_bind(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer data
   const GhBuzzChannel *meta = gh_buzz_channel_item_get_metadata(channel);
   g_autoptr(GhNip29Room) room = gh_buzz_channel_item_dup_room(channel);
   const gchar *name = meta->name && *meta->name ? meta->name : meta->id;
+  if (!p->browser && room) {
+    gh_buzz_read_state_ui_bind(item, p->workspace, room, name);
+    return;
+  }
   g_autofree gchar *text = p->browser ? g_strdup_printf(room ? _("%s · Joined") :
     can_join(channel) ? _("%s · Open to Join") : _("%s · Restricted"), name) : g_strdup(name);
   gtk_label_set_text(GTK_LABEL(gtk_list_item_get_child(item)), text);
@@ -511,6 +636,9 @@ sync_page(AdwNavigationPage *page)
   }
   set_banner(p->status, message, label, action);
   set_enabled(p, "browse", ready(p));
+  gboolean can_create = !p->browser && gh_buzz_admin_can_create(p->workspace);
+  set_enabled(p, "new-channel", can_create);
+  gtk_widget_set_visible(p->new_channel, can_create);
   set_enabled(p, "refresh", ready(p) && !p->read);
   set_enabled(p, "lookup", ready(p) && !p->read);
   const gboolean incomplete = gh_buzz_workspace_get_discovery_incomplete(p->workspace);
@@ -1002,6 +1130,8 @@ page_action(GSimpleAction *action, GVariant *parameter, gpointer data)
   const gchar *name = g_action_get_name(G_ACTION(action));
   if (g_str_equal(name, "browse"))
     show_workspace(window, p->workspace, TRUE, NULL);
+  else if (g_str_equal(name, "new-channel"))
+    gh_buzz_admin_ui_create(window, p->workspace);
   else if (g_str_equal(name, "members") || g_str_equal(name, "info"))
     adw_navigation_view_push(gh_sidebar_page_get_navigation(gh_window_get_sidebar(window)),
                              gh_buzz_presence_ui_page(p->workspace, g_str_equal(name, "members")));
@@ -1047,6 +1177,7 @@ show_workspace(GhWindow *window, GhBuzzWorkspace *workspace, gboolean browser, c
   p->actions = g_simple_action_group_new();
   const GActionEntry actions[] = {
     { .name = "browse", .activate = page_action }, { .name = "refresh", .activate = page_action },
+    { .name = "new-channel", .activate = page_action },
     { .name = "lookup", .activate = page_action }, { .name = "cancel", .activate = page_action },
     { .name = "retry", .activate = page_action }, { .name = "invite", .activate = page_action },
     { .name = "remove", .activate = page_action },
@@ -1056,6 +1187,7 @@ show_workspace(GhWindow *window, GhBuzzWorkspace *workspace, gboolean browser, c
   gtk_widget_insert_action_group(GTK_WIDGET(page), "buzz", G_ACTION_GROUP(p->actions));
   adw_navigation_page_set_tag(page, browser ? "workspace-channels" : "workspace");
   gtk_widget_set_visible(WIDGET(builder, "browse_channels"), !browser);
+  p->new_channel = WIDGET(builder, "new_channel");
   gtk_widget_set_visible(WIDGET(builder, "channel_tools"), browser);
   gtk_widget_set_visible(WIDGET(builder, "workspace_menu"), !browser);
   if (!browser)
@@ -1077,6 +1209,8 @@ show_workspace(GhWindow *window, GhBuzzWorkspace *workspace, gboolean browser, c
    * from the directory view but present in the Workspace channel model. */
   g_signal_connect_object(source, "items-changed", G_CALLBACK(channels_changed),
                           page, G_CONNECT_SWAPPED);
+  g_signal_connect_object(gh_buzz_workspace_get_roster(workspace), "items-changed",
+                          G_CALLBACK(channels_changed), page, G_CONNECT_SWAPPED);
   g_signal_connect_object(p->list, "activate", G_CALLBACK(channel_activate), page, 0);
   g_signal_connect_object(workspace, "notify", G_CALLBACK(workspace_changed), page, G_CONNECT_SWAPPED);
   sync_page(page);
@@ -1248,6 +1382,8 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
   GhComposer *composer = gh_content_page_get_composer(content);
   if (ui) {
     g_signal_handlers_disconnect_by_func(window, sync_ephemeral_ui, window);
+    g_signal_handlers_disconnect_by_func(gtk_scrolled_window_get_vadjustment(channel_scroller(window)),
+                                          sync_channel_read, window);
     g_signal_handlers_disconnect_by_func(gh_content_page_get_stack(content), sync_ephemeral_ui, window);
     g_signal_handlers_disconnect_by_func(composer, composer_activity, window);
     close_dialog(window);
@@ -1266,8 +1402,11 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
     g_action_map_remove_action(G_ACTION_MAP(window), "add-workspace");
     g_action_map_remove_action(G_ACTION_MAP(window), "buzz-thread");
     g_action_map_remove_action(G_ACTION_MAP(window), "buzz-edit");
-    if (ui->ephemeral)
+    g_action_map_remove_action(G_ACTION_MAP(window), "buzz-search");
+    if (ui->ephemeral) {
       g_signal_handlers_disconnect_by_func(ui->ephemeral, sync_typing, window);
+      g_signal_handlers_disconnect_by_func(ui->ephemeral, sync_channel_read, window);
+    }
     gh_content_page_set_workspace_typing(content, NULL);
     g_object_set_data(G_OBJECT(window), UI_DATA, NULL);
   }
@@ -1284,6 +1423,7 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
     { .name = "add-workspace", .activate = window_action },
     { .name = "buzz-thread", .activate = open_thread, .parameter_type = "(ss)" },
     { .name = "buzz-edit", .activate = open_edit, .parameter_type = "(ss)" },
+    { .name = "buzz-search", .activate = open_search },
   };
   g_action_map_add_action_entries(G_ACTION_MAP(window), actions, G_N_ELEMENTS(actions), window);
   g_autoptr(GtkCustomFilter) filter = gtk_custom_filter_new(flat_conversation,
@@ -1297,6 +1437,9 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
                           G_CONNECT_SWAPPED);
   g_signal_connect_object(navigation, "popped", G_CALLBACK(page_popped), window, 0);
   g_signal_connect(window, "unmap", G_CALLBACK(window_unmapped), NULL);
+  GtkAdjustment *channel_scroll = gtk_scrolled_window_get_vadjustment(channel_scroller(window));
+  g_signal_connect_object(channel_scroll, "changed", G_CALLBACK(sync_channel_read), window, G_CONNECT_SWAPPED);
+  g_signal_connect_object(channel_scroll, "value-changed", G_CALLBACK(sync_channel_read), window, G_CONNECT_SWAPPED);
   g_signal_connect_swapped(window, "notify::is-active", G_CALLBACK(sync_ephemeral_ui), window);
   g_signal_connect_swapped(window, "map", G_CALLBACK(sync_ephemeral_ui), window);
   g_signal_connect_object(gh_content_page_get_stack(content), "notify::visible-child", G_CALLBACK(sync_ephemeral_ui),

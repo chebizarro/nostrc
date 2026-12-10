@@ -14,6 +14,7 @@ struct _GhBuzzService {
   GPtrArray *workspaces;
   GHashTable *by_url;
   gulong account_handler, network_handler, refused_handler, membership_handler, deny_handler;
+  gulong live_read_handler;
   guint64 generation;
 };
 
@@ -128,6 +129,16 @@ membership_changed(GhNip29Service *groups, const gchar *url, const gchar *id,
     gh_buzz_workspace_membership_changed(workspace, id, left);
 }
 
+static void
+live_read_message(GhNip29Service *groups, const gchar *url, const gchar *id, guint kind,
+                  GhBuzzService *self)
+{
+  (void)groups;
+  GhBuzzWorkspace *workspace = g_hash_table_lookup(self->by_url, url);
+  if (workspace)
+    gh_buzz_workspace_read_live(workspace, id, kind);
+}
+
 GhBuzzService *
 gh_buzz_service_new(GhStore *store, GhAccountController *accounts, GhNip29Service *groups,
                     GhNetHttp *http, GError **error)
@@ -155,6 +166,8 @@ gh_buzz_service_new(GhStore *store, GhAccountController *accounts, GhNip29Servic
                                          G_CALLBACK(denials_changed), self);
   self->membership_handler = g_signal_connect(groups, "managed-membership-changed",
                                                G_CALLBACK(membership_changed), self);
+  self->live_read_handler = g_signal_connect(groups, "managed-live-message",
+                                             G_CALLBACK(live_read_message), self);
   self->refused_handler = g_signal_connect(groups, "managed-auth-refused",
                                             G_CALLBACK(auth_refused), self);
   for (guint i = 0; i < rows->len; i++)
@@ -230,6 +243,7 @@ gh_buzz_service_dispose(GObject *object)
     g_clear_signal_handler(&self->deny_handler, gh_relay_deny_policy_get_default());
     g_clear_signal_handler(&self->refused_handler, self->groups);
     g_clear_signal_handler(&self->membership_handler, self->groups);
+    g_clear_signal_handler(&self->live_read_handler, self->groups);
     for (guint i = 0; i < self->workspaces->len; i++)
       gh_buzz_workspace_detach(g_ptr_array_index(self->workspaces, i));
     self->store = NULL;
