@@ -341,8 +341,9 @@ test_structured_responses(void)
       "\"max_channels\":20,\"max_intents\":100,\"eligible_kinds\":[9,40002,45001,45003]}" },
     { GH_BUZZ_JSON_SIDEBAR, "{\"channels\":[{\"channel_id\":\"" CHANNEL "\",\"unread\":true,\"mentions\":1,"
       "\"read_through_id\":null,\"latest_id\":\"" ROOT "\",\"threads\":[{\"root_id\":\"" ROOT "\","
-      "\"unread\":true,\"mentions\":1,\"read_through_id\":null,\"latest_id\":\"" PARENT "\"}]}],\"next_cursor\":null}",
-      "{\"channels\":[],\"next_cursor\":null,\"future_version\":2}" },
+      "\"unread\":true,\"mentions\":1,\"read_through_id\":null,\"latest_id\":\"" PARENT "\"}]}],"
+      "\"next_cursor\":null,\"future_extension\":2}",
+      "{\"channels\":[],\"next_cursor\":2}" },
     { GH_BUZZ_JSON_READ_OUTCOMES, "{\"outcomes\":[{\"status\":\"applied\"},{\"status\":\"unknown\",\"retryable\":true}],\"channels\":[]}",
       "{\"outcomes\":[{\"status\":\"unrecognized\"}]}" },
     { GH_BUZZ_JSON_MEDIA, "{\"url\":\"https://nos.lol/media/" ROOT ".png\",\"sha256\":\"" ROOT "\","

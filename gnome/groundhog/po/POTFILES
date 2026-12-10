@@ -57,6 +57,7 @@ src/ui/gh-buzz-presence-ui.c
 src/ui/gh-buzz-dm-ui.c
 src/ui/gh-buzz-admin-ui.c
 src/ui/gh-buzz-thread-ui.c
+src/ui/gh-buzz-read-state-ui.c
 src/ui/gh-buzz-search-ui.c
 src/nip29/gh-nip29-service.c
 data/ui/gh-voice-bubble.blp

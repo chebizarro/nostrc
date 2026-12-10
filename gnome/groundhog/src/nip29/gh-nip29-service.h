@@ -364,6 +364,8 @@ GhNip29Op *gh_nip29_service_join_managed(GhNip29Service *, const gchar *url,
                                         guint64 generation, guint64 epoch,
                                         const gchar *metadata, GError **);
 gboolean gh_nip29_room_get_buzz_access(GhNip29Room *);
+gint64 gh_nip29_room_get_store_id(GhNip29Room *);
+GhConversation *gh_nip29_room_dup_buzz_conversation(GhNip29Room *);
 /* Page the selected managed room through the normal history path. A pending
  * relay page emits history-page(committed) after EOSE or terminal failure. */
 gboolean gh_nip29_room_history_pending(GhNip29Room *room);

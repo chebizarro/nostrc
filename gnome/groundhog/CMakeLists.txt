@@ -2277,7 +2277,8 @@ if (TARGET groundhog-nip29 AND TARGET groundhog-store AND TARGET groundhog-auth-
   set(GROUNDHOG_NIP29_SERVICE_SOURCES src/nip29/gh-nip29-service.c src/nip29/gh-nip29-outbox.c
     src/nip29/gh-nip29-group-list.c src/store/gh-store-nip29.c
     src/buzz/gh-buzz-service.c src/buzz/gh-buzz-workspace.c src/buzz/gh-buzz-http.c
-    src/buzz/gh-buzz-dm.c src/buzz/gh-buzz-presence.c src/buzz/gh-buzz-admin.c)
+    src/buzz/gh-buzz-dm.c src/buzz/gh-buzz-presence.c src/buzz/gh-buzz-admin.c
+    src/buzz/gh-buzz-read-state.c)
   add_library(groundhog-nip29-service STATIC ${GROUNDHOG_NIP29_SERVICE_SOURCES})
   target_include_directories(groundhog-nip29-service PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nip29 ${CMAKE_CURRENT_SOURCE_DIR}/src/store)
@@ -2334,7 +2335,8 @@ if (TARGET groundhog-nip29 AND TARGET groundhog-store AND TARGET groundhog-auth-
       add_test(NAME groundhog-buzz-admin COMMAND test-groundhog-nip29-service -r /groundhog/buzz-admin)
       add_test(NAME groundhog-buzz-service COMMAND test-groundhog-nip29-service -r /groundhog/buzz-service)
       add_test(NAME groundhog-buzz-http-media COMMAND test-groundhog-nip29-service -r /groundhog/buzz-http-media/claim)
-      set_tests_properties(groundhog-buzz-admin groundhog-buzz-service groundhog-buzz-http-media PROPERTIES TIMEOUT 90
+      add_test(NAME groundhog-buzz-read-state COMMAND test-groundhog-nip29-service -r /groundhog/buzz-read-state)
+      set_tests_properties(groundhog-buzz-admin groundhog-buzz-service groundhog-buzz-http-media groundhog-buzz-read-state PROPERTIES TIMEOUT 90
         ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals")
     endif()
     add_test(NAME groundhog-nip29-service COMMAND test-groundhog-nip29-service -r /groundhog/nip29-service)
@@ -3034,7 +3036,8 @@ if (TARGET groundhog-nip29-service AND TARGET groundhog-conversation-ui AND
     # Beside gh-send-ui.c (G13), whose delegate it sets.
     add_library(groundhog-buzz-ui STATIC src/ui/gh-buzz-ui.c
       src/ui/gh-buzz-dm-ui.c src/ui/gh-buzz-presence-ui.c src/ui/gh-buzz-thread-ui.c
-      src/ui/gh-buzz-search-ui.c src/ui/gh-buzz-admin-ui.c)
+      src/ui/gh-buzz-search-ui.c src/ui/gh-buzz-admin-ui.c
+      src/ui/gh-buzz-read-state-ui.c)
     target_link_libraries(groundhog-buzz-ui PUBLIC groundhog-group-ui)
     target_compile_options(groundhog-buzz-ui PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(groundhog PRIVATE groundhog-buzz-ui)

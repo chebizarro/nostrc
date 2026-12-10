@@ -200,7 +200,8 @@ open_thread_hit(AdwDialog *dialog)
       g_autoptr(GhWindow) window = g_weak_ref_get(&pane->window);
       if (!window)
         return FALSE;
-      AdwDialog *thread = gh_buzz_thread_ui_new(pane->room, pane->conversation, pane->thread_root);
+      AdwDialog *thread = gh_buzz_thread_ui_new(pane->room, pane->conversation, pane->thread_root,
+                                                pane->workspace, GTK_WINDOW(window));
       gh_buzz_thread_ui_focus_message(thread, id);
       g_object_set_data(G_OBJECT(thread), "gh-workspace-thread-dialog", GINT_TO_POINTER(1));
       gh_buzz_ui_present_dialog(window, thread);

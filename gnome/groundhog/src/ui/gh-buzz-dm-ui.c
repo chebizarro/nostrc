@@ -1,4 +1,5 @@
 #include "gh-buzz-dm-ui.h"
+#include "gh-buzz-read-state-ui.h"
 
 #include <glib/gi18n.h>
 
@@ -35,7 +36,7 @@ static void
 row_bind(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer data)
 {
   (void)factory;
-  (void)data;
+  GhBuzzWorkspace *workspace = data;
   gpointer object = gtk_list_item_get_item(item);
   if (GH_IS_BUZZ_MEMBER(object)) {
     const gchar *key = gh_buzz_member_get_pubkey(object);
@@ -44,17 +45,31 @@ row_bind(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer data)
     gtk_widget_set_tooltip_text(gtk_list_item_get_child(item), key);
   } else {
     g_autoptr(GhNip29Room) room = gh_buzz_channel_item_dup_room(object);
-    gtk_label_set_text(GTK_LABEL(gtk_list_item_get_child(item)),
-                       room ? gh_nip29_room_get_name(room) : _("Direct Message"));
+    if (room && workspace)
+      gh_buzz_read_state_ui_bind(item, workspace, room, gh_nip29_room_get_name(room));
+    else
+      gtk_label_set_text(GTK_LABEL(gtk_list_item_get_child(item)), _("Direct Message"));
   }
 }
 
+static void
+row_unbind(GtkSignalListItemFactory *factory, GtkListItem *item)
+{
+  (void)factory;
+  gh_buzz_read_state_ui_unbind(item);
+}
+
 static GtkWidget *
-new_list(GtkSelectionModel *model, GtkListView **view, const gchar *accessible_name, gint height)
+new_list(GtkSelectionModel *model, GtkListView **view, const gchar *accessible_name, gint height,
+         GhBuzzWorkspace *workspace)
 {
   GtkListItemFactory *factory = gtk_signal_list_item_factory_new();
   g_signal_connect(factory, "setup", G_CALLBACK(row_setup), NULL);
-  g_signal_connect(factory, "bind", G_CALLBACK(row_bind), NULL);
+  if (workspace)
+    g_signal_connect_object(factory, "bind", G_CALLBACK(row_bind), workspace, 0);
+  else
+    g_signal_connect(factory, "bind", G_CALLBACK(row_bind), NULL);
+  g_signal_connect(factory, "unbind", G_CALLBACK(row_unbind), NULL);
   *view = GTK_LIST_VIEW(gtk_list_view_new(model, factory));
   gtk_accessible_update_property(GTK_ACCESSIBLE(*view), GTK_ACCESSIBLE_PROPERTY_LABEL,
                                  accessible_name, -1);
@@ -301,7 +316,7 @@ show_picker(GhWindow *window, GhBuzzWorkspace *workspace, GhBuzzChannelItem *ite
     } else {
       gtk_box_append(GTK_BOX(box), label(_("Select up to eight workspace members.")));
     }
-    GtkWidget *scrolled = new_list(g_object_ref(p->selection), &p->view, _("Workspace Members"), 300);
+    GtkWidget *scrolled = new_list(g_object_ref(p->selection), &p->view, _("Workspace Members"), 300, NULL);
     gtk_widget_set_name(GTK_WIDGET(p->view), "buzz-dm-roster");
     gtk_widget_add_css_class(GTK_WIDGET(p->view), "rich-list");
     gtk_widget_set_vexpand(scrolled, TRUE);
@@ -407,7 +422,7 @@ gh_buzz_dm_section(GhWindow *window, GhBuzzWorkspace *workspace)
   gtk_box_append(GTK_BOX(section), button);
   GtkListView *view;
   GtkNoSelection *model = gtk_no_selection_new(g_object_ref(gh_buzz_workspace_get_dms(workspace)));
-  GtkWidget *scrolled = new_list(GTK_SELECTION_MODEL(model), &view, _("Direct Messages"), 96);
+  GtkWidget *scrolled = new_list(GTK_SELECTION_MODEL(model), &view, _("Direct Messages"), 96, workspace);
   gtk_widget_set_name(GTK_WIDGET(view), "buzz-dm-list");
   gtk_widget_add_css_class(GTK_WIDGET(view), "navigation-sidebar");
   gtk_list_view_set_single_click_activate(view, TRUE);

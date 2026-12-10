@@ -188,6 +188,16 @@ typedef struct {
   gchar *retry_after; /* nullable, untrusted HTTP header value */
 } GhNetHttpResponse;
 
+/* Same checked-address and no-redirect rules as the structured POST. */
+void gh_net_http_get_json_authorized_async(GhNetHttp *, const gchar *uri,
+                                           const gchar *authorization, gsize max_bytes,
+                                           GCancellable *, GAsyncReadyCallback, gpointer);
+GhNetHttpResponse *gh_net_http_get_json_authorized_finish(GhNetHttp *, GAsyncResult *, GError **);
+
+/* Parse delay-seconds or an HTTP date against an injected Unix time.
+ * Returns seconds (zero for a past date), or -1 for missing/invalid. */
+gint64 gh_net_http_retry_after_seconds(const gchar *value, gint64 now_unix);
+
 void gh_net_http_response_free(GhNetHttpResponse *response);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(GhNetHttpResponse, gh_net_http_response_free)
 

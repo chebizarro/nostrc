@@ -2287,6 +2287,7 @@ test_nip11_local_denial(void)
 #include "../buzz/buzz-dm-cases.h"
 #include "../buzz/buzz-admin-cases.h"
 #include "../buzz/buzz-thread-cases.h"
+#include "../buzz/buzz-read-state-cases.h"
 #include "../buzz/buzz-search-cases.h"
 #endif
 #ifdef GH_TEST_BUZZ_UI
@@ -2372,6 +2373,13 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/buzz-service/ephemeral/defaults", buzz_test_ephemeral_defaults);
   g_test_add_func("/groundhog/buzz-service/admission", buzz_test_admission);
   g_test_add_func("/groundhog/buzz-service/thread-paths", buzz_test_thread_paths);
+  g_test_add_func("/groundhog/buzz-read-state/fallback", read_test_fallback);
+  g_test_add_func("/groundhog/buzz-read-state/create-leave", read_test_create_and_leave);
+  g_test_add_func("/groundhog/buzz-read-state/removed-during-sign", read_test_removed_during_sign);
+  g_test_add_func("/groundhog/buzz-read-state/offline-membership-loss", read_test_offline_membership_loss);
+  g_test_add_func("/groundhog/buzz-read-state/paging-outcomes", read_test_paging_and_outcomes);
+  g_test_add_func("/groundhog/buzz-read-state/live-stale-ack", read_test_live_and_stale_ack);
+  g_test_add_func("/groundhog/buzz-read-state/retry-switch", read_test_retry_and_switch);
   g_test_add_func("/groundhog/buzz-service/search", buzz_test_search);
   g_test_add_func("/groundhog/buzz-service/unsupported", buzz_test_unsupported);
   g_test_add_func("/groundhog/buzz-service/startup-resume", buzz_test_startup_and_resume);
