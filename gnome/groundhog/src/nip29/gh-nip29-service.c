@@ -2106,7 +2106,7 @@ on_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
   /* A handler of the rooms' notifications may change the room list. */
   if (relay->parent && (update->notice == GH_RELAY_NOTICE_EOSE ||
       update->notice == GH_RELAY_NOTICE_ERROR || update->notice == GH_RELAY_NOTICE_DISCONNECTED ||
-      (update->notice == GH_RELAY_NOTICE_CLOSED && !gh_relay_auth_is_required(update->detail)))) {
+      (update->notice == GH_RELAY_NOTICE_CLOSED && !update->auth_retry_pending))) {
     relay->batch_syncing = FALSE;
     if (!relay->parent->batch_idle && relay->parent->epoch)
       relay->parent->batch_idle = g_idle_add(start_batches, relay->parent);
@@ -3990,7 +3990,7 @@ thread_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer d
     g_signal_emit(service, managed_auth_refused, 0, room_relay(room), update->detail);
     return;
   }
-  if (room->buzz_forum && update->notice == GH_RELAY_NOTICE_CLOSED && update->auth_retry_pending) {
+  if (update->notice == GH_RELAY_NOTICE_CLOSED && update->auth_retry_pending) {
     /* AUTH restarts this REQ. Its interrupted page has no EOSE. */
     g_ptr_array_set_size(read->page, 0);
     read->oldest = G_MAXINT64;
