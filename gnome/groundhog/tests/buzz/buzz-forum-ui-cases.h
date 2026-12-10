@@ -33,6 +33,7 @@ buzz_test_forum_ui(void)
   g_assert_nonnull(forum);
   GObject *composer = G_OBJECT(gh_content_page_get_composer(gh_window_get_content(window)));
   g_assert_false(gtk_widget_get_visible(GTK_WIDGET(composer)));
+  g_assert_false(gtk_widget_get_visible(buzz_widget(GTK_WIDGET(composer), "attach_button")));
 
   GtkWidget *create = buzz_widget(forum, "forum_new_post");
   g_signal_emit_by_name(create, "clicked");
@@ -51,6 +52,7 @@ buzz_test_forum_ui(void)
   AdwDialog *post = buzz_dialog(window);
   g_assert_cmpstr(adw_dialog_get_title(post), ==, "Post");
   g_assert_true(has_label(GTK_WIDGET(post), "<b>Literal title</b>\nFull body"));
+  g_assert_true(gtk_widget_get_visible(buzz_widget(GTK_WIDGET(post), "thread_attach")));
   GtkWidget *thread_draft = buzz_widget(GTK_WIDGET(post), "thread_draft");
   gtk_editable_set_text(GTK_EDITABLE(thread_draft), "A forum comment");
   g_signal_emit_by_name(buzz_widget(GTK_WIDGET(post), "thread_send"), "clicked");
@@ -59,9 +61,22 @@ buzz_test_forum_ui(void)
   g_assert_false(has_label(GTK_WIDGET(post), "A forum comment"));
   forum_answer(&f.relay, TRUE);
   UI_WAIT(has_label(GTK_WIDGET(post), "A forum comment"));
+  GhMessage *root_message = g_object_get_data(G_OBJECT(row), "message");
+  const gchar *root = gh_message_get_rumor_id(root_message);
+  NostrTag *imeta = nostr_tag_new("imeta",
+    "url /media/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png",
+    "m image/png", NULL);
+  g_autoptr(GhNip29Op) attached = gh_nip29_room_send_buzz_media(room, root, root, "Attached comment", FALSE, imeta, NULL);
+  nostr_tag_free(imeta);
+  g_assert_nonnull(attached);
+  forum_wait_for_write(&f.relay);
+  g_assert_cmpint(nostr_event_get_kind(f.relay.buzz_forum_pending), ==, 45003);
+  g_assert_null(buzz_widget(GTK_WIDGET(post), "buzz_save_attachment"));
+  forum_answer(&f.relay, TRUE);
+  UI_WAIT(buzz_widget(GTK_WIDGET(post), "buzz_save_attachment") != NULL);
   adw_dialog_close(post);
   UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
-  UI_WAIT(has_label(GTK_WIDGET(row), "1 loaded comment"));
+  UI_WAIT(has_label(GTK_WIDGET(row), "2 loaded comments"));
   GtkButton *up = response_button(GTK_WIDGET(row), "Vote Up");
   g_assert_nonnull(up);
   g_signal_emit_by_name(up, "clicked");
@@ -69,6 +84,41 @@ buzz_test_forum_ui(void)
   g_assert_true(has_label(GTK_WIDGET(row), "Score: 0"));
   forum_answer(&f.relay, TRUE);
   UI_WAIT(has_label(GTK_WIDGET(row), "Score: 1 · You voted up"));
+
+  NostrEvent *incoming = nip29_member_event(gh_test_secret[KEY_BOB], 45001,
+    nip29_now(&f.relay), BUZZ_CHAN, "Received post with a file");
+  nostr_tags_append(nostr_event_get_tags(incoming), nostr_tag_new("imeta",
+    "url /media/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png",
+    "m image/png", NULL));
+  g_assert_cmpint(nostr_event_sign(incoming, gh_test_secret[KEY_BOB]), ==, 0);
+  nip29_store(&f.relay, incoming);
+  UI_WAIT(has_label(forum, "Received post with a file"));
+  g_assert_nonnull(buzz_widget(forum, "buzz_save_attachment"));
+
+  NostrTags *members = nostr_tags_new(5, nostr_tag_new("d", BUZZ_CHAN, NULL),
+    nostr_tag_new("t", "forum", NULL), nostr_tag_new("P", f.relay.pk, NULL),
+    nostr_tag_new("p", hex_alice, "", "guest", NULL), nostr_tag_new("p", hex_bob, "", "member", NULL));
+  nip29_store(&f.relay, nip29_relay_sign(&f.relay, 39002, members, NULL));
+  UI_WAIT(gh_nip29_room_get_buzz_read_only(room));
+  row = NULL;
+  for (GtkWidget *child = gtk_widget_get_first_child(GTK_WIDGET(posts)); child;
+       child = gtk_widget_get_next_sibling(child)) {
+    GhMessage *item = g_object_get_data(G_OBJECT(child), "message");
+    if (item && g_str_equal(gh_message_get_rumor_id(item), root)) {
+      row = GTK_LIST_BOX_ROW(child);
+      break;
+    }
+  }
+  g_assert_nonnull(row);
+  g_signal_emit_by_name(posts, "row-activated", row);
+  post = buzz_dialog(window);
+  g_assert_false(gtk_widget_get_visible(buzz_widget(GTK_WIDGET(post), "thread_attach")));
+  g_assert_nonnull(buzz_widget(GTK_WIDGET(post), "buzz_save_attachment"));
+  g_autoptr(GhBuzzMedia) media = gh_buzz_workspace_dup_media(workspace);
+  g_autoptr(GFile) unused_file = g_file_new_for_path("unused-guest-file.png");
+  BuzzMediaResult transfer = {0};
+  gh_buzz_media_upload_async(media, room, unused_file, NULL, buzz_media_uploaded, &transfer);
+  buzz_media_refused(&transfer, G_IO_ERROR, G_IO_ERROR_CANCELLED);
 
   gh_buzz_ui_set_service(window, NULL, NULL, NULL);
   g_assert_null(buzz_widget(GTK_WIDGET(window), "buzz_forum"));

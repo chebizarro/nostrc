@@ -73,6 +73,7 @@ struct _GhComposer {
   gboolean setting_text; /* a programmatic change: no draft report */
   gboolean preedit;      /* an input method is composing text (a preedit) */
   gboolean can_attach;   /* the owner can send a file here (G22) */
+  gboolean workspace_attach;
   gboolean can_create_poll; /* in an encrypted group (W26) */
   gboolean can_record_voice; /* voice recording available (W27) */
   gboolean draft_pending;
@@ -106,6 +107,7 @@ enum {
   SIGNAL_DRAFT_CHANGED,
   SIGNAL_USER_ACTIVITY,
   SIGNAL_ATTACH_REQUESTED,
+  SIGNAL_WORKSPACE_ATTACH_REQUESTED,
   SIGNAL_ATTACH_FILE,
   SIGNAL_ATTACH_TEXTURE,
   SIGNAL_POLL_REQUESTED,
@@ -675,15 +677,17 @@ action_attach(GtkWidget *widget, const char *name, GVariant *parameter)
   GhComposer *self = GH_COMPOSER(widget);
   (void)name;
   (void)parameter;
-  if (attach_possible(self))
+  if (self->workspace_attach && editable(self))
+    g_signal_emit(self, signals[SIGNAL_WORKSPACE_ATTACH_REQUESTED], 0, NULL);
+  else if (attach_possible(self))
     g_signal_emit(self, signals[SIGNAL_ATTACH_REQUESTED], 0);
 }
 
 static void
 update_attach(GhComposer *self)
 {
-  gboolean possible = attach_possible(self);
-  gtk_widget_set_visible(GTK_WIDGET(self->attach_button), self->can_attach);
+  gboolean possible = attach_possible(self) || (self->workspace_attach && editable(self));
+  gtk_widget_set_visible(GTK_WIDGET(self->attach_button), self->can_attach || self->workspace_attach);
   gtk_widget_action_set_enabled(GTK_WIDGET(self), "composer.attach", possible);
 }
 
@@ -831,7 +835,8 @@ on_drop(GtkDropTarget *target, const GValue *value, gdouble x, gdouble y, GhComp
   }
   /* Consume file/image drops even when sending is unavailable: falling through
    * to GtkTextView would insert a Finder/Files path as text instead. */
-  if (!attach_possible(self)) {
+  gboolean workspace_file = self->workspace_attach && editable(self) && n_files > 0;
+  if (!workspace_file && (self->workspace_attach || !attach_possible(self))) {
     g_debug("groundhog-composer-drop: refused attachment unavailable can-attach=%d editable=%d",
             self->can_attach, editable(self));
     attachment_toast(self, self->reason ? self->reason :
@@ -849,14 +854,15 @@ on_drop(GtkDropTarget *target, const GValue *value, gdouble x, gdouble y, GhComp
         attachment_toast(self, notice);
       }
       g_debug("groundhog-composer-drop: emitting attach-file (first of %u)", n_files);
-      emit_drop_attachment(self, signals[SIGNAL_ATTACH_FILE], file);
+      emit_drop_attachment(self, signals[workspace_file ? SIGNAL_WORKSPACE_ATTACH_REQUESTED : SIGNAL_ATTACH_FILE], file);
     }
     g_slist_free(files);
     return file != NULL;
   }
   if (G_VALUE_HOLDS(value, G_TYPE_FILE)) {
     g_debug("groundhog-composer-drop: emitting attach-file");
-    emit_drop_attachment(self, signals[SIGNAL_ATTACH_FILE], g_value_get_object(value));
+    emit_drop_attachment(self, signals[workspace_file ? SIGNAL_WORKSPACE_ATTACH_REQUESTED : SIGNAL_ATTACH_FILE],
+                         g_value_get_object(value));
     return TRUE;
   }
   if (G_VALUE_HOLDS(value, GDK_TYPE_TEXTURE)) {
@@ -1149,6 +1155,9 @@ gh_composer_class_init(GhComposerClass *klass)
   signals[SIGNAL_DRAFT_CHANGED] =
     g_signal_new("draft-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL,
                  NULL, G_TYPE_NONE, 1, G_TYPE_STRING);
+  signals[SIGNAL_WORKSPACE_ATTACH_REQUESTED] =
+    g_signal_new("workspace-attach-requested", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
+                 NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_FILE);
   signals[SIGNAL_ATTACH_REQUESTED] =
     g_signal_new("attach-requested", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL,
                  NULL, G_TYPE_NONE, 0);
@@ -1612,6 +1621,14 @@ gh_composer_set_drop_zone(GhComposer *self, GtkWidget *zone)
   if (previous)
     gtk_widget_remove_controller(previous, controller);
   gtk_widget_add_controller(zone, g_object_ref(controller));
+}
+
+void
+gh_composer_set_workspace_attach(GhComposer *self, gboolean enabled)
+{
+  g_return_if_fail(GH_IS_COMPOSER(self));
+  self->workspace_attach = enabled;
+  update_attach(self);
 }
 
 void

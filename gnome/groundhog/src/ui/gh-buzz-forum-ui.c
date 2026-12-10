@@ -1,6 +1,7 @@
 #include "gh-buzz-forum-ui.h"
 #include "gh-buzz-read-state-ui.h"
 #include "gh-buzz-wire.h"
+#include "gh-message-row.h"
 
 #include <glib/gi18n.h>
 #include <string.h>
@@ -241,6 +242,7 @@ make_row(gpointer item, gpointer data)
   gtk_label_set_xalign(GTK_LABEL(sender), 0);
   gtk_widget_add_css_class(sender, "dim-label");
   gtk_box_append(GTK_BOX(box), sender);
+  gtk_box_append(GTK_BOX(box), gh_message_row_new_buzz_attachments(message, "win.buzz-save-attachment"));
   if (post) {
     GtkWidget *count = gtk_label_new(NULL);
     gtk_label_set_xalign(GTK_LABEL(count), 0);

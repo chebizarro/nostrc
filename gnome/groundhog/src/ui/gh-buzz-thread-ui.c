@@ -1,6 +1,8 @@
 #include "gh-buzz-thread-ui.h"
 #include "gh-buzz-forum-ui.h"
 #include "gh-buzz-read-state-ui.h"
+#include "gh-buzz-media-ui.h"
+#include "gh-message-row.h"
 #include "gh-store-buzz.h"
 
 #include <glib/gi18n.h>
@@ -18,11 +20,11 @@ typedef struct {
   GtkWidget *viewport;
   GtkEntry *draft;
   GtkCheckButton *broadcast;
-  GtkWidget *send;
+  GtkWidget *send, *attach;
   GtkButton *load;
   GtkLabel *target, *status, *send_status;
   GPtrArray *shown;
-  GCancellable *read;
+  GCancellable *read, *media_scope;
   guint refresh;
   gboolean closed, root_available, partial, remote_partial;
 } ThreadPane;
@@ -42,6 +44,8 @@ thread_pane_free(gpointer data)
   if (pane->read)
     g_cancellable_cancel(pane->read);
   g_clear_object(&pane->read);
+  g_cancellable_cancel(pane->media_scope);
+  g_clear_object(&pane->media_scope);
   g_clear_object(&pane->room);
   g_clear_object(&pane->conversation);
   g_clear_object(&pane->workspace);
@@ -75,6 +79,8 @@ sync_composer(ThreadPane *pane)
   gtk_widget_set_sensitive(GTK_WIDGET(pane->draft), allowed);
   gtk_widget_set_sensitive(GTK_WIDGET(pane->broadcast), allowed && direct);
   gtk_widget_set_sensitive(pane->send, allowed && *gtk_editable_get_text(GTK_EDITABLE(pane->draft)));
+  gtk_widget_set_visible(pane->attach, allowed);
+  gtk_widget_set_sensitive(pane->attach, allowed);
 }
 
 static void
@@ -111,6 +117,7 @@ append_message(ThreadPane *pane, GhMessage *message, AdwDialog *dialog)
   gtk_label_set_selectable(body, TRUE);
   g_object_bind_property(message, "body", body, "label", G_BINDING_SYNC_CREATE);
   gtk_box_append(GTK_BOX(box), GTK_WIDGET(body));
+  gtk_box_append(GTK_BOX(box), gh_message_row_new_buzz_attachments(message, "buzz-thread.save-attachment"));
   if (gh_nip29_room_get_buzz_forum(pane->room))
     gtk_box_append(GTK_BOX(box), gh_buzz_forum_ui_message_controls(pane->room, message, TRUE));
   else if (gh_message_is_self(message)) {
@@ -309,6 +316,29 @@ send_clicked(GtkButton *button, AdwDialog *dialog)
 }
 
 static void
+attach_clicked(GtkButton *button, AdwDialog *dialog)
+{
+  ThreadPane *pane = thread_pane(dialog);
+  if (!pane->closed && gtk_widget_get_sensitive(GTK_WIDGET(button)))
+    gh_buzz_media_ui_attach(GTK_WIDGET(pane->draft), NULL, pane->workspace, pane->room, pane->root, pane->parent,
+      !gh_nip29_room_get_buzz_forum(pane->room) && g_str_equal(pane->root, pane->parent) &&
+      gtk_check_button_get_active(pane->broadcast), pane->media_scope);
+}
+
+static void
+save_attachment(GSimpleAction *action, GVariant *parameter, gpointer data)
+{
+  (void)action;
+  AdwDialog *dialog = data;
+  ThreadPane *pane = thread_pane(dialog);
+  const gchar *room, *id;
+  guint index;
+  g_variant_get(parameter, "(&s&su)", &room, &id, &index);
+  if (!pane->closed && !g_strcmp0(room, gh_nip29_room_get_room_id(pane->room)))
+    gh_buzz_media_ui_save(GTK_WIDGET(dialog), pane->workspace, pane->room, id, index, pane->media_scope);
+}
+
+static void
 focus_thread(AdwDialog *dialog)
 {
   ThreadPane *pane = thread_pane(dialog);
@@ -336,6 +366,7 @@ gh_buzz_thread_ui_cancel(AdwDialog *dialog)
   if (!pane)
     return;
   pane->closed = TRUE;
+  g_cancellable_cancel(pane->media_scope);
   if (pane->read)
     g_cancellable_cancel(pane->read);
 }
@@ -353,6 +384,7 @@ gh_buzz_thread_ui_new(GhNip29Room *room, GhConversation *conversation, const gch
   pane->room = g_object_ref(room);
   pane->conversation = g_object_ref(conversation);
   pane->workspace = g_object_ref(workspace);
+  pane->media_scope = g_cancellable_new();
   g_weak_ref_init(&pane->window, window);
   pane->root = g_strdup(root);
   pane->parent = g_strdup(root);
@@ -360,6 +392,12 @@ gh_buzz_thread_ui_new(GhNip29Room *room, GhConversation *conversation, const gch
   AdwToolbarView *toolbar = ADW_TOOLBAR_VIEW(adw_toolbar_view_new());
   adw_toolbar_view_add_top_bar(toolbar, adw_header_bar_new());
   GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+  g_autoptr(GSimpleActionGroup) actions = g_simple_action_group_new();
+  const GActionEntry entries[] = {
+    { .name = "save-attachment", .activate = save_attachment, .parameter_type = "(ssu)" },
+  };
+  g_action_map_add_action_entries(G_ACTION_MAP(actions), entries, G_N_ELEMENTS(entries), dialog);
+  gtk_widget_insert_action_group(content, "buzz-thread", G_ACTION_GROUP(actions));
   adw_toolbar_view_set_content(toolbar, content);
   adw_dialog_set_child(dialog, GTK_WIDGET(toolbar));
   pane->read_summary = plain_label(NULL);
@@ -402,6 +440,12 @@ gh_buzz_thread_ui_new(GhNip29Room *room, GhConversation *conversation, const gch
   gtk_accessible_update_property(GTK_ACCESSIBLE(pane->draft), GTK_ACCESSIBLE_PROPERTY_LABEL, _("Thread reply"), -1);
   gtk_widget_set_hexpand(GTK_WIDGET(pane->draft), TRUE);
   gtk_box_append(GTK_BOX(input), GTK_WIDGET(pane->draft));
+  pane->attach = gtk_button_new_from_icon_name("mail-attachment-symbolic");
+  gtk_widget_set_name(pane->attach, "thread_attach");
+  gtk_widget_set_tooltip_text(pane->attach, _("Attach File…"));
+  gtk_accessible_update_property(GTK_ACCESSIBLE(pane->attach), GTK_ACCESSIBLE_PROPERTY_LABEL, _("Attach File…"), -1);
+  g_signal_connect_object(pane->attach, "clicked", G_CALLBACK(attach_clicked), dialog, 0);
+  gtk_box_append(GTK_BOX(input), pane->attach);
   pane->send = gtk_button_new_with_mnemonic(forum ? _("_Send Comment") : _("_Send Reply"));
   gtk_widget_set_name(pane->send, "thread_send");
   gtk_widget_add_css_class(pane->send, "suggested-action");

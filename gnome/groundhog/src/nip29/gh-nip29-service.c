@@ -3098,13 +3098,13 @@ gh_nip29_service_send(GhNip29Service *self, GhNip29Room *room, const gchar *text
 
 static GhNip29Op *
 send_tagged_chat(GhNip29Service *self, GhNip29Room *room, const gchar *text,
-                 GPtrArray *emoji, const NostrTags *thread_tags, GError **error)
+                 GPtrArray *emoji, const NostrTags *thread_tags, NostrTag *imeta, GError **error)
 {
   if (!can_send_chat(self, room, error))
     return NULL;
   GhNip29TemplateContext context;
   room_context(room, &context);
-  g_autofree gchar *chat = gh_nip29_template_chat(room->key, &context, text, error);
+  g_autofree gchar *chat = gh_nip29_template_chat_media(room->key, &context, text, imeta, error);
   if (chat && (thread_tags || room->buzz_forum)) {
     NostrEvent *event = nostr_event_new();
     if (nostr_event_deserialize_unsigned(event, chat, NULL) != NOSTR_EVENT_VALIDATION_OK) {
@@ -3138,7 +3138,7 @@ gh_nip29_service_send_with_tags(GhNip29Service *self, GhNip29Room *room, const g
                                 GPtrArray *tags, GError **error)
 {
   g_return_val_if_fail(GH_IS_NIP29_SERVICE(self), NULL);
-  return send_tagged_chat(self, room, text, tags, NULL, error);
+  return send_tagged_chat(self, room, text, tags, NULL, NULL, error);
 }
 
 GhNip29Op *
@@ -3237,9 +3237,9 @@ gh_nip29_room_get_thread_message(GhNip29Room *room, const gchar *id, GError **er
   return message;
 }
 
-GhNip29Op *
-gh_nip29_room_send_thread_reply(GhNip29Room *room, const gchar *root, const gchar *parent,
-                                const gchar *text, gboolean broadcast, GError **error)
+static GhNip29Op *
+send_thread_reply(GhNip29Room *room, const gchar *root, const gchar *parent,
+                  const gchar *text, gboolean broadcast, NostrTag *imeta, GError **error)
 {
   g_return_val_if_fail(GH_IS_NIP29_ROOM(room), NULL);
   GhNip29Service *self = room->service;
@@ -3269,13 +3269,33 @@ gh_nip29_room_send_thread_reply(GhNip29Room *room, const gchar *root, const gcha
     id = g_strdup(next);
   }
   NostrTags *tags = gh_buzz_wire_thread_tags(root, parent, broadcast);
-  GhNip29Op *op = tags ? send_tagged_chat(self, room, text, NULL, tags, error) : NULL;
+  GhNip29Op *op = tags ? send_tagged_chat(self, room, text, NULL, tags, imeta, error) : NULL;
   nostr_tags_free(tags);
   return op;
 unavailable:
   if (!error || !*error)
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Thread target is unavailable");
   return NULL;
+}
+
+GhNip29Op *
+gh_nip29_room_send_thread_reply(GhNip29Room *room, const gchar *root, const gchar *parent,
+                                const gchar *text, gboolean broadcast, GError **error)
+{
+  return send_thread_reply(room, root, parent, text, broadcast, NULL, error);
+}
+
+GhNip29Op *
+gh_nip29_room_send_buzz_media(GhNip29Room *room, const gchar *root, const gchar *parent,
+                             const gchar *text, gboolean broadcast, NostrTag *imeta, GError **error)
+{
+  if (!room->service || !room->buzz_managed || !room->buzz_access || room->buzz_read_only ||
+      !imeta || g_strcmp0(nostr_tag_get_key(imeta), "imeta")) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Workspace room is not writable");
+    return NULL;
+  }
+  return root ? send_thread_reply(room, root, parent, text, broadcast, imeta, error)
+              : send_tagged_chat(room->service, room, text, NULL, NULL, imeta, error);
 }
 
 GhNip29Op *

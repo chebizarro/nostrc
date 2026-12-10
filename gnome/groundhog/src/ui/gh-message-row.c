@@ -59,6 +59,7 @@ struct _GhMessageRow {
   GtkBox *voice_slot;      /* W27 voice: shown instead of attachment_slot */
   GtkWidget *voice_bubble;  /* GhVoiceBubble, created on demand */
   GtkBox *attachment_slot;
+  GtkWidget *buzz_attachments;
   GhAttachmentCard *attachment_card;
   GtkLabel *attachment_note;
   GPtrArray *extra_cards;   /* an encrypted group message's files 1.. (W25) */
@@ -2026,6 +2027,41 @@ gh_message_row_new(void)
   return g_object_new(GH_TYPE_MESSAGE_ROW, NULL);
 }
 
+static void
+update_buzz_attachments(GhMessage *message, GParamSpec *property, GtkBox *box)
+{
+  (void)property;
+  GtkWidget *child;
+  while ((child = gtk_widget_get_first_child(GTK_WIDGET(box))))
+    gtk_box_remove(box, child);
+  guint count = gh_message_get_withdrawn(message) ? 0 : gh_message_count_buzz_attachments(message);
+  const gchar *action = g_object_get_data(G_OBJECT(box), "buzz-save-action");
+  for (guint i = 0; i < count; i++) {
+    g_autofree gchar *label = count == 1 ? g_strdup(_("Save Attachment…"))
+                                        : g_strdup_printf(_("Save Attachment %u…"), i + 1);
+    GtkWidget *button = gtk_button_new_with_label(label);
+    gtk_widget_set_name(button, "buzz_save_attachment");
+    gtk_widget_set_halign(button, GTK_ALIGN_START);
+    gtk_widget_add_css_class(button, "flat");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(button), action);
+    gtk_actionable_set_action_target(GTK_ACTIONABLE(button), "(ssu)", gh_message_get_room_id(message),
+                                     gh_message_get_rumor_id(message), i);
+    gtk_box_append(box, button);
+  }
+  gtk_widget_set_visible(GTK_WIDGET(box), count > 0);
+}
+
+GtkWidget *
+gh_message_row_new_buzz_attachments(GhMessage *message, const gchar *save_action)
+{
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  g_object_set_data_full(G_OBJECT(box), "buzz-save-action", g_strdup(save_action), g_free);
+  g_signal_connect_object(message, "notify::buzz-effective-json", G_CALLBACK(update_buzz_attachments), box, 0);
+  g_signal_connect_object(message, "notify::withdrawn", G_CALLBACK(update_buzz_attachments), box, 0);
+  update_buzz_attachments(message, NULL, GTK_BOX(box));
+  return box;
+}
+
 void
 gh_message_row_set_message(GhMessageRow *self, GhMessage *message)
 {
@@ -2046,7 +2082,15 @@ gh_message_row_set_message(GhMessageRow *self, GhMessage *message)
     gh_message_row_set_reaction_summary(self, NULL);
   if (self->poll_card)
     gh_message_row_set_poll_widget(self, NULL);
+  if (self->buzz_attachments) {
+    gtk_box_remove(self->bubble, self->buzz_attachments);
+    self->buzz_attachments = NULL;
+  }
   g_set_object(&self->message, message);
+  if (message && gh_message_is_buzz(message)) {
+    self->buzz_attachments = gh_message_row_new_buzz_attachments(message, "win.buzz-save-attachment");
+    gtk_box_insert_child_after(self->bubble, self->buzz_attachments, GTK_WIDGET(self->attachment_slot));
+  }
   if (message) {
     g_signal_connect_object(message, "notify::status", G_CALLBACK(update_status), self,
                             G_CONNECT_SWAPPED);

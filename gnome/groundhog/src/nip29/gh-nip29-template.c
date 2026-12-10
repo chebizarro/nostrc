@@ -277,17 +277,30 @@ template_finish(TemplateBuild *build, const GhNip29TemplateContext *context, gin
 }
 
 gchar *
-gh_nip29_template_chat(const GhNip29GroupKey *group, const GhNip29TemplateContext *context,
-                       const gchar *text, GError **error)
+gh_nip29_template_chat_media(const GhNip29GroupKey *group, const GhNip29TemplateContext *context,
+                             const gchar *text, NostrTag *imeta, GError **error)
 {
   TemplateBuild build;
-  if (!check_context(group, context, error) || !check_text(text, TRUE, "chat text", error) ||
+  if (!check_context(group, context, error) || !check_text(text, !imeta || !text, "chat text", error) ||
       !template_begin(&build, group, context, error))
     return NULL;
   g_auto(GStrv) mentions = gh_message_extract_mentions(text);
   for (guint i = 0; mentions && mentions[i]; i++)
     template_add(&build, nostr_tag_new("p", mentions[i], NULL));
+  if (imeta) {
+    NostrTag *copy = nostr_tag_new("imeta", NULL);
+    for (gsize i = 1; i < nostr_tag_size(imeta); i++)
+      nostr_tag_append(copy, nostr_tag_get(imeta, i));
+    template_add(&build, copy);
+  }
   return template_finish(&build, context, NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE, text, error);
+}
+
+gchar *
+gh_nip29_template_chat(const GhNip29GroupKey *group, const GhNip29TemplateContext *context,
+                       const gchar *text, GError **error)
+{
+  return gh_nip29_template_chat_media(group, context, text, NULL, error);
 }
 
 gchar *

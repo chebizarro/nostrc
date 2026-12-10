@@ -387,6 +387,9 @@ GPtrArray *gh_nip29_room_list_thread(GhNip29Room *, const gchar *root, gboolean 
 void gh_nip29_room_load_thread_async(GhNip29Room *, const gchar *root, GCancellable *,
                                       GAsyncReadyCallback, gpointer);
 gboolean gh_nip29_room_load_thread_finish(GhNip29Room *, GAsyncResult *, GError **);
+/* Queue a kind 9 with a verified imeta tag; root/parent are NULL for top-level chat. */
+GhNip29Op *gh_nip29_room_send_buzz_media(GhNip29Room *, const gchar *root, const gchar *parent,
+                                         const gchar *text, gboolean broadcast, NostrTag *imeta, GError **);
 GhNip29Op *gh_nip29_room_send_thread_reply(GhNip29Room *, const gchar *root, const gchar *parent,
                                            const gchar *text, gboolean broadcast, GError **);
 gboolean gh_nip29_room_get_buzz_read_only(GhNip29Room *);

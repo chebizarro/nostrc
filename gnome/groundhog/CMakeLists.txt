@@ -2096,6 +2096,7 @@ endif()
 if (TARGET groundhog-recipient AND TARGET PkgConfig::GROUNDHOG_NET_DEPS)
   message(STATUS "Groundhog NIP-05 lookup: enabled")
   add_library(groundhog-net STATIC src/net/gh-net-http.c src/net/gh-net-tls.c src/net/gh-nip05.c
+    src/media/gh-attachment-path.c
     src/net/gh-nip11.c)
   target_include_directories(groundhog-net PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/net)
   target_link_libraries(groundhog-net PUBLIC groundhog-recipient PkgConfig::GROUNDHOG_NET_DEPS)
@@ -2278,13 +2279,14 @@ if (TARGET groundhog-nip29 AND TARGET groundhog-store AND TARGET groundhog-auth-
     src/nip29/gh-nip29-group-list.c src/store/gh-store-nip29.c
     src/buzz/gh-buzz-service.c src/buzz/gh-buzz-workspace.c src/buzz/gh-buzz-http.c src/buzz/gh-buzz-edit.c
     src/buzz/gh-buzz-dm.c src/buzz/gh-buzz-presence.c src/buzz/gh-buzz-admin.c
-    src/buzz/gh-buzz-read-state.c src/buzz/gh-buzz-forum.c)
+    src/buzz/gh-buzz-read-state.c src/buzz/gh-buzz-forum.c src/media/gh-buzz-media.c)
   add_library(groundhog-nip29-service STATIC ${GROUNDHOG_NIP29_SERVICE_SOURCES})
   target_include_directories(groundhog-nip29-service PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/nip29 ${CMAKE_CURRENT_SOURCE_DIR}/src/store)
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nip29 ${CMAKE_CURRENT_SOURCE_DIR}/src/store
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/media)
   target_link_libraries(groundhog-nip29-service PUBLIC groundhog-nip29 groundhog-net
     groundhog-store groundhog-auth-policy groundhog-conversations groundhog-diagnostics
-    groundhog-account-relays groundhog-buzz-wire nostr_nip98)
+    groundhog-account-relays groundhog-buzz-wire nostr_nip98 nostrc::bud02)
   target_compile_options(groundhog-nip29-service PRIVATE -Wall -Wextra -Werror)
   if (TARGET test-groundhog-remote-feature-matrix)
     target_link_libraries(test-groundhog-remote-feature-matrix PRIVATE groundhog-nip29-service)
@@ -2320,14 +2322,14 @@ if (TARGET groundhog-nip29 AND TARGET groundhog-store AND TARGET groundhog-auth-
       src/store/gh-store-reactions.c ${GROUNDHOG_NIP29_SERVICE_SOURCES})
     target_include_directories(test-groundhog-nip29-service PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src/nip29 ${CMAKE_CURRENT_SOURCE_DIR}/src/store
-      ${CMAKE_CURRENT_SOURCE_DIR}/tests/app)
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/app ${CMAKE_CURRENT_SOURCE_DIR}/src/media)
     if (NOT GROUNDHOG_WITHOUT_TOR)
       target_compile_definitions(test-groundhog-nip29-service PRIVATE GH_TEST_BUZZ)
       target_link_libraries(test-groundhog-nip29-service PRIVATE groundhog-net-relay)
     endif()
     target_link_libraries(test-groundhog-nip29-service PRIVATE groundhog-nip29 groundhog-net
       groundhog-store-testhooks groundhog-auth-policy groundhog-conversations
-      groundhog-account-relays groundhog-buzz-wire nostr_nip98 PkgConfig::GROUNDHOG_RELAY_WIRE_TEST nostrc-test-bus)
+      groundhog-account-relays groundhog-buzz-wire nostr_nip98 nostrc::bud02 PkgConfig::GROUNDHOG_RELAY_WIRE_TEST nostrc-test-bus)
     target_compile_options(test-groundhog-nip29-service PRIVATE -Wall -Wextra -Werror)
     groundhog_store_link_sqlcipher_first(test-groundhog-nip29-service)
     add_dependencies(test-groundhog-nip29-service groundhog-test-schemas)
@@ -2340,7 +2342,7 @@ if (TARGET groundhog-nip29 AND TARGET groundhog-store AND TARGET groundhog-auth-
       add_test(NAME groundhog-buzz-workflow COMMAND test-groundhog-nip29-service -r /groundhog/buzz-workflow)
       set_tests_properties(groundhog-buzz-workflow PROPERTIES TIMEOUT 30
         ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals,fatal-warnings")
-      add_test(NAME groundhog-buzz-http-media COMMAND test-groundhog-nip29-service -r /groundhog/buzz-http-media/claim)
+      add_test(NAME groundhog-buzz-http-media COMMAND test-groundhog-nip29-service -r /groundhog/buzz-http-media)
       add_test(NAME groundhog-buzz-read-state COMMAND test-groundhog-nip29-service -r /groundhog/buzz-read-state)
       set_tests_properties(groundhog-buzz-admin groundhog-buzz-service groundhog-buzz-http-media groundhog-buzz-read-state PROPERTIES TIMEOUT 90
         ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals")
@@ -2358,10 +2360,10 @@ if (TARGET groundhog-nip29 AND TARGET groundhog-store AND TARGET groundhog-auth-
       src/store/gh-store-reactions.c ${GROUNDHOG_NIP29_SERVICE_SOURCES})
     target_include_directories(test-groundhog-nip29-group-list PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src/nip29 ${CMAKE_CURRENT_SOURCE_DIR}/src/store
-      ${CMAKE_CURRENT_SOURCE_DIR}/tests/app)
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/app ${CMAKE_CURRENT_SOURCE_DIR}/src/media)
     target_link_libraries(test-groundhog-nip29-group-list PRIVATE groundhog-nip29 groundhog-net
       groundhog-store-testhooks groundhog-auth-policy groundhog-conversations
-      groundhog-account-relays groundhog-buzz-wire nostr_nip98 PkgConfig::GROUNDHOG_RELAY_WIRE_TEST nostrc-test-bus)
+      groundhog-account-relays groundhog-buzz-wire nostr_nip98 nostrc::bud02 PkgConfig::GROUNDHOG_RELAY_WIRE_TEST nostrc-test-bus)
     target_compile_options(test-groundhog-nip29-group-list PRIVATE -Wall -Wextra -Werror)
     groundhog_store_link_sqlcipher_first(test-groundhog-nip29-group-list)
     add_dependencies(test-groundhog-nip29-group-list groundhog-test-schemas)
@@ -3044,7 +3046,7 @@ if (TARGET groundhog-nip29-service AND TARGET groundhog-conversation-ui AND
       src/ui/gh-buzz-dm-ui.c src/ui/gh-buzz-presence-ui.c src/ui/gh-buzz-thread-ui.c
       src/ui/gh-buzz-forum-ui.c
       src/ui/gh-buzz-edit-ui.c src/ui/gh-buzz-search-ui.c src/ui/gh-buzz-admin-ui.c
-      src/ui/gh-buzz-read-state-ui.c)
+      src/ui/gh-buzz-read-state-ui.c src/ui/gh-buzz-media-ui.c)
     target_link_libraries(groundhog-buzz-ui PUBLIC groundhog-group-ui)
     target_compile_options(groundhog-buzz-ui PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(groundhog PRIVATE groundhog-buzz-ui)

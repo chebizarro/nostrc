@@ -29,6 +29,8 @@ G_BEGIN_DECLS
 G_DECLARE_FINAL_TYPE(GhMessageRow, gh_message_row, GH, MESSAGE_ROW, GtkWidget)
 
 GtkWidget *gh_message_row_new(void);
+/* Attachment controls scoped to the effective signed Workspace message. */
+GtkWidget *gh_message_row_new_buzz_attachments(GhMessage *, const gchar *save_action);
 void gh_message_row_set_message(GhMessageRow *self, GhMessage *message);
 GhMessage *gh_message_row_get_message(GhMessageRow *self);
 void gh_message_row_set_run(GhMessageRow *self, gboolean run_start, gboolean run_end);

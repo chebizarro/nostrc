@@ -2288,6 +2288,7 @@ test_nip11_local_denial(void)
 #include "../buzz/buzz-admin-cases.h"
 #include "../buzz/buzz-thread-cases.h"
 #include "../buzz/buzz-edit-cases.h"
+#include "../buzz/buzz-media-cases.h"
 #include "../buzz/buzz-read-state-cases.h"
 #include "../buzz/buzz-search-cases.h"
 #include "../buzz/buzz-workflow-cases.h"
@@ -2403,6 +2404,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/buzz-http-media/claim/policy", buzz_test_policy_claim);
   g_test_add_func("/groundhog/buzz-http-media/claim/remove", buzz_test_remove_claim);
   g_test_add_func("/groundhog/buzz-http-media/claim/lost-response", buzz_test_lost_response);
+  g_test_add_func("/groundhog/buzz-http-media/media/transfer", buzz_test_media);
 #endif
 #ifdef GH_TEST_BUZZ_UI
 run:;

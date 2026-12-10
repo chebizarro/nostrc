@@ -195,6 +195,7 @@ gh_buzz_edit_ui_new(GhBuzzWorkspace *workspace, GhNip29Room *room, GhMessage *me
   gtk_text_buffer_set_text(gtk_text_view_get_buffer(pane->draft), gh_message_get_content(message), -1);
   gtk_box_append(GTK_BOX(box), GTK_WIDGET(pane->draft));
   pane->clear_media = GTK_CHECK_BUTTON(gtk_check_button_new_with_mnemonic(_("_Remove Attachments")));
+  gtk_widget_set_name(GTK_WIDGET(pane->clear_media), "edit_remove_attachments");
   gtk_box_append(GTK_BOX(box), GTK_WIDGET(pane->clear_media));
   pane->status = GTK_LABEL(gtk_label_new(NULL));
   gtk_widget_set_name(GTK_WIDGET(pane->status), "edit_status");

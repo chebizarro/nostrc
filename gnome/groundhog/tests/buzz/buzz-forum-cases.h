@@ -160,7 +160,11 @@ buzz_test_forum(void)
   g_assert_nonnull(other_model);
 
   g_autoptr(GError) error = NULL;
-  g_autoptr(GhNip29Op) post = gh_nip29_service_send(f.core.service, room, "<b>Post title</b>\nPost body", &error);
+  NostrTag *imeta = nostr_tag_new("imeta",
+    "url /media/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png",
+    "m image/png", NULL);
+  g_autoptr(GhNip29Op) post = gh_nip29_room_send_buzz_media(room, NULL, NULL,
+    "<b>Post title</b>\nPost body", FALSE, imeta, &error);
   g_assert_no_error(error);
   g_assert_nonnull(post);
   const gchar *root = gh_nip29_op_get_event_id(post);
@@ -174,7 +178,9 @@ buzz_test_forum(void)
   NostrEvent *post_wire = nip29_forum_target(&f.relay, root);
   g_assert_nonnull(post_wire);
 
-  g_autoptr(GhNip29Op) comment = gh_nip29_room_send_thread_reply(room, root, root, "Comment", FALSE, &error);
+  g_assert_cmpuint(gh_message_count_buzz_attachments(gh_conversation_lookup_message(model, root)), ==, 1);
+  g_autoptr(GhNip29Op) comment = gh_nip29_room_send_buzz_media(room, root, root, "Comment", FALSE, imeta, &error);
+  nostr_tag_free(imeta);
   g_assert_no_error(error);
   g_assert_nonnull(comment);
   const gchar *comment_id = gh_nip29_op_get_event_id(comment);
@@ -187,6 +193,8 @@ buzz_test_forum(void)
   GhMessage *message = gh_conversation_lookup_message(model, comment_id);
   g_assert_cmpstr(gh_message_get_buzz_parent(message), ==, root);
   g_assert_cmpstr(gh_message_get_buzz_root(message), ==, root);
+  g_assert_cmpuint(gh_message_count_buzz_attachments(message), ==, 1);
+  g_assert_null(nip29_last_received(&f.relay, 9));
   gboolean partial = FALSE;
   g_autoptr(GPtrArray) rows = gh_nip29_room_list_thread(room, root, &partial, &error);
   g_assert_no_error(error);
