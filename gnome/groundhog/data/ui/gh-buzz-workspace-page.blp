@@ -36,6 +36,10 @@ Adw.NavigationPage workspace_page {
       menu-model: directory_menu;
       styles ["flat"]
     }
+    [bottom]
+    Box dm_section {
+      orientation: vertical;
+    }
     content: Stack channel_stack {
       StackPage {
         name: "list";
@@ -60,6 +64,14 @@ Adw.NavigationPage workspace_page {
 }
 
 menu menu {
+  item {
+    label: _("Members");
+    action: "buzz.members";
+  }
+  item {
+    label: _("Workspace Info");
+    action: "buzz.info";
+  }
   section {
     item {
       label: _("_Remove Workspace…");

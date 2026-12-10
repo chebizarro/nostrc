@@ -116,6 +116,19 @@ template $GhContentPage: Adw.NavigationPage {
         use-markup: false;
       }
 
+      [top]
+      Label workspace_dm_privacy {
+        visible: false;
+        wrap: true;
+        wrap-mode: word_char;
+        justify: center;
+        margin-start: 12;
+        margin-end: 12;
+        margin-top: 4;
+        margin-bottom: 4;
+        styles ["caption"]
+      }
+
       content: Box {
         orientation: vertical;
 
@@ -162,6 +175,15 @@ template $GhContentPage: Adw.NavigationPage {
 
                 Adw.Bin conversation_slot {
                   vexpand: true;
+                }
+
+                Label workspace_typing {
+                  visible: false;
+                  xalign: 0;
+                  margin-start: 12;
+                  margin-end: 12;
+                  wrap: true;
+                  styles ["caption", "dim-label"]
                 }
 
                 $GhComposer composer {}

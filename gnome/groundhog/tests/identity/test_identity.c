@@ -592,6 +592,23 @@ test_declare_permissions(void)
   g_assert_cmpstr(g_dbus_method_invocation_get_method_name(g_ptr_array_index(held_calls, 0)), ==, "RequestPermissions");
   g_assert_cmpuint(declared_entries, ==, g_strv_length((gchar **)gh_signer_declared_permissions()));
   g_assert_cmpuint(declared_entries, >=, 20);
+  /* Inspect the wire declaration, not just the count: Workspace live
+   * pulses and NIP-98 requests all use the account signer. */
+  GVariant *params = g_dbus_method_invocation_get_parameters(g_ptr_array_index(held_calls, 0));
+  g_autoptr(GVariant) entries = g_variant_get_child_value(params, 0);
+  const guint32 workspace_kinds[] = { 20001, 20002, 27235 };
+  for (guint i = 0; i < G_N_ELEMENTS(workspace_kinds); i++) {
+    guint matches = 0;
+    for (gsize j = 0; j < g_variant_n_children(entries); j++) {
+      g_autoptr(GVariant) entry = g_variant_get_child_value(entries, j);
+      const gchar *type = NULL;
+      guint32 kind;
+      if (g_variant_lookup(entry, "type", "&s", &type) && g_str_equal(type, "sign_event") &&
+          g_variant_lookup(entry, "kind", "u", &kind) && kind == workspace_kinds[i])
+        matches++;
+    }
+    g_assert_cmpuint(matches, ==, 1);
+  }
   g_assert_cmpstr(declared_identity, ==, npub_one);
   g_assert_cmpstr(declared_app_id, ==, "org.nostr.Groundhog");
   g_autofree gchar *request = unsigned_event();

@@ -99,6 +99,14 @@ typedef struct {
   const gchar *buzz_policy, *buzz_refusal;
   SoupServerMessage *buzz_pending_claim;
   guint buzz_claims, buzz_accepts;
+  guint buzz_presence_queries, buzz_presence_writes, buzz_typing_writes;
+  gboolean buzz_hold_presence, buzz_refuse_typing;
+  guint buzz_presence_status;
+  const gchar *buzz_presence_json;
+  SoupServerMessage *buzz_pending_presence;
+  const gchar *buzz_dm_open_id, *buzz_dm_moved_id, *buzz_dm_result;
+  gboolean buzz_dm_lose_ok, buzz_dm_hold_visibility;
+  guint buzz_dm_commands;
   GHashTable *buzz_claim_ids;
   gboolean hold_eose;       /* answer a REQ's stored events but never its EOSE */
   guint max_limit;          /* stored events per filter of a REQ's answer, at most; 0: none */
@@ -264,7 +272,7 @@ nip29_store(Nip29Relay *relay, NostrEvent *event)
         g_ptr_array_remove_index(relay->events, i - 1);
     }
   }
-  if (kind >= 39000 && kind < 40000) {
+  if ((kind >= 39000 && kind < 40000) || (relay->buzz && kind == 30622)) {
     const gchar *d = nip29_tag_value(event, "d");
     for (guint i = relay->events->len; i > 0; i--) {
       NostrEvent *old = g_ptr_array_index(relay->events, i - 1);
@@ -502,13 +510,32 @@ nip29_role_allows(const gchar *role, gint kind)
   return g_strcmp0(role, "moderator") == 0 && kind == 9005;
 }
 
+#ifdef GH_TEST_BUZZ
+#include "../buzz/buzz-dm-relay.h"
+#endif
+
 static G_GNUC_UNUSED void
 nip29_on_event(Nip29Relay *relay, SoupWebsocketConnection *connection, NostrEvent *event)
 {
   gint kind = nostr_event_get_kind(event);
+#ifdef GH_TEST_BUZZ
+  if (relay->buzz && relay->buzz_dm_open_id && kind >= 41010 && kind <= 41012) {
+    buzz_dm_command(relay, connection, event, kind);
+    return;
+  }
+#endif
   const gchar *author = nostr_event_get_pubkey(event);
   Nip29TestGroup *group = g_hash_table_lookup(relay->groups, nip29_tag_value(event, "h")
                                                                ? nip29_tag_value(event, "h") : "");
+  if (relay->buzz && (kind == 20001 || kind == 20002)) {
+    gboolean accepted = kind == 20001 || (!relay->buzz_refuse_typing &&
+      group && g_hash_table_contains(group->members, author));
+    nip29_ok(relay, connection, event, accepted, accepted ? "" : "restricted: channel membership");
+    if (accepted)
+      nip29_broadcast(relay, event);
+    nostr_event_free(event);
+    return;
+  }
   if (nip29_stored(relay, nip29_event_id(event))) {
     nip29_ok(relay, connection, event, TRUE, "duplicate: already have this event");
     nostr_event_free(event);
@@ -765,6 +792,10 @@ nip29_on_message(SoupWebsocketConnection *connection, SoupWebsocketDataType type
                     NOSTR_EVENT_VALIDATION_OK);
     g_assert_cmpint(nostr_event_validate(event, id), ==, NOSTR_EVENT_VALIDATION_OK);
     relay->events_seen++;
+    if (relay->buzz) {
+      relay->buzz_presence_writes += nostr_event_get_kind(event) == 20001;
+      relay->buzz_typing_writes += nostr_event_get_kind(event) == 20002;
+    }
     g_ptr_array_add(relay->received, g_strdup(json));
     if (relay->require_auth && !nip29_authed(connection)) {
       nip29_ok(relay, connection, event, FALSE, "auth-required: sign in to write");
@@ -907,7 +938,7 @@ nip29_on_early(SoupServer *server, SoupServerMessage *message, const char *path,
   Nip29Relay *relay = data;
   SoupMessageHeaders *headers = soup_server_message_get_request_headers(message);
   if (soup_message_headers_get_one(headers, "Upgrade") ||
-      (relay->buzz && g_str_has_prefix(path, "/api/")))
+      (relay->buzz && (g_str_has_prefix(path, "/api/") || g_str_equal(path, "/query"))))
     return;
   /* libnostr's relay transport probes NIP-11 too (with its user agent);
    * Groundhog's own fetch sends no user agent, cookie or referrer. */
@@ -1026,6 +1057,10 @@ nip29_relay_clear(Nip29Relay *relay)
     soup_server_message_unpause(relay->buzz_pending_claim);
     g_clear_object(&relay->buzz_pending_claim);
   }
+  if (relay->buzz_pending_presence) {
+    soup_server_message_unpause(relay->buzz_pending_presence);
+    g_clear_object(&relay->buzz_pending_presence);
+  }
   g_clear_pointer(&relay->buzz_claim_ids, g_hash_table_unref);
   for (guint i = 0; i < relay->connections->len; i++) {
     SoupWebsocketConnection *connection = g_ptr_array_index(relay->connections, i);
@@ -1103,8 +1138,6 @@ buzz_relay_http(SoupServer *server, SoupServerMessage *msg, const char *path,
     buzz_relay_json(msg, 200, "{\"receipt\":\"fixture-receipt\"}");
     return;
   }
-  g_assert_cmpstr(path, ==, "/api/invites/claim");
-  relay->buzz_claims++;
   g_autofree gchar *url = g_uri_to_string(soup_server_message_get_uri(msg));
   g_autofree gchar *hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
     (const guchar *)request->data, request->length);
@@ -1114,6 +1147,25 @@ buzz_relay_http(SoupServer *server, SoupServerMessage *msg, const char *path,
   g_assert_cmpint(nostr_nip98_validate_auth_event(event, url, "POST", &verify), ==, NOSTR_NIP98_OK);
   g_assert_true(g_hash_table_add(relay->buzz_claim_ids, g_strdup(nip29_event_id(event))));
   nostr_event_free(event);
+  if (g_str_equal(path, "/query")) {
+    g_assert_cmpint(json_integer_value(json_array_get(json_object_get(body, "kinds"), 0)), ==, 40902);
+    json_t *authors = json_object_get(body, "authors");
+    g_assert_true(json_is_array(authors));
+    g_assert_cmpuint(json_array_size(authors), >, 0);
+    g_assert_cmpuint(json_array_size(authors), <=, 64);
+    for (guint i = 0; i < json_array_size(authors); i++)
+      g_assert_cmpuint(strlen(json_string_value(json_array_get(authors, i))), ==, 64);
+    relay->buzz_presence_queries++;
+    buzz_relay_json(msg, relay->buzz_presence_status ? relay->buzz_presence_status : 200,
+                    relay->buzz_presence_json ? relay->buzz_presence_json : "[]");
+    if (relay->buzz_hold_presence) {
+      soup_server_message_pause(msg);
+      relay->buzz_pending_presence = g_object_ref(msg);
+    }
+    return;
+  }
+  g_assert_cmpstr(path, ==, "/api/invites/claim");
+  relay->buzz_claims++;
   if (relay->buzz_require_receipt)
     g_assert_cmpstr(json_string_value(json_object_get(body, "policy_receipt")), ==, "fixture-receipt");
   if (g_strcmp0(json_string_value(json_object_get(body, "code")), "v2.fixture") != 0) {
@@ -1137,7 +1189,7 @@ buzz_relay_init(Nip29Relay *relay)
   soup_server_add_early_handler(relay->server, "/", nip29_on_early, relay, NULL);
   soup_server_add_websocket_handler(relay->server, "/", NULL, NULL, nip29_on_websocket, relay, NULL);
   /* The root NIP-11 handler must not intercept API paths. */
-  const gchar *paths[] = {"/api/join-policy", "/api/invites/accept-policy", "/api/invites/claim"};
+  const gchar *paths[] = {"/api/join-policy", "/api/invites/accept-policy", "/api/invites/claim", "/query"};
   for (guint i = 0; i < G_N_ELEMENTS(paths); i++)
     soup_server_add_handler(relay->server, paths[i], buzz_relay_http, relay, NULL);
   relay->buzz_claim_ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);

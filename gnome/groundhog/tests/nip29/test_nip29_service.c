@@ -2283,6 +2283,8 @@ test_nip11_local_denial(void)
 
 #ifdef GH_TEST_BUZZ
 #include "../buzz/buzz-service-cases.h"
+#include "../buzz/buzz-presence-cases.h"
+#include "../buzz/buzz-dm-cases.h"
 #include "../buzz/buzz-thread-cases.h"
 #endif
 #ifdef GH_TEST_BUZZ_UI
@@ -2360,6 +2362,9 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/nip29-service/hide-admission", test_hide_admission);
   g_test_add_func("/groundhog/nip29-service/nip11-local-denial", test_nip11_local_denial);
 #ifdef GH_TEST_BUZZ
+  g_test_add_func("/groundhog/buzz-service/ephemeral/sharing", buzz_test_ephemeral_sharing);
+  g_test_add_func("/groundhog/buzz-service/ephemeral/receive", buzz_test_ephemeral_receive);
+  g_test_add_func("/groundhog/buzz-service/ephemeral/defaults", buzz_test_ephemeral_defaults);
   g_test_add_func("/groundhog/buzz-service/admission", buzz_test_admission);
   g_test_add_func("/groundhog/buzz-service/thread-paths", buzz_test_thread_paths);
   g_test_add_func("/groundhog/buzz-service/unsupported", buzz_test_unsupported);
@@ -2367,6 +2372,10 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/buzz-service/unauthenticated-eose", buzz_test_eose_not_authority);
   g_test_add_func("/groundhog/buzz-service/catalog-disconnect", buzz_test_catalog_disconnect);
   g_test_add_func("/groundhog/buzz-service/discovery-cancel", buzz_test_cancel_discovery);
+  g_test_add_func("/groundhog/buzz-service/dm/commands", buzz_test_dm_commands);
+  g_test_add_func("/groundhog/buzz-service/dm/visibility", buzz_test_dm_visibility);
+  g_test_add_func("/groundhog/buzz-service/dm/unconfirmed", buzz_test_dm_unconfirmed);
+  g_test_add_func("/groundhog/buzz-service/dm/signer-cancel", buzz_test_dm_signer_cancel);
   g_test_add_func("/groundhog/buzz-http-media/claim/policy", buzz_test_policy_claim);
   g_test_add_func("/groundhog/buzz-http-media/claim/remove", buzz_test_remove_claim);
   g_test_add_func("/groundhog/buzz-http-media/claim/lost-response", buzz_test_lost_response);

@@ -91,6 +91,7 @@ buzz_test_admission(void)
   g_object_set_data(G_OBJECT(f.relay.server), BUZZ_DM, "dm");
   Nip29TestGroup *dm = nip29_add_group(&f.relay, BUZZ_DM, "Private direct chat");
   nip29_set_member(&f.relay, dm, hex_alice, NULL);
+  buzz_dm_visibility(&f.relay, hex_alice, BUZZ_DM);
   for (guint i = 0; i < 17; i++) {
     g_autofree gchar *id = g_strdup_printf("8feee0a5-9027-4500-ad45-%012u", i);
     Nip29TestGroup *extra = nip29_add_group(&f.relay, id, "Extra channel");
@@ -105,17 +106,19 @@ buzz_test_admission(void)
   g_assert_no_error(claim.error);
   g_assert_true(claim.ok);
   buzz_wait_state(workspace, GH_BUZZ_READY);
-  BuzzCountWait rooms = {G_LIST_MODEL(f.core.service), 18};
+  BuzzCountWait rooms = {G_LIST_MODEL(f.core.service), 19};
   gh_test_spin_until(buzz_count_is, &rooms);
   g_assert_cmpuint(f.relay.buzz_claims, ==, 1);
   g_assert_cmpuint(f.relay.auth_ok, >=, 3);
   g_assert_cmpuint(f.relay.auth_pubkeys->len, >, f.relay.auth_ok);
   g_assert_cmpuint(g_list_model_get_n_items(gh_buzz_workspace_get_dms(workspace)), ==, 0);
-  g_assert_null(gh_nip29_service_lookup(f.core.service, f.relay.url, BUZZ_DM));
+  g_autoptr(GhNip29Room) hidden_dm = gh_nip29_service_lookup(f.core.service, f.relay.url, BUZZ_DM);
+  g_assert_nonnull(hidden_dm);
+  g_assert_true(gh_nip29_room_get_buzz_dm(hidden_dm));
   g_autoptr(GhNip29Room) room = gh_nip29_service_lookup(f.core.service, f.relay.url, BUZZ_CHAN);
   g_assert_nonnull(room);
   g_assert_true(gh_nip29_room_get_buzz_access(room));
-  for (guint i = 0; i < 18; i++) {
+  for (guint i = 0; i < rooms.n; i++) {
     g_autoptr(GhNip29Room) subscribed = g_list_model_get_item(G_LIST_MODEL(f.core.service), i);
     wait_read(subscribed, GH_NIP29_READ_LIVE);
   }

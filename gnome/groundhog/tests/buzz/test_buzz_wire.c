@@ -221,8 +221,12 @@ test_ephemeral_forum(void)
   nostr_event_set_content(presence, "{\"status\":\"offline\"}");
   g_autofree gchar *legacy = gh_buzz_wire_presence(presence);
   g_assert_cmpstr(legacy, ==, "offline");
-  g_autofree gchar *long_status = g_strnfill(129, 'x');
+  g_autofree gchar *prefix = g_strnfill(127, 'x');
+  g_autofree gchar *long_status = g_strconcat(prefix, "é", NULL);
   nostr_event_set_content(presence, long_status);
+  g_autofree gchar *capped = gh_buzz_wire_presence(presence);
+  g_assert_cmpstr(capped, ==, prefix);
+  nostr_event_set_tags(presence, nostr_tags_new(1, nostr_tag_new("h", NULL)));
   g_assert_null(gh_buzz_wire_presence(presence));
   g_autoptr(NostrEvent) typing = gh_buzz_wire_typing(CHANNEL, ROOT, ROOT);
   g_assert_nonnull(typing);

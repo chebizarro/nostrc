@@ -13,6 +13,7 @@
 #include "gh-reaction.h"
 #include "gh-reaction-store.h"
 
+#include <glib/gi18n.h>
 #include <json-glib/json-glib.h>
 #include <nostr-event.h>
 #include <nostr-kinds.h>
@@ -157,7 +158,7 @@ struct _GhNip29Room {
   gboolean restricted;
   GhNip29MemberList members;
   guint save_idle;
-  gboolean listed, buzz_managed, buzz_access, buzz_read_only, buzz_archived, buzz_guest;
+  gboolean listed, buzz_managed, buzz_access, buzz_read_only, buzz_archived, buzz_guest, buzz_dm;
   gchar buzz_join_id[65];
   Relay *batch;
 };
@@ -404,6 +405,23 @@ room_sync_metadata(GhNip29Room *room)
   g_autoptr(GhNip29Metadata) metadata = room->group ? gh_nip29_group_dup_metadata(room->group)
                                                     : NULL;
   const gchar *name = metadata && metadata->name && *metadata->name ? metadata->name : NULL;
+  g_autofree gchar *dm_title = NULL;
+  if (room->buzz_dm && room->group) {
+    g_auto(GStrv) members = NULL;
+    gh_nip29_group_dup_members(room->group, &members);
+    g_autoptr(GString) title = g_string_new(NULL);
+    for (guint i = 0; members && members[i]; i++) {
+      if (g_str_equal(members[i], room->service->account))
+        continue;
+      if (title->len)
+        g_string_append(title, ", ");
+      g_string_append_printf(title, "%.8s…", members[i]);
+      if (title->len >= 96)
+        break;
+    }
+    dm_title = title->len ? g_string_free(g_steal_pointer(&title), FALSE) : g_strdup(_("Direct Message"));
+    name = dm_title;
+  }
   g_object_freeze_notify(G_OBJECT(room));
   if (g_strcmp0(room->name, name) != 0) {
     g_free(room->name);
@@ -3584,10 +3602,16 @@ assign_batch(Relay *relay, GhNip29Room *room)
   room->batch->page_limit = relay->page_limit;
 }
 
+gboolean
+gh_nip29_room_get_buzz_dm(GhNip29Room *room)
+{
+  return room->buzz_managed && room->buzz_dm;
+}
+
 GhNip29Room *
 gh_nip29_service_adopt_managed(GhNip29Service *self, const gchar *url, guint64 generation,
                              guint64 epoch, const gchar *metadata, const gchar *members,
-                             GError **error)
+                             gboolean dm_visibility_ready, GError **error)
 {
   Relay *relay = managed_relay(self, url, generation, epoch);
   g_autoptr(NostrEvent) meta = nostr_event_new();
@@ -3598,7 +3622,8 @@ gh_nip29_service_adopt_managed(GhNip29Service *self, const gchar *url, guint64 g
   if (!relay || !metadata || !members ||
       nostr_event_deserialize_signed(meta, metadata, NULL) != NOSTR_EVENT_VALIDATION_OK ||
       nostr_event_deserialize_signed(list, members, NULL) != NOSTR_EVENT_VALIDATION_OK ||
-      !gh_buzz_wire_channel(meta, &decoded) || g_str_equal(decoded.type, "dm") ||
+      !gh_buzz_wire_channel(meta, &decoded) ||
+      (g_str_equal(decoded.type, "dm") && !dm_visibility_ready) ||
       nostr_event_get_kind(list) != NOSTR_KIND_SIMPLE_GROUP_MEMBERS)
     goto unverified;
   key = gh_nip29_group_key_new(url, decoded.id, NULL);
@@ -3612,6 +3637,7 @@ gh_nip29_service_adopt_managed(GhNip29Service *self, const gchar *url, guint64 g
   if (!room)
     return NULL;
   gboolean first = !room->buzz_access;
+  room->buzz_dm = g_str_equal(decoded.type, "dm");
   assign_batch(relay, room);
   if (first) {
     g_clear_pointer(&room->group, gh_nip29_group_free);
