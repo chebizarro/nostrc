@@ -12,8 +12,9 @@ typedef struct {
   GhBuzzWorkspace *workspace;
   GWeakRef window;
   GtkLabel *read_summary;
-  gchar *root, *parent;
+  gchar *root, *parent, *focus_id;
   GtkListBox *messages;
+  GtkWidget *viewport;
   GtkEntry *draft;
   GtkCheckButton *broadcast;
   GtkWidget *send;
@@ -47,6 +48,7 @@ thread_pane_free(gpointer data)
   g_clear_pointer(&pane->shown, g_ptr_array_unref);
   g_free(pane->root);
   g_free(pane->parent);
+  g_free(pane->focus_id);
   g_free(pane);
 }
 
@@ -121,6 +123,8 @@ append_message(ThreadPane *pane, GhMessage *message, AdwDialog *dialog)
     gtk_box_append(GTK_BOX(box), reply_button);
   }
   gtk_list_box_append(pane->messages, box);
+  g_object_set_data_full(G_OBJECT(gtk_widget_get_parent(box)), "event-id",
+                         g_strdup(gh_message_get_rumor_id(message)), g_free);
 }
 
 static void
@@ -144,13 +148,22 @@ sync_thread_read(AdwDialog *dialog)
   gtk_label_set_text(pane->read_summary, summary ? summary : "");
   gtk_widget_set_visible(GTK_WIDGET(pane->read_summary), summary != NULL);
   g_autoptr(GtkWindow) window = g_weak_ref_get(&pane->window);
-  if (!position || !position->latest_id || !window || !gtk_window_is_active(window) ||
+  /* Search positions this pane at a hit, not at the thread frontier. The
+   * normal thread-open action is the reading path, not history lookup. */
+  if (pane->focus_id || !position || !position->latest_id || !window || !gtk_window_is_active(window) ||
       !gtk_widget_get_mapped(GTK_WIDGET(dialog)))
     return;
   for (guint i = 0; pane->shown && i < pane->shown->len; i++) {
     GhMessage *message = g_ptr_array_index(pane->shown, i);
     if (gh_message_is_signed(message) && g_str_equal(gh_message_get_rumor_id(message), position->latest_id)) {
-      gh_buzz_workspace_mark_through(pane->workspace, channel, pane->root, position->latest_id);
+      for (GtkWidget *row = gtk_widget_get_first_child(GTK_WIDGET(pane->messages)); row;
+           row = gtk_widget_get_next_sibling(row)) {
+        if (!g_strcmp0(g_object_get_data(G_OBJECT(row), "event-id"), position->latest_id) &&
+            gh_buzz_read_state_ui_is_displayed(row, pane->viewport)) {
+          gh_buzz_workspace_mark_through(pane->workspace, channel, pane->root, position->latest_id);
+          break;
+        }
+      }
       break;
     }
   }
@@ -294,7 +307,21 @@ static void
 focus_thread(AdwDialog *dialog)
 {
   ThreadPane *pane = thread_pane(dialog);
+  for (GtkWidget *row = gtk_widget_get_first_child(GTK_WIDGET(pane->messages)); row;
+       row = gtk_widget_get_next_sibling(row)) {
+    if (pane->focus_id && g_strcmp0(pane->focus_id, g_object_get_data(G_OBJECT(row), "event-id")) == 0 &&
+        gtk_widget_grab_focus(row))
+      return;
+  }
   gtk_widget_grab_focus(GTK_WIDGET(pane->load));
+}
+
+void
+gh_buzz_thread_ui_focus_message(AdwDialog *dialog, const gchar *id)
+{
+  ThreadPane *pane = thread_pane(dialog);
+  g_free(pane->focus_id);
+  pane->focus_id = g_strdup(id);
 }
 
 void
@@ -349,10 +376,14 @@ gh_buzz_thread_ui_new(GhNip29Room *room, GhConversation *conversation, const gch
   GtkWidget *scroll = gtk_scrolled_window_new();
   gtk_widget_set_vexpand(scroll, TRUE);
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  pane->viewport = scroll;
   pane->messages = GTK_LIST_BOX(gtk_list_box_new());
   gtk_list_box_set_selection_mode(pane->messages, GTK_SELECTION_NONE);
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), GTK_WIDGET(pane->messages));
   gtk_box_append(GTK_BOX(content), scroll);
+  GtkAdjustment *thread_scroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll));
+  g_signal_connect_object(thread_scroll, "changed", G_CALLBACK(sync_thread_read), dialog, G_CONNECT_SWAPPED);
+  g_signal_connect_object(thread_scroll, "value-changed", G_CALLBACK(sync_thread_read), dialog, G_CONNECT_SWAPPED);
   GtkWidget *composer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
   gtk_widget_set_margin_start(composer, 12);
   gtk_widget_set_margin_end(composer, 12);

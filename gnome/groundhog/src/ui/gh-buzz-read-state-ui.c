@@ -25,6 +25,16 @@ read_row_free(gpointer data)
   g_free(row);
 }
 
+gboolean
+gh_buzz_read_state_ui_is_displayed(GtkWidget *row, GtkWidget *viewport)
+{
+  graphene_rect_t bounds;
+  if (!gtk_widget_get_mapped(row) || !gtk_widget_compute_bounds(row, viewport, &bounds))
+    return FALSE;
+  return bounds.size.height > 0 && bounds.origin.y < gtk_widget_get_height(viewport) &&
+    bounds.origin.y + bounds.size.height > 0;
+}
+
 gchar *
 gh_buzz_read_state_ui_summary(guint unread, guint64 mentions, gboolean thread_count)
 {

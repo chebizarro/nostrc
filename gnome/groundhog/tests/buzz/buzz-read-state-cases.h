@@ -1,5 +1,6 @@
 /* Uses the same isolated account, fake clock and authenticated relay as W3. */
 #include "gh-store-buzz.h"
+#include "gh-buzz-workspace-private.h"
 #define READ_OTHER "00000000-0000-4000-a000-000000000001"
 #define READ_ANCHOR "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 #define READ_ROOT "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -202,6 +203,120 @@ read_test_live_and_stale_ack(void)
   intents = read_intents(&f);
   g_assert_cmpuint(intents->len, ==, 0);
   g_assert_cmpuint(f.relay.buzz_read_posts, ==, 2);
+  buzz_down(&f);
+}
+
+static void
+read_test_create_and_leave(void)
+{
+  BuzzFixture f = {0};
+  buzz_up(&f);
+  f.relay.buzz_member = f.relay.buzz_admin = f.relay.buzz_read_v1 = TRUE;
+  f.relay.buzz_admin_hold_state = TRUE;
+  const gchar *keys[] = { hex_alice, NULL };
+  buzz_dm_roster(&f.relay, keys);
+  g_autoptr(GhBuzzWorkspace) workspace = buzz_add(&f);
+  wait_count(&f.relay.buzz_read_gets, 1);
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *id = NULL;
+  g_autoptr(GhNip29Op) create = gh_buzz_admin_create(workspace, "Read-state room", NULL, "stream",
+    TRUE, FALSE, FALSE, &id, &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(create);
+  wait_op(create, GH_NIP29_OP_ACCEPTED);
+  g_assert_cmpuint(f.relay.buzz_read_gets, ==, 1);
+  g_assert_null(gh_buzz_workspace_dup_channel_room(workspace, id));
+  Nip29TestGroup *group = g_hash_table_lookup(f.relay.groups, id);
+  nip29_publish_state(&f.relay, group);
+  buzz_admin_notice(&f.relay, 44100, id, hex_alice);
+  wait_count(&f.relay.buzz_read_gets, 2);
+  g_autofree gchar *query = g_strdup_printf("channel_ids=%s", id);
+  g_assert_cmpstr(f.relay.buzz_read_query, ==, query);
+  g_autoptr(GhNip29Room) room = gh_buzz_workspace_dup_channel_room(workspace, id);
+  g_assert_nonnull(room);
+  gint64 store_id = gh_nip29_room_get_store_id(room);
+  g_assert_true(gh_buzz_workspace_set_read_sync(workspace, FALSE, &error));
+  GhStoreBuzzReadRow row = {.unread = 1, .latest_id = READ_ANCHOR};
+  GhStoreBuzzReadIntent intent = {.channel_id = id, .message_id = READ_ANCHOR,
+    .queued_at = gh_clock_get_real_time(f.core.clock)};
+  g_assert_true(gh_store_buzz_put_read_row(f.core.store, store_id, &row, &error));
+  g_assert_true(gh_store_buzz_queue_read(f.core.store, f.relay.url, &intent, &error));
+  g_assert_no_error(error);
+  f.relay.buzz_admin_hold_state = FALSE;
+  g_autoptr(GhNip29Op) leave = gh_nip29_service_leave(f.core.service, room, NULL, &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(leave);
+  wait_op(leave, GH_NIP29_OP_ACCEPTED);
+  g_assert_false(gh_nip29_room_get_buzz_access(room));
+  g_autoptr(GPtrArray) intents = read_intents(&f);
+  g_autoptr(GPtrArray) rows = gh_store_buzz_list_read_rows(f.core.store, store_id, 26, NULL, &error);
+  g_assert_no_error(error);
+  g_assert_cmpuint(intents->len, ==, 0);
+  g_assert_cmpuint(rows->len, ==, 0);
+  buzz_down(&f);
+}
+
+static gboolean
+read_room_revoked(gpointer data)
+{
+  return !gh_nip29_room_get_buzz_access(data);
+}
+
+static void
+read_test_removed_during_sign(void)
+{
+  BuzzFixture f = {0};
+  g_autoptr(GhBuzzWorkspace) workspace = read_fixture(&f, TRUE);
+  gh_test_spin_until(read_rows_ready, workspace);
+  g_autoptr(GhNip29Room) room = gh_buzz_workspace_dup_channel_room(workspace, BUZZ_CHAN);
+  wait_read(room, GH_NIP29_READ_LIVE);
+  f.core.mock.hold = TRUE;
+  HeldWait held = {&f.core.mock, 1};
+  gh_buzz_workspace_mark_through(workspace, BUZZ_CHAN, NULL, READ_ANCHOR);
+  gh_test_spin_until(signer_held, &held);
+  Nip29TestGroup *group = g_hash_table_lookup(f.relay.groups, BUZZ_CHAN);
+  g_hash_table_remove(group->members, hex_alice);
+  nip29_publish_state(&f.relay, group);
+  buzz_admin_notice(&f.relay, 44101, BUZZ_CHAN, hex_alice);
+  gh_test_spin_until(read_room_revoked, room);
+  f.core.mock.hold = FALSE;
+  gh_test_signer_release_all(&f.core.mock);
+  gh_buzz_workspace_refresh_read_state(workspace);
+  wait_count(&f.relay.buzz_read_gets, 2);
+  g_assert_cmpuint(f.relay.buzz_read_posts, ==, 0);
+  g_autoptr(GPtrArray) intents = read_intents(&f);
+  g_assert_cmpuint(intents->len, ==, 0);
+  buzz_down(&f);
+}
+
+static void
+read_test_offline_membership_loss(void)
+{
+  BuzzFixture f = {0};
+  g_autoptr(GhBuzzWorkspace) workspace = read_fixture(&f, TRUE);
+  gh_test_spin_until(read_rows_ready, workspace);
+  g_autoptr(GhNip29Room) room = gh_buzz_workspace_dup_channel_room(workspace, BUZZ_CHAN);
+  gint64 store_id = gh_nip29_room_get_store_id(room);
+  f.relay.buzz_hold_read = TRUE;
+  gh_buzz_workspace_refresh_read_state(workspace);
+  wait_count(&f.relay.buzz_read_gets, 2);
+  gh_buzz_workspace_mark_through(workspace, BUZZ_CHAN, NULL, READ_ANCHOR);
+  gh_buzz_workspace_suspend(workspace);
+  f.relay.buzz_hold_read = FALSE;
+  read_release(&f.relay);
+  g_autoptr(GPtrArray) before = read_intents(&f);
+  g_assert_cmpuint(before->len, ==, 1); /* suspension alone is not removal */
+  Nip29TestGroup *group = g_hash_table_lookup(f.relay.groups, BUZZ_CHAN);
+  g_hash_table_remove(group->members, hex_alice);
+  nip29_publish_state(&f.relay, group); /* no live removal notice seen */
+  gh_buzz_workspace_retry(workspace);
+  buzz_wait_state(workspace, GH_BUZZ_READY);
+  wait_count(&f.relay.buzz_read_gets, 3);
+  g_autoptr(GPtrArray) intents = read_intents(&f);
+  g_autoptr(GPtrArray) rows = gh_store_buzz_list_read_rows(f.core.store, store_id, 26, NULL, NULL);
+  g_assert_cmpuint(intents->len, ==, 0);
+  g_assert_cmpuint(rows->len, ==, 0);
+  g_assert_cmpuint(f.relay.buzz_read_posts, ==, 0);
   buzz_down(&f);
 }
 

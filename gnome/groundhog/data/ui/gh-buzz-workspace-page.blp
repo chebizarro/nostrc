@@ -29,6 +29,14 @@ Adw.NavigationPage workspace_page {
       styles ["flat"]
     }
     [top]
+    Button new_channel {
+      visible: false;
+      label: _("_New Channel…");
+      use-underline: true;
+      action-name: "buzz.new-channel";
+      styles ["flat"]
+    }
+    [top]
     MenuButton channel_tools {
       visible: false;
       halign: center;

@@ -743,6 +743,7 @@ struct _GhContentPage {
   GtkLabel *narrow_title_label;
   GtkLabel *subtitle_label;
   GtkButton *info_button;
+  GtkWidget *buzz_search_button;
   GtkWidget *menu_button;
   GtkWidget *voice_call_button;
   GtkWidget *video_call_button;
@@ -783,6 +784,7 @@ gh_content_page_class_init(GhContentPageClass *klass)
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, narrow_title_label);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, subtitle_label);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, info_button);
+  gtk_widget_class_bind_template_child(widget_class, GhContentPage, buzz_search_button);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, menu_button);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, voice_call_button);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, video_call_button);
@@ -887,6 +889,12 @@ gh_content_page_set_title(GhContentPage *self, const gchar *title, const gchar *
   gtk_label_set_text(self->subtitle_label, subtitle ? subtitle : "");
   gtk_widget_set_tooltip_text(GTK_WIDGET(self->subtitle_label), subtitle);
   gtk_widget_set_visible(GTK_WIDGET(self->subtitle_label), subtitle && *subtitle);
+}
+
+void
+gh_content_page_set_buzz_search_available(GhContentPage *self, gboolean available)
+{
+  gtk_widget_set_visible(self->buzz_search_button, available);
 }
 
 GtkWidget *

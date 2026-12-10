@@ -17,7 +17,8 @@ struct _GhBuzzReadState {
   guint64 generation;
   guint max_channels, max_intents, pages, wakeup;
   GArray *kinds;
-  GCancellable *session;
+  GCancellable *session, *request_cancel;
+  GPtrArray *active_batch; /* borrowed from the current Request */
   gboolean busy, full, cached, rerun;
   gchar *cursor;
   GHashTable *dirty, *available, *seen, *submitted, *attempted;
@@ -311,7 +312,17 @@ received(GObject *source, GAsyncResult *result, gpointer data)
   g_autoptr(GhNetHttpResponse) response = gh_buzz_http_read_state_finish(result, NULL);
   if (r->session != s->session || !current(s))
     return;
+  gboolean retired = g_cancellable_is_cancelled(s->request_cancel);
+  g_clear_object(&s->request_cancel);
+  s->active_batch = NULL;
   s->busy = FALSE;
+  if (retired) {
+    /* Do not interpret a targeted cancellation as failure of the sidebar.
+     * Other operands remain in the durable queue with unknown outcomes. */
+    g_hash_table_remove_all(s->attempted);
+    pump(s);
+    return;
+  }
   gboolean ok = FALSE;
   if (response && response->status == 200) {
     gsize len;
@@ -420,8 +431,10 @@ pump(GhBuzzReadState *s)
     query = g_string_free(g_steal_pointer(&names), FALSE);
   }
   s->busy = TRUE;
+  s->active_batch = r->batch;
+  s->request_cancel = g_cancellable_new();
   gh_buzz_http_read_state_async(s->http, s->accounts, gh_buzz_workspace_get_account(s->workspace),
-    s->generation, relay(s), query, body, s->session, received, g_steal_pointer(&r));
+    s->generation, relay(s), query, body, s->request_cancel, received, g_steal_pointer(&r));
 }
 
 GhBuzzReadState *
@@ -446,6 +459,11 @@ gh_buzz_read_state_new(GhBuzzWorkspace *workspace, GhStore *store, GhAccountCont
 void
 gh_buzz_read_state_stop(GhBuzzReadState *s)
 {
+  s->active_batch = NULL;
+  if (s->request_cancel) {
+    g_cancellable_cancel(s->request_cancel);
+    g_clear_object(&s->request_cancel);
+  }
   if (s->session) {
     g_cancellable_cancel(s->session);
     g_clear_object(&s->session);
@@ -541,6 +559,30 @@ gh_buzz_read_state_refresh(GhBuzzReadState *s, const gchar *channel)
   if (!s->busy)
     g_hash_table_remove_all(s->attempted);
   pump(s);
+}
+
+void
+gh_buzz_read_state_forget(GhBuzzReadState *s, const gchar *channel)
+{
+  for (guint i = 0; s->active_batch && i < s->active_batch->len; i++) {
+    const GhStoreBuzzReadIntent *intent = g_ptr_array_index(s->active_batch, i);
+    if (g_str_equal(intent->channel_id, channel)) {
+      g_cancellable_cancel(s->request_cancel);
+      break;
+    }
+  }
+  g_autoptr(GError) error = NULL;
+  if (!gh_store_buzz_forget_channel_read_state(s->store, relay(s), channel, &error))
+    g_message("Groundhog could not forget Workspace channel read state: %s", error->message);
+  g_hash_table_remove(s->available, channel);
+  g_hash_table_remove(s->dirty, channel);
+  g_autofree gchar *prefix = scope_key(channel, NULL);
+  GHashTableIter iter;
+  gpointer key;
+  g_hash_table_iter_init(&iter, s->submitted);
+  while (g_hash_table_iter_next(&iter, &key, NULL))
+    if (g_str_has_prefix(key, prefix))
+      g_hash_table_iter_remove(&iter);
 }
 
 void

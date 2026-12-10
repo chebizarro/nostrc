@@ -259,7 +259,7 @@ gh_signer_declared_permissions(void)
     "sign_event:1", "sign_event:5", "sign_event:6", "sign_event:7", "sign_event:9",
     "sign_event:13", "sign_event:16", "sign_event:450", "sign_event:1621",
     "sign_event:9000", "sign_event:9001", "sign_event:9002", "sign_event:9005",
-    "sign_event:9007", "sign_event:9009", "sign_event:9021", "sign_event:9022",
+    "sign_event:9007", "sign_event:9008", "sign_event:9009", "sign_event:9021", "sign_event:9022",
     "sign_event:10002", "sign_event:10009", "sign_event:10050",
     "sign_event:20001", "sign_event:20002", "sign_event:22242",
     "sign_event:24242", "sign_event:27001", "sign_event:27235", "sign_event:30443",

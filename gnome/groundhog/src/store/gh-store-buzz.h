@@ -80,6 +80,11 @@ typedef struct {
 gboolean gh_store_buzz_put_read_row(GhStore *, gint64 room, const GhStoreBuzzReadRow *, GError **);
 GPtrArray *gh_store_buzz_list_read_rows(GhStore *, gint64 room, guint limit, gboolean *out_more, GError **);
 gboolean gh_store_buzz_clear_room_read_rows(GhStore *, gint64 room, GError **);
+/* Owned array of channel IDs with persisted rows or intents on this Workspace. */
+GPtrArray *gh_store_buzz_list_read_channels(GhStore *, const gchar *relay_url, GError **);
+/* Verified channel removal: delete both projections and queued operands. */
+gboolean gh_store_buzz_forget_channel_read_state(GhStore *, const gchar *relay_url,
+                                                const gchar *channel_id, GError **);
 gboolean gh_store_buzz_clear_read_intents(GhStore *, const gchar *relay_url, GError **);
 /* Clear cached rows at capability loss, not queued intents. */
 gboolean gh_store_buzz_clear_read_rows(GhStore *, const gchar *relay_url, GError **);

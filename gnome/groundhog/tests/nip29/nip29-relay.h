@@ -112,6 +112,12 @@ typedef struct {
   const gchar *buzz_dm_open_id, *buzz_dm_moved_id, *buzz_dm_result;
   gboolean buzz_dm_lose_ok, buzz_dm_hold_visibility;
   guint buzz_dm_commands;
+  gboolean buzz_search;
+  SoupWebsocketConnection *buzz_search_connection;
+  gchar *buzz_search_id;
+  guint buzz_search_reqs;
+  gboolean buzz_admin, buzz_admin_hold_state;
+  const gchar *buzz_admin_refusal;
   GHashTable *buzz_claim_ids;
   gboolean hold_eose;       /* answer a REQ's stored events but never its EOSE */
   guint max_limit;          /* stored events per filter of a REQ's answer, at most; 0: none */
@@ -390,9 +396,16 @@ nip29_publish_state(Nip29Relay *relay, Nip29TestGroup *group)
     nostr_tags_append(members, nostr_tag_new("P", relay->pk, NULL));
   }
   g_hash_table_iter_init(&iter, group->members);
-  while (g_hash_table_iter_next(&iter, &key, NULL))
-    if (!group->partial_members || g_hash_table_contains(group->admins, key))
+  while (g_hash_table_iter_next(&iter, &key, NULL)) {
+    if (group->partial_members && !g_hash_table_contains(group->admins, key))
+      continue;
+    if (relay->buzz_admin) {
+      const gchar *role = g_hash_table_lookup(group->admins, key);
+      nostr_tags_append(members, nostr_tag_new("p", key, "", role ? role : "member", NULL));
+    } else {
       nostr_tags_append(members, nostr_tag_new("p", key, NULL));
+    }
+  }
   nip29_store(relay, nip29_relay_sign(relay, 39002, members, NULL));
 
   if (relay->buzz)
@@ -416,7 +429,8 @@ nip29_add_group(Nip29Relay *relay, const gchar *id, const gchar *name)
   group->invites = g_ptr_array_new_with_free_func(g_free);
   group->extra_tags = g_ptr_array_new_with_free_func((GDestroyNotify)g_strfreev);
   g_hash_table_replace(relay->groups, group->id, group);
-  nip29_publish_state(relay, group);
+  if (!(relay->buzz_admin && relay->buzz_admin_hold_state))
+    nip29_publish_state(relay, group);
   return group;
 }
 
@@ -517,6 +531,7 @@ nip29_role_allows(const gchar *role, gint kind)
 
 #ifdef GH_TEST_BUZZ
 #include "../buzz/buzz-dm-relay.h"
+#include "../buzz/buzz-admin-relay.h"
 #endif
 
 static G_GNUC_UNUSED void
@@ -528,6 +543,8 @@ nip29_on_event(Nip29Relay *relay, SoupWebsocketConnection *connection, NostrEven
     buzz_dm_command(relay, connection, event, kind);
     return;
   }
+  if (relay->buzz && relay->buzz_admin && buzz_admin_handle(relay, connection, event))
+    return;
 #endif
   const gchar *author = nostr_event_get_pubkey(event);
   Nip29TestGroup *group = g_hash_table_lookup(relay->groups, nip29_tag_value(event, "h")
@@ -702,6 +719,16 @@ nip29_on_req(Nip29Relay *relay, SoupWebsocketConnection *connection, const gchar
     g_autofree gchar *frame = g_strdup_printf(
       "[\"CLOSED\",\"%s\",\"auth-required: this group is private\"]", sub_id);
     nip29_send(connection, frame);
+    nostr_envelope_free(envelope);
+    return;
+  }
+  if (relay->buzz && relay->buzz_search && req->filters->count == 1 &&
+      nostr_filter_get_search(&req->filters->filters[0])) {
+    /* Hold this one-shot answer for the test, never register for live fan-out. */
+    g_set_object(&relay->buzz_search_connection, connection);
+    g_free(relay->buzz_search_id);
+    relay->buzz_search_id = g_strdup(sub_id);
+    relay->buzz_search_reqs++;
     nostr_envelope_free(envelope);
     return;
   }
@@ -913,8 +940,8 @@ nip29_nip11_answer(Nip29Relay *relay, SoupServerMessage *message)
       g_strdup_printf(",\"self\":\"%s\"", relay->pk);
     g_autofree gchar *body = g_strdup_printf(
       "{\"name\":\"buzz test relay\",\"software\":\"https://github.com/block/buzz/\","
-      "\"supported_nips\":[29,42,43],\"limitation\":{\"auth_required\":true,\"max_limit\":%u}%s%s}",
-      relay->max_limit ? relay->max_limit : 500, key, relay->buzz_read_v1
+      "\"supported_nips\":[29,42,43%s],\"limitation\":{\"auth_required\":true,\"max_limit\":%u}%s%s}",
+      relay->buzz_search ? ",50" : "", relay->max_limit ? relay->max_limit : 500, key, relay->buzz_read_v1
       ? ",\"buzz_v1\":{\"version\":1,\"base_path\":\"/buzz/v1\",\"retention_seconds\":2592000,"
         "\"max_channels\":1,\"max_intents\":2,\"eligible_kinds\":[9,40002,45001,45003]}" : "");
     soup_server_message_set_status(message, 200, NULL);
@@ -1075,6 +1102,8 @@ nip29_relay_clear(Nip29Relay *relay)
   }
   g_free(relay->buzz_read_query);
   g_free(relay->buzz_read_body);
+  g_clear_object(&relay->buzz_search_connection);
+  g_clear_pointer(&relay->buzz_search_id, g_free);
   g_clear_pointer(&relay->buzz_claim_ids, g_hash_table_unref);
   for (guint i = 0; i < relay->connections->len; i++) {
     SoupWebsocketConnection *connection = g_ptr_array_index(relay->connections, i);
