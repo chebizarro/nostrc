@@ -363,6 +363,15 @@ GhNip29Op *gh_nip29_service_join_managed(GhNip29Service *, const gchar *url,
                                         guint64 generation, guint64 epoch,
                                         const gchar *metadata, GError **);
 gboolean gh_nip29_room_get_buzz_access(GhNip29Room *);
+/* Page the selected managed room through the normal history path. A pending
+ * relay page emits history-page(committed) after EOSE or terminal failure. */
+gboolean gh_nip29_room_history_pending(GhNip29Room *room);
+/* Apply a separately fetched and verified ID lookup as explicit history. Do
+ * not pass a hit from the search response itself. */
+gboolean gh_nip29_room_admit_history_lookup(GhNip29Room *room, GhMessage *message, GError **error);
+gboolean gh_nip29_room_page_history(GhNip29Room *room, GhConversation *conversation,
+                                     gboolean newer, guint *loaded, GError **error);
+
 /* Room-local thread APIs. List returns the root first, then chronological
  * descendants; when missing, the root has no row in the result. */
 GhMessage *gh_nip29_room_get_thread_message(GhNip29Room *, const gchar *id, GError **);

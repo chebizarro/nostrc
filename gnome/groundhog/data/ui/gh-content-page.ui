@@ -78,6 +78,17 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
                   </object>
                 </child>
                 <child type="end">
+                  <object class="GtkButton" id="buzz_search_button">
+                    <property name="visible">false</property>
+                    <property name="icon-name">system-search-symbolic</property>
+                    <property name="tooltip-text" translatable="yes">Search Channel</property>
+                    <property name="action-name">win.buzz-search</property>
+                    <accessibility>
+                      <property name="label" translatable="yes">Search Channel</property>
+                    </accessibility>
+                  </object>
+                </child>
+                <child type="end">
                   <object class="GtkButton" id="info_button">
                     <property name="visible">false</property>
                     <property name="icon-name">help-about-symbolic</property>

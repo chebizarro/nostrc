@@ -50,7 +50,8 @@ _gh_describe(groundhog-badges test-groundhog-badges groundhog.unclassified REQUI
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/src/store/gh-store-schema.c")
 _gh_describe(groundhog-buzz-service test-groundhog-nip29-service groundhog.nip29
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-dm-cases.h"
-         "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-dm-relay.h")
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-dm-relay.h"
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-search-cases.h")
 _gh_describe(groundhog-buzz-ui test-groundhog-nip29-service groundhog.group_ui REQUIRES display
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/data/ui/gh-buzz-workspace-page.blp"
          "${CMAKE_CURRENT_SOURCE_DIR}/data/ui/gh-content-page.blp")

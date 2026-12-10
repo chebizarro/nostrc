@@ -114,6 +114,7 @@ test_buzz_ui(void)
                                              GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
   BuzzFixture f = {0};
   buzz_up(&f);
+  f.relay.buzz_search = TRUE;
   f.relay.buzz_policy = "{\"policy\":{\"terms_markdown\":\"**Terms**\",\"privacy_markdown\":\"Privacy\","
                         "\"age_attestation_required\":true,\"version\":\"w3\"}}";
   f.relay.buzz_require_receipt = TRUE;
@@ -354,6 +355,103 @@ test_buzz_ui(void)
   adw_dialog_close(thread);
   UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
 
+  g_test_message("Search explicitly and jump through stored history and a relay thread page");
+  NostrEvent *older = buzz_thread_event(9, nip29_now(&f.relay) - 90, BUZZ_CHAN,
+                                        "<b>Earlier search hit</b>", NULL, NULL, NULL);
+  const gchar *older_id = nip29_event_id(older);
+  nip29_store(&f.relay, older);
+  const gchar *tail_id = NULL;
+  for (guint i = 0; i < 31; i++) {
+    g_autofree gchar *body = g_strdup_printf("Later history %u", i);
+    NostrEvent *later = buzz_thread_event(9, nip29_now(&f.relay) - 60 + i, BUZZ_CHAN, body, NULL, NULL, NULL);
+    tail_id = nip29_event_id(later);
+    nip29_store(&f.relay, later);
+  }
+  UI_WAIT(gh_conversation_lookup_message(conversation, tail_id));
+  g_assert_true(gh_nip29_service_reset_latest(f.core.service, conversation, &error));
+  g_assert_no_error(error);
+  g_assert_true(gh_conversation_get_has_older(conversation));
+  g_assert_null(gh_conversation_lookup_message(conversation, older_id));
+  NostrEvent *archived_parent = buzz_thread_event(9, nip29_now(&f.relay) - 11, BUZZ_CHAN,
+    "Archived parent", gh_message_get_rumor_id(first), gh_message_get_rumor_id(first), NULL);
+  const gchar *parent_id = nip29_event_id(archived_parent);
+  NostrEvent *archived_reply = buzz_thread_event(9, nip29_now(&f.relay) - 10, BUZZ_CHAN,
+    "Archived search reply", parent_id, parent_id, NULL);
+  g_ptr_array_add(f.relay.events, archived_parent); /* no live echo */
+  g_ptr_array_add(f.relay.events, archived_reply);
+  GtkWidget *search_button = buzz_widget(GTK_WIDGET(content), "buzz_search_button");
+  g_assert_true(gtk_widget_get_visible(search_button));
+  g_assert_true(gtk_widget_activate_action(search_button, "win.buzz-search", NULL));
+  GtkWidget *search = GTK_WIDGET(buzz_dialog(window));
+  GtkWidget *search_entry = buzz_widget(search, "buzz_search_entry");
+  gtk_editable_set_text(GTK_EDITABLE(search_entry), "search");
+  g_assert_cmpuint(f.relay.buzz_search_reqs, ==, 0);
+  g_signal_emit_by_name(search_entry, "activate");
+  UI_WAIT(f.relay.buzz_search_reqs == 1);
+  g_autoptr(SoupWebsocketConnection) pending_search = g_object_ref(f.relay.buzz_search_connection);
+  click_response(window, "_Cancel");
+  UI_WAIT(buzz_socket_closed(pending_search));
+  click_response(window, "_Search");
+  UI_WAIT(f.relay.buzz_search_reqs == 2);
+  buzz_search_event(&f.relay, older);
+  buzz_search_event(&f.relay, archived_reply);
+  buzz_search_frame(&f.relay, "EOSE", "");
+  GtkListBox *hits = GTK_LIST_BOX(buzz_widget(search, "buzz_search_results"));
+  UI_WAIT(gtk_list_box_get_row_at_index(hits, 1));
+  GtkListBoxRow *hit = gtk_list_box_get_row_at_index(hits, 0);
+  GtkLabel *snippet = GTK_LABEL(gtk_list_box_row_get_child(hit));
+  g_assert_cmpstr(gtk_label_get_text(snippet), ==, "<b>Earlier search hit</b>");
+  g_assert_false(gtk_label_get_use_markup(snippet));
+  g_assert_null(gh_nip29_room_get_thread_message(room, nip29_event_id(archived_reply), NULL));
+  g_signal_emit_by_name(hits, "row-activated", hit);
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+  g_assert_nonnull(gh_conversation_lookup_message(conversation, older_id));
+
+  NostrEvent *gone = buzz_thread_event(9, nip29_now(&f.relay) - 40, BUZZ_CHAN,
+                                       "Gone from history", NULL, NULL, NULL);
+  NostrEvent *gap = buzz_thread_event(9, nip29_now(&f.relay) - 41, BUZZ_CHAN,
+                                      "Gap in local history", NULL, NULL, NULL);
+  const gchar *gap_id = nip29_event_id(gap);
+  g_ptr_array_add(f.relay.events, gap);
+  g_assert_true(gtk_widget_activate_action(search_button, "win.buzz-search", NULL));
+  search = GTK_WIDGET(buzz_dialog(window));
+  search_entry = buzz_widget(search, "buzz_search_entry");
+  gtk_editable_set_text(GTK_EDITABLE(search_entry), "history");
+  g_signal_emit_by_name(search_entry, "activate");
+  UI_WAIT(f.relay.buzz_search_reqs == 3);
+  buzz_search_event(&f.relay, gone);
+  buzz_search_event(&f.relay, gap);
+  buzz_search_frame(&f.relay, "EOSE", "");
+  hits = GTK_LIST_BOX(buzz_widget(search, "buzz_search_results"));
+  UI_WAIT(gtk_list_box_get_row_at_index(hits, 1));
+  g_signal_emit_by_name(hits, "row-activated", gtk_list_box_get_row_at_index(hits, 0));
+  UI_WAIT(has_label(search, "Message unavailable"));
+  g_assert_null(gh_nip29_room_get_thread_message(room, nip29_event_id(gone), NULL));
+  g_assert_null(gh_nip29_room_get_thread_message(room, gap_id, NULL));
+  nostr_event_free(gone);
+  g_signal_emit_by_name(hits, "row-activated", gtk_list_box_get_row_at_index(hits, 1));
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+  g_assert_nonnull(gh_conversation_lookup_message(conversation, gap_id));
+
+  g_assert_true(gtk_widget_activate_action(search_button, "win.buzz-search", NULL));
+  search = GTK_WIDGET(buzz_dialog(window));
+  search_entry = buzz_widget(search, "buzz_search_entry");
+  gtk_editable_set_text(GTK_EDITABLE(search_entry), "reply");
+  g_signal_emit_by_name(search_entry, "activate");
+  UI_WAIT(f.relay.buzz_search_reqs == 4);
+  buzz_search_event(&f.relay, archived_reply);
+  buzz_search_frame(&f.relay, "EOSE", "");
+  hits = GTK_LIST_BOX(buzz_widget(search, "buzz_search_results"));
+  UI_WAIT((hit = gtk_list_box_get_row_at_index(hits, 0)));
+  g_signal_emit_by_name(hits, "row-activated", hit);
+  UI_WAIT(g_strcmp0(adw_dialog_get_title(buzz_dialog(window)), "Thread") == 0);
+  UI_WAIT(has_label(GTK_WIDGET(buzz_dialog(window)), "Archived search reply"));
+  GtkWidget *focus = adw_dialog_get_focus(buzz_dialog(window));
+  g_assert_true(GTK_IS_LIST_BOX_ROW(focus));
+  g_assert_true(has_label(focus, "Archived search reply"));
+  adw_dialog_close(buzz_dialog(window));
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+
   AdwNavigationSplitView *split = gh_window_get_split(window);
   g_assert_true(adw_navigation_split_view_get_collapsed(split));
   g_assert_true(adw_navigation_split_view_get_show_content(split));
@@ -388,6 +486,7 @@ test_buzz_ui(void)
   UI_WAIT(g_list_model_get_n_items(gh_buzz_workspace_get_dms(workspace)) == 1);
   GhConversation *selected_dm = gh_sidebar_page_get_selected(sidebar);
   g_assert_nonnull(strstr(gh_conversation_get_room_id(selected_dm), BUZZ_DM));
+  g_assert_false(gtk_widget_get_visible(search_button));
   GtkWidget *disclosure = buzz_widget(GTK_WIDGET(content), "workspace_dm_privacy");
   g_assert_true(gtk_widget_get_visible(disclosure));
   g_assert_nonnull(strstr(gtk_label_get_text(GTK_LABEL(disclosure)), "Not end-to-end encrypted"));

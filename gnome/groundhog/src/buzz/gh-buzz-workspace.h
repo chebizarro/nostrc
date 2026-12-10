@@ -99,5 +99,16 @@ void gh_buzz_workspace_dm_async(GhBuzzWorkspace *, const gchar *channel,
 gboolean gh_buzz_workspace_dm_finish(GhBuzzWorkspace *, GAsyncResult *,
                                      GhBuzzChannelItem **, GError **);
 
+/* Completed search hits are owned by the caller and never admitted as history. */
+gboolean gh_buzz_workspace_can_search(GhBuzzWorkspace *self, GhNip29Room *room);
+void gh_buzz_workspace_search_async(GhBuzzWorkspace *self, GhNip29Room *room, const gchar *query,
+                                   GCancellable *cancel, GAsyncReadyCallback callback, gpointer data);
+/* Resolve exactly one signed event in the room without admitting it.
+ * Complete with search_finish; the array contains zero or one event. */
+void gh_buzz_workspace_lookup_search_message_async(GhBuzzWorkspace *self, GhNip29Room *room,
+                                                    const gchar *id, GCancellable *cancel,
+                                                    GAsyncReadyCallback callback, gpointer data);
+GPtrArray *gh_buzz_workspace_search_finish(GhBuzzWorkspace *self, GAsyncResult *result, GError **error);
+
 G_END_DECLS
 #endif

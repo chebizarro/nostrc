@@ -121,6 +121,7 @@ struct _GhBuzzWorkspace {
   gint64 roster_at;
   guint64 epoch, generation;
   guint limit, refresh_idle;
+  gboolean search_supported;
   gboolean former_access, roster_listed, roster_available, incomplete, removing;
   gboolean round_partial, membership_done, directory_done, reprobe_on_live;
   gboolean dm_only_round, dm_refresh_queued;
@@ -1020,6 +1021,11 @@ probed(GObject *source, GAsyncResult *result, gpointer data)
   }
   g_object_notify_by_pspec(G_OBJECT(self), props[PROP_NAME]);
   guint limit = gh_nip11_document_get_max_limit(doc);
+  gsize n_nips = 0;
+  const guint *nips = gh_nip11_document_get_supported_nips(doc, &n_nips);
+  self->search_supported = FALSE;
+  for (gsize i = 0; i < n_nips; i++)
+    self->search_supported |= nips[i] == 50;
   self->limit = limit ? MIN(limit, GH_NIP29_SERVICE_PAGE_LIMIT) : GH_NIP29_SERVICE_PAGE_LIMIT;
   NostrFilters *filters = nostr_filters_new();
   const int roster = GH_BUZZ_KIND_ROSTER;
@@ -1109,6 +1115,170 @@ request_new(GhBuzzWorkspace *self, GTask *task, GCancellable *caller)
   }
   g_task_set_task_data(task, r, request_free);
   return r;
+}
+
+gboolean
+gh_buzz_workspace_can_search(GhBuzzWorkspace *self, GhNip29Room *room)
+{
+  return self->search_supported && self->state == GH_BUZZ_READY && self->cancel &&
+    current(self, self->epoch) && gh_nip29_room_get_buzz_access(room) &&
+    !gh_nip29_room_get_buzz_dm(room) &&
+    g_strcmp0(gh_nip29_room_get_relay_url(room), self->record.relay_url) == 0;
+}
+
+typedef struct {
+  GhNip29Room *room;
+  GhRelayScope *scope;
+  GSource *cancel;
+  GPtrArray *hits;
+  GHashTable *seen;
+  gulong access;
+  gchar *id;
+  guint limit;
+} Search;
+
+static void
+search_complete(GTask *task, gint code)
+{
+  Search *search = g_object_steal_data(G_OBJECT(task), "search");
+  gh_relay_scope_cancel(search->scope);
+  gh_relay_scope_unref(search->scope);
+  g_source_destroy(search->cancel);
+  g_source_unref(search->cancel);
+  g_signal_handler_disconnect(search->room, search->access);
+  g_hash_table_unref(search->seen);
+  if (code < 0)
+    g_task_return_pointer(task, g_steal_pointer(&search->hits), (GDestroyNotify)g_ptr_array_unref);
+  else
+    g_task_return_new_error(task, G_IO_ERROR, code, "Workspace search did not complete");
+  g_clear_pointer(&search->hits, g_ptr_array_unref);
+  g_free(search->id);
+  g_free(search);
+  g_object_unref(task);
+}
+
+static gboolean
+search_cancelled(GCancellable *cancel, gpointer data)
+{
+  (void)cancel;
+  search_complete(data, G_IO_ERROR_CANCELLED);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+search_access_changed(GhNip29Room *room, GParamSpec *pspec, GTask *task)
+{
+  (void)pspec;
+  if (!gh_nip29_room_get_buzz_access(room))
+    search_complete(task, G_IO_ERROR_CANCELLED);
+}
+
+static void
+search_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
+{
+  (void)scope;
+  GTask *task = data;
+  GhBuzzWorkspace *self = g_task_get_source_object(task);
+  Request *r = g_task_get_task_data(task);
+  Search *search = g_object_get_data(G_OBJECT(task), "search");
+  if (g_strcmp0(update->url, self->record.relay_url) != 0)
+    return;
+  if (g_cancellable_is_cancelled(r->cancel) || !current(self, r->epoch) ||
+      !gh_buzz_workspace_can_search(self, search->room)) {
+    search_complete(task, G_IO_ERROR_CANCELLED);
+  } else if (update->notice == GH_RELAY_NOTICE_EOSE) {
+    search_complete(task, update->authenticated && !update->incomplete ? -1 : G_IO_ERROR_FAILED);
+  } else if (update->notice == GH_RELAY_NOTICE_DISCONNECTED || update->notice == GH_RELAY_NOTICE_ERROR ||
+             update->notice == GH_RELAY_NOTICE_AUTH_REFUSED ||
+             (update->notice == GH_RELAY_NOTICE_CLOSED && !update->auth_retry_pending)) {
+    search_complete(task, G_IO_ERROR_FAILED);
+  } else if (update->notice == GH_RELAY_NOTICE_EVENT && update->authenticated && update->stored &&
+             search->hits->len < search->limit) {
+    g_autoptr(GhMessage) hit = gh_message_new_from_buzz_event(self->account,
+      self->record.relay_url, update->event_json, NULL);
+    if (hit && gh_message_is_signed(hit) &&
+        (!search->id || g_str_equal(search->id, gh_message_get_rumor_id(hit))) &&
+        g_strcmp0(gh_message_get_room_id(hit), gh_nip29_room_get_room_id(search->room)) == 0 &&
+        (!gh_message_get_expires_at(hit) || gh_message_get_expires_at(hit) > now(self)) &&
+        g_hash_table_add(search->seen, g_strdup(gh_message_get_rumor_id(hit))))
+      g_ptr_array_add(search->hits, g_steal_pointer(&hit));
+  }
+}
+
+static void
+search_read(GhBuzzWorkspace *self, GhNip29Room *room, const gchar *query, const gchar *id,
+            GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)
+{
+  g_autoptr(GTask) task = g_task_new(self, cancel, callback, data);
+  if (g_task_return_error_if_cancelled(task))
+    return;
+  if ((id ? strlen(id) != 64 || strspn(id, "0123456789abcdef") != 64 : !query || !*query) ||
+      !gh_buzz_workspace_can_search(self, room)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "Channel search unavailable");
+    return;
+  }
+  Request *r = request_new(self, task, cancel);
+  g_object_set_data_full(G_OBJECT(task), "search-room", g_object_ref(room), g_object_unref);
+  guint limit = id ? 1 : MIN(50, self->limit);
+  NostrFilters *filters = nostr_filters_new();
+  NostrFilter *filter = nostr_filter_new();
+  const int kinds[] = { 9, GH_BUZZ_KIND_RICH };
+  nostr_filter_set_kinds(filter, kinds, G_N_ELEMENTS(kinds));
+  nostr_filter_tags_append(filter, "h", gh_nip29_room_get_group_id(room), NULL);
+  if (id)
+    nostr_filter_set_ids(filter, &id, 1);
+  else
+    nostr_filter_set_search(filter, query);
+  nostr_filter_set_limit(filter, limit);
+  nostr_filters_add(filters, filter);
+  nostr_filter_free(filter);
+  g_autoptr(GhRelayScope) scope = gh_relay_scope_new(self->generation, filters, search_update, task);
+  if (!gh_buzz_workspace_configure_scope(self, scope)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "Could not open channel search");
+    return;
+  }
+  Search *search = g_new0(Search, 1);
+  search->room = room; /* retained by the task through completion */
+  search->scope = gh_relay_scope_ref(scope);
+  search->hits = g_ptr_array_new_with_free_func(g_object_unref);
+  search->seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  search->limit = limit;
+  search->id = g_strdup(id);
+  search->access = g_signal_connect(room, "notify::buzz-access", G_CALLBACK(search_access_changed), task);
+  search->cancel = g_cancellable_source_new(r->cancel);
+  g_source_set_callback(search->cancel, G_SOURCE_FUNC(search_cancelled), task, NULL);
+  g_source_attach(search->cancel, g_task_get_context(task));
+  g_object_set_data(G_OBJECT(task), "search", search);
+  /* The running search owns the task until the first terminal boundary. */
+  g_steal_pointer(&task);
+  gh_relay_scope_start(scope);
+}
+
+void
+gh_buzz_workspace_search_async(GhBuzzWorkspace *self, GhNip29Room *room, const gchar *query,
+                              GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)
+{
+  search_read(self, room, query, NULL, cancel, callback, data);
+}
+
+void
+gh_buzz_workspace_lookup_search_message_async(GhBuzzWorkspace *self, GhNip29Room *room, const gchar *id,
+                                              GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)
+{
+  search_read(self, room, NULL, id, cancel, callback, data);
+}
+
+GPtrArray *
+gh_buzz_workspace_search_finish(GhBuzzWorkspace *self, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+  Request *r = g_task_get_task_data(G_TASK(result));
+  GhNip29Room *room = g_object_get_data(G_OBJECT(result), "search-room");
+  if (r && (!current(self, r->epoch) || !gh_buzz_workspace_can_search(self, room))) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Workspace access changed");
+    return NULL;
+  }
+  return g_task_propagate_pointer(G_TASK(result), error);
 }
 
 static gboolean

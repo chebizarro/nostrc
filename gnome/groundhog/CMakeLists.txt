@@ -3031,7 +3031,8 @@ if (TARGET groundhog-nip29-service AND TARGET groundhog-conversation-ui AND
       TARGET groundhog-new-message)
     # Beside gh-send-ui.c (G13), whose delegate it sets.
     add_library(groundhog-buzz-ui STATIC src/ui/gh-buzz-ui.c
-      src/ui/gh-buzz-dm-ui.c src/ui/gh-buzz-presence-ui.c src/ui/gh-buzz-thread-ui.c)
+      src/ui/gh-buzz-dm-ui.c src/ui/gh-buzz-presence-ui.c src/ui/gh-buzz-thread-ui.c
+      src/ui/gh-buzz-search-ui.c)
     target_link_libraries(groundhog-buzz-ui PUBLIC groundhog-group-ui)
     target_compile_options(groundhog-buzz-ui PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(groundhog PRIVATE groundhog-buzz-ui)

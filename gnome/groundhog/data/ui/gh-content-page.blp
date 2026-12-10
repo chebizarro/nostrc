@@ -85,6 +85,18 @@ template $GhContentPage: Adw.NavigationPage {
           }
         }
 
+        [end]
+        Button buzz_search_button {
+          visible: false;
+          icon-name: "system-search-symbolic";
+          tooltip-text: _("Search Channel");
+          action-name: "win.buzz-search";
+
+          accessibility {
+            label: _("Search Channel");
+          }
+        }
+
         // Conversation Info (charter §7.4, G19): shown with a conversation;
         // win.conversation-info comes from gh-conversation-info-dialog.c.
         [end]
