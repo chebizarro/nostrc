@@ -563,7 +563,8 @@ on_source_changed(GhTimeline *self, guint position, guint removed, guint added,
   for (guint i = 0; i < added; i++) {
     g_autoptr(GhMessage) message = g_list_model_get_item(self->source, position + i);
     gboolean visible = !message ||
-      (gh_message_get_kind(message) != GH_MESSAGE_MLS_POLL_VOTE_KIND &&
+      (gh_message_is_buzz_top_level(message) &&
+       gh_message_get_kind(message) != GH_MESSAGE_MLS_POLL_VOTE_KIND &&
        gh_agent_event_is_visible(gh_message_get_kind(message),
                                  gh_message_get_content(message)));
     g_array_insert_vals(self->visible, position + i, &visible, 1);
@@ -777,6 +778,8 @@ struct _GhConversationView {
   gboolean loading_older;
   gboolean older_failed; /* the last load failed */
   gboolean older_retry_armed; /* left the top since: reaching it retries */
+  gchar *older_raw_floor;
+  guint older_visible, older_project_idle;
   GhConversationViewLoadOlder load_older;
   gpointer load_older_data;
   GDestroyNotify load_older_destroy;
@@ -1030,6 +1033,13 @@ request_older(GhConversationView *self)
       !gh_conversation_get_has_older(self->conversation))
     return;
   self->loading_older = TRUE;
+  g_clear_pointer(&self->older_raw_floor, g_free);
+  g_autoptr(GhMessage) first = g_list_model_get_item(G_LIST_MODEL(self->conversation), 0);
+  const gchar *floor = NULL;
+  if (first && gh_message_is_buzz(first) && gh_conversation_get_floor(self->conversation, NULL, &floor)) {
+    self->older_raw_floor = g_strdup(floor);
+    self->older_visible = n_visible(self);
+  }
   self->older_failed = FALSE;
   gtk_widget_set_visible(self->loading_box, TRUE);
 #ifdef GROUNDHOG_CONVERSATION_OPEN_PROBE
@@ -1685,7 +1695,8 @@ on_conversation_changed(GhConversationView *self, guint position, guint removed,
     watch_message(self, message);
     /* Only the opening viewport and nearby rows are warm. Historic pages
      * outside it render on a worker if a row is actually requested. */
-    if (i + RENDER_PREWARM_ITEMS >= position + added)
+    if (i + RENDER_PREWARM_ITEMS >= position + added && gh_message_is_buzz_top_level(message) &&
+        !gh_message_is_buzz_rich(message))
       render_cache_ensure(self, message, TRUE);
   }
 }
@@ -1704,8 +1715,8 @@ on_timeline_changed(GhConversationView *self, guint position, guint removed, gui
   g_autoptr(GhTimelineItem) last_incoming = NULL;
   for (guint i = position; i < position + added; i++) {
     g_autoptr(GhTimelineItem) item = g_list_model_get_item(timeline, i);
-    if (!item->message)
-      continue; /* a local event (a timer change) moves nothing */
+    if (!item->message || gh_message_is_buzz_history(item->message))
+      continue; /* local chrome and explicit thread history do not announce */
     messages++;
     if (!gh_message_is_self(item->message)) {
       incoming++;
@@ -1849,6 +1860,8 @@ gh_conversation_view_set_conversation(GhConversationView *self, GhConversation *
     self->loading_older = FALSE;
     gtk_widget_set_visible(self->loading_box, FALSE);
   }
+  g_clear_handle_id(&self->older_project_idle, g_source_remove);
+  g_clear_pointer(&self->older_raw_floor, g_free);
   self->older_failed = FALSE;
   self->older_retry_armed = FALSE;
   self->loading_newer = FALSE;
@@ -1981,6 +1994,15 @@ gh_conversation_view_set_history_loader(GhConversationView *self,
   self->load_older_destroy = destroy;
 }
 
+static gboolean
+continue_projected_history(gpointer data)
+{
+  GhConversationView *self = data;
+  self->older_project_idle = 0;
+  maybe_load_older(self);
+  return G_SOURCE_REMOVE;
+}
+
 void
 gh_conversation_view_finish_loading_older(GhConversationView *self)
 {
@@ -1989,6 +2011,14 @@ gh_conversation_view_finish_loading_older(GhConversationView *self)
     return;
   self->loading_older = FALSE;
   gtk_widget_set_visible(self->loading_box, FALSE);
+  const gchar *floor = NULL;
+  if (self->older_raw_floor && n_visible(self) == self->older_visible && self->conversation &&
+      !self->older_project_idle && gh_conversation_get_has_older(self->conversation) &&
+      gh_conversation_get_floor(self->conversation, NULL, &floor) &&
+      g_strcmp0(floor, self->older_raw_floor))
+    /* A raw page containing only thread replies may not move the adjustment. */
+    self->older_project_idle = g_idle_add(continue_projected_history, self);
+  g_clear_pointer(&self->older_raw_floor, g_free);
 }
 
 void
@@ -1999,6 +2029,7 @@ gh_conversation_view_fail_loading_older(GhConversationView *self)
     return;
   self->loading_older = FALSE;
   self->older_failed = TRUE;
+  g_clear_pointer(&self->older_raw_floor, g_free);
   gtk_widget_set_visible(self->loading_box, FALSE);
   announce(self, _("Couldn't load earlier messages"), GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
 }
@@ -2993,7 +3024,7 @@ action_copy_message(GtkWidget *widget, const char *name, GVariant *parameter)
     g_autoptr(GhNip17File) file = gh_message_dup_file(message);
     if (!file) return;
     text = g_strdup(file->url);
-  } else if (gh_message_get_kind(message) == GH_MESSAGE_MLS_POLL_KIND) {
+  } else if (gh_message_is_buzz_rich(message) || gh_message_get_kind(message) == GH_MESSAGE_MLS_POLL_KIND) {
     text = gh_message_dup_display_text(message);
   } else {
     /* A repost or quote copies its text and the shared note's address,

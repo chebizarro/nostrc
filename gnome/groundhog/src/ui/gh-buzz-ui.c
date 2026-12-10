@@ -1,4 +1,5 @@
 #include "gh-buzz-ui.h"
+#include "gh-buzz-thread-ui.h"
 
 #include "gh-conversation-list.h"
 #include "gh-link-policy.h"
@@ -157,6 +158,7 @@ close_dialog(GhWindow *window)
   g_autoptr(AdwDialog) dialog = ui ? g_weak_ref_get(&ui->dialog) : NULL;
   if (dialog) {
     g_weak_ref_set(&ui->dialog, NULL);
+    gh_buzz_thread_ui_cancel(dialog);
     adw_dialog_force_close(dialog);
   }
 }
@@ -227,10 +229,31 @@ sync_room(GhWindow *window)
 }
 
 static void
+open_thread(GSimpleAction *action, GVariant *target, gpointer data)
+{
+  (void)action;
+  GhWindow *window = data;
+  Ui *ui = ui_of(window);
+  const gchar *room_id, *root;
+  g_variant_get(target, "(&s&s)", &room_id, &root);
+  GhConversation *selected = gh_sidebar_page_get_selected(gh_window_get_sidebar(window));
+  if (!ui || !ui->room || !selected || !gh_nip29_room_get_buzz_access(ui->room) ||
+      g_strcmp0(room_id, gh_nip29_room_get_room_id(ui->room)) ||
+      g_strcmp0(room_id, gh_conversation_get_room_id(selected)))
+    return;
+  AdwDialog *dialog = gh_buzz_thread_ui_new(ui->room, selected, root);
+  g_object_set_data(G_OBJECT(dialog), "gh-workspace-thread-dialog", GINT_TO_POINTER(1));
+  present_dialog(window, dialog);
+}
+
+static void
 clear_room(GhWindow *window)
 {
   Ui *ui = ui_of(window);
   if (ui->room) {
+    g_autoptr(AdwDialog) dialog = g_weak_ref_get(&ui->dialog);
+    if (dialog && g_object_get_data(G_OBJECT(dialog), "gh-workspace-thread-dialog"))
+      close_dialog(window);
     g_signal_handlers_disconnect_by_func(ui->room, sync_room, window);
     g_signal_handlers_disconnect_by_func(ui->room_workspace, sync_room, window);
     g_clear_object(&ui->room);
@@ -1112,6 +1135,7 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
     gh_conversation_list_set_visibility_filter(window, NULL);
     g_action_map_remove_action(G_ACTION_MAP(window), "workspaces");
     g_action_map_remove_action(G_ACTION_MAP(window), "add-workspace");
+    g_action_map_remove_action(G_ACTION_MAP(window), "buzz-thread");
     g_object_set_data(G_OBJECT(window), UI_DATA, NULL);
   }
   if (!service || !conversations || !account)
@@ -1125,6 +1149,7 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
   const GActionEntry actions[] = {
     { .name = "workspaces", .activate = window_action },
     { .name = "add-workspace", .activate = window_action },
+    { .name = "buzz-thread", .activate = open_thread, .parameter_type = "(ss)" },
   };
   g_action_map_add_action_entries(G_ACTION_MAP(window), actions, G_N_ELEMENTS(actions), window);
   g_autoptr(GtkCustomFilter) filter = gtk_custom_filter_new(flat_conversation,

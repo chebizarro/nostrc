@@ -1,4 +1,5 @@
 #include "gh-nip29-outbox.h"
+#include "gh-message.h"
 
 #include "gh-auth-policy.h"
 #include "gh-buzz-workspace-private.h"
@@ -1105,6 +1106,12 @@ gh_nip29_outbox_enqueue(GhNip29Outbox *self, gint64 conversation_id,
   if (kind >= 9 && kind <= 12) {
     event = nostr_event_new();
     nostr_event_deserialize_unsigned(event, unsigned_json, NULL);
+    g_autoptr(GhMessage) buzz = selected
+      ? gh_message_new_from_buzz_event(self->account, room_relay, unsigned_json, error) : NULL;
+    if (selected && !buzz) {
+      nostr_event_free(event);
+      return NULL;
+    }
     GhStoreOutgoing outgoing = {
       .conversation_id = conversation_id,
       .op_id = op_id,
@@ -1114,6 +1121,8 @@ gh_nip29_outbox_enqueue(GhNip29Outbox *self, gint64 conversation_id,
       .created_at = nostr_event_get_created_at(event),
       .body = nostr_event_get_content(event),
       .rumor_json = unsigned_json,
+      .buzz_thread_parent = buzz ? gh_message_get_buzz_parent(buzz) : NULL,
+      .reply_to = buzz ? gh_message_get_reply_to_id(buzz) : NULL,
     };
     gboolean ok = gh_store_enqueue(self->store, &outgoing, &outbox_id, &message_id, error);
     nostr_event_free(event);

@@ -123,6 +123,7 @@ struct _GhNip29Room {
   gint64 history_oldest;       /* inclusive until of the next historical REQ */
   HistoryState history_state;
   GhRelayScope *history_scope; /* one per-group, one-page historical REQ */
+  GTask *thread_read; /* one explicit thread fetch per room */
   GPtrArray *history_events;   /* signed JSON buffered until EOSE */
   guint history_pages;         /* this Earlier Messages request's budget */
   guint history_idle;
@@ -338,6 +339,7 @@ room_set_detail(GhNip29Room *room, const gchar *detail)
 }
 
 static void history_close(GhNip29Room *room);
+static void thread_cancel(GhNip29Room *room);
 static void history_refresh_availability(GhNip29Room *room);
 
 /* A group the account is in (again) is read in full: its REQ is rebuilt.
@@ -358,8 +360,10 @@ room_set_join(GhNip29Room *room, GhNip29JoinState join, gint64 at, const gchar *
   }
   if (join_subscribed(join))
     room->awaiting_state = FALSE;
-  else
+  else {
     history_close(room);
+    thread_cancel(room);
+  }
   room_save(room);
   history_refresh_availability(room);
   GhNip29Service *self = room->service;
@@ -933,13 +937,17 @@ relay_filters(Relay *relay, GPtrArray *rooms)
   rooms = joined;
 
   /* Each group's messages, from its own cursor. */
+  int buzz_message_kinds[] = { NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE, GH_BUZZ_KIND_RICH };
   int message_kinds[] = { NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE,
                           NOSTR_KIND_SIMPLE_GROUP_THREADED_REPLY,
                           NOSTR_KIND_SIMPLE_GROUP_THREAD, NOSTR_KIND_SIMPLE_GROUP_REPLY };
   for (guint i = 0; i < rooms->len; i++) {
     GhNip29Room *room = g_ptr_array_index(rooms, i);
     NostrFilter *messages = nostr_filter_new();
-    nostr_filter_set_kinds(messages, message_kinds, relay->managed ? 1 : G_N_ELEMENTS(message_kinds));
+    if (relay->managed)
+      nostr_filter_set_kinds(messages, buzz_message_kinds, G_N_ELEMENTS(buzz_message_kinds));
+    else
+      nostr_filter_set_kinds(messages, message_kinds, G_N_ELEMENTS(message_kinds));
     nostr_filter_tags_append(messages, "h", room_group_id(room), NULL);
     if (room->cursor > 0)
       nostr_filter_set_since_i64(messages, MAX(room->cursor - GH_NIP29_SERVICE_CURSOR_OVERLAP, 1));
@@ -1259,6 +1267,14 @@ room_advance_reaction_cursor(GhNip29Room *room, gint64 created_at, gboolean back
   }
 }
 
+static GhMessage *
+room_new_message(GhNip29Room *room, const gchar *json, GError **error)
+{
+  return room->buzz_managed
+    ? gh_message_new_from_buzz_event(room->service->account, room_relay(room), json, error)
+    : gh_message_new_from_nip29_event(room->service->account, room_relay(room), json, error);
+}
+
 static void
 room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json, gboolean backfill)
 {
@@ -1267,15 +1283,16 @@ room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json, gboo
   gchar id[65] = { 0 };
   if (nostr_event_compute_id(event, id) != NOSTR_EVENT_VALIDATION_OK)
     return;
-  if (gh_nip29_timeline_add(room->timeline, id, nostr_event_get_pubkey(event), created_at))
+  if (!room->buzz_managed &&
+      gh_nip29_timeline_add(room->timeline, id, nostr_event_get_pubkey(event), created_at))
     room_save(room);
   g_autoptr(GError) error = NULL;
-  g_autoptr(GhMessage) message = gh_message_new_from_nip29_event(self->account, room_relay(room),
-                                                                  json, &error);
+  g_autoptr(GhMessage) message = room_new_message(room, json, &error);
   if (!message) {
     /* Never storable: asking for it again would not help. */
     g_debug("Groundhog ignored a group message: %s", error->message);
-    room_advance_cursor(room, created_at, backfill);
+    if (!room->buzz_managed)
+      room_advance_cursor(room, created_at, backfill);
     return;
   }
   gh_message_add_relay(message, room_relay(room));
@@ -1286,6 +1303,12 @@ room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json, gboo
     g_warning("Groundhog could not store a group message: %s", error->message);
     room->sync_failed = TRUE;
     return;
+  }
+  if (room->buzz_managed) {
+    if (added == GH_CONVERSATION_ADD_REJECTED)
+      return;
+    if (gh_nip29_timeline_add(room->timeline, id, nostr_event_get_pubkey(event), created_at))
+      room_save(room);
   }
   room_advance_cursor(room, created_at, backfill);
   /* The history a join brings in is not "unread": everything dated before
@@ -1344,9 +1367,9 @@ relay_event(Relay *relay, const gchar *json, gboolean backfill)
         room = candidate;
       }
     }
-    if (room && (!relay->managed || kind == NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE) &&
-        kind >= NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE &&
-        kind <= NOSTR_KIND_SIMPLE_GROUP_REPLY) {
+    if (room && (relay->managed
+        ? (kind == NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE || kind == GH_BUZZ_KIND_RICH)
+        : (kind >= NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE && kind <= NOSTR_KIND_SIMPLE_GROUP_REPLY))) {
       room_admit_message(room, event, json, backfill);
     } else if (room && room->service->reactions && kind == NOSTR_KIND_REACTION) {
       /* W26 slice B (nostrc-191r): NIP-25 reaction in a NIP-29 group. */
@@ -1623,6 +1646,7 @@ room_discard_now(gpointer data)
   if (g_ptr_array_find(self->rooms, room, &position)) {
     g_hash_table_remove(self->by_key, room->key);
     g_hash_table_remove(self->by_room_id, room->room_id);
+    thread_cancel(room);
     room->service = NULL;
     room_show(self, room, FALSE);
     g_ptr_array_remove_index(self->rooms, position);
@@ -1692,8 +1716,13 @@ apply_create_result(GhNip29Room *room, GhNip29Op *op)
 static void
 apply_message_status(GhNip29Service *self, GhNip29Op *op)
 {
-  GhMessage *message = gh_conversation_store_lookup_message(self->conversations,
-                                                            gh_nip29_op_get_event_id(op));
+  GhNip29Room *room = room_for_op(self, op);
+  GhConversation *conversation = room && room->buzz_managed
+    ? gh_conversation_store_lookup(self->conversations, room->room_id) : NULL;
+  const gchar *id = gh_nip29_op_get_event_id(op);
+  GhMessage *message = room && room->buzz_managed
+    ? (conversation ? gh_conversation_lookup_message(conversation, id) : NULL)
+    : gh_conversation_store_lookup_message(self->conversations, id);
   if (message)
     gh_message_set_status(message, gh_nip29_op_result_to_message_status(
                                      gh_nip29_op_get_result(op), running(self)));
@@ -1977,11 +2006,17 @@ update_activity(GhNip29Service *self)
         g_clear_object(&relay->key_fetch);
       }
     }
-    for (guint i = 0; i < self->rooms->len; i++)
-      history_close(g_ptr_array_index(self->rooms, i));
+    for (guint i = 0; i < self->rooms->len; i++) {
+      GhNip29Room *room = g_ptr_array_index(self->rooms, i);
+      thread_cancel(room);
+      history_close(room);
+    }
   } else if (!online) {
-    for (guint i = 0; i < self->rooms->len; i++)
-      history_close(g_ptr_array_index(self->rooms, i));
+    for (guint i = 0; i < self->rooms->len; i++) {
+      GhNip29Room *room = g_ptr_array_index(self->rooms, i);
+      thread_cancel(room);
+      history_close(room);
+    }
   }
   self->generation = generation;
   self->online = online;
@@ -2218,6 +2253,7 @@ room_create_stored(GhNip29Service *self, const GhNip29GroupKey *key, GError **er
     guint position = self->rooms->len - 1;
     g_hash_table_remove(self->by_key, room->key);
     g_hash_table_remove(self->by_room_id, room->room_id);
+    thread_cancel(room);
     room->service = NULL;
     room_show(self, room, FALSE);
     g_ptr_array_remove_index(self->rooms, position);
@@ -2363,8 +2399,7 @@ enqueue_chat(GhNip29Service *self, GhNip29Room *room, const gchar *chat,
   if (!op)
     return NULL;
   g_autoptr(GError) echo_error = NULL;
-  g_autoptr(GhMessage) echo = gh_message_new_from_nip29_event(
-    self->account, room_relay(room), chat, &echo_error);
+  g_autoptr(GhMessage) echo = room_new_message(room, chat, &echo_error);
   if (!echo || gh_conversation_store_admit(self->conversations, echo, NULL, &echo_error) ==
                  GH_CONVERSATION_ADD_FAILED)
     g_warning("Groundhog could not list a sent group message: %s",
@@ -2380,18 +2415,127 @@ gh_nip29_service_send(GhNip29Service *self, GhNip29Room *room, const gchar *text
   return gh_nip29_service_send_with_tags(self, room, text, NULL, error);
 }
 
-GhNip29Op *
-gh_nip29_service_send_with_tags(GhNip29Service *self, GhNip29Room *room, const gchar *text,
-                                GPtrArray *tags, GError **error)
+static GhNip29Op *
+send_tagged_chat(GhNip29Service *self, GhNip29Room *room, const gchar *text,
+                 GPtrArray *emoji, const NostrTags *thread_tags, GError **error)
 {
-  g_return_val_if_fail(GH_IS_NIP29_SERVICE(self), NULL);
   if (!can_send_chat(self, room, error))
     return NULL;
   GhNip29TemplateContext context;
   room_context(room, &context);
   g_autofree gchar *chat = gh_nip29_template_chat(room->key, &context, text, error);
-  g_autofree gchar *tagged = chat ? gh_emoji_tag_event(chat, tags, NULL, error) : NULL;
+  if (chat && thread_tags) {
+    NostrEvent *event = nostr_event_new();
+    if (nostr_event_deserialize_unsigned(event, chat, NULL) != NOSTR_EVENT_VALIDATION_OK) {
+      nostr_event_free(event);
+      g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid chat template");
+      return NULL;
+    }
+    NostrTags *existing = nostr_event_get_tags(event);
+    for (gsize i = 0; i < nostr_tags_size(thread_tags); i++) {
+      const NostrTag *tag = nostr_tags_get(thread_tags, i);
+      NostrTag *copy = nostr_tag_new(nostr_tag_get(tag, 0), NULL);
+      for (gsize k = 1; k < nostr_tag_size(tag); k++)
+        nostr_tag_append(copy, nostr_tag_get(tag, k));
+      nostr_tags_append(existing, copy);
+    }
+    g_free(chat);
+    char *serialized = nostr_event_serialize_compact(event);
+    chat = g_strdup(serialized);
+    free(serialized);
+    nostr_event_free(event);
+  }
+  g_autofree gchar *tagged = chat ? gh_emoji_tag_event(chat, emoji, NULL, error) : NULL;
   return tagged ? enqueue_chat(self, room, tagged, error) : NULL;
+}
+
+GhNip29Op *
+gh_nip29_service_send_with_tags(GhNip29Service *self, GhNip29Room *room, const gchar *text,
+                                GPtrArray *tags, GError **error)
+{
+  g_return_val_if_fail(GH_IS_NIP29_SERVICE(self), NULL);
+  return send_tagged_chat(self, room, text, tags, NULL, error);
+}
+
+static GhMessage *
+thread_row_message(GhNip29Room *room, const GhStoreNip29BuzzMessage *row, GError **error)
+{
+  if (!row || row->hidden || (row->expires_at > 0 && row->expires_at <= now_unix(room->service)))
+    return NULL;
+  GhMessage *message = room_new_message(room, row->raw_json, error);
+  if (!message)
+    return NULL;
+  if (g_strcmp0(gh_message_get_room_id(message), room->room_id) != 0 ||
+      g_strcmp0(gh_message_get_rumor_id(message), row->event_id) != 0) {
+    g_object_unref(message);
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid stored thread message");
+    return NULL;
+  }
+  GhConversation *conversation = gh_conversation_store_lookup(room->service->conversations, room->room_id);
+  GhMessage *listed = conversation ? gh_conversation_lookup_message(conversation, row->event_id) : NULL;
+  if (listed) {
+    if (!gh_message_is_signed(message) || gh_message_is_signed(listed)) {
+      g_object_unref(message);
+      return g_object_ref(listed);
+    }
+    gh_message_set_status(message, gh_message_get_status(listed));
+  }
+  if (row->seq < 0)
+    gh_message_mark_buzz_history(message);
+  gh_message_set_seq(message, MAX(row->seq, 0));
+  return message;
+}
+
+GhMessage *
+gh_nip29_room_get_thread_message(GhNip29Room *room, const gchar *id, GError **error)
+{
+  if (!room->service || !room->buzz_access || !id)
+    return NULL;
+  GhStoreNip29BuzzMessage *row = gh_store_nip29_get_buzz_message(room->service->store,
+                                                              room->conversation_id, id, error);
+  GhMessage *message = thread_row_message(room, row, error);
+  if (row)
+    gh_store_nip29_buzz_message_free(row);
+  return message;
+}
+
+GhNip29Op *
+gh_nip29_room_send_thread_reply(GhNip29Room *room, const gchar *root, const gchar *parent,
+                                const gchar *text, gboolean broadcast, GError **error)
+{
+  g_return_val_if_fail(GH_IS_NIP29_ROOM(room), NULL);
+  GhNip29Service *self = room->service;
+  g_autoptr(GhMessage) original = NULL;
+  g_autofree gchar *id = NULL;
+  g_autoptr(GHashTable) visited = NULL;
+  if (!self || !room->buzz_access || room->buzz_read_only || !root || !parent)
+    goto unavailable;
+  original = gh_nip29_room_get_thread_message(room, root, error);
+  if (!original || !gh_message_is_signed(original) || gh_message_get_buzz_parent(original) ||
+      (broadcast && !g_str_equal(root, parent)))
+    goto unavailable;
+  id = g_strdup(parent);
+  visited = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  for (guint depth = 0; !g_str_equal(id, root); depth++) {
+    if (depth >= 64 || !g_hash_table_add(visited, g_strdup(id)))
+      goto unavailable;
+    g_autoptr(GhMessage) target = gh_nip29_room_get_thread_message(room, id, error);
+    const gchar *next = target ? gh_message_get_buzz_parent(target) : NULL;
+    const gchar *named = target ? gh_message_get_buzz_root(target) : NULL;
+    if (!next || !gh_message_is_signed(target) ||
+        (g_strcmp0(next, named) != 0 && g_strcmp0(named, root) != 0))
+      goto unavailable;
+    g_free(id);
+    id = g_strdup(next);
+  }
+  NostrTags *tags = gh_buzz_wire_thread_tags(root, parent, broadcast);
+  GhNip29Op *op = tags ? send_tagged_chat(self, room, text, NULL, tags, error) : NULL;
+  nostr_tags_free(tags);
+  return op;
+unavailable:
+  if (!error || !*error)
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Thread target is unavailable");
+  return NULL;
 }
 
 GhNip29Op *
@@ -2726,6 +2870,14 @@ fail:
   return FALSE;
 }
 
+static guint
+room_history_limit(GhNip29Room *room, guint fallback)
+{
+  Relay *relay = room->buzz_managed
+    ? g_hash_table_lookup(room->service->relays, room_relay(room)) : NULL;
+  return relay && relay->page_limit ? MIN(relay->page_limit, fallback) : fallback;
+}
+
 static void
 on_history_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
 {
@@ -2739,8 +2891,7 @@ on_history_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpoint
   }
   if (update->notice == GH_RELAY_NOTICE_EVENT && update->stored) {
     g_autoptr(GError) error = NULL;
-    g_autoptr(GhMessage) message = gh_message_new_from_nip29_event(
-      room->service->account, room_relay(room), update->event_json, &error);
+    g_autoptr(GhMessage) message = room_new_message(room, update->event_json, &error);
     if (message && g_strcmp0(gh_message_get_room_id(message), room->room_id) == 0) {
       gint64 at = gh_message_get_created_at(message);
       room->history_page_oldest = MIN(room->history_page_oldest, at);
@@ -2769,11 +2920,11 @@ on_history_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpoint
   guint count = room->history_page_count;
   HistoryState next_state = HISTORY_INCOMPLETE;
   gint64 next_oldest = room->history_oldest;
-  if (count == 0 || (oldest >= requested && count < gh_relay_page_threshold(
-                                                       GH_NIP29_SERVICE_PAGE_LIMIT))) {
+  guint limit = room_history_limit(room, GH_NIP29_SERVICE_PAGE_LIMIT);
+  if (count == 0 || (oldest >= requested && count < gh_relay_page_threshold(limit))) {
     next_state = HISTORY_COMPLETE;
   } else if (oldest >= requested ||
-             (count >= GH_NIP29_SERVICE_PAGE_LIMIT && oldest == room->history_page_newest)) {
+             (count >= limit && oldest == room->history_page_newest)) {
     next_state = HISTORY_PARTIAL; /* a capped same-second page cannot advance safely */
   } else {
     next_oldest = oldest;
@@ -2787,6 +2938,369 @@ on_history_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpoint
     room->history_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, history_next_page,
                                          g_object_ref(room), g_object_unref);
   history_refresh_availability(room);
+}
+
+enum { THREAD_PAGE = 32, THREAD_BATCH = 16, THREAD_MAX_ROWS = 256, THREAD_MAX_REQS = 64 };
+
+static gboolean
+thread_child(GhMessage *message, const gchar *root, const gchar *anchor)
+{
+  const gchar *parent = gh_message_get_buzz_parent(message);
+  const gchar *named = gh_message_get_buzz_root(message);
+  return parent && (g_str_equal(named, root) ||
+    (g_str_equal(named, parent) && g_str_equal(parent, anchor)));
+}
+
+static gint
+thread_order(gconstpointer a, gconstpointer b, gpointer data)
+{
+  const gchar *root = data;
+  GhMessage *ma = *(GhMessage *const *)a, *mb = *(GhMessage *const *)b;
+  const gchar *ia = gh_message_get_rumor_id(ma), *ib = gh_message_get_rumor_id(mb);
+  if (g_str_equal(ia, root) || g_str_equal(ib, root))
+    return (gint)g_str_equal(ib, root) - (gint)g_str_equal(ia, root);
+  gint64 ta = gh_message_get_created_at(ma), tb = gh_message_get_created_at(mb);
+  return ta == tb ? g_strcmp0(ia, ib) : ta < tb ? -1 : 1;
+}
+
+GPtrArray *
+gh_nip29_room_list_thread(GhNip29Room *room, const gchar *root, gboolean *partial, GError **error)
+{
+  g_return_val_if_fail(GH_IS_NIP29_ROOM(room) && root && partial, NULL);
+  *partial = FALSE;
+  if (!room->service || !room->buzz_access)
+    return NULL;
+  g_autoptr(GPtrArray) list = g_ptr_array_new_with_free_func(g_object_unref);
+  g_autoptr(GPtrArray) queue = g_ptr_array_new_with_free_func(g_free);
+  g_autoptr(GHashTable) visited = g_hash_table_new(g_str_hash, g_str_equal);
+  g_ptr_array_add(queue, g_strdup(root));
+  g_hash_table_add(visited, g_ptr_array_index(queue, 0));
+  g_autoptr(GhMessage) original = gh_nip29_room_get_thread_message(room, root, error);
+  if (error && *error)
+    return NULL;
+  if (original && !gh_message_get_buzz_parent(original))
+    g_ptr_array_add(list, g_steal_pointer(&original));
+  else
+    *partial = TRUE;
+
+  /* Explicitly rooted replies may survive a deleted intermediate parent.
+   * Seed those links from durable history, not just the loaded window. */
+  g_autoptr(GPtrArray) links = gh_store_nip29_list_buzz_root_links(room->service->store,
+    room->conversation_id, root, THREAD_MAX_ROWS, error);
+  if (!links)
+    return NULL;
+  *partial |= links->len == THREAD_MAX_ROWS;
+  for (guint i = 0; i < links->len && queue->len < THREAD_MAX_ROWS; i++) {
+    const GhStoreNip29BuzzMessage *row = g_ptr_array_index(links, i);
+    g_autoptr(GhMessage) m = thread_row_message(room, row, error);
+    if (error && *error)
+      return NULL;
+    if (m && g_strcmp0(root, gh_message_get_buzz_root(m)) == 0 &&
+        !g_hash_table_contains(visited, row->event_id)) {
+      gchar *key = g_strdup(row->event_id);
+      g_ptr_array_add(queue, key);
+      g_hash_table_add(visited, key);
+      g_ptr_array_add(list, g_steal_pointer(&m));
+    }
+  }
+  guint pages = 0;
+  for (guint i = 0; i < queue->len && queue->len < THREAD_MAX_ROWS && pages < THREAD_MAX_ROWS; i++) {
+    const gchar *anchor = g_ptr_array_index(queue, i);
+    g_autofree gchar *after = NULL;
+    gboolean more = FALSE;
+    do {
+      pages++;
+      g_autoptr(GPtrArray) rows = gh_store_nip29_list_buzz_children(room->service->store,
+        room->conversation_id, anchor, after, THREAD_PAGE, &more, error);
+      if (!rows)
+        return NULL;
+      for (guint j = 0; j < rows->len && queue->len < THREAD_MAX_ROWS; j++) {
+        const GhStoreNip29BuzzMessage *row = g_ptr_array_index(rows, j);
+        g_autoptr(GhMessage) m = thread_row_message(room, row, error);
+        if (error && *error)
+          return NULL;
+        if (!m || !thread_child(m, root, anchor) || g_hash_table_contains(visited, row->event_id))
+          continue;
+        gchar *key = g_strdup(row->event_id);
+        g_ptr_array_add(queue, key);
+        g_hash_table_add(visited, key);
+        g_ptr_array_add(list, g_steal_pointer(&m));
+      }
+      if (more) {
+        const GhStoreNip29BuzzMessage *last = g_ptr_array_index(rows, rows->len - 1);
+        g_free(after);
+        after = g_strdup(last->event_id);
+      }
+    } while (more && queue->len < THREAD_MAX_ROWS && pages < THREAD_MAX_ROWS);
+  }
+  for (guint i = 0; i < list->len; i++) {
+    const gchar *parent = gh_message_get_buzz_parent(g_ptr_array_index(list, i));
+    if (parent && !g_hash_table_contains(visited, parent))
+      *partial = TRUE;
+  }
+  *partial |= queue->len == THREAD_MAX_ROWS || pages == THREAD_MAX_ROWS;
+  g_ptr_array_sort_with_data(list, thread_order, (gpointer)root);
+  return g_steal_pointer(&list);
+}
+
+typedef struct {
+  GhRelayScope *scope;
+  GSource *cancel;
+  GPtrArray *queue, *page;
+  GHashTable *visited;
+  guint anchor, end, requests, count, limit;
+  gint64 oldest, until, snapshot;
+  gboolean lookup_root;
+} ThreadRead;
+
+static void
+thread_close_scope(ThreadRead *read)
+{
+  if (read->scope) {
+    GhRelayScope *scope = g_steal_pointer(&read->scope);
+    gh_relay_scope_cancel(scope);
+    gh_relay_scope_unref(scope);
+  }
+}
+
+static void
+thread_read_free(gpointer data)
+{
+  ThreadRead *read = data;
+  thread_close_scope(read);
+  if (read->cancel) {
+    g_source_destroy(read->cancel);
+    g_source_unref(read->cancel);
+  }
+  g_hash_table_unref(read->visited);
+  g_ptr_array_unref(read->queue);
+  g_ptr_array_unref(read->page);
+  g_free(read);
+}
+
+static void
+thread_finish(GhNip29Room *room, GError *error)
+{
+  g_autoptr(GTask) task = g_steal_pointer(&room->thread_read);
+  if (!task) {
+    g_clear_error(&error);
+    return;
+  }
+  ThreadRead *read = g_task_get_task_data(task);
+  thread_close_scope(read);
+  if (read->cancel)
+    g_source_destroy(read->cancel);
+  if (error)
+    g_task_return_error(task, error);
+  else
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+thread_cancel(GhNip29Room *room)
+{
+  if (room->thread_read)
+    thread_finish(room, g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CANCELLED, "Thread read cancelled"));
+}
+
+static gboolean
+thread_caller_cancelled(GCancellable *cancel, gpointer data)
+{
+  (void)cancel;
+  thread_cancel(data);
+  return G_SOURCE_REMOVE;
+}
+
+static void thread_next(GhNip29Room *room);
+
+static void
+thread_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
+{
+  GhNip29Room *room = data;
+  if (!room->thread_read || !room->service || !room->buzz_access)
+    return;
+  g_autoptr(GTask) task = g_object_ref(room->thread_read);
+  ThreadRead *read = g_task_get_task_data(task);
+  if (read->scope != scope)
+    return;
+  GCancellable *cancel = g_task_get_cancellable(task);
+  if (cancel && g_cancellable_is_cancelled(cancel)) {
+    thread_cancel(room);
+    return;
+  }
+  const gchar *root = g_ptr_array_index(read->queue, 0);
+  if (update->notice == GH_RELAY_NOTICE_EVENT && update->stored) {
+    if (++read->count > (read->lookup_root ? 1 : read->limit)) {
+      thread_finish(room, g_error_new_literal(G_IO_ERROR, G_IO_ERROR_PARTIAL_INPUT, "Thread page exceeded its limit"));
+      return;
+    }
+    g_autoptr(GhMessage) m = room_new_message(room, update->event_json, NULL);
+    if (!m || !gh_message_is_signed(m) || g_strcmp0(gh_message_get_room_id(m), room->room_id) != 0)
+      return;
+    gint64 at = gh_message_get_created_at(m);
+    if (at > read->until)
+      return;
+    read->oldest = MIN(read->oldest, at);
+    if (read->lookup_root) {
+      if (g_str_equal(gh_message_get_rumor_id(m), root) && !gh_message_get_buzz_parent(m))
+        g_ptr_array_add(read->page, g_steal_pointer(&m));
+    } else {
+      for (guint i = read->anchor; i < read->end; i++)
+        if (thread_child(m, root, g_ptr_array_index(read->queue, i))) {
+          g_ptr_array_add(read->page, g_steal_pointer(&m));
+          break;
+        }
+    }
+    return;
+  }
+  if (update->notice == GH_RELAY_NOTICE_AUTH_REFUSED) {
+    g_autoptr(GhNip29Service) service = g_object_ref(room->service);
+    thread_finish(room, g_error_new_literal(G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Thread sign-in refused"));
+    g_signal_emit(service, managed_auth_refused, 0, room_relay(room), update->detail);
+    return;
+  }
+  if (update->notice == GH_RELAY_NOTICE_CLOSED || update->notice == GH_RELAY_NOTICE_DISCONNECTED ||
+      update->notice == GH_RELAY_NOTICE_ERROR ||
+      (update->notice == GH_RELAY_NOTICE_EOSE && (update->incomplete || !update->authenticated))) {
+    thread_finish(room, g_error_new_literal(G_IO_ERROR, G_IO_ERROR_PARTIAL_INPUT, "Thread history interrupted"));
+    return;
+  }
+  if (update->notice != GH_RELAY_NOTICE_EOSE)
+    return;
+  thread_close_scope(read);
+  GhNip29Service *self = room->service;
+  for (guint i = 0; i < read->page->len && room->thread_read == task; i++) {
+    if (cancel && g_cancellable_is_cancelled(cancel)) {
+      thread_cancel(room);
+      return;
+    }
+    GhMessage *m = g_ptr_array_index(read->page, i);
+    const gchar *id = gh_message_get_rumor_id(m);
+    gh_message_mark_buzz_history(m);
+    g_autoptr(GError) error = NULL;
+    GhConversationAddResult added = gh_conversation_store_admit(self->conversations, m, id, &error);
+    if (room->thread_read != task)
+      return;
+    if (added == GH_CONVERSATION_ADD_FAILED || added == GH_CONVERSATION_ADD_REJECTED) {
+      thread_finish(room, error ? g_steal_pointer(&error) :
+        g_error_new_literal(G_IO_ERROR, G_IO_ERROR_FAILED, "Could not store thread history"));
+      return;
+    }
+    if (added != GH_CONVERSATION_ADD_HIDDEN && !g_hash_table_contains(read->visited, id)) {
+      gchar *key = g_strdup(id);
+      g_ptr_array_add(read->queue, key);
+      g_hash_table_add(read->visited, key);
+    }
+  }
+  if (read->lookup_root) {
+    read->lookup_root = FALSE;
+  } else if (read->count < read->limit) {
+    read->anchor = read->end;
+    read->end = read->anchor;
+    read->until = read->snapshot;
+  } else if (read->oldest < read->until) {
+    /* Inclusive cursor: never skip unseen rows sharing the boundary second. */
+    read->until = read->oldest;
+  } else {
+    thread_finish(room, g_error_new_literal(G_IO_ERROR, G_IO_ERROR_PARTIAL_INPUT, "Thread page cannot advance safely"));
+    return;
+  }
+  thread_next(room);
+}
+
+static void
+thread_next(GhNip29Room *room)
+{
+  GhNip29Service *self = room->service;
+  ThreadRead *read = g_task_get_task_data(room->thread_read);
+  GCancellable *cancel = g_task_get_cancellable(room->thread_read);
+  if (!self || !running(self) || !room->buzz_access || (cancel && g_cancellable_is_cancelled(cancel))) {
+    thread_cancel(room);
+    return;
+  }
+  if (read->anchor == read->queue->len) {
+    thread_finish(room, NULL);
+    return;
+  }
+  if (++read->requests > THREAD_MAX_REQS || read->queue->len >= THREAD_MAX_ROWS) {
+    thread_finish(room, g_error_new_literal(G_IO_ERROR, G_IO_ERROR_PARTIAL_INPUT, "Thread history budget reached"));
+    return;
+  }
+  g_ptr_array_set_size(read->page, 0);
+  read->oldest = G_MAXINT64;
+  read->count = 0;
+  const gchar *anchor = g_ptr_array_index(read->queue, read->anchor);
+  NostrFilters *filters = nostr_filters_new();
+  NostrFilter *filter = nostr_filter_new();
+  int kinds[] = { NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE, GH_BUZZ_KIND_RICH };
+  nostr_filter_set_kinds(filter, kinds, G_N_ELEMENTS(kinds));
+  nostr_filter_tags_append(filter, "h", room_group_id(room), NULL);
+  if (read->lookup_root)
+    nostr_filter_set_ids(filter, &anchor, 1);
+  else {
+    if (read->end == read->anchor)
+      read->end = MIN(read->queue->len, read->anchor + THREAD_BATCH);
+    for (guint i = read->anchor; i < read->end; i++)
+      nostr_filter_tags_append(filter, "e", g_ptr_array_index(read->queue, i), NULL);
+  }
+  nostr_filter_set_until_i64(filter, read->until);
+  nostr_filter_set_limit(filter, read->lookup_root ? 1 : read->limit);
+  nostr_filters_add(filters, filter);
+  nostr_filter_free(filter);
+  GhRelayScope *scope = self->custom_scope
+    ? gh_relay_scope_new_with_transport(self->generation, filters, &self->scope_transport,
+                                        self->scope_data, thread_scope_update, room)
+    : gh_relay_scope_new(self->generation, filters, thread_scope_update, room);
+  read->scope = scope;
+  if (self->custom_scope && self->has_scope_auth)
+    gh_relay_scope_set_auth_transport(scope, &self->scope_auth);
+  g_autoptr(GError) error = NULL;
+  if (!gh_relay_scope_add_url(scope, room_relay(room), &error) ||
+      !gh_relay_scope_set_url_address_user_selected(scope, room_relay(room), TRUE, &error) ||
+      !gh_auth_policy_apply_scope(self->policy, scope, gh_buzz_workspace_auth_purpose(), room_relay(room), &error)) {
+    thread_finish(room, g_steal_pointer(&error));
+    return;
+  }
+  gh_relay_scope_require_authenticated_events(scope);
+  gh_relay_scope_start(scope);
+}
+
+void
+gh_nip29_room_load_thread_async(GhNip29Room *room, const gchar *root, GCancellable *cancel,
+                                GAsyncReadyCallback callback, gpointer data)
+{
+  g_return_if_fail(GH_IS_NIP29_ROOM(room));
+  g_autoptr(GTask) task = g_task_new(room, cancel, callback, data);
+  if (!room->service || !room->buzz_access || !root || strlen(root) != 64 ||
+      strspn(root, "0123456789abcdef") != 64) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid thread scope");
+    return;
+  }
+  thread_cancel(room);
+  ThreadRead *read = g_new0(ThreadRead, 1);
+  read->queue = g_ptr_array_new_with_free_func(g_free);
+  read->visited = g_hash_table_new(g_str_hash, g_str_equal);
+  read->page = g_ptr_array_new_with_free_func(g_object_unref);
+  read->lookup_root = TRUE;
+  read->limit = room_history_limit(room, THREAD_PAGE);
+  read->until = read->snapshot = now_unix(room->service) + GH_NIP29_MAX_FUTURE_SKEW_SECONDS;
+  g_ptr_array_add(read->queue, g_strdup(root));
+  g_hash_table_add(read->visited, g_ptr_array_index(read->queue, 0));
+  g_task_set_task_data(task, read, thread_read_free);
+  room->thread_read = g_steal_pointer(&task);
+  if (cancel) {
+    read->cancel = g_cancellable_source_new(cancel);
+    g_source_set_callback(read->cancel, G_SOURCE_FUNC(thread_caller_cancelled), room, NULL);
+    g_source_attach(read->cancel, g_task_get_context(room->thread_read));
+  }
+  thread_next(room);
+}
+
+gboolean
+gh_nip29_room_load_thread_finish(GhNip29Room *room, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, room), FALSE);
+  return g_task_propagate_boolean(G_TASK(result), error);
 }
 
 static gboolean
@@ -2809,11 +3323,15 @@ history_start_page(GhNip29Room *room)
   NostrFilter *filter = nostr_filter_new();
   int kinds[] = { NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE, NOSTR_KIND_SIMPLE_GROUP_THREADED_REPLY,
                   NOSTR_KIND_SIMPLE_GROUP_THREAD, NOSTR_KIND_SIMPLE_GROUP_REPLY };
-  nostr_filter_set_kinds(filter, kinds, room->buzz_managed ? 1 : G_N_ELEMENTS(kinds));
+  int buzz_kinds[] = { NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE, GH_BUZZ_KIND_RICH };
+  if (room->buzz_managed)
+    nostr_filter_set_kinds(filter, buzz_kinds, G_N_ELEMENTS(buzz_kinds));
+  else
+    nostr_filter_set_kinds(filter, kinds, G_N_ELEMENTS(kinds));
   nostr_filter_tags_append(filter, "h", room_group_id(room), NULL);
   if (until > 0)
     nostr_filter_set_until_i64(filter, until);
-  nostr_filter_set_limit(filter, GH_NIP29_SERVICE_PAGE_LIMIT);
+  nostr_filter_set_limit(filter, room_history_limit(room, GH_NIP29_SERVICE_PAGE_LIMIT));
   nostr_filters_add(filters, filter);
   nostr_filter_free(filter);
   GhRelayScope *scope = self->custom_scope
@@ -2917,6 +3435,7 @@ gh_nip29_service_forget(GhNip29Service *self, GhNip29Room *room, GError **error)
   if (g_ptr_array_find(self->rooms, room, &position)) {
     g_hash_table_remove(self->by_key, room->key);
     g_hash_table_remove(self->by_room_id, room->room_id);
+    thread_cancel(room);
     room->service = NULL;
     room_show(self, room, FALSE);
     g_ptr_array_remove_index(self->rooms, position);
@@ -2945,6 +3464,7 @@ managed_hide(GhNip29Service *self, GhNip29Room *room)
   room->buzz_join_id[0] = 0;
   gboolean had_access = room->buzz_access;
   room->buzz_access = FALSE;
+  thread_cancel(room);
   history_close(room);
   room_set_read(room, GH_NIP29_READ_IDLE, NULL);
   gh_conversation_store_remove(self->conversations, room->room_id);
@@ -3463,6 +3983,7 @@ gh_nip29_service_dispose(GObject *object)
   for (guint i = 0; self->rooms && i < self->rooms->len; i++) {
     GhNip29Room *room = g_ptr_array_index(self->rooms, i);
     history_close(room);
+    thread_cancel(room);
     room_save_flush(room); /* the store is still open (see the header) */
     room->service = NULL;
   }
