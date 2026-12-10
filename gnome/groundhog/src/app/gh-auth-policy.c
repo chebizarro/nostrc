@@ -27,6 +27,7 @@ static const struct {
   [GH_AUTH_PURPOSE_RECIPIENT_WRAP] = { "recipient-wrap", GH_RELAY_AUTH_EPHEMERAL },
   [GH_AUTH_PURPOSE_SELF_WRAP] = { "self-wrap", GH_RELAY_AUTH_ACCOUNT },
   [GH_AUTH_PURPOSE_GROUP] = { "group", GH_RELAY_AUTH_ACCOUNT },
+  [GH_AUTH_PURPOSE_BUZZ_WORKSPACE] = { "buzz-workspace", GH_RELAY_AUTH_ACCOUNT },
     [GH_AUTH_PURPOSE_MLS_ROUTING] = { "mls-routing", GH_RELAY_AUTH_EPHEMERAL },
   [GH_AUTH_PURPOSE_PUBLIC_POST] = { "public-post", GH_RELAY_AUTH_EPHEMERAL },
   [GH_AUTH_PURPOSE_OWN_PRIVATE_SYNC_READ] = { "own-private-sync-read", GH_RELAY_AUTH_ACCOUNT },
@@ -122,7 +123,9 @@ gh_auth_policy_apply_scope(GhAuthPolicy *self, GhRelayScope *scope, GhAuthPurpos
 {
   g_return_val_if_fail(GH_IS_AUTH_POLICY(self), FALSE);
   g_return_val_if_fail(scope != NULL && url != NULL, FALSE);
-  if (!gh_relay_scope_set_url_address_trusted(scope, url, account_owned_destination(purpose), error))
+  if (!gh_relay_scope_set_url_address_trusted(scope, url, account_owned_destination(purpose), error) ||
+      !gh_relay_scope_set_url_address_user_selected(scope, url,
+                                                    purpose == GH_AUTH_PURPOSE_BUZZ_WORKSPACE, error))
     return FALSE;
   GhRelayAuthMode mode = gh_auth_policy_decide(purpose);
   if (mode != GH_RELAY_AUTH_ACCOUNT)
@@ -139,7 +142,9 @@ gh_auth_policy_apply_publish(GhAuthPolicy *self, GhRelayPublish *publish, GhAuth
 {
   g_return_val_if_fail(GH_IS_AUTH_POLICY(self), FALSE);
   g_return_val_if_fail(publish != NULL && url != NULL, FALSE);
-  if (!gh_relay_publish_set_url_address_trusted(publish, url, account_owned_destination(purpose), error))
+  if (!gh_relay_publish_set_url_address_trusted(publish, url, account_owned_destination(purpose), error) ||
+      !gh_relay_publish_set_url_address_user_selected(publish, url,
+                                                    purpose == GH_AUTH_PURPOSE_BUZZ_WORKSPACE, error))
     return FALSE;
   GhRelayAuthMode mode = gh_auth_policy_decide(purpose);
   if (mode != GH_RELAY_AUTH_ACCOUNT)

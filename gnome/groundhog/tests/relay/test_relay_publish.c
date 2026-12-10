@@ -23,6 +23,7 @@ typedef struct {
   GhRelayPublishOutcome outcome;
   GhRelayOkPrefix prefix;
   gchar *message;
+  gchar *auth_refusal_detail;
 } ResultCopy;
 
 static void
@@ -31,6 +32,7 @@ result_copy_free(gpointer data)
   ResultCopy *copy = data;
   g_free(copy->url);
   g_free(copy->message);
+  g_free(copy->auth_refusal_detail);
   g_free(copy);
 }
 
@@ -77,6 +79,7 @@ on_update(GhRelayPublish *publish, const GhRelayPublishResult *result,
   copy->outcome = result->outcome;
   copy->prefix = result->prefix;
   copy->message = g_strdup(result->message);
+  copy->auth_refusal_detail = g_strdup(result->auth_refusal_detail);
   g_ptr_array_add(fixture->results, copy);
   if (fixture->cancel_in_update)
     gh_relay_publish_cancel(publish);
@@ -705,29 +708,43 @@ test_auth_failures_are_auth_required(void)
     ok_auth_required(publish);
     iterate_until(&fixture.base.results->len, 1);
     assert_auth_required(&fixture);
+    g_assert_null(result_at(&fixture.base, 0)->auth_refusal_detail);
     g_assert_cmpuint(fixture.sent_auth->len, ==, 0);
     g_assert_cmpuint(fixture.resends, ==, 0);
     gh_relay_publish_unref(publish);
     auth_fixture_clear(&fixture);
   }
 
-  const GhRelayAuthMode refused_modes[] = { GH_RELAY_AUTH_ACCOUNT, GH_RELAY_AUTH_EPHEMERAL };
-  for (gsize i = 0; i < G_N_ELEMENTS(refused_modes); i++) {
+  const struct {
+    GhRelayAuthMode mode;
+    const gchar *reason;
+    gboolean evidence;
+  } cases[] = {
+    { GH_RELAY_AUTH_ACCOUNT, "restricted: not a relay member", TRUE },
+    { GH_RELAY_AUTH_EPHEMERAL, "restricted: not a relay member", TRUE },
+    { GH_RELAY_AUTH_ACCOUNT, "auth-required: authentication already failed", FALSE },
+    { GH_RELAY_AUTH_EPHEMERAL, "auth-required: already authenticated", FALSE },
+  };
+  for (gsize i = 0; i < G_N_ELEMENTS(cases); i++) {
     AuthFixture refused;
     GhRelayPublish *publish = auth_publish_new(&refused, json, FAKE_SIGN_OK,
-                                               refused_modes[i]);
+                                               cases[i].mode);
     gh_relay_publish_auth_challenge(publish, AUTH_URL, "challenge");
     ok_auth_required(publish);
     iterate_until(&refused.sent_auth->len, 1);
     g_autofree gchar *id = last_auth_id(&refused, "challenge");
-    gh_relay_publish_ok(publish, AUTH_URL, id, FALSE, "restricted: not a member");
+    gh_relay_publish_ok(publish, AUTH_URL, OTHER_ID, FALSE, "unrelated OK");
+    g_assert_cmpuint(refused.base.results->len, ==, 0);
+    gh_relay_publish_ok(publish, AUTH_URL, id, FALSE, cases[i].reason);
     assert_auth_required(&refused);
-    g_assert_nonnull(strstr(result_at(&refused.base, 0)->message, "restricted: not a member"));
+    ResultCopy *result = result_at(&refused.base, 0);
+    g_assert_nonnull(strstr(result->message, cases[i].reason));
+    g_assert_cmpstr(result->auth_refusal_detail, ==, cases[i].evidence ? cases[i].reason : NULL);
     g_assert_cmpuint(refused.resends, ==, 0);
     drain_pending();
     g_assert_cmpuint(refused.sent_auth->len, ==, 1);
     g_assert_cmpuint(refused.signer.calls, ==,
-                     refused_modes[i] == GH_RELAY_AUTH_ACCOUNT ? 1 : 0);
+                     cases[i].mode == GH_RELAY_AUTH_ACCOUNT ? 1 : 0);
     gh_relay_publish_unref(publish);
     auth_fixture_clear(&refused);
   }

@@ -9,6 +9,8 @@ typedef struct {
   guint events;
   guint closed;
   guint auth;
+  guint auth_refused;
+  gchar *auth_refusal_reason;
   gchar *eose_url;
   gchar *closed_reason;
 } WireUpdates;
@@ -29,6 +31,13 @@ on_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
   }
   if (update->notice == GH_RELAY_NOTICE_AUTH)
     updates->auth++;
+  if (update->notice == GH_RELAY_NOTICE_AUTH_REFUSED) {
+    g_assert_false(update->accepted);
+    g_assert_cmpuint(strlen(update->event_id), ==, 64);
+    updates->auth_refused++;
+    g_free(updates->auth_refusal_reason);
+    updates->auth_refusal_reason = g_strdup(update->detail);
+  }
   if (update->notice == GH_RELAY_NOTICE_CLOSED) {
     updates->closed++;
     g_free(updates->closed_reason);
@@ -307,6 +316,7 @@ wire_updates_clear(WireUpdates *updates)
 {
   g_free(updates->eose_url);
   g_free(updates->closed_reason);
+  g_free(updates->auth_refusal_reason);
 }
 
 /* ACCOUNT on the account's own relay: the refused REQ is served after one
@@ -380,17 +390,21 @@ test_wire_auth_failures_surface_closed(void)
   static const struct {
     GhRelayAuthMode mode;
     FakeSignMode sign;
-    gboolean refuse_auth;
+    const gchar *refusal;
+    gboolean evidence;
     guint auth_frames;
     guint sign_calls;
   } cases[] = {
-    { GH_RELAY_AUTH_ACCOUNT, FAKE_SIGN_DENY, FALSE, 0, 1 },
-    { GH_RELAY_AUTH_ACCOUNT, FAKE_SIGN_WRONG_CHALLENGE, FALSE, 0, 1 },
-    { GH_RELAY_AUTH_EPHEMERAL, FAKE_SIGN_OK, TRUE, 1, 0 },
-    { GH_RELAY_AUTH_NONE, FAKE_SIGN_OK, FALSE, 0, 0 },
+    { GH_RELAY_AUTH_ACCOUNT, FAKE_SIGN_DENY, NULL, FALSE, 0, 1 },
+    { GH_RELAY_AUTH_ACCOUNT, FAKE_SIGN_WRONG_CHALLENGE, NULL, FALSE, 0, 1 },
+    { GH_RELAY_AUTH_EPHEMERAL, FAKE_SIGN_OK, "restricted: not a relay member", TRUE, 1, 0 },
+    { GH_RELAY_AUTH_EPHEMERAL, FAKE_SIGN_OK, "auth-required: authentication already failed", FALSE, 1, 0 },
+    { GH_RELAY_AUTH_EPHEMERAL, FAKE_SIGN_OK, "auth-required: already authenticated", FALSE, 1, 0 },
+    { GH_RELAY_AUTH_NONE, FAKE_SIGN_OK, NULL, FALSE, 0, 0 },
   };
   for (gsize i = 0; i < G_N_ELEMENTS(cases); i++) {
-    WireRelay relay = { .require_auth = TRUE, .refuse_auth = cases[i].refuse_auth };
+    WireRelay relay = { .require_auth = TRUE, .refuse_auth = cases[i].refusal != NULL,
+                        .auth_refusal_reason = cases[i].refusal };
     relay_init(&relay);
     WireUpdates updates = {0};
     FakeSigner fake = { .mode = cases[i].sign };
@@ -398,6 +412,8 @@ test_wire_auth_failures_surface_closed(void)
     wait_for_count(&updates.closed, 1);
     g_assert_cmpstr(updates.closed_reason, ==, "auth-required: members only");
     g_assert_cmpuint(relay.auth_frames, ==, cases[i].auth_frames);
+    g_assert_cmpuint(updates.auth_refused, ==, cases[i].evidence ? 1 : 0);
+    g_assert_cmpstr(updates.auth_refusal_reason, ==, cases[i].evidence ? cases[i].refusal : NULL);
     g_assert_cmpuint(relay.auth_ok, ==, 0);
     g_assert_cmpuint(relay.reqs, ==, 1);
     g_assert_cmpuint(updates.eoses, ==, 0);

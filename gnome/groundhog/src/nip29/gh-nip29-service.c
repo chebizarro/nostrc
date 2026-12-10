@@ -1304,6 +1304,8 @@ on_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
   case GH_RELAY_NOTICE_EVENT:
     relay_event(relay, update->event_json, update->backfill);
     return;
+  case GH_RELAY_NOTICE_AUTH_REFUSED:
+    return; /* Generic groups keep using the existing CLOSED state. */
   default:
     break;
   }

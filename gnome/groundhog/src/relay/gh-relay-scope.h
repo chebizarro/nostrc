@@ -120,15 +120,17 @@ typedef enum {
   GH_RELAY_NOTICE_AUTH,
   GH_RELAY_NOTICE_OK,
   GH_RELAY_NOTICE_DISCONNECTED,
-  GH_RELAY_NOTICE_ERROR
+  GH_RELAY_NOTICE_ERROR,
+  GH_RELAY_NOTICE_AUTH_REFUSED /* first matched terminal AUTH OK false on this connection */
 } GhRelayNotice;
 
 typedef struct {
   GhRelayNotice notice;
   const gchar *url;
   const gchar *event_json; /* EVENT only; valid only during callback */
-  const gchar *event_id;   /* EVENT or OK; valid only during callback */
-  const gchar *detail;     /* CLOSED, AUTH, OK or ERROR */
+  const gchar *event_id;   /* EVENT, OK or AUTH_REFUSED; valid only during callback */
+  const gchar *detail;     /* CLOSED, AUTH, OK, ERROR or raw AUTH_REFUSED message;
+                            * nullable, valid only during callback */
   gboolean accepted;       /* relay-local OK, never upstream delivery */
   gboolean backfill;       /* EVENT received before this URL's EOSE */
   gboolean stored;         /* EVENT of a stored answer: the live REQ's before its own
@@ -291,6 +293,10 @@ void gh_relay_scope_auth_challenge(GhRelayScope *scope, const gchar *url,
 gboolean gh_relay_scope_set_url_address_trusted(GhRelayScope *self, const gchar *url,
                                                   gboolean trusted, GError **error);
 gboolean gh_relay_scope_url_address_trusted(const GhRelayScope *self, const gchar *url);
+/* Unlike address_trusted, local access follows allow-local-network. */
+gboolean gh_relay_scope_set_url_address_user_selected(GhRelayScope *self, const gchar *url,
+                                              gboolean selected, GError **error);
+gboolean gh_relay_scope_url_address_user_selected(const GhRelayScope *self, const gchar *url);
 
 G_END_DECLS
 #endif

@@ -1,4 +1,5 @@
 #include "gh-relay-net.h"
+#include "gh-net-http.h"
 #include "gh-relay-soup.h"
 #include "gh-relay-deny-policy.h"
 
@@ -7,6 +8,7 @@ typedef struct {
   GhNetSession *session;
   GMainContext *context;       /* owning context */
   gboolean publish_side;
+  gboolean user_selected;      /* honors live local-network setting */
   GhRelayScope *scope;         /* borrowed; the scope closes us first */
   GhRelayPublish *publish;     /* borrowed; the publish closes us first */
   const NostrFilters *filters; /* the scope's, borrowed like the scope */
@@ -21,7 +23,7 @@ typedef struct {
 
 static GMutex lock;            /* installed, registry */
 static GhNetSession *installed;
-static gulong changed_handler;
+static gulong changed_handler, local_network_handler;
 static gulong policy_handler;
 static GPtrArray *registry;    /* NetHandle, borrowed; live until closed */
 
@@ -110,7 +112,26 @@ open_inner(NetHandle *handle, GError **error)
     gh_net_host_is_loopback(g_uri_get_host(parsed));
 #endif
   gboolean public_only = mode != GH_NET_MODE_TOR && !trusted && !fixture;
-  if (mode != GH_NET_MODE_TOR && !public_only) {
+  if (handle->user_selected) {
+    gboolean allow_local = gh_net_session_allows_local_network(handle->session);
+    g_autoptr(GUri) uri = g_uri_parse(handle->url, G_URI_FLAGS_NONE, NULL);
+    const gchar *host = g_uri_get_host(uri);
+    if (g_str_equal(g_uri_get_scheme(uri), "ws") && !gh_net_host_is_onion(host)) {
+      g_autoptr(GInetAddress) literal = g_inet_address_new_from_string(host);
+      if (!literal || !g_inet_address_get_is_loopback(literal)) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                            "This relay needs TLS; plaintext is only allowed for loopback literals");
+        return FALSE;
+      }
+    }
+    if (!allow_local && gh_net_host_is_local(host)) {
+      g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                          "Local network access is disabled for this relay");
+      return FALSE;
+    }
+    public_only = mode != GH_NET_MODE_TOR && !allow_local;
+  }
+  if (!handle->user_selected && mode != GH_NET_MODE_TOR && !public_only) {
     handle->inner_soup = FALSE;
     handle->inner = handle->publish_side
       ? gh_relay_publish_gnostr_transport.open(handle->publish, handle->url,
@@ -186,15 +207,29 @@ rebuild(gpointer data)
   return G_SOURCE_REMOVE;
 }
 
+static gboolean
+rebuild_for_local_network(gpointer data)
+{
+  NetHandle *handle = data;
+  if (!handle->closed)
+    close_inner(handle);
+  return rebuild(handle);
+}
+
 static void
 on_session_changed(GhNetSession *session, gpointer data)
 {
-  (void)data;
+  gboolean local_only = GPOINTER_TO_INT(data);
+  /* Widening the policy does not invalidate any socket. A caller can
+   * explicitly reopen a relay it could not reach under the previous policy. */
+  if (local_only && (gh_net_session_get_mode(session) == GH_NET_MODE_TOR ||
+                     gh_net_session_allows_local_network(session)))
+    return;
   g_autoptr(GPtrArray) handles = g_ptr_array_new_with_free_func(net_unref);
   g_mutex_lock(&lock);
   for (guint i = 0; registry && i < registry->len; i++) {
     NetHandle *handle = g_ptr_array_index(registry, i);
-    if (handle->session == session)
+    if (handle->session == session && (!local_only || handle->user_selected))
       g_ptr_array_add(handles, net_ref(handle));
   }
   g_mutex_unlock(&lock);
@@ -208,7 +243,8 @@ on_session_changed(GhNetSession *session, gpointer data)
       close_inner(handle);
     GSource *source = g_idle_source_new();
     g_source_set_priority(source, G_PRIORITY_DEFAULT);
-    g_source_set_callback(source, rebuild, net_ref(handle), net_unref);
+    g_source_set_callback(source, local_only ? rebuild_for_local_network : rebuild,
+                          net_ref(handle), net_unref);
     g_source_attach(source, handle->context);
     g_source_unref(source);
   }
@@ -245,15 +281,20 @@ gh_relay_net_install(GhNetSession *session)
   g_mutex_lock(&lock);
   GhNetSession *old = installed;
   gulong old_handler = changed_handler;
+  gulong old_local_handler = local_network_handler;
   installed = session ? g_object_ref(session) : NULL;
   changed_handler = session ? g_signal_connect(session, "changed",
                                                G_CALLBACK(on_session_changed), NULL)
                             : 0;
+  local_network_handler = session ?
+    g_signal_connect(session, "local-network-changed", G_CALLBACK(on_session_changed),
+                     GINT_TO_POINTER(TRUE)) : 0;
   if (!registry)
     registry = g_ptr_array_new();
   g_mutex_unlock(&lock);
   if (old) {
     g_signal_handler_disconnect(old, old_handler);
+    g_signal_handler_disconnect(old, old_local_handler);
     g_object_unref(old);
   }
   gh_relay_scope_set_default_transport(session ? &gh_relay_net_transport : NULL,
@@ -327,6 +368,7 @@ net_scope_open(GhRelayScope *scope, const gchar *url, const NostrFilters *filter
   if (!handle)
     return NULL;
   handle->scope = scope;
+  handle->user_selected = gh_relay_scope_url_address_user_selected(scope, url);
   handle->filters = filters;
   if (!policy_allowed(handle, NULL)) {
     register_or_drop(handle, TRUE);
@@ -394,6 +436,7 @@ net_publish_open(GhRelayPublish *publish, const gchar *url, const gchar *event_j
     return NULL;
   handle->publish_side = TRUE;
   handle->publish = publish;
+  handle->user_selected = gh_relay_publish_url_address_user_selected(publish, url);
   handle->event_json = g_strdup(event_json);
   return register_or_drop(handle, open_inner(handle, error));
 }

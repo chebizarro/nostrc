@@ -56,7 +56,8 @@ static (§8.2 G01, §7.2, §7.11, PT-1, PT-4c, PT-9, PT-11):
                         purposes that sign in as the account
                         (GH_AUTH_PURPOSE_OWN_INBOX_READ, _OWN_LIST_PUBLISH,
                         _SELF_WRAP, _GROUP) only in ACCOUNT_PURPOSE_FILES,
-                        each listed with its §4.3 purpose. (§4.3, §4.4 R1)
+                        each listed with its §4.3 purpose. Workspace AUTH has a separate
+                        file restriction, not the generic group allowlist.
   account-auth-setter   Inside those files too, the calls that set a URL's
                         NIP-42 identity or hand out the account signer
                         (gh_relay_{scope,publish}_set_url_auth,
@@ -661,6 +662,10 @@ def check_sources(tree):
                               lambda s: f"{s} signs in as the account: only for a purpose "
                                         "§4.4 R1 allows; add the file to ACCOUNT_PURPOSE_FILES "
                                         "with its §4.3 purpose")
+        if not rel.startswith("src/app/gh-auth-policy."):
+            found += find_all("auth-policy", rel, code, re.compile(r"\bGH_AUTH_PURPOSE_BUZZ_WORKSPACE\b"),
+                              lambda s: f"{s} needs a confirmed Workspace record; only its "
+                                        "definition is allowed until the admission entrypoint exists")
         if rel != NIP46_CLIENT_AUTH_SOURCE:
             for match in SIGNER_CONTROL_RE.finditer(code):
                 owner = "src/relay/gh-relay-" + ("scope" if "scope" in match.group() else "publish")
@@ -1613,6 +1618,9 @@ MUTATIONS = [
     M("auth-policy-lookup-own-inbox", {"auth-policy"},
       [append("src/app/gh-inbox-lookup.c",
               "static const int purpose = GH_AUTH_PURPOSE_OWN_INBOX_READ;\n")]),
+    M("auth-policy-group-cannot-use-buzz-workspace", {"auth-policy"},
+      [append("src/nip29/gh-nip29-service.c",
+              "static const int purpose = GH_AUTH_PURPOSE_BUZZ_WORKSPACE;\n")]),
     M("auth-policy-ui-group", {"auth-policy"},
       [append("src/ui/gh-group-view.c", "static const int purpose = GH_AUTH_PURPOSE_GROUP;\n")]),
     M("auth-policy-own-discovery-as-account", {"auth-policy"},
