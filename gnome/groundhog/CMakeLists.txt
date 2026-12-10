@@ -55,6 +55,7 @@ set(GROUNDHOG_DATA ${CMAKE_CURRENT_SOURCE_DIR}/data)
 # groundhog-update-ui target regenerates them on request.
 set(GROUNDHOG_BLUEPRINTS
   gh-window gh-sidebar-page gh-content-page gh-onboarding-view gh-onboarding-row gh-account-ui
+  gh-buzz-workspaces-page gh-buzz-workspace-page gh-buzz-add-dialog gh-buzz-invite-dialog
   gh-nip46-pair-dialog
   gh-conversation-row gh-shortcuts-window
   gh-conversation-section gh-timeline-row
@@ -3025,6 +3026,10 @@ if (TARGET groundhog-nip29-service AND TARGET groundhog-conversation-ui AND
   if (TARGET groundhog-account-store AND GROUNDHOG_OUTBOX_SOURCES AND
       TARGET groundhog-new-message)
     # Beside gh-send-ui.c (G13), whose delegate it sets.
+    add_library(groundhog-buzz-ui STATIC src/ui/gh-buzz-ui.c)
+    target_link_libraries(groundhog-buzz-ui PUBLIC groundhog-group-ui)
+    target_compile_options(groundhog-buzz-ui PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(groundhog PRIVATE groundhog-buzz-ui)
     target_sources(groundhog PRIVATE src/ui/gh-group-ui.c)
     target_link_libraries(groundhog PRIVATE groundhog-group-ui)
     target_compile_definitions(groundhog PRIVATE GROUNDHOG_HAVE_GROUP_UI=1)
@@ -3072,6 +3077,14 @@ if (TARGET groundhog-nip29-service AND TARGET groundhog-conversation-ui AND
 else()
   message(STATUS "Groundhog NIP-29 group UI: disabled (needs the NIP-29 service and the "
                  "conversation UI)")
+endif()
+# Use the same isolated signer/store/relay fixture as the W3 service checks.
+if (TARGET groundhog-buzz-ui AND TARGET test-groundhog-nip29-service AND NOT GROUNDHOG_WITHOUT_TOR)
+  target_link_libraries(test-groundhog-nip29-service PRIVATE groundhog-buzz-ui)
+  target_compile_definitions(test-groundhog-nip29-service PRIVATE GH_TEST_BUZZ_UI)
+  add_test(NAME groundhog-buzz-ui COMMAND test-groundhog-nip29-service --buzz-gui)
+  set_tests_properties(groundhog-buzz-ui PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
+    ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals;GTK_A11Y=none")
 endif()
 # --- end G20b NIP-29 group UI ---
 # --- W21 encrypted-group UI (nostrc-9xf5, qp24.13 part 2) ---

@@ -78,6 +78,10 @@
     <!-- Compiled from data/ui/*.blp; see CMakeLists.txt. -->
     <file>ui/gh-window.ui</file>
     <file>ui/gh-sidebar-page.ui</file>
+    <file>ui/gh-buzz-workspaces-page.ui</file>
+    <file>ui/gh-buzz-workspace-page.ui</file>
+    <file>ui/gh-buzz-add-dialog.ui</file>
+    <file>ui/gh-buzz-invite-dialog.ui</file>
     <file>ui/gh-content-page.ui</file>
     <file>ui/gh-onboarding-view.ui</file>
     <file>ui/gh-onboarding-row.ui</file>

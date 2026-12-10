@@ -115,6 +115,7 @@ struct _GhBuzzWorkspace {
   gboolean former_access, roster_listed, roster_available, incomplete, removing;
   gboolean round_partial, membership_done, directory_done, reprobe_on_live;
   GhBuzzWorkspaceState state;
+  GhBuzzSignInFailure sign_in_failure;
   GCancellable *cancel;
   GhRelayScope *scopes[N_SCOPES];
   GHashTable *directory, *members, *round_members, *notices, *round_notices, *named, *notice_reads;
@@ -421,6 +422,7 @@ gh_buzz_workspace_auth_refused(GhBuzzWorkspace *self, const gchar *detail)
   } else if (reason == GH_BUZZ_AUTH_FEDERATED_DENIAL) {
     state_set(self, GH_BUZZ_UNSUPPORTED, "This Workspace requires federated sign-in");
   } else {
+    self->sign_in_failure = GH_BUZZ_SIGN_IN_RELAY_REFUSED;
     state_set(self, GH_BUZZ_AUTH_REFUSED, "This relay refused this account's sign-in");
   }
 }
@@ -610,6 +612,7 @@ scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
     GhAuthPolicy *policy = gh_auth_policy_get_for_accounts(self->accounts);
     if (gh_auth_policy_get_account_state(policy, self->record.relay_url) == GH_AUTH_ACCOUNT_STATE_DECLINED) {
       gh_buzz_workspace_suspend(self);
+      self->sign_in_failure = GH_BUZZ_SIGN_IN_SIGNER_DECLINED;
       state_set(self, GH_BUZZ_AUTH_REFUSED, "The signer declined Workspace sign-in");
       return;
     }
@@ -646,6 +649,7 @@ scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
   if (update->notice == GH_RELAY_NOTICE_EOSE) {
     if (!update->authenticated) {
       gh_buzz_workspace_suspend(self);
+      self->sign_in_failure = GH_BUZZ_SIGN_IN_UNCONFIRMED;
       state_set(self, GH_BUZZ_AUTH_REFUSED, "The Workspace did not confirm authenticated access");
       return;
     }
@@ -1189,6 +1193,12 @@ gh_buzz_workspace_lookup_channel_finish(GhBuzzWorkspace *self, GAsyncResult *res
 {
   g_return_val_if_fail(g_task_is_valid(result, self), NULL);
   return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+GhBuzzSignInFailure
+gh_buzz_workspace_get_sign_in_failure(GhBuzzWorkspace *self)
+{
+  return self->sign_in_failure;
 }
 
 static void
