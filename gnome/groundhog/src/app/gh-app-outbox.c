@@ -515,7 +515,7 @@ gh_app_outbox_delete_group_message(GhAppOutbox *self, GhConversation *conversati
 #if GROUNDHOG_HAVE_NIP29
   case GH_CONVERSATION_BACKEND_NIP29:
     if (GH_IS_NIP29_SERVICE(self->nip29)) {
-      GhNip29Room *room = gh_nip29_service_lookup_room(GH_NIP29_SERVICE(self->nip29), room_id);
+      g_autoptr(GhNip29Room) room = gh_nip29_service_lookup_room(GH_NIP29_SERVICE(self->nip29), room_id);
       if (room)
         return gh_nip29_service_delete_message(GH_NIP29_SERVICE(self->nip29), room, message_id,
                                                for_everyone, error);

@@ -837,6 +837,7 @@ struct _GhConversationView {
   GhConversationViewDeleteFunc delete_func;
   gpointer delete_data;
   GDestroyNotify delete_destroy;
+  gboolean read_only;
   GhConversationViewCanAskFunc can_ask_func;
   gpointer can_ask_data;
   GDestroyNotify can_ask_destroy;
@@ -3070,7 +3071,7 @@ gh_conversation_view_can_delete_message(GhConversationView *self, GhMessage *mes
   g_return_val_if_fail(GH_IS_CONVERSATION_VIEW(self), FALSE);
   /* Any conversation (groundhog/deletion: NIP-17, encrypted and NIP-29
    * groups alike). */
-  if (!self->delete_func || !self->conversation || !message ||
+  if (self->read_only || !self->delete_func || !self->conversation || !message ||
       g_strcmp0(gh_message_get_account(message),
                 gh_conversation_get_account(self->conversation)) != 0 ||
       !gh_conversation_lookup_message(self->conversation, gh_message_get_rumor_id(message)))
@@ -3161,6 +3162,7 @@ on_delete_response(GhConversationView *self, const gchar *response)
   if (!gh_conversation_view_can_delete_message(self, message, everyone))
     return;
   g_autoptr(GError) error = NULL;
+  gboolean deferred = everyone && gh_message_is_buzz(message);
   if (!self->delete_func(self->conversation, message, everyone, self->delete_data, &error)) {
     g_message("Groundhog could not delete a message: %s",
               error ? error->message : "unknown error");
@@ -3168,7 +3170,8 @@ on_delete_response(GhConversationView *self, const gchar *response)
     announce(self, _("Couldn’t delete the message"), GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH);
     return;
   }
-  const gchar *done = everyone ? _("Deleted. Others were asked to delete it.") : _("Deleted");
+  const gchar *done = deferred ? _("Deletion requested") :
+    everyone ? _("Deleted. Others were asked to delete it.") : _("Deleted");
   show_toast(self, done);
   announce(self, done, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
 }
@@ -3190,7 +3193,7 @@ gboolean
 gh_conversation_view_can_ask(GhConversationView *self)
 {
   g_return_val_if_fail(GH_IS_CONVERSATION_VIEW(self), FALSE);
-  return self->conversation &&
+  return self->conversation && !self->read_only &&
     (!self->can_ask_func || self->can_ask_func(self->conversation, self->can_ask_data));
 }
 
@@ -3199,6 +3202,15 @@ gh_conversation_view_actions_changed(GhConversationView *self)
 {
   g_return_if_fail(GH_IS_CONVERSATION_VIEW(self));
   g_signal_emit(self, signals[SIGNAL_ACTIONS_CHANGED], 0);
+}
+
+void
+gh_conversation_view_set_read_only(GhConversationView *self, gboolean read_only)
+{
+  if (self->read_only == read_only)
+    return;
+  self->read_only = read_only;
+  gh_conversation_view_actions_changed(self);
 }
 
 void

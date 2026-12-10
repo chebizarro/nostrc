@@ -153,6 +153,9 @@ typedef struct {
   GHashTable *groups;       /* id -> Nip29TestGroup */
   GPtrArray *subs;          /* Nip29Sub */
   GPtrArray *received;      /* JSON of every EVENT frame received, in order */
+  gint hold_write_kind;     /* Hold a member write before both OK and echo. */
+  NostrEvent *held_write;
+  SoupWebsocketConnection *held_write_connection;
   GPtrArray *ok_messages;   /* "<kind> <accepted> <message>" per answered EVENT */
   GPtrArray *auth_pubkeys;
   GPtrArray *req_frames;    /* every REQ frame text */
@@ -777,6 +780,12 @@ nip29_on_event(Nip29Relay *relay, SoupWebsocketConnection *connection, NostrEven
       nostr_event_free(event);
       return;
     }
+    if (relay->hold_write_kind == kind) {
+      g_assert_null(relay->held_write);
+      relay->held_write = event;
+      relay->held_write_connection = g_object_ref(connection);
+      return;
+    }
     nip29_store(relay, event);
     nip29_ok(relay, connection, event, TRUE, "");
     return;
@@ -1225,6 +1234,8 @@ nip29_relay_clear(Nip29Relay *relay)
   g_ptr_array_unref(relay->events);
   g_hash_table_unref(relay->groups);
   g_ptr_array_unref(relay->received);
+  g_clear_pointer(&relay->held_write, nostr_event_free);
+  g_clear_object(&relay->held_write_connection);
   g_ptr_array_unref(relay->ok_messages);
   g_ptr_array_unref(relay->auth_pubkeys);
   g_ptr_array_unref(relay->req_frames);

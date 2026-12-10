@@ -1475,6 +1475,7 @@ gh_composer_set_disabled_reason(GhComposer *self, const gchar *reason)
   g_free(self->reason);
   self->reason = g_strdup(reason);
   gtk_label_set_text(self->disabled_reason, reason ? reason : "");
+  gtk_widget_set_sensitive(gtk_stack_get_child_by_name(self->composer_stack, "edit"), !reason);
   gtk_stack_set_visible_child_name(self->composer_stack, reason ? "disabled" : "edit");
   update_state(self);
   update_attach(self);

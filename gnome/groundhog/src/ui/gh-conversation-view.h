@@ -156,6 +156,8 @@ void gh_conversation_view_set_can_ask_func(GhConversationView *self,
 /* Shared send permission for reactions and Delete for Everyone. Notify
  * rooted rows when the callback's state (e.g. MLS membership) changes. */
 gboolean gh_conversation_view_can_ask(GhConversationView *self);
+/* A read-only Workspace also disallows local message deletion. */
+void gh_conversation_view_set_read_only(GhConversationView *self, gboolean read_only);
 void gh_conversation_view_actions_changed(GhConversationView *self);
 gboolean gh_conversation_view_can_delete_message(GhConversationView *self,
                                                  GhMessage *message,

@@ -3,6 +3,10 @@
 #include "gh-buzz-ui.h"
 #include "gh-conversation-list.h"
 #include "gh-conversation-view.h"
+#include "gh-group-ui.h"
+#include "gh-message-row.h"
+#include "gh-reaction-picker.h"
+#include "../ui/send-stack.h"
 
 void groundhog_register_resource(void);
 
@@ -120,6 +124,124 @@ composer_pulse(GhComposer *composer, guint *count)
   (*count)++;
 }
 
+static GhNip29Service *
+buzz_ui_nip29(gpointer data)
+{
+  return GH_NIP29_SERVICE(gh_app_outbox_get_nip29_service(data));
+}
+
+static void
+buzz_ui_react(GhConversation *conversation, GhMessage *message, const gchar *emoji,
+              gboolean add, GPtrArray *tags, gpointer data)
+{
+  GhAppOutbox *sender = data;
+  g_assert_true(add);
+  GhNip29Service *service = buzz_ui_nip29(sender);
+  g_autoptr(GhNip29Room) room = gh_nip29_service_lookup_room(service,
+    gh_conversation_get_room_id(conversation));
+  g_autofree gchar *kind = g_strdup_printf("%d", gh_message_get_kind(message));
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNip29Op) op = gh_nip29_service_send_reaction_with_tags(service, room,
+    gh_message_get_rumor_id(message), gh_message_get_sender(message), kind, emoji,
+    gh_app_outbox_get_reactions(sender), tags, &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(op);
+}
+
+static gboolean
+buzz_ui_delete(GhConversation *conversation, GhMessage *message, gboolean everyone,
+               gpointer data, GError **error)
+{
+  return gh_app_outbox_delete_group_message(data, conversation, message, everyone, error);
+}
+
+static GtkWidget *
+buzz_widget_of_type(GtkWidget *root, GType type, GhMessage *message)
+{
+  if (G_TYPE_CHECK_INSTANCE_TYPE(root, type) &&
+      (!message || gh_message_row_get_message(GH_MESSAGE_ROW(root)) == message))
+    return root;
+  for (GtkWidget *child = gtk_widget_get_first_child(root); child;
+       child = gtk_widget_get_next_sibling(child)) {
+    GtkWidget *found = buzz_widget_of_type(child, type, message);
+    if (found)
+      return found;
+  }
+  return NULL;
+}
+
+static GtkPopoverMenu *
+buzz_open_message_menu(GhConversationView *view, GhMessage *message)
+{
+  GtkWidget *row = NULL;
+  UI_WAIT((row = buzz_widget_of_type(GTK_WIDGET(view), GH_TYPE_MESSAGE_ROW, message)) &&
+          gtk_widget_get_mapped(row));
+  g_assert_true(gh_message_row_popup_menu(GH_MESSAGE_ROW(row), -1, -1));
+  GtkPopover *menu = gh_message_row_get_menu(GH_MESSAGE_ROW(row));
+  UI_WAIT(gtk_widget_get_mapped(GTK_WIDGET(menu)));
+  gtk_test_widget_wait_for_draw(GTK_WIDGET(menu));
+  return GTK_POPOVER_MENU(menu);
+}
+
+static gboolean
+buzz_menu_item(GMenuModel *model, const gchar *label, gchar **action, GVariant **target)
+{
+  for (gint i = 0; i < g_menu_model_get_n_items(model); i++) {
+    g_autoptr(GMenuModel) section = g_menu_model_get_item_link(model, i, G_MENU_LINK_SECTION);
+    if (section && buzz_menu_item(section, label, action, target))
+      return TRUE;
+    g_autofree gchar *name = NULL;
+    if (!g_menu_model_get_item_attribute(model, i, G_MENU_ATTRIBUTE_LABEL, "s", &name) ||
+        g_strcmp0(name, label) != 0)
+      continue;
+    if (action)
+      g_menu_model_get_item_attribute(model, i, G_MENU_ATTRIBUTE_ACTION, "s", action);
+    if (target)
+      *target = g_menu_model_get_item_attribute_value(model, i, G_MENU_ATTRIBUTE_TARGET, NULL);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static void
+buzz_close_message_menu(GtkPopoverMenu *menu)
+{
+  gtk_popover_popdown(GTK_POPOVER(menu));
+  UI_WAIT(!gtk_widget_get_mapped(GTK_WIDGET(menu)));
+}
+
+static void
+buzz_choose_message_menu(GtkPopoverMenu *menu, const gchar *label)
+{
+  g_autofree gchar *action = NULL;
+  g_autoptr(GVariant) target = NULL;
+  g_assert_true(buzz_menu_item(gtk_popover_menu_get_menu_model(menu), label, &action, &target));
+  g_assert_nonnull(action);
+  buzz_close_message_menu(menu);
+  g_assert_true(gtk_widget_activate_action_variant(GTK_WIDGET(menu), action, target));
+}
+
+static void
+buzz_confirm_delete(GhWindow *window, GhConversationView *view, GhMessage *message)
+{
+  buzz_choose_message_menu(buzz_open_message_menu(view, message), "Delete for _Everyone…");
+  g_assert_cmpstr(adw_alert_dialog_get_heading(ADW_ALERT_DIALOG(buzz_dialog(window))), ==,
+                  "Delete for Everyone?");
+  click_response(window, "_Delete for Everyone");
+}
+
+/* Stop holding the write, and send the OK separately from the live EVENT. */
+static NostrEvent *
+buzz_ack_write(Nip29Relay *relay)
+{
+  NostrEvent *event = g_steal_pointer(&relay->held_write);
+  g_assert_nonnull(event);
+  nip29_ok(relay, relay->held_write_connection, event, TRUE, "");
+  g_clear_object(&relay->held_write_connection);
+  relay->hold_write_kind = 0;
+  return event;
+}
+
 static void
 test_buzz_ui(void)
 {
@@ -129,7 +251,25 @@ test_buzz_ui(void)
   gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
                                              GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
   BuzzFixture f = {0};
-  buzz_up(&f);
+  SendStack stack = {0};
+  const gchar *discovery[] = { NULL };
+  gh_test_signer_up(&shared_bus, &f.core.mock);
+  stack_keys_init();
+  send_stack_init(&stack, KEY_ALICE, shared_bus.client, discovery);
+  stack.clock = gh_clock_new_fake(g_get_real_time());
+  g_settings_set_boolean(stack.settings, "allow-local-network", TRUE);
+  f.network = gh_net_session_new(stack.settings);
+  gh_relay_net_install(f.network);
+  send_stack_up(&stack);
+  g_assert_cmpint(gh_account_store_get_state(stack.store), ==, GH_ACCOUNT_STORE_OPEN);
+  f.core.settings = stack.settings;
+  f.core.clock = stack.clock;
+  f.core.store = gh_account_store_get_store(stack.store);
+  f.core.model = stack.model;
+  f.core.service = buzz_ui_nip29(stack.sender);
+  f.service = GH_BUZZ_SERVICE(gh_app_outbox_get_buzz_service(stack.sender));
+  g_assert_nonnull(f.service);
+  buzz_relay_init(&f.relay);
   f.relay.buzz_read_v1 = TRUE;
   f.relay.buzz_read_sidebar = read_rows;
   f.relay.buzz_search = TRUE;
@@ -153,7 +293,17 @@ test_buzz_ui(void)
   g_assert_true(g_application_register(G_APPLICATION(app), NULL, NULL));
   GhWindow *window = gh_window_new(app);
   g_test_message("Attach the conversation store and Workspace service");
-  gh_conversation_list_attach(window, f.core.model, f.core.settings);
+  gh_conversation_list_attach(window, stack.model, stack.settings);
+  GhSendUiConfig send_ui = { .accounts = stack.accounts, .conversations = stack.model,
+    .account_store = stack.store, .inbox = stack.inbox, .settings = stack.settings };
+  gh_send_ui_attach(window, &send_ui);
+  GhGroupUiConfig group_ui = { .conversations = stack.model, .service = buzz_ui_nip29,
+    .service_data = stack.sender };
+  gh_group_ui_attach(window, &group_ui);
+  GhConversationView *view = GH_CONVERSATION_VIEW(gh_content_page_get_view(gh_window_get_content(window)));
+  gh_conversation_view_set_reaction_store(view, gh_app_outbox_get_reactions(stack.sender));
+  gh_conversation_view_set_reaction_func(view, buzz_ui_react, stack.sender, NULL);
+  gh_conversation_view_set_delete_func(view, buzz_ui_delete, stack.sender, NULL);
   gh_buzz_ui_set_service(window, f.service, f.core.model, hex_alice);
   gtk_window_set_default_size(GTK_WINDOW(window), 360, 294);
   gtk_window_present(GTK_WINDOW(window));
@@ -324,7 +474,6 @@ test_buzz_ui(void)
   g_assert_cmpstr(gh_conversation_get_title(conversation), ==, "Main");
   UI_WAIT(!g_strcmp0(f.relay.buzz_read_query, "channel_ids=" BUZZ_CHAN));
   GhContentPage *content = gh_window_get_content(window);
-  GhConversationView *view = GH_CONVERSATION_VIEW(gh_content_page_get_view(content));
   g_assert_true(gh_conversation_view_get_conversation(view) == conversation);
   UI_WAIT(g_list_model_get_n_items(G_LIST_MODEL(conversation)) == 1);
   g_autoptr(GhMessage) first = g_list_model_get_item(G_LIST_MODEL(conversation), 0);
@@ -372,11 +521,111 @@ test_buzz_ui(void)
   g_signal_handler_disconnect(composer, activity_id);
   gh_composer_set_text(composer, "");
 
-  /* Exercise the backing operations with the room selected by the UI. The
-   * production composer/menu dispatch is shared with ordinary NIP-29. */
   g_autoptr(GhNip29Room) room = gh_nip29_service_lookup_room(f.core.service,
     gh_conversation_get_room_id(conversation));
   g_autoptr(GError) error = NULL;
+  g_test_message("React through the message menu and emoji picker");
+  f.relay.hold_write_kind = 7;
+  buzz_choose_message_menu(buzz_open_message_menu(view, first), "Add _Reaction…");
+  GtkWidget *first_row = buzz_widget_of_type(GTK_WIDGET(view), GH_TYPE_MESSAGE_ROW, first);
+  GtkWidget *picker_widget = buzz_widget_of_type(first_row, GH_TYPE_REACTION_PICKER, NULL);
+  g_assert_nonnull(picker_widget);
+  UI_WAIT(gtk_widget_get_mapped(picker_widget));
+  gtk_test_widget_wait_for_draw(picker_widget);
+  g_signal_emit_by_name(picker_widget, "emoji-picked", "❤️");
+  gtk_popover_popdown(GTK_POPOVER(picker_widget));
+  UI_WAIT(f.relay.held_write != NULL);
+  NostrEvent *wire = f.relay.held_write;
+  g_assert_cmpint(nostr_event_get_kind(wire), ==, 7);
+  g_assert_cmpstr(nostr_event_get_pubkey(wire), ==, hex_alice);
+  g_assert_cmpstr(nip29_tag_value(wire, "h"), ==, BUZZ_CHAN);
+  g_assert_cmpstr(nip29_tag_value(wire, "e"), ==, gh_message_get_rumor_id(first));
+  g_assert_cmpstr(nip29_tag_value(wire, "p"), ==, gh_message_get_sender(first));
+  g_assert_cmpstr(nostr_event_get_content(wire), ==, "❤️");
+  g_assert_null(buzz_widget(first_row, "reaction_bar"));
+  nip29_store(&f.relay, buzz_ack_write(&f.relay));
+  GhReactionSummary *summary = NULL;
+  UI_WAIT((summary = gh_reaction_store_lookup(gh_app_outbox_get_reactions(stack.sender),
+            gh_message_get_rumor_id(first))) && gh_reaction_summary_get_total_count(summary) == 1);
+  GtkWidget *bar = NULL;
+  UI_WAIT((first_row = buzz_widget_of_type(GTK_WIDGET(view), GH_TYPE_MESSAGE_ROW, first)) &&
+          (bar = buzz_widget(first_row, "reaction_bar")) && gtk_widget_get_mapped(bar));
+  GtkWidget *chip = GTK_WIDGET(response_button(bar, "❤️"));
+  g_assert_nonnull(chip);
+  g_assert_true(gtk_widget_has_css_class(chip, "groundhog-reaction-own"));
+
+  g_test_message("Type and send a plaintext message through the composer");
+  GtkWidget *send_button = buzz_widget(GTK_WIDGET(composer), "send_button");
+  g_assert_true(gtk_widget_is_sensitive(GTK_WIDGET(entry_view)));
+  f.relay.hold_write_kind = 9;
+  const gchar *body = "Typed into the Workspace composer";
+  gtk_text_buffer_begin_user_action(buffer);
+  gtk_text_buffer_insert_at_cursor(buffer, body, -1);
+  gtk_text_buffer_end_user_action(buffer);
+  g_assert_true(gtk_widget_is_sensitive(send_button));
+  g_assert_cmpstr(gtk_actionable_get_action_name(GTK_ACTIONABLE(send_button)), ==, "composer.send");
+  g_assert_true(gtk_widget_activate_action(send_button, "composer.send", NULL));
+  UI_WAIT(f.relay.held_write != NULL);
+  wire = f.relay.held_write;
+  g_assert_cmpint(nostr_event_get_kind(wire), ==, 9);
+  g_assert_cmpstr(nostr_event_get_pubkey(wire), ==, hex_alice);
+  g_assert_cmpstr(nip29_tag_value(wire, "h"), ==, BUZZ_CHAN);
+  g_assert_cmpstr(nostr_event_get_content(wire), ==, body);
+  g_autofree gchar *plain_id = g_strdup(nip29_event_id(wire));
+  GhMessage *pending = gh_conversation_lookup_message(conversation, plain_id);
+  g_assert_nonnull(pending);
+  g_autoptr(GhMessage) plain_message = g_object_ref(pending);
+  gh_conversation_view_scroll_to_latest(view);
+  GtkWidget *plain_row = NULL;
+  UI_WAIT((plain_row = buzz_widget_of_type(GTK_WIDGET(view), GH_TYPE_MESSAGE_ROW, plain_message)) &&
+          gtk_widget_get_mapped(plain_row) && has_label(plain_row, body));
+  g_assert_cmpint(gh_message_get_status(plain_message), ==, GH_MESSAGE_STATUS_SENDING);
+  wire = buzz_ack_write(&f.relay);
+  UI_WAIT(gh_message_get_status(plain_message) == GH_MESSAGE_STATUS_SENT);
+  nip29_store(&f.relay, wire);
+  UI_WAIT(gh_message_can_buzz_edit(plain_message));
+
+  g_test_message("Archive the channel while the author's message is still visible");
+  GtkPopoverMenu *message_menu = buzz_open_message_menu(view, plain_message);
+  GMenuModel *menu_model = gtk_popover_menu_get_menu_model(message_menu);
+  g_assert_true(buzz_menu_item(menu_model, "_Edit Message…", NULL, NULL));
+  g_assert_true(buzz_menu_item(menu_model, "Delete for _Everyone…", NULL, NULL));
+  g_assert_true(buzz_menu_item(menu_model, "Add _Reaction…", NULL, NULL));
+  buzz_close_message_menu(message_menu);
+  buzz_admin_extra(chat, "archived", "true");
+  nip29_publish_state(&f.relay, chat);
+  UI_WAIT(gh_nip29_room_get_buzz_read_only(room));
+  g_assert_false(gtk_widget_is_sensitive(GTK_WIDGET(entry_view)));
+  g_assert_false(gtk_widget_is_sensitive(send_button));
+  message_menu = buzz_open_message_menu(view, plain_message);
+  menu_model = gtk_popover_menu_get_menu_model(message_menu);
+  g_assert_false(buzz_menu_item(menu_model, "_Edit Message…", NULL, NULL));
+  g_assert_false(buzz_menu_item(menu_model, "_Delete for Me…", NULL, NULL));
+  g_assert_false(buzz_menu_item(menu_model, "Delete for _Everyone…", NULL, NULL));
+  g_assert_false(buzz_menu_item(menu_model, "Add _Reaction…", NULL, NULL));
+  plain_row = buzz_widget_of_type(GTK_WIDGET(view), GH_TYPE_MESSAGE_ROW, plain_message);
+  g_assert_false(gtk_widget_get_visible(buzz_widget(plain_row, "react_button")));
+  buzz_close_message_menu(message_menu);
+  buzz_admin_extra(chat, "archived", "false");
+  nip29_publish_state(&f.relay, chat);
+  UI_WAIT(!gh_nip29_room_get_buzz_read_only(room));
+
+  g_test_message("Delete through the message menu and confirmation");
+  f.relay.hold_write_kind = 5;
+  buzz_confirm_delete(window, view, plain_message);
+  UI_WAIT(f.relay.held_write != NULL);
+  wire = f.relay.held_write;
+  g_assert_cmpint(nostr_event_get_kind(wire), ==, 5);
+  g_assert_cmpstr(nostr_event_get_pubkey(wire), ==, hex_alice);
+  g_assert_cmpstr(nip29_tag_value(wire, "h"), ==, BUZZ_CHAN);
+  g_assert_cmpstr(nip29_tag_value(wire, "e"), ==, plain_id);
+  g_assert_true(gh_conversation_lookup_message(conversation, plain_id) == plain_message);
+  g_assert_true(has_label(GTK_WIDGET(view), body));
+  wire = buzz_ack_write(&f.relay);
+  UI_WAIT(gh_conversation_lookup_message(conversation, plain_id) == NULL);
+  UI_WAIT(!has_label(GTK_WIDGET(view), body));
+  nip29_store(&f.relay, wire);
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
   g_test_message("Disclose plaintext and send from the Workspace composer");
   gsize png_size;
   guint8 *png = g_base64_decode(media_png, &png_size);
@@ -399,21 +648,17 @@ test_buzz_ui(void)
   g_assert_nonnull(strstr(adw_alert_dialog_get_body(media_confirmation), "unencrypted"));
   g_assert_nonnull(strstr(adw_alert_dialog_get_body(media_confirmation), f.relay.url));
   g_assert_cmpuint(media.puts, ==, 0);
+  f.relay.hold_write_kind = 9;
   click_response(window, "_Upload and Send");
-  NostrEvent *media_event = NULL;
-  UI_WAIT(media_event || (media_event = nip29_last_received(&f.relay, 9)));
+  UI_WAIT(f.relay.held_write != NULL);
+  NostrEvent *media_event = buzz_ack_write(&f.relay);
   g_autofree gchar *sent_id = g_strdup(nip29_event_id(media_event));
   g_assert_cmpstr(nostr_event_get_content(media_event), ==, "Sent from the channel");
-  nostr_event_free(media_event);
+  nip29_store(&f.relay, media_event);
   g_assert_cmpuint(media.puts, ==, 1);
   g_assert_cmpint(g_remove(file_path), ==, 0);
   g_assert_cmpint(g_rmdir(media_dir), ==, 0);
   UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
-  g_autoptr(GhNip29Op) reaction = gh_nip29_service_send_reaction(f.core.service, room,
-    gh_message_get_rumor_id(first), hex_bob, "40002", "+", NULL, &error);
-  g_assert_no_error(error);
-  UI_WAIT(gh_nip29_op_result_is_final(gh_nip29_op_get_result(reaction)));
-  g_assert_cmpint(gh_nip29_op_get_result(reaction), ==, GH_NIP29_OP_ACCEPTED);
   g_test_message("Edit the sent message at compact width without replacing the composer draft");
   GhMessage *sent = NULL;
   UI_WAIT((sent = gh_conversation_lookup_message(conversation, sent_id)) != NULL);
@@ -454,14 +699,12 @@ test_buzz_ui(void)
   draft = gh_composer_dup_text(composer);
   g_assert_cmpstr(draft, ==, "Regular draft");
   gh_composer_set_text(composer, "");
-  g_assert_true(gh_nip29_service_delete_message(f.core.service, room, sent_id,
-                                               TRUE, &error));
-  g_assert_no_error(error);
+  buzz_confirm_delete(window, view, sent);
   UI_WAIT(g_list_model_get_n_items(G_LIST_MODEL(conversation)) == 1);
-  NostrEvent *deletion = NULL;
-  UI_WAIT(deletion || (deletion = nip29_last_received(&f.relay, 5)));
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+  g_autoptr(NostrEvent) deletion = nip29_last_received(&f.relay, 5);
+  g_assert_nonnull(deletion);
   g_assert_cmpstr(nip29_tag_value(deletion, "e"), ==, sent_id);
-  nostr_event_free(deletion);
 
   g_test_message("Display live workflow output without making its owner a mention");
   NostrEvent *live_workflow = buzz_workflow_fixture(&f.relay, 9, 0, NULL, TRUE, FALSE,
@@ -996,7 +1239,14 @@ test_buzz_ui(void)
   g_assert_false(gtk_widget_get_visible(entrypoint));
   gtk_window_destroy(GTK_WINDOW(window));
   drain();
-  buzz_down(&f);
+  send_stack_clear(&stack);
+  GhTestSenders check = { &shared_bus, &f.core.mock };
+  gh_test_spin_until(gh_test_signer_senders_closed, &check);
+  gh_test_signer_down(&shared_bus, &f.core.mock);
+  stack_keys_clear();
+  nip29_relay_clear(&f.relay);
+  gh_relay_net_install(NULL);
+  g_object_unref(f.network);
   gtk_style_context_remove_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css));
 }
 

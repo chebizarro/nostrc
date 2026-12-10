@@ -3101,8 +3101,15 @@ else()
 endif()
 # Use the same isolated signer/store/relay fixture as the W3 service checks.
 if (TARGET groundhog-buzz-ui AND TARGET test-groundhog-nip29-service AND NOT GROUNDHOG_WITHOUT_TOR)
-  target_link_libraries(test-groundhog-nip29-service PRIVATE groundhog-buzz-ui)
-  target_compile_definitions(test-groundhog-nip29-service PRIVATE GH_TEST_BUZZ_UI)
+  set(buzz_ui_send_sources ${GROUNDHOG_SEND_TEST_SOURCES})
+  list(REMOVE_ITEM buzz_ui_send_sources src/app/gh-account-ui.c)
+  target_sources(test-groundhog-nip29-service PRIVATE ${buzz_ui_send_sources}
+    src/ui/gh-group-ui.c)
+  target_include_directories(test-groundhog-nip29-service PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/store)
+  target_link_libraries(test-groundhog-nip29-service PRIVATE groundhog-buzz-ui
+    groundhog-account-store groundhog-auth-policy nostr_nip17_core nostr_nip59_core)
+  target_compile_definitions(test-groundhog-nip29-service PRIVATE GH_TEST_BUZZ_UI GROUNDHOG_HAVE_NIP29=1)
   add_test(NAME groundhog-buzz-ui COMMAND test-groundhog-nip29-service --buzz-gui)
   set_tests_properties(groundhog-buzz-ui PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
     ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals;GTK_A11Y=none")
