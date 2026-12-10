@@ -15,6 +15,7 @@ enum {
   GH_BUZZ_KIND_PRESENCE = 20001, GH_BUZZ_KIND_TYPING = 20002,
   GH_BUZZ_KIND_WORKFLOW_DEFINITION = 30620, GH_BUZZ_KIND_DM_VISIBILITY = 30622,
   GH_BUZZ_KIND_RICH = 40002, GH_BUZZ_KIND_EDIT = 40003, GH_BUZZ_KIND_DIFF = 40008,
+  GH_BUZZ_KIND_SYSTEM = 40099,
   GH_BUZZ_KIND_PRESENCE_SNAPSHOT = 40902,
   GH_BUZZ_KIND_DM_OPEN = 41010, GH_BUZZ_KIND_DM_ADD = 41011, GH_BUZZ_KIND_DM_HIDE = 41012,
   GH_BUZZ_KIND_MEMBER_ADDED = 44100, GH_BUZZ_KIND_MEMBER_REMOVED = 44101,
@@ -78,6 +79,10 @@ typedef struct {
 gboolean gh_buzz_wire_edit(const NostrEvent *event, GhBuzzEdit *out);
 NostrEvent *gh_buzz_wire_build_edit(const gchar *channel, const gchar *target,
                                   const gchar *body, const NostrTags *media);
+/* The original representation can be replaced by plain text without loss. */
+gboolean gh_buzz_wire_editable(const NostrEvent *event);
+/* Caller must verify the relay signature and bind the event to its room. */
+gboolean gh_buzz_wire_moderated_target(const NostrEvent *, gchar target[65]);
 gchar *gh_buzz_wire_rich_text(const NostrEvent *event); /* owned plain text; NULL = unsupported */
 gchar *gh_buzz_wire_presence(const NostrEvent *event); /* owned raw status, never markup */
 NostrEvent *gh_buzz_wire_typing(const gchar *channel, const gchar *root, const gchar *parent);

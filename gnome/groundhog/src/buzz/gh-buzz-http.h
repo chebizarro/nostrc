@@ -44,6 +44,13 @@ void gh_buzz_http_presence_async(GhNetHttp *, GhAccountController *, const gchar
 /* Bounded JSON array of event JSON strings; caller verifies signed rows. */
 GPtrArray *gh_buzz_http_presence_finish(GAsyncResult *, GError **);
 
+typedef struct { gchar *original, *edit; } GhBuzzEditHead;
+void gh_buzz_edit_head_free(GhBuzzEditHead *);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(GhBuzzEditHead, gh_buzz_edit_head_free)
+void gh_buzz_http_edit_head_async(GhNetHttp *, GhAccountController *, const gchar *account,
+                                 guint64 generation, const gchar *relay, const gchar *channel,
+                                 const gchar *target, GCancellable *, GAsyncReadyCallback, gpointer);
+GhBuzzEditHead *gh_buzz_http_edit_head_finish(GAsyncResult *, GError **);
 /* Internal to confirmed Workspace read-state. Query is constructed from validated UUIDs. */
 void gh_buzz_http_read_state_async(GhNetHttp *, GhAccountController *, const gchar *account,
                                   guint64 generation, const gchar *relay, const gchar *query,

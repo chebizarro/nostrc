@@ -136,7 +136,8 @@ G_DEFINE_FINAL_TYPE(GhMessageRow, gh_message_row, GTK_TYPE_WIDGET)
 static gboolean
 has_literal_buzz_body(GhMessage *message)
 {
-  return gh_message_is_buzz_rich(message) || gh_message_get_buzz_workflow_owner(message) != NULL;
+  return gh_message_get_buzz_edit_id(message) || gh_message_get_buzz_edit_unavailable(message) ||
+         gh_message_is_buzz_rich(message) || gh_message_get_buzz_workflow_owner(message) != NULL;
 }
 
 static void update_avatar(GhMessageRow *self);
@@ -1286,7 +1287,8 @@ update_emoji(GhMessageRow *self, gboolean show_body)
   }
   if (!allowed) return;
   if (!self->emoji_images) {
-    g_autoptr(GPtrArray) parsed = gh_emoji_parse(gh_message_get_rumor_json(self->message));
+    const gchar *replacement = gh_message_get_buzz_edit_json(self->message);
+    g_autoptr(GPtrArray) parsed = gh_emoji_parse(replacement ? replacement : gh_message_get_rumor_json(self->message));
     g_autoptr(GPtrArray) tags = gh_emoji_tags_for_text(parsed, gh_message_get_content(self->message));
     if (!tags->len) return;
     self->emoji_images = GH_EMOJI_IMAGES(gh_emoji_images_new(tags, gh_message_get_content(self->message),
@@ -1474,7 +1476,10 @@ update_all(GhMessageRow *self)
       gtk_widget_set_direction(GTK_WIDGET(self->body_label), GTK_TEXT_DIR_NONE);
     gint64 created = gh_message_get_created_at(message);
     g_autofree gchar *time = gh_conversation_row_format_time_of_day(created);
-    gtk_label_set_text(self->time_label, time);
+    /* TRANSLATORS: A message's timestamp followed by its edit indicator. */
+    g_autofree gchar *edited_time = gh_message_get_buzz_edit_id(message)
+      ? g_strdup_printf(_("%s · Edited"), time) : NULL;
+    gtk_label_set_text(self->time_label, edited_time ? edited_time : time);
     g_autoptr(GDateTime) when = g_date_time_new_from_unix_local(created);
     g_autofree gchar *full = when ? g_date_time_format(when, "%c") : NULL;
     gtk_widget_set_tooltip_text(GTK_WIDGET(self->time_label), full);
@@ -1644,6 +1649,11 @@ build_menu(GhMessageRow *self)
     append_targeted(menu, _("Open _Thread"), "win.buzz-thread",
       g_variant_new("(ss)", gh_message_get_room_id(self->message), root ? root : rumor));
   }
+  GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(self));
+  if (rumor && gh_message_can_buzz_edit(self->message) && G_IS_ACTION_GROUP(root) &&
+      g_action_group_get_action_enabled(G_ACTION_GROUP(root), "buzz-edit"))
+    append_targeted(menu, _("_Edit Message…"), "win.buzz-edit",
+      g_variant_new("(ss)", gh_message_get_room_id(self->message), rumor));
   GMenu *remove = g_menu_new();
   if (rumor && self->view &&
       gh_conversation_view_can_delete_message(self->view, self->message, FALSE))
@@ -2044,6 +2054,9 @@ gh_message_row_set_message(GhMessageRow *self, GhMessage *message)
                             G_CONNECT_SWAPPED);
     g_signal_connect_object(message, "notify::withdrawn", G_CALLBACK(update_all), self,
                             G_CONNECT_SWAPPED);
+    if (gh_message_is_buzz(message))
+      g_signal_connect_object(message, "notify::effective-body", G_CALLBACK(update_all), self,
+                              G_CONNECT_SWAPPED);
   }
 #ifdef GROUNDHOG_CONVERSATION_OPEN_PROBE
   gint64 bind_start_us = message ? g_get_monotonic_time() : 0;

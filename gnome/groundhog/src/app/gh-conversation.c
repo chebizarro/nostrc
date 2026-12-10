@@ -544,6 +544,16 @@ place_message(GhConversation *self, GhMessage *message)
   return position;
 }
 
+void
+gh_conversation_buzz_body_changed(GhConversation *self, GhMessage *message)
+{
+  if (g_strcmp0(self->latest_id, gh_message_get_rumor_id(message)) == 0) {
+    g_free(self->preview);
+    self->preview = preview_of(message);
+    g_object_notify_by_pspec(G_OBJECT(self), props[PROP_PREVIEW]);
+  }
+}
+
 gboolean
 gh_conversation_insert(GhConversation *self, GhMessage *message, gboolean delivered)
 {

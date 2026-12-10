@@ -323,6 +323,22 @@ sync_unread(GhConversation *conversation, const GhConversationCommit *commit)
     gh_conversation_sync_unread(conversation, (guint)MIN(commit->unread, (gint64)G_MAXUINT));
 }
 
+gboolean
+gh_conversation_store_classify(GhConversationStore *self, GhMessage *message,
+                               GhMessageDisposition *disposition, GError **error)
+{
+  *disposition = GH_MESSAGE_INCLUDE;
+#if GROUNDHOG_HAVE_MESSAGE_POLICY
+  if (self->policy)
+    return gh_message_policy_classify(self->policy, message, disposition, error);
+#else
+  (void)self;
+  (void)message;
+  (void)error;
+#endif
+  return TRUE;
+}
+
 GhConversationAddResult
 gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
                             const gchar *wrap_id, GError **error)
@@ -335,10 +351,8 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
     return GH_CONVERSATION_ADD_REJECTED;
   }
   GhMessageDisposition disposition = GH_MESSAGE_INCLUDE;
-#if GROUNDHOG_HAVE_MESSAGE_POLICY
-  if (self->policy && !gh_message_policy_classify(self->policy, message, &disposition, error))
+  if (!gh_conversation_store_classify(self, message, &disposition, error))
     return GH_CONVERSATION_ADD_FAILED;
-#endif
   const gchar *rumor_id = gh_message_get_rumor_id(message);
   GhConversation *conversation = g_hash_table_lookup(self->rooms, gh_message_get_room_id(message));
   gboolean buzz = gh_message_is_buzz(message);
@@ -365,10 +379,19 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
   if (self->policy && disposition != GH_MESSAGE_DROP)
     gh_message_policy_committed(self->policy, message);
 #endif
+  /* A verified pending Workspace deletion or a reclassified body can hide
+   * an already-listed local echo. Remove it only in the scoped room. */
+  if (buzz && existing && commit.hidden) {
+    gh_conversation_store_remove_room_message(self, gh_message_get_room_id(message), rumor_id);
+    sync_unread(conversation, &commit);
+    return GH_CONVERSATION_ADD_HIDDEN;
+  }
   /* A hidden duplicate must not merge provenance or revive a loaded item. */
   if (disposition != GH_MESSAGE_INCLUDE && commit.hidden)
     return GH_CONVERSATION_ADD_HIDDEN;
   if (existing || known || (wrap_id && commit.duplicate)) {
+    if (existing && buzz && !commit.hidden)
+      gh_message_confirm_buzz_echo(existing, message);
     if (existing)
       for (const gchar *const *url = gh_message_get_relays(message); *url; url++)
         gh_message_add_relay(existing, *url);
@@ -732,20 +755,32 @@ gh_conversation_store_remove(GhConversationStore *self, const gchar *room_id)
   return TRUE;
 }
 
-gboolean
-gh_conversation_store_remove_message(GhConversationStore *self, const gchar *rumor_id)
+static gboolean
+remove_room_message(GhConversationStore *self, GhConversation *conversation, const gchar *rumor_id)
 {
-  g_return_val_if_fail(GH_IS_CONVERSATION_STORE(self), FALSE);
-  GhConversation *conversation = rumor_id ? g_hash_table_lookup(self->messages, rumor_id) : NULL;
   guint old_position = 0;
   if (!conversation || !g_ptr_array_find(self->conversations, conversation, &old_position))
     return FALSE;
   g_autofree gchar *id = g_strdup(rumor_id);
-  g_hash_table_remove(self->messages, id);
+  if (g_hash_table_lookup(self->messages, id) == conversation)
+    g_hash_table_remove(self->messages, id);
   /* As on insert: the room notifies where it is listed, then moves. */
   gh_conversation_remove(conversation, id);
   reposition(self, conversation, old_position);
   return TRUE;
+}
+
+gboolean
+gh_conversation_store_remove_message(GhConversationStore *self, const gchar *rumor_id)
+{
+  g_return_val_if_fail(GH_IS_CONVERSATION_STORE(self), FALSE);
+  return remove_room_message(self, rumor_id ? g_hash_table_lookup(self->messages, rumor_id) : NULL, rumor_id);
+}
+
+gboolean
+gh_conversation_store_remove_room_message(GhConversationStore *self, const gchar *room_id, const gchar *id)
+{
+  return remove_room_message(self, gh_conversation_store_lookup(self, room_id), id);
 }
 
 gboolean

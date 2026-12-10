@@ -367,3 +367,52 @@ read_test_retry_and_switch(void)
   g_signal_handler_disconnect(workspace, handler);
   buzz_down(&f);
 }
+
+static gboolean
+edit_read_snapshot_ready(gpointer data)
+{
+  g_autoptr(GPtrArray) rows = gh_buzz_workspace_read_rows(data, BUZZ_CHAN);
+  return rows && rows->len == 1;
+}
+
+static void
+read_test_edit_does_not_refresh(void)
+{
+  BuzzFixture f = {0};
+  buzz_up(&f);
+  f.relay.buzz_member = f.relay.buzz_read_v1 = TRUE;
+  Nip29TestGroup *group = nip29_add_group(&f.relay, BUZZ_CHAN, "Read edits");
+  nip29_set_member(&f.relay, group, hex_alice, NULL);
+  gint64 now = gh_clock_get_unix(f.core.clock);
+  NostrEvent *original = buzz_edit_signed(9, now - 1, BUZZ_CHAN, NULL, "original", FALSE, KEY_BOB);
+  g_autofree gchar *id = g_strdup(nip29_event_id(original));
+  g_autofree gchar *sidebar = g_strdup_printf(
+    "{\"channels\":[{\"channel_id\":\"" BUZZ_CHAN "\",\"unread\":false,\"mentions\":0,"
+    "\"latest_id\":\"%s\",\"read_through_id\":\"%s\",\"threads\":[]}],\"next_cursor\":null}", id, id);
+  f.relay.buzz_read_sidebar = sidebar;
+  nip29_store(&f.relay, original);
+  g_autoptr(GhBuzzWorkspace) workspace = buzz_add(&f);
+  buzz_wait_state(workspace, GH_BUZZ_READY);
+  gh_test_spin_until(edit_read_snapshot_ready, workspace);
+  g_autoptr(GhNip29Room) room = gh_nip29_service_lookup(f.core.service, f.relay.url, BUZZ_CHAN);
+  g_assert_nonnull(room);
+  wait_read(room, GH_NIP29_READ_LIVE);
+  g_autoptr(GhConversation) conversation = gh_nip29_room_dup_buzz_conversation(room);
+  BuzzEditWait visible = {conversation, id, "original", NULL};
+  gh_test_spin_until(buzz_edit_visible, &visible);
+  gh_conversation_mark_read(conversation);
+  guint gets = f.relay.buzz_read_gets;
+  NostrEvent *edit = buzz_edit_signed(40003, now, BUZZ_CHAN, id, "changed", FALSE, KEY_BOB);
+  g_autofree gchar *edit_id = g_strdup(nip29_event_id(edit));
+  nip29_store(&f.relay, edit);
+  visible.body = "changed";
+  visible.edit = edit_id;
+  gh_test_spin_until(buzz_edit_visible, &visible);
+  gh_buzz_workspace_mark_through(workspace, BUZZ_CHAN, NULL, id);
+  g_autoptr(GPtrArray) intents = read_intents(&f);
+  g_assert_cmpuint(intents->len, ==, 0);
+  g_assert_cmpuint(f.relay.buzz_read_gets, ==, gets);
+  g_assert_cmpuint(f.relay.buzz_read_posts, ==, 0);
+  g_assert_cmpuint(gh_conversation_get_unread_count(conversation), ==, 0);
+  buzz_down(&f);
+}

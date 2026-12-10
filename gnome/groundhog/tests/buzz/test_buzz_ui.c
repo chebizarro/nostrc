@@ -137,6 +137,7 @@ test_buzz_ui(void)
                         "\"age_attestation_required\":true,\"version\":\"w3\"}}";
   f.relay.buzz_require_receipt = TRUE;
   f.relay.buzz_hold_claim = TRUE;
+  f.relay.buzz_edits = TRUE;
   g_object_set_data(G_OBJECT(f.relay.server), BUZZ_CHAN, "workflow");
   Nip29TestGroup *chat = nip29_add_group(&f.relay, BUZZ_CHAN, "Main");
   nip29_set_member(&f.relay, chat, hex_bob, NULL);
@@ -331,6 +332,42 @@ test_buzz_ui(void)
   g_assert_no_error(error);
   UI_WAIT(gh_nip29_op_result_is_final(gh_nip29_op_get_result(reaction)));
   g_assert_cmpint(gh_nip29_op_get_result(reaction), ==, GH_NIP29_OP_ACCEPTED);
+  g_test_message("Edit the sent message at compact width without replacing the composer draft");
+  const gchar *sent_id = gh_nip29_op_get_event_id(send);
+  GhMessage *sent = gh_conversation_lookup_message(conversation, sent_id);
+  g_assert_nonnull(sent);
+  UI_WAIT(gh_message_can_buzz_edit(sent));
+  gh_composer_set_text(composer, "Regular draft");
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(view), "win.buzz-edit", "(ss)",
+    gh_conversation_get_room_id(conversation), sent_id));
+  AdwDialog *edit = buzz_dialog(window);
+  g_assert_cmpstr(adw_dialog_get_title(edit), ==, "Edit Message");
+  GtkWidget *edit_draft = buzz_widget(GTK_WIDGET(edit), "edit_draft");
+  g_assert_nonnull(edit_draft);
+  UI_WAIT(adw_dialog_get_focus(edit) == edit_draft);
+  click_response(window, "_Cancel");
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+  g_assert_cmpuint(f.relay.buzz_edit_queries, ==, 0);
+  g_autofree gchar *draft = gh_composer_dup_text(composer);
+  g_assert_cmpstr(draft, ==, "Regular draft");
+  g_autofree gchar *edit_head = g_strdup_printf("{\"effective_edit\":1,\"original\":%s,\"edit\":null}",
+                                               gh_message_get_rumor_json(sent));
+  f.relay.buzz_edit_head_json = edit_head;
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(view), "win.buzz-edit", "(ss)",
+    gh_conversation_get_room_id(conversation), sent_id));
+  edit = buzz_dialog(window);
+  edit_draft = buzz_widget(GTK_WIDGET(edit), "edit_draft");
+  gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(edit_draft)), "<b>Edited text</b>", -1);
+  click_response(window, "_Save Changes");
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+  UI_WAIT(g_strcmp0(gh_message_get_content(sent), "<b>Edited text</b>") == 0);
+  UI_WAIT(has_label(GTK_WIDGET(view), "<b>Edited text</b>"));
+  g_assert_nonnull(gh_message_get_buzz_edit_id(sent));
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
+  g_clear_pointer(&draft, g_free);
+  draft = gh_composer_dup_text(composer);
+  g_assert_cmpstr(draft, ==, "Regular draft");
+  gh_composer_set_text(composer, "");
   g_assert_true(gh_nip29_service_delete_message(f.core.service, room, gh_nip29_op_get_event_id(send),
                                                TRUE, &error));
   g_assert_no_error(error);
@@ -622,6 +659,7 @@ test_buzz_ui(void)
   /* Leaving the search preview does not mark the thread, but an explicit
    * observed anchor remains writable even when the room is archived. */
   g_assert_true(gh_nip29_room_get_buzz_read_only(room));
+  g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(window), "buzz-edit"));
   f.relay.buzz_read_outcomes = "{\"outcomes\":[{\"status\":\"applied\"}]}";
   f.relay.buzz_read_sidebar = thread_sidebar;
   gh_buzz_workspace_mark_through(workspace, BUZZ_CHAN, gh_message_get_rumor_id(first),

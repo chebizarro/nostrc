@@ -107,6 +107,14 @@ void gh_buzz_workspace_dm_async(GhBuzzWorkspace *, const gchar *channel,
 gboolean gh_buzz_workspace_dm_finish(GhBuzzWorkspace *, GAsyncResult *,
                                      GhBuzzChannelItem **, GError **);
 
+/* An edit is queued only if the verified head matches expected_edit (NULL for
+ * the original). On conflict, return the verified snapshot for draft review. */
+void gh_buzz_workspace_save_edit_async(GhBuzzWorkspace *, GhNip29Room *, const gchar *target,
+                                       const gchar *expected_edit, const gchar *body,
+                                       gboolean clear_media, GCancellable *, GAsyncReadyCallback, gpointer);
+GhNip29Op *gh_buzz_workspace_save_edit_finish(GAsyncResult *, gchar **review_id,
+                                             gchar **review_body, guint *review_attachments,
+                                             gchar **review_media, GError **);
 /* Server rows only; NULL means no verified projection. The local counter
  * is maintained independently. The array (including its rows) is owned. */
 GPtrArray *gh_buzz_workspace_read_rows(GhBuzzWorkspace *, const gchar *channel);

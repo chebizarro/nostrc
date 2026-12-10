@@ -1,4 +1,5 @@
 #include "gh-store-nip29.h"
+#include "gh-buzz-edit.h"
 
 #include "gh-conversation-private.h"
 
@@ -152,7 +153,7 @@ gh_store_nip29_list_buzz_root_links(GhStore *store, gint64 room, const gchar *ro
     "AND m.social_hidden=0 "
     "AND instr(lower(m.raw_json), ?2)>0 AND EXISTS ("
     "SELECT 1 FROM json_each(m.raw_json, '$.tags') t "
-    "WHERE lower(json_extract(t.value, '$[0]'))='e' "
+    "WHERE json_extract(t.value, '$[0]')='e' "
     "AND lower(json_extract(t.value, '$[1]'))=?2 "
     "AND (lower(json_extract(t.value, '$[3]'))='root' OR "
     "(m.buzz_thread_parent IS NULL AND lower(json_extract(t.value, '$[3]'))='reply'))) "
@@ -548,6 +549,12 @@ update_read_state(GhStore *store, gint64 conversation_id, GhStoreReadMove move, 
 }
 
 gboolean
+gh_store_nip29_recount(GhStore *store, gint64 room, GError **error)
+{
+  return update_read_state(store, room, GH_STORE_READ_RECOUNT, 0, 0, NULL, error);
+}
+
+gboolean
 gh_store_nip29_delete_message(GhStore *store, const gchar *room_id, const gchar *event_id,
                               GError **error)
 {
@@ -661,6 +668,26 @@ delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
   GhStore *store = self->store;
   const gboolean own = gh_message_is_self(message);
   const gchar *room_id = gh_message_get_room_id(message);
+  GhStoreAdmitResult result = GH_STORE_ADMIT_DUPLICATE;
+  gint64 row = 0, conversation_id = 0;
+  gboolean found = FALSE;
+  if (!gh_store_begin(store, error))
+    return FALSE;
+  if (gh_message_is_buzz(message) && gh_message_is_signed(message)) {
+    gboolean deleted = FALSE;
+    if (!lookup_room(store, room_id, &found, &conversation_id, error) ||
+        (found && !gh_buzz_edit_prepare_original(store, conversation_id, message, &deleted, error)))
+      goto fail;
+    if (deleted) {
+      if (!gh_store_nip29_delete_message(store, room_id, gh_message_get_rumor_id(message), error))
+        goto fail;
+      commit->hidden = TRUE;
+      return gh_store_commit(store, error);
+    }
+    g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
+    if (model && !gh_conversation_store_classify(model, message, &disposition, error))
+      goto fail;
+  }
   GhStoreMessage m = {
     .backend = GH_STORE_BACKEND_NIP29,
     .backend_key = room_id,
@@ -669,7 +696,7 @@ delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
     .kind = gh_message_get_kind(message),
     .created_at = gh_message_get_created_at(message),
     .direction = own ? GH_STORE_DIRECTION_OUT : GH_STORE_DIRECTION_IN,
-    .body = gh_message_get_content(message),
+    .body = gh_message_get_buzz_edit_unavailable(message) ? NULL : gh_message_get_content(message),
     .raw_json = gh_message_get_rumor_json(message),
     .buzz_thread_parent = gh_message_get_buzz_parent(message),
     .reply_to = gh_message_is_buzz(message) ? gh_message_get_reply_to_id(message) : NULL,
@@ -679,11 +706,6 @@ delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
     .drop = disposition == GH_MESSAGE_DROP,
     .request_state = GH_STORE_REQUEST_ACCEPTED,
   };
-  GhStoreAdmitResult result = GH_STORE_ADMIT_DUPLICATE;
-  gint64 row = 0, conversation_id = 0;
-  gboolean found = FALSE;
-  if (!gh_store_begin(store, error))
-    return FALSE;
   if (!gh_store_admit(store, &m, &result, &row, error) ||
       !lookup_room(store, room_id, &found, &conversation_id, error))
     goto fail;
@@ -696,8 +718,22 @@ delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
     if (result == GH_STORE_ADMIT_STORED && gh_message_is_buzz_history(message) &&
         !mark_thread_history(store, row, error))
       goto fail;
-    if (commit->duplicate && own && gh_message_is_buzz(message) && gh_message_is_signed(message) &&
-        !confirm_buzz_echo(store, row, &m, error))
+    if (commit->duplicate && gh_message_is_buzz(message) && gh_message_is_signed(message)) {
+      g_autoptr(GhStoreNip29BuzzMessage) prior =
+        gh_store_nip29_get_buzz_message(store, conversation_id, m.backend_msg_id, error);
+      if (!prior || (own && !confirm_buzz_echo(store, row, &m, error)))
+        goto fail;
+      if (!prior->body)
+        gh_message_set_buzz_edit_unavailable(message, TRUE);
+      else if (gh_message_get_buzz_edit_unavailable(message)) {
+        if (!gh_store_buzz_withhold_projection(store, conversation_id, m.backend_msg_id, error))
+          goto fail;
+      } else if (!gh_store_buzz_project_message(store, conversation_id, m.backend_msg_id, m.body,
+                disposition == GH_MESSAGE_DROP, disposition == GH_MESSAGE_HIDE_RETAIN, error))
+        goto fail;
+    }
+    if (!commit->duplicate && gh_message_is_buzz(message) && disposition == GH_MESSAGE_HIDE_RETAIN &&
+        !gh_store_buzz_project_message(store, conversation_id, m.backend_msg_id, m.body, FALSE, TRUE, error))
       goto fail;
     /* An own event: its local echo reads what arrived before it; one another
      * device posted (first delivered now) moves the reply boundary. */
@@ -785,9 +821,9 @@ typedef struct {
  * NULL) or those before the listed room's floor, as gh-store-conversations.c
  * does for NIP-17 rooms. */
 static GhMessage *
-restore_message(GhStoreNip29 *self, const gchar *room_id, const gchar *relay_url,
-                sqlite3_stmt *stmt,
-                int json_column, int managed_column, int seq_column, int kind_column, GError **error)
+restore_message(GhStoreNip29 *self, const gchar *room_id, const gchar *relay_url, gint64 room, sqlite3_stmt *stmt,
+                int json_column, int managed_column, int seq_column, int kind_column,
+                int body_column, GError **error)
 {
   const gchar *json = (const gchar *)sqlite3_column_text(stmt, json_column);
   gint kind = sqlite3_column_int(stmt, kind_column);
@@ -797,6 +833,12 @@ restore_message(GhStoreNip29 *self, const gchar *room_id, const gchar *relay_url
   GhMessage *message = buzz ? gh_message_new_from_managed_buzz_event(self->account, relay_url,
                                                                     json, pin, error)
                            : gh_message_new_from_nip29_event(self->account, relay_url, json, error);
+  if (message && buzz) {
+    if (sqlite3_column_type(stmt, body_column) == SQLITE_NULL)
+      gh_message_set_buzz_edit_unavailable(message, TRUE);
+    else if (!gh_buzz_edit_restore(self->store, room, message, error))
+      g_clear_object(&message);
+  }
   if (message) {
     gint64 seq = sqlite3_column_int64(stmt, seq_column);
     if (buzz && seq < 0)
@@ -835,7 +877,7 @@ restore_room(GhStoreNip29 *self, GhConversationStore *model, gint64 conversation
   }
   stmt = prepare(store,
     "SELECT created_at, backend_msg_id, raw_json, expires_at, seq, kind, " MANAGED_ROOM_SQL
-    "FROM messages "
+    ", body FROM messages "
     "WHERE conversation_id = ?1 AND social_hidden = 0 AND (?2 = 0 OR created_at < ?3 OR "
     "(created_at = ?3 AND backend_msg_id < ?4)) "
     "ORDER BY created_at DESC, backend_msg_id DESC LIMIT ?5", error);
@@ -869,7 +911,7 @@ restore_room(GhStoreNip29 *self, GhConversationStore *model, gint64 conversation
       if (expires_at > 0 && expires_at <= now)
         continue;
       g_autoptr(GError) bad = NULL;
-      GhMessage *message = restore_message(self, room_id, relay_url, stmt, 2, 6, 4, 5, &bad);
+      GhMessage *message = restore_message(self, room_id, relay_url, conversation_id, stmt, 2, 6, 4, 5, 7, &bad);
       if (!message || g_strcmp0(gh_message_get_room_id(message), room_id) != 0) {
         g_warning("Groundhog skipped a stored group message that failed verification: %s",
                   bad ? bad->message : "it belongs to another group");
@@ -1054,7 +1096,7 @@ gh_store_nip29_load_newer(GhStoreNip29 *self, GhConversation *conversation, guin
   g_autoptr(GPtrArray) messages = g_ptr_array_new_with_free_func(g_object_unref);
   sqlite3_stmt *stmt = prepare(store,
     "SELECT raw_json, expires_at, seq, kind, " MANAGED_ROOM_SQL
-    "FROM messages WHERE conversation_id = ?1 AND social_hidden = 0 "
+    ", body FROM messages WHERE conversation_id = ?1 AND social_hidden = 0 "
     "AND (created_at > ?2 OR (created_at = ?2 AND backend_msg_id > ?3)) "
     "ORDER BY created_at ASC, backend_msg_id ASC", error);
   if (!stmt)
@@ -1078,7 +1120,7 @@ gh_store_nip29_load_newer(GhStoreNip29 *self, GhConversation *conversation, guin
     if (expires_at > 0 && expires_at <= now)
       continue;
     g_autoptr(GError) bad = NULL;
-    GhMessage *message = restore_message(self, room_id, relay_url, stmt, 0, 4, 2, 3, &bad);
+    GhMessage *message = restore_message(self, room_id, relay_url, id, stmt, 0, 4, 2, 3, 5, &bad);
     if (!message || g_strcmp0(gh_message_get_room_id(message), room_id) != 0) {
       g_warning("Groundhog skipped a stored group message that failed verification: %s",
                 bad ? bad->message : "it belongs to another group");

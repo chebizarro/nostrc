@@ -79,6 +79,8 @@ gboolean gh_store_nip29_enqueue_operation(GhStore *store, gint64 conversation_id
                                           const gchar *op_id, const gchar *unsigned_json,
                                           gint64 *out_outbox_id, GError **error);
 
+gboolean gh_store_nip29_recount(GhStore *, gint64 room, GError **);
+
 /* A group event an admin deleted (kind 9005): its message leaves the room's
  * stored history and the unread count follows. Its id stays in `seen`, so
  * backfill does not bring it back. Nothing stored is success. */

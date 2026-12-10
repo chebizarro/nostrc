@@ -263,6 +263,7 @@ gh_signer_declared_permissions(void)
     "sign_event:10002", "sign_event:10009", "sign_event:10050",
     "sign_event:20001", "sign_event:20002", "sign_event:22242",
     "sign_event:24242", "sign_event:27001", "sign_event:27235", "sign_event:30443",
+    "sign_event:40003",
     "sign_event:41010", "sign_event:41011", "sign_event:41012",
     "nip04_decrypt", "nip44_encrypt", "nip44_decrypt", NULL
   };

@@ -4,6 +4,7 @@
 #include "gh-buzz-admin-ui.h"
 #include "gh-buzz-admin.h"
 #include "gh-buzz-thread-ui.h"
+#include "gh-buzz-edit-ui.h"
 #include "gh-buzz-read-state-ui.h"
 #include "gh-store-buzz.h"
 #include "gh-buzz-search-ui.h"
@@ -24,7 +25,7 @@ typedef struct {
   GhBuzzService *service;
   GhConversationStore *conversations;
   gchar *account;
-  GWeakRef dialog;
+  GWeakRef dialog, edit_dialog;
   GhNip29Room *room;
   GhBuzzWorkspace *room_workspace, *ephemeral;
   gboolean read_focused;
@@ -104,6 +105,7 @@ ui_free(gpointer data)
 {
   Ui *ui = data;
   g_weak_ref_clear(&ui->dialog);
+  g_weak_ref_clear(&ui->edit_dialog);
   if (ui->ephemeral)
     gh_buzz_workspace_select_ephemeral(ui->ephemeral, FALSE, FALSE, NULL, FALSE);
   g_clear_object(&ui->ephemeral);
@@ -187,9 +189,21 @@ invalidate_flat_filter(GtkFilter *filter)
 }
 
 static void
+close_edit_dialog(Ui *ui)
+{
+  g_autoptr(AdwDialog) edit = ui ? g_weak_ref_get(&ui->edit_dialog) : NULL;
+  if (edit) {
+    g_weak_ref_set(&ui->edit_dialog, NULL);
+    gh_buzz_edit_ui_cancel(edit);
+    adw_dialog_force_close(edit);
+  }
+}
+
+static void
 close_dialog(GhWindow *window)
 {
   Ui *ui = ui_of(window);
+  close_edit_dialog(ui);
   g_autoptr(AdwDialog) dialog = ui ? g_weak_ref_get(&ui->dialog) : NULL;
   if (dialog) {
     g_weak_ref_set(&ui->dialog, NULL);
@@ -363,6 +377,14 @@ composer_activity(GhWindow *window)
 }
 
 static void
+set_edit_available(GhWindow *window, gboolean available)
+{
+  GAction *action = g_action_map_lookup_action(G_ACTION_MAP(window), "buzz-edit");
+  if (action)
+    g_simple_action_set_enabled(G_SIMPLE_ACTION(action), available);
+}
+
+static void
 sync_room(GhWindow *window)
 {
   Ui *ui = ui_of(window);
@@ -380,6 +402,7 @@ sync_room(GhWindow *window)
     gh_sidebar_page_set_panel_selection(sidebar, NULL);
     return;
   }
+  set_edit_available(window, !gh_nip29_room_get_buzz_read_only(ui->room));
   gh_content_page_set_buzz_search_available(gh_window_get_content(window),
     gh_buzz_workspace_can_search(ui->room_workspace, ui->room));
   gh_content_page_set_workspace_dm_privacy(gh_window_get_content(window),
@@ -410,6 +433,29 @@ open_thread(GSimpleAction *action, GVariant *target, gpointer data)
 }
 
 static void
+open_edit(GSimpleAction *action, GVariant *target, gpointer data)
+{
+  (void)action;
+  GhWindow *window = data;
+  Ui *ui = ui_of(window);
+  const gchar *room_id, *id;
+  g_variant_get(target, "(&s&s)", &room_id, &id);
+  GhConversation *selected = gh_sidebar_page_get_selected(gh_window_get_sidebar(window));
+  if (!ui || !ui->room || !ui->room_workspace || !selected ||
+      !gh_nip29_room_get_buzz_access(ui->room) || gh_nip29_room_get_buzz_read_only(ui->room) ||
+      g_strcmp0(room_id, gh_nip29_room_get_room_id(ui->room)) ||
+      g_strcmp0(room_id, gh_conversation_get_room_id(selected)))
+    return;
+  g_autoptr(GhMessage) message = gh_nip29_room_get_thread_message(ui->room, id, NULL);
+  if (!message || !gh_message_can_buzz_edit(message))
+    return;
+  close_edit_dialog(ui);
+  AdwDialog *dialog = gh_buzz_edit_ui_new(ui->room_workspace, ui->room, message);
+  g_weak_ref_set(&ui->edit_dialog, dialog);
+  adw_dialog_present(dialog, GTK_WIDGET(window));
+}
+
+static void
 open_search(GSimpleAction *action, GVariant *target, gpointer data)
 {
   (void)action;
@@ -433,6 +479,7 @@ clear_room(GhWindow *window)
 {
   Ui *ui = ui_of(window);
   if (ui->room) {
+    close_edit_dialog(ui);
     g_autoptr(AdwDialog) dialog = g_weak_ref_get(&ui->dialog);
     if (dialog && (g_object_get_data(G_OBJECT(dialog), "gh-workspace-thread-dialog") ||
                    g_object_get_data(G_OBJECT(dialog), "gh-workspace-search-dialog")))
@@ -442,6 +489,7 @@ clear_room(GhWindow *window)
     g_clear_object(&ui->room);
     g_clear_object(&ui->room_workspace);
   }
+  set_edit_available(window, FALSE);
   gh_content_page_set_buzz_search_available(gh_window_get_content(window), FALSE);
   gh_content_page_set_workspace_dm_privacy(gh_window_get_content(window), NULL);
   set_banner(gh_content_page_get_workspace_banner(gh_window_get_content(window)), NULL, NULL, NULL);
@@ -1353,6 +1401,7 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
     g_action_map_remove_action(G_ACTION_MAP(window), "workspaces");
     g_action_map_remove_action(G_ACTION_MAP(window), "add-workspace");
     g_action_map_remove_action(G_ACTION_MAP(window), "buzz-thread");
+    g_action_map_remove_action(G_ACTION_MAP(window), "buzz-edit");
     g_action_map_remove_action(G_ACTION_MAP(window), "buzz-search");
     if (ui->ephemeral) {
       g_signal_handlers_disconnect_by_func(ui->ephemeral, sync_typing, window);
@@ -1373,6 +1422,7 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
     { .name = "workspaces", .activate = window_action },
     { .name = "add-workspace", .activate = window_action },
     { .name = "buzz-thread", .activate = open_thread, .parameter_type = "(ss)" },
+    { .name = "buzz-edit", .activate = open_edit, .parameter_type = "(ss)" },
     { .name = "buzz-search", .activate = open_search },
   };
   g_action_map_add_action_entries(G_ACTION_MAP(window), actions, G_N_ELEMENTS(actions), window);

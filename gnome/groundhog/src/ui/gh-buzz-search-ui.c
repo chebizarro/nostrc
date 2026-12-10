@@ -106,6 +106,32 @@ show_status(SearchPane *pane, const gchar *title)
 }
 
 static void
+update_hit_text(GtkLabel *label, GhMessage *hit)
+{
+  const gchar *text = gh_message_get_content(hit);
+  g_autofree gchar *snippet = g_utf8_substring(text, 0, MIN(g_utf8_strlen(text, -1), 240));
+  gtk_label_set_text(label, *snippet ? snippet : _("Message"));
+}
+
+static void
+projection_changed(GhNip29Room *room, AdwDialog *dialog)
+{
+  SearchPane *pane = pane_of(dialog);
+  for (GtkWidget *row = gtk_widget_get_first_child(GTK_WIDGET(pane->list)), *next;
+       row; row = next) {
+    next = gtk_widget_get_next_sibling(row);
+    GhMessage *hit = g_object_get_data(G_OBJECT(row), "hit");
+    g_autoptr(GhMessage) current = gh_nip29_room_decode_buzz_hit(room, gh_message_get_rumor_json(hit));
+    if (!current)
+      gtk_list_box_remove(pane->list, row);
+    else {
+      update_hit_text(g_object_get_data(G_OBJECT(row), "snippet"), current);
+      g_object_set_data_full(G_OBJECT(row), "hit", g_steal_pointer(&current), g_object_unref);
+    }
+  }
+}
+
+static void
 search_done(GObject *source, GAsyncResult *result, gpointer data)
 {
   g_autoptr(GError) error = NULL;
@@ -121,10 +147,12 @@ search_done(GObject *source, GAsyncResult *result, gpointer data)
     return;
   }
   for (guint i = 0; i < hits->len; i++) {
-    GhMessage *hit = g_ptr_array_index(hits, i);
-    const gchar *text = gh_message_get_content(hit);
-    g_autofree gchar *snippet = g_utf8_substring(text, 0, MIN(g_utf8_strlen(text, -1), 240));
-    GtkWidget *label = gtk_label_new(*snippet ? snippet : _("Message"));
+    GhMessage *candidate = g_ptr_array_index(hits, i);
+    g_autoptr(GhMessage) hit = gh_nip29_room_decode_buzz_hit(pane->room, gh_message_get_rumor_json(candidate));
+    if (!hit)
+      continue;
+    GtkWidget *label = gtk_label_new(NULL);
+    update_hit_text(GTK_LABEL(label), hit);
     gtk_label_set_xalign(GTK_LABEL(label), 0);
     gtk_label_set_wrap(GTK_LABEL(label), TRUE);
     gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
@@ -147,10 +175,11 @@ search_done(GObject *source, GAsyncResult *result, gpointer data)
     gtk_widget_set_margin_bottom(child, 9);
     GtkWidget *row = gtk_list_box_row_new();
     gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), child);
+    g_object_set_data(G_OBJECT(row), "snippet", label);
     g_object_set_data_full(G_OBJECT(row), "hit", g_object_ref(hit), g_object_unref);
     gtk_list_box_append(pane->list, row);
   }
-  show_status(pane, hits->len ? NULL : _("No Results"));
+  show_status(pane, gtk_widget_get_first_child(GTK_WIDGET(pane->list)) ? NULL : _("No Results"));
 }
 
 static void
@@ -483,6 +512,7 @@ gh_buzz_search_ui_new(GhWindow *window, GhBuzzWorkspace *workspace, GhNip29Room 
   g_signal_connect_swapped(submit_button, "clicked", G_CALLBACK(submit_clicked), dialog);
   g_signal_connect_swapped(cancel, "clicked", G_CALLBACK(cancel_clicked), dialog);
   g_signal_connect(pane->list, "row-activated", G_CALLBACK(activate_hit), dialog);
+  g_signal_connect_object(room, "buzz-projection-changed", G_CALLBACK(projection_changed), dialog, 0);
   g_signal_connect_object(room, "history-page", G_CALLBACK(history_page), dialog, 0);
   g_signal_connect_after(dialog, "map", G_CALLBACK(focus_entry), NULL);
   g_signal_connect(dialog, "closed", G_CALLBACK(gh_buzz_search_ui_cancel), NULL);

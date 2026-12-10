@@ -44,6 +44,8 @@ gboolean gh_store_buzz_prune_pending(GhStore *, const gchar *relay_url, guint *o
 /* Winning signed edit JSON (owned), or NULL if absent or on error. */
 gchar *gh_store_buzz_lookup_edit(GhStore *, gint64 room, const gchar *target_id, GError **);
 /* Reviewed deletion only; pending evidence never suppresses a target. */
+gchar *gh_store_buzz_lookup_pending_edit_event(GhStore *, gint64 room, const gchar *event_id, GError **);
+gchar *gh_store_buzz_lookup_edit_event(GhStore *, gint64 room, const gchar *event_id, GError **);
 gboolean gh_store_buzz_has_tombstone(GhStore *, gint64 room, const gchar *target_id,
                                      gboolean *out_deleted, GError **);
 /* Reviewed and unexpired pending evidence for this target. These bounded
@@ -52,6 +54,12 @@ GPtrArray *gh_store_buzz_list_evidence(GhStore *, gint64 room, const gchar *targ
                                       guint limit, gboolean *out_more, GError **);
 /* Updates body and visibility without touching signed original or sequence.
  * hidden covers non-content policy; either bit hides the message. */
+gboolean gh_store_buzz_expire_target(GhStore *, gint64 room, const gchar *target_id,
+                                     gboolean *expired, GError **);
+GPtrArray *gh_store_buzz_list_pending_evidence(GhStore *, gint64 room, const gchar *target_id,
+                                              GError **error);
+/* Preserve visibility, but withhold text/attachments until provenance is recovered. */
+gboolean gh_store_buzz_withhold_projection(GhStore *, gint64 room, const gchar *event_id, GError **);
 gboolean gh_store_buzz_project_message(GhStore *, gint64 room, const gchar *event_id,
                                        const gchar *body, gboolean hidden, gboolean content_hidden, GError **);
 

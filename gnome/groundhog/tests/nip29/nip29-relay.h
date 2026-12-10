@@ -102,6 +102,10 @@ typedef struct {
   guint buzz_presence_queries, buzz_presence_writes, buzz_typing_writes;
   gboolean buzz_hold_presence, buzz_refuse_typing;
   guint buzz_presence_status;
+  gboolean buzz_edits, buzz_refuse_edit, buzz_drop_edit_ok, buzz_hold_edit_head;
+  SoupServerMessage *buzz_pending_edit_head;
+  guint buzz_edit_queries, buzz_edit_writes, buzz_edit_status;
+  const gchar *buzz_edit_head_json;
   const gchar *buzz_presence_json;
   SoupServerMessage *buzz_pending_presence;
   gboolean buzz_read_v1, buzz_hold_read;
@@ -689,6 +693,31 @@ nip29_on_event(Nip29Relay *relay, SoupWebsocketConnection *connection, NostrEven
     nip29_publish_state(relay, group);
     return;
   }
+  if (relay->buzz && relay->buzz_edits && kind == 40003) {
+    relay->buzz_edit_writes++;
+    const gchar *target = nip29_tag_value(event, "e");
+    gboolean allowed = FALSE;
+    for (guint i = 0; target && i < relay->events->len; i++) {
+      NostrEvent *original = g_ptr_array_index(relay->events, i);
+      if (g_ascii_strcasecmp(target, nip29_event_id(original)) == 0 &&
+          g_strcmp0(nip29_tag_value(original, "h"), nip29_tag_value(event, "h")) == 0 &&
+          g_strcmp0(nostr_event_get_pubkey(original), nostr_event_get_pubkey(event)) == 0) {
+        allowed = TRUE;
+        break;
+      }
+    }
+    if (allowed && member && relay->buzz_drop_edit_ok) {
+      g_ptr_array_add(relay->events, event); /* committed without echo or OK */
+      soup_websocket_connection_close(connection, SOUP_WEBSOCKET_CLOSE_GOING_AWAY, "fixture lost OK");
+    } else if (allowed && member && !relay->buzz_refuse_edit) {
+      nip29_store(relay, event);
+      nip29_ok(relay, connection, event, TRUE, "");
+    } else {
+      nip29_ok(relay, connection, event, FALSE, "restricted: edit target unavailable");
+      nostr_event_free(event);
+    }
+    return;
+  }
   if (kind == 5 || kind == 7 || (relay->buzz ? (kind == 9 || kind == 40002)
                                                : (kind >= 9 && kind <= 12))) {
     if (!member) {
@@ -1092,6 +1121,10 @@ nip29_relay_clear(Nip29Relay *relay)
     soup_server_message_unpause(relay->buzz_pending_claim);
     g_clear_object(&relay->buzz_pending_claim);
   }
+  if (relay->buzz_pending_edit_head) {
+    soup_server_message_unpause(relay->buzz_pending_edit_head);
+    g_clear_object(&relay->buzz_pending_edit_head);
+  }
   if (relay->buzz_pending_presence) {
     soup_server_message_unpause(relay->buzz_pending_presence);
     g_clear_object(&relay->buzz_pending_presence);
@@ -1240,6 +1273,31 @@ buzz_relay_http(SoupServer *server, SoupServerMessage *msg, const char *path,
   g_assert_true(g_hash_table_add(relay->buzz_claim_ids, g_strdup(nip29_event_id(event))));
   nostr_event_free(event);
   if (g_str_equal(path, "/query")) {
+    if (relay->buzz_edits && json_is_array(body)) {
+      g_assert_cmpuint(json_array_size(body), ==, 1);
+      json_t *filter = json_array_get(body, 0);
+      g_assert_cmpuint(json_object_size(filter), ==, 5);
+      g_assert_cmpint(json_integer_value(json_object_get(filter, "effective_edit")), ==, 1);
+      g_assert_cmpstr(json_string_value(json_object_get(filter, "consistency")), ==, "strong");
+      json_t *kinds = json_object_get(filter, "kinds");
+      const gint expected[] = {9, 40002, 40008, 45001, 45003};
+      g_assert_cmpuint(json_array_size(kinds), ==, G_N_ELEMENTS(expected));
+      for (guint i = 0; i < G_N_ELEMENTS(expected); i++)
+        g_assert_cmpint(json_integer_value(json_array_get(kinds, i)), ==, expected[i]);
+      json_t *ids = json_object_get(filter, "ids"), *channels = json_object_get(filter, "#h");
+      g_assert_cmpuint(json_array_size(ids), ==, 1);
+      g_assert_cmpuint(json_array_size(channels), ==, 1);
+      g_assert_true(g_uuid_string_is_valid(json_string_value(json_array_get(channels, 0))));
+      g_assert_cmpuint(strlen(json_string_value(json_array_get(ids, 0))), ==, 64);
+      relay->buzz_edit_queries++;
+      buzz_relay_json(msg, relay->buzz_edit_status ? relay->buzz_edit_status : 200,
+        relay->buzz_edit_head_json ? relay->buzz_edit_head_json : "[]");
+      if (relay->buzz_hold_edit_head) {
+        soup_server_message_pause(msg);
+        relay->buzz_pending_edit_head = g_object_ref(msg);
+      }
+      return;
+    }
     g_assert_cmpint(json_integer_value(json_array_get(json_object_get(body, "kinds"), 0)), ==, 40902);
     json_t *authors = json_object_get(body, "authors");
     g_assert_true(json_is_array(authors));

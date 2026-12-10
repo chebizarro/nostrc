@@ -149,6 +149,21 @@ buzz_test_workflow_output(void)
   g_assert_null(gh_message_get_buzz_workflow_owner(gh_conversation_lookup_message(model, unmarked_id)));
   g_assert_null(gh_message_get_buzz_workflow_owner(gh_conversation_lookup_message(model, duplicate_id)));
 
+  g_assert_false(gh_message_can_buzz_edit(verified));
+  const gint64 at = gh_clock_get_unix(f.core.clock);
+  NostrEvent *forgery = buzz_edit_signed(40003, at, BUZZ_CHAN, output_id, "forged edit", FALSE, KEY_BOB);
+  g_autofree gchar *edit_wire = nip29_event_json(forgery);
+  g_assert_true(gh_nip29_room_apply_buzz_edit_head(room, edit_wire, NULL));
+  nip29_store(&f.relay, forgery);
+  NostrEvent *ordinary_edit = buzz_edit_signed(40003, at, BUZZ_CHAN, lookalike_id,
+                                              "ordinary replacement", FALSE, KEY_BOB);
+  g_autofree gchar *edit_id = g_strdup(nip29_event_id(ordinary_edit));
+  nip29_store(&f.relay, ordinary_edit);
+  BuzzEditWait edit_wait = {model, lookalike_id, "ordinary replacement", edit_id};
+  gh_test_spin_until(buzz_edit_visible, &edit_wait);
+  g_assert_null(gh_message_get_buzz_workflow_owner(ordinary));
+  g_assert_cmpstr(gh_message_get_content(verified), ==, literal);
+  g_assert_null(gh_message_get_buzz_edit_id(verified));
   g_autoptr(GhMessage) before = g_object_ref(verified);
   g_autoptr(GError) error = NULL;
   g_assert_true(gh_nip29_service_reset_latest(f.core.service, model, &error));

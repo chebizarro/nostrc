@@ -186,6 +186,8 @@ GhConversation *gh_conversation_store_ensure_group(GhConversationStore *self,
  * room (gh_conversation_remove()) and moves the room to its new place in
  * the store order; the room stays listed, even when empty. Calls no
  * delegate. TRUE when the model held the rumor. */
+gboolean gh_conversation_store_remove_room_message(GhConversationStore *, const gchar *room_id,
+                                                    const gchar *event_id);
 gboolean gh_conversation_store_remove_message(GhConversationStore *self,
                                               const gchar *rumor_id);
 

@@ -1,4 +1,6 @@
 #include "gh-buzz-http.h"
+#include "gh-buzz-edit.h"
+#include "gh-nip29-template.h"
 
 #include <jansson.h>
 #include <nostr/nip98/nip98.h>
@@ -155,6 +157,7 @@ typedef struct {
   GhAccountController *accounts;
   gchar *account, *relay, *code, *version, *url, *hash;
   gchar expected_id[65];
+  gchar *edit_channel, *edit_target;
   GBytes *bytes;
   guint64 generation;
   gboolean age;
@@ -174,6 +177,8 @@ claim_free(gpointer data)
   g_free(c->version);
   g_free(c->url);
   g_free(c->hash);
+  g_free(c->edit_channel);
+  g_free(c->edit_target);
   g_clear_pointer(&c->bytes, g_bytes_unref);
   g_free(c);
 }
@@ -492,6 +497,95 @@ gh_buzz_http_presence_async(GhNetHttp *http, GhAccountController *accounts,
 
 GPtrArray *
 gh_buzz_http_presence_finish(GAsyncResult *result, GError **error)
+{
+  return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+void
+gh_buzz_edit_head_free(GhBuzzEditHead *head)
+{
+  if (!head)
+    return;
+  free(head->original);
+  free(head->edit);
+  g_free(head);
+}
+
+static void
+edit_head_received(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GTask) task = data;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNetHttpResponse) response = gh_net_http_post_json_finish(GH_NET_HTTP(source), result, &error);
+  if (!claim_current(task))
+    return;
+  if (!response) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  Claim *c = g_task_get_task_data(task);
+  g_autofree gchar *body = json_body(response->body);
+  json_auto_t *root = response->status == 200 && body ? json_loads(body, JSON_REJECT_DUPLICATES, NULL) : NULL;
+  g_autoptr(GhBuzzEditHead) head = g_new0(GhBuzzEditHead, 1);
+  json_t *original = json_object_get(root, "original"), *edit = json_object_get(root, "edit");
+  head->original = json_dumps(original, JSON_COMPACT);
+  if (json_is_object(edit))
+    head->edit = json_dumps(edit, JSON_COMPACT);
+  NostrEvent *target = nostr_event_new(), *replacement = nostr_event_new();
+  GhBuzzEdit decoded;
+  gchar target_id[65];
+  gboolean valid = json_is_integer(json_object_get(root, "effective_edit")) &&
+    json_integer_value(json_object_get(root, "effective_edit")) == 1 && head->original &&
+    nostr_event_deserialize_signed(target, head->original, NULL) == NOSTR_EVENT_VALIDATION_OK &&
+    nostr_event_compute_id(target, target_id) == NOSTR_EVENT_VALIDATION_OK &&
+    g_strcmp0(target_id, c->edit_target) == 0 &&
+    gh_buzz_edit_governs(nostr_event_get_kind(target)) &&
+    gh_buzz_edit_channel_matches(target, c->edit_channel, FALSE) &&
+    (json_is_null(edit) || (head->edit &&
+      nostr_event_deserialize_signed(replacement, head->edit, NULL) == NOSTR_EVENT_VALIDATION_OK &&
+      gh_buzz_wire_edit(replacement, &decoded) && g_strcmp0(decoded.channel, c->edit_channel) == 0 &&
+      g_strcmp0(decoded.target, c->edit_target) == 0));
+  nostr_event_free(target);
+  nostr_event_free(replacement);
+  if (valid)
+    g_task_return_pointer(task, g_steal_pointer(&head), (GDestroyNotify)gh_buzz_edit_head_free);
+  else
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                            "Workspace did not return a verified effective edit");
+}
+
+void
+gh_buzz_http_edit_head_async(GhNetHttp *http, GhAccountController *accounts, const gchar *account,
+                            guint64 generation, const gchar *relay, const gchar *channel,
+                            const gchar *target, GCancellable *cancel, GAsyncReadyCallback callback,
+                            gpointer data)
+{
+  g_autoptr(GTask) task = g_task_new(http, cancel, callback, data);
+  if (!channel || !g_uuid_string_is_valid(channel) || !gh_nip29_is_hex64(target)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid edit target");
+    return;
+  }
+  Claim *c = g_new0(Claim, 1);
+  c->accounts = g_object_ref(accounts);
+  c->account = g_strdup(account);
+  c->generation = generation;
+  c->relay = g_strdup(relay);
+  c->edit_channel = g_strdup(channel);
+  c->edit_target = g_strdup(target);
+  c->received = edit_head_received;
+  c->response_limit = GH_NET_HTTP_MAX_JSON_POST;
+  g_task_set_task_data(task, c, claim_free);
+  json_auto_t *filter = json_pack("[{s:[i,i,i,i,i],s:[s],s:[s],s:i,s:s}]",
+    "kinds", 9, GH_BUZZ_KIND_RICH, GH_BUZZ_KIND_DIFF, GH_BUZZ_KIND_FORUM_POST,
+    GH_BUZZ_KIND_FORUM_COMMENT, "ids", target, "#h", channel,
+    "effective_edit", 1, "consistency", "strong");
+  gchar *wire = json_dumps(filter, JSON_COMPACT);
+  sign_post(task, "/query", g_strdup(wire));
+  free(wire);
+}
+
+GhBuzzEditHead *
+gh_buzz_http_edit_head_finish(GAsyncResult *result, GError **error)
 {
   return g_task_propagate_pointer(G_TASK(result), error);
 }

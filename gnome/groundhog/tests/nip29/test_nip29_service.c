@@ -2287,6 +2287,7 @@ test_nip11_local_denial(void)
 #include "../buzz/buzz-dm-cases.h"
 #include "../buzz/buzz-admin-cases.h"
 #include "../buzz/buzz-thread-cases.h"
+#include "../buzz/buzz-edit-cases.h"
 #include "../buzz/buzz-read-state-cases.h"
 #include "../buzz/buzz-search-cases.h"
 #include "../buzz/buzz-workflow-cases.h"
@@ -2374,6 +2375,10 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/buzz-service/ephemeral/defaults", buzz_test_ephemeral_defaults);
   g_test_add_func("/groundhog/buzz-service/admission", buzz_test_admission);
   g_test_add_func("/groundhog/buzz-service/thread-paths", buzz_test_thread_paths);
+  g_test_add_func("/groundhog/buzz-service/edit-fold", buzz_test_edit_fold);
+  g_test_add_func("/groundhog/buzz-service/edit-save", buzz_test_edit_save);
+  g_test_add_func("/groundhog/buzz-service/edit-archive", buzz_test_edit_archive);
+  g_test_add_func("/groundhog/buzz-read-state/edit-no-refresh", read_test_edit_does_not_refresh);
   g_test_add_func("/groundhog/buzz-read-state/fallback", read_test_fallback);
   g_test_add_func("/groundhog/buzz-read-state/create-leave", read_test_create_and_leave);
   g_test_add_func("/groundhog/buzz-read-state/removed-during-sign", read_test_removed_during_sign);

@@ -414,6 +414,7 @@ gh_buzz_thread_ui_new(GhNip29Room *room, GhConversation *conversation, const gch
   g_signal_connect_swapped(pane->draft, "changed", G_CALLBACK(sync_composer), pane);
   g_signal_connect_object(conversation, "items-changed", G_CALLBACK(messages_changed), dialog, 0);
   g_signal_connect_object(room, "notify::buzz-read-only", G_CALLBACK(refresh), dialog, G_CONNECT_SWAPPED);
+  g_signal_connect_object(room, "buzz-projection-changed", G_CALLBACK(refresh), dialog, G_CONNECT_SWAPPED);
   g_signal_connect(dialog, "closed", G_CALLBACK(gh_buzz_thread_ui_cancel), NULL);
   refresh(dialog);
   return dialog;
