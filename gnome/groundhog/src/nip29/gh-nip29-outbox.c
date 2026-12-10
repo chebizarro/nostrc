@@ -7,6 +7,7 @@
 #include "gh-store-nip29.h"
 
 #include <nostr-event.h>
+#include <nostr-kinds.h>
 #include <nostr-tag.h>
 #include <string.h>
 
@@ -571,7 +572,8 @@ target_allowed(GhNip29Op *op, gboolean *selected)
 {
   GhNip29Outbox *self = op->outbox;
   return !self->target_gate ||
-    self->target_gate(op->relay_url, op->group_id, op->kind, op->event_id, selected, self->target_data);
+    self->target_gate(op->relay_url, op->group_id, op->kind, op->event_id,
+                      op->entry->rumor_json, selected, self->target_data);
 }
 
 void
@@ -714,7 +716,12 @@ record_outcome(GhNip29Op *op, GhStoreOutboxEvent *event, GhStoreOutboxTarget *ta
   target->outcome = outcome;
   target->ok_prefix = record.ok_prefix;
   g_free(target->ok_message);
-  target->ok_message = message ? g_utf8_make_valid(message, MIN(strlen(message), MAX_RELAY_TEXT))
+  /* Buzz batch adds may name 100 people. Keep the full bounded report in
+   * the live receipt; the persisted diagnostic text keeps its store bound. */
+  gsize max_text = op->kind == NOSTR_KIND_SIMPLE_GROUP_ADD_USER && message &&
+    (g_str_has_prefix(message, "members: ") || g_str_has_prefix(message, "invalid: members: "))
+      ? 64 * 1024 : MAX_RELAY_TEXT;
+  target->ok_message = message ? g_utf8_make_valid(message, MIN(strlen(message), max_text))
                                : NULL;
   if (count) {
     target->attempts++;
@@ -1095,7 +1102,7 @@ gh_nip29_outbox_enqueue(GhNip29Outbox *self, gint64 conversation_id,
   }
   gboolean selected = FALSE;
   if (self->target_gate &&
-      !self->target_gate(room_relay, group_id, kind, id, &selected, self->target_data)) {
+      !self->target_gate(room_relay, group_id, kind, id, unsigned_json, &selected, self->target_data)) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
                         "Workspace access is not verified for this operation");
     return NULL;

@@ -350,9 +350,10 @@ gboolean gh_nip29_service_is_managed(GhNip29Service *, const gchar *url);
 void gh_nip29_service_register_managed(GhNip29Service *, const gchar *url);
 void gh_nip29_service_suspend_managed(GhNip29Service *, const gchar *url);
 void gh_nip29_service_drop_managed_rooms(GhNip29Service *, const gchar *url);
+typedef struct _GhBuzzWorkspace GhBuzzWorkspace;
 void gh_nip29_service_open_managed(GhNip29Service *, const gchar *url,
                                     const gchar *key, guint64 generation, guint64 epoch,
-                                    guint page_limit);
+                                    guint page_limit, GhBuzzWorkspace *);
 GhNip29Room *gh_nip29_service_adopt_managed(GhNip29Service *, const gchar *url,
                                           guint64 generation, guint64 epoch,
                                           const gchar *metadata, const gchar *members,
@@ -364,6 +365,11 @@ GhNip29Op *gh_nip29_service_join_managed(GhNip29Service *, const gchar *url,
                                         const gchar *metadata, GError **);
 gboolean gh_nip29_room_get_buzz_access(GhNip29Room *);
 gboolean gh_nip29_room_get_buzz_read_only(GhNip29Room *);
+/* Only returns snapshots from an admitted, currently accessible managed room. */
+NostrEvent *gh_nip29_room_dup_buzz_snapshot(GhNip29Room *, gint kind);
+const gchar *gh_nip29_room_get_buzz_role(GhNip29Room *, const gchar *pubkey);
+GhNip29Op *gh_nip29_service_enqueue_buzz_admin(GhNip29Service *, const gchar *url,
+  guint64 generation, guint64 epoch, const gchar *channel, NostrEvent *, GError **);
 gboolean gh_nip29_room_get_buzz_dm(GhNip29Room *);
 /* "managed-auth-refused" (url, raw detail) is matched AUTH evidence. */
 G_END_DECLS

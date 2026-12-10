@@ -216,6 +216,19 @@ test_buzz_ui(void)
   g_assert_cmpstr(nip29_tag_value(deletion, "e"), ==, gh_nip29_op_get_event_id(send));
   nostr_event_free(deletion);
 
+  f.relay.buzz_admin = TRUE;
+  nip29_set_member(&f.relay, chat, hex_alice, "owner");
+  UI_WAIT(gh_buzz_admin_can_delete(workspace, room));
+  g_assert_true(gh_buzz_ui_show_channel_info(window, conversation));
+  click_response(window, "_Channel Settings");
+  UI_WAIT(g_strcmp0(adw_dialog_get_title(buzz_dialog(window)), "Channel Settings") == 0);
+  click_response(window, "_Archive…");
+  click_response(window, "_Cancel");
+  UI_WAIT(g_strcmp0(adw_dialog_get_title(buzz_dialog(window)), "Channel Settings") == 0);
+  g_assert_null(nip29_last_received(&f.relay, 9002));
+  adw_dialog_close(buzz_dialog(window));
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+
   AdwNavigationSplitView *split = gh_window_get_split(window);
   g_assert_true(adw_navigation_split_view_get_collapsed(split));
   g_assert_true(adw_navigation_split_view_get_show_content(split));
@@ -227,6 +240,17 @@ test_buzz_ui(void)
   g_assert_true(gh_sidebar_page_get_panel(sidebar) == workspace_page);
 
   g_test_message("Open a DM using the roster, then move and hide it");
+  GtkWidget *new_channel = buzz_widget(GTK_WIDGET(workspace_page), "new_channel");
+  g_assert_true(gtk_widget_get_visible(new_channel));
+  g_assert_true(gtk_widget_activate_action(new_channel, "buzz.new-channel", NULL));
+  GtkWidget *create_dialog = GTK_WIDGET(buzz_dialog(window));
+  g_assert_false(gtk_widget_is_sensitive(buzz_widget(create_dialog, "submit")));
+  gtk_editable_set_text(GTK_EDITABLE(buzz_widget(create_dialog, "name")), "Duplicate");
+  click_response(window, "_Create");
+  UI_WAIT(gtk_widget_get_visible(buzz_widget(create_dialog, "name_error")));
+  click_response(window, "_Cancel");
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+
   GtkWidget *new_dm = buzz_widget(GTK_WIDGET(workspace_page), "buzz-dm-new");
   g_assert_true(gtk_widget_is_sensitive(new_dm));
   GtkWidget *sidebar_disclosure = buzz_widget(GTK_WIDGET(workspace_page), "buzz-dm-disclosure");

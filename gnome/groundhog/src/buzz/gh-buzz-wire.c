@@ -268,6 +268,27 @@ gh_buzz_wire_dm_add(const gchar *channel, const gchar *peer, GhBuzzDmHistory his
 }
 
 NostrEvent *
+gh_buzz_wire_channel_command(gint kind, const gchar *channel, NostrTags *tags)
+{
+  switch (kind) {
+  case NOSTR_KIND_SIMPLE_GROUP_CREATE_GROUP:
+  case NOSTR_KIND_SIMPLE_GROUP_EDIT_METADATA:
+  case NOSTR_KIND_SIMPLE_GROUP_ADD_USER:
+  case NOSTR_KIND_SIMPLE_GROUP_REMOVE_USER:
+  case NOSTR_KIND_SIMPLE_GROUP_DELETE_GROUP:
+    if (is_uuid(channel)) {
+      nostr_tags_append(tags, nostr_tag_new("h", channel, NULL));
+      return new_event(kind, "", tags);
+    }
+    break;
+  default:
+    break;
+  }
+  nostr_tags_free(tags);
+  return NULL;
+}
+
+NostrEvent *
 gh_buzz_wire_dm_hide(const gchar *channel)
 {
   return is_uuid(channel) ? new_event(GH_BUZZ_KIND_DM_HIDE, "",
@@ -726,26 +747,28 @@ static gboolean
 member_results(const json_t *doc)
 {
   g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-  const gchar *key;
-  json_t *list;
-  json_object_foreach((json_t *)doc, key, list) {
-    if (g_str_equal(key, "rejected")) {
-      if (!json_is_array(list) || !json_array_size(list))
+  const gchar *keys[] = { "added", "updated", "already_member" };
+  guint recognized = 0;
+  for (guint k = 0; k < G_N_ELEMENTS(keys); k++) {
+    json_t *list = json_object_get(doc, keys[k]);
+    if (list) {
+      if (!member_keys(list, seen))
         return FALSE;
-      size_t i;
-      json_t *group;
-      json_array_foreach(list, i, group) {
-        if (!field(group, "reason") || !member_keys(json_object_get(group, "pubkeys"), seen))
-          return FALSE;
-      }
-    } else if ((g_str_equal(key, "added") || g_str_equal(key, "updated") ||
-                g_str_equal(key, "already_member")) && member_keys(list, seen)) {
-      continue;
-    } else {
-      return FALSE;
+      recognized++;
     }
   }
-  return g_hash_table_size(seen) != 0;
+  json_t *rejected = json_object_get(doc, "rejected");
+  if (rejected) {
+    if (!json_is_array(rejected) || !json_array_size(rejected))
+      return FALSE;
+    size_t i;
+    json_t *group;
+    json_array_foreach(rejected, i, group)
+      if (!field(group, "reason") || !member_keys(json_object_get(group, "pubkeys"), seen))
+        return FALSE;
+    recognized++;
+  }
+  return recognized == json_object_size(doc) && g_hash_table_size(seen) != 0;
 }
 
 gboolean
