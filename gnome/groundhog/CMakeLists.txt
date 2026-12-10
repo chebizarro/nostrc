@@ -629,6 +629,22 @@ else()
 endif()
 # --- end G11 ---
 
+# Internal GTK-free Buzz wire codec; no production consumer in W0.
+if (TARGET nostr)
+  pkg_check_modules(GROUNDHOG_BUZZ REQUIRED IMPORTED_TARGET glib-2.0>=2.66 jansson>=2.9)
+  add_library(groundhog-buzz-wire STATIC src/buzz/gh-buzz-wire.c)
+  target_include_directories(groundhog-buzz-wire PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/buzz)
+  target_link_libraries(groundhog-buzz-wire PUBLIC nostr PkgConfig::GROUNDHOG_BUZZ)
+  target_compile_options(groundhog-buzz-wire PRIVATE -Wall -Wextra -Werror)
+  if (BUILD_TESTING)
+    add_executable(test-groundhog-buzz-wire tests/buzz/test_buzz_wire.c)
+    target_link_libraries(test-groundhog-buzz-wire PRIVATE groundhog-buzz-wire)
+    target_compile_options(test-groundhog-buzz-wire PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME groundhog-buzz-wire COMMAND test-groundhog-buzz-wire)
+    set_tests_properties(groundhog-buzz-wire PROPERTIES TIMEOUT 20)
+  endif()
+endif()
+
 # GTK-free NIP-29 relay-group core: (relay URL, group id) identity, admission
 # of relay-signed 39000-39003 snapshots, role checks, unsigned event templates
 # and the timeline ring for `previous`. No transport, subscription or UI is

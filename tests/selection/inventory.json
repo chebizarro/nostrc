@@ -8517,6 +8517,29 @@
       ],
       "build_dependency_reason": "Shared compile/link prerequisites only. Runtime uses abstract GhSigner/GhAuthPolicy (or no signer); NIP55L behavior is exercised by the enrolled signer adapter/auth checks, not MLS/NIP29/voice or generic GTK suites."
     },
+    "groundhog.buzz_wire": {
+      "build_targets": [
+        "test-groundhog-buzz-wire"
+      ],
+      "cost": "ordinary",
+      "ctest_tests": {
+        "groundhog.linux": [
+          "groundhog-buzz-wire"
+        ]
+      },
+      "expected_outcome": "pass",
+      "kind": "ctest",
+      "nodes": [
+        "execution.groundhog",
+        "groundhog.unclassified",
+        "libnostr"
+      ],
+      "profiles": [
+        "groundhog.linux"
+      ],
+      "requirement": "blocking",
+      "runtime_inputs": []
+    },
     "groundhog.transport_scope": {
       "build_targets": [
         "test-groundhog-relay"

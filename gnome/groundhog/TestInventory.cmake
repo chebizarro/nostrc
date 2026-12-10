@@ -28,6 +28,8 @@ function(_gh_describe name target owner)
   endif()
 endfunction()
 
+_gh_describe(groundhog-buzz-wire test-groundhog-buzz-wire groundhog.unclassified)
+
 _gh_describe(groundhog-calls test-groundhog-calls groundhog.unclassified REQUIRES private_bus
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/nipac-nospeak.json"
     "${CMAKE_SOURCE_DIR}/nips/nip59/tests/nipac_wire_vector.h")
