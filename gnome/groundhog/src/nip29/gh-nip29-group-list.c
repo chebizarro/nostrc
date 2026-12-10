@@ -184,7 +184,8 @@ drop_absent(GhNip29GroupList *self, GPtrArray *tags, GHashTable *removed_relays)
     const gchar *const *tag = g_ptr_array_index(tags, i - 1);
     gchar *relay = NULL;
     g_autofree gchar *key = group_tag_key(tag, &relay);
-    if (key && removed_since(self, key, self->newest_created_at)) {
+    if (key && removed_since(self, key, self->newest_created_at) &&
+        !(self->service && gh_nip29_service_is_managed(self->service, relay))) {
       g_hash_table_add(removed_relays, relay);
       g_ptr_array_remove_index(tags, i - 1);
     } else {
@@ -220,6 +221,18 @@ prune_r(GPtrArray *tags, GHashTable *removed_relays, GHashTable *group_relays)
   }
 }
 
+static void
+drop_managed(GhNip29Service *service, GPtrArray *tags)
+{
+  for (guint i = tags->len; service && i > 0; i--) {
+    const gchar *const *tag = g_ptr_array_index(tags, i - 1);
+    g_autofree gchar *relay = r_tag_relay(tag);
+    g_autofree gchar *key = relay ? NULL : group_tag_key(tag, &relay);
+    if ((key || relay) && gh_nip29_service_is_managed(service, relay))
+      g_ptr_array_remove_index(tags, i - 1);
+  }
+}
+
 /* The newest list with this device's changes; TRUE when it differs. */
 static gboolean
 merge(GhNip29GroupList *self, GPtrArray **out_public, GPtrArray **out_private)
@@ -238,7 +251,8 @@ merge(GhNip29GroupList *self, GPtrArray **out_public, GPtrArray **out_private)
   for (guint i = 0; rooms && i < g_list_model_get_n_items(rooms); i++) {
     g_autoptr(GhNip29Room) room = g_list_model_get_item(rooms, i);
     const gchar *room_id = gh_nip29_room_get_room_id(room);
-    if (verdict_of_state(gh_nip29_room_get_join_state(room)) != LOCAL_PRESENT ||
+    if (gh_nip29_service_is_managed(self->service, gh_nip29_room_get_relay_url(room)) ||
+        verdict_of_state(gh_nip29_room_get_join_state(room)) != LOCAL_PRESENT ||
         g_hash_table_contains(keys, room_id))
       continue;
     const gchar *relay = gh_nip29_room_get_relay_url(room);
@@ -263,6 +277,11 @@ merge(GhNip29GroupList *self, GPtrArray **out_public, GPtrArray **out_private)
   prune_r(pub, removed, group_relays);
   prune_r(priv, removed, group_relays);
   gboolean changed = !tags_equal(pub, self->public_tags) || !tags_equal(priv, self->private_tags);
+  /* Do not publish solely to redact previously synced entries. */
+  if (changed) {
+    drop_managed(self->service, pub);
+    drop_managed(self->service, priv);
+  }
   *out_public = g_steal_pointer(&pub);
   *out_private = g_steal_pointer(&priv);
   return changed;
@@ -275,7 +294,8 @@ add_restorable(GhNip29GroupList *self, GPtrArray *tags, GHashTable *seen)
     const gchar *const *tag = g_ptr_array_index(tags, i);
     gchar *relay = NULL;
     g_autofree gchar *key = group_tag_key(tag, &relay);
-    if (!key || g_hash_table_contains(seen, key) ||
+    if (!key || (self->service && gh_nip29_service_is_managed(self->service, relay)) ||
+        g_hash_table_contains(seen, key) ||
         removed_since(self, key, self->newest_created_at) ||
         g_hash_table_contains(self->dismissed, key)) {
       g_free(relay);
@@ -523,6 +543,8 @@ static void
 note_room(GhNip29GroupList *self, GhNip29Room *room)
 {
   const gchar *room_id = gh_nip29_room_get_room_id(room);
+  if (self->service && gh_nip29_service_is_managed(self->service, gh_nip29_room_get_relay_url(room)))
+    return;
   LocalVerdict now = verdict_of_state(gh_nip29_room_get_join_state(room));
   gpointer old = NULL;
   gboolean known = g_hash_table_lookup_extended(self->rooms, room_id, NULL, &old);
@@ -568,7 +590,9 @@ watch_rooms(GhNip29GroupList *self)
   g_hash_table_iter_init(&iter, self->rooms);
   while (g_hash_table_iter_next(&iter, &key, NULL))
     if (!g_hash_table_contains(now, key)) {
-      if (self->generation) {
+      const gchar *sep = strchr(key, '\x1f');
+      g_autofree gchar *url = sep ? g_strndup(key, sep - (const gchar *)key) : NULL;
+      if (self->generation && !gh_nip29_service_is_managed(self->service, url)) {
         gint64 *at = g_new(gint64, 1);
         *at = g_get_real_time() / G_USEC_PER_SEC;
         g_hash_table_insert(self->removals, g_strdup(key), at);
@@ -652,6 +676,8 @@ gh_nip29_group_list_restore(GhNip29GroupList *self, GPtrArray *groups, GError **
   guint started = 0;
   for (guint i = 0; i < groups->len; i++) {
     const GhNip29ListedGroup *group = g_ptr_array_index(groups, i);
+    if (gh_nip29_service_is_managed(self->service, group->relay_url))
+      continue;
     g_autoptr(GError) local = NULL;
     g_autoptr(GhNip29Room) room = gh_nip29_service_join(self->service, group->relay_url,
                                                         group->group_id, NULL, NULL, &local);

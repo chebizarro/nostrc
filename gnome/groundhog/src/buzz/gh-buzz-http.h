@@ -1,0 +1,28 @@
+#ifndef GH_BUZZ_HTTP_H
+#define GH_BUZZ_HTTP_H
+
+#include "gh-buzz-wire.h"
+#include "gh-net-http.h"
+#include "gh-account-controller.h"
+
+G_BEGIN_DECLS
+
+/* Never fetch the pasted URL. These return a normalized root and an opaque
+ * code, respectively. An invite must match the selected endpoint. */
+gchar *gh_buzz_http_relay_url(const gchar *input, GError **error);
+gchar *gh_buzz_http_invite_code(const gchar *url, const gchar *invite, GError **error);
+
+void gh_buzz_http_policy_async(GhNetHttp *, const gchar *url, guint64 generation,
+                              GCancellable *, GAsyncReadyCallback, gpointer);
+GhBuzzPolicy *gh_buzz_http_policy_finish(GAsyncResult *, GError **);
+void gh_buzz_http_policy_free(GhBuzzPolicy *);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(GhBuzzPolicy, gh_buzz_http_policy_free)
+
+void gh_buzz_http_claim_async(GhNetHttp *, GhAccountController *, const gchar *account,
+                             guint64 generation, const gchar *url, const gchar *code,
+                             const gchar *accepted_version, gboolean age_confirmed,
+                             GCancellable *, GAsyncReadyCallback, gpointer);
+gboolean gh_buzz_http_claim_finish(GAsyncResult *, GError **);
+
+G_END_DECLS
+#endif

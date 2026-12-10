@@ -2258,20 +2258,26 @@ endif()
 # the NIP-29 core, the GhStore, GhAuthPolicy, the conversation model and
 # groundhog-net. The executable runs one service per open store
 # (gh-app-outbox.c); no UI uses it yet (G20b).
+option(GROUNDHOG_WITHOUT_TOR "Build Groundhog without G09 network modes and Tor" OFF)
 if (TARGET groundhog-nip29 AND TARGET groundhog-store AND TARGET groundhog-auth-policy AND
     TARGET groundhog-conversations AND TARGET groundhog-net AND TARGET groundhog-account-relays)
   message(STATUS "Groundhog NIP-29 service: enabled")
   # gh-nip29-group-list.c: the account's NIP-51 kind-10009 group list
   # (nostrc-90jof), encrypted to itself, read and written on its own 10002
   # write relays and discovery-relays; restores groups only when asked.
+  if (NOT TARGET nostr_nip98)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../nips/nip98
+                     ${CMAKE_CURRENT_BINARY_DIR}/nip98)
+  endif()
   set(GROUNDHOG_NIP29_SERVICE_SOURCES src/nip29/gh-nip29-service.c src/nip29/gh-nip29-outbox.c
-    src/nip29/gh-nip29-group-list.c src/store/gh-store-nip29.c)
+    src/nip29/gh-nip29-group-list.c src/store/gh-store-nip29.c
+    src/buzz/gh-buzz-service.c src/buzz/gh-buzz-workspace.c src/buzz/gh-buzz-http.c)
   add_library(groundhog-nip29-service STATIC ${GROUNDHOG_NIP29_SERVICE_SOURCES})
   target_include_directories(groundhog-nip29-service PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nip29 ${CMAKE_CURRENT_SOURCE_DIR}/src/store)
   target_link_libraries(groundhog-nip29-service PUBLIC groundhog-nip29 groundhog-net
     groundhog-store groundhog-auth-policy groundhog-conversations groundhog-diagnostics
-    groundhog-account-relays)
+    groundhog-account-relays groundhog-buzz-wire nostr_nip98)
   target_compile_options(groundhog-nip29-service PRIVATE -Wall -Wextra -Werror)
   if (TARGET test-groundhog-remote-feature-matrix)
     target_link_libraries(test-groundhog-remote-feature-matrix PRIVATE groundhog-nip29-service)
@@ -2308,13 +2314,23 @@ if (TARGET groundhog-nip29 AND TARGET groundhog-store AND TARGET groundhog-auth-
     target_include_directories(test-groundhog-nip29-service PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src/nip29 ${CMAKE_CURRENT_SOURCE_DIR}/src/store
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/app)
+    if (NOT GROUNDHOG_WITHOUT_TOR)
+      target_compile_definitions(test-groundhog-nip29-service PRIVATE GH_TEST_BUZZ)
+      target_link_libraries(test-groundhog-nip29-service PRIVATE groundhog-net-relay)
+    endif()
     target_link_libraries(test-groundhog-nip29-service PRIVATE groundhog-nip29 groundhog-net
       groundhog-store-testhooks groundhog-auth-policy groundhog-conversations
-      groundhog-account-relays PkgConfig::GROUNDHOG_RELAY_WIRE_TEST nostrc-test-bus)
+      groundhog-account-relays groundhog-buzz-wire nostr_nip98 PkgConfig::GROUNDHOG_RELAY_WIRE_TEST nostrc-test-bus)
     target_compile_options(test-groundhog-nip29-service PRIVATE -Wall -Wextra -Werror)
     groundhog_store_link_sqlcipher_first(test-groundhog-nip29-service)
     add_dependencies(test-groundhog-nip29-service groundhog-test-schemas)
-    add_test(NAME groundhog-nip29-service COMMAND test-groundhog-nip29-service)
+    if (NOT GROUNDHOG_WITHOUT_TOR)
+      add_test(NAME groundhog-buzz-service COMMAND test-groundhog-nip29-service -r /groundhog/buzz-service)
+      add_test(NAME groundhog-buzz-http-media COMMAND test-groundhog-nip29-service -r /groundhog/buzz-http-media/claim)
+      set_tests_properties(groundhog-buzz-service groundhog-buzz-http-media PROPERTIES TIMEOUT 90
+        ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals")
+    endif()
+    add_test(NAME groundhog-nip29-service COMMAND test-groundhog-nip29-service -r /groundhog/nip29-service)
     set_tests_properties(groundhog-nip29-service PROPERTIES TIMEOUT 180
       ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals")
     # nostrc-90jof: the account's kind-10009 group list against local relays
@@ -2330,7 +2346,7 @@ if (TARGET groundhog-nip29 AND TARGET groundhog-store AND TARGET groundhog-auth-
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/app)
     target_link_libraries(test-groundhog-nip29-group-list PRIVATE groundhog-nip29 groundhog-net
       groundhog-store-testhooks groundhog-auth-policy groundhog-conversations
-      groundhog-account-relays PkgConfig::GROUNDHOG_RELAY_WIRE_TEST nostrc-test-bus)
+      groundhog-account-relays groundhog-buzz-wire nostr_nip98 PkgConfig::GROUNDHOG_RELAY_WIRE_TEST nostrc-test-bus)
     target_compile_options(test-groundhog-nip29-group-list PRIVATE -Wall -Wextra -Werror)
     groundhog_store_link_sqlcipher_first(test-groundhog-nip29-group-list)
     add_dependencies(test-groundhog-nip29-group-list groundhog-test-schemas)
@@ -2853,7 +2869,6 @@ endif()
 # or a mode the build does not know, connects to nothing (charter P5) and
 # the window says "Tor isn't available in this build". GROUNDHOG_WITHOUT_TOR
 # builds that configuration where libsoup is installed, to check it.
-option(GROUNDHOG_WITHOUT_TOR "Build Groundhog without G09 network modes and Tor" OFF)
 if (TARGET groundhog-net)
   target_sources(groundhog-net PRIVATE src/net/gh-net-session.c)
 endif()

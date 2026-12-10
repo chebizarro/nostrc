@@ -95,6 +95,11 @@ typedef struct {
   gint64 clock;             /* created_at of the relay's own events */
   gboolean require_auth;
   gboolean refuse_auth;
+  gboolean buzz, buzz_member, buzz_hold_claim, buzz_require_receipt;
+  const gchar *buzz_policy, *buzz_refusal;
+  SoupServerMessage *buzz_pending_claim;
+  guint buzz_claims, buzz_accepts;
+  GHashTable *buzz_claim_ids;
   gboolean hold_eose;       /* answer a REQ's stored events but never its EOSE */
   guint max_limit;          /* stored events per filter of a REQ's answer, at most; 0: none */
   gboolean nip11_no_key;
@@ -329,6 +334,15 @@ nip29_publish_state(Nip29Relay *relay, Nip29TestGroup *group)
   nostr_tags_append(meta, nostr_tag_new("d", group->id, NULL));
   if (group->name)
     nostr_tags_append(meta, nostr_tag_new("name", group->name, NULL));
+  if (relay->buzz) {
+    const gchar *type = g_object_get_data(G_OBJECT(relay->server), group->id);
+    nostr_tags_append(meta, nostr_tag_new("t", type ? type : "stream", NULL));
+    nostr_tags_append(meta, nostr_tag_new("P", relay->pk, NULL));
+    nostr_tags_append(meta, nostr_tag_new("created_at", "1700000000", NULL));
+    nostr_tags_append(meta, nostr_tag_new("join_role", "member", NULL));
+    if (!group->private_)
+      nostr_tags_append(meta, nostr_tag_new("public", NULL));
+  }
   if (group->about)
     nostr_tags_append(meta, nostr_tag_new("about", group->about, NULL));
   if (group->private_)
@@ -357,12 +371,19 @@ nip29_publish_state(Nip29Relay *relay, Nip29TestGroup *group)
 
   NostrTags *members = nostr_tags_new(0);
   nostr_tags_append(members, nostr_tag_new("d", group->id, NULL));
+  if (relay->buzz) {
+    const gchar *type = g_object_get_data(G_OBJECT(relay->server), group->id);
+    nostr_tags_append(members, nostr_tag_new("t", type ? type : "stream", NULL));
+    nostr_tags_append(members, nostr_tag_new("P", relay->pk, NULL));
+  }
   g_hash_table_iter_init(&iter, group->members);
   while (g_hash_table_iter_next(&iter, &key, NULL))
     if (!group->partial_members || g_hash_table_contains(group->admins, key))
       nostr_tags_append(members, nostr_tag_new("p", key, NULL));
   nip29_store(relay, nip29_relay_sign(relay, 39002, members, NULL));
 
+  if (relay->buzz)
+    return;
   NostrTags *roles = nostr_tags_new(0);
   nostr_tags_append(roles, nostr_tag_new("d", group->id, NULL));
   nostr_tags_append(roles, nostr_tag_new("role", "admin", "everything", NULL));
@@ -764,13 +785,20 @@ nip29_on_message(SoupWebsocketConnection *connection, SoupWebsocketDataType type
     g_assert_true(valid); /* Groundhog never sends an unverified AUTH */
     g_ptr_array_add(relay->auth_pubkeys, g_strdup(nostr_event_get_pubkey(event)));
     g_autofree gchar *frame = NULL;
-    if (relay->refuse_auth) {
+    if (relay->buzz && g_object_get_data(G_OBJECT(connection), "auth-attempted")) {
+      frame = g_strdup_printf("[\"OK\",\"%s\",false,\"auth-required: %s\"]", id,
+        nip29_authed(connection) ? "already authenticated" : "authentication already failed");
+    } else if (relay->buzz && (!relay->buzz_member || relay->buzz_refusal)) {
+      frame = g_strdup_printf("[\"OK\",\"%s\",false,\"%s\"]", id,
+        relay->buzz_refusal ? relay->buzz_refusal : "restricted: not a relay member");
+    } else if (relay->refuse_auth) {
       frame = g_strdup_printf("[\"OK\",\"%s\",false,\"restricted: not today\"]", id);
     } else {
       relay->auth_ok++;
       g_object_set_data(G_OBJECT(connection), "authed", GINT_TO_POINTER(1));
       frame = g_strdup_printf("[\"OK\",\"%s\",true,\"\"]", id);
     }
+    g_object_set_data(G_OBJECT(connection), "auth-attempted", GINT_TO_POINTER(1));
     nip29_send(connection, frame);
     nostr_event_free(event);
   }
@@ -843,6 +871,18 @@ nip29_nip11_answer(Nip29Relay *relay, SoupServerMessage *message)
                                      strlen(huge));
     return;
   }
+  if (relay->buzz) {
+    g_autofree gchar *key = relay->nip11_no_key ? g_strdup("") :
+      g_strdup_printf(",\"self\":\"%s\"", relay->pk);
+    g_autofree gchar *body = g_strdup_printf(
+      "{\"name\":\"buzz test relay\",\"software\":\"https://github.com/block/buzz/\","
+      "\"supported_nips\":[29,42,43],\"limitation\":{\"auth_required\":true,\"max_limit\":%u}%s}",
+      relay->max_limit ? relay->max_limit : 500, key);
+    soup_server_message_set_status(message, 200, NULL);
+    soup_server_message_set_response(message, "application/nostr+json", SOUP_MEMORY_COPY,
+                                     body, strlen(body));
+    return;
+  }
   g_autofree gchar *body = relay->nip11_no_key
     ? g_strdup("{\"name\":\"nip29 test relay\",\"supported_nips\":[1,11,29,42]}")
     : relay->nip11_pubkey_only
@@ -865,7 +905,8 @@ nip29_on_early(SoupServer *server, SoupServerMessage *message, const char *path,
   (void)query;
   Nip29Relay *relay = data;
   SoupMessageHeaders *headers = soup_server_message_get_request_headers(message);
-  if (soup_message_headers_get_one(headers, "Upgrade"))
+  if (soup_message_headers_get_one(headers, "Upgrade") ||
+      (relay->buzz && g_str_has_prefix(path, "/api/")))
     return;
   /* libnostr's relay transport probes NIP-11 too (with its user agent);
    * Groundhog's own fetch sends no user agent, cookie or referrer. */
@@ -980,6 +1021,11 @@ static G_GNUC_UNUSED void
 nip29_relay_clear(Nip29Relay *relay)
 {
   nip29_release_nip11(relay);
+  if (relay->buzz_pending_claim) {
+    soup_server_message_unpause(relay->buzz_pending_claim);
+    g_clear_object(&relay->buzz_pending_claim);
+  }
+  g_clear_pointer(&relay->buzz_claim_ids, g_hash_table_unref);
   for (guint i = 0; i < relay->connections->len; i++) {
     SoupWebsocketConnection *connection = g_ptr_array_index(relay->connections, i);
     g_signal_handlers_disconnect_by_data(connection, relay);
@@ -1017,5 +1063,84 @@ nip29_last_received(Nip29Relay *relay, gint kind)
   }
   return NULL;
 }
+
+
+#ifdef GH_TEST_BUZZ
+#include <nostr/nip98/nip98.h>
+#include <jansson.h>
+
+static void
+buzz_relay_json(SoupServerMessage *msg, guint status, const gchar *body)
+{
+  soup_server_message_set_status(msg, status, NULL);
+  soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_COPY, body, strlen(body));
+}
+
+static void
+buzz_relay_http(SoupServer *server, SoupServerMessage *msg, const char *path,
+               GHashTable *query, gpointer data)
+{
+  (void)server; (void)query;
+  Nip29Relay *relay = data;
+  const gchar *auth = soup_message_headers_get_one(soup_server_message_get_request_headers(msg),
+                                                    "Authorization");
+  if (g_str_equal(path, "/api/join-policy")) {
+    g_assert_cmpstr(soup_server_message_get_method(msg), ==, "GET");
+    g_assert_null(auth);
+    buzz_relay_json(msg, 200, relay->buzz_policy ? relay->buzz_policy : "{}");
+    return;
+  }
+  g_assert_cmpstr(soup_server_message_get_method(msg), ==, "POST");
+  SoupMessageBody *request = soup_server_message_get_request_body(msg);
+  json_auto_t *body = json_loadb(request->data, request->length, JSON_REJECT_DUPLICATES, NULL);
+  g_assert_nonnull(body);
+  if (g_str_equal(path, "/api/invites/accept-policy")) {
+    g_assert_null(auth);
+    g_assert_cmpstr(json_string_value(json_object_get(body, "policy_version")), ==, "w3");
+    g_assert_true(json_is_true(json_object_get(body, "age_confirmed")));
+    relay->buzz_accepts++;
+    buzz_relay_json(msg, 200, "{\"receipt\":\"fixture-receipt\"}");
+    return;
+  }
+  g_assert_cmpstr(path, ==, "/api/invites/claim");
+  relay->buzz_claims++;
+  g_autofree gchar *url = g_uri_to_string(soup_server_message_get_uri(msg));
+  g_autofree gchar *hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+    (const guchar *)request->data, request->length);
+  NostrNip98ValidateOptions verify = {.expected_payload_hash = hash};
+  NostrEvent *event = NULL;
+  g_assert_cmpint(nostr_nip98_parse_auth_header(auth, &event), ==, NOSTR_NIP98_OK);
+  g_assert_cmpint(nostr_nip98_validate_auth_event(event, url, "POST", &verify), ==, NOSTR_NIP98_OK);
+  g_assert_true(g_hash_table_add(relay->buzz_claim_ids, g_strdup(nip29_event_id(event))));
+  nostr_event_free(event);
+  if (relay->buzz_require_receipt)
+    g_assert_cmpstr(json_string_value(json_object_get(body, "policy_receipt")), ==, "fixture-receipt");
+  if (g_strcmp0(json_string_value(json_object_get(body, "code")), "v2.fixture") != 0) {
+    buzz_relay_json(msg, 403, "{\"error\":\"invite_expired\"}");
+    return;
+  }
+  relay->buzz_member = TRUE;
+  buzz_relay_json(msg, 200, "{\"status\":\"joined\"}");
+  if (relay->buzz_hold_claim) {
+    soup_server_message_pause(msg);
+    relay->buzz_pending_claim = g_object_ref(msg);
+  }
+}
+
+static void
+buzz_relay_init(Nip29Relay *relay)
+{
+  nip29_relay_init(relay);
+  relay->buzz = relay->require_auth = TRUE;
+  *strrchr(relay->url, '/') = 0;
+  soup_server_add_early_handler(relay->server, "/", nip29_on_early, relay, NULL);
+  soup_server_add_websocket_handler(relay->server, "/", NULL, NULL, nip29_on_websocket, relay, NULL);
+  /* The root NIP-11 handler must not intercept API paths. */
+  const gchar *paths[] = {"/api/join-policy", "/api/invites/accept-policy", "/api/invites/claim"};
+  for (guint i = 0; i < G_N_ELEMENTS(paths); i++)
+    soup_server_add_handler(relay->server, paths[i], buzz_relay_http, relay, NULL);
+  relay->buzz_claim_ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+}
+#endif /* GH_TEST_BUZZ */
 
 #endif

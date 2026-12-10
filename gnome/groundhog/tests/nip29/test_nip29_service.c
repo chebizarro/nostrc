@@ -2281,6 +2281,10 @@ test_nip11_local_denial(void)
   nip29_relay_clear(&relay);
 }
 
+#ifdef GH_TEST_BUZZ
+#include "../buzz/buzz-service-cases.h"
+#endif
+
 int
 main(int argc, char **argv)
 {
@@ -2329,6 +2333,15 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/nip29-service/delete-messages", test_delete_messages);
   g_test_add_func("/groundhog/nip29-service/hide-admission", test_hide_admission);
   g_test_add_func("/groundhog/nip29-service/nip11-local-denial", test_nip11_local_denial);
+#ifdef GH_TEST_BUZZ
+  g_test_add_func("/groundhog/buzz-service/admission", buzz_test_admission);
+  g_test_add_func("/groundhog/buzz-service/unsupported", buzz_test_unsupported);
+  g_test_add_func("/groundhog/buzz-service/startup-resume", buzz_test_startup_and_resume);
+  g_test_add_func("/groundhog/buzz-service/unauthenticated-eose", buzz_test_eose_not_authority);
+  g_test_add_func("/groundhog/buzz-http-media/claim/policy", buzz_test_policy_claim);
+  g_test_add_func("/groundhog/buzz-http-media/claim/remove", buzz_test_remove_claim);
+  g_test_add_func("/groundhog/buzz-http-media/claim/lost-response", buzz_test_lost_response);
+#endif
   gint rc = g_test_run();
   gh_test_bus_down(&shared_bus);
   g_free(hex_alice);

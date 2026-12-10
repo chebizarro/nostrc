@@ -1,0 +1,1303 @@
+#include "gh-buzz-workspace-private.h"
+
+#include "gh-auth-policy.h"
+#include "gh-identity.h"
+#include "gh-nip11.h"
+#include "gh-relay-auth.h"
+#include "gh-relay-auth-refusal.h"
+#include "gh-clock.h"
+#include "gh-relay-deny-policy.h"
+#include <nostr-filter.h>
+#include <nostr-kinds.h>
+
+#define CATALOG_CAP (GH_NIP29_SERVICE_PAGE_LIMIT * GH_NIP29_SERVICE_MAX_PAGES)
+#define WATCHDOG_SECONDS 60
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(NostrEvent, nostr_event_free)
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(GhRelayScope, gh_relay_scope_unref)
+
+struct _GhBuzzChannelItem {
+  GObject parent_instance;
+  GhBuzzChannel metadata;
+  NostrEvent *event; /* owns the strings in metadata */
+  GhNip29Room *room;
+};
+G_DEFINE_FINAL_TYPE(GhBuzzChannelItem, gh_buzz_channel_item, G_TYPE_OBJECT)
+
+static void
+gh_buzz_channel_item_finalize(GObject *object)
+{
+  GhBuzzChannelItem *item = GH_BUZZ_CHANNEL_ITEM(object);
+  nostr_event_free(item->event);
+  g_clear_object(&item->room);
+  G_OBJECT_CLASS(gh_buzz_channel_item_parent_class)->finalize(object);
+}
+
+static void gh_buzz_channel_item_class_init(GhBuzzChannelItemClass *klass)
+{
+  G_OBJECT_CLASS(klass)->finalize = gh_buzz_channel_item_finalize;
+}
+static void gh_buzz_channel_item_init(GhBuzzChannelItem *self) { (void)self; }
+
+const GhBuzzChannel *gh_buzz_channel_item_get_metadata(GhBuzzChannelItem *self)
+{
+  return &self->metadata;
+}
+
+GhNip29Room *gh_buzz_channel_item_dup_room(GhBuzzChannelItem *self)
+{
+  return self->room && gh_nip29_room_get_buzz_access(self->room) ? g_object_ref(self->room) : NULL;
+}
+
+struct _GhBuzzMember {
+  GObject parent_instance;
+  gchar *pubkey, *role;
+};
+G_DEFINE_FINAL_TYPE(GhBuzzMember, gh_buzz_member, G_TYPE_OBJECT)
+static void gh_buzz_member_finalize(GObject *object)
+{
+  GhBuzzMember *item = GH_BUZZ_MEMBER(object);
+  g_free(item->pubkey);
+  g_free(item->role);
+  G_OBJECT_CLASS(gh_buzz_member_parent_class)->finalize(object);
+}
+static void gh_buzz_member_class_init(GhBuzzMemberClass *klass)
+{
+  G_OBJECT_CLASS(klass)->finalize = gh_buzz_member_finalize;
+}
+static void gh_buzz_member_init(GhBuzzMember *self) { (void)self; }
+const gchar *gh_buzz_member_get_pubkey(GhBuzzMember *self) { return self->pubkey; }
+const gchar *gh_buzz_member_get_role(GhBuzzMember *self) { return self->role; }
+
+typedef struct {
+  gint64 at;
+  gchar *id, *wire;
+} Snapshot;
+
+static void
+snapshot_free(gpointer data)
+{
+  Snapshot *s = data;
+  g_free(s->id);
+  g_free(s->wire);
+  g_free(s);
+}
+
+static gboolean
+newer(Snapshot *previous, const NostrEvent *event, const gchar *id)
+{
+  gint64 at = nostr_event_get_created_at(event);
+  return !previous || at > previous->at || (at == previous->at && strcmp(id, previous->id) < 0);
+}
+
+static Snapshot *
+snapshot_new(const NostrEvent *event, const GhRelayUpdate *update)
+{
+  Snapshot *s = g_new0(Snapshot, 1);
+  s->at = nostr_event_get_created_at(event);
+  s->id = g_strdup(update->event_id);
+  s->wire = g_strdup(update->event_json);
+  return s;
+}
+
+typedef enum { LIVE, DIRECTORY, MEMBERS, NAMED, N_SCOPES } ScopeKind;
+
+struct _GhBuzzWorkspace {
+  GObject parent_instance;
+  GhStore *store;
+  GhAccountController *accounts;
+  GhNip29Service *groups;
+  GhNetHttp *http;
+  GhStoreBuzzWorkspace record;
+  gchar *account, *detail, *roster_id, *named_id;
+  gint64 roster_at;
+  guint64 epoch, generation;
+  guint limit, watchdog, refresh_idle;
+  gboolean former_access, roster_listed, roster_available, incomplete, removing;
+  gboolean round_partial, membership_done, directory_done, reprobe_on_live;
+  GhBuzzWorkspaceState state;
+  GCancellable *cancel;
+  GhRelayScope *scopes[N_SCOPES];
+  GHashTable *directory, *members, *round_members, *notices, *round_notices, *named;
+  Snapshot *named_members;
+  GListStore *channels, *dms, *roster;
+  GTask *refresh, *lookup;
+  GSource *refresh_cancel, *lookup_cancel;
+  gchar *lookup_id;
+};
+
+G_DEFINE_FINAL_TYPE(GhBuzzWorkspace, gh_buzz_workspace, G_TYPE_OBJECT)
+enum { PROP_0, PROP_URL, PROP_NAME, PROP_STATE, PROP_DETAIL, PROP_INCOMPLETE,
+       PROP_ROSTER_AVAILABLE, PROP_CHANNELS, PROP_DMS, PROP_ROSTER, N_PROPERTIES };
+static GParamSpec *props[N_PROPERTIES];
+static const gchar *types[] = {"stream", "forum", "dm", "workflow", "system"};
+
+static void begin_round(GhBuzzWorkspace *);
+static void begin_named(GhBuzzWorkspace *);
+static void rebuild_channels(GhBuzzWorkspace *);
+
+static void
+state_set(GhBuzzWorkspace *self, GhBuzzWorkspaceState state, const gchar *detail)
+{
+  g_object_freeze_notify(G_OBJECT(self));
+  if (state != self->state) {
+    self->state = state;
+    g_object_notify_by_pspec(G_OBJECT(self), props[PROP_STATE]);
+  }
+  if (g_strcmp0(self->detail, detail) != 0) {
+    g_free(self->detail);
+    self->detail = g_strdup(detail);
+    g_object_notify_by_pspec(G_OBJECT(self), props[PROP_DETAIL]);
+  }
+  g_object_thaw_notify(G_OBJECT(self));
+}
+
+static void
+set_incomplete(GhBuzzWorkspace *self, gboolean incomplete)
+{
+  if (self->incomplete != incomplete) {
+    self->incomplete = incomplete;
+    g_object_notify_by_pspec(G_OBJECT(self), props[PROP_INCOMPLETE]);
+  }
+}
+
+static void
+close_scope(GhBuzzWorkspace *self, ScopeKind kind)
+{
+  g_autoptr(GhRelayScope) scope = g_steal_pointer(&self->scopes[kind]);
+  if (scope)
+    gh_relay_scope_cancel(scope);
+}
+
+static void
+clear_source(GSource **source)
+{
+  if (*source) {
+    g_source_destroy(*source);
+    g_clear_pointer(source, g_source_unref);
+  }
+}
+
+static void
+finish_refresh(GhBuzzWorkspace *self, gboolean ok)
+{
+  clear_source(&self->refresh_cancel);
+  g_autoptr(GTask) task = g_steal_pointer(&self->refresh);
+  if (task) {
+    if (ok)
+      g_task_return_boolean(task, TRUE);
+    else
+      g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED,
+                              "Workspace discovery did not complete");
+  }
+}
+
+static GhBuzzChannelItem *
+channel_item(GhBuzzWorkspace *self, const gchar *id, Snapshot *snapshot)
+{
+  g_autoptr(GhBuzzChannelItem) item = g_object_new(GH_TYPE_BUZZ_CHANNEL_ITEM, NULL);
+  item->event = nostr_event_new();
+  if (!snapshot ||
+      nostr_event_deserialize_signed(item->event, snapshot->wire, NULL) != NOSTR_EVENT_VALIDATION_OK ||
+      !gh_buzz_wire_channel(item->event, &item->metadata))
+    return NULL;
+  item->room = gh_nip29_service_lookup(self->groups, self->record.relay_url, id);
+  return g_steal_pointer(&item);
+}
+
+static void
+finish_lookup(GhBuzzWorkspace *self, const gchar *id, gboolean success)
+{
+  if (!self->lookup || (id && g_strcmp0(self->lookup_id, id) != 0))
+    return;
+  clear_source(&self->lookup_cancel);
+  g_autoptr(GTask) task = g_steal_pointer(&self->lookup);
+  g_autofree gchar *key = g_steal_pointer(&self->lookup_id);
+  GhBuzzChannelItem *item = success ? channel_item(self, key, g_hash_table_lookup(self->directory, key)) : NULL;
+  if (item)
+    g_task_return_pointer(task, item, g_object_unref);
+  else
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Workspace channel not available");
+}
+
+static void
+clear_projections(GhBuzzWorkspace *self)
+{
+  gh_nip29_service_suspend_managed(self->groups, self->record.relay_url);
+  g_hash_table_remove_all(self->directory);
+  g_hash_table_remove_all(self->members);
+  g_hash_table_remove_all(self->round_members);
+  g_hash_table_remove_all(self->notices);
+  g_hash_table_remove_all(self->round_notices);
+  g_clear_pointer(&self->named_members, snapshot_free);
+  g_hash_table_remove_all(self->named);
+  g_clear_pointer(&self->named_id, g_free);
+  g_list_store_remove_all(self->channels);
+  g_list_store_remove_all(self->roster);
+  g_clear_pointer(&self->roster_id, g_free);
+  self->roster_listed = FALSE;
+  if (self->roster_available) {
+    self->roster_available = FALSE;
+    g_object_notify_by_pspec(G_OBJECT(self), props[PROP_ROSTER_AVAILABLE]);
+  }
+}
+
+void
+gh_buzz_workspace_suspend(GhBuzzWorkspace *self)
+{
+  if (!self->store)
+    return;
+  self->epoch++;
+  g_clear_handle_id(&self->watchdog, g_source_remove);
+  g_clear_handle_id(&self->refresh_idle, g_source_remove);
+  if (self->cancel) {
+    g_cancellable_cancel(self->cancel);
+    g_clear_object(&self->cancel);
+  }
+  for (guint i = 0; i < N_SCOPES; i++)
+    close_scope(self, i);
+  finish_refresh(self, FALSE);
+  finish_lookup(self, NULL, FALSE);
+  self->reprobe_on_live = FALSE;
+  clear_projections(self);
+  state_set(self, GH_BUZZ_OFFLINE, NULL);
+}
+
+void
+gh_buzz_workspace_detach(GhBuzzWorkspace *self)
+{
+  self->removing = TRUE;
+  gh_buzz_workspace_suspend(self);
+  self->store = NULL;
+  self->accounts = NULL;
+  self->groups = NULL;
+  self->http = NULL;
+}
+
+static gboolean
+current(GhBuzzWorkspace *self, guint64 epoch)
+{
+  return self->store && !self->removing && self->epoch == epoch && self->generation &&
+    gh_account_controller_get_generation(self->accounts) == self->generation &&
+    gh_account_controller_get_state(self->accounts) == GH_ACCOUNT_STATE_ACTIVE;
+}
+
+static gboolean
+supported(GhNip11Document *doc)
+{
+  const gchar *software = gh_nip11_document_get_software(doc);
+  gsize n = software ? strlen(software) : 0;
+  while (n && software[n-1] == '/')
+    n--;
+  gboolean identified = n == strlen("https://github.com/block/buzz") &&
+    strncmp(software, "https://github.com/block/buzz", n) == 0;
+  const gchar *const *ext = gh_nip11_document_get_supported_extensions(doc);
+  if (!identified && ext && g_strv_contains(ext, "nip-cl")) {
+    static const gchar *known[] = {"buzz-search-sort", "buzz-search-from", "buzz-unlisted-channels",
+      "buzz-admin-adds", "buzz-solo-member-role", "buzz-dm-agents", "buzz-gif"};
+    for (guint i = 0; i < G_N_ELEMENTS(known); i++)
+      identified |= g_strv_contains(ext, known[i]);
+  }
+  gboolean n29 = FALSE, n42 = FALSE, n43 = FALSE;
+  gsize count = 0;
+  const guint *nips = gh_nip11_document_get_supported_nips(doc, &count);
+  for (gsize i = 0; i < count; i++) {
+    n29 |= nips[i] == 29;
+    n42 |= nips[i] == 42;
+    n43 |= nips[i] == 43;
+  }
+  return identified && n29 && n42 && n43 && gh_nip11_document_get_self(doc) &&
+    !gh_nip11_document_has_federated_identity(doc) && !gh_nip11_document_get_requires_nip_fi(doc);
+}
+
+static gint64
+now(GhBuzzWorkspace *self)
+{
+  return gh_clock_get_unix(gh_store_get_clock(self->store));
+}
+
+static gboolean
+authoritative(GhBuzzWorkspace *self, const NostrEvent *event)
+{
+  gint64 at = nostr_event_get_created_at(event);
+  return g_strcmp0(nostr_event_get_pubkey(event), self->record.relay_pubkey) == 0 &&
+    at > 0 && at <= now(self) + GH_NIP29_MAX_FUTURE_SKEW_SECONDS;
+}
+
+static const gchar *
+tag_value(const NostrEvent *event, const gchar *key)
+{
+  NostrTags *tags = nostr_event_get_tags(event);
+  for (size_t i = 0; tags && i < nostr_tags_size(tags); i++) {
+    NostrTag *tag = nostr_tags_get(tags, i);
+    if (g_strcmp0(nostr_tag_get_key(tag), key) == 0)
+      return nostr_tag_get_value(tag);
+  }
+  return NULL;
+}
+
+static gboolean
+has_tag(const NostrEvent *event, const gchar *key, const gchar *value)
+{
+  NostrTags *tags = nostr_event_get_tags(event);
+  for (size_t i = 0; tags && i < nostr_tags_size(tags); i++) {
+    NostrTag *tag = nostr_tags_get(tags, i);
+    if (g_strcmp0(nostr_tag_get_key(tag), key) == 0 &&
+        g_strcmp0(nostr_tag_get_value(tag), value) == 0)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static gboolean
+channel_type(const gchar *type)
+{
+  for (guint i = 0; i < G_N_ELEMENTS(types); i++)
+    if (g_strcmp0(type, types[i]) == 0)
+      return !g_str_equal(type, "dm");
+  return FALSE;
+}
+
+static gboolean
+verified_snapshot(GhBuzzWorkspace *self, const NostrEvent *event, const gchar *id)
+{
+  if (!id || !g_uuid_string_is_valid(id))
+    return FALSE;
+  g_autoptr(GhNip29GroupKey) key = gh_nip29_group_key_new(self->record.relay_url, id, NULL);
+  g_autoptr(GhNip29Group) group = key ? gh_nip29_group_new(key, self->record.relay_pubkey, NULL) : NULL;
+  return group && gh_nip29_group_admit_at(group, event, now(self)) == GH_NIP29_ADMISSION_ACCEPTED;
+}
+
+static gboolean
+save_snapshot(GhBuzzWorkspace *self, GHashTable *table, const gchar *id,
+              const NostrEvent *event, const GhRelayUpdate *update)
+{
+  Snapshot *old = g_hash_table_lookup(table, id);
+  if (!old && g_hash_table_size(table) >= CATALOG_CAP) {
+    self->round_partial = TRUE;
+    set_incomplete(self, TRUE);
+    return FALSE;
+  }
+  if (!newer(old, event, update->event_id))
+    return FALSE;
+  g_hash_table_replace(table, g_strdup(id), snapshot_new(event, update));
+  return TRUE;
+}
+
+static gboolean
+schedule_retry_cb(gpointer data)
+{
+  GhBuzzWorkspace *self = data;
+  self->refresh_idle = 0;
+  gh_buzz_workspace_retry(self);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+schedule_retry(GhBuzzWorkspace *self)
+{
+  if (!self->refresh_idle && self->store && !self->removing)
+    self->refresh_idle = g_idle_add_full(G_PRIORITY_DEFAULT, schedule_retry_cb,
+                                        g_object_ref(self), g_object_unref);
+}
+
+void
+gh_buzz_workspace_auth_refused(GhBuzzWorkspace *self, const gchar *detail)
+{
+  if (!current(self, self->epoch) || gh_relay_auth_reason_is_prior_state(detail))
+    return;
+  GhBuzzAuthRefusal reason = gh_buzz_wire_auth_refusal(detail);
+  gh_buzz_workspace_suspend(self);
+  if (reason == GH_BUZZ_AUTH_NOT_MEMBER) {
+    /* A failed read on a fresh socket resolves uncertainty from a POST. */
+    if (self->record.claim_pending) {
+      self->record.claim_pending = FALSE;
+      if (!gh_store_buzz_update_workspace(self->store, &self->record, NULL)) {
+        self->record.claim_pending = TRUE;
+        state_set(self, GH_BUZZ_ERROR, "Could not save Workspace admission state");
+        return;
+      }
+    }
+    state_set(self, self->former_access ? GH_BUZZ_ACCESS_REMOVED : GH_BUZZ_INVITE_REQUIRED, NULL);
+  } else if (reason == GH_BUZZ_AUTH_FEDERATED_DENIAL) {
+    state_set(self, GH_BUZZ_UNSUPPORTED, "This Workspace requires federated sign-in");
+  } else {
+    state_set(self, GH_BUZZ_AUTH_REFUSED, "This relay refused this account's sign-in");
+  }
+}
+
+static gboolean
+timeout_probe(gpointer data)
+{
+  GhBuzzWorkspace *self = data;
+  self->watchdog = 0;
+  if (self->state == GH_BUZZ_CONNECTING) {
+    gh_buzz_workspace_suspend(self);
+    state_set(self, GH_BUZZ_ERROR, "The Workspace did not finish its authenticated read");
+  } else {
+    close_scope(self, DIRECTORY);
+    close_scope(self, MEMBERS);
+    close_scope(self, NAMED);
+    self->membership_done = self->directory_done = TRUE;
+    g_clear_pointer(&self->named_id, g_free);
+    set_incomplete(self, TRUE);
+    finish_refresh(self, FALSE);
+    finish_lookup(self, NULL, FALSE);
+  }
+  return G_SOURCE_REMOVE;
+}
+
+static void
+set_watchdog(GhBuzzWorkspace *self)
+{
+  g_clear_handle_id(&self->watchdog, g_source_remove);
+  self->watchdog = g_timeout_add_seconds_full(G_PRIORITY_DEFAULT, WATCHDOG_SECONDS,
+    timeout_probe, g_object_ref(self), g_object_unref);
+}
+
+static void
+roster_event(GhBuzzWorkspace *self, const NostrEvent *event, const GhRelayUpdate *update)
+{
+  gint64 at = nostr_event_get_created_at(event);
+  if (self->roster_id && (at < self->roster_at ||
+      (at == self->roster_at && strcmp(update->event_id, self->roster_id) >= 0)))
+    return;
+  g_autoptr(GHashTable) roster = gh_buzz_wire_roster(event);
+  if (!roster)
+    return;
+  gboolean listed = g_hash_table_contains(roster, self->account);
+  if (!update->stored && self->roster_listed && !listed) {
+    gh_buzz_workspace_suspend(self);
+    state_set(self, GH_BUZZ_CONNECTING, "Checking Workspace access");
+    schedule_retry(self);
+    return;
+  }
+  self->roster_listed = listed;
+  self->roster_at = at;
+  g_free(self->roster_id);
+  self->roster_id = g_strdup(update->event_id);
+  GHashTableIter iter;
+  gpointer key, role;
+  g_hash_table_iter_init(&iter, roster);
+  g_autoptr(GPtrArray) items = g_ptr_array_new_with_free_func(g_object_unref);
+  while (g_hash_table_iter_next(&iter, &key, &role)) {
+    GhBuzzMember *item = g_object_new(GH_TYPE_BUZZ_MEMBER, NULL);
+    item->pubkey = g_strdup(key);
+    item->role = g_strdup(role);
+    g_ptr_array_add(items, item);
+  }
+  g_list_store_splice(self->roster, 0, g_list_model_get_n_items(G_LIST_MODEL(self->roster)),
+                      items->pdata, items->len);
+  if (!self->roster_available) {
+    self->roster_available = TRUE;
+    g_object_notify_by_pspec(G_OBJECT(self), props[PROP_ROSTER_AVAILABLE]);
+  }
+}
+
+static void
+adopt_one(GhBuzzWorkspace *self, const gchar *id)
+{
+  Snapshot *meta = g_hash_table_lookup(self->directory, id);
+  Snapshot *members = g_hash_table_lookup(self->members, id);
+  if (meta && members) {
+    g_autoptr(GhNip29Room) room = gh_nip29_service_adopt_managed(self->groups,
+      self->record.relay_url, self->generation, self->epoch, meta->wire, members->wire, NULL);
+    if (!room)
+      set_incomplete(self, TRUE);
+  }
+}
+
+static gint
+by_channel_id(gconstpointer a, gconstpointer b)
+{
+  GhBuzzChannelItem *const *x = a, *const *y = b;
+  return strcmp((*x)->metadata.id, (*y)->metadata.id);
+}
+
+static void
+rebuild_channels(GhBuzzWorkspace *self)
+{
+  GHashTableIter iter;
+  gpointer key, value;
+  g_hash_table_iter_init(&iter, self->directory);
+  g_autoptr(GPtrArray) items = g_ptr_array_new_with_free_func(g_object_unref);
+  while (g_hash_table_iter_next(&iter, &key, &value)) {
+    g_autoptr(GhBuzzChannelItem) item = channel_item(self, key, value);
+    if (!item)
+      continue;
+    if (item->room || (item->metadata.is_public && !item->metadata.is_private &&
+                       !item->metadata.hidden && !item->metadata.unlisted))
+      g_ptr_array_add(items, g_steal_pointer(&item));
+  }
+  g_ptr_array_sort(items, by_channel_id);
+  g_list_store_splice(self->channels, 0, g_list_model_get_n_items(G_LIST_MODEL(self->channels)),
+                      items->pdata, items->len);
+}
+
+static void
+finish_round(GhBuzzWorkspace *self)
+{
+  if (!self->directory_done || !self->membership_done)
+    return;
+  g_clear_handle_id(&self->watchdog, g_source_remove);
+  if (self->state != GH_BUZZ_READY)
+    return;
+  GHashTableIter iter;
+  gpointer key;
+  g_hash_table_iter_init(&iter, self->members);
+  while (g_hash_table_iter_next(&iter, &key, NULL))
+    if (g_hash_table_contains(self->directory, key))
+      adopt_one(self, key);
+    else if (g_hash_table_size(self->named) < CATALOG_CAP)
+      g_hash_table_add(self->named, g_strdup(key));
+  rebuild_channels(self);
+  if (g_hash_table_size(self->named) || self->scopes[NAMED]) {
+    begin_named(self);
+    return;
+  }
+  finish_refresh(self, !self->incomplete);
+}
+
+void
+gh_buzz_workspace_membership_changed(GhBuzzWorkspace *self, const gchar *id, gboolean left)
+{
+  if (self->state != GH_BUZZ_READY || !current(self, self->epoch))
+    return;
+  if (left) {
+    g_hash_table_remove(self->members, id);
+    g_hash_table_remove(self->round_members, id);
+    gh_nip29_service_suspend_managed_room(self->groups, self->record.relay_url, id);
+    rebuild_channels(self);
+  }
+  g_hash_table_add(self->round_notices, g_strdup(id));
+  g_hash_table_add(self->named, g_strdup(id));
+  begin_named(self);
+}
+
+static void
+apply_membership_round(GhBuzzWorkspace *self, gboolean complete)
+{
+  GHashTableIter iter;
+  gpointer key, value;
+  if (complete) {
+    g_hash_table_iter_init(&iter, self->members);
+    while (g_hash_table_iter_next(&iter, &key, NULL))
+      if (!g_hash_table_contains(self->round_members, key) && !g_hash_table_contains(self->round_notices, key) &&
+          g_strcmp0(self->named_id, key) != 0) {
+        gh_nip29_service_suspend_managed_room(self->groups, self->record.relay_url, key);
+        g_hash_table_iter_remove(&iter);
+      }
+  }
+  g_hash_table_iter_init(&iter, self->round_members);
+  while (g_hash_table_iter_next(&iter, &key, &value)) {
+    if (g_hash_table_contains(self->round_notices, key) || g_strcmp0(self->named_id, key) == 0)
+      continue;
+    g_hash_table_iter_steal(&iter);
+    g_hash_table_replace(self->members, key, value);
+  }
+}
+
+static void
+scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
+{
+  g_autoptr(GhBuzzWorkspace) self = g_object_ref(data);
+  if (!current(self, self->epoch) || g_strcmp0(update->url, self->record.relay_url) != 0)
+    return;
+  ScopeKind which;
+  for (which = LIVE; which < N_SCOPES && self->scopes[which] != scope; which++) {}
+  if (which == N_SCOPES)
+    return;
+  if (update->notice == GH_RELAY_NOTICE_AUTH_REFUSED) {
+    gh_buzz_workspace_auth_refused(self, update->detail);
+    return;
+  }
+  if (update->notice == GH_RELAY_NOTICE_DISCONNECTED && which == LIVE) {
+    /* Keep only the live connection's backoff/reconnect machinery. A fresh
+     * authenticated EOSE there triggers a fresh NIP-11 and admission epoch. */
+    gh_nip29_service_suspend_managed(self->groups, self->record.relay_url);
+    for (ScopeKind k = DIRECTORY; k < N_SCOPES; k++)
+      close_scope(self, k);
+    gh_relay_scope_end_backfill(scope, self->record.relay_url);
+    self->reprobe_on_live = TRUE;
+    finish_refresh(self, FALSE);
+    finish_lookup(self, NULL, FALSE);
+    g_list_store_remove_all(self->channels);
+    state_set(self, GH_BUZZ_OFFLINE, NULL);
+    return;
+  }
+  if (update->notice == GH_RELAY_NOTICE_CLOSED && gh_relay_auth_is_required(update->detail)) {
+    GhAuthPolicy *policy = gh_auth_policy_get_for_accounts(self->accounts);
+    if (gh_auth_policy_get_account_state(policy, self->record.relay_url) == GH_AUTH_ACCOUNT_STATE_DECLINED) {
+      gh_buzz_workspace_suspend(self);
+      state_set(self, GH_BUZZ_AUTH_REFUSED, "The signer declined Workspace sign-in");
+    }
+    return; /* CLOSED can precede the AUTH challenge or its matched refusal. */
+  }
+  if (update->notice == GH_RELAY_NOTICE_RELAY_NOTICE &&
+      gh_buzz_wire_auth_refusal(update->detail) == GH_BUZZ_AUTH_FEDERATED_DENIAL) {
+    gh_buzz_workspace_auth_refused(self, update->detail);
+    return;
+  }
+  if (update->notice == GH_RELAY_NOTICE_ERROR || update->notice == GH_RELAY_NOTICE_CLOSED ||
+      update->notice == GH_RELAY_NOTICE_DISCONNECTED) {
+    if (which == LIVE || self->state == GH_BUZZ_CONNECTING) {
+      gh_buzz_workspace_suspend(self);
+      state_set(self, GH_BUZZ_OFFLINE, "Workspace discovery was interrupted");
+      return;
+    }
+    set_incomplete(self, TRUE);
+    close_scope(self, which);
+    if (which == DIRECTORY) self->directory_done = TRUE;
+    if (which == MEMBERS) self->membership_done = TRUE;
+    if (which == NAMED) {
+      finish_lookup(self, self->named_id, FALSE);
+      g_clear_pointer(&self->named_id, g_free);
+      begin_named(self);
+    } else {
+      finish_round(self);
+    }
+    return;
+  }
+  if (update->notice == GH_RELAY_NOTICE_EOSE) {
+    if (!update->authenticated) {
+      gh_buzz_workspace_suspend(self);
+      state_set(self, GH_BUZZ_AUTH_REFUSED, "The Workspace did not confirm authenticated access");
+      return;
+    }
+    if (which == LIVE) {
+      if (self->reprobe_on_live)
+        schedule_retry(self);
+      else
+        begin_round(self);
+      return;
+    }
+    close_scope(self, which);
+    gboolean complete = !update->incomplete && !self->round_partial;
+    if (!complete)
+      set_incomplete(self, TRUE);
+    if (which == DIRECTORY)
+      self->directory_done = TRUE;
+    else if (which == MEMBERS) {
+      self->membership_done = TRUE;
+      apply_membership_round(self, complete);
+      if (self->state == GH_BUZZ_CONNECTING) {
+        gboolean pending = self->record.claim_pending;
+        self->record.claim_pending = FALSE;
+        if (pending && !gh_store_buzz_update_workspace(self->store, &self->record, NULL)) {
+          self->record.claim_pending = TRUE;
+          gh_buzz_workspace_suspend(self);
+          state_set(self, GH_BUZZ_ERROR, "Could not save Workspace admission state");
+          return;
+        }
+        self->former_access = TRUE;
+        gh_nip29_service_open_managed(self->groups, self->record.relay_url,
+          self->record.relay_pubkey, self->generation, self->epoch, self->limit);
+        state_set(self, GH_BUZZ_READY, NULL);
+      }
+    } else {
+      if (self->named_id) {
+        if (g_hash_table_contains(self->named, self->named_id)) {
+          /* A newer notice arrived during this query. Re-read. */
+        } else if (complete && self->named_members) {
+          g_hash_table_replace(self->members, g_strdup(self->named_id),
+                               g_steal_pointer(&self->named_members));
+          adopt_one(self, self->named_id);
+        } else if (complete) {
+          g_hash_table_remove(self->members, self->named_id);
+          gh_nip29_service_suspend_managed_room(self->groups, self->record.relay_url, self->named_id);
+        }
+        g_clear_pointer(&self->named_members, snapshot_free);
+        finish_lookup(self, self->named_id, complete &&
+                      !g_hash_table_contains(self->named, self->named_id));
+        g_clear_pointer(&self->named_id, g_free);
+      }
+      rebuild_channels(self);
+      begin_named(self);
+      return;
+    }
+    finish_round(self);
+    return;
+  }
+  if (update->notice != GH_RELAY_NOTICE_EVENT || !update->authenticated ||
+      (which == LIVE && self->reprobe_on_live))
+    return;
+  g_autoptr(NostrEvent) event = nostr_event_new();
+  if (nostr_event_deserialize_signed(event, update->event_json, NULL) != NOSTR_EVENT_VALIDATION_OK ||
+      !authoritative(self, event))
+    return;
+  gint kind = nostr_event_get_kind(event);
+  if (which == LIVE) {
+    if (kind == GH_BUZZ_KIND_ROSTER) {
+      roster_event(self, event, update);
+    } else if (!update->stored && (kind == GH_BUZZ_KIND_MEMBER_ADDED || kind == GH_BUZZ_KIND_MEMBER_REMOVED) &&
+               channel_type(tag_value(event, "t")) && has_tag(event, "p", self->account)) {
+      const gchar *id = tag_value(event, "h");
+      if (!id || !g_uuid_string_is_valid(id))
+        return;
+      Snapshot *previous = g_hash_table_lookup(self->notices, id);
+      gint64 at = nostr_event_get_created_at(event);
+      if ((previous && (at < previous->at || g_str_equal(previous->id, update->event_id))) ||
+          (!previous && g_hash_table_size(self->notices) >= CATALOG_CAP))
+        return;
+      g_hash_table_replace(self->notices, g_strdup(id), snapshot_new(event, update));
+      g_hash_table_add(self->round_notices, g_strdup(id));
+      g_hash_table_add(self->named, g_strdup(id));
+      if (self->state == GH_BUZZ_READY)
+        gh_buzz_workspace_membership_changed(self, id, kind == GH_BUZZ_KIND_MEMBER_REMOVED);
+    }
+    return;
+  }
+  const gchar *id = tag_value(event, "d");
+  if (!id || (which == NAMED && g_strcmp0(id, self->named_id) != 0) ||
+      !verified_snapshot(self, event, id))
+    return;
+  if (kind == NOSTR_KIND_SIMPLE_GROUP_METADATA && (which == DIRECTORY || which == NAMED)) {
+    GhBuzzChannel channel = {0};
+    if (gh_buzz_wire_channel(event, &channel) && channel_type(channel.type))
+      save_snapshot(self, self->directory, id, event, update);
+  } else if (kind == NOSTR_KIND_SIMPLE_GROUP_MEMBERS && (which == MEMBERS || which == NAMED) &&
+             channel_type(tag_value(event, "t")) && has_tag(event, "p", self->account) &&
+             (which != MEMBERS || !g_hash_table_contains(self->round_notices, id))) {
+    if (which == MEMBERS)
+      save_snapshot(self, self->round_members, id, event, update);
+    else {
+      Snapshot *notice = g_hash_table_lookup(self->notices, id);
+      if ((!notice || nostr_event_get_created_at(event) >= notice->at) &&
+          newer(self->named_members, event, update->event_id)) {
+        g_clear_pointer(&self->named_members, snapshot_free);
+        self->named_members = snapshot_new(event, update);
+      }
+    }
+  }
+}
+
+static void
+add_filter(GhBuzzWorkspace *self, NostrFilters *filters, const int *kinds, guint n_kinds,
+           const gchar *id, gboolean own, gboolean type_filter, guint limit)
+{
+  NostrFilter *filter = nostr_filter_new();
+  nostr_filter_set_kinds(filter, kinds, n_kinds);
+  const gchar *authors[] = { self->record.relay_pubkey };
+  nostr_filter_set_authors(filter, authors, 1);
+  if (id)
+    nostr_filter_tags_append(filter, "d", id, NULL);
+  if (own)
+    nostr_filter_tags_append(filter, "p", self->account, NULL);
+  if (type_filter)
+    for (guint i = 0; i < G_N_ELEMENTS(types); i++)
+      nostr_filter_tags_append(filter, "t", types[i], NULL);
+  if (limit)
+    nostr_filter_set_limit(filter, limit);
+  nostr_filters_add(filters, filter);
+  nostr_filter_free(filter);
+}
+
+static gboolean
+open_scope(GhBuzzWorkspace *self, ScopeKind which, NostrFilters *filters)
+{
+  if (!current(self, self->epoch)) {
+    nostr_filters_free(filters);
+    return FALSE;
+  }
+  g_autoptr(GhRelayScope) scope = gh_relay_scope_new(self->generation, filters, scope_update, self);
+  const gchar *url = self->record.relay_url; /* exact confirmed persisted record */
+  if (!gh_relay_scope_add_url(scope, url, NULL) ||
+      !gh_relay_scope_set_url_address_user_selected(scope, url, TRUE, NULL) ||
+      !gh_auth_policy_apply_scope(gh_auth_policy_get_for_accounts(self->accounts), scope,
+                                  GH_AUTH_PURPOSE_BUZZ_WORKSPACE, url, NULL))
+    return FALSE;
+  if (which == DIRECTORY || which == MEMBERS)
+    gh_relay_scope_set_backfill_paging(scope, self->limit, GH_NIP29_SERVICE_MAX_PAGES);
+  gh_relay_scope_require_authenticated_events(scope);
+  self->scopes[which] = gh_relay_scope_ref(scope);
+  gh_relay_scope_start(scope);
+  return TRUE;
+}
+
+static void
+begin_named(GhBuzzWorkspace *self)
+{
+  if (self->scopes[NAMED] || self->state != GH_BUZZ_READY)
+    return;
+  GHashTableIter iter;
+  gpointer key;
+  g_hash_table_iter_init(&iter, self->named);
+  if (!g_hash_table_iter_next(&iter, &key, NULL)) {
+    if (self->directory_done && self->membership_done) {
+      g_clear_handle_id(&self->watchdog, g_source_remove);
+      finish_refresh(self, !self->incomplete);
+    }
+    return;
+  }
+  g_clear_pointer(&self->named_members, snapshot_free);
+  self->named_id = g_strdup(key);
+  g_hash_table_iter_remove(&iter);
+  NostrFilters *filters = nostr_filters_new();
+  const int kinds[] = {NOSTR_KIND_SIMPLE_GROUP_METADATA, NOSTR_KIND_SIMPLE_GROUP_MEMBERS};
+  add_filter(self, filters, &kinds[0], 1, self->named_id, FALSE, FALSE, 1);
+  add_filter(self, filters, &kinds[1], 1, self->named_id, FALSE, FALSE, 1);
+  if (!self->watchdog)
+    set_watchdog(self);
+  if (!open_scope(self, NAMED, filters)) {
+    finish_lookup(self, self->named_id, FALSE);
+    g_clear_pointer(&self->named_id, g_free);
+    set_incomplete(self, TRUE);
+    finish_refresh(self, FALSE);
+  }
+}
+
+static void
+begin_round(GhBuzzWorkspace *self)
+{
+  if (self->scopes[MEMBERS] || self->scopes[DIRECTORY])
+    return;
+  self->directory_done = self->membership_done = self->round_partial = FALSE;
+  set_incomplete(self, FALSE);
+  g_hash_table_remove_all(self->round_members);
+  g_hash_table_remove_all(self->round_notices);
+  NostrFilters *members = nostr_filters_new();
+  NostrFilters *directory = nostr_filters_new();
+  const int kinds[] = {NOSTR_KIND_SIMPLE_GROUP_METADATA, NOSTR_KIND_SIMPLE_GROUP_MEMBERS};
+  add_filter(self, members, &kinds[1], 1, NULL, TRUE, TRUE, 0);
+  add_filter(self, directory, &kinds[0], 1, NULL, FALSE, TRUE, 0);
+  set_watchdog(self);
+  if (!open_scope(self, MEMBERS, members)) {
+    nostr_filters_free(directory);
+  } else if (open_scope(self, DIRECTORY, directory)) {
+    return;
+  }
+  gh_buzz_workspace_suspend(self);
+  state_set(self, GH_BUZZ_ERROR, "Could not open Workspace discovery");
+}
+
+typedef struct {
+  GhBuzzWorkspace *workspace;
+  guint64 epoch;
+} Probe;
+
+static void
+probed(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  Probe *probe = data;
+  g_autoptr(GhBuzzWorkspace) self = probe->workspace;
+  guint64 epoch = probe->epoch;
+  g_free(probe);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNip11Document) doc = gh_nip11_fetch_document_finish(result, &error);
+  if (!current(self, epoch))
+    return;
+  if (!doc) {
+    state_set(self, GH_BUZZ_OFFLINE, "Could not read the Workspace relay document");
+    return;
+  }
+  if (!supported(doc)) {
+    state_set(self, GH_BUZZ_UNSUPPORTED, "This relay does not advertise supported Workspace access");
+    return;
+  }
+  g_free((gpointer)self->record.relay_pubkey);
+  self->record.relay_pubkey = g_strdup(gh_nip11_document_get_self(doc));
+  g_free((gpointer)self->record.display_name);
+  self->record.display_name = g_strdup(gh_nip11_document_get_name(doc));
+  if (!gh_store_buzz_update_workspace(self->store, &self->record, NULL)) {
+    state_set(self, GH_BUZZ_ERROR, "Could not save Workspace information");
+    return;
+  }
+  g_object_notify_by_pspec(G_OBJECT(self), props[PROP_NAME]);
+  guint limit = gh_nip11_document_get_max_limit(doc);
+  self->limit = limit ? MIN(limit, GH_NIP29_SERVICE_PAGE_LIMIT) : GH_NIP29_SERVICE_PAGE_LIMIT;
+  NostrFilters *filters = nostr_filters_new();
+  const int roster = GH_BUZZ_KIND_ROSTER;
+  const int notices[] = {GH_BUZZ_KIND_MEMBER_ADDED, GH_BUZZ_KIND_MEMBER_REMOVED};
+  add_filter(self, filters, &roster, 1, NULL, FALSE, FALSE, 1);
+  add_filter(self, filters, notices, G_N_ELEMENTS(notices), NULL, TRUE, TRUE, self->limit);
+  state_set(self, GH_BUZZ_CONNECTING, NULL);
+  set_watchdog(self);
+  if (!open_scope(self, LIVE, filters)) {
+    gh_buzz_workspace_suspend(self);
+    state_set(self, GH_BUZZ_ERROR, "Could not open this Workspace");
+  }
+}
+
+void
+gh_buzz_workspace_retry(GhBuzzWorkspace *self)
+{
+  if (!self->store || self->removing || self->state == GH_BUZZ_CLAIMING)
+    return;
+  gh_buzz_workspace_suspend(self);
+  const gchar *npub = gh_account_controller_get_active_npub(self->accounts);
+  g_autofree gchar *active = npub ? gh_identity_pubkey_hex(npub) : NULL;
+  self->generation = g_strcmp0(active, self->account) == 0 ?
+    gh_account_controller_get_generation(self->accounts) : 0;
+  if (!current(self, self->epoch) ||
+      !gh_relay_deny_policy_check(self->generation, self->record.relay_url, FALSE, NULL)) {
+    state_set(self, GH_BUZZ_OFFLINE, NULL);
+    return;
+  }
+  self->cancel = g_cancellable_new();
+  Probe *probe = g_new0(Probe, 1);
+  probe->workspace = g_object_ref(self);
+  probe->epoch = self->epoch;
+  state_set(self, GH_BUZZ_PROBING, NULL);
+  gh_nip11_fetch_document_async(self->http, self->record.relay_url, self->cancel, probed, probe);
+}
+
+GhNip29Op *
+gh_buzz_workspace_join_channel(GhBuzzWorkspace *self, const gchar *id, GError **error)
+{
+  Snapshot *meta = id ? g_hash_table_lookup(self->directory, id) : NULL;
+  if (current(self, self->epoch) && self->state == GH_BUZZ_READY && meta)
+    return gh_nip29_service_join_managed(self->groups, self->record.relay_url, self->generation,
+                                         self->epoch, meta->wire, error);
+  g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                      "This Workspace channel is not available");
+  return NULL;
+}
+
+typedef struct {
+  guint64 epoch;
+  GCancellable *cancel, *workspace, *caller;
+  gulong workspace_id, caller_id;
+} Request;
+
+static void
+cancel_request(GCancellable *source, gpointer data)
+{
+  (void)source;
+  g_cancellable_cancel(data);
+}
+
+static void
+request_free(gpointer data)
+{
+  Request *r = data;
+  if (r->workspace_id) g_cancellable_disconnect(r->workspace, r->workspace_id);
+  if (r->caller_id) g_cancellable_disconnect(r->caller, r->caller_id);
+  g_clear_object(&r->workspace);
+  g_clear_object(&r->caller);
+  g_clear_object(&r->cancel);
+  g_free(r);
+}
+
+static Request *
+request_new(GhBuzzWorkspace *self, GTask *task, GCancellable *caller)
+{
+  Request *r = g_new0(Request, 1);
+  r->epoch = self->epoch;
+  r->workspace = g_object_ref(self->cancel);
+  r->cancel = g_cancellable_new();
+  r->workspace_id = g_cancellable_connect(r->workspace, G_CALLBACK(cancel_request), r->cancel, NULL);
+  if (caller) {
+    r->caller = g_object_ref(caller);
+    r->caller_id = g_cancellable_connect(caller, G_CALLBACK(cancel_request), r->cancel, NULL);
+  }
+  g_task_set_task_data(task, r, request_free);
+  return r;
+}
+
+static gboolean
+invite_available(GhBuzzWorkspace *self, GTask *task)
+{
+  if (current(self, self->epoch) &&
+      (self->state == GH_BUZZ_INVITE_REQUIRED || self->state == GH_BUZZ_ACCESS_REMOVED) &&
+      !self->record.claim_pending)
+    return TRUE;
+  g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                          "Workspace admission must be checked before claiming an invite");
+  return FALSE;
+}
+
+static void
+workspace_policy_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  g_autoptr(GTask) task = data;
+  GhBuzzWorkspace *self = g_task_get_source_object(task);
+  Request *r = g_task_get_task_data(task);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhBuzzPolicy) policy = gh_buzz_http_policy_finish(result, &error);
+  if (!current(self, r->epoch))
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Workspace access changed");
+  else if (!policy)
+    g_task_return_error(task, g_steal_pointer(&error));
+  else
+    g_task_return_pointer(task, g_steal_pointer(&policy), (GDestroyNotify)gh_buzz_http_policy_free);
+}
+
+void
+gh_buzz_workspace_policy_async(GhBuzzWorkspace *self, GCancellable *cancel,
+                              GAsyncReadyCallback callback, gpointer data)
+{
+  g_autoptr(GTask) task = g_task_new(self, cancel, callback, data);
+  if (!invite_available(self, task))
+    return;
+  if (!self->cancel)
+    self->cancel = g_cancellable_new();
+  Request *r = request_new(self, task, cancel);
+  gh_buzz_http_policy_async(self->http, self->record.relay_url, self->generation,
+                            r->cancel, workspace_policy_done, g_object_ref(task));
+}
+
+GhBuzzPolicy *
+gh_buzz_workspace_policy_finish(GhBuzzWorkspace *self, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+  return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+static void
+workspace_claim_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  g_autoptr(GTask) task = data;
+  GhBuzzWorkspace *self = g_task_get_source_object(task);
+  Request *r = g_task_get_task_data(task);
+  g_autoptr(GError) error = NULL;
+  gboolean accepted = gh_buzz_http_claim_finish(result, &error);
+  if (!current(self, r->epoch)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                            "Workspace changed; the invite use may already have been consumed");
+    return;
+  }
+  /* Even cancelled or malformed responses may have committed remotely. */
+  state_set(self, GH_BUZZ_CONNECTING, NULL);
+  gh_buzz_workspace_retry(self);
+  if (accepted)
+    g_task_return_boolean(task, TRUE);
+  else
+    g_task_return_error(task, g_steal_pointer(&error));
+}
+
+void
+gh_buzz_workspace_claim_async(GhBuzzWorkspace *self, const gchar *invite, const gchar *version,
+                             gboolean age, GCancellable *cancel, GAsyncReadyCallback callback,
+                             gpointer data)
+{
+  g_autoptr(GTask) task = g_task_new(self, cancel, callback, data);
+  if (g_task_return_error_if_cancelled(task) || !invite_available(self, task))
+    return;
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *code = gh_buzz_http_invite_code(self->record.relay_url, invite, &error);
+  if (!code) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  self->record.claim_pending = TRUE;
+  if (!gh_store_buzz_update_workspace(self->store, &self->record, &error)) {
+    self->record.claim_pending = FALSE;
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  if (!self->cancel)
+    self->cancel = g_cancellable_new();
+  Request *r = request_new(self, task, cancel);
+  state_set(self, GH_BUZZ_CLAIMING, NULL);
+  gh_buzz_http_claim_async(self->http, self->accounts, self->account, self->generation,
+    self->record.relay_url, code, version, age, r->cancel, workspace_claim_done, g_object_ref(task));
+}
+
+gboolean
+gh_buzz_workspace_claim_finish(GhBuzzWorkspace *self, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+  return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+static gboolean
+refresh_cancelled(GCancellable *cancel, gpointer data)
+{
+  (void)cancel;
+  g_autoptr(GhBuzzWorkspace) self = g_object_ref(data);
+  close_scope(self, DIRECTORY);
+  close_scope(self, MEMBERS);
+  self->directory_done = self->membership_done = TRUE;
+  if (!self->scopes[NAMED])
+    g_clear_handle_id(&self->watchdog, g_source_remove);
+  set_incomplete(self, TRUE);
+  finish_refresh(self, FALSE);
+  return G_SOURCE_REMOVE;
+}
+
+static gboolean
+lookup_cancelled(GCancellable *cancel, gpointer data)
+{
+  (void)cancel;
+  g_autoptr(GhBuzzWorkspace) self = g_object_ref(data);
+  /* A named query may also be reconciling a membership notice. In that case
+   * the caller cancels its wait, not the shared authoritative read. */
+  finish_lookup(self, NULL, FALSE);
+  return G_SOURCE_REMOVE;
+}
+
+static GSource *
+watch_cancel(GTask *task, GCancellable *cancel, GCancellableSourceFunc function)
+{
+  if (!cancel)
+    return NULL;
+  GSource *source = g_cancellable_source_new(cancel);
+  g_source_set_callback(source, G_SOURCE_FUNC(function), g_task_get_source_object(task), NULL);
+  g_source_attach(source, g_task_get_context(task));
+  return source;
+}
+
+void
+gh_buzz_workspace_refresh_channels_async(GhBuzzWorkspace *self, GCancellable *cancel,
+                                         GAsyncReadyCallback callback, gpointer data)
+{
+  g_autoptr(GTask) task = g_task_new(self, cancel, callback, data);
+  if (g_task_return_error_if_cancelled(task))
+    return;
+  if (!current(self, self->epoch) || self->state != GH_BUZZ_READY || self->refresh) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PENDING,
+                            "Cannot refresh this Workspace right now");
+    return;
+  }
+  self->refresh = g_object_ref(task);
+  self->refresh_cancel = watch_cancel(task, cancel, refresh_cancelled);
+  begin_round(self);
+}
+
+gboolean
+gh_buzz_workspace_refresh_channels_finish(GhBuzzWorkspace *self, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+  return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+void
+gh_buzz_workspace_lookup_channel_async(GhBuzzWorkspace *self, const gchar *id, GCancellable *cancel,
+                                       GAsyncReadyCallback callback, gpointer data)
+{
+  g_autoptr(GTask) task = g_task_new(self, cancel, callback, data);
+  if (g_task_return_error_if_cancelled(task))
+    return;
+  if (!id || !g_uuid_string_is_valid(id) || self->lookup || !current(self, self->epoch) ||
+      self->state != GH_BUZZ_READY) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PENDING, "Cannot look up this channel");
+    return;
+  }
+  self->lookup = g_object_ref(task);
+  self->lookup_cancel = watch_cancel(task, cancel, lookup_cancelled);
+  self->lookup_id = g_strdup(id);
+  if (g_strcmp0(self->named_id, id) != 0)
+    g_hash_table_add(self->named, g_strdup(id));
+  begin_named(self);
+}
+
+GhBuzzChannelItem *
+gh_buzz_workspace_lookup_channel_finish(GhBuzzWorkspace *self, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+  return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+static void
+get_property(GObject *object, guint prop, GValue *value, GParamSpec *pspec)
+{
+  GhBuzzWorkspace *self = GH_BUZZ_WORKSPACE(object);
+  switch (prop) {
+  case PROP_URL: g_value_set_string(value, self->record.relay_url); break;
+  case PROP_NAME: g_value_set_string(value, gh_buzz_workspace_get_display_name(self)); break;
+  case PROP_DETAIL: g_value_set_string(value, self->detail); break;
+  case PROP_STATE: g_value_set_uint(value, self->state); break;
+  case PROP_INCOMPLETE: g_value_set_boolean(value, self->incomplete); break;
+  case PROP_ROSTER_AVAILABLE: g_value_set_boolean(value, self->roster_available); break;
+  case PROP_CHANNELS: g_value_set_object(value, self->channels); break;
+  case PROP_DMS: g_value_set_object(value, self->dms); break;
+  case PROP_ROSTER: g_value_set_object(value, self->roster); break;
+  default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop, pspec);
+  }
+}
+
+static void
+gh_buzz_workspace_finalize(GObject *object)
+{
+  GhBuzzWorkspace *self = GH_BUZZ_WORKSPACE(object);
+  g_free((gpointer)self->record.relay_url);
+  g_free((gpointer)self->record.display_name);
+  g_free((gpointer)self->record.relay_pubkey);
+  g_free(self->account);
+  g_free(self->detail);
+  g_free(self->roster_id);
+  g_free(self->named_id);
+  g_hash_table_unref(self->directory);
+  g_hash_table_unref(self->members);
+  g_hash_table_unref(self->round_members);
+  g_hash_table_unref(self->notices);
+  g_hash_table_unref(self->round_notices);
+  g_clear_pointer(&self->named_members, snapshot_free);
+  g_hash_table_unref(self->named);
+  g_object_unref(self->channels);
+  g_object_unref(self->dms);
+  g_object_unref(self->roster);
+  G_OBJECT_CLASS(gh_buzz_workspace_parent_class)->finalize(object);
+}
+
+static void
+gh_buzz_workspace_class_init(GhBuzzWorkspaceClass *klass)
+{
+  GObjectClass *object = G_OBJECT_CLASS(klass);
+  object->get_property = get_property;
+  object->finalize = gh_buzz_workspace_finalize;
+  GParamFlags flags = G_PARAM_READABLE | G_PARAM_STATIC_STRINGS;
+  props[PROP_URL] = g_param_spec_string("relay-url", NULL, NULL, NULL, flags);
+  props[PROP_NAME] = g_param_spec_string("display-name", NULL, NULL, NULL, flags);
+  props[PROP_DETAIL] = g_param_spec_string("detail", NULL, NULL, NULL, flags);
+  props[PROP_STATE] = g_param_spec_uint("state", NULL, NULL, GH_BUZZ_PROBING, GH_BUZZ_ERROR,
+                                        GH_BUZZ_PROBING, flags);
+  props[PROP_INCOMPLETE] = g_param_spec_boolean("discovery-incomplete", NULL, NULL, FALSE, flags);
+  props[PROP_ROSTER_AVAILABLE] = g_param_spec_boolean("roster-available", NULL, NULL, FALSE, flags);
+  props[PROP_CHANNELS] = g_param_spec_object("channels", NULL, NULL, G_TYPE_LIST_MODEL, flags);
+  props[PROP_DMS] = g_param_spec_object("dms", NULL, NULL, G_TYPE_LIST_MODEL, flags);
+  props[PROP_ROSTER] = g_param_spec_object("roster", NULL, NULL, G_TYPE_LIST_MODEL, flags);
+  g_object_class_install_properties(object, N_PROPERTIES, props);
+}
+
+static void
+gh_buzz_workspace_init(GhBuzzWorkspace *self)
+{
+  self->channels = g_list_store_new(GH_TYPE_BUZZ_CHANNEL_ITEM);
+  self->dms = g_list_store_new(GH_TYPE_BUZZ_CHANNEL_ITEM);
+  self->roster = g_list_store_new(GH_TYPE_BUZZ_MEMBER);
+  self->directory = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, snapshot_free);
+  self->members = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, snapshot_free);
+  self->round_members = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, snapshot_free);
+  self->notices = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, snapshot_free);
+  self->round_notices = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  self->named = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+}
+
+GhBuzzWorkspace *
+gh_buzz_workspace_new(const GhStoreBuzzWorkspace *row, GhStore *store,
+                      GhAccountController *accounts, GhNip29Service *groups, GhNetHttp *http)
+{
+  GhBuzzWorkspace *self = g_object_new(GH_TYPE_BUZZ_WORKSPACE, NULL);
+  self->record = *row;
+  self->record.relay_url = g_strdup(row->relay_url);
+  self->record.display_name = g_strdup(row->display_name);
+  self->record.relay_pubkey = g_strdup(row->relay_pubkey);
+  self->account = g_strdup(gh_store_get_account_pubkey(store));
+  self->store = store;
+  self->accounts = accounts;
+  self->groups = groups;
+  self->http = http;
+  return self;
+}
+
+const gchar *gh_buzz_workspace_get_relay_url(GhBuzzWorkspace *self) { return self->record.relay_url; }
+const gchar *gh_buzz_workspace_get_display_name(GhBuzzWorkspace *self)
+{
+  return self->record.display_name ? self->record.display_name : self->record.relay_url;
+}
+GhBuzzWorkspaceState gh_buzz_workspace_get_state(GhBuzzWorkspace *self) { return self->state; }
+const gchar *gh_buzz_workspace_get_detail(GhBuzzWorkspace *self) { return self->detail; }
+gboolean gh_buzz_workspace_get_discovery_incomplete(GhBuzzWorkspace *self) { return self->incomplete; }
+gboolean gh_buzz_workspace_get_roster_available(GhBuzzWorkspace *self) { return self->roster_available; }
+GListModel *gh_buzz_workspace_get_channels(GhBuzzWorkspace *self) { return G_LIST_MODEL(self->channels); }
+GListModel *gh_buzz_workspace_get_dms(GhBuzzWorkspace *self) { return G_LIST_MODEL(self->dms); }
+GListModel *gh_buzz_workspace_get_roster(GhBuzzWorkspace *self) { return G_LIST_MODEL(self->roster); }
+
+GhAuthPurpose gh_buzz_workspace_auth_purpose(void)
+{
+  return GH_AUTH_PURPOSE_BUZZ_WORKSPACE;
+}

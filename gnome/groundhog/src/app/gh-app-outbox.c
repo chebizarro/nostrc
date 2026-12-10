@@ -10,6 +10,7 @@
 #if GROUNDHOG_HAVE_NIP29
 #include "gh-nip29-group-list.h"
 #include "gh-nip29-service.h"
+#include "gh-buzz-service.h"
 #endif
 #ifndef GROUNDHOG_HAVE_MLS
 #define GROUNDHOG_HAVE_MLS 0
@@ -27,6 +28,7 @@
 #include <nostr-tag.h>
 
 struct _GhAppOutbox {
+  GObject *buzz;
   GhAccountController *accounts;
   GhSocialLists *social_lists; /* borrowed */
   GhAccountRelays *account_relays;
@@ -179,6 +181,10 @@ bind_nip29(GhAppOutbox *self, GhStore *store, GObject *outbox)
     return;
   }
   self->nip29 = G_OBJECT(service);
+  g_autoptr(GhNetHttp) http = gh_net_http_new(self->settings);
+  self->buzz = G_OBJECT(gh_buzz_service_new(store, self->accounts, service, http, &error));
+  if (!self->buzz)
+    g_message("Groundhog runs without Workspaces: %s", error->message);
   self->nip29_outbox = outbox;
   g_object_weak_ref(outbox, unbind_nip29, self);
   /* nostrc-90jof: the account's group list, read and kept in step with the
@@ -211,6 +217,10 @@ unbind_nip29(gpointer data, GObject *outbox)
   if (self->nip29_list) {
     g_object_run_dispose(self->nip29_list);
     g_clear_object(&self->nip29_list);
+  }
+  if (self->buzz) {
+    g_object_run_dispose(self->buzz);
+    g_clear_object(&self->buzz);
   }
   if (self->nip29) {
     g_object_run_dispose(self->nip29);
@@ -679,6 +689,12 @@ gh_app_outbox_get_directory(GhAppOutbox *self)
 {
   g_return_val_if_fail(self != NULL, NULL);
   return self->directory;
+}
+
+GObject *
+gh_app_outbox_get_buzz_service(GhAppOutbox *self)
+{
+  return self->buzz;
 }
 
 GObject *

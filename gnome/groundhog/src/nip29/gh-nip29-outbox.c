@@ -1,6 +1,7 @@
 #include "gh-nip29-outbox.h"
 
 #include "gh-auth-policy.h"
+#include "gh-buzz-workspace-private.h"
 #include "gh-identity.h"
 #include "gh-message.h"
 #include "gh-store-nip29.h"
@@ -51,6 +52,9 @@ struct _GhNip29Op {
 
 struct _GhNip29Outbox {
   GObject parent_instance;
+  GhNip29TargetGate target_gate;
+  gpointer target_data;
+  void (*auth_refused)(const gchar *, const gchar *, gpointer);
   GhStore *store;
   GhClock *clock;
   gchar *account;
@@ -562,6 +566,32 @@ give_up(GhNip29Op *op, const gchar *reason)
     op_refresh(op);
 }
 
+static gboolean
+target_allowed(GhNip29Op *op, gboolean *selected)
+{
+  GhNip29Outbox *self = op->outbox;
+  return !self->target_gate ||
+    self->target_gate(op->relay_url, op->group_id, op->kind, op->event_id, selected, self->target_data);
+}
+
+void
+gh_nip29_outbox_access_changed(GhNip29Outbox *self, const gchar *url)
+{
+  g_autoptr(GPtrArray) ops = gh_nip29_outbox_dup_ops(self);
+  for (guint i = 0; i < ops->len; i++) {
+    GhNip29Op *op = g_ptr_array_index(ops, i);
+    gboolean selected = FALSE;
+    if (op->dropped || g_strcmp0(op->relay_url, url) != 0)
+      continue;
+    if (target_allowed(op, &selected))
+      op_queue_eval(op);
+    else {
+      op_stop(op);
+      op_refresh(op);
+    }
+  }
+}
+
 /* ---- Signing and T-seal ---------------------------------------------------------- */
 
 static void
@@ -638,6 +668,8 @@ on_signed(GObject *source, GAsyncResult *result, gpointer data)
       op_refresh(op); /* the generation ended; it resumes with the account */
     else
       give_up(op, REASON_SIGNER);
+  } else if (!target_allowed(op, &(gboolean){FALSE})) {
+    op_refresh(op);
   } else if (!signed_matches(op, signed_json)) {
     give_up(op, REASON_INVALID);
   } else {
@@ -733,6 +765,14 @@ on_publish_update(GhRelayPublish *publish, const GhRelayPublishResult *result, g
   GhStoreOutboxTarget *target = op_target(op, &event);
   if (!op->dropped && op->publish == publish && target &&
       g_strcmp0(target->relay_url, result->url) == 0) {
+    gboolean selected = FALSE;
+    target_allowed(op, &selected);
+    if (selected && result->auth_refusal_detail && op->outbox->auth_refused)
+      op->outbox->auth_refused(op->relay_url, result->auth_refusal_detail, op->outbox->target_data);
+    if (op->publish != publish) {
+      g_object_unref(op);
+      return;
+    }
     record_outcome(op, event, target, result->outcome, result->prefix, result->message, TRUE);
     if (!op->dropped)
       op_refresh(op);
@@ -796,7 +836,15 @@ publish_start(GhNip29Op *op)
     return;
   }
   g_autoptr(GError) auth_error = NULL;
-  if (!gh_auth_policy_apply_publish(self->policy, publish, GH_AUTH_PURPOSE_GROUP,
+  gboolean selected = FALSE;
+  if (!target_allowed(op, &selected)) {
+    gh_relay_publish_unref(publish);
+    return;
+  }
+  if (selected)
+    gh_relay_publish_set_url_address_user_selected(publish, target->relay_url, TRUE, NULL);
+  if (!gh_auth_policy_apply_publish(self->policy, publish,
+                                    selected ? gh_buzz_workspace_auth_purpose() : GH_AUTH_PURPOSE_GROUP,
                                     target->relay_url, &auth_error))
     g_debug("Groundhog will not sign in to a group relay: %s", auth_error->message);
   op->publish = publish;
@@ -844,7 +892,8 @@ target_due(GhNip29Op *op, GhStoreOutboxTarget *target)
 static void
 op_eval(GhNip29Op *op)
 {
-  if (op->dropped || !op->outbox || !running(op->outbox))
+  if (op->dropped || !op->outbox || !running(op->outbox) ||
+      !target_allowed(op, &(gboolean){FALSE}))
     return;
   GhStoreOutboxEntry *entry = op->entry;
   switch (entry->state) {
@@ -938,6 +987,7 @@ op_new(GhNip29Outbox *self, GhStoreOutboxEntry *entry, GError **error)
   g_autofree gchar *group_id = NULL;
   g_autofree gchar *relay_url = NULL;
   g_autofree gchar *room_group = NULL;
+
   if (!parse_unsigned(entry->rumor_json, self->account, &kind, id, &group_id) ||
       !gh_store_nip29_get_room(self->store, entry->conversation_id, &relay_url, &room_group,
                                error) ||
@@ -973,6 +1023,9 @@ gh_nip29_outbox_new(const GhNip29OutboxConfig *config, GError **error)
   if (!ids)
     return NULL;
   g_autoptr(GhNip29Outbox) self = g_object_new(GH_TYPE_NIP29_OUTBOX, NULL);
+  self->target_gate = config->target_gate;
+  self->target_data = config->target_data;
+  self->auth_refused = config->auth_refused;
   self->store = config->store;
   self->clock = gh_clock_ref(gh_store_get_clock(config->store));
   self->account = g_strdup(gh_store_get_account_pubkey(config->store));
@@ -1030,13 +1083,21 @@ gh_nip29_outbox_enqueue(GhNip29Outbox *self, gint64 conversation_id,
   gchar id[65] = { 0 };
   g_autofree gchar *group_id = NULL;
   g_autofree gchar *room_group = NULL;
+  g_autofree gchar *room_relay = NULL;
   g_autoptr(GError) room_error = NULL;
   NostrEvent *event = NULL;
   if (!parse_unsigned(unsigned_json, self->account, &kind, id, &group_id) ||
-      !gh_store_nip29_get_room(self->store, conversation_id, NULL, &room_group, &room_error) ||
+      !gh_store_nip29_get_room(self->store, conversation_id, &room_relay, &room_group, &room_error) ||
       g_strcmp0(group_id, room_group) != 0) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
                         "Not an unsigned group event of this account for this group");
+    return NULL;
+  }
+  gboolean selected = FALSE;
+  if (self->target_gate &&
+      !self->target_gate(room_relay, group_id, kind, id, &selected, self->target_data)) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                        "Workspace access is not verified for this operation");
     return NULL;
   }
   g_autofree gchar *op_id = gh_store_new_op_id();

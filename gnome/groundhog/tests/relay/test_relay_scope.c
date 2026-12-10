@@ -74,6 +74,7 @@ on_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
     break;
   case GH_RELAY_NOTICE_AUTH: fixture->auth++; break;
   case GH_RELAY_NOTICE_AUTH_REFUSED: fixture->refused++; break;
+  case GH_RELAY_NOTICE_RELAY_NOTICE: break;
   case GH_RELAY_NOTICE_CLOSED: fixture->closed_notices++; break;
   case GH_RELAY_NOTICE_OK:
     fixture->ok++;

@@ -46,6 +46,7 @@ typedef struct {
   gchar auth_event_id[65];     /* AUTH sent, its OK pending; "" otherwise */
   gchar *held_closed;          /* auth-required CLOSED held during AUTH */
   gboolean auth_refusal_seen; /* reset only with the connection */
+  gboolean authenticated;
   gboolean auth_needed;        /* the REQ awaits an authenticated retry */
   /* Overflow recovery (nostrc-5rfp), per connection. */
   guint overflow_retries;
@@ -64,6 +65,7 @@ typedef struct {
 } GhEndpoint;
 
 struct _GhRelayScope {
+  gboolean require_authenticated;
   gint refs;
   guint64 generation;
   NostrFilters *filters;
@@ -107,6 +109,7 @@ reset_auth(GhEndpoint *endpoint)
   g_clear_pointer(&endpoint->auth_challenge, g_free);
   g_clear_pointer(&endpoint->held_closed, g_free);
   endpoint->auth_event_id[0] = '\0';
+  endpoint->authenticated = FALSE;
   endpoint->auth_needed = FALSE;
 }
 
@@ -570,8 +573,16 @@ deliver_event(GhRelayScope *scope, GhEndpoint *endpoint, const gchar *event_json
   }
   GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_EVENT, .url = endpoint->url,
                            .event_json = event_json, .event_id = id,
-                           .backfill = !endpoint->eose, .stored = stored };
+                           .backfill = !endpoint->eose, .stored = stored,
+                           .authenticated = endpoint->authenticated };
   emit_update(scope, &update);
+}
+
+void
+gh_relay_scope_require_authenticated_events(GhRelayScope *scope)
+{
+  g_return_if_fail(!scope->started);
+  scope->require_authenticated = TRUE;
 }
 
 void
@@ -579,7 +590,7 @@ gh_relay_scope_event(GhRelayScope *scope, const gchar *url,
                      const gchar *event_json)
 {
   GhEndpoint *endpoint = active_endpoint(scope, url);
-  if (!endpoint || !event_json)
+  if (!endpoint || !event_json || (scope->require_authenticated && !endpoint->authenticated))
     return;
   NostrEvent *event = nostr_event_new();
   if (!event)
@@ -607,7 +618,7 @@ finish_backfill(GhRelayScope *scope, GhEndpoint *endpoint)
     g_debug("relay scope: %s's backfill is incomplete after %u older pages",
             endpoint->url, endpoint->pages);
   GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_EOSE, .url = endpoint->url,
-                           .incomplete = endpoint->incomplete };
+                           .incomplete = endpoint->incomplete, .authenticated = endpoint->authenticated };
   emit_update(scope, &update);
 }
 
@@ -699,6 +710,7 @@ start_page(GhRelayScope *scope, GhEndpoint *endpoint)
                                                          scope->transport_data,
                                                          on_page_update, endpoint);
   page->auth_transport = scope->auth_transport;
+  page->require_authenticated = scope->require_authenticated;
   page->signer_control = scope->signer_control;
   g_free(page->isolation);
   page->isolation = g_strdup(scope->isolation);
@@ -794,7 +806,12 @@ on_page_update(GhRelayScope *page, const GhRelayUpdate *update, gpointer data)
   }
   case GH_RELAY_NOTICE_EOSE:
     endpoint->page_ended = TRUE;
+    endpoint->page_failed |= scope->require_authenticated && !update->authenticated;
     schedule_settle(endpoint);
+    break;
+  case GH_RELAY_NOTICE_AUTH_REFUSED:
+    if (scope->require_authenticated)
+      emit_update(scope, update);
     break;
   case GH_RELAY_NOTICE_CLOSED:
   case GH_RELAY_NOTICE_ERROR:
@@ -805,7 +822,7 @@ on_page_update(GhRelayScope *page, const GhRelayUpdate *update, gpointer data)
     endpoint->page_failed = TRUE;
     schedule_settle(endpoint);
     break;
-  case GH_RELAY_NOTICE_AUTH_REFUSED:
+  case GH_RELAY_NOTICE_RELAY_NOTICE:
   case GH_RELAY_NOTICE_AUTH:
   case GH_RELAY_NOTICE_OK:
     break;   /* the page's own NIP-42; the live REQ reports AUTH */
@@ -838,7 +855,8 @@ gh_relay_scope_eose(GhRelayScope *scope, const gchar *url)
     return;
   }
   endpoint->eose = TRUE;
-  GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_EOSE, .url = url };
+  GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_EOSE, .url = url,
+                           .authenticated = endpoint->authenticated };
   emit_update(scope, &update);
 }
 
@@ -951,6 +969,7 @@ auth_notice(GhRelayScope *scope, GhEndpoint *endpoint, GhRelayNotice notice,
       }
       return TRUE;
     }
+    endpoint->authenticated = TRUE;
     endpoint->auth_needed = FALSE;
     g_clear_pointer(&endpoint->held_closed, g_free);
     endpoint->eose = FALSE;
@@ -983,6 +1002,7 @@ auth_notice(GhRelayScope *scope, GhEndpoint *endpoint, GhRelayNotice notice,
   case GH_RELAY_NOTICE_EVENT:
   case GH_RELAY_NOTICE_EOSE:
   case GH_RELAY_NOTICE_AUTH_REFUSED:
+  case GH_RELAY_NOTICE_RELAY_NOTICE:
   case GH_RELAY_NOTICE_AUTH:
     return FALSE;
   }

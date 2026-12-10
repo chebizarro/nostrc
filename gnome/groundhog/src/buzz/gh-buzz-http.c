@@ -1,0 +1,398 @@
+#include "gh-buzz-http.h"
+
+#include <jansson.h>
+#include <nostr/nip98/nip98.h>
+
+#include "gh-nip11.h"
+#include "gh-nip29-group.h"
+#include "gh-relay-deny-policy.h"
+
+#define RESPONSE_LIMIT (64 * 1024)
+#define INVITE_PREFIX "/invite/"
+
+static gboolean
+valid_code(const gchar *code)
+{
+  if (!code || !g_str_has_prefix(code, "v2.") || !code[3] || strlen(code) > 4096)
+    return FALSE;
+  for (const gchar *p = code + 3; *p; p++)
+    if (!g_ascii_isalnum(*p) && *p != '_' && *p != '-' && *p != '.')
+      return FALSE;
+  return TRUE;
+}
+
+static GUri *
+parse_input(const gchar *input)
+{
+  g_autofree gchar *trimmed = input ? g_strstrip(g_strdup(input)) : NULL;
+  /* Do not accept URL path normalization turning a non-root into a root. */
+  g_autoptr(GUri) uri = trimmed ? g_uri_parse(trimmed, G_URI_FLAGS_ENCODED, NULL) : NULL;
+  if (!uri || !g_uri_get_host(uri) || !*g_uri_get_host(uri) ||
+      g_uri_get_userinfo(uri) || g_uri_get_query(uri) || g_uri_get_fragment(uri))
+    return NULL;
+  const gchar *authority = strstr(trimmed, "://");
+  const gchar *raw_path = authority ? strchr(authority + 3, '/') : NULL;
+  if (!authority || g_strcmp0(raw_path ? raw_path : "", g_uri_get_path(uri)) != 0)
+    return NULL;
+  return g_steal_pointer(&uri);
+}
+
+static gchar *
+relay_origin(GUri *uri, GError **error)
+{
+  const gchar *scheme = g_uri_get_scheme(uri);
+  if (g_str_equal(scheme, "https"))
+    scheme = "wss";
+  g_autofree gchar *origin = g_uri_join(G_URI_FLAGS_ENCODED, scheme, NULL,
+                                        g_uri_get_host(uri), g_uri_get_port(uri), "", NULL, NULL);
+  return gh_nip29_normalize_relay_url(origin, error);
+}
+
+gchar *
+gh_buzz_http_relay_url(const gchar *input, GError **error)
+{
+  g_autoptr(GUri) uri = parse_input(input);
+  const gchar *path = uri ? g_uri_get_path(uri) : NULL;
+  if (path && (!*path || g_str_equal(path, "/") ||
+      (g_str_equal(g_uri_get_scheme(uri), "https") &&
+       g_str_has_prefix(path, INVITE_PREFIX) && valid_code(path + strlen(INVITE_PREFIX)))))
+    return relay_origin(uri, error);
+  g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                      "Enter a Workspace relay origin or a valid Workspace invite");
+  return NULL;
+}
+
+gchar *
+gh_buzz_http_invite_code(const gchar *url, const gchar *invite, GError **error)
+{
+  if (valid_code(invite))
+    return g_strdup(invite);
+  g_autoptr(GUri) uri = parse_input(invite);
+  const gchar *path = uri ? g_uri_get_path(uri) : NULL;
+  if (path && g_str_equal(g_uri_get_scheme(uri), "https") &&
+      g_str_has_prefix(path, INVITE_PREFIX) && valid_code(path + strlen(INVITE_PREFIX))) {
+    g_autofree gchar *origin = relay_origin(uri, NULL);
+    if (g_strcmp0(origin, url) == 0)
+      return g_strdup(path + strlen(INVITE_PREFIX));
+  }
+  g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                      "This invite does not match the selected Workspace");
+  return NULL;
+}
+
+static gchar *
+endpoint(const gchar *relay, const gchar *path, GError **error)
+{
+  g_autofree gchar *origin = gh_nip11_document_url(relay, error);
+  if (!origin)
+    return NULL;
+  g_autoptr(GUri) uri = g_uri_parse(origin, G_URI_FLAGS_ENCODED, error);
+  return uri ? g_uri_join(G_URI_FLAGS_ENCODED, g_uri_get_scheme(uri), NULL,
+                          g_uri_get_host(uri), g_uri_get_port(uri), path, NULL, NULL) : NULL;
+}
+
+void
+gh_buzz_http_policy_free(GhBuzzPolicy *policy)
+{
+  if (policy) {
+    gh_buzz_policy_clear(policy);
+    g_free(policy);
+  }
+}
+
+static gchar *
+json_body(GBytes *bytes)
+{
+  gsize size;
+  const gchar *data = g_bytes_get_data(bytes, &size);
+  return size && !memchr(data, 0, size) ? g_strndup(data, size) : NULL;
+}
+
+static void
+policy_received(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  g_autoptr(GTask) task = user_data;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GBytes) bytes = gh_net_http_get_finish(GH_NET_HTTP(source), result, &error);
+  if (!bytes) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  g_autofree gchar *body = json_body(bytes);
+  g_autoptr(GhBuzzPolicy) policy = g_new0(GhBuzzPolicy, 1);
+  if (!body || !gh_buzz_wire_join_policy(body, policy)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                            "This Workspace's policy cannot be accepted in this client");
+    return;
+  }
+  g_task_return_pointer(task, g_steal_pointer(&policy), (GDestroyNotify)gh_buzz_http_policy_free);
+}
+
+void
+gh_buzz_http_policy_async(GhNetHttp *http, const gchar *url, guint64 generation,
+                         GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)
+{
+  g_autoptr(GTask) task = g_task_new(http, cancel, callback, data);
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *api = endpoint(url, "/api/join-policy", &error);
+  if (!api || !gh_relay_deny_policy_check(generation, url, FALSE, &error)) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  gh_net_http_get_checked_async(http, api, "application/json", RESPONSE_LIMIT, cancel,
+                                policy_received, g_object_ref(task));
+}
+
+GhBuzzPolicy *
+gh_buzz_http_policy_finish(GAsyncResult *result, GError **error)
+{
+  return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+typedef struct {
+  GhAccountController *accounts;
+  gchar *account, *relay, *code, *version, *url, *hash;
+  gchar expected_id[65];
+  GBytes *bytes;
+  guint64 generation;
+  gboolean age;
+} Claim;
+
+static void
+claim_free(gpointer data)
+{
+  Claim *c = data;
+  g_object_unref(c->accounts);
+  g_free(c->account);
+  g_free(c->relay);
+  g_free(c->code);
+  g_free(c->version);
+  g_free(c->url);
+  g_free(c->hash);
+  g_clear_pointer(&c->bytes, g_bytes_unref);
+  g_free(c);
+}
+
+static gboolean
+claim_current(GTask *task)
+{
+  Claim *c = g_task_get_task_data(task);
+  if (g_task_return_error_if_cancelled(task))
+    return FALSE;
+  if (gh_account_controller_get_generation(c->accounts) != c->generation ||
+      gh_account_controller_get_state(c->accounts) != GH_ACCOUNT_STATE_ACTIVE) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "The account changed");
+    return FALSE;
+  }
+  g_autoptr(GError) error = NULL;
+  if (!gh_relay_deny_policy_check(c->generation, c->relay, FALSE, &error)) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static void
+post_error(GTask *task, GhNetHttpResponse *response, const gchar *body)
+{
+  json_t *root = body ? json_loads(body, JSON_REJECT_DUPLICATES, NULL) : NULL;
+  const gchar *code = json_string_value(json_object_get(root, "error"));
+  const gchar *message = "The Workspace did not accept this invite request";
+  if (response->status == 429)
+    message = "The Workspace is rate limiting requests. Try again later";
+  else if (g_strcmp0(code, "join_policy_not_configured") == 0 ||
+           g_strcmp0(code, "join_policy_not_accepted") == 0)
+    message = "The Workspace policy changed. Review it before trying again";
+  else if (g_strcmp0(code, "invite_expired") == 0)
+    message = "This invite has expired";
+  else if (g_strcmp0(code, "invite_exhausted") == 0)
+    message = "This invite has no uses left";
+  else if (g_strcmp0(code, "invite_restricted") == 0 || g_strcmp0(code, "invite_owner_mismatch") == 0)
+    message = "This invite is not available to this account";
+  g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "%s", message);
+  json_decref(root);
+}
+
+static void
+claim_received(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GTask) task = data;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNetHttpResponse) response =
+    gh_net_http_post_json_finish(GH_NET_HTTP(source), result, &error);
+  if (!claim_current(task))
+    return;
+  if (!response) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  g_autofree gchar *body = json_body(response->body);
+  if (response->status >= 200 && response->status < 300 && body &&
+      gh_buzz_wire_claim_result(body, NULL))
+    g_task_return_boolean(task, TRUE);
+  else
+    post_error(task, response, body);
+}
+
+static void
+claim_signed(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  g_autoptr(GTask) task = data;
+  Claim *c = g_task_get_task_data(task);
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *wire = gh_account_controller_sign_finish(result, &error);
+  if (!claim_current(task))
+    return;
+  if (!wire) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  NostrEvent *event = nostr_event_new();
+  NostrNip98ValidateOptions validation = { .expected_payload_hash = c->hash };
+  gchar id[65] = {0};
+  gchar *header = NULL;
+  if (nostr_event_deserialize_signed(event, wire, NULL) == NOSTR_EVENT_VALIDATION_OK &&
+      g_strcmp0(nostr_event_get_pubkey(event), c->account) == 0 &&
+      nostr_event_compute_id(event, id) == NOSTR_EVENT_VALIDATION_OK &&
+      g_str_equal(id, c->expected_id) &&
+      nostr_nip98_validate_auth_event(event, c->url, "POST", &validation) == NOSTR_NIP98_OK)
+    header = nostr_nip98_create_auth_header(event);
+  nostr_event_free(event);
+  if (!header) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                            "The signer did not authorize this Workspace request");
+    return;
+  }
+  gh_net_http_post_json_async(g_task_get_source_object(task), c->url, c->bytes, header,
+                             RESPONSE_LIMIT, g_task_get_cancellable(task), claim_received,
+                             g_object_ref(task));
+  free(header);
+}
+
+static void
+sign_claim(GTask *task, const gchar *receipt)
+{
+  Claim *c = g_task_get_task_data(task);
+  if (!claim_current(task))
+    return;
+  g_autoptr(GError) error = NULL;
+  c->url = endpoint(c->relay, "/api/invites/claim", &error);
+  if (!c->url) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  gchar *body = gh_buzz_wire_claim(c->code, receipt);
+  if (!body) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid invite request");
+    return;
+  }
+  c->bytes = g_bytes_new_take(body, strlen(body));
+  c->hash = g_compute_checksum_for_bytes(G_CHECKSUM_SHA256, c->bytes);
+  NostrEvent *event = nostr_nip98_create_auth_event(c->url, "POST", c->hash);
+  gchar *wire = NULL;
+  if (event) {
+    nostr_event_set_pubkey(event, c->account);
+    /* Distinct event IDs even on an explicit retry in the same second. */
+    g_autofree gchar *nonce = g_uuid_string_random();
+    nostr_tags_append(nostr_event_get_tags(event), nostr_tag_new("nonce", nonce, NULL));
+    if (nostr_event_compute_id(event, c->expected_id) == NOSTR_EVENT_VALIDATION_OK)
+      wire = nostr_event_serialize_compact(event);
+    nostr_event_free(event);
+  }
+  if (!wire) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED,
+                            "Could not prepare the Workspace request signature");
+    return;
+  }
+  gh_account_controller_sign_with_cancellable_async(c->accounts, wire,
+    g_task_get_cancellable(task), claim_signed, g_object_ref(task));
+  free(wire);
+}
+
+static void
+receipt_received(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GTask) task = data;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNetHttpResponse) response =
+    gh_net_http_post_json_finish(GH_NET_HTTP(source), result, &error);
+  if (!claim_current(task))
+    return;
+  if (!response) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  g_autofree gchar *body = json_body(response->body);
+  g_autofree gchar *receipt = body ? gh_buzz_wire_policy_receipt(body) : NULL;
+  if (response->status >= 200 && response->status < 300 && receipt)
+    sign_claim(task, receipt);
+  else
+    post_error(task, response, body);
+}
+
+static void
+claim_policy_received(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  g_autoptr(GTask) task = data;
+  Claim *c = g_task_get_task_data(task);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhBuzzPolicy) policy = gh_buzz_http_policy_finish(result, &error);
+  if (!claim_current(task))
+    return;
+  if (!policy) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  if (g_strcmp0(policy->version, c->version) != 0 || (policy->age_required && !c->age)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                            "Review and accept the Workspace policy first");
+    return;
+  }
+  if (!policy->version) {
+    sign_claim(task, NULL);
+    return;
+  }
+  g_autofree gchar *url = endpoint(c->relay, "/api/invites/accept-policy", &error);
+  if (!url) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  g_autofree gchar *body = gh_buzz_wire_accept_policy(c->code, c->version, c->age);
+  if (!body) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid policy acceptance");
+    return;
+  }
+  g_autoptr(GBytes) bytes = g_bytes_new(body, strlen(body));
+  gh_net_http_post_json_async(g_task_get_source_object(task), url, bytes, NULL, RESPONSE_LIMIT,
+                              g_task_get_cancellable(task), receipt_received,
+                              g_object_ref(task));
+}
+
+void
+gh_buzz_http_claim_async(GhNetHttp *http, GhAccountController *accounts, const gchar *account,
+                       guint64 generation, const gchar *url, const gchar *code,
+                       const gchar *version, gboolean age, GCancellable *cancel,
+                       GAsyncReadyCallback callback, gpointer data)
+{
+  g_autoptr(GTask) task = g_task_new(http, cancel, callback, data);
+  Claim *c = g_new0(Claim, 1);
+  c->accounts = g_object_ref(accounts);
+  c->account = g_strdup(account);
+  c->generation = generation;
+  c->relay = g_strdup(url);
+  c->code = g_strdup(code);
+  c->version = g_strdup(version);
+  c->age = age;
+  g_task_set_task_data(task, c, claim_free);
+  if (claim_current(task))
+    gh_buzz_http_policy_async(http, url, generation, cancel, claim_policy_received,
+                              g_object_ref(task));
+}
+
+gboolean
+gh_buzz_http_claim_finish(GAsyncResult *result, GError **error)
+{
+  return g_task_propagate_boolean(G_TASK(result), error);
+}
