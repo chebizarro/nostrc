@@ -336,6 +336,7 @@ test_decide(void)
     [GH_AUTH_PURPOSE_RECIPIENT_WRAP] = GH_RELAY_AUTH_EPHEMERAL,
     [GH_AUTH_PURPOSE_SELF_WRAP] = GH_RELAY_AUTH_ACCOUNT,
     [GH_AUTH_PURPOSE_GROUP] = GH_RELAY_AUTH_ACCOUNT,
+    [GH_AUTH_PURPOSE_BUZZ_WORKSPACE] = GH_RELAY_AUTH_ACCOUNT,
       [GH_AUTH_PURPOSE_MLS_ROUTING] = GH_RELAY_AUTH_EPHEMERAL,
     [GH_AUTH_PURPOSE_PUBLIC_POST] = GH_RELAY_AUTH_EPHEMERAL,
     [GH_AUTH_PURPOSE_OWN_PRIVATE_SYNC_READ] = GH_RELAY_AUTH_ACCOUNT,
@@ -345,6 +346,7 @@ test_decide(void)
     g_assert_cmpint(gh_auth_policy_decide(p), ==, expected[p]);
     g_assert_nonnull(gh_auth_purpose_to_string(p));
   }
+  g_assert_cmpstr(gh_auth_purpose_to_string(GH_AUTH_PURPOSE_BUZZ_WORKSPACE), ==, "buzz-workspace");
   /* Nothing unnamed is ever the account. */
   g_assert_cmpint(gh_auth_policy_decide(GH_AUTH_N_PURPOSES), ==, GH_RELAY_AUTH_EPHEMERAL);
   g_assert_cmpint(gh_auth_policy_decide((GhAuthPurpose)-1), ==, GH_RELAY_AUTH_EPHEMERAL);
@@ -352,7 +354,7 @@ test_decide(void)
 }
 
 /* NT-1 + NT-2: a challenge on every purpose, on a REQ and on an EVENT
- * connection each. Account-signed 22242 only for the six R1 purposes, the
+ * connection each. Account-signed 22242 only for the seven R1 purposes, the
  * signer asked exactly once for each of those connections and never for the
  * others, and a different ephemeral key on every other connection. */
 static void
@@ -369,9 +371,12 @@ test_matrix(void)
       Conn *conn = write ? open_publish(&f, p, url) : open_scope(&f, generation(&f), p, url);
       gboolean owned = p != GH_AUTH_PURPOSE_CONTACT_DIRECTORY &&
         p != GH_AUTH_PURPOSE_RECIPIENT_WRAP && p != GH_AUTH_PURPOSE_GROUP &&
-        p != GH_AUTH_PURPOSE_MLS_ROUTING;
+        p != GH_AUTH_PURPOSE_MLS_ROUTING && p != GH_AUTH_PURPOSE_BUZZ_WORKSPACE;
       g_assert_cmpint(write ? gh_relay_publish_url_address_trusted(conn->publish, url)
                             : gh_relay_scope_url_address_trusted(conn->scope, url), ==, owned);
+      g_assert_cmpint(write ? gh_relay_publish_url_address_user_selected(conn->publish, url)
+                            : gh_relay_scope_url_address_user_selected(conn->scope, url), ==,
+                      p == GH_AUTH_PURPOSE_BUZZ_WORKSPACE);
       guint calls = f.mock.calls;
       demand_auth(conn);
       gh_test_spin_until(auth_sent, conn);
@@ -403,9 +408,9 @@ test_matrix(void)
       }
     }
   }
-  g_assert_cmpuint(account_connections, ==, 12);
+  g_assert_cmpuint(account_connections, ==, 14);
   g_assert_cmpuint(g_hash_table_size(ephemeral), ==, 10);
-  g_assert_cmpuint(f.mock.calls, ==, 12);
+  g_assert_cmpuint(f.mock.calls, ==, account_connections);
   fixture_down(&f);
 }
 

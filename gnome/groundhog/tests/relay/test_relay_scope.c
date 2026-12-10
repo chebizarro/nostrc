@@ -15,6 +15,7 @@ typedef struct {
   guint closed_notices;
   guint ok;
   guint disconnected;
+  guint refused;
   gboolean last_backfill;
   gboolean last_accepted;
   gboolean last_incomplete;
@@ -72,6 +73,7 @@ on_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
     fixture->last_incomplete = update->incomplete;
     break;
   case GH_RELAY_NOTICE_AUTH: fixture->auth++; break;
+  case GH_RELAY_NOTICE_AUTH_REFUSED: fixture->refused++; break;
   case GH_RELAY_NOTICE_CLOSED: fixture->closed_notices++; break;
   case GH_RELAY_NOTICE_OK:
     fixture->ok++;
@@ -472,6 +474,33 @@ test_auth_failures_report_closed(void)
     gh_relay_scope_unref(scope);
     auth_fixture_clear(&refused);
   }
+}
+
+/* A second matched refusal on this socket is not new membership evidence.
+ * A transport disconnect resets the evidence boundary. */
+static void
+test_first_auth_refusal_per_connection(void)
+{
+  AuthFixture fixture;
+  GhRelayScope *scope = auth_scope_new(&fixture, FAKE_SIGN_OK, GH_RELAY_AUTH_EPHEMERAL, TRUE);
+  static const gchar *const challenges[] = { "first", "same-socket", "new-socket" };
+  for (guint i = 0; i < G_N_ELEMENTS(challenges); i++) {
+    if (i == 2)
+      gh_relay_scope_notice(scope, AUTH_URL, GH_RELAY_NOTICE_DISCONNECTED, NULL, FALSE, NULL);
+    gh_relay_scope_auth_challenge(scope, AUTH_URL, challenges[i]);
+    closed_auth_required(scope);
+    iterate_until(&fixture.sent_auth->len, i + 1);
+    g_autofree gchar *id = last_auth_id(&fixture, challenges[i]);
+    gh_relay_scope_notice(scope, AUTH_URL, GH_RELAY_NOTICE_OK, OTHER_AUTH_ID, FALSE,
+                          "unrelated OK");
+    g_assert_cmpuint(fixture.base.refused, ==, i == 0 ? 0 : 1);
+    gh_relay_scope_notice(scope, AUTH_URL, GH_RELAY_NOTICE_OK, id, FALSE,
+                          "restricted: not a relay member");
+    g_assert_cmpuint(fixture.base.refused, ==, i == 2 ? 2 : 1);
+    g_assert_cmpuint(fixture.base.closed_notices, ==, i + 1);
+  }
+  gh_relay_scope_unref(scope);
+  auth_fixture_clear(&fixture);
 }
 
 /* NONE (the default, even with an account signer present) or no AUTH
@@ -1044,6 +1073,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/relay/auth/retries-req-once", test_auth_retries_req_once);
   g_test_add_func("/groundhog/relay/auth/challenge-after-closed", test_auth_challenge_after_closed);
   g_test_add_func("/groundhog/relay/auth/failures-report-closed", test_auth_failures_report_closed);
+  g_test_add_func("/groundhog/relay/auth/first-refusal-per-connection", test_first_auth_refusal_per_connection);
   g_test_add_func("/groundhog/relay/auth/off-is-unchanged", test_auth_off_is_unchanged);
   g_test_add_func("/groundhog/relay/auth/identity-per-url", test_auth_identity_per_url);
   g_test_add_func("/groundhog/relay/auth/ephemeral-fresh-per-connection", test_auth_ephemeral_fresh_per_connection);
