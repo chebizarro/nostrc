@@ -354,6 +354,8 @@ after_marker(GhConversation *self, GhMessage *message)
 static gboolean
 is_read(GhConversation *self, GhMessage *message)
 {
+  if (gh_message_is_buzz_history(message))
+    return TRUE;
   if (self->has_reply &&
       compare_place(message, self->reply_created_at, self->reply_id) <= 0)
     return TRUE;

@@ -238,7 +238,7 @@ compose_summary(GhMessage *message, GDateTime *now, gboolean undecryptable)
   g_autofree gchar *file = undecryptable || withdrawn ? NULL : file_text(message);
   /* A repost or quote reads as what it shares, never its JSON (nostrc-tv98u). */
   g_autofree gchar *quote_text = NULL;
-  gboolean repost = !undecryptable && !withdrawn && !file &&
+  gboolean repost = !undecryptable && !withdrawn && !file && !gh_message_is_buzz_rich(message) &&
     gn_nostr_shared_note_dup_text(gh_message_get_content(message), &quote_text, NULL);
   const gchar *body = undecryptable ? _("Unable to decrypt yet")
                       : withdrawn   ? gh_message_withdrawn_text()
@@ -1000,6 +1000,7 @@ update_reference(GhMessageRow *self)
   const gchar *original = NULL;
   GnNostrReferenceCardRole role = GN_NOSTR_REFERENCE_CARD_ROLE_MENTION;
   gboolean visible = self->view && self->message && !self->undecryptable &&
+    !gh_message_is_buzz_rich(self->message) &&
                      !gh_message_get_withdrawn(self->message) &&
                      (gh_message_get_expires_at(self->message) == 0 ||
                       gh_message_get_expires_at(self->message) >
@@ -1207,6 +1208,11 @@ refresh_body_markup(GhMessageRow *self)
   if (!self->message || self->undecryptable || gh_message_get_withdrawn(self->message))
     return;
   const gchar *body = gh_message_get_content(self->message);
+  if (gh_message_is_buzz_rich(self->message)) {
+    gtk_label_set_text(self->body_label, body);
+    gh_bidi_label_follow_content(self->body_label);
+    return;
+  }
   const gchar *cached = self->view
     ? gh_conversation_view_get_render_markup(self->view, self->message) : NULL;
   GPtrArray *blocks = cached
@@ -1236,7 +1242,7 @@ refresh_preview_uri(GhMessageRow *self)
   g_clear_pointer(&self->preview_uri, g_free);
   g_clear_pointer(&self->image_uri, g_free);
   if (!self->view || !self->message || self->undecryptable ||
-      gh_message_get_withdrawn(self->message) ||
+      gh_message_get_withdrawn(self->message) || gh_message_is_buzz_rich(self->message) ||
       !gtk_widget_get_visible(GTK_WIDGET(self->body_label)))
     return;
   self->preview_uri = g_strdup(gh_conversation_view_get_preview_uri(self->view,
@@ -1257,7 +1263,8 @@ update_emoji(GhMessageRow *self, gboolean show_body)
 {
   GhConversation *conversation = self->view ? gh_conversation_view_get_conversation(self->view) : NULL;
   gboolean allowed = show_body && conversation && self->message && !self->undecryptable &&
-    !gh_message_get_withdrawn(self->message) && !gh_conversation_get_is_request(conversation);
+    !gh_message_get_withdrawn(self->message) && !gh_message_is_buzz_rich(self->message) &&
+    !gh_conversation_get_is_request(conversation);
   if (self->emoji_images && (!allowed || self->emoji_message != self->message)) {
     g_signal_handlers_disconnect_by_data(self->emoji_images, self);
     gtk_box_remove(self->bubble, GTK_WIDGET(self->emoji_images));
@@ -1619,6 +1626,11 @@ build_menu(GhMessageRow *self)
       gtk_widget_is_sensitive(GTK_WIDGET(self->react_button)))
     g_menu_append(react, _("Add _Reaction…"), "message.react");
   append_section(menu, react);
+  if (rumor && self->view && gh_message_is_buzz(self->message)) {
+    const gchar *root = gh_message_get_buzz_root(self->message);
+    append_targeted(menu, _("Open _Thread"), "win.buzz-thread",
+      g_variant_new("(ss)", gh_message_get_room_id(self->message), root ? root : rumor));
+  }
   GMenu *remove = g_menu_new();
   if (rumor && self->view &&
       gh_conversation_view_can_delete_message(self->view, self->message, FALSE))

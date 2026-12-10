@@ -2285,6 +2285,7 @@ test_nip11_local_denial(void)
 #include "../buzz/buzz-service-cases.h"
 #include "../buzz/buzz-presence-cases.h"
 #include "../buzz/buzz-dm-cases.h"
+#include "../buzz/buzz-thread-cases.h"
 #endif
 #ifdef GH_TEST_BUZZ_UI
 #include "nostrc-test-gdk-frame.h"
@@ -2365,6 +2366,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/buzz-service/ephemeral/receive", buzz_test_ephemeral_receive);
   g_test_add_func("/groundhog/buzz-service/ephemeral/defaults", buzz_test_ephemeral_defaults);
   g_test_add_func("/groundhog/buzz-service/admission", buzz_test_admission);
+  g_test_add_func("/groundhog/buzz-service/thread-paths", buzz_test_thread_paths);
   g_test_add_func("/groundhog/buzz-service/unsupported", buzz_test_unsupported);
   g_test_add_func("/groundhog/buzz-service/startup-resume", buzz_test_startup_and_resume);
   g_test_add_func("/groundhog/buzz-service/unauthenticated-eose", buzz_test_eose_not_authority);

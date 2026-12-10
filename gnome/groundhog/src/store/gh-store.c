@@ -2540,10 +2540,11 @@ fail:
 
 /* ---- Read state (nostrc-qp24.75) ----------------------------------------------------
  * See GhStoreReadState. READ_BY(m, c) is whether message m of conversation c
- * is read: at or before the reply boundary, or at or before the marker and
- * arrived by the time it was set. */
+ * is read: explicit Buzz thread history (stored without an arrival sequence),
+ * at or before the reply boundary, or at or before the marker and arrived
+ * by the time it was set. */
 #define READ_BY(m, c)                                                                       \
-  "((" c ".reply_read_id IS NOT NULL AND (" m ".created_at < " c ".reply_read_at OR "       \
+  "(" m ".seq < 0 OR (" c ".reply_read_id IS NOT NULL AND (" m ".created_at < " c ".reply_read_at OR "       \
   "(" m ".created_at = " c ".reply_read_at AND " m ".backend_msg_id <= " c                  \
   ".reply_read_id))) OR (" m ".seq <= " c ".read_seq AND EXISTS (SELECT 1 FROM messages r " \
   "WHERE r.id = " c ".last_read_msg AND (" m ".created_at < r.created_at OR (" m            \

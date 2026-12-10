@@ -630,13 +630,16 @@ else()
 endif()
 # --- end G11 ---
 
-# Internal GTK-free Buzz wire codec; no production consumer in W0.
+# Internal GTK-free Buzz wire codec.
 if (TARGET nostr)
   pkg_check_modules(GROUNDHOG_BUZZ REQUIRED IMPORTED_TARGET glib-2.0>=2.66 jansson>=2.9)
   add_library(groundhog-buzz-wire STATIC src/buzz/gh-buzz-wire.c)
   target_include_directories(groundhog-buzz-wire PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/buzz)
   target_link_libraries(groundhog-buzz-wire PUBLIC nostr PkgConfig::GROUNDHOG_BUZZ)
   target_compile_options(groundhog-buzz-wire PRIVATE -Wall -Wextra -Werror)
+  if (TARGET groundhog-conversations)
+    target_link_libraries(groundhog-conversations PRIVATE groundhog-buzz-wire)
+  endif()
   if (BUILD_TESTING)
     add_executable(test-groundhog-buzz-wire tests/buzz/test_buzz_wire.c)
     target_link_libraries(test-groundhog-buzz-wire PRIVATE groundhog-buzz-wire)
@@ -3028,7 +3031,7 @@ if (TARGET groundhog-nip29-service AND TARGET groundhog-conversation-ui AND
       TARGET groundhog-new-message)
     # Beside gh-send-ui.c (G13), whose delegate it sets.
     add_library(groundhog-buzz-ui STATIC src/ui/gh-buzz-ui.c
-      src/ui/gh-buzz-dm-ui.c src/ui/gh-buzz-presence-ui.c)
+      src/ui/gh-buzz-dm-ui.c src/ui/gh-buzz-presence-ui.c src/ui/gh-buzz-thread-ui.c)
     target_link_libraries(groundhog-buzz-ui PUBLIC groundhog-group-ui)
     target_compile_options(groundhog-buzz-ui PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(groundhog PRIVATE groundhog-buzz-ui)

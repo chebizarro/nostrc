@@ -1,5 +1,6 @@
 #include "gh-message.h"
 #include "gh-agent-event.h"
+#include "gh-buzz-wire.h"
 
 #include <glib/gi18n.h>
 #include <nostr-gtk-1.0/gn-nostr-reference.h>
@@ -72,6 +73,10 @@ struct _GhMessage {
   gboolean withdrawn;   /* nostrc-xrza: withdrawn by the group's convergence */
   /* nostrc-zjkv: NIP-29/MLS reply target (the first e-reply or q tag). */
   gchar *reply_to_id;
+  GhBuzzThread *buzz_thread;
+  gboolean buzz;
+  gboolean buzz_quote;
+  gboolean buzz_history;
   gboolean legacy_nip04; /* W33: a NIP-04 (kind 4) DM, kept as a local rumor */
 };
 
@@ -358,6 +363,8 @@ gh_message_dup_display_text(GhMessage *self)
   if (self->kind == GH_MESSAGE_MLS_POLL_VOTE_KIND)
     /* TRANSLATORS: a vote on a poll in an encrypted group. */
     return g_strdup(_("Voted on a poll"));
+  if (gh_message_is_buzz_rich(self))
+    return g_strdup(gh_message_get_content(self));
   /* A NIP-18 repost or quote reads as what it shares, never its JSON
    * (nostrc-yarxx): the quote's own text, as the conversation shows it. */
   g_autofree gchar *quote_text = NULL;
@@ -635,9 +642,9 @@ read_reply_id(const NostrEvent *event)
   return best ? g_strdup(best) : NULL;
 }
 
-GhMessage *
-gh_message_new_from_nip29_event(const gchar *account_pubkey, const gchar *relay_url,
-                                const gchar *event_json, GError **error)
+static GhMessage *
+new_group_message(const gchar *account_pubkey, const gchar *relay_url,
+                  const gchar *event_json, gboolean buzz, GError **error)
 {
   if (!lower_hex64(account_pubkey) || !nip29_relay_valid(relay_url)) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
@@ -673,8 +680,9 @@ gh_message_new_from_nip29_event(const gchar *account_pubkey, const gchar *relay_
   }
   gint kind = event && !reason ? nostr_event_get_kind(event) : 0;
   const gchar *group_id = NULL;
-  if (!reason && (kind < 9 || kind > 12))
-    reason = "not a group message kind (9-12)";
+  if (!reason && (buzz ? (kind != 9 && (kind != GH_BUZZ_KIND_RICH || !is_signed))
+                      : (kind < 9 || kind > 12)))
+    reason = "not a supported group message kind";
   if (!reason && nostr_event_get_created_at(event) <= 0)
     reason = "no created_at";
   if (!reason && !lower_hex64(nostr_event_get_pubkey(event)))
@@ -685,6 +693,14 @@ gh_message_new_from_nip29_event(const gchar *account_pubkey, const gchar *relay_
     group_id = first_tag_value(event, "h", NULL);
     if (!nip29_group_id_valid(group_id))
       reason = "no valid h tag";
+    if (buzz && !reason) {
+      NostrTags *tags = nostr_event_get_tags(event);
+      guint scopes = 0;
+      for (gsize i = 0; i < nostr_tags_size(tags); i++)
+        scopes += g_strcmp0(nostr_tag_get_key(nostr_tags_get(tags, i)), "h") == 0;
+      if (scopes != 1)
+        reason = "ambiguous channel scope";
+    }
   }
   if (reason) {
     nostr_event_free(event);
@@ -695,6 +711,7 @@ gh_message_new_from_nip29_event(const gchar *account_pubkey, const gchar *relay_
 
   GhMessage *self = g_object_new(GH_TYPE_MESSAGE, NULL);
   self->nip29 = TRUE;
+  self->buzz = buzz;
   self->is_signed = is_signed;
   /* NIP-29 relays accept kind-9 group chat messages. A poll's NIP-88
    * definition/response tags live in that envelope with a poll marker. */
@@ -706,7 +723,13 @@ gh_message_new_from_nip29_event(const gchar *account_pubkey, const gchar *relay_
   self->rumor_json = g_strdup(event_json);
   self->sender = g_strdup(nostr_event_get_pubkey(event));
   self->created_at = nostr_event_get_created_at(event);
-  self->content = g_strdup(nostr_event_get_content(event));
+  if (buzz && kind == GH_BUZZ_KIND_RICH) {
+    self->content = gh_buzz_wire_rich_text(event);
+    if (!self->content)
+      self->content = g_strdup(_("Unsupported rich message"));
+  } else {
+    self->content = g_strdup(nostr_event_get_content(event));
+  }
   self->group_id = g_strdup(group_id);
   self->group_relay = g_strdup(relay_url);
   self->room_id = gh_message_nip29_room_id(relay_url, group_id);
@@ -718,8 +741,82 @@ gh_message_new_from_nip29_event(const gchar *account_pubkey, const gchar *relay_
   if (expiration && g_ascii_string_to_signed(expiration, 10, 1, G_MAXINT64, &expires_at, NULL))
     self->expires_at = expires_at;
   self->reply_to_id = read_reply_id(event);
+  GhBuzzThread thread = { 0 };
+  if (buzz && gh_buzz_wire_thread(event, &thread) && thread.parent[0] &&
+      g_strcmp0(thread.parent, id) != 0 && g_strcmp0(thread.root, id) != 0) {
+    self->buzz_thread = g_memdup2(&thread, sizeof thread);
+    const gchar *quote = first_tag_value(event, "q", NULL);
+    self->buzz_quote = lower_hex64(quote) && g_strcmp0(self->reply_to_id, quote) == 0;
+  }
   nostr_event_free(event);
   return self;
+}
+
+GhMessage *
+gh_message_new_from_nip29_event(const gchar *account, const gchar *relay,
+                                const gchar *json, GError **error)
+{
+  return new_group_message(account, relay, json, FALSE, error);
+}
+
+GhMessage *
+gh_message_new_from_buzz_event(const gchar *account, const gchar *relay,
+                               const gchar *json, GError **error)
+{
+  return new_group_message(account, relay, json, TRUE, error);
+}
+
+gboolean
+gh_message_is_buzz(GhMessage *self)
+{
+  return self->buzz;
+}
+
+gboolean
+gh_message_is_buzz_rich(GhMessage *self)
+{
+  return self->buzz && self->kind == GH_BUZZ_KIND_RICH;
+}
+
+void
+gh_message_mark_buzz_history(GhMessage *self)
+{
+  g_return_if_fail(self->buzz);
+  self->buzz_history = TRUE;
+}
+
+gboolean
+gh_message_is_buzz_history(GhMessage *self)
+{
+  return self->buzz_history;
+}
+
+const gchar *
+gh_message_get_buzz_parent(GhMessage *self)
+{
+  return self->buzz_thread ? self->buzz_thread->parent : NULL;
+}
+
+const gchar *
+gh_message_get_buzz_root(GhMessage *self)
+{
+  return self->buzz_thread ? self->buzz_thread->root : NULL;
+}
+
+gboolean
+gh_message_is_buzz_top_level(GhMessage *self)
+{
+  return !self->buzz_thread || (self->buzz_thread->broadcast &&
+    g_str_equal(self->buzz_thread->root, self->buzz_thread->parent));
+}
+
+const gchar *
+gh_message_get_thread_reply_label_id(GhMessage *self, const gchar *root)
+{
+  const gchar *parent = gh_message_get_buzz_parent(self);
+  if (!root || self->buzz_quote || !parent)
+    return self->reply_to_id;
+  return g_str_equal(root, parent) ? NULL : parent;
 }
 
 gboolean
@@ -955,6 +1052,7 @@ gh_message_finalize(GObject *object)
   g_free(self->group_id);
   g_free(self->group_relay);
   g_free(self->reply_to_id);
+  g_free(self->buzz_thread);
   g_clear_pointer(&self->attachments, g_ptr_array_unref);
   g_ptr_array_unref(self->relays);
   G_OBJECT_CLASS(gh_message_parent_class)->finalize(object);

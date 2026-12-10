@@ -101,6 +101,9 @@ GhStoreNip29BuzzMessage *gh_store_nip29_get_buzz_message(GhStore *store, gint64 
                                                       const gchar *event_id, GError **error);
 /* Direct children ordered by event id; pass the last id as after_id to page.
  * limit is 1..1000. An empty array is success. */
+/* Candidate root links; callers reverify and project the signed event. */
+GPtrArray *gh_store_nip29_list_buzz_root_links(GhStore *store, gint64 room, const gchar *root,
+                                            guint limit, GError **error);
 GPtrArray *gh_store_nip29_list_buzz_children(GhStore *store, gint64 room, const gchar *parent_id,
                                             const gchar *after_id, guint limit,
                                             gboolean *out_more, GError **error);

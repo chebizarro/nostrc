@@ -120,7 +120,8 @@ test_buzz_ui(void)
   f.relay.buzz_hold_claim = TRUE;
   Nip29TestGroup *chat = nip29_add_group(&f.relay, BUZZ_CHAN, "Main");
   nip29_set_member(&f.relay, chat, hex_bob, NULL);
-  member_post(&f.relay, KEY_BOB, BUZZ_CHAN, "Workspace history");
+  nip29_store(&f.relay, buzz_thread_event(40002, nip29_now(&f.relay), BUZZ_CHAN,
+    "{\"content\":\"<b>Workspace history</b>\"}", NULL, NULL, NULL));
   const gchar *roster[] = {hex_alice, hex_bob, hex_carol, NULL};
   buzz_dm_roster(&f.relay, roster);
   f.relay.buzz_dm_open_id = BUZZ_DM;
@@ -247,7 +248,11 @@ test_buzz_ui(void)
   g_assert_true(gh_conversation_view_get_conversation(view) == conversation);
   UI_WAIT(g_list_model_get_n_items(G_LIST_MODEL(conversation)) == 1);
   g_autoptr(GhMessage) first = g_list_model_get_item(G_LIST_MODEL(conversation), 0);
-  g_assert_cmpstr(gh_message_get_content(first), ==, "Workspace history");
+  g_assert_cmpstr(gh_message_get_content(first), ==, "<b>Workspace history</b>");
+  GtkWidget *rich_body = NULL;
+  UI_WAIT((rich_body = buzz_widget(GTK_WIDGET(view), "body_label")) != NULL);
+  g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(rich_body)), ==, "<b>Workspace history</b>");
+  g_assert_false(gtk_label_get_use_markup(GTK_LABEL(rich_body)));
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(gtk_list_view_get_model(
     gh_sidebar_page_get_list(sidebar)))), ==, 0);
   g_assert_cmpuint(g_list_model_get_n_items(gh_buzz_workspace_get_dms(workspace)), ==, 0);
@@ -294,7 +299,7 @@ test_buzz_ui(void)
   UI_WAIT(gh_nip29_op_result_is_final(gh_nip29_op_get_result(send)));
   g_assert_cmpint(gh_nip29_op_get_result(send), ==, GH_NIP29_OP_ACCEPTED);
   g_autoptr(GhNip29Op) reaction = gh_nip29_service_send_reaction(f.core.service, room,
-    gh_message_get_rumor_id(first), hex_bob, "9", "+", NULL, &error);
+    gh_message_get_rumor_id(first), hex_bob, "40002", "+", NULL, &error);
   g_assert_no_error(error);
   UI_WAIT(gh_nip29_op_result_is_final(gh_nip29_op_get_result(reaction)));
   g_assert_cmpint(gh_nip29_op_get_result(reaction), ==, GH_NIP29_OP_ACCEPTED);
@@ -306,6 +311,48 @@ test_buzz_ui(void)
   UI_WAIT(deletion || (deletion = nip29_last_received(&f.relay, 5)));
   g_assert_cmpstr(nip29_tag_value(deletion, "e"), ==, gh_nip29_op_get_event_id(send));
   nostr_event_free(deletion);
+
+  g_test_message("Open and reply in the thread pane at compact width");
+  GListModel *timeline = gh_conversation_view_get_timeline(view);
+  guint visible_before = g_list_model_get_n_items(timeline);
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(view), "win.buzz-thread", "(ss)",
+    gh_conversation_get_room_id(conversation), gh_message_get_rumor_id(first)));
+  AdwDialog *thread = buzz_dialog(window);
+  g_assert_cmpstr(adw_dialog_get_title(thread), ==, "Thread");
+  GtkWidget *thread_load = buzz_widget(GTK_WIDGET(thread), "thread_load");
+  g_assert_nonnull(thread_load);
+  UI_WAIT(adw_dialog_get_focus(thread) == thread_load);
+  g_signal_emit_by_name(thread_load, "clicked");
+  UI_WAIT(g_strcmp0(gtk_button_get_label(GTK_BUTTON(thread_load)), "Load _Older Replies") == 0);
+  GtkWidget *thread_draft = buzz_widget(GTK_WIDGET(thread), "thread_draft");
+  GtkWidget *thread_send = buzz_widget(GTK_WIDGET(thread), "thread_send");
+  g_assert_false(gtk_widget_get_sensitive(thread_send));
+  gboolean thread_sharing;
+  gh_buzz_workspace_get_sharing(workspace, NULL, &thread_sharing);
+  g_assert_false(thread_sharing);
+  gtk_editable_set_text(GTK_EDITABLE(thread_draft), "Sent from the thread pane");
+  g_assert_true(gtk_widget_get_sensitive(thread_send));
+  g_signal_emit_by_name(thread_send, "clicked");
+  GhMessage *echo = NULL;
+  for (guint i = 0; i < g_list_model_get_n_items(G_LIST_MODEL(conversation)); i++) {
+    g_autoptr(GhMessage) item = g_list_model_get_item(G_LIST_MODEL(conversation), i);
+    if (g_strcmp0(gh_message_get_content(item), "Sent from the thread pane") == 0)
+      echo = gh_conversation_lookup_message(conversation, gh_message_get_rumor_id(item));
+  }
+  g_assert_nonnull(echo);
+  g_autofree gchar *echo_id = g_strdup(gh_message_get_rumor_id(echo));
+  UI_WAIT(nip29_stored(&f.relay, echo_id));
+  NostrEvent *thread_event = nip29_last_received(&f.relay, 9);
+  g_assert_cmpstr(nip29_event_id(thread_event), ==, echo_id);
+  GhBuzzThread tags;
+  g_assert_true(gh_buzz_wire_thread(thread_event, &tags));
+  g_assert_cmpstr(tags.parent, ==, gh_message_get_rumor_id(first));
+  g_assert_false(tags.broadcast);
+  g_assert_null(nip29_last_received(&f.relay, GH_BUZZ_KIND_TYPING));
+  nostr_event_free(thread_event);
+  g_assert_cmpuint(g_list_model_get_n_items(timeline), ==, visible_before);
+  adw_dialog_close(thread);
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
 
   AdwNavigationSplitView *split = gh_window_get_split(window);
   g_assert_true(adw_navigation_split_view_get_collapsed(split));
@@ -344,6 +391,37 @@ test_buzz_ui(void)
   GtkWidget *disclosure = buzz_widget(GTK_WIDGET(content), "workspace_dm_privacy");
   g_assert_true(gtk_widget_get_visible(disclosure));
   g_assert_nonnull(strstr(gtk_label_get_text(GTK_LABEL(disclosure)), "Not end-to-end encrypted"));
+
+  g_test_message("Render rich DM content and open its thread without adding a DM-list entry");
+  NostrEvent *dm_root = buzz_thread_event(40002, nip29_now(&f.relay), BUZZ_DM,
+    "{\"content\":\"<b>Private thread</b>\"}", NULL, NULL, NULL);
+  g_autofree gchar *dm_root_id = g_strdup(nip29_event_id(dm_root));
+  nip29_store(&f.relay, dm_root);
+  UI_WAIT(gh_conversation_lookup_message(selected_dm, dm_root_id) != NULL);
+  g_assert_cmpstr(gh_message_get_content(gh_conversation_lookup_message(selected_dm, dm_root_id)),
+                  ==, "<b>Private thread</b>");
+  guint dm_visible = g_list_model_get_n_items(gh_conversation_view_get_timeline(view));
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(view), "win.buzz-thread", "(ss)",
+    gh_conversation_get_room_id(selected_dm), dm_root_id));
+  AdwDialog *dm_thread = buzz_dialog(window);
+  g_assert_cmpstr(adw_dialog_get_title(dm_thread), ==, "Thread");
+  GtkWidget *dm_draft = buzz_widget(GTK_WIDGET(dm_thread), "thread_draft");
+  gtk_editable_set_text(GTK_EDITABLE(dm_draft), "Reply in the private thread");
+  g_signal_emit_by_name(buzz_widget(GTK_WIDGET(dm_thread), "thread_send"), "clicked");
+  UI_WAIT(g_list_model_get_n_items(G_LIST_MODEL(selected_dm)) == 2);
+  g_autoptr(GhMessage) dm_echo = g_list_model_get_item(G_LIST_MODEL(selected_dm), 0);
+  if (g_str_equal(gh_message_get_rumor_id(dm_echo), dm_root_id)) {
+    g_clear_object(&dm_echo);
+    dm_echo = g_list_model_get_item(G_LIST_MODEL(selected_dm), 1);
+  }
+  g_assert_cmpstr(gh_message_get_buzz_parent(dm_echo), ==, dm_root_id);
+  UI_WAIT(nip29_stored(&f.relay, gh_message_get_rumor_id(dm_echo)));
+  g_assert_null(nip29_last_received(&f.relay, GH_BUZZ_KIND_TYPING));
+  g_assert_cmpuint(g_list_model_get_n_items(gh_conversation_view_get_timeline(view)), ==, dm_visible);
+  g_assert_cmpuint(g_list_model_get_n_items(gh_buzz_workspace_get_dms(workspace)), ==, 1);
+  adw_dialog_close(dm_thread);
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+
   g_assert_true(gh_buzz_ui_show_channel_info(window, selected_dm));
   click_response(window, "_Add a Participant…");
   picker = GTK_LIST_VIEW(buzz_widget(GTK_WIDGET(buzz_dialog(window)), "buzz-dm-roster"));
