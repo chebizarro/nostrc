@@ -1,14 +1,14 @@
 cmake_minimum_required(VERSION 3.16)
-project(groundhog VERSION 0.13.1 LANGUAGES C)
+project(groundhog VERSION 0.14.0 LANGUAGES C)
 
 # The optional pre-release label testers see (About, --version), appended to
-# the numeric base; empty gives GROUNDHOG_VERSION_FULL "0.13.1". Bump it
+# the numeric base; empty gives GROUNDHOG_VERSION_FULL "0.14.0". Bump it
 # with flake.nix (desktopVersion), packaging/archlinux/groundhog/PKGBUILD
 # (_version), packaging/rpm/groundhog.spec (upstream_version, Release) and
 # packaging/debian-desktop/changelog: the groundhog-packaging-version test
 # checks they agree, and the release workflow refuses a groundhog-v* tag that
 # does not equal GROUNDHOG_VERSION_FULL.
-set(GROUNDHOG_PRERELEASE "alpha3")
+set(GROUNDHOG_PRERELEASE "")
 set(GROUNDHOG_VERSION_FULL "${PROJECT_VERSION}")
 if (GROUNDHOG_PRERELEASE)
   string(APPEND GROUNDHOG_VERSION_FULL "-${GROUNDHOG_PRERELEASE}")
