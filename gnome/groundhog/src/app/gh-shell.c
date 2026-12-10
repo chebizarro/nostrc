@@ -738,6 +738,7 @@ struct _GhContentPage {
   AdwNavigationPage parent_instance;
   AdwBanner *workspace_banner;
   GtkLabel *workspace_typing;
+  GtkLabel *workspace_dm_privacy;
   GtkLabel *title_label;
   GtkLabel *narrow_title_label;
   GtkLabel *subtitle_label;
@@ -788,6 +789,7 @@ gh_content_page_class_init(GhContentPageClass *klass)
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, call_banner);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, workspace_banner);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, workspace_typing);
+  gtk_widget_class_bind_template_child(widget_class, GhContentPage, workspace_dm_privacy);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, content_stack);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, conversation_slot);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, composer);
@@ -926,6 +928,13 @@ gh_content_page_set_workspace_typing(GhContentPage *self, const gchar *text)
 {
   gtk_label_set_text(self->workspace_typing, text ? text : "");
   gtk_widget_set_visible(GTK_WIDGET(self->workspace_typing), text != NULL);
+}
+
+void
+gh_content_page_set_workspace_dm_privacy(GhContentPage *self, const gchar *disclosure)
+{
+  gtk_label_set_text(self->workspace_dm_privacy, disclosure ? disclosure : "");
+  gtk_widget_set_visible(GTK_WIDGET(self->workspace_dm_privacy), disclosure != NULL);
 }
 
 AdwBanner *

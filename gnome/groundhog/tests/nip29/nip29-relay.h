@@ -104,6 +104,9 @@ typedef struct {
   guint buzz_presence_status;
   const gchar *buzz_presence_json;
   SoupServerMessage *buzz_pending_presence;
+  const gchar *buzz_dm_open_id, *buzz_dm_moved_id, *buzz_dm_result;
+  gboolean buzz_dm_lose_ok, buzz_dm_hold_visibility;
+  guint buzz_dm_commands;
   GHashTable *buzz_claim_ids;
   gboolean hold_eose;       /* answer a REQ's stored events but never its EOSE */
   guint max_limit;          /* stored events per filter of a REQ's answer, at most; 0: none */
@@ -269,7 +272,7 @@ nip29_store(Nip29Relay *relay, NostrEvent *event)
         g_ptr_array_remove_index(relay->events, i - 1);
     }
   }
-  if (kind >= 39000 && kind < 40000) {
+  if ((kind >= 39000 && kind < 40000) || (relay->buzz && kind == 30622)) {
     const gchar *d = nip29_tag_value(event, "d");
     for (guint i = relay->events->len; i > 0; i--) {
       NostrEvent *old = g_ptr_array_index(relay->events, i - 1);
@@ -507,10 +510,20 @@ nip29_role_allows(const gchar *role, gint kind)
   return g_strcmp0(role, "moderator") == 0 && kind == 9005;
 }
 
+#ifdef GH_TEST_BUZZ
+#include "../buzz/buzz-dm-relay.h"
+#endif
+
 static G_GNUC_UNUSED void
 nip29_on_event(Nip29Relay *relay, SoupWebsocketConnection *connection, NostrEvent *event)
 {
   gint kind = nostr_event_get_kind(event);
+#ifdef GH_TEST_BUZZ
+  if (relay->buzz && relay->buzz_dm_open_id && kind >= 41010 && kind <= 41012) {
+    buzz_dm_command(relay, connection, event, kind);
+    return;
+  }
+#endif
   const gchar *author = nostr_event_get_pubkey(event);
   Nip29TestGroup *group = g_hash_table_lookup(relay->groups, nip29_tag_value(event, "h")
                                                                ? nip29_tag_value(event, "h") : "");

@@ -22,7 +22,7 @@ buzz_widget(GtkWidget *root, const gchar *id)
 {
   const gchar *candidate = GTK_IS_BUILDABLE(root) ?
     gtk_buildable_get_buildable_id(GTK_BUILDABLE(root)) : NULL;
-  if (g_strcmp0(candidate, id) == 0)
+  if (g_strcmp0(candidate, id) == 0 || g_strcmp0(gtk_widget_get_name(root), id) == 0)
     return root;
   for (GtkWidget *c = gtk_widget_get_first_child(root); c; c = gtk_widget_get_next_sibling(c)) {
     GtkWidget *found = buzz_widget(c, id);
@@ -121,9 +121,10 @@ test_buzz_ui(void)
   Nip29TestGroup *chat = nip29_add_group(&f.relay, BUZZ_CHAN, "Main");
   nip29_set_member(&f.relay, chat, hex_bob, NULL);
   member_post(&f.relay, KEY_BOB, BUZZ_CHAN, "Workspace history");
-  g_object_set_data(G_OBJECT(f.relay.server), BUZZ_DM, "dm");
-  Nip29TestGroup *dm = nip29_add_group(&f.relay, BUZZ_DM, "Private direct chat");
-  nip29_set_member(&f.relay, dm, hex_alice, NULL);
+  const gchar *roster[] = {hex_alice, hex_bob, hex_carol, NULL};
+  buzz_dm_roster(&f.relay, roster);
+  f.relay.buzz_dm_open_id = BUZZ_DM;
+  f.relay.buzz_dm_moved_id = BUZZ_MOVED;
 
   g_test_message("Construct the workspace window");
   g_autoptr(GtkApplication) app = gtk_application_new("org.nostr.Groundhog.BuzzTest", G_APPLICATION_NON_UNIQUE);
@@ -251,7 +252,7 @@ test_buzz_ui(void)
   g_assert_cmpstr(gh_message_get_content(first), ==, "Workspace history");
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(gtk_list_view_get_model(
     gh_sidebar_page_get_list(sidebar)))), ==, 0);
-  g_assert_null(gh_nip29_service_lookup(f.core.service, f.relay.url, BUZZ_DM));
+  g_assert_cmpuint(g_list_model_get_n_items(gh_buzz_workspace_get_dms(workspace)), ==, 0);
 
   UI_WAIT(buzz_ephemeral_subscribed(&f));
   buzz_typing_live(&f, BUZZ_CHAN, 0);
@@ -317,6 +318,60 @@ test_buzz_ui(void)
   g_assert_null(gh_conversation_view_get_conversation(view));
   g_assert_true(adw_navigation_view_pop(nav));
   g_assert_true(gh_sidebar_page_get_panel(sidebar) == workspace_page);
+
+  g_test_message("Open a DM using the roster, then move and hide it");
+  GtkWidget *new_dm = buzz_widget(GTK_WIDGET(workspace_page), "buzz-dm-new");
+  g_assert_true(gtk_widget_is_sensitive(new_dm));
+  GtkWidget *sidebar_disclosure = buzz_widget(GTK_WIDGET(workspace_page), "buzz-dm-disclosure");
+  g_assert_true(gtk_widget_get_visible(sidebar_disclosure));
+  g_assert_true(gtk_label_get_wrap(GTK_LABEL(sidebar_disclosure)));
+  g_signal_emit_by_name(new_dm, "clicked");
+  GtkWidget *picker_disclosure = buzz_widget(GTK_WIDGET(buzz_dialog(window)), "buzz-dm-disclosure");
+  g_assert_true(gtk_widget_get_visible(picker_disclosure));
+  g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(picker_disclosure)), ==,
+                  gtk_label_get_text(GTK_LABEL(sidebar_disclosure)));
+  GtkListView *picker = GTK_LIST_VIEW(buzz_widget(GTK_WIDGET(buzz_dialog(window)), "buzz-dm-roster"));
+  GtkSelectionModel *picks = gtk_list_view_get_model(picker);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(picks)), ==, 2);
+  for (guint i = 0; i < 2; i++) {
+    g_autoptr(GhBuzzMember) member = g_list_model_get_item(G_LIST_MODEL(picks), i);
+    if (g_str_equal(gh_buzz_member_get_pubkey(member), hex_bob))
+      g_assert_true(gtk_selection_model_select_item(picks, i, TRUE));
+  }
+  click_response(window, "_Open");
+  UI_WAIT(gh_sidebar_page_get_selected(sidebar) != NULL);
+  UI_WAIT(g_list_model_get_n_items(gh_buzz_workspace_get_dms(workspace)) == 1);
+  GhConversation *selected_dm = gh_sidebar_page_get_selected(sidebar);
+  g_assert_nonnull(strstr(gh_conversation_get_room_id(selected_dm), BUZZ_DM));
+  GtkWidget *disclosure = buzz_widget(GTK_WIDGET(content), "workspace_dm_privacy");
+  g_assert_true(gtk_widget_get_visible(disclosure));
+  g_assert_nonnull(strstr(gtk_label_get_text(GTK_LABEL(disclosure)), "Not end-to-end encrypted"));
+  g_assert_true(gh_buzz_ui_show_channel_info(window, selected_dm));
+  click_response(window, "_Add a Participant…");
+  picker = GTK_LIST_VIEW(buzz_widget(GTK_WIDGET(buzz_dialog(window)), "buzz-dm-roster"));
+  picks = gtk_list_view_get_model(picker);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(picks)), ==, 1);
+  g_assert_true(gtk_selection_model_select_item(picks, 0, TRUE));
+  click_response(window, "_Add");
+  UI_WAIT(response_button(GTK_WIDGET(buzz_dialog(window)), "_Start Without History") &&
+    gtk_widget_is_visible(GTK_WIDGET(response_button(GTK_WIDGET(buzz_dialog(window)), "_Start Without History"))));
+  click_response(window, "_Start Without History");
+  UI_WAIT(gh_sidebar_page_get_selected(sidebar) != selected_dm);
+  GhConversation *moved_dm = gh_sidebar_page_get_selected(sidebar);
+  g_assert_nonnull(strstr(gh_conversation_get_room_id(moved_dm), BUZZ_MOVED));
+  g_assert_cmpuint(g_list_model_get_n_items(gh_buzz_workspace_get_dms(workspace)), ==, 2);
+  g_assert_true(gh_buzz_ui_show_channel_info(window, moved_dm));
+  click_response(window, "_Hide…");
+  click_response(window, "_Hide");
+  UI_WAIT(g_list_model_get_n_items(gh_buzz_workspace_get_dms(workspace)) == 1);
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(content), "navigation.pop", NULL));
+  g_assert_false(gtk_widget_get_visible(disclosure));
+  GtkWidget *dm_list = buzz_widget(GTK_WIDGET(workspace_page), "buzz-dm-list");
+  g_signal_emit_by_name(dm_list, "activate", 0u);
+  g_assert_true(gh_sidebar_page_get_selected(sidebar) == selected_dm);
+  g_assert_true(gtk_widget_get_visible(disclosure));
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(content), "navigation.pop", NULL));
 
   GtkWidget *joined = buzz_widget(GTK_WIDGET(workspace_page), "channel_list");
   g_signal_emit_by_name(joined, "activate", 0u);
