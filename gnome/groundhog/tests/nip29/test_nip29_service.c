@@ -2284,16 +2284,41 @@ test_nip11_local_denial(void)
 #ifdef GH_TEST_BUZZ
 #include "../buzz/buzz-service-cases.h"
 #endif
+#ifdef GH_TEST_BUZZ_UI
+#include "nostrc-test-gdk-frame.h"
+#include "../buzz/test_buzz_ui.c"
+#endif
 
 int
 main(int argc, char **argv)
 {
+#ifdef GH_TEST_BUZZ_UI
+  gboolean buzz_gui = argc == 2 && g_str_equal(argv[1], "--buzz-gui");
+  if (buzz_gui) {
+    argc = 1;
+    argv[1] = NULL;
+    if (!gtk_init_check()) {
+      g_print("No GTK display for the Buzz Workspace UI test\n");
+      return 77;
+    }
+    adw_init();
+  }
+#endif
   g_test_init(&argc, &argv, NULL);
   hex_alice = gh_test_pub(KEY_ALICE);
   hex_bob = gh_test_pub(KEY_BOB);
   hex_carol = gh_test_pub(KEY_CAROL);
   npub_alice = gh_test_npub(KEY_ALICE);
   npub_bob = gh_test_npub(KEY_BOB);
+#ifdef GH_TEST_BUZZ_UI
+  if (buzz_gui) {
+    /* Repository GUI-test guard for GTK’s known Quartz frame-clock noise. */
+    nostrc_test_tolerate_gdk_frame_warning();
+    gh_test_bus_up_beside_gtk(&shared_bus);
+    g_test_add_func("/groundhog/buzz-ui/core", test_buzz_ui);
+    goto run;
+  }
+#endif
   gh_test_bus_up(&shared_bus);
   g_test_add_func("/groundhog/nip29-service/nip11", test_nip11);
   g_test_add_func("/groundhog/nip29-service/nip11-admin-pubkey-only",
@@ -2343,6 +2368,9 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/buzz-http-media/claim/policy", buzz_test_policy_claim);
   g_test_add_func("/groundhog/buzz-http-media/claim/remove", buzz_test_remove_claim);
   g_test_add_func("/groundhog/buzz-http-media/claim/lost-response", buzz_test_lost_response);
+#endif
+#ifdef GH_TEST_BUZZ_UI
+run:;
 #endif
   gint rc = g_test_run();
   gh_test_bus_down(&shared_bus);

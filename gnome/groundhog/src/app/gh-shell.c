@@ -15,6 +15,8 @@ struct _GhSidebarPage {
   GtkWidget *empty_new_button;
   AdwBanner *status_banner;
   AdwBanner *call_banner;
+  GtkWidget *workspaces_button;
+  GObject *panel_selection;
   GtkStack *stack;
   GtkButton *requests_button;
   GtkLabel *requests_count;
@@ -165,7 +167,8 @@ on_models_changed(GhSidebarPage *self)
 static void
 on_selected_item(GhSidebarPage *self)
 {
-  g_object_notify_by_pspec(G_OBJECT(self), sidebar_props[SIDEBAR_PROP_SELECTED]);
+  if (!self->panel_selection)
+    g_object_notify_by_pspec(G_OBJECT(self), sidebar_props[SIDEBAR_PROP_SELECTED]);
 }
 
 static void
@@ -266,6 +269,7 @@ gh_sidebar_page_dispose(GObject *object)
   if (self->selection)
     g_signal_handlers_disconnect_by_data(self->selection, self);
   g_clear_object(&self->selection);
+  g_clear_object(&self->panel_selection);
   g_clear_object(&self->conversations);
   g_clear_object(&self->requests);
   g_clear_object(&self->status);
@@ -314,6 +318,7 @@ gh_sidebar_page_class_init(GhSidebarPageClass *klass)
   gtk_widget_class_bind_template_child(widget_class, GhSidebarPage, empty_new_button);
   gtk_widget_class_bind_template_child(widget_class, GhSidebarPage, status_banner);
   gtk_widget_class_bind_template_child(widget_class, GhSidebarPage, call_banner);
+  gtk_widget_class_bind_template_child(widget_class, GhSidebarPage, workspaces_button);
   gtk_widget_class_bind_template_child(widget_class, GhSidebarPage, stack);
   gtk_widget_class_bind_template_child(widget_class, GhSidebarPage, requests_button);
   gtk_widget_class_bind_template_child(widget_class, GhSidebarPage, requests_count);
@@ -489,14 +494,37 @@ gpointer
 gh_sidebar_page_get_selected(GhSidebarPage *self)
 {
   g_return_val_if_fail(GH_IS_SIDEBAR_PAGE(self), NULL);
-  return gtk_single_selection_get_selected_item(self->selection);
+  return self->panel_selection ? self->panel_selection :
+    gtk_single_selection_get_selected_item(self->selection);
 }
 
 void
 gh_sidebar_page_unselect(GhSidebarPage *self)
 {
   g_return_if_fail(GH_IS_SIDEBAR_PAGE(self));
+  gh_sidebar_page_set_panel_selection(self, NULL);
   gtk_single_selection_set_selected(self->selection, GTK_INVALID_LIST_POSITION);
+}
+
+void
+gh_sidebar_page_set_panel_selection(GhSidebarPage *self, GObject *item)
+{
+  if (item) {
+    /* Clear the underlying list without emitting an intermediate selection. */
+    g_set_object(&self->panel_selection, item);
+    gtk_single_selection_set_selected(self->selection, GTK_INVALID_LIST_POSITION);
+  } else {
+    if (!self->panel_selection)
+      return;
+    g_clear_object(&self->panel_selection);
+  }
+  g_object_notify_by_pspec(G_OBJECT(self), sidebar_props[SIDEBAR_PROP_SELECTED]);
+}
+
+void
+gh_sidebar_page_set_workspaces_available(GhSidebarPage *self, gboolean available)
+{
+  gtk_widget_set_visible(self->workspaces_button, available);
 }
 
 gboolean
@@ -506,7 +534,7 @@ gh_sidebar_page_select_relative(GhSidebarPage *self, gint delta)
   guint n = g_list_model_get_n_items(G_LIST_MODEL(self->selection));
   guint current = gtk_single_selection_get_selected(self->selection);
   guint next;
-  if (n == 0 || delta == 0 || self->account_page)
+  if (n == 0 || delta == 0 || self->account_page || self->panel_selection)
     return FALSE;
   if (current == GTK_INVALID_LIST_POSITION)
     next = delta > 0 ? 0 : n - 1;
@@ -557,6 +585,7 @@ gh_sidebar_page_select_item(GhSidebarPage *self, gpointer item)
   }
   if (!found)
     return FALSE;
+  gh_sidebar_page_set_panel_selection(self, NULL);
   gh_sidebar_page_set_show_requests(self, request);
   gtk_single_selection_set_selected(self->selection, position);
   gtk_list_view_scroll_to(self->list, position, GTK_LIST_SCROLL_NONE, NULL);
@@ -707,6 +736,7 @@ gh_sidebar_page_get_focus_target(GhSidebarPage *self)
 
 struct _GhContentPage {
   AdwNavigationPage parent_instance;
+  AdwBanner *workspace_banner;
   GtkLabel *title_label;
   GtkLabel *narrow_title_label;
   GtkLabel *subtitle_label;
@@ -755,6 +785,7 @@ gh_content_page_class_init(GhContentPageClass *klass)
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, voice_call_button);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, video_call_button);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, call_banner);
+  gtk_widget_class_bind_template_child(widget_class, GhContentPage, workspace_banner);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, content_stack);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, conversation_slot);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, composer);
@@ -880,6 +911,12 @@ gh_content_page_get_call_button(GhContentPage *self, gboolean video)
 {
   g_return_val_if_fail(GH_IS_CONTENT_PAGE(self), NULL);
   return video ? self->video_call_button : self->voice_call_button;
+}
+
+AdwBanner *
+gh_content_page_get_workspace_banner(GhContentPage *self)
+{
+  return self->workspace_banner;
 }
 
 AdwBanner *

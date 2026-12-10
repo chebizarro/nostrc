@@ -92,6 +92,7 @@ void gh_conversation_list_set_member_count_func(GhWindow *window,
                                                 GhConversationListMemberCount member_count,
                                                 gpointer user_data, GDestroyNotify destroy);
 void gh_conversation_list_refresh_title(GhWindow *window);
+void gh_conversation_list_set_visibility_filter(GhWindow *window, GtkFilter *filter);
 
 /* The Message Requests page installed by gh_conversation_list_attach(); its
  * Delete/Block backend is set by the owner of the store (gh-app-services.c).

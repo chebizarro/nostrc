@@ -49,6 +49,8 @@ gboolean gh_window_get_content_visible(GhWindow *self);
  * and shown in the content page, collapsed or not. FALSE when no list holds
  * it. */
 gboolean gh_window_open_item(GhWindow *self, gpointer item);
+/* Open a conversation selected by the current sidebar navigation page. */
+void gh_window_open_panel_item(GhWindow *self, GObject *item);
 
 /* The New Message flow behind win.new-message (Ctrl+N, the header's New
  * Message button and the empty list's): func runs on activation.

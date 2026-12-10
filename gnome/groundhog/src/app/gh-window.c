@@ -348,6 +348,15 @@ gh_window_open_item(GhWindow *self, gpointer item)
 }
 
 void
+gh_window_open_panel_item(GhWindow *self, GObject *item)
+{
+  g_return_if_fail(GH_IS_WINDOW(self));
+  gh_sidebar_page_set_panel_selection(self->sidebar, item);
+  adw_navigation_split_view_set_show_content(self->split, TRUE);
+  gh_content_page_focus_conversation(self->content);
+}
+
+void
 gh_window_push_flow(GhWindow *self, AdwNavigationPage *page)
 {
   g_return_if_fail(GH_IS_WINDOW(self));

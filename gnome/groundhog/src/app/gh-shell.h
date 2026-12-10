@@ -70,6 +70,8 @@ gboolean gh_sidebar_page_get_invitations_entry_visible(GhSidebarPage *self);
 /* The selected item of the visible list; borrowed, NULL for none. */
 gpointer gh_sidebar_page_get_selected(GhSidebarPage *self);
 void gh_sidebar_page_unselect(GhSidebarPage *self);
+void gh_sidebar_page_set_panel_selection(GhSidebarPage *self, GObject *item);
+void gh_sidebar_page_set_workspaces_available(GhSidebarPage *self, gboolean available);
 /* Selects the previous (delta < 0) or next item of the visible list, or the
  * last or first when none is selected, and scrolls it into view; keyboard
  * focus follows only if it was in the list. FALSE when there is none. */
@@ -153,6 +155,7 @@ GhComposer *gh_content_page_get_composer(GhContentPage *self);
  * (nostrc-mqrgk.8) shows them. */
 GtkWidget *gh_content_page_get_call_button(GhContentPage *self, gboolean video);
 AdwBanner *gh_content_page_get_call_banner(GhContentPage *self);
+AdwBanner *gh_content_page_get_workspace_banner(GhContentPage *self);
 
 G_END_DECLS
 #endif

@@ -12,6 +12,13 @@ typedef enum {
   GH_BUZZ_UNSUPPORTED, GH_BUZZ_ERROR
 } GhBuzzWorkspaceState;
 
+/* Evidence for GH_BUZZ_AUTH_REFUSED, not inferred from display strings. */
+typedef enum {
+  GH_BUZZ_SIGN_IN_RELAY_REFUSED,
+  GH_BUZZ_SIGN_IN_SIGNER_DECLINED,
+  GH_BUZZ_SIGN_IN_UNCONFIRMED,
+} GhBuzzSignInFailure;
+
 #define GH_TYPE_BUZZ_CHANNEL_ITEM (gh_buzz_channel_item_get_type())
 G_DECLARE_FINAL_TYPE(GhBuzzChannelItem, gh_buzz_channel_item, GH, BUZZ_CHANNEL_ITEM, GObject)
 /* All strings and the flags are borrowed from the immutable row. */
@@ -29,6 +36,7 @@ G_DECLARE_FINAL_TYPE(GhBuzzWorkspace, gh_buzz_workspace, GH, BUZZ_WORKSPACE, GOb
 const gchar *gh_buzz_workspace_get_relay_url(GhBuzzWorkspace *);
 const gchar *gh_buzz_workspace_get_display_name(GhBuzzWorkspace *);
 GhBuzzWorkspaceState gh_buzz_workspace_get_state(GhBuzzWorkspace *);
+GhBuzzSignInFailure gh_buzz_workspace_get_sign_in_failure(GhBuzzWorkspace *);
 const gchar *gh_buzz_workspace_get_detail(GhBuzzWorkspace *);
 gboolean gh_buzz_workspace_get_discovery_incomplete(GhBuzzWorkspace *);
 gboolean gh_buzz_workspace_get_roster_available(GhBuzzWorkspace *);

@@ -7,6 +7,18 @@
 
 G_BEGIN_DECLS
 
+/* Typed, bounded refusal reasons for UI copy. No response text is exposed. */
+#define GH_BUZZ_HTTP_ERROR (gh_buzz_http_error_quark())
+GQuark gh_buzz_http_error_quark(void);
+typedef enum {
+  GH_BUZZ_HTTP_ERROR_REFUSED,
+  GH_BUZZ_HTTP_ERROR_RATE_LIMITED,
+  GH_BUZZ_HTTP_ERROR_POLICY_CHANGED,
+  GH_BUZZ_HTTP_ERROR_INVITE_EXPIRED,
+  GH_BUZZ_HTTP_ERROR_INVITE_EXHAUSTED,
+  GH_BUZZ_HTTP_ERROR_INVITE_RESTRICTED,
+} GhBuzzHttpError;
+
 /* Never fetch the pasted URL. These return a normalized root and an opaque
  * code, respectively. An invite must match the selected endpoint. */
 gchar *gh_buzz_http_relay_url(const gchar *input, GError **error);

@@ -1,0 +1,280 @@
+/* Included by the NIP-29 integration driver: real account controller, mock
+ * signer on a private bus, encrypted store and loopback Buzz relay double. */
+#include "gh-buzz-ui.h"
+#include "gh-conversation-list.h"
+#include "gh-conversation-view.h"
+
+void groundhog_register_resource(void);
+
+/* Advance only on main-context work; the deadline can only fail the test. */
+#define UI_WAIT(condition) G_STMT_START {                          \
+  gboolean expired = FALSE;                                       \
+  guint watchdog = g_timeout_add_seconds(10, gh_test_deadline_hit, &expired); \
+  while (!(condition) && !expired)                                \
+    g_main_context_iteration(NULL, TRUE);                         \
+  if (!expired)                                                   \
+    g_source_remove(watchdog);                                    \
+  g_assert_true(condition);                                       \
+} G_STMT_END
+
+static GtkWidget *
+buzz_widget(GtkWidget *root, const gchar *id)
+{
+  const gchar *candidate = GTK_IS_BUILDABLE(root) ?
+    gtk_buildable_get_buildable_id(GTK_BUILDABLE(root)) : NULL;
+  if (g_strcmp0(candidate, id) == 0)
+    return root;
+  for (GtkWidget *c = gtk_widget_get_first_child(root); c; c = gtk_widget_get_next_sibling(c)) {
+    GtkWidget *found = buzz_widget(c, id);
+    if (found)
+      return found;
+  }
+  return NULL;
+}
+
+static AdwDialog *
+buzz_dialog(GhWindow *window)
+{
+  AdwDialog *dialog = adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window));
+  g_assert_nonnull(dialog);
+  return dialog;
+}
+
+static GtkButton *
+response_button(GtkWidget *widget, const gchar *label)
+{
+  if (GTK_IS_BUTTON(widget) && g_strcmp0(gtk_button_get_label(GTK_BUTTON(widget)), label) == 0)
+    return GTK_BUTTON(widget);
+  for (GtkWidget *c = gtk_widget_get_first_child(widget); c; c = gtk_widget_get_next_sibling(c)) {
+    GtkButton *button = response_button(c, label);
+    if (button)
+      return button;
+  }
+  return NULL;
+}
+
+static void
+click_response(GhWindow *window, const gchar *label)
+{
+  GtkButton *button = response_button(GTK_WIDGET(buzz_dialog(window)), label);
+  g_assert_nonnull(button);
+  g_assert_true(gtk_widget_is_sensitive(GTK_WIDGET(button)));
+  g_signal_emit_by_name(button, "clicked");
+}
+
+static void
+assert_status(AdwNavigationPage *page, const gchar *title)
+{
+  AdwBanner *banner = ADW_BANNER(buzz_widget(GTK_WIDGET(page), "workspace_status"));
+  g_assert_true(adw_banner_get_revealed(banner));
+  g_assert_cmpstr(adw_banner_get_title(banner), ==, title);
+}
+
+static void
+test_buzz_ui(void)
+{
+  groundhog_register_resource();
+  g_autoptr(GtkCssProvider) css = gtk_css_provider_new();
+  gtk_css_provider_load_from_resource(css, "/org/nostr/Groundhog/style.css");
+  gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
+                                             GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+  BuzzFixture f = {0};
+  buzz_up(&f);
+  f.relay.buzz_policy = "{\"policy\":{\"terms_markdown\":\"**Terms**\",\"privacy_markdown\":\"Privacy\","
+                        "\"age_attestation_required\":true,\"version\":\"w3\"}}";
+  f.relay.buzz_require_receipt = TRUE;
+  f.relay.buzz_hold_claim = TRUE;
+  Nip29TestGroup *chat = nip29_add_group(&f.relay, BUZZ_CHAN, "Main");
+  nip29_set_member(&f.relay, chat, hex_bob, NULL);
+  member_post(&f.relay, KEY_BOB, BUZZ_CHAN, "Workspace history");
+  g_object_set_data(G_OBJECT(f.relay.server), BUZZ_DM, "dm");
+  Nip29TestGroup *dm = nip29_add_group(&f.relay, BUZZ_DM, "Private direct chat");
+  nip29_set_member(&f.relay, dm, hex_alice, NULL);
+
+  g_test_message("Construct the workspace window");
+  g_autoptr(GtkApplication) app = gtk_application_new("org.nostr.Groundhog.BuzzTest", G_APPLICATION_NON_UNIQUE);
+  g_assert_true(g_application_register(G_APPLICATION(app), NULL, NULL));
+  GhWindow *window = gh_window_new(app);
+  g_test_message("Attach the conversation store and Workspace service");
+  gh_conversation_list_attach(window, f.core.model, f.core.settings);
+  gh_buzz_ui_set_service(window, f.service, f.core.model, hex_alice);
+  gtk_window_set_default_size(GTK_WINDOW(window), 360, 294);
+  gtk_window_present(GTK_WINDOW(window));
+  g_test_message("Open Workspaces from the sidebar");
+  GhSidebarPage *sidebar = gh_window_get_sidebar(window);
+  AdwNavigationView *nav = gh_sidebar_page_get_navigation(sidebar);
+  GtkWidget *entrypoint = buzz_widget(GTK_WIDGET(sidebar), "workspaces_button");
+  g_assert_true(gtk_widget_get_visible(entrypoint));
+  g_assert_true(gtk_widget_activate_action(entrypoint, "win.workspaces", NULL));
+  g_assert_cmpstr(adw_navigation_page_get_tag(gh_sidebar_page_get_panel(sidebar)), ==, "workspaces");
+  g_test_message("Confirm the account and relay before adding");
+  g_action_group_activate_action(G_ACTION_GROUP(window), "add-workspace", NULL);
+  AdwAlertDialog *address = ADW_ALERT_DIALOG(buzz_dialog(window));
+  GtkWidget *entry = buzz_widget(GTK_WIDGET(address), "relay_address");
+  g_assert_false(adw_alert_dialog_get_response_enabled(address, "continue"));
+  gtk_editable_set_text(GTK_EDITABLE(entry), f.relay.url);
+  g_assert_true(adw_alert_dialog_get_response_enabled(address, "continue"));
+  g_assert_cmpuint(f.relay.nip11_gets, ==, 0);
+  click_response(window, "_Continue");
+  AdwAlertDialog *confirm = ADW_ALERT_DIALOG(buzz_dialog(window));
+  g_assert_nonnull(strstr(adw_alert_dialog_get_body(confirm), f.relay.url));
+  g_assert_nonnull(strstr(adw_alert_dialog_get_body(confirm), npub_alice));
+  g_assert_cmpuint(f.relay.nip11_gets, ==, 0);
+  click_response(window, "_Add Workspace");
+  g_autoptr(GhBuzzWorkspace) workspace = gh_buzz_service_lookup_workspace(f.service, f.relay.url);
+  g_assert_nonnull(workspace);
+  AdwNavigationPage *workspace_page = gh_sidebar_page_get_panel(sidebar);
+  g_assert_cmpstr(adw_navigation_page_get_tag(workspace_page), ==, "workspace");
+  UI_WAIT(gh_buzz_workspace_get_state(workspace) == GH_BUZZ_INVITE_REQUIRED);
+  assert_status(workspace_page, "An invite is required to join this workspace");
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(workspace_page), "buzz.invite", NULL));
+  GtkWidget *invite = GTK_WIDGET(buzz_dialog(window));
+  GtkWidget *age = buzz_widget(invite, "age_confirmed");
+  GtkWidget *claim = buzz_widget(invite, "claim");
+  gtk_editable_set_text(GTK_EDITABLE(buzz_widget(invite, "invite_code")), "v2.expired");
+  UI_WAIT(gtk_widget_get_visible(age));
+  g_assert_false(gtk_widget_get_sensitive(claim));
+  gtk_check_button_set_active(GTK_CHECK_BUTTON(age), TRUE);
+  g_assert_true(gtk_widget_get_sensitive(claim));
+  g_signal_emit_by_name(claim, "clicked");
+  AdwBanner *claim_status = ADW_BANNER(buzz_widget(GTK_WIDGET(workspace_page), "channel_status"));
+  UI_WAIT(g_strcmp0(adw_banner_get_title(claim_status), "This invite has expired") == 0);
+  UI_WAIT(gh_buzz_workspace_get_state(workspace) == GH_BUZZ_INVITE_REQUIRED);
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(workspace_page), "buzz.invite", NULL));
+  invite = GTK_WIDGET(buzz_dialog(window));
+  age = buzz_widget(invite, "age_confirmed");
+  claim = buzz_widget(invite, "claim");
+  gtk_editable_set_text(GTK_EDITABLE(buzz_widget(invite, "invite_code")), "v2.fixture");
+  UI_WAIT(gtk_widget_get_visible(age));
+  gtk_check_button_set_active(GTK_CHECK_BUTTON(age), TRUE);
+  g_signal_emit_by_name(claim, "clicked");
+  UI_WAIT(f.relay.buzz_pending_claim != NULL);
+  g_assert_cmpuint(f.relay.buzz_accepts, ==, 2);
+  g_assert_cmpint(gh_buzz_workspace_get_state(workspace), ==, GH_BUZZ_CLAIMING);
+  g_assert_false(gtk_widget_is_sensitive(buzz_widget(GTK_WIDGET(workspace_page), "browse_channels")));
+  soup_server_message_unpause(f.relay.buzz_pending_claim);
+  g_clear_object(&f.relay.buzz_pending_claim);
+  UI_WAIT(gh_buzz_workspace_get_state(workspace) == GH_BUZZ_READY);
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+
+  g_test_message("Cancel a held catalog read, then browse and join");
+  f.relay.hold_eose = TRUE;
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(workspace_page), "buzz.browse", NULL));
+  AdwNavigationPage *browser = gh_sidebar_page_get_panel(sidebar);
+  g_assert_cmpstr(adw_navigation_page_get_tag(browser), ==, "workspace-channels");
+  GtkListView *list = GTK_LIST_VIEW(buzz_widget(GTK_WIDGET(browser), "channel_list"));
+  GListModel *channels = G_LIST_MODEL(gtk_list_view_get_model(list));
+  AdwBanner *activity = ADW_BANNER(buzz_widget(GTK_WIDGET(browser), "channel_status"));
+  g_assert_cmpstr(adw_banner_get_button_label(activity), ==, "Cancel");
+  BuzzCatalog catalog = { .relay = &f.relay };
+  UI_WAIT(buzz_catalog_received(&catalog));
+  g_autoptr(SoupWebsocketConnection) held = g_object_ref(catalog.connection);
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(browser), "buzz.cancel", NULL));
+  UI_WAIT(buzz_socket_closed(held));
+  f.relay.hold_eose = FALSE;
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(browser), "buzz.refresh", NULL));
+  UI_WAIT(g_strcmp0(adw_banner_get_button_label(activity), "Cancel") != 0);
+  g_assert_cmpuint(g_list_model_get_n_items(channels), ==, 1);
+  g_assert_null(gh_sidebar_page_get_selected(sidebar));
+  g_signal_emit_by_name(list, "activate", 0u);
+  click_response(window, "_Join");
+  UI_WAIT(gh_sidebar_page_get_selected(sidebar) != NULL);
+  GhConversation *conversation = gh_sidebar_page_get_selected(sidebar);
+  g_assert_cmpstr(gh_conversation_get_title(conversation), ==, "Main");
+  GhContentPage *content = gh_window_get_content(window);
+  GhConversationView *view = GH_CONVERSATION_VIEW(gh_content_page_get_view(content));
+  g_assert_true(gh_conversation_view_get_conversation(view) == conversation);
+  UI_WAIT(g_list_model_get_n_items(G_LIST_MODEL(conversation)) == 1);
+  g_autoptr(GhMessage) first = g_list_model_get_item(G_LIST_MODEL(conversation), 0);
+  g_assert_cmpstr(gh_message_get_content(first), ==, "Workspace history");
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(gtk_list_view_get_model(
+    gh_sidebar_page_get_list(sidebar)))), ==, 0);
+  g_assert_null(gh_nip29_service_lookup(f.core.service, f.relay.url, BUZZ_DM));
+
+  /* Exercise the backing operations with the room selected by the UI. The
+   * production composer/menu dispatch is shared with ordinary NIP-29. */
+  g_autoptr(GhNip29Room) room = gh_nip29_service_lookup_room(f.core.service,
+    gh_conversation_get_room_id(conversation));
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNip29Op) send = gh_nip29_service_send(f.core.service, room, "Sent from the channel", &error);
+  g_assert_no_error(error);
+  UI_WAIT(gh_nip29_op_result_is_final(gh_nip29_op_get_result(send)));
+  g_assert_cmpint(gh_nip29_op_get_result(send), ==, GH_NIP29_OP_ACCEPTED);
+  g_autoptr(GhNip29Op) reaction = gh_nip29_service_send_reaction(f.core.service, room,
+    gh_message_get_rumor_id(first), hex_bob, "9", "+", NULL, &error);
+  g_assert_no_error(error);
+  UI_WAIT(gh_nip29_op_result_is_final(gh_nip29_op_get_result(reaction)));
+  g_assert_cmpint(gh_nip29_op_get_result(reaction), ==, GH_NIP29_OP_ACCEPTED);
+  g_assert_true(gh_nip29_service_delete_message(f.core.service, room, gh_nip29_op_get_event_id(send),
+                                               TRUE, &error));
+  g_assert_no_error(error);
+  UI_WAIT(g_list_model_get_n_items(G_LIST_MODEL(conversation)) == 1);
+  NostrEvent *deletion = NULL;
+  UI_WAIT(deletion || (deletion = nip29_last_received(&f.relay, 5)));
+  g_assert_cmpstr(nip29_tag_value(deletion, "e"), ==, gh_nip29_op_get_event_id(send));
+  nostr_event_free(deletion);
+
+  AdwNavigationSplitView *split = gh_window_get_split(window);
+  g_assert_true(adw_navigation_split_view_get_collapsed(split));
+  g_assert_true(adw_navigation_split_view_get_show_content(split));
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(content), "navigation.pop", NULL));
+  g_assert_false(adw_navigation_split_view_get_show_content(split));
+  g_assert_true(gh_sidebar_page_get_panel(sidebar) == browser);
+  g_assert_null(gh_conversation_view_get_conversation(view));
+  g_assert_true(adw_navigation_view_pop(nav));
+  g_assert_true(gh_sidebar_page_get_panel(sidebar) == workspace_page);
+
+  GtkWidget *joined = buzz_widget(GTK_WIDGET(workspace_page), "channel_list");
+  g_signal_emit_by_name(joined, "activate", 0u);
+  g_assert_true(gh_conversation_view_get_conversation(view) == conversation);
+  f.relay.buzz_member = FALSE;
+  gh_buzz_workspace_retry(workspace);
+  UI_WAIT(gh_buzz_workspace_get_state(workspace) == GH_BUZZ_ACCESS_REMOVED);
+  g_assert_null(gh_conversation_view_get_conversation(view));
+  assert_status(workspace_page, "Access to this workspace was removed");
+
+  f.relay.buzz_member = TRUE;
+  f.relay.buzz_refusal = "auth-required: verification failed";
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(workspace_page), "buzz.retry", NULL));
+  UI_WAIT(gh_buzz_workspace_get_state(workspace) == GH_BUZZ_AUTH_REFUSED);
+  assert_status(workspace_page, "This relay refused this account’s sign-in");
+  g_settings_set_boolean(f.core.settings, "allow-local-network", FALSE);
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(workspace_page), "buzz.retry", NULL));
+  UI_WAIT(gh_buzz_workspace_get_state(workspace) == GH_BUZZ_OFFLINE);
+  assert_status(workspace_page, "This workspace is offline");
+
+  g_settings_set_boolean(f.core.settings, "allow-local-network", TRUE);
+  f.relay.buzz_refusal = NULL;
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(workspace_page), "buzz.retry", NULL));
+  UI_WAIT(gh_buzz_workspace_get_state(workspace) == GH_BUZZ_READY);
+  f.relay.hold_eose = TRUE;
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(workspace_page), "buzz.browse", NULL));
+  BuzzCatalog detached = { .relay = &f.relay };
+  UI_WAIT(buzz_catalog_received(&detached));
+  g_autoptr(SoupWebsocketConnection) detached_connection = g_object_ref(detached.connection);
+  gh_buzz_ui_set_service(window, NULL, NULL, NULL);
+  UI_WAIT(buzz_socket_closed(detached_connection));
+  g_assert_null(gh_sidebar_page_get_panel(sidebar));
+  g_assert_null(gh_conversation_view_get_conversation(view));
+  g_assert_false(gtk_widget_get_visible(entrypoint));
+
+  gh_buzz_ui_set_service(window, f.service, f.core.model, hex_alice);
+  g_action_group_activate_action(G_ACTION_GROUP(window), "workspaces", NULL);
+  GtkWidget *workspace_list = buzz_widget(GTK_WIDGET(gh_sidebar_page_get_panel(sidebar)), "workspace_list");
+  g_signal_emit_by_name(workspace_list, "activate", 0u);
+  workspace_page = gh_sidebar_page_get_panel(sidebar);
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(workspace_page), "buzz.remove", NULL));
+  click_response(window, "_Remove");
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(f.service)), ==, 0);
+  g_assert_cmpstr(adw_navigation_page_get_tag(gh_sidebar_page_get_panel(sidebar)), ==, "workspaces");
+
+  gh_buzz_ui_set_service(window, NULL, NULL, NULL);
+  g_assert_false(gtk_widget_get_visible(entrypoint));
+  gtk_window_destroy(GTK_WINDOW(window));
+  drain();
+  buzz_down(&f);
+  gtk_style_context_remove_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css));
+}
+
+#undef UI_WAIT

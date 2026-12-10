@@ -92,6 +92,7 @@
 #endif
 #if GROUNDHOG_HAVE_GROUP_UI
 #include "gh-group-ui.h"
+#include "gh-buzz-ui.h"
 #endif
 #ifndef GROUNDHOG_HAVE_MLS_UI
 #define GROUNDHOG_HAVE_MLS_UI 0
@@ -817,6 +818,42 @@ report_public_room(gpointer data, const gchar *room_id)
 }
 #endif
 
+#if GROUNDHOG_HAVE_GROUP_UI
+static void
+sync_workspace_window(GhAppServices *self, GhWindow *window)
+{
+  GObject *service = gh_app_services_get_buzz_service(self);
+  gh_buzz_ui_set_service(window, service ? GH_BUZZ_SERVICE(service) : NULL,
+                        self->conversations, gh_account_store_get_account(self->account_store));
+}
+
+static void
+workspaces_changed(GhAppServices *self)
+{
+  for (GList *l = gtk_application_get_windows(self->app); l; l = l->next)
+    if (GH_IS_WINDOW(l->data))
+      sync_workspace_window(self, l->data);
+}
+
+static void
+workspaces_closing(GhAppServices *self)
+{
+  for (GList *l = gtk_application_get_windows(self->app); l; l = l->next)
+    if (GH_IS_WINDOW(l->data))
+      gh_buzz_ui_set_service(l->data, NULL, NULL, NULL);
+}
+
+#if GROUNDHOG_HAVE_CONVERSATION_INFO
+static gboolean
+show_relay_room_info(GhWindow *window, GhConversation *conversation, gpointer data)
+{
+  if (gh_buzz_ui_is_workspace_room(window, conversation))
+    return gh_buzz_ui_show_channel_info(window, conversation);
+  return gh_group_ui_show_info(window, conversation, data);
+}
+#endif
+#endif
+
 static gboolean
 account_store_init(GhAppServices *self, GError **error)
 {
@@ -855,6 +892,10 @@ account_store_init(GhAppServices *self, GError **error)
 #endif
 #endif
   self->account_store = gh_account_store_new(&config);
+#if GROUNDHOG_HAVE_GROUP_UI
+  g_signal_connect_swapped(self->account_store, "changed", G_CALLBACK(workspaces_changed), self);
+  g_signal_connect_swapped(self->account_store, "store-closing", G_CALLBACK(workspaces_closing), self);
+#endif
 #if GROUNDHOG_HAVE_SOCIAL_LISTS
   gh_social_lists_attach_store(self->social_lists, self->account_store);
 #if GROUNDHOG_HAVE_DRAFT_SYNC
@@ -883,6 +924,11 @@ account_store_init(GhAppServices *self, GError **error)
 static void
 account_store_teardown(GhAppServices *self)
 {
+#if GROUNDHOG_HAVE_GROUP_UI
+  workspaces_closing(self);
+  g_signal_handlers_disconnect_by_func(self->account_store, workspaces_changed, self);
+  g_signal_handlers_disconnect_by_func(self->account_store, workspaces_closing, self);
+#endif
 #if GROUNDHOG_HAVE_OUTBOX && (GROUNDHOG_HAVE_GROUP_UI || GROUNDHOG_HAVE_MLS_UI)
   g_signal_handlers_disconnect_by_func(self->account_store, on_roster_changed, self);
 #endif
@@ -2984,6 +3030,7 @@ gh_app_services_attach_window(GhAppServices *self, GhWindow *window)
     .load_older_data = self,
   };
   gh_group_ui_attach(window, &groups);
+  sync_workspace_window(self, window);
 #if GROUNDHOG_HAVE_MLS_UI
   /* Encrypted groups (qp24.13 part 2), only while the flag is on
    * (gh-features.h; the guard is gh_mls_ui_attach_if_enabled(), tested):
@@ -3020,7 +3067,7 @@ gh_app_services_attach_window(GhAppServices *self, GhWindow *window)
   }
 #endif
 #if GROUNDHOG_HAVE_CONVERSATION_INFO
-  gh_conversation_info_set_group_handler(window, gh_group_ui_show_info, NULL);
+  gh_conversation_info_set_group_handler(window, show_relay_room_info, NULL);
 #endif
 #endif
 #if GH_APP_CALL_UI

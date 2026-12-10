@@ -10,6 +10,8 @@
 #define RESPONSE_LIMIT (64 * 1024)
 #define INVITE_PREFIX "/invite/"
 
+G_DEFINE_QUARK(gh-buzz-http-error, gh_buzz_http_error)
+
 static gboolean
 valid_code(const gchar *code)
 {
@@ -197,19 +199,19 @@ post_error(GTask *task, GhNetHttpResponse *response, const gchar *body)
 {
   json_t *root = body ? json_loads(body, JSON_REJECT_DUPLICATES, NULL) : NULL;
   const gchar *code = json_string_value(json_object_get(root, "error"));
-  const gchar *message = "The Workspace did not accept this invite request";
+  GhBuzzHttpError refusal = GH_BUZZ_HTTP_ERROR_REFUSED;
   if (response->status == 429)
-    message = "The Workspace is rate limiting requests. Try again later";
+    refusal = GH_BUZZ_HTTP_ERROR_RATE_LIMITED;
   else if (g_strcmp0(code, "join_policy_not_configured") == 0 ||
            g_strcmp0(code, "join_policy_not_accepted") == 0)
-    message = "The Workspace policy changed. Review it before trying again";
+    refusal = GH_BUZZ_HTTP_ERROR_POLICY_CHANGED;
   else if (g_strcmp0(code, "invite_expired") == 0)
-    message = "This invite has expired";
+    refusal = GH_BUZZ_HTTP_ERROR_INVITE_EXPIRED;
   else if (g_strcmp0(code, "invite_exhausted") == 0)
-    message = "This invite has no uses left";
+    refusal = GH_BUZZ_HTTP_ERROR_INVITE_EXHAUSTED;
   else if (g_strcmp0(code, "invite_restricted") == 0 || g_strcmp0(code, "invite_owner_mismatch") == 0)
-    message = "This invite is not available to this account";
-  g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "%s", message);
+    refusal = GH_BUZZ_HTTP_ERROR_INVITE_RESTRICTED;
+  g_task_return_new_error(task, GH_BUZZ_HTTP_ERROR, refusal, "The Workspace did not accept the invite request");
   json_decref(root);
 }
 

@@ -46,6 +46,11 @@ data/ui/gh-report-dialog.blp
 data/ui/gh-requests-view.blp
 data/ui/gh-shortcuts-window.blp
 data/ui/gh-sidebar-page.blp
+data/ui/gh-buzz-workspaces-page.blp
+data/ui/gh-buzz-workspace-page.blp
+data/ui/gh-buzz-add-dialog.blp
+data/ui/gh-buzz-invite-dialog.blp
+src/ui/gh-buzz-ui.c
 data/ui/gh-voice-bubble.blp
 src/app/gh-account-controller.c
 src/app/gh-account-ui.c
