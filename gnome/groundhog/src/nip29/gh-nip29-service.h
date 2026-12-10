@@ -356,7 +356,7 @@ void gh_nip29_service_open_managed(GhNip29Service *, const gchar *url,
 GhNip29Room *gh_nip29_service_adopt_managed(GhNip29Service *, const gchar *url,
                                           guint64 generation, guint64 epoch,
                                           const gchar *metadata, const gchar *members,
-                                          GError **);
+                                          gboolean dm_visibility_ready, GError **);
 void gh_nip29_service_suspend_managed_room(GhNip29Service *, const gchar *url,
                                            const gchar *id);
 GhNip29Op *gh_nip29_service_join_managed(GhNip29Service *, const gchar *url,
@@ -364,6 +364,7 @@ GhNip29Op *gh_nip29_service_join_managed(GhNip29Service *, const gchar *url,
                                         const gchar *metadata, GError **);
 gboolean gh_nip29_room_get_buzz_access(GhNip29Room *);
 gboolean gh_nip29_room_get_buzz_read_only(GhNip29Room *);
+gboolean gh_nip29_room_get_buzz_dm(GhNip29Room *);
 /* "managed-auth-refused" (url, raw detail) is matched AUTH evidence. */
 G_END_DECLS
 #endif
