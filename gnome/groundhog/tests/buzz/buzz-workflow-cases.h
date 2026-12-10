@@ -1,6 +1,6 @@
 /* Included by test_nip29_service.c; uses the opt-in Buzz relay driver. */
 static NostrEvent *
-buzz_workflow_fixture(Nip29Relay *relay, gint kind, const gchar *key,
+buzz_workflow_fixture(Nip29Relay *relay, gint kind, gint64 at, const gchar *key,
                       gboolean marked, gboolean duplicate, const gchar *content)
 {
   NostrTags *tags = nostr_tags_new(0);
@@ -11,14 +11,12 @@ buzz_workflow_fixture(Nip29Relay *relay, gint kind, const gchar *key,
     nostr_tags_append(tags, nostr_tag_new("buzz:workflow", "true", NULL));
   if (duplicate)
     nostr_tags_append(tags, nostr_tag_new("buzz:workflow", "true", NULL));
-  if (!key)
-    return nip29_relay_sign(relay, kind, tags, content);
   NostrEvent *event = nostr_event_new();
   nostr_event_set_kind(event, kind);
-  nostr_event_set_created_at(event, nip29_now(relay));
+  nostr_event_set_created_at(event, at ? at : nip29_now(relay));
   nostr_event_set_content(event, content);
   nostr_event_set_tags(event, tags);
-  g_assert_cmpint(nostr_event_sign(event, key), ==, 0);
+  g_assert_cmpint(nostr_event_sign(event, key ? key : relay->sk), ==, 0);
   return event;
 }
 
@@ -104,10 +102,10 @@ buzz_test_workflow_output(void)
   g_assert_nonnull(model);
 
   const gchar *literal = "<b>literal workflow output</b>";
-  NostrEvent *output = buzz_workflow_fixture(&f.relay, 9, NULL, TRUE, FALSE, literal);
-  NostrEvent *lookalike = buzz_workflow_fixture(&f.relay, 9, gh_test_secret[KEY_BOB], TRUE, FALSE, literal);
-  NostrEvent *unmarked = buzz_workflow_fixture(&f.relay, 9, NULL, FALSE, FALSE, literal);
-  NostrEvent *duplicate = buzz_workflow_fixture(&f.relay, 9, NULL, TRUE, TRUE, literal);
+  NostrEvent *output = buzz_workflow_fixture(&f.relay, 9, 0, NULL, TRUE, FALSE, literal);
+  NostrEvent *lookalike = buzz_workflow_fixture(&f.relay, 9, 0, gh_test_secret[KEY_BOB], TRUE, FALSE, literal);
+  NostrEvent *unmarked = buzz_workflow_fixture(&f.relay, 9, 0, NULL, FALSE, FALSE, literal);
+  NostrEvent *duplicate = buzz_workflow_fixture(&f.relay, 9, 0, NULL, TRUE, TRUE, literal);
   g_autofree gchar *output_id = g_strdup(nip29_event_id(output));
   g_autofree gchar *lookalike_id = g_strdup(nip29_event_id(lookalike));
   g_autofree gchar *unmarked_id = g_strdup(nip29_event_id(unmarked));
@@ -123,7 +121,7 @@ buzz_test_workflow_output(void)
                                 46010, 46011, 46012 };
   g_autoptr(GPtrArray) forged_ids = g_ptr_array_new_with_free_func(g_free);
   for (guint i = 0; i < G_N_ELEMENTS(forged_kinds); i++) {
-    NostrEvent *forgery = buzz_workflow_fixture(&f.relay, forged_kinds[i], gh_test_secret[KEY_BOB],
+    NostrEvent *forgery = buzz_workflow_fixture(&f.relay, forged_kinds[i], 0, gh_test_secret[KEY_BOB],
                                                 TRUE, FALSE, "Forged workflow state");
     g_ptr_array_add(forged_ids, g_strdup(nip29_event_id(forgery)));
     g_autofree gchar *forgery_wire = nostr_event_serialize_compact(forgery);

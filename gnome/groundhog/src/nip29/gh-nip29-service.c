@@ -1331,6 +1331,18 @@ room_new_message(GhNip29Room *room, const gchar *json, GError **error)
     : gh_message_new_from_nip29_event(room->service->account, room_relay(room), json, error);
 }
 
+GhMessage *
+gh_nip29_room_decode_buzz_hit(GhNip29Room *room, const gchar *json)
+{
+  if (!room->service || !room->buzz_managed || !room->buzz_access)
+    return NULL;
+  g_autoptr(GhMessage) hit = room_new_message(room, json, NULL);
+  if (!hit || !gh_message_is_signed(hit) ||
+      g_strcmp0(gh_message_get_room_id(hit), room->room_id) != 0)
+    return NULL;
+  return g_steal_pointer(&hit);
+}
+
 static void
 room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json, gboolean backfill)
 {

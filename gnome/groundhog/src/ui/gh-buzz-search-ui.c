@@ -1,6 +1,7 @@
 #include "gh-buzz-search-ui.h"
 #include "gh-buzz-thread-ui.h"
 #include "gh-buzz-ui.h"
+#include "gh-message-row.h"
 
 #include <glib/gi18n.h>
 
@@ -129,12 +130,23 @@ search_done(GObject *source, GAsyncResult *result, gpointer data)
     gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
     gtk_label_set_lines(GTK_LABEL(label), 3);
     gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
-    gtk_widget_set_margin_start(label, 12);
-    gtk_widget_set_margin_end(label, 12);
-    gtk_widget_set_margin_top(label, 9);
-    gtk_widget_set_margin_bottom(label, 9);
+    GtkWidget *child = label;
+    if (gh_message_get_buzz_workflow_owner(hit)) {
+      g_autofree gchar *sender = gh_message_row_sender_name(hit);
+      GtkWidget *attribution = gtk_label_new(sender);
+      gtk_label_set_xalign(GTK_LABEL(attribution), 0);
+      gtk_label_set_ellipsize(GTK_LABEL(attribution), PANGO_ELLIPSIZE_END);
+      gtk_widget_add_css_class(attribution, "caption");
+      child = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+      gtk_box_append(GTK_BOX(child), attribution);
+      gtk_box_append(GTK_BOX(child), label);
+    }
+    gtk_widget_set_margin_start(child, 12);
+    gtk_widget_set_margin_end(child, 12);
+    gtk_widget_set_margin_top(child, 9);
+    gtk_widget_set_margin_bottom(child, 9);
     GtkWidget *row = gtk_list_box_row_new();
-    gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), label);
+    gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), child);
     g_object_set_data_full(G_OBJECT(row), "hit", g_object_ref(hit), g_object_unref);
     gtk_list_box_append(pane->list, row);
   }
