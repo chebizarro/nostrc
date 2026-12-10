@@ -56,6 +56,24 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
         </child>
         <child>
           <object class="AdwPreferencesGroup">
+            <property name="title" translatable="yes">Workspaces</property>
+            <property name="description" translatable="yes">These defaults apply only to workspaces you add after changing them.</property>
+            <child>
+              <object class="AdwSwitchRow" id="buzz_presence_default_row">
+                <property name="title" translatable="yes">Share Presence in New Workspaces</property>
+                <property name="subtitle" translatable="yes">Let the workspace know when you’re active</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="buzz_typing_default_row">
+                <property name="title" translatable="yes">Share Typing in New Workspaces</property>
+                <property name="subtitle" translatable="yes">Let people in a channel know when you’re typing</property>
+              </object>
+            </child>
+          </object>
+        </child>
+        <child>
+          <object class="AdwPreferencesGroup">
             <property name="title" translatable="yes">Web Content</property>
             <property name="description" translatable="yes">Nothing is loaded from the web unless you ask for it.</property>
             <child>

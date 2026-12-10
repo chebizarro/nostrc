@@ -472,7 +472,7 @@ add_clicked(GtkButton *button, Form *form)
   picker->parent = g_object_ref(form->dialog);
   picker->picker = ADW_DIALOG(adw_dialog_new());
   g_object_set_data_full(G_OBJECT(picker->picker), "picker", picker, picker_free);
-  adw_dialog_set_title(picker->picker, _("Add People"));
+  adw_dialog_set_title(picker->picker, _("Add to Channel"));
   adw_dialog_set_content_width(picker->picker, 380);
   adw_dialog_set_content_height(picker->picker, 420);
   AdwToolbarView *view = ADW_TOOLBAR_VIEW(adw_toolbar_view_new());
@@ -662,7 +662,7 @@ gh_buzz_admin_ui_settings(GhWindow *window, GhBuzzWorkspace *workspace, GhNip29R
     adw_preferences_group_add(group, row);
   }
   group = OBJ(builder, ADW_PREFERENCES_GROUP, "actions");
-  form->add = action(group, _("_Add People…"), G_CALLBACK(add_clicked), form);
+  form->add = action(group, _("_Add to Channel…"), G_CALLBACK(add_clicked), form);
   form->archive = action(group, _("_Archive…"), G_CALLBACK(archive_clicked), form);
   form->delete = action(group, _("_Delete Channel…"), G_CALLBACK(delete_clicked), form);
   gtk_widget_add_css_class(form->delete, "destructive-action");

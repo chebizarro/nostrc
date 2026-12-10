@@ -159,6 +159,19 @@ gchar *gh_message_nip29_room_id(const gchar *relay_url, const gchar *group_id);
 /* Splits a NIP-29 room id; FALSE when room_id is not one. */
 gboolean gh_message_nip29_room_split(const gchar *room_id, gchar **relay_url,
                                      gchar **group_id);
+/* Managed room only. Callers must bind the verified envelope to their room. */
+GhMessage *gh_message_new_from_buzz_event(const gchar *account, const gchar *relay,
+                                         const gchar *json, GError **error);
+gboolean gh_message_is_buzz(GhMessage *self);
+gboolean gh_message_is_buzz_rich(GhMessage *self);
+/* Explicit history fetch, not a live arrival or a read-through intent. */
+void gh_message_mark_buzz_history(GhMessage *self);
+gboolean gh_message_is_buzz_history(GhMessage *self);
+const gchar *gh_message_get_buzz_parent(GhMessage *self);
+const gchar *gh_message_get_buzz_root(GhMessage *self);
+gboolean gh_message_is_buzz_top_level(GhMessage *self);
+const gchar *gh_message_get_thread_reply_label_id(GhMessage *self, const gchar *root);
+
 /* TRUE for a NIP-29 group event (gh_message_new_from_nip29_event()). */
 gboolean gh_message_is_nip29(GhMessage *self);
 /* The group id and its relay; NULL for a NIP-17 message. */

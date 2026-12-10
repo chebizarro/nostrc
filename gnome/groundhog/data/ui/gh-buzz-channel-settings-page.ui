@@ -41,7 +41,7 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
             </child>
             <child>
               <object class="AdwPreferencesGroup" id="members">
-                <property name="title" translatable="yes">People</property>
+                <property name="title" translatable="yes">Channel Members</property>
               </object>
             </child>
             <child>

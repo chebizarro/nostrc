@@ -112,6 +112,14 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
     </property>
   </object>
   <menu id="menu">
+    <item>
+      <attribute name="label" translatable="yes">Members</attribute>
+      <attribute name="action">buzz.members</attribute>
+    </item>
+    <item>
+      <attribute name="label" translatable="yes">Workspace Info</attribute>
+      <attribute name="action">buzz.info</attribute>
+    </item>
     <section>
       <item>
         <attribute name="label" translatable="yes">_Remove Workspace…</attribute>

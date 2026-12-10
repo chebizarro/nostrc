@@ -364,6 +364,15 @@ GhNip29Op *gh_nip29_service_join_managed(GhNip29Service *, const gchar *url,
                                         guint64 generation, guint64 epoch,
                                         const gchar *metadata, GError **);
 gboolean gh_nip29_room_get_buzz_access(GhNip29Room *);
+/* Room-local thread APIs. List returns the root first, then chronological
+ * descendants; when missing, the root has no row in the result. */
+GhMessage *gh_nip29_room_get_thread_message(GhNip29Room *, const gchar *id, GError **);
+GPtrArray *gh_nip29_room_list_thread(GhNip29Room *, const gchar *root, gboolean *partial, GError **);
+void gh_nip29_room_load_thread_async(GhNip29Room *, const gchar *root, GCancellable *,
+                                      GAsyncReadyCallback, gpointer);
+gboolean gh_nip29_room_load_thread_finish(GhNip29Room *, GAsyncResult *, GError **);
+GhNip29Op *gh_nip29_room_send_thread_reply(GhNip29Room *, const gchar *root, const gchar *parent,
+                                           const gchar *text, gboolean broadcast, GError **);
 gboolean gh_nip29_room_get_buzz_read_only(GhNip29Room *);
 /* Only returns snapshots from an admitted, currently accessible managed room. */
 NostrEvent *gh_nip29_room_dup_buzz_snapshot(GhNip29Room *, gint kind);

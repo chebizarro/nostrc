@@ -137,6 +137,44 @@ fail:
   return message;
 }
 
+/* The root is not a stored column. Inspect only this room's signed envelopes
+ * to recover explicit root links whose immediate parent may be unavailable. */
+GPtrArray *
+gh_store_nip29_list_buzz_root_links(GhStore *store, gint64 room, const gchar *root,
+                                   guint limit, GError **error)
+{
+  if (!root || !*root || limit == 0 || limit > MAX_PAGE)
+    return NULL;
+  g_autoptr(GPtrArray) messages = g_ptr_array_new_with_free_func((GDestroyNotify)gh_store_nip29_buzz_message_free);
+  sqlite3_stmt *stmt = prepare(store, BUZZ_MESSAGES
+    "AND m.social_hidden=0 "
+    "AND instr(lower(m.raw_json), ?2)>0 AND EXISTS ("
+    "SELECT 1 FROM json_each(m.raw_json, '$.tags') t "
+    "WHERE lower(json_extract(t.value, '$[0]'))='e' "
+    "AND lower(json_extract(t.value, '$[1]'))=?2 "
+    "AND (lower(json_extract(t.value, '$[3]'))='root' OR "
+    "(m.buzz_thread_parent IS NULL AND lower(json_extract(t.value, '$[3]'))='reply'))) "
+    "ORDER BY m.backend_msg_id LIMIT ?3", error);
+  if (!stmt)
+    return NULL;
+  BIND(sqlite3_bind_int64(stmt, 1, room));
+  BIND(bind_text(stmt, 2, root));
+  BIND(sqlite3_bind_int(stmt, 3, limit));
+  for (;;) {
+    gboolean row;
+    if (!step_row(store, stmt, &row, "Listing Buzz root links", error))
+      goto fail;
+    if (!row) {
+      sqlite3_finalize(stmt);
+      return g_steal_pointer(&messages);
+    }
+    g_ptr_array_add(messages, buzz_message_row(stmt));
+  }
+fail:
+  sqlite3_finalize(stmt);
+  return NULL;
+}
+
 GPtrArray *
 gh_store_nip29_list_buzz_children(GhStore *store, gint64 room, const gchar *parent,
                                 const gchar *after, guint limit, gboolean *more, GError **error)
@@ -568,6 +606,43 @@ delegate_has_rumor(gpointer data, const gchar *event_id)
   return FALSE;
 }
 
+/* An outbox template has no signature. Upgrade only that local placeholder
+ * when a verified event with the same room and id is actually received. */
+static gboolean
+confirm_buzz_echo(GhStore *store, gint64 row, const GhStoreMessage *message, GError **error)
+{
+  sqlite3_stmt *stmt = prepare(store,
+    "UPDATE messages SET raw_json=?2 WHERE id=?1 AND COALESCE(json_extract(raw_json,'$.sig'),'')=''", error);
+  if (!stmt)
+    return FALSE;
+  BIND(sqlite3_bind_int64(stmt, 1, row));
+  BIND(bind_text(stmt, 2, message->raw_json));
+  gboolean ok = step_done(store, stmt, "Confirming a Buzz echo", error);
+  sqlite3_finalize(stmt);
+  return ok;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
+/* Thread history is inserted outside arrival order. This sentinel, set only
+ * on a new row in the same transaction, survives future recounts and restore
+ * without moving either read frontier or changing any existing sequence. */
+static gboolean
+mark_thread_history(GhStore *store, gint64 row, GError **error)
+{
+  sqlite3_stmt *stmt = prepare(store, "UPDATE messages SET seq=-1 WHERE id=?1", error);
+  if (!stmt)
+    return FALSE;
+  BIND(sqlite3_bind_int64(stmt, 1, row));
+  gboolean ok = step_done(store, stmt, "Listing a historical thread message", error);
+  sqlite3_finalize(stmt);
+  return ok;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
 /* T-admit of one group event (see the header). */
 static gboolean
 delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
@@ -594,8 +669,10 @@ delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
     .direction = own ? GH_STORE_DIRECTION_OUT : GH_STORE_DIRECTION_IN,
     .body = gh_message_get_content(message),
     .raw_json = gh_message_get_rumor_json(message),
+    .buzz_thread_parent = gh_message_get_buzz_parent(message),
+    .reply_to = gh_message_is_buzz(message) ? gh_message_get_reply_to_id(message) : NULL,
     .expires_at = gh_message_get_expires_at(message),
-    .unread = !own && disposition == GH_MESSAGE_INCLUDE,
+    .unread = !own && !gh_message_is_buzz_history(message) && disposition == GH_MESSAGE_INCLUDE,
     .social_hidden = disposition == GH_MESSAGE_HIDE_RETAIN,
     .drop = disposition == GH_MESSAGE_DROP,
     .request_state = GH_STORE_REQUEST_ACCEPTED,
@@ -614,9 +691,15 @@ delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
       !message_row(store, conversation_id, m.backend_msg_id, &row, error))
     goto fail;
   if (found && row > 0) {
+    if (result == GH_STORE_ADMIT_STORED && gh_message_is_buzz_history(message) &&
+        !mark_thread_history(store, row, error))
+      goto fail;
+    if (commit->duplicate && own && gh_message_is_buzz(message) && gh_message_is_signed(message) &&
+        !confirm_buzz_echo(store, row, &m, error))
+      goto fail;
     /* An own event: its local echo reads what arrived before it; one another
      * device posted (first delivered now) moves the reply boundary. */
-    GhStoreReadMove move = !own ? GH_STORE_READ_RECOUNT
+    GhStoreReadMove move = (!own || gh_message_is_buzz_history(message)) ? GH_STORE_READ_RECOUNT
                            : !wrap_id ? GH_STORE_READ_LISTED
                            : result == GH_STORE_ADMIT_STORED ? GH_STORE_READ_REPLY
                            : GH_STORE_READ_RECOUNT;
@@ -625,7 +708,7 @@ delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
         (disposition == GH_MESSAGE_INCLUDE &&
          !update_read_state(store, conversation_id, move, row, seq, &commit->unread, error)))
       goto fail;
-    commit->seq = seq;
+    commit->seq = MAX(seq, 0);
     commit->hidden = disposition != GH_MESSAGE_INCLUDE;
   } else {
     commit->hidden = TRUE; /* seen only: expired, forgotten room, purged */
@@ -699,6 +782,27 @@ typedef struct {
 /* Lists a page of a stored group room: its newest messages (conversation
  * NULL) or those before the listed room's floor, as gh-store-conversations.c
  * does for NIP-17 rooms. */
+static GhMessage *
+restore_message(GhStoreNip29 *self, const gchar *relay_url, sqlite3_stmt *stmt,
+                int json_column, int managed_column, int seq_column, int kind_column, GError **error)
+{
+  const gchar *json = (const gchar *)sqlite3_column_text(stmt, json_column);
+  gint kind = sqlite3_column_int(stmt, kind_column);
+  gboolean buzz = sqlite3_column_int(stmt, managed_column) && !(kind >= 10 && kind <= 12);
+  GhMessage *message = buzz ? gh_message_new_from_buzz_event(self->account, relay_url, json, error)
+                           : gh_message_new_from_nip29_event(self->account, relay_url, json, error);
+  if (message) {
+    gint64 seq = sqlite3_column_int64(stmt, seq_column);
+    if (buzz && seq < 0)
+      gh_message_mark_buzz_history(message);
+    gh_message_set_seq(message, (guint64)MAX(seq, 0));
+  }
+  return message;
+}
+
+#define MANAGED_ROOM_SQL "EXISTS (SELECT 1 FROM nip29_groups g " \
+  "JOIN buzz_workspaces w USING(relay_url) WHERE g.conversation_id=?1) "
+
 static gboolean
 restore_room(GhStoreNip29 *self, GhConversationStore *model, gint64 conversation_id,
              const gchar *room_id, GhConversation *conversation, guint limit,
@@ -724,7 +828,8 @@ restore_room(GhStoreNip29 *self, GhConversationStore *model, gint64 conversation
     cursor.id = g_strdup(floor_id);
   }
   stmt = prepare(store,
-    "SELECT created_at, backend_msg_id, raw_json, expires_at, seq FROM messages "
+    "SELECT created_at, backend_msg_id, raw_json, expires_at, seq, kind, " MANAGED_ROOM_SQL
+    "FROM messages "
     "WHERE conversation_id = ?1 AND social_hidden = 0 AND (?2 = 0 OR created_at < ?3 OR "
     "(created_at = ?3 AND backend_msg_id < ?4)) "
     "ORDER BY created_at DESC, backend_msg_id DESC LIMIT ?5", error);
@@ -758,15 +863,13 @@ restore_room(GhStoreNip29 *self, GhConversationStore *model, gint64 conversation
       if (expires_at > 0 && expires_at <= now)
         continue;
       g_autoptr(GError) bad = NULL;
-      GhMessage *message = gh_message_new_from_nip29_event(self->account, relay_url,
-        (const gchar *)sqlite3_column_text(stmt, 2), &bad);
+      GhMessage *message = restore_message(self, relay_url, stmt, 2, 6, 4, 5, &bad);
       if (!message || g_strcmp0(gh_message_get_room_id(message), room_id) != 0) {
         g_warning("Groundhog skipped a stored group message that failed verification: %s",
                   bad ? bad->message : "it belongs to another group");
         g_clear_object(&message);
         continue;
       }
-      gh_message_set_seq(message, (guint64)MAX(sqlite3_column_int64(stmt, 4), 0));
       g_ptr_array_add(messages, message);
     }
   } while (!conversation && messages->len == 0 && more);
@@ -944,7 +1047,8 @@ gh_store_nip29_load_newer(GhStoreNip29 *self, GhConversation *conversation, guin
   GhStore *store = self->store;
   g_autoptr(GPtrArray) messages = g_ptr_array_new_with_free_func(g_object_unref);
   sqlite3_stmt *stmt = prepare(store,
-    "SELECT raw_json, expires_at, seq FROM messages WHERE conversation_id = ?1 AND social_hidden = 0 "
+    "SELECT raw_json, expires_at, seq, kind, " MANAGED_ROOM_SQL
+    "FROM messages WHERE conversation_id = ?1 AND social_hidden = 0 "
     "AND (created_at > ?2 OR (created_at = ?2 AND backend_msg_id > ?3)) "
     "ORDER BY created_at ASC, backend_msg_id ASC", error);
   if (!stmt)
@@ -968,15 +1072,13 @@ gh_store_nip29_load_newer(GhStoreNip29 *self, GhConversation *conversation, guin
     if (expires_at > 0 && expires_at <= now)
       continue;
     g_autoptr(GError) bad = NULL;
-    GhMessage *message = gh_message_new_from_nip29_event(self->account, relay_url,
-      (const gchar *)sqlite3_column_text(stmt, 0), &bad);
+    GhMessage *message = restore_message(self, relay_url, stmt, 0, 4, 2, 3, &bad);
     if (!message || g_strcmp0(gh_message_get_room_id(message), room_id) != 0) {
       g_warning("Groundhog skipped a stored group message that failed verification: %s",
                 bad ? bad->message : "it belongs to another group");
       g_clear_object(&message);
       continue;
     }
-    gh_message_set_seq(message, (guint64)MAX(sqlite3_column_int64(stmt, 2), 0));
     g_ptr_array_add(messages, message);
   }
   sqlite3_finalize(stmt);

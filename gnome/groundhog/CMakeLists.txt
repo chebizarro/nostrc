@@ -631,13 +631,16 @@ else()
 endif()
 # --- end G11 ---
 
-# Internal GTK-free Buzz wire codec; no production consumer in W0.
+# Internal GTK-free Buzz wire codec.
 if (TARGET nostr)
   pkg_check_modules(GROUNDHOG_BUZZ REQUIRED IMPORTED_TARGET glib-2.0>=2.66 jansson>=2.9)
   add_library(groundhog-buzz-wire STATIC src/buzz/gh-buzz-wire.c)
   target_include_directories(groundhog-buzz-wire PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/buzz)
   target_link_libraries(groundhog-buzz-wire PUBLIC nostr PkgConfig::GROUNDHOG_BUZZ)
   target_compile_options(groundhog-buzz-wire PRIVATE -Wall -Wextra -Werror)
+  if (TARGET groundhog-conversations)
+    target_link_libraries(groundhog-conversations PRIVATE groundhog-buzz-wire)
+  endif()
   if (BUILD_TESTING)
     add_executable(test-groundhog-buzz-wire tests/buzz/test_buzz_wire.c)
     target_link_libraries(test-groundhog-buzz-wire PRIVATE groundhog-buzz-wire)
@@ -2274,7 +2277,7 @@ if (TARGET groundhog-nip29 AND TARGET groundhog-store AND TARGET groundhog-auth-
   set(GROUNDHOG_NIP29_SERVICE_SOURCES src/nip29/gh-nip29-service.c src/nip29/gh-nip29-outbox.c
     src/nip29/gh-nip29-group-list.c src/store/gh-store-nip29.c
     src/buzz/gh-buzz-service.c src/buzz/gh-buzz-workspace.c src/buzz/gh-buzz-http.c
-    src/buzz/gh-buzz-dm.c src/buzz/gh-buzz-admin.c)
+    src/buzz/gh-buzz-dm.c src/buzz/gh-buzz-presence.c src/buzz/gh-buzz-admin.c)
   add_library(groundhog-nip29-service STATIC ${GROUNDHOG_NIP29_SERVICE_SOURCES})
   target_include_directories(groundhog-nip29-service PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nip29 ${CMAKE_CURRENT_SOURCE_DIR}/src/store)
@@ -3029,7 +3032,9 @@ if (TARGET groundhog-nip29-service AND TARGET groundhog-conversation-ui AND
   if (TARGET groundhog-account-store AND GROUNDHOG_OUTBOX_SOURCES AND
       TARGET groundhog-new-message)
     # Beside gh-send-ui.c (G13), whose delegate it sets.
-    add_library(groundhog-buzz-ui STATIC src/ui/gh-buzz-ui.c src/ui/gh-buzz-dm-ui.c src/ui/gh-buzz-admin-ui.c)
+    add_library(groundhog-buzz-ui STATIC src/ui/gh-buzz-ui.c
+      src/ui/gh-buzz-dm-ui.c src/ui/gh-buzz-presence-ui.c src/ui/gh-buzz-thread-ui.c
+      src/ui/gh-buzz-admin-ui.c)
     target_link_libraries(groundhog-buzz-ui PUBLIC groundhog-group-ui)
     target_compile_options(groundhog-buzz-ui PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(groundhog PRIVATE groundhog-buzz-ui)

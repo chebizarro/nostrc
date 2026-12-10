@@ -1,7 +1,9 @@
 #include "gh-buzz-ui.h"
+#include "gh-buzz-presence-ui.h"
 #include "gh-buzz-dm-ui.h"
 #include "gh-buzz-admin-ui.h"
 #include "gh-buzz-admin.h"
+#include "gh-buzz-thread-ui.h"
 
 #include "gh-conversation-list.h"
 #include "gh-link-policy.h"
@@ -20,7 +22,7 @@ typedef struct {
   gchar *account;
   GWeakRef dialog;
   GhNip29Room *room;
-  GhBuzzWorkspace *room_workspace;
+  GhBuzzWorkspace *room_workspace, *ephemeral;
 } Ui;
 
 typedef struct {
@@ -97,6 +99,9 @@ ui_free(gpointer data)
 {
   Ui *ui = data;
   g_weak_ref_clear(&ui->dialog);
+  if (ui->ephemeral)
+    gh_buzz_workspace_select_ephemeral(ui->ephemeral, FALSE, FALSE, NULL, FALSE);
+  g_clear_object(&ui->ephemeral);
   g_clear_object(&ui->room_workspace);
   g_clear_object(&ui->room);
   g_object_unref(ui->conversations);
@@ -183,6 +188,7 @@ close_dialog(GhWindow *window)
   g_autoptr(AdwDialog) dialog = ui ? g_weak_ref_get(&ui->dialog) : NULL;
   if (dialog) {
     g_weak_ref_set(&ui->dialog, NULL);
+    gh_buzz_thread_ui_cancel(dialog);
     adw_dialog_force_close(dialog);
   }
 }
@@ -236,6 +242,59 @@ ready(Page *p)
 }
 
 static void
+sync_typing(GhWindow *window)
+{
+  Ui *ui = ui_of(window);
+  guint n = ui && ui->ephemeral && ui->room && ui->room_workspace == ui->ephemeral
+    ? gh_buzz_workspace_typing_count(ui->ephemeral, NULL) : 0;
+  g_autofree gchar *text = n == 1 ? g_strdup(_("Someone is typing…")) :
+    n > 1 ? g_strdup_printf(ngettext("%u person is typing…", "%u people are typing…", n), n) : NULL;
+  gh_content_page_set_workspace_typing(gh_window_get_content(window), text);
+}
+
+static void
+sync_ephemeral_ui(GhWindow *window)
+{
+  Ui *ui = ui_of(window);
+  if (!ui)
+    return;
+  GhSidebarPage *sidebar = gh_window_get_sidebar(window);
+  AdwNavigationPage *visible = adw_navigation_view_get_visible_page(
+    gh_sidebar_page_get_navigation(sidebar));
+  Page *page = visible ? page_of(visible) : NULL;
+  GhBuzzWorkspace *workspace = page ? page->workspace : gh_buzz_presence_ui_page_workspace(visible);
+  GhContentPage *content = gh_window_get_content(window);
+  gboolean channel = ui->room && ui->room_workspace == workspace &&
+    gh_nip29_room_get_buzz_access(ui->room) && gh_content_page_get_conversation_shown(content);
+  if (!gtk_widget_get_mapped(GTK_WIDGET(window)))
+    workspace = NULL;
+  if (ui->ephemeral != workspace) {
+    if (ui->ephemeral) {
+      g_signal_handlers_disconnect_by_func(ui->ephemeral, sync_typing, window);
+      gh_buzz_workspace_select_ephemeral(ui->ephemeral, FALSE, FALSE, NULL, FALSE);
+    }
+    g_set_object(&ui->ephemeral, workspace);
+    if (workspace)
+      g_signal_connect_object(workspace, "ephemeral-changed", G_CALLBACK(sync_typing),
+                              window, G_CONNECT_SWAPPED);
+  }
+  if (workspace)
+    gh_buzz_workspace_select_ephemeral(workspace, TRUE, gtk_window_is_active(GTK_WINDOW(window)),
+      channel ? gh_nip29_room_get_group_id(ui->room) : NULL,
+      channel && !gh_nip29_room_get_buzz_read_only(ui->room));
+  sync_typing(window);
+}
+
+static void
+composer_activity(GhWindow *window)
+{
+  Ui *ui = ui_of(window);
+  if (ui && ui->room && ui->ephemeral && ui->room_workspace == ui->ephemeral &&
+      gh_nip29_room_get_buzz_access(ui->room) && !gh_nip29_room_get_buzz_read_only(ui->room))
+    gh_buzz_workspace_user_activity(ui->ephemeral);
+}
+
+static void
 sync_room(GhWindow *window)
 {
   Ui *ui = ui_of(window);
@@ -258,6 +317,25 @@ sync_room(GhWindow *window)
   set_banner(gh_content_page_get_workspace_banner(gh_window_get_content(window)),
              gh_nip29_room_get_buzz_read_only(ui->room) ? _("This channel is read-only") : NULL,
              NULL, NULL);
+  sync_ephemeral_ui(window);
+}
+
+static void
+open_thread(GSimpleAction *action, GVariant *target, gpointer data)
+{
+  (void)action;
+  GhWindow *window = data;
+  Ui *ui = ui_of(window);
+  const gchar *room_id, *root;
+  g_variant_get(target, "(&s&s)", &room_id, &root);
+  GhConversation *selected = gh_sidebar_page_get_selected(gh_window_get_sidebar(window));
+  if (!ui || !ui->room || !selected || !gh_nip29_room_get_buzz_access(ui->room) ||
+      g_strcmp0(room_id, gh_nip29_room_get_room_id(ui->room)) ||
+      g_strcmp0(room_id, gh_conversation_get_room_id(selected)))
+    return;
+  AdwDialog *dialog = gh_buzz_thread_ui_new(ui->room, selected, root);
+  g_object_set_data(G_OBJECT(dialog), "gh-workspace-thread-dialog", GINT_TO_POINTER(1));
+  present_dialog(window, dialog);
 }
 
 static void
@@ -265,6 +343,9 @@ clear_room(GhWindow *window)
 {
   Ui *ui = ui_of(window);
   if (ui->room) {
+    g_autoptr(AdwDialog) dialog = g_weak_ref_get(&ui->dialog);
+    if (dialog && g_object_get_data(G_OBJECT(dialog), "gh-workspace-thread-dialog"))
+      close_dialog(window);
     g_signal_handlers_disconnect_by_func(ui->room, sync_room, window);
     g_signal_handlers_disconnect_by_func(ui->room_workspace, sync_room, window);
     g_clear_object(&ui->room);
@@ -272,6 +353,7 @@ clear_room(GhWindow *window)
   }
   gh_content_page_set_workspace_dm_privacy(gh_window_get_content(window), NULL);
   set_banner(gh_content_page_get_workspace_banner(gh_window_get_content(window)), NULL, NULL, NULL);
+  sync_ephemeral_ui(window);
 }
 
 static void
@@ -905,6 +987,9 @@ page_action(GSimpleAction *action, GVariant *parameter, gpointer data)
     show_workspace(window, p->workspace, TRUE, NULL);
   else if (g_str_equal(name, "new-channel"))
     gh_buzz_admin_ui_create(window, p->workspace);
+  else if (g_str_equal(name, "members") || g_str_equal(name, "info"))
+    adw_navigation_view_push(gh_sidebar_page_get_navigation(gh_window_get_sidebar(window)),
+                             gh_buzz_presence_ui_page(p->workspace, g_str_equal(name, "members")));
   else if (g_str_equal(name, "refresh"))
     refresh(page);
   else if (g_str_equal(name, "lookup"))
@@ -951,6 +1036,7 @@ show_workspace(GhWindow *window, GhBuzzWorkspace *workspace, gboolean browser, c
     { .name = "lookup", .activate = page_action }, { .name = "cancel", .activate = page_action },
     { .name = "retry", .activate = page_action }, { .name = "invite", .activate = page_action },
     { .name = "remove", .activate = page_action },
+    { .name = "members", .activate = page_action }, { .name = "info", .activate = page_action },
   };
   g_action_map_add_action_entries(G_ACTION_MAP(p->actions), actions, G_N_ELEMENTS(actions), page);
   gtk_widget_insert_action_group(GTK_WIDGET(page), "buzz", G_ACTION_GROUP(p->actions));
@@ -1113,6 +1199,7 @@ navigation_changed(GhWindow *window)
   if (ui_of(window)->room)
     gh_sidebar_page_set_panel_selection(sidebar, NULL);
   close_dialog(window);
+  sync_ephemeral_ui(window);
 }
 
 static void
@@ -1130,6 +1217,7 @@ page_popped(AdwNavigationView *navigation, AdwNavigationPage *page, GhWindow *wi
 static void
 window_unmapped(GhWindow *window)
 {
+  sync_ephemeral_ui(window);
   close_dialog(window);
   GhSidebarPage *sidebar = gh_window_get_sidebar(window);
   if (adw_navigation_view_find_page(gh_sidebar_page_get_navigation(sidebar), "workspaces"))
@@ -1145,7 +1233,12 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
     return;
   GhSidebarPage *sidebar = gh_window_get_sidebar(window);
   AdwNavigationView *navigation = gh_sidebar_page_get_navigation(sidebar);
+  GhContentPage *content = gh_window_get_content(window);
+  GhComposer *composer = gh_content_page_get_composer(content);
   if (ui) {
+    g_signal_handlers_disconnect_by_func(window, sync_ephemeral_ui, window);
+    g_signal_handlers_disconnect_by_func(gh_content_page_get_stack(content), sync_ephemeral_ui, window);
+    g_signal_handlers_disconnect_by_func(composer, composer_activity, window);
     close_dialog(window);
     gh_sidebar_page_set_panel_selection(sidebar, NULL);
     clear_room(window);
@@ -1160,6 +1253,10 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
     gh_conversation_list_set_visibility_filter(window, NULL);
     g_action_map_remove_action(G_ACTION_MAP(window), "workspaces");
     g_action_map_remove_action(G_ACTION_MAP(window), "add-workspace");
+    g_action_map_remove_action(G_ACTION_MAP(window), "buzz-thread");
+    if (ui->ephemeral)
+      g_signal_handlers_disconnect_by_func(ui->ephemeral, sync_typing, window);
+    gh_content_page_set_workspace_typing(content, NULL);
     g_object_set_data(G_OBJECT(window), UI_DATA, NULL);
   }
   if (!service || !conversations || !account)
@@ -1173,6 +1270,7 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
   const GActionEntry actions[] = {
     { .name = "workspaces", .activate = window_action },
     { .name = "add-workspace", .activate = window_action },
+    { .name = "buzz-thread", .activate = open_thread, .parameter_type = "(ss)" },
   };
   g_action_map_add_action_entries(G_ACTION_MAP(window), actions, G_N_ELEMENTS(actions), window);
   g_autoptr(GtkCustomFilter) filter = gtk_custom_filter_new(flat_conversation,
@@ -1186,5 +1284,11 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
                           G_CONNECT_SWAPPED);
   g_signal_connect_object(navigation, "popped", G_CALLBACK(page_popped), window, 0);
   g_signal_connect(window, "unmap", G_CALLBACK(window_unmapped), NULL);
+  g_signal_connect_swapped(window, "notify::is-active", G_CALLBACK(sync_ephemeral_ui), window);
+  g_signal_connect_swapped(window, "map", G_CALLBACK(sync_ephemeral_ui), window);
+  g_signal_connect_object(gh_content_page_get_stack(content), "notify::visible-child", G_CALLBACK(sync_ephemeral_ui),
+                          window, G_CONNECT_SWAPPED);
+  g_signal_connect_object(composer, "user-activity", G_CALLBACK(composer_activity),
+                          window, G_CONNECT_SWAPPED);
   gh_sidebar_page_set_workspaces_available(sidebar, TRUE);
 }

@@ -1,5 +1,4 @@
 /* Opt-in channel commands; the generic NIP-29 replacement rule stays intact. */
-G_DEFINE_AUTOPTR_CLEANUP_FUNC(NostrEvent, nostr_event_free)
 static void
 buzz_admin_notice(Nip29Relay *relay, gint kind, const gchar *id, const gchar *actor)
 {
@@ -57,13 +56,13 @@ buzz_admin_handle(Nip29Relay *relay, SoupWebsocketConnection *connection, NostrE
   gint kind = nostr_event_get_kind(event);
   if (kind != 9000 && kind != 9001 && kind != 9002 && kind != 9007 && kind != 9008)
     return FALSE;
-  g_autoptr(NostrEvent) owned = event;
   const gchar *id = nip29_tag_value(event, "h");
   const gchar *actor = nostr_event_get_pubkey(event);
   g_assert_nonnull(id);
   g_assert_true(g_uuid_string_is_valid(id));
   if (relay->buzz_admin_refusal) {
     buzz_admin_answer(relay, connection, event, FALSE, relay->buzz_admin_refusal);
+    nostr_event_free(event);
     return TRUE;
   }
   Nip29TestGroup *group = g_hash_table_lookup(relay->groups, id);
@@ -73,6 +72,7 @@ buzz_admin_handle(Nip29Relay *relay, SoupWebsocketConnection *connection, NostrE
     if (g_strcmp0(name, "Duplicate") == 0) {
       buzz_admin_answer(relay, connection, event, FALSE,
                         "invalid: an open channel named \"Duplicate\" already exists");
+      nostr_event_free(event);
       return TRUE;
     }
     group = nip29_add_group(relay, id, name);
@@ -146,5 +146,6 @@ buzz_admin_handle(Nip29Relay *relay, SoupWebsocketConnection *connection, NostrE
         buzz_admin_notice(relay, 44100, id, actor);
     }
   }
+  nostr_event_free(event);
   return TRUE;
 }

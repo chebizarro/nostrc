@@ -158,6 +158,8 @@ typedef struct {
   GBytes *bytes;
   guint64 generation;
   gboolean age;
+  GAsyncReadyCallback received;
+  gsize response_limit;
 } Claim;
 
 static void
@@ -237,7 +239,7 @@ claim_received(GObject *source, GAsyncResult *result, gpointer data)
 }
 
 static void
-claim_signed(GObject *source, GAsyncResult *result, gpointer data)
+post_signed(GObject *source, GAsyncResult *result, gpointer data)
 {
   (void)source;
   g_autoptr(GTask) task = data;
@@ -267,29 +269,29 @@ claim_signed(GObject *source, GAsyncResult *result, gpointer data)
     return;
   }
   gh_net_http_post_json_async(g_task_get_source_object(task), c->url, c->bytes, header,
-                             RESPONSE_LIMIT, g_task_get_cancellable(task), claim_received,
+                             c->response_limit, g_task_get_cancellable(task), c->received,
                              g_object_ref(task));
   free(header);
 }
 
 static void
-sign_claim(GTask *task, const gchar *receipt)
+sign_post(GTask *task, const gchar *path, gchar *body)
 {
+  g_autofree gchar *owned_body = body;
   Claim *c = g_task_get_task_data(task);
   if (!claim_current(task))
     return;
   g_autoptr(GError) error = NULL;
-  c->url = endpoint(c->relay, "/api/invites/claim", &error);
+  c->url = endpoint(c->relay, path, &error);
   if (!c->url) {
     g_task_return_error(task, g_steal_pointer(&error));
     return;
   }
-  gchar *body = gh_buzz_wire_claim(c->code, receipt);
   if (!body) {
-    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid invite request");
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid Workspace request");
     return;
   }
-  c->bytes = g_bytes_new_take(body, strlen(body));
+  c->bytes = g_bytes_new_take(g_steal_pointer(&owned_body), strlen(body));
   c->hash = g_compute_checksum_for_bytes(G_CHECKSUM_SHA256, c->bytes);
   NostrEvent *event = nostr_nip98_create_auth_event(c->url, "POST", c->hash);
   gchar *wire = NULL;
@@ -308,8 +310,17 @@ sign_claim(GTask *task, const gchar *receipt)
     return;
   }
   gh_account_controller_sign_with_cancellable_async(c->accounts, wire,
-    g_task_get_cancellable(task), claim_signed, g_object_ref(task));
+    g_task_get_cancellable(task), post_signed, g_object_ref(task));
   free(wire);
+}
+
+static void
+sign_claim(GTask *task, const gchar *receipt)
+{
+  Claim *c = g_task_get_task_data(task);
+  c->received = claim_received;
+  c->response_limit = RESPONSE_LIMIT;
+  sign_post(task, "/api/invites/claim", gh_buzz_wire_claim(c->code, receipt));
 }
 
 static void
@@ -397,4 +408,73 @@ gboolean
 gh_buzz_http_claim_finish(GAsyncResult *result, GError **error)
 {
   return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+static void
+presence_received(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GTask) task = data;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNetHttpResponse) response =
+    gh_net_http_post_json_finish(GH_NET_HTTP(source), result, &error);
+  if (!claim_current(task))
+    return;
+  if (!response) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  g_autofree gchar *body = json_body(response->body);
+  json_auto_t *root = response->status == 200 && body
+    ? json_loads(body, JSON_REJECT_DUPLICATES, NULL) : NULL;
+  if (!json_is_array(root) || json_array_size(root) > GH_BUZZ_PRESENCE_BATCH) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                            "Invalid Workspace presence response");
+    return;
+  }
+  g_autoptr(GPtrArray) rows = g_ptr_array_new_with_free_func(free);
+  for (gsize i = 0; i < json_array_size(root); i++) {
+    gchar *wire = json_dumps(json_array_get(root, i), JSON_COMPACT);
+    if (!wire) {
+      g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                              "Invalid Workspace presence row");
+      return;
+    }
+    g_ptr_array_add(rows, wire);
+  }
+  g_task_return_pointer(task, g_steal_pointer(&rows), (GDestroyNotify)g_ptr_array_unref);
+}
+
+void
+gh_buzz_http_presence_async(GhNetHttp *http, GhAccountController *accounts,
+                           const gchar *account, guint64 generation, const gchar *relay,
+                           const gchar *const *authors, guint n, GCancellable *cancel,
+                           GAsyncReadyCallback callback, gpointer data)
+{
+  g_autoptr(GTask) task = g_task_new(http, cancel, callback, data);
+  if (!n || n > GH_BUZZ_PRESENCE_BATCH) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                            "Invalid Workspace presence batch");
+    return;
+  }
+  Claim *c = g_new0(Claim, 1);
+  c->accounts = g_object_ref(accounts);
+  c->account = g_strdup(account);
+  c->generation = generation;
+  c->relay = g_strdup(relay);
+  c->received = presence_received;
+  c->response_limit = 128 * 1024;
+  g_task_set_task_data(task, c, claim_free);
+  json_auto_t *filter = json_pack("{s:[i],s:[],s:i}", "kinds", GH_BUZZ_KIND_PRESENCE_SNAPSHOT,
+                                  "authors", "limit", (int)n);
+  for (guint i = 0; i < n; i++)
+    json_array_append_new(json_object_get(filter, "authors"), json_string(authors[i]));
+  gchar *wire = json_dumps(filter, JSON_COMPACT);
+  sign_post(task, "/query", g_strdup(wire));
+  free(wire);
+}
+
+GPtrArray *
+gh_buzz_http_presence_finish(GAsyncResult *result, GError **error)
+{
+  return g_task_propagate_pointer(G_TASK(result), error);
 }
