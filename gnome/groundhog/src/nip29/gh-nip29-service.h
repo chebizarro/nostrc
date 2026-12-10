@@ -391,6 +391,8 @@ const gchar *gh_nip29_room_get_buzz_role(GhNip29Room *, const gchar *pubkey);
 GhNip29Op *gh_nip29_service_enqueue_buzz_admin(GhNip29Service *, const gchar *url,
   guint64 generation, guint64 epoch, const gchar *channel, NostrEvent *, GError **);
 gboolean gh_nip29_room_get_buzz_dm(GhNip29Room *);
+/* Decode a read-only hit with the same authority as the managed timeline. */
+GhMessage *gh_nip29_room_decode_buzz_hit(GhNip29Room *, const gchar *json);
 /* "managed-auth-refused" (url, raw detail) is matched AUTH evidence. */
 G_END_DECLS
 #endif

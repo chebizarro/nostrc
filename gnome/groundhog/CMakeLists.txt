@@ -634,7 +634,7 @@ endif()
 # Internal GTK-free Buzz wire codec.
 if (TARGET nostr)
   pkg_check_modules(GROUNDHOG_BUZZ REQUIRED IMPORTED_TARGET glib-2.0>=2.66 jansson>=2.9)
-  add_library(groundhog-buzz-wire STATIC src/buzz/gh-buzz-wire.c)
+  add_library(groundhog-buzz-wire STATIC src/buzz/gh-buzz-wire.c src/buzz/gh-buzz-workflow.c)
   target_include_directories(groundhog-buzz-wire PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/buzz)
   target_link_libraries(groundhog-buzz-wire PUBLIC nostr PkgConfig::GROUNDHOG_BUZZ)
   target_compile_options(groundhog-buzz-wire PRIVATE -Wall -Wextra -Werror)
@@ -2334,6 +2334,9 @@ if (TARGET groundhog-nip29 AND TARGET groundhog-store AND TARGET groundhog-auth-
     if (NOT GROUNDHOG_WITHOUT_TOR)
       add_test(NAME groundhog-buzz-admin COMMAND test-groundhog-nip29-service -r /groundhog/buzz-admin)
       add_test(NAME groundhog-buzz-service COMMAND test-groundhog-nip29-service -r /groundhog/buzz-service)
+      add_test(NAME groundhog-buzz-workflow COMMAND test-groundhog-nip29-service -r /groundhog/buzz-workflow)
+      set_tests_properties(groundhog-buzz-workflow PROPERTIES TIMEOUT 30
+        ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals,fatal-warnings")
       add_test(NAME groundhog-buzz-http-media COMMAND test-groundhog-nip29-service -r /groundhog/buzz-http-media/claim)
       add_test(NAME groundhog-buzz-read-state COMMAND test-groundhog-nip29-service -r /groundhog/buzz-read-state)
       set_tests_properties(groundhog-buzz-admin groundhog-buzz-service groundhog-buzz-http-media groundhog-buzz-read-state PROPERTIES TIMEOUT 90

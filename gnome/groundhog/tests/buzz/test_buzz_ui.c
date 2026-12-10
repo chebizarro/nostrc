@@ -78,6 +78,15 @@ read_mentions_are(GhBuzzWorkspace *workspace, gint64 mentions)
 }
 
 static gboolean
+workflow_read_applied(GhBuzzWorkspace *workspace, const gchar *id)
+{
+  g_autoptr(GPtrArray) rows = gh_buzz_workspace_read_rows(workspace, BUZZ_CHAN);
+  const GhStoreBuzzReadRow *row = rows && rows->len ? g_ptr_array_index(rows, 0) : NULL;
+  return row && !*row->root_id && !row->unread && !row->mentions &&
+    g_strcmp0(row->read_through_id, id) == 0;
+}
+
+static gboolean
 has_label(GtkWidget *root, const gchar *text)
 {
   if (GTK_IS_LABEL(root) && !g_strcmp0(gtk_label_get_text(GTK_LABEL(root)), text))
@@ -128,6 +137,7 @@ test_buzz_ui(void)
                         "\"age_attestation_required\":true,\"version\":\"w3\"}}";
   f.relay.buzz_require_receipt = TRUE;
   f.relay.buzz_hold_claim = TRUE;
+  g_object_set_data(G_OBJECT(f.relay.server), BUZZ_CHAN, "workflow");
   Nip29TestGroup *chat = nip29_add_group(&f.relay, BUZZ_CHAN, "Main");
   nip29_set_member(&f.relay, chat, hex_bob, NULL);
   nip29_store(&f.relay, buzz_thread_event(40002, nip29_now(&f.relay), BUZZ_CHAN,
@@ -330,15 +340,55 @@ test_buzz_ui(void)
   g_assert_cmpstr(nip29_tag_value(deletion, "e"), ==, gh_nip29_op_get_event_id(send));
   nostr_event_free(deletion);
 
+  g_test_message("Display live workflow output without making its owner a mention");
+  NostrEvent *live_workflow = buzz_workflow_fixture(&f.relay, 9, 0, NULL, TRUE, FALSE,
+                                                   "Live workflow output");
+  const gchar *workflow_id = nip29_event_id(live_workflow);
+  g_autofree gchar *workflow_sidebar = g_strdup_printf(
+    "{\"channels\":[{\"channel_id\":\"" BUZZ_CHAN "\",\"unread\":true,\"mentions\":0,"
+    "\"latest_id\":\"%s\",\"read_through_id\":null,\"threads\":[]}],\"next_cursor\":null}",
+    workflow_id);
+  g_autofree gchar *workflow_outcome = g_strdup_printf(
+    "{\"outcomes\":[{\"status\":\"applied\"}],\"channels\":[{\"channel_id\":\"" BUZZ_CHAN "\","
+    "\"unread\":false,\"mentions\":0,\"latest_id\":\"%s\",\"read_through_id\":\"%s\",\"threads\":[]}]}",
+    workflow_id, workflow_id);
+  f.relay.buzz_read_sidebar = workflow_sidebar;
+  f.relay.buzz_read_outcomes = workflow_outcome;
+  guint before_workflow_posts = f.relay.buzz_read_posts;
+  nip29_store(&f.relay, live_workflow);
+  GhMessage *live_output = NULL;
+  UI_WAIT((live_output = gh_conversation_lookup_message(conversation, workflow_id)));
+  g_assert_cmpstr(gh_message_get_buzz_workflow_owner(live_output), ==, hex_alice);
+  gh_conversation_view_scroll_to_latest(view);
+  UI_WAIT(has_label(GTK_WIDGET(view), "Live workflow output"));
+  UI_WAIT(read_mentions_are(workspace, 0));
+  if (!gtk_window_is_active(GTK_WINDOW(window))) {
+    /* Merely rendering in an inactive window must not send a read. Still
+     * verify the explicit channel mark against this same admitted anchor. */
+    g_assert_cmpuint(f.relay.buzz_read_posts, ==, before_workflow_posts);
+    g_test_message("Window inactive: verify explicit mark; automatic viewport mark not exercised");
+    gh_buzz_workspace_mark_through(workspace, BUZZ_CHAN, NULL, workflow_id);
+  } else {
+    g_test_message("Window active: verify automatic viewport mark");
+  }
+  UI_WAIT(f.relay.buzz_read_posts > before_workflow_posts);
+  g_assert_cmpuint(f.relay.buzz_read_posts, ==, before_workflow_posts + 1);
+  g_assert_nonnull(strstr(f.relay.buzz_read_body, "mark_through"));
+  g_assert_nonnull(strstr(f.relay.buzz_read_body, workflow_id));
+  g_assert_nonnull(strstr(f.relay.buzz_read_body, BUZZ_CHAN));
+  g_assert_null(strstr(f.relay.buzz_read_body, "root_id"));
+  UI_WAIT(workflow_read_applied(workspace, workflow_id));
+  f.relay.buzz_read_outcomes = NULL;
+
   g_test_message("Open and reply in the thread pane at compact width");
   GListModel *timeline = gh_conversation_view_get_timeline(view);
   guint visible_before = g_list_model_get_n_items(timeline);
   guint before_thread_posts = f.relay.buzz_read_posts;
   g_autofree gchar *thread_sidebar = g_strdup_printf(
     "{\"channels\":[{\"channel_id\":\"" BUZZ_CHAN "\",\"unread\":true,\"mentions\":3,"
-    "\"latest_id\":null,\"read_through_id\":null,\"threads\":[{\"root_id\":\"%s\","
+    "\"latest_id\":null,\"read_through_id\":\"%s\",\"threads\":[{\"root_id\":\"%s\","
     "\"unread\":true,\"mentions\":2,\"latest_id\":\"" READ_REPLY "\",\"read_through_id\":null}]}],"
-    "\"next_cursor\":null}", gh_message_get_rumor_id(first));
+    "\"next_cursor\":null}", workflow_id, gh_message_get_rumor_id(first));
   f.relay.buzz_read_sidebar = thread_sidebar;
   gh_buzz_workspace_refresh_read_state(workspace);
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(view), "win.buzz-thread", "(ss)",
@@ -417,14 +467,18 @@ test_buzz_ui(void)
   UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
 
   g_test_message("Search an archived channel and jump through stored history and a relay thread page");
-  NostrEvent *older = buzz_thread_event(9, nip29_now(&f.relay) - 90, BUZZ_CHAN,
-                                        "<b>Earlier search hit</b>", NULL, NULL, NULL);
+  NostrEvent *older = buzz_workflow_fixture(&f.relay, 9, nip29_now(&f.relay) - 90, NULL,
+                                            TRUE, FALSE, "<b>Earlier search hit</b>");
   const gchar *older_id = nip29_event_id(older);
   nip29_store(&f.relay, older);
   const gchar *tail_id = NULL;
+  NostrEvent *lookalike = NULL;
   for (guint i = 0; i < 31; i++) {
     g_autofree gchar *body = g_strdup_printf("Later history %u", i);
-    NostrEvent *later = buzz_thread_event(9, nip29_now(&f.relay) - 60 + i, BUZZ_CHAN, body, NULL, NULL, NULL);
+    NostrEvent *later = i == 0
+      ? (lookalike = buzz_workflow_fixture(&f.relay, 9, nip29_now(&f.relay) - 60,
+                                           gh_test_secret[KEY_BOB], TRUE, FALSE, "Member search hit"))
+      : buzz_thread_event(9, nip29_now(&f.relay) - 60 + i, BUZZ_CHAN, body, NULL, NULL, NULL);
     tail_id = nip29_event_id(later);
     nip29_store(&f.relay, later);
   }
@@ -442,9 +496,9 @@ test_buzz_ui(void)
   g_ptr_array_add(f.relay.events, archived_reply);
   g_autofree gchar *archived_sidebar = g_strdup_printf(
     "{\"channels\":[{\"channel_id\":\"" BUZZ_CHAN "\",\"unread\":true,\"mentions\":11,"
-    "\"latest_id\":null,\"read_through_id\":null,\"threads\":[{\"root_id\":\"%s\","
+    "\"latest_id\":null,\"read_through_id\":\"%s\",\"threads\":[{\"root_id\":\"%s\","
     "\"unread\":true,\"mentions\":5,\"latest_id\":\"%s\",\"read_through_id\":null}]}],\"next_cursor\":null}",
-    gh_message_get_rumor_id(first), nip29_event_id(archived_reply));
+    workflow_id, gh_message_get_rumor_id(first), nip29_event_id(archived_reply));
   f.relay.buzz_read_sidebar = archived_sidebar;
   gh_buzz_workspace_refresh_read_state(workspace);
   UI_WAIT(read_mentions_are(workspace, 11));
@@ -467,17 +521,28 @@ test_buzz_ui(void)
   UI_WAIT(f.relay.buzz_search_reqs == 2);
   buzz_search_event(&f.relay, older);
   buzz_search_event(&f.relay, archived_reply);
+  buzz_search_event(&f.relay, lookalike);
   buzz_search_frame(&f.relay, "EOSE", "");
   GtkListBox *hits = GTK_LIST_BOX(buzz_widget(search, "buzz_search_results"));
-  UI_WAIT(gtk_list_box_get_row_at_index(hits, 1));
+  UI_WAIT(gtk_list_box_get_row_at_index(hits, 2));
   GtkListBoxRow *hit = gtk_list_box_get_row_at_index(hits, 0);
-  GtkLabel *snippet = GTK_LABEL(gtk_list_box_row_get_child(hit));
+  GtkWidget *workflow_row = gtk_list_box_row_get_child(hit);
+  GtkLabel *heading = GTK_LABEL(gtk_widget_get_first_child(workflow_row));
+  g_autofree gchar *attribution = g_strdup(gtk_label_get_text(heading));
+  g_assert_true(g_str_has_prefix(attribution, "Workflow · run for "));
+  GtkLabel *snippet = GTK_LABEL(gtk_widget_get_last_child(workflow_row));
+  GtkWidget *plain = gtk_list_box_row_get_child(gtk_list_box_get_row_at_index(hits, 2));
+  g_assert_true(GTK_IS_LABEL(plain));
+  g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(plain)), ==, "Member search hit");
   g_assert_cmpstr(gtk_label_get_text(snippet), ==, "<b>Earlier search hit</b>");
   g_assert_false(gtk_label_get_use_markup(snippet));
   g_assert_null(gh_nip29_room_get_thread_message(room, nip29_event_id(archived_reply), NULL));
   g_signal_emit_by_name(hits, "row-activated", hit);
   UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
-  g_assert_nonnull(gh_conversation_lookup_message(conversation, older_id));
+  GhMessage *jumped = gh_conversation_lookup_message(conversation, older_id);
+  g_assert_nonnull(jumped);
+  g_assert_cmpstr(gh_message_get_buzz_workflow_owner(jumped), ==, hex_alice);
+  UI_WAIT(has_label(GTK_WIDGET(view), attribution));
   g_assert_true(gh_nip29_room_get_buzz_read_only(room));
   g_assert_null(gh_nip29_service_send(f.core.service, room, "Must not be sent after jump", &error));
   g_assert_nonnull(error);
@@ -536,11 +601,29 @@ test_buzz_ui(void)
   g_assert_false(gtk_widget_is_sensitive(buzz_widget(search_thread, "thread_send")));
   adw_dialog_close(buzz_dialog(window));
   UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+
+  g_assert_true(gtk_widget_activate_action(search_button, "win.buzz-search", NULL));
+  search = GTK_WIDGET(buzz_dialog(window));
+  search_entry = buzz_widget(search, "buzz_search_entry");
+  gtk_editable_set_text(GTK_EDITABLE(search_entry), "Member search hit");
+  g_signal_emit_by_name(search_entry, "activate");
+  UI_WAIT(f.relay.buzz_search_reqs == 5);
+  buzz_search_event(&f.relay, lookalike);
+  buzz_search_frame(&f.relay, "EOSE", "");
+  hits = GTK_LIST_BOX(buzz_widget(search, "buzz_search_results"));
+  UI_WAIT((hit = gtk_list_box_get_row_at_index(hits, 0)));
+  g_signal_emit_by_name(hits, "row-activated", hit);
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+  GhMessage *ordinary = gh_conversation_lookup_message(conversation, nip29_event_id(lookalike));
+  g_assert_nonnull(ordinary);
+  g_assert_null(gh_message_get_buzz_workflow_owner(ordinary));
+  UI_WAIT(has_label(GTK_WIDGET(view), "Member search hit"));
+
   /* Leaving the search preview does not mark the thread, but an explicit
    * observed anchor remains writable even when the room is archived. */
   g_assert_true(gh_nip29_room_get_buzz_read_only(room));
   f.relay.buzz_read_outcomes = "{\"outcomes\":[{\"status\":\"applied\"}]}";
-  f.relay.buzz_read_sidebar = read_rows;
+  f.relay.buzz_read_sidebar = thread_sidebar;
   gh_buzz_workspace_mark_through(workspace, BUZZ_CHAN, gh_message_get_rumor_id(first),
                                  nip29_event_id(archived_reply));
   UI_WAIT(f.relay.buzz_read_posts == before_search_posts + 1);

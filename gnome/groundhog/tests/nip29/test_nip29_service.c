@@ -2289,6 +2289,7 @@ test_nip11_local_denial(void)
 #include "../buzz/buzz-thread-cases.h"
 #include "../buzz/buzz-read-state-cases.h"
 #include "../buzz/buzz-search-cases.h"
+#include "../buzz/buzz-workflow-cases.h"
 #endif
 #ifdef GH_TEST_BUZZ_UI
 #include "nostrc-test-gdk-frame.h"
@@ -2381,6 +2382,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/buzz-read-state/live-stale-ack", read_test_live_and_stale_ack);
   g_test_add_func("/groundhog/buzz-read-state/retry-switch", read_test_retry_and_switch);
   g_test_add_func("/groundhog/buzz-service/search", buzz_test_search);
+  g_test_add_func("/groundhog/buzz-workflow/output", buzz_test_workflow_output);
   g_test_add_func("/groundhog/buzz-service/unsupported", buzz_test_unsupported);
   g_test_add_func("/groundhog/buzz-service/startup-resume", buzz_test_startup_and_resume);
   g_test_add_func("/groundhog/buzz-service/unauthenticated-eose", buzz_test_eose_not_authority);
