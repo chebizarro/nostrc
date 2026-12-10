@@ -108,6 +108,70 @@ any_filters(void)
   return filters;
 }
 
+/* Buzz routes these by the relay's channel association (the signed kind-7
+ * event has no h). Exercise the actual websocket dispatcher, not scope ingest
+ * called directly. Inspect the actual REQ for the NIP-50 field. */
+static void
+test_buzz_entrypoints(void)
+{
+  const gchar *channel = "a0b1c2d3-1234-4321-8765-0123456789ab";
+  WireRelay relay = { .record = TRUE };
+  relay_init(&relay);
+  NostrFilters *filters = nostr_filters_new();
+  const int kinds[] = { 40002, 7 };
+  for (gsize i = 0; i < G_N_ELEMENTS(kinds); i++) {
+    NostrFilter *filter = nostr_filter_new();
+    nostr_filter_set_kinds(filter, &kinds[i], 1);
+    nostr_filter_tags_append(filter, "h", channel, NULL);
+    if (i == 0)
+      nostr_filter_set_search(filter, "hello \"Buzz\"");
+    g_assert_true(nostr_filters_add(filters, filter));
+    nostr_filter_free(filter);
+  }
+  WireUpdates updates = { 0 };
+  GhRelayScope *scope = gh_relay_scope_new(1, filters, on_update, &updates);
+  g_assert_true(gh_relay_scope_add_url(scope, relay.url, NULL));
+  gh_relay_scope_start(scope);
+  wait_for_count(&updates.eoses, 1);
+  guint reqs = 0;
+  for (guint i = 0; i < relay.frames->len; i++) {
+    const WireFrame *frame = g_ptr_array_index(relay.frames, i);
+    if (frame->inbound && g_str_has_prefix(frame->text, "[\"REQ\",")) {
+      g_assert_nonnull(strstr(frame->text, "\"search\":\"hello \\\"Buzz\\\"\""));
+      g_assert_nonnull(strstr(frame->text, "\"#h\":[\"a0b1c2d3-1234-4321-8765-0123456789ab\"]"));
+      reqs++;
+    }
+  }
+  g_assert_cmpuint(reqs, ==, 1);
+  SoupWebsocketConnection *connection = g_ptr_array_index(relay.connections, 0);
+  const gchar *sub_id = g_object_get_data(G_OBJECT(connection), "sub-id");
+  g_assert_nonnull(sub_id);
+  for (gsize i = 0; i < G_N_ELEMENTS(kinds); i++) {
+    NostrEvent *event = nostr_event_new();
+    nostr_event_set_kind(event, kinds[i]);
+    nostr_event_set_created_at(event, g_get_real_time() / G_USEC_PER_SEC);
+    nostr_event_set_content(event, i ? "+" : "{\"content\":\"hello Buzz\"}");
+    nostr_event_set_tags(event, nostr_tags_new(1, i ? nostr_tag_new("e",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", NULL) :
+      nostr_tag_new("h", channel, NULL)));
+    g_assert_cmpint(nostr_event_sign(event,
+      "0000000000000000000000000000000000000000000000000000000000000001"), ==, 0);
+    char *json = nostr_event_serialize_compact(event);
+    g_assert_nonnull(json);
+    g_autofree gchar *frame = g_strdup_printf("[\"EVENT\",\"%s\",%s]", sub_id, json);
+    soup_websocket_connection_send_text(connection, frame);
+    free(json);
+    nostr_event_free(event);
+    wait_for_count(&updates.events, i + 1);
+  }
+  g_assert_cmpuint(updates.errors, ==, 0);
+  gh_relay_scope_cancel(scope);
+  gh_relay_scope_unref(scope);
+  relay_clear(&relay);
+  g_free(updates.eose_url);
+  g_free(updates.closed_reason);
+}
+
 /* Two scopes on one URL (e.g. the previous and next account) must not share
  * a socket: cancelling one must leave the other's live REQ delivering. */
 static void
@@ -633,6 +697,7 @@ main(int argc, char **argv)
     { "/groundhog/relay/paging/off-or-exhausted", test_paging_off_or_exhausted, FALSE },
   };
   wire_add_tests(cases, G_N_ELEMENTS(cases));
+  g_test_add_func("/groundhog/relay/buzz-entrypoints", test_buzz_entrypoints);
   /* The harness itself, no traffic: not a wire case (no Tor variant). */
   g_test_add_func("/groundhog/relay/no-answer-to-a-closed-peer", test_no_answer_to_a_closed_peer);
   g_test_add_func("/groundhog/relay/held-port", test_held_port);
