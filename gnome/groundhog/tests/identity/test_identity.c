@@ -596,7 +596,7 @@ test_declare_permissions(void)
    * pulses and NIP-98 requests all use the account signer. */
   GVariant *params = g_dbus_method_invocation_get_parameters(g_ptr_array_index(held_calls, 0));
   g_autoptr(GVariant) entries = g_variant_get_child_value(params, 0);
-  const guint32 workspace_kinds[] = { 20001, 20002, 27235 };
+  const guint32 workspace_kinds[] = { 20001, 20002, 27235, 40003 };
   for (guint i = 0; i < G_N_ELEMENTS(workspace_kinds); i++) {
     guint matches = 0;
     for (gsize j = 0; j < g_variant_n_children(entries); j++) {

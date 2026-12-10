@@ -323,6 +323,171 @@ current(GhBuzzWorkspace *self, guint64 epoch)
     gh_account_controller_get_state(self->accounts) == GH_ACCOUNT_STATE_ACTIVE;
 }
 
+typedef struct {
+  GhNip29Room *room;
+  GCancellable *cancel, *epoch_cancel;
+  gulong client_id, epoch_id, access_id, writable_id;
+  guint64 epoch;
+  gchar *expected, *body, *review_id, *review_body, *review_media;
+  guint review_attachments;
+  gboolean clear_media;
+} EditSave;
+
+static void
+edit_save_free(gpointer data)
+{
+  EditSave *edit = data;
+  if (edit->access_id)
+    g_signal_handler_disconnect(edit->room, edit->access_id);
+  if (edit->writable_id)
+    g_signal_handler_disconnect(edit->room, edit->writable_id);
+  if (edit->epoch_id)
+    g_cancellable_disconnect(edit->epoch_cancel, edit->epoch_id);
+  g_clear_object(&edit->epoch_cancel);
+  g_object_unref(edit->cancel);
+  g_object_unref(edit->room);
+  g_free(edit->expected);
+  g_free(edit->body);
+  g_free(edit->review_id);
+  g_free(edit->review_body);
+  g_free(edit->review_media);
+  g_free(edit);
+}
+
+static void
+edit_cancel_forward(GCancellable *source, gpointer data)
+{
+  (void)source;
+  g_cancellable_cancel(data);
+}
+
+static void
+edit_room_changed(GObject *source, GParamSpec *property, gpointer data)
+{
+  (void)source;
+  (void)property;
+  g_cancellable_cancel(data);
+}
+
+static void
+edit_head_ready(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  g_autoptr(GTask) task = data;
+  GhBuzzWorkspace *self = g_task_get_source_object(task);
+  EditSave *edit = g_task_get_task_data(task);
+  if (edit->client_id) {
+    g_cancellable_disconnect(g_task_get_cancellable(task), edit->client_id);
+    edit->client_id = 0;
+  }
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhBuzzEditHead) head = gh_buzz_http_edit_head_finish(result, &error);
+  if (g_task_return_error_if_cancelled(task))
+    return;
+  if (!current(self, edit->epoch) || self->state != GH_BUZZ_READY ||
+      !gh_nip29_room_get_buzz_access(edit->room) || gh_nip29_room_get_buzz_read_only(edit->room) ||
+      g_cancellable_is_cancelled(edit->cancel)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Workspace access changed");
+    return;
+  }
+  if (!head) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  NostrEvent *original = nostr_event_new(), *replacement = head->edit ? nostr_event_new() : NULL;
+  GhNip29Op *op = NULL;
+  if (nostr_event_deserialize_signed(original, head->original, NULL) != NOSTR_EVENT_VALIDATION_OK ||
+      (replacement && nostr_event_deserialize_signed(replacement, head->edit, NULL) != NOSTR_EVENT_VALIDATION_OK) ||
+      !gh_buzz_wire_editable(original) || g_strcmp0(nostr_event_get_pubkey(original), self->account)) {
+    g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "This message cannot be edited");
+  } else {
+    const NostrEvent *effective = replacement ? replacement : original;
+    g_autofree gchar *actual = replacement ? nostr_event_get_id(replacement) : NULL;
+    if (g_strcmp0(actual, edit->expected) != 0) {
+      edit->review_id = g_strdup(actual);
+      edit->review_body = !replacement && nostr_event_get_kind(original) == GH_BUZZ_KIND_RICH
+        ? gh_buzz_wire_rich_text(original) : g_strdup(nostr_event_get_content(effective));
+      const NostrTags *tags = nostr_event_get_tags(effective);
+      GString *media = g_string_new(NULL);
+      for (gsize i = 0; i < nostr_tags_size(tags); i++) {
+        const NostrTag *tag = nostr_tags_get(tags, i);
+        if (g_strcmp0(nostr_tag_get_key(tag), "imeta") != 0)
+          continue;
+        edit->review_attachments++;
+        for (gsize j = 1; j < nostr_tag_size(tag); j++) {
+          const gchar *field = nostr_tag_get(tag, j);
+          if (g_str_has_prefix(field, "url ")) {
+            g_string_append_printf(media, "\n%s", field + 4);
+            break;
+          }
+        }
+      }
+      edit->review_media = g_string_free(media, FALSE);
+      if (head->edit)
+        gh_nip29_room_apply_buzz_edit_head(edit->room, head->edit, &error);
+    } else {
+      op = gh_nip29_room_enqueue_buzz_edit(edit->room, original, effective, edit->body,
+                                          edit->clear_media, &error);
+    }
+  }
+  nostr_event_free(original);
+  if (replacement)
+    nostr_event_free(replacement);
+  if (error)
+    g_task_return_error(task, g_steal_pointer(&error));
+  else
+    g_task_return_pointer(task, op, op ? g_object_unref : NULL);
+}
+
+void
+gh_buzz_workspace_save_edit_async(GhBuzzWorkspace *self, GhNip29Room *room, const gchar *target,
+                                 const gchar *expected, const gchar *body, gboolean clear_media,
+                                 GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)
+{
+  g_autoptr(GTask) task = g_task_new(self, cancel, callback, data);
+  if (!current(self, self->epoch) || self->state != GH_BUZZ_READY || !self->cancel ||
+      !gh_nip29_room_get_buzz_access(room) || gh_nip29_room_get_buzz_read_only(room) ||
+      g_strcmp0(gh_nip29_room_get_relay_url(room), self->record.relay_url)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Workspace room is not writable");
+    return;
+  }
+  EditSave *edit = g_new0(EditSave, 1);
+  edit->room = g_object_ref(room);
+  edit->epoch = self->epoch;
+  edit->body = g_strdup(body);
+  edit->expected = g_strdup(expected);
+  edit->clear_media = clear_media;
+  edit->cancel = g_cancellable_new();
+  edit->epoch_cancel = g_object_ref(self->cancel);
+  edit->epoch_id = g_cancellable_connect(self->cancel, G_CALLBACK(edit_cancel_forward), edit->cancel, NULL);
+  if (cancel)
+    edit->client_id = g_cancellable_connect(cancel, G_CALLBACK(edit_cancel_forward), edit->cancel, NULL);
+  edit->access_id = g_signal_connect(room, "notify::buzz-access", G_CALLBACK(edit_room_changed), edit->cancel);
+  edit->writable_id = g_signal_connect(room, "notify::buzz-read-only", G_CALLBACK(edit_room_changed), edit->cancel);
+  g_task_set_task_data(task, edit, edit_save_free);
+  gh_buzz_http_edit_head_async(self->http, self->accounts, self->account, self->generation,
+    self->record.relay_url, gh_nip29_room_get_group_id(room), target, edit->cancel, edit_head_ready,
+    g_object_ref(task));
+}
+
+GhNip29Op *
+gh_buzz_workspace_save_edit_finish(GAsyncResult *result, gchar **review_id, gchar **review_body,
+                                   guint *review_attachments, gchar **review_media, GError **error)
+{
+  GTask *task = G_TASK(result);
+  GhNip29Op *op = g_task_propagate_pointer(task, error);
+  EditSave *edit = g_task_get_task_data(task);
+  if (review_id)
+    *review_id = edit ? g_strdup(edit->review_id) : NULL;
+  if (review_body)
+    *review_body = edit ? g_strdup(edit->review_body) : NULL;
+  if (review_attachments)
+    *review_attachments = edit ? edit->review_attachments : 0;
+  if (review_media)
+    *review_media = edit ? g_strdup(edit->review_media) : NULL;
+  return op;
+}
+
 static gboolean
 supported(GhNip11Document *doc)
 {

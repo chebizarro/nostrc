@@ -3,6 +3,7 @@
 
 #include "gh-auth-policy.h"
 #include "gh-buzz-workspace-private.h"
+#include "gh-buzz-wire.h"
 #include "gh-identity.h"
 #include "gh-message.h"
 #include "gh-store-nip29.h"
@@ -24,6 +25,7 @@ static const guint backoff_seconds[] = { 15, 60, 5 * 60, 30 * 60, 2 * 3600, 6 * 
 #define REASON_INVALID   "invalid"
 #define REASON_STORAGE   "storage"
 #define REASON_TIMED_OUT "retry-window-over"
+#define REASON_EDIT_UNCERTAIN "edit-needs-effective-lookup"
 #define REASON_REFUSED   "relay-refused"
 #define REASON_CANCELLED "cancelled"
 
@@ -296,6 +298,10 @@ parse_unsigned(const gchar *json, const gchar *account, gint *kind, gchar id[65]
       group = nostr_tag_get(tag, 1);
   }
   ok = ok && group && *group;
+  if (ok && nostr_event_get_kind(event) == GH_BUZZ_KIND_EDIT) {
+    GhBuzzEdit edit;
+    ok = gh_buzz_wire_edit(event, &edit);
+  }
   if (ok) {
     *kind = nostr_event_get_kind(event);
     *group_id = g_strdup(group);
@@ -373,7 +379,7 @@ op_refresh(GhNip29Op *op)
                      (!op_sealed(op) && entry->next_attempt_at > 0 &&
                       entry->state != GH_STORE_OUTBOX_NEEDS_ATTENTION);
   gint64 next = waiting ? entry->next_attempt_at : 0;
-  gboolean can_retry = !op->signing && !op->publish &&
+  gboolean can_retry = op->kind != GH_BUZZ_KIND_EDIT && !op->signing && !op->publish &&
                        (entry->state == GH_STORE_OUTBOX_NEEDS_ATTENTION || next > 0);
   gboolean changed = FALSE;
   g_object_freeze_notify(G_OBJECT(op));
@@ -747,6 +753,10 @@ round_end(GhNip29Op *op)
   default:
     break;
   }
+  if (op->kind == GH_BUZZ_KIND_EDIT) {
+    give_up(op, REASON_EDIT_UNCERTAIN);
+    return;
+  }
   if (now >= deadline(op->entry)) {
     give_up(op, REASON_TIMED_OUT);
     return;
@@ -920,6 +930,8 @@ op_eval(GhNip29Op *op)
       op_schedule(op, entry->next_attempt_at);
     else if (!target || !target_due(op, target))
       round_end(op); /* answered already (e.g. before a crash) */
+    else if (op->kind == GH_BUZZ_KIND_EDIT && entry->attempts > 0)
+      give_up(op, REASON_EDIT_UNCERTAIN);
     else if (entry->attempts > 0 && now >= deadline(entry) && !op->manual)
       give_up(op, REASON_TIMED_OUT);
     else
@@ -1099,6 +1111,11 @@ gh_nip29_outbox_enqueue(GhNip29Outbox *self, gint64 conversation_id,
       !self->target_gate(room_relay, group_id, kind, id, &selected, self->target_data)) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
                         "Workspace access is not verified for this operation");
+    return NULL;
+  }
+  if (kind == GH_BUZZ_KIND_EDIT && !selected) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                        "Edits require a confirmed Workspace");
     return NULL;
   }
   g_autofree gchar *op_id = gh_store_new_op_id();

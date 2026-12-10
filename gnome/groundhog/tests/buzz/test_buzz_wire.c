@@ -176,7 +176,7 @@ test_edit_rich(void)
    * The renderer's string projection: buzz-app useSearchMessages.ts:52-73.
    * Ingest's 40002 routing is not a validator for this client-side schema. */
   g_autoptr(NostrEvent) edit = fixture(GH_BUZZ_KIND_EDIT, "full replacement",
-    "[" H ",[\"e\",\"bad\"],[\"E\",\"" ROOT_UP "\"],[\"imeta\",\"url /media/a.png\"]]");
+    "[" H ",[\"e\",\"bad\"],[\"E\",\"" PARENT "\"],[\"e\",\"" ROOT_UP "\"],[\"imeta\",\"url /media/a.png\"]]");
   GhBuzzEdit parsed;
   g_assert_true(gh_buzz_wire_edit(edit, &parsed));
   g_assert_cmpstr(parsed.target, ==, ROOT);
@@ -194,8 +194,11 @@ test_edit_rich(void)
 
   g_autoptr(NostrEvent) rich = fixture(GH_BUZZ_KIND_RICH,
     "{\"content\":\"<img> https://nos.lol/\"}", "[" H "]");
+  g_assert_true(gh_buzz_wire_editable(rich));
   g_autofree gchar *text = gh_buzz_wire_rich_text(rich);
   g_assert_cmpstr(text, ==, "<img> https://nos.lol/");
+  nostr_event_set_content(rich, "{\"content\":\"text\",\"unknown\":true}");
+  g_assert_false(gh_buzz_wire_editable(rich));
   const gchar *invalid[] = { "[\"text\"]", "{\"content\":13}", "{\"content\":\"hi\\u0000tail\"}",
     "{\"content\":\"good\",\"content\":\"bad\"}", "{\"content\":\"ok\"} tail" };
   for (gsize i = 0; i < G_N_ELEMENTS(invalid); i++) {

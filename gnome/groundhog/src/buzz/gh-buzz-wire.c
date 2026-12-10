@@ -381,7 +381,7 @@ gh_buzz_wire_edit(const NostrEvent *event, GhBuzzEdit *out)
   for (gsize i = 0; i < nostr_tags_size(tags); i++) {
     const NostrTag *tag = nostr_tags_get(tags, i);
     const gchar *key = tag_at(tag, 0), *value = tag_at(tag, 1);
-    if (key && g_ascii_strcasecmp(key, "e") == 0 && is_hex(value)) {
+    if (g_strcmp0(key, "e") == 0 && is_hex(value)) {
       copy_hex(result.target, value);
       *out = result;
       return TRUE;
@@ -411,6 +411,31 @@ gh_buzz_wire_build_edit(const gchar *channel, const gchar *target, const gchar *
     }
   }
   return new_event(GH_BUZZ_KIND_EDIT, body, tags);
+}
+
+gboolean
+gh_buzz_wire_moderated_target(const NostrEvent *event, gchar target[65])
+{
+  if (!kind_is(event, GH_BUZZ_KIND_SYSTEM) || !is_uuid(single_value(event, "h")))
+    return FALSE;
+  json_auto_t *object = load_object(nostr_event_get_content(event), BODY_MAX);
+  const gchar *type = json_string_value(json_object_get(object, "type"));
+  const gchar *id = json_string_value(json_object_get(object, "target_event_id"));
+  if (g_strcmp0(type, "message_deleted") != 0 || !is_hex(id))
+    return FALSE;
+  copy_hex(target, id);
+  return TRUE;
+}
+
+gboolean
+gh_buzz_wire_editable(const NostrEvent *event)
+{
+  if (kind_is(event, 9))
+    return TRUE;
+  if (!kind_is(event, GH_BUZZ_KIND_RICH))
+    return FALSE;
+  json_auto_t *object = load_object(nostr_event_get_content(event), JSON_MAX);
+  return json_object_size(object) == 1 && json_is_string(json_object_get(object, "content"));
 }
 
 gchar *

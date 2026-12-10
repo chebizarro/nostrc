@@ -123,6 +123,7 @@ void gh_conversation_set_contact_title(GhConversation *self, const gchar *title)
 /* First line of the newest message's body, at most 80 characters; the UI
  * decides whether previews are shown at all. NULL while empty. */
 const gchar *gh_conversation_get_preview(GhConversation *self);
+void gh_conversation_buzz_body_changed(GhConversation *, GhMessage *);
 /* A message request: nobody on this account has written in the room and it
  * was not accepted. Requests are listed apart and never fetch profiles.
  * Accepting (or sending) makes it a conversation; it is local only (and

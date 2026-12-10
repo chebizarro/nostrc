@@ -99,6 +99,9 @@ gh_nip29_relay_key_state_get_type(void)
 
 #include "gh-store-buzz.h"
 #include "gh-buzz-wire.h"
+#include "gh-buzz-edit.h"
+#include "gh-buzz-http.h"
+#include "gh-conversation-private.h"
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(NostrEvent, nostr_event_free)
 
@@ -159,6 +162,8 @@ struct _GhNip29Room {
   GhNip29MemberList members;
   guint save_idle;
   gboolean listed, buzz_managed, buzz_access, buzz_read_only, buzz_archived, buzz_guest, buzz_dm;
+  gboolean buzz_edit_incomplete;
+  GCancellable *buzz_edit_lookup;
   gchar buzz_join_id[65];
   Relay *batch;
 };
@@ -232,7 +237,7 @@ enum {
 };
 static GParamSpec *room_props[ROOM_N_PROPS];
 
-enum { ROOM_SIGNAL_GROUP_CHANGED, ROOM_N_SIGNALS };
+enum { ROOM_SIGNAL_GROUP_CHANGED, ROOM_SIGNAL_BUZZ_PROJECTION, ROOM_N_SIGNALS };
 static guint room_signals[ROOM_N_SIGNALS];
 static guint managed_auth_refused, managed_membership_changed;
 
@@ -248,6 +253,8 @@ static void relay_ensure_key(Relay *relay, gboolean force);
 static void room_save(GhNip29Room *room);
 static void room_show(GhNip29Service *, GhNip29Room *, gboolean);
 static GhNip29Op *room_enqueue(GhNip29Room *room, const gchar *unsigned_json, GError **error);
+static void room_recover_edit(GhNip29Room *, const gchar *id);
+static void room_show_projection(GhNip29Room *, GhMessage *, gboolean visibility_changed);
 static void room_context(GhNip29Room *room, GhNip29TemplateContext *context);
 
 /* ---- Small helpers ------------------------------------------------------------ */
@@ -979,9 +986,14 @@ relay_filters(Relay *relay, GPtrArray *rooms)
        * may have old reactions that predate its latest message. Deletions
        * also delete messages (groundhog/deletion), reactions or not. */
       int reaction_kinds[] = { NOSTR_KIND_DELETION, NOSTR_KIND_REACTION };
+      int buzz_aux_kinds[] = { NOSTR_KIND_DELETION, NOSTR_KIND_REACTION,
+                              GH_BUZZ_KIND_EDIT, GH_BUZZ_KIND_SYSTEM };
       NostrFilter *reactions = nostr_filter_new();
-      nostr_filter_set_kinds(reactions, reaction_kinds,
-                             relay->service->reactions ? G_N_ELEMENTS(reaction_kinds) : 1);
+      if (relay->managed)
+        nostr_filter_set_kinds(reactions, buzz_aux_kinds, G_N_ELEMENTS(buzz_aux_kinds));
+      else
+        nostr_filter_set_kinds(reactions, reaction_kinds,
+                               relay->service->reactions ? G_N_ELEMENTS(reaction_kinds) : 1);
       nostr_filter_tags_append(reactions, "h", room_group_id(room), NULL);
       if (room->reaction_cursor > 0)
         nostr_filter_set_since_i64(reactions,
@@ -1325,6 +1337,24 @@ room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json, gboo
   if (room->buzz_managed) {
     if (added == GH_CONVERSATION_ADD_REJECTED)
       return;
+    if (added == GH_CONVERSATION_ADD_HIDDEN) {
+      gboolean deleted = FALSE;
+      if (!gh_store_buzz_has_tombstone(self->store, room->conversation_id, id, &deleted, &error)) {
+        room->sync_failed = TRUE;
+        return;
+      }
+      if (deleted) {
+        if (gh_nip29_timeline_remove(room->timeline, id))
+          room_save(room);
+        return;
+      }
+    }
+    if (added == GH_CONVERSATION_ADD_DUPLICATE && (gh_message_get_buzz_edit_id(message) ||
+        gh_message_get_buzz_edit_unavailable(message)))
+      room_show_projection(room, message, FALSE);
+    if ((added == GH_CONVERSATION_ADD_NEW && room->buzz_edit_incomplete) ||
+        gh_message_get_buzz_edit_unavailable(message))
+      room_recover_edit(room, id);
     if (gh_nip29_timeline_add(room->timeline, id, nostr_event_get_pubkey(event), created_at))
       room_save(room);
   }
@@ -1339,6 +1369,304 @@ room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json, gboo
     g_autoptr(GhMessage) newest = g_list_model_get_item(G_LIST_MODEL(conversation), n - 1);
     if (gh_message_get_created_at(newest) <= room->joined_at)
       gh_conversation_mark_read(conversation);
+  }
+}
+
+static gboolean
+room_store_projection(GhNip29Room *room, GhMessage *message, gboolean *visibility_changed,
+                      GError **error)
+{
+  GhNip29Service *self = room->service;
+  const gchar *id = gh_message_get_rumor_id(message);
+  g_autoptr(GhStoreNip29BuzzMessage) row =
+    gh_store_nip29_get_buzz_message(self->store, room->conversation_id, id, error);
+  GhMessageDisposition disposition;
+  if (!row || !gh_conversation_store_classify(self->conversations, message, &disposition, error))
+    return FALSE;
+  *visibility_changed = row->hidden != (disposition != GH_MESSAGE_INCLUDE);
+  return gh_store_buzz_project_message(self->store, room->conversation_id, id,
+    gh_message_get_content(message), disposition == GH_MESSAGE_DROP,
+    disposition == GH_MESSAGE_HIDE_RETAIN, error) &&
+    (!*visibility_changed || gh_store_nip29_recount(self->store, room->conversation_id, error));
+}
+
+static void
+room_show_projection(GhNip29Room *room, GhMessage *message, gboolean visibility_changed)
+{
+  GhNip29Service *self = room->service;
+  GhConversation *conversation = gh_conversation_store_lookup(self->conversations, room->room_id);
+  if (!conversation)
+    return;
+  if (visibility_changed) {
+    g_autoptr(GError) error = NULL;
+    if (!gh_store_nip29_reset_latest(self->rooms_store, conversation, &error)) {
+      gh_conversation_store_remove_room_message(self->conversations, room->room_id,
+                                               gh_message_get_rumor_id(message));
+      g_message("Groundhog could not refresh edited message visibility: %s", error->message);
+    }
+    return;
+  }
+  GhMessage *listed = gh_conversation_lookup_message(conversation, gh_message_get_rumor_id(message));
+  g_autoptr(GhMessage) loaded = listed ? g_object_ref(listed) : NULL;
+  gboolean unavailable = gh_message_get_buzz_edit_unavailable(message);
+  if (loaded && (gh_message_get_buzz_edit_unavailable(loaded) != unavailable ||
+      g_strcmp0(gh_message_get_buzz_edit_id(loaded), gh_message_get_buzz_edit_id(message)))) {
+    g_object_freeze_notify(G_OBJECT(loaded));
+    gh_message_set_buzz_edit_unavailable(loaded, unavailable);
+    gh_message_set_buzz_edit(loaded, gh_message_get_buzz_edit_id(message),
+      gh_message_get_buzz_edit_json(message), gh_message_get_content(message));
+    gh_conversation_buzz_body_changed(conversation, loaded);
+    g_object_thaw_notify(G_OBJECT(loaded));
+  }
+}
+
+static gboolean
+room_receive_edit(GhNip29Room *room, const NostrEvent *event, const gchar *wire,
+                  gboolean strong, gboolean *accepted, GError **error)
+{
+  GhNip29Service *self = room->service;
+  g_autoptr(GhMessage) original = NULL;
+  gboolean evicted = FALSE, changed = FALSE;
+  if (!gh_store_begin(self->store, error))
+    return FALSE;
+  if (!gh_buzz_edit_receive(self->store, room->conversation_id, room_group_id(room), self->account,
+       room_relay(room), event, wire, strong, &original, accepted, &evicted, error) ||
+      (original && !gh_message_get_buzz_edit_unavailable(original) &&
+       !room_store_projection(room, original, &changed, error))) {
+    gh_store_rollback(self->store);
+    return FALSE;
+  }
+  if (!gh_store_commit(self->store, error))
+    return FALSE;
+  if (evicted)
+    for (guint i = 0; i < self->rooms->len; i++) {
+      GhNip29Room *candidate = g_ptr_array_index(self->rooms, i);
+      if (g_str_equal(room_relay(candidate), room_relay(room)))
+        candidate->buzz_edit_incomplete = TRUE;
+    }
+  if (original && !gh_message_get_buzz_edit_unavailable(original)) {
+    room_show_projection(room, original, changed);
+    g_signal_emit(room, room_signals[ROOM_SIGNAL_BUZZ_PROJECTION], 0);
+  } else if (original && !strong) {
+    room_recover_edit(room, gh_message_get_rumor_id(original));
+  }
+  return TRUE;
+}
+
+gboolean
+gh_nip29_room_apply_buzz_edit_head(GhNip29Room *room, const gchar *wire, GError **error)
+{
+  if (!room->service || !room->buzz_access || !wire) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Workspace edit lookup lost access");
+    return FALSE;
+  }
+  NostrEvent *edit = nostr_event_new();
+  gboolean ok = nostr_event_deserialize_signed(edit, wire, NULL) == NOSTR_EVENT_VALIDATION_OK;
+  if (ok) {
+    gboolean accepted = FALSE;
+    ok = room_receive_edit(room, edit, wire, TRUE, &accepted, error);
+  } else {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid signed Workspace edit");
+  }
+  nostr_event_free(edit);
+  return ok;
+}
+
+typedef struct {
+  GhNip29Room *room;
+  GCancellable *cancel;
+  guint64 generation, epoch;
+} EditRecovery;
+
+static void
+recovery_ready(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  EditRecovery *read = data;
+  g_autoptr(GhNip29Room) room = read->room;
+  g_autoptr(GCancellable) cancel = read->cancel;
+  guint64 generation = read->generation, epoch = read->epoch;
+  g_free(read);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhBuzzEditHead) head = gh_buzz_http_edit_head_finish(result, &error);
+  if (room->buzz_edit_lookup != cancel)
+    return;
+  g_clear_object(&room->buzz_edit_lookup);
+  GhNip29Service *self = room->service;
+  if (!self || !room->buzz_access || self->generation != generation || !head)
+    return;
+  Relay *relay = g_hash_table_lookup(self->relays, room_relay(room));
+  if (!relay || relay->epoch != epoch)
+    return;
+  if (head->edit) {
+    if (!gh_nip29_room_apply_buzz_edit_head(room, head->edit, &error))
+      g_message("Groundhog could not recover a Workspace edit: %s", error ? error->message : "missing target");
+    return;
+  }
+  /* A verified null head can restore the original only if it does not
+   * contradict newer signed evidence that may have arrived during the read. */
+  g_autoptr(GhMessage) message = room_new_message(room, head->original, &error);
+  if (!message)
+    return;
+  const gchar *id = gh_message_get_rumor_id(message);
+  g_autoptr(GhStoreNip29BuzzMessage) row =
+    gh_store_nip29_get_buzz_message(self->store, room->conversation_id, id, &error);
+  if (!row || row->body || !gh_buzz_edit_restore(self->store, room->conversation_id, message, &error) ||
+      gh_message_get_buzz_edit_id(message))
+    return;
+  gboolean changed = FALSE;
+  if (!gh_store_begin(self->store, &error))
+    return;
+  if (!room_store_projection(room, message, &changed, &error)) {
+    gh_store_rollback(self->store);
+    return;
+  }
+  if (gh_store_commit(self->store, &error)) {
+    room_show_projection(room, message, changed);
+    g_signal_emit(room, room_signals[ROOM_SIGNAL_BUZZ_PROJECTION], 0);
+  }
+}
+
+static void
+room_recover_edit(GhNip29Room *room, const gchar *id)
+{
+  GhNip29Service *self = room->service;
+  if (!self || !self->http || !room->buzz_access || room->buzz_edit_lookup || !self->generation)
+    return;
+  Relay *relay = g_hash_table_lookup(self->relays, room_relay(room));
+  if (!relay || !relay->epoch || relay->generation != self->generation)
+    return;
+  room->buzz_edit_lookup = g_cancellable_new();
+  EditRecovery *read = g_new0(EditRecovery, 1);
+  *read = (EditRecovery){g_object_ref(room), g_object_ref(room->buzz_edit_lookup), self->generation, relay->epoch};
+  gh_buzz_http_edit_head_async(self->http, self->accounts, self->account, self->generation,
+    room_relay(room), room_group_id(room), id, read->cancel, recovery_ready, read);
+}
+
+static gboolean
+room_buzz_delete_target(GhNip29Room *room, const NostrEvent *event, const gchar *wire,
+                        const gchar *target, gboolean moderator, GError **error)
+{
+  GhNip29Service *self = room->service;
+  gboolean deleted = FALSE, evicted = FALSE, changed = FALSE, was_winner = FALSE;
+  g_autofree gchar *original_id = NULL;
+  g_autoptr(GhMessage) message = NULL;
+  g_autoptr(GhStoreNip29BuzzMessage) row = NULL;
+  g_autoptr(GError) lookup_error = NULL;
+  if (!gh_store_begin(self->store, error))
+    return FALSE;
+  gchar id[65];
+  if (nostr_event_compute_id(event, id) != NOSTR_EVENT_VALIDATION_OK ||
+      !gh_buzz_edit_delete(self->store, room->conversation_id, room_group_id(room), event, wire,
+       id, target, moderator, &original_id, &deleted, &evicted,
+       room->buzz_edit_incomplete ? &was_winner : NULL, error))
+    goto fail;
+  if (deleted && !gh_store_nip29_delete_message(self->store, room->room_id, target, error))
+    goto fail;
+  if (original_id) {
+    row = gh_store_nip29_get_buzz_message(self->store, room->conversation_id, original_id, &lookup_error);
+    if (lookup_error) {
+      g_propagate_error(error, g_steal_pointer(&lookup_error));
+      goto fail;
+    }
+    if (row) {
+      message = room_new_message(room, row->raw_json, error);
+      if (!message)
+        goto fail;
+      if (was_winner || !row->body) {
+        if (!gh_store_buzz_withhold_projection(self->store, room->conversation_id, original_id, error))
+          goto fail;
+        gh_message_set_buzz_edit_unavailable(message, TRUE);
+      } else if (!gh_buzz_edit_restore(self->store, room->conversation_id, message, error) ||
+                 !room_store_projection(room, message, &changed, error)) {
+        goto fail;
+      }
+    }
+  }
+  if (!gh_store_commit(self->store, error))
+    return FALSE;
+  if (evicted)
+    for (guint i = 0; i < self->rooms->len; i++) {
+      GhNip29Room *candidate = g_ptr_array_index(self->rooms, i);
+      if (g_str_equal(room_relay(candidate), room_relay(room)))
+        candidate->buzz_edit_incomplete = TRUE;
+    }
+  if (deleted) {
+    gh_conversation_store_remove_room_message(self->conversations, room->room_id, target);
+    if (gh_nip29_timeline_remove(room->timeline, target))
+      room_save(room);
+  }
+  if (message) {
+    room_show_projection(room, message, changed);
+    if (gh_message_get_buzz_edit_unavailable(message))
+      room_recover_edit(room, original_id);
+  }
+  if (deleted || message)
+    g_signal_emit(room, room_signals[ROOM_SIGNAL_BUZZ_PROJECTION], 0);
+  return TRUE;
+fail:
+  gh_store_rollback(self->store);
+  return FALSE;
+}
+
+static void
+room_buzz_moderation(GhNip29Room *room, const NostrEvent *event, const gchar *wire)
+{
+  if (!gh_buzz_edit_channel_matches(event, room_group_id(room), FALSE))
+    return;
+  const NostrTags *tags = nostr_event_get_tags(event);
+  for (gsize i = 0; i < nostr_tags_size(tags); i++) {
+    const NostrTag *tag = nostr_tags_get(tags, i);
+    if (g_strcmp0(nostr_tag_get_key(tag), "e") != 0 || !nostr_tag_get_value(tag))
+      continue;
+    g_autofree gchar *id = g_ascii_strdown(nostr_tag_get_value(tag), -1);
+    g_autoptr(GError) error = NULL;
+    if (gh_nip29_is_hex64(id) && !room_buzz_delete_target(room, event, wire, id, TRUE, &error)) {
+      room->sync_failed = TRUE;
+      g_message("Groundhog could not store Workspace moderation: %s", error ? error->message : "missing target");
+      return;
+    }
+  }
+}
+
+static void
+relay_buzz_tagless_deletion(Relay *relay, const NostrEvent *event, const gchar *wire)
+{
+  const NostrTags *tags = nostr_event_get_tags(event);
+  for (gsize i = 0; i < nostr_tags_size(tags); i++) {
+    const NostrTag *tag = nostr_tags_get(tags, i);
+    if (g_strcmp0(nostr_tag_get_key(tag), "e") != 0 || !nostr_tag_get_value(tag))
+      continue;
+    g_autofree gchar *id = g_ascii_strdown(nostr_tag_get_value(tag), -1);
+    if (!gh_nip29_is_hex64(id))
+      continue;
+    GhNip29Room *match = NULL;
+    g_autoptr(GError) error = NULL;
+    for (guint j = 0; j < relay->batch_rooms->len; j++) {
+      GhNip29Room *room = g_ptr_array_index(relay->batch_rooms, j);
+      if (!room->buzz_access)
+        continue;
+      g_autoptr(GhStoreNip29BuzzMessage) target =
+        gh_store_nip29_get_buzz_message(relay->service->store, room->conversation_id, id, &error);
+      g_autofree gchar *edit = !error && !target
+        ? gh_store_buzz_lookup_edit_event(relay->service->store, room->conversation_id, id, &error) : NULL;
+      if (error) {
+        room->reaction_sync_failed = TRUE;
+        match = NULL;
+        break;
+      }
+      if (target || edit) {
+        if (match) {
+          match = NULL;
+          break;
+        }
+        match = room;
+      }
+    }
+    if (match && !room_buzz_delete_target(match, event, wire, id, FALSE, &error))
+      match->reaction_sync_failed = TRUE;
+    if (error)
+      g_message("Groundhog could not store a Workspace deletion: %s", error->message);
   }
 }
 
@@ -1365,6 +1693,8 @@ relay_event(Relay *relay, const gchar *json, gboolean backfill)
   } else {
     const gchar *channel = first_tag_value(event, "h");
     GhNip29Room *room = relay_room(relay, channel, FALSE);
+    if (relay->batch_rooms && !channel && kind == NOSTR_KIND_DELETION)
+      relay_buzz_tagless_deletion(relay, event, json);
     if (relay->batch_rooms && !channel && kind == NOSTR_KIND_REACTION) {
       /* Buzz can deliver a tagless reaction using the target's channel.
        * Resolve only among this REQ's admitted rooms, never by global ID. */
@@ -1389,6 +1719,32 @@ relay_event(Relay *relay, const gchar *json, gboolean backfill)
         ? (kind == NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE || kind == GH_BUZZ_KIND_RICH)
         : (kind >= NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE && kind <= NOSTR_KIND_SIMPLE_GROUP_REPLY))) {
       room_admit_message(room, event, json, backfill);
+    } else if (room && relay->managed && kind == GH_BUZZ_KIND_SYSTEM) {
+      gchar target[65];
+      if (room_trusts(room, nostr_event_get_pubkey(event)) &&
+          gh_buzz_wire_moderated_target(event, target)) {
+        g_autoptr(GError) error = NULL;
+        if (room_buzz_delete_target(room, event, json, target, TRUE, &error))
+          room_advance_reaction_cursor(room, nostr_event_get_created_at(event), backfill);
+        else {
+          room->reaction_sync_failed = TRUE;
+          g_message("Groundhog could not store a Workspace tombstone: %s", error ? error->message : "missing target");
+        }
+      }
+    } else if (room && relay->managed && kind == GH_BUZZ_KIND_EDIT) {
+      g_autoptr(GError) error = NULL;
+      GhBuzzEdit edit;
+      if (gh_buzz_wire_edit(event, &edit) && g_strcmp0(edit.channel, room_group_id(room)) == 0 &&
+          nostr_event_get_created_at(event) <= now_unix(room->service) + GH_NIP29_MAX_FUTURE_SKEW_SECONDS) {
+        gboolean accepted = FALSE;
+        if (room_receive_edit(room, event, json, FALSE, &accepted, &error)) {
+          if (accepted)
+            room_advance_reaction_cursor(room, nostr_event_get_created_at(event), backfill);
+        } else {
+          room->reaction_sync_failed = TRUE;
+          g_message("Groundhog could not store a Workspace edit: %s", error ? error->message : "missing target");
+        }
+      }
     } else if (room && room->service->reactions && kind == NOSTR_KIND_REACTION) {
       /* W26 slice B (nostrc-191r): NIP-25 reaction in a NIP-29 group. */
       g_autoptr(GError) reaction_error = NULL;
@@ -1435,11 +1791,19 @@ relay_event(Relay *relay, const gchar *json, gboolean backfill)
           NostrTag *tag = nostr_tags_get(tags, ti);
           if (tag && g_strcmp0(nostr_tag_get_key(tag), "e") == 0 && nostr_tag_get_value(tag)) {
             const gchar *rid = nostr_tag_get_value(tag);
+            g_autofree gchar *normalized = room->buzz_managed ? g_ascii_strdown(rid, -1) : NULL;
+            if (room->buzz_managed && (!gh_nip29_is_hex64(normalized) ||
+                !gh_buzz_edit_channel_matches(event, room_group_id(room), TRUE)))
+              continue;
+            if (room->buzz_managed)
+              rid = normalized;
             if (room->service->reactions &&
                 !gh_reaction_store_delete_event(room->service->reactions, rid,
                                                 deletion_sender, room->room_id, &deletion_error))
               break;
-            if (!room_honour_deletion(room, rid, deletion_sender, &deletion_error))
+            if (!(room->buzz_managed
+                  ? room_buzz_delete_target(room, event, json, rid, FALSE, &deletion_error)
+                  : room_honour_deletion(room, rid, deletion_sender, &deletion_error)))
               break;
           }
         }
@@ -1459,8 +1823,12 @@ relay_event(Relay *relay, const gchar *json, gboolean backfill)
           gh_nip29_timeline_add(room->timeline, id, nostr_event_get_pubkey(event),
                                 nostr_event_get_created_at(event)))
         room_save(room);
-      if (kind == NOSTR_KIND_SIMPLE_GROUP_DELETE_EVENT)
-        room_deletion_event(room, event);
+      if (kind == NOSTR_KIND_SIMPLE_GROUP_DELETE_EVENT) {
+        if (!room->buzz_managed)
+          room_deletion_event(room, event);
+        else if (room_trusts(room, nostr_event_get_pubkey(event)))
+          room_buzz_moderation(room, event, json);
+      }
       else
         room_membership_event(room, event);
     }
@@ -1537,9 +1905,9 @@ on_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
       } else {
         if (!room->sync_failed && room->sync_cursor > room->cursor)
           room->cursor = room->sync_cursor;
-        if (self->reactions && !room->reaction_sync_failed)
-          room->reaction_cursor = MAX(room->reaction_cursor,
-            MAX(room->reaction_sync_cursor, now_unix(self)));
+        if ((relay->managed || self->reactions) && !room->reaction_sync_failed)
+          room->reaction_cursor = MAX(room->reaction_cursor, relay->managed ? room->reaction_sync_cursor
+            : MAX(room->reaction_sync_cursor, now_unix(self)));
       }
       room_save(room);
       history_refresh_availability(room);
@@ -1758,6 +2126,21 @@ on_op_changed(GhNip29Outbox *outbox, GhNip29Op *op, gpointer data)
   if (!room)
     return;
   GhNip29OpResult result = gh_nip29_op_get_result(op);
+  if (room->buzz_managed && room->buzz_access && kind == GH_BUZZ_KIND_EDIT &&
+      (result == GH_NIP29_OP_ACCEPTED || result == GH_NIP29_OP_DUPLICATE)) {
+    const gchar *wire = gh_nip29_op_get_signed_json(op);
+    g_autofree gchar *known = gh_store_buzz_lookup_edit_event(self->store, room->conversation_id,
+      gh_nip29_op_get_event_id(op), NULL);
+    if (!known && wire) {
+      NostrEvent *event = nostr_event_new();
+      GhBuzzEdit edit;
+      if (nostr_event_deserialize_signed(event, wire, NULL) == NOSTR_EVENT_VALIDATION_OK &&
+          gh_buzz_wire_edit(event, &edit))
+        room_recover_edit(room, edit.target);
+      nostr_event_free(event);
+    }
+    return;
+  }
   if (room->buzz_managed &&
       (kind == NOSTR_KIND_SIMPLE_GROUP_JOIN_REQUEST || kind == NOSTR_KIND_SIMPLE_GROUP_LEAVE_REQUEST)) {
     gboolean accepted = result == GH_NIP29_OP_ACCEPTED || result == GH_NIP29_OP_DUPLICATE;
@@ -1780,11 +2163,15 @@ on_op_changed(GhNip29Outbox *outbox, GhNip29Op *op, gpointer data)
     if (gh_nip29_op_get_signed_json(op) &&
         nostr_event_deserialize_signed(event, gh_nip29_op_get_signed_json(op), NULL) ==
           NOSTR_EVENT_VALIDATION_OK) {
-      NostrTags *tags = nostr_event_get_tags(event);
-      for (size_t i = 0; tags && i < nostr_tags_size(tags); i++) {
-        NostrTag *tag = nostr_tags_get(tags, i);
-        if (nostr_tag_size(tag) >= 2 && g_strcmp0(nostr_tag_get(tag, 0), "e") == 0)
-          room_forget_event(room, nostr_tag_get(tag, 1));
+      if (room->buzz_managed && room->buzz_access)
+        room_buzz_moderation(room, event, gh_nip29_op_get_signed_json(op));
+      else if (!room->buzz_managed) {
+        NostrTags *tags = nostr_event_get_tags(event);
+        for (size_t i = 0; tags && i < nostr_tags_size(tags); i++) {
+          NostrTag *tag = nostr_tags_get(tags, i);
+          if (nostr_tag_size(tag) >= 2 && g_strcmp0(nostr_tag_get(tag, 0), "e") == 0)
+            room_forget_event(room, nostr_tag_get(tag, 1));
+        }
       }
     }
     nostr_event_free(event);
@@ -2065,7 +2452,7 @@ managed_target(const gchar *url, const gchar *id, gint kind, const gchar *event_
   GhNip29Service *self = data;
   Relay *relay = g_hash_table_lookup(self->relays, url);
   if (!relay || !relay->managed)
-    return TRUE;
+    return kind != GH_BUZZ_KIND_EDIT;
   *selected = TRUE;
   if (!relay->epoch || !self->generation || relay->generation != self->generation)
     return FALSE;
@@ -2080,7 +2467,7 @@ managed_target(const gchar *url, const gchar *id, gint kind, const gchar *event_
   if (kind == NOSTR_KIND_SIMPLE_GROUP_LEAVE_REQUEST)
     return TRUE;
   return !room->buzz_read_only &&
-    (kind == NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE || kind == NOSTR_KIND_REACTION ||
+    (kind == NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE || kind == GH_BUZZ_KIND_EDIT || kind == NOSTR_KIND_REACTION ||
      kind == NOSTR_KIND_DELETION || kind == NOSTR_KIND_SIMPLE_GROUP_DELETE_EVENT);
 }
 
@@ -2475,6 +2862,51 @@ gh_nip29_service_send_with_tags(GhNip29Service *self, GhNip29Room *room, const g
   return send_tagged_chat(self, room, text, tags, NULL, error);
 }
 
+GhNip29Op *
+gh_nip29_room_enqueue_buzz_edit(GhNip29Room *room, const NostrEvent *original,
+                               const NostrEvent *head, const gchar *body, gboolean clear_media,
+                               GError **error)
+{
+  GhNip29Service *self = room->service;
+  gchar target[65];
+  gboolean deleted = FALSE;
+  if (!self || !room->buzz_managed || !room->buzz_access || room->buzz_read_only ||
+      !self->generation || !gh_buzz_wire_editable(original) ||
+      nostr_event_compute_id(original, target) != NOSTR_EVENT_VALIDATION_OK ||
+      g_strcmp0(nostr_event_get_pubkey(original), self->account) != 0 ||
+      !gh_buzz_edit_channel_matches(original, room_group_id(room), FALSE)) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "This message cannot be edited");
+    return NULL;
+  }
+  if (!gh_store_buzz_has_tombstone(self->store, room->conversation_id, target, &deleted, error))
+    return NULL;
+  if (deleted) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "This message was deleted");
+    return NULL;
+  }
+  gint64 now = now_unix(self);
+  gint64 observed = MAX(nostr_event_get_created_at(original), nostr_event_get_created_at(head));
+  if (observed > now + 60) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "The edit head is too far ahead of this clock");
+    return NULL;
+  }
+  NostrEvent *event = gh_buzz_wire_build_edit(room_group_id(room), target, body,
+    clear_media ? NULL : nostr_event_get_tags(head));
+  if (!event) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid replacement text");
+    return NULL;
+  }
+  nostr_event_set_pubkey(event, self->account);
+  nostr_event_set_created_at(event, MAX(now, observed + 1));
+  char *wire = nostr_event_serialize_compact(event);
+  nostr_event_free(event);
+  GhNip29Op *op = wire ? gh_nip29_outbox_enqueue(self->outbox, room->conversation_id, wire, error) : NULL;
+  free(wire);
+  if (!op && error && !*error)
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Could not queue the replacement");
+  return op;
+}
+
 static GhMessage *
 thread_row_message(GhNip29Room *room, const GhStoreNip29BuzzMessage *row, GError **error)
 {
@@ -2498,6 +2930,12 @@ thread_row_message(GhNip29Room *room, const GhStoreNip29BuzzMessage *row, GError
     }
     gh_message_set_status(message, gh_message_get_status(listed));
   }
+  if (!row->body)
+    gh_message_set_buzz_edit_unavailable(message, TRUE);
+  else if (!gh_buzz_edit_restore(room->service->store, room->conversation_id, message, error)) {
+    g_object_unref(message);
+    return NULL;
+  }
   if (row->seq < 0)
     gh_message_mark_buzz_history(message);
   gh_message_set_seq(message, MAX(row->seq, 0));
@@ -2514,6 +2952,8 @@ gh_nip29_room_get_thread_message(GhNip29Room *room, const gchar *id, GError **er
   GhMessage *message = thread_row_message(room, row, error);
   if (row)
     gh_store_nip29_buzz_message_free(row);
+  if (message && gh_message_get_buzz_edit_unavailable(message))
+    room_recover_edit(room, id);
   return message;
 }
 
@@ -3385,6 +3825,23 @@ history_start_page(GhNip29Room *room)
   return TRUE;
 }
 
+static void
+recover_loaded_projection(GhNip29Service *self, GhConversation *conversation)
+{
+  GhNip29Room *room = g_hash_table_lookup(self->by_room_id, gh_conversation_get_room_id(conversation));
+  if (!room || !room->buzz_access || room->buzz_edit_lookup)
+    return;
+  GListModel *model = G_LIST_MODEL(conversation);
+  guint n = g_list_model_get_n_items(model);
+  for (guint i = 0; i < n; i++) {
+    g_autoptr(GhMessage) message = g_list_model_get_item(model, i);
+    if (gh_message_get_buzz_edit_unavailable(message)) {
+      room_recover_edit(room, gh_message_get_rumor_id(message));
+      break;
+    }
+  }
+}
+
 gboolean
 gh_nip29_service_load_older(GhNip29Service *self, GhConversation *conversation, guint limit,
                             guint *out_loaded, GError **error)
@@ -3395,6 +3852,8 @@ gh_nip29_service_load_older(GhNip29Service *self, GhConversation *conversation, 
     return FALSE;
   if (out_loaded)
     *out_loaded = loaded;
+  if (loaded > 0)
+    recover_loaded_projection(self, conversation);
   if (loaded > 0 || gh_conversation_get_floor(conversation, NULL, NULL))
     return TRUE;
   GhNip29Room *room = g_hash_table_lookup(self->by_room_id,
@@ -3417,7 +3876,10 @@ gh_nip29_service_load_newer(GhNip29Service *self, GhConversation *conversation, 
                             guint *out_loaded, GError **error)
 {
   g_return_val_if_fail(GH_IS_NIP29_SERVICE(self), FALSE);
-  return gh_store_nip29_load_newer(self->rooms_store, conversation, limit, out_loaded, error);
+  if (!gh_store_nip29_load_newer(self->rooms_store, conversation, limit, out_loaded, error))
+    return FALSE;
+  recover_loaded_projection(self, conversation);
+  return TRUE;
 }
 
 gboolean
@@ -3425,7 +3887,10 @@ gh_nip29_service_reset_latest(GhNip29Service *self, GhConversation *conversation
                               GError **error)
 {
   g_return_val_if_fail(GH_IS_NIP29_SERVICE(self), FALSE);
-  return gh_store_nip29_reset_latest(self->rooms_store, conversation, error);
+  if (!gh_store_nip29_reset_latest(self->rooms_store, conversation, error))
+    return FALSE;
+  recover_loaded_projection(self, conversation);
+  return TRUE;
 }
 
 gboolean
@@ -3482,6 +3947,10 @@ managed_hide(GhNip29Service *self, GhNip29Room *room)
   room->buzz_join_id[0] = 0;
   gboolean had_access = room->buzz_access;
   room->buzz_access = FALSE;
+  if (room->buzz_edit_lookup) {
+    g_cancellable_cancel(room->buzz_edit_lookup);
+    g_clear_object(&room->buzz_edit_lookup);
+  }
   thread_cancel(room);
   history_close(room);
   room_set_read(room, GH_NIP29_READ_IDLE, NULL);
@@ -3957,6 +4426,8 @@ gh_nip29_room_class_init(GhNip29RoomClass *klass)
   g_object_class_install_properties(object_class, ROOM_N_PROPS, room_props);
   room_signals[ROOM_SIGNAL_GROUP_CHANGED] = g_signal_new("group-changed",
     G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
+  room_signals[ROOM_SIGNAL_BUZZ_PROJECTION] = g_signal_new("buzz-projection-changed",
+    G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
 }
 
 static void
@@ -4010,6 +4481,10 @@ gh_nip29_service_dispose(GObject *object)
     GhNip29Room *room = g_ptr_array_index(self->rooms, i);
     history_close(room);
     thread_cancel(room);
+    if (room->buzz_edit_lookup) {
+      g_cancellable_cancel(room->buzz_edit_lookup);
+      g_clear_object(&room->buzz_edit_lookup);
+    }
     room_save_flush(room); /* the store is still open (see the header) */
     room->service = NULL;
   }

@@ -163,6 +163,17 @@ gboolean gh_message_nip29_room_split(const gchar *room_id, gchar **relay_url,
 GhMessage *gh_message_new_from_buzz_event(const gchar *account, const gchar *relay,
                                          const gchar *json, GError **error);
 gboolean gh_message_is_buzz(GhMessage *self);
+gboolean gh_message_can_buzz_edit(GhMessage *self);
+void gh_message_confirm_buzz_echo(GhMessage *, GhMessage *verified);
+gboolean gh_message_get_buzz_edit_unavailable(GhMessage *);
+void gh_message_set_buzz_edit_unavailable(GhMessage *, gboolean unavailable);
+/* When non-NULL, the signed replacement supplies the entire imeta set.
+ * No imeta tags on this event means no attachments, not a fallback. */
+const gchar *gh_message_get_buzz_edit_id(GhMessage *self);
+const gchar *gh_message_get_buzz_edit_json(GhMessage *self);
+/* The only signed attachment source; NULL for an unconfirmed local echo. */
+const gchar *gh_message_get_buzz_effective_json(GhMessage *self);
+void gh_message_set_buzz_edit(GhMessage *, const gchar *id, const gchar *json, const gchar *body);
 gboolean gh_message_is_buzz_rich(GhMessage *self);
 /* Explicit history fetch, not a live arrival or a read-through intent. */
 void gh_message_mark_buzz_history(GhMessage *self);

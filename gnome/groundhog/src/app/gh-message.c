@@ -74,7 +74,10 @@ struct _GhMessage {
   /* nostrc-zjkv: NIP-29/MLS reply target (the first e-reply or q tag). */
   gchar *reply_to_id;
   GhBuzzThread *buzz_thread;
+  gchar *buzz_edit_id, *buzz_edit_json, *buzz_edit_body;
   gboolean buzz;
+  gboolean buzz_editable;
+  gboolean buzz_edit_unavailable;
   gboolean buzz_quote;
   gboolean buzz_history;
   gboolean legacy_nip04; /* W33: a NIP-04 (kind 4) DM, kept as a local rumor */
@@ -85,6 +88,10 @@ enum {
   PROP_RUMOR_ID,
   PROP_SENDER,
   PROP_BODY,
+  PROP_EDITED,
+  PROP_EFFECTIVE_BODY,
+  PROP_BUZZ_EDIT_JSON,
+  PROP_BUZZ_EFFECTIVE_JSON,
   PROP_IS_OUTGOING,
   PROP_CREATED_AT,
   PROP_KIND,
@@ -311,7 +318,84 @@ const gchar *
 gh_message_get_content(GhMessage *self)
 {
   g_return_val_if_fail(GH_IS_MESSAGE(self), NULL);
-  return self->content;
+  if (self->buzz_edit_unavailable)
+    return _("Edited message unavailable");
+  return self->buzz_edit_body ? self->buzz_edit_body : self->content;
+}
+
+gboolean gh_message_can_buzz_edit(GhMessage *self)
+{
+  return self->buzz_editable && !self->buzz_edit_unavailable && gh_message_is_self(self);
+}
+
+gboolean gh_message_get_buzz_edit_unavailable(GhMessage *self) { return self->buzz_edit_unavailable; }
+
+void
+gh_message_set_buzz_edit_unavailable(GhMessage *self, gboolean unavailable)
+{
+  if (self->buzz_edit_unavailable == unavailable)
+    return;
+  self->buzz_edit_unavailable = unavailable;
+  g_object_freeze_notify(G_OBJECT(self));
+  g_object_notify_by_pspec(G_OBJECT(self), props[PROP_BODY]);
+  g_object_notify_by_pspec(G_OBJECT(self), props[PROP_EFFECTIVE_BODY]);
+  g_object_notify_by_pspec(G_OBJECT(self), props[PROP_BUZZ_EDIT_JSON]);
+  g_object_notify_by_pspec(G_OBJECT(self), props[PROP_BUZZ_EFFECTIVE_JSON]);
+  g_object_notify_by_pspec(G_OBJECT(self), props[PROP_EDITED]);
+  g_object_thaw_notify(G_OBJECT(self));
+}
+
+void
+gh_message_confirm_buzz_echo(GhMessage *self, GhMessage *verified)
+{
+  if (!self->buzz || self->is_signed || !verified->buzz || !verified->is_signed ||
+      g_strcmp0(self->room_id, verified->room_id) || g_strcmp0(self->rumor_id, verified->rumor_id))
+    return;
+  g_free(self->rumor_json);
+  self->rumor_json = g_strdup(verified->rumor_json);
+  self->is_signed = TRUE;
+  self->buzz_editable = verified->buzz_editable;
+  g_object_notify_by_pspec(G_OBJECT(self), props[PROP_BUZZ_EFFECTIVE_JSON]);
+}
+
+const gchar *gh_message_get_buzz_edit_id(GhMessage *self)
+{
+  return self->buzz_edit_unavailable ? NULL : self->buzz_edit_id;
+}
+
+const gchar *gh_message_get_buzz_edit_json(GhMessage *self)
+{
+  return self->buzz_edit_unavailable ? NULL : self->buzz_edit_json;
+}
+
+const gchar *
+gh_message_get_buzz_effective_json(GhMessage *self)
+{
+  return self->buzz && self->is_signed && !self->buzz_edit_unavailable
+    ? (self->buzz_edit_json ? self->buzz_edit_json : self->rumor_json) : NULL;
+}
+
+void
+gh_message_set_buzz_edit(GhMessage *self, const gchar *id, const gchar *json, const gchar *body)
+{
+  g_return_if_fail(self->buzz);
+  if (g_strcmp0(self->buzz_edit_id, id) == 0)
+    return;
+  gboolean edited_changed = !!self->buzz_edit_id != !!id;
+  g_free(self->buzz_edit_id);
+  g_free(self->buzz_edit_json);
+  g_free(self->buzz_edit_body);
+  self->buzz_edit_id = g_strdup(id);
+  self->buzz_edit_json = g_strdup(json);
+  self->buzz_edit_body = g_strdup(body);
+  g_object_freeze_notify(G_OBJECT(self));
+  g_object_notify_by_pspec(G_OBJECT(self), props[PROP_BODY]);
+  g_object_notify_by_pspec(G_OBJECT(self), props[PROP_EFFECTIVE_BODY]);
+  g_object_notify_by_pspec(G_OBJECT(self), props[PROP_BUZZ_EDIT_JSON]);
+  g_object_notify_by_pspec(G_OBJECT(self), props[PROP_BUZZ_EFFECTIVE_JSON]);
+  if (edited_changed)
+    g_object_notify_by_pspec(G_OBJECT(self), props[PROP_EDITED]);
+  g_object_thaw_notify(G_OBJECT(self));
 }
 
 gboolean
@@ -363,7 +447,7 @@ gh_message_dup_display_text(GhMessage *self)
   if (self->kind == GH_MESSAGE_MLS_POLL_VOTE_KIND)
     /* TRANSLATORS: a vote on a poll in an encrypted group. */
     return g_strdup(_("Voted on a poll"));
-  if (gh_message_is_buzz_rich(self))
+  if (self->buzz_edit_unavailable || self->buzz_edit_id || gh_message_is_buzz_rich(self))
     return g_strdup(gh_message_get_content(self));
   /* A NIP-18 repost or quote reads as what it shares, never its JSON
    * (nostrc-yarxx): the quote's own text, as the conversation shows it. */
@@ -712,6 +796,7 @@ new_group_message(const gchar *account_pubkey, const gchar *relay_url,
   GhMessage *self = g_object_new(GH_TYPE_MESSAGE, NULL);
   self->nip29 = TRUE;
   self->buzz = buzz;
+  self->buzz_editable = buzz && is_signed && gh_buzz_wire_editable(event);
   self->is_signed = is_signed;
   /* NIP-29 relays accept kind-9 group chat messages. A poll's NIP-88
    * definition/response tags live in that envelope with a poll marker. */
@@ -1004,8 +1089,18 @@ gh_message_get_property(GObject *object, guint id, GValue *value, GParamSpec *ps
   case PROP_SENDER:
     g_value_set_string(value, self->sender);
     break;
+  case PROP_EDITED:
+    g_value_set_boolean(value, gh_message_get_buzz_edit_id(self) != NULL);
+    break;
+  case PROP_BUZZ_EFFECTIVE_JSON:
+    g_value_set_string(value, gh_message_get_buzz_effective_json(self));
+    break;
+  case PROP_BUZZ_EDIT_JSON:
+    g_value_set_string(value, gh_message_get_buzz_edit_json(self));
+    break;
+  case PROP_EFFECTIVE_BODY:
   case PROP_BODY:
-    g_value_set_string(value, self->content);
+    g_value_set_string(value, gh_message_get_content(self));
     break;
   case PROP_IS_OUTGOING:
     g_value_set_boolean(value, gh_message_is_self(self));
@@ -1053,6 +1148,9 @@ gh_message_finalize(GObject *object)
   g_free(self->group_relay);
   g_free(self->reply_to_id);
   g_free(self->buzz_thread);
+  g_free(self->buzz_edit_id);
+  g_free(self->buzz_edit_json);
+  g_free(self->buzz_edit_body);
   g_clear_pointer(&self->attachments, g_ptr_array_unref);
   g_ptr_array_unref(self->relays);
   G_OBJECT_CLASS(gh_message_parent_class)->finalize(object);
@@ -1068,6 +1166,10 @@ gh_message_class_init(GhMessageClass *klass)
   props[PROP_RUMOR_ID] = g_param_spec_string("rumor-id", NULL, NULL, NULL, ro);
   props[PROP_SENDER] = g_param_spec_string("sender", NULL, NULL, NULL, ro);
   props[PROP_BODY] = g_param_spec_string("body", NULL, NULL, NULL, ro);
+  props[PROP_EDITED] = g_param_spec_boolean("edited", NULL, NULL, FALSE, ro);
+  props[PROP_EFFECTIVE_BODY] = g_param_spec_string("effective-body", NULL, NULL, NULL, ro);
+  props[PROP_BUZZ_EDIT_JSON] = g_param_spec_string("buzz-edit-json", NULL, NULL, NULL, ro);
+  props[PROP_BUZZ_EFFECTIVE_JSON] = g_param_spec_string("buzz-effective-json", NULL, NULL, NULL, ro);
   props[PROP_IS_OUTGOING] = g_param_spec_boolean("is-outgoing", NULL, NULL, FALSE, ro);
   props[PROP_CREATED_AT] = g_param_spec_int64("created-at", NULL, NULL,
                                               0, G_MAXINT64, 0, ro);

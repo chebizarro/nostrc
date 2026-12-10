@@ -119,6 +119,7 @@ void gh_conversation_store_set_account(GhConversationStore *self,
  * after the previous account's rooms were removed. */
 const gchar *gh_conversation_store_get_account(GhConversationStore *self);
 GhMessagePolicy *gh_conversation_store_get_policy(GhConversationStore *self);
+gboolean gh_conversation_store_classify(GhConversationStore *, GhMessage *, GhMessageDisposition *, GError **);
 gboolean gh_conversation_store_get_visibility_updating(GhConversationStore *self);
 gboolean gh_conversation_store_is_restoring_visibility(GhConversationStore *self);
 /* Policy coordinator only; reload never emits message-added or replays alerts. */

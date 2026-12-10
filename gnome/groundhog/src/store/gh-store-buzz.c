@@ -291,10 +291,10 @@ gh_store_buzz_put_evidence(GhStore *store, gint64 room, const GhStoreBuzzEvidenc
   gboolean ok = run(store, e->kind == GH_STORE_BUZZ_EDIT
     ? "INSERT INTO buzz_edits(conversation_id,event_id,target_id,event_json,pending_received_at,created_at) "
       "VALUES(?1,?2,?3,?4,CASE WHEN ?5 THEN ?6 END,?7) ON CONFLICT(conversation_id,event_id) "
-      "DO UPDATE SET pending_received_at=NULL WHERE NOT ?5 AND target_id=?3 AND event_json=?4"
+      "DO UPDATE SET pending_received_at=NULL WHERE NOT ?5 AND target_id=?3"
     : "INSERT INTO buzz_event_tombstones(conversation_id,deletion_id,target_id,event_json,pending_received_at) "
       "VALUES(?1,?2,?3,?4,CASE WHEN ?5 THEN ?6 END) ON CONFLICT(conversation_id,target_id,deletion_id) "
-      "DO UPDATE SET pending_received_at=NULL WHERE NOT ?5 AND event_json=?4",
+      "DO UPDATE SET pending_received_at=NULL WHERE NOT ?5",
     BINDS(I(room), T(e->event_id), T(e->target_id), T(e->event_json), I(e->pending), I(now), I(e->created_at)), error);
   if (!finish(store, ok && (!e->pending || prune_pending(store, relay, now, &evicted, error)), error))
     return FALSE;
@@ -314,6 +314,15 @@ gh_store_buzz_lookup_edit(GhStore *store, gint64 room, const gchar *target, GErr
     "AND NOT EXISTS(SELECT 1 FROM buzz_event_tombstones t WHERE t.conversation_id=?1 AND t.target_id=e.event_id "
     "AND t.pending_received_at IS NULL) ORDER BY e.created_at DESC,e.event_id DESC LIMIT 1",
     BINDS(I(room), T(target)), FALSE, error);
+}
+
+gchar *
+gh_store_buzz_lookup_edit_event(GhStore *store, gint64 room, const gchar *id, GError **error)
+{
+  if (!managed(store, room, error))
+    return NULL;
+  return lookup(store, "SELECT event_json FROM buzz_edits WHERE conversation_id=?1 AND event_id=?2 "
+    "AND pending_received_at IS NULL", BINDS(I(room), T(id)), FALSE, error);
 }
 
 gboolean
@@ -359,19 +368,61 @@ valid_limit(guint limit, GError **error)
 }
 
 #define UNEXPIRED "(pending_received_at IS NULL OR pending_received_at>?3)"
-GPtrArray *
-gh_store_buzz_list_evidence(GhStore *store, gint64 room, const gchar *target, guint limit,
-                              gboolean *more, GError **error)
+static GPtrArray *
+list_evidence(GhStore *store, gint64 room, const gchar *target, guint limit,
+              gboolean pending_only, gboolean *more, GError **error)
 {
   if (!valid_limit(limit, error) || !managed(store, room, error))
     return NULL;
   gint64 cutoff = gh_clock_get_real_time(gh_store_get_clock(store)) - G_TIME_SPAN_SECOND * GH_STORE_BUZZ_PENDING_TTL;
   return list(store, "SELECT 0 AS kind,event_id,target_id,event_json,created_at,pending_received_at IS NOT NULL "
     "FROM buzz_edits WHERE conversation_id=?1 AND target_id=?2 AND " UNEXPIRED
+    " AND (NOT ?5 OR pending_received_at IS NOT NULL)"
     " UNION ALL SELECT 1,deletion_id,target_id,event_json,0,pending_received_at IS NOT NULL "
     "FROM buzz_event_tombstones WHERE conversation_id=?1 AND target_id=?2 AND " UNEXPIRED
-    " ORDER BY kind,created_at DESC,event_id DESC LIMIT ?4", BINDS(I(room), T(target), I(cutoff), I(limit + 1)),
+    " AND (NOT ?5 OR pending_received_at IS NOT NULL)"
+    " ORDER BY kind,created_at DESC,event_id DESC LIMIT ?4", BINDS(I(room), T(target), I(cutoff), I(limit + 1), I(pending_only)),
     limit, more, evidence_row, evidence_free, error);
+}
+
+GPtrArray *
+gh_store_buzz_list_evidence(GhStore *store, gint64 room, const gchar *target, guint limit,
+                            gboolean *more, GError **error)
+{
+  return list_evidence(store, room, target, limit, FALSE, more, error);
+}
+
+gboolean
+gh_store_buzz_expire_target(GhStore *store, gint64 room, const gchar *target, gboolean *expired,
+                            GError **error)
+{
+  if (!managed(store, room, error))
+    return FALSE;
+  const gint64 cutoff = gh_clock_get_real_time(gh_store_get_clock(store)) -
+                        G_TIME_SPAN_SECOND * GH_STORE_BUZZ_PENDING_TTL;
+  if (!run(store, "DELETE FROM buzz_edits WHERE conversation_id=?1 AND target_id=?2 "
+                  "AND pending_received_at<=?3", BINDS(I(room), T(target), I(cutoff)), error))
+    return FALSE;
+  *expired = sqlite3_changes(gh_store_get_db(store)) > 0;
+  if (!run(store, "DELETE FROM buzz_event_tombstones WHERE conversation_id=?1 AND target_id=?2 "
+                  "AND pending_received_at<=?3", BINDS(I(room), T(target), I(cutoff)), error))
+    return FALSE;
+  *expired |= sqlite3_changes(gh_store_get_db(store)) > 0;
+  return TRUE;
+}
+
+GPtrArray *
+gh_store_buzz_list_pending_evidence(GhStore *store, gint64 room, const gchar *target, GError **error)
+{
+  return list_evidence(store, room, target, GH_STORE_BUZZ_PAGE_LIMIT, TRUE, NULL, error);
+}
+
+gboolean
+gh_store_buzz_withhold_projection(GhStore *store, gint64 room, const gchar *id, GError **error)
+{
+  return managed(store, room, error) &&
+    run(store, "UPDATE messages SET body=NULL WHERE conversation_id=?1 AND backend_msg_id=?2",
+      BINDS(I(room), T(id)), error);
 }
 
 gboolean
@@ -380,12 +431,19 @@ gh_store_buzz_project_message(GhStore *store, gint64 room, const gchar *id, cons
 {
   if (body && strlen(body) > GH_STORE_MAX_BODY)
     return invalid(error);
-  if (!managed(store, room, error) ||
-      !run(store, "UPDATE messages SET body=?3,"
-          "social_hidden=?4,social_content_hidden=?5 WHERE conversation_id=?1 AND backend_msg_id=?2",
-          BINDS(I(room), T(id), T(body), I(!!hidden || !!content_hidden), I(!!content_hidden)), error))
+  if (!managed(store, room, error) || !gh_store_begin(store, error))
     return FALSE;
-  return sqlite3_changes(gh_store_get_db(store)) > 0 || not_found(error);
+  gboolean ok = run(store, "UPDATE messages SET body=?3,"
+    "social_hidden=?4,social_content_hidden=?5 WHERE conversation_id=?1 AND backend_msg_id=?2",
+    BINDS(I(room), T(id), T(body), I(!!hidden || !!content_hidden), I(!!content_hidden)), error);
+  if (ok && !sqlite3_changes(gh_store_get_db(store)))
+    ok = not_found(error);
+  /* A policy projection may already have visited this row with its old body.
+   * Its final commit falls back to our fresh flags if the work row is absent. */
+  if (ok)
+    ok = run(store, "DELETE FROM social_visibility_work WHERE message_id=(SELECT id FROM messages "
+      "WHERE conversation_id=?1 AND backend_msg_id=?2)", BINDS(I(room), T(id)), error);
+  return finish(store, ok, error);
 }
 
 #define ROOT(row) ((row)->root_id ? (row)->root_id : "")

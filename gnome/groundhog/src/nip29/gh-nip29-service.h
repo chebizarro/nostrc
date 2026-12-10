@@ -363,6 +363,11 @@ GhNip29Op *gh_nip29_service_join_managed(GhNip29Service *, const gchar *url,
                                         guint64 generation, guint64 epoch,
                                         const gchar *metadata, GError **);
 gboolean gh_nip29_room_get_buzz_access(GhNip29Room *);
+/* Internal seams; caller has verified a fresh strong head. */
+gboolean gh_nip29_room_apply_buzz_edit_head(GhNip29Room *, const gchar *verified_edit, GError **);
+GhNip29Op *gh_nip29_room_enqueue_buzz_edit(GhNip29Room *, const NostrEvent *original,
+                                        const NostrEvent *head, const gchar *body,
+                                        gboolean clear_media, GError **);
 /* Room-local thread APIs. List returns the root first, then chronological
  * descendants; when missing, the root has no row in the result. */
 GhMessage *gh_nip29_room_get_thread_message(GhNip29Room *, const gchar *id, GError **);
