@@ -2422,6 +2422,22 @@ on_op_changed(GhNip29Outbox *outbox, GhNip29Op *op, gpointer data)
     }
     return;
   }
+  if (kind == NOSTR_KIND_DELETION && room->buzz_managed && room->buzz_access &&
+      (result == GH_NIP29_OP_ACCEPTED || result == GH_NIP29_OP_DUPLICATE)) {
+    const gchar *wire = gh_nip29_op_get_signed_json(op);
+    g_autoptr(NostrEvent) event = nostr_event_new();
+    GhConversation *conversation = gh_conversation_store_lookup(self->conversations, room->room_id);
+    if (conversation && wire &&
+        nostr_event_deserialize_signed(event, wire, NULL) == NOSTR_EVENT_VALIDATION_OK) {
+      const gchar *target = first_tag_value(event, "e");
+      g_autoptr(GError) error = NULL;
+      if (target && gh_conversation_lookup_message(conversation, target) &&
+          !room_buzz_delete_target(room, event, wire, target, FALSE, &error))
+        g_message("Groundhog could not store a Workspace deletion: %s",
+                  error ? error->message : "unknown error");
+    }
+    return;
+  }
   if (kind == NOSTR_KIND_SIMPLE_GROUP_DELETE_EVENT &&
       (result == GH_NIP29_OP_ACCEPTED || result == GH_NIP29_OP_DUPLICATE)) {
     /* Our own deletion, accepted: at once, before the relay echoes it. */
@@ -3419,9 +3435,9 @@ gh_nip29_service_send_reaction_with_tags(GhNip29Service *self, GhNip29Room *room
   GhNip29Op *op = reaction_json ? room_enqueue(room, reaction_json, error) : NULL;
   if (!op)
     return NULL;
-  /* Local echo: compute the event id from the template and admit a
-   * GhReaction so the chip shows immediately. */
-  if (reactions) {
+  /* A Workspace shows reactions received from the relay. Ordinary NIP-29
+   * retains its optimistic chip. */
+  if (reactions && !room->buzz_managed) {
     NostrEvent *event = nostr_event_new();
     if (event && nostr_event_deserialize_compact(event, reaction_json, NULL) == 1) {
       gchar id[65] = { 0 };
@@ -3480,6 +3496,9 @@ gh_nip29_service_delete_message(GhNip29Service *self, GhNip29Room *room, const g
     g_autoptr(GhNip29Op) op = gh_nip29_service_send_deletion(self, room, event_id, error);
     if (!op)
       return FALSE;
+    /* Wait for an OK or a signed echo before dropping a Workspace row. */
+    if (room->buzz_managed)
+      return TRUE;
     /* The relay deletes it (NIP-09): no later event may cite it. */
     if (gh_nip29_timeline_remove(room->timeline, event_id))
       room_save(room);

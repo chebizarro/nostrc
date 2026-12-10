@@ -412,7 +412,10 @@ sync_room(GhWindow *window)
     gh_sidebar_page_set_panel_selection(sidebar, NULL);
     return;
   }
-  set_edit_available(window, !gh_nip29_room_get_buzz_read_only(ui->room));
+  gboolean read_only = gh_nip29_room_get_buzz_read_only(ui->room);
+  set_edit_available(window, !read_only);
+  gh_conversation_view_set_read_only(GH_CONVERSATION_VIEW(gh_content_page_get_view(
+    gh_window_get_content(window))), read_only);
   gh_composer_set_workspace_attach(gh_content_page_get_composer(gh_window_get_content(window)),
                                     !gh_nip29_room_get_buzz_read_only(ui->room) &&
                                     !gh_nip29_room_get_buzz_forum(ui->room));
@@ -535,6 +538,8 @@ clear_room(GhWindow *window)
     g_clear_object(&ui->room_workspace);
   }
   set_edit_available(window, FALSE);
+  gh_conversation_view_set_read_only(GH_CONVERSATION_VIEW(gh_content_page_get_view(
+    gh_window_get_content(window))), FALSE);
   gh_content_page_set_buzz_search_available(gh_window_get_content(window), FALSE);
   gh_content_page_set_workspace_dm_privacy(gh_window_get_content(window), NULL);
   set_banner(gh_content_page_get_workspace_banner(gh_window_get_content(window)), NULL, NULL, NULL);
