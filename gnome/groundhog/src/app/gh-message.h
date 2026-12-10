@@ -179,6 +179,7 @@ const gchar *gh_message_get_buzz_edit_id(GhMessage *self);
 const gchar *gh_message_get_buzz_edit_json(GhMessage *self);
 /* The only signed attachment source; NULL for an unconfirmed local echo. */
 const gchar *gh_message_get_buzz_effective_json(GhMessage *self);
+guint gh_message_count_buzz_attachments(GhMessage *self);
 void gh_message_set_buzz_edit(GhMessage *, const gchar *id, const gchar *json, const gchar *body);
 gboolean gh_message_is_buzz_rich(GhMessage *self);
 /* Explicit history fetch, not a live arrival or a read-through intent. */

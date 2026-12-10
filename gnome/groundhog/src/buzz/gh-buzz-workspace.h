@@ -36,6 +36,9 @@ G_DECLARE_FINAL_TYPE(GhBuzzWorkspace, gh_buzz_workspace, GH, BUZZ_WORKSPACE, GOb
 const gchar *gh_buzz_workspace_get_relay_url(GhBuzzWorkspace *);
 const gchar *gh_buzz_workspace_get_display_name(GhBuzzWorkspace *);
 GhBuzzWorkspaceState gh_buzz_workspace_get_state(GhBuzzWorkspace *);
+typedef struct _GhBuzzMedia GhBuzzMedia;
+/* Owned reference; NULL unless currently admitted. */
+GhBuzzMedia *gh_buzz_workspace_dup_media(GhBuzzWorkspace *);
 GhBuzzSignInFailure gh_buzz_workspace_get_sign_in_failure(GhBuzzWorkspace *);
 const gchar *gh_buzz_workspace_get_detail(GhBuzzWorkspace *);
 gboolean gh_buzz_workspace_get_discovery_incomplete(GhBuzzWorkspace *);

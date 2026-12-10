@@ -6,6 +6,7 @@
 #include "gh-auth-policy.h"
 #include "gh-identity.h"
 #include "gh-nip11.h"
+#include "gh-buzz-media.h"
 #include "gh-relay-auth.h"
 #include "gh-relay-auth-refusal.h"
 #include "gh-clock.h"
@@ -112,6 +113,8 @@ struct _GhBuzzWorkspace {
   GObject parent_instance;
   GhStore *store;
   GhAccountController *accounts;
+  GhBuzzMedia *media;
+  GCancellable *media_cancel;
   GhNip29Service *groups;
   GhNetHttp *http;
   GhStoreBuzzWorkspace record;
@@ -160,11 +163,22 @@ static void rebuild_channels(GhBuzzWorkspace *);
 static void sync_ephemeral(GhBuzzWorkspace *);
 
 static void
+stop_media(GhBuzzWorkspace *self)
+{
+  if (self->media_cancel)
+    g_cancellable_cancel(self->media_cancel);
+  g_clear_object(&self->media_cancel);
+  g_clear_object(&self->media);
+}
+
+static void
 state_set(GhBuzzWorkspace *self, GhBuzzWorkspaceState state, const gchar *detail)
 {
   g_object_freeze_notify(G_OBJECT(self));
   if (state != self->state) {
     self->state = state;
+    if (state != GH_BUZZ_READY)
+      stop_media(self);
     if (state != GH_BUZZ_READY)
       gh_buzz_read_state_stop(self->read_state);
     sync_ephemeral(self);
@@ -298,6 +312,7 @@ gh_buzz_workspace_suspend(GhBuzzWorkspace *self)
   if (!self->store)
     return;
   self->epoch++;
+  stop_media(self);
   gh_buzz_read_state_stop(self->read_state);
   gh_buzz_presence_stop(self->presence);
   gh_buzz_dm_cancel_all(self->dm_commands);
@@ -332,6 +347,20 @@ current(GhBuzzWorkspace *self, guint64 epoch)
   return self->store && !self->removing && self->epoch == epoch && self->generation &&
     gh_account_controller_get_generation(self->accounts) == self->generation &&
     gh_account_controller_get_state(self->accounts) == GH_ACCOUNT_STATE_ACTIVE;
+}
+
+GhBuzzMedia *
+gh_buzz_workspace_dup_media(GhBuzzWorkspace *self)
+{
+  if (!current(self, self->epoch) || self->state != GH_BUZZ_READY || !self->cancel)
+    return NULL;
+  if (!self->media) {
+    g_clear_object(&self->media_cancel);
+    self->media_cancel = g_cancellable_new();
+    self->media = gh_buzz_media_new(self->http, self->accounts, self->account, self->generation,
+                                   self->record.relay_url, self->media_cancel);
+  }
+  return self->media ? g_object_ref(self->media) : NULL;
 }
 
 typedef struct {

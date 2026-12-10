@@ -4,6 +4,9 @@
 #include "gh-buzz-workflow.h"
 
 #include <glib/gi18n.h>
+#include <jansson.h>
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(json_t, json_decref)
 #include <nostr-gtk-1.0/gn-nostr-reference.h>
 
 #include <nostr-event.h>
@@ -375,6 +378,19 @@ gh_message_get_buzz_effective_json(GhMessage *self)
 {
   return self->buzz && self->is_signed && !self->buzz_edit_unavailable
     ? (self->buzz_edit_json ? self->buzz_edit_json : self->rumor_json) : NULL;
+}
+
+guint
+gh_message_count_buzz_attachments(GhMessage *self)
+{
+  const gchar *effective = gh_message_get_buzz_effective_json(self);
+  g_autoptr(json_t) root = effective ? json_loads(effective, JSON_REJECT_DUPLICATES, NULL) : NULL;
+  json_t *tags = json_object_get(root, "tags"), *tag;
+  guint count = 0;
+  size_t i;
+  json_array_foreach(tags, i, tag)
+    count += g_strcmp0(json_string_value(json_array_get(tag, 0)), "imeta") == 0;
+  return count;
 }
 
 void

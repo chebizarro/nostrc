@@ -296,6 +296,9 @@ test_buzz_ui(void)
   g_assert_false(gtk_widget_get_visible(typing_label));
 
   GhComposer *composer = gh_content_page_get_composer(content);
+  GtkWidget *attach = buzz_widget(GTK_WIDGET(composer), "attach_button");
+  g_assert_nonnull(attach);
+  g_assert_true(gtk_widget_get_visible(attach));
   guint pulses = 0;
   gulong activity_id = g_signal_connect(composer, "user-activity", G_CALLBACK(composer_pulse), &pulses);
   gh_composer_set_text(composer, "restored draft");
@@ -323,20 +326,48 @@ test_buzz_ui(void)
   g_autoptr(GhNip29Room) room = gh_nip29_service_lookup_room(f.core.service,
     gh_conversation_get_room_id(conversation));
   g_autoptr(GError) error = NULL;
-  g_autoptr(GhNip29Op) send = gh_nip29_service_send(f.core.service, room, "Sent from the channel", &error);
-  g_assert_no_error(error);
-  UI_WAIT(gh_nip29_op_result_is_final(gh_nip29_op_get_result(send)));
-  g_assert_cmpint(gh_nip29_op_get_result(send), ==, GH_NIP29_OP_ACCEPTED);
+  g_test_message("Disclose plaintext and send from the Workspace composer");
+  gsize png_size;
+  guint8 *png = g_base64_decode(media_png, &png_size);
+  g_autoptr(GBytes) media_body = g_bytes_new_take(png, png_size);
+  g_autofree gchar *media_hash = g_compute_checksum_for_bytes(G_CHECKSUM_SHA256, media_body);
+  g_autofree gchar *media_origin = gh_nip11_document_url(f.relay.url, NULL);
+  gsize origin_len = strlen(media_origin);
+  if (media_origin[origin_len - 1] == '/')
+    media_origin[origin_len - 1] = 0;
+  BuzzMediaServer media = {.body = media_body, .origin = media_origin, .hash = media_hash};
+  soup_server_add_handler(f.relay.server, "/media", buzz_media_http, &media, NULL);
+  gchar media_dir[] = "w8-ui-media-XXXXXX";
+  g_assert_nonnull(g_mkdtemp(media_dir));
+  g_autofree gchar *file_path = g_build_filename(media_dir, "attachment.png", NULL);
+  g_assert_true(g_file_set_contents(file_path, (const gchar *)png, png_size, NULL));
+  g_autoptr(GFile) attachment = g_file_new_for_path(file_path);
+  gh_composer_set_text(composer, "Sent from the channel");
+  g_signal_emit_by_name(composer, "workspace-attach-requested", attachment);
+  AdwAlertDialog *media_confirmation = ADW_ALERT_DIALOG(buzz_dialog(window));
+  g_assert_nonnull(strstr(adw_alert_dialog_get_body(media_confirmation), "unencrypted"));
+  g_assert_nonnull(strstr(adw_alert_dialog_get_body(media_confirmation), f.relay.url));
+  g_assert_cmpuint(media.puts, ==, 0);
+  click_response(window, "_Upload and Send");
+  NostrEvent *media_event = NULL;
+  UI_WAIT(media_event || (media_event = nip29_last_received(&f.relay, 9)));
+  g_autofree gchar *sent_id = g_strdup(nip29_event_id(media_event));
+  g_assert_cmpstr(nostr_event_get_content(media_event), ==, "Sent from the channel");
+  nostr_event_free(media_event);
+  g_assert_cmpuint(media.puts, ==, 1);
+  g_assert_cmpint(g_remove(file_path), ==, 0);
+  g_assert_cmpint(g_rmdir(media_dir), ==, 0);
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
   g_autoptr(GhNip29Op) reaction = gh_nip29_service_send_reaction(f.core.service, room,
     gh_message_get_rumor_id(first), hex_bob, "40002", "+", NULL, &error);
   g_assert_no_error(error);
   UI_WAIT(gh_nip29_op_result_is_final(gh_nip29_op_get_result(reaction)));
   g_assert_cmpint(gh_nip29_op_get_result(reaction), ==, GH_NIP29_OP_ACCEPTED);
   g_test_message("Edit the sent message at compact width without replacing the composer draft");
-  const gchar *sent_id = gh_nip29_op_get_event_id(send);
-  GhMessage *sent = gh_conversation_lookup_message(conversation, sent_id);
-  g_assert_nonnull(sent);
+  GhMessage *sent = NULL;
+  UI_WAIT((sent = gh_conversation_lookup_message(conversation, sent_id)) != NULL);
   UI_WAIT(gh_message_can_buzz_edit(sent));
+  UI_WAIT(buzz_widget(GTK_WIDGET(view), "buzz_save_attachment") != NULL);
   gh_composer_set_text(composer, "Regular draft");
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(view), "win.buzz-edit", "(ss)",
     gh_conversation_get_room_id(conversation), sent_id));
@@ -358,23 +389,27 @@ test_buzz_ui(void)
   edit = buzz_dialog(window);
   edit_draft = buzz_widget(GTK_WIDGET(edit), "edit_draft");
   gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(edit_draft)), "<b>Edited text</b>", -1);
+  GtkWidget *remove = buzz_widget(GTK_WIDGET(edit), "edit_remove_attachments");
+  g_assert_nonnull(remove);
+  gtk_check_button_set_active(GTK_CHECK_BUTTON(remove), TRUE);
   click_response(window, "_Save Changes");
   UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
   UI_WAIT(g_strcmp0(gh_message_get_content(sent), "<b>Edited text</b>") == 0);
   UI_WAIT(has_label(GTK_WIDGET(view), "<b>Edited text</b>"));
+  g_assert_null(buzz_widget(GTK_WIDGET(view), "buzz_save_attachment"));
   g_assert_nonnull(gh_message_get_buzz_edit_id(sent));
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
   g_clear_pointer(&draft, g_free);
   draft = gh_composer_dup_text(composer);
   g_assert_cmpstr(draft, ==, "Regular draft");
   gh_composer_set_text(composer, "");
-  g_assert_true(gh_nip29_service_delete_message(f.core.service, room, gh_nip29_op_get_event_id(send),
+  g_assert_true(gh_nip29_service_delete_message(f.core.service, room, sent_id,
                                                TRUE, &error));
   g_assert_no_error(error);
   UI_WAIT(g_list_model_get_n_items(G_LIST_MODEL(conversation)) == 1);
   NostrEvent *deletion = NULL;
   UI_WAIT(deletion || (deletion = nip29_last_received(&f.relay, 5)));
-  g_assert_cmpstr(nip29_tag_value(deletion, "e"), ==, gh_nip29_op_get_event_id(send));
+  g_assert_cmpstr(nip29_tag_value(deletion, "e"), ==, sent_id);
   nostr_event_free(deletion);
 
   g_test_message("Display live workflow output without making its owner a mention");
@@ -442,6 +477,9 @@ test_buzz_ui(void)
   g_assert_cmpuint(f.relay.buzz_read_posts, ==, before_thread_posts);
   g_autoptr(GPtrArray) thread_intents = read_intents(&f);
   g_assert_cmpuint(thread_intents->len, ==, 0);
+  GtkWidget *thread_attach = buzz_widget(GTK_WIDGET(thread), "thread_attach");
+  g_assert_nonnull(thread_attach);
+  g_assert_true(gtk_widget_is_sensitive(thread_attach));
   GtkWidget *thread_draft = buzz_widget(GTK_WIDGET(thread), "thread_draft");
   GtkWidget *thread_send = buzz_widget(GTK_WIDGET(thread), "thread_send");
   g_assert_false(gtk_widget_get_sensitive(thread_send));
@@ -738,6 +776,7 @@ test_buzz_ui(void)
   g_autofree gchar *dm_badge = g_strdup_printf("%s · Unread · 7 mentions", gh_nip29_room_get_name(dm_room));
   UI_WAIT(has_label(GTK_WIDGET(workspace_page), dm_badge));
   g_assert_false(gtk_widget_get_visible(search_button));
+  g_assert_true(gtk_widget_get_visible(attach));
   GtkWidget *disclosure = buzz_widget(GTK_WIDGET(content), "workspace_dm_privacy");
   g_assert_true(gtk_widget_get_visible(disclosure));
   g_assert_nonnull(strstr(gtk_label_get_text(GTK_LABEL(disclosure)), "Not end-to-end encrypted"));
@@ -834,9 +873,8 @@ test_buzz_ui(void)
   UI_WAIT(f.relay.buzz_search_reqs == before_delete_search + 1);
   g_autoptr(SoupWebsocketConnection) deleted_search = g_object_ref(f.relay.buzz_search_connection);
   g_test_message("Signed channel deletion closes a held search without EOSE");
-  g_clear_object(&send);
   f.relay.buzz_admin_hold_state = TRUE;
-  send = gh_buzz_admin_delete(workspace, room, &error);
+  g_autoptr(GhNip29Op) send = gh_buzz_admin_delete(workspace, room, &error);
   g_assert_no_error(error);
   g_assert_nonnull(send);
   UI_WAIT(gh_nip29_op_result_is_final(gh_nip29_op_get_result(send)));
