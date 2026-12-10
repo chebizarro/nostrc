@@ -392,6 +392,11 @@ jump_page(gpointer data)
     resolve_root(dialog, pane->hit);
     return G_SOURCE_REMOVE;
   }
+  if (gh_nip29_room_get_buzz_forum(pane->room)) {
+    pane->thread_root = g_strdup(id);
+    jump_thread(dialog);
+    return G_SOURCE_REMOVE;
+  }
   if (gh_conversation_view_scroll_to_message(view, id)) {
     adw_dialog_close(dialog);
     return G_SOURCE_REMOVE;

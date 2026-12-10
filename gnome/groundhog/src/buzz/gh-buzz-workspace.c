@@ -1436,7 +1436,11 @@ search_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
   } else if (update->notice == GH_RELAY_NOTICE_EVENT && update->authenticated && update->stored &&
              search->hits->len < search->limit) {
     g_autoptr(GhMessage) hit = gh_nip29_room_decode_buzz_hit(search->room, update->event_json);
-    if (hit && (!search->id || g_str_equal(search->id, gh_message_get_rumor_id(hit))) &&
+    gint kind = hit ? gh_message_get_kind(hit) : 0;
+    gboolean forum = gh_nip29_room_get_buzz_forum(search->room);
+    if (hit && (forum ? (kind == GH_BUZZ_KIND_FORUM_POST || kind == GH_BUZZ_KIND_FORUM_COMMENT)
+                     : kind != GH_BUZZ_KIND_FORUM_POST) &&
+        (!search->id || g_str_equal(search->id, gh_message_get_rumor_id(hit))) &&
         (!gh_message_get_expires_at(hit) || gh_message_get_expires_at(hit) > now(self)) &&
         g_hash_table_add(search->seen, g_strdup(gh_message_get_rumor_id(hit))))
       g_ptr_array_add(search->hits, g_steal_pointer(&hit));
@@ -1461,7 +1465,9 @@ search_read(GhBuzzWorkspace *self, GhNip29Room *room, const gchar *query, const 
   NostrFilters *filters = nostr_filters_new();
   NostrFilter *filter = nostr_filter_new();
   const int kinds[] = { 9, GH_BUZZ_KIND_RICH };
-  nostr_filter_set_kinds(filter, kinds, G_N_ELEMENTS(kinds));
+  const int forum_kinds[] = { GH_BUZZ_KIND_FORUM_POST, GH_BUZZ_KIND_FORUM_COMMENT };
+  nostr_filter_set_kinds(filter, gh_nip29_room_get_buzz_forum(room) ? forum_kinds : kinds,
+                        G_N_ELEMENTS(kinds));
   nostr_filter_tags_append(filter, "h", gh_nip29_room_get_group_id(room), NULL);
   if (id)
     nostr_filter_set_ids(filter, &id, 1);

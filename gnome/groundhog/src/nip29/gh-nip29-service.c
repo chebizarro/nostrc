@@ -100,6 +100,7 @@ gh_nip29_relay_key_state_get_type(void)
 #include "gh-store-buzz.h"
 #include "gh-buzz-wire.h"
 #include "gh-buzz-edit.h"
+#include "gh-buzz-forum.h"
 #include "gh-buzz-workflow.h"
 #include "gh-buzz-http.h"
 #include "gh-conversation-private.h"
@@ -108,6 +109,13 @@ gh_nip29_relay_key_state_get_type(void)
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(NostrEvent, nostr_event_free)
 
 typedef struct _Relay Relay;
+
+typedef struct {
+  gchar channel[37], id[65];
+  gint64 received;
+  gboolean history;
+  gchar json[];
+} ForumPending;
 
 struct _GhNip29Room {
   GObject parent_instance;
@@ -166,7 +174,7 @@ struct _GhNip29Room {
   gboolean listed, buzz_managed, buzz_access, buzz_read_only, buzz_archived, buzz_guest, buzz_dm;
   gboolean buzz_edit_incomplete;
   GCancellable *buzz_edit_lookup;
-  gboolean buzz_workflow;
+  gboolean buzz_workflow, buzz_forum, buzz_stream;
   GHashTable *buzz_roles; /* verified 39002 pubkey -> role; NULL value means unknown */
   gchar buzz_join_id[65];
   Relay *batch;
@@ -188,6 +196,8 @@ struct _Relay {
   guint batch_idle;
   gboolean batch_pending, batch_syncing;
   GPtrArray *batches, *batch_rooms; /* batch_rooms borrows the service rooms */
+  GQueue forum_pending; /* signed, scoped evidence awaiting its target */
+  gboolean forum_draining;
   guint key_retry;             /* GhClock timeout */
 };
 
@@ -662,8 +672,11 @@ managed_permissions(GhNip29Room *room, NostrEvent *event)
     if (gh_buzz_wire_channel(event, &channel)) {
       room->buzz_archived = channel.archived;
       room->buzz_workflow = g_str_equal(channel.type, "workflow");
+      room->buzz_forum = g_str_equal(channel.type, "forum");
+      room->buzz_stream = g_str_equal(channel.type, "stream");
     } else {
       room->buzz_workflow = FALSE;
+      room->buzz_forum = room->buzz_stream = FALSE;
     }
   } else if (nostr_event_get_kind(event) == NOSTR_KIND_SIMPLE_GROUP_MEMBERS) {
     NostrTags *tags = nostr_event_get_tags(event);
@@ -906,6 +919,7 @@ relay_free(gpointer data)
   g_clear_handle_id(&relay->batch_idle, g_source_remove);
   g_clear_pointer(&relay->batches, g_ptr_array_unref);
   g_clear_pointer(&relay->batch_rooms, g_ptr_array_unref);
+  g_queue_clear_full(&relay->forum_pending, g_free);
   g_free(relay->url);
   g_free(relay->key);
   if (!relay->parent)
@@ -991,7 +1005,8 @@ relay_filters(Relay *relay, GPtrArray *rooms)
   rooms = joined;
 
   /* Each group's messages, from its own cursor. */
-  int buzz_message_kinds[] = { NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE, GH_BUZZ_KIND_RICH };
+  int buzz_message_kinds[] = { NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE, GH_BUZZ_KIND_RICH,
+                              GH_BUZZ_KIND_FORUM_POST, GH_BUZZ_KIND_FORUM_COMMENT };
   int message_kinds[] = { NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE,
                           NOSTR_KIND_SIMPLE_GROUP_THREADED_REPLY,
                           NOSTR_KIND_SIMPLE_GROUP_THREAD, NOSTR_KIND_SIMPLE_GROUP_REPLY };
@@ -999,7 +1014,8 @@ relay_filters(Relay *relay, GPtrArray *rooms)
     GhNip29Room *room = g_ptr_array_index(rooms, i);
     NostrFilter *messages = nostr_filter_new();
     if (relay->managed)
-      nostr_filter_set_kinds(messages, buzz_message_kinds, G_N_ELEMENTS(buzz_message_kinds));
+      nostr_filter_set_kinds(messages, buzz_message_kinds,
+                            room->buzz_forum ? G_N_ELEMENTS(buzz_message_kinds) : room->buzz_stream ? 3 : 2);
     else
       nostr_filter_set_kinds(messages, message_kinds, G_N_ELEMENTS(message_kinds));
     nostr_filter_tags_append(messages, "h", room_group_id(room), NULL);
@@ -1016,10 +1032,11 @@ relay_filters(Relay *relay, GPtrArray *rooms)
        * also delete messages (groundhog/deletion), reactions or not. */
       int reaction_kinds[] = { NOSTR_KIND_DELETION, NOSTR_KIND_REACTION };
       int buzz_aux_kinds[] = { NOSTR_KIND_DELETION, NOSTR_KIND_REACTION,
-                              GH_BUZZ_KIND_EDIT, GH_BUZZ_KIND_SYSTEM };
+                              GH_BUZZ_KIND_EDIT, GH_BUZZ_KIND_SYSTEM, GH_BUZZ_KIND_FORUM_VOTE };
       NostrFilter *reactions = nostr_filter_new();
       if (relay->managed)
-        nostr_filter_set_kinds(reactions, buzz_aux_kinds, G_N_ELEMENTS(buzz_aux_kinds));
+        nostr_filter_set_kinds(reactions, buzz_aux_kinds,
+                              G_N_ELEMENTS(buzz_aux_kinds) - !room->buzz_forum);
       else
         nostr_filter_set_kinds(reactions, reaction_kinds,
                                relay->service->reactions ? G_N_ELEMENTS(reaction_kinds) : 1);
@@ -1338,10 +1355,20 @@ workflow_pin_for_room(const gchar *room_id, gpointer data)
 static GhMessage *
 room_new_message(GhNip29Room *room, const gchar *json, GError **error)
 {
-  return room->buzz_managed
-    ? gh_message_new_from_managed_buzz_event(room->service->account, room_relay(room), json,
-        workflow_pin_for_room(room->room_id, room->service), error)
-    : gh_message_new_from_nip29_event(room->service->account, room_relay(room), json, error);
+  if (!room->buzz_managed)
+    return gh_message_new_from_nip29_event(room->service->account, room_relay(room), json, error);
+  GhMessage *message = gh_message_new_from_managed_buzz_event(room->service->account,
+    room_relay(room), json, workflow_pin_for_room(room->room_id, room->service), error);
+  gint kind = message ? gh_message_get_kind(message) : 0;
+  gboolean forum_message = kind == GH_BUZZ_KIND_FORUM_POST || kind == GH_BUZZ_KIND_FORUM_COMMENT;
+  if (message && (g_strcmp0(gh_message_get_room_id(message), room->room_id) != 0 ||
+      (forum_message && (gh_message_get_created_at(message) >
+         now_unix(room->service) + GH_NIP29_MAX_FUTURE_SKEW_SECONDS ||
+       (!room->buzz_forum && (kind == GH_BUZZ_KIND_FORUM_COMMENT || !room->buzz_stream)))))) {
+    g_clear_object(&message);
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Group message has the wrong scope");
+  }
+  return message;
 }
 
 GhMessage *
@@ -1375,6 +1402,61 @@ gh_nip29_room_decode_buzz_hit(GhNip29Room *room, const gchar *json)
   return g_steal_pointer(&hit);
 }
 
+static GhBuzzForumScope
+forum_scope(GhNip29Room *room)
+{
+  return (GhBuzzForumScope){ room->service->store, room->conversation_id, room_group_id(room),
+    room_relay(room), room->service->account, now_unix(room->service) };
+}
+
+static GhBuzzForumBinding
+forum_target(GhNip29Room *room, const gchar *id, GhMessage **message, GError **error)
+{
+  GhBuzzForumScope scope = forum_scope(room);
+  return gh_buzz_forum_target(&scope, id, message, error);
+}
+
+static GhBuzzForumBinding
+forum_comment_binding(GhNip29Room *room, GhMessage *comment, GError **error)
+{
+  if (gh_message_get_kind(comment) != GH_BUZZ_KIND_FORUM_COMMENT)
+    return FORUM_BOUND;
+  if (!room->buzz_forum)
+    return FORUM_INVALID;
+  GhBuzzForumScope scope = forum_scope(room);
+  return gh_buzz_forum_comment_binding(&scope, comment, error);
+}
+
+static Relay *
+forum_relay(GhNip29Room *room)
+{
+  return g_hash_table_lookup(room->service->relays, room_relay(room));
+}
+
+static void
+forum_hold(GhNip29Room *room, const gchar *id, const gchar *json, gboolean history)
+{
+  Relay *relay = forum_relay(room);
+  if (!relay || strlen(json) > 128 * 1024)
+    return;
+  for (GList *link = relay->forum_pending.head; link; link = link->next) {
+    ForumPending *pending = link->data;
+    if (g_str_equal(pending->id, id) && g_str_equal(pending->channel, room_group_id(room)))
+      return;
+  }
+  if (relay->forum_pending.length >= 512)
+    g_free(g_queue_pop_head(&relay->forum_pending));
+  ForumPending *pending = g_malloc(sizeof *pending + strlen(json) + 1);
+  g_strlcpy(pending->id, id, sizeof pending->id);
+  g_strlcpy(pending->channel, room_group_id(room), sizeof pending->channel);
+  pending->received = now_unix(room->service);
+  pending->history = history;
+  memcpy(pending->json, json, strlen(json) + 1);
+  g_queue_push_tail(&relay->forum_pending, pending);
+}
+
+static void forum_drain(GhNip29Room *room);
+
 static void
 room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json, gboolean backfill)
 {
@@ -1395,6 +1477,16 @@ room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json, gboo
       room_advance_cursor(room, created_at, backfill);
     return;
   }
+  GhBuzzForumBinding binding = forum_comment_binding(room, message, &error);
+  if (binding != FORUM_BOUND) {
+    if (binding == FORUM_MISSING)
+      forum_hold(room, id, json, backfill);
+    if (binding != FORUM_INVALID)
+      room->sync_failed = TRUE;
+    return;
+  }
+  if (room->buzz_forum && backfill)
+    gh_message_mark_buzz_history(message);
   gh_message_add_relay(message, room_relay(room));
   /* The event is its own carrier: a delivered event, deduplicated on its id. */
   GhConversationAddResult added = gh_conversation_store_admit(self->conversations, message, id,
@@ -1443,6 +1535,74 @@ room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json, gboo
     if (gh_message_get_created_at(newest) <= room->joined_at)
       gh_conversation_mark_read(conversation);
   }
+  if (room->buzz_forum && (gh_message_get_kind(message) == GH_BUZZ_KIND_FORUM_POST ||
+                           gh_message_get_kind(message) == GH_BUZZ_KIND_FORUM_COMMENT))
+    forum_drain(room);
+}
+
+static GhBuzzForumBinding
+forum_admit_vote(GhNip29Room *room, NostrEvent *event, GError **error)
+{
+  gchar target[65], id[65];
+  gint direction;
+  gint64 at = nostr_event_get_created_at(event);
+  if (!room->buzz_forum || !room->buzz_access || at <= 0 ||
+      at > now_unix(room->service) + GH_NIP29_MAX_FUTURE_SKEW_SECONDS ||
+      !gh_buzz_wire_vote(event, target, &direction) ||
+      g_strcmp0(first_tag_value(event, "h"), room_group_id(room)) != 0 ||
+      nostr_event_validate(event, id) != NOSTR_EVENT_VALIDATION_OK)
+    return FORUM_INVALID;
+  GhBuzzForumBinding binding = forum_target(room, target, NULL, error);
+  if (binding != FORUM_BOUND)
+    return binding;
+  GhStoreBuzzVote vote = { .target_id = target, .voter_pubkey = nostr_event_get_pubkey(event),
+    .vote_id = id, .direction = direction, .created_at = at };
+  if (!gh_store_buzz_put_vote(room->service->store, room->conversation_id, &vote, error))
+    return FORUM_STORE_ERROR;
+  g_signal_emit_by_name(room, "buzz-vote-changed", target);
+  return FORUM_BOUND;
+}
+
+static void
+forum_drain(GhNip29Room *room)
+{
+  Relay *relay = forum_relay(room);
+  if (!relay || relay->forum_draining)
+    return;
+  relay->forum_draining = TRUE;
+  gboolean progressed;
+  do {
+    progressed = FALSE;
+    for (guint i = relay->forum_pending.length; i > 0; i--) {
+      g_autofree ForumPending *pending = g_queue_pop_head(&relay->forum_pending);
+      if (!pending)
+        break;
+      if (now_unix(room->service) - pending->received >= 24 * 60 * 60)
+        continue;
+      if (!g_str_equal(pending->channel, room_group_id(room))) {
+        g_queue_push_tail(&relay->forum_pending, g_steal_pointer(&pending));
+        continue;
+      }
+      g_autoptr(NostrEvent) event = nostr_event_new();
+      if (nostr_event_deserialize_signed(event, pending->json, NULL) != NOSTR_EVENT_VALIDATION_OK)
+        continue;
+      g_autoptr(GError) error = NULL;
+      GhBuzzForumBinding binding;
+      if (nostr_event_get_kind(event) == GH_BUZZ_KIND_FORUM_VOTE) {
+        binding = forum_admit_vote(room, event, &error);
+      } else {
+        g_autoptr(GhMessage) comment = room_new_message(room, pending->json, NULL);
+        binding = comment ? forum_comment_binding(room, comment, &error) : FORUM_INVALID;
+        if (binding == FORUM_BOUND) {
+          room_admit_message(room, event, pending->json, pending->history);
+          progressed = TRUE;
+        }
+      }
+      if (binding == FORUM_MISSING || binding == FORUM_STORE_ERROR)
+        g_queue_push_tail(&relay->forum_pending, g_steal_pointer(&pending));
+    }
+  } while (progressed && room->buzz_access);
+  relay->forum_draining = FALSE;
 }
 
 static gboolean
@@ -1791,9 +1951,22 @@ relay_event(Relay *relay, const gchar *json, gboolean backfill)
       }
     }
     if (room && (relay->managed
-        ? (kind == NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE || kind == GH_BUZZ_KIND_RICH)
+        ? (kind == NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE || kind == GH_BUZZ_KIND_RICH ||
+           ((room->buzz_forum || room->buzz_stream) && kind == GH_BUZZ_KIND_FORUM_POST) ||
+           (room->buzz_forum && kind == GH_BUZZ_KIND_FORUM_COMMENT))
         : (kind >= NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE && kind <= NOSTR_KIND_SIMPLE_GROUP_REPLY))) {
       room_admit_message(room, event, json, backfill);
+    } else if (room && relay->managed && room->buzz_forum && kind == GH_BUZZ_KIND_FORUM_VOTE) {
+      g_autoptr(GError) error = NULL;
+      GhBuzzForumBinding binding = forum_admit_vote(room, event, &error);
+      if (binding == FORUM_BOUND)
+        room_advance_reaction_cursor(room, nostr_event_get_created_at(event), backfill);
+      else if (binding != FORUM_INVALID) {
+        gchar id[65];
+        if (binding == FORUM_MISSING && nostr_event_compute_id(event, id) == NOSTR_EVENT_VALIDATION_OK)
+          forum_hold(room, id, json, backfill);
+        room->reaction_sync_failed = TRUE;
+      }
     } else if (room && relay->managed && kind == GH_BUZZ_KIND_SYSTEM) {
       gchar target[65];
       if (room->relay_pubkey && g_str_equal(room->relay_pubkey, nostr_event_get_pubkey(event)) &&
@@ -2201,6 +2374,24 @@ on_op_changed(GhNip29Outbox *outbox, GhNip29Op *op, gpointer data)
   if (!room)
     return;
   GhNip29OpResult result = gh_nip29_op_get_result(op);
+  if (room->buzz_forum && room->buzz_access && kind >= GH_BUZZ_KIND_FORUM_POST &&
+      kind <= GH_BUZZ_KIND_FORUM_COMMENT &&
+      (result == GH_NIP29_OP_ACCEPTED || result == GH_NIP29_OP_DUPLICATE)) {
+    const gchar *wire = gh_nip29_op_get_signed_json(op);
+    g_autoptr(NostrEvent) event = nostr_event_new();
+    if (wire && nostr_event_deserialize_signed(event, wire, NULL) == NOSTR_EVENT_VALIDATION_OK &&
+        g_strcmp0(nostr_event_get_pubkey(event), self->account) == 0) {
+      if (kind == GH_BUZZ_KIND_FORUM_VOTE)
+        forum_admit_vote(room, event, NULL);
+      else {
+        /* A matching OK proves this ID, not a gap-free subscription prefix. */
+        g_autoptr(GhMessage) message = room_new_message(room, wire, NULL);
+        if (message)
+          gh_nip29_room_admit_history_lookup(room, message, NULL);
+      }
+    }
+    return;
+  }
   if (room->buzz_managed && room->buzz_access && kind == GH_BUZZ_KIND_EDIT &&
       (result == GH_NIP29_OP_ACCEPTED || result == GH_NIP29_OP_DUPLICATE)) {
     const gchar *wire = gh_nip29_op_get_signed_json(op);
@@ -2526,8 +2717,9 @@ managed_target(const gchar *url, const gchar *id, gint kind, const gchar *event_
 {
   GhNip29Service *self = data;
   Relay *relay = g_hash_table_lookup(self->relays, url);
+  gboolean forum_kind = kind >= GH_BUZZ_KIND_FORUM_POST && kind <= GH_BUZZ_KIND_FORUM_COMMENT;
   if (!relay || !relay->managed)
-    return kind != GH_BUZZ_KIND_EDIT;
+    return kind != GH_BUZZ_KIND_EDIT && !forum_kind;
   *selected = TRUE;
   if (!relay->epoch || !self->generation || relay->generation != self->generation)
     return FALSE;
@@ -2549,7 +2741,8 @@ managed_target(const gchar *url, const gchar *id, gint kind, const gchar *event_
   if (kind == NOSTR_KIND_SIMPLE_GROUP_LEAVE_REQUEST)
     return TRUE;
   return !room->buzz_read_only &&
-    (kind == NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE || kind == GH_BUZZ_KIND_EDIT || kind == NOSTR_KIND_REACTION ||
+    ((room->buzz_forum ? forum_kind : kind == NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE) ||
+     kind == GH_BUZZ_KIND_EDIT || kind == NOSTR_KIND_REACTION ||
      kind == NOSTR_KIND_DELETION || kind == NOSTR_KIND_SIMPLE_GROUP_DELETE_EVENT);
 }
 
@@ -2912,15 +3105,17 @@ send_tagged_chat(GhNip29Service *self, GhNip29Room *room, const gchar *text,
   GhNip29TemplateContext context;
   room_context(room, &context);
   g_autofree gchar *chat = gh_nip29_template_chat(room->key, &context, text, error);
-  if (chat && thread_tags) {
+  if (chat && (thread_tags || room->buzz_forum)) {
     NostrEvent *event = nostr_event_new();
     if (nostr_event_deserialize_unsigned(event, chat, NULL) != NOSTR_EVENT_VALIDATION_OK) {
       nostr_event_free(event);
       g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid chat template");
       return NULL;
     }
+    if (room->buzz_forum)
+      nostr_event_set_kind(event, thread_tags ? GH_BUZZ_KIND_FORUM_COMMENT : GH_BUZZ_KIND_FORUM_POST);
     NostrTags *existing = nostr_event_get_tags(event);
-    for (gsize i = 0; i < nostr_tags_size(thread_tags); i++) {
+    for (gsize i = 0; thread_tags && i < nostr_tags_size(thread_tags); i++) {
       const NostrTag *tag = nostr_tags_get(thread_tags, i);
       NostrTag *copy = nostr_tag_new(nostr_tag_get(tag, 0), NULL);
       for (gsize k = 1; k < nostr_tag_size(tag); k++)
@@ -2934,7 +3129,8 @@ send_tagged_chat(GhNip29Service *self, GhNip29Room *room, const gchar *text,
     nostr_event_free(event);
   }
   g_autofree gchar *tagged = chat ? gh_emoji_tag_event(chat, emoji, NULL, error) : NULL;
-  return tagged ? enqueue_chat(self, room, tagged, error) : NULL;
+  return tagged ? (room->buzz_forum ? room_enqueue(room, tagged, error)
+                                   : enqueue_chat(self, room, tagged, error)) : NULL;
 }
 
 GhNip29Op *
@@ -3054,6 +3250,7 @@ gh_nip29_room_send_thread_reply(GhNip29Room *room, const gchar *root, const gcha
     goto unavailable;
   original = gh_nip29_room_get_thread_message(room, root, error);
   if (!original || !gh_message_is_signed(original) || gh_message_get_buzz_parent(original) ||
+      (room->buzz_forum && (broadcast || gh_message_get_kind(original) != GH_BUZZ_KIND_FORUM_POST)) ||
       (broadcast && !g_str_equal(root, parent)))
     goto unavailable;
   id = g_strdup(parent);
@@ -3065,6 +3262,7 @@ gh_nip29_room_send_thread_reply(GhNip29Room *room, const gchar *root, const gcha
     const gchar *next = target ? gh_message_get_buzz_parent(target) : NULL;
     const gchar *named = target ? gh_message_get_buzz_root(target) : NULL;
     if (!next || !gh_message_is_signed(target) ||
+        (room->buzz_forum && gh_message_get_kind(target) != GH_BUZZ_KIND_FORUM_COMMENT) ||
         (g_strcmp0(next, named) != 0 && g_strcmp0(named, root) != 0))
       goto unavailable;
     g_free(id);
@@ -3078,6 +3276,65 @@ unavailable:
   if (!error || !*error)
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Thread target is unavailable");
   return NULL;
+}
+
+GhNip29Op *
+gh_nip29_room_forum_post(GhNip29Room *room, const gchar *body, GError **error)
+{
+  if (!room->service || !room->buzz_forum || !room->buzz_access || room->buzz_read_only) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Forum is read-only");
+    return NULL;
+  }
+  return gh_nip29_service_send(room->service, room, body, error);
+}
+
+GhNip29Op *
+gh_nip29_room_forum_delete(GhNip29Room *room, const gchar *id, GError **error)
+{
+  g_autoptr(GhMessage) message = NULL;
+  if (!room->service || !room->buzz_forum || !room->buzz_access || room->buzz_read_only ||
+      forum_target(room, id, &message, error) != FORUM_BOUND || !gh_message_is_self(message))
+    return NULL;
+  return gh_nip29_service_send_deletion(room->service, room, id, error);
+}
+
+gboolean
+gh_nip29_room_forum_tally(GhNip29Room *room, const gchar *target, gint64 *tally, gint *own)
+{
+  return room->service && room->buzz_forum && room->buzz_access &&
+    gh_store_buzz_vote_tally(room->service->store, room->conversation_id, target,
+                            room->service->account, tally, own, NULL);
+}
+
+GhNip29Op *
+gh_nip29_room_forum_vote(GhNip29Room *room, const gchar *target, gint direction, GError **error)
+{
+  GhNip29Service *self = room->service;
+  if (!self || !room->buzz_access || !room->buzz_forum || room->buzz_read_only ||
+      (direction != 1 && direction != -1) || forum_target(room, target, NULL, error) != FORUM_BOUND) {
+    if (error && !*error)
+      g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Forum vote target unavailable");
+    return NULL;
+  }
+  gint64 at = now_unix(self), previous = 0;
+  if (!gh_store_buzz_last_vote_at(self->store, room->conversation_id, target, self->account,
+                                &previous, error))
+    return NULL;
+  if (previous >= at + GH_NIP29_MAX_FUTURE_SKEW_SECONDS) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Vote timestamp is too far ahead");
+    return NULL;
+  }
+  g_autoptr(NostrEvent) event = nostr_event_new();
+  nostr_event_set_kind(event, GH_BUZZ_KIND_FORUM_VOTE);
+  nostr_event_set_pubkey(event, self->account);
+  nostr_event_set_created_at(event, MAX(at, previous + 1));
+  nostr_event_set_content(event, direction > 0 ? "+" : "-");
+  nostr_event_set_tags(event, nostr_tags_new(2, nostr_tag_new("h", room_group_id(room), NULL),
+                                           nostr_tag_new("e", target, NULL)));
+  char *wire = nostr_event_serialize_compact(event);
+  GhNip29Op *op = wire ? room_enqueue(room, wire, error) : NULL;
+  free(wire);
+  return op;
 }
 
 GhNip29Op *
@@ -3387,6 +3644,13 @@ history_commit_page(GhNip29Room *room, HistoryState next_state, gint64 next_olde
   room_save_flush(room);
   for (guint i = 0; i < room->history_events->len; i++) {
     GhMessage *message = g_ptr_array_index(room->history_events, i);
+    GhBuzzForumBinding binding = forum_comment_binding(room, message, &error);
+    if (binding == FORUM_STORE_ERROR)
+      goto fail;
+    if (binding == FORUM_MISSING)
+      forum_hold(room, gh_message_get_rumor_id(message), gh_message_get_rumor_json(message), TRUE);
+    if (binding != FORUM_BOUND)
+      continue;
     GhConversationAddResult added = gh_conversation_store_admit(
       self->conversations, message, gh_message_get_rumor_id(message), &error);
     if (added == GH_CONVERSATION_ADD_FAILED || added == GH_CONVERSATION_ADD_REJECTED) {
@@ -3396,6 +3660,8 @@ history_commit_page(GhNip29Room *room, HistoryState next_state, gint64 next_olde
       goto fail;
     }
   }
+  if (room->buzz_forum)
+    forum_drain(room);
   room->history_oldest = next_oldest;
   room->history_state = next_state;
   record = room_record(room);
@@ -3518,7 +3784,8 @@ gh_nip29_room_list_thread(GhNip29Room *room, const gchar *root, gboolean *partia
   g_autoptr(GhMessage) original = gh_nip29_room_get_thread_message(room, root, error);
   if (error && *error)
     return NULL;
-  if (original && !gh_message_get_buzz_parent(original))
+  if (original && !gh_message_get_buzz_parent(original) &&
+      (!room->buzz_forum || gh_message_get_kind(original) == GH_BUZZ_KIND_FORUM_POST))
     g_ptr_array_add(list, g_steal_pointer(&original));
   else
     *partial = TRUE;
@@ -3535,7 +3802,8 @@ gh_nip29_room_list_thread(GhNip29Room *room, const gchar *root, gboolean *partia
     g_autoptr(GhMessage) m = thread_row_message(room, row, error);
     if (error && *error)
       return NULL;
-    if (m && g_strcmp0(root, gh_message_get_buzz_root(m)) == 0 &&
+    if (m && (!room->buzz_forum || gh_message_get_kind(m) == GH_BUZZ_KIND_FORUM_COMMENT) &&
+        g_strcmp0(root, gh_message_get_buzz_root(m)) == 0 &&
         !g_hash_table_contains(visited, row->event_id)) {
       gchar *key = g_strdup(row->event_id);
       g_ptr_array_add(queue, key);
@@ -3559,7 +3827,8 @@ gh_nip29_room_list_thread(GhNip29Room *room, const gchar *root, gboolean *partia
         g_autoptr(GhMessage) m = thread_row_message(room, row, error);
         if (error && *error)
           return NULL;
-        if (!m || !thread_child(m, root, anchor) || g_hash_table_contains(visited, row->event_id))
+        if (!m || (room->buzz_forum && gh_message_get_kind(m) != GH_BUZZ_KIND_FORUM_COMMENT) ||
+            !thread_child(m, root, anchor) || g_hash_table_contains(visited, row->event_id))
           continue;
         gchar *key = g_strdup(row->event_id);
         g_ptr_array_add(queue, key);
@@ -3675,7 +3944,9 @@ thread_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer d
       return;
     }
     g_autoptr(GhMessage) m = room_new_message(room, update->event_json, NULL);
-    if (!m || !gh_message_is_signed(m) || g_strcmp0(gh_message_get_room_id(m), room->room_id) != 0)
+    if (!m || !gh_message_is_signed(m) || g_strcmp0(gh_message_get_room_id(m), room->room_id) != 0 ||
+        (room->buzz_forum && gh_message_get_kind(m) !=
+          (read->lookup_root ? GH_BUZZ_KIND_FORUM_POST : GH_BUZZ_KIND_FORUM_COMMENT)))
       return;
     gint64 at = gh_message_get_created_at(m);
     if (at > read->until)
@@ -3699,6 +3970,13 @@ thread_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer d
     g_signal_emit(service, managed_auth_refused, 0, room_relay(room), update->detail);
     return;
   }
+  if (room->buzz_forum && update->notice == GH_RELAY_NOTICE_CLOSED && update->auth_retry_pending) {
+    /* AUTH restarts this REQ. Its interrupted page has no EOSE. */
+    g_ptr_array_set_size(read->page, 0);
+    read->oldest = G_MAXINT64;
+    read->count = 0;
+    return;
+  }
   if (update->notice == GH_RELAY_NOTICE_CLOSED || update->notice == GH_RELAY_NOTICE_DISCONNECTED ||
       update->notice == GH_RELAY_NOTICE_ERROR ||
       (update->notice == GH_RELAY_NOTICE_EOSE && (update->incomplete || !update->authenticated))) {
@@ -3718,6 +3996,15 @@ thread_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer d
     const gchar *id = gh_message_get_rumor_id(m);
     gh_message_mark_buzz_history(m);
     g_autoptr(GError) error = NULL;
+    GhBuzzForumBinding binding = forum_comment_binding(room, m, &error);
+    if (binding == FORUM_STORE_ERROR) {
+      thread_finish(room, g_steal_pointer(&error));
+      return;
+    }
+    if (binding == FORUM_MISSING)
+      forum_hold(room, id, gh_message_get_rumor_json(m), TRUE);
+    if (binding != FORUM_BOUND)
+      continue;
     GhConversationAddResult added = gh_conversation_store_admit(self->conversations, m, id, &error);
     if (room->thread_read != task)
       return;
@@ -3732,6 +4019,8 @@ thread_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer d
       g_hash_table_add(read->visited, key);
     }
   }
+  if (room->buzz_forum)
+    forum_drain(room);
   if (read->lookup_root) {
     read->lookup_root = FALSE;
   } else if (read->count < read->limit) {
@@ -3773,7 +4062,11 @@ thread_next(GhNip29Room *room)
   NostrFilters *filters = nostr_filters_new();
   NostrFilter *filter = nostr_filter_new();
   int kinds[] = { NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE, GH_BUZZ_KIND_RICH };
-  nostr_filter_set_kinds(filter, kinds, G_N_ELEMENTS(kinds));
+  int forum_kind = read->lookup_root ? GH_BUZZ_KIND_FORUM_POST : GH_BUZZ_KIND_FORUM_COMMENT;
+  if (room->buzz_forum)
+    nostr_filter_set_kinds(filter, &forum_kind, 1);
+  else
+    nostr_filter_set_kinds(filter, kinds, G_N_ELEMENTS(kinds));
   nostr_filter_tags_append(filter, "h", room_group_id(room), NULL);
   if (read->lookup_root)
     nostr_filter_set_ids(filter, &anchor, 1);
@@ -3863,9 +4156,11 @@ history_start_page(GhNip29Room *room)
   NostrFilter *filter = nostr_filter_new();
   int kinds[] = { NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE, NOSTR_KIND_SIMPLE_GROUP_THREADED_REPLY,
                   NOSTR_KIND_SIMPLE_GROUP_THREAD, NOSTR_KIND_SIMPLE_GROUP_REPLY };
-  int buzz_kinds[] = { NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE, GH_BUZZ_KIND_RICH };
+  int buzz_kinds[] = { NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE, GH_BUZZ_KIND_RICH,
+                       GH_BUZZ_KIND_FORUM_POST, GH_BUZZ_KIND_FORUM_COMMENT };
   if (room->buzz_managed)
-    nostr_filter_set_kinds(filter, buzz_kinds, G_N_ELEMENTS(buzz_kinds));
+    nostr_filter_set_kinds(filter, buzz_kinds,
+                           room->buzz_forum ? G_N_ELEMENTS(buzz_kinds) : room->buzz_stream ? 3 : 2);
   else
     nostr_filter_set_kinds(filter, kinds, G_N_ELEMENTS(kinds));
   nostr_filter_tags_append(filter, "h", room_group_id(room), NULL);
@@ -3973,9 +4268,13 @@ gh_nip29_room_admit_history_lookup(GhNip29Room *room, GhMessage *message, GError
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Invalid room history lookup");
     return FALSE;
   }
+  if (forum_comment_binding(room, message, error) != FORUM_BOUND)
+    return FALSE;
   gh_message_mark_buzz_history(message);
   GhConversationAddResult added = gh_conversation_store_admit(room->service->conversations,
     message, gh_message_get_rumor_id(message), error);
+  if (room->buzz_forum && (added == GH_CONVERSATION_ADD_NEW || added == GH_CONVERSATION_ADD_DUPLICATE))
+    forum_drain(room);
   return added == GH_CONVERSATION_ADD_NEW || added == GH_CONVERSATION_ADD_DUPLICATE;
 }
 
@@ -4065,6 +4364,16 @@ managed_hide(GhNip29Service *self, GhNip29Room *room)
   room->buzz_join_id[0] = 0;
   gboolean had_access = room->buzz_access;
   room->buzz_access = FALSE;
+  Relay *relay = forum_relay(room);
+  for (GList *link = relay ? relay->forum_pending.head : NULL; link;) {
+    GList *next = link->next;
+    ForumPending *pending = link->data;
+    if (g_str_equal(pending->channel, room_group_id(room))) {
+      g_queue_delete_link(&relay->forum_pending, link);
+      g_free(pending);
+    }
+    link = next;
+  }
   if (room->buzz_edit_lookup) {
     g_cancellable_cancel(room->buzz_edit_lookup);
     g_clear_object(&room->buzz_edit_lookup);
@@ -4382,6 +4691,7 @@ gh_nip29_room_dup_buzz_conversation(GhNip29Room *room)
 
 gboolean gh_nip29_room_get_buzz_access(GhNip29Room *room) { return room->buzz_access; }
 gboolean gh_nip29_room_get_buzz_read_only(GhNip29Room *room) { return room->buzz_read_only; }
+gboolean gh_nip29_room_get_buzz_forum(GhNip29Room *room) { return room->buzz_forum; }
 
 /* ---- GhNip29Room ----------------------------------------------------------------------- */
 
@@ -4605,6 +4915,8 @@ gh_nip29_room_class_init(GhNip29RoomClass *klass)
   room_props[ROOM_PROP_BUZZ_READ_ONLY] = g_param_spec_boolean(
     "buzz-read-only", NULL, NULL, FALSE, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
   g_object_class_install_properties(object_class, ROOM_N_PROPS, room_props);
+  g_signal_new("buzz-vote-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
+               0, NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_STRING);
   room_signals[ROOM_SIGNAL_HISTORY_PAGE] = g_signal_new("history-page", G_TYPE_FROM_CLASS(klass),
     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_BOOLEAN);
   room_signals[ROOM_SIGNAL_GROUP_CHANGED] = g_signal_new("group-changed",

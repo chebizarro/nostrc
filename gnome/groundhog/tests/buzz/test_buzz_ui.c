@@ -896,4 +896,6 @@ test_buzz_ui(void)
   gtk_style_context_remove_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css));
 }
 
+#include "buzz-forum-ui-cases.h"
+
 #undef UI_WAIT

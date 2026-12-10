@@ -82,6 +82,7 @@
     <file>ui/gh-buzz-workspace-page.ui</file>
     <file>ui/gh-buzz-new-channel-dialog.ui</file>
     <file>ui/gh-buzz-channel-settings-page.ui</file>
+    <file>ui/gh-buzz-forum-page.ui</file>
     <file>ui/gh-buzz-add-dialog.ui</file>
     <file>ui/gh-buzz-invite-dialog.ui</file>
     <file>ui/gh-content-page.ui</file>

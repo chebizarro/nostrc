@@ -451,7 +451,8 @@ gh_buzz_wire_moderated_target(const NostrEvent *event, gchar target[65])
 gboolean
 gh_buzz_wire_editable(const NostrEvent *event)
 {
-  if (kind_is(event, 9))
+  if (kind_is(event, 9) || kind_is(event, GH_BUZZ_KIND_FORUM_POST) ||
+      kind_is(event, GH_BUZZ_KIND_FORUM_COMMENT))
     return TRUE;
   if (!kind_is(event, GH_BUZZ_KIND_RICH))
     return FALSE;

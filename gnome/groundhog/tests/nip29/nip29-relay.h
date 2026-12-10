@@ -116,10 +116,15 @@ typedef struct {
   const gchar *buzz_dm_open_id, *buzz_dm_moved_id, *buzz_dm_result;
   gboolean buzz_dm_lose_ok, buzz_dm_hold_visibility;
   guint buzz_dm_commands;
+  gboolean buzz_forum, buzz_forum_hold, buzz_forum_late_auth;
+  NostrEvent *buzz_forum_pending;
+  SoupWebsocketConnection *buzz_forum_connection;
+  GMainLoop *buzz_forum_wait;
   gboolean buzz_search;
   SoupWebsocketConnection *buzz_search_connection;
   gchar *buzz_search_id;
   guint buzz_search_reqs;
+  GMainLoop *buzz_search_wait;
   gboolean buzz_admin, buzz_admin_hold_state;
   const gchar *buzz_admin_refusal;
   GHashTable *buzz_claim_ids;
@@ -538,6 +543,17 @@ nip29_role_allows(const gchar *role, gint kind)
 #include "../buzz/buzz-admin-relay.h"
 #endif
 
+static NostrEvent *
+nip29_forum_target(Nip29Relay *relay, const gchar *id)
+{
+  for (guint i = 0; id && i < relay->events->len; i++) {
+    NostrEvent *event = g_ptr_array_index(relay->events, i);
+    if (g_str_equal(nip29_event_id(event), id))
+      return event;
+  }
+  return NULL;
+}
+
 static G_GNUC_UNUSED void
 nip29_on_event(Nip29Relay *relay, SoupWebsocketConnection *connection, NostrEvent *event)
 {
@@ -718,6 +734,33 @@ nip29_on_event(Nip29Relay *relay, SoupWebsocketConnection *connection, NostrEven
     }
     return;
   }
+  if (relay->buzz && relay->buzz_forum && kind >= 45001 && kind <= 45003) {
+    const gchar *type = g_object_get_data(G_OBJECT(relay->server), group->id);
+    const gchar *target_id = nip29_tag_value(event, "e");
+    NostrEvent *target = nip29_forum_target(relay, target_id);
+    gint target_kind = target ? nostr_event_get_kind(target) : 0;
+    const gchar *body = nostr_event_get_content(event);
+    gboolean valid = member && g_strcmp0(type, "forum") == 0;
+    if (kind != 45001)
+      valid &= target && (target_kind == 45001 || target_kind == 45003) &&
+        g_strcmp0(nip29_tag_value(target, "h"), group->id) == 0;
+    if (kind == 45002)
+      valid &= g_strcmp0(body, "+") == 0 || g_strcmp0(body, "-") == 0;
+    if (!valid) {
+      nip29_ok(relay, connection, event, FALSE, "restricted: forum target or author unavailable");
+      nostr_event_free(event);
+    } else if (relay->buzz_forum_hold) {
+      g_assert_null(relay->buzz_forum_pending);
+      relay->buzz_forum_pending = event;
+      relay->buzz_forum_connection = g_object_ref(connection);
+      if (relay->buzz_forum_wait)
+        g_main_loop_quit(relay->buzz_forum_wait);
+    } else {
+      nip29_store(relay, event);
+      nip29_ok(relay, connection, event, TRUE, "");
+    }
+    return;
+  }
   if (kind == 5 || kind == 7 || (relay->buzz ? (kind == 9 || kind == 40002)
                                                : (kind >= 9 && kind <= 12))) {
     if (!member) {
@@ -748,6 +791,11 @@ nip29_on_req(Nip29Relay *relay, SoupWebsocketConnection *connection, const gchar
     g_autofree gchar *frame = g_strdup_printf(
       "[\"CLOSED\",\"%s\",\"auth-required: this group is private\"]", sub_id);
     nip29_send(connection, frame);
+    if (g_object_steal_data(G_OBJECT(connection), "forum-late-auth")) {
+      const gchar *challenge = g_object_get_data(G_OBJECT(connection), "challenge");
+      g_autofree gchar *auth = g_strdup_printf("[\"AUTH\",\"%s\"]", challenge);
+      nip29_send(connection, auth);
+    }
     nostr_envelope_free(envelope);
     return;
   }
@@ -758,6 +806,8 @@ nip29_on_req(Nip29Relay *relay, SoupWebsocketConnection *connection, const gchar
     g_free(relay->buzz_search_id);
     relay->buzz_search_id = g_strdup(sub_id);
     relay->buzz_search_reqs++;
+    if (relay->buzz_search_wait)
+      g_main_loop_quit(relay->buzz_search_wait);
     nostr_envelope_free(envelope);
     return;
   }
@@ -943,8 +993,12 @@ nip29_on_websocket(SoupServer *server, SoupServerMessage *message, const char *p
     static guint counter;
     gchar *challenge = g_strdup_printf("nip29-challenge-%u", ++counter);
     g_object_set_data_full(G_OBJECT(connection), "challenge", challenge, g_free);
-    g_autofree gchar *frame = g_strdup_printf("[\"AUTH\",\"%s\"]", challenge);
-    nip29_send(connection, frame);
+    if (relay->buzz && relay->buzz_forum_late_auth)
+      g_object_set_data(G_OBJECT(connection), "forum-late-auth", GINT_TO_POINTER(1));
+    else {
+      g_autofree gchar *frame = g_strdup_printf("[\"AUTH\",\"%s\"]", challenge);
+      nip29_send(connection, frame);
+    }
   }
 }
 
@@ -1135,6 +1189,8 @@ nip29_relay_clear(Nip29Relay *relay)
   }
   g_free(relay->buzz_read_query);
   g_free(relay->buzz_read_body);
+  g_clear_pointer(&relay->buzz_forum_pending, nostr_event_free);
+  g_clear_object(&relay->buzz_forum_connection);
   g_clear_object(&relay->buzz_search_connection);
   g_clear_pointer(&relay->buzz_search_id, g_free);
   g_clear_pointer(&relay->buzz_claim_ids, g_hash_table_unref);
