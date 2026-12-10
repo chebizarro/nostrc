@@ -59,6 +59,8 @@ NostrEvent *gh_buzz_wire_dm_add(const gchar *channel, const gchar *peer, GhBuzzD
 NostrEvent *gh_buzz_wire_dm_hide(const gchar *channel);
 /* Feed only a correlated OK true; duplicate is not a decoded result. */
 gchar *gh_buzz_wire_dm_response(const gchar *message, gboolean *created);
+/* A correlated 9030–9033 OK can confirm receipt, not a roster change. */
+gboolean gh_buzz_wire_admin_ok(int kind, gboolean accepted, const gchar *message);
 
 typedef struct {
   gchar root[65], parent[65]; /* empty if absent; lowercase */

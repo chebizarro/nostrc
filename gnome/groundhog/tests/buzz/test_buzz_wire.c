@@ -254,6 +254,13 @@ test_invite_policy(void)
   g_autofree gchar *accept = gh_buzz_wire_accept_policy("v2.fixture", policy.version, TRUE);
   g_assert_cmpstr(accept, ==, "{\"code\":\"v2.fixture\",\"policy_version\":\"v1\",\"age_confirmed\":true}");
   gh_buzz_policy_clear(&policy);
+  /* config.rs:77-86 uses Option<String>; unset documents serialize as null. */
+  g_assert_true(gh_buzz_wire_join_policy("{\"policy\":{\"terms_markdown\":null,"
+    "\"privacy_markdown\":\"Privacy\",\"age_attestation_required\":false,\"version\":\"v2\"}}", &policy));
+  g_assert_null(policy.terms);
+  g_assert_cmpstr(policy.privacy, ==, "Privacy");
+  g_assert_cmpstr(policy.version, ==, "v2");
+  gh_buzz_policy_clear(&policy);
   g_assert_false(gh_buzz_wire_join_policy("{\"policy\":null}", &policy));
   g_assert_false(gh_buzz_wire_join_policy("{\"policy\":{\"version\":\"v1\"}}", &policy));
   g_autofree gchar *receipt = gh_buzz_wire_policy_receipt("{\"receipt\":\"fixture-receipt\"}");
@@ -303,6 +310,15 @@ test_structured_responses(void)
    * side_effects.rs:2118-2142 (only nonempty result lists emitted);
    * nip11.rs:108-121; buzz_v1/handlers.rs:159-215;
    * buzz-cli client.rs:20-43; docs/effective-message-edits.md:22-31. */
+  /* ingest.rs:3301-3308 emits OK true with an empty message for each
+   * relay-admin kind. In particular 9033 updates the icon, not the roster. */
+  const int admin[] = { GH_BUZZ_KIND_RELAY_ADD, GH_BUZZ_KIND_RELAY_REMOVE,
+                        GH_BUZZ_KIND_RELAY_ROLE, GH_BUZZ_KIND_RELAY_ICON };
+  for (gsize i = 0; i < G_N_ELEMENTS(admin); i++) {
+    g_assert_true(gh_buzz_wire_admin_ok(admin[i], TRUE, ""));
+    g_assert_false(gh_buzz_wire_admin_ok(admin[i], FALSE, ""));
+    g_assert_false(gh_buzz_wire_admin_ok(admin[i], TRUE, "response:{}"));
+  }
   const struct { GhBuzzJsonShape shape; const gchar *ok, *bad; } cases[] = {
     { GH_BUZZ_JSON_API_ERROR, "{\"error\":\"join_policy_not_configured\"}", "{\"error\":[]}" },
     { GH_BUZZ_JSON_INVITE_MINT, "{\"invite_id\":\"" CHANNEL "\",\"code\":\"v2.fixture\","

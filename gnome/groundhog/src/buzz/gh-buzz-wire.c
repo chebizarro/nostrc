@@ -302,6 +302,13 @@ gh_buzz_wire_dm_response(const gchar *message, gboolean *created)
 }
 
 gboolean
+gh_buzz_wire_admin_ok(int kind, gboolean accepted, const gchar *message)
+{
+  return kind >= GH_BUZZ_KIND_RELAY_ADD && kind <= GH_BUZZ_KIND_RELAY_ICON &&
+         accepted && g_strcmp0(message, "") == 0;
+}
+
+gboolean
 gh_buzz_wire_thread(const NostrEvent *event, GhBuzzThread *out)
 {
   if (!event || !out)
@@ -494,14 +501,17 @@ gh_buzz_wire_join_policy(const gchar *json, GhBuzzPolicy *out)
     return TRUE;
   }
   json_t *policy = json_object_get(doc, "policy");
-  const gchar *terms = json_string_value(json_object_get(policy, "terms_markdown"));
-  const gchar *privacy = json_string_value(json_object_get(policy, "privacy_markdown"));
+  const json_t *terms = json_object_get(policy, "terms_markdown");
+  const json_t *privacy = json_object_get(policy, "privacy_markdown");
   const gchar *version = json_string_value(json_object_get(policy, "version"));
   const json_t *age = json_object_get(policy, "age_attestation_required");
-  if (json_object_size(doc) != 1 || json_object_size(policy) != 4 || !terms || !privacy ||
+  if (json_object_size(doc) != 1 || json_object_size(policy) != 4 ||
+      !(json_is_string(terms) || json_is_null(terms)) ||
+      !(json_is_string(privacy) || json_is_null(privacy)) ||
       !version || !*version || !json_is_boolean(age))
     return FALSE;
-  *out = (GhBuzzPolicy){ g_strdup(terms), g_strdup(privacy), g_strdup(version), json_is_true(age) };
+  *out = (GhBuzzPolicy){ g_strdup(json_string_value(terms)), g_strdup(json_string_value(privacy)),
+                        g_strdup(version), json_is_true(age) };
   return TRUE;
 }
 
