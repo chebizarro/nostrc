@@ -719,11 +719,12 @@ gh_buzz_http_presence_async(GhNetHttp *http, GhAccountController *accounts,
   c->received = presence_received;
   c->response_limit = 128 * 1024;
   g_task_set_task_data(task, c, claim_free);
-  json_auto_t *filter = json_pack("{s:[i],s:[],s:i}", "kinds", GH_BUZZ_KIND_PRESENCE_SNAPSHOT,
-                                  "authors", "limit", (int)n);
+  json_auto_t *filters = json_pack("[{s:[i],s:[],s:i}]", "kinds", GH_BUZZ_KIND_PRESENCE_SNAPSHOT,
+                                   "authors", "limit", (int)n);
+  json_t *filter = json_array_get(filters, 0);
   for (guint i = 0; i < n; i++)
     json_array_append_new(json_object_get(filter, "authors"), json_string(authors[i]));
-  gchar *wire = json_dumps(filter, JSON_COMPACT);
+  gchar *wire = json_dumps(filters, JSON_COMPACT);
   sign_post(task, "/query", g_strdup(wire));
   free(wire);
 }

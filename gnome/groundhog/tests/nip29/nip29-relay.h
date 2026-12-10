@@ -1392,9 +1392,10 @@ buzz_relay_http(SoupServer *server, SoupServerMessage *msg, const char *path,
   g_assert_true(g_hash_table_add(relay->buzz_claim_ids, g_strdup(nip29_event_id(event))));
   nostr_event_free(event);
   if (g_str_equal(path, "/query")) {
-    if (relay->buzz_edits && json_is_array(body)) {
-      g_assert_cmpuint(json_array_size(body), ==, 1);
-      json_t *filter = json_array_get(body, 0);
+    g_assert_true(json_is_array(body));
+    g_assert_cmpuint(json_array_size(body), ==, 1);
+    json_t *filter = json_array_get(body, 0);
+    if (relay->buzz_edits && json_object_get(filter, "effective_edit")) {
       g_assert_cmpuint(json_object_size(filter), ==, 5);
       g_assert_cmpint(json_integer_value(json_object_get(filter, "effective_edit")), ==, 1);
       g_assert_cmpstr(json_string_value(json_object_get(filter, "consistency")), ==, "strong");
@@ -1417,11 +1418,12 @@ buzz_relay_http(SoupServer *server, SoupServerMessage *msg, const char *path,
       }
       return;
     }
-    g_assert_cmpint(json_integer_value(json_array_get(json_object_get(body, "kinds"), 0)), ==, 40902);
-    json_t *authors = json_object_get(body, "authors");
+    g_assert_cmpint(json_integer_value(json_array_get(json_object_get(filter, "kinds"), 0)), ==, 40902);
+    json_t *authors = json_object_get(filter, "authors");
     g_assert_true(json_is_array(authors));
     g_assert_cmpuint(json_array_size(authors), >, 0);
     g_assert_cmpuint(json_array_size(authors), <=, 64);
+    g_assert_cmpint(json_integer_value(json_object_get(filter, "limit")), ==, json_array_size(authors));
     for (guint i = 0; i < json_array_size(authors); i++)
       g_assert_cmpuint(strlen(json_string_value(json_array_get(authors, i))), ==, 64);
     relay->buzz_presence_queries++;
