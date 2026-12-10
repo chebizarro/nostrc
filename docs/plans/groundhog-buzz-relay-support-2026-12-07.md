@@ -647,3 +647,13 @@ Facts established while building, checked against Buzz `88e740075fea7a088ade2eb8
 - **Policy and channels (W3):** join-policy documents can be `null`; kind 39000 can carry extra `t` tags (labels) after the channel type. `gh-buzz-wire` handles both.
 - **Entry points:** `GhRelayScope` delivers kinds ≥ 40000 and reactions without `h`; `search` survives filter serialization. No transport change was needed.
 - **Test gate on macOS:** `scripts/test-gate.sh` does not execute Groundhog under the macOS projection and currently fails in core on a missing target (`nostrc-ga48s`). Direct `ctest` in a Groundhog build is the local verification until that is fixed.
+
+### From W1–W3 (network, store, admission)
+
+- **Filter budget:** the pinned relay enforces 10 filters per `REQ`. Managed rooms are subscribed four per batch, with at most two batches catching up together. Selected-room priority is not implemented.
+- **No discovery deadline:** catalog, membership and named-channel reads end only on EOSE, CLOSED, AUTH refusal, disconnect, the caller's `GCancellable` or Workspace suspension. A relay that keeps the socket open but never answers leaves the read pending and cancellable; the UI (W4) must offer Cancel and must not add a timer.
+- **Converting a generic relay:** rooms a user already joined as generic NIP-29 groups on a relay later added as a Workspace are hidden until re-verified, then reattached with history intact. Purged events from before the conversion carry no room in their seen key and can replay across it (`nostrc-qozaz`).
+- **Seen keys:** the store scopes the message seen key by room only for rooms whose relay is a registered Workspace; generic NIP-29 is unchanged.
+- **Claim result:** a successful invite claim is only the HTTP acknowledgement. Joined state is shown when the Workspace reaches `READY`.
+- **TLS:** Workspace WebSockets keep the TLS requirement for LAN relays; plaintext is allowed only for loopback literals and onion services, matching HTTP.
+- **Not yet exercised:** a live or hosted Buzz deployment, multi-account membership enforcement, signer re-approval, and every refusal ordering. These belong to the W16 smoke.
