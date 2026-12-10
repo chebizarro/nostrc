@@ -118,6 +118,7 @@ buzz_test_admission(void)
   g_autoptr(GhNip29Room) room = gh_nip29_service_lookup(f.core.service, f.relay.url, BUZZ_CHAN);
   g_assert_nonnull(room);
   g_assert_true(gh_nip29_room_get_buzz_access(room));
+  g_assert_false(gh_buzz_workspace_can_search(workspace, room)); /* no advertised NIP-50 */
   for (guint i = 0; i < rooms.n; i++) {
     g_autoptr(GhNip29Room) subscribed = g_list_model_get_item(G_LIST_MODEL(f.core.service), i);
     wait_read(subscribed, GH_NIP29_READ_LIVE);

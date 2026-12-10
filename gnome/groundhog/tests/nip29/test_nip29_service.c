@@ -2287,6 +2287,7 @@ test_nip11_local_denial(void)
 #include "../buzz/buzz-dm-cases.h"
 #include "../buzz/buzz-admin-cases.h"
 #include "../buzz/buzz-thread-cases.h"
+#include "../buzz/buzz-search-cases.h"
 #include "../buzz/buzz-workflow-cases.h"
 #endif
 #ifdef GH_TEST_BUZZ_UI
@@ -2372,6 +2373,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/buzz-service/ephemeral/defaults", buzz_test_ephemeral_defaults);
   g_test_add_func("/groundhog/buzz-service/admission", buzz_test_admission);
   g_test_add_func("/groundhog/buzz-service/thread-paths", buzz_test_thread_paths);
+  g_test_add_func("/groundhog/buzz-service/search", buzz_test_search);
   g_test_add_func("/groundhog/buzz-workflow/output", buzz_test_workflow_output);
   g_test_add_func("/groundhog/buzz-service/unsupported", buzz_test_unsupported);
   g_test_add_func("/groundhog/buzz-service/startup-resume", buzz_test_startup_and_resume);

@@ -4,6 +4,7 @@
 #include "gh-buzz-admin-ui.h"
 #include "gh-buzz-admin.h"
 #include "gh-buzz-thread-ui.h"
+#include "gh-buzz-search-ui.h"
 
 #include "gh-conversation-list.h"
 #include "gh-link-policy.h"
@@ -189,6 +190,7 @@ close_dialog(GhWindow *window)
   if (dialog) {
     g_weak_ref_set(&ui->dialog, NULL);
     gh_buzz_thread_ui_cancel(dialog);
+    gh_buzz_search_ui_cancel(dialog);
     adw_dialog_force_close(dialog);
   }
 }
@@ -312,6 +314,8 @@ sync_room(GhWindow *window)
     gh_sidebar_page_set_panel_selection(sidebar, NULL);
     return;
   }
+  gh_content_page_set_buzz_search_available(gh_window_get_content(window),
+    gh_buzz_workspace_can_search(ui->room_workspace, ui->room));
   gh_content_page_set_workspace_dm_privacy(gh_window_get_content(window),
     gh_nip29_room_get_buzz_dm(ui->room) ? gh_buzz_dm_disclosure() : NULL);
   set_banner(gh_content_page_get_workspace_banner(gh_window_get_content(window)),
@@ -339,18 +343,39 @@ open_thread(GSimpleAction *action, GVariant *target, gpointer data)
 }
 
 static void
+open_search(GSimpleAction *action, GVariant *target, gpointer data)
+{
+  (void)action;
+  (void)target;
+  GhWindow *window = data;
+  Ui *ui = ui_of(window);
+  GtkWidget *view = gh_content_page_get_view(gh_window_get_content(window));
+  if (!ui || !ui->room || !GH_IS_CONVERSATION_VIEW(view) ||
+      !gh_buzz_workspace_can_search(ui->room_workspace, ui->room))
+    return;
+  GhConversation *conversation = gh_conversation_view_get_conversation(GH_CONVERSATION_VIEW(view));
+  if (!conversation || g_strcmp0(gh_conversation_get_room_id(conversation), gh_nip29_room_get_room_id(ui->room)))
+    return;
+  AdwDialog *dialog = gh_buzz_search_ui_new(window, ui->room_workspace, ui->room, GH_CONVERSATION_VIEW(view));
+  g_object_set_data(G_OBJECT(dialog), "gh-workspace-search-dialog", GINT_TO_POINTER(1));
+  present_dialog(window, dialog);
+}
+
+static void
 clear_room(GhWindow *window)
 {
   Ui *ui = ui_of(window);
   if (ui->room) {
     g_autoptr(AdwDialog) dialog = g_weak_ref_get(&ui->dialog);
-    if (dialog && g_object_get_data(G_OBJECT(dialog), "gh-workspace-thread-dialog"))
+    if (dialog && (g_object_get_data(G_OBJECT(dialog), "gh-workspace-thread-dialog") ||
+                   g_object_get_data(G_OBJECT(dialog), "gh-workspace-search-dialog")))
       close_dialog(window);
     g_signal_handlers_disconnect_by_func(ui->room, sync_room, window);
     g_signal_handlers_disconnect_by_func(ui->room_workspace, sync_room, window);
     g_clear_object(&ui->room);
     g_clear_object(&ui->room_workspace);
   }
+  gh_content_page_set_buzz_search_available(gh_window_get_content(window), FALSE);
   gh_content_page_set_workspace_dm_privacy(gh_window_get_content(window), NULL);
   set_banner(gh_content_page_get_workspace_banner(gh_window_get_content(window)), NULL, NULL, NULL);
   sync_ephemeral_ui(window);
@@ -1254,6 +1279,7 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
     g_action_map_remove_action(G_ACTION_MAP(window), "workspaces");
     g_action_map_remove_action(G_ACTION_MAP(window), "add-workspace");
     g_action_map_remove_action(G_ACTION_MAP(window), "buzz-thread");
+    g_action_map_remove_action(G_ACTION_MAP(window), "buzz-search");
     if (ui->ephemeral)
       g_signal_handlers_disconnect_by_func(ui->ephemeral, sync_typing, window);
     gh_content_page_set_workspace_typing(content, NULL);
@@ -1271,6 +1297,7 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
     { .name = "workspaces", .activate = window_action },
     { .name = "add-workspace", .activate = window_action },
     { .name = "buzz-thread", .activate = open_thread, .parameter_type = "(ss)" },
+    { .name = "buzz-search", .activate = open_search },
   };
   g_action_map_add_action_entries(G_ACTION_MAP(window), actions, G_N_ELEMENTS(actions), window);
   g_autoptr(GtkCustomFilter) filter = gtk_custom_filter_new(flat_conversation,

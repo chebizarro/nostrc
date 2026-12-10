@@ -107,6 +107,10 @@ typedef struct {
   const gchar *buzz_dm_open_id, *buzz_dm_moved_id, *buzz_dm_result;
   gboolean buzz_dm_lose_ok, buzz_dm_hold_visibility;
   guint buzz_dm_commands;
+  gboolean buzz_search;
+  SoupWebsocketConnection *buzz_search_connection;
+  gchar *buzz_search_id;
+  guint buzz_search_reqs;
   gboolean buzz_admin, buzz_admin_hold_state;
   const gchar *buzz_admin_refusal;
   GHashTable *buzz_claim_ids;
@@ -713,6 +717,16 @@ nip29_on_req(Nip29Relay *relay, SoupWebsocketConnection *connection, const gchar
     nostr_envelope_free(envelope);
     return;
   }
+  if (relay->buzz && relay->buzz_search && req->filters->count == 1 &&
+      nostr_filter_get_search(&req->filters->filters[0])) {
+    /* Hold this one-shot answer for the test, never register for live fan-out. */
+    g_set_object(&relay->buzz_search_connection, connection);
+    g_free(relay->buzz_search_id);
+    relay->buzz_search_id = g_strdup(sub_id);
+    relay->buzz_search_reqs++;
+    nostr_envelope_free(envelope);
+    return;
+  }
   for (guint i = relay->subs->len; i > 0; i--) {
     Nip29Sub *old = g_ptr_array_index(relay->subs, i - 1);
     if (old->connection == connection && g_str_equal(old->sub_id, sub_id))
@@ -921,8 +935,8 @@ nip29_nip11_answer(Nip29Relay *relay, SoupServerMessage *message)
       g_strdup_printf(",\"self\":\"%s\"", relay->pk);
     g_autofree gchar *body = g_strdup_printf(
       "{\"name\":\"buzz test relay\",\"software\":\"https://github.com/block/buzz/\","
-      "\"supported_nips\":[29,42,43],\"limitation\":{\"auth_required\":true,\"max_limit\":%u}%s}",
-      relay->max_limit ? relay->max_limit : 500, key);
+      "\"supported_nips\":[29,42,43%s],\"limitation\":{\"auth_required\":true,\"max_limit\":%u}%s}",
+      relay->buzz_search ? ",50" : "", relay->max_limit ? relay->max_limit : 500, key);
     soup_server_message_set_status(message, 200, NULL);
     soup_server_message_set_response(message, "application/nostr+json", SOUP_MEMORY_COPY,
                                      body, strlen(body));
@@ -1074,6 +1088,8 @@ nip29_relay_clear(Nip29Relay *relay)
     soup_server_message_unpause(relay->buzz_pending_presence);
     g_clear_object(&relay->buzz_pending_presence);
   }
+  g_clear_object(&relay->buzz_search_connection);
+  g_clear_pointer(&relay->buzz_search_id, g_free);
   g_clear_pointer(&relay->buzz_claim_ids, g_hash_table_unref);
   for (guint i = 0; i < relay->connections->len; i++) {
     SoupWebsocketConnection *connection = g_ptr_array_index(relay->connections, i);

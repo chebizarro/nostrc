@@ -53,7 +53,8 @@ _gh_describe(groundhog-buzz-admin test-groundhog-nip29-service groundhog.nip29
          "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-admin-relay.h")
 _gh_describe(groundhog-buzz-service test-groundhog-nip29-service groundhog.nip29
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-dm-cases.h"
-         "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-dm-relay.h")
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-dm-relay.h"
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-search-cases.h")
 _gh_describe(groundhog-buzz-workflow test-groundhog-nip29-service groundhog.nip29
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/buzz/buzz-workflow-cases.h"
          "${CMAKE_CURRENT_SOURCE_DIR}/src/buzz/gh-buzz-workflow.c")
