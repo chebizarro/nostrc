@@ -36,6 +36,10 @@ Adw.NavigationPage workspace_page {
       menu-model: directory_menu;
       styles ["flat"]
     }
+    [bottom]
+    Box dm_section {
+      orientation: vertical;
+    }
     content: Stack channel_stack {
       StackPage {
         name: "list";

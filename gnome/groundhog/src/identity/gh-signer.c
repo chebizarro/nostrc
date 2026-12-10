@@ -246,6 +246,7 @@ cancel_from_caller(GCancellable *caller, gpointer data)
  * deletions (7, 5), NIP-17 seals (13), relay/inbox lists (10002, 10050),
  * relay AUTH (22242), Blossom upload authorization (24242), MLS identity
  * proof and key packages (450, 30443), the onboarding self-test (27001),
+ * Buzz Workspace DM commands (41010–41012),
  * plus NIP-44 encryption/decryption and legacy NIP-04 decryption. Outer
  * NIP-59 wraps (1059) and MLS group messages (445) use ephemeral keys and
  * never reach the signer. */
@@ -259,6 +260,7 @@ gh_signer_declared_permissions(void)
     "sign_event:9007", "sign_event:9009", "sign_event:9021", "sign_event:9022",
     "sign_event:10002", "sign_event:10009", "sign_event:10050", "sign_event:22242",
     "sign_event:24242", "sign_event:27001", "sign_event:30443",
+    "sign_event:41010", "sign_event:41011", "sign_event:41012",
     "nip04_decrypt", "nip44_encrypt", "nip44_decrypt", NULL
   };
   return tokens;

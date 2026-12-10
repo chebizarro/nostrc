@@ -40,7 +40,7 @@ GhBuzzSignInFailure gh_buzz_workspace_get_sign_in_failure(GhBuzzWorkspace *);
 const gchar *gh_buzz_workspace_get_detail(GhBuzzWorkspace *);
 gboolean gh_buzz_workspace_get_discovery_incomplete(GhBuzzWorkspace *);
 gboolean gh_buzz_workspace_get_roster_available(GhBuzzWorkspace *);
-/* Borrowed models; observe items-changed. DM model stays empty in W3. */
+/* Borrowed models; observe items-changed. */
 GListModel *gh_buzz_workspace_get_channels(GhBuzzWorkspace *);
 GListModel *gh_buzz_workspace_get_dms(GhBuzzWorkspace *);
 GListModel *gh_buzz_workspace_get_roster(GhBuzzWorkspace *);
@@ -65,6 +65,22 @@ void gh_buzz_workspace_lookup_channel_async(GhBuzzWorkspace *, const gchar *id, 
 GhBuzzChannelItem *gh_buzz_workspace_lookup_channel_finish(GhBuzzWorkspace *, GAsyncResult *,
                                                           GError **);
 GhNip29Op *gh_buzz_workspace_join_channel(GhBuzzWorkspace *, const gchar *id, GError **);
+
+/* A verified hidden DM remains readable but is absent from the DM list. */
+const gchar *gh_buzz_workspace_get_account(GhBuzzWorkspace *);
+gboolean gh_buzz_workspace_get_dm_visibility_ready(GhBuzzWorkspace *);
+gboolean gh_buzz_workspace_dm_is_hidden(GhBuzzWorkspace *, const gchar *id);
+GhBuzzChannelItem *gh_buzz_workspace_dup_dm(GhBuzzWorkspace *, const gchar *id);
+GStrv gh_buzz_dm_dup_members(GhBuzzChannelItem *);
+
+/* NULL channel opens a DM; non-NULL channel with one peer adds; with NULL
+ * peers it hides. WOULD_BLOCK means the relay asked for a history choice.
+ * A successful hide has no item; open/add always returns a verified room. */
+void gh_buzz_workspace_dm_async(GhBuzzWorkspace *, const gchar *channel,
+                                const gchar *const *peers, GhBuzzDmHistory,
+                                GCancellable *, GAsyncReadyCallback, gpointer);
+gboolean gh_buzz_workspace_dm_finish(GhBuzzWorkspace *, GAsyncResult *,
+                                     GhBuzzChannelItem **, GError **);
 
 G_END_DECLS
 #endif

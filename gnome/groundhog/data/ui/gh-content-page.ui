@@ -104,6 +104,21 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
                 <property name="use-markup">false</property>
               </object>
             </child>
+            <child type="top">
+              <object class="GtkLabel" id="workspace_dm_privacy">
+                <property name="visible">false</property>
+                <property name="wrap">true</property>
+                <property name="wrap-mode">2</property>
+                <property name="justify">2</property>
+                <property name="margin-start">12</property>
+                <property name="margin-end">12</property>
+                <property name="margin-top">4</property>
+                <property name="margin-bottom">4</property>
+                <style>
+                  <class name="caption"/>
+                </style>
+              </object>
+            </child>
             <property name="content">
               <object class="GtkBox">
                 <property name="orientation">1</property>
