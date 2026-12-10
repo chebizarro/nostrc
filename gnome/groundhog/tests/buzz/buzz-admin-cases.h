@@ -1,6 +1,305 @@
 /* Uses the real Workspace, signer, durable outbox and WebSocket dispatcher. */
 #include "gh-buzz-admin.h"
 
+static void
+community_roster(Nip29Relay *relay, const gchar *own_role, const gchar *other_role)
+{
+  NostrTags *tags = nostr_tags_new(0);
+  nostr_tags_append(tags, nostr_tag_new("-", NULL));
+  nostr_tags_append(tags, nostr_tag_new("member", hex_alice, own_role, NULL));
+  if (other_role)
+    nostr_tags_append(tags, nostr_tag_new("member", hex_bob, other_role, NULL));
+  nip29_store(relay, nip29_relay_sign(relay, GH_BUZZ_KIND_ROSTER, tags, NULL));
+}
+
+static GhBuzzWorkspace *
+community_setup(BuzzFixture *f, const gchar *role)
+{
+  buzz_up(f);
+  f->relay.buzz_community = f->relay.buzz_member = TRUE;
+  community_roster(&f->relay, role, NULL);
+  GhBuzzWorkspace *workspace = buzz_add(f);
+  buzz_wait_state(workspace, GH_BUZZ_READY);
+  g_assert_cmpstr(gh_buzz_admin_workspace_role(workspace), ==, role);
+  return workspace;
+}
+
+static void
+community_done_test(GObject *source, GAsyncResult *result, gpointer data)
+{
+  ClaimWait *wait = data;
+  wait->ok = gh_buzz_admin_community_finish(GH_BUZZ_WORKSPACE(source), result, &wait->error);
+  wait->done = TRUE;
+}
+
+static gboolean
+community_got_command(gpointer data)
+{
+  return ((Nip29Relay *)data)->buzz_community_connection != NULL;
+}
+
+typedef struct { GhBuzzWorkspace *workspace; const gchar *key, *role; } CommunityRoleWait;
+static gboolean
+community_role_is(gpointer data)
+{
+  CommunityRoleWait *wait = data;
+  return g_strcmp0(gh_buzz_workspace_get_member_role(wait->workspace, wait->key), wait->role) == 0;
+}
+
+static void
+buzz_admin_test_community_roster(void)
+{
+  BuzzFixture f = {0};
+  g_autoptr(GhBuzzWorkspace) workspace = community_setup(&f, "owner");
+  ClaimWait wait = {0};
+  f.relay.buzz_community_hold_ok = TRUE;
+  gh_buzz_admin_community_async(workspace, GH_BUZZ_KIND_RELAY_ADD, hex_bob, "member", community_done_test, &wait);
+  gh_test_spin_until(community_got_command, &f.relay);
+  g_assert_false(wait.done);
+  g_assert_null(gh_buzz_workspace_get_member_role(workspace, hex_bob));
+  ClaimWait duplicate = {0};
+  gh_buzz_admin_community_async(workspace, GH_BUZZ_KIND_RELAY_ROLE, hex_bob, "admin", community_done_test, &duplicate);
+  gh_test_spin_until(buzz_claim_finished, &duplicate);
+  g_assert_error(duplicate.error, G_IO_ERROR, G_IO_ERROR_PENDING);
+  g_clear_error(&duplicate.error);
+  buzz_community_answer(&f.relay, f.relay.buzz_community_connection, f.relay.buzz_community_event);
+  g_clear_object(&f.relay.buzz_community_connection);
+  f.relay.buzz_community_hold_ok = FALSE;
+  gh_test_spin_until(buzz_claim_finished, &wait);
+  g_assert_no_error(wait.error);
+  g_assert_true(wait.ok);
+  g_assert_cmpint(nostr_event_get_kind(f.relay.buzz_community_event), ==, GH_BUZZ_KIND_RELAY_ADD);
+  g_assert_cmpstr(nip29_tag_value(f.relay.buzz_community_event, "p"), ==, hex_bob);
+  g_assert_cmpstr(nip29_tag_value(f.relay.buzz_community_event, "role"), ==, "member");
+  g_assert_null(gh_buzz_workspace_get_member_role(workspace, hex_bob));
+  community_roster(&f.relay, "owner", "member");
+  CommunityRoleWait role = { workspace, hex_bob, "member" };
+  gh_test_spin_until(community_role_is, &role);
+
+  wait = (ClaimWait){0};
+  gh_buzz_admin_community_async(workspace, GH_BUZZ_KIND_RELAY_ROLE, hex_bob, "admin", community_done_test, &wait);
+  gh_test_spin_until(buzz_claim_finished, &wait);
+  g_assert_no_error(wait.error);
+  g_assert_true(wait.ok);
+  g_assert_cmpstr(nip29_tag_value(f.relay.buzz_community_event, "role"), ==, "admin");
+  g_assert_true(community_role_is(&role));
+  community_roster(&f.relay, "owner", "admin");
+  role.role = "admin";
+  gh_test_spin_until(community_role_is, &role);
+
+  wait = (ClaimWait){0};
+  gh_buzz_admin_community_async(workspace, GH_BUZZ_KIND_RELAY_REMOVE, hex_bob, NULL, community_done_test, &wait);
+  gh_test_spin_until(buzz_claim_finished, &wait);
+  g_assert_no_error(wait.error);
+  g_assert_true(wait.ok);
+  g_assert_null(nip29_tag_value(f.relay.buzz_community_event, "role"));
+  g_assert_true(community_role_is(&role));
+  community_roster(&f.relay, "owner", NULL);
+  role.role = NULL;
+  gh_test_spin_until(community_role_is, &role);
+
+  for (int kind = GH_BUZZ_KIND_RELAY_REMOVE; kind <= GH_BUZZ_KIND_RELAY_ROLE; kind++) {
+    wait = (ClaimWait){0};
+    gh_buzz_admin_community_async(workspace, kind, hex_alice, "member", community_done_test, &wait);
+    gh_test_spin_until(buzz_claim_finished, &wait);
+    g_assert_error(wait.error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+    g_assert_nonnull(strstr(wait.error->message, kind == GH_BUZZ_KIND_RELAY_REMOVE ?
+      "cannot remove yourself" : "cannot change your own role"));
+    g_clear_error(&wait.error);
+    g_assert_cmpstr(gh_buzz_admin_workspace_role(workspace), ==, "owner");
+  }
+  buzz_down(&f);
+}
+
+static gboolean
+community_icon_read_held(gpointer data)
+{
+  return ((Nip29Relay *)data)->held_nip11->len > 0;
+}
+
+static void
+buzz_admin_test_community_icon(void)
+{
+  BuzzFixture f = {0};
+  g_autoptr(GhBuzzWorkspace) workspace = community_setup(&f, "admin");
+  const gchar *url = "https://nos.lol/icon.png";
+  ClaimWait wait = {0};
+  f.relay.hold_nip11 = TRUE;
+  gh_buzz_admin_community_async(workspace, GH_BUZZ_KIND_RELAY_ICON, NULL, url, community_done_test, &wait);
+  gh_test_spin_until(community_icon_read_held, &f.relay);
+  g_assert_false(wait.done);
+  g_assert_null(gh_buzz_workspace_get_icon(workspace));
+  g_assert_cmpstr(nip29_tag_value(f.relay.buzz_community_event, "icon"), ==, url);
+  nip29_release_nip11(&f.relay);
+  gh_test_spin_until(buzz_claim_finished, &wait);
+  g_assert_no_error(wait.error);
+  g_assert_cmpstr(gh_buzz_workspace_get_icon(workspace), ==, url);
+  wait = (ClaimWait){0};
+  gh_buzz_admin_community_async(workspace, GH_BUZZ_KIND_RELAY_ICON, NULL, "", community_done_test, &wait);
+  gh_test_spin_until(buzz_claim_finished, &wait);
+  g_assert_no_error(wait.error);
+  g_assert_null(gh_buzz_workspace_get_icon(workspace));
+
+  /* Real W8 upload on an admitted loopback origin, then publish its verified
+   * descriptor rather than a user-entered or locally synthesized URL. */
+  g_autoptr(GhBuzzMedia) media = gh_buzz_workspace_dup_media(workspace);
+  g_assert_nonnull(media);
+  gsize size;
+  g_autofree guint8 *png = g_base64_decode(media_png, &size);
+  g_autoptr(GBytes) contents = g_bytes_new_static(png, size);
+  g_autofree gchar *origin = gh_nip11_document_url(f.relay.url, NULL);
+  origin[strlen(origin) - 1] = '\0';
+  g_autofree gchar *hash = g_compute_checksum_for_bytes(G_CHECKSUM_SHA256, contents);
+  BuzzMediaServer server = { .body = contents, .origin = origin, .hash = hash };
+  soup_server_add_handler(f.relay.server, "/media", buzz_media_http, &server, NULL);
+  gchar dir[] = "w12-icon-XXXXXX";
+  g_assert_nonnull(g_mkdtemp(dir));
+  g_autofree gchar *path = g_build_filename(dir, "icon.png", NULL);
+  g_assert_true(g_file_set_contents(path, (const gchar *)png, size, NULL));
+  g_autoptr(GFile) file = g_file_new_for_path(path);
+  BuzzMediaResult upload = {0};
+  gh_buzz_media_upload_async(media, NULL, file, NULL, buzz_media_uploaded, &upload);
+  gh_test_spin_until(buzz_media_done, &upload);
+  g_assert_no_error(upload.error);
+  g_autoptr(GhBuzzMediaDescriptor) descriptor = upload.descriptor;
+  g_assert_nonnull(descriptor);
+  g_assert_cmpuint(server.puts, ==, 1);
+  wait = (ClaimWait){0};
+  gh_buzz_admin_community_uploaded_icon_async(workspace, descriptor->url, community_done_test, &wait);
+  gh_test_spin_until(buzz_claim_finished, &wait);
+  g_assert_no_error(wait.error);
+  g_assert_cmpstr(nip29_tag_value(f.relay.buzz_community_event, "icon"), ==, descriptor->url);
+  g_assert_cmpstr(gh_buzz_workspace_get_icon(workspace), ==, descriptor->url);
+  g_assert_cmpint(g_remove(path), ==, 0);
+  g_assert_cmpint(g_rmdir(dir), ==, 0);
+  buzz_down(&f);
+}
+
+typedef struct { gboolean done; GhBuzzInvites *result; GError *error; } InviteWait;
+static void
+community_invites_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  InviteWait *wait = data;
+  wait->result = gh_buzz_http_invites_finish(result, &wait->error);
+  wait->done = TRUE;
+}
+
+static gboolean community_invites_finished(gpointer data) { return ((InviteWait *)data)->done; }
+static gboolean community_invites_held(gpointer data) { return ((Nip29Relay *)data)->buzz_invites_pending != NULL; }
+
+static void
+buzz_admin_test_community_invites(void)
+{
+  BuzzFixture f = {0};
+  g_autoptr(GhBuzzWorkspace) workspace = community_setup(&f, "admin");
+  const gchar *id = "2b985763-9019-43d1-9df5-a7a2c26d470f";
+  const gchar *code = "v2.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  g_autofree gchar *url = gh_nip11_document_url(f.relay.url, NULL);
+  g_autofree gchar *link = g_strdup_printf("%sinvite/%s", url, code);
+  g_autofree gchar *mint = g_strdup_printf("{\"invite_id\":\"%s\",\"code\":\"%s\",\"url\":\"%s\","
+    "\"expires_at\":null,\"max_uses\":3,\"uses_remaining\":3}", id, code, link);
+  InviteWait wait = {0};
+  gh_buzz_http_invite_mint_async(workspace, 0, 3, TRUE, FALSE, NULL, community_invites_done, &wait);
+  gh_test_spin_until(community_invites_finished, &wait);
+  g_assert_error(wait.error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+  g_clear_error(&wait.error);
+  g_assert_cmpuint(f.relay.buzz_invites_posts, ==, 0);
+  wait = (InviteWait){0};
+  f.relay.buzz_invites_response = mint;
+  gh_buzz_http_invite_mint_async(workspace, 0, 3, TRUE, TRUE, NULL, community_invites_done, &wait);
+  gh_test_spin_until(community_invites_finished, &wait);
+  g_assert_no_error(wait.error);
+  g_assert_nonnull(wait.result);
+  g_assert_true(g_strcmp0(wait.result->link, link) == 0);
+  gh_buzz_invites_free(wait.result);
+  json_auto_t *request = json_loads(f.relay.buzz_invites_body, JSON_REJECT_DUPLICATES, NULL);
+  g_assert_true(json_is_true(json_object_get(request, "never_expires")));
+  g_assert_true(json_is_true(json_object_get(request, "confirm_never_expires")));
+  g_assert_cmpint(json_integer_value(json_object_get(request, "max_uses")), ==, 3);
+  g_assert_null(json_object_get(request, "ttl_secs"));
+
+  g_autofree gchar *cursor = g_strdup_printf("1000000_%s", id);
+  g_autofree gchar *list = g_strdup_printf("{\"invites\":[{\"id\":\"%s\",\"created_by\":\"%s\","
+    "\"created_at\":1,\"expires_at\":null,\"max_uses\":3,\"use_count\":1,\"revoked_at\":null,"
+    "\"status\":\"active\",\"code\":\"%s\"}],\"next_before\":\"%s\"}", id, hex_alice, code, cursor);
+  f.relay.buzz_invites_response = list;
+  wait = (InviteWait){0};
+  gh_buzz_http_invite_list_async(workspace, NULL, NULL, community_invites_done, &wait);
+  gh_test_spin_until(community_invites_finished, &wait);
+  g_assert_no_error(wait.error);
+  g_assert_null(wait.result->link);
+  g_assert_cmpuint(wait.result->rows->len, ==, 1);
+  GhBuzzInviteRow *row = g_ptr_array_index(wait.result->rows, 0);
+  g_assert_cmpstr(row->id, ==, id);
+  g_assert_cmpint(row->use_count, ==, 1);
+  g_assert_cmpstr(wait.result->next_before, ==, cursor);
+  gh_buzz_invites_free(wait.result);
+  wait = (InviteWait){0};
+  f.relay.buzz_invites_response = NULL;
+  gh_buzz_http_invite_list_async(workspace, cursor, NULL, community_invites_done, &wait);
+  gh_test_spin_until(community_invites_finished, &wait);
+  g_assert_no_error(wait.error);
+  g_assert_cmpuint(wait.result->rows->len, ==, 0);
+  g_autofree gchar *query = g_strconcat("before=", cursor, NULL);
+  g_assert_cmpstr(f.relay.buzz_invites_query, ==, query);
+  gh_buzz_invites_free(wait.result);
+
+  g_autofree gchar *revoked = g_strdup_printf("{\"id\":\"%s\",\"revoked_at\":2}", id);
+  f.relay.buzz_invites_response = revoked;
+  wait = (InviteWait){0};
+  gh_buzz_http_invite_revoke_async(workspace, id, NULL, community_invites_done, &wait);
+  gh_test_spin_until(community_invites_finished, &wait);
+  g_assert_no_error(wait.error);
+  g_assert_nonnull(wait.result);
+  g_clear_pointer(&request, json_decref);
+  request = json_loads(f.relay.buzz_invites_body, JSON_REJECT_DUPLICATES, NULL);
+  g_assert_cmpuint(json_object_size(request), ==, 1);
+  g_assert_cmpstr(json_string_value(json_object_get(request, "id")), ==, id);
+  gh_buzz_invites_free(wait.result);
+
+  f.relay.buzz_invites_status = 403;
+  f.relay.buzz_invites_response = mint; /* Even an erroneous body must not reveal its secret. */
+  wait = (InviteWait){0};
+  gh_buzz_http_invite_list_async(workspace, NULL, NULL, community_invites_done, &wait);
+  gh_test_spin_until(community_invites_finished, &wait);
+  g_assert_error(wait.error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+  g_assert_true(strstr(wait.error->message, code) == NULL);
+  g_clear_error(&wait.error);
+  g_assert_null(wait.result);
+
+  f.relay.buzz_invites_status = 200;
+  f.relay.buzz_invites_hold = TRUE;
+  wait = (InviteWait){0};
+  gh_buzz_http_invite_mint_async(workspace, 60, 0, FALSE, FALSE, NULL, community_invites_done, &wait);
+  gh_test_spin_until(community_invites_held, &f.relay);
+  g_assert_false(wait.done);
+  community_roster(&f.relay, "member", NULL);
+  CommunityRoleWait role = { workspace, hex_alice, "member" };
+  gh_test_spin_until(community_role_is, &role);
+  soup_server_message_unpause(f.relay.buzz_invites_pending);
+  g_clear_object(&f.relay.buzz_invites_pending);
+  gh_test_spin_until(community_invites_finished, &wait);
+  g_assert_null(wait.result);
+  g_assert_error(wait.error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+  g_clear_error(&wait.error);
+
+  wait = (InviteWait){0};
+  gh_buzz_http_invite_list_async(workspace, NULL, NULL, community_invites_done, &wait);
+  gh_test_spin_until(community_invites_finished, &wait);
+  g_assert_error(wait.error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+  g_clear_error(&wait.error);
+  g_assert_cmpuint(f.relay.buzz_invites_gets, ==, 3);
+  g_assert_cmpuint(f.relay.buzz_invites_posts, ==, 3);
+  ClaimWait denied = {0};
+  gh_buzz_admin_community_async(workspace, GH_BUZZ_KIND_RELAY_ADD, hex_bob, NULL, community_done_test, &denied);
+  gh_test_spin_until(buzz_claim_finished, &denied);
+  g_assert_error(denied.error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+  g_clear_error(&denied.error);
+  g_assert_null(f.relay.buzz_community_event);
+  buzz_down(&f);
+}
+
 static GhBuzzWorkspace *
 buzz_admin_setup(BuzzFixture *f)
 {

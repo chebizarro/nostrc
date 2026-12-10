@@ -1,0 +1,24 @@
+using Gtk 4.0;
+using Adw 1;
+
+Adw.NavigationPage page {
+  title: _("Workspace Invites");
+  tag: "workspace-invites";
+  child: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar { }
+    content: Adw.PreferencesPage {
+      Adw.PreferencesGroup {
+        Box actions {
+          orientation: vertical;
+          spacing: 6;
+          Button mint { label: _("_Create Invite…"); use-underline: true; }
+          Button refresh { label: _("_Refresh Invites"); use-underline: true; }
+          Button next { label: _("_Next Page"); use-underline: true; visible: false; }
+        }
+        Label notice { visible: false; wrap: true; xalign: 0; }
+      }
+      Adw.PreferencesGroup rows { title: _("Invites"); }
+    };
+  };
+}

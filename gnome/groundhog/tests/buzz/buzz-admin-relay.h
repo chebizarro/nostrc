@@ -21,6 +21,43 @@ buzz_admin_answer(Nip29Relay *relay, SoupWebsocketConnection *connection, NostrE
 }
 
 static void
+buzz_community_answer(Nip29Relay *relay, SoupWebsocketConnection *connection, NostrEvent *event)
+{
+  gint kind = nostr_event_get_kind(event);
+  gboolean self = g_strcmp0(nip29_tag_value(event, "p"), nostr_event_get_pubkey(event)) == 0;
+  if (self && (kind == 9031 || kind == 9032)) {
+    buzz_admin_answer(relay, connection, event, FALSE, kind == 9031 ?
+      "invalid: cannot remove yourself" : "invalid: cannot change your own role");
+    return;
+  }
+  if (kind == 9033) {
+    const gchar *url = nip29_tag_value(event, "icon");
+    g_free(relay->buzz_community_icon);
+    relay->buzz_community_icon = *url ? g_strdup(url) : NULL;
+  }
+  /* Tests release the authoritative roster independently of the OK. */
+  buzz_admin_answer(relay, connection, event, TRUE, "");
+}
+
+static gboolean
+buzz_community_handle(Nip29Relay *relay, SoupWebsocketConnection *connection, NostrEvent *event)
+{
+  gint kind = nostr_event_get_kind(event);
+  if (kind < 9030 || kind > 9033)
+    return FALSE;
+  g_assert_cmpstr(nostr_event_get_content(event), ==, "");
+  g_assert_null(nip29_tag_value(event, "h"));
+  g_assert_nonnull(nip29_tag_value(event, kind == 9033 ? "icon" : "p"));
+  g_clear_pointer(&relay->buzz_community_event, nostr_event_free);
+  relay->buzz_community_event = event;
+  if (relay->buzz_community_hold_ok)
+    g_set_object(&relay->buzz_community_connection, connection);
+  else
+    buzz_community_answer(relay, connection, event);
+  return TRUE;
+}
+
+static void
 buzz_admin_extra(Nip29TestGroup *group, const gchar *key, const gchar *value)
 {
   for (guint i = 0; i < group->extra_tags->len; i++) {

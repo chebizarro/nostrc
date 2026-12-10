@@ -2285,10 +2285,10 @@ test_nip11_local_denial(void)
 #include "../buzz/buzz-service-cases.h"
 #include "../buzz/buzz-presence-cases.h"
 #include "../buzz/buzz-dm-cases.h"
-#include "../buzz/buzz-admin-cases.h"
 #include "../buzz/buzz-thread-cases.h"
 #include "../buzz/buzz-edit-cases.h"
 #include "../buzz/buzz-media-cases.h"
+#include "../buzz/buzz-admin-cases.h"
 #include "../buzz/buzz-read-state-cases.h"
 #include "../buzz/buzz-search-cases.h"
 #include "../buzz/buzz-workflow-cases.h"
@@ -2373,6 +2373,9 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/buzz-admin/create", buzz_admin_test_create);
   g_test_add_func("/groundhog/buzz-admin/settings", buzz_admin_test_settings);
   g_test_add_func("/groundhog/buzz-admin/non-admin", buzz_admin_test_non_admin);
+  g_test_add_func("/groundhog/buzz-admin/community-roster", buzz_admin_test_community_roster);
+  g_test_add_func("/groundhog/buzz-admin/community-icon", buzz_admin_test_community_icon);
+  g_test_add_func("/groundhog/buzz-admin/community-invites", buzz_admin_test_community_invites);
   g_test_add_func("/groundhog/buzz-service/ephemeral/sharing", buzz_test_ephemeral_sharing);
   g_test_add_func("/groundhog/buzz-service/ephemeral/receive", buzz_test_ephemeral_receive);
   g_test_add_func("/groundhog/buzz-service/ephemeral/defaults", buzz_test_ephemeral_defaults);

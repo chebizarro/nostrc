@@ -1,6 +1,8 @@
 #include "gh-buzz-admin-ui.h"
 #include "gh-buzz-admin.h"
 #include "gh-buzz-dm-ui.h"
+#include "gh-buzz-media.h"
+#include "gh-identity.h"
 
 #include <glib/gi18n.h>
 #include <nostr-kinds.h>
@@ -23,6 +25,604 @@ typedef struct {
   AdwPreferencesGroup *members;
   GPtrArray *member_rows;
 } Form;
+
+typedef struct {
+  GhBuzzWorkspace *workspace;
+  GtkWidget *controls;
+  GtkLabel *status;
+  gboolean members;
+} CommunityPanel;
+
+static void show_invites(GtkButton *, GtkWidget *);
+
+static GhWindow *
+community_window(GtkWidget *widget)
+{
+  GtkRoot *root = gtk_widget_get_root(widget);
+  return GH_IS_WINDOW(root) ? GH_WINDOW(root) : NULL;
+}
+
+static GWeakRef *
+weak_widget(GtkWidget *widget)
+{
+  GWeakRef *ref = g_new0(GWeakRef, 1);
+  g_weak_ref_init(ref, widget);
+  return ref;
+}
+
+static GtkWidget *
+take_widget(GWeakRef *ref)
+{
+  GtkWidget *widget = g_weak_ref_get(ref);
+  g_weak_ref_clear(ref);
+  g_free(ref);
+  return widget;
+}
+
+static void
+community_status(GtkLabel *label, const gchar *text)
+{
+  gtk_label_set_text(label, text ?: "");
+  gtk_widget_set_visible(GTK_WIDGET(label), text && *text);
+}
+
+static void
+community_panel_free(gpointer data)
+{
+  CommunityPanel *panel = data;
+  g_object_unref(panel->workspace);
+  g_free(panel);
+}
+
+static void
+community_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GtkWidget) widget = take_widget(data);
+  g_autoptr(GError) error = NULL;
+  gboolean ok = gh_buzz_admin_community_finish(GH_BUZZ_WORKSPACE(source), result, &error);
+  if (!widget)
+    return;
+  CommunityPanel *panel = g_object_get_data(G_OBJECT(widget), "community-panel");
+  community_status(panel->status, ok ? (panel->members ?
+    _("Request received. The member list updates when the relay sends a new roster.") :
+    _("Workspace icon checked with the relay.")) : error->message);
+}
+
+static void
+send_community(GtkWidget *widget, int kind, const gchar *key, const gchar *value)
+{
+  CommunityPanel *panel = g_object_get_data(G_OBJECT(widget), "community-panel");
+  community_status(panel->status, _("Sending request…"));
+  gh_buzz_admin_community_async(panel->workspace, kind, key, value, community_done, weak_widget(widget));
+}
+
+static AdwAlertDialog *
+community_alert(const gchar *title, const gchar *body, const gchar *id,
+                const gchar *action, AdwResponseAppearance appearance)
+{
+  AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(title, body));
+  adw_alert_dialog_add_responses(dialog, "cancel", _("Cancel"), id, action, NULL);
+  adw_alert_dialog_set_close_response(dialog, "cancel");
+  adw_alert_dialog_set_default_response(dialog, "cancel");
+  adw_alert_dialog_set_response_appearance(dialog, id, appearance);
+  return dialog;
+}
+
+static GtkWidget *
+community_entry(AdwAlertDialog *dialog, const gchar *placeholder)
+{
+  GtkWidget *entry = gtk_entry_new();
+  gtk_entry_set_placeholder_text(GTK_ENTRY(entry), placeholder);
+  gtk_accessible_update_property(GTK_ACCESSIBLE(entry), GTK_ACCESSIBLE_PROPERTY_LABEL, placeholder, -1);
+  adw_alert_dialog_set_extra_child(dialog, entry);
+  return entry;
+}
+
+static void
+add_workspace_response(AdwAlertDialog *dialog, const gchar *response, GtkWidget *widget)
+{
+  if (!g_str_equal(response, "add"))
+    return;
+  GtkWidget *entry = adw_alert_dialog_get_extra_child(dialog);
+  g_autofree gchar *key = gh_identity_pubkey_hex(gtk_editable_get_text(GTK_EDITABLE(entry)));
+  if (!key) {
+    CommunityPanel *panel = g_object_get_data(G_OBJECT(widget), "community-panel");
+    community_status(panel->status, _("Enter a valid npub to add a Workspace member"));
+    return;
+  }
+  send_community(widget, GH_BUZZ_KIND_RELAY_ADD, key, "member");
+}
+
+static void
+add_workspace_member(GtkButton *button, GtkWidget *widget)
+{
+  (void)button;
+  AdwAlertDialog *dialog = community_alert(_("Add Workspace Member"),
+    _("Enter the public key of the person to add."), "add", _("Add to Workspace"), ADW_RESPONSE_SUGGESTED);
+  community_entry(dialog, _("Public Key (npub)"));
+  g_signal_connect_object(dialog, "response", G_CALLBACK(add_workspace_response), widget, 0);
+  gh_buzz_ui_present_dialog(community_window(widget), ADW_DIALOG(dialog));
+}
+
+static void
+workspace_member_response(AdwAlertDialog *dialog, const gchar *response, GtkWidget *widget)
+{
+  const gchar *key = g_object_get_data(G_OBJECT(dialog), "member-key");
+  if (g_str_equal(response, "remove"))
+    send_community(widget, GH_BUZZ_KIND_RELAY_REMOVE, key, NULL);
+  else if (g_str_equal(response, "admin") || g_str_equal(response, "member"))
+    send_community(widget, GH_BUZZ_KIND_RELAY_ROLE, key, response);
+}
+
+void
+gh_buzz_admin_ui_workspace_member(GtkWidget *widget, const gchar *pubkey)
+{
+  CommunityPanel *panel = g_object_get_data(G_OBJECT(widget), "community-panel");
+  GhWindow *window = community_window(widget);
+  if (!window || !gh_buzz_admin_can_manage_workspace(panel->workspace))
+    return;
+  const gchar *role = gh_buzz_workspace_get_member_role(panel->workspace, pubkey);
+  gboolean self = g_strcmp0(pubkey, gh_buzz_workspace_get_account(panel->workspace)) == 0;
+  AdwAlertDialog *dialog = community_alert(self ? _("Leave Workspace?") : _("Manage Workspace Member"),
+    self ? _("Leaving would remove your access to this workspace. The relay may refuse this request.") :
+           _("Removing this member will revoke their Workspace access."),
+    "remove", self ? _("Leave Workspace") : _("Remove Member"), ADW_RESPONSE_DESTRUCTIVE);
+  if (g_strcmp0(gh_buzz_admin_workspace_role(panel->workspace), "owner") == 0) {
+    if (g_strcmp0(role, "member") == 0)
+      adw_alert_dialog_add_response(dialog, "admin", _("Make Admin"));
+    else {
+      adw_alert_dialog_add_response(dialog, "member", _("Make Member"));
+      adw_alert_dialog_set_response_appearance(dialog, "member", ADW_RESPONSE_DESTRUCTIVE);
+    }
+  }
+  g_object_set_data_full(G_OBJECT(dialog), "member-key", g_strdup(pubkey), g_free);
+  g_signal_connect_object(dialog, "response", G_CALLBACK(workspace_member_response), widget, 0);
+  gh_buzz_ui_present_dialog(window, ADW_DIALOG(dialog));
+}
+
+static void
+icon_response(AdwAlertDialog *dialog, const gchar *response, GtkWidget *widget)
+{
+  if (g_str_equal(response, "clear"))
+    send_community(widget, GH_BUZZ_KIND_RELAY_ICON, NULL, "");
+  else if (g_str_equal(response, "set")) {
+    const gchar *url = gtk_editable_get_text(GTK_EDITABLE(adw_alert_dialog_get_extra_child(dialog)));
+    if (*url)
+      send_community(widget, GH_BUZZ_KIND_RELAY_ICON, NULL, url);
+  }
+}
+
+static void
+edit_workspace_icon(GtkButton *button, GtkWidget *widget)
+{
+  (void)button;
+  AdwAlertDialog *dialog = community_alert(_("Set Workspace Icon"),
+    _("Enter the HTTPS address of an image."), "set", _("Set Icon"), ADW_RESPONSE_SUGGESTED);
+  community_entry(dialog, _("Image URL"));
+  adw_alert_dialog_add_response(dialog, "clear", _("Clear Icon"));
+  adw_alert_dialog_set_response_appearance(dialog, "clear", ADW_RESPONSE_DESTRUCTIVE);
+  g_signal_connect_object(dialog, "response", G_CALLBACK(icon_response), widget, 0);
+  gh_buzz_ui_present_dialog(community_window(widget), ADW_DIALOG(dialog));
+}
+
+static void
+icon_uploaded(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GtkWidget) widget = take_widget(data);
+  g_autoptr(GhBuzzMediaDescriptor) descriptor = gh_buzz_media_upload_finish(GH_BUZZ_MEDIA(source), result, NULL);
+  if (!widget)
+    return;
+  CommunityPanel *panel = g_object_get_data(G_OBJECT(widget), "community-panel");
+  if (descriptor && gh_buzz_admin_can_manage_workspace(panel->workspace)) {
+    community_status(panel->status, _("Sending request…"));
+    gh_buzz_admin_community_uploaded_icon_async(panel->workspace, descriptor->url,
+                                               community_done, weak_widget(widget));
+  } else {
+    community_status(panel->status, _("Could not upload the Workspace icon"));
+  }
+}
+
+static void
+icon_file_chosen(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GtkWidget) widget = take_widget(data);
+  g_autoptr(GFile) file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result, NULL);
+  if (!widget || !file)
+    return;
+  CommunityPanel *panel = g_object_get_data(G_OBJECT(widget), "community-panel");
+  if (!gh_buzz_admin_can_manage_workspace(panel->workspace))
+    return;
+  g_autoptr(GhBuzzMedia) media = gh_buzz_workspace_dup_media(panel->workspace);
+  if (!media) {
+    community_status(panel->status, _("Workspace uploads are unavailable"));
+    return;
+  }
+  community_status(panel->status, _("Uploading icon…"));
+  gh_buzz_media_upload_async(media, NULL, file, NULL, icon_uploaded, weak_widget(widget));
+}
+
+static void
+icon_upload_response(AdwAlertDialog *dialog, const gchar *response, GtkWidget *widget)
+{
+  (void)dialog;
+  GhWindow *window = community_window(widget);
+  if (!window || !g_str_equal(response, "upload"))
+    return;
+  g_autoptr(GtkFileDialog) chooser = gtk_file_dialog_new();
+  gtk_file_dialog_set_title(chooser, _("Choose Workspace Icon"));
+  GtkFileFilter *images = gtk_file_filter_new();
+  gtk_file_filter_set_name(images, _("Images"));
+  gtk_file_filter_add_mime_type(images, "image/*");
+  g_autoptr(GListStore) filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+  g_list_store_append(filters, images);
+  g_object_unref(images);
+  gtk_file_dialog_set_filters(chooser, G_LIST_MODEL(filters));
+  gtk_file_dialog_open(chooser, GTK_WINDOW(window), NULL, icon_file_chosen, weak_widget(widget));
+}
+
+static void
+upload_workspace_icon(GtkButton *button, GtkWidget *widget)
+{
+  (void)button;
+  AdwAlertDialog *dialog = community_alert(_("Upload Workspace Icon?"),
+    _("The image will be stored unencrypted on this workspace’s relay."),
+    "upload", _("Choose Image"), ADW_RESPONSE_SUGGESTED);
+  g_signal_connect_object(dialog, "response", G_CALLBACK(icon_upload_response), widget, 0);
+  gh_buzz_ui_present_dialog(community_window(widget), ADW_DIALOG(dialog));
+}
+
+static void
+panel_authority(GtkWidget *widget)
+{
+  CommunityPanel *panel = g_object_get_data(G_OBJECT(widget), "community-panel");
+  gtk_widget_set_visible(panel->controls, gh_buzz_admin_can_manage_workspace(panel->workspace));
+}
+
+static void
+icon_changed(GhBuzzWorkspace *workspace, GParamSpec *pspec, AdwActionRow *row)
+{
+  (void)pspec;
+  const gchar *icon = gh_buzz_workspace_get_icon(workspace);
+  adw_action_row_set_subtitle(row, icon && *icon ?
+    (g_str_has_prefix(icon, "https://") ? icon : _("Configured on the relay")) : _("No icon configured"));
+}
+
+GtkWidget *
+gh_buzz_admin_ui_workspace_controls(GhBuzzWorkspace *workspace, gboolean members)
+{
+  g_autoptr(GtkBuilder) builder = gtk_builder_new_from_resource(members ?
+    RESOURCE "members-page.ui" : RESOURCE "workspace-info-page.ui");
+  GtkWidget *widget = OBJ(builder, GTK_WIDGET, "panel");
+  CommunityPanel *panel = g_new0(CommunityPanel, 1);
+  panel->workspace = g_object_ref(workspace);
+  panel->members = members;
+  panel->status = OBJ(builder, GTK_LABEL, "notice");
+  panel->controls = OBJ(builder, GTK_WIDGET, "controls");
+  g_object_set_data_full(G_OBJECT(widget), "community-panel", panel, community_panel_free);
+  if (members) {
+    g_signal_connect(OBJ(builder, GTK_BUTTON, "add"), "clicked", G_CALLBACK(add_workspace_member), widget);
+    g_signal_connect(OBJ(builder, GTK_BUTTON, "invites"), "clicked", G_CALLBACK(show_invites), widget);
+  } else {
+    AdwActionRow *row = OBJ(builder, ADW_ACTION_ROW, "icon");
+    icon_changed(workspace, NULL, row);
+    g_signal_connect_object(workspace, "notify::icon", G_CALLBACK(icon_changed), row, 0);
+    g_signal_connect(OBJ(builder, GTK_BUTTON, "edit"), "clicked", G_CALLBACK(edit_workspace_icon), widget);
+    g_signal_connect(OBJ(builder, GTK_BUTTON, "upload"), "clicked", G_CALLBACK(upload_workspace_icon), widget);
+  }
+  panel_authority(widget);
+  g_signal_connect_object(workspace, "notify::state", G_CALLBACK(panel_authority), widget, G_CONNECT_SWAPPED);
+  g_signal_connect_object(workspace, "notify::roster-available", G_CALLBACK(panel_authority), widget, G_CONNECT_SWAPPED);
+  g_signal_connect_object(gh_buzz_workspace_get_roster(workspace), "items-changed",
+                          G_CALLBACK(panel_authority), widget, G_CONNECT_SWAPPED);
+  return g_object_ref(widget);
+}
+
+typedef struct {
+  GhBuzzWorkspace *workspace;
+  GtkWidget *actions, *next;
+  AdwPreferencesGroup *rows;
+  GtkLabel *status;
+  GCancellable *cancel;
+  gchar *cursor;
+  GWeakRef secret_dialog;
+  gboolean pending;
+} InvitePage;
+
+static void refresh_invites(GtkWidget *, const gchar *);
+
+static void
+invite_page_free(gpointer data)
+{
+  InvitePage *p = data;
+  g_cancellable_cancel(p->cancel);
+  g_object_unref(p->cancel);
+  g_object_unref(p->workspace);
+  g_weak_ref_clear(&p->secret_dialog);
+  g_free(p->cursor);
+  g_free(p);
+}
+
+static void
+clear_invite_rows(InvitePage *p)
+{
+  /* Rows are tracked by the page; the group's children include internal boxes. */
+  GPtrArray *rows = g_object_get_data(G_OBJECT(p->rows), "invite-rows");
+  for (guint i = 0; i < rows->len; i++)
+    adw_preferences_group_remove(p->rows, g_ptr_array_index(rows, i));
+  g_ptr_array_set_size(rows, 0);
+  g_clear_pointer(&p->cursor, g_free);
+  gtk_widget_set_visible(p->next, FALSE);
+}
+
+static gboolean
+invite_busy(GtkWidget *page, const gchar *status)
+{
+  InvitePage *p = g_object_get_data(G_OBJECT(page), "invite-page");
+  if (p->pending || !gh_buzz_admin_can_manage_workspace(p->workspace))
+    return FALSE;
+  p->pending = TRUE;
+  gtk_widget_set_sensitive(p->actions, FALSE);
+  gtk_widget_set_sensitive(GTK_WIDGET(p->rows), FALSE);
+  community_status(p->status, status);
+  return TRUE;
+}
+
+static void
+revoke_response(AdwAlertDialog *dialog, const gchar *id, GtkWidget *page);
+
+static void
+revoke_clicked(GtkButton *button, GtkWidget *page)
+{
+  AdwAlertDialog *dialog = community_alert(_("Revoke Invite?"),
+    _("This link will no longer let anyone join the workspace."), "revoke", _("Revoke Invite"),
+    ADW_RESPONSE_DESTRUCTIVE);
+  g_object_set_data_full(G_OBJECT(dialog), "invite-id",
+    g_strdup(g_object_get_data(G_OBJECT(button), "invite-id")), g_free);
+  g_signal_connect_object(dialog, "response", G_CALLBACK(revoke_response), page, 0);
+  gh_buzz_ui_present_dialog(community_window(page), ADW_DIALOG(dialog));
+}
+
+static void
+show_invite_rows(GtkWidget *page, GhBuzzInvites *invites)
+{
+  InvitePage *p = g_object_get_data(G_OBJECT(page), "invite-page");
+  clear_invite_rows(p);
+  GPtrArray *rows = g_object_get_data(G_OBJECT(p->rows), "invite-rows");
+  for (guint i = 0; i < invites->rows->len; i++) {
+    GhBuzzInviteRow *invite = g_ptr_array_index(invites->rows, i);
+    g_autoptr(GDateTime) created = g_date_time_new_from_unix_local(invite->created_at);
+    g_autoptr(GDateTime) expires = invite->expires_at ? g_date_time_new_from_unix_local(invite->expires_at) : NULL;
+    g_autofree gchar *date = created ? g_date_time_format(created, "%x %X") : g_strdup(_("Unknown date"));
+    g_autofree gchar *expiry = expires ? g_date_time_format(expires, "%x %X") : NULL;
+    g_autofree gchar *title = g_strdup_printf(_("Created %s"), date);
+    g_autofree gchar *status = invite->revoked ? g_strdup(_("Revoked")) :
+      expiry ? g_strdup_printf(_("Expires %s"), expiry) : g_strdup(_("Never expires"));
+    g_autofree gchar *uses = invite->max_uses ?
+      g_strdup_printf(_("%lld of %lld uses"), (long long)invite->use_count, (long long)invite->max_uses) :
+      g_strdup_printf(_("Uses: %lld (unlimited)"), (long long)invite->use_count);
+    g_autofree gchar *subtitle = g_strdup_printf("%s\n%s", status, uses);
+    AdwActionRow *row = ADW_ACTION_ROW(adw_action_row_new());
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
+    adw_action_row_set_subtitle(row, subtitle);
+    if (!invite->revoked) {
+      GtkWidget *button = gtk_button_new_with_label(_("Revoke…"));
+      gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
+      g_object_set_data_full(G_OBJECT(button), "invite-id", g_strdup(invite->id), g_free);
+      g_signal_connect_object(button, "clicked", G_CALLBACK(revoke_clicked), page, 0);
+      adw_action_row_add_suffix(row, button);
+    }
+    adw_preferences_group_add(p->rows, GTK_WIDGET(row));
+    g_ptr_array_add(rows, row);
+  }
+  p->cursor = g_strdup(invites->next_before);
+  gtk_widget_set_visible(p->next, p->cursor != NULL);
+  community_status(p->status, invites->rows->len ? NULL : _("No invites on this page"));
+}
+
+static void
+copy_invite(AdwAlertDialog *dialog, const gchar *response, GtkWidget *page)
+{
+  InvitePage *p = g_object_get_data(G_OBJECT(page), "invite-page");
+  if (g_str_equal(response, "copy") && gh_buzz_admin_can_manage_workspace(p->workspace))
+    gdk_clipboard_set_text(gtk_widget_get_clipboard(page), adw_alert_dialog_get_body(dialog));
+  adw_alert_dialog_set_body(dialog, "");
+}
+
+static void
+invites_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  g_autoptr(GtkWidget) page = take_widget(data);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhBuzzInvites) invites = gh_buzz_http_invites_finish(result, &error);
+  if (!page)
+    return;
+  InvitePage *p = g_object_get_data(G_OBJECT(page), "invite-page");
+  p->pending = FALSE;
+  gtk_widget_set_sensitive(p->actions, TRUE);
+  gtk_widget_set_sensitive(GTK_WIDGET(p->rows), TRUE);
+  if (!gtk_widget_get_mapped(page) || !gh_buzz_admin_can_manage_workspace(p->workspace))
+    return;
+  if (!invites) {
+    community_status(p->status, error->message);
+    return;
+  }
+  if (invites->rows) {
+    show_invite_rows(page, invites);
+    return;
+  }
+  GhWindow *window = community_window(page);
+  if (invites->link && window) {
+    AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(_("Invite Link"), invites->link));
+    adw_alert_dialog_add_responses(dialog, "close", _("Close"), "copy", _("Copy Link"), NULL);
+    adw_alert_dialog_set_close_response(dialog, "close");
+    adw_alert_dialog_set_response_appearance(dialog, "copy", ADW_RESPONSE_SUGGESTED);
+    g_weak_ref_set(&p->secret_dialog, dialog);
+    g_signal_connect_object(dialog, "response", G_CALLBACK(copy_invite), page, 0);
+    gh_buzz_ui_present_dialog(window, ADW_DIALOG(dialog));
+  }
+  refresh_invites(page, NULL);
+}
+
+static void
+refresh_invites(GtkWidget *page, const gchar *before)
+{
+  InvitePage *p = g_object_get_data(G_OBJECT(page), "invite-page");
+  if (invite_busy(page, _("Loading invites…")))
+    gh_buzz_http_invite_list_async(p->workspace, before, p->cancel, invites_done, weak_widget(page));
+}
+
+static void
+revoke_response(AdwAlertDialog *dialog, const gchar *id, GtkWidget *page)
+{
+  InvitePage *p = g_object_get_data(G_OBJECT(page), "invite-page");
+  if (g_str_equal(id, "revoke") && invite_busy(page, _("Revoking invite…")))
+    gh_buzz_http_invite_revoke_async(p->workspace, g_object_get_data(G_OBJECT(dialog), "invite-id"),
+      p->cancel, invites_done, weak_widget(page));
+}
+
+static void
+mint_invite(GtkWidget *page, guint days, guint uses, gboolean confirmed)
+{
+  InvitePage *p = g_object_get_data(G_OBJECT(page), "invite-page");
+  if (invite_busy(page, _("Creating invite…")))
+    gh_buzz_http_invite_mint_async(p->workspace, days * 86400, uses, !days, confirmed,
+                                 p->cancel, invites_done, weak_widget(page));
+}
+
+static void
+mint_confirmed(AdwAlertDialog *dialog, const gchar *response, GtkWidget *page)
+{
+  if (g_str_equal(response, "mint"))
+    mint_invite(page, 0, GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(dialog), "uses")), TRUE);
+}
+
+static void
+mint_response(AdwAlertDialog *dialog, const gchar *response, GtkWidget *page)
+{
+  if (!g_str_equal(response, "mint"))
+    return;
+  GtkSpinButton *days = g_object_get_data(G_OBJECT(dialog), "days");
+  GtkSpinButton *uses = g_object_get_data(G_OBJECT(dialog), "uses");
+  gtk_spin_button_update(days);
+  gtk_spin_button_update(uses);
+  guint ttl = gtk_spin_button_get_value_as_int(days);
+  guint limit = gtk_spin_button_get_value_as_int(uses);
+  if (ttl) {
+    mint_invite(page, ttl, limit, FALSE);
+    return;
+  }
+  AdwAlertDialog *confirm = community_alert(_("Create an Invite That Never Expires?"),
+    _("Anyone with the link can use it until it is revoked or reaches its use limit."),
+    "mint", _("Create Invite"), ADW_RESPONSE_SUGGESTED);
+  g_object_set_data(G_OBJECT(confirm), "uses", GUINT_TO_POINTER(limit));
+  g_signal_connect_object(confirm, "response", G_CALLBACK(mint_confirmed), page, 0);
+  gh_buzz_ui_present_dialog(community_window(page), ADW_DIALOG(confirm));
+}
+
+static void
+invite_spin(AdwAlertDialog *dialog, GtkBox *box, const gchar *id, const gchar *title, guint max, guint value)
+{
+  GtkWidget *spin = gtk_spin_button_new_with_range(0, max, 1);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), value);
+  GtkWidget *label = gtk_label_new_with_mnemonic(title);
+  gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+  gtk_label_set_mnemonic_widget(GTK_LABEL(label), spin);
+  gtk_box_append(box, label);
+  gtk_box_append(box, spin);
+  g_object_set_data(G_OBJECT(dialog), id, spin);
+}
+
+static void
+mint_clicked(GtkButton *button, GtkWidget *page)
+{
+  (void)button;
+  AdwAlertDialog *dialog = community_alert(_("Create Workspace Invite"),
+    _("Anyone with the link can join this workspace. Share it only with people you trust."),
+    "mint", _("Create Invite"), ADW_RESPONSE_SUGGESTED);
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+  invite_spin(dialog, GTK_BOX(box), "days", _("_Expires After Days (0 for no expiry)"), 30, 7);
+  invite_spin(dialog, GTK_BOX(box), "uses", _("_Use Limit (0 for unlimited)"), 10000, 0);
+  adw_alert_dialog_set_extra_child(dialog, box);
+  g_signal_connect_object(dialog, "response", G_CALLBACK(mint_response), page, 0);
+  gh_buzz_ui_present_dialog(community_window(page), ADW_DIALOG(dialog));
+}
+
+static void
+refresh_clicked(GtkButton *button, GtkWidget *page)
+{
+  (void)button;
+  refresh_invites(page, NULL);
+}
+
+static void
+next_clicked(GtkButton *button, GtkWidget *page)
+{
+  (void)button;
+  InvitePage *p = g_object_get_data(G_OBJECT(page), "invite-page");
+  if (p->cursor)
+    refresh_invites(page, p->cursor);
+}
+
+static void
+invite_authority(GtkWidget *page)
+{
+  InvitePage *p = g_object_get_data(G_OBJECT(page), "invite-page");
+  gboolean allowed = gh_buzz_admin_can_manage_workspace(p->workspace);
+  gtk_widget_set_visible(p->actions, allowed);
+  gtk_widget_set_visible(GTK_WIDGET(p->rows), allowed);
+  if (allowed)
+    return;
+  g_autoptr(AdwAlertDialog) dialog = g_weak_ref_get(&p->secret_dialog);
+  if (dialog) {
+    adw_alert_dialog_set_body(dialog, "");
+    adw_dialog_force_close(ADW_DIALOG(dialog));
+  }
+  g_cancellable_cancel(p->cancel);
+  g_clear_object(&p->cancel);
+  p->cancel = g_cancellable_new();
+  clear_invite_rows(p);
+  community_status(p->status, _("You can’t manage invites in this workspace"));
+}
+
+static void
+show_invites(GtkButton *button, GtkWidget *widget)
+{
+  (void)button;
+  GtkWidget *nav = gtk_widget_get_ancestor(widget, ADW_TYPE_NAVIGATION_VIEW);
+  CommunityPanel *panel = g_object_get_data(G_OBJECT(widget), "community-panel");
+  if (!nav || !gh_buzz_admin_can_manage_workspace(panel->workspace))
+    return;
+  g_autoptr(GtkBuilder) builder = gtk_builder_new_from_resource(RESOURCE "invites-page.ui");
+  GtkWidget *page = OBJ(builder, GTK_WIDGET, "page");
+  InvitePage *p = g_new0(InvitePage, 1);
+  p->workspace = g_object_ref(panel->workspace);
+  p->cancel = g_cancellable_new();
+  p->status = OBJ(builder, GTK_LABEL, "notice");
+  p->rows = OBJ(builder, ADW_PREFERENCES_GROUP, "rows");
+  p->actions = OBJ(builder, GTK_WIDGET, "actions");
+  p->next = OBJ(builder, GTK_WIDGET, "next");
+  g_weak_ref_init(&p->secret_dialog, NULL);
+  g_object_set_data_full(G_OBJECT(p->rows), "invite-rows", g_ptr_array_new(), (GDestroyNotify)g_ptr_array_unref);
+  g_object_set_data_full(G_OBJECT(page), "invite-page", p, invite_page_free);
+  g_signal_connect(OBJ(builder, GTK_BUTTON, "mint"), "clicked", G_CALLBACK(mint_clicked), page);
+  g_signal_connect(OBJ(builder, GTK_BUTTON, "refresh"), "clicked", G_CALLBACK(refresh_clicked), page);
+  g_signal_connect(p->next, "clicked", G_CALLBACK(next_clicked), page);
+  g_signal_connect_object(p->workspace, "notify::state", G_CALLBACK(invite_authority), page, G_CONNECT_SWAPPED);
+  g_signal_connect_object(p->workspace, "notify::roster-available", G_CALLBACK(invite_authority), page, G_CONNECT_SWAPPED);
+  g_signal_connect_object(gh_buzz_workspace_get_roster(p->workspace), "items-changed",
+                          G_CALLBACK(invite_authority), page, G_CONNECT_SWAPPED);
+  adw_navigation_view_push(ADW_NAVIGATION_VIEW(nav), ADW_NAVIGATION_PAGE(page));
+  refresh_invites(page, NULL);
+}
+
+GhBuzzWorkspace *
+gh_buzz_admin_ui_invite_workspace(AdwNavigationPage *page)
+{
+  InvitePage *p = page ? g_object_get_data(G_OBJECT(page), "invite-page") : NULL;
+  return p ? p->workspace : NULL;
+}
 
 static void refresh(Form *form);
 static void rebuild_members(Form *form);

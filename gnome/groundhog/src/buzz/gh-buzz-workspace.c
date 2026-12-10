@@ -145,12 +145,13 @@ struct _GhBuzzWorkspace {
   gchar *lookup_id;
   gboolean named_dm_metadata;
   gboolean visibility_ready, visibility_eose, visibility_valid, visibility_invalid;
-  GHashTable *hidden_dms, *dm_commands;
+  GHashTable *hidden_dms, *dm_commands, *community_targets;
+  gchar *icon;
   Snapshot *visibility;
 };
 
 G_DEFINE_FINAL_TYPE(GhBuzzWorkspace, gh_buzz_workspace, G_TYPE_OBJECT)
-enum { PROP_0, PROP_URL, PROP_NAME, PROP_STATE, PROP_DETAIL, PROP_INCOMPLETE,
+enum { PROP_0, PROP_URL, PROP_NAME, PROP_ICON, PROP_STATE, PROP_DETAIL, PROP_INCOMPLETE,
        PROP_ROSTER_AVAILABLE, PROP_CHANNELS, PROP_DMS, PROP_ROSTER, PROP_DM_VISIBILITY_READY,
        N_PROPERTIES };
 static GParamSpec *props[N_PROPERTIES];
@@ -1278,6 +1279,7 @@ probed(GObject *source, GAsyncResult *result, gpointer data)
     state_set(self, GH_BUZZ_ERROR, "Could not save Workspace information");
     return;
   }
+  gh_buzz_workspace_observe_icon(self, doc);
   g_object_notify_by_pspec(G_OBJECT(self), props[PROP_NAME]);
   guint limit = gh_nip11_document_get_max_limit(doc);
   gsize n_nips = 0;
@@ -1846,6 +1848,7 @@ get_property(GObject *object, guint prop, GValue *value, GParamSpec *pspec)
   GhBuzzWorkspace *self = GH_BUZZ_WORKSPACE(object);
   switch (prop) {
   case PROP_URL: g_value_set_string(value, self->record.relay_url); break;
+  case PROP_ICON: g_value_set_string(value, self->icon); break;
   case PROP_NAME: g_value_set_string(value, gh_buzz_workspace_get_display_name(self)); break;
   case PROP_DETAIL: g_value_set_string(value, self->detail); break;
   case PROP_STATE: g_value_set_uint(value, self->state); break;
@@ -1886,6 +1889,8 @@ gh_buzz_workspace_finalize(GObject *object)
   g_clear_pointer(&self->hidden_dms, g_hash_table_unref);
   g_clear_pointer(&self->visibility, snapshot_free);
   g_hash_table_unref(self->dm_commands);
+  g_hash_table_unref(self->community_targets);
+  g_free(self->icon);
   g_object_unref(self->dms);
   g_object_unref(self->roster);
   g_clear_pointer(&self->roster_roles, g_hash_table_unref);
@@ -1904,6 +1909,7 @@ gh_buzz_workspace_class_init(GhBuzzWorkspaceClass *klass)
                0, NULL, NULL, NULL, G_TYPE_NONE, 0);
   GParamFlags flags = G_PARAM_READABLE | G_PARAM_STATIC_STRINGS;
   props[PROP_URL] = g_param_spec_string("relay-url", NULL, NULL, NULL, flags);
+  props[PROP_ICON] = g_param_spec_string("icon", NULL, NULL, NULL, flags);
   props[PROP_NAME] = g_param_spec_string("display-name", NULL, NULL, NULL, flags);
   props[PROP_DETAIL] = g_param_spec_string("detail", NULL, NULL, NULL, flags);
   props[PROP_STATE] = g_param_spec_uint("state", NULL, NULL, GH_BUZZ_PROBING, GH_BUZZ_ERROR,
@@ -1926,6 +1932,7 @@ gh_buzz_workspace_init(GhBuzzWorkspace *self)
 {
   self->channels = g_list_store_new(GH_TYPE_BUZZ_CHANNEL_ITEM);
   self->dms = g_list_store_new(GH_TYPE_BUZZ_CHANNEL_ITEM);
+  self->community_targets = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
   self->dm_commands = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
   self->roster = g_list_store_new(GH_TYPE_BUZZ_MEMBER);
   self->directory = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, snapshot_free);
@@ -2000,7 +2007,41 @@ GhRelayPublish *
 gh_buzz_workspace_dm_publish_new(GhBuzzWorkspace *self, guint64 epoch, const gchar *wire,
                                  GhRelayPublishUpdateFunc update, gpointer data)
 {
-  if (!current(self, epoch) || !self->visibility_ready || self->state != GH_BUZZ_READY)
+  return self->visibility_ready ? gh_buzz_workspace_publish_new(self, epoch, wire, update, data) : NULL;
+}
+
+gboolean
+gh_buzz_workspace_community_context(GhBuzzWorkspace *self, GhBuzzCommunityContext *out)
+{
+  if (!current(self, self->epoch) || self->state != GH_BUZZ_READY || !self->roster_available)
+    return FALSE;
+  *out = (GhBuzzCommunityContext){ self->accounts, self->http, self->cancel,
+    self->community_targets, self->generation, self->epoch, now(self) };
+  return TRUE;
+}
+
+const gchar *gh_buzz_workspace_get_icon(GhBuzzWorkspace *self) { return self->icon; }
+
+gboolean
+gh_buzz_workspace_observe_icon(GhBuzzWorkspace *self, const GhNip11Document *doc)
+{
+  if (!doc || !self->record.relay_pubkey ||
+      g_strcmp0(gh_nip11_document_get_self(doc), self->record.relay_pubkey) != 0)
+    return FALSE;
+  const gchar *icon = gh_nip11_document_get_icon(doc);
+  if (g_strcmp0(self->icon, icon) != 0) {
+    g_free(self->icon);
+    self->icon = g_strdup(icon);
+    g_object_notify_by_pspec(G_OBJECT(self), props[PROP_ICON]);
+  }
+  return TRUE;
+}
+
+GhRelayPublish *
+gh_buzz_workspace_publish_new(GhBuzzWorkspace *self, guint64 epoch, const gchar *wire,
+                              GhRelayPublishUpdateFunc update, gpointer data)
+{
+  if (!current(self, epoch) || self->state != GH_BUZZ_READY)
     return NULL;
   const gchar *url = self->record.relay_url;
   GhRelayPublish *publish = gh_relay_publish_new(self->generation, wire, update, NULL, data, NULL);

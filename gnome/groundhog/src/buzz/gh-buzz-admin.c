@@ -1,5 +1,6 @@
 #include "gh-buzz-admin.h"
 
+#include <glib/gi18n.h>
 #include <jansson.h>
 #include <nostr-kinds.h>
 #include <stdlib.h>
@@ -30,6 +31,255 @@ static gboolean
 privileged(const gchar *role)
 {
   return is_role(role, "owner") || is_role(role, "admin");
+}
+
+gboolean
+gh_buzz_admin_can_manage_workspace(GhBuzzWorkspace *workspace)
+{
+  GhBuzzCommunityContext ctx;
+  return gh_buzz_workspace_community_context(workspace, &ctx) &&
+    privileged(gh_buzz_admin_workspace_role(workspace));
+}
+
+typedef struct {
+  gchar *key;
+  gchar id[65];
+  int kind;
+  guint64 epoch;
+  GHashTable *targets;
+  GSource *cancel_source;
+  GhRelayPublish *publish;
+} CommunityCommand;
+
+static void
+community_command_free(gpointer data)
+{
+  CommunityCommand *c = data;
+  g_assert(!c->cancel_source && !c->publish);
+  g_hash_table_remove(c->targets, c->key);
+  g_hash_table_unref(c->targets);
+  g_free(c->key);
+  g_free(c);
+}
+
+static gboolean
+community_allowed(GhBuzzWorkspace *workspace, int kind, GhBuzzCommunityContext *ctx)
+{
+  return gh_buzz_workspace_community_context(workspace, ctx) &&
+    (kind == GH_BUZZ_KIND_RELAY_ROLE ? is_role(gh_buzz_admin_workspace_role(workspace), "owner") :
+     privileged(gh_buzz_admin_workspace_role(workspace)));
+}
+
+static gboolean
+community_current(GTask *task, GhBuzzCommunityContext *ctx)
+{
+  CommunityCommand *c = g_task_get_task_data(task);
+  return !g_cancellable_is_cancelled(g_task_get_cancellable(task)) &&
+    community_allowed(g_task_get_source_object(task), c->kind, ctx) && ctx->epoch == c->epoch;
+}
+
+static void
+community_stop_publish(CommunityCommand *c)
+{
+  if (c->cancel_source) {
+    g_source_destroy(c->cancel_source);
+    g_clear_pointer(&c->cancel_source, g_source_unref);
+  }
+  if (c->publish) {
+    gh_relay_publish_cancel(c->publish);
+    g_clear_pointer(&c->publish, gh_relay_publish_unref);
+  }
+}
+
+static gboolean
+community_cancelled(GCancellable *cancel, gpointer data)
+{
+  (void)cancel;
+  g_autoptr(GTask) task = g_object_ref(data);
+  community_stop_publish(g_task_get_task_data(task));
+  g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "%s", _("Workspace access changed"));
+  return G_SOURCE_REMOVE;
+}
+
+static void
+icon_observed(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  g_autoptr(GTask) task = data;
+  GhBuzzCommunityContext ctx;
+  g_autoptr(GhNip11Document) doc = gh_nip11_fetch_document_finish(result, NULL);
+  if (!community_current(task, &ctx)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "%s", _("Workspace access changed"));
+  } else if (!gh_buzz_workspace_observe_icon(g_task_get_source_object(task), doc)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "%s",
+                            _("The relay accepted the request, but its icon could not be verified"));
+  } else {
+    g_task_return_boolean(task, TRUE);
+  }
+}
+
+static void
+community_published(GhRelayPublish *publish, const GhRelayPublishResult *result, gpointer data)
+{
+  (void)publish;
+  g_autoptr(GTask) task = g_object_ref(data);
+  CommunityCommand *c = g_task_get_task_data(task);
+  GhBuzzCommunityContext ctx;
+  GhBuzzWorkspace *workspace = g_task_get_source_object(task);
+  /* The publish owns the result text. Use it before releasing our reference. */
+  if (!community_current(task, &ctx)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "%s", _("Workspace access changed"));
+  } else if (gh_buzz_wire_admin_ok(c->kind, result->outcome == GH_RELAY_PUBLISH_ACCEPTED, result->message)) {
+    if (c->kind == GH_BUZZ_KIND_RELAY_ICON)
+      gh_nip11_fetch_document_async(ctx.http, gh_buzz_workspace_get_relay_url(workspace),
+                                  ctx.cancel, icon_observed, g_object_ref(task));
+    else
+      g_task_return_boolean(task, TRUE);
+  } else if (result->outcome == GH_RELAY_PUBLISH_REJECTED || result->outcome == GH_RELAY_PUBLISH_AUTH_REQUIRED) {
+    g_autofree gchar *reason = g_utf8_make_valid(result->message ?: "", -1);
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                            _("The relay refused the request: %s"), reason);
+  } else {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "%s", _("The relay did not confirm receipt"));
+  }
+  community_stop_publish(c);
+}
+
+static void
+community_signed(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  g_autoptr(GTask) task = data;
+  CommunityCommand *c = g_task_get_task_data(task);
+  GhBuzzCommunityContext ctx;
+  g_autofree gchar *wire = gh_account_controller_sign_finish(result, NULL);
+  if (!community_current(task, &ctx)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "%s", _("Workspace access changed"));
+    return;
+  }
+  g_autoptr(NostrEvent) event = nostr_event_new();
+  gchar id[65];
+  if (!wire || nostr_event_deserialize_signed(event, wire, NULL) != NOSTR_EVENT_VALIDATION_OK ||
+      nostr_event_compute_id(event, id) != NOSTR_EVENT_VALIDATION_OK || !g_str_equal(id, c->id)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "%s",
+                            _("The signer did not authorize the Workspace request"));
+    return;
+  }
+  c->publish = gh_buzz_workspace_publish_new(g_task_get_source_object(task), c->epoch,
+                                            wire, community_published, task);
+  if (!c->publish) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "%s", _("Could not contact the Workspace relay"));
+    return;
+  }
+  c->cancel_source = g_cancellable_source_new(ctx.cancel);
+  g_source_set_callback(c->cancel_source, G_SOURCE_FUNC(community_cancelled), g_object_ref(task), g_object_unref);
+  g_source_attach(c->cancel_source, g_task_get_context(task));
+  if (!gh_relay_publish_start(c->publish, NULL)) {
+    community_stop_publish(c);
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "%s", _("Could not contact the Workspace relay"));
+  }
+}
+
+static gboolean
+valid_icon_url(GhBuzzWorkspace *workspace, const gchar *url, gboolean uploaded)
+{
+  if (!url || strlen(url) > 2048 || strpbrk(url, " \t\r\n"))
+    return FALSE;
+  if (!*url)
+    return !uploaded;
+  g_autoptr(GUri) uri = g_uri_parse(url, G_URI_FLAGS_SCHEME_NORMALIZE, NULL);
+  if (!uri || !g_uri_get_host(uri) || !*g_uri_get_host(uri) || g_uri_get_userinfo(uri))
+    return FALSE;
+  if (!uploaded)
+    return g_str_has_prefix(url, "https://");
+  /* W8 also admits plaintext loopback and Tor-only onion origins. Do not
+   * extend that allowance to user-entered URLs. */
+  g_autofree gchar *origin = gh_nip11_document_url(gh_buzz_workspace_get_relay_url(workspace), NULL);
+  g_autoptr(GUri) base = origin ? g_uri_parse(origin, G_URI_FLAGS_SCHEME_NORMALIZE, NULL) : NULL;
+  return base && !g_uri_get_query(uri) && !g_uri_get_fragment(uri) &&
+    g_str_has_prefix(g_uri_get_path(uri), "/media/") &&
+    g_str_equal(g_uri_get_scheme(base), g_uri_get_scheme(uri)) &&
+    !g_ascii_strcasecmp(g_uri_get_host(base), g_uri_get_host(uri)) &&
+    g_uri_get_port(base) == g_uri_get_port(uri);
+}
+
+static void
+community_send(GhBuzzWorkspace *workspace, int kind, const gchar *pubkey,
+               const gchar *value, gboolean uploaded, GAsyncReadyCallback callback, gpointer data)
+{
+  GhBuzzCommunityContext ctx;
+  gboolean allowed = community_allowed(workspace, kind, &ctx);
+  g_autoptr(GTask) task = g_task_new(workspace, allowed ? ctx.cancel : NULL, callback, data);
+  if (!allowed) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "%s",
+                            _("You can’t make this change in this workspace"));
+    return;
+  }
+  gboolean icon = kind == GH_BUZZ_KIND_RELAY_ICON;
+  gboolean set_role = kind == GH_BUZZ_KIND_RELAY_ROLE || (kind == GH_BUZZ_KIND_RELAY_ADD && value);
+  if (kind < GH_BUZZ_KIND_RELAY_ADD || kind > GH_BUZZ_KIND_RELAY_ICON ||
+      (icon ? !valid_icon_url(workspace, value, uploaded) : !pubkey || strlen(pubkey) != 64 ||
+        strspn(pubkey, "0123456789abcdef") != 64) ||
+      (set_role && !is_role(value, "member") && !is_role(value, "admin"))) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "%s", _("Invalid Workspace change"));
+    return;
+  }
+  const gchar *key = icon ? "icon" : pubkey;
+  if (g_hash_table_contains(ctx.targets, key)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PENDING, "%s", _("A request is already in progress"));
+    return;
+  }
+  g_hash_table_add(ctx.targets, g_strdup(key));
+  CommunityCommand *c = g_new0(CommunityCommand, 1);
+  c->key = g_strdup(key);
+  c->targets = g_hash_table_ref(ctx.targets);
+  c->kind = kind;
+  c->epoch = ctx.epoch;
+  g_task_set_task_data(task, c, community_command_free);
+  g_autoptr(NostrEvent) event = nostr_event_new();
+  nostr_event_set_kind(event, kind);
+  nostr_event_set_pubkey(event, gh_buzz_workspace_get_account(workspace));
+  nostr_event_set_created_at(event, ctx.now);
+  nostr_event_set_content(event, "");
+  NostrTags *tags = nostr_event_get_tags(event);
+  if (icon)
+    nostr_tags_append(tags, nostr_tag_new("icon", value, NULL));
+  else {
+    nostr_tags_append(tags, nostr_tag_new("p", pubkey, NULL));
+    if (set_role)
+      nostr_tags_append(tags, nostr_tag_new("role", value, NULL));
+  }
+  g_autofree gchar *nonce = g_uuid_string_random();
+  nostr_tags_append(tags, nostr_tag_new("nonce", nonce, NULL));
+  g_autofree gchar *wire = nostr_event_compute_id(event, c->id) == NOSTR_EVENT_VALIDATION_OK ?
+    nostr_event_serialize_compact(event) : NULL;
+  if (!wire) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "%s", _("Could not prepare the Workspace request"));
+    return;
+  }
+  gh_account_controller_sign_with_cancellable_async(ctx.accounts, wire, ctx.cancel,
+                                                   community_signed, g_object_ref(task));
+}
+
+void
+gh_buzz_admin_community_async(GhBuzzWorkspace *workspace, int kind, const gchar *pubkey,
+                             const gchar *value, GAsyncReadyCallback callback, gpointer data)
+{
+  community_send(workspace, kind, pubkey, value, FALSE, callback, data);
+}
+
+void
+gh_buzz_admin_community_uploaded_icon_async(GhBuzzWorkspace *workspace, const gchar *verified_url,
+                                          GAsyncReadyCallback callback, gpointer data)
+{
+  community_send(workspace, GH_BUZZ_KIND_RELAY_ICON, NULL, verified_url, TRUE, callback, data);
+}
+
+gboolean
+gh_buzz_admin_community_finish(GhBuzzWorkspace *workspace, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, workspace), FALSE);
+  return g_task_propagate_boolean(G_TASK(result), error);
 }
 
 static const gchar *
