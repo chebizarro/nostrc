@@ -99,5 +99,15 @@ void gh_buzz_workspace_dm_async(GhBuzzWorkspace *, const gchar *channel,
 gboolean gh_buzz_workspace_dm_finish(GhBuzzWorkspace *, GAsyncResult *,
                                      GhBuzzChannelItem **, GError **);
 
+/* Server rows only; NULL means no verified projection. The local counter
+ * is maintained independently. The array (including its rows) is owned. */
+GPtrArray *gh_buzz_workspace_read_rows(GhBuzzWorkspace *, const gchar *channel);
+void gh_buzz_workspace_refresh_read_state(GhBuzzWorkspace *);
+void gh_buzz_workspace_mark_through(GhBuzzWorkspace *, const gchar *channel, const gchar *root,
+                                    const gchar *observed_anchor);
+gboolean gh_buzz_workspace_read_sync_supported(GhBuzzWorkspace *);
+gboolean gh_buzz_workspace_get_read_sync(GhBuzzWorkspace *);
+gboolean gh_buzz_workspace_set_read_sync(GhBuzzWorkspace *, gboolean enabled, GError **);
+
 G_END_DECLS
 #endif

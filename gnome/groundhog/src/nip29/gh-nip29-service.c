@@ -234,7 +234,7 @@ static GParamSpec *room_props[ROOM_N_PROPS];
 
 enum { ROOM_SIGNAL_GROUP_CHANGED, ROOM_N_SIGNALS };
 static guint room_signals[ROOM_N_SIGNALS];
-static guint managed_auth_refused, managed_membership_changed;
+static guint managed_auth_refused, managed_membership_changed, managed_live_message;
 
 static void gh_nip29_service_list_model_init(GListModelInterface *iface);
 
@@ -1335,6 +1335,9 @@ room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json, gboo
   GhConversation *conversation = added == GH_CONVERSATION_ADD_NEW
     ? gh_conversation_store_lookup(self->conversations, room->room_id) : NULL;
   guint n = conversation ? g_list_model_get_n_items(G_LIST_MODEL(conversation)) : 0;
+  if (room->buzz_managed && !backfill && added == GH_CONVERSATION_ADD_NEW)
+    g_signal_emit(self, managed_live_message, 0, room_relay(room), room_group_id(room),
+                  (guint)nostr_event_get_kind(event));
   if (n > 0 && created_at <= room->joined_at) {
     g_autoptr(GhMessage) newest = g_list_model_get_item(G_LIST_MODEL(conversation), n - 1);
     if (gh_message_get_created_at(newest) <= room->joined_at)
@@ -3731,6 +3734,17 @@ gh_nip29_service_join_managed(GhNip29Service *self, const gchar *url, guint64 ge
   return op;
 }
 
+gint64 gh_nip29_room_get_store_id(GhNip29Room *room) { return room->conversation_id; }
+
+GhConversation *
+gh_nip29_room_dup_buzz_conversation(GhNip29Room *room)
+{
+  if (!room->service || !room->buzz_access)
+    return NULL;
+  GhConversation *conversation = gh_conversation_store_lookup(room->service->conversations, room->room_id);
+  return conversation ? g_object_ref(conversation) : NULL;
+}
+
 gboolean gh_nip29_room_get_buzz_access(GhNip29Room *room) { return room->buzz_access; }
 gboolean gh_nip29_room_get_buzz_read_only(GhNip29Room *room) { return room->buzz_read_only; }
 
@@ -4055,6 +4069,9 @@ gh_nip29_service_class_init(GhNip29ServiceClass *klass)
   managed_membership_changed = g_signal_new("managed-membership-changed", G_TYPE_FROM_CLASS(klass),
     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 3,
     G_TYPE_STRING, G_TYPE_STRING, G_TYPE_BOOLEAN);
+  managed_live_message = g_signal_new("managed-live-message", G_TYPE_FROM_CLASS(klass),
+    G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 3, G_TYPE_STRING,
+    G_TYPE_STRING, G_TYPE_UINT);
   managed_auth_refused = g_signal_new("managed-auth-refused", G_TYPE_FROM_CLASS(klass),
     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 2, G_TYPE_STRING, G_TYPE_STRING);
   object_class->dispose = gh_nip29_service_dispose;

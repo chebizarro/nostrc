@@ -104,6 +104,11 @@ typedef struct {
   guint buzz_presence_status;
   const gchar *buzz_presence_json;
   SoupServerMessage *buzz_pending_presence;
+  gboolean buzz_read_v1, buzz_hold_read;
+  guint buzz_read_gets, buzz_read_posts, buzz_read_status;
+  const gchar *buzz_read_sidebar, *buzz_read_first_page, *buzz_read_outcomes, *buzz_read_retry;
+  gchar *buzz_read_query, *buzz_read_body;
+  SoupServerMessage *buzz_pending_read;
   const gchar *buzz_dm_open_id, *buzz_dm_moved_id, *buzz_dm_result;
   gboolean buzz_dm_lose_ok, buzz_dm_hold_visibility;
   guint buzz_dm_commands;
@@ -908,8 +913,10 @@ nip29_nip11_answer(Nip29Relay *relay, SoupServerMessage *message)
       g_strdup_printf(",\"self\":\"%s\"", relay->pk);
     g_autofree gchar *body = g_strdup_printf(
       "{\"name\":\"buzz test relay\",\"software\":\"https://github.com/block/buzz/\","
-      "\"supported_nips\":[29,42,43],\"limitation\":{\"auth_required\":true,\"max_limit\":%u}%s}",
-      relay->max_limit ? relay->max_limit : 500, key);
+      "\"supported_nips\":[29,42,43],\"limitation\":{\"auth_required\":true,\"max_limit\":%u}%s%s}",
+      relay->max_limit ? relay->max_limit : 500, key, relay->buzz_read_v1
+      ? ",\"buzz_v1\":{\"version\":1,\"base_path\":\"/buzz/v1\",\"retention_seconds\":2592000,"
+        "\"max_channels\":1,\"max_intents\":2,\"eligible_kinds\":[9,40002,45001,45003]}" : "");
     soup_server_message_set_status(message, 200, NULL);
     soup_server_message_set_response(message, "application/nostr+json", SOUP_MEMORY_COPY,
                                      body, strlen(body));
@@ -938,7 +945,8 @@ nip29_on_early(SoupServer *server, SoupServerMessage *message, const char *path,
   Nip29Relay *relay = data;
   SoupMessageHeaders *headers = soup_server_message_get_request_headers(message);
   if (soup_message_headers_get_one(headers, "Upgrade") ||
-      (relay->buzz && (g_str_has_prefix(path, "/api/") || g_str_equal(path, "/query"))))
+      (relay->buzz && (g_str_has_prefix(path, "/api/") || g_str_equal(path, "/query") ||
+                       g_str_has_prefix(path, "/buzz/v1/"))))
     return;
   /* libnostr's relay transport probes NIP-11 too (with its user agent);
    * Groundhog's own fetch sends no user agent, cookie or referrer. */
@@ -1061,6 +1069,12 @@ nip29_relay_clear(Nip29Relay *relay)
     soup_server_message_unpause(relay->buzz_pending_presence);
     g_clear_object(&relay->buzz_pending_presence);
   }
+  if (relay->buzz_pending_read) {
+    soup_server_message_unpause(relay->buzz_pending_read);
+    g_clear_object(&relay->buzz_pending_read);
+  }
+  g_free(relay->buzz_read_query);
+  g_free(relay->buzz_read_body);
   g_clear_pointer(&relay->buzz_claim_ids, g_hash_table_unref);
   for (guint i = 0; i < relay->connections->len; i++) {
     SoupWebsocketConnection *connection = g_ptr_array_index(relay->connections, i);
@@ -1110,6 +1124,55 @@ buzz_relay_json(SoupServerMessage *msg, guint status, const gchar *body)
 {
   soup_server_message_set_status(msg, status, NULL);
   soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_COPY, body, strlen(body));
+}
+
+static void
+buzz_relay_read_http(SoupServer *server, SoupServerMessage *msg, const char *path,
+                    GHashTable *query, gpointer data)
+{
+  (void)server;
+  Nip29Relay *relay = data;
+  g_assert_true(relay->buzz_read_v1);
+  gboolean get = g_str_has_suffix(path, "/sidebar");
+  const gchar *method = get ? "GET" : "POST";
+  g_assert_cmpstr(soup_server_message_get_method(msg), ==, method);
+  SoupMessageHeaders *headers = soup_server_message_get_request_headers(msg);
+  g_assert_null(soup_message_headers_get_one(headers, "Cookie"));
+  g_assert_null(soup_message_headers_get_one(headers, "Referer"));
+  SoupMessageBody *request = soup_server_message_get_request_body(msg);
+  g_autofree gchar *url = g_uri_to_string(soup_server_message_get_uri(msg));
+  g_autofree gchar *hash = get ? NULL : g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+    (const guchar *)request->data, request->length);
+  NostrNip98ValidateOptions verify = { .expected_payload_hash = hash };
+  NostrEvent *event = NULL;
+  g_assert_cmpint(nostr_nip98_parse_auth_header(soup_message_headers_get_one(headers, "Authorization"),
+    &event), ==, NOSTR_NIP98_OK);
+  g_assert_cmpint(nostr_nip98_validate_auth_event(event, url, method, &verify), ==, NOSTR_NIP98_OK);
+  g_assert_true(g_hash_table_add(relay->buzz_claim_ids, g_strdup(nip29_event_id(event))));
+  nostr_event_free(event);
+  const gchar *body;
+  if (get) {
+    relay->buzz_read_gets++;
+    g_free(relay->buzz_read_query);
+    relay->buzz_read_query = g_strdup(g_uri_get_query(soup_server_message_get_uri(msg)));
+    body = relay->buzz_read_first_page && query && g_hash_table_contains(query, "limit") &&
+      !g_hash_table_contains(query, "cursor") ? relay->buzz_read_first_page : relay->buzz_read_sidebar;
+  } else {
+    relay->buzz_read_posts++;
+    g_free(relay->buzz_read_body);
+    relay->buzz_read_body = g_strndup(request->data, request->length);
+    body = relay->buzz_read_outcomes;
+  }
+  guint status = relay->buzz_read_status ? relay->buzz_read_status : 200;
+  if (relay->buzz_read_retry)
+    soup_message_headers_replace(soup_server_message_get_response_headers(msg), "Retry-After",
+                                 relay->buzz_read_retry);
+  buzz_relay_json(msg, status, body ? body : "{\"channels\":[],\"next_cursor\":null}");
+  if (relay->buzz_hold_read) {
+    g_assert_null(relay->buzz_pending_read);
+    soup_server_message_pause(msg);
+    relay->buzz_pending_read = g_object_ref(msg);
+  }
 }
 
 static void
@@ -1192,6 +1255,8 @@ buzz_relay_init(Nip29Relay *relay)
   const gchar *paths[] = {"/api/join-policy", "/api/invites/accept-policy", "/api/invites/claim", "/query"};
   for (guint i = 0; i < G_N_ELEMENTS(paths); i++)
     soup_server_add_handler(relay->server, paths[i], buzz_relay_http, relay, NULL);
+  soup_server_add_handler(relay->server, "/buzz/v1/me/sidebar", buzz_relay_read_http, relay, NULL);
+  soup_server_add_handler(relay->server, "/buzz/v1/me/read-state", buzz_relay_read_http, relay, NULL);
   relay->buzz_claim_ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 }
 #endif /* GH_TEST_BUZZ */

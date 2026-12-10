@@ -114,6 +114,8 @@ test_buzz_ui(void)
                                              GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
   BuzzFixture f = {0};
   buzz_up(&f);
+  f.relay.buzz_read_v1 = TRUE;
+  f.relay.buzz_read_sidebar = read_rows;
   f.relay.buzz_policy = "{\"policy\":{\"terms_markdown\":\"**Terms**\",\"privacy_markdown\":\"Privacy\","
                         "\"age_attestation_required\":true,\"version\":\"w3\"}}";
   f.relay.buzz_require_receipt = TRUE;
@@ -198,6 +200,13 @@ test_buzz_ui(void)
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(workspace_page), "buzz.info", NULL));
   AdwNavigationPage *info = gh_sidebar_page_get_panel(sidebar);
   g_assert_cmpstr(adw_navigation_page_get_tag(info), ==, "workspace-info");
+  AdwSwitchRow *read_sync = workspace_switch(GTK_WIDGET(info), "Sync Read State");
+  g_assert_nonnull(read_sync);
+  g_assert_true(adw_switch_row_get_active(read_sync));
+  adw_switch_row_set_active(read_sync, FALSE);
+  g_assert_false(gh_buzz_workspace_get_read_sync(workspace));
+  adw_switch_row_set_active(read_sync, TRUE);
+  g_assert_true(gh_buzz_workspace_get_read_sync(workspace));
   AdwSwitchRow *share = workspace_switch(GTK_WIDGET(info), "Share Typing");
   g_assert_nonnull(share);
   g_assert_false(adw_switch_row_get_active(share));
@@ -364,7 +373,12 @@ test_buzz_ui(void)
   g_assert_true(adw_navigation_view_pop(nav));
   g_assert_true(gh_sidebar_page_get_panel(sidebar) == workspace_page);
 
+  UI_WAIT(has_label(GTK_WIDGET(workspace_page), "Main · Unread · 3 mentions · 1 unread thread · 2 mentions"));
+
   g_test_message("Open a DM using the roster, then move and hide it");
+  f.relay.buzz_read_sidebar = "{\"channels\":[{\"channel_id\":\"" BUZZ_DM
+    "\",\"unread\":true,\"mentions\":7,\"read_through_id\":null,\"latest_id\":null,"
+    "\"threads\":[]}],\"next_cursor\":null}";
   GtkWidget *new_dm = buzz_widget(GTK_WIDGET(workspace_page), "buzz-dm-new");
   g_assert_true(gtk_widget_is_sensitive(new_dm));
   GtkWidget *sidebar_disclosure = buzz_widget(GTK_WIDGET(workspace_page), "buzz-dm-disclosure");
@@ -388,6 +402,9 @@ test_buzz_ui(void)
   UI_WAIT(g_list_model_get_n_items(gh_buzz_workspace_get_dms(workspace)) == 1);
   GhConversation *selected_dm = gh_sidebar_page_get_selected(sidebar);
   g_assert_nonnull(strstr(gh_conversation_get_room_id(selected_dm), BUZZ_DM));
+  g_autoptr(GhNip29Room) dm_room = gh_nip29_service_lookup(f.core.service, f.relay.url, BUZZ_DM);
+  g_autofree gchar *dm_badge = g_strdup_printf("%s · Unread · 7 mentions", gh_nip29_room_get_name(dm_room));
+  UI_WAIT(has_label(GTK_WIDGET(workspace_page), dm_badge));
   GtkWidget *disclosure = buzz_widget(GTK_WIDGET(content), "workspace_dm_privacy");
   g_assert_true(gtk_widget_get_visible(disclosure));
   g_assert_nonnull(strstr(gtk_label_get_text(GTK_LABEL(disclosure)), "Not end-to-end encrypted"));

@@ -363,6 +363,8 @@ GhNip29Op *gh_nip29_service_join_managed(GhNip29Service *, const gchar *url,
                                         guint64 generation, guint64 epoch,
                                         const gchar *metadata, GError **);
 gboolean gh_nip29_room_get_buzz_access(GhNip29Room *);
+gint64 gh_nip29_room_get_store_id(GhNip29Room *);
+GhConversation *gh_nip29_room_dup_buzz_conversation(GhNip29Room *);
 /* Room-local thread APIs. List returns the root first, then chronological
  * descendants; when missing, the root has no row in the result. */
 GhMessage *gh_nip29_room_get_thread_message(GhNip29Room *, const gchar *id, GError **);

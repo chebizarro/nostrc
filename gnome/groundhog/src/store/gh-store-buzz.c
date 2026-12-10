@@ -400,10 +400,20 @@ gh_store_buzz_queue_read(GhStore *store, const gchar *relay, const GhStoreBuzzRe
 }
 
 gboolean
+gh_store_buzz_ack_read_current(GhStore *store, const gchar *relay, const GhStoreBuzzReadIntent *intent,
+                              gboolean *matched, GError **error)
+{
+  gboolean ok = run(store, "DELETE FROM buzz_read_intents WHERE relay_url=?1 AND channel_id=?2 AND root_id=?3 "
+                           "AND message_id=?4 AND queued_at=?5", INTENT_BINDS, error);
+  if (matched)
+    *matched = ok && sqlite3_changes(gh_store_get_db(store)) != 0;
+  return ok;
+}
+
+gboolean
 gh_store_buzz_ack_read(GhStore *store, const gchar *relay, const GhStoreBuzzReadIntent *intent, GError **error)
 {
-  return run(store, "DELETE FROM buzz_read_intents WHERE relay_url=?1 AND channel_id=?2 AND root_id=?3 "
-                   "AND message_id=?4 AND queued_at=?5", INTENT_BINDS, error);
+  return gh_store_buzz_ack_read_current(store, relay, intent, NULL, error);
 }
 
 static gpointer
@@ -427,10 +437,20 @@ intent_free(gpointer row)
 GPtrArray *
 gh_store_buzz_list_intents(GhStore *store, const gchar *relay, guint limit, gboolean *more, GError **error)
 {
+  return gh_store_buzz_list_intents_after(store, relay, NULL, limit, more, error);
+}
+
+GPtrArray *
+gh_store_buzz_list_intents_after(GhStore *store, const gchar *relay, const GhStoreBuzzReadIntent *cursor,
+                                guint limit, gboolean *more, GError **error)
+{
   if (!valid_limit(limit, error))
     return NULL;
   return list(store, "SELECT channel_id,root_id,message_id,queued_at FROM buzz_read_intents WHERE relay_url=?1 "
-    "ORDER BY queued_at,channel_id,root_id LIMIT ?2", BINDS(T(relay), I(limit + 1)), limit, more, intent_row, intent_free, error);
+    "AND (?3 IS NULL OR (queued_at,channel_id,root_id)>(?4,?3,?5)) "
+    "ORDER BY queued_at,channel_id,root_id LIMIT ?2", BINDS(T(relay), I(limit + 1),
+      T(cursor ? cursor->channel_id : NULL), I(cursor ? cursor->queued_at : 0), T(cursor ? ROOT(cursor) : "")),
+    limit, more, intent_row, intent_free, error);
 }
 
 gboolean
@@ -468,6 +488,19 @@ gh_store_buzz_list_read_rows(GhStore *store, gint64 room, guint limit, gboolean 
     return NULL;
   return list(store, "SELECT root_id,unread,mentions,read_through_id,latest_id FROM buzz_read_rows "
     "WHERE conversation_id=?1 ORDER BY root_id LIMIT ?2", BINDS(I(room), I(limit + 1)), limit, more, read_row, read_row_free, error);
+}
+
+gboolean
+gh_store_buzz_clear_room_read_rows(GhStore *store, gint64 room, GError **error)
+{
+  return managed(store, room, error) && run(store,
+    "DELETE FROM buzz_read_rows WHERE conversation_id=?1", BINDS(I(room)), error);
+}
+
+gboolean
+gh_store_buzz_clear_read_intents(GhStore *store, const gchar *relay, GError **error)
+{
+  return run(store, "DELETE FROM buzz_read_intents WHERE relay_url=?1", BINDS(T(relay)), error);
 }
 
 gboolean
