@@ -7,7 +7,7 @@
 typedef struct {
   GhNip29Room *room;
   GhConversation *conversation;
-  gchar *root, *parent;
+  gchar *root, *parent, *focus_id;
   GtkListBox *messages;
   GtkEntry *draft;
   GtkCheckButton *broadcast;
@@ -40,6 +40,7 @@ thread_pane_free(gpointer data)
   g_clear_pointer(&pane->shown, g_ptr_array_unref);
   g_free(pane->root);
   g_free(pane->parent);
+  g_free(pane->focus_id);
   g_free(pane);
 }
 
@@ -114,6 +115,8 @@ append_message(ThreadPane *pane, GhMessage *message, AdwDialog *dialog)
     gtk_box_append(GTK_BOX(box), reply_button);
   }
   gtk_list_box_append(pane->messages, box);
+  g_object_set_data_full(G_OBJECT(gtk_widget_get_parent(box)), "event-id",
+                         g_strdup(gh_message_get_rumor_id(message)), g_free);
 }
 
 static void
@@ -253,7 +256,21 @@ static void
 focus_thread(AdwDialog *dialog)
 {
   ThreadPane *pane = thread_pane(dialog);
+  for (GtkWidget *row = gtk_widget_get_first_child(GTK_WIDGET(pane->messages)); row;
+       row = gtk_widget_get_next_sibling(row)) {
+    if (pane->focus_id && g_strcmp0(pane->focus_id, g_object_get_data(G_OBJECT(row), "event-id")) == 0 &&
+        gtk_widget_grab_focus(row))
+      return;
+  }
   gtk_widget_grab_focus(GTK_WIDGET(pane->load));
+}
+
+void
+gh_buzz_thread_ui_focus_message(AdwDialog *dialog, const gchar *id)
+{
+  ThreadPane *pane = thread_pane(dialog);
+  g_free(pane->focus_id);
+  pane->focus_id = g_strdup(id);
 }
 
 void

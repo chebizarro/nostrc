@@ -235,7 +235,7 @@ enum {
 };
 static GParamSpec *room_props[ROOM_N_PROPS];
 
-enum { ROOM_SIGNAL_GROUP_CHANGED, ROOM_N_SIGNALS };
+enum { ROOM_SIGNAL_GROUP_CHANGED, ROOM_SIGNAL_HISTORY_PAGE, ROOM_N_SIGNALS };
 static guint room_signals[ROOM_N_SIGNALS];
 static guint managed_auth_refused, managed_membership_changed;
 
@@ -2874,8 +2874,10 @@ history_next_page(gpointer data)
   GhNip29Room *room = data;
   room->history_idle = 0;
   if (room->service && room->history_state == HISTORY_INCOMPLETE &&
-      room->history_pages < GH_NIP29_SERVICE_MAX_PAGES && !history_start_page(room))
+      room->history_pages < GH_NIP29_SERVICE_MAX_PAGES && !history_start_page(room)) {
     history_refresh_availability(room);
+    g_signal_emit(room, room_signals[ROOM_SIGNAL_HISTORY_PAGE], 0, FALSE);
+  }
   return G_SOURCE_REMOVE;
 }
 
@@ -2949,20 +2951,17 @@ on_history_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpoint
     }
     return;
   }
-  if (update->notice == GH_RELAY_NOTICE_CLOSED ||
-      update->notice == GH_RELAY_NOTICE_DISCONNECTED ||
-      update->notice == GH_RELAY_NOTICE_ERROR) {
-    history_close(room); /* no EOSE: retry from the prior committed position */
+  if ((update->notice == GH_RELAY_NOTICE_CLOSED && !update->auth_retry_pending) ||
+      update->notice == GH_RELAY_NOTICE_DISCONNECTED || update->notice == GH_RELAY_NOTICE_ERROR ||
+      (update->notice == GH_RELAY_NOTICE_EOSE && (update->incomplete ||
+                                                (room->buzz_managed && !update->authenticated)))) {
+    history_close(room); /* no complete EOSE: keep the prior committed position */
     history_refresh_availability(room);
+    g_signal_emit(room, room_signals[ROOM_SIGNAL_HISTORY_PAGE], 0, FALSE);
     return;
   }
   if (update->notice != GH_RELAY_NOTICE_EOSE)
     return;
-  if (update->incomplete || (room->buzz_managed && !update->authenticated)) {
-    history_close(room); /* a truncated answer cannot move the position */
-    history_refresh_availability(room);
-    return;
-  }
   gint64 requested = room->history_requested_until;
   gint64 oldest = room->history_page_oldest;
   guint count = room->history_page_count;
@@ -2979,13 +2978,12 @@ on_history_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpoint
   }
   gboolean committed = history_commit_page(room, next_state, next_oldest);
   history_close(room);
-  if (!committed)
-    return;
-  if (room->history_state == HISTORY_INCOMPLETE &&
+  if (committed && room->history_state == HISTORY_INCOMPLETE &&
       room->history_pages < GH_NIP29_SERVICE_MAX_PAGES)
     room->history_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, history_next_page,
                                          g_object_ref(room), g_object_unref);
   history_refresh_availability(room);
+  g_signal_emit(room, room_signals[ROOM_SIGNAL_HISTORY_PAGE], 0, committed);
 }
 
 enum { THREAD_PAGE = 32, THREAD_BATCH = 16, THREAD_MAX_ROWS = 256, THREAD_MAX_REQS = 64 };
@@ -3448,6 +3446,42 @@ gh_nip29_service_load_newer(GhNip29Service *self, GhConversation *conversation, 
 {
   g_return_val_if_fail(GH_IS_NIP29_SERVICE(self), FALSE);
   return gh_store_nip29_load_newer(self->rooms_store, conversation, limit, out_loaded, error);
+}
+
+gboolean
+gh_nip29_room_admit_history_lookup(GhNip29Room *room, GhMessage *message, GError **error)
+{
+  if (!room->service || !running(room->service) || !room->buzz_access ||
+      !gh_message_is_buzz(message) || !gh_message_is_signed(message) ||
+      g_strcmp0(room->room_id, gh_message_get_room_id(message)) != 0) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Invalid room history lookup");
+    return FALSE;
+  }
+  gh_message_mark_buzz_history(message);
+  GhConversationAddResult added = gh_conversation_store_admit(room->service->conversations,
+    message, gh_message_get_rumor_id(message), error);
+  return added == GH_CONVERSATION_ADD_NEW || added == GH_CONVERSATION_ADD_DUPLICATE;
+}
+
+gboolean
+gh_nip29_room_history_pending(GhNip29Room *room)
+{
+  return room->history_scope || room->history_idle;
+}
+
+gboolean
+gh_nip29_room_page_history(GhNip29Room *room, GhConversation *conversation,
+                           gboolean newer, guint *loaded, GError **error)
+{
+  if (!room->service || !room->buzz_access ||
+      g_strcmp0(room->room_id, gh_conversation_get_room_id(conversation)) != 0) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Room access changed");
+    return FALSE;
+  }
+  return newer ? gh_nip29_service_load_newer(room->service, conversation,
+                                            GH_CONVERSATION_WINDOW_PAGE, loaded, error) :
+                 gh_nip29_service_load_older(room->service, conversation,
+                                            GH_CONVERSATION_WINDOW_PAGE, loaded, error);
 }
 
 gboolean
@@ -4037,6 +4071,8 @@ gh_nip29_room_class_init(GhNip29RoomClass *klass)
   room_props[ROOM_PROP_BUZZ_READ_ONLY] = g_param_spec_boolean(
     "buzz-read-only", NULL, NULL, FALSE, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
   g_object_class_install_properties(object_class, ROOM_N_PROPS, room_props);
+  room_signals[ROOM_SIGNAL_HISTORY_PAGE] = g_signal_new("history-page", G_TYPE_FROM_CLASS(klass),
+    G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_BOOLEAN);
   room_signals[ROOM_SIGNAL_GROUP_CHANGED] = g_signal_new("group-changed",
     G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
 }
