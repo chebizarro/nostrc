@@ -509,6 +509,44 @@ static const gchar schema_v15[] =
   "ALTER TABLE mls_snapshot_rows ADD COLUMN c13;"
   "UPDATE mls_snapshot_rows SET c13 = 0 WHERE tbl = 1;";
 
+/* Pending receipt time is local, not the sender's timestamp. NULL means
+ * admitted/reviewed; only pending evidence participates in Workspace eviction. */
+static const gchar schema_v16[] =
+  "CREATE TABLE buzz_workspaces (relay_url TEXT PRIMARY KEY, created_at INTEGER NOT NULL,"
+  " display_name TEXT, relay_pubkey TEXT, claim_pending INTEGER NOT NULL DEFAULT 0 CHECK(claim_pending IN (0,1)),"
+  " share_presence INTEGER NOT NULL CHECK(share_presence IN (0,1)),"
+  " share_typing INTEGER NOT NULL CHECK(share_typing IN (0,1)),"
+  " sync_read_state INTEGER NOT NULL DEFAULT 1 CHECK(sync_read_state IN (0,1))) WITHOUT ROWID;"
+  "CREATE TABLE buzz_edits (conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,"
+  " event_id TEXT NOT NULL, target_id TEXT NOT NULL, created_at INTEGER NOT NULL, event_json TEXT NOT NULL,"
+  " pending_received_at INTEGER, PRIMARY KEY(conversation_id,event_id)) WITHOUT ROWID;"
+  "CREATE INDEX buzz_edits_target ON buzz_edits(conversation_id,target_id,created_at DESC,event_id DESC);"
+  "CREATE TABLE buzz_event_tombstones (conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,"
+  " target_id TEXT NOT NULL, deletion_id TEXT NOT NULL, event_json TEXT NOT NULL, pending_received_at INTEGER,"
+  " PRIMARY KEY(conversation_id,target_id,deletion_id)) WITHOUT ROWID;"
+  "CREATE INDEX buzz_edits_pending ON buzz_edits(conversation_id,pending_received_at) WHERE pending_received_at IS NOT NULL;"
+  "CREATE INDEX buzz_tombstones_pending ON buzz_event_tombstones(conversation_id,pending_received_at) WHERE pending_received_at IS NOT NULL;"
+  "CREATE TABLE buzz_read_intents (relay_url TEXT NOT NULL REFERENCES buzz_workspaces(relay_url) ON DELETE CASCADE,"
+  " channel_id TEXT NOT NULL, root_id TEXT NOT NULL DEFAULT '', message_id TEXT NOT NULL, queued_at INTEGER NOT NULL,"
+  " PRIMARY KEY(relay_url,channel_id,root_id)) WITHOUT ROWID;"
+  "CREATE INDEX buzz_read_intents_queue ON buzz_read_intents(relay_url,queued_at,channel_id,root_id);"
+  "CREATE TABLE buzz_read_rows (conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,"
+  " root_id TEXT NOT NULL DEFAULT '', unread INTEGER NOT NULL CHECK(unread >= 0),"
+  " mentions INTEGER NOT NULL CHECK(mentions >= 0), read_through_id TEXT, latest_id TEXT,"
+  " PRIMARY KEY(conversation_id,root_id)) WITHOUT ROWID;"
+  "CREATE TABLE buzz_votes (conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,"
+  " target_id TEXT NOT NULL, voter_pubkey TEXT NOT NULL, vote_id TEXT NOT NULL,"
+  " direction INTEGER NOT NULL CHECK(direction IN (-1,1)), created_at INTEGER NOT NULL,"
+  " PRIMARY KEY(conversation_id,target_id,voter_pubkey)) WITHOUT ROWID;"
+  "ALTER TABLE messages ADD COLUMN buzz_thread_parent TEXT;"
+  "CREATE INDEX messages_buzz_parent ON messages(conversation_id,buzz_thread_parent) WHERE buzz_thread_parent IS NOT NULL;"
+  /* Shared by purge, cancel, moderation and local deletion. Deletion evidence
+   * remains until forget; it must still block replay after retention. */
+  "CREATE TRIGGER messages_buzz_cleanup AFTER DELETE ON messages BEGIN "
+  " DELETE FROM buzz_edits WHERE conversation_id=OLD.conversation_id AND target_id=OLD.backend_msg_id;"
+  " DELETE FROM buzz_votes WHERE conversation_id=OLD.conversation_id AND target_id=OLD.backend_msg_id;"
+  "END;";
+
 static const GhStoreMigration migrations[] = {
   { 1, "Groundhog store schema v1 (privacy charter §3.3)", schema_v1 },
   { 2, "MLS state for libmarmot's MarmotStorage (charter §3.9, G23)", schema_v2 },
@@ -525,6 +563,7 @@ static const GhStoreMigration migrations[] = {
   { 13, "NIP-37 draft synchronization state, publications and conflicts (nostrc-9lwl7.8)", schema_v13 },
   { 14, "Explicit public reports and social event cache", schema_v14 },
   { 15, "Preserve MIP-01 image-key version in groups and snapshots (nostrc-x215)", schema_v15 },
+  { 16, "Buzz Workspace state and thread relations (nostrc-dsdu3.3)", schema_v16 },
 };
 
 G_STATIC_ASSERT(G_N_ELEMENTS(migrations) == GH_STORE_SCHEMA_VERSION);

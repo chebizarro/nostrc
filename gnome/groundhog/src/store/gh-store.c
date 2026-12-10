@@ -291,21 +291,23 @@ check_seen_id(GhStoreSeenNs ns, const gchar *id, GError **error)
   }
 }
 
-/* The seen-set key of a message (review M2): NIP-17 rumor and NIP-29 event
- * ids as they are; an MLS message's id is scoped to its group,
- * hex(SHA-256("groundhog/mls-seen/v1" NUL group-hex NUL id)), so the same
- * inner event in two groups is two messages. */
+/* Generic NIP-17 and NIP-29 keep their existing ids. MLS and managed Buzz
+ * history scope the seen key to the room without changing the wire id. */
 static gchar *
-seen_key_for(GhStoreBackend backend, const gchar *backend_key, const gchar *msg_id)
+scoped_seen_key(const gchar *domain, const gchar *backend_key, const gchar *msg_id)
 {
-  if (backend != GH_STORE_BACKEND_MLS)
-    return g_strdup(msg_id);
   g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
-  static const guchar domain[] = "groundhog/mls-seen/v1";
-  g_checksum_update(sum, domain, sizeof domain);   /* with its NUL */
+  g_checksum_update(sum, (const guchar *)domain, (gssize)strlen(domain) + 1);
   g_checksum_update(sum, (const guchar *)backend_key, (gssize)strlen(backend_key) + 1);
   g_checksum_update(sum, (const guchar *)msg_id, (gssize)strlen(msg_id));
   return g_strdup(g_checksum_get_string(sum));
+}
+
+static gchar *
+seen_key_for(GhStoreBackend backend, const gchar *backend_key, const gchar *msg_id)
+{
+  return backend == GH_STORE_BACKEND_MLS
+    ? scoped_seen_key("groundhog/mls-seen/v1", backend_key, msg_id) : g_strdup(msg_id);
 }
 
 static GhStoreSeenNs
@@ -3128,9 +3130,15 @@ check_message(const GhStoreMessage *m, GError **error)
       !check_text("The body", m->body, GH_STORE_MAX_BODY, TRUE, error) ||
       !check_text("The raw event", m->raw_json, GH_STORE_MAX_EVENT_JSON, FALSE, error) ||
       !check_hex("The reply id", m->reply_to, 1, GH_STORE_MAX_ID, TRUE, error) ||
+      !check_hex("The Buzz parent", m->buzz_thread_parent, 64, 64, TRUE, error) ||
       !check_text("The title", m->title, GH_STORE_MAX_TITLE, TRUE, error) ||
       !check_request_state(m->request_state, error))
     return FALSE;
+  if (m->buzz_thread_parent && m->backend != GH_STORE_BACKEND_NIP29) {
+    g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_INVALID,
+                        "Only NIP-29 messages support a Buzz parent");
+    return FALSE;
+  }
   if ((m->has_mls_epoch || m->media_ids) && m->backend != GH_STORE_BACKEND_MLS) {
     g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_INVALID,
                         "Only MLS messages have a source epoch or attachments");
@@ -3164,6 +3172,34 @@ check_message(const GhStoreMessage *m, GError **error)
   return TRUE;
 }
 
+/* Fast Workspace primary-key lookup from the NIP-29 room key; this does
+ * not confer management/admission authority on the caller. */
+static gboolean
+buzz_seen_key(GhStore *store, const gchar *room, const gchar *id,
+             gchar **key, GError **error)
+{
+  const gchar *sep = strchr(room, '\x1f');
+  if (!sep)
+    return TRUE;
+  sqlite3_stmt *stmt = store_prepare(store,
+    "SELECT 1 FROM buzz_workspaces WHERE relay_url=?1", error);
+  if (!stmt)
+    return FALSE;
+  BIND(sqlite3_bind_text(stmt, 1, room, (gint)(sep - room), SQLITE_STATIC));
+  gboolean managed = FALSE;
+  if (!store_step_row(store, stmt, &managed, "Looking up a Buzz Workspace", error))
+    goto fail;
+  if (managed) {
+    g_free(*key);
+    *key = scoped_seen_key("groundhog/buzz-seen/v1", room, id);
+  }
+  sqlite3_finalize(stmt);
+  return TRUE;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
 static gboolean
 admit_locked(GhStore *store, const GhStoreMessage *m, gint64 now,
              GhStoreAdmitResult *result, gint64 *message_id, GError **error)
@@ -3181,7 +3217,9 @@ admit_locked(GhStore *store, const GhStoreMessage *m, gint64 now,
     return FALSE;
   STORE_CUT("admit", "seen-wrap");
   g_autofree gchar *seen_key = seen_key_for(m->backend, m->backend_key, m->backend_msg_id);
-  if (!seen_insert(store, seen_ns_for_backend(m->backend), seen_key, now, &fresh, error))
+  if ((m->backend == GH_STORE_BACKEND_NIP29 &&
+       !buzz_seen_key(store, m->backend_key, m->backend_msg_id, &seen_key, error)) ||
+      !seen_insert(store, seen_ns_for_backend(m->backend), seen_key, now, &fresh, error))
     return FALSE;
   STORE_CUT("admit", "seen-message");
   /* Seen before (stored, purged or forgotten): never store it again. */
@@ -3220,8 +3258,8 @@ admit_locked(GhStore *store, const GhStoreMessage *m, gint64 now,
 
   stmt = store_prepare(store,
     "INSERT INTO messages (conversation_id, backend_msg_id, sender_pubkey, kind, "
-    "created_at, received_at, direction, body, raw_json, reply_to, expires_at, mls_epoch, social_hidden, social_content_hidden, social_subject) "
-    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14) "
+    "created_at, received_at, direction, body, raw_json, reply_to, expires_at, mls_epoch, social_hidden, social_content_hidden, social_subject, buzz_thread_parent) "
+    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15) "
     "ON CONFLICT (conversation_id, backend_msg_id) DO NOTHING", error);
   if (!stmt)
     return FALSE;
@@ -3240,6 +3278,7 @@ admit_locked(GhStore *store, const GhStoreMessage *m, gint64 now,
                         : sqlite3_bind_null(stmt, 12));
   BIND(sqlite3_bind_int(stmt, 13, m->social_hidden));
   BIND(bind_text(stmt, 14, m->title));
+  BIND(bind_text(stmt, 15, m->buzz_thread_parent));
   if (!store_step_done(store, stmt, "Storing a message", error))
     goto fail;
   g_clear_pointer(&stmt, sqlite3_finalize);
@@ -3404,10 +3443,19 @@ enqueue_locked(GhStore *store, const GhStoreOutgoing *o, gint64 now,
     goto fail;
   }
   backend = sqlite3_column_int64(stmt, 0);
-  seen_key =
-    seen_key_for((GhStoreBackend)backend, (const gchar *)sqlite3_column_text(stmt, 1),
-                 o->backend_msg_id);
+  const gchar *key = (const gchar *)sqlite3_column_text(stmt, 1);
+  seen_key = seen_key_for((GhStoreBackend)backend, key, o->backend_msg_id);
+  if (backend == GH_STORE_BACKEND_NIP29 &&
+      !buzz_seen_key(store, key, o->backend_msg_id, &seen_key, error))
+    goto fail;
   g_clear_pointer(&stmt, sqlite3_finalize);
+  if (o->buzz_thread_parent && backend != GH_STORE_BACKEND_NIP29) {
+    g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_INVALID,
+                        "Only NIP-29 messages support a Buzz parent");
+    return FALSE;
+  }
+  if (!check_hex("The Buzz parent", o->buzz_thread_parent, 64, 64, TRUE, error))
+    return FALSE;
   if ((o->has_mls_epoch || o->media_ids) && backend != GH_STORE_BACKEND_MLS) {
     g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_INVALID,
                         "Only MLS messages have a source epoch or attachments");
@@ -3436,8 +3484,8 @@ enqueue_locked(GhStore *store, const GhStoreOutgoing *o, gint64 now,
 
   stmt = store_prepare(store,
     "INSERT INTO messages (conversation_id, backend_msg_id, sender_pubkey, kind, "
-    "created_at, received_at, direction, body, raw_json, reply_to, expires_at, outbox_id, mls_epoch) "
-    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)", error);
+    "created_at, received_at, direction, body, raw_json, reply_to, expires_at, outbox_id, mls_epoch, buzz_thread_parent) "
+    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)", error);
   if (!stmt)
     return FALSE;
   BIND(sqlite3_bind_int64(stmt, 1, o->conversation_id));
@@ -3454,6 +3502,7 @@ enqueue_locked(GhStore *store, const GhStoreOutgoing *o, gint64 now,
   BIND(sqlite3_bind_int64(stmt, 12, *outbox_id));
   BIND(o->has_mls_epoch ? sqlite3_bind_int64(stmt, 13, (gint64)o->mls_epoch)
                         : sqlite3_bind_null(stmt, 13));
+  BIND(bind_text(stmt, 14, o->buzz_thread_parent));
   if (!store_step_done(store, stmt, "Storing an outgoing message", error))
     goto fail;
   g_clear_pointer(&stmt, sqlite3_finalize);
@@ -4252,6 +4301,14 @@ gh_store_purge_full(GhStore *store, gint64 retention_cutoff, GPtrArray **out_pur
   if ((purged && !purge_collect(store, now, retention_cutoff, purged, error)) ||
       !purge_read_state(store, now, retention_cutoff, error))
     goto fail;
+  guint expired_edits = 0, expired_tombstones = 0;
+  gint64 buzz_cutoff = gh_clock_get_real_time(store->clock) - G_TIME_SPAN_DAY;
+  if (!store_delete_count(store, "DELETE FROM buzz_edits WHERE pending_received_at<=?1",
+                          buzz_cutoff, &expired_edits, error) ||
+      !store_delete_count(store, "DELETE FROM buzz_event_tombstones WHERE pending_received_at<=?1",
+                          buzz_cutoff, &expired_tombstones, error))
+    goto fail;
+  gboolean removed_content = expired_edits || expired_tombstones;
   /* A downloaded file's plaintext goes with its message (nostrc-5x5b). */
   if (!purge_exec(store, MEDIA_FORGET(PURGE_DOOMED("d"), "NOT " PURGE_DOOMED("k")), now,
                   retention_cutoff, error))
@@ -4300,9 +4357,10 @@ gh_store_purge_full(GhStore *store, gint64 retention_cutoff, GPtrArray **out_pur
 
   /* Expired content must leave the WAL too, at most once a minute; inside a
    * caller's transaction that has to wait for its commit. */
-  if (stats.n_expired + stats.n_retention > 0 && store->depth > 0 && !store->ephemeral)
+  removed_content = removed_content || stats.n_expired || stats.n_retention;
+  if (removed_content && store->depth > 0 && !store->ephemeral)
     stats.checkpoint_deferred = TRUE;
-  if (stats.n_expired + stats.n_retention > 0 && store->depth == 0 && !store->ephemeral) {
+  if (removed_content && store->depth == 0 && !store->ephemeral) {
     const gint64 mono = gh_clock_get_monotonic_time(store->clock);
     if (store->checkpointed_once &&
         mono - store->last_checkpoint < STORE_CHECKPOINT_INTERVAL_US) {
@@ -4383,6 +4441,15 @@ gh_store_forget_conversation(GhStore *store, gint64 conversation_id, GError **er
                      conversation_id, 0, error) ||
       /* An encrypted group's decrypted picture (W25). */
       !store_exec_id(store, "DELETE FROM group_images WHERE conversation_id = ?1",
+                     conversation_id, 0, error))
+    goto fail;
+  /* Forget keeps the conversation shell, so these FKs do not cascade here. */
+  if (!store_exec_id(store, "DELETE FROM buzz_edits WHERE conversation_id=?1", conversation_id, 0, error) ||
+      !store_exec_id(store, "DELETE FROM buzz_event_tombstones WHERE conversation_id=?1", conversation_id, 0, error) ||
+      !store_exec_id(store, "DELETE FROM buzz_votes WHERE conversation_id=?1", conversation_id, 0, error) ||
+      !store_exec_id(store, "DELETE FROM buzz_read_rows WHERE conversation_id=?1", conversation_id, 0, error) ||
+      !store_exec_id(store, "DELETE FROM buzz_read_intents WHERE (relay_url,channel_id) IN "
+                     "(SELECT relay_url,group_id FROM nip29_groups WHERE conversation_id=?1)",
                      conversation_id, 0, error))
     goto fail;
   STORE_CUT("forget", "messages");

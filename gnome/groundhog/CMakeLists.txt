@@ -1207,7 +1207,7 @@ if (TARGET PkgConfig::GROUNDHOG_SQLCIPHER AND TARGET PkgConfig::GROUNDHOG_STORE_
   message(STATUS "Groundhog store: enabled (pkg-config sqlcipher "
                  "${GROUNDHOG_SQLCIPHER_VERSION})")
   set(GROUNDHOG_STORE_SOURCES
-    src/store/gh-store.c src/store/gh-store-schema.c src/store/gh-store-drafts.c
+    src/store/gh-store.c src/store/gh-store-schema.c src/store/gh-store-drafts.c src/store/gh-store-buzz.c
     src/store/gh-clock.c)
 
   # ST-4: one SQLite implementation, SQLCipher, per process. The linked
@@ -2284,6 +2284,14 @@ if (TARGET groundhog-nip29 AND TARGET groundhog-store AND TARGET groundhog-auth-
       target_link_libraries(test-groundhog-account-store PRIVATE groundhog-nip29-service)
       target_compile_definitions(test-groundhog-account-store PRIVATE GROUNDHOG_HAVE_NIP29=1)
     endif()
+  endif()
+  if (BUILD_TESTING)
+    add_executable(test-groundhog-buzz-store tests/buzz/test_buzz_store.c)
+    target_link_libraries(test-groundhog-buzz-store PRIVATE groundhog-nip29-service)
+    target_compile_options(test-groundhog-buzz-store PRIVATE -Wall -Wextra -Werror)
+    groundhog_store_link_sqlcipher_first(test-groundhog-buzz-store)
+    add_test(NAME groundhog-buzz-store COMMAND test-groundhog-buzz-store)
+    set_tests_properties(groundhog-buzz-store PROPERTIES TIMEOUT 30)
   endif()
   if (BUILD_TESTING AND TARGET groundhog-test-schemas AND
       TARGET PkgConfig::GROUNDHOG_RELAY_WIRE_TEST)
