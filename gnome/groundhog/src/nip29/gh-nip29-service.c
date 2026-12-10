@@ -3970,6 +3970,13 @@ thread_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer d
     g_signal_emit(service, managed_auth_refused, 0, room_relay(room), update->detail);
     return;
   }
+  if (room->buzz_forum && update->notice == GH_RELAY_NOTICE_CLOSED && update->auth_retry_pending) {
+    /* AUTH restarts this REQ. Its interrupted page has no EOSE. */
+    g_ptr_array_set_size(read->page, 0);
+    read->oldest = G_MAXINT64;
+    read->count = 0;
+    return;
+  }
   if (update->notice == GH_RELAY_NOTICE_CLOSED || update->notice == GH_RELAY_NOTICE_DISCONNECTED ||
       update->notice == GH_RELAY_NOTICE_ERROR ||
       (update->notice == GH_RELAY_NOTICE_EOSE && (update->incomplete || !update->authenticated))) {

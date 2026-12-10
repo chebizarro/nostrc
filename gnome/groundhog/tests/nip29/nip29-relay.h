@@ -116,7 +116,7 @@ typedef struct {
   const gchar *buzz_dm_open_id, *buzz_dm_moved_id, *buzz_dm_result;
   gboolean buzz_dm_lose_ok, buzz_dm_hold_visibility;
   guint buzz_dm_commands;
-  gboolean buzz_forum, buzz_forum_hold;
+  gboolean buzz_forum, buzz_forum_hold, buzz_forum_late_auth;
   NostrEvent *buzz_forum_pending;
   SoupWebsocketConnection *buzz_forum_connection;
   GMainLoop *buzz_forum_wait;
@@ -791,6 +791,11 @@ nip29_on_req(Nip29Relay *relay, SoupWebsocketConnection *connection, const gchar
     g_autofree gchar *frame = g_strdup_printf(
       "[\"CLOSED\",\"%s\",\"auth-required: this group is private\"]", sub_id);
     nip29_send(connection, frame);
+    if (g_object_steal_data(G_OBJECT(connection), "forum-late-auth")) {
+      const gchar *challenge = g_object_get_data(G_OBJECT(connection), "challenge");
+      g_autofree gchar *auth = g_strdup_printf("[\"AUTH\",\"%s\"]", challenge);
+      nip29_send(connection, auth);
+    }
     nostr_envelope_free(envelope);
     return;
   }
@@ -988,8 +993,12 @@ nip29_on_websocket(SoupServer *server, SoupServerMessage *message, const char *p
     static guint counter;
     gchar *challenge = g_strdup_printf("nip29-challenge-%u", ++counter);
     g_object_set_data_full(G_OBJECT(connection), "challenge", challenge, g_free);
-    g_autofree gchar *frame = g_strdup_printf("[\"AUTH\",\"%s\"]", challenge);
-    nip29_send(connection, frame);
+    if (relay->buzz && relay->buzz_forum_late_auth)
+      g_object_set_data(G_OBJECT(connection), "forum-late-auth", GINT_TO_POINTER(1));
+    else {
+      g_autofree gchar *frame = g_strdup_printf("[\"AUTH\",\"%s\"]", challenge);
+      nip29_send(connection, frame);
+    }
   }
 }
 

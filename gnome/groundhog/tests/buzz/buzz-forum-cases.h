@@ -252,12 +252,16 @@ buzz_test_forum(void)
   g_ptr_array_add(f.relay.events, history); /* no live EVENT */
   g_assert_null(gh_conversation_lookup_message(model, history_id));
   ForumRead read = { .loop = loop };
+  guint closed_before = f.relay.closed_reqs;
+  f.relay.buzz_forum_late_auth = TRUE;
   gh_nip29_room_load_thread_async(room, root, NULL, forum_read_done, &read);
   if (!read.done)
     forum_loop(loop);
   g_assert_true(read.done);
   g_assert_no_error(read.error);
   g_assert_true(read.ok);
+  g_assert_cmpuint(f.relay.closed_reqs, >, closed_before);
+  f.relay.buzz_forum_late_auth = FALSE;
   g_autoptr(GhMessage) historical = gh_nip29_room_get_thread_message(room, history_id, &error);
   g_assert_no_error(error);
   g_assert_nonnull(historical);
