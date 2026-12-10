@@ -105,6 +105,8 @@ typedef struct {
 
 /* Latest (created_at, vote_id) wins, independent of delivery order. */
 gboolean gh_store_buzz_put_vote(GhStore *, gint64 room, const GhStoreBuzzVote *, GError **);
+gboolean gh_store_buzz_last_vote_at(GhStore *, gint64 room, const gchar *target,
+                                    const gchar *voter, gint64 *at, GError **);
 gboolean gh_store_buzz_vote_tally(GhStore *, gint64 room, const gchar *target_id,
                                   const gchar *own_pubkey, gint64 *out_tally, gint *out_own_vote, GError **);
 

@@ -626,6 +626,24 @@ gh_store_buzz_put_vote(GhStore *store, gint64 room, const GhStoreBuzzVote *vote,
 }
 
 gboolean
+gh_store_buzz_last_vote_at(GhStore *store, gint64 room, const gchar *target,
+                           const gchar *voter, gint64 *at, GError **error)
+{
+  if (!managed(store, room, error))
+    return FALSE;
+  g_autoptr(sqlite3_stmt) stmt = prepare(store, "SELECT created_at FROM buzz_votes "
+    "WHERE conversation_id=?1 AND target_id=?2 AND voter_pubkey=?3",
+    BINDS(I(room), T(target), T(voter)), error);
+  if (!stmt)
+    return FALSE;
+  int rc = sqlite3_step(stmt);
+  if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+    return gh_store_set_sqlite_error(store, rc, "Reading last Buzz vote", error);
+  *at = rc == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : 0;
+  return TRUE;
+}
+
+gboolean
 gh_store_buzz_vote_tally(GhStore *store, gint64 room, const gchar *target, const gchar *own,
                          gint64 *tally, gint *own_vote, GError **error)
 {

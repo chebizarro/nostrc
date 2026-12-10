@@ -50,6 +50,7 @@ data/ui/gh-buzz-workspaces-page.blp
 data/ui/gh-buzz-workspace-page.blp
 data/ui/gh-buzz-new-channel-dialog.blp
 data/ui/gh-buzz-channel-settings-page.blp
+data/ui/gh-buzz-forum-page.blp
 data/ui/gh-buzz-add-dialog.blp
 data/ui/gh-buzz-invite-dialog.blp
 src/ui/gh-buzz-ui.c
@@ -57,6 +58,7 @@ src/ui/gh-buzz-presence-ui.c
 src/ui/gh-buzz-dm-ui.c
 src/ui/gh-buzz-admin-ui.c
 src/ui/gh-buzz-thread-ui.c
+src/ui/gh-buzz-forum-ui.c
 src/ui/gh-buzz-media-ui.c
 src/media/gh-buzz-media.c
 src/ui/gh-buzz-edit-ui.c

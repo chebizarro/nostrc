@@ -131,6 +131,7 @@ const gchar *gh_content_page_get_title(GhContentPage *self);
 const gchar *gh_content_page_get_subtitle(GhContentPage *self);
 /* The conversation page's view; set once. */
 void gh_content_page_set_view(GhContentPage *self, GtkWidget *view);
+void gh_content_page_set_forum_view(GhContentPage *self, GtkWidget *view);
 GtkWidget *gh_content_page_get_view(GhContentPage *self);
 /* Shows the conversation page (TRUE), with the header's Conversation Info
  * button (win.conversation-info, gh-conversation-info-dialog.h), or "No

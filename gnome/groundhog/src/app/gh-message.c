@@ -783,7 +783,10 @@ new_group_message(const gchar *account_pubkey, const gchar *relay_url,
   }
   gint kind = event && !reason ? nostr_event_get_kind(event) : 0;
   const gchar *group_id = NULL;
-  if (!reason && (buzz ? (kind != 9 && (kind != GH_BUZZ_KIND_RICH || !is_signed))
+  gboolean forum_post = kind == GH_BUZZ_KIND_FORUM_POST;
+  gboolean forum_comment = kind == GH_BUZZ_KIND_FORUM_COMMENT;
+  if (!reason && (buzz ? (kind != 9 && (!is_signed ||
+                            (kind != GH_BUZZ_KIND_RICH && !forum_post && !forum_comment)))
                       : (kind < 9 || kind > 12)))
     reason = "not a supported group message kind";
   if (!reason && nostr_event_get_created_at(event) <= 0)
@@ -849,13 +852,18 @@ new_group_message(const gchar *account_pubkey, const gchar *relay_url,
     self->expires_at = expires_at;
   self->reply_to_id = read_reply_id(event);
   GhBuzzThread thread = { 0 };
-  if (buzz && gh_buzz_wire_thread(event, &thread) && thread.parent[0] &&
+  if (buzz && !forum_post && gh_buzz_wire_thread(event, &thread) && thread.parent[0] &&
       g_strcmp0(thread.parent, id) != 0 && g_strcmp0(thread.root, id) != 0) {
     self->buzz_thread = g_memdup2(&thread, sizeof thread);
     const gchar *quote = first_tag_value(event, "q", NULL);
     self->buzz_quote = lower_hex64(quote) && g_strcmp0(self->reply_to_id, quote) == 0;
   }
   nostr_event_free(event);
+  if (forum_comment && !self->buzz_thread) {
+    g_object_unref(self);
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Forum comment has no valid parent");
+    return NULL;
+  }
   return self;
 }
 

@@ -544,6 +544,10 @@ test_buzz_ui(void)
   g_test_message("Search an archived channel and jump through stored history and a relay thread page");
   NostrEvent *older = buzz_workflow_fixture(&f.relay, 9, nip29_now(&f.relay) - 90, NULL,
                                             TRUE, FALSE, "<b>Earlier search hit</b>");
+  nostr_tags_append(nostr_event_get_tags(older), nostr_tag_new("imeta",
+    "url https://example.invalid/media/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png",
+    "m image/png", NULL));
+  g_assert_cmpint(nostr_event_sign(older, f.relay.sk), ==, 0);
   const gchar *older_id = nip29_event_id(older);
   nip29_store(&f.relay, older);
   const gchar *tail_id = NULL;
@@ -618,7 +622,17 @@ test_buzz_ui(void)
   g_assert_nonnull(jumped);
   g_assert_cmpstr(gh_message_get_buzz_workflow_owner(jumped), ==, hex_alice);
   UI_WAIT(has_label(GTK_WIDGET(view), attribution));
+  UI_WAIT(buzz_widget(GTK_WIDGET(view), "buzz_save_attachment"));
   g_assert_true(gh_nip29_room_get_buzz_read_only(room));
+  g_assert_false(gtk_widget_get_visible(attach));
+  g_autoptr(GhBuzzMedia) archived_media = gh_buzz_workspace_dup_media(workspace);
+  BuzzMediaResult archived_transfer = {0};
+  gh_buzz_media_download_async(archived_media, room, older_id, 0, NULL, buzz_media_downloaded, &archived_transfer);
+  buzz_media_refused(&archived_transfer, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+  gh_buzz_media_upload_async(archived_media, room, attachment, NULL, buzz_media_uploaded, &archived_transfer);
+  buzz_media_refused(&archived_transfer, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_assert_cmpuint(media.gets, ==, 0);
+  g_assert_cmpuint(media.puts, ==, 1);
   g_assert_null(gh_nip29_service_send(f.core.service, room, "Must not be sent after jump", &error));
   g_assert_nonnull(error);
   g_clear_error(&error);
@@ -674,6 +688,7 @@ test_buzz_ui(void)
   g_assert_cmpuint(search_intents->len, ==, 0);
   g_assert_false(gtk_widget_is_sensitive(buzz_widget(search_thread, "thread_draft")));
   g_assert_false(gtk_widget_is_sensitive(buzz_widget(search_thread, "thread_send")));
+  g_assert_false(gtk_widget_get_visible(buzz_widget(search_thread, "thread_attach")));
   adw_dialog_close(buzz_dialog(window));
   UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
 
@@ -933,5 +948,7 @@ test_buzz_ui(void)
   buzz_down(&f);
   gtk_style_context_remove_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css));
 }
+
+#include "buzz-forum-ui-cases.h"
 
 #undef UI_WAIT
