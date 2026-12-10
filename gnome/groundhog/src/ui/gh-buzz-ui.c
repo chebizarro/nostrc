@@ -343,6 +343,8 @@ sync_ephemeral_ui(GhWindow *window)
     gh_sidebar_page_get_navigation(sidebar));
   Page *page = visible ? page_of(visible) : NULL;
   GhBuzzWorkspace *workspace = page ? page->workspace : gh_buzz_presence_ui_page_workspace(visible);
+  if (!workspace)
+    workspace = gh_buzz_admin_ui_invite_workspace(visible);
   GhContentPage *content = gh_window_get_content(window);
   gboolean channel = ui->room && ui->room_workspace == workspace &&
     gh_nip29_room_get_buzz_access(ui->room) && gh_content_page_get_conversation_shown(content);

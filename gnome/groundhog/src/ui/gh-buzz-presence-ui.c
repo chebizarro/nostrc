@@ -1,4 +1,6 @@
 #include "gh-buzz-presence-ui.h"
+#include "gh-buzz-admin-ui.h"
+#include "gh-buzz-admin.h"
 #include <glib/gi18n.h>
 
 #define WORKSPACE_KEY "buzz-presence-workspace"
@@ -66,6 +68,8 @@ info_content(AdwNavigationPage *page, GhBuzzWorkspace *workspace)
   adw_clamp_set_child(ADW_CLAMP(clamp), box);
   AdwPreferencesGroup *group = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
   adw_preferences_group_set_title(group, _("Privacy"));
+  g_autoptr(GtkWidget) controls = gh_buzz_admin_ui_workspace_controls(workspace, FALSE);
+  gtk_box_append(GTK_BOX(box), controls);
   gtk_box_append(GTK_BOX(box), GTK_WIDGET(group));
   Sharing *s = g_new0(Sharing, 1);
   g_object_set_data_full(G_OBJECT(page), "buzz-sharing", s, g_free);
@@ -96,7 +100,9 @@ info_content(AdwNavigationPage *page, GhBuzzWorkspace *workspace)
   adw_switch_row_set_active(s->typing, typing);
   g_signal_connect(s->presence, "notify::active", G_CALLBACK(sharing_changed), s);
   g_signal_connect(s->typing, "notify::active", G_CALLBACK(sharing_changed), s);
-  return clamp;
+  GtkWidget *scroll = gtk_scrolled_window_new();
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), clamp);
+  return scroll;
 }
 
 static void
@@ -116,14 +122,36 @@ member_sync(GhBuzzWorkspace *workspace, GtkListItem *item)
   g_autofree gchar *name = g_strdup_printf("%.12s…", key);
   GtkWidget *row = gtk_list_item_get_child(item);
   GtkLabel *name_label = GTK_LABEL(gtk_widget_get_first_child(row));
-  GtkLabel *status_label = GTK_LABEL(gtk_widget_get_last_child(row));
+  GtkWidget *manage = gtk_widget_get_last_child(row);
+  GtkLabel *status_label = GTK_LABEL(gtk_widget_get_prev_sibling(manage));
+  const gchar *role = gh_buzz_member_get_role(member);
+  const gchar *role_label = g_str_equal(role, "owner") ? _("Owner") :
+    g_str_equal(role, "admin") ? _("Admin") : _("Member");
+  g_autofree gchar *detail = status ? g_strdup_printf(_("%s · %s"), role_label, status) : g_strdup(role_label);
   gtk_label_set_text(name_label, name);
   gtk_widget_set_tooltip_text(GTK_WIDGET(name_label), key);
-  gtk_label_set_text(status_label, status ? status : "");
+  gtk_label_set_text(status_label, detail);
+  gtk_widget_set_visible(manage, gh_buzz_admin_can_manage_workspace(workspace));
 }
 
 static void
-member_setup(GtkSignalListItemFactory *factory, GtkListItem *item)
+manage_clicked(GtkButton *button, GtkListItem *item)
+{
+  GhBuzzMember *member = gtk_list_item_get_item(item);
+  GtkWidget *controls = g_object_get_data(G_OBJECT(button), "workspace-controls");
+  if (member)
+    gh_buzz_admin_ui_workspace_member(controls, gh_buzz_member_get_pubkey(member));
+}
+
+static void
+member_authority(GhBuzzWorkspace *workspace, GParamSpec *pspec, GtkListItem *item)
+{
+  (void)pspec;
+  member_sync(workspace, item);
+}
+
+static void
+member_setup(GtkSignalListItemFactory *factory, GtkListItem *item, GtkWidget *controls)
 {
   (void)factory;
   GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
@@ -138,6 +166,11 @@ member_setup(GtkSignalListItemFactory *factory, GtkListItem *item)
   GtkWidget *status = gtk_label_new(NULL);
   gtk_widget_add_css_class(status, "dim-label");
   gtk_box_append(GTK_BOX(row), status);
+  GtkWidget *manage = gtk_button_new_with_label(_("Manage…"));
+  gtk_widget_set_valign(manage, GTK_ALIGN_CENTER);
+  g_object_set_data_full(G_OBJECT(manage), "workspace-controls", g_object_ref(controls), g_object_unref);
+  g_signal_connect_object(manage, "clicked", G_CALLBACK(manage_clicked), item, 0);
+  gtk_box_append(GTK_BOX(row), manage);
   gtk_list_item_set_activatable(item, FALSE);
   gtk_list_item_set_child(item, row);
 }
@@ -147,6 +180,8 @@ member_bind(GtkSignalListItemFactory *factory, GtkListItem *item, GhBuzzWorkspac
 {
   (void)factory;
   g_signal_connect_object(workspace, "ephemeral-changed", G_CALLBACK(member_sync), item, 0);
+  g_signal_connect_object(workspace, "notify::state", G_CALLBACK(member_authority), item, 0);
+  g_signal_connect_object(workspace, "notify::roster-available", G_CALLBACK(member_authority), item, 0);
   member_sync(workspace, item);
 }
 
@@ -155,6 +190,7 @@ member_unbind(GtkSignalListItemFactory *factory, GtkListItem *item, GhBuzzWorksp
 {
   (void)factory;
   g_signal_handlers_disconnect_by_func(workspace, member_sync, item);
+  g_signal_handlers_disconnect_by_func(workspace, member_authority, item);
 }
 
 static void
@@ -175,6 +211,8 @@ static GtkWidget *
 roster_content(GhBuzzWorkspace *workspace)
 {
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  g_autoptr(GtkWidget) controls = gh_buzz_admin_ui_workspace_controls(workspace, TRUE);
+  gtk_box_append(GTK_BOX(box), controls);
   GtkWidget *banner = adw_banner_new(_("Presence unavailable"));
   gtk_box_append(GTK_BOX(box), banner);
   availability(workspace, ADW_BANNER(banner));
@@ -186,7 +224,7 @@ roster_content(GhBuzzWorkspace *workspace)
   adw_status_page_set_title(ADW_STATUS_PAGE(unavailable), _("Members Unavailable"));
   gtk_stack_add_named(GTK_STACK(stack), unavailable, "unavailable");
   GtkListItemFactory *factory = gtk_signal_list_item_factory_new();
-  g_signal_connect(factory, "setup", G_CALLBACK(member_setup), NULL);
+  g_signal_connect_object(factory, "setup", G_CALLBACK(member_setup), controls, 0);
   g_signal_connect_object(factory, "bind", G_CALLBACK(member_bind), workspace, 0);
   g_signal_connect_object(factory, "unbind", G_CALLBACK(member_unbind), workspace, 0);
   GtkSelectionModel *model = GTK_SELECTION_MODEL(gtk_no_selection_new(
@@ -205,7 +243,7 @@ gh_buzz_presence_ui_page(GhBuzzWorkspace *workspace, gboolean members)
 {
   AdwToolbarView *view = ADW_TOOLBAR_VIEW(adw_toolbar_view_new());
   adw_toolbar_view_add_top_bar(view, adw_header_bar_new());
-  AdwNavigationPage *page = adw_navigation_page_new(GTK_WIDGET(view), members ? _("Members") : _("Workspace Info"));
+  AdwNavigationPage *page = adw_navigation_page_new(GTK_WIDGET(view), members ? _("Workspace Members") : _("Workspace Info"));
   adw_navigation_page_set_tag(page, members ? "workspace-members" : "workspace-info");
   g_object_set_data_full(G_OBJECT(page), WORKSPACE_KEY, g_object_ref(workspace), g_object_unref);
   adw_toolbar_view_set_content(view, members ? roster_content(workspace) : info_content(page, workspace));

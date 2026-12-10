@@ -16,6 +16,17 @@ typedef enum {
 typedef struct { const gchar *value[GH_BUZZ_ADMIN_N_FIELDS]; } GhBuzzChannelPatch;
 
 const gchar *gh_buzz_admin_workspace_role(GhBuzzWorkspace *);
+gboolean gh_buzz_admin_can_manage_workspace(GhBuzzWorkspace *);
+/* One outstanding command per member (or icon). Success acknowledges relay
+ * receipt; roster rows still come exclusively from kind 13534. For the icon,
+ * success additionally requires a fresh read of the relay document. */
+void gh_buzz_admin_community_async(GhBuzzWorkspace *, int kind, const gchar *pubkey,
+                                  const gchar *value, GAsyncReadyCallback, gpointer);
+/* Use only the verified URL from this Workspace's media upload completion. */
+void gh_buzz_admin_community_uploaded_icon_async(GhBuzzWorkspace *, const gchar *verified_url,
+                                                GAsyncReadyCallback, gpointer);
+gboolean gh_buzz_admin_community_finish(GhBuzzWorkspace *, GAsyncResult *, GError **);
+
 gboolean gh_buzz_admin_can_create(GhBuzzWorkspace *);
 gboolean gh_buzz_admin_can_edit(GhBuzzWorkspace *, GhNip29Room *, GhBuzzAdminField);
 gboolean gh_buzz_admin_can_delete(GhBuzzWorkspace *, GhNip29Room *);

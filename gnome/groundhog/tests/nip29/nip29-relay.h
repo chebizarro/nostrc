@@ -127,6 +127,13 @@ typedef struct {
   GMainLoop *buzz_search_wait;
   gboolean buzz_admin, buzz_admin_hold_state;
   const gchar *buzz_admin_refusal;
+  gboolean buzz_community, buzz_community_hold_ok, buzz_invites_hold;
+  NostrEvent *buzz_community_event;
+  SoupWebsocketConnection *buzz_community_connection;
+  SoupServerMessage *buzz_invites_pending;
+  gchar *buzz_community_icon, *buzz_invites_body, *buzz_invites_query;
+  guint buzz_invites_gets, buzz_invites_posts, buzz_invites_status;
+  const gchar *buzz_invites_response;
   GHashTable *buzz_claim_ids;
   gboolean hold_eose;       /* answer a REQ's stored events but never its EOSE */
   guint max_limit;          /* stored events per filter of a REQ's answer, at most; 0: none */
@@ -563,6 +570,8 @@ nip29_on_event(Nip29Relay *relay, SoupWebsocketConnection *connection, NostrEven
     buzz_dm_command(relay, connection, event, kind);
     return;
   }
+  if (relay->buzz && relay->buzz_community && buzz_community_handle(relay, connection, event))
+    return;
   if (relay->buzz && relay->buzz_admin && buzz_admin_handle(relay, connection, event))
     return;
 #endif
@@ -1021,10 +1030,12 @@ nip29_nip11_answer(Nip29Relay *relay, SoupServerMessage *message)
   if (relay->buzz) {
     g_autofree gchar *key = relay->nip11_no_key ? g_strdup("") :
       g_strdup_printf(",\"self\":\"%s\"", relay->pk);
+    g_autofree gchar *icon = relay->buzz_community_icon ?
+      g_strdup_printf(",\"icon\":\"%s\"", relay->buzz_community_icon) : g_strdup("");
     g_autofree gchar *body = g_strdup_printf(
       "{\"name\":\"buzz test relay\",\"software\":\"https://github.com/block/buzz/\","
-      "\"supported_nips\":[29,42,43%s],\"limitation\":{\"auth_required\":true,\"max_limit\":%u}%s%s}",
-      relay->buzz_search ? ",50" : "", relay->max_limit ? relay->max_limit : 500, key, relay->buzz_read_v1
+      "\"supported_nips\":[29,42,43%s],\"limitation\":{\"auth_required\":true,\"max_limit\":%u}%s%s%s}",
+      relay->buzz_search ? ",50" : "", relay->max_limit ? relay->max_limit : 500, key, icon, relay->buzz_read_v1
       ? ",\"buzz_v1\":{\"version\":1,\"base_path\":\"/buzz/v1\",\"retention_seconds\":2592000,"
         "\"max_channels\":1,\"max_intents\":2,\"eligible_kinds\":[9,40002,45001,45003]}" : "");
     soup_server_message_set_status(message, 200, NULL);
@@ -1189,6 +1200,15 @@ nip29_relay_clear(Nip29Relay *relay)
   }
   g_free(relay->buzz_read_query);
   g_free(relay->buzz_read_body);
+  g_free(relay->buzz_invites_body);
+  g_free(relay->buzz_invites_query);
+  g_free(relay->buzz_community_icon);
+  g_clear_pointer(&relay->buzz_community_event, nostr_event_free);
+  g_clear_object(&relay->buzz_community_connection);
+  if (relay->buzz_invites_pending) {
+    soup_server_message_unpause(relay->buzz_invites_pending);
+    g_clear_object(&relay->buzz_invites_pending);
+  }
   g_clear_pointer(&relay->buzz_forum_pending, nostr_event_free);
   g_clear_object(&relay->buzz_forum_connection);
   g_clear_object(&relay->buzz_search_connection);
@@ -1242,6 +1262,49 @@ buzz_relay_json(SoupServerMessage *msg, guint status, const gchar *body)
 {
   soup_server_message_set_status(msg, status, NULL);
   soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_COPY, body, strlen(body));
+}
+
+static void
+buzz_relay_invites_http(SoupServer *server, SoupServerMessage *msg, const char *path,
+                       GHashTable *query, gpointer data)
+{
+  (void)server;
+  (void)query;
+  Nip29Relay *relay = data;
+  g_assert_true(relay->buzz_community);
+  const gchar *method = soup_server_message_get_method(msg);
+  gboolean get = g_str_equal(method, "GET");
+  g_assert_true(get || g_str_equal(method, "POST"));
+  g_assert_true(g_str_equal(path, "/api/invites") || (!get && g_str_equal(path, "/api/invites/revoke")));
+  SoupMessageHeaders *headers = soup_server_message_get_request_headers(msg);
+  g_assert_null(soup_message_headers_get_one(headers, "Cookie"));
+  g_assert_null(soup_message_headers_get_one(headers, "Referer"));
+  SoupMessageBody *request = soup_server_message_get_request_body(msg);
+  g_autofree gchar *url = g_uri_to_string(soup_server_message_get_uri(msg));
+  g_autofree gchar *hash = get ? NULL : g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+    (const guchar *)request->data, request->length);
+  NostrNip98ValidateOptions verify = { .expected_payload_hash = hash };
+  NostrEvent *event = NULL;
+  g_assert_cmpint(nostr_nip98_parse_auth_header(soup_message_headers_get_one(headers, "Authorization"),
+    &event), ==, NOSTR_NIP98_OK);
+  g_assert_cmpint(nostr_nip98_validate_auth_event(event, url, method, &verify), ==, NOSTR_NIP98_OK);
+  g_assert_true(g_hash_table_add(relay->buzz_claim_ids, g_strdup(nip29_event_id(event))));
+  nostr_event_free(event);
+  if (get) {
+    relay->buzz_invites_gets++;
+    g_free(relay->buzz_invites_query);
+    relay->buzz_invites_query = g_strdup(g_uri_get_query(soup_server_message_get_uri(msg)));
+  } else {
+    relay->buzz_invites_posts++;
+    g_free(relay->buzz_invites_body);
+    relay->buzz_invites_body = g_strndup(request->data, request->length);
+  }
+  buzz_relay_json(msg, relay->buzz_invites_status ?: 200,
+    relay->buzz_invites_response ?: "{\"invites\":[],\"next_before\":null}");
+  if (relay->buzz_invites_hold) {
+    soup_server_message_pause(msg);
+    relay->buzz_invites_pending = g_object_ref(msg);
+  }
 }
 
 static void
@@ -1398,6 +1461,8 @@ buzz_relay_init(Nip29Relay *relay)
   const gchar *paths[] = {"/api/join-policy", "/api/invites/accept-policy", "/api/invites/claim", "/query"};
   for (guint i = 0; i < G_N_ELEMENTS(paths); i++)
     soup_server_add_handler(relay->server, paths[i], buzz_relay_http, relay, NULL);
+  soup_server_add_handler(relay->server, "/api/invites", buzz_relay_invites_http, relay, NULL);
+  soup_server_add_handler(relay->server, "/api/invites/revoke", buzz_relay_invites_http, relay, NULL);
   soup_server_add_handler(relay->server, "/buzz/v1/me/sidebar", buzz_relay_read_http, relay, NULL);
   soup_server_add_handler(relay->server, "/buzz/v1/me/read-state", buzz_relay_read_http, relay, NULL);
   relay->buzz_claim_ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);

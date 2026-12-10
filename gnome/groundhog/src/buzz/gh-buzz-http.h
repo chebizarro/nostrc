@@ -36,6 +36,27 @@ void gh_buzz_http_claim_async(GhNetHttp *, GhAccountController *, const gchar *a
                              GCancellable *, GAsyncReadyCallback, gpointer);
 gboolean gh_buzz_http_claim_finish(GAsyncResult *, GError **);
 
+typedef struct _GhBuzzWorkspace GhBuzzWorkspace;
+typedef struct {
+  gchar *id;
+  gint64 created_at, expires_at, max_uses, use_count;
+  gboolean revoked;
+} GhBuzzInviteRow;
+typedef struct {
+  gchar *link; /* Mint only: a bearer secret; do not log or persist. */
+  GPtrArray *rows; /* List only; GhBuzzInviteRow, no bearer secrets. */
+  gchar *next_before;
+} GhBuzzInvites;
+void gh_buzz_invites_free(GhBuzzInvites *);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(GhBuzzInvites, gh_buzz_invites_free)
+void gh_buzz_http_invite_mint_async(GhBuzzWorkspace *, guint ttl_secs, guint max_uses,
+    gboolean never_expires, gboolean confirmed, GCancellable *, GAsyncReadyCallback, gpointer);
+void gh_buzz_http_invite_list_async(GhBuzzWorkspace *, const gchar *before,
+    GCancellable *, GAsyncReadyCallback, gpointer);
+void gh_buzz_http_invite_revoke_async(GhBuzzWorkspace *, const gchar *id,
+    GCancellable *, GAsyncReadyCallback, gpointer);
+GhBuzzInvites *gh_buzz_http_invites_finish(GAsyncResult *, GError **);
+
 #define GH_BUZZ_PRESENCE_BATCH 64
 void gh_buzz_http_presence_async(GhNetHttp *, GhAccountController *, const gchar *account,
                                   guint64 generation, const gchar *relay,

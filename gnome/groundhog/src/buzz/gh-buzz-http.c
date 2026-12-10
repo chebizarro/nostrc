@@ -1,4 +1,6 @@
 #include "gh-buzz-http.h"
+#include "gh-buzz-admin.h"
+#include <glib/gi18n.h>
 #include "gh-buzz-edit.h"
 #include "gh-nip29-template.h"
 
@@ -164,12 +166,27 @@ typedef struct {
   GAsyncReadyCallback received;
   gsize response_limit;
   gboolean get;
+  GhBuzzWorkspace *workspace;
+  guint64 epoch;
+  GhBuzzJsonShape invite_shape;
+  gchar *revoke_id;
+  GCancellable *workspace_cancel;
+  gulong workspace_cancel_id, caller_cancel_id;
+  GCancellable *caller_cancel;
 } Claim;
 
 static void
 claim_free(gpointer data)
 {
   Claim *c = data;
+  if (c->workspace_cancel_id)
+    g_cancellable_disconnect(c->workspace_cancel, c->workspace_cancel_id);
+  if (c->caller_cancel_id)
+    g_cancellable_disconnect(c->caller_cancel, c->caller_cancel_id);
+  g_clear_object(&c->workspace_cancel);
+  g_clear_object(&c->caller_cancel);
+  g_clear_object(&c->workspace);
+  g_free(c->revoke_id);
   g_object_unref(c->accounts);
   g_free(c->account);
   g_free(c->relay);
@@ -193,6 +210,15 @@ claim_current(GTask *task)
       gh_account_controller_get_state(c->accounts) != GH_ACCOUNT_STATE_ACTIVE) {
     g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "The account changed");
     return FALSE;
+  }
+  if (c->workspace) {
+    GhBuzzCommunityContext ctx;
+    if (!gh_buzz_workspace_community_context(c->workspace, &ctx) || ctx.epoch != c->epoch ||
+        !gh_buzz_admin_can_manage_workspace(c->workspace)) {
+      g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "%s",
+                              _("You can’t manage invites in this workspace"));
+      return FALSE;
+    }
   }
   g_autoptr(GError) error = NULL;
   if (!gh_relay_deny_policy_check(c->generation, c->relay, FALSE, &error)) {
@@ -328,6 +354,213 @@ sign_request(GTask *task, const gchar *path, const gchar *query, gchar *body)
   gh_account_controller_sign_with_cancellable_async(c->accounts, wire,
     g_task_get_cancellable(task), post_signed, g_object_ref(task));
   free(wire);
+}
+
+static void
+invite_row_free(gpointer data)
+{
+  GhBuzzInviteRow *row = data;
+  g_free(row->id);
+  g_free(row);
+}
+
+void
+gh_buzz_invites_free(GhBuzzInvites *invites)
+{
+  if (!invites)
+    return;
+  g_free(invites->link);
+  g_clear_pointer(&invites->rows, g_ptr_array_unref);
+  g_free(invites->next_before);
+  g_free(invites);
+}
+
+static gboolean
+valid_invite_cursor(const gchar *cursor)
+{
+  if (!cursor)
+    return TRUE;
+  const gchar *p = cursor + (*cursor == '-');
+  gsize digits = strspn(p, "0123456789");
+  return digits > 0 && digits <= 19 && p[digits] == '_' && g_uuid_string_is_valid(p + digits + 1);
+}
+
+/* A v2 mint emits 32 bytes in canonical unpadded base64url. The final
+ * sextet carries only four bits of data, so its bottom two bits are zero. */
+static gboolean
+valid_minted_code(const gchar *code)
+{
+  return code && g_str_has_prefix(code, "v2.") && strlen(code) == 46 &&
+    strspn(code + 3, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == 43 &&
+    strchr("AEIMQUYcgkosw048", code[45]);
+}
+
+static void
+invites_received(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GTask) task = data;
+  Claim *c = g_task_get_task_data(task);
+  g_autoptr(GhNetHttpResponse) response = c->get ?
+    gh_net_http_get_json_authorized_finish(GH_NET_HTTP(source), result, NULL) :
+    gh_net_http_post_json_finish(GH_NET_HTTP(source), result, NULL);
+  if (!claim_current(task))
+    return;
+  if (response && (response->status == 401 || response->status == 403)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "%s",
+                            _("You can’t manage invites in this workspace"));
+    return;
+  }
+  if (response && response->status == 429) {
+    g_task_return_new_error(task, GH_BUZZ_HTTP_ERROR, GH_BUZZ_HTTP_ERROR_RATE_LIMITED, "%s",
+                            _("The relay is limiting invite requests"));
+    return;
+  }
+  if (response && response->status >= 200 && response->status < 300) {
+    g_autofree gchar *body = json_body(response->body);
+    if (body && gh_buzz_wire_json_shape(c->invite_shape, body)) {
+      json_auto_t *root = json_loads(body, JSON_REJECT_DUPLICATES, NULL);
+      g_autoptr(GhBuzzInvites) invites = g_new0(GhBuzzInvites, 1);
+      if (c->invite_shape == GH_BUZZ_JSON_INVITE_MINT) {
+        const gchar *code = json_string_value(json_object_get(root, "code"));
+        const gchar *url = json_string_value(json_object_get(root, "url"));
+        if (!valid_minted_code(code))
+          goto unconfirmed;
+        g_autofree gchar *path = g_strconcat("/invite/", code, NULL);
+        g_autofree gchar *expected = endpoint(c->relay, path, NULL);
+        if (!expected || g_strcmp0(url, expected) != 0)
+          goto unconfirmed;
+        invites->link = g_steal_pointer(&expected);
+      } else if (c->invite_shape == GH_BUZZ_JSON_INVITE_LIST) {
+        const gchar *cursor = json_string_value(json_object_get(root, "next_before"));
+        json_t *list = json_object_get(root, "invites");
+        if (!valid_invite_cursor(cursor) || json_array_size(list) > 50)
+          goto unconfirmed;
+        invites->next_before = g_strdup(cursor);
+        invites->rows = g_ptr_array_new_with_free_func(invite_row_free);
+        size_t i;
+        json_t *item;
+        json_array_foreach(list, i, item) {
+          GhBuzzInviteRow *row = g_new0(GhBuzzInviteRow, 1);
+          row->id = g_strdup(json_string_value(json_object_get(item, "id")));
+          row->created_at = json_integer_value(json_object_get(item, "created_at"));
+          row->expires_at = json_integer_value(json_object_get(item, "expires_at"));
+          row->max_uses = json_integer_value(json_object_get(item, "max_uses"));
+          row->use_count = json_integer_value(json_object_get(item, "use_count"));
+          row->revoked = !json_is_null(json_object_get(item, "revoked_at"));
+          g_ptr_array_add(invites->rows, row);
+        }
+      } else if (g_strcmp0(c->revoke_id, json_string_value(json_object_get(root, "id"))) != 0) {
+        goto unconfirmed;
+      }
+      g_task_return_pointer(task, g_steal_pointer(&invites), (GDestroyNotify)gh_buzz_invites_free);
+      return;
+    }
+  }
+unconfirmed:
+  /* A malformed response, including a success response, may contain a code. */
+  g_task_return_new_error(task, GH_BUZZ_HTTP_ERROR, GH_BUZZ_HTTP_ERROR_REFUSED, "%s",
+                          _("The relay did not confirm the invite request"));
+}
+
+static void
+invite_cancel_forward(GCancellable *source, gpointer data)
+{
+  (void)source;
+  g_cancellable_cancel(data);
+}
+
+static void
+invite_request(GhBuzzWorkspace *workspace, GhBuzzJsonShape shape, gchar *body, const gchar *selector,
+               GCancellable *caller, GAsyncReadyCallback callback, gpointer data)
+{
+  g_autofree gchar *payload = body;
+  GhBuzzCommunityContext ctx;
+  gboolean allowed = gh_buzz_workspace_community_context(workspace, &ctx) &&
+    gh_buzz_admin_can_manage_workspace(workspace);
+  g_autoptr(GCancellable) cancel = g_cancellable_new();
+  g_autoptr(GTask) task = g_task_new(allowed ? ctx.http : NULL, cancel, callback, data);
+  if (!allowed) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "%s",
+                            _("You can’t manage invites in this workspace"));
+    return;
+  }
+  gboolean list = shape == GH_BUZZ_JSON_INVITE_LIST;
+  gboolean revoke = shape == GH_BUZZ_JSON_INVITE_REVOKE;
+  if ((!list && !payload) || (list && !valid_invite_cursor(selector))) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "%s", _("Invalid invite request"));
+    return;
+  }
+  Claim *c = g_new0(Claim, 1);
+  c->accounts = g_object_ref(ctx.accounts);
+  c->workspace = g_object_ref(workspace);
+  c->generation = ctx.generation;
+  c->epoch = ctx.epoch;
+  c->account = g_strdup(gh_buzz_workspace_get_account(workspace));
+  c->relay = g_strdup(gh_buzz_workspace_get_relay_url(workspace));
+  c->get = list;
+  c->invite_shape = shape;
+  c->revoke_id = revoke ? g_strdup(selector) : NULL;
+  c->received = invites_received;
+  c->response_limit = list ? 64 * 1024 : 4096;
+  c->workspace_cancel = g_object_ref(ctx.cancel);
+  c->workspace_cancel_id = g_cancellable_connect(ctx.cancel, G_CALLBACK(invite_cancel_forward),
+                                                 g_object_ref(cancel), g_object_unref);
+  if (caller) {
+    c->caller_cancel = g_object_ref(caller);
+    c->caller_cancel_id = g_cancellable_connect(caller, G_CALLBACK(invite_cancel_forward),
+                                                g_object_ref(cancel), g_object_unref);
+  }
+  g_task_set_task_data(task, c, claim_free);
+  g_autofree gchar *query = list && selector ? g_strconcat("before=", selector, NULL) : NULL;
+  sign_request(task, revoke ? "/api/invites/revoke" : "/api/invites", query, g_steal_pointer(&payload));
+}
+
+void
+gh_buzz_http_invite_mint_async(GhBuzzWorkspace *workspace, guint ttl, guint max_uses,
+    gboolean never, gboolean confirmed, GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)
+{
+  gchar *body = NULL;
+  if (max_uses <= 10000 && (never ? confirmed && !ttl : !confirmed && ttl >= 60 && ttl <= 2592000)) {
+    json_auto_t *obj = never ? json_pack("{s:b,s:b}", "never_expires", 1, "confirm_never_expires", 1) :
+                              json_pack("{s:i}", "ttl_secs", (int)ttl);
+    if (max_uses)
+      json_object_set_new(obj, "max_uses", json_integer(max_uses));
+    body = json_dumps(obj, JSON_COMPACT);
+  }
+  invite_request(workspace, GH_BUZZ_JSON_INVITE_MINT, body, NULL, cancel, callback, data);
+}
+
+void
+gh_buzz_http_invite_list_async(GhBuzzWorkspace *workspace, const gchar *before,
+    GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)
+{
+  invite_request(workspace, GH_BUZZ_JSON_INVITE_LIST, NULL, before, cancel, callback, data);
+}
+
+void
+gh_buzz_http_invite_revoke_async(GhBuzzWorkspace *workspace, const gchar *id,
+    GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)
+{
+  json_auto_t *obj = id && g_uuid_string_is_valid(id) ? json_pack("{s:s}", "id", id) : NULL;
+  invite_request(workspace, GH_BUZZ_JSON_INVITE_REVOKE, obj ? json_dumps(obj, JSON_COMPACT) : NULL,
+                 id, cancel, callback, data);
+}
+
+GhBuzzInvites *
+gh_buzz_http_invites_finish(GAsyncResult *result, GError **error)
+{
+  g_autoptr(GhBuzzInvites) invites = g_task_propagate_pointer(G_TASK(result), error);
+  if (!invites)
+    return NULL;
+  Claim *c = g_task_get_task_data(G_TASK(result));
+  GhBuzzCommunityContext ctx;
+  if (!gh_buzz_admin_can_manage_workspace(c->workspace) ||
+      !gh_buzz_workspace_community_context(c->workspace, &ctx) || ctx.epoch != c->epoch) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                        _("You can’t manage invites in this workspace"));
+    return NULL;
+  }
+  return g_steal_pointer(&invites);
 }
 
 static void

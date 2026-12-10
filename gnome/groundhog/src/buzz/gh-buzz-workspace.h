@@ -2,6 +2,8 @@
 #define GH_BUZZ_WORKSPACE_H
 
 #include "gh-buzz-http.h"
+#include "gh-nip11.h"
+#include "gh-relay-publish.h"
 #include "gh-nip29-service.h"
 
 G_BEGIN_DECLS
@@ -93,6 +95,21 @@ GhNip29Room *gh_buzz_workspace_dup_channel_room(GhBuzzWorkspace *, const gchar *
 /* Backend seam for gh-buzz-admin, after validation of the command. */
 GhNip29Op *gh_buzz_workspace_enqueue_admin(GhBuzzWorkspace *, const gchar *id,
                                            NostrEvent *, GError **);
+
+/* Borrowed, current Workspace transport context for community administration. */
+typedef struct {
+  GhAccountController *accounts;
+  GhNetHttp *http;
+  GCancellable *cancel;
+  GHashTable *targets;
+  guint64 generation, epoch;
+  gint64 now;
+} GhBuzzCommunityContext;
+gboolean gh_buzz_workspace_community_context(GhBuzzWorkspace *, GhBuzzCommunityContext *);
+GhRelayPublish *gh_buzz_workspace_publish_new(GhBuzzWorkspace *, guint64 epoch, const gchar *wire,
+                                               GhRelayPublishUpdateFunc, gpointer);
+const gchar *gh_buzz_workspace_get_icon(GhBuzzWorkspace *);
+gboolean gh_buzz_workspace_observe_icon(GhBuzzWorkspace *, const GhNip11Document *);
 
 /* A verified hidden DM remains readable but is absent from the DM list. */
 const gchar *gh_buzz_workspace_get_account(GhBuzzWorkspace *);

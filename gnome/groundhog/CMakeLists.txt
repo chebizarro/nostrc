@@ -57,6 +57,7 @@ set(GROUNDHOG_BLUEPRINTS
   gh-window gh-sidebar-page gh-content-page gh-onboarding-view gh-onboarding-row gh-account-ui
   gh-buzz-workspaces-page gh-buzz-workspace-page gh-buzz-add-dialog gh-buzz-invite-dialog
   gh-buzz-new-channel-dialog gh-buzz-channel-settings-page gh-buzz-forum-page
+  gh-buzz-members-page gh-buzz-workspace-info-page gh-buzz-invites-page
   gh-nip46-pair-dialog
   gh-conversation-row gh-shortcuts-window
   gh-conversation-section gh-timeline-row

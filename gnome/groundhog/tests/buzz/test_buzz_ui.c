@@ -244,7 +244,58 @@ test_buzz_ui(void)
   UI_WAIT(gh_buzz_workspace_presence_available(workspace));
   UI_WAIT(buzz_presence_subscribed(&f));
   buzz_presence_live(&f, "away", 0);
-  UI_WAIT(has_label(GTK_WIDGET(gh_sidebar_page_get_panel(sidebar)), "Away"));
+  AdwNavigationPage *members_page = gh_sidebar_page_get_panel(sidebar);
+  UI_WAIT(has_label(GTK_WIDGET(members_page), "Member · Away"));
+  GtkWidget *invite_button = buzz_widget(GTK_WIDGET(members_page), "invites");
+  g_assert_false(gtk_widget_is_visible(invite_button));
+  f.relay.buzz_community = TRUE;
+  community_roster(&f.relay, "owner", "member");
+  UI_WAIT(gtk_widget_is_visible(invite_button));
+  GtkButton *manage = response_button(GTK_WIDGET(members_page), "Manage…");
+  g_assert_nonnull(manage);
+  g_signal_emit_by_name(manage, "clicked");
+  g_assert_nonnull(response_button(GTK_WIDGET(buzz_dialog(window)), "Cancel"));
+  click_response(window, "Cancel");
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+
+  g_signal_emit_by_name(invite_button, "clicked");
+  AdwNavigationPage *invites_page = adw_navigation_view_get_visible_page(nav);
+  g_assert_cmpstr(adw_navigation_page_get_tag(invites_page), ==, "workspace-invites");
+  UI_WAIT(has_label(GTK_WIDGET(invites_page), "No invites on this page"));
+  g_assert_cmpuint(f.relay.buzz_invites_gets, ==, 1);
+  g_autofree gchar *base_url = gh_nip11_document_url(f.relay.url, NULL);
+  const gchar *test_code = "v2.BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA";
+  g_autofree gchar *link = g_strconcat(base_url, "invite/", test_code, NULL);
+  g_autofree gchar *minted = g_strdup_printf(
+    "{\"invite_id\":\"2b985763-9019-43d1-9df5-a7a2c26d470f\",\"code\":\"%s\","
+    "\"url\":\"%s\",\"expires_at\":null,\"max_uses\":null,\"uses_remaining\":null}", test_code, link);
+  f.relay.buzz_invites_response = minted;
+  f.relay.buzz_invites_hold = TRUE;
+  g_signal_emit_by_name(buzz_widget(GTK_WIDGET(invites_page), "mint"), "clicked");
+  GtkSpinButton *days = g_object_get_data(G_OBJECT(buzz_dialog(window)), "days");
+  gtk_spin_button_set_value(days, 0);
+  click_response(window, "Create Invite");
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) != NULL);
+  AdwAlertDialog *never_confirm = ADW_ALERT_DIALOG(buzz_dialog(window));
+  g_assert_cmpstr(adw_alert_dialog_get_heading(never_confirm), ==, "Create an Invite That Never Expires?");
+  g_assert_cmpuint(f.relay.buzz_invites_posts, ==, 0);
+  click_response(window, "Create Invite");
+  UI_WAIT(f.relay.buzz_invites_pending != NULL);
+  g_assert_cmpuint(f.relay.buzz_invites_posts, ==, 1);
+  f.relay.buzz_invites_response = NULL;
+  f.relay.buzz_invites_hold = FALSE;
+  soup_server_message_unpause(f.relay.buzz_invites_pending);
+  g_clear_object(&f.relay.buzz_invites_pending);
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) != NULL);
+  AdwAlertDialog *minted_dialog = ADW_ALERT_DIALOG(buzz_dialog(window));
+  g_assert_true(g_strcmp0(adw_alert_dialog_get_body(minted_dialog), link) == 0);
+  g_assert_nonnull(response_button(GTK_WIDGET(minted_dialog), "Copy Link"));
+  UI_WAIT(f.relay.buzz_invites_gets == 2);
+  /* Demotion while the link is displayed removes the secret and its controls. */
+  buzz_dm_roster(&f.relay, roster);
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+  UI_WAIT(!gtk_widget_is_visible(invite_button));
+  g_assert_true(adw_navigation_view_pop(nav));
   g_assert_true(adw_navigation_view_pop(nav));
 
   g_test_message("Cancel a held catalog read, then browse and join");
