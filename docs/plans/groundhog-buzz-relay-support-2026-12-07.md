@@ -633,3 +633,17 @@ Decisions made here that the owner may want to overrule:
 - Buzz: `NOSTR.md`, `ARCHITECTURE.md`, `docs/nips/NIP-CL.md`, `NIP-CW.md`, `NIP-DV.md`, `NIP-FI.md`, `NIP-RS.md`, `docs/effective-message-edits.md`, `docs/operator-private-media.md`, `crates/buzz-core/src/kind.rs`, `crates/buzz-relay/src/nip11.rs`, `crates/buzz-relay/src/handlers/`, `crates/buzz-relay/src/api/invites.rs`, `crates/buzz-sdk/src/builders.rs`; `buzz-app/src/features/communities/`. Upstream: https://github.com/block/buzz
 - NIPs: [29](https://github.com/nostr-protocol/nips/blob/master/29.md), [43](https://github.com/nostr-protocol/nips/blob/master/43.md), [42](https://github.com/nostr-protocol/nips/blob/master/42.md), [11](https://github.com/nostr-protocol/nips/blob/master/11.md), [10](https://github.com/nostr-protocol/nips/blob/master/10.md), [50](https://github.com/nostr-protocol/nips/blob/master/50.md), [92](https://github.com/nostr-protocol/nips/blob/master/92.md), [98](https://github.com/nostr-protocol/nips/blob/master/98.md), [Blossom](https://github.com/hzrd149/blossom).
 - nostrc: `AGENTS.md`, `VERSION_MANIFEST.md`, `docs/TESTING.md`, `docs/plans/groundhog-gnome-messaging-2026-09-25.md`, `docs/plans/groundhog-cordn-support-2026-11-11.md`.
+
+## 14. Findings from implementation
+
+Facts established while building, checked against Buzz `88e740075fea7a088ade2eb8abd8ee4f1444e2a4` (0.3.0). Where these differ from earlier sections, these win.
+
+### From W0 (wire contracts)
+
+- **Forum channels (W13):** the relay accepts kind 9 in a forum channel. Groundhog enforces the forum composer restriction itself and must tolerate kind 9 events it receives there. Opposite votes are stored as separate events; vote withdrawal is unverified.
+- **Workflow channels (W14):** kind 46020 (trigger) is owner-only, not available to every channel member. No usable 46010 approval-request envelope was established, so the codec does not define one; W14 must derive it from the Buzz source before rendering approval cards.
+- **Community administration (W12):** kind 9033 updates the icon without republishing the roster. The relay returns an empty success message for 9030–9033, so an `OK` confirms receipt only; the roster change is confirmed by the next kind 13534.
+- **Presence (W9):** the relay accepts a legacy JSON status, truncates long bare statuses by bytes, and fans out through Redis globally in the pinned source. Multi-node delivery was not exercised.
+- **Policy and channels (W3):** join-policy documents can be `null`; kind 39000 can carry extra `t` tags (labels) after the channel type. `gh-buzz-wire` handles both.
+- **Entry points:** `GhRelayScope` delivers kinds ≥ 40000 and reactions without `h`; `search` survives filter serialization. No transport change was needed.
+- **Test gate on macOS:** `scripts/test-gate.sh` does not execute Groundhog under the macOS projection and currently fails in core on a missing target (`nostrc-ga48s`). Direct `ctest` in a Groundhog build is the local verification until that is fixed.
