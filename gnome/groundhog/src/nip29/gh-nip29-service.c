@@ -160,6 +160,7 @@ struct _GhNip29Room {
   GhNip29MemberList members;
   guint save_idle;
   gboolean listed, buzz_managed, buzz_access, buzz_read_only, buzz_archived, buzz_guest, buzz_dm;
+  gboolean buzz_workflow;
   GHashTable *buzz_roles; /* verified 39002 pubkey -> role; NULL value means unknown */
   gchar buzz_join_id[65];
   Relay *batch;
@@ -650,8 +651,12 @@ managed_permissions(GhNip29Room *room, NostrEvent *event)
     return;
   if (nostr_event_get_kind(event) == NOSTR_KIND_SIMPLE_GROUP_METADATA) {
     GhBuzzChannel channel = {0};
-    if (gh_buzz_wire_channel(event, &channel))
+    if (gh_buzz_wire_channel(event, &channel)) {
       room->buzz_archived = channel.archived;
+      room->buzz_workflow = g_str_equal(channel.type, "workflow");
+    } else {
+      room->buzz_workflow = FALSE;
+    }
   } else if (nostr_event_get_kind(event) == NOSTR_KIND_SIMPLE_GROUP_MEMBERS) {
     NostrTags *tags = nostr_event_get_tags(event);
     g_clear_pointer(&room->buzz_roles, g_hash_table_unref);
@@ -1308,11 +1313,21 @@ room_advance_reaction_cursor(GhNip29Room *room, gint64 created_at, gboolean back
   }
 }
 
+static const gchar *
+workflow_pin_for_room(const gchar *room_id, gpointer data)
+{
+  GhNip29Service *self = data;
+  GhNip29Room *room = g_hash_table_lookup(self->by_room_id, room_id);
+  return room && room->buzz_managed && room->buzz_access && room->buzz_workflow
+    ? room->relay_pubkey : NULL;
+}
+
 static GhMessage *
 room_new_message(GhNip29Room *room, const gchar *json, GError **error)
 {
   return room->buzz_managed
-    ? gh_message_new_from_buzz_event(room->service->account, room_relay(room), json, error)
+    ? gh_message_new_from_managed_buzz_event(room->service->account, room_relay(room), json,
+        workflow_pin_for_room(room->room_id, room->service), error)
     : gh_message_new_from_nip29_event(room->service->account, room_relay(room), json, error);
 }
 
@@ -2152,6 +2167,7 @@ gh_nip29_service_new(const GhNip29ServiceConfig *config, GError **error)
 
   /* Stored group rooms first, so the restored groups find their rooms. */
   self->rooms_store = gh_store_nip29_new(config->store);
+  gh_store_nip29_set_workflow_pin_lookup(self->rooms_store, workflow_pin_for_room, self);
   if (!gh_store_nip29_attach(self->rooms_store, config->conversations, 0, error))
     return NULL;
   g_autoptr(GPtrArray) workspaces = gh_store_buzz_list_workspaces(config->store, error);

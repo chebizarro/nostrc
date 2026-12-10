@@ -15,6 +15,8 @@ struct _GhStoreNip29 {
   GObject parent_instance;
   GhStore *store;  /* borrowed; NULL once closed */
   gchar *account;
+  GhStoreNip29WorkflowPinLookup workflow_pin_lookup;
+  gpointer workflow_pin_data;
   GWeakRef model;  /* the GhConversationStore it is the NIP-29 delegate of */
 };
 
@@ -783,13 +785,17 @@ typedef struct {
  * NULL) or those before the listed room's floor, as gh-store-conversations.c
  * does for NIP-17 rooms. */
 static GhMessage *
-restore_message(GhStoreNip29 *self, const gchar *relay_url, sqlite3_stmt *stmt,
+restore_message(GhStoreNip29 *self, const gchar *room_id, const gchar *relay_url,
+                sqlite3_stmt *stmt,
                 int json_column, int managed_column, int seq_column, int kind_column, GError **error)
 {
   const gchar *json = (const gchar *)sqlite3_column_text(stmt, json_column);
   gint kind = sqlite3_column_int(stmt, kind_column);
   gboolean buzz = sqlite3_column_int(stmt, managed_column) && !(kind >= 10 && kind <= 12);
-  GhMessage *message = buzz ? gh_message_new_from_buzz_event(self->account, relay_url, json, error)
+  const gchar *pin = buzz && self->workflow_pin_lookup
+    ? self->workflow_pin_lookup(room_id, self->workflow_pin_data) : NULL;
+  GhMessage *message = buzz ? gh_message_new_from_managed_buzz_event(self->account, relay_url,
+                                                                    json, pin, error)
                            : gh_message_new_from_nip29_event(self->account, relay_url, json, error);
   if (message) {
     gint64 seq = sqlite3_column_int64(stmt, seq_column);
@@ -863,7 +869,7 @@ restore_room(GhStoreNip29 *self, GhConversationStore *model, gint64 conversation
       if (expires_at > 0 && expires_at <= now)
         continue;
       g_autoptr(GError) bad = NULL;
-      GhMessage *message = restore_message(self, relay_url, stmt, 2, 6, 4, 5, &bad);
+      GhMessage *message = restore_message(self, room_id, relay_url, stmt, 2, 6, 4, 5, &bad);
       if (!message || g_strcmp0(gh_message_get_room_id(message), room_id) != 0) {
         g_warning("Groundhog skipped a stored group message that failed verification: %s",
                   bad ? bad->message : "it belongs to another group");
@@ -1072,7 +1078,7 @@ gh_store_nip29_load_newer(GhStoreNip29 *self, GhConversation *conversation, guin
     if (expires_at > 0 && expires_at <= now)
       continue;
     g_autoptr(GError) bad = NULL;
-    GhMessage *message = restore_message(self, relay_url, stmt, 0, 4, 2, 3, &bad);
+    GhMessage *message = restore_message(self, room_id, relay_url, stmt, 0, 4, 2, 3, &bad);
     if (!message || g_strcmp0(gh_message_get_room_id(message), room_id) != 0) {
       g_warning("Groundhog skipped a stored group message that failed verification: %s",
                 bad ? bad->message : "it belongs to another group");
@@ -1124,6 +1130,14 @@ gh_store_nip29_restore_managed(GhStoreNip29 *self, GhConversationStore *model,
 }
 
 /* ---- Object ---------------------------------------------------------------------- */
+
+void
+gh_store_nip29_set_workflow_pin_lookup(GhStoreNip29 *self, GhStoreNip29WorkflowPinLookup lookup,
+                                      gpointer data)
+{
+  self->workflow_pin_lookup = lookup;
+  self->workflow_pin_data = data;
+}
 
 GhStoreNip29 *
 gh_store_nip29_new(GhStore *store)

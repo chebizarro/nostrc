@@ -132,6 +132,10 @@ gboolean gh_store_nip29_reset_latest(GhStoreNip29 *self, GhConversation *convers
 void gh_store_nip29_close(GhStoreNip29 *self);
 
 /* Restore only after fresh Workspace admission and room membership. */
+/* Set by the owning room service; the lookup and returned pin are borrowed. */
+typedef const gchar *(*GhStoreNip29WorkflowPinLookup)(const gchar *room_id, gpointer data);
+void gh_store_nip29_set_workflow_pin_lookup(GhStoreNip29 *, GhStoreNip29WorkflowPinLookup, gpointer);
+
 gboolean gh_store_nip29_restore_managed(GhStoreNip29 *, GhConversationStore *,
                                         gint64, const gchar *, GError **);
 G_END_DECLS
