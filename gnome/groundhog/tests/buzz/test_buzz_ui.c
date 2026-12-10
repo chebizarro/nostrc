@@ -207,10 +207,8 @@ test_buzz_ui(void)
   adw_switch_row_set_active(share, FALSE);
   g_assert_true(adw_navigation_view_pop(nav));
 
-  NostrTags *roster_tags = nostr_tags_new(3, nostr_tag_new("-", NULL),
-    nostr_tag_new("member", hex_alice, "member", NULL),
-    nostr_tag_new("member", hex_bob, "member", NULL));
-  nip29_store(&f.relay, nip29_relay_sign(&f.relay, GH_BUZZ_KIND_ROSTER, roster_tags, ""));
+  /* Reuse the roster seeded for the DM picker; replacing it here would
+   * remove the candidate needed by the add-participant test below. */
   UI_WAIT(gh_buzz_workspace_get_roster_available(workspace));
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(workspace_page), "buzz.members", NULL));
   g_assert_cmpstr(adw_navigation_page_get_tag(gh_sidebar_page_get_panel(sidebar)), ==, "workspace-members");
