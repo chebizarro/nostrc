@@ -228,6 +228,8 @@ GSETTINGS = {
     # §7.11 Privacy / Notifications (PD-9). notifications-enabled becomes
     # true only when onboarding chooses background delivery.
     "notifications-enabled": Key("b", "false"),
+    "buzz-share-presence-default": Key("b", "false"),
+    "buzz-share-typing-default": Key("b", "false"),
     "notification-privacy": Key("s", "'hidden'"),
     "sound-enabled": Key("b", "false"),
     # §7.11 Privacy / Web Content (PD-2: nothing is fetched by default).

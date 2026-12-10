@@ -164,6 +164,15 @@ template $GhContentPage: Adw.NavigationPage {
                   vexpand: true;
                 }
 
+                Label workspace_typing {
+                  visible: false;
+                  xalign: 0;
+                  margin-start: 12;
+                  margin-end: 12;
+                  wrap: true;
+                  styles ["caption", "dim-label"]
+                }
+
                 $GhComposer composer {}
               };
 

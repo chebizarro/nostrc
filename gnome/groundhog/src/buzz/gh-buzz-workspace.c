@@ -1,3 +1,4 @@
+#include "gh-buzz-presence.h"
 #include "gh-buzz-workspace-private.h"
 
 #include "gh-auth-policy.h"
@@ -108,6 +109,9 @@ struct _GhBuzzWorkspace {
   GhNip29Service *groups;
   GhNetHttp *http;
   GhStoreBuzzWorkspace record;
+  GhBuzzPresence *presence;
+  gchar *ephemeral_channel;
+  gboolean ephemeral_selected, ephemeral_foreground, ephemeral_writable;
   gchar *account, *detail, *roster_id, *named_id;
   gint64 roster_at;
   guint64 epoch, generation;
@@ -135,6 +139,7 @@ static const gchar *types[] = {"stream", "forum", "dm", "workflow", "system"};
 static void begin_round(GhBuzzWorkspace *);
 static void begin_named(GhBuzzWorkspace *);
 static void rebuild_channels(GhBuzzWorkspace *);
+static void sync_ephemeral(GhBuzzWorkspace *);
 
 static void
 state_set(GhBuzzWorkspace *self, GhBuzzWorkspaceState state, const gchar *detail)
@@ -142,6 +147,7 @@ state_set(GhBuzzWorkspace *self, GhBuzzWorkspaceState state, const gchar *detail
   g_object_freeze_notify(G_OBJECT(self));
   if (state != self->state) {
     self->state = state;
+    sync_ephemeral(self);
     g_object_notify_by_pspec(G_OBJECT(self), props[PROP_STATE]);
   }
   if (g_strcmp0(self->detail, detail) != 0) {
@@ -249,6 +255,7 @@ gh_buzz_workspace_suspend(GhBuzzWorkspace *self)
   if (!self->store)
     return;
   self->epoch++;
+  gh_buzz_presence_stop(self->presence);
   g_clear_handle_id(&self->refresh_idle, g_source_remove);
   if (self->cancel) {
     g_cancellable_cancel(self->cancel);
@@ -460,6 +467,7 @@ roster_event(GhBuzzWorkspace *self, const NostrEvent *event, const GhRelayUpdate
   }
   g_list_store_splice(self->roster, 0, g_list_model_get_n_items(G_LIST_MODEL(self->roster)),
                       items->pdata, items->len);
+  gh_buzz_presence_roster_changed(self->presence);
   if (!self->roster_available) {
     self->roster_available = TRUE;
     g_object_notify_by_pspec(G_OBJECT(self), props[PROP_ROSTER_AVAILABLE]);
@@ -784,6 +792,19 @@ add_filter(GhBuzzWorkspace *self, NostrFilters *filters, const int *kinds, guint
   nostr_filter_free(filter);
 }
 
+gboolean
+gh_buzz_workspace_configure_scope(GhBuzzWorkspace *self, GhRelayScope *scope)
+{
+  const gchar *url = self->record.relay_url; /* exact confirmed persisted record */
+  if (!current(self, self->epoch) || !gh_relay_scope_add_url(scope, url, NULL) ||
+      !gh_relay_scope_set_url_address_user_selected(scope, url, TRUE, NULL) ||
+      !gh_auth_policy_apply_scope(gh_auth_policy_get_for_accounts(self->accounts), scope,
+                                  GH_AUTH_PURPOSE_BUZZ_WORKSPACE, url, NULL))
+    return FALSE;
+  gh_relay_scope_require_authenticated_events(scope);
+  return TRUE;
+}
+
 static gboolean
 open_scope(GhBuzzWorkspace *self, ScopeKind which, NostrFilters *filters)
 {
@@ -792,15 +813,10 @@ open_scope(GhBuzzWorkspace *self, ScopeKind which, NostrFilters *filters)
     return FALSE;
   }
   g_autoptr(GhRelayScope) scope = gh_relay_scope_new(self->generation, filters, scope_update, self);
-  const gchar *url = self->record.relay_url; /* exact confirmed persisted record */
-  if (!gh_relay_scope_add_url(scope, url, NULL) ||
-      !gh_relay_scope_set_url_address_user_selected(scope, url, TRUE, NULL) ||
-      !gh_auth_policy_apply_scope(gh_auth_policy_get_for_accounts(self->accounts), scope,
-                                  GH_AUTH_PURPOSE_BUZZ_WORKSPACE, url, NULL))
+  if (!gh_buzz_workspace_configure_scope(self, scope))
     return FALSE;
   if (which == DIRECTORY || which == MEMBERS)
     gh_relay_scope_set_backfill_paging(scope, self->limit, GH_NIP29_SERVICE_MAX_PAGES);
-  gh_relay_scope_require_authenticated_events(scope);
   self->scopes[which] = gh_relay_scope_ref(scope);
   gh_relay_scope_start(scope);
   return TRUE;
@@ -1226,6 +1242,8 @@ gh_buzz_workspace_finalize(GObject *object)
   g_free((gpointer)self->record.relay_url);
   g_free((gpointer)self->record.display_name);
   g_free((gpointer)self->record.relay_pubkey);
+  gh_buzz_presence_free(self->presence);
+  g_free(self->ephemeral_channel);
   g_free(self->account);
   g_free(self->detail);
   g_free(self->roster_id);
@@ -1250,6 +1268,8 @@ gh_buzz_workspace_class_init(GhBuzzWorkspaceClass *klass)
   GObjectClass *object = G_OBJECT_CLASS(klass);
   object->get_property = get_property;
   object->finalize = gh_buzz_workspace_finalize;
+  g_signal_new("ephemeral-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
+               0, NULL, NULL, NULL, G_TYPE_NONE, 0);
   GParamFlags flags = G_PARAM_READABLE | G_PARAM_STATIC_STRINGS;
   props[PROP_URL] = g_param_spec_string("relay-url", NULL, NULL, NULL, flags);
   props[PROP_NAME] = g_param_spec_string("display-name", NULL, NULL, NULL, flags);
@@ -1293,6 +1313,8 @@ gh_buzz_workspace_new(const GhStoreBuzzWorkspace *row, GhStore *store,
   self->accounts = accounts;
   self->groups = groups;
   self->http = http;
+  self->presence = gh_buzz_presence_new(self, accounts, http, gh_store_get_clock(store),
+                                       self->account, row->relay_url);
   return self;
 }
 
@@ -1308,6 +1330,87 @@ gboolean gh_buzz_workspace_get_roster_available(GhBuzzWorkspace *self) { return 
 GListModel *gh_buzz_workspace_get_channels(GhBuzzWorkspace *self) { return G_LIST_MODEL(self->channels); }
 GListModel *gh_buzz_workspace_get_dms(GhBuzzWorkspace *self) { return G_LIST_MODEL(self->dms); }
 GListModel *gh_buzz_workspace_get_roster(GhBuzzWorkspace *self) { return G_LIST_MODEL(self->roster); }
+
+static void
+sync_ephemeral(GhBuzzWorkspace *self)
+{
+  if (!current(self, self->epoch) || self->state != GH_BUZZ_READY) {
+    gh_buzz_presence_stop(self->presence);
+    g_signal_emit_by_name(self, "ephemeral-changed");
+    return;
+  }
+  if (!self->ephemeral_selected) {
+    gh_buzz_presence_leave(self->presence, self->record.share_presence);
+    g_signal_emit_by_name(self, "ephemeral-changed");
+    return;
+  }
+  gh_buzz_presence_sharing(self->presence, self->record.share_presence, self->record.share_typing,
+                           self->ephemeral_foreground);
+  gh_buzz_presence_start(self->presence, self->generation, self->record.relay_pubkey);
+  gh_buzz_presence_channel(self->presence, self->ephemeral_channel, self->ephemeral_writable);
+}
+
+void
+gh_buzz_workspace_get_sharing(GhBuzzWorkspace *self, gboolean *presence, gboolean *typing)
+{
+  if (presence)
+    *presence = self->record.share_presence;
+  if (typing)
+    *typing = self->record.share_typing;
+}
+
+gboolean
+gh_buzz_workspace_set_sharing(GhBuzzWorkspace *self, gboolean presence, gboolean typing,
+                             GError **error)
+{
+  if (!self->store || self->removing) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CLOSED, "Workspace is closed");
+    return FALSE;
+  }
+  GhStoreBuzzWorkspace row = self->record;
+  row.share_presence = !!presence;
+  row.share_typing = !!typing;
+  if (!gh_store_buzz_update_workspace(self->store, &row, error))
+    return FALSE;
+  self->record = row;
+  sync_ephemeral(self);
+  return TRUE;
+}
+
+void
+gh_buzz_workspace_select_ephemeral(GhBuzzWorkspace *self, gboolean selected, gboolean foreground,
+                                  const gchar *channel, gboolean writable)
+{
+  if (self->ephemeral_selected == selected && self->ephemeral_foreground == foreground &&
+      self->ephemeral_writable == writable && !g_strcmp0(self->ephemeral_channel, channel))
+    return;
+  self->ephemeral_selected = selected;
+  self->ephemeral_foreground = foreground;
+  self->ephemeral_writable = writable;
+  g_free(self->ephemeral_channel);
+  self->ephemeral_channel = g_strdup(channel);
+  sync_ephemeral(self);
+}
+
+void gh_buzz_workspace_user_activity(GhBuzzWorkspace *self)
+{
+  gh_buzz_presence_activity(self->presence);
+}
+
+gboolean gh_buzz_workspace_presence_available(GhBuzzWorkspace *self)
+{
+  return gh_buzz_presence_available(self->presence);
+}
+
+GhBuzzMemberPresence gh_buzz_workspace_member_presence(GhBuzzWorkspace *self, const gchar *pubkey)
+{
+  return gh_buzz_presence_get(self->presence, pubkey);
+}
+
+guint gh_buzz_workspace_typing_count(GhBuzzWorkspace *self, const gchar *root)
+{
+  return gh_buzz_presence_typing_count(self->presence, root);
+}
 
 GhAuthPurpose gh_buzz_workspace_auth_purpose(void)
 {

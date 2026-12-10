@@ -165,12 +165,20 @@ test_upgrade_reopen_account_removal(void)
     g_assert_cmpint(scalar(store, "SELECT count(*) FROM conversations WHERE id=1 AND backend=1 AND title='kept'"), ==, 1);
     if (i == 0) {
       add_workspace(store, RELAY);
+      GhStoreBuzzWorkspace workspace = { .relay_url = RELAY, .share_presence = TRUE };
+      g_assert_true(gh_store_buzz_update_workspace(store, &workspace, &error));
       gint64 room = add_room(store, RELAY, CHANNEL);
       admit(store, RELAY, C, B, 0);
       GhStoreBuzzReadRow row = { .unread = 7, .mentions = 2, .latest_id = C };
       g_assert_true(gh_store_buzz_put_read_row(store, room, &row, &error));
       gh_store_close(store);
     } else {
+      g_autoptr(GPtrArray) rows = gh_store_buzz_list_workspaces(store, &error);
+      g_assert_no_error(error);
+      g_assert_cmpuint(rows->len, ==, 1);
+      GhStoreBuzzWorkspace *workspace = rows->pdata[0];
+      g_assert_true(workspace->share_presence);
+      g_assert_false(workspace->share_typing);
       g_assert_cmpint(scalar(store, "SELECT count(*) FROM buzz_read_rows WHERE unread=7 AND mentions=2"), ==, 1);
       gint64 room = scalar(store, "SELECT conversation_id FROM nip29_groups");
       g_autoptr(GhStoreNip29BuzzMessage) m = gh_store_nip29_get_buzz_message(store, room, C, &error);

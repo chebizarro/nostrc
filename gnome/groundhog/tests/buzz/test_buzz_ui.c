@@ -70,6 +70,40 @@ assert_status(AdwNavigationPage *page, const gchar *title)
   g_assert_cmpstr(adw_banner_get_title(banner), ==, title);
 }
 
+static gboolean
+has_label(GtkWidget *root, const gchar *text)
+{
+  if (GTK_IS_LABEL(root) && !g_strcmp0(gtk_label_get_text(GTK_LABEL(root)), text))
+    return TRUE;
+  for (GtkWidget *child = gtk_widget_get_first_child(root); child;
+       child = gtk_widget_get_next_sibling(child))
+    if (has_label(child, text))
+      return TRUE;
+  return FALSE;
+}
+
+static AdwSwitchRow *
+workspace_switch(GtkWidget *root, const gchar *title)
+{
+  if (ADW_IS_SWITCH_ROW(root) &&
+      !g_strcmp0(adw_preferences_row_get_title(ADW_PREFERENCES_ROW(root)), title))
+    return ADW_SWITCH_ROW(root);
+  for (GtkWidget *child = gtk_widget_get_first_child(root); child;
+       child = gtk_widget_get_next_sibling(child)) {
+    AdwSwitchRow *row = workspace_switch(child, title);
+    if (row)
+      return row;
+  }
+  return NULL;
+}
+
+static void
+composer_pulse(GhComposer *composer, guint *count)
+{
+  (void)composer;
+  (*count)++;
+}
+
 static void
 test_buzz_ui(void)
 {
@@ -158,6 +192,33 @@ test_buzz_ui(void)
   UI_WAIT(gh_buzz_workspace_get_state(workspace) == GH_BUZZ_READY);
   UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
 
+  g_test_message("Workspace privacy switches and roster presence");
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(workspace_page), "buzz.info", NULL));
+  AdwNavigationPage *info = gh_sidebar_page_get_panel(sidebar);
+  g_assert_cmpstr(adw_navigation_page_get_tag(info), ==, "workspace-info");
+  AdwSwitchRow *share = workspace_switch(GTK_WIDGET(info), "Share Typing");
+  g_assert_nonnull(share);
+  g_assert_false(adw_switch_row_get_active(share));
+  adw_switch_row_set_active(share, TRUE);
+  gboolean sharing_typing;
+  gh_buzz_workspace_get_sharing(workspace, NULL, &sharing_typing);
+  g_assert_true(sharing_typing);
+  adw_switch_row_set_active(share, FALSE);
+  g_assert_true(adw_navigation_view_pop(nav));
+
+  NostrTags *roster_tags = nostr_tags_new(3, nostr_tag_new("-", NULL),
+    nostr_tag_new("member", hex_alice, "member", NULL),
+    nostr_tag_new("member", hex_bob, "member", NULL));
+  nip29_store(&f.relay, nip29_relay_sign(&f.relay, GH_BUZZ_KIND_ROSTER, roster_tags, ""));
+  UI_WAIT(gh_buzz_workspace_get_roster_available(workspace));
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(workspace_page), "buzz.members", NULL));
+  g_assert_cmpstr(adw_navigation_page_get_tag(gh_sidebar_page_get_panel(sidebar)), ==, "workspace-members");
+  UI_WAIT(gh_buzz_workspace_presence_available(workspace));
+  UI_WAIT(buzz_presence_subscribed(&f));
+  buzz_presence_live(&f, "away", 0);
+  UI_WAIT(has_label(GTK_WIDGET(gh_sidebar_page_get_panel(sidebar)), "Away"));
+  g_assert_true(adw_navigation_view_pop(nav));
+
   g_test_message("Cancel a held catalog read, then browse and join");
   f.relay.hold_eose = TRUE;
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(workspace_page), "buzz.browse", NULL));
@@ -191,6 +252,38 @@ test_buzz_ui(void)
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(gtk_list_view_get_model(
     gh_sidebar_page_get_list(sidebar)))), ==, 0);
   g_assert_null(gh_nip29_service_lookup(f.core.service, f.relay.url, BUZZ_DM));
+
+  UI_WAIT(buzz_ephemeral_subscribed(&f));
+  buzz_typing_live(&f, BUZZ_CHAN, 0);
+  GtkWidget *typing_label = buzz_widget(GTK_WIDGET(content), "workspace_typing");
+  g_assert_nonnull(typing_label);
+  UI_WAIT(gtk_widget_get_visible(typing_label));
+  g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(typing_label)), ==, "Someone is typing…");
+  gh_clock_fake_advance(f.core.clock, 6 * G_USEC_PER_SEC);
+  g_assert_false(gtk_widget_get_visible(typing_label));
+
+  GhComposer *composer = gh_content_page_get_composer(content);
+  guint pulses = 0;
+  gulong activity_id = g_signal_connect(composer, "user-activity", G_CALLBACK(composer_pulse), &pulses);
+  gh_composer_set_text(composer, "restored draft");
+  g_assert_cmpuint(pulses, ==, 0);
+  GtkTextView *entry_view = GTK_TEXT_VIEW(buzz_widget(GTK_WIDGET(composer), "text_view"));
+  GtkTextBuffer *buffer = gtk_text_view_get_buffer(entry_view);
+  g_signal_emit_by_name(entry_view, "preedit-changed", "uncommitted");
+  g_assert_cmpuint(pulses, ==, 0);
+  g_signal_emit_by_name(entry_view, "preedit-changed", "");
+  gtk_text_buffer_begin_user_action(buffer);
+  gtk_text_buffer_insert_at_cursor(buffer, " committed", -1);
+  gtk_text_buffer_end_user_action(buffer);
+  g_assert_cmpuint(pulses, ==, 1);
+  gh_composer_set_disabled_reason(composer, "Read-only fixture");
+  gtk_text_buffer_begin_user_action(buffer);
+  gtk_text_buffer_insert_at_cursor(buffer, " blocked", -1);
+  gtk_text_buffer_end_user_action(buffer);
+  g_assert_cmpuint(pulses, ==, 1);
+  gh_composer_set_disabled_reason(composer, NULL);
+  g_signal_handler_disconnect(composer, activity_id);
+  gh_composer_set_text(composer, "");
 
   /* Exercise the backing operations with the room selected by the UI. The
    * production composer/menu dispatch is shared with ordinary NIP-29. */

@@ -36,5 +36,13 @@ void gh_buzz_http_claim_async(GhNetHttp *, GhAccountController *, const gchar *a
                              GCancellable *, GAsyncReadyCallback, gpointer);
 gboolean gh_buzz_http_claim_finish(GAsyncResult *, GError **);
 
+#define GH_BUZZ_PRESENCE_BATCH 64
+void gh_buzz_http_presence_async(GhNetHttp *, GhAccountController *, const gchar *account,
+                                  guint64 generation, const gchar *relay,
+                                  const gchar *const *authors, guint n, GCancellable *,
+                                  GAsyncReadyCallback, gpointer);
+/* Bounded JSON array of event JSON strings; caller verifies signed rows. */
+GPtrArray *gh_buzz_http_presence_finish(GAsyncResult *, GError **);
+
 G_END_DECLS
 #endif

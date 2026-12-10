@@ -7,6 +7,7 @@
 
 /* Used by managed NIP-29 only after checking its confirmed URL/epoch gate. */
 GhAuthPurpose gh_buzz_workspace_auth_purpose(void);
+gboolean gh_buzz_workspace_configure_scope(GhBuzzWorkspace *, GhRelayScope *);
 
 /* The service detaches every Workspace before destroying store/signing state. */
 GhBuzzWorkspace *gh_buzz_workspace_new(const GhStoreBuzzWorkspace *, GhStore *,
