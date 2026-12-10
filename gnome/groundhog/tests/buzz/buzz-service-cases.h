@@ -370,9 +370,26 @@ buzz_socket_closed(gpointer data)
   return soup_websocket_connection_get_state(data) == SOUP_WEBSOCKET_STATE_CLOSED;
 }
 
+/* GLib's normal fatal-log path can enter a debugger breakpoint rather
+ * than exit (seen on macOS). GTest subprocess mode exits nonzero on a
+ * fatal log, and the parent reports a failed case without trapping again. */
+static gboolean
+buzz_discovery_in_child(void)
+{
+  if (g_test_subprocess())
+    return TRUE;
+  g_test_trap_subprocess(NULL, 30 * G_USEC_PER_SEC,
+                         G_TEST_SUBPROCESS_INHERIT_STDOUT | G_TEST_SUBPROCESS_INHERIT_STDERR);
+  if (!g_test_trap_has_passed())
+    g_test_fail_printf("Workspace discovery subprocess failed");
+  return FALSE;
+}
+
 static void
 buzz_test_catalog_disconnect(void)
 {
+  if (!buzz_discovery_in_child())
+    return;
   BuzzFixture f = {0};
   buzz_up(&f);
   f.relay.buzz_member = TRUE;
@@ -389,8 +406,9 @@ buzz_test_catalog_disconnect(void)
 
   /* The directory and membership sockets both lack EOSE. Losing just the
    * directory must finish the refresh without waiting for the other socket. */
-  g_assert_true(g_io_stream_close(soup_websocket_connection_get_io_stream(catalog.connection),
-                                  NULL, NULL));
+  /* Let libsoup detach its poll sources before closing the owned stream.
+   * The WebSocket close sends no EOSE and still exercises DISCONNECTED. */
+  soup_websocket_connection_close(catalog.connection, SOUP_WEBSOCKET_CLOSE_GOING_AWAY, NULL);
   gh_test_spin_until(buzz_read_done, &refresh);
   g_assert_error(refresh.error, G_IO_ERROR, G_IO_ERROR_FAILED);
   g_clear_error(&refresh.error);
@@ -402,6 +420,8 @@ buzz_test_catalog_disconnect(void)
 static void
 buzz_test_cancel_discovery(void)
 {
+  if (!buzz_discovery_in_child())
+    return;
   BuzzFixture f = {0};
   buzz_up(&f);
   f.relay.buzz_member = TRUE;
