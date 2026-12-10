@@ -425,8 +425,12 @@ gh_buzz_wire_rich_text(const NostrEvent *event)
 gchar *
 gh_buzz_wire_presence(const NostrEvent *event)
 {
-  if (!kind_is(event, GH_BUZZ_KIND_PRESENCE) || first_tag(event, "h"))
+  if (!kind_is(event, GH_BUZZ_KIND_PRESENCE))
     return NULL;
+  const NostrTags *tags = nostr_event_get_tags(event);
+  for (gsize i = 0; tags && i < nostr_tags_size(tags); i++)
+    if (g_strcmp0(tag_at(nostr_tags_get(tags, i), 0), "h") == 0)
+      return NULL;
   const gchar *status = nostr_event_get_content(event);
   /* Buzz also consumes the legacy JSON form but fans out the unmodified
    * event. Decode it here so a legacy offline clears the same state. */
@@ -434,8 +438,14 @@ gh_buzz_wire_presence(const NostrEvent *event)
   const gchar *decoded = json_string_value(json_object_get(legacy, "status"));
   if (decoded)
     status = decoded;
-  return status && strlen(status) <= 128 && g_utf8_validate(status, -1, NULL)
-    ? g_strdup(status) : NULL;
+  if (!status || !g_utf8_validate(status, -1, NULL))
+    return NULL;
+  /* The relay stores bare statuses capped at 128 bytes but broadcasts the
+   * original signed content. Keep the same UTF-8 boundary for local use. */
+  const gchar *end = NULL;
+  if (strlen(status) > 128 && !g_utf8_validate(status, 128, &end))
+    return g_strndup(status, end - status);
+  return g_strndup(status, 128);
 }
 
 NostrEvent *

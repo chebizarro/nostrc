@@ -46,6 +46,23 @@ GListModel *gh_buzz_workspace_get_dms(GhBuzzWorkspace *);
 GListModel *gh_buzz_workspace_get_roster(GhBuzzWorkspace *);
 void gh_buzz_workspace_retry(GhBuzzWorkspace *);
 
+typedef enum {
+  GH_BUZZ_MEMBER_UNKNOWN, GH_BUZZ_MEMBER_OFFLINE, GH_BUZZ_MEMBER_AWAY, GH_BUZZ_MEMBER_ACTIVE
+} GhBuzzMemberPresence;
+
+/* Account-local settings. The setter changes live policy only after saving. */
+void gh_buzz_workspace_get_sharing(GhBuzzWorkspace *, gboolean *presence, gboolean *typing);
+gboolean gh_buzz_workspace_set_sharing(GhBuzzWorkspace *, gboolean presence, gboolean typing,
+                                      GError **);
+/* NULL channel means that the selected Workspace has no active channel. */
+void gh_buzz_workspace_select_ephemeral(GhBuzzWorkspace *, gboolean selected, gboolean foreground,
+                                       const gchar *channel, gboolean writable);
+void gh_buzz_workspace_user_activity(GhBuzzWorkspace *);
+/* Observe ephemeral-changed for snapshot, live updates and local expiry. */
+gboolean gh_buzz_workspace_presence_available(GhBuzzWorkspace *);
+GhBuzzMemberPresence gh_buzz_workspace_member_presence(GhBuzzWorkspace *, const gchar *pubkey);
+guint gh_buzz_workspace_typing_count(GhBuzzWorkspace *, const gchar *root);
+
 void gh_buzz_workspace_policy_async(GhBuzzWorkspace *, GCancellable *,
                                    GAsyncReadyCallback, gpointer);
 GhBuzzPolicy *gh_buzz_workspace_policy_finish(GhBuzzWorkspace *, GAsyncResult *, GError **);

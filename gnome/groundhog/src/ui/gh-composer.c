@@ -69,6 +69,7 @@ struct _GhComposer {
   gboolean blank;
   gboolean too_long;
   gboolean can_send;
+  guint user_action_depth;
   gboolean setting_text; /* a programmatic change: no draft report */
   gboolean preedit;      /* an input method is composing text (a preedit) */
   gboolean can_attach;   /* the owner can send a file here (G22) */
@@ -103,6 +104,7 @@ static GParamSpec *props[N_PROPS];
 enum {
   SIGNAL_SEND,
   SIGNAL_DRAFT_CHANGED,
+  SIGNAL_USER_ACTIVITY,
   SIGNAL_ATTACH_REQUESTED,
   SIGNAL_ATTACH_FILE,
   SIGNAL_ATTACH_TEXTURE,
@@ -225,6 +227,21 @@ on_buffer_changed(GhComposer *self)
   self->draft_pending = TRUE;
   cancel_draft_timer(self);
   self->draft_timer = g_timeout_add(GH_COMPOSER_DRAFT_DELAY_MS, draft_timeout, self);
+  if (self->user_action_depth && editable(self))
+    g_signal_emit(self, signals[SIGNAL_USER_ACTIVITY], 0);
+}
+
+static void
+begin_user_action(GhComposer *self)
+{
+  self->user_action_depth++;
+}
+
+static void
+end_user_action(GhComposer *self)
+{
+  if (self->user_action_depth)
+    self->user_action_depth--;
 }
 
 /* Whether keyboard focus is in the composer (its entry or a button). */
@@ -1126,6 +1143,9 @@ gh_composer_class_init(GhComposerClass *klass)
     g_signal_new("send", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
                  g_signal_accumulator_true_handled, NULL, NULL, G_TYPE_BOOLEAN, 1,
                  G_TYPE_STRING);
+  signals[SIGNAL_USER_ACTIVITY] =
+    g_signal_new("user-activity", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL,
+                 NULL, G_TYPE_NONE, 0);
   signals[SIGNAL_DRAFT_CHANGED] =
     g_signal_new("draft-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL,
                  NULL, G_TYPE_NONE, 1, G_TYPE_STRING);
@@ -1194,6 +1214,8 @@ gh_composer_init(GhComposer *self)
   self->enter_sends = TRUE;
   self->max_lines = GH_COMPOSER_DEFAULT_MAX_LINES;
   self->buffer = gtk_text_view_get_buffer(self->text_view);
+  g_signal_connect_swapped(self->buffer, "begin-user-action", G_CALLBACK(begin_user_action), self);
+  g_signal_connect_swapped(self->buffer, "end-user-action", G_CALLBACK(end_user_action), self);
   g_signal_connect_swapped(self->buffer, "changed", G_CALLBACK(on_buffer_changed), self);
   g_signal_connect(self->buffer, "mark-set", G_CALLBACK(on_mention_mark_set), self);
   gtk_menu_button_set_create_popup_func(self->emoji_button, create_emoji_chooser, self, NULL);

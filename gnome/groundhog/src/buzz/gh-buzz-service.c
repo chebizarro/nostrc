@@ -184,7 +184,13 @@ gh_buzz_service_add_workspace(GhBuzzService *self, const gchar *input, GError **
   GhBuzzWorkspace *existing = g_hash_table_lookup(self->by_url, url);
   if (existing)
     return g_object_ref(existing);
+  GSettingsSchemaSource *source = g_settings_schema_source_get_default();
+  g_autoptr(GSettingsSchema) schema = source
+    ? g_settings_schema_source_lookup(source, "org.nostr.Groundhog", TRUE) : NULL;
+  g_autoptr(GSettings) settings = schema ? g_settings_new_full(schema, NULL, NULL) : NULL;
   GhStoreBuzzWorkspace row = {
+    .share_presence = settings && g_settings_get_boolean(settings, "buzz-share-presence-default"),
+    .share_typing = settings && g_settings_get_boolean(settings, "buzz-share-typing-default"),
     .relay_url = url,
     .created_at = g_get_real_time() / G_USEC_PER_SEC,
     .sync_read_state = TRUE,

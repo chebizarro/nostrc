@@ -58,6 +58,21 @@ template $GhPreferencesDialog: Adw.PreferencesDialog {
     }
 
     Adw.PreferencesGroup {
+      title: _("Workspaces");
+      description: _("These defaults apply only to workspaces you add after changing them.");
+
+      Adw.SwitchRow buzz_presence_default_row {
+        title: _("Share Presence in New Workspaces");
+        subtitle: _("Let the workspace know when you’re active");
+      }
+
+      Adw.SwitchRow buzz_typing_default_row {
+        title: _("Share Typing in New Workspaces");
+        subtitle: _("Let people in a channel know when you’re typing");
+      }
+    }
+
+    Adw.PreferencesGroup {
       title: _("Web Content");
       description: _("Nothing is loaded from the web unless you ask for it.");
 

@@ -80,6 +80,7 @@ static const char *const not_preferences[] = {
 
 /* Charter §7.11, one row each. */
 static const char *const preference_keys[] = {
+  "buzz-share-presence-default", "buzz-share-typing-default",
   "notifications-enabled", "notification-privacy", "sound-enabled", "load-remote-images",
   "link-previews", "load-profile-pictures", "filter-unknown-senders", "show-message-previews",
   "network-mode", "allow-local-network", "tor-socks-address", "discovery-relays",
@@ -93,6 +94,7 @@ static const char *const preference_keys[] = {
 };
 
 static const char *const switch_keys[] = {
+  "buzz-share-presence-default", "buzz-share-typing-default",
   "notifications-enabled", "sound-enabled", "load-remote-images", "link-previews",
   "load-profile-pictures", "filter-unknown-senders", "show-message-previews", "enter-sends",
   "run-in-background", "launch-on-login", "diagnostics-enabled", "allow-local-network",
@@ -1494,6 +1496,8 @@ test_gated_rows_this_build(Fixture *f, gconstpointer data)
     const char *key;
     gboolean available;
   } expect[] = {
+    { "buzz-share-presence-default", TRUE },
+    { "buzz-share-typing-default", TRUE },
     { "notifications-enabled", GH_FEATURE_NOTIFICATIONS },
     { "notification-privacy", GH_FEATURE_NOTIFICATIONS },
     { "sound-enabled", GH_FEATURE_NOTIFICATIONS },

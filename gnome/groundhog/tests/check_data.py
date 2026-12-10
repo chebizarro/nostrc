@@ -50,6 +50,9 @@ assert set(keys) >= {
 assert keys["current-npub"].findtext("default") == "''"
 assert keys["notification-privacy"].findtext("default") == "'hidden'"
 assert keys["notifications-enabled"].findtext("default") == "false"
+for key in ("buzz-share-presence-default", "buzz-share-typing-default"):
+    assert keys[key].attrib["type"] == "b"
+    assert keys[key].findtext("default") == "false"
 # No relay is contacted until the user configures one.
 assert keys["discovery-relays"].findtext("default") == "[]"
 
