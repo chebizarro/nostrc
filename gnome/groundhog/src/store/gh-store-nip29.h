@@ -85,6 +85,26 @@ gboolean gh_store_nip29_enqueue_operation(GhStore *store, gint64 conversation_id
 gboolean gh_store_nip29_delete_message(GhStore *store, const gchar *room_id,
                                        const gchar *event_id, GError **error);
 
+/* Store-side Buzz restore and ancestry. The caller must reverify raw_json
+ * before presentation (including deriving a parent for old NULL rows).
+ * Scoped to a persisted managed room; hidden originals are available for
+ * verification, but must not be displayed while hidden. */
+typedef struct {
+  gchar *event_id, *raw_json, *body, *thread_parent;
+  gint64 created_at, expires_at, seq;
+  gboolean hidden;
+} GhStoreNip29BuzzMessage;
+
+void gh_store_nip29_buzz_message_free(GhStoreNip29BuzzMessage *message);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(GhStoreNip29BuzzMessage, gh_store_nip29_buzz_message_free)
+GhStoreNip29BuzzMessage *gh_store_nip29_get_buzz_message(GhStore *store, gint64 room,
+                                                      const gchar *event_id, GError **error);
+/* Direct children ordered by event id; pass the last id as after_id to page.
+ * limit is 1..1000. An empty array is success. */
+GPtrArray *gh_store_nip29_list_buzz_children(GhStore *store, gint64 room, const gchar *parent_id,
+                                            const gchar *after_id, guint limit,
+                                            gboolean *out_more, GError **error);
+
 #define GH_TYPE_STORE_NIP29 (gh_store_nip29_get_type())
 G_DECLARE_FINAL_TYPE(GhStoreNip29, gh_store_nip29, GH, STORE_NIP29, GObject)
 

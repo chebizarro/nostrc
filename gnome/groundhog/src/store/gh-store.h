@@ -537,6 +537,7 @@ typedef struct {
    * attachments this message carries, NULL-terminated, or NULL. A decrypted
    * copy in the media cache is bound to them (gh-store-media.h). */
   const gchar *const *media_ids;
+  const gchar *buzz_thread_parent;   /* verified lowercase event id, or NULL */
 } GhStoreMessage;
 
 typedef enum {
@@ -580,6 +581,7 @@ typedef struct {
   gboolean has_mls_epoch;
   guint64 mls_epoch;
   const gchar *const *media_ids;
+  const gchar *buzz_thread_parent;   /* verified lowercase event id, or NULL */
 } GhStoreOutgoing;
 
 /* 128 random bits as 32 lowercase hex characters. */
@@ -825,7 +827,7 @@ gboolean gh_store_checkpoint(GhStore *store, GError **error);
  * Ordered, append-only migrations; each runs in one transaction that also
  * records it in schema_migrations and sets PRAGMA user_version. A store with
  * a higher user_version is refused (NEWER_SCHEMA). */
-#define GH_STORE_SCHEMA_VERSION 15
+#define GH_STORE_SCHEMA_VERSION 16
 
 typedef struct {
   gint version;

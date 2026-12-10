@@ -90,6 +90,89 @@ column_text(sqlite3_stmt *stmt, int column)
   return text ? g_strdup((const gchar *)text) : NULL;
 }
 
+void
+gh_store_nip29_buzz_message_free(GhStoreNip29BuzzMessage *m)
+{
+  g_free(m->event_id);
+  g_free(m->raw_json);
+  g_free(m->body);
+  g_free(m->thread_parent);
+  g_free(m);
+}
+
+static GhStoreNip29BuzzMessage *
+buzz_message_row(sqlite3_stmt *stmt)
+{
+  GhStoreNip29BuzzMessage *m = g_new0(GhStoreNip29BuzzMessage, 1);
+  m->event_id = column_text(stmt, 0);
+  m->raw_json = column_text(stmt, 1);
+  m->body = column_text(stmt, 2);
+  m->thread_parent = column_text(stmt, 3);
+  m->created_at = sqlite3_column_int64(stmt, 4);
+  m->expires_at = sqlite3_column_int64(stmt, 5);
+  m->seq = sqlite3_column_int64(stmt, 6);
+  m->hidden = sqlite3_column_int(stmt, 7);
+  return m;
+}
+
+#define BUZZ_MESSAGES "SELECT m.backend_msg_id,m.raw_json,m.body,m.buzz_thread_parent," \
+  "m.created_at,m.expires_at,m.seq,m.social_hidden FROM messages m " \
+  "WHERE m.conversation_id=?1 AND EXISTS(SELECT 1 FROM nip29_groups g " \
+  "JOIN buzz_workspaces w USING(relay_url) WHERE g.conversation_id=?1) "
+
+GhStoreNip29BuzzMessage *
+gh_store_nip29_get_buzz_message(GhStore *store, gint64 room, const gchar *id, GError **error)
+{
+  sqlite3_stmt *stmt = prepare(store, BUZZ_MESSAGES "AND m.backend_msg_id=?2", error);
+  GhStoreNip29BuzzMessage *message = NULL;
+  if (!stmt)
+    return NULL;
+  BIND(sqlite3_bind_int64(stmt, 1, room));
+  BIND(bind_text(stmt, 2, id));
+  gboolean row;
+  if (step_row(store, stmt, &row, "Restoring a Buzz message", error) && row)
+    message = buzz_message_row(stmt);
+fail:
+  sqlite3_finalize(stmt);
+  return message;
+}
+
+GPtrArray *
+gh_store_nip29_list_buzz_children(GhStore *store, gint64 room, const gchar *parent,
+                                const gchar *after, guint limit, gboolean *more, GError **error)
+{
+  if (more)
+    *more = FALSE;
+  if (!parent || !*parent || limit == 0 || limit > MAX_PAGE) {
+    g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_INVALID, "Invalid Buzz ancestry query");
+    return NULL;
+  }
+  g_autoptr(GPtrArray) messages = g_ptr_array_new_with_free_func((GDestroyNotify) gh_store_nip29_buzz_message_free);
+  sqlite3_stmt *stmt = prepare(store, BUZZ_MESSAGES
+    "AND m.buzz_thread_parent=?2 AND m.backend_msg_id>?3 ORDER BY m.backend_msg_id LIMIT ?4", error);
+  if (!stmt)
+    return NULL;
+  BIND(sqlite3_bind_int64(stmt, 1, room));
+  BIND(bind_text(stmt, 2, parent));
+  BIND(bind_text(stmt, 3, after ? after : ""));
+  BIND(sqlite3_bind_int(stmt, 4, limit + 1));
+  for (;;) {
+    gboolean row;
+    if (!step_row(store, stmt, &row, "Listing Buzz thread children", error))
+      goto fail;
+    if (!row || messages->len == limit) {
+      if (more)
+        *more = row;
+      sqlite3_finalize(stmt);
+      return g_steal_pointer(&messages);
+    }
+    g_ptr_array_add(messages, buzz_message_row(stmt));
+  }
+fail:
+  sqlite3_finalize(stmt);
+  return NULL;
+}
+
 static gboolean
 invalid(GError **error, const gchar *message)
 {

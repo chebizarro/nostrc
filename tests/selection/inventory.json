@@ -3792,6 +3792,28 @@
       "requirement": "blocking",
       "runtime_inputs": []
     },
+    "groundhog.buzz_store": {
+      "build_targets": [
+        "test-groundhog-buzz-store"
+      ],
+      "cost": "ordinary",
+      "ctest_tests": {
+        "groundhog.linux": [
+          "groundhog-buzz-store"
+        ]
+      },
+      "expected_outcome": "pass",
+      "kind": "ctest",
+      "nodes": [
+        "execution.groundhog",
+        "groundhog.store"
+      ],
+      "profiles": [
+        "groundhog.linux"
+      ],
+      "requirement": "blocking",
+      "runtime_inputs": []
+    },
     "groundhog.model_conversations": {
       "build_targets": [
         "test-groundhog-conversations"
