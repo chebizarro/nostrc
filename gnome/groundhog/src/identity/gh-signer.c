@@ -265,6 +265,7 @@ gh_signer_declared_permissions(void)
     "sign_event:24242", "sign_event:27001", "sign_event:27235", "sign_event:30443",
     "sign_event:40003",
     "sign_event:41010", "sign_event:41011", "sign_event:41012",
+    "sign_event:45001", "sign_event:45002", "sign_event:45003",
     "nip04_decrypt", "nip44_encrypt", "nip44_decrypt", NULL
   };
   return tokens;

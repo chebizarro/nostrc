@@ -56,7 +56,7 @@ set(GROUNDHOG_DATA ${CMAKE_CURRENT_SOURCE_DIR}/data)
 set(GROUNDHOG_BLUEPRINTS
   gh-window gh-sidebar-page gh-content-page gh-onboarding-view gh-onboarding-row gh-account-ui
   gh-buzz-workspaces-page gh-buzz-workspace-page gh-buzz-add-dialog gh-buzz-invite-dialog
-  gh-buzz-new-channel-dialog gh-buzz-channel-settings-page
+  gh-buzz-new-channel-dialog gh-buzz-channel-settings-page gh-buzz-forum-page
   gh-nip46-pair-dialog
   gh-conversation-row gh-shortcuts-window
   gh-conversation-section gh-timeline-row
@@ -2278,7 +2278,7 @@ if (TARGET groundhog-nip29 AND TARGET groundhog-store AND TARGET groundhog-auth-
     src/nip29/gh-nip29-group-list.c src/store/gh-store-nip29.c
     src/buzz/gh-buzz-service.c src/buzz/gh-buzz-workspace.c src/buzz/gh-buzz-http.c src/buzz/gh-buzz-edit.c
     src/buzz/gh-buzz-dm.c src/buzz/gh-buzz-presence.c src/buzz/gh-buzz-admin.c
-    src/buzz/gh-buzz-read-state.c)
+    src/buzz/gh-buzz-read-state.c src/buzz/gh-buzz-forum.c)
   add_library(groundhog-nip29-service STATIC ${GROUNDHOG_NIP29_SERVICE_SOURCES})
   target_include_directories(groundhog-nip29-service PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nip29 ${CMAKE_CURRENT_SOURCE_DIR}/src/store)
@@ -2334,6 +2334,9 @@ if (TARGET groundhog-nip29 AND TARGET groundhog-store AND TARGET groundhog-auth-
     if (NOT GROUNDHOG_WITHOUT_TOR)
       add_test(NAME groundhog-buzz-admin COMMAND test-groundhog-nip29-service -r /groundhog/buzz-admin)
       add_test(NAME groundhog-buzz-service COMMAND test-groundhog-nip29-service -r /groundhog/buzz-service)
+      add_test(NAME groundhog-buzz-forum COMMAND test-groundhog-nip29-service -r /groundhog/buzz-forum)
+      set_tests_properties(groundhog-buzz-forum PROPERTIES TIMEOUT 60
+        ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals,fatal-warnings")
       add_test(NAME groundhog-buzz-workflow COMMAND test-groundhog-nip29-service -r /groundhog/buzz-workflow)
       set_tests_properties(groundhog-buzz-workflow PROPERTIES TIMEOUT 30
         ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals,fatal-warnings")
@@ -3039,6 +3042,7 @@ if (TARGET groundhog-nip29-service AND TARGET groundhog-conversation-ui AND
     # Beside gh-send-ui.c (G13), whose delegate it sets.
     add_library(groundhog-buzz-ui STATIC src/ui/gh-buzz-ui.c
       src/ui/gh-buzz-dm-ui.c src/ui/gh-buzz-presence-ui.c src/ui/gh-buzz-thread-ui.c
+      src/ui/gh-buzz-forum-ui.c
       src/ui/gh-buzz-edit-ui.c src/ui/gh-buzz-search-ui.c src/ui/gh-buzz-admin-ui.c
       src/ui/gh-buzz-read-state-ui.c)
     target_link_libraries(groundhog-buzz-ui PUBLIC groundhog-group-ui)

@@ -750,6 +750,8 @@ struct _GhContentPage {
   AdwBanner *call_banner;
   GtkStack *content_stack;
   AdwBin *conversation_slot;
+  GtkStack *conversation_views;
+  GtkWidget *conversation_view, *forum_view;
   GhComposer *composer;
   gchar *default_title;
 };
@@ -838,14 +840,33 @@ gh_content_page_set_view(GhContentPage *self, GtkWidget *view)
   g_return_if_fail(GH_IS_CONTENT_PAGE(self));
   g_return_if_fail(GTK_IS_WIDGET(view));
   g_return_if_fail(adw_bin_get_child(self->conversation_slot) == NULL);
-  adw_bin_set_child(self->conversation_slot, view);
+  self->conversation_view = view;
+  self->conversation_views = GTK_STACK(gtk_stack_new());
+  gtk_stack_set_hhomogeneous(self->conversation_views, FALSE);
+  gtk_stack_set_vhomogeneous(self->conversation_views, FALSE);
+  gtk_stack_add_child(self->conversation_views, view);
+  adw_bin_set_child(self->conversation_slot, GTK_WIDGET(self->conversation_views));
+}
+
+void
+gh_content_page_set_forum_view(GhContentPage *self, GtkWidget *view)
+{
+  if (!self->conversation_views || view == self->forum_view)
+    return;
+  if (self->forum_view)
+    gtk_stack_remove(self->conversation_views, self->forum_view);
+  self->forum_view = view;
+  if (view)
+    gtk_stack_add_child(self->conversation_views, view);
+  gtk_stack_set_visible_child(self->conversation_views, view ? view : self->conversation_view);
+  gtk_widget_set_visible(GTK_WIDGET(self->composer), view == NULL);
 }
 
 GtkWidget *
 gh_content_page_get_view(GhContentPage *self)
 {
   g_return_val_if_fail(GH_IS_CONTENT_PAGE(self), NULL);
-  return adw_bin_get_child(self->conversation_slot);
+  return self->conversation_view;
 }
 
 void
@@ -867,10 +888,10 @@ gboolean
 gh_content_page_focus_conversation(GhContentPage *self)
 {
   g_return_val_if_fail(GH_IS_CONTENT_PAGE(self), FALSE);
-  GtkWidget *view = adw_bin_get_child(self->conversation_slot);
+  GtkWidget *view = self->forum_view ? self->forum_view : self->conversation_view;
   if (!view || !gh_content_page_get_conversation_shown(self))
     return FALSE;
-  if (!gh_composer_get_disabled_reason(self->composer) &&
+  if (!self->forum_view && !gh_composer_get_disabled_reason(self->composer) &&
       gtk_widget_grab_focus(GTK_WIDGET(self->composer)))
     return TRUE;
   return gtk_widget_grab_focus(view);

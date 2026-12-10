@@ -4,6 +4,7 @@
 #include "gh-buzz-admin-ui.h"
 #include "gh-buzz-admin.h"
 #include "gh-buzz-thread-ui.h"
+#include "gh-buzz-forum-ui.h"
 #include "gh-buzz-edit-ui.h"
 #include "gh-buzz-read-state-ui.h"
 #include "gh-store-buzz.h"
@@ -29,6 +30,7 @@ typedef struct {
   GhNip29Room *room;
   GhBuzzWorkspace *room_workspace, *ephemeral;
   gboolean read_focused;
+  GtkWidget *forum; /* owned by the content page */
 } Ui;
 
 typedef struct {
@@ -320,7 +322,8 @@ sync_channel_read(GhWindow *window)
     return;
   GhMessage *anchor = gh_conversation_lookup_message(conversation, row->latest_id);
   if (anchor && gh_message_is_signed(anchor) && !gh_message_get_buzz_root(anchor) &&
-      channel_anchor_displayed(window, anchor))
+      (ui->forum ? gh_buzz_forum_ui_anchor_displayed(ui->forum, row->latest_id)
+                 : channel_anchor_displayed(window, anchor)))
     gh_buzz_workspace_mark_through(ui->room_workspace, channel, NULL, row->latest_id);
 }
 
@@ -479,6 +482,12 @@ clear_room(GhWindow *window)
 {
   Ui *ui = ui_of(window);
   if (ui->room) {
+    if (ui->forum) {
+      GtkAdjustment *scroll = gh_buzz_forum_ui_get_adjustment(ui->forum);
+      g_signal_handlers_disconnect_by_func(scroll, sync_channel_read, window);
+      ui->forum = NULL;
+      gh_content_page_set_forum_view(gh_window_get_content(window), NULL);
+    }
     close_edit_dialog(ui);
     g_autoptr(AdwDialog) dialog = g_weak_ref_get(&ui->dialog);
     if (dialog && (g_object_get_data(G_OBJECT(dialog), "gh-workspace-thread-dialog") ||
@@ -524,6 +533,14 @@ gh_buzz_ui_open_room(GhWindow *window, GhBuzzWorkspace *workspace, GhNip29Room *
   g_signal_connect_object(room, "notify::buzz-access", G_CALLBACK(sync_room), window, G_CONNECT_SWAPPED);
   g_signal_connect_object(room, "notify::buzz-read-only", G_CALLBACK(sync_room), window, G_CONNECT_SWAPPED);
   g_signal_connect_object(workspace, "notify::state", G_CALLBACK(sync_room), window, G_CONNECT_SWAPPED);
+  if (gh_nip29_room_get_buzz_forum(room)) {
+    ui->forum = gh_buzz_forum_ui_new(window, workspace, room, conversation);
+    GtkAdjustment *scroll = gh_buzz_forum_ui_get_adjustment(ui->forum);
+    g_signal_connect_object(scroll, "changed", G_CALLBACK(sync_channel_read), window, G_CONNECT_SWAPPED);
+    g_signal_connect_object(scroll, "value-changed", G_CALLBACK(sync_channel_read), window, G_CONNECT_SWAPPED);
+    gh_content_page_set_forum_view(gh_window_get_content(window), ui->forum);
+    g_object_unref(ui->forum);
+  }
   gh_window_open_panel_item(window, G_OBJECT(conversation));
   sync_room(window);
 }

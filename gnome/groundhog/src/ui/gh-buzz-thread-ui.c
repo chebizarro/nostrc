@@ -1,4 +1,5 @@
 #include "gh-buzz-thread-ui.h"
+#include "gh-buzz-forum-ui.h"
 #include "gh-buzz-read-state-ui.h"
 #include "gh-store-buzz.h"
 
@@ -68,7 +69,9 @@ sync_composer(ThreadPane *pane)
   gboolean direct = g_str_equal(pane->parent, pane->root);
   gboolean allowed = pane->root_available && gh_nip29_room_get_buzz_access(pane->room) &&
     !gh_nip29_room_get_buzz_read_only(pane->room);
-  gtk_label_set_text(pane->target, direct ? _("Reply to the thread") : _("Reply to the selected message"));
+  gboolean forum = gh_nip29_room_get_buzz_forum(pane->room);
+  gtk_label_set_text(pane->target, direct ? (forum ? _("Comment on the post") : _("Reply to the thread"))
+                                         : _("Reply to the selected message"));
   gtk_widget_set_sensitive(GTK_WIDGET(pane->draft), allowed);
   gtk_widget_set_sensitive(GTK_WIDGET(pane->broadcast), allowed && direct);
   gtk_widget_set_sensitive(pane->send, allowed && *gtk_editable_get_text(GTK_EDITABLE(pane->draft)));
@@ -108,7 +111,9 @@ append_message(ThreadPane *pane, GhMessage *message, AdwDialog *dialog)
   gtk_label_set_selectable(body, TRUE);
   g_object_bind_property(message, "body", body, "label", G_BINDING_SYNC_CREATE);
   gtk_box_append(GTK_BOX(box), GTK_WIDGET(body));
-  if (gh_message_is_self(message)) {
+  if (gh_nip29_room_get_buzz_forum(pane->room))
+    gtk_box_append(GTK_BOX(box), gh_buzz_forum_ui_message_controls(pane->room, message, TRUE));
+  else if (gh_message_is_self(message)) {
     GtkLabel *delivery = plain_label(gh_message_status_get_label(gh_message_get_status(message)));
     gtk_widget_add_css_class(GTK_WIDGET(delivery), "dim-label");
     gtk_box_append(GTK_BOX(box), GTK_WIDGET(delivery));
@@ -340,7 +345,8 @@ gh_buzz_thread_ui_new(GhNip29Room *room, GhConversation *conversation, const gch
                       GhBuzzWorkspace *workspace, GtkWindow *window)
 {
   AdwDialog *dialog = ADW_DIALOG(adw_dialog_new());
-  adw_dialog_set_title(dialog, _("Thread"));
+  gboolean forum = gh_nip29_room_get_buzz_forum(room);
+  adw_dialog_set_title(dialog, forum ? _("Post") : _("Thread"));
   adw_dialog_set_content_width(dialog, 440);
   adw_dialog_set_content_height(dialog, 500);
   ThreadPane *pane = g_new0(ThreadPane, 1);
@@ -396,12 +402,13 @@ gh_buzz_thread_ui_new(GhNip29Room *room, GhConversation *conversation, const gch
   gtk_accessible_update_property(GTK_ACCESSIBLE(pane->draft), GTK_ACCESSIBLE_PROPERTY_LABEL, _("Thread reply"), -1);
   gtk_widget_set_hexpand(GTK_WIDGET(pane->draft), TRUE);
   gtk_box_append(GTK_BOX(input), GTK_WIDGET(pane->draft));
-  pane->send = gtk_button_new_with_mnemonic(_("_Send Reply"));
+  pane->send = gtk_button_new_with_mnemonic(forum ? _("_Send Comment") : _("_Send Reply"));
   gtk_widget_set_name(pane->send, "thread_send");
   gtk_widget_add_css_class(pane->send, "suggested-action");
   gtk_box_append(GTK_BOX(input), pane->send);
   gtk_box_append(GTK_BOX(composer), input);
   pane->broadcast = GTK_CHECK_BUTTON(gtk_check_button_new_with_mnemonic(_("Also Send to _Channel")));
+  gtk_widget_set_visible(GTK_WIDGET(pane->broadcast), !forum);
   gtk_box_append(GTK_BOX(composer), GTK_WIDGET(pane->broadcast));
   pane->send_status = plain_label("");
   gtk_widget_set_visible(GTK_WIDGET(pane->send_status), FALSE);
@@ -417,5 +424,7 @@ gh_buzz_thread_ui_new(GhNip29Room *room, GhConversation *conversation, const gch
   g_signal_connect_object(room, "buzz-projection-changed", G_CALLBACK(refresh), dialog, G_CONNECT_SWAPPED);
   g_signal_connect(dialog, "closed", G_CALLBACK(gh_buzz_thread_ui_cancel), NULL);
   refresh(dialog);
+  if (forum)
+    load_clicked(pane->load, dialog);
   return dialog;
 }

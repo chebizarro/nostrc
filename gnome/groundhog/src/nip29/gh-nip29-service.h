@@ -390,6 +390,11 @@ gboolean gh_nip29_room_load_thread_finish(GhNip29Room *, GAsyncResult *, GError 
 GhNip29Op *gh_nip29_room_send_thread_reply(GhNip29Room *, const gchar *root, const gchar *parent,
                                            const gchar *text, gboolean broadcast, GError **);
 gboolean gh_nip29_room_get_buzz_read_only(GhNip29Room *);
+gboolean gh_nip29_room_get_buzz_forum(GhNip29Room *);
+GhNip29Op *gh_nip29_room_forum_post(GhNip29Room *, const gchar *body, GError **);
+GhNip29Op *gh_nip29_room_forum_delete(GhNip29Room *, const gchar *id, GError **);
+gboolean gh_nip29_room_forum_tally(GhNip29Room *, const gchar *target, gint64 *tally, gint *own);
+GhNip29Op *gh_nip29_room_forum_vote(GhNip29Room *, const gchar *target, gint direction, GError **);
 /* Only returns snapshots from an admitted, currently accessible managed room. */
 NostrEvent *gh_nip29_room_dup_buzz_snapshot(GhNip29Room *, gint kind);
 const gchar *gh_nip29_room_get_buzz_role(GhNip29Room *, const gchar *pubkey);
