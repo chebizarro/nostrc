@@ -76,6 +76,19 @@ static hs_settlement *create(const handlers *h)
 const fips_settle_table *hs_settle_view(const handlers *h)
 { return h->settlement ? &h->settlement->table : NULL; }
 
+bool hs_settle_expected(const handlers *h, const fips_settle_pair *pair, fips_node_addr *peer)
+{
+    const fips_settle_table *t = hs_settle_view(h);
+    if (!t) return false;
+    const fips_settle_links *links = fips_settle_table_links(t);
+    fips_settle_placement p = fips_settle_place(links, pair, UINT64_MAX, NULL, NULL);
+    if (!p.has_expected) return false;
+    const fips_settle_held *held = fips_settle_table_held(t, &p.expected);
+    if (!held || !fips_settle_place(links, pair, held->link, NULL, NULL).on_link) return false;
+    *peer = p.expected;
+    return true;
+}
+
 bool hs_settle_on_link(const handlers *h, const fips_settle_pair *pair, uint64_t link)
 {
     const fips_settle_table *t = hs_settle_view(h);

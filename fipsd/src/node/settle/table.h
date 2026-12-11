@@ -35,6 +35,9 @@ typedef enum hs_settle_result {
 hs_settle_result hs_settle_run(handlers *, const fips_settle_input *, fips_instant,
     const fips_node_addr *protect, const hs_settle_effects *);
 const fips_settle_table *hs_settle_view(const handlers *);
+/* A rate-limit hint, never authentication: only a currently held,
+ * attributed path may name the expected peer. */
+bool hs_settle_expected(const handlers *, const fips_settle_pair *, fips_node_addr *);
 bool hs_settle_on_link(const handlers *, const fips_settle_pair *, uint64_t link);
 bool hs_settle_uses(const handlers *, const fips_settle_pair *, uint64_t except);
 hs_settle_result hs_settle_close(handlers *, fips_instant, const hs_settle_effects *);

@@ -72,6 +72,12 @@ static fips_instant fixture_now(void *ctx)
 }
 void hf_advance(handshake_fixture *f, uint64_t ms)
 { (void)atomic_fetch_add(&f->clock_offset_ms, ms); }
+static void record_close(fipsd_transport *t, const fips_transport_addr *addr)
+{
+    assert(active->server == t);
+    active->last_closed = *addr;
+    ++active->closed;
+}
 void hf_init(handshake_fixture *f) { hf_init_with(f, NULL); }
 void hf_init_with(handshake_fixture *f, void (*tune)(fipsd_node_handlers_config *, const fipsd_config *))
 {
@@ -98,6 +104,9 @@ void hf_init_with(handshake_fixture *f, void (*tune)(fipsd_node_handlers_config 
     f->client = fipsd_loopback_transport_create(f->net, (fips_transport_id){1}, "client", "loop:client", 1280);
     f->alternate = fipsd_loopback_transport_create(f->net, (fips_transport_id){1}, "alternate", "loop:alternate", 1280);
     assert(f->server && f->client && f->alternate);
+    f->server_ops = *f->server->ops;
+    f->server_ops.close_connection = record_close;
+    f->server->ops = &f->server_ops;
     assert(fipsd_transport_register(fipsd_node_transports(f->node), f->server) == 0);
     f->wire = go_channel_create(1024); f->received = go_channel_create(16);
     f->completed = go_channel_create(16); f->commands_done = go_channel_create(1);

@@ -491,13 +491,31 @@ bool hs_disconnect(handlers *h, const fips_node_addr *peer, fips_fmp_disconnect_
     if (c) { fipsd_peer_retry_init(&c->retry); c->used = false; }
     return any;
 }
+/* A refused authenticated arrival can release its carrier only when
+ * nothing else uses it. A probing Bundle path is also a host reservation
+ * even though it does not qualify for the established IK rate bucket. */
+static void close_refused_arrival(handlers *h, fipsd_transport *t, const fips_settle_pair *pair)
+{
+    if (!t->ops->close_connection || hs_settle_uses(h, pair, UINT64_MAX) ||
+        fipsd_peer_table_endpoint(h->peers->table, pair->transport, &pair->addr)) return;
+    for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
+        const peer_rec *r = &h->recs[i];
+        if (r->used && r->path_live &&
+            fips_path_set_find(&r->path->set, pair->transport, &pair->addr) != FIPS_PATH_NONE)
+            return;
+    }
+    t->ops->close_connection(t, &pair->addr);
+}
+
 static bool msg1(handlers *h, fipsd_transport *t, const fips_transport_addr *from, uint8_t *frame, size_t len)
 {
     ++h->counters.hs_msg1;
     fips_instant now = hs_now(h);
-    fipsd_active_peer *at_endpoint = fipsd_peer_table_endpoint(h->peers->table, t->id, from);
+    fips_settle_pair pair = {t->id, *from};
+    fips_node_addr expected;
+    bool has_expected = hs_settle_expected(h, &pair, &expected);
     fips_pending_handshake slot = {0};
-    fips_msg1_result admitted = fips_handshake_start(&h->hs_limiter, at_endpoint ? FIPS_MSG1_ESTABLISHED : FIPS_MSG1_STRANGER, now, &slot);
+    fips_msg1_result admitted = fips_handshake_start(&h->hs_limiter, has_expected ? FIPS_MSG1_ESTABLISHED : FIPS_MSG1_STRANGER, now, &slot);
     if (admitted != FIPS_MSG1_ADMIT) { ++h->counters.hs_rate_limited; return false; }
     bool ok = false;
     fips_fmp_ik_msg1 token = {0};
@@ -505,13 +523,18 @@ static bool msg1(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
     fipsd_peer_ticket ticket = {0};
     bool has_ticket = false;
     fips_rekey_index_lease lease = {0};
-    if (!t->accept_connections && !at_endpoint) { ++h->counters.hs_rejected; goto out; }
+    if (!t->accept_connections && !has_expected) { ++h->counters.hs_rejected; goto out; }
     if (!fips_fmp_rekey_read_msg1(&h->local, frame, len, &token)) { ++h->counters.hs_failed; goto out; }
     fips_peer_identity identity;
     if (!hs_peer_identity(h, &token.proof.remote, &identity) || !memcmp(identity.node_addr.bytes, h->me.bytes, 16)) { ++h->counters.hs_rejected; goto out; }
     /* IK authenticates the normalized identity, not freshness. Admission must
      * precede even same-epoch rekey/rebind and restart classification effects. */
+    if (has_expected && memcmp(expected.bytes, identity.node_addr.bytes, sizeof(expected.bytes))) {
+        ++h->counters.hs_rejected;
+        goto out; /* The established pair remains owned by its peer. */
+    }
     if (!hs_acl_authorize(h, &identity, "inbound_handshake")) {
+        close_refused_arrival(h, t, &pair);
         hs_notice(h, FIPSD_NOTICE_HANDSHAKE_FAILED, &identity.node_addr, NULL, 0); goto out;
     }
     peer_rec *rec = hs_rec_find(h, &identity.node_addr);
@@ -534,14 +557,18 @@ static bool msg1(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
     if (rec && restart_seen(h, &rec->addr, &token, now)) { ++h->counters.hs_rejected; goto out; }
     if (!rec) {
         has_ticket = fipsd_peer_table_reserve(h->peers->table, t->id, &ticket) == FIPSD_ADMIT_OK;
-        if (!has_ticket) { ++h->counters.hs_rejected; METRIC(h, handshake, max_peers); goto out; }
+        if (!has_ticket) {
+            ++h->counters.hs_rejected; METRIC(h, handshake, max_peers);
+            close_refused_arrival(h, t, &pair); goto out;
+        }
     }
-    fips_settle_read read = {.peer = identity.node_addr, .from = {t->id, *from}, .bytes = {frame, len}};
+    fips_settle_read read = {.peer = identity.node_addr, .from = pair, .bytes = {frame, len}};
     memcpy(read.epoch, token.proof.epoch, sizeof(read.epoch));
     memcpy(read.ephemeral, token.proof.ephemeral, sizeof(read.ephemeral));
     handshake_plan plan = {.h = h, .arrival = read.from};
     fips_settle_input input = {.kind = FIPS_SETTLE_IN_MSG1, .data.msg1 = {.read = read, .reachable = true}};
-    if (!settle(&plan, &input, now, NULL) || plan.rejected) goto out;
+    if (!settle(&plan, &input, now, NULL)) goto out;
+    if (plan.rejected) { close_refused_arrival(h, t, &pair); goto out; }
     bool replacing = false;
     if (plan.rekey && rec) {
         link_exec_result r = {0};

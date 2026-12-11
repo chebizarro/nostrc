@@ -21,6 +21,9 @@ typedef struct handshake_fixture {
     handlers *h;
     GoSwap *configs;
     fipsd_transport *server, *client, *alternate;
+    fipsd_transport_ops server_ops;
+    fips_transport_addr last_closed;
+    size_t closed;
     GoChannel *wire, *received, *completed, *commands_done;
     fips_secp *secp;
     fips_identity *id;
