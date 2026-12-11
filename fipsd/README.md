@@ -3960,6 +3960,14 @@ errno from upstream's table (`-EADDRINUSE`, `-EADDRNOTAVAIL`, `-EMFILE`,
 a daemon not speaking the protocol). bech32 npub conversion and the flat JSON
 reader are in the library itself. `examples/native-echo.c` and
 `examples/native-send.c` are the two how-to programs in C.
+On macOS and FreeBSD, libfipsnative asks for fipsd's lossless stream framing
+on both connect and listen. The pinned Rust daemon has no framing negotiation:
+it refuses the extension before dispatch. The library retries once on the
+same setup socket, without `framing`, only for that specific descriptor-free
+`EINVAL` reply. Other errors are returned unchanged. The flow descriptor's
+`SO_TYPE` still governs I/O; this does not add lossless delivery to Rust's BSD
+datagram transport.
+
 
 **Tests** (`ctest -R '^FipsdNative'`, no sleeps): `FipsdNativeProtocolTest`
 (parse vectors, errno table, exact reply/arrival byte layouts, clip, line cap),

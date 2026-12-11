@@ -88,6 +88,12 @@ nostrc-8hvs6.2: fipsd stays 0.1.0 Unreleased; relay-backed rendezvous, private d
 
 # Component Version Manifest
 
+nostrc-f66sr.13.1: libfipsnative stays **0.1.0 Unreleased** (PATCH-class
+client compatibility). A strict Rust native listener's explicit rejection
+of the BSD-only framing parameter allows one retry without it; fipsd's
+lossless framed flow is unchanged. No exported API/ABI, daemon, mesh wire,
+numeric version, release or tag change.
+
 nostrc-f66sr.13: libfips-core stays **0.1.0 Unreleased**; the eligible IK
 responder-pending replacement, RTT quantization and cached bond address fold
 into the unreleased core (additive abandonment value and machine layout

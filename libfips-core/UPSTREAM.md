@@ -83,7 +83,7 @@ implemented path messages; it does not assign new codes.
   `nostrc-f66sr.13.1`, not evidence of a settlement or codec defect.
   The CI gate is unchanged; it has not been excluded or softened.
 
-### Qualification and remaining gates
+### Initial pin-bump qualification
 
 | Local qualification | Result |
 | --- | --- |
@@ -1184,9 +1184,10 @@ These are tracking-ready notes, **not** reports already submitted upstream:
   `"framing":"stream"` (C-only) answered on macOS/FreeBSD with an `AF_UNIX
   SOCK_STREAM` pair carrying a 4-byte big-endian length before each datagram,
   whose writer parks on writability (`fipsd/README.md`, "Lossless delivery to
-  a slow client"). Upstream's daemon ignores the field (its params structs have
-  no `deny_unknown_fields`) and libfipsnative then uses its datagram pair, and
-  upstream's client never sends it, so both directions interoperate unchanged.
+  a slow client"). Older Rust daemons ignored the field. Since `d8b9d647`
+  the Rust daemon rejects unknown parameters; libfipsnative retries once on
+  the same setup socket only for the exact pre-dispatch unknown-framing
+  rejection (`nostrc-f66sr.13.1`). Rust's client still never sends it.
   Proposal: adopt the same field and framing in the daemon and in
   `fips::native::client` (reading the kind off `SO_TYPE`, as libfipsnative
   does), defaulting to stream on macOS and FreeBSD. Also stale:
