@@ -73,7 +73,10 @@ int main(int argc,char **argv)
     fipsd_runtime_config rc;fipsd_runtime_config_default(&rc);rc.workers=2;rc.handle_signals=false;
     fipsd_runtime *rt=fipsd_runtime_create(&rc);assert(rt);
     assert(!fipsd_runtime_register(rt,fipsd_node_subsystem(f.node)));
-    assert(!fipsd_runtime_register(rt,&service.subsystem)); assert(!fipsd_runtime_start(rt));
+    assert(!fipsd_runtime_register(rt,&service.subsystem));
+    /* No transport: the node start is fatal (upstream 6e44e88b), so the TUN
+     * service after it never starts and never opens the device. */
+    assert(fipsd_runtime_start(rt)==(ready?0:-1));
     f.done=go_channel_create(3);assert(f.done);
     if (ready) {
         assert(f.opened==1);
@@ -88,7 +91,7 @@ int main(int argc,char **argv)
         assert(outgoing[3]==30 && outgoing[4]==0x60 && outgoing[43]==9);
         for (unsigned i=0;i<3;++i) {void *value;assert(!go_channel_receive(f.done,&value) && value==&f);}
     } else assert(!f.opened && fipsd_tun_status_read(f.tun).state==FIPSD_TUN_WAITING);
-    fipsd_runtime_shutdown(rt);assert(fipsd_runtime_run(rt)==FIPSD_RUN_OK);
+    fipsd_runtime_shutdown(rt);assert(fipsd_runtime_run(rt)==(ready?FIPSD_RUN_OK:-1));
     assert(f.closed==f.opened);
     fipsd_runtime_destroy(rt);fipsd_tun_destroy(f.tun);fipsd_node_destroy(f.node);
     fipsd_loopback_transport_destroy(transport);fipsd_loopback_network_destroy(net);go_swap_free(configs);

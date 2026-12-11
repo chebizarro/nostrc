@@ -67,10 +67,12 @@ int main(int argc, char **argv)
     fipsd_subsystem *subsystem = fipsd_node_subsystem(node); assert(subsystem);
     fipsd_runtime_config rcfg; fipsd_runtime_config_default(&rcfg); rcfg.workers = 2; rcfg.handle_signals = false;
     fipsd_runtime *rt = fipsd_runtime_create(&rcfg); assert(rt);
-    assert(fipsd_runtime_register(rt, subsystem) == 0 && fipsd_runtime_start(rt) == 0);
+    /* A required child that fails makes the start fatal (nostrc-qtpj9.9):
+     * what came up is torn down and the runtime start fails. */
+    assert(fipsd_runtime_register(rt, subsystem) == 0 && fipsd_runtime_start(rt) == (failed_identity ? -1 : 0));
     GoRefPtr status = fipsd_node_status_load(fipsd_node_status_slot(node)); assert(status.ptr);
     fipsd_node_status *st = status.ptr;
-    assert(st->state == (failed_identity ? FIPSD_NODE_FAILED : FIPSD_NODE_DEGRADED));
+    assert(st->state == (failed_identity ? FIPSD_NODE_STOPPED : FIPSD_NODE_DEGRADED));
     assert(st->ready == !failed_identity);
     go_refptr_release(&status);
     assert(fipsd_transport_register(registry, &transport) == -1);
@@ -85,7 +87,7 @@ int main(int argc, char **argv)
         event->id = transport.id; event->kind = FIPSD_TRANSPORT_PACKET;
         assert(go_channel_send(fake.events, event) == 0);
     } else fipsd_runtime_shutdown(rt);
-    assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
+    assert(fipsd_runtime_run(rt) == (failed_identity ? -1 : FIPSD_RUN_OK));
     assert(!fail_handler || fake.accepted == 64);
     assert(fake.started == (failed_identity ? 0u : 1u) && fake.stopped == fake.started);
     status = fipsd_node_status_load(fipsd_node_status_slot(node));

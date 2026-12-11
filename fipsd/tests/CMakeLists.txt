@@ -179,19 +179,21 @@ add_dependencies(fipsd_tests fipsd_node_lifecycle_test fipsd_node_workers_test
   fipsd_node_netmon_test fipsd_node_context_test)
 add_test(NAME FipsdNodeLifecycleTest COMMAND fipsd_node_lifecycle_test)
 add_test(NAME FipsdNodeLifecycleFailureTest COMMAND fipsd_node_lifecycle_test failure)
+add_test(NAME FipsdNodeLifecycleDrainTest COMMAND fipsd_node_lifecycle_test drain)
 add_test(NAME FipsdNodeWorkersTest COMMAND fipsd_node_workers_test)
 add_test(NAME FipsdNodeNetmonTest COMMAND fipsd_node_netmon_test)
 add_test(NAME FipsdNodeNetmonNativeTest COMMAND fipsd_node_netmon_test native)
 add_test(NAME FipsdNodeContextTest COMMAND fipsd_node_context_test)
 add_test(NAME FipsdNodeIdentityFailureTest COMMAND fipsd_node_context_test failure)
 foreach(_node_test FipsdNodeLifecycleTest FipsdNodeLifecycleFailureTest
-    FipsdNodeWorkersTest FipsdNodeNetmonTest FipsdNodeNetmonNativeTest
+    FipsdNodeLifecycleDrainTest FipsdNodeWorkersTest FipsdNodeNetmonTest FipsdNodeNetmonNativeTest
     FipsdNodeContextTest FipsdNodeIdentityFailureTest)
   set_tests_properties(${_node_test} PROPERTIES TIMEOUT 30 LABELS "fips;node"
     ENVIRONMENT "FIPSD_WORKERS=2")
 endforeach()
 nostrc_describe_test(FipsdNodeLifecycleTest OWNER fipsd TARGETS fipsd_node_lifecycle_test)
 nostrc_describe_test(FipsdNodeLifecycleFailureTest OWNER fipsd TARGETS fipsd_node_lifecycle_test)
+nostrc_describe_test(FipsdNodeLifecycleDrainTest OWNER fipsd TARGETS fipsd_node_lifecycle_test)
 nostrc_describe_test(FipsdNodeWorkersTest OWNER fipsd TARGETS fipsd_node_workers_test)
 nostrc_describe_test(FipsdNodeNetmonTest OWNER fipsd TARGETS fipsd_node_netmon_test)
 nostrc_describe_test(FipsdNodeNetmonNativeTest OWNER fipsd TARGETS fipsd_node_netmon_test)
@@ -202,6 +204,15 @@ add_test(NAME FipsdNodeHandlerFailureTest COMMAND fipsd_node_context_test handle
 set_tests_properties(FipsdNodeHandlerFailureTest PROPERTIES TIMEOUT 30 LABELS "fips;node"
   ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdNodeHandlerFailureTest OWNER fipsd TARGETS fipsd_node_context_test)
+# Local sockets end with the run that bound them (nostrc-qtpj9.9, upstream b2fbad2e).
+if(NOT WIN32)
+  fipsd_unit_test(fipsd_node_listeners_test test_node_listeners.c)
+  add_dependencies(fipsd_tests fipsd_node_listeners_test)
+  add_test(NAME FipsdNodeListenersTest COMMAND fipsd_node_listeners_test)
+  set_tests_properties(FipsdNodeListenersTest PROPERTIES TIMEOUT 30 LABELS "fips;node"
+    ENVIRONMENT "FIPSD_WORKERS=2")
+  nostrc_describe_test(FipsdNodeListenersTest OWNER fipsd TARGETS fipsd_node_listeners_test)
+endif()
 # Control protocol uses the production listener/dispatcher and retained provider.
 fipsd_unit_test(fipsd_control_test test_control.c)
 target_compile_definitions(fipsd_control_test PRIVATE
@@ -250,6 +261,13 @@ add_test(NAME FipsdNodeTwoNodesTest COMMAND fipsd_node_two_nodes_test)
 set_tests_properties(FipsdNodeTwoNodesTest PROPERTIES TIMEOUT 300 LABELS "fips;node"
   ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdNodeTwoNodesTest OWNER fipsd TARGETS fipsd_node_two_nodes_test)
+# Graceful drain over real handlers (nostrc-qtpj9.9).
+fipsd_unit_test(fipsd_node_drain_test test_node_drain.c)
+add_dependencies(fipsd_tests fipsd_node_drain_test)
+add_test(NAME FipsdNodeDrainTest COMMAND fipsd_node_drain_test)
+set_tests_properties(FipsdNodeDrainTest PROPERTIES TIMEOUT 120 LABELS "fips;node"
+  ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdNodeDrainTest OWNER fipsd TARGETS fipsd_node_drain_test)
 fipsd_unit_test(fipsd_node_handlers_test test_node_handlers.c)
 add_dependencies(fipsd_tests fipsd_node_handlers_test)
 add_test(NAME FipsdNodeHandlersTest COMMAND fipsd_node_handlers_test)

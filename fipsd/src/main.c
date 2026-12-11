@@ -14,6 +14,7 @@
 #include "service.h"
 #include "node/context.h"
 #include "node/handlers/handlers.h"
+#include "node/lifecycle/drain.h"
 #include "tun/lifecycle.h"
 #include "tun/status.h"
 #include "ipv6/shim.h"
@@ -159,6 +160,8 @@ static int run_daemon(const fipsd_options *in, const fipsd_daemon_hooks *hooks, 
     fipsd_node_handlers *handlers = fipsd_node_handlers_create(&handlers_config);
     fipsd_node_options node_options = {0};
     if (handlers) fipsd_node_handlers_install(handlers, &node_options);
+    /* Graceful drain (nostrc-qtpj9.9): the shutdown Disconnect at drain entry. */
+    if (handlers && !node_options.drain) node_options.drain = fipsd_lifecycle_drain_via_handlers;
     fipsd_node *node = handlers ? fipsd_node_create(snapshots, &node_options) : NULL;
     fipsd_transport *udp[FIPSD_TRANSPORT_MAX] = {0};
     size_t udp_count = 0;
@@ -258,9 +261,9 @@ static int run_daemon(const fipsd_options *in, const fipsd_daemon_hooks *hooks, 
     } else {
         GoRefPtr node_status = fipsd_node_status_load(fipsd_node_status_slot(node));
         const fipsd_node_status *state = node_status.ptr;
-        if (!state || !state->ready)
-            FIPSD_WARN(MODULE, "node not ready (state=%d); waiting for configured transports; host remains available",
-                       state ? (int)state->state : -1);
+        /* A start that resolved FAILED has already failed fipsd_runtime_start. */
+        if (state && state->state == FIPSD_NODE_DEGRADED)
+            FIPSD_WARN(MODULE, "node degraded: serving without one or more configured children");
         if (fipsd_node_handlers_dial_configured(handlers) != 0)
             FIPSD_WARN(MODULE, "configured peers could not be queued for dialing");
         go_refptr_release(&node_status);

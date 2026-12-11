@@ -36,9 +36,8 @@ def main():
         client = str(Path(args.cargo_target) / 'release' / 'fipsctl')
     path = root / 'control.sock'
     config = root / 'config.yaml'
-    # Persistent is parsed, but no node or identity is constructed by the
-    # control subsystem. It makes this an intentional non-empty config.
-    config.write_text(f'node:\n  identity:\n    persistent: true\n  control:\n    socket_path: {path}\n')
+    # A node needs an operational transport to start (upstream 6e44e88b).
+    config.write_text(f'node:\n  identity:\n    persistent: false\n  control:\n    socket_path: {path}\ntransports:\n  udp:\n    bind_addr: \'127.0.0.1:0\'\n')
     proc = subprocess.Popen([args.fipsd, '-c', str(config)], env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     try:
@@ -47,7 +46,7 @@ def main():
                 break
         else:
             raise AssertionError('daemon never reached startup readiness')
-        cases = [(['show', 'status'], 1, 'node not yet initialized'),
+        cases = [(['show', 'status'], 0, '"state": "running"'),
                  (['show', 'peers'], 0, 'peers'),
                  (['show', 'transports'], 0, 'transports'),
                  (['stats', 'list'], 0, 'mesh_size')]
@@ -58,8 +57,7 @@ def main():
             assert expected in result.stdout + result.stderr, (command, result)
             print(f'fipsctl {" ".join(command)}: exit {result.returncode}; {expected}')
         # Verify the direct consumer error envelope and unknown aliases.
-        for command, message in [('show_status', 'node not yet initialized'),
-                                 ('reload', 'unknown command: reload')]:
+        for command, message in [('reload', 'unknown command: reload')]:
             with socket.socket(socket.AF_UNIX) as conn:
                 conn.settimeout(10)
                 conn.connect(str(path))
@@ -77,7 +75,7 @@ def main():
     # Real startup gating: disabled control must neither bind nor modify
     # an existing file at its configured socket path.
     path.write_text('do not touch')
-    config.write_text(f'node:\n  identity:\n    persistent: true\n  control:\n    enabled: false\n    socket_path: {path}\n')
+    config.write_text(f'node:\n  identity:\n    persistent: false\n  control:\n    enabled: false\n    socket_path: {path}\ntransports:\n  udp:\n    bind_addr: \'127.0.0.1:0\'\n')
     proc = subprocess.Popen([args.fipsd, '-c', str(config)], env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     try:
