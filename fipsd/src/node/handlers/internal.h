@@ -13,6 +13,8 @@
 #include "node/metrics.h"
 #include "node/stats.h"
 #include "node/diag.h"
+#include "node/peering/peering.h"
+#include <fips/proto/settle/output.h>
 #include <fips/proto/fmp/mod.h>
 #include <fips/proto/fmp/rekey.h>
 #include <fips/proto/fsp/mod.h>
@@ -47,20 +49,20 @@
 #define FIPSD_HANDLERS_DATAGRAM_MAX 1400u
 
 typedef struct fipsd_node_handlers handlers;
-/* Pending outbound handshake leg (upstream PeerMachine + ConnectionState +
- * pending_outbound index). The Noise initiator state lives in the IK profile's
- * handshake owner until msg2 completes it into the link machine. */
+/* Outbound carrier transaction and IK credentials. Once connected, settle
+ * owns the transcript, index lease and all handshake timers. */
 typedef struct pending_leg {
-    bool used, hs_live, has_ticket, configured;
-    fipsd_peer_machine machine;
+    bool used, hs_live, has_ticket, configured, settled;
+    enum {HS_DIAL_IDLE, HS_DIAL_RETIRED, HS_DIAL_SENT, HS_DIAL_UNSENT} feedback;
     fips_rekey_hs hs;
-    fips_rekey_index_lease lease;
+    fips_rekey_index_lease lease; /* owns only until DIAL commits */
+    uint32_t index; /* nonowning receive selector after DIAL */
     fips_peer_identity expected;
     fips_transport_id transport;
     fips_transport_addr addr;
     fips_link_id link;
     fipsd_peer_ticket ticket;
-    fips_instant started;
+    fips_instant started, connect_deadline;
 } pending_leg;
 /* H1: a known peer's authenticated msg1 in another startup epoch is held here
  * instead of evicting the live link. Host-only: never a peer-table member, a
@@ -68,22 +70,30 @@ typedef struct pending_leg {
  * peer, hs_limiter.max_pending node-wide, released at the hold deadline. */
 #define FIPSD_RESTART_HISTORY 64u
 typedef struct restart_candidate {
-    bool used, replace;
+    bool used, replace, redial;
     fips_rekey_completed done;   /* keys derived from our fresh msg2 ephemeral */
-    fips_rekey_index_lease lease; /* candidate receive index, unbound until confirmed */
+    uint32_t index; /* candidate index owned by settlement, not published */
     fips_rekey_wire msg1, msg2;  /* exact-retransmit match, resend and setup record */
     uint8_t ephemeral[32];
     fips_transport_id transport;
     fips_transport_addr addr;
     fips_link_id link;
-    fips_instant deadline;
 } restart_candidate;
 /* Host record beside each table member (dispatcher-only). */
+/* What the node saw of a held peer's end-to-end session frames since its
+ * promotion (upstream PeerData seen): read at a redial's proof, where the
+ * core's split rule needs unreadable frames over the peer's own link. */
+typedef struct hs_seen {
+    uint32_t readable, unreadable, relayed;
+    bool has_lastbad;
+    fips_instant lastbad;
+} hs_seen;
 typedef struct peer_rec {
     bool used, path_live, tree_pending, filter_pending, heard, disconnecting;
     fips_node_addr addr;
     fipsd_active_peer *peer;
     restart_candidate restart;
+    uint64_t confirmed_leg; /* worker generation if a leg was adopted on this link */
     fips_path_bundle *path;
     struct hs_path_listing *listing; /* path.c: what the intake feeds list; lazily allocated */
     fips_instant last_heard, last_tree_announce, established_at;
@@ -97,6 +107,7 @@ typedef struct peer_rec {
     uint32_t rtt_ms;
     bool has_rtt;
     fipsd_peer_tokens coord_hints;
+    hs_seen seen;
 } peer_rec;
 typedef struct index_entry { bool used; uint32_t index; fips_rekey_transport transport; fips_node_addr peer; } index_entry;
 /* L4 (nostrc-f66sr.10) plaintext ownership. A user datagram is copied, never
@@ -128,6 +139,11 @@ extern fipsd_wipe_hook fipsd_test_wipe_hook;
 extern void *fipsd_test_wipe_user;
 /* Publication observation only, in the test-local provider.c copy. */
 extern GoChannel *fipsd_test_published;
+/* Runs on the dispatcher at the start of each control command, in the
+ * test-local provider.c copy: dispatcher state read without a race. */
+typedef void (*fipsd_control_hook)(void *user, handlers *h, const char *name);
+extern fipsd_control_hook fipsd_test_control_hook;
+extern void *fipsd_test_control_user;
 #endif
 /* outputs_clear wipes items[0, count) and count. An empty list owns nothing;
  * this guard only skips the call on the dataplane's frequent empty lists. */
@@ -164,9 +180,35 @@ typedef struct configured_peer {
     fips_peer_identity identity;
     fips_transport_id transport;
     fips_transport_addr addr;
-    fipsd_peer_retry retry;
-    bool dialing;
+    bool auto_reconnect;
 } configured_peer;
+/* An open-discovery author's vetted advert endpoints, kept for its
+ * OPEN_ADVERT retry entry (the core's entries keep no addresses). */
+typedef struct hs_overlay_slot {
+    bool used;
+    fips_peer_identity identity;
+    size_t count;
+    fipsd_node_overlay_endpoint to[FIPSD_NODE_OVERLAY_ENDPOINTS];
+} hs_overlay_slot;
+/* The dispatcher's peering reconciler (node/handlers/peering.c). */
+typedef struct hs_peering {
+    fipsd_peering core;
+    fipsd_peering_retry *entries;
+    size_t capacity;                 /* peer_capacity + open_max_pending */
+    fipsd_peering_policy policy;
+    fipsd_peering_peer *peers;       /* peer_capacity: the auto-connect view */
+    hs_overlay_slot *overlay;
+    size_t overlay_capacity;         /* open_max_pending */
+    size_t max_peers, max_links, max_connections; /* node.limits, 0 unlimited */
+    fips_node_addr *connected, *connecting, *barred; /* observed scratch */
+    fipsd_peering_leg *legs;
+    fipsd_peering_action *actions;
+    size_t action_capacity;
+    fipsd_peering_gate gate;         /* last published state seen */
+    uint64_t startup_max_age_secs;   /* node.rendezvous.nostr.startup_sweep_max_age_secs */
+    bool reoffer_wanted;             /* a refusal asked for room again */
+    fipsd_node_overlay_feedback reoffer;
+} hs_peering;
 typedef struct probe_job {
     bool used;
     uint64_t id;
@@ -192,7 +234,7 @@ typedef struct probe_job {
 
 typedef enum handler_command_kind {
     HCMD_CONNECT, HCMD_DISCONNECT, HCMD_SEND, HCMD_LEARN_IDENTITY, HCMD_DIAL_CONFIGURED,
-    HCMD_PATH_INTAKE,
+    HCMD_PATH_INTAKE, HCMD_OVERLAY_ADVERT,
     HCMD_CONTROL /* live control command with a shared execution ticket */
 } handler_command_kind;
 /* Shared by a queued HCMD_CONTROL and its waiting connection fiber (handlers.c).
@@ -208,6 +250,9 @@ typedef struct handler_command {
     fips_transport_addr addr;
     uint16_t src_port, dst_port;
     fipsd_path_feed feed; /* HCMD_PATH_INTAKE */
+    uint64_t created_at_secs; /* HCMD_OVERLAY_ADVERT; endpoints in payload */
+    bool sweep;
+    fipsd_node_overlay_feedback feedback;
     char name[32];
     json_t *params;
     hs_control_ticket *ticket; /* HCMD_CONTROL: one of the ticket's two references */
@@ -256,6 +301,7 @@ struct fipsd_node_handlers {
     hs_timers timers;
     uint64_t wall_offset_ms; /* wall clock at origin */
     uint64_t next_link_id;
+    struct hs_settlement *settlement;    /* dispatcher-owned, created on first input */
     /* Distinct buffers per nesting level: the inbound frame (decrypted in place),
      * the executor's wire assembly for links and sessions, datagram wrapping,
      * link sealing, router output and the rekey Env scratch. */
@@ -276,6 +322,7 @@ struct fipsd_node_handlers {
     index_entry *index_map;
     size_t index_map_capacity;
     configured_peer *configured;
+    hs_peering peering;
     fips_handshake_rate_limiter hs_limiter;
     fips_fmp_silent_sessions silent;
     fips_fmp_silent_record *silent_storage;
@@ -349,11 +396,28 @@ struct fipsd_node_handlers {
     _Atomic(GoChannel *) native_sink;
 };
 
-/* handlers.c */
+/* settle/maps.c */
 peer_rec *hs_rec_find(handlers *h, const fips_node_addr *addr);
 peer_rec *hs_rec_by_peer(handlers *h, const fipsd_active_peer *peer);
 peer_rec *hs_rec_alloc(handlers *h, fipsd_active_peer *peer);
 void hs_rec_free(handlers *h, peer_rec *rec);
+configured_peer *hs_configured_find(handlers *h, const fips_node_addr *addr);
+void hs_index_bind(handlers *h, const fips_node_addr *peer, fips_rekey_transport transport, uint32_t index);
+void hs_index_unbind(handlers *h, fips_rekey_transport transport, uint32_t index);
+peer_rec *hs_index_lookup(handlers *h, fips_rekey_transport transport, uint32_t index);
+/* A multipath-enabled Bundle resolves receive indices from any ingress transport. */
+static inline bool hs_rec_multipath(const peer_rec *rec)
+{ return rec && rec->path_live && rec->path->params.cfg.enabled; }
+void hs_index_forget_peer(handlers *h, const fips_node_addr *peer);
+
+/* settle/exec/install.c: the caller retains cleanup responsibility for a
+ * ticket/lease not consumed by the install. */
+bool hs_import_link(handlers *, fipsd_active_peer *, fips_rekey_completed *,
+    fips_rekey_index_lease *, fips_rekey_index, const fips_rekey_carry *);
+peer_rec *hs_install_prepared_peer(handlers *h, fipsd_active_peer *peer, fipsd_transport *t,
+    fips_rekey_completed *done, fips_rekey_index_lease *lease, fips_rekey_index theirs,
+    const fips_rekey_carry *carry, fipsd_peer_ticket *ticket);
+/* handlers.c */
 fips_instant hs_now(handlers *h);
 uint64_t hs_now_ms(handlers *h);     /* monotonic millis since origin */
 uint64_t hs_wall_ms(handlers *h);    /* wall clock millis */
@@ -371,21 +435,43 @@ bool hs_acl_authorize(handlers *, const fips_peer_identity *, const char *contex
 bool hs_handshake_frame(handlers *h, fipsd_transport *t, const fips_transport_addr *from, uint8_t *frame, size_t len, int phase);
 bool hs_dial(handlers *h, const fips_peer_identity *peer, fips_transport_id transport, const fips_transport_addr *addr, bool configured);
 bool hs_disconnect(handlers *h, const fips_node_addr *peer, fips_fmp_disconnect_reason reason, bool notify_peer);
-bool hs_leg_effects(handlers *h, pending_leg *leg, const fipsd_peer_actions *actions);
+/* Clear a redial-loop bar (fipsctl acl unbar): false when none is running. */
+bool hs_unbar(handlers *h, const fips_node_addr *peer);
+/* Count one end-to-end session frame from the held peer src that arrived over
+ * link_peer's link (upstream note_session). */
+void hs_session_seen(handlers *h, const fips_node_addr *src, const fips_node_addr *link_peer, bool readable);
+void hs_leg_transport_event(handlers *, pending_leg *, bool connected);
 bool hs_peer_effects(handlers *h, fipsd_active_peer *peer, const fipsd_peer_actions *actions);
-fips_instant hs_legs_next(handlers *h); /* exact: earliest leg, restart-hold and retry deadline */
+/* exact: earliest leg, restart-hold and peering deadline. now is the scan's
+ * one instant: a bar or hold read at a later clock than the cache it is
+ * audited against would look expired. */
+fips_instant hs_legs_next(handlers *h, fips_instant now);
 bool hs_legs_poll(handlers *h, fips_instant now);
+void hs_carrier_lost(handlers *, peer_rec *, bool orphaned);
 void hs_remove_peer(handlers *h, peer_rec *rec, fips_rekey_close why, bool notify_peer, fips_fmp_disconnect_reason reason);
 void hs_close_all(handlers *h);
 bool hs_dial_configured(handlers *h);
-void hs_configured_poll(handlers *h, fips_instant now);
+/* peering.c */
+bool hs_peering_init(handlers *h);
+void hs_peering_free(handlers *h);
+void hs_peering_observe(handlers *h);
+void hs_peering_poll(handlers *h, fips_instant now);
+void hs_peering_startup(handlers *h);
+fips_instant hs_peering_next(handlers *h, fips_instant now);
+void hs_peering_dial_failed(handlers *h, const fips_node_addr *peer, const fips_link_id *ending);
+void hs_peering_removed(handlers *h, const fips_node_addr *peer, fips_settle_why why, bool replaced);
+void hs_peering_forget(handlers *h, const fips_node_addr *peer);
+void hs_peering_barred(handlers *h, const fips_node_addr *peer);
+void hs_peering_overlay(handlers *h, const fips_peer_identity *peer, uint64_t created_at_secs, bool sweep,
+    const fipsd_node_overlay_endpoint *to, size_t count, const fipsd_node_overlay_feedback *feedback);
+void hs_peering_reoffer(handlers *h);
 /* H1 eviction gate: candidate frames use the ordinary worker pool under a
  * clone of the candidate's keys, never the live link's; the result on the
  * dispatcher is the only place the incumbent is closed for a restart. */
 bool hs_restart_frame(handlers *, fipsd_transport *, const fips_transport_addr *, const uint8_t *, size_t, const fips_fmp_encrypted_header *);
 bool hs_restart_result(handlers *, const fipsd_crypto_job *);
 /* rekey.c */
-typedef struct link_exec_result { bool teardown, replace, restart, delivered; size_t begin, end; uint64_t counter; } link_exec_result;
+typedef struct link_exec_result { bool teardown, replace, redial, restart, delivered; size_t begin, end; uint64_t counter; } link_exec_result;
 void hs_env(handlers *h, fips_rekey_env *env, fips_rekey_transport transport);
 void hs_release_outputs(handlers *h, const fips_node_addr *peer, fips_rekey_outputs *out);
 bool hs_link_execute(handlers *h, peer_rec *rec, const fips_transport_addr *arrival, uint8_t *input, size_t len, link_exec_result *result);
@@ -394,13 +480,6 @@ bool hs_link_send(handlers *h, peer_rec *rec, const uint8_t *message, size_t len
 bool hs_link_send_to(handlers *h, peer_rec *rec, fips_transport_id transport, const fips_transport_addr *to, const uint8_t *message, size_t len);
 bool hs_link_frame(handlers *h, peer_rec *rec, fipsd_transport *t, const fips_transport_addr *from, uint8_t *frame, size_t len);
 bool hs_session_execute(handlers *h, fips_session_entry *entry, const uint8_t *input, size_t len);
-void hs_index_bind(handlers *h, const fips_node_addr *peer, fips_rekey_transport transport, uint32_t index);
-void hs_index_unbind(handlers *h, fips_rekey_transport transport, uint32_t index);
-peer_rec *hs_index_lookup(handlers *h, fips_rekey_transport transport, uint32_t index);
-/* A multipath-enabled Bundle resolves receive indices from any ingress transport. */
-static inline bool hs_rec_multipath(const peer_rec *rec)
-{ return rec && rec->path_live && rec->path->params.cfg.enabled; }
-void hs_index_forget_peer(handlers *h, const fips_node_addr *peer);
 void hs_link_message(handlers *h, peer_rec *rec, fipsd_transport *t, const fips_transport_addr *from, uint32_t timestamp_ms, const uint8_t *message, size_t len);
 /* tree.c */
 bool hs_tree_init(handlers *h);
@@ -448,6 +527,7 @@ void hs_session_tick(handlers *h, fips_instant now);
 fips_instant hs_session_next(handlers *h); /* exact: earliest session machine wake */
 void hs_session_close_all(handlers *h);
 void hs_session_peer_removed(handlers *h, const fips_node_addr *peer);
+bool hs_session_redial(handlers *, const fips_node_addr *); /* whether the session opened again */
 void hs_session_coords_resolved(handlers *h, const fips_node_addr *dest);
 session_ext *hs_session_ext(handlers *h, const fips_session_entry *entry);
 bool hs_route_datagram(handlers *h, const fips_session_datagram *dg, const fips_node_addr *exclude, bool incoming_ce);
@@ -465,6 +545,7 @@ void hs_mmp_session_message(handlers *h, fips_session_entry *entry, session_ext 
 void hs_mmp_session_tick(handlers *h, fips_instant now);
 /* path.c */
 void hs_path_peer_added(handlers *h, peer_rec *rec);
+void hs_path_peer_renew(handlers *, peer_rec *);
 void hs_path_peer_removed(handlers *h, peer_rec *rec);
 void hs_path_message(handlers *h, peer_rec *rec, fipsd_transport *t, const fips_transport_addr *from, fips_link_message_type type, const uint8_t *body, size_t len);
 void hs_path_account(handlers *h, peer_rec *rec, fipsd_transport *t, const fips_transport_addr *from, size_t len, uint8_t msg_type);
@@ -473,8 +554,10 @@ void hs_path_poll(handlers *h, fips_instant now);
 void hs_path_network_event(handlers *h, const fipsd_netmon_event *e);
 void hs_path_intake(handlers *h, const fips_node_addr *peer, fipsd_path_feed feed,
                     fips_transport_id transport, const fips_transport_addr *addr);
-json_t *hs_path_show(handlers *h, const fips_node_addr *peer);
-json_t *hs_path_pin(handlers *h, const fips_node_addr *peer, fips_transport_id transport, const fips_transport_addr *addr, bool has_addr, bool pin);
+json_t *hs_path_show(handlers *h, const fips_node_addr *peer, const char *npub);
+json_t *hs_path_refuse(handlers *h, const fips_node_addr *peer, const char *npub);
+json_t *hs_path_pin(handlers *h, const fips_node_addr *peer, const char *npub, fips_transport_id transport,
+    const fips_transport_addr *addr, bool has_addr, bool pin);
 /* probe.c */
 json_t *hs_probe_start(handlers *h, const fips_peer_identity *target);
 json_t *hs_probe_poll(handlers *h, uint64_t id);

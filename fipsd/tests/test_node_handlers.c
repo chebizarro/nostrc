@@ -77,7 +77,7 @@ int main(void)
     /* Short deadlines so silence, retransmission and held-datagram release are
      * observable in seconds; the ladder/timeouts keep their shapes. */
     hcfg.link_dead_timeout_ms = 3000;
-    hcfg.timing = (fipsd_peer_timing){500, 4000, 1000, 1000, 5, 2.0};
+    hcfg.timing = (fipsd_peer_timing){500, 4000, 1000, 5, 2.0};
     hcfg.lookup_attempt_timeouts_secs[0] = 1; hcfg.lookup_attempt_count = 1;
     test_node a, b;
     assert(nt_init(&a, net, "A", "loop:a", yaml_a, &hcfg, 1));
@@ -125,7 +125,7 @@ int main(void)
     {
         json_t *metrics = nt_query(&a, "show_metrics");
         json_t *hs = json_object_get(data_of(metrics, NULL), "handshake");
-        assert(json_object_size(hs) == 8);
+        assert(json_object_size(hs) == 21);
         json_decref(metrics);
         json_t *peers = nt_query(&a, "show_peers"); assert(json_array_size(data_of(peers, "peers")) == 0); json_decref(peers);
     }

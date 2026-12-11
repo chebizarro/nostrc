@@ -158,7 +158,7 @@ int main(void)
     /* Long timers and a never-fed netmon backstop: only commands drive the
      * dispatcher; no tick, retransmit or expiry frees a leg or publishes. */
     hcfg.tick_ms = 60000; hcfg.tree_announce_min_interval_ms = 60000; hcfg.tree_reeval_ms = 60000; hcfg.bloom_debounce_ms = 60000;
-    hcfg.timing = (fipsd_peer_timing){60000, 120000, 60000, 60000, 5, 2.0};
+    hcfg.timing = (fipsd_peer_timing){60000, 120000, 60000, 5, 2.0};
     fipsd_config *config = fipsd_config_parse(yaml_a, strlen(yaml_a), NULL); CHECK(config);
     GoSwap *configs = go_swap_create(config, fipsd_config_free); CHECK(configs);
     fipsd_node_handlers *h = fipsd_node_handlers_create(&hcfg); CHECK(h);

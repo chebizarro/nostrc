@@ -16,6 +16,7 @@ bool fipsd_peer_table_destroy(fipsd_peer_table *table);
  * Reserved insertion promotes then transfers the ticket only on success. */
 fipsd_peer_admission fipsd_peer_table_reserve(fipsd_peer_table *table,
     fips_transport_id transport, fipsd_peer_ticket *ticket);
+bool fipsd_peer_table_can_promote(fipsd_peer_table *, const fipsd_peer_ticket *, const fipsd_active_peer *credit);
 fipsd_peer_admission fipsd_peer_table_insert_reserved(fipsd_peer_table *table,
     fipsd_active_peer *peer, fipsd_peer_ticket *ticket);
 fipsd_peer_admission fipsd_peer_table_insert(fipsd_peer_table *table, fipsd_active_peer *peer);

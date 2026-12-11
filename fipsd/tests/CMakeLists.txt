@@ -31,7 +31,7 @@ function(fipsd_unit_test target source)
     C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
   apply_warnings(${target})
   apply_sanitizers(${target})
-  if(source MATCHES "^test_((node|ble|mdns)_two_nodes|node_crossing_dials|node_multi|mdns_multipath)\\.c$")
+  if(source MATCHES "^test_((node|ble|mdns)_two_nodes|node_crossing_dials|node_multi|node_overlay|mdns_multipath)\\.c$")
     target_sources(${target} PRIVATE $<TARGET_OBJECTS:fipsd_provider_hooked>)
     target_compile_definitions(${target} PRIVATE FIPSD_TEST_HOOKS=1)
   endif()
@@ -107,7 +107,7 @@ add_custom_target(fipsd_tests DEPENDS fipsd fipsd_host_os_test fipsd_cli_test
 # Peer reducer + real dispatcher/snapshot boundary; deterministic injected clock.
 fipsd_unit_test(fipsd_peer_test test_peer.c)
 target_sources(fipsd_peer_test PRIVATE
-  test_peer_machine.c test_peer_budget.c test_peer_data.c test_peer_link.c
+  test_peer_active.c test_peer_budget.c test_peer_data.c test_peer_link.c
   test_peer_dispatcher.c "${CMAKE_CURRENT_SOURCE_DIR}/../../libfips-core/tests/fakes/host.c")
 target_include_directories(fipsd_peer_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../libfips-core/tests")
 add_test(NAME FipsdPeerTest COMMAND fipsd_peer_test)
@@ -179,19 +179,21 @@ add_dependencies(fipsd_tests fipsd_node_lifecycle_test fipsd_node_workers_test
   fipsd_node_netmon_test fipsd_node_context_test)
 add_test(NAME FipsdNodeLifecycleTest COMMAND fipsd_node_lifecycle_test)
 add_test(NAME FipsdNodeLifecycleFailureTest COMMAND fipsd_node_lifecycle_test failure)
+add_test(NAME FipsdNodeLifecycleDrainTest COMMAND fipsd_node_lifecycle_test drain)
 add_test(NAME FipsdNodeWorkersTest COMMAND fipsd_node_workers_test)
 add_test(NAME FipsdNodeNetmonTest COMMAND fipsd_node_netmon_test)
 add_test(NAME FipsdNodeNetmonNativeTest COMMAND fipsd_node_netmon_test native)
 add_test(NAME FipsdNodeContextTest COMMAND fipsd_node_context_test)
 add_test(NAME FipsdNodeIdentityFailureTest COMMAND fipsd_node_context_test failure)
 foreach(_node_test FipsdNodeLifecycleTest FipsdNodeLifecycleFailureTest
-    FipsdNodeWorkersTest FipsdNodeNetmonTest FipsdNodeNetmonNativeTest
+    FipsdNodeLifecycleDrainTest FipsdNodeWorkersTest FipsdNodeNetmonTest FipsdNodeNetmonNativeTest
     FipsdNodeContextTest FipsdNodeIdentityFailureTest)
   set_tests_properties(${_node_test} PROPERTIES TIMEOUT 30 LABELS "fips;node"
     ENVIRONMENT "FIPSD_WORKERS=2")
 endforeach()
 nostrc_describe_test(FipsdNodeLifecycleTest OWNER fipsd TARGETS fipsd_node_lifecycle_test)
 nostrc_describe_test(FipsdNodeLifecycleFailureTest OWNER fipsd TARGETS fipsd_node_lifecycle_test)
+nostrc_describe_test(FipsdNodeLifecycleDrainTest OWNER fipsd TARGETS fipsd_node_lifecycle_test)
 nostrc_describe_test(FipsdNodeWorkersTest OWNER fipsd TARGETS fipsd_node_workers_test)
 nostrc_describe_test(FipsdNodeNetmonTest OWNER fipsd TARGETS fipsd_node_netmon_test)
 nostrc_describe_test(FipsdNodeNetmonNativeTest OWNER fipsd TARGETS fipsd_node_netmon_test)
@@ -202,6 +204,21 @@ add_test(NAME FipsdNodeHandlerFailureTest COMMAND fipsd_node_context_test handle
 set_tests_properties(FipsdNodeHandlerFailureTest PROPERTIES TIMEOUT 30 LABELS "fips;node"
   ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdNodeHandlerFailureTest OWNER fipsd TARGETS fipsd_node_context_test)
+# Peering reconciler core (nostrc-qtpj9.8).
+fipsd_unit_test(fipsd_node_peering_test test_node_peering.c)
+add_dependencies(fipsd_tests fipsd_node_peering_test)
+add_test(NAME FipsdNodePeeringTest COMMAND fipsd_node_peering_test)
+set_tests_properties(FipsdNodePeeringTest PROPERTIES TIMEOUT 30 LABELS "fips;unit;node")
+nostrc_describe_test(FipsdNodePeeringTest OWNER fipsd TARGETS fipsd_node_peering_test)
+# Local sockets end with the run that bound them (nostrc-qtpj9.9, upstream b2fbad2e).
+if(NOT WIN32)
+  fipsd_unit_test(fipsd_node_listeners_test test_node_listeners.c)
+  add_dependencies(fipsd_tests fipsd_node_listeners_test)
+  add_test(NAME FipsdNodeListenersTest COMMAND fipsd_node_listeners_test)
+  set_tests_properties(FipsdNodeListenersTest PROPERTIES TIMEOUT 30 LABELS "fips;node"
+    ENVIRONMENT "FIPSD_WORKERS=2")
+  nostrc_describe_test(FipsdNodeListenersTest OWNER fipsd TARGETS fipsd_node_listeners_test)
+endif()
 # Control protocol uses the production listener/dispatcher and retained provider.
 fipsd_unit_test(fipsd_control_test test_control.c)
 target_compile_definitions(fipsd_control_test PRIVATE
@@ -250,6 +267,20 @@ add_test(NAME FipsdNodeTwoNodesTest COMMAND fipsd_node_two_nodes_test)
 set_tests_properties(FipsdNodeTwoNodesTest PROPERTIES TIMEOUT 300 LABELS "fips;node"
   ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdNodeTwoNodesTest OWNER fipsd TARGETS fipsd_node_two_nodes_test)
+# Graceful drain over real handlers (nostrc-qtpj9.9).
+fipsd_unit_test(fipsd_node_drain_test test_node_drain.c)
+add_dependencies(fipsd_tests fipsd_node_drain_test)
+add_test(NAME FipsdNodeDrainTest COMMAND fipsd_node_drain_test)
+set_tests_properties(FipsdNodeDrainTest PROPERTIES TIMEOUT 120 LABELS "fips;node"
+  ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdNodeDrainTest OWNER fipsd TARGETS fipsd_node_drain_test)
+# Nostr open discovery through the peering overlay and retry slot (nostrc-qtpj9.8).
+fipsd_unit_test(fipsd_node_overlay_test test_node_overlay.c)
+add_dependencies(fipsd_tests fipsd_node_overlay_test)
+add_test(NAME FipsdNodeOverlayTest COMMAND fipsd_node_overlay_test)
+set_tests_properties(FipsdNodeOverlayTest PROPERTIES TIMEOUT 120 LABELS "fips;node"
+  ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdNodeOverlayTest OWNER fipsd TARGETS fipsd_node_overlay_test)
 fipsd_unit_test(fipsd_node_handlers_test test_node_handlers.c)
 add_dependencies(fipsd_tests fipsd_node_handlers_test)
 add_test(NAME FipsdNodeHandlersTest COMMAND fipsd_node_handlers_test)
@@ -387,6 +418,21 @@ add_dependencies(fipsd_tests fipsd_node_restart_replay_test)
 add_test(NAME FipsdNodeRestartReplayTest COMMAND fipsd_node_restart_replay_test)
 set_tests_properties(FipsdNodeRestartReplayTest PROPERTIES TIMEOUT 60 LABELS "fips;node;acl" ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdNodeRestartReplayTest OWNER fipsd TARGETS fipsd_node_restart_replay_test)
+# nostrc-qtpj9.7 redial-loop bar: both triggers, the leg's Disconnect, the
+# refusals, expiry, unbar, an unrelated peer and show_acl's barred list.
+fipsd_unit_test(fipsd_node_redial_loop_test test_node_redial_loop.c)
+target_sources(fipsd_node_redial_loop_test PRIVATE handshake_fixture.c)
+add_dependencies(fipsd_tests fipsd_node_redial_loop_test)
+add_test(NAME FipsdNodeRedialLoopTest COMMAND fipsd_node_redial_loop_test)
+set_tests_properties(FipsdNodeRedialLoopTest PROPERTIES TIMEOUT 120 LABELS "fips;node;acl" ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdNodeRedialLoopTest OWNER fipsd TARGETS fipsd_node_redial_loop_test)
+# Ordered host execution with the real core and dispatcher-owned arenas.
+fipsd_unit_test(fipsd_node_settle_plan_test test_node_settle_plan.c)
+target_sources(fipsd_node_settle_plan_test PRIVATE handshake_fixture.c)
+add_dependencies(fipsd_tests fipsd_node_settle_plan_test)
+add_test(NAME FipsdNodeSettlePlanTest COMMAND fipsd_node_settle_plan_test)
+set_tests_properties(FipsdNodeSettlePlanTest PROPERTIES TIMEOUT 60 LABELS "fips;node")
+nostrc_describe_test(FipsdNodeSettlePlanTest OWNER fipsd TARGETS fipsd_node_settle_plan_test)
 # nostrc-tyukg: a late, duplicate or unauthenticated msg2, for the first dial and
 # for a link rekey, is counted as upstream counts it and moves nothing else.
 fipsd_unit_test(fipsd_node_rekey_msg2_test test_node_rekey_msg2.c)

@@ -1095,6 +1095,19 @@ size_t fipsd_ble_connected_count(fipsd_transport *t)
 uint16_t fipsd_ble_listener_psm(fipsd_transport *t)
 { ble_instance *u = t->user; nsync_mu_lock(&u->mu); uint16_t p = u->listener_psm; nsync_mu_unlock(&u->mu); return p; }
 uint64_t fipsd_ble_event_drops(fipsd_transport *t) { return atomic_load(&((ble_instance *)t->user)->sink.dropped); }
+bool fipsd_ble_replaces_verified(fipsd_transport *t, const fips_transport_addr *candidate,
+    const fips_transport_addr *incumbent, const fips_node_addr *peer)
+{
+    if (!fipsd_ble_is(t)) return false;
+    ble_instance *u = t->user;
+    nsync_mu_lock(&u->mu);
+    const ble_link *c = ble_pool_get(&u->pool, candidate), *old = ble_pool_get(&u->pool, incumbent);
+    bool same = c && old && c->challenger && old->verified && c->has_node && old->has_node &&
+        fipsd_ble_peer_equal(&c->peer, &old->peer) && !memcmp(c->node.bytes, peer->bytes, sizeof(peer->bytes)) &&
+        !memcmp(old->node.bytes, peer->bytes, sizeof(peer->bytes));
+    nsync_mu_unlock(&u->mu);
+    return same;
+}
 int fipsd_ble_is_verified(fipsd_transport *t, const fips_transport_addr *a)
 {
     ble_instance *u = t->user;

@@ -586,6 +586,9 @@ static void coalesced_snapshots(void)
     GoSwap *configs = go_swap_create(config, fipsd_config_free); assert(configs);
     fipsd_node_options o = {0}; fipsd_node_handlers_install(h, &o);
     fipsd_node *node = fipsd_node_create(configs, &o); assert(node);
+    fipsd_loopback_network *net = fipsd_loopback_network_create(); assert(net); /* start needs a transport */
+    fipsd_transport *loop = fipsd_loopback_transport_create(net, (fips_transport_id){1}, "loop", "loop:a", 1280);
+    assert(loop && !fipsd_transport_register(fipsd_node_transports(node), loop));
     fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.handle_signals = false; rc.workers = 4;
     fipsd_runtime *rt = fipsd_runtime_create(&rc); assert(rt);
     assert(!fipsd_runtime_register(rt, fipsd_node_subsystem(node)) && !fipsd_runtime_start(rt));
@@ -616,6 +619,7 @@ static void coalesced_snapshots(void)
     assert(h->snapshot_generation == ++generation && !h->dirty);
     h->running = false;
     fipsd_runtime_destroy(rt); fipsd_node_destroy(node); fipsd_node_handlers_destroy(h); go_swap_free(configs);
+    fipsd_loopback_transport_destroy(loop); fipsd_loopback_network_destroy(net);
 }
 int main(void)
 {

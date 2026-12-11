@@ -193,7 +193,13 @@ SIGHUP. No new config schema/defaults or config-golden changes are required.
 
 `show_acl` now projects actual policy. Rejection counts are upstream
 `show_metrics.handshake.bad_state`, **not an invented `show_acl` counter**.
-`show_metrics` is a documented upstream command; it exposes all 154 upstream
+Its `barred` list is upstream's: the peers the settlement core barred after a
+redial loop (split-session or alternating-transport), each with its npub
+while known, `node_addr`, `display_name`, `remaining_secs` and `trips`. The
+live `unbar` command (`fipsctl acl unbar <peer>`) clears one; the trips are
+counted in `show_metrics.handshake.{redial_loops,split_loops,alternating_loops}`
+and the refusals while barred in `handshake.barred`.
+`show_metrics` is a documented upstream command; it exposes all 167 upstream
 uint64 counter names in the ten families below (plus the deprecated `discovery`
 alias of `lookup`). No gauges/histograms or C-only handshake progress names are
 added. Dispatcher totals and typed rejection counters feed the registry;
@@ -887,12 +893,15 @@ has them (their own tasks); the unit is skipped, not failed, without them.
 `fipsd_peer_info` exposes identity (including node/IPv6 addresses and public key),
 transport/address, link id/direction, lifecycle, tree declaration/ancestry, inbound
 filter/sequence, link statistics, heartbeat/heard stamps and pointer-free MMP
-metrics. `data.h` mirrors the non-secret peer record; `machine.h` owns the
-pending-leg lifecycle, never sessions or index leases. A new ActivePeer is an
-already authenticated/promoted peer (including a legacy peer without a Noise
-session), not an unauthenticated pending connection. Pending machines are separate
-and become active only after authorization, successful transport send and promotion
-feedback. Authenticated events are trusted inputs, not raw ingress parsers.
+metrics. `data.h` mirrors the non-secret peer record; `timing.h` is the host
+link timing (handshake window, msg1 resends, heartbeat interval). A new
+ActivePeer is an already authenticated/promoted peer (including a legacy peer
+without a Noise session), not an unauthenticated pending connection: pending legs,
+their handshakes, resends, restarts, crossings and every removal are the
+settlement core's (`node/settle`, nostrc-qtpj9.5 removed the old per-peer
+handshake machine). An ActivePeer keeps only its heartbeat deadline, which an
+authenticated frame (`fipsd_active_peer_heard`, a trusted input rather than a raw
+ingress parser) moves one interval on.
 
 The new module is linked into `fipsd_lib`; `main` still runs the bare process
 skeleton until the node/transport subsystem lands. It does not invent peers,
@@ -1201,7 +1210,7 @@ and sessions close with their Release outputs executed before the table is freed
 
 | Upstream (`src/node/handlers`, `src/node`) | C file | Lines | Scope |
 | --- | --- | ---: | --- |
-| `handshake.rs` (2654), lifecycle dial/msg1 | `handshake.c` | 555 | Pending legs (`fipsd_peer_machine` + IK handshake owner), msg1 rate limit → `fips_fmp_rekey_read_msg1` → `fips_fmp_establish_inbound`, msg2 → `fips_fmp_establish_outbound`, promote/restart/replace/cross-connect, Disconnect, configured peers and durable retries |
+| `handshake.rs` (2654), lifecycle dial/msg1 | `handshake.c` | 555 | Pending legs (settlement table + IK handshake owner), msg1 rate limit → `fips_fmp_rekey_read_msg1` → `fips_settle_*` beside/msg2 decisions, promote/restart/replace/cross-connect, Disconnect, configured peers and durable retries |
 | `rekey.rs` (1098) | `rekey.c` | 354 | One `fips_session_executor` for link and session machines: Send/Prompt → wire, Bind/Unbind → receive-index map, Release → allocator, Installed/PeerRestarted settlement, deferred Deliver, link seal/send, encrypted frame ingress, link-message dispatch |
 | `session.rs` (3556) | `session.c` | 453 | `fips_session_table` (XK), strict FSP ingress, setup admission by the authenticated carrier, Ack/Msg3/Frame via `fips_fsp_rekey_receive`, pending/held datagrams, `fips_router_route` for origination and transit, routing signals, idle purge |
 | `tree.rs` (909) | `tree.c` | 181 | Signed announces, `fips_stp_receive_announce`/`periodic`/`remove_peer`, action execution (sign, announce, cache invalidation, backoff reset, filter refresh), per-peer announce interval, root-disagreement echo |
@@ -1455,9 +1464,9 @@ views below remain the answer.
 | `show_stats_list` | Actual libfips-core metric metadata and ring constants | Fully available |
 | `show_stats_history`, `show_stats_all_history`, `show_stats_peers`, `show_stats_history_all_peers` | Metric/window/granularity/peer validation, actual history queries, retained peer metadata and display ordering | Empty rings, null-padded history; per-peer query refuses an untracked peer |
 | `show_metrics` | All registry families, including discovery/lookup alias | Error `subsystem not started` until dataplane/handshake/session families are supplied |
-| `connect`, `disconnect`, `path_show`, `path_pin`, `path_unpin`, `probe_start`, `probe_poll`, `probe_cancel` | Required-parameter validation and live provider dispatch; `probe.{c,h}` renders stage reports | Error `subsystem not started` after validation; never claims a mutation succeeded |
+| `connect`, `disconnect`, `unbar`, `path_show`, `path_pin`, `path_unpin`, `probe_start`, `probe_poll`, `probe_cancel` | Required-parameter validation and live provider dispatch; `probe.{c,h}` renders stage reports | Error `subsystem not started` after validation; never claims a mutation succeeded |
 
-These are **20 read queries and 8 live commands**, pinned to upstream
+These are **20 read queries and 9 live commands**, pinned to upstream
 `6aa80504baa0fa312b392009eea0e3e59fb6fe4c`. The C-host pre-node initialization
 errors are explicit availability refusals in the upstream envelope, not a
 claim that upstream constructs a node without an identity. Once a node owner
@@ -4427,7 +4436,7 @@ jansson and libfips-core (identities, addresses, key files): no libgo and no
 `fipsd_fipsctl_test` links the code the tool runs; the `fipsctl` executable
 installs beside `fipsd`. The command contract is upstream
 `docs/reference/cli-fipsctl.md`: `show status|peers|links|tree|sessions|bloom|mmp|cache|connections|transports|routing|identity-cache|native-flows`,
-`acl show`, `stats list|metrics|peers|history <metric> [--peer] [--window]
+`acl show|unbar <peer>`, `stats list|metrics|peers|history <metric> [--peer] [--window]
 [--granularity] [--plot]`, `keygen [-d DIR] [-f] [-s]`, `address [identity]
 [-k PATH]`, `connect <peer> <address> <transport>`, `disconnect <peer>`, `path
 show|pin|unpin`, `probe <target> [--json] [--timeout]`, `-s/--socket`, `-V`,

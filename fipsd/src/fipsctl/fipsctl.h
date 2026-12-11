@@ -20,6 +20,7 @@ typedef enum fipsctl_command {
     FIPSCTL_CMD_ADDRESS,
     FIPSCTL_CMD_CONNECT,
     FIPSCTL_CMD_DISCONNECT,
+    FIPSCTL_CMD_UNBAR,
     FIPSCTL_CMD_PATH_SHOW,
     FIPSCTL_CMD_PATH_PIN,
     FIPSCTL_CMD_PATH_UNPIN,
@@ -39,7 +40,7 @@ typedef struct fipsctl_args {
     const char *dir;             /* keygen -d, profile tick on --dir */
     bool force, to_stdout;       /* keygen */
     const char *identity, *key;  /* address */
-    const char *peer;            /* connect, disconnect, path *, stats history --peer */
+    const char *peer;            /* connect, disconnect, acl unbar, path *, stats history --peer */
     const char *address;         /* connect, path pin */
     const char *transport;       /* connect, path pin */
     bool json;                   /* probe */

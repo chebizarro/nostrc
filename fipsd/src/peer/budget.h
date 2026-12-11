@@ -24,6 +24,7 @@ fipsd_peer_budget *fipsd_peer_budget_create(fipsd_peer_caps total,
 bool fipsd_peer_budget_destroy(fipsd_peer_budget *budget);
 fipsd_peer_admission fipsd_peer_budget_acquire(fipsd_peer_budget *budget,
     fips_transport_id transport, bool pending, fipsd_peer_ticket *ticket);
+bool fipsd_peer_budget_can_promote(const fipsd_peer_ticket *, const fipsd_peer_ticket *credit);
 fipsd_peer_admission fipsd_peer_budget_promote(fipsd_peer_ticket *ticket);
 fipsd_peer_admission fipsd_peer_budget_rebind(fipsd_peer_ticket *ticket, fips_transport_id transport);
 void fipsd_peer_budget_release(fipsd_peer_ticket *ticket);

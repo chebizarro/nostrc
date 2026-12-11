@@ -73,8 +73,15 @@ static const scope_help HELP[] = {
      "  -h, --help  Print help\n"},
     {"acl", "fipsctl acl <COMMAND>", "Show peer ACL information",
      "Commands:\n"
-     "  show  Loaded peer ACL state\n"
-     "  help  Print this message or the help of the given subcommand(s)\n"
+     "  show   Loaded peer ACL state, with the peers barred after a redial loop\n"
+     "  unbar  Clear a peer's redial-loop bar, so it may connect again\n"
+     "  help   Print this message or the help of the given subcommand(s)\n"
+     "\n"
+     "Options:\n"
+     "  -h, --help  Print help\n"},
+    {"acl unbar", "fipsctl acl unbar <PEER>", "Clear a peer's redial-loop bar, so it may connect again",
+     "Arguments:\n"
+     "  <PEER>  Peer identifier: npub (bech32) or hostname from the hosts file\n"
      "\n"
      "Options:\n"
      "  -h, --help  Print help\n"},
@@ -511,6 +518,14 @@ int fipsctl_parse(int argc, char **argv, fipsctl_args *out, FILE *err)
         a.help_scope = scope_lookup(scope)->scope;
     } else if (!strcmp(name, "show")) {
         rc = parse_query_group(argc, argv, i + 1, "show", &a, err, show_lookup);
+    } else if (!strcmp(name, "acl") && i + 1 < argc && !strcmp(argv[i + 1], "unbar")) {
+        static const char *const names[] = {"PEER"};
+        const char *positionals[1] = {0};
+        rc = parse_scope(argc, argv, i + 2, "acl unbar", NULL, 0, names, 1, 1, positionals, err, &help);
+        if (!rc) {
+            a.command = help ? FIPSCTL_CMD_HELP : FIPSCTL_CMD_UNBAR; a.help_scope = "acl unbar";
+            a.peer = positionals[0];
+        }
     } else if (!strcmp(name, "acl")) {
         rc = parse_query_group(argc, argv, i + 1, "acl", &a, err, acl_lookup);
     } else if (!strcmp(name, "keygen")) {
@@ -619,6 +634,13 @@ char *fipsctl_request_for(const fipsctl_args *a, FILE *err)
         json_t *params = json_pack("{s:s}", "npub", npub);
         free(npub);
         return fipsctl_build_command("disconnect", params);
+    }
+    case FIPSCTL_CMD_UNBAR: {
+        char *npub = fipsctl_resolve_peer(a->peer, err);
+        if (!npub) return NULL;
+        json_t *params = json_pack("{s:s}", "npub", npub);
+        free(npub);
+        return fipsctl_build_command("unbar", params);
     }
     case FIPSCTL_CMD_PATH_SHOW:
     case FIPSCTL_CMD_PATH_PIN:

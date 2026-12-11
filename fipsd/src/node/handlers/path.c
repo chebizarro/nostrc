@@ -4,6 +4,8 @@
  * next_wake; outputs are encoded path messages on the named path, endpoint
  * switches through the peer table and connection requests on the transport. */
 #include "node/handlers/internal.h"
+#include "node/settle/table.h"
+#include <fips/proto/settle/join.h>
 #include "transport/transport.h"
 
 /* What each intake feed lists for one linked peer (upstream Listings; see
@@ -79,6 +81,7 @@ static void run_outputs(handlers *h, peer_rec *rec, fips_path_outputs *out)
 {
     for (size_t i = 0; i < out->len && rec->used; ++i) {
         fips_path_output *o = &out->items[i];
+        uint64_t link = fipsd_active_peer_info(rec->peer)->link.value;
         switch (o->kind) {
         case FIPS_PATH_OUTPUT_Send: {
             fips_writer w; fips_writer_init(&w, h->tx_msg, sizeof h->tx_msg);
@@ -101,7 +104,6 @@ static void run_outputs(handlers *h, peer_rec *rec, fips_path_outputs *out)
             fipsd_transport *previous = hs_transport(h, old->transport);
             fips_transport_id old_transport = old->transport;
             fips_transport_addr old_addr = old->addr;
-            if (previous && previous->ops->close_connection) previous->ops->close_connection(previous, &old->addr);
             fipsd_peer_admission a = fipsd_peer_table_rebind(h->peers->table, &rec->addr, o->to.transport, &o->to.addr);
             if (a != FIPSD_ADMIT_OK) {
                 /* The Bundle already switched. Do not keep a live link whose
@@ -114,6 +116,9 @@ static void run_outputs(handlers *h, peer_rec *rec, fips_path_outputs *out)
                 hs_remove_peer(h, rec, FIPS_REKEY_CLOSE_Admin, false, FIPS_FMP_ResourceExhaustion);
                 return;
             }
+            fips_settle_input in = {.kind = FIPS_SETTLE_IN_SWITCHED, .data.switched = {
+                .link = link, .to = fips_settle_path_pair(&o->to), .proven = fips_settle_path_proven(rec->path, &o->to)}};
+            (void)hs_settle_feedback(h, &in);
             /* Upstream relink: the rebind marked the new link before the old
              * one is cleared, so a newcomer never finds the peer unlinked. */
             if (previous && previous->ops->peer_link && !(fips_transport_id_equal(old_transport, o->to.transport) &&
@@ -131,7 +136,7 @@ static void run_outputs(handlers *h, peer_rec *rec, fips_path_outputs *out)
             break;
         }
         case FIPS_PATH_OUTPUT_Orphaned:
-            hs_remove_peer(h, rec, FIPS_REKEY_CLOSE_LinkDead, false, FIPS_FMP_TransportFailure);
+            hs_carrier_lost(h, rec, true);
             return;
         case FIPS_PATH_OUTPUT_Proven: {
             const fipsd_peer_info *info = fipsd_active_peer_info(rec->peer);
@@ -145,7 +150,22 @@ static void run_outputs(handlers *h, peer_rec *rec, fips_path_outputs *out)
             }
             break;
         }
-        default: break; /* Moved/Released driver slots are unused; state/capability notices are diagnostic */
+        case FIPS_PATH_OUTPUT_Capable:
+            (void)hs_settle_feedback(h, &(fips_settle_input){.kind = FIPS_SETTLE_IN_CAPABLE, .data.link = link});
+            break;
+        case FIPS_PATH_OUTPUT_State:
+            (void)hs_settle_feedback(h, &(fips_settle_input){.kind = FIPS_SETTLE_IN_STATE, .data.state = {
+                .link = link, .pair = fips_settle_path_pair(&o->to), .proven = fips_settle_path_proven(rec->path, &o->to)}});
+            break;
+        case FIPS_PATH_OUTPUT_Moved:
+            (void)hs_settle_feedback(h, &(fips_settle_input){.kind = FIPS_SETTLE_IN_MOVED, .data.moved = {
+                .link = link, .from = fips_settle_path_pair(&o->as.moved.from), .to = fips_settle_path_pair(&o->to)}});
+            break;
+        case FIPS_PATH_OUTPUT_Released:
+            (void)hs_settle_feedback(h, &(fips_settle_input){.kind = FIPS_SETTLE_IN_RELEASED, .data.released = {
+                .link = link, .pair = fips_settle_path_pair(&o->to), .keep = o->as.released.keep}});
+            break;
+        default: break;
         }
     }
 }
@@ -160,6 +180,22 @@ static void step(handlers *h, peer_rec *rec, const fips_path_input *input)
     run_outputs(h, rec, &out);
     hs_timers_fold_path(h, rec);
 }
+void hs_path_peer_renew(handlers *h, peer_rec *rec)
+{
+    if (!rec->path_live) return;
+    const fipsd_peer_info *info = fipsd_active_peer_info(rec->peer);
+    fips_path_facts facts = facts_of(h);
+    fips_path_env env = {&facts, hs_mmp_link_cost(h, rec)};
+    fips_path_outputs out = {h->path_outputs, FIPS_PATH_OUTPUTS_MAX, 0};
+    if (fips_path_bundle_renew(rec->path, hs_now(h), &env, (fips_path_ref){info->transport, info->addr}, &out) != FIPS_OK)
+        return;
+    if (rec->listing) memset(rec->listing, 0, sizeof *rec->listing);
+    /* Renewal emits State and Released only; forward them after the redial
+     * plan has finished so releases see the adopted live link. */
+    run_outputs(h, rec, &out);
+    hs_timers_invalidate(h);
+}
+
 void hs_path_peer_removed(handlers *h, peer_rec *rec)
 {
     if (!rec->path_live) return;
@@ -285,11 +321,40 @@ void hs_path_intake(handlers *h, const fips_node_addr *peer, fipsd_path_feed fee
 }
 static const char *state_name(fips_path_state s)
 { return s == FIPS_PATH_Probing ? "probing" : s == FIPS_PATH_Live ? "live" : s == FIPS_PATH_Suspect ? "suspect" : "dead"; }
-json_t *hs_path_show(handlers *h, const fips_node_addr *peer)
+static json_t *not_found(const char *npub)
+{
+    char message[160];
+    snprintf(message, sizeof message, "peer not found: %s", npub);
+    return fipsd_control_error(message);
+}
+static json_t *rtt_ms(bool has, fips_duration d)
+{ return has ? json_integer((json_int_t)(d.secs * 1000 + d.nanos / 1000000)) : json_null(); }
+/* Upstream path_control pin_json: the pin's transport id and name, its
+ * address or null for any path on the transport, and whether it is in force. */
+static json_t *pin_json(handlers *h, const fips_path_bundle_view *v)
+{
+    if (!v->has_pin) return json_null();
+    char addr[300]; size_t n = 0;
+    if (v->pin.has_addr && fips_transport_addr_format(&v->pin.addr, addr, sizeof addr, &n) != FIPS_OK) addr[0] = 0;
+    fipsd_transport *t = hs_transport(h, v->pin.transport);
+    return json_pack("{s:i,s:o,s:o,s:b}", "transport_id", (int)v->pin.transport.value,
+        "transport", t ? json_string(t->name) : json_null(),
+        "addr", v->pin.has_addr ? json_string(addr) : json_null(), "in_force", v->pin_enforced);
+}
+/* Upstream path_control show_paths: the link at one instant, each path's
+ * show_peers row plus what only that read gives (id, acked, heard age,
+ * unanswered probes, proven MTU, attributed frames/bytes, failed frames). */
+json_t *hs_path_show(handlers *h, const fips_node_addr *peer, const char *npub)
 {
     peer_rec *rec = hs_rec_find(h, peer);
-    if (!rec || !rec->path_live) return fipsd_control_error("peer not found");
-    fips_path_bundle_view v; fips_path_bundle_view_get(rec->path, hs_now(h), &v);
+    if (!rec) return not_found(npub);
+    double live = hs_mmp_link_cost(h, rec);
+    if (!rec->path_live)
+        return fipsd_control_ok(json_pack("{s:s,s:b,s:b,s:f,s:b,s:n,s:[]}", "peer", npub,
+            "enabled", h->cfg.path_enabled, "capable", false, "link_cost", live,
+            "link_cost_held", false, "pin", "paths"));
+    fips_instant now = hs_now(h);
+    fips_path_bundle_view v; fips_path_bundle_view_get(rec->path, now, &v);
     json_t *paths = json_array();
     for (size_t i = 0; i < v.len; ++i) {
         fips_path_view *p = &v.paths[i];
@@ -300,30 +365,54 @@ json_t *hs_path_show(handlers *h, const fips_node_addr *peer)
             "transport_id", (int)p->to.transport.value, "transport", t ? json_string(t->name) : json_null(),
             "transport_type", t ? json_string(t->type) : json_null(), "addr", addr, "state", state_name(p->state),
             "active", p->active, "remote_active", p->remote, "role", "normal", "pinned", p->pinned,
-            "last_rtt_ms", p->has_rtt ? json_integer((json_int_t)(p->rtt.secs * 1000 + p->rtt.nanos / 1000000)) : json_null(),
-            "min_rtt_ms", p->has_least ? json_integer((json_int_t)(p->least.secs * 1000 + p->least.nanos / 1000000)) : json_null(),
+            "last_rtt_ms", rtt_ms(p->has_rtt, p->rtt), "min_rtt_ms", rtt_ms(p->has_least, p->least),
             "rtt_samples", (json_int_t)p->samples, "etx", p->etx, "score", p->has_score ? json_real(p->score) : json_null());
-        if (row) json_array_append_new(paths, row);
+        if (!row) continue;
+        json_object_set_new(row, "path_id", json_integer(p->id));
+        json_object_set_new(row, "acked", json_boolean(p->acked));
+        json_object_set_new(row, "heard_ms_ago", rtt_ms(p->has_heard, p->heard));
+        json_object_set_new(row, "unanswered", json_integer(p->misses));
+        json_object_set_new(row, "mtu", p->has_mtu ? json_integer((json_int_t)p->mtu) : json_null());
+        json_object_set_new(row, "rx_frames", json_integer(p->frames));
+        json_object_set_new(row, "rx_bytes", json_integer(p->bytes));
+        json_object_set_new(row, "auth_failures", json_integer(p->fails));
+        json_array_append_new(paths, row);
     }
-    json_t *pin = json_null();
-    if (v.has_pin) {
-        char addr[300]; size_t n = 0;
-        if (v.pin.has_addr && fips_transport_addr_format(&v.pin.addr, addr, sizeof addr, &n) != FIPS_OK) addr[0] = 0;
-        pin = json_pack("{s:i,s:o,s:b}", "transport_id", (int)v.pin.transport.value,
-            "addr", v.pin.has_addr ? json_string(addr) : json_null(), "enforced", v.pin_enforced);
-    }
-    json_t *d = json_pack("{s:b,s:b,s:b,s:f,s:o,s:o}", "enabled", v.enabled, "capable", v.capable, "held", v.held,
-        "link_cost", hs_mmp_link_cost(h, rec), "pin", pin, "paths", paths);
+    json_t *d = json_pack("{s:s,s:b,s:b,s:f,s:b,s:o,s:o}", "peer", npub, "enabled", v.enabled, "capable", v.capable,
+        "link_cost", fips_path_bundle_cost(rec->path, now, live), "link_cost_held", v.held,
+        "pin", pin_json(h, &v), "paths", paths);
     return fipsd_control_ok(d);
 }
-json_t *hs_path_pin(handlers *h, const fips_node_addr *peer, fips_transport_id transport, const fips_transport_addr *addr, bool has_addr, bool pin)
+/* Upstream pin_path/unpin_path check the peer, then that multipath is on
+ * (the Bundle's view, else the configuration), before the transport. */
+json_t *hs_path_refuse(handlers *h, const fips_node_addr *peer, const char *npub)
 {
     peer_rec *rec = hs_rec_find(h, peer);
-    if (!rec || !rec->path_live) return fipsd_control_error("peer not found");
-    if (!h->cfg.path_enabled) return fipsd_control_error("multipath is disabled");
+    if (!rec) return not_found(npub);
+    fips_path_bundle_view v = {.enabled = h->cfg.path_enabled};
+    if (rec->path_live) fips_path_bundle_view_get(rec->path, hs_now(h), &v);
+    return v.enabled ? NULL : fipsd_control_error("multipath is disabled on this node");
+}
+/* After hs_path_refuse. The reply and the operator log carry the pin as it
+ * now stands (null after an unpin). */
+json_t *hs_path_pin(handlers *h, const fips_node_addr *peer, const char *npub, fips_transport_id transport,
+    const fips_transport_addr *addr, bool has_addr, bool pin)
+{
+    json_t *refused = hs_path_refuse(h, peer, npub);
+    if (refused) return refused;
+    peer_rec *rec = hs_rec_find(h, peer);
     fips_path_input in = {.kind = pin ? FIPS_PATH_INPUT_Pin : FIPS_PATH_INPUT_Unpin, .to = {.transport = transport}};
     if (has_addr) in.to.addr = *addr;
     in.as.has_addr = has_addr;
     step(h, rec, &in);
-    return fipsd_control_ok(json_pack("{s:b}", "pinned", pin));
+    json_t *now = json_null();
+    if (rec->used && rec->path_live) {
+        fips_path_bundle_view after; fips_path_bundle_view_get(rec->path, hs_now(h), &after);
+        now = pin_json(h, &after);
+    }
+    char *shown = json_dumps(now, JSON_COMPACT | JSON_ENCODE_ANY);
+    FIPSD_INFO(HMOD, "Path %s by operator: peer=%s pin=%s", pin ? "pinned" : "unpinned", npub, shown ? shown : "?");
+    free(shown);
+    if (!pin) { json_decref(now); now = json_null(); }
+    return fipsd_control_ok(json_pack("{s:o}", "pinned", now));
 }

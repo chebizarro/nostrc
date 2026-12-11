@@ -75,8 +75,8 @@ int peer_dispatcher_tests(void)
     CHECK(go_channel_receive(t.results, &token) == 0);
     for (unsigned i = 0; i < 500; ++i) {
         c = calloc(1, sizeof(*c)); CHECK(c);
-        c->kind = FIPSD_PEER_COMMAND_EVENT; c->node = peer_id(1).node_addr;
-        c->event.kind = FIPSD_PEER_HEARD; c->event.authenticated_bytes = 10; c->event.wall_ms = 1000;
+        c->kind = FIPSD_PEER_COMMAND_HEARD; c->node = peer_id(1).node_addr;
+        c->heard.authenticated_bytes = 10; c->heard.wall_ms = 1000;
         CHECK(go_channel_send(t.dispatcher.inbox, c) == 0);
         CHECK(go_channel_receive(t.results, &token) == 0);
     }

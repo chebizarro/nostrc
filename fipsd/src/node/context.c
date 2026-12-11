@@ -38,6 +38,7 @@ struct fipsd_node {
     fipsd_runtime *runtime;
     CancelContextResult dispatcher_cancel;
     GoChannel *transport_events, *dispatch_stop, *dispatch_done, *workers_done;
+    GoChannel *drain_begin, *peers_cleared; /* lifecycle drain seam -> dispatcher */
     size_t transport_offset, worker_child, netmon_child;
     bool attached;
 };
@@ -148,9 +149,22 @@ static void notify(fipsd_node *n, fipsd_node_event_kind kind, size_t child)
 /* Events serviced per wake before timers and the publish step run once. */
 #define FIPSD_DISPATCH_BATCH 64u
 typedef struct dispatch_state {
-    GoChannel *network, *results, *inbox, *commands;
-    bool failed;
+    GoChannel *network, *results, *inbox, *commands, *drain;
+    bool failed, draining;
 } dispatch_state;
+/* Drain entry on the dispatcher fiber: hand the live peer set to the drain
+ * hook, which sends each the shutdown Disconnect. */
+static void drain_peers(fipsd_node *n)
+{
+    fipsd_peer_table *table = n->context.peers.table;
+    size_t count = fipsd_peer_table_count(table);
+    fips_node_addr *peers = count ? calloc(count, sizeof(*peers)) : NULL;
+    if (count && !peers) { FIPSD_WARN("node", "drain: no memory for the peer set; detach disconnects"); return; }
+    for (size_t i = 0; i < count; ++i)
+        peers[i] = fipsd_active_peer_info(fipsd_peer_table_at(table, i))->identity.node_addr;
+    n->options.drain(n->options.user, peers, count);
+    free(peers);
+}
 static void dispatch_one(fipsd_node *n, dispatch_state *s, int selected, void *value);
 static bool admits_commands(fipsd_node *n)
 { return !n->options.command_ready || n->options.command_ready(n->options.user); }
@@ -159,7 +173,8 @@ static void dispatch(void *arg)
     fipsd_node *n = arg;
     fipsd_node_context *c = &n->context;
     dispatch_state s = {.network = fipsd_netmon_events(c->netmon), .results = fipsd_worker_set_results(c->workers),
-        .inbox = c->peers.inbox, .commands = n->options.command ? n->options.commands : NULL};
+        .inbox = c->peers.inbox, .commands = n->options.command ? n->options.commands : NULL,
+        .drain = n->options.drain ? n->drain_begin : NULL};
     void *user = n->options.user;
     bool attached = n->attached;
     for (;;) {
@@ -172,7 +187,8 @@ static void dispatch(void *arg)
             {GO_SELECT_RECEIVE, s.network, NULL, &value},
             {GO_SELECT_RECEIVE, s.results, NULL, &value},
             {GO_SELECT_RECEIVE, s.inbox, NULL, &value},
-            {GO_SELECT_RECEIVE, admits_commands(n) ? s.commands : NULL, NULL, &value}};
+            {GO_SELECT_RECEIVE, admits_commands(n) ? s.commands : NULL, NULL, &value},
+            {GO_SELECT_RECEIVE, s.drain, NULL, &cancel}};
         fips_instant now = c->peers.clock.now(c->peers.clock.ctx);
         /* One select multiplexes every source with the nearest stored deadline:
          * peer machines/links and the handlers' timer wheel. A failed node
@@ -183,9 +199,14 @@ static void dispatch(void *arg)
             if (w < timeout) timeout = w;
         }
         int selected;
-        if (timeout == UINT64_MAX) selected = go_select(cases, 6);
-        else selected = go_select_timeout(cases, 6, timeout).selected_case;
+        if (timeout == UINT64_MAX) selected = go_select(cases, 7);
+        else selected = go_select_timeout(cases, 7, timeout).selected_case;
         if (selected == 0) break;
+        if (selected == 6) {
+            s.drain = NULL; s.draining = true; /* closed: once */
+            if (!s.failed) drain_peers(n);
+            selected = -1; /* service the timers and the cleared check below */
+        }
         if (selected > 0 && !value) {
             /* Disabled closed channels must not create a busy select loop. */
             if (selected == 2) s.network = NULL;
@@ -194,7 +215,7 @@ static void dispatch(void *arg)
             if (selected == 5) s.commands = NULL;
             continue;
         }
-        dispatch_one(n, &s, selected, value);
+        if (selected >= 0) dispatch_one(n, &s, selected, value);
         /* Service the burst already queued, bounded, before timers and the
          * publish step: completions first so slabs return ahead of new
          * admissions, then packets, peer commands, and originated sends while
@@ -213,6 +234,10 @@ static void dispatch(void *arg)
         if (!s.failed && !fipsd_peer_dispatcher_service(&c->peers)) s.failed = true;
         FIPSD_INSTR_END(timer_on, timer_start, DRIVE_PEER_TIMERS);
         if (!s.failed && n->options.poll && !n->options.poll(user, c->peers.clock.now(c->peers.clock.ctx))) s.failed = true;
+        /* upstream rx loop: "Drain complete: all peers cleared". Once. */
+        if (s.draining && (s.failed || !fipsd_peer_table_count(c->peers.table))) {
+            go_channel_close(n->peers_cleared); s.draining = false;
+        }
         /* A ready select does not park this cooperative fiber. Give socket
          * readers/writers and other nodes a turn even under sustained input. */
         gof_yield();
@@ -319,6 +344,20 @@ static void dispatcher_stop(void *arg)
     void *value;
     (void)go_channel_receive(n->dispatch_done, &value);
 }
+static uint64_t drain_window_ms(void *arg)
+{
+    fipsd_node *n = arg;
+    GoRefPtr ref = go_swap_load(n->context.configs);
+    uint64_t secs = ref.ptr ? fipsd_config_uint(fipsd_config_get(ref.ptr, "node.drain_timeout_secs")) : 2;
+    go_refptr_release(&ref);
+    return secs > UINT64_MAX / 1000 ? UINT64_MAX : secs * 1000;
+}
+static GoChannel *drain_begin(void *arg)
+{
+    fipsd_node *n = arg;
+    go_channel_close(n->drain_begin);
+    return n->peers_cleared;
+}
 static int workers_start(void *arg, fipsd_runtime *rt)
 {
     fipsd_node *n = arg;
@@ -353,8 +392,11 @@ fipsd_node *fipsd_node_create(GoSwap *configs, const fipsd_node_options *options
     n->transport_events = go_channel_create(n->options.queue_capacity);
     n->dispatch_done = go_channel_create(1);
     n->dispatch_stop = go_channel_create(1); n->workers_done = go_channel_create(1);
+    n->drain_begin = go_channel_create(1); n->peers_cleared = go_channel_create(1);
     if (!n->context.netmon || !n->context.peers.inbox || !n->context.workers || !n->transport_events ||
-        !n->dispatch_done || !n->dispatch_stop || !n->workers_done) { fipsd_node_destroy(n); return NULL; }
+        !n->dispatch_done || !n->dispatch_stop || !n->workers_done || !n->drain_begin || !n->peers_cleared) {
+        fipsd_node_destroy(n); return NULL;
+    }
     return n;
 }
 fipsd_transport_registry *fipsd_node_transports(fipsd_node *n) { return &n->registry; }
@@ -379,9 +421,16 @@ fipsd_subsystem *fipsd_node_subsystem(fipsd_node *n)
     children[count++] = (fipsd_node_child){.name = "workers", .start = workers_start, .stop = workers_stop, .user = n, .degraded = workers_degraded};
     n->registry.sealed = true;
     n->lifecycle = fipsd_lifecycle_create(children, count);
+    if (n->lifecycle && n->options.drain)
+        fipsd_lifecycle_set_drain(n->lifecycle, &(fipsd_lifecycle_drain){drain_window_ms, drain_begin, n});
     return n->lifecycle ? fipsd_lifecycle_subsystem(n->lifecycle) : NULL;
 }
 GoSwap *fipsd_node_status_slot(fipsd_node *n) { return n->lifecycle ? fipsd_lifecycle_status(n->lifecycle) : NULL; }
+GoSwap *fipsd_node_context_status(const fipsd_node_context *c)
+{
+    const fipsd_node *n = (const fipsd_node *)c; /* the context is the node's first member */
+    return n->lifecycle ? fipsd_lifecycle_status(n->lifecycle) : NULL;
+}
 const fipsd_node_context *fipsd_node_get_context(const fipsd_node *n) { return &n->context; }
 void fipsd_node_destroy(fipsd_node *n)
 {
@@ -401,6 +450,8 @@ void fipsd_node_destroy(fipsd_node *n)
     if (n->dispatch_done) go_channel_unref(n->dispatch_done);
     if (n->dispatch_stop) go_channel_unref(n->dispatch_stop);
     if (n->workers_done) go_channel_unref(n->workers_done);
+    if (n->drain_begin) go_channel_unref(n->drain_begin);
+    if (n->peers_cleared) go_channel_unref(n->peers_cleared);
     fips_identity_destroy(n->context.identity); fips_identity_destroy_secp(n->context.secp);
     go_refptr_release(&n->context.initial); sodium_memzero(n->context.epoch, sizeof(n->context.epoch)); free(n);
 }

@@ -104,7 +104,7 @@ endif()
 
 # Peer owners and dispatcher (nostrc-9keoz.4); profiles remain in libfips-core.
 target_sources(fipsd_lib PRIVATE
-  src/peer/active.c src/peer/data.c src/peer/machine.c src/peer/budget.c
+  src/peer/active.c src/peer/data.c src/peer/timing.c src/peer/budget.c
   src/peer/identities.c src/peer/table.c src/peer/dispatcher.c)
 # YAML belongs to the host, never libfips-core.
 pkg_check_modules(FIPSD_YAML REQUIRED IMPORTED_TARGET yaml-0.1)
@@ -121,7 +121,8 @@ target_sources(fipsd_lib PRIVATE
 
 # Node host lifecycle and transport registration (nostrc-9keoz.5).
 target_sources(fipsd_lib PRIVATE
-  src/node/lifecycle.c src/node/context.c src/node/transport.c
+  src/node/lifecycle/lifecycle.c src/node/lifecycle/supervisor.c src/node/lifecycle/drain.c
+  src/node/peering/peering.c src/node/context.c src/node/transport.c
   src/node/worker_set.c src/node/netmon.c)
 # Unix control protocol and immutable provider projections (nostrc-9keoz.3).
 pkg_check_modules(FIPSD_JANSSON REQUIRED IMPORTED_TARGET jansson)
@@ -135,11 +136,12 @@ target_sources(fipsd_lib PRIVATE src/control/render.c)
 target_sources(fipsd_lib PRIVATE src/node/transport_loopback.c)
 # Node protocol handlers (nostrc-9keoz.6).
 target_sources(fipsd_lib PRIVATE
+  src/node/settle/maps.c src/node/settle/table.c src/node/settle/exec/install.c
   src/node/handlers/handlers.c src/node/handlers/handshake.c src/node/handlers/rekey.c
   src/node/handlers/session.c src/node/handlers/tree.c src/node/handlers/bloom.c
   src/node/handlers/lookup.c src/node/handlers/mmp.c src/node/handlers/path.c
   src/node/handlers/probe.c src/node/handlers/timeout.c src/node/handlers/native.c
-  src/node/handlers/netmon.c src/node/handlers/provider.c)
+  src/node/handlers/netmon.c src/node/handlers/provider.c src/node/handlers/peering.c)
 
 # Snapshot dataplane and bounded packet crypto (nostrc-9keoz.7).
 target_sources(fipsd_lib PRIVATE

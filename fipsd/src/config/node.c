@@ -145,7 +145,7 @@ static const cfg_field schema_node_path_probe[] = {
     END
 };
 static const cfg_field schema_node_path[] = {
-    B("enabled","false"),
+    B("enabled","true"),
     U32("min_samples","2"),
     B("mix_kinds","true"),
     M("switch",schema_node_path_switch),

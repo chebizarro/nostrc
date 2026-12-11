@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "node/handlers/internal.h"
+#include "node/settle/table.h"
 #include <stdatomic.h>
 #include <time.h>
 
@@ -59,33 +60,6 @@ bool hs_peer_identity(handlers *h, const fips_peer_key *key, fips_peer_identity 
     if (fips_peer_key_to_xonly(h->secp, key, &x) != FIPS_IDENTITY_OK) return false;
     return fips_peer_identity_from_pubkey(h->secp, &x, out) == FIPS_IDENTITY_OK;
 }
-peer_rec *hs_rec_find(handlers *h, const fips_node_addr *addr)
-{
-    for (size_t i = 0; i < h->cfg.peer_capacity; ++i)
-        if (h->recs[i].used && !memcmp(h->recs[i].addr.bytes, addr->bytes, 16)) return &h->recs[i];
-    return NULL;
-}
-peer_rec *hs_rec_by_peer(handlers *h, const fipsd_active_peer *peer)
-{
-    for (size_t i = 0; i < h->cfg.peer_capacity; ++i)
-        if (h->recs[i].used && h->recs[i].peer == peer) return &h->recs[i];
-    return NULL;
-}
-peer_rec *hs_rec_alloc(handlers *h, fipsd_active_peer *peer)
-{
-    for (size_t i = 0; i < h->cfg.peer_capacity; ++i) if (!h->recs[i].used) {
-        peer_rec *r = &h->recs[i];
-        fips_path_bundle *path = r->path;
-        memset(r, 0, sizeof(*r));
-        r->path = path; r->used = true; r->peer = peer;
-        r->addr = fipsd_active_peer_info(peer)->identity.node_addr;
-        h->dataplane->needs_publish = true;
-        return r;
-    }
-    return NULL;
-}
-void hs_rec_free(handlers *h, peer_rec *rec)
-{ fipsd_dp_link_moved(h, rec); h->dataplane->needs_publish = true; rec->used = false; rec->peer = NULL; }
 void hs_notice_full(handlers *h, const fipsd_node_notice *notice, const uint8_t *payload, size_t len)
 {
     if (!h->notices) return;
@@ -151,6 +125,7 @@ static void free_storage(handlers *h)
     }
     free(h->held); free(h->history); free(h->history_peers); free(h->history_samples);
     free(h->bloom_actions); free(h->path_outputs); free(h->probe_facts);
+    hs_peering_free(h);
     h->bloom_actions = NULL; h->path_outputs = NULL; h->probe_facts = NULL;
     for (size_t i = 0; i < FIPSD_HANDLERS_PROBE_JOBS; ++i) { free(h->probes[i].probe); free(h->probes[i].report); }
     h->recs = NULL; h->legs = NULL; h->index_map = NULL; h->configured = NULL; h->index_storage = NULL;
@@ -165,6 +140,7 @@ static void command_discard(handler_command *c);
 void fipsd_node_handlers_destroy(fipsd_node_handlers *h)
 {
     if (!h) return;
+    hs_settle_destroy(h);
     fipsd_dp_destroy(h->dataplane);
     free_storage(h);
     if (h->commands) {
@@ -368,7 +344,7 @@ static bool attach(void *user, const fipsd_node_attach *a)
     h->timers = (hs_timers){.stale = true};
     h->next_link_id = 1;
     load_core(h);
-    if (!allocate(h) || !fipsd_dp_init(h)) return false;
+    if (!allocate(h) || !hs_peering_init(h) || !fipsd_dp_init(h)) return false;
     fips_index_allocator_init(&h->indices, h->index_storage, h->cfg.peer_capacity * 4, FIPS_INDEX_DEFAULT_MAX_ATTEMPTS, h->entropy);
     fips_token_bucket stranger, established;
     fips_token_bucket_init(&stranger, h->cfg.core.handshake, h->origin);
@@ -397,6 +373,7 @@ static void detach(void *user)
     hs_probe_close_all(h);
     hs_session_close_all(h);
     hs_close_all(h);
+    hs_settle_detach(h);
     hs_publish(h, hs_now(h));
     /* Every lease must have returned through Release outputs. */
     if (fips_index_allocator_count(&h->indices))
@@ -412,6 +389,10 @@ static bool on_transport_event(void *user, const fipsd_transport_event *e)
     if (e->kind == FIPSD_TRANSPORT_PACKET) return fipsd_dp_rx(h, e);
     hs_timers_invalidate(h); /* discovery, connect and disconnect start/end legs, retries and peers */
     if (e->kind == FIPSD_TRANSPORT_DISCOVERED) {
+        /* Discovery growth is the reconciler's opportunistic layer upstream,
+         * which a draining node does not run: no new dial once DRAINING. */
+        hs_peering_observe(h);
+        if (h->peering.gate == FIPSD_PEERING_SUSPENDED) return true;
         if (!strcmp(t->type, "ethernet") && t->auto_connect && e->size == 32) {
             fips_xonly_pubkey key; fips_peer_identity peer;
             memcpy(key.bytes, e->bytes, 32);
@@ -422,7 +403,7 @@ static bool on_transport_event(void *user, const fipsd_transport_event *e)
         for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
             configured_peer *c = &h->configured[i];
             if (c->used && fips_transport_id_equal(c->transport, e->id) && fips_transport_addr_equal(&c->addr, &e->address) &&
-                !hs_rec_find(h, &c->identity.node_addr) && !c->dialing)
+                !hs_rec_find(h, &c->identity.node_addr))
                 (void)hs_dial(h, &c->identity, c->transport, &c->addr, true);
         }
         /* Upstream poll_transport_discovery: a beacon carrying the peer's
@@ -440,15 +421,12 @@ static bool on_transport_event(void *user, const fipsd_transport_event *e)
         for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
             pending_leg *leg = &h->legs[i];
             if (!leg->used || !fips_transport_id_equal(leg->transport, e->id) || !fips_transport_addr_equal(&leg->addr, &e->address)) continue;
-            fipsd_peer_event ev = {.kind = e->kind == FIPSD_TRANSPORT_CONNECTED ? FIPSD_PEER_CONNECTED : FIPSD_PEER_CONNECT_FAILED};
-            fipsd_peer_actions actions;
-            fipsd_peer_machine_step(&leg->machine, hs_now(h), &ev, &actions);
-            if (!hs_leg_effects(h, leg, &actions)) return true;
+            hs_leg_transport_event(h, leg, e->kind == FIPSD_TRANSPORT_CONNECTED);
         }
         if (e->kind == FIPSD_TRANSPORT_DISCONNECTED) {
             fipsd_active_peer *p = fipsd_peer_table_endpoint(h->peers->table, e->id, &e->address);
             peer_rec *rec = p ? hs_rec_by_peer(h, p) : NULL;
-            if (rec) hs_remove_peer(h, rec, FIPS_REKEY_CLOSE_LinkDead, false, FIPS_FMP_TransportFailure);
+            if (rec) hs_carrier_lost(h, rec, false);
         }
     }
     return true;
@@ -500,6 +478,13 @@ static bool on_command(void *user, void *message)
     case HCMD_LEARN_IDENTITY: (void)fipsd_identity_cache_put(&h->identities, c->identity, hs_wall_ms(h)); break;
     case HCMD_DIAL_CONFIGURED: (void)hs_dial_configured(h); break;
     case HCMD_PATH_INTAKE: hs_path_intake(h, &c->node, c->feed, c->transport, &c->addr); break;
+    case HCMD_OVERLAY_ADVERT: {
+        fipsd_node_overlay_endpoint to[FIPSD_NODE_OVERLAY_ENDPOINTS];
+        size_t n = c->len / sizeof *to;
+        memcpy(to, c->payload, n * sizeof *to);
+        hs_peering_overlay(h, &c->identity, c->created_at_secs, c->sweep, to, n, &c->feedback);
+        break;
+    }
     case HCMD_CONTROL: {
         /* A completed control command is a snapshot barrier, including for
          * earlier mailbox mutations (e.g. DNS identity seeding). Publish before
@@ -607,6 +592,18 @@ int fipsd_node_handlers_dial_configured(fipsd_node_handlers *h)
 {
     handler_command *c = command_new(HCMD_DIAL_CONFIGURED, 0);
     return c ? enqueue(h, c) : -1;
+}
+int fipsd_node_handlers_overlay_advert(fipsd_node_handlers *h, const fips_peer_identity *peer,
+    uint64_t created_at_secs, bool sweep, const fipsd_node_overlay_endpoint *endpoints, size_t count,
+    const fipsd_node_overlay_feedback *feedback)
+{
+    if (!count || count > FIPSD_NODE_OVERLAY_ENDPOINTS) return -1;
+    handler_command *c = command_new(HCMD_OVERLAY_ADVERT, count * sizeof *endpoints);
+    if (!c) return -1;
+    c->identity = *peer; c->created_at_secs = created_at_secs; c->sweep = sweep;
+    if (feedback) c->feedback = *feedback;
+    memcpy(c->payload, endpoints, count * sizeof *endpoints);
+    return enqueue(h, c);
 }
 /* Live control commands run on connection fibers (provider.c builds them). */
 json_t *hs_control_enqueue(handlers *h, const char *name, const json_t *params, const fipsd_control_request_context *rc);

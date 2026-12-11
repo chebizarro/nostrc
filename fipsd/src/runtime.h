@@ -23,8 +23,9 @@
  *         the already-started subsystems in reverse and tears the runtime
  *         down; start returns -1.
  * run:    blocks the calling (main) thread until the root context is
- *         cancelled: SIGINT/SIGTERM via the signal fiber, or
- *         fipsd_runtime_shutdown(). Then: stop() on every started subsystem in
+ *         cancelled: fipsd_runtime_shutdown(), or after a graceful drain
+ *         (fipsd_runtime_drain(); the first SIGINT/SIGTERM via the signal
+ *         fiber, a second one during the drain cancels at once). Then: stop() on every started subsystem in
  *         reverse order; wait for the subsystem wait group up to cfg.grace_ms
  *         (FIPSD_RUN_GRACE_ELAPSED if it does not drain); stop the signal
  *         fiber; gof_request_stop(); gof_join_background(); blocking executor
@@ -60,6 +61,13 @@ struct fipsd_subsystem {
     void (*stop)(fipsd_subsystem *self, fipsd_runtime *rt);
     void *user;
 };
+/* From a subsystem's own start(): give it a graceful drain hook (upstream
+ * Node::enter_drain), run before the root context is cancelled, on a fiber,
+ * in reverse registration order, once per run. It returns when its own
+ * bounded window closes, or at once on root cancellation; the runtime then
+ * cancels and stops. Returns 0, or -1 for a subsystem not registered here. */
+typedef void (*fipsd_subsystem_drain)(fipsd_subsystem *self, fipsd_runtime *rt);
+int fipsd_runtime_set_drain(fipsd_runtime *rt, fipsd_subsystem *self, fipsd_subsystem_drain drain);
 
 #define FIPSD_RUNTIME_MAX_SUBSYSTEMS 16
 #define FIPSD_RUNTIME_DEFAULT_GRACE_MS 5000u
@@ -88,8 +96,13 @@ int fipsd_runtime_register(fipsd_runtime *rt, fipsd_subsystem *subsystem);
 int fipsd_runtime_start(fipsd_runtime *rt);
 /* Returns a fipsd_run_status (>= 0), or -1 when the runtime is not started. */
 int fipsd_runtime_run(fipsd_runtime *rt);
-/* Programmatic equivalent of SIGTERM; idempotent, callable from any thread. */
+/* Immediate stop: cancels the root context. Idempotent, any thread. */
 void fipsd_runtime_shutdown(fipsd_runtime *rt);
+/* Graceful stop, the SIGTERM path: once start has completed, drain every started
+ * subsystem with a drain hook (reverse order) on a tracked fiber, then shut
+ * down. Before start completes, without drain hooks, or while a drain is under
+ * way it shuts down at once. Idempotent, any thread; run() still joins. */
+void fipsd_runtime_drain(fipsd_runtime *rt);
 
 GoContext *fipsd_runtime_context(fipsd_runtime *rt);
 GoWaitGroup *fipsd_runtime_wait_group(fipsd_runtime *rt);

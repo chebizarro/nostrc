@@ -153,7 +153,7 @@ static void states(void)
 typedef struct {
     fipsd_nostr_node_driver driver; /* callbacks' user is this first member */
     GoChannel *live, *published, *advertised, *cached, *fetched, *dialed;
-    bool (*dial)(void *, const char *, const fipsd_nostr_advert *); /* the production driver's */
+    bool (*dial)(void *, const char *, const fipsd_nostr_advert *, bool); /* the production driver's */
     fipsd_config *config; GoSwap *configs; fipsd_node *node; fipsd_node_handlers *handlers;
     fipsd_transport *udp; fipsd_nostr_runtime *relay; fipsd_netmon_source netmon;
 } node;
@@ -173,9 +173,9 @@ static void cached(void *arg, const char *key, bool live)
 { (void)key; node *n = arg; if (live) assert(!go_channel_try_send(n->cached, n)); }
 static void fetched(void *arg, const char *key, fipsd_nostr_refetch_outcome o)
 { (void)key; node *n = arg; assert(!go_channel_try_send(n->fetched, (void *)(uintptr_t)(o + 1))); }
-static bool dialed(void *arg, const char *key, const fipsd_nostr_advert *a)
+static bool dialed(void *arg, const char *key, const fipsd_nostr_advert *a, bool sweep)
 {
-    node *n = arg; bool queued = n->dial(arg, key, a);
+    node *n = arg; bool queued = n->dial(arg, key, a, sweep);
     assert(!go_channel_try_send(n->dialed, (void *)(uintptr_t)(queued ? 2 : 1))); return queued;
 }
 static void init_node(node *n, fipsd_runtime *rt, const char *yaml, bool relay)

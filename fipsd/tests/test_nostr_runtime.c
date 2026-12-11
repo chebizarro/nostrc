@@ -25,9 +25,9 @@ static void notify(observer *o, notice_kind kind, bool ok, int value, const char
     if (text) snprintf(n->text, sizeof(n->text), "%s", text);
     CHECK(go_channel_try_send(o->notices, n) == 0);
 }
-static bool dial(void *user, const char *key, const fipsd_nostr_advert *a)
+static bool dial(void *user, const char *key, const fipsd_nostr_advert *a, bool sweep)
 {
-    observer *o = user; CHECK(a->endpoint_count == 1); atomic_fetch_add(&o->dials, 1);
+    (void)sweep; observer *o = user; CHECK(a->endpoint_count == 1); atomic_fetch_add(&o->dials, 1);
     notify(o, DIAL, true, 0, key); return true;
 }
 static bool local(void *user, fipsd_nostr_advert *a)
@@ -206,6 +206,42 @@ static void nip11_ladder(fips_identity *me)
     scenario_stop(&sc);
     puts("NIP-11: fetch failure re-probed on the backoff ladder and relay joined; unsupported document stays refused: OK");
 }
+/* nostrc-qtpj9.8: the node answers an open-discovery advert. An EOSE
+ * catch-up offers it as the startup sweep; a refusal keeps it undelivered,
+ * so the node's re-offer (not a sweep) offers it again; only an accepted
+ * answer marks it delivered, after which a re-offer offers nothing. */
+static bool pending_dial(void *user, const char *key, const fipsd_nostr_advert *a, bool sweep)
+{
+    observer *o = user; CHECK(a->endpoint_count == 1 && a->created_at); atomic_fetch_add(&o->dials, 1);
+    notify(o, DIAL, true, sweep, key); return false; /* handed to the node, not yet taken */
+}
+static void overlay_feedback(fips_identity *me, fips_identity *them)
+{
+    fixture *f = fixture_start();
+    char key[65]; fips_xonly_pubkey pk = fips_identity_pubkey(them); sodium_bin2hex(key, sizeof key, pk.bytes, 32);
+    char *old = advert(them, now_ms() / 1000 - 10, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, SEED, -1, old); free(old);
+    char yaml[1024]; snprintf(yaml, sizeof yaml, "node:\n  rendezvous:\n    nostr:\n      enabled: true\n      policy: open\n      advertise: false\n      advert_relays: ['%s']\n      dm_relays: ['%s']\n", fixture_url(f, 0), fixture_url(f, 0));
+    fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(config);
+    observer o = {.notices = go_channel_create(256)};
+    fipsd_rendezvous_driver driver = {.user = &o, .dial_candidate = pending_dial, .local_advert = local,
+        .boundary = boundary, .publish_result = published, .refetch_result = fetched};
+    fipsd_nostr_runtime *r = fipsd_nostr_runtime_create(config, me, NULL, driver); CHECK(r); fipsd_config_free(config);
+    fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.handle_signals = false; rc.workers = 2;
+    fipsd_runtime *host = fipsd_runtime_create(&rc); CHECK(host);
+    CHECK(fipsd_runtime_register(host, fipsd_nostr_runtime_subsystem(r)) == 0 && fipsd_runtime_start(host) == 0);
+    CHECK(wait_text(&o, DIAL, 1, key).ok);                 /* EOSE catch-up: the startup sweep */
+    CHECK(fipsd_nostr_runtime_overlay_result(r, key, false, "no overlay budget"));
+    CHECK(fipsd_nostr_runtime_reoffer(r, 1));
+    CHECK(wait_text(&o, DIAL, 0, key).ok);                 /* re-offered, not as a sweep */
+    CHECK(fipsd_nostr_runtime_overlay_result(r, key, true, "enqueued"));
+    CHECK(fipsd_nostr_runtime_reoffer(r, 1));
+    CHECK(fipsd_nostr_runtime_refetch(r, key)); (void)wait_notice(&o, FETCHED, -1); /* FIFO barrier */
+    CHECK(atomic_load(&o.dials) == 2);                     /* delivered: not offered again */
+    fipsd_runtime_shutdown(host); CHECK(fipsd_runtime_run(host) == FIPSD_RUN_OK);
+    fipsd_runtime_destroy(host); fipsd_nostr_runtime_destroy(r); fixture_destroy(f);
+    void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);
+    puts("overlay feedback: catch-up is the startup sweep; a refusal is re-offered; only an accepted advert is delivered: OK");
+}
 int main(void)
 {
     CHECK(sodium_init() >= 0); pure();
@@ -293,7 +329,7 @@ int main(void)
     fipsd_runtime_destroy(host); fipsd_nostr_runtime_destroy(r);
     fixture_destroy(f);
     void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);
-    advert_refusals(me); nip11_ladder(me);
+    advert_refusals(me); nip11_ladder(me); overlay_feedback(me, them);
     fips_identity_destroy(them); fips_identity_destroy(me); fips_identity_destroy_secp(secp);
     puts("Nostr runtime: local WebSocket relay, OK/EOSE/CLOSED/AUTH, dedupe, refetch, sessions, freshness, failures passed");
     return 0;

@@ -4,6 +4,7 @@
  * PeerRestarted apply settlement, Deliver is handed to the link/session message
  * dispatch AFTER the machine's output list has been executed in full. */
 #include "node/handlers/internal.h"
+#include "node/settle/table.h"
 #include "fiber_hooks.h"
 
 static uint16_t jitter_draw(void *ctx, uint16_t bound)
@@ -28,48 +29,6 @@ void hs_env(handlers *h, fips_rekey_env *env, fips_rekey_transport transport)
         .jitter_ctx = h, .local = &h->local, .scratch = h->scratch, .scratch_capacity = sizeof h->scratch,
         .replay_mark_observer = h->dataplane ? replay_mark_observed : NULL, .replay_mark_ctx = h->dataplane};
 }
-/* Receive-index map (upstream peers_by_index): one node-wide allocator makes
- * the index unique. Transport is retained as binding provenance, not a second
- * session identity (upstream rekey.rs run_link_outputs). */
-void hs_index_bind(handlers *h, const fips_node_addr *peer, fips_rekey_transport transport, uint32_t index)
-{
-    index_entry *slot = NULL;
-    for (size_t i = 0; i < h->index_map_capacity; ++i) {
-        index_entry *e = &h->index_map[i];
-        if (e->used && e->index == index) { e->peer = *peer; return; }
-        if (!e->used && !slot) slot = e;
-    }
-    if (slot) *slot = (index_entry){.used = true, .index = index, .transport = transport, .peer = *peer};
-    else FIPSD_ERROR(HMOD, "receive index map full");
-}
-void hs_index_unbind(handlers *h, fips_rekey_transport transport, uint32_t index)
-{
-    (void)transport;
-    for (size_t i = 0; i < h->index_map_capacity; ++i) {
-        index_entry *e = &h->index_map[i];
-        if (e->used && e->index == index) e->used = false;
-    }
-}
-void hs_index_forget_peer(handlers *h, const fips_node_addr *peer)
-{
-    for (size_t i = 0; i < h->index_map_capacity; ++i)
-        if (h->index_map[i].used && !memcmp(h->index_map[i].peer.bytes, peer->bytes, 16)) h->index_map[i].used = false;
-}
-peer_rec *hs_index_lookup(handlers *h, fips_rekey_transport transport, uint32_t index)
-{
-    for (size_t i = 0; i < h->index_map_capacity; ++i) {
-        index_entry *e = &h->index_map[i];
-        if (!e->used || e->index != index) continue;
-        peer_rec *rec = hs_rec_find(h, &e->peer);
-        /* Resolve by index alone for a multipath Bundle, as upstream's
-         * encrypted ingress does. This selects a session, not an authenticated
-         * peer/path: hs_link_frame must still open and replay-check the frame. */
-        if (e->transport == transport || hs_rec_multipath(rec)) return rec;
-        return NULL;
-    }
-    return NULL;
-}
-
 typedef struct exec_ctx {
     handlers *h;
     peer_rec *rec;                 /* link execution */
@@ -193,10 +152,21 @@ static void effect(void *c, const fips_rekey_output *o, const uint8_t *plaintext
         else x->session_installed = true;
         break;
     case FIPS_REKEY_OUT_PeerRestarted:
-        if (x->rec) link_restarted(h, x->rec);
+        if (x->rec) {
+            link_restarted(h, x->rec);
+            fips_rekey_view view = fipsd_active_peer_link_view(x->rec->peer);
+            if (view.has_peer_epoch) {
+                fips_settle_input in = {.kind = FIPS_SETTLE_IN_PEER_EPOCH, .data.epoch.peer = x->rec->addr};
+                memcpy(in.data.epoch.epoch, view.peer_epoch, sizeof(in.data.epoch.epoch));
+                (void)hs_settle_feedback(h, &in);
+            }
+        }
         break;
     case FIPS_REKEY_OUT_ReplaceRequested:
         if (x->result) x->result->replace = true;
+        break;
+    case FIPS_REKEY_OUT_RedialRequested:
+        if (x->result) x->result->redial = true;
         break;
     case FIPS_REKEY_OUT_Teardown:
         ++h->counters.rekey_teardown;
@@ -302,6 +272,8 @@ void hs_link_message(handlers *h, peer_rec *rec, fipsd_transport *t, const fips_
     if (!len) return;
     fips_link_message_type type;
     if (fips_link_message_type_from_u8(message[0], &type, NULL) != FIPS_OK) { ++h->counters.frames_dropped; return; }
+    if (t && from)
+        hs_settle_heard(h, &rec->addr, (fips_settle_pair){t->id, *from}, (uint8_t)type, rec->last_heard);
     const uint8_t *body = message + 1; size_t body_len = len - 1;
     /* Path messages belong to the authenticated frame's ingress transport,
      * not the peer's active send path (which may be a different binding). */
@@ -385,6 +357,7 @@ static bool session_execute(handlers *h, fips_session_entry *entry, const uint8_
         hs_mark_dirty(h);
     }
     if (r.delivered && entry->occupied && input && r.end <= len && r.begin <= r.end) {
+        if (ext) hs_session_seen(h, &entry->peer, &ext->carrier, true);
         /* Only after AEAD AND replay admission: plaintext CP fields at the
          * endpoint are never accepted by the transit warming path. */
         fips_fsp_encrypted_header header;

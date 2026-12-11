@@ -4,6 +4,7 @@
  * state changes and on every tick; live commands are enqueued to the dispatcher
  * and answered on a capacity-one reply channel selected against cancellation. */
 #include "node/handlers/internal.h"
+#include "node/settle/table.h"
 #include "control/counter_schema.h"
 #include "cli.h"
 #include "transport/transport.h"
@@ -167,12 +168,6 @@ static json_t *layer_json(const fips_mmp_metrics *m, bool session, bool spin_ini
     }
     return o;
 }
-static const char *peer_state_name(fipsd_peer_state s)
-{
-    static const char *const names[] = {"discovered", "connecting", "handshaking", "authorizing", "established",
-        "active", "maintaining", "closing", "failed", "closed"};
-    return (size_t)s < sizeof names / sizeof names[0] ? names[s] : "unknown";
-}
 static bool cache_row(void *ctx, const uint8_t addr[16], const fips_cache_entry *e)
 {
     struct { handlers *h; snap *x; fipsd_control_cache_entry *rows; size_t n, cap; } *c = ctx;
@@ -211,6 +206,26 @@ static cache_view *cache_scan(handlers *h, fips_instant now, uint64_t now_ms)
     v->rows = cc.rows; v->nrows = cc.n;
     return v;
 }
+/* Upstream barred_peers: every bar running now, with the npub while the
+ * identity is still known. */
+static const json_t *barred_json(handlers *h, snap *x, fips_instant now)
+{
+    const fips_settle_table *t = hs_settle_view(h);
+    json_t *out = sjson(x, json_array());
+    if (!t || !out) return out;
+    enum { MAX = 64 };
+    fips_node_addr peers[MAX]; fips_settle_barring bars[MAX];
+    size_t n = fips_settle_gate_bars(fips_settle_table_gates(t), now, peers, bars, MAX);
+    for (size_t i = 0; i < n && i < MAX; ++i) {
+        const char *npub = npub_of(h, x, &peers[i]);
+        const char *hex = hex_of(x, &peers[i]), *display = display_of(x, &peers[i]);
+        json_t *row = json_pack("{s:o,s:s,s:s,s:I,s:I}", "npub", npub ? json_string(npub) : json_null(),
+            "node_addr", hex, "display_name", display,
+            "remaining_secs", (json_int_t)bars[i].remaining.secs, "trips", (json_int_t)bars[i].trips);
+        if (row) json_array_append_new(out, row);
+    }
+    return out;
+}
 static snap *build(handlers *h, fips_instant now)
 {
     FIPSD_PERF_BEGIN(header_start);
@@ -239,6 +254,7 @@ static snap *build(handlers *h, fips_instant now)
     s->acl.deny_entries = json_object_get(acl, "deny_entries");
     s->acl.allow_file_entries = json_object_get(acl, "allow_file_entries");
     s->acl.deny_file_entries = json_object_get(acl, "deny_file_entries");
+    s->acl.barred = barred_json(h, x, now);
     go_refptr_release(&cfg);
     /* Upstream node mesh estimate and last filter actually sent up-tree. */
     if (hs_stats_mesh(h, &x->mesh)) { x->has_mesh = true; s->estimated_mesh_size = &x->mesh; }
@@ -330,7 +346,7 @@ static snap *build(handlers *h, fips_instant now)
         json_array_append_new(peer_rows, row);
         json_array_append_new(link_rows, json_pack("{s:I,s:i,s:s,s:s,s:s,s:I,s:{s:I,s:I,s:I,s:I,s:I}}", "link_id", (json_int_t)info->link.value,
             "transport_id", (int)info->transport.value, "remote_addr", addr, "direction", info->direction == FIPS_LINK_OUTBOUND ? "outbound" : "inbound",
-            "state", peer_state_name(info->state), "created_at_ms", (json_int_t)info->data.authenticated_at,
+            "state", info->data.frame_heard ? "active" : "established", "created_at_ms", (json_int_t)info->data.authenticated_at,
             "stats", "packets_sent", (json_int_t)info->data.link_stats.packets_sent, "packets_recv", (json_int_t)info->data.link_stats.packets_recv,
             "bytes_sent", (json_int_t)info->data.link_stats.bytes_sent, "bytes_recv", (json_int_t)info->data.link_stats.bytes_recv,
             "last_recv_ms", (json_int_t)info->data.link_stats.last_recv_ms));
@@ -400,9 +416,11 @@ static snap *build(handlers *h, fips_instant now)
     for (size_t i = 0; conns && i < h->cfg.peer_capacity; ++i) {
         pending_leg *leg = &h->legs[i];
         if (!leg->used) continue;
+        const fips_settle_table *table = hs_settle_view(h);
+        const fips_settle_leg *dial = table ? fips_settle_leg_get(fips_settle_table_legs(table), leg->link.value) : NULL;
         conns[legs++] = (fipsd_control_connection){.link_id = leg->link.value, .started_at_ms = wall_of(h, leg->started),
-            .last_activity_ms = wall_of(h, leg->started), .direction = "outbound", .handshake_state = peer_state_name(leg->machine.state),
-            .expected_peer = hex_of(x, &leg->expected.node_addr), .resend_count = leg->machine.conn.resend_count};
+            .last_activity_ms = wall_of(h, leg->started), .direction = "outbound", .handshake_state = leg->hs_live ? "handshaking" : "connecting",
+            .expected_peer = hex_of(x, &leg->expected.node_addr), .resend_count = dial ? dial->sent : 0};
     }
     s->connections = conns; s->connections_count = legs; s->connection_count = legs;
     /* Transports */
@@ -581,10 +599,17 @@ static fipsd_transport *parse_transport(handlers *h, const json_t *params)
     }
     return NULL;
 }
+#ifdef FIPSD_TEST_HOOKS
+fipsd_control_hook fipsd_test_control_hook;
+void *fipsd_test_control_user;
+#endif
 /* Runs on the dispatcher: the mailbox command handler calls this. */
 json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
 {
     fips_peer_identity peer;
+#ifdef FIPSD_TEST_HOOKS
+    if (fipsd_test_control_hook) fipsd_test_control_hook(fipsd_test_control_user, h, name);
+#endif
     if (!strcmp(name, "connect")) {
         if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");
         fipsd_transport *t = parse_transport(h, params);
@@ -594,35 +619,62 @@ json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
         if (!t || !addr || fipsd_transport_parse_address(t, addr, &a) != FIPS_OK) return fipsd_control_error("unknown transport or address");
         (void)fipsd_identity_cache_put(&h->identities, peer, hs_wall_ms(h));
         bool ok = hs_dial(h, &peer, t->id, &a, false);
-        return ok ? fipsd_control_ok(json_pack("{s:s}", "result", hs_rec_find(h, &peer.node_addr) ? "connected" : "connecting"))
-                  : fipsd_control_error("connection refused by admission");
+        if (ok) return fipsd_control_ok(json_pack("{s:s}", "result", hs_rec_find(h, &peer.node_addr) ? "connected" : "connecting"));
+        fips_settle_barring b;
+        const fips_settle_table *view = hs_settle_view(h);
+        if (view && fips_settle_gate_barred(fips_settle_table_gates(view), &peer.node_addr, hs_now(h), &b)) {
+            const char *npub = json_string_value(json_object_get(params, "npub"));
+            char message[320];
+            snprintf(message, sizeof message, "peer %s barred after a redial loop for %llu s more; fipsctl acl unbar %s clears it",
+                npub, (unsigned long long)b.remaining.secs, npub);
+            return fipsd_control_error(message);
+        }
+        return fipsd_control_error("connection refused by admission");
     }
     if (!strcmp(name, "disconnect")) {
         if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");
         bool any = hs_disconnect(h, &peer.node_addr, FIPS_FMP_Shutdown, true);
         return any ? fipsd_control_ok(json_pack("{s:s}", "result", "disconnected")) : fipsd_control_error("peer not found");
     }
+    if (!strcmp(name, "unbar")) {
+        const char *npub = json_string_value(json_object_get(params, "npub"));
+        char message[200];
+        if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid npub");
+        if (!hs_unbar(h, &peer.node_addr)) {
+            snprintf(message, sizeof message, "peer not barred: %s", npub);
+            return fipsd_control_error(message);
+        }
+        return fipsd_control_ok(json_pack("{s:s,s:b}", "npub", npub, "unbarred", 1));
+    }
     if (!strcmp(name, "path_show")) {
         if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");
-        return hs_path_show(h, &peer.node_addr);
+        return hs_path_show(h, &peer.node_addr, json_string_value(json_object_get(params, "npub")));
     }
     if (!strcmp(name, "path_pin") || !strcmp(name, "path_unpin")) {
         if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");
         bool pin = !strcmp(name, "path_pin");
+        const char *npub = json_string_value(json_object_get(params, "npub"));
+        json_t *refused = hs_path_refuse(h, &peer.node_addr, npub);
+        if (refused) return refused;
         fips_transport_id transport = {0};
         fips_transport_addr a = {0}; bool has = false;
         /* path_unpin carries only the peer (control-socket.md); the pin names
          * a transport and, to pin one path, that path's `address`. */
         if (pin) {
             fipsd_transport *t = parse_transport(h, params);
-            if (!t) return fipsd_control_error("unknown transport");
+            if (!t) {
+                const char *wanted = json_string_value(json_object_get(params, "transport"));
+                char message[160];
+                snprintf(message, sizeof message, "transport not found: %s", wanted ? wanted : "?");
+                return fipsd_control_error(message);
+            }
             transport = t->id;
             const char *addr = json_string_value(json_object_get(params, "address"));
             if (!addr) addr = json_string_value(json_object_get(params, "addr"));
             has = addr && fipsd_transport_parse_address(t, addr, &a) == FIPS_OK;
             if (addr && !has) return fipsd_control_error("invalid address");
         }
-        return hs_path_pin(h, &peer.node_addr, transport, &a, has, pin);
+        return hs_path_pin(h, &peer.node_addr, npub, transport, &a, has, pin);
     }
     if (!strcmp(name, "probe_start")) {
         if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");

@@ -68,6 +68,8 @@ int main(void)
     json_t *wire_status = fipsd_acl_status(empty); assert(wire_status);
     json_object_set_new(wire_status, "allow_file", json_string("<redacted>"));
     json_object_set_new(wire_status, "deny_file", json_string("<redacted>"));
+    /* show_acl adds the node's redial-loop bars (none here) to the ACL status. */
+    json_object_set_new(wire_status, "barred", json_array());
     json_t *response = fipsd_control_ok(wire_status);
     json_error_t error; json_t *golden = json_load_file(FIPSD_CONTROL_GOLDEN "/show_acl.json", 0, &error); assert(golden);
     char *actual = fipsd_control_encode(response), *expected = fipsd_control_encode(golden);

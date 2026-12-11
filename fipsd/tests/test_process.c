@@ -131,7 +131,8 @@ static int test_sigint_config_flag(const char *fipsd, const char *dir)
     CHECK(fd >= 0);
     char yaml[PATH_MAX + 128];
     int len = snprintf(yaml, sizeof(yaml),
-        "node: {identity: {persistent: true}, control: {socket_path: '%s/control.sock'}}\n", dir);
+        "node: {identity: {persistent: false}, control: {socket_path: '%s/control.sock'}}\n"
+        "transports: {udp: {bind_addr: '127.0.0.1:0'}}\n", dir);
     CHECK(len > 0 && (size_t)len < sizeof(yaml));
     CHECK(write(fd, yaml, (size_t)len) == (ssize_t)len);
     CHECK(close(fd) == 0);
@@ -140,7 +141,8 @@ static int test_sigint_config_flag(const char *fipsd, const char *dir)
     CHECK(strstr(out, "configuration loaded") != NULL);
     FILE *config = fopen(path, "w");
     CHECK(config != NULL);
-    CHECK(fputs("node: {identity: {persistent: true}, log_max_files: 7, limits: {max_peers: 999}}\n", config) >= 0);
+    CHECK(fputs("node: {identity: {persistent: false}, log_max_files: 7, limits: {max_peers: 999}}\n"
+        "transports: {udp: {bind_addr: '127.0.0.1:0'}}\n", config) >= 0);
     CHECK(fclose(config) == 0);
     CHECK(kill(c.pid, SIGHUP) == 0);
     out[0] = 0;
@@ -237,7 +239,8 @@ int main(int argc, char **argv)
     snprintf(config, sizeof(config), "%s/default.yaml", dir);
     FILE *file = fopen(config, "w");
     CHECK(file != NULL);
-    CHECK(fprintf(file, "node: {identity: {persistent: true}, control: {socket_path: '%s/control.sock'}}\n", dir) > 0);
+    CHECK(fprintf(file, "node: {identity: {persistent: false}, control: {socket_path: '%s/control.sock'}}\n"
+        "transports: {udp: {bind_addr: '127.0.0.1:0'}}\n", dir) > 0);
     CHECK(fclose(file) == 0);
     int rc = test_sigterm_stderr(fipsd, config);
     if (rc == 0)

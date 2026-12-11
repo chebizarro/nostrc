@@ -18,9 +18,12 @@ typedef struct {
     void (*destroy)(void *);
     void (*signal_result)(void *, const char *session, bool accepted, bool repair);
     /* false: nothing dialled (an active link to the author, no usable
-     * transport). The advert stays cached and is offered again at the next
-     * catch-up or advert refresh, never re-run while the link is up. */
-    bool (*dial_candidate)(void *, const char *author_hex, const fipsd_nostr_advert *);
+     * transport) or not yet taken: an open-discovery author is handed to the
+     * node's overlay, whose answer arrives as fipsd_nostr_runtime_overlay_result.
+     * The advert stays cached and undelivered until then, and is offered
+     * again at the next catch-up, re-offer or advert refresh, never re-run
+     * while the link is up. sweep: a catch-up delivery (the startup sweep). */
+    bool (*dial_candidate)(void *, const char *author_hex, const fipsd_nostr_advert *, bool sweep);
     bool (*local_advert)(void *, fipsd_nostr_advert *);
     /* 8hvs6.3 traversal machine and UDP punch-packet classifier attachment seam.
      * No fallback transport or fabricated successful traversal when absent. */
@@ -53,6 +56,11 @@ typedef struct {
     fips_transport_id transport;
     fips_transport_addr local_addr, remote_addr;
 } fipsd_established_traversal;
+/* Dial-time vetting (upstream node/peering/vet.rs): whether the advert dial
+ * may use endpoint e. held: a configured or tracked author, dialled as given
+ * (Provenance::Held); otherwise open discovery (OpenAdvert), whose UDP/TCP
+ * endpoints are dialled only at an IP literal the unroutable rule admits. */
+bool fipsd_nostr_node_driver_admits(const fipsd_nostr_endpoint *e, bool held);
 bool fipsd_nostr_node_driver_established(fipsd_nostr_node_driver *, const fipsd_established_traversal *);
 fipsd_rendezvous_driver fipsd_nostr_node_driver_init(fipsd_nostr_node_driver *, const fipsd_node_context *,
     fipsd_node_handlers *, const fipsd_transport_registry *);

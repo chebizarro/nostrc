@@ -33,14 +33,14 @@ uint64_t fipsd_peer_dispatcher_wait_ms(fipsd_peer_dispatcher *d, fips_instant no
     }
     return timeout;
 }
-static bool drive(fipsd_peer_dispatcher *d, fipsd_active_peer *p, const fipsd_peer_event *e)
+/* A due peer: its heartbeat, then its link machine's poll. */
+static bool poll(fipsd_peer_dispatcher *d, fipsd_active_peer *p)
 {
-    fipsd_peer_actions a;
-    fipsd_active_peer_step(p, d->clock.now(d->clock.ctx), e, &a);
-    fips_instant at = fipsd_active_peer_link_next_wake(p);
+    fipsd_peer_actions a = {0};
     fips_instant now = d->clock.now(d->clock.ctx);
-    if (e->kind == FIPSD_PEER_POLL && at.ops && at.ops->compare(now, at) >= 0)
-        a.items[a.count++] = (fipsd_peer_action){.kind = FIPSD_PEER_POLL_LINK};
+    if (fipsd_active_peer_heartbeat_due(p, now)) a.items[a.count++] = (fipsd_peer_action){FIPSD_PEER_SEND_HEARTBEAT};
+    fips_instant at = fipsd_active_peer_link_next_wake(p);
+    if (at.ops && at.ops->compare(now, at) >= 0) a.items[a.count++] = (fipsd_peer_action){FIPSD_PEER_POLL_LINK};
     if (a.count && !d->effects(d->user, p, &a)) return false;
     return fipsd_active_peer_publish(p);
 }
@@ -58,9 +58,12 @@ bool fipsd_peer_dispatcher_command(fipsd_peer_dispatcher *d, fipsd_peer_command 
         result = fipsd_peer_table_remove(d->table, &c->node); break;
     case FIPSD_PEER_COMMAND_REBIND:
         result = fipsd_peer_table_rebind(d->table, &c->node, c->transport, &c->addr); break;
-    case FIPSD_PEER_COMMAND_EVENT:
+    case FIPSD_PEER_COMMAND_HEARD:
         if (!p) result = FIPSD_ADMIT_DUPLICATE;
-        else if (!drive(d, p, &c->event)) ok = false;
+        else {
+            fipsd_active_peer_heard(p, d->clock.now(d->clock.ctx), c->heard.authenticated_bytes, c->heard.wall_ms);
+            ok = fipsd_active_peer_publish(p);
+        }
         break;
     }
     if (d->result) d->result(d->user, c, result);
@@ -75,8 +78,7 @@ bool fipsd_peer_dispatcher_service(fipsd_peer_dispatcher *d)
         fipsd_active_peer *p = fipsd_peer_table_at(d->table, i);
         fips_instant at = next_wake(p);
         if (at.ops && at.ops->compare(now, at) >= 0) {
-            fipsd_peer_event e = {.kind = FIPSD_PEER_POLL};
-            if (!drive(d, p, &e)) return false;
+            if (!poll(d, p)) return false;
             /* Effects may remove members; re-read the count and stay in range. */
             if (i >= fipsd_peer_table_count(d->table)) break;
         }

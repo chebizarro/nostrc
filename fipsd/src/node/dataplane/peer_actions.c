@@ -48,13 +48,9 @@ void fipsd_dp_link_deliver(handlers *h, peer_rec *rec, fipsd_dp_packet *p, uint8
 {
     uint32_t timestamp; const uint8_t *message; size_t n;
     if (!fips_fmp_strip_inner_header(plain, len, &timestamp, &message, &n)) return;
-    fipsd_peer_event e = {.kind = FIPSD_PEER_HEARD, .authenticated_bytes = p->wire_size, .wall_ms = hs_wall_ms(h)};
-    fipsd_peer_actions a;
-    fipsd_active_peer_step(rec->peer, hs_now(h), &e, &a);
+    fipsd_active_peer_heard(rec->peer, hs_now(h), p->wire_size, hs_wall_ms(h));
     rec->last_heard = hs_now(h); rec->heard = true;
     ++rec->frames_in; rec->bytes_in += p->wire_size; ++h->counters.frames_delivered;
-    if (a.count) (void)hs_peer_effects(h, rec->peer, &a);
-    if (!rec->used) return;
     if (p->ce) METRIC(h, congestion, ce_received);
     hs_mmp_frame_received(h, rec, p->job.counter, timestamp, p->wire_size, p->ce);
     fipsd_transport *t = hs_transport(h, p->transport);

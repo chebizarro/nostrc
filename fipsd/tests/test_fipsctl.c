@@ -64,6 +64,8 @@ static void test_parse(void)
         CHECK(a.command == FIPSCTL_CMD_QUERY); STREQ(a.query, shows[i][1]); CHECK(!a.socket);
     }
     CHECK(PARSE(a, "acl", "show") == 0); CHECK(a.command == FIPSCTL_CMD_QUERY); STREQ(a.query, "show_acl");
+    CHECK(PARSE(a, "acl", "unbar", "hydra") == 0); CHECK(a.command == FIPSCTL_CMD_UNBAR); STREQ(a.peer, "hydra");
+    CHECK(PARSE(a, "acl", "unbar", "--help") == 0); CHECK(a.command == FIPSCTL_CMD_HELP); STREQ(a.help_scope, "acl unbar");
     CHECK(PARSE(a, "stats", "list") == 0); STREQ(a.query, "show_stats_list");
     CHECK(PARSE(a, "stats", "metrics") == 0); STREQ(a.query, "show_metrics");
     CHECK(PARSE(a, "stats", "peers") == 0); STREQ(a.query, "show_stats_peers");
@@ -119,6 +121,7 @@ static void test_parse(void)
     CHECK(PARSE_ERR(err, "address", "hydra", "-k", "/p") == 1); CHECK(strstr(err, "cannot be used with '--key <KEY>'"));
     CHECK(PARSE_ERR(err, "probe", "x", "--timeout", "abc") == 1); CHECK(strstr(err, "invalid value 'abc' for '--timeout <TIMEOUT>'"));
     CHECK(PARSE_ERR(err, "probe", "x", "--timeout") == 1); CHECK(strstr(err, "a value is required for '--timeout <TIMEOUT>'"));
+    CHECK(PARSE_ERR(err, "acl", "unbar") == 1); CHECK(strstr(err, "required arguments were not provided") && strstr(err, "<PEER>"));
     CHECK(PARSE_ERR(err, "keygen", "stray") == 1); CHECK(strstr(err, "unexpected argument 'stray' found"));
 #ifndef FIPSCTL_PROFILING
     CHECK(PARSE_ERR(err, "profile", "tick", "on") == 1);
@@ -184,6 +187,11 @@ static void test_requests(void)
     CHECK(PARSE(h, "stats", "history", "srtt_ms", "--peer", "NPUB1HYDRA") == 0);
     line = fipsctl_request_for(&h, stderr);
     STREQ(line, "{\"command\":\"show_stats_history\",\"params\":{\"granularity\":\"1s\",\"metric\":\"srtt_ms\",\"peer\":\"NPUB1HYDRA\",\"window\":\"10m\"}}\n");
+    free(line);
+    fipsctl_args u;
+    CHECK(PARSE(u, "acl", "unbar", "NPUB1HYDRA") == 0);
+    line = fipsctl_request_for(&u, stderr);
+    STREQ(line, "{\"command\":\"unbar\",\"params\":{\"npub\":\"NPUB1HYDRA\"}}\n");
     free(line);
     fipsctl_args bad;
     char *data = NULL; size_t size = 0; FILE *err = open_memstream(&data, &size);

@@ -5,6 +5,7 @@
  * per-subsystem nearest deadlines are cached (hs_timers), not rescanned per
  * wake: see FIPSD_TIMER_VERIFY_MS. */
 #include "node/handlers/internal.h"
+#include "node/settle/table.h"
 #include <stdlib.h>
 
 /* A control snapshot build is expensive (arena, JSON rows, stats rings), so
@@ -31,7 +32,7 @@
 
 static void timers_rescan(handlers *h, fips_instant now)
 {
-    h->timers.due[HS_TIMER_LEGS] = hs_legs_next(h);
+    h->timers.due[HS_TIMER_LEGS] = hs_legs_next(h, now);
     h->timers.due[HS_TIMER_SESSIONS] = hs_session_next(h);
     h->timers.due[HS_TIMER_PATHS] = hs_path_next(h);
     h->timers.verified = now;
@@ -41,7 +42,7 @@ static void timers_rescan(handlers *h, fips_instant now)
 static void timers_audit(handlers *h, fips_instant now)
 {
     static const char *const names[HS_TIMER_COUNT] = {"legs", "sessions", "paths"};
-    fips_instant exact[HS_TIMER_COUNT] = {hs_legs_next(h), hs_session_next(h), hs_path_next(h)};
+    fips_instant exact[HS_TIMER_COUNT] = {hs_legs_next(h, now), hs_session_next(h), hs_path_next(h)};
     for (size_t k = 0; k < HS_TIMER_COUNT; ++k) {
         uint64_t cached = hs_until_ms(h->timers.due[k], now), truth = hs_until_ms(exact[k], now);
         if (cached <= truth) continue;
@@ -69,6 +70,7 @@ bool hs_timers_due(handlers *h, hs_timer_kind k, fips_instant now)
 uint64_t hs_wait_ms(handlers *h, fips_instant now)
 {
     if (!h->running) return UINT64_MAX;
+    hs_peering_observe(h); /* a lifecycle state change re-arms the peering deadline */
     uint64_t since = hs_elapsed_ms(now, h->timers.verified);
     if (h->timers.stale || (h->timers.touched && since >= FIPSD_TIMER_VERIFY_MS)) timers_rescan(h, now);
 #ifndef NDEBUG
@@ -82,6 +84,8 @@ uint64_t hs_wait_ms(handlers *h, fips_instant now)
 bool hs_poll(handlers *h, fips_instant now)
 {
     if (!h->running) return true;
+    hs_peering_observe(h);
+    hs_peering_reoffer(h);
     /* Each pass that may fire runs on a fresh exact view (a stale cache
      * rescans in hs_timers_due) and leaves the cache stale behind it, so a
      * pass sees what the one before it armed, as the unconditional scans did. */
@@ -109,6 +113,7 @@ typedef struct unproven_scope { handlers *h; fips_transport_id transport; } unpr
 static bool held(void *arg, const fips_transport_addr *a)
 {
     unproven_scope *s = arg; handlers *h = s->h;
+    if (hs_settle_uses(h, &(fips_settle_pair){s->transport, *a}, UINT64_MAX)) return true;
     if (h->peers && fipsd_peer_table_endpoint(h->peers->table, s->transport, a)) return true;
     for (size_t i = 0; i < h->cfg.peer_capacity; ++i)
         if (h->legs[i].used && fips_transport_id_equal(h->legs[i].transport, s->transport) &&

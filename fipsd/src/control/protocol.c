@@ -12,7 +12,7 @@ static const char *const queries[] = {
     "show_stats_peers", "show_stats_history_all_peers"
 };
 static const char *const live[] = {
-    "connect", "disconnect", "probe_start", "probe_poll", "probe_cancel",
+    "connect", "disconnect", "unbar", "probe_start", "probe_poll", "probe_cancel",
     "path_show", "path_pin", "path_unpin"
 };
 const char *const *fipsd_control_commands(size_t *count)
@@ -41,7 +41,8 @@ static json_t *missing(const char *field)
 }
 static json_t *live_validate(const char *name, const json_t *params)
 {
-    if (!strcmp(name, "connect") || !strcmp(name, "disconnect") || !strcmp(name, "probe_start")) {
+    if (!strcmp(name, "connect") || !strcmp(name, "disconnect") || !strcmp(name, "unbar") ||
+        !strcmp(name, "probe_start")) {
         if (!params || json_is_null(params)) {
             char msg[128];
             snprintf(msg, sizeof(msg), "missing params for %s", name);

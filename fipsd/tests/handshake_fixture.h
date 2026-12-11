@@ -20,7 +20,11 @@ typedef struct handshake_fixture {
     fipsd_node *node;
     handlers *h;
     GoSwap *configs;
-    fipsd_transport *server, *client, *alternate;
+    fipsd_transport *server, *server2, *client, *alternate;
+    fipsd_transport_ops server_ops;
+    fips_transport_addr last_closed;
+    fips_transport_id close_transport;
+    size_t closed;
     GoChannel *wire, *received, *completed, *commands_done;
     fips_secp *secp;
     fips_identity *id;
@@ -30,6 +34,7 @@ typedef struct handshake_fixture {
     fips_rekey_completed live;
     fips_rekey_wire msg1;
     uint32_t index;
+    _Atomic uint64_t clock_offset_ms;
     hf_state before, after;
     struct { void (*fn)(struct handshake_fixture *, void *); void *arg; } request;
     bool (*on_event)(void *, const fipsd_transport_event *);
@@ -39,6 +44,7 @@ typedef struct handshake_fixture {
 void hf_init(handshake_fixture *);
 /* hf_init with the node's handler config adjusted first (its parsed config is passed along). */
 void hf_init_with(handshake_fixture *, void (*tune)(fipsd_node_handlers_config *, const fipsd_config *));
+void hf_init_two_carriers(handshake_fixture *, void (*tune)(fipsd_node_handlers_config *, const fipsd_config *));
 void hf_destroy(handshake_fixture *);
 void hf_call(handshake_fixture *, void (*fn)(handshake_fixture *, void *), void *);
 void hf_state_read(handshake_fixture *, hf_state *); /* dispatcher only */
@@ -49,6 +55,9 @@ void hf_send(handshake_fixture *, fipsd_transport *, const uint8_t *, size_t);
 void hf_open(handshake_fixture *, fipsd_transport *, const uint8_t *, size_t); /* established frame; await its OPEN result */
 fipsd_transport_event *hf_wire(handshake_fixture *, uint8_t type);
 void hf_finish(handshake_fixture *); /* read/authenticate msg2 */
+void hf_advance(handshake_fixture *, uint64_t ms); /* deterministic interval clock */
+void hf_send_to(handshake_fixture *, fipsd_transport *, fipsd_transport *, const uint8_t *, size_t);
+void hf_heartbeat_on(handshake_fixture *, fipsd_transport *, fipsd_transport *);
 void hf_heartbeat(handshake_fixture *); /* send real AEAD, await worker result */
 void hf_policy(handshake_fixture *, bool deny, const char *path);
 void hf_wait(GoChannel *);

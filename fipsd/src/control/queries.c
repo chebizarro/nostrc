@@ -67,6 +67,8 @@ static json_t *status(const fipsd_control_snapshot *s)
     boolean(d, "is_leaf_only", s->is_leaf_only); boolean(d, "persistent", s->persistent);
     boolean(d, "is_root", s->is_root); string(d, "root", addr(s->tree.root));
     integer(d, "pid", s->pid); integer(d, "uptime_secs", s->uptime_secs);
+    /* When the dispatcher published this snapshot, not the time of the call. */
+    integer(d, "published_at_ms", s->now_ms);
     integer(d, "peer_count", s->peer_count); integer(d, "session_count", s->session_count);
     integer(d, "link_count", s->link_count); integer(d, "transport_count", s->transport_count);
     integer(d, "connection_count", s->connection_count);
@@ -257,6 +259,7 @@ static json_t *acl(const fipsd_control_snapshot *s)
     boolean(d, "deny_all", s->acl.deny_all); set(d, "allow_entries", copy_array(s->acl.allow_entries));
     set(d, "deny_entries", copy_array(s->acl.deny_entries));
     set(d, "allow_file_entries", copy_array(s->acl.allow_file_entries)); set(d, "deny_file_entries", copy_array(s->acl.deny_file_entries));
+    set(d, "barred", copy_array(s->acl.barred));
     return d;
 }
 static json_t *metrics(const fipsd_control_snapshot *s)

@@ -9,6 +9,7 @@ typedef struct {
     bool has_relays, has_stun;
     char relays[FIPSD_NOSTR_RELAYS_MAX][FIPSD_NOSTR_URL_MAX + 1];
     char stun[FIPSD_NOSTR_STUN_MAX][FIPSD_NOSTR_URL_MAX + 1];
+    uint64_t created_at; /* set by the runtime's cache: created_at, clamped to now */
 } fipsd_nostr_advert;
 /* One operational transport's advert inputs (upstream lifecycle
  * advert_transport_snapshot). `external` is the resolved external_addr

@@ -1,6 +1,6 @@
 #ifndef FIPSD_NODE_CONTEXT_H
 #define FIPSD_NODE_CONTEXT_H
-#include "node/lifecycle.h"
+#include "node/lifecycle/lifecycle.h"
 #include "node/transport.h"
 #include "node/netmon.h"
 #include "node/worker_set.h"
@@ -83,6 +83,12 @@ typedef struct fipsd_node_options {
      * mailbox unread (its producers park on it), re-asking after every event
      * it does service. The handlers use it for packet-pool back-pressure. */
     bool (*command_ready)(void *);
+    /* Graceful drain (node/lifecycle), on this fiber, once, when the node
+     * enters DRAINING: send the one shutdown Disconnect to each of `peers`
+     * (the table at drain entry) and stop replenishing them. The drain window
+     * closes early once the table is empty. Without it the runtime has no node
+     * drain hook: a stop tears down at once and detach disconnects. */
+    void (*drain)(void *, const fips_node_addr *peers, size_t count);
     fips_clock clock; /* now == NULL: host monotonic clock */
     void *user;
 } fipsd_node_options;
@@ -91,6 +97,8 @@ fipsd_transport_registry *fipsd_node_transports(fipsd_node *); /* pre-start only
 /* Call once AFTER registration; builds the ordered lifecycle children. */
 fipsd_subsystem *fipsd_node_subsystem(fipsd_node *);
 GoSwap *fipsd_node_status_slot(fipsd_node *);
+/* The same slot from the dispatcher's context (NULL before the lifecycle is built). */
+GoSwap *fipsd_node_context_status(const fipsd_node_context *);
 const fipsd_node_context *fipsd_node_get_context(const fipsd_node *);
 void fipsd_node_destroy(fipsd_node *); /* runtime joined, all producers gone */
 #endif
