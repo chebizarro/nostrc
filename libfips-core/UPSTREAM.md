@@ -162,6 +162,62 @@ Build/test logs are retained beside the daemon in
 work is tracked in `nostrc-f66sr.13.1`–`.3`, `nostrc-f12v2.8` and
 `nostrc-qtpj9`, not marked as a green gate.
 
+### Native framing follow-up (`nostrc-f66sr.13.1`)
+
+The mixed/soak blocker above is fixed at `a64d78624`. The Rust pin has no
+native framing negotiation. Its per-connection command loop returns a
+descriptor-free `EINVAL` for the unknown parameter before dispatch and
+continues reading. On BSD, libfipsnative still asks for fipsd's stream
+framing first. Only that precise refusal for the command in flight lets
+the library issue the same command once without the extension, on the
+same setup socket. Generic errors, descriptor-bearing refusals and a
+second refusal are not retried. Tests cover connect/listen serialization,
+fallback identity, no broad retry, real bidirectional C-client datagrams
+and replies on both daemons, and existing fipsd lossless burst behaviour.
+
+| Local follow-up gate | ASan/UBSan | TSan (vendored instrumented nsync) |
+| --- | --- | --- |
+| Full `^Fips` selection | 227 pass / 0 fail / 5 skip | 227 pass / 0 fail / 5 skip |
+| `fips-diff` | 11 pass | 11 pass |
+| Mixed UDP topologies | Line, star, ring, full mesh passed | Same |
+| Opt-in ten-minute mixed ring | 5,382 observations; stable root/links, monotonic counters, two parent optimizations | 5,301 observations; same invariants |
+| Native both directions | C client on either daemon successfully connects, listens and exchanges datagrams/replies; UDP v4/v6, both initiator roles | Same |
+
+The five skips are live Nym and four privileged TUN/IPv6/Ethernet/BPF
+tests. Settlement's differential row still covers the older oracle until
+S's changes land; none of this claims hosted CI, Windows or hardware
+qualification. On Linux arm64, GCC 13.3 Release/Werror built the native
+tests; seqpacket and burst passed. Real IPv4 interop also passed both
+initiator roles with upstream's unmodified Rust `native-echo` on fipsd,
+plus the new C-client exchanges. The macOS upstream example remains
+platform-gated; its absence there is not a Rust-client pass.
+
+Use the macOS setup above with scratch `$ROOT/build-native-framing`,
+mode directories `asan` and `tsan`, no fuzzer targets, and build `-j5`.
+Both builds configured Tor and `-DFIPSD_ENABLE_INTEROP_SOAK=ON`; TSan used
+`-DNOSTR_USE_SYSTEM_NSYNC=OFF`. Commands (with sanitizer options as above):
+
+```bash
+for mode in asan tsan; do
+  ctest --test-dir "$ROOT/build-native-framing/$mode" -R '^Fips' -j 4 --output-on-failure
+  ctest --test-dir "$ROOT/build-native-framing/$mode" -L fips-diff --output-on-failure
+done
+# Under ~/w27-pin in the Linux VM; configure GCC Release/Werror as above.
+cmake --build gcc -j4 --target fipsd_native_seqpacket_test fipsd_native_burst_test
+ctest --test-dir gcc -R '^FipsdNative(Seqpacket|Burst)Test$' --output-on-failure
+# From the clean Rust checkout, with CARGO_TARGET_DIR set to the VM's rust-target:
+cargo +1.94.1 build --locked --release -p fips-mesh --bin fips --example native-echo -j3
+# Configure the existing GCC build with FIPSD_UDP_INTEROP_RUST_BINARY and
+# FIPSD_UDP_INTEROP_RUST_ECHO pointing to the resulting Release artifacts.
+cmake --build gcc -j4 --target fipsd fipsd_test_tmpdir_run fipsd_native_client_tool
+ctest --test-dir gcc -R '^FipsdInteropUdpTest$' -V
+```
+
+Raw evidence: `Darwin-arm64/qualification/native-framing/` in the same
+pin cache. No hosted workflow was triggered. `nostrc-f66sr.13.2` remains
+filed: MMP accounting needs the host's send counter and epoch-attributed
+failure notifications in Q's node handlers, not a standalone core edit.
+
 ### Per-commit ledger
 
 **W** changes a peer-facing encoder or cryptographic construction, whether or
