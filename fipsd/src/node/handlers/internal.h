@@ -349,11 +349,27 @@ struct fipsd_node_handlers {
     _Atomic(GoChannel *) native_sink;
 };
 
-/* handlers.c */
+/* settle/maps.c */
 peer_rec *hs_rec_find(handlers *h, const fips_node_addr *addr);
 peer_rec *hs_rec_by_peer(handlers *h, const fipsd_active_peer *peer);
 peer_rec *hs_rec_alloc(handlers *h, fipsd_active_peer *peer);
 void hs_rec_free(handlers *h, peer_rec *rec);
+configured_peer *hs_configured_find(handlers *h, const fips_node_addr *addr);
+void hs_index_bind(handlers *h, const fips_node_addr *peer, fips_rekey_transport transport, uint32_t index);
+void hs_index_unbind(handlers *h, fips_rekey_transport transport, uint32_t index);
+peer_rec *hs_index_lookup(handlers *h, fips_rekey_transport transport, uint32_t index);
+/* A multipath-enabled Bundle resolves receive indices from any ingress transport. */
+static inline bool hs_rec_multipath(const peer_rec *rec)
+{ return rec && rec->path_live && rec->path->params.cfg.enabled; }
+void hs_index_forget_peer(handlers *h, const fips_node_addr *peer);
+
+/* settle/exec/install.c: the caller retains cleanup responsibility for a
+ * ticket/lease not consumed by the install. */
+peer_rec *hs_install_peer(handlers *h, const fips_peer_identity *identity, fipsd_transport *t,
+    const fips_transport_addr *addr, fips_link_id link, fips_link_direction direction,
+    fips_rekey_completed *done, fips_rekey_index_lease *lease, fips_rekey_index theirs,
+    const fips_rekey_carry *carry, fipsd_peer_ticket *ticket);
+/* handlers.c */
 fips_instant hs_now(handlers *h);
 uint64_t hs_now_ms(handlers *h);     /* monotonic millis since origin */
 uint64_t hs_wall_ms(handlers *h);    /* wall clock millis */
@@ -394,13 +410,6 @@ bool hs_link_send(handlers *h, peer_rec *rec, const uint8_t *message, size_t len
 bool hs_link_send_to(handlers *h, peer_rec *rec, fips_transport_id transport, const fips_transport_addr *to, const uint8_t *message, size_t len);
 bool hs_link_frame(handlers *h, peer_rec *rec, fipsd_transport *t, const fips_transport_addr *from, uint8_t *frame, size_t len);
 bool hs_session_execute(handlers *h, fips_session_entry *entry, const uint8_t *input, size_t len);
-void hs_index_bind(handlers *h, const fips_node_addr *peer, fips_rekey_transport transport, uint32_t index);
-void hs_index_unbind(handlers *h, fips_rekey_transport transport, uint32_t index);
-peer_rec *hs_index_lookup(handlers *h, fips_rekey_transport transport, uint32_t index);
-/* A multipath-enabled Bundle resolves receive indices from any ingress transport. */
-static inline bool hs_rec_multipath(const peer_rec *rec)
-{ return rec && rec->path_live && rec->path->params.cfg.enabled; }
-void hs_index_forget_peer(handlers *h, const fips_node_addr *peer);
 void hs_link_message(handlers *h, peer_rec *rec, fipsd_transport *t, const fips_transport_addr *from, uint32_t timestamp_ms, const uint8_t *message, size_t len);
 /* tree.c */
 bool hs_tree_init(handlers *h);

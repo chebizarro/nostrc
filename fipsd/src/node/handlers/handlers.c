@@ -59,33 +59,6 @@ bool hs_peer_identity(handlers *h, const fips_peer_key *key, fips_peer_identity 
     if (fips_peer_key_to_xonly(h->secp, key, &x) != FIPS_IDENTITY_OK) return false;
     return fips_peer_identity_from_pubkey(h->secp, &x, out) == FIPS_IDENTITY_OK;
 }
-peer_rec *hs_rec_find(handlers *h, const fips_node_addr *addr)
-{
-    for (size_t i = 0; i < h->cfg.peer_capacity; ++i)
-        if (h->recs[i].used && !memcmp(h->recs[i].addr.bytes, addr->bytes, 16)) return &h->recs[i];
-    return NULL;
-}
-peer_rec *hs_rec_by_peer(handlers *h, const fipsd_active_peer *peer)
-{
-    for (size_t i = 0; i < h->cfg.peer_capacity; ++i)
-        if (h->recs[i].used && h->recs[i].peer == peer) return &h->recs[i];
-    return NULL;
-}
-peer_rec *hs_rec_alloc(handlers *h, fipsd_active_peer *peer)
-{
-    for (size_t i = 0; i < h->cfg.peer_capacity; ++i) if (!h->recs[i].used) {
-        peer_rec *r = &h->recs[i];
-        fips_path_bundle *path = r->path;
-        memset(r, 0, sizeof(*r));
-        r->path = path; r->used = true; r->peer = peer;
-        r->addr = fipsd_active_peer_info(peer)->identity.node_addr;
-        h->dataplane->needs_publish = true;
-        return r;
-    }
-    return NULL;
-}
-void hs_rec_free(handlers *h, peer_rec *rec)
-{ fipsd_dp_link_moved(h, rec); h->dataplane->needs_publish = true; rec->used = false; rec->peer = NULL; }
 void hs_notice_full(handlers *h, const fipsd_node_notice *notice, const uint8_t *payload, size_t len)
 {
     if (!h->notices) return;

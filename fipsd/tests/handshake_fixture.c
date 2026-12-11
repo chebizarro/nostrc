@@ -174,6 +174,14 @@ void hf_policy(handshake_fixture *f, bool deny, const char *path)
 void hf_destroy(handshake_fixture *f)
 {
     fipsd_runtime_shutdown(f->rt); assert(fipsd_runtime_run(f->rt) == FIPSD_RUN_OK);
+    /* The dispatcher has joined and run detach. No published peer, pending
+     * leg, restart candidate, binding or allocator entry may survive it. */
+    assert(fipsd_peer_table_count(f->h->peers->table) == 0);
+    assert(fips_index_allocator_count(&f->h->indices) == 0 && f->h->restart_pending == 0);
+    for (size_t i = 0; i < f->h->cfg.peer_capacity; ++i)
+        assert(!f->h->legs[i].used && !f->h->recs[i].used && !f->h->recs[i].restart.used);
+    for (size_t i = 0; i < f->h->index_map_capacity; ++i)
+        assert(!f->h->index_map[i].used);
     f->client->ops->stop(f->client); f->alternate->ops->stop(f->alternate);
     fipsd_runtime_destroy(f->rt); fipsd_node_destroy(f->node); fipsd_node_handlers_destroy(f->h);
     fipsd_loopback_transport_destroy(f->server); fipsd_loopback_transport_destroy(f->client); fipsd_loopback_transport_destroy(f->alternate);

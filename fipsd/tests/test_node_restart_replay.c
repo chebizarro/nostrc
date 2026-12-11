@@ -291,6 +291,12 @@ int main(void)
     traffic(&f, &live);
     puts("H1 deny reload between msg1 and confirmation: candidate dropped, D intact, traffic continues");
 
+    /* Teardown now has to return the established and staged owners without
+     * ever publishing the candidate's binding. hf_destroy checks the census
+     * after the production dispatcher drains. */
+    hf_start(&f, 0xf6);
+    held(&f, &live, &f.msg1);
+    free(hf_wire(&f, 2));
     hf_destroy(&f);
     return 0;
 }

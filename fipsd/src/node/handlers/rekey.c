@@ -28,48 +28,6 @@ void hs_env(handlers *h, fips_rekey_env *env, fips_rekey_transport transport)
         .jitter_ctx = h, .local = &h->local, .scratch = h->scratch, .scratch_capacity = sizeof h->scratch,
         .replay_mark_observer = h->dataplane ? replay_mark_observed : NULL, .replay_mark_ctx = h->dataplane};
 }
-/* Receive-index map (upstream peers_by_index): one node-wide allocator makes
- * the index unique. Transport is retained as binding provenance, not a second
- * session identity (upstream rekey.rs run_link_outputs). */
-void hs_index_bind(handlers *h, const fips_node_addr *peer, fips_rekey_transport transport, uint32_t index)
-{
-    index_entry *slot = NULL;
-    for (size_t i = 0; i < h->index_map_capacity; ++i) {
-        index_entry *e = &h->index_map[i];
-        if (e->used && e->index == index) { e->peer = *peer; return; }
-        if (!e->used && !slot) slot = e;
-    }
-    if (slot) *slot = (index_entry){.used = true, .index = index, .transport = transport, .peer = *peer};
-    else FIPSD_ERROR(HMOD, "receive index map full");
-}
-void hs_index_unbind(handlers *h, fips_rekey_transport transport, uint32_t index)
-{
-    (void)transport;
-    for (size_t i = 0; i < h->index_map_capacity; ++i) {
-        index_entry *e = &h->index_map[i];
-        if (e->used && e->index == index) e->used = false;
-    }
-}
-void hs_index_forget_peer(handlers *h, const fips_node_addr *peer)
-{
-    for (size_t i = 0; i < h->index_map_capacity; ++i)
-        if (h->index_map[i].used && !memcmp(h->index_map[i].peer.bytes, peer->bytes, 16)) h->index_map[i].used = false;
-}
-peer_rec *hs_index_lookup(handlers *h, fips_rekey_transport transport, uint32_t index)
-{
-    for (size_t i = 0; i < h->index_map_capacity; ++i) {
-        index_entry *e = &h->index_map[i];
-        if (!e->used || e->index != index) continue;
-        peer_rec *rec = hs_rec_find(h, &e->peer);
-        /* Resolve by index alone for a multipath Bundle, as upstream's
-         * encrypted ingress does. This selects a session, not an authenticated
-         * peer/path: hs_link_frame must still open and replay-check the frame. */
-        if (e->transport == transport || hs_rec_multipath(rec)) return rec;
-        return NULL;
-    }
-    return NULL;
-}
-
 typedef struct exec_ctx {
     handlers *h;
     peer_rec *rec;                 /* link execution */

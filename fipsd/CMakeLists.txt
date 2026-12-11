@@ -135,6 +135,7 @@ target_sources(fipsd_lib PRIVATE src/control/render.c)
 target_sources(fipsd_lib PRIVATE src/node/transport_loopback.c)
 # Node protocol handlers (nostrc-9keoz.6).
 target_sources(fipsd_lib PRIVATE
+  src/node/settle/maps.c src/node/settle/exec/install.c
   src/node/handlers/handlers.c src/node/handlers/handshake.c src/node/handlers/rekey.c
   src/node/handlers/session.c src/node/handlers/tree.c src/node/handlers/bloom.c
   src/node/handlers/lookup.c src/node/handlers/mmp.c src/node/handlers/path.c
