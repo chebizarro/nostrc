@@ -1073,8 +1073,11 @@ ordinary authenticated endpoint policy after promotion, not refused beforehand.
 A bounded 64-entry memory of retired epochs (proven left behind) and expired
 candidate ephemerals (refused for one further hold window, then challenged
 afresh) refuses known-stale msg1 cheaply; it is supplementary and never a
-freshness proof. A dropped incumbent with a candidate pending is not remembered,
-so the peer's identical retransmit establishes through the ordinary new-peer path.
+freshness proof. That memory is the settlement core's (libfips-core
+`table.h`, "H1 memory"; nostrc-qtpj9.12): the core's Msg1 step returns the
+refusal as a Reject, and the node keeps no restart history of its own. It
+refuses only while the peer is held, so after a dropped incumbent the peer's
+identical retransmit establishes through the ordinary new-peer path.
 
 ### Verification
 
