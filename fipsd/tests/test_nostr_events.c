@@ -190,7 +190,9 @@ static void advert_inbox_bounds(void)
     CHECK(json_object_set_new(v, "version", json_integer(2)) == 0);
     char *text = json_dumps(v, JSON_COMPACT); nostr_event_set_content(e, text); free(text); json_decref(v); OK(fn_sign(e, id));
     CHECK(fipsd_nostr_advert_parse(e, "private-app", UINT64_C(2000000000000), 3600000, &parsed, &until) == FIPSD_NOSTR_INVALID);
-    const char *unusable[] = {"127.0.0.1:1", "10.1.1.1:1", "100.64.0.1:1", "169.254.0.1:1", "192.0.2.1:1", "203.0.113.1:1", "[::1]:1", "[fc00::1]:1", "localhost:1", "example.com:0", "nat"};
+    const char *unusable[] = {"127.0.0.1:1", "10.1.1.1:1", "100.64.0.1:1", "169.254.0.1:1", "192.0.2.1:1", "203.0.113.1:1", "[::1]:1", "[fc00::1]:1", "localhost:1", "example.com:0", "nat",
+        /* upstream 6e44e88b: judged by the address named (mapped, NAT64), reserved and doc v6 */
+        "[::ffff:10.0.0.1]:1", "[64:ff9b::a00:1]:1", "0.1.2.3:1", "240.0.0.1:1", "[2001:db8::1]:1"};
     for (size_t i = 0; i < sizeof(unusable)/sizeof(unusable[0]); ++i) {
         strcpy(a.endpoints[0].addr, unusable[i]);
         char *b = fipsd_nostr_advert_content(&a); CHECK(b); nostr_event_set_content(e, b); free(b); OK(fn_sign(e, id));

@@ -204,6 +204,12 @@ add_test(NAME FipsdNodeHandlerFailureTest COMMAND fipsd_node_context_test handle
 set_tests_properties(FipsdNodeHandlerFailureTest PROPERTIES TIMEOUT 30 LABELS "fips;node"
   ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdNodeHandlerFailureTest OWNER fipsd TARGETS fipsd_node_context_test)
+# Peering reconciler core (nostrc-qtpj9.8).
+fipsd_unit_test(fipsd_node_peering_test test_node_peering.c)
+add_dependencies(fipsd_tests fipsd_node_peering_test)
+add_test(NAME FipsdNodePeeringTest COMMAND fipsd_node_peering_test)
+set_tests_properties(FipsdNodePeeringTest PROPERTIES TIMEOUT 30 LABELS "fips;unit;node")
+nostrc_describe_test(FipsdNodePeeringTest OWNER fipsd TARGETS fipsd_node_peering_test)
 # Local sockets end with the run that bound them (nostrc-qtpj9.9, upstream b2fbad2e).
 if(NOT WIN32)
   fipsd_unit_test(fipsd_node_listeners_test test_node_listeners.c)

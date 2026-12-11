@@ -122,7 +122,7 @@ target_sources(fipsd_lib PRIVATE
 # Node host lifecycle and transport registration (nostrc-9keoz.5).
 target_sources(fipsd_lib PRIVATE
   src/node/lifecycle/lifecycle.c src/node/lifecycle/supervisor.c src/node/lifecycle/drain.c
-  src/node/context.c src/node/transport.c
+  src/node/peering/peering.c src/node/context.c src/node/transport.c
   src/node/worker_set.c src/node/netmon.c)
 # Unix control protocol and immutable provider projections (nostrc-9keoz.3).
 pkg_check_modules(FIPSD_JANSSON REQUIRED IMPORTED_TARGET jansson)

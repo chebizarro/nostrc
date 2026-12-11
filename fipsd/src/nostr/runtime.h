@@ -16,6 +16,10 @@ bool fipsd_nostr_runtime_track_peer(fipsd_nostr_runtime *, const char *pubkey_he
 bool fipsd_nostr_runtime_refetch(fipsd_nostr_runtime *, const char *pubkey_hex);
 bool fipsd_nostr_runtime_send_signal(fipsd_nostr_runtime *, const char *pubkey_hex, const fipsd_nostr_traversal *);
 bool fipsd_nostr_runtime_refresh_advert(fipsd_nostr_runtime *);
+/* Rendezvous thread only (from a driver callback): whether author_hex is a
+ * configured or tracked peer, whose advert is dialled as given (upstream
+ * vet::Provenance::Held); any other author was found by open discovery. */
+bool fipsd_nostr_runtime_author_held(const fipsd_nostr_runtime *, const char *author_hex);
 bool fipsd_nostr_runtime_resend_signal(fipsd_nostr_runtime *, const char *, const fipsd_nostr_traversal *);
 bool fipsd_nostr_runtime_session_finished(fipsd_nostr_runtime *, const char *session_id);
 bool fipsd_nostr_runtime_peer_result(fipsd_nostr_runtime *, const char *pubkey_hex, bool success, bool mismatch);
