@@ -474,7 +474,6 @@ static void apply_plan(void *ctx, const fips_settle_output *o, fips_rekey_index_
             x->done, lease, x->done->theirs, &facts, x->ticket);
         x->failed = !x->created;
         if (x->created) {
-            x->created->settle_installed = true;
             if (pending.used) x->created->restart = pending;
         } else if (pending.used) {
             --h->restart_pending;
@@ -603,25 +602,16 @@ bool hs_settle_feedback(handlers *h, const fips_settle_input *input)
     return settle(&plan, input, hs_now(h), NULL);
 }
 
+/* Every held peer was installed by settlement, so every removal cause is a
+ * settlement input: the core's Remove (with its Retire/Close of the link and
+ * any candidate legs) drives remove_peer_carry, in plan order. */
 static void remove_via(handlers *h, peer_rec *rec, fips_settle_input_kind kind,
     fips_rekey_close why, bool notify_peer, fips_fmp_disconnect_reason reason)
 {
     if (!rec->used) return;
-    fips_node_addr peer = rec->addr;
     handshake_plan plan = {.h = h, .close = why, .reason = reason, .notify = notify_peer};
-    if (!rec->settle_installed) {
-        const fipsd_peer_info *info = fipsd_active_peer_info(rec->peer);
-        fips_settle_pair pair = {info->transport, info->addr};
-        remove_peer_carry(h, rec, why, notify_peer, reason, NULL, false);
-        fipsd_transport *t = hs_transport(h, pair.transport);
-        if (t && t->ops->close_connection && !hs_settle_uses(h, &pair, UINT64_MAX))
-            t->ops->close_connection(t, &pair.addr);
-        if (why == FIPS_REKEY_CLOSE_LinkDead || why == FIPS_REKEY_CLOSE_Disconnect)
-            crossing_leg_end(h, &peer);
-        hs_notice(h, FIPSD_NOTICE_LINK_DOWN, &peer, NULL, 0);
-    } else {
-        (void)settle(&plan, &(fips_settle_input){.kind = kind, .data.peer = peer}, hs_now(h), NULL);
-    }
+    if (!settle(&plan, &(fips_settle_input){.kind = kind, .data.peer = rec->addr}, hs_now(h), NULL))
+        FIPSD_ERROR(HMOD, "settlement removal refused");
 }
 void hs_remove_peer(handlers *h, peer_rec *rec, fips_rekey_close why, bool notify_peer, fips_fmp_disconnect_reason reason)
 {
@@ -943,14 +933,7 @@ static bool msg2(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
         if (!hs_acl_authorize(h, &fipsd_active_peer_info(rec->peer)->identity, "outbound_rekey")) return false;
         link_exec_result r = {0};
         const fipsd_peer_info *info = fipsd_active_peer_info(rec->peer);
-        bool on_link = fips_transport_id_equal(info->transport, t->id) && fips_transport_addr_equal(&info->addr, from);
-        if (rec->settle_installed)
-            on_link = hs_settle_on_link(h, &(fips_settle_pair){t->id, *from}, info->link.value);
-        else if (rec->path) {
-            fips_path_match path = fips_path_set_classify(&rec->path->set, t->id, from);
-            on_link = path.kind == FIPS_PATH_Proven ||
-                (!rec->path->capable && path.kind == FIPS_PATH_MatchNone && on_link);
-        }
+        bool on_link = hs_settle_on_link(h, &(fips_settle_pair){t->id, *from}, info->link.value);
         fips_rekey_input in = {.kind = FIPS_REKEY_IN_Reply, .bytes = frame, .buf = frame, .len = len,
             .on_link = on_link};
         /* The machine judges the reply and hs_metrics_rekey counts what it

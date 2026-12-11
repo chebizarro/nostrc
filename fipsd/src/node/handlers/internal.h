@@ -79,7 +79,7 @@ typedef struct restart_candidate {
 } restart_candidate;
 /* Host record beside each table member (dispatcher-only). */
 typedef struct peer_rec {
-    bool used, path_live, tree_pending, filter_pending, heard, disconnecting, settle_installed;
+    bool used, path_live, tree_pending, filter_pending, heard, disconnecting;
     fips_node_addr addr;
     fipsd_active_peer *peer;
     restart_candidate restart;

@@ -88,10 +88,8 @@ void hs_mmp_tick(handlers *h, fips_instant now)
         fips_instant since = rec->last_heard.ops ? rec->last_heard : rec->established_at;
         if (h->cfg.link_dead_timeout_ms && since.ops && hs_elapsed_ms(now, since) > h->cfg.link_dead_timeout_ms) {
             ++h->counters.links_dead;
-            fipsd_peer_event e = {.kind = FIPSD_PEER_LINK_DEAD};
-            fipsd_peer_actions a;
-            fipsd_active_peer_step(rec->peer, now, &e, &a);
-            (void)hs_peer_effects(h, rec->peer, &a);
+            /* Link-dead is a settlement removal cause (Dead), as upstream. */
+            hs_remove_peer(h, rec, FIPS_REKEY_CLOSE_LinkDead, false, FIPS_FMP_Timeout);
         }
     }
     FIPSD_INSTR_END(heartbeat_on, heartbeat_start, CHECK_LINK_HEARTBEATS);

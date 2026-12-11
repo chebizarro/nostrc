@@ -104,8 +104,6 @@ static void run_outputs(handlers *h, peer_rec *rec, fips_path_outputs *out)
             fipsd_transport *previous = hs_transport(h, old->transport);
             fips_transport_id old_transport = old->transport;
             fips_transport_addr old_addr = old->addr;
-            if (!rec->settle_installed && previous && previous->ops->close_connection)
-                previous->ops->close_connection(previous, &old->addr);
             fipsd_peer_admission a = fipsd_peer_table_rebind(h->peers->table, &rec->addr, o->to.transport, &o->to.addr);
             if (a != FIPSD_ADMIT_OK) {
                 /* The Bundle already switched. Do not keep a live link whose
@@ -118,11 +116,9 @@ static void run_outputs(handlers *h, peer_rec *rec, fips_path_outputs *out)
                 hs_remove_peer(h, rec, FIPS_REKEY_CLOSE_Admin, false, FIPS_FMP_ResourceExhaustion);
                 return;
             }
-            if (rec->settle_installed) {
-                fips_settle_input in = {.kind = FIPS_SETTLE_IN_SWITCHED, .data.switched = {
-                    .link = link, .to = fips_settle_path_pair(&o->to), .proven = fips_settle_path_proven(rec->path, &o->to)}};
-                (void)hs_settle_feedback(h, &in);
-            }
+            fips_settle_input in = {.kind = FIPS_SETTLE_IN_SWITCHED, .data.switched = {
+                .link = link, .to = fips_settle_path_pair(&o->to), .proven = fips_settle_path_proven(rec->path, &o->to)}};
+            (void)hs_settle_feedback(h, &in);
             /* Upstream relink: the rebind marked the new link before the old
              * one is cleared, so a newcomer never finds the peer unlinked. */
             if (previous && previous->ops->peer_link && !(fips_transport_id_equal(old_transport, o->to.transport) &&
@@ -155,23 +151,19 @@ static void run_outputs(handlers *h, peer_rec *rec, fips_path_outputs *out)
             break;
         }
         case FIPS_PATH_OUTPUT_Capable:
-            if (rec->settle_installed)
-                (void)hs_settle_feedback(h, &(fips_settle_input){.kind = FIPS_SETTLE_IN_CAPABLE, .data.link = link});
+            (void)hs_settle_feedback(h, &(fips_settle_input){.kind = FIPS_SETTLE_IN_CAPABLE, .data.link = link});
             break;
         case FIPS_PATH_OUTPUT_State:
-            if (rec->settle_installed)
-                (void)hs_settle_feedback(h, &(fips_settle_input){.kind = FIPS_SETTLE_IN_STATE, .data.state = {
-                    .link = link, .pair = fips_settle_path_pair(&o->to), .proven = fips_settle_path_proven(rec->path, &o->to)}});
+            (void)hs_settle_feedback(h, &(fips_settle_input){.kind = FIPS_SETTLE_IN_STATE, .data.state = {
+                .link = link, .pair = fips_settle_path_pair(&o->to), .proven = fips_settle_path_proven(rec->path, &o->to)}});
             break;
         case FIPS_PATH_OUTPUT_Moved:
-            if (rec->settle_installed)
-                (void)hs_settle_feedback(h, &(fips_settle_input){.kind = FIPS_SETTLE_IN_MOVED, .data.moved = {
-                    .link = link, .from = fips_settle_path_pair(&o->as.moved.from), .to = fips_settle_path_pair(&o->to)}});
+            (void)hs_settle_feedback(h, &(fips_settle_input){.kind = FIPS_SETTLE_IN_MOVED, .data.moved = {
+                .link = link, .from = fips_settle_path_pair(&o->as.moved.from), .to = fips_settle_path_pair(&o->to)}});
             break;
         case FIPS_PATH_OUTPUT_Released:
-            if (rec->settle_installed)
-                (void)hs_settle_feedback(h, &(fips_settle_input){.kind = FIPS_SETTLE_IN_RELEASED, .data.released = {
-                    .link = link, .pair = fips_settle_path_pair(&o->to), .keep = o->as.released.keep}});
+            (void)hs_settle_feedback(h, &(fips_settle_input){.kind = FIPS_SETTLE_IN_RELEASED, .data.released = {
+                .link = link, .pair = fips_settle_path_pair(&o->to), .keep = o->as.released.keep}});
             break;
         default: break;
         }

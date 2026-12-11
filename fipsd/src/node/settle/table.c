@@ -55,7 +55,9 @@ static hs_settlement *create(const handlers *h)
     }
     fips_settle_params p = fips_settle_params_default();
     p.handshake = fips_duration_from_millis(h->cfg.timing.handshake_timeout_ms);
-    p.first = p.retry = p.resend = fips_duration_from_millis(h->cfg.timing.retransmit_ms);
+    /* Upstream settle_params: only the operator-configurable values move;
+     * first/retry and the gate constants stay the core's. */
+    p.resend = fips_duration_from_millis(h->cfg.timing.retransmit_ms);
     p.resends = h->cfg.timing.max_resends;
     memcpy(&p.backoff, &h->cfg.timing.resend_backoff, sizeof(p.backoff));
     p.peers = peers;

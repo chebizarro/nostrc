@@ -417,6 +417,42 @@ static void outbound_deadline(void)
     hf_destroy(&f);
 }
 
+/* Link-dead is a settlement removal (Dead): the core's plan removes the held
+ * peer, retires its link and closes the carrier, as for every other cause. */
+static void link_dead(handshake_fixture *f, void *arg)
+{
+    (void)arg; handlers *h = f->h;
+    const fips_settle_table *t = hs_settle_view(h);
+    const fips_settle_held *held = fips_settle_table_held(t, &f->remote.node_addr);
+    peer_rec *rec = hs_rec_find(h, &f->remote.node_addr);
+    assert(held && rec);
+    uint64_t link = held->link, dead = h->counters.links_dead;
+    fips_instant since = rec->last_heard.ops ? rec->last_heard : rec->established_at;
+    hs_mmp_tick(h, fips_deadline(since, fips_duration_from_millis(h->cfg.link_dead_timeout_ms)));
+    assert(hs_rec_find(h, &f->remote.node_addr) && h->counters.links_dead == dead); /* not yet past it */
+    hs_mmp_tick(h, fips_deadline(since, fips_duration_from_millis(h->cfg.link_dead_timeout_ms + 1)));
+    assert(!hs_rec_find(h, &f->remote.node_addr) && h->counters.links_dead == dead + 1);
+    assert(!fips_settle_table_held(t, &f->remote.node_addr));
+    const fips_settle_links *links = fips_settle_table_links(t);
+    for (size_t i = 0; i < links->capacity; ++i)
+        assert(!links->slots[i].active || links->slots[i].number != link);
+    assert(fips_index_allocator_count(&h->indices) == 0);
+}
+
+static void link_dead_removal(void)
+{
+    handshake_fixture f; hf_init(&f);
+    hf_start(&f, 0xa1);
+    hf_send(&f, f.client, f.msg1.bytes, f.msg1.len); hf_finish(&f); hf_heartbeat(&f);
+    size_t closed = f.closed;
+    hf_call(&f, link_dead, NULL);
+    hf_state s; hf_snapshot(&f, &s);
+    assert(s.peers == 0 && s.indices == 0 && s.bindings == 0 && f.closed == closed + 1);
+    assert(fips_transport_addr_equal(&f.last_closed, fipsd_loopback_transport_address(f.client)));
+    puts("link-dead: settlement Dead removes the held peer, retires its link and closes the carrier at the exact timeout");
+    hf_destroy(&f);
+}
+
 int main(void)
 {
     handshake_fixture f; hf_init_with(&f, long_history_timing);
@@ -565,5 +601,6 @@ int main(void)
     same_epoch_redial(false, true);
     crossed_restart_proof();
     outbound_deadline();
+    link_dead_removal();
     return 0;
 }

@@ -155,7 +155,7 @@ static void effect(void *c, const fips_rekey_output *o, const uint8_t *plaintext
         if (x->rec) {
             link_restarted(h, x->rec);
             fips_rekey_view view = fipsd_active_peer_link_view(x->rec->peer);
-            if (x->rec->settle_installed && view.has_peer_epoch) {
+            if (view.has_peer_epoch) {
                 fips_settle_input in = {.kind = FIPS_SETTLE_IN_PEER_EPOCH, .data.epoch.peer = x->rec->addr};
                 memcpy(in.data.epoch.epoch, view.peer_epoch, sizeof(in.data.epoch.epoch));
                 (void)hs_settle_feedback(h, &in);
@@ -272,7 +272,7 @@ void hs_link_message(handlers *h, peer_rec *rec, fipsd_transport *t, const fips_
     if (!len) return;
     fips_link_message_type type;
     if (fips_link_message_type_from_u8(message[0], &type, NULL) != FIPS_OK) { ++h->counters.frames_dropped; return; }
-    if (rec->settle_installed && t && from)
+    if (t && from)
         hs_settle_heard(h, &rec->addr, (fips_settle_pair){t->id, *from}, (uint8_t)type, rec->last_heard);
     const uint8_t *body = message + 1; size_t body_len = len - 1;
     /* Path messages belong to the authenticated frame's ingress transport,
