@@ -6,6 +6,7 @@
 #include "nostr/stun.h"
 #include "nostr/runtime.h"
 #include "nostr/internal.h"
+#include "node/status.h"
 #include "blocking_executor.h"
 #include "log.h"
 #include <select.h>
@@ -33,7 +34,7 @@ typedef struct udp_path {
     fipsd_nostr_traversal snapshot; /* snapshot_mu; actor reads */
 } udp_path;
 typedef struct {
-    bool used, completed, resend_pending, resent;
+    bool used, completed, resend_pending, resent, open_advert;
     char key[65];
     fips_peer_identity peer;
     udp_path *path;
@@ -44,7 +45,7 @@ typedef struct {
     uint8_t hash[16];
 } session;
 typedef enum { CONNECT, SIGNAL, PUBLISH_RESULT } command_kind;
-typedef struct { command_kind kind; char key[129]; bool ok, repair; fipsd_nostr_traversal signal; } command;
+typedef struct { command_kind kind; char key[129]; bool ok, repair, open_advert; fipsd_nostr_traversal signal; } command;
 typedef struct { udp_path *path; fips_transport_addr from; size_t len; uint8_t bytes[]; } datagram;
 struct fipsd_traversal_io {
     fipsd_nostr_node_driver *driver;
@@ -226,8 +227,28 @@ static void payload(fipsd_traversal_io *io, session *s)
     s->local.issued_at = wall(); s->local.expires_at = fn_add(s->local.issued_at, io->timing.answer_ms);
     nonce(s->local.nonce);
 }
+static bool node_running(const fipsd_traversal_io *io)
+{
+    GoSwap *slot = fipsd_node_context_status(io->driver->node);
+    if (!slot) return false;
+    GoRefPtr ref = fipsd_node_status_load(slot);
+    const fipsd_node_status *status = ref.ptr;
+    bool running = status && (status->state == FIPSD_NODE_READY || status->state == FIPSD_NODE_DEGRADED);
+    go_refptr_release(&ref);
+    return running;
+}
+/* The dispatcher admitted this attempt, but the traversal actor can wake
+ * after drain began. Drop open-advert work before starting or advancing it. */
+static bool stop_open_attempt(fipsd_traversal_io *io, session *s)
+{
+    if (!s->open_advert || node_running(io)) return false;
+    finish(io, s);
+    *s = (session){0};
+    return true;
+}
 static void begin(fipsd_traversal_io *io, session *s)
 {
+    if (stop_open_attempt(io, s)) return;
     s->path = usable_path(io);
     if (!s->path) {
         for (size_t i = 0; i < io->path_count; ++i) if (!io->paths[i].observed) return;
@@ -259,14 +280,18 @@ static session *reserve(fipsd_traversal_io *io, const char *key, const fips_peer
 static void process(fipsd_traversal_io *io, const command *c)
 {
     if (c->kind == CONNECT) {
-        if (find_peer(io, c->key)) return;
+        if ((c->open_advert && !node_running(io)) || find_peer(io, c->key)) return;
         fips_xonly_pubkey pk; fips_peer_identity peer;
         if (sodium_hex2bin(pk.bytes, 32, c->key, 64, NULL, NULL, NULL) ||
             fips_peer_identity_from_pubkey(fipsd_node_secp(io->driver->node), &pk, &peer) != FIPS_IDENTITY_OK ||
             !memcmp(peer.node_addr.bytes, io->ours.bytes, 16)) return;
         session *s = reserve(io, c->key, &peer, true);
-        if (s) begin(io, s);
-        else (void)fipsd_nostr_runtime_peer_result(io->relay, c->key, false, false);
+        if (s) {
+            s->open_advert = c->open_advert;
+            /* The peering schedule, not the traversal actor, admits retries. */
+            if (s->open_advert) s->machine.config.retries = 0;
+            begin(io, s);
+        } else (void)fipsd_nostr_runtime_peer_result(io->relay, c->key, false, false);
         return;
     }
     if (c->kind == PUBLISH_RESULT) {
@@ -286,6 +311,10 @@ static void process(fipsd_traversal_io *io, const command *c)
         !memcmp(peer.node_addr.bytes, io->ours.bytes, 16)) return;
     char key[65]; sodium_bin2hex(key, sizeof key, peer.pubkey.bytes, 32);
     session *s = find_peer(io, key);
+    if (s && stop_open_attempt(io, s)) {
+        if (!p->answer) (void)fipsd_nostr_runtime_session_finished(io->relay, p->session_id);
+        return;
+    }
     if (p->answer) {
         if (!s || s->machine.state != FIPSD_TR_ANSWER || strcmp(s->local.session_id, p->session_id)) return;
         plan(s, p);
@@ -370,6 +399,7 @@ static void packet(fipsd_traversal_io *io, datagram *d)
     for (size_t i = 0; i < io->capacity; ++i) {
         session *s = &io->sessions[i];
         if (!s->used || s->path != p || memcmp(s->hash, punch.hash, 16)) continue;
+        if (stop_open_attempt(io, s)) return;
         unsigned rank = 0;
         for (size_t j = 0; j < s->target_count; ++j) {
             if (fips_transport_addr_equal(&s->targets[j], &d->from)) { rank = 2; break; }
@@ -401,7 +431,7 @@ static void run(void *arg)
             }
         }
         for (size_t i = 0; i < io->capacity; ++i) {
-            session *s = &io->sessions[i]; if (!s->used) continue;
+            session *s = &io->sessions[i]; if (!s->used || stop_open_attempt(io, s)) continue;
             unsigned actions = fipsd_tr_step(&s->machine, (fipsd_tr_input){.event = FIPSD_TR_TIMEOUT}, mono());
             effects(io, s, actions);
             if (actions & FIPSD_TR_RETRY) begin(io, s);
@@ -498,10 +528,12 @@ static bool enqueue(fipsd_traversal_io *io, command *c)
     if (!io || go_channel_is_closed(io->stop) || go_channel_try_send(io->commands, c)) { free(c); return false; }
     return true;
 }
-bool fipsd_traversal_io_connect(fipsd_traversal_io *io, const char *key)
+bool fipsd_traversal_io_connect(fipsd_traversal_io *io, const char *key, bool open_advert)
 {
     if (!key || strlen(key) != 64) return false;
-    command *c = calloc(1, sizeof *c); if (c) { c->kind = CONNECT; strcpy(c->key, key); } return enqueue(io, c);
+    command *c = calloc(1, sizeof *c);
+    if (c) { c->kind = CONNECT; c->open_advert = open_advert; strcpy(c->key, key); }
+    return enqueue(io, c);
 }
 bool fipsd_traversal_io_signal(fipsd_traversal_io *io, const fipsd_nostr_traversal *p)
 {

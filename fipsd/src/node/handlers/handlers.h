@@ -137,6 +137,10 @@ int fipsd_node_handlers_dial_configured(fipsd_node_handlers *h);
 typedef struct fipsd_node_overlay_endpoint {
     fips_transport_id transport;
     fips_transport_addr addr;
+    /* NAT endpoint instead of a direct transport address. Borrowed context
+     * lives through dispatcher shutdown; callback only enqueues, never blocks. */
+    bool (*traverse)(void *, const fips_peer_identity *);
+    void *traverse_user;
 } fipsd_node_overlay_endpoint;
 typedef enum fipsd_node_overlay_outcome {
     FIPSD_OVERLAY_ENQUEUED,         /* queued for the next retry slot */

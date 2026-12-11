@@ -390,7 +390,7 @@ static void guards(void)
     assert(fipsd_traversal_io_signal(n.driver.traversal, &offer));
     key = fips_identity_pubkey(identities[1]); char remote_key[65];
     sodium_bin2hex(remote_key, sizeof remote_key, key.bytes, 32);
-    assert(fipsd_traversal_io_connect(n.driver.traversal, remote_key));
+    assert(fipsd_traversal_io_connect(n.driver.traversal, remote_key, false));
     fipsd_nostr_traversal *outbound = receive(observers[1].signals);
     assert(!outbound->answer && outbound->has_reflexive); free(outbound);
     fipsd_runtime_shutdown(rt); assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK); fipsd_runtime_destroy(rt);
