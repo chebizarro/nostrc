@@ -36,6 +36,8 @@ import subprocess
 import threading
 import time
 
+from udp_interop import rust_fixture_config
+
 SANITIZER_MARKERS = (b'AddressSanitizer', b'LeakSanitizer', b'ThreadSanitizer',
                      b'UndefinedBehaviorSanitizer', b'runtime error:')
 SOCKET_BUFFER = 16384
@@ -306,9 +308,10 @@ class Flood:
 
 
 def rust_config(path, root, port, scenario, nsec, after_messages):
+    path = rust_fixture_config(path, nsec)
     lines = [
         'node:',
-        f"  identity: {{nsec: '{nsec}', persistent: false}}",
+        "  identity: {persistent: true}",
         f"  control: {{enabled: true, socket_path: '{root / 'r.sock'}'}}",
     ]
     if scenario == 'smoke':
@@ -321,6 +324,7 @@ def rust_config(path, root, port, scenario, nsec, after_messages):
                f'recv_buf_size: {SOCKET_BUFFER}}}')
     lines += ['tun: {enabled: false}', 'dns: {enabled: false}', 'transports:', f'  tcp: {tcp}', '']
     path.write_text('\n'.join(lines))
+    return path
 
 
 def c_config(path, root, rust_npub, port, scenario, nsec, after_messages):
@@ -549,10 +553,10 @@ def main():
         if args.scenario != 'smoke' and args.smaller == 'c':
             c_nsec, rust_nsec = rust_nsec, c_nsec
         messages = after_messages(args)
-        rust_config(root / 'rust.yaml', root, rust_port, args.scenario, rust_nsec, messages)
+        rust_yaml = rust_config(root / 'rust.yaml', root, rust_port, args.scenario, rust_nsec, messages)
         rust_env = env if args.scenario == 'smoke' else dict(
             env, RUST_LOG='info,fips::node::handlers::rekey=debug,fips::node::handlers::handshake=debug')
-        rust = Daemon('rust', [args.rust, '-c', str(root / 'rust.yaml')], rust_env, root)
+        rust = Daemon('rust', [args.rust, '-c', str(rust_yaml)], rust_env, root)
         daemons.append(rust)
         rust.await_log('control socket listening')
         rust_npub = query(r_sock, 'show_status')['npub']

@@ -12,14 +12,18 @@ extern "C" {
  * Legal histories advance time monotonically; fixture edits must preserve that
  * temporal invariant. Model values are copyable; no leases or secrets exist. */
 #define FIPS_SETTLE_MODEL_CAPACITY 128u
-typedef struct fips_settle_model_params { uint64_t unheard, interval, linkage, sessionage; } fips_settle_model_params;
+#define FIPS_SETTLE_MODEL_CLOSES 8u
+typedef struct fips_settle_model_params {
+    uint64_t unheard, interval, linkage, sessionage, loopwindow, splitgrace, barbase;
+    uint64_t loops, flips; /* upstream usize */
+} fips_settle_model_params;
 typedef enum fips_settle_model_class {
     FIPS_MODEL_CLASS_NOT_HELD, FIPS_MODEL_CLASS_RESTART, FIPS_MODEL_CLASS_RESEND,
     FIPS_MODEL_CLASS_COPY, FIPS_MODEL_CLASS_REPLACEMENT, FIPS_MODEL_CLASS_OFF_LINK,
     FIPS_MODEL_CLASS_PENDING, FIPS_MODEL_CLASS_RECORDED, FIPS_MODEL_CLASS_SIMULTANEOUS,
     FIPS_MODEL_CLASS_REKEY, FIPS_MODEL_CLASS_REDIAL
 } fips_settle_model_class;
-typedef enum fips_settle_model_gate { FIPS_MODEL_GATE_UNHEARD, FIPS_MODEL_GATE_HEARD, FIPS_MODEL_GATE_DAMPENED, FIPS_MODEL_GATE_SLOT } fips_settle_model_gate;
+typedef enum fips_settle_model_gate { FIPS_MODEL_GATE_UNHEARD, FIPS_MODEL_GATE_HEARD, FIPS_MODEL_GATE_DAMPENED, FIPS_MODEL_GATE_SLOT, FIPS_MODEL_GATE_LOOPED, FIPS_MODEL_GATE_BARRED } fips_settle_model_gate;
 typedef enum fips_settle_model_reply { FIPS_MODEL_REPLY_SILENT, FIPS_MODEL_REPLY_MSG2, FIPS_MODEL_REPLY_STORED, FIPS_MODEL_REPLY_DEFERRED } fips_settle_model_reply;
 typedef enum fips_settle_model_transition {
     FIPS_MODEL_TRANSITION_PROMOTE, FIPS_MODEL_TRANSITION_REPLACE, FIPS_MODEL_TRANSITION_MOVE,
@@ -29,7 +33,8 @@ typedef enum fips_settle_model_transition {
 typedef enum fips_settle_model_rule {
     FIPS_MODEL_RULE_LATE_SECOND_DIAL, FIPS_MODEL_RULE_STORED_LATE, FIPS_MODEL_RULE_DAMPENER_STAMP,
     FIPS_MODEL_RULE_AGED_LINK, FIPS_MODEL_RULE_BETWEEN_FLOORS, FIPS_MODEL_RULE_RECORD_SCOPE,
-    FIPS_MODEL_RULE_SESSION_AGE, FIPS_MODEL_RULE_DEFERRED_REDIAL
+    FIPS_MODEL_RULE_SESSION_AGE, FIPS_MODEL_RULE_DEFERRED_REDIAL, FIPS_MODEL_RULE_FRESH_DISPLACES,
+    FIPS_MODEL_RULE_REDIAL_LOOP
 } fips_settle_model_rule;
 typedef struct fips_settle_model_step {
     bool has_class, has_refused, has_reply, has_change, has_rule, disconnect, open;
@@ -38,7 +43,8 @@ typedef struct fips_settle_model_step {
     fips_settle_model_reply reply;
     fips_settle_model_transition change;
     fips_settle_model_rule rule;
-    fips_settle_model_addr closes[1];
+    /* One close per link a bar retires: the held one, the leg's and each dial. */
+    fips_settle_model_addr closes[FIPS_SETTLE_MODEL_CLOSES];
     size_t close_count;
 } fips_settle_model_step;
 typedef struct fips_settle_model_fallback {
@@ -72,13 +78,21 @@ typedef struct fips_settle_model_leg {
     fips_settle_model_addr from;
     fips_settle_model_binding binding;
 } fips_settle_model_leg;
-typedef struct fips_settle_model_redial { fips_settle_model_leg leg; uint64_t at; bool sent; } fips_settle_model_redial;
+/* restart: it answers a restart held beside the peering; yields: this node's
+ * dial crossed it and won, so its first frame only retires it. */
+typedef struct fips_settle_model_redial { fips_settle_model_leg leg; uint64_t at; bool sent, restart, yields; } fips_settle_model_redial;
+/* The split or alternating redial swaps in a row, and their epoch. */
+typedef struct fips_settle_model_chain { uint64_t at[FIPS_SETTLE_MODEL_CAPACITY]; size_t count; bool has_epoch; uint32_t epoch; } fips_settle_model_chain;
 typedef struct fips_settle_model_judge {
     uint8_t me, peer;
     fips_settle_model_params params;
     uint64_t now, stamp;
     uint32_t rekey;
-    bool has_peering, has_redial, has_rekey, has_stamp;
+    bool has_peering, has_redial, has_rekey, has_stamp, has_lastbad, has_barred;
+    /* seen: the peer's session frames since the install at seen_installed. */
+    uint64_t seen_installed, lastbad, barred;
+    uint32_t readable;
+    fips_settle_model_chain chain, flips;
     fips_settle_model_peering peering;
     fips_settle_model_redial redial;
     fips_settle_model_attempt attempts[FIPS_SETTLE_MODEL_CAPACITY];

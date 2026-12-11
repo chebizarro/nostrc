@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from udp_interop import Daemon, NativeFlow, control, Failure
+from udp_interop import Daemon, NativeFlow, control, Failure, rust_fixture_config
 
 PSMS = (0x0085, 0x0091)
 NSECS = ('1' * 64, '2' * 64)
@@ -102,12 +102,16 @@ class Radio:
             run(['systemctl', 'stop', 'bluetooth'], check=False)
 
 
-def config(root, i, adapter, initiator, psm, advertise=True, scan=True):
+def config(root, i, adapter, initiator, psm, advertise=True, scan=True, rust=False):
     sock, api = root / f'{i}.sock', root / f'{i}a.sock'
     cfg = root / f'{i}.yaml'
+    identity = f"nsec: '{NSECS[i]}', persistent: false"
+    if rust:
+        cfg = rust_fixture_config(cfg, NSECS[i])
+        identity = 'persistent: true'
     cfg.write_text(f"""
 node:
-  identity: {{nsec: '{NSECS[i]}', persistent: false}}
+  identity: {{{identity}}}
   control: {{enabled: true, socket_path: '{sock}'}}
   native_api: {{enabled: true, socket_path: '{api}'}}
 tun: {{enabled: false}}
@@ -156,7 +160,8 @@ def scenario(args, radio, second, initiator, gatt=False, cycle=False):
                 name = 'rust' if rust else f'c{i}'
                 adapter = radio.adapters[i][0]
                 quiet = gatt and i == 1
-                cfg, sock, api = config(root, i, adapter, initiator, psms[i], advertise=not quiet, scan=not quiet)
+                cfg, sock, api = config(root, i, adapter, initiator, psms[i], advertise=not quiet, scan=not quiet,
+                                        rust=rust_side and i == 1)
                 daemon = Daemon(name, [binary, '-c', str(cfg)], env, root)
                 node = dict(name=name, rust=rust, daemon=daemon, control=sock, api=api, adapter=adapter,
                             mac=radio.adapters[i][1])

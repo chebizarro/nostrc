@@ -42,11 +42,29 @@ old_commit=$(git -C "$repo" rev-parse --verify --end-of-options "$old^{commit}" 
 new_commit=$(git -C "$repo" rev-parse --verify --end-of-options "$new^{commit}" 2>/dev/null) ||
     fail "invalid new revision: $new"
 
-fixed='core/src/noise/mod.rs
-core/src/noise/cipher.rs
-core/src/proto/link.rs
-core/src/proto/framing.rs
-core/src/proto/coord.rs
+# Normalize both trees to the current crate layout, so a pure move is not
+# reported as a wire change. Compare the resolved blobs, including removals.
+core_path() {
+    if git -C "$repo" cat-file -e "$1:crates/fips-core/src" 2>/dev/null; then
+        printf '%s\n' crates/fips-core/src
+    else
+        printf '%s\n' core/src
+    fi
+}
+old_core=$(core_path "$old_commit")
+new_core=$(core_path "$new_commit")
+fixed='crates/fips-core/src/noise/mod.rs
+crates/fips-core/src/noise/cipher.rs
+crates/fips-core/src/noise/handshake.rs
+crates/fips-core/src/noise/session.rs
+crates/fips-core/src/noise/replay.rs
+crates/fips-core/src/proto/link.rs
+crates/fips-core/src/proto/codec.rs
+crates/fips-core/src/proto/fmp/rekey/ik.rs
+crates/fips-core/src/proto/fsp/rekey/xk.rs
+crates/fips-core/src/proto/framing.rs
+crates/fips-core/src/proto/coord.rs
+crates/fips-core/src/proto/rekey/machine.rs
 docs/reference/wire-formats.md
 docs/reference/nostr-events.md
 docs/reference/control-socket.md
@@ -54,16 +72,18 @@ docs/reference/native-api.md
 docs/reference/configuration.md
 CHANGELOG.md'
 # Union both trees: additions and removals must be visible, including nested wire.rs.
-old_paths=$(git -C "$repo" ls-tree -r --name-only "$old_commit" -- core/src/proto/) ||
+old_paths=$(git -C "$repo" ls-tree -r --name-only "$old_commit" -- "$old_core/proto/") ||
     fail "cannot list old tree"
-new_paths=$(git -C "$repo" ls-tree -r --name-only "$new_commit" -- core/src/proto/) ||
+new_paths=$(git -C "$repo" ls-tree -r --name-only "$new_commit" -- "$new_core/proto/") ||
     fail "cannot list new tree"
 wire_paths=$(printf '%s\n%s\n' "$old_paths" "$new_paths" |
-    LC_ALL=C awk '/^core\/src\/proto\/.*\/wire\.rs$/')
+    LC_ALL=C sed 's|^core/src/|crates/fips-core/src/|' |
+    LC_ALL=C awk '/^crates\/fips-core\/src\/proto\/.*\/wire\.rs$/')
 files=$(printf '%s\n%s\n' "$fixed" "$wire_paths" | LC_ALL=C sort -u)
 changed=0
 unchanged=0
 noise=0
+codec=0
 link=0
 nostr=0
 host=0
@@ -73,25 +93,35 @@ areas=
 printf 'FIPS upstream diff: %s -> %s\nRepository: %s\n\n' "$old_commit" "$new_commit" "$repo"
 while IFS= read -r file; do
     [ -n "$file" ] || continue
-    if git -C "$repo" diff --no-ext-diff --no-textconv --quiet "$old_commit" "$new_commit" -- "$file"; then
+    case "$file" in
+        crates/fips-core/src/*)
+            suffix=${file#crates/fips-core/src/}
+            old_file=$old_core/$suffix; new_file=$new_core/$suffix ;;
+        *) old_file=$file; new_file=$file ;;
+    esac
+    old_blob=$(git -C "$repo" ls-tree "$old_commit" -- "$old_file") || fail "cannot read $old_file"
+    new_blob=$(git -C "$repo" ls-tree "$new_commit" -- "$new_file") || fail "cannot read $new_file"
+    # ls-tree's fields are mode, type, object ID and path (in that order).
+    old_entry=$(printf '%s\n' "$old_blob" | cut -f1)
+    new_entry=$(printf '%s\n' "$new_blob" | cut -f1)
+    if [ "$old_entry" = "$new_entry" ]; then
         printf 'unchanged %s\n' "$file"
         unchanged=$((unchanged + 1))
     else
-        status=$?
-        [ "$status" -eq 1 ] || fail "cannot diff $file (git exit $status)"
         printf 'changed   %s\n' "$file"
         changed=$((changed + 1))
         case "$file" in
-            core/src/noise/*) noise=1 ;;
-            core/src/proto/*/wire.rs)
-                area=${file#core/src/proto/}
+            crates/fips-core/src/noise/*) noise=1 ;;
+            crates/fips-core/src/proto/codec.rs) codec=1 ;;
+            crates/fips-core/src/proto/*/wire.rs|crates/fips-core/src/proto/*/rekey/*.rs|crates/fips-core/src/proto/rekey/machine.rs)
+                area=${file#crates/fips-core/src/proto/}
                 area=${area%%/*}
                 case " $areas " in
                     *" $area "*) ;;
                     *) areas="${areas:+$areas }$area" ;;
                 esac
                 ;;
-            core/src/proto/link.rs|core/src/proto/framing.rs|core/src/proto/coord.rs) link=1 ;;
+            crates/fips-core/src/proto/link.rs|crates/fips-core/src/proto/framing.rs|crates/fips-core/src/proto/coord.rs) link=1 ;;
             docs/reference/wire-formats.md) formats=1 ;;
             docs/reference/nostr-events.md) nostr=1 ;;
             docs/reference/control-socket.md|docs/reference/native-api.md|docs/reference/configuration.md) host=1 ;;
@@ -115,6 +145,7 @@ if [ "$changed" -eq 0 ]; then
     printf '(none: watch set unchanged)\n'
 else
     if [ "$noise" -eq 1 ]; then printf '[ ] noise vectors (IK, XK, sessions, replay)\n'; fi
+    if [ "$codec" -eq 1 ]; then printf '[ ] codec primitives (review archived compatibility fixtures)\n'; fi
     # Word splitting is intentional: areas is a deduplicated list of module names.
     for area in $areas; do printf '[ ] %s vectors\n' "$area"; done
     if [ "$link" -eq 1 ]; then printf '[ ] link + framing + coord vectors\n'; fi

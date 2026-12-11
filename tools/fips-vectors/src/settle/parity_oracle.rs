@@ -99,6 +99,6 @@ pub fn traces() -> Vec<Json> {
     }
     let settings:Vec<_>=[false,true].into_iter().map(|on|{let r=rekey(on);let r=r.config();let p=path(on);let p=p.config();json!({"on":on,"rekey":{"after":r.after.as_millis(),"check":r.check.as_millis(),"resends":r.resends,"handshake":r.handshake.as_millis(),"hold":r.hold.as_millis(),"arrival":r.arrival,"floor_link":r.floor_link.as_millis(),"floor_session":r.floor_session.as_millis()},"path":{"enabled":p.enabled,"mix_kinds":p.mix_kinds,"heartbeat":p.heartbeat.as_millis()}})}).collect();
     vec![
-        json!({"kind":"parity","scripts":scripts,"unshared":UNSHARED,"settings":settings,"rows":rows}),
+        json!({"kind":"parity","scripts":scripts,"unshared":UNSHARED,"named_starts":NAMED_STARTS,"settings":settings,"rows":rows}),
     ]
 }

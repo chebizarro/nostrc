@@ -12,7 +12,8 @@ typedef enum fips_settle_model_event_kind {
     FIPS_MODEL_ADVANCE, FIPS_MODEL_DIAL, FIPS_MODEL_MSG1, FIPS_MODEL_MSG2_SENT,
     FIPS_MODEL_MSG2, FIPS_MODEL_TIMEOUT, FIPS_MODEL_FRAME, FIPS_MODEL_SWITCH,
     FIPS_MODEL_FOLLOW, FIPS_MODEL_REKEY_START, FIPS_MODEL_REKEY_MSG2,
-    FIPS_MODEL_REKEY_CUTOVER, FIPS_MODEL_CLOSE, FIPS_MODEL_LOST, FIPS_MODEL_RESTART
+    FIPS_MODEL_REKEY_CUTOVER, FIPS_MODEL_CLOSE, FIPS_MODEL_LOST, FIPS_MODEL_RESTART,
+    FIPS_MODEL_SESSION /* an end-to-end session frame of the peer; `readable` */
 } fips_settle_model_event_kind;
 typedef struct fips_settle_model_event {
     fips_settle_model_event_kind kind;
@@ -20,7 +21,7 @@ typedef struct fips_settle_model_event {
     uint32_t hs, bytes, epoch, link;
     fips_settle_model_addr from, to;
     fips_settle_model_binding binding;
-    bool sent, message;
+    bool sent, message, readable;
     uint8_t paths;
 } fips_settle_model_event;
 #ifdef FIPS_TEST_HOOKS

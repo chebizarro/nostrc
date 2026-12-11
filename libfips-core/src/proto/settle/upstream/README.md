@@ -1,15 +1,20 @@
-# core/src/proto/settle
+# crates/fips-core/src/proto/settle
 
 Peer settlement: how two nodes that dial each other, restart or rekey end
 up holding one session on one link, and which connections each link still
 needs. The module is declared in `../mod.rs` and hidden from the docs.
 The settlement core is compiled in every build, and the node decides
-every handshake and removal through it: `src/node/settle/decide.rs` steps
+every handshake and removal through it: `crates/fips/src/node/settle/decide.rs` steps
 the node's one copy of `Table` and is, with two path feeds, the only
 caller of `Table::step`, `poll`, `reap_leg` and `close`, which a root
-scan (`src/node/settle/tests/scans.rs`) holds. The reference model is
-declared in `mod.rs` under `#[cfg(any(test, feature = "test-hooks"))]`,
-so it reaches no normal or release build.
+scan (`crates/fips/src/node/settle/tests/scans.rs`) holds. The reference model is
+declared in `mod.rs` under `#[cfg(test)]`, so it reaches no normal or
+release build, nor fips-mesh's `test-hooks` build.
+
+A driver steps the module, but its shape may still change, so it is
+outside the crate's semver promise. Its items are public in every build,
+except those that exist only for tests, which take the `test-hooks` gate
+or are compiled for the unit tests alone.
 
 ## Files
 
@@ -30,7 +35,9 @@ so it reaches no normal or release build.
   the one reading of what a link's bundle reported (a path moved,
   switched to, changed state or released, or the peer turned capable),
   which `table.rs` applies and a shell's own record of its links can apply
-  the same way. Under the test hooks, `resync` sets a record's paths and
+  the same way. `renewed` forgets a record's capable flag when its
+  bundle is renewed on a new session on the same link, which no IK rule
+  does and a flow's hold of a peer on its link does. Under the test hooks, `resync` sets a record's paths and
   its capable flag outright, for a shell that resyncs a record whose
   bundle a test changed past the feed, and `name` names a link in the
   index at pairs past its record, for a shell that resyncs the index
@@ -44,11 +51,38 @@ so it reaches no normal or release build.
   own msg2 or a rekey msg2. It holds the memory per identity the gates
   read (the dampener's stamp, the replay memory, the ephemerals that armed
   a redial and the silent-session record), and judges as the current node
-  does. The node holds one, in its `Table`, as its own restart gates. The
+  does. A msg1 at a new epoch from a held peer is held beside the peering
+  as a leg, and is judged by `Gates::admit_leg` instead: the same floors,
+  replay memory and dampener, then the redial memory, with no stamp, which
+  the leg's swap takes (`Gates::swapped`). The node holds one, in its
+  `Table`, as its own restart gates. The
   memory holds only identities with something live: a question about an
   identity with no memory inserts none, and an identity whose stamp,
   replays, silence and redial memory have all lapsed is dropped; a frame
   or a move forgets an identity's redial memory never, only its swap does.
+  It also holds the redial-loop rule's state: the chain of split redial
+  swaps of an identity at one epoch (`split`, `trips`, `chained`,
+  `unchain`, `looping`) and its bar (`bar`, `barred`, `refuse_barred`,
+  `unbar`, `bars`). A swap whose interval since the last showed a split
+  session (no frame of the peer readable, and an unreadable one over its
+  own link later than `Params::splitgrace` after the promotion) extends
+  the chain within `Params::loopwindow`; any other starts it again, and an
+  adoption ends it. The proof that would make it `Params::loops` long is
+  refused and the identity barred, every msg1, msg2 and dial of it refused
+  for `Params::barbase`, doubling within `Params::barhorizon` up to
+  `Params::barcap`. A second chain trips the same bar (operator decision
+  2026-12-08; `flips`, `flipped`, `unflip`, `flipping`): a redial swap that
+  alternates, moving the peer onto a transport the link it replaces is not
+  on, extends the identity's alternating chain at one epoch within
+  `Params::loopwindow` whatever its session traffic showed; a swap that
+  does not alternate, an adoption, a bar or an unbar clears it, and no
+  frame, move or removal does. The proof that would make it
+  `Params::flips` long is refused. Either chain trips the one bar, which
+  clears both, and the refusal (`Refusal::Looped`) names which chain
+  tripped (`Loop`); the split chain is asked first. The silent-session
+  record and the bar share one escalating refusal (`Lockout`). The memory
+  keeps an identity while either chain joins or its bar runs or is within
+  its horizon.
   `refusing` gives the silent-session refusal in force, for a shell that
   classifies a msg1 before it asks the gate, and `silent` the sessions
   counted. The silent-session record also counts the msg1s refused while
@@ -75,26 +109,70 @@ so it reaches no normal or release build.
   (FRC-1201 Section 5.8); once sent, only its own msg1, byte for byte. A poll returns the resends due and the legs reaped, and
   `close` returns every lease. A dial resend whose send failed is tried
   again at the next poll, as the node retries one at its next tick, and
-  the wake reported meanwhile is one tick on (`Params::retry`). Under the
-  test hooks `iter` lists every leg, a leg's `sent` and `resends` give
-  its resend count and cap, `next_resend` when its next resend is
-  scheduled, and `resend_due` whether a poll at a given instant resends
-  it, for a shell's comparison of its own; `replant` (through
+  the wake reported meanwhile is one tick on (`Params::retry`). `iter`
+  lists every leg, and a leg's `sent` and `resends` give its resend count
+  and cap and `resend_due` whether a poll at a given instant resends it;
+  under the test hooks `next_resend` says when its next resend is
+  scheduled, for a shell's comparison of its own, and `replant` (through
   `Table::replant_leg`) gives a leg a test planted its own deadline and
-  next resend; and `reap_one` (through `Table::reap_leg`) is a poll's reap
+  next resend. `reap_one` (through `Table::reap_leg`) is a poll's reap
   of one leg alone at a given instant, through the same reap a poll
   makes, for a shell asking whether the core reaps a leg the shell is
-  reaping.
+  reaping. For a shell that keeps its own handshake timing, which no IK
+  rule calls: `quiet` stops a dial's resends and leaves
+  it to be reaped at its deadline, and `resends` is a poll's resends
+  without its reap, for a shell that reaps its legs at sweeps of its own.
+- `flow.rs`: the handshake flow a table runs, the `Flow` trait. A flow
+  classifies a handshake's messages; the table's shared rules (the
+  records, the legs, the gates, the held peers, removal, the path inputs
+  and the close rule) hold for every flow. A flow adds its own inputs,
+  outputs and refusals through one extension variant of each enum
+  (`Input::Flow`, `Output::Flow`, `Denial::Flow`), whose payloads are its
+  associated types, keeps its own state as the value of its type in the
+  table, and is called back at the hooks where a flow may differ: the
+  stored answer, the count the admission cap reads, an answer sent with
+  no peer named, an install, move, frame or removal of a held peer, and
+  whether a removed session that carried no frame counts as silent.
+  `Ik`, the flow of FMP's IK handshake, is every rule the table's own
+  inputs carry: its payloads are `Infallible`, the enums' and the table's
+  type parameters default to it, and each hook's body, in `table.rs`, is
+  the table's own rule. Another flow lives outside this directory and
+  reaches the table only through `table::Ops`.
 - `table.rs`: the judgements. `Table` holds the links, the legs, the peer
-  held for each identity and the gates; `step` takes one input and
+  held for each identity, the gates and its flow (`Table::new` runs `Ik`,
+  `Table::flowing` another); `step` takes one input and
   returns the outputs, `poll` runs the legs' timers, `reap_leg` reaps one
   leg alone and `close` gives everything back. `gates` lends the gates'
   memory for a shell's reads;
   hidden from the docs, `count_refused` and `take_refused` keep a shell's
   count of the msg1s a silent-session back-off refused, for its log,
   `drop_leg` ends a leg for a cause the table has no input for, with the
-  answer and the redial it carried, and `open_link` opens a record for a
-  link a shell adds outside any handshake. Under the test hooks `plant`, `plant_leg` and
+  answer and the redial it carried, `open_link` opens a record for a
+  link a shell adds outside any handshake, and `parts` and `parts_mut`
+  lend the records, the legs and the gates together, to read and to
+  write, for a shell that holds its one copy of each in the table while
+  it still decides with them itself; no IK rule calls them. `Ops`, hidden from the docs, is
+  the table as a flow reaches it, which only the table builds: its reads,
+  writers to the records, legs and gates, and the shared operations a
+  flow's rules invoke, each a one-line call of the table's own, so the IK
+  flow's tests run every body. Three of them are the table's own steps,
+  taken out of the inputs that run them: `install_answer` (a responder
+  leg's install, from `Sent`), `keep` (the larger node's keep of its held
+  peer at its own dial's msg2) and `open_answer` (a responder leg's
+  opening, from `Hello`). Two no IK rule calls: `hold_answer`, under the
+  test hooks only, since its one caller is a switch's defect shape, keeps a
+  held peer on the link it holds with a responder leg's session and
+  lease, at a pair the flow names, and retires the leg's link; it seats
+  the peer as `install_answer` does, through the same step, forgets the
+  held link's capable flag, since the shell renews the peer's bundle at
+  that move. What follows the seating (the capable flag forgotten, the
+  install from the carry on the held link, the move's reset) is the
+  table's `rehold`, which the IK flow's adoption of a redial proven on the
+  held link also runs (below). `move_answer` moves a held peer onto a responder leg's link,
+  session and lease, at a pair the flow names, seated the same way but
+  keeping whether the peering was heard, its install instant and its last
+  frame, as the dialer's move at msg2 does, and retires the link it held,
+  closing that link's pairs no remaining link uses. Their own tests are in `tests/table.rs`. Under the test hooks `plant`, `plant_leg` and
   `records` write a held peer, a leg and the link records outright, for a
   shell that resyncs into its copy of the table what a test planted past
   its writers (a responder's leg planted as an answer whose send failed,
@@ -110,18 +188,35 @@ so it reaches no normal or release build.
   is not capable and the index names the link there), takes the machine's
   replacement request back through the gate, answers its redial request
   by a leg beside the held peer (one per identity) that the first frame
-  under it (`LegHeard`) installs in the peer's place, opens a dial's link
+  under it (`LegHeard`) installs in the peer's place, unless that frame
+  arrived on another transport than the one the leg's link was set up on,
+  at a pair attributed to the held link (`proven_off`): the peer moved onto
+  the leg's session without moving address, as a deployed release that
+  wins the tie-break between its two dials does, and `hold_redial` keeps
+  it on the held link and pair with the leg's session, seated as
+  `move_answer` seats it, counted for the dampener as a swap is, then
+  `rehold`, and retires the leg's link; a redial swap of a held peer that
+  would make the chain of split swaps, or the chain of alternating ones,
+  the trip's length is not run, and the identity is barred instead
+  (`bar`): it is removed as an operator
+  disconnect removes it, with its leg and this node's own dials to it
+  (`dials_of`), and a msg2 or a `Connecting` for a barred identity is
+  refused; `Unbar` clears a bar; opens a dial's link
   when the node starts it (before its msg1 for a dial on a connection
   still to be opened), completes this node's own dials (install, restart,
   the own-dial move and the crossing's tie-break), removes peers, and
   applies the path bundle's events to the link records and to where the
   peer held on the link is: a move of the path it is at, a one-path roam
   among them, or a switch of the active path moves it, and a frame alone
-  never does. Only a one-path roam resets the peer's data, as a roam; a
-  path the bundle moved at a path message, which the node runs as its own
-  Follow, resets nothing, as a switch does not, and nor does the roam of
-  a link's one path while it is not the active path, as the node resets
-  nothing for it.
+  never does. When the peer adopts a rekey answer that went out on the
+  connection its msg1 arrived on, the link's own connection having gone
+  (`Adopted`), the held link's record says the peer set it up, since the
+  peer opened that connection, and a later dial of this node for the peer
+  is decided by the node address ordering. Only a one-path roam resets
+  the peer's data, as a roam; a path the bundle moved at a path message,
+  which the node runs as its own Follow, resets nothing, as a switch does
+  not, and nor does the roam of a link's one path while it is not the
+  active path, as the node resets nothing for it.
 - `input.rs`: what the shell tells the core, each built after any Noise
   read. A msg1 comes in two steps: what the shell read, which the core
   classifies, and then, only for a msg1 the core admitted, the msg2 the
@@ -160,7 +255,8 @@ so it reaches no normal or release build.
   ask for an admitted msg1's answer, answers, resends, the hand-off to
   the rekey machine, installs, the per-peer data's transition, whether a
   move onto this node's own dial ends an operator's pin of the peer's
-  path (`Swapped`), removals, retired links with their closes, released
+  path (`Swapped`), a link whose record now says the peer set it up
+  (`Turned`), removals, retired links with their closes, released
   paths, freed leases, reconnects and refusals.
 - `params.rs`: the intervals and bounds the core reads, with the current
   node's values and the line each is taken from (the node's one-second
@@ -169,7 +265,7 @@ so it reaches no normal or release build.
   resend wait the node computes (`Params::wait`, the multiplier held as `f64` bits so the
   parameters stay `Eq`), and the deadline and back-off arithmetic its
   timers share. The node maps its configuration onto these in
-  `src/node/settle/params.rs`.
+  `crates/fips/src/node/settle/params.rs`.
 - `model/`: the reference model, written from FRC-1201 Sections 5.5 to
   5.8 and the operator's decisions, without reference to the code. See its
   README.
@@ -181,9 +277,12 @@ so it reaches no normal or release build.
   line may name (`Cause`); the reader of `parity.txt` and its checks; and
   the link rekey and path settings a node derives at the default
   configuration at each multipath setting (`rekey`, `path`), which a root
-  test (`src/node/settle/tests/defaults.rs`) ties to the node's own.
-  Declared under `#[cfg(any(test, feature = "test-hooks"))]`, so the root
-  crate's tests read it and no normal or release build holds it.
+  test (`crates/fips/src/node/settle/tests/defaults.rs`) ties to the node's own; and
+  the named starts' numbers (`NAMED_STARTS`), which a test here holds to
+  the starts `tests/starts.rs` defines and fips-mesh's real-node
+  explorer maps one by one.
+  Declared under `#[cfg(any(test, feature = "test-hooks"))]`, so
+  fips-mesh's tests read it and no normal or release build holds it.
 - `parity.txt`: the trace both sides compare with, `include_str!`d by
   `parity.rs`: one block per script, a line per step and end saying what
   the node holds, and `core` lines where the settlement core differs, each
@@ -195,22 +294,24 @@ so it reaches no normal or release build.
   it, and what part is incidental.
 - `current.txt`: the tests, of either crate, that assert a rule of
   `rules.txt`, one line per test and rule. Each carries a doc line saying it
-  records current behaviour, open to change by decision. The root crate's
-  `src/node/settle/tests/rules.rs` checks the two files and the doc lines
-  against each other, since only the root crate's tests can read both
-  crates' sources.
+  records current behaviour, open to change by decision.
+  `crates/repo-checks/src/tests/settle_rules.rs` checks the two files and
+  the doc lines against each other, in the repository checks crate, which
+  is never published and so can read both crates' sources.
 - `faults.rs`: the test-only switches that turn each guard of the core
   and of its tests off (`FIPS_SETTLE_FAULTS`), read through the `fault!` macro in
-  `mod.rs`, and the choice of a candidate rule for the two settlement
-  cases left for later (`Candidate`; `FIPS_SETTLE_CANDIDATE` for a
-  process, or a test's choice for one thread's nodes).
+  `mod.rs`, and the choice of a candidate rule for the late second dial
+  and the dial on the peer's aged link (`Candidate`;
+  `FIPS_SETTLE_CANDIDATE` for a process, or a test's choice for one
+  thread's nodes).
 - `tests/`: the deterministic world, the model and the core as nodes of
-  it, the named starts, the bounded explorers, the settlement properties,
-  the rekey machine's decisions, a model of the current node, the
-  late-dial cases (the accepted split's recovery tested, the aged-link
-  defect pinned), the scripted regressions, the seeded long
-  runs, the candidate rules explored, the meta-test of the switches and
-  the scans of this directory. See its README.
+  it, the named starts, the bounded search the replay and digest checks
+  use, the settlement properties, the rekey machine's decisions, a model
+  of the current node, the late second dial and the dial on the aged link
+  (the accepted split's recovery tested, the aged-link pending shown
+  displaced), the scripted regressions, the seeded long runs, the
+  candidate rules' scripted tests, the meta-test of the switches and the
+  scans of this directory. See its README.
 
 The core grows here beside the model, and its tests compare it with the
 model. No core file (anything here outside `model/` and `tests/`) refers
@@ -256,9 +357,9 @@ to the model, and nothing in `model/` refers to a core item; the scans in
   it.
 - A removal asks for a reconnect (`Output::Retry`) where the node notes
   the loss for one: a dead link, a `Disconnect` and an orphaned bundle,
-  which the node removes through its link-dead path, and a restart, a
-  replacement and an own-dial restart, whose loss the node notes before
-  the new session is promoted.
+  which the node removes through its link-dead path, and a restart (at
+  the first frame of the leg it is held in), a replacement and an own-dial
+  restart, whose loss the node notes before the new session is promoted.
 - A move sets the peering heard, as FRC-1201 Section 5.5 counts a
   peering this node set up as initiator, and as the node does. A move
   that makes an unheard peering heard forgets the identity's replay
@@ -275,13 +376,18 @@ to the model, and nothing in `model/` refers to a core item; the scans in
   end of the instant type's range rather than overflowing.
 - The gate constants are `Params::default`'s, and the node takes them as
   they are: it moves only the handshake timers and the two caps from its
-  configuration (`src/node/settle/params.rs`). The root crate's
-  decision-input scan (`src/node/settle/tests/scans.rs`) holds every
+  configuration (`crates/fips/src/node/settle/params.rs`). The fips-mesh crate's
+  decision-input scan (`crates/fips/src/node/settle/tests/scans.rs`) holds every
   other appearance of them, of the rekey machine's parameters and of the
   node-address ordering to an exempt list with reasons.
 - Only an accepted restart or replacement that tears down a heard
   peering stamps the dampener; a refusal never does, so a sustained
-  replay cannot keep a genuine restart out.
+  replay cannot keep a genuine restart out. A restart tears the peering
+  down, and stamps, only when a frame under the leg it is held in proves
+  it, or when this node's own dial's msg2 at the leg's epoch proves it and
+  the leg wins the dial tie-break over that dial (FRC-1201 Section 5.6),
+  so a replay, which no frame follows, stamps nothing and tears nothing
+  down.
 - A core file's unit tests sit in `tests/<file>.rs`, attached from the
   file with `#[path]`; a core file that holds a test fails a scan.
 - No core type has a `set_` method, and a new source file here or in
@@ -290,10 +396,10 @@ to the model, and nothing in `model/` refers to a core item; the scans in
 - A new guard gets a switch in `faults.rs` and a row in
   `tests/faults.rs`, and a new test is named by a row or listed there as
   self-checked or characterisation; the scans fail otherwise.
-- A guard whose break the root crate's tests and the mutation lane must
+- A guard whose break fips-mesh's tests and the mutation lane must
   reach too, since `fault!` is this crate's test build alone, is read as
   `fault!(X) || node_fault!(X)`: declared in `faults.rs` with its row and
-  in `core/src/faults.rs` with a line in `testing/mutations/manifest.txt`.
+  in `crates/fips-core/src/faults.rs` with a line in `testing/mutations/manifest.txt`.
 - `parity.txt` says what the node does, read against FRC-1201 and the
   model of the node, never copied from one side's output alone, since a
   trace taken from code passes that code. A change to it goes in a commit

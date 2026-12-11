@@ -210,6 +210,7 @@ typedef struct fips_rekey {
     const fips_rekey_profile *profile;
     fips_rekey_params params;
     fips_rekey_bond bond;
+    fips_node_addr peer_addr; /* Derived once when the machine takes a bond. */
     fips_node_addr me;
     fips_rekey_epoch cur;
     fips_rekey_drain drain;

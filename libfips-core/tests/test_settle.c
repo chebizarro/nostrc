@@ -147,6 +147,56 @@ static void legs_test(void)
     CHECK(fips_settle_legs_poll(&legs,&links,fips_test_instant(0),true,outs,3,&n,closes,9,&cn)==FIPS_OK && n==3);
     for (unsigned i=0; i<3; ++i) { release(&outs[i].lease,i+11); if (i) CHECK(outs[i].link>outs[i-1].link); }
 }
+/* Upstream tests/legs.rs: a quieted dial and the resends alone. */
+static void quiet_and_resends_test(void)
+{
+    fips_settle_links links; fips_settle_link records[2]; fips_settle_path paths[2];
+    fips_settle_legs legs; fips_settle_leg slots[2], old;
+    fips_settle_legs_init(&legs,slots,2); CHECK(fips_settle_links_init(&links,records,2,paths,1)==FIPS_OK);
+    fips_settle_params p=fips_settle_params_default(); const uint8_t msg1[]={'m','s','g','1'};
+    fips_rekey_index_lease lease={.index=11,.live=true}; uint64_t link=open_link(&links,1,0);
+    fips_settle_start start={.link=link,.has_peer=true,.peer={{2}},.msg1=msg1,.msg1_len=4,.lease=&lease};
+    CHECK(fips_settle_leg_open(&legs,&start,false,NULL,0,fips_test_instant(0),&p,&old)==FIPS_OK && !old.active);
+    fips_settle_leg_unsent(&legs,link,fips_test_instant(500),&p); fips_settle_leg_quiet(&legs,link);
+    fips_settle_leg_out outs[2]; fips_settle_pair closes[4]; size_t n=77, cn=77;
+    CHECK(fips_settle_legs_poll(&legs,&links,fips_test_instant(29999),false,outs,2,&n,closes,4,&cn)==FIPS_OK && n==0);
+    CHECK(fips_settle_leg_get(&legs,link)->sent==0);
+    CHECK(fips_settle_legs_poll(&legs,&links,fips_test_instant(30000),false,outs,2,&n,closes,4,&cn)==FIPS_OK);
+    CHECK(n==1 && outs[0].reaped && outs[0].dialed); release(&outs[0].lease,11);
+    /* The resends alone: due resends byte for byte, no reap even past the deadline. */
+    lease=(fips_rekey_index_lease){.index=13,.live=true}; start.link=link=open_link(&links,2,0);
+    CHECK(fips_settle_leg_open(&legs,&start,false,NULL,0,fips_test_instant(0),&p,&old)==FIPS_OK && !old.active);
+    CHECK(fips_settle_legs_resends(&legs,fips_test_instant(999),outs,2,&n)==FIPS_OK && n==0);
+    for (unsigned i=0;i<2;++i) {
+        n=77; CHECK(fips_settle_legs_resends(&legs,fips_test_instant(i ? 30000 : 1000),outs,2,&n)==FIPS_OK && n==1);
+        CHECK(!outs[0].reaped && outs[0].link==link && outs[0].length==4 && !memcmp(outs[0].bytes,msg1,4));
+    }
+    n=77; CHECK(fips_settle_legs_resends(&legs,fips_test_instant(30000),outs,0,&n)==FIPS_ERR_RANGE && n==77);
+    CHECK(fips_settle_leg_get(&legs,link) && fips_settle_link_get(&links,link));
+    CHECK(fips_settle_legs_poll(&legs,&links,fips_test_instant(0),true,outs,2,&n,closes,4,&cn)==FIPS_OK && n==1);
+    release(&outs[0].lease,13);
+}
+/* Upstream tests/links.rs: a link is on the transports of its counting paths,
+ * and on its setup transport only when it has none; plus renewed and turn. */
+static void link_on_test(void)
+{
+    fips_settle_links s; fips_settle_link slots[1]; fips_settle_path paths[2];
+    CHECK(fips_settle_links_init(&s,slots,1,paths,2)==FIPS_OK);
+    uint64_t n; fips_settle_pair setup=pair(1), five=pair(13), six=pair(22);
+    CHECK(fips_settle_link_open(&s,&setup,FIPS_LINK_INBOUND,holder(2),&n)==FIPS_OK);
+    const fips_settle_link *r=fips_settle_link_get(&s,n);
+    CHECK(fips_settle_link_on(r,(fips_transport_id){1}) && !fips_settle_link_on(r,(fips_transport_id){2}));
+    CHECK(fips_settle_link_path(&s,n,&five,FIPS_SETTLE_PROBING)==FIPS_OK);
+    CHECK(!fips_settle_link_on(r,(fips_transport_id){2}) && fips_settle_link_on(r,(fips_transport_id){1}));
+    CHECK(fips_settle_link_path(&s,n,&five,FIPS_SETTLE_LIVE)==FIPS_OK);
+    CHECK(fips_settle_link_on(r,(fips_transport_id){2}) && !fips_settle_link_on(r,(fips_transport_id){1}));
+    CHECK(fips_settle_link_path(&s,n,&six,FIPS_SETTLE_ACKED)==FIPS_OK);
+    CHECK(fips_settle_link_on(r,(fips_transport_id){3}));
+    fips_settle_link_capable(&s,n); CHECK(r->capable); fips_settle_link_renewed(&s,n); CHECK(!r->capable);
+    CHECK(!fips_settle_link_turn(&s,n,FIPS_LINK_INBOUND)); CHECK(fips_settle_link_turn(&s,n,FIPS_LINK_OUTBOUND));
+    CHECK(r->direction==FIPS_LINK_OUTBOUND && !fips_settle_link_turn(&s,n+1,FIPS_LINK_INBOUND));
+    fips_settle_link_renewed(&s,n+1); /* a missing link is no fault */
+}
 static fips_status short_add(fips_instant a, fips_duration d, fips_instant *out)
 {
     if (d.secs>65 || d.secs*1000+d.nanos/1000000>65535-a.opaque[0]) return FIPS_ERR_RANGE;
@@ -201,10 +251,11 @@ static void timing_test(void)
 }
 static void *independent(void *ctx)
 {
-    (void)ctx; for (unsigned i=0; i<16; ++i) { links_test(); legs_test(); timing_test(); short_clock_test(); } return NULL;
+    (void)ctx; for (unsigned i=0; i<16; ++i) { links_test(); legs_test(); quiet_and_resends_test(); link_on_test(); timing_test(); short_clock_test(); } return NULL;
 }
 void fips_test_settle_gates(void);
 void fips_test_settle_table_boundaries(void);
+void fips_test_settle_contract(void);
 void fips_test_settle_model(void);
 void fips_test_settle_join(void);
 void fips_test_settle_composed(void);
@@ -218,8 +269,9 @@ int main(int argc,char **argv)
     if (!faults) fips_test_settle_faults_api();
     fips_test_settle_gates();
     fips_test_settle_table_boundaries();
+    fips_test_settle_contract();
     fips_test_settle_model(); fips_test_settle_join(); fips_test_settle_composed(); fips_test_settle_parity();
-    links_test(); legs_test(); timing_test(); short_clock_test();
+    links_test(); legs_test(); quiet_and_resends_test(); link_on_test(); timing_test(); short_clock_test();
     pthread_t threads[4];
     for (unsigned i=0; i<4; ++i) CHECK(pthread_create(&threads[i],NULL,independent,NULL)==0);
     for (unsigned i=0; i<4; ++i) CHECK(pthread_join(threads[i],NULL)==0);

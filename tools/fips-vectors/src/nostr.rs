@@ -1,10 +1,10 @@
-//! Immutable captures from the root fips-mesh crate, not fips-core.
+//! Immutable captures from the crates/fips (fips-mesh), not fips-core.
 //! The private cfg(test) fixture builders cannot be called by a dependency.
-//! We verify/open their verbatim captures with nostr 0.44 and parse their
+//! We verify/open their verbatim captures with nostr 0.45 and parse their
 //! payloads with the real, pinned fips-mesh types instead of emulating them.
 use crate::{Exporter, Result};
 use fips::nostr::{OverlayAdvert, TraversalAnswer, TraversalOffer};
-use nostr::prelude::{Event, JsonUtil, Keys, SecretKey, UnsignedEvent};
+use nostr::prelude::{Event, Keys, SecretKey, UnsignedEvent};
 use serde_json::{Value, json};
 
 const A: &str = "0000000000000000000000000000000000000000000000000000000000000003";
@@ -100,15 +100,15 @@ pub fn export(ex: &Exporter<'_>) -> Result<()> {
                     .iter()
                     .filter(|t| t[0] == "r" || t[0] == "relay")
                     .map(|t| {
-                        nostr::RelayUrl::parse(t[1].as_str().unwrap())
+                        nostr::types::RelayUrl::parse(t[1].as_str().unwrap())
                             .unwrap()
                             .to_string()
                     })
                     .collect();
                 case["decoded"] = json!({"relays": relays});
                 case["relay_slash_equal"] = json!(
-                    nostr::RelayUrl::parse("wss://example.com").unwrap()
-                        == nostr::RelayUrl::parse("wss://example.com/").unwrap()
+                    nostr::types::RelayUrl::parse("wss://example.com").unwrap()
+                        == nostr::types::RelayUrl::parse("wss://example.com/").unwrap()
                 );
                 case["relay_normalization"] = json!(
                     [
@@ -120,7 +120,7 @@ pub fn export(ex: &Exporter<'_>) -> Result<()> {
                         "wss://[::1]:443/"
                     ]
                     .map(|input| json!({"input": input,
-                    "expected": nostr::RelayUrl::parse(input).ok().map(|u| u.to_string())}))
+                    "expected": nostr::types::RelayUrl::parse(input).ok().map(|u| u.to_string())}))
                 );
             }
         }
@@ -128,6 +128,6 @@ pub fn export(ex: &Exporter<'_>) -> Result<()> {
     }
     ex.finish(json!(cases), &[
         "Verbatim signed captures: private cfg(test) builders are not callable; no recapture or signature regeneration is claimed.",
-        "fips-mesh parses advert/offer/answer; nostr 0.44 verifies signatures and opens both NIP-44 layers.",
+        "fips-mesh parses advert/offer/answer; nostr 0.45 verifies signatures and opens both NIP-44 layers.",
     ])
 }

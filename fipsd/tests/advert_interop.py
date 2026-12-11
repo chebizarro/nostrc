@@ -180,8 +180,9 @@ transports:
         if not any('PROGRESS=100' in l for l in phase):
             assert r_tor['control'].wait_event(lambda l: 'BOOTSTRAP PROGRESS=100' in l, ti.BOOTSTRAP_SECS), 'tor-rust bootstrap'
         mark('tor_rust_bootstrapped_s')
-        (root / 'rust.yaml').write_text(f'''node:
-  identity: {{nsec: '{'2' * 64}', persistent: false}}
+        rust_yaml = ti.rust_fixture_config(root / 'rust.yaml', '2' * 64)
+        rust_yaml.write_text(f'''node:
+  identity: {{persistent: true}}
   control: {{enabled: true, socket_path: '{r_sock}'}}
   native_api: {{enabled: false}}
   rendezvous:
@@ -200,7 +201,7 @@ peers:
     connect_policy: auto_connect
 ''')
         t0 = time.monotonic()
-        rust = ti.start([args.rust, '-c', str(root / 'rust.yaml')], 'rust', root, procs)
+        rust = ti.start([args.rust, '-c', str(rust_yaml)], 'rust', root, procs)
         rust.wait('peer promoted to active', LINK_SECS)
         timings['rust_discover_and_link_s'] = round(time.monotonic() - t0, 1)
         c.wait('link established with', 60)

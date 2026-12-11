@@ -10,9 +10,9 @@ p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--check', action='store_true')
 a = p.parse_args()
 v = json.loads((core / 'tests/settle_fault_origins.json').read_text())
-assert v['pin'] == '64f5b4d482cfe14abad108ffc2d92128f7658311'
+assert v['pin'] == '6e44e88b7f89cceea36f8c02e9b4d1baa1882801'
 names = re.findall(r'^    FIPS_SETTLE_FAULT_(\w+),$', (core / 'include/fips/proto/settle/faults.h').read_text(), re.M)
-assert names == list(v['faults']) and len(names) == 147
+assert names == list(v['faults']) and len(names) == 181
 hooks = {}
 for path in (core / 'src/proto/settle').glob('*.c'):
     for name in re.findall(r'SETTLE_FAULT\((\w+)\)', path.read_text()):

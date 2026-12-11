@@ -22,18 +22,22 @@ static void fuzz_table(const uint8_t *data,size_t size)
     fips_test_settle_table *f=fips_test_settle_table_create(me,&p,4,8,64,64); fips_settle_table *t=&f->table;
     uint32_t next=1; size_t returned=0; fips_rekey_index_source source={draw,&next}; uint64_t time=0;
     for (size_t i=0;i+3<size && i<1024;i+=4) {
-        unsigned kind=data[i]%30; uint64_t link=data[i+1]%(fips_settle_table_links(t)->next+1);
+        unsigned kind=data[i]%33; uint64_t link=data[i+1]%(fips_settle_table_links(t)->next+1);
         fips_node_addr peer; memset(peer.bytes,(int)(data[i+1]%4+1),16); fips_settle_pair a=pair(data[i+2]),b=pair(data[i+3]);
         fips_rekey_index_lease lease={0}; fips_settle_input in={.kind=(fips_settle_input_kind)kind};
         uint8_t epoch[8],e[32]; memset(epoch,data[i+3]%3,8); memset(e,data[i+2],32);
-        if (kind<28) switch (in.kind) {
+        if (kind<31) switch (in.kind) {
         case FIPS_SETTLE_IN_DIAL: case FIPS_SETTLE_IN_PUNCHED:
             CHECK(fips_rekey_allocate(source,&lease)); in.data.dial=(fips_settle_dial){.peer=peer,.to=a,.msg1={data+i,4},.lease=&lease,.has_link=(data[i+3]&1)!=0,.link=link,.has_cap=true,.cap=data[i+3]%8}; break;
         case FIPS_SETTLE_IN_CONNECTING: in.data.connecting.peer=peer; in.data.connecting.to=a; in.data.connecting.has_cap=true; in.data.connecting.cap=data[i+3]%8; break;
         case FIPS_SETTLE_IN_ARRIVED: in.data.arrived.from=a; in.data.arrived.bytes=(fips_settle_bytes){data+i,4}; break;
         case FIPS_SETTLE_IN_MSG1: in.data.msg1.read=(fips_settle_read){.peer=peer,.from=a,.bytes={data+i,4}}; memcpy(in.data.msg1.read.epoch,epoch,8); memcpy(in.data.msg1.read.ephemeral,e,32); in.data.msg1.reachable=(data[i+3]&1)!=0; break;
-        case FIPS_SETTLE_IN_REPLACE: case FIPS_SETTLE_IN_REDIAL: in.data.read=(fips_settle_read){.peer=peer,.from=a,.bytes={data+i,4}}; memcpy(in.data.read.epoch,epoch,8); memcpy(in.data.read.ephemeral,e,32); break;
-        case FIPS_SETTLE_IN_LEG_HEARD: in.data.leg_heard.link=link; in.data.leg_heard.from=a; break;
+        case FIPS_SETTLE_IN_REPLACE: case FIPS_SETTLE_IN_REDIAL: case FIPS_SETTLE_IN_STAGE_REPLACE: in.data.read=(fips_settle_read){.peer=peer,.from=a,.bytes={data+i,4}}; memcpy(in.data.read.epoch,epoch,8); memcpy(in.data.read.ephemeral,e,32); break;
+        case FIPS_SETTLE_IN_LEG_HEARD:
+            /* Split evidence from the low bits so the redial-loop bar is reachable. */
+            in.data.leg_heard.link=link; in.data.leg_heard.from=a;
+            in.data.leg_heard.seen=(fips_settle_seen){.readable=data[i+2]&1 ? 0 : data[i+2]%4,.unreadable=data[i+3]%32,
+                .has_lastbad=(data[i+3]&2)!=0,.lastbad={data[i+2]%40,0}}; break;
         case FIPS_SETTLE_IN_HELLO: CHECK(fips_rekey_allocate(source,&lease)); in.data.hello.link=link; in.data.hello.lease=&lease; in.data.hello.msg2=(fips_settle_bytes){data+i,4}; break;
         case FIPS_SETTLE_IN_ABANDON: in.data.abandon.link=link; in.data.abandon.authorized=(data[i+3]&1)!=0; break;
         case FIPS_SETTLE_IN_MSG2: in.data.msg2.link=link; in.data.msg2.from=a; memcpy(in.data.msg2.epoch,epoch,8); break;
@@ -43,11 +47,12 @@ static void fuzz_table(const uint8_t *data,size_t size)
         case FIPS_SETTLE_IN_SWITCHED: in.data.switched.link=link; in.data.switched.to=a; in.data.switched.proven=(fips_settle_proven)(data[i+3]%3); break;
         case FIPS_SETTLE_IN_RELEASED: in.data.released.link=link; in.data.released.pair=a; in.data.released.keep=(data[i+3]&1)!=0; break;
         case FIPS_SETTLE_IN_STATE: in.data.state.link=link; in.data.state.pair=a; in.data.state.proven=(fips_settle_proven)(data[i+3]%3); break;
-        case FIPS_SETTLE_IN_ENDED: case FIPS_SETTLE_IN_ORPHANED: case FIPS_SETTLE_IN_DISCONNECT: case FIPS_SETTLE_IN_DEAD: case FIPS_SETTLE_IN_ADMIN: in.data.peer=peer; break;
+        case FIPS_SETTLE_IN_ENDED: case FIPS_SETTLE_IN_ORPHANED: case FIPS_SETTLE_IN_DISCONNECT: case FIPS_SETTLE_IN_DEAD: case FIPS_SETTLE_IN_ADMIN:
+        case FIPS_SETTLE_IN_UNBAR: case FIPS_SETTLE_IN_ADOPTED: in.data.peer=peer; break;
         case FIPS_SETTLE_IN_CONNECT_FAILED: case FIPS_SETTLE_IN_SENT: case FIPS_SETTLE_IN_SEND_FAILED: case FIPS_SETTLE_IN_UNSENDABLE: case FIPS_SETTLE_IN_CAPABLE: in.data.link=link; break;
         }
         unsigned active=t->active; fips_settle_outputs previous=fips_settle_table_outputs(t); time+=(uint64_t)data[i+3]*100;
-        fips_status status=kind==28 ? fips_settle_table_poll(t,fips_test_instant(time)) : kind==29 ? fips_settle_table_close(t,fips_test_instant(time)) : fips_settle_table_step(t,&in,fips_test_instant(time));
+        fips_status status=kind==31 ? fips_settle_table_poll(t,fips_test_instant(time)) : kind==32 ? fips_settle_table_close(t,fips_test_instant(time)) : fips_settle_table_step(t,&in,fips_test_instant(time));
         if (status!=FIPS_OK) {
             CHECK(t->active==active && fips_settle_table_outputs(t).items==previous.items && fips_settle_table_outputs(t).count==previous.count);
             if (lease.live) release(&lease,&returned);
@@ -138,7 +143,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     fips_rekey_index_source source={draw,&next}; uint64_t time=0;
     for (size_t i=0; i+3<size && i<1024; i+=4) {
         uint64_t n=data[i+1]%(links.next+1); fips_settle_pair a=pair(data[i+2]), b=pair(data[i+3]);
-        switch (data[i]%10) {
+        switch (data[i]%14) {
         case 0: {
             fips_settle_holder h={0}; uint64_t number;
             (void)fips_settle_link_open(&links,&a,data[i+3]&1 ? FIPS_LINK_INBOUND : FIPS_LINK_OUTBOUND,h,&number); break;
@@ -168,6 +173,22 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         case 8: {
             fips_settle_holder h={.peer=true}; memset(h.identity.bytes,data[i+2],16);
             fips_settle_link_hold(&links,n,h); break;
+        }
+        case 9: fips_settle_link_renewed(&links,n); break;
+        case 10: {
+            bool turned=fips_settle_link_turn(&links,n,data[i+3]&1 ? FIPS_LINK_INBOUND : FIPS_LINK_OUTBOUND);
+            const fips_settle_link *r=fips_settle_link_get(&links,n);
+            if (turned) CHECK(r && r->direction==(data[i+3]&1 ? FIPS_LINK_INBOUND : FIPS_LINK_OUTBOUND));
+            if (r) (void)fips_settle_link_on(r,a.transport);
+            break;
+        }
+        case 11: fips_settle_leg_quiet(&legs,n); break;
+        case 12: {
+            /* The resends alone never reap: every leg and its lease stays. */
+            fips_settle_leg_out due[4]; size_t count=99;
+            CHECK(fips_settle_legs_resends(&legs,fips_test_instant(time),due,4,&count)==FIPS_OK && count<=4);
+            for (size_t j=0; j<count; ++j) CHECK(!due[j].reaped && fips_settle_leg_get(&legs,due[j].link));
+            break;
         }
         default: time+=(uint64_t)data[i+2]*1000; break;
         }

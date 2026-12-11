@@ -17,6 +17,8 @@ fips_settle_params fips_settle_params_default(void)
         .unheard={1,0}, .interval={SETTLE_FAULT(IntervalTen) ? 10u : 15u,0}, .silentbase={30,0},
         .silentcap={600,0}, .horizon={600,0}, .handshake={30,0},
         .first={1,0}, .resend={1,0}, .retry={1,0},
+        .loopwindow={600,0}, .splitgrace={5,0}, .barbase={30*60,0},
+        .barcap={8*60*60,0}, .barhorizon={24*60*60,0}, .loops=4, .flips=6,
         .replays=FIPS_SETTLE_DEFAULT_REPLAYS, .counted=FIPS_SETTLE_DEFAULT_COUNTED,
         .pending=1000, .peers=128, .silent=FIPS_SETTLE_DEFAULT_SILENT,
         .resends=5, .backoff=UINT64_C(0x4000000000000000)

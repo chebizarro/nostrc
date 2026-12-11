@@ -6,6 +6,7 @@ use fips_core::{
     proto::{
         rekey::IndexLease,
         settle::{
+            input::Input,
             legs::{LegOut, Legs, Start},
             links::{Dir, Holder, LinkNo, Links, Pair, Proven},
             params::Params,
@@ -15,8 +16,8 @@ use fips_core::{
     transport::{TransportAddr, TransportId},
 };
 use serde_json::{Value, json};
-use std::{fs, path::Path};
-const PIN: &str = "64f5b4d482cfe14abad108ffc2d92128f7658311";
+use std::{convert::Infallible, fs, path::Path};
+const PIN: &str = "6e44e88b7f89cceea36f8c02e9b4d1baa1882801";
 #[path = "settle/gate_model_oracle.rs"]
 mod gate_model_oracle;
 mod join_oracle;
@@ -25,6 +26,8 @@ mod parity_oracle;
 mod model_oracle;
 #[path = "settle/table_oracle.rs"]
 mod table_oracle;
+#[allow(dead_code)]
+mod upstream_model;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct At(u64);
 impl Instant for At {
@@ -158,7 +161,12 @@ fn link_trace() -> Value {
                 json!([1, id, p, s])
             }
             2 => {
-                links.moved(LinkNo(id), &pair(p), pair(q));
+                links.mirror(&Input::<Infallible>::Moved {
+                    link: LinkNo(id),
+                    from: pair(p),
+                    to: pair(q),
+                    roam: false,
+                });
                 json!([2, id, p, q])
             }
             3 => {
@@ -167,7 +175,7 @@ fn link_trace() -> Value {
                 json!([3, id, p, keep])
             }
             4 => {
-                links.capable(LinkNo(id));
+                links.mirror(&Input::<Infallible>::Capable { link: LinkNo(id) });
                 json!([4, id])
             }
             5 => {
@@ -270,7 +278,7 @@ fn leg_trace(multiplier: f64, resend: u64, cap: Option<u32>, answer: bool, retry
 fn gate_trace() -> Value {
     use fips_core::proto::{
         fmp::EphemeralDigest,
-        settle::gates::{Ask, Gates, Liveness, Refusal, Source},
+        settle::gates::{Ask, Gates, Liveness, Loop, Refusal, Source},
     };
     fn eph(n: u64) -> EphemeralDigest {
         EphemeralDigest::of_noise_msg1(&[n as u8; 33]).unwrap()
@@ -288,6 +296,9 @@ fn gate_trace() -> Value {
             Some(Refusal::ReplayFull) => 5,
             Some(Refusal::Silent) => 6,
             Some(Refusal::Redialed) => 7,
+            Some(Refusal::Looped(Loop::Split)) => 8,
+            Some(Refusal::Looped(Loop::Alternating)) => 9,
+            Some(Refusal::Barred) => 10,
         }
     }
     let p = Params::default();

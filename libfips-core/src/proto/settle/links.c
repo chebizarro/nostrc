@@ -59,6 +59,28 @@ void fips_settle_link_hold(fips_settle_links *s, uint64_t n, fips_settle_holder 
     fips_settle_link *r=find(s,n);
     if (r) r->holder=holder;
 }
+void fips_settle_link_renewed(fips_settle_links *s, uint64_t n)
+{
+    fips_settle_link *r=find(s,n);
+    if (r) r->capable=false;
+}
+bool fips_settle_link_turn(fips_settle_links *s, uint64_t n, fips_link_direction direction)
+{
+    fips_settle_link *r=find(s,n);
+    if (!r || r->direction==direction) return false;
+    r->direction=direction;
+    return true;
+}
+bool fips_settle_link_on(const fips_settle_link *r, fips_transport_id transport)
+{
+    bool counting=false;
+    for (size_t i=0;i<r->path_count;++i) {
+        if (r->paths[i].state==FIPS_SETTLE_PROBING) continue;
+        counting=true;
+        if (r->paths[i].pair.transport.value==transport.value) return true;
+    }
+    return !counting && r->setup.transport.value==transport.value;
+}
 void fips_settle_link_capable(fips_settle_links *s, uint64_t n)
 {
     fips_settle_link *r=find(s,n);

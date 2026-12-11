@@ -7,8 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
-PIN = "64f5b4d482cfe14abad108ffc2d92128f7658311"
-OLD = "6aa80504baa0fa312b392009eea0e3e59fb6fe4c"
+PIN = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+OLD = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 OPTIONS = ("FIPSD_UDP_INTEROP_RUST_BINARY", "FIPSD_TCP_INTEROP_RUST_BINARY",
            "FIPSD_FIPSCTL_EXECUTABLE", "FIPSD_UDP_INTEROP_RUST_ECHO")
 

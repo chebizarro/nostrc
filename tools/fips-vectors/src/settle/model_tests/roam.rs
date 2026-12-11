@@ -1,4 +1,4 @@
-// Adapted from fips 64f5b4d482cf core/src/proto/settle/model/tests/roam.rs.
+// Adapted from fips 6e44e88b7f89 crates/fips-core/src/proto/settle/model/tests/roam.rs.
 // Only imports and test registration are adapted; assertion bodies are preserved.
 // Where the peer is: the peer's current address follows the path bundle of
 // its link, as the node holds it (the operator's decision of 2026-11-14,
@@ -6,7 +6,7 @@
 // 5.8 say nothing of a peer's address.
 
 use super::*;
-use fips_core::proto::settle::model::judge::Transition;
+use crate::settle::upstream_model::judge::Transition;
 
 fn a_switch_of_the_active_path_moves_the_peer_there_and_is_no_transition() {
     // The bundle switched the link's active path from the setup address to

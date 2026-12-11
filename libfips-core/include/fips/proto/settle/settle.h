@@ -6,7 +6,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Settlement primitives at upstream 64f5b4d482cf: params, links and legs.
+/* Settlement primitives at upstream 6e44e88b7f89: params, links and legs.
  * Gates and input/output vocabulary are in the sibling headers. The table
  * and node integration are separate layers.
  * Storage belongs to the caller and must not overlap arguments/outputs. No
@@ -24,8 +24,12 @@ extern "C" {
 typedef struct fips_settle_params {
     fips_duration unheard, interval, silentbase, silentcap, horizon;
     fips_duration handshake, first, resend, retry;
+    /* The redial-loop bar: split chain trip (loops), alternating chain trip
+     * (flips), the gap that joins two swaps, the unreadable-frame grace and
+     * the escalating bar lengths. See gates.h. */
+    fips_duration loopwindow, splitgrace, barbase, barcap, barhorizon;
     size_t replays, counted, pending, peers;
-    uint32_t silent, resends;
+    uint32_t silent, resends, loops, flips;
     uint64_t backoff; /* IEEE binary64 bits, as upstream. */
 } fips_settle_params;
 FIPS_CORE_API fips_settle_params fips_settle_params_default(void);
@@ -58,6 +62,15 @@ FIPS_CORE_API fips_status fips_settle_link_open(fips_settle_links *s, const fips
 FIPS_CORE_API const fips_settle_link *fips_settle_link_get(const fips_settle_links *s, uint64_t number);
 FIPS_CORE_API void fips_settle_link_hold(fips_settle_links *s, uint64_t number, fips_settle_holder holder);
 FIPS_CORE_API void fips_settle_link_capable(fips_settle_links *s, uint64_t number);
+/* The bundle was renewed on a new session: the record forgets that the peer
+ * is capable until the renewed bundle finds it again. */
+FIPS_CORE_API void fips_settle_link_renewed(fips_settle_links *s, uint64_t number);
+/* The record now says `direction` set the link up; whether that changed it. */
+FIPS_CORE_API bool fips_settle_link_turn(fips_settle_links *s, uint64_t number,
+    fips_link_direction direction);
+/* Whether the link is on `transport`: a counting (Live/Acked) path there, or,
+ * holding no counting path, its setup transport. */
+FIPS_CORE_API bool fips_settle_link_on(const fips_settle_link *r, fips_transport_id transport);
 FIPS_CORE_API fips_status fips_settle_link_path(fips_settle_links *s, uint64_t number,
     const fips_settle_pair *pair, fips_settle_proven state);
 /* Moves the first matching path, preserving state. Missing source arrives Live.
@@ -124,6 +137,9 @@ FIPS_CORE_API void fips_settle_leg_resent(fips_settle_legs *s, uint64_t link,
 FIPS_CORE_API void fips_settle_leg_unsent(fips_settle_legs *s, uint64_t link,
     fips_instant now, const fips_settle_params *p);
 FIPS_CORE_API size_t fips_settle_legs_answering(const fips_settle_legs *s);
+/* The dial on `link` sends no more resends and is left to be reaped at its
+ * deadline. No IK rule calls it; a shell that stops resends itself does. */
+FIPS_CORE_API void fips_settle_leg_quiet(fips_settle_legs *s, uint64_t link);
 FIPS_CORE_API bool fips_settle_legs_next_wake(const fips_settle_legs *s, fips_instant *out);
 typedef struct fips_settle_leg_out {
     bool reaped, dialed, has_peer;
@@ -142,6 +158,11 @@ typedef struct fips_settle_leg_out {
 FIPS_CORE_API fips_status fips_settle_legs_poll(fips_settle_legs *s, fips_settle_links *links,
     fips_instant now, bool close_all, fips_settle_leg_out *out, size_t capacity, size_t *count,
     fips_settle_pair *closes, size_t close_capacity, size_t *close_count);
+/* The resends a poll at `now` asks for, reaping no leg, in ascending link
+ * order: for a shell that reaps its legs at sweeps of its own. Borrowed bytes
+ * as for poll. Fails transactionally when capacity is short. */
+FIPS_CORE_API fips_status fips_settle_legs_resends(const fips_settle_legs *s, fips_instant now,
+    fips_settle_leg_out *out, size_t capacity, size_t *count);
 #ifdef __cplusplus
 }
 #endif

@@ -26,13 +26,13 @@ def main():
         if not cargo:
             print('SKIP: cargo unavailable')
             return 77
-        manifest = Path(args.upstream) / 'Cargo.toml'
+        manifest = Path(args.upstream).resolve() / 'Cargo.toml'
         if not args.upstream or not manifest.is_file():
             print('SKIP: set FIPSD_UPSTREAM_CONTROL_DIR to the read-only upstream checkout')
             return 77
         env['CARGO_TARGET_DIR'] = args.cargo_target
-        subprocess.run([cargo, 'build', '--locked', '--release', '--bin', 'fipsctl',
-                        '--manifest-path', str(manifest)], env=env, cwd=root, check=True)
+        subprocess.run([cargo, 'build', '--locked', '--release', '-p', 'fips-mesh', '--bin', 'fipsctl',
+                        '--manifest-path', str(manifest)], env=env, cwd=manifest.parent, check=True)
         client = str(Path(args.cargo_target) / 'release' / 'fipsctl')
     path = root / 'control.sock'
     config = root / 'config.yaml'

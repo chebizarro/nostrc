@@ -11,9 +11,10 @@
  * On macOS and FreeBSD connect and listen also ask for `"framing":"stream"`
  * (nostrc-6ljk8): fipsd answers with a SOCK_STREAM flow carrying
  * native/frame.h frames, whose writer the kernel wakes when this side reads,
- * so a slow reader is not dropped at a full buffer; upstream's daemon ignores
- * the field and answers with its datagram pair. Which one arrived is read off
- * the descriptor (SO_TYPE), never assumed. */
+ * so a slow reader is not dropped at a full buffer. Strict upstream daemons
+ * refuse the extension before dispatch; retry only that rejection, on the
+ * same setup socket, without the extension. The returned flow type comes
+ * from the descriptor (SO_TYPE), never from the request. */
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE 1
 #include "native/client_internal.h"
@@ -513,15 +514,39 @@ static int wire_line(wire *w, line *out)
     w->head = (w->head + 1) % MAX_LINES; --w->count;
     return 0;
 }
-/* Send one command and read its answer: replies only, in command order. */
-static int wire_call(wire *w, const char *request, line *reply, const unsigned char **data, size_t *data_len)
+/* The pinned Rust parser returns EINVAL before handing the command to the
+ * node, with no descriptor. An arbitrary EINVAL (or transport failure) does
+ * not establish that replaying a resource-creating command is safe. */
+static bool framing_refused(const line *reply, const char *command)
 {
-    int rc = wire_send(w, request);
-    if (rc != 0) return rc;
-    if ((rc = wire_line(w, reply)) != 0) return rc;
-    rc = fips_native__reply(reply->bytes, reply->len, data, data_len);
-    if (rc != 0) { if (reply->fd >= 0) close(reply->fd); free(reply->bytes); reply->bytes = NULL; reply->fd = -1; }
-    return rc;
+    jv envelope = {reply->bytes, reply->len}, message;
+    char prefix[96], text[256];
+    snprintf(prefix, sizeof prefix, "invalid params for '%s': unknown field `framing`, expected ", command);
+    return reply->fd < 0 && object_find(envelope, "message", &message) &&
+        string_value(message, text, sizeof text) == 0 &&
+        strncmp(text, prefix, strlen(prefix)) == 0;
+}
+static int wire_call(wire *w, const char *command, const char *params,
+                     line *reply, const unsigned char **data, size_t *data_len)
+{
+    const char *framing = FRAMING_PARAM;
+    for (;;) {
+        char request[256];
+        int len = snprintf(request, sizeof request, "{\"command\":\"%s\",\"params\":{%s%s}}\n",
+                           command, framing, params);
+        if (len < 0 || (size_t)len >= sizeof request) return -EMSGSIZE;
+        int rc = wire_send(w, request);
+        if (rc != 0) return rc;
+        if ((rc = wire_line(w, reply)) != 0) return rc;
+        rc = fips_native__reply(reply->bytes, reply->len, data, data_len);
+        if (rc == 0) return 0;
+        bool retry = *framing && rc == -EINVAL && w->count == 0 && w->partial_len == 0 &&
+                     framing_refused(reply, command);
+        if (reply->fd >= 0) close(reply->fd);
+        free(reply->bytes);
+        if (!retry) return rc;
+        framing = ""; /* At most one fallback, with all other parameters unchanged. */
+    }
 }
 static void prepare_fd(int fd)
 {
@@ -560,15 +585,15 @@ int fips_native__listener_wrap(int fd, const fips_native_addr *local, fips_nativ
 }
 static int connect_exchange(wire *w, uint16_t local_port, const fips_native_addr *peer, fips_native_stream **out)
 {
-    char npub[FIPS_NATIVE_NPUB_CAPACITY], request[256];
+    char npub[FIPS_NATIVE_NPUB_CAPACITY], params[160];
     int rc = fips_native_npub_encode(peer->key, npub, sizeof npub);
     if (rc != 0) return rc;
     /* local_port 0 is spelled out rather than omitted: one spelling of
      * "any port" for connect and listen both. */
-    snprintf(request, sizeof request, "{\"command\":\"connect\",\"params\":{" FRAMING_PARAM "\"local_port\":%u,\"peer\":\"%s\",\"remote_port\":%u}}\n",
+    snprintf(params, sizeof params, "\"local_port\":%u,\"peer\":\"%s\",\"remote_port\":%u",
         (unsigned)local_port, npub, (unsigned)peer->port);
     line reply; const unsigned char *data; size_t data_len;
-    if ((rc = wire_call(w, request, &reply, &data, &data_len)) != 0) return rc;
+    if ((rc = wire_call(w, "connect", params, &reply, &data, &data_len)) != 0) return rc;
     fips_native_addr far, near; size_t max;
     rc = reply.fd < 0 ? -EPROTO : opened((jv){data, data_len}, &far, &near, &max);
     free(reply.bytes);
@@ -577,10 +602,10 @@ static int connect_exchange(wire *w, uint16_t local_port, const fips_native_addr
 }
 static int listen_exchange(wire *w, uint16_t local_port, fips_native_listener **out)
 {
-    char request[128];
-    snprintf(request, sizeof request, "{\"command\":\"listen\",\"params\":{" FRAMING_PARAM "\"local_port\":%u}}\n", (unsigned)local_port);
+    char params[32];
+    snprintf(params, sizeof params, "\"local_port\":%u", (unsigned)local_port);
     line reply; const unsigned char *data; size_t data_len;
-    int rc = wire_call(w, request, &reply, &data, &data_len);
+    int rc = wire_call(w, "listen", params, &reply, &data, &data_len);
     if (rc != 0) return rc;
     fips_native_addr local = {0};
     rc = reply.fd < 0 ? -EPROTO : key_field((jv){data, data_len}, "node", local.key);

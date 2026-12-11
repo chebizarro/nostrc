@@ -62,7 +62,7 @@ fips_rekey_view fips_rekey_get_view(const fips_rekey *m) {
     v.identity = m->bond;
     v.proven = m->cur.present && m->bond.kind == FIPS_REKEY_BOND_Key;
     if (!v.proven) {
-        v.identity.claimed = fips_rekey_bond_addr(&m->bond);
+        v.identity.claimed = m->peer_addr;
         v.identity.kind = FIPS_REKEY_BOND_Claimed;
     }
     v.has_peer_epoch = m->mem.has_peer_epoch;

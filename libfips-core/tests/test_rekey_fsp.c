@@ -220,11 +220,18 @@ static void forged_frames_unchanged(void) {
     rk_test_recv(&a, 30, &f);
     assert(rk_test_count(&a, FIPS_REKEY_OUT_Deliver) == 1);
 }
+static void check_bond_address(const fips_rekey *m) {
+    fips_node_addr expected = fips_rekey_bond_addr(&m->bond);
+    assert(memcmp(&m->peer_addr, &expected, sizeof expected) == 0);
+}
 static void first_handshake(void) {
     rk_test_packet fin = first();
     assert(VIEW(&a).proven && !VIEW(&b).proven && VIEW(&a).current.tag == 0);
+    check_bond_address(&a.machine);
+    check_bond_address(&b.machine);
     rk_test_recv(&b, 30, &fin);
     assert(VIEW(&b).proven && VIEW(&b).current.tag == 0);
+    check_bond_address(&b.machine);
     flush(&b, &a, 40);
     idle(&a, 0, 1, 60);
     assert(!a.out.count);
@@ -264,6 +271,7 @@ static void open_not_blocked_by_candidate(void) {
     assert(rk_test_rejected(&b, FIPS_REKEY_REASON_KeyMismatch));
     rk_test_step(&b, 101, (fips_rekey_input){.kind = FIPS_REKEY_IN_Open, .peer = a.local.key});
     assert(sends(&b, FIPS_REKEY_MSG_Setup) && VIEW(&b).candidates == 1);
+    check_bond_address(&b.machine);
     rk_test_step(&b, 102, (fips_rekey_input){.kind = FIPS_REKEY_IN_Open, .peer = a.local.key});
     assert(rk_test_rejected(&b, FIPS_REKEY_REASON_AttemptInFlight));
     fips_rekey_sealed sealed = {0};

@@ -113,6 +113,35 @@ static fips_settle_leg *after(fips_settle_legs *s, bool first, uint64_t previous
     }
     return next;
 }
+void fips_settle_leg_quiet(fips_settle_legs *s, uint64_t link)
+{
+    for (size_t i=0; i<s->capacity; ++i) {
+        fips_settle_leg *leg=&s->slots[i];
+        if (leg->active && leg->link==link) { leg->has_next=false; leg->retry=false; return; }
+    }
+}
+fips_status fips_settle_legs_resends(const fips_settle_legs *s, fips_instant now,
+    fips_settle_leg_out *out, size_t capacity, size_t *count)
+{
+    size_t need=0;
+    for (size_t i=0; i<s->capacity; ++i) if (s->slots[i].active && due(&s->slots[i],now)) ++need;
+    if (need>capacity) return FIPS_ERR_RANGE;
+    fips_settle_fault_resends_begin();
+    size_t n=0;
+    bool first=true;
+    uint64_t previous=0;
+    const fips_settle_leg *leg;
+    while ((leg=after((fips_settle_legs *)(uintptr_t)s,first,previous))!=NULL) {
+        previous=leg->link;
+        first=false;
+        if (!due(leg,now)) continue;
+        fips_settle_leg_out o={.link=leg->link,.bytes=leg->msg1,.length=leg->msg1_len};
+        if (SETTLE_FAULT(ResendFresh)) o.bytes=fips_settle_fault_resend(o.bytes,o.length,&o.length);
+        out[n++]=o;
+    }
+    *count=n;
+    return FIPS_OK;
+}
 fips_status fips_settle_legs_poll(fips_settle_legs *s, fips_settle_links *links,
     fips_instant now, bool close_all, fips_settle_leg_out *out, size_t capacity, size_t *count,
     fips_settle_pair *closes, size_t close_capacity, size_t *close_count)

@@ -53,7 +53,8 @@ typedef enum fips_rekey_abandon {
     FIPS_REKEY_ABANDON_Yielded,
     FIPS_REKEY_ABANDON_Reverted,
     FIPS_REKEY_ABANDON_Superseded,
-    FIPS_REKEY_ABANDON_Closed
+    FIPS_REKEY_ABANDON_Closed,
+    FIPS_REKEY_ABANDON_Displaced
 } fips_rekey_abandon;
 typedef enum fips_rekey_teardown {
     FIPS_REKEY_TEARDOWN_OpeningIdle,

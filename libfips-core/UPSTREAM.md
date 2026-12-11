@@ -1,27 +1,450 @@
 # FIPS upstream compatibility baseline
 
-Pinned commit: `64f5b4d482cfe14abad108ffc2d92128f7658311`
+Pinned commit: `6e44e88b7f89cceea36f8c02e9b4d1baa1882801`
 
-- **Upstream:** <https://github.com/jmcorgan/fips>, Rust `master` as inspected
-  on **2026-11-21**; commit date **2026-11-20 19:36:55 UTC**.
-- **Upstream package version:** `0.6.0-dev` (`Cargo.toml`); this is a development
-  snapshot, not a `v0.6.0` release tag. Historical tags `v0.3.0` through `v0.5.3`
-  remain compatibility references, not the source pin.
-- **Selection:** wave26 advances the immutable compatibility oracle by 75 commits
-  from `6aa80504baa0fa312b392009eea0e3e59fb6fe4c`. The architectural change is
-  settlement-core adoption by the upstream node, not a new wire version. See
-  the triage below; pin acceptance does **not** claim the C host has adopted
-  every upstream lifecycle decision.
-- **Owning task:** `nostrc-f66sr.11` (standing procedure `nostrc-f66sr.6`).
-- **Assessment:** FIPS Rust-to-C port assessment, supplied separately from
-  `docs/investigations/fips-rust-to-c-port-on-nostrc-2026-11-13.md`, especially
-  sections 1, 2.2, 2.3, 5.5 and 6. Its November 14 baseline is the former
-  `6aa80504` pin; the inventory/counts below are that historical assessment,
-  not a new line-count assessment of `64f5b4d4`.
+- **Upstream:** <https://github.com/jmcorgan/fips>, Rust `master`, committed
+  **2026-12-10 15:19:40 UTC**.
+- **Upstream package version:** `0.6.0-dev` (workspace `Cargo.toml`);
+  `git describe --tags --abbrev=0` reports `v0.5.3`, not a tag for this snapshot.
+- **Selection:** wave27 advances the oracle by 209 commits from
+  `64f5b4d482cfe14abad108ffc2d92128f7658311`. The workspace now places core
+  in `crates/fips-core` and host in `crates/fips` (package `fips-mesh`).
+- **Owning task:** `nostrc-f66sr.13` (standing procedure `nostrc-f66sr.6`);
+  settlement and daemon lifecycle adoption are separate lanes.
+- **Assessment:** counts in the map below are historical measurements from
+  the November 14 FIPS Rust-to-C port assessment, not a recount at this pin.
 
 The C core stays runtime/OS-independent: the host supplies entropy and time,
 feeds inputs into state machines, and executes their returned actions. Root
 Rust host modules belong in `fipsd`, not in `libfips-core`.
+
+## 2026-12-10 pin-bump triage (`nostrc-f66sr.13`)
+
+Delta: **209 commits, 1,610 files** (Git's rename-aware diff). The normalized
+watch compares object IDs after resolving each tree's core directory;
+relocation alone does not count. Watch exit **1**: **14 changed / 20 unchanged**. The crate-move commit
+alone returns **0 changed / 34 unchanged**.
+Changed: `CHANGELOG.md`, all five watched reference documents, Noise
+`{mod,cipher,handshake,replay,session}.rs`, FMP `tests/wire.rs`, FSP `wire.rs`, and
+`rekey/machine.rs`. The FSP tag constant now uses Noise's existing 16-byte
+constant; remaining FSP changes remove obsolete dead-code annotations. FMP's
+codec, FSP's wire tests, link/framing/coord, and the remaining watched codecs
+and their tests are unchanged. The wire reference newly documents already
+implemented path messages; it does not assign new codes.
+
+| Area | Class | Evidence and C disposition |
+| --- | --- | --- |
+| Noise, FMP/FSP encoding | B/I | `a3615284` rejects oversize explicit-counter opens and ignores out-of-window accept. C already bounds both in `fips_cipher_state_open` and `fips_replay_window_mark`. Neither changes valid ciphertext. `da17304f` removes unused fips-auth-v1 and narrows the public Rust surface; the standalone C auth API is retained and differentiated against its archived Rust producer, not attributed to the current Rust API. Codec primitives are source-identical but now private; current-pinned protocol vectors still exercise the running wire encoders. |
+| Rekey admission | B | `1b4dcd68`: fresh, eligible IK msg1 can displace an unadopted responder pending. C writes the answer first, then records the displaced ephemeral, retires/releases its index and emits `Displaced`. Copies and InitiatorPending refusals stay intact. Tests exercise successful replacement, failed answer preserving the pending, replay refusal and resend of the new answer. No wire or FSP change. |
+| Per-frame rekey / IPv6 | I | `0b1f3ea8` caches the peer address when accepting a bond; ported with coverage at establishment and the FSP claimed-to-key transitions. `de8e7cd6` uses fixed epoch trial order, branch-local grace/tie-break, borrowed receive buffers, field accessors, narrow tag locking and a steady-frame entry with the same judge. C already uses fixed trial order and caller-owned buffers; no alternate C steady-frame judge or host-side rewrite is included. `62a10e76` removes adapter per-packet work without changing traffic policy. |
+| Peering, retries, restart, redial and standby | B | `905eb452`, `5a0dc289`, `51fb3902`, `d59122aa`, `ccf2198b`: authenticated first-frame proof gates replacement; cross-redial follows direction tie-break; failed retry rounds and listener lifetime change; slow standby may learn RTT and recover. The final watch covers codecs, not these outcomes. See `nostrc-f12v2.8` and `nostrc-qtpj9`. |
+| Redial-swap-loop | B | `96546e2a`/`bfbc1c4b`: fourth same-epoch split-session swap in 10 min trips: no readable session frame and directly attributable unreadable traffic after 5 s. `a1ad22cd`/`01d942b6`: sixth alternating-transport swap in 10 min also trips, even with no session frames. A trip rejects that proof, disconnects held and candidate links and bars the peer's dials and handshakes; 30 min escalating to 8 h for repeat bars. Alternation is against installed/acknowledged paths and transport, not source address. `10f1f62d`: `show_acl.barred`, `unbar`, `fipsctl acl show/unbar`; clearing an active bar retains its escalation history. No new mesh message. The model and executor/control work belong to S and Q (`nostrc-qtpj9.7`). |
+| RTT, MMP, bloom, STP | B | `66649792` ports the -1 ms quantization case to C's existing sub-ms counter; -2 ms/overflow still count as bad echoes. `a5a272e8` requires the host's epoch-specific next send counter and failed-send notifications to reject overclaims and avoid classing unsent frames as path/announce losses. Not a wire-layout change; coordinated core/host port tracked under `nostrc-f66sr.13.2`. `e0b13d9e` counts already-rejected bloom classes separately; C already reports `non_v1`. |
+| Timing and routing | B | `5d78e6d5` and `3b864856` use monotonic ages/expiry for coord/rate/quorum/cache/lookup. `d585ec3e` changes host lookup retry spacing and warning/failure classification, not packets; its TreeAnnounce warning is once per peering. `c3b8d69a`/ `49ae3ed1` change silent-parent removal and declaration stamping. `773bc0ea` changes ownership when a probe ends; established probe-created sessions survive to idle expiry. Host parity is not implied by the core pin. |
+| Local native/control | B | `bbf9f1e5` requires persistent test identities to be provisioned in per-node `fips.key` files. `d8b9d647` refuses malformed local JSON and unknown native parameters and bounds datagrams by path MTU. The strict parser exposes a macOS/FreeBSD client mismatch; see verification below. `5acbe047` adds `show_status.published_at_ms` from the last published snapshot (not the query time); lifecycle owns its source. `b2fbad2e` ends local sockets with RX-loop lifetime. These are host contracts, not mesh fields. |
+| Nostr | W/B/I | `81aa7e67` replaces Nostr event/seal/wrap construction and SDK plumbing; conservatively wire-affecting for the Nostr signing path, not a new kind/schema or mesh encoding. FRC vectors and immutable deployed v0.44 captures remain the evidence for compatible examples, not an exhaustive cross-product. `3812720b`, `86d0ae95`, `dfa474f9`, `ef37df26`, and `6f589db1` change signature/admission policy, endpoint bounds/resolution, and traversal acceptance without changing formats. Remaining host parity is tracked separately. |
+| Workspace and other transport/package changes | I/B | `994fe219` moves sources without changing their contents; `b0270aa7` changes Cargo assembly. Daemon tools are built from `-p fips-mesh`; target-root paths are unchanged. UDP receive/advert/IPv6-family, BLE, Tor, gateway, and operational packaging deltas do not redefine Noise, FMP or FSP encodings. No new shipped C component, release or tag. |
+
+### Oracle and perf evidence
+
+- Locked Release Rust 1.94.1: `cargo +1.94.1 build --locked --release -p
+  fips-mesh --bin fips --bin fipsctl --example native-echo` from a clean
+  detached upstream workspace. Cache:
+  `~/.cache/nostrc/fips/6e44e88b7f89cceea36f8c02e9b4d1baa1882801/Darwin-arm64/release/`.
+  Both binaries report the clean new revision. The previous cache is kept.
+  The native-echo example is still gated off on macOS.
+- Two independent non-settle exports agree; no binary sidecars changed. Identity
+  carries the old producer explicitly for the retired auth API, and the codec
+  manifest documents its old producer. Legacy capture via the relocated
+  reviewed patch: 12 traces and 285 sidecars, identical between two captures,
+  and identical to old captures after removing only pin metadata. The rehearsal
+  exited 1 because the checked-in legacy provenance had not yet been replaced;
+  after copying, the generated and checked-in non-settle trees matched.
+  `cargo +1.94.1 test --locked --no-default-features`: 5/5; settle export and
+  differential evidence at the new pin belong to the sibling settlement lane.
+- Perf: unchanged C Release/Werror reference
+  `ffca1748e48b87267105189e515619a600a686fd`; Darwin 27.0.0 arm64,
+  Apple M4 Max, 14 logical CPUs. Three complete runs, 39 micro workloads,
+  three rotated C/C, C/Rust and Rust/Rust loopback pairings per run;
+  1,000 iterations, 5 seconds and 1,000 latency samples. Median delivered
+  goodput: **633.992 / 640.141 / 1203.732 Mbit/s** respectively. Config,
+  C revision, metric set and 10% tolerance are unchanged. All 66 refreshed
+  metrics compare with no regressions against their own dataset (aggregation
+  check only), and `--check-perf-baseline` passes. Not a candidate or hosted
+  comparison. Raw hash:
+  `3bdf298ebfffd243d0a3c57e5a7407724c4d00556757e1b927b0653318c66169`.
+  Retained in the pin cache at `Darwin-arm64/qualification/perf-baseline/`.
+- Mixed native interop with the **real** BSD C client is blocked separately
+  from peering: `libfipsnative` sends `params.framing="stream"`, required to
+  opt into fipsd's BSD stream backpressure. Rust's strict `ListenParams`
+  takes only `local_port` (`d8b9d647`) and returns `EINVAL` before IK or
+  topology converge. Against the real new daemon the same test request
+  without the extension returns success and passes an fd. This is
+  `nostrc-f66sr.13.1`, not evidence of a settlement or codec defect.
+  The CI gate is unchanged; it has not been excluded or softened.
+
+### Initial pin-bump qualification
+
+| Local qualification | Result |
+| --- | --- |
+| macOS ASan/UBSan, `ctest -L fips-diff` | **11 pass**, including legacy captures and the old settle oracle. Only S can qualify settle at the new pin. |
+| macOS TSan with instrumented vendored nsync, `ctest -L fips-diff` | **11 pass**, same scope. |
+| macOS ASan/UBSan, `ctest -R '^Fips'` | **226 pass / 2 fail / 5 skip**, 185.56 s. |
+| macOS TSan with instrumented vendored nsync, `ctest -R '^Fips'` | **225 pass / 2 fail / 5 skip**, 310.05 s. |
+| Linux arm64 GCC 13.3 Release, `GO_WARNINGS_AS_ERRORS=ON` | Daemon, diff runners, rekey and MMP targets built; **11** differential and **2** core tests passed. |
+| Fuzzer builds, `FIPS_ENABLE_FUZZERS=ON` | **22** linked on macOS Homebrew Clang 23.1.5 + ASan/UBSan, **22** on Linux Clang 18.1.3. This is build evidence, not a fuzz campaign. |
+| Static checks | `check-unsequenced-args.py`, `check-errno-after-park.py`, `actionlint`, `git diff --check` passed. Perf preflight refused an old-pin baseline in a disposable copy (exit 2). |
+
+On both final macOS runs, the real pinned Rust daemon passed the UDP v4/v6
+(both roles), TCP smoke and both saturated rekey cases, Rust fipsctl/control,
+Tor (both dial directions), and advert-over-Tor tests. Mixed topology failed
+in **line**, before the first edge, at `rust2-receiver`; the star/ring/mesh
+cases in that run did not execute. The opt-in soak independently failed at
+ring startup (`rust1-receiver`), before the ten-minute soak. Both reported
+`listen: Invalid argument` for the native contract described above. No
+lifecycle attribution is made for those failures. Nym was skipped without
+the operator-started fixture, and four privileged TUN/IPv6/Ethernet/BPF tests
+were skipped. Windows, BlueZ hardware and hosted CI were not run. An earlier,
+superseded system-nsync TSan run was manually stopped in its live Tor C-dial
+wait; the final instrumented-nsync run completed both Tor tests.
+
+Reproduction (from the absolute nostrc worktree; `UPSTREAM` is a disposable
+clean upstream checkout, `S` the worktree-local scratch directory):
+
+```bash
+ROOT=/absolute/nostrc-worktree
+S="$ROOT/build-pin-bump"
+UPSTREAM="$S/upstream"
+NEW=6e44e88b7f89cceea36f8c02e9b4d1baa1882801
+OLD=64f5b4d482cfe14abad108ffc2d92128f7658311
+"$ROOT/scripts/fips-upstream-diff.sh" -C "$UPSTREAM" "$OLD" "$NEW"
+"$ROOT/scripts/fips-upstream-bump.sh" -C "$UPSTREAM" "$NEW" --non-settle --keep
+"$ROOT/scripts/fips-upstream-bump.sh" --check-perf-baseline
+CARGO_TARGET_DIR="$S/vector-target" cargo +1.94.1 test \
+  --manifest-path "$ROOT/tools/fips-vectors/Cargo.toml" --locked --no-default-features -j4
+
+# Shared settings, in addition to per-build sanitizer/Release flags.
+opts=(-DGO_WARNINGS_AS_ERRORS=ON -DBUILD_FIPS=ON -DBUILD_APPS=OFF
+      -DBUILD_RELAYD=OFF -DBUILD_LIBHANAMI=OFF -DBUILD_LIBMARMOT=OFF
+      -DBUILD_MARMOT_GOBJECT=OFF -DBUILD_NOSTR_GOBJECT=OFF -DBUILD_NOSTR_GTK=OFF
+      -DSIGNET_ENABLE=OFF -DWITH_NOSTRDB=OFF -DLIBNOSTR_WITH_NOSTRDB=OFF)
+export CC=/opt/homebrew/opt/llvm/bin/clang CXX=/opt/homebrew/opt/llvm/bin/clang++
+export ASAN_OPTIONS=detect_leaks=0:strict_string_checks=1:halt_on_error=1
+export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 TSAN_OPTIONS=halt_on_error=1
+for mode in asan-final tsan-final; do
+  if [[ "$mode" == asan-final ]]; then
+    san=(-DGO_ENABLE_ASAN=ON -DGO_ENABLE_UBSAN=ON -DFIPS_ENABLE_FUZZERS=ON)
+  else
+    san=(-DGO_ENABLE_TSAN=ON -DNOSTR_USE_SYSTEM_NSYNC=OFF)
+  fi
+  cmake -S "$ROOT" -B "$S/$mode" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+    "${opts[@]}" "${san[@]}" -DFIPSD_TOR_BINARY=/opt/homebrew/bin/tor \
+    -DFIPSD_ENABLE_INTEROP_SOAK=ON
+  ninja -C "$S/$mode" -t targets all |
+    awk -F: '$2 ~ /C_EXECUTABLE_LINKER/ && $1 ~ /^(libfips-core\/(tests|fuzz)|fipsd\/fuzz)\// { print $1 }' |
+    xargs cmake --build "$S/$mode" -j 7 --target fipsd_tests
+  ctest --test-dir "$S/$mode" -L fips-diff --output-on-failure
+  ctest --test-dir "$S/$mode" -R '^Fips' -j 4 --output-on-failure
+done
+# Linux VM (inside ~/w27-pin with src a copy of ROOT; under the build lock):
+CC=gcc cmake -S src -B gcc-release -G Ninja -DCMAKE_BUILD_TYPE=Release "${opts[@]}"
+cmake --build gcc-release -j4 --target fipsd fips_diff fips_diff_settle fips_core_rekey_test fips_core_mmp_test
+ctest --test-dir gcc-release -L fips-diff --output-on-failure
+ctest --test-dir gcc-release -R '^FipsCore(Rekey|Mmp)Test$' --output-on-failure
+CC=clang cmake -S src -B fuzz -G Ninja -DCMAKE_BUILD_TYPE=Debug "${opts[@]}" -DFIPS_ENABLE_FUZZERS=ON
+ninja -C fuzz -t targets all |
+  awk -F: '$2 ~ /C_EXECUTABLE_LINKER/ && $1 ~ /^(libfips-core|fipsd)\/fuzz\// { print $1 }' |
+  xargs cmake --build fuzz -j4 --target
+```
+
+Build/test logs are retained beside the daemon in
+`Darwin-arm64/qualification/pin-tests/`. The outstanding parity/qualification
+work is tracked in `nostrc-f66sr.13.1`–`.3`, `nostrc-f12v2.8` and
+`nostrc-qtpj9`, not marked as a green gate.
+
+### Native framing follow-up (`nostrc-f66sr.13.1`)
+
+The mixed/soak blocker above is fixed at `a64d78624`. The Rust pin has no
+native framing negotiation. Its per-connection command loop returns a
+descriptor-free `EINVAL` for the unknown parameter before dispatch and
+continues reading. On BSD, libfipsnative still asks for fipsd's stream
+framing first. Only that precise refusal for the command in flight lets
+the library issue the same command once without the extension, on the
+same setup socket. Generic errors, descriptor-bearing refusals and a
+second refusal are not retried. Tests cover connect/listen serialization,
+fallback identity, no broad retry, real bidirectional C-client datagrams
+and replies on both daemons, and existing fipsd lossless burst behaviour.
+
+| Local follow-up gate | ASan/UBSan | TSan (vendored instrumented nsync) |
+| --- | --- | --- |
+| Full `^Fips` selection | 227 pass / 0 fail / 5 skip | 227 pass / 0 fail / 5 skip |
+| `fips-diff` | 11 pass | 11 pass |
+| Mixed UDP topologies | Line, star, ring, full mesh passed | Same |
+| Opt-in ten-minute mixed ring | 5,382 observations; stable root/links, monotonic counters, two parent optimizations | 5,301 observations; same invariants |
+| Native both directions | C client on either daemon successfully connects, listens and exchanges datagrams/replies; UDP v4/v6, both initiator roles | Same |
+
+The five skips are live Nym and four privileged TUN/IPv6/Ethernet/BPF
+tests. Settlement's differential row still covers the older oracle until
+S's changes land; none of this claims hosted CI, Windows or hardware
+qualification. On Linux arm64, GCC 13.3 Release/Werror built the native
+tests; seqpacket and burst passed. Real IPv4 interop also passed both
+initiator roles with upstream's unmodified Rust `native-echo` on fipsd,
+plus the new C-client exchanges. The macOS upstream example remains
+platform-gated; its absence there is not a Rust-client pass.
+
+Use the macOS setup above with scratch `$ROOT/build-native-framing`,
+mode directories `asan` and `tsan`, no fuzzer targets, and build `-j5`.
+Both builds configured Tor and `-DFIPSD_ENABLE_INTEROP_SOAK=ON`; TSan used
+`-DNOSTR_USE_SYSTEM_NSYNC=OFF`. Commands (with sanitizer options as above):
+
+```bash
+for mode in asan tsan; do
+  ctest --test-dir "$ROOT/build-native-framing/$mode" -R '^Fips' -j 4 --output-on-failure
+  ctest --test-dir "$ROOT/build-native-framing/$mode" -L fips-diff --output-on-failure
+done
+# Under ~/w27-pin in the Linux VM; configure GCC Release/Werror as above.
+cmake --build gcc -j4 --target fipsd_native_seqpacket_test fipsd_native_burst_test
+ctest --test-dir gcc -R '^FipsdNative(Seqpacket|Burst)Test$' --output-on-failure
+# From the clean Rust checkout, with CARGO_TARGET_DIR set to the VM's rust-target:
+cargo +1.94.1 build --locked --release -p fips-mesh --bin fips --example native-echo -j3
+# Configure the existing GCC build with FIPSD_UDP_INTEROP_RUST_BINARY and
+# FIPSD_UDP_INTEROP_RUST_ECHO pointing to the resulting Release artifacts.
+cmake --build gcc -j4 --target fipsd fipsd_test_tmpdir_run fipsd_native_client_tool
+ctest --test-dir gcc -R '^FipsdInteropUdpTest$' -V
+```
+
+Raw evidence: `Darwin-arm64/qualification/native-framing/` in the same
+pin cache. No hosted workflow was triggered. `nostrc-f66sr.13.2` remains
+filed: MMP accounting needs the host's send counter and epoch-attributed
+failure notifications in Q's node handlers, not a standalone core edit.
+
+### Per-commit ledger
+
+**W** changes a peer-facing encoder or cryptographic construction, whether or
+not existing fixtures change. **B** changes admission, timing, operator or
+embedder contracts, or which traffic is sent/acted on without a new encoding.
+**I** is source moves, tests, docs, build-only changes, or behaviour-preserving
+implementation/performance changes. A merge carrying external changes is
+classified by the change it brings, not counted as a second independent wire
+change. This inventory is the exact reachable old..new range, not just the
+first-parent log. Totals: **1 W / 96 B / 112 I**.
+
+<details>
+<summary>All 209 upstream commits (old to new)</summary>
+
+| Commit | Class | Upstream subject |
+| --- | --- | --- |
+| `e25e8611` | B | Resolve a UDP peer's hostname in the socket's own address family |
+| `4acde33a` | I | Name the packages a local CI guard needs on Debian, Fedora and Arch, and check fips.nft without an interactive sudo |
+| `79fd298f` | B | List the peer's session index beside ours in the peer listing |
+| `d9fff3d3` | B | Hold a redialed TCP link as the peer's dial once it adopts the rekey answer |
+| `e7a99c2f` | I | Judge each chaos edge from both ends, and make edges dialed from both ends cross |
+| `9f8803a0` | I | Show the edge agreement assertion red under a break in local CI |
+| `f075a009` | I | Note the peer's session index and the redialed TCP link's direction in the changelog |
+| `0aab98ca` | B | Read Tor control replies as bytes, with a size cap and a deadline, so a malformed or silent control port fails the transport instead of the daemon |
+| `307937c2` | B | Authenticate to the Tor control port without exposing the cookie, refuse a password with a line break, and keep the auth setting out of errors |
+| `c234254e` | B | Make fipsctl and fipstop refuse a control socket run by another account, keep root off /tmp and XDG socket paths, and strip terminal escapes from daemon replies |
+| `800c5b32` | B | Warn when the daemon or gateway runs as root without --config and reads a config from the user config directory, HOME or the working directory |
+| `ef37df26` | B | Refuse Nostr traversal offers and adverts that carry oversized strings or lists before anything is cached |
+| `2128a04b` | B | Stop the WireGuard example from publishing a root ssh server, and drop the empty root password from the test and example images |
+| `850ee1a7` | B | Seed the NixOS module's config and hosts files without following anything planted in their group-writable directories |
+| `c3b8d69a` | B | Drop a new spanning-tree parent that has sent nothing within a heartbeat and a report interval of the switch, and keep it out of parent candidacy until it is heard from |
+| `a34731dd` | I | Add the changelog entries for the security and routing fixes |
+| `3b1216fe` | B | Merge maint into master |
+| `49ae3ed1` | B | Stamp the declaration after dropping a silent parent from the node wall clock |
+| `f18ff252` | I | Rewrap a paragraph in the config tests README |
+| `ff7e4a9c` | I | Put the settlement table's handshake classification behind a flow trait |
+| `ab84c919` | B | Let a shell that times its own handshakes use the legs and table parts |
+| `93f3c639` | B | Give a three-message handshake flow the table operations it needs |
+| `67c4c60e` | I | Build the settlement table's hold of an answer only where tests can reach it |
+| `dcf278a3` | B | Keep the held link when a redial is proven on it from another transport |
+| `f3b38b07` | I | Retire the real-node explorer's check against the reference model |
+| `8339b5f0` | I | Pin start 9's node defects and bring the real-node explorer up to date |
+| `82e5fb47` | I | Walk start 26 on real nodes in a world with UDP and TCP side by side |
+| `1e145ab7` | I | Run the real-node walks at tier 2, never on GitHub |
+| `773bc0ea` | B | Leave an established session a probe opened to the idle timeout |
+| `9b1edfac` | I | Add the changelog entry for the probe's session cleanup |
+| `965edf4a` | I | Move the Nostr protocol decisions into a machine module behind a fence |
+| `172c0a3a` | I | Route Nostr relay calls through one adapter and pin what the shell reads |
+| `81aa7e67` | W | Move the Nostr client to nostr 0.45.7 and nostr-sdk 0.45.6 |
+| `4cb87489` | I | Name the real blockers of the OpenWrt MIPS builds |
+| `e9799de5` | I | Move the advert assembly and ingest checks into the Nostr machine |
+| `dacb4c6a` | B | Run the Nostr advert half in one task that owns the machine |
+| `1730b54a` | B | Retry a Nostr subscription under its first ids and close relays at shutdown |
+| `20070900` | I | Move the Nostr traversal's pure parts into the machine module |
+| `212c5c38` | I | Give the node's Nostr traversal calls the shape the engine will serve |
+| `37f999e2` | B | Run the Nostr traversal half in the machine |
+| `77304691` | I | Keep Nostr's types out of the node's link hand-over and discovery reconciler |
+| `3812720b` | B | Check the signatures of peer adverts and inbox relay lists in the node |
+| `86d0ae95` | B | Restrict the endpoints a node accepts in a peer's Nostr advert |
+| `fecab183` | I | Note the Nostr client, engine and advert check changes in the changelog |
+| `39a63fa1` | B | Merge maint into master |
+| `890a7074` | I | Correct the mesh-layer design's account of link rekey messages |
+| `ccb93555` | I | Remove the tree-announce carry-over that never ran on promotion |
+| `905eb452` | B | Keep a heard peering against a restart handshake until link-dead |
+| `e6774d9f` | B | Close BLE channels that never carry a handshake |
+| `945beff0` | I | Add the changelog entries for the restart replay and BLE channel fixes |
+| `3dc441f6` | I | Run fips-core's rekey explorers with the slow suites |
+| `983ef66f` | I | Retire fips-core's settlement explorers and the slow-explorers feature |
+| `14a7081d` | I | Merge maint into master |
+| `77832af0` | I | Freeze the clock in two rekey tests that run past timed lengths |
+| `7e6de9f2` | I | Show the settlement audit's one-sided and fresh-heartbeat checks fire |
+| `e03f00c8` | I | Correct the harness's line references and markers, and describe stated cells |
+| `75a4e9d4` | I | Drop the dial's unused first-resend deadline parameter |
+| `fbb944e3` | I | Say which peers the rekey floors serve and when an off-link msg1 is a rekey |
+| `5a0dc289` | B | Settle crossed redials by the dial tie-break at the leg's first frame |
+| `90290d09` | I | Document fipsctl's exit code 2 for usage errors |
+| `1b4dcd68` | B | Let a peer's fresh rekey replace a responder pending it never adopted |
+| `51fb3902` | B | Hold a restart beside the live peering until its first frame authenticates |
+| `6177c90c` | B | Clear a peer's traversal cooldown when its traversal to this node succeeds |
+| `b6ce7187` | B | Measure the Nostr startup sweep's delay on the monotonic clock |
+| `9835d281` | I | Add the changelog entries for the crossed redial, stray rekey pending, restart replay and Nostr fixes |
+| `61e4a482` | I | Merge branch 'maint' into merge/maint-into-batch |
+| `e972bd31` | B | Keep the OpenWrt upgrade marker out of /tmp |
+| `f597a253` | I | Changelog: the OpenWrt upgrade marker fix |
+| `0d2b74fc` | I | Merge maint into master |
+| `be229a33` | I | Correct the SIMD paths named in the CipherState doc comment |
+| `d4d25c9f` | B | Bound control socket reads at the request cap, and cut fipstop hex fields on a character |
+| `46b5cbe8` | B | Size fipstop's Bloom seq column for random-origin sequences |
+| `068d1ab6` | I | CI key handling and build-input pins |
+| `eae02577` | I | Record the v0.5.4 control socket and fipstop fixes in the changelog |
+| `b3680b1f` | B | Merge maint into master |
+| `be8d3d2c` | I | Give every directory a README and check that each one has it |
+| `f77bc492` | I | Correct stale comments and docs that describe past states of the code |
+| `85a8d6c2` | I | Give test harness and example nodes their identity from key files |
+| `bbf9f1e5` | B | Keep the node's identity only in its key file |
+| `af1c243f` | B | Stop reading anything under \etc\fips on Windows |
+| `92bd44ff` | B | Read only root's own system config in a root start without --config |
+| `f4dcb27a` | I | Define each config default once and test it against an empty parse |
+| `6f589db1` | B | Answer Nostr traversal offers only from configured peers unless open |
+| `40076903` | B | Give each core type one public home and guide embedders through v0.6.0 |
+| `38738e5f` | I | Record the v0.6.0 removals and tightenings in the changelog |
+| `1645e2ba` | I | Freeze the explorer world's clock on every transport |
+| `0f3e21ac` | B | Keep fipstop's selection on its entry and fit its columns to real counters |
+| `b253a2b1` | B | RPM: leave a failed mirror out of every repository, and close budget gaps |
+| `b4d6c57c` | I | build.rs: watch the checkout's git metadata when git cannot name HEAD |
+| `28dccc1f` | I | Examples: pin and fix the Nostr relay builds, bind strfry to loopback |
+| `2393e37e` | B | Export the host clock and its instant from the library |
+| `5d78e6d5` | B | Measure the coordinate cache, routing-error limits and PathBroken quorum on the monotonic clock |
+| `3b864856` | B | Measure lookups and the path MTUs they learn on the monotonic clock |
+| `b714c8ac` | B | Expire pending native flows on the monotonic clock |
+| `a84a8b64` | B | Fix fipstop's MMP field joins, narrow-terminal clipping, Gateway detail and LQI width |
+| `e06ebd16` | I | Record the v0.6.0 master fixes in the changelog |
+| `5f48a58c` | I | Give the FreeBSD package VM 10 GiB so the test build is not killed |
+| `0757fa97` | I | Merge maint into master |
+| `10af336f` | I | Age route clock test stamps by advancing the clock, not by stepping back |
+| `66649792` | B | Count a -1 ms RTT sample from timestamp truncation as sub-millisecond |
+| `b5daadcf` | I | Record the sub-millisecond probe verdict fix in the changelog |
+| `4c148396` | B | Merge the sub-millisecond RTT sample fix into master |
+| `9e3f0e30` | B | Advertise over mDNS only the address families the UDP socket receives |
+| `994fe219` | I | Move the fips-mesh and fips-core crates under crates/ |
+| `b0270aa7` | I | Make the top-level manifest a virtual workspace over crates/ |
+| `832aca08` | I | Require Facts to be Sync so the rx loop stays Send |
+| `ca9fb41d` | B | Merge the mDNS advert family fix into master |
+| `381f1f8d` | B | Warn about gateway forwards into the mesh and the dead conntrack keys |
+| `61e94307` | B | Fix gateway leftovers after a crash and DNS answers that stall or race |
+| `d585ec3e` | B | Fix TreeAnnounce size warnings, signal replies and lookup retries |
+| `cc54849d` | B | Advertise an accepting UDP binding over mDNS and drop truncated receives |
+| `a0f3c5e9` | B | Hold native and probe sessions to the cap and publish null distances |
+| `a3615284` | B | Guard the Noise replay window and explicit-counter decrypts |
+| `b4da918b` | B | Delete the OpenWrt gateway LAN prefix on a disable straight after a stop |
+| `2e2a68c0` | I | Add the gateway, lookup, UDP, API, Noise and OpenWrt fixes to CHANGELOG |
+| `9d7473b2` | B | Merge the gateway, lookup, UDP, local API, Noise and OpenWrt fixes into master |
+| `a5a272e8` | B | Keep MMP receiver-report accounting to frames that were sent |
+| `0d090467` | B | Hold host packets whose session send fails and bound them by the path |
+| `d8b9d647` | B | Bound native datagrams by path MTU and refuse malformed local requests |
+| `338bce8a` | B | Fix link creation time, gateway mappings and counters in control output |
+| `e0b13d9e` | B | Count non-v1 bloom size classes as non_v1 and remove unused bloom state |
+| `cf3eade6` | B | Remove the gateway.conntrack settings |
+| `e88308f0` | I | Flag split paths, macro-built mods and extern blocks in the Nostr machine guard |
+| `dfa474f9` | B | Dial an open-discovery advert's host name only at a routable address |
+| `5b72f943` | B | Wait for a UDP instance's interface instead of failing it at start |
+| `e585b5a4` | I | Add the MMP, held-packet, local API, control output, gateway, Nostr dial and UDP interface fixes to CHANGELOG |
+| `1396405e` | B | Back off BLE node dials to an address that keeps failing |
+| `b542834a` | B | Keep a BLE dial from ending before its connecting entry is inserted |
+| `2a382330` | I | Add the BLE dial backoff and stuck-dial fixes to CHANGELOG |
+| `f5b6bbdc` | B | Merge the BLE dial backoff and stuck-dial fixes from maint |
+| `c79689ff` | I | Write the gateway tests' ip stand-ins from a child process |
+| `d86f886d` | I | Merge the gateway event test fix from maint |
+| `e4e40ce3` | I | nextest: run settle and path_control in a serial group of their own |
+| `70b8e7ec` | I | mutations: run the lane's tests several at a time |
+| `24f0b983` | I | ci-local: run the package suites beside the lab suites in stage 3 |
+| `26641a9b` | I | ci-local: split stage 3 into six lanes and a build lane |
+| `06975bc8` | I | Move the macOS BLE unit tests into their own files |
+| `1fccc233` | I | Bound and test image pulls |
+| `bf66ee6f` | I | Add recipes and pins for the RPM suite's images |
+| `bec0ade8` | I | Run the RPM suite's scenarios offline from the pinned runtime images |
+| `f137d582` | I | Package RPMs in the pinned tools image and retire the network budget |
+| `839973de` | I | Collect a job bash's wait -n dropped instead of aborting the mutation pool |
+| `74315a15` | I | Build the redial and legacy-dialer test pairs from two identities in the wanted order |
+| `b63116d2` | I | Count the five images the RPM install suite pulls |
+| `804c352b` | I | Run fmt and the node-context guard among the guards |
+| `85008a17` | I | Build the workspace with the profiler only at tier 2 and above |
+| `07e2fb43` | I | Add a helper for build stage steps that run beside each other |
+| `a3716432` | I | Run the workspace clippy passes and the core fences in pairs |
+| `1c044fb5` | I | Build the package beside the build stage lints |
+| `819719ae` | I | Tighten the OpenWrt init scenarios' prefix wait check |
+| `16be19bd` | B | Stop writing the dhcp route6 section the gateway pool never used |
+| `b8a954d7` | I | Pin how the gateway config reads boolean spellings |
+| `0d13b206` | B | Read the gateway's fips.yaml values the way the daemon does |
+| `1160ee1d` | B | Remove an older package's gateway prefix from network.lan |
+| `202a47a2` | B | Keep the withdrawn gateway prefix routed so stale addresses fail at once |
+| `c53d5d8d` | I | Note the OpenWrt gateway prefix fixes in the changelog |
+| `a6d4d069` | B | Bound the native-api flow hold and the GitHub CI chaos step for a stalled host |
+| `0ffb0dff` | I | Keep the TCP heartbeat-only link test from failing on a stalled host |
+| `e6413488` | B | Correct where a DNS reply routed back to the node ends up |
+| `da17304f` | B | Narrow fips-core's identity and noise surface |
+| `df79fcd2` | B | Narrow fips-core's cache, time, transport, utils, node and faults surface |
+| `841dee8b` | B | Narrow fips-core's proto primitives, bloom and rate limit surface |
+| `a24076f9` | B | Narrow fips-core's FMP and FSP surface |
+| `67e9c180` | B | Narrow fips-core's lookup, MMP, probe and path surface |
+| `754bf73c` | B | Narrow fips-core's rekey, routing, settlement and spanning-tree surface |
+| `ff3a8935` | I | State fips-core's two tiers of public items and record the narrowing |
+| `1aa8ef15` | I | Shut down socket halves before dropping them in close tests |
+| `7302618f` | B | Merge maint into master: shut socket halves down in the native close tests |
+| `a53c6ce6` | B | Give up on a peer without auto_reconnect after max_retries |
+| `d59122aa` | B | Merge maint into master: give up on a peer without auto_reconnect after max_retries |
+| `3131092c` | I | Test that the stale-connection sweep's retry counts a failed dial round |
+| `d923f3de` | I | Correct the retry docs on wrappers, the connected guard and round size |
+| `4e167867` | I | Make closed-port tests independent of sibling tests' child processes |
+| `d24bd061` | I | Merge the closed-port test fix from maint |
+| `561ca4dd` | B | Make fips-core publishable on crates.io with fips-mesh |
+| `e58f8fa3` | I | Check and publish both crates from the Crate workflow |
+| `c4a8daae` | B | Prepare the changelog, release notes and README for 0.5.4 |
+| `de0fd3be` | I | Complete the configuration and security references |
+| `7cfe6bb8` | I | Add the multipath path messages to the wire formats reference |
+| `de34dd54` | I | Add a v0.6 upgrade guide and a package reference for operators |
+| `b4e423d3` | I | Complete the CLI, control socket and native API references |
+| `32a04811` | I | Add a roaming tutorial and how-tos for multipath and interface binding |
+| `a7ff1113` | I | Bring the design docs up to date for one link per peer and multipath |
+| `439f01dc` | I | Extend the Bluetooth and reachability how-tos and index the new ones |
+| `f106944b` | I | Update the front page, getting started and embedder guide for v0.6.0 |
+| `6508ad6c` | I | Describe building and installing the fips-mesh crate |
+| `9053abae` | I | Correct the stated reason for refusing static pfSense aarch64 builds |
+| `fad8e3bf` | I | Correct stale comments left after the peering and lifecycle rework |
+| `a82f46bb` | I | Merge maint into master |
+| `bfbc1c4b` | I | Add the redial-loop rule to the settlement reference model |
+| `96546e2a` | B | Detect a redial swap loop, disconnect the peer and refuse its connections |
+| `10f1f62d` | B | Show and clear redial-loop bars from the control socket and fipsctl |
+| `900c2d75` | I | Fix the redial-loop doc link and a mutation line no break can hold |
+| `90a3a67a` | B | Sign every release asset with the project's release key |
+| `3a2519f6` | B | Merge maint into master |
+| `ccf2198b` | B | Let a slow standby learn its round trip and come back in time |
+| `5acbe047` | B | Report in show_status when the node last published its state |
+| `01d942b6` | I | Add the alternating-transport trigger to the redial-loop rule of the settlement reference model |
+| `a1ad22cd` | B | Bar a peer whose redials keep alternating between transports |
+| `0b1f3ea8` | I | Derive the rekey peer address once per bond, not on every frame |
+| `de8e7cd6` | I | Take steady-state frames through both rekey machines without per-frame overhead |
+| `62a10e76` | I | Do less per-packet work in the IPv6 adapter's delivery and send paths |
+| `11080622` | I | Give the test image a fips group with a fixed gid |
+| `5d53ea9f` | B | Bump mdns-sd to 0.22 so LAN mDNS survives a network change on macOS |
+| `c16be1f8` | I | Qualify the BLE-only Duration use in the timeout handler |
+| `b2fbad2e` | B | End a node's local sockets with its receive loop |
+| `b27c38c9` | I | Keep the control socket stop test and reference true now sockets end with the loop |
+| `abad2f1b` | B | Merge maint into master |
+| `6e44e88b` | I | Gate two Linux-only test imports so clippy passes on macOS |
+
+</details>
 
 ## 2026-11-21 pin-bump triage (`nostrc-f66sr.11`)
 
@@ -352,63 +775,63 @@ are printed as **shares**, not invented per-module measurements; do not add
 those shares together. Modules omitted from the assessment's table are marked
 **not itemized**, rather than silently omitted from this inventory.
 
-### Sans-IO core (`core/src/*` → `libfips-core/src/`)
+### Sans-IO core (`crates/fips-core/src/*` → `libfips-core/src/`)
 
 | Rust module(s) at pin | Assessment non-test LoC | Planned C home(s) | Owning bead epic/task |
 |---|---:|---|---|
-| `core/src/proto/path/**` | 6,783 | `libfips-core/src/proto/path/{wire,set,params,rules,candidate,capable,select,live,machine}.c`, matching public headers | `nostrc-f12v2.6`: bounded PathSet, codecs and runtime-gated Bundle; daemon integration and simulator vector export remain separate |
-| `core/src/proto/rekey/**` | 6,575 | `libfips-core/src/proto/rekey/…` + `include/fips/proto/rekey/…` (shared machine/params/profile hooks implemented; [API and ownership](src/proto/rekey/README.md), [test mapping](tests/REKEY.md); twelve legacy-model compatibility traces captured/replayed) | `nostrc-f12v2.1` shared core; `nostrc-f12v2.3` legacy; `nostrc-f66sr` verification |
-| `core/src/proto/settle/**` | 5,493 | `libfips-core/src/proto/settle/…` (upstream wired into the node; C sans-IO port: `nostrc-f12v2.7`, host wiring deferred) | `nostrc-f12v2` A4 |
-| `core/src/proto/mmp/**` | 4,160 | `libfips-core/src/proto/mmp/…` | `nostrc-f12v2` A4 |
-| `core/src/proto/fmp/**` | 2,186 | `libfips-core/src/proto/fmp/…` | `nostrc-82g9n` A3; real IK/XK profiles and bounded session binding implemented: `nostrc-f12v2.2` A4 |
-| `core/src/proto/lookup/**` | 1,752 | `libfips-core/src/proto/lookup/…` | `nostrc-82g9n` A3 |
-| `core/src/proto/stp/**` | 1,574 | `libfips-core/src/proto/stp/…` | `nostrc-82g9n` A3 |
-| `core/src/proto/probe/**` | 1,220 | `libfips-core/src/proto/probe/{core,state}.c`, `include/fips/proto/probe/{mod,core,state,limits}.h` | `nostrc-f12v2.5`: 30 upstream tests ported; no wire codec/differential family; host owns job registry |
-| `core/src/proto/fsp/**` | 1,461 | `libfips-core/src/proto/fsp/…` | `nostrc-82g9n` A3; real IK/XK profiles and bounded session binding implemented: `nostrc-f12v2.2` A4 |
-| `core/src/proto/probe/**` | 1,220 | `libfips-core/src/proto/probe/…` | `nostrc-f12v2` A4 |
-| `core/src/proto/bloom/**` | 1,162 | `libfips-core/src/proto/bloom/…` | `nostrc-82g9n` A3 |
-| `core/src/proto/routing/**` | 969 | `libfips-core/src/proto/routing/…` | `nostrc-82g9n` A3 |
-| `core/src/proto/{codec,error,math}.rs` | share of 1,105 (`proto/*.rs`) | `libfips-core/src/proto/{codec,error,math}.c` | `nostrc-u50yr` A1 primitives |
-| `core/src/proto/{coord,link,framing,rate_limit}.rs` | share of 1,105 | `libfips-core/src/proto/{coord,link,framing,rate_limit}.c` | `nostrc-82g9n` A3 |
-| `core/src/proto/mod.rs` | share of 1,105 | `libfips-core/src/proto/…` (module/API glue) | `nostrc-s50dj` foundations |
-| `core/src/noise/**` | 2,322 | `libfips-core/src/noise/…` | `nostrc-pwo3h` A2 Noise |
-| `core/src/identity/**` | share of ≈4,600 | `libfips-core/src/identity/…` | `nostrc-u50yr` A1 |
-| `core/src/entropy.rs` | share of ≈4,600 | `libfips-core/src/entropy/…` | `nostrc-u50yr` A1 |
-| `core/src/time/**` | share of ≈4,600 | `libfips-core/src/time/…` | `nostrc-u50yr` A1 |
-| `core/src/utils/**` | share of ≈4,600 | `libfips-core/src/utils/…` | `nostrc-u50yr` A1 |
-| `core/src/cache/**` | share of ≈4,600 | `libfips-core/src/cache/…` | `nostrc-82g9n` A3 |
-| `core/src/node/**` | share of ≈4,600 | `libfips-core/src/node/…` (rate limits/stats, not host I/O) | `nostrc-82g9n` A3 |
-| `core/src/transport/**` | share of ≈4,600 | `libfips-core/src/transport/…` (types/on-link prefixes only) | `nostrc-u50yr` A1; host use: `nostrc-gfi8h` B2 |
-| `core/src/lib.rs` | not itemized | `libfips-core/src/core/…` (library assembly) | `nostrc-s50dj` foundations |
-| `core/src/{faults.rs,testutil.rs,tests/**,proto/tests/**}` | excluded test-only support | `libfips-core/src/test_support/…` (test builds only) | `nostrc-f66sr` verification |
+| `crates/fips-core/src/proto/path/**` | 6,783 | `libfips-core/src/proto/path/{wire,set,params,rules,candidate,capable,select,live,machine}.c`, matching public headers | `nostrc-f12v2.6`: bounded PathSet, codecs and runtime-gated Bundle; daemon integration and simulator vector export remain separate |
+| `crates/fips-core/src/proto/rekey/**` | 6,575 | `libfips-core/src/proto/rekey/…` + `include/fips/proto/rekey/…` (shared machine/params/profile hooks implemented; [API and ownership](src/proto/rekey/README.md), [test mapping](tests/REKEY.md); twelve legacy-model compatibility traces captured/replayed) | `nostrc-f12v2.1` shared core; `nostrc-f12v2.3` legacy; `nostrc-f66sr` verification |
+| `crates/fips-core/src/proto/settle/**` | 5,493 | `libfips-core/src/proto/settle/…` (upstream wired into the node; C sans-IO port: `nostrc-f12v2.7`, host wiring deferred) | `nostrc-f12v2` A4 |
+| `crates/fips-core/src/proto/mmp/**` | 4,160 | `libfips-core/src/proto/mmp/…` | `nostrc-f12v2` A4 |
+| `crates/fips-core/src/proto/fmp/**` | 2,186 | `libfips-core/src/proto/fmp/…` | `nostrc-82g9n` A3; real IK/XK profiles and bounded session binding implemented: `nostrc-f12v2.2` A4 |
+| `crates/fips-core/src/proto/lookup/**` | 1,752 | `libfips-core/src/proto/lookup/…` | `nostrc-82g9n` A3 |
+| `crates/fips-core/src/proto/stp/**` | 1,574 | `libfips-core/src/proto/stp/…` | `nostrc-82g9n` A3 |
+| `crates/fips-core/src/proto/probe/**` | 1,220 | `libfips-core/src/proto/probe/{core,state}.c`, `include/fips/proto/probe/{mod,core,state,limits}.h` | `nostrc-f12v2.5`: 30 upstream tests ported; no wire codec/differential family; host owns job registry |
+| `crates/fips-core/src/proto/fsp/**` | 1,461 | `libfips-core/src/proto/fsp/…` | `nostrc-82g9n` A3; real IK/XK profiles and bounded session binding implemented: `nostrc-f12v2.2` A4 |
+| `crates/fips-core/src/proto/probe/**` | 1,220 | `libfips-core/src/proto/probe/…` | `nostrc-f12v2` A4 |
+| `crates/fips-core/src/proto/bloom/**` | 1,162 | `libfips-core/src/proto/bloom/…` | `nostrc-82g9n` A3 |
+| `crates/fips-core/src/proto/routing/**` | 969 | `libfips-core/src/proto/routing/…` | `nostrc-82g9n` A3 |
+| `crates/fips-core/src/proto/{codec,error,math}.rs` | share of 1,105 (`proto/*.rs`) | `libfips-core/src/proto/{codec,error,math}.c` | `nostrc-u50yr` A1 primitives |
+| `crates/fips-core/src/proto/{coord,link,framing,rate_limit}.rs` | share of 1,105 | `libfips-core/src/proto/{coord,link,framing,rate_limit}.c` | `nostrc-82g9n` A3 |
+| `crates/fips-core/src/proto/mod.rs` | share of 1,105 | `libfips-core/src/proto/…` (module/API glue) | `nostrc-s50dj` foundations |
+| `crates/fips-core/src/noise/**` | 2,322 | `libfips-core/src/noise/…` | `nostrc-pwo3h` A2 Noise |
+| `crates/fips-core/src/identity/**` | share of ≈4,600 | `libfips-core/src/identity/…` | `nostrc-u50yr` A1 |
+| `crates/fips-core/src/entropy.rs` | share of ≈4,600 | `libfips-core/src/entropy/…` | `nostrc-u50yr` A1 |
+| `crates/fips-core/src/time/**` | share of ≈4,600 | `libfips-core/src/time/…` | `nostrc-u50yr` A1 |
+| `crates/fips-core/src/utils/**` | share of ≈4,600 | `libfips-core/src/utils/…` | `nostrc-u50yr` A1 |
+| `crates/fips-core/src/cache/**` | share of ≈4,600 | `libfips-core/src/cache/…` | `nostrc-82g9n` A3 |
+| `crates/fips-core/src/node/**` | share of ≈4,600 | `libfips-core/src/node/…` (rate limits/stats, not host I/O) | `nostrc-82g9n` A3 |
+| `crates/fips-core/src/transport/**` | share of ≈4,600 | `libfips-core/src/transport/…` (types/on-link prefixes only) | `nostrc-u50yr` A1; host use: `nostrc-gfi8h` B2 |
+| `crates/fips-core/src/lib.rs` | not itemized | `libfips-core/src/core/…` (library assembly) | `nostrc-s50dj` foundations |
+| `crates/fips-core/src/{faults.rs,testutil.rs,tests/**,proto/tests/**}` | excluded test-only support | `libfips-core/src/test_support/…` (test builds only) | `nostrc-f66sr` verification |
 
 Assessment totals: `proto` ≈34,400; whole core ≈41,400 non-test / 128,298 total.
 Directory-level test exclusions also apply inside all rows above.
 
-### Host (`src/*` → `fipsd/src/`)
+### Host (`crates/fips/src/*` → `fipsd/src/`)
 
 | Rust module(s) at pin | Assessment non-test LoC | Planned C home(s) | Owning bead epic/task |
 |---|---:|---|---|
-| `src/node/**` | 50,186 | `fipsd/src/node/…` (lifecycle, handlers, dataplane, workers, snapshots) | `nostrc-9keoz` B1 host |
-| `src/transport/**` | 45,991 | `fipsd/src/transport/…` (UDP/TCP, Tor/SOCKS5, Nym, Ethernet, BLE and shared adapters) | `nostrc-gfi8h` B2 transports |
-| `src/bin/**` | 13,616 | `fipsd/src/bin/…` (`fips`, `fipsctl`, gateway CLI, `fipstop`) | daemon: `nostrc-9keoz` B1; tools: `nostrc-iq1n9` B5; gateway: `nostrc-9nxwk` B4 |
-| `src/ipv6tun/**` | 12,014 | `fipsd/src/ipv6tun/…` | `nostrc-9nxwk` B4 upper layers |
-| `src/gateway/**` | 11,129 | `fipsd/src/gateway/…` (optional separate parity work) | `nostrc-9nxwk` B4 |
-| `src/config/**` | 10,386 | `fipsd/src/config/…` | `nostrc-9keoz` B1 |
-| `src/native/**` | 8,708 | `fipsd/src/native/…` | `nostrc-9nxwk` B4 |
-| `src/nostr/**` | 6,554 | `fipsd/src/nostr/…` | `nostrc-8hvs6` B3 Nostr |
-| `src/control/**` | 6,119 | `fipsd/src/control/…` | `nostrc-9keoz` B1 |
-| `src/peer/**` | 5,996 | `fipsd/src/peer/…` | `nostrc-9keoz` B1 |
-| `src/instr/**` | 1,629 | `fipsd/src/instr/…` (optional profiler) | `nostrc-iq1n9` B5 tools |
-| `src/utils/**` | share of ≈3,900 | `fipsd/src/utils/…` | `nostrc-9keoz` B1 |
-| `src/mdns/**` | share of ≈3,900 | `fipsd/src/mdns/…` | `nostrc-gfi8h` B2 |
-| `src/time/**` | share of ≈3,900 | `fipsd/src/time/…` (host clock adapter) | `nostrc-9keoz` B1 |
-| `src/dnsmsg.rs`, `src/hosts.rs` | share of ≈3,900 | `fipsd/src/dns/dnsmsg.c`, `fipsd/src/hosts/…` | `nostrc-9nxwk` B4 |
-| `src/cache.rs`, `src/noise.rs` | share of ≈3,900 | `fipsd/src/{cache,noise}/…` (core adapters/re-exports, not duplicate engines) | `nostrc-9keoz` B1 |
-| `src/identity/**` | not itemized | `fipsd/src/identity/…` (core adapter) | `nostrc-9keoz` B1 |
-| `src/perf_profile.rs` | not itemized | `fipsd/src/perf_profile/…` | `nostrc-iq1n9` B5 |
-| `src/version.rs`, `src/lib.rs` | not itemized | `fipsd/src/version/…`, `fipsd/src/host/…` (host assembly) | `nostrc-s50dj` foundations; `nostrc-9keoz` B1 |
-| `src/{testutil.rs,packaging_tests.rs}` | excluded test-only support | `fipsd/src/test_support/…` (test builds only) | `nostrc-f66sr` verification |
+| `crates/fips/src/node/**` | 50,186 | `fipsd/src/node/…` (lifecycle, handlers, dataplane, workers, snapshots) | `nostrc-9keoz` B1 host |
+| `crates/fips/src/transport/**` | 45,991 | `fipsd/src/transport/…` (UDP/TCP, Tor/SOCKS5, Nym, Ethernet, BLE and shared adapters) | `nostrc-gfi8h` B2 transports |
+| `crates/fips/src/bin/**` | 13,616 | `fipsd/src/bin/…` (`fips`, `fipsctl`, gateway CLI, `fipstop`) | daemon: `nostrc-9keoz` B1; tools: `nostrc-iq1n9` B5; gateway: `nostrc-9nxwk` B4 |
+| `crates/fips/src/ipv6tun/**` | 12,014 | `fipsd/src/ipv6tun/…` | `nostrc-9nxwk` B4 upper layers |
+| `crates/fips/src/gateway/**` | 11,129 | `fipsd/src/gateway/…` (optional separate parity work) | `nostrc-9nxwk` B4 |
+| `crates/fips/src/config/**` | 10,386 | `fipsd/src/config/…` | `nostrc-9keoz` B1 |
+| `crates/fips/src/native/**` | 8,708 | `fipsd/src/native/…` | `nostrc-9nxwk` B4 |
+| `crates/fips/src/nostr/**` | 6,554 | `fipsd/src/nostr/…` | `nostrc-8hvs6` B3 Nostr |
+| `crates/fips/src/control/**` | 6,119 | `fipsd/src/control/…` | `nostrc-9keoz` B1 |
+| `crates/fips/src/peer/**` | 5,996 | `fipsd/src/peer/…` | `nostrc-9keoz` B1 |
+| `crates/fips/src/instr/**` | 1,629 | `fipsd/src/instr/…` (optional profiler) | `nostrc-iq1n9` B5 tools |
+| `crates/fips/src/utils/**` | share of ≈3,900 | `fipsd/src/utils/…` | `nostrc-9keoz` B1 |
+| `crates/fips/src/mdns/**` | share of ≈3,900 | `fipsd/src/mdns/…` | `nostrc-gfi8h` B2 |
+| `crates/fips/src/time/**` | share of ≈3,900 | `fipsd/src/time/…` (host clock adapter) | `nostrc-9keoz` B1 |
+| `crates/fips/src/dnsmsg.rs`, `crates/fips/src/hosts.rs` | share of ≈3,900 | `fipsd/src/dns/dnsmsg.c`, `fipsd/src/hosts/…` | `nostrc-9nxwk` B4 |
+| `crates/fips/src/cache.rs`, `crates/fips/src/noise.rs` | share of ≈3,900 | `fipsd/src/{cache,noise}/…` (core adapters/re-exports, not duplicate engines) | `nostrc-9keoz` B1 |
+| `crates/fips/src/identity/**` | not itemized | `fipsd/src/identity/…` (core adapter) | `nostrc-9keoz` B1 |
+| `crates/fips/src/perf_profile.rs` | not itemized | `fipsd/src/perf_profile/…` | `nostrc-iq1n9` B5 |
+| `crates/fips/src/version.rs`, `crates/fips/src/lib.rs` | not itemized | `fipsd/src/version/…`, `fipsd/src/host/…` (host assembly) | `nostrc-s50dj` foundations; `nostrc-9keoz` B1 |
+| `crates/fips/src/{testutil.rs,packaging_tests.rs}` | excluded test-only support | `fipsd/src/test_support/…` (test builds only) | `nostrc-f66sr` verification |
 
 Root total: ≈176,800 non-test / 306,157 total. Within `transport`, the assessment
 breaks out BLE 16,837; UDP 6,281; Ethernet 5,623; TCP 4,918; Tor 4,149; Nym 1,652;
@@ -442,6 +865,10 @@ comparison. It never commits, updates issues, or rewrites source fixtures.
 Exit 0 = byte-identical; 1 = watched/fixture changes requiring review;
 2 = operational failure, **not** a pass. `--keep` prints its unique scratch path;
 without it scratch is removed automatically. Repeated runs use isolated paths.
+Pass `--non-settle` only for split qualification: it omits the settle export
+and comparison, not the legacy rekey family, and does not qualify settlement.
+If the candidate changes the exporter-facing API or dependency versions, adapt
+the exporter and review the dependency resolution as part of the rehearsal.
 For a changed candidate, first prepare the reviewed patch below, then add
 `--legacy-patch "$ROOT/tools/fips-vectors/upstream-patches/$NEW-legacy-rekey-export.patch"`.
 No automatic fuzzy patch application or silent compatibility-case removal.
@@ -453,9 +880,9 @@ three test-only changes against the candidate models (new `capture.rs`, sibling
 module declaration, FMP initiate visibility), resolving changed APIs explicitly.
 Review the actual candidate legacy models and `testutil.rs`, update the bridge's
 `const PIN` to the full `NEW`, and retain the MIT notice. Use
-`git add -N core/src/proto/rekey/tests/legacy/capture.rs` in that disposable clone
+`git add -N crates/fips-core/src/proto/rekey/tests/legacy/capture.rs` in that disposable clone
 so the new file is included, then save
-`git diff --no-ext-diff --unified=0 -- core/src/proto/rekey/tests/legacy`
+`git diff --no-ext-diff --unified=0 -- crates/fips-core/src/proto/rekey/tests/legacy`
 to the candidate-named patch in this crate. Check/apply the saved patch to a
 second clean candidate clone before capture. The capture script now accepts
 `SOURCE OUTPUT NEW PATCH`, so testing a candidate no longer requires prematurely
@@ -813,9 +1240,10 @@ These are tracking-ready notes, **not** reports already submitted upstream:
   `"framing":"stream"` (C-only) answered on macOS/FreeBSD with an `AF_UNIX
   SOCK_STREAM` pair carrying a 4-byte big-endian length before each datagram,
   whose writer parks on writability (`fipsd/README.md`, "Lossless delivery to
-  a slow client"). Upstream's daemon ignores the field (its params structs have
-  no `deny_unknown_fields`) and libfipsnative then uses its datagram pair, and
-  upstream's client never sends it, so both directions interoperate unchanged.
+  a slow client"). Older Rust daemons ignored the field. Since `d8b9d647`
+  the Rust daemon rejects unknown parameters; libfipsnative retries once on
+  the same setup socket only for the exact pre-dispatch unknown-framing
+  rejection (`nostrc-f66sr.13.1`). Rust's client still never sends it.
   Proposal: adopt the same field and framing in the daemon and in
   `fips::native::client` (reading the kind off `SO_TYPE`, as libfipsnative
   does), defaulting to stream on macOS and FreeBSD. Also stale:

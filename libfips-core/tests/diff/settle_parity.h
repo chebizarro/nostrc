@@ -45,6 +45,7 @@ static size_t check_parity(json_t *trace)
 {
     equal(parity_scripts_json(),field(trace,"scripts"));equal(parity_settings_json(),field(trace,"settings"));
     size_t n;const char *const (*unshared)[2]=fips_settle_parity_unshared(&n);json_t *u=json_array();for(size_t i=0;i<n;++i){json_t *a=json_array();add(a,json_string(unshared[i][0]));add(a,json_string(unshared[i][1]));add(u,a);}equal(u,field(trace,"unshared"));
+    const uint8_t *starts=fips_settle_parity_named_starts(&n);json_t *ns=json_array();for(size_t i=0;i<n;++i)add(ns,integer(starts[i]));equal(ns,field(trace,"named_starts"));
     json_t *rows=field(trace,"rows");REQUIRE(json_is_array(rows));
     for(size_t i=0;i<json_array_size(rows);++i){json_t *row=json_array_get(rows,i),*op=field(row,"op"),*value=json_array_get(op,1);const char *kind=text(json_array_get(op,0)),*s=text(value);size_t length=json_string_length(value);json_t *out=json_null();
         if(!strcmp(kind,"read"))out=parity_read_json(s,length);

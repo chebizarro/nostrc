@@ -1,6 +1,6 @@
 //! Executes all pinned independent-model assertion bodies and records their
 //! abstract histories. No production settlement core is used by this oracle.
-use fips_core::proto::settle::model::{
+use super::upstream_model::{
     history,
     judge::{Judge as CoreJudge, Params, Step},
 };
@@ -39,7 +39,20 @@ fn leg(l: history_model::Leg) -> Value {
         binding(l.binding)
     ])
 }
-use fips_core::proto::settle::model::judge as history_model;
+use super::upstream_model::judge as history_model;
+fn params_v(p: &Params) -> Value {
+    json!([
+        p.unheard,
+        p.interval,
+        p.linkage,
+        p.sessionage,
+        p.loops,
+        p.flips,
+        p.loopwindow,
+        p.splitgrace,
+        p.barbase
+    ])
+}
 fn snapshot(j: &CoreJudge) -> Value {
     let peering = j.peering.as_ref().map(|p| {
         json!([
@@ -72,9 +85,10 @@ fn snapshot(j: &CoreJudge) -> Value {
             p.record.iter().map(|h| h.0).collect::<Vec<_>>()
         ])
     });
-    json!({"me":j.me.0,"peer":j.peer.0,"params":[j.params.unheard,j.params.interval,j.params.linkage,j.params.sessionage],"now":j.now,"peering":peering,
+    json!({"me":j.me.0,"peer":j.peer.0,"params":params_v(&j.params),"now":j.now,"peering":peering,
         "attempts":j.attempts.iter().map(|a|json!([a.hs.0,a.link.0,addr(a.to),binding(a.binding),a.aged])).collect::<Vec<_>>(),"legs":j.legs.iter().copied().map(leg).collect::<Vec<_>>(),
-        "redial":j.redial.map(|r|json!([leg(r.leg),r.at,r.sent])),"rekey":j.rekey.map(|h|h.0),"stamp":j.stamp,"closed":j.closed.iter().copied().map(addr).collect::<Vec<_>>(),
+        "redial":j.redial.map(|r|json!([leg(r.leg),r.at,r.sent,r.restart,r.yields])),"rekey":j.rekey.map(|h|h.0),"stamp":j.stamp,"closed":j.closed.iter().copied().map(addr).collect::<Vec<_>>(),
+        "seen":json!([j.seen.0,j.seen.1,j.seen.2]),"chain":json!([j.chain.0,j.chain.1.map(|e|e.0)]),"flips":json!([j.flips.0,j.flips.1.map(|e|e.0)]),"barred":j.barred,
         "settled":j.settled().map(|(h,l,a)|json!([h.0,l.0,addr(a)])),"needs":j.needs().iter().map(|(l,a)|json!([l.0,addr(*a)])).collect::<Vec<_>>()})
 }
 fn event(e: Event) -> Value {
@@ -121,6 +135,7 @@ fn event(e: Event) -> Value {
         Event::Close { at } => json!([12, addr(at)]),
         Event::Lost => json!([13]),
         Event::Restart => json!([14]),
+        Event::Session { readable } => json!([15, readable]),
     }
 }
 fn step(s: &Step) -> Value {
@@ -160,7 +175,7 @@ impl Judge {
         });
         let inner = CoreJudge::new(me, peer, params);
         push(
-            json!({"id":id,"op":["new",me.0,peer.0,[params.unheard,params.interval,params.linkage,params.sessionage]],"state":snapshot(&inner)}),
+            json!({"id":id,"op":["new",me.0,peer.0,params_v(&params)],"state":snapshot(&inner)}),
         );
         Self { inner, id }
     }
@@ -190,6 +205,9 @@ mod upstream_tests {
     mod gates {
         include!("model_tests/gates.rs");
     }
+    mod loops {
+        include!("model_tests/loops.rs");
+    }
     mod redial {
         include!("model_tests/redial.rs");
     }
@@ -202,6 +220,7 @@ mod upstream_tests {
         out.extend(close::run_cases());
         out.extend(crossing::run_cases());
         out.extend(gates::run_cases());
+        out.extend(loops::run_cases());
         out.extend(redial::run_cases());
         out.extend(roam::run_cases());
         out

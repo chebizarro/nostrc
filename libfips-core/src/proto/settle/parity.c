@@ -55,6 +55,8 @@ const fips_parity_script *fips_settle_parity_scripts(size_t *count)
 { *count=sizeof(scripts)/sizeof(*scripts);return scripts; }
 const char *const (*fips_settle_parity_unshared(size_t *count))[2]
 { *count=sizeof(unshared)/sizeof(*unshared);return unshared; }
+const uint8_t *fips_settle_parity_named_starts(size_t *count)
+{ *count=sizeof(named_starts)/sizeof(*named_starts);return named_starts; }
 fips_status fips_settle_parity_mark(const char *text,size_t length,fips_parity_mark *out)
 {
     word rest={text,length},w;fips_parity_mark m={0};if(!take(&rest,&w))return BAD;

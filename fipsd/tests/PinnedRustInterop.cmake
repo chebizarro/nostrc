@@ -1,5 +1,6 @@
 # Optional local oracle discovery. Never build/download here or fall back to an
-# older pin. Explicit -D values (including empty) and then env override the cache.
+# older pin. The Cargo workspace places artifacts at the target root, not
+# under crates/fips. Explicit -D values (including empty) and then env override the cache.
 set(_fipsd_pin_file "${CMAKE_CURRENT_LIST_DIR}/../../libfips-core/UPSTREAM.md")
 # libfips-core/tests/diff already registers the owning pin as a configure input.
 file(STRINGS "${_fipsd_pin_file}" _fipsd_pin_line REGEX "^Pinned commit: `[0-9a-f]+`$")
