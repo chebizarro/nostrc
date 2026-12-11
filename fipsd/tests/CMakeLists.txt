@@ -615,6 +615,15 @@ add_test(NAME FipsdTcpRekeyConcurrentOpenTest COMMAND fipsd_tcp_rekey_saturated_
 set_tests_properties(FipsdTcpRekeyConcurrentOpenTest PROPERTIES TIMEOUT 120 LABELS "fips;transport;node"
   ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdTcpRekeyConcurrentOpenTest OWNER fipsd TARGETS fipsd_tcp_rekey_saturated_test)
+# nostrc-3ski6 regression: a refused data-lane datagram takes no FSP or FMP counter.
+fipsd_unit_test(fipsd_tcp_lane_admit_test test_tcp_lane_admit.c)
+target_compile_definitions(fipsd_tcp_lane_admit_test PRIVATE FIPSD_TEST_TCP=1 FIPSD_TEST_HOOKS=1)
+target_sources(fipsd_tcp_lane_admit_test PRIVATE $<TARGET_OBJECTS:fipsd_provider_hooked>)
+add_dependencies(fipsd_tests fipsd_tcp_lane_admit_test)
+add_test(NAME FipsdTcpLaneAdmitTest COMMAND fipsd_tcp_lane_admit_test)
+set_tests_properties(FipsdTcpLaneAdmitTest PROPERTIES TIMEOUT 120 LABELS "fips;transport;node"
+  ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdTcpLaneAdmitTest OWNER fipsd TARGETS fipsd_tcp_lane_admit_test)
 fipsd_unit_test(fipsd_tcp_test test_tcp.c)
 add_dependencies(fipsd_tests fipsd_tcp_test)
 add_test(NAME FipsdTcpTest COMMAND fipsd_tcp_test)
