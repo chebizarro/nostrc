@@ -35,6 +35,7 @@ typedef enum hs_settle_result {
 hs_settle_result hs_settle_run(handlers *, const fips_settle_input *, fips_instant,
     const fips_node_addr *protect, const hs_settle_effects *);
 const fips_settle_table *hs_settle_view(const handlers *);
+bool hs_settle_on_link(const handlers *, const fips_settle_pair *, uint64_t link);
 bool hs_settle_uses(const handlers *, const fips_settle_pair *, uint64_t except);
 hs_settle_result hs_settle_close(handlers *, fips_instant, const hs_settle_effects *);
 /* Drain leases at dispatcher detach after the host peers close. */

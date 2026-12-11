@@ -76,6 +76,12 @@ static hs_settlement *create(const handlers *h)
 const fips_settle_table *hs_settle_view(const handlers *h)
 { return h->settlement ? &h->settlement->table : NULL; }
 
+bool hs_settle_on_link(const handlers *h, const fips_settle_pair *pair, uint64_t link)
+{
+    const fips_settle_table *t = hs_settle_view(h);
+    return t && fips_settle_place(fips_settle_table_links(t), pair, link, NULL, NULL).on_link;
+}
+
 bool hs_settle_uses(const handlers *h, const fips_settle_pair *pair, uint64_t except)
 {
     const fips_settle_table *t = hs_settle_view(h);

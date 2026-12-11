@@ -1,5 +1,6 @@
 /* Host effects of an accepted first-link install. A successful key import and
- * reserved insertion precede binding the receive indices and publishing UP.
+ * reserved insertion precede binding the receive indices. The plan runner
+ * publishes UP after the carrier effects drain.
  * A refused import/insertion returns ownership without announcing the peer. */
 #include "node/handlers/internal.h"
 
@@ -18,7 +19,6 @@ static void promoted(handlers *h, peer_rec *rec)
     char hex[33]; (void)fips_node_addr_format(&rec->addr, hex, sizeof hex);
     FIPSD_INFO(HMOD, "link established with %s (%s)", hex,
         fipsd_active_peer_info(rec->peer)->direction == FIPS_LINK_OUTBOUND ? "outbound" : "inbound");
-    hs_notice(h, FIPSD_NOTICE_LINK_UP, &rec->addr, NULL, 0);
     hs_mark_dirty(h);
 }
 /* Import into a reserved peer slot. On refusal the caller disposes of any
