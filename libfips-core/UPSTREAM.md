@@ -83,6 +83,85 @@ implemented path messages; it does not assign new codes.
   `nostrc-f66sr.13.1`, not evidence of a settlement or codec defect.
   The CI gate is unchanged; it has not been excluded or softened.
 
+### Qualification and remaining gates
+
+| Local qualification | Result |
+| --- | --- |
+| macOS ASan/UBSan, `ctest -L fips-diff` | **11 pass**, including legacy captures and the old settle oracle. Only S can qualify settle at the new pin. |
+| macOS TSan with instrumented vendored nsync, `ctest -L fips-diff` | **11 pass**, same scope. |
+| macOS ASan/UBSan, `ctest -R '^Fips'` | **226 pass / 2 fail / 5 skip**, 185.56 s. |
+| macOS TSan with instrumented vendored nsync, `ctest -R '^Fips'` | **225 pass / 2 fail / 5 skip**, 310.05 s. |
+| Linux arm64 GCC 13.3 Release, `GO_WARNINGS_AS_ERRORS=ON` | Daemon, diff runners, rekey and MMP targets built; **11** differential and **2** core tests passed. |
+| Fuzzer builds, `FIPS_ENABLE_FUZZERS=ON` | **22** linked on macOS Homebrew Clang 23.1.5 + ASan/UBSan, **22** on Linux Clang 18.1.3. This is build evidence, not a fuzz campaign. |
+| Static checks | `check-unsequenced-args.py`, `check-errno-after-park.py`, `actionlint`, `git diff --check` passed. Perf preflight refused an old-pin baseline in a disposable copy (exit 2). |
+
+On both final macOS runs, the real pinned Rust daemon passed the UDP v4/v6
+(both roles), TCP smoke and both saturated rekey cases, Rust fipsctl/control,
+Tor (both dial directions), and advert-over-Tor tests. Mixed topology failed
+in **line**, before the first edge, at `rust2-receiver`; the star/ring/mesh
+cases in that run did not execute. The opt-in soak independently failed at
+ring startup (`rust1-receiver`), before the ten-minute soak. Both reported
+`listen: Invalid argument` for the native contract described above. No
+lifecycle attribution is made for those failures. Nym was skipped without
+the operator-started fixture, and four privileged TUN/IPv6/Ethernet/BPF tests
+were skipped. Windows, BlueZ hardware and hosted CI were not run. An earlier,
+superseded system-nsync TSan run was manually stopped in its live Tor C-dial
+wait; the final instrumented-nsync run completed both Tor tests.
+
+Reproduction (from the absolute nostrc worktree; `UPSTREAM` is a disposable
+clean upstream checkout, `S` the worktree-local scratch directory):
+
+```bash
+ROOT=/absolute/nostrc-worktree
+S="$ROOT/build-pin-bump"
+UPSTREAM="$S/upstream"
+NEW=6e44e88b7f89cceea36f8c02e9b4d1baa1882801
+OLD=64f5b4d482cfe14abad108ffc2d92128f7658311
+"$ROOT/scripts/fips-upstream-diff.sh" -C "$UPSTREAM" "$OLD" "$NEW"
+"$ROOT/scripts/fips-upstream-bump.sh" -C "$UPSTREAM" "$NEW" --non-settle --keep
+"$ROOT/scripts/fips-upstream-bump.sh" --check-perf-baseline
+CARGO_TARGET_DIR="$S/vector-target" cargo +1.94.1 test \
+  --manifest-path "$ROOT/tools/fips-vectors/Cargo.toml" --locked --no-default-features -j4
+
+# Shared settings, in addition to per-build sanitizer/Release flags.
+opts=(-DGO_WARNINGS_AS_ERRORS=ON -DBUILD_FIPS=ON -DBUILD_APPS=OFF
+      -DBUILD_RELAYD=OFF -DBUILD_LIBHANAMI=OFF -DBUILD_LIBMARMOT=OFF
+      -DBUILD_MARMOT_GOBJECT=OFF -DBUILD_NOSTR_GOBJECT=OFF -DBUILD_NOSTR_GTK=OFF
+      -DSIGNET_ENABLE=OFF -DWITH_NOSTRDB=OFF -DLIBNOSTR_WITH_NOSTRDB=OFF)
+export CC=/opt/homebrew/opt/llvm/bin/clang CXX=/opt/homebrew/opt/llvm/bin/clang++
+export ASAN_OPTIONS=detect_leaks=0:strict_string_checks=1:halt_on_error=1
+export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 TSAN_OPTIONS=halt_on_error=1
+for mode in asan-final tsan-final; do
+  if [[ "$mode" == asan-final ]]; then
+    san=(-DGO_ENABLE_ASAN=ON -DGO_ENABLE_UBSAN=ON -DFIPS_ENABLE_FUZZERS=ON)
+  else
+    san=(-DGO_ENABLE_TSAN=ON -DNOSTR_USE_SYSTEM_NSYNC=OFF)
+  fi
+  cmake -S "$ROOT" -B "$S/$mode" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+    "${opts[@]}" "${san[@]}" -DFIPSD_TOR_BINARY=/opt/homebrew/bin/tor \
+    -DFIPSD_ENABLE_INTEROP_SOAK=ON
+  ninja -C "$S/$mode" -t targets all |
+    awk -F: '$2 ~ /C_EXECUTABLE_LINKER/ && $1 ~ /^(libfips-core\/(tests|fuzz)|fipsd\/fuzz)\// { print $1 }' |
+    xargs cmake --build "$S/$mode" -j 7 --target fipsd_tests
+  ctest --test-dir "$S/$mode" -L fips-diff --output-on-failure
+  ctest --test-dir "$S/$mode" -R '^Fips' -j 4 --output-on-failure
+done
+# Linux VM (inside ~/w27-pin with src a copy of ROOT; under the build lock):
+CC=gcc cmake -S src -B gcc-release -G Ninja -DCMAKE_BUILD_TYPE=Release "${opts[@]}"
+cmake --build gcc-release -j4 --target fipsd fips_diff fips_diff_settle fips_core_rekey_test fips_core_mmp_test
+ctest --test-dir gcc-release -L fips-diff --output-on-failure
+ctest --test-dir gcc-release -R '^FipsCore(Rekey|Mmp)Test$' --output-on-failure
+CC=clang cmake -S src -B fuzz -G Ninja -DCMAKE_BUILD_TYPE=Debug "${opts[@]}" -DFIPS_ENABLE_FUZZERS=ON
+ninja -C fuzz -t targets all |
+  awk -F: '$2 ~ /C_EXECUTABLE_LINKER/ && $1 ~ /^(libfips-core|fipsd)\/fuzz\// { print $1 }' |
+  xargs cmake --build fuzz -j4 --target
+```
+
+Build/test logs are retained beside the daemon in
+`Darwin-arm64/qualification/pin-tests/`. The outstanding parity/qualification
+work is tracked in `nostrc-f66sr.13.1`–`.3`, `nostrc-f12v2.8` and
+`nostrc-qtpj9`, not marked as a green gate.
+
 ### Per-commit ledger
 
 **W** changes a peer-facing encoder or cryptographic construction, whether or
