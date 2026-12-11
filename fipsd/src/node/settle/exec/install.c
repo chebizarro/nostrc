@@ -21,19 +21,14 @@ static void promoted(handlers *h, peer_rec *rec)
         fipsd_active_peer_info(rec->peer)->direction == FIPS_LINK_OUTBOUND ? "outbound" : "inbound");
     hs_mark_dirty(h);
 }
-/* Import into a reserved peer slot. On refusal the caller disposes of any
- * resources not consumed here, including the retained ticket. */
-peer_rec *hs_install_prepared_peer(handlers *h, fipsd_active_peer *peer, fipsd_transport *t,
-    fips_rekey_completed *done, fips_rekey_index_lease *lease, fips_rekey_index theirs,
-    const fips_rekey_carry *carry, fipsd_peer_ticket *ticket)
+/* Both first installs and adoption use the same import and lease handoff. */
+bool hs_import_link(handlers *h, fipsd_active_peer *peer, fips_rekey_completed *done,
+    fips_rekey_index_lease *lease, fips_rekey_index theirs, const fips_rekey_carry *carry)
 {
     fips_instant now = hs_now(h);
-    const fipsd_peer_info *info = fipsd_active_peer_info(peer);
-    const fips_transport_addr *addr = &info->addr;
-    fips_link_direction direction = info->direction;
-    const fips_peer_identity *identity = &info->identity;
-    fips_rekey_env env; hs_env(h, &env, t->id.value);
-    fips_rekey_ids ids = {.lease = *lease, .theirs = theirs, .transport = t->id.value};
+    fips_rekey_transport transport = fipsd_active_peer_info(peer)->transport.value;
+    fips_rekey_env env; hs_env(h, &env, transport);
+    fips_rekey_ids ids = {.lease = *lease, .theirs = theirs, .transport = transport};
     fips_rekey_setup_facts facts = *carry;
     if (!facts.has_peer_epoch) { memcpy(facts.peer_epoch, done->epoch, 8); facts.has_peer_epoch = true; }
     if (!facts.link_since.ops) facts.link_since = now;
@@ -46,11 +41,23 @@ peer_rec *hs_install_prepared_peer(handlers *h, fipsd_active_peer *peer, fipsd_t
         FIPSD_WARN(HMOD, "link import refused");
         hs_outputs_clear(&h->link_out);
         if (ids.lease.live) { uint32_t index; if (fips_rekey_index_lease_release(&ids.lease, &index)) (void)fips_index_allocator_free(&h->indices, (fips_session_index){index}); }
-        *lease = (fips_rekey_index_lease){0};
+    }
+    *lease = (fips_rekey_index_lease){0};
+    return s == FIPS_OK;
+}
+
+/* Import into a reserved peer slot. The ticket stays with the caller on refusal. */
+peer_rec *hs_install_prepared_peer(handlers *h, fipsd_active_peer *peer, fipsd_transport *t,
+    fips_rekey_completed *done, fips_rekey_index_lease *lease, fips_rekey_index theirs,
+    const fips_rekey_carry *carry, fipsd_peer_ticket *ticket)
+{
+    const fipsd_peer_info *info = fipsd_active_peer_info(peer);
+    const fips_transport_addr *addr = &info->addr;
+    const fips_peer_identity *identity = &info->identity;
+    if (!hs_import_link(h, peer, done, lease, theirs, carry)) {
         (void)fipsd_active_peer_destroy(peer);
         return NULL;
     }
-    *lease = (fips_rekey_index_lease){0};
     peer_rec *rec = hs_rec_alloc(h, peer);
     if (!rec || fipsd_peer_table_insert_reserved(h->peers->table, peer, ticket) != FIPSD_ADMIT_OK) {
         FIPSD_WARN(HMOD, "peer admission refused after handshake");
@@ -64,7 +71,7 @@ peer_rec *hs_install_prepared_peer(handlers *h, fipsd_active_peer *peer, fipsd_t
     }
     link_exec_result r = {0};
     (void)hs_link_execute(h, rec, addr, NULL, 0, &r);
-    if (t->ops->authenticated) t->ops->authenticated(t, addr, direction);
+    if (t->ops->authenticated) t->ops->authenticated(t, addr, info->direction);
     promoted(h, rec);
     return rec;
 }

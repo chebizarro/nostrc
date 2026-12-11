@@ -188,6 +188,22 @@ static void step(handlers *h, peer_rec *rec, const fips_path_input *input)
     run_outputs(h, rec, &out);
     hs_timers_fold_path(h, rec);
 }
+void hs_path_peer_renew(handlers *h, peer_rec *rec)
+{
+    if (!rec->path_live) return;
+    const fipsd_peer_info *info = fipsd_active_peer_info(rec->peer);
+    fips_path_facts facts = facts_of(h);
+    fips_path_env env = {&facts, hs_mmp_link_cost(h, rec)};
+    fips_path_outputs out = {h->path_outputs, FIPS_PATH_OUTPUTS_MAX, 0};
+    if (fips_path_bundle_renew(rec->path, hs_now(h), &env, (fips_path_ref){info->transport, info->addr}, &out) != FIPS_OK)
+        return;
+    if (rec->listing) memset(rec->listing, 0, sizeof *rec->listing);
+    /* Renewal emits State and Released only; forward them after the redial
+     * plan has finished so releases see the adopted live link. */
+    run_outputs(h, rec, &out);
+    hs_timers_invalidate(h);
+}
+
 void hs_path_peer_removed(handlers *h, peer_rec *rec)
 {
     if (!rec->path_live) return;

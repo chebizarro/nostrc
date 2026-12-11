@@ -12,7 +12,7 @@ static bool same_recv_key(const hf_state *a, const hf_state *b)
 static void incumbent_intact(const hf_state *live, const hf_state *s)
 {
     assert(s->peers == 1 && s->peer == live->peer && s->promoted == live->promoted);
-    assert(s->bindings == live->bindings && s->legs == 0 && same_recv_key(live, s));
+    assert(s->bindings == live->bindings && s->legs == live->legs && same_recv_key(live, s));
     assert(fips_transport_addr_equal(&s->info.addr, &live->info.addr) && s->info.link.value == live->info.link.value);
 }
 static void candidate_index(handshake_fixture *f, void *arg)
@@ -256,6 +256,114 @@ static void same_epoch_replacement(void)
     hf_destroy(&f);
 }
 
+static void same_epoch_redial(bool adopt, bool same_transport)
+{
+    handshake_fixture f;
+    hf_init_two_carriers(&f, replacement_timing);
+    hf_start(&f, 0x53);
+    hf_send(&f, f.client, f.msg1.bytes, f.msg1.len);
+    hf_finish(&f); hf_heartbeat(&f);
+    hf_state live, after;
+    hf_snapshot(&f, &live);
+    assert(live.peers == 1 && live.frames_in == 1 && live.indices == 1);
+
+    fips_rekey_completed old = f.live;
+    hf_start(&f, 0x53);
+    hf_send_to(&f, f.alternate, same_transport ? f.server : f.server2, f.msg1.bytes, f.msg1.len);
+    hf_snapshot(&f, &after);
+    incumbent_intact(&live, &after);
+    assert(after.restart_pending == 1 && after.indices == 2 && f.closed == 0);
+    hf_finish(&f);
+    fips_rekey_completed candidate = f.live;
+    f.live = old;
+    traffic(&f, &live);
+    fips_rekey_completed_clear(&old);
+
+    f.live = candidate;
+    fipsd_transport *from = adopt || same_transport ? f.client : f.alternate;
+    fipsd_transport *to = adopt || same_transport ? f.server : f.server2;
+    hf_heartbeat_on(&f, from, to);
+    hf_snapshot(&f, &after);
+    assert(after.peers == 1 && after.restart_pending == 0 && after.indices == 1);
+    assert(fips_transport_id_equal(after.info.transport, to->id));
+    assert(fips_transport_addr_equal(&after.info.addr, fipsd_loopback_transport_address(from)));
+    if (same_transport) assert(f.closed == 0); /* proof selected the old connection */
+    else assert(f.closed == 1 && fips_transport_id_equal(f.close_transport, adopt ? f.server2->id : f.server->id));
+    if (adopt) {
+        assert(after.peer == live.peer && after.info.link.value == live.info.link.value);
+        assert(after.promoted == live.promoted && after.frames_in == live.frames_in + 1);
+    } else {
+        assert(after.info.link.value != live.info.link.value);
+        assert(after.promoted == live.promoted + 1 && after.frames_in == 1);
+    }
+    uint64_t frames = after.frames_in;
+    hf_heartbeat_on(&f, from, to);
+    hf_snapshot(&f, &after);
+    assert(after.frames_in == frames + 1);
+    fips_rekey_completed_clear(&candidate);
+    hf_destroy(&f);
+}
+
+static void crossing_timing(fipsd_node_handlers_config *h, const fipsd_config *config)
+{
+    replacement_timing(h, config);
+    h->timing.handshake_timeout_ms = 60000;
+}
+
+static void dial_while_unknown(handshake_fixture *f, void *arg)
+{
+    (void)arg;
+    assert(hs_dial(f->h, &f->remote, f->server->id, fipsd_loopback_transport_address(f->client), false));
+}
+static void crossed_restart_proof(void)
+{
+    handshake_fixture f; hf_init_two_carriers(&f, crossing_timing);
+    hf_call(&f, dial_while_unknown, NULL);
+    fipsd_transport_event *own = hf_wire(&f, 1);
+
+    hf_start(&f, 0x71);
+    hf_send(&f, f.client, f.msg1.bytes, f.msg1.len);
+    hf_finish(&f); hf_heartbeat(&f);
+    hf_advance(&f, 16000);
+    hf_state live, after;
+    hf_snapshot(&f, &live);
+    assert(live.peers == 1 && live.legs == 1);
+
+    hf_start(&f, 0x72);
+    hf_send_to(&f, f.alternate, f.server2, f.msg1.bytes, f.msg1.len);
+    hf_snapshot(&f, &after);
+    incumbent_intact(&live, &after);
+    assert(after.restart_pending == 1 && after.legs == 1);
+    hf_finish(&f);
+
+    fips_fmp_ik_msg1 msg1 = {0};
+    fips_rekey_completed done = {0};
+    fips_rekey_wire msg2 = {0};
+    assert(fips_fmp_rekey_read_msg1(&f.local, own->bytes, own->size, &msg1));
+    assert(fips_fmp_rekey_profile.msg1_answer(&msg1, &f.local, (fips_rekey_index){101, true}, &done, &msg2));
+    free(own);
+    hf_send(&f, f.client, msg2.bytes, msg2.len);
+    bool own_wins = memcmp(f.server_identity.node_addr.bytes, f.remote.node_addr.bytes, 16) < 0;
+    hf_snapshot(&f, &after);
+    assert(after.peers == 1 && after.legs == 0 && after.promoted == live.promoted + 1);
+    assert(fips_transport_id_equal(after.info.transport, own_wins ? f.server->id : f.server2->id));
+    if (own_wins) {
+        assert(after.indices == 2 && after.restart_pending == 1);
+        live = after;
+        hf_heartbeat_on(&f, f.alternate, f.server2);
+        hf_snapshot(&f, &after);
+        incumbent_intact(&live, &after);
+        fips_rekey_completed_clear(&f.live);
+        f.live = done;
+    }
+    assert(after.indices == 1 && !after.restart_pending);
+    hf_heartbeat_on(&f, own_wins ? f.client : f.alternate, own_wins ? f.server : f.server2);
+    hf_snapshot(&f, &after);
+    assert(after.frames_in == 1);
+    fips_fmp_rekey_msg1_clear(&msg1); fips_rekey_completed_clear(&done);
+    hf_destroy(&f);
+}
+
 int main(void)
 {
     handshake_fixture f; hf_init_with(&f, long_history_timing);
@@ -399,5 +507,9 @@ int main(void)
     free(hf_wire(&f, 2));
     hf_destroy(&f);
     same_epoch_replacement();
+    same_epoch_redial(true, false);
+    same_epoch_redial(false, false);
+    same_epoch_redial(false, true);
+    crossed_restart_proof();
     return 0;
 }

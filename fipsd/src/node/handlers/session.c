@@ -480,3 +480,10 @@ void hs_session_close_all(handlers *h)
         if (h->session_entries[i].occupied) close_entry(h, &h->session_entries[i], FIPS_REKEY_CLOSE_Shutdown);
 }
 void hs_session_peer_removed(handlers *h, const fips_node_addr *peer) { fipsd_dp_mtu_release(h->dataplane, peer); }
+void hs_session_redial(handlers *h, const fips_node_addr *peer)
+{
+    fips_session_entry *entry = fips_session_table_by_peer(&h->sessions, *peer);
+    if (!entry) return;
+    close_entry(h, entry, FIPS_REKEY_CLOSE_CrossConnectionMove);
+    (void)hs_session_open(h, peer);
+}

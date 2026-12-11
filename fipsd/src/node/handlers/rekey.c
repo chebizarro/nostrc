@@ -165,6 +165,9 @@ static void effect(void *c, const fips_rekey_output *o, const uint8_t *plaintext
     case FIPS_REKEY_OUT_ReplaceRequested:
         if (x->result) x->result->replace = true;
         break;
+    case FIPS_REKEY_OUT_RedialRequested:
+        if (x->result) x->result->redial = true;
+        break;
     case FIPS_REKEY_OUT_Teardown:
         ++h->counters.rekey_teardown;
         if (x->result) x->result->teardown = true;

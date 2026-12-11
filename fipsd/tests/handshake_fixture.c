@@ -74,12 +74,13 @@ void hf_advance(handshake_fixture *f, uint64_t ms)
 { (void)atomic_fetch_add(&f->clock_offset_ms, ms); }
 static void record_close(fipsd_transport *t, const fips_transport_addr *addr)
 {
-    assert(active->server == t);
+    assert(active->server == t || active->server2 == t);
+    active->close_transport = t->id;
     active->last_closed = *addr;
     ++active->closed;
 }
-void hf_init(handshake_fixture *f) { hf_init_with(f, NULL); }
-void hf_init_with(handshake_fixture *f, void (*tune)(fipsd_node_handlers_config *, const fipsd_config *))
+static void init(handshake_fixture *f, void (*tune)(fipsd_node_handlers_config *, const fipsd_config *),
+    bool second_carrier)
 {
     memset(f, 0, sizeof *f); atomic_init(&f->clock_offset_ms, 0); active = f;
     fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.workers = 2; rc.handle_signals = false;
@@ -108,6 +109,12 @@ void hf_init_with(handshake_fixture *f, void (*tune)(fipsd_node_handlers_config 
     f->server_ops.close_connection = record_close;
     f->server->ops = &f->server_ops;
     assert(fipsd_transport_register(fipsd_node_transports(f->node), f->server) == 0);
+    if (second_carrier) {
+        f->server2 = fipsd_loopback_transport_create(f->net, (fips_transport_id){2}, "loop2", "loop:server2", 1280);
+        assert(f->server2);
+        f->server2->ops = &f->server_ops;
+        assert(fipsd_transport_register(fipsd_node_transports(f->node), f->server2) == 0);
+    }
     f->wire = go_channel_create(1024); f->received = go_channel_create(16);
     f->completed = go_channel_create(16); f->commands_done = go_channel_create(1);
     assert(f->wire && f->received && f->completed && f->commands_done);
@@ -125,6 +132,11 @@ void hf_init_with(handshake_fixture *f, void (*tune)(fipsd_node_handlers_config 
     assert(fips_peer_identity_from_pubkey(f->secp, &pub, &f->remote) == FIPS_IDENTITY_OK);
     f->local = (fips_rekey_node_keys){.secp = f->secp, .keypair = f->id, .entropy = fipsd_host_os_entropy()};
 }
+void hf_init(handshake_fixture *f) { init(f, NULL, false); }
+void hf_init_with(handshake_fixture *f, void (*tune)(fipsd_node_handlers_config *, const fipsd_config *))
+{ init(f, tune, false); }
+void hf_init_two_carriers(handshake_fixture *f, void (*tune)(fipsd_node_handlers_config *, const fipsd_config *))
+{ init(f, tune, true); }
 void hf_start(handshake_fixture *f, uint8_t epoch)
 {
     fips_rekey_hs_clear(&f->hs);
@@ -133,11 +145,13 @@ void hf_start(handshake_fixture *f, uint8_t epoch)
     ++f->index;
     assert(fips_fmp_rekey_profile.initiate(&f->local, &key, (fips_rekey_index){f->index, true}, &f->hs, &f->msg1));
 }
-void hf_send(handshake_fixture *f, fipsd_transport *from, const uint8_t *bytes, size_t len)
+void hf_send_to(handshake_fixture *f, fipsd_transport *from, fipsd_transport *to, const uint8_t *bytes, size_t len)
 {
-    assert(from->ops->send(from, fipsd_loopback_transport_address(f->server), bytes, len) == 0);
+    assert(from->ops->send(from, fipsd_loopback_transport_address(to), bytes, len) == 0);
     hf_wait(f->received);
 }
+void hf_send(handshake_fixture *f, fipsd_transport *from, const uint8_t *bytes, size_t len)
+{ hf_send_to(f, from, f->server, bytes, len); }
 fipsd_transport_event *hf_wire(handshake_fixture *f, uint8_t type)
 {
     for (;;) {
@@ -165,7 +179,7 @@ void hf_open(handshake_fixture *f, fipsd_transport *from, const uint8_t *wire, s
     assert(go_channel_try_receive(f->completed, &stale) != 0);
     hf_send(f, from, wire, len); hf_wait(f->completed);
 }
-void hf_heartbeat(handshake_fixture *f)
+void hf_heartbeat_on(handshake_fixture *f, fipsd_transport *from, fipsd_transport *to)
 {
     uint8_t wire[128], plain[32], hb = FIPS_LINK_Heartbeat;
     fips_writer w; fips_writer_init(&w, plain, sizeof plain);
@@ -174,8 +188,13 @@ void hf_heartbeat(handshake_fixture *f)
     uint64_t counter = fips_noise_session_current_send_counter(&f->live.session);
     fips_fmp_build_established_header((fips_session_index){f->live.theirs.value}, counter, 0, (uint16_t)plen, wire);
     assert(fips_noise_session_seal(&f->live.session, wire, aad, plain, plen, wire + aad, sizeof wire - aad, &len) == FIPS_NOISE_OK);
-    hf_open(f, f->client, wire, aad + len);
+    void *stale = NULL;
+    assert(go_channel_try_receive(f->completed, &stale) != 0);
+    hf_send_to(f, from, to, wire, aad + len);
+    hf_wait(f->completed);
 }
+void hf_heartbeat(handshake_fixture *f)
+{ hf_heartbeat_on(f, f->client, f->server); }
 void hf_policy(handshake_fixture *f, bool deny, const char *path)
 {
     FILE *out = fopen(path, "wb"); assert(out);
@@ -204,6 +223,7 @@ void hf_destroy(handshake_fixture *f)
     f->client->ops->stop(f->client); f->alternate->ops->stop(f->alternate);
     fipsd_runtime_destroy(f->rt); fipsd_node_destroy(f->node); fipsd_node_handlers_destroy(f->h);
     fipsd_loopback_transport_destroy(f->server); fipsd_loopback_transport_destroy(f->client); fipsd_loopback_transport_destroy(f->alternate);
+    if (f->server2) fipsd_loopback_transport_destroy(f->server2);
     fipsd_loopback_network_destroy(f->net); go_swap_free(f->configs);
     void *p; while (go_channel_try_receive(f->wire, &p) == 0) free(p);
     go_channel_unref(f->wire); go_channel_unref(f->received); go_channel_unref(f->completed); go_channel_unref(f->commands_done);

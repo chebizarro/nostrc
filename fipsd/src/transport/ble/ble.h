@@ -58,6 +58,10 @@ void fipsd_ble_mark_verified(fipsd_transport *, const fips_transport_addr *, con
 void fipsd_ble_clear_verified(fipsd_transport *, const fips_transport_addr *, const fips_node_addr *, bool removed);
 size_t fipsd_ble_close_unproven(fipsd_transport *, uint64_t timeout_ms,
     bool (*held)(void *, const fips_transport_addr *), void *);
+/* Read-only preflight for the same device's verified-link challenger.
+ * The node already authenticated the identity and still decides settlement. */
+bool fipsd_ble_replaces_verified(fipsd_transport *, const fips_transport_addr *candidate,
+    const fips_transport_addr *incumbent, const fips_node_addr *peer);
 int fipsd_ble_is_verified(fipsd_transport *, const fips_transport_addr *); /* -1 not pooled */
 
 /* Link addresses ("adapter/AA:BB:CC:DD:EE:FF", upstream addr.rs). */

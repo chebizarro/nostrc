@@ -176,7 +176,18 @@ static hs_settle_result execute(handlers *h, fips_settle_outputs out, const hs_s
             const fips_settle_pair *p = &out.closes[o->close_offset + j];
             /* Close names no link. Release may refer to a surviving link,
              * whose other paths still count unless core released them. */
-            close_pair(h, p, UINT64_MAX);
+            /* Proof can land on a different address than the leg's setup.
+             * Its final live send pair owns the carrier before the ordered
+             * Install effect creates the host peer or Bundle. */
+            bool installing_here = false;
+            for (size_t k = i + 1; k < out.count; ++k) {
+                const fips_settle_output *next = &out.items[k];
+                if (next->kind == FIPS_SETTLE_OUT_INSTALL && fips_settle_pair_equal(p, &next->pair)) {
+                    const fips_settle_held *held = fips_settle_table_held(hs_settle_view(h), &next->peer);
+                    if (held && held->link == next->link) { installing_here = true; break; }
+                }
+            }
+            if (!installing_here) close_pair(h, p, UINT64_MAX);
         }
     }
     return ok ? HS_SETTLE_APPLIED : HS_SETTLE_BROKEN;
