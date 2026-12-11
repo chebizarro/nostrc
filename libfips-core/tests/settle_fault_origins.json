@@ -552,5 +552,17 @@
     "TimerNever": [
       "tests/joint/party.rs"
     ]
+  },
+  "c_local": {
+    "RetiredEpochForgotten": "a committed epoch change remembers no retired epoch",
+    "RetiredEpochIgnored": "Msg1 ignores retired epochs",
+    "RetiredRefusesUnheld": "the memory also refuses a peer that is not held",
+    "RetiredAnyPeer": "an entry refuses every identity, not only its own",
+    "RetiredNeverEvicts": "a full ring drops new entries instead of overwriting the oldest",
+    "RetiredSkipsCheckpoint": "the transaction checkpoint does not carry the ring",
+    "CooldownForgotten": "a reaped candidate starts no cooldown",
+    "CooldownNeverLapses": "a cooldown refuses forever",
+    "CooldownInclusive": "a cooldown still refuses at exactly its end",
+    "CooldownOnDenial": "Unsendable (a denial after the answer) starts a cooldown"
   }
 }

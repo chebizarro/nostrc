@@ -54,6 +54,12 @@ reaped link; this can exceed the number of actual deduplicated closes.
   plan before publishing it, and refuse it with the live table, prior outputs
   and input lease unchanged. The contract is in `table.h`; tests are in
   `tests/test_settle_contract.c`.
+  The H1 memory (`fips_settle_retirements`, refusals `RETIRED`/`COOLING`)
+  is the second extension: a bounded (64-entry, oldest-overwritten,
+  never-refusing) arena-resident ring of epochs a held peer was proven to
+  have left and of reaped unproven candidates' msg1 ephemerals (one more
+  handshake window). A held peer's Msg1 matching it is refused before
+  classification; it commits/aborts with the arena. Contract in `table.h`.
 
 - `model/`: independent abstract history, judgment and query APIs; 72 upstream
   model test cases plus 13 gate/model histories are replayed in C. Only compiled
@@ -73,7 +79,7 @@ reaped link; this can exceed the number of actual deduplicated closes.
   Reading the committed trace is not a claim of executing a node/world schedule.
 
 - `faults.c` (test-only): all 181 source names, 128 applicable core mutation
-  sites, caller-owned thread scopes and fail-closed selection. Production macros
+  sites (plus 10 C-local H1-memory mutation sites), caller-owned thread scopes and fail-closed selection. Production macros
   are literal false. The registered mutation test kills every enabled mutation
   only after unmutated controls pass; unsupported harness/candidate guards are
   inventoried rather than exposed as no-op switches. C derives its index, so the

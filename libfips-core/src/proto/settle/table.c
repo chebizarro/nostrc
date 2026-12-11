@@ -65,6 +65,49 @@ static fips_status reject(context *c,const fips_node_addr *peer,const fips_settl
     OUT(o,FIPS_SETTLE_OUT_REJECT); o->has_peer=peer!=NULL; if (peer) o->peer=*peer;
     o->has_source=source!=NULL; if (source) o->source=*source; o->denial=denial; o->refusal=refusal; return FIPS_OK;
 }
+/* C-local H1 memory (table.h): a FIFO ring in the arena, so it commits and
+ * aborts with the step. Insertion never fails; it overwrites the oldest. */
+static void remember(fips_settle_table_state *s,const fips_node_addr *peer,const uint8_t *value,size_t length,const fips_instant *until)
+{
+    fips_settle_retirements *r=&s->retired;
+    if (!until) for (size_t i=0;i<FIPS_SETTLE_RETIRED_MAX;++i) {
+        const fips_settle_retired *e=&r->slots[i];
+        if (e->active && !e->cooldown && eq(&e->peer,peer) && !memcmp(e->value,value,length)) return;
+    }
+    if (SETTLE_FAULT(RetiredNeverEvicts) && r->slots[r->next].active) return;
+    fips_settle_retired *e=&r->slots[r->next]; r->next=(r->next+1)%FIPS_SETTLE_RETIRED_MAX;
+    *e=(fips_settle_retired){.active=true,.cooldown=until!=NULL,.peer=*peer}; memcpy(e->value,value,length);
+    if (until) e->until=*until;
+}
+/* The epoch the peer was held at before an input that left it held at
+ * another one (a LegHeard swap or an own Msg2's restart install). */
+static void retire_epoch(context *c,const fips_node_addr *peer,bool was_held,const uint8_t before[8])
+{
+    const fips_settle_held *h=held(c->s,peer);
+    if (!was_held || !h || !memcmp(h->epoch,before,8) || SETTLE_FAULT(RetiredEpochForgotten)) return;
+    remember(c->s,peer,before,8,NULL);
+}
+/* Whether a held peer's msg1 is one the H1 memory refuses, and as what. */
+static fips_settle_refusal remembered(context *c,const fips_settle_read *read)
+{
+    if (!held(c->s,&read->peer) && !SETTLE_FAULT(RetiredRefusesUnheld)) return FIPS_SETTLE_GATE_ACCEPT;
+    for (size_t i=0;i<FIPS_SETTLE_RETIRED_MAX;++i) {
+        const fips_settle_retired *e=&c->s->retired.slots[i];
+        if (!e->active || (!eq(&e->peer,&read->peer) && !SETTLE_FAULT(RetiredAnyPeer))) continue;
+        if (!e->cooldown && !SETTLE_FAULT(RetiredEpochIgnored) && !memcmp(e->value,read->epoch,8)) return FIPS_SETTLE_GATE_RETIRED;
+        if (e->cooldown && (SETTLE_FAULT(CooldownNeverLapses) || c->now.ops->compare(c->now,e->until)<(SETTLE_FAULT(CooldownInclusive) ? 1 : 0)) &&
+            !memcmp(e->value,read->ephemeral,32)) return FIPS_SETTLE_GATE_COOLING;
+    }
+    return FIPS_SETTLE_GATE_ACCEPT;
+}
+/* An answered candidate held beside an incumbent, reaped unproven at its
+ * deadline: its ephemeral cools for one more handshake window. */
+static void cool(context *c,const fips_settle_meta *m)
+{
+    if (!m->active || !m->answered || !m->redial || SETTLE_FAULT(CooldownForgotten)) return;
+    fips_instant until=settle_deadline(c->now,c->table->params.handshake);
+    remember(c->s,&m->peer,m->ephemeral,32,&until);
+}
 static fips_status open_link(context *c,const fips_settle_pair *pair,fips_link_direction direction,uint64_t *link)
 {
     TRY(fips_settle_link_open(&c->s->links,pair,direction,(fips_settle_holder){0},link));
@@ -662,6 +705,8 @@ static fips_status run(context *c,const fips_settle_input *in)
     }
     case FIPS_SETTLE_IN_MSG1: {
         const fips_settle_read *read=&in->data.msg1.read; const fips_settle_leg *leg=stored(c,&read->from,read->bytes); if (leg) return answer_stored(c,leg);
+        fips_settle_refusal h1=remembered(c,read); /* C-local, before classification */
+        if (h1!=FIPS_SETTLE_GATE_ACCEPT) return reject(c,&read->peer,NULL,FIPS_SETTLE_DENIAL_GATE,h1);
         if (SETTLE_FAULT(AnswerBeforeAdmit)) TRY(ask_answer(c,read,false,false,false));
         if (capped(c,&read->peer)) return reject(c,&read->peer,NULL,FIPS_SETTLE_DENIAL_CAP,FIPS_SETTLE_GATE_ACCEPT);
         fips_settle_held *h=held(s,&read->peer);
@@ -676,14 +721,25 @@ static fips_status run(context *c,const fips_settle_input *in)
     case FIPS_SETTLE_IN_REPLACE: return admit(c,FIPS_SETTLE_SOURCE_REPLACEMENT,&in->data.read);
     case FIPS_SETTLE_IN_STAGE_REPLACE: return stage_replace(c,&in->data.read);
     case FIPS_SETTLE_IN_REDIAL: return redial_read(c,&in->data.read);
-    case FIPS_SETTLE_IN_LEG_HEARD: if (SETTLE_FAULT(LegHeardIgnored)) return FIPS_OK; return leg_heard(c,in->data.leg_heard.link,&in->data.leg_heard.from,&in->data.leg_heard.seen);
+    case FIPS_SETTLE_IN_LEG_HEARD: {
+        if (SETTLE_FAULT(LegHeardIgnored)) return FIPS_OK;
+        const fips_settle_meta *m=meta(s,in->data.leg_heard.link); fips_node_addr peer=m ? m->peer : (fips_node_addr){{0}};
+        const fips_settle_held *h=m ? held(s,&peer) : NULL; uint8_t before[8]={0}; if (h) memcpy(before,h->epoch,8);
+        TRY(leg_heard(c,in->data.leg_heard.link,&in->data.leg_heard.from,&in->data.leg_heard.seen));
+        retire_epoch(c,&peer,h!=NULL,before); return FIPS_OK;
+    }
     case FIPS_SETTLE_IN_HELLO: return hello(c,in->data.hello.link,in->data.hello.msg2,in->data.hello.lease);
     case FIPS_SETTLE_IN_ABANDON: {
         fips_settle_meta *m=meta(s,in->data.abandon.link); if (!m || !m->asked) return FIPS_OK;
         if (in->data.abandon.authorized && m->redial && !SETTLE_FAULT(AuthorizedRedialUnnoted) && !SETTLE_FAULT(RedialMemoryIgnored)) TRY(fips_settle_gate_redialed(&s->gates,m->peer,m->ephemeral,c->now,&c->table->params));
         return retire(c,m->link,true,false);
     }
-    case FIPS_SETTLE_IN_MSG2: return msg2(c,in->data.msg2.link,in->data.msg2.epoch,&in->data.msg2.from);
+    case FIPS_SETTLE_IN_MSG2: {
+        const fips_settle_leg *leg=fips_settle_leg_get(&s->legs,in->data.msg2.link); fips_node_addr peer=leg && leg->has_peer ? leg->peer : (fips_node_addr){{0}};
+        const fips_settle_held *h=leg && leg->has_peer ? held(s,&peer) : NULL; uint8_t before[8]={0}; if (h) memcpy(before,h->epoch,8);
+        TRY(msg2(c,in->data.msg2.link,in->data.msg2.epoch,&in->data.msg2.from));
+        retire_epoch(c,&peer,h!=NULL,before); return FIPS_OK;
+    }
     case FIPS_SETTLE_IN_RESTARTED: case FIPS_SETTLE_IN_PEER_EPOCH: {
         if (in->kind==FIPS_SETTLE_IN_PEER_EPOCH && SETTLE_FAULT(EpochAtCutover)) return FIPS_OK;
         fips_settle_held *h=held(s,&in->data.epoch.peer); if (!h) return FIPS_OK;
@@ -716,6 +772,7 @@ static fips_status run(context *c,const fips_settle_input *in)
         fips_settle_meta *m=meta(s,in->data.link); fips_settle_meta saved=m ? *m : (fips_settle_meta){0};
         uncross(s,in->data.link); TRY(free_lease(c,&gone.lease)); TRY(retire(c,in->data.link,true,!SETTLE_FAULT(UnsendableCloses)));
         if (m && saved.pending_redial && SETTLE_FAULT(UnsendableKeepsRedial)) retain_redial(m,&saved);
+        if (SETTLE_FAULT(CooldownOnDenial)) cool(c,&saved); /* production: a denial starts no cooldown */
         return FIPS_OK;
     }
     case FIPS_SETTLE_IN_MOVED: {
@@ -793,6 +850,7 @@ static fips_status begin(fips_settle_table *t,fips_instant now,context *c)
         for (size_t i=0;i<n;++i) b->storage.links[i].paths=b->storage.paths_per_link ? b->storage.paths+i*b->storage.paths_per_link : NULL;
     }
     if (a->storage.gate_capacity) memcpy(b->storage.memory,a->storage.memory,a->storage.gate_capacity*sizeof(*a->storage.memory));
+    if (!SETTLE_FAULT(RetiredSkipsCheckpoint)) b->retired=a->retired;
     b->links.next=a->links.next; b->output_count=0; b->close_count=0;
     *c=(context){.table=t,.s=b,.now=now}; return FIPS_OK;
 }
@@ -887,6 +945,7 @@ static fips_status reap(context *c,const uint64_t *only)
         fips_settle_meta *m=meta(c->s,link); fips_settle_meta saved=m ? *m : (fips_settle_meta){0};
         uncross(c->s,link); TRY(free_lease(c,&leg.lease)); TRY(retire(c,link,true,false));
         if (m && saved.pending_redial && SETTLE_FAULT(RedialLegKept)) retain_redial(m,&saved);
+        cool(c,&saved);
     }
     return FIPS_OK;
 }
@@ -953,6 +1012,7 @@ const fips_settle_held *fips_settle_table_held(const fips_settle_table *t,const 
 const fips_settle_links *fips_settle_table_links(const fips_settle_table *t) { return &current(t)->links; }
 const fips_settle_legs *fips_settle_table_legs(const fips_settle_table *t) { return &current(t)->legs; }
 const fips_settle_gates *fips_settle_table_gates(const fips_settle_table *t) { return &current(t)->gates; }
+const fips_settle_retirements *fips_settle_table_retirements(const fips_settle_table *t) { return &current(t)->retired; }
 bool fips_settle_table_redialing(const fips_settle_table *t,const fips_node_addr *peer,uint64_t *link)
 { fips_settle_meta *m=redial(current(t),peer); if (!m) return false; *link=m->link; return true; }
 bool fips_settle_table_next_wake(const fips_settle_table *t,fips_instant *out) { return fips_settle_legs_next_wake(&current(t)->legs,out); }

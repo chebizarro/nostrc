@@ -325,6 +325,9 @@ static json_t *table_outputs_json(fips_settle_table *t)
         case FIPS_SETTLE_OUT_SWAPPED: add(a,node_json(o->peer)); add(a,json_boolean(o->own)); add(a,json_boolean(o->unpin)); break;
         case FIPS_SETTLE_OUT_RETRY: add(a,node_json(o->peer)); break;
         case FIPS_SETTLE_OUT_REJECT: {
+            /* C-local executor extension (table.h): refuse the vector. */
+            if (o->denial==FIPS_SETTLE_DENIAL_GATE && (o->refusal==FIPS_SETTLE_GATE_RETIRED || o->refusal==FIPS_SETTLE_GATE_COOLING))
+                REQUIRE(!"the C-local H1 memory, which no upstream vector may exercise");
             REQUIRE((unsigned)o->denial<4 && (unsigned)o->source<7 && (unsigned)o->refusal<11);
             add(a,o->has_peer ? node_json(o->peer) : json_null()); add(a,o->has_source ? json_string(sources[o->source]) : json_null());
             json_t *d=json_array(); add(d,integer(o->denial)); if (o->denial==FIPS_SETTLE_DENIAL_GATE) add(d,json_string(refusals[o->refusal])); add(a,d); break;

@@ -2,7 +2,8 @@
 
 Pinned upstream: `6e44e88b7f89cceea36f8c02e9b4d1baa1882801`.
 
-181 catalog names; 128 have C mutation sites. Site presence is not
+181 upstream catalog names and 10 C-local extension names;
+138 have C mutation sites. Site presence is not
 a passing mutation result: `FipsSettleFaults` must kill every enabled mutation
 with an invariant assertion after each runner passes with none.
 
@@ -194,6 +195,16 @@ Unsupported names refuse activation, rather than silently doing nothing.
 | `TeardownIgnoresKeep` | table.c | `table.rs` |
 | `UnpinOwnOnly` | table.c | `table.rs` |
 | `TimerNever` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/party.rs` |
+| `RetiredEpochForgotten` | table.c | C-local: a committed epoch change remembers no retired epoch |
+| `RetiredEpochIgnored` | table.c | C-local: Msg1 ignores retired epochs |
+| `RetiredRefusesUnheld` | table.c | C-local: the memory also refuses a peer that is not held |
+| `RetiredAnyPeer` | table.c | C-local: an entry refuses every identity, not only its own |
+| `RetiredNeverEvicts` | table.c | C-local: a full ring drops new entries instead of overwriting the oldest |
+| `RetiredSkipsCheckpoint` | table.c | C-local: the transaction checkpoint does not carry the ring |
+| `CooldownForgotten` | table.c | C-local: a reaped candidate starts no cooldown |
+| `CooldownNeverLapses` | table.c | C-local: a cooldown refuses forever |
+| `CooldownInclusive` | table.c | C-local: a cooldown still refuses at exactly its end |
+| `CooldownOnDenial` | table.c | C-local: Unsendable (a denial after the answer) starts a cooldown |
 
 The three candidate-policy alternatives are not enabled by this API.
 They need the retained-session test-shell protocol, not a production config knob.

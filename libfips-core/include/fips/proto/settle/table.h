@@ -35,6 +35,19 @@ typedef struct fips_settle_meta {
     size_t msg1_len;
     fips_instant armed;
 } fips_settle_meta;
+/* C-local H1 memory (executor extension, not upstream; contract below
+ * fips_settle_table_step). One table-wide FIFO ring of this many entries. */
+#define FIPS_SETTLE_RETIRED_MAX 64u
+typedef struct fips_settle_retired {
+    bool active, cooldown; /* cooldown: a msg1 ephemeral; else a retired epoch */
+    fips_node_addr peer;
+    uint8_t value[32];     /* the epoch in its first 8 bytes (rest zero), or the ephemeral */
+    fips_instant until;    /* cooldown entries only: refused while now < until */
+} fips_settle_retired;
+typedef struct fips_settle_retirements {
+    fips_settle_retired slots[FIPS_SETTLE_RETIRED_MAX];
+    size_t next;           /* the oldest slot: the next insertion overwrites it */
+} fips_settle_retirements;
 typedef struct fips_settle_table_storage {
     fips_settle_link *links;
     fips_settle_path *paths;
@@ -51,6 +64,8 @@ typedef struct fips_settle_table_state {
     fips_settle_links links;
     fips_settle_legs legs;
     fips_settle_gates gates;
+    /* Arena-resident, so stage/commit/abort and failed steps carry it. */
+    fips_settle_retirements retired;
     size_t output_count, close_count;
 } fips_settle_table_state;
 typedef struct fips_settle_table {
@@ -88,6 +103,8 @@ FIPS_CORE_API const fips_settle_held *fips_settle_table_held(const fips_settle_t
 FIPS_CORE_API const fips_settle_links *fips_settle_table_links(const fips_settle_table *t);
 FIPS_CORE_API const fips_settle_legs *fips_settle_table_legs(const fips_settle_table *t);
 FIPS_CORE_API const fips_settle_gates *fips_settle_table_gates(const fips_settle_table *t);
+/* The live H1 memory (C-local; see below). */
+FIPS_CORE_API const fips_settle_retirements *fips_settle_table_retirements(const fips_settle_table *t);
 FIPS_CORE_API bool fips_settle_table_redialing(const fips_settle_table *t,
     const fips_node_addr *peer, uint64_t *link);
 FIPS_CORE_API bool fips_settle_table_next_wake(const fips_settle_table *t, fips_instant *out);
@@ -111,6 +128,43 @@ FIPS_CORE_API uint32_t fips_settle_table_take_refused(fips_settle_table *t,
  * publishes its outputs once, atomically; a failed step changes nothing. */
 FIPS_CORE_API fips_status fips_settle_table_step(fips_settle_table *t,
     const fips_settle_input *input, fips_instant now);
+/* H1 memory (C-local executor extension; upstream has none, and no oracle
+ * vector exercises it: the diff runner refuses a Reject naming RETIRED or
+ * COOLING). IK authenticates a msg1's identity, not its freshness, so the
+ * table remembers what a held peer can no longer legitimately send:
+ *
+ * (a) Retired epochs. When a committed LegHeard, or this node's own
+ *     authenticated Msg2, leaves the peer held at a different epoch (a
+ *     restart's or crossing's swap, or an OwnRestart install), the epoch it
+ *     was held at before is remembered, with no expiry.
+ * (b) Expiry cooldowns. When poll or reap_leg reaps an answered candidate
+ *     leg held beside an incumbent (a restart, StageReplace or redial leg)
+ *     at its handshake deadline, unproven, its msg1 ephemeral is remembered
+ *     until now + params.handshake: exactly one more handshake window.
+ *     Abandon (an ACL denial at the ask), Unsendable (a denial after the
+ *     answer), a newer redial superseding the leg, close and the shell
+ *     adapters add nothing.
+ *
+ * A Msg1 for a peer that is held, whose epoch is remembered for it (refusal
+ * RETIRED) or whose ephemeral is cooling for it (COOLING, while now < until),
+ * is refused with Reject(peer, no source, Gate) before classification: no
+ * Ask, Rekey, lease, gate stamp or held-state change. An exact retransmit of
+ * a still-answered leg's msg1 is answered from the leg first, as before. The
+ * memory is consulted only for Msg1, only while the peer is held, and only
+ * for that peer, so it never refuses another identity, a dial or msg2. It is
+ * independent of the gates' heard/silent/replay/redial memory: forgetting or
+ * lapsing those (a first frame, an identity lapse, Ended) leaves it intact.
+ *
+ * Bounds: FIPS_SETTLE_RETIRED_MAX entries table-wide, overwritten oldest
+ * first (an epoch already remembered for the peer is not added twice).
+ * Insertion never fails, so the memory never refuses a peer for capacity; it
+ * only forgets. It is supplementary, never a freshness proof: a forgotten
+ * recording still needs a fresh proof (LegHeard) to displace an incumbent.
+ *
+ * Transactions: the ring lives in each arena, so a failed step changes
+ * nothing, a staged plan's updates are visible only through the staged
+ * arena, abort leaves the live memory untouched and commit publishes the
+ * plan's updates exactly once. Init empties it; Heard reports never touch it. */
 /* Staged plans (C-local executor extension; upstream has none).
  *
  * stage runs `input` exactly as step would, into the inactive arena, and

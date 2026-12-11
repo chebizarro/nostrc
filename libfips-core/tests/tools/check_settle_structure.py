@@ -14,6 +14,9 @@ structural checks (nostrc-f12v2.8). Usage: check_settle_structure.py LIBFIPS_COR
             parity.c, the test-only trace parser, is allowed
   setters   no public fips_settle_*_set* function pokes core state
   retired   RekeySide, retired upstream, is named nowhere
+  extensions every C-local executor extension (an input or refusal no
+            upstream vector may exercise) is declared under a C-local comment
+            in the public headers and explicitly refused by the diff runner
 """
 import os, re, shutil, sys, tempfile
 
@@ -27,6 +30,8 @@ CORE_INCLUDES = re.compile(r'#include\s*[<"]fips/proto/settle/(model/|parity\.h)
 MODEL_INCLUDES = re.compile(r'#include\s*[<"]fips/proto/settle/(?!model/)')
 SETTER = re.compile(r"\bfips_settle_\w*_set(_\w+)?\s*\(")
 RETIRED = re.compile(r"RekeySide|rekey_side|REKEY_SIDE")
+EXTENSIONS = ("FIPS_SETTLE_IN_STAGE_REPLACE", "FIPS_SETTLE_GATE_RETIRED", "FIPS_SETTLE_GATE_COOLING")
+DIFF_RUNNER = "tests/diff/settle.c"
 
 
 def walk(base):
@@ -121,7 +126,37 @@ def check(lib):
         for n, line in enumerate(text.splitlines(), 1):
             if RETIRED.search(line):
                 errors.append(f"retired: {os.path.relpath(path, lib)}:{n} names RekeySide")
+    errors += extensions(lib, inc)
     return errors, len(scan)
+
+
+def comment_above(lines, n):
+    """The declaration line and the comment block directly above it."""
+    block, i = [lines[n]], n - 1
+    while i >= 0 and re.match(r"\s*(/\*|\*)|.*\*/\s*$", lines[i]):
+        block.append(lines[i])
+        if lines[i].lstrip().startswith("/*"):
+            break
+        i -= 1
+    return block
+
+
+def extensions(lib, inc):
+    errors = []
+    headers = {r: read(os.path.join(inc, r)).splitlines() for r in sorted(CORE_H) if os.path.exists(os.path.join(inc, r))}
+    runner = os.path.join(lib, DIFF_RUNNER)
+    statements = strip_comments(read(runner)).split(";") if os.path.exists(runner) else []
+    for token in EXTENSIONS:
+        declared = [(r, n) for r, lines in headers.items() for n, line in enumerate(lines)
+                    if re.search(r"^\s*(\w+\s*,\s*)*" + token + r"\b\s*(,|$|/\*)", line)]
+        if not declared:
+            errors.append(f"extensions: {token} is declared in no core header")
+        for r, n in declared:
+            if not any("C-local" in line for line in comment_above(headers[r], n)):
+                errors.append(f"extensions: include/fips/proto/settle/{r}:{n + 1} declares {token} without a C-local comment")
+        if not any(token in st and 'REQUIRE(!"' in st for st in statements):
+            errors.append(f"extensions: {DIFF_RUNNER} does not refuse {token}")
+    return errors
 
 
 PLANTS = [
@@ -134,6 +169,9 @@ PLANTS = [
     ("switches", "src/proto/settle/table.c", "#include <string.h>", "#include <string.h>\nstatic int planted(int k) { switch (k) { default: return 0; } }"),
     ("setters", "include/fips/proto/settle/table.h", "#ifdef FIPS_TEST_HOOKS", "FIPS_CORE_API void fips_settle_table_set_held(void);\n#ifdef FIPS_TEST_HOOKS"),
     ("retired", "src/proto/settle/legs.c", "#include <string.h>", "#include <string.h>\n/* RekeySide */"),
+    ("extensions", DIFF_RUNNER, 'REQUIRE(!"the C-local H1 memory', 'REQUIRE(1 || !"the C-local H1 memory'),
+    ("extensions", DIFF_RUNNER, 'case FIPS_SETTLE_IN_STAGE_REPLACE: REQUIRE(!"', 'case FIPS_SETTLE_IN_STAGE_REPLACE: REQUIRE(1 || !"'),
+    ("extensions", "include/fips/proto/settle/gates.h", "C-local H1 memory (table.h)", "H1 memory (table.h)"),
 ]
 
 
@@ -146,7 +184,8 @@ def self_test(lib):
             for part in ("src/proto/settle", "include/fips/proto/settle"):
                 shutil.copytree(os.path.join(lib, part), os.path.join(root, part))
             shutil.copy(os.path.join(lib, "CMakeLists.txt"), os.path.join(root, "CMakeLists.txt"))
-            os.makedirs(os.path.join(root, "tests"))
+            os.makedirs(os.path.join(root, os.path.dirname(DIFF_RUNNER)))
+            shutil.copy(os.path.join(lib, DIFF_RUNNER), os.path.join(root, DIFF_RUNNER))
             path = os.path.join(root, rel)
             if old is None:
                 text = new
