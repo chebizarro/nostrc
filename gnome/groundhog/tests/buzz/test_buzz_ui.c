@@ -39,9 +39,15 @@ buzz_widget(GtkWidget *root, const gchar *id)
 static AdwDialog *
 buzz_dialog(GhWindow *window)
 {
-  AdwDialog *dialog = adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window));
-  g_assert_nonnull(dialog);
-  return dialog;
+  AdwApplicationWindow *host = ADW_APPLICATION_WINDOW(window);
+  AdwDialog *visible = adw_application_window_get_visible_dialog(host);
+  g_assert_nonnull(visible);
+  g_autoptr(AdwDialog) dialog = g_object_ref(visible);
+  /* libadwaita 1.5 registers the dialog before its sheet maps the content.
+   * Do not drive controls until a user could interact with the dialog. */
+  UI_WAIT(gtk_widget_get_mapped(adw_dialog_get_child(dialog)));
+  g_assert_true(adw_application_window_get_visible_dialog(host) == dialog);
+  return visible;
 }
 
 static GtkButton *
@@ -63,6 +69,8 @@ click_response(GhWindow *window, const gchar *label)
   GtkButton *button = response_button(GTK_WIDGET(buzz_dialog(window)), label);
   g_assert_nonnull(button);
   g_assert_true(gtk_widget_is_sensitive(GTK_WIDGET(button)));
+  /* Emitting clicked alone skips the focus change of a real button press. */
+  g_assert_true(gtk_widget_grab_focus(GTK_WIDGET(button)));
   g_signal_emit_by_name(button, "clicked");
 }
 
@@ -334,6 +342,7 @@ test_buzz_ui(void)
   g_assert_cmpstr(adw_navigation_page_get_tag(workspace_page), ==, "workspace");
   UI_WAIT(gh_buzz_workspace_get_state(workspace) == GH_BUZZ_INVITE_REQUIRED);
   assert_status(workspace_page, "An invite is required to join this workspace");
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(workspace_page), "buzz.invite", NULL));
   GtkWidget *invite = GTK_WIDGET(buzz_dialog(window));
   GtkWidget *age = buzz_widget(invite, "age_confirmed");
@@ -343,6 +352,7 @@ test_buzz_ui(void)
   g_assert_false(gtk_widget_get_sensitive(claim));
   gtk_check_button_set_active(GTK_CHECK_BUTTON(age), TRUE);
   g_assert_true(gtk_widget_get_sensitive(claim));
+  g_assert_true(gtk_widget_grab_focus(claim));
   g_signal_emit_by_name(claim, "clicked");
   AdwBanner *claim_status = ADW_BANNER(buzz_widget(GTK_WIDGET(workspace_page), "channel_status"));
   UI_WAIT(g_strcmp0(adw_banner_get_title(claim_status), "This invite has expired") == 0);
@@ -355,6 +365,7 @@ test_buzz_ui(void)
   gtk_editable_set_text(GTK_EDITABLE(buzz_widget(invite, "invite_code")), "v2.fixture");
   UI_WAIT(gtk_widget_get_visible(age));
   gtk_check_button_set_active(GTK_CHECK_BUTTON(age), TRUE);
+  g_assert_true(gtk_widget_grab_focus(claim));
   g_signal_emit_by_name(claim, "clicked");
   UI_WAIT(f.relay.buzz_pending_claim != NULL);
   g_assert_cmpuint(f.relay.buzz_accepts, ==, 2);

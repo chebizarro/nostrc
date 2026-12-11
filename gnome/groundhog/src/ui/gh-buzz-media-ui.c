@@ -138,14 +138,39 @@ show_progress(Job *job, GtkWidget *anchor, const gchar *title)
   adw_dialog_present(ADW_DIALOG(progress), anchor);
 }
 
+static gboolean
+close_mapped_progress(gpointer data)
+{
+  AdwDialog *dialog = data;
+  if (gtk_widget_get_root(GTK_WIDGET(dialog)))
+    adw_dialog_force_close(dialog);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+progress_mapped(GtkWidget *content, AdwDialog *dialog)
+{
+  /* Leave the sheet's opening call stack before closing it. */
+  g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, close_mapped_progress,
+                  g_object_ref(dialog), g_object_unref);
+  g_signal_handlers_disconnect_by_func(content, progress_mapped, dialog);
+}
+
 static void
 close_progress(Job *job)
 {
   g_autoptr(AdwAlertDialog) progress = g_weak_ref_get(&job->progress);
-  if (progress) {
-    g_signal_handlers_disconnect_by_func(progress, cancel_transfer, job->cancel);
+  if (!progress)
+    return;
+
+  g_signal_handlers_disconnect_by_func(progress, cancel_transfer, job->cancel);
+  GtkWidget *content = adw_dialog_get_child(ADW_DIALOG(progress));
+  /* A fast transfer can finish before libadwaita 1.5 opens its sheet.
+   * Closing an unopened sheet does nothing; dismiss it once it maps. */
+  if (gtk_widget_get_mapped(content))
     adw_dialog_force_close(ADW_DIALOG(progress));
-  }
+  else if (gtk_widget_get_root(GTK_WIDGET(progress)))
+    g_signal_connect_object(content, "map", G_CALLBACK(progress_mapped), progress, 0);
 }
 
 typedef struct { GWeakRef window; GCancellable *scope; } SendNotice;

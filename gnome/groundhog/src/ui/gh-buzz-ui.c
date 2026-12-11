@@ -333,6 +333,28 @@ sync_channel_read(GhWindow *window)
 }
 
 static void
+channel_read_after_paint(GdkFrameClock *clock, GhWindow *window)
+{
+  g_signal_handlers_disconnect_by_func(clock, channel_read_after_paint, window);
+  if (gtk_widget_get_mapped(GTK_WIDGET(window)))
+    sync_channel_read(window);
+}
+
+static void
+queue_channel_read(GhWindow *window)
+{
+  GdkFrameClock *clock = gtk_widget_get_frame_clock(GTK_WIDGET(window));
+  if (!clock || !gtk_widget_get_mapped(GTK_WIDGET(window)))
+    return;
+  /* Scroll/state signals can precede the list row's allocation. Check its
+   * bounds once the frame containing that update has been laid out. */
+  if (!g_signal_handler_find(clock, G_SIGNAL_MATCH_FUNC | G_SIGNAL_MATCH_DATA,
+                             0, 0, NULL, channel_read_after_paint, window))
+    g_signal_connect_object(clock, "after-paint", G_CALLBACK(channel_read_after_paint), window, 0);
+  gdk_frame_clock_request_phase(clock, GDK_FRAME_CLOCK_PHASE_PAINT);
+}
+
+static void
 sync_ephemeral_ui(GhWindow *window)
 {
   Ui *ui = ui_of(window);
@@ -353,7 +375,7 @@ sync_ephemeral_ui(GhWindow *window)
   if (ui->ephemeral != workspace) {
     if (ui->ephemeral) {
       g_signal_handlers_disconnect_by_func(ui->ephemeral, sync_typing, window);
-      g_signal_handlers_disconnect_by_func(ui->ephemeral, sync_channel_read, window);
+      g_signal_handlers_disconnect_by_func(ui->ephemeral, queue_channel_read, window);
       gh_buzz_workspace_select_ephemeral(ui->ephemeral, FALSE, FALSE, NULL, FALSE);
     }
     ui->read_focused = FALSE;
@@ -361,7 +383,7 @@ sync_ephemeral_ui(GhWindow *window)
     if (workspace) {
       g_signal_connect_object(workspace, "ephemeral-changed", G_CALLBACK(sync_typing),
                               window, G_CONNECT_SWAPPED);
-      g_signal_connect_object(workspace, "read-state-changed", G_CALLBACK(sync_channel_read),
+      g_signal_connect_object(workspace, "read-state-changed", G_CALLBACK(queue_channel_read),
                               window, G_CONNECT_SWAPPED);
     }
   }
@@ -373,7 +395,7 @@ sync_ephemeral_ui(GhWindow *window)
   if (focused && !ui->read_focused)
     gh_buzz_workspace_refresh_read_state(workspace);
   ui->read_focused = focused;
-  sync_channel_read(window);
+  queue_channel_read(window);
   sync_typing(window);
 }
 
@@ -523,7 +545,7 @@ clear_room(GhWindow *window)
   if (ui->room) {
     if (ui->forum) {
       GtkAdjustment *scroll = gh_buzz_forum_ui_get_adjustment(ui->forum);
-      g_signal_handlers_disconnect_by_func(scroll, sync_channel_read, window);
+      g_signal_handlers_disconnect_by_func(scroll, queue_channel_read, window);
       ui->forum = NULL;
       gh_content_page_set_forum_view(gh_window_get_content(window), NULL);
     }
@@ -578,8 +600,8 @@ gh_buzz_ui_open_room(GhWindow *window, GhBuzzWorkspace *workspace, GhNip29Room *
   if (gh_nip29_room_get_buzz_forum(room)) {
     ui->forum = gh_buzz_forum_ui_new(window, workspace, room, conversation);
     GtkAdjustment *scroll = gh_buzz_forum_ui_get_adjustment(ui->forum);
-    g_signal_connect_object(scroll, "changed", G_CALLBACK(sync_channel_read), window, G_CONNECT_SWAPPED);
-    g_signal_connect_object(scroll, "value-changed", G_CALLBACK(sync_channel_read), window, G_CONNECT_SWAPPED);
+    g_signal_connect_object(scroll, "changed", G_CALLBACK(queue_channel_read), window, G_CONNECT_SWAPPED);
+    g_signal_connect_object(scroll, "value-changed", G_CALLBACK(queue_channel_read), window, G_CONNECT_SWAPPED);
     gh_content_page_set_forum_view(gh_window_get_content(window), ui->forum);
     g_object_unref(ui->forum);
   }
@@ -1442,7 +1464,7 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
   if (ui) {
     g_signal_handlers_disconnect_by_func(window, sync_ephemeral_ui, window);
     g_signal_handlers_disconnect_by_func(gtk_scrolled_window_get_vadjustment(channel_scroller(window)),
-                                          sync_channel_read, window);
+                                          queue_channel_read, window);
     g_signal_handlers_disconnect_by_func(gh_content_page_get_stack(content), sync_ephemeral_ui, window);
     g_signal_handlers_disconnect_by_func(composer, composer_activity, window);
     g_signal_handlers_disconnect_by_func(composer, pick_workspace_attachment, window);
@@ -1466,7 +1488,7 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
     g_action_map_remove_action(G_ACTION_MAP(window), "buzz-save-attachment");
     if (ui->ephemeral) {
       g_signal_handlers_disconnect_by_func(ui->ephemeral, sync_typing, window);
-      g_signal_handlers_disconnect_by_func(ui->ephemeral, sync_channel_read, window);
+      g_signal_handlers_disconnect_by_func(ui->ephemeral, queue_channel_read, window);
     }
     gh_content_page_set_workspace_typing(content, NULL);
     g_object_set_data(G_OBJECT(window), UI_DATA, NULL);
@@ -1500,8 +1522,8 @@ gh_buzz_ui_set_service(GhWindow *window, GhBuzzService *service,
   g_signal_connect_object(navigation, "popped", G_CALLBACK(page_popped), window, 0);
   g_signal_connect(window, "unmap", G_CALLBACK(window_unmapped), NULL);
   GtkAdjustment *channel_scroll = gtk_scrolled_window_get_vadjustment(channel_scroller(window));
-  g_signal_connect_object(channel_scroll, "changed", G_CALLBACK(sync_channel_read), window, G_CONNECT_SWAPPED);
-  g_signal_connect_object(channel_scroll, "value-changed", G_CALLBACK(sync_channel_read), window, G_CONNECT_SWAPPED);
+  g_signal_connect_object(channel_scroll, "changed", G_CALLBACK(queue_channel_read), window, G_CONNECT_SWAPPED);
+  g_signal_connect_object(channel_scroll, "value-changed", G_CALLBACK(queue_channel_read), window, G_CONNECT_SWAPPED);
   g_signal_connect_swapped(window, "notify::is-active", G_CALLBACK(sync_ephemeral_ui), window);
   g_signal_connect_swapped(window, "map", G_CALLBACK(sync_ephemeral_ui), window);
   g_signal_connect_object(gh_content_page_get_stack(content), "notify::visible-child", G_CALLBACK(sync_ephemeral_ui),
