@@ -39,12 +39,15 @@ static void expire(handshake_fixture *f, void *arg)
     assert(!rec->restart.used);
     assert(!fips_settle_leg_get(fips_settle_table_legs(table), link));
 }
-/* Every expired-candidate tombstone lapses now: the same msg1 may be challenged again. */
+/* Every expired-candidate tombstone lapses now: the same msg1 may be challenged
+ * again. The memory is the settlement core's (table.h, H1 memory). */
 static void cooldown_lapsed(handshake_fixture *f, void *arg)
 {
     (void)arg; handlers *h = f->h;
-    for (size_t i = 0; i < FIPSD_RESTART_HISTORY; ++i)
-        if (h->retired[i].used && !h->retired[i].has_epoch) h->retired[i].until = hs_now(h);
+    fips_settle_table *t = (fips_settle_table *)hs_settle_view(h);
+    fips_settle_retirements *m = &t->states[t->active].retired;
+    for (size_t i = 0; i < FIPS_SETTLE_RETIRED_MAX; ++i)
+        if (m->slots[i].active && m->slots[i].cooldown) m->slots[i].until = hs_now(h);
 }
 /* A real AEAD link message under the wire peer's current keys, addressed to an explicit index. */
 static size_t seal_link(handshake_fixture *f, uint32_t index, const uint8_t *message, size_t mlen, uint8_t *wire, size_t capacity)
@@ -472,6 +475,65 @@ static void link_dead_removal(void)
     hf_destroy(&f);
 }
 
+/* nostrc-qtpj9.12: the settlement core is the single H1 authority. The node
+ * keeps no restart history: the memory consulted is the core's, a refusal is
+ * the core's Msg1 Reject, and with the core's memory cleared a retired
+ * recording is challenged again (and still never promoted). */
+typedef struct h1_census { uint8_t epoch; bool retired, clear; size_t epochs, cooling; uint64_t rejected; } h1_census;
+static void h1_core(handshake_fixture *f, void *arg)
+{
+    h1_census *c = arg; handlers *h = f->h;
+    fips_settle_table *t = (fips_settle_table *)hs_settle_view(h);
+    assert(t);
+    fips_settle_retirements *r = &t->states[t->active].retired;
+    assert(r == fips_settle_table_retirements(t));
+    c->epochs = c->cooling = 0; c->retired = false; c->rejected = h->counters.hs_rejected;
+    uint8_t e[8]; memset(e, c->epoch, sizeof e);
+    for (size_t i = 0; i < FIPS_SETTLE_RETIRED_MAX; ++i) {
+        fips_settle_retired *slot = &r->slots[i];
+        if (!slot->active || memcmp(slot->peer.bytes, f->remote.node_addr.bytes, 16)) continue;
+        if (slot->cooldown) ++c->cooling;
+        else { ++c->epochs; c->retired |= !memcmp(slot->value, e, sizeof e); }
+        if (c->clear) memset(slot, 0, sizeof *slot);
+    }
+}
+static void h1_through_the_core(void)
+{
+    handshake_fixture f; hf_init_with(&f, long_history_timing);
+    hf_state live, s; h1_census c = {.epoch = 0xa1};
+    hf_start(&f, 0xa1); fips_rekey_wire stale_a = f.msg1;
+    hf_send(&f, f.client, f.msg1.bytes, f.msg1.len); hf_finish(&f); hf_heartbeat(&f);
+    hf_snapshot(&f, &live);
+    hf_call(&f, h1_core, &c); assert(!c.epochs && !c.cooling);
+    restart_confirmed(&f, &live, 0xb2); /* A -> B proven: the core retires A */
+    hf_call(&f, h1_core, &c); assert(c.epochs == 1 && c.retired && !c.cooling);
+    uint64_t rejected = c.rejected;
+    replay_refused(&f, &live, &stale_a); /* the core's Reject, counted once */
+    hf_call(&f, h1_core, &c); assert(c.rejected == rejected + 1 && c.epochs == 1 && c.retired);
+    traffic(&f, &live);
+    /* An unproven candidate expires at its core deadline: the core cools it. */
+    hf_start(&f, 0xc3); fips_rekey_wire cooled = f.msg1;
+    held(&f, &live, &cooled); free(hf_wire(&f, 2));
+    hf_call(&f, expire, NULL);
+    hf_call(&f, h1_core, &c); assert(c.cooling == 1 && c.epochs == 1);
+    hf_snapshot(&f, &s); incumbent_intact(&live, &s); live = s;
+    rejected = c.rejected;
+    replay_refused(&f, &live, &cooled);
+    hf_call(&f, h1_core, &c); assert(c.rejected == rejected + 1);
+    traffic(&f, &live);
+    /* No host guard remains: with the core's memory cleared, the retired
+     * recording is held as a candidate again, and still cannot confirm. */
+    c.clear = true; hf_call(&f, h1_core, &c); c.clear = false;
+    hf_call(&f, h1_core, &c); assert(!c.epochs && !c.cooling);
+    held(&f, &live, &stale_a); free(hf_wire(&f, 2));
+    hf_call(&f, expire, NULL);
+    hf_snapshot(&f, &s); incumbent_intact(&live, &s); assert(s.restart_pending == 0);
+    live = s; traffic(&f, &live);
+    hf_destroy(&f);
+    puts("H1 through the core: the core retires A and cools an expired candidate; the node refuses on the core's Reject; "
+         "with the core memory cleared A is challenged again, never promoted");
+}
+
 int main(void)
 {
     handshake_fixture f; hf_init_with(&f, long_history_timing);
@@ -536,7 +598,7 @@ int main(void)
 
     /* Saturate the memory with real expired candidates: 64 distinct stale msg1
      * each held once (msg2 answered, never confirmed) and released by deadline. */
-    for (unsigned i = 0; i < FIPSD_RESTART_HISTORY; ++i) {
+    for (unsigned i = 0; i < FIPS_SETTLE_RETIRED_MAX; ++i) {
         hf_start(&f, (uint8_t)(0x10 + (i % 0x70))); /* fresh ephemeral and a non-live epoch each time */
         held(&f, &live, &f.msg1);
         free(hf_wire(&f, 2));
@@ -621,5 +683,6 @@ int main(void)
     crossed_restart_proof();
     outbound_deadline();
     link_dead_removal();
+    h1_through_the_core();
     return 0;
 }

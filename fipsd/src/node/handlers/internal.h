@@ -68,7 +68,6 @@ typedef struct pending_leg {
  * instead of evicting the live link. Host-only: never a peer-table member, a
  * published dataplane epoch or an index-map binding. One candidate per live
  * peer, hs_limiter.max_pending node-wide, released at the hold deadline. */
-#define FIPSD_RESTART_HISTORY 64u
 typedef struct restart_candidate {
     bool used, replace, redial;
     fips_rekey_completed done;   /* keys derived from our fresh msg2 ephemeral */
@@ -324,17 +323,9 @@ struct fipsd_node_handlers {
     fips_handshake_rate_limiter hs_limiter;
     fips_fmp_silent_sessions silent;
     fips_fmp_silent_record *silent_storage;
-    /* Supplementary restart memory: epochs a peer has proven it moved past and
-     * msg1 ephemerals whose hold expired unconfirmed (refused for one further
-     * hold window, then challengeable again). Bounded, overwritten in order,
-     * and never a freshness proof by itself. */
-    size_t restart_pending, retired_next;
-    struct {
-        bool used, has_epoch;
-        fips_node_addr peer;
-        uint8_t value[32]; /* opaque epoch (8 bytes) or msg1 ephemeral public key */
-        fips_instant until; /* ephemeral entries only; no ops means no expiry */
-    } retired[FIPSD_RESTART_HISTORY];
+    /* Held restart candidates. The supplementary restart memory (retired
+     * epochs, expired candidates' cooldowns) is the settlement core's. */
+    size_t restart_pending;
     /* Tree */
     fips_tree_state *tree;
     fips_stp_peer *tree_peers;
