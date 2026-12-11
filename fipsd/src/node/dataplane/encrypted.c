@@ -66,6 +66,7 @@ fipsd_dp_packet *fipsd_dp_packet_take(fipsd_dataplane *d)
         p->session = p->ce = p->prompt = p->farewell = p->path_message = p->restart = false;
         p->body = p->wire_size = 0; /* recycle's wipe extents start empty */
         p->via = NULL; p->gate = NULL; p->worker_sent = p->gate_held = false;
+        p->has_session_send = false;
         p->fsp_tried = p->fsp_ok = false;
         return p;
     }
@@ -225,7 +226,7 @@ void fipsd_dp_link_moved(handlers *h, const peer_rec *rec)
 }
 bool fipsd_dp_seal(handlers *h, peer_rec *rec, fips_session_entry *entry,
     const fips_rekey_sealed *s, const uint8_t *plain, size_t len, bool prompt,
-    fips_transport_id transport, const fips_transport_addr *to, bool ce)
+    fips_transport_id transport, const fips_transport_addr *to, bool ce, const fipsd_dp_packet *session_send)
 {
     fipsd_dp_packet *p = fipsd_dp_acquire(h);
     if (!p) return false;
@@ -233,6 +234,12 @@ bool fipsd_dp_seal(handlers *h, peer_rec *rec, fips_session_entry *entry,
     size_t aad = session ? FIPS_FRAMING_FSP_HEADER_SIZE : FIPS_FRAMING_FMP_ESTABLISHED_HEADER_SIZE;
     p->body = aad; p->session = session; p->peer = session ? entry->peer : rec->addr;
     p->transport = transport; if (to) p->endpoint = *to;
+    if (session_send) {
+        p->has_session_send = true;
+        p->session_dest = session_send->peer;
+        p->session_tag = session_send->tag;
+        p->session_counter = session_send->job.counter;
+    }
     p->tag = s->tag; p->k = s->k; p->ce = ce; p->prompt = prompt;
     p->timestamp = (uint32_t)(s->elapsed.secs * 1000 + s->elapsed.nanos / 1000000);
     if (len > UINT16_MAX || len + aad + FIPS_NOISE_TAG_SIZE > FIPSD_DP_WIRE) goto refuse;
@@ -282,7 +289,7 @@ refuse:
     fipsd_crypto_job_destroy(&p->job); return false;
 }
 bool fipsd_dp_link_send_ce(handlers *h, peer_rec *rec, fips_transport_id transport,
-    const fips_transport_addr *to, const uint8_t *message, size_t len, bool ce)
+    const fips_transport_addr *to, const uint8_t *message, size_t len, bool ce, const fipsd_dp_packet *session_send)
 {
     fipsd_transport *t = hs_transport(h, transport);
     /* Discovery must be able to prove a size above the current path bound. */
@@ -306,7 +313,8 @@ bool fipsd_dp_link_send_ce(handlers *h, peer_rec *rec, fips_transport_id transpo
     uint32_t ts = (uint32_t)(s.elapsed.secs * 1000 + s.elapsed.nanos / 1000000);
     fips_writer w; fips_writer_init(&w, h->link_plain, sizeof h->link_plain);
     bool ok = fips_fmp_prepend_inner_header(ts, message, len, &w, NULL) == FIPS_OK &&
-        fipsd_dp_seal(h, rec, NULL, &s, h->link_plain, fips_writer_len(&w), false, transport, to, ce);
+        fipsd_dp_seal(h, rec, NULL, &s, h->link_plain, fips_writer_len(&w), false, transport, to, ce, session_send);
+    if (!ok) hs_mmp_link_unsent(h, rec, s.tag, s.counter);
     /* Reservations are burned even on backpressure. Never roll a nonce back. */
     fips_rekey_sealed_clear(&s);
     if (!ok) ++h->counters.send_failed;
@@ -384,4 +392,4 @@ bool fipsd_dp_open_retry(handlers *h, const fipsd_dp_packet *old)
 
 bool fipsd_dp_link_send(handlers *h, peer_rec *rec, fips_transport_id transport,
     const fips_transport_addr *to, const uint8_t *message, size_t len)
-{ return fipsd_dp_link_send_ce(h, rec, transport, to, message, len, false); }
+{ return fipsd_dp_link_send_ce(h, rec, transport, to, message, len, false, NULL); }

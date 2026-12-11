@@ -158,6 +158,11 @@ typedef struct fipsd_dp_packet {
     fipsd_dp_gate *gate;
     uint64_t gate_generation;
     int send_rc;
+    /* Originating local FSP reservation, copied into its outer link job.
+     * Transit frames don't have a local reservation. */
+    fips_node_addr session_dest;
+    uint64_t session_tag, session_counter;
+    bool has_session_send;
     bool worker_sent, gate_held; /* gate_held: counted in gate->held until recycle */
     /* Inbound fusion (fipsd_dp_worker_preopen): a link open's session frame,
      * pre-opened on the executing thread; plaintext in input. fsp_tag is the
@@ -210,12 +215,12 @@ bool fipsd_dp_submit(struct fipsd_node_handlers *, fipsd_dp_packet *);
 bool fipsd_dp_result(struct fipsd_node_handlers *, const fipsd_crypto_job *);
 bool fipsd_dp_rx(struct fipsd_node_handlers *, const fipsd_transport_event *);
 bool fipsd_dp_link_send_ce(struct fipsd_node_handlers *, struct peer_rec *, fips_transport_id,
-    const fips_transport_addr *, const uint8_t *, size_t, bool);
+    const fips_transport_addr *, const uint8_t *, size_t, bool, const fipsd_dp_packet *session_send);
 bool fipsd_dp_link_send(struct fipsd_node_handlers *, struct peer_rec *, fips_transport_id,
     const fips_transport_addr *, const uint8_t *, size_t);
 bool fipsd_dp_seal(struct fipsd_node_handlers *, struct peer_rec *, fips_session_entry *,
-    const fips_rekey_sealed *, const uint8_t *, size_t, bool prompt,
-    fips_transport_id, const fips_transport_addr *, bool ce);
+    const fips_rekey_sealed *, const uint8_t *, size_t, bool,
+    fips_transport_id, const fips_transport_addr *, bool, const fipsd_dp_packet *session_send);
 bool fipsd_dp_open(struct fipsd_node_handlers *, struct peer_rec *, fips_session_entry *,
     fips_transport_id, const fips_transport_addr *, const uint8_t *, size_t);
 void fipsd_dp_link_deliver(struct fipsd_node_handlers *, struct peer_rec *, fipsd_dp_packet *, uint8_t *, size_t);
@@ -240,7 +245,7 @@ void fipsd_dp_worker_preopen(fipsd_crypto_job *);
 bool fipsd_dp_preopened(struct fipsd_node_handlers *, struct peer_rec *carrier, fips_session_entry *,
     const fips_node_addr *src, const uint8_t *frame, size_t len);
 void fipsd_dp_tighten_via(struct fipsd_node_handlers *, const fips_node_addr *, uint16_t);
-bool fipsd_dp_route(struct fipsd_node_handlers *, const fips_session_datagram *, const fips_node_addr *, bool);
+bool fipsd_dp_route(struct fipsd_node_handlers *, const fips_session_datagram *, const fips_node_addr *, bool, const fipsd_dp_packet *session_send);
 fips_status fipsd_dp_forward(const fipsd_dp_snapshot *, fips_router *, const fips_session_datagram *,
     const fips_node_addr *, bool, fips_instant, fips_tree_coordinate *, fips_routing_peer *,
     fips_writer *, fips_route_outcome *);

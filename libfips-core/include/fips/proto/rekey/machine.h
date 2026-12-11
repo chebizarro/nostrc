@@ -50,6 +50,7 @@ typedef struct fips_rekey_output {
     fips_rekey_role role;
     fips_rekey_slot slot;
     size_t begin, end;
+    uint64_t frame_counter; /* authenticated counter on Deliver */
     fips_rekey_transport transport;
     uint32_t index;
     fips_rekey_purpose purpose;

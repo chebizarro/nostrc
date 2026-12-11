@@ -102,8 +102,6 @@ typedef struct peer_rec {
     uint64_t bloom_inflight; /* sequence awaiting seal/send completion; zero means none */
     bool has_announce_counter;
     uint64_t announce_counter;
-    fips_mmp_link_evidence evidence;
-    bool has_rr;
     uint32_t rtt_ms;
     bool has_rtt;
     fipsd_peer_tokens coord_hints;
@@ -471,7 +469,7 @@ void hs_peering_reoffer(handlers *h);
 bool hs_restart_frame(handlers *, fipsd_transport *, const fips_transport_addr *, const uint8_t *, size_t, const fips_fmp_encrypted_header *);
 bool hs_restart_result(handlers *, const fipsd_crypto_job *);
 /* rekey.c */
-typedef struct link_exec_result { bool teardown, replace, redial, restart, delivered; size_t begin, end; uint64_t counter; } link_exec_result;
+typedef struct link_exec_result { bool teardown, replace, redial, restart, delivered; size_t begin, end; uint64_t counter, epoch; } link_exec_result;
 void hs_env(handlers *h, fips_rekey_env *env, fips_rekey_transport transport);
 void hs_release_outputs(handlers *h, const fips_node_addr *peer, fips_rekey_outputs *out);
 bool hs_link_execute(handlers *h, peer_rec *rec, const fips_transport_addr *arrival, uint8_t *input, size_t len, link_exec_result *result);
@@ -480,7 +478,7 @@ bool hs_link_send(handlers *h, peer_rec *rec, const uint8_t *message, size_t len
 bool hs_link_send_to(handlers *h, peer_rec *rec, fips_transport_id transport, const fips_transport_addr *to, const uint8_t *message, size_t len);
 bool hs_link_frame(handlers *h, peer_rec *rec, fipsd_transport *t, const fips_transport_addr *from, uint8_t *frame, size_t len);
 bool hs_session_execute(handlers *h, fips_session_entry *entry, const uint8_t *input, size_t len);
-void hs_link_message(handlers *h, peer_rec *rec, fipsd_transport *t, const fips_transport_addr *from, uint32_t timestamp_ms, const uint8_t *message, size_t len);
+void hs_link_message(handlers *h, peer_rec *rec, fipsd_transport *t, const fips_transport_addr *from, uint64_t epoch, const uint8_t *message, size_t len);
 /* tree.c */
 bool hs_tree_init(handlers *h);
 void hs_tree_peer_added(handlers *h, peer_rec *rec);
@@ -531,17 +529,25 @@ bool hs_session_redial(handlers *, const fips_node_addr *); /* whether the sessi
 void hs_session_coords_resolved(handlers *h, const fips_node_addr *dest);
 session_ext *hs_session_ext(handlers *h, const fips_session_entry *entry);
 bool hs_route_datagram(handlers *h, const fips_session_datagram *dg, const fips_node_addr *exclude, bool incoming_ce);
-void hs_session_message(handlers *h, fips_session_entry *entry, const uint8_t *plaintext, size_t len);
+void hs_session_message(handlers *h, fips_session_entry *entry, uint64_t epoch, uint64_t counter, const uint8_t *plaintext, size_t len);
 void hs_routing_signal(handlers *h, peer_rec *rec, const fips_node_addr *src, const uint8_t *frame, size_t len);
 /* mmp.c */
 void hs_mmp_peer_added(handlers *h, peer_rec *rec);
-void hs_mmp_frame_received(handlers *h, peer_rec *rec, uint64_t counter, uint32_t sender_ts, size_t bytes, bool ce);
+static inline bool hs_mmp_current_epoch(const fips_rekey *m, uint64_t epoch)
+{
+    uint64_t current;
+    return m && fips_rekey_tag(m, FIPS_REKEY_Current, &current) && current == epoch;
+}
+bool hs_mmp_link_evidence(const peer_rec *rec, fips_mmp_link_evidence *out);
+void hs_mmp_link_unsent(handlers *h, peer_rec *rec, uint64_t epoch, uint64_t counter);
+void hs_mmp_session_unsent(handlers *h, const fips_node_addr *dest, uint64_t epoch, uint64_t counter);
+void hs_mmp_frame_received(handlers *h, peer_rec *rec, uint64_t epoch, uint64_t counter, uint32_t sender_ts, size_t bytes, bool ce);
 void hs_mmp_frame_sent(handlers *h, peer_rec *rec, uint64_t counter, uint32_t timestamp, size_t bytes);
-void hs_mmp_report_received(handlers *h, peer_rec *rec, fips_link_message_type type, const uint8_t *body, size_t len);
+void hs_mmp_report_received(handlers *h, peer_rec *rec, uint64_t epoch, fips_link_message_type type, const uint8_t *body, size_t len);
 void hs_mmp_tick(handlers *h, fips_instant now);
 bool hs_mmp_srtt(handlers *h, const peer_rec *rec, double *out);
 double hs_mmp_link_cost(handlers *h, const peer_rec *rec);
-void hs_mmp_session_message(handlers *h, fips_session_entry *entry, session_ext *ext, uint8_t msg_type, const uint8_t *body, size_t len);
+void hs_mmp_session_message(handlers *h, fips_session_entry *entry, session_ext *ext, uint64_t epoch, uint8_t msg_type, const uint8_t *body, size_t len);
 void hs_mmp_session_tick(handlers *h, fips_instant now);
 /* path.c */
 void hs_path_peer_added(handlers *h, peer_rec *rec);

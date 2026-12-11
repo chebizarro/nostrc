@@ -52,7 +52,7 @@ void fipsd_dp_link_deliver(handlers *h, peer_rec *rec, fipsd_dp_packet *p, uint8
     rec->last_heard = hs_now(h); rec->heard = true;
     ++rec->frames_in; rec->bytes_in += p->wire_size; ++h->counters.frames_delivered;
     if (p->ce) METRIC(h, congestion, ce_received);
-    hs_mmp_frame_received(h, rec, p->job.counter, timestamp, p->wire_size, p->ce);
+    hs_mmp_frame_received(h, rec, p->tag, p->job.counter, timestamp, p->wire_size, p->ce);
     fipsd_transport *t = hs_transport(h, p->transport);
     if (t && (t->ops->authenticated || t->ops->peer_link)) {
         const fipsd_peer_info *info = fipsd_active_peer_info(rec->peer);
@@ -74,11 +74,11 @@ void fipsd_dp_link_deliver(handlers *h, peer_rec *rec, fipsd_dp_packet *p, uint8
         if (fips_session_datagram_decode(&rd, &dg, NULL) == FIPS_OK && memcmp(dg.dest_addr.bytes, h->me.bytes, 16)) {
             fipsd_dp_warm(h, rec, &dg);
             ++h->counters.fwd_received_packets; h->counters.fwd_received_bytes += n - 1;
-            (void)fipsd_dp_route(h, &dg, &rec->addr, p->ce); return;
+            (void)fipsd_dp_route(h, &dg, &rec->addr, p->ce, NULL); return;
         }
     }
     if (n && message[0] != FIPS_LINK_SessionDatagram) h->dataplane->needs_publish = true;
     /* Path messages are attributed to the frame's ingress transport (t may be
      * NULL if the transport vanished while the open job was in flight). */
-    hs_link_message(h, rec, t, &p->endpoint, timestamp, h->msg_buf, n);
+    hs_link_message(h, rec, t, &p->endpoint, p->tag, h->msg_buf, n);
 }

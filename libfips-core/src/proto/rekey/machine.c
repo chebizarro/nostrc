@@ -943,6 +943,7 @@ static void deliver(const fips_rekey *m, const change *c, fips_rekey_slot slot, 
     fips_rekey_output *o = rk_output(out, FIPS_REKEY_OUT_Deliver);
     o->slot = slot;
     o->tag = c->frame.tag;
+    o->frame_counter = c->frame.counter;
     o->begin = body;
     o->end = body + len;
 }

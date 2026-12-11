@@ -14,12 +14,14 @@
 #include <stdatomic.h>
 #include <stdio.h>
 
-typedef enum operation { DIAL, TICK, ANNOUNCE, HEARTBEAT, REPORT, WAIT_COUNTER, WAIT_RR } operation;
+typedef enum operation { DIAL, TICK, ANNOUNCE, HEARTBEAT, REPORT, WAIT_COUNTER, WAIT_RR, OPEN_SESSION, WAIT_SESSION, SESSION_MESSAGE, WAIT_SESSION_RX, SESSION_REPORT, WAIT_SESSION_RR, PUBLISH } operation;
 #define NO_DROP UINT64_MAX
 typedef struct request { operation op; uint64_t ms, value; } request;
 typedef struct sample {
     uint64_t sent, next, rr, highest, sequence, counter;
-    bool outstanding;
+    uint64_t baseline, unsent, covered, session_unsent, session_next, session_reports, session_baseline;
+    double loss;
+    bool outstanding, announce_unsent;
 } sample;
 typedef struct fixture {
     handlers *h;
@@ -33,7 +35,41 @@ typedef struct fixture {
     _Atomic uint64_t ms;
     _Atomic uint64_t drop_counter; /* FMP counter the loopback filter drops once */
     request *waiting;
+    fipsd_transport_ops ops;
+    const fipsd_transport_ops *loopback_ops;
 } fixture;
+/* A locally refused send is not the lossy-wire filter below. Submit it
+ * through the existing worker batch path when requested; normal packets
+ * retain the loopback transport's usual dispatcher send. */
+static fixture *refusing;
+static _Atomic uint64_t refused_counter = NO_DROP;
+static _Atomic bool worker_refusal;
+static _Atomic unsigned batch_refusals;
+static bool can_send_on_worker(const fipsd_transport *t, const fips_transport_addr *to)
+{
+    (void)to;
+    return t == refusing->transport && atomic_load(&worker_refusal) &&
+        atomic_load(&refused_counter) != NO_DROP;
+}
+static int send_or_refuse(fipsd_transport *t, const fips_transport_addr *to, const uint8_t *bytes, size_t len)
+{
+    fips_fmp_encrypted_header hdr;
+    if (t == refusing->transport && fips_fmp_encrypted_header_parse(bytes, len, &hdr)) {
+        uint64_t expected = hdr.counter;
+        if (atomic_compare_exchange_strong(&refused_counter, &expected, NO_DROP)) return -1;
+    }
+    return refusing->loopback_ops->send(t, to, bytes, len);
+}
+static size_t batch_or_refuse(fipsd_transport *t, const fipsd_transport_frame *frames, size_t n, int *rc)
+{
+    size_t sent = 0;
+    for (size_t i = 0; i < n; ++i) {
+        rc[i] = send_or_refuse(t, frames[i].to, frames[i].bytes, frames[i].len);
+        if (rc[i]) atomic_fetch_add(&batch_refusals, 1);
+        else ++sent;
+    }
+    return sent;
+}
 static fips_instant virtual_now(void *ctx)
 { return fips_test_instant(atomic_load(&((fixture *)ctx)->ms)); }
 static fixture *owner(handlers *h) { return h->clock.ctx; }
@@ -61,6 +97,13 @@ static void reply_if_ready(handlers *h, const fipsd_dp_packet *completing)
     if (f->waiting->op == WAIT_COUNTER && (!mmp || !mmp->receiver.has_last_recv ||
         mmp->receiver.highest_counter < f->waiting->value)) return;
     if (f->waiting->op == WAIT_RR && h->counters.mmp_rr_received < f->waiting->value) return;
+    fips_session_entry *entry = fips_session_table_by_peer(&h->sessions, f->remote.node_addr);
+    session_ext *x = entry ? hs_session_ext(h, entry) : NULL;
+    fips_mmp_metrics *sm = x && x->mmp_live ? &x->mmp.roles.metrics : NULL;
+    if (f->waiting->op == WAIT_SESSION && (!x || !x->established)) return;
+    if (f->waiting->op == WAIT_SESSION_RX && (!sm || !x->mmp.roles.receiver.has_last_recv ||
+        x->mmp.roles.receiver.highest_counter < f->waiting->value)) return;
+    if (f->waiting->op == WAIT_SESSION_RR && (!sm || sm->reports_seen < f->waiting->value)) return;
     sample *s = calloc(1, sizeof *s); assert(s);
     s->sent = h->counters.tree_sent; s->rr = h->counters.mmp_rr_received;
     if (p) {
@@ -69,7 +112,23 @@ static void reply_if_ready(handlers *h, const fipsd_dp_packet *completing)
         (void)fips_tree_state_outstanding_seq(h->tree, p->addr, &s->sequence);
         (void)fips_tree_state_outstanding_counter(h->tree, p->addr, &s->counter);
     }
-    if (mmp) s->highest = mmp->receiver.highest_counter;
+    if (mmp) {
+        s->highest = mmp->receiver.highest_counter;
+        s->baseline = mmp->metrics.prev_rr_highest_counter;
+        s->unsent = mmp->metrics.unsent_total;
+        s->covered = mmp->metrics.unsent_settled;
+        s->loss = fips_mmp_metrics_loss_rate(&mmp->metrics);
+    }
+    if (p) {
+        const fips_stp_peer *tp = fips_tree_state_peer(h->tree, p->addr);
+        s->announce_unsent = tp && tp->ack.unsent;
+    }
+    if (sm) {
+        s->session_next = fips_rekey_sent(&entry->machine);
+        s->session_unsent = sm->unsent_total;
+        s->session_reports = sm->reports_seen;
+        s->session_baseline = sm->prev_rr_highest_counter;
+    }
     free(f->waiting); f->waiting = NULL;
     assert(go_channel_try_send(f->replies, s) == 0);
 }
@@ -97,8 +156,11 @@ static bool command(void *user, void *message)
     switch (r->op) {
     case DIAL: assert(hs_dial(h, &f->remote, (fips_transport_id){1}, f->remote_addr, false)); break;
     case TICK: hs_tree_tick(h, hs_now(h)); break;
-    case ANNOUNCE: assert(p && hs_tree_send_announce(h, p, false)); break;
+    case ANNOUNCE:
+        if (r->value == 2) atomic_store(&refused_counter, before);
+        assert(p && hs_tree_send_announce(h, p, false)); break;
     case HEARTBEAT: {
+        if (r->value) atomic_store(&refused_counter, before);
         uint8_t hb = FIPS_LINK_Heartbeat;
         assert(p && hs_link_send(h, p, &hb, 1)); break;
     }
@@ -107,15 +169,38 @@ static bool command(void *user, void *message)
         fips_mmp_peer_state *mmp = fipsd_active_peer_mmp(p->peer); assert(mmp);
         fips_mmp_receiver_report rr;
         assert(fips_mmp_receiver_build_report(&mmp->receiver, hs_now_ms(h), &rr));
+        if (r->value) rr.highest_counter = r->value;
         uint8_t bytes[1 + FIPS_MMP_RECEIVER_REPORT_SIZE];
         fips_writer w; fips_writer_init(&w, bytes, sizeof bytes);
         assert(fips_mmp_receiver_report_encode(&rr, &w, NULL) == FIPS_OK);
         assert(hs_link_send(h, p, bytes, fips_writer_len(&w))); break;
     }
-    case WAIT_COUNTER: case WAIT_RR: break;
+    case OPEN_SESSION: assert(hs_session_open(h, &f->remote.node_addr)); break;
+    case SESSION_MESSAGE:
+    case SESSION_REPORT: {
+        fips_session_entry *e = fips_session_table_by_peer(&h->sessions, f->remote.node_addr);
+        session_ext *x = e ? hs_session_ext(h, e) : NULL;
+        assert(x && x->established && x->mmp_live);
+        if (r->op == SESSION_MESSAGE) {
+            if (r->value) atomic_store(&refused_counter, before);
+            assert(hs_session_send_message(h, e, x, FIPS_SESSION_CoordsWarmup, NULL, 0));
+            break;
+        }
+        fips_mmp_receiver_report rr;
+        assert(fips_mmp_receiver_build_report(&x->mmp.roles.receiver, hs_now_ms(h), &rr));
+        if (r->value) rr.highest_counter = r->value;
+        fips_mmp_session_receiver_report sr = fips_mmp_session_receiver_report_from_receiver_report(&rr);
+        uint8_t bytes[FIPS_MMP_RECEIVER_REPORT_SIZE];
+        fips_writer w; fips_writer_init(&w, bytes, sizeof bytes);
+        assert(fips_mmp_session_receiver_report_encode(&sr, &w, NULL) == FIPS_OK);
+        assert(hs_session_send_message(h, e, x, FIPS_SESSION_ReceiverReport, bytes, fips_writer_len(&w)));
+        break;
+    }
+    case PUBLISH: hs_publish(h, hs_now(h)); break;
+    case WAIT_COUNTER: case WAIT_RR: case WAIT_SESSION: case WAIT_SESSION_RX: case WAIT_SESSION_RR: break;
     }
     /* Drop exactly the announce this command reserved, whatever else is in flight. */
-    if ((r->op == ANNOUNCE || r->op == TICK) && r->value) {
+    if ((r->op == ANNOUNCE || r->op == TICK) && r->value == 1) {
         assert(p && reserved(p) == before + 1);
         atomic_store(&f->drop_counter, before);
     }
@@ -212,11 +297,18 @@ static void destroy(fixture *f)
 int main(int argc, char **argv)
 {
     bool no_reports = argc == 2 && !strcmp(argv[1], "no-reports");
-    assert(argc == 1 || no_reports);
+    bool accounting = argc == 2 && !strcmp(argv[1], "mmp-accounting");
+    assert(argc == 1 || no_reports || accounting);
     fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.workers = 2; rc.handle_signals = false;
     fipsd_runtime *rt = fipsd_runtime_create(&rc); assert(rt);
     fipsd_loopback_network *net = fipsd_loopback_network_create(); assert(net);
     fixture a, b; init(&a, net, "loop:stp-a", '1'); init(&b, net, "loop:stp-b", '2');
+    refusing = &a;
+    a.loopback_ops = a.transport->ops;
+    a.ops = *a.loopback_ops;
+    a.ops.send = send_or_refuse; a.ops.send_concurrent = can_send_on_worker;
+    a.ops.send_batch = batch_or_refuse;
+    a.transport->ops = &a.ops;
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(a.node)) == 0);
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(b.node)) == 0);
     assert(fipsd_runtime_start(rt) == 0); identity(&a, &b); identity(&b, &a);
@@ -225,6 +317,55 @@ int main(int argc, char **argv)
     (void)call(&a, TICK, 500, 0); (void)call(&b, TICK, 500, 0);
     (void)heartbeat(&a, &b, 500); (void)heartbeat(&b, &a, 500);
     sample acked = report(&a, &b, 500); assert(!acked.outstanding);
+    if (accounting) {
+        const uint64_t ms = 1000;
+        (void)heartbeat(&a, &b, ms);
+        sample baseline = report(&a, &b, ms);
+        (void)heartbeat(&a, &b, ms);
+        (void)call(&b, REPORT, ms, baseline.next + 100);
+        sample refused = call(&a, WAIT_RR, ms, baseline.rr + 1);
+        assert(refused.baseline == baseline.baseline && refused.loss == baseline.loss);
+        sample local = call(&a, HEARTBEAT, ms, 1);
+        assert(local.unsent == baseline.unsent + 1); /* completion send */
+        atomic_store(&worker_refusal, true);
+        local = call(&a, ANNOUNCE, ms, 2);
+        assert(local.unsent == baseline.unsent + 2 && local.announce_unsent);
+        assert(atomic_load(&batch_refusals) == 1);
+        (void)heartbeat(&a, &b, ms);
+        sample accepted = report(&a, &b, ms);
+        assert(accepted.baseline > baseline.baseline && accepted.covered == baseline.covered + 2);
+        assert(accepted.loss == 0.0); /* real RR excludes both local gaps */
+
+        (void)call(&a, OPEN_SESSION, ms, 0);
+        (void)call(&a, WAIT_SESSION, ms, 0);
+        (void)call(&b, WAIT_SESSION, ms, 0);
+        sample sent_session = call(&a, SESSION_MESSAGE, ms, 0);
+        (void)call(&b, WAIT_SESSION_RX, ms, sent_session.session_next - 1);
+        (void)call(&b, SESSION_REPORT, ms, sent_session.session_next + 100);
+        sample bad_session = call(&a, WAIT_SESSION_RR, ms, sent_session.session_reports + 1);
+        assert(bad_session.session_baseline == sent_session.session_baseline);
+        sample local_session = call(&a, SESSION_MESSAGE, ms, 1);
+        assert(local_session.unsent == sent_session.unsent + 1 &&
+            local_session.session_unsent == sent_session.session_unsent + 1);
+        sent_session = call(&a, SESSION_MESSAGE, ms, 0);
+        (void)call(&b, WAIT_SESSION_RX, ms, sent_session.session_next - 1);
+        (void)call(&b, SESSION_REPORT, ms, 0);
+        sample good_session = call(&a, WAIT_SESSION_RR, ms, bad_session.session_reports + 1);
+        assert(good_session.session_baseline == sent_session.session_next - 1);
+        assert(atomic_load(&batch_refusals) == 2);
+        (void)call(&a, PUBLISH, ms, 0);
+        fipsd_control_provider provider = fipsd_node_handlers_provider(a.h);
+        GoRefPtr snapshot = provider.acquire(provider.user);
+        const fipsd_control_snapshot *view = snapshot.ptr;
+        assert(view);
+        const json_t *ll = json_object_get(json_array_get(view->mmp_peers, 0), "link_layer");
+        const json_t *sl = json_object_get(json_array_get(view->mmp_sessions, 0), "session_layer");
+        assert(json_integer_value(json_object_get(ll, "unsent_frames")) == 3);
+        assert(json_integer_value(json_object_get(sl, "unsent_frames")) == 1);
+        go_refptr_release(&snapshot);
+        puts("local send refusals and overclaim: link, STP, and nested session accounting");
+        goto cleanup;
+    }
     assert(call(&a, TICK, 999, 0).sent == acked.sent);
     assert(call(&a, TICK, 30000, 0).sent == acked.sent);
     puts("acked: no resend at +499 ms (500 ms floor), or at +29500 ms");
@@ -269,7 +410,10 @@ int main(int argc, char **argv)
         assert(call(&a, TICK, 93500, 0).sent == timeout.sent);
         assert(call(&a, TICK, 180000, 0).sent == timeout.sent);
         puts("unverified retry at 63500 ms (+30 s); budgets exhausted: no further resend through 180000 ms");
+
+
     }
+cleanup:
     fipsd_runtime_shutdown(rt); assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     fipsd_runtime_destroy(rt); destroy(&a); destroy(&b); fipsd_loopback_network_destroy(net);
     return 0;

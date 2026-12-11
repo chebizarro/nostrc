@@ -378,7 +378,7 @@ static void the_mtu_warning_is_given_once_per_peering_and_again_after_the_peer_i
 static fips_bloom_link_evidence link_no(uint64_t epoch,uint64_t next) { return (fips_bloom_link_evidence){.epoch=epoch,.next_counter=next}; }
 static fips_bloom_link_evidence link_rr(uint64_t epoch,uint64_t next,uint64_t h,uint64_t r,uint32_t o)
 {
-    return (fips_bloom_link_evidence){epoch,next,true,{h,r,o}};
+    return (fips_bloom_link_evidence){epoch,next,true,{h,r,o,0}};
 }
 typedef struct track { fips_bloom_peer *p; uint8_t content; uint64_t counter; } track;
 static track track_new(void) { reset(); fips_bloom_peer *p=peer(1); p->pending=false; return (track){p,1,0}; }

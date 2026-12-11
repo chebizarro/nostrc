@@ -137,9 +137,10 @@ static void effect(void *c, const fips_rekey_output *o, const uint8_t *plaintext
         fipsd_dp_link_moved(h, x->rec);
     switch (o->kind) {
     case FIPS_REKEY_OUT_Deliver:
-        if (x->result) { x->result->delivered = true; x->result->begin = o->begin; x->result->end = o->end; }
-        if (x->ext) { x->session_installed = x->session_installed; }
-        if (x->entry && x->result) { x->result->delivered = true; x->result->begin = o->begin; x->result->end = o->end; }
+        if (x->result) {
+            x->result->delivered = true; x->result->begin = o->begin; x->result->end = o->end;
+            x->result->epoch = o->tag; x->result->counter = o->frame_counter;
+        }
         (void)len; break;
     case FIPS_REKEY_OUT_Bind:
         if (x->rec) hs_index_bind(h, &x->rec->addr, o->transport, o->index);
@@ -201,7 +202,11 @@ static fips_status prompt_worker(void *c, fips_rekey *m, fips_instant now, const
         transport = info->transport; to = x->arrival ? x->arrival : &info->addr;
     }
     bool ok = fipsd_dp_seal(x->h, x->rec, x->entry, &p.sealed, p.plaintext.bytes,
-        p.plaintext.len, true, transport, to, false);
+        p.plaintext.len, true, transport, to, false, NULL);
+    if (!ok) {
+        if (x->rec) hs_mmp_link_unsent(x->h, x->rec, p.sealed.tag, p.sealed.counter);
+        else if (x->entry) hs_mmp_session_unsent(x->h, &x->entry->peer, p.sealed.tag, p.sealed.counter);
+    }
     fips_rekey_sealed_prompt_clear(&p);
     return ok ? FIPS_OK : FIPS_ERR_RANGE;
 }
@@ -266,9 +271,8 @@ bool hs_link_send_to(handlers *h, peer_rec *rec, fips_transport_id transport, co
 {
     return fipsd_dp_link_send(h, rec, transport, to, message, len);
 }
-void hs_link_message(handlers *h, peer_rec *rec, fipsd_transport *t, const fips_transport_addr *from, uint32_t timestamp_ms, const uint8_t *message, size_t len)
+void hs_link_message(handlers *h, peer_rec *rec, fipsd_transport *t, const fips_transport_addr *from, uint64_t epoch, const uint8_t *message, size_t len)
 {
-    (void)timestamp_ms;
     if (!len) return;
     fips_link_message_type type;
     if (fips_link_message_type_from_u8(message[0], &type, NULL) != FIPS_OK) { ++h->counters.frames_dropped; return; }
@@ -280,7 +284,7 @@ void hs_link_message(handlers *h, peer_rec *rec, fipsd_transport *t, const fips_
     switch (type) {
     case FIPS_LINK_SessionDatagram: hs_session_datagram_received(h, rec, body, body_len); break;
     case FIPS_LINK_SenderReport:
-    case FIPS_LINK_ReceiverReport: hs_mmp_report_received(h, rec, type, body, body_len); break;
+    case FIPS_LINK_ReceiverReport: hs_mmp_report_received(h, rec, epoch, type, body, body_len); break;
     case FIPS_LINK_TreeAnnounce: hs_tree_announce_received(h, rec, body, body_len); break;
     case FIPS_LINK_FilterAnnounce: hs_bloom_filter_received(h, rec, body, body_len); break;
     case FIPS_LINK_LookupRequest: hs_lookup_request_received(h, rec, body, body_len); break;
@@ -370,7 +374,7 @@ static bool session_execute(handlers *h, fips_session_entry *entry, const uint8_
         }
         if (r.end - r.begin <= sizeof h->msg_buf) {
             memcpy(h->msg_buf, input + r.begin, r.end - r.begin);
-            hs_session_message(h, entry, h->msg_buf, r.end - r.begin);
+            hs_session_message(h, entry, r.epoch, r.counter, h->msg_buf, r.end - r.begin);
         }
     }
     if (x.session_teardown && entry->occupied) {

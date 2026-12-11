@@ -39,7 +39,7 @@ implemented path messages; it does not assign new codes.
 | Per-frame rekey / IPv6 | I | `0b1f3ea8` caches the peer address when accepting a bond; ported with coverage at establishment and the FSP claimed-to-key transitions. `de8e7cd6` uses fixed epoch trial order, branch-local grace/tie-break, borrowed receive buffers, field accessors, narrow tag locking and a steady-frame entry with the same judge. C already uses fixed trial order and caller-owned buffers; no alternate C steady-frame judge or host-side rewrite is included. `62a10e76` removes adapter per-packet work without changing traffic policy. |
 | Peering, retries, restart, redial and standby | B | `905eb452`, `5a0dc289`, `51fb3902`, `d59122aa`, `ccf2198b`: authenticated first-frame proof gates replacement; cross-redial follows direction tie-break; failed retry rounds and listener lifetime change; slow standby may learn RTT and recover. The final watch covers codecs, not these outcomes. See `nostrc-f12v2.8` and `nostrc-qtpj9`. |
 | Redial-swap-loop | B | `96546e2a`/`bfbc1c4b`: fourth same-epoch split-session swap in 10 min trips: no readable session frame and directly attributable unreadable traffic after 5 s. `a1ad22cd`/`01d942b6`: sixth alternating-transport swap in 10 min also trips, even with no session frames. A trip rejects that proof, disconnects held and candidate links and bars the peer's dials and handshakes; 30 min escalating to 8 h for repeat bars. Alternation is against installed/acknowledged paths and transport, not source address. `10f1f62d`: `show_acl.barred`, `unbar`, `fipsctl acl show/unbar`; clearing an active bar retains its escalation history. No new mesh message. The model and executor/control work belong to S and Q (`nostrc-qtpj9.7`). |
-| RTT, MMP, bloom, STP | B | `66649792` ports the -1 ms quantization case to C's existing sub-ms counter; -2 ms/overflow still count as bad echoes. `a5a272e8` requires the host's epoch-specific next send counter and failed-send notifications to reject overclaims and avoid classing unsent frames as path/announce losses. Not a wire-layout change; coordinated core/host port tracked under `nostrc-f66sr.13.2`. `e0b13d9e` counts already-rejected bloom classes separately; C already reports `non_v1`. |
+| RTT, MMP, bloom, STP | B | `66649792` ports the -1 ms quantization case to C's existing sub-ms counter; -2 ms/overflow still count as bad echoes. `a5a272e8` requires the host's epoch-specific next send counter and failed-send notifications to reject overclaims and avoid classing unsent frames as path/announce losses. Ported in core and host under `nostrc-f66sr.13.2` (see below); no wire-layout change. `e0b13d9e` counts already-rejected bloom classes separately; C already reports `non_v1`. |
 | Timing and routing | B | `5d78e6d5` and `3b864856` use monotonic ages/expiry for coord/rate/quorum/cache/lookup. `d585ec3e` changes host lookup retry spacing and warning/failure classification, not packets; its TreeAnnounce warning is once per peering. `c3b8d69a`/ `49ae3ed1` change silent-parent removal and declaration stamping. `773bc0ea` changes ownership when a probe ends; established probe-created sessions survive to idle expiry. Host parity is not implied by the core pin. |
 | Local native/control | B | `bbf9f1e5` requires persistent test identities to be provisioned in per-node `fips.key` files. `d8b9d647` refuses malformed local JSON and unknown native parameters and bounds datagrams by path MTU. The strict parser exposes a macOS/FreeBSD client mismatch; see verification below. `5acbe047` adds `show_status.published_at_ms` from the last published snapshot (not the query time); lifecycle owns its source. `b2fbad2e` ends local sockets with RX-loop lifetime. These are host contracts, not mesh fields. |
 | Nostr | W/B/I | `81aa7e67` replaces Nostr event/seal/wrap construction and SDK plumbing; conservatively wire-affecting for the Nostr signing path, not a new kind/schema or mesh encoding. FRC vectors and immutable deployed v0.44 captures remain the evidence for compatible examples, not an exhaustive cross-product. `3812720b`, `86d0ae95`, `dfa474f9`, `ef37df26`, and `6f589db1` change signature/admission policy, endpoint bounds/resolution, and traversal acceptance without changing formats. Remaining host parity is tracked separately. |
@@ -161,6 +161,33 @@ Build/test logs are retained beside the daemon in
 `Darwin-arm64/qualification/pin-tests/`. The outstanding parity/qualification
 work is tracked in `nostrc-f66sr.13.1`–`.3`, `nostrc-f12v2.8` and
 `nostrc-qtpj9`, not marked as a green gate.
+
+### MMP send accounting (`nostrc-f66sr.13.2`)
+
+The host bounds a ReceiverReport by the current send epoch's next nonce,
+not its lifetime packet or byte totals. Stale and overclaim reports do not
+replace the baseline used for loss, ETX, Bloom or STP. Authenticated
+deliveries carry their epoch and counter; a draining epoch does not update
+the current epoch's receiver.
+
+A local send refusal after nonce reservation is recorded on the dispatcher.
+Worker sends reuse their existing completion and each UDP datagram's result
+(including partial batches). Locally originated session frames carry their
+session reservation into the outer link send, so its failure can charge
+both layers independently. Already-retired epochs do not affect current
+metrics. Pre-reservation refusal and inbound kernel drops are not unsent
+frames. The bounded ledger holds up to 4,096 counters per MMP state, as in
+Rust; late or excess entries increment `show_mmp.unsent_frames` but are not
+subtracted retroactively. Rekey clears the ledger, not the lifetime total.
+Bloom continues to commit its own delivery tracking only on successful
+transport completion; a failed send remains pending. STP tracks submitted
+announcements and marks its own failed nonce before the next check.
+
+No oracle vector regeneration: the differential MMP cases exercise the
+unchanged report encodings. The pinned Rust generator revision is unchanged.
+Version decision: **libfips-core 0.1.0 Unreleased** (host API and layout),
+**fipsd 0.1.1** (parity fix and additive metric, folded into the pending
+patch); no new tag.
 
 ### Native framing follow-up (`nostrc-f66sr.13.1`)
 

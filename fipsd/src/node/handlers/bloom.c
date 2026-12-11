@@ -63,10 +63,19 @@ void hs_bloom_filter_received(handlers *h, peer_rec *rec, const uint8_t *body, s
     }
     free(a);
 }
+static fips_bloom_link_evidence bloom_evidence(const fips_mmp_link_evidence *ev)
+{
+    return (fips_bloom_link_evidence){.epoch = ev->epoch, .next_counter = ev->next_counter,
+        .has_rr = ev->has_rr, .rr = {ev->rr.highest, ev->rr.received, ev->rr.reordered, ev->rr.unsent}};
+}
 void hs_bloom_refresh(handlers *h, fips_instant now, bool force_all)
 {
     (void)now;
     if (force_all) fips_bloom_state_mark_all(&h->bloom);
+    for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
+        peer_rec *rec = &h->recs[i];
+        if (rec->used) hs_bloom_rr(h, rec);
+    }
     if (fips_bloom_state_take_inbound_change(&h->bloom)) fips_bloom_state_mark_changed(&h->bloom, NULL);
     fips_bloom_actions actions = {h->bloom_actions, 0, h->cfg.peer_capacity + 1};
     uint64_t now_ms = hs_now_ms(h);
@@ -98,9 +107,10 @@ void hs_bloom_complete(handlers *h, peer_rec *rec, const fips_bloom_action *a,
     fips_bloom_peer *p = fips_bloom_state_peer(&h->bloom, &rec->addr);
     if (!p) return;
     if (sent) {
-        fips_bloom_link_evidence evidence = {.epoch = epoch, .next_counter = counter + 1,
-            .has_rr = rec->evidence.epoch == epoch && rec->evidence.has_rr,
-            .rr = {rec->evidence.rr.highest, rec->evidence.rr.received, rec->evidence.rr.reordered}};
+        fips_mmp_link_evidence ev;
+        if (!hs_mmp_link_evidence(rec, &ev) || ev.epoch != epoch)
+            ev = (fips_mmp_link_evidence){.epoch = epoch, .next_counter = counter + 1};
+        fips_bloom_link_evidence evidence = bloom_evidence(&ev);
         fips_bloom_actions more = {NULL, 0, 0};
         (void)fips_bloom_state_sent(&h->bloom, p, a,
             (fips_bloom_send_outcome){.result = FIPS_BLOOM_SEND_ACCEPTED}, counter,
@@ -121,9 +131,9 @@ void hs_bloom_complete(handlers *h, peer_rec *rec, const fips_bloom_action *a,
 void hs_bloom_rr(handlers *h, peer_rec *rec)
 {
     fips_bloom_peer *p = fips_bloom_state_peer(&h->bloom, &rec->addr);
-    if (!p) return;
-    fips_bloom_link_evidence evidence = {.epoch = rec->evidence.epoch, .next_counter = rec->evidence.next_counter,
-        .has_rr = rec->evidence.has_rr, .rr = {rec->evidence.rr.highest, rec->evidence.rr.received, rec->evidence.rr.reordered}};
+    fips_mmp_link_evidence ev;
+    if (!p || rec->bloom_inflight || !hs_mmp_link_evidence(rec, &ev)) return;
+    fips_bloom_link_evidence evidence = bloom_evidence(&ev);
     (void)fips_bloom_peer_check_announce(&h->bloom, p, &evidence, hs_now_ms(h));
 }
 const fips_bloom_filter *hs_bloom_peer_filter(handlers *h, const fips_node_addr *peer)

@@ -11,7 +11,7 @@ extern "C" {
 #define FIPS_MMP_DELIVERY_QUIET_MS UINT64_C(120000)
 #define FIPS_MMP_DELIVERY_UNVERIFIED_BUDGET 1u
 #define FIPS_MMP_DELIVERY_LOSS_BUDGET 3u
-typedef struct fips_mmp_rr_counters { uint64_t highest, received; uint32_t reordered; } fips_mmp_rr_counters;
+typedef struct fips_mmp_rr_counters { uint64_t highest, received; uint32_t reordered; uint64_t unsent; } fips_mmp_rr_counters;
 typedef struct fips_mmp_link_evidence { uint64_t epoch, next_counter; fips_mmp_rr_counters rr; bool has_rr; } fips_mmp_link_evidence;
 FIPS_CORE_API bool fips_mmp_link_evidence_usable_rr(const fips_mmp_link_evidence *l, fips_mmp_rr_counters *out);
 typedef enum fips_mmp_resend_reason { FIPS_MMP_Loss, FIPS_MMP_Unverified, FIPS_MMP_SessionChanged, FIPS_MMP_Timeout } fips_mmp_resend_reason;
@@ -20,7 +20,7 @@ typedef struct fips_mmp_sent_announce {
     uint64_t counter, epoch;
     fips_mmp_delivery_base base_kind;
     fips_mmp_rr_counters base;
-    bool complete, orphan;
+    bool complete, orphan, unsent;
     uint64_t at_ms;
 } fips_mmp_sent_announce;
 typedef struct fips_mmp_ack_state {
@@ -42,6 +42,7 @@ typedef struct fips_mmp_acks { uint64_t fallback_ms; fips_mmp_ack_state *peers; 
 FIPS_CORE_API void fips_mmp_acks_init(fips_mmp_acks *s, fips_mmp_ack_state *storage, size_t capacity);
 FIPS_CORE_API void fips_mmp_acks_set_fallback(fips_mmp_acks *s, uint64_t ms);
 FIPS_CORE_API fips_status fips_mmp_acks_record(fips_mmp_acks *s, fips_node_addr peer, bool fresh, uint64_t counter, const fips_mmp_link_evidence *l, uint64_t now_ms);
+FIPS_CORE_API void fips_mmp_acks_record_unsent(fips_mmp_acks *s, const fips_node_addr *peer, uint64_t epoch, uint64_t counter);
 FIPS_CORE_API bool fips_mmp_acks_check(fips_mmp_acks *s, const fips_node_addr *peer, const fips_mmp_link_evidence *l, uint64_t now_ms, fips_mmp_resend_reason *out);
 FIPS_CORE_API bool fips_mmp_acks_outstanding(const fips_mmp_acks *s, const fips_node_addr *peer, uint64_t *counter);
 FIPS_CORE_API void fips_mmp_acks_remove(fips_mmp_acks *s, const fips_node_addr *peer);

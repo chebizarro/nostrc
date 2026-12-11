@@ -143,6 +143,7 @@ static json_t *layer_json(const fips_mmp_metrics *m, bool session, bool spin_ini
     json_t *o = json_object();
     json_object_set_new(o, "loss_rate", json_real(fips_mmp_metrics_loss_rate(m)));
     json_object_set_new(o, "etx", json_real(m->etx));
+    json_object_set_new(o, "unsent_frames", json_integer((json_int_t)m->unsent_total));
     double v;
     if (session) json_object_set_new(o, "path_mtu", json_integer(path_mtu));
     else {

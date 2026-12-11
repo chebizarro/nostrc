@@ -202,6 +202,8 @@ static size_t send_run(udp_instance *u, udp_socket *s, const fipsd_udp_endpoint 
     FIPSD_PERF_END(send_start, UDP_SEND);
     return sent;
 }
+/* rc[j] describes the original frame, not the sendmmsg slot or GSO run:
+ * dataplane completions use it to account a local failure to that nonce. */
 static size_t send_batch(fipsd_transport *t, const fipsd_transport_frame *f, size_t n, int *rc)
 {
     udp_instance *u = t->user;

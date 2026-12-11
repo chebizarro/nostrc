@@ -1,18 +1,45 @@
 #include <fips/proto/mmp/metrics.h>
 #include "internal.h"
+#include <string.h>
 void fips_mmp_metrics_init(fips_mmp_metrics *s)
 { *s = (fips_mmp_metrics){.delivery_ratio_forward=1.0, .delivery_ratio_reverse=1.0, .etx=1.0}; }
 void fips_mmp_metrics_reset_for_rekey(fips_mmp_metrics *s)
 {
     s->prev_rr_cum_packets=0; s->prev_rr_cum_bytes=0; s->prev_rr_highest_counter=0;
     s->prev_rr_ecn_ce=0; s->prev_rr_reorder=0; s->prev_rr_ms=0; s->has_prev_rr=false;
+    s->unsent_len=0; s->unsent_settled=0;
     s->delivery_ratio_forward=1.0; s->prev_reverse_packets=0; s->prev_reverse_highest=0; s->has_prev_reverse=false;
 }
-bool fips_mmp_metrics_process_receiver_report(fips_mmp_metrics *s, const fips_mmp_receiver_report *rr, uint32_t timestamp, uint64_t now, fips_mmp_rr_log *log)
+/* Lower bound, or upper bound when inclusive (the end of a report span). */
+static size_t unsent_bound(const fips_mmp_metrics *s, uint64_t counter, bool inclusive)
+{
+    size_t lo=0, hi=s->unsent_len;
+    while (lo<hi) {
+        size_t mid=lo+(hi-lo)/2;
+        uint64_t c=s->unsent[mid];
+        if (c<counter || (inclusive && c==counter)) lo=mid+1;
+        else hi=mid;
+    }
+    return lo;
+}
+void fips_mmp_metrics_record_unsent(fips_mmp_metrics *s, uint64_t counter)
+{
+    ++s->unsent_total;
+    if ((s->has_prev_rr && counter<=s->prev_rr_highest_counter) || s->unsent_len==FIPS_MMP_MAX_UNSENT_HELD) return;
+    size_t at=unsent_bound(s, counter, false);
+    if (at<s->unsent_len && s->unsent[at]==counter) return;
+    memmove(s->unsent+at+1, s->unsent+at, (s->unsent_len-at)*sizeof(*s->unsent));
+    s->unsent[at]=counter; ++s->unsent_len;
+}
+bool fips_mmp_metrics_process_receiver_report(fips_mmp_metrics *s, const fips_mmp_receiver_report *rr, uint64_t next_counter, uint32_t timestamp, uint64_t now, fips_mmp_rr_log *log)
 {
     bool had_srtt=s->srtt.initialized;
     ++s->reports_seen;
     *log=(fips_mmp_rr_log){0};
+    if (rr->highest_counter>=next_counter) {
+        *log=(fips_mmp_rr_log){.kind=FIPS_MMP_RrOverclaim, .next_counter=next_counter};
+        return false;
+    }
     if (s->has_prev_rr) {
         bool regressed=rr->highest_counter<s->prev_rr_highest_counter || rr->cumulative_packets_recv<s->prev_rr_cum_packets ||
             rr->cumulative_bytes_recv<s->prev_rr_cum_bytes || rr->ecn_ce_count<s->prev_rr_ecn_ce || rr->cumulative_reorder_count<s->prev_rr_reorder;
@@ -43,8 +70,14 @@ bool fips_mmp_metrics_process_receiver_report(fips_mmp_metrics *s, const fips_mm
             }
         }
     }
+    size_t covered=unsent_bound(s, rr->highest_counter, true);
+    if (covered) {
+        s->unsent_len-=covered;
+        memmove(s->unsent, s->unsent+covered, s->unsent_len*sizeof(*s->unsent));
+        s->unsent_settled+=covered;
+    }
     if (s->has_prev_rr) {
-        uint64_t span=mmp_sub(rr->highest_counter, s->prev_rr_highest_counter);
+        uint64_t span=mmp_sub(mmp_sub(rr->highest_counter, s->prev_rr_highest_counter), covered);
         uint64_t packets=mmp_sub(rr->cumulative_packets_recv, s->prev_rr_cum_packets);
         if (span) {
             s->delivery_ratio_forward=mmp_clampd((double)packets/(double)span, 0.0, 1.0);

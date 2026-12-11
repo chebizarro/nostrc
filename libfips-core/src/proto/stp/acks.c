@@ -8,7 +8,8 @@ static bool usable(const fips_stp_link_evidence *l) {
 }
 static bool whole(const fips_stp_ack_state *a, const fips_stp_link_evidence *l) {
     return l->epoch == a->first_epoch && l->rr.highest != UINT64_MAX &&
-           l->rr.highest + 1 == l->rr.received;
+           l->rr.highest + 1 >= l->rr.received &&
+           l->rr.highest + 1 - l->rr.received == l->rr.unsent;
 }
 static void refill(fips_stp_ack_state *a, uint64_t epoch) {
     a->budget_epoch = epoch;
@@ -34,6 +35,7 @@ fips_status fips_tree_state_record_announce(fips_tree_state *s, fips_node_addr i
     a->counter = counter;
     a->epoch = l->epoch;
     a->orphan = false;
+    a->unsent = false;
     a->at_ms = stp_ms(s->flap.origin, now);
     a->sent = true;
     if (usable(l) && l->rr.highest < counter) {
@@ -48,11 +50,12 @@ fips_status fips_tree_state_record_announce(fips_tree_state *s, fips_node_addr i
 }
 /* -1 ambiguous, 0 loss, 1 delivered. Checked subtraction rejects session resets. */
 static int delivered(const fips_stp_ack_state *a, fips_stp_rr_counters rr) {
-    uint64_t r0 = 0, o0 = 0, span;
+    uint64_t r0 = 0, o0 = 0, u0 = 0, span;
     bool complete = true;
     if (a->base_kind == 1) {
         r0 = a->base.received;
         o0 = a->base.reordered;
+        u0 = a->base.unsent;
         complete = a->complete;
         if (rr.highest < a->base.highest)
             return -1;
@@ -65,6 +68,9 @@ static int delivered(const fips_stp_ack_state *a, fips_stp_rr_counters rr) {
         return -1;
     if (rr.received < r0 || rr.reordered < o0)
         return -1;
+    if (rr.unsent < u0 || span < rr.unsent - u0)
+        return -1;
+    span -= rr.unsent - u0;
     uint64_t got = rr.received - r0, reordered = rr.reordered - o0;
     if (got < reordered)
         return -1;
@@ -72,6 +78,14 @@ static int delivered(const fips_stp_ack_state *a, fips_stp_rr_counters rr) {
     if (got < span)
         return 0;
     return sure == span || (complete && got == span) ? 1 : -1;
+}
+void fips_tree_state_record_unsent(fips_tree_state *s, fips_node_addr id, uint64_t epoch, uint64_t counter) {
+    fips_stp_peer *p = (fips_stp_peer *)fips_tree_state_peer(s, id);
+    if (!p)
+        return;
+    fips_stp_ack_state *a = &p->ack;
+    if (a->sent && !a->orphan && a->epoch == epoch && a->counter == counter)
+        a->unsent = true;
 }
 bool fips_tree_state_check_announce(fips_tree_state *s, fips_node_addr id,
                                     const fips_stp_link_evidence *l, fips_instant now,
@@ -85,13 +99,18 @@ bool fips_tree_state_check_announce(fips_tree_state *s, fips_node_addr id,
         refill(a, l->epoch);
     if (a->epoch != l->epoch) {
         a->orphan = true;
+        a->unsent = false;
         a->epoch = l->epoch;
         a->base_kind = 0;
         a->at_ms = ms;
     }
     bool has = usable(l), due = ms >= sat_add(a->at_ms, s->fallback_ms);
     fips_stp_resend_reason reason;
-    if (!a->base_kind && has) {
+    if (a->unsent) {
+        if (!a->loss_left && !due)
+            return false;
+        reason = a->loss_left ? FIPS_STP_Loss : FIPS_STP_Timeout;
+    } else if (!a->base_kind && has) {
         if (!a->orphan && l->rr.highest < a->counter) {
             a->base_kind = 1;
             a->base = l->rr;

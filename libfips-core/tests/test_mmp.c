@@ -20,7 +20,7 @@ static fips_mmp_receiver_report rr(uint64_t highest, uint64_t packets, uint64_t 
         .cumulative_bytes_recv=bytes, .timestamp_echo=echo, .dwell_time=dwell, .jitter=jitter};
 }
 static fips_mmp_rr_log process(fips_mmp_metrics *s, fips_mmp_receiver_report report, uint32_t ts, uint64_t now)
-{ fips_mmp_rr_log log; fips_mmp_metrics_process_receiver_report(s, &report, ts, now, &log); return log; }
+{ fips_mmp_rr_log log; fips_mmp_metrics_process_receiver_report(s, &report, UINT64_MAX, ts, now, &log); return log; }
 static void check_same_report(const fips_mmp_receiver_report *a, const fips_mmp_receiver_report *b)
 {
     uint8_t x[68], y[68]; fips_writer w;
@@ -231,10 +231,10 @@ static void metrics_cycles(void)
     double value=999; CHECK(!fips_mmp_metrics_srtt_ms(&m,&value)); CHECK(value==999);
     CHECK(!fips_mmp_metrics_smoothed_etx(&m,&value)); CHECK(!fips_mmp_metrics_smoothed_loss(&m,&value)); CHECK(!fips_mmp_metrics_quality_index(&m,&value));
     fips_mmp_receiver_report a=rr(10,10,5000,1000,5,0), b=rr(20,18,14000,1100,5,0);
-    CHECK(fips_mmp_metrics_process_receiver_report(&m,&a,1050,0,&log)); CHECK(log.kind==FIPS_MMP_RrRttSample && log.rtt_ms==45 && log.srtt_ms==0);
+    CHECK(fips_mmp_metrics_process_receiver_report(&m,&a,UINT64_MAX,1050,0,&log)); CHECK(log.kind==FIPS_MMP_RrRttSample && log.rtt_ms==45 && log.srtt_ms==0);
     CHECK(fips_mmp_metrics_srtt_ms(&m,&value) && value==45);
     CHECK(m.reports_seen==1 && m.rtt_samples==1 && m.has_last_rtt && m.last_rtt_ms==45 && m.rtt_zero==0 && m.rtt_arith_fail==0);
-    CHECK(!fips_mmp_metrics_process_receiver_report(&m,&b,1150,1000,&log));
+    CHECK(!fips_mmp_metrics_process_receiver_report(&m,&b,UINT64_MAX,1150,1000,&log));
     CHECK(fips_mmp_metrics_loss_rate(&m)>0 && m.goodput_bps==9000);
     fips_mmp_metrics saved=m;
     CHECK(process(&m,b,6000,5000).kind==FIPS_MMP_RrStale); CHECK(m.srtt.srtt_us==saved.srtt.srtt_us && m.goodput_bps==saved.goodput_bps);
@@ -802,11 +802,11 @@ static void delivery(void)
     fips_mmp_acks_init(&a,storage,2); CHECK(!fips_mmp_acks_outstanding(&a,&peer,&counter) && counter==999);
     CHECK(!fips_mmp_acks_check(&a,&peer,&link,0,&reason));
     CHECK(fips_mmp_acks_record(&a,peer,true,5,&link,0)==FIPS_OK); CHECK(fips_mmp_acks_outstanding(&a,&peer,&counter) && counter==5);
-    link.has_rr=true; link.rr=(fips_mmp_rr_counters){5,6,0};
+    link.has_rr=true; link.rr=(fips_mmp_rr_counters){5,6,0,0};
     CHECK(!fips_mmp_acks_check(&a,&peer,&link,0,&reason)); CHECK(!fips_mmp_acks_outstanding(&a,&peer,&counter));
     /* Zero base loss; bounded lineage losses, with backoff independent of fresh. */
     link.has_rr=false; CHECK(fips_mmp_acks_record(&a,peer,true,5,&link,0)==FIPS_OK);
-    link.has_rr=true; link.rr=(fips_mmp_rr_counters){5,5,0};
+    link.has_rr=true; link.rr=(fips_mmp_rr_counters){5,5,0,0};
     CHECK(fips_mmp_acks_check(&a,&peer,&link,0,&reason) && reason==FIPS_MMP_Loss);
     CHECK(!fips_mmp_acks_check(&a,&peer,&link,999,&reason));
     CHECK(fips_mmp_acks_check(&a,&peer,&link,1000,&reason) && reason==FIPS_MMP_Loss);
@@ -816,33 +816,33 @@ static void delivery(void)
     CHECK(fips_mmp_acks_check(&a,&peer,&link,30000,&reason) && reason==FIPS_MMP_Timeout);
     CHECK(!fips_mmp_acks_check(&a,&peer,&link,300000,&reason));
     /* First session whole counted base: reorder receipts may still prove delivery. */
-    fips_mmp_acks_init(&a,storage,2); link.rr=(fips_mmp_rr_counters){2,3,0};
-    CHECK(fips_mmp_acks_record(&a,peer,true,5,&link,0)==FIPS_OK); link.rr=(fips_mmp_rr_counters){5,6,1};
+    fips_mmp_acks_init(&a,storage,2); link.rr=(fips_mmp_rr_counters){2,3,0,0};
+    CHECK(fips_mmp_acks_record(&a,peer,true,5,&link,0)==FIPS_OK); link.rr=(fips_mmp_rr_counters){5,6,1,0};
     CHECK(!fips_mmp_acks_check(&a,&peer,&link,0,&reason)); CHECK(!fips_mmp_acks_outstanding(&a,&peer,&counter));
     /* Holed base + old reorders is ambiguous, not an ACK. */
-    link.rr=(fips_mmp_rr_counters){2,2,0}; CHECK(fips_mmp_acks_record(&a,peer,true,5,&link,0)==FIPS_OK);
-    link.rr=(fips_mmp_rr_counters){5,5,1}; CHECK(!fips_mmp_acks_check(&a,&peer,&link,0,&reason)); CHECK(fips_mmp_acks_outstanding(&a,&peer,&counter));
-    link.rr=(fips_mmp_rr_counters){6,7,1}; CHECK(!fips_mmp_acks_check(&a,&peer,&link,0,&reason)); CHECK(!fips_mmp_acks_outstanding(&a,&peer,&counter));
+    link.rr=(fips_mmp_rr_counters){2,2,0,0}; CHECK(fips_mmp_acks_record(&a,peer,true,5,&link,0)==FIPS_OK);
+    link.rr=(fips_mmp_rr_counters){5,5,1,0}; CHECK(!fips_mmp_acks_check(&a,&peer,&link,0,&reason)); CHECK(fips_mmp_acks_outstanding(&a,&peer,&counter));
+    link.rr=(fips_mmp_rr_counters){6,7,1,0}; CHECK(!fips_mmp_acks_check(&a,&peer,&link,0,&reason)); CHECK(!fips_mmp_acks_outstanding(&a,&peer,&counter));
     /* New epoch or impossible RR: no usable evidence. Unknown can adopt a
      * noncovering report, but an orphan can never be checked in the new epoch. */
     link.has_rr=false; CHECK(fips_mmp_acks_record(&a,peer,true,5,&link,0)==FIPS_OK); link.epoch=2;
-    CHECK(!fips_mmp_acks_check(&a,&peer,&link,100,&reason)); link.has_rr=true; link.rr=(fips_mmp_rr_counters){2,100,0};
+    CHECK(!fips_mmp_acks_check(&a,&peer,&link,100,&reason)); link.has_rr=true; link.rr=(fips_mmp_rr_counters){2,100,0,0};
     CHECK(fips_mmp_acks_check(&a,&peer,&link,101,&reason) && reason==FIPS_MMP_SessionChanged);
     CHECK(!fips_mmp_acks_check(&a,&peer,&link,200000,&reason));
     CHECK(fips_mmp_acks_record(&a,peer,true,5,&link,200000)==FIPS_OK); /* noncovering base */
-    link.rr=(fips_mmp_rr_counters){5,103,0}; CHECK(!fips_mmp_acks_check(&a,&peer,&link,200000,&reason)); CHECK(!fips_mmp_acks_outstanding(&a,&peer,&counter));
+    link.rr=(fips_mmp_rr_counters){5,103,0,0}; CHECK(!fips_mmp_acks_check(&a,&peer,&link,200000,&reason)); CHECK(!fips_mmp_acks_outstanding(&a,&peer,&counter));
     /* No RR on later epoch yields unknown; later noncovering RR becomes base. */
     link.has_rr=false; CHECK(fips_mmp_acks_record(&a,peer,true,8,&link,200000)==FIPS_OK);
-    link.has_rr=true; link.rr=(fips_mmp_rr_counters){5,103,0}; CHECK(!fips_mmp_acks_check(&a,&peer,&link,200001,&reason));
-    link.rr=(fips_mmp_rr_counters){8,106,0}; CHECK(!fips_mmp_acks_check(&a,&peer,&link,200002,&reason)); CHECK(!fips_mmp_acks_outstanding(&a,&peer,&counter));
+    link.has_rr=true; link.rr=(fips_mmp_rr_counters){5,103,0,0}; CHECK(!fips_mmp_acks_check(&a,&peer,&link,200001,&reason));
+    link.rr=(fips_mmp_rr_counters){8,106,0,0}; CHECK(!fips_mmp_acks_check(&a,&peer,&link,200002,&reason)); CHECK(!fips_mmp_acks_outstanding(&a,&peer,&counter));
     /* Unknown covering report gets one Unverified, not a forged ACK. */
     CHECK(fips_mmp_acks_record(&a,peer,true,8,&link,300000)==FIPS_OK);
     CHECK(fips_mmp_acks_check(&a,&peer,&link,320000,&reason) && reason==FIPS_MMP_Unverified);
     CHECK(fips_mmp_acks_record(&a,peer,false,8,&link,320000)==FIPS_OK);
     CHECK(!fips_mmp_acks_check(&a,&peer,&link,500000,&reason));
     /* RR highest >= next_counter is from a different session; fallback only. */
-    fips_mmp_acks_init(&a,storage,2); link=(fips_mmp_link_evidence){.epoch=1,.next_counter=10,.has_rr=true,.rr={10,11,0}};
-    fips_mmp_rr_counters sentinel={42,42,42}; CHECK(!fips_mmp_link_evidence_usable_rr(&link,&sentinel) && sentinel.highest==42);
+    fips_mmp_acks_init(&a,storage,2); link=(fips_mmp_link_evidence){.epoch=1,.next_counter=10,.has_rr=true,.rr={10,11,0,0}};
+    fips_mmp_rr_counters sentinel={42,42,42,0}; CHECK(!fips_mmp_link_evidence_usable_rr(&link,&sentinel) && sentinel.highest==42);
     CHECK(fips_mmp_acks_record(&a,peer,true,5,&link,0)==FIPS_OK); CHECK(!fips_mmp_acks_check(&a,&peer,&link,29999,&reason));
     CHECK(fips_mmp_acks_check(&a,&peer,&link,30000,&reason) && reason==FIPS_MMP_Timeout);
     CHECK(fips_mmp_acks_record(&a,peer2,true,5,&link,0)==FIPS_OK);
@@ -954,10 +954,57 @@ static void reset_field_inventory(void)
         CHECK(a.mode==before.mode && a.log_interval_ms==before.log_interval_ms && a.has_last_log && a.last_log_ms==before.last_log_ms);
     }
 }
+static void bounded_reports_and_unsent(void)
+{
+    fips_mmp_metrics m;
+    fips_mmp_metrics_init(&m);
+    fips_mmp_rr_log log;
+    fips_mmp_receiver_report r=rr(1,101,10100,0,0,0);
+    (void)fips_mmp_metrics_process_receiver_report(&m,&r,2,0,0,&log);
+    CHECK(m.has_prev_rr && m.prev_rr_highest_counter==1 && m.prev_rr_cum_packets==101);
+    fips_mmp_metrics_record_unsent(&m,4);
+    fips_mmp_metrics_record_unsent(&m,2); /* worker results may arrive out of order */
+    fips_mmp_metrics saved=m;
+    r=rr(6,999,99999,5,0,0);
+    (void)fips_mmp_metrics_process_receiver_report(&m,&r,6,15,1000,&log);
+    CHECK(log.kind==FIPS_MMP_RrOverclaim && log.next_counter==6 && m.reports_seen==2);
+    CHECK(m.prev_rr_highest_counter==saved.prev_rr_highest_counter && m.unsent_len==2 && !m.srtt.initialized);
+
+    r=rr(3,102,10200,0,0,0);
+    (void)fips_mmp_metrics_process_receiver_report(&m,&r,6,0,1000,&log);
+    CHECK(m.unsent_settled==1 && m.unsent_len==1 && m.unsent[0]==4);
+    CHECK(fips_mmp_metrics_loss_rate(&m)==0.0 && m.etx==1.0);
+    r=rr(6,103,10300,0,0,0); /* one local gap, one real loss, one delivery */
+    (void)fips_mmp_metrics_process_receiver_report(&m,&r,7,0,2000,&log);
+    CHECK(m.unsent_settled==2 && m.unsent_len==0);
+    CHECK(fips_mmp_metrics_loss_rate(&m)==0.5 && m.etx==2.0);
+    fips_mmp_metrics_record_unsent(&m,5); /* arrived after the covered report */
+    fips_mmp_metrics_record_unsent(&m,7);
+    CHECK(m.unsent_total==4 && m.unsent_settled==2 && m.unsent_len==1);
+    fips_mmp_metrics_reset_for_rekey(&m);
+    CHECK(m.unsent_total==4 && m.unsent_settled==0 && m.unsent_len==0 && !m.has_prev_rr);
+
+    fips_mmp_ack_state storage[1];
+    fips_mmp_acks a;
+    fips_mmp_acks_init(&a,storage,1);
+    fips_node_addr peer={{0}};
+    fips_mmp_link_evidence l={.epoch=1,.next_counter=3};
+    CHECK(fips_mmp_acks_record(&a,peer,true,1,&l,0)==FIPS_OK);
+    fips_mmp_acks_record_unsent(&a,&peer,2,1);
+    fips_mmp_resend_reason reason;
+    uint64_t counter;
+    CHECK(!fips_mmp_acks_check(&a,&peer,&l,0,&reason) && fips_mmp_acks_outstanding(&a,&peer,&counter));
+    l.has_rr=true; l.rr=(fips_mmp_rr_counters){2,2,0,1};
+    CHECK(!fips_mmp_acks_check(&a,&peer,&l,0,&reason) && !fips_mmp_acks_outstanding(&a,&peer,&counter));
+    l.has_rr=false;
+    CHECK(fips_mmp_acks_record(&a,peer,true,1,&l,0)==FIPS_OK);
+    fips_mmp_acks_record_unsent(&a,&peer,1,1);
+    CHECK(fips_mmp_acks_check(&a,&peer,&l,0,&reason) && reason==FIPS_MMP_Loss);
+}
 int main(void)
 {
     RUN(algorithms); RUN(modes_and_sender); RUN(receiver_cycles_and_gaps); RUN(timing_owd_reorder);
-    RUN(metrics_cycles); RUN(etx_once_per_report); RUN(decisions); RUN(path_mtu_flow); RUN(wire_codecs);
+    RUN(metrics_cycles); RUN(bounded_reports_and_unsent); RUN(etx_once_per_report); RUN(decisions); RUN(path_mtu_flow); RUN(wire_codecs);
     RUN(reset_and_spin); RUN(arithmetic_pins); RUN(delivery); RUN(bounded_initialization); RUN(reset_field_inventory);
     printf("MMP: %u behavioral groups, %u assertions\n",groups,assertions); return 0;
 }

@@ -873,7 +873,7 @@ static int test_tree_announce_validate_semantics_rejects_root_with_ancestors(voi
 /* acks.rs receiver report lineage tests. */
 static fips_stp_link_evidence link_ev(uint64_t epoch, uint64_t next, bool has, uint64_t h,
                                       uint64_t received, uint32_t reordered) {
-    return (fips_stp_link_evidence){epoch, next, has, {h, received, reordered}};
+    return (fips_stp_link_evidence){epoch, next, has, {h, received, reordered, 0}};
 }
 static void send_ack(uint64_t seq, uint64_t counter, fips_stp_link_evidence l, uint64_t ms) {
     if (fips_tree_state_record_announce(s, A(1), seq, counter, &l, at(ms)) != FIPS_OK)

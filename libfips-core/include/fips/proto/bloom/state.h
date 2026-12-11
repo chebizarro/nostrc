@@ -10,7 +10,7 @@ extern "C" {
 #define FIPS_BLOOM_UNVERIFIED_BUDGET 1u
 /* MMP value snapshot, not an MMP implementation. The shell supplies counters
  * after sending and the latest authenticated receiver report. */
-typedef struct fips_bloom_rr { uint64_t highest, received; uint32_t reordered; } fips_bloom_rr;
+typedef struct fips_bloom_rr { uint64_t highest, received; uint32_t reordered; uint64_t unsent; } fips_bloom_rr;
 typedef struct fips_bloom_link_evidence {
     uint64_t epoch, next_counter;
     bool has_rr;
@@ -25,7 +25,7 @@ typedef struct fips_bloom_ack {
     uint64_t first_epoch, budget_epoch, counter, epoch, at_ms, resent_ms;
     fips_bloom_rr base_rr;
     uint8_t base, level, unverified_left, loss_left;
-    bool initialized, outstanding, orphan, base_complete, has_resent;
+    bool initialized, outstanding, orphan, unsent, base_complete, has_resent;
 } fips_bloom_ack;
 typedef struct fips_bloom_peer {
     fips_node_addr addr;
@@ -99,6 +99,7 @@ FIPS_CORE_API bool fips_bloom_peer_warn_echo(fips_bloom_peer *p, uint64_t now_ms
 FIPS_CORE_API bool fips_bloom_peer_warn_mtu(fips_bloom_peer *p);
 /* Record delivery BEFORE record_filter, exactly as upstream. */
 FIPS_CORE_API void fips_bloom_peer_record_announce(fips_bloom_peer *p, const fips_bloom_filter *f, uint64_t counter, const fips_bloom_link_evidence *link, uint64_t now_ms);
+FIPS_CORE_API void fips_bloom_peer_record_unsent(fips_bloom_peer *p, uint64_t epoch, uint64_t counter);
 FIPS_CORE_API fips_bloom_resend fips_bloom_peer_check_announce(fips_bloom_state *s, fips_bloom_peer *p, const fips_bloom_link_evidence *link, uint64_t now_ms);
 /* Accepted inbound replaces the previous filter, marks a deferred recompute.
  * Duplicate/old sequences change nothing. Policy refusals append a REFUSED

@@ -84,6 +84,18 @@ static void bloom_result(handlers *h, peer_rec *rec, const fipsd_dp_packet *p,
     if (fips_filter_announce_decode(&rd, &a->announce, NULL) == FIPS_OK)
         hs_bloom_complete(h, rec, a, sent, p->tag, j->counter);
 }
+/* All asynchronous send failures return to the dispatcher in the existing
+ * completion. UDP supplies a per-frame status even for sendmmsg/GSO;
+ * never infer which nonce was dropped from the aggregate batch count. */
+static void send_unsent(handlers *h, peer_rec *rec, const fipsd_dp_packet *p)
+{
+    if (p->session) hs_mmp_session_unsent(h, &p->peer, p->tag, p->job.counter);
+    else {
+        if (rec) hs_mmp_link_unsent(h, rec, p->tag, p->job.counter);
+        if (p->has_session_send)
+            hs_mmp_session_unsent(h, &p->session_dest, p->session_tag, p->session_counter);
+    }
+}
 bool fipsd_dp_result(handlers *h, const fipsd_crypto_job *j)
 {
     FIPSD_PERF_BEGIN(perf_start);
@@ -99,10 +111,11 @@ bool fipsd_dp_result(handlers *h, const fipsd_crypto_job *j)
          * (fipsd_dp_gate): the send the completion below would have made. */
         bloom_result(h, rec, p, j, p->send_rc == 0);
         if (p->send_rc == 0) link_sent(h, rec, h->running ? m : NULL, p, j, p->body + j->output_size);
-        else { fipsd_dp_reject_frame(h, FIPSD_DP_SEND); ++h->counters.send_failed; }
+        else { send_unsent(h, rec, p); fipsd_dp_reject_frame(h, FIPSD_DP_SEND); ++h->counters.send_failed; }
         FIPSD_PERF_RETURN(perf_start, LINK_DISPATCH, true);
     }
     if (!h->running || (!p->farewell && (!m || !generation_matches(m, p)))) {
+        if (j->operation == FIPSD_CRYPTO_SEAL) send_unsent(h, rec, p);
         bloom_result(h, rec, p, j, false);
         ++h->dataplane->stats.stale; FIPSD_PERF_RETURN(perf_start, LINK_DISPATCH, true);
     }
@@ -110,6 +123,7 @@ bool fipsd_dp_result(handlers *h, const fipsd_crypto_job *j)
         if (j->operation == FIPSD_CRYPTO_OPEN && p->session && fipsd_dp_open_retry(h, p)) FIPSD_PERF_RETURN(perf_start, LINK_DISPATCH, true);
         /* Every held session epoch refused it (upstream FrameUnauthenticated). */
         if (j->operation == FIPSD_CRYPTO_OPEN && p->session) hs_session_seen(h, &p->peer, &p->carrier, false);
+        if (j->operation == FIPSD_CRYPTO_SEAL) send_unsent(h, rec, p);
         bloom_result(h, rec, p, j, false);
         ++h->dataplane->stats.authentication_failed;
         fipsd_dp_reject_frame(h, j->operation == FIPSD_CRYPTO_OPEN ? FIPSD_DP_AUTH : FIPSD_DP_SEND);
@@ -120,7 +134,7 @@ bool fipsd_dp_result(handlers *h, const fipsd_crypto_job *j)
         bool ok;
         if (p->session) {
             fips_session_datagram dg; fips_session_datagram_init(&dg, h->me, p->peer, p->output, len);
-            ok = fipsd_dp_route(h, &dg, NULL, false);
+            ok = fipsd_dp_route(h, &dg, NULL, false, p);
             session_ext *x = hs_session_ext(h, entry);
             if (ok && x && x->mmp_live) fips_mmp_sender_record_sent(&x->mmp.roles.sender, j->counter, p->timestamp, len);
             if (ok && !p->prompt) {
@@ -137,6 +151,7 @@ bool fipsd_dp_result(handlers *h, const fipsd_crypto_job *j)
             if (rec && !p->farewell) {
                 if (p->path_message) {
                     if (rec->path_live && fips_path_set_find(&rec->path->set, p->transport, &p->endpoint) == SIZE_MAX) {
+                        send_unsent(h, rec, p);
                         ++h->dataplane->stats.stale; FIPSD_PERF_RETURN(perf_start, LINK_DISPATCH, true);
                     }
                 } else {
@@ -147,6 +162,7 @@ bool fipsd_dp_result(handlers *h, const fipsd_crypto_job *j)
                 uint16_t mtu = p->path_message && t ? t->ops->mtu(t, &p->endpoint) :
                     fipsd_dp_link_mtu(h, rec, p->transport, &p->endpoint);
                 if (len > mtu) {
+                    send_unsent(h, rec, p);
                     bloom_result(h, rec, p, j, false);
                     fipsd_dp_reject_frame(h, FIPSD_DP_MTU); FIPSD_PERF_RETURN(perf_start, LINK_DISPATCH, true);
                 }
@@ -156,7 +172,7 @@ bool fipsd_dp_result(handlers *h, const fipsd_crypto_job *j)
             bloom_result(h, rec, p, j, ok);
             if (ok) link_sent(h, rec, m, p, j, len);
         }
-        if (!ok) { fipsd_dp_reject_frame(h, FIPSD_DP_SEND); ++h->counters.send_failed; }
+        if (!ok) { send_unsent(h, rec, p); fipsd_dp_reject_frame(h, FIPSD_DP_SEND); ++h->counters.send_failed; }
         FIPSD_PERF_RETURN(perf_start, LINK_DISPATCH, true);
     }
     /* AEAD succeeded, but the tag and replay window may have changed since

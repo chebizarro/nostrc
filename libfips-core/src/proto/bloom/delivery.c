@@ -6,7 +6,8 @@ static uint64_t sat_add(uint64_t a, uint64_t b) { return b > UINT64_MAX - a ? UI
 static bool usable(const fips_bloom_link_evidence *ev) { return ev->has_rr && ev->rr.highest < ev->next_counter; }
 static bool whole(const fips_bloom_ack *ack, uint64_t epoch, fips_bloom_rr rr)
 {
-    return epoch == ack->first_epoch && rr.highest != UINT64_MAX && rr.highest + 1 == rr.received;
+    return epoch == ack->first_epoch && rr.highest != UINT64_MAX && rr.highest + 1 >= rr.received &&
+        rr.highest + 1 - rr.received == rr.unsent;
 }
 static void refill(fips_bloom_ack *ack, uint64_t epoch)
 {
@@ -27,25 +28,27 @@ void fips_bloom_peer_record_announce(fips_bloom_peer *p, const fips_bloom_filter
         ack->base = 1; ack->base_rr = ev->rr; ack->base_complete = whole(ack, ev->epoch, ev->rr);
     } else if (!ev->has_rr && ev->epoch == ack->first_epoch) ack->base = 2; /* zero */
     ack->counter = counter; ack->epoch = ev->epoch; ack->at_ms = now;
-    ack->outstanding = true; ack->orphan = false;
+    ack->outstanding = true; ack->orphan = false; ack->unsent = false;
 }
 /* -1 ambiguous, 0 loss, 1 delivered. Checked arithmetic is essential: an
  * inconsistent or cross-session pair is not delivery (nor proof of loss). */
 static int delivered(const fips_bloom_ack *ack, fips_bloom_rr rr)
 {
-    uint64_t r0 = 0, span;
+    uint64_t r0 = 0, u0 = 0, span;
     uint32_t o0 = 0;
     bool complete = true;
     if (ack->base == 1) {
         if (rr.highest < ack->base_rr.highest) return -1;
         span = rr.highest - ack->base_rr.highest;
-        r0 = ack->base_rr.received; o0 = ack->base_rr.reordered;
+        r0 = ack->base_rr.received; u0 = ack->base_rr.unsent; o0 = ack->base_rr.reordered;
         complete = ack->base_complete;
     } else if (ack->base == 2) {
         if (rr.highest == UINT64_MAX) return -1;
         span = rr.highest + 1;
     } else return -1;
     if (rr.received < r0 || rr.reordered < o0) return -1;
+    if (rr.unsent < u0 || span < rr.unsent - u0) return -1;
+    span -= rr.unsent - u0;
     uint64_t got = rr.received - r0, reordered = rr.reordered - o0;
     if (got < reordered) return -1;
     uint64_t sure = got - reordered;
@@ -53,17 +56,24 @@ static int delivered(const fips_bloom_ack *ack, fips_bloom_rr rr)
     if (sure == span || (complete && got == span)) return 1;
     return -1;
 }
+void fips_bloom_peer_record_unsent(fips_bloom_peer *p, uint64_t epoch, uint64_t counter)
+{
+    fips_bloom_ack *a = &p->ack;
+    if (a->outstanding && !a->orphan && a->epoch == epoch && a->counter == counter) a->unsent = true;
+}
 fips_bloom_resend fips_bloom_peer_check_announce(fips_bloom_state *s, fips_bloom_peer *p, const fips_bloom_link_evidence *ev, uint64_t now)
 {
     fips_bloom_ack *ack = &p->ack;
     if (!ack->outstanding) return FIPS_BLOOM_RESEND_NONE;
     if (ev->epoch != ack->budget_epoch) refill(ack, ev->epoch);
     if (ack->epoch != ev->epoch) {
-        ack->orphan = true; ack->epoch = ev->epoch; ack->base = 0; ack->at_ms = now;
+        ack->orphan = true; ack->unsent = false; ack->epoch = ev->epoch; ack->base = 0; ack->at_ms = now;
     }
     bool has_rr = usable(ev), due = now >= sat_add(ack->at_ms, s->fallback_ms);
     fips_bloom_resend candidate = FIPS_BLOOM_RESEND_NONE;
-    if (ack->base == 0 && has_rr) {
+    if (ack->unsent) {
+        if (ack->loss_left) candidate = FIPS_BLOOM_RESEND_LOSS;
+    } else if (ack->base == 0 && has_rr) {
         if (!ack->orphan && ev->rr.highest < ack->counter) {
             ack->base = 1; ack->base_rr = ev->rr; ack->base_complete = whole(ack, ev->epoch, ev->rr);
             return FIPS_BLOOM_RESEND_NONE;

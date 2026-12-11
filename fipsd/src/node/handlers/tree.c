@@ -7,13 +7,10 @@
  * confirm delivery, and installing a new link epoch resets these metrics. */
 static bool link_evidence(peer_rec *rec, fips_stp_link_evidence *out)
 {
-    fips_rekey *m = fipsd_active_peer_link_machine(rec->peer);
-    fips_rekey_view v = fipsd_active_peer_link_view(rec->peer);
-    if (!m || !v.current.present) return false;
-    *out = (fips_stp_link_evidence){.epoch = v.current.tag, .next_counter = fips_rekey_sent(m)};
-    fips_mmp_peer_state *mmp = fipsd_active_peer_mmp(rec->peer);
-    if (mmp) out->has_rr = fips_mmp_metrics_rr_counters(&mmp->metrics,
-        &out->rr.highest, &out->rr.received, &out->rr.reordered);
+    fips_mmp_link_evidence ev;
+    if (!hs_mmp_link_evidence(rec, &ev)) return false;
+    *out = (fips_stp_link_evidence){.epoch = ev.epoch, .next_counter = ev.next_counter,
+        .has_rr = ev.has_rr, .rr = {ev.rr.highest, ev.rr.received, ev.rr.reordered, ev.rr.unsent}};
     return true;
 }
 

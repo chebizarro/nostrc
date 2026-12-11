@@ -1007,8 +1007,10 @@ bool hs_restart_result(handlers *h, const fipsd_crypto_job *j)
         link_exec_result result = {.counter = j->counter};
         (void)hs_link_step(h, created, in, &p->endpoint, p->output, len, &result);
         if (result.teardown) hs_remove_peer(h, created, FIPS_REKEY_CLOSE_Admin, false, FIPS_FMP_ProtocolError);
-        else if (result.delivered && result.begin <= result.end && result.end <= len)
+        else if (result.delivered && result.begin <= result.end && result.end <= len) {
+            p->tag = result.epoch;
             fipsd_dp_link_deliver(h, created, p, p->output + result.begin, result.end - result.begin);
+        }
     } else {
         if (ticket.owner) fipsd_peer_budget_release(&ticket);
         if (!plan.looped) ++h->counters.hs_failed;

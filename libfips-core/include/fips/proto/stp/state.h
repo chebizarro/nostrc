@@ -11,6 +11,7 @@ extern "C" {
 typedef struct fips_stp_rr_counters {
     uint64_t highest, received;
     uint32_t reordered;
+    uint64_t unsent;
 } fips_stp_rr_counters;
 typedef struct fips_stp_link_evidence {
     uint64_t epoch, next_counter;
@@ -28,7 +29,7 @@ typedef struct fips_stp_ack_state {
     uint64_t first_epoch, budget_epoch, counter, epoch, at_ms, resent_ms, sequence;
     fips_stp_rr_counters base;
     uint8_t base_kind, level, unverified_left, loss_left;
-    bool initialized, sent, orphan, complete, resent;
+    bool initialized, sent, orphan, unsent, complete, resent;
 } fips_stp_ack_state;
 typedef struct fips_stp_peer {
     fips_node_addr id;
@@ -117,6 +118,7 @@ FIPS_CORE_API fips_status fips_tree_state_record_announce(fips_tree_state *s, fi
                                                           uint64_t seq, uint64_t counter,
                                                           const fips_stp_link_evidence *link,
                                                           fips_instant now);
+FIPS_CORE_API void fips_tree_state_record_unsent(fips_tree_state *s, fips_node_addr peer, uint64_t epoch, uint64_t counter);
 FIPS_CORE_API bool fips_tree_state_check_announce(fips_tree_state *s, fips_node_addr peer,
                                                   const fips_stp_link_evidence *link,
                                                   fips_instant now, fips_stp_resend_reason *reason);

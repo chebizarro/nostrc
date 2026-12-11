@@ -64,7 +64,7 @@ static fips_rekey_route_handle route_of(handlers *h, peer_rec *rec) { return rec
 
 bool hs_route_datagram(handlers *h, const fips_session_datagram *dg, const fips_node_addr *exclude, bool incoming_ce)
 {
-    return fipsd_dp_route(h, dg, exclude, incoming_ce);
+    return fipsd_dp_route(h, dg, exclude, incoming_ce, NULL);
 }
 /* Seal one session message under the current epoch and route it. */
 bool hs_session_send_message(handlers *h, fips_session_entry *entry, session_ext *x, uint8_t msg_type, const uint8_t *body, size_t len)
@@ -78,7 +78,8 @@ bool hs_session_send_message(handlers *h, fips_session_entry *entry, session_ext
     fips_writer w; fips_writer_init(&w, h->session_plain, sizeof h->session_plain);
     bool ok = fips_fsp_prepend_inner_header(ts, msg_type, 0, body, len, &w, NULL) == FIPS_OK &&
         fipsd_dp_seal(h, NULL, entry, &s, h->session_plain, fips_writer_len(&w), false,
-            (fips_transport_id){0}, NULL, false);
+            (fips_transport_id){0}, NULL, false, NULL);
+    if (!ok) hs_mmp_session_unsent(h, &entry->peer, s.tag, s.counter);
     fips_rekey_sealed_clear(&s);
     /* fipsd_dp_seal copied the plaintext into its pooled packet (or refused). */
     hs_wipe(h, FIPSD_WIPE_SCRATCH, h->session_plain, fips_writer_len(&w));
@@ -326,14 +327,14 @@ void hs_session_datagram_received(handlers *h, peer_rec *rec, const uint8_t *bod
         (void)hs_session_execute(h, entry, frame, flen);
     else hs_outputs_clear(&h->session_out);
 }
-void hs_session_message(handlers *h, fips_session_entry *entry, const uint8_t *plaintext, size_t len)
+void hs_session_message(handlers *h, fips_session_entry *entry, uint64_t epoch, uint64_t counter, const uint8_t *plaintext, size_t len)
 {
     session_ext *x = hs_session_ext(h, entry);
     fips_fsp_inner_header inner; fips_fsp_bytes payload;
     if (!fips_fsp_strip_inner_header(plaintext, len, &inner, &payload)) return;
-    if (x && x->mmp_live) {
+    if (x && x->mmp_live && hs_mmp_current_epoch(&entry->machine, epoch)) {
         /* Session-layer receive accounting rides the authenticated frame. */
-        fips_mmp_receiver_record_frame(&x->mmp.roles.receiver, x->received, inner.timestamp_ms, len, false, hs_now_ms(h), true);
+        fips_mmp_receiver_record_frame(&x->mmp.roles.receiver, counter, inner.timestamp_ms, len, false, hs_now_ms(h), true);
     }
     if (inner.msg_type == FIPS_SESSION_DataPacket) {
         fips_reader r; fips_reader_init(&r, payload.data, payload.len);
@@ -347,7 +348,7 @@ void hs_session_message(handlers *h, fips_session_entry *entry, const uint8_t *p
         hs_native_deliver(h, &entry->peer, ports.src_port, ports.dst_port, data, data_len);
         return;
     }
-    if (x) hs_mmp_session_message(h, entry, x, inner.msg_type, payload.data, payload.len);
+    if (x) hs_mmp_session_message(h, entry, x, epoch, inner.msg_type, payload.data, payload.len);
 }
 void hs_routing_signal(handlers *h, peer_rec *rec, const fips_node_addr *src, const uint8_t *frame, size_t len)
 {

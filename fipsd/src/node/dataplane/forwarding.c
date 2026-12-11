@@ -57,7 +57,7 @@ fips_status fipsd_dp_forward(const fipsd_dp_snapshot *s, fips_router *router,
     }
     return fips_router_route(router, dg, &s->me, ce, found ? &hop : NULL, &rv, wire, out, NULL);
 }
-bool fipsd_dp_route(handlers *h, const fips_session_datagram *dg, const fips_node_addr *exclude, bool ce)
+bool fipsd_dp_route(handlers *h, const fips_session_datagram *dg, const fips_node_addr *exclude, bool ce, const fipsd_dp_packet *session_send)
 {
     if (!fipsd_dp_publish(h)) return false;
     fipsd_dataplane *d = h->dataplane;
@@ -90,7 +90,7 @@ bool fipsd_dp_route(handlers *h, const fips_session_datagram *dg, const fips_nod
             if (exclude) fipsd_dp_route_error(h, dg, exclude, link_mtu);
             return false;
         }
-        bool ok = fipsd_dp_link_send_ce(h, next, info->transport, &info->addr, h->route_buf, len, out.outgoing_ce);
+        bool ok = fipsd_dp_link_send_ce(h, next, info->transport, &info->addr, h->route_buf, len, out.outgoing_ce, session_send);
         if (!ok) { fipsd_dp_reject_frame(h, FIPSD_DP_SEND); METRIC(h, forwarding, drop_send_error_packets); METRIC_ADD(h, forwarding, drop_send_error_bytes, metric_bytes); return false; }
         if (!memcmp(dg->dest_addr.bytes, out.next_hop.bytes, 16)) ++h->counters.fwd_route_direct_peer;
         else ++h->counters.fwd_route_tree_up;

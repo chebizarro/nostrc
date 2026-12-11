@@ -14,20 +14,22 @@ bool fips_mmp_mode_parse(const char *name, fips_mmp_mode *out)
 }
 fips_status fips_mmp_peer_init(fips_mmp_peer_state *s, fips_mmp_mode mode, uint64_t secs, size_t window, bool initiator, fips_mmp_owd_sample *storage, size_t capacity)
 {
-    fips_mmp_peer_state v={.mode=mode, .log_interval_ms=secs>UINT64_MAX/1000 ? UINT64_MAX : secs*1000};
-    fips_status status=fips_mmp_receiver_init(&v.receiver, window, storage, capacity);
+    fips_mmp_receiver_state receiver;
+    fips_status status=fips_mmp_receiver_init(&receiver, window, storage, capacity);
     if (status!=FIPS_OK) return status;
-    fips_mmp_sender_init(&v.sender); fips_mmp_metrics_init(&v.metrics); fips_mmp_spin_init(&v.spin_bit, initiator);
-    *s=v; return FIPS_OK;
+    s->receiver=receiver;
+    s->mode=mode; s->log_interval_ms=secs>UINT64_MAX/1000 ? UINT64_MAX : secs*1000;
+    s->last_log_ms=0; s->has_last_log=false;
+    fips_mmp_sender_init(&s->sender); fips_mmp_metrics_init(&s->metrics); fips_mmp_spin_init(&s->spin_bit, initiator);
+    return FIPS_OK;
 }
 fips_status fips_mmp_session_init(fips_mmp_session_state *s, fips_mmp_mode mode, uint64_t secs, size_t window, bool initiator, fips_mmp_owd_sample *storage, size_t capacity)
 {
-    fips_mmp_session_state v={0};
-    fips_status status=fips_mmp_peer_init(&v.roles, mode, secs, window, initiator, storage, capacity);
+    fips_status status=fips_mmp_peer_init(&s->roles, mode, secs, window, initiator, storage, capacity);
     if (status!=FIPS_OK) return status;
-    v.roles.sender.report_interval_ms=FIPS_MMP_SESSION_COLD_START_INTERVAL_MS;
-    v.roles.receiver.report_interval_ms=FIPS_MMP_SESSION_COLD_START_INTERVAL_MS;
-    fips_mmp_path_mtu_init(&v.path_mtu); *s=v; return FIPS_OK;
+    s->roles.sender.report_interval_ms=FIPS_MMP_SESSION_COLD_START_INTERVAL_MS;
+    s->roles.receiver.report_interval_ms=FIPS_MMP_SESSION_COLD_START_INTERVAL_MS;
+    fips_mmp_path_mtu_init(&s->path_mtu); return FIPS_OK;
 }
 void fips_mmp_peer_reset_for_rekey(fips_mmp_peer_state *s, uint64_t now)
 { fips_mmp_receiver_reset_for_rekey(&s->receiver, now); fips_mmp_metrics_reset_for_rekey(&s->metrics); fips_mmp_spin_restart(&s->spin_bit); }
