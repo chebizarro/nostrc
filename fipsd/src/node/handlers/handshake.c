@@ -1,12 +1,31 @@
-/* FMP link handshake (upstream handlers/handshake.rs + lifecycle dial/msg1
- * preparation): pending legs are fipsd_peer_machine state plus the IK profile's
- * handshake owner; msg1/msg2 are authenticated by the production IK profile,
- * classified by fips_fmp_establish_{inbound,outbound}, and promotion imports the
- * completed Noise session into the link machine through peer/link.h. */
+/* The dispatcher owns IK credentials; settlement owns pending index leases
+ * and decides which authenticated credentials may become a live link. */
 #include "node/handlers/internal.h"
+#include "node/settle/table.h"
 
-static fips_fmp_epoch epoch_of(const uint8_t bytes[8])
-{ fips_fmp_epoch e = {.present = true}; memcpy(e.bytes, bytes, 8); return e; }
+typedef struct handshake_plan {
+    handlers *h;
+    const fips_peer_identity *identity;
+    fips_rekey_completed *done;
+    fipsd_peer_ticket *ticket;
+    fips_rekey_setup_facts facts;
+    fips_rekey_carry carry;
+    fips_settle_pair arrival, removed_pair;
+    fipsd_active_peer *prepared;
+    peer_rec *created;
+    uint64_t link;
+    bool expect_install, opened, asked, beside, rekey, rejected, sent, failed;
+    bool carry_link, notify, host_close, cancel_candidate;
+    uint64_t obsolete_candidate;
+    fips_rekey_close close;
+    fips_fmp_disconnect_reason reason;
+} handshake_plan;
+
+static bool settle(handshake_plan *, const fips_settle_input *, fips_instant, const fips_node_addr *);
+static bool retire(handlers *, uint64_t, fips_settle_input_kind, fips_instant);
+static void restart_clear(handlers *, peer_rec *, bool, fips_instant);
+static void leg_free(handlers *, pending_leg *);
+
 static fips_fmp_epoch link_epoch(peer_rec *rec)
 {
     fips_rekey_view v = fipsd_active_peer_link_view(rec->peer);
@@ -43,18 +62,13 @@ static bool restart_seen(const handlers *h, const fips_node_addr *peer, const fi
 /* An expired candidate's msg1 is refused for one more hold window, so one
  * recording cannot re-occupy the slot the instant it lapses, yet an initiator
  * whose own window outlives ours is challenged again rather than tombstoned. */
-static void restart_clear(handlers *h, peer_rec *rec, bool remember, fips_instant now)
+static void restart_forget(handlers *h, peer_rec *rec, bool remember, fips_instant now)
 {
     restart_candidate *c = &rec->restart;
     if (!c->used) return;
     if (remember)
         restart_remember(h, &rec->addr, c->ephemeral, false,
             fips_deadline(now, fips_duration_from_millis(h->cfg.timing.handshake_timeout_ms)));
-    if (c->lease.live) {
-        uint32_t index;
-        if (fips_rekey_index_lease_release(&c->lease, &index))
-            (void)fips_index_allocator_free(&h->indices, (fips_session_index){index});
-    }
     fips_rekey_completed_clear(&c->done);
     sodium_memzero(c, sizeof *c);
     --h->restart_pending;
@@ -66,38 +80,12 @@ static bool restart_send(handlers *h, const restart_candidate *c, const fips_tra
     if (ok) ++h->counters.frames_sent; else ++h->counters.send_failed;
     return ok;
 }
-static bool restart_hold(handlers *h, peer_rec *rec, fipsd_transport *t,
-    const fips_transport_addr *from, const fips_fmp_ik_msg1 *token,
-    const uint8_t *frame, size_t len, bool replace)
+static void restart_clear(handlers *h, peer_rec *rec, bool remember, fips_instant now)
 {
-    restart_candidate *c = &rec->restart;
-    fips_instant now = hs_now(h);
-    if (restart_seen(h, &rec->addr, token, now)) { ++h->counters.hs_rejected; return false; }
-    /* One candidate per live peer and max_pending node-wide. A different msg1
-     * while one is held waits for its confirmation or the hold deadline. */
-    if (c->used || h->restart_pending >= h->hs_limiter.max_pending) { ++h->counters.hs_rate_limited; return false; }
-    if (len > FIPS_REKEY_WIRE_MAX) { ++h->counters.hs_failed; return false; }
-    c->used = true; ++h->restart_pending; hs_timers_invalidate(h);
-    c->transport = t->id; c->addr = *from; c->replace = replace;
-    memcpy(c->msg1.bytes, frame, len); c->msg1.len = len;
-    memcpy(c->ephemeral, token->proof.ephemeral, 32);
-    /* The hold spans the initiator's own handshake window (the same timing
-     * knob), so its identical retransmits are answered from here instead of
-     * being remembered as stale once the hold lapses. */
-    c->deadline = fips_deadline(now, fips_duration_from_millis(h->cfg.timing.handshake_timeout_ms));
-    fips_rekey_env env; hs_env(h, &env, t->id.value);
-    if (!fips_rekey_allocate(env.indices, &c->lease) ||
-        !fips_fmp_rekey_profile.msg1_answer(token, &h->local,
-            (fips_rekey_index){c->lease.index, true}, &c->done, &c->msg2)) {
-        ++h->counters.hs_failed; restart_clear(h, rec, false, now); return false;
-    }
-    c->link = (fips_link_id){h->next_link_id++};
-    /* The lease is not bound to the index map: no peer, endpoint, tree/session
-     * state, live keys, counters or replay windows change until confirmation. */
-    (void)restart_send(h, c, &c->addr); /* exact retransmits recover a failed send */
-    return true;
+    if (!rec->restart.used) return;
+    if (retire(h, rec->restart.link.value, FIPS_SETTLE_IN_UNSENDABLE, now))
+        restart_forget(h, rec, remember, now);
 }
-static bool leg_send_wrap(handlers *h, peer_rec *rec, const uint8_t *bytes, size_t len);
 static pending_leg *leg_find(handlers *h, const fips_node_addr *peer)
 {
     for (size_t i = 0; i < h->cfg.peer_capacity; ++i)
@@ -107,6 +95,7 @@ static pending_leg *leg_find(handlers *h, const fips_node_addr *peer)
 static void leg_free(handlers *h, pending_leg *leg)
 {
     if (leg->hs_live) { fips_rekey_hs_clear(&leg->hs); leg->hs_live = false; }
+    if (leg->settled) (void)retire(h, leg->link.value, FIPS_SETTLE_IN_CONNECT_FAILED, hs_now(h));
     if (leg->lease.live) {
         uint32_t index;
         if (fips_rekey_index_lease_release(&leg->lease, &index))
@@ -124,6 +113,8 @@ static bool leg_send(handlers *h, pending_leg *leg, const uint8_t *bytes, size_t
     fipsd_transport *t = hs_transport(h, leg->transport);
     bool ok = t && fipsd_transport_send_lane(t, FIPSD_TRANSPORT_LANE_CONTROL, &leg->addr, bytes, len) == 0;
     if (ok) ++h->counters.frames_sent; else ++h->counters.send_failed;
+    if (leg->settled)
+        (void)retire(h, leg->link.value, ok ? FIPS_SETTLE_IN_SENT : FIPS_SETTLE_IN_SEND_FAILED, hs_now(h));
     return ok;
 }
 static void handshake_failed(handlers *h, pending_leg *leg, bool link_dead)
@@ -216,7 +207,15 @@ bool hs_dial(handlers *h, const fips_peer_identity *peer, fips_transport_id tran
         leg_free(h, leg); return false;
     }
     leg->hs_live = true;
-    leg->link = (fips_link_id){h->next_link_id++};
+    leg->index = leg->lease.index;
+    handshake_plan plan = {.h = h};
+    fips_settle_input input = {.kind = FIPS_SETTLE_IN_DIAL, .data.dial = {
+        .peer = peer->node_addr, .to = {transport, *addr}, .msg1 = {msg1.bytes, msg1.len}, .lease = &leg->lease}};
+    if (!settle(&plan, &input, leg->started, NULL) || !plan.opened) {
+        sodium_memzero(&msg1, sizeof msg1); leg_free(h, leg); return false;
+    }
+    leg->settled = true;
+    leg->link = (fips_link_id){plan.link};
     fipsd_peer_machine_init(&leg->machine, leg->link, FIPS_LINK_OUTBOUND, peer,
         (fips_fmp_leg_stamp){hs_wall_ms(h), hs_now(h)}, h->cfg.timing);
     (void)fips_fmp_connection_set_handshake_msg1(&leg->machine.conn, msg1.bytes, msg1.len);
@@ -251,18 +250,13 @@ static void crossing_leg_end(handlers *h, const fips_node_addr *peer)
 }
 /* Remove an established peer: outputs of the link close run before the table
  * forgets the member; carry (optional) keeps the anchors for a replacement. */
-/* `keep` names the link replacing this one (restart, crossing swap): when it is
- * the same transport address the connection is the replacement's too, which
- * on a stream transport whose two directions share an address (BLE) must not
- * be closed. Upstream moves the session in place without closing it. */
 static void remove_peer_carry(handlers *h, peer_rec *rec, fips_rekey_close why, bool notify_peer,
-                              fips_fmp_disconnect_reason reason, fips_rekey_carry *carry,
-                              const fips_transport_id *keep_transport, const fips_transport_addr *keep_addr)
+                              fips_fmp_disconnect_reason reason, fips_rekey_carry *carry)
 {
     if (!rec->used) return;
     /* Not remembered: with no incumbent left, the peer's identical retransmit
      * must establish through the ordinary new-peer path. */
-    restart_clear(h, rec, false, hs_now(h));
+    restart_forget(h, rec, false, hs_now(h));
     rec->disconnecting = true;
     /* From here a queued data frame comes back unsent and is dropped as stale
      * at completion, as before worker send; the farewell is dispatcher-sent. */
@@ -283,10 +277,7 @@ static void remove_peer_carry(handlers *h, peer_rec *rec, fips_rekey_close why, 
     hs_path_peer_removed(h, rec);
     const fipsd_peer_info *info = fipsd_active_peer_info(peer);
     fipsd_transport *transport = hs_transport(h, info->transport);
-    bool kept = keep_transport && keep_addr && fips_transport_id_equal(*keep_transport, info->transport) &&
-        fips_transport_addr_equal(keep_addr, &info->addr);
     if (transport && transport->ops->peer_link) transport->ops->peer_link(transport, &info->addr, &addr, false, true);
-    if (transport && transport->ops->close_connection && !kept) transport->ops->close_connection(transport, &info->addr);
     hs_session_peer_removed(h, &addr);
     fips_rekey_carry local = {0};
     hs_outputs_clear(&h->link_out);
@@ -299,13 +290,6 @@ static void remove_peer_carry(handlers *h, peer_rec *rec, fips_rekey_close why, 
         FIPSD_ERROR(HMOD, "peer table removal refused after link close");
         (void)fipsd_active_peer_destroy(peer);
     }
-    /* Link loss ends a crossing leg too: its msg1 or msg2 was lost (on BLE,
-     * with the very channel the link used), so it would hold back the redial
-     * until its handshake timeout. Only local or AEAD-confirmed removals end
-     * it (timers, transport loss, operator, an authenticated Disconnect);
-     * replacements (Restart, CrossConnectionMove) promote their own leg. */
-    if (why == FIPS_REKEY_CLOSE_LinkDead || why == FIPS_REKEY_CLOSE_Disconnect)
-        crossing_leg_end(h, &addr);
     configured_peer *c = hs_configured_find(h, &addr);
     if (c && why == FIPS_REKEY_CLOSE_LinkDead) {
         fipsd_peer_retry_policy p = {5000, 300000, h->cfg.timing.handshake_timeout_ms, 5};
@@ -315,8 +299,179 @@ static void remove_peer_carry(handlers *h, peer_rec *rec, fips_rekey_close why, 
     hs_notice(h, FIPSD_NOTICE_LINK_DOWN, &addr, NULL, 0);
     hs_mark_dirty(h);
 }
+/* No fallible cryptography or heap allocation after an incumbent is
+ * removed. Prepare the successor with the exact, authenticated identity and
+ * endpoint; its output lease still belongs to the core until commit. */
+static void prepare_removal(handshake_plan *x, const fips_node_addr *peer, hs_settle_plan out)
+{
+    peer_rec *rec = hs_rec_find(x->h, peer);
+    if (!rec) return;
+    const fipsd_peer_info *info = fipsd_active_peer_info(rec->peer);
+    x->removed_pair = (fips_settle_pair){info->transport, info->addr};
+    x->host_close = true;
+    for (size_t j = 0; j < out.close_count; ++j)
+        if (fips_settle_pair_equal(&x->removed_pair, &out.closes[j])) x->host_close = false;
+    if (rec->restart.used && (!x->expect_install || x->link != rec->restart.link.value)) {
+        x->cancel_candidate = true;
+        x->obsolete_candidate = rec->restart.link.value;
+    }
+}
+
+static bool prepare_plan(void *ctx, const fips_settle_table *table, hs_settle_plan out)
+{
+    handshake_plan *x = ctx;
+    for (size_t i = 0; i < out.count; ++i) {
+        const fips_settle_output *o = &out.items[i];
+        if (o->kind == FIPS_SETTLE_OUT_REMOVE || o->kind == FIPS_SETTLE_OUT_INSTALL)
+            prepare_removal(x, &o->peer, out);
+        if (o->kind != FIPS_SETTLE_OUT_INSTALL) continue;
+        if (!x->done || !x->identity || !x->ticket || x->prepared ||
+            !x->expect_install || o->link != x->link ||
+            memcmp(o->peer.bytes, x->identity->node_addr.bytes, sizeof(o->peer.bytes)))
+            return false;
+        const fips_settle_held *staged = fips_settle_table_staged_held(table, &o->peer);
+        if (!staged || staged->link != o->link || !hs_transport(x->h, o->pair.transport)) return false;
+        fipsd_active_peer *endpoint = fipsd_peer_table_endpoint(x->h->peers->table, o->pair.transport, &o->pair.addr);
+        fipsd_active_peer *incumbent = fipsd_peer_table_find(x->h->peers->table, &o->peer);
+        if (endpoint && endpoint != incumbent) return false;
+        if (!x->ticket->owner && fipsd_peer_table_reserve(x->h->peers->table, o->pair.transport, x->ticket) != FIPSD_ADMIT_OK)
+            return false;
+        if (!fipsd_peer_table_can_promote(x->h->peers->table, x->ticket, incumbent)) return false;
+        fips_instant now = hs_now(x->h);
+        x->prepared = fipsd_active_peer_create(x->identity, o->pair.transport, &o->pair.addr,
+            (fips_link_id){o->link}, o->initiator ? FIPS_LINK_OUTBOUND : FIPS_LINK_INBOUND,
+            hs_wall_ms(x->h), now, x->h->cfg.timing);
+        if (!x->prepared) return false;
+    }
+    return true;
+}
+
+static void apply_plan(void *ctx, const fips_settle_output *o, fips_rekey_index_lease *lease)
+{
+    handshake_plan *x = ctx;
+    handlers *h = x->h;
+    switch (o->kind) {
+    case FIPS_SETTLE_OUT_OPENED:
+    case FIPS_SETTLE_OUT_ASK:
+        x->opened = o->kind == FIPS_SETTLE_OUT_OPENED;
+        x->asked = !x->opened; x->beside = o->leg; x->link = o->link;
+        ++h->next_link_id;
+        break;
+    case FIPS_SETTLE_OUT_ANSWER: {
+        fipsd_transport *t = hs_transport(h, x->arrival.transport);
+        x->sent = t && fipsd_transport_send_lane(t, FIPSD_TRANSPORT_LANE_CONTROL,
+            &x->arrival.addr, o->bytes, o->length) == 0;
+        if (x->sent) ++h->counters.frames_sent; else ++h->counters.send_failed;
+        break;
+    }
+    case FIPS_SETTLE_OUT_REKEY: x->rekey = true; break;
+    case FIPS_SETTLE_OUT_REJECT:
+        x->rejected = true;
+        ++h->counters.hs_rejected;
+        if (o->denial == FIPS_SETTLE_DENIAL_CAP) METRIC(h, handshake, max_peers);
+        if (o->denial == FIPS_SETTLE_DENIAL_FULL) ++h->counters.hs_rate_limited;
+        if (o->refusal == FIPS_SETTLE_GATE_SILENT) METRIC(h, handshake, silent_backoff);
+        break;
+    case FIPS_SETTLE_OUT_REMOVE: {
+        peer_rec *rec = hs_rec_find(h, &o->peer);
+        if (!rec) break;
+        fips_rekey_close why = x->close;
+        fips_fmp_disconnect_reason reason = x->reason;
+        if (x->prepared) {
+            why = FIPS_REKEY_CLOSE_Restart; reason = FIPS_FMP_Restart;
+            ++h->counters.hs_restart;
+        }
+        remove_peer_carry(h, rec, why, x->notify, reason, &x->carry);
+        break;
+    }
+    case FIPS_SETTLE_OUT_INSTALL: {
+        peer_rec *old = hs_rec_find(h, &o->peer);
+        if (old) {
+            remove_peer_carry(h, old, FIPS_REKEY_CLOSE_CrossConnectionMove,
+                false, FIPS_FMP_Other, &x->carry);
+            ++h->counters.hs_cross_swap;
+        }
+        fips_rekey_setup_facts facts = (x->carry_link || o->build == FIPS_SETTLE_BUILD_FROM_CARRY) ? x->carry : x->facts;
+        facts.record = x->facts.record;
+        fipsd_active_peer *prepared = x->prepared;
+        x->prepared = NULL;
+        x->created = hs_install_prepared_peer(h, prepared, hs_transport(h, o->pair.transport),
+            x->done, lease, x->done->theirs, &facts, x->ticket);
+        x->failed = !x->created;
+        if (x->created) x->created->settle_installed = true;
+        break;
+    }
+    case FIPS_SETTLE_OUT_RESET:
+        if (o->transition == FIPS_SETTLE_TRANSITION_KEEP) ++h->counters.hs_cross_keep;
+        break;
+    case FIPS_SETTLE_OUT_RETIRE:
+    case FIPS_SETTLE_OUT_RELEASE:
+    case FIPS_SETTLE_OUT_RETRY:
+    case FIPS_SETTLE_OUT_SWAPPED:
+    case FIPS_SETTLE_OUT_TURNED:
+    case FIPS_SETTLE_OUT_RESEND:
+    case FIPS_SETTLE_OUT_CLOSE:
+    case FIPS_SETTLE_OUT_FREE:
+        break;  /* runner owns closes/leases; legacy carrier timers drive resend/retry */
+    }
+}
+
+static bool settle(handshake_plan *x, const fips_settle_input *in, fips_instant now, const fips_node_addr *protect)
+{
+    hs_settle_effects effects = {x, prepare_plan, apply_plan};
+    hs_settle_result status = hs_settle_run(x->h, in, now, protect, &effects);
+    if (x->prepared) { (void)fipsd_active_peer_destroy(x->prepared); x->prepared = NULL; }
+    if (status == HS_SETTLE_BROKEN || x->failed) {
+        FIPSD_ERROR(HMOD, "settlement host effect failed after commit");
+        if (x->identity) {
+            handshake_plan cleanup = {.h = x->h, .close = FIPS_REKEY_CLOSE_Admin, .reason = FIPS_FMP_ResourceExhaustion};
+            hs_settle_effects until_clean = {&cleanup, prepare_plan, apply_plan};
+            fips_settle_input stop = {.kind = FIPS_SETTLE_IN_ADMIN, .data.peer = x->identity->node_addr};
+            (void)hs_settle_run(x->h, &stop, now, NULL, &until_clean);
+        }
+    }
+    if (status == HS_SETTLE_APPLIED) {
+        if (x->host_close && !hs_settle_uses(x->h, &x->removed_pair, UINT64_MAX)) {
+            fipsd_transport *t = hs_transport(x->h, x->removed_pair.transport);
+            if (t && t->ops->close_connection) t->ops->close_connection(t, &x->removed_pair.addr);
+        }
+        if (x->cancel_candidate) (void)retire(x->h, x->obsolete_candidate, FIPS_SETTLE_IN_UNSENDABLE, now);
+    }
+    return status == HS_SETTLE_APPLIED && !x->failed;
+}
+
+static bool retire(handlers *h, uint64_t link, fips_settle_input_kind kind, fips_instant now)
+{
+    handshake_plan x = {.h = h};
+    return settle(&x, &(fips_settle_input){.kind = kind, .data.link = link}, now, NULL);
+}
+
+bool hs_settle_feedback(handlers *h, const fips_settle_input *input)
+{
+    handshake_plan plan = {.h = h};
+    return settle(&plan, input, hs_now(h), NULL);
+}
+
 void hs_remove_peer(handlers *h, peer_rec *rec, fips_rekey_close why, bool notify_peer, fips_fmp_disconnect_reason reason)
-{ remove_peer_carry(h, rec, why, notify_peer, reason, NULL, NULL, NULL); }
+{
+    if (!rec->used) return;
+    fips_node_addr peer = rec->addr;
+    restart_clear(h, rec, false, hs_now(h));
+    handshake_plan plan = {.h = h, .close = why, .reason = reason, .notify = notify_peer};
+    fips_settle_input_kind kind = why == FIPS_REKEY_CLOSE_LinkDead ? FIPS_SETTLE_IN_DEAD :
+        why == FIPS_REKEY_CLOSE_Disconnect ? FIPS_SETTLE_IN_DISCONNECT : FIPS_SETTLE_IN_ADMIN;
+    if (!rec->settle_installed) {
+        const fipsd_peer_info *info = fipsd_active_peer_info(rec->peer);
+        fips_settle_pair pair = {info->transport, info->addr};
+        remove_peer_carry(h, rec, why, notify_peer, reason, NULL);
+        fipsd_transport *t = hs_transport(h, pair.transport);
+        if (t && t->ops->close_connection && !hs_settle_uses(h, &pair, UINT64_MAX))
+            t->ops->close_connection(t, &pair.addr);
+    } else {
+        (void)settle(&plan, &(fips_settle_input){.kind = kind, .data.peer = peer}, hs_now(h), NULL);
+    }
+    if (why == FIPS_REKEY_CLOSE_LinkDead || why == FIPS_REKEY_CLOSE_Disconnect) crossing_leg_end(h, &peer);
+}
 bool hs_disconnect(handlers *h, const fips_node_addr *peer, fips_fmp_disconnect_reason reason, bool notify_peer)
 {
     bool any = false;
@@ -352,28 +507,27 @@ static bool msg1(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
         hs_notice(h, FIPSD_NOTICE_HANDSHAKE_FAILED, &identity.node_addr, NULL, 0); goto out;
     }
     peer_rec *rec = hs_rec_find(h, &identity.node_addr);
-    fips_fmp_wire_outcome wire = {.peer_identity = identity, .remote_epoch = epoch_of(token.proof.epoch),
-        .their_index = {token.theirs}};
-    fips_fmp_msg1_digest_of(frame, len, &wire.msg1_digest);
     if (rec && rec->restart.used) {
         restart_candidate *c = &rec->restart;
         if (now.ops->compare(now, c->deadline) >= 0) restart_clear(h, rec, true, now);
         else if (c->msg1.len == len && !memcmp(c->msg1.bytes, frame, len)) {
-            /* An exact retransmit reuses msg2/keys/index and never extends the
-             * hold; it is answered where it arrived (msg2 is no larger than msg1). */
             ok = fips_transport_id_equal(t->id, c->transport) && restart_send(h, c, from);
             goto out;
         }
     }
-    fips_fmp_establish_snapshot snap = {.has_existing_peer = rec != NULL};
-    if (rec) snap.existing_peer_epoch = link_epoch(rec);
-    else {
+    if (rec && restart_seen(h, &rec->addr, &token, now)) { ++h->counters.hs_rejected; goto out; }
+    if (!rec) {
         has_ticket = fipsd_peer_table_reserve(h->peers->table, t->id, &ticket) == FIPSD_ADMIT_OK;
-        snap.at_max_peers = !has_ticket;
+        if (!has_ticket) { ++h->counters.hs_rejected; METRIC(h, handshake, max_peers); goto out; }
     }
-    snap.has_silent_backoff = fips_fmp_silent_sessions_refusing(&h->silent, &identity.node_addr, now, &snap.silent_backoff);
-    fips_fmp_inbound_decision d = fips_fmp_establish_inbound(&snap, &wire);
-    if (d.kind == FIPS_FMP_IN_Rekey && rec) {
+    fips_settle_read read = {.peer = identity.node_addr, .from = {t->id, *from}, .bytes = {frame, len}};
+    memcpy(read.epoch, token.proof.epoch, sizeof(read.epoch));
+    memcpy(read.ephemeral, token.proof.ephemeral, sizeof(read.ephemeral));
+    handshake_plan plan = {.h = h, .arrival = read.from};
+    fips_settle_input input = {.kind = FIPS_SETTLE_IN_MSG1, .data.msg1 = {.read = read, .reachable = true}};
+    if (!settle(&plan, &input, now, NULL) || plan.rejected) goto out;
+    bool replacing = false;
+    if (plan.rekey && rec) {
         const fipsd_peer_info *info = fipsd_active_peer_info(rec->peer);
         bool on_link = fips_transport_id_equal(info->transport, t->id) && fips_transport_addr_equal(&info->addr, from);
         link_exec_result r = {0};
@@ -381,39 +535,49 @@ static bool msg1(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
         ok = hs_link_step(h, rec, in, from, frame, len, &r);
         if (r.teardown && rec->used) { hs_remove_peer(h, rec, FIPS_REKEY_CLOSE_Admin, false, FIPS_FMP_ProtocolError); goto out; }
         if (!r.replace) goto out;
-        snap.replace = true;
-        d = fips_fmp_establish_inbound(&snap, &wire);
-        if (d.kind == FIPS_FMP_IN_Rekey || d.kind == FIPS_FMP_IN_Reject) goto out;
+        replacing = true;
+        input = (fips_settle_input){.kind = FIPS_SETTLE_IN_STAGE_REPLACE, .data.read = read};
+        if (!settle(&plan, &input, now, NULL) || plan.rejected) { ok = false; goto out; }
     }
-    if (d.kind == FIPS_FMP_IN_Reject) {
-        ++h->counters.hs_rejected;
-        if (d.reason == FIPS_FMP_AtMaxPeers) METRIC(h, handshake, max_peers);
-        else METRIC(h, handshake, silent_backoff);
-        goto out;
-    }
-    if (rec && (d.kind == FIPS_FMP_IN_RestartThenPromote || d.kind == FIPS_FMP_IN_ReplaceThenPromote)) {
-        ok = restart_hold(h, rec, t, from, &token, frame, len, d.kind == FIPS_FMP_IN_ReplaceThenPromote);
-        goto out;
-    }
-    if (!has_ticket) { ++h->counters.hs_rejected; goto out; }
+    if (!plan.asked) goto out;
+    uint64_t link = plan.link;
+    bool beside = plan.beside;
+    if (beside && (!rec || rec->restart.used || len > FIPS_REKEY_WIRE_MAX)) goto abandon;
     fips_rekey_env env; hs_env(h, &env, t->id.value);
-    if (!fips_rekey_allocate(env.indices, &lease)) goto out;
+    if (!fips_rekey_allocate(env.indices, &lease)) goto abandon;
+    uint32_t index = lease.index;
     fips_rekey_wire msg2 = {0};
-    if (!fips_fmp_rekey_profile.msg1_answer(&token, &h->local, (fips_rekey_index){lease.index, true}, &done, &msg2)) {
-        ++h->counters.hs_failed; goto out;
+    if (!fips_fmp_rekey_profile.msg1_answer(&token, &h->local, (fips_rekey_index){index, true}, &done, &msg2)) {
+        ++h->counters.hs_failed; goto abandon;
     }
-    /* The setup record lets the link answer a retransmitted msg1 from the held
-     * msg2 instead of treating it as a fresh dial. */
-    fips_rekey_setup_facts fresh = {0};
-    (void)fips_fmp_rekey_setup_record(frame, len, &msg2, &fresh.record);
-    fips_link_id link = {h->next_link_id++};
-    peer_rec *created = hs_install_peer(h, &identity, t, from, link, FIPS_LINK_INBOUND, &done, &lease,
-        (fips_rekey_index){token.theirs, true}, &fresh, &ticket);
-    if (!created) goto out;
-    has_ticket = false; /* consumed by insert_reserved */
-    if (!leg_send_wrap(h, created, msg2.bytes, msg2.len)) FIPSD_WARN(HMOD, "msg2 send failed; the peer's resend is answered by the link machine");
+    input = (fips_settle_input){.kind = FIPS_SETTLE_IN_HELLO, .data.hello = {
+        .link = link, .msg2 = {msg2.bytes, msg2.len}, .lease = &lease}};
+    if (!settle(&plan, &input, now, beside ? &identity.node_addr : NULL) || lease.live) goto abandon;
+    if (!plan.sent) { (void)retire(h, link, FIPS_SETTLE_IN_UNSENDABLE, now); goto out; }
+    input = (fips_settle_input){.kind = FIPS_SETTLE_IN_SENT, .data.link = link};
+    plan.identity = &identity; plan.done = &done; plan.ticket = &ticket;
+    plan.expect_install = !beside;
+    (void)fips_fmp_rekey_setup_record(frame, len, &msg2, &plan.facts.record);
+    if (!settle(&plan, &input, now, beside ? &identity.node_addr : NULL)) {
+        (void)retire(h, link, FIPS_SETTLE_IN_UNSENDABLE, now);
+        goto out;
+    }
+    if (beside) {
+        restart_candidate *c = &rec->restart;
+        *c = (restart_candidate){.used = true, .replace = replacing, .done = done,
+            .index = index, .transport = t->id, .addr = *from, .link = {link}, .msg2 = msg2,
+            .deadline = fips_deadline(now, fips_duration_from_millis(h->cfg.timing.handshake_timeout_ms))};
+        sodium_memzero(&done, sizeof done);
+        memcpy(c->msg1.bytes, frame, len); c->msg1.len = len;
+        memcpy(c->ephemeral, token.proof.ephemeral, sizeof(c->ephemeral));
+        ++h->restart_pending; hs_timers_invalidate(h);
+    }
+    ok = beside || plan.created;
     sodium_memzero(&msg2, sizeof msg2);
-    ok = true;
+    goto out;
+abandon:
+    (void)settle(&plan, &(fips_settle_input){.kind = FIPS_SETTLE_IN_ABANDON, .data.abandon = {.link = link, .authorized = true}}, now, NULL);
+
 out:
     if (lease.live) { uint32_t index; if (fips_rekey_index_lease_release(&lease, &index)) (void)fips_index_allocator_free(&h->indices, (fips_session_index){index}); }
     if (has_ticket) fipsd_peer_budget_release(&ticket);
@@ -421,12 +585,6 @@ out:
     fips_fmp_rekey_msg1_clear(&token);
     fips_pending_handshake_release(&slot);
     return ok;
-}
-static bool leg_send_wrap(handlers *h, peer_rec *rec, const uint8_t *bytes, size_t len)
-{
-    const fipsd_peer_info *info = fipsd_active_peer_info(rec->peer);
-    fipsd_transport *t = hs_transport(h, info->transport);
-    return t && fipsd_transport_send_lane(t, FIPSD_TRANSPORT_LANE_CONTROL, &info->addr, bytes, len) == 0;
 }
 /* Resolve a candidate index without ever publishing its keys as the peer's
  * live epoch. Workers receive only a key clone; the dispatcher owns admission. */
@@ -436,7 +594,7 @@ bool hs_restart_frame(handlers *h, fipsd_transport *t, const fips_transport_addr
     if (!h->restart_pending) return false;
     for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
         peer_rec *rec = &h->recs[i]; restart_candidate *c = &rec->restart;
-        if (!rec->used || !c->used || !c->lease.live || c->lease.index != header->receiver_idx.value) continue;
+        if (!rec->used || !c->used || c->index != header->receiver_idx.value) continue;
         fips_instant now = hs_now(h);
         if (now.ops->compare(now, c->deadline) >= 0) { restart_clear(h, rec, true, now); return true; }
         /* Transport-strict like a single-path index lookup; the arrival address
@@ -454,7 +612,7 @@ bool hs_restart_frame(handlers *h, fipsd_transport *t, const fips_transport_addr
             fipsd_crypto_job_destroy(&p->job); return true;
         }
         memcpy(p->ad, frame, aad); memcpy(p->input, frame + aad, len - aad);
-        p->job.operation = FIPSD_CRYPTO_OPEN; p->job.counter = header->counter; p->job.token = c->lease.index;
+        p->job.operation = FIPSD_CRYPTO_OPEN; p->job.counter = header->counter; p->job.token = c->index;
         p->job.ad = p->ad; p->job.ad_size = aad; p->job.input = p->input; p->job.input_size = len - aad;
         p->job.output = p->output + aad; p->job.capacity = FIPSD_DP_WIRE - aad;
         p->job.worker_counts = h->dataplane->stats.opened;
@@ -474,7 +632,7 @@ bool hs_restart_result(handlers *h, const fipsd_crypto_job *j)
     if (!h->running) { ++h->dataplane->stats.stale; return true; }
     peer_rec *rec = hs_rec_find(h, &p->peer);
     restart_candidate *c = rec ? &rec->restart : NULL;
-    if (!c || !c->used || c->link.value != p->tag || !c->lease.live || c->lease.index != j->token) {
+    if (!c || !c->used || c->link.value != p->tag || c->index != j->token) {
         /* A sibling frame overtaken by the confirmation now names the promoted
          * link: re-enter the ordinary path under the published keys and replay
          * window. The link id (p->tag) pins it to this candidate's promotion. */
@@ -502,30 +660,23 @@ bool hs_restart_result(handlers *h, const fipsd_crypto_job *j)
         hs_notice(h, FIPSD_NOTICE_HANDSHAKE_FAILED, &identity.node_addr, NULL, 0);
         restart_clear(h, rec, false, now); return true;
     }
-    fipsd_transport *t = hs_transport(h, c->transport);
-    if (!t) { restart_clear(h, rec, false, now); return true; }
+    if (!hs_transport(h, c->transport)) { restart_clear(h, rec, false, now); return true; }
 
-    /* Move the candidate off the incumbent before closing it; retire the epoch
-     * the peer has now proven it left behind. */
     restart_candidate confirmed = *c;
-    sodium_memzero(c, sizeof *c); --h->restart_pending;
     fips_fmp_epoch old_epoch = link_epoch(rec);
-    if (old_epoch.present && memcmp(old_epoch.bytes, confirmed.done.epoch, 8))
-        restart_remember(h, &rec->addr, old_epoch.bytes, true, (fips_instant){0});
-    fips_rekey_carry carry = {0};
-    remove_peer_carry(h, rec, FIPS_REKEY_CLOSE_Restart, false, FIPS_FMP_Restart, &carry, &confirmed.transport, &confirmed.addr);
-    rec = NULL;
-    fips_rekey_setup_facts facts = confirmed.replace ? carry : (fips_rekey_setup_facts){0};
-    /* As in msg1: the setup record answers a retransmitted msg1 from the held msg2. */
-    (void)fips_fmp_rekey_setup_record(confirmed.msg1.bytes, confirmed.msg1.len, &confirmed.msg2, &facts.record);
+    bool changed_epoch = old_epoch.present && memcmp(old_epoch.bytes, confirmed.done.epoch, 8);
     fipsd_peer_ticket ticket = {0};
-    bool reserved = fipsd_peer_table_reserve(h->peers->table, t->id, &ticket) == FIPSD_ADMIT_OK;
-    /* Established at the msg1 source, as before this change; the proving frame
-     * then carries its own arrival address through the ordinary link policy. */
-    peer_rec *created = reserved ? hs_install_peer(h, &identity, t, &confirmed.addr, confirmed.link,
-        FIPS_LINK_INBOUND, &confirmed.done, &confirmed.lease, confirmed.done.theirs, &facts, &ticket) : NULL;
+    handshake_plan plan = {.h = h, .identity = &identity, .done = &confirmed.done,
+        .ticket = &ticket, .link = confirmed.link.value, .expect_install = true, .carry_link = confirmed.replace};
+    (void)fips_fmp_rekey_setup_record(confirmed.msg1.bytes, confirmed.msg1.len, &confirmed.msg2, &plan.facts.record);
+    fips_settle_input proof = {.kind = FIPS_SETTLE_IN_LEG_HEARD,
+        .data.leg_heard = {.link = confirmed.link.value, .from = {p->transport, p->endpoint}}};
+    bool committed = settle(&plan, &proof, now, NULL);
+    peer_rec *created = plan.created;
+    if (!committed && rec->used && rec->restart.used) restart_clear(h, rec, false, now);
+    if (created && changed_epoch)
+        restart_remember(h, &identity.node_addr, old_epoch.bytes, true, (fips_instant){0});
     if (created) {
-        ++h->counters.hs_restart;
         memcpy(p->output, p->ad, p->body);
         size_t len = p->body + j->output_size;
         uint64_t tag = 0;
@@ -539,13 +690,8 @@ bool hs_restart_result(handlers *h, const fipsd_crypto_job *j)
         else if (result.delivered && result.begin <= result.end && result.end <= len)
             fipsd_dp_link_deliver(h, created, p, p->output + result.begin, result.end - result.begin);
     } else {
-        if (reserved) fipsd_peer_budget_release(&ticket);
+        if (ticket.owner) fipsd_peer_budget_release(&ticket);
         ++h->counters.hs_failed;
-    }
-    if (confirmed.lease.live) {
-        uint32_t index;
-        if (fips_rekey_index_lease_release(&confirmed.lease, &index))
-            (void)fips_index_allocator_free(&h->indices, (fips_session_index){index});
     }
     fips_rekey_completed_clear(&confirmed.done); sodium_memzero(&confirmed, sizeof confirmed);
     hs_mark_dirty(h);
@@ -559,7 +705,7 @@ static bool msg2(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
     pending_leg *leg = NULL;
     for (size_t i = 0; i < h->cfg.peer_capacity && !leg; ++i) {
         pending_leg *l = &h->legs[i];
-        if (l->used && l->lease.live && l->lease.index == header.receiver_idx.value && fips_transport_id_equal(l->transport, t->id)) leg = l;
+        if (l->used && l->settled && l->index == header.receiver_idx.value && fips_transport_id_equal(l->transport, t->id)) leg = l;
     }
     if (!leg) {
         /* A rekey reply for an established link resolves through its index. */
@@ -616,60 +762,17 @@ static bool msg2(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
         fips_rekey_completed_clear(&read.done); sodium_memzero(&read, sizeof read);
         handshake_failed(h, leg, false); leg_free(h, leg); return false;
     }
-    peer_rec *existing = hs_rec_find(h, &leg->expected.node_addr);
-    fipsd_peer_event e = {.kind = FIPSD_PEER_MSG2_AUTHENTICATED};
-    e.wire.peer_identity = leg->expected; e.wire.remote_epoch = epoch_of(read.done.epoch);
-    e.wire.their_index = (fips_session_index){read.done.theirs.value};
-    e.outbound.has_existing_peer = existing != NULL;
-    if (existing) {
-        e.outbound.existing_peer_epoch = link_epoch(existing);
-        e.outbound.own_dial = fipsd_active_peer_info(existing->peer)->direction == FIPS_LINK_OUTBOUND;
-    }
-    e.outbound.our_outbound_wins = fips_fmp_cross_connection_winner(&h->me, &leg->expected.node_addr, true);
-    fipsd_peer_actions actions;
-    fipsd_peer_machine_step(&leg->machine, hs_now(h), &e, &actions);
-    bool promote = false, swap = false, keep = false, restart = false;
-    for (size_t i = 0; i < actions.count; ++i) {
-        switch (actions.items[i].kind) {
-        case FIPSD_PEER_PROMOTE: promote = true; break;
-        case FIPSD_PEER_CROSS_SWAP: swap = true; break;
-        case FIPSD_PEER_CROSS_KEEP: keep = true; break;
-        case FIPSD_PEER_INVALIDATE: case FIPSD_PEER_LOST_LINK: restart = true; break;
-        default: break;
-        }
-    }
-    fips_rekey_carry carry = {0}, fresh = {0}, *facts = &fresh;
-    (void)fips_fmp_rekey_setup_record(leg->machine.conn.handshake_msg1, leg->machine.conn.handshake_msg1_len, NULL, &fresh.record);
-    if (keep) {
-        ++h->counters.hs_cross_keep;
-        fips_rekey_completed_clear(&read.done); sodium_memzero(&read, sizeof read);
-        leg_free(h, leg);
-        return true;
-    }
-    if (existing && (swap || restart)) {
-        if (swap) ++h->counters.hs_cross_swap; else ++h->counters.hs_restart;
-        remove_peer_carry(h, existing, swap ? FIPS_REKEY_CLOSE_CrossConnectionMove : FIPS_REKEY_CLOSE_Restart,
-                          false, swap ? FIPS_FMP_Other : FIPS_FMP_Restart, &carry, &leg->transport, &leg->addr);
-        if (swap) { carry.record = fresh.record; facts = &carry; }
-        promote = true;
-    }
-    if (!promote) { fips_rekey_completed_clear(&read.done); sodium_memzero(&read, sizeof read); return true; }
-    fips_peer_identity identity = leg->expected;
-    fips_transport_addr addr = leg->addr;
-    fips_link_id link = leg->link;
-    fips_rekey_index_lease lease = leg->lease; leg->lease = (fips_rekey_index_lease){0};
-    fipsd_peer_ticket ticket = leg->ticket; leg->has_ticket = false;
-    peer_rec *rec = hs_install_peer(h, &identity, t, &addr, link, FIPS_LINK_OUTBOUND, &read.done, &lease, read.done.theirs, facts, &ticket);
-    if (!rec) {
-        METRIC(h, handshake, bad_state);
-        fipsd_peer_budget_release(&ticket);
-        fips_rekey_completed_clear(&read.done); sodium_memzero(&read, sizeof read);
-        handshake_failed(h, leg, false); leg_free(h, leg);
-        return false;
-    }
+    handshake_plan plan = {.h = h, .identity = &leg->expected, .done = &read.done,
+        .ticket = &leg->ticket, .link = leg->link.value, .expect_install = true};
+    (void)fips_fmp_rekey_setup_record(leg->machine.conn.handshake_msg1, leg->machine.conn.handshake_msg1_len, NULL, &plan.facts.record);
+    fips_settle_input in = {.kind = FIPS_SETTLE_IN_MSG2,
+        .data.msg2 = {.link = leg->link.value, .from = {t->id, *from}}};
+    memcpy(in.data.msg2.epoch, read.done.epoch, sizeof(in.data.msg2.epoch));
+    bool committed = settle(&plan, &in, hs_now(h), NULL);
     fips_rekey_completed_clear(&read.done); sodium_memzero(&read, sizeof read);
+    if (!committed || plan.rejected) handshake_failed(h, leg, false);
     leg_free(h, leg);
-    return true;
+    return committed && !plan.rejected;
 }
 bool hs_handshake_frame(handlers *h, fipsd_transport *t, const fips_transport_addr *from, uint8_t *frame, size_t len, int phase)
 { hs_timers_invalidate(h); return phase == 1 ? msg1(h, t, from, frame, len) : msg2(h, t, from, frame, len); }

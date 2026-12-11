@@ -404,15 +404,23 @@ typedef struct duo {
     test_node x, y; /* x: the smaller node, never dials; y: dials x */
     test_node z;    /* optional claimant: a third identity on x's device address */
     bool has_z;
+    _Atomic uint64_t y_clock_offset_ms;
     fipsd_ble_radio *rx, *ry, *rz;
     fipsd_node_handlers_config hcfg;
 } duo;
 _Static_assert(sizeof(duo) < 64 * 1024, "a stack fixture"); /* Windows has a 1 MB stack, shared by everything below */
+static fips_instant challenger_clock(void *ctx)
+{
+    duo *d = ctx;
+    fips_clock host = fipsd_host_os_clock();
+    return fips_deadline(host.now(host.ctx), fips_duration_from_millis(atomic_load(&d->y_clock_offset_ms)));
+}
 /* Y dials X, the nodes converge, an XK session carries datagrams both ways: one verified link, the loser. */
 static void duo_up(duo *d, bool claimant)
 {
     nt_events.count = 0;
     memset(d, 0, sizeof *d);
+    atomic_init(&d->y_clock_offset_ms, 0);
     d->rt = runtime_new();
     handlers_config(&d->hcfg);
     if (claimant) {
@@ -424,7 +432,9 @@ static void duo_up(duo *d, bool claimant)
     }
     ble_spec sx = {.dev = 0x0A, .auto_connect = false, .scan = false, .advertise = true, .accept = true, .connect_timeout_ms = CHALLENGE_WINDOW_MS};
     ble_spec sy = {.dev = 0x0B, .auto_connect = true, .scan = true, .advertise = true, .accept = true, .connect_timeout_ms = CHALLENGE_WINDOW_MS};
-    assert(ble_node_open(&d->x, "X", yaml_b, &d->hcfg, &sx, &d->rx) && ble_node_open(&d->y, "Y", yaml_a, &d->hcfg, &sy, &d->ry));
+    fipsd_node_handlers_config yc = d->hcfg;
+    yc.clock = (fips_clock){challenger_clock, d};
+    assert(ble_node_open(&d->x, "X", yaml_b, &d->hcfg, &sx, &d->rx) && ble_node_open(&d->y, "Y", yaml_a, &yc, &sy, &d->ry));
     assert(fipsd_runtime_register(d->rt, fipsd_node_subsystem(d->x.node)) == 0);
     assert(fipsd_runtime_register(d->rt, fipsd_node_subsystem(d->y.node)) == 0);
     nt_watch_publications();
@@ -488,6 +498,11 @@ static void challenger_promoted(void)
     assert(fipsd_ble_radio_orphan_links(d.rx) == 1);
     fipsd_node_notice *e = await_tallied(x, &tx, FIPSD_NOTICE_LINK_DOWN, &y->identity.node_addr); assert(e); free(e);
     assert(fipsd_ble_connected_count(y->transport) == 1 && fipsd_ble_is_verified(y->transport, x->addr) == 1 && link_id_at(y, x->addr) == old_link);
+    /* Y must still hold the verified link, but the orphaned link must be
+     * past settlement's heard floor before it will answer a replacement.
+     * Move only the node interval clock; BLE's tie/supervision times and
+     * the real IK/AEAD traffic are unchanged. */
+    (void)atomic_fetch_add(&d.y_clock_offset_ms, UINT64_C(16000));
     /* X dials Y again at the same device address inside the tie window, and the newcomer wins the tie-break. */
     assert(x->transport->ops->connect_async(x->transport, y->addr) == 0);
     await_pool(y, has_challenger, x->addr);

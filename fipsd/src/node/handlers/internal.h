@@ -51,10 +51,11 @@ typedef struct fipsd_node_handlers handlers;
  * pending_outbound index). The Noise initiator state lives in the IK profile's
  * handshake owner until msg2 completes it into the link machine. */
 typedef struct pending_leg {
-    bool used, hs_live, has_ticket, configured;
+    bool used, hs_live, has_ticket, configured, settled;
     fipsd_peer_machine machine;
     fips_rekey_hs hs;
-    fips_rekey_index_lease lease;
+    fips_rekey_index_lease lease; /* owns only until DIAL commits */
+    uint32_t index; /* nonowning receive selector after DIAL */
     fips_peer_identity expected;
     fips_transport_id transport;
     fips_transport_addr addr;
@@ -70,7 +71,7 @@ typedef struct pending_leg {
 typedef struct restart_candidate {
     bool used, replace;
     fips_rekey_completed done;   /* keys derived from our fresh msg2 ephemeral */
-    fips_rekey_index_lease lease; /* candidate receive index, unbound until confirmed */
+    uint32_t index; /* candidate index owned by settlement, not published */
     fips_rekey_wire msg1, msg2;  /* exact-retransmit match, resend and setup record */
     uint8_t ephemeral[32];
     fips_transport_id transport;
@@ -80,7 +81,7 @@ typedef struct restart_candidate {
 } restart_candidate;
 /* Host record beside each table member (dispatcher-only). */
 typedef struct peer_rec {
-    bool used, path_live, tree_pending, filter_pending, heard, disconnecting;
+    bool used, path_live, tree_pending, filter_pending, heard, disconnecting, settle_installed;
     fips_node_addr addr;
     fipsd_active_peer *peer;
     restart_candidate restart;
@@ -366,8 +367,7 @@ void hs_index_forget_peer(handlers *h, const fips_node_addr *peer);
 
 /* settle/exec/install.c: the caller retains cleanup responsibility for a
  * ticket/lease not consumed by the install. */
-peer_rec *hs_install_peer(handlers *h, const fips_peer_identity *identity, fipsd_transport *t,
-    const fips_transport_addr *addr, fips_link_id link, fips_link_direction direction,
+peer_rec *hs_install_prepared_peer(handlers *h, fipsd_active_peer *peer, fipsd_transport *t,
     fips_rekey_completed *done, fips_rekey_index_lease *lease, fips_rekey_index theirs,
     const fips_rekey_carry *carry, fipsd_peer_ticket *ticket);
 /* handlers.c */

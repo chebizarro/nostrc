@@ -82,6 +82,16 @@ bool hs_settle_uses(const handlers *h, const fips_settle_pair *pair, uint64_t ex
     return t && fips_settle_link_in_use(fips_settle_table_links(t), pair, except);
 }
 
+void hs_settle_heard(handlers *h, const fips_node_addr *peer, fips_settle_pair from, uint8_t kind, fips_instant now)
+{
+    hs_settlement *s = h->settlement;
+    if (!s || s->executing) return;
+    fips_settle_input in = {.kind = FIPS_SETTLE_IN_HEARD, .data.heard = {*peer, from, kind}};
+    /* HEARD is the core's output-free, no-checkpoint authenticated hot path. */
+    if (fips_settle_table_step(&s->table, &in, now) != FIPS_OK)
+        FIPSD_ERROR(HMOD, "settlement heard update refused");
+}
+
 static bool release(handlers *h, fips_rekey_index_lease *lease)
 {
     uint32_t index;

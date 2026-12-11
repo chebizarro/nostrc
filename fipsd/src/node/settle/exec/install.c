@@ -23,14 +23,15 @@ static void promoted(handlers *h, peer_rec *rec)
 }
 /* Import into a reserved peer slot. On refusal the caller disposes of any
  * resources not consumed here, including the retained ticket. */
-peer_rec *hs_install_peer(handlers *h, const fips_peer_identity *identity, fipsd_transport *t,
-    const fips_transport_addr *addr, fips_link_id link, fips_link_direction direction,
+peer_rec *hs_install_prepared_peer(handlers *h, fipsd_active_peer *peer, fipsd_transport *t,
     fips_rekey_completed *done, fips_rekey_index_lease *lease, fips_rekey_index theirs,
     const fips_rekey_carry *carry, fipsd_peer_ticket *ticket)
 {
     fips_instant now = hs_now(h);
-    fipsd_active_peer *peer = fipsd_active_peer_create(identity, t->id, addr, link, direction, hs_wall_ms(h), now, h->cfg.timing);
-    if (!peer) return NULL;
+    const fipsd_peer_info *info = fipsd_active_peer_info(peer);
+    const fips_transport_addr *addr = &info->addr;
+    fips_link_direction direction = info->direction;
+    const fips_peer_identity *identity = &info->identity;
     fips_rekey_env env; hs_env(h, &env, t->id.value);
     fips_rekey_ids ids = {.lease = *lease, .theirs = theirs, .transport = t->id.value};
     fips_rekey_setup_facts facts = *carry;

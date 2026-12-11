@@ -39,6 +39,8 @@ bool hs_settle_uses(const handlers *, const fips_settle_pair *, uint64_t except)
 hs_settle_result hs_settle_close(handlers *, fips_instant, const hs_settle_effects *);
 /* Drain leases at dispatcher detach after the host peers close. */
 void hs_settle_detach(handlers *);
+bool hs_settle_feedback(handlers *, const fips_settle_input *);
+void hs_settle_heard(handlers *, const fips_node_addr *, fips_settle_pair, uint8_t kind, fips_instant);
 void hs_settle_destroy(handlers *);
 
 #endif

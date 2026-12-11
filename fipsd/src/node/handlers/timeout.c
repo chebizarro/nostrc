@@ -5,6 +5,7 @@
  * per-subsystem nearest deadlines are cached (hs_timers), not rescanned per
  * wake: see FIPSD_TIMER_VERIFY_MS. */
 #include "node/handlers/internal.h"
+#include "node/settle/table.h"
 #include <stdlib.h>
 
 /* A control snapshot build is expensive (arena, JSON rows, stats rings), so
@@ -109,6 +110,7 @@ typedef struct unproven_scope { handlers *h; fips_transport_id transport; } unpr
 static bool held(void *arg, const fips_transport_addr *a)
 {
     unproven_scope *s = arg; handlers *h = s->h;
+    if (hs_settle_uses(h, &(fips_settle_pair){s->transport, *a}, UINT64_MAX)) return true;
     if (h->peers && fipsd_peer_table_endpoint(h->peers->table, s->transport, a)) return true;
     for (size_t i = 0; i < h->cfg.peer_capacity; ++i)
         if (h->legs[i].used && fips_transport_id_equal(h->legs[i].transport, s->transport) &&

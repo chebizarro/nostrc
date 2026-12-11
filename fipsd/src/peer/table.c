@@ -76,6 +76,14 @@ fipsd_peer_admission fipsd_peer_table_reserve(fipsd_peer_table *t,
     if (fipsd_peer_budget_used(t->budget).connections >= t->capacity) return FIPSD_ADMIT_STORAGE;
     return fipsd_peer_budget_acquire(t->budget, transport, true, ticket);
 }
+bool fipsd_peer_table_can_promote(fipsd_peer_table *t, const fipsd_peer_ticket *ticket, const fipsd_active_peer *credit)
+{
+    if (ticket->owner != t->budget || (!credit && t->count == t->capacity)) return false;
+    if (!credit) return fipsd_peer_budget_can_promote(ticket, NULL);
+    size_t i = lower(t, &fipsd_active_peer_info(credit)->identity.node_addr);
+    return i < t->count && t->entries[i].peer == credit &&
+        fipsd_peer_budget_can_promote(ticket, &t->entries[i].ticket);
+}
 fipsd_peer_admission fipsd_peer_table_insert_reserved(fipsd_peer_table *t,
     fipsd_active_peer *p, fipsd_peer_ticket *reservation)
 {

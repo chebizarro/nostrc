@@ -2,6 +2,7 @@
  * link. Production node, dispatcher, workers and loopback transport; the wire
  * peer uses production IK/AEAD but controls restart, replay and confirmation. */
 #include "handshake_fixture.h"
+#include "node/settle/table.h"
 #include "test_tmpdir.h"
 #include <stdio.h>
 
@@ -17,8 +18,8 @@ static void incumbent_intact(const hf_state *live, const hf_state *s)
 static void candidate_index(handshake_fixture *f, void *arg)
 {
     peer_rec *r = hs_rec_find(f->h, &f->remote.node_addr);
-    assert(r && r->restart.used && r->restart.lease.live);
-    *(uint32_t *)arg = r->restart.lease.index;
+    assert(r && r->restart.used);
+    *(uint32_t *)arg = r->restart.index;
 }
 /* Hold deadlines are poll deadlines, not sleeps: drive the poll past them. */
 static void expire(handshake_fixture *f, void *arg)
@@ -74,6 +75,9 @@ static void replay_refused(handshake_fixture *f, const hf_state *live, const fip
 /* A restart msg1 that is held: msg2 answered, nothing of the incumbent moves. */
 static void held(handshake_fixture *f, const hf_state *live, const fips_rekey_wire *msg1)
 {
+    /* The heard/restart dampener interval is 15 s. Age the real node's
+     * interval clock, never its key state or the wire traffic. */
+    hf_advance(f, 16000);
     hf_send(f, f->client, msg1->bytes, msg1->len);
     incumbent_intact(live, &f->after);
     assert(!memcmp(&f->after.keys, &f->before.keys, sizeof f->before.keys)); /* replay window included */
@@ -157,9 +161,104 @@ static void dial_remote(handshake_fixture *f, void *arg)
     assert(hs_dial(h, &f->remote, (fips_transport_id){1}, fipsd_loopback_transport_address(f->client), false));
     h->cfg.timing.handshake_timeout_ms = timeout;
 }
+static void assert_candidate_owned(handshake_fixture *f, void *arg)
+{
+    const hf_state *live = arg;
+    const fips_settle_table *t = hs_settle_view(f->h);
+    assert(t);
+    const fips_settle_held *incumbent = fips_settle_table_held(t, &f->remote.node_addr);
+    assert(incumbent && incumbent->link == live->info.link.value);
+    peer_rec *r = hs_rec_find(f->h, &f->remote.node_addr);
+    uint64_t candidate;
+    assert(fips_settle_table_redialing(t, &f->remote.node_addr, &candidate));
+    assert(r && r->restart.used && r->restart.link.value == candidate);
+    const fips_settle_leg *leg = fips_settle_leg_get(fips_settle_table_legs(t), candidate);
+    assert(leg && leg->lease.live && leg->lease.index == r->restart.index);
+}
+
+static void long_history_timing(fipsd_node_handlers_config *h, const fipsd_config *config)
+{
+    /* This trace advances the interval clock over a thousand seconds to
+     * exercise bounded history. Test candidate lease counts independently
+     * of a concurrent timer-originated periodic rekey. */
+    fipsd_config_core_params(config, &h->core);
+    h->has_core = true;
+    h->core.link_rekey.after = fips_duration_from_millis(3600000);
+}
+
+static void replacement_timing(fipsd_node_handlers_config *h, const fipsd_config *config)
+{
+    long_history_timing(h, config);
+    /* Both real attempts must be before the normal rekey eligibility age,
+     * even after aging past the 15-second settlement floor twice. */
+    h->core.link_rekey.link_age = fips_duration_from_millis(60000);
+}
+
+static void same_epoch_replacement(void)
+{
+    handshake_fixture f;
+    hf_init_with(&f, replacement_timing);
+    hf_start(&f, 0x42);
+    hf_send(&f, f.client, f.msg1.bytes, f.msg1.len);
+    hf_finish(&f);
+    hf_heartbeat(&f);
+    hf_state live, after;
+    hf_snapshot(&f, &live);
+    assert(live.peers == 1 && live.frames_in == 1);
+    const size_t incumbent_indices = live.indices;
+
+    /* Real same-epoch IK on the held pair requests replacement before the
+     * periodic rekey floor. Answering must not evict the working link. */
+    fips_rekey_completed old = f.live;
+    hf_start(&f, 0x42);
+    held(&f, &live, &f.msg1);
+    hf_call(&f, assert_candidate_owned, &live);
+    hf_finish(&f);
+    fips_rekey_completed candidate = f.live;
+    f.live = old;
+    traffic(&f, &live);
+    old = f.live;
+
+    /* A fresh proof after a deny reload must release only the candidate. */
+    const char *tmp = fipsd_test_tmpdir(NULL);
+    char path[4096];
+    snprintf(path, sizeof path, "%s/same-epoch.deny", tmp);
+    hf_policy(&f, true, path);
+    f.live = candidate;
+    hf_heartbeat(&f);
+    hf_snapshot(&f, &after);
+    assert(after.restart_pending == 0);
+    assert(after.indices == incumbent_indices);
+    assert(after.frames_in == live.frames_in);
+    incumbent_intact(&live, &after);
+    live = after;
+    fips_rekey_completed_clear(&candidate);
+
+    hf_policy(&f, false, path);
+    f.live = old;
+    traffic(&f, &live);
+    old = f.live;
+    hf_start(&f, 0x42);
+    held(&f, &live, &f.msg1);
+    hf_call(&f, assert_candidate_owned, &live);
+    hf_finish(&f);
+    candidate = f.live;
+    f.live = old;
+    traffic(&f, &live);
+    assert(live.indices == incumbent_indices + 1);
+    live.indices = incumbent_indices; /* confirmation releases the incumbent index */
+    f.live = candidate;
+    hf_heartbeat(&f);
+    confirmed(&f, &live, 1);
+    assert(live.peers == 1 && live.bindings == 1);
+    fips_rekey_completed_clear(&old);
+    fips_rekey_completed_clear(&candidate);
+    hf_destroy(&f);
+}
+
 int main(void)
 {
-    handshake_fixture f; hf_init(&f);
+    handshake_fixture f; hf_init_with(&f, long_history_timing);
     hf_state live;
     fips_rekey_wire stale_a, stale_b;
 
@@ -229,6 +328,7 @@ int main(void)
         hf_state s; hf_snapshot(&f, &s);
         assert(s.restart_pending == 0 && s.indices == live.indices);
         incumbent_intact(&live, &s);
+        traffic(&f, &live);
     }
     traffic(&f, &live);
     /* Forgotten by memory, A is held again but can never confirm. */
@@ -298,5 +398,6 @@ int main(void)
     held(&f, &live, &f.msg1);
     free(hf_wire(&f, 2));
     hf_destroy(&f);
+    same_epoch_replacement();
     return 0;
 }

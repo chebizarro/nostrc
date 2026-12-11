@@ -30,6 +30,7 @@ typedef struct handshake_fixture {
     fips_rekey_completed live;
     fips_rekey_wire msg1;
     uint32_t index;
+    _Atomic uint64_t clock_offset_ms;
     hf_state before, after;
     struct { void (*fn)(struct handshake_fixture *, void *); void *arg; } request;
     bool (*on_event)(void *, const fipsd_transport_event *);
@@ -49,6 +50,7 @@ void hf_send(handshake_fixture *, fipsd_transport *, const uint8_t *, size_t);
 void hf_open(handshake_fixture *, fipsd_transport *, const uint8_t *, size_t); /* established frame; await its OPEN result */
 fipsd_transport_event *hf_wire(handshake_fixture *, uint8_t type);
 void hf_finish(handshake_fixture *); /* read/authenticate msg2 */
+void hf_advance(handshake_fixture *, uint64_t ms); /* deterministic interval clock */
 void hf_heartbeat(handshake_fixture *); /* send real AEAD, await worker result */
 void hf_policy(handshake_fixture *, bool deny, const char *path);
 void hf_wait(GoChannel *);

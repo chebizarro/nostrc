@@ -1,5 +1,6 @@
 #include "handshake_fixture.h"
 #include <stdio.h>
+#include <stdatomic.h>
 static handshake_fixture *active;
 static const char *yaml = "node: {identity: {nsec: '1111111111111111111111111111111111111111111111111111111111111111'}, control: {enabled: false}}";
 void hf_wait(GoChannel *c)
@@ -63,10 +64,18 @@ static void snapshot(handshake_fixture *f, void *arg) { hf_state_read(f, arg); }
 void hf_snapshot(handshake_fixture *f, hf_state *s) { hf_call(f, snapshot, s); }
 static fipsd_network_snapshot *network(void *arg)
 { (void)arg; return calloc(1, sizeof(fipsd_network_snapshot)); }
+static fips_instant fixture_now(void *ctx)
+{
+    handshake_fixture *f = ctx;
+    fips_clock clock = fipsd_host_os_clock();
+    return fips_deadline(clock.now(clock.ctx), fips_duration_from_millis(atomic_load(&f->clock_offset_ms)));
+}
+void hf_advance(handshake_fixture *f, uint64_t ms)
+{ (void)atomic_fetch_add(&f->clock_offset_ms, ms); }
 void hf_init(handshake_fixture *f) { hf_init_with(f, NULL); }
 void hf_init_with(handshake_fixture *f, void (*tune)(fipsd_node_handlers_config *, const fipsd_config *))
 {
-    memset(f, 0, sizeof *f); active = f;
+    memset(f, 0, sizeof *f); atomic_init(&f->clock_offset_ms, 0); active = f;
     fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.workers = 2; rc.handle_signals = false;
     f->rt = fipsd_runtime_create(&rc); assert(f->rt);
     f->net = fipsd_loopback_network_create(); assert(f->net);
@@ -75,6 +84,7 @@ void hf_init_with(handshake_fixture *f, void (*tune)(fipsd_node_handlers_config 
     fipsd_node_handlers_config hc; fipsd_node_handlers_config_default(&hc);
     hc.peer_capacity = hc.tree_peer_capacity = hc.session_capacity = 4; hc.cache_entries = 32;
     hc.notice_capacity = 256; hc.timing.handshake_timeout_ms = 1000;
+    hc.clock = (fips_clock){fixture_now, f};
     if (tune) tune(&hc, cfg);
     f->h = fipsd_node_handlers_create(&hc); assert(f->h);
     static fipsd_netmon_source source;

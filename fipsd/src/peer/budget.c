@@ -77,6 +77,20 @@ fipsd_peer_admission fipsd_peer_budget_acquire(fipsd_peer_budget *b,
     *ticket = (fipsd_peer_ticket){b, id, pending};
     return FIPSD_ADMIT_OK;
 }
+bool fipsd_peer_budget_can_promote(const fipsd_peer_ticket *ticket, const fipsd_peer_ticket *credit)
+{
+    if (!ticket->owner || !ticket->pending || (credit && (credit->owner != ticket->owner || credit->pending)))
+        return false;
+    fipsd_peer_budget *b = ticket->owner;
+    transport_budget *t = find(b, ticket->transport);
+    if (!t) return false;
+    fipsd_peer_caps total_used = b->used, transport_used = t->used;
+    if (credit) {
+        count(&total_used, false, false);
+        if (fips_transport_id_equal(credit->transport, ticket->transport)) count(&transport_used, false, false);
+    }
+    return admits(b->cap, total_used, false) && admits(t->cap, transport_used, false);
+}
 fipsd_peer_admission fipsd_peer_budget_promote(fipsd_peer_ticket *ticket)
 {
     if (!ticket->owner || !ticket->pending) return FIPSD_ADMIT_BUSY;
