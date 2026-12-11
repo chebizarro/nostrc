@@ -234,6 +234,181 @@ static void meta(fipsd_nostr_advert *a)
     a->has_relays = a->has_stun = true; a->relay_count = a->stun_count = 1;
     strcpy(a->relays[0], "wss://relay.example"); strcpy(a->stun[0], "stun:stun.example.org:3478");
 }
+/* Endpoint rows from upstream adverts/tests/ingest.rs at 6e44e88b.
+ * Use the real signed advert ingest path, not a duplicate of its predicate. */
+#define ONION_V3 "7c5mtyo5mk477t7l4mg56xs4wcnt4zrsqtjampijy532ggxgdg42gcyd.onion"
+#define ONION_V3_UPPER "7C5MTYO5MK477T7L4MG56XS4WCNT4ZRSQTJAMPIJY532GGXGDG42GCYD.ONION"
+#define L63 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+#define L64 L63 "a"
+#define B61 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+#define B62 B61 "b"
+#define BOTH(addr, pass) {U, addr, pass, NULL}, {T, addr, pass, NULL}
+static void endpoint_ingest(void)
+{
+    const fipsd_nostr_transport U = FIPSD_NOSTR_UDP, T = FIPSD_NOSTR_TCP, O = FIPSD_NOSTR_TOR;
+    const struct { fipsd_nostr_transport transport; const char *addr; bool pass; const char *name; } rows[] = {
+        /* the_frc_c8_endpoint_rule_holds_where_the_node_follows_it */
+        {U, "nat", true, NULL},
+        {U, "NAT", true, NULL},
+        {T, "nat", false, NULL},
+        {O, "nat", false, NULL},
+        {T, "fips.example.com:8443", true, NULL},
+        {U, "192.0.2.1:2121", false, NULL},
+        {U, "10.0.0.1:2121", false, NULL},
+        {U, "100.64.0.1:2121", false, NULL},
+        {U, "[fd00::1]:2121", false, NULL},
+        {U, "198.18.0.1:2121", true, NULL},
+        {T, "localhost:80", false, NULL},
+        {T, "[localhost]:80", false, NULL},
+        {T, "[]:80", false, NULL},
+        {T, "example.com:0", false, NULL},
+        {U, "example.com", false, NULL},
+        {U, " nat ", true, NULL},
+        {U, "[fe80::1%4294967295]:2121", false, NULL},
+        {U, "example.com:+080", true, NULL},
+        {O, "", false, NULL},
+        {O, "  \t", false, NULL},
+        {O, "nat", false, NULL},
+        {O, " NaT ", false, NULL},
+        /* the_endpoint_rule_is_stricter_than_frc_c8_for_these_forms */
+        {U, "[::ffff:10.0.0.1]:2121", false, NULL},
+        {U, "127.1:2121", false, NULL},
+        {U, "[ 10.0.0.1]:2121", false, NULL},
+        {U, "[fe80::1%eth0]:2121", false, NULL},
+        {U, "[fe80::1%4294967296]:2121", false, NULL},
+        {U, "[2001:db8::1]:2121", false, NULL},
+        {O, "abc.onion:443", false, NULL},
+        {O, "anything else", false, NULL},
+        /* the_endpoint_rule_refuses_an_excluded_address_in_ipv4_mapped_form */
+        BOTH("[::ffff:127.0.0.1]:2121", false),
+        BOTH("[::ffff:10.0.0.1]:2121", false),
+        BOTH("[::ffff:192.168.1.1]:2121", false),
+        BOTH("[::ffff:100.64.0.1]:2121", false),
+        BOTH("[::ffff:192.0.2.1]:2121", false),
+        BOTH("[::ffff:8.8.8.8]:2121", true),
+        /* ipv4_compatible_and_translated_addresses_are_refused_and_nat64_is_judged_by_its_ipv4_address */
+        BOTH("[::127.0.0.1]:2121", false),
+        BOTH("[::10.0.0.1]:2121", false),
+        BOTH("[::8.8.8.8]:2121", false),
+        BOTH("[::ffff:0:127.0.0.1]:2121", false),
+        BOTH("[::ffff:0:192.168.1.1]:2121", false),
+        BOTH("[::ffff:0:8.8.8.8]:2121", false),
+        BOTH("[64:ff9b::127.0.0.1]:2121", false),
+        BOTH("[64:ff9b::10.0.0.1]:2121", false),
+        BOTH("[64:ff9b::100.64.0.1]:2121", false),
+        BOTH("[64:ff9b::192.0.2.1]:2121", false),
+        BOTH("[64:ff9b::8.8.8.8]:2121", true),
+        BOTH("[64:ff9b::198.18.0.1]:2121", true),
+        BOTH("[::ffff:127.0.0.1]:2121", false),
+        BOTH("[::ffff:8.8.8.8]:2121", true),
+        BOTH("[2600::1]:2121", true),
+        /* the_endpoint_rule_refuses_a_zoned_address */
+        {U, "[2600::1%7]:2121", false, "a zoned global address"},
+        {U, "[2600::1]:2121", true, "the same address unzoned"},
+        {U, "[fe80::1%3]:2121", false, "a zoned link-local address"},
+        /* the_endpoint_rule_refuses_numeric_and_malformed_host_spellings */
+        BOTH("127.1:2121", false),
+        BOTH("10.1:2121", false),
+        BOTH("2130706433:2121", false),
+        BOTH("0x7f000001:2121", false),
+        BOTH("0X7F000001:2121", false),
+        BOTH("0x7F000001:2121", false),
+        BOTH("0x7f.1:2121", false),
+        BOTH("0177.0.0.1:2121", false),
+        BOTH("010.0.0.1:2121", false),
+        BOTH("127.000000000000000001:2121", false),
+        BOTH("10.0.0.1.:2121", false),
+        BOTH("1.2.3.4.5:2121", false),
+        BOTH("10.0.0.1:+2121", false),
+        BOTH("[ 10.0.0.1]:2121", false),
+        BOTH("[fe80::1%eth0]:2121", false),
+        BOTH("[fe80::1%4294967296]:2121", false),
+        BOTH("[example.com]:443", false),
+        BOTH("2600::1:2121", false),
+        BOTH("exa mple.com:80", false),
+        BOTH("foo.localhost:80", false),
+        BOTH("localhost.:80", false),
+        BOTH("bücher.de:443", false),
+        BOTH(L64 ".example:443", false),
+        BOTH(L63 "." L63 "." L63 "." B62 ":443", false),
+        /* the_endpoint_rule_still_accepts_the_host_names_the_tree_dials */
+        BOTH("fips.example.com:8443", true),
+        BOTH("fips-nat-relay:7777", true),
+        BOTH("my_container:2121", true),
+        BOTH("example.com.:443", true),
+        BOTH("example.com:+080", true),
+        BOTH("1e100.net:443", true),
+        BOTH("123.example:80", true),
+        BOTH("0xdeadbeef.example:443", true),
+        BOTH("8.8.8.8:+2121", true),
+        BOTH(L63 ".example:443", true),
+        BOTH(L63 "." L63 "." L63 "." B61 ":443", true),
+        /* the_endpoint_rule_refuses_the_reserved_ranges */
+        {U, "0.1.2.3:2121", false, NULL},
+        {U, "240.0.0.1:2121", false, NULL},
+        {U, "[2001:db8::1]:2121", false, NULL},
+        {U, "198.18.0.1:2121", true, NULL},
+        /* the_endpoint_rule_accepts_a_version_3_onion_and_nothing_else_for_tor */
+        {O, ONION_V3 ":443", true, NULL},
+        {O, ONION_V3_UPPER ":443", true, NULL},
+        {O, "fipsopendiscoveryseedxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.onion:443", true, NULL},
+        {O, "abc.onion:443", false, NULL},
+        {O, "abcdefghij234567.onion:443", false, NULL},
+        {O, ONION_V3, false, NULL},
+        {O, ONION_V3 ":0", false, NULL},
+        {O, "www." ONION_V3 ":443", false, NULL},
+        {O, "example.com:443", false, NULL},
+        {O, "10.0.0.1:443", false, NULL},
+        {O, "anything else", false, NULL},
+        {O, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1.onion:443", false, NULL},
+        /* Additional boundaries for the C parser. */
+        BOTH("[2600::1%0]:2121", false),
+        BOTH("[8.8.8.8]:443", false),
+        BOTH("8.8.008.8:443", false),
+        BOTH("foo.0x:443", false),
+        BOTH("foo.42:443", false),
+        BOTH("foo..com:443", false),
+        BOTH("foo.com..:443", false),
+        BOTH(L63 "." L63 "." L63 "." B61 ".:+65535", true),
+    };
+    fips_identity *id = identity("0000000000000000000000000000000000000000000000000000000000000004");
+    fipsd_nostr_advert a = {.endpoint_count = 1, .endpoints = {{T, "8.8.8.8:443"}}};
+    NostrEvent *event = NULL;
+    OK(fipsd_nostr_advert_build(id, &a, FIPSD_NOSTR_IDENTIFIER, 2000000000, 3600, &event));
+    meta(&a);
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; ++i) {
+        a.endpoints[0].transport = rows[i].transport;
+        CHECK(strlen(rows[i].addr) < sizeof a.endpoints[0].addr);
+        strcpy(a.endpoints[0].addr, rows[i].addr);
+        char *body = fipsd_nostr_advert_content(&a); CHECK(body);
+        nostr_event_set_content(event, body); free(body); OK(fn_sign(event, id));
+        fipsd_nostr_advert parsed; uint64_t until;
+        fipsd_nostr_status status = fipsd_nostr_advert_parse(event, FIPSD_NOSTR_IDENTIFIER,
+            UINT64_C(2000000000000), 3600000, &parsed, &until);
+        fipsd_nostr_status want = rows[i].pass ? FIPSD_NOSTR_OK : FIPSD_NOSTR_INVALID;
+        if (status != want)
+            fprintf(stderr, "endpoint ingest row %zu (%s, transport %d, %s): got %d, expected %d\n",
+                i, rows[i].name ? rows[i].name : "upstream", rows[i].transport, rows[i].addr, status, want);
+        CHECK(status == want);
+        if (status == FIPSD_NOSTR_OK) {
+            CHECK(parsed.endpoint_count == 1 && !strcmp(parsed.endpoints[0].addr, rows[i].addr));
+            /* Upstream accepts " nat " as syntax, but only unpadded NAT is
+             * a traversal marker and retains signal metadata. */
+            bool nat = rows[i].transport == U &&
+                (!strcmp(rows[i].addr, "nat") || !strcmp(rows[i].addr, "NAT"));
+            CHECK(parsed.has_relays == nat && parsed.has_stun == nat);
+        }
+        ++checks;
+    }
+    nostr_event_free(event);
+    fips_identity_destroy(id);
+}
+#undef BOTH
+#undef L63
+#undef L64
+#undef B61
+#undef B62
+#undef ONION_V3_UPPER
 static void expect_body(const fipsd_nostr_advert *a, const char *want)
 {
     char *body = fipsd_nostr_advert_content(a); CHECK(body);
@@ -249,9 +424,10 @@ static void local_adverts(void)
         {FIPSD_NOSTR_TOR, "exampleonion.onion:1234"}}};
     expect_body(&a, BODY("{\"transport\":\"tcp\",\"addr\":\"203.0.113.10:443\"},"
         "{\"transport\":\"tor\",\"addr\":\"exampleonion.onion:1234\"}") "}"); /* ..._without_nat_metadata */
+    strcpy(a.endpoints[1].addr, ONION_V3 ":1234");
     meta(&a); CHECK(fipsd_nostr_advert_publishable(&a)); /* documentation range never published */
     CHECK(a.endpoint_count == 1 && !a.has_relays && !a.has_stun);
-    expect_body(&a, BODY("{\"transport\":\"tor\",\"addr\":\"exampleonion.onion:1234\"}") "}");
+    expect_body(&a, BODY("{\"transport\":\"tor\",\"addr\":\"" ONION_V3 ":1234\"}") "}");
     const char *nat = BODY("{\"transport\":\"udp\",\"addr\":\"nat\"}") ",\"signalRelays\":[\"wss://relay.example\"],"
         "\"stunServers\":[\"stun:stun.example.org:3478\"]}";
     a = (fipsd_nostr_advert){.endpoint_count = 1, .endpoints = {{FIPSD_NOSTR_UDP, "nat"}}}; meta(&a);
@@ -319,13 +495,13 @@ static void local_adverts(void)
     /* What the builder publishes is what a peer parses: tcp + tor, no NAT lists. */
     fips_identity *id = identity("0000000000000000000000000000000000000000000000000000000000000004");
     a = (fipsd_nostr_advert){.endpoint_count = 2, .endpoints = {{FIPSD_NOSTR_TCP, "8.8.8.8:443"},
-        {FIPSD_NOSTR_TOR, "exampleonion.onion:443"}}}; meta(&a);
+        {FIPSD_NOSTR_TOR, ONION_V3 ":443"}}}; meta(&a);
     CHECK(fipsd_nostr_advert_publishable(&a));
     NostrEvent *e = NULL; OK(fipsd_nostr_advert_build(id, &a, FIPSD_NOSTR_IDENTIFIER, 2000000000, 3600, &e));
     fipsd_nostr_advert parsed; uint64_t until;
     OK(fipsd_nostr_advert_parse(e, FIPSD_NOSTR_IDENTIFIER, UINT64_C(2000000000000), 3600000, &parsed, &until));
     CHECK(parsed.endpoint_count == 2 && parsed.endpoints[1].transport == FIPSD_NOSTR_TOR &&
-        !strcmp(parsed.endpoints[1].addr, "exampleonion.onion:443") && !parsed.has_relays && !parsed.has_stun);
+        !strcmp(parsed.endpoints[1].addr, ONION_V3 ":443") && !parsed.has_relays && !parsed.has_stun);
     nostr_event_free(e); fips_identity_destroy(id); ++checks;
 }
 static void properties(void)
@@ -355,7 +531,7 @@ int main(void)
     CHECK(!strcmp(sval(doc, "pin"), "6e44e88b7f89cceea36f8c02e9b4d1baa1882801"));
     json_t *cases = json_object_get(doc, "cases"); CHECK(json_array_size(cases) == 4);
     for (size_t i = 0; i < json_array_size(cases); ++i) fixture(json_array_get(cases, i));
-    freshness(); bounds(); advert_inbox_bounds(); local_adverts(); properties();
+    freshness(); bounds(); advert_inbox_bounds(); endpoint_ingest(); local_adverts(); properties();
     json_decref(doc); fips_identity_destroy_secp(secp);
     printf("Nostr: 4 fixtures, 256 seeded payload round trips, %u checks passed\n", checks); return 0;
 }

@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 typedef struct {
     fipsd_transport *transport;
     fipsd_nostr_transport kind;
@@ -41,7 +42,7 @@ static bool linked(fipsd_nostr_node_driver *d, const fips_node_addr *addr)
 }
 bool fipsd_nostr_node_driver_admits(const fipsd_nostr_endpoint *e, bool held)
 {
-    return held || e->transport == FIPSD_NOSTR_TOR || !strcmp(e->addr, "nat") || fipsd_peering_open_dial_admits(e->addr);
+    return held || e->transport == FIPSD_NOSTR_TOR || !strcasecmp(e->addr, "nat") || fipsd_peering_open_dial_admits(e->addr);
 }
 /* The node's answer to an open-discovery advert, on its dispatcher fiber:
  * forwarded to the rendezvous actor's mailbox, never blocking. A lost answer
@@ -89,7 +90,7 @@ static bool dial(void *user, const char *hex, const fipsd_nostr_advert *advert, 
     size_t opens = 0;
     for (size_t i = 0; i < advert->endpoint_count; ++i) {
         const fipsd_nostr_endpoint *e = &advert->endpoints[i];
-        if (!strcmp(e->addr, "nat")) {
+        if (!strcasecmp(e->addr, "nat")) {
             if (e->transport != FIPSD_NOSTR_UDP) continue;
             if (held) queued |= fipsd_traversal_io_connect(d->traversal, hex, false);
             else if (opens < FIPSD_NODE_OVERLAY_ENDPOINTS)

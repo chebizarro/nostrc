@@ -14,7 +14,8 @@
 #define FIPSD_NOSTR_ENDPOINTS_MAX 32
 #define FIPSD_NOSTR_RELAYS_MAX 16
 #define FIPSD_NOSTR_STUN_MAX 8
-#define FIPSD_NOSTR_ADDR_MAX 256
+/* A maximum-length DNS name, root dot, colon, optional + and port. */
+#define FIPSD_NOSTR_ADDR_MAX 261
 #define FIPSD_NOSTR_URL_MAX 1024
 #define FIPSD_NOSTR_SESSION_MAX 128
 #define FIPSD_NOSTR_REASON_MAX 256
