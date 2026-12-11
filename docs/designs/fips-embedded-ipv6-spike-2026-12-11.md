@@ -1,0 +1,316 @@
+# Embedded FIPS IPv6 without a TUN: userspace TCP over the IPv6 shim
+
+Spike nostrc-28k61 (lane C-spike, wave 28), 2026-12-11. Consumer: metadesk epic md-yqcl (embedded FIPS node);
+follow-on library: nostrc-n64iq. Prototype: `fipsd/spike/userspace_tcp/` (off by default).
+
+## Context and scope
+
+metadesk wants a FIPS node inside its own process: no admin rights, no separately installed fipsd, no TUN. Its
+stream protocol is TCP + TLS (OpenSSL `SSL_set_fd`) to the peer's `fd00::/8` address over the daemon's TUN route
+(`md_stream_connect_fips`). Keeping that wire protocol keeps TLS unchanged. It also lets an embedded peer talk to a
+peer running the TUN daemon, since both put identical IPv6 packets on the mesh (FSP port 256).
+
+The question was whether fipsd's IPv6 layer (`fipsd/src/ipv6/`) can be driven by a userspace TCP/IP stack instead of
+a kernel TUN, which stack fits, and what an embedded node needs from fipsd's main assembly.
+
+**Result: yes.** Two in-process nodes, two separate unprivileged processes, and an embedded node mixed with a
+regular TUN-mode fipsd all completed TCP connects and verified multi-MiB exchanges through the real IPv6 shim with
+lwIP as the host stack. No production code changed.
+
+## Answers
+
+### 1. Can `fipsd_ipv6_shim` run without a `fipsd_tun`?
+
+Yes. The shim uses the TUN at exactly six call sites (`fipsd/src/ipv6/shim.c`):
+
+| Use | Call | Where |
+|---|---|---|
+| frame read (host → mesh) | `fipsd_tun_read()` | reader fiber, one whole IPv6 packet per call, parks in libgo |
+| frame write (mesh → host) | `fipsd_tun_write()` | writer fiber, after the inbound SYN clamp |
+| readiness/cancel | `fipsd_tun_fd()` + `gof_io_reset_fd`/`gof_io_cancel_fd` | start/stop, to unpark the reader |
+| own address | `fipsd_tun_address()` | at start (source of hairpin/unreachable answers, fragment headers) |
+| name | `fipsd_tun_name()` | log line and firewall scope warning only |
+| host drop counter | `fipsd_tun_set_host_drops()` | status plumbing |
+
+MTU never comes from the device. The shim derives its MSS ceiling and IPv6 MTU from `payload_limit` and path-MTU
+notices (`fipsd_ipv6_mesh_state`), and `fipsd_tun_write()` only enforces `n <= mtu` (1280 here). Everything else
+(compression, ICMPv6 answers, fragmentation below 1280, MSS clamping both ways, key learning from LINK_UP/SESSION_UP,
+`fipsd_ipv6_shim_learn()` for name resolution) is host-agnostic.
+
+**Already possible today, without code changes:** `fipsd_tun_create(cfg, ops, platform)` takes an injected
+`fipsd_tun_ops`/`fipsd_tun_platform` (the seam `FipsdIpv6TwoNodesTest` uses). A platform whose `open` returns one
+end of an `AF_UNIX SOCK_DGRAM` socketpair gives the shim a "device" with no kernel interface and no privilege. The
+prototype drives lwIP from the other end. A first-class packet-pipe interface (below) makes this explicit, removes
+the socketpair syscalls and fixes a stop-ordering gap the spike found.
+
+### 2. Which userspace TCP/IP stack?
+
+| | lwIP 2.2.1 | picoTCP | smoltcp | gVisor netstack | system stack via fd pair |
+|---|---|---|---|---|---|
+| Licence vs nostrc (MIT) | BSD-3-Clause: compatible | GPLv2/GPLv3 (+ commercial CLA): would force GPL on metadesk; **no** | 0BSD: compatible | Apache-2.0: compatible | n/a |
+| IPv6 | full: ND (unused), fragmentation/reassembly, ICMPv6; route hook | yes | yes (TCP over IPv6, hop-by-hop) | yes | yes |
+| C embeddability | native C, NO_SYS raw API, no OS layer | C | Rust: no C API; we would write and maintain an FFI layer and add cargo to the build | Go runtime in-process next to libgo, cgo, no C API | needs a kernel interface to inject packets: TUN/utun (root/entitlement) or a Linux user+net namespace (sockets then live in the namespace, Linux only) |
+| Fit with libgo fibers | one fiber owns the stack; wake on channel/timer; **proven here** | similar to lwIP | `poll()` + `poll_delay()` maps onto the same loop | own scheduler; conflicts | n/a |
+| Maintenance | upstream releases 2.2.0 (2023), 2.2.1 (2025); widely deployed | upstream effectively dormant; forks only | active | active, large | n/a |
+| Size | ~97 KB text (GCC -O2 arm64, IPv6+TCP only, `size -t` on the archive) | similar | several hundred KB + Rust std pieces | ~10+ MB | 0 |
+
+**Recommendation: lwIP**, pinned and vendored, configured IPv6 + TCP only, raw API, `NO_SYS=1`, owned by one fiber.
+smoltcp is the credible alternative if nostrc ever adopts Rust in its build. Nothing found here requires it.
+
+Integration model that fits libgo, with no polling loop (all verified in the prototype):
+
+- **Stack fiber**: the only code that touches lwIP. It `go_select`s on one event channel plus the stop channel,
+  with lwIP's next timer deadline (`sys_timeouts_sleeptime()`) as the timeout. It wakes for a packet, an
+  application request or a protocol timer. TCP's 250 ms timer runs only while PCBs exist; ND6 and reassembly tick
+  at 1 Hz (removable with `LWIP_TIMERS_CUSTOM`).
+- **Packet path**: a reader fiber per interface parks in `gof_read()` on the pipe (production: on a channel) and
+  posts frames to the stack fiber. Output is a nonblocking write from the stack fiber; a full pipe drops the segment
+  and TCP retransmits, as with a full TUN queue.
+- **Application path**: each TCP connection is handed to the application as an ordinary `SOCK_STREAM` descriptor
+  (one end of a socketpair). Two pump fibers per connection move bytes. Up: credit-bounded (8 × 16 KiB in flight).
+  Down: `tcp_recved()` only after the bytes are written into the descriptor, so TCP flow control reaches the
+  application. metadesk keeps `SSL_set_fd()` and its blocking/poll code unchanged; it needs no fibers and no lwIP
+  knowledge.
+
+### 3. What an embedded node needs from fipsd's main assembly (for n64iq)
+
+`fipsd/src/main.c::run_daemon` assembles the node in a fixed order. The embedded node needs:
+
+- **Keep, shared with fipsd**: config from memory (`fipsd_config_parse` exists) with `go_swap` snapshots; handlers
+  create/install; `fipsd_node_create`; transport registration (`fipsd_{udp,ethernet,tcp,tor,nym,ble}_register_config`);
+  the Nostr rendezvous runtime (`fipsd_nostr_runtime_create` + node driver); optional mDNS; `fipsd_runtime` with
+  `handle_signals=false`; `fipsd_node_handlers_dial_configured()` after start; the drain hook; ordered destroy.
+  This should become one `fipsd_assembly` unit that fipsd's main and the library both call, so they cannot drift.
+- **Replace**: `fipsd_tun` + TUN service with a packet pipe + shim + userspace stack subsystem, registered after
+  the node and before anything that reads host addresses.
+- **Drop, or make host-supplied**: control socket (status comes from the in-process providers:
+  `fipsd_node_handlers_provider`, `fipsd_node_status_slot`, shim counters); DNS responder (connect-by-npub uses
+  `fips_peer_identity_from_npub` + `fipsd_ipv6_shim_learn`, the responder's own seam); privilege drop and umask; the
+  service log file (use `fipsd_log_create(level, sink)` with a host sink); config file reload (SIGHUP).
+- **Threading**: `fipsd_runtime_run()` blocks its caller, so the library runs it on a library-owned thread.
+  The fiber scheduler is process-global: one runtime per process. A host that already runs libgo shares it (the
+  runtime's effective worker count already reflects an earlier `gof_init`).
+- **Events instead of polling**: the shim's passthrough notice channel (LINK_UP, SESSION_UP, FILTER_ACCEPTED,
+  PATH_MTU, ...) is what the spike awaited for readiness. The library turns these into a host-visible event queue
+  with a readable fd, which answers metadesk's "daemon ready / peer configured / route usable" without polling
+  (md-yqcl.2).
+
+## Prototype and evidence
+
+All code is in `fipsd/spike/userspace_tcp/`, built only with `-DFIPSD_ENABLE_USERSPACE_TCP_SPIKE=ON`. lwIP is
+fetched at commit 77dcd25 (STABLE-2_2_1_RELEASE); `FETCHCONTENT_SOURCE_DIR_FIPSD_SPIKE_LWIP` points at a local
+checkout for offline builds.
+
+- `ustack.{h,c}`: lwIP on libgo fibers: stack fiber, interface readers, stream-fd pumps, listen/accept/connect from
+  any thread, `ustack_quiesce()`.
+- `port/`: `lwipopts.h` (IPv6+TCP, NO_SYS), `arch/cc.h`, and the IPv6 route hook that chooses the outgoing netif
+  by source address. That hook is only needed because the in-process test puts two nodes in one lwIP instance.
+- `spike_two_nodes.c` (`fipsd_spike_userspace_tcp`, ctest `FipsdSpikeUserspaceTcpTest`): two nodes over the
+  loopback transport, real shims on packet pipes, applications on plain threads.
+- `spike_peer.c` (`fipsd_spike_userspace_peer`): one embedded node from a normal fipsd YAML file (identity, UDP,
+  peers), peer addressed by npub.
+- `mixed_tun_interop.sh`: Linux; a TUN-mode fipsd (root) and the embedded node (invoking user) in a throwaway
+  network namespace.
+
+Results:
+
+| Scenario | Platform | Result |
+|---|---|---|
+| In-process, A → [B]:7000, 4 MiB echoed + verified; B → [A]:7001 req/resp + FIN both ways; closed port → ECONNREFUSED | macOS arm64, ASan+UBSan, 2 workers | pass 12/12 runs; 63–102 Mbit/s each way; connect 1–3 ms; 0 drops |
+| same | Linux arm64 VM, GCC Release -Werror | pass 3/3; 134–140 Mbit/s each way; connect ~1 ms |
+| Two separate unprivileged processes over UDP 127.0.0.1, 4 MiB echo | macOS, ASan | pass 20/20 after the stop fixes below; 95–124 Mbit/s |
+| **Mixed**: kernel TCP client → fips0 TUN → fipsd → mesh → embedded lwIP echo; embedded lwIP client → mesh → fipsd → fips0 → kernel echo server; 4 MiB each, verified | Linux VM, netns; fipsd as root, embedded as uid 1000 | pass 3/3; 11–106 Mbit/s (see risks) |
+
+Root/TUN was not available on macOS (sudo needs a password), so the macOS evidence is TUN-less only. The VM's
+passwordless sudo provided the mixed-mode run.
+
+Findings the prototype surfaced (each is now handled in `ustack.c` and must carry into production):
+
+1. **Symbol clash**: lwIP exports ~236 unprefixed globals. `fipsd_lib` defines a global `tcp_bind`
+   (`fipsd/src/transport/tcp/internal.h:63`), which collides at link time. The spike renames lwIP's with a
+   define. Production should give fipsd's symbol internal linkage or a prefix, and build lwIP with a generated
+   prefix header or hidden visibility.
+2. **lwIP "refused data" strands bytes**: returning `ERR_MEM` from the recv callback makes lwIP hold the
+   (already ACKed) segment and offer it again from `tcp_fasttmr`. A FIN arriving behind it moves the PCB to
+   TIME_WAIT, which the fast timer no longer visits, so the data and EOF never arrive. Never refuse: queue in
+   order on the stack side, bounded by TCP_WND because `tcp_recved()` follows consumption.
+3. **Graceful stop needs TCP semantics**: a kernel stack outlives the process, an embedded stack dies with its
+   node. Stopping right after `close()` aborted PCBs with queued data or an unacknowledged FIN, and the peer's
+   application hung waiting for EOF. `ustack_quiesce()` waits, event-driven and bounded, until:
+   - no PCB has unsent or unacked segments or a pending close (lwIP leaves a PCB in CLOSE_WAIT with
+     `TF_CLOSEPEND` when `tcp_shutdown()` cannot queue the FIN behind a full send queue, so a state-based check
+     is wrong);
+   - no connection holds unread application bytes;
+   - every TIME_WAIT is ≥ 1 s old, so the final ACK actually leaves through the shim and node.
+4. **Address timing**: the node's identity, and so its fd00:: address, exists only after the node subsystem
+   starts. The stack's interface address is resolved in its subsystem `start()`, as the shim does with
+   `fipsd_tun_address()`.
+5. **lwIP on 64-bit** needs `IPV6_FRAG_COPYHEADER=1`; otherwise reassembly asserts.
+
+Unrelated observation: `fipsd` on macOS logs `started DEGRADED: udp` for a `127.0.0.1` UDP bind with
+`public: false`. The stock daemon shows the same thing, and links still form.
+
+## Recommended design
+
+```
+ application thread(s)          library (fibers)                                     mesh
+ ---------------------          --------------------------------------------------   ----
+ fd = fips_stream_connect() <-> pump fibers <-> stack fiber (lwIP) <-> packet pipe <-> IPv6 shim <-> node/handlers <-> transports
+ SSL_set_fd(fd) ...                             ^ timers via select timeout              (FSP port 256, same bytes as TUN mode)
+```
+
+One lwIP instance per process (n64iq already has one runtime and one node per process), so the route hook goes
+away. The userspace stack is a `fipsd_subsystem` registered after the node. Stop order:
+
+1. Stream quiesce (bounded by the stop grace).
+2. Userspace stack stop.
+3. Shim stop, which drains host → mesh packets still in the pipe into the node.
+4. Node drain (Disconnect), then node stop.
+
+The TUN path and fipsd's default behaviour are unchanged: fipsd keeps `.tun`.
+
+### Proposed packet-pipe API for the shim
+
+The shim already has a bounded queue toward the host (`fipsd_ipv6_queue`, a GoChannel of `fipsd_ipv6_packet`).
+The pipe exposes it directly and adds a matching channel the other way, so neither direction needs a descriptor,
+a syscall or a writer fiber.
+
+```c
+/* fipsd/src/ipv6/pipe.h */
+typedef struct fipsd_ipv6_pipe fipsd_ipv6_pipe;
+typedef struct fipsd_ipv6_pipe_config {
+    uint16_t mtu;        /* IPv6 MTU presented to the host stack; 0: 1280 */
+    size_t   depth;      /* packets per direction; 0: node.buffers.host_channel */
+} fipsd_ipv6_pipe_config;
+fipsd_ipv6_pipe *fipsd_ipv6_pipe_create(const fipsd_ipv6_pipe_config *);
+void             fipsd_ipv6_pipe_destroy(fipsd_ipv6_pipe *);
+
+/* Host side (the userspace stack's fiber). Never blocks. */
+int        fipsd_ipv6_pipe_send(fipsd_ipv6_pipe *, const uint8_t *packet, size_t len); /* -1 EAGAIN: full, counted drop */
+GoChannel *fipsd_ipv6_pipe_inbound(fipsd_ipv6_pipe *);   /* fipsd_ipv6_packet *, already SYN-clamped; a select case */
+void       fipsd_ipv6_packet_free(fipsd_ipv6_packet *);
+uint16_t   fipsd_ipv6_pipe_mtu(const fipsd_ipv6_pipe *);
+/* Valid once the shim has started (the node's identity is loaded); the host
+ * stack reads it from its own subsystem start, registered after the shim. */
+fips_ipv6_address fipsd_ipv6_pipe_address(const fipsd_ipv6_pipe *);
+
+/* Shim: exactly one of .tun / .pipe. */
+typedef struct fipsd_ipv6_shim_config {
+    fipsd_tun       *tun;      /* unchanged: fipsd and the TUN service */
+    fipsd_ipv6_pipe *pipe;     /* new: embedded hosts */
+    const fipsd_node *node;    /* with .pipe: the identity source for the address at start */
+    /* ... existing fields unchanged ... */
+} fipsd_ipv6_shim_config;
+/* With .pipe: start spawns reader (select pipe-outbound | stop) and mesh_rx; no
+ * writer fiber (the clamp moves to enqueue). Stop drains pipe-outbound into the
+ * node before returning, so a host's last segments are not lost. */
+```
+
+Internally, `handle_tun_packet()` and `write_packet()` stay as they are. The reader's source becomes either
+`fipsd_tun_read()` or a channel receive, and the host-drop counter attaches to the pipe instead of the TUN status.
+`fipsd_tun_name()` becomes `"pipe"` in logs.
+
+### n64iq API sketch (`<fips/node.h>`, library `libfipsnode`)
+
+```c
+typedef struct fips_node fips_node;
+typedef struct fips_listener fips_listener;
+typedef void (*fips_log_fn)(void *ctx, int level, const char *module, const char *message);
+
+typedef struct fips_node_config {
+    const char *yaml;            /* full fipsd YAML (identity, transports, peers, node.rendezvous.nostr...) or NULL */
+    const uint8_t *secret_key;   /* 32 bytes; overrides node.identity (metadesk: its account key) */
+    const char *state_dir;       /* the only place the library may write; NULL: nowhere */
+    fips_log_fn log; void *log_ctx; int log_level;
+    int workers;                 /* 0: default */
+} fips_node_config;
+
+fips_node *fips_node_create(const fips_node_config *, char *error, size_t error_len);
+int  fips_node_start(fips_node *);                    /* returns after the node is ready or failed */
+int  fips_node_stop(fips_node *, unsigned grace_ms);  /* quiesce streams, drain, join */
+void fips_node_destroy(fips_node *);
+
+typedef struct fips_node_status {
+    bool ready; char npub[64]; uint8_t ipv6[16]; unsigned peers_up; unsigned sessions_up;
+} fips_node_status;
+typedef struct fips_peer_status {
+    bool configured, link_up, session_up, route_usable; uint16_t path_mtu;
+} fips_peer_status;
+int fips_node_status_get(fips_node *, fips_node_status *);
+int fips_node_peer_status(fips_node *, const char *npub, fips_peer_status *);
+
+/* Event-driven readiness: the fd becomes readable when events are queued. */
+typedef enum { FIPS_EVENT_READY, FIPS_EVENT_PEER_UP, FIPS_EVENT_PEER_DOWN, FIPS_EVENT_SESSION_UP,
+               FIPS_EVENT_PATH_MTU, FIPS_EVENT_STOPPED } fips_event_kind;
+typedef struct fips_event { fips_event_kind kind; char npub[64]; uint32_t value; } fips_event;
+int fips_node_event_fd(fips_node *);
+int fips_node_next_event(fips_node *, fips_event *);  /* 0, or -1 EAGAIN */
+
+/* Streams: TCP over FIPS IPv6, interoperable with TUN-mode peers. Each
+ * returns an ordinary connected SOCK_STREAM descriptor owned by the caller. */
+int            fips_stream_connect(fips_node *, const char *npub, uint16_t port, unsigned timeout_ms);
+fips_listener *fips_stream_listen(fips_node *, uint16_t port);
+int            fips_listener_fd(fips_listener *);   /* readable when a connection is ready */
+int            fips_stream_accept(fips_listener *, char npub_out[64], unsigned timeout_ms);
+void           fips_listener_close(fips_listener *);
+```
+
+metadesk mapping (md-yqcl.2): `md_stream_connect_fips_embedded(npub, port)` = `fips_stream_connect` followed by
+the existing `stream_from_fd(fd, ssl)` and TLS handshake. The host listens with `fips_stream_listen`.
+`md_fips_control_check_peer_ready` maps to `fips_node_peer_status` plus `FIPS_EVENT_*`. Mode selection (md-yqcl.3)
+compares `fips_node_status.npub` with a running daemon's `show_status`.
+
+**Windows.** The userspace-TCP path does not use the native datagram API, which is Unix-only
+(`native/api_unsupported.c`). libgo fibers do run on Windows (`gof_read`/`gof_write` over IOCP, sockets only), and
+lwIP is portable. The pieces still needed on Windows are the application-facing descriptor pair: no `socketpair()`,
+so use `AF_UNIX SOCK_STREAM` (Windows 10 1803+) or a loopback TCP pair, returned as `SOCKET`. Also not covered:
+`SO_NOSIGPIPE`/`MSG_NOSIGNAL` equivalents, and a Windows build of the spike, which this spike did not run.
+Position: expected to work; not yet demonstrated. Tracked as a bead below and in md-yqcl.6.
+
+**Compared with reliability over native datagrams.** Building ordering, retransmission, flow and congestion
+control over `src/native/` means writing and validating a TCP equivalent. It also changes metadesk's transport
+under TLS (DTLS or a custom record layer), it only interoperates with TUN-mode peers whose daemon enables
+`node.native_api` and speaks the same reliability protocol, and the native API is Unix-only. Userspace TCP reuses a
+mature stack, keeps metadesk's wire protocol, and interoperates with every TUN-mode peer as demonstrated. **Recommend
+userspace TCP over the IPv6 shim.**
+
+## Risks
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| Throughput variance in mixed mode (11–106 Mbit/s; `frames_out` well above the minimum, so retransmissions) on a loaded 2-vCPU VM | slow sessions under loss | perf bead: find the drop point (pipe full vs `send_refused` vs UDP buffers); lwIP SACK (`LWIP_TCP_SACK_OUT`), window scaling, larger TCP_WND; zero-copy pbufs |
+| lwIP symbol namespace | link clashes in consumers (one already) | prefixed vendored build + hidden visibility in `libfipsnode` |
+| Graceful-stop correctness (findings 2–3) | truncated streams or hung peers at shutdown | quiesce semantics + pipe drain on shim stop; tests for FIN/TIME_WAIT/CLOSEPEND paths |
+| Process-global fiber scheduler | a host using libgo or wanting two nodes | document one node per process; `gof_init` coexistence test |
+| Signals in a library | `SIGPIPE` on stream fds | `SO_NOSIGPIPE` (Apple/BSD), `send(MSG_NOSIGNAL)` (Linux; needs a gof send-with-flags or a pump-local equivalent); never install handlers |
+| An embedded node and a daemon with the same identity on one host | split brain on the mesh | md-yqcl.3 mode selection; library refuses to start when a local daemon serves the same npub (control-socket probe, optional) |
+| Windows unproven | md-yqcl.6 blocked | Windows bead below |
+| lwIP maintenance pace | slow upstream fixes | pin + vendored patches directory (as `third_party/patches`); smoltcp as fallback |
+
+## Implementation breakdown (proposed beads)
+
+| # | Bead | Size | Depends |
+|---|---|---|---|
+| 1 | fipsd: packet-pipe host interface for the IPv6 shim (`fipsd_ipv6_pipe`, `.tun` or `.pipe`, clamp at enqueue, drain on stop); TUN path unchanged; unit tests | M | — |
+| 2 | Vendor lwIP 2.2.1 under `third_party/lwip` with a prefixed-symbol build; give fipsd's `tcp_bind` (transport/tcp) internal linkage or a prefix | S | — |
+| 3 | fipsd: userspace TCP subsystem from the spike (`ustack`): stack fiber, stream-fd pumps, listen/accept/connect, quiesce, counters into the control snapshot; one instance per process, no route hook | L | 1, 2 |
+| 4 | Stream-descriptor portability: no SIGPIPE (SO_NOSIGPIPE / MSG_NOSIGNAL), CLOEXEC, Windows AF_UNIX/loopback pair | S | 3 |
+| 5 | Stop ordering and tests: stream quiesce → stack stop → shim drain → node drain within the stop grace; ctests for close races (refused data, CLOSEPEND, TIME_WAIT linger) | M | 3 |
+| 6 | n64iq-a: extract `fipsd_assembly` from `main.c` (shared by fipsd and the library); no behaviour change | M | — |
+| 7 | n64iq-b: `libfipsnode` public API + pkg-config + install + export macros (create/start/stop/status/events/streams) | L | 3, 6 |
+| 8 | n64iq-c: readiness events and peer status from notices (event fd), npub ↔ address mapping, remote npub on accept | M | 7 |
+| 9 | n64iq-d: example + out-of-tree pkg-config test: two processes, no root, stream exchange (the spike's `spike_peer` scenario) | S | 7 |
+| 10 | Tests: in-tree two-node userspace TCP ctest (from `spike_two_nodes.c`); opt-in privileged Linux netns mixed TUN/embedded interop (from `mixed_tun_interop.sh`) | M | 3 |
+| 11 | Windows embedded path: build + run the two-process scenario on the Windows VM | M | 4, 9 |
+| 12 | Perf: mixed-mode retransmissions, lwIP tuning (SACK, window scale), zero-copy pbuf path | M | 3 |
+
+## How to run the prototype
+
+```sh
+cmake -B build -DFIPSD_ENABLE_USERSPACE_TCP_SPIKE=ON [-DFETCHCONTENT_SOURCE_DIR_FIPSD_SPIKE_LWIP=/path/to/lwip]
+cmake --build build --target fipsd_spike_userspace_tcp fipsd_spike_userspace_peer fipsd
+ctest --test-dir build -R FipsdSpikeUserspaceTcpTest --output-on-failure     # in-process, no root
+# two processes, no root: see spike_peer.c's header; configs as in mixed_tun_interop.sh
+sudo fipsd/spike/userspace_tcp/mixed_tun_interop.sh build/fipsd/fipsd \
+     build/fipsd/spike/userspace_tcp/fipsd_spike_userspace_peer           # Linux, TUN daemon + embedded node
+```
