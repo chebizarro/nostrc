@@ -86,6 +86,12 @@ typedef struct fipsd_transport_ops {
      * address) for timeout_ms. Returns the number closed. Must not block. */
     size_t (*close_unproven)(fipsd_transport *, uint64_t timeout_ms,
                              bool (*held)(void *, const fips_transport_addr *), void *);
+    /* Optional, dispatcher-only, read-only (BLE only: the verified-link
+     * tie-break): true when `candidate` is the same device's challenger for
+     * the verified link at `incumbent`, both claimed by the authenticated
+     * `peer`. The node still decides settlement. Must not block. NULL: never. */
+    bool (*replaces_verified)(fipsd_transport *, const fips_transport_addr *candidate,
+                              const fips_transport_addr *incumbent, const struct fips_node_addr *peer);
     /* Optional (upstream TransportHandle::send_lane): send's contract, on the
      * connection's queue for `lane`. NULL: the transport has one queue (or
      * none), and fipsd_transport_send_lane falls back to send. */

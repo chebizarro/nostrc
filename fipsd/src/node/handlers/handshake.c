@@ -2,7 +2,6 @@
  * and decides which authenticated credentials may become a live link. */
 #include "node/handlers/internal.h"
 #include "node/settle/table.h"
-#include "transport/ble/ble.h"
 
 typedef struct handshake_plan {
     handlers *h;
@@ -344,8 +343,9 @@ static bool prepare_plan(void *ctx, const fips_settle_table *table, hs_settle_pl
             const fipsd_peer_info *old = fipsd_active_peer_info(incumbent);
             /* The verified BLE tie-break is a carrier-local replacement,
              * not an end-to-end redial. Preserve its session after proof. */
+            fipsd_transport *t = hs_transport(x->h, old->transport);
             x->keep_ble_session = fips_transport_id_equal(old->transport, o->pair.transport) &&
-                fipsd_ble_replaces_verified(hs_transport(x->h, old->transport), &o->pair.addr, &old->addr, &o->peer);
+                t && t->ops->replaces_verified && t->ops->replaces_verified(t, &o->pair.addr, &old->addr, &o->peer);
         }
         if (!x->ticket->owner && fipsd_peer_table_reserve(x->h->peers->table, o->pair.transport, x->ticket) != FIPSD_ADMIT_OK)
             return false;

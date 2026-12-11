@@ -1034,7 +1034,8 @@ size_t fipsd_ble_close_unproven(fipsd_transport *t, uint64_t timeout, bool (*hel
 static const fipsd_transport_ops ops = {.start_async = start_async, .stop = stop,
     .state = fipsd_transport_shared_state, .mtu = mtu, .send = send_frame, .discover = discover,
     .connect_async = connect_async, .close_connection = close_connection, .network_changed = network_changed,
-    .peer_link = peer_link, .close_unproven = fipsd_ble_close_unproven};
+    .peer_link = peer_link, .close_unproven = fipsd_ble_close_unproven,
+    .replaces_verified = fipsd_ble_replaces_verified};
 
 /* ---- construction ------------------------------------------------------------- */
 void fipsd_ble_config_default(fipsd_ble_config *c)
