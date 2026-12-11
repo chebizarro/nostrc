@@ -53,6 +53,11 @@ typedef struct {
     fips_transport_id transport;
     fips_transport_addr local_addr, remote_addr;
 } fipsd_established_traversal;
+/* Dial-time vetting (upstream node/peering/vet.rs): whether the advert dial
+ * may use endpoint e. held: a configured or tracked author, dialled as given
+ * (Provenance::Held); otherwise open discovery (OpenAdvert), whose UDP/TCP
+ * endpoints are dialled only at an IP literal the unroutable rule admits. */
+bool fipsd_nostr_node_driver_admits(const fipsd_nostr_endpoint *e, bool held);
 bool fipsd_nostr_node_driver_established(fipsd_nostr_node_driver *, const fipsd_established_traversal *);
 fipsd_rendezvous_driver fipsd_nostr_node_driver_init(fipsd_nostr_node_driver *, const fipsd_node_context *,
     fipsd_node_handlers *, const fipsd_transport_registry *);

@@ -976,6 +976,12 @@ bool fipsd_nostr_runtime_session_finished(fipsd_nostr_runtime *r, const char *id
     message *m = new_message(FINISH); if (m) memcpy(m->reason, id, strlen(id) + 1); return command(r, m);
 }
 
+bool fipsd_nostr_runtime_author_held(const fipsd_nostr_runtime *r, const char *key)
+{
+    for (size_t i = 0; r && key && i < r->peer_cap; ++i)
+        if (r->peers[i].used && !strcmp(r->peers[i].key, key)) return r->peers[i].configured;
+    return false;
+}
 bool fipsd_nostr_runtime_refresh_advert(fipsd_nostr_runtime *r)
 { return command(r, new_message(LOCAL_READY)); }
 bool fipsd_nostr_runtime_resend_signal(fipsd_nostr_runtime *r, const char *key, const fipsd_nostr_traversal *p)

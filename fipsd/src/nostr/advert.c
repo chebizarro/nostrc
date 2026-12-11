@@ -1,5 +1,6 @@
 #include "nostr/advert.h"
 #include "nostr/internal.h"
+#include "node/peering/peering.h"
 #include <nostr/nip40/nip40.h>
 #include <fips/transport/types.h>
 #include <arpa/inet.h>
@@ -13,26 +14,14 @@ static const char *transport(fipsd_nostr_transport t)
     switch (t) { case FIPSD_NOSTR_UDP: return "udp"; case FIPSD_NOSTR_TCP: return "tcp";
         case FIPSD_NOSTR_TOR: return "tor"; default: return NULL; }
 }
+/* An IP literal is judged by upstream is_unroutable_direct_advert_ip on the
+ * address it names (mapped/translated IPv6 by the IPv4 it carries), the same
+ * rule the dial-time vet applies; a host name passes to the dial. */
 static bool public_ip(const char *host)
 {
-    uint8_t a[16];
-    if (inet_pton(AF_INET, host, a) == 1) {
-        return !(a[0] == 10 || a[0] == 127 || (a[0] >= 224 && a[0] <= 239) ||
-            (!a[0] && !a[1] && !a[2] && !a[3]) ||
-            (a[0] == 255 && a[1] == 255 && a[2] == 255 && a[3] == 255) ||
-            (a[0] == 100 && (a[1] & 192) == 64) ||
-            (a[0] == 169 && a[1] == 254) || (a[0] == 172 && (a[1] & 240) == 16) ||
-            (a[0] == 192 && a[1] == 168) ||
-            (a[0] == 192 && a[1] == 0 && a[2] == 2) ||
-            (a[0] == 198 && a[1] == 51 && a[2] == 100) ||
-            (a[0] == 203 && a[1] == 0 && a[2] == 113));
-    }
-    if (inet_pton(AF_INET6, host, a) == 1) {
-        static const uint8_t zero[16] = {0}, loop[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-        if (!memcmp(a, zero, 16) || !memcmp(a, loop, 16) || a[0] == 255 ||
-            (a[0] == 254 && (a[1] & 192) == 128) || (a[0] & 254) == 252) return false;
-        /* Rust's IpAddr checks IPv4-mapped IPv6 as IPv6, not as IPv4. */
-    }
+    uint8_t a[16] = {0};
+    if (inet_pton(AF_INET, host, a) == 1) return !fipsd_peering_unroutable_ip(AF_INET, a);
+    if (inet_pton(AF_INET6, host, a) == 1) return !fipsd_peering_unroutable_ip(AF_INET6, a);
     return true;
 }
 static bool usable(const fipsd_nostr_endpoint *e)

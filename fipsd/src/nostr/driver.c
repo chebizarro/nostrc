@@ -1,5 +1,6 @@
 #include "nostr/driver.h"
 #include "log.h"
+#include "node/peering/peering.h"
 #include "nostr/runtime.h"
 #include "nostr/traversal_io.h"
 #include "transport/tcp/tcp.h"
@@ -38,6 +39,10 @@ static bool linked(fipsd_nostr_node_driver *d, const fips_node_addr *addr)
     if (snap) go_refptr_release(&ref);
     return active;
 }
+bool fipsd_nostr_node_driver_admits(const fipsd_nostr_endpoint *e, bool held)
+{
+    return held || e->transport == FIPSD_NOSTR_TOR || !strcmp(e->addr, "nat") || fipsd_peering_open_dial_admits(e->addr);
+}
 static bool dial(void *user, const char *hex, const fipsd_nostr_advert *advert)
 {
     fipsd_nostr_node_driver *d = user;
@@ -50,12 +55,16 @@ static bool dial(void *user, const char *hex, const fipsd_nostr_advert *advert)
         FIPSD_DEBUG("nostr", "advert from %.16s: active link, traversal skipped", hex); return false;
     }
     if (fipsd_node_handlers_learn_identity(d->handlers, &peer)) return false;
+    bool held = d->adverts && fipsd_nostr_runtime_author_held(d->adverts->runtime, hex);
     bool queued = false;
     for (size_t i = 0; i < advert->endpoint_count; ++i) {
         const fipsd_nostr_endpoint *e = &advert->endpoints[i];
         if (!strcmp(e->addr, "nat")) {
             if (e->transport == FIPSD_NOSTR_UDP && fipsd_traversal_io_connect(d->traversal, hex)) queued = true;
             continue;
+        }
+        if (!fipsd_nostr_node_driver_admits(e, held)) {
+            FIPSD_DEBUG("nostr", "advert from %.16s: open-discovery endpoint not dialled", hex); continue;
         }
         const char *type = e->transport == FIPSD_NOSTR_UDP ? "udp" : e->transport == FIPSD_NOSTR_TCP ? "tcp" : "tor";
         for (size_t j = 0; j < d->transports->count; ++j) {

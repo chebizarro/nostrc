@@ -48,6 +48,7 @@ struct fipsd_runtime {
     GoWaitGroup wg;               /* subsystem fibers */
     GoWaitGroup signal_wg;        /* the signal fiber */
     fipsd_subsystem *subsystems[FIPSD_RUNTIME_MAX_SUBSYSTEMS];
+    fipsd_subsystem_drain drains[FIPSD_RUNTIME_MAX_SUBSYSTEMS];
     size_t nsubsystems;
     size_t nstarted;
     signal_pipe_end sigpipe[2];
@@ -57,6 +58,8 @@ struct fipsd_runtime {
     bool signals_installed;
     int workers;
     _Atomic int state;
+    _Atomic bool serving;  /* start completed: nstarted is final */
+    _Atomic bool draining; /* a graceful drain was requested */
 };
 
 /* Only one runtime may own the process signal dispositions. The handler
@@ -202,6 +205,47 @@ void fipsd_runtime_shutdown(fipsd_runtime *rt)
         rt->root.cancel(rt->root.context);
 }
 
+/* ── graceful drain ────────────────────────────────────────────────────── */
+
+static void drain_fiber(void *arg)
+{
+    fipsd_runtime *rt = arg;
+    gof_set_name("fipsd-drain");
+    for (size_t i = rt->nstarted; i > 0 && !go_context_is_canceled(rt->root.context); --i) {
+        fipsd_subsystem *s = rt->subsystems[i - 1];
+        if (rt->drains[i - 1]) {
+            FIPSD_DEBUG(MODULE, "draining %s", s->name);
+            rt->drains[i - 1](s, rt);
+        }
+    }
+    fipsd_runtime_shutdown(rt);
+}
+
+int fipsd_runtime_set_drain(fipsd_runtime *rt, fipsd_subsystem *self, fipsd_subsystem_drain drain)
+{
+    if (!rt || atomic_load(&rt->serving))
+        return -1;
+    for (size_t i = 0; i < rt->nsubsystems; ++i)
+        if (rt->subsystems[i] == self) {
+            rt->drains[i] = drain;
+            return 0;
+        }
+    return -1;
+}
+
+void fipsd_runtime_drain(fipsd_runtime *rt)
+{
+    if (!rt)
+        return;
+    bool any = false;
+    if (atomic_load(&rt->serving))
+        for (size_t i = 0; i < rt->nstarted; ++i)
+            any = any || rt->drains[i];
+    /* A second request during the drain is the operator insisting. */
+    if (!any || atomic_exchange(&rt->draining, true) || fipsd_runtime_spawn(rt, drain_fiber, rt) != 0)
+        fipsd_runtime_shutdown(rt);
+}
+
 /* ── tracked fibers ────────────────────────────────────────────────────── */
 
 typedef struct tracked_fiber {
@@ -278,8 +322,9 @@ static void signal_fiber(void *arg)
         switch (byte) {
         case SIGINT:
         case SIGTERM:
-            FIPSD_INFO(MODULE, "%s received; shutting down", signal_name(byte));
-            fipsd_runtime_shutdown(rt);
+            FIPSD_INFO(MODULE, "%s received; shutting down%s", signal_name(byte),
+                       atomic_load(&rt->draining) ? " now" : " (graceful drain first)");
+            fipsd_runtime_drain(rt);
             break;
 #ifdef SIGHUP
         case SIGHUP:
@@ -608,6 +653,7 @@ int fipsd_runtime_start(fipsd_runtime *rt)
         }
         rt->nstarted = i + 1;
     }
+    atomic_store(&rt->serving, true);
     return 0;
 }
 

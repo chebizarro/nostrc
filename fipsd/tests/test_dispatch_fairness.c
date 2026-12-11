@@ -1,5 +1,6 @@
 #include "node/context.h"
 #include "config/config.h"
+#include "node/transport_loopback.h"
 #include <assert.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -57,6 +58,10 @@ int main(void)
         .commands = f.commands, .command = command, .user = &f};
     fipsd_node *node = fipsd_node_create(configs, &options);
     assert(node);
+    /* A node needs an operational transport to start (upstream 6e44e88b). */
+    fipsd_loopback_network *net = fipsd_loopback_network_create();
+    fipsd_transport *transport = net ? fipsd_loopback_transport_create(net, (fips_transport_id){1}, "loop", "loop:a", 1280) : NULL;
+    assert(transport && !fipsd_transport_register(fipsd_node_transports(node), transport));
     fipsd_runtime_config rcfg;
     fipsd_runtime_config_default(&rcfg);
     rcfg.workers = 1;
@@ -70,6 +75,8 @@ int main(void)
     assert(f.commands_seen && atomic_load(&f.probe_ran));
     fipsd_runtime_destroy(f.runtime);
     fipsd_node_destroy(node);
+    fipsd_loopback_transport_destroy(transport);
+    fipsd_loopback_network_destroy(net);
     go_channel_free(f.commands);
     go_swap_free(configs);
     puts("continuously ready dispatcher lets a runnable peer fiber run: ok");
