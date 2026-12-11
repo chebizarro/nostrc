@@ -387,6 +387,13 @@ add_dependencies(fipsd_tests fipsd_node_restart_replay_test)
 add_test(NAME FipsdNodeRestartReplayTest COMMAND fipsd_node_restart_replay_test)
 set_tests_properties(FipsdNodeRestartReplayTest PROPERTIES TIMEOUT 60 LABELS "fips;node;acl" ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdNodeRestartReplayTest OWNER fipsd TARGETS fipsd_node_restart_replay_test)
+# Ordered host execution with the real core and dispatcher-owned arenas.
+fipsd_unit_test(fipsd_node_settle_plan_test test_node_settle_plan.c)
+target_sources(fipsd_node_settle_plan_test PRIVATE handshake_fixture.c)
+add_dependencies(fipsd_tests fipsd_node_settle_plan_test)
+add_test(NAME FipsdNodeSettlePlanTest COMMAND fipsd_node_settle_plan_test)
+set_tests_properties(FipsdNodeSettlePlanTest PROPERTIES TIMEOUT 60 LABELS "fips;node")
+nostrc_describe_test(FipsdNodeSettlePlanTest OWNER fipsd TARGETS fipsd_node_settle_plan_test)
 # nostrc-tyukg: a late, duplicate or unauthenticated msg2, for the first dial and
 # for a link rekey, is counted as upstream counts it and moves nothing else.
 fipsd_unit_test(fipsd_node_rekey_msg2_test test_node_rekey_msg2.c)

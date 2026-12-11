@@ -256,6 +256,7 @@ struct fipsd_node_handlers {
     hs_timers timers;
     uint64_t wall_offset_ms; /* wall clock at origin */
     uint64_t next_link_id;
+    struct hs_settlement *settlement;    /* dispatcher-owned, created on first input */
     /* Distinct buffers per nesting level: the inbound frame (decrypted in place),
      * the executor's wire assembly for links and sessions, datagram wrapping,
      * link sealing, router output and the rekey Env scratch. */

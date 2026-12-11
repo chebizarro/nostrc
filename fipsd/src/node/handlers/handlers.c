@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "node/handlers/internal.h"
+#include "node/settle/table.h"
 #include <stdatomic.h>
 #include <time.h>
 
@@ -138,6 +139,7 @@ static void command_discard(handler_command *c);
 void fipsd_node_handlers_destroy(fipsd_node_handlers *h)
 {
     if (!h) return;
+    hs_settle_destroy(h);
     fipsd_dp_destroy(h->dataplane);
     free_storage(h);
     if (h->commands) {
@@ -370,6 +372,7 @@ static void detach(void *user)
     hs_probe_close_all(h);
     hs_session_close_all(h);
     hs_close_all(h);
+    hs_settle_detach(h);
     hs_publish(h, hs_now(h));
     /* Every lease must have returned through Release outputs. */
     if (fips_index_allocator_count(&h->indices))
