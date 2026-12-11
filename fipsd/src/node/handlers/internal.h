@@ -77,7 +77,6 @@ typedef struct restart_candidate {
     fips_transport_id transport;
     fips_transport_addr addr;
     fips_link_id link;
-    fips_instant deadline;
 } restart_candidate;
 /* Host record beside each table member (dispatcher-only). */
 typedef struct peer_rec {

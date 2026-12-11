@@ -20,6 +20,8 @@ typedef struct handshake_plan {
     bool expect_install, opened, asked, beside, rekey, on_link, rejected, sent, failed;
     bool carry_link, notify, host_close, cancel_candidate;
     bool heard, redial, adopt, reconcile_candidates, reopen_session, keep_crossed_restart, keep_ble_session;
+    bool remember_expiry;
+    fips_instant expiry_at;
     uint64_t obsolete_candidate;
     fips_node_addr removed_peer;
     bool removed;
@@ -29,7 +31,7 @@ typedef struct handshake_plan {
 
 static bool settle(handshake_plan *, const fips_settle_input *, fips_instant, const fips_node_addr *);
 static bool retire(handlers *, uint64_t, fips_settle_input_kind, fips_instant);
-static void restart_clear(handlers *, peer_rec *, bool, fips_instant);
+static void restart_clear(handlers *, peer_rec *, fips_instant);
 static void leg_free(handlers *, pending_leg *);
 
 static fips_fmp_epoch link_epoch(peer_rec *rec)
@@ -72,18 +74,26 @@ static void restart_forget(handlers *h, peer_rec *rec, bool remember, fips_insta
 {
     restart_candidate *c = &rec->restart;
     if (!c->used) return;
-    if (remember)
+    const fips_settle_table *table = remember ? hs_settle_view(h) : NULL;
+    if (table)
         restart_remember(h, &rec->addr, c->ephemeral, false,
-            fips_deadline(now, fips_duration_from_millis(h->cfg.timing.handshake_timeout_ms)));
+            fips_deadline(now, table->params.handshake));
     fips_rekey_completed_clear(&c->done);
     sodium_memzero(c, sizeof *c);
     --h->restart_pending;
 }
-static void restart_clear(handlers *h, peer_rec *rec, bool remember, fips_instant now)
+static void restart_clear(handlers *h, peer_rec *rec, fips_instant now)
 {
-    if (!rec->restart.used) return;
-    if (retire(h, rec->restart.link.value, FIPS_SETTLE_IN_UNSENDABLE, now))
-        restart_forget(h, rec, remember, now);
+    if (rec->restart.used && retire(h, rec->restart.link.value, FIPS_SETTLE_IN_UNSENDABLE, now))
+        restart_forget(h, rec, false, now);
+}
+
+static fips_instant restart_deadline(const handlers *h, const restart_candidate *c)
+{
+    const fips_settle_table *table = hs_settle_view(h);
+    if (!table || !c->used) return (fips_instant){0};
+    const fips_settle_leg *leg = fips_settle_leg_get(fips_settle_table_legs(table), c->link.value);
+    return leg ? leg->deadline : (fips_instant){0};
 }
 static pending_leg *leg_find(handlers *h, const fips_node_addr *peer)
 {
@@ -497,7 +507,9 @@ static void apply_plan(void *ctx, const fips_settle_output *o, fips_rekey_index_
             for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
                 peer_rec *r = &h->recs[i];
                 if (r->used && r->restart.used && r->restart.link.value == o->link) {
-                    restart_forget(h, r, false, hs_now(h));
+                    fips_instant at = x->remember_expiry ? x->expiry_at : hs_now(h);
+                    restart_forget(h, r, x->remember_expiry, at);
+                    hs_timers_invalidate(h);
                     break;
                 }
             }
@@ -512,6 +524,24 @@ static void apply_plan(void *ctx, const fips_settle_output *o, fips_rekey_index_
     case FIPS_SETTLE_OUT_FREE:
         break;  /* runner owns closes/leases; legacy carrier timers drive resend/retry */
     }
+}
+
+/* All expiry paths consult the same core-owned deadline. A found host
+ * candidate with no core leg is stale and cannot authenticate a proof. */
+static bool restart_expired(handlers *h, peer_rec *rec, fips_instant now)
+{
+    fips_instant at = restart_deadline(h, &rec->restart);
+    if (!at.ops) {
+        restart_forget(h, rec, false, now);
+        hs_timers_invalidate(h);
+        return true;
+    }
+    if (now.ops->compare(now, at) < 0) return false;
+    handshake_plan plan = {.h = h, .reconcile_candidates = true, .remember_expiry = true, .expiry_at = now};
+    const hs_settle_effects effects = {.ctx = &plan, .apply = apply_plan};
+    if (hs_settle_reap(h, rec->restart.link.value, now, &effects) != HS_SETTLE_APPLIED)
+        FIPSD_ERROR(HMOD, "settlement candidate expiry refused");
+    return true;
 }
 
 static bool settle(handshake_plan *x, const fips_settle_input *in, fips_instant now, const fips_node_addr *protect)
@@ -573,7 +603,7 @@ void hs_remove_peer(handlers *h, peer_rec *rec, fips_rekey_close why, bool notif
 {
     if (!rec->used) return;
     fips_node_addr peer = rec->addr;
-    restart_clear(h, rec, false, hs_now(h));
+    restart_clear(h, rec, hs_now(h));
     handshake_plan plan = {.h = h, .close = why, .reason = reason, .notify = notify_peer};
     fips_settle_input_kind kind = why == FIPS_REKEY_CLOSE_LinkDead ? FIPS_SETTLE_IN_DEAD :
         why == FIPS_REKEY_CLOSE_Disconnect ? FIPS_SETTLE_IN_DISCONNECT : FIPS_SETTLE_IN_ADMIN;
@@ -651,8 +681,7 @@ static bool msg1(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
     peer_rec *rec = hs_rec_find(h, &identity.node_addr);
     if (rec && rec->restart.used) {
         restart_candidate *c = &rec->restart;
-        if (now.ops->compare(now, c->deadline) >= 0) restart_clear(h, rec, true, now);
-        else if (c->msg1.len == len && !memcmp(c->msg1.bytes, frame, len)) {
+        if (!restart_expired(h, rec, now) && c->msg1.len == len && !memcmp(c->msg1.bytes, frame, len)) {
             if (fips_transport_id_equal(t->id, c->transport)) {
                 /* The authenticated exact transcript identifies the leg by
                  * its setup pair. Reply to the actual same-carrier arrival,
@@ -728,8 +757,7 @@ static bool msg1(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
     if (beside) {
         restart_candidate *c = &rec->restart;
         *c = (restart_candidate){.used = true, .replace = replacing, .redial = redial, .done = done,
-            .index = index, .transport = t->id, .addr = *from, .link = {link}, .msg2 = msg2,
-            .deadline = fips_deadline(now, fips_duration_from_millis(h->cfg.timing.handshake_timeout_ms))};
+            .index = index, .transport = t->id, .addr = *from, .link = {link}, .msg2 = msg2};
         sodium_memzero(&done, sizeof done);
         memcpy(c->msg1.bytes, frame, len); c->msg1.len = len;
         memcpy(c->ephemeral, token.proof.ephemeral, sizeof(c->ephemeral));
@@ -766,7 +794,7 @@ bool hs_restart_frame(handlers *h, fipsd_transport *t, const fips_transport_addr
         peer_rec *rec = &h->recs[i]; restart_candidate *c = &rec->restart;
         if (!rec->used || !c->used || c->index != header->receiver_idx.value) continue;
         fips_instant now = hs_now(h);
-        if (now.ops->compare(now, c->deadline) >= 0) { restart_clear(h, rec, true, now); return true; }
+        if (restart_expired(h, rec, now)) return true;
         /* Other transports may prove adoption only on an attributed held pair. */
         if (!candidate_pair(h, rec, c, &(fips_settle_pair){t->id, *from})) return false;
         size_t aad = FIPS_FRAMING_FMP_ESTABLISHED_HEADER_SIZE;
@@ -816,9 +844,7 @@ bool hs_restart_result(handlers *h, const fipsd_crypto_job *j)
         ++h->dataplane->stats.stale; return true;
     }
     fips_instant now = hs_now(h);
-    if (now.ops->compare(now, c->deadline) >= 0) {
-        restart_clear(h, rec, true, now); ++h->dataplane->stats.stale; return true;
-    }
+    if (restart_expired(h, rec, now)) { ++h->dataplane->stats.stale; return true; }
     if (j->result != FIPS_NOISE_OK) {
         ++h->dataplane->stats.authentication_failed; fipsd_dp_reject_frame(h, FIPSD_DP_AUTH); return true;
     }
@@ -828,12 +854,12 @@ bool hs_restart_result(handlers *h, const fipsd_crypto_job *j)
     fips_peer_identity identity = fipsd_active_peer_info(rec->peer)->identity;
     if (!hs_acl_authorize(h, &identity, "inbound_confirmation")) {
         hs_notice(h, FIPSD_NOTICE_HANDSHAKE_FAILED, &identity.node_addr, NULL, 0);
-        restart_clear(h, rec, false, now); return true;
+        restart_clear(h, rec, now); return true;
     }
     if (!candidate_pair(h, rec, c, &(fips_settle_pair){p->transport, p->endpoint})) {
         ++h->dataplane->stats.stale; return true;
     }
-    if (!hs_transport(h, c->transport)) { restart_clear(h, rec, false, now); return true; }
+    if (!hs_transport(h, c->transport)) { restart_clear(h, rec, now); return true; }
 
     restart_candidate confirmed = *c;
     fips_fmp_epoch old_epoch = link_epoch(rec);
@@ -848,7 +874,7 @@ bool hs_restart_result(handlers *h, const fipsd_crypto_job *j)
         .data.leg_heard = {.link = confirmed.link.value, .from = {p->transport, p->endpoint}}};
     bool committed = settle(&plan, &proof, now, NULL);
     peer_rec *created = plan.created;
-    if (!committed && rec->used && rec->restart.used) restart_clear(h, rec, false, now);
+    if (!committed && rec->used && rec->restart.used) restart_clear(h, rec, now);
     if (created && confirmed.redial && !plan.adopt) {
         fips_settle_input live_path = {.kind = FIPS_SETTLE_IN_STATE, .data.state = {
             .link = confirmed.link.value, .pair = {p->transport, p->endpoint}, .proven = FIPS_SETTLE_LIVE}};
@@ -953,8 +979,8 @@ static bool msg2(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
     fipsd_peer_ticket crossed_ticket = {0};
     if (changed_epoch && incumbent->restart.used) {
         restart_candidate *c = &incumbent->restart;
-        if (now.ops->compare(now, c->deadline) >= 0) restart_clear(h, incumbent, true, now);
-        else if (!c->replace && !c->redial && !memcmp(c->done.epoch, read.done.epoch, sizeof(read.done.epoch)))
+        if (!restart_expired(h, incumbent, now) && !c->replace && !c->redial &&
+            !memcmp(c->done.epoch, read.done.epoch, sizeof(read.done.epoch)))
             crossed = *c;
     }
     handshake_plan plan = {.h = h, .identity = &leg->expected, .done = &read.done,
@@ -1014,7 +1040,7 @@ fips_instant hs_legs_next(handlers *h)
     fips_instant at = {0};
     for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
         if (h->legs[i].used) at = hs_instant_min(at, fipsd_peer_machine_next_wake(&h->legs[i].machine));
-        if (h->recs[i].used && h->recs[i].restart.used) at = hs_instant_min(at, h->recs[i].restart.deadline);
+        if (h->recs[i].used) at = hs_instant_min(at, restart_deadline(h, &h->recs[i].restart));
         configured_peer *c = &h->configured[i];
         if (c->used && c->retry.scheduled && !c->dialing) at = hs_instant_min(at, c->retry.after);
     }
@@ -1026,8 +1052,7 @@ bool hs_legs_poll(handlers *h, fips_instant now)
     FIPSD_INSTR_BEGIN(timer_on, timer_start);
     for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
         peer_rec *rec = &h->recs[i];
-        if (rec->used && rec->restart.used && now.ops->compare(now, rec->restart.deadline) >= 0)
-            restart_clear(h, rec, true, now);
+        if (rec->used && rec->restart.used) (void)restart_expired(h, rec, now);
     }
     FIPSD_INSTR_BEGIN(timer_on, pending_start);
     for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {

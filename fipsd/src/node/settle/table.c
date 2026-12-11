@@ -229,6 +229,20 @@ hs_settle_result hs_settle_run(handlers *h, const fips_settle_input *in, fips_in
     return status;
 }
 
+hs_settle_result hs_settle_reap(handlers *h, uint64_t link, fips_instant now, const hs_settle_effects *effects)
+{
+    hs_settlement *s = h->settlement;
+    if (!s || s->executing || !effects || !effects->apply) return HS_SETTLE_REFUSED;
+    s->executing = true;
+    hs_settle_result status = HS_SETTLE_REFUSED;
+    /* The core commits expiry itself. Only terminal Free/Retire effects
+     * follow, with no fallible allocation or new key/budget installation. */
+    if (fips_settle_table_reap_leg(&s->table, link, now) == FIPS_OK)
+        status = execute(h, fips_settle_table_outputs(&s->table), effects);
+    s->executing = false;
+    return status;
+}
+
 hs_settle_result hs_settle_close(handlers *h, fips_instant now, const hs_settle_effects *effects)
 {
     hs_settlement *s = h->settlement;

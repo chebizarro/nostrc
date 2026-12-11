@@ -25,8 +25,19 @@ static void candidate_index(handshake_fixture *f, void *arg)
 static void expire(handshake_fixture *f, void *arg)
 {
     (void)arg;
-    fips_instant later = fips_deadline(hs_now(f->h), fips_duration_from_millis(2 * f->h->cfg.timing.handshake_timeout_ms));
-    (void)hs_legs_poll(f->h, later);
+    peer_rec *rec = hs_rec_find(f->h, &f->remote.node_addr);
+    const fips_settle_table *table = hs_settle_view(f->h);
+    assert(rec && rec->restart.used && table);
+    const fips_settle_leg *leg = fips_settle_leg_get(fips_settle_table_legs(table), rec->restart.link.value);
+    assert(leg);
+    fips_instant before = hs_now(f->h);
+    assert(before.ops->compare(before, leg->deadline) < 0);
+    (void)hs_legs_poll(f->h, before);
+    assert(rec->restart.used); /* an early/stale wake cannot retire the leg */
+    uint64_t link = leg->link;
+    (void)hs_legs_poll(f->h, leg->deadline);
+    assert(!rec->restart.used);
+    assert(!fips_settle_leg_get(fips_settle_table_legs(table), link));
 }
 /* Every expired-candidate tombstone lapses now: the same msg1 may be challenged again. */
 static void cooldown_lapsed(handshake_fixture *f, void *arg)
