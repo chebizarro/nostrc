@@ -28,7 +28,7 @@ for release preparation only (bd memory, 2026-12-11).
 Outside FIPS, despite keyword matches: `0cfsg.36.28` is the CI-selection
 programme, and `qp24.57` is the Signet/Groundhog outbox.
 
-## Remaining open FIPS work (27 beads), by track
+## Remaining FIPS work (29 beads: 22 open tasks/bugs, 4 deferred, 3 epics), by track
 
 ### Track A: settlement close-out (security first)
 | Bead | P | What | Owner area |
@@ -41,7 +41,7 @@ programme, and `qp24.57` is the Signet/Groundhog outbox.
 | `f66sr.13.3` | P3 | Qualify residual wave 27 parity (probe session ownership, lookup timing, MTU warnings, Nostr receive/admission) | fipsd + core; after `qtpj9.12` |
 | `f12v2.8` | P2, release-gate:fips | Port or qualify the remaining 135 upstream settle tests (64 joint, 56 world, 11 legacy, …) | libfips-core settle tests |
 
-Exit: close `qtpj9`, `f12v2`, then `f66sr` epics.
+Exit: close the `qtpj9` and `f12v2` epics (`f66sr` is already closed).
 
 ### Track B: test reliability
 Local runs are the merge gate now, so flaky FIPS tests block work directly.
@@ -110,7 +110,7 @@ work can go to Codex.
 1. **A-harness:** `f12v2.8` (may start in wave 29 if VM capacity allows; tests only, no settle API edits without lane A-core).
 2. **D-design:** the libgo scheduler/placement design doc (no code).
 3. **E filler:** `x1u8j`, `akn6b`, `iq1n9.7` as capacity allows.
-4. **Close epics:** `qtpj9`, `f12v2`, `f66sr`. Before the fipsd release, run hosted `fips-ci` once as the release check.
+4. **Close epics:** `qtpj9`, `f12v2`. Before the fipsd release, run hosted `fips-ci` once as the release check.
 
 ## Gates per lane (local)
 - macOS: ASan/UBSan plus the fuzz build and TSan, configured with the
