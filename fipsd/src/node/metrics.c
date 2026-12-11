@@ -129,6 +129,8 @@ static const struct metric_info { const char *name; fipsd_metric_family family; 
     {"sent_datagrams", FIPSD_METRICS_native},
     {"unknown_index", FIPSD_METRICS_dataplane},
     {"orphaned_index", FIPSD_METRICS_dataplane},
+    {"decrypt_queue_full", FIPSD_METRICS_dataplane},
+    {"redial_unopened", FIPSD_METRICS_dataplane},
     {"bad_state", FIPSD_METRICS_handshake},
     {"unknown_connection", FIPSD_METRICS_handshake},
     {"silent_backoff", FIPSD_METRICS_handshake},

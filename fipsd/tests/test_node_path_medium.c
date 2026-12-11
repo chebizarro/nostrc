@@ -93,7 +93,7 @@ static bool command(void *user, void *message)
             reply(h); return true;
         }
         if (r->reset) {
-            json_t *pin = hs_path_pin(h, &p->addr, (fips_transport_id){1}, NULL, false, true); json_decref(pin);
+            json_t *pin = hs_path_pin(h, &p->addr, "peer", (fips_transport_id){1}, NULL, false, true); json_decref(pin);
             hs_path_peer_removed(h, p); hs_path_peer_added(h, p);
             f->lanes[1]->type = "loopback"; /* seed within the original link scope */
         }

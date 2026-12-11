@@ -849,10 +849,14 @@ bool hs_restart_result(handlers *h, const fipsd_crypto_job *j)
     }
     fips_instant now = hs_now(h);
     if (restart_expired(h, rec, now)) { ++h->dataplane->stats.stale; return true; }
+    /* Upstream redial_frame: a frame at a pending redial's index that does
+     * not open under its session changes nothing and charges no peer. */
+    bool opened = j->result == FIPS_NOISE_OK && fips_fmp_rekey_profile.keys->fresh(&c->done.session, j->counter);
+    if (!opened && c->redial) { METRIC(h, dataplane, redial_unopened); return true; }
     if (j->result != FIPS_NOISE_OK) {
         ++h->dataplane->stats.authentication_failed; fipsd_dp_reject_frame(h, FIPSD_DP_AUTH); return true;
     }
-    if (!fips_fmp_rekey_profile.keys->fresh(&c->done.session, j->counter)) { fipsd_dp_reject_frame(h, FIPSD_DP_REPLAY); return true; }
+    if (!opened) { fipsd_dp_reject_frame(h, FIPSD_DP_REPLAY); return true; }
     /* Admission is rechecked at confirmation (A1): a reload while msg2 was in
      * flight must not let a now-denied candidate evict the incumbent. */
     fips_peer_identity identity = fipsd_active_peer_info(rec->peer)->identity;

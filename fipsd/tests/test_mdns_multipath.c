@@ -388,7 +388,22 @@ int main(void)
     }
     paths_want wan_only = {.count = 1, .active = 2};
     assert(paths(&nodes[0], &nodes[1], &wan_only));
-    json_decref(control(&nodes[1], "path_pin", &nodes[0], json_pack("{s:i}", "transport_id", 2)));
+    {
+        /* Upstream pin_path's reply is the pin as it now stands. */
+        json_t *pinned = control(&nodes[1], "path_pin", &nodes[0], json_pack("{s:i}", "transport_id", 2));
+        json_t *pin = json_object_get(json_object_get(pinned, "data"), "pinned");
+        assert(json_is_object(pin) && json_integer_value(json_object_get(pin, "transport_id")) == 2);
+        assert(json_is_null(json_object_get(pin, "addr")) && json_is_boolean(json_object_get(pin, "in_force")));
+        json_decref(pinned);
+        json_t *shown = path_show(&nodes[1], &nodes[0]), *d = json_object_get(shown, "data");
+        assert(json_is_string(json_object_get(d, "peer")) && json_is_boolean(json_object_get(d, "link_cost_held")));
+        json_t *shown_pin = json_object_get(d, "pin");
+        assert(json_is_object(shown_pin) && json_integer_value(json_object_get(shown_pin, "transport_id")) == 2);
+        json_t *row = json_array_get(json_object_get(d, "paths"), 0);
+        assert(row && json_is_integer(json_object_get(row, "path_id")) && json_is_boolean(json_object_get(row, "acked")) &&
+            json_is_integer(json_object_get(row, "rx_frames")) && json_is_integer(json_object_get(row, "auth_failures")));
+        json_decref(shown);
+    }
     /* 2. The adverts arrive: each Bundle gains the LAN path to the other's
      * advertised (lan) address, live through real probes. */
     open_gate();

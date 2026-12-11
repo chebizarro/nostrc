@@ -87,6 +87,9 @@ bool fipsd_dp_submit(handlers *h, fipsd_dp_packet *p)
      * through the results channel, in shard order. */
     if (!fipsd_node_dispatch_backlog(h->ctx) && fipsd_node_run_crypto_inline(h->ctx, &p->job) == 0) return true;
     if (fipsd_node_dispatch_crypto(h->ctx, &p->job) == 0) return true;
+    /* Upstream DataplaneReject::DecryptQueueFull: an inbound frame no
+     * decrypt worker could queue, unauthenticated and charged to no peer. */
+    if (p->job.operation == FIPSD_CRYPTO_OPEN) METRIC(h, dataplane, decrypt_queue_full);
     ++h->dataplane->stats.backpressure;
     fipsd_crypto_job_destroy(&p->job); return false;
 }

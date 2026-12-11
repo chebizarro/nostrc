@@ -487,8 +487,10 @@ void hs_path_poll(handlers *h, fips_instant now);
 void hs_path_network_event(handlers *h, const fipsd_netmon_event *e);
 void hs_path_intake(handlers *h, const fips_node_addr *peer, fipsd_path_feed feed,
                     fips_transport_id transport, const fips_transport_addr *addr);
-json_t *hs_path_show(handlers *h, const fips_node_addr *peer);
-json_t *hs_path_pin(handlers *h, const fips_node_addr *peer, fips_transport_id transport, const fips_transport_addr *addr, bool has_addr, bool pin);
+json_t *hs_path_show(handlers *h, const fips_node_addr *peer, const char *npub);
+json_t *hs_path_refuse(handlers *h, const fips_node_addr *peer, const char *npub);
+json_t *hs_path_pin(handlers *h, const fips_node_addr *peer, const char *npub, fips_transport_id transport,
+    const fips_transport_addr *addr, bool has_addr, bool pin);
 /* probe.c */
 json_t *hs_probe_start(handlers *h, const fips_peer_identity *target);
 json_t *hs_probe_poll(handlers *h, uint64_t id);

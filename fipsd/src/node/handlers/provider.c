@@ -607,25 +607,33 @@ json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
     }
     if (!strcmp(name, "path_show")) {
         if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");
-        return hs_path_show(h, &peer.node_addr);
+        return hs_path_show(h, &peer.node_addr, json_string_value(json_object_get(params, "npub")));
     }
     if (!strcmp(name, "path_pin") || !strcmp(name, "path_unpin")) {
         if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");
         bool pin = !strcmp(name, "path_pin");
+        const char *npub = json_string_value(json_object_get(params, "npub"));
+        json_t *refused = hs_path_refuse(h, &peer.node_addr, npub);
+        if (refused) return refused;
         fips_transport_id transport = {0};
         fips_transport_addr a = {0}; bool has = false;
         /* path_unpin carries only the peer (control-socket.md); the pin names
          * a transport and, to pin one path, that path's `address`. */
         if (pin) {
             fipsd_transport *t = parse_transport(h, params);
-            if (!t) return fipsd_control_error("unknown transport");
+            if (!t) {
+                const char *wanted = json_string_value(json_object_get(params, "transport"));
+                char message[160];
+                snprintf(message, sizeof message, "transport not found: %s", wanted ? wanted : "?");
+                return fipsd_control_error(message);
+            }
             transport = t->id;
             const char *addr = json_string_value(json_object_get(params, "address"));
             if (!addr) addr = json_string_value(json_object_get(params, "addr"));
             has = addr && fipsd_transport_parse_address(t, addr, &a) == FIPS_OK;
             if (addr && !has) return fipsd_control_error("invalid address");
         }
-        return hs_path_pin(h, &peer.node_addr, transport, &a, has, pin);
+        return hs_path_pin(h, &peer.node_addr, npub, transport, &a, has, pin);
     }
     if (!strcmp(name, "probe_start")) {
         if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");

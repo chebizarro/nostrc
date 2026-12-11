@@ -146,7 +146,7 @@ static void init(fixture *f, fipsd_loopback_network *net, const char *address, c
 {
     memset(f, 0, sizeof *f); atomic_init(&f->ms, 0); atomic_init(&f->drop_counter, NO_DROP);
     char yaml[256], key[65]; memset(key, digit, 64); key[64] = 0;
-    snprintf(yaml, sizeof yaml, "node: {identity: {nsec: '%s', persistent: true}, control: {enabled: false}}", key);
+    snprintf(yaml, sizeof yaml, "node: {identity: {nsec: '%s', persistent: true}, control: {enabled: false}, path: {enabled: false}}", key);
     fipsd_config *cfg = fipsd_config_parse(yaml, strlen(yaml), NULL); assert(cfg);
     f->configs = go_swap_create(cfg, fipsd_config_free); assert(f->configs);
     fipsd_node_handlers_config hc; fipsd_node_handlers_config_default(&hc);

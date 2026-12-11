@@ -134,6 +134,8 @@ typedef enum fipsd_metric {
     FIPSD_METRIC_native_sent_datagrams,
     FIPSD_METRIC_dataplane_unknown_index,
     FIPSD_METRIC_dataplane_orphaned_index,
+    FIPSD_METRIC_dataplane_decrypt_queue_full,
+    FIPSD_METRIC_dataplane_redial_unopened,
     FIPSD_METRIC_handshake_bad_state,
     FIPSD_METRIC_handshake_unknown_connection,
     FIPSD_METRIC_handshake_silent_backoff,

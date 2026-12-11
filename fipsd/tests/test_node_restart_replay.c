@@ -267,6 +267,13 @@ static void same_epoch_replacement(void)
     hf_destroy(&f);
 }
 
+/* {dataplane.redial_unopened, dataplane authentication failures}. */
+static void redial_counts(handshake_fixture *f, void *arg)
+{
+    uint64_t *out = arg;
+    out[0] = fipsd_metrics_get(&f->h->metrics, FIPSD_METRIC_dataplane_redial_unopened);
+    out[1] = f->h->dataplane->stats.authentication_failed;
+}
 static void same_epoch_redial(bool adopt, bool same_transport)
 {
     handshake_fixture f;
@@ -287,6 +294,18 @@ static void same_epoch_redial(bool adopt, bool same_transport)
     hf_finish(&f);
     fips_rekey_completed candidate = f.live;
     f.live = old;
+    traffic(&f, &live);
+    /* A frame at the redial's index that does not open under its session
+     * (sealed with the incumbent's keys) is redial_unopened only: nothing
+     * changes and no peer is charged an authentication failure. */
+    uint32_t pending = 0; hf_call(&f, candidate_index, &pending);
+    uint64_t counts[2]; hf_call(&f, redial_counts, counts);
+    frame_at(&f, f.client, pending);
+    uint64_t again[2]; hf_call(&f, redial_counts, again);
+    assert(again[0] == counts[0] + 1 && again[1] == counts[1]);
+    hf_snapshot(&f, &after);
+    incumbent_intact(&live, &after);
+    assert(after.restart_pending == 1);
     traffic(&f, &live);
     fips_rekey_completed_clear(&old);
 

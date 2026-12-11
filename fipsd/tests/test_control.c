@@ -35,7 +35,7 @@ static const char *const volatile_keys[] = {
     "version", "pid", "exe_path", "control_socket", "tun_name", "allow_file", "deny_file", "uptime_secs",
     "started_at_ms", "session_start_ms", "authenticated_at_ms", "last_seen_ms", "last_activity_ms", "last_recv_ms",
     "created_at_ms", "initiated_ms", "last_sent_ms", "age_ms", "last_used_ms", "idle_ms", "first_seen_secs_ago",
-    "last_contact_secs_ago", "since_secs"
+    "last_contact_secs_ago", "since_secs", "published_at_ms"
 };
 static void normalize(json_t *v)
 {
@@ -202,7 +202,7 @@ static void test_registry_and_history(void)
     FAMILY(handshake, handshake); FAMILY(session, session);
     json_t *m = fipsd_control_query(&s, "show_metrics", NULL), *d = json_object_get(m, "data"); CHECK(d);
     CHECK(json_object_size(d) == 11 && json_object_size(json_object_get(d, "handshake")) == 8);
-    CHECK(json_object_size(json_object_get(d, "session")) == 18 && json_object_size(json_object_get(d, "dataplane")) == 2);
+    CHECK(json_object_size(json_object_get(d, "session")) == 18 && json_object_size(json_object_get(d, "dataplane")) == 4);
     CHECK(json_equal(json_object_get(d, "lookup"), json_object_get(d, "discovery")));
     CHECK(!json_object_get(json_object_get(d, "handshake"), "promoted")); /* internal progress, not upstream metric */
     CHECK(json_is_integer(json_object_get(json_object_get(d, "dataplane"), "unknown_index"))); json_decref(m);
