@@ -120,8 +120,11 @@ bounds are documented in `parity.h`. `tests/tools/generate_settle_parity.py
 --check` detects drift from the pinned Rust oracle. Reading the trace is not
 evidence that either side executed those schedules.
 
-`FipsSettleFaults` runs both unmutated executables first.
-It then requires an invariant assertion or golden mismatch for every enabled
+The `FipsSettleFaults` sweep is five CTest entries. The
+`FipsSettleFaultsBaseline` fixture checks the catalog and runs both unmutated
+executables first; `FipsSettleFaultsShard1of4`–`4of4` require it and take
+catalog positions `i % 4`, so together they sweep every mutant exactly once.
+Each shard requires an invariant assertion or golden mismatch for every enabled
 mutation; crashes, sanitizer errors and unsupported/no-op names do not count
 as kills. **All 128 implemented mutations are killed.** Production macros are
 literal false, and the archive contains no fault, parity or model symbols.
@@ -221,8 +224,12 @@ Both replays check **225 traces / 4125 rows, zero skipped/failed**, against
 fixture SHA-256
 `7dea08c9638c5adeca76add2cb9818d35a4e5e9e857e12b2a2ccc5fbabdd2959`. Linux
 builds held `/tmp/w27-build.lock` and used `-j4`. The mutation sweep runs up
-to four mutant processes at once (`--jobs`, results in catalog order), so the
-grown 128-mutant sweep fits the unchanged 120 s limit under TSan (Linux VM 46–66 s, macOS 32–40 s; serially it timed out).
+to four mutant processes at once (`--jobs`, results in catalog order). One
+120 s test was not enough on a hosted 3-core macOS TSan runner (119/128 done
+at the limit, wave 27 staging run 48767895379), so the sweep is sharded into
+four 120 s entries behind a baseline fixture rather than given a longer limit.
+Local macOS TSan: the unsharded sweep takes 32 s at `--jobs 3`; each shard takes
+8–9 s at `--jobs 3` and 19–21 s serially.
 Only explicit mutation children use `prctl(PR_SET_DUMPABLE, 0)`, so Apport
 does not collect intentional aborts. The TSan test executables compile every
 production settlement source directly, because global CMake leaves the core
@@ -245,7 +252,7 @@ cmake -S "$SRC" -B "$BUILD" -G Ninja -DCMAKE_C_COMPILER="$CC" \
 # Linux: prefix every build with flock /tmp/w27-build.lock (the VM has 3 GB RAM).
 cmake --build "$BUILD" --target fips_core_settle_test fips_diff_settle fips_settle_explore -j4
 ctest --test-dir "$BUILD" --output-on-failure \
-  -R '^(FipsCoreSettleTest|FipsDiffSettle|FipsSettleFaults|FipsSettleExplore|FipsSettleStructure)$'
+  -R '^(FipsCoreSettleTest|FipsDiffSettle|FipsSettleFaults(Baseline|Shard[0-9]+of[0-9]+)|FipsSettleExplore|FipsSettleStructure)$'
 "$BUILD/libfips-core/tests/fips_settle_explore" --deep
 
 # Fuzz: ASan/UBSan build only, with the seeds copied into a scratch CORPUS.
@@ -280,7 +287,8 @@ families and the shared pin metadata.
 
 `fips-ci.yml` builds `fips_core_settle_test` and `fips_diff_settle` in every
 configuration and runs `-R '^Fips'`. That selects `FipsDiffSettle`,
-`FipsSettleFaults`, `FipsSettleExplore` and `FipsSettleStructure`; TSan's
+`FipsSettleFaultsBaseline` with its `FipsSettleFaultsShard*` entries,
+`FipsSettleExplore` and `FipsSettleStructure`; TSan's
 `-E '^FipsCore'` keeps the last three, and its explicit `FipsCoreSettleTest`
 run covers the first. `fips_settle_explore` is a build dependency of
 `fips_core_settle_test`, so TSan, which builds no `fips_core_host_test`, still

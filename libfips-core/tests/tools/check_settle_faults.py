@@ -19,7 +19,19 @@ p.add_argument('--runner', required=True)
 p.add_argument('--unit', required=True)
 p.add_argument('--jobs', type=int, default=min(4, os.cpu_count() or 1),
                help='mutants run concurrently (each is its own process); results print in catalog order')
+mode = p.add_mutually_exclusive_group()
+mode.add_argument('--baseline-only', action='store_true',
+                  help='check the catalog and both unmutated executables, then stop (the CTest fixture setup)')
+mode.add_argument('--shard', metavar='K/N',
+                  help='after the catalog check, sweep only catalog positions i with i %% N == K-1; '
+                       'shards 1..N together cover every mutant exactly once')
 a = p.parse_args()
+shard = None
+if a.shard:
+    k, _, n = a.shard.partition('/')
+    if not (k.isdigit() and n.isdigit() and 1 <= int(k) <= int(n)):
+        p.error(f'--shard wants K/N with 1 <= K <= N, got {a.shard!r}')
+    shard = int(k), int(n)
 core = Path(__file__).resolve().parents[2]
 
 def run(args):
@@ -37,8 +49,18 @@ known = set(json.loads((core / 'tests/settle_fault_origins.json').read_text())['
 names = positive([a.runner, '--list-faults']).splitlines()
 assert names and len(set(names)) == len(names) and set(names) <= known
 assert positive([a.unit, '--list-faults']).splitlines() == names
-positive([a.runner])
-positive([a.unit])
+# A shard runs under the baseline fixture (FIXTURES_REQUIRED), which already
+# proved both unmutated executables pass; every other mode proves it here.
+if not shard:
+    positive([a.runner])
+    positive([a.unit])
+if a.baseline_only:
+    print(f'catalog checked; both unmutated baselines passed; {len(names)} mutations listed for the shards')
+    sys.exit(0)
+total = len(names)
+if shard:
+    names = names[shard[0] - 1::shard[1]]
+    assert names, f'shard {a.shard} of {total} mutations is empty'
 def sweep(name):
     details = []
     for label, runner in [('diff', a.runner), ('unit', a.unit)]:
@@ -62,6 +84,7 @@ with ThreadPoolExecutor(max_workers=max(1, a.jobs)) as pool:
         print(line, flush=True)
         if survivor:
             failed.append(survivor)
-print(f'{len(names)-len(failed)}/{len(names)} mutations killed; both unmutated baselines passed; no skipped mutations')
+scope = f' (shard {shard[0]}/{shard[1]} of {total})' if shard else ''
+print(f'{len(names)-len(failed)}/{len(names)} mutations killed{scope}; both unmutated baselines passed; no skipped mutations')
 if failed:
     sys.exit(1)
