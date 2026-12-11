@@ -1,0 +1,127 @@
+# FIPS open issues: triage and plan (2026-12-11)
+
+State after wave 27: master `aa5658921` runs the upstream pin
+`6e44e88b7f89cceea36f8c02e9b4d1baa1882801`, the settle core, and fipsd's node
+on settlement (qtpj9.1–.9). f66sr.13.2 (MMP send bounds) landed as
+`383cec765`.
+
+**Merge gate:** local runs only: macOS ASan/UBSan and TSan `^Fips`, Linux
+VM GCC `-Werror` plus `^Fips`, the fuzz build, and the checkers. Hosted CI is
+for release preparation only (bd memory, 2026-12-11).
+
+## Triage applied today
+
+| Action | Beads | Why |
+|---|---|---|
+| Closed | `dck04` | Settle mutation sweep sharded (04b2aecaa, aa5658921); hosted macOS TSan passed |
+| Closed | `qenyj` | MSYS2 keyring issue cleared upstream; Windows job green since |
+| Closed | `k0l6w` | 212d4d80f on master; Groundhog sanitizer configures use `BUILD_FIPS=OFF` |
+| Closed | `gfi8h.6`, `gfi8h` | BLE BlueZ and CoreBluetooth landed; transport epic's done criteria met |
+| Closed | `f66sr.13` | Pin bump landed; residual parity continues in `f66sr.13.3` |
+| Closed | `v4p5x` | One unreproduced hosted cancellation; hosted CI isn't a gate |
+| P3 → P2 | `qtpj9.11`, `qtpj9.13` | Real bugs: a restart can delete a live control socket; unbounded traversal work during drain |
+| P3 → P4 | `f66sr.12` | Upstream-only example gate, still present at 6e44e88b |
+| Deferred | `u19cz.12`, `u19cz.20`, `u19cz.21`, `ov6k4` | Two waves of rejected prototypes; need a design first (Track D) |
+| Labelled `fips-flake` | `ah6d0`, `d5348`, `qxcu9`, `e67bo` | Intermittent test failures, grouped for Track B |
+| New dependency | `f66sr.13.3` → `qtpj9.12` | Parity qualification after the last host guard moves into the core |
+
+Outside FIPS, despite keyword matches: `0cfsg.36.28` is the CI-selection
+programme, and `qp24.57` is the Signet/Groundhog outbox.
+
+## Remaining open FIPS work (27 beads), by track
+
+### Track A: settlement close-out (security first)
+| Bead | P | What | Owner area |
+|---|---|---|---|
+| `qtpj9.12` | P2 | Transactional H1 retired-epoch and expiry-cooldown memory in the settle core (a C-local extension like `STAGE_REPLACE`); then remove fipsd's host guard (`restart_remember`/`restart_seen`, `FIPSD_RESTART_HISTORY`) | libfips-core settle + fipsd handlers |
+| `qtpj9.13` | P2 | NAT traversal for open-discovery authors goes through the overlay budget and drain gate | fipsd nostr driver + handlers peering |
+| `qtpj9.10` | P3 | Stricter upstream advert ingest rule (host names, onion v3, zones) | fipsd nostr advert |
+| `qtpj9.11` | P2 | Control socket ownership survives inode reuse | fipsd control |
+| `qtpj9.14` | P3 | Retire FMP deciders orphaned by settlement, with test_fmp.c moved or reduced | libfips-core fmp |
+| `f66sr.13.3` | P3 | Qualify residual wave 27 parity (probe session ownership, lookup timing, MTU warnings, Nostr receive/admission) | fipsd + core; after `qtpj9.12` |
+| `f12v2.8` | P2, release-gate:fips | Port or qualify the remaining 135 upstream settle tests (64 joint, 56 world, 11 legacy, …) | libfips-core settle tests |
+
+Exit: close `qtpj9`, `f12v2`, then `f66sr` epics.
+
+### Track B: test reliability
+Local runs are the merge gate now, so flaky FIPS tests block work directly.
+| Bead | P | What |
+|---|---|---|
+| `3ski6` | P2 | Authenticated TCP flood can lose post-rekey application progress after simultaneous FSP opens. Possibly a real bug: capture both session machines, and separate session crossing from dataplane loss |
+| `e67bo` | P3 | TCP interop rekey-under-saturation flake (same family as `3ski6`) |
+| `qxcu9` | P2 | `FipsdNativeBurstTest` datagram accounting. First make the assertion report which counter diverged |
+| `ah6d0` | P2 | `FipsdTcpTest` 15 s receive abort under ASan. Pre-existing; also seen on master run 47558071125 |
+| `d5348` | P2 | `FipsdBleTwoNodesSduTest` `await_set` timeout under Linux ASan |
+
+Approach: diagnostics first (assertions name the diverging counter or
+state); then a local stress repro with `ctest --repeat until-fail:N` under
+`-j` load on macOS and the VM; then fix the root cause. Never raise
+timeouts or weaken assertions to hide a failure.
+
+### Track C: embeddable FIPS for metadesk
+| Bead | P | What |
+|---|---|---|
+| `28k61` | P2 | Spike: drive `fipsd_ipv6_shim` without a TUN, feeding an in-process TCP stack, so the fd00::/8 wire protocol is unchanged |
+| `n64iq` | P2 | Installed library (static and shared, pkg-config, public header): create/start/stop/status/destroy, built from the same sources as fipsd. Depends on `28k61` |
+
+### Track D: performance (paused campaign)
+Open: `u19cz.18` (P2, two thread wakes per readiness, measured at 2.005 per
+event), `u19cz.10` (P3, fiber placement; Linux-only stealing had a large
+median gain but regressed one high-rate round), `1uyih` (P3, per-packet clock
+reads). Deferred: `u19cz.12`, `.20`, `.21`, `ov6k4`.
+
+No more measurement waves until there's a written design for libgo
+scheduler ownership and fiber placement: which work may run on a worker that
+polls, how fairness is kept, and how a busy daemon spreads dispatcher, receive
+and feeder fibers. The design must explain the high-rate regressions in
+wave 26/27 (burst shape into the receiver flow queue, handoff granularity).
+Then prototype against the existing acceptance protocol, ideally on quieter
+hardware than the shared VM.
+
+### Track E: platform, CI and packaging long tail
+| Bead | P | What |
+|---|---|---|
+| `akn6b` | P3 | Windows worker-side UDP send (plain-thread-safe overlapped send) |
+| `x1u8j` | P3 | Exercise `FIPS_AEAD_BACKEND=sodium` and the OpenSSL backend on Windows ARM64, as a local gate leg (hosted matrix optional) |
+| `iq1n9` / `iq1n9.7` | P3/P4 | FreeBSD and pfSense packaging (last open tools/parity task) |
+| `f66sr.12` | P4 | Upstream native-echo macOS gate; record or report it, never patch daemon behaviour |
+
+## Waves
+
+Constraints: the Linux VM has 3 GB of RAM and is shared, so at most 3–4
+agents building at once (`flock` build lock, `-j2`). Each agent gets its own
+worktree under `nostrc-wt/` and a fresh session per round (long steered Codex
+runs got cancelled in wave 27). Settle/core work goes to Claude Opus; host
+work can go to Codex.
+
+**Wave 28 (four lanes, parallel)**
+1. **A-core:** `qtpj9.12`, then remove the host guard (settle core + handshake handlers). Owns libfips-core settle.
+2. **A-nostr:** `qtpj9.13` + `qtpj9.10` (nostr driver/advert, handlers peering). Requires a Nostr protocol review.
+3. **B-rekey:** `3ski6` + `e67bo` (TCP/rekey under saturation). Diagnostics, repro, fix.
+4. **C-spike:** `28k61`. Design agent; findings doc plus a two-node prototype. No production edits.
+
+**Wave 29**
+1. **A-small:** `qtpj9.11` + `qtpj9.14` (control socket, FMP decider removal).
+2. **A-parity:** `f66sr.13.3` (after wave 28 lane 1).
+3. **B-accounting:** `qxcu9`, `ah6d0`, `d5348`.
+4. **C-lib:** `n64iq` (after `28k61`), coordinated with metadesk's consumer.
+
+**Wave 30**
+1. **A-harness:** `f12v2.8` (may start in wave 29 if VM capacity allows; tests only, no settle API edits without lane A-core).
+2. **D-design:** the libgo scheduler/placement design doc (no code).
+3. **E filler:** `x1u8j`, `akn6b`, `iq1n9.7` as capacity allows.
+4. **Close epics:** `qtpj9`, `f12v2`, `f66sr`. Before the fipsd release, run hosted `fips-ci` once as the release check.
+
+## Gates per lane (local)
+- macOS: ASan/UBSan plus the fuzz build and TSan, configured with the
+  `libfips-core/UPSTREAM.md` shared settings; `ctest -L fips-diff`;
+  `ctest -R '^Fips'` under `lockf /tmp/w*-mac-perf.lock`. Run the soak when
+  node behaviour changes.
+- Linux VM: GCC Release `-Werror` plus `^Fips` (`flock` build and perf locks,
+  `-j2`).
+- Windows VM: build plus the FIPS subset for any change touching transports,
+  the platform layer or link closure.
+- `check-unsequenced-args.py`, `check-errno-after-park.py`, the settle
+  checkers, and `git diff --check`; the static-check suite if workflows or the
+  selection inventory change.
+- Nostr-touching lanes run the `nostr-protocol-smells` review before merge.
