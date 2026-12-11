@@ -48,7 +48,12 @@ static void told(fips_settle_joined *j,fips_rekey_output *o,fips_settle_join_ste
     case FIPS_REKEY_OUT_Teardown: s->kind=FIPS_SETTLE_STEP_CORE; s->input.kind=FIPS_SETTLE_IN_ENDED; s->input.data.peer=j->peer; s->rekey=NULL; break;
     case FIPS_REKEY_OUT_ReplaceRequested: s->kind=FIPS_SETTLE_STEP_REPLACE; break;
     case FIPS_REKEY_OUT_RedialRequested: s->kind=FIPS_SETTLE_STEP_REDIAL; break;
-    default: break;
+    /* Exhaustive, as upstream's wildcard-arm deny: a new rekey output must
+     * be routed here deliberately (-Wswitch). The rest go to the host. */
+    case FIPS_REKEY_OUT_Send: case FIPS_REKEY_OUT_Prompt: case FIPS_REKEY_OUT_Deliver: case FIPS_REKEY_OUT_Bind:
+    case FIPS_REKEY_OUT_Unbind: case FIPS_REKEY_OUT_Delegate: case FIPS_REKEY_OUT_Revoke: case FIPS_REKEY_OUT_Release:
+    case FIPS_REKEY_OUT_Installed: case FIPS_REKEY_OUT_Retired: case FIPS_REKEY_OUT_Reverted: case FIPS_REKEY_OUT_Rekeyed:
+    case FIPS_REKEY_OUT_Reject: case FIPS_REKEY_OUT_Abandoned: break;
     }
 }
 static bool valid_setup(const fips_settle_join_event *e)

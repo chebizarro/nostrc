@@ -1,7 +1,7 @@
 # Settlement core
 
-Source: `core/src/proto/settle/` in jmcorgan/fips at
-`64f5b4d482cfe14abad108ffc2d92128f7658311`.
+Source: `crates/fips-core/src/proto/settle/` in jmcorgan/fips at
+`6e44e88b7f89cceea36f8c02e9b4d1baa1882801`.
 
 This directory ports **params, links, legs, gates, table arbitration and join**.
 Public headers are `fips/proto/settle.h` and, under `fips/proto/settle/`, `gates.h`,
@@ -41,8 +41,21 @@ reaped link; this can exceed the number of actual deduplicated closes.
   Infallible per-frame `Heard` reports update directly without copying arenas. A failure preserves
   the live state, previous output list and input lease. Table outputs copy byte
   payloads; Install/Free leases must be consumed before another mutation.
+  A held peer's changed-epoch msg1, a redial and a StageReplace keep the
+  incumbent through Ask/Hello/Sent; only the candidate's LegHeard swaps it.
 
-- `model/`: independent abstract history, judgment and query APIs; 55 upstream
+- **C-local executor extensions** (not upstream; no oracle vector names them,
+  so parity with the oracle-compared core is unaffected). Upstream's same-epoch
+  `Replace` removes the incumbent before its Ask (`Table::admit`); C keeps that
+  for parity and adds `FIPS_SETTLE_IN_STAGE_REPLACE`, the proof-required form
+  that holds the candidate beside the incumbent as a leg and swaps (cause
+  Replacement) only at its LegHeard. `fips_settle_table_stage` /
+  `staged_outputs` / `staged_held` / `commit` / `abort` let the host inspect a
+  plan before publishing it, and refuse it with the live table, prior outputs
+  and input lease unchanged. The contract is in `table.h`; tests are in
+  `tests/test_settle_contract.c`.
+
+- `model/`: independent abstract history, judgment and query APIs; 72 upstream
   model test cases plus 13 gate/model histories are replayed in C. Only compiled
   with `FIPS_TEST_HOOKS`; the default library contains no model implementation.
 
@@ -59,7 +72,7 @@ reaped link; this can exceed the number of actual deduplicated closes.
   domain are documented in `parity.h`. Generated data is checked against Rust.
   Reading the committed trace is not a claim of executing a node/world schedule.
 
-- `faults.c` (test-only): all 147 source names, 92 applicable core mutation
+- `faults.c` (test-only): all 181 source names, 128 applicable core mutation
   sites, caller-owned thread scopes and fail-closed selection. Production macros
   are literal false. The registered mutation test kills every enabled mutation
   only after unmutated controls pass; unsupported harness/candidate guards are
@@ -67,8 +80,9 @@ reaped link; this can exceed the number of actual deduplicated closes.
   cached-index staleness mutation is structurally inapplicable. See
   `tests/SETTLE-FAULTS.md` for every source site and boundary.
 
-Not yet ported: alternative candidate policies and wider explorers/simulators.
-The D1 rekey dependency is included by the approved normal merge.
+Not yet ported: alternative candidate policies and the world/joint/legacy
+simulators. C-local bounded explorers (`tests/explore_settle.c`) qualify the
+gates beside the model and the shell-driven table; see `tests/SETTLE.md`.
 Test-only Rust replant/naming/drive helpers are not exposed. The production
 shell adapters `reap_leg`, `open_link`, `drop_leg`, `unadopt` and refused-count
 writers are provided. The test-only helpers/explorers are **not** claimed as covered simply because

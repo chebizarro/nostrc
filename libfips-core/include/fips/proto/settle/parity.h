@@ -36,6 +36,8 @@ typedef enum fips_parity_issue {
 #ifdef FIPS_TEST_HOOKS
 FIPS_CORE_API const fips_parity_script *fips_settle_parity_scripts(size_t *count);
 FIPS_CORE_API const char *const (*fips_settle_parity_unshared(size_t *count))[2];
+/* The numbers of the settlement tests' named starts, each once, in order. */
+FIPS_CORE_API const uint8_t *fips_settle_parity_named_starts(size_t *count);
 FIPS_CORE_API fips_status fips_settle_parity_path(bool on,fips_path_params *out);
 FIPS_CORE_API fips_status fips_settle_parity_rekey(bool on,fips_rekey_params *out);
 FIPS_CORE_API fips_status fips_settle_parity_mark(const char *text,size_t length,fips_parity_mark *out);

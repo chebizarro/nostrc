@@ -1,11 +1,11 @@
-// Adapted from fips 64f5b4d482cf core/src/proto/settle/model/tests/crossing.rs.
+// Adapted from fips 6e44e88b7f89 crates/fips-core/src/proto/settle/model/tests/crossing.rs.
 // Only imports and test registration are adapted; assertion bodies are preserved.
 // FRC-1201 Section 5.6: the tie-break in both address orders, the
 // own-dial rule, a msg1 after the peer is held, and the local rules for a
 // late second dial, a late stored msg2 and an aged link.
 
 use super::*;
-use fips_core::proto::settle::model::judge::{Class, LocalRule, Reply, Transition};
+use crate::settle::upstream_model::judge::{Class, LocalRule, Reply, Transition};
 
 /// The smaller node's listen address and the larger node's, and the
 /// source port each dials from.

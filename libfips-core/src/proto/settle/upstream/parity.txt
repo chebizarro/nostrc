@@ -28,8 +28,9 @@
 #   frame arrives or a move onto the node's own dial, which counts it heard
 #   (FRC-1201 Section 5.5); the `heard` of each line from a move on was read
 #   from a run of real nodes, once the node set it there, and in the
-#   crossings over two transports, which no real pair runs, follows the
-#   same rule.
+#   crossings over two transports, which no real pair ran then, follows
+#   the same rule. Real nodes on fips-mesh's mixed world (the
+#   loopback beside TCP) have given those lines since 2026-11-24.
 # - Both read line by line against a run of the model of the node and of
 #   joint nodes on these schedules at both settings, which gave these
 #   lines; the joint nodes' `session` there was read from the handshake
@@ -53,8 +54,8 @@
 # it dialed, at the address it dialed, as the core does: each of those
 # `core` lines was applied to the node's line it stood beside, which now
 # says `out` and the setup pair the core gave, and removed. Real nodes give
-# the same lines (`node::tests::settle::explore::parity` in the root
-# crate), and the node's own
+# the same lines (`node::tests::settle::explore::parity` in
+# fips-mesh), and the node's own
 # `crossed_tcp_dials_leave_the_smaller_node_on_the_link_it_dialed_*` tests
 # hold it of a real node. The trace holds no `core` line.
 #
@@ -67,6 +68,16 @@
 # (FRC-1201 Section 5.6's own-dial rule), and holds the dialer's TCP
 # connection, heard, once the heal delivers the dialer's first frame under
 # it. The joint world and real nodes then gave the same lines.
+#
+# A redial proven by a frame from another transport than the redial's, at
+# the held link's address, moves the held link onto the redial's session
+# instead of replacing the peering. No script here reaches it: a node of
+# this tree moves onto its second dial at the msg2 and sends its first
+# frame under that dial's session on the dial's transport, so the
+# `redial-transport` scripts keep their swap, and their lines are
+# unchanged. A deployed release's dialer, which keeps its address, is not
+# a node either side runs; `crates/fips/src/node/tests/settle/legacy_dialer.rs` in
+# fips-mesh makes a node send as one.
 
 script crossing-udp-smaller-first-off off off
 1 n0 none

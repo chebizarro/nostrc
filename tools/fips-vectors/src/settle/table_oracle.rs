@@ -7,8 +7,8 @@ use fips_core::{
     proto::{
         fmp::EphemeralDigest,
         settle::{
-            gates::{Epoch, Gates},
-            input::{Dial, Hello, Input, Read},
+            gates::{Epoch, Gates, Looping, Source},
+            input::{Dial, Hello, Input, Read, Seen},
             legs::{Kind, Legs},
             links::{Dir, Holder, LinkNo, Links, Pair, Proven},
             output::{Build, Denial, Output, Transition, Why},
@@ -96,7 +96,7 @@ fn input(i: &Input) -> Value {
         Input::Msg1 { read: r, reachable } => json!([5, read(r), reachable]),
         Input::Replace(r) => json!([6, read(r)]),
         Input::Redial(r) => json!([7, read(r)]),
-        Input::LegHeard { link, from } => json!([8, link.0, pair(from)]),
+        Input::LegHeard { link, from, seen } => json!([8, link.0, pair(from), seen_v(seen)]),
         Input::Hello(h) => json!([9, h.link.0, hex::encode(&h.msg2), h.lease.index()]),
         Input::Abandon { link, authorized } => json!([10, link.0, authorized]),
         Input::Msg2 { link, epoch, from } => json!([11, link.0, hex::encode(epoch), pair(from)]),
@@ -129,7 +129,20 @@ fn input(i: &Input) -> Value {
             pair: p,
             proven,
         } => json!([27, link.0, pair(p), proven_n(*proven)]),
+        Input::Unbar { peer } => json!([28, node(*peer)]),
+        Input::Adopted { peer } => json!([29, node(*peer)]),
+        Input::Flow(x) => match *x {},
     }
+}
+fn seen_v(s: &Seen) -> Value {
+    json!([
+        s.readable,
+        s.unreadable,
+        s.lastbad.map(|d| u64::try_from(d.as_millis()).unwrap())
+    ])
+}
+fn looping_v(l: Option<Looping<At>>) -> Value {
+    json!(l.map(|l| [l.swaps as u64, l.first.0, u64::from(l.unreadable)]))
 }
 fn proven_n(p: Proven) -> u8 {
     match p {
@@ -146,7 +159,7 @@ fn outputs(out: &[Output]) -> Value {
         out.iter()
             .map(|o| match o {
                 Output::Opened { link } => json!([0, link.0]),
-                Output::Ask { link, peer } => json!([1, link.0, node(*peer)]),
+                Output::Ask { link, peer, leg } => json!([1, link.0, node(*peer), leg]),
                 Output::Answer { link, msg2, stored } =>
                     json!([2, link.0, hex::encode(msg2), stored]),
                 Output::Resend { link, bytes } => json!([3, link.0, hex::encode(bytes)]),
@@ -181,9 +194,12 @@ fn outputs(out: &[Output]) -> Value {
                         Denial::Full => json!([1]),
                         Denial::Held => json!([2]),
                         Denial::Cap => json!([3]),
+                        Denial::Flow(x) => match *x {},
                     };
                     json!([14, peer.map(node), source.map(|s| format!("{s:?}")), denial])
                 }
+                Output::Turned { link, dir } => json!([15, link.0, *dir == Dir::Inbound]),
+                Output::Flow(x) => match *x {},
             })
             .collect::<Vec<_>>()
     )
@@ -259,6 +275,13 @@ fn snapshot(t: &CoreTable<At>, next: u64, now: At) -> Value {
                     r.epoch.map(hex::encode),
                     r.silent,
                     u64::try_from(r.remaining.as_millis()).unwrap()
+                ])),
+                looping_v(g.looping(p)),
+                looping_v(g.flipping(p)),
+                g.barred(p, now).map(|b| json!([
+                    u64::try_from(b.remaining.as_millis()).unwrap(),
+                    b.trips,
+                    b.refused
                 ]))
             ])
         })
@@ -394,6 +417,33 @@ impl Table<At> {
         self.now = now;
         capture(&self.inner, self.id, self.next, now, op, &[]);
         result
+    }
+    fn records(&mut self) -> Records<'_> {
+        Records(self)
+    }
+    fn record_bar(&mut self, peer: NodeAddr, now: At, p: &Params) -> Duration {
+        let op = json!(["gate_bar", node(peer)]);
+        let result = self.inner.gates_mut().0.bar(peer, now, p);
+        self.now = now;
+        capture(&self.inner, self.id, self.next, now, op, &[]);
+        result
+    }
+    fn record_chained(&mut self, peer: NodeAddr, epoch: Epoch, seen: &Seen, now: At, p: &Params) {
+        let op = json!(["gate_chained", node(peer), hex::encode(epoch), seen_v(seen)]);
+        self.inner.gates_mut().0.chained(peer, epoch, seen, now, p);
+        self.now = now;
+        capture(&self.inner, self.id, self.next, now, op, &[]);
+    }
+}
+/// The test-only writer to the table's link records, recorded for replay.
+struct Records<'a>(&'a mut Table<At>);
+impl Records<'_> {
+    fn retire(self, link: LinkNo) -> Vec<Pair> {
+        let t = self.0;
+        let closes = t.inner.records().retire(link);
+        let now = t.now;
+        capture(&t.inner, t.id, t.next, now, json!(["records_retire", link.0]), &[]);
+        closes
     }
 }
 mod upstream_tests {

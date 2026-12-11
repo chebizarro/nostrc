@@ -1,5 +1,5 @@
 /* Generated DATA by tests/tools/generate_settle_parity.py from
- * upstream 64f5b4d482cfe14abad108ffc2d92128f7658311. Do not hand-edit. */
+ * upstream 6e44e88b7f89cceea36f8c02e9b4d1baa1882801. Do not hand-edit. */
 static const bool settings_0[]={false,false};
 static const fips_parity_transport transports_0[]={FIPS_PARITY_UDP};
 static const fips_parity_step steps_0[]={
@@ -624,4 +624,6 @@ static const char *const unshared[][2]={
     {"16, 17, 20 and 23, a two-path link","the link's second path comes from the capability exchange, started by a feed's candidate, and 20 and 23 add a carrier loss and a transport's removal"},
     {"21, the only path's transport removed","a transport's removal, which no step names"},
     {"22, a NAT rebound of the second path","a NAT's rebinding of a source address, after the capability exchange"},
+    {"26, a late second dial on another transport, heard","the dialer it is for, a deployed release, is a node neither side runs; between nodes of this tree its schedule is `redial-transport`'s, after two seconds' run where that script runs a minute"},
 };
+static const uint8_t named_starts[]={1,2,3,4,5,6,7,8,9,10,11,12,13,14,26};

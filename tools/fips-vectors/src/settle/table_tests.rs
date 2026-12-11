@@ -1,19 +1,23 @@
-// Adapted from fips 64f5b4d482cf core/src/proto/settle/tests/table.rs.
-// Only imports, test registration, digest observation and one private gate
-// writer are adapted; candidate-only output arms are absent from test-hooks.
+// Adapted from fips 6e44e88b7f89 crates/fips-core/src/proto/settle/tests/table.rs.
+// Only imports, test registration, digest observation and the private gate
+// writers are adapted; candidate-only output arms are absent from test-hooks.
+// Tests that construct the private Ops are ported natively in C.
 // Tests of the judgements for the rows the reference model has no
 // history for: path events, attribution by a proven path, a punched dial,
 // a failed msg2 send, a failed dial resend, an orphaned bundle, the
 // admission cap, the links a move retires, the reset a move hands the
-// per-peer data, the answer a msg1 is asked for only once admitted, and
-// the max-peers cap at each of its three sites.
+// per-peer data, the answer a msg1 is asked for only once admitted, the
+// max-peers cap at each of its three sites, the link a rekey answer
+// adopted on its msg1's connection turns, and a flow's hold of a peer on
+// its link with an answer's session.
 
 use std::vec::Vec;
 
 use super::super::At as TestInstant;
 use super::*;
 use fips_core::proto::rekey::IndexLease;
-use fips_core::proto::settle::gates::Refusal;
+use fips_core::proto::settle::gates::{Loop, Refusal};
+use fips_core::proto::settle::input::Seen;
 use fips_core::transport::{TransportAddr, TransportId};
 
 fn pair(port: u16) -> Pair {
@@ -146,6 +150,7 @@ fn drain(out: Vec<Output>) -> Vec<Output> {
             | Output::Release { .. }
             | Output::Close { .. }
             | Output::Swapped { .. }
+            | Output::Turned { .. }
             | Output::Retry { .. }
             | Output::Reject { .. }) => Some(other),
         })
@@ -565,7 +570,7 @@ fn an_unsent_dial_resend_is_tried_again_at_the_next_tick_and_not_before() {
     // `next_wake`, never into the past (a wake at or before its last poll
     // polls again a millisecond on), and whose every msg1 resend fails to
     // send. The node re-arms a failed resend at its tick, one second on
-    // (`TICK`, `src/node/mod.rs:64`), and tries it once a tick until the
+    // (`TICK`, `crates/fips/src/node/mod.rs:64`), and tries it once a tick until the
     // dial's deadline.
     let mut table = Table::new(small(), Params::default());
     let link = opened(&go(&mut table, Input::Dial(dial(large(), 1, 1)), 0));
@@ -608,7 +613,7 @@ fn an_unsent_dial_resend_is_tried_again_at_the_next_tick_and_not_before() {
 /// decision. Its other assertions are not.
 fn a_failed_dial_resend_is_due_at_the_next_poll_whatever_its_instant() {
     // The node re-arms a failed resend at the instant it failed
-    // (`src/node/handlers/timeout.rs:526`), so its next tick tries it again
+    // (`crates/fips/src/node/handlers/timeout.rs:526`), so its next tick tries it again
     // wherever that tick falls. A failed resend stored as due one tick on
     // agrees with that only when the polls fall on that grid, so this
     // executor polls off it: one millisecond after a failure, then just
@@ -778,22 +783,21 @@ fn an_orphaned_bundles_peer_is_retried() {
 }
 
 /// A peer held at epoch 1 torn down, past the unheard floor, in each of
-/// the three ways a new session replaces it: a msg1 at a new epoch, the
-/// rekey machine's replacement request, and this node's own dial answered
-/// at a new epoch. The node notes each loss for a reconnect before the new
+/// the three ways a new session replaces it: a msg1 at a new epoch, at the
+/// first frame of the leg it is held in, the rekey machine's replacement
+/// request, and this node's own dial answered at a new epoch. The node notes each loss for a reconnect before the new
 /// session is promoted, as at a dead link.
 ///
 /// Records current behaviour (rule S-09: the reconnect after each new session): open to change
 /// by decision. Its other assertions are not.
 fn a_restarted_or_replaced_peer_is_retried_in_each_of_the_three_ways() {
     const LATER: Epoch = [2; 8];
+    // The restart is held as a leg beside the peering, and its first
+    // frame replaces the peering.
     let restart = || {
         let (mut table, _) = responder(small(), 10, 9);
-        let msg1 = Input::Msg1 {
-            read: read(large(), 11, 9, LATER),
-            reachable: true,
-        };
-        go(&mut table, msg1, 2_000)
+        let leg = restart_leg(&mut table, 11, pair(9), 2_000);
+        leg_frame(&mut table, leg, pair(9), 2_100)
     };
     let replacement = || {
         let (mut table, _) = responder(small(), 10, 9);
@@ -1658,8 +1662,10 @@ fn kinds(out: &[Output]) -> Vec<&'static str> {
             Output::Close { .. } => "Close",
             Output::Free { .. } => "Free",
             Output::Swapped { .. } => "Swapped",
+            Output::Turned { .. } => "Turned",
             Output::Retry { .. } => "Retry",
             Output::Reject { .. } => "Reject",
+            Output::Flow(x) => match *x {},
         })
         .collect()
 }
@@ -1744,23 +1750,37 @@ fn an_abandoned_answer_frees_its_link_and_takes_no_lease() {
     assert!(table.legs().get(link).is_none(), "and opens no leg");
 }
 
-fn a_restarts_teardown_comes_before_its_answer_is_asked_for() {
-    // The current node removes the restarted peer, notes it lost, and only
-    // then authorizes the msg1 and builds its answer.
+fn a_restarts_teardown_comes_at_its_legs_first_frame_after_its_answer_is_asked_for() {
+    // The restart is classified and admitted before its answer is asked
+    // for, once, as a leg beside the held peer; the teardown, and the note
+    // that the peer was lost, come only at the leg's first frame.
     let (mut table, _) = responder(small(), 10, 9);
     let out = go(&mut table, restart(11, 9), 2_000);
     let order = kinds(&out);
-    let removed = order
-        .iter()
-        .position(|k| *k == "Remove")
-        .expect("precondition: the restart tears the held peer down");
-    let ask = order
-        .iter()
-        .position(|k| *k == "Ask")
-        .expect("precondition: the restart is admitted");
+    assert_eq!(
+        order,
+        ["Ask"],
+        "defect: the restart's msg1 did more than ask for its answer once: {out:?}"
+    );
     assert!(
-        removed < ask,
-        "defect: the answer is asked for before the teardown: {order:?}"
+        out.iter()
+            .any(|o| matches!(o, Output::Ask { leg: true, .. })),
+        "precondition: the answer opens a leg beside the held peer: {out:?}"
+    );
+    let link = asked(&out).expect("an ask");
+    go(&mut table, reply(link, 11), 2_000);
+    go(&mut table, Input::Sent { link }, 2_000);
+    assert!(
+        table.held(&large()).is_some_and(|h| h.link != link),
+        "precondition: the held peer stays until the leg's first frame"
+    );
+    let out = leg_frame(&mut table, link, pair(9), 2_100);
+    let order = kinds(&out);
+    let removed = order.iter().position(|k| *k == "Remove");
+    let retry = order.iter().position(|k| *k == "Retry");
+    assert!(
+        removed.is_some() && retry.is_some(),
+        "defect: the leg's first frame did not tear the held peer down and note it lost: {order:?}"
     );
 }
 
@@ -1830,8 +1850,9 @@ fn a_replacement_for_an_identity_not_held_at_the_peer_cap_is_refused_before_any_
 }
 
 fn a_held_identity_at_the_peer_cap_restarts_as_before() {
-    // The cap counts identities not held: a held peer's restart replaces it
-    // at the cap as it would below it.
+    // The cap counts identities not held: a held peer's restart is held as
+    // a leg, and replaces it at the leg's first frame, at the cap as it
+    // would below it.
     let mut table = capped(2, 2);
     let peer = NodeAddr::from_bytes([10; 16]);
     let restart = Input::Msg1 {
@@ -1844,15 +1865,25 @@ fn a_held_identity_at_the_peer_cap_restarts_as_before() {
         "a held identity is not refused for the cap: {out:?}"
     );
     assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Ask { leg: true, .. })),
+        "the restart is held as a leg: {out:?}"
+    );
+    let link = answered(&out);
+    let out = go(&mut table, Input::Sent { link }, 2_000);
+    assert!(!cap(&out), "its answer's send is not refused: {out:?}");
+    let out = leg_frame(&mut table, link, pair(10), 2_100);
+    assert!(
+        !cap(&out),
+        "and its first frame installs it at the cap: {out:?}"
+    );
+    assert!(
         out.contains(&Output::Remove {
             peer,
             why: Why::Restart,
         }),
-        "the restart tears the held peer down: {out:?}"
+        "the leg's first frame tears the held peer down: {out:?}"
     );
-    let link = answered(&out);
-    let out = go(&mut table, Input::Sent { link }, 2_000);
-    assert!(!cap(&out), "and its answer installs at the cap: {out:?}");
     assert_eq!(table.held(&peer).map(|h| h.link), Some(link));
 }
 
@@ -2172,6 +2203,7 @@ fn a_frame_under_a_sent_redial_leg_replaces_the_held_peer_for_redial() {
         Input::LegHeard {
             link,
             from: pair(8),
+            seen: Seen::default(),
         },
         40_200,
     );
@@ -2225,6 +2257,7 @@ fn a_redial_leg_reaped_at_its_deadline_leaves_the_held_peer() {
         Input::LegHeard {
             link,
             from: pair(8),
+            seen: Seen::default(),
         },
         70_200,
     );
@@ -2386,6 +2419,7 @@ fn a_redial_within_the_dampener_of_a_swap_is_refused() {
         Input::LegHeard {
             link,
             from: pair(8),
+            seen: Seen::default(),
         },
         40_200,
     );
@@ -2533,6 +2567,7 @@ fn a_peer_a_redials_swap_replaces_is_retried() {
         Input::LegHeard {
             link,
             from: pair(8),
+            seen: Seen::default(),
         },
         40_200,
     );
@@ -2554,6 +2589,7 @@ fn a_redials_swap_installs_the_peer_unheard_and_its_frames_heard_hears_it() {
         Input::LegHeard {
             link,
             from: pair(8),
+            seen: Seen::default(),
         },
         40_200,
     );
@@ -2594,6 +2630,7 @@ fn an_operator_disconnect_abandons_the_peers_pending_redial() {
         Input::LegHeard {
             link,
             from: pair(8),
+            seen: Seen::default(),
         },
         40_300,
     );
@@ -2647,6 +2684,2210 @@ fn a_redials_answer_given_up_as_unsendable_is_no_longer_a_pending_redial() {
         )),
         "defect: a later redial was held by the slot of the given-up one: {again:?}"
     );
+}
+
+/// A held peer's adoption of a rekey answer that went out on its msg1's
+/// connection, the link's own connection having gone, turns a link this
+/// node dialed into one the peer set up: the record says `Inbound`, and the
+/// shell is told to follow.
+fn an_adopted_answer_on_the_msg1s_connection_turns_a_dialed_link_inbound() {
+    use fips_core::proto::settle::links::Dir;
+
+    let (mut table, link) = dialer(2);
+    let out = go(&mut table, Input::Adopted { peer: large() }, 0);
+    assert_eq!(
+        out,
+        std::vec![Output::Turned {
+            link,
+            dir: Dir::Inbound
+        }],
+        "defect: the adoption did not tell the shell the link turned"
+    );
+    assert_eq!(
+        table.links().get(link).map(|r| r.dir),
+        Some(Dir::Inbound),
+        "defect: the dialed link's record still says this node set it up"
+    );
+}
+
+/// The same adoption on a link the peer set up, or for an identity not
+/// held, changes no record and asks nothing of the shell.
+fn an_adopted_answer_on_a_link_the_peer_set_up_or_for_no_held_peer_changes_nothing() {
+    use fips_core::proto::settle::links::Dir;
+
+    let (mut table, link) = responder(small(), 1, 12);
+    let out = go(&mut table, Input::Adopted { peer: large() }, 0);
+    assert!(
+        out.is_empty(),
+        "defect: an adoption on an inbound link asked for {out:?}"
+    );
+    assert_eq!(
+        table.links().get(link).map(|r| r.dir),
+        Some(Dir::Inbound),
+        "defect: the inbound link's record changed"
+    );
+    let mut table = Table::new(small(), Params::default());
+    let out = go(&mut table, Input::Adopted { peer: large() }, 0);
+    assert!(
+        out.is_empty(),
+        "defect: an adoption for no held peer asked for {out:?}"
+    );
+}
+
+/// The pair at `port` on a third transport.
+fn third(port: u16) -> Pair {
+    Pair {
+        transport: TransportId::new(3),
+        addr: TransportAddr::from_string(&std::format!("10.0.0.1:{port}")),
+    }
+}
+
+/// Redial `n` of the larger node from `from`, answered and sent at `at`:
+/// the leg's link.
+fn redialed_from(table: &mut Table<TestInstant>, n: u32, from: Pair, at: u64) -> LinkNo {
+    let mut read = read(large(), n, 0, E1);
+    read.from = from;
+    let out = greet(table, Input::Redial(read), n, at);
+    let link = answered(&out);
+    go(table, Input::Sent { link }, at);
+    assert_eq!(
+        table.redialing(&large()),
+        Some(link),
+        "precondition: the redial is pending"
+    );
+    link
+}
+
+/// [`held_heard`] with a redial from port 8 of the second transport
+/// pending: the table, the held link and the leg's link.
+fn redialed_on_the_second_transport() -> (Table<TestInstant>, LinkNo, LinkNo) {
+    let mut table = held_heard();
+    let held = table.held(&large()).map(|h| h.link).expect("held");
+    let leg = redialed_from(&mut table, 2, other(8), 40_100);
+    (table, held, leg)
+}
+
+/// Whether `out` replaced the held peering for the redial: a removal for a
+/// redial and a replacement's reset.
+fn swapped_for_redial(out: &[Output]) -> bool {
+    out.iter().any(|o| {
+        matches!(
+            o,
+            Output::Remove {
+                why: Why::Redial,
+                ..
+            }
+        )
+    }) && out.iter().any(|o| {
+        matches!(
+            o,
+            Output::Reset {
+                transition: Transition::Replace,
+                ..
+            }
+        )
+    })
+}
+
+/// A redial answered on the second transport, proven by a frame that
+/// arrived on the first, at the held link's pair: the peer moved onto the
+/// redial's session without moving address, as a deployed release that
+/// wins the tie-break between its two dials does. The held link keeps the
+/// peer, at its pair, rebuilt on the leg's session from the carry and told
+/// as a move; the leg's link is retired, closing its connection, which no
+/// other link uses; nothing is removed; and the peering keeps whether it
+/// was heard, its install instant and its last frame, with the msg1's
+/// ephemeral in the replay memory.
+fn a_redial_proven_at_the_held_pair_from_another_transport_moves_the_held_link_onto_its_session() {
+    let (mut table, held, leg) = redialed_on_the_second_transport();
+    let before = table.held(&large()).map(|h| (h.installed, h.last));
+    let out = go(
+        &mut table,
+        Input::LegHeard {
+            link: leg,
+            from: pair(9),
+            seen: Seen::default(),
+        },
+        40_200,
+    );
+    assert_eq!(
+        out,
+        std::vec![
+            Output::Opened { link: held },
+            Output::Reset {
+                peer: large(),
+                transition: Transition::Move,
+            },
+            Output::Retire {
+                link: leg,
+                closes: std::vec![other(8)],
+            },
+        ],
+        "defect: the proof on the held link did not move the held link onto the redial's session"
+    );
+    let h = table.held(&large()).expect("the peer stays held");
+    assert_eq!(
+        (h.link, h.current.clone(), h.heard),
+        (held, pair(9), true),
+        "on the link it held, at that link's pair, still heard"
+    );
+    assert_eq!(
+        Some((h.installed, h.last)),
+        before,
+        "the same peering keeps its install instant and its last frame"
+    );
+    assert_eq!(h.setup, Some(eph(2)), "from the redial's msg1");
+    assert_eq!(table.gates().replays(&large()), 1);
+    assert_eq!(table.redialing(&large()), None);
+    assert!(table.legs().get(leg).is_none() && table.links().get(leg).is_none());
+}
+
+/// The redial's install on the held link rebuilds the peer's machine from
+/// the closed one's carry, as responder, with the leg's lease.
+fn a_redial_proven_at_the_held_pair_from_another_transport_rebuilds_from_the_carry_with_the_legs_lease()
+ {
+    let (mut table, held, leg) = redialed_on_the_second_transport();
+    let out = table.step(
+        Input::LegHeard {
+            link: leg,
+            from: pair(9),
+            seen: Seen::default(),
+        },
+        t(40_200),
+    );
+    let install = out.into_iter().find_map(|o| {
+        if let Output::Install(i) = o {
+            Some(i)
+        } else {
+            None
+        }
+    });
+    let install = install.expect("defect: the proof on the held link installed nothing");
+    assert_eq!(
+        (
+            install.link,
+            install.pair.clone(),
+            install.rekey,
+            install.initiator,
+            install.lease.index()
+        ),
+        (held, pair(9), Build::FromCarry, false, 2),
+        "defect: the held link was not rebuilt from the carry with the leg's lease"
+    );
+    install.lease.release();
+}
+
+/// A proof from the leg's own pair, on its own transport, is today's swap.
+fn a_redial_proven_at_the_legs_own_pair_replaces_the_peering() {
+    let (mut table, _, leg) = redialed_on_the_second_transport();
+    let out = go(
+        &mut table,
+        Input::LegHeard {
+            link: leg,
+            from: other(8),
+            seen: Seen::default(),
+        },
+        40_200,
+    );
+    assert!(
+        swapped_for_redial(&out),
+        "defect: a proof at the leg's pair did not replace the peering: {out:?}"
+    );
+    let h = table.held(&large()).expect("held");
+    assert_eq!((h.link, h.current.clone()), (leg, other(8)));
+}
+
+/// Under multipath the held link can hold a counting path on the leg's
+/// transport. A proof from that path is attributed to the held link, but
+/// it arrived on the leg's transport, as a peer that moved to the leg
+/// sends: today's swap, not the adoption.
+fn a_redial_proven_at_a_counting_path_of_the_held_link_on_the_legs_transport_replaces_the_peering()
+{
+    let (mut table, held, leg) = redialed_on_the_second_transport();
+    let state = Input::State {
+        link: held,
+        pair: other(7),
+        proven: Proven::Live,
+    };
+    go(&mut table, state, 40_150);
+    let mut probe = read(large(), 31, 0, E1);
+    probe.from = other(7);
+    let probe = Input::Msg1 {
+        read: probe,
+        reachable: true,
+    };
+    assert!(
+        go(&mut table, probe, 40_160)
+            .iter()
+            .any(|o| matches!(o, Output::Rekey { arrival, .. } if arrival.on_link)),
+        "precondition: the held link's path on the leg's transport counts as on the link"
+    );
+    let out = go(
+        &mut table,
+        Input::LegHeard {
+            link: leg,
+            from: other(7),
+            seen: Seen::default(),
+        },
+        40_200,
+    );
+    assert!(
+        swapped_for_redial(&out),
+        "defect: a proof on the leg's transport moved the held link onto the redial: {out:?}"
+    );
+    assert_eq!(table.held(&large()).map(|h| h.link), Some(leg));
+}
+
+/// A proof from a third transport at a pair the held link does not hold
+/// is today's swap.
+fn a_redial_proven_at_a_third_transports_pair_not_of_the_held_link_replaces_the_peering() {
+    let (mut table, _, leg) = redialed_on_the_second_transport();
+    let out = go(
+        &mut table,
+        Input::LegHeard {
+            link: leg,
+            from: third(6),
+            seen: Seen::default(),
+        },
+        40_200,
+    );
+    assert!(
+        swapped_for_redial(&out),
+        "defect: a proof from a pair not of the held link moved the held link onto the redial: {out:?}"
+    );
+    assert_eq!(table.held(&large()).map(|h| h.link), Some(leg));
+}
+
+/// The adopted redial's msg1 sent again from the leg's pair after the
+/// adoption is refused and opens no redial: the adoption stamped the
+/// dampener, and the msg1's ephemeral is in the replay memory. In the node
+/// the held link's machine, rebuilt from the carry, also holds it in its
+/// record, so the copy never reaches the core as a redial.
+fn a_redial_msg1_sent_again_after_an_adoption_is_refused_and_opens_no_redial() {
+    let (mut table, held, leg) = redialed_on_the_second_transport();
+    go(
+        &mut table,
+        Input::LegHeard {
+            link: leg,
+            from: pair(9),
+            seen: Seen::default(),
+        },
+        40_200,
+    );
+    assert_eq!(
+        (
+            table.held(&large()).map(|h| h.link),
+            table.redialing(&large())
+        ),
+        (Some(held), None),
+        "precondition: the proof on the held link was adopted"
+    );
+    let mut again = read(large(), 2, 0, E1);
+    again.from = other(8);
+    let out = greet(&mut table, Input::Redial(again), 2, 41_000);
+    assert!(
+        asked(&out).is_none()
+            && out.iter().any(|o| matches!(
+                o,
+                Output::Reject {
+                    why: Denial::Gate(Refusal::Dampened),
+                    ..
+                }
+            )),
+        "defect: the adopted redial's msg1 sent again was answered: {out:?}"
+    );
+    assert_eq!(table.redialing(&large()), None);
+}
+
+/// A redial within the dampener's interval of an adoption is refused by
+/// the dampener, as one after a swap is
+/// (`a_redial_within_the_dampener_of_a_swap_is_refused`).
+fn a_redial_within_the_dampener_of_an_adoption_is_refused() {
+    let (mut table, held, leg) = redialed_on_the_second_transport();
+    go(
+        &mut table,
+        Input::LegHeard {
+            link: leg,
+            from: pair(9),
+            seen: Seen::default(),
+        },
+        40_200,
+    );
+    assert_eq!(
+        (
+            table.held(&large()).map(|h| h.link),
+            table.redialing(&large())
+        ),
+        (Some(held), None),
+        "precondition: the proof on the held link was adopted"
+    );
+    let mut next = read(large(), 3, 0, E1);
+    next.from = other(7);
+    let again = greet(&mut table, Input::Redial(next), 3, 45_000);
+    assert!(
+        again.iter().any(|o| matches!(
+            o,
+            Output::Reject {
+                why: Denial::Gate(Refusal::Dampened),
+                ..
+            }
+        )),
+        "defect: a redial within the dampener of an adoption was answered: {again:?}"
+    );
+}
+
+/// The larger node holding the smaller on its own dial at port 9 on the
+/// first transport, heard at 40 s: the end [`held_heard`] is the other end
+/// of.
+fn dialer_heard() -> Table<TestInstant> {
+    let mut table = Table::new(large(), Params::default());
+    let link = opened(&go(&mut table, Input::Dial(dial(small(), 1, 9)), 0));
+    let msg2 = Input::Msg2 {
+        link,
+        epoch: E1,
+        from: pair(9),
+    };
+    go(&mut table, msg2, 0);
+    go(
+        &mut table,
+        Input::Heard {
+            peer: small(),
+            from: pair(9),
+            kind: heartbeat(),
+        },
+        40_000,
+    );
+    table
+}
+
+/// This node's second dial to `peer`, msg1 `n`, to `other(8)` at `at`: its
+/// link.
+fn second_dial(table: &mut Table<TestInstant>, peer: NodeAddr, n: u32, at: u64) -> LinkNo {
+    let dial = Dial {
+        to: other(8),
+        ..dial(peer, n, 0)
+    };
+    opened(&go(table, Input::Dial(dial), at))
+}
+
+/// `peer`'s dial msg1 `n` from `from`, answered as a redial and sent at
+/// `at`: the leg's link.
+fn leg_for(table: &mut Table<TestInstant>, peer: NodeAddr, n: u32, from: Pair, at: u64) -> LinkNo {
+    let mut read = read(peer, n, 0, E1);
+    read.from = from;
+    let link = answered(&greet(table, Input::Redial(read), n, at));
+    go(table, Input::Sent { link }, at);
+    assert_eq!(
+        table.redialing(&peer),
+        Some(link),
+        "precondition: the redial is pending"
+    );
+    link
+}
+
+/// The msg2 of this node's dial on `link`, from `other(8)`, at `at`.
+fn moved(table: &mut Table<TestInstant>, link: LinkNo, at: u64) -> Vec<Output> {
+    go(
+        table,
+        Input::Msg2 {
+            link,
+            epoch: E1,
+            from: other(8),
+        },
+        at,
+    )
+}
+
+/// The first frame under the leg on `link`, from `from`, at `at`.
+fn leg_frame(table: &mut Table<TestInstant>, link: LinkNo, from: Pair, at: u64) -> Vec<Output> {
+    go(
+        table,
+        Input::LegHeard {
+            link,
+            from,
+            seen: Seen::default(),
+        },
+        at,
+    )
+}
+
+/// One end of a pair whose second dials crossed: its table, its own second
+/// dial's link and the link of the leg answering the peer's dial.
+struct End {
+    table: Table<TestInstant>,
+    dial: LinkNo,
+    leg: LinkNo,
+}
+
+/// The smaller and the larger node after their second dials crossed on the
+/// second transport, at `other(8)` both ways, while each held the other on
+/// the first: each answers the other's dial as a redial, and only then
+/// reads its own dial's msg2 and moves onto that dial, the larger because
+/// the link it leaves is its own dial, the smaller by the tie-break. The
+/// smaller node's dial is msg1 10 and the larger's msg1 20.
+fn crossed_redials() -> (End, End) {
+    let mut s = held_heard();
+    let mut l = dialer_heard();
+    let s_dial = second_dial(&mut s, large(), 10, 40_100);
+    let l_dial = second_dial(&mut l, small(), 20, 40_100);
+    let s_leg = leg_for(&mut s, large(), 20, other(8), 40_200);
+    let l_leg = leg_for(&mut l, small(), 10, other(8), 40_200);
+    for (table, dial, peer) in [(&mut s, s_dial, large()), (&mut l, l_dial, small())] {
+        moved(table, dial, 40_300);
+        assert_eq!(
+            table.held(&peer).map(|h| h.link),
+            Some(dial),
+            "precondition: each node moved onto its own dial at its msg2"
+        );
+    }
+    (
+        End {
+            table: s,
+            dial: s_dial,
+            leg: s_leg,
+        },
+        End {
+            table: l,
+            dial: l_dial,
+            leg: l_leg,
+        },
+    )
+}
+
+/// Whether the larger node holds the smaller on the session of the
+/// smaller's dial (msg1 10), the leg that answered it.
+fn on_smallers_dial(l: &Table<TestInstant>) -> bool {
+    l.held(&small()).map(|h| h.setup) == Some(Some(eph(10)))
+}
+
+/// Crossed second dials, each answered as a redial before its dialer's own
+/// msg2 moved it onto its dial: at each leg's first frame the tie-break
+/// that decides a crossing at a msg2 (FRC-1201 Section 5.6) decides again.
+/// The smaller node's dial wins, so the smaller node retires the larger's
+/// leg, its lease back and its link gone, and stays on its own dial, and
+/// the larger swaps onto its leg, the smaller's dial: both end on the
+/// session of the smaller node's dial.
+fn crossed_redials_settle_both_nodes_on_the_smaller_nodes_dial_at_the_legs_first_frames() {
+    let (mut s, mut l) = crossed_redials();
+    let s_out = leg_frame(&mut s.table, s.leg, other(8), 40_400);
+    let l_out = leg_frame(&mut l.table, l.leg, other(8), 40_400);
+    assert!(
+        !s_out.iter().any(|o| matches!(o, Output::Remove { .. }))
+            && s_out
+                .iter()
+                .any(|o| matches!(o, Output::Retire { link, .. } if *link == s.leg)),
+        "defect: the smaller node did not retire the larger's crossed leg: {s_out:?}"
+    );
+    assert_eq!(
+        (
+            s.table.held(&large()).map(|h| h.link),
+            s.table.redialing(&large()),
+            s.table.legs().get(s.leg).is_some(),
+            s.table.links().get(s.leg).is_some(),
+        ),
+        (Some(s.dial), None, false, false),
+        "defect: the smaller node left its own dial for the larger's crossed leg"
+    );
+    assert!(
+        swapped_for_redial(&l_out),
+        "the larger node swaps onto the smaller's dial: {l_out:?}"
+    );
+    assert!(
+        l.table.held(&small()).map(|h| h.link) == Some(l.leg) && on_smallers_dial(&l.table),
+        "defect: the larger node is not on the smaller node's dial"
+    );
+    assert!(l.table.links().get(l.dial).is_none());
+}
+
+/// A frame under the crossed leg the smaller node retired, arriving after
+/// the retirement, changes nothing: the leg is gone, so nothing hears it,
+/// and the peer stays on the smaller node's dial.
+fn a_late_frame_under_a_crossed_leg_the_tie_break_retired_changes_nothing() {
+    let (mut s, _) = crossed_redials();
+    leg_frame(&mut s.table, s.leg, other(8), 40_400);
+    assert_eq!(
+        (
+            s.table.held(&large()).map(|h| h.link),
+            s.table.legs().get(s.leg).is_some()
+        ),
+        (Some(s.dial), false),
+        "precondition: the smaller node retired the crossed leg"
+    );
+    let late = leg_frame(&mut s.table, s.leg, other(8), 41_000);
+    assert!(
+        late.is_empty(),
+        "defect: a late frame under the retired leg changed something: {late:?}"
+    );
+    assert_eq!(s.table.held(&large()).map(|h| h.link), Some(s.dial));
+}
+
+/// The other arrival order: the larger node's dial msg1 reaches the
+/// smaller node only after the smaller has moved onto its own dial, from a
+/// pair off that dial (its own connection, `other(7)`), so the smaller
+/// node records no crossing; the larger reads the smaller's dial first, as
+/// in [`crossed_redials`]. Each node's frames after its move reach the
+/// other's leg, the larger's first. The pair ends on one dial's session.
+fn a_redial_answered_after_the_smaller_node_moved_onto_its_dial_leaves_the_pair_on_one_dial() {
+    let mut s = held_heard();
+    let mut l = dialer_heard();
+    let s_dial = second_dial(&mut s, large(), 10, 40_100);
+    let l_dial = second_dial(&mut l, small(), 20, 40_100);
+    let l_leg = leg_for(&mut l, small(), 10, other(8), 40_200);
+    moved(&mut s, s_dial, 40_200);
+    assert_eq!(
+        s.held(&large()).map(|h| h.link),
+        Some(s_dial),
+        "precondition: the smaller node moved onto its own dial"
+    );
+    let mut read = read(large(), 20, 0, E1);
+    read.from = other(7);
+    let judged = go(
+        &mut s,
+        Input::Msg1 {
+            read,
+            reachable: true,
+        },
+        40_300,
+    );
+    assert!(
+        judged.iter().any(|o| matches!(
+            o,
+            Output::Rekey { arrival, .. } if !arrival.on_link && arrival.heard
+        )),
+        "precondition: the larger node's dial msg1 is off the smaller's moved-onto dial: {judged:?}"
+    );
+    let s_leg = leg_for(&mut s, large(), 20, other(7), 40_300);
+    moved(&mut l, l_dial, 40_400);
+    assert_eq!(
+        l.held(&small()).map(|h| h.link),
+        Some(l_dial),
+        "precondition: the larger node moved onto its own dial"
+    );
+    leg_frame(&mut l, l_leg, other(8), 40_500);
+    leg_frame(&mut s, s_leg, other(7), 40_500);
+    let s_on = s.held(&large()).map(|h| h.link);
+    let l_on = l.held(&small()).map(|h| h.link);
+    let one = (s_on == Some(s_dial) && l_on == Some(l_leg) && on_smallers_dial(&l))
+        || (s_on == Some(s_leg) && l_on == Some(l_dial));
+    assert!(
+        one,
+        "defect: the pair split across two dials: smaller {s_on:?}, larger {l_on:?}"
+    );
+}
+
+/// The smaller node, holding the larger on the larger's dial, moved onto
+/// its own second dial at 40.2 s; then `between` runs on its table, and
+/// the larger's dial msg1 20 from its own connection `other(7)` is answered
+/// as a redial at `at` and its leg's first frame read 100 ms later.
+/// Returns the table, the smaller's dial and the leg, and the frame's
+/// outputs.
+fn late_leg(
+    between: impl FnOnce(&mut Table<TestInstant>),
+    at: u64,
+) -> (Table<TestInstant>, LinkNo, LinkNo, Vec<Output>) {
+    let mut s = held_heard();
+    let s_dial = second_dial(&mut s, large(), 10, 40_100);
+    moved(&mut s, s_dial, 40_200);
+    assert_eq!(
+        s.held(&large()).map(|h| h.link),
+        Some(s_dial),
+        "precondition: the smaller node moved onto its own dial"
+    );
+    between(&mut s);
+    let leg = leg_for(&mut s, large(), 20, other(7), at);
+    let out = leg_frame(&mut s, leg, other(7), at + 100);
+    (s, s_dial, leg, out)
+}
+
+/// A frame of the larger node on the smaller's moved-onto dial shows the
+/// larger has taken that dial, so a redial of the larger answered after
+/// it did not cross the dial: its first frame swaps the smaller onto it,
+/// as any redial's does.
+fn a_redial_answered_after_a_frame_on_the_moved_onto_dial_is_swapped_in_at_its_first_frame() {
+    let heard = |s: &mut Table<TestInstant>| {
+        go(
+            s,
+            Input::Heard {
+                peer: large(),
+                from: other(8),
+                kind: heartbeat(),
+            },
+            40_250,
+        );
+    };
+    let (s, _, leg, out) = late_leg(heard, 40_300);
+    assert!(
+        swapped_for_redial(&out) && s.held(&large()).map(|h| h.link) == Some(leg),
+        "defect: a redial answered after a frame on the moved-onto dial was yielded as a crossing: {out:?}"
+    );
+}
+
+/// A redial of the larger node answered a handshake timeout after the
+/// smaller moved onto its own dial cannot be the dial that crossed it:
+/// the larger's leg answering the smaller's dial is gone by then. Its
+/// first frame swaps the smaller onto it.
+fn a_redial_answered_a_handshake_timeout_after_the_move_is_swapped_in_at_its_first_frame() {
+    let late = 40_200 + Params::default().handshake.as_millis() as u64;
+    let (s, _, leg, out) = late_leg(|_| {}, late);
+    assert!(
+        swapped_for_redial(&out) && s.held(&large()).map(|h| h.link) == Some(leg),
+        "defect: a redial answered past the crossing window was yielded as a crossing: {out:?}"
+    );
+}
+
+/// The same redial answered inside the window, with no frame of the larger
+/// since the move, is the crossing: the smaller retires its leg at the
+/// leg's first frame and stays on its own dial.
+fn a_redial_answered_inside_the_crossing_window_is_retired_at_its_first_frame() {
+    let (s, dial, leg, out) = late_leg(|_| {}, 40_300);
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Retire { link, .. } if *link == leg))
+            && !out.iter().any(|o| matches!(o, Output::Install(_))),
+        "defect: the smaller node did not retire a crossed leg answered after its move: {out:?}"
+    );
+    assert_eq!(s.held(&large()).map(|h| h.link), Some(dial));
+}
+
+/// Crossed second dials as in [`crossed_redials`], except that the larger
+/// node's leg answering the smaller's dial is proven by a frame from the
+/// held link's pair on the first transport, so the larger adopts the leg's
+/// session on its held link, which it dialed, and only then reads its own
+/// second dial's msg2. The adopted session is the smaller's dial, so the
+/// tie-break decides the larger's dial and the larger keeps: both stay on
+/// the smaller's dial, and the smaller's leg goes unheard.
+fn crossed_redials_where_the_larger_adopts_its_leg_before_its_msg2_end_on_one_dial() {
+    let mut s = held_heard();
+    let mut l = dialer_heard();
+    let s_dial = second_dial(&mut s, large(), 10, 40_100);
+    let l_dial = second_dial(&mut l, small(), 20, 40_100);
+    let s_leg = leg_for(&mut s, large(), 20, other(8), 40_200);
+    let l_leg = leg_for(&mut l, small(), 10, other(8), 40_200);
+    moved(&mut s, s_dial, 40_300);
+    let adopt = leg_frame(&mut l, l_leg, pair(9), 40_350);
+    assert!(
+        l.redialing(&small()).is_none() && l.legs().get(l_leg).is_none(),
+        "precondition: the larger adopted its leg: {adopt:?}"
+    );
+    let held = l.held(&small()).map(|h| h.link);
+    let ends = Adopted {
+        s_dial,
+        s_leg,
+        held,
+        l_dial,
+    };
+    settle_adopted(&mut s, &mut l, &ends, other(8));
+}
+
+/// The links of crossed second dials where the larger node adopted the
+/// leg answering the smaller's dial on the link it holds: the smaller's
+/// dial and its leg answering the larger's dial, and the larger's held
+/// link and dial.
+struct Adopted {
+    s_dial: LinkNo,
+    s_leg: LinkNo,
+    held: Option<LinkNo>,
+    l_dial: LinkNo,
+}
+
+/// The larger node `l` reads its own dial's msg2 at 40.4 s; only a larger
+/// that moved onto that dial sends under it, so only then does its first
+/// frame reach the smaller node `s` under the leg, from `from`, at 40.5 s.
+/// Assert that both ends hold one session: the smaller on its own dial and
+/// the larger on its held link with the smaller's dial session it adopted,
+/// or the smaller on its leg and the larger on its own dial. First assert
+/// that the adoption left the larger's held link's direction, which says
+/// who set up its connection, as the larger's dial.
+fn settle_adopted(s: &mut Table<TestInstant>, l: &mut Table<TestInstant>, e: &Adopted, from: Pair) {
+    let dir = e.held.and_then(|h| l.links().get(h)).map(|r| r.dir);
+    assert_eq!(
+        dir,
+        Some(Dir::Outbound),
+        "defect: the adoption turned the larger's held link, which it dialed"
+    );
+    let l_moved = moved(l, e.l_dial, 40_400);
+    let moves = l_moved.iter().any(|o| matches!(o, Output::Swapped { .. }));
+    let s_out = if moves {
+        leg_frame(s, e.s_leg, from, 40_500)
+    } else {
+        Vec::new()
+    };
+    let s_on = s.held(&large()).map(|h| h.link);
+    let l_on = l.held(&small()).map(|h| h.link);
+    let smallers = s_on == Some(e.s_dial) && l_on == e.held && on_smallers_dial(l);
+    let largers = s_on == Some(e.s_leg) && l_on == Some(e.l_dial);
+    assert!(
+        smallers || largers,
+        "defect: the pair split: smaller {s_on:?} (dial {:?}, leg {:?}), larger {l_on:?} (held {:?}, dial {:?}); the larger's msg2 gave {l_moved:?}; the smaller's frame gave {s_out:?}",
+        e.s_dial,
+        e.s_leg,
+        e.held,
+        e.l_dial
+    );
+}
+
+/// The other arrival order with the adoption: the smaller node moves onto
+/// its own dial, the larger adopts the leg answering that dial on the link
+/// it holds, from a frame at the held link's pair, and only then is the
+/// larger's own dial answered at the smaller, inside the crossing window,
+/// and read by the larger. The adopted session is the smaller's dial, so
+/// the larger's dial is decided by the tie-break and the larger keeps,
+/// sending nothing under it: both stay on the smaller's dial.
+fn a_redial_answered_after_the_smaller_moved_where_the_larger_adopts_its_leg_before_its_msg2_ends_on_one_dial()
+ {
+    let mut s = held_heard();
+    let mut l = dialer_heard();
+    let s_dial = second_dial(&mut s, large(), 10, 40_100);
+    let l_dial = second_dial(&mut l, small(), 20, 40_100);
+    let l_leg = leg_for(&mut l, small(), 10, other(8), 40_200);
+    moved(&mut s, s_dial, 40_200);
+    let held = l.held(&small()).map(|h| h.link);
+    let adopt = leg_frame(&mut l, l_leg, pair(9), 40_250);
+    assert!(
+        l.redialing(&small()).is_none() && l.legs().get(l_leg).is_none(),
+        "precondition: the larger adopted its leg: {adopt:?}"
+    );
+    let s_leg = leg_for(&mut s, large(), 20, other(7), 40_300);
+    let ends = Adopted {
+        s_dial,
+        s_leg,
+        held,
+        l_dial,
+    };
+    settle_adopted(&mut s, &mut l, &ends, other(7));
+}
+
+/// The larger node's restart msg1 `n`, at epoch 2 from `from`, answered at
+/// `at` and sent: it is held as a leg beside the peering. The leg's link.
+fn restart_leg(table: &mut Table<TestInstant>, n: u32, from: Pair, at: u64) -> LinkNo {
+    restart_leg_of(table, large(), n, from, at)
+}
+
+/// A restart leg answered inside the crossing window the smaller node's
+/// move onto its own dial opened is never taken as a crossing: at its first
+/// frame it replaces the peering as a restart.
+fn a_restart_leg_answered_inside_the_crossing_window_is_installed_at_its_first_frame() {
+    let mut s = held_heard();
+    let s_dial = second_dial(&mut s, large(), 10, 40_100);
+    moved(&mut s, s_dial, 40_200);
+    assert_eq!(s.held(&large()).map(|h| h.link), Some(s_dial));
+    // Past the heard floor of the last frame at 40 s, inside the window
+    // the move at 40.2 s opened.
+    let leg = restart_leg(&mut s, 30, other(7), 56_000);
+    let out = leg_frame(&mut s, leg, other(7), 56_100);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Remove {
+                why: Why::Restart,
+                ..
+            }
+        )) && s
+            .held(&large())
+            .is_some_and(|h| h.link == leg && h.epoch == E2),
+        "defect: the restart leg was not installed at its first frame: {out:?}"
+    );
+}
+
+/// A restart leg pending when the smaller node moves onto its own dial is
+/// never recorded as a crossing: at its first frame it replaces the
+/// peering as a restart.
+fn a_restart_leg_pending_at_the_move_is_installed_at_its_first_frame() {
+    let mut s = held_heard();
+    let s_dial = second_dial(&mut s, large(), 10, 40_100);
+    let leg = restart_leg(&mut s, 30, other(7), 56_000);
+    moved(&mut s, s_dial, 56_100);
+    assert_eq!(s.held(&large()).map(|h| h.link), Some(s_dial));
+    let out = leg_frame(&mut s, leg, other(7), 56_200);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Remove {
+                why: Why::Restart,
+                ..
+            }
+        )) && s
+            .held(&large())
+            .is_some_and(|h| h.link == leg && h.epoch == E2),
+        "defect: the restart leg was not installed at its first frame: {out:?}"
+    );
+}
+
+/// A node that kept running (D) and a peer that restarted (R) dial each
+/// other: D's tables and R's after R's restart msg1, at epoch 2, is held as
+/// a leg at D, D's own dial is answered by R, and R reads its own dial's
+/// msg2. D's own dial's msg2 is not yet read.
+struct Restarted {
+    d: Table<TestInstant>,
+    r: Table<TestInstant>,
+    d_addr: NodeAddr,
+    r_addr: NodeAddr,
+    /// D's own dial, msg1 20.
+    d_dial: LinkNo,
+    /// D's leg answering R's restart msg1 10.
+    d_leg: LinkNo,
+    /// R's own dial, msg1 10.
+    r_dial: LinkNo,
+}
+
+/// `peer`'s restart msg1 `n`, at epoch 2 from `from`, answered and sent at
+/// `at`: held as a leg beside the peering. The leg's link.
+fn restart_leg_of(
+    table: &mut Table<TestInstant>,
+    peer: NodeAddr,
+    n: u32,
+    from: Pair,
+    at: u64,
+) -> LinkNo {
+    let mut read = read(peer, n, 0, E2);
+    read.from = from;
+    let out = greet(
+        table,
+        Input::Msg1 {
+            read,
+            reachable: true,
+        },
+        n,
+        at,
+    );
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Ask { leg: true, .. }))
+            && !out.iter().any(|o| matches!(o, Output::Remove { .. })),
+        "precondition: the restart is held as a leg, the peering left: {out:?}"
+    );
+    let link = answered(&out);
+    go(table, Input::Sent { link }, at);
+    assert_eq!(
+        table.redialing(&peer),
+        Some(link),
+        "precondition: the leg is pending"
+    );
+    link
+}
+
+/// [`Restarted`], with D the smaller address when `d_smaller`, and D's own
+/// dial opened before R's restart msg1 reaches it when `dial_first`. D
+/// dialed R's previous run and last heard it 16 s before the dials, past
+/// the heard floor.
+fn restarted(d_smaller: bool, dial_first: bool) -> Restarted {
+    let (d_addr, r_addr) = if d_smaller {
+        (small(), large())
+    } else {
+        (large(), small())
+    };
+    let mut d = Table::new(d_addr, Params::default());
+    let first = opened(&go(&mut d, Input::Dial(dial(r_addr, 1, 9)), 0));
+    let msg2 = Input::Msg2 {
+        link: first,
+        epoch: E1,
+        from: pair(9),
+    };
+    go(&mut d, msg2, 0);
+    go(
+        &mut d,
+        Input::Heard {
+            peer: r_addr,
+            from: pair(9),
+            kind: heartbeat(),
+        },
+        40_000,
+    );
+    let mut r = Table::new(r_addr, Params::default());
+    let at = 56_000;
+    let r_dial = opened(&go(&mut r, Input::Dial(dial(d_addr, 10, 9)), at));
+    let early = dial_first.then(|| second_dial(&mut d, r_addr, 20, at));
+    let d_leg = restart_leg_of(&mut d, r_addr, 10, pair(9), at);
+    let d_dial = early.unwrap_or_else(|| second_dial(&mut d, r_addr, 20, at));
+    // D's msg1 20 reaches R, which holds nothing: answered, and installed
+    // at its send.
+    let r_answer = answered(&hi(&mut r, d_addr, 20, 8, at + 100));
+    go(&mut r, Input::Sent { link: r_answer }, at + 100);
+    // R reads its own dial's msg2, D's answer on the leg: R moves onto its
+    // dial when it is the smaller, and keeps D's dial when the larger.
+    let msg2 = Input::Msg2 {
+        link: r_dial,
+        epoch: E1,
+        from: pair(9),
+    };
+    go(&mut r, msg2, at + 200);
+    let on = r.held(&d_addr).map(|h| h.link);
+    assert_eq!(
+        on,
+        Some(if d_smaller { r_answer } else { r_dial }),
+        "precondition: R holds the smaller node's dial"
+    );
+    Restarted {
+        d,
+        r,
+        d_addr,
+        r_addr,
+        d_dial,
+        d_leg,
+        r_dial,
+    }
+}
+
+/// D's own dial's msg2, at R's new epoch, at 56.3 s.
+fn restart_msg2(x: &mut Restarted) -> Vec<Output> {
+    let msg2 = Input::Msg2 {
+        link: x.d_dial,
+        epoch: E2,
+        from: other(8),
+    };
+    go(&mut x.d, msg2, 56_300)
+}
+
+/// D, the larger node, holds R's restart leg when its own dial's msg2
+/// proves the restart. The leg crossed the dial, and the dial tie-break
+/// (FRC-1201 Section 5.6) gives it to the smaller R's dial: D gives up its
+/// own dial and replaces the peering by the leg at the msg2, with no frame
+/// under the leg, so both ends hold R's dial at once, and the swap stamps
+/// the restart dampener there, R's previous run having been heard. In both
+/// orders of D's dial and R's restart msg1.
+///
+/// The stamp's break, the swap at the msg2 stamping nothing (`swapped`
+/// told the peering was heard only when a frame proved the leg), has no
+/// switch: it is a scratch edit run by hand and logged with the commit.
+fn a_restart_leg_crossing_the_larger_nodes_own_dial_replaces_the_peering_at_the_dials_msg2() {
+    for dial_first in [true, false] {
+        let mut x = restarted(false, dial_first);
+        assert_eq!(
+            x.d.gates().stamp(&x.r_addr),
+            None,
+            "precondition: nothing stamped D's dampener before the msg2"
+        );
+        let out = restart_msg2(&mut x);
+        assert!(
+            out.iter().any(|o| matches!(
+                o,
+                Output::Remove {
+                    why: Why::Restart,
+                    ..
+                }
+            )) && out
+                .iter()
+                .any(|o| matches!(o, Output::Retire { link, .. } if *link == x.d_dial)),
+            "defect: D did not give up its dial for R's restart leg (dial first {dial_first}): {out:?}"
+        );
+        let held = x.d.held(&x.r_addr).map(|h| (h.link, h.epoch, h.setup));
+        assert_eq!(
+            held,
+            Some((x.d_leg, E2, Some(eph(10)))),
+            "defect: D does not hold R's dial at the msg2, with no frame (dial first {dial_first})"
+        );
+        assert_eq!(
+            (
+                x.d.redialing(&x.r_addr),
+                x.d.links().get(x.d_dial).is_some(),
+                x.r.held(&x.d_addr).map(|h| h.link),
+            ),
+            (None, false, Some(x.r_dial)),
+            "defect: the leg is still pending, D's dial is still open, or R left its dial"
+        );
+        assert_eq!(
+            x.d.gates().stamp(&x.r_addr),
+            Some(t(56_300)),
+            "defect: the swap at D's msg2 did not stamp the dampener (dial first {dial_first})"
+        );
+    }
+}
+
+/// D, the smaller node, holds R's restart leg when its own dial's msg2
+/// proves the restart: D's dial wins the tie-break, so D moves onto it as
+/// a restart and R, the larger, keeps it. The crossed leg is given up at
+/// its first frame, should one come, and D stays on its dial. In both
+/// orders of D's dial and R's restart msg1.
+///
+/// Records current behaviour (rules S-05 and S-25: the own dial's msg2
+/// that replaces the peering stamps no dampener): open to change by
+/// decision. Its other assertions are not.
+fn a_restart_leg_crossing_the_smaller_nodes_own_dial_is_given_up_and_the_dial_kept() {
+    for dial_first in [true, false] {
+        let mut x = restarted(true, dial_first);
+        assert_eq!(
+            x.d.gates().stamp(&x.r_addr),
+            None,
+            "precondition: nothing stamped D's dampener before the msg2"
+        );
+        let out = restart_msg2(&mut x);
+        assert!(
+            out.iter().any(|o| matches!(
+                o,
+                Output::Remove {
+                    why: Why::OwnRestart,
+                    ..
+                }
+            )),
+            "precondition: D's dial replaced the peering as a restart: {out:?}"
+        );
+        assert_eq!(
+            x.d.held(&x.r_addr).map(|h| (h.link, h.epoch)),
+            Some((x.d_dial, E2)),
+            "defect: D is not on its own dial at the msg2 (dial first {dial_first})"
+        );
+        assert_eq!(
+            x.d.gates().stamp(&x.r_addr),
+            None,
+            "defect: D's own dial's msg2 stamped the dampener (dial first {dial_first})"
+        );
+        assert_eq!(
+            x.r.held(&x.d_addr).map(|h| h.setup),
+            Some(Some(eph(20))),
+            "precondition: R holds D's dial"
+        );
+        let late = leg_frame(&mut x.d, x.d_leg, pair(9), 56_400);
+        assert!(
+            !late.iter().any(|o| matches!(o, Output::Remove { .. }))
+                && late
+                    .iter()
+                    .any(|o| matches!(o, Output::Retire { link, .. } if *link == x.d_leg)),
+            "defect: a frame under the crossed restart leg moved D off its dial (dial first {dial_first}): {late:?}"
+        );
+        assert_eq!(
+            (
+                x.d.held(&x.r_addr).map(|h| h.link),
+                x.d.redialing(&x.r_addr)
+            ),
+            (Some(x.d_dial), None),
+            "defect: D left its own dial for the crossed restart leg (dial first {dial_first})"
+        );
+    }
+}
+
+/// D, the larger node, holding R's previous run at epoch 1, heard 16 s
+/// before its own dial at 56 s, with a restart leg of R's at `leg_epoch`
+/// pending beside the peering, its msg2 sent when `sent`, when its own
+/// dial's msg2 at epoch 2 proves R restarted. What D holds then, its dial
+/// and the leg.
+fn dial_against_leg(leg_epoch: Epoch, sent: bool) -> (Option<(LinkNo, Epoch)>, LinkNo, LinkNo) {
+    let (d_addr, r_addr) = (large(), small());
+    let mut d = Table::new(d_addr, Params::default());
+    let first = opened(&go(&mut d, Input::Dial(dial(r_addr, 1, 9)), 0));
+    let msg2 = Input::Msg2 {
+        link: first,
+        epoch: E1,
+        from: pair(9),
+    };
+    go(&mut d, msg2, 0);
+    let heard = Input::Heard {
+        peer: r_addr,
+        from: pair(9),
+        kind: heartbeat(),
+    };
+    go(&mut d, heard, 40_000);
+    let at = 56_000;
+    let d_dial = second_dial(&mut d, r_addr, 20, at);
+    let mut read = read(r_addr, 10, 0, leg_epoch);
+    read.from = pair(9);
+    let msg1 = Input::Msg1 {
+        read,
+        reachable: true,
+    };
+    let out = greet(&mut d, msg1, 10, at);
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Ask { leg: true, .. })),
+        "precondition: R's msg1 is held as a leg: {out:?}"
+    );
+    let leg = answered(&out);
+    if sent {
+        go(&mut d, Input::Sent { link: leg }, at);
+    }
+    assert_eq!(
+        d.redialing(&r_addr),
+        Some(leg),
+        "precondition: the leg is pending"
+    );
+    let msg2 = Input::Msg2 {
+        link: d_dial,
+        epoch: E2,
+        from: other(8),
+    };
+    let out = go(&mut d, msg2, 56_300);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Remove {
+                why: Why::OwnRestart | Why::Restart,
+                ..
+            }
+        )),
+        "precondition: D's msg2 replaced R's previous run: {out:?}"
+    );
+    let held = d.held(&r_addr).map(|h| (h.link, h.epoch));
+    (held, d_dial, leg)
+}
+
+/// A restart leg whose msg1 carried another epoch than the one the larger
+/// node's own dial's msg2 proves, such as a captured msg1 of an earlier run
+/// of the peer, did not cross the dial: the larger node replaces the
+/// peering by its own dial, as at any restart found at its own msg2, and
+/// does not take the leg.
+fn a_restart_leg_at_another_epoch_than_the_larger_nodes_dial_msg2_is_not_taken() {
+    let (held, d_dial, leg) = dial_against_leg([3; 8], true);
+    assert_eq!(
+        held,
+        Some((d_dial, E2)),
+        "defect: D took the restart leg {leg:?} at another epoch than its msg2's"
+    );
+}
+
+/// A restart leg whose msg2 was not sent, which the peer cannot hold, did
+/// not cross the larger node's own dial: the larger node replaces the
+/// peering by its own dial and does not take the leg.
+fn a_restart_leg_whose_msg2_was_not_sent_is_not_taken_by_the_larger_nodes_dial_msg2() {
+    let (held, d_dial, leg) = dial_against_leg(E2, false);
+    assert_eq!(
+        held,
+        Some((d_dial, E2)),
+        "defect: D took the restart leg {leg:?} whose msg2 was never sent"
+    );
+}
+
+/// A restart of the held larger node within the unheard floor of its
+/// pending redial leg is refused by the slot rule, as a second redial is;
+/// one past that floor replaces the redial leg, which is abandoned, and is
+/// held as a leg beside the peering in its place.
+fn a_restart_within_the_unheard_floor_of_a_pending_redial_is_refused_and_one_past_it_replaces_the_redial()
+ {
+    let mut table = held_heard();
+    let redial = redialed(&mut table, 2, 8, 55_500);
+    assert_eq!(table.redialing(&large()), Some(redial));
+    let mut early = read(large(), 3, 0, E2);
+    early.from = other(7);
+    let out = go(
+        &mut table,
+        Input::Msg1 {
+            read: early,
+            reachable: true,
+        },
+        56_000,
+    );
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Reject {
+                why: Denial::Held,
+                ..
+            }
+        )) && asked(&out).is_none(),
+        "defect: a restart inside the unheard floor of a pending redial was not refused as held: {out:?}"
+    );
+    assert_eq!(
+        table.redialing(&large()),
+        Some(redial),
+        "the redial leg is left"
+    );
+    let mut late = read(large(), 4, 0, E2);
+    late.from = other(7);
+    let out = greet(
+        &mut table,
+        Input::Msg1 {
+            read: late,
+            reachable: true,
+        },
+        4,
+        56_600,
+    );
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Ask { leg: true, .. }))
+            && out
+                .iter()
+                .any(|o| matches!(o, Output::Retire { link, .. } if *link == redial)),
+        "defect: a restart past the unheard floor did not replace the pending redial: {out:?}"
+    );
+    let leg = answered(&out);
+    go(&mut table, Input::Sent { link: leg }, 56_600);
+    assert_eq!(table.redialing(&large()), Some(leg));
+    assert!(
+        table.legs().get(redial).is_none(),
+        "the redial's leg is gone"
+    );
+    let out = leg_frame(&mut table, leg, other(7), 56_700);
+    assert!(
+        out.contains(&Output::Remove {
+            peer: large(),
+            why: Why::Restart,
+        }) && table
+            .held(&large())
+            .is_some_and(|h| h.link == leg && h.epoch == E2),
+        "the restart leg replaces the peering at its first frame: {out:?}"
+    );
+}
+
+/// A restart held as a leg stamps the restart dampener only when its
+/// first frame replaces the heard peering, never at its msg1 or its sent
+/// answer, so a replay, which no frame follows, cannot stamp it.
+fn a_restart_held_as_a_leg_stamps_the_dampener_at_its_first_frame_not_at_its_msg1() {
+    let mut table = held_heard();
+    let leg = restart_leg(&mut table, 30, other(7), 56_000);
+    assert_eq!(
+        table.gates().stamp(&large()),
+        None,
+        "defect: the restart's msg1 or sent answer stamped the dampener"
+    );
+    leg_frame(&mut table, leg, other(7), 56_100);
+    assert_eq!(
+        table.gates().stamp(&large()),
+        Some(t(56_100)),
+        "defect: the leg's first frame did not stamp the dampener"
+    );
+}
+
+/// Evidence of a split interval since the last promotion: nothing
+/// readable, and unreadable frames up to 19 s after it.
+fn split_seen() -> Seen {
+    Seen {
+        readable: 0,
+        unreadable: 30,
+        lastbad: Some(fips_core::time::Duration::from_secs(19)),
+    }
+}
+
+/// Redial `n` of the larger node from port `port` at `at`, proven at its
+/// own pair 100 ms later with `seen`, and the proving frame heard: the
+/// outputs of the proof.
+fn redial_round(
+    table: &mut Table<TestInstant>,
+    n: u32,
+    port: u16,
+    at: u64,
+    seen: Seen,
+) -> Vec<Output> {
+    let link = redialed(table, n, port, at);
+    let out = go(
+        table,
+        Input::LegHeard {
+            link,
+            from: pair(port),
+            seen,
+        },
+        at + 100,
+    );
+    go(
+        table,
+        Input::Heard {
+            peer: large(),
+            from: pair(port),
+            kind: heartbeat(),
+        },
+        at + 100,
+    );
+    out
+}
+
+/// Three split redial swaps of the larger node, 20 s apart from 60 s on:
+/// the instant of the last.
+fn three_split_swaps(table: &mut Table<TestInstant>) -> u64 {
+    let mut at = 40_000;
+    for i in 0..3u16 {
+        at += 20_000;
+        let out = redial_round(table, 10 + u32::from(i), 100 + i, at, split_seen());
+        assert!(
+            swapped_for_redial(&out),
+            "precondition: swap {i} ran: {out:?}"
+        );
+    }
+    at
+}
+
+/// Whether `out` refused the proof as a redial loop.
+fn looped(out: &[Output]) -> bool {
+    out.iter().any(|o| {
+        matches!(
+            o,
+            Output::Reject {
+                why: Denial::Gate(Refusal::Looped(_)),
+                ..
+            }
+        )
+    })
+}
+
+fn the_fourth_split_redial_proof_is_not_swapped_and_the_peer_is_removed_and_its_leg_and_dials_retired()
+ {
+    let mut table = held_heard();
+    let mut at = three_split_swaps(&mut table);
+    let held = table.held(&large()).map(|h| h.link).expect("held");
+    let dial_link = opened(&go(&mut table, Input::Dial(dial(large(), 50, 200)), at));
+    let connect = opened(&go(
+        &mut table,
+        Input::Connecting {
+            peer: large(),
+            to: pair(201),
+            resends: None,
+        },
+        at,
+    ));
+    at += 20_000;
+    let leg = redialed(&mut table, 20, 120, at);
+    let out = table.step(
+        Input::LegHeard {
+            link: leg,
+            from: pair(120),
+            seen: split_seen(),
+        },
+        t(at + 100),
+    );
+    let frees = out
+        .iter()
+        .filter(|o| matches!(o, Output::Free { .. }))
+        .count();
+    let out = drain(out);
+    assert!(
+        looped(&out),
+        "defect: the fourth split swap is refused as a loop: {out:?}"
+    );
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Remove {
+                why: Why::Admin,
+                ..
+            }
+        )) && !out.iter().any(|o| matches!(o, Output::Opened { .. })),
+        "defect: the peer is removed and nothing installed: {out:?}"
+    );
+    for (what, l) in [
+        ("held link", held),
+        ("leg", leg),
+        ("dial", dial_link),
+        ("connect", connect),
+    ] {
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Output::Retire { link, .. } if *link == l)),
+            "defect: the {what} is retired: {out:?}"
+        );
+    }
+    assert_eq!(frees, 2, "the leg's and the dial's leases come back");
+    assert!(table.held(&large()).is_none());
+    assert_eq!(table.redialing(&large()), None);
+    assert_eq!(table.legs().iter().count(), 0, "no leg is left in flight");
+    assert!(table.gates().barred(&large(), t(at + 100)).is_some());
+}
+
+fn a_redial_proof_whose_swap_cannot_run_records_no_chain_instant() {
+    let mut table = held_heard();
+    // From the other transport, so the swap would alternate as well.
+    let link = redialed_from(&mut table, 2, other(8), 60_000);
+    // The leg's link record is gone, as a shell's own retirement of it
+    // leaves it, while the leg is still pending: the swap cannot run.
+    let _ = table.records().retire(link);
+    let out = go(
+        &mut table,
+        Input::LegHeard {
+            link,
+            from: other(8),
+            seen: split_seen(),
+        },
+        60_100,
+    );
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Output::Remove { .. } | Output::Opened { .. })),
+        "precondition: the proof swapped nothing: {out:?}"
+    );
+    assert!(
+        table.gates().looping(&large()).is_none(),
+        "defect: a proof that swapped nothing recorded a chain instant"
+    );
+    assert!(
+        table.gates().flipping(&large()).is_none(),
+        "defect: a proof that swapped nothing recorded an alternating instant"
+    );
+}
+
+fn redials_proven_on_the_held_link_from_another_transport_never_bar() {
+    let mut table = held_heard();
+    let mut at = 40_000;
+    for i in 0..6u16 {
+        at += 20_000;
+        let leg = redialed_from(&mut table, 10 + u32::from(i), other(100 + i), at);
+        let out = go(
+            &mut table,
+            Input::LegHeard {
+                link: leg,
+                from: pair(9),
+                seen: split_seen(),
+            },
+            at + 100,
+        );
+        assert!(
+            !looped(&out),
+            "defect: adoption {i} with split evidence barred the peer: {out:?}"
+        );
+        assert!(
+            out.iter().any(|o| matches!(
+                o,
+                Output::Reset {
+                    transition: Transition::Move,
+                    ..
+                }
+            )),
+            "precondition: adoption {i} moved the held link: {out:?}"
+        );
+    }
+    assert!(table.held(&large()).is_some());
+}
+
+fn an_adoption_between_split_redial_swaps_ends_the_chain_so_two_more_do_not_bar() {
+    let mut table = held_heard();
+    let mut at = 40_000;
+    for i in 0..2u16 {
+        at += 20_000;
+        let out = redial_round(&mut table, 10 + u32::from(i), 100 + i, at, split_seen());
+        assert!(
+            swapped_for_redial(&out),
+            "precondition: swap {i} ran: {out:?}"
+        );
+    }
+    assert_eq!(
+        table.gates().looping(&large()).map(|l| l.swaps),
+        Some(2),
+        "precondition: two split swaps make a chain of two"
+    );
+    // A redial from the other transport proven on the held link, now at
+    // port 101, is adopted onto it.
+    at += 20_000;
+    let leg = redialed_from(&mut table, 20, other(120), at);
+    let out = go(
+        &mut table,
+        Input::LegHeard {
+            link: leg,
+            from: pair(101),
+            seen: split_seen(),
+        },
+        at + 100,
+    );
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Reset {
+                transition: Transition::Move,
+                ..
+            }
+        )) && !looped(&out),
+        "precondition: the redial was adopted onto the held link: {out:?}"
+    );
+    assert!(
+        table.gates().looping(&large()).is_none(),
+        "defect: the adoption left the chain in place"
+    );
+    for i in 0..2u16 {
+        at += 20_000;
+        let out = redial_round(&mut table, 30 + u32::from(i), 130 + i, at, split_seen());
+        assert!(
+            !looped(&out) && swapped_for_redial(&out),
+            "defect: split swap {i} after the adoption barred the peer: {out:?}"
+        );
+    }
+    assert_eq!(table.gates().looping(&large()).map(|l| l.swaps), Some(2));
+    assert!(table.gates().barred(&large(), t(at + 100)).is_none());
+}
+
+fn restart_leg_swaps_never_extend_a_chain() {
+    let mut table = held_heard();
+    let at = three_split_swaps(&mut table);
+    // The peer restarts: its msg1 at a new epoch is held as a leg, and the
+    // leg's first frame swaps it in as a restart.
+    let out = greet(&mut table, msg1_at(large(), 30, 130, E2), 30, at + 20_000);
+    let link = answered(&out);
+    go(&mut table, Input::Sent { link }, at + 20_000);
+    let out = go(
+        &mut table,
+        Input::LegHeard {
+            link,
+            from: pair(130),
+            seen: split_seen(),
+        },
+        at + 20_100,
+    );
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Remove {
+                why: Why::Restart,
+                ..
+            }
+        )) && !looped(&out),
+        "defect: a restart's leg is swapped in, never counted as a loop: {out:?}"
+    );
+    assert_eq!(table.gates().looping(&large()).map(|l| l.swaps), Some(3));
+}
+
+/// Msg1 `n` from `peer` at `port`, at `epoch`.
+fn msg1_at(peer: NodeAddr, n: u32, port: u16, epoch: Epoch) -> Input {
+    Input::Msg1 {
+        read: read(peer, n, port, epoch),
+        reachable: true,
+    }
+}
+
+fn a_barred_identitys_msg1_is_refused_before_any_ask() {
+    let mut table = Table::new(small(), Params::default());
+    let p = Params::default();
+    table.record_bar(large(), t(0), &p);
+    let out = go(&mut table, msg1(large(), 1, 9), 1_000);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Reject {
+                why: Denial::Gate(Refusal::Barred),
+                ..
+            }
+        )) && asked(&out).is_none(),
+        "defect: a barred identity's msg1 is refused before any ask: {out:?}"
+    );
+}
+
+fn a_dial_msg2_from_a_barred_identity_is_refused_and_its_leg_abandoned() {
+    let mut table = Table::new(small(), Params::default());
+    let link = opened(&go(&mut table, Input::Dial(dial(large(), 1, 9)), 0));
+    let p = Params::default();
+    table.record_bar(large(), t(100), &p);
+    let out = go(
+        &mut table,
+        Input::Msg2 {
+            link,
+            epoch: E1,
+            from: pair(9),
+        },
+        200,
+    );
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Reject {
+                source: Some(Source::OwnMsg2),
+                why: Denial::Gate(Refusal::Barred),
+                ..
+            }
+        )) && out
+            .iter()
+            .any(|o| matches!(o, Output::Retire { link: l, .. } if *l == link)),
+        "defect: the barred identity's msg2 is refused and the dial abandoned: {out:?}"
+    );
+    assert!(table.held(&large()).is_none());
+}
+
+fn connecting_to_a_barred_identity_is_refused_and_opens_no_link() {
+    let mut table = Table::new(small(), Params::default());
+    let p = Params::default();
+    table.record_bar(large(), t(0), &p);
+    let out = go(
+        &mut table,
+        Input::Connecting {
+            peer: large(),
+            to: pair(9),
+            resends: None,
+        },
+        1_000,
+    );
+    assert_eq!(
+        out,
+        std::vec![Output::Reject {
+            peer: Some(large()),
+            source: Some(Source::Dial),
+            why: Denial::Gate(Refusal::Barred),
+        }],
+        "defect: a dial to a barred identity is refused and opens no link"
+    );
+    assert!(table.links().index().is_empty());
+}
+
+fn the_unbar_input_clears_a_bar() {
+    let mut table = Table::new(small(), Params::default());
+    let p = Params::default();
+    table.record_bar(large(), t(0), &p);
+    go(&mut table, Input::Unbar { peer: large() }, 1_000);
+    assert!(
+        table.gates().barred(&large(), t(1_000)).is_none(),
+        "defect: the unbar input ends the bar"
+    );
+    let out = go(&mut table, msg1(large(), 1, 9), 2_000);
+    assert!(
+        asked(&out).is_some(),
+        "the identity's msg1 is admitted again"
+    );
+}
+
+fn a_crossed_redial_leg_that_yields_extends_no_chain() {
+    let (mut s, _) = crossed_redials();
+    let p = Params::default();
+    for at in [20_000, 30_000, 40_000] {
+        s.table
+            .record_chained(large(), E1, &split_seen(), t(at), &p);
+    }
+    let out = go(
+        &mut s.table,
+        Input::LegHeard {
+            link: s.leg,
+            from: other(8),
+            seen: split_seen(),
+        },
+        40_400,
+    );
+    assert!(
+        !looped(&out) && s.table.held(&large()).map(|h| h.link) == Some(s.dial),
+        "defect: a crossed leg that yields is neither swapped nor counted: {out:?}"
+    );
+    assert_eq!(s.table.gates().looping(&large()).map(|l| l.swaps), Some(3));
+}
+
+/// The pair on the transport the larger node is not held on, of the first
+/// two, at `port`.
+fn away(table: &Table<TestInstant>, port: u16) -> Pair {
+    let held = table.held(&large()).map(|h| h.current.transport);
+    if held == Some(TransportId::new(1)) {
+        other(port)
+    } else {
+        pair(port)
+    }
+}
+
+/// The pair on the transport the larger node is held on, at `port`.
+fn home(table: &Table<TestInstant>, port: u16) -> Pair {
+    let held = table.held(&large()).map(|h| h.current.transport);
+    if held == Some(TransportId::new(1)) {
+        pair(port)
+    } else {
+        other(port)
+    }
+}
+
+/// Redial `n` of the larger node from `from` at `at`, proven there 100 ms
+/// later with `seen`, and the proving frame heard: the outputs of the proof.
+fn redial_round_from(
+    table: &mut Table<TestInstant>,
+    n: u32,
+    from: Pair,
+    at: u64,
+    seen: Seen,
+) -> Vec<Output> {
+    let link = redialed_from(table, n, from.clone(), at);
+    let out = go(
+        table,
+        Input::LegHeard {
+            link,
+            from: from.clone(),
+            seen,
+        },
+        at + 100,
+    );
+    go(
+        table,
+        Input::Heard {
+            peer: large(),
+            from,
+            kind: heartbeat(),
+        },
+        at + 100,
+    );
+    out
+}
+
+/// Redial `n` of the larger node from port `100 + n` of the transport it is
+/// not held on, at `at`, with nothing seen of its session traffic: one
+/// alternating swap. The outputs of the proof.
+fn alternating_round(table: &mut Table<TestInstant>, n: u32, at: u64) -> Vec<Output> {
+    let from = away(table, 100 + n as u16);
+    redial_round_from(table, n, from, at, Seen::default())
+}
+
+/// Whether `out` refused the proof as an alternating-transport loop.
+fn flipped_out(out: &[Output]) -> bool {
+    out.iter().any(|o| {
+        matches!(
+            o,
+            Output::Reject {
+                why: Denial::Gate(Refusal::Looped(Loop::Alternating)),
+                ..
+            }
+        )
+    })
+}
+
+/// Five alternating swaps of the larger node, 20 s apart from 60 s on,
+/// each checked to run: the instant of the last.
+fn five_alternating_swaps(table: &mut Table<TestInstant>) -> u64 {
+    let mut at = 40_000;
+    for n in 10..15u32 {
+        at += 20_000;
+        let out = alternating_round(table, n, at);
+        assert!(
+            swapped_for_redial(&out) && !looped(&out),
+            "precondition: alternating swap {n} ran: {out:?}"
+        );
+    }
+    at
+}
+
+fn the_sixth_alternating_redial_proof_is_not_swapped_and_the_peer_is_removed_and_barred_as_alternating()
+ {
+    let mut table = held_heard();
+    let mut at = five_alternating_swaps(&mut table);
+    assert_eq!(
+        table.gates().flipping(&large()).map(|l| l.swaps),
+        Some(5),
+        "precondition: five alternating swaps make a chain of five"
+    );
+    at += 20_000;
+    let out = alternating_round(&mut table, 20, at);
+    assert!(
+        flipped_out(&out),
+        "defect: the sixth alternating swap is refused as an alternating loop: {out:?}"
+    );
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Remove {
+                why: Why::Admin,
+                ..
+            }
+        )) && !swapped_for_redial(&out),
+        "defect: the peer is removed and nothing swapped in: {out:?}"
+    );
+    assert!(table.held(&large()).is_none());
+    assert!(table.gates().barred(&large(), t(at + 100)).is_some());
+    assert!(table.gates().flipping(&large()).is_none());
+}
+
+fn redial_swaps_on_the_held_transport_from_new_addresses_never_alternate() {
+    let mut table = held_heard();
+    let mut at = 40_000;
+    for n in 10..18u32 {
+        at += 20_000;
+        let from = home(&table, 100 + n as u16);
+        let out = redial_round_from(&mut table, n, from, at, Seen::default());
+        assert!(
+            swapped_for_redial(&out) && !looped(&out),
+            "defect: swap {n} on the held transport from a new address ran: {out:?}"
+        );
+        assert!(
+            table.gates().flipping(&large()).is_none(),
+            "defect: swap {n} on the held transport counted as alternating"
+        );
+    }
+}
+
+fn a_redial_swap_on_the_held_transport_between_alternating_ones_restarts_the_count() {
+    let mut table = held_heard();
+    let mut at = five_alternating_swaps(&mut table);
+    at += 20_000;
+    let from = home(&table, 150);
+    let out = redial_round_from(&mut table, 50, from, at, Seen::default());
+    assert!(
+        swapped_for_redial(&out),
+        "precondition: the swap on the held transport ran: {out:?}"
+    );
+    assert!(
+        table.gates().flipping(&large()).is_none(),
+        "defect: a swap on the held transport ends the alternating chain"
+    );
+    for n in 60..65u32 {
+        at += 20_000;
+        let out = alternating_round(&mut table, n, at);
+        assert!(
+            swapped_for_redial(&out) && !looped(&out),
+            "defect: alternating swap {n} after the restart barred the peer: {out:?}"
+        );
+    }
+    assert_eq!(
+        table.gates().flipping(&large()).map(|l| l.swaps),
+        Some(5),
+        "defect: five alternating swaps after the restart make five"
+    );
+}
+
+fn an_adoption_between_alternating_redial_swaps_ends_the_chain_so_five_more_do_not_bar() {
+    let mut table = held_heard();
+    let mut at = five_alternating_swaps(&mut table);
+    // A redial from the transport the peer is not held on, proven at the
+    // pair it is held at: adopted onto the held link.
+    at += 20_000;
+    let held = table
+        .held(&large())
+        .map(|h| h.current.clone())
+        .expect("held");
+    let from = away(&table, 150);
+    let leg = redialed_from(&mut table, 50, from, at);
+    let out = go(
+        &mut table,
+        Input::LegHeard {
+            link: leg,
+            from: held,
+            seen: Seen::default(),
+        },
+        at + 100,
+    );
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Reset {
+                transition: Transition::Move,
+                ..
+            }
+        )) && !looped(&out),
+        "precondition: the redial was adopted onto the held link: {out:?}"
+    );
+    assert!(
+        table.gates().flipping(&large()).is_none(),
+        "defect: the adoption left the alternating chain in place"
+    );
+    for n in 60..65u32 {
+        at += 20_000;
+        let out = alternating_round(&mut table, n, at);
+        assert!(
+            !looped(&out) && swapped_for_redial(&out),
+            "defect: alternating swap {n} after the adoption barred the peer: {out:?}"
+        );
+    }
+    assert_eq!(table.gates().flipping(&large()).map(|l| l.swaps), Some(5));
+    assert!(table.gates().barred(&large(), t(at + 100)).is_none());
+}
+
+fn a_proof_that_trips_both_rules_is_refused_as_a_split_loop_and_one_bar_clears_both_chains() {
+    let mut table = held_heard();
+    let mut at = 40_000;
+    let seen = [
+        Seen::default(),
+        Seen::default(),
+        Seen::default(),
+        split_seen(),
+        split_seen(),
+    ];
+    for (n, seen) in (10..15u32).zip(seen) {
+        at += 20_000;
+        let from = away(&table, 100 + n as u16);
+        let out = redial_round_from(&mut table, n, from, at, seen);
+        assert!(
+            swapped_for_redial(&out) && !looped(&out),
+            "precondition: swap {n} ran: {out:?}"
+        );
+    }
+    assert_eq!(
+        (
+            table.gates().looping(&large()).map(|l| l.swaps),
+            table.gates().flipping(&large()).map(|l| l.swaps),
+        ),
+        (Some(3), Some(5)),
+        "precondition: three split swaps and five alternating ones in a row"
+    );
+    at += 20_000;
+    let from = away(&table, 120);
+    let out = redial_round_from(&mut table, 20, from, at, split_seen());
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Reject {
+                why: Denial::Gate(Refusal::Looped(Loop::Split)),
+                ..
+            }
+        )) && !flipped_out(&out),
+        "defect: a proof both chains trip is refused once, as a split loop: {out:?}"
+    );
+    let rejects = out
+        .iter()
+        .filter(|o| matches!(o, Output::Reject { .. }))
+        .count();
+    assert_eq!(rejects, 1, "one refusal: {out:?}");
+    assert!(table.gates().looping(&large()).is_none());
+    assert!(table.gates().flipping(&large()).is_none());
+    let b = table.gates().barred(&large(), t(at + 100)).expect("barred");
+    assert_eq!(b.trips, 1, "one bar");
+}
+
+fn restart_leg_swaps_never_extend_an_alternating_chain() {
+    let mut table = held_heard();
+    let at = five_alternating_swaps(&mut table);
+    // The peer restarts from the transport it is not held on: its msg1 at a
+    // new epoch is held as a leg, and the leg's first frame swaps it in as
+    // a restart.
+    let mut read = read(large(), 30, 0, E2);
+    read.from = away(&table, 130);
+    let from = read.from.clone();
+    let out = greet(
+        &mut table,
+        Input::Msg1 {
+            read,
+            reachable: true,
+        },
+        30,
+        at + 20_000,
+    );
+    let link = answered(&out);
+    go(&mut table, Input::Sent { link }, at + 20_000);
+    let out = go(
+        &mut table,
+        Input::LegHeard {
+            link,
+            from,
+            seen: Seen::default(),
+        },
+        at + 20_100,
+    );
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Remove {
+                why: Why::Restart,
+                ..
+            }
+        )) && !looped(&out),
+        "precondition: the restart's leg is swapped in: {out:?}"
+    );
+    assert_eq!(
+        table.gates().flipping(&large()).map(|l| l.swaps),
+        Some(5),
+        "defect: a restart's swap is never counted in the alternating chain"
+    );
+}
+
+/// This node's own dial of the larger node to `to`, answered from there at
+/// epoch 1 at `at` and moved onto, then the peer heard there.
+fn moved_onto_own_dial(table: &mut Table<TestInstant>, n: u32, to: Pair, at: u64) {
+    let mut d = dial(large(), n, 0);
+    d.to = to.clone();
+    let link = opened(&go(table, Input::Dial(d), at));
+    go(
+        table,
+        Input::Msg2 {
+            link,
+            epoch: E1,
+            from: to.clone(),
+        },
+        at,
+    );
+    assert_eq!(
+        table.held(&large()).map(|h| h.link),
+        Some(link),
+        "precondition: the peering moved onto this node's own dial"
+    );
+    go(
+        table,
+        Input::Heard {
+            peer: large(),
+            from: to,
+            kind: heartbeat(),
+        },
+        at,
+    );
+}
+
+/// This node's own dial moving the peering onto the second transport
+/// changes the link the next redial swap replaces, so a peer whose every
+/// redial comes from the first transport alternates at each swap: the
+/// peering moves between transports at every swap (a reading of the
+/// operator's decision of 2026-12-08).
+fn an_own_dial_move_between_redial_swaps_from_one_transport_makes_each_swap_alternate_and_the_sixth_bars()
+ {
+    let mut table = held_heard();
+    let mut at = 40_000;
+    for n in 10..16u32 {
+        at += 20_000;
+        moved_onto_own_dial(&mut table, 100 + n, other(200 + n as u16), at);
+        let out = redial_round_from(
+            &mut table,
+            n,
+            pair(100 + n as u16),
+            at + 5_000,
+            Seen::default(),
+        );
+        if n < 15 {
+            assert!(
+                swapped_for_redial(&out) && !looped(&out),
+                "precondition: swap {n} ran: {out:?}"
+            );
+        } else {
+            assert!(
+                flipped_out(&out),
+                "defect: the sixth swap off this node's own dial on the other transport bars: {out:?}"
+            );
+        }
+    }
+}
+
+fn a_removal_and_reinstall_between_alternating_redial_swaps_does_not_restart_the_count() {
+    let mut table = held_heard();
+    let mut at = 40_000;
+    for n in 10..13u32 {
+        at += 20_000;
+        let out = alternating_round(&mut table, n, at);
+        assert!(
+            swapped_for_redial(&out),
+            "precondition: swap {n} ran: {out:?}"
+        );
+    }
+    at += 20_000;
+    go(&mut table, Input::Dead { peer: large() }, at);
+    assert!(table.held(&large()).is_none(), "precondition: removed");
+    let mut read = read(large(), 40, 0, E1);
+    read.from = pair(140);
+    let out = greet(
+        &mut table,
+        Input::Msg1 {
+            read,
+            reachable: true,
+        },
+        40,
+        at + 1_000,
+    );
+    let link = answered(&out);
+    go(&mut table, Input::Sent { link }, at + 1_000);
+    go(
+        &mut table,
+        Input::Heard {
+            peer: large(),
+            from: pair(140),
+            kind: heartbeat(),
+        },
+        at + 1_000,
+    );
+    assert!(
+        table.held(&large()).is_some(),
+        "precondition: reinstalled from a msg1"
+    );
+    for n in 20..22u32 {
+        at += 20_000;
+        let out = alternating_round(&mut table, n, at);
+        assert!(
+            swapped_for_redial(&out) && !looped(&out),
+            "precondition: swap {n} ran: {out:?}"
+        );
+    }
+    at += 20_000;
+    let out = alternating_round(&mut table, 22, at);
+    assert!(
+        flipped_out(&out),
+        "defect: the sixth alternating swap counting across the removal bars: {out:?}"
+    );
+}
+
+/// The held link given Live paths at `pair(port)` on the first transport and
+/// `other(port)` on the second, and switched to the second.
+fn both_transports_switched_away(table: &mut Table<TestInstant>, port: u16, at: u64) {
+    let link = table.held(&large()).map(|h| h.link).expect("held");
+    for p in [pair(port), other(port)] {
+        go(
+            table,
+            Input::State {
+                link,
+                pair: p,
+                proven: Proven::Live,
+            },
+            at,
+        );
+    }
+    go(
+        table,
+        Input::Switched {
+            link,
+            to: other(port),
+            proven: Proven::Live,
+        },
+        at,
+    );
+}
+
+/// A multipath peer whose held link keeps a Live path on the first
+/// transport while its bundle switched to the second: a redial from a new
+/// pair on the first transport leaves no transport the link is on, so it
+/// never alternates, though the peer is held at the second.
+fn redial_swaps_from_a_transport_the_held_link_keeps_a_live_path_on_never_alternate_after_a_switch_away_from_it()
+ {
+    let mut table = held_heard();
+    let mut at = 40_000;
+    for n in 10..17u32 {
+        at += 20_000;
+        both_transports_switched_away(&mut table, 300 + n as u16, at);
+        if n == 10 {
+            assert_eq!(
+                table.held(&large()).map(|h| h.current.transport),
+                Some(TransportId::new(2)),
+                "precondition: the switch moved the peer to the second transport"
+            );
+        }
+        let out = redial_round_from(
+            &mut table,
+            n,
+            pair(100 + n as u16),
+            at + 5_000,
+            Seen::default(),
+        );
+        assert!(
+            swapped_for_redial(&out) && !looped(&out),
+            "defect: swap {n} from a transport the link keeps a Live path on ran: {out:?}"
+        );
+        assert!(
+            table.gates().flipping(&large()).is_none(),
+            "defect: swap {n} from a transport the link keeps a Live path on alternated"
+        );
+    }
+}
+
+fn a_redial_from_a_transport_the_held_link_holds_only_a_probing_path_on_alternates() {
+    let mut table = held_heard();
+    let link = table.held(&large()).map(|h| h.link).expect("held");
+    go(
+        &mut table,
+        Input::State {
+            link,
+            pair: pair(9),
+            proven: Proven::Live,
+        },
+        50_000,
+    );
+    go(
+        &mut table,
+        Input::State {
+            link,
+            pair: other(50),
+            proven: Proven::Probing,
+        },
+        50_000,
+    );
+    let out = redial_round_from(&mut table, 10, other(110), 60_000, Seen::default());
+    assert!(
+        swapped_for_redial(&out),
+        "precondition: the swap ran: {out:?}"
+    );
+    assert_eq!(
+        table.gates().flipping(&large()).map(|l| l.swaps),
+        Some(1),
+        "defect: a probing path does not put the link on its transport"
+    );
+}
+
+/// Six alternating swaps whose gaps are 60, 421, 81, 80 and 420 s, the shape
+/// of a slower looper seen in the field: every gap is inside the window, so
+/// the sixth proof is refused.
+fn alternating_redial_swaps_with_gaps_up_to_seven_minutes_bar_at_the_sixth() {
+    let mut table = held_heard();
+    let mut at = 60_000;
+    let gaps = [60_000, 421_000, 81_000, 80_000, 420_000];
+    let out = alternating_round(&mut table, 10, at);
+    assert!(
+        swapped_for_redial(&out),
+        "precondition: swap 10 ran: {out:?}"
+    );
+    for (n, gap) in (11..16u32).zip(gaps) {
+        at += gap;
+        let out = alternating_round(&mut table, n, at);
+        if n < 15 {
+            assert!(
+                swapped_for_redial(&out) && !looped(&out),
+                "precondition: swap {n} ran: {out:?}"
+            );
+        } else {
+            assert!(
+                flipped_out(&out),
+                "defect: the sixth alternating swap, {gap} ms after the fifth, bars: {out:?}"
+            );
+        }
+    }
 }
 
 pub(super) fn run() -> Vec<serde_json::Value> {
@@ -2822,8 +5063,10 @@ pub(super) fn run() -> Vec<serde_json::Value> {
     super::begin_case("an_abandoned_answer_frees_its_link_and_takes_no_lease");
     an_abandoned_answer_frees_its_link_and_takes_no_lease();
     traces.push(super::finish_case());
-    super::begin_case("a_restarts_teardown_comes_before_its_answer_is_asked_for");
-    a_restarts_teardown_comes_before_its_answer_is_asked_for();
+    super::begin_case(
+        "a_restarts_teardown_comes_at_its_legs_first_frame_after_its_answer_is_asked_for",
+    );
+    a_restarts_teardown_comes_at_its_legs_first_frame_after_its_answer_is_asked_for();
     traces.push(super::finish_case());
     super::begin_case("a_msg1_from_a_new_identity_at_the_peer_cap_is_refused_before_any_answer");
     a_msg1_from_a_new_identity_at_the_peer_cap_is_refused_before_any_answer();
@@ -2917,6 +5160,201 @@ pub(super) fn run() -> Vec<serde_json::Value> {
     traces.push(super::finish_case());
     super::begin_case("a_redials_answer_given_up_as_unsendable_is_no_longer_a_pending_redial");
     a_redials_answer_given_up_as_unsendable_is_no_longer_a_pending_redial();
+    traces.push(super::finish_case());
+    super::begin_case("an_adopted_answer_on_the_msg1s_connection_turns_a_dialed_link_inbound");
+    an_adopted_answer_on_the_msg1s_connection_turns_a_dialed_link_inbound();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "an_adopted_answer_on_a_link_the_peer_set_up_or_for_no_held_peer_changes_nothing",
+    );
+    an_adopted_answer_on_a_link_the_peer_set_up_or_for_no_held_peer_changes_nothing();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_redial_proven_at_the_held_pair_from_another_transport_moves_the_held_link_onto_its_session",
+    );
+    a_redial_proven_at_the_held_pair_from_another_transport_moves_the_held_link_onto_its_session();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_redial_proven_at_the_held_pair_from_another_transport_rebuilds_from_the_carry_with_the_legs_lease",
+    );
+    a_redial_proven_at_the_held_pair_from_another_transport_rebuilds_from_the_carry_with_the_legs_lease();
+    traces.push(super::finish_case());
+    super::begin_case("a_redial_proven_at_the_legs_own_pair_replaces_the_peering");
+    a_redial_proven_at_the_legs_own_pair_replaces_the_peering();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_redial_proven_at_a_counting_path_of_the_held_link_on_the_legs_transport_replaces_the_peering",
+    );
+    a_redial_proven_at_a_counting_path_of_the_held_link_on_the_legs_transport_replaces_the_peering(
+    );
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_redial_proven_at_a_third_transports_pair_not_of_the_held_link_replaces_the_peering",
+    );
+    a_redial_proven_at_a_third_transports_pair_not_of_the_held_link_replaces_the_peering();
+    traces.push(super::finish_case());
+    super::begin_case("a_redial_msg1_sent_again_after_an_adoption_is_refused_and_opens_no_redial");
+    a_redial_msg1_sent_again_after_an_adoption_is_refused_and_opens_no_redial();
+    traces.push(super::finish_case());
+    super::begin_case("a_redial_within_the_dampener_of_an_adoption_is_refused");
+    a_redial_within_the_dampener_of_an_adoption_is_refused();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "crossed_redials_settle_both_nodes_on_the_smaller_nodes_dial_at_the_legs_first_frames",
+    );
+    crossed_redials_settle_both_nodes_on_the_smaller_nodes_dial_at_the_legs_first_frames();
+    traces.push(super::finish_case());
+    super::begin_case("a_late_frame_under_a_crossed_leg_the_tie_break_retired_changes_nothing");
+    a_late_frame_under_a_crossed_leg_the_tie_break_retired_changes_nothing();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_redial_answered_after_the_smaller_node_moved_onto_its_dial_leaves_the_pair_on_one_dial",
+    );
+    a_redial_answered_after_the_smaller_node_moved_onto_its_dial_leaves_the_pair_on_one_dial();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_redial_answered_after_a_frame_on_the_moved_onto_dial_is_swapped_in_at_its_first_frame",
+    );
+    a_redial_answered_after_a_frame_on_the_moved_onto_dial_is_swapped_in_at_its_first_frame();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_redial_answered_a_handshake_timeout_after_the_move_is_swapped_in_at_its_first_frame",
+    );
+    a_redial_answered_a_handshake_timeout_after_the_move_is_swapped_in_at_its_first_frame();
+    traces.push(super::finish_case());
+    super::begin_case("a_redial_answered_inside_the_crossing_window_is_retired_at_its_first_frame");
+    a_redial_answered_inside_the_crossing_window_is_retired_at_its_first_frame();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "crossed_redials_where_the_larger_adopts_its_leg_before_its_msg2_end_on_one_dial",
+    );
+    crossed_redials_where_the_larger_adopts_its_leg_before_its_msg2_end_on_one_dial();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_redial_answered_after_the_smaller_moved_where_the_larger_adopts_its_leg_before_its_msg2_ends_on_one_dial",
+    );
+    a_redial_answered_after_the_smaller_moved_where_the_larger_adopts_its_leg_before_its_msg2_ends_on_one_dial();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_restart_leg_answered_inside_the_crossing_window_is_installed_at_its_first_frame",
+    );
+    a_restart_leg_answered_inside_the_crossing_window_is_installed_at_its_first_frame();
+    traces.push(super::finish_case());
+    super::begin_case("a_restart_leg_pending_at_the_move_is_installed_at_its_first_frame");
+    a_restart_leg_pending_at_the_move_is_installed_at_its_first_frame();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_restart_leg_crossing_the_larger_nodes_own_dial_replaces_the_peering_at_the_dials_msg2",
+    );
+    a_restart_leg_crossing_the_larger_nodes_own_dial_replaces_the_peering_at_the_dials_msg2();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_restart_leg_crossing_the_smaller_nodes_own_dial_is_given_up_and_the_dial_kept",
+    );
+    a_restart_leg_crossing_the_smaller_nodes_own_dial_is_given_up_and_the_dial_kept();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_restart_leg_at_another_epoch_than_the_larger_nodes_dial_msg2_is_not_taken",
+    );
+    a_restart_leg_at_another_epoch_than_the_larger_nodes_dial_msg2_is_not_taken();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_restart_leg_whose_msg2_was_not_sent_is_not_taken_by_the_larger_nodes_dial_msg2",
+    );
+    a_restart_leg_whose_msg2_was_not_sent_is_not_taken_by_the_larger_nodes_dial_msg2();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_restart_within_the_unheard_floor_of_a_pending_redial_is_refused_and_one_past_it_replaces_the_redial",
+    );
+    a_restart_within_the_unheard_floor_of_a_pending_redial_is_refused_and_one_past_it_replaces_the_redial();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_restart_held_as_a_leg_stamps_the_dampener_at_its_first_frame_not_at_its_msg1",
+    );
+    a_restart_held_as_a_leg_stamps_the_dampener_at_its_first_frame_not_at_its_msg1();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "the_fourth_split_redial_proof_is_not_swapped_and_the_peer_is_removed_and_its_leg_and_dials_retired",
+    );
+    the_fourth_split_redial_proof_is_not_swapped_and_the_peer_is_removed_and_its_leg_and_dials_retired();
+    traces.push(super::finish_case());
+    super::begin_case("a_redial_proof_whose_swap_cannot_run_records_no_chain_instant");
+    a_redial_proof_whose_swap_cannot_run_records_no_chain_instant();
+    traces.push(super::finish_case());
+    super::begin_case("redials_proven_on_the_held_link_from_another_transport_never_bar");
+    redials_proven_on_the_held_link_from_another_transport_never_bar();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "an_adoption_between_split_redial_swaps_ends_the_chain_so_two_more_do_not_bar",
+    );
+    an_adoption_between_split_redial_swaps_ends_the_chain_so_two_more_do_not_bar();
+    traces.push(super::finish_case());
+    super::begin_case("restart_leg_swaps_never_extend_a_chain");
+    restart_leg_swaps_never_extend_a_chain();
+    traces.push(super::finish_case());
+    super::begin_case("a_barred_identitys_msg1_is_refused_before_any_ask");
+    a_barred_identitys_msg1_is_refused_before_any_ask();
+    traces.push(super::finish_case());
+    super::begin_case("a_dial_msg2_from_a_barred_identity_is_refused_and_its_leg_abandoned");
+    a_dial_msg2_from_a_barred_identity_is_refused_and_its_leg_abandoned();
+    traces.push(super::finish_case());
+    super::begin_case("connecting_to_a_barred_identity_is_refused_and_opens_no_link");
+    connecting_to_a_barred_identity_is_refused_and_opens_no_link();
+    traces.push(super::finish_case());
+    super::begin_case("the_unbar_input_clears_a_bar");
+    the_unbar_input_clears_a_bar();
+    traces.push(super::finish_case());
+    super::begin_case("a_crossed_redial_leg_that_yields_extends_no_chain");
+    a_crossed_redial_leg_that_yields_extends_no_chain();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "the_sixth_alternating_redial_proof_is_not_swapped_and_the_peer_is_removed_and_barred_as_alternating",
+    );
+    the_sixth_alternating_redial_proof_is_not_swapped_and_the_peer_is_removed_and_barred_as_alternating();
+    traces.push(super::finish_case());
+    super::begin_case("redial_swaps_on_the_held_transport_from_new_addresses_never_alternate");
+    redial_swaps_on_the_held_transport_from_new_addresses_never_alternate();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_redial_swap_on_the_held_transport_between_alternating_ones_restarts_the_count",
+    );
+    a_redial_swap_on_the_held_transport_between_alternating_ones_restarts_the_count();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "an_adoption_between_alternating_redial_swaps_ends_the_chain_so_five_more_do_not_bar",
+    );
+    an_adoption_between_alternating_redial_swaps_ends_the_chain_so_five_more_do_not_bar();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_proof_that_trips_both_rules_is_refused_as_a_split_loop_and_one_bar_clears_both_chains",
+    );
+    a_proof_that_trips_both_rules_is_refused_as_a_split_loop_and_one_bar_clears_both_chains();
+    traces.push(super::finish_case());
+    super::begin_case("restart_leg_swaps_never_extend_an_alternating_chain");
+    restart_leg_swaps_never_extend_an_alternating_chain();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "an_own_dial_move_between_redial_swaps_from_one_transport_makes_each_swap_alternate_and_the_sixth_bars",
+    );
+    an_own_dial_move_between_redial_swaps_from_one_transport_makes_each_swap_alternate_and_the_sixth_bars();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_removal_and_reinstall_between_alternating_redial_swaps_does_not_restart_the_count",
+    );
+    a_removal_and_reinstall_between_alternating_redial_swaps_does_not_restart_the_count();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "redial_swaps_from_a_transport_the_held_link_keeps_a_live_path_on_never_alternate_after_a_switch_away_from_it",
+    );
+    redial_swaps_from_a_transport_the_held_link_keeps_a_live_path_on_never_alternate_after_a_switch_away_from_it();
+    traces.push(super::finish_case());
+    super::begin_case(
+        "a_redial_from_a_transport_the_held_link_holds_only_a_probing_path_on_alternates",
+    );
+    a_redial_from_a_transport_the_held_link_holds_only_a_probing_path_on_alternates();
+    traces.push(super::finish_case());
+    super::begin_case("alternating_redial_swaps_with_gaps_up_to_seven_minutes_bar_at_the_sixth");
+    alternating_redial_swaps_with_gaps_up_to_seven_minutes_bar_at_the_sixth();
     traces.push(super::finish_case());
     traces
 }
