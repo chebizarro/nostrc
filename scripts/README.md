@@ -131,7 +131,8 @@ its CMake wiring; #21b rides this test as-is.
 ```
 
 Compares committed upstream trees read-only, reporting changed/unchanged wire
-files, the CHANGELOG hunk and affected vector families. With one revision it
+files, the CHANGELOG hunk and affected vector families. The old `core/src/`
+path is normalized to `crates/fips-core/src/` so relocation alone is not a change. With one revision it
 reads the baseline from [libfips-core/UPSTREAM.md](../libfips-core/UPSTREAM.md);
 `-C` defaults to the current directory. Exit 0 means no watched change, 1 means
 review/regeneration is required, and 2 means invalid usage/repository/revision.

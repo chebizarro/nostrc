@@ -470,7 +470,7 @@ nostrc_describe_test(FipsdInteropUdpHarnessTest OWNER fipsd
 # assignments per address family (IK link, tree/filters, XK session, datagrams,
 # one session and one link rekey, clean shutdown). Skips (exit 77) without a
 # Rust daemon. No Rust source is built or changed here: supply a binary built
-# with `cargo build --locked --release --bin fips` in a scratch CARGO_TARGET_DIR.
+# with `cargo build --locked --release -p fips-mesh --bin fips` in a scratch CARGO_TARGET_DIR.
 # The longest socket the harness binds is Rust's `-ipv6tun` status sibling.
 
 foreach(family IN ITEMS 4 6)
@@ -572,7 +572,7 @@ add_test(NAME FipsdTcpInteropTest COMMAND fipsd_test_tmpdir_run "/control.sock"
 set_tests_properties(FipsdTcpInteropTest PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77
   LABELS "fips;transport;interop" ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdTcpInteropTest OWNER fipsd TARGETS fipsd fipsd_test_tmpdir_run
-  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tcp_interop.py")
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tcp_interop.py" "${CMAKE_CURRENT_SOURCE_DIR}/udp_interop.py")
 # nostrc-3vl7v: both directions' TCP data lanes saturated through a 256 KiB/s
 # relay across a link rekey; asserts the K flip, no re-handshake and no
 # decrypt/replay/index/handshake-state counter on either side. One test per
@@ -596,7 +596,7 @@ foreach(_smaller IN ITEMS c rust)
   set_tests_properties(${_rekey_test} PROPERTIES TIMEOUT 400 SKIP_RETURN_CODE 77
     LABELS "fips;transport;interop" ENVIRONMENT "FIPSD_WORKERS=2")
   nostrc_describe_test(${_rekey_test} OWNER fipsd TARGETS fipsd fipsd_test_tmpdir_run
-    INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tcp_interop.py")
+    INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tcp_interop.py" "${CMAKE_CURRENT_SOURCE_DIR}/udp_interop.py")
 endforeach()
 # Traversal vectors, complete table, loopback STUN and real relay -> IK proof.
 fipsd_unit_test(fipsd_nostr_traversal_test test_nostr_traversal.c)
@@ -1003,7 +1003,8 @@ if(NOT DEFINED FIPSD_ENABLE_BLE OR FIPSD_ENABLE_BLE)
     set_tests_properties(FipsdBleBluezSmokeTest PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77
       LABELS "fips;transport;ble;privileged" ENVIRONMENT "FIPSD_WORKERS=2")
     nostrc_describe_test(FipsdBleBluezSmokeTest OWNER fipsd TARGETS fipsd fipsd_native_client_tool
-      INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/ble_bluez_smoke.py" "${CMAKE_CURRENT_SOURCE_DIR}/ble_bluez_gatt_peer.py")
+      INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/ble_bluez_smoke.py" "${CMAKE_CURRENT_SOURCE_DIR}/ble_bluez_gatt_peer.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/udp_interop.py")
   endif()
 endif()
 # BLE agent socket (nostrc-gfi8h.6.3): the protocol against upstream's own

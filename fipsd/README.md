@@ -3683,9 +3683,9 @@ Run it locally:
 
 ```bash
 # Clean source at the UPSTREAM.md pin; writable build is outside any worktree.
-PIN=64f5b4d482cfe14abad108ffc2d92128f7658311
+PIN=$(sed -n 's/^Pinned commit: `\([0-9a-f]\{40\}\)`$/\1/p' libfips-core/UPSTREAM.md)
 RUST_TARGET="${XDG_CACHE_HOME:-$HOME/.cache}/nostrc/fips/$PIN/$(uname -s)-$(uname -m)"
-CARGO_TARGET_DIR="$RUST_TARGET" cargo +1.94.1 build --locked --release --bin fips --bin fipsctl \
+CARGO_TARGET_DIR="$RUST_TARGET" cargo +1.94.1 build --locked --release -p fips-mesh --bin fips --bin fipsctl \
   --manifest-path /path/to/clean-pinned-fips/Cargo.toml
 # Add the usual BUILD_* switches. No Rust-binary options needed in a fresh build.
 cmake -S . -B /tmp/fips-interop-build -G Ninja -DBUILD_FIPS=ON
@@ -4304,7 +4304,7 @@ positive latency measurement; other failed diagnostic stages still fail.
 Build the pinned daemon read-only into disposable Cargo output:
 
 ```bash
-CARGO_TARGET_DIR=/tmp/fips-rust-target-multi cargo build --locked --release --bin fips \
+CARGO_TARGET_DIR=/tmp/fips-rust-target-multi cargo build --locked --release -p fips-mesh --bin fips \
   --manifest-path /path/to/pinned-fips/Cargo.toml
 ```
 

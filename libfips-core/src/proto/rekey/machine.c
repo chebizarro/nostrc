@@ -41,8 +41,7 @@ typedef struct change {
 } change;
 
 static bool smaller(const fips_rekey *m) {
-    fips_node_addr peer = fips_rekey_bond_addr(&m->bond);
-    return memcmp(&m->me, &peer, sizeof peer) < 0;
+    return memcmp(&m->me, &m->peer_addr, sizeof m->peer_addr) < 0;
 }
 static fips_rekey_own own(const fips_rekey *m) {
     switch (m->cycle.kind) {
@@ -59,8 +58,7 @@ static fips_rekey_own own(const fips_rekey *m) {
     return FIPS_REKEY_OWN_None;
 }
 static fips_rekey_verdict resolve(const fips_rekey *m, fips_rekey_commit commit, bool restart) {
-    fips_node_addr peer = fips_rekey_bond_addr(&m->bond);
-    return fips_rekey_resolve(commit, own(m), &m->me, &peer, restart);
+    return fips_rekey_resolve(commit, own(m), &m->me, &m->peer_addr, restart);
 }
 static fips_duration grace(const fips_rekey *m) {
     fips_duration rtt = rk_dmax(m->mem.hs_rtt, m->mem.srtt);
@@ -311,7 +309,10 @@ static void judge_msg1(const fips_rekey *m, fips_instant now, change *c) {
         c->route = held->route;
         return;
     }
-    if (m->cycle.kind == FIPS_REKEY_PendR || m->cycle.kind == FIPS_REKEY_PendI) {
+    /* A fresh eligible IK msg1 can replace a responder epoch the peer never
+     * adopted. Copies and any msg1 during completed initiation are refused. */
+    if ((m->cycle.kind == FIPS_REKEY_PendR && !fresh) ||
+        m->cycle.kind == FIPS_REKEY_PendI) {
         c->kind = CH_REFUSE;
         c->reason = FIPS_REKEY_REASON_PendingHeld;
         c->record = fresh;
@@ -582,6 +583,10 @@ static void respond(fips_rekey *m, fips_instant now, const change *c, fips_rekey
     ids.theirs = done.theirs;
     if (c->yield_own)
         rk_cycle_end(m, FIPS_REKEY_ABANDON_Yielded, FIPS_REKEY_CLOSE_Shutdown, out);
+    /* Do not retire the old epoch until an answer is ready. Cycle retirement
+     * records the old ephemeral and releases its index before binding the new one. */
+    if (m->cycle.kind == FIPS_REKEY_PendR)
+        rk_cycle_end(m, FIPS_REKEY_ABANDON_Displaced, FIPS_REKEY_CLOSE_Shutdown, out);
     rk_epoch_new(m, &m->cycle.ep, &done, &ids, false, FIPS_REKEY_Responder, now, env);
     bind(&m->cycle.ep, FIPS_REKEY_PURPOSE_Pending, out);
     fips_rekey_route route = m->params.cfg.arrival && c->input.on_link
@@ -800,8 +805,7 @@ static void complete(fips_rekey *m, fips_instant now, change *c, fips_rekey_env 
         m->mem.damp = rk_later(now, m->params.cfg.dampening);
     m->mem.has_peer_epoch = true;
     memcpy(m->mem.peer_epoch, c->read.done.epoch, 8);
-    m->bond.kind = FIPS_REKEY_BOND_Key;
-    m->bond.key = c->read.done.remote;
+    rk_bond_set(m, (fips_rekey_bond){.kind = FIPS_REKEY_BOND_Key, .key = c->read.done.remote});
     fips_rekey_ids ids = {0};
     ids.transport = env->transport;
     bool k = m->cur.present && !c->restart && !m->cur.k;
@@ -1358,8 +1362,7 @@ static void apply(fips_rekey *m, fips_instant now, change *c, fips_rekey_env *en
         rk_epoch(m, c->frame.slot)->recv = FIPS_REKEY_Here;
         break;
     case CH_OPEN:
-        m->bond.kind = FIPS_REKEY_BOND_Key;
-        m->bond.key = c->input.peer;
+        rk_bond_set(m, (fips_rekey_bond){.kind = FIPS_REKEY_BOND_Key, .key = c->input.peer});
         rk_start(m, now, env, out);
         break;
     case CH_DATA:

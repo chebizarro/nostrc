@@ -222,7 +222,7 @@ jobs:
           test -n "$channel"
           rustup toolchain install "$channel" --profile minimal
           cd upstream-fips
-          cargo "+$channel" build --locked --release --bin fips --bin fipsctl --example native-echo
+          cargo "+$channel" build --locked --release -p fips-mesh --bin fips --bin fipsctl --example native-echo
       - name: Verify the pinned interop binaries (including cache hits)
         env:
           PIN: ${{ steps.pin.outputs.pin }}
@@ -580,7 +580,7 @@ jobs:
           test -n "$channel"
           rustup toolchain install "$channel" --profile minimal
           cd upstream-fips
-          cargo "+$channel" build --locked --release --bin fips
+          cargo "+$channel" build --locked --release -p fips-mesh --bin fips
       - name: Install dependencies (Linux)
         run: |
           sudo apt-get update
@@ -690,7 +690,7 @@ jobs:
           test -n "$channel"
           rustup toolchain install "$channel" --profile minimal
           cd upstream-fips
-          cargo "+$channel" build --locked --release --bin fips
+          cargo "+$channel" build --locked --release -p fips-mesh --bin fips
       - name: Verify the Rust baseline pin
         env:
           PIN: ${{ steps.pin.outputs.pin }}

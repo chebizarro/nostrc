@@ -3,10 +3,13 @@
 from copy import deepcopy
 from types import SimpleNamespace
 import json
+from pathlib import Path
+import stat
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from udp_interop import Failure, MultiScenario, NotYet, Scenario, quantized_echo
+from udp_interop import Failure, MultiScenario, NotYet, Scenario, quantized_echo, rust_fixture_config
 
 
 def report(reason=None, probe_id=1, reports_seen=1):
@@ -25,6 +28,22 @@ def report(reason=None, probe_id=1, reports_seen=1):
                 'arith_failures': int(reason == 'bad_timestamp_echo')},
         'cleanup': {'session_created_and_torn_down': False},
     }
+
+
+class RustIdentityTest(unittest.TestCase):
+    def test_per_node_key_files_are_reused_only_with_the_same_identity(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            one = rust_fixture_config(root / "one.yaml", "1" * 64)
+            two = rust_fixture_config(root / "two.yaml", "2" * 64)
+            self.assertNotEqual(one.parent, two.parent)
+            for config, digit in ((one, "1"), (two, "2")):
+                key = config.with_name("fips.key")
+                self.assertEqual(key.read_text(), digit * 64 + "\n")
+                self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
+            self.assertEqual(rust_fixture_config(root / "one.yaml", "1" * 64), one)
+            with self.assertRaisesRegex(ValueError, "different identity"):
+                rust_fixture_config(root / "one.yaml", "2" * 64)
 
 
 class ProbeNode:

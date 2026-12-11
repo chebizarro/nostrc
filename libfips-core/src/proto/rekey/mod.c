@@ -62,7 +62,7 @@ static void init(fips_rekey *m, const fips_rekey_profile *p, fips_rekey_params p
     m->live = true;
     m->profile = p;
     m->params = params;
-    m->bond = bond;
+    rk_bond_set(m, bond);
     m->me = me;
     m->mem.link_since = now;
     m->mem.reachable = true;

@@ -28,7 +28,7 @@ import time
 
 sys.dont_write_bytecode = True  # never leave __pycache__ in the source tree
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from udp_interop import POLL, ControlError, NotYet, control  # noqa: E402 - deadline-bounded wait helpers
+from udp_interop import POLL, ControlError, NotYet, control, rust_fixture_config  # noqa: E402 - deadline-bounded wait helpers
 
 BOOTSTRAP_SECS = 300
 DESCRIPTOR_SECS = 300
@@ -280,9 +280,9 @@ def main():
 
         def rust_config(peer=None):
             peers = f"peers:\n  - npub: '{peer[0]}'\n    addresses: [{{transport: tor, addr: '{peer[1]}:443'}}]\n" if peer else ''
-            path = root / 'rust.yaml'
+            path = rust_fixture_config(root / 'rust.yaml', '2' * 64)
             path.write_text(f'''node:
-  identity: {{nsec: '{'2' * 64}', persistent: false}}
+  identity: {{persistent: true}}
   control: {{enabled: true, socket_path: '{r_sock}'}}
   native_api: {{enabled: false}}
 tun: {{enabled: false}}

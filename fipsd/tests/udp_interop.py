@@ -66,6 +66,23 @@ import threading
 import time
 import traceback
 
+def rust_fixture_config(config, secret):
+    """Give each Rust node its own test-only, mode-0600 key beside its YAML."""
+    directory = config.with_suffix("")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    key = directory / "fips.key"
+    try:
+        fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        # A restart in the same case must keep its original identity.
+        if key.read_text() != secret + "\n":
+            raise ValueError(f"Rust fixture reused with a different identity: {config}")
+    else:
+        with os.fdopen(fd, "w") as out:
+            out.write(secret + "\n")
+    return directory / config.name
+
+
 POLL = 0.1
 KILL_GRACE = 10  # seconds to reap a process group after SIGKILL
 SANITIZER_MARKERS = (b'AddressSanitizer', b'LeakSanitizer', b'ThreadSanitizer',
@@ -404,10 +421,10 @@ class Scenario:
         c_port, rust_port = reserve_port(af), reserve_port(af)
         r_sock, r_api, c_sock, c_api = (self.root / f'r{self.tag}.sock', self.root / f'r{self.tag}a.sock',
                                         self.root / f'c{self.tag}.sock', self.root / f'c{self.tag}a.sock')
-        rust_config = self.root / f'rust-{self.tag}.yaml'
+        rust_config = rust_fixture_config(self.root / f'rust-{self.tag}.yaml', '2' * 64)
         rust_config.write_text(f'''
 node:
-  identity: {{nsec: '{'2' * 64}', persistent: false}}
+  identity: {{persistent: true}}
   control: {{enabled: true, socket_path: '{r_sock}'}}
   native_api: {{enabled: true, socket_path: '{r_api}'}}
   rekey: {{after_secs: {self.args.rekey_after_secs}}}
@@ -960,9 +977,14 @@ class MultiScenario(Scenario):
             port = reserve_port(af)
             sock, api = self.root / f'm{i}.sock', self.root / f'a{i}.sock'
             config = self.root / f'm{i}.yaml'
+            secret = str(i + 1) * 64
+            identity = f"nsec: '{secret}', persistent: false"
+            if role == 'rust':
+                config = rust_fixture_config(config, secret)
+                identity = 'persistent: true'
             config.write_text(f"""
 node:
-  identity: {{nsec: '{str(i + 1) * 64}', persistent: false}}
+  identity: {{{identity}}}
   control: {{enabled: true, socket_path: '{sock}'}}
   native_api: {{enabled: true, socket_path: '{api}'}}
 tun: {{enabled: false}}

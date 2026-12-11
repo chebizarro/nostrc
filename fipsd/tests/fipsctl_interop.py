@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fipsctl_e2e as e2e  # noqa: E402
 from fipsctl_e2e import (Client, Failure, Node, ReplayProxy, await_ready, check_probe, fail_with_state,  # noqa: E402
                          link, load_json, local_commands, pretty, shape, wait)
-from udp_interop import Daemon, reserve_port  # noqa: E402
+from udp_interop import Daemon, reserve_port, rust_fixture_config  # noqa: E402
 
 # Durations and timing figures differ between two runs of the same probe, and
 # the target block names the key each run was given.
@@ -30,10 +30,10 @@ TARGET = re.compile(r'^(probe |  npub       |  node_addr  |  ipv6       ).*$', r
 
 
 def rust_config(root, name, socket_path, port, nsec):
-    path = root / f'{name}.yaml'
+    path = rust_fixture_config(root / f'{name}.yaml', nsec)
     path.write_text(f'''
 node:
-  identity: {{nsec: '{nsec}', persistent: false}}
+  identity: {{persistent: true}}
   control: {{enabled: true, socket_path: '{socket_path}'}}
   native_api: {{enabled: false}}
   path: {{enabled: true}}
@@ -133,12 +133,12 @@ def main():
     rust_client = args.rust_fipsctl or os.environ.get('FIPSD_FIPSCTL_EXECUTABLE', '')
     if not rust_client:
         cargo = shutil.which('cargo')
-        manifest = Path(args.upstream) / 'Cargo.toml' if args.upstream else None
+        manifest = Path(args.upstream).resolve() / 'Cargo.toml' if args.upstream else None
         if not cargo or not manifest or not manifest.is_file() or not args.cargo_target:
             print('SKIP: set FIPSD_FIPSCTL_EXECUTABLE, or FIPSD_UPSTREAM_CONTROL_DIR for a cargo build of the pinned fipsctl')
             return 77
-        subprocess.run([cargo, 'build', '--locked', '--release', '--bin', 'fipsctl', '--manifest-path', str(manifest)],
-                       env=dict(env, CARGO_TARGET_DIR=args.cargo_target), cwd=root, check=True)
+        subprocess.run([cargo, 'build', '--locked', '--release', '-p', 'fips-mesh', '--bin', 'fipsctl', '--manifest-path', str(manifest)],
+                       env=dict(env, CARGO_TARGET_DIR=args.cargo_target), cwd=manifest.parent, check=True)
         rust_client = str(Path(args.cargo_target) / 'release' / 'fipsctl')
     if not Path(rust_client).is_file():
         print(f'SKIP: no Rust fipsctl at {rust_client}')
