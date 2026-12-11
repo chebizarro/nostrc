@@ -19,12 +19,9 @@ p.add_argument('--runner', required=True)
 p.add_argument('--unit', required=True)
 p.add_argument('--jobs', type=int, default=min(4, os.cpu_count() or 1),
                help='mutants run concurrently (each is its own process); results print in catalog order')
-mode = p.add_mutually_exclusive_group()
-mode.add_argument('--baseline-only', action='store_true',
-                  help='check the catalog and both unmutated executables, then stop (the CTest fixture setup)')
-mode.add_argument('--shard', metavar='K/N',
-                  help='after the catalog check, sweep only catalog positions i with i %% N == K-1; '
-                       'shards 1..N together cover every mutant exactly once')
+p.add_argument('--shard', metavar='K/N',
+               help='after the catalog check and both unmutated runs, sweep only catalog positions i '
+                    'with i %% N == K-1; shards 1..N together cover every mutant exactly once')
 a = p.parse_args()
 shard = None
 if a.shard:
@@ -49,14 +46,10 @@ known = set(json.loads((core / 'tests/settle_fault_origins.json').read_text())['
 names = positive([a.runner, '--list-faults']).splitlines()
 assert names and len(set(names)) == len(names) and set(names) <= known
 assert positive([a.unit, '--list-faults']).splitlines() == names
-# A shard runs under the baseline fixture (FIXTURES_REQUIRED), which already
-# proved both unmutated executables pass; every other mode proves it here.
-if not shard:
-    positive([a.runner])
-    positive([a.unit])
-if a.baseline_only:
-    print(f'catalog checked; both unmutated baselines passed; {len(names)} mutations listed for the shards')
-    sys.exit(0)
+# Every shard proves both unmutated executables itself, so no shard's kills
+# rest on another test having run.
+positive([a.runner])
+positive([a.unit])
 total = len(names)
 if shard:
     names = names[shard[0] - 1::shard[1]]

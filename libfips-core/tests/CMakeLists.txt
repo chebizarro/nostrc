@@ -570,10 +570,10 @@ apply_sanitizers(fips_core_settle_test)
 add_test(NAME FipsCoreSettleTest COMMAND fips_core_settle_test)
 set_tests_properties(FipsCoreSettleTest PROPERTIES TIMEOUT 30 LABELS "fips;unit")
 nostrc_describe_test(FipsCoreSettleTest OWNER libfips-core TARGETS fips_core_settle_test)
-# The mutation sweep: one fixture proves the catalog and both unmutated
-# executables, then FIPS_SETTLE_FAULT_SHARDS strided shards (catalog position
-# i goes to shard i % N + 1) kill every mutant between them, each inside its
-# own budget. A 3-core hosted TSan runner cannot sweep all 128 in one 120 s
+# The mutation sweep as FIPS_SETTLE_FAULT_SHARDS strided shards (catalog
+# position i goes to shard i % N + 1): each checks the catalog and both
+# unmutated executables itself, then must kill every mutant in its slice, inside
+# its own budget. A 3-core hosted TSan runner cannot sweep all 128 in one 120 s
 # test; sharding splits the work without dropping a mutant.
 set(FIPS_SETTLE_FAULT_SHARDS 4)
 set(settle_faults_command "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_settle_faults.py"
@@ -582,15 +582,10 @@ set(settle_faults_inputs "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_settle_faults.
   "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_settle_faults.py"
   "${CMAKE_CURRENT_SOURCE_DIR}/settle_fault_origins.json"
   "${CMAKE_CURRENT_SOURCE_DIR}/vectors/settle.json")
-add_test(NAME FipsSettleFaultsBaseline COMMAND ${settle_faults_command} --baseline-only)
-set_tests_properties(FipsSettleFaultsBaseline PROPERTIES TIMEOUT 60 FIXTURES_SETUP FipsSettleFaults
-  LABELS "fips;unit;mutation")
-nostrc_describe_test(FipsSettleFaultsBaseline OWNER libfips-core TARGETS fips_core_settle_test fips_diff_settle
-  INPUTS ${settle_faults_inputs})
 foreach(shard RANGE 1 ${FIPS_SETTLE_FAULT_SHARDS})
   set(name FipsSettleFaultsShard${shard}of${FIPS_SETTLE_FAULT_SHARDS})
   add_test(NAME ${name} COMMAND ${settle_faults_command} --shard ${shard}/${FIPS_SETTLE_FAULT_SHARDS})
-  set_tests_properties(${name} PROPERTIES TIMEOUT 120 PROCESSORS 4 FIXTURES_REQUIRED FipsSettleFaults
+  set_tests_properties(${name} PROPERTIES TIMEOUT 120 PROCESSORS 4
     LABELS "fips;unit;mutation")
   nostrc_describe_test(${name} OWNER libfips-core TARGETS fips_core_settle_test fips_diff_settle
     INPUTS ${settle_faults_inputs})
