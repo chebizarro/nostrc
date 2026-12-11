@@ -66,6 +66,23 @@ import threading
 import time
 import traceback
 
+def rust_fixture_config(config, secret):
+    """Give each Rust node its own test-only, mode-0600 key beside its YAML."""
+    directory = config.with_suffix("")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    key = directory / "fips.key"
+    try:
+        fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        # A restart in the same case must keep its original identity.
+        if key.read_text() != secret + "\n":
+            raise ValueError(f"Rust fixture reused with a different identity: {config}")
+    else:
+        with os.fdopen(fd, "w") as out:
+            out.write(secret + "\n")
+    return directory / config.name
+
+
 POLL = 0.1
 KILL_GRACE = 10  # seconds to reap a process group after SIGKILL
 SANITIZER_MARKERS = (b'AddressSanitizer', b'LeakSanitizer', b'ThreadSanitizer',
@@ -355,6 +372,7 @@ class Scenario:
         self.rust_received = []  # every datagram the Rust daemon's flows received through fipsd
         self.reply_payload = b'nostrc fipsd -> fips (rust) via libfipsnative'
         self.tool = None
+        self.rust_listener = None
         self.echo = None
 
     # -- infrastructure -----------------------------------------------------
@@ -404,10 +422,10 @@ class Scenario:
         c_port, rust_port = reserve_port(af), reserve_port(af)
         r_sock, r_api, c_sock, c_api = (self.root / f'r{self.tag}.sock', self.root / f'r{self.tag}a.sock',
                                         self.root / f'c{self.tag}.sock', self.root / f'c{self.tag}a.sock')
-        rust_config = self.root / f'rust-{self.tag}.yaml'
+        rust_config = rust_fixture_config(self.root / f'rust-{self.tag}.yaml', '2' * 64)
         rust_config.write_text(f'''
 node:
-  identity: {{nsec: '{'2' * 64}', persistent: false}}
+  identity: {{persistent: true}}
   control: {{enabled: true, socket_path: '{r_sock}'}}
   native_api: {{enabled: true, socket_path: '{r_api}'}}
   rekey: {{after_secs: {self.args.rekey_after_secs}}}
@@ -842,6 +860,29 @@ transports:
             if status['peer_count'] != 1 or status['session_count'] != 1 or status['link_count'] != 1:
                 raise Failure(f'{node.name} show_status after rekey: {status}')
 
+    def native_clients_bidirectional(self):
+        # Exercise the shipped C setup code (both connect and listen) on both
+        # daemons. Earlier checks deliberately exercise the upstream request shape.
+        self.rust_listener = Daemon('c-client-on-rust',
+            [self.args.native_tool, 'serve', str(self.api_path), str(self.args.remote_port),
+             self.reply_payload.hex()], self.env, self.root)
+        self.rust_listener.await_log(f'holding port {self.args.remote_port}',
+                                     time.monotonic() + self.args.session_timeout)
+        for source, source_path, target, listener in (
+            ('c', self.c_api_path, 'rust', self.rust_listener),
+            ('rust', self.api_path, 'c', self.tool),
+        ):
+            payload = f'libfipsnative on {source}'.encode().hex()
+            result = subprocess.run(
+                [self.args.native_tool, 'send', str(source_path), self.nodes[target].npub,
+                 str(self.args.remote_port), payload, str(int(self.args.session_timeout * 1000))],
+                env=self.env, cwd=self.root, capture_output=True, text=True,
+                timeout=self.args.session_timeout + 10)
+            if result.returncode or f'received {self.reply_payload.hex()}' not in result.stdout.splitlines():
+                raise Failure(f'libfipsnative {source}->{target}: {result}')
+            listener.await_log(f'received {payload}', time.monotonic() + self.args.session_timeout)
+            self.note(f'libfipsnative {source}->{target}: datagram and reply passed')
+
     # -- 6. shutdown ------------------------------------------------------------
     def shutdown(self):
         """Stop every helper and daemon, whatever fails: never raises a test failure."""
@@ -851,7 +892,7 @@ transports:
                 self.flow.close()
             except OSError as e:
                 failures.append(f'closing the native flow: {e}')
-        for helper in (self.tool, self.echo):
+        for helper in (self.tool, self.echo, self.rust_listener):
             if not helper:
                 continue
             try:
@@ -892,6 +933,7 @@ transports:
             self.tree_and_filters()
             self.session_and_datagrams()
             self.rekey()
+            self.native_clients_bidirectional()
         except Exception:
             self.snapshot_failure()
             raise
@@ -960,9 +1002,14 @@ class MultiScenario(Scenario):
             port = reserve_port(af)
             sock, api = self.root / f'm{i}.sock', self.root / f'a{i}.sock'
             config = self.root / f'm{i}.yaml'
+            secret = str(i + 1) * 64
+            identity = f"nsec: '{secret}', persistent: false"
+            if role == 'rust':
+                config = rust_fixture_config(config, secret)
+                identity = 'persistent: true'
             config.write_text(f"""
 node:
-  identity: {{nsec: '{str(i + 1) * 64}', persistent: false}}
+  identity: {{{identity}}}
   control: {{enabled: true, socket_path: '{sock}'}}
   native_api: {{enabled: true, socket_path: '{api}'}}
 tun: {{enabled: false}}

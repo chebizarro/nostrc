@@ -3,8 +3,9 @@ mod noise;
 mod nostr;
 mod proto;
 mod rekey;
-mod support;
+#[cfg(feature = "settle")]
 mod settle;
+mod support;
 
 use fips_core::identity::sha256;
 use serde_json::{Value, json};
@@ -15,7 +16,7 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const PIN: &str = "64f5b4d482cfe14abad108ffc2d92128f7658311";
+const PIN: &str = "6e44e88b7f89cceea36f8c02e9b4d1baa1882801";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SEEDS: [u64; 3] = [0, 0x0123_4567_89ab_cdef, u64::MAX];
 const EPOCH: [u8; 8] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
@@ -52,6 +53,7 @@ fn export(out: &Path) -> Result<()> {
         }
     }
     fs::create_dir_all(out)?;
+    #[cfg(feature = "settle")]
     settle::export(out)?;
     // Deterministic context blinding, not OS entropy. Does not change signatures.
     assert!(fips_core::identity::init_secp(&[0x42; 32]));

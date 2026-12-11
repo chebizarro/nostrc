@@ -35,6 +35,10 @@ void rk_cycle_end(fips_rekey *m, fips_rekey_abandon why, fips_rekey_close closed
                   fips_rekey_outputs *out);
 void rk_pending_record(fips_rekey *m);
 void rk_cycle_clear(fips_rekey_cycle *c);
+static inline void rk_bond_set(fips_rekey *m, fips_rekey_bond bond) {
+    m->bond = bond;
+    m->peer_addr = fips_rekey_bond_addr(&bond);
+}
 void rk_start(fips_rekey *m, fips_instant now, fips_rekey_env *env, fips_rekey_outputs *out);
 size_t rk_cand_find(const fips_rekey_candidates *c, const uint8_t *msg, size_t len);
 bool rk_cand_room(const fips_rekey_candidates *c, const fips_rekey_profile *p,

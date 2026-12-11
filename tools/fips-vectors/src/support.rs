@@ -1,4 +1,4 @@
-//! Adapters transcribed from MIT-licensed jmcorgan/fips core/src/testutil.rs
+//! Adapters transcribed from MIT-licensed jmcorgan/fips crates/fips-core/src/testutil.rs
 //! at PIN. Upstream keeps these private under cfg(test), NOT test-hooks.
 //! Copyright (c) 2026 Johnathan Corgan; see ../LICENSE.upstream.
 use fips_core::{entropy::EntropySource, identity, time};
@@ -79,5 +79,11 @@ impl time::Clock for TestClock {
     type Instant = TestInstant;
     fn now(&self) -> TestInstant {
         self.0.get()
+    }
+}
+
+impl<const B: u8> fips_core_archived::entropy::EntropySource for FixedEntropy<B> {
+    fn fill(out: &mut [u8]) {
+        out.fill(B);
     }
 }

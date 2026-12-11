@@ -1,7 +1,7 @@
 use crate::{Exporter, Result, SEEDS, support::*};
-use fips_core::{
-    entropy::EntropySource,
-    identity::*,
+use fips_core::{entropy::EntropySource, identity::*};
+use fips_core_archived::{
+    identity::{AuthChallenge, Identity as ArchivedIdentity},
     proto::{
         Error,
         codec::{Reader, Writer},
@@ -48,13 +48,21 @@ pub fn entropy(e: &Exporter<'_>) -> Result<()> {
     e.finish(json!(cases), &[])
 }
 
+// Fixture producer for contracts no longer exported by the current Rust crate.
+const ARCHIVED: &str = "64f5b4d482cfe14abad108ffc2d92128f7658311";
+
 pub fn identity(e: &Exporter<'_>) -> Result<()> {
+    assert!(fips_core_archived::identity::init_secp(&[0x42; 32]));
     let mut cases = Vec::new();
     for (i, seed) in SEEDS.into_iter().enumerate() {
         let id = Identity::<FixedEntropy<0x5a>>::from_keypair(seeded_keypair(seed));
+        let archived = ArchivedIdentity::<FixedEntropy<0x5a>>::from_keypair(seeded_keypair(seed));
         let challenge = AuthChallenge::<FixedEntropy<0xa5>>::generate();
-        let response = id.sign_challenge(challenge.as_bytes(), 1_700_000_000);
-        assert_eq!(challenge.verify(&response)?, *id.node_addr());
+        let response = archived.sign_challenge(challenge.as_bytes(), 1_700_000_000);
+        assert_eq!(
+            challenge.verify(&response)?.as_bytes(),
+            id.node_addr().as_bytes()
+        );
         let nsec = encode_nsec(&id.keypair().secret_key());
         assert_eq!(decode_npub(&id.npub())?, id.pubkey());
         assert_eq!(decode_nsec(&nsec)?, id.keypair().secret_key());
@@ -65,7 +73,7 @@ pub fn identity(e: &Exporter<'_>) -> Result<()> {
             "xonly_pubkey":hex::encode(id.pubkey().serialize()), "npub":id.npub(), "nsec":nsec,
             "node_addr":hex::encode(id.node_addr().as_bytes()),
             "ipv6_bytes":hex::encode(id.address().as_bytes()), "ipv6":id.address().to_ipv6().to_string(),
-            "auth":{"challenge":e.bytes(&format!("{i}-challenge"), challenge.as_bytes())?,
+            "auth":{"source_pin":ARCHIVED,"challenge":e.bytes(&format!("{i}-challenge"), challenge.as_bytes())?,
                 "timestamp":response.timestamp, "aux_entropy_byte":0x5a,
                 "signature":e.bytes(&format!("{i}-signature"), response.signature.as_ref())?,
                 "verified_node_addr":hex::encode(challenge.verify(&response)?.as_bytes()),
@@ -74,14 +82,23 @@ pub fn identity(e: &Exporter<'_>) -> Result<()> {
     e.finish(json!(cases), &[])
 }
 
-pub fn error(e: Error) -> Value {
+pub fn error(e: fips_core::proto::Error) -> Value {
     match e {
-        Error::MessageTooShort { expected, got } => {
+        fips_core::proto::Error::MessageTooShort { expected, got } => {
             json!({"variant":"MessageTooShort", "expected":expected, "got":got})
         }
         other => json!({"debug":format!("{other:?}")}),
     }
 }
+fn archived_error(e: Error) -> Value {
+    match e {
+        Error::MessageTooShort { expected, got } => json!({
+            "variant":"MessageTooShort", "expected":expected, "got":got
+        }),
+        other => json!({"debug":format!("{other:?}")}),
+    }
+}
+
 pub fn codec(e: &Exporter<'_>) -> Result<()> {
     let mut cases = Vec::new();
     for (kind, width, value) in [
@@ -126,7 +143,8 @@ pub fn codec(e: &Exporter<'_>) -> Result<()> {
             assert!(
                 matches!(err, Error::MessageTooShort {expected, got} if expected == width && got == len)
             );
-            truncations.push(json!({"input_hex":hex::encode(&wire[..len]),"error":error(err)}));
+            truncations
+                .push(json!({"input_hex":hex::encode(&wire[..len]),"error":archived_error(err)}));
         }
         cases.push(json!({"kind":kind,"value":value,"bytes":e.bytes(&format!("{kind}-{value:x}"), &wire)?,"truncations":truncations}));
     }
@@ -152,7 +170,7 @@ pub fn codec(e: &Exporter<'_>) -> Result<()> {
             } else {
                 r.read_bytes(data.len()).unwrap_err()
             };
-            errors.push(json!({"input_hex":hex::encode(&wire[..len]),"error":error(err)}));
+            errors.push(json!({"input_hex":hex::encode(&wire[..len]),"error":archived_error(err)}));
         }
         cases.push(json!({"kind":name,"bytes":e.bytes(name,&wire)?,"truncations":errors}));
     }
@@ -169,6 +187,11 @@ pub fn codec(e: &Exporter<'_>) -> Result<()> {
     ));
     cases.push(json!({"kind":"cursor", "input_hex":"01020304", "advance":1,
         "position":r.position(),"remaining":r.remaining(),"rest_hex":hex::encode(r.rest()),
-        "require_3":"Ok", "require_4":error(err)}));
-    e.finish(json!(cases), &[])
+        "require_3":"Ok", "require_4":archived_error(err)}));
+    e.finish(
+        json!(cases),
+        &[&format!(
+            "Private codec primitives: captured from {ARCHIVED}; wire encoders use the current pin."
+        )],
+    )
 }

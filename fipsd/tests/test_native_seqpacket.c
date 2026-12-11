@@ -243,11 +243,22 @@ static void test_fdpass_in_a_runtime(void)
 }
 
 /* ---- client/mod.rs and codec.rs: the C client against a fake daemon ------- */
-typedef struct fake { int fd, pass; const char *reply; char command[512]; ssize_t after; bool close_after; } fake;
+typedef struct fake {
+    int fd, pass;
+    const char *reply, *first_refusal;
+    char command[512], retry[512];
+    ssize_t after;
+    bool close_after;
+} fake;
 static void *fake_daemon(void *arg)
 {
     fake *f = arg;
     read_line(f->fd, f->command, sizeof f->command);
+    if (f->first_refusal) {
+        CHECK(send_fd(f->fd, f->first_refusal, strlen(f->first_refusal), -1) ==
+              (ssize_t)strlen(f->first_refusal));
+        read_line(f->fd, f->retry, sizeof f->retry);
+    }
     if (f->reply) CHECK(send_fd(f->fd, f->reply, strlen(f->reply), f->pass) == (ssize_t)strlen(f->reply));
     if (f->close_after) { close(f->fd); return NULL; }
     /* The connection must be gone once setup has returned. */
@@ -325,7 +336,7 @@ static void test_connect_returns_a_stream_and_closes_the_connection(void)
     CHECK(strstr(f.command, "\"command\":\"connect\"") && strstr(f.command, PEER) && strstr(f.command, "\"local_port\":0"));
     /* Framing is asked for where the datagram pair would drop a slow reader;
      * this daemon answered with its datagram pair, so datagrams are what the
-     * stream carries (the upstream daemon's answer, which ignores the field). */
+     * stream carries (the legacy upstream daemon's answer). */
     CHECK(!strstr(f.command, "\"framing\":\"stream\"") == !FIPSD_NATIVE_STREAM_FRAMING);
     CHECK(f.after == 0); /* the RPC connection was closed */
     char text[FIPS_NATIVE_ADDR_CAPACITY], want[FIPS_NATIVE_ADDR_CAPACITY];
@@ -355,6 +366,60 @@ static void test_bind_keeps_the_listener_and_reports_the_port(void)
     CHECK(send(pair[0], "alive", 5, 0) == 5);
     char buf[8]; CHECK(recv(fips_native_listener_fd(listener), buf, sizeof buf, 0) == 5);
     fips_native_listener_close(listener); close(pair[0]);
+}
+static void test_strict_rust_framing_refusal(void)
+{
+    if (!FIPSD_NATIVE_STREAM_FRAMING) return;
+    const char *listen_denied = "{\"status\":\"error\",\"data\":{\"errno\":\"EINVAL\"},"
+        "\"message\":\"invalid params for 'listen': unknown field `framing`, expected `local_port`\"}\n";
+    const char *connect_denied = "{\"status\":\"error\",\"data\":{\"errno\":\"EINVAL\"},"
+        "\"message\":\"invalid params for 'connect': unknown field `framing`, expected one of "
+        "`peer`, `remote_port`, `local_port`\"}\n";
+    for (unsigned kind = 0; kind < 3; ++kind) {
+        int conn[2], pair[2];
+        stream_pair(conn); bounded(conn[1]);
+        CHECK(fipsd_native_pair(pair) == 0);
+        fake f = {.fd = conn[0], .pass = kind == 2 ? -1 : pair[1],
+                  .first_refusal = kind == 1 ? connect_denied : listen_denied,
+                  .reply = kind == 1 ? CONNECT_REPLY : kind == 2 ? listen_denied : LISTEN_REPLY};
+        pthread_t thread; CHECK(pthread_create(&thread, NULL, fake_daemon, &f) == 0);
+        fips_native_listener *listener = NULL;
+        fips_native_stream *flow = NULL;
+        fips_native_addr peer = addr_of(PEER, 4242);
+        if (kind == 1) CHECK(fips_native__connect_on(conn[1], 1234, &peer, &flow) == 0 && flow);
+        else if (kind == 0) CHECK(fips_native__listen_on(conn[1], 4242, &listener) == 0 && listener);
+        else CHECK(fips_native__listen_on(conn[1], 4242, &listener) == -EINVAL && !listener);
+        CHECK(pthread_join(thread, NULL) == 0);
+        const char *extension = "\"framing\":\"stream\",";
+        char *field = strstr(f.command, extension);
+        CHECK(field && !strstr(f.retry, extension));
+        memmove(field, field + strlen(extension), strlen(field + strlen(extension)) + 1);
+        CHECK(!strcmp(f.command, f.retry) && f.after == 0);
+        if (flow) fips_native_stream_close(flow);
+        if (listener) fips_native_listener_close(listener);
+        if (kind == 2) close(pair[1]);
+        close(pair[0]);
+    }
+
+    /* Wrong field, unrelated EINVAL, or an attached descriptor: no fallback. */
+    const char *errors[] = {
+        "{\"status\":\"error\",\"data\":{\"errno\":\"EINVAL\"},\"message\":\"invalid port\"}\n",
+        "{\"status\":\"error\",\"data\":{\"errno\":\"EINVAL\"},"
+            "\"message\":\"invalid params for 'listen': unknown field `other`, expected `local_port`\"}\n",
+        listen_denied,
+    };
+    for (size_t i = 0; i < sizeof errors / sizeof errors[0]; ++i) {
+        int conn[2], pair[2];
+        stream_pair(conn); bounded(conn[1]);
+        CHECK(fipsd_native_pair(pair) == 0);
+        fake f = {.fd = conn[0], .pass = i == 2 ? pair[1] : -1, .reply = errors[i]};
+        pthread_t thread; CHECK(pthread_create(&thread, NULL, fake_daemon, &f) == 0);
+        fips_native_listener *listener = NULL;
+        CHECK(fips_native__listen_on(conn[1], 4242, &listener) == -EINVAL && !listener);
+        CHECK(pthread_join(thread, NULL) == 0 && f.after == 0);
+        if (i != 2) close(pair[1]);
+        close(pair[0]);
+    }
 }
 static void test_setup_refusals_and_deadlines(void)
 {
@@ -709,6 +774,7 @@ int main(void)
     test_connect_returns_a_stream_and_closes_the_connection();
     test_bind_keeps_the_listener_and_reports_the_port();
     test_setup_refusals_and_deadlines();
+    test_strict_rust_framing_refusal();
     test_a_descriptor_lands_on_the_line_the_read_completed();
     test_flows();
     test_frame_parser();

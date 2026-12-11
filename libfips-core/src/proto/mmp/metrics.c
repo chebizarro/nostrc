@@ -25,8 +25,14 @@ bool fips_mmp_metrics_process_receiver_report(fips_mmp_metrics *s, const fips_mm
     }
     if (rr->timestamp_echo) {
         uint64_t done=(uint64_t)rr->timestamp_echo+rr->dwell_time;
-        if (done>UINT32_MAX || done>timestamp) { ++s->rtt_arith_fail; log->kind=FIPS_MMP_RrInvalidRtt; }
-        else {
+        if (done > UINT32_MAX || done > (uint64_t)timestamp + 1u) {
+            ++s->rtt_arith_fail;
+            log->kind=FIPS_MMP_RrInvalidRtt;
+        } else if (done > timestamp) {
+            /* Independent whole-ms truncation can produce an honest -1 ms. */
+            ++s->rtt_zero;
+            log->kind=FIPS_MMP_RrInvalidRtt;
+        } else {
             uint32_t rtt=timestamp-(uint32_t)done;
             if (!rtt) { ++s->rtt_zero; log->kind=FIPS_MMP_RrInvalidRtt; }
             else {

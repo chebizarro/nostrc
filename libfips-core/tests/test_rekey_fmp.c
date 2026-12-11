@@ -467,8 +467,20 @@ static void young_and_off_link_msg1_rows(void) {
     rk_test_recv(&b, 41000, &fresh);
     assert(VIEW(&b).cycle == FIPS_REKEY_PendR);
     rk_test_packet later = rk_test_fresh(&a.local, &b.local, 105);
+    fips_rekey_epoch_tag prior = VIEW(&b).pending.tag;
+    b.local.fail = true;
     rk_test_recv(&b, 42000, &later);
-    assert(rk_test_rejected(&b, FIPS_REKEY_REASON_PendingHeld));
+    assert(rk_test_rejected(&b, FIPS_REKEY_REASON_HandshakeWrite));
+    assert(VIEW(&b).pending.tag == prior && b.allocated == 2);
+    b.local.fail = false;
+    rk_test_recv(&b, 42001, &later);
+    assert(rk_test_abandoned(&b, FIPS_REKEY_ABANDON_Displaced) &&
+           sends(&b, FIPS_REKEY_MSG_Msg2));
+    assert(VIEW(&b).pending.present && VIEW(&b).pending.tag != prior && b.allocated == 2);
+    rk_test_recv(&b, 42002, &fresh);
+    assert(rk_test_rejected(&b, FIPS_REKEY_REASON_PendingHeld) && !sends(&b, FIPS_REKEY_MSG_Msg2));
+    rk_test_recv(&b, 42003, &later);
+    assert(sends(&b, FIPS_REKEY_MSG_Msg2));
 }
 static void index_exhaustion_and_start_failure(void) {
     pair(&rk_test_ik);

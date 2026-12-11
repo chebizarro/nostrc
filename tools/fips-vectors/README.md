@@ -3,7 +3,7 @@
 Test-only, standalone binary crate for `nostrc-s50dj.2`. It calls the real
 `fips-core` protocol/identity/crypto implementations from
 <https://github.com/jmcorgan/fips> at
-`64f5b4d482cfe14abad108ffc2d92128f7658311`, with **`test-hooks` and `ring`**.
+`6e44e88b7f89cceea36f8c02e9b4d1baa1882801`, with **`test-hooks` and `ring`**.
 It is not part of nostrc's shipped build and is not a C implementation or FFI.
 All keys, signatures, epochs and entropy here are public **test fixtures**;
 never use them in a deployment.
@@ -63,7 +63,7 @@ not a promised Rust parser format; use typed inputs and binary/hex fields.
 | `noise` | Full IK (2 messages) and XK (3 messages), both roles' per-step progress/h and final h; seeded keypairs 0/1, one shared sequential entropy stream per pattern (IK seed 494b, XK seed 584b), fixed startup epoch `0123456789abcdef`. Eight frames **per direction per pattern** (32 total), alternating empty/nonempty AAD, opened at the peer, replay failures, corrupted frames at the correct unused counters followed by successful original frames (failed auth does not consume the counter). ReplayWindow has 16 accept/reject steps including stale/window-boundary counters. |
 | `proto` | 25 cases: coordinate/absent coordinate, bloom bits/announce, signed parent declaration/tree announce, lookup request/response, link and session sender/receiver reports, MTU notification, path probe/ack/close (52/53/54), disconnect, real IK-framed FMP msg1/msg2, real XK FSP setup/ack/msg3, authenticated FSP/FMP frames and their encapsulated session datagram. Includes decoder offsets, empty-input errors, all 12 link catalog and 5 session catalog values, core framing constants and a payload-limit example. |
 | `rekey-legacy` | Twelve real current-node versus upstream legacy-model rotations: FMP/IK and FSP/XK, each initiated by the current node and by the legacy peer, for V050 (shared 0.5.0/0.5.1 model), V052 and V053. Four traces per model, 792 total current-node events, authenticated data both ways, cutover and old-key drain. Captured separately with the test-only upstream patch below. |
-| `nostr` | Four verbatim deployed v0.44 captures from the root crate: advert 37195, inbox 10050, offer/answer 21059; real fips-mesh payload parsing, signature verification and NIP-44 unwrapping. |
+| `nostr` | Four verbatim deployed v0.44 captures from the upstream mesh crate: advert 37195, inbox 10050, offer/answer 21059; real fips-mesh payload parsing, signature verification and NIP-44 unwrapping. |
 | `rekey` | One real two-peer FSP/XK rekey: established sessions from the Noise fixture, default Params::fsp, forced start, Setup/Ack/Msg3, sealed prompts, evidence-based cutover, data both ways, scheduled polls and old-key drain. 16 state-after-event records, initial/final states, actions, exact authenticated plaintext delivery assertions and raw emitted messages/frames. No loss or randomized scheduling. |
 
 Most encoded proto cases are immediately decoded and re-encoded with equality
@@ -95,7 +95,7 @@ are now the authoritative regeneration source (C consumer work is s50dj.3).
   node limiter tests and 22 stats-history tests plus capacity/eviction edges;
   these are unit-test ports, not differential oracle evidence.
 
-- Upstream `core/src/testutil.rs` is **private `cfg(test)`**, not exported by
+- Upstream `crates/fips-core/src/testutil.rs` is **private `cfg(test)`**, not exported by
   `test-hooks`. `src/support.rs` transcribes its SplitMix64, SeededEntropy,
   FixedEntropy, seeded_keypair and millisecond TestClock adapters at the pin.
   Protocol computation and key derivation use the git dependency; we do not
@@ -178,14 +178,25 @@ ordered Bind/Unbind/Release effects are also compared. Initial/final state array
 contain just the current node: the legacy model is the oracle peer, **not** a
 second instance of the current machine. C replay needs no Rust runtime.
 
+## Historical API fixtures
+
+The current oracle is used for the daemon and wire encoders. The alias
+`fips-core-archived` exists only for the C compatibility vectors of Rust's
+removed fips-auth-v1 API (`identity.auth.source_pin`) and now-private,
+source-identical codec primitives (`codec.gaps`). Their producer isn't moved
+by bumping the main pin; remove it only when those C compatibility contracts
+are retired or a new in-tree upstream capture replaces them.
+
 ## Regeneration / pin bump
 
 Start with `scripts/fips-upstream-bump.sh` from the repository root (see
 `libfips-core/UPSTREAM.md` for the full clone/rehearsal/build commands). It copies
 this crate into worktree-local scratch, changes only that copy's Cargo rev,
-lockfile source and `src/main.rs` PIN, resolves candidate dependencies when the
-pin changes, exports twice, captures legacy twice, and compares all eight
-families without overwriting the baseline. `--keep` retains the reported vector
+and `src/main.rs` PIN, resolves candidate dependencies in the scratch lockfile
+when the pin changes, exports twice, captures legacy twice, and compares all
+families without overwriting the baseline. When qualifying only the non-settle
+families, pass `--non-settle`; this explicitly omits `settle.json` and does
+not qualify the complete pin. `--keep` retains the reported vector
 root for the separate C sweep; otherwise scratch is removed even on failure.
 The same pin needs no source/provenance/patch rename. A future candidate needs a
 reviewed candidate-stamped legacy patch (`--legacy-patch /absolute/patch`).
@@ -238,10 +249,10 @@ A new pin changes provenance even when wire bytes do not: review the saved
 
 ## Nostr rendezvous family (`nostrc-8hvs6.1`)
 
-`nostr.json` adds the root crate's four deployed v0.44 signed captures to the
+`nostr.json` adds the mesh crate's four deployed v0.44 signed captures to the
 ordinary deterministic export and hash/sidecar tests. `fips-mesh` is a git
 dependency at the same full pin (compile-only, no service startup); its public
-payload types parse the advert, offer and answer. Direct `nostr = 0.44.8`
+payload types parse the advert, offer and answer. Direct `nostr = 0.45.7` (kept at the upstream locked version)
 verifies all four signatures and decrypts the seal/rumor layers. The private
 `cfg(test)` fixture helpers are not callable from a dependency: captures under
 `fixtures/nostr/v044` are **verbatim transcription**, not freshly generated
@@ -249,5 +260,5 @@ randomized events. See `fixtures/nostr/README.md` for file/line provenance and
 licensing. Exact captured bytes and decrypted canonical payloads have binary
 sidecars; URL normalization/equality cases use real `RelayUrl`. This is the
 seventh ordinary JSON family; existing six families are unchanged. No version
-bump: test-only tooling, still 0.1.0. The root dependency is intentionally
+bump: test-only tooling, still 0.1.0. The mesh dependency is intentionally
 heavy; Cargo never runs a daemon or opens relay connections for this export.

@@ -20,7 +20,7 @@ import tempfile
 import time
 import threading
 
-from udp_interop import Daemon, Node, Failure, ControlError, NativeFlow, reserve_port
+from udp_interop import Daemon, Node, Failure, ControlError, NativeFlow, reserve_port, rust_fixture_config
 
 
 def wait(nodes, description, predicate, seconds=45):
@@ -196,8 +196,13 @@ def run_pair(args, roles, root):
             while port in ports:
                 port = reserve_port(socket.AF_INET)
             config = root / f'{i}.yaml'
+            secret = str(i + 1) * 64
+            identity = f"nsec: '{secret}', persistent: false"
+            if role == 'rust':
+                config = rust_fixture_config(config, secret)
+                identity = 'persistent: true'
             config.write_text(f"""node:
-  identity: {{nsec: '{str(i + 1) * 64}', persistent: false}}
+  identity: {{{identity}}}
   control: {{enabled: true, socket_path: '{ctl}'}}
   native_api: {{enabled: true, socket_path: '{api}'}}
   rekey: {{after_secs: 3600}}

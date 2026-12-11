@@ -4,12 +4,12 @@ set -Eeuo pipefail
 trap 'echo "fips-upstream-bump: step failed (not a compatibility pass)" >&2; exit 2' ERR
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 usage() {
-  echo "usage: $0 -C absolute-upstream-repo candidate [--legacy-patch absolute-patch] [--keep]" >&2
+  echo "usage: $0 -C absolute-upstream-repo candidate [--legacy-patch absolute-patch] [--keep] [--non-settle]" >&2
   echo "       $0 --check-perf-baseline   # fast, read-only accepted-pin preflight" >&2
   exit 2
 }
 perf_check_only=0
-patch=; keep=0
+patch=; keep=0; non_settle=0
 if [[ $# == 1 && "$1" == --check-perf-baseline ]]; then
   perf_check_only=1
 else
@@ -19,6 +19,7 @@ else
     case "$1" in
       --legacy-patch) [[ $# -ge 2 && "$2" == /* ]] || usage; patch="$2"; shift 2 ;;
       --keep) keep=1; shift ;;
+      --non-settle) non_settle=1; shift ;;
       *) usage ;;
     esac
   done
@@ -28,7 +29,9 @@ from pathlib import Path
 import json, re, sys, tomllib
 r = Path(sys.argv[1])
 c = r / 'tools/fips-vectors'
-pin = tomllib.loads((c / 'Cargo.toml').read_text())['dependencies']['fips-core']['rev']
+deps = tomllib.loads((c / 'Cargo.toml').read_text())['dependencies']
+pin = deps['fips-core']['rev']
+assert deps['fips-mesh']['rev'] == pin, 'mesh and core must name the same oracle pin'
 assert re.fullmatch(r'[0-9a-f]{40}', pin), 'exporter requires the full upstream pin'
 assert f'Pinned commit: `{pin}`' in (r / 'libfips-core/UPSTREAM.md').read_text()
 baseline = json.loads((r / 'fipsd/tests/perf_baseline.json').read_text())
@@ -85,27 +88,37 @@ python3 - "$work/tools/fips-vectors" "$old" "$new" <<'PY'
 from pathlib import Path
 import sys
 crate, old, new = Path(sys.argv[1]), *sys.argv[2:]
-for rel in ('Cargo.toml', 'Cargo.lock', 'src/main.rs'):
-    p = crate / rel
-    p.write_text(p.read_text().replace(old, new))
+p = crate / 'Cargo.toml'
+p.write_text(''.join(line.replace(old, new)
+                     if line.startswith(('fips-core =', 'fips-mesh =')) else line
+                     for line in p.read_text().splitlines(keepends=True)))
+p = crate / 'src/main.rs'
+p.write_text(p.read_text().replace(f'const PIN: &str = "{old}";', f'const PIN: &str = "{new}";'))
 PY
 # Explicit +toolchain: --manifest-path does NOT select a crate's rust-toolchain.toml.
 if [[ "$new" != "$old" ]]; then
-  cargo "+$toolchain" update --manifest-path "$work/tools/fips-vectors/Cargo.toml" -p fips-core
+  cargo "+$toolchain" update --manifest-path "$work/tools/fips-vectors/Cargo.toml" --workspace
 fi
-cargo "+$toolchain" build --manifest-path "$work/tools/fips-vectors/Cargo.toml" --locked
+features=()
+ignore=()
+if [[ "$non_settle" == 1 ]]; then
+  echo 'Non-settle rehearsal only: settle export and comparison are out of scope.'
+  features+=(--no-default-features)
+  ignore+=(-x settle.json)
+fi
+cargo "+$toolchain" build --manifest-path "$work/tools/fips-vectors/Cargo.toml" --locked ${features[@]+"${features[@]}"}
 for run in a b; do
   "$CARGO_TARGET_DIR/debug/fips-vectors" export --out "$work/$run"
 done
 diff -ru "$work/a" "$work/b"
 "$root/tools/fips-vectors/scripts/capture-legacy-rekey.sh" "$repo" "$work/a/rekey-legacy" "$new" "$patch"
 comparison=0
-diff -ru "$root/libfips-core/tests/vectors" "$work/a" > "$work/fixtures.diff" || comparison=$?
+diff -ru ${ignore[@]+"${ignore[@]}"} "$root/libfips-core/tests/vectors" "$work/a" > "$work/fixtures.diff" || comparison=$?
 [[ "$comparison" -le 1 ]] || exit 2
 if [[ "$comparison" == 0 ]]; then
-  echo 'All eight families: byte-identical to checked-in fixtures (including provenance).'
+  echo 'Selected families: byte-identical to checked-in fixtures (including provenance).'
 else
-  diff -rq "$root/libfips-core/tests/vectors" "$work/a" || [[ $? == 1 ]]
+  diff -rq ${ignore[@]+"${ignore[@]}"} "$root/libfips-core/tests/vectors" "$work/a" || [[ $? == 1 ]]
   echo 'Candidate fixtures differ: review wire bytes AND provenance; do not automatically bump.'
 fi
 echo "Candidate: $new; baseline: $old; watch exit: $status; fixture comparison exit: $comparison"
