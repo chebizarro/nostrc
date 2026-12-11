@@ -24,6 +24,7 @@ G_BEGIN_DECLS
  *   RECIPIENT_WRAP        EPHEMERAL  a gift wrap (DM, Welcome) to a recipient's 10050
  *   SELF_WRAP             ACCOUNT    the self-copy, or a note to self, to the own 10050
  *   GROUP                 ACCOUNT    a NIP-29 group relay
+ *   BUZZ_WORKSPACE        ACCOUNT    a workspace the user explicitly added and confirmed
  *   MLS_ROUTING           EPHEMERAL  MLS kind-445 routing relays
  *   PUBLIC_POST           EPHEMERAL  public repost/quote on own NIP-65 write relays
  *   OWN_PRIVATE_SYNC_READ ACCOUNT    encrypted drafts on current own 10013 relays
@@ -37,7 +38,11 @@ G_BEGIN_DECLS
  *
  * Rules (§4.4):
  *  - R1: the account signs a kind-22242 event only for OWN_INBOX_READ,
- *    OWN_LIST_PUBLISH, SELF_WRAP, GROUP and the two OWN_PRIVATE_SYNC purposes.
+ *    OWN_LIST_PUBLISH, SELF_WRAP, GROUP, BUZZ_WORKSPACE and the two
+ *    OWN_PRIVATE_SYNC purposes. Only the Workspace service may select
+ *    BUZZ_WORKSPACE, after checking the confirmed account-owned workspace
+ *    record for this exact destination. This is also the provenance
+ *    required for Workspace HTTP signing; GROUP grants no such authority.
  *    Private-sync callers guarantee current account kind-10013 destinations,
  *    on separate sockets; no write-relay or discovery fallback. Everything else is EPHEMERAL: a
  *    fresh key per connection from the relay layer
@@ -86,6 +91,7 @@ typedef enum {
   GH_AUTH_PURPOSE_PUBLIC_POST,
   GH_AUTH_PURPOSE_OWN_PRIVATE_SYNC_READ,
   GH_AUTH_PURPOSE_OWN_PRIVATE_SYNC_PUBLISH,
+  GH_AUTH_PURPOSE_BUZZ_WORKSPACE,
   GH_AUTH_N_PURPOSES
 } GhAuthPurpose;
 

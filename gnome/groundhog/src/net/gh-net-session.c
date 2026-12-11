@@ -182,7 +182,7 @@ G_DEFINE_FINAL_TYPE(GhNetSession, gh_net_session, G_TYPE_OBJECT)
 
 enum { PROP_0, PROP_MODE, PROP_TOR_STATE, N_PROPS };
 static GParamSpec *props[N_PROPS];
-enum { SIGNAL_CHANGED, N_SIGNALS };
+enum { SIGNAL_CHANGED, SIGNAL_LOCAL_NETWORK_CHANGED, N_SIGNALS };
 static guint signals[N_SIGNALS];
 
 static GMutex default_lock;
@@ -362,6 +362,15 @@ settings_have(GSettings *settings, const gchar *key)
   return schema && g_settings_schema_has_key(schema, key);
 }
 
+gboolean
+gh_net_session_allows_local_network(GhNetSession *self)
+{
+  g_return_val_if_fail(GH_IS_NET_SESSION(self), FALSE);
+  return gh_net_session_get_mode(self) != GH_NET_MODE_TOR &&
+         self->settings && settings_have(self->settings, "allow-local-network") &&
+         g_settings_get_boolean(self->settings, "allow-local-network");
+}
+
 static void
 load_settings(GhNetSession *self)
 {
@@ -380,6 +389,8 @@ on_settings_changed(GSettings *settings, const gchar *key, gpointer data)
   (void)settings;
   if (g_strcmp0(key, "network-mode") == 0 || g_strcmp0(key, "tor-socks-address") == 0)
     load_settings(GH_NET_SESSION(data));
+  else if (g_str_equal(key, "allow-local-network"))
+    g_signal_emit(data, signals[SIGNAL_LOCAL_NETWORK_CHANGED], 0);
 }
 
 GhNetSession *
@@ -549,6 +560,9 @@ gh_net_session_class_init(GhNetSessionClass *klass)
                                             GH_NET_TOR_OFF,
                                             G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
   g_object_class_install_properties(object_class, N_PROPS, props);
+  signals[SIGNAL_LOCAL_NETWORK_CHANGED] =
+    g_signal_new("local-network-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
+                 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
   signals[SIGNAL_CHANGED] = g_signal_new("changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
                                          0, NULL, NULL, NULL, G_TYPE_NONE, 0);
 }

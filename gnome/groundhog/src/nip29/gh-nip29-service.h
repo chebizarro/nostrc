@@ -344,5 +344,68 @@ GhNip29Op *gh_nip29_service_send_with_tags(GhNip29Service *self, GhNip29Room *ro
 GhNip29Op *gh_nip29_service_send_reaction_with_tags(GhNip29Service *self, GhNip29Room *room,
     const gchar *target, const gchar *pubkey, const gchar *kind, const gchar *emoji,
     GhReactionStore *reactions, GPtrArray *tags, GError **error);
+/* Internal to the Workspace service. URL registration fences legacy state
+ * before the first probe. The key and epoch are only set after admission. */
+gboolean gh_nip29_service_is_managed(GhNip29Service *, const gchar *url);
+void gh_nip29_service_register_managed(GhNip29Service *, const gchar *url);
+void gh_nip29_service_suspend_managed(GhNip29Service *, const gchar *url);
+void gh_nip29_service_drop_managed_rooms(GhNip29Service *, const gchar *url);
+typedef struct _GhBuzzWorkspace GhBuzzWorkspace;
+void gh_nip29_service_open_managed(GhNip29Service *, const gchar *url,
+                                    const gchar *key, guint64 generation, guint64 epoch,
+                                    guint page_limit, GhBuzzWorkspace *);
+GhNip29Room *gh_nip29_service_adopt_managed(GhNip29Service *, const gchar *url,
+                                          guint64 generation, guint64 epoch,
+                                          const gchar *metadata, const gchar *members,
+                                          gboolean dm_visibility_ready, GError **);
+void gh_nip29_service_suspend_managed_room(GhNip29Service *, const gchar *url,
+                                           const gchar *id);
+GhNip29Op *gh_nip29_service_join_managed(GhNip29Service *, const gchar *url,
+                                        guint64 generation, guint64 epoch,
+                                        const gchar *metadata, GError **);
+gboolean gh_nip29_room_get_buzz_access(GhNip29Room *);
+/* Internal seams; caller has verified a fresh strong head. */
+gboolean gh_nip29_room_apply_buzz_edit_head(GhNip29Room *, const gchar *verified_edit, GError **);
+GhNip29Op *gh_nip29_room_enqueue_buzz_edit(GhNip29Room *, const NostrEvent *original,
+                                        const NostrEvent *head, const gchar *body,
+                                        gboolean clear_media, GError **);
+gint64 gh_nip29_room_get_store_id(GhNip29Room *);
+GhConversation *gh_nip29_room_dup_buzz_conversation(GhNip29Room *);
+/* Page the selected managed room through the normal history path. A pending
+ * relay page emits history-page(committed) after EOSE or terminal failure. */
+gboolean gh_nip29_room_history_pending(GhNip29Room *room);
+/* Apply a separately fetched and verified ID lookup as explicit history. Do
+ * not pass a hit from the search response itself. */
+gboolean gh_nip29_room_admit_history_lookup(GhNip29Room *room, GhMessage *message, GError **error);
+gboolean gh_nip29_room_page_history(GhNip29Room *room, GhConversation *conversation,
+                                     gboolean newer, guint *loaded, GError **error);
+
+/* Room-local thread APIs. List returns the root first, then chronological
+ * descendants; when missing, the root has no row in the result. */
+GhMessage *gh_nip29_room_get_thread_message(GhNip29Room *, const gchar *id, GError **);
+GPtrArray *gh_nip29_room_list_thread(GhNip29Room *, const gchar *root, gboolean *partial, GError **);
+void gh_nip29_room_load_thread_async(GhNip29Room *, const gchar *root, GCancellable *,
+                                      GAsyncReadyCallback, gpointer);
+gboolean gh_nip29_room_load_thread_finish(GhNip29Room *, GAsyncResult *, GError **);
+/* Queue a kind 9 with a verified imeta tag; root/parent are NULL for top-level chat. */
+GhNip29Op *gh_nip29_room_send_buzz_media(GhNip29Room *, const gchar *root, const gchar *parent,
+                                         const gchar *text, gboolean broadcast, NostrTag *imeta, GError **);
+GhNip29Op *gh_nip29_room_send_thread_reply(GhNip29Room *, const gchar *root, const gchar *parent,
+                                           const gchar *text, gboolean broadcast, GError **);
+gboolean gh_nip29_room_get_buzz_read_only(GhNip29Room *);
+gboolean gh_nip29_room_get_buzz_forum(GhNip29Room *);
+GhNip29Op *gh_nip29_room_forum_post(GhNip29Room *, const gchar *body, GError **);
+GhNip29Op *gh_nip29_room_forum_delete(GhNip29Room *, const gchar *id, GError **);
+gboolean gh_nip29_room_forum_tally(GhNip29Room *, const gchar *target, gint64 *tally, gint *own);
+GhNip29Op *gh_nip29_room_forum_vote(GhNip29Room *, const gchar *target, gint direction, GError **);
+/* Only returns snapshots from an admitted, currently accessible managed room. */
+NostrEvent *gh_nip29_room_dup_buzz_snapshot(GhNip29Room *, gint kind);
+const gchar *gh_nip29_room_get_buzz_role(GhNip29Room *, const gchar *pubkey);
+GhNip29Op *gh_nip29_service_enqueue_buzz_admin(GhNip29Service *, const gchar *url,
+  guint64 generation, guint64 epoch, const gchar *channel, NostrEvent *, GError **);
+gboolean gh_nip29_room_get_buzz_dm(GhNip29Room *);
+/* Decode a read-only hit with the same authority as the managed timeline. */
+GhMessage *gh_nip29_room_decode_buzz_hit(GhNip29Room *, const gchar *json);
+/* "managed-auth-refused" (url, raw detail) is matched AUTH evidence. */
 G_END_DECLS
 #endif

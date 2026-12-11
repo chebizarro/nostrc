@@ -18,6 +18,7 @@
 #include "nostrc-test-gdk-frame.h"
 
 #include "nostr-event.h"
+#include "nostr-keys.h"
 #include "nostr-tag.h"
 #include "nostr-utils.h"
 #include "nostr/nip19/nip19.h"
@@ -440,6 +441,52 @@ assert_identity_hidden(const gchar *peer)
   g_autofree gchar *account_head = g_strndup(account_npub, 15);
   const gchar *const secrets[] = { peer, head, ACCOUNT_A, account_head, CANARY, NULL };
   assert_payloads_hide(secrets);
+}
+
+static void
+deliver_workflow_output(Fixture *f, const gchar *signing_key, const gchar *pin,
+                        const gchar *text, gboolean attributed)
+{
+  NostrTags *tags = nostr_tags_new(0);
+  nostr_tags_append(tags, nostr_tag_new("h", "workflow-test", NULL));
+  nostr_tags_append(tags, nostr_tag_new("p", ACCOUNT_A, "", "owner", NULL));
+  nostr_tags_append(tags, nostr_tag_new("buzz:workflow", "true", NULL));
+  nostr_tags_append(tags, nostr_tag_new("buzz:workflow-owner", ACCOUNT_A, NULL));
+  NostrEvent *event = nostr_event_new();
+  nostr_event_set_kind(event, 9);
+  nostr_event_set_tags(event, tags);
+  nostr_event_set_created_at(event, gh_clock_get_unix(f->clock));
+  nostr_event_set_content(event, text);
+  g_assert_cmpint(nostr_event_sign(event, signing_key), ==, 0);
+  g_autofree gchar *event_id = g_strdup(event->id);
+  g_autofree gchar *wire = nostr_event_serialize_compact(event);
+  nostr_event_free(event);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhMessage) message = gh_message_new_from_managed_buzz_event(ACCOUNT_A,
+    "wss://nos.lol", wire, pin, &error);
+  g_assert_no_error(error);
+  g_assert_cmpstr(gh_message_get_buzz_workflow_owner(message), ==, attributed ? ACCOUNT_A : NULL);
+  g_assert_cmpint(gh_conversation_store_admit(f->model, message, event_id, &error), ==,
+                  GH_CONVERSATION_ADD_NEW);
+  g_assert_no_error(error);
+}
+
+static void
+test_buzz_workflow_notifications(void)
+{
+  Fixture f;
+  fixture_up(&f, "hidden", TRUE);
+  g_autofree gchar *relay_key = hex_of("workflow relay fixture");
+  g_autofree gchar *member_key = hex_of("workflow member fixture");
+  g_autofree gchar *pin = nostr_key_get_public(relay_key);
+  g_assert_nonnull(pin);
+  deliver_workflow_output(&f, relay_key, pin, "workflow output", TRUE);
+  settle(&f);
+  g_assert_cmpuint(fake_gtk_notifications_count(fake, TRUE, NULL), ==, 0);
+  deliver_workflow_output(&f, member_key, pin, "ordinary message", FALSE);
+  settle(&f);
+  g_assert_cmpuint(fake_gtk_notifications_count(fake, TRUE, NULL), ==, 1);
+  fixture_down(&f);
 }
 
 /* ---- NO-1 levels ------------------------------------------------------------------------ */
@@ -1823,6 +1870,7 @@ main(int argc, char **argv)
   nostrc_test_bus_up(bus);
   fake = fake_gtk_notifications_new(nostrc_test_bus_connect(bus));
   nostrc_test_bus_add_func("/groundhog/notifier/no1-hidden", test_no1_hidden);
+  nostrc_test_bus_add_func("/groundhog/notifier/buzz-workflow", test_buzz_workflow_notifications);
   nostrc_test_bus_add_func("/groundhog/notifier/no1-sender", test_no1_sender);
   nostrc_test_bus_add_func("/groundhog/notifier/no1-preview", test_no1_preview);
   nostrc_test_bus_add_func("/groundhog/notifier/no1-shared-note", test_no1_shared_note);

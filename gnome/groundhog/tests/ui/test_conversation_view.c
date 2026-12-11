@@ -4890,6 +4890,43 @@ test_rtl_message_row(void)
   gtk_widget_set_default_direction(saved);
 }
 
+static void
+test_workflow_output_row(void)
+{
+  g_autofree gchar *account = g_compute_checksum_for_string(G_CHECKSUM_SHA256, "workflow owner", -1);
+  g_autofree gchar *pin = nostr_key_get_public(REF_TEST_SK);
+  const gchar *literal = "<b>plain workflow output</b>";
+  NostrEvent *event = nostr_event_new();
+  nostr_event_set_kind(event, 9);
+  nostr_event_set_created_at(event, noon_today());
+  nostr_event_set_content(event, literal);
+  NostrTags *tags = nostr_tags_new(0);
+  nostr_tags_append(tags, nostr_tag_new("h", "workflow-test", NULL));
+  nostr_tags_append(tags, nostr_tag_new("buzz:workflow", "true", NULL));
+  nostr_tags_append(tags, nostr_tag_new("buzz:workflow-owner", account, NULL));
+  nostr_event_set_tags(event, tags);
+  g_assert_cmpint(nostr_event_sign(event, REF_TEST_SK), ==, 0);
+  g_autofree gchar *wire = nostr_event_serialize_compact(event);
+  nostr_event_free(event);
+  g_autoptr(GhMessage) workflow = gh_message_new_from_managed_buzz_event(account,
+    "wss://nos.lol", wire, pin, NULL);
+  g_autoptr(GhMessage) ordinary = gh_message_new_from_buzz_event(account, "wss://nos.lol", wire, NULL);
+  g_assert_nonnull(workflow);
+  g_assert_nonnull(ordinary);
+
+  GhMessageRow *row = GH_MESSAGE_ROW(g_object_ref_sink(gh_message_row_new()));
+  gh_message_row_set_message(row, workflow);
+  GtkWidget *sender = row_child(row, "sender_label");
+  g_assert_true(gtk_widget_get_visible(sender));
+  g_assert_true(g_str_has_prefix(gtk_label_get_text(GTK_LABEL(sender)), "Workflow · run for "));
+  GtkLabel *body = GTK_LABEL(row_child(row, "body_label"));
+  g_assert_cmpstr(gtk_label_get_text(body), ==, literal);
+  g_assert_false(gtk_label_get_use_markup(body));
+  gh_message_row_set_message(row, ordinary);
+  g_assert_false(g_str_has_prefix(gtk_label_get_text(GTK_LABEL(sender)), "Workflow · run for "));
+  g_object_unref(row);
+}
+
 /* nostrc-gofet.10: icon-only and new alpha-6 actions have accessible names. */
 static void
 test_message_action_accessibility(void)
@@ -6215,6 +6252,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/conversation-view/recycled-optional-subtrees", test_recycled_optional_subtrees);
   g_test_add_func("/groundhog/conversation-view/rtl-message-row", test_rtl_message_row);
   g_test_add_func("/groundhog/conversation-view/action-accessibility", test_message_action_accessibility);
+  g_test_add_func("/groundhog/conversation-view/workflow-output-row", test_workflow_output_row);
   g_test_add_func("/groundhog/conversation-view/reaction-meta-layout", test_reaction_meta_layout);
   g_test_add_func("/groundhog/conversation-view/day-format", test_day_format);
   g_test_add_func("/groundhog/conversation-view/screenshots", test_screenshots);

@@ -69,6 +69,7 @@ struct _WireRelay {
   /* NIP-42 and failure modes */
   gboolean require_auth;
   gboolean refuse_auth;      /* answer every AUTH with OK false */
+  const gchar *auth_refusal_reason; /* optional replacement for the fixture default */
   gboolean close_on_event;   /* drop the socket on EVENT, before any OK (serve too:
                               * nothing is kept) */
   gboolean close_on_connect; /* drop the socket right after the upgrade */
@@ -774,7 +775,8 @@ wire_on_message(SoupWebsocketConnection *connection, SoupWebsocketDataType type,
     g_assert_true(valid); /* Groundhog must never send an unverified AUTH */
     g_ptr_array_add(relay->auth_pubkeys, pubkey);
     if (relay->refuse_auth) {
-      wire_send_ok(connection, id, FALSE, "restricted: not a member");
+      wire_send_ok(connection, id, FALSE, relay->auth_refusal_reason ?
+                   relay->auth_refusal_reason : "restricted: not a member");
     } else {
       relay->auth_ok++;
       g_object_set_data(G_OBJECT(connection), "authed", GINT_TO_POINTER(1));

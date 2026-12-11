@@ -100,6 +100,27 @@ template $GhSidebarPage: Adw.NavigationPage {
           action-name: "win.call-show";
         }
 
+        [top]
+        Button workspaces_button {
+          visible: false;
+          action-name: "win.workspaces";
+          styles ["flat", "groundhog-requests-button"]
+          child: Box {
+            spacing: 12;
+            Label {
+              label: _("_Workspaces");
+              use-underline: true;
+              mnemonic-widget: workspaces_button;
+              hexpand: true;
+              xalign: 0;
+            }
+            Image {
+              icon-name: "go-next-symbolic";
+              accessible-role: presentation;
+            }
+          };
+        }
+
         // The region whose visible child changes with account and list state;
         // named so it is announced apart from the list it contains.
         content: Stack stack {

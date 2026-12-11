@@ -69,9 +69,11 @@ struct _GhComposer {
   gboolean blank;
   gboolean too_long;
   gboolean can_send;
+  guint user_action_depth;
   gboolean setting_text; /* a programmatic change: no draft report */
   gboolean preedit;      /* an input method is composing text (a preedit) */
   gboolean can_attach;   /* the owner can send a file here (G22) */
+  gboolean workspace_attach;
   gboolean can_create_poll; /* in an encrypted group (W26) */
   gboolean can_record_voice; /* voice recording available (W27) */
   gboolean draft_pending;
@@ -103,7 +105,9 @@ static GParamSpec *props[N_PROPS];
 enum {
   SIGNAL_SEND,
   SIGNAL_DRAFT_CHANGED,
+  SIGNAL_USER_ACTIVITY,
   SIGNAL_ATTACH_REQUESTED,
+  SIGNAL_WORKSPACE_ATTACH_REQUESTED,
   SIGNAL_ATTACH_FILE,
   SIGNAL_ATTACH_TEXTURE,
   SIGNAL_POLL_REQUESTED,
@@ -225,6 +229,21 @@ on_buffer_changed(GhComposer *self)
   self->draft_pending = TRUE;
   cancel_draft_timer(self);
   self->draft_timer = g_timeout_add(GH_COMPOSER_DRAFT_DELAY_MS, draft_timeout, self);
+  if (self->user_action_depth && editable(self))
+    g_signal_emit(self, signals[SIGNAL_USER_ACTIVITY], 0);
+}
+
+static void
+begin_user_action(GhComposer *self)
+{
+  self->user_action_depth++;
+}
+
+static void
+end_user_action(GhComposer *self)
+{
+  if (self->user_action_depth)
+    self->user_action_depth--;
 }
 
 /* Whether keyboard focus is in the composer (its entry or a button). */
@@ -658,15 +677,17 @@ action_attach(GtkWidget *widget, const char *name, GVariant *parameter)
   GhComposer *self = GH_COMPOSER(widget);
   (void)name;
   (void)parameter;
-  if (attach_possible(self))
+  if (self->workspace_attach && editable(self))
+    g_signal_emit(self, signals[SIGNAL_WORKSPACE_ATTACH_REQUESTED], 0, NULL);
+  else if (attach_possible(self))
     g_signal_emit(self, signals[SIGNAL_ATTACH_REQUESTED], 0);
 }
 
 static void
 update_attach(GhComposer *self)
 {
-  gboolean possible = attach_possible(self);
-  gtk_widget_set_visible(GTK_WIDGET(self->attach_button), self->can_attach);
+  gboolean possible = attach_possible(self) || (self->workspace_attach && editable(self));
+  gtk_widget_set_visible(GTK_WIDGET(self->attach_button), self->can_attach || self->workspace_attach);
   gtk_widget_action_set_enabled(GTK_WIDGET(self), "composer.attach", possible);
 }
 
@@ -814,7 +835,8 @@ on_drop(GtkDropTarget *target, const GValue *value, gdouble x, gdouble y, GhComp
   }
   /* Consume file/image drops even when sending is unavailable: falling through
    * to GtkTextView would insert a Finder/Files path as text instead. */
-  if (!attach_possible(self)) {
+  gboolean workspace_file = self->workspace_attach && editable(self) && n_files > 0;
+  if (!workspace_file && (self->workspace_attach || !attach_possible(self))) {
     g_debug("groundhog-composer-drop: refused attachment unavailable can-attach=%d editable=%d",
             self->can_attach, editable(self));
     attachment_toast(self, self->reason ? self->reason :
@@ -832,14 +854,15 @@ on_drop(GtkDropTarget *target, const GValue *value, gdouble x, gdouble y, GhComp
         attachment_toast(self, notice);
       }
       g_debug("groundhog-composer-drop: emitting attach-file (first of %u)", n_files);
-      emit_drop_attachment(self, signals[SIGNAL_ATTACH_FILE], file);
+      emit_drop_attachment(self, signals[workspace_file ? SIGNAL_WORKSPACE_ATTACH_REQUESTED : SIGNAL_ATTACH_FILE], file);
     }
     g_slist_free(files);
     return file != NULL;
   }
   if (G_VALUE_HOLDS(value, G_TYPE_FILE)) {
     g_debug("groundhog-composer-drop: emitting attach-file");
-    emit_drop_attachment(self, signals[SIGNAL_ATTACH_FILE], g_value_get_object(value));
+    emit_drop_attachment(self, signals[workspace_file ? SIGNAL_WORKSPACE_ATTACH_REQUESTED : SIGNAL_ATTACH_FILE],
+                         g_value_get_object(value));
     return TRUE;
   }
   if (G_VALUE_HOLDS(value, GDK_TYPE_TEXTURE)) {
@@ -1126,9 +1149,15 @@ gh_composer_class_init(GhComposerClass *klass)
     g_signal_new("send", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
                  g_signal_accumulator_true_handled, NULL, NULL, G_TYPE_BOOLEAN, 1,
                  G_TYPE_STRING);
+  signals[SIGNAL_USER_ACTIVITY] =
+    g_signal_new("user-activity", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL,
+                 NULL, G_TYPE_NONE, 0);
   signals[SIGNAL_DRAFT_CHANGED] =
     g_signal_new("draft-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL,
                  NULL, G_TYPE_NONE, 1, G_TYPE_STRING);
+  signals[SIGNAL_WORKSPACE_ATTACH_REQUESTED] =
+    g_signal_new("workspace-attach-requested", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
+                 NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_FILE);
   signals[SIGNAL_ATTACH_REQUESTED] =
     g_signal_new("attach-requested", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL,
                  NULL, G_TYPE_NONE, 0);
@@ -1194,6 +1223,8 @@ gh_composer_init(GhComposer *self)
   self->enter_sends = TRUE;
   self->max_lines = GH_COMPOSER_DEFAULT_MAX_LINES;
   self->buffer = gtk_text_view_get_buffer(self->text_view);
+  g_signal_connect_swapped(self->buffer, "begin-user-action", G_CALLBACK(begin_user_action), self);
+  g_signal_connect_swapped(self->buffer, "end-user-action", G_CALLBACK(end_user_action), self);
   g_signal_connect_swapped(self->buffer, "changed", G_CALLBACK(on_buffer_changed), self);
   g_signal_connect(self->buffer, "mark-set", G_CALLBACK(on_mention_mark_set), self);
   gtk_menu_button_set_create_popup_func(self->emoji_button, create_emoji_chooser, self, NULL);
@@ -1444,6 +1475,7 @@ gh_composer_set_disabled_reason(GhComposer *self, const gchar *reason)
   g_free(self->reason);
   self->reason = g_strdup(reason);
   gtk_label_set_text(self->disabled_reason, reason ? reason : "");
+  gtk_widget_set_sensitive(gtk_stack_get_child_by_name(self->composer_stack, "edit"), !reason);
   gtk_stack_set_visible_child_name(self->composer_stack, reason ? "disabled" : "edit");
   update_state(self);
   update_attach(self);
@@ -1590,6 +1622,14 @@ gh_composer_set_drop_zone(GhComposer *self, GtkWidget *zone)
   if (previous)
     gtk_widget_remove_controller(previous, controller);
   gtk_widget_add_controller(zone, g_object_ref(controller));
+}
+
+void
+gh_composer_set_workspace_attach(GhComposer *self, gboolean enabled)
+{
+  g_return_if_fail(GH_IS_COMPOSER(self));
+  self->workspace_attach = enabled;
+  update_attach(self);
 }
 
 void

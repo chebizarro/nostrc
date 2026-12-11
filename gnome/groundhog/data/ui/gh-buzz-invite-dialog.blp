@@ -1,0 +1,75 @@
+using Gtk 4.0;
+using Adw 1;
+
+Adw.Dialog invite_dialog {
+  title: _("Workspace Invite");
+  content-width: 440;
+  content-height: 440;
+  child: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {}
+    [top]
+    Adw.Banner policy_banner {
+      revealed: true;
+      title: _("Checking workspace policy…");
+      use-markup: false;
+    }
+    content: ScrolledWindow {
+      hscrollbar-policy: never;
+      child: Adw.Clamp {
+        child: Box {
+          orientation: vertical;
+          spacing: 12;
+          margin-top: 12;
+          margin-bottom: 12;
+          margin-start: 12;
+          margin-end: 12;
+          ListBox {
+            selection-mode: none;
+            styles ["boxed-list"]
+            Adw.PasswordEntryRow invite_code {
+              title: _("Invite link or code");
+            }
+          }
+          Box policy_documents {
+            orientation: vertical;
+            spacing: 8;
+          }
+          CheckButton age_confirmed {
+            visible: false;
+            child: Label {
+              label: _("I meet the age requirement in the workspace policy");
+              wrap: true;
+              xalign: 0;
+            };
+            accessibility { label: _("I meet the age requirement in the workspace policy"); }
+          }
+        };
+      };
+    };
+    [bottom]
+    Box {
+      spacing: 6;
+      homogeneous: true;
+      margin-start: 12;
+      margin-end: 12;
+      margin-bottom: 12;
+      Button cancel {
+        label: _("_Cancel");
+        use-underline: true;
+      }
+      Button claim {
+        use-underline: true;
+        sensitive: false;
+        styles ["suggested-action"]
+        child: Label claim_label {
+          label: _("_Claim Invite");
+          use-underline: true;
+          mnemonic-widget: claim;
+          wrap: true;
+          justify: center;
+        };
+      }
+    }
+  };
+}

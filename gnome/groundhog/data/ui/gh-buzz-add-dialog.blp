@@ -1,0 +1,21 @@
+using Gtk 4.0;
+using Adw 1;
+
+Adw.AlertDialog add_dialog {
+  heading: _("Add Workspace");
+  body: _("Enter a Buzz relay address or a workspace invite link.");
+  close-response: "cancel";
+  default-response: "continue";
+  extra-child: ListBox {
+    selection-mode: none;
+    styles ["boxed-list"]
+    Adw.EntryRow relay_address {
+      title: _("Relay address or invite link");
+      activates-default: true;
+    }
+  };
+  responses [
+    cancel: _("_Cancel"),
+    continue: _("_Continue") suggested,
+  ]
+}

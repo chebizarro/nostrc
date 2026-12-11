@@ -61,5 +61,8 @@ GObject *gh_app_services_get_mls_service(GhAppServices *self);
 GObject *gh_app_services_get_account_relays(GhAppServices *self);
 #endif
 
+/* Borrowed GhBuzzService (a GListModel), or NULL when the store is closed. */
+GObject *gh_app_services_get_buzz_service(GhAppServices *self);
+
 G_END_DECLS
 #endif

@@ -241,6 +241,11 @@ open_publish(GhRelayPublish *publish, const gchar *url, const gchar *event_json,
              gpointer transport_data, GError **error)
 {
   (void)transport_data;
+  if (gh_relay_publish_url_address_user_selected(publish, url)) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED,
+                        "This relay requires the network policy transport");
+    return NULL;
+  }
   gchar *event_frame = gh_relay_gnostr_event_frame("EVENT", event_json);
   if (!event_frame) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,

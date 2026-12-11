@@ -1,0 +1,40 @@
+using Gtk 4.0;
+using Adw 1;
+
+Adw.NavigationPage workspaces_page {
+  tag: "workspaces";
+  title: _("Workspaces");
+  child: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {}
+    [top]
+    Button add_workspace {
+      label: _("_Add Workspace…");
+      use-underline: true;
+      action-name: "win.add-workspace";
+      styles ["flat"]
+    }
+    content: Stack workspace_list_stack {
+      StackPage {
+        name: "list";
+        child: ScrolledWindow {
+          hscrollbar-policy: never;
+          child: ListView workspace_list {
+            single-click-activate: true;
+            styles ["navigation-sidebar"]
+            accessibility { label: _("Workspaces"); }
+          };
+        };
+      }
+      StackPage {
+        name: "empty";
+        child: Adw.StatusPage {
+          icon-name: "network-server-symbolic";
+          title: _("No Workspaces");
+          description: _("Add a Buzz relay or use a workspace invite link to get started.");
+          styles ["compact"]
+        };
+      }
+    };
+  };
+}

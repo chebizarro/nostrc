@@ -1,3 +1,9 @@
+groundhog (0.14.0-1) UNRELEASED; urgency=medium
+
+  * Add Buzz Workspaces and upgrade the encrypted account store to schema v16.
+
+ -- Biz <chebizarro@protonmail.com>  Thu, 10 Dec 2026 00:00:00 -0800
+
 groundhog (0.13.1~alpha3-1) unstable; urgency=medium
 
   * Reach relays whose address has no path: with libsoup 3.4, messages to

@@ -120,15 +120,20 @@ typedef enum {
   GH_RELAY_NOTICE_AUTH,
   GH_RELAY_NOTICE_OK,
   GH_RELAY_NOTICE_DISCONNECTED,
-  GH_RELAY_NOTICE_ERROR
+  GH_RELAY_NOTICE_ERROR,
+  GH_RELAY_NOTICE_AUTH_REFUSED, /* first matched terminal AUTH OK false on this connection */
+  GH_RELAY_NOTICE_RELAY_NOTICE /* untrusted connection-level NOTICE, never logged */
 } GhRelayNotice;
 
 typedef struct {
   GhRelayNotice notice;
   const gchar *url;
   const gchar *event_json; /* EVENT only; valid only during callback */
-  const gchar *event_id;   /* EVENT or OK; valid only during callback */
-  const gchar *detail;     /* CLOSED, AUTH, OK or ERROR */
+  const gchar *event_id;   /* EVENT, OK or AUTH_REFUSED; valid only during callback */
+  const gchar *detail;     /* CLOSED, AUTH, OK, ERROR, AUTH_REFUSED or relay NOTICE;
+                            * nullable, valid only during callback */
+  gboolean auth_retry_pending; /* CLOSED before the challenge; may still retry */
+  gboolean authenticated;  /* EVENT/EOSE after matched AUTH OK on this connection */
   gboolean accepted;       /* relay-local OK, never upstream delivery */
   gboolean backfill;       /* EVENT received before this URL's EOSE */
   gboolean stored;         /* EVENT of a stored answer: the live REQ's before its own
@@ -200,6 +205,9 @@ gboolean gh_relay_url_validate(const gchar *url, GError **error);
 gboolean gh_relay_scope_add_url(GhRelayScope *scope, const gchar *url,
                                 GError **error);
 void gh_relay_scope_start(GhRelayScope *scope);
+/* Drop EVENT before the in-connection dedupe/paging state unless a matched
+ * AUTH OK was received. EOSE still reports whether it was authenticated. */
+void gh_relay_scope_require_authenticated_events(GhRelayScope *scope);
 /* Before start: page each URL's backfill (see "Backfill paging" above) with
  * REQ limit @limit (>= 1) and at most @max_pages older pages per URL and
  * round (>= 1). Filters without a limit of their own get @limit on the live
@@ -291,6 +299,10 @@ void gh_relay_scope_auth_challenge(GhRelayScope *scope, const gchar *url,
 gboolean gh_relay_scope_set_url_address_trusted(GhRelayScope *self, const gchar *url,
                                                   gboolean trusted, GError **error);
 gboolean gh_relay_scope_url_address_trusted(const GhRelayScope *self, const gchar *url);
+/* Unlike address_trusted, local access follows allow-local-network. */
+gboolean gh_relay_scope_set_url_address_user_selected(GhRelayScope *self, const gchar *url,
+                                              gboolean selected, GError **error);
+gboolean gh_relay_scope_url_address_user_selected(const GhRelayScope *self, const gchar *url);
 
 G_END_DECLS
 #endif

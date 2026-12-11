@@ -168,6 +168,9 @@ GtkBox *gh_composer_get_timer_slot(GhComposer *self);
 void gh_composer_set_drop_zone(GhComposer *self, GtkWidget *zone);
 /* Whether a file can be sent in the shown conversation (see above). */
 void gh_composer_set_can_attach(GhComposer *self, gboolean can_attach);
+/* Emit workspace-attach-requested (NULL for the picker, GFile for a drop)
+ * instead of the generic attachment signals for these actions. */
+void gh_composer_set_workspace_attach(GhComposer *self, gboolean enabled);
 gboolean gh_composer_get_can_attach(GhComposer *self);
 GtkButton *gh_composer_get_attach_button(GhComposer *self);
 

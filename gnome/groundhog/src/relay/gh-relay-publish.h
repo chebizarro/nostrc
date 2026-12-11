@@ -101,6 +101,8 @@ typedef struct {
   GhRelayOkPrefix prefix;  /* GH_RELAY_OK_PREFIX_NONE unless an OK was seen */
   const gchar *message;    /* relay OK message or local failure detail;
                             * nullable, valid only during the callback */
+  const gchar *auth_refusal_detail; /* raw matched terminal AUTH refusal, not
+                                     * a composed diagnostic; callback-borrowed */
 } GhRelayPublishResult;
 
 typedef struct {
@@ -257,6 +259,10 @@ void gh_relay_publish_auth_challenge(GhRelayPublish *publish, const gchar *url,
 gboolean gh_relay_publish_set_url_address_trusted(GhRelayPublish *self, const gchar *url,
                                                   gboolean trusted, GError **error);
 gboolean gh_relay_publish_url_address_trusted(const GhRelayPublish *self, const gchar *url);
+/* Unlike address_trusted, local access follows allow-local-network. */
+gboolean gh_relay_publish_set_url_address_user_selected(GhRelayPublish *self, const gchar *url,
+                                              gboolean selected, GError **error);
+gboolean gh_relay_publish_url_address_user_selected(const GhRelayPublish *self, const gchar *url);
 
 G_END_DECLS
 #endif

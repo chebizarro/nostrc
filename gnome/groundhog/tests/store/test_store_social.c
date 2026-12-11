@@ -101,7 +101,7 @@ static void test_bounds(void)
 }
 
 /* Puts an open store back to schema @version by inverting every later
- * migration (its CREATE TABLE/INDEX and ADD COLUMN statements, newest
+ * migration (its CREATE TABLE/INDEX/TRIGGER and ADD COLUMN statements, newest
  * first and each in reverse) and trimming the migration log, so the
  * reopen below migrates from a genuine older schema whatever stages have
  * appended since (nostrc-bicnk). Data statements (INSERT/UPDATE) need no
@@ -120,15 +120,27 @@ static void downgrade(GhStore *store, gint version)
   g_autoptr(GString) sql = g_string_new(NULL);
   for (gsize i = n; i > 0; i--) {
     if (migrations[i - 1].version <= version) continue;
-    g_auto(GStrv) statements = g_strsplit(migrations[i - 1].sql, ";", -1);
-    for (guint j = g_strv_length(statements); j > 0; j--) {
-      const gchar *s = g_strstrip(statements[j - 1]);
+    g_autoptr(GPtrArray) statements = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GString) statement = g_string_new(NULL);
+    for (const gchar *p = migrations[i - 1].sql; *p; p++) {
+      g_string_append_c(statement, *p);
+      if (*p == ';' && sqlite3_complete(statement->str)) {
+        g_ptr_array_add(statements, g_strdup(statement->str));
+        g_string_truncate(statement, 0);
+      }
+    }
+    g_assert_cmpstr(g_strstrip(statement->str), ==, "");
+    for (guint j = statements->len; j > 0; j--) {
+      const gchar *s = g_strstrip(g_ptr_array_index(statements, j - 1));
       if (g_str_has_prefix(s, "CREATE TABLE ")) {
         g_autofree gchar *name = sql_name(s + strlen("CREATE TABLE "));
         g_string_append_printf(sql, "DROP TABLE IF EXISTS %s;", name);
       } else if (g_str_has_prefix(s, "CREATE INDEX ")) {
         g_autofree gchar *name = sql_name(s + strlen("CREATE INDEX "));
         g_string_append_printf(sql, "DROP INDEX IF EXISTS %s;", name);
+      } else if (g_str_has_prefix(s, "CREATE TRIGGER ")) {
+        g_autofree gchar *name = sql_name(s + strlen("CREATE TRIGGER "));
+        g_string_append_printf(sql, "DROP TRIGGER IF EXISTS %s;", name);
       } else if (g_str_has_prefix(s, "ALTER TABLE ")) {
         g_autofree gchar *table = sql_name(s + strlen("ALTER TABLE "));
         const gchar *add = strstr(s, " ADD COLUMN ");

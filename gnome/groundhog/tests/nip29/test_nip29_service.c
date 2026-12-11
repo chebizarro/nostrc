@@ -2281,15 +2281,55 @@ test_nip11_local_denial(void)
   nip29_relay_clear(&relay);
 }
 
+#ifdef GH_TEST_BUZZ
+#include "../buzz/buzz-service-cases.h"
+#include "../buzz/buzz-presence-cases.h"
+#include "../buzz/buzz-dm-cases.h"
+#include "../buzz/buzz-thread-cases.h"
+#include "../buzz/buzz-edit-cases.h"
+#include "../buzz/buzz-media-cases.h"
+#include "../buzz/buzz-admin-cases.h"
+#include "../buzz/buzz-read-state-cases.h"
+#include "../buzz/buzz-search-cases.h"
+#include "../buzz/buzz-workflow-cases.h"
+#include "../buzz/buzz-forum-cases.h"
+#endif
+#ifdef GH_TEST_BUZZ_UI
+#include "nostrc-test-gdk-frame.h"
+#include "../buzz/test_buzz_ui.c"
+#endif
+
 int
 main(int argc, char **argv)
 {
+#ifdef GH_TEST_BUZZ_UI
+  gboolean buzz_gui = argc == 2 && g_str_equal(argv[1], "--buzz-gui");
+  if (buzz_gui) {
+    argc = 1;
+    argv[1] = NULL;
+    if (!gtk_init_check()) {
+      g_print("No GTK display for the Buzz Workspace UI test\n");
+      return 77;
+    }
+    adw_init();
+  }
+#endif
   g_test_init(&argc, &argv, NULL);
   hex_alice = gh_test_pub(KEY_ALICE);
   hex_bob = gh_test_pub(KEY_BOB);
   hex_carol = gh_test_pub(KEY_CAROL);
   npub_alice = gh_test_npub(KEY_ALICE);
   npub_bob = gh_test_npub(KEY_BOB);
+#ifdef GH_TEST_BUZZ_UI
+  if (buzz_gui) {
+    /* Repository GUI-test guard for GTK’s known Quartz frame-clock noise. */
+    nostrc_test_tolerate_gdk_frame_warning();
+    gh_test_bus_up_beside_gtk(&shared_bus);
+    g_test_add_func("/groundhog/buzz-ui/core", test_buzz_ui);
+    g_test_add_func("/groundhog/buzz-ui/forum", buzz_test_forum_ui);
+    goto run;
+  }
+#endif
   gh_test_bus_up(&shared_bus);
   g_test_add_func("/groundhog/nip29-service/nip11", test_nip11);
   g_test_add_func("/groundhog/nip29-service/nip11-admin-pubkey-only",
@@ -2329,6 +2369,49 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/nip29-service/delete-messages", test_delete_messages);
   g_test_add_func("/groundhog/nip29-service/hide-admission", test_hide_admission);
   g_test_add_func("/groundhog/nip29-service/nip11-local-denial", test_nip11_local_denial);
+#ifdef GH_TEST_BUZZ
+  g_test_add_func("/groundhog/buzz-admin/create", buzz_admin_test_create);
+  g_test_add_func("/groundhog/buzz-admin/settings", buzz_admin_test_settings);
+  g_test_add_func("/groundhog/buzz-admin/non-admin", buzz_admin_test_non_admin);
+  g_test_add_func("/groundhog/buzz-admin/community-roster", buzz_admin_test_community_roster);
+  g_test_add_func("/groundhog/buzz-admin/community-icon", buzz_admin_test_community_icon);
+  g_test_add_func("/groundhog/buzz-admin/community-invites", buzz_admin_test_community_invites);
+  g_test_add_func("/groundhog/buzz-service/ephemeral/sharing", buzz_test_ephemeral_sharing);
+  g_test_add_func("/groundhog/buzz-service/ephemeral/receive", buzz_test_ephemeral_receive);
+  g_test_add_func("/groundhog/buzz-service/ephemeral/defaults", buzz_test_ephemeral_defaults);
+  g_test_add_func("/groundhog/buzz-service/admission", buzz_test_admission);
+  g_test_add_func("/groundhog/buzz-service/thread-paths", buzz_test_thread_paths);
+  g_test_add_func("/groundhog/buzz-service/edit-fold", buzz_test_edit_fold);
+  g_test_add_func("/groundhog/buzz-service/edit-save", buzz_test_edit_save);
+  g_test_add_func("/groundhog/buzz-service/edit-archive", buzz_test_edit_archive);
+  g_test_add_func("/groundhog/buzz-read-state/edit-no-refresh", read_test_edit_does_not_refresh);
+  g_test_add_func("/groundhog/buzz-read-state/fallback", read_test_fallback);
+  g_test_add_func("/groundhog/buzz-read-state/create-leave", read_test_create_and_leave);
+  g_test_add_func("/groundhog/buzz-read-state/removed-during-sign", read_test_removed_during_sign);
+  g_test_add_func("/groundhog/buzz-read-state/offline-membership-loss", read_test_offline_membership_loss);
+  g_test_add_func("/groundhog/buzz-read-state/paging-outcomes", read_test_paging_and_outcomes);
+  g_test_add_func("/groundhog/buzz-read-state/live-stale-ack", read_test_live_and_stale_ack);
+  g_test_add_func("/groundhog/buzz-read-state/retry-switch", read_test_retry_and_switch);
+  g_test_add_func("/groundhog/buzz-service/search", buzz_test_search);
+  g_test_add_func("/groundhog/buzz-forum/round-trip", buzz_test_forum);
+  g_test_add_func("/groundhog/buzz-workflow/output", buzz_test_workflow_output);
+  g_test_add_func("/groundhog/buzz-service/unsupported", buzz_test_unsupported);
+  g_test_add_func("/groundhog/buzz-service/startup-resume", buzz_test_startup_and_resume);
+  g_test_add_func("/groundhog/buzz-service/unauthenticated-eose", buzz_test_eose_not_authority);
+  g_test_add_func("/groundhog/buzz-service/catalog-disconnect", buzz_test_catalog_disconnect);
+  g_test_add_func("/groundhog/buzz-service/discovery-cancel", buzz_test_cancel_discovery);
+  g_test_add_func("/groundhog/buzz-service/dm/commands", buzz_test_dm_commands);
+  g_test_add_func("/groundhog/buzz-service/dm/visibility", buzz_test_dm_visibility);
+  g_test_add_func("/groundhog/buzz-service/dm/unconfirmed", buzz_test_dm_unconfirmed);
+  g_test_add_func("/groundhog/buzz-service/dm/signer-cancel", buzz_test_dm_signer_cancel);
+  g_test_add_func("/groundhog/buzz-http-media/claim/policy", buzz_test_policy_claim);
+  g_test_add_func("/groundhog/buzz-http-media/claim/remove", buzz_test_remove_claim);
+  g_test_add_func("/groundhog/buzz-http-media/claim/lost-response", buzz_test_lost_response);
+  g_test_add_func("/groundhog/buzz-http-media/media/transfer", buzz_test_media);
+#endif
+#ifdef GH_TEST_BUZZ_UI
+run:;
+#endif
   gint rc = g_test_run();
   gh_test_bus_down(&shared_bus);
   g_free(hex_alice);

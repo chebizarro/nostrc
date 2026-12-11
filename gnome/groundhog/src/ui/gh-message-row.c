@@ -59,6 +59,7 @@ struct _GhMessageRow {
   GtkBox *voice_slot;      /* W27 voice: shown instead of attachment_slot */
   GtkWidget *voice_bubble;  /* GhVoiceBubble, created on demand */
   GtkBox *attachment_slot;
+  GtkWidget *buzz_attachments;
   GhAttachmentCard *attachment_card;
   GtkLabel *attachment_note;
   GPtrArray *extra_cards;   /* an encrypted group message's files 1.. (W25) */
@@ -133,6 +134,13 @@ static GParamSpec *props[N_PROPS];
 
 G_DEFINE_FINAL_TYPE(GhMessageRow, gh_message_row, GTK_TYPE_WIDGET)
 
+static gboolean
+has_literal_buzz_body(GhMessage *message)
+{
+  return gh_message_get_buzz_edit_id(message) || gh_message_get_buzz_edit_unavailable(message) ||
+         gh_message_is_buzz_rich(message) || gh_message_get_buzz_workflow_owner(message) != NULL;
+}
+
 static void update_avatar(GhMessageRow *self);
 static void update_web_images(GhMessageRow *self);
 
@@ -149,6 +157,12 @@ gchar *
 gh_message_row_sender_name(GhMessage *message)
 {
   g_return_val_if_fail(GH_IS_MESSAGE(message), NULL);
+  const gchar *owner = gh_message_get_buzz_workflow_owner(message);
+  if (owner) {
+    g_autofree gchar *name = gh_message_row_display_name(owner);
+    /* Translators: %s is the owner for whom the workflow ran. */
+    return g_strdup_printf(_("Workflow · run for %s"), name);
+  }
   return gh_message_is_self(message) ? g_strdup(_("You"))
                                      : gh_message_row_display_name(gh_message_get_sender(message));
 }
@@ -238,7 +252,7 @@ compose_summary(GhMessage *message, GDateTime *now, gboolean undecryptable)
   g_autofree gchar *file = undecryptable || withdrawn ? NULL : file_text(message);
   /* A repost or quote reads as what it shares, never its JSON (nostrc-tv98u). */
   g_autofree gchar *quote_text = NULL;
-  gboolean repost = !undecryptable && !withdrawn && !file &&
+  gboolean repost = !undecryptable && !withdrawn && !file && !gh_message_is_buzz_rich(message) &&
     gn_nostr_shared_note_dup_text(gh_message_get_content(message), &quote_text, NULL);
   const gchar *body = undecryptable ? _("Unable to decrypt yet")
                       : withdrawn   ? gh_message_withdrawn_text()
@@ -376,7 +390,8 @@ update_runs(GhMessageRow *self)
     update_avatar(self);
   gboolean outgoing = self->message && gh_message_is_self(self->message);
   gtk_widget_set_visible(GTK_WIDGET(self->sender_label),
-                         self->message && self->show_sender && !outgoing);
+                         self->message && ((self->show_sender && !outgoing) ||
+                           gh_message_get_buzz_workflow_owner(self->message)));
 }
 
 /* The meta line: always at the end of a run, and on any message whose
@@ -1000,6 +1015,7 @@ update_reference(GhMessageRow *self)
   const gchar *original = NULL;
   GnNostrReferenceCardRole role = GN_NOSTR_REFERENCE_CARD_ROLE_MENTION;
   gboolean visible = self->view && self->message && !self->undecryptable &&
+    !has_literal_buzz_body(self->message) &&
                      !gh_message_get_withdrawn(self->message) &&
                      (gh_message_get_expires_at(self->message) == 0 ||
                       gh_message_get_expires_at(self->message) >
@@ -1207,6 +1223,11 @@ refresh_body_markup(GhMessageRow *self)
   if (!self->message || self->undecryptable || gh_message_get_withdrawn(self->message))
     return;
   const gchar *body = gh_message_get_content(self->message);
+  if (has_literal_buzz_body(self->message)) {
+    gtk_label_set_text(self->body_label, body);
+    gh_bidi_label_follow_content(self->body_label);
+    return;
+  }
   const gchar *cached = self->view
     ? gh_conversation_view_get_render_markup(self->view, self->message) : NULL;
   GPtrArray *blocks = cached
@@ -1236,7 +1257,7 @@ refresh_preview_uri(GhMessageRow *self)
   g_clear_pointer(&self->preview_uri, g_free);
   g_clear_pointer(&self->image_uri, g_free);
   if (!self->view || !self->message || self->undecryptable ||
-      gh_message_get_withdrawn(self->message) ||
+      gh_message_get_withdrawn(self->message) || has_literal_buzz_body(self->message) ||
       !gtk_widget_get_visible(GTK_WIDGET(self->body_label)))
     return;
   self->preview_uri = g_strdup(gh_conversation_view_get_preview_uri(self->view,
@@ -1257,7 +1278,8 @@ update_emoji(GhMessageRow *self, gboolean show_body)
 {
   GhConversation *conversation = self->view ? gh_conversation_view_get_conversation(self->view) : NULL;
   gboolean allowed = show_body && conversation && self->message && !self->undecryptable &&
-    !gh_message_get_withdrawn(self->message) && !gh_conversation_get_is_request(conversation);
+    !gh_message_get_withdrawn(self->message) && !has_literal_buzz_body(self->message) &&
+    !gh_conversation_get_is_request(conversation);
   if (self->emoji_images && (!allowed || self->emoji_message != self->message)) {
     g_signal_handlers_disconnect_by_data(self->emoji_images, self);
     gtk_box_remove(self->bubble, GTK_WIDGET(self->emoji_images));
@@ -1266,7 +1288,8 @@ update_emoji(GhMessageRow *self, gboolean show_body)
   }
   if (!allowed) return;
   if (!self->emoji_images) {
-    g_autoptr(GPtrArray) parsed = gh_emoji_parse(gh_message_get_rumor_json(self->message));
+    const gchar *replacement = gh_message_get_buzz_edit_json(self->message);
+    g_autoptr(GPtrArray) parsed = gh_emoji_parse(replacement ? replacement : gh_message_get_rumor_json(self->message));
     g_autoptr(GPtrArray) tags = gh_emoji_tags_for_text(parsed, gh_message_get_content(self->message));
     if (!tags->len) return;
     self->emoji_images = GH_EMOJI_IMAGES(gh_emoji_images_new(tags, gh_message_get_content(self->message),
@@ -1454,7 +1477,10 @@ update_all(GhMessageRow *self)
       gtk_widget_set_direction(GTK_WIDGET(self->body_label), GTK_TEXT_DIR_NONE);
     gint64 created = gh_message_get_created_at(message);
     g_autofree gchar *time = gh_conversation_row_format_time_of_day(created);
-    gtk_label_set_text(self->time_label, time);
+    /* TRANSLATORS: A message's timestamp followed by its edit indicator. */
+    g_autofree gchar *edited_time = gh_message_get_buzz_edit_id(message)
+      ? g_strdup_printf(_("%s · Edited"), time) : NULL;
+    gtk_label_set_text(self->time_label, edited_time ? edited_time : time);
     g_autoptr(GDateTime) when = g_date_time_new_from_unix_local(created);
     g_autofree gchar *full = when ? g_date_time_format(when, "%c") : NULL;
     gtk_widget_set_tooltip_text(GTK_WIDGET(self->time_label), full);
@@ -1619,6 +1645,16 @@ build_menu(GhMessageRow *self)
       gtk_widget_is_sensitive(GTK_WIDGET(self->react_button)))
     g_menu_append(react, _("Add _Reaction…"), "message.react");
   append_section(menu, react);
+  if (rumor && self->view && gh_message_is_buzz(self->message)) {
+    const gchar *root = gh_message_get_buzz_root(self->message);
+    append_targeted(menu, _("Open _Thread"), "win.buzz-thread",
+      g_variant_new("(ss)", gh_message_get_room_id(self->message), root ? root : rumor));
+  }
+  GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(self));
+  if (rumor && gh_message_can_buzz_edit(self->message) && G_IS_ACTION_GROUP(root) &&
+      g_action_group_get_action_enabled(G_ACTION_GROUP(root), "buzz-edit"))
+    append_targeted(menu, _("_Edit Message…"), "win.buzz-edit",
+      g_variant_new("(ss)", gh_message_get_room_id(self->message), rumor));
   GMenu *remove = g_menu_new();
   if (rumor && self->view &&
       gh_conversation_view_can_delete_message(self->view, self->message, FALSE))
@@ -1991,6 +2027,41 @@ gh_message_row_new(void)
   return g_object_new(GH_TYPE_MESSAGE_ROW, NULL);
 }
 
+static void
+update_buzz_attachments(GhMessage *message, GParamSpec *property, GtkBox *box)
+{
+  (void)property;
+  GtkWidget *child;
+  while ((child = gtk_widget_get_first_child(GTK_WIDGET(box))))
+    gtk_box_remove(box, child);
+  guint count = gh_message_get_withdrawn(message) ? 0 : gh_message_count_buzz_attachments(message);
+  const gchar *action = g_object_get_data(G_OBJECT(box), "buzz-save-action");
+  for (guint i = 0; i < count; i++) {
+    g_autofree gchar *label = count == 1 ? g_strdup(_("Save Attachment…"))
+                                        : g_strdup_printf(_("Save Attachment %u…"), i + 1);
+    GtkWidget *button = gtk_button_new_with_label(label);
+    gtk_widget_set_name(button, "buzz_save_attachment");
+    gtk_widget_set_halign(button, GTK_ALIGN_START);
+    gtk_widget_add_css_class(button, "flat");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(button), action);
+    gtk_actionable_set_action_target(GTK_ACTIONABLE(button), "(ssu)", gh_message_get_room_id(message),
+                                     gh_message_get_rumor_id(message), i);
+    gtk_box_append(box, button);
+  }
+  gtk_widget_set_visible(GTK_WIDGET(box), count > 0);
+}
+
+GtkWidget *
+gh_message_row_new_buzz_attachments(GhMessage *message, const gchar *save_action)
+{
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  g_object_set_data_full(G_OBJECT(box), "buzz-save-action", g_strdup(save_action), g_free);
+  g_signal_connect_object(message, "notify::buzz-effective-json", G_CALLBACK(update_buzz_attachments), box, 0);
+  g_signal_connect_object(message, "notify::withdrawn", G_CALLBACK(update_buzz_attachments), box, 0);
+  update_buzz_attachments(message, NULL, GTK_BOX(box));
+  return box;
+}
+
 void
 gh_message_row_set_message(GhMessageRow *self, GhMessage *message)
 {
@@ -2011,7 +2082,15 @@ gh_message_row_set_message(GhMessageRow *self, GhMessage *message)
     gh_message_row_set_reaction_summary(self, NULL);
   if (self->poll_card)
     gh_message_row_set_poll_widget(self, NULL);
+  if (self->buzz_attachments) {
+    gtk_box_remove(self->bubble, self->buzz_attachments);
+    self->buzz_attachments = NULL;
+  }
   g_set_object(&self->message, message);
+  if (message && gh_message_is_buzz(message)) {
+    self->buzz_attachments = gh_message_row_new_buzz_attachments(message, "win.buzz-save-attachment");
+    gtk_box_insert_child_after(self->bubble, self->buzz_attachments, GTK_WIDGET(self->attachment_slot));
+  }
   if (message) {
     g_signal_connect_object(message, "notify::status", G_CALLBACK(update_status), self,
                             G_CONNECT_SWAPPED);
@@ -2019,6 +2098,9 @@ gh_message_row_set_message(GhMessageRow *self, GhMessage *message)
                             G_CONNECT_SWAPPED);
     g_signal_connect_object(message, "notify::withdrawn", G_CALLBACK(update_all), self,
                             G_CONNECT_SWAPPED);
+    if (gh_message_is_buzz(message))
+      g_signal_connect_object(message, "notify::effective-body", G_CALLBACK(update_all), self,
+                              G_CONNECT_SWAPPED);
   }
 #ifdef GROUNDHOG_CONVERSATION_OPEN_PROBE
   gint64 bind_start_us = message ? g_get_monotonic_time() : 0;

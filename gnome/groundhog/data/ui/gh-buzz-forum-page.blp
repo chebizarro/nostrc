@@ -1,0 +1,79 @@
+using Gtk 4.0;
+using Adw 1;
+
+Adw.StatusPage empty_state {
+  title: _("No Posts Loaded");
+  styles ["compact"]
+}
+
+Box forum_page {
+  name: "buzz_forum";
+  orientation: vertical;
+  spacing: 6;
+
+  Box {
+    halign: center;
+    spacing: 6;
+
+    Button new_post {
+      name: "forum_new_post";
+      label: _("_New Post");
+      use-underline: true;
+    }
+
+    Button older {
+      label: _("Load Older Posts");
+    }
+  }
+
+  Label status {
+    wrap: true;
+  }
+
+  Box editor {
+    visible: false;
+    orientation: vertical;
+    spacing: 4;
+    margin-start: 12;
+    margin-end: 12;
+
+    ScrolledWindow {
+      min-content-height: 64;
+      hscrollbar-policy: never;
+
+      TextView draft {
+        name: "forum_draft";
+        wrap-mode: word_char;
+      }
+    }
+
+    Box {
+      halign: end;
+      spacing: 6;
+
+      Button cancel {
+        label: _("_Cancel");
+        use-underline: true;
+      }
+
+      Button publish {
+        name: "forum_publish";
+        label: _("_Post");
+        use-underline: true;
+        styles ["suggested-action"]
+      }
+    }
+  }
+
+  ScrolledWindow viewport {
+    vexpand: true;
+    hscrollbar-policy: never;
+
+    ListBox post_list {
+      name: "forum_posts";
+      selection-mode: none;
+      focusable: true;
+
+    }
+  }
+}

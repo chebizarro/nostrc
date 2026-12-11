@@ -78,6 +78,17 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
                   </object>
                 </child>
                 <child type="end">
+                  <object class="GtkButton" id="buzz_search_button">
+                    <property name="visible">false</property>
+                    <property name="icon-name">system-search-symbolic</property>
+                    <property name="tooltip-text" translatable="yes">Search Channel</property>
+                    <property name="action-name">win.buzz-search</property>
+                    <accessibility>
+                      <property name="label" translatable="yes">Search Channel</property>
+                    </accessibility>
+                  </object>
+                </child>
+                <child type="end">
                   <object class="GtkButton" id="info_button">
                     <property name="visible">false</property>
                     <property name="icon-name">help-about-symbolic</property>
@@ -96,6 +107,27 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
                 <property name="use-markup">false</property>
                 <property name="button-label" translatable="yes">_Return to Call</property>
                 <property name="action-name">win.call-show</property>
+              </object>
+            </child>
+            <child type="top">
+              <object class="AdwBanner" id="workspace_banner">
+                <property name="revealed">false</property>
+                <property name="use-markup">false</property>
+              </object>
+            </child>
+            <child type="top">
+              <object class="GtkLabel" id="workspace_dm_privacy">
+                <property name="visible">false</property>
+                <property name="wrap">true</property>
+                <property name="wrap-mode">2</property>
+                <property name="justify">2</property>
+                <property name="margin-start">12</property>
+                <property name="margin-end">12</property>
+                <property name="margin-top">4</property>
+                <property name="margin-bottom">4</property>
+                <style>
+                  <class name="caption"/>
+                </style>
               </object>
             </child>
             <property name="content">
@@ -150,6 +182,19 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
                                 <child>
                                   <object class="AdwBin" id="conversation_slot">
                                     <property name="vexpand">true</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkLabel" id="workspace_typing">
+                                    <property name="visible">false</property>
+                                    <property name="xalign">0</property>
+                                    <property name="margin-start">12</property>
+                                    <property name="margin-end">12</property>
+                                    <property name="wrap">true</property>
+                                    <style>
+                                      <class name="caption"/>
+                                      <class name="dim-label"/>
+                                    </style>
                                   </object>
                                 </child>
                                 <child>

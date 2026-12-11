@@ -385,6 +385,8 @@ gh_group_room_send_reason(GhNip29Service *service, const gchar *room_id)
   g_autoptr(GhNip29Room) room = gh_nip29_service_lookup_room(service, room_id);
   if (!room)
     return g_strdup(_("This group isn’t in your list anymore, so you can’t write in it."));
+  if (gh_nip29_room_get_buzz_read_only(room))
+    return g_strdup(_("This channel is read-only."));
   return gh_group_send_reason(gh_nip29_room_get_join_state(room),
                               gh_nip29_room_get_is_restricted(room));
 }

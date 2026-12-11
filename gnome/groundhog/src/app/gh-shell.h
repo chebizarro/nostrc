@@ -70,6 +70,8 @@ gboolean gh_sidebar_page_get_invitations_entry_visible(GhSidebarPage *self);
 /* The selected item of the visible list; borrowed, NULL for none. */
 gpointer gh_sidebar_page_get_selected(GhSidebarPage *self);
 void gh_sidebar_page_unselect(GhSidebarPage *self);
+void gh_sidebar_page_set_panel_selection(GhSidebarPage *self, GObject *item);
+void gh_sidebar_page_set_workspaces_available(GhSidebarPage *self, gboolean available);
 /* Selects the previous (delta < 0) or next item of the visible list, or the
  * last or first when none is selected, and scrolls it into view; keyboard
  * focus follows only if it was in the list. FALSE when there is none. */
@@ -129,6 +131,7 @@ const gchar *gh_content_page_get_title(GhContentPage *self);
 const gchar *gh_content_page_get_subtitle(GhContentPage *self);
 /* The conversation page's view; set once. */
 void gh_content_page_set_view(GhContentPage *self, GtkWidget *view);
+void gh_content_page_set_forum_view(GhContentPage *self, GtkWidget *view);
 GtkWidget *gh_content_page_get_view(GhContentPage *self);
 /* Shows the conversation page (TRUE), with the header's Conversation Info
  * button (win.conversation-info, gh-conversation-info-dialog.h), or "No
@@ -153,6 +156,10 @@ GhComposer *gh_content_page_get_composer(GhContentPage *self);
  * (nostrc-mqrgk.8) shows them. */
 GtkWidget *gh_content_page_get_call_button(GhContentPage *self, gboolean video);
 AdwBanner *gh_content_page_get_call_banner(GhContentPage *self);
+AdwBanner *gh_content_page_get_workspace_banner(GhContentPage *self);
+void gh_content_page_set_buzz_search_available(GhContentPage *self, gboolean available);
+void gh_content_page_set_workspace_typing(GhContentPage *self, const gchar *text);
+void gh_content_page_set_workspace_dm_privacy(GhContentPage *self, const gchar *disclosure);
 
 G_END_DECLS
 #endif

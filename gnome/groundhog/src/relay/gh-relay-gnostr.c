@@ -289,6 +289,11 @@ open_relay(GhRelayScope *scope, const gchar *url, const NostrFilters *filters,
            gpointer user_data, GError **error)
 {
   (void)user_data;
+  if (gh_relay_scope_url_address_user_selected(scope, url)) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED,
+                        "This relay requires the network policy transport");
+    return NULL;
+  }
   GhGnostrHandle *handle = g_new0(GhGnostrHandle, 1);
   handle->refs = 2; /* scope handle and pending connect callback */
   handle->scope = scope;

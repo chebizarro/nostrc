@@ -719,6 +719,7 @@ on_message_added(GhNotifier *self, GhConversation *conversation, GhMessage *mess
   sync_account(self);
   if (!self->account || g_strcmp0(gh_message_get_account(message), self->account) != 0 ||
       !enabled(self) || gh_message_is_self(message) || conversation == self->visible ||
+      gh_message_get_buzz_workflow_owner(message) ||
       !message_allowed(self, message))
     return;
   /* Old history: written before the last-seen marker (N1). What came while

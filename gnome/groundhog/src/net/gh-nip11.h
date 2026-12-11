@@ -68,5 +68,42 @@ void gh_nip11_fetch_relay_key_async(GhNetHttp *http, const gchar *relay_url,
                                     gpointer user_data);
 gchar *gh_nip11_fetch_relay_key_finish(GAsyncResult *result, GError **error);
 
+typedef struct _GhNip11Document GhNip11Document;
+
+/* Optional fields are NULL/zero/false when absent or invalid, except a
+ * malformed requires_nip_fi is treated as true. Arrays and
+ * strings are borrowed, immutable and valid until the document is freed. */
+GhNip11Document *gh_nip11_parse_document(const gchar *json, gssize length, GError **error);
+void gh_nip11_document_free(GhNip11Document *document);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(GhNip11Document, gh_nip11_document_free)
+const gchar *gh_nip11_document_get_self(const GhNip11Document *document);
+const gchar *gh_nip11_document_get_name(const GhNip11Document *document);
+const gchar *gh_nip11_document_get_software(const GhNip11Document *document);
+const gchar *gh_nip11_document_get_icon(const GhNip11Document *document);
+const guint *gh_nip11_document_get_supported_nips(const GhNip11Document *document, gsize *length);
+const gchar * const *gh_nip11_document_get_supported_extensions(const GhNip11Document *document);
+gboolean gh_nip11_document_get_auth_required(const GhNip11Document *document);
+gboolean gh_nip11_document_get_restricted_writes(const GhNip11Document *document);
+guint gh_nip11_document_get_max_limit(const GhNip11Document *document);
+gboolean gh_nip11_document_has_federated_identity(const GhNip11Document *document);
+gboolean gh_nip11_document_get_requires_nip_fi(const GhNip11Document *document);
+
+/* The pinned v1 shape only. An unknown or malformed descriptor is absent.
+ * base_path is untrusted relay data, not a validated HTTP destination. */
+typedef struct {
+  const gchar *base_path;
+  guint version, retention_seconds, max_channels, max_intents;
+  const guint *eligible_kinds;
+  gsize n_eligible_kinds;
+} GhNip11BuzzV1;
+const GhNip11BuzzV1 *gh_nip11_document_get_buzz_v1(const GhNip11Document *document);
+
+/* Owned result, even without self. Non-redirecting; private addresses require
+ * the local-network setting and cannot be used in Tor mode. */
+void gh_nip11_fetch_document_async(GhNetHttp *http, const gchar *relay_url,
+                                  GCancellable *cancellable, GAsyncReadyCallback callback,
+                                  gpointer user_data);
+GhNip11Document *gh_nip11_fetch_document_finish(GAsyncResult *result, GError **error);
+
 G_END_DECLS
 #endif

@@ -56,7 +56,8 @@ static (§8.2 G01, §7.2, §7.11, PT-1, PT-4c, PT-9, PT-11):
                         purposes that sign in as the account
                         (GH_AUTH_PURPOSE_OWN_INBOX_READ, _OWN_LIST_PUBLISH,
                         _SELF_WRAP, _GROUP) only in ACCOUNT_PURPOSE_FILES,
-                        each listed with its §4.3 purpose. (§4.3, §4.4 R1)
+                        each listed with its §4.3 purpose. Workspace AUTH has a separate
+                        file restriction, not the generic group allowlist.
   account-auth-setter   Inside those files too, the calls that set a URL's
                         NIP-42 identity or hand out the account signer
                         (gh_relay_{scope,publish}_set_url_auth,
@@ -155,6 +156,8 @@ UNWAIVABLE = {"gsettings-allowlist", "app-id", "message-status", "relay-suggesti
 
 # (rule, path relative to GROUNDHOG_DIR, exact reported match) -> justification.
 EXCEPTIONS = {
+    ("url-literal", "src/buzz/gh-buzz-workspace.c", "https://github.com/block/buzz"):
+        "NIP-11 software identifier compared as a string; never a request destination",
     # F1: Connector guides are copied into user-approved installation prompts
     # or opened only by a deliberate Docs click. Groundhog never fetches them.
     ("url-literal", "data/agents/connectors.ini", "https://github.com/marmot-protocol/mdk/blob/master/crates/agent-connector/README.md"):
@@ -188,7 +191,7 @@ EXCEPTIONS = {
     # GVfs FUSE mount ($XDG_RUNTIME_DIR/gvfs) and refuse to read files under
     # it (gvfsd would fetch them outside GhNetHttp and Tor); nothing is ever
     # written there or read from it.
-    ("no-tmp-cache", "src/media/gh-attachment.c", "g_get_user_runtime_dir"):
+    ("no-tmp-cache", "src/media/gh-attachment-path.c", "g_get_user_runtime_dir"):
         "path_under_gvfs() compares a chosen file's path with $XDG_RUNTIME_DIR/gvfs "
         "to refuse GVfs FUSE files; it creates, writes and reads nothing there",
     # nostrc-lrac: setup_instance() reads XDG_CACHE_HOME to redirect it to an
@@ -225,6 +228,8 @@ GSETTINGS = {
     # §7.11 Privacy / Notifications (PD-9). notifications-enabled becomes
     # true only when onboarding chooses background delivery.
     "notifications-enabled": Key("b", "false"),
+    "buzz-share-presence-default": Key("b", "false"),
+    "buzz-share-typing-default": Key("b", "false"),
     "notification-privacy": Key("s", "'hidden'"),
     "sound-enabled": Key("b", "false"),
     # §7.11 Privacy / Web Content (PD-2: nothing is fetched by default).
@@ -661,6 +666,11 @@ def check_sources(tree):
                               lambda s: f"{s} signs in as the account: only for a purpose "
                                         "§4.4 R1 allows; add the file to ACCOUNT_PURPOSE_FILES "
                                         "with its §4.3 purpose")
+        if (not rel.startswith("src/app/gh-auth-policy.") and
+                rel != "src/buzz/gh-buzz-workspace.c"):
+            found += find_all("auth-policy", rel, code, re.compile(r"\bGH_AUTH_PURPOSE_BUZZ_WORKSPACE\b"),
+                              lambda s: f"{s} needs a confirmed Workspace record; only its "
+                                        "admission service may select this purpose")
         if rel != NIP46_CLIENT_AUTH_SOURCE:
             for match in SIGNER_CONTROL_RE.finditer(code):
                 owner = "src/relay/gh-relay-" + ("scope" if "scope" in match.group() else "publish")
@@ -1613,6 +1623,9 @@ MUTATIONS = [
     M("auth-policy-lookup-own-inbox", {"auth-policy"},
       [append("src/app/gh-inbox-lookup.c",
               "static const int purpose = GH_AUTH_PURPOSE_OWN_INBOX_READ;\n")]),
+    M("auth-policy-group-cannot-use-buzz-workspace", {"auth-policy"},
+      [append("src/nip29/gh-nip29-service.c",
+              "static const int purpose = GH_AUTH_PURPOSE_BUZZ_WORKSPACE;\n")]),
     M("auth-policy-ui-group", {"auth-policy"},
       [append("src/ui/gh-group-view.c", "static const int purpose = GH_AUTH_PURPOSE_GROUP;\n")]),
     M("auth-policy-own-discovery-as-account", {"auth-policy"},

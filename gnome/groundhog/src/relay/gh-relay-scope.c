@@ -1,4 +1,5 @@
 #include "gh-relay-scope.h"
+#include "gh-relay-auth-refusal.h"
 
 #include <gio/gio.h>
 #include <nostr-event.h>
@@ -32,6 +33,7 @@ typedef struct {
 typedef struct {
   GhRelayScope *scope;         /* owner; endpoints never outlive it */
   gchar *url;
+  gboolean address_user_selected; /* explicit user destination, subject to network settings */
   gboolean address_trusted; /* explicitly account-owned destination */
   gpointer handle;
   gboolean eose;
@@ -43,6 +45,8 @@ typedef struct {
   GhRelayAuthAttempt *attempt; /* signing in flight */
   gchar auth_event_id[65];     /* AUTH sent, its OK pending; "" otherwise */
   gchar *held_closed;          /* auth-required CLOSED held during AUTH */
+  gboolean auth_refusal_seen; /* reset only with the connection */
+  gboolean authenticated;
   gboolean auth_needed;        /* the REQ awaits an authenticated retry */
   /* Overflow recovery (nostrc-5rfp), per connection. */
   guint overflow_retries;
@@ -61,6 +65,7 @@ typedef struct {
 } GhEndpoint;
 
 struct _GhRelayScope {
+  gboolean require_authenticated;
   gint refs;
   guint64 generation;
   NostrFilters *filters;
@@ -104,6 +109,7 @@ reset_auth(GhEndpoint *endpoint)
   g_clear_pointer(&endpoint->auth_challenge, g_free);
   g_clear_pointer(&endpoint->held_closed, g_free);
   endpoint->auth_event_id[0] = '\0';
+  endpoint->authenticated = FALSE;
   endpoint->auth_needed = FALSE;
 }
 
@@ -567,8 +573,16 @@ deliver_event(GhRelayScope *scope, GhEndpoint *endpoint, const gchar *event_json
   }
   GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_EVENT, .url = endpoint->url,
                            .event_json = event_json, .event_id = id,
-                           .backfill = !endpoint->eose, .stored = stored };
+                           .backfill = !endpoint->eose, .stored = stored,
+                           .authenticated = endpoint->authenticated };
   emit_update(scope, &update);
+}
+
+void
+gh_relay_scope_require_authenticated_events(GhRelayScope *scope)
+{
+  g_return_if_fail(!scope->started);
+  scope->require_authenticated = TRUE;
 }
 
 void
@@ -576,7 +590,7 @@ gh_relay_scope_event(GhRelayScope *scope, const gchar *url,
                      const gchar *event_json)
 {
   GhEndpoint *endpoint = active_endpoint(scope, url);
-  if (!endpoint || !event_json)
+  if (!endpoint || !event_json || (scope->require_authenticated && !endpoint->authenticated))
     return;
   NostrEvent *event = nostr_event_new();
   if (!event)
@@ -604,7 +618,7 @@ finish_backfill(GhRelayScope *scope, GhEndpoint *endpoint)
     g_debug("relay scope: %s's backfill is incomplete after %u older pages",
             endpoint->url, endpoint->pages);
   GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_EOSE, .url = endpoint->url,
-                           .incomplete = endpoint->incomplete };
+                           .incomplete = endpoint->incomplete, .authenticated = endpoint->authenticated };
   emit_update(scope, &update);
 }
 
@@ -696,6 +710,7 @@ start_page(GhRelayScope *scope, GhEndpoint *endpoint)
                                                          scope->transport_data,
                                                          on_page_update, endpoint);
   page->auth_transport = scope->auth_transport;
+  page->require_authenticated = scope->require_authenticated;
   page->signer_control = scope->signer_control;
   g_free(page->isolation);
   page->isolation = g_strdup(scope->isolation);
@@ -703,7 +718,9 @@ start_page(GhRelayScope *scope, GhEndpoint *endpoint)
     page->signer = gh_relay_auth_signer_ref(scope->signer);
   if (!gh_relay_scope_add_url(page, endpoint->url, NULL) ||
       !gh_relay_scope_set_url_auth(page, endpoint->url, endpoint->auth_mode, NULL) ||
-      !gh_relay_scope_set_url_address_trusted(page, endpoint->url, endpoint->address_trusted, NULL)) {
+      !gh_relay_scope_set_url_address_trusted(page, endpoint->url, endpoint->address_trusted, NULL) ||
+      !gh_relay_scope_set_url_address_user_selected(page, endpoint->url,
+                                                    endpoint->address_user_selected, NULL)) {
     gh_relay_scope_unref(page);
     return FALSE;
   }
@@ -789,9 +806,17 @@ on_page_update(GhRelayScope *page, const GhRelayUpdate *update, gpointer data)
   }
   case GH_RELAY_NOTICE_EOSE:
     endpoint->page_ended = TRUE;
+    endpoint->page_failed |= scope->require_authenticated && !update->authenticated;
     schedule_settle(endpoint);
     break;
+  case GH_RELAY_NOTICE_AUTH_REFUSED:
+    if (scope->require_authenticated)
+      emit_update(scope, update);
+    break;
   case GH_RELAY_NOTICE_CLOSED:
+    if (update->auth_retry_pending)
+      break;
+    G_GNUC_FALLTHROUGH;
   case GH_RELAY_NOTICE_ERROR:
   case GH_RELAY_NOTICE_DISCONNECTED:
     g_debug("relay scope: an older page from %s failed: %s", endpoint->url,
@@ -800,6 +825,7 @@ on_page_update(GhRelayScope *page, const GhRelayUpdate *update, gpointer data)
     endpoint->page_failed = TRUE;
     schedule_settle(endpoint);
     break;
+  case GH_RELAY_NOTICE_RELAY_NOTICE:
   case GH_RELAY_NOTICE_AUTH:
   case GH_RELAY_NOTICE_OK:
     break;   /* the page's own NIP-42; the live REQ reports AUTH */
@@ -832,7 +858,8 @@ gh_relay_scope_eose(GhRelayScope *scope, const gchar *url)
     return;
   }
   endpoint->eose = TRUE;
-  GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_EOSE, .url = url };
+  GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_EOSE, .url = url,
+                           .authenticated = endpoint->authenticated };
   emit_update(scope, &update);
 }
 
@@ -926,9 +953,26 @@ auth_notice(GhRelayScope *scope, GhEndpoint *endpoint, GhRelayNotice notice,
       return FALSE;
     endpoint->auth_event_id[0] = '\0';
     if (!accepted) {
+      gboolean evidence = !endpoint->auth_refusal_seen &&
+                          !gh_relay_auth_reason_is_prior_state(detail);
+      endpoint->auth_refusal_seen = TRUE;
+      g_autofree gchar *reason = g_steal_pointer(&endpoint->held_closed);
       fail_auth(scope, endpoint, detail ? detail : "relay refused AUTH");
+      if (evidence) {
+        GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_AUTH_REFUSED,
+                                 .url = endpoint->url, .event_id = event_id, .detail = detail };
+        emit_update(scope, &update);
+      }
+      /* gh_relay_scope_notice() holds the scope (and endpoint) across
+       * callbacks. A reentrant cancel/disconnect supersedes the held CLOSED. */
+      if (reason && !scope->cancelled && endpoint->auth_refusal_seen) {
+        GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_CLOSED,
+                                 .url = endpoint->url, .detail = reason };
+        emit_update(scope, &update);
+      }
       return TRUE;
     }
+    endpoint->authenticated = TRUE;
     endpoint->auth_needed = FALSE;
     g_clear_pointer(&endpoint->held_closed, g_free);
     endpoint->eose = FALSE;
@@ -955,10 +999,13 @@ auth_notice(GhRelayScope *scope, GhEndpoint *endpoint, GhRelayNotice notice,
       fail_auth(scope, endpoint, detail);
     return FALSE;
   case GH_RELAY_NOTICE_DISCONNECTED:
+    endpoint->auth_refusal_seen = FALSE;
     reset_auth(endpoint);
     return FALSE;
   case GH_RELAY_NOTICE_EVENT:
   case GH_RELAY_NOTICE_EOSE:
+  case GH_RELAY_NOTICE_AUTH_REFUSED:
+  case GH_RELAY_NOTICE_RELAY_NOTICE:
   case GH_RELAY_NOTICE_AUTH:
     return FALSE;
   }
@@ -1006,7 +1053,7 @@ gh_relay_scope_notice(GhRelayScope *scope, const gchar *url,
 {
   GhEndpoint *endpoint = active_endpoint(scope, url);
   if (!endpoint || notice == GH_RELAY_NOTICE_EVENT ||
-      notice == GH_RELAY_NOTICE_EOSE)
+      notice == GH_RELAY_NOTICE_EOSE || notice == GH_RELAY_NOTICE_AUTH_REFUSED)
     return;
   if (notice == GH_RELAY_NOTICE_DISCONNECTED) {
     endpoint->eose = FALSE;
@@ -1019,7 +1066,9 @@ gh_relay_scope_notice(GhRelayScope *scope, const gchar *url,
       !scope->cancelled) {
     GhRelayUpdate update = { .notice = notice, .url = url,
                              .event_id = event_id, .detail = detail,
-                             .accepted = accepted };
+                             .accepted = accepted,
+                             .auth_retry_pending = notice == GH_RELAY_NOTICE_CLOSED &&
+                                                   endpoint->auth_needed };
     if (notice == GH_RELAY_NOTICE_CLOSED && !endpoint->eose)
       reset_paging(endpoint);         /* no EOSE follows for this REQ */
     emit_update(scope, &update);
@@ -1052,6 +1101,32 @@ gh_relay_scope_url_address_trusted(const GhRelayScope *self, const gchar *url)
 {
   GhEndpoint *endpoint = self && url ? g_hash_table_lookup(self->endpoints, url) : NULL;
   return endpoint && endpoint->address_trusted;
+}
+
+
+gboolean
+gh_relay_scope_set_url_address_user_selected(GhRelayScope *self, const gchar *url,
+                                         gboolean selected, GError **error)
+{
+  GhEndpoint *endpoint = self && url ? g_hash_table_lookup(self->endpoints, url) : NULL;
+  if (!endpoint) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Unknown relay URL");
+    return FALSE;
+  }
+  if (self->started && endpoint->address_user_selected != selected) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_BUSY,
+                        "Choose relay address provenance before connecting");
+    return FALSE;
+  }
+  endpoint->address_user_selected = selected;
+  return TRUE;
+}
+
+gboolean
+gh_relay_scope_url_address_user_selected(const GhRelayScope *self, const gchar *url)
+{
+  GhEndpoint *endpoint = self && url ? g_hash_table_lookup(self->endpoints, url) : NULL;
+  return endpoint && endpoint->address_user_selected;
 }
 
 gboolean
