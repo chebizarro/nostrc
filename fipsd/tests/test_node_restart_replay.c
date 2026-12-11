@@ -375,6 +375,48 @@ static void crossed_restart_proof(void)
     hf_destroy(&f);
 }
 
+static void poll_outbound(handshake_fixture *f, void *arg)
+{
+    const bool reap = arg != NULL;
+    handlers *h = f->h;
+    const fips_settle_table *table = hs_settle_view(h);
+    pending_leg *p = &h->legs[0];
+    assert(p->used && p->hs_live && table);
+    uint64_t link = p->link.value;
+    const fips_settle_leg *leg = fips_settle_leg_get(fips_settle_table_legs(table), link);
+    assert(leg && !leg->answer && leg->lease.live);
+    if (reap) {
+        assert(leg->sent == 1);
+        (void)hs_legs_poll(h, leg->deadline);
+        assert(!p->used && fips_index_allocator_count(&h->indices) == 0);
+        assert(!fips_settle_leg_get(fips_settle_table_legs(table), link));
+    } else {
+        assert(leg->sent == 0 && leg->has_next);
+        fips_instant now = hs_now(h), next = leg->next;
+        assert(now.ops->compare(now, next) < 0);
+        (void)hs_legs_poll(h, now);
+        leg = fips_settle_leg_get(fips_settle_table_legs(table), link);
+        assert(leg && leg->sent == 0);
+        (void)hs_legs_poll(h, next);
+        leg = fips_settle_leg_get(fips_settle_table_legs(table), link);
+        assert(leg && leg->sent == 1);
+    }
+}
+
+static void outbound_deadline(void)
+{
+    handshake_fixture f; hf_init_with(&f, crossing_timing);
+    hf_call(&f, dial_while_unknown, NULL);
+    fipsd_transport_event *first = hf_wire(&f, 1);
+    hf_call(&f, poll_outbound, NULL);
+    fipsd_transport_event *again = hf_wire(&f, 1);
+    assert(first->size == again->size && !memcmp(first->bytes, again->bytes, first->size));
+    free(first); free(again);
+    hf_call(&f, poll_outbound, &f);
+    assert(f.closed == 1 && fips_transport_addr_equal(&f.last_closed, fipsd_loopback_transport_address(f.client)));
+    hf_destroy(&f);
+}
+
 int main(void)
 {
     handshake_fixture f; hf_init_with(&f, long_history_timing);
@@ -522,5 +564,6 @@ int main(void)
     same_epoch_redial(false, false);
     same_epoch_redial(false, true);
     crossed_restart_proof();
+    outbound_deadline();
     return 0;
 }

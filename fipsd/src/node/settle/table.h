@@ -40,6 +40,7 @@ const fips_settle_table *hs_settle_view(const handlers *);
 bool hs_settle_expected(const handlers *, const fips_settle_pair *, fips_node_addr *);
 bool hs_settle_on_link(const handlers *, const fips_settle_pair *, uint64_t link);
 bool hs_settle_uses(const handlers *, const fips_settle_pair *, uint64_t except);
+hs_settle_result hs_settle_poll(handlers *, fips_instant, const hs_settle_effects *);
 hs_settle_result hs_settle_reap(handlers *, uint64_t link, fips_instant, const hs_settle_effects *);
 hs_settle_result hs_settle_close(handlers *, fips_instant, const hs_settle_effects *);
 /* Drain leases at dispatcher detach after the host peers close. */

@@ -140,7 +140,7 @@ static void run_outputs(handlers *h, peer_rec *rec, fips_path_outputs *out)
             break;
         }
         case FIPS_PATH_OUTPUT_Orphaned:
-            hs_remove_peer(h, rec, FIPS_REKEY_CLOSE_LinkDead, false, FIPS_FMP_TransportFailure);
+            hs_carrier_lost(h, rec, true);
             return;
         case FIPS_PATH_OUTPUT_Proven: {
             const fipsd_peer_info *info = fipsd_active_peer_info(rec->peer);

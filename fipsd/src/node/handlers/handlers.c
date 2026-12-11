@@ -416,15 +416,12 @@ static bool on_transport_event(void *user, const fipsd_transport_event *e)
         for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
             pending_leg *leg = &h->legs[i];
             if (!leg->used || !fips_transport_id_equal(leg->transport, e->id) || !fips_transport_addr_equal(&leg->addr, &e->address)) continue;
-            fipsd_peer_event ev = {.kind = e->kind == FIPSD_TRANSPORT_CONNECTED ? FIPSD_PEER_CONNECTED : FIPSD_PEER_CONNECT_FAILED};
-            fipsd_peer_actions actions;
-            fipsd_peer_machine_step(&leg->machine, hs_now(h), &ev, &actions);
-            if (!hs_leg_effects(h, leg, &actions)) return true;
+            hs_leg_transport_event(h, leg, e->kind == FIPSD_TRANSPORT_CONNECTED);
         }
         if (e->kind == FIPSD_TRANSPORT_DISCONNECTED) {
             fipsd_active_peer *p = fipsd_peer_table_endpoint(h->peers->table, e->id, &e->address);
             peer_rec *rec = p ? hs_rec_by_peer(h, p) : NULL;
-            if (rec) hs_remove_peer(h, rec, FIPS_REKEY_CLOSE_LinkDead, false, FIPS_FMP_TransportFailure);
+            if (rec) hs_carrier_lost(h, rec, false);
         }
     }
     return true;

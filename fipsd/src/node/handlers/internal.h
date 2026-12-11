@@ -47,12 +47,11 @@
 #define FIPSD_HANDLERS_DATAGRAM_MAX 1400u
 
 typedef struct fipsd_node_handlers handlers;
-/* Pending outbound handshake leg (upstream PeerMachine + ConnectionState +
- * pending_outbound index). The Noise initiator state lives in the IK profile's
- * handshake owner until msg2 completes it into the link machine. */
+/* Outbound carrier transaction and IK credentials. Once connected, settle
+ * owns the transcript, index lease and all handshake timers. */
 typedef struct pending_leg {
     bool used, hs_live, has_ticket, configured, settled;
-    fipsd_peer_machine machine;
+    enum {HS_DIAL_IDLE, HS_DIAL_RETIRED, HS_DIAL_SENT, HS_DIAL_UNSENT} feedback;
     fips_rekey_hs hs;
     fips_rekey_index_lease lease; /* owns only until DIAL commits */
     uint32_t index; /* nonowning receive selector after DIAL */
@@ -61,7 +60,7 @@ typedef struct pending_leg {
     fips_transport_addr addr;
     fips_link_id link;
     fipsd_peer_ticket ticket;
-    fips_instant started;
+    fips_instant started, connect_deadline;
 } pending_leg;
 /* H1: a known peer's authenticated msg1 in another startup epoch is held here
  * instead of evicting the live link. Host-only: never a peer-table member, a
@@ -390,10 +389,11 @@ bool hs_acl_authorize(handlers *, const fips_peer_identity *, const char *contex
 bool hs_handshake_frame(handlers *h, fipsd_transport *t, const fips_transport_addr *from, uint8_t *frame, size_t len, int phase);
 bool hs_dial(handlers *h, const fips_peer_identity *peer, fips_transport_id transport, const fips_transport_addr *addr, bool configured);
 bool hs_disconnect(handlers *h, const fips_node_addr *peer, fips_fmp_disconnect_reason reason, bool notify_peer);
-bool hs_leg_effects(handlers *h, pending_leg *leg, const fipsd_peer_actions *actions);
+void hs_leg_transport_event(handlers *, pending_leg *, bool connected);
 bool hs_peer_effects(handlers *h, fipsd_active_peer *peer, const fipsd_peer_actions *actions);
 fips_instant hs_legs_next(handlers *h); /* exact: earliest leg, restart-hold and retry deadline */
 bool hs_legs_poll(handlers *h, fips_instant now);
+void hs_carrier_lost(handlers *, peer_rec *, bool orphaned);
 void hs_remove_peer(handlers *h, peer_rec *rec, fips_rekey_close why, bool notify_peer, fips_fmp_disconnect_reason reason);
 void hs_close_all(handlers *h);
 bool hs_dial_configured(handlers *h);

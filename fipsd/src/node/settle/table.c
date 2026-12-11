@@ -55,7 +55,7 @@ static hs_settlement *create(const handlers *h)
     }
     fips_settle_params p = fips_settle_params_default();
     p.handshake = fips_duration_from_millis(h->cfg.timing.handshake_timeout_ms);
-    p.resend = fips_duration_from_millis(h->cfg.timing.retransmit_ms);
+    p.first = p.retry = p.resend = fips_duration_from_millis(h->cfg.timing.retransmit_ms);
     p.resends = h->cfg.timing.max_resends;
     memcpy(&p.backoff, &h->cfg.timing.resend_backoff, sizeof(p.backoff));
     p.peers = peers;
@@ -221,10 +221,29 @@ hs_settle_result hs_settle_run(handlers *h, const fips_settle_input *in, fips_in
             (void)fips_settle_table_abort(&s->table);
         } else if (fips_settle_table_commit(&s->table) == FIPS_OK) {
             status = execute(h, fips_settle_table_outputs(&s->table), effects);
+            switch (in->kind) {
+            case FIPS_SETTLE_IN_DIAL: case FIPS_SETTLE_IN_PUNCHED: case FIPS_SETTLE_IN_HELLO:
+            case FIPS_SETTLE_IN_SENT: case FIPS_SETTLE_IN_SEND_FAILED:
+                hs_timers_invalidate(h);
+                break;
+            default: break;
+            }
         } else {
             status = HS_SETTLE_BROKEN;
         }
     }
+    s->executing = false;
+    return status;
+}
+
+hs_settle_result hs_settle_poll(handlers *h, fips_instant now, const hs_settle_effects *effects)
+{
+    hs_settlement *s = h->settlement;
+    if (!s || s->executing || !effects || !effects->apply) return HS_SETTLE_REFUSED;
+    s->executing = true;
+    hs_settle_result status = HS_SETTLE_REFUSED;
+    if (fips_settle_table_poll(&s->table, now) == FIPS_OK)
+        status = execute(h, fips_settle_table_outputs(&s->table), effects);
     s->executing = false;
     return status;
 }

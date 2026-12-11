@@ -4,6 +4,7 @@
  * state changes and on every tick; live commands are enqueued to the dispatcher
  * and answered on a capacity-one reply channel selected against cancellation. */
 #include "node/handlers/internal.h"
+#include "node/settle/table.h"
 #include "control/counter_schema.h"
 #include "cli.h"
 #include "transport/transport.h"
@@ -400,9 +401,11 @@ static snap *build(handlers *h, fips_instant now)
     for (size_t i = 0; conns && i < h->cfg.peer_capacity; ++i) {
         pending_leg *leg = &h->legs[i];
         if (!leg->used) continue;
+        const fips_settle_table *table = hs_settle_view(h);
+        const fips_settle_leg *dial = table ? fips_settle_leg_get(fips_settle_table_legs(table), leg->link.value) : NULL;
         conns[legs++] = (fipsd_control_connection){.link_id = leg->link.value, .started_at_ms = wall_of(h, leg->started),
-            .last_activity_ms = wall_of(h, leg->started), .direction = "outbound", .handshake_state = peer_state_name(leg->machine.state),
-            .expected_peer = hex_of(x, &leg->expected.node_addr), .resend_count = leg->machine.conn.resend_count};
+            .last_activity_ms = wall_of(h, leg->started), .direction = "outbound", .handshake_state = peer_state_name(leg->hs_live ? FIPSD_PEER_HANDSHAKING : FIPSD_PEER_CONNECTING),
+            .expected_peer = hex_of(x, &leg->expected.node_addr), .resend_count = dial ? dial->sent : 0};
     }
     s->connections = conns; s->connections_count = legs; s->connection_count = legs;
     /* Transports */
