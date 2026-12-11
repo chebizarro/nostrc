@@ -24,7 +24,7 @@ static inline fipsd_active_peer *new_peer(uint8_t n, uint32_t transport, uint8_t
     return fipsd_active_peer_create(&id, (fips_transport_id){transport}, &a,
         (fips_link_id){n}, FIPS_LINK_OUTBOUND, 1234, fips_test_instant(0), fipsd_peer_timing_default());
 }
-int peer_machine_tests(void);
+int peer_active_tests(void);
 int peer_budget_tests(void);
 int peer_data_table_tests(void);
 int peer_link_tests(void);

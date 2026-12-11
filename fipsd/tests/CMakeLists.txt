@@ -107,7 +107,7 @@ add_custom_target(fipsd_tests DEPENDS fipsd fipsd_host_os_test fipsd_cli_test
 # Peer reducer + real dispatcher/snapshot boundary; deterministic injected clock.
 fipsd_unit_test(fipsd_peer_test test_peer.c)
 target_sources(fipsd_peer_test PRIVATE
-  test_peer_machine.c test_peer_budget.c test_peer_data.c test_peer_link.c
+  test_peer_active.c test_peer_budget.c test_peer_data.c test_peer_link.c
   test_peer_dispatcher.c "${CMAKE_CURRENT_SOURCE_DIR}/../../libfips-core/tests/fakes/host.c")
 target_include_directories(fipsd_peer_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../libfips-core/tests")
 add_test(NAME FipsdPeerTest COMMAND fipsd_peer_test)

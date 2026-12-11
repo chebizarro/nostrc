@@ -4,7 +4,7 @@
 #include "node/context.h"
 #include "control/snapshot.h"
 #include "config/config.h"
-#include "peer/machine.h"
+#include "peer/timing.h"
 #include <fips/identity/peer.h>
 
 /* Node protocol handlers (nostrc-9keoz.6), mirroring upstream src/node/handlers:

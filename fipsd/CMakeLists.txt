@@ -104,7 +104,7 @@ endif()
 
 # Peer owners and dispatcher (nostrc-9keoz.4); profiles remain in libfips-core.
 target_sources(fipsd_lib PRIVATE
-  src/peer/active.c src/peer/data.c src/peer/machine.c src/peer/budget.c
+  src/peer/active.c src/peer/data.c src/peer/timing.c src/peer/budget.c
   src/peer/identities.c src/peer/table.c src/peer/dispatcher.c)
 # YAML belongs to the host, never libfips-core.
 pkg_check_modules(FIPSD_YAML REQUIRED IMPORTED_TARGET yaml-0.1)

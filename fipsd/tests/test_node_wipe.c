@@ -170,7 +170,7 @@ int main(void)
      * idle purge so an established session steps aside between scenarios; a
      * link-dead window that tolerates B being parked. */
     hcfg.pending_per_destination = 2; hcfg.session_idle_timeout_ms = 1000; hcfg.link_dead_timeout_ms = 10000;
-    hcfg.timing = (fipsd_peer_timing){500, 4000, 1000, 1000, 5, 2.0};
+    hcfg.timing = (fipsd_peer_timing){500, 4000, 1000, 5, 2.0};
     hcfg.lookup_attempt_timeouts_secs[0] = 15; hcfg.lookup_attempt_count = 1;
     test_node a, b;
     wt_init(&a, net, "A", "loop:a", yaml_a, &hcfg);

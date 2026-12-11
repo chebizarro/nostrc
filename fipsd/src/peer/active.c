@@ -6,7 +6,8 @@
 
 struct fipsd_active_peer {
     fipsd_peer_info info;
-    fipsd_peer_machine machine;
+    uint64_t heartbeat_ms;
+    fips_instant heartbeat_at;
     GoSwap *published;
     bool link_live;
     fips_rekey link;
@@ -23,10 +24,8 @@ fipsd_active_peer *fipsd_active_peer_create(const fips_peer_identity *id,
     p->info.identity = *id; p->info.transport = transport; p->info.addr = *addr;
     p->info.link = link; p->info.direction = direction;
     fipsd_peer_data_init(&p->info.data, wall_ms, now, direction == FIPS_LINK_OUTBOUND);
-    fipsd_peer_machine_init(&p->machine, link, direction, id,
-        (fips_fmp_leg_stamp){wall_ms, now}, timing);
-    p->machine.state = p->info.state = FIPSD_PEER_ESTABLISHED;
-    p->machine.liveness_at = fips_deadline(now, fips_duration_from_millis(timing.heartbeat_ms));
+    p->heartbeat_ms = timing.heartbeat_ms;
+    p->heartbeat_at = fips_deadline(now, fips_duration_from_millis(timing.heartbeat_ms));
     p->published = go_swap_create(NULL, free);
     if (!p->published || !fipsd_active_peer_publish(p)) {
         go_swap_free(p->published); free(p); return NULL;
@@ -43,22 +42,21 @@ const fipsd_peer_info *fipsd_active_peer_info(const fipsd_active_peer *p) { retu
 fipsd_peer_data *fipsd_active_peer_data(fipsd_active_peer *p) { return &p->info.data; }
 void fipsd_active_peer_set_endpoint(fipsd_active_peer *p, fips_transport_id t, const fips_transport_addr *a)
 { p->info.transport = t; p->info.addr = *a; }
-void fipsd_active_peer_step(fipsd_active_peer *p, fips_instant now,
-    const fipsd_peer_event *e, fipsd_peer_actions *out)
+void fipsd_active_peer_heard(fipsd_active_peer *p, fips_instant now, size_t bytes, uint64_t wall_ms)
 {
-    fipsd_peer_machine_step(&p->machine, now, e, out);
-    p->info.state = p->machine.state;
-    if (e->kind == FIPSD_PEER_HEARD && fipsd_peer_machine_established(&p->machine)) {
-        p->info.data.heard = p->info.data.frame_heard = true;
-        p->info.data.heard_at = now;
-        p->info.data.last_seen = e->wall_ms;
-        fips_link_stats_record_recv(&p->info.data.link_stats, e->authenticated_bytes, e->wall_ms);
-    }
+    p->heartbeat_at = fips_deadline(now, fips_duration_from_millis(p->heartbeat_ms));
+    p->info.data.heard = p->info.data.frame_heard = true;
+    p->info.data.heard_at = now;
+    p->info.data.last_seen = wall_ms;
+    fips_link_stats_record_recv(&p->info.data.link_stats, bytes, wall_ms);
 }
-fips_instant fipsd_active_peer_next_wake(const fipsd_active_peer *p)
-{ return fipsd_peer_machine_next_wake(&p->machine); }
-bool fipsd_active_peer_store_msg1(fipsd_active_peer *p, const uint8_t *wire, size_t len)
-{ return fips_fmp_connection_set_handshake_msg1(&p->machine.conn, wire, len) == FIPS_OK; }
+fips_instant fipsd_active_peer_next_wake(const fipsd_active_peer *p) { return p->heartbeat_at; }
+bool fipsd_active_peer_heartbeat_due(fipsd_active_peer *p, fips_instant now)
+{
+    if (!p->heartbeat_at.ops || p->heartbeat_at.ops->compare(now, p->heartbeat_at) < 0) return false;
+    p->heartbeat_at = fips_deadline(now, fips_duration_from_millis(p->heartbeat_ms));
+    return true;
+}
 bool fipsd_active_peer_publish(fipsd_active_peer *p)
 {
     fipsd_peer_info *copy = malloc(sizeof(*copy));

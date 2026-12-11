@@ -168,12 +168,6 @@ static json_t *layer_json(const fips_mmp_metrics *m, bool session, bool spin_ini
     }
     return o;
 }
-static const char *peer_state_name(fipsd_peer_state s)
-{
-    static const char *const names[] = {"discovered", "connecting", "handshaking", "authorizing", "established",
-        "active", "maintaining", "closing", "failed", "closed"};
-    return (size_t)s < sizeof names / sizeof names[0] ? names[s] : "unknown";
-}
 static bool cache_row(void *ctx, const uint8_t addr[16], const fips_cache_entry *e)
 {
     struct { handlers *h; snap *x; fipsd_control_cache_entry *rows; size_t n, cap; } *c = ctx;
@@ -352,7 +346,7 @@ static snap *build(handlers *h, fips_instant now)
         json_array_append_new(peer_rows, row);
         json_array_append_new(link_rows, json_pack("{s:I,s:i,s:s,s:s,s:s,s:I,s:{s:I,s:I,s:I,s:I,s:I}}", "link_id", (json_int_t)info->link.value,
             "transport_id", (int)info->transport.value, "remote_addr", addr, "direction", info->direction == FIPS_LINK_OUTBOUND ? "outbound" : "inbound",
-            "state", peer_state_name(info->state), "created_at_ms", (json_int_t)info->data.authenticated_at,
+            "state", info->data.frame_heard ? "active" : "established", "created_at_ms", (json_int_t)info->data.authenticated_at,
             "stats", "packets_sent", (json_int_t)info->data.link_stats.packets_sent, "packets_recv", (json_int_t)info->data.link_stats.packets_recv,
             "bytes_sent", (json_int_t)info->data.link_stats.bytes_sent, "bytes_recv", (json_int_t)info->data.link_stats.bytes_recv,
             "last_recv_ms", (json_int_t)info->data.link_stats.last_recv_ms));
@@ -425,7 +419,7 @@ static snap *build(handlers *h, fips_instant now)
         const fips_settle_table *table = hs_settle_view(h);
         const fips_settle_leg *dial = table ? fips_settle_leg_get(fips_settle_table_legs(table), leg->link.value) : NULL;
         conns[legs++] = (fipsd_control_connection){.link_id = leg->link.value, .started_at_ms = wall_of(h, leg->started),
-            .last_activity_ms = wall_of(h, leg->started), .direction = "outbound", .handshake_state = peer_state_name(leg->hs_live ? FIPSD_PEER_HANDSHAKING : FIPSD_PEER_CONNECTING),
+            .last_activity_ms = wall_of(h, leg->started), .direction = "outbound", .handshake_state = leg->hs_live ? "handshaking" : "connecting",
             .expected_peer = hex_of(x, &leg->expected.node_addr), .resend_count = dial ? dial->sent : 0};
     }
     s->connections = conns; s->connections_count = legs; s->connection_count = legs;

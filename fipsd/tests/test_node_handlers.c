@@ -77,7 +77,7 @@ int main(void)
     /* Short deadlines so silence, retransmission and held-datagram release are
      * observable in seconds; the ladder/timeouts keep their shapes. */
     hcfg.link_dead_timeout_ms = 3000;
-    hcfg.timing = (fipsd_peer_timing){500, 4000, 1000, 1000, 5, 2.0};
+    hcfg.timing = (fipsd_peer_timing){500, 4000, 1000, 5, 2.0};
     hcfg.lookup_attempt_timeouts_secs[0] = 1; hcfg.lookup_attempt_count = 1;
     test_node a, b;
     assert(nt_init(&a, net, "A", "loop:a", yaml_a, &hcfg, 1));

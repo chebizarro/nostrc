@@ -1124,7 +1124,7 @@ bool hs_peer_effects(handlers *h, fipsd_active_peer *peer, const fipsd_peer_acti
 {
     peer_rec *rec = hs_rec_by_peer(h, peer);
     if (!rec) return true;
-    bool remove = false, dead = false, disconnect = false;
+    bool remove = false;
     for (size_t i = 0; i < actions->count && rec->used; ++i) {
         switch (actions->items[i].kind) {
         case FIPSD_PEER_SEND_HEARTBEAT: {
@@ -1141,16 +1141,11 @@ bool hs_peer_effects(handlers *h, fipsd_active_peer *peer, const fipsd_peer_acti
             if (r.teardown) remove = true;
             break;
         }
-        case FIPSD_PEER_SEND_DISCONNECT: disconnect = true; remove = true; break;
-        case FIPSD_PEER_LOST_LINK: dead = true; remove = true; break;
-        case FIPSD_PEER_TEARDOWN: case FIPSD_PEER_INVALIDATE: remove = true; break;
-        default: break;
         }
     }
-    if (remove && rec->used)
-        hs_remove_peer(h, rec, dead ? FIPS_REKEY_CLOSE_LinkDead :
-            disconnect ? FIPS_REKEY_CLOSE_Disconnect : FIPS_REKEY_CLOSE_Admin,
-            disconnect, dead ? FIPS_FMP_Timeout : disconnect ? FIPS_FMP_Shutdown : FIPS_FMP_ProtocolError);
+    /* The link machine's own teardown; link death and disconnects are
+     * settlement removals (hs_remove_peer / hs_carrier_lost). */
+    if (remove && rec->used) hs_remove_peer(h, rec, FIPS_REKEY_CLOSE_Admin, false, FIPS_FMP_ProtocolError);
     return true;
 }
 fips_instant hs_legs_next(handlers *h)
