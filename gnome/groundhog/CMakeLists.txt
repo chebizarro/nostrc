@@ -3101,9 +3101,7 @@ else()
 endif()
 # Use the same isolated signer/store/relay fixture as the W3 service checks.
 if (TARGET groundhog-buzz-ui AND TARGET test-groundhog-nip29-service AND NOT GROUNDHOG_WITHOUT_TOR)
-  set(buzz_ui_send_sources ${GROUNDHOG_SEND_TEST_SOURCES})
-  list(REMOVE_ITEM buzz_ui_send_sources src/app/gh-account-ui.c)
-  target_sources(test-groundhog-nip29-service PRIVATE ${buzz_ui_send_sources}
+  target_sources(test-groundhog-nip29-service PRIVATE ${GROUNDHOG_SEND_TEST_SOURCES}
     src/ui/gh-group-ui.c)
   target_include_directories(test-groundhog-nip29-service PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/store)
@@ -3899,6 +3897,9 @@ if (TARGET groundhog-account AND TARGET groundhog-nip46-session AND
       target_link_libraries(${ui_target} PRIVATE groundhog-nip46-pair-dialog)
     endif()
   endforeach()
+  if(TEST groundhog-buzz-ui)
+    target_link_libraries(test-groundhog-nip29-service PRIVATE groundhog-nip46-pair-dialog)
+  endif()
   if (TARGET groundhog-onboarding)
     target_link_libraries(groundhog-onboarding PUBLIC groundhog-nip46-pair-dialog)
   endif()
