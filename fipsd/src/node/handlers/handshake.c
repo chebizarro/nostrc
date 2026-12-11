@@ -1148,7 +1148,7 @@ bool hs_peer_effects(handlers *h, fipsd_active_peer *peer, const fipsd_peer_acti
     if (remove && rec->used) hs_remove_peer(h, rec, FIPS_REKEY_CLOSE_Admin, false, FIPS_FMP_ProtocolError);
     return true;
 }
-fips_instant hs_legs_next(handlers *h)
+fips_instant hs_legs_next(handlers *h, fips_instant now)
 {
     fips_instant at = {0};
     const fips_settle_table *table = hs_settle_view(h);
@@ -1157,7 +1157,7 @@ fips_instant hs_legs_next(handlers *h)
         const pending_leg *leg = &h->legs[i];
         if (leg->used && !leg->hs_live) at = hs_instant_min(at, leg->connect_deadline);
     }
-    return hs_instant_min(at, hs_peering_next(h));
+    return hs_instant_min(at, hs_peering_next(h, now));
 }
 static void poll_ik(handlers *h, fips_instant now)
 {

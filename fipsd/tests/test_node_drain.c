@@ -91,7 +91,7 @@ static void retry_drain(void *user, const fips_node_addr *peers, size_t count)
     hs_peering_dial_failed(h, &unserved, NULL); /* a reflex is a no-op once draining */
     hs_peering_removed(h, &unserved, FIPS_SETTLE_WHY_DEAD, false);
     assert(!fipsd_peering_pending(&h->peering.core));
-    assert(!hs_peering_next(h).ops);
+    assert(!hs_peering_next(h, hs_now(h)).ops);
     ++drains;
     fipsd_lifecycle_drain_via_handlers(user, peers, count);
 }

@@ -442,7 +442,10 @@ bool hs_unbar(handlers *h, const fips_node_addr *peer);
 void hs_session_seen(handlers *h, const fips_node_addr *src, const fips_node_addr *link_peer, bool readable);
 void hs_leg_transport_event(handlers *, pending_leg *, bool connected);
 bool hs_peer_effects(handlers *h, fipsd_active_peer *peer, const fipsd_peer_actions *actions);
-fips_instant hs_legs_next(handlers *h); /* exact: earliest leg, restart-hold and peering deadline */
+/* exact: earliest leg, restart-hold and peering deadline. now is the scan's
+ * one instant: a bar or hold read at a later clock than the cache it is
+ * audited against would look expired. */
+fips_instant hs_legs_next(handlers *h, fips_instant now);
 bool hs_legs_poll(handlers *h, fips_instant now);
 void hs_carrier_lost(handlers *, peer_rec *, bool orphaned);
 void hs_remove_peer(handlers *h, peer_rec *rec, fips_rekey_close why, bool notify_peer, fips_fmp_disconnect_reason reason);
@@ -454,7 +457,7 @@ void hs_peering_free(handlers *h);
 void hs_peering_observe(handlers *h);
 void hs_peering_poll(handlers *h, fips_instant now);
 void hs_peering_startup(handlers *h);
-fips_instant hs_peering_next(handlers *h);
+fips_instant hs_peering_next(handlers *h, fips_instant now);
 void hs_peering_dial_failed(handlers *h, const fips_node_addr *peer, const fips_link_id *ending);
 void hs_peering_removed(handlers *h, const fips_node_addr *peer, fips_settle_why why, bool replaced);
 void hs_peering_forget(handlers *h, const fips_node_addr *peer);

@@ -115,7 +115,7 @@ static void view(handshake_fixture *f, void *arg)
             e = &h->peering.entries[i];
     v->entry = e != NULL; v->reconnect = e && e->configured && e->reconnect;
     /* The retry's wake waits for the bar's end, never for less. */
-    fips_instant next = hs_peering_next(h);
+    fips_instant next = hs_peering_next(h, now);
     fips_instant soon; assert(now.ops->checked_add(now, fips_duration_from_millis(60000), &soon) == FIPS_OK);
     v->held_back = !next.ops || next.ops->compare(next, soon) > 0;
 }

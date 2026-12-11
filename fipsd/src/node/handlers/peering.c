@@ -247,12 +247,11 @@ void hs_peering_startup(handlers *h) { reconcile(h, hs_now(h), true); }
  * none while admission is closed (a departing peer re-arms the cache); an
  * expiry always counts. DRAINING wakes at once while anything is scheduled,
  * so the pass clears it. */
-fips_instant hs_peering_next(handlers *h)
+fips_instant hs_peering_next(handlers *h, fips_instant now)
 {
     hs_peering *p = &h->peering;
     fips_instant at = {0};
     if (p->gate == FIPSD_PEERING_NOT_RUNNING || !fipsd_peering_pending(&p->core)) return at;
-    fips_instant now = hs_now(h);
     if (p->gate == FIPSD_PEERING_SUSPENDED) return now;
     const fips_settle_gates *g = gates(h);
     bool admit = budget(h).admission_ok;

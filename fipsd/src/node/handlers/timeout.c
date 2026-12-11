@@ -32,7 +32,7 @@
 
 static void timers_rescan(handlers *h, fips_instant now)
 {
-    h->timers.due[HS_TIMER_LEGS] = hs_legs_next(h);
+    h->timers.due[HS_TIMER_LEGS] = hs_legs_next(h, now);
     h->timers.due[HS_TIMER_SESSIONS] = hs_session_next(h);
     h->timers.due[HS_TIMER_PATHS] = hs_path_next(h);
     h->timers.verified = now;
@@ -42,7 +42,7 @@ static void timers_rescan(handlers *h, fips_instant now)
 static void timers_audit(handlers *h, fips_instant now)
 {
     static const char *const names[HS_TIMER_COUNT] = {"legs", "sessions", "paths"};
-    fips_instant exact[HS_TIMER_COUNT] = {hs_legs_next(h), hs_session_next(h), hs_path_next(h)};
+    fips_instant exact[HS_TIMER_COUNT] = {hs_legs_next(h, now), hs_session_next(h), hs_path_next(h)};
     for (size_t k = 0; k < HS_TIMER_COUNT; ++k) {
         uint64_t cached = hs_until_ms(h->timers.due[k], now), truth = hs_until_ms(exact[k], now);
         if (cached <= truth) continue;
