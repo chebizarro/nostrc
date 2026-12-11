@@ -2990,3 +2990,425 @@ No skipped interop is counted as a pass. No Nostr protocol code or CI
 workflow changed. Static unsequenced-argument, errno-after-park and whitespace
 checks pass. Task-owned snapshots, builds, timing scripts/results, VM directory
 and temporary worktree/branches are removed after recording these results.
+
+## Wave 27: scheduler and UDP follow-up (item U)
+
+Source of record: `5399de531` on `wave27/perf`, with Wave 26 targeted
+and round-robin wakes (`cb89bdccf`, `33a0e20d4`) and owned TCP/TUN descriptor
+registration (`449f2af75`) already ancestral. No sibling source changes,
+upstream pin bump or other checkout was included. The following are local
+measurements, not a capacity declaration or release qualification.
+
+### Fresh baseline
+
+Release, C-C IPv4 UDP loopback, 1,200-byte native datagrams,
+`FIPSD_WORKERS=2` as set by the harness. macOS arm64 Mac16,6 (Darwin 27.0.0,
+Apple Clang 21.0.0), and Ubuntu arm64 VM (GCC 13.3). The sender/receiver
+CPU values are process CPU during traffic per **delivered** datagram. The
+timing builds and Windows/sanitizer qualification are separate. No fixed
+pair or first-search failure was excluded.
+
+| Platform | 100 Mbit/s delivered (three 8 s pairs) | Median CPU us/dgram (send / receive) | 500 Mbit/s delivered (two 4 s pairs) | First paced search, selected offer |
+|---|---|---|---|---|
+| macOS | 99.42, 96.61, 99.47 | 29.32 / 26.42 | 305.86, 482.77 | 887.50 |
+| Linux VM | 100.00, 99.36, 96.88 | 49.32 / 42.72 | 258.38, 455.45 | 165.62 |
+
+Even stock fixed-500 pairs missed the 1% criterion; the worst lost 38.828%
+(macOS) and 48.324% (VM). Sender local backpressure was 72,815 and 64,713
+offers, respectively; receiver flow-queue counters also increased (5,986
+and 33,668). These results are not interchangeable with the Wave 26 controls
+and cannot support a tail claim from a single A/B sample.
+
+### Per-bead disposition: leave open
+
+- **nostrc-u19cz.18 — two wakes.** The base still enters
+  `gof_netpoll_wait(-1)` from `poller_main` in `libgo/fiber/sched/sched.c`.
+  `libgo/fiber/io/io.c:ready_locked` wakes under `io_mu`;
+  `gof_sched_make_runnable_from_poller` claims the wake, enqueues on a worker
+  and notifies that worker. An already-running target need not be signaled;
+  an idle one does. Targeted wakes removed the broadcast, not the
+  kernel→poller→idle-worker handoff. No new wake-count measurement was
+  taken. The rejected Wave 26 41.52–49.45 Mbit/s fixed-100 worker-poll
+  prototype does not establish independent progress when every worker
+  is busy. No replacement or scheduler-default change was made.
+- **nostrc-u19cz.10 — placement.** `gof_sched_make_runnable` still enqueues a
+  local wake on its producer. The existing `GOF_WORKSTEAL=1` opt-in is a
+  narrow diagnostic, not an affinity policy: `rq_steal_one` excludes
+  running victims and protects their queue head. The alternating
+  fixed-500 results below are delivery measurements, not a thread
+  placement trace. Do not enable it by default on these results.
+- **nostrc-u19cz.21 — Darwin sleeper signal.** The wait is converted to a
+  `CLOCK_REALTIME` absolute time; `sleepers_add` only treats recorded
+  idle deadlines as sufficient when `S.cv_monotonic` is true. The
+  currently conservative notification is necessary without a wall-clock
+  independent wait. Wave 26's relative-plus-skip stage lost 6.63% at 100
+  Mbit/s and did not establish a gain. No new relative-wait prototype
+  or wall-clock-step test was run.
+- **nostrc-u19cz.12 — receive handoff and event pool.** Wave 26 receive-only
+  regressed tails without transmit flush changes. One hypothesis is
+  coarser handoff creates intervals where more packets reach native
+  delivery before the client or feeder can run. The full-flow counter
+  can increase even with the stock daemon when the **offered** burst
+  shape is changed (below), but its changes are not ordered by burst
+  size on both platforms. This did not isolate UDP receive handoff,
+  allocator/pool lifetime, or sender backpressure from scheduling.
+  No chains or pool introduced.
+- **nostrc-u19cz.20 — singleton sends.** The Linux link worker's
+  `after_batch` is called with one job for an inline submit; changing
+  driver burst shape is not the same experiment as deferring inline
+  completion. In particular, Wave 26 macOS send-only degraded its
+  search despite having no Linux UDP batching hook. Do not infer that
+  reducing syscall count fixes the tail, or that a cap of two is safe.
+  No deferral or send-burst change introduced.
+- **nostrc-1uyih — packet and timed-select clocks.** Screened only
+  `go_select_timeout`'s slow fiber path: one absolute monotonic deadline
+  after the nonblocking attempt; park against that deadline rather than
+  recomputing realtime and relative deadlines. Recheck after unsuccessful
+  wake; keep the realtime nsync clock domain for native threads.
+  No runtime code retained. Dataplane clock sharing was not prototyped:
+  `encrypted.c` uses the seal instant for the wire timestamp, and
+  `dispatch.c` uses clocks at authenticated rekey and send accounting
+  boundaries. Passing one timestamp across dispatcher turns would
+  change those semantics; the dispatcher turn boundary in `node/context.c`
+  is Q-owned. No MMP/RTT timestamp or replay/rekey state was changed.
+
+### Diagnostics (not candidate acceptance)
+
+Four 100 Mbit/s, 8 s pairs per variant for the clock screen; round order
+alternated base/candidate, then candidate/base. Four 500 Mbit/s, 4 s pairs
+per cell for the two stock-daemon diagnostics. Burst orders:
+small/stock/large, large/stock/small, stock/large/small, small/large/stock.
+Steal order alternated off/on and on/off. Each run starts fresh daemons.
+
+| Platform | 100 Mbit/s clock screen | Median sender / receiver CPU us/dgram | Worst loss |
+|---|---|---:|---:|
+| macOS | Base | 31.03 / 28.75 | 0.120% |
+| macOS | Single monotonic fiber deadline | 35.52 / 32.04 | 0.356% |
+| Linux VM | Base | 48.61 / 43.08 | 0.481% |
+| Linux VM | Single monotonic fiber deadline | 49.50 / 40.98 | 0.480% |
+
+On macOS the clock experiment increased CPU in all four paired comparisons,
+on both endpoints. On Linux the sender median also increased despite
+receiver CPU falling, while median loss increased from 0.011% to 0.355%
+and median loaded p99 from 1.704 ms to 4.067 ms. Sampled latency varies
+considerably. A code-level
+reduction in clock reads is not a measured throughput or CPU improvement.
+The full alternating fixed-500 + paced-search **runtime acceptance matrix
+was not run for this screened-out experiment**; historic search numbers
+are not substituted for that gate.
+
+At 500 Mbit/s the stock driver normally issues two offers per pacing
+iteration (50 us target granularity); the experimental drivers issue one or
+26 (500 us target granularity), with the same offered count and deadlines.
+The driver can still catch up after it is descheduled; neither change
+controls packet arrival intervals at the actual UDP receiver. Receiver
+queue numbers are `native.drop_flow_queue_full` deltas, not kernel drops.
+
+| Platform / driver shape | Loss % (all four pairs, round order) | Receiver queue drops (all four) | Median loaded one-way p99 ms |
+|---|---|---|---:|
+| macOS / 1 | 0.024, 38.530, 0.042, 0.056 | 0, 6904, 0, 14 | 0.395 |
+| macOS / 2 (stock) | 0.060, 7.829, 0.340, 1.188 | 0, 4452, 76, 171 | 1.601 |
+| macOS / 26 | 0.082, 11.600, 0.000, 0.118 | 0, 2919, 0, 74 | 0.460 |
+| Linux VM / 1 | 2.021, 24.771, 6.268, 47.508 | 3216, 28187, 6857, 48369 | 9.966 |
+| Linux VM / 2 (stock) | 1.554, 3.503, 33.256, 9.840 | 2357, 3833, 28128, 9448 | 11.893 |
+| Linux VM / 26 | 2.682, 10.927, 10.290, 13.082 | 2820, 13510, 11750, 15317 | 11.170 |
+
+The macOS 1-offer run with 38.530% loss had 71,847 local sender-backpressure
+offers as well as 6,904 receiver queue drops. Every macOS shape had its
+worst loss in round two. A lower p99 or fewer queue drops at a given
+granularity does not establish high-rate protection. Linux 1/2/26-offer
+receiver queue-drop medians were 17,522 / 6,641 / 12,630: changing the
+offered cadence accompanies changes in receiver pressure, but neither
+direction from stock prevented tail loss and no Linux pair was below 1%.
+This probes a plausible loss mechanism, not Wave 26's internal handoff.
+
+| Platform | Stealing off: loss % | Stealing on: loss % |
+|---|---|---|
+| macOS | 4.205, 0.015, 45.677, 61.510 | 0.121, 0.000, 68.502, 74.199 |
+| Linux VM | 10.198, 0.271, 0.528, 0.335 | 0.027, 0.841, 1.014, 0.108 |
+
+The worst fixed-500 loss improved on Linux with the opt-in (10.198% to
+1.014%; median loss 0.431% to 0.474%) but worsened on macOS (61.510% to
+74.199%; median 24.941% to 34.311%). Neither platform established
+consistent improvement; this does not justify changing worker-placement
+defaults.
+
+### Reproduction
+
+`ROOT=/Users/bizarro/Documents/Projects/nostrc-wt/w27-perf`,
+`SCRATCH=$ROOT/.w27-u` on macOS; on Ubuntu
+`ROOT=/home/bizarro/w27-perf/src`, `SCRATCH=/home/bizarro/w27-perf`.
+Ubuntu used a `git archive 5399de531` copy; the vendored nsync source was
+the exact submodule revision `5b420ef6b16532a4fad4be1fde8e483b6b7bd8f4`.
+CMake/Ninja build shape (shell array expanded in each command):
+
+```sh
+closure=(-DBUILD_FIPS=ON -DBUILD_APPS=OFF -DBUILD_RELAYD=OFF \
+  -DBUILD_LIBHANAMI=OFF -DBUILD_LIBMARMOT=OFF -DBUILD_MARMOT_GOBJECT=OFF \
+  -DBUILD_NOSTR_GOBJECT=OFF -DBUILD_NOSTR_GTK=OFF -DSIGNET_ENABLE=OFF \
+  -DWITH_NOSTRDB=OFF -DLIBNOSTR_WITH_NOSTRDB=OFF)
+cmake -S "$ROOT" -B "$SCRATCH/base" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DFIPS_ENABLE_BENCH=ON "${closure[@]}"
+cmake --build "$SCRATCH/base" -j4 --target fipsd fipsd_perf_native
+```
+
+Linux additionally used `-DGO_WARNINGS_AS_ERRORS=ON -DCMAKE_C_FLAGS=-Werror`;
+CMake configuration and build each ran under `flock /tmp/w27-build.lock`
+(performance build and diagnostic relinks under one invocation of the lock).
+The initial bench-enabled recursive `libfips-core/all` build hit
+pre-existing GCC 13 C11 `-Werror=pedantic` array-qualifier diagnostics in
+`libfips-core/bench/coord_cache.c`; it is not the green GCC target claim.
+
+For each fresh run invoked from the matrix script:
+```sh
+python3 "$ROOT/fipsd/tests/perf_loopback.py" --pairs c-c \
+  --fipsd "$DAEMON" --native-tool "$DRIVER" --rust "$PREFLIGHT" \
+  --work-dir "$SCRATCH/p" --output "$SCRATCH/results/$LABEL.json" "${probe[@]}"
+```
+
+- Stock daemon: `$SCRATCH/base/fipsd/fipsd`, stock driver:
+  `$SCRATCH/base/fipsd/tests/fipsd_perf_native`. The pinned Rust macOS
+  binary satisfied the harness preflight; on Linux the C daemon path
+  satisfied the unused preflight, not a Rust test. Only C-C was run.
+- Initial 100 and clock screen: `probe=(--runs 1 --paced-rate 100
+  --paced-seconds 8 --latency-samples 300)`. Initial 500:
+  `probe=(--runs 2 --paced-rate 500 --paced-seconds 4 --latency-samples 300)`.
+  Initial search: `probe=(--runs 1 --paced --paced-seconds 3
+  --loss-threshold .01 --paced-resolution .02 --latency-samples 100)`.
+- Burst and stealing diagnostics each use the fixed-500 flags except
+  `--runs 1`. For the burst driver recompile the stock driver's source
+  and relink against the same `libfipsnative.a` using Ninja's
+  `-t commands fipsd_perf_native` compile/link flags. Only replace
+  `batch = (unsigned)(pps * .00005);` with `batch = 1;` or
+  `batch = (unsigned)(pps * .0005);`. Do not change deadlines, catch-up,
+  packet contents, offered-count accounting or drain interval.
+- The host uses `lockf /tmp/w27-mac-perf.lock caffeinate -i bash <matrix>`;
+  the VM uses `flock /tmp/w27-perf.lock bash <matrix>`. Item U did not
+  deliberately run host and VM probes simultaneously. Other tenants of
+  the host and shared VMs were not excluded by these locks.
+
+### Verification of the retained tree
+
+No runtime or package version change was retained. The following commands
+qualify the selected base source plus a documentation-only change, not the
+timed-select candidate, and do not imply the unmerged sibling work is green.
+
+- **macOS Debug libgo:** `cmake -S "$ROOT/libgo" -B "$SCRATCH/debug"
+  -G Ninja -DCMAKE_BUILD_TYPE=Debug`; `cmake --build "$SCRATCH/debug" -j4`;
+  `ctest --test-dir "$SCRATCH/debug" -j4 --output-on-failure --no-tests=error`:
+  51/51 passed.
+- **macOS TSan:** top-level Debug configure with the closure above plus
+  `-DNOSTR_USE_SYSTEM_NSYNC=OFF -DGO_ENABLE_TSAN=ON -DSANITIZE=thread`.
+  Build `cmake --build "$SCRATCH/tsan" -j4 --target libgo/all
+  libfips-core/tests/all fipsd_tests fipsd fipsctl`; with
+  `TSAN_OPTIONS=halt_on_error=1`, run `ctest --test-dir "$SCRATCH/tsan/libgo"
+  -j4 --output-on-failure --no-tests=error` and `ctest --test-dir
+  "$SCRATCH/tsan" -R '^Fips' -j4 --output-on-failure --no-tests=error`:
+  libgo 51/51; FIPS 224 passed, 7 skipped, 1 disabled, 0 failed.
+- **macOS ASan/UBSan and fuzz build:** top-level Debug, same component
+  options, Homebrew LLVM 23.1.5 (`CC=/opt/homebrew/opt/llvm/bin/clang`,
+  `CXX=/opt/homebrew/opt/llvm/bin/clang++`), with `-DGO_ENABLE_ASAN=ON
+  -DGO_ENABLE_UBSAN=ON -DSANITIZE=address,undefined -DNOSTR_USE_SYSTEM_NSYNC=OFF
+  -DFIPS_ENABLE_FUZZERS=ON`. Use `$SCRATCH/asan-llvm` in the TSan build
+  and ctest commands, adding build targets `libfips-core/fuzz/all
+  fipsd/fuzz/all` and test env `ASAN_OPTIONS=abort_on_error=1
+  UBSAN_OPTIONS=halt_on_error=1`. Initial Apple Clang fuzz linking was
+  blocked by absent `libclang_rt.fuzzer_osx.a`; the LLVM build linked all
+  22 fuzzers. Libgo and FIPS ctest both exited zero: libgo 51/51; FIPS
+  225 passed, 7 skipped, 1 disabled, 0 failed. The seven skips for each
+  macOS sanitizer were privileged TUN/IPv6/Ethernet/BPF and external
+  Nym/Tor/advert-Tor. The pinned cached Rust daemon was discovered and
+  the configured UDP/TCP/multinode interop cases ran. The fuzzer result
+  is build evidence, not a fuzz campaign.
+- **Linux VM Release/GCC 13.3:** same component closure in
+  `$SCRATCH/gcc`, with `-DCMAKE_BUILD_TYPE=Release
+  -DGO_WARNINGS_AS_ERRORS=ON -DCMAKE_C_FLAGS=-Werror -DFIPS_ENABLE_BENCH=OFF`.
+  Build the same non-fuzz targets, each configure/build under
+  `flock /tmp/w27-build.lock` with `-j4`. Run the same libgo and FIPS
+  ctest commands with `$SCRATCH/gcc` in place of `$SCRATCH/tsan`:
+  libgo 51/51; FIPS 215 passed, 18 skipped, 1 disabled, 0 failed. The
+  skips cover privileged gateway/TUN/IPv6/Ethernet/BPF, the kqueue-only
+  test, external Rust/Tor/Nym/BlueZ prerequisites; the soak is disabled.
+- **Linux VM standalone libgo:** Debug as with macOS, using the shared
+  build lock, plus separate `$SCRATCH/asan` and `$SCRATCH/tsan` Debug
+  builds with `-DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
+  -DNOSTR_USE_SYSTEM_NSYNC=OFF`, `-DGO_ENABLE_ASAN=ON -DGO_ENABLE_UBSAN=ON`
+  or `-DGO_ENABLE_TSAN=ON`, and the same sanitizer env as on macOS.
+  A VM-only `libgo/third_party -> ../third_party` symlink provides
+  standalone access to the pinned nsync source. Debug, ASan/UBSan and
+  TSan each passed 51/51.
+- **Windows ARM64 Debug libgo:** from PowerShell with
+  `C:\msys64\clangarm64\bin;C:\msys64\usr\bin` prefixed to `PATH` and
+  `CC=clang`, `CXX=clang++`: `cmake -S C:/Users/bizarro/w27-perf/src/libgo
+  -B C:/Users/bizarro/w27-perf/debug -G Ninja -DCMAKE_BUILD_TYPE=Debug`;
+  `cmake --build C:/Users/bizarro/w27-perf/debug -j4`;
+  `ctest --test-dir C:/Users/bizarro/w27-perf/debug -j4 --output-on-failure`:
+  50/50 passed. The first source archive was missing the sibling
+  `libnostr/include` headers; adding them from the same immutable base
+  resolved the compile error without source changes.
+- **Static checks:** `python3 "$ROOT/scripts/check-unsequenced-args.py" --root
+  "$ROOT"`; `python3 "$ROOT/scripts/check-errno-after-park.py" --root
+  "$ROOT"`; `git -C "$ROOT" diff --check`: all passed.
+
+Cleanup: the U-owned macOS scratch builds, Ubuntu `~/w27-perf`, and
+Windows `C:/Users/bizarro/w27-perf` were removed. Shared locks, cached
+Rust binaries, and sibling directories were left alone.
+
+### Wave 27 second round: Linux stealing and idle epoll wakes
+
+This round starts at `2e7b885fa` (runtime identical to `5399de531`);
+no other Wave 27 changes are included. Ubuntu arm64 VM, Release/GCC 13.3,
+one Linux epoll poller per two-worker daemon, same C-C IPv4 UDP harness,
+base native driver and 1,200-byte payloads. The sole candidate runtime
+delta was changing the unset `GOF_WORKSTEAL` default to 1 under
+`__linux__` (the epoll backend); it stays 0 elsewhere. Explicit numeric
+overrides, victim/queue thresholds, affinity and rebalancing were unchanged.
+The process environment did not set the stealing override in either cell.
+
+The same initial Release component closure above was used with
+`-DGO_WARNINGS_AS_ERRORS=ON -DCMAKE_C_FLAGS=-Werror`. The base daemon was
+copied before rebuilding `fipsd` after the candidate edit; commands:
+`flock /tmp/w27-build.lock cmake --build "$HOME/w27-perf/release" -j4
+--target fipsd fipsd_perf_native` (base), then the same lock and only
+`--target fipsd` for the candidate (configuration also locked).
+The matrix held `flock /tmp/w27-perf.lock` from start to finish; our own
+compiles and trace probes did not overlap it. The C base daemon satisfied
+the unused Rust path preflight; no Rust process was tested.
+
+Four paired rounds alternated base/candidate and candidate/base. Each cell
+starts four fresh daemon pairs: one fixed-100 pair (8 s, 300 latency
+samples), two fixed-500 pairs (4 s each, 300 samples) and one paced search
+(3 s per probe, 100 samples, strict loss <1%, relative resolution .02).
+The search reuses only its own pair across probes, and fixed-500 and search
+swap order in even rounds. These are the exact harness option sets in the
+first round's reproduction section above. No slow pair or failed search
+probe is excluded.
+
+#### nostrc-u19cz.10 — default not retained
+
+| Round | Fixed-500 loss % base (two pairs) | Fixed-500 loss % candidate (two pairs) | Paced selected offer Mbit/s, base / candidate |
+|---:|---|---|---:|
+| 1 | 0.303, 0.086 | 0.041, 0.113 | 787.50 / 862.50 |
+| 2 | 58.695, 45.525 | 0.138, 0.228 | 75.00 / 737.50 |
+| 3 | 12.241, 81.120 | 1.041, 0.393 | 42.97 / 400.00 |
+| 4 | 9.958, 4.503 | 24.833, 51.501 | 84.37 / 200.00 |
+
+Median/worst fixed-500 loss: **11.100% / 81.120%** base versus
+**0.311% / 51.501%** candidate; pairs at or above 1%: **6/8 → 3/8**.
+Median selected search offer: **79.69 → 568.75 Mbit/s**; the candidate
+selected a higher offer in all four searches. The base's worst fixed
+pair delivered 94.40 Mbit/s; the candidate's worst delivered 242.49 Mbit/s.
+
+| Round | 100 Mbit/s base CPU us/delivered datagram (sender / receiver) | Candidate (sender / receiver) | Base / candidate loss % |
+|---:|---|---|---|
+| 1 | 48.120 / 43.080 | 48.120 / 43.080 | 0.000 / 0.000 |
+| 2 | 49.610 / 39.466 | 49.080 / 42.600 | 2.999 / 0.000 |
+| 3 | 47.260 / 35.196 | 54.158 / 44.454 | 3.504 / 8.490 |
+| 4 | 57.903 / 41.398 | 56.681 / 43.471 | 12.750 / 0.072 |
+| Median CPU | 48.865 / 40.432 | 51.619 / 43.276 | — |
+
+This reproduced a Linux upside, but did **not** demonstrate high-rate
+nonregression. Both candidate fixed-500 pairs in round 4 lost substantially
+more than companion controls, even though that round's candidate search won.
+Candidate round-4 receiver flow-queue drops (26,655 and 40,412) rose alongside
+sender backpressure (24,180 and 64,954 offers). Results include both bad
+tails rather than treating them as extraneous VM noise. At 100 Mbit/s,
+median CPU per delivered datagram rose about 6% sender and 7% receiver,
+with mixed loss across rounds. These counts don't establish which fibers
+were moved or isolate a scheduling mechanism. Keep the opt-in and leave
+the bead open; do not merge the Linux default.
+
+Linux candidate TSan: with a task-local `src/libgo/third_party` symlink
+to the parent vendored dependencies, under `flock /tmp/w27-build.lock`:
+
+```sh
+cmake -S "$HOME/w27-perf/src/libgo" -B "$HOME/w27-perf/tsan" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang-18 \
+  -DCMAKE_CXX_COMPILER=clang++-18 -DGO_ENABLE_TSAN=ON \
+  -DNOSTR_USE_SYSTEM_NSYNC=OFF -DGO_WARNINGS_AS_ERRORS=ON
+cmake --build "$HOME/w27-perf/tsan" -j4
+```
+
+With `TSAN_OPTIONS=halt_on_error=1`, unset `GOF_WORKSTEAL` and
+`T=$HOME/w27-perf/tsan`:
+
+```sh
+ctest --test-dir "$T" -j4 --output-on-failure --no-tests=error
+ctest --test-dir "$T" -j4 --output-on-failure --no-tests=error \
+  --repeat until-fail:10 \
+  -R '^GoFiber(TsanMigrationTest|SchedWakeTest|ChanExtTestW8|IoIdleMultiPollerTestW4)$'
+```
+
+**51/51** tests passed, then **40/40** focused executions passed.
+The migration test independently enables stealing and checks that fibers
+move across workers. The TSan result does not establish throughput
+nonregression. No new macOS or Windows runs in this Linux-only round;
+the earlier platform and fuzz-build results are recorded above.
+
+#### nostrc-u19cz.18 — two idle-thread wakes per readiness
+
+Measure the idle path separately, not with tracing enabled in the traffic
+matrix. The scratch C probe uses a Unix datagram socketpair, one attached
+libgo worker, one epoll poller and a plain pthread writer. The reader calls
+`gof_read` for each of 200 ordered one-byte datagrams. The probe's override
+of `gof_trace_on_block` signals the writer after each committed I/O park;
+the writer spaces sends by 8 ms to isolate idle-to-runnable events. The
+probe checks exactly 200 committed parks and 200 matching reads. The
+spacing is part of the diagnostic workload, not a completion oracle.
+
+Three traced runs linked the untouched base archives. Each returned 200
+single-fd `EPOLLIN` readiness events from blocking `epoll_pwait` and
+**200 successful poller-issued futex wakes of the worker's condition
+variable** (one after each event; 600/600 pooled). The observed epoll
+waits took 8.790–18.492 ms. Seven other successful poller-issued futex
+wakes across those runs did not match the worker condition-variable
+addresses and are not counted as the targeted wakes.
+
+A separate kernel trace on the same workload counted 200
+kernel-to-poller wakes and 201 wakes targeting the worker in 200
+send-to-read windows (**401 / 200 = 2.005 thread wakes per readiness**):
+199 windows had poller then worker, and one had poller then two worker
+wakes. One unbracketed poller wake was also recorded. The bracket probe
+linked the identical wake path with the temporary default change
+explicitly overridden by `GOF_WORKSTEAL=0` (one worker cannot steal).
+Neither trace measures wakes when the target is already running, or
+under coalesced readiness or multi-fiber fanout.
+
+Exact invocation (from `$HOME/w27-perf`; `wake_probe.c` implements the
+scratch workload above, `wake_bracket.c` adds `CLOCK_MONOTONIC` before
+each send and after each read, printing the 200 windows after join):
+
+```sh
+flock /tmp/w27-build.lock cc -std=c11 -O2 -Wall -Wextra -Werror \
+  -I"$PWD/src/libgo/fiber/include" -I"$PWD/release/libgo/include" \
+  "$PWD/wake_probe.c" "$PWD/release/libgo/libgo_fiber.a" \
+  "$PWD/release/libgo/libnostrgo.a" -lnsync -pthread -o "$PWD/wake-probe"
+for i in 1 2 3; do
+  flock /tmp/w27-perf.lock timeout 15 strace -ff -ttt -T \
+    -e trace=epoll_wait,epoll_pwait,epoll_pwait2,futex \
+    -o "$PWD/epoll-$i" "$PWD/wake-probe"
+done
+# Compile wake_bracket.c as wake-bracket with the same command and flags.
+flock /tmp/w27-perf.lock sudo -n perf record -a --clockid mono \
+  -e sched:sched_wakeup --filter 'comm == "u27-poller" || comm == "u27-worker"' \
+  -o "$PWD/bracket.data" -- "$PWD/wake-bracket" > "$PWD/bracket-windows.txt"
+sudo -n perf script --ns -i "$PWD/bracket.data" > "$PWD/bracket-events.txt"
+```
+
+For strace, identify the poller by its epoll returns and match each
+`FUTEX_WAKE_PRIVATE` returning 1 against addresses of the worker's
+successful untimed condition waits before the next poll return. For
+perf, intersect each target-thread event with the corresponding
+monotonic send/read window. An initial unbracketed system-wide capture
+also saw both thread names; the bracketed capture is what separates
+data-path wakes from startup/teardown and other notifications.
+
+No new polling design was prototyped. The measurement confirms the
+independent poller handoff cost, but does not identify a safe replacement
+for guaranteed poll progress when every worker is busy. That is the
+failure mode of the rejected Wave 26 worker-poll approach; keep the
+dedicated poller and leave the bead open.
+
+The retained changes for this round are documentation-only (no version
+bump). Both static plan checkers and whitespace check passed. VM build,
+trace and matrix files and the local transfer directory were removed.
