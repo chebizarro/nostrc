@@ -259,6 +259,7 @@ static json_t *acl(const fipsd_control_snapshot *s)
     boolean(d, "deny_all", s->acl.deny_all); set(d, "allow_entries", copy_array(s->acl.allow_entries));
     set(d, "deny_entries", copy_array(s->acl.deny_entries));
     set(d, "allow_file_entries", copy_array(s->acl.allow_file_entries)); set(d, "deny_file_entries", copy_array(s->acl.deny_file_entries));
+    set(d, "barred", copy_array(s->acl.barred));
     return d;
 }
 static json_t *metrics(const fipsd_control_snapshot *s)

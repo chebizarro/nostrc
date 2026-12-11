@@ -108,6 +108,8 @@ bool fipsd_dp_result(handlers *h, const fipsd_crypto_job *j)
     }
     if (j->result != FIPS_NOISE_OK) {
         if (j->operation == FIPSD_CRYPTO_OPEN && p->session && fipsd_dp_open_retry(h, p)) FIPSD_PERF_RETURN(perf_start, LINK_DISPATCH, true);
+        /* Every held session epoch refused it (upstream FrameUnauthenticated). */
+        if (j->operation == FIPSD_CRYPTO_OPEN && p->session) hs_session_seen(h, &p->peer, &p->carrier, false);
         bloom_result(h, rec, p, j, false);
         ++h->dataplane->stats.authentication_failed;
         fipsd_dp_reject_frame(h, j->operation == FIPSD_CRYPTO_OPEN ? FIPSD_DP_AUTH : FIPSD_DP_SEND);

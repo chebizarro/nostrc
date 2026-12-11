@@ -303,14 +303,21 @@ void hs_session_datagram_received(handlers *h, peer_rec *rec, const uint8_t *bod
     if (action.kind == FIPS_FSP_ReceiveRoutingSignal) { hs_routing_signal(h, rec, &dg.src_addr, frame, flen); return; }
     if (action.kind == FIPS_FSP_ReceiveSetup) { setup_received(h, rec, &dg, frame, flen); return; }
     fips_session_entry *entry = fips_session_table_by_peer(&h->sessions, dg.src_addr);
-    if (!entry) { ++h->counters.sess_decode_error; METRIC(h, session, unknown_session); return; }
+    if (!entry) {
+        ++h->counters.sess_decode_error; METRIC(h, session, unknown_session);
+        if (action.kind == FIPS_FSP_ReceiveEncrypted) hs_session_seen(h, &dg.src_addr, &rec->addr, false);
+        return;
+    }
     session_ext *x = hs_session_ext(h, entry);
     x->carrier = rec->addr;
     if (action.kind == FIPS_FSP_ReceiveEncrypted) {
         /* Inbound fusion: opened with the link frame; admitted here. */
         if (fipsd_dp_preopened(h, rec, entry, &dg.src_addr, frame, flen)) return;
         const fipsd_peer_info *info = fipsd_active_peer_info(rec->peer);
-        (void)fipsd_dp_open(h, rec, entry, info->transport, &info->addr, frame, flen);
+        /* No key to try before the session is established: unreadable, as
+         * upstream counts its not-established drop. */
+        if (!fipsd_dp_open(h, rec, entry, info->transport, &info->addr, frame, flen) && !x->established)
+            hs_session_seen(h, &dg.src_addr, &rec->addr, false);
         return;
     }
     fips_rekey_env env; hs_env(h, &env, 0);
@@ -480,10 +487,26 @@ void hs_session_close_all(handlers *h)
         if (h->session_entries[i].occupied) close_entry(h, &h->session_entries[i], FIPS_REKEY_CLOSE_Shutdown);
 }
 void hs_session_peer_removed(handlers *h, const fips_node_addr *peer) { fipsd_dp_mtu_release(h->dataplane, peer); }
-void hs_session_redial(handlers *h, const fips_node_addr *peer)
+void hs_session_seen(handlers *h, const fips_node_addr *src, const fips_node_addr *link_peer, bool readable)
+{
+    peer_rec *rec = hs_rec_find(h, src);
+    if (!rec) return;
+    hs_seen *s = &rec->seen;
+    if (readable) {
+        if (s->readable < UINT32_MAX) ++s->readable;
+    } else if (!memcmp(src->bytes, link_peer->bytes, sizeof src->bytes)) {
+        /* Only a frame over the peer's own authenticated link is evidence of
+         * a split; a transit node could forge any other. */
+        if (s->unreadable < UINT32_MAX) ++s->unreadable;
+        s->has_lastbad = true; s->lastbad = hs_now(h);
+    } else if (s->relayed < UINT32_MAX) {
+        ++s->relayed;
+    }
+}
+bool hs_session_redial(handlers *h, const fips_node_addr *peer)
 {
     fips_session_entry *entry = fips_session_table_by_peer(&h->sessions, *peer);
-    if (!entry) return;
+    if (!entry) return false;
     close_entry(h, entry, FIPS_REKEY_CLOSE_CrossConnectionMove);
-    (void)hs_session_open(h, peer);
+    return hs_session_open(h, peer);
 }

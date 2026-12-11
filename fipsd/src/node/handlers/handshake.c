@@ -25,8 +25,16 @@ typedef struct handshake_plan {
     uint64_t obsolete_candidate;
     fips_node_addr removed_peer;
     bool removed;
+    fips_settle_why removed_why;
     fips_rekey_close close;
     fips_fmp_disconnect_reason reason;
+    /* A redial's proof (LEG_HEARD): the leg's address, and what the node read
+     * of the held peer before the core stepped, for a redial-loop bar. */
+    const fips_settle_pair *leg_to;
+    bool has_looping, has_flipping;
+    fips_settle_looping looping, flipping;
+    hs_seen seen;
+    bool looped;
 } handshake_plan;
 
 static bool settle(handshake_plan *, const fips_settle_input *, fips_instant, const fips_node_addr *);
@@ -361,6 +369,83 @@ static void carry_identity(const peer_rec *old, fipsd_active_peer *next)
         fipsd_peer_data_filter(to, &from->inbound_filter, from->filter_sequence, from->filter_received_at);
 }
 
+/* Upstream send_on_leg: a link message sealed under the redial leg's own
+ * session, to the address its msg1 came from. Best effort. */
+static bool leg_notify(handlers *h, fips_rekey_completed *done, const fips_settle_pair *to,
+    fips_fmp_disconnect_reason reason)
+{
+    fipsd_transport *t = hs_transport(h, to->transport);
+    if (!t || !done || !done->theirs.some) return false;
+    enum { HDR = FIPS_FRAMING_FMP_ESTABLISHED_HEADER_SIZE };
+    uint8_t msg[8], inner[16], frame[HDR + sizeof inner + FIPS_NOISE_TAG_SIZE];
+    fips_writer w; fips_writer_init(&w, msg, sizeof msg);
+    fips_writer iw; fips_writer_init(&iw, inner, sizeof inner);
+    fips_fmp_disconnect d = {reason};
+    if (fips_fmp_disconnect_encode(&d, &w, NULL) != FIPS_OK ||
+        fips_fmp_prepend_inner_header(0, msg, fips_writer_len(&w), &iw, NULL) != FIPS_OK) return false;
+    size_t n = fips_writer_len(&iw), sealed = 0;
+    fips_fmp_build_established_header((fips_session_index){done->theirs.value},
+        fips_noise_session_current_send_counter(&done->session), 0, (uint16_t)n, frame);
+    bool ok = fips_noise_session_seal(&done->session, frame, HDR, inner, n, frame + HDR,
+        sizeof frame - HDR, &sealed) == FIPS_NOISE_OK &&
+        fipsd_transport_send_lane(t, FIPSD_TRANSPORT_LANE_CONTROL, &to->addr, frame, HDR + sealed) == 0;
+    if (ok) ++h->counters.frames_sent; else ++h->counters.send_failed;
+    sodium_memzero(inner, sizeof inner);
+    return ok;
+}
+/* Upstream bar_redial, at the core's refusal of a redial's proof: the peer's
+ * redials kept replacing its peering (split: none of its end-to-end traffic
+ * could be read; alternating: onto another transport each time), so the core
+ * barred the identity instead of swapping. The trip is logged and counted;
+ * the peer is told Disconnect on the leg, here, and on the held link by the
+ * Remove that follows (notify, ProtocolError), which removes it as an
+ * operator disconnect does. The caller re-seeds a configured reconnect. */
+static void bar_redial(handshake_plan *x, const fips_settle_output *o)
+{
+    handlers *h = x->h;
+    bool split = o->refusal == FIPS_SETTLE_GATE_LOOPED_SPLIT;
+    x->looped = true;
+    x->close = FIPS_REKEY_CLOSE_Disconnect; x->reason = FIPS_FMP_ProtocolError; x->notify = true;
+    fips_instant now = hs_now(h);
+    fips_settle_barring b = {0};
+    const fips_settle_table *t = hs_settle_view(h);
+    bool barring = t && fips_settle_gate_barred(fips_settle_table_gates(t), &o->peer, now, &b);
+    bool has = split ? x->has_looping : x->has_flipping;
+    const fips_settle_looping *chain = split ? &x->looping : &x->flipping;
+    uint64_t window = has ? now.ops->saturating_duration_since(now, chain->first).secs : 0;
+    uint64_t unreadable = has ? (uint64_t)chain->unreadable + x->seen.unreadable : 0;
+    char hex[33]; (void)fips_node_addr_format(&o->peer, hex, sizeof hex);
+    FIPSD_WARN(HMOD, "Redial loop detected: disconnected the peer and refusing its connections "
+        "(peer=%s rule=%s swaps=%u window_s=%llu unreadable=%llu relayed=%u barred_s=%llu trips=%u)",
+        hex, split ? "split-session" : "alternating-transports", has ? (unsigned)chain->swaps : 0u,
+        (unsigned long long)window, (unsigned long long)unreadable, (unsigned)x->seen.relayed,
+        (unsigned long long)(barring ? b.remaining.secs : 0), barring ? (unsigned)b.trips : 0u);
+    METRIC(h, handshake, redial_loops);
+    if (split) METRIC(h, handshake, split_loops); else METRIC(h, handshake, alternating_loops);
+    if (x->leg_to) (void)leg_notify(h, x->done, x->leg_to, FIPS_FMP_ProtocolError);
+}
+/* The handshake counter a core refusal records (upstream record_reject). */
+static void count_reject(handlers *h, const fips_settle_output *o)
+{
+    if (o->denial == FIPS_SETTLE_DENIAL_FULL) ++h->counters.hs_rate_limited;
+    if (o->denial == FIPS_SETTLE_DENIAL_GATE && o->refusal == FIPS_SETTLE_GATE_BARRED) {
+        char hex[33]; (void)fips_node_addr_format(&o->peer, hex, sizeof hex);
+        FIPSD_DEBUG(HMOD, "Refused a peer barred after a redial loop (peer=%s context=%s)", hex,
+            !o->has_source ? "msg1" : o->source == FIPS_SETTLE_SOURCE_DIAL ? "dial" :
+            o->source == FIPS_SETTLE_SOURCE_OWN_MSG2 ? "msg2" : "msg1");
+        METRIC(h, handshake, barred); return;
+    }
+    if (o->has_source && o->source == FIPS_SETTLE_SOURCE_REDIAL) {
+        /* Upstream refuse_redial: held, dampened, or seen; full/cap as bad_state. */
+        if (o->denial == FIPS_SETTLE_DENIAL_HELD) METRIC(h, handshake, redial_held);
+        else if (o->denial != FIPS_SETTLE_DENIAL_GATE) METRIC(h, handshake, bad_state);
+        else if (o->refusal == FIPS_SETTLE_GATE_DAMPENED) METRIC(h, handshake, redial_dampened);
+        else METRIC(h, handshake, redial_seen);
+        return;
+    }
+    if (o->denial == FIPS_SETTLE_DENIAL_CAP) METRIC(h, handshake, max_peers);
+    if (o->refusal == FIPS_SETTLE_GATE_SILENT) METRIC(h, handshake, silent_backoff);
+}
 static void apply_plan(void *ctx, const fips_settle_output *o, fips_rekey_index_lease *lease)
 {
     handshake_plan *x = ctx;
@@ -384,9 +469,9 @@ static void apply_plan(void *ctx, const fips_settle_output *o, fips_rekey_index_
     case FIPS_SETTLE_OUT_REJECT:
         x->rejected = true;
         ++h->counters.hs_rejected;
-        if (o->denial == FIPS_SETTLE_DENIAL_CAP) METRIC(h, handshake, max_peers);
-        if (o->denial == FIPS_SETTLE_DENIAL_FULL) ++h->counters.hs_rate_limited;
-        if (o->refusal == FIPS_SETTLE_GATE_SILENT) METRIC(h, handshake, silent_backoff);
+        if (o->denial == FIPS_SETTLE_DENIAL_GATE && (o->refusal == FIPS_SETTLE_GATE_LOOPED_SPLIT ||
+            o->refusal == FIPS_SETTLE_GATE_LOOPED_ALTERNATING)) bar_redial(x, o);
+        else count_reject(h, o);
         break;
     case FIPS_SETTLE_OUT_REMOVE: {
         peer_rec *rec = hs_rec_find(h, &o->peer);
@@ -409,7 +494,7 @@ static void apply_plan(void *ctx, const fips_settle_output *o, fips_rekey_index_
             x->cancel_candidate = false;
             sodium_memzero(&rec->restart, sizeof rec->restart);
         }
-        x->removed = true; x->removed_peer = rec->addr;
+        x->removed = true; x->removed_peer = rec->addr; x->removed_why = o->why;
         remove_peer_carry(h, rec, why, x->notify, reason, &x->carry, same_process);
         hs_peering_removed(h, &o->peer, o->why, replaced);
         break;
@@ -625,6 +710,22 @@ bool hs_disconnect(handlers *h, const fips_node_addr *peer, fips_fmp_disconnect_
     if (c) c->used = false;
     return any;
 }
+/* Upstream api_unbar: the core clears the bar; a configured reconnect held
+ * back for it is due now. */
+bool hs_unbar(handlers *h, const fips_node_addr *peer)
+{
+    fips_instant now = hs_now(h);
+    fips_settle_barring b;
+    const fips_settle_table *t = hs_settle_view(h);
+    if (!t || !fips_settle_gate_barred(fips_settle_table_gates(t), peer, now, &b)) return false;
+    handshake_plan plan = {.h = h};
+    if (!settle(&plan, &(fips_settle_input){.kind = FIPS_SETTLE_IN_UNBAR, .data.peer = *peer}, now, NULL)) return false;
+    char hex[33]; (void)fips_node_addr_format(peer, hex, sizeof hex);
+    FIPSD_INFO(HMOD, "Cleared the peer's redial-loop bar (peer=%s)", hex);
+    hs_timers_invalidate(h);
+    hs_mark_dirty(h); /* show_acl's barred list */
+    return true;
+}
 /* A refused authenticated arrival can release its carrier only when
  * nothing else uses it. A probing Bundle path is also a host reservation
  * even though it does not qualify for the established IK rate bucket. */
@@ -755,6 +856,7 @@ static bool msg1(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
         memcpy(c->msg1.bytes, frame, len); c->msg1.len = len;
         memcpy(c->ephemeral, token.proof.ephemeral, sizeof(c->ephemeral));
         ++h->restart_pending; hs_timers_invalidate(h);
+        if (redial) METRIC(h, handshake, redials); else METRIC(h, handshake, restarts_held);
     }
     ok = beside || plan.created;
     sodium_memzero(&msg2, sizeof msg2);
@@ -859,16 +961,25 @@ bool hs_restart_result(handlers *h, const fipsd_crypto_job *j)
     if (!hs_transport(h, c->transport)) { restart_clear(h, rec, now); return true; }
 
     restart_candidate confirmed = *c;
+    fips_settle_pair leg_to = {confirmed.transport, confirmed.addr};
     fips_fmp_epoch old_epoch = link_epoch(rec);
     bool changed_epoch = old_epoch.present && memcmp(old_epoch.bytes, confirmed.done.epoch, 8);
     fipsd_peer_ticket ticket = {0};
     handshake_plan plan = {.h = h, .identity = &identity, .done = &confirmed.done,
         .ticket = &ticket, .link = confirmed.link.value, .expect_install = true, .carry_link = confirmed.replace,
         .redial = confirmed.redial, .reconcile_candidates = true,
-        .close = FIPS_REKEY_CLOSE_Admin, .reason = FIPS_FMP_Other};
+        .close = FIPS_REKEY_CLOSE_Admin, .reason = FIPS_FMP_Other, .leg_to = &leg_to, .seen = rec->seen};
     (void)fips_fmp_rekey_setup_record(confirmed.msg1.bytes, confirmed.msg1.len, &confirmed.msg2, &plan.facts.record);
+    const fips_settle_gates *gates = fips_settle_table_gates(hs_settle_view(h));
+    plan.has_looping = fips_settle_gate_looping(gates, &rec->addr, &plan.looping);
+    plan.has_flipping = fips_settle_gate_flipping(gates, &rec->addr, &plan.flipping);
     fips_settle_input proof = {.kind = FIPS_SETTLE_IN_LEG_HEARD,
-        .data.leg_heard = {.link = confirmed.link.value, .from = {p->transport, p->endpoint}}};
+        .data.leg_heard = {.link = confirmed.link.value, .from = {p->transport, p->endpoint},
+            .seen = {.readable = rec->seen.readable, .unreadable = rec->seen.unreadable,
+                .has_lastbad = rec->seen.has_lastbad}}};
+    if (rec->seen.has_lastbad)
+        proof.data.leg_heard.seen.lastbad = rec->seen.lastbad.ops->saturating_duration_since(rec->seen.lastbad, rec->established_at);
+    fips_node_addr held = rec->addr;
     bool committed = settle(&plan, &proof, now, NULL);
     peer_rec *created = plan.created;
     if (!committed && rec->used && rec->restart.used) restart_clear(h, rec, now);
@@ -877,7 +988,12 @@ bool hs_restart_result(handlers *h, const fipsd_crypto_job *j)
             .link = confirmed.link.value, .pair = {p->transport, p->endpoint}, .proven = FIPS_SETTLE_LIVE}};
         (void)hs_settle_feedback(h, &live_path);
     }
-    if (created && plan.reopen_session) hs_session_redial(h, &created->addr);
+    if (created && plan.reopen_session && hs_session_redial(h, &created->addr))
+        METRIC(h, handshake, redial_session_reopens);
+    if (created && plan.adopt) METRIC(h, handshake, redials_adopted);
+    else if (created && plan.removed && plan.removed_why == FIPS_SETTLE_WHY_RESTART) METRIC(h, handshake, restarts_proven);
+    else if (created) METRIC(h, handshake, redials_proven);
+    if (committed && plan.looped) hs_peering_barred(h, &held);
     if (created && changed_epoch)
         restart_remember(h, &identity.node_addr, old_epoch.bytes, true, (fips_instant){0});
     if (created) {
@@ -895,7 +1011,7 @@ bool hs_restart_result(handlers *h, const fipsd_crypto_job *j)
             fipsd_dp_link_deliver(h, created, p, p->output + result.begin, result.end - result.begin);
     } else {
         if (ticket.owner) fipsd_peer_budget_release(&ticket);
-        ++h->counters.hs_failed;
+        if (!plan.looped) ++h->counters.hs_failed;
     }
     fips_rekey_completed_clear(&confirmed.done); sodium_memzero(&confirmed, sizeof confirmed);
     hs_mark_dirty(h);
@@ -990,6 +1106,8 @@ static bool msg2(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
         .data.msg2 = {.link = leg->link.value, .from = {t->id, *from}}};
     memcpy(in.data.msg2.epoch, read.done.epoch, sizeof(in.data.msg2.epoch));
     bool committed = settle(&plan, &in, now, NULL);
+    /* The restart's leg won this dial's tie-break: its msg2 proved it. */
+    if (plan.created && crossed.used && plan.link == crossed.link.value) METRIC(h, handshake, restarts_proven);
     if (plan.created && changed_epoch)
         restart_remember(h, &leg->expected.node_addr, old_epoch.bytes, true, (fips_instant){0});
     if (crossed_ticket.owner) fipsd_peer_budget_release(&crossed_ticket);

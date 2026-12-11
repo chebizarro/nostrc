@@ -128,6 +128,7 @@ typedef struct fipsd_control_snapshot {
         const char *allow_file, *deny_file, *effective_mode, *default_decision;
         bool enforcement_active, allow_all, deny_all;
         const json_t *allow_file_entries, *deny_file_entries, *allow_entries, *deny_entries;
+        const json_t *barred; /* peers barred after a redial loop; NULL renders [] */
     } acl;
     fipsd_control_counters forwarding, lookup, tree_stats, bloom_stats, congestion;
     fipsd_control_counters errors, native, dataplane, handshake, session;

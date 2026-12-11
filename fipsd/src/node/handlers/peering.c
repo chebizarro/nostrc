@@ -302,6 +302,14 @@ void hs_peering_forget(handlers *h, const fips_node_addr *peer)
 {
     if (fipsd_peering_forget(&h->peering.core, peer)) hs_timers_invalidate(h);
 }
+/* Upstream note_barred, after a redial loop's admin removal forgot the entry:
+ * a configured auto-reconnect peer keeps one, held back until the bar ends. */
+void hs_peering_barred(handlers *h, const fips_node_addr *peer)
+{
+    hs_peering_observe(h);
+    hs_peering *p = &h->peering;
+    if (fipsd_peering_on_barred(&p->core, peer, hs_now(h), policy(h, false), p->gate)) hs_timers_invalidate(h);
+}
 
 bool fipsd_node_overlay_accepted(fipsd_node_overlay_outcome o)
 {

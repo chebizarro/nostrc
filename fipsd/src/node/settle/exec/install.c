@@ -9,6 +9,7 @@ static void promoted(handlers *h, peer_rec *rec)
 {
     ++h->counters.hs_promoted;
     rec->established_at = rec->last_heard = hs_now(h);
+    rec->seen = (hs_seen){0}; /* counted from this promotion */
     rec->tree_pending = true; rec->filter_pending = true;
     hs_peering_forget(h, &rec->addr); /* a promotion drops its pending retry */
     hs_mmp_peer_added(h, rec);

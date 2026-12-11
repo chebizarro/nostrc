@@ -125,7 +125,7 @@ int main(void)
     {
         json_t *metrics = nt_query(&a, "show_metrics");
         json_t *hs = json_object_get(data_of(metrics, NULL), "handshake");
-        assert(json_object_size(hs) == 8);
+        assert(json_object_size(hs) == 21);
         json_decref(metrics);
         json_t *peers = nt_query(&a, "show_peers"); assert(json_array_size(data_of(peers, "peers")) == 0); json_decref(peers);
     }

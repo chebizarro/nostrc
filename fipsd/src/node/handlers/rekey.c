@@ -357,6 +357,7 @@ static bool session_execute(handlers *h, fips_session_entry *entry, const uint8_
         hs_mark_dirty(h);
     }
     if (r.delivered && entry->occupied && input && r.end <= len && r.begin <= r.end) {
+        if (ext) hs_session_seen(h, &entry->peer, &ext->carrier, true);
         /* Only after AEAD AND replay admission: plaintext CP fields at the
          * endpoint are never accepted by the transit warming path. */
         fips_fsp_encrypted_header header;

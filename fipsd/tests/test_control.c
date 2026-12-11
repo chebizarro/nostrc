@@ -201,7 +201,7 @@ static void test_registry_and_history(void)
     FAMILY(congestion, congestion); FAMILY(errors, errors); FAMILY(native, native); FAMILY(dataplane, dataplane);
     FAMILY(handshake, handshake); FAMILY(session, session);
     json_t *m = fipsd_control_query(&s, "show_metrics", NULL), *d = json_object_get(m, "data"); CHECK(d);
-    CHECK(json_object_size(d) == 11 && json_object_size(json_object_get(d, "handshake")) == 8);
+    CHECK(json_object_size(d) == 11 && json_object_size(json_object_get(d, "handshake")) == 21);
     CHECK(json_object_size(json_object_get(d, "session")) == 18 && json_object_size(json_object_get(d, "dataplane")) == 4);
     CHECK(json_equal(json_object_get(d, "lookup"), json_object_get(d, "discovery")));
     CHECK(!json_object_get(json_object_get(d, "handshake"), "promoted")); /* internal progress, not upstream metric */

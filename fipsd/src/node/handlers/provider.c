@@ -212,6 +212,26 @@ static cache_view *cache_scan(handlers *h, fips_instant now, uint64_t now_ms)
     v->rows = cc.rows; v->nrows = cc.n;
     return v;
 }
+/* Upstream barred_peers: every bar running now, with the npub while the
+ * identity is still known. */
+static const json_t *barred_json(handlers *h, snap *x, fips_instant now)
+{
+    const fips_settle_table *t = hs_settle_view(h);
+    json_t *out = sjson(x, json_array());
+    if (!t || !out) return out;
+    enum { MAX = 64 };
+    fips_node_addr peers[MAX]; fips_settle_barring bars[MAX];
+    size_t n = fips_settle_gate_bars(fips_settle_table_gates(t), now, peers, bars, MAX);
+    for (size_t i = 0; i < n && i < MAX; ++i) {
+        const char *npub = npub_of(h, x, &peers[i]);
+        const char *hex = hex_of(x, &peers[i]), *display = display_of(x, &peers[i]);
+        json_t *row = json_pack("{s:o,s:s,s:s,s:I,s:I}", "npub", npub ? json_string(npub) : json_null(),
+            "node_addr", hex, "display_name", display,
+            "remaining_secs", (json_int_t)bars[i].remaining.secs, "trips", (json_int_t)bars[i].trips);
+        if (row) json_array_append_new(out, row);
+    }
+    return out;
+}
 static snap *build(handlers *h, fips_instant now)
 {
     FIPSD_PERF_BEGIN(header_start);
@@ -240,6 +260,7 @@ static snap *build(handlers *h, fips_instant now)
     s->acl.deny_entries = json_object_get(acl, "deny_entries");
     s->acl.allow_file_entries = json_object_get(acl, "allow_file_entries");
     s->acl.deny_file_entries = json_object_get(acl, "deny_file_entries");
+    s->acl.barred = barred_json(h, x, now);
     go_refptr_release(&cfg);
     /* Upstream node mesh estimate and last filter actually sent up-tree. */
     if (hs_stats_mesh(h, &x->mesh)) { x->has_mesh = true; s->estimated_mesh_size = &x->mesh; }
@@ -604,13 +625,32 @@ json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
         if (!t || !addr || fipsd_transport_parse_address(t, addr, &a) != FIPS_OK) return fipsd_control_error("unknown transport or address");
         (void)fipsd_identity_cache_put(&h->identities, peer, hs_wall_ms(h));
         bool ok = hs_dial(h, &peer, t->id, &a, false);
-        return ok ? fipsd_control_ok(json_pack("{s:s}", "result", hs_rec_find(h, &peer.node_addr) ? "connected" : "connecting"))
-                  : fipsd_control_error("connection refused by admission");
+        if (ok) return fipsd_control_ok(json_pack("{s:s}", "result", hs_rec_find(h, &peer.node_addr) ? "connected" : "connecting"));
+        fips_settle_barring b;
+        const fips_settle_table *view = hs_settle_view(h);
+        if (view && fips_settle_gate_barred(fips_settle_table_gates(view), &peer.node_addr, hs_now(h), &b)) {
+            const char *npub = json_string_value(json_object_get(params, "npub"));
+            char message[320];
+            snprintf(message, sizeof message, "peer %s barred after a redial loop for %llu s more; fipsctl acl unbar %s clears it",
+                npub, (unsigned long long)b.remaining.secs, npub);
+            return fipsd_control_error(message);
+        }
+        return fipsd_control_error("connection refused by admission");
     }
     if (!strcmp(name, "disconnect")) {
         if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");
         bool any = hs_disconnect(h, &peer.node_addr, FIPS_FMP_Shutdown, true);
         return any ? fipsd_control_ok(json_pack("{s:s}", "result", "disconnected")) : fipsd_control_error("peer not found");
+    }
+    if (!strcmp(name, "unbar")) {
+        const char *npub = json_string_value(json_object_get(params, "npub"));
+        char message[200];
+        if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid npub");
+        if (!hs_unbar(h, &peer.node_addr)) {
+            snprintf(message, sizeof message, "peer not barred: %s", npub);
+            return fipsd_control_error(message);
+        }
+        return fipsd_control_ok(json_pack("{s:s,s:b}", "npub", npub, "unbarred", 1));
     }
     if (!strcmp(name, "path_show")) {
         if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");

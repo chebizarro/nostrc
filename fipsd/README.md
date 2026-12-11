@@ -193,7 +193,13 @@ SIGHUP. No new config schema/defaults or config-golden changes are required.
 
 `show_acl` now projects actual policy. Rejection counts are upstream
 `show_metrics.handshake.bad_state`, **not an invented `show_acl` counter**.
-`show_metrics` is a documented upstream command; it exposes all 154 upstream
+Its `barred` list is upstream's: the peers the settlement core barred after a
+redial loop (split-session or alternating-transport), each with its npub
+while known, `node_addr`, `display_name`, `remaining_secs` and `trips`. The
+live `unbar` command (`fipsctl acl unbar <peer>`) clears one; the trips are
+counted in `show_metrics.handshake.{redial_loops,split_loops,alternating_loops}`
+and the refusals while barred in `handshake.barred`.
+`show_metrics` is a documented upstream command; it exposes all 167 upstream
 uint64 counter names in the ten families below (plus the deprecated `discovery`
 alias of `lookup`). No gauges/histograms or C-only handshake progress names are
 added. Dispatcher totals and typed rejection counters feed the registry;
@@ -1455,9 +1461,9 @@ views below remain the answer.
 | `show_stats_list` | Actual libfips-core metric metadata and ring constants | Fully available |
 | `show_stats_history`, `show_stats_all_history`, `show_stats_peers`, `show_stats_history_all_peers` | Metric/window/granularity/peer validation, actual history queries, retained peer metadata and display ordering | Empty rings, null-padded history; per-peer query refuses an untracked peer |
 | `show_metrics` | All registry families, including discovery/lookup alias | Error `subsystem not started` until dataplane/handshake/session families are supplied |
-| `connect`, `disconnect`, `path_show`, `path_pin`, `path_unpin`, `probe_start`, `probe_poll`, `probe_cancel` | Required-parameter validation and live provider dispatch; `probe.{c,h}` renders stage reports | Error `subsystem not started` after validation; never claims a mutation succeeded |
+| `connect`, `disconnect`, `unbar`, `path_show`, `path_pin`, `path_unpin`, `probe_start`, `probe_poll`, `probe_cancel` | Required-parameter validation and live provider dispatch; `probe.{c,h}` renders stage reports | Error `subsystem not started` after validation; never claims a mutation succeeded |
 
-These are **20 read queries and 8 live commands**, pinned to upstream
+These are **20 read queries and 9 live commands**, pinned to upstream
 `6aa80504baa0fa312b392009eea0e3e59fb6fe4c`. The C-host pre-node initialization
 errors are explicit availability refusals in the upstream envelope, not a
 claim that upstream constructs a node without an identity. Once a node owner
@@ -4427,7 +4433,7 @@ jansson and libfips-core (identities, addresses, key files): no libgo and no
 `fipsd_fipsctl_test` links the code the tool runs; the `fipsctl` executable
 installs beside `fipsd`. The command contract is upstream
 `docs/reference/cli-fipsctl.md`: `show status|peers|links|tree|sessions|bloom|mmp|cache|connections|transports|routing|identity-cache|native-flows`,
-`acl show`, `stats list|metrics|peers|history <metric> [--peer] [--window]
+`acl show|unbar <peer>`, `stats list|metrics|peers|history <metric> [--peer] [--window]
 [--granularity] [--plot]`, `keygen [-d DIR] [-f] [-s]`, `address [identity]
 [-k PATH]`, `connect <peer> <address> <transport>`, `disconnect <peer>`, `path
 show|pin|unpin`, `probe <target> [--json] [--timeout]`, `-s/--socket`, `-V`,

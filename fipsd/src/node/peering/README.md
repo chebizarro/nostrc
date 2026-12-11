@@ -99,7 +99,10 @@ The dispatcher drives this core from `node/handlers/peering.c` (upstream
 - the policy comes from `node.retry.*`, per-peer `auto_reconnect`, nostr
   `open_discovery_max_pending` (stored up to 1024) and the advert TTL × 2.
   The budget comes from `node.limits` against the peer and leg tables.
+- a redial-loop bar (handshake.c `bar_redial`) re-seeds a configured
+  auto-reconnect peer through `on_barred` after its admin removal forgot the
+  entry; the entry's wake waits for the bar's end, and `fipsctl acl unbar`
+  makes it due at once.
 
 Open: the opportunistic layer's pools are empty. Transport-beacon and LAN
-dials keep their own paths in `node/handlers` and `mdns`. `on_barred` is
-wired with the redial-loop bar (nostrc-qtpj9.7).
+dials keep their own paths in `node/handlers` and `mdns`.

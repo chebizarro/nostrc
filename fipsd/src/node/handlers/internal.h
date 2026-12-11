@@ -80,6 +80,14 @@ typedef struct restart_candidate {
     fips_link_id link;
 } restart_candidate;
 /* Host record beside each table member (dispatcher-only). */
+/* What the node saw of a held peer's end-to-end session frames since its
+ * promotion (upstream PeerData seen): read at a redial's proof, where the
+ * core's split rule needs unreadable frames over the peer's own link. */
+typedef struct hs_seen {
+    uint32_t readable, unreadable, relayed;
+    bool has_lastbad;
+    fips_instant lastbad;
+} hs_seen;
 typedef struct peer_rec {
     bool used, path_live, tree_pending, filter_pending, heard, disconnecting;
     fips_node_addr addr;
@@ -99,6 +107,7 @@ typedef struct peer_rec {
     uint32_t rtt_ms;
     bool has_rtt;
     fipsd_peer_tokens coord_hints;
+    hs_seen seen;
 } peer_rec;
 typedef struct index_entry { bool used; uint32_t index; fips_rekey_transport transport; fips_node_addr peer; } index_entry;
 /* L4 (nostrc-f66sr.10) plaintext ownership. A user datagram is copied, never
@@ -426,6 +435,11 @@ bool hs_acl_authorize(handlers *, const fips_peer_identity *, const char *contex
 bool hs_handshake_frame(handlers *h, fipsd_transport *t, const fips_transport_addr *from, uint8_t *frame, size_t len, int phase);
 bool hs_dial(handlers *h, const fips_peer_identity *peer, fips_transport_id transport, const fips_transport_addr *addr, bool configured);
 bool hs_disconnect(handlers *h, const fips_node_addr *peer, fips_fmp_disconnect_reason reason, bool notify_peer);
+/* Clear a redial-loop bar (fipsctl acl unbar): false when none is running. */
+bool hs_unbar(handlers *h, const fips_node_addr *peer);
+/* Count one end-to-end session frame from the held peer src that arrived over
+ * link_peer's link (upstream note_session). */
+void hs_session_seen(handlers *h, const fips_node_addr *src, const fips_node_addr *link_peer, bool readable);
 void hs_leg_transport_event(handlers *, pending_leg *, bool connected);
 bool hs_peer_effects(handlers *h, fipsd_active_peer *peer, const fipsd_peer_actions *actions);
 fips_instant hs_legs_next(handlers *h); /* exact: earliest leg, restart-hold and peering deadline */
@@ -444,6 +458,7 @@ fips_instant hs_peering_next(handlers *h);
 void hs_peering_dial_failed(handlers *h, const fips_node_addr *peer, const fips_link_id *ending);
 void hs_peering_removed(handlers *h, const fips_node_addr *peer, fips_settle_why why, bool replaced);
 void hs_peering_forget(handlers *h, const fips_node_addr *peer);
+void hs_peering_barred(handlers *h, const fips_node_addr *peer);
 void hs_peering_overlay(handlers *h, const fips_peer_identity *peer, uint64_t created_at_secs, bool sweep,
     const fipsd_node_overlay_endpoint *to, size_t count, const fipsd_node_overlay_feedback *feedback);
 void hs_peering_reoffer(handlers *h);
@@ -509,7 +524,7 @@ void hs_session_tick(handlers *h, fips_instant now);
 fips_instant hs_session_next(handlers *h); /* exact: earliest session machine wake */
 void hs_session_close_all(handlers *h);
 void hs_session_peer_removed(handlers *h, const fips_node_addr *peer);
-void hs_session_redial(handlers *, const fips_node_addr *);
+bool hs_session_redial(handlers *, const fips_node_addr *); /* whether the session opened again */
 void hs_session_coords_resolved(handlers *h, const fips_node_addr *dest);
 session_ext *hs_session_ext(handlers *h, const fips_session_entry *entry);
 bool hs_route_datagram(handlers *h, const fips_session_datagram *dg, const fips_node_addr *exclude, bool incoming_ce);
