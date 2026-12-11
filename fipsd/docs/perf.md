@@ -3253,3 +3253,162 @@ timed-select candidate, and do not imply the unmerged sibling work is green.
 Cleanup: the U-owned macOS scratch builds, Ubuntu `~/w27-perf`, and
 Windows `C:/Users/bizarro/w27-perf` were removed. Shared locks, cached
 Rust binaries, and sibling directories were left alone.
+
+### Wave 27 second round: Linux stealing and idle epoll wakes
+
+This round starts at `2e7b885fa` (runtime identical to `5399de531`);
+no other Wave 27 changes are included. Ubuntu arm64 VM, Release/GCC 13.3,
+one Linux epoll poller per two-worker daemon, same C-C IPv4 UDP harness,
+base native driver and 1,200-byte payloads. The sole candidate runtime
+delta was changing the unset `GOF_WORKSTEAL` default to 1 under
+`__linux__` (the epoll backend); it stays 0 elsewhere. Explicit numeric
+overrides, victim/queue thresholds, affinity and rebalancing were unchanged.
+The process environment did not set the stealing override in either cell.
+
+The same initial Release component closure above was used with
+`-DGO_WARNINGS_AS_ERRORS=ON -DCMAKE_C_FLAGS=-Werror`. The base daemon was
+copied before rebuilding `fipsd` after the candidate edit; commands:
+`flock /tmp/w27-build.lock cmake --build "$HOME/w27-perf/release" -j4
+--target fipsd fipsd_perf_native` (base), then the same lock and only
+`--target fipsd` for the candidate (configuration also locked).
+The matrix held `flock /tmp/w27-perf.lock` from start to finish; our own
+compiles and trace probes did not overlap it. The C base daemon satisfied
+the unused Rust path preflight; no Rust process was tested.
+
+Four paired rounds alternated base/candidate and candidate/base. Each cell
+starts four fresh daemon pairs: one fixed-100 pair (8 s, 300 latency
+samples), two fixed-500 pairs (4 s each, 300 samples) and one paced search
+(3 s per probe, 100 samples, strict loss <1%, relative resolution .02).
+The search reuses only its own pair across probes, and fixed-500 and search
+swap order in even rounds. These are the exact harness option sets in the
+first round's reproduction section above. No slow pair or failed search
+probe is excluded.
+
+#### nostrc-u19cz.10 — default not retained
+
+| Round | Fixed-500 loss % base (two pairs) | Fixed-500 loss % candidate (two pairs) | Paced selected offer Mbit/s, base / candidate |
+|---:|---|---|---:|
+| 1 | 0.303, 0.086 | 0.041, 0.113 | 787.50 / 862.50 |
+| 2 | 58.695, 45.525 | 0.138, 0.228 | 75.00 / 737.50 |
+| 3 | 12.241, 81.120 | 1.041, 0.393 | 42.97 / 400.00 |
+| 4 | 9.958, 4.503 | 24.833, 51.501 | 84.37 / 200.00 |
+
+Median/worst fixed-500 loss: **11.100% / 81.120%** base versus
+**0.311% / 51.501%** candidate; pairs at or above 1%: **6/8 → 3/8**.
+Median selected search offer: **79.69 → 568.75 Mbit/s**; the candidate
+selected a higher offer in all four searches. The base's worst fixed
+pair delivered 94.40 Mbit/s; the candidate's worst delivered 242.49 Mbit/s.
+
+| Round | 100 Mbit/s base CPU us/delivered datagram (sender / receiver) | Candidate (sender / receiver) | Base / candidate loss % |
+|---:|---|---|---|
+| 1 | 48.120 / 43.080 | 48.120 / 43.080 | 0.000 / 0.000 |
+| 2 | 49.610 / 39.466 | 49.080 / 42.600 | 2.999 / 0.000 |
+| 3 | 47.260 / 35.196 | 54.158 / 44.454 | 3.504 / 8.490 |
+| 4 | 57.903 / 41.398 | 56.681 / 43.471 | 12.750 / 0.072 |
+| Median CPU | 48.865 / 40.432 | 51.619 / 43.276 | — |
+
+This reproduced a Linux upside, but did **not** demonstrate high-rate
+nonregression. Both candidate fixed-500 pairs in round 4 lost substantially
+more than companion controls, even though that round's candidate search won.
+Candidate round-4 receiver flow-queue drops (26,655 and 40,412) rose alongside
+sender backpressure (24,180 and 64,954 offers). Results include both bad
+tails rather than treating them as extraneous VM noise. At 100 Mbit/s,
+median CPU per delivered datagram rose about 6% sender and 7% receiver,
+with mixed loss across rounds. These counts don't establish which fibers
+were moved or isolate a scheduling mechanism. Keep the opt-in and leave
+the bead open; do not merge the Linux default.
+
+Linux candidate TSan: with a task-local `src/libgo/third_party` symlink
+to the parent vendored dependencies, under `flock /tmp/w27-build.lock`:
+
+```sh
+cmake -S "$HOME/w27-perf/src/libgo" -B "$HOME/w27-perf/tsan" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang-18 \
+  -DCMAKE_CXX_COMPILER=clang++-18 -DGO_ENABLE_TSAN=ON \
+  -DNOSTR_USE_SYSTEM_NSYNC=OFF -DGO_WARNINGS_AS_ERRORS=ON
+cmake --build "$HOME/w27-perf/tsan" -j4
+```
+
+With `TSAN_OPTIONS=halt_on_error=1`, unset `GOF_WORKSTEAL` and
+`T=$HOME/w27-perf/tsan`:
+
+```sh
+ctest --test-dir "$T" -j4 --output-on-failure --no-tests=error
+ctest --test-dir "$T" -j4 --output-on-failure --no-tests=error \
+  --repeat until-fail:10 \
+  -R '^GoFiber(TsanMigrationTest|SchedWakeTest|ChanExtTestW8|IoIdleMultiPollerTestW4)$'
+```
+
+**51/51** tests passed, then **40/40** focused executions passed.
+The migration test independently enables stealing and checks that fibers
+move across workers. The TSan result does not establish throughput
+nonregression. No new macOS or Windows runs in this Linux-only round;
+the earlier platform and fuzz-build results are recorded above.
+
+#### nostrc-u19cz.18 — two idle-thread wakes per readiness
+
+Measure the idle path separately, not with tracing enabled in the traffic
+matrix. The scratch C probe uses a Unix datagram socketpair, one attached
+libgo worker, one epoll poller and a plain pthread writer. The reader calls
+`gof_read` for each of 200 ordered one-byte datagrams. The probe's override
+of `gof_trace_on_block` signals the writer after each committed I/O park;
+the writer spaces sends by 8 ms to isolate idle-to-runnable events. The
+probe checks exactly 200 committed parks and 200 matching reads. The
+spacing is part of the diagnostic workload, not a completion oracle.
+
+Three traced runs linked the untouched base archives. Each returned 200
+single-fd `EPOLLIN` readiness events from blocking `epoll_pwait` and
+**200 successful poller-issued futex wakes of the worker's condition
+variable** (one after each event; 600/600 pooled). The observed epoll
+waits took 8.790–18.492 ms. Seven other successful poller-issued futex
+wakes across those runs did not match the worker condition-variable
+addresses and are not counted as the targeted wakes.
+
+A separate kernel trace on the same workload counted 200
+kernel-to-poller wakes and 201 wakes targeting the worker in 200
+send-to-read windows (**401 / 200 = 2.005 thread wakes per readiness**):
+199 windows had poller then worker, and one had poller then two worker
+wakes. One unbracketed poller wake was also recorded. The bracket probe
+linked the identical wake path with the temporary default change
+explicitly overridden by `GOF_WORKSTEAL=0` (one worker cannot steal).
+Neither trace measures wakes when the target is already running, or
+under coalesced readiness or multi-fiber fanout.
+
+Exact invocation (from `$HOME/w27-perf`; `wake_probe.c` implements the
+scratch workload above, `wake_bracket.c` adds `CLOCK_MONOTONIC` before
+each send and after each read, printing the 200 windows after join):
+
+```sh
+flock /tmp/w27-build.lock cc -std=c11 -O2 -Wall -Wextra -Werror \
+  -I"$PWD/src/libgo/fiber/include" -I"$PWD/release/libgo/include" \
+  "$PWD/wake_probe.c" "$PWD/release/libgo/libgo_fiber.a" \
+  "$PWD/release/libgo/libnostrgo.a" -lnsync -pthread -o "$PWD/wake-probe"
+for i in 1 2 3; do
+  flock /tmp/w27-perf.lock timeout 15 strace -ff -ttt -T \
+    -e trace=epoll_wait,epoll_pwait,epoll_pwait2,futex \
+    -o "$PWD/epoll-$i" "$PWD/wake-probe"
+done
+# Compile wake_bracket.c as wake-bracket with the same command and flags.
+flock /tmp/w27-perf.lock sudo -n perf record -a --clockid mono \
+  -e sched:sched_wakeup --filter 'comm == "u27-poller" || comm == "u27-worker"' \
+  -o "$PWD/bracket.data" -- "$PWD/wake-bracket" > "$PWD/bracket-windows.txt"
+sudo -n perf script --ns -i "$PWD/bracket.data" > "$PWD/bracket-events.txt"
+```
+
+For strace, identify the poller by its epoll returns and match each
+`FUTEX_WAKE_PRIVATE` returning 1 against addresses of the worker's
+successful untimed condition waits before the next poll return. For
+perf, intersect each target-thread event with the corresponding
+monotonic send/read window. An initial unbracketed system-wide capture
+also saw both thread names; the bracketed capture is what separates
+data-path wakes from startup/teardown and other notifications.
+
+No new polling design was prototyped. The measurement confirms the
+independent poller handoff cost, but does not identify a safe replacement
+for guaranteed poll progress when every worker is busy. That is the
+failure mode of the rejected Wave 26 worker-poll approach; keep the
+dedicated poller and leave the bead open.
+
+The retained changes for this round are documentation-only (no version
+bump). Both static plan checkers and whitespace check passed. VM build,
+trace and matrix files and the local transfer directory were removed.
