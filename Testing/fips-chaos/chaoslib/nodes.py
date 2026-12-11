@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'fipsd' / 'tests'))
-from udp_interop import POLL, ControlError, Daemon, Failure, NativeFlow, Node, NotYet  # noqa: E402
+from udp_interop import POLL, ControlError, Daemon, Failure, NativeFlow, Node, NotYet, rust_fixture_config  # noqa: E402
 
 HEALTHY = {'c': {'active', 'established', 'maintaining'}, 'rust': {'connected'}}
 READY = {'c': 'fipsd running', 'rust': 'control socket listening'}
@@ -120,10 +120,14 @@ class Mesh:
         self.nodes.append(node)
         return node
 
+    def nsec(self, node):
+        return str(self.nodes.index(node) + 1) * 64
+
     def config_yaml(self, node):
-        index = self.nodes.index(node) + 1
-        nsec = str(index) * 64
-        lines = ['node:', f"  identity: {{nsec: '{nsec}', persistent: false}}",
+        # The pinned Rust daemon no longer reads node.identity.nsec: it loads a
+        # mode-0600 fips.key beside its YAML (placed by rust_fixture_config).
+        identity = 'persistent: true' if node.kind == 'rust' else f"nsec: '{self.nsec(node)}', persistent: false"
+        lines = ['node:', f"  identity: {{{identity}}}",
                  f"  control: {{enabled: true, socket_path: '{node.control}'}}"]
         if node.api_path:
             lines.append(f"  native_api: {{enabled: true, socket_path: '{node.api_path}'}}")
@@ -150,6 +154,8 @@ class Mesh:
     def start(self, *nodes):
         deadline = time.monotonic() + self.t.startup
         for node in nodes:
+            if node.kind == 'rust':
+                node.config_path = rust_fixture_config(self.workdir / f'{self.tag}-{node.name}.yaml', self.nsec(node))
             node.config_path.write_text(self.config_yaml(node))
             binary = self.ctx.fipsd if node.kind == 'c' else self.ctx.rust
             node.daemon = Daemon(node.name, node.ns.exec_argv([binary, '-c', str(node.config_path)]),
