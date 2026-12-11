@@ -1,5 +1,5 @@
 {
-  "pin": "64f5b4d482cfe14abad108ffc2d92128f7658311",
+  "pin": "6e44e88b7f89cceea36f8c02e9b4d1baa1882801",
   "faults": {
     "IndexStale": [
       "links.rs"
@@ -110,6 +110,9 @@
     "MoveLeavesDialOpen": [
       "table.rs"
     ],
+    "AdoptedKeepsDir": [
+      "table.rs"
+    ],
     "MoveNoReset": [
       "table.rs"
     ],
@@ -171,6 +174,12 @@
     "RedialTearsDownAtMsg1": [
       "table.rs"
     ],
+    "RestartTearsDownAtMsg1": [
+      "table.rs"
+    ],
+    "RestartStampsAtOpen": [
+      "gates.rs"
+    ],
     "RedialNeverExpires": [
       "table.rs"
     ],
@@ -180,10 +189,109 @@
     "RedialMemoryLapses": [
       "gates.rs"
     ],
+    "LoopNeverBars": [
+      "gates.rs"
+    ],
+    "LoopEarly": [
+      "gates.rs"
+    ],
+    "LoopIgnoresSplit": [
+      "gates.rs"
+    ],
+    "SplitGraceIgnored": [
+      "gates.rs"
+    ],
+    "SplitIgnoresReadable": [
+      "gates.rs"
+    ],
+    "LoopWindowUnbounded": [
+      "gates.rs"
+    ],
+    "LoopSpansEpochs": [
+      "gates.rs"
+    ],
+    "LoopCountsAdoption": [
+      "table.rs"
+    ],
+    "LoopRecordsUnswapped": [
+      "table.rs"
+    ],
+    "LoopCountsRestart": [
+      "table.rs"
+    ],
+    "ChainLostOnHeard": [
+      "gates.rs"
+    ],
+    "FlipNeverBars": [
+      "gates.rs"
+    ],
+    "FlipEarly": [
+      "gates.rs"
+    ],
+    "FlipComparesPair": [
+      "table.rs"
+    ],
+    "FlipSurvivesSameTransport": [
+      "gates.rs"
+    ],
+    "FlipSpansEpochs": [
+      "gates.rs"
+    ],
+    "FlipSurvivesAdoption": [
+      "table.rs"
+    ],
+    "FlipReadsCurrentOnly": [
+      "table.rs"
+    ],
+    "BarNeverLapses": [
+      "gates.rs"
+    ],
+    "BarFlat": [
+      "gates.rs"
+    ],
+    "UnbarIgnored": [
+      "gates.rs"
+    ],
+    "BarredAdmitted": [
+      "gates.rs"
+    ],
+    "BarredMsg2Admitted": [
+      "table.rs"
+    ],
+    "BarredConnecting": [
+      "table.rs"
+    ],
+    "BarKeepsDials": [
+      "table.rs"
+    ],
     "RedialSwapHeard": [
       "table.rs"
     ],
+    "CrossedLegSwaps": [
+      "table.rs"
+    ],
+    "LateLegUncrossed": [
+      "table.rs"
+    ],
+    "RestartLegUncrossed": [
+      "table.rs"
+    ],
+    "CrossingWindowOutlivesFrame": [
+      "table.rs"
+    ],
+    "CrossingWindowOutlivesTimeout": [
+      "table.rs"
+    ],
+    "AdoptedRedialCountsOwn": [
+      "table.rs"
+    ],
     "RedialKeptAtDisconnect": [
+      "table.rs"
+    ],
+    "RedialProofLeavesHeldLink": [
+      "table.rs"
+    ],
+    "RedialProofAnyTransport": [
       "table.rs"
     ],
     "UnsendableKeepsRedial": [
@@ -248,9 +356,6 @@
     ],
     "CapNotCounted": [
       "table.rs"
-    ],
-    "ReachOneMore": [
-      "tests/explore.rs"
     ],
     "FlightByHash": [
       "tests/world.rs"
@@ -321,9 +426,6 @@
     ],
     "ResyncKeepsAll": [
       "tests/shadow.rs"
-    ],
-    "ModelDropsFallback": [
-      "tests/party.rs"
     ],
     "PacketStamp": [
       "tests/joint/party.rs"

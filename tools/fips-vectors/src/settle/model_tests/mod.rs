@@ -1,4 +1,4 @@
-// Adapted from fips 64f5b4d482cf core/src/proto/settle/model/tests/mod.rs.
+// Adapted from fips 6e44e88b7f89 crates/fips-core/src/proto/settle/model/tests/mod.rs.
 // Only imports and test registration are adapted; assertion bodies are preserved.
 // Table tests for the reference model: one per FRC-1201 Section 5.7 rule,
 // one per Section 5.5 gate edge, the Section 5.6 tie-break, own-dial rule

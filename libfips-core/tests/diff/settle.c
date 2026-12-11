@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr,"settle:%d: %s\n",__LINE__,#x); abort(); } } while (0)
-#define PIN "64f5b4d482cfe14abad108ffc2d92128f7658311"
+#define PIN "6e44e88b7f89cceea36f8c02e9b4d1baa1882801"
 static json_t *field(json_t *o, const char *key) { json_t *v=json_object_get(o,key); REQUIRE(v); return v; }
 static uint64_t num(json_t *v) { REQUIRE(json_is_integer(v) && json_integer_value(v)>=0); return (uint64_t)json_integer_value(v); }
 static uint64_t at(json_t *a, size_t i) { REQUIRE(json_is_array(a)); return num(json_array_get(a,i)); }
@@ -254,7 +254,7 @@ static fips_settle_read full_read(json_t *v,uint8_t *bytes)
 }
 static fips_settle_input full_input(json_t *v,uint8_t *bytes,fips_rekey_index_lease *lease)
 {
-    uint64_t kind=at(v,0); REQUIRE(kind<=FIPS_SETTLE_IN_STATE); fips_settle_input in={.kind=(fips_settle_input_kind)kind};
+    uint64_t kind=at(v,0); REQUIRE(kind<=FIPS_SETTLE_IN_ADOPTED); fips_settle_input in={.kind=(fips_settle_input_kind)kind};
     json_t *a=json_array_get(v,1);
     switch (in.kind) {
     case FIPS_SETTLE_IN_DIAL: case FIPS_SETTLE_IN_PUNCHED:
@@ -269,7 +269,14 @@ static fips_settle_input full_input(json_t *v,uint8_t *bytes,fips_rekey_index_le
     case FIPS_SETTLE_IN_ARRIVED: in.data.arrived.from=full_pair(a); in.data.arrived.bytes=(fips_settle_bytes){bytes,unhex(json_array_get(v,2),bytes,FIPS_SETTLE_MESSAGE_CAPACITY)}; break;
     case FIPS_SETTLE_IN_MSG1: in.data.msg1.read=full_read(a,bytes); in.data.msg1.reachable=boolean(json_array_get(v,2)); break;
     case FIPS_SETTLE_IN_REPLACE: case FIPS_SETTLE_IN_REDIAL: in.data.read=full_read(a,bytes); break;
-    case FIPS_SETTLE_IN_LEG_HEARD: in.data.leg_heard.link=num(a); in.data.leg_heard.from=full_pair(json_array_get(v,2)); break;
+    case FIPS_SETTLE_IN_STAGE_REPLACE: REQUIRE(!"a C-local input no upstream vector names"); break;
+    case FIPS_SETTLE_IN_LEG_HEARD: {
+        in.data.leg_heard.link=num(a); in.data.leg_heard.from=full_pair(json_array_get(v,2)); json_t *seen=json_array_get(v,3);
+        fips_settle_seen *w=&in.data.leg_heard.seen; REQUIRE(at(seen,0)<=UINT32_MAX && at(seen,1)<=UINT32_MAX);
+        w->readable=(uint32_t)at(seen,0); w->unreadable=(uint32_t)at(seen,1); w->has_lastbad=optional(json_array_get(seen,2));
+        if (w->has_lastbad) w->lastbad=fips_duration_from_millis(at(seen,2));
+        break;
+    }
     case FIPS_SETTLE_IN_HELLO:
         in.data.hello.link=num(a); in.data.hello.msg2=(fips_settle_bytes){bytes,unhex(json_array_get(v,2),bytes,FIPS_SETTLE_MESSAGE_CAPACITY)};
         REQUIRE(at(v,3)<=UINT32_MAX); *lease=(fips_rekey_index_lease){.live=true,.index=(uint32_t)at(v,3)}; in.data.hello.lease=lease; break;
@@ -281,7 +288,8 @@ static fips_settle_input full_input(json_t *v,uint8_t *bytes,fips_rekey_index_le
     case FIPS_SETTLE_IN_SWITCHED: in.data.switched.link=num(a); in.data.switched.to=full_pair(json_array_get(v,2)); REQUIRE(at(v,3)<=2); in.data.switched.proven=(fips_settle_proven)at(v,3); break;
     case FIPS_SETTLE_IN_RELEASED: in.data.released.link=num(a); in.data.released.pair=full_pair(json_array_get(v,2)); in.data.released.keep=boolean(json_array_get(v,3)); break;
     case FIPS_SETTLE_IN_STATE: in.data.state.link=num(a); in.data.state.pair=full_pair(json_array_get(v,2)); REQUIRE(at(v,3)<=2); in.data.state.proven=(fips_settle_proven)at(v,3); break;
-    case FIPS_SETTLE_IN_ENDED: case FIPS_SETTLE_IN_ORPHANED: case FIPS_SETTLE_IN_DISCONNECT: case FIPS_SETTLE_IN_DEAD: case FIPS_SETTLE_IN_ADMIN: in.data.peer=full_node(a); break;
+    case FIPS_SETTLE_IN_ENDED: case FIPS_SETTLE_IN_ORPHANED: case FIPS_SETTLE_IN_DISCONNECT: case FIPS_SETTLE_IN_DEAD: case FIPS_SETTLE_IN_ADMIN:
+    case FIPS_SETTLE_IN_UNBAR: case FIPS_SETTLE_IN_ADOPTED: in.data.peer=full_node(a); break;
     case FIPS_SETTLE_IN_CONNECT_FAILED: case FIPS_SETTLE_IN_SENT: case FIPS_SETTLE_IN_SEND_FAILED: case FIPS_SETTLE_IN_UNSENDABLE: case FIPS_SETTLE_IN_CAPABLE: in.data.link=num(a); break;
     }
     return in;
@@ -295,14 +303,16 @@ static json_t *table_outputs_json(fips_settle_table *t)
 {
     static const char *transitions[]={"Promote","Replace","Move","Keep","Restarted","Roam"};
     static const char *whys[]={"Restart","Replacement","Redial","OwnRestart","Ended","Orphaned","Disconnect","Dead","Admin","Closed"};
-    static const char *sources[]={"NotHeld","Restart","Replacement","Redial","OwnMsg2","RekeyMsg2"};
-    static const char *refusals[]={"Accept","Unheard","Heard","Dampened","Replayed","ReplayFull","Silent","Redialed"};
+    static const char *sources[]={"NotHeld","Restart","Replacement","Redial","OwnMsg2","RekeyMsg2","Dial"};
+    static const char *refusals[]={"Accept","Unheard","Heard","Dampened","Replayed","ReplayFull","Silent","Redialed",
+        "Looped(Split)","Looped(Alternating)","Barred"};
     fips_settle_outputs out=fips_settle_table_outputs(t); json_t *all=json_array();
     for (size_t i=0;i<out.count;++i) {
         fips_settle_output *o=&out.items[i]; json_t *a=json_array(); add(a,integer(o->kind));
         switch (o->kind) {
         case FIPS_SETTLE_OUT_OPENED: add(a,integer(o->link)); break;
-        case FIPS_SETTLE_OUT_ASK: add(a,integer(o->link)); add(a,node_json(o->peer)); break;
+        case FIPS_SETTLE_OUT_ASK: add(a,integer(o->link)); add(a,node_json(o->peer)); add(a,json_boolean(o->leg)); break;
+        case FIPS_SETTLE_OUT_TURNED: add(a,integer(o->link)); add(a,json_boolean(o->direction==FIPS_LINK_INBOUND)); break;
         case FIPS_SETTLE_OUT_ANSWER: add(a,integer(o->link)); add(a,hex_bytes(o->bytes,o->length)); add(a,json_boolean(o->stored)); break;
         case FIPS_SETTLE_OUT_RESEND: add(a,integer(o->link)); add(a,hex_bytes(o->bytes,o->length)); break;
         case FIPS_SETTLE_OUT_REKEY: add(a,node_json(o->peer)); add(a,json_boolean(o->on_link)); add(a,json_boolean(o->reachable)); add(a,json_boolean(o->heard)); break;
@@ -315,7 +325,7 @@ static json_t *table_outputs_json(fips_settle_table *t)
         case FIPS_SETTLE_OUT_SWAPPED: add(a,node_json(o->peer)); add(a,json_boolean(o->own)); add(a,json_boolean(o->unpin)); break;
         case FIPS_SETTLE_OUT_RETRY: add(a,node_json(o->peer)); break;
         case FIPS_SETTLE_OUT_REJECT: {
-            REQUIRE((unsigned)o->denial<4 && (unsigned)o->source<6 && (unsigned)o->refusal<8);
+            REQUIRE((unsigned)o->denial<4 && (unsigned)o->source<7 && (unsigned)o->refusal<11);
             add(a,o->has_peer ? node_json(o->peer) : json_null()); add(a,o->has_source ? json_string(sources[o->source]) : json_null());
             json_t *d=json_array(); add(d,integer(o->denial)); if (o->denial==FIPS_SETTLE_DENIAL_GATE) add(d,json_string(refusals[o->refusal])); add(a,d); break;
         }
@@ -368,7 +378,15 @@ static json_t *table_snapshot(fips_settle_table *t,fips_instant now)
             json_t *a=json_array(),*silence=json_null(); add(a,node_json(p)); add(a,integer(m->replay_count)); add(a,integer(m->redial_count)); add(a,m->silence.present ? integer(m->silence.count) : json_null()); add(a,m->has_stamp ? integer(m->stamp.opaque[0]) : json_null());
             fips_settle_silencing r;
             if (fips_settle_gate_refusing(&s->gates,&p,now,&r)) { silence=json_array(); add(silence,r.has_epoch ? hex_bytes(r.epoch,8) : json_null()); add(silence,integer(r.silent)); add(silence,integer(r.remaining.secs*1000+r.remaining.nanos/1000000)); }
-            add(a,silence); add(gates,a);
+            add(a,silence); fips_settle_looping l; fips_settle_barring b;
+            for (unsigned k=0;k<2;++k) {
+                json_t *v=json_null();
+                if (k ? fips_settle_gate_flipping(&s->gates,&p,&l) : fips_settle_gate_looping(&s->gates,&p,&l)) { v=json_array(); add(v,integer(l.swaps)); add(v,integer(l.first.opaque[0])); add(v,integer(l.unreadable)); }
+                add(a,v);
+            }
+            json_t *barred=json_null();
+            if (fips_settle_gate_barred(&s->gates,&p,now,&b)) { barred=json_array(); add(barred,integer(b.remaining.secs*1000+b.remaining.nanos/1000000)); add(barred,integer(b.trips)); add(barred,integer(b.refused)); }
+            add(a,barred); add(gates,a);
         }
         uint64_t link; if (fips_settle_table_redialing(t,&p,&link)) { json_t *a=json_array(); add(a,node_json(p)); add(a,integer(link)); add(redials,a); }
     }
@@ -410,6 +428,20 @@ static size_t check_table(json_t *trace)
             if (setup) fixed(json_array_get(op,3),e,32);
             fips_instant memory=optional(json_array_get(op,4)) ? fips_test_instant(at(op,4)) : now;
             status=fips_settle_gate_ended(&t->states[t->active].gates,peer,ep ? epoch : NULL,setup ? e : NULL,now,&memory,&t->params,&started,&length);
+        } else if (!strcmp(kind,"gate_bar")) {
+            /* Pinned upstream tests plant a bar, a chain and a retired record
+             * through test-only writers: fixture operations, not inputs. */
+            fixture=true; fips_duration length;
+            status=fips_settle_gate_bar(&t->states[t->active].gates,full_node(json_array_get(op,1)),now,&t->params,&length);
+        } else if (!strcmp(kind,"gate_chained")) {
+            fixture=true; uint8_t epoch[8]; fixed(json_array_get(op,2),epoch,8); json_t *v=json_array_get(op,3);
+            REQUIRE(at(v,0)<=UINT32_MAX && at(v,1)<=UINT32_MAX);
+            fips_settle_seen seen={.readable=(uint32_t)at(v,0),.unreadable=(uint32_t)at(v,1),.has_lastbad=optional(json_array_get(v,2))};
+            if (seen.has_lastbad) seen.lastbad=fips_duration_from_millis(at(v,2));
+            status=fips_settle_gate_chained(&t->states[t->active].gates,full_node(json_array_get(op,1)),epoch,&seen,now,&t->params);
+        } else if (!strcmp(kind,"records_retire")) {
+            fixture=true; fips_settle_table_state *st=&t->states[t->active]; fips_settle_pair *closes=fips_test_settle_array(st->storage.paths_per_link+1,sizeof(*closes)); size_t count;
+            status=fips_settle_link_retire(&st->links,at(op,1),closes,st->storage.paths_per_link+1,&count); free(closes);
         }
         if (status!=FIPS_OK) fprintf(stderr,"table trace %s row %zu operation %s failed\n",text(field(trace,"test")),n,kind);
         REQUIRE(status==FIPS_OK); REQUIRE(t->states[t->active].links.next==num(field(row,"next")));
@@ -426,7 +458,7 @@ static json_t *model_addr_json(fips_settle_model_addr a)
 { json_t *v=json_array(); add(v,integer(a.transport)); add(v,integer(a.at)); return v; }
 static fips_settle_model_event model_event(json_t *v)
 {
-    uint64_t kind=at(v,0); REQUIRE(kind<=FIPS_MODEL_RESTART); fips_settle_model_event e={.kind=(fips_settle_model_event_kind)kind};
+    uint64_t kind=at(v,0); REQUIRE(kind<=FIPS_MODEL_SESSION); fips_settle_model_event e={.kind=(fips_settle_model_event_kind)kind};
     switch (e.kind) {
     case FIPS_MODEL_ADVANCE: e.ms=at(v,1); break;
     case FIPS_MODEL_DIAL: e.hs=number32(json_array_get(v,1)); e.link=number32(json_array_get(v,2)); e.to=model_addr(json_array_get(v,3)); e.binding=boolean(json_array_get(v,4)) ? FIPS_MODEL_CONNECTED : FIPS_MODEL_CONNECTIONLESS; break;
@@ -439,6 +471,7 @@ static fips_settle_model_event model_event(json_t *v)
     case FIPS_MODEL_REKEY_MSG2: e.hs=number32(json_array_get(v,1)); e.epoch=number32(json_array_get(v,2)); break;
     case FIPS_MODEL_CLOSE: e.from=model_addr(json_array_get(v,1)); break;
     case FIPS_MODEL_REKEY_CUTOVER: case FIPS_MODEL_LOST: case FIPS_MODEL_RESTART: break;
+    case FIPS_MODEL_SESSION: e.readable=boolean(json_array_get(v,1)); break;
     }
     return e;
 }
@@ -447,15 +480,16 @@ static json_t *name_or_null(bool has,unsigned n,const char *const *names,size_t 
 static json_t *model_step_json(const fips_settle_model_step *s)
 {
     static const char *const classes[]={"NotHeld","Restart","Resend","Copy","Replacement","OffLink","Pending","Recorded","Simultaneous","Rekey","Redial"};
-    static const char *const gates[]={"Unheard","Heard","Dampened","Slot"};
+    static const char *const gates[]={"Unheard","Heard","Dampened","Slot","Looped","Barred"};
     static const char *const replies[]={"Silent","Msg2","Stored","Deferred"};
     static const char *const changes[]={"Promote","Replace","Move","Keep","RekeyCutover","Restarted","Roam","Remove"};
-    static const char *const rules[]={"LateSecondDial","StoredLate","DampenerStamp","AgedLink","BetweenFloors","RecordScope","SessionAge","DeferredRedial"};
-    json_t *a=json_array(),*closes=json_array(); REQUIRE(s->close_count<=1);
-    add(a,name_or_null(s->has_class,(unsigned)s->class_,classes,11)); add(a,name_or_null(s->has_refused,(unsigned)s->refused,gates,4));
+    static const char *const rules[]={"LateSecondDial","StoredLate","DampenerStamp","AgedLink","BetweenFloors","RecordScope","SessionAge","DeferredRedial",
+        "FreshDisplaces","RedialLoop"};
+    json_t *a=json_array(),*closes=json_array(); REQUIRE(s->close_count<=FIPS_SETTLE_MODEL_CLOSES);
+    add(a,name_or_null(s->has_class,(unsigned)s->class_,classes,11)); add(a,name_or_null(s->has_refused,(unsigned)s->refused,gates,6));
     add(a,name_or_null(s->has_reply,(unsigned)s->reply,replies,4)); add(a,name_or_null(s->has_change,(unsigned)s->change,changes,8));
     for (size_t i=0;i<s->close_count;++i) add(closes,model_addr_json(s->closes[i]));
-    add(a,closes); add(a,json_boolean(s->disconnect)); add(a,name_or_null(s->has_rule,(unsigned)s->rule,rules,8)); add(a,json_boolean(s->open)); return a;
+    add(a,closes); add(a,json_boolean(s->disconnect)); add(a,name_or_null(s->has_rule,(unsigned)s->rule,rules,10)); add(a,json_boolean(s->open)); return a;
 }
 static json_t *model_leg_json(fips_settle_model_leg l)
 {
@@ -465,6 +499,7 @@ static json_t *model_snapshot(const fips_settle_model_judge *j)
 {
     json_t *root=json_object(),*params=json_array(),*p=json_null(),*attempts=json_array(),*legs=json_array(),*redial=json_null(),*closed=json_array(),*settled=json_null(),*needs=json_array();
     add(params,integer(j->params.unheard)); add(params,integer(j->params.interval)); add(params,integer(j->params.linkage)); add(params,integer(j->params.sessionage));
+    add(params,integer(j->params.loops)); add(params,integer(j->params.flips)); add(params,integer(j->params.loopwindow)); add(params,integer(j->params.splitgrace)); add(params,integer(j->params.barbase));
     if (j->has_peering) {
         const fips_settle_model_peering *h=&j->peering; p=json_array();
         add(p,integer(h->hs)); add(p,integer(h->epoch)); add(p,integer(h->link)); add(p,json_boolean(h->binding==FIPS_MODEL_CONNECTED)); add(p,model_addr_json(h->setup)); add(p,json_boolean(h->dialed));
@@ -477,74 +512,48 @@ static json_t *model_snapshot(const fips_settle_model_judge *j)
     }
     for (size_t i=0;i<j->attempt_count;++i) { const fips_settle_model_attempt *a=&j->attempts[i]; json_t *v=json_array(); add(v,integer(a->hs)); add(v,integer(a->link)); add(v,model_addr_json(a->to)); add(v,json_boolean(a->binding==FIPS_MODEL_CONNECTED)); add(v,json_boolean(a->aged)); add(attempts,v); }
     for (size_t i=0;i<j->leg_count;++i) add(legs,model_leg_json(j->legs[i]));
-    if (j->has_redial) { redial=json_array(); add(redial,model_leg_json(j->redial.leg)); add(redial,integer(j->redial.at)); add(redial,json_boolean(j->redial.sent)); }
+    if (j->has_redial) { redial=json_array(); add(redial,model_leg_json(j->redial.leg)); add(redial,integer(j->redial.at)); add(redial,json_boolean(j->redial.sent)); add(redial,json_boolean(j->redial.restart)); add(redial,json_boolean(j->redial.yields)); }
     for (size_t i=0;i<j->closed_count;++i) add(closed,model_addr_json(j->closed[i]));
     fips_settle_model_need held; uint32_t hs;
     if (fips_settle_model_settled(j,&held,&hs)) { settled=json_array(); add(settled,integer(hs)); add(settled,integer(held.link)); add(settled,model_addr_json(held.at)); }
     fips_settle_model_need all[2*FIPS_SETTLE_MODEL_CAPACITY+3]; size_t count;
     REQUIRE(fips_settle_model_needs(j,all,2*FIPS_SETTLE_MODEL_CAPACITY+3,&count)==FIPS_OK);
     for (size_t i=0;i<count;++i) { json_t *a=json_array(); add(a,integer(all[i].link)); add(a,model_addr_json(all[i].at)); add(needs,a); }
-    put(root,"me",integer(j->me)); put(root,"peer",integer(j->peer)); put(root,"params",params); put(root,"now",integer(j->now)); put(root,"peering",p); put(root,"attempts",attempts); put(root,"legs",legs); put(root,"redial",redial); put(root,"rekey",j->has_rekey ? integer(j->rekey) : json_null()); put(root,"stamp",j->has_stamp ? integer(j->stamp) : json_null()); put(root,"closed",closed); put(root,"settled",settled); put(root,"needs",needs); return root;
+    put(root,"me",integer(j->me)); put(root,"peer",integer(j->peer)); put(root,"params",params); put(root,"now",integer(j->now)); put(root,"peering",p); put(root,"attempts",attempts); put(root,"legs",legs); put(root,"redial",redial); put(root,"rekey",j->has_rekey ? integer(j->rekey) : json_null()); put(root,"stamp",j->has_stamp ? integer(j->stamp) : json_null()); put(root,"closed",closed); put(root,"settled",settled); put(root,"needs",needs);
+    json_t *seen=json_array(); add(seen,integer(j->seen_installed)); add(seen,integer(j->readable)); add(seen,j->has_lastbad ? integer(j->lastbad) : json_null()); put(root,"seen",seen);
+    const fips_settle_model_chain *chains[2]={&j->chain,&j->flips}; static const char *const names[2]={"chain","flips"};
+    for (unsigned k=0;k<2;++k) {
+        json_t *c=json_array(),*at_=json_array(); for (size_t i=0;i<chains[k]->count;++i) add(at_,integer(chains[k]->at[i]));
+        add(c,at_); add(c,chains[k]->has_epoch ? integer(chains[k]->epoch) : json_null()); put(root,names[k],c);
+    }
+    put(root,"barred",j->has_barred ? integer(j->barred) : json_null()); return root;
 }
-typedef struct gate_model_beside {
-    fips_settle_gates gates;
-    fips_settle_memory memory;
-    bool has_held;
-    fips_settle_liveness held;
-} gate_model_beside;
-static void check_gate_model(gate_model_beside *b,const fips_settle_model_judge *j,fips_settle_model_event e,const fips_settle_model_step *step)
+#include "../fakes/settle_beside.h"
+static void check_gate_model(fips_test_settle_beside *b,const fips_settle_model_judge *j,fips_settle_model_event e,const fips_settle_model_step *step,bool stamped)
 {
-    fips_node_addr peer=holder(2).identity; fips_settle_params p=fips_settle_params_default(); fips_instant now=fips_test_instant(j->now);
-    fips_settle_ask a={.has_held=b->has_held,.held=b->held,.has_epoch=true}; bool question=false, promote=false, own=false;
-    for (unsigned i=0;i<4;++i) { a.ephemeral[i]=(uint8_t)(e.hs>>(24-8*i)); a.epoch[i]=(uint8_t)(e.epoch>>(24-8*i)); }
-    if (e.kind==FIPS_MODEL_MSG1 && step->has_class) {
-        switch (step->class_) {
-        case FIPS_MODEL_CLASS_NOT_HELD: a.source=FIPS_SETTLE_SOURCE_NOT_HELD; question=promote=true; break;
-        case FIPS_MODEL_CLASS_RESTART: a.source=FIPS_SETTLE_SOURCE_RESTART; question=promote=true; break;
-        case FIPS_MODEL_CLASS_REPLACEMENT: a.source=FIPS_SETTLE_SOURCE_REPLACEMENT; question=promote=true; break;
-        default: break;
-        }
-        a.has_ephemeral=true;
-    } else if (e.kind==FIPS_MODEL_MSG2 && step->has_change) {
-        if (step->change==FIPS_MODEL_TRANSITION_PROMOTE) { b->has_held=true; b->held=(fips_settle_liveness){.heard=true,.installed=now}; }
-        else if (step->change==FIPS_MODEL_TRANSITION_REPLACE) { REQUIRE(b->has_held); a.source=FIPS_SETTLE_SOURCE_OWN_MSG2; question=own=true; }
-    } else if (e.kind==FIPS_MODEL_REKEY_CUTOVER && step->has_change && step->change==FIPS_MODEL_TRANSITION_RESTARTED) {
-        REQUIRE(b->has_held); a.source=FIPS_SETTLE_SOURCE_REKEY_MSG2; memset(a.epoch,2,8); question=true;
-    } else if (e.kind==FIPS_MODEL_FRAME) {
-        if (b->has_held) { b->held.heard=true; b->held.has_last=true; b->held.last=now; }
-        fips_settle_gate_heard(&b->gates,&peer);
-    }
-    if (question) {
-        fips_settle_refusal refusal; REQUIRE(fips_settle_gate(&b->gates,peer,&a,now,&p,&refusal)==FIPS_OK);
-        if (refusal==FIPS_SETTLE_GATE_ACCEPT) {
-            REQUIRE(!step->has_refused);
-            if (promote || own) { b->has_held=true; b->held=(fips_settle_liveness){.heard=own,.installed=now}; }
-            if (promote) REQUIRE(fips_settle_gate_promoted(&b->gates,peer,a.ephemeral,now,NULL,&p)==FIPS_OK);
-        } else REQUIRE(step->has_refused && refusal>=FIPS_SETTLE_GATE_UNHEARD && refusal<=FIPS_SETTLE_GATE_DAMPENED && (unsigned)refusal-1==(unsigned)step->refused);
-    }
-    const fips_settle_memory *m=fips_settle_gate_get(&b->gates,&peer);
-    uint64_t at=m && m->has_stamp ? m->stamp.opaque[0] : 0;
-    bool core_stamp=m && m->has_stamp && (j->now>=at ? j->now-at : 0)<j->params.interval;
-    bool model_stamp=j->has_stamp && (j->now>=j->stamp ? j->now-j->stamp : 0)<j->params.interval;
-    REQUIRE(core_stamp==model_stamp && (!core_stamp || at==j->stamp));
+    const char *why=fips_test_settle_beside_step(b,j,e,step,stamped);
+    if (why) { fprintf(stderr,"settle:%d: gate/model disagreement: %s\n",__LINE__,why); abort(); }
 }
 static size_t check_model(json_t *trace,bool with_gates)
 {
-    fips_settle_model_judge *judges[1024]={0}; gate_model_beside *beside[1024]={0}; json_t *rows=field(trace,"rows"); REQUIRE(json_is_array(rows) && json_array_size(rows));
+    fips_settle_model_judge *judges[1024]={0}; fips_test_settle_beside *beside[1024]={0}; json_t *rows=field(trace,"rows"); REQUIRE(json_is_array(rows) && json_array_size(rows));
     (void)text(field(trace,"test"));
     for (size_t i=0;i<json_array_size(rows);++i) {
         json_t *row=json_array_get(rows,i),*op=field(row,"op"); size_t id=(size_t)num(field(row,"id")); REQUIRE(id<1024); const char *kind=text(json_array_get(op,0));
         if (!strcmp(kind,"drop")) { REQUIRE(judges[id]); free(judges[id]); free(beside[id]); judges[id]=NULL; beside[id]=NULL; continue; }
         if (!strcmp(kind,"new")) {
             REQUIRE(!judges[id] && at(op,1)<=UINT8_MAX && at(op,2)<=UINT8_MAX); json_t *p=json_array_get(op,3);
-            fips_settle_model_params params={at(p,0),at(p,1),at(p,2),at(p,3)};
+            fips_settle_model_params params={.unheard=at(p,0),.interval=at(p,1),.linkage=at(p,2),.sessionage=at(p,3),
+                .loops=at(p,4),.flips=at(p,5),.loopwindow=at(p,6),.splitgrace=at(p,7),.barbase=at(p,8)};
             judges[id]=fips_test_settle_array(1,sizeof(*judges[id])); fips_settle_model_init(judges[id],(uint8_t)at(op,1),(uint8_t)at(op,2),params);
-            if (with_gates) { REQUIRE(judges[id]->me==1 && judges[id]->peer==2); beside[id]=fips_test_settle_array(1,sizeof(*beside[id])); REQUIRE(fips_settle_gates_init(&beside[id]->gates,&beside[id]->memory,1)==FIPS_OK); }
+            if (with_gates) { REQUIRE(judges[id]->me==1 && judges[id]->peer==2); beside[id]=fips_test_settle_array(1,sizeof(*beside[id])); fips_test_settle_beside_init(beside[id]); }
         } else {
             REQUIRE(!strcmp(kind,"step") && judges[id]); fips_settle_model_step result;
             fips_settle_model_event e=model_event(json_array_get(op,1));
+            bool had=judges[id]->has_stamp; uint64_t before=judges[id]->stamp;
             REQUIRE(fips_settle_model_step_event(judges[id],e,&result)==FIPS_OK); equal(model_step_json(&result),field(row,"out"));
-            if (with_gates) check_gate_model(beside[id],judges[id],e,&result);
+            bool stamped=judges[id]->has_stamp!=had || (had && judges[id]->stamp!=before);
+            if (with_gates) check_gate_model(beside[id],judges[id],e,&result,stamped);
         }
         equal(model_snapshot(judges[id]),field(row,"state"));
     }
@@ -563,7 +572,7 @@ int main(int argc, char **argv)
     REQUIRE(!strcmp(text(field(root,"pin")),PIN)); REQUIRE(!strcmp(text(field(root,"family")),"settle"));
     REQUIRE(!strcmp(text(field(root,"generator")),"fips-vectors")); REQUIRE(!strcmp(text(field(root,"generator_version")),"0.1.0"));
     REQUIRE(json_is_array(field(root,"gaps")));
-    json_t *cases=field(root,"cases"); REQUIRE(json_is_array(cases) && json_array_size(cases)==162);
+    json_t *cases=field(root,"cases"); REQUIRE(json_is_array(cases) && json_array_size(cases)==225);
     size_t rows=0;
     for (size_t i=0; i<json_array_size(cases); ++i) {
         json_t *trace=json_array_get(cases,i); const char *kind=text(field(trace,"kind"));

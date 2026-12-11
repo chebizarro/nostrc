@@ -1,10 +1,10 @@
-// Adapted from fips 64f5b4d482cf core/src/proto/settle/model/tests/close.rs.
+// Adapted from fips 6e44e88b7f89 crates/fips-core/src/proto/settle/model/tests/close.rs.
 // Only imports and test registration are adapted; assertion bodies are preserved.
 // FRC-1201 Section 5.6's close clause (frc-1201:1063-1066) and the
 // `(transport, address)` each live link still needs.
 
 use super::*;
-use fips_core::proto::settle::model::judge::Transition;
+use crate::settle::upstream_model::judge::Transition;
 
 /// One end of a crossing on `binding`, as in `crossing.rs`.
 fn crossed(me: Node, peer: Node, binding: Binding) -> (Judge, Step) {

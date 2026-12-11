@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#define CHECK(x) do { if (!(x)) { fprintf(stderr,"gate:%d: %s\n",__LINE__,#x); abort(); } } while (0)
+#define CHECK(x) do { if (!(x)) { fprintf(stderr,"gates:%d: %s\n",__LINE__,#x); abort(); } } while (0)
 static fips_node_addr peer(unsigned n) { fips_node_addr p={{0}}; p.bytes[0]=(uint8_t)(n>>8); p.bytes[15]=(uint8_t)n; return p; }
 static void eph(unsigned n, uint8_t out[32]) { memset(out,0,32); out[0]=(uint8_t)(n>>8); out[31]=(uint8_t)n; }
 static fips_settle_liveness unheard(uint64_t at) { return (fips_settle_liveness){.installed=fips_test_instant(at)}; }
@@ -166,6 +166,159 @@ TEST(the_redial_memory_outlives_the_first_frame_of_a_heard_session_and_a_move)
     redialed(g,2,40000); fips_node_addr p=peer(2); fips_settle_gate_framed(g,&p); fips_settle_gate_forget(g,&p);
     fips_settle_liveness h=heard(0,true,40500); CHECK(gate(g,ask(FIPS_SETTLE_SOURCE_REDIAL,&h,2),41000)==FIPS_SETTLE_GATE_REDIALED);
 }
+/* Seen evidence of a split interval: no readable frame, n unreadable, the
+ * last of them last_ms after the promotion. */
+static fips_settle_seen split(uint32_t n, uint64_t last_ms)
+{ return (fips_settle_seen){.unreadable=n,.has_lastbad=true,.lastbad={last_ms/1000,(uint32_t)(last_ms%1000)*1000000u}}; }
+static fips_settle_seen working(void) { return (fips_settle_seen){.readable=10}; }
+static const uint8_t E1[8]={1,1,1,1,1,1,1,1}, E2[8]={2,2,2,2,2,2,2,2};
+static bool trips(fips_settle_gates *g, const uint8_t e[8], fips_settle_seen s, uint64_t now)
+{ fips_settle_params p=fips_settle_params_default(); fips_node_addr a=peer(2); return fips_settle_gate_trips(g,&a,e,&s,fips_test_instant(now),&p); }
+static void chained(fips_settle_gates *g, const uint8_t e[8], fips_settle_seen s, uint64_t now)
+{ fips_settle_params p=fips_settle_params_default(); CHECK(fips_settle_gate_chained(g,peer(2),e,&s,fips_test_instant(now),&p)==FIPS_OK); }
+static bool flips(fips_settle_gates *g, const uint8_t e[8], uint64_t now)
+{ fips_settle_params p=fips_settle_params_default(); fips_node_addr a=peer(2); return fips_settle_gate_flips(g,&a,e,fips_test_instant(now),&p); }
+static void flipped(fips_settle_gates *g, fips_node_addr who, const uint8_t e[8], bool alternates, uint64_t now)
+{ fips_settle_params p=fips_settle_params_default(); CHECK(fips_settle_gate_flipped(g,who,e,alternates,fips_test_instant(now),&p)==FIPS_OK); }
+static uint64_t bar(fips_settle_gates *g, fips_node_addr who, uint64_t now)
+{
+    fips_settle_params p=fips_settle_params_default(); fips_duration l;
+    CHECK(fips_settle_gate_bar(g,who,fips_test_instant(now),&p,&l)==FIPS_OK); CHECK(!l.nanos); return l.secs;
+}
+static bool barred(fips_settle_gates *g, fips_node_addr who, uint64_t now, fips_settle_barring *b)
+{ fips_settle_barring x; return fips_settle_gate_barred(g,&who,fips_test_instant(now),b?b:&x); }
+static bool looping(fips_settle_gates *g, fips_settle_looping *l)
+{ fips_settle_looping x; fips_node_addr a=peer(2); return fips_settle_gate_looping(g,&a,l?l:&x); }
+static bool flipping(fips_settle_gates *g, fips_settle_looping *l)
+{ fips_settle_looping x; fips_node_addr a=peer(2); return fips_settle_gate_flipping(g,&a,l?l:&x); }
+static bool known(fips_settle_gates *g, fips_node_addr who) { return fips_settle_gate_get(g,&who)!=NULL; }
+/* The chain's first swap at `at` (any evidence starts it), then a split swap
+ * every `every` ms after it, n swaps in all. */
+static uint64_t chain(fips_settle_gates *g, uint64_t at, uint64_t every, unsigned n)
+{
+    chained(g,E1,working(),at); uint64_t now=at;
+    for (unsigned i=1;i<n;++i) { now+=every; chained(g,E1,split(20,every-1000),now); }
+    return now;
+}
+static uint64_t flips_chain(fips_settle_gates *g, uint64_t at, uint64_t every, unsigned n)
+{
+    uint64_t now=at;
+    for (unsigned i=0;i<n;++i) { if (i) now+=every; flipped(g,peer(2),E1,true,now); }
+    return now;
+}
+TEST(the_proof_that_would_make_four_consecutive_split_redial_swaps_of_one_identity_trips)
+{
+    uint64_t last=chain(g,1000,20000,3); CHECK(trips(g,E1,split(20,19000),last+20000));
+    fips_settle_looping l; CHECK(looping(g,&l) && l.swaps==3 && l.unreadable==40);
+}
+TEST(three_consecutive_split_redial_swaps_do_not_trip)
+{ uint64_t last=chain(g,1000,20000,2); CHECK(!trips(g,E1,split(20,19000),last+20000)); }
+TEST(a_redial_swap_with_a_readable_frame_since_the_last_starts_a_new_chain)
+{
+    uint64_t last=chain(g,1000,20000,3); fips_settle_seen s=split(20,19000); s.readable=1;
+    CHECK(!trips(g,E1,s,last+20000)); chained(g,E1,s,last+20000);
+    fips_settle_looping l; CHECK(looping(g,&l) && l.swaps==1);
+}
+TEST(a_redial_swap_whose_unreadable_frames_all_fall_within_the_grace_starts_a_new_chain)
+{
+    uint64_t last=chain(g,1000,20000,3);
+    CHECK(!trips(g,E1,split(3,4999),last+20000)); CHECK(trips(g,E1,split(3,5000),last+20000));
+}
+TEST(a_redial_swap_with_no_unreadable_frame_since_the_last_starts_a_new_chain)
+{ uint64_t last=chain(g,1000,20000,3); CHECK(!trips(g,E1,(fips_settle_seen){0},last+20000)); }
+TEST(split_redial_swaps_more_than_the_window_apart_do_not_join)
+{
+    uint64_t last=chain(g,1000,20000,3);
+    CHECK(!trips(g,E1,split(20,600000),last+600001)); CHECK(trips(g,E1,split(20,599000),last+600000));
+}
+TEST(split_redial_swaps_two_hundred_seconds_apart_trip)
+{ uint64_t last=chain(g,1000,200000,3); CHECK(trips(g,E1,split(20,199000),last+200000)); }
+TEST(a_redial_swap_at_a_new_epoch_starts_a_new_chain)
+{ uint64_t last=chain(g,1000,20000,3); CHECK(!trips(g,E2,split(20,19000),last+20000)); }
+TEST(a_bar_lasts_its_length_and_then_lapses)
+{
+    CHECK(bar(g,peer(2),1000)==1800); fips_settle_barring b;
+    CHECK(barred(g,peer(2),1000,&b) && b.trips==1 && b.remaining.secs==1800 && !b.remaining.nanos);
+    CHECK(barred(g,peer(2),1000+1799999,NULL)); CHECK(!barred(g,peer(2),1000+1800000,NULL));
+}
+TEST(a_second_bar_within_the_horizon_doubles_up_to_the_cap)
+{
+    const uint64_t want[]={30,60,120,240,480,480}; uint64_t now=1000;
+    for (unsigned i=0;i<6;++i) { uint64_t l=bar(g,peer(2),now); CHECK(l/60==want[i]); now+=l*1000+60000; }
+}
+TEST(a_bar_after_the_horizon_starts_again_at_the_base_length)
+{
+    const uint64_t day=24*3600000ull; uint64_t end=1000+bar(g,peer(2),1000)*1000;
+    uint64_t second=bar(g,peer(2),end+day-1); CHECK(second==3600);
+    end=end+day-1+second*1000; CHECK(bar(g,peer(2),end+day)==1800);
+}
+TEST(unbar_clears_the_bar_and_the_chain_and_keeps_the_escalation)
+{
+    (void)bar(g,peer(2),1000); chained(g,E1,working(),2000); flipped(g,peer(2),E1,true,2000);
+    fips_node_addr a=peer(2); CHECK(fips_settle_gate_unbar(g,&a,fips_test_instant(3000)));
+    CHECK(!barred(g,peer(2),3000,NULL)); CHECK(!looping(g,NULL)); CHECK(!flipping(g,NULL));
+    CHECK(!fips_settle_gate_unbar(g,&a,fips_test_instant(4000))); CHECK(bar(g,peer(2),5000)==3600);
+}
+TEST(gate_refuses_every_source_from_a_barred_identity)
+{
+    (void)bar(g,peer(2),1000); fips_settle_liveness h=heard(0,true,0);
+    fips_settle_ask asks[6]={ask(FIPS_SETTLE_SOURCE_NOT_HELD,NULL,1),ask(FIPS_SETTLE_SOURCE_RESTART,&h,2),
+        ask(FIPS_SETTLE_SOURCE_REPLACEMENT,&h,3),ask(FIPS_SETTLE_SOURCE_REDIAL,&h,4),
+        ask(FIPS_SETTLE_SOURCE_OWN_MSG2,&h,0),ask(FIPS_SETTLE_SOURCE_REKEY_MSG2,&h,0)};
+    for (unsigned i=4;i<6;++i) { asks[i].has_ephemeral=false; memset(asks[i].epoch,2,8); }
+    for (unsigned i=0;i<6;++i) CHECK(gate(g,asks[i],60000)==FIPS_SETTLE_GATE_BARRED);
+    fips_settle_barring b; CHECK(barred(g,peer(2),60000,&b) && b.refused==6);
+}
+TEST(heard_framed_and_forget_never_drop_a_running_bar_or_chain)
+{
+    chained(g,E1,working(),1000); flipped(g,peer(2),E1,true,1000);
+    fips_node_addr a=peer(2); fips_settle_gate_heard(g,&a); fips_settle_gate_framed(g,&a); fips_settle_gate_forget(g,&a);
+    fips_settle_looping l; CHECK(looping(g,&l) && l.swaps==1); CHECK(flipping(g,&l) && l.swaps==1);
+    fips_node_addr other=peer(9); (void)bar(g,other,1000);
+    fips_settle_gate_heard(g,&other); fips_settle_gate_framed(g,&other); fips_settle_gate_forget(g,&other);
+    CHECK(barred(g,other,2000,NULL));
+}
+TEST(lapse_keeps_an_identity_with_a_running_bar_and_drops_a_lapsed_one)
+{
+    fips_settle_params p=fips_settle_params_default(); fips_settle_refusal r; (void)bar(g,peer(2),0);
+    fips_settle_ask a=ask(FIPS_SETTLE_SOURCE_NOT_HELD,NULL,1);
+    CHECK(fips_settle_gate(g,peer(7),&a,fips_test_instant(1799000),&p,&r)==FIPS_OK);
+    CHECK(known(g,peer(2))); CHECK(barred(g,peer(2),1799000,NULL));
+    a=ask(FIPS_SETTLE_SOURCE_NOT_HELD,NULL,2);
+    CHECK(fips_settle_gate(g,peer(7),&a,fips_test_instant(1800000+24*3600000ull),&p,&r)==FIPS_OK);
+    CHECK(!known(g,peer(2)));
+}
+TEST(the_proof_that_would_make_six_consecutive_alternating_redial_swaps_of_one_identity_trips)
+{
+    uint64_t last=flips_chain(g,1000,20000,5); CHECK(flips(g,E1,last+20000));
+    fips_settle_looping l; CHECK(flipping(g,&l) && l.swaps==5 && l.first.opaque[0]==1000 && !l.unreadable);
+    CHECK(!looping(g,NULL));
+}
+TEST(five_consecutive_alternating_redial_swaps_do_not_trip)
+{ uint64_t last=flips_chain(g,1000,20000,4); CHECK(!flips(g,E1,last+20000)); }
+TEST(a_redial_swap_on_the_held_transport_clears_the_alternating_chain)
+{
+    uint64_t last=flips_chain(g,1000,20000,5); flipped(g,peer(2),E1,false,last+20000);
+    CHECK(!flipping(g,NULL)); CHECK(!flips(g,E1,last+40000));
+}
+TEST(alternating_redial_swaps_more_than_the_window_apart_do_not_join)
+{ uint64_t last=flips_chain(g,1000,20000,5); CHECK(!flips(g,E1,last+600001)); CHECK(flips(g,E1,last+600000)); }
+TEST(an_alternating_redial_swap_at_a_new_epoch_starts_a_new_chain)
+{ uint64_t last=flips_chain(g,1000,20000,5); CHECK(!flips(g,E2,last+20000)); }
+TEST(lapse_keeps_an_identity_whose_alternating_chain_still_joins)
+{
+    fips_settle_params p=fips_settle_params_default(); fips_settle_refusal r; flipped(g,peer(2),E1,true,0);
+    fips_settle_ask a=ask(FIPS_SETTLE_SOURCE_NOT_HELD,NULL,1);
+    CHECK(fips_settle_gate(g,peer(7),&a,fips_test_instant(600000),&p,&r)==FIPS_OK);
+    fips_settle_looping l; CHECK(flipping(g,&l) && l.swaps==1);
+    a=ask(FIPS_SETTLE_SOURCE_NOT_HELD,NULL,2);
+    CHECK(fips_settle_gate(g,peer(7),&a,fips_test_instant(600001),&p,&r)==FIPS_OK); CHECK(!known(g,peer(2)));
+}
+TEST(an_alternating_trip_within_the_horizon_of_a_split_bar_doubles_it)
+{
+    uint64_t end=1000+bar(g,peer(2),1000)*1000; uint64_t last=flips_chain(g,end+60000,20000,5);
+    CHECK(flips(g,E1,last+20000)); CHECK(bar(g,peer(2),last+20000)==3600); CHECK(!flipping(g,NULL));
+}
 static void transactional(fips_settle_gates *g)
 {
     g->capacity=1; promoted(g,1,0); fips_settle_memory before=g->slots[0];
@@ -203,7 +356,29 @@ void fips_test_settle_gates(void)
     RUN(the_swap_stamps_the_dampener_only_for_a_heard_peering_and_clears_the_redial_memory);
     RUN(the_redial_memory_outlives_a_frame_and_the_lapse_of_the_rest_of_the_identitys_memory);
     RUN(the_redial_memory_outlives_the_first_frame_of_a_heard_session_and_a_move);
+    RUN(the_proof_that_would_make_four_consecutive_split_redial_swaps_of_one_identity_trips);
+    RUN(three_consecutive_split_redial_swaps_do_not_trip);
+    RUN(a_redial_swap_with_a_readable_frame_since_the_last_starts_a_new_chain);
+    RUN(a_redial_swap_whose_unreadable_frames_all_fall_within_the_grace_starts_a_new_chain);
+    RUN(a_redial_swap_with_no_unreadable_frame_since_the_last_starts_a_new_chain);
+    RUN(split_redial_swaps_more_than_the_window_apart_do_not_join);
+    RUN(split_redial_swaps_two_hundred_seconds_apart_trip);
+    RUN(a_redial_swap_at_a_new_epoch_starts_a_new_chain);
+    RUN(a_bar_lasts_its_length_and_then_lapses);
+    RUN(a_second_bar_within_the_horizon_doubles_up_to_the_cap);
+    RUN(a_bar_after_the_horizon_starts_again_at_the_base_length);
+    RUN(unbar_clears_the_bar_and_the_chain_and_keeps_the_escalation);
+    RUN(gate_refuses_every_source_from_a_barred_identity);
+    RUN(heard_framed_and_forget_never_drop_a_running_bar_or_chain);
+    RUN(lapse_keeps_an_identity_with_a_running_bar_and_drops_a_lapsed_one);
+    RUN(the_proof_that_would_make_six_consecutive_alternating_redial_swaps_of_one_identity_trips);
+    RUN(five_consecutive_alternating_redial_swaps_do_not_trip);
+    RUN(a_redial_swap_on_the_held_transport_clears_the_alternating_chain);
+    RUN(alternating_redial_swaps_more_than_the_window_apart_do_not_join);
+    RUN(an_alternating_redial_swap_at_a_new_epoch_starts_a_new_chain);
+    RUN(lapse_keeps_an_identity_whose_alternating_chain_still_joins);
+    RUN(an_alternating_trip_within_the_horizon_of_a_split_bar_doubles_it);
     RUN(transactional);
 #undef RUN
-    free(slots); puts("settle gates: 18 upstream tests and transactional boundary checks passed");
+    free(slots); puts("settle gates: 40 upstream tests and transactional boundary checks passed");
 }

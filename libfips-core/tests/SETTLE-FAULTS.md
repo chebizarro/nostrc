@@ -1,8 +1,8 @@
 # Settlement fault inventory
 
-Pinned upstream: `64f5b4d482cfe14abad108ffc2d92128f7658311`.
+Pinned upstream: `6e44e88b7f89cceea36f8c02e9b4d1baa1882801`.
 
-147 catalog names; 92 have C mutation sites. Site presence is not
+181 catalog names; 128 have C mutation sites. Site presence is not
 a passing mutation result: `FipsSettleFaults` must kill every enabled mutation
 with an invariant assertion after each runner passes with none.
 
@@ -49,6 +49,7 @@ Unsupported names refuse activation, rather than silently doing nothing.
 | `MoveKeepsInboundLink` | table.c | `table.rs`, `tests/legacy/master.rs` |
 | `MoveClosesNewPair` | table.c | `table.rs` |
 | `MoveLeavesDialOpen` | table.c | `table.rs` |
+| `AdoptedKeepsDir` | table.c | `table.rs` |
 | `MoveNoReset` | table.c | `table.rs` |
 | `MoveLeavesUnheard` | table.c | `table.rs`, `tests/legacy/master.rs` |
 | `MoveKeepsReplayMemory` | table.c | `table.rs` |
@@ -69,11 +70,46 @@ Unsupported names refuse activation, rather than silently doing nothing.
 | `RedialMemoryIgnored` | table.c | `table.rs` |
 | `RedialSkipsDampener` | table.c | `table.rs` |
 | `RedialTearsDownAtMsg1` | table.c | `table.rs` |
+| `RestartTearsDownAtMsg1` | table.c | `table.rs` |
+| `RestartStampsAtOpen` | gates.c | `gates.rs` |
 | `RedialNeverExpires` | table.c | `table.rs` |
 | `AuthorizedRedialUnnoted` | table.c | `table.rs` |
 | `RedialMemoryLapses` | gates.c | `gates.rs` |
+| `LoopNeverBars` | gates.c | `gates.rs` |
+| `LoopEarly` | gates.c | `gates.rs` |
+| `LoopIgnoresSplit` | gates.c | `gates.rs` |
+| `SplitGraceIgnored` | gates.c | `gates.rs` |
+| `SplitIgnoresReadable` | gates.c | `gates.rs` |
+| `LoopWindowUnbounded` | gates.c | `gates.rs` |
+| `LoopSpansEpochs` | gates.c | `gates.rs` |
+| `LoopCountsAdoption` | table.c | `table.rs` |
+| `LoopRecordsUnswapped` | table.c | `table.rs` |
+| `LoopCountsRestart` | table.c | `table.rs` |
+| `ChainLostOnHeard` | gates.c | `gates.rs` |
+| `FlipNeverBars` | gates.c | `gates.rs` |
+| `FlipEarly` | gates.c | `gates.rs` |
+| `FlipComparesPair` | table.c | `table.rs` |
+| `FlipSurvivesSameTransport` | gates.c | `gates.rs` |
+| `FlipSpansEpochs` | gates.c | `gates.rs` |
+| `FlipSurvivesAdoption` | table.c | `table.rs` |
+| `FlipReadsCurrentOnly` | table.c | `table.rs` |
+| `BarNeverLapses` | gates.c | `gates.rs` |
+| `BarFlat` | gates.c | `gates.rs` |
+| `UnbarIgnored` | gates.c | `gates.rs` |
+| `BarredAdmitted` | gates.c | `gates.rs` |
+| `BarredMsg2Admitted` | table.c | `table.rs` |
+| `BarredConnecting` | table.c | `table.rs` |
+| `BarKeepsDials` | table.c | `table.rs` |
 | `RedialSwapHeard` | table.c | `table.rs` |
+| `CrossedLegSwaps` | table.c | `table.rs` |
+| `LateLegUncrossed` | table.c | `table.rs` |
+| `RestartLegUncrossed` | table.c | `table.rs` |
+| `CrossingWindowOutlivesFrame` | table.c | `table.rs` |
+| `CrossingWindowOutlivesTimeout` | table.c | `table.rs` |
+| `AdoptedRedialCountsOwn` | table.c | `table.rs` |
 | `RedialKeptAtDisconnect` | table.c | `table.rs` |
+| `RedialProofLeavesHeldLink` | table.c | `table.rs` |
+| `RedialProofAnyTransport` | table.c | `table.rs` |
 | `UnsendableKeepsRedial` | table.c | `table.rs` |
 | `AttributeBySetupOnly` | links.c | `links.rs` |
 | `AttributeByCurrent` | table.c | `table.rs` |
@@ -95,7 +131,6 @@ Unsupported names refuse activation, rather than silently doing nothing.
 | `CapLifted` | table.c | `table.rs` |
 | `AnswerBeforeAdmit` | table.c | `table.rs` |
 | `CapNotCounted` | table.c | `table.rs` |
-| `ReachOneMore` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/explore.rs` |
 | `FlightByHash` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/world.rs` |
 | `FrameOpensAny` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/world.rs` |
 | `NoHeartbeat` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/party.rs` |
@@ -118,7 +153,6 @@ Unsupported names refuse activation, rather than silently doing nothing.
 | `OneSessionNoFresh` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/oracle.rs` |
 | `ClassifiedNoRefusal` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/shadow.rs` |
 | `ResyncKeepsAll` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/shadow.rs` |
-| `ModelDropsFallback` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/party.rs` |
 | `PacketStamp` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/party.rs` |
 | `StoredByBytes` | table.c | `table.rs` |
 | `StoredAnswersAny` | table.c | `table.rs` |
