@@ -19,11 +19,16 @@ typedef struct pump {
     fips_node_addr to;
     _Atomic bool stop, post_rekey;
     uint64_t offered, refused;
+    GoChannel *start;
     uint8_t payload[1000];
 } pump;
 static void *run_pump(void *arg)
 {
     pump *p = arg;
+    void *unused = NULL;
+    /* Closing the shared gate releases both producers together. This races
+     * their first opens; it does not assert that the wire handshakes crossed. */
+    (void)go_channel_receive(p->start, &unused);
     while (!atomic_load(&p->stop)) {
         ++p->offered;
         p->payload[0] = atomic_load(&p->post_rekey) ? 1 : 0;
@@ -43,6 +48,85 @@ static void pump_init(pump *p, test_node *n, const fips_node_addr *to)
 }
 
 static uint64_t test_started;
+static _Atomic bool dumping;
+
+static void dump_machine(const char *kind, size_t slot, const fips_rekey *m)
+{
+    fips_rekey_view v = fips_rekey_get_view(m);
+    fprintf(stderr, "%s[%zu] cycle=%d wait=%d candidates=%zu proven=%d\n",
+        kind, slot, (int)v.cycle, (int)v.wait, v.candidates, v.proven);
+    const fips_rekey_epoch_view epochs[] = {v.current, v.pending, v.previous};
+    const char *names[] = {"current", "pending", "previous"};
+    const fips_rekey_slot slots[] = {FIPS_REKEY_Current, FIPS_REKEY_Pending, FIPS_REKEY_Previous};
+    for (size_t i = 0; i < 3; ++i) {
+        if (!epochs[i].present) continue;
+        const fips_noise_session *ns = fips_rekey_keys(m, slots[i]);
+        fprintf(stderr, "  %s epoch=%llu K=%d role=%d next_send=%llu highest_recv=%llu\n", names[i],
+            (unsigned long long)epochs[i].tag, epochs[i].k, (int)epochs[i].role,
+            (unsigned long long)(ns ? fips_noise_session_current_send_counter(ns) : 0),
+            (unsigned long long)(ns ? fips_noise_session_highest_received_counter(ns) : 0));
+    }
+}
+
+/* The existing control hook runs on the owning dispatcher; the test thread
+ * must not inspect mutable session or link state directly. */
+static void dump_dispatcher(void *unused, handlers *h, const char *name)
+{
+    (void)unused;
+    if (strcmp(name, "path_show") || !atomic_load(&dumping)) return;
+    char addr[33];
+    (void)fips_node_addr_format(&h->me, addr, sizeof addr);
+    fprintf(stderr, "dispatcher %s commands=%zu notices=%zu\n", addr, go_channel_get_depth(h->commands),
+        go_channel_get_depth(fipsd_node_handlers_notices(h)));
+    for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
+        if (!h->recs[i].peer) continue;
+        const fips_rekey *m = fipsd_active_peer_link_machine(h->recs[i].peer);
+        if (m) dump_machine("link", i, m);
+    }
+    for (size_t i = 0; i < h->cfg.session_capacity; ++i) {
+        const fips_session_entry *entry = &h->session_entries[i];
+        const session_ext *x = &h->session_ext[i];
+        if (entry->occupied) {
+            fprintf(stderr, "session[%zu] established=%d initiator=%d pending_app=%zu sent=%llu recv=%llu\n",
+                i, x->established, x->is_initiator, x->pending_len,
+                (unsigned long long)x->sent, (unsigned long long)x->received);
+            dump_machine("session", i, &entry->machine);
+        }
+        if (h->held[i].used) fprintf(stderr, "held[%zu] awaiting coordinates=%zu\n", i, h->held[i].len);
+    }
+}
+
+static void dump_failure(test_node *nodes[2], GoChannel *sinks[2])
+{
+    atomic_store(&dumping, true);
+    for (size_t i = 0; i < 2; ++i) {
+        test_node *n = nodes[i];
+        tcp_instance *tcp = n->transport->user;
+        fprintf(stderr, "%s native_sink=%zu TCP data_dropped=%llu control_dropped=%llu control_sent=%llu\n",
+            n->name, go_channel_get_depth(sinks[i]), (unsigned long long)atomic_load(&tcp->shared.diagnostics.data_dropped),
+            (unsigned long long)atomic_load(&tcp->shared.diagnostics.control_dropped),
+            (unsigned long long)atomic_load(&tcp->shared.diagnostics.control_sent));
+        nsync_mu_lock(&tcp->mu);
+        for (tcp_conn *conn = tcp->connections; conn; conn = conn->next)
+            fprintf(stderr, "  TCP conn=%llu data_queue=%zu control_queue=%zu\n", (unsigned long long)conn->id,
+                go_channel_get_depth(conn->queue), go_channel_get_depth(conn->control));
+        nsync_mu_unlock(&tcp->mu);
+        if (!nt_barrier(n, nt_ms() + 1000))
+            fprintf(stderr, "%s live dispatcher snapshot unavailable\n", n->name);
+        GoRefPtr ref = nt_snapshot(n);
+        if (ref.ptr) {
+            const char *queries[] = {"show_peers", "show_sessions", "show_metrics"};
+            for (size_t j = 0; j < sizeof queries / sizeof queries[0]; ++j) {
+                json_t *snapshot = fipsd_control_query(ref.ptr, queries[j], NULL);
+                char *json = json_dumps(snapshot, JSON_COMPACT);
+                fprintf(stderr, "%s last published %s: %s\n", n->name, queries[j], json ? json : "unavailable");
+                free(json); json_decref(snapshot);
+            }
+        }
+        go_refptr_release(&ref);
+    }
+    atomic_store(&dumping, false);
+}
 /* Flushed progress lines: CTest's watchdog kill leaves only what was written,
  * so a stall must be attributable to a phase from the log alone. */
 static void phase(const char *what)
@@ -92,7 +176,7 @@ static void fence_rekeys(test_node *nodes[2], bool initial_k[2])
         if (stable) { initial_k[0] = k[0]; initial_k[1] = k[1]; return; }
     }
 }
-static void await_rekeys(test_node *nodes[2], bool initial_k[2], uint64_t started, uint64_t rekeyed[2],
+static void await_rekeys(test_node *nodes[2], GoChannel *sinks[2], bool initial_k[2], uint64_t started, uint64_t rekeyed[2],
     const uint64_t drops_before[2])
 {
     /* Completion is an Installed notice from each real link machine, not a
@@ -108,11 +192,15 @@ static void await_rekeys(test_node *nodes[2], bool initial_k[2], uint64_t starte
             {GO_SELECT_RECEIVE, fipsd_node_handlers_notices(nodes[0]->h), NULL, &value},
             {GO_SELECT_RECEIVE, fipsd_node_handlers_notices(nodes[1]->h), NULL, &value}};
         int selected = go_select(cases, 2);
+        if (selected < 0 || !value) dump_failure(nodes, sinks);
         assert(selected >= 0 && value);
         fipsd_node_notice *notice = value;
+        if (notice->kind == FIPSD_NOTICE_LINK_DOWN || notice->kind == FIPSD_NOTICE_LINK_UP)
+            dump_failure(nodes, sinks);
         nt_record(nodes[selected], notice);
         if (notice->kind == FIPSD_NOTICE_LINK_REKEYED && !rekeyed[selected] &&
             !memcmp(notice->peer.bytes, nodes[1 - selected]->identity.node_addr.bytes, 16)) {
+            if (notice->k == initial_k[selected]) dump_failure(nodes, sinks);
             assert(notice->k != initial_k[selected]);
             uint64_t drops[2];
             for (size_t i = 0; i < 2; ++i)
@@ -142,8 +230,12 @@ static void disconnect_after_load(test_node *n, const fips_node_addr *peer)
     assert(result.selected_case == 0 && result.ok);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    assert(argc == 1 || (argc == 2 && !strcmp(argv[1], "--concurrent-open")));
+    const bool concurrent_open = argc == 2;
+    fipsd_test_control_hook = dump_dispatcher;
+    nt_watch_publications();
     test_started = nt_ms();
     (void)fipsd_test_tmpdir(NULL);
     fipsd_runtime_config rcfg; fipsd_runtime_config_default(&rcfg); rcfg.workers = 2; rcfg.handle_signals = false; rcfg.grace_ms = 20000;
@@ -204,12 +296,14 @@ int main(void)
     pump to_b, to_a;
     pump_init(&to_b, &a, &b.identity.node_addr);
     pump_init(&to_a, &b, &a.identity.node_addr);
-    /* Establish one application session before loading both directions. This
-     * test targets link rekey, not crossed initial FSP handshakes. */
-    assert(fipsd_node_handlers_send(a.h, &b.identity.node_addr, 2000, 2000, to_b.payload, sizeof to_b.payload) == 0);
-    e = nt_await(&a, FIPSD_NOTICE_SESSION_UP, &b.identity.node_addr, NT_WAIT_MS); assert(e); free(e);
-    e = nt_await(&b, FIPSD_NOTICE_SESSION_UP, &a.identity.node_addr, NT_WAIT_MS); assert(e); free(e);
-    phase("session up");
+    /* Keep the single-initiator control distinct from the concurrent-open
+     * reproduction: only the latter lets the pumps start the FSP opens. */
+    if (!concurrent_open) {
+        assert(fipsd_node_handlers_send(a.h, &b.identity.node_addr, 2000, 2000, to_b.payload, sizeof to_b.payload) == 0);
+        e = nt_await(&a, FIPSD_NOTICE_SESSION_UP, &b.identity.node_addr, NT_WAIT_MS); assert(e); free(e);
+        e = nt_await(&b, FIPSD_NOTICE_SESSION_UP, &a.identity.node_addr, NT_WAIT_MS); assert(e); free(e);
+        phase("session up");
+    }
     test_node *nodes[2] = {&a, &b};
     bool initial_k[2];
     fence_rekeys(nodes, initial_k);
@@ -218,12 +312,17 @@ int main(void)
     tcp_instance *ua = a.transport->user, *ub = b.transport->user;
     uint64_t drops_before[2] = {atomic_load(&ua->shared.diagnostics.data_dropped),
         atomic_load(&ub->shared.diagnostics.data_dropped)};
+    GoChannel *start = go_channel_create(1);
+    assert(start);
+    to_a.start = to_b.start = start;
     pthread_t pumps[2];
     assert(pthread_create(&pumps[0], NULL, run_pump, &to_b) == 0);
     assert(pthread_create(&pumps[1], NULL, run_pump, &to_a) == 0);
 
+    go_channel_close(start);
+
     uint64_t rekeyed[2] = {0, 0};
-    await_rekeys(nodes, initial_k, load_started, rekeyed, drops_before);
+    await_rekeys(nodes, sinks, initial_k, load_started, rekeyed, drops_before);
     uint64_t sat_a = atomic_load(&ua->shared.diagnostics.data_dropped), sat_b = atomic_load(&ub->shared.diagnostics.data_dropped);
     /* Mark new application payloads only after both cutovers. Consume old
      * deliveries rather than mistaking a retained pre-rekey packet for proof. */
@@ -235,7 +334,14 @@ int main(void)
         GoSelectCase cases[2] = {{GO_SELECT_RECEIVE, sinks[0], NULL, &value},
             {GO_SELECT_RECEIVE, sinks[1], NULL, &value}};
         uint64_t now = nt_ms();
-        GoSelectResult result = go_select_timeout(cases, 2, delivery_deadline > now ? delivery_deadline - now : 0);
+        /* Check the absolute budget even with an always-ready sink: receiving
+         * old payloads must not postpone the marker failure and its dump. */
+        GoSelectResult result = {.selected_case = -1};
+        if (now < delivery_deadline) result = go_select_timeout(cases, 2, delivery_deadline - now);
+        if (result.selected_case < 0 || !value) {
+            fprintf(stderr, "post-rekey marker received: A=%d B=%d\n", delivered[0], delivered[1]);
+            dump_failure(nodes, sinks);
+        }
         assert(result.selected_case >= 0 && value);
         fipsd_node_notice *received = value;
         assert(received->kind == FIPSD_NOTICE_DATAGRAM && received->len == sizeof to_a.payload);
@@ -244,13 +350,15 @@ int main(void)
     }
     for (size_t i = 0; i < 2; ++i) atomic_store(&(i ? &to_a : &to_b)->stop, true);
     for (size_t i = 0; i < 2; ++i) assert(pthread_join(pumps[i], NULL) == 0);
+    go_channel_free(start);
     for (size_t i = 0; i < 2; ++i) {
         tcp_instance *u = i ? ub : ua; pump *p = i ? &to_a : &to_b;
-        printf("%s: pump offered=%llu refused=%llu; data_dropped=%llu control_dropped=%llu control_sent=%llu\n",
+        printf("%s: pump offered=%llu refused=%llu; data_dropped=%llu control_dropped=%llu control_sent=%llu; FSP tie-breaks=%llu\n",
             i ? "B->A" : "A->B", (unsigned long long)p->offered, (unsigned long long)p->refused,
             (unsigned long long)atomic_load(&u->shared.diagnostics.data_dropped),
             (unsigned long long)atomic_load(&u->shared.diagnostics.control_dropped),
-            (unsigned long long)atomic_load(&u->shared.diagnostics.control_sent));
+            (unsigned long long)atomic_load(&u->shared.diagnostics.control_sent),
+            (unsigned long long)fipsd_metrics_get(fipsd_node_handlers_metrics(p->h), FIPSD_METRIC_session_rekey_tiebreak));
     }
     printf("link rekey under saturation: A %llu ms, B %llu ms after load admission\n",
         (unsigned long long)(rekeyed[0] - load_started), (unsigned long long)(rekeyed[1] - load_started));
@@ -282,6 +390,7 @@ int main(void)
         go_channel_free(sinks[i]);
     }
     nt_destroy(&a); nt_destroy(&b);
+    nt_unwatch_publications();
     puts("tcp saturated rekey: data lanes refusing, link rekey K flip on both ends, no link churn: ok");
     return 0;
 }
