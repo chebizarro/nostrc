@@ -20,11 +20,13 @@
 #define PEER_MAX 4096u
 #define RELAY_MAX (FIPSD_NOSTR_RELAYS_MAX * 2u)
 #define RETRY_MAX_MS UINT64_C(300000)
-typedef enum { EVENT, EOSE, CLOSED, AUTH, DISCONNECTED, TRACK, REFETCH, SEND, FINISH, RESULT, LOCAL_READY, RESEND } message_kind;
+typedef enum { EVENT, EOSE, CLOSED, AUTH, DISCONNECTED, TRACK, REFETCH, SEND, FINISH, RESULT, LOCAL_READY, RESEND,
+    OVERLAY, REOFFER } message_kind;
 typedef struct {
     message_kind kind;
     size_t relay;
     unsigned query;
+    size_t limit; /* REOFFER */
     uintptr_t connection;
     bool live, success, mismatch;
     NostrEvent *event;
@@ -69,6 +71,7 @@ struct fipsd_nostr_runtime {
     bool starting; /* startup probes all relays, then subscribes once */
     uint64_t advert_ttl, refresh, signal_ttl, replay;
     size_t peer_cap, session_cap, outgoing_cap, incoming_cap, sender_cap;
+    size_t reoffer_next; /* re-offers rotate through the cache */
     peer_slot *peers;
     session_slot *sessions, *outgoing;
     relay_slot relays[RELAY_MAX];
@@ -209,7 +212,7 @@ static bool cache(fipsd_nostr_runtime *r, const NostrEvent *e, bool deliver, boo
     if (!p->advert) p->advert = malloc(sizeof(a));
     if (!p->advert) return false;
     p->delivered = false;
-    *p->advert = a; p->created = created; p->expires = expires; memcpy(p->id, e->id, 65);
+    *p->advert = a; p->advert->created_at = p->created = created; p->expires = expires; memcpy(p->id, e->id, 65);
     if (r->driver.advert_cached) r->driver.advert_cached(r->driver.user, p->key, live);
     /* History is cached first. EOSE publishes its catch-up candidates; live
      * events can produce effects immediately. Cache replacement is idempotent. */
@@ -217,18 +220,25 @@ static bool cache(fipsd_nostr_runtime *r, const NostrEvent *e, bool deliver, boo
     /* A candidate the driver declines (e.g. an author with an active link) stays
      * cached and undelivered: its endpoints serve a later catch-up/reconnect. */
     if (deliver && live && !r->disabled && (!failure || failure->cooldown_ms <= now) && r->driver.dial_candidate)
-        p->delivered = r->driver.dial_candidate(r->driver.user, p->key, p->advert);
+        p->delivered = r->driver.dial_candidate(r->driver.user, p->key, p->advert, false);
     return true;
 }
-static void catchup(fipsd_nostr_runtime *r)
+/* Offer the undelivered cached adverts. sweep: an EOSE catch-up, the startup
+ * sweep (held to startup_sweep_max_age_secs by the node); otherwise a
+ * re-offer the node asked for once its overlay had room again, at most limit
+ * open-discovery authors, resuming where the last re-offer stopped. */
+static void catchup(fipsd_nostr_runtime *r, bool sweep, size_t limit)
 {
-    if (r->disabled || !r->driver.dial_candidate) return;
-    for (size_t i = 0; i < r->peer_cap; ++i) {
+    if (r->disabled || !r->driver.dial_candidate || !r->peer_cap) return;
+    size_t start = sweep ? 0 : r->reoffer_next % r->peer_cap;
+    for (size_t k = 0; k < r->peer_cap && limit; ++k) {
+        size_t i = (start + k) % r->peer_cap;
         peer_slot *p = &r->peers[i];
         const fipsd_nostr_failure *failure = p->used ? fipsd_nostr_failure_get(&r->failures, p->key) : NULL;
         if (p->used && p->advert && p->expires > wall() && !p->delivered &&
             (!failure || failure->cooldown_ms <= wall())) {
-            p->delivered = r->driver.dial_candidate(r->driver.user, p->key, p->advert);
+            p->delivered = r->driver.dial_candidate(r->driver.user, p->key, p->advert, sweep);
+            if (!sweep && !p->configured && !--limit) r->reoffer_next = i + 1;
         }
     }
 }
@@ -687,7 +697,7 @@ static void process(fipsd_nostr_runtime *r, message *m)
     case EOSE:
         if (s) {
             /* A pending advert retry keeps its ladder position. */
-            s->live = true; if (!s->advert_at) s->backoff = 1000; catchup(r);
+            s->live = true; if (!s->advert_at) s->backoff = 1000; catchup(r, true, SIZE_MAX);
             if (r->driver.boundary) r->driver.boundary(r->driver.user, s->url, true, NULL);
             publish_local(r, s, false);
         }
@@ -714,6 +724,17 @@ static void process(fipsd_nostr_runtime *r, message *m)
     case REFETCH: start_query(r, m->peer); break;
     case SEND: case RESEND: send_signal(r, m); break;
     case LOCAL_READY: publish_local(r, NULL, false); break;
+    case OVERLAY: {
+        /* Only an author the node took counts as delivered; a refused one
+         * stays cached and undelivered for the next catch-up or re-offer. */
+        peer_slot *p = peer(r, m->peer, false);
+        if (p && p->advert) {
+            if (m->success) p->delivered = true;
+            else FIPSD_DEBUG("nostr", "advert from %.16s not taken by the node: %s", m->peer, m->reason);
+        }
+        break;
+    }
+    case REOFFER: catchup(r, false, m->limit); break;
     case FINISH: {
         session_slot *q = find_session(r->sessions, r->session_cap, m->reason); if (q) q->active = false;
         q = find_session(r->outgoing, r->outgoing_cap, m->reason); if (q) { free(q->offer); *q = (session_slot){0}; }
@@ -976,6 +997,16 @@ bool fipsd_nostr_runtime_session_finished(fipsd_nostr_runtime *r, const char *id
     message *m = new_message(FINISH); if (m) memcpy(m->reason, id, strlen(id) + 1); return command(r, m);
 }
 
+bool fipsd_nostr_runtime_overlay_result(fipsd_nostr_runtime *r, const char *key, bool accepted, const char *reason)
+{
+    message *m = peer_command(OVERLAY, key);
+    if (m) { m->success = accepted; snprintf(m->reason, sizeof m->reason, "%s", reason ? reason : ""); }
+    return command(r, m);
+}
+bool fipsd_nostr_runtime_reoffer(fipsd_nostr_runtime *r, size_t limit)
+{
+    message *m = new_message(REOFFER); if (m) m->limit = limit; return command(r, m);
+}
 bool fipsd_nostr_runtime_author_held(const fipsd_nostr_runtime *r, const char *key)
 {
     for (size_t i = 0; r && key && i < r->peer_cap; ++i)

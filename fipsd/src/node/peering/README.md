@@ -71,15 +71,35 @@ REQ/EOSE catch-up, cooldown and per-id dedupe.
 
 ## Wiring status
 
-The handshake handlers (`node/handlers/handshake.c`, `peer/machine.c`;
-owned by the dataplane/settle owner) still run their own configured-peer
-retry with a fixed policy {5 s, 300 s, handshake timeout, 5}. Bead
-nostrc-qtpj9.8 records the exact cutover that remains:
+The dispatcher drives this core from `node/handlers/peering.c` (upstream
+`peering/driver.rs`):
 
-- replace `fipsd_peer_retry_*` with these reflexes on the dispatcher;
-- count failures via `note_dial_failure`;
-- run the retry slot from the dispatcher poll;
-- run the floor via the startup connect;
-- route the overlay enqueue from the nostr driver through a handlers command;
-- take the gate from the published node status;
-- take the policy from `node.retry.*` and per-peer `auto_reconnect`.
+- the retry slot runs `fipsd_peering_reconcile` from the legs poll, and its
+  CONNECT actions dial on the ordinary path: a HELD entry at its configured
+  address, an OPEN_ADVERT entry at its cached advert's first endpoint;
+- the floor runs only from the startup peer-connect
+  (`fipsd_node_handlers_dial_configured`);
+- a failed dial round goes through `note_dial_failure` over the live legs;
+- a removal applies upstream's Reconnect row by its settle `why`: dead,
+  orphaned, disconnected or replaced is `on_link_dead`; admin is
+  `fipsd_peering_forget`. A promotion forgets the entry;
+- the nostr driver hands an open-discovery author's vetted endpoints to a
+  handlers command (`fipsd_node_handlers_overlay_advert`). That command runs
+  `fipsd_peering_reconcile_overlay`, and a later retry slot dials. A held
+  author is still dialled as given. The outcome goes back to the rendezvous
+  runtime, and only an accepted advert is marked delivered there. A refusal
+  for budget, or one that arrives before the node runs, arms a re-offer.
+  The first dispatcher pass that finds the node running with overlay room
+  asks the runtime to offer undelivered adverts again, up to that room.
+  An EOSE catch-up delivery is the startup sweep and is held to
+  `startup_sweep_max_age_secs`;
+- the gate is read from the published node status, and a change re-arms
+  the dispatcher's deadline cache. DRAINING clears the schedule on the next
+  pass and stops transport discovery dials;
+- the policy comes from `node.retry.*`, per-peer `auto_reconnect`, nostr
+  `open_discovery_max_pending` (stored up to 1024) and the advert TTL × 2.
+  The budget comes from `node.limits` against the peer and leg tables.
+
+Open: the opportunistic layer's pools are empty. Transport-beacon and LAN
+dials keep their own paths in `node/handlers` and `mdns`. `on_barred` is
+wired with the redial-loop bar (nostrc-qtpj9.7).

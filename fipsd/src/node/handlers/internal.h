@@ -13,6 +13,8 @@
 #include "node/metrics.h"
 #include "node/stats.h"
 #include "node/diag.h"
+#include "node/peering/peering.h"
+#include <fips/proto/settle/output.h>
 #include <fips/proto/fmp/mod.h>
 #include <fips/proto/fmp/rekey.h>
 #include <fips/proto/fsp/mod.h>
@@ -128,6 +130,11 @@ extern fipsd_wipe_hook fipsd_test_wipe_hook;
 extern void *fipsd_test_wipe_user;
 /* Publication observation only, in the test-local provider.c copy. */
 extern GoChannel *fipsd_test_published;
+/* Runs on the dispatcher at the start of each control command, in the
+ * test-local provider.c copy: dispatcher state read without a race. */
+typedef void (*fipsd_control_hook)(void *user, handlers *h, const char *name);
+extern fipsd_control_hook fipsd_test_control_hook;
+extern void *fipsd_test_control_user;
 #endif
 /* outputs_clear wipes items[0, count) and count. An empty list owns nothing;
  * this guard only skips the call on the dataplane's frequent empty lists. */
@@ -164,9 +171,35 @@ typedef struct configured_peer {
     fips_peer_identity identity;
     fips_transport_id transport;
     fips_transport_addr addr;
-    fipsd_peer_retry retry;
-    bool dialing;
+    bool auto_reconnect;
 } configured_peer;
+/* An open-discovery author's vetted advert endpoints, kept for its
+ * OPEN_ADVERT retry entry (the core's entries keep no addresses). */
+typedef struct hs_overlay_slot {
+    bool used;
+    fips_peer_identity identity;
+    size_t count;
+    fipsd_node_overlay_endpoint to[FIPSD_NODE_OVERLAY_ENDPOINTS];
+} hs_overlay_slot;
+/* The dispatcher's peering reconciler (node/handlers/peering.c). */
+typedef struct hs_peering {
+    fipsd_peering core;
+    fipsd_peering_retry *entries;
+    size_t capacity;                 /* peer_capacity + open_max_pending */
+    fipsd_peering_policy policy;
+    fipsd_peering_peer *peers;       /* peer_capacity: the auto-connect view */
+    hs_overlay_slot *overlay;
+    size_t overlay_capacity;         /* open_max_pending */
+    size_t max_peers, max_links, max_connections; /* node.limits, 0 unlimited */
+    fips_node_addr *connected, *connecting, *barred; /* observed scratch */
+    fipsd_peering_leg *legs;
+    fipsd_peering_action *actions;
+    size_t action_capacity;
+    fipsd_peering_gate gate;         /* last published state seen */
+    uint64_t startup_max_age_secs;   /* node.rendezvous.nostr.startup_sweep_max_age_secs */
+    bool reoffer_wanted;             /* a refusal asked for room again */
+    fipsd_node_overlay_feedback reoffer;
+} hs_peering;
 typedef struct probe_job {
     bool used;
     uint64_t id;
@@ -192,7 +225,7 @@ typedef struct probe_job {
 
 typedef enum handler_command_kind {
     HCMD_CONNECT, HCMD_DISCONNECT, HCMD_SEND, HCMD_LEARN_IDENTITY, HCMD_DIAL_CONFIGURED,
-    HCMD_PATH_INTAKE,
+    HCMD_PATH_INTAKE, HCMD_OVERLAY_ADVERT,
     HCMD_CONTROL /* live control command with a shared execution ticket */
 } handler_command_kind;
 /* Shared by a queued HCMD_CONTROL and its waiting connection fiber (handlers.c).
@@ -208,6 +241,9 @@ typedef struct handler_command {
     fips_transport_addr addr;
     uint16_t src_port, dst_port;
     fipsd_path_feed feed; /* HCMD_PATH_INTAKE */
+    uint64_t created_at_secs; /* HCMD_OVERLAY_ADVERT; endpoints in payload */
+    bool sweep;
+    fipsd_node_overlay_feedback feedback;
     char name[32];
     json_t *params;
     hs_control_ticket *ticket; /* HCMD_CONTROL: one of the ticket's two references */
@@ -277,6 +313,7 @@ struct fipsd_node_handlers {
     index_entry *index_map;
     size_t index_map_capacity;
     configured_peer *configured;
+    hs_peering peering;
     fips_handshake_rate_limiter hs_limiter;
     fips_fmp_silent_sessions silent;
     fips_fmp_silent_record *silent_storage;
@@ -391,13 +428,25 @@ bool hs_dial(handlers *h, const fips_peer_identity *peer, fips_transport_id tran
 bool hs_disconnect(handlers *h, const fips_node_addr *peer, fips_fmp_disconnect_reason reason, bool notify_peer);
 void hs_leg_transport_event(handlers *, pending_leg *, bool connected);
 bool hs_peer_effects(handlers *h, fipsd_active_peer *peer, const fipsd_peer_actions *actions);
-fips_instant hs_legs_next(handlers *h); /* exact: earliest leg, restart-hold and retry deadline */
+fips_instant hs_legs_next(handlers *h); /* exact: earliest leg, restart-hold and peering deadline */
 bool hs_legs_poll(handlers *h, fips_instant now);
 void hs_carrier_lost(handlers *, peer_rec *, bool orphaned);
 void hs_remove_peer(handlers *h, peer_rec *rec, fips_rekey_close why, bool notify_peer, fips_fmp_disconnect_reason reason);
 void hs_close_all(handlers *h);
 bool hs_dial_configured(handlers *h);
-void hs_configured_poll(handlers *h, fips_instant now);
+/* peering.c */
+bool hs_peering_init(handlers *h);
+void hs_peering_free(handlers *h);
+void hs_peering_observe(handlers *h);
+void hs_peering_poll(handlers *h, fips_instant now);
+void hs_peering_startup(handlers *h);
+fips_instant hs_peering_next(handlers *h);
+void hs_peering_dial_failed(handlers *h, const fips_node_addr *peer, const fips_link_id *ending);
+void hs_peering_removed(handlers *h, const fips_node_addr *peer, fips_settle_why why, bool replaced);
+void hs_peering_forget(handlers *h, const fips_node_addr *peer);
+void hs_peering_overlay(handlers *h, const fips_peer_identity *peer, uint64_t created_at_secs, bool sweep,
+    const fipsd_node_overlay_endpoint *to, size_t count, const fipsd_node_overlay_feedback *feedback);
+void hs_peering_reoffer(handlers *h);
 /* H1 eviction gate: candidate frames use the ordinary worker pool under a
  * clone of the candidate's keys, never the live link's; the result on the
  * dispatcher is the only place the incumbent is closed for a restart. */

@@ -584,10 +584,17 @@ static fipsd_transport *parse_transport(handlers *h, const json_t *params)
     }
     return NULL;
 }
+#ifdef FIPSD_TEST_HOOKS
+fipsd_control_hook fipsd_test_control_hook;
+void *fipsd_test_control_user;
+#endif
 /* Runs on the dispatcher: the mailbox command handler calls this. */
 json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
 {
     fips_peer_identity peer;
+#ifdef FIPSD_TEST_HOOKS
+    if (fipsd_test_control_hook) fipsd_test_control_hook(fipsd_test_control_user, h, name);
+#endif
     if (!strcmp(name, "connect")) {
         if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");
         fipsd_transport *t = parse_transport(h, params);

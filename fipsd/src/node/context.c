@@ -426,6 +426,11 @@ fipsd_subsystem *fipsd_node_subsystem(fipsd_node *n)
     return n->lifecycle ? fipsd_lifecycle_subsystem(n->lifecycle) : NULL;
 }
 GoSwap *fipsd_node_status_slot(fipsd_node *n) { return n->lifecycle ? fipsd_lifecycle_status(n->lifecycle) : NULL; }
+GoSwap *fipsd_node_context_status(const fipsd_node_context *c)
+{
+    const fipsd_node *n = (const fipsd_node *)c; /* the context is the node's first member */
+    return n->lifecycle ? fipsd_lifecycle_status(n->lifecycle) : NULL;
+}
 const fipsd_node_context *fipsd_node_get_context(const fipsd_node *n) { return &n->context; }
 void fipsd_node_destroy(fipsd_node *n)
 {

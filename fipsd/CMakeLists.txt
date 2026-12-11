@@ -141,7 +141,7 @@ target_sources(fipsd_lib PRIVATE
   src/node/handlers/session.c src/node/handlers/tree.c src/node/handlers/bloom.c
   src/node/handlers/lookup.c src/node/handlers/mmp.c src/node/handlers/path.c
   src/node/handlers/probe.c src/node/handlers/timeout.c src/node/handlers/native.c
-  src/node/handlers/netmon.c src/node/handlers/provider.c)
+  src/node/handlers/netmon.c src/node/handlers/provider.c src/node/handlers/peering.c)
 
 # Snapshot dataplane and bounded packet crypto (nostrc-9keoz.7).
 target_sources(fipsd_lib PRIVATE

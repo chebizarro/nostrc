@@ -43,7 +43,24 @@ bool fipsd_nostr_node_driver_admits(const fipsd_nostr_endpoint *e, bool held)
 {
     return held || e->transport == FIPSD_NOSTR_TOR || !strcmp(e->addr, "nat") || fipsd_peering_open_dial_admits(e->addr);
 }
-static bool dial(void *user, const char *hex, const fipsd_nostr_advert *advert)
+/* The node's answer to an open-discovery advert, on its dispatcher fiber:
+ * forwarded to the rendezvous actor's mailbox, never blocking. A lost answer
+ * leaves the advert undelivered, so the next catch-up offers it again. */
+static void overlay_outcome(void *user, const fips_peer_identity *author, fipsd_node_overlay_outcome o)
+{
+    fipsd_nostr_node_driver *d = user;
+    char hex[65];
+    sodium_bin2hex(hex, sizeof hex, author->pubkey.bytes, sizeof author->pubkey.bytes);
+    if (!d->adverts || !fipsd_nostr_runtime_overlay_result(d->adverts->runtime, hex,
+            fipsd_node_overlay_accepted(o), fipsd_node_overlay_outcome_name(o)))
+        FIPSD_DEBUG("nostr", "advert from %.16s: overlay answer not delivered (rendezvous mailbox full)", hex);
+}
+static bool overlay_reoffer(void *user, size_t room)
+{
+    fipsd_nostr_node_driver *d = user;
+    return d->adverts && fipsd_nostr_runtime_reoffer(d->adverts->runtime, room);
+}
+static bool dial(void *user, const char *hex, const fipsd_nostr_advert *advert, bool sweep)
 {
     fipsd_nostr_node_driver *d = user;
     fips_xonly_pubkey key; fips_peer_identity peer;
@@ -57,6 +74,12 @@ static bool dial(void *user, const char *hex, const fipsd_nostr_advert *advert)
     if (fipsd_node_handlers_learn_identity(d->handlers, &peer)) return false;
     bool held = d->adverts && fipsd_nostr_runtime_author_held(d->adverts->runtime, hex);
     bool queued = false;
+    /* A held author is dialled as given. An open-discovery author goes to the
+     * peering overlay (two-phase): the dispatcher enqueues it within the
+     * overlay budget and its retry slot dials it (nostrc-qtpj9.8). It stays
+     * undelivered here until the node answers that it took it. */
+    fipsd_node_overlay_endpoint open[FIPSD_NODE_OVERLAY_ENDPOINTS];
+    size_t opens = 0;
     for (size_t i = 0; i < advert->endpoint_count; ++i) {
         const fipsd_nostr_endpoint *e = &advert->endpoints[i];
         if (!strcmp(e->addr, "nat")) {
@@ -70,9 +93,15 @@ static bool dial(void *user, const char *hex, const fipsd_nostr_advert *advert)
         for (size_t j = 0; j < d->transports->count; ++j) {
             fipsd_transport *t = d->transports->items[j]; fips_transport_addr addr;
             if (strcmp(t->type, type) || !t->auto_connect) continue;
-            if (fips_transport_addr_from_string(e->addr, strlen(e->addr), &addr) == FIPS_OK &&
-                fipsd_node_handlers_connect(d->handlers, &peer, t->id, &addr) == 0) queued = true;
+            if (fips_transport_addr_from_string(e->addr, strlen(e->addr), &addr) != FIPS_OK) continue;
+            if (held) queued |= fipsd_node_handlers_connect(d->handlers, &peer, t->id, &addr) == 0;
+            else if (opens < FIPSD_NODE_OVERLAY_ENDPOINTS) open[opens++] = (fipsd_node_overlay_endpoint){t->id, addr};
         }
+    }
+    if (opens) {
+        fipsd_node_overlay_feedback feedback = {.user = d, .outcome = overlay_outcome, .reoffer = overlay_reoffer};
+        if (fipsd_node_handlers_overlay_advert(d->handlers, &peer, advert->created_at, sweep, open, opens, &feedback))
+            FIPSD_DEBUG("nostr", "advert from %.16s: node mailbox full, offered again at the next catch-up", hex);
     }
     return queued;
 }

@@ -70,6 +70,7 @@ bool hs_timers_due(handlers *h, hs_timer_kind k, fips_instant now)
 uint64_t hs_wait_ms(handlers *h, fips_instant now)
 {
     if (!h->running) return UINT64_MAX;
+    hs_peering_observe(h); /* a lifecycle state change re-arms the peering deadline */
     uint64_t since = hs_elapsed_ms(now, h->timers.verified);
     if (h->timers.stale || (h->timers.touched && since >= FIPSD_TIMER_VERIFY_MS)) timers_rescan(h, now);
 #ifndef NDEBUG
@@ -83,6 +84,8 @@ uint64_t hs_wait_ms(handlers *h, fips_instant now)
 bool hs_poll(handlers *h, fips_instant now)
 {
     if (!h->running) return true;
+    hs_peering_observe(h);
+    hs_peering_reoffer(h);
     /* Each pass that may fire runs on a fresh exact view (a stale cache
      * rescans in hs_timers_due) and leaves the cache stale behind it, so a
      * pass sees what the one before it armed, as the unconditional scans did. */

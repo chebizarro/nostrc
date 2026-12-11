@@ -68,6 +68,12 @@ static fipsd_peering_retry *find(const fipsd_peering *r, const fips_node_addr *a
     return NULL;
 }
 const fipsd_peering_retry *fipsd_peering_find(const fipsd_peering *r, const fips_node_addr *a) { return find(r, a); }
+bool fipsd_peering_forget(fipsd_peering *r, const fips_node_addr *a)
+{
+    fipsd_peering_retry *e = find(r, a);
+    if (e) *e = (fipsd_peering_retry){0};
+    return e != NULL;
+}
 size_t fipsd_peering_pending(const fipsd_peering *r)
 {
     size_t n = 0;

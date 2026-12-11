@@ -111,10 +111,8 @@ static void leg_free(handlers *h, pending_leg *leg)
             (void)fips_index_allocator_free(&h->indices, (fips_session_index){index});
     }
     if (leg->has_ticket) { fipsd_peer_budget_release(&leg->ticket); leg->has_ticket = false; }
-    configured_peer *c = hs_configured_find(h, &leg->expected.node_addr);
-    if (c) c->dialing = false;
     sodium_memzero(leg, sizeof *leg);
-    hs_timers_invalidate(h); /* a configured peer's retry is armed again */
+    hs_timers_invalidate(h); /* the peer's dial round may have ended */
     hs_mark_dirty(h);
 }
 static bool leg_send(handlers *h, pending_leg *leg, const uint8_t *bytes, size_t len)
@@ -124,15 +122,11 @@ static bool leg_send(handlers *h, pending_leg *leg, const uint8_t *bytes, size_t
     if (ok) ++h->counters.frames_sent; else ++h->counters.send_failed;
     return ok;
 }
-static void handshake_failed(handlers *h, const fips_node_addr *peer, bool link_dead)
+/* ending: the failed leg's link while it is still registered, NULL once freed. */
+static void handshake_failed(handlers *h, const fips_node_addr *peer, const fips_link_id *ending)
 {
     ++h->counters.hs_failed;
-    configured_peer *c = hs_configured_find(h, peer);
-    if (c) {
-        fipsd_peer_retry_policy p = {5000, 300000, h->cfg.timing.handshake_timeout_ms, 5};
-        (void)fipsd_peer_retry_failed(&c->retry, p, hs_now(h), link_dead, true, true, false, false);
-        hs_timers_invalidate(h);
-    }
+    hs_peering_dial_failed(h, peer, ending);
     hs_notice(h, FIPSD_NOTICE_HANDSHAKE_FAILED, peer, NULL, 0);
 }
 static void dial_lost(handlers *h, pending_leg *leg, bool timed_out)
@@ -140,7 +134,7 @@ static void dial_lost(handlers *h, pending_leg *leg, bool timed_out)
     fips_node_addr peer = leg->expected.node_addr;
     if (timed_out) ++h->counters.hs_timeouts;
     leg_free(h, leg);
-    handshake_failed(h, &peer, false);
+    handshake_failed(h, &peer, NULL);
 }
 
 static bool dial_start(handlers *h, pending_leg *leg, fips_instant now)
@@ -215,8 +209,6 @@ bool hs_dial(handlers *h, const fips_peer_identity *peer, fips_transport_id tran
         return false;
     }
     leg->connect_deadline = fips_deadline(leg->started, fips_duration_from_millis(h->cfg.timing.handshake_timeout_ms));
-    configured_peer *c = hs_configured_find(h, &peer->node_addr);
-    if (c) c->dialing = true;
     hs_timers_invalidate(h);
     hs_mark_dirty(h);
     bool connecting_ok = t->ops->connect_async ? t->ops->connect_async(t, addr) == 0 : dial_start(h, leg, leg->started);
@@ -284,12 +276,6 @@ static void remove_peer_carry(handlers *h, peer_rec *rec, fips_rekey_close why, 
     if (fipsd_peer_table_remove(h->peers->table, &addr) != FIPSD_ADMIT_OK) {
         FIPSD_ERROR(HMOD, "peer table removal refused after link close");
         (void)fipsd_active_peer_destroy(peer);
-    }
-    configured_peer *c = hs_configured_find(h, &addr);
-    if (c && why == FIPS_REKEY_CLOSE_LinkDead) {
-        fipsd_peer_retry_policy p = {5000, 300000, h->cfg.timing.handshake_timeout_ms, 5};
-        (void)fipsd_peer_retry_failed(&c->retry, p, hs_now(h), true, true, true, false, false);
-        hs_timers_invalidate(h);
     }
     hs_mark_dirty(h);
 }
@@ -407,7 +393,7 @@ static void apply_plan(void *ctx, const fips_settle_output *o, fips_rekey_index_
         if (!rec) break;
         fips_rekey_close why = x->close;
         fips_fmp_disconnect_reason reason = x->reason;
-        bool same_process = o->why == FIPS_SETTLE_WHY_REDIAL;
+        bool same_process = o->why == FIPS_SETTLE_WHY_REDIAL, replaced = x->prepared != NULL;
         if (same_process && x->prepared) {
             why = FIPS_REKEY_CLOSE_CrossConnectionMove;
             x->reopen_session = rec->heard && !x->keep_ble_session;
@@ -425,6 +411,7 @@ static void apply_plan(void *ctx, const fips_settle_output *o, fips_rekey_index_
         }
         x->removed = true; x->removed_peer = rec->addr;
         remove_peer_carry(h, rec, why, x->notify, reason, &x->carry, same_process);
+        hs_peering_removed(h, &o->peer, o->why, replaced);
         break;
     }
     case FIPS_SETTLE_OUT_INSTALL: {
@@ -632,8 +619,10 @@ bool hs_disconnect(handlers *h, const fips_node_addr *peer, fips_fmp_disconnect_
     if (rec) { remove_via(h, rec, FIPS_SETTLE_IN_ADMIN, FIPS_REKEY_CLOSE_Disconnect, notify_peer, reason); any = true; }
     pending_leg *leg = leg_find(h, peer);
     if (leg) { leg_free(h, leg); any = true; }
+    /* An operator disconnect also stops its reconnects (retry_pending.remove). */
+    hs_peering_forget(h, peer);
     configured_peer *c = hs_configured_find(h, peer);
-    if (c) { fipsd_peer_retry_init(&c->retry); c->used = false; }
+    if (c) c->used = false;
     return any;
 }
 /* A refused authenticated arrival can release its carrier only when
@@ -973,13 +962,13 @@ static bool msg2(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
         METRIC(h, handshake, bad_state);
         ++h->counters.hs_rejected;
         fips_rekey_completed_clear(&read.done); sodium_memzero(&read, sizeof read);
-        handshake_failed(h, &leg->expected.node_addr, false); leg_free(h, leg);
+        handshake_failed(h, &leg->expected.node_addr, &leg->link); leg_free(h, leg);
         return false;
     }
     /* Upstream OutboundHandshake recheck catches policy changes during IK. */
     if (!hs_acl_authorize(h, &leg->expected, "outbound_handshake")) {
         fips_rekey_completed_clear(&read.done); sodium_memzero(&read, sizeof read);
-        handshake_failed(h, &leg->expected.node_addr, false); leg_free(h, leg); return false;
+        handshake_failed(h, &leg->expected.node_addr, &leg->link); leg_free(h, leg); return false;
     }
     fips_instant now = hs_now(h);
     peer_rec *incumbent = hs_rec_find(h, &leg->expected.node_addr);
@@ -1006,7 +995,7 @@ static bool msg2(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
     if (crossed_ticket.owner) fipsd_peer_budget_release(&crossed_ticket);
     fips_rekey_completed_clear(&crossed.done); sodium_memzero(&crossed, sizeof crossed);
     fips_rekey_completed_clear(&read.done); sodium_memzero(&read, sizeof read);
-    if (!committed || plan.rejected) handshake_failed(h, &leg->expected.node_addr, false);
+    if (!committed || plan.rejected) handshake_failed(h, &leg->expected.node_addr, &leg->link);
     leg_free(h, leg);
     return committed && !plan.rejected;
 }
@@ -1054,10 +1043,8 @@ fips_instant hs_legs_next(handlers *h)
     for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
         const pending_leg *leg = &h->legs[i];
         if (leg->used && !leg->hs_live) at = hs_instant_min(at, leg->connect_deadline);
-        configured_peer *c = &h->configured[i];
-        if (c->used && c->retry.scheduled && !c->dialing) at = hs_instant_min(at, c->retry.after);
     }
-    return at;
+    return hs_instant_min(at, hs_peering_next(h));
 }
 static void poll_ik(handlers *h, fips_instant now)
 {
@@ -1093,22 +1080,8 @@ bool hs_legs_poll(handlers *h, fips_instant now)
         }
     }
     FIPSD_INSTR_END(timer_on, pending_start, POLL_PENDING_CONNECTS);
-    hs_configured_poll(h, now);
+    hs_peering_poll(h, now);
     FIPSD_INSTR_RETURN(timer_on, timer_start, CHECK_TIMEOUTS, true);
-}
-void hs_configured_poll(handlers *h, fips_instant now)
-{
-    FIPSD_INSTR_GATE(timer_on);
-    FIPSD_INSTR_BEGIN(timer_on, timer_start);
-    for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
-        configured_peer *c = &h->configured[i];
-        if (!c->used || c->dialing || !c->retry.scheduled) continue;
-        if (hs_rec_find(h, &c->identity.node_addr) || leg_find(h, &c->identity.node_addr)) { fipsd_peer_retry_init(&c->retry); continue; }
-        fipsd_peer_retry_policy p = {5000, 300000, h->cfg.timing.handshake_timeout_ms, 5};
-        if (fipsd_peer_retry_take(&c->retry, p, now, false, true, false))
-            (void)hs_dial(h, &c->identity, c->transport, &c->addr, true);
-    }
-    FIPSD_INSTR_END(timer_on, timer_start, PROCESS_PENDING_RETRIES);
 }
 bool hs_dial_configured(handlers *h)
 {
@@ -1123,6 +1096,8 @@ bool hs_dial_configured(handlers *h)
         snprintf(path, sizeof path, "peers.%zu.connect_policy", i);
         const char *policy = fipsd_config_string(fipsd_config_get(c, path));
         if (!npub || (policy && strcmp(policy, "auto_connect"))) continue;
+        snprintf(path, sizeof path, "peers.%zu.auto_reconnect", i);
+        const fipsd_config_value *reconnect = fipsd_config_get(c, path);
         fips_peer_identity identity;
         if (fips_peer_identity_from_npub(h->secp, npub, strlen(npub), &identity) != FIPS_IDENTITY_OK) continue;
         (void)fipsd_identity_cache_put(&h->identities, identity, hs_wall_ms(h));
@@ -1142,13 +1117,14 @@ bool hs_dial_configured(handlers *h)
             for (size_t k = 0; k < h->cfg.peer_capacity && !slot; ++k) if (!h->configured[k].used) slot = &h->configured[k];
             if (!slot) continue;
             slot->used = true; slot->identity = identity; slot->transport = t->id;
+            slot->auto_reconnect = !reconnect || fipsd_config_bool(reconnect);
             if (fipsd_transport_parse_address(t, text, &slot->addr) != FIPS_OK) { slot->used = false; continue; }
-            fipsd_peer_retry_init(&slot->retry);
-            (void)hs_dial(h, &identity, t->id, &slot->addr, true);
             break; /* first usable address; path intake owns the rest (Tier B4) */
         }
     }
     go_refptr_release(&cfg);
+    /* The mandatory floor dials every auto-connect peer not linked or dialling. */
+    hs_peering_startup(h);
     return ok;
 }
 void hs_close_all(handlers *h)

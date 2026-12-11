@@ -144,6 +144,9 @@ void fipsd_peering_init(fipsd_peering *, fipsd_peering_retry *entries, size_t ca
 void fipsd_peering_clear(fipsd_peering *); /* the drain gate's EMPTY_PEERING */
 size_t fipsd_peering_pending(const fipsd_peering *);
 const fipsd_peering_retry *fipsd_peering_find(const fipsd_peering *, const fips_node_addr *);
+/* retry_pending.remove: a promotion (either direction) or an admin removal
+ * drops the peer's entry, and its backoff with it. Returns whether one was held. */
+bool fipsd_peering_forget(fipsd_peering *, const fips_node_addr *);
 
 /* The four layers (the retry slot). */
 void fipsd_peering_reconcile(fipsd_peering *, const fipsd_peering_policy *, const fipsd_peering_observed *,

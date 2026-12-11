@@ -23,6 +23,11 @@ bool fipsd_nostr_runtime_author_held(const fipsd_nostr_runtime *, const char *au
 bool fipsd_nostr_runtime_resend_signal(fipsd_nostr_runtime *, const char *, const fipsd_nostr_traversal *);
 bool fipsd_nostr_runtime_session_finished(fipsd_nostr_runtime *, const char *session_id);
 bool fipsd_nostr_runtime_peer_result(fipsd_nostr_runtime *, const char *pubkey_hex, bool success, bool mismatch);
+/* The node's answer to an open-discovery advert (fipsd_node_overlay_feedback):
+ * only accepted marks the cached advert delivered. reoffer: the node's
+ * overlay has room for limit more authors; offer undelivered adverts again. */
+bool fipsd_nostr_runtime_overlay_result(fipsd_nostr_runtime *, const char *pubkey_hex, bool accepted, const char *reason);
+bool fipsd_nostr_runtime_reoffer(fipsd_nostr_runtime *, size_t limit);
 /* Pure B6 decision: failed/incomplete fetch, foreign/invalid result, cache full
  * => Skipped; successful empty => Evicted; <= cached => SameAdvert. */
 fipsd_nostr_refetch_outcome fipsd_nostr_refetch_decide(bool complete, bool any,

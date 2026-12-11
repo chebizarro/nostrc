@@ -10,8 +10,7 @@ static void promoted(handlers *h, peer_rec *rec)
     ++h->counters.hs_promoted;
     rec->established_at = rec->last_heard = hs_now(h);
     rec->tree_pending = true; rec->filter_pending = true;
-    configured_peer *c = hs_configured_find(h, &rec->addr);
-    if (c) { fipsd_peer_retry_init(&c->retry); c->dialing = false; }
+    hs_peering_forget(h, &rec->addr); /* a promotion drops its pending retry */
     hs_mmp_peer_added(h, rec);
     hs_path_peer_added(h, rec);
     hs_tree_peer_added(h, rec);
