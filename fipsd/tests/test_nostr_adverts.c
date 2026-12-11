@@ -21,7 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define ID "ccccccccccccccccccccccccccccccccccccccccccccccccccccccq"
+#define ID "cccccccccccccccccccccccccccccccccccccccccccccccccccccccq"
 #define ONION ID ".onion"
 #define NSEC "3333333333333333333333333333333333333333333333333333333333333333"
 #define HSDIR " UNKNOWN $0101010101010101010101010101010101010101~hsdir1"

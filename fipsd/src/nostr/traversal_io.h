@@ -9,7 +9,7 @@ fipsd_traversal_io *fipsd_traversal_io_create(const fipsd_config *, fipsd_nostr_
 int fipsd_traversal_io_start(fipsd_traversal_io *, fipsd_runtime *, const fips_identity *);
 void fipsd_traversal_io_stop(fipsd_traversal_io *);
 void fipsd_traversal_io_destroy(fipsd_traversal_io *);
-bool fipsd_traversal_io_connect(fipsd_traversal_io *, const char *);
+bool fipsd_traversal_io_connect(fipsd_traversal_io *, const char *, bool open_advert);
 bool fipsd_traversal_io_signal(fipsd_traversal_io *, const fipsd_nostr_traversal *);
 void fipsd_traversal_io_published(fipsd_traversal_io *, const char *, bool accepted, bool repair);
 /* A UDP transport's advert observations: false until its bound socket has

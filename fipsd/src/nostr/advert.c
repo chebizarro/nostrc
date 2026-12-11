@@ -14,38 +14,6 @@ static const char *transport(fipsd_nostr_transport t)
     switch (t) { case FIPSD_NOSTR_UDP: return "udp"; case FIPSD_NOSTR_TCP: return "tcp";
         case FIPSD_NOSTR_TOR: return "tor"; default: return NULL; }
 }
-/* An IP literal is judged by upstream is_unroutable_direct_advert_ip on the
- * address it names (mapped/translated IPv6 by the IPv4 it carries), the same
- * rule the dial-time vet applies; a host name passes to the dial. */
-static bool public_ip(const char *host)
-{
-    uint8_t a[16] = {0};
-    if (inet_pton(AF_INET, host, a) == 1) return !fipsd_peering_unroutable_ip(AF_INET, a);
-    if (inet_pton(AF_INET6, host, a) == 1) return !fipsd_peering_unroutable_ip(AF_INET6, a);
-    return true;
-}
-static bool usable(const fipsd_nostr_endpoint *e)
-{
-    char addr[FIPSD_NOSTR_ADDR_MAX + 1];
-    size_t n = strnlen(e->addr, sizeof(addr));
-    if (n == sizeof(addr)) return false;
-    memcpy(addr, e->addr, n + 1);
-    while (n && isspace((unsigned char)addr[n - 1])) addr[--n] = 0;
-    char *s = addr; while (isspace((unsigned char)*s)) ++s;
-    if (!*s || !transport(e->transport)) return false;
-    if (!strcasecmp(s, "nat")) return e->transport == FIPSD_NOSTR_UDP;
-    if (e->transport == FIPSD_NOSTR_TOR) return true;
-    char *colon = strrchr(s, ':');
-    if (!colon) return false;
-    *colon++ = 0; char *end;
-    unsigned long port = strtoul(colon, &end, 10);
-    while (isspace((unsigned char)*end)) ++end;
-    if (!*colon || *end || port == 0 || port > UINT16_MAX) return false;
-    size_t h = strlen(s);
-    while (h && (isspace((unsigned char)s[h - 1]) || s[h - 1] == ']')) s[--h] = 0;
-    while (isspace((unsigned char)*s) || *s == '[') ++s;
-    return *s && strcasecmp(s, "localhost") && public_ip(s);
-}
 static bool nat(const fipsd_nostr_advert *a)
 {
     for (size_t i = 0; i < a->endpoint_count; ++i)
@@ -93,7 +61,7 @@ static bool dotted_quad(const char *s)
 static bool parse_ip(const char *s, size_t n, int *family, uint8_t ip[16])
 {
     char text[64];
-    if (!n || n >= sizeof text) return false;
+    if (!n || n >= sizeof text || memchr(s, '%', n)) return false;
     memcpy(text, s, n); text[n] = 0;
     if (!strchr(text, ':')) {
         *family = AF_INET; return dotted_quad(text) && inet_pton(AF_INET, text, ip) == 1;
@@ -113,6 +81,79 @@ static bool parse_socket(const char *s, int *family, uint8_t ip[16], uint16_t *p
     const char *colon = n ? strrchr(s, ':') : NULL;
     return colon && parse_ip(s, (size_t)(colon - s), family, ip) && *family == AF_INET &&
         parse_port(colon + 1, n - (size_t)(colon + 1 - s), port);
+}
+static char *trim(char *s)
+{
+    while (isspace((unsigned char)*s)) ++s;
+    size_t len = strlen(s);
+    while (len && isspace((unsigned char)s[len - 1])) s[--len] = 0;
+    return s;
+}
+static unsigned char ascii_lower(unsigned char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; }
+static bool digit(unsigned char c) { return c >= '0' && c <= '9'; }
+static bool lowercase(unsigned char c) { return c >= 'a' && c <= 'z'; }
+static bool numeric_label(const char *label)
+{
+    bool hex = label[0] == '0' && ascii_lower((unsigned char)label[1]) == 'x';
+    for (const char *p = label + (hex ? 2 : 0); *p; ++p) {
+        unsigned char c = ascii_lower((unsigned char)*p);
+        if (!digit(c) && !(hex && c >= 'a' && c <= 'f')) return false;
+    }
+    return true; /* caller guarantees a nonempty label; upstream also refuses "0x" */
+}
+static bool dial_host(char *host)
+{
+    host = trim(host);
+    size_t len = strlen(host);
+    if (!len) return false;
+    int family; uint8_t ip[16];
+    if (len >= 2 && host[0] == '[' && host[len - 1] == ']')
+        return parse_ip(host + 1, len - 2, &family, ip) && family == AF_INET6 &&
+            !fipsd_peering_unroutable_ip(family, ip);
+    if (parse_ip(host, len, &family, ip) && family == AF_INET)
+        return !fipsd_peering_unroutable_ip(family, ip);
+
+    if (host[len - 1] == '.') host[--len] = 0;
+    if (!len || len > 253 || !strcasecmp(host, "localhost") ||
+        (len > 10 && !strcasecmp(host + len - 10, ".localhost"))) return false;
+    const char *label = host;
+    for (const char *p = host;; ++p) {
+        unsigned char c = ascii_lower((unsigned char)*p);
+        if (!c || c == '.') {
+            if (p == label || p - label > 63) return false;
+            if (!c) return !numeric_label(label);
+            label = p + 1;
+        } else if (!lowercase(c) && !digit(c) && c != '-' && c != '_') return false;
+    }
+}
+static bool onion_host(const char *host)
+{
+    if (strlen(host) != 62 || strcasecmp(host + 56, ".onion")) return false;
+    for (size_t i = 0; i < 56; ++i) {
+        unsigned char c = ascii_lower((unsigned char)host[i]);
+        if (!lowercase(c) && (c < '2' || c > '7')) return false;
+    }
+    return true;
+}
+/* Upstream endpoint_advert_is_publicly_usable (6e44e88b). Unlike a resolver,
+ * parse_ip only accepts canonical quads and unzoned IPv6. A DNS name's
+ * final label must not look numeric, even after removing a trailing dot. */
+static bool usable(const fipsd_nostr_endpoint *e)
+{
+    char addr[FIPSD_NOSTR_ADDR_MAX + 1];
+    size_t len = strnlen(e->addr, sizeof addr);
+    if (len == sizeof addr || !transport(e->transport)) return false;
+    memcpy(addr, e->addr, len + 1);
+    char *host = trim(addr);
+    if (!strcasecmp(host, "nat")) return e->transport == FIPSD_NOSTR_UDP;
+    char *port_text = strrchr(host, ':');
+    if (!port_text) return false;
+    *port_text++ = 0;
+    port_text = trim(port_text);
+    if (*port_text == '+') ++port_text;
+    uint16_t port;
+    if (!parse_port(port_text, strlen(port_text), &port) || !port) return false;
+    return e->transport == FIPSD_NOSTR_TOR ? onion_host(host) : dial_host(host);
 }
 /* Rust SocketAddr Display, through the core's canonical address text. */
 static bool socket_text(int family, const uint8_t ip[16], uint16_t port, char out[FIPSD_NOSTR_ADDR_MAX + 1])

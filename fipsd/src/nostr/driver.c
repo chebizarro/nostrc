@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 typedef struct {
     fipsd_transport *transport;
     fipsd_nostr_transport kind;
@@ -41,7 +42,7 @@ static bool linked(fipsd_nostr_node_driver *d, const fips_node_addr *addr)
 }
 bool fipsd_nostr_node_driver_admits(const fipsd_nostr_endpoint *e, bool held)
 {
-    return held || e->transport == FIPSD_NOSTR_TOR || !strcmp(e->addr, "nat") || fipsd_peering_open_dial_admits(e->addr);
+    return held || e->transport == FIPSD_NOSTR_TOR || !strcasecmp(e->addr, "nat") || fipsd_peering_open_dial_admits(e->addr);
 }
 /* The node's answer to an open-discovery advert, on its dispatcher fiber:
  * forwarded to the rendezvous actor's mailbox, never blocking. A lost answer
@@ -59,6 +60,13 @@ static bool overlay_reoffer(void *user, size_t room)
 {
     fipsd_nostr_node_driver *d = user;
     return d->adverts && fipsd_nostr_runtime_reoffer(d->adverts->runtime, room);
+}
+static bool traverse_open_advert(void *user, const fips_peer_identity *author)
+{
+    fipsd_nostr_node_driver *d = user;
+    char hex[65];
+    sodium_bin2hex(hex, sizeof hex, author->pubkey.bytes, sizeof author->pubkey.bytes);
+    return fipsd_traversal_io_connect(d->traversal, hex, true);
 }
 static bool dial(void *user, const char *hex, const fipsd_nostr_advert *advert, bool sweep)
 {
@@ -82,8 +90,11 @@ static bool dial(void *user, const char *hex, const fipsd_nostr_advert *advert, 
     size_t opens = 0;
     for (size_t i = 0; i < advert->endpoint_count; ++i) {
         const fipsd_nostr_endpoint *e = &advert->endpoints[i];
-        if (!strcmp(e->addr, "nat")) {
-            if (e->transport == FIPSD_NOSTR_UDP && fipsd_traversal_io_connect(d->traversal, hex)) queued = true;
+        if (!strcasecmp(e->addr, "nat")) {
+            if (e->transport != FIPSD_NOSTR_UDP) continue;
+            if (held) queued |= fipsd_traversal_io_connect(d->traversal, hex, false);
+            else if (opens < FIPSD_NODE_OVERLAY_ENDPOINTS)
+                open[opens++] = (fipsd_node_overlay_endpoint){.traverse = traverse_open_advert, .traverse_user = d};
             continue;
         }
         if (!fipsd_nostr_node_driver_admits(e, held)) {
@@ -95,7 +106,7 @@ static bool dial(void *user, const char *hex, const fipsd_nostr_advert *advert, 
             if (strcmp(t->type, type) || !t->auto_connect) continue;
             if (fips_transport_addr_from_string(e->addr, strlen(e->addr), &addr) != FIPS_OK) continue;
             if (held) queued |= fipsd_node_handlers_connect(d->handlers, &peer, t->id, &addr) == 0;
-            else if (opens < FIPSD_NODE_OVERLAY_ENDPOINTS) open[opens++] = (fipsd_node_overlay_endpoint){t->id, addr};
+            else if (opens < FIPSD_NODE_OVERLAY_ENDPOINTS) open[opens++] = (fipsd_node_overlay_endpoint){.transport = t->id, .addr = addr};
         }
     }
     if (opens) {

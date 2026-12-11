@@ -192,19 +192,33 @@ static hs_overlay_slot *overlay_slot(handlers *h, const fips_node_addr *peer)
 }
 
 /* Execute a CONNECT: a HELD entry dials its configured address, an
- * OPEN_ADVERT one its cached advert's first endpoint on a live transport
- * (one outbound leg per peer here). hs_dial refuses self, ACL denials and
- * admission; a dial that is already in flight is left alone. */
-static void connect(handlers *h, const fipsd_peering_action *a)
+ * OPEN_ADVERT one its first available direct or NAT endpoint. NAT has no
+ * transport leg until handoff, so apply the outbound ACL and check room
+ * before giving work to the traversal actor. */
+static void connect(handlers *h, const fipsd_peering_action *a, size_t *traversals_started)
 {
     const fips_node_addr *peer = &a->candidate.peer;
     if (a->source == FIPSD_PEERING_OPEN_ADVERT) {
         const hs_overlay_slot *s = overlay_find(h, peer);
-        for (size_t i = 0; s && i < s->count; ++i)
-            if (hs_transport(h, s->to[i].transport)) {
-                (void)hs_dial(h, &s->identity, s->to[i].transport, &s->to[i].addr, false);
+        if (!s || hs_rec_find(h, peer) || leg_toward(h, peer)) return;
+        for (size_t i = 0; i < s->count; ++i) {
+            const fipsd_node_overlay_endpoint *to = &s->to[i];
+            if (to->traverse) {
+                fipsd_peering_budget b = budget(h);
+                if (b.handshake_slots <= *traversals_started || b.link_slots <= *traversals_started ||
+                    b.peer_slots <= *traversals_started) continue;
+                hs_peering_observe(h);
+                if (h->peering.gate != FIPSD_PEERING_RECONCILING ||
+                    !hs_acl_authorize(h, &s->identity, "outbound_connect")) return;
+                if (!to->traverse(to->traverse_user, &s->identity)) continue;
+                ++*traversals_started;
                 return;
             }
+            if (hs_transport(h, to->transport)) {
+                (void)hs_dial(h, &s->identity, to->transport, &to->addr, false);
+                return;
+            }
+        }
         FIPSD_DEBUG(HMOD, "peering: open-discovery retry has no usable endpoint");
         return;
     }
@@ -214,8 +228,9 @@ static void connect(handlers *h, const fipsd_peering_action *a)
 static void execute(handlers *h, const fipsd_peering_actions *out)
 {
     if (out->dropped) FIPSD_WARN(HMOD, "peering: %zu action(s) over the pass bound dropped", out->dropped);
+    size_t traversals_started = 0;
     for (size_t i = 0; i < out->count; ++i)
-        if (out->items[i].kind == FIPSD_PEERING_CONNECT) connect(h, &out->items[i]);
+        if (out->items[i].kind == FIPSD_PEERING_CONNECT) connect(h, &out->items[i], &traversals_started);
 }
 static void reconcile(handlers *h, fips_instant now, bool floor)
 {
