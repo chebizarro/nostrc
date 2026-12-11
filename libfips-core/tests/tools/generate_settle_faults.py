@@ -12,14 +12,23 @@ a = p.parse_args()
 v = json.loads((core / 'tests/settle_fault_origins.json').read_text())
 assert v['pin'] == '6e44e88b7f89cceea36f8c02e9b4d1baa1882801'
 names = re.findall(r'^    FIPS_SETTLE_FAULT_(\w+),$', (core / 'include/fips/proto/settle/faults.h').read_text(), re.M)
-assert names == list(v['faults']) and len(names) == 181
+# The 181 pinned upstream names, then the C-local extension mutations: those
+# have no upstream site and must each have a C site (an unhooked one fails).
+local = v.get('c_local', {})
+assert names == list(v['faults']) + list(local) and len(v['faults']) == 181
+assert not set(local) & set(v['faults'])
 hooks = {}
 for path in (core / 'src/proto/settle').glob('*.c'):
     for name in re.findall(r'SETTLE_FAULT\((\w+)\)', path.read_text()):
         assert name in names, name
         hooks.setdefault(name, set()).add(path.name)
 
+for name in local:
+    assert name in hooks, f'C-local fault {name} has no C site'
+
 def boundary(name):
+    if name in local:
+        return 'C-local extension mutation (not upstream): ' + local[name]
     if name in hooks:
         return 'ported core mutation'
     if name == 'IndexStale':
@@ -36,7 +45,8 @@ for name in names:
     content.append('    {' + json.dumps(name) + ',' + ('true' if name in hooks else 'false') + ',' + json.dumps(boundary(name)) + '},')
 content += ['};', '']
 doc = ['# Settlement fault inventory', '', 'Pinned upstream: `' + v['pin'] + '`.', '',
-       f'{len(names)} catalog names; {len(hooks)} have C mutation sites. Site presence is not',
+       f'{len(v["faults"])} upstream catalog names and {len(local)} C-local extension names;',
+       f'{len(hooks)} have C mutation sites. Site presence is not',
        'a passing mutation result: `FipsSettleFaults` must kill every enabled mutation',
        'with an invariant assertion after each runner passes with none.', '',
        'No production fault selection, environment reads or mutable global state.',
@@ -46,7 +56,8 @@ doc = ['# Settlement fault inventory', '', 'Pinned upstream: `' + v['pin'] + '`.
        '| Fault | C site / explicit boundary | Upstream sites |', '|---|---|---|']
 for name in names:
     where = ', '.join(sorted(hooks[name])) if name in hooks else boundary(name)
-    doc.append('| `' + name + '` | ' + where + ' | ' + ', '.join('`' + s + '`' for s in v['faults'][name]) + ' |')
+    origin = 'C-local: ' + local[name] if name in local else ', '.join('`' + s + '`' for s in v['faults'][name])
+    doc.append('| `' + name + '` | ' + where + ' | ' + origin + ' |')
 doc += ['', 'The three candidate-policy alternatives are not enabled by this API.',
         'They need the retained-session test-shell protocol, not a production config knob.', '']
 for path, text in [(core / 'src/proto/settle/faults_data.inc', '\n'.join(content)), (core / 'tests/SETTLE-FAULTS.md', '\n'.join(doc))]:

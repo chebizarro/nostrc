@@ -49,9 +49,16 @@ typedef enum fips_settle_input_kind {
      * the candidate: Abandon at the ask (no lease drawn yet), Unsendable
      * after the answer (its lease freed), or its handshake deadline at poll
      * (its lease freed); a late LegHeard for it evicts no one. Upstream's
-     * Replace still removes before Ask and is kept for parity. Data: read. */
+     * Replace still removes before Ask and is kept for parity. Data: read.
+     * Its candidate's handshake-deadline reap starts an H1 expiry cooldown
+     * for its msg1 ephemeral, as a restart or redial leg's does (table.h). */
     FIPS_SETTLE_IN_STAGE_REPLACE
 } fips_settle_input_kind;
+/* C-local H1 memory (table.h, below fips_settle_table_step): a Msg1 of a
+ * held peer at an epoch it was proven to have left, or with an unproven
+ * candidate's ephemeral within one handshake window of its reap, is refused
+ * (Reject, Gate RETIRED/COOLING) before classification. LegHeard and Msg2
+ * that change the held epoch and the reap of a candidate leg feed it. */
 /* Input spans are borrowed for one step. A Dial/Punched/Hello lease moves only
  * on success, including a protocol refusal returned as ordered outputs. */
 typedef struct fips_settle_input {

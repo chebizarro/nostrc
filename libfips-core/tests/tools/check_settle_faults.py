@@ -42,7 +42,8 @@ def positive(args):
     return result.stdout
 
 positive([sys.executable, '-I', str(Path(__file__).with_name('generate_settle_faults.py')), '--check'])
-known = set(json.loads((core / 'tests/settle_fault_origins.json').read_text())['faults'])
+origins = json.loads((core / 'tests/settle_fault_origins.json').read_text())
+known = set(origins['faults']) | set(origins.get('c_local', {}))
 names = positive([a.runner, '--list-faults']).splitlines()
 assert names and len(set(names)) == len(names) and set(names) <= known
 assert positive([a.unit, '--list-faults']).splitlines() == names

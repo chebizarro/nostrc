@@ -19,7 +19,7 @@ typedef struct handshake_plan {
     bool expect_install, opened, asked, beside, rekey, on_link, rejected, sent, failed;
     bool carry_link, notify, host_close, cancel_candidate;
     bool heard, redial, adopt, reconcile_candidates, reopen_session, keep_crossed_restart, keep_ble_session;
-    bool remember_expiry, poll_dials;
+    bool poll_dials;
     fips_instant expiry_at;
     uint64_t obsolete_candidate;
     fips_node_addr removed_peer;
@@ -55,36 +55,16 @@ static fips_fmp_epoch link_epoch(peer_rec *rec)
  * incumbent closes only in hs_restart_result, once a frame authenticates under
  * keys derived from our fresh msg2 ephemeral: a recording cannot produce one.
  *
- * Supplementary bounded memory, never a freshness oracle: forgotten or unseen
- * recordings still have to answer a fresh msg2 before replacing a live link. */
-static void restart_remember(handlers *h, const fips_node_addr *peer, const uint8_t *value, bool epoch, fips_instant until)
-{
-    size_t i = h->retired_next++ % FIPSD_RESTART_HISTORY;
-    h->retired[i].used = true; h->retired[i].has_epoch = epoch; h->retired[i].peer = *peer; h->retired[i].until = until;
-    memset(h->retired[i].value, 0, sizeof h->retired[i].value);
-    memcpy(h->retired[i].value, value, epoch ? 8 : 32);
-}
-static bool restart_seen(const handlers *h, const fips_node_addr *peer, const fips_fmp_ik_msg1 *token, fips_instant now)
-{
-    for (size_t i = 0; i < FIPSD_RESTART_HISTORY; ++i) {
-        if (!h->retired[i].used || memcmp(h->retired[i].peer.bytes, peer->bytes, 16)) continue;
-        if (h->retired[i].until.ops && now.ops->compare(now, h->retired[i].until) >= 0) continue;
-        bool epoch = h->retired[i].has_epoch;
-        if (!memcmp(h->retired[i].value, epoch ? token->proof.epoch : token->proof.ephemeral, epoch ? 8 : 32)) return true;
-    }
-    return false;
-}
-/* An expired candidate's msg1 is refused for one more hold window, so one
- * recording cannot re-occupy the slot the instant it lapses, yet an initiator
- * whose own window outlives ours is challenged again rather than tombstoned. */
-static void restart_forget(handlers *h, peer_rec *rec, bool remember, fips_instant now)
+ * The settlement core is the single authority for the supplementary memory
+ * (libfips-core table.h, "H1 memory"): epochs a peer proved it left and the
+ * msg1 ephemerals of candidates whose hold expired unconfirmed (refused for
+ * one more hold window) come back from the core's Msg1 step as a Reject. It is
+ * bounded and never a freshness oracle: forgotten or unseen recordings still
+ * have to answer a fresh msg2 before replacing a live link. */
+static void restart_forget(handlers *h, peer_rec *rec)
 {
     restart_candidate *c = &rec->restart;
     if (!c->used) return;
-    const fips_settle_table *table = remember ? hs_settle_view(h) : NULL;
-    if (table)
-        restart_remember(h, &rec->addr, c->ephemeral, false,
-            fips_deadline(now, table->params.handshake));
     fips_rekey_completed_clear(&c->done);
     sodium_memzero(c, sizeof *c);
     --h->restart_pending;
@@ -92,7 +72,7 @@ static void restart_forget(handlers *h, peer_rec *rec, bool remember, fips_insta
 static void restart_clear(handlers *h, peer_rec *rec, fips_instant now)
 {
     if (rec->restart.used && retire(h, rec->restart.link.value, FIPS_SETTLE_IN_UNSENDABLE, now))
-        restart_forget(h, rec, false, now);
+        restart_forget(h, rec);
 }
 
 static fips_instant restart_deadline(const handlers *h, const restart_candidate *c)
@@ -246,9 +226,10 @@ static void remove_peer_carry(handlers *h, peer_rec *rec, fips_rekey_close why, 
                               fips_fmp_disconnect_reason reason, fips_rekey_carry *carry, bool same_process)
 {
     if (!rec->used) return;
-    /* Not remembered: with no incumbent left, the peer's identical retransmit
-     * must establish through the ordinary new-peer path. */
-    restart_forget(h, rec, false, hs_now(h));
+    /* With no incumbent left, the peer's identical retransmit must establish
+     * through the ordinary new-peer path (the core's H1 memory refuses only
+     * while the peer is held). */
+    restart_forget(h, rec);
     rec->disconnecting = true;
     /* From here a queued data frame comes back unsent and is dropped as stale
      * at completion, as before worker send; the farewell is dispatcher-sent. */
@@ -569,8 +550,7 @@ static void apply_plan(void *ctx, const fips_settle_output *o, fips_rekey_index_
             for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
                 peer_rec *r = &h->recs[i];
                 if (r->used && r->restart.used && r->restart.link.value == o->link) {
-                    fips_instant at = x->remember_expiry ? x->expiry_at : hs_now(h);
-                    restart_forget(h, r, x->remember_expiry, at);
+                    restart_forget(h, r);
                     hs_timers_invalidate(h);
                     break;
                 }
@@ -607,12 +587,12 @@ static bool restart_expired(handlers *h, peer_rec *rec, fips_instant now)
 {
     fips_instant at = restart_deadline(h, &rec->restart);
     if (!at.ops) {
-        restart_forget(h, rec, false, now);
+        restart_forget(h, rec);
         hs_timers_invalidate(h);
         return true;
     }
     if (now.ops->compare(now, at) < 0) return false;
-    handshake_plan plan = {.h = h, .reconcile_candidates = true, .remember_expiry = true, .expiry_at = now};
+    handshake_plan plan = {.h = h, .reconcile_candidates = true, .expiry_at = now};
     const hs_settle_effects effects = {.ctx = &plan, .apply = apply_plan};
     if (hs_settle_reap(h, rec->restart.link.value, now, &effects) != HS_SETTLE_APPLIED)
         FIPSD_ERROR(HMOD, "settlement candidate expiry refused");
@@ -788,7 +768,6 @@ static bool msg1(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
             goto out;
         }
     }
-    if (rec && restart_seen(h, &rec->addr, &token, now)) { ++h->counters.hs_rejected; goto out; }
     if (!rec) {
         has_ticket = fipsd_peer_table_reserve(h->peers->table, t->id, &ticket) == FIPSD_ADMIT_OK;
         if (!has_ticket) {
@@ -962,8 +941,6 @@ bool hs_restart_result(handlers *h, const fipsd_crypto_job *j)
 
     restart_candidate confirmed = *c;
     fips_settle_pair leg_to = {confirmed.transport, confirmed.addr};
-    fips_fmp_epoch old_epoch = link_epoch(rec);
-    bool changed_epoch = old_epoch.present && memcmp(old_epoch.bytes, confirmed.done.epoch, 8);
     fipsd_peer_ticket ticket = {0};
     handshake_plan plan = {.h = h, .identity = &identity, .done = &confirmed.done,
         .ticket = &ticket, .link = confirmed.link.value, .expect_install = true, .carry_link = confirmed.replace,
@@ -994,8 +971,6 @@ bool hs_restart_result(handlers *h, const fipsd_crypto_job *j)
     else if (created && plan.removed && plan.removed_why == FIPS_SETTLE_WHY_RESTART) METRIC(h, handshake, restarts_proven);
     else if (created) METRIC(h, handshake, redials_proven);
     if (committed && plan.looped) hs_peering_barred(h, &held);
-    if (created && changed_epoch)
-        restart_remember(h, &identity.node_addr, old_epoch.bytes, true, (fips_instant){0});
     if (created) {
         memcpy(p->output, p->ad, p->body);
         size_t len = p->body + j->output_size;
@@ -1110,8 +1085,6 @@ static bool msg2(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
     bool committed = settle(&plan, &in, now, NULL);
     /* The restart's leg won this dial's tie-break: its msg2 proved it. */
     if (plan.created && crossed.used && plan.link == crossed.link.value) METRIC(h, handshake, restarts_proven);
-    if (plan.created && changed_epoch)
-        restart_remember(h, &leg->expected.node_addr, old_epoch.bytes, true, (fips_instant){0});
     if (crossed_ticket.owner) fipsd_peer_budget_release(&crossed_ticket);
     fips_rekey_completed_clear(&crossed.done); sodium_memzero(&crossed, sizeof crossed);
     fips_rekey_completed_clear(&read.done); sodium_memzero(&read, sizeof read);
@@ -1167,7 +1140,7 @@ static void poll_ik(handlers *h, fips_instant now)
     fips_instant due;
     if (table && fips_settle_legs_next_wake(fips_settle_table_legs(table), &due) && due.ops->compare(now, due) >= 0) {
         handshake_plan plan = {.h = h, .reconcile_candidates = true,
-            .remember_expiry = true, .expiry_at = now, .poll_dials = true};
+            .expiry_at = now, .poll_dials = true};
         const hs_settle_effects effects = {.ctx = &plan, .apply = apply_plan};
         if (hs_settle_poll(h, now, &effects) != HS_SETTLE_APPLIED)
             FIPSD_ERROR(HMOD, "settlement handshake poll refused");

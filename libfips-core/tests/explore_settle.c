@@ -184,7 +184,7 @@ typedef struct world {
     bool rekeyed, rekey_on_link, rekey_heard; /* the last Rekey output, for the shell */
     ident who[2];
 } world;
-static struct { uint64_t sequences, steps, failed, classified, outputs[FIPS_SETTLE_OUT_TURNED+1], refusals[FIPS_SETTLE_GATE_BARRED+1], bars, closes; } ts;
+static struct { uint64_t sequences, steps, failed, classified, outputs[FIPS_SETTLE_OUT_TURNED+1], refusals[FIPS_SETTLE_GATE_COOLING+1], bars, closes; } ts;
 static fips_node_addr ident_addr(unsigned w) { fips_node_addr p; memset(p.bytes,w ? 9 : 1,16); return p; }
 static fips_settle_pair tpair(uint8_t n) { fips_settle_pair p={.transport={1u+(n>=40u)}}; CHECK(fips_transport_addr_new(&n,1,&p.addr)==FIPS_OK); return p; }
 static void world_init(world *w)
@@ -228,7 +228,7 @@ static void settle_outputs(world *w, int barred_peer)
             CHECK(o->kind==FIPS_SETTLE_OUT_INSTALL || o->kind==FIPS_SETTLE_OUT_FREE);
             uint32_t index; CHECK(fips_rekey_index_lease_release(&o->lease,&index)); ++w->returned;
         }
-        if (o->kind==FIPS_SETTLE_OUT_REJECT) { CHECK((unsigned)o->refusal<=FIPS_SETTLE_GATE_BARRED); ++ts.refusals[o->refusal]; }
+        if (o->kind==FIPS_SETTLE_OUT_REJECT) { CHECK((unsigned)o->refusal<=FIPS_SETTLE_GATE_COOLING); ++ts.refusals[o->refusal]; }
         if (o->kind==FIPS_SETTLE_OUT_REJECT && (o->refusal==FIPS_SETTLE_GATE_LOOPED_SPLIT || o->refusal==FIPS_SETTLE_GATE_LOOPED_ALTERNATING)) {
             ++ts.bars; CHECK(o->has_peer); unsigned who=o->peer.bytes[0]==9; CHECK(barred(w,who));
         }
@@ -412,7 +412,8 @@ static void explore_table(unsigned depth, unsigned walks, unsigned length)
         (unsigned long long)exhaustive,depth,(unsigned)T_LETTERS,walks,length,(unsigned long long)ts.steps,(unsigned long long)ts.failed,(unsigned long long)ts.closes);
     static const char *const names[]={"opened","ask","answer","resend","rekey","install","reset","remove","retire","release","close","free","swapped","retry","reject","turned"};
     for (unsigned i=0;i<=FIPS_SETTLE_OUT_TURNED;++i) printf(" %s %llu",names[i],(unsigned long long)ts.outputs[i]);
-    printf("; bars %llu, barred refusals %llu; 0 invariant failures\n",(unsigned long long)ts.bars,(unsigned long long)ts.refusals[FIPS_SETTLE_GATE_BARRED]);
+    printf("; bars %llu, barred refusals %llu, H1 retired/cooling refusals %llu/%llu; 0 invariant failures\n",(unsigned long long)ts.bars,(unsigned long long)ts.refusals[FIPS_SETTLE_GATE_BARRED],
+        (unsigned long long)ts.refusals[FIPS_SETTLE_GATE_RETIRED],(unsigned long long)ts.refusals[FIPS_SETTLE_GATE_COOLING]);
     CHECK(ts.outputs[FIPS_SETTLE_OUT_ASK] && ts.outputs[FIPS_SETTLE_OUT_INSTALL] && ts.outputs[FIPS_SETTLE_OUT_SWAPPED] && ts.outputs[FIPS_SETTLE_OUT_REJECT]);
     CHECK(ts.bars && ts.refusals[FIPS_SETTLE_GATE_BARRED]);
 }

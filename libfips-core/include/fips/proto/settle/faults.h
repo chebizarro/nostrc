@@ -2,7 +2,8 @@
 #define FIPS_PROTO_SETTLE_FAULTS_H
 #include <fips/proto/settle/settle.h>
 /* Catalog: crates/fips-core/src/proto/settle/faults.rs at
- * 6e44e88b7f89cceea36f8c02e9b4d1baa1882801 (all 181 names).
+ * 6e44e88b7f89cceea36f8c02e9b4d1baa1882801 (all 181 names), followed by the
+ * C-local extension mutations of tests/settle_fault_origins.json "c_local".
  * Mutations are test-only. Production macro expands to literal false: no TLS,
  * configuration, environment reads or mutable state reaches fips_core.
  * Each test thread borrows its caller-owned scope; restore the previous pointer
@@ -194,6 +195,17 @@ typedef enum fips_settle_fault {
     FIPS_SETTLE_FAULT_TeardownIgnoresKeep,
     FIPS_SETTLE_FAULT_UnpinOwnOnly,
     FIPS_SETTLE_FAULT_TimerNever,
+    /* C-local extension mutations (not upstream): the H1 memory (table.h). */
+    FIPS_SETTLE_FAULT_RetiredEpochForgotten,
+    FIPS_SETTLE_FAULT_RetiredEpochIgnored,
+    FIPS_SETTLE_FAULT_RetiredRefusesUnheld,
+    FIPS_SETTLE_FAULT_RetiredAnyPeer,
+    FIPS_SETTLE_FAULT_RetiredNeverEvicts,
+    FIPS_SETTLE_FAULT_RetiredSkipsCheckpoint,
+    FIPS_SETTLE_FAULT_CooldownForgotten,
+    FIPS_SETTLE_FAULT_CooldownNeverLapses,
+    FIPS_SETTLE_FAULT_CooldownInclusive,
+    FIPS_SETTLE_FAULT_CooldownOnDenial,
     FIPS_SETTLE_FAULT_COUNT
 } fips_settle_fault;
 #define FIPS_SETTLE_FAULT_RESENDS_MAX 64u

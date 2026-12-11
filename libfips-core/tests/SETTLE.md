@@ -12,7 +12,7 @@ handshake legs/answers/resends/deadlines/lease ownership, restart gates
 bar), input/output vocabulary, production table arbitration, the production
 join adapter, the independent model history/judge, test-only parity
 vocabulary/schedules/trace machinery, the 181-name fault catalog with 128
-applicable core guard mutations, bounded C explorers (`FipsSettleExplore`) and
+applicable core guard mutations (plus 10 C-local H1-memory mutations), bounded C explorers (`FipsSettleExplore`) and
 C source fences (`FipsSettleStructure`). World/joint/legacy simulators and
 alternative candidate policies are **not implemented**; see the boundaries
 below. No fipsd integration (qtpj9, Q), hosted CI, live networking or full
@@ -44,14 +44,32 @@ inputs. For the node executor (nostrc-qtpj9.1/.2) C adds:
   a precommit plan the host can inspect and refuse, with the live table, prior
   outputs and input lease unchanged. While a plan is staged, other mutations
   return `FIPS_ERR_RANGE`.
+- The H1 memory (nostrc-qtpj9.12), which upstream has no equivalent of: a
+  bounded, arena-resident ring of (a) epochs a held peer was proven to have
+  left (a committed LegHeard or own Msg2 that changes the held epoch) and (b)
+  msg1 ephemerals of unproven candidates reaped at their handshake deadline,
+  each for exactly one more handshake window (not for Abandon, Unsendable,
+  supersession or close). A held peer's Msg1 matching either is refused
+  (Reject, Gate `RETIRED`/`COOLING`, no source) before classification,
+  independently of the gates' heard/silent/replay memory. 64 entries
+  table-wide, oldest overwritten first, never a capacity refusal; it commits,
+  stages and aborts with the arena. This replaced fipsd's host-side
+  `FIPSD_RESTART_HISTORY` ring.
 
 Changed-epoch restarts and redials already keep the incumbent until the
 candidate's proof at this pin, as upstream does. The contract is in `table.h`;
 `test_settle_contract.c` covers Q's negative test (Dial/Msg2 incumbent,
 drained, a new-epoch Msg1 at 16 s on another pair: Ask with the same held link
 and no Remove), denial by Abandon/Unsendable/expiry, late proofs, Replace
-parity, StageReplace floors, and stage/abort/commit ownership.
-`diff/settle.c` refuses StageReplace in a vector by construction.
+parity, StageReplace floors, and stage/abort/commit ownership, and the H1
+memory: retirement by proof and by own Msg2, refusal before Ask, the live
+epoch and other identities untouched, survival of a first frame and an
+identity lapse, the held-only rule, the 64-entry bound and oldest-first
+eviction, the exact cooldown window, no cooldown on denial/abandonment/own
+dials, and stage/abort/commit/failed-step atomicity.
+`diff/settle.c` refuses StageReplace in a vector by construction, and a vector
+whose run produces a `RETIRED`/`COOLING` Reject; `FipsSettleStructure`'s
+`extensions` fence keeps both refusals and the C-local header comments.
 
 ## C coverage
 
@@ -125,9 +143,11 @@ The `FipsSettleFaults` sweep is four CTest entries,
 unmutated executables first, then takes catalog positions `i % 4`, so together
 they sweep every mutant exactly once. Each shard requires an invariant assertion or golden mismatch for every enabled
 mutation; crashes, sanitizer errors and unsupported/no-op names do not count
-as kills. **All 128 implemented mutations are killed.** Production macros are
+as kills. **All 128 implemented upstream mutations and the 10 C-local
+H1-memory mutations are killed.** Production macros are
 literal false, and the archive contains no fault, parity or model symbols.
-`SETTLE-FAULTS.md` inventories all 181 names: `IndexStale` is structurally
+`SETTLE-FAULTS.md` inventories all 181 upstream names and the C-local ones
+(`settle_fault_origins.json` `c_local`, each required to have a C site): `IndexStale` is structurally
 absent, because C derives its index; `AgedTieBreak` needs the alternative
 candidate policy; 51 guard only unported world/joint/legacy/comparison
 harnesses. Those refuse activation rather than being no-op toggles.

@@ -24,7 +24,12 @@ typedef enum fips_settle_refusal {
     /* Upstream Refusal::Looped(Loop::Split|Alternating): the proof would
      * have made the chain a trip long, and the identity is barred instead. */
     FIPS_SETTLE_GATE_LOOPED_SPLIT, FIPS_SETTLE_GATE_LOOPED_ALTERNATING,
-    FIPS_SETTLE_GATE_BARRED /* the identity is barred after a redial loop */
+    FIPS_SETTLE_GATE_BARRED, /* the identity is barred after a redial loop */
+    /* C-local H1 memory (table.h), not upstream; no oracle vector names them.
+     * RETIRED: the msg1's epoch is one the held peer was proven to have left.
+     * COOLING: the msg1's ephemeral is an unproven candidate's whose handshake
+     * deadline reaped it less than one handshake window ago. */
+    FIPS_SETTLE_GATE_RETIRED, FIPS_SETTLE_GATE_COOLING
 } fips_settle_refusal;
 /* What the shell saw of a held peer's end-to-end traffic since its last
  * promotion, read when a frame proves a redial. Zero is "no evidence". */
