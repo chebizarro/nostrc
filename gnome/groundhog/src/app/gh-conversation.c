@@ -354,6 +354,8 @@ after_marker(GhConversation *self, GhMessage *message)
 static gboolean
 is_read(GhConversation *self, GhMessage *message)
 {
+  if (gh_message_is_buzz_history(message))
+    return TRUE;
   if (self->has_reply &&
       compare_place(message, self->reply_created_at, self->reply_id) <= 0)
     return TRUE;
@@ -540,6 +542,16 @@ place_message(GhConversation *self, GhMessage *message)
     self->preview = preview_of(message);
   }
   return position;
+}
+
+void
+gh_conversation_buzz_body_changed(GhConversation *self, GhMessage *message)
+{
+  if (g_strcmp0(self->latest_id, gh_message_get_rumor_id(message)) == 0) {
+    g_free(self->preview);
+    self->preview = preview_of(message);
+    g_object_notify_by_pspec(G_OBJECT(self), props[PROP_PREVIEW]);
+  }
 }
 
 gboolean

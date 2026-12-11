@@ -1,0 +1,17 @@
+using Gtk 4.0;
+
+Box panel {
+  orientation: vertical;
+  spacing: 6;
+  Box controls {
+    orientation: vertical;
+    spacing: 6;
+    margin-start: 12;
+    margin-end: 12;
+    margin-top: 6;
+    margin-bottom: 6;
+    Button add { label: _("_Add Workspace Member…"); use-underline: true; }
+    Button invites { label: _("Workspace _Invites"); use-underline: true; }
+  }
+  Label notice { visible: false; wrap: true; xalign: 0; margin-start: 12; margin-end: 12; }
+}

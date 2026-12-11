@@ -98,6 +98,9 @@ void gh_net_session_set_mode(GhNetSession *self, GhNetMode mode, const gchar *to
 
 /* Thread-safe. */
 GhNetMode gh_net_session_get_mode(GhNetSession *self);
+/* Live user setting; always false in Tor. "local-network-changed" fires
+ * when the setting changes, separately from the connection-mode signal. */
+gboolean gh_net_session_allows_local_network(GhNetSession *self);
 gchar *gh_net_session_dup_tor_address(GhNetSession *self);
 /* Bumped by every mode or Tor address change. */
 guint64 gh_net_session_get_serial(GhNetSession *self);

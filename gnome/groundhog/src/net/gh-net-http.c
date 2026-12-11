@@ -28,6 +28,7 @@ typedef struct {
   GInputStream *stream;
   guint8 *buffer;
   gsize max_bytes;
+  gboolean structured;
   gboolean any_success;   /* G21 send: any 2xx is success, and HTTP errors are
                            * told apart (gh_net_http_send_async) */
   gboolean own_session;   /* session is the request's alone (Tor, or public only) */
@@ -435,6 +436,20 @@ public_session_new(GhNetMode mode, GUri *parsed)
   return session_new(resolver, remote);
 }
 
+gboolean
+gh_net_host_is_local(const gchar *host)
+{
+  g_return_val_if_fail(host != NULL, TRUE);
+  g_autoptr(GInetAddress) literal = g_inet_address_new_from_string(host);
+  g_autofree gchar *lower = g_ascii_strdown(host, -1);
+  gsize length = strlen(lower);
+  if (length && lower[length - 1] == '.')
+    lower[length - 1] = '\0';
+  return (literal && !gh_net_address_is_public(literal)) ||
+         g_str_equal(lower, "localhost") || g_str_has_suffix(lower, ".localhost") ||
+         g_str_has_suffix(lower, ".local");
+}
+
 static gboolean
 loopback_literal(const gchar *host)
 {
@@ -495,8 +510,17 @@ on_read(GObject *source, GAsyncResult *result, gpointer data)
                             request->max_bytes);
     return;
   }
-  g_task_return_pointer(task, g_bytes_new(request->buffer, read),
-                        (GDestroyNotify)g_bytes_unref);
+  GBytes *body = g_bytes_new_take(g_steal_pointer(&request->buffer), read);
+  if (request->structured) {
+    GhNetHttpResponse *response = g_new0(GhNetHttpResponse, 1);
+    response->status = soup_message_get_status(request->message);
+    response->body = body;
+    response->retry_after = g_strdup(soup_message_headers_get_one(
+      soup_message_get_response_headers(request->message), "Retry-After"));
+    g_task_return_pointer(task, response, (GDestroyNotify)gh_net_http_response_free);
+  } else {
+    g_task_return_pointer(task, body, (GDestroyNotify)g_bytes_unref);
+  }
 }
 
 /* G21: the server's own short reason (Blossom's X-Reason, BUD-01), kept only
@@ -532,7 +556,7 @@ status_error(SoupMessage *message, guint status)
 
 static void request_start_hops(GhNetHttp *self, const GhNetHttpRequest *send, const gchar *uri,
                                const gchar *accept, gsize max_bytes, gboolean public_only,
-                               gboolean prefix, guint redirects, GCancellable *cancellable,
+                               gboolean prefix, guint redirects, gpointer source_tag, GCancellable *cancellable,
                                GAsyncReadyCallback callback, gpointer user_data);
 
 /* The next hop answered: its bytes (or error) are the original request's. */
@@ -564,7 +588,7 @@ on_sent(GObject *source, GAsyncResult *result, gpointer data)
   }
   report(request, TRUE);
   guint status = soup_message_get_status(request->message);
-  if (SOUP_STATUS_IS_REDIRECTION(status)) {
+  if (!request->structured && SOUP_STATUS_IS_REDIRECTION(status)) {
     /* A public GET (web content) follows a few redirects (owner report W33:
      * Primal's Blossom answers every picture with a 302 to its storage
      * host). NIP-05 and sends never do (redirects_left 0). Each hop is a
@@ -587,16 +611,16 @@ on_sent(GObject *source, GAsyncResult *result, gpointer data)
     g_autofree gchar *next_uri = g_uri_to_string(next);
     request_start_hops(request->owner, NULL, next_uri, request->accept, request->max_bytes,
                        request->public_only, request->prefix, request->redirects_left - 1,
-                       request->caller,
+                       NULL, request->caller,
                        on_redirected, g_object_ref(task));
     return;
   }
-  if (request->any_success) {
+  if (!request->structured && request->any_success) {
     if (!SOUP_STATUS_IS_SUCCESSFUL(status)) {
       g_task_return_error(task, status_error(request->message, status));
       return;
     }
-  } else if (status != SOUP_STATUS_OK) {
+  } else if (!request->structured && status != SOUP_STATUS_OK) {
     g_task_return_new_error(task, G_IO_ERROR,
                             status == SOUP_STATUS_NOT_FOUND ? G_IO_ERROR_NOT_FOUND
                                                             : G_IO_ERROR_FAILED,
@@ -636,7 +660,7 @@ request_start(GhNetHttp *self, const GhNetHttpRequest *send, const gchar *uri,
 {
   /* Redirects are never followed here: NIP-05 forbids it, and sends do not.
    * Only gh_net_http_get_public_async (web content) follows them. */
-  request_start_hops(self, send, uri, accept, max_bytes, public_only, FALSE, 0, cancellable,
+  request_start_hops(self, send, uri, accept, max_bytes, public_only, FALSE, 0, NULL, cancellable,
                      callback, user_data);
 }
 
@@ -664,11 +688,11 @@ gh_net_http_allows_local_network(GhNetHttp *self)
 static void
 request_start_hops(GhNetHttp *self, const GhNetHttpRequest *send, const gchar *uri,
                    const gchar *accept, gsize max_bytes, gboolean public_only,
-                   gboolean prefix, guint redirects, GCancellable *cancellable,
+                   gboolean prefix, guint redirects, gpointer source_tag, GCancellable *cancellable,
                    GAsyncReadyCallback callback, gpointer user_data)
 {
   g_autoptr(GTask) task = g_task_new(self, cancellable, callback, user_data);
-  g_task_set_source_tag(task, gh_net_http_get_async);
+  g_task_set_source_tag(task, source_tag ? source_tag : (gpointer)gh_net_http_get_async);
   g_autoptr(GUri) parsed = g_uri_parse(uri, G_URI_FLAGS_ENCODED, NULL);
   g_autofree gchar *mode_name = setting(self, "network-mode", "system");
   GhNetMode mode = gh_net_mode_from_string(mode_name);
@@ -680,6 +704,11 @@ request_start_hops(GhNetHttp *self, const GhNetHttpRequest *send, const gchar *u
   /* Public only: checked where the connection is made, in System and No
    * Proxy modes; through Tor (or a desktop proxy) the proxy resolves. */
   gboolean require_public = public_only && !gh_net_http_allows_local_network(self);
+  if (source_tag && require_public && gh_net_host_is_local(g_uri_get_host(parsed))) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                            "Local network access is disabled for this request");
+    return;
+  }
   gboolean own_session = mode == GH_NET_MODE_TOR || require_public;
   g_autoptr(SoupSession) session = require_public && mode != GH_NET_MODE_TOR
                                      ? public_session_new(mode, parsed)
@@ -697,6 +726,8 @@ request_start_hops(GhNetHttp *self, const GhNetHttpRequest *send, const gchar *u
   g_autoptr(GUri) target = gh_net_http_request_uri(parsed);
   request->message = soup_message_new_from_uri(send && send->method ? send->method
                                                                    : SOUP_METHOD_GET, target);
+  request->structured = source_tag == gh_net_http_post_json_async ||
+                        source_tag == gh_net_http_get_json_authorized_async;
   request->any_success = send != NULL;
   request->own_session = own_session;
   request->redirects_left = redirects;
@@ -715,6 +746,8 @@ request_start_hops(GhNetHttp *self, const GhNetHttpRequest *send, const gchar *u
   }
   gh_net_tls_no_resumption(request->message); /* PD-6: gh-net-tls.h */
   soup_message_add_flags(request->message, SOUP_MESSAGE_NO_REDIRECT);
+  if (request->structured)
+    soup_message_add_flags(request->message, SOUP_MESSAGE_NEW_CONNECTION);
   SoupMessageHeaders *headers = soup_message_get_request_headers(request->message);
   soup_message_headers_replace(headers, "Accept", accept ? accept : "application/json");
   if (send && send->authorization)
@@ -750,7 +783,7 @@ gh_net_http_get_public_async(GhNetHttp *self, const gchar *uri, const gchar *acc
   g_return_if_fail(uri != NULL && max_bytes > 0 && max_bytes < G_MAXSIZE);
   g_return_if_fail(!accept || (*accept && !strpbrk(accept, "\r\n")));
   request_start_hops(self, NULL, uri, accept, max_bytes, TRUE, FALSE, GET_MAX_REDIRECTS,
-                     cancellable, callback, user_data);
+                     NULL, cancellable, callback, user_data);
 }
 
 void
@@ -762,7 +795,7 @@ gh_net_http_get_public_prefix_async(GhNetHttp *self, const gchar *uri, const gch
   g_return_if_fail(uri != NULL && max_bytes > 0 && max_bytes < G_MAXSIZE);
   g_return_if_fail(!accept || (*accept && !strpbrk(accept, "\r\n")));
   request_start_hops(self, NULL, uri, accept, max_bytes, TRUE, TRUE, GET_MAX_REDIRECTS,
-                     cancellable, callback, user_data);
+                     NULL, cancellable, callback, user_data);
 }
 
 void
@@ -773,7 +806,7 @@ gh_net_http_get_accept_prefix_async(GhNetHttp *self, const gchar *uri, const gch
   g_return_if_fail(GH_IS_NET_HTTP(self));
   g_return_if_fail(uri != NULL && max_bytes > 0 && max_bytes < G_MAXSIZE);
   g_return_if_fail(!accept || (*accept && !strpbrk(accept, "\r\n")));
-  request_start_hops(self, NULL, uri, accept, max_bytes, FALSE, TRUE, 0, cancellable, callback,
+  request_start_hops(self, NULL, uri, accept, max_bytes, FALSE, TRUE, 0, NULL, cancellable, callback,
                      user_data);
 }
 
@@ -800,6 +833,95 @@ gh_net_http_send_async(GhNetHttp *self, const GhNetHttpRequest *request,
                 request->public_only, cancellable, callback, user_data);
 }
 
+void
+gh_net_http_get_checked_async(GhNetHttp *self, const gchar *uri, const gchar *accept,
+                              gsize max_bytes, GCancellable *cancellable,
+                              GAsyncReadyCallback callback, gpointer user_data)
+{
+  g_return_if_fail(GH_IS_NET_HTTP(self));
+  g_return_if_fail(uri && max_bytes > 0 && max_bytes < G_MAXSIZE && header_value_ok(accept));
+  request_start_hops(self, NULL, uri, accept, max_bytes, TRUE, FALSE, 0,
+                     gh_net_http_get_checked_async, cancellable, callback, user_data);
+}
+
+void
+gh_net_http_get_json_authorized_async(GhNetHttp *self, const gchar *uri, const gchar *authorization,
+                                      gsize max_bytes, GCancellable *cancellable,
+                                      GAsyncReadyCallback callback, gpointer data)
+{
+  g_return_if_fail(GH_IS_NET_HTTP(self));
+  if (!uri || !authorization || !header_value_ok(authorization) || !max_bytes ||
+      max_bytes > GH_NET_HTTP_MAX_JSON_POST) {
+    g_task_report_new_error(self, callback, data, gh_net_http_get_json_authorized_async,
+                            G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid authorized GET request");
+    return;
+  }
+  GhNetHttpRequest request = { .method = SOUP_METHOD_GET, .authorization = authorization };
+  request_start_hops(self, &request, uri, "application/json", max_bytes, TRUE, FALSE, 0,
+                     gh_net_http_get_json_authorized_async, cancellable, callback, data);
+}
+
+GhNetHttpResponse *
+gh_net_http_get_json_authorized_finish(GhNetHttp *self, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+  g_return_val_if_fail(g_async_result_is_tagged(result, gh_net_http_get_json_authorized_async), NULL);
+  return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+gint64
+gh_net_http_retry_after_seconds(const gchar *value, gint64 now_unix)
+{
+  if (!value || !*value)
+    return -1;
+  if (strspn(value, "0123456789") == strlen(value))
+    return MIN(g_ascii_strtoull(value, NULL, 10), (guint64)(G_MAXINT64 / G_USEC_PER_SEC - 1));
+  g_autoptr(GDateTime) date = soup_date_time_new_from_http_string(value);
+  return date ? MAX(0, g_date_time_to_unix(date) - now_unix) : -1;
+}
+
+void
+gh_net_http_response_free(GhNetHttpResponse *response)
+{
+  if (!response)
+    return;
+  g_bytes_unref(response->body);
+  g_free(response->retry_after);
+  g_free(response);
+}
+
+void
+gh_net_http_post_json_async(GhNetHttp *self, const gchar *uri, GBytes *body,
+                            const gchar *authorization, gsize max_bytes,
+                            GCancellable *cancellable, GAsyncReadyCallback callback,
+                            gpointer user_data)
+{
+  g_return_if_fail(GH_IS_NET_HTTP(self));
+  if (!uri || !body || !header_value_ok(authorization) || max_bytes == 0 ||
+      max_bytes > GH_NET_HTTP_MAX_JSON_POST) {
+    g_task_report_new_error(self, callback, user_data, gh_net_http_post_json_async,
+                            G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid JSON POST request");
+    return;
+  }
+  if (g_bytes_get_size(body) > GH_NET_HTTP_MAX_JSON_POST) {
+    g_task_report_new_error(self, callback, user_data, gh_net_http_post_json_async,
+                            G_IO_ERROR, G_IO_ERROR_MESSAGE_TOO_LARGE, "JSON POST body is too large");
+    return;
+  }
+  GhNetHttpRequest request = { .method = SOUP_METHOD_POST, .authorization = authorization,
+                               .body = body, .content_type = "application/json" };
+  request_start_hops(self, &request, uri, "application/json", max_bytes, TRUE, FALSE, 0,
+                     gh_net_http_post_json_async, cancellable, callback, user_data);
+}
+
+GhNetHttpResponse *
+gh_net_http_post_json_finish(GhNetHttp *self, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+  g_return_val_if_fail(g_async_result_is_tagged(result, gh_net_http_post_json_async), NULL);
+  return g_task_propagate_pointer(G_TASK(result), error);
+}
+
 GBytes *
 gh_net_http_send_finish(GhNetHttp *self, GAsyncResult *result, GError **error)
 {
@@ -810,6 +932,8 @@ GBytes *
 gh_net_http_get_finish(GhNetHttp *self, GAsyncResult *result, GError **error)
 {
   g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+  g_return_val_if_fail(!g_async_result_is_tagged(result, gh_net_http_post_json_async) &&
+                       !g_async_result_is_tagged(result, gh_net_http_get_json_authorized_async), NULL);
   return g_task_propagate_pointer(G_TASK(result), error);
 }
 

@@ -83,6 +83,9 @@ GStrv gh_nip29_select_previous(const gchar *author_pubkey,
  * reference is eligible. Optional reasons become the content ("" if NULL). */
 
 /* kind:9 chat message; @text must be non-empty. */
+/* Kind 9 permits empty text only with a verified Buzz attachment. */
+gchar *gh_nip29_template_chat_media(const GhNip29GroupKey *, const GhNip29TemplateContext *,
+                                    const gchar *text, NostrTag *imeta, GError **);
 gchar *gh_nip29_template_chat(const GhNip29GroupKey *group,
                               const GhNip29TemplateContext *context,
                               const gchar *text,

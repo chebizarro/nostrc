@@ -981,8 +981,11 @@ enqueue_plain(GhStore *store, gint64 conversation, const gchar *seed, gint64 *ou
 {
   g_autofree gchar *op_id = gh_store_new_op_id();
   g_autofree gchar *rumor_id = hex_of(seed);
-  GhStoreOutgoing outgoing = { conversation, op_id, rumor_id, hex_alice, 14, 50, "text",
-                               "{\"kind\":14}", NULL, 0, FALSE, 0, NULL };
+  GhStoreOutgoing outgoing = {
+    .conversation_id = conversation, .op_id = op_id, .backend_msg_id = rumor_id,
+    .sender_pubkey = hex_alice, .kind = 14, .created_at = 50, .body = "text",
+    .rumor_json = "{\"kind\":14}",
+  };
   gint64 outbox_id = 0;
   g_autoptr(GError) error = NULL;
   g_assert_true(gh_store_enqueue(store, &outgoing, &outbox_id, out_message, &error));

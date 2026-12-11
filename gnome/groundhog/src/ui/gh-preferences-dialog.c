@@ -91,6 +91,7 @@ struct _GhPreferencesDialog {
   GCancellable *server_publication;
   gchar *social_import_revision;
   AdwSwitchRow *notifications_row;
+  AdwSwitchRow *buzz_presence_default_row, *buzz_typing_default_row;
   AdwComboRow *notification_privacy_row;
   AdwSwitchRow *sound_row;
   GtkLabel *notifications_note;
@@ -267,6 +268,8 @@ static const struct {
   const gchar *key;
   gsize offset;
 } switch_rows[] = {
+  { "buzz-share-presence-default", G_STRUCT_OFFSET(GhPreferencesDialog, buzz_presence_default_row) },
+  { "buzz-share-typing-default", G_STRUCT_OFFSET(GhPreferencesDialog, buzz_typing_default_row) },
   { "notifications-enabled", G_STRUCT_OFFSET(GhPreferencesDialog, notifications_row) },
   { "sound-enabled", G_STRUCT_OFFSET(GhPreferencesDialog, sound_row) },
   { "load-remote-images", G_STRUCT_OFFSET(GhPreferencesDialog, remote_images_row) },
@@ -2649,6 +2652,8 @@ gh_preferences_dialog_class_init(GhPreferencesDialogClass *klass)
   BIND(hidden_row);
   BIND(social_import_row);
   BIND(notifications_row);
+  BIND(buzz_presence_default_row);
+  BIND(buzz_typing_default_row);
   BIND(notification_privacy_row);
   BIND(sound_row);
   BIND(notifications_note);

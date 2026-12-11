@@ -1,0 +1,27 @@
+using Gtk 4.0;
+using Adw 1;
+
+Adw.Dialog dialog {
+  title: _("Channel Settings");
+  content-width: 440;
+  content-height: 520;
+  child: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {
+      [end]
+      Button submit {
+        label: _("_Save Changes");
+        use-underline: true;
+        styles ["suggested-action"]
+      }
+    }
+    content: Adw.PreferencesPage page {
+      Adw.PreferencesGroup fields { }
+      Adw.PreferencesGroup status_group {
+        Adw.ActionRow status { visible: false; }
+      }
+      Adw.PreferencesGroup members { title: _("Channel Members"); }
+      Adw.PreferencesGroup actions { }
+    };
+  };
+}

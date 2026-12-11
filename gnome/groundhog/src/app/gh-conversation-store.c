@@ -323,6 +323,22 @@ sync_unread(GhConversation *conversation, const GhConversationCommit *commit)
     gh_conversation_sync_unread(conversation, (guint)MIN(commit->unread, (gint64)G_MAXUINT));
 }
 
+gboolean
+gh_conversation_store_classify(GhConversationStore *self, GhMessage *message,
+                               GhMessageDisposition *disposition, GError **error)
+{
+  *disposition = GH_MESSAGE_INCLUDE;
+#if GROUNDHOG_HAVE_MESSAGE_POLICY
+  if (self->policy)
+    return gh_message_policy_classify(self->policy, message, disposition, error);
+#else
+  (void)self;
+  (void)message;
+  (void)error;
+#endif
+  return TRUE;
+}
+
 GhConversationAddResult
 gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
                             const gchar *wrap_id, GError **error)
@@ -335,12 +351,15 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
     return GH_CONVERSATION_ADD_REJECTED;
   }
   GhMessageDisposition disposition = GH_MESSAGE_INCLUDE;
-#if GROUNDHOG_HAVE_MESSAGE_POLICY
-  if (self->policy && !gh_message_policy_classify(self->policy, message, &disposition, error))
+  if (!gh_conversation_store_classify(self, message, &disposition, error))
     return GH_CONVERSATION_ADD_FAILED;
-#endif
   const gchar *rumor_id = gh_message_get_rumor_id(message);
-  GhMessage *existing = gh_conversation_store_lookup_message(self, rumor_id);
+  GhConversation *conversation = g_hash_table_lookup(self->rooms, gh_message_get_room_id(message));
+  gboolean buzz = gh_message_is_buzz(message);
+  gboolean historical = gh_message_is_buzz_history(message);
+  GhMessage *existing = buzz
+    ? (conversation ? gh_conversation_lookup_message(conversation, rumor_id) : NULL)
+    : gh_conversation_store_lookup_message(self, rumor_id);
   gpointer delegate_data = NULL;
   const GhConversationDelegate *delegate =
     delegate_for(self, backend_of_message(message), &delegate_data);
@@ -348,7 +367,7 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
    * restart without restore, or unloaded history) is not shown again. A
    * local echo of a stored rumor is listed unless the delegate hides it. */
   gboolean known = existing ||
-    (wrap_id && delegate && delegate->has_rumor(delegate_data, rumor_id));
+    (!buzz && wrap_id && delegate && delegate->has_rumor(delegate_data, rumor_id));
   /* One commit per admission, before the model changes: a duplicate still
    * records the wrap id that carried it. */
   GhConversationCommit commit = { .unread = -1, .seq = -1 };
@@ -360,12 +379,19 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
   if (self->policy && disposition != GH_MESSAGE_DROP)
     gh_message_policy_committed(self->policy, message);
 #endif
+  /* A verified pending Workspace deletion or a reclassified body can hide
+   * an already-listed local echo. Remove it only in the scoped room. */
+  if (buzz && existing && commit.hidden) {
+    gh_conversation_store_remove_room_message(self, gh_message_get_room_id(message), rumor_id);
+    sync_unread(conversation, &commit);
+    return GH_CONVERSATION_ADD_HIDDEN;
+  }
   /* A hidden duplicate must not merge provenance or revive a loaded item. */
   if (disposition != GH_MESSAGE_INCLUDE && commit.hidden)
     return GH_CONVERSATION_ADD_HIDDEN;
-  GhConversation *conversation = g_hash_table_lookup(self->rooms,
-                                                     gh_message_get_room_id(message));
   if (existing || known || (wrap_id && commit.duplicate)) {
+    if (existing && buzz && !commit.hidden)
+      gh_message_confirm_buzz_echo(existing, message);
     if (existing)
       for (const gchar *const *url = gh_message_get_relays(message); *url; url++)
         gh_message_add_relay(existing, *url);
@@ -377,8 +403,10 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
   /* Its place in the room's arrival order: the durable one, else ours. */
   gh_message_set_seq(message, commit.seq >= 0 ? (guint64)commit.seq : ++self->next_seq);
   if (self->visibility_updating) {
-    g_ptr_array_add(self->epoch_arrivals, g_object_ref(message));
-    g_signal_emit(self, signals[SIGNAL_MESSAGE_COMMITTED], 0, message);
+    if (!historical) {
+      g_ptr_array_add(self->epoch_arrivals, g_object_ref(message));
+      g_signal_emit(self, signals[SIGNAL_MESSAGE_COMMITTED], 0, message);
+    }
     return GH_CONVERSATION_ADD_NEW; /* the finishing epoch restores it */
   }
   if (conversation && gh_conversation_get_has_newer(conversation) &&
@@ -395,9 +423,10 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
               reset_error ? reset_error->message : "no message storage is available");
   }
   if (conversation && gh_conversation_is_older_history(conversation, message)) {
-    gh_conversation_add_older_history(conversation, message, wrap_id != NULL);
+    gh_conversation_add_older_history(conversation, message, wrap_id != NULL && !historical);
     sync_unread(conversation, &commit);
-    g_signal_emit(self, signals[SIGNAL_MESSAGE_COMMITTED], 0, message);
+    if (!historical)
+      g_signal_emit(self, signals[SIGNAL_MESSAGE_COMMITTED], 0, message);
     return GH_CONVERSATION_ADD_NEW;
   }
   gint64 edge_at = 0;
@@ -407,9 +436,10 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
       (gh_message_get_created_at(message) > edge_at ||
        (gh_message_get_created_at(message) == edge_at &&
         g_strcmp0(gh_message_get_rumor_id(message), edge_id) > 0))) {
-    gh_conversation_add_newer_history(conversation, message, wrap_id != NULL);
+    gh_conversation_add_newer_history(conversation, message, wrap_id != NULL && !historical);
     sync_unread(conversation, &commit);
-    g_signal_emit(self, signals[SIGNAL_MESSAGE_COMMITTED], 0, message);
+    if (!historical)
+      g_signal_emit(self, signals[SIGNAL_MESSAGE_COMMITTED], 0, message);
     return GH_CONVERSATION_ADD_NEW;
   }
 
@@ -425,7 +455,7 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
     gh_conversation_window_enable(conversation);
   /* The room updates (and notifies) while the store still lists it where it
    * was; only then does it move to its new position. */
-  if (!gh_conversation_insert(conversation, message, wrap_id != NULL)) {
+  if (!gh_conversation_insert(conversation, message, wrap_id != NULL && !historical)) {
     /* Unreachable: the room id and account match and the rumor id is new. */
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
                         "Conversation refused a new message");
@@ -437,8 +467,10 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
     list_new(self, conversation);
   else
     reposition(self, conversation, old_position);
-  g_signal_emit(self, signals[SIGNAL_MESSAGE_ADDED], 0, conversation, message);
-  g_signal_emit(self, signals[SIGNAL_MESSAGE_COMMITTED], 0, message);
+  if (!historical) {
+    g_signal_emit(self, signals[SIGNAL_MESSAGE_ADDED], 0, conversation, message);
+    g_signal_emit(self, signals[SIGNAL_MESSAGE_COMMITTED], 0, message);
+  }
   return GH_CONVERSATION_ADD_NEW;
 }
 
@@ -723,20 +755,32 @@ gh_conversation_store_remove(GhConversationStore *self, const gchar *room_id)
   return TRUE;
 }
 
-gboolean
-gh_conversation_store_remove_message(GhConversationStore *self, const gchar *rumor_id)
+static gboolean
+remove_room_message(GhConversationStore *self, GhConversation *conversation, const gchar *rumor_id)
 {
-  g_return_val_if_fail(GH_IS_CONVERSATION_STORE(self), FALSE);
-  GhConversation *conversation = rumor_id ? g_hash_table_lookup(self->messages, rumor_id) : NULL;
   guint old_position = 0;
   if (!conversation || !g_ptr_array_find(self->conversations, conversation, &old_position))
     return FALSE;
   g_autofree gchar *id = g_strdup(rumor_id);
-  g_hash_table_remove(self->messages, id);
+  if (g_hash_table_lookup(self->messages, id) == conversation)
+    g_hash_table_remove(self->messages, id);
   /* As on insert: the room notifies where it is listed, then moves. */
   gh_conversation_remove(conversation, id);
   reposition(self, conversation, old_position);
   return TRUE;
+}
+
+gboolean
+gh_conversation_store_remove_message(GhConversationStore *self, const gchar *rumor_id)
+{
+  g_return_val_if_fail(GH_IS_CONVERSATION_STORE(self), FALSE);
+  return remove_room_message(self, rumor_id ? g_hash_table_lookup(self->messages, rumor_id) : NULL, rumor_id);
+}
+
+gboolean
+gh_conversation_store_remove_room_message(GhConversationStore *self, const gchar *room_id, const gchar *id)
+{
+  return remove_room_message(self, gh_conversation_store_lookup(self, room_id), id);
 }
 
 gboolean

@@ -120,6 +120,8 @@ void gh_net_http_get_accept_prefix_async(GhNetHttp *self, const gchar *uri, cons
  * IANA special-purpose ranges. Embedded public IPv4 is required for
  * 6to4 2002::/16, and Teredo 2001::/32 (server and client). */
 gboolean gh_net_address_is_public(GInetAddress *address);
+/* Reject literal non-public addresses and local names without resolving DNS. */
+gboolean gh_net_host_is_local(const gchar *host);
 
 /* The connectable a public-only request connects through (a GNetworkAddress
  * for hostname, port and scheme): its enumerate() yields only the resolved
@@ -170,6 +172,47 @@ GBytes *gh_net_http_send_finish(GhNetHttp *self, GAsyncResult *result, GError **
 
 /* The GhHttpTransport over a GhNetHttp passed as its data. */
 const GhHttpTransport *gh_net_http_transport(void);
+
+/* Like get_accept_async, with address policy enforced (local destinations
+ * need allow-local-network outside Tor). Never follows redirects. Finish
+ * with gh_net_http_get_finish(). */
+void gh_net_http_get_checked_async(GhNetHttp *self, const gchar *uri, const gchar *accept,
+                                   gsize max_bytes, GCancellable *cancellable,
+                                   GAsyncReadyCallback callback, gpointer user_data);
+
+#define GH_NET_HTTP_MAX_JSON_POST (1024 * 1024)
+
+typedef struct {
+  guint status;
+  GBytes *body;
+  gchar *retry_after; /* nullable, untrusted HTTP header value */
+} GhNetHttpResponse;
+
+/* Same checked-address and no-redirect rules as the structured POST. */
+void gh_net_http_get_json_authorized_async(GhNetHttp *, const gchar *uri,
+                                           const gchar *authorization, gsize max_bytes,
+                                           GCancellable *, GAsyncReadyCallback, gpointer);
+GhNetHttpResponse *gh_net_http_get_json_authorized_finish(GhNetHttp *, GAsyncResult *, GError **);
+
+/* Parse delay-seconds or an HTTP date against an injected Unix time.
+ * Returns seconds (zero for a past date), or -1 for missing/invalid. */
+gint64 gh_net_http_retry_after_seconds(const gchar *value, gint64 now_unix);
+
+void gh_net_http_response_free(GhNetHttpResponse *response);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(GhNetHttpResponse, gh_net_http_response_free)
+
+/* POST the exact bytes (application/json) with an optional Authorization
+ * header. No redirects or application retries. Address policy as above.
+ * Both body and max_bytes are capped by GH_NET_HTTP_MAX_JSON_POST. HTTP
+ * statuses, including refusals and redirects, return an owned response;
+ * policy, transport, size and cancellation failures are GErrors. The caller
+ * owns origin/deny checks and must verify any signature before sending. */
+void gh_net_http_post_json_async(GhNetHttp *self, const gchar *uri, GBytes *body,
+                                 const gchar *authorization, gsize max_bytes,
+                                 GCancellable *cancellable, GAsyncReadyCallback callback,
+                                 gpointer user_data);
+GhNetHttpResponse *gh_net_http_post_json_finish(GhNetHttp *self, GAsyncResult *result,
+                                               GError **error);
 
 G_END_DECLS
 #endif

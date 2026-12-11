@@ -532,6 +532,19 @@ test_url_policy(void)
   g_free(published.message);
 }
 
+/* Buzz nip11.rs and buzz_v1/postgres_tests.rs at
+ * 88e740075fea7a088ade2eb8abd8ee4f1444e2a4 (nonessential fields omitted). */
+static const gchar buzz_doc[] =
+  "{\"self\":\"" RELAY_SELF "\",\"name\":\"Buzz Relay\","
+  "\"software\":\"https://github.com/block/buzz\",\"icon\":\"/icon\","
+  "\"supported_nips\":[29,42,43],\"supported_extensions\":[\"nip-cl\",\"buzz-emoji\"],"
+  "\"limitation\":{\"auth_required\":true,\"restricted_writes\":true,\"max_limit\":500},"
+  "\"federated_identity\":{},\"requires_nip_fi\":false,"
+  "\"buzz_v1\":{\"version\":1,\"base_path\":\"/buzz/v1\",\"retention_seconds\":1234,"
+  "\"max_channels\":20,\"max_intents\":100,\"eligible_kinds\":[9,40002,45001,45003]}}";
+
+static const gchar post_bytes[] = "{ \"code\": \"fixture\" }";
+
 /* ---- NT-5 Tor routing --------------------------------------------------------------- */
 
 typedef struct {
@@ -556,6 +569,27 @@ on_http(SoupServer *server, SoupServerMessage *message, const char *path, GHashT
                                      strlen(doc));
   } else if (g_str_equal(path, "/redirect")) {
     soup_server_message_set_redirect(message, SOUP_STATUS_FOUND, "/relay");
+  } else if (g_str_equal(path, "/buzz-info")) {
+    g_assert_cmpstr(soup_message_headers_get_one(soup_server_message_get_request_headers(message),
+                                               "Accept"), ==, "application/nostr+json");
+    soup_server_message_set_status(message, SOUP_STATUS_OK, NULL);
+    soup_server_message_set_response(message, "application/nostr+json", SOUP_MEMORY_STATIC,
+                                     buzz_doc, sizeof buzz_doc - 1);
+  } else if (g_str_equal(path, "/claim")) {
+    g_assert_cmpstr(soup_server_message_get_method(message), ==, "POST");
+    g_assert_cmpstr(g_uri_get_query(soup_server_message_get_uri(message)), ==, "test=a%2Fb");
+    SoupMessageHeaders *headers = soup_server_message_get_request_headers(message);
+    g_assert_cmpstr(soup_message_headers_get_one(headers, "Authorization"), ==, "Nostr fixture");
+    g_assert_cmpstr(soup_message_headers_get_content_type(headers, NULL), ==, "application/json");
+    g_assert_cmpstr(soup_message_headers_get_one(headers, "Accept"), ==, "application/json");
+    SoupMessageBody *body = soup_server_message_get_request_body(message);
+    g_assert_cmpmem(body->data, body->length, post_bytes, sizeof post_bytes - 1);
+    static const gchar refusal[] = "{\"error\":\"policy_required\"}";
+    soup_message_headers_replace(soup_server_message_get_response_headers(message),
+                                 "Retry-After", "17");
+    soup_server_message_set_status(message, SOUP_STATUS_FORBIDDEN, NULL);
+    soup_server_message_set_response(message, "application/json", SOUP_MEMORY_STATIC,
+                                     refusal, sizeof refusal - 1);
   } else if (g_str_equal(path, "/hold")) {
     /* Unanswered until release_held(). */
     http->held = message;
@@ -655,6 +689,236 @@ fetched_clear(Fetched *fetched)
   g_clear_pointer(&fetched->value, g_free);
   g_clear_error(&fetched->error);
   fetched->done = FALSE;
+}
+
+typedef struct {
+  gboolean done;
+  GhNetHttpResponse *response;
+  GhNip11Document *document;
+  GError *error;
+} NetworkResult;
+
+static gboolean
+network_done(gpointer data)
+{
+  return ((NetworkResult *)data)->done;
+}
+
+static void
+network_result_clear(NetworkResult *result)
+{
+  g_clear_pointer(&result->response, gh_net_http_response_free);
+  g_clear_pointer(&result->document, gh_nip11_document_free);
+  g_clear_error(&result->error);
+  result->done = FALSE;
+}
+
+static void
+on_post(GObject *source, GAsyncResult *result, gpointer data)
+{
+  NetworkResult *out = data;
+  out->response = gh_net_http_post_json_finish(GH_NET_HTTP(source), result, &out->error);
+  out->done = TRUE;
+}
+
+static void
+on_full_nip11(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  NetworkResult *out = data;
+  out->document = gh_nip11_fetch_document_finish(result, &out->error);
+  out->done = TRUE;
+}
+
+static void
+test_nip11_document(void)
+{
+  Http http = { 0 };
+  http_init(&http);
+  g_autoptr(GSettings) settings = g_settings_new("org.nostr.Groundhog");
+  g_settings_set_string(settings, "network-mode", "none");
+  g_settings_set_boolean(settings, "allow-local-network", FALSE);
+  g_autoptr(GhNetHttp) net = gh_net_http_new(settings);
+  g_autofree gchar *url = g_strdup_printf("ws://127.0.0.1:%u/buzz-info", http.port);
+  NetworkResult out = { 0 };
+  gh_nip11_fetch_document_async(net, url, NULL, on_full_nip11, &out);
+  spin_until(network_done, &out);
+  g_assert_error(out.error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+  g_assert_cmpuint(http.hits, ==, 0);
+  network_result_clear(&out);
+
+  g_settings_set_boolean(settings, "allow-local-network", TRUE);
+  gh_nip11_fetch_document_async(net, url, NULL, on_full_nip11, &out);
+  spin_until(network_done, &out);
+  g_assert_no_error(out.error);
+  g_assert_nonnull(out.document);
+  g_assert_cmpstr(gh_nip11_document_get_self(out.document), ==, RELAY_SELF);
+  g_assert_cmpstr(gh_nip11_document_get_name(out.document), ==, "Buzz Relay");
+  g_assert_cmpstr(gh_nip11_document_get_icon(out.document), ==, "/icon");
+  g_assert_cmpstr(gh_nip11_document_get_software(out.document), ==, "https://github.com/block/buzz");
+  const gchar * const *extensions = gh_nip11_document_get_supported_extensions(out.document);
+  g_assert_cmpstr(extensions[0], ==, "nip-cl");
+  g_assert_cmpstr(extensions[1], ==, "buzz-emoji");
+  g_assert_null(extensions[2]);
+  gsize count = 0;
+  const guint *nips = gh_nip11_document_get_supported_nips(out.document, &count);
+  const guint expected_nips[] = { 29, 42, 43 };
+  g_assert_cmpmem(nips, count * sizeof *nips, expected_nips, sizeof expected_nips);
+  g_assert_true(gh_nip11_document_get_auth_required(out.document));
+  g_assert_true(gh_nip11_document_get_restricted_writes(out.document));
+  g_assert_cmpuint(gh_nip11_document_get_max_limit(out.document), ==, 500);
+  g_assert_true(gh_nip11_document_has_federated_identity(out.document));
+  g_assert_false(gh_nip11_document_get_requires_nip_fi(out.document));
+  const GhNip11BuzzV1 *v = gh_nip11_document_get_buzz_v1(out.document);
+  g_assert_nonnull(v);
+  g_assert_cmpuint(v->version, ==, 1);
+  g_assert_cmpstr(v->base_path, ==, "/buzz/v1");
+  g_assert_cmpuint(v->retention_seconds, ==, 1234);
+  g_assert_cmpuint(v->max_channels, ==, 20);
+  g_assert_cmpuint(v->max_intents, ==, 100);
+  const guint kinds[] = { 9, 40002, 45001, 45003 };
+  g_assert_cmpmem(v->eligible_kinds, v->n_eligible_kinds * sizeof(guint), kinds, sizeof kinds);
+  network_result_clear(&out);
+  g_settings_set_string(settings, "network-mode", "tor");
+  gh_nip11_fetch_document_async(net, url, NULL, on_full_nip11, &out);
+  spin_until(network_done, &out);
+  g_assert_error(out.error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+  g_assert_cmpuint(http.hits, ==, 1);
+  network_result_clear(&out);
+  g_settings_reset(settings, "allow-local-network");
+  g_settings_reset(settings, "network-mode");
+  http_clear(&http);
+
+  static const gchar no_self[] = "{\"pubkey\":\"" RELAY_SELF "\",\"self\":42,"
+    "\"requires_nip_fi\":\"unknown\",\"buzz_v1\":{\"version\":2}}";
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNip11Document) doc = gh_nip11_parse_document(no_self, -1, &error);
+  g_assert_no_error(error);
+  g_assert_null(gh_nip11_document_get_self(doc));
+  g_assert_null(gh_nip11_document_get_buzz_v1(doc));
+  g_assert_true(gh_nip11_document_get_requires_nip_fi(doc));
+  g_autofree gchar *key = gh_nip11_parse_relay_key(no_self, -1, &error);
+  g_assert_null(key);
+  g_assert_error(error, GH_NIP11_ERROR, GH_NIP11_ERROR_NO_KEY);
+  g_clear_error(&error);
+  g_assert_null(gh_nip11_parse_document("[]", -1, &error));
+  g_assert_error(error, GH_NIP11_ERROR, GH_NIP11_ERROR_MALFORMED);
+}
+
+static void
+test_post_json(void)
+{
+  Http http = { 0 };
+  http_init(&http);
+  g_autoptr(GSettings) settings = g_settings_new("org.nostr.Groundhog");
+  g_settings_set_string(settings, "network-mode", "none");
+  g_settings_set_boolean(settings, "allow-local-network", FALSE);
+  g_autoptr(GhNetHttp) net = gh_net_http_new(settings);
+  g_autoptr(GBytes) body = g_bytes_new_static(post_bytes, sizeof post_bytes - 1);
+  g_autofree gchar *claim = g_strdup_printf("http://127.0.0.1:%u/claim?test=a%%2Fb", http.port);
+  const gchar *auth = "Nostr fixture";
+  NetworkResult out = { 0 };
+  gh_net_http_post_json_async(net, claim, body, auth, 1024, NULL, on_post, &out);
+  spin_until(network_done, &out);
+  g_assert_error(out.error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+  g_assert_cmpuint(http.hits, ==, 0);
+  network_result_clear(&out);
+
+  g_settings_set_boolean(settings, "allow-local-network", TRUE);
+  gh_net_http_post_json_async(net, claim, body, auth, 1024, NULL, on_post, &out);
+  spin_until(network_done, &out);
+  g_assert_no_error(out.error);
+  g_assert_cmpuint(out.response->status, ==, SOUP_STATUS_FORBIDDEN);
+  gsize length;
+  const gchar *bytes = g_bytes_get_data(out.response->body, &length);
+  const gchar expected[] = "{\"error\":\"policy_required\"}";
+  g_assert_cmpmem(bytes, length, expected, sizeof expected - 1);
+  g_assert_cmpstr(out.response->retry_after, ==, "17");
+  network_result_clear(&out);
+
+  gh_net_http_post_json_async(net, claim, body, auth, 8, NULL, on_post, &out);
+  spin_until(network_done, &out);
+  g_assert_error(out.error, G_IO_ERROR, G_IO_ERROR_MESSAGE_TOO_LARGE);
+  g_assert_null(out.response);
+  network_result_clear(&out);
+
+  g_autofree gchar *redirect = g_strdup_printf("http://127.0.0.1:%u/redirect", http.port);
+  gh_net_http_post_json_async(net, redirect, body, NULL, 1024, NULL, on_post, &out);
+  spin_until(network_done, &out);
+  g_assert_no_error(out.error);
+  g_assert_cmpuint(out.response->status, ==, SOUP_STATUS_FOUND);
+  g_assert_cmpuint(http.hits, ==, 3); /* only the two claims and the redirect */
+  network_result_clear(&out);
+
+  g_autoptr(GCancellable) cancel = g_cancellable_new();
+  g_autofree gchar *hold = g_strdup_printf("http://127.0.0.1:%u/hold", http.port);
+  gh_net_http_post_json_async(net, hold, body, NULL, 1024, cancel, on_post, &out);
+  spin_until(http_holding, &http);
+  g_cancellable_cancel(cancel);
+  spin_until(network_done, &out);
+  g_assert_error(out.error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  network_result_clear(&out);
+
+  g_settings_set_string(settings, "network-mode", "tor");
+  gh_net_http_post_json_async(net, claim, body, auth, 1024, NULL, on_post, &out);
+  spin_until(network_done, &out);
+  g_assert_error(out.error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+  g_assert_cmpuint(http.hits, ==, 4);
+  network_result_clear(&out);
+  g_settings_reset(settings, "allow-local-network");
+  g_settings_reset(settings, "network-mode");
+  http_clear(&http);
+}
+
+static GhRelayScope *
+start_selected_scope(const gchar *url, ScopeSeen *seen)
+{
+  GhRelayScope *scope = gh_relay_scope_new(1, any_filters(), on_scope, seen);
+  g_assert_true(gh_relay_scope_add_url(scope, url, NULL));
+  g_assert_true(gh_relay_scope_set_url_address_user_selected(scope, url, TRUE, NULL));
+  gh_relay_scope_start(scope);
+  return scope;
+}
+
+static void
+test_selected_relay_policy(void)
+{
+  WireRelay relay = { .serve = TRUE };
+  relay_init(&relay);
+  g_autoptr(GSettings) settings = g_settings_new("org.nostr.Groundhog");
+  g_settings_set_string(settings, "network-mode", "none");
+  g_settings_set_boolean(settings, "allow-local-network", FALSE);
+  GhNetSession *session = gh_net_session_new(settings);
+  gh_relay_net_install(session);
+  ScopeSeen seen = { 0 };
+  GhRelayScope *scope = start_selected_scope(relay.url, &seen);
+  g_assert_cmpuint(seen.errors, ==, 1);
+  g_assert_cmpuint(relay.reqs, ==, 0);
+  gh_relay_scope_cancel(scope);
+  gh_relay_scope_unref(scope);
+
+  g_settings_set_boolean(settings, "allow-local-network", TRUE);
+  scope = start_selected_scope(relay.url, &seen);
+  wait_at_least(&seen.eoses, 1);
+  g_assert_cmpuint(relay.reqs, ==, 1);
+  g_settings_set_boolean(settings, "allow-local-network", FALSE);
+  wait_at_least(&seen.errors, 2);
+  g_assert_cmpuint(relay.reqs, ==, 1);
+
+  gh_relay_scope_cancel(scope);
+  gh_relay_scope_unref(scope);
+  g_settings_set_boolean(settings, "allow-local-network", TRUE);
+  g_settings_set_string(settings, "network-mode", "tor");
+  scope = start_selected_scope(relay.url, &seen);
+  g_assert_cmpuint(seen.errors, ==, 3);
+  g_assert_cmpuint(relay.reqs, ==, 1);
+  gh_relay_scope_cancel(scope);
+  gh_relay_scope_unref(scope);
+  uninstall_session(session);
+  g_settings_reset(settings, "allow-local-network");
+  g_settings_reset(settings, "network-mode");
+  relay_clear(&relay);
+  g_free(seen.last_error);
 }
 
 static void
@@ -2012,6 +2276,9 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/net/direct-untrusted-socket-filter", test_direct_untrusted_socket_filter);
   g_test_add_func("/groundhog/net/replayed-history-preserves-backoff", test_replayed_history_preserves_backoff);
   g_test_add_func("/groundhog/net/no-session-refuses", test_no_session_refuses);
+  g_test_add_func("/groundhog/net/nip11-document", test_nip11_document);
+  g_test_add_func("/groundhog/net/structured-post", test_post_json);
+  g_test_add_func("/groundhog/net/user-selected-relay-policy", test_selected_relay_policy);
   g_test_add_func("/groundhog/net/allow-local-network", test_allow_local_network);
   g_test_add_func("/groundhog/net/special-purpose-addresses", test_special_purpose_addresses);
   g_test_add_func("/groundhog/net/public-address", test_public_address);

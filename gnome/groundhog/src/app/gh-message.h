@@ -159,6 +159,37 @@ gchar *gh_message_nip29_room_id(const gchar *relay_url, const gchar *group_id);
 /* Splits a NIP-29 room id; FALSE when room_id is not one. */
 gboolean gh_message_nip29_room_split(const gchar *room_id, gchar **relay_url,
                                      gchar **group_id);
+/* Managed room only. Callers must bind the verified envelope to their room. */
+GhMessage *gh_message_new_from_buzz_event(const gchar *account, const gchar *relay,
+                                         const gchar *json, GError **error);
+/* Managed admission and restore only: NULL pin outside a verified workflow room. */
+GhMessage *gh_message_new_from_managed_buzz_event(const gchar *account, const gchar *relay,
+                                                  const gchar *json, const gchar *workflow_pin,
+                                                  GError **error);
+/* Attribution only; gh_message_get_sender() remains the verified signer. */
+const gchar *gh_message_get_buzz_workflow_owner(GhMessage *self);
+gboolean gh_message_is_buzz(GhMessage *self);
+gboolean gh_message_can_buzz_edit(GhMessage *self);
+void gh_message_confirm_buzz_echo(GhMessage *, GhMessage *verified);
+gboolean gh_message_get_buzz_edit_unavailable(GhMessage *);
+void gh_message_set_buzz_edit_unavailable(GhMessage *, gboolean unavailable);
+/* When non-NULL, the signed replacement supplies the entire imeta set.
+ * No imeta tags on this event means no attachments, not a fallback. */
+const gchar *gh_message_get_buzz_edit_id(GhMessage *self);
+const gchar *gh_message_get_buzz_edit_json(GhMessage *self);
+/* The only signed attachment source; NULL for an unconfirmed local echo. */
+const gchar *gh_message_get_buzz_effective_json(GhMessage *self);
+guint gh_message_count_buzz_attachments(GhMessage *self);
+void gh_message_set_buzz_edit(GhMessage *, const gchar *id, const gchar *json, const gchar *body);
+gboolean gh_message_is_buzz_rich(GhMessage *self);
+/* Explicit history fetch, not a live arrival or a read-through intent. */
+void gh_message_mark_buzz_history(GhMessage *self);
+gboolean gh_message_is_buzz_history(GhMessage *self);
+const gchar *gh_message_get_buzz_parent(GhMessage *self);
+const gchar *gh_message_get_buzz_root(GhMessage *self);
+gboolean gh_message_is_buzz_top_level(GhMessage *self);
+const gchar *gh_message_get_thread_reply_label_id(GhMessage *self, const gchar *root);
+
 /* TRUE for a NIP-29 group event (gh_message_new_from_nip29_event()). */
 gboolean gh_message_is_nip29(GhMessage *self);
 /* The group id and its relay; NULL for a NIP-17 message. */

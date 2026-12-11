@@ -22,7 +22,8 @@ typedef struct {
   GhPictureCache *pictures;  /* shared profile pictures (W32) */
   GhRequestsView *requests_view; /* the content page's "requests" page (G18) */
   GhConversationStore *store;
-  GtkFilter *accepted;        /* not a message request */
+  GtkFilter *accepted;
+  GtkMultiFilter *visibility;        /* not a message request */
   GtkFilter *requests;        /* a message request */
   GtkFilter *accepted_search; /* the sidebar's search text */
   GtkFilter *requests_search;
@@ -82,6 +83,7 @@ list_free(gpointer data)
   g_clear_object(&list->pictures);
   g_clear_object(&list->store);
   g_clear_object(&list->accepted);
+  g_clear_object(&list->visibility);
   g_clear_object(&list->requests);
   g_clear_object(&list->accepted_search);
   g_clear_object(&list->requests_search);
@@ -284,12 +286,13 @@ search_filter(GhConversationList *list)
 }
 
 static GListModel *
-filtered(GhConversationStore *store, GtkFilter *kind, GtkFilter *search)
+filtered(GhConversationList *list, GtkFilter *kind, GtkFilter *search)
 {
   GtkEveryFilter *every = gtk_every_filter_new();
   gtk_multi_filter_append(GTK_MULTI_FILTER(every), g_object_ref(kind));
   gtk_multi_filter_append(GTK_MULTI_FILTER(every), g_object_ref(search));
-  return G_LIST_MODEL(gtk_filter_list_model_new(g_object_ref(G_LIST_MODEL(store)),
+  gtk_multi_filter_append(GTK_MULTI_FILTER(every), g_object_ref(GTK_FILTER(list->visibility)));
+  return G_LIST_MODEL(gtk_filter_list_model_new(g_object_ref(G_LIST_MODEL(list->store)),
                                                 GTK_FILTER(every)));
 }
 
@@ -765,8 +768,9 @@ gh_conversation_list_attach(GhWindow *window, GhConversationStore *store, GSetti
   list->requests_search = search_filter(list);
   g_signal_connect_object(list->sidebar, "notify::search-text",
                           G_CALLBACK(on_search_text_changed), window, G_CONNECT_SWAPPED);
-  g_autoptr(GListModel) conversations = filtered(store, list->accepted, list->accepted_search);
-  g_autoptr(GListModel) requests = filtered(store, list->requests, list->requests_search);
+  list->visibility = GTK_MULTI_FILTER(gtk_every_filter_new());
+  g_autoptr(GListModel) conversations = filtered(list, list->accepted, list->accepted_search);
+  g_autoptr(GListModel) requests = filtered(list, list->requests, list->requests_search);
 
   GtkListItemFactory *rows = gtk_signal_list_item_factory_new();
   g_signal_connect(rows, "setup", G_CALLBACK(setup_row), list->sidebar);
@@ -814,6 +818,18 @@ gh_conversation_list_set_member_count_func(GhWindow *window,
   list->member_count_data = user_data;
   list->member_count_destroy = destroy;
   update_title(list);
+}
+
+void
+gh_conversation_list_set_visibility_filter(GhWindow *window, GtkFilter *filter)
+{
+  GhConversationList *list = list_of(window);
+  if (!list)
+    return;
+  if (g_list_model_get_n_items(G_LIST_MODEL(list->visibility)))
+    gtk_multi_filter_remove(list->visibility, 0);
+  if (filter)
+    gtk_multi_filter_append(list->visibility, g_object_ref(filter));
 }
 
 void

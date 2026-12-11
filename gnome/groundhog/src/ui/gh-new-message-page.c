@@ -599,7 +599,8 @@ person_item(GhNewMessagePage *self, GhNewMessageItemKind kind, const gchar *pubk
 
 /* ---- suggestions ------------------------------------------------------------ */
 
-/* The peers of accepted conversations, most recent first, each once. */
+/* Peers of accepted private conversations, newest first. Relay-group
+ * rosters (including Workspace channels) never seed these suggestions. */
 static GPtrArray *
 contacts(GhNewMessagePage *self)
 {

@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Groundhog 0.14.0
+
+- Add a Buzz relay as a Workspace. Sign in with your account, use a relay
+  invite to join, and browse or join channels. Send, edit, react to and delete
+  messages, follow threads, search channels, and start or hide Workspace DMs.
+  Channel and Workspace administrators can manage channels, members, roles
+  and invites according to their permissions.
+- Workspace DMs and media are not end-to-end encrypted. The Workspace's relay
+  can read them. Groundhog supports one attachment per message. Presence and
+  typing sharing are off by default and can be enabled per Workspace; the
+  thread pane does not send thread-scoped typing (`nostrc-dsdu3.19`).
+- Forum channels support posts, comments and votes. Votes cannot be withdrawn
+  (`nostrc-dsdu3.21`). Workflow channels show relay-signed output only. Run
+  status, approvals and triggering are not available: the pinned Buzz server
+  does not emit the events needed to support those flows (`nostrc-dsdu3.20`).
+- Syncing read state with other Buzz clients requires the relay's `buzz_v1`
+  API, which is off by default. Without it, Groundhog keeps read state locally.
+- The encrypted account store upgrades to schema v16. Groundhog 0.13.x
+  cannot open the upgraded store. Keep a pre-upgrade encrypted backup if
+  you may need to roll back.
+
 ### Released
 - Groundhog 0.13.1-alpha3 (`groundhog-v0.13.1-alpha3`, 2026-12-07): fixes
   0.13.1-alpha1 and -alpha2 on Ubuntu 24.04, where messages to other people,

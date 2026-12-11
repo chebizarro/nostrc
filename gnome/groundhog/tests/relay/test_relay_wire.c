@@ -9,6 +9,8 @@ typedef struct {
   guint events;
   guint closed;
   guint auth;
+  guint auth_refused;
+  gchar *auth_refusal_reason;
   gchar *eose_url;
   gchar *closed_reason;
 } WireUpdates;
@@ -29,6 +31,13 @@ on_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
   }
   if (update->notice == GH_RELAY_NOTICE_AUTH)
     updates->auth++;
+  if (update->notice == GH_RELAY_NOTICE_AUTH_REFUSED) {
+    g_assert_false(update->accepted);
+    g_assert_cmpuint(strlen(update->event_id), ==, 64);
+    updates->auth_refused++;
+    g_free(updates->auth_refusal_reason);
+    updates->auth_refusal_reason = g_strdup(update->detail);
+  }
   if (update->notice == GH_RELAY_NOTICE_CLOSED) {
     updates->closed++;
     g_free(updates->closed_reason);
@@ -106,6 +115,70 @@ any_filters(void)
   g_assert_true(nostr_filters_add(filters, filter));
   nostr_filter_free(filter);
   return filters;
+}
+
+/* Buzz routes these by the relay's channel association (the signed kind-7
+ * event has no h). Exercise the actual websocket dispatcher, not scope ingest
+ * called directly. Inspect the actual REQ for the NIP-50 field. */
+static void
+test_buzz_entrypoints(void)
+{
+  const gchar *channel = "a0b1c2d3-1234-4321-8765-0123456789ab";
+  WireRelay relay = { .record = TRUE };
+  relay_init(&relay);
+  NostrFilters *filters = nostr_filters_new();
+  const int kinds[] = { 40002, 7 };
+  for (gsize i = 0; i < G_N_ELEMENTS(kinds); i++) {
+    NostrFilter *filter = nostr_filter_new();
+    nostr_filter_set_kinds(filter, &kinds[i], 1);
+    nostr_filter_tags_append(filter, "h", channel, NULL);
+    if (i == 0)
+      nostr_filter_set_search(filter, "hello \"Buzz\"");
+    g_assert_true(nostr_filters_add(filters, filter));
+    nostr_filter_free(filter);
+  }
+  WireUpdates updates = { 0 };
+  GhRelayScope *scope = gh_relay_scope_new(1, filters, on_update, &updates);
+  g_assert_true(gh_relay_scope_add_url(scope, relay.url, NULL));
+  gh_relay_scope_start(scope);
+  wait_for_count(&updates.eoses, 1);
+  guint reqs = 0;
+  for (guint i = 0; i < relay.frames->len; i++) {
+    const WireFrame *frame = g_ptr_array_index(relay.frames, i);
+    if (frame->inbound && g_str_has_prefix(frame->text, "[\"REQ\",")) {
+      g_assert_nonnull(strstr(frame->text, "\"search\":\"hello \\\"Buzz\\\"\""));
+      g_assert_nonnull(strstr(frame->text, "\"#h\":[\"a0b1c2d3-1234-4321-8765-0123456789ab\"]"));
+      reqs++;
+    }
+  }
+  g_assert_cmpuint(reqs, ==, 1);
+  SoupWebsocketConnection *connection = g_ptr_array_index(relay.connections, 0);
+  const gchar *sub_id = g_object_get_data(G_OBJECT(connection), "sub-id");
+  g_assert_nonnull(sub_id);
+  for (gsize i = 0; i < G_N_ELEMENTS(kinds); i++) {
+    NostrEvent *event = nostr_event_new();
+    nostr_event_set_kind(event, kinds[i]);
+    nostr_event_set_created_at(event, g_get_real_time() / G_USEC_PER_SEC);
+    nostr_event_set_content(event, i ? "+" : "{\"content\":\"hello Buzz\"}");
+    nostr_event_set_tags(event, nostr_tags_new(1, i ? nostr_tag_new("e",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", NULL) :
+      nostr_tag_new("h", channel, NULL)));
+    g_assert_cmpint(nostr_event_sign(event,
+      "0000000000000000000000000000000000000000000000000000000000000001"), ==, 0);
+    char *json = nostr_event_serialize_compact(event);
+    g_assert_nonnull(json);
+    g_autofree gchar *frame = g_strdup_printf("[\"EVENT\",\"%s\",%s]", sub_id, json);
+    soup_websocket_connection_send_text(connection, frame);
+    free(json);
+    nostr_event_free(event);
+    wait_for_count(&updates.events, i + 1);
+  }
+  g_assert_cmpuint(updates.errors, ==, 0);
+  gh_relay_scope_cancel(scope);
+  gh_relay_scope_unref(scope);
+  relay_clear(&relay);
+  g_free(updates.eose_url);
+  g_free(updates.closed_reason);
 }
 
 /* Two scopes on one URL (e.g. the previous and next account) must not share
@@ -243,6 +316,7 @@ wire_updates_clear(WireUpdates *updates)
 {
   g_free(updates->eose_url);
   g_free(updates->closed_reason);
+  g_free(updates->auth_refusal_reason);
 }
 
 /* ACCOUNT on the account's own relay: the refused REQ is served after one
@@ -316,17 +390,21 @@ test_wire_auth_failures_surface_closed(void)
   static const struct {
     GhRelayAuthMode mode;
     FakeSignMode sign;
-    gboolean refuse_auth;
+    const gchar *refusal;
+    gboolean evidence;
     guint auth_frames;
     guint sign_calls;
   } cases[] = {
-    { GH_RELAY_AUTH_ACCOUNT, FAKE_SIGN_DENY, FALSE, 0, 1 },
-    { GH_RELAY_AUTH_ACCOUNT, FAKE_SIGN_WRONG_CHALLENGE, FALSE, 0, 1 },
-    { GH_RELAY_AUTH_EPHEMERAL, FAKE_SIGN_OK, TRUE, 1, 0 },
-    { GH_RELAY_AUTH_NONE, FAKE_SIGN_OK, FALSE, 0, 0 },
+    { GH_RELAY_AUTH_ACCOUNT, FAKE_SIGN_DENY, NULL, FALSE, 0, 1 },
+    { GH_RELAY_AUTH_ACCOUNT, FAKE_SIGN_WRONG_CHALLENGE, NULL, FALSE, 0, 1 },
+    { GH_RELAY_AUTH_EPHEMERAL, FAKE_SIGN_OK, "restricted: not a relay member", TRUE, 1, 0 },
+    { GH_RELAY_AUTH_EPHEMERAL, FAKE_SIGN_OK, "auth-required: authentication already failed", FALSE, 1, 0 },
+    { GH_RELAY_AUTH_EPHEMERAL, FAKE_SIGN_OK, "auth-required: already authenticated", FALSE, 1, 0 },
+    { GH_RELAY_AUTH_NONE, FAKE_SIGN_OK, NULL, FALSE, 0, 0 },
   };
   for (gsize i = 0; i < G_N_ELEMENTS(cases); i++) {
-    WireRelay relay = { .require_auth = TRUE, .refuse_auth = cases[i].refuse_auth };
+    WireRelay relay = { .require_auth = TRUE, .refuse_auth = cases[i].refusal != NULL,
+                        .auth_refusal_reason = cases[i].refusal };
     relay_init(&relay);
     WireUpdates updates = {0};
     FakeSigner fake = { .mode = cases[i].sign };
@@ -334,6 +412,8 @@ test_wire_auth_failures_surface_closed(void)
     wait_for_count(&updates.closed, 1);
     g_assert_cmpstr(updates.closed_reason, ==, "auth-required: members only");
     g_assert_cmpuint(relay.auth_frames, ==, cases[i].auth_frames);
+    g_assert_cmpuint(updates.auth_refused, ==, cases[i].evidence ? 1 : 0);
+    g_assert_cmpstr(updates.auth_refusal_reason, ==, cases[i].evidence ? cases[i].refusal : NULL);
     g_assert_cmpuint(relay.auth_ok, ==, 0);
     g_assert_cmpuint(relay.reqs, ==, 1);
     g_assert_cmpuint(updates.eoses, ==, 0);
@@ -633,6 +713,7 @@ main(int argc, char **argv)
     { "/groundhog/relay/paging/off-or-exhausted", test_paging_off_or_exhausted, FALSE },
   };
   wire_add_tests(cases, G_N_ELEMENTS(cases));
+  g_test_add_func("/groundhog/relay/buzz-entrypoints", test_buzz_entrypoints);
   /* The harness itself, no traffic: not a wire case (no Tor variant). */
   g_test_add_func("/groundhog/relay/no-answer-to-a-closed-peer", test_no_answer_to_a_closed_peer);
   g_test_add_func("/groundhog/relay/held-port", test_held_port);

@@ -1,0 +1,21 @@
+using Gtk 4.0;
+using Adw 1;
+
+Box panel {
+  orientation: vertical;
+  spacing: 6;
+  Adw.PreferencesGroup {
+    Adw.ActionRow icon {
+      title: _("Workspace Icon");
+      use-markup: false;
+      subtitle-lines: 2;
+    }
+  }
+  Box controls {
+    orientation: vertical;
+    spacing: 6;
+    Button edit { label: _("_Set or Clear Icon…"); use-underline: true; }
+    Button upload { label: _("_Upload Icon…"); use-underline: true; }
+  }
+  Label notice { visible: false; wrap: true; xalign: 0; }
+}

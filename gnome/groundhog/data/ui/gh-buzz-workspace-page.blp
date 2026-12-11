@@ -1,0 +1,102 @@
+using Gtk 4.0;
+using Adw 1;
+
+Adw.NavigationPage workspace_page {
+  child: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {
+      [end]
+      MenuButton workspace_menu {
+        icon-name: "view-more-symbolic";
+        tooltip-text: _("Workspace Menu");
+        menu-model: menu;
+        accessibility { label: _("Workspace Menu"); }
+      }
+    }
+    [top]
+    Adw.Banner workspace_status {
+      use-markup: false;
+    }
+    [top]
+    Adw.Banner channel_status {
+      use-markup: false;
+    }
+    [top]
+    Button browse_channels {
+      label: _("_Browse Channels");
+      use-underline: true;
+      action-name: "buzz.browse";
+      styles ["flat"]
+    }
+    [top]
+    Button new_channel {
+      visible: false;
+      label: _("_New Channel…");
+      use-underline: true;
+      action-name: "buzz.new-channel";
+      styles ["flat"]
+    }
+    [top]
+    MenuButton channel_tools {
+      visible: false;
+      halign: center;
+      label: _("Channel Directory");
+      menu-model: directory_menu;
+      styles ["flat"]
+    }
+    [bottom]
+    Box dm_section {
+      orientation: vertical;
+    }
+    content: Stack channel_stack {
+      StackPage {
+        name: "list";
+        child: ScrolledWindow {
+          hscrollbar-policy: never;
+          child: ListView channel_list {
+            single-click-activate: true;
+            styles ["navigation-sidebar"]
+            accessibility { label: _("Channels"); }
+          };
+        };
+      }
+      StackPage {
+        name: "empty";
+        child: Adw.StatusPage channels_empty {
+          icon-name: "system-search-symbolic";
+          styles ["compact"]
+        };
+      }
+    };
+  };
+}
+
+menu menu {
+  item {
+    label: _("Members");
+    action: "buzz.members";
+  }
+  item {
+    label: _("Workspace Info");
+    action: "buzz.info";
+  }
+  section {
+    item {
+      label: _("_Remove Workspace…");
+      action: "buzz.remove";
+    }
+  }
+}
+
+menu directory_menu {
+  section {
+    item {
+      label: _("_Refresh Channels");
+      action: "buzz.refresh";
+    }
+    item {
+      label: _("Find by Channel _ID…");
+      action: "buzz.lookup";
+    }
+  }
+}

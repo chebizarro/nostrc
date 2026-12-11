@@ -15,6 +15,8 @@ struct _GhSidebarPage {
   GtkWidget *empty_new_button;
   AdwBanner *status_banner;
   AdwBanner *call_banner;
+  GtkWidget *workspaces_button;
+  GObject *panel_selection;
   GtkStack *stack;
   GtkButton *requests_button;
   GtkLabel *requests_count;
@@ -165,7 +167,8 @@ on_models_changed(GhSidebarPage *self)
 static void
 on_selected_item(GhSidebarPage *self)
 {
-  g_object_notify_by_pspec(G_OBJECT(self), sidebar_props[SIDEBAR_PROP_SELECTED]);
+  if (!self->panel_selection)
+    g_object_notify_by_pspec(G_OBJECT(self), sidebar_props[SIDEBAR_PROP_SELECTED]);
 }
 
 static void
@@ -266,6 +269,7 @@ gh_sidebar_page_dispose(GObject *object)
   if (self->selection)
     g_signal_handlers_disconnect_by_data(self->selection, self);
   g_clear_object(&self->selection);
+  g_clear_object(&self->panel_selection);
   g_clear_object(&self->conversations);
   g_clear_object(&self->requests);
   g_clear_object(&self->status);
@@ -314,6 +318,7 @@ gh_sidebar_page_class_init(GhSidebarPageClass *klass)
   gtk_widget_class_bind_template_child(widget_class, GhSidebarPage, empty_new_button);
   gtk_widget_class_bind_template_child(widget_class, GhSidebarPage, status_banner);
   gtk_widget_class_bind_template_child(widget_class, GhSidebarPage, call_banner);
+  gtk_widget_class_bind_template_child(widget_class, GhSidebarPage, workspaces_button);
   gtk_widget_class_bind_template_child(widget_class, GhSidebarPage, stack);
   gtk_widget_class_bind_template_child(widget_class, GhSidebarPage, requests_button);
   gtk_widget_class_bind_template_child(widget_class, GhSidebarPage, requests_count);
@@ -489,14 +494,37 @@ gpointer
 gh_sidebar_page_get_selected(GhSidebarPage *self)
 {
   g_return_val_if_fail(GH_IS_SIDEBAR_PAGE(self), NULL);
-  return gtk_single_selection_get_selected_item(self->selection);
+  return self->panel_selection ? self->panel_selection :
+    gtk_single_selection_get_selected_item(self->selection);
 }
 
 void
 gh_sidebar_page_unselect(GhSidebarPage *self)
 {
   g_return_if_fail(GH_IS_SIDEBAR_PAGE(self));
+  gh_sidebar_page_set_panel_selection(self, NULL);
   gtk_single_selection_set_selected(self->selection, GTK_INVALID_LIST_POSITION);
+}
+
+void
+gh_sidebar_page_set_panel_selection(GhSidebarPage *self, GObject *item)
+{
+  if (item) {
+    /* Clear the underlying list without emitting an intermediate selection. */
+    g_set_object(&self->panel_selection, item);
+    gtk_single_selection_set_selected(self->selection, GTK_INVALID_LIST_POSITION);
+  } else {
+    if (!self->panel_selection)
+      return;
+    g_clear_object(&self->panel_selection);
+  }
+  g_object_notify_by_pspec(G_OBJECT(self), sidebar_props[SIDEBAR_PROP_SELECTED]);
+}
+
+void
+gh_sidebar_page_set_workspaces_available(GhSidebarPage *self, gboolean available)
+{
+  gtk_widget_set_visible(self->workspaces_button, available);
 }
 
 gboolean
@@ -506,7 +534,7 @@ gh_sidebar_page_select_relative(GhSidebarPage *self, gint delta)
   guint n = g_list_model_get_n_items(G_LIST_MODEL(self->selection));
   guint current = gtk_single_selection_get_selected(self->selection);
   guint next;
-  if (n == 0 || delta == 0 || self->account_page)
+  if (n == 0 || delta == 0 || self->account_page || self->panel_selection)
     return FALSE;
   if (current == GTK_INVALID_LIST_POSITION)
     next = delta > 0 ? 0 : n - 1;
@@ -557,6 +585,7 @@ gh_sidebar_page_select_item(GhSidebarPage *self, gpointer item)
   }
   if (!found)
     return FALSE;
+  gh_sidebar_page_set_panel_selection(self, NULL);
   gh_sidebar_page_set_show_requests(self, request);
   gtk_single_selection_set_selected(self->selection, position);
   gtk_list_view_scroll_to(self->list, position, GTK_LIST_SCROLL_NONE, NULL);
@@ -707,16 +736,22 @@ gh_sidebar_page_get_focus_target(GhSidebarPage *self)
 
 struct _GhContentPage {
   AdwNavigationPage parent_instance;
+  AdwBanner *workspace_banner;
+  GtkLabel *workspace_typing;
+  GtkLabel *workspace_dm_privacy;
   GtkLabel *title_label;
   GtkLabel *narrow_title_label;
   GtkLabel *subtitle_label;
   GtkButton *info_button;
+  GtkWidget *buzz_search_button;
   GtkWidget *menu_button;
   GtkWidget *voice_call_button;
   GtkWidget *video_call_button;
   AdwBanner *call_banner;
   GtkStack *content_stack;
   AdwBin *conversation_slot;
+  GtkStack *conversation_views;
+  GtkWidget *conversation_view, *forum_view;
   GhComposer *composer;
   gchar *default_title;
 };
@@ -751,10 +786,14 @@ gh_content_page_class_init(GhContentPageClass *klass)
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, narrow_title_label);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, subtitle_label);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, info_button);
+  gtk_widget_class_bind_template_child(widget_class, GhContentPage, buzz_search_button);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, menu_button);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, voice_call_button);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, video_call_button);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, call_banner);
+  gtk_widget_class_bind_template_child(widget_class, GhContentPage, workspace_banner);
+  gtk_widget_class_bind_template_child(widget_class, GhContentPage, workspace_typing);
+  gtk_widget_class_bind_template_child(widget_class, GhContentPage, workspace_dm_privacy);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, content_stack);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, conversation_slot);
   gtk_widget_class_bind_template_child(widget_class, GhContentPage, composer);
@@ -801,14 +840,33 @@ gh_content_page_set_view(GhContentPage *self, GtkWidget *view)
   g_return_if_fail(GH_IS_CONTENT_PAGE(self));
   g_return_if_fail(GTK_IS_WIDGET(view));
   g_return_if_fail(adw_bin_get_child(self->conversation_slot) == NULL);
-  adw_bin_set_child(self->conversation_slot, view);
+  self->conversation_view = view;
+  self->conversation_views = GTK_STACK(gtk_stack_new());
+  gtk_stack_set_hhomogeneous(self->conversation_views, FALSE);
+  gtk_stack_set_vhomogeneous(self->conversation_views, FALSE);
+  gtk_stack_add_child(self->conversation_views, view);
+  adw_bin_set_child(self->conversation_slot, GTK_WIDGET(self->conversation_views));
+}
+
+void
+gh_content_page_set_forum_view(GhContentPage *self, GtkWidget *view)
+{
+  if (!self->conversation_views || view == self->forum_view)
+    return;
+  if (self->forum_view)
+    gtk_stack_remove(self->conversation_views, self->forum_view);
+  self->forum_view = view;
+  if (view)
+    gtk_stack_add_child(self->conversation_views, view);
+  gtk_stack_set_visible_child(self->conversation_views, view ? view : self->conversation_view);
+  gtk_widget_set_visible(GTK_WIDGET(self->composer), view == NULL);
 }
 
 GtkWidget *
 gh_content_page_get_view(GhContentPage *self)
 {
   g_return_val_if_fail(GH_IS_CONTENT_PAGE(self), NULL);
-  return adw_bin_get_child(self->conversation_slot);
+  return self->conversation_view;
 }
 
 void
@@ -830,10 +888,10 @@ gboolean
 gh_content_page_focus_conversation(GhContentPage *self)
 {
   g_return_val_if_fail(GH_IS_CONTENT_PAGE(self), FALSE);
-  GtkWidget *view = adw_bin_get_child(self->conversation_slot);
+  GtkWidget *view = self->forum_view ? self->forum_view : self->conversation_view;
   if (!view || !gh_content_page_get_conversation_shown(self))
     return FALSE;
-  if (!gh_composer_get_disabled_reason(self->composer) &&
+  if (!self->forum_view && !gh_composer_get_disabled_reason(self->composer) &&
       gtk_widget_grab_focus(GTK_WIDGET(self->composer)))
     return TRUE;
   return gtk_widget_grab_focus(view);
@@ -852,6 +910,12 @@ gh_content_page_set_title(GhContentPage *self, const gchar *title, const gchar *
   gtk_label_set_text(self->subtitle_label, subtitle ? subtitle : "");
   gtk_widget_set_tooltip_text(GTK_WIDGET(self->subtitle_label), subtitle);
   gtk_widget_set_visible(GTK_WIDGET(self->subtitle_label), subtitle && *subtitle);
+}
+
+void
+gh_content_page_set_buzz_search_available(GhContentPage *self, gboolean available)
+{
+  gtk_widget_set_visible(self->buzz_search_button, available);
 }
 
 GtkWidget *
@@ -880,6 +944,26 @@ gh_content_page_get_call_button(GhContentPage *self, gboolean video)
 {
   g_return_val_if_fail(GH_IS_CONTENT_PAGE(self), NULL);
   return video ? self->video_call_button : self->voice_call_button;
+}
+
+AdwBanner *
+gh_content_page_get_workspace_banner(GhContentPage *self)
+{
+  return self->workspace_banner;
+}
+
+void
+gh_content_page_set_workspace_typing(GhContentPage *self, const gchar *text)
+{
+  gtk_label_set_text(self->workspace_typing, text ? text : "");
+  gtk_widget_set_visible(GTK_WIDGET(self->workspace_typing), text != NULL);
+}
+
+void
+gh_content_page_set_workspace_dm_privacy(GhContentPage *self, const gchar *disclosure)
+{
+  gtk_label_set_text(self->workspace_dm_privacy, disclosure ? disclosure : "");
+  gtk_widget_set_visible(GTK_WIDGET(self->workspace_dm_privacy), disclosure != NULL);
 }
 
 AdwBanner *

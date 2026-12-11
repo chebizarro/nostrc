@@ -93,6 +93,8 @@ watch_rooms(GroupUi *ui)
                             ui->window, G_CONNECT_SWAPPED);
     g_signal_connect_object(room, "notify::is-restricted", G_CALLBACK(refresh_composer),
                             ui->window, G_CONNECT_SWAPPED);
+    g_signal_connect_object(room, "notify::buzz-read-only", G_CALLBACK(refresh_composer),
+                            ui->window, G_CONNECT_SWAPPED);
     g_signal_handlers_disconnect_by_func(room, sync_mention_members, ui->window);
     g_signal_connect_object(room, "group-changed", G_CALLBACK(sync_mention_members),
                             ui->window, G_CONNECT_SWAPPED);

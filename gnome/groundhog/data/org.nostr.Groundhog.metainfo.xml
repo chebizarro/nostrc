@@ -79,6 +79,20 @@
     <content_attribute id="social-chat">intense</content_attribute>
   </content_rating>
   <releases>
+    <release version="0.14.0" date="2026-12-10">
+      <description>
+        <p>Add a Buzz relay as a Workspace to join channels and forums, exchange
+        direct messages with members, and manage channels and invites.</p>
+        <p>Workspace direct messages and attachments are not end-to-end encrypted:
+        the Workspace relay can read them. Presence and typing sharing are off by
+        default. Each message can have one attachment.</p>
+        <p>Workflow channels show relay-signed output only. Forum votes cannot be
+        withdrawn, and the thread pane does not send typing indicators. Syncing read
+        state requires the relay's optional Buzz API, which is off by default.</p>
+        <p>Groundhog upgrades the encrypted account store to schema v16. Groundhog
+        0.13.x cannot open the upgraded store. Keep a pre-upgrade backup.</p>
+      </description>
+    </release>
     <release version="0.13.1-alpha3" type="development" date="2026-12-07">
       <description>
         <p>Correct relay recovery, group handling, account messages and user interface behavior.</p>

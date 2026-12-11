@@ -103,7 +103,15 @@ gboolean gh_nip29_op_get_can_retry(GhNip29Op *self);
 /* The signed event as stored and published; NULL until signed. */
 const gchar *gh_nip29_op_get_signed_json(GhNip29Op *self);
 
+/* Return false to pause without changing the durable phase. */
+typedef gboolean (*GhNip29TargetGate)(const gchar *url, const gchar *group,
+                                      gint kind, const gchar *event_id, const gchar *unsigned_json,
+                                      gboolean *user_selected, gpointer data);
+
 typedef struct {
+  GhNip29TargetGate target_gate;
+  gpointer target_data;
+  void (*auth_refused)(const gchar *url, const gchar *detail, gpointer data);
   GhStore *store;                  /* the account's open store; borrowed */
   GhAccountController *accounts;   /* signer and generation */
   GNetworkMonitor *network;        /* NULL: g_network_monitor_get_default() */
@@ -123,6 +131,7 @@ G_DECLARE_FINAL_TYPE(GhNip29Outbox, gh_nip29_outbox, GH, NIP29_OUTBOX, GObject)
  * "op-added" (GhNip29Op) and "op-changed" (GhNip29Op) after its result,
  * relay message or next attempt changed. */
 GhNip29Outbox *gh_nip29_outbox_new(const GhNip29OutboxConfig *config, GError **error);
+void gh_nip29_outbox_access_changed(GhNip29Outbox *self, const gchar *url);
 gboolean gh_nip29_outbox_is_active(GhNip29Outbox *self);
 
 /* T-enqueue of unsigned_json (an unsigned NIP-29 event of the account with

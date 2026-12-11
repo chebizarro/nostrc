@@ -85,6 +85,18 @@ template $GhContentPage: Adw.NavigationPage {
           }
         }
 
+        [end]
+        Button buzz_search_button {
+          visible: false;
+          icon-name: "system-search-symbolic";
+          tooltip-text: _("Search Channel");
+          action-name: "win.buzz-search";
+
+          accessibility {
+            label: _("Search Channel");
+          }
+        }
+
         // Conversation Info (charter §7.4, G19): shown with a conversation;
         // win.conversation-info comes from gh-conversation-info-dialog.c.
         [end]
@@ -108,6 +120,25 @@ template $GhContentPage: Adw.NavigationPage {
         use-markup: false;
         button-label: _("_Return to Call");
         action-name: "win.call-show";
+      }
+
+      [top]
+      Adw.Banner workspace_banner {
+        revealed: false;
+        use-markup: false;
+      }
+
+      [top]
+      Label workspace_dm_privacy {
+        visible: false;
+        wrap: true;
+        wrap-mode: word_char;
+        justify: center;
+        margin-start: 12;
+        margin-end: 12;
+        margin-top: 4;
+        margin-bottom: 4;
+        styles ["caption"]
       }
 
       content: Box {
@@ -156,6 +187,15 @@ template $GhContentPage: Adw.NavigationPage {
 
                 Adw.Bin conversation_slot {
                   vexpand: true;
+                }
+
+                Label workspace_typing {
+                  visible: false;
+                  xalign: 0;
+                  margin-start: 12;
+                  margin-end: 12;
+                  wrap: true;
+                  styles ["caption", "dim-label"]
                 }
 
                 $GhComposer composer {}

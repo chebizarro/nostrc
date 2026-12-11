@@ -1,4 +1,5 @@
 #include "gh-relay-publish.h"
+#include "gh-relay-auth-refusal.h"
 #include "gh-diagnostics.h"
 #include "gh-relay-scope.h"
 #include "gh-relay-deny-policy.h"
@@ -14,6 +15,7 @@
 typedef struct {
   GhRelayPublish *publish; /* owner; endpoints never outlive it */
   gchar *url;
+  gboolean address_user_selected; /* explicit user destination, subject to network settings */
   gboolean address_trusted; /* explicitly account-owned destination */
   gpointer handle;
   gboolean opened;
@@ -25,6 +27,7 @@ typedef struct {
   gchar *auth_challenge;       /* challenge an AUTH was attempted for */
   GhRelayAuthAttempt *attempt; /* signing in flight */
   gchar auth_event_id[65];     /* AUTH sent, its OK pending; "" otherwise */
+  gchar *auth_refusal_detail;
   gchar *auth_message;         /* the relay's auth-required OK message */
   gboolean auth_needed;        /* the EVENT awaits an authenticated re-send */
   gboolean resent;             /* the one re-send has been made */
@@ -150,6 +153,7 @@ endpoint_free(gpointer data)
   g_free(endpoint->challenge);
   g_free(endpoint->auth_challenge);
   g_free(endpoint->auth_message);
+  g_free(endpoint->auth_refusal_detail);
   g_free(endpoint->url);
   g_free(endpoint);
 }
@@ -423,6 +427,32 @@ gh_relay_publish_url_address_trusted(const GhRelayPublish *self, const gchar *ur
   return endpoint && endpoint->address_trusted;
 }
 
+
+gboolean
+gh_relay_publish_set_url_address_user_selected(GhRelayPublish *self, const gchar *url,
+                                         gboolean selected, GError **error)
+{
+  GhPublishEndpoint *endpoint = self && url ? g_hash_table_lookup(self->by_url, url) : NULL;
+  if (!endpoint) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Unknown relay URL");
+    return FALSE;
+  }
+  if (self->started && endpoint->address_user_selected != selected) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_BUSY,
+                        "Choose relay address provenance before connecting");
+    return FALSE;
+  }
+  endpoint->address_user_selected = selected;
+  return TRUE;
+}
+
+gboolean
+gh_relay_publish_url_address_user_selected(const GhRelayPublish *self, const gchar *url)
+{
+  GhPublishEndpoint *endpoint = self && url ? g_hash_table_lookup(self->by_url, url) : NULL;
+  return endpoint && endpoint->address_user_selected;
+}
+
 gboolean
 gh_relay_publish_set_url_auth(GhRelayPublish *publish, const gchar *url,
                               GhRelayAuthMode mode, GError **error)
@@ -520,7 +550,8 @@ finish_endpoint(GhRelayPublish *publish, GhPublishEndpoint *endpoint,
   close_transport(publish, endpoint);
   if (!publish->cancelled && publish->update) {
     GhRelayPublishResult result = { .url = endpoint->url, .outcome = outcome,
-                                    .prefix = prefix, .message = message };
+                                    .prefix = prefix, .message = message,
+                                    .auth_refusal_detail = endpoint->auth_refusal_detail };
     publish->update(publish, &result, publish->user_data);
   }
   if (!publish->cancelled && !publish->completed &&
@@ -771,6 +802,8 @@ gh_relay_publish_ok(GhRelayPublish *publish, const gchar *url,
       g_strcmp0(event_id, endpoint->auth_event_id) == 0) {
     endpoint->auth_event_id[0] = '\0';
     if (!accepted) {
+      if (!gh_relay_auth_reason_is_prior_state(message))
+        endpoint->auth_refusal_detail = g_strdup(message);
       fail_auth(publish, endpoint, message ? message : "relay refused AUTH");
       return;
     }

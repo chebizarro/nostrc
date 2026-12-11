@@ -439,10 +439,13 @@ gh_message_policy_classify(GhMessagePolicy *self, GhMessage *message, GhMessageD
                         "Cannot classify application content");
     return FALSE;
   }
-  if (content_matches(self, event)
+  const gchar *edit_wire = gh_message_get_buzz_edit_json(message);
+  json_t *edit = edit_wire ? json_loads(edit_wire, JSON_REJECT_DUPLICATES, NULL) : NULL;
+  if (content_matches(self, edit ? edit : event)
       || thread_matches(self, gh_message_get_room_id(message), gh_message_get_rumor_id(message),
                         event))
     *out = GH_MESSAGE_HIDE_RETAIN;
+  json_decref(edit);
   json_decref(event);
   return TRUE;
 }
@@ -645,7 +648,12 @@ projection_batch(GhMessagePolicy *self, GError **error)
 {
   sqlite3_stmt *stmt = prepare(
       self,
-      "SELECT m.id,m.backend_msg_id,m.raw_json,m.direction,c.backend,c.backend_key FROM messages m "
+      "SELECT m.id,m.backend_msg_id,m.raw_json,m.direction,c.backend,c.backend_key,"
+      "(SELECT e.event_json FROM buzz_edits e WHERE e.conversation_id=m.conversation_id "
+      "AND e.target_id=m.backend_msg_id AND e.pending_received_at IS NULL AND NOT EXISTS "
+      "(SELECT 1 FROM buzz_event_tombstones t WHERE t.conversation_id=e.conversation_id "
+      "AND t.target_id=e.event_id AND t.pending_received_at IS NULL) "
+      "ORDER BY e.created_at DESC,e.event_id DESC LIMIT 1) FROM messages m "
       "JOIN conversations c ON c.id=m.conversation_id WHERE m.id>?1 ORDER BY m.id LIMIT 256",
       error);
   if (!stmt)
@@ -679,8 +687,11 @@ projection_batch(GhMessagePolicy *self, GError **error)
       break;
     }
     remember_edges(self, room, id, event);
-    gboolean hidden
-        = sqlite3_column_int(stmt, 3) == GH_STORE_DIRECTION_IN && content_matches(self, event);
+    const gchar *edit_wire = (const gchar *)sqlite3_column_text(stmt, 6);
+    json_t *edit = edit_wire ? json_loads(edit_wire, 0, NULL) : NULL;
+    gboolean hidden = sqlite3_column_int(stmt, 3) == GH_STORE_DIRECTION_IN &&
+                       content_matches(self, edit ? edit : event);
+    json_decref(edit);
     json_decref(event);
     sqlite3_reset(write);
     sqlite3_bind_int64(write, 1, self->epoch);
