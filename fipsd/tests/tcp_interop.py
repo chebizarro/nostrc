@@ -33,6 +33,7 @@ import selectors
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 
@@ -104,9 +105,9 @@ class Daemon:
             failures.append(f'{self.name} log carries a sanitizer report')
 
 
-def query(path, command, params=None):
+def query(path, command, params=None, *, timeout=10):
     with socket.socket(socket.AF_UNIX) as conn:
-        conn.settimeout(10)
+        conn.settimeout(timeout)
         conn.connect(str(path))
         request = {'command': command}
         if params is not None:
@@ -115,6 +116,20 @@ def query(path, command, params=None):
         response = json.loads(conn.makefile('rb').readline())
     assert response['status'] == 'ok', response
     return response['data']
+
+
+def dump_rekey_failure(nodes):
+    # Independent, bounded queries: a dead or busy endpoint must not hide
+    # the other endpoint's state or replace the original assertion.
+    commands = ('show_peers', 'show_links', 'show_sessions', 'show_connections',
+                'show_transports', 'show_metrics')
+    for name, path in nodes.items():
+        for command in commands:
+            try:
+                state = json.dumps(query(path, command, timeout=1), sort_keys=True)
+            except (OSError, ValueError, AssertionError, KeyError, TypeError) as e:
+                state = f'unavailable: {e!r}'
+            print(f'{name} {command}: {state}', flush=True)
 
 
 def observe(what, deadline, probe):
@@ -473,10 +488,6 @@ def rekey_saturated(args, root, c_sock, r_sock, c, rust, relay):
                 if row['current_k_bit'] != k0[n]:
                     flipped[n] = (time.monotonic(), tcp_send_errors(p))
         if time.monotonic() >= deadline:
-            for n, p in nodes.items():
-                row = peer_row(p) or {}
-                print(f"{n}: peer {json.dumps({k: v for k, v in row.items() if k not in ('paths', 'mmp')})}")
-                print(f"{n}: handshake {query(p, 'show_metrics')['handshake']}")
             raise AssertionError(f'link rekey did not complete under saturation: flipped {flipped}')
         time.sleep(0.2)
     for n in nodes:
@@ -572,16 +583,22 @@ def main():
         else:
             rekey_saturated(args, root, c_sock, r_sock, c, rust, relay)
         return 0
-    except BaseException:
+    except BaseException as error:
+        if args.scenario == 'rekey-saturated' and isinstance(error, Exception):
+            dump_rekey_failure({'C': c_sock, 'Rust': r_sock})
         for d in daemons:
             print(f'---- {d.name} log ----\n{d.text()[-20000:]}')
         raise
     finally:
+        failed_before_shutdown = sys.exc_info()[0] is not None
         for d in reversed(daemons):
             d.stop(failures)
         if relay:
             relay.close()
-        assert not failures, '; '.join(failures)
+        if failed_before_shutdown and failures:
+            print(f"additional shutdown failures: {'; '.join(failures)}", flush=True)
+        else:
+            assert not failures, '; '.join(failures)
 
 
 if __name__ == '__main__':
