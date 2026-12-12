@@ -216,6 +216,120 @@ queued toward the application, out-of-order segments within the window, and up t
 A shorter timer interval was not taken: it raises the stack fiber's idle wakeups from 4/s to 10/s while any
 connection is open, which an embedded (battery) host pays for.
 
+## Back-pressure, loss recovery and held host datagrams (wave 32)
+
+Beads nostrc-c65a5, nostrc-rm89s, nostrc-o2xea, nostrc-3231q. Parity reference: upstream `6e44e88b`.
+
+**Where waiting is allowed.** The rule from the dispatcher beads (nostrc-gptnw, nostrc-qxcu9) holds throughout:
+blocking is back-pressure toward the producer (the host, the TUN reader, the userspace stack), never a wait inside the
+node dispatcher on something it must drain itself.
+
+```
+ lwIP --if_output--> packet pipe --reader--> shim --send_wait--> node mailbox --> dispatcher --> transports
+      <- ERR_MEM /     (bounded,     parks      (parks on a full     (stops taking commands when a
+         writable wake)  depth N)               mailbox; cancel:      transport is not send_ready
+                                                stop, then runtime)   or the packet pool runs low)
+```
+
+1. **Shim → node (c65a5).** A full mailbox parks the shim's reader in `fipsd_node_handlers_send_wait`, as upstream's
+   reader blocks on its channel, instead of dropping (`send_refused`). The wait is cancelled by the shim's stop; the
+   stop's drain then waits again, bounded by the runtime's own cancellation, so a drain still carries the pipe into
+   the node. Counted as `send_parked`; `send_refused` is now only shutdown or oversize. The dispatcher drains its
+   mailbox without waiting on the shim (notices are try-send), so the park cannot close a cycle.
+2. **Pipe → stack (rm89s).** The pipe is the burst buffer and the back-pressure point. `fipsd_ipv6_pipe_send`'s
+   `EAGAIN` now means "not queued: hold it and send again on `fipsd_ipv6_pipe_writable()`" (a capacity-1 wake the
+   shim's reader arms through `fipsd_ipv6_pipe_took()`; additive API). The stack's `if_output` returns `ERR_MEM`, so
+   lwIP keeps the segment on its unsent queue, and the stack fiber waits on the writable wake and resumes every
+   PCB's output from a rotating start. Two lwIP assumptions break once a segment can stay unsent, both about a
+   retransmission that `tcp_rexmit` (fast retransmit, or a partial ACK) moved back to the unsent queue: `tcp_write`
+   appends new bytes to the last unsent segment and `tcp_send_fin` puts the FIN on it, which is right only while it
+   ends where the queued stream ends (`snd_lbb`); and the RTO appends unsent after unacked, assuming unsent follows.
+   A write appended to such a segment takes its successors' sequence numbers while lwIP counts the bytes at the
+   stream's end, leaving a hole the receiver waits on for ever (found as a 60 s stall in about 1 of 40
+   `FipsdUstackLossRecoveryTest` runs; the dump showed a segment-sized hole at `lastack` with nothing queued for
+   it). So the stack writes nothing and queues no FIN while the unsent tail ends before `snd_lbb`, and
+   retransmissions are never refused by a full pipe: a refused one waits in a bounded per-pipe queue
+   (`USTACK_REXMIT_HELD`, 64) and goes first on the wake.
+3. **Loss recovery (o2xea).** lwIP 2.2.1 is Reno: it leaves fast recovery on the first new ACK, so every further
+   loss in the window waited for the RTO. NewReno partial ACKs (RFC 6582) are added from outside lwIP's sources: an
+   input hook notes the entry into recovery and `recover = snd_nxt`; the sent callback, on a partial ACK, retransmits
+   the next hole and stays in recovery (`partial_acks`). The receiver acknowledges a segment that fills a gap at once
+   (RFC 5681 4.2; lwIP delayed it unless an ACK was owed, so each partial step waited a 250 ms fast-timer tick, or
+   past the RTO on a loaded host). The initial RTO is 1 s (RFC 6298; `LWIP_TCP_RTO_TIME`, was 3 s). The vendored
+   lwIP is unmodified: hooks and `fipsd_lwipopts.h` only.
+
+   The mixed run's stalls past the embedded peer's 15 s bound at 1% loss (about 1 run in 5, base included) came from
+   three places where lwIP 2.2.1 differs from Linux against a Linux peer, found with captures on `fips0`:
+   - *The RTO's queue order.* A retransmission `tcp_rexmit` moved back to the unsent queue that cannot go at once (the
+     kernel, its reader behind, offered 512 bytes on the partial ACK; a segment is 1143) waits in front of segments in
+     flight, and the RTO (`tcp_rexmit_rto_prepare`) puts the whole unacked queue in front of it. `tcp_output`
+     measures the head from `lastack`, so it never fits; with nothing in flight persist starts, which only splits the
+     head down to the window, and that never fits past the hole either: lwIP sends nothing again. The stack fiber puts
+     such a queue back in sequence order after lwIP's timers (`restore_rto_order`, counted as `rto_reorders`); lwIP's
+     RTO state stands.
+   - *The send window.* lwIP takes the peer's window only from a segment newer than the one it last took it from
+     (RFC 793's SND.WL1 rule). The kernel in its own loss recovery resends old data carrying fresh ACKs and a closing
+     window; lwIP advanced `lastack` under the old window, its right edge slid past the kernel's, and it sent 11 KB
+     beyond it. The input hook takes the window from any segment that acknowledges new data, as Linux's
+     `tcp_may_update_window` does.
+   - *Bare ACKs past the window.* lwIP puts `snd_nxt` on a bare ACK; once that is past the peer's window the kernel
+     drops the segment, ACK and all (RFC 9293 3.10.7.4), and it also drops lwIP's 1-byte window probes while its
+     receive queue holds data. The kernel never heard lwIP's ACKs, its sender stalled, its reader with it, and the
+     window never opened. The output hook sends a bare ACK at the peer's right edge instead, as Linux's
+     `tcp_acceptable_seq` does.
+
+   `FipsdUstackLossRecoveryTest` covers the first two in process. The seam clamps the receiver's window to 64 bytes
+   from the first retransmission to the second, so the partial ACK holds the second hole back (without the repair the
+   transfer hangs every run); and it rewrites the receiver's ACKs to an old sequence number with a window that holds
+   one edge, which the sender must not pass (without the window rule it does, 9 runs in 10). The third needs a peer
+   that drops ACKs by sequence number, so the mixed run carries it: with all three, 30 of 30 runs at 1% loss passed
+   (9 of 30 failed with the queue order alone).
+
+4. **Held host datagrams (3231q).** A host datagram (port 256) for an established session goes only when routing has
+   a next hop for it now (`fipsd_dp_route_probe`, the same pick as `fipsd_dp_route`); otherwise it is held in the
+   destination's held queue behind a lookup, and every later one to that destination queues behind it. The queue
+   goes again in order when the lookup resolves, when the peer sends, on a new datagram once the route is back, or on
+   the tick; the first that still cannot go is held again at the front, the destination keeping its age. Held while a
+   lookup is out or routing is converging (upstream's `RoutingHold`: no peers, or under `routing_hold_ms`, 30 s,
+   since the first); otherwise refused at once. A datagram over the route's payload limit (the next hop's link MTU
+   under the learned path MTUs) is refused Too Big, also at release; one that cannot be held or ages out is refused
+   No Route. Each refusal is a `FIPSD_NOTICE_HOST_REFUSED` carrying the datagram, and the shim answers it with
+   ICMPv6 through `fipsd_ipv6_answer` (rate-limited by the mesh receiver's own limiters). Native datagrams are
+   unchanged.
+
+   *Qualified:* the check runs before the session AEAD. A route lost between it and the sealed packet's completion
+   (`fipsd_dp_result`: route, then link seal and transport send) still drops that datagram there, counted, without an
+   ICMP answer, and datagrams already in flight behind it are not recalled, so order can break only across that
+   window (one crypto round trip). Closing it needs the plaintext retained through both completions with a
+   dispatch-owned attempt id and an in-flight fence per destination; upstream's send is synchronous, so it has no
+   such window. Splitting an over-limit held datagram into IPv6 fragments at release (upstream's `outbound::split`)
+   is not done here: it is answered Too Big.
+
+**Numbers.** `fipsd_ustack_perf`, 32 MiB, median of 5, base `2e9de04f1` against this work (macOS M-series,
+Release; Linux arm64 VM, GCC Release):
+
+| mode | macOS base | macOS now | Linux base | Linux now |
+|---|---|---|---|---|
+| streams (many flows through one shim) | 57.7 Mbit/s, 267 rexmits, 198 refused | 790.0, 16 rexmits, 0 refused | 52.0, 294 rexmits, 228 refused | 390.4, 16 rexmits, 0 refused |
+| oneway | 531.2 | 524.2 | 440.3 | 441.2 |
+| both | 671-705 (3 interleaved) | 655-701 | 445.9 | 452.4 |
+
+The many-stream collapse was the shim's drops (`send_refused`) turning into lwIP retransmissions; the shim now parks
+instead (`send_parked` about 1,900 per run on macOS, 1,600 on Linux) and the single-flow modes are unchanged.
+`FipsdUstackLossRecoveryTest` (Release, macOS, 50 runs, 0 failures): three losses in one window recover in 0.046 s
+median (0.050 max) by NewReno, no RTO; the clamped partial ACK in 2.29 s (one RTO and its backoff, by
+construction); the held edge in 0.033 s with nothing sent past it. Mixed TUN/embedded run on Linux at 1% mesh loss,
+4 MiB each way: base 1 of 5 rounds aborted and kernel-to-embedded took 5-10 s; now 30 of 30 pass, kernel-to-embedded
+median 1.1 s (0.2-5.0 s).
+
+Tests: `FipsdIpv6ShimBackpressureTest` (a burst into a two-slot mailbox parks the reader; every datagram arrives
+once, none refused) and `...SaturateTest` (one-slot mailboxes, four-slot pipes, both hosts sending at once: no loss
+and no stalled direction, so no dispatcher waits on what it drains); `FipsdUstackBackpressureTest` (streams both ways
+through full pipes and mailboxes: every byte in order, nothing refused, a few retransmissions per stream, graceful
+drain); `FipsdUstackLossRecoveryTest` (above); `FipsdIpv6HeldOrderTest` (six datagrams held behind a lost route
+arrive in order; three aged out answered No Route in order, each quoting its packet; small/large/small across a
+smaller link answered Packet Too Big for the large one at the new limit, the small ones in order).
+
 ## Recommended design
 
 ```
@@ -353,7 +467,7 @@ userspace TCP over the IPv6 shim.**
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| Throughput variance in mixed mode (11–106 Mbit/s; `frames_out` well above the minimum, so retransmissions) on a loaded 2-vCPU VM | slow sessions under loss | measured ("Performance measurements"): the drop point is the shim's `send_refused` (nostrc-c65a5), recovery is lwIP's RTO (nostrc-o2xea); SACK and a larger TCP_WND wait on those (nostrc-rm89s) |
+| Throughput variance in mixed mode (11–106 Mbit/s; `frames_out` well above the minimum, so retransmissions) on a loaded 2-vCPU VM | slow sessions under loss | the shim and the stack push back instead of dropping, and lwIP recovers several losses per window without the RTO ("Back-pressure, loss recovery and held host datagrams"); SACK and a larger TCP_WND are the next measurement |
 | lwIP symbol namespace | link clashes in consumers (one already) | prefixed vendored build + hidden visibility in `libfipsnode` |
 | Graceful-stop correctness (findings 2–3) | truncated streams or hung peers at shutdown | quiesce semantics + pipe drain on shim stop; tests for FIN/TIME_WAIT/CLOSEPEND paths |
 | Process-global fiber scheduler | a host using libgo or wanting two nodes | document one node per process; `gof_init` coexistence test |
