@@ -10,6 +10,7 @@
 #include "host_os.h"
 #include "log.h"
 #include "node/handlers/internal.h"
+#include "node/status.h"
 #include "select.h"
 #include <libgo/fiber.h>
 #include <fips/proto/framing.h>
@@ -49,6 +50,8 @@ int fipsd_ipv6_decompress(const uint8_t *payload, size_t len, const uint8_t src[
 
 struct fipsd_ipv6_shim {
     fipsd_ipv6_shim_config cfg;
+    fipsd_subsystem sub;               /* with a pipe (fipsd_ipv6_shim_subsystem) */
+    bool pipe_attached;
     fipsd_runtime *rt;
     fipsd_ipv6_mesh_state state;
     fipsd_ipv6_queue *queue;
@@ -68,10 +71,13 @@ struct fipsd_ipv6_shim {
 };
 #define COUNT(s, field) atomic_fetch_add_explicit(&(s)->field, 1, memory_order_relaxed)
 static fips_instant now_of(fipsd_ipv6_shim *s) { return s->clock.now(s->clock.ctx); }
+static const char *host_name(const fipsd_ipv6_shim *s) { return s->cfg.pipe ? "pipe" : fipsd_tun_name(s->cfg.tun); }
+static int sub_start(fipsd_subsystem *self, fipsd_runtime *rt);
+static void sub_stop(fipsd_subsystem *self, fipsd_runtime *rt);
 
 fipsd_ipv6_shim *fipsd_ipv6_shim_create(const fipsd_ipv6_shim_config *cfg)
 {
-    if (!cfg || !cfg->tun || !cfg->handlers) { errno = EINVAL; return NULL; }
+    if (!cfg || !cfg->handlers || !cfg->tun == !cfg->pipe || (cfg->pipe && !cfg->node)) { errno = EINVAL; return NULL; }
     fipsd_ipv6_shim *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->cfg = *cfg; s->fd = -1;
@@ -91,7 +97,12 @@ fipsd_ipv6_shim *fipsd_ipv6_shim_create(const fipsd_ipv6_shim_config *cfg)
     (void)fipsd_ipv6_mesh_state_apply(&s->state, &seed, NULL);
     fipsd_ipv6_icmp_limiter_init(s->limiter);
     fipsd_ipv6_unreachable_bucket_init(&s->unreachable, now_of(s));
-    fipsd_tun_set_host_drops(cfg->tun, fipsd_ipv6_queue_counter(s->queue));
+    if (cfg->tun) fipsd_tun_set_host_drops(cfg->tun, fipsd_ipv6_queue_counter(s->queue));
+    else {
+        if (fipsd_ipv6_pipe_attach(cfg->pipe, fipsd_ipv6_queue_counter(s->queue)) < 0) { fipsd_ipv6_shim_destroy(s); errno = EBUSY; return NULL; }
+        s->pipe_attached = true;
+        s->sub = (fipsd_subsystem){.name = "ipv6-pipe", .start = sub_start, .stop = sub_stop, .user = s};
+    }
     return s;
 }
 void fipsd_ipv6_shim_destroy(fipsd_ipv6_shim *s)
@@ -99,6 +110,7 @@ void fipsd_ipv6_shim_destroy(fipsd_ipv6_shim *s)
     if (!s) return;
     (void)fipsd_ipv6_shim_stop(s);
     if (s->cfg.tun) fipsd_tun_set_host_drops(s->cfg.tun, NULL);
+    if (s->pipe_attached) fipsd_ipv6_pipe_detach(s->cfg.pipe);
     fipsd_ipv6_queue_destroy(s->queue);
     fipsd_ipv6_mesh_state_destroy(&s->state);
     if (s->stop) go_channel_unref(s->stop);
@@ -107,6 +119,7 @@ void fipsd_ipv6_shim_destroy(fipsd_ipv6_shim *s)
     free(s);
 }
 fipsd_ipv6_mesh_state *fipsd_ipv6_shim_state(fipsd_ipv6_shim *s) { return &s->state; }
+fipsd_subsystem *fipsd_ipv6_shim_subsystem(fipsd_ipv6_shim *s) { return s && s->cfg.pipe ? &s->sub : NULL; }
 fipsd_ipv6_host_link fipsd_ipv6_shim_host_link(fipsd_ipv6_shim *s) { return (fipsd_ipv6_host_link){&s->state}; }
 fipsd_ipv6_learned fipsd_ipv6_shim_learn(fipsd_ipv6_shim *s, const fips_node_addr *peer)
 { return fipsd_ipv6_mesh_state_learn(&s->state, peer); }
@@ -213,6 +226,27 @@ static void reader(void *arg)
     }
     (void)go_channel_send(s->done, s);
 }
+/* The pipe's reader: host packets off a channel instead of a descriptor. On
+ * stop it carries what the host queued before the pipe closed into the node
+ * (answers toward the host are refused by then), so a stop cannot strand a
+ * host's last segments the way a descriptor's unread frames are lost. */
+static void pipe_reader(void *arg)
+{
+    fipsd_ipv6_shim *s = arg;
+    GoChannel *outbound = fipsd_ipv6_pipe_outbound(s->cfg.pipe);
+    while (!go_channel_is_closed(s->stop)) {
+        void *v = NULL, *stop = NULL;
+        GoSelectCase cases[] = {{GO_SELECT_RECEIVE, outbound, NULL, &v}, {GO_SELECT_RECEIVE, s->stop, NULL, &stop}};
+        if (go_select(cases, 2) != 0 || !v) continue;
+        fipsd_ipv6_packet *p = v;
+        bool more = handle_tun_packet(s, p->bytes, p->len);
+        free(p);
+        if (!more) break;
+    }
+    fipsd_ipv6_packet *p;
+    while ((p = fipsd_ipv6_pipe_take_drain(s->cfg.pipe))) { (void)handle_tun_packet(s, p->bytes, p->len); free(p); }
+    (void)go_channel_send(s->done, s);
+}
 
 /* ---- writer: the bounded queue toward the host, SYNs clamped ---- */
 static void write_packet(fipsd_ipv6_shim *s, fipsd_ipv6_packet *p)
@@ -222,6 +256,13 @@ static void write_packet(fipsd_ipv6_shim *s, fipsd_ipv6_packet *p)
     if (fipsd_ipv6_clamp(p->bytes, p->len, fipsd_ipv6_mesh_state_ceiling(&s->state), &s->state.paths,
                          FIPSD_IPV6_REMOTE_SOURCE, &mss)) {
         COUNT(s, clamped_in); FIPSD_TRACE(MOD, "Clamped TCP MSS in inbound SYN packet to %u", mss);
+    }
+    if (s->cfg.pipe) {
+        /* The pipe owns the packet from here; a full pipe parks the writer, so
+         * the host queue behind it fills and counts host_drops, as a TUN does. */
+        if (fipsd_ipv6_pipe_write(s->cfg.pipe, p, s->stop) == 0) COUNT(s, written);
+        else COUNT(s, write_errors);
+        return;
     }
     if (fipsd_tun_write(s->cfg.tun, p->bytes, p->len) < 0) {
         int e = fipsd_io_errno();
@@ -311,28 +352,35 @@ int fipsd_ipv6_shim_start(fipsd_ipv6_shim *s, fipsd_runtime *rt)
 {
     if (!s || !rt) { errno = EINVAL; return -1; }
     if (s->running) return 0;
-    int fd = fipsd_tun_fd(s->cfg.tun);
-    if (fd < 0) { errno = ENODEV; return -1; }
-    if (gof_io_reset_fd(fd) != 0) return -1;
-    fips_ipv6_address our = fipsd_tun_address(s->cfg.tun);
+    fips_ipv6_address our;
+    if (s->cfg.pipe) {
+        our = fips_identity_address(fipsd_node_identity(fipsd_node_get_context(s->cfg.node)));
+    } else {
+        int fd = fipsd_tun_fd(s->cfg.tun);
+        if (fd < 0) { errno = ENODEV; return -1; }
+        if (gof_io_reset_fd(fd) != 0) return -1;
+        our = fipsd_tun_address(s->cfg.tun);
+        s->fd = fd;
+    }
     memcpy(s->our, our.bytes, 16);
-    s->fd = fd; s->rt = rt;
+    s->rt = rt;
     /* A fresh stop/done pair per run: the channels are consumed by a stop. */
     go_channel_unref(s->stop); go_channel_unref(s->done);
     s->stop = go_channel_create(1); s->done = go_channel_create(3);
     if (!s->stop || !s->done) return -1;
     fipsd_ipv6_queue_open(s->queue); /* a stop leaves it refusing sends */
+    if (s->cfg.pipe) fipsd_ipv6_pipe_open(s->cfg.pipe, s->our);
     s->running = true;
-    void (*fns[])(void *) = {reader, writer, mesh_rx};
+    void (*fns[])(void *) = {s->cfg.pipe ? pipe_reader : reader, writer, mesh_rx};
     for (unsigned i = 0; i < 3; ++i) {
         if (fipsd_runtime_spawn(rt, fns[i], s) != 0) { (void)fipsd_ipv6_shim_stop(s); fipsd_io_set_errno(EAGAIN); return -1; }
         ++s->fibers;
     }
     unsigned ipv6_mtu = fipsd_ipv6_mesh_state_ipv6_mtu(&s->state);
     unsigned mss_ceiling = fipsd_ipv6_mesh_state_ceiling(&s->state);
-    FIPSD_INFO(MOD, "IPv6 shim up on %s (ipv6 mtu %u, mss ceiling %u)", fipsd_tun_name(s->cfg.tun),
+    FIPSD_INFO(MOD, "IPv6 shim up on %s (ipv6 mtu %u, mss ceiling %u)", host_name(s),
         ipv6_mtu, mss_ceiling);
-    if (s->cfg.firewall_scope_check) {
+    if (s->cfg.firewall_scope_check && s->cfg.tun) {
         fipsd_ipv6_filter_classifier *c = fipsd_ipv6_filter_query();
         fipsd_ipv6_filter_warn_scope(c, fipsd_tun_name(s->cfg.tun));
         fipsd_ipv6_filter_destroy(c);
@@ -343,6 +391,13 @@ int fipsd_ipv6_shim_stop(fipsd_ipv6_shim *s)
 {
     if (!s || !s->running) return 0;
     s->running = false;
+    if (s->cfg.pipe) {
+        fipsd_ipv6_pipe_close(s->cfg.pipe); /* before the stop: the reader's drain ends */
+        go_channel_close(s->stop);
+        fipsd_ipv6_queue_close(s->queue);
+        join(s);
+        return 0;
+    }
     go_channel_close(s->stop);
     (void)gof_io_cancel_fd(s->fd);
     fipsd_ipv6_queue_close(s->queue);
@@ -351,3 +406,26 @@ int fipsd_ipv6_shim_stop(fipsd_ipv6_shim *s)
     s->fd = -1;
     return rc;
 }
+
+/* ---- the pipe's subsystem ---- */
+static void sub_drain(fipsd_subsystem *self, fipsd_runtime *rt)
+{
+    (void)rt;
+    if (fipsd_ipv6_shim_stop(self->user) < 0) FIPSD_WARN(MOD, "IPv6 shim stop: %s", strerror(fipsd_io_errno()));
+}
+static int sub_start(fipsd_subsystem *self, fipsd_runtime *rt)
+{
+    fipsd_ipv6_shim *s = self->user;
+    GoRefPtr ref = fipsd_node_status_load(fipsd_node_status_slot(s->cfg.node));
+    const fipsd_node_status *status = ref.ptr;
+    bool ready = status && status->ready;
+    go_refptr_release(&ref);
+    if (!ready) { FIPSD_WARN(MOD, "node not ready; IPv6 shim on pipe not started"); return 0; }
+    if (fipsd_ipv6_shim_start(s, rt) < 0) {
+        FIPSD_WARN(MOD, "IPv6 shim failed to start on pipe: %s", strerror(fipsd_io_errno()));
+        return 0;
+    }
+    (void)fipsd_runtime_set_drain(rt, self, sub_drain);
+    return 0;
+}
+static void sub_stop(fipsd_subsystem *self, fipsd_runtime *rt) { sub_drain(self, rt); }

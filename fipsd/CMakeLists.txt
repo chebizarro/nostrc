@@ -213,7 +213,8 @@ target_sources(fipsd_lib PRIVATE src/nostr/stun.c src/nostr/traversal_machine.c 
 target_sources(fipsd_lib PRIVATE
   src/ipv6/mtu.c src/ipv6/shim.c src/ipv6/exthdr.c src/ipv6/tcp_mss.c src/ipv6/mss.c
   src/ipv6/icmp_rate_limit.c src/ipv6/icmp.c src/ipv6/frag.c src/ipv6/queue.c src/ipv6/inbound.c
-  src/ipv6/outbound.c src/ipv6/link.c src/ipv6/listening.c src/ipv6/firewall_state.c)
+  src/ipv6/outbound.c src/ipv6/link.c src/ipv6/listening.c src/ipv6/firewall_state.c
+  src/ipv6/pipe.c)
 
 # Native datagram API (nostrc-9nxwk.4): the SOCK_SEQPACKET line-protocol
 # server, flow registry and SCM_RIGHTS hand-off inside the daemon, and
