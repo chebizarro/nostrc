@@ -97,13 +97,29 @@ static void ble_node_destroy(test_node *n)
 /* Notices race each other (a bloom filter may be accepted before the tree
  * change is noticed): wait for a set, in any order. */
 typedef struct expect { fipsd_notice_kind kind; const fips_node_addr *peer; bool seen; fipsd_node_notice *notice; } expect;
-static void await_set(test_node *n, expect *want, size_t count)
+/* A wait that expired: which step, what it still lacked, and every notice
+ * so far, so the failure names the missing event. */
+static void await_set_report(const test_node *n, const expect *want, size_t count, int line)
+{
+    fprintf(stderr, "test_ble_two_nodes.c:%d: node %s: no notice for %u ms; still waiting for:", line, n->name, NT_WAIT_MS);
+    for (size_t i = 0; i < count; ++i) {
+        if (want[i].seen) continue;
+        char peer[12] = "any";
+        if (want[i].peer) (void)fips_node_addr_short_hex(want[i].peer, peer, sizeof peer);
+        fprintf(stderr, " %s(peer %s)", nt_kind_name(want[i].kind), peer);
+    }
+    fprintf(stderr, "; BLE links connected %zu\n", (size_t)fipsd_ble_connected_count(n->transport));
+    nt_print_trace("notices before the expired wait");
+}
+#define await_set(n, want, count) await_set_at((n), (want), (count), __LINE__)
+static void await_set_at(test_node *n, expect *want, size_t count, int line)
 {
     GoChannel *c = fipsd_node_handlers_notices(n->h);
     for (size_t left = count; left;) {
         void *value = NULL;
         GoSelectCase cases[] = {{GO_SELECT_RECEIVE, c, NULL, &value}};
         GoSelectResult r = go_select_timeout(cases, 1, NT_WAIT_MS);
+        if (r.selected_case != 0 || !value) await_set_report(n, want, count, line);
         assert(r.selected_case == 0 && value);
         fipsd_node_notice *e = value; nt_record(n, e);
         bool kept = false;
