@@ -305,6 +305,33 @@ unchanged. `fips_bench_noise_aead` uses upstream's 64/1400-byte payloads and
 Version decision (nostrc-pwo3h.1): APIs fold into **0.1.0 Unreleased**; no
 published version/tag change.
 
+### Local AEAD backend checks
+
+Use a separate build directory per backend. Start with the
+[shared settings in UPSTREAM.md](UPSTREAM.md), including
+`-DGO_WARNINGS_AS_ERRORS=ON`. For the libsodium fallback, add
+`-DFIPS_AEAD_BACKEND=sodium`: on macOS use the Clang Debug settings with
+`-DGO_ENABLE_ASAN=ON -DGO_ENABLE_UBSAN=ON`; on Linux configure with
+`CC=gcc CXX=g++` and `-DCMAKE_BUILD_TYPE=Release`. Then run:
+
+```sh
+cmake --build build-sodium --target libfips-core/all
+ctest --test-dir build-sodium -R '^Fips(Core|Diff)' --no-tests=error --output-on-failure
+```
+
+For native Windows ARM64, configure in MSYS2 CLANGARM64 using the Windows
+job settings in [fips-ci.yml](../.github/workflows/fips-ci.yml), without
+overriding the default `FIPS_AEAD_BACKEND=openssl`. Keep CLANGARM64's DLLs on
+`PATH` and run:
+
+```sh
+cmake --build build --target fips_core_aead_test fips_core_aead_residue_test
+ctest --test-dir build -R '^FipsCoreAead(Residue)?Test$' --no-tests=error --output-on-failure
+```
+
+These checks qualify behavior, not performance. Re-measuring the 256-byte
+crossover with AVX2-enabled libsodium requires an x86_64 host.
+
 ## FMP wire and lifecycle
 
 `fips/proto/fmp/{wire,core,silent,limits,types,mod}.h` ports the pinned
