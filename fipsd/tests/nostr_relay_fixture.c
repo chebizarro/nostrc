@@ -12,6 +12,7 @@
 #include <nostr-filter.h>
 #include <nostr-kinds.h>
 #include <channel.h>
+#include <select.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +25,7 @@ struct relay {
     SoupServer *server;
     GPtrArray *clients;
     json_t *events;
+    GoChannel *refetch_req;
     char *url;
     bool hold_eose, reject_publish, nip11_unsupported;
     int reject_kind, reject_remaining, nip11_failures;
@@ -103,6 +105,8 @@ static void message_received(SoupWebsocketConnection *socket, SoupWebsocketDataT
     if (!strcmp(verb, "REQ")) {
         const char *id = json_string_value(json_array_get(frame, 1)); CHECK(id);
         CHECK(json_object_set(c->subscriptions, id, frame) == 0); backfill(c, id, frame);
+        if (json_integer_value(json_object_get(json_array_get(frame, 2), "limit")) == 1)
+            (void)go_channel_try_send(r->refetch_req, NULL);
     } else if (!strcmp(verb, "CLOSE")) {
         json_object_del(c->subscriptions, json_string_value(json_array_get(frame, 1)));
     } else if (!strcmp(verb, "EVENT") || !strcmp(verb, "AUTH")) {
@@ -187,9 +191,9 @@ static gboolean on_server(gpointer user)
     for (int i = 0; i < 2; ++i) if (q->relay_index < 0 || i == q->relay_index) {
         relay *r = &q->f->relays[i];
         switch (q->op) {
-        case INJECT: case SEED: {
+        case INJECT: case SEED: case SEED_FORGED: {
             json_t *e = json_loads(q->json, 0, NULL); CHECK(e); NostrEvent *parsed = parse_event(e);
-            CHECK(nostr_event_check_signature(parsed)); nostr_event_free(parsed);
+            CHECK(nostr_event_check_signature(parsed) == (q->op != SEED_FORGED)); nostr_event_free(parsed);
             CHECK(json_array_append(r->events, e) == 0);
             if (q->op == INJECT) broadcast(r, e, true);
             json_decref(e); break;
@@ -255,6 +259,7 @@ void fixture_call(fixture *f, operation op, int relay_index, const char *json)
 fixture *fixture_start(void)
 {
     fixture *f = calloc(1, sizeof(*f)); CHECK(f); f->context = g_main_context_new(); f->ready = go_channel_create(1);
+    for (size_t i = 0; i < 2; ++i) { f->relays[i].refetch_req = go_channel_create(1); CHECK(f->relays[i].refetch_req); }
     f->requests = go_channel_create(16); CHECK(f->requests && pipe(f->wake) == 0);
     f->loop = g_main_loop_new(f->context, FALSE); CHECK(pthread_create(&f->thread, NULL, serve, f) == 0);
     void *ready; CHECK(go_channel_receive(f->ready, &ready) == 0 && ready == f); return f;
@@ -291,9 +296,16 @@ void fixture_counts(fixture *f, size_t index, size_t *rejected, size_t *nip11)
     if (rejected) *rejected = q.rejected;
     if (nip11) *nip11 = q.nip11;
 }
+void fixture_wait_refetch_req(fixture *f, size_t index)
+{
+    CHECK(index < 2);
+    GoSelectCase req = {.op = GO_SELECT_RECEIVE, .chan = f->relays[index].refetch_req};
+    CHECK(go_select_timeout(&req, 1, 5000).selected_case == 0);
+}
 void fixture_destroy(fixture *f)
 {
     fixture_call(f, STOP, 0, NULL); CHECK(pthread_join(f->thread, NULL) == 0);
     close(f->wake[0]); close(f->wake[1]); go_channel_unref(f->requests);
+    for (size_t i = 0; i < 2; ++i) go_channel_unref(f->relays[i].refetch_req);
     g_main_loop_unref(f->loop); g_main_context_unref(f->context); go_channel_unref(f->ready); free(f);
 }

@@ -1,8 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 #include "nostr/runtime.h"
+#include "nostr/internal.h"
 #include "nostr/signal_gate.h"
 #include "nostr/signal_route.h"
 #include "host_os.h"
+#include "transport/presence.h"
+#include <arpa/inet.h>
+#include <netdb.h>
 #include <fips/identity/encoding.h>
 #include "nostr_relay_fixture.h"
 #include <select.h>
@@ -79,8 +83,60 @@ static char *advert(fips_identity *id, uint64_t at, const char *app)
     NostrEvent *e = NULL; CHECK(fipsd_nostr_advert_build(id, &a, app, at, 3600, &e) == FIPSD_NOSTR_OK);
     char *json = fipsd_nostr_event_json(e, true); CHECK(json); nostr_event_free(e); return json;
 }
+static char *forge(char *signed_json)
+{
+    json_t *e = json_loads(signed_json, 0, NULL); CHECK(e); free(signed_json);
+    const char *sig = json_string_value(json_object_get(e, "sig")); CHECK(sig && strlen(sig) == 128);
+    char tampered[129]; memcpy(tampered, sig, sizeof tampered);
+    tampered[0] = tampered[0] == '0' ? '1' : '0';
+    CHECK(json_object_set_new(e, "sig", json_string(tampered)) == 0);
+    char *out = json_dumps(e, JSON_COMPACT); CHECK(out); json_decref(e); return out;
+}
+static struct sockaddr_in dns_private, dns_public;
+static struct addrinfo dns_answers[3];
+static pthread_t dns_caller;
+static int synthetic_lookup(const char *host, const char *service, const struct addrinfo *hints,
+    struct addrinfo **answers)
+{
+    CHECK(!pthread_equal(pthread_self(), dns_caller)); /* libc work never runs on the caller */
+    CHECK(!service && hints->ai_socktype == SOCK_STREAM);
+    if (!strcmp(host, "private.example")) *answers = &dns_answers[2];
+    else { CHECK(!strcmp(host, "dial.example")); *answers = dns_answers; }
+    return 0;
+}
+static void synthetic_release(struct addrinfo *answers) { CHECK(answers == dns_answers || answers == &dns_answers[2]); }
+static void resolved_hostname(void)
+{
+    const fipsd_nostr_resolver fake = {synthetic_lookup, synthetic_release};
+    dns_caller = pthread_self();
+    dns_private.sin_family = dns_public.sin_family = AF_INET;
+    CHECK(inet_pton(AF_INET, "10.1.2.3", &dns_private.sin_addr) == 1);
+    CHECK(inet_pton(AF_INET, "8.8.4.4", &dns_public.sin_addr) == 1);
+    dns_answers[0] = (struct addrinfo){.ai_family = AF_INET, .ai_addrlen = sizeof dns_private,
+        .ai_addr = (struct sockaddr *)&dns_private};
+    dns_answers[1] = (struct addrinfo){.ai_family = AF_INET, .ai_addrlen = sizeof dns_public,
+        .ai_addr = (struct sockaddr *)&dns_public};
+    dns_answers[2] = dns_answers[0];
+    dns_answers[0].ai_next = &dns_answers[1];
+    fips_transport_addr target = {0};
+    CHECK(!fipsd_nostr_open_hostname("private.example:2121", AF_INET, SOCK_STREAM,
+        fipsd_transport_now_ms() + 250, &fake, &target));
+    CHECK(fipsd_nostr_open_hostname("dial.example:2121", AF_INET, SOCK_STREAM,
+        fipsd_transport_now_ms() + 250, &fake, &target));
+    const char *text; size_t size;
+    CHECK(fips_transport_addr_as_str(&target, &text, &size) == FIPS_OK);
+    CHECK(size == strlen("8.8.4.4:2121") && !memcmp(text, "8.8.4.4:2121", size));
+}
 static void pure(void)
 {
+    fn_sweep sweep = {0};
+    CHECK(!fn_sweep_take(&sweep, 999999)); /* no elapsed time substitutes for EOSE */
+    fn_sweep_eose(&sweep, 100, 5000);
+    fn_sweep_eose(&sweep, 200, 5000);
+    CHECK(sweep.due == 5100 && !fn_sweep_take(&sweep, 5099));
+    CHECK(fn_sweep_take(&sweep, 5100));
+    fn_sweep_eose(&sweep, 5200, 5000); /* reconnect cannot re-arm startup */
+    CHECK(!fn_sweep_take(&sweep, 10200));
     fipsd_signal_gate g; fipsd_signal_gate_init(&g, 100);
     for (int i = 0; i < 20; ++i) CHECK(fipsd_signal_gate_admit(&g, false, 100) == FIPSD_SIGNAL_ADMIT);
     CHECK(fipsd_signal_gate_admit(&g, false, 100) == FIPSD_SIGNAL_SHED_SHARED);
@@ -214,30 +270,42 @@ static void nip11_ladder(fips_identity *me)
 static bool pending_dial(void *user, const char *key, const fipsd_nostr_advert *a, bool sweep)
 {
     observer *o = user; CHECK(a->endpoint_count == 1 && a->created_at); atomic_fetch_add(&o->dials, 1);
-    notify(o, DIAL, true, sweep, key); return false; /* handed to the node, not yet taken */
+    (void)key; notify(o, DIAL, true, sweep, a->event_id); return false; /* handed to the node, not yet taken */
 }
 static void overlay_feedback(fips_identity *me, fips_identity *them)
 {
-    fixture *f = fixture_start();
+    fixture *f = fixture_start(); fixture_call(f, HOLD_EOSE, 1, NULL);
     char key[65]; fips_xonly_pubkey pk = fips_identity_pubkey(them); sodium_bin2hex(key, sizeof key, pk.bytes, 32);
     char *old = advert(them, now_ms() / 1000 - 10, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, SEED, -1, old); free(old);
-    char yaml[1024]; snprintf(yaml, sizeof yaml, "node:\n  rendezvous:\n    nostr:\n      enabled: true\n      policy: open\n      advertise: false\n      advert_relays: ['%s']\n      dm_relays: ['%s']\n", fixture_url(f, 0), fixture_url(f, 0));
+    char yaml[1024]; snprintf(yaml, sizeof yaml, "node:\n  rendezvous:\n    nostr:\n      enabled: true\n      policy: open\n      advertise: false\n      startup_sweep_delay_secs: 0\n      advert_relays: ['%s', '%s']\n      dm_relays: ['%s']\n", fixture_url(f, 0), fixture_url(f, 1), fixture_url(f, 0));
     fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(config);
     observer o = {.notices = go_channel_create(256)};
     fipsd_rendezvous_driver driver = {.user = &o, .dial_candidate = pending_dial, .local_advert = local,
-        .boundary = boundary, .publish_result = published, .refetch_result = fetched};
+        .advert_cached = cached, .boundary = boundary, .publish_result = published, .refetch_result = fetched};
     fipsd_nostr_runtime *r = fipsd_nostr_runtime_create(config, me, NULL, driver); CHECK(r); fipsd_config_free(config);
     fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.handle_signals = false; rc.workers = 2;
     fipsd_runtime *host = fipsd_runtime_create(&rc); CHECK(host);
     CHECK(fipsd_runtime_register(host, fipsd_nostr_runtime_subsystem(r)) == 0 && fipsd_runtime_start(host) == 0);
-    CHECK(wait_text(&o, DIAL, 1, key).ok);                 /* EOSE catch-up: the startup sweep */
-    CHECK(fipsd_nostr_runtime_overlay_result(r, key, false, "no overlay budget"));
+    notice first = wait_notice(&o, DIAL, 1); CHECK(first.ok && strlen(first.text) == 64);
+    CHECK(!wait_notice(&o, CACHED, -1).ok); /* E1 from history */
+    CHECK(fipsd_nostr_runtime_overlay_result(r, key, first.text, false, "no overlay budget"));
     CHECK(fipsd_nostr_runtime_reoffer(r, 1));
-    CHECK(wait_text(&o, DIAL, 0, key).ok);                 /* re-offered, not as a sweep */
-    CHECK(fipsd_nostr_runtime_overlay_result(r, key, true, "enqueued"));
+    CHECK(wait_text(&o, DIAL, 0, first.text).ok);
+
+    char *newer = advert(them, now_ms() / 1000, FIPSD_NOSTR_IDENTIFIER);
+    fixture_call(f, INJECT, 1, newer); free(newer);
+    CHECK(!wait_notice(&o, CACHED, -1).ok); /* E2 arrives before relay 1's EOSE */
+    CHECK(atomic_load(&o.dials) == 2);
+    CHECK(fipsd_nostr_runtime_overlay_result(r, key, first.text, true, "enqueued late"));
+    CHECK(fipsd_nostr_runtime_refetch(r, key)); /* FIFO after the obsolete ACK */
+    fixture_wait_refetch_req(f, 1);
+    fixture_call(f, RELEASE_EOSE, 1, NULL);
+    notice second = wait_notice(&o, DIAL, 0); CHECK(second.ok && strcmp(second.text, first.text));
+    CHECK(wait_notice(&o, FETCHED, -1).value == FIPSD_REFETCH_SAME_ADVERT);
+    CHECK(fipsd_nostr_runtime_overlay_result(r, key, second.text, true, "enqueued"));
     CHECK(fipsd_nostr_runtime_reoffer(r, 1));
     CHECK(fipsd_nostr_runtime_refetch(r, key)); (void)wait_notice(&o, FETCHED, -1); /* FIFO barrier */
-    CHECK(atomic_load(&o.dials) == 2);                     /* delivered: not offered again */
+    CHECK(atomic_load(&o.dials) == 3);
     fipsd_runtime_shutdown(host); CHECK(fipsd_runtime_run(host) == FIPSD_RUN_OK);
     fipsd_runtime_destroy(host); fipsd_nostr_runtime_destroy(r); fixture_destroy(f);
     void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);
@@ -255,9 +323,11 @@ static void offer_policy(fips_identity *me, fips_identity *them, const char *pol
         "node: {rendezvous: {nostr: {enabled: true, policy: %s, advert_relays: ['%s'], dm_relays: ['%s'], stun_servers: ['stun.example.com:3478']}}}\n"
         "peers: [{npub: '%s', %s}]\n", policy, fixture_url(f, 0), fixture_url(f, 0), npub, peer_settings);
     fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(config);
+    GoSwap *configs = go_swap_create(config, fipsd_config_free); CHECK(configs);
+    fipsd_node *node = fipsd_node_create(configs, NULL); CHECK(node);
     observer o = {.notices = go_channel_create(256)};
     fipsd_rendezvous_driver driver = {.user = &o, .traversal_offer = offer, .signal_admission = admission, .boundary = boundary};
-    fipsd_nostr_runtime *r = fipsd_nostr_runtime_create(config, me, NULL, driver); CHECK(r); fipsd_config_free(config);
+    fipsd_nostr_runtime *r = fipsd_nostr_runtime_create(config, me, fipsd_node_get_context(node), driver); CHECK(r);
     fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.handle_signals = false; rc.workers = 2;
     fipsd_runtime *host = fipsd_runtime_create(&rc); CHECK(host);
     CHECK(fipsd_runtime_register(host, fipsd_nostr_runtime_subsystem(r)) == 0 && fipsd_runtime_start(host) == 0);
@@ -267,20 +337,35 @@ static void offer_policy(fips_identity *me, fips_identity *them, const char *pol
     fipsd_nostr_traversal p = {.issued_at = now_ms(), .expires_at = now_ms() + 120000};
     strcpy(p.sender_npub, npub);
     CHECK(fips_identity_npub(me, p.recipient_npub, sizeof p.recipient_npub) == FIPS_IDENTITY_OK);
-    strcpy(p.session_id, "policy"); strcpy(p.nonce, "policy-nonce");
-    NostrEvent *e; CHECK(fipsd_nostr_traversal_build(them, key, &p, now_ms() / 1000, 120, &e) == FIPSD_NOSTR_OK);
-    char *json = fipsd_nostr_event_json(e, true); CHECK(json); fixture_call(f, INJECT, 0, json); free(json); nostr_event_free(e);
-    CHECK(wait_text(&o, ADMISSION, -1, p.session_id).ok == expect_admitted);
-    if (expect_admitted) CHECK(wait_text(&o, OFFERED, -1, p.session_id).ok);
+    unsigned want_offers = 0;
+    for (unsigned i = 0; i < (strcmp(policy, "open") ? 3u : 1u); ++i) {
+        if (i == 1) {
+            fipsd_config *updated = fipsd_config_parse("peers: []", strlen("peers: []"), NULL); CHECK(updated);
+            CHECK(go_swap_store(configs, updated)); /* remove */
+        } else if (i == 2) {
+            snprintf(yaml, sizeof yaml, "node: {rendezvous: {nostr: {enabled: true}}}\n"
+                "peers: [{npub: '%s', addresses: [{transport: udp, addr: nat}]}]\n", npub);
+            fipsd_config *updated = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(updated);
+            CHECK(go_swap_store(configs, updated)); /* add via UDP NAT */
+        }
+        snprintf(p.session_id, sizeof p.session_id, "policy-%u", i);
+        snprintf(p.nonce, sizeof p.nonce, "policy-nonce-%u", i);
+        NostrEvent *e; CHECK(fipsd_nostr_traversal_build(them, key, &p, now_ms() / 1000, 120, &e) == FIPSD_NOSTR_OK);
+        char *json = fipsd_nostr_event_json(e, true); CHECK(json); fixture_call(f, INJECT, 0, json); free(json); nostr_event_free(e);
+        bool want = i == 0 ? expect_admitted : i == 2;
+        CHECK(wait_text(&o, ADMISSION, -1, p.session_id).ok == want);
+        if (want) { ++want_offers; CHECK(wait_text(&o, OFFERED, -1, p.session_id).ok); }
+    }
     fipsd_runtime_shutdown(host); CHECK(fipsd_runtime_run(host) == FIPSD_RUN_OK);
-    CHECK(atomic_load(&o.offers) == (unsigned)expect_admitted);
+    CHECK(atomic_load(&o.offers) == want_offers);
     fipsd_runtime_destroy(host); fipsd_nostr_runtime_destroy(r); fixture_destroy(f);
+    fipsd_node_destroy(node); go_swap_free(configs);
     void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);
 }
 
 int main(void)
 {
-    CHECK(sodium_init() >= 0); pure();
+    CHECK(sodium_init() >= 0); pure(); resolved_hostname();
     fixture *f = fixture_start();
     fixture_call(f, HOLD_EOSE, -1, NULL);
     fips_secp *secp; CHECK(fips_identity_init_secp(fipsd_host_os_entropy(), &secp) == FIPS_IDENTITY_OK);
@@ -291,7 +376,7 @@ int main(void)
     char key[65], mine[65]; sodium_bin2hex(key, sizeof(key), their_key.bytes, 32); sodium_bin2hex(mine, sizeof(mine), my_key.bytes, 32);
     uint64_t at = now_ms() / 1000;
     char *old = advert(them, at - 10, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, SEED, -1, old); free(old);
-    char yaml[2048]; snprintf(yaml, sizeof(yaml), "node:\n  rendezvous:\n    nostr:\n      enabled: true\n      policy: open\n      seen_sessions_max_entries: 2\n      advert_relays: ['%s', '%s']\n      dm_relays: ['%s', '%s']\n", fixture_url(f, 0), fixture_url(f, 1), fixture_url(f, 0), fixture_url(f, 1));
+    char yaml[2048]; snprintf(yaml, sizeof(yaml), "node:\n  rendezvous:\n    nostr:\n      enabled: true\n      policy: open\n      seen_sessions_max_entries: 2\n      startup_sweep_delay_secs: 1\n      advert_relays: ['%s', '%s']\n      dm_relays: ['%s', '%s']\n", fixture_url(f, 0), fixture_url(f, 1), fixture_url(f, 0), fixture_url(f, 1));
     fipsd_config_log log = {0}; fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), &log); CHECK(config); fipsd_config_log_clear(&log);
     observer o = {.notices = go_channel_create(256)};
     fipsd_rendezvous_driver driver = {.user = &o, .dial_candidate = dial, .local_advert = local,
@@ -302,13 +387,17 @@ int main(void)
     fipsd_runtime *host = fipsd_runtime_create(&rc); CHECK(host);
     CHECK(fipsd_runtime_register(host, fipsd_nostr_runtime_subsystem(r)) == 0 && fipsd_runtime_start(host) == 0);
     CHECK(!wait_notice(&o, CACHED, -1).ok); CHECK(atomic_load(&o.dials) == 0);
+    uint64_t released_at = mono_ms();
     fixture_call(f, RELEASE_EOSE, -1, NULL);
-    CHECK(wait_notice(&o, DIAL, -1).ok);
+    notice swept = wait_notice(&o, DIAL, -1);
+    CHECK(swept.ok && swept.at >= released_at + 1000);
     CHECK(wait_notice(&o, BOUNDARY, -1).ok);
     CHECK(wait_notice(&o, PUBLISHED, NOSTR_KIND_FIPS_OVERLAY_ADVERT).ok);
     CHECK(wait_notice(&o, BOUNDARY, -1).ok);
     CHECK(atomic_load(&o.dials) == 1); /* identical history at two relays */
-    char *newer = advert(them, at - 5, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, SEED, -1, newer); free(newer);
+    char *newer = advert(them, at - 5, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, SEED, 0, newer); free(newer);
+    char *forged = forge(advert(them, at - 1, FIPSD_NOSTR_IDENTIFIER));
+    fixture_call(f, SEED_FORGED, 1, forged);
     CHECK(fipsd_nostr_runtime_refetch(r, key)); CHECK(wait_notice(&o, FETCHED, -1).value == FIPSD_REFETCH_REFRESHED);
     CHECK(fipsd_nostr_runtime_refetch(r, key)); CHECK(wait_notice(&o, FETCHED, -1).value == FIPSD_REFETCH_SAME_ADVERT);
     char *live = advert(them, at, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, INJECT, -1, live); free(live);
@@ -322,7 +411,9 @@ int main(void)
     fixture_call(f, DISCONNECT, 0, NULL); CHECK(!wait_notice(&o, BOUNDARY, -1).ok);
     do { resumed = wait_notice(&o, BOUNDARY, -1); } while (!resumed.ok || strcmp(resumed.text, fixture_url(f, 0)));
     CHECK(atomic_load(&o.dials) == 2);
-    fixture_call(f, CLEAR, -1, NULL); CHECK(fipsd_nostr_runtime_refetch(r, key)); CHECK(wait_notice(&o, FETCHED, -1).value == FIPSD_REFETCH_EVICTED);
+    fixture_call(f, CLEAR, -1, NULL); fixture_call(f, SEED_FORGED, 1, forged); free(forged);
+    CHECK(fipsd_nostr_runtime_refetch(r, key)); CHECK(wait_notice(&o, FETCHED, -1).value == FIPSD_REFETCH_EVICTED);
+    fixture_call(f, CLEAR, -1, NULL);
     char *wrong = advert(them, at + 1, "other-overlay"); fixture_call(f, SEED, -1, wrong); free(wrong);
     CHECK(fipsd_nostr_runtime_refetch(r, key)); CHECK(wait_notice(&o, FETCHED, -1).value == FIPSD_REFETCH_SKIPPED);
     for (int i = 0; i < 3; ++i) {

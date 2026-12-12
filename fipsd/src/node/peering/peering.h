@@ -201,4 +201,7 @@ bool fipsd_peering_unroutable_ip(int family, const uint8_t ip[16]);
  * IP literal the rule accepts (C resolves no host name on the rendezvous
  * thread; upstream resolves for at most 250 ms and dials the numeric result). */
 bool fipsd_peering_open_dial_admits(const char *endpoint);
+struct addrinfo;
+/* Copy the first admitted answer into a numeric transport address. */
+bool fipsd_peering_open_dial_select(const struct addrinfo *, int family, uint16_t port, fips_transport_addr *);
 #endif

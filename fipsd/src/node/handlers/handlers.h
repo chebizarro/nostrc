@@ -159,8 +159,9 @@ bool fipsd_node_overlay_accepted(fipsd_node_overlay_outcome);
 const char *fipsd_node_overlay_outcome_name(fipsd_node_overlay_outcome);
 typedef struct fipsd_node_overlay_feedback {
     void *user;
-    void (*outcome)(void *, const fips_peer_identity *author, fipsd_node_overlay_outcome);
+    void (*outcome)(void *, const fips_peer_identity *author, const char *event_id, fipsd_node_overlay_outcome);
     bool (*reoffer)(void *, size_t room);
+    char event_id[65]; /* copied with this advert command */
 } fipsd_node_overlay_feedback;
 int fipsd_node_handlers_overlay_advert(fipsd_node_handlers *h, const fips_peer_identity *peer,
     uint64_t created_at_secs, bool sweep, const fipsd_node_overlay_endpoint *endpoints, size_t count,

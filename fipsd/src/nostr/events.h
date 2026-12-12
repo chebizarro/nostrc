@@ -11,6 +11,7 @@
 /* Host safety ceilings, not limits claimed by the upstream wire schema. */
 #define FIPSD_NOSTR_EVENT_MAX 65536
 #define FIPSD_NOSTR_BODY_MAX 16384
+#define FIPSD_NOSTR_ADVERT_BODY_MAX 8192
 #define FIPSD_NOSTR_ENDPOINTS_MAX 32
 #define FIPSD_NOSTR_RELAYS_MAX 16
 #define FIPSD_NOSTR_STUN_MAX 8

@@ -4,9 +4,14 @@
 #include "nostr/runtime.h"
 #include "nostr/traversal_io.h"
 #include "transport/tcp/tcp.h"
+#include "transport/presence.h"
 #include "transport/tor/tor.h"
 #include "transport/udp/udp.h"
 #include <select.h>
+#include <ctype.h>
+#include <netdb.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sodium.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,15 +49,94 @@ bool fipsd_nostr_node_driver_admits(const fipsd_nostr_endpoint *e, bool held)
 {
     return held || e->transport == FIPSD_NOSTR_TOR || !strcasecmp(e->addr, "nat") || fipsd_peering_open_dial_admits(e->addr);
 }
+/* A DNS answer has a 250 ms budget per advert, not per endpoint. The
+ * blocking executor's submit waits for libc with no cancellation/deadline
+ * and can run synchronously. Use a bounded pair of independent OS jobs here:
+ * the caller can abandon the wait, and late jobs own no node/runtime state. */
+enum { DIAL_DNS_MS = 250, DIAL_DNS_JOBS = 2 };
+static atomic_uint dial_dns_jobs;
+typedef struct {
+    GoChannel *done;
+    atomic_uint refs;
+    char host[FIPSD_NOSTR_ADDR_MAX + 1];
+    int family, socktype;
+    uint16_t port;
+    bool ok;
+    fips_transport_addr address;
+    fipsd_nostr_resolver resolver;
+} dial_lookup;
+static void lookup_release(dial_lookup *q)
+{
+    if (atomic_fetch_sub(&q->refs, 1) == 1) { go_channel_unref(q->done); free(q); }
+}
+static void *dial_resolve(void *arg)
+{
+    dial_lookup *q = arg;
+    struct addrinfo hints = {.ai_family = q->family, .ai_socktype = q->socktype};
+    struct addrinfo *answers = NULL;
+    if (q->resolver.lookup(q->host, NULL, &hints, &answers) == 0) {
+        q->ok = fipsd_peering_open_dial_select(answers, q->family, q->port, &q->address);
+        q->resolver.release(answers);
+    }
+    (void)go_channel_try_send(q->done, NULL);
+    lookup_release(q);
+    atomic_fetch_sub(&dial_dns_jobs, 1);
+    return NULL;
+}
+bool fipsd_nostr_open_hostname(const char *text, int family, int socktype, uint64_t deadline,
+    const fipsd_nostr_resolver *resolver, fips_transport_addr *out)
+{
+    if (!text || !out || (resolver && (!resolver->lookup || !resolver->release))) return false;
+    const char *colon = strchr(text, ':');
+    if (!colon || colon == text || (size_t)(colon - text) > FIPSD_NOSTR_ADDR_MAX) return false;
+    /* The signed advert already passed hostname syntax screening. Do not
+     * submit rejected IP literals (including bracketed v6) to DNS. */
+    for (const char *p = text; p < colon; ++p)
+        if (!isalnum((unsigned char)*p) && *p != '.' && *p != '-' && *p != '_') return false;
+    char *end;
+    unsigned long port = strtoul(colon + 1, &end, 10);
+    if (!port || port > UINT16_MAX || *end || fipsd_transport_now_ms() >= deadline) return false;
+    unsigned active = atomic_load(&dial_dns_jobs);
+    do {
+        if (active >= DIAL_DNS_JOBS) return false;
+    } while (!atomic_compare_exchange_weak(&dial_dns_jobs, &active, active + 1));
+
+    dial_lookup *q = calloc(1, sizeof(*q));
+    if (!q) goto fail;
+    q->done = go_channel_create(1);
+    if (!q->done) { free(q); goto fail; }
+    memcpy(q->host, text, (size_t)(colon - text));
+    atomic_init(&q->refs, 2);
+    q->family = family; q->socktype = socktype; q->port = (uint16_t)port;
+    q->resolver = resolver ? *resolver : (fipsd_nostr_resolver){getaddrinfo, freeaddrinfo};
+    pthread_attr_t attr;
+    int rc = pthread_attr_init(&attr);
+    if (!rc) {
+        rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_t worker;
+        if (!rc) rc = pthread_create(&worker, &attr, dial_resolve, q);
+        pthread_attr_destroy(&attr);
+    }
+    if (rc) { lookup_release(q); lookup_release(q); goto fail; }
+    uint64_t now = fipsd_transport_now_ms();
+    GoSelectCase wait = {.op = GO_SELECT_RECEIVE, .chan = q->done};
+    bool ok = now < deadline && go_select_timeout(&wait, 1, deadline - now).selected_case == 0 && fipsd_transport_now_ms() <= deadline && q->ok;
+    if (ok) *out = q->address;
+    lookup_release(q);
+    return ok;
+fail:
+    atomic_fetch_sub(&dial_dns_jobs, 1);
+    return false;
+}
 /* The node's answer to an open-discovery advert, on its dispatcher fiber:
  * forwarded to the rendezvous actor's mailbox, never blocking. A lost answer
  * leaves the advert undelivered, so the next catch-up offers it again. */
-static void overlay_outcome(void *user, const fips_peer_identity *author, fipsd_node_overlay_outcome o)
+static void overlay_outcome(void *user, const fips_peer_identity *author, const char *event_id, fipsd_node_overlay_outcome o)
 {
     fipsd_nostr_node_driver *d = user;
     char hex[65];
     sodium_bin2hex(hex, sizeof hex, author->pubkey.bytes, sizeof author->pubkey.bytes);
-    if (!d->adverts || !fipsd_nostr_runtime_overlay_result(d->adverts->runtime, hex,
+    if (!d->adverts || !fipsd_nostr_runtime_overlay_result(d->adverts->runtime, hex, event_id,
             fipsd_node_overlay_accepted(o), fipsd_node_overlay_outcome_name(o)))
         FIPSD_DEBUG("nostr", "advert from %.16s: overlay answer not delivered (rendezvous mailbox full)", hex);
 }
@@ -88,6 +172,7 @@ static bool dial(void *user, const char *hex, const fipsd_nostr_advert *advert, 
      * undelivered here until the node answers that it took it. */
     fipsd_node_overlay_endpoint open[FIPSD_NODE_OVERLAY_ENDPOINTS];
     size_t opens = 0;
+    uint64_t dns_deadline = fipsd_transport_now_ms() + DIAL_DNS_MS;
     for (size_t i = 0; i < advert->endpoint_count; ++i) {
         const fipsd_nostr_endpoint *e = &advert->endpoints[i];
         if (!strcasecmp(e->addr, "nat")) {
@@ -97,20 +182,31 @@ static bool dial(void *user, const char *hex, const fipsd_nostr_advert *advert, 
                 open[opens++] = (fipsd_node_overlay_endpoint){.traverse = traverse_open_advert, .traverse_user = d};
             continue;
         }
-        if (!fipsd_nostr_node_driver_admits(e, held)) {
-            FIPSD_DEBUG("nostr", "advert from %.16s: open-discovery endpoint not dialled", hex); continue;
-        }
+        bool dial_as_given = fipsd_nostr_node_driver_admits(e, held);
         const char *type = e->transport == FIPSD_NOSTR_UDP ? "udp" : e->transport == FIPSD_NOSTR_TCP ? "tcp" : "tor";
         for (size_t j = 0; j < d->transports->count; ++j) {
             fipsd_transport *t = d->transports->items[j]; fips_transport_addr addr;
             if (strcmp(t->type, type) || !t->auto_connect) continue;
-            if (fips_transport_addr_from_string(e->addr, strlen(e->addr), &addr) != FIPS_OK) continue;
+            if (!held && opens == FIPSD_NODE_OVERLAY_ENDPOINTS) break;
+            if (dial_as_given) {
+                if (fips_transport_addr_from_string(e->addr, strlen(e->addr), &addr) != FIPS_OK) continue;
+            } else {
+                int family = AF_UNSPEC;
+                if (e->transport == FIPSD_NOSTR_UDP) {
+                    fips_transport_addr bound;
+                    if (!fipsd_udp_address(t, &bound) || !bound.len) continue;
+                    family = bound.bytes[0] == '[' ? AF_INET6 : AF_INET;
+                }
+                if (!fipsd_nostr_open_hostname(e->addr, family, e->transport == FIPSD_NOSTR_UDP ? SOCK_DGRAM : SOCK_STREAM,
+                        dns_deadline, NULL, &addr)) continue;
+            }
             if (held) queued |= fipsd_node_handlers_connect(d->handlers, &peer, t->id, &addr) == 0;
             else if (opens < FIPSD_NODE_OVERLAY_ENDPOINTS) open[opens++] = (fipsd_node_overlay_endpoint){.transport = t->id, .addr = addr};
         }
     }
     if (opens) {
         fipsd_node_overlay_feedback feedback = {.user = d, .outcome = overlay_outcome, .reoffer = overlay_reoffer};
+        memcpy(feedback.event_id, advert->event_id, sizeof feedback.event_id);
         if (fipsd_node_handlers_overlay_advert(d->handlers, &peer, advert->created_at, sweep, open, opens, &feedback))
             FIPSD_DEBUG("nostr", "advert from %.16s: node mailbox full, offered again at the next catch-up", hex);
     }

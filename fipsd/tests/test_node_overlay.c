@@ -30,9 +30,9 @@ static const char *yaml_b =
 enum { OUTCOME = 1 << 16, REOFFER = 2 << 16, TRAVERSE = 3 << 16, PEER_B = 1, PEER_C = 2 };
 static GoChannel *events;
 static fips_node_addr addr_b, addr_c;
-static void outcome(void *user, const fips_peer_identity *author, fipsd_node_overlay_outcome o)
+static void outcome(void *user, const fips_peer_identity *author, const char *event_id, fipsd_node_overlay_outcome o)
 {
-    (void)user;
+    (void)user; (void)event_id;
     uintptr_t who = !memcmp(author->node_addr.bytes, addr_b.bytes, 16) ? PEER_B :
         !memcmp(author->node_addr.bytes, addr_c.bytes, 16) ? PEER_C : 0;
     assert(go_channel_try_send(events, (void *)(uintptr_t)(OUTCOME | who << 8 | (uintptr_t)o)) == 0);

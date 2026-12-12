@@ -57,10 +57,20 @@ typedef struct {
     fips_transport_addr local_addr, remote_addr;
 } fipsd_established_traversal;
 /* Dial-time vetting (upstream node/peering/vet.rs): whether the advert dial
- * may use endpoint e. held: a configured or tracked author, dialled as given
+ * may use endpoint e as given. held: a configured or tracked author, dialled as given
  * (Provenance::Held); otherwise open discovery (OpenAdvert), whose UDP/TCP
- * endpoints are dialled only at an IP literal the unroutable rule admits. */
+ * endpoints use a numeric literal admitted by the unroutable rule, or a
+ * separately resolved and vetted numeric target. */
 bool fipsd_nostr_node_driver_admits(const fipsd_nostr_endpoint *e, bool held);
+struct addrinfo;
+typedef struct {
+    int (*lookup)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+    void (*release)(struct addrinfo *);
+} fipsd_nostr_resolver;
+/* Zero dependency on node state; a late lookup retains only its own inputs.
+ * Resolver functions (if injected) must live through their return. */
+bool fipsd_nostr_open_hostname(const char *, int family, int socktype, uint64_t deadline_ms,
+    const fipsd_nostr_resolver *, fips_transport_addr *);
 bool fipsd_nostr_node_driver_established(fipsd_nostr_node_driver *, const fipsd_established_traversal *);
 fipsd_rendezvous_driver fipsd_nostr_node_driver_init(fipsd_nostr_node_driver *, const fipsd_node_context *,
     fipsd_node_handlers *, const fipsd_transport_registry *);
