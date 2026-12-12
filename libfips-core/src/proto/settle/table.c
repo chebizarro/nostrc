@@ -65,10 +65,19 @@ static fips_status reject(context *c,const fips_node_addr *peer,const fips_settl
     OUT(o,FIPS_SETTLE_OUT_REJECT); o->has_peer=peer!=NULL; if (peer) o->peer=*peer;
     o->has_source=source!=NULL; if (source) o->source=*source; o->denial=denial; o->refusal=refusal; return FIPS_OK;
 }
+#ifdef FIPS_TEST_HOOKS
+/* fips_settle_table_test_upstream (table.h): test builds only. */
+static _Thread_local bool upstream_only;
+void fips_settle_table_test_upstream(bool on) { upstream_only=on; }
+#define UPSTREAM_ONLY upstream_only
+#else
+#define UPSTREAM_ONLY false
+#endif
 /* C-local H1 memory (table.h): a FIFO ring in the arena, so it commits and
  * aborts with the step. Insertion never fails; it overwrites the oldest. */
 static void remember(fips_settle_table_state *s,const fips_node_addr *peer,const uint8_t *value,size_t length,const fips_instant *until)
 {
+    if (UPSTREAM_ONLY) return;
     fips_settle_retirements *r=&s->retired;
     if (!until) for (size_t i=0;i<FIPS_SETTLE_RETIRED_MAX;++i) {
         const fips_settle_retired *e=&r->slots[i];
@@ -90,6 +99,7 @@ static void retire_epoch(context *c,const fips_node_addr *peer,bool was_held,con
 /* Whether a held peer's msg1 is one the H1 memory refuses, and as what. */
 static fips_settle_refusal remembered(context *c,const fips_settle_read *read)
 {
+    if (UPSTREAM_ONLY) return FIPS_SETTLE_GATE_ACCEPT;
     if (!held(c->s,&read->peer) && !SETTLE_FAULT(RetiredRefusesUnheld)) return FIPS_SETTLE_GATE_ACCEPT;
     for (size_t i=0;i<FIPS_SETTLE_RETIRED_MAX;++i) {
         const fips_settle_retired *e=&c->s->retired.slots[i];

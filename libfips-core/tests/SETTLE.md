@@ -17,19 +17,23 @@ handshake legs/answers/resends/deadlines/lease ownership, restart gates
 bar), input/output vocabulary, production table arbitration, the production
 join adapter, the independent model history/judge, test-only parity
 vocabulary/schedules/trace machinery, the 181-name fault catalog with 128
-applicable core guard mutations (plus 10 C-local H1-memory mutations), bounded C explorers (`FipsSettleExplore`) and
-C source fences (`FipsSettleStructure`). World/joint/legacy simulators and
-alternative candidate policies are **not implemented**; see the boundaries
-below. No fipsd integration (qtpj9, Q), hosted CI, live networking or full
-settlement convergence is claimed. `nostrc-f12v2.8` tracks the remaining
-explicitly unported qualification. Pinned upstream specs are in
+applicable core guard mutations (plus 10 C-local H1-memory mutations), bounded C explorers (`FipsSettleExplore`),
+C source fences (`FipsSettleStructure`) and the world replay
+(`FipsDiffSettleWorld*`, below): upstream's world, joint, legacy and
+simulation harnesses run unmodified at the pin as the oracle, and C replays
+every core table operation and every distinct model transition they make.
+Those harnesses are not translated to C, and upstream's alternative candidate
+policies are not implemented; see the boundaries below. No fipsd integration
+(qtpj9, Q), hosted CI, live networking or full settlement convergence is
+claimed. `nostrc-f12v2.8` tracks the qualification. Pinned upstream specs are in
 `src/proto/settle/upstream/`, verbatim, and are not a claim that every upstream
 rule is implemented in this subset.
 
 The complete inventory below lists **422 Rust test functions in 36 files** at
-the pin, including feature-gated slow tests: **262 ported, 25 covered-by,
-135 not ported** (64 JOINT, 56 WORLD, 11 LEGACY, 2 MUTATION, 1 STRUCTURE and
-the 181-name meta-sweep). Covered-by is a many-to-many behavioral mapping, not
+the pin, including feature-gated slow tests: **293 ported, 25 covered-by,
+104 not ported** (64 JOINT, 24 HARNESS, 12 LEGACY, 2 MUTATION, 1 STRUCTURE
+and the 181-name meta-sweep). Wave 27 ended at 262 ported, 25 covered-by
+and 135 not ported; the world replay ported 31 of the 56 WORLD rows. Covered-by is a many-to-many behavioral mapping, not
 a claim that every original assertion/helper was translated. Attribute-line
 numbers identify the pinned sources. The raw count excludes the string literal
 `"#[test]"` in `tests/mod.rs`'s own scanner.
@@ -132,8 +136,8 @@ Join adds native tests of real IK start/stop, refused foreign-key shifts,
 carry/renewal, lease returns and both option-slot flags.
 `test_settle_composed.c` drives table outputs through real C join, rekey and
 path slots in both multipath modes. Rekey/path sources are compiled directly
-into the test executables for TSan. This is C-local lifecycle qualification,
-not upstream's one-node `Drive`, named comparison histories or world shell.
+into the test executables for TSan. This is C-local lifecycle qualification. Upstream's one-node `Drive` and
+its named comparison histories (`tests/cmp.rs`) are world-replayed.
 
 Parity checks parser/round-trip/core-override rows, all 46 immutable shared
 schedules, the unshared-start explanations and derived rekey/path settings.
@@ -165,6 +169,89 @@ owner draining. Join fuzzing builds each `fips_path_output` as a typed host
 value. `FipsFuzzSettleRegression` replays the hosted-CI UBSan crash
 `corpus/fips_fuzz_settle/crash-5b340d5e…` with `halt_on_error=1`; the
 `every-input` seed reaches every input kind.
+
+## World replay (`FipsDiffSettleWorld*`, `tests/tools/run_settle_world.py`)
+
+Upstream's world, party, starts, drive, shadow, comparison, oracle, joint
+and legacy harnesses (about 19,000 lines of Rust under `tests/`) are used as
+the oracle rather than translated, as the table and model traces are.
+`tools/fips-vectors/scripts/capture-settle-worlds.sh` applies the reviewed
+test-only recorder
+`tools/fips-vectors/upstream-patches/<pin>-settle-capture.patch` to a
+disposable checkout at the pin. There it first runs upstream's guard
+meta-sweep with the recorder off (181 rows, 2 rekey rows, 276 tests, each red
+under its switch and green with none). Then it runs every test under
+`proto::settle::tests` except the meta-sweep, twice, with the recorder on. It
+requires every test to pass and the two runs to be byte-identical, and writes
+`vectors/settle-world/settle-world.jsonl.gz`.
+
+The recorder (`tests/capture.rs` in the patch) changes no behaviour:
+
+- Defaulted `cfg(test)` hooks on the `Flow` trait, overridden only for `Ik`,
+  observe `Table::new`, `step`, `poll`, `reap_leg` and `close`. A wrapper of
+  `Judge::step`, and `Judge::new`, observe the reference model. It is off
+  unless `FIPS_SETTLE_CAPTURE_DIR` is set, and stays off under
+  `FIPS_SETTLE_FAULTS` or `FIPS_SETTLE_CANDIDATE`.
+- The capture id it adds to `Table` compares equal and prints as nothing,
+  so world digests and equality are unchanged. Every upstream test passes
+  with the recorder on and with it off.
+- Before each operation, the table's state is checked against the one
+  recorded after its previous operation. A test that changed a table by
+  another route (a planter) would be refused rather than replayed wrongly;
+  none does. Tables running a candidate rule (`Table::under`) are excluded
+  and counted.
+- Each table operation records its input, its ordered outputs, and the first
+  128 bits of the SHA-256 of its complete public state view, as compact
+  sorted-key JSON. That view is the `FipsDiffSettle` table snapshot: records,
+  index, held, legs, gates, redials and wake.
+- The reference judge is a pure function of its public state (every field
+  is in the snapshot). So each distinct transition is recorded once, as
+  (pre-state, event) → (judgment, post-state digest), and so is each distinct
+  judge built.
+
+`fips_diff_settle --world` replays them:
+
+- tables, in operation order, with each output compared in full and each
+  state by digest;
+- each judge built, by digest;
+- each transition, loaded from its pre-state (the round trip is checked
+  against the snapshot), stepped, and compared.
+
+The C-local H1 memory is turned off for the replay by the
+`FIPS_TEST_HOOKS`-only `fips_settle_table_test_upstream`, and any
+`RETIRED`/`COOLING` Reject is still refused. With it on, exactly one history
+differs: at row 27 of
+`regress::a_replayed_msg1_that_promoted_an_unheard_peering_stays_refused`,
+the replayed msg1 is refused before classification (`Reject`, no source,
+Gate `RETIRED`), where upstream refuses it as a Restart at the heard floor.
+That is the qtpj9.12 contract, not a divergence.
+
+The fixture holds:
+
+- 249,314 table operations in 124 table groups (a test's operations, cut where
+  none of its tables is live);
+- 93,437 distinct model transitions, from 8,281,677 model steps;
+- 7 judge builds.
+
+It is 5.5 MB gzipped. The runner checks the header (pin, family, generator,
+counts). It splits table groups across six shards by weight and model
+records by position, and requires `fips_diff_settle` to report exactly the
+records it was sent. `FipsDiffSettleWorldSelfTest` requires nine planted
+corruptions of a real slice to be refused: the pin, the family, a table
+digest, table outputs, a short group, a judge digest, a transition digest,
+transition outputs and a transition pre-state.
+
+An open-loop replay is equivalent to running these worlds on the C core, up
+to the public state view compared. The worlds are deterministic and reach
+the core only through these operations and those reads, so identical outputs
+and state at every step give identical inputs at the next. The worlds' own
+transports, parties, oracle predicates, digests and shrinker are Rust test
+machinery. Their tests are dispositioned HARNESS below: each passes at the
+pin in the capture run, and the core and model histories it drives are
+replayed. Under the joint harness, upstream's rekey and path machines run
+over the test-only stub IK profile. C replays only the settlement core
+there; its rekey and path machines are qualified by their own vectors
+(`REKEY.md`, `PATH.md`).
 
 ## Explorers (`FipsSettleExplore`, `tests/explore_settle.c`)
 
@@ -209,10 +296,19 @@ its own, the explorer kills 19 of the 128 mutations.
 
 ## Not-ported reasons
 
-- **WORLD**: deterministic transports/nodes, starts, simulation, regression,
-  shadow and comparison infrastructure are not ported. The table explorer
-  drives the production table through a C shell, but it is not upstream's
-  world: it has no transport timing, node parity or convergence claim.
+- **HARNESS**: the test checks upstream's Rust test machinery itself: the
+  deterministic world and transports, an oracle predicate, the shadow
+  comparison, an explorer's or the simulation's replay, digest or shrinker,
+  the joint harness's stub names or machine composition, or a fence of the
+  joint harness sources. C does not port that machinery; it runs upstream as
+  the oracle of the world replay. Each such test passes at the pin in the
+  capture run, its guards are killed by the meta-sweep the capture runs
+  first, and any core or model history it drives is replayed.
+- **LEGACY** (model of a release): the test checks upstream's Rust model of
+  the deployed `master` (or `maint`) node, a release C does not ship. Any
+  reference-model steps beside it are replayed. Deployed 0.5.x interop is
+  qualified through upstream's proto/rekey legacy models
+  (`FipsDiffRekeyLegacy`).
 - **JOINT**: the joint explorers/oracles compose settlement, rekey/FMP/FSP,
   multipath and ordered effects. C's composed lifecycle test and explorers do
   not qualify that composition. Joint-source fences need joint sources.
@@ -283,6 +379,19 @@ ctest --test-dir "$BUILD" --output-on-failure \
 cmake --build "$BUILD" --target fips_fuzz_settle -j4
 UBSAN_OPTIONS=halt_on_error=1 "$BUILD/libfips-core/fuzz/fips_fuzz_settle" "$CORPUS" \
   -max_total_time=60 -max_len=4096
+```
+
+The world replay (wave 30) ran in the same configurations, as
+`FipsDiffSettleWorldShard1of6`–`6of6` and `FipsDiffSettleWorldSelfTest`
+(labels `fips-diff`). Its fixture was captured, and can be checked, with:
+
+```sh
+CARGO_HOME=~/.cargo "$SRC/tools/fips-vectors/scripts/capture-settle-worlds.sh" \
+  /absolute/fips-checkout-holding-the-pin "$SCRATCH/settle-world.jsonl.gz"
+cmp "$SRC/libfips-core/tests/vectors/settle-world/settle-world.jsonl.gz" "$SCRATCH/settle-world.jsonl.gz"
+python3 -I "$SRC/libfips-core/tests/tools/run_settle_world.py" \
+  --runner "$BUILD/libfips-core/tests/diff/fips_diff_settle" \
+  --vectors "$SRC/libfips-core/tests/vectors/settle-world/settle-world.jsonl.gz" --shard 1/1
 ```
 
 The vectors were regenerated by the registered exporter at the full-SHA pin,
@@ -440,15 +549,15 @@ Local VM/host evidence is not hosted CI acceptance.
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `the_core_agrees_with_the_model_on_every_model_table_history` (L639) | not ported | WORLD (see boundary above) |
-| `a_held_peers_reachability_reads_the_bundles_active_path_not_the_cores_record` (L670) | not ported | WORLD (see boundary above) |
-| `every_named_difference_from_the_model_still_differs` (L776) | not ported | WORLD (see boundary above) |
+| `the_core_agrees_with_the_model_on_every_model_table_history` (L639) | ported | World replay (`FipsDiffSettleWorld*`): 926 core table operations and 376 model steps, outputs and state digests compared. |
+| `a_held_peers_reachability_reads_the_bundles_active_path_not_the_cores_record` (L670) | ported | World replay (`FipsDiffSettleWorld*`): 20 core table operations, outputs and state digests compared. |
+| `every_named_difference_from_the_model_still_differs` (L776) | ported | World replay (`FipsDiffSettleWorld*`): 180 core table operations and 86 model steps, outputs and state digests compared. |
 
 ### `tests/explore.rs`
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `a_replayed_path_rebuilds_the_same_world` (L402) | not ported | WORLD (see boundary above) |
+| `a_replayed_path_rebuilds_the_same_world` (L402) | not ported | HARNESS: checks the explorer's path replay and digest, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 50559 model steps are replayed. |
 
 ### `tests/faults.rs`
 
@@ -700,12 +809,12 @@ Local VM/host evidence is not hosted CI acceptance.
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `right_link_fires_when_both_ends_of_a_crossing_settle_on_the_larger_nodes_dial` (L547) | not ported | WORLD (see boundary above) |
-| `one_session_fires_on_complementary_indices_with_no_fresh_frame` (L570) | not ported | WORLD (see boundary above) |
-| `a_crossing_on_the_connection_oriented_transport_with_its_frames_lost_leaves_every_connection_in_use` (L588) | not ported | WORLD (see boundary above) |
-| `classified_fires_on_a_refusal_the_model_does_not_make` (L624) | not ported | WORLD (see boundary above) |
-| `a_split_of_another_cause_on_a_shaped_path_is_not_exempt` (L711) | not ported | WORLD (see boundary above) |
-| `the_split_a_shape_left_is_exempt_after_both_ends_rekey` (L769) | not ported | WORLD (see boundary above) |
+| `right_link_fires_when_both_ends_of_a_crossing_settle_on_the_larger_nodes_dial` (L547) | not ported | HARNESS: checks a settlement-property oracle predicate, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
+| `one_session_fires_on_complementary_indices_with_no_fresh_frame` (L570) | not ported | HARNESS: checks a settlement-property oracle predicate, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
+| `a_crossing_on_the_connection_oriented_transport_with_its_frames_lost_leaves_every_connection_in_use` (L588) | ported | World replay (`FipsDiffSettleWorld*`): 79 core table operations, outputs and state digests compared. |
+| `classified_fires_on_a_refusal_the_model_does_not_make` (L624) | not ported | HARNESS: checks a settlement-property oracle predicate, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 2 model steps are replayed. |
+| `a_split_of_another_cause_on_a_shaped_path_is_not_exempt` (L711) | not ported | HARNESS: checks a settlement-property oracle predicate, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
+| `the_split_a_shape_left_is_exempt_after_both_ends_rekey` (L769) | not ported | HARNESS: checks a settlement-property oracle predicate, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
 
 ### `tests/parity.rs`
 
@@ -721,56 +830,56 @@ Local VM/host evidence is not hosted CI acceptance.
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `after_a_late_second_dial_answered_in_order_both_ends_hold_one_session_larger_dialer` (L97) | not ported | WORLD (see boundary above) |
-| `after_a_late_second_dial_answered_in_order_both_ends_hold_one_session_smaller_dialer` (L102) | not ported | WORLD (see boundary above) |
-| `after_a_late_second_dial_answered_in_the_other_order_the_link_dead_timer_and_the_redial_settle_one_session_within_a_heal_larger_dialer` (L158) | not ported | WORLD (see boundary above) |
-| `after_a_late_second_dial_answered_in_the_other_order_the_link_dead_timer_and_the_redial_settle_one_session_within_a_heal_smaller_dialer` (L164) | not ported | WORLD (see boundary above) |
-| `after_a_dial_on_the_peers_aged_link_the_peer_answers_the_larger_nodes_rekey` (L294) | not ported | WORLD (see boundary above) |
-| `after_a_dial_on_the_peers_young_link_the_peer_answers_the_larger_nodes_rekey` (L305) | not ported | WORLD (see boundary above) |
-| `a_removed_peers_link_leaves_no_entry_in_the_address_index` (L381) | not ported | WORLD (see boundary above) |
-| `a_crossing_over_two_transports_settles_on_one_session` (L400) | not ported | WORLD (see boundary above) |
-| `a_crossing_moves_the_smaller_node_with_a_reset_and_keeps_the_maps` (L406) | not ported | WORLD (see boundary above) |
-| `a_stored_answer_whose_send_failed_installs_at_the_resend` (L412) | not ported | WORLD (see boundary above) |
-| `a_restart_dial_inside_the_heard_floor_is_judged_on_one_clock` (L428) | not ported | WORLD (see boundary above) |
-| `a_replayed_msg1_that_promoted_an_unheard_peering_stays_refused` (L434) | not ported | WORLD (see boundary above) |
-| `an_own_dial_answered_from_a_restarted_peer_replaces_the_stale_session` (L481) | not ported | WORLD (see boundary above) |
-| `a_second_restart_inside_the_dampener_interval_is_refused` (L513) | not ported | WORLD (see boundary above) |
-| `a_deployed_releases_late_second_dial_on_another_transport_leaves_one_session_smaller_dialer` (L631) | not ported | WORLD (see boundary above) |
-| `a_deployed_releases_late_second_dial_on_another_transport_leaves_one_session_larger_dialer` (L636) | not ported | WORLD (see boundary above) |
+| `after_a_late_second_dial_answered_in_order_both_ends_hold_one_session_larger_dialer` (L97) | ported | World replay (`FipsDiffSettleWorld*`): 51 core table operations, outputs and state digests compared. |
+| `after_a_late_second_dial_answered_in_order_both_ends_hold_one_session_smaller_dialer` (L102) | ported | World replay (`FipsDiffSettleWorld*`): 51 core table operations, outputs and state digests compared. |
+| `after_a_late_second_dial_answered_in_the_other_order_the_link_dead_timer_and_the_redial_settle_one_session_within_a_heal_larger_dialer` (L158) | ported | World replay (`FipsDiffSettleWorld*`): 60 core table operations and 31 model steps, outputs and state digests compared. |
+| `after_a_late_second_dial_answered_in_the_other_order_the_link_dead_timer_and_the_redial_settle_one_session_within_a_heal_smaller_dialer` (L164) | ported | World replay (`FipsDiffSettleWorld*`): 60 core table operations and 31 model steps, outputs and state digests compared. |
+| `after_a_dial_on_the_peers_aged_link_the_peer_answers_the_larger_nodes_rekey` (L294) | ported | World replay (`FipsDiffSettleWorld*`): 38 core table operations, outputs and state digests compared. |
+| `after_a_dial_on_the_peers_young_link_the_peer_answers_the_larger_nodes_rekey` (L305) | ported | World replay (`FipsDiffSettleWorld*`): 56 core table operations, outputs and state digests compared. |
+| `a_removed_peers_link_leaves_no_entry_in_the_address_index` (L381) | ported | World replay (`FipsDiffSettleWorld*`): 19 core table operations and 11 model steps, outputs and state digests compared. |
+| `a_crossing_over_two_transports_settles_on_one_session` (L400) | ported | World replay (`FipsDiffSettleWorld*`): 87 core table operations and 75 model steps, outputs and state digests compared. |
+| `a_crossing_moves_the_smaller_node_with_a_reset_and_keeps_the_maps` (L406) | ported | World replay (`FipsDiffSettleWorld*`): 85 core table operations and 65 model steps, outputs and state digests compared. |
+| `a_stored_answer_whose_send_failed_installs_at_the_resend` (L412) | ported | World replay (`FipsDiffSettleWorld*`): 89 core table operations and 61 model steps, outputs and state digests compared. |
+| `a_restart_dial_inside_the_heard_floor_is_judged_on_one_clock` (L428) | ported | World replay (`FipsDiffSettleWorld*`): 81 core table operations and 74 model steps, outputs and state digests compared. |
+| `a_replayed_msg1_that_promoted_an_unheard_peering_stays_refused` (L434) | ported | World replay (`FipsDiffSettleWorld*`): 32 core table operations, outputs and state digests compared. |
+| `an_own_dial_answered_from_a_restarted_peer_replaces_the_stale_session` (L481) | ported | World replay (`FipsDiffSettleWorld*`): 30 core table operations, outputs and state digests compared. |
+| `a_second_restart_inside_the_dampener_interval_is_refused` (L513) | ported | World replay (`FipsDiffSettleWorld*`): 43 core table operations, outputs and state digests compared. |
+| `a_deployed_releases_late_second_dial_on_another_transport_leaves_one_session_smaller_dialer` (L631) | ported | World replay (`FipsDiffSettleWorld*`): 30 core table operations, outputs and state digests compared. |
+| `a_deployed_releases_late_second_dial_on_another_transport_leaves_one_session_larger_dialer` (L636) | ported | World replay (`FipsDiffSettleWorld*`): 30 core table operations, outputs and state digests compared. |
 
 ### `tests/shadow.rs`
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `a_msg1_on_a_proven_pair_is_compared_as_on_the_link_and_a_refusal_there_still_reds` (L549) | not ported | WORLD (see boundary above) |
-| `a_frame_under_the_drained_session_counts_as_heard_at_the_next_gate` (L622) | not ported | WORLD (see boundary above) |
-| `a_redial_over_a_connection_opened_again_is_compared_with_the_address_open` (L680) | not ported | WORLD (see boundary above) |
-| `a_deployed_releases_refusal_of_a_redial_is_named_and_a_redialing_nodes_is_a_difference` (L736) | not ported | WORLD (see boundary above) |
-| `the_late_dial_resync_closes_what_the_model_closes_when_its_fallback_is_dropped` (L765) | not ported | WORLD (see boundary above) |
+| `a_msg1_on_a_proven_pair_is_compared_as_on_the_link_and_a_refusal_there_still_reds` (L549) | not ported | HARNESS: checks the shadow comparison of a node with the model, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 45 model steps are replayed. |
+| `a_frame_under_the_drained_session_counts_as_heard_at_the_next_gate` (L622) | not ported | HARNESS: checks the shadow comparison of a node with the model, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 6 model steps are replayed. |
+| `a_redial_over_a_connection_opened_again_is_compared_with_the_address_open` (L680) | not ported | HARNESS: checks the shadow comparison of a node with the model, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 9 model steps are replayed. |
+| `a_deployed_releases_refusal_of_a_redial_is_named_and_a_redialing_nodes_is_a_difference` (L736) | not ported | HARNESS: checks the shadow comparison of a node with the model, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 12 model steps are replayed. |
+| `the_late_dial_resync_closes_what_the_model_closes_when_its_fallback_is_dropped` (L765) | not ported | HARNESS: checks the shadow comparison of a node with the model, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 6 model steps are replayed. |
 
 ### `tests/shapes.rs`
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `a_stale_frame_moves_a_late_dialer_back_onto_the_session_its_peer_dropped` (L97) | not ported | WORLD (see boundary above) |
-| `a_late_msg1_from_the_peers_previous_life_is_held_as_a_leg_and_parts_nothing` (L121) | not ported | WORLD (see boundary above) |
-| `a_replayed_msg1_from_the_peers_previous_life_is_held_as_a_leg_and_parts_nothing` (L133) | not ported | WORLD (see boundary above) |
-| `observed_a_restarted_node_installed_from_the_peers_rekey_is_parted_by_its_late_crossing_dial` (L146) | not ported | WORLD (see boundary above) |
-| `each_starts_own_script_shows_only_the_shape_it_carries` (L185) | not ported | WORLD (see boundary above) |
-| `the_late_second_dial_and_the_dial_on_the_aged_link_show_their_shapes_in_the_current_and_deployed_node` (L203) | not ported | WORLD (see boundary above) |
+| `a_stale_frame_moves_a_late_dialer_back_onto_the_session_its_peer_dropped` (L97) | ported | World replay (`FipsDiffSettleWorld*`): 116 model steps, outputs and state digests compared. |
+| `a_late_msg1_from_the_peers_previous_life_is_held_as_a_leg_and_parts_nothing` (L121) | ported | World replay (`FipsDiffSettleWorld*`): 38 model steps, outputs and state digests compared. |
+| `a_replayed_msg1_from_the_peers_previous_life_is_held_as_a_leg_and_parts_nothing` (L133) | ported | World replay (`FipsDiffSettleWorld*`): 38 model steps, outputs and state digests compared. |
+| `observed_a_restarted_node_installed_from_the_peers_rekey_is_parted_by_its_late_crossing_dial` (L146) | ported | World replay (`FipsDiffSettleWorld*`): 138 model steps, outputs and state digests compared. |
+| `each_starts_own_script_shows_only_the_shape_it_carries` (L185) | ported | World replay (`FipsDiffSettleWorld*`): 1097 core table operations and 703 model steps, outputs and state digests compared. |
+| `the_late_second_dial_and_the_dial_on_the_aged_link_show_their_shapes_in_the_current_and_deployed_node` (L203) | not ported | LEGACY: checks upstream's Rust model of the deployed `master` (or `maint`) node, a release C does not ship; it makes no core or model call. Deployed 0.5.x interop is qualified through upstream's proto/rekey legacy models (`FipsDiffRekeyLegacy`). |
 
 ### `tests/sim.rs`
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `seeded_faulty_runs_on_the_connectionless_transport_keep_the_properties_and_heal` (L525) | not ported | WORLD (see boundary above) |
-| `seeded_faulty_runs_on_the_connection_oriented_transport_keep_the_properties_and_heal` (L530) | not ported | WORLD (see boundary above) |
-| `seeded_faulty_runs_on_ble_keep_the_properties_and_heal` (L535) | not ported | WORLD (see boundary above) |
-| `seeded_faulty_runs_on_two_transports_keep_the_properties_and_heal` (L540) | not ported | WORLD (see boundary above) |
-| `seeded_runs_that_reached_a_resynced_difference_keep_the_properties_and_heal` (L558) | not ported | WORLD (see boundary above) |
-| `seeded_clean_runs_on_every_transport_model_keep_the_properties_and_heal` (L565) | not ported | WORLD (see boundary above) |
-| `a_seeded_run_replays_byte_identically_from_its_seed_and_from_its_schedule` (L572) | not ported | WORLD (see boundary above) |
-| `a_planted_failing_run_shrinks_to_its_cause` (L614) | not ported | WORLD (see boundary above) |
+| `seeded_faulty_runs_on_the_connectionless_transport_keep_the_properties_and_heal` (L525) | ported | World replay (`FipsDiffSettleWorld*`): 14746 core table operations and 762882 model steps, outputs and state digests compared. |
+| `seeded_faulty_runs_on_the_connection_oriented_transport_keep_the_properties_and_heal` (L530) | ported | World replay (`FipsDiffSettleWorld*`): 17804 core table operations and 1059222 model steps, outputs and state digests compared. |
+| `seeded_faulty_runs_on_ble_keep_the_properties_and_heal` (L535) | ported | World replay (`FipsDiffSettleWorld*`): 19260 core table operations and 1168291 model steps, outputs and state digests compared. |
+| `seeded_faulty_runs_on_two_transports_keep_the_properties_and_heal` (L540) | ported | World replay (`FipsDiffSettleWorld*`): 15688 core table operations and 826143 model steps, outputs and state digests compared. |
+| `seeded_runs_that_reached_a_resynced_difference_keep_the_properties_and_heal` (L558) | ported | World replay (`FipsDiffSettleWorld*`): 1202 core table operations and 77034 model steps, outputs and state digests compared. |
+| `seeded_clean_runs_on_every_transport_model_keep_the_properties_and_heal` (L565) | ported | World replay (`FipsDiffSettleWorld*`): 52956 core table operations and 3283123 model steps, outputs and state digests compared. |
+| `a_seeded_run_replays_byte_identically_from_its_seed_and_from_its_schedule` (L572) | not ported | HARNESS: checks the simulation's seed and schedule replay, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 6822 core table operations and 409566 model steps are replayed. |
+| `a_planted_failing_run_shrinks_to_its_cause` (L614) | not ported | HARNESS: checks the simulation's shrinker, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 1195 core table operations are replayed. |
 
 ### `tests/table.rs`
 
@@ -912,14 +1021,14 @@ Local VM/host evidence is not hosted CI acceptance.
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `a_frame_opens_only_under_a_session_the_receiver_holds` (L1504) | not ported | WORLD (see boundary above) |
-| `two_orders_of_commuting_sends_reach_one_key` (L1582) | not ported | WORLD (see boundary above) |
-| `a_party_holding_a_session_sends_a_heartbeat_at_each_heartbeat_wake` (L1598) | not ported | WORLD (see boundary above) |
-| `a_connection_oriented_reply_goes_on_the_arrival_connection` (L1625) | not ported | WORLD (see boundary above) |
-| `an_eof_reaches_the_far_end` (L1658) | not ported | WORLD (see boundary above) |
-| `a_ble_link_holds_one_connection_per_pair` (L1683) | not ported | WORLD (see boundary above) |
-| `a_dial_inside_the_connect_window_sends_nothing_until_it_connects` (L1703) | not ported | WORLD (see boundary above) |
-| `what_is_in_flight_is_lost_when_the_clock_moves_and_when_its_receiver_restarts` (L1728) | not ported | WORLD (see boundary above) |
-| `a_dialer_inside_its_connect_window_is_told_when_the_acceptor_restarts` (L1759) | not ported | WORLD (see boundary above) |
-| `an_inbound_connection_whose_msg1_was_refused_is_closed_at_the_handshake_timeout` (L1783) | not ported | WORLD (see boundary above) |
-| `a_replacement_of_an_unheard_peering_over_another_connection_closes_the_replaced_links_connection` (L1835) | not ported | WORLD (see boundary above) |
+| `a_frame_opens_only_under_a_session_the_receiver_holds` (L1504) | not ported | HARNESS: checks upstream's deterministic world and transports, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
+| `two_orders_of_commuting_sends_reach_one_key` (L1582) | not ported | HARNESS: checks upstream's deterministic world and transports, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
+| `a_party_holding_a_session_sends_a_heartbeat_at_each_heartbeat_wake` (L1598) | not ported | HARNESS: checks upstream's deterministic world and transports, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 13 model steps are replayed. |
+| `a_connection_oriented_reply_goes_on_the_arrival_connection` (L1625) | not ported | HARNESS: checks upstream's deterministic world and transports, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 2 model steps are replayed. |
+| `an_eof_reaches_the_far_end` (L1658) | not ported | HARNESS: checks upstream's deterministic world and transports, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 9 model steps are replayed. |
+| `a_ble_link_holds_one_connection_per_pair` (L1683) | not ported | HARNESS: checks upstream's deterministic world and transports, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 2 model steps are replayed. |
+| `a_dial_inside_the_connect_window_sends_nothing_until_it_connects` (L1703) | not ported | HARNESS: checks upstream's deterministic world and transports, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 1 model steps are replayed. |
+| `what_is_in_flight_is_lost_when_the_clock_moves_and_when_its_receiver_restarts` (L1728) | not ported | HARNESS: checks upstream's deterministic world and transports, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 2 model steps are replayed. |
+| `a_dialer_inside_its_connect_window_is_told_when_the_acceptor_restarts` (L1759) | not ported | HARNESS: checks upstream's deterministic world and transports, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
+| `an_inbound_connection_whose_msg1_was_refused_is_closed_at_the_handshake_timeout` (L1783) | not ported | HARNESS: checks upstream's deterministic world and transports, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 12 model steps are replayed. |
+| `a_replacement_of_an_unheard_peering_over_another_connection_closes_the_replaced_links_connection` (L1835) | not ported | HARNESS: checks upstream's deterministic world and transports, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 17 core table operations and 3 model steps are replayed. |

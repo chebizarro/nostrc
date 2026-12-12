@@ -108,4 +108,31 @@ add_test(NAME FipsDiffSettle COMMAND fips_diff_settle)
 set_tests_properties(FipsDiffSettle PROPERTIES TIMEOUT 30 LABELS "fips;diff;fips-diff")
 nostrc_describe_test(FipsDiffSettle OWNER libfips-core TARGETS fips_diff_settle
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/../vectors/settle.json")
+# The pinned upstream settlement worlds (nostrc-f12v2.8): every core table
+# operation and distinct model transition of upstream's world, joint, legacy
+# and simulation tests, captured by tools/fips-vectors/scripts/
+# capture-settle-worlds.sh. Whole table groups are split across strided
+# shards by weight, so each fits a slow TSan runner's budget.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(FIPS_SETTLE_WORLD_SHARDS 6)
+foreach(shard RANGE 1 ${FIPS_SETTLE_WORLD_SHARDS})
+  set(name FipsDiffSettleWorldShard${shard}of${FIPS_SETTLE_WORLD_SHARDS})
+  add_test(NAME ${name} COMMAND "${Python3_EXECUTABLE}" -I
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tools/run_settle_world.py"
+    --runner "$<TARGET_FILE:fips_diff_settle>"
+    --vectors "${CMAKE_CURRENT_SOURCE_DIR}/../vectors/settle-world/settle-world.jsonl.gz"
+    --shard ${shard}/${FIPS_SETTLE_WORLD_SHARDS})
+  set_tests_properties(${name} PROPERTIES TIMEOUT 120 LABELS "fips;diff;fips-diff")
+  nostrc_describe_test(${name} OWNER libfips-core TARGETS fips_diff_settle
+    INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/../vectors/settle-world/settle-world.jsonl.gz"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../tools/run_settle_world.py")
+endforeach()
+add_test(NAME FipsDiffSettleWorldSelfTest COMMAND "${Python3_EXECUTABLE}" -I
+  "${CMAKE_CURRENT_SOURCE_DIR}/../tools/run_settle_world.py" --self-test
+  --runner "$<TARGET_FILE:fips_diff_settle>"
+  --vectors "${CMAKE_CURRENT_SOURCE_DIR}/../vectors/settle-world/settle-world.jsonl.gz")
+set_tests_properties(FipsDiffSettleWorldSelfTest PROPERTIES TIMEOUT 60 LABELS "fips;diff;negative;fips-diff")
+nostrc_describe_test(FipsDiffSettleWorldSelfTest OWNER libfips-core TARGETS fips_diff_settle
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/../vectors/settle-world/settle-world.jsonl.gz"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tools/run_settle_world.py")
 add_dependencies(fips_core_host_test fips_diff_settle)

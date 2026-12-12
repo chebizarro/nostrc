@@ -1,0 +1,886 @@
+diff --git a/crates/fips-core/src/proto/settle/flow.rs b/crates/fips-core/src/proto/settle/flow.rs
+index 518e5af..7d1b919 100644
+--- a/crates/fips-core/src/proto/settle/flow.rs
++++ b/crates/fips-core/src/proto/settle/flow.rs
+@@ -71,0 +72,30 @@ pub trait Flow<I: Instant>: Sized {
++
++    /// Test-only nostrc capture (not upstream): the id a capture gives a
++    /// new table of this flow. Only [`Ik`] is captured.
++    #[cfg(test)]
++    #[allow(private_interfaces)]
++    fn capture_new(_me: NodeAddr, _params: &super::params::Params) -> super::tests::capture::Id {
++        super::tests::capture::Id(None)
++    }
++
++    /// Test-only nostrc capture: before `table` takes `op`.
++    #[cfg(test)]
++    #[allow(private_interfaces)]
++    fn capture_before(
++        _table: &Table<I, Self>,
++        _op: super::tests::capture::Op<'_, Self::In>,
++    ) -> Option<(usize, serde_json::Value)> {
++        None
++    }
++
++    /// Test-only nostrc capture: after `table` took the operation `before`
++    /// encoded.
++    #[cfg(test)]
++    #[allow(private_interfaces)]
++    fn capture_after(
++        _table: &Table<I, Self>,
++        _before: (usize, serde_json::Value),
++        _now: I,
++        _out: &[Outs<I, Self>],
++    ) {
++    }
+diff --git a/crates/fips-core/src/proto/settle/model/judge.rs b/crates/fips-core/src/proto/settle/model/judge.rs
+index 16d2a9f..c939798 100644
+--- a/crates/fips-core/src/proto/settle/model/judge.rs
++++ b/crates/fips-core/src/proto/settle/model/judge.rs
+@@ -433 +433 @@ impl Judge {
+-        Self {
++        let judge = Self {
+@@ -449 +449,3 @@ impl Judge {
+-        }
++        };
++        crate::proto::settle::tests::capture::judge_new(&judge);
++        judge
+@@ -481,0 +484,8 @@ impl Judge {
++        let id = crate::proto::settle::tests::capture::judge_before(self);
++        let step = self.judged(event);
++        crate::proto::settle::tests::capture::judge_after(id, self, event, &step);
++        step
++    }
++
++    /// Takes one event, uncaptured (nostrc capture, not upstream).
++    fn judged(&mut self, event: Event) -> Step {
+diff --git a/crates/fips-core/src/proto/settle/table.rs b/crates/fips-core/src/proto/settle/table.rs
+index b55284b..3108fb8 100644
+--- a/crates/fips-core/src/proto/settle/table.rs
++++ b/crates/fips-core/src/proto/settle/table.rs
+@@ -231,0 +232,3 @@ pub struct Table<I, F = Ik> {
++    /// Test-only nostrc capture (not upstream): this table's id, if captured.
++    #[cfg(test)]
++    capture: super::tests::capture::Id,
+@@ -262,0 +266,2 @@ impl<I: Instant, F: Flow<I>> Table<I, F> {
++            #[cfg(test)]
++            capture: F::capture_new(me, &params),
+@@ -268,0 +274 @@ impl<I: Instant, F: Flow<I>> Table<I, F> {
++        super::tests::capture::table_under(self.capture, cand.is_some());
+@@ -465,0 +472,2 @@ impl<I: Instant, F: Flow<I>> Table<I, F> {
++        #[cfg(test)]
++        let before = F::capture_before(self, super::tests::capture::Op::Step(&input));
+@@ -535,0 +544,4 @@ impl<I: Instant, F: Flow<I>> Table<I, F> {
++        #[cfg(test)]
++        if let Some(b) = before {
++            F::capture_after(self, b, now, &out);
++        }
+@@ -540,0 +553,2 @@ impl<I: Instant, F: Flow<I>> Table<I, F> {
++        #[cfg(test)]
++        let before = F::capture_before(self, super::tests::capture::Op::Poll);
+@@ -546,0 +561,4 @@ impl<I: Instant, F: Flow<I>> Table<I, F> {
++        #[cfg(test)]
++        if let Some(b) = before {
++            F::capture_after(self, b, now, &out);
++        }
+@@ -554,0 +573,2 @@ impl<I: Instant, F: Flow<I>> Table<I, F> {
++        #[cfg(test)]
++        let before = F::capture_before(self, super::tests::capture::Op::Reap(link));
+@@ -558,0 +579,4 @@ impl<I: Instant, F: Flow<I>> Table<I, F> {
++        #[cfg(test)]
++        if let Some(b) = before {
++            F::capture_after(self, b, now, &out);
++        }
+@@ -587,0 +612,2 @@ impl<I: Instant, F: Flow<I>> Table<I, F> {
++        #[cfg(test)]
++        let before = F::capture_before(self, super::tests::capture::Op::Close);
+@@ -618,0 +645,4 @@ impl<I: Instant, F: Flow<I>> Table<I, F> {
++        #[cfg(test)]
++        if let Some(b) = before {
++            F::capture_after(self, b, now, &out);
++        }
+@@ -2762,0 +2793,40 @@ impl<I: Instant> Flow<I> for Ik {
++
++    #[cfg(test)]
++    #[allow(private_interfaces)]
++    fn capture_new(me: NodeAddr, params: &Params) -> super::tests::capture::Id {
++        super::tests::capture::table_new(me, params)
++    }
++
++    #[cfg(test)]
++    #[allow(private_interfaces)]
++    fn capture_before(
++        table: &Table<I, Self>,
++        op: super::tests::capture::Op<'_, Self::In>,
++    ) -> Option<(usize, serde_json::Value)> {
++        use core::any::Any;
++        let id = table.capture.0?;
++        match (table as &dyn Any).downcast_ref::<Table<crate::testutil::TestInstant>>() {
++            Some(t) => super::tests::capture::table_before(t, id, op),
++            None => {
++                super::tests::capture::unsupported();
++                None
++            }
++        }
++    }
++
++    #[cfg(test)]
++    #[allow(private_interfaces)]
++    fn capture_after(
++        table: &Table<I, Self>,
++        before: (usize, serde_json::Value),
++        now: I,
++        out: &[Outs<I, Self>],
++    ) {
++        use core::any::Any;
++        if let (Some(t), Some(now)) = (
++            (table as &dyn Any).downcast_ref::<Table<crate::testutil::TestInstant>>(),
++            (&now as &dyn Any).downcast_ref::<crate::testutil::TestInstant>(),
++        ) {
++            super::tests::capture::table_after(t, before, *now, out);
++        }
++    }
+diff --git a/crates/fips-core/src/proto/settle/tests/capture.rs b/crates/fips-core/src/proto/settle/tests/capture.rs
+new file mode 100644
+index 0000000..f1f182f
+--- /dev/null
++++ b/crates/fips-core/src/proto/settle/tests/capture.rs
+@@ -0,0 +1,732 @@
++//! Test-only nostrc oracle bridge (not upstream). Records every settlement
++//! core `Table` operation and every reference-model `Judge` step a test
++//! makes, for nostrc's C port to replay with each output and public state
++//! view compared. Inert unless `FIPS_SETTLE_CAPTURE_DIR` names a directory;
++//! changes no behaviour. The encodings are those of nostrc's
++//! `tools/fips-vectors` settle table and model oracles.
++use super::super::gates::Looping;
++use super::super::input::{Dial, Input, Read, Seen};
++use super::super::links::{Dir, Holder, LinkNo, Pair, Proven};
++use super::super::model::history::{Addr, Binding, Event};
++use super::super::model::judge::{self as model, Judge, Step};
++use super::super::output::{Build, Denial, Output};
++use super::super::params::Params;
++use super::super::table::Table;
++use crate::identity::NodeAddr;
++use crate::proto::fmp::EphemeralDigest;
++use crate::testutil::TestInstant;
++use alloc::{
++    borrow::ToOwned,
++    collections::{BTreeMap, BTreeSet},
++    format,
++    string::{String, ToString},
++    vec::Vec,
++};
++use core::convert::Infallible;
++use serde_json::{Value, json};
++use std::cell::RefCell;
++
++/// The directory a capturing test process writes one file per test to.
++const VAR: &str = "FIPS_SETTLE_CAPTURE_DIR";
++
++/// The upstream revision this bridge is reviewed against.
++const PIN: &str = "6e44e88b7f89cceea36f8c02e9b4d1baa1882801";
++
++/// One table or model operation, by the raw id of its object.
++struct Row {
++    id: usize,
++    row: Value,
++}
++
++#[derive(Default)]
++struct Tag {
++    next: u64,
++    state: Option<(Value, u64)>,
++    excluded: bool,
++}
++
++#[derive(Default)]
++struct Rec {
++    tables: Vec<Tag>,
++    table_rows: Vec<Row>,
++    /// Each distinct judge built and each distinct transition taken, as
++    /// keys, and their records in the order first seen.
++    model_keys: BTreeSet<String>,
++    model_rows: Vec<Value>,
++    model_steps: usize,
++    broken: Option<String>,
++}
++
++struct Slot(Option<Rec>);
++
++impl Drop for Slot {
++    fn drop(&mut self) {
++        let Some(rec) = self.0.take() else { return };
++        if std::thread::panicking() {
++            return;
++        }
++        let dir = std::env::var(VAR).unwrap_or_default();
++        let name = std::thread::current().name().unwrap_or("main").to_owned();
++        let doc = rec.finish(&name);
++        let path = std::path::Path::new(&dir).join(format!("{name}.json"));
++        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
++    }
++}
++
++std::thread_local! {
++    static REC: RefCell<Slot> = RefCell::new(Slot(on().then(Rec::default)));
++}
++
++/// Whether this process captures: never with a guard switch or a candidate
++/// rule chosen, whose runs are not the pinned behaviour.
++fn on() -> bool {
++    std::env::var_os(VAR).is_some()
++        && std::env::var_os(super::super::faults::VAR).is_none()
++        && std::env::var_os(super::super::faults::CANDIDATE).is_none()
++}
++
++/// A table's capture id. It is equal to every other and prints as nothing,
++/// so a captured table compares and digests as it does uncaptured.
++#[derive(Clone, Copy, Default)]
++pub(crate) struct Id(pub(crate) Option<usize>);
++
++impl PartialEq for Id {
++    fn eq(&self, _: &Self) -> bool {
++        true
++    }
++}
++
++impl Eq for Id {}
++
++impl core::fmt::Debug for Id {
++    fn fmt(&self, _: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        Ok(())
++    }
++}
++
++fn with<T>(f: impl FnOnce(&mut Rec) -> T) -> Option<T> {
++    REC.with(|r| r.borrow_mut().0.as_mut().map(f))
++}
++
++/// Gives each object the smallest slot free at its first operation, and
++/// drops it after its last.
++fn renumber(rows: Vec<Row>, skip: impl Fn(usize) -> bool) -> Vec<Value> {
++    let mut last = BTreeMap::new();
++    for (n, r) in rows.iter().enumerate() {
++        last.insert(r.id, n);
++    }
++    let mut slots: BTreeMap<usize, usize> = BTreeMap::new();
++    let mut free: Vec<bool> = Vec::new();
++    let mut out = Vec::new();
++    for (n, Row { id, mut row }) in rows.into_iter().enumerate() {
++        if skip(id) {
++            continue;
++        }
++        let slot = *slots
++            .entry(id)
++            .or_insert_with(|| match free.iter().position(|f| *f) {
++                Some(s) => {
++                    free[s] = false;
++                    s
++                }
++                None => {
++                    free.push(false);
++                    free.len() - 1
++                }
++            });
++        row["id"] = json!(slot);
++        out.push(row);
++        if last[&id] == n {
++            out.push(json!({"id": slot, "op": ["drop"]}));
++            slots.remove(&id);
++            free[slot] = true;
++        }
++    }
++    out
++}
++
++impl Rec {
++    fn finish(self, name: &str) -> Value {
++        let excluded: Vec<bool> = self.tables.iter().map(|t| t.excluded).collect();
++        let tables = renumber(self.table_rows, |id| excluded[id]);
++        json!({
++            "pin": PIN,
++            "test": name,
++            "tables": tables,
++            "candidate_tables": excluded.iter().filter(|e| **e).count(),
++            "models": self.model_rows,
++            "model_steps": self.model_steps,
++            "broken": self.broken,
++        })
++    }
++
++    fn breaks(&mut self, why: String) {
++        if self.broken.is_none() {
++            self.broken = Some(why);
++        }
++    }
++
++    /// Records `row` under `key` unless an equal one is recorded.
++    fn model(&mut self, key: String, row: impl FnOnce() -> Value) {
++        if self.model_keys.insert(key) {
++            self.model_rows.push(row());
++        }
++    }
++}
++
++/// The first 128 bits of the SHA-256 of `v`'s compact form, keys sorted, as
++/// nostrc's replay computes it of its own state.
++fn digest(v: &Value) -> String {
++    use sha2::{Digest, Sha256};
++    hex::encode(&Sha256::digest(v.to_string().as_bytes())[..16])
++}
++
++fn node(n: NodeAddr) -> String {
++    hex::encode(n.as_bytes())
++}
++
++/// The digest's own 32 bytes, read through its `Debug` form.
++fn eph(e: EphemeralDigest) -> String {
++    let text = format!("{e:?}");
++    let inner = text
++        .split_once('[')
++        .and_then(|(_, r)| r.split_once(']'))
++        .map(|(l, _)| l)
++        .expect("an EphemeralDigest prints its bytes");
++    let bytes: Vec<u8> = inner
++        .split(',')
++        .map(|b| b.trim().parse::<u8>().expect("a byte"))
++        .collect();
++    assert_eq!(bytes.len(), 32);
++    hex::encode(bytes)
++}
++
++fn pair(p: &Pair) -> Value {
++    json!([p.transport.as_u32(), hex::encode(p.addr.as_bytes())])
++}
++
++fn pairs(p: &[Pair]) -> Vec<Value> {
++    p.iter().map(pair).collect()
++}
++
++fn read(r: &Read) -> Value {
++    json!([
++        node(r.peer),
++        pair(&r.from),
++        hex::encode(&r.bytes),
++        eph(r.ephemeral),
++        hex::encode(r.epoch)
++    ])
++}
++
++fn dial(d: &Dial) -> Value {
++    json!([
++        node(d.peer),
++        pair(&d.to),
++        hex::encode(&d.msg1),
++        d.lease.index(),
++        d.resends,
++        d.link.map(|l| l.0)
++    ])
++}
++
++fn seen_v(s: &Seen) -> Value {
++    json!([
++        s.readable,
++        s.unreadable,
++        s.lastbad.map(|d| u64::try_from(d.as_millis()).unwrap())
++    ])
++}
++
++fn proven_n(p: Proven) -> u8 {
++    match p {
++        Proven::Live => 0,
++        Proven::Acked => 1,
++        Proven::Probing => 2,
++    }
++}
++
++/// An input, or `None` for a candidate rule's own.
++fn input(i: &Input<Infallible>) -> Option<Value> {
++    Some(match i {
++        Input::Dial(d) => json!([0, dial(d)]),
++        Input::Connecting { peer, to, resends } => json!([1, node(*peer), pair(to), resends]),
++        Input::Punched(d) => json!([2, dial(d)]),
++        Input::ConnectFailed { link } => json!([3, link.0]),
++        Input::Arrived { from, bytes } => json!([4, pair(from), hex::encode(bytes)]),
++        Input::Msg1 { read: r, reachable } => json!([5, read(r), reachable]),
++        Input::Replace(r) => json!([6, read(r)]),
++        Input::Redial(r) => json!([7, read(r)]),
++        Input::LegHeard { link, from, seen } => json!([8, link.0, pair(from), seen_v(seen)]),
++        Input::Hello(h) => json!([9, h.link.0, hex::encode(&h.msg2), h.lease.index()]),
++        Input::Abandon { link, authorized } => json!([10, link.0, authorized]),
++        Input::Msg2 { link, epoch, from } => json!([11, link.0, hex::encode(epoch), pair(from)]),
++        Input::Restarted { peer, epoch } => json!([12, node(*peer), hex::encode(epoch)]),
++        Input::PeerEpoch { peer, epoch } => json!([13, node(*peer), hex::encode(epoch)]),
++        Input::Ended { peer } => json!([14, node(*peer)]),
++        Input::Orphaned { peer } => json!([15, node(*peer)]),
++        Input::Heard { peer, from, kind } => json!([16, node(*peer), pair(from), kind]),
++        Input::Disconnect { peer } => json!([17, node(*peer)]),
++        Input::Dead { peer } => json!([18, node(*peer)]),
++        Input::Admin { peer } => json!([19, node(*peer)]),
++        Input::Sent { link } => json!([20, link.0]),
++        Input::SendFailed { link } => json!([21, link.0]),
++        Input::Unsendable { link } => json!([22, link.0]),
++        Input::Moved {
++            link,
++            from,
++            to,
++            roam,
++        } => json!([23, link.0, pair(from), pair(to), roam]),
++        Input::Switched { link, to, proven } => json!([24, link.0, pair(to), proven_n(*proven)]),
++        Input::Released {
++            link,
++            pair: p,
++            keep,
++        } => json!([25, link.0, pair(p), keep]),
++        Input::Capable { link } => json!([26, link.0]),
++        Input::State {
++            link,
++            pair: p,
++            proven,
++        } => json!([27, link.0, pair(p), proven_n(*proven)]),
++        Input::Unbar { peer } => json!([28, node(*peer)]),
++        Input::Adopted { peer } => json!([29, node(*peer)]),
++        Input::Flow(x) => match *x {},
++        Input::HeldFrame { .. } | Input::HoldLost { .. } => return None,
++    })
++}
++
++/// The outputs, or `None` if a candidate rule's own is among them.
++fn outputs(out: &[Output<Infallible, Infallible>]) -> Option<Value> {
++    let mut v = Vec::new();
++    for o in out {
++        v.push(match o {
++            Output::Opened { link } => json!([0, link.0]),
++            Output::Ask { link, peer, leg } => json!([1, link.0, node(*peer), leg]),
++            Output::Answer { link, msg2, stored } => json!([2, link.0, hex::encode(msg2), stored]),
++            Output::Resend { link, bytes } => json!([3, link.0, hex::encode(bytes)]),
++            Output::Rekey { peer, arrival } => json!([
++                4,
++                node(*peer),
++                arrival.on_link,
++                arrival.reachable,
++                arrival.heard
++            ]),
++            Output::Install(i) => json!([
++                5,
++                node(i.peer),
++                i.link.0,
++                pair(&i.pair),
++                i.rekey == Build::FromCarry,
++                i.initiator,
++                i.lease.index()
++            ]),
++            Output::Reset { peer, transition } => {
++                json!([6, node(*peer), format!("{transition:?}")])
++            }
++            Output::Remove { peer, why } => json!([7, node(*peer), format!("{why:?}")]),
++            Output::Retire { link, closes } => json!([8, link.0, pairs(closes)]),
++            Output::Release { link, closes } => json!([9, link.0, pairs(closes)]),
++            Output::Close { closes } => json!([10, pairs(closes)]),
++            Output::Free { lease } => json!([11, lease.index()]),
++            Output::Swapped { peer, own, unpin } => json!([12, node(*peer), own, unpin]),
++            Output::Retry { peer } => json!([13, node(*peer)]),
++            Output::Reject { peer, source, why } => {
++                let denial = match why {
++                    Denial::Gate(r) => json!([0, format!("{r:?}")]),
++                    Denial::Full => json!([1]),
++                    Denial::Held => json!([2]),
++                    Denial::Cap => json!([3]),
++                    Denial::Flow(x) => match *x {},
++                };
++                json!([14, peer.map(node), source.map(|s| format!("{s:?}")), denial])
++            }
++            Output::Turned { link, dir } => json!([15, link.0, *dir == Dir::Inbound]),
++            Output::Flow(x) => match *x {},
++            Output::Hold { .. } | Output::Settle { .. } => return None,
++        });
++    }
++    Some(json!(v))
++}
++
++fn looping_v(l: Option<Looping<TestInstant>>) -> Value {
++    json!(l.map(|l| [u64::from(l.swaps), l.first.0, u64::from(l.unreadable)]))
++}
++
++fn snapshot(t: &Table<TestInstant>, next: u64, now: TestInstant) -> Value {
++    let links = t.links();
++    let mut records = Vec::new();
++    for n in 0..next {
++        if let Some(r) = links.get(LinkNo(n)) {
++            records.push(json!([
++                n,
++                pair(&r.setup),
++                r.dir == Dir::Inbound,
++                match r.holder {
++                    Holder::Leg => None,
++                    Holder::Peer(p) => Some(node(p)),
++                },
++                r.released,
++                r.capable,
++                r.paths
++                    .iter()
++                    .map(|(p, s)| json!([pair(p), proven_n(*s)]))
++                    .collect::<Vec<_>>()
++            ]));
++        }
++    }
++    let held: Vec<_> = t
++        .held_peers()
++        .map(|p| {
++            let h = t.held(p).unwrap();
++            json!([
++                node(*p),
++                h.link.0,
++                hex::encode(h.epoch),
++                pair(&h.current),
++                h.heard,
++                h.installed.0,
++                h.last.map(|i| i.0),
++                h.setup.map(eph),
++                h.sending.as_ref().map(pair)
++            ])
++        })
++        .collect();
++    let legs: Vec<_> = t
++        .legs()
++        .iter()
++        .map(|l| {
++            json!([
++                l.link().0,
++                l.peer().map(node),
++                hex::encode(l.msg1()),
++                t.legs().msg2(l.link()).map(hex::encode),
++                l.sent(),
++                l.resends(),
++                l.next_resend().map(|i| i.0),
++                l.deadline().0,
++                l.index(),
++                l.held().map(|i| i.0)
++            ])
++        })
++        .collect();
++    let g = t.gates();
++    let gates: Vec<_> = g
++        .known()
++        .map(|p| {
++            json!([
++                node(*p),
++                g.replays(p),
++                g.redials(p),
++                g.silent(p),
++                g.stamp(p).map(|i| i.0),
++                g.refusing(p, now).map(|r| json!([
++                    r.epoch.map(hex::encode),
++                    r.silent,
++                    u64::try_from(r.remaining.as_millis()).unwrap()
++                ])),
++                looping_v(g.looping(p)),
++                looping_v(g.flipping(p)),
++                g.barred(p, now).map(|b| json!([
++                    u64::try_from(b.remaining.as_millis()).unwrap(),
++                    b.trips,
++                    b.refused
++                ]))
++            ])
++        })
++        .collect();
++    json!({
++        "records": records,
++        "index": links.index().iter().map(|(p, l)| json!([pair(p), l.0])).collect::<Vec<_>>(),
++        "held": held,
++        "legs": legs,
++        "gates": gates,
++        "redials": t.redials().map(|(p, l)| json!([node(*p), l.0])).collect::<Vec<_>>(),
++        "wake": t.next_wake().map(|i| i.0)
++    })
++}
++
++/// What the capture is told of an operation before the table takes it.
++/// Public only for the flow trait's test-only hooks.
++pub enum Op<'a, X> {
++    Step(&'a Input<X>),
++    Poll,
++    Reap(LinkNo),
++    Close,
++}
++
++/// A new table of the IK flow: its id, if this process captures.
++pub(crate) fn table_new(me: NodeAddr, p: &Params) -> Id {
++    Id(with(|r| {
++        let id = r.tables.len();
++        r.tables.push(Tag::default());
++        let base = Params {
++            pending: p.pending,
++            peers: p.peers,
++            resends: p.resends,
++            ..Params::default()
++        };
++        if base != *p {
++            r.breaks(format!(
++                "table {id} runs parameters the replay does not set"
++            ));
++        }
++        r.table_rows.push(Row {
++            id,
++            row: json!({"op": ["new", node(me), p.pending, p.peers, p.resends]}),
++        });
++        id
++    }))
++}
++
++/// The table `id` runs a candidate rule: none of it is replayed.
++pub(crate) fn table_under(id: Id, candidate: bool) {
++    if let Some(id) = id.0 {
++        with(|r| r.tables[id].excluded |= candidate);
++    }
++}
++
++/// A table of instants other than [`TestInstant`] took an operation.
++pub(crate) fn unsupported() {
++    with(|r| r.breaks("a table of another instant took an operation".to_owned()));
++}
++
++/// Before the table `id` takes `op`: the encoded operation, with the state it
++/// starts from checked against the one the capture last saw.
++pub(crate) fn table_before(
++    t: &Table<TestInstant>,
++    id: usize,
++    op: Op<'_, Infallible>,
++) -> Option<(usize, Value)> {
++    with(|r| {
++        let op = match op {
++            Op::Step(i) => match input(i) {
++                Some(v) => json!(["step", v]),
++                None => {
++                    if !r.tables[id].excluded {
++                        r.breaks(format!("table {id} took a candidate rule's input"));
++                    }
++                    json!(["candidate"])
++                }
++            },
++            Op::Poll => json!(["poll"]),
++            Op::Reap(link) => json!(["reap", link.0]),
++            Op::Close => json!(["close"]),
++        };
++        let tag = &r.tables[id];
++        if !tag.excluded
++            && let Some((state, at)) = &tag.state
++            && snapshot(t, tag.next, TestInstant(*at)) != *state
++        {
++            r.breaks(format!("table {id} changed between operations"));
++        }
++        (id, op)
++    })
++}
++
++/// After the table took the operation `before` encoded.
++pub(crate) fn table_after(
++    t: &Table<TestInstant>,
++    before: (usize, Value),
++    now: TestInstant,
++    out: &[Output<Infallible, Infallible>],
++) {
++    with(|r| {
++        let (id, op) = before;
++        if r.tables[id].excluded {
++            return;
++        }
++        let Some(encoded) = outputs(out) else {
++            r.breaks(format!("table {id} gave a candidate rule's output"));
++            return;
++        };
++        let tag = &mut r.tables[id];
++        for o in out {
++            if let Output::Opened { link } | Output::Ask { link, .. } = o {
++                tag.next = tag.next.max(link.0 + 1);
++            }
++        }
++        let state = snapshot(t, tag.next, now);
++        let h = digest(&state);
++        tag.state = Some((state, now.0));
++        let next = tag.next;
++        r.table_rows.push(Row {
++            id,
++            row: json!({"now": now.0, "next": next, "op": op, "out": encoded, "h": h}),
++        });
++    });
++}
++
++fn addr(a: Addr) -> Value {
++    json!([a.transport, a.at])
++}
++
++fn binding(b: Binding) -> bool {
++    b == Binding::Connected
++}
++
++fn leg(l: model::Leg) -> Value {
++    json!([
++        l.hs.0,
++        l.bytes.0,
++        l.epoch.0,
++        l.link.0,
++        addr(l.from),
++        binding(l.binding)
++    ])
++}
++
++fn params_v(p: &model::Params) -> Value {
++    json!([
++        p.unheard,
++        p.interval,
++        p.linkage,
++        p.sessionage,
++        p.loops,
++        p.flips,
++        p.loopwindow,
++        p.splitgrace,
++        p.barbase
++    ])
++}
++
++fn model_state(j: &Judge) -> Value {
++    let peering = j.peering.as_ref().map(|p| {
++        json!([
++            p.hs.0,
++            p.epoch.0,
++            p.link.0,
++            binding(p.binding),
++            addr(p.setup),
++            p.dialed,
++            p.msg1.map(|b| b.0),
++            addr(p.current),
++            p.installed,
++            p.linkborn,
++            p.sessionborn,
++            p.heard,
++            p.last,
++            p.pending.map(|pd| json!([
++                pd.hs.0,
++                pd.initiator,
++                pd.armed.map(|b| b.0),
++                pd.restarted.map(|e| e.0)
++            ])),
++            p.fallback.map(|f| json!([
++                f.hs.0,
++                f.link.0,
++                binding(f.binding),
++                addr(f.setup),
++                addr(f.current)
++            ])),
++            p.record.iter().map(|h| h.0).collect::<Vec<_>>()
++        ])
++    });
++    json!({"me": j.me.0, "peer": j.peer.0, "params": params_v(&j.params), "now": j.now,
++        "peering": peering,
++        "attempts": j.attempts.iter()
++            .map(|a| json!([a.hs.0, a.link.0, addr(a.to), binding(a.binding), a.aged]))
++            .collect::<Vec<_>>(),
++        "legs": j.legs.iter().copied().map(leg).collect::<Vec<_>>(),
++        "redial": j.redial.map(|r| json!([leg(r.leg), r.at, r.sent, r.restart, r.yields])),
++        "rekey": j.rekey.map(|h| h.0),
++        "stamp": j.stamp,
++        "closed": j.closed.iter().copied().map(addr).collect::<Vec<_>>(),
++        "seen": json!([j.seen.0, j.seen.1, j.seen.2]),
++        "chain": json!([j.chain.0, j.chain.1.map(|e| e.0)]),
++        "flips": json!([j.flips.0, j.flips.1.map(|e| e.0)]),
++        "barred": j.barred,
++        "settled": j.settled().map(|(h, l, a)| json!([h.0, l.0, addr(a)])),
++        "needs": j.needs().iter().map(|(l, a)| json!([l.0, addr(*a)])).collect::<Vec<_>>()})
++}
++
++fn model_event(e: Event) -> Value {
++    match e {
++        Event::Advance(ms) => json!([0, ms]),
++        Event::Dial {
++            hs,
++            link,
++            to,
++            binding: b,
++        } => json!([1, hs.0, link.0, addr(to), binding(b)]),
++        Event::Msg1 {
++            hs,
++            bytes,
++            epoch,
++            link,
++            from,
++            binding: b,
++            sent,
++        } => json!([
++            2,
++            hs.0,
++            bytes.0,
++            epoch.0,
++            link.0,
++            addr(from),
++            binding(b),
++            sent
++        ]),
++        Event::Msg2Sent { hs } => json!([3, hs.0]),
++        Event::Msg2 { hs, epoch, from } => json!([4, hs.0, epoch.0, addr(from)]),
++        Event::Timeout { hs } => json!([5, hs.0]),
++        Event::Frame {
++            hs,
++            from,
++            paths,
++            message,
++        } => json!([6, hs.0, addr(from), paths, message]),
++        Event::Switch { to } => json!([7, addr(to)]),
++        Event::Follow { from, to } => json!([8, addr(from), addr(to)]),
++        Event::RekeyStart { hs } => json!([9, hs.0]),
++        Event::RekeyMsg2 { hs, epoch } => json!([10, hs.0, epoch.0]),
++        Event::RekeyCutover => json!([11]),
++        Event::Close { at } => json!([12, addr(at)]),
++        Event::Lost => json!([13]),
++        Event::Restart => json!([14]),
++        Event::Session { readable } => json!([15, readable]),
++    }
++}
++
++fn model_step(s: &Step) -> Value {
++    json!([
++        s.class.map(|x| format!("{x:?}")),
++        s.refused.map(|x| format!("{x:?}")),
++        s.reply.map(|x| format!("{x:?}")),
++        s.change.map(|x| format!("{x:?}")),
++        s.closes.iter().copied().map(addr).collect::<Vec<_>>(),
++        s.disconnect,
++        s.rule.map(|x| format!("{x:?}")),
++        s.open
++    ])
++}
++
++/// A new judge.
++pub(crate) fn judge_new(j: &Judge) {
++    with(|r| {
++        let op = json!(["new", j.me.0, j.peer.0, params_v(&j.params)]);
++        r.model(
++            op.to_string(),
++            || json!({"k": "n", "op": op, "h": digest(&model_state(j))}),
++        );
++    });
++}
++
++/// Before a judge takes an event: the state it starts from.
++pub(crate) fn judge_before(j: &Judge) -> Option<Value> {
++    with(|_| model_state(j))
++}
++
++/// After a judge that started from `pre` took `e`.
++pub(crate) fn judge_after(pre: Option<Value>, j: &Judge, e: Event, step: &Step) {
++    let Some(pre) = pre else { return };
++    with(|r| {
++        r.model_steps += 1;
++        let op = json!(["step", model_event(e)]);
++        let key = format!("{pre}{op}");
++        r.model(key, || {
++            json!({"k": "m", "pre": pre, "op": op, "out": model_step(step), "h": digest(&model_state(j))})
++        });
++    });
++}
+diff --git a/crates/fips-core/src/proto/settle/tests/mod.rs b/crates/fips-core/src/proto/settle/tests/mod.rs
+index b9c3ebb..7e91276 100644
+--- a/crates/fips-core/src/proto/settle/tests/mod.rs
++++ b/crates/fips-core/src/proto/settle/tests/mod.rs
+@@ -14,0 +15 @@ mod candidates;
++pub(crate) mod capture;

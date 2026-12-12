@@ -207,6 +207,11 @@ FIPS_CORE_API fips_status fips_settle_table_hold_answer(fips_settle_table *t, fi
     uint64_t link, const fips_settle_pair *pair, const uint8_t epoch[8], const uint8_t ephemeral[32], fips_instant now);
 FIPS_CORE_API fips_status fips_settle_table_move_answer(fips_settle_table *t, fips_node_addr peer,
     uint64_t link, const fips_settle_pair *pair, const uint8_t epoch[8], const uint8_t ephemeral[32], fips_instant now);
+/* Upstream parity for oracle replays (nostrc-f12v2.8): while `on`, every table
+ * stepped on the calling thread runs upstream's rules alone, so the C-local H1
+ * memory neither records nor refuses (no RETIRED/COOLING Reject). The pinned
+ * world replay sets it; production has no such switch and always runs H1. */
+FIPS_CORE_API void fips_settle_table_test_upstream(bool on);
 #endif
 /* Stops holding `peer` (the link record stays for the shell). Upstream keeps
  * the peer's crossed/moved/adopted entries past it; C drops them with it. */

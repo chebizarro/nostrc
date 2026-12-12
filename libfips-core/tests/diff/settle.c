@@ -4,6 +4,7 @@
 #include "../fakes/host.h"
 #include "../fakes/settle_table.h"
 #include <jansson.h>
+#include <sodium.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -402,19 +403,38 @@ static json_t *table_snapshot(fips_settle_table *t,fips_instant now)
     put(root,"records",records); put(root,"index",index); put(root,"held",peers); put(root,"legs",legs); put(root,"gates",gates); put(root,"redials",redials);
     fips_instant wake; bool found=fips_settle_table_next_wake(t,&wake); put(root,"wake",found ? integer(wake.opaque[0]) : json_null()); return root;
 }
-static size_t check_table(json_t *trace)
+#define TABLE_SLOTS 1024u
+/* The world replay compares a state by its digest: the first 128 bits of the
+ * SHA-256 of its compact, sorted-key JSON, as the capture computes it. */
+static void state_digest(json_t *v,char out[33])
 {
-    fips_test_settle_table *tables[1024]={0}; fips_instant last[1024];
-    json_t *rows=field(trace,"rows"); REQUIRE(json_is_array(rows) && json_array_size(rows)>0); (void)text(field(trace,"test"));
-    for (size_t n=0;n<json_array_size(rows);++n) {
-        json_t *row=json_array_get(rows,n),*op=field(row,"op"); size_t id=(size_t)num(field(row,"id")); REQUIRE(id<1024);
+    char *s=json_dumps(v,JSON_COMPACT|JSON_SORT_KEYS|JSON_ENSURE_ASCII); REQUIRE(s);
+    unsigned char h[crypto_hash_sha256_BYTES]; REQUIRE(crypto_hash_sha256(h,(const unsigned char *)s,strlen(s))==0); free(s);
+    for (unsigned i=0;i<16;++i) snprintf(out+2*i,3,"%02x",h[i]);
+}
+static void same_digest(json_t *state,json_t *want,const char *test,size_t n)
+{
+    char got[33]; state_digest(state,got);
+    if (strcmp(got,text(want))) {
+        char *s=json_dumps(state,JSON_COMPACT|JSON_SORT_KEYS);
+        fprintf(stderr,"settle-world: %s row %zu: state digest %s, expected %s\nC state: %s\n",test,n,got,text(want),s?s:"<null>");
+        free(s); abort();
+    }
+    json_decref(state);
+}
+/* One table operation of a trace: the state after it is compared in full, or
+ * by digest when `hashed` (the world replay). */
+static void table_row(fips_test_settle_table **tables,fips_instant *last,json_t *row,const char *test,size_t n,bool hashed)
+{
+    {
+        json_t *op=field(row,"op"); size_t id=(size_t)num(field(row,"id")); REQUIRE(id<TABLE_SLOTS);
         const char *kind=text(json_array_get(op,0));
         if (!strcmp(kind,"new")) {
             REQUIRE(!tables[id]); fips_settle_params p=fips_settle_params_default(); p.pending=(size_t)at(op,2); p.peers=(size_t)at(op,3); REQUIRE(at(op,4)<=UINT32_MAX); p.resends=(uint32_t)at(op,4);
-            tables[id]=fips_test_settle_table_create(full_node(json_array_get(op,1)),&p,64,32,512,4096); last[id]=fips_test_instant(0); continue;
+            tables[id]=fips_test_settle_table_create(full_node(json_array_get(op,1)),&p,64,32,512,4096); last[id]=fips_test_instant(0); return;
         }
         REQUIRE(tables[id]);
-        if (!strcmp(kind,"drop")) { fips_test_settle_table_destroy(tables[id],last[id]); tables[id]=NULL; continue; }
+        if (!strcmp(kind,"drop")) { fips_test_settle_table_destroy(tables[id],last[id]); tables[id]=NULL; return; }
         fips_settle_table *t=&tables[id]->table; fips_instant now=fips_test_instant(num(field(row,"now"))); last[id]=now;
         fips_status status=FIPS_ERR_RANGE; bool fixture=false;
         if (!strcmp(kind,"step")) {
@@ -446,12 +466,20 @@ static size_t check_table(json_t *trace)
             fixture=true; fips_settle_table_state *st=&t->states[t->active]; fips_settle_pair *closes=fips_test_settle_array(st->storage.paths_per_link+1,sizeof(*closes)); size_t count;
             status=fips_settle_link_retire(&st->links,at(op,1),closes,st->storage.paths_per_link+1,&count); free(closes);
         }
-        if (status!=FIPS_OK) fprintf(stderr,"table trace %s row %zu operation %s failed\n",text(field(trace,"test")),n,kind);
+        if (status!=FIPS_OK) fprintf(stderr,"table trace %s row %zu operation %s failed\n",test,n,kind);
         REQUIRE(status==FIPS_OK); REQUIRE(t->states[t->active].links.next==num(field(row,"next")));
         if (!fixture) equal(table_outputs_json(t),field(row,"out"));
-        equal(table_snapshot(t,now),field(row,"state")); fips_test_settle_drain(t);
+        if (hashed) same_digest(table_snapshot(t,now),field(row,"h"),test,n);
+        else equal(table_snapshot(t,now),field(row,"state"));
+        fips_test_settle_drain(t);
     }
-    for (size_t i=0;i<1024;++i) REQUIRE(!tables[i]);
+}
+static size_t check_table(json_t *trace)
+{
+    fips_test_settle_table *tables[TABLE_SLOTS]={0}; fips_instant last[TABLE_SLOTS];
+    json_t *rows=field(trace,"rows"); REQUIRE(json_is_array(rows) && json_array_size(rows)>0); const char *test=text(field(trace,"test"));
+    for (size_t n=0;n<json_array_size(rows);++n) table_row(tables,last,json_array_get(rows,n),test,n,false);
+    for (size_t i=0;i<TABLE_SLOTS;++i) REQUIRE(!tables[i]);
     return json_array_size(rows);
 }
 static uint32_t number32(json_t *v) { uint64_t n=num(v); REQUIRE(n<=UINT32_MAX); return (uint32_t)n; }
@@ -566,8 +594,142 @@ static size_t check_model(json_t *trace,bool with_gates)
 #include "settle_join.h"
 #include "settle_parity.h"
 #include "../fakes/settle_faults.h"
+/* The world replay loads a judge from a captured pre-state, the inverse of
+ * model_snapshot; the caller checks the round trip. The reference judge is a
+ * pure function of exactly this state, so each distinct transition is checked
+ * once, whichever upstream test or judge took it. */
+static uint64_t opt(json_t *v,bool *has) { *has=!json_is_null(v); return *has ? num(v) : 0; }
+static fips_settle_model_binding model_binding(json_t *v) { return boolean(v) ? FIPS_MODEL_CONNECTED : FIPS_MODEL_CONNECTIONLESS; }
+static size_t bounded(json_t *a,const char *what)
+{
+    REQUIRE(json_is_array(a));
+    if (json_array_size(a)>FIPS_SETTLE_MODEL_CAPACITY) { fprintf(stderr,"settle-world: model %s exceeds the C-local bound %u\n",what,FIPS_SETTLE_MODEL_CAPACITY); abort(); }
+    return json_array_size(a);
+}
+static fips_settle_model_leg model_leg(json_t *v)
+{
+    return (fips_settle_model_leg){.hs=number32(json_array_get(v,0)),.bytes=number32(json_array_get(v,1)),.epoch=number32(json_array_get(v,2)),
+        .link=number32(json_array_get(v,3)),.from=model_addr(json_array_get(v,4)),.binding=model_binding(json_array_get(v,5))};
+}
+static void model_chain(json_t *v,fips_settle_model_chain *c,const char *what)
+{
+    json_t *at_=json_array_get(v,0); c->count=bounded(at_,what);
+    for (size_t i=0;i<c->count;++i) c->at[i]=at(at_,i);
+    uint64_t e=opt(json_array_get(v,1),&c->has_epoch); REQUIRE(e<=UINT32_MAX); c->epoch=(uint32_t)e;
+}
+static void model_load(json_t *s,fips_settle_model_judge *j)
+{
+    memset(j,0,sizeof(*j)); REQUIRE(json_is_object(s));
+    REQUIRE(num(field(s,"me"))<=UINT8_MAX && num(field(s,"peer"))<=UINT8_MAX); j->me=(uint8_t)num(field(s,"me")); j->peer=(uint8_t)num(field(s,"peer"));
+    json_t *p=field(s,"params");
+    j->params=(fips_settle_model_params){.unheard=at(p,0),.interval=at(p,1),.linkage=at(p,2),.sessionage=at(p,3),.loops=at(p,4),.flips=at(p,5),
+        .loopwindow=at(p,6),.splitgrace=at(p,7),.barbase=at(p,8)};
+    j->now=num(field(s,"now"));
+    json_t *h=field(s,"peering"); j->has_peering=!json_is_null(h);
+    if (j->has_peering) {
+        fips_settle_model_peering *q=&j->peering;
+        q->hs=number32(json_array_get(h,0)); q->epoch=number32(json_array_get(h,1)); q->link=number32(json_array_get(h,2));
+        q->binding=model_binding(json_array_get(h,3)); q->setup=model_addr(json_array_get(h,4)); q->dialed=boolean(json_array_get(h,5));
+        uint64_t m=opt(json_array_get(h,6),&q->has_msg1); REQUIRE(m<=UINT32_MAX); q->msg1=(uint32_t)m;
+        q->current=model_addr(json_array_get(h,7)); q->installed=at(h,8); q->linkborn=at(h,9); q->sessionborn=at(h,10);
+        q->heard=boolean(json_array_get(h,11)); q->last=opt(json_array_get(h,12),&q->has_last);
+        json_t *pd=json_array_get(h,13); q->has_pending=!json_is_null(pd);
+        if (q->has_pending) {
+            q->pending.hs=number32(json_array_get(pd,0)); q->pending.initiator=boolean(json_array_get(pd,1));
+            uint64_t a=opt(json_array_get(pd,2),&q->pending.has_armed), r=opt(json_array_get(pd,3),&q->pending.has_restarted);
+            REQUIRE(a<=UINT32_MAX && r<=UINT32_MAX); q->pending.armed=(uint32_t)a; q->pending.restarted=(uint32_t)r;
+        }
+        json_t *f=json_array_get(h,14); q->has_fallback=!json_is_null(f);
+        if (q->has_fallback) q->fallback=(fips_settle_model_fallback){.hs=number32(json_array_get(f,0)),.link=number32(json_array_get(f,1)),
+            .binding=model_binding(json_array_get(f,2)),.setup=model_addr(json_array_get(f,3)),.current=model_addr(json_array_get(f,4))};
+        json_t *rec=json_array_get(h,15); q->record_count=bounded(rec,"record");
+        for (size_t i=0;i<q->record_count;++i) q->record[i]=number32(json_array_get(rec,i));
+    }
+    json_t *a=field(s,"attempts"); j->attempt_count=bounded(a,"attempts");
+    for (size_t i=0;i<j->attempt_count;++i) { json_t *v=json_array_get(a,i);
+        j->attempts[i]=(fips_settle_model_attempt){.hs=number32(json_array_get(v,0)),.link=number32(json_array_get(v,1)),.to=model_addr(json_array_get(v,2)),
+            .binding=model_binding(json_array_get(v,3)),.aged=boolean(json_array_get(v,4))}; }
+    json_t *l=field(s,"legs"); j->leg_count=bounded(l,"legs");
+    for (size_t i=0;i<j->leg_count;++i) j->legs[i]=model_leg(json_array_get(l,i));
+    json_t *r=field(s,"redial"); j->has_redial=!json_is_null(r);
+    if (j->has_redial) j->redial=(fips_settle_model_redial){.leg=model_leg(json_array_get(r,0)),.at=at(r,1),.sent=boolean(json_array_get(r,2)),
+        .restart=boolean(json_array_get(r,3)),.yields=boolean(json_array_get(r,4))};
+    uint64_t rk=opt(field(s,"rekey"),&j->has_rekey); REQUIRE(rk<=UINT32_MAX); j->rekey=(uint32_t)rk;
+    j->stamp=opt(field(s,"stamp"),&j->has_stamp);
+    json_t *c=field(s,"closed"); j->closed_count=bounded(c,"closed");
+    for (size_t i=0;i<j->closed_count;++i) j->closed[i]=model_addr(json_array_get(c,i));
+    json_t *seen=field(s,"seen"); j->seen_installed=at(seen,0); REQUIRE(at(seen,1)<=UINT32_MAX); j->readable=(uint32_t)at(seen,1);
+    j->lastbad=opt(json_array_get(seen,2),&j->has_lastbad);
+    model_chain(field(s,"chain"),&j->chain,"chain"); model_chain(field(s,"flips"),&j->flips,"flips");
+    j->barred=opt(field(s,"barred"),&j->has_barred);
+}
+/* One line of `in` without its newline into a growing buffer; false at EOF. */
+static bool read_line(FILE *in,char **buf,size_t *cap)
+{
+    size_t len=0;
+    if (!*buf) { *cap=1u<<16; *buf=malloc(*cap); REQUIRE(*buf); }
+    for (;;) {
+        if (!fgets(*buf+len,(int)(*cap-len),in)) { REQUIRE(!ferror(in)); return len>0; }
+        len+=strlen(*buf+len);
+        if (len && (*buf)[len-1]=='\n') { (*buf)[len-1]=0; return true; }
+        if (len+1<*cap) return true;
+        REQUIRE(*cap<=SIZE_MAX/2 && *cap*2<=(size_t)INT32_MAX); *cap*=2; *buf=realloc(*buf,*cap); REQUIRE(*buf);
+    }
+}
+/* --world: JSON lines on stdin, as tools/run_settle_world.py streams one shard
+ * of vectors/settle-world/settle-world.jsonl.gz: its header first, then whole table groups
+ * (each {"k":"test"} line and its rows) and model records. */
+static int world_main(void)
+{
+    char *line=NULL; size_t cap=0, number=0, tests=0, rows=0, news=0, steps=0;
+    fips_test_settle_table *tables[TABLE_SLOTS]={0}; fips_instant last[TABLE_SLOTS];
+    char test[512]=""; size_t row=0, expected=0;
+    fips_settle_model_judge *j=fips_test_settle_array(1,sizeof(*j));
+    /* C-local extensions stay out of oracle comparisons (SETTLE.md): the H1
+     * memory is off, and the output check still refuses RETIRED/COOLING. */
+    fips_settle_table_test_upstream(true);
+    while (read_line(stdin,&line,&cap)) {
+        json_error_t error; json_t *v=json_loads(line,JSON_REJECT_DUPLICATES,&error); ++number;
+        if (!v) { fprintf(stderr,"settle-world: line %zu: %s\n",number,error.text); return 1; }
+        if (number==1) {
+            REQUIRE(num(field(v,"schema_version"))==1 && !strcmp(text(field(v,"family")),"settle-world"));
+            REQUIRE(!strcmp(text(field(v,"pin")),PIN) && !strcmp(text(field(v,"generator")),"capture-settle-worlds"));
+            REQUIRE(!strcmp(text(field(v,"generator_version")),"0.1.0")); json_decref(v); continue;
+        }
+        const char *k=text(field(v,"k"));
+        if (strcmp(k,"t") && test[0]) {
+            /* A group ends at the next record: every table it built is dropped. */
+            REQUIRE(row==expected); for (size_t i=0;i<TABLE_SLOTS;++i) REQUIRE(!tables[i]); test[0]=0;
+        }
+        if (!strcmp(k,"test")) {
+            const char *name=text(field(v,"test")); REQUIRE(strlen(name)<sizeof(test) && name[0]);
+            memcpy(test,name,strlen(name)+1); row=0; expected=(size_t)num(field(v,"rows")); ++tests;
+        } else if (!strcmp(k,"t")) {
+            REQUIRE(test[0] && row<expected); table_row(tables,last,v,test,row++,true); ++rows;
+        } else if (!strcmp(k,"n")) {
+            json_t *op=field(v,"op"); REQUIRE(!strcmp(text(json_array_get(op,0)),"new") && at(op,1)<=UINT8_MAX && at(op,2)<=UINT8_MAX);
+            json_t *p=json_array_get(op,3);
+            fips_settle_model_params params={.unheard=at(p,0),.interval=at(p,1),.linkage=at(p,2),.sessionage=at(p,3),
+                .loops=at(p,4),.flips=at(p,5),.loopwindow=at(p,6),.splitgrace=at(p,7),.barbase=at(p,8)};
+            fips_settle_model_init(j,(uint8_t)at(op,1),(uint8_t)at(op,2),params);
+            same_digest(model_snapshot(j),field(v,"h"),"model judge",number); ++news;
+        } else {
+            REQUIRE(!strcmp(k,"m")); json_t *pre=field(v,"pre"),*op=field(v,"op"); REQUIRE(!strcmp(text(json_array_get(op,0)),"step"));
+            model_load(pre,j); equal(model_snapshot(j),pre);
+            fips_settle_model_step result; fips_settle_model_event e=model_event(json_array_get(op,1));
+            REQUIRE(fips_settle_model_step_event(j,e,&result)==FIPS_OK); equal(model_step_json(&result),field(v,"out"));
+            same_digest(model_snapshot(j),field(v,"h"),"model transition",number); ++steps;
+        }
+        json_decref(v);
+    }
+    if (test[0]) { REQUIRE(row==expected); for (size_t i=0;i<TABLE_SLOTS;++i) REQUIRE(!tables[i]); }
+    REQUIRE(number>0); free(line); free(j);
+    printf("settle-world: %zu table groups, %zu table rows, %zu judges built, %zu model transitions, 0 skipped, 0 failed\n",tests,rows,news,steps);
+    return 0;
+}
 int main(int argc, char **argv)
 {
+    if (argc==2 && !strcmp(argv[1],"--world")) return world_main();
     const char *fixture; fips_settle_faults *faults=fips_test_settle_fault_args(argc,argv,&fixture); json_error_t error;
     json_t *root=json_load_file(fixture ? fixture : FIPS_SETTLE_VECTOR,JSON_REJECT_DUPLICATES,&error);
     if (!root) { fprintf(stderr,"settle: invalid fixture: %s\n",error.text); return 1; }

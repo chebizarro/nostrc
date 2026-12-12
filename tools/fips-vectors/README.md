@@ -127,6 +127,30 @@ are now the authoritative regeneration source (C consumer work is s50dj.3).
 
 - Diagnostic `proto/probe` has no differential family or wire codec at this pin; unit tests are its specification. `path-probe`/`path-ack`/`path-close` (0x52–0x54) are `proto/path/wire.rs` cases, owned by nostrc-f12v2.6, not probe.
 
+## Settlement world capture (nostrc-f12v2.8)
+
+```sh
+# From anywhere; the output must be under this nostrc worktree.
+/absolute/nostrc/tools/fips-vectors/scripts/capture-settle-worlds.sh \
+  /absolute/read-only/fips [/absolute/nostrc/libfips-core/tests/vectors/settle-world/settle-world.jsonl.gz]
+```
+
+The world, joint, legacy and simulation harnesses of
+`crates/fips-core/src/proto/settle/tests` are private `cfg(test)` modules,
+so this exporter cannot call them. The script reads the pin and toolchain as
+the legacy capture does. It makes a disposable `git clone --shared` checkout
+under `build-settle-capture/` and applies the zero-context, test-only
+`upstream-patches/<full-rev>-settle-capture.patch`. It runs upstream's
+181-name guard meta-sweep there with the recorder off. Then it runs every
+other test under `proto::settle::tests` twice with
+`FIPS_SETTLE_CAPTURE_DIR` set, requires each to pass and the runs to be
+byte-identical, and builds the fixture with `scripts/settle_world.py`. The
+recorder observes `Table`'s and the reference `Judge`'s public operations
+and changes no behaviour (see the patch and `libfips-core/tests/SETTLE.md`).
+All four fault/candidate switches are refused. The trap removes the checkout,
+captures and Cargo target; remove the empty `build-settle-capture/` parent
+afterwards.
+
 ## Legacy capture (nostrc-f12v2.3)
 
 ```sh
