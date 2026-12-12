@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <assert.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -50,7 +51,7 @@ static void *late_receiver_thread(void *arg) {
         abort();
     }
     if ((intptr_t)data != args->expected) {
-        fprintf(stderr, "FAIL: Expected %d, got %ld\n", args->expected, (intptr_t)data);
+        fprintf(stderr, "FAIL: Expected %d, got %" PRIdPTR "\n", args->expected, (intptr_t)data);
         abort();
     }
     atomic_store(args->done, 1);
