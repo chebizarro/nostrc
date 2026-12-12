@@ -4,6 +4,11 @@
  * taken out, and the `ip` commands run through an injected runner. */
 #include "test_gateway.h"
 #include "gateway/net.h"
+#include "gateway/ndp.h"
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <errno.h>
 #include <sys/stat.h>
 
@@ -268,8 +273,148 @@ static void the_interface_wait_returns_at_once_for_an_existing_link(void)
 #endif
 }
 
+/* Use real task concurrency with a gate in the fake ip runner. Holding every
+ * add until all eight slots have entered proves parallel admission without
+ * using command timing as evidence. */
+typedef struct ndp_fixture {
+    nsync_mu mu; nsync_cv cv;
+    pthread_t threads[16];
+    size_t nthreads, started, running, peak, removed;
+    bool release, one_added;
+} ndp_fixture;
+typedef struct ndp_thread { void (*fn)(void *); void *arg; } ndp_thread;
+static void *ndp_thread_run(void *arg)
+{
+    ndp_thread task = *(ndp_thread *)arg;
+    free(arg);
+    task.fn(task.arg);
+    return NULL;
+}
+static int ndp_spawn(void *user, void (*fn)(void *), void *arg)
+{
+    ndp_fixture *f = user;
+    CHECK(f->nthreads < sizeof f->threads / sizeof *f->threads);
+    ndp_thread *task = malloc(sizeof *task);
+    CHECK(task);
+    *task = (ndp_thread){fn, arg};
+    CHECK(pthread_create(&f->threads[f->nthreads++], NULL, ndp_thread_run, task) == 0);
+    return 0;
+}
+static void ndp_join(const ndp_fixture *f)
+{
+    for (size_t i = 0; i < f->nthreads; ++i) CHECK(pthread_join(f->threads[i], NULL) == 0);
+}
+static int ndp_runner(void *user, const char *const *argv, char *out, size_t cap)
+{
+    ndp_fixture *f = user;
+    if (cap) out[0] = 0;
+    nsync_mu_lock(&f->mu);
+    if (!strcmp(argv[3], "add")) {
+        f->started++;
+        if (++f->running > f->peak) f->peak = f->running;
+        nsync_cv_broadcast(&f->cv);
+        while (!f->release) nsync_cv_wait(&f->cv, &f->mu);
+        if (!strcmp(argv[5], "fd01::1")) f->one_added = true;
+        --f->running;
+    } else {
+        CHECK(!strcmp(argv[3], "del") && !strcmp(argv[5], "fd01::1") && f->one_added);
+        ++f->removed;
+    }
+    nsync_mu_unlock(&f->mu);
+    return 0;
+}
+static fipsd_gw_pool_event ndp_add(unsigned offset)
+{
+    fipsd_gw_pool_event add = {.kind = FIPSD_GW_EVENT_MAPPING_CREATED, .virtual_ip = gw_v6("fd01::"),
+                             .rules = fipsd_gw_rules_new()};
+    CHECK(add.rules && offset <= 255);
+    add.virtual_ip.s6_addr[15] = (uint8_t)offset;
+    return add;
+}
+static void ndp_parallelizes_independent_addresses_but_orders_a_removal(void)
+{
+    ndp_fixture f = {0}; nsync_mu_init(&f.mu); nsync_cv_init(&f.cv);
+    fipsd_gw_net net; fipsd_gw_net_init(&net, "lan0", "fd01::/112", ndp_runner, &f);
+    fipsd_gw_ndp ndp; CHECK(fipsd_gw_ndp_init(&ndp, &net) == 0);
+    fipsd_gw_pool_event first = ndp_add(1);
+    CHECK(fipsd_gw_ndp_submit(&ndp, &first, ndp_spawn, &f) == 0);
+    fipsd_gw_pool_event remove = {.kind = FIPSD_GW_EVENT_MAPPING_REMOVED, .virtual_ip = first.virtual_ip};
+    CHECK(fipsd_gw_ndp_submit(&ndp, &remove, ndp_spawn, &f) == 0);
+    fipsd_gw_rules_nat_ready(first.rules);
+    for (unsigned i = 2; i <= FIPSD_GW_NDP_CONCURRENCY + 2; ++i) {
+        fipsd_gw_pool_event add = ndp_add(i);
+        fipsd_gw_rules_nat_ready(add.rules);
+        CHECK(fipsd_gw_ndp_submit(&ndp, &add, ndp_spawn, &f) == 0);
+        fipsd_gw_rules_unref(add.rules);
+    }
+    nsync_time deadline = nsync_time_add(nsync_time_now(), nsync_time_ms(5000));
+    nsync_mu_lock(&f.mu);
+    while (f.started < FIPSD_GW_NDP_CONCURRENCY)
+        CHECK(nsync_cv_wait_with_deadline(&f.cv, &f.mu, deadline, NULL) == 0);
+    CHECK(f.running == FIPSD_GW_NDP_CONCURRENCY && f.removed == 0);
+    fipsd_gw_pool_event evicted = ndp_add(FIPSD_GW_NDP_CONCURRENCY + 3);
+    fipsd_gw_rules_nat_ready(evicted.rules);
+    CHECK(fipsd_gw_ndp_submit(&ndp, &evicted, ndp_spawn, &f) == 0);
+    fipsd_gw_rules_fail(evicted.rules);
+    fipsd_gw_rules_unref(evicted.rules);
+    f.release = true; nsync_cv_broadcast(&f.cv);
+    nsync_mu_unlock(&f.mu);
+    CHECK(fipsd_gw_rules_wait(first.rules, NULL, 5000));
+    ndp_join(&f);
+    CHECK(f.started == FIPSD_GW_NDP_CONCURRENCY + 2 && f.peak == FIPSD_GW_NDP_CONCURRENCY && f.removed == 1);
+    CHECK(net.nproxy == FIPSD_GW_NDP_CONCURRENCY + 1);
+    fipsd_gw_rules_unref(first.rules);
+    fipsd_gw_ndp_stop(&ndp, nsync_time_now());
+    fipsd_gw_ndp_clear(&ndp); fipsd_gw_net_clear(&net);
+}
+static void ndp_abort_reaps_ip_before_cleanup(void)
+{
+    const char *tmp = getenv("TMPDIR"); if (!tmp) tmp = ".";
+    char dir[1024], ip[1100], pid_fifo[1100], gate[1100], path[4096];
+    CHECK(snprintf(dir, sizeof dir, "%s/fips-ndp-XXXXXX", tmp) < (int)sizeof dir && mkdtemp(dir));
+    snprintf(ip, sizeof ip, "%s/ip", dir);
+    snprintf(pid_fifo, sizeof pid_fifo, "%s/pid", dir);
+    snprintf(gate, sizeof gate, "%s/gate", dir);
+    CHECK(mkfifo(pid_fifo, 0600) == 0 && mkfifo(gate, 0600) == 0);
+    int fd = open(pid_fifo, O_RDWR | O_CLOEXEC); CHECK(fd >= 0);
+    write_file(ip, "#!/bin/sh\n"
+                   "case $3 in\n"
+                   " add) printf '%s\\n' \"$$\" > \"$FIPS_NDP_PID\"; read -r unused < \"$FIPS_NDP_GATE\";;\n"
+                   "esac\n");
+    CHECK(chmod(ip, 0700) == 0);
+    const char *env_path = getenv("PATH");
+    char *old_path = env_path ? strdup(env_path) : NULL;
+    CHECK(snprintf(path, sizeof path, "%s:%s", dir, old_path ? old_path : "/usr/bin:/bin") < (int)sizeof path);
+    CHECK(setenv("PATH", path, 1) == 0 && setenv("FIPS_NDP_PID", pid_fifo, 1) == 0 && setenv("FIPS_NDP_GATE", gate, 1) == 0);
+    ndp_fixture f = {0};
+    fipsd_gw_net net; fipsd_gw_net_init(&net, "lan0", "fd01::/112", NULL, NULL);
+    fipsd_gw_ndp ndp; CHECK(fipsd_gw_ndp_init(&ndp, &net) == 0);
+    fipsd_gw_pool_event running = ndp_add(1), queued = ndp_add(2);
+    fipsd_gw_rules_nat_ready(running.rules);
+    CHECK(fipsd_gw_ndp_submit(&ndp, &running, ndp_spawn, &f) == 0);
+    CHECK(fipsd_gw_ndp_submit(&ndp, &queued, ndp_spawn, &f) == 0);
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    CHECK(poll(&p, 1, 5000) == 1 && (p.revents & POLLIN));
+    char pid_text[32] = {0};
+    CHECK(read(fd, pid_text, sizeof pid_text - 1) > 0);
+    pid_t pid = (pid_t)strtol(pid_text, NULL, 10); CHECK(pid > 1);
+    fipsd_gw_ndp_stop(&ndp, nsync_time_now());
+    ndp_join(&f);
+    CHECK(kill(pid, 0) != 0 && errno == ESRCH);
+    CHECK(!fipsd_gw_rules_wait(running.rules, NULL, 0) && !fipsd_gw_rules_wait(queued.rules, NULL, 0));
+    fipsd_gw_rules_unref(running.rules); fipsd_gw_rules_unref(queued.rules);
+    fipsd_gw_ndp_clear(&ndp);
+    fipsd_gw_net_cleanup(&net);
+    fipsd_gw_net_clear(&net);
+    CHECK((old_path ? setenv("PATH", old_path, 1) : unsetenv("PATH")) == 0);
+    free(old_path);
+    unsetenv("FIPS_NDP_PID"); unsetenv("FIPS_NDP_GATE");
+    close(fd); unlink(ip); unlink(pid_fifo); unlink(gate); CHECK(rmdir(dir) == 0);
+}
 int gw_suite_net(void)
 {
+    RUN(ndp_parallelizes_independent_addresses_but_orders_a_removal);
+    RUN(ndp_abort_reaps_ip_before_cleanup);
     RUN(proxy_ndp_is_on_when_all_or_the_lan_interface_sets_it);
     RUN(ipv6_forwarding_is_read_from_the_sysctl);
     RUN(proxy_ndp_failures_log_once_per_change_of_outcome);

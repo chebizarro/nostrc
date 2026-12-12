@@ -75,6 +75,7 @@ bool fipsd_gw_dns_parse_addr(const char *text, struct sockaddr_storage *out, soc
 int fipsd_gw_dns_probe_upstream(const struct sockaddr *upstream, socklen_t len, unsigned wait_ms, char *err, size_t cap);
 
 /* Hands a pool event to the main loop: 0, or -1 when nobody receives any more. */
+/* Called under the pool lock; must enqueue without parking. */
 typedef int (*fipsd_gw_emit_fn)(void *user, const fipsd_gw_pool_event *event);
 typedef struct fipsd_gw_dns_resolver {
     struct sockaddr_storage upstream; socklen_t upstream_len;
@@ -84,6 +85,7 @@ typedef struct fipsd_gw_dns_resolver {
     unsigned upstream_timeout_ms;
     nsync_mu fd_mu; struct fipsd_gw_upstream_wait *waits; /* the queries in flight, under fd_mu, for cancellation */
     atomic_bool stopping;
+    GoChannel *rules_cancel; /* optional broadcast latch owned by the server host */
 } fipsd_gw_dns_resolver;
 void fipsd_gw_dns_resolver_init(fipsd_gw_dns_resolver *r, const struct sockaddr *upstream, socklen_t len, uint32_t ttl,
                                 fipsd_gw_shared_pool *pool, fipsd_gw_emit_fn emit, void *user);

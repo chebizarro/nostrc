@@ -538,13 +538,56 @@ struct fipsd_gw_nat_driver {
     fipsd_gw_nat_exit_fn on_exit; void *user;
     pthread_t thread; bool has_thread;
 };
+typedef struct pending_add {
+    fipsd_gw_nat_command command;
+    struct pending_add *next;
+} pending_add;
+static void finish_pending(pending_add **adds, bool applied)
+{
+    while (*adds) {
+        pending_add *p = *adds;
+        *adds = p->next;
+        if (applied) fipsd_gw_rules_nat_ready(p->command.rules);
+        else fipsd_gw_rules_fail(p->command.rules);
+        fipsd_gw_rules_unref(p->command.rules);
+        free(p);
+    }
+}
+static bool track_pending(pending_add **adds, const fipsd_gw_nat_command *c)
+{
+    for (pending_add **link = adds; *link;) {
+        pending_add *p = *link;
+        if (fipsd_gw_ip6_eq(&p->command.virtual_ip, &c->virtual_ip) &&
+            (c->kind == FIPSD_GW_NAT_ADD || fipsd_gw_ip6_eq(&p->command.mesh_addr, &c->mesh_addr))) {
+            *link = p->next;
+            fipsd_gw_rules_fail(p->command.rules);
+            fipsd_gw_rules_unref(p->command.rules);
+            free(p);
+        } else link = &p->next;
+    }
+    if (c->kind != FIPSD_GW_NAT_ADD || !c->rules) return true;
+    pending_add *p = malloc(sizeof *p);
+    if (!p) return false;
+    *p = (pending_add){.command = *c, .next = *adds};
+    p->command.rules = fipsd_gw_rules_ref(c->rules);
+    *adds = p;
+    return true;
+}
+static void clear_queue(fipsd_gw_nat_command *commands, size_t n, bool failed)
+{
+    for (size_t i = 0; i < n; ++i) {
+        if (failed) fipsd_gw_rules_fail(commands[i].rules);
+        fipsd_gw_rules_unref(commands[i].rules);
+    }
+    free(commands);
+}
 static void release(fipsd_gw_nat_driver *d)
 {
     nsync_mu_lock(&d->mu);
     unsigned left = --d->refs;
     nsync_mu_unlock(&d->mu);
     if (left) return;
-    free(d->queue); fipsd_gw_pairs_clear(&d->removed);
+    clear_queue(d->queue, d->qlen, true); fipsd_gw_pairs_clear(&d->removed);
     free(d);
 }
 /* -1 when a removal report could not be kept: the pool would never learn of it. */
@@ -570,6 +613,7 @@ static void *worker(void *arg)
 {
     fipsd_gw_nat_driver *d = arg;
     fipsd_gw_retry_log retry_log = {0}, apply_log = {0};
+    pending_add *pending = NULL;
     nsync_time next_retry = nsync_time_add(nsync_time_now(), nsync_time_ms(FIPSD_GW_NAT_RETRY_INTERVAL_MS));
     nsync_mu_lock(&d->mu);
     for (;;) {
@@ -582,14 +626,20 @@ static void *worker(void *arg)
             bool stop = d->stop;
             d->queue = NULL; d->qlen = d->qcap = 0;
             nsync_mu_unlock(&d->mu);
-            fipsd_gw_nat_applied applied;
+            fipsd_gw_nat_applied applied = {0};
             bool fatal = d->table.apply(d->table.self, batch, n, &applied) != 0;
             if (!fatal) {
                 (void)fipsd_gw_nat_report_apply(&apply_log, batch, n, &applied);
                 fatal = publish(d, &applied.removed) != 0;
+                bool rebuilt = false;
+                for (size_t i = 0; !fatal && i < n; ++i)
+                    fatal = !track_pending(&pending, &batch[i]);
+                for (size_t i = 0; i < applied.len; ++i)
+                    if (applied.outcomes[i].kind == FIPSD_GW_NAT_OK) rebuilt = true;
+                if (!fatal && rebuilt) finish_pending(&pending, true);
             }
             fipsd_gw_nat_applied_clear(&applied);
-            free(batch);
+            clear_queue(batch, n, fatal);
             if (fatal) FIPSD_ERROR(MODULE, "NAT worker ran out of memory applying changes; stopping it");
             if (stop) finish_stop(d);
             nsync_mu_lock(&d->mu);
@@ -604,6 +654,7 @@ static void *worker(void *arg)
         if (!fatal) {
             fipsd_gw_nat_report_retry(&retry_log, rc, &err);
             fatal = publish(d, &report) != 0;
+            if (!fatal && rc == 1) finish_pending(&pending, true);
         }
         fipsd_gw_pairs_clear(&report);
         if (fatal) FIPSD_ERROR(MODULE, "NAT worker ran out of memory retrying pending rules; stopping it");
@@ -611,6 +662,7 @@ static void *worker(void *arg)
         nsync_mu_lock(&d->mu);
         if (fatal) break;
     }
+    finish_pending(&pending, false);
     d->running = false;
     /* Decided under the lock: a shutdown or drop that asked for this exit
      * has stopped listening, and one that timed out may have freed the
@@ -652,7 +704,11 @@ int fipsd_gw_nat_driver_submit(fipsd_gw_nat_driver *d, const fipsd_gw_nat_comman
             fipsd_gw_nat_command *grown = realloc(d->queue, cap * sizeof *grown);
             if (grown) { d->queue = grown; d->qcap = cap; }
         }
-        if (d->qlen < d->qcap) { d->queue[d->qlen++] = *command; nsync_cv_signal(&d->wake); rc = 0; }
+        if (d->qlen < d->qcap) {
+            d->queue[d->qlen] = *command;
+            d->queue[d->qlen++].rules = fipsd_gw_rules_ref(command->rules);
+            nsync_cv_signal(&d->wake); rc = 0;
+        }
     }
     nsync_mu_unlock(&d->mu);
     return rc;

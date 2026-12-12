@@ -49,6 +49,7 @@ typedef enum fipsd_gw_mapping_state {
 } fipsd_gw_mapping_state;
 typedef struct fipsd_gw_mapping {
     bool live;
+    fipsd_gw_rules *rules; /* owned; bound to this allocation only */
     fips_node_addr node_addr;
     struct in6_addr virtual_ip, mesh_addr;
     char dns_name[FIPSD_GW_DNS_NAME_MAX];
@@ -116,6 +117,9 @@ void fipsd_gw_pool_network(const fipsd_gw_pool *pool, struct in6_addr *network, 
 fipsd_gw_pool_error fipsd_gw_pool_allocate_at(fipsd_gw_pool *pool, const fips_node_addr *node_addr,
                                               const struct in6_addr *mesh_addr, const char *dns_name,
                                               fipsd_gw_instant now, fipsd_gw_allocation *out);
+/* Attach the new DNS allocation's latch, under the same lock as allocate_at.
+ * Takes ownership and returns a borrowed pointer to the current latch. */
+fipsd_gw_rules *fipsd_gw_pool_rules(fipsd_gw_pool *pool, const fips_node_addr *node, fipsd_gw_rules *new_rules);
 /* Refresh a used mapping's TTL clock, never creating one. */
 bool fipsd_gw_pool_refresh_at(fipsd_gw_pool *pool, const fips_node_addr *node_addr, fipsd_gw_instant now);
 /* The periodic tick: events for the NAT and network modules are appended. */

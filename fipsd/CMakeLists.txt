@@ -429,7 +429,7 @@ declare_component_version(fips-gateway 0 1 0)
 add_library(fipsd_gateway_core STATIC
   src/gateway/types.c src/gateway/addrmap.c src/gateway/pool.c src/gateway/conntrack.c
   src/gateway/state.c src/gateway/nat.c src/gateway/net.c src/gateway/dns.c
-  src/gateway/control.c src/gateway/shutdown.c)
+  src/gateway/control.c src/gateway/shutdown.c src/gateway/ndp.c)
 set_target_properties(fipsd_gateway_core PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 target_link_libraries(fipsd_gateway_core PUBLIC fipsd_lib)

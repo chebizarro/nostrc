@@ -231,6 +231,7 @@ fipsd_gw_pool *fipsd_gw_pool_start(const char *cidr, uint64_t ttl_secs, uint64_t
 void fipsd_gw_pool_free(fipsd_gw_pool *p)
 {
     if (!p) return;
+    for (size_t i = 0; i < p->slots_len; ++i) fipsd_gw_rules_unref(p->slots[i].rules);
     free(p->free_bits); free(p->held_bits); free(p->slots); free(p->releasing);
     fipsd_gw_map_clear(&p->by_node); fipsd_gw_map_clear(&p->by_vip); fipsd_gw_map_clear(&p->surviving);
     free(p);
@@ -245,6 +246,13 @@ static fipsd_gw_mapping *slot_of(const fipsd_gw_pool *p, const fipsd_gw_map *map
     return &p->slots[index];
 }
 static fipsd_gw_mapping *mapping_of_node(const fipsd_gw_pool *p, const fips_node_addr *node) { return slot_of(p, &p->by_node, node); }
+fipsd_gw_rules *fipsd_gw_pool_rules(fipsd_gw_pool *p, const fips_node_addr *node, fipsd_gw_rules *new_rules)
+{
+    fipsd_gw_mapping *m = mapping_of_node(p, node);
+    if (m && new_rules && !m->rules) m->rules = new_rules;
+    else fipsd_gw_rules_unref(new_rules);
+    return m ? m->rules : NULL;
+}
 static fipsd_gw_mapping *mapping_of_vip(const fipsd_gw_pool *p, const struct in6_addr *vip) { return slot_of(p, &p->by_vip, vip); }
 /* Room for one more slot. It may move the slots, so no slot pointer is held
  * across it. */
@@ -266,6 +274,9 @@ static fipsd_gw_mapping *slot_new(fipsd_gw_pool *p)
 static void slot_remove(fipsd_gw_pool *p, fipsd_gw_mapping *m)
 {
     fipsd_gw_map_remove(&p->by_node, &m->node_addr); fipsd_gw_map_remove(&p->by_vip, &m->virtual_ip);
+    fipsd_gw_rules_fail(m->rules);
+    fipsd_gw_rules_unref(m->rules);
+    m->rules = NULL;
     m->live = false; p->live--;
 }
 
@@ -608,7 +619,7 @@ int fipsd_gw_pool_tick(fipsd_gw_pool *p, fipsd_gw_instant now, const fipsd_gw_ct
                 /* Free: the address waits in releasing until nothing can name it.
                  * Its record and its removal event are secured first, so a
                  * failure leaves the mapping for the next tick to reclaim. */
-                fipsd_gw_pool_event event = {FIPSD_GW_EVENT_MAPPING_REMOVED, m->virtual_ip, m->mesh_addr};
+                fipsd_gw_pool_event event = {FIPSD_GW_EVENT_MAPPING_REMOVED, m->virtual_ip, m->mesh_addr, NULL};
                 if (releasing_reserve(p) != 0 || fipsd_gw_events_push(events, &event) != 0) return -1;
                 fipsd_gw_mapping copy = *m;
                 slot_remove(p, m);

@@ -412,27 +412,40 @@ static size_t resolve_query(fipsd_gw_dns_resolver *r, const fipsd_dns_query *q, 
     }
     fipsd_gw_allocation allocation;
     nsync_mu_lock(&r->pool->mu);
+    bool existing = fipsd_gw_pool_lookup_node(r->pool->pool, &node) != NULL;
+    fipsd_gw_rules *new_rules = existing ? NULL : fipsd_gw_rules_new();
+    if (!existing && !new_rules) {
+        nsync_mu_unlock(&r->pool->mu);
+        return servfail(q, out, cap);
+    }
     fipsd_gw_pool_error error = fipsd_gw_pool_allocate_at(r->pool->pool, &node, &m.aaaa, name, now, &allocation);
     size_t in_use = error ? fipsd_gw_pool_len(r->pool->pool) : 0;
-    nsync_mu_unlock(&r->pool->mu);
     if (error) {
-        /* Per query and driven by LAN hosts, so not a warning: the pool warns
-         * once when it starts refusing at a bound. */
+        nsync_mu_unlock(&r->pool->mu);
+        fipsd_gw_rules_unref(new_rules);
         char text[160];
         FIPSD_DEBUG(MODULE, "Pool allocation failed: reason=%s error=%s name=%s", fipsd_gw_pool_error_reason(error),
                     fipsd_gw_pool_error_text(error, in_use, &m.aaaa, NULL, text, sizeof text), name);
         return servfail(q, out, cap);
     }
-    /* A mapping replaced at the ceiling loses its rules before the new one
-     * gains its own. */
+    fipsd_gw_rules *rules = fipsd_gw_rules_ref(fipsd_gw_pool_rules(r->pool->pool, &node, new_rules));
+    /* Enqueue under the pool lock so a concurrent tick/eviction cannot
+     * enqueue this generation's removal before its creation. */
+    int rc = 0;
     if (allocation.evicted.present) {
-        fipsd_gw_pool_event e = {FIPSD_GW_EVENT_MAPPING_REMOVED, allocation.evicted.virtual_ip, allocation.evicted.mesh_addr};
-        if (r->emit(r->emit_user, &e) != 0) FIPSD_WARN(MODULE, "Failed to send pool event: the main loop has stopped");
+        fipsd_gw_pool_event e = {FIPSD_GW_EVENT_MAPPING_REMOVED, allocation.evicted.virtual_ip, allocation.evicted.mesh_addr, NULL};
+        rc = r->emit(r->emit_user, &e);
     }
-    if (allocation.is_new) {
-        fipsd_gw_pool_event e = {FIPSD_GW_EVENT_MAPPING_CREATED, allocation.virtual_ip, m.aaaa};
-        if (r->emit(r->emit_user, &e) != 0) FIPSD_WARN(MODULE, "Failed to send pool event: the main loop has stopped");
+    if (allocation.is_new && rc == 0) {
+        fipsd_gw_pool_event e = {FIPSD_GW_EVENT_MAPPING_CREATED, allocation.virtual_ip, m.aaaa, rules};
+        rc = r->emit(r->emit_user, &e);
     }
+    if (rc != 0) fipsd_gw_rules_fail(rules);
+    nsync_mu_unlock(&r->pool->mu);
+    if (rc != 0) FIPSD_WARN(MODULE, "Failed to send pool event");
+    bool ready = fipsd_gw_rules_wait(rules, r->rules_cancel, 2000);
+    fipsd_gw_rules_unref(rules);
+    if (!ready) return servfail(q, out, cap);
     char v[48];
     FIPSD_DEBUG(MODULE, "Resolved .fips query: name=%s virtual_ip=%s mesh_addr=%s is_new=%d ttl=%u", name,
                 fipsd_gw_ip6_text(&allocation.virtual_ip, v, sizeof v), fipsd_gw_ip6_text(&m.aaaa, a, sizeof a),

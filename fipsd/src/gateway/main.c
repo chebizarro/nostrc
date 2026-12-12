@@ -13,6 +13,7 @@
 #include "gateway/net.h"
 #include "gateway/pool.h"
 #include "gateway/shutdown.h"
+#include "gateway/ndp.h"
 #include "gateway/state.h"
 #include "log.h"
 #include "privilege.h"
@@ -101,6 +102,10 @@ static bool startup_sleep(unsigned ms)
 }
 
 /* ---- the gateway --------------------------------------------------------- */
+typedef struct queued_event {
+    struct queued_event *next;
+    fipsd_gw_pool_event value;
+} queued_event;
 typedef struct gateway {
     fipsd_runtime *rt;
     char pool_cidr[64], lan[64], tun[64], dns_listen[128], dns_upstream[128];
@@ -108,12 +113,15 @@ typedef struct gateway {
     fipsd_gw_shared_pool pool;
     fipsd_gw_nat_driver *nat;
     GoChannel *events, *nat_exit, *dns_done;
+    nsync_mu event_mu;
+    queued_event *event_head, *event_tail;
+    bool events_closed;
     fipsd_gw_dns_resolver resolver;
     fipsd_gw_dns_server dns;
     fipsd_gw_control control; bool control_bound;
     fipsd_gw_snapshot_slot snapshots;
     fipsd_gw_snapshot_config snap_config;
-    fipsd_gw_net net; fipsd_gw_ndp_log ndp_log;
+    fipsd_gw_net net; fipsd_gw_ndp ndp;
     fipsd_gw_ct_reader conntrack; fipsd_gw_ct_read_log ct_log;
     fipsd_gw_save_log save_log;
     fipsd_gw_task resolver_task, tick_task;
@@ -130,13 +138,38 @@ static uint64_t mono_ms(void)
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
 }
+static queued_event *take_events(gateway *g)
+{
+    nsync_mu_lock(&g->event_mu);
+    queued_event *head = g->event_head;
+    g->event_head = g->event_tail = NULL;
+    nsync_mu_unlock(&g->event_mu);
+    return head;
+}
+static void clear_events(queued_event *head)
+{
+    while (head) {
+        queued_event *next = head->next;
+        fipsd_gw_rules_fail(head->value.rules);
+        fipsd_gw_rules_unref(head->value.rules);
+        free(head);
+        head = next;
+    }
+}
 static int emit(void *user, const fipsd_gw_pool_event *e)
 {
     gateway *g = user;
-    fipsd_gw_pool_event *copy = malloc(sizeof *copy);
+    queued_event *copy = malloc(sizeof *copy);
     if (!copy) return -1;
-    *copy = *e;
-    if (go_channel_send(g->events, copy) != 0) { free(copy); return -1; }
+    *copy = (queued_event){.value = *e};
+    nsync_mu_lock(&g->event_mu);
+    if (g->events_closed) { nsync_mu_unlock(&g->event_mu); free(copy); return -1; }
+    copy->value.rules = fipsd_gw_rules_ref(e->rules);
+    if (g->event_tail) g->event_tail->next = copy;
+    else g->event_head = copy;
+    g->event_tail = copy;
+    (void)go_channel_try_send(g->events, g); /* one wake for the whole FIFO */
+    nsync_mu_unlock(&g->event_mu);
     return 0;
 }
 static void fail(gateway *g, const char *what)
@@ -161,15 +194,6 @@ static void *save_state(void *arg)
     j->rc = fipsd_gw_state_save(FIPSD_GW_STATE_DIR, j->state, fipsd_gw_is_tmpfs, NULL, j->err, sizeof j->err);
     return NULL;
 }
-typedef struct ndp_job { gateway *g; bool add; struct in6_addr addr; int rc; char err[1024]; } ndp_job;
-static void *proxy_ndp(void *arg)
-{
-    ndp_job *j = arg;
-    j->rc = j->add ? fipsd_gw_net_add_proxy_ndp(&j->g->net, &j->addr, j->err, sizeof j->err)
-                   : fipsd_gw_net_remove_proxy_ndp(&j->g->net, &j->addr, j->err, sizeof j->err);
-    return NULL;
-}
-
 static void dns_fiber(void *arg)
 {
     gateway *g = arg;
@@ -229,7 +253,11 @@ static void tick_fiber(void *arg)
         fipsd_gw_pool_get_status(g->pool.pool, &status);
         if (fipsd_gw_pool_mapping_info(g->pool.pool, now, &info, &ninfo) != 0) { info = NULL; ninfo = 0; }
         bool due = fipsd_gw_pool_mark_request(g->pool.pool, &request);
+        for (size_t i = 0; i < events.len && running; ++i)
+            if (emit(g, &events.items[i]) != 0) running = false;
         nsync_mu_unlock(&g->pool.mu);
+        fipsd_gw_events_clear(&events);
+        if (!running && !go_context_is_canceled(ctx)) fail(g, "Cannot queue pool removal");
         fipsd_gw_ct_snapshot_clear(&read.snapshot);
         fipsd_gw_pairs_clear(&removed);
         FIPSD_DEBUG(MODULE, "Pool tick: mappings=%zu read_ms=%llu tick_ms=%llu", ninfo, (unsigned long long)read_ms, (unsigned long long)tick_ms);
@@ -249,9 +277,7 @@ static void tick_fiber(void *arg)
         fipsd_gw_snapshot *snapshot = fipsd_gw_snapshot_build(&status, info, ninfo, fipsd_gw_nat_driver_mapping_count(g->nat),
                                                               uptime, &g->snap_config);
         if (snapshot) fipsd_gw_snapshot_publish(&g->snapshots, snapshot);
-        for (size_t i = 0; i < events.len && running; ++i)
-            if (emit(g, &events.items[i]) != 0) running = false; /* the channel closed: shutdown */
-        fipsd_gw_events_clear(&events);
+
     }
     fipsd_gw_task_end(&g->tick_task, false);
 }
@@ -270,7 +296,7 @@ static void loop_fiber(void *arg)
             {.op = GO_SELECT_RECEIVE, .chan = go_context_done(ctx), .recv_buf = &done_token},
         };
         int selected = go_select(cases, 4);
-        if (go_context_is_canceled(ctx) || selected == 3) { free(event); break; }
+        if (go_context_is_canceled(ctx) || selected == 3) break;
         if (selected == 0) {
             /* Without the worker the gateway would answer .fips queries with
              * addresses that have no rules. */
@@ -283,14 +309,24 @@ static void loop_fiber(void *arg)
         if (selected != 1) continue;
         /* The channel closes only at shutdown, which the context reports first. */
         if (!event) break;
-        fipsd_gw_pool_event e = *(fipsd_gw_pool_event *)event;
-        free(event);
-        fipsd_gw_nat_command command = {e.kind == FIPSD_GW_EVENT_MAPPING_CREATED ? FIPSD_GW_NAT_ADD : FIPSD_GW_NAT_REMOVE,
-                                        e.virtual_ip, e.mesh_addr};
-        if (fipsd_gw_nat_driver_submit(g->nat, &command) != 0) { fail(g, "Gateway NAT worker stopped"); break; }
-        ndp_job job = {.g = g, .add = command.kind == FIPSD_GW_NAT_ADD, .addr = e.virtual_ip};
-        (void)go_blocking_submit(proxy_ndp, &job);
-        fipsd_gw_report_proxy_ndp(fipsd_gw_ndp_observe(&g->ndp_log, job.add, &job.addr, job.rc, job.err), job.add, &job.addr, job.rc, job.err);
+        queued_event *batch = take_events(g);
+        while (batch && !go_context_is_canceled(ctx)) {
+            const fipsd_gw_pool_event *e = &batch->value;
+            fipsd_gw_nat_command command = {
+                e->kind == FIPSD_GW_EVENT_MAPPING_CREATED ? FIPSD_GW_NAT_ADD : FIPSD_GW_NAT_REMOVE,
+                e->virtual_ip, e->mesh_addr, e->rules
+            };
+            if (fipsd_gw_nat_driver_submit(g->nat, &command) != 0) { fail(g, "Cannot queue NAT change"); break; }
+            if (fipsd_gw_ndp_submit(&g->ndp, e, spawn_on, g->rt) != 0) {
+                if (!go_context_is_canceled(ctx)) fail(g, "Cannot queue proxy NDP change");
+                break;
+            }
+            queued_event *done = batch;
+            batch = batch->next;
+            fipsd_gw_rules_unref(done->value.rules);
+            free(done);
+        }
+        clear_events(batch);
     }
 }
 static int gateway_start(fipsd_subsystem *self, fipsd_runtime *rt)
@@ -314,16 +350,25 @@ static void hook_abort(void *user, fipsd_gw_task *task)
     gateway *g = user;
     /* Past the bound: the queries still waiting on a silent upstream are
      * abandoned, answered SERVFAIL. */
-    if (task == &g->resolver_task) fipsd_gw_dns_server_abort(&g->dns);
+    if (task == &g->resolver_task) {
+        go_channel_close(g->resolver.rules_cancel);
+        fipsd_gw_dns_server_abort(&g->dns);
+    }
 }
 static void gateway_stop(fipsd_subsystem *self, fipsd_runtime *rt)
 {
     (void)rt;
     gateway *g = self->user;
     FIPSD_INFO(MODULE, "fips-gateway shutting down");
+    nsync_time deadline = nsync_time_add(nsync_time_now(), nsync_time_ms(FIPSD_GW_STOP_TIMEOUT_MS));
+    nsync_mu_lock(&g->event_mu);
+    g->events_closed = true;
+    nsync_mu_unlock(&g->event_mu);
+    clear_events(take_events(g));
     fipsd_gw_stop_hooks hooks = {.events = g->events, .signal = hook_signal, .abort_control = hook_control, .abort = hook_abort, .user = g};
     g->stopped = fipsd_gw_stop_tasks(&hooks, fipsd_gw_task_ended(&g->resolver_task) ? NULL : &g->resolver_task, &g->tick_task,
                                      FIPSD_GW_STOP_TIMEOUT_MS);
+    fipsd_gw_ndp_stop(&g->ndp, deadline);
 }
 
 /* ---- set-up -------------------------------------------------------------- */
@@ -360,12 +405,6 @@ static bool report_conntrack_source(gateway *g)
 }
 static int nat_exit_channel_notify(void *user) { gateway *g = user; return go_channel_try_send(g->nat_exit, g); }
 static void on_nat_exit(void *user) { (void)nat_exit_channel_notify(user); }
-static void drain_events(gateway *g)
-{
-    void *item = NULL;
-    while (g->events && go_channel_try_receive(g->events, &item) == 0) { free(item); item = NULL; }
-}
-
 int main(int argc, char **argv)
 {
     install_startup_signals();
@@ -589,16 +628,22 @@ int main(int argc, char **argv)
     }
 
     /* --- Channels, the NAT worker and the runtime --- */
-    g.events = go_channel_create(FIPSD_GW_EVENT_CAPACITY);
+    nsync_mu_init(&g.event_mu);
+    g.events = go_channel_create(1);
     g.nat_exit = go_channel_create(1);
     g.dns_done = go_channel_create(1);
     if (!g.events || !g.nat_exit || !g.dns_done) {
         FIPSD_ERROR(MODULE, "cannot create the gateway channels");
         (void)fipsd_gw_nat_cleanup(nat, &nerr); fipsd_gw_nat_free(nat); goto out_net;
     }
+    if (fipsd_gw_ndp_init(&g.ndp, &g.net) != 0) {
+        FIPSD_ERROR(MODULE, "cannot create the proxy NDP runner");
+        (void)fipsd_gw_nat_cleanup(nat, &nerr); fipsd_gw_nat_free(nat); goto out_net;
+    }
     g.nat = fipsd_gw_nat_driver_start(fipsd_gw_nat_table_of(nat), on_nat_exit, &g);
-    if (!g.nat) { FIPSD_ERROR(MODULE, "cannot start the NAT worker"); goto out_net; }
+    if (!g.nat) { FIPSD_ERROR(MODULE, "cannot start the NAT worker"); fipsd_gw_ndp_clear(&g.ndp); goto out_net; }
     fipsd_gw_dns_resolver_init(&g.resolver, (struct sockaddr *)&upstream, upstream_len, g.ttl, &g.pool, emit, &g);
+    g.resolver.rules_cancel = g.ndp.cancel;
     if (fipsd_gw_dns_server_init(&g.dns, dns_fd, g.tun, &g.resolver) != 0) FIPSD_WARN(MODULE, "cannot register the DNS socket for cancellation");
     dns_fd = -1;
     fipsd_gw_snapshot_slot_init(&g.snapshots);
@@ -612,6 +657,7 @@ int main(int argc, char **argv)
     fipsd_runtime_config rcfg;
     fipsd_runtime_config_default(&rcfg);
     rcfg.grace_ms = FIPSD_GW_STOP_TIMEOUT_MS;
+    rcfg.blocking_threads = FIPSD_GW_NDP_CONCURRENCY + 1; /* one for the tick */
     g.rt = fipsd_runtime_create(&rcfg);
     g.subsystem = (fipsd_subsystem){.name = "gateway", .start = gateway_start, .stop = gateway_stop, .user = &g};
     if (!g.rt || fipsd_runtime_register(g.rt, &g.subsystem) != 0 || fipsd_runtime_start(g.rt) != 0) {
@@ -644,6 +690,7 @@ int main(int argc, char **argv)
         (void)fipsd_gw_save_log_report(&save_log, saved, err);
     }
     if (have_final) fipsd_gw_pool_state_clear(&final_state);
+    fipsd_gw_ndp_clear(&g.ndp);
     fipsd_gw_net_cleanup(&g.net);
     int nat_stopped = fipsd_gw_nat_driver_shutdown(g.nat, FIPSD_GW_NAT_STOP_TIMEOUT_MS, &nerr);
     if (nat_stopped < 0)
@@ -660,7 +707,7 @@ int main(int argc, char **argv)
 out_net:
     fipsd_gw_net_cleanup(&g.net);
 out_channels:
-    drain_events(&g);
+    clear_events(take_events(&g));
     if (g.events) go_channel_free(g.events);
     if (g.nat_exit) go_channel_free(g.nat_exit);
     if (g.dns_done) go_channel_free(g.dns_done);

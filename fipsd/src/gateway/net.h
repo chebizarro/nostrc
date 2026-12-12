@@ -8,6 +8,7 @@
  * a fiber reaches them through go_blocking_submit. */
 #include "gateway/nat.h"
 #include "config/config.h"
+#include <nsync.h>
 
 #define FIPSD_GW_SYSCTL_CONF "/proc/sys/net/ipv6/conf"
 
@@ -31,10 +32,24 @@ int fipsd_gw_wait_interface(const char *name, unsigned timeout_ms, int cancel_fd
 typedef int (*fipsd_gw_cmd_fn)(void *user, const char *const *argv, char *err, size_t cap);
 int fipsd_gw_cmd_spawn(void *user, const char *const *argv, char *err, size_t cap);
 
+/* Owned children of the asynchronous NDP changes. Abort prevents any
+ * subsequent spawn and kills every child not yet reaped by its runner. */
+typedef struct fipsd_gw_child fipsd_gw_child;
+typedef struct fipsd_gw_cmd_group {
+    nsync_mu mu;
+    fipsd_gw_child *children;
+    int abort_read, abort_write;
+    bool aborted;
+} fipsd_gw_cmd_group;
+int fipsd_gw_cmd_group_init(fipsd_gw_cmd_group *group);
+void fipsd_gw_cmd_group_clear(fipsd_gw_cmd_group *group);
+void fipsd_gw_cmd_group_abort(fipsd_gw_cmd_group *group);
 typedef struct fipsd_gw_net {
     char lan_interface[64];
     char pool_cidr[64];
     struct in6_addr *proxy; size_t nproxy, cap; /* proxy NDP entries added this run */
+    nsync_mu proxy_mu;                          /* protects entry tracking, not subprocesses */
+    fipsd_gw_cmd_group *ndp_group;               /* optional, only for async NDP */
     bool route_added;                           /* added or taken over: cleanup removes it */
     fipsd_gw_cmd_fn run; void *user;
 } fipsd_gw_net;
