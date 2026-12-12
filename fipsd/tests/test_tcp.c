@@ -8,15 +8,65 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-static void *receive(GoChannel *channel)
+static pthread_mutex_t park_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t park_cv = PTHREAD_COND_INITIALIZER;
+static int watch_fd = -1, watch_events;
+static bool parked, intercept_arm, release_arm;
+/* Written once by an intercepting arm, when set: lets a native thread wait for
+ * the stall and for socket readiness in one poll. */
+static int parked_pipe = -1;
+/* The step a scenario fiber is in: the main thread's wait for its end
+ * reports it, since the step itself may block outside any channel. */
+static _Atomic(const char *) step = "setup";
+/* The transports of the running lifecycle, reported when a wait fails. */
+static fipsd_transport *watched[3];
+static const char *const watched_names[3] = {"a", "b", "dial"};
+static void report_transport(const char *name, fipsd_transport *t)
+{
+    tcp_instance *u = t->user;
+    fprintf(stderr, "  %s:", name);
+#define NONZERO(field) { uint64_t v = atomic_load(&u->shared.stats.field); if (v) fprintf(stderr, " " #field "=%llu", (unsigned long long)v); }
+    FIPSD_STATS_PACKET(NONZERO) FIPSD_STATS_TCP_ONLY(NONZERO)
+#undef NONZERO
+#define NONZERO(field) { uint64_t v = atomic_load(&u->shared.diagnostics.field); if (v) fprintf(stderr, " diag." #field "=%llu", (unsigned long long)v); }
+    FIPSD_TRANSPORT_DIAGNOSTICS(NONZERO)
+#undef NONZERO
+    nsync_mu_lock(&u->mu);
+    fprintf(stderr, "; binding %d, accept loop %s, pool inbound %zu outbound %zu:", (int)u->binding,
+            !t->accept_connections ? "none" : go_channel_is_closed(u->accept_done) ? "EXITED" : "running",
+            (size_t)u->inbound, (size_t)u->outbound);
+    for (tcp_conn *c = u->connections; c; c = c->next) {
+        char peer[96] = {0}; size_t len = 0;
+        if (fips_transport_addr_format(&c->peer, peer, sizeof peer - 1, &len) != FIPS_OK) len = 0;
+        peer[len < sizeof peer ? len : sizeof peer - 1] = 0;
+        fprintf(stderr, " [%s %s%s%s]", peer, c->direction == FIPS_LINK_INBOUND ? "in" : "out",
+                c->established ? " established" : "", c->closing ? " closing" : "");
+    }
+    nsync_mu_unlock(&u->mu);
+    fputc('\n', stderr);
+}
+/* Every wait names its caller, so a timeout says which step it was in and
+ * what the transports looked like; the bound only ends a failed run. */
+#define receive(channel) receive_at((channel), #channel, __LINE__)
+static void *receive_at(GoChannel *channel, const char *what, int line)
 {
     void *v = NULL; GoSelectCase c = {GO_SELECT_RECEIVE, channel, NULL, &v};
-    GoSelectResult r = go_select_timeout(&c, 1, 15000); assert(r.selected_case == 0); return v;
+    GoSelectResult r = go_select_timeout(&c, 1, 15000);
+    if (r.selected_case != 0) {
+        fprintf(stderr, "test_tcp.c:%d: nothing arrived on %s within 15 s; scenario step: %s\n", line, what, atomic_load(&step));
+        pthread_mutex_lock(&park_mu);
+        fprintf(stderr, "  arm hook: watch_fd %d events %d parked %d intercept_arm %d release_arm %d\n",
+                watch_fd, watch_events, (int)parked, (int)intercept_arm, (int)release_arm);
+        pthread_mutex_unlock(&park_mu);
+        for (size_t i = 0; i < 3; ++i) if (watched[i]) report_transport(watched_names[i], watched[i]);
+    }
+    assert(r.selected_case == 0); return v;
 }
 static void frame(uint8_t *p, size_t n)
 {
@@ -91,10 +141,11 @@ typedef struct fixture {
     GoChannel *ea, *eb, *ed, *done;
     fips_transport_addr ba;
 } fixture;
-static fipsd_transport_event *event(GoChannel *ch, fipsd_transport_event_kind kind)
+#define event(ch, kind) event_at((ch), (kind), #ch, __LINE__)
+static fipsd_transport_event *event_at(GoChannel *ch, fipsd_transport_event_kind kind, const char *what, int line)
 {
     for (;;) {
-        fipsd_transport_event *e = receive(ch); assert(e);
+        fipsd_transport_event *e = receive_at(ch, what, line); assert(e);
         if (e->kind == kind) return e;
         assert(e->kind == FIPSD_TRANSPORT_BECAME_PRESENT || e->kind == FIPSD_TRANSPORT_CONNECTED);
         free(e);
@@ -120,32 +171,31 @@ static int raw_connect(fixture *f)
     assert(gof_connect(fd, (struct sockaddr *)&items[0].address, items[0].len, 5000) == 0);
     free(items); return fd;
 }
-static void pool_drained(tcp_instance *u)
+#define pool_drained(u) pool_drained_at((u), __LINE__)
+static void pool_drained_at(tcp_instance *u, int line)
 {
     /* A pool-removal notification, not a timing assumption, releases the next
      * admission. This channel may contain earlier notifications. */
     for (;;) {
         nsync_mu_lock(&u->mu); bool empty = !u->connections; nsync_mu_unlock(&u->mu);
         if (empty) break;
-        (void)receive(u->changed);
+        (void)receive_at(u->changed, "a pool-removal notification", line);
     }
 }
-static void peer_removed(fixture *f)
+#define peer_removed(f) peer_removed_at((f), __LINE__)
+static void peer_removed_at(fixture *f, int line)
 {
-    free(event(f->eb, FIPSD_TRANSPORT_DISCONNECTED));
-    pool_drained(f->b->user);
+    free(event_at(f->eb, FIPSD_TRANSPORT_DISCONNECTED, "b's DISCONNECTED", line));
+    pool_drained_at(f->b->user, line);
 }
 /* Observe a real I/O wait at arm or committed park, depending on the
  * boundary the scenario exercises. */
-static pthread_mutex_t park_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t park_cv = PTHREAD_COND_INITIALIZER;
-static int watch_fd = -1, watch_events;
-static bool parked, intercept_arm, release_arm;
 void gof_trace_on_io_armed(int fd, int events)
 {
     pthread_mutex_lock(&park_mu);
     if (intercept_arm && (watch_fd == -2 || watch_fd == fd) && (events & watch_events)) {
         parked = true; pthread_cond_signal(&park_cv);
+        if (parked_pipe >= 0) { ssize_t w = write(parked_pipe, "p", 1); assert(w == 1); }
         while (!release_arm) pthread_cond_wait(&park_cv, &park_mu);
     }
     pthread_mutex_unlock(&park_mu);
@@ -170,15 +220,6 @@ static void *cancel_when_parked(void *arg)
     return NULL;
 }
 static void *join_thread(void *arg) { assert(pthread_join(*(pthread_t *)arg, NULL) == 0); return NULL; }
-static void *wait_parked(void *arg)
-{
-    (void)arg;
-    pthread_mutex_lock(&park_mu);
-    while (!parked) pthread_cond_wait(&park_cv, &park_mu);
-    watch_fd = -1;
-    pthread_mutex_unlock(&park_mu);
-    return NULL;
-}
 static void cancel_connect(fixture *f)
 {
     /* Intercept the real connect between readiness registration and park.
@@ -295,11 +336,83 @@ typedef struct {
     const fips_transport_addr *remote;
     size_t depth;
     bool close;
+    int raw, fd, parked_read; /* far end, B's end, read end of parked_pipe */
+    const uint8_t *big;
+    size_t whole;             /* stalled-lane frames the writer finished before one stalled */
+    size_t consumed;          /* of those, read off the far end while stalling */
 } lane_batch;
+/* Readiness of the far end once `bytes` are queued on it. False where the
+ * kernel caps the low-water mark below that: Linux at half the receive
+ * buffer, macOS at the receive buffer's current size. */
+static bool arrival_at(int fd, size_t bytes)
+{
+    int want = (int)bytes, got = 0; socklen_t len = sizeof got;
+    assert(setsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, &want, sizeof want) == 0);
+    assert(getsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, &got, &len) == 0);
+    return got == want;
+}
+static int sockbuf(int fd, int option)
+{
+    int size = 0; socklen_t len = sizeof size;
+    assert(getsockopt(fd, SOL_SOCKET, option, &size, &len) == 0);
+    return size;
+}
+/* Read frames already known to be whole off the far end: they are queued
+ * there, so these reads do not wait. A low-water mark also gates BSD reads. */
+static void consume_whole(lane_batch *batch, size_t frames)
+{
+    uint8_t *got = malloc(LANE_BIG); assert(got);
+    assert(arrival_at(batch->raw, 1));
+    for (size_t i = 0; i < frames; ++i) {
+        for (size_t n = 0; n < LANE_BIG;) {
+            ssize_t r = recv(batch->raw, got + n, LANE_BIG - n, 0);
+            assert(r > 0); n += (size_t)r;
+        }
+        assert(!memcmp(got, batch->big, LANE_BIG));
+    }
+    free(got);
+}
+/* Stall B's writer on a real backpressured write (nostrc-ah6d0). One frame
+ * used to be assumed to stall, but a writer descheduled between its partial
+ * writes lets loopback deliver and acknowledge each part, and macOS grows the
+ * far end's window (it autotunes loopback even past a set SO_RCVBUF), so the
+ * frame left whole, the writer never armed and the scenario waited for a
+ * stall that never came. So frames go out one at a time, left unread so the
+ * window shrinks, until one stalls, and each wait is for whichever happens:
+ * the arm hook holds the writer (parked_pipe), or the frame has arrived whole
+ * (the far end's low-water mark). When the kernel caps that mark below the
+ * frames now queued, the earlier whole frames are read off first. When it
+ * caps it below one frame (Linux), the far end's receive buffer and B's send
+ * buffer together hold less than a frame, so the stall is the only outcome. */
+static void stall_writer(lane_batch *batch)
+{
+    char drained;
+    while (read(batch->parked_read, &drained, 1) == 1) {}
+    batch->whole = batch->consumed = 0;
+    for (;; ++batch->whole) {
+        size_t unread = batch->whole - batch->consumed;
+        bool exact = arrival_at(batch->raw, (unread + 1) * LANE_BIG);
+        if (!exact && unread) {
+            consume_whole(batch, unread);
+            batch->consumed += unread;
+            exact = arrival_at(batch->raw, LANE_BIG);
+        }
+        if (!exact) assert(sockbuf(batch->raw, SO_RCVBUF) + sockbuf(batch->fd, SO_SNDBUF) < LANE_BIG);
+        assert(batch->f->b->ops->send(batch->f->b, batch->remote, batch->big, LANE_BIG) == 0);
+        struct pollfd ready[2] = {{.fd = batch->parked_read, .events = POLLIN}, {.fd = batch->raw, .events = POLLIN}};
+        int n;
+        do n = poll(ready, exact ? 2 : 1, -1); while (n < 0 && errno == EINTR);
+        assert(n > 0 && !(ready[1].revents & (POLLERR | POLLHUP)));
+        if (ready[0].revents & POLLIN) break;
+    }
+    assert(arrival_at(batch->raw, 1)); /* reads below take what is there */
+    pthread_mutex_lock(&park_mu); assert(parked); watch_fd = -1; pthread_mutex_unlock(&park_mu);
+    printf("lanes: writer stalled after %zu whole frame(s), %zu read off first\n", batch->whole, batch->consumed);
+}
 static void *queue_while_armed(void *arg)
 {
     lane_batch *batch = arg;
-    wait_parked(NULL);
+    stall_writer(batch);
     assert(fill(batch->f, batch->remote, FIPSD_TRANSPORT_LANE_DATA, 1) == batch->depth);
     assert(fill(batch->f, batch->remote, FIPSD_TRANSPORT_LANE_CONTROL, 2) == FIPSD_TCP_CONTROL_DEPTH);
     if (batch->close) batch->f->b->ops->close_connection(batch->f->b, batch->remote);
@@ -308,23 +421,25 @@ static void *queue_while_armed(void *arg)
     pthread_mutex_unlock(&park_mu);
     return NULL;
 }
-static void stall_and_queue(lane_batch *batch, int fd, const uint8_t *big)
+static void stall_and_queue(lane_batch *batch, int fd)
 {
     /* Readiness after registering can bypass committed park. Hold the real
-     * backpressured write at arm instead, and fill from a native worker so
-     * progress does not depend on the scheduler thread held by the hook. */
+     * backpressured write at arm instead, and stall and fill from a native
+     * worker so progress does not depend on the scheduler thread held by the
+     * hook. */
     pthread_mutex_lock(&park_mu);
     watch_fd = fd; watch_events = 2; parked = false; intercept_arm = true; release_arm = false;
     pthread_mutex_unlock(&park_mu);
-    assert(batch->f->b->ops->send(batch->f->b, batch->remote, big, LANE_BIG) == 0);
     go_blocking_submit(queue_while_armed, batch);
 }
-/* The stalled frame, then every control frame, then the data queued before
- * them: what the far end must read once it reads again. */
-static void expect_order(int raw, uint8_t *buf, size_t controls, size_t data)
+/* The stalled-lane frames (those finished whole, then the stalled one), then
+ * every control frame, then the data queued before them: what the far end
+ * must read once it reads again. */
+static void expect_order(int raw, uint8_t *buf, size_t bigs, size_t controls, size_t data)
 {
     size_t n = 0;
-    assert(fipsd_stream_read(raw, buf, UINT16_MAX, &n) == 1 && n == LANE_BIG && buf[n - 1] == 3);
+    for (size_t i = 0; i < bigs; ++i)
+        assert(fipsd_stream_read(raw, buf, UINT16_MAX, &n) == 1 && n == LANE_BIG && buf[n - 1] == 3);
     for (size_t i = 0; i < controls + data; ++i) {
         assert(fipsd_stream_read(raw, buf, UINT16_MAX, &n) == 1 && n == LANE_SMALL);
         assert(buf[n - 1] == (i < controls ? 2 : 1));
@@ -337,6 +452,7 @@ static void lanes(void *arg)
     const size_t depth = b->config.send_queue_depth;
     uint8_t msg[114] = {1, 0, 110, 0}, *big = malloc(LANE_BIG), *buf = malloc(UINT16_MAX);
     assert(big && buf); lane_frame(big, LANE_BIG, 3);
+    atomic_store(&step, "lanes: first frame over a raw connection");
     int raw = raw_connect(f);
     assert(gof_write(raw, msg, sizeof msg) == sizeof msg);
     fipsd_transport_event *e = event(f->eb, FIPSD_TRANSPORT_PACKET);
@@ -344,21 +460,34 @@ static void lanes(void *arg)
     nsync_mu_lock(&b->mu); tcp_conn *conn = tcp_pool_find(b, &remote); assert(conn); int fd = conn->fd; nsync_mu_unlock(&b->mu);
     /* A full data lane refuses data but still takes control frames, up to
      * their own bound, and the writer sends every one before that data. */
-    lane_batch batch = {.f = f, .remote = &remote, .depth = depth};
-    stall_and_queue(&batch, fd, big);
+    int pipe_fds[2]; assert(pipe(pipe_fds) == 0);
+    assert(fcntl(pipe_fds[0], F_SETFL, O_NONBLOCK) == 0);
+    pthread_mutex_lock(&park_mu); parked_pipe = pipe_fds[1]; pthread_mutex_unlock(&park_mu);
+    lane_batch batch = {.f = f, .remote = &remote, .depth = depth, .raw = raw, .fd = fd, .parked_read = pipe_fds[0], .big = big};
+    atomic_store(&step, "lanes: stalled write, then fill both lanes");
+    stall_and_queue(&batch, fd);
+    size_t bigs = batch.whole + 1;
+    atomic_store(&step, "lanes: read the stalled frame, control, then data");
     assert(atomic_load(&d->data_dropped) == 1 && atomic_load(&d->control_dropped) == 1);
     assert(atomic_load(&d->dropped) == 2 && atomic_load(&b->shared.stats.send_errors) == 2);
-    expect_order(raw, buf, FIPSD_TCP_CONTROL_DEPTH, depth);
+    expect_order(raw, buf, batch.whole - batch.consumed + 1, FIPSD_TCP_CONTROL_DEPTH, depth);
     assert(atomic_load(&d->control_sent) == FIPSD_TCP_CONTROL_DEPTH);
     puts("lanes: full data lane still queues control, written before the queued data; per-lane refusals: ok");
     /* Deliberate close drains both lanes in the same order, then closes. */
     batch.close = true;
-    stall_and_queue(&batch, fd, big);
-    expect_order(raw, buf, FIPSD_TCP_CONTROL_DEPTH, depth);
+    atomic_store(&step, "lanes: stalled write, fill both lanes, close");
+    stall_and_queue(&batch, fd);
+    bigs += batch.whole + 1;
+    pthread_mutex_lock(&park_mu); parked_pipe = -1; pthread_mutex_unlock(&park_mu);
+    close(pipe_fds[0]); close(pipe_fds[1]);
+    atomic_store(&step, "lanes: read the drained lanes after close");
+    expect_order(raw, buf, batch.whole - batch.consumed + 1, FIPSD_TCP_CONTROL_DEPTH, depth);
+    atomic_store(&step, "lanes: EOF after the drained lanes");
     size_t n = 0; assert(fipsd_stream_read(raw, buf, UINT16_MAX, &n) == 0);
+    atomic_store(&step, "lanes: pool drained after close");
     pool_drained(b); tcp_fd_close(raw);
     assert(atomic_load(&d->control_sent) == 2 * FIPSD_TCP_CONTROL_DEPTH);
-    assert(atomic_load(&b->shared.stats.packets_sent) == 2 * (1 + FIPSD_TCP_CONTROL_DEPTH + depth));
+    assert(atomic_load(&b->shared.stats.packets_sent) == bigs + 2 * (FIPSD_TCP_CONTROL_DEPTH + depth));
     free(big); free(buf);
     puts("lanes: deliberate close drains control, then data, then EOF: ok");
     assert(go_channel_send(f->done, f) == 0);
@@ -486,6 +615,9 @@ static void lifecycle(const char *bind_addr, unsigned mode)
     f.b = fipsd_tcp_create((fips_transport_id){2}, "b", &c);
     c.bind_addr = NULL; c.max_outbound_connections = 1; f.dial = fipsd_tcp_create((fips_transport_id){3}, "dial", &c);
     assert(f.a && f.b && f.dial);
+    watched[0] = f.a; watched[1] = f.b; watched[2] = f.dial;
+    atomic_store(&step, mode == 4 ? "lanes: start" : mode == 3 ? "admission limits" : mode == 2 ? "notification pressure" :
+                        mode == 1 ? "deadlines" : "scenario");
     fipsd_subsystem sub = {.name = "tcp-test", .start = start, .stop = stop, .user = &f};
     assert(!fipsd_runtime_register(rt, &sub) && !fipsd_runtime_start(rt));
     assert(receive(fipsd_tcp_bound(f.a)) && receive(fipsd_tcp_bound(f.b)) && receive(fipsd_tcp_bound(f.dial)));
@@ -493,6 +625,7 @@ static void lifecycle(const char *bind_addr, unsigned mode)
     assert(fipsd_runtime_spawn(rt, mode == 4 ? lanes : mode == 3 ? admission_limits : mode == 2 ? notification_pressure : mode == 1 ? deadlines : scenario, &f) == 0 && receive(f.done));
     fipsd_runtime_shutdown(rt); assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     assert(!atomic_load(&f.a->shared->stats.pool_outbound) && !atomic_load(&f.b->shared->stats.pool_inbound));
+    watched[0] = watched[1] = watched[2] = NULL;
     fipsd_runtime_destroy(rt); fipsd_tcp_destroy(f.a); fipsd_tcp_destroy(f.b); fipsd_tcp_destroy(f.dial);
     GoChannel *channels[] = {f.ea, f.eb, f.ed, f.done};
     for (size_t i = 0; i < 4; ++i) { void *v; while (go_channel_try_receive(channels[i], &v) == 0) free(v); go_channel_unref(channels[i]); }
