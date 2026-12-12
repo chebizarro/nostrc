@@ -25,7 +25,7 @@ cleanup() {
   [ -n "${FIPSD_PID:-}" ] && kill "$FIPSD_PID" 2>/dev/null && wait "$FIPSD_PID" 2>/dev/null
   [ -n "${SERVER_PID:-}" ] && kill "$SERVER_PID" 2>/dev/null
   ip netns del "$NS" 2>/dev/null
-  rm -rf "$WORK"
+  rm -rf "${WORK:?}"
 }
 trap cleanup EXIT
 # Block until a line matching $3 appears in file $2, at most $1 seconds (the
@@ -38,17 +38,24 @@ if [ -n "${DELAY_MS:-}${LOSS_PCT:-}" ]; then
   echo "mesh link: netem ${DELAY_MS:+delay ${DELAY_MS}ms }${LOSS_PCT:+loss ${LOSS_PCT}%}"
 fi
 
-cat > "$WORK/tun.yaml" <<YAML
+mkdir -m 755 "$WORK/tun"
+mkdir -m 700 "$WORK/emb"
+(umask 077
+ printf '%s\n' 1111111111111111111111111111111111111111111111111111111111111111 > "$WORK/tun/fips.key"
+ printf '%s\n' 2222222222222222222222222222222222222222222222222222222222222222 > "$WORK/emb/fips.key"
+)
+
+cat > "$WORK/tun/fips.yaml" <<YAML
 node:
-  identity: {nsec: '1111111111111111111111111111111111111111111111111111111111111111', persistent: false}
+  identity: {persistent: true}
   control: {enabled: true, socket_path: '$WORK/tun.sock'}
 tun: {enabled: true, name: fips0}
 dns: {enabled: false}
 transports:
   udp: {bind_addr: '127.0.0.1:2121', advertise_on_nostr: false, public: false}
 YAML
-cat > "$WORK/emb.yaml" <<YAML
-node: {identity: {nsec: '2222222222222222222222222222222222222222222222222222222222222222', persistent: false}, control: {enabled: false}}
+cat > "$WORK/emb/fips.yaml" <<YAML
+node: {identity: {persistent: true}, control: {enabled: false}}
 transports:
   udp: {bind_addr: '127.0.0.1:2122', advertise_on_nostr: false, public: false}
 peers:
@@ -57,9 +64,9 @@ peers:
       - {transport: udp, addr: '127.0.0.1:2121'}
     connect_policy: auto_connect
 YAML
-chmod 644 "$WORK"/*.yaml
+chown "$RUN_AS" "$WORK/emb" "$WORK/emb/fips.key" "$WORK/emb/fips.yaml"
 
-ip netns exec "$NS" "$FIPSD" -c "$WORK/tun.yaml" > "$WORK/fipsd.log" 2>&1 & FIPSD_PID=$!
+ip netns exec "$NS" "$FIPSD" -c "$WORK/tun/fips.yaml" > "$WORK/fipsd.log" 2>&1 & FIPSD_PID=$!
 wait_for 60 "$WORK/fipsd.log" "fipsd running"
 TUN_ADDR=$(ip -n "$NS" -6 -o addr show dev fips0 | awk '$4 ~ /^fd/ {sub("/.*", "", $4); print $4; exit}')
 echo "TUN daemon up: fips0 $TUN_ADDR ($(ip -n "$NS" -6 route show | grep -c 'fd00::/8') fd00::/8 route)"
@@ -81,7 +88,7 @@ print(f"kernel server echoed {n} bytes for {peer[0]}", flush=True)
 PY
 wait_for 30 "$WORK/server.log" listening
 
-ip netns exec "$NS" sudo -u "$RUN_AS" "$PEER" -c "$WORK/emb.yaml" --peer "$TUN_NPUB" \
+ip netns exec "$NS" sudo -u "$RUN_AS" "$PEER" -c "$WORK/emb/fips.yaml" --peer "$TUN_NPUB" \
   --listen 7200 --connect 7100 --bytes "$BYTES" > "$WORK/emb.out" 2> "$WORK/emb.err" & EMB_PID=$!
 wait_for 90 "$WORK/emb.out" "^LISTENING"
 EMB_ADDR=$(awk '/^LISTENING/ {print $2; exit}' "$WORK/emb.out")
