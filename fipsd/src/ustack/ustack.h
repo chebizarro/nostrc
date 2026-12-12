@@ -58,13 +58,23 @@
  * (fipsd_runtime_shutdown) skips 1: the stop resets everything at once.
  *
  * Descriptors are gof_socket_t: an int on POSIX (a socketpair end), a SOCKET
- * on Windows (a named AF_UNIX pair; a loopback TCP pair wherever the local
- * pair is unavailable). They are not inherited by child processes. The stack
+ * on Windows (a named AF_UNIX pair in fipsd_ustack_config.socket_dir, or a
+ * loopback TCP pair without one; nostrc-n64iq.13); a loopback TCP pair
+ * wherever the local pair is unavailable. The stack writes no file anywhere
+ * else. They are not inherited by child processes. The stack
  * raises no SIGPIPE whatever the application does; the application's own
  * writes on Linux need MSG_NOSIGNAL or its own SIGPIPE disposition (SO_NOSIGPIPE
  * covers them where it exists). A reset reaches the application as end of
  * stream (reads return 0, writes fail with EPIPE), as a local stream pair
- * cannot carry ECONNRESET. On macOS do not block in recv() under SO_RCVTIMEO
+ * cannot carry ECONNRESET. Closing a descriptor while the peer has not
+ * finished makes the connection an orphan, as closing a kernel socket does
+ * (nostrc-n64iq.14): it is freed at once and lwIP finishes the PCB, resetting
+ * the peer if it sends more and dropping it in FIN_WAIT_2 once
+ * TCP_FIN_WAIT_TIMEOUT has passed since the close. Only a POSIX local pair shows the close (shutdown(SHUT_WR)
+ * looks the same on a TCP pair and on Windows): there, a closed connection
+ * whose peer stays open and silent lasts until the peer sends or the stop. A
+ * close after a shutdown(SHUT_WR) is seen on lwIP's next slow timer tick.
+ * On macOS do not block in recv() under SO_RCVTIMEO
  * on a descriptor: the kernel can miss an end of stream signalled while the
  * call goes to sleep and keep it asleep for the whole timeout (reproduced on
  * macOS 27 with a bare socketpair); wait in poll()/kqueue, or block without a
@@ -99,14 +109,24 @@ typedef struct fipsd_ustack_counters {
     uint64_t streams;            /* gauge: connections whose descriptor pair is open */
     uint64_t quiesced;           /* quiesce requests answered with success */
     uint64_t quiesce_expired;    /* graceful stops whose quiesce reached its bound */
+    uint64_t retransmits;        /* TCP segments lwIP sent again (RTO, fast retransmit), every connection */
 } fipsd_ustack_counters;
 
 typedef struct fipsd_ustack_config {
     unsigned quiesce_ms;         /* the graceful stop's quiesce bound; 0: FIPSD_USTACK_QUIESCE_DEFAULT_MS */
+    /* Windows only (ignored elsewhere): a directory the host owns, where each
+     * stream pair's listener binds a randomly named AF_UNIX socket, removed
+     * as soon as the pair is connected (Windows has neither socketpair nor
+     * abstract AF_UNIX addresses). At most FIPSD_USTACK_SOCKET_DIR_MAX bytes
+     * (AF_UNIX's path limit less the name). NULL: loopback TCP pairs, which
+     * write no file. Copied by create. */
+    const char *socket_dir;
 } fipsd_ustack_config;
+#define FIPSD_USTACK_SOCKET_DIR_MAX 79u
 
 /* config NULL: defaults. NULL with errno EBUSY (a ustack exists in this
- * process) or ENOMEM. Initialises lwIP on first use. */
+ * process), ENAMETOOLONG (socket_dir on Windows) or ENOMEM. Initialises lwIP
+ * on first use. */
 fipsd_ustack *fipsd_ustack_create(const fipsd_ustack_config *config);
 /* Before start: serve `pipe` (it outlives the ustack). 0, or -1 with errno
  * EINVAL, EALREADY (started) or ENOSPC (FIPSD_USTACK_MAX_PIPES). */

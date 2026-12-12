@@ -22,3 +22,16 @@ foreach(_case IN ITEMS Transfers Busy HalfOpen Connecting)
   set_tests_properties(FipsdUstackStop${_case}Test FipsdUstackStop${_case}LoopbackTcpTest PROPERTIES
     TIMEOUT 300 LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
 endforeach()
+# Connections the application closed while the peer stays silent (nostrc-n64iq.14).
+fipsd_unit_test(fipsd_ustack_orphan_test test_ustack_orphan.c)
+target_link_libraries(fipsd_ustack_orphan_test PRIVATE Threads::Threads)
+add_dependencies(fipsd_tests fipsd_ustack_orphan_test)
+add_test(NAME FipsdUstackOrphanTest COMMAND fipsd_ustack_orphan_test)
+add_test(NAME FipsdUstackOrphanLoopbackTcpTest COMMAND fipsd_ustack_orphan_test tcp)
+set_tests_properties(FipsdUstackOrphanTest FipsdUstackOrphanLoopbackTcpTest PROPERTIES TIMEOUT 300
+  LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+# The stack's throughput and retransmissions (nostrc-n64iq.12): a tool, not a
+# test; build fipsd_ustack_perf on demand.
+fipsd_unit_test(fipsd_ustack_perf perf_ustack.c)
+target_link_libraries(fipsd_ustack_perf PRIVATE Threads::Threads)
+set_target_properties(fipsd_ustack_perf PROPERTIES EXCLUDE_FROM_ALL TRUE)

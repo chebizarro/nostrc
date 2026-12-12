@@ -16,7 +16,8 @@
  * No SIGPIPE is raised along the way (nostrc-n64iq.4), on any platform. With
  * the argument "tcp" the descriptors are the loopback TCP pairs every
  * platform falls back to instead of the local stream pairs (AF_UNIX;
- * on Windows a named AF_UNIX pair).
+ * on Windows a named AF_UNIX pair in the directory the test gives the stack,
+ * which holds no socket file afterwards; nostrc-n64iq.13).
  * Every wait is a channel receive, a parked fiber or a socket call bounded
  * by APP_WAIT_MS (ustack_app.h); no sleeps, no polling. */
 #define _POSIX_C_SOURCE 200809L
@@ -97,6 +98,17 @@ static void *session_run(void *arg)
     CHECK(app_close(c) == 0 && app_close(a) == 0);
     return NULL;
 }
+/* The pair's kind, seen from the application's end: AF_UNIX for the local
+ * pairs (on Windows only with a socket_dir), AF_INET for the loopback TCP
+ * pairs (nostrc-n64iq.13). */
+static int pair_family(gof_socket_t fd)
+{
+    struct sockaddr_storage peer;
+    socklen_t len = sizeof peer;
+    memset(&peer, 0, sizeof peer);
+    CHECK(getpeername(fd, (struct sockaddr *)&peer, &len) == 0);
+    return peer.ss_family;
+}
 static void *write_until_error(void *arg)
 {
     job *j = arg;
@@ -110,12 +122,20 @@ static void *write_until_error(void *arg)
 int main(int argc, char **argv)
 {
     app_watch_sigpipe();
-    if (argc > 1 && !strcmp(argv[1], "tcp")) ustack_stream_force_loopback(true);
+    bool tcp = argc > 1 && !strcmp(argv[1], "tcp");
+    if (tcp) ustack_stream_force_loopback(true);
     world w;
     world_init(&w, NULL);
     fipsd_ustack *st = w.st;
     tn *const pa = &w.a, *const pb = &w.b;
     errno = 0; CHECK(!fipsd_ustack_create(NULL) && errno == EBUSY);   /* one per process */
+#if defined(_WIN32)
+    {   /* nostrc-n64iq.13: Windows' AF_UNIX directory must fit AF_UNIX's path */
+        char longdir[FIPSD_USTACK_SOCKET_DIR_MAX + 2];
+        memset(longdir, 'd', sizeof longdir - 1); longdir[sizeof longdir - 1] = 0;
+        errno = 0; CHECK(!fipsd_ustack_create(&(fipsd_ustack_config){.socket_dir = longdir}) && errno == ENAMETOOLONG);
+    }
+#endif
     /* Before start: nothing runs the stack. */
     fips_ipv6_address nowhere = {{0xfd}};
     errno = 0; CHECK(fipsd_ustack_connect(st, NULL, &nowhere, 1, WAIT_MS) == GOF_INVALID_SOCKET && errno == ENETDOWN);
@@ -150,6 +170,7 @@ int main(int argc, char **argv)
     gof_socket_t c3 = fipsd_ustack_connect(st, &a.our, &b.our, 7003, WAIT_MS); CHECK(c3 != GOF_INVALID_SOCKET);
     gof_socket_t a3 = fipsd_ustack_accept(lr, NULL, WAIT_MS); CHECK(a3 != GOF_INVALID_SOCKET);
     bound(c3); bound(a3);
+    CHECK(pair_family(c3) == (tcp ? AF_INET : AF_UNIX) && pair_family(a3) == pair_family(c3));
     job jr = {c3, 0, 3, 0};
     pthread_t tr;
     CHECK(pthread_create(&tr, NULL, write_until_error, &jr) == 0);
@@ -201,8 +222,8 @@ int main(int argc, char **argv)
     CHECK(fipsd_ustack_quiesce(st, WAIT_MS) == 0);
     fipsd_ustack_counters k = fipsd_ustack_counters_read(st);
     fipsd_ipv6_shim_counters ka = fipsd_ipv6_shim_counters_read(pa->shim), kb = fipsd_ipv6_shim_counters_read(pb->shim);
-    printf("ustack: frames_in=%llu frames_out=%llu out_full=%llu out_closed=%llu connects=%llu connected=%llu failed=%llu accepted=%llu resets=%llu aborts=%llu streams=%llu\n",
-           (unsigned long long)k.frames_in, (unsigned long long)k.frames_out, (unsigned long long)k.out_full,
+    printf("ustack: frames_in=%llu frames_out=%llu out_full=%llu retransmits=%llu out_closed=%llu connects=%llu connected=%llu failed=%llu accepted=%llu resets=%llu aborts=%llu streams=%llu\n",
+           (unsigned long long)k.frames_in, (unsigned long long)k.frames_out, (unsigned long long)k.out_full, (unsigned long long)k.retransmits,
            (unsigned long long)k.out_closed, (unsigned long long)k.connects, (unsigned long long)k.connected,
            (unsigned long long)k.connect_failed, (unsigned long long)k.accepted, (unsigned long long)k.resets,
            (unsigned long long)k.aborts, (unsigned long long)k.streams);
@@ -212,6 +233,7 @@ int main(int argc, char **argv)
     unsigned streams = 2 + STREAMS + 2;
     CHECK(k.connected == streams && k.accepted == streams && k.connects == streams + 3 && k.connect_failed == 3);
     CHECK(k.quiesced == 1 && ka.clamped_out >= 1 && kb.clamped_out >= 1 && k.in_errors == 0);
+    CHECK(k.retransmits < k.frames_out);   /* counted by lwIP's transmit hook (nostrc-n64iq.12) */
     CHECK(app_sigpipes == 0);
 
     fipsd_ustack_listener_close(la); fipsd_ustack_listener_close(lm); fipsd_ustack_listener_close(lr);
@@ -219,6 +241,15 @@ int main(int argc, char **argv)
     fipsd_runtime_shutdown(w.rt); CHECK(fipsd_runtime_run(w.rt) == FIPSD_RUN_OK);
     errno = 0; CHECK(fipsd_ustack_connect(st, &a.our, &b.our, 7001, WAIT_MS) == GOF_INVALID_SOCKET && errno == ENETDOWN);
     world_destroy(&w);
+#if defined(_WIN32)
+    {   /* every pair's listener name was removed once its pair connected */
+        char glob[MAX_PATH];
+        snprintf(glob, sizeof glob, "%s\\fipsd-*.sock", test_socket_dir());
+        WIN32_FIND_DATAA found;
+        HANDLE h = FindFirstFileA(glob, &found);
+        if (h != INVALID_HANDLE_VALUE) { FindClose(h); fprintf(stderr, "left behind: %s\n", found.cFileName); abort(); }
+    }
+#endif
     puts("userspace TCP over two nodes' packet pipes: ok");
     return 0;
 }

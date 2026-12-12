@@ -159,9 +159,11 @@ int main(int argc, char **argv)
     }
     fipsd_ustack_counters us = fipsd_ustack_counters_read(st);
     fipsd_ipv6_shim_counters k = fipsd_ipv6_shim_counters_read(fipsd_assembly_shim(a));
-    printf("ustack frames_in=%llu frames_out=%llu out_full=%llu; shim forwarded=%llu delivered=%llu clamped_out=%llu clamped_in=%llu\n",
+    printf("ustack frames_in=%llu frames_out=%llu out_full=%llu retransmits=%llu; shim forwarded=%llu delivered=%llu "
+           "send_refused=%llu clamped_out=%llu clamped_in=%llu\n",
            (unsigned long long)us.frames_in, (unsigned long long)us.frames_out, (unsigned long long)us.out_full,
-           (unsigned long long)k.forwarded, (unsigned long long)k.delivered, (unsigned long long)k.clamped_out, (unsigned long long)k.clamped_in);
+           (unsigned long long)us.retransmits, (unsigned long long)k.forwarded, (unsigned long long)k.delivered,
+           (unsigned long long)k.send_refused, (unsigned long long)k.clamped_out, (unsigned long long)k.clamped_in);
     CHECK(fipsd_ustack_quiesce(st, WAIT_MS) == 0);  /* every stream delivered and closed before the node stops */
     fipsd_runtime_shutdown(rt); CHECK(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     fipsd_runtime_destroy(rt);

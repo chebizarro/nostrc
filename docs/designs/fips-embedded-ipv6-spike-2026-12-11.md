@@ -1,7 +1,9 @@
 # Embedded FIPS IPv6 without a TUN: userspace TCP over the IPv6 shim
 
 Spike nostrc-28k61 (lane C-spike, wave 28), 2026-12-11. Consumer: metadesk epic md-yqcl (embedded FIPS node);
-follow-on library: nostrc-n64iq. Prototype: `fipsd/spike/userspace_tcp/` (off by default).
+follow-on library: nostrc-n64iq. Production: `fipsd/src/ustack/` (public surface `fipsd/src/ustack/ustack.h`,
+nostrc-n64iq.3). What is left of the prototype in `fipsd/spike/userspace_tcp/` (off by default) is the two-process /
+mixed TUN tool, `spike_peer.c` and `mixed_tun_interop.sh` (see "Where the code is now").
 
 ## Context and scope
 
@@ -101,16 +103,28 @@ All code is in `fipsd/spike/userspace_tcp/`, built only with `-DFIPSD_ENABLE_USE
 originally fetched lwIP at commit 77dcd25 (STABLE-2_2_1_RELEASE); since nostrc-n64iq.2 it builds the vendored copy
 (`third_party/lwip`) with fipsd's configuration (`fipsd/lwip/`) plus its route hook.
 
-- `ustack.{h,c}`: lwIP on libgo fibers: stack fiber, interface readers, stream-fd pumps, listen/accept/connect from
-  any thread, `ustack_quiesce()`.
-- `port/`: `lwipopts.h` (fipsd's `fipsd_lwipopts.h` plus a hook) and `ustack_hooks.h`, the IPv6 route hook that
-  chooses the outgoing netif by source address. That hook is only needed because the in-process test puts two nodes in one lwIP instance.
-- `spike_two_nodes.c` (`fipsd_spike_userspace_tcp`, ctest `FipsdSpikeUserspaceTcpTest`): two nodes over the
-  loopback transport, real shims on packet pipes, applications on plain threads.
-- `spike_peer.c` (`fipsd_spike_userspace_peer`): one embedded node from a normal fipsd YAML file (identity, UDP,
-  peers), peer addressed by npub.
-- `mixed_tun_interop.sh`: Linux; a TUN-mode fipsd (root) and the embedded node (invoking user) in a throwaway
-  network namespace.
+At the time of the spike the directory held `ustack.{h,c}` (lwIP on libgo fibers), `port/` (lwIP options and the
+route-by-source hook) and `spike_two_nodes.c` (ctest `FipsdSpikeUserspaceTcpTest`), next to `spike_peer.c` and
+`mixed_tun_interop.sh`. nostrc-n64iq.3 moved the first three into production and deleted them; the results below
+were measured with them.
+
+### Where the code is now
+
+- `fipsd/src/ustack/`: the subsystem. `ustack.h` is its surface and documents the lifecycle, the stream semantics
+  and the stop order; `stack.c` is the stack fiber (every lwIP call); `stream.c` is the application side (requests,
+  stream pairs, pump fibers); `internal.h` is shared by the two.
+- `fipsd/lwip/port/`: lwIP options (`fipsd_lwipopts.h`), the symbol prefix, and `fipsd_lwip_hooks.h`. The
+  route-by-source hook stayed: one ustack serves up to `FIPSD_USTACK_MAX_PIPES` in-process nodes, one netif each.
+- `fipsd/src/assembly.c`: `fipsd_assembly_options.userspace_stack` builds a node with a packet pipe and the ustack
+  in place of the TUN (nostrc-n64iq.6).
+- Tests: `FipsdUstackTest` (`fipsd/tests/test_ustack.c`) supersedes `spike_two_nodes.c`; `FipsdUstackStop*Test`
+  (stop order and close races), `FipsdUstackAssemblyTest`, `FipsdUstackOrphanTest`; each also runs on the loopback
+  TCP pairs (`*LoopbackTcpTest`).
+- `fipsd/spike/userspace_tcp/spike_peer.c` (`fipsd_spike_userspace_peer`): one embedded node built by
+  `fipsd_assembly_create_with` from a normal fipsd YAML file (identity, UDP, peers), using the `fipsd_ustack_*`
+  stream calls; the peer is addressed by npub.
+- `fipsd/spike/userspace_tcp/mixed_tun_interop.sh`: Linux; a TUN-mode fipsd (root) and `spike_peer` (invoking user)
+  in a throwaway network namespace.
 
 Results:
 
@@ -124,7 +138,7 @@ Results:
 Root/TUN was not available on macOS (sudo needs a password), so the macOS evidence is TUN-less only. The VM's
 passwordless sudo provided the mixed-mode run.
 
-Findings the prototype surfaced (each is now handled in `ustack.c` and must carry into production):
+Findings the prototype surfaced (each was handled in the spike's `ustack.c` and is carried into `fipsd/src/ustack/`):
 
 1. **Symbol clash**: lwIP exports ~236 unprefixed globals. `fipsd_lib` defines a global `tcp_bind`
    (`fipsd/src/transport/tcp/internal.h:63`), which collides at link time. The spike renames lwIP's with a
@@ -150,6 +164,58 @@ Findings the prototype surfaced (each is now handled in `ustack.c` and must carr
 Unrelated observation: `fipsd` on macOS logs `started DEGRADED: udp` for a `127.0.0.1` UDP bind with
 `public: false`. The stock daemon shows the same thing, and links still form.
 
+## Performance measurements (nostrc-n64iq.12, 2026-12-12)
+
+Tools: `fipsd_ustack_perf` (`fipsd/tests/perf_ustack.c`, built on demand; two in-process nodes over the loopback
+transport, application bytes timed to the reader's end of stream) and `mixed_tun_interop.sh` (kernel TCP through a
+TUN-mode fipsd and the embedded node in a netns; `DELAY_MS`/`LOSS_PCT` put netem on the mesh link only).
+Retransmissions are counted by lwIP's own transmit path (`fipsd_ustack_counters.retransmits`, a
+`LWIP_HOOK_TCP_OUT_ADD_TCPOPTS` hook that adds no option). All figures are medians; the VM
+is noisy and shared with other lanes; single runs vary by several times, so only differences well outside that spread are claimed.
+
+In-process, 32 MiB per run, 5 runs, Release, Mbit/s (retransmissions and shim `send_refused` per run for 16 streams;
+1–2 streams had 1–2 retransmissions, no drops):
+
+| lwIP options | one stream | both ways | 16 streams | 16-stream retransmits / refused |
+|---|---|---|---|---|
+| as shipped: TCP_WND = TCP_SND_BUF = 32 × MSS, scale 2, no SACK (macOS) | 591 | 709 | 53 | 285 / 210 |
+| same (Linux VM, GCC) | 453 | 463 | 53 | 270 / 201 |
+| `LWIP_TCP_SACK_OUT 1` (macOS) | 586 | 697 | 59 | 389 / 254 |
+| 16 × MSS (macOS) | 570 | 632 | 53 | 150 / 99 |
+| 64 × MSS (macOS) | 759 | 859 | 52 | 426 / 292 |
+| `TCP_TMR_INTERVAL 100` (macOS) | 614 | 675 | 91 | 239 / 175 |
+
+Mixed, Linux VM netns, both directions at once (each an echo), Mbit/s each way, 5 runs (3 with delay):
+
+| lwIP options | kernel → embedded | embedded → kernel | RTT 50 ms: k → e / e → k | 1 % loss: k → e / e → k |
+|---|---|---|---|---|
+| as shipped | 38 | 161 | 3.9 / 3.9 | 4.8 / 3.6 |
+| `LWIP_TCP_SACK_OUT 1` | 41 | 149 | 4.0 / 3.8 | 4.8 / 5.4 (1 of 5 runs stalled > 15 s) |
+| 64 × MSS | 15 | 27 (1 of 5 runs stalled > 15 s) | 3.6 / 2.4 (`send_refused` 197–508 vs 0–88) | — |
+
+Findings:
+
+1. The drops are the shim's, not the stack's: `out_full` (the packet pipe) stayed 0 everywhere; every loss was a
+   `send_refused` in `fipsd/src/ipv6/shim.c`, which drops a host packet when the node dispatcher's mailbox is full
+   (upstream's reader blocks instead), nostrc-c65a5. Bursts from many streams, or from bigger windows, overflow it.
+2. lwIP then recovers mostly by RTO: it leaves fast recovery on the first new ACK (Reno), its sender ignores SACK,
+   and RTO runs on 500 ms ticks with backoff, so 16 streams spend most of their time waiting (a 100 ms timer
+   interval gave +70 %), and 1 % random loss costs an order of magnitude with occasional stalls over 15 s
+   (nostrc-o2xea; the Windows stall nostrc-r3nqp looks like the same chain).
+3. Window size is not the limit while (1) stands: 64 × MSS gains 28 % in-process without loss but loses 2–6× in the
+   mixed run. At 50 ms RTT a 32 × MSS window caps a stream near 6 Mbit/s (3.9 each way measured with both
+   directions busy); the larger window is the right next step once the shim pushes back instead of dropping, and
+   the ustack can then treat a full pipe as backpressure rather than loss (nostrc-rm89s).
+4. `LWIP_TCP_SACK_OUT` (the receiver's SACK blocks, for a kernel sender) showed no difference outside the noise;
+   it is left off. Window scaling (shift 2, windows up to 256 KiB) stays on for the larger window later.
+
+Decision: the options stay as shipped (TCP_MSS 1220, TCP_WND = TCP_SND_BUF = 32 × MSS, window scale 2, no SACK, 250 ms
+timer). Memory per connection stays bounded: up to TCP_SND_BUF (39 KiB) in lwIP's send queue, up to TCP_WND (39 KiB)
+queued toward the application, out-of-order segments within the window, and up to `USTACK_CREDITS × USTACK_CHUNK`
+(128 KiB) of application bytes read ahead of lwIP; doubling the window would add about 78 KiB per connection.
+A shorter timer interval was not taken: it raises the stack fiber's idle wakeups from 4/s to 10/s while any
+connection is open, which an embedded (battery) host pays for.
+
 ## Recommended design
 
 ```
@@ -159,13 +225,22 @@ Unrelated observation: `fipsd` on macOS logs `started DEGRADED: udp` for a `127.
  SSL_set_fd(fd) ...                             ^ timers via select timeout              (FSP port 256, same bytes as TUN mode)
 ```
 
-One lwIP instance per process (n64iq already has one runtime and one node per process), so the route hook goes
-away. The userspace stack is a `fipsd_subsystem` registered after the node. Stop order:
+One lwIP instance per process. (As built, one ustack serves up to `FIPSD_USTACK_MAX_PIPES` in-process nodes, so the
+route-by-source hook stayed.) The userspace stack is a `fipsd_subsystem` registered after each pipe's shim subsystem.
+Stop order, as built (nostrc-n64iq.5; the authoritative text is in `fipsd/src/ustack/ustack.h`): a graceful runtime
+drain runs the drain hooks in reverse registration order, so
 
-1. Stream quiesce (bounded by the stop grace).
-2. Userspace stack stop.
-3. Shim stop, which drains host → mesh packets still in the pipe into the node.
-4. Node drain (Disconnect), then node stop.
+1. stream quiesce: the stack's drain hook waits, bounded by `fipsd_ustack_config.quiesce_ms` (default 5 s), until
+   nothing the applications wrote is still on its way and every acknowledged byte is in its descriptor
+   (`fipsd_ustack_quiesce`);
+2. stack stop: the stack fiber stops and tears down, resetting whatever is still open, closing each stream's stack
+   end once its pumps have exited, answering pending connects and accepts with `ECANCELED`, and leaving its last
+   segments in the pipe;
+3. shim drain: the shim stops, carrying what the pipe holds into the node;
+4. node drain (Disconnect), then the runtime stops everything.
+
+An immediate shutdown skips step 1. A stop never truncates data the stack accepted or acknowledged unless the
+quiesce bound expires first (counted in `quiesce_expired`).
 
 The TUN path and fipsd's default behaviour are unchanged: fipsd keeps `.tun`.
 
@@ -278,7 +353,7 @@ userspace TCP over the IPv6 shim.**
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| Throughput variance in mixed mode (11–106 Mbit/s; `frames_out` well above the minimum, so retransmissions) on a loaded 2-vCPU VM | slow sessions under loss | perf bead: find the drop point (pipe full vs `send_refused` vs UDP buffers); lwIP SACK (`LWIP_TCP_SACK_OUT`), window scaling, larger TCP_WND; zero-copy pbufs |
+| Throughput variance in mixed mode (11–106 Mbit/s; `frames_out` well above the minimum, so retransmissions) on a loaded 2-vCPU VM | slow sessions under loss | measured ("Performance measurements"): the drop point is the shim's `send_refused` (nostrc-c65a5), recovery is lwIP's RTO (nostrc-o2xea); SACK and a larger TCP_WND wait on those (nostrc-rm89s) |
 | lwIP symbol namespace | link clashes in consumers (one already) | prefixed vendored build + hidden visibility in `libfipsnode` |
 | Graceful-stop correctness (findings 2–3) | truncated streams or hung peers at shutdown | quiesce semantics + pipe drain on shim stop; tests for FIN/TIME_WAIT/CLOSEPEND paths |
 | Process-global fiber scheduler | a host using libgo or wanting two nodes | document one node per process; `gof_init` coexistence test |
@@ -300,16 +375,16 @@ userspace TCP over the IPv6 shim.**
 | 7 | n64iq-b: `libfipsnode` public API + pkg-config + install + export macros (create/start/stop/status/events/streams) | L | 3, 6 |
 | 8 | n64iq-c: readiness events and peer status from notices (event fd), npub ↔ address mapping, remote npub on accept | M | 7 |
 | 9 | n64iq-d: example + out-of-tree pkg-config test: two processes, no root, stream exchange (the spike's `spike_peer` scenario) | S | 7 |
-| 10 | Tests: in-tree two-node userspace TCP ctest (from `spike_two_nodes.c`); opt-in privileged Linux netns mixed TUN/embedded interop (from `mixed_tun_interop.sh`) | M | 3 |
+| 10 | Tests: in-tree two-node userspace TCP ctest (from `spike_two_nodes.c`; landed with 3 as `FipsdUstackTest`); opt-in privileged Linux netns mixed TUN/embedded interop (from `mixed_tun_interop.sh`) | M | 3 |
 | 11 | Windows embedded path: build + run the two-process scenario on the Windows VM | M | 4, 9 |
 | 12 | Perf: mixed-mode retransmissions, lwIP tuning (SACK, window scale), zero-copy pbuf path | M | 3 |
 
-## How to run the prototype
+## How to run
 
 ```sh
+ctest --test-dir build -R FipsdUstack --output-on-failure                    # in-process, no root (always built)
 cmake -B build -DFIPSD_ENABLE_USERSPACE_TCP_SPIKE=ON
-cmake --build build --target fipsd_spike_userspace_tcp fipsd_spike_userspace_peer fipsd
-ctest --test-dir build -R FipsdSpikeUserspaceTcpTest --output-on-failure     # in-process, no root
+cmake --build build --target fipsd_spike_userspace_peer fipsd
 # two processes, no root: see spike_peer.c's header; configs as in mixed_tun_interop.sh
 sudo fipsd/spike/userspace_tcp/mixed_tun_interop.sh build/fipsd/fipsd \
      build/fipsd/spike/userspace_tcp/fipsd_spike_userspace_peer           # Linux, TUN daemon + embedded node
