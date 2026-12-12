@@ -256,6 +256,9 @@ FIPS_CORE_API fips_rekey_seal_refusal fips_rekey_seal_prompt(fips_rekey *m, fips
                                                              fips_rekey_sealed_prompt *out);
 FIPS_CORE_API fips_rekey_view fips_rekey_get_view(const fips_rekey *m);
 FIPS_CORE_API size_t fips_rekey_bindings(const fips_rekey *m, fips_rekey_binding out[3]);
+/* Retire only an unestablished FSP initiator leg when responder candidates
+ * still exist. The host must execute the returned release/unbind outputs. */
+FIPS_CORE_API bool fips_rekey_cancel_fsp_opening(fips_rekey *, fips_rekey_outputs *);
 FIPS_CORE_API bool fips_rekey_close_machine(fips_rekey *m, fips_rekey_close why,
                                             fips_rekey_outputs *out, fips_rekey_carry *carry);
 FIPS_CORE_API void fips_rekey_destroy(fips_rekey *m);

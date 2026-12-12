@@ -119,6 +119,19 @@ static void execute(handlers *h, probe_job *j, const fips_probe_actions *actions
             if (x->established) {
                 j->teardown_refused = true; j->refused_reason = FIPS_PROBE_LEFT_IdleTimeout; break;
             }
+            if (fips_rekey_get_view(&entry->machine).candidates) {
+                /* The peer's msg1 belongs to the peer, not this probe. Keep
+                 * its awaiting-msg3 state, route, identity and MTU clamp. */
+                hs_outputs_clear(&h->session_out);
+                if (fips_rekey_cancel_fsp_opening(&entry->machine, &h->session_out)) {
+                    hs_timers_invalidate(h);
+                    h->dataplane->needs_publish = true;
+                    (void)hs_session_execute(h, entry, NULL, 0);
+                }
+                j->teardown_refused = true;
+                j->refused_reason = FIPS_PROBE_LEFT_Replaced;
+                break;
+            }
             {
                 fips_rekey_carry carry = {0};
                 hs_outputs_clear(&h->session_out);
@@ -131,6 +144,8 @@ static void execute(handlers *h, probe_job *j, const fips_probe_actions *actions
                 hs_outputs_clear(&h->session_out);
                 fipsd_dp_mtu_release(h->dataplane, &j->target); /* release probe-owned clamp */
                 x->used = false; x->established = false; ++h->counters.sess_closed;
+                hs_timers_invalidate(h);
+                h->dataplane->needs_publish = true;
             }
             break;
         }
