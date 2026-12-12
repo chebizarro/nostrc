@@ -255,9 +255,11 @@ static void offer_policy(fips_identity *me, fips_identity *them, const char *pol
         "node: {rendezvous: {nostr: {enabled: true, policy: %s, advert_relays: ['%s'], dm_relays: ['%s'], stun_servers: ['stun.example.com:3478']}}}\n"
         "peers: [{npub: '%s', %s}]\n", policy, fixture_url(f, 0), fixture_url(f, 0), npub, peer_settings);
     fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(config);
+    GoSwap *configs = go_swap_create(config, fipsd_config_free); CHECK(configs);
+    fipsd_node *node = fipsd_node_create(configs, NULL); CHECK(node);
     observer o = {.notices = go_channel_create(256)};
     fipsd_rendezvous_driver driver = {.user = &o, .traversal_offer = offer, .signal_admission = admission, .boundary = boundary};
-    fipsd_nostr_runtime *r = fipsd_nostr_runtime_create(config, me, NULL, driver); CHECK(r); fipsd_config_free(config);
+    fipsd_nostr_runtime *r = fipsd_nostr_runtime_create(config, me, fipsd_node_get_context(node), driver); CHECK(r);
     fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.handle_signals = false; rc.workers = 2;
     fipsd_runtime *host = fipsd_runtime_create(&rc); CHECK(host);
     CHECK(fipsd_runtime_register(host, fipsd_nostr_runtime_subsystem(r)) == 0 && fipsd_runtime_start(host) == 0);
@@ -267,14 +269,29 @@ static void offer_policy(fips_identity *me, fips_identity *them, const char *pol
     fipsd_nostr_traversal p = {.issued_at = now_ms(), .expires_at = now_ms() + 120000};
     strcpy(p.sender_npub, npub);
     CHECK(fips_identity_npub(me, p.recipient_npub, sizeof p.recipient_npub) == FIPS_IDENTITY_OK);
-    strcpy(p.session_id, "policy"); strcpy(p.nonce, "policy-nonce");
-    NostrEvent *e; CHECK(fipsd_nostr_traversal_build(them, key, &p, now_ms() / 1000, 120, &e) == FIPSD_NOSTR_OK);
-    char *json = fipsd_nostr_event_json(e, true); CHECK(json); fixture_call(f, INJECT, 0, json); free(json); nostr_event_free(e);
-    CHECK(wait_text(&o, ADMISSION, -1, p.session_id).ok == expect_admitted);
-    if (expect_admitted) CHECK(wait_text(&o, OFFERED, -1, p.session_id).ok);
+    unsigned want_offers = 0;
+    for (unsigned i = 0; i < (strcmp(policy, "open") ? 3u : 1u); ++i) {
+        if (i == 1) {
+            fipsd_config *updated = fipsd_config_parse("peers: []", strlen("peers: []"), NULL); CHECK(updated);
+            CHECK(go_swap_store(configs, updated)); /* remove */
+        } else if (i == 2) {
+            snprintf(yaml, sizeof yaml, "node: {rendezvous: {nostr: {enabled: true}}}\n"
+                "peers: [{npub: '%s', addresses: [{transport: udp, addr: nat}]}]\n", npub);
+            fipsd_config *updated = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(updated);
+            CHECK(go_swap_store(configs, updated)); /* add via UDP NAT */
+        }
+        snprintf(p.session_id, sizeof p.session_id, "policy-%u", i);
+        snprintf(p.nonce, sizeof p.nonce, "policy-nonce-%u", i);
+        NostrEvent *e; CHECK(fipsd_nostr_traversal_build(them, key, &p, now_ms() / 1000, 120, &e) == FIPSD_NOSTR_OK);
+        char *json = fipsd_nostr_event_json(e, true); CHECK(json); fixture_call(f, INJECT, 0, json); free(json); nostr_event_free(e);
+        bool want = i == 0 ? expect_admitted : i == 2;
+        CHECK(wait_text(&o, ADMISSION, -1, p.session_id).ok == want);
+        if (want) { ++want_offers; CHECK(wait_text(&o, OFFERED, -1, p.session_id).ok); }
+    }
     fipsd_runtime_shutdown(host); CHECK(fipsd_runtime_run(host) == FIPSD_RUN_OK);
-    CHECK(atomic_load(&o.offers) == (unsigned)expect_admitted);
+    CHECK(atomic_load(&o.offers) == want_offers);
     fipsd_runtime_destroy(host); fipsd_nostr_runtime_destroy(r); fixture_destroy(f);
+    fipsd_node_destroy(node); go_swap_free(configs);
     void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);
 }
 

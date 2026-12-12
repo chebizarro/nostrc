@@ -523,6 +523,45 @@ static void awaiting(fipsd_nostr_runtime *r)
     for (size_t i = 0; i < r->outgoing_cap; ++i) if (r->outgoing[i].active) any = true;
     fipsd_signal_router_awaiting(&r->router, any);
 }
+static bool traversal_peer(const fipsd_config_value *p)
+{
+    if (fipsd_config_bool(fipsd_config_member(p, "via_nostr"))) return true;
+    const fipsd_config_value *addresses = fipsd_config_member(p, "addresses");
+    for (size_t i = 0; i < fipsd_config_count(addresses); ++i) {
+        const fipsd_config_value *a = fipsd_config_at(addresses, i);
+        const char *transport = fipsd_config_string(fipsd_config_member(a, "transport"));
+        const char *addr = fipsd_config_string(fipsd_config_member(a, "addr"));
+        if (transport && addr && !strcmp(transport, "udp") && !strcmp(addr, "nat")) return true;
+    }
+    return false;
+}
+
+static bool traversal_allowed(fipsd_nostr_runtime *r, const fips_peer_identity *sender)
+{
+    if (!r->node) {
+        /* Standalone runtime has no reload source; use the validated startup set. */
+        char hex[65]; sodium_bin2hex(hex, sizeof hex, sender->pubkey.bytes, 32);
+        peer_slot *p = peer(r, hex, false);
+        return p && p->traversal_configured;
+    }
+    /* A published config is the authority, not a TRACK command or cached
+     * advert. Hold one immutable generation through the admission decision. */
+    GoRefPtr ref = fipsd_node_config(r->node);
+    if (!ref.ptr) return false;
+    const fipsd_config_value *peers = fipsd_config_get(ref.ptr, "peers");
+    bool allowed = false;
+    for (size_t i = 0; !allowed && i < fipsd_config_count(peers); ++i) {
+        const fipsd_config_value *p = fipsd_config_at(peers, i);
+        const char *npub = fipsd_config_string(fipsd_config_member(p, "npub"));
+        fips_peer_identity configured;
+        allowed = traversal_peer(p) && npub &&
+            fips_peer_identity_from_npub(r->secp, npub, strlen(npub), &configured) == FIPS_IDENTITY_OK &&
+            !memcmp(sender->pubkey.bytes, configured.pubkey.bytes, sizeof sender->pubkey.bytes);
+    }
+    go_refptr_release(&ref);
+    return allowed;
+}
+
 static void receive_signal(fipsd_nostr_runtime *r, NostrEvent *e)
 {
     fipsd_nostr_traversal p; fipsd_nostr_freshness fresh;
@@ -554,14 +593,9 @@ static void receive_signal(fipsd_nostr_runtime *r, NostrEvent *e)
             if (r->driver.traversal_answer) r->driver.traversal_answer(r->driver.user, &p);
         }
     } else {
-        bool allowed = r->open;
         fips_peer_identity sender;
-        if (!allowed && fips_peer_identity_from_npub(r->secp, p.sender_npub,
-                strlen(p.sender_npub), &sender) == FIPS_IDENTITY_OK) {
-            char hex[65]; sodium_bin2hex(hex, sizeof(hex), sender.pubkey.bytes, 32);
-            peer_slot *q = peer(r, hex, false);
-            allowed = q && q->traversal_configured;
-        }
+        bool allowed = r->open || (fips_peer_identity_from_npub(r->secp, p.sender_npub,
+            strlen(p.sender_npub), &sender) == FIPS_IDENTITY_OK && traversal_allowed(r, &sender));
         if (!allowed) {
             uint64_t now = mono();
             ++r->offer_refused;
@@ -948,14 +982,7 @@ fipsd_nostr_runtime *fipsd_nostr_runtime_create(const fipsd_config *c, const fip
         if (!npub || fips_peer_identity_from_npub(r->secp, npub, strlen(npub), &identity) != FIPS_IDENTITY_OK) goto fail;
         char key[65]; sodium_bin2hex(key, sizeof(key), identity.pubkey.bytes, 32);
         peer_slot *slot = peer(r, key, true); if (!slot) goto fail; slot->configured = true;
-        slot->traversal_configured = fipsd_config_bool(fipsd_config_member(p, "via_nostr"));
-        const fipsd_config_value *addresses = fipsd_config_member(p, "addresses");
-        for (size_t j = 0; !slot->traversal_configured && j < fipsd_config_count(addresses); ++j) {
-            const fipsd_config_value *address = fipsd_config_at(addresses, j);
-            const char *transport = fipsd_config_string(fipsd_config_member(address, "transport"));
-            const char *addr = fipsd_config_string(fipsd_config_member(address, "addr"));
-            slot->traversal_configured = transport && addr && !strcmp(transport, "udp") && !strcmp(addr, "nat");
-        }
+        slot->traversal_configured = traversal_peer(p);
     }
     if (r->driver.prepare && !r->driver.prepare(r->driver.user, c, r)) goto fail;
     return r;
