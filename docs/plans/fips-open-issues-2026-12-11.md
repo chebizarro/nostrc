@@ -125,3 +125,11 @@ work can go to Codex.
   checkers, and `git diff --check`; the static-check suite if workflows or the
   selection inventory change.
 - Nostr-touching lanes run the `nostr-protocol-smells` review before merge.
+
+## Progress
+
+**Wave 28 (merged at d1405c9eb):**
+- **Closed:** `qtpj9.12` (H1 memory in the settle core, host guard removed), `qtpj9.13`, `qtpj9.10`, `e67bo` (old Rust pin bug, fixed upstream in 1b4dcd6 and included in 6e44e88b), and `28k61` (spike: lwIP over the IPv6 shim; design doc `docs/designs/fips-embedded-ipv6-spike-2026-12-11.md`).
+- **`3ski6`:** not reproduced in about 1,000 runs. Stays open at P3 with a deterministic lane-admission regression test (`FipsdTcpLaneAdmitTest`).
+- **New:** `n64iq.1`–`.12` (embedded library breakdown); `ckolp` (author-only advert feedback correlation); `9l5bo` (`FipsTopE2eTest` flake).
+- **Integrated gates:** macOS ASan 247/247 and TSan 246/246, `fips-diff` 11/11, soak passed; Linux GCC `-Werror` 248/248 with 0 warnings.
