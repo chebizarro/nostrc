@@ -97,6 +97,7 @@ typedef struct ustack_if {
     uint8_t *scratch;               /* the pipe's MTU: a chained pbuf made contiguous */
     uint16_t mtu;
     bool up;
+    bool blocked;                   /* the pipe refused a segment: wait on its writable wake */
 } ustack_if;
 
 #define USTACK_COUNTERS(X) X(frames_in) X(frames_out) X(out_full) X(out_closed) X(out_errors) X(in_errors) \
@@ -121,6 +122,7 @@ struct fipsd_ustack {
     fipsd_ustack_listener *listeners;
     ustack_req *quiesce;
     uint32_t ticks;                 /* lwIP's slow timer count at the last orphan check */
+    unsigned resume_turn;           /* rotates which PCB resumes first after a full pipe */
     uint64_t rexmit_base;           /* fipsd_lwip_retransmits at start (lwIP's count is per process) */
 #define USTACK_COUNTER_FIELD(name) _Atomic uint64_t name;
     USTACK_COUNTERS(USTACK_COUNTER_FIELD)

@@ -729,6 +729,17 @@ nostrc_describe_test(FipsdIpv6FirewallTest OWNER fipsd TARGETS fipsd_ipv6_firewa
 nostrc_describe_test(FipsdIpv6TwoNodesTest OWNER fipsd TARGETS fipsd_ipv6_two_nodes_test)
 nostrc_describe_test(FipsdIpv6PipeTest OWNER fipsd TARGETS fipsd_ipv6_pipe_test)
 nostrc_describe_test(FipsdIpv6PrivilegedSmokeTest OWNER fipsd TARGETS fipsd_ipv6_privileged_test)
+# The shim's back-pressure toward the host (nostrc-c65a5, nostrc-rm89s): a full
+# node mailbox parks the reader, a full pipe holds the host; nothing is lost.
+# serial: one worker, so the reader meets the mailbox full deterministically.
+fipsd_unit_test(fipsd_ipv6_shim_backpressure_test test_ipv6_shim_backpressure.c)
+add_dependencies(fipsd_tests fipsd_ipv6_shim_backpressure_test)
+add_test(NAME FipsdIpv6ShimBackpressureTest COMMAND fipsd_ipv6_shim_backpressure_test serial)
+add_test(NAME FipsdIpv6ShimBackpressureSaturateTest COMMAND fipsd_ipv6_shim_backpressure_test saturate)
+set_tests_properties(FipsdIpv6ShimBackpressureTest FipsdIpv6ShimBackpressureSaturateTest PROPERTIES TIMEOUT 300
+  LABELS "fips;ipv6;node")
+nostrc_describe_test(FipsdIpv6ShimBackpressureTest OWNER fipsd TARGETS fipsd_ipv6_shim_backpressure_test)
+nostrc_describe_test(FipsdIpv6ShimBackpressureSaturateTest OWNER fipsd TARGETS fipsd_ipv6_shim_backpressure_test)
 # Userspace TCP over the shim's packet pipe (nostrc-n64iq.3): two in-process
 # nodes and one stack, on the local stream pairs and on the loopback TCP pairs
 # every platform falls back to (nostrc-n64iq.4); and the assembly's embedded

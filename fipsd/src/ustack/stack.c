@@ -469,6 +469,12 @@ static void check_orphans(fipsd_ustack *st)
 }
 
 /* ---- pipes ---- */
+/* A full pipe is back-pressure, not loss (nostrc-rm89s): the shim parks on
+ * the node rather than dropping (nostrc-c65a5), so the pipe fills only while
+ * the node is behind. ERR_MEM leaves the segment on lwIP's unsent queue
+ * (tcp_output stops at it, a pure ACK keeps TF_ACK_NOW) and the stack fiber
+ * waits on the pipe's writable wake to send again (resume_output), instead of
+ * dropping it for an RTO to resend. */
 static err_t if_output(struct netif *n, struct pbuf *p, const ip6_addr_t *dst)
 {
     (void)dst;
@@ -477,12 +483,29 @@ static err_t if_output(struct netif *n, struct pbuf *p, const ip6_addr_t *dst)
     const uint8_t *bytes = p->payload;
     if (p->len != p->tot_len) { (void)pbuf_copy_partial(p, u->scratch, p->tot_len, 0); bytes = u->scratch; }
     if (fipsd_ipv6_pipe_send(u->pipe, bytes, p->tot_len) == 0) { USTACK_COUNT(u->st, frames_out); return ERR_OK; }
-    switch (errno) {   /* never blocks: a dropped segment is retransmitted */
-    case EAGAIN: USTACK_COUNT(u->st, out_full); break;
-    case EPIPE: USTACK_COUNT(u->st, out_closed); break;
+    switch (errno) {
+    case EAGAIN: USTACK_COUNT(u->st, out_full); u->blocked = true; return ERR_MEM;
+    case EPIPE: USTACK_COUNT(u->st, out_closed); break;   /* no shim: dropped, as a down link drops */
     default: USTACK_COUNT(u->st, out_errors); break;
     }
     return ERR_OK;
+}
+/* The pipe has room again: every PCB with output held back sends it, from a
+ * rotating start so no connection always goes first. A PCB whose output the
+ * pipe refuses again marks the pipe blocked, and the next wake resumes it. */
+static void resume_output(fipsd_ustack *st)
+{
+    size_t count = 0;
+    for (struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next) ++count;
+    if (!count) return;
+    size_t first = st->resume_turn++ % count;
+    for (size_t pass = 0; pass < 2; ++pass) {
+        size_t i = 0;
+        for (struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next, ++i) {
+            if ((pass == 0) != (i >= first)) continue;
+            if (p->unsent || (p->flags & TF_ACK_NOW)) (void)tcp_output(p);
+        }
+    }
 }
 static err_t if_init(struct netif *n)
 {
@@ -579,9 +602,10 @@ static void stack_fiber(void *arg)
 {
     fipsd_ustack *st = arg;
     for (;;) {
-        GoSelectCase cases[2 + FIPSD_USTACK_MAX_PIPES];
-        void *values[2 + FIPSD_USTACK_MAX_PIPES] = {0};
-        ustack_if *from[2 + FIPSD_USTACK_MAX_PIPES] = {0};
+        GoSelectCase cases[2 + 2 * FIPSD_USTACK_MAX_PIPES];
+        void *values[2 + 2 * FIPSD_USTACK_MAX_PIPES] = {0};
+        ustack_if *from[2 + 2 * FIPSD_USTACK_MAX_PIPES] = {0};
+        bool room[2 + 2 * FIPSD_USTACK_MAX_PIPES] = {0};
         size_t n = 0;
         cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, st->events, NULL, &values[n]}; ++n;
         cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, st->stop, NULL, &values[n]}; ++n;
@@ -590,8 +614,13 @@ static void stack_fiber(void *arg)
             from[n] = &st->pipes[i];
             cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, fipsd_ipv6_pipe_inbound(st->pipes[i].pipe), NULL, &values[n]};
             ++n;
+            if (!st->pipes[i].blocked) continue;
+            from[n] = &st->pipes[i]; room[n] = true;
+            cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, fipsd_ipv6_pipe_writable(st->pipes[i].pipe), NULL, &values[n]};
+            ++n;
         }
-        /* Wake for a message, a packet, the stop, or lwIP's next timer. */
+        /* Wake for a message, a packet, room toward the mesh, the stop, or
+         * lwIP's next timer. */
         u32_t sleep = sys_timeouts_sleeptime();
         int i = sleep == SYS_TIMEOUTS_SLEEPTIME_INFINITE ? go_select(cases, n)
                                                          : go_select_timeout(cases, n, sleep).selected_case;
@@ -600,6 +629,9 @@ static void stack_fiber(void *arg)
             handle(st, values[0]);
             void *v;
             for (int k = 0; k < BATCH && go_channel_try_receive(st->events, &v) == 0 && v; ++k) handle(st, v);
+        } else if (i >= 2 && room[i]) {
+            from[i]->blocked = false;
+            resume_output(st);
         } else if (i >= 2) {
             ustack_if *u = from[i];
             if (!values[i]) {   /* the pipe's channel closed: it is gone */

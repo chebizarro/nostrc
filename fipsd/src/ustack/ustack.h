@@ -95,7 +95,8 @@ typedef struct fipsd_ustack_listener fipsd_ustack_listener;
 typedef struct fipsd_ustack_counters {
     uint64_t frames_in;          /* packets from the pipes into lwIP */
     uint64_t frames_out;         /* packets lwIP handed to a pipe */
-    uint64_t out_full;           /* dropped: the pipe toward the mesh was full (TCP retransmits) */
+    uint64_t out_full;           /* held: the pipe toward the mesh was full; lwIP keeps the segment
+                                  * unsent and sends it when the pipe has room (not a loss) */
     uint64_t out_closed;         /* dropped: the pipe's shim was not running */
     uint64_t out_errors;         /* dropped: any other refusal (oversize) */
     uint64_t in_errors;          /* packets lwIP could not take (allocation) */

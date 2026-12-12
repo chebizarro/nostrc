@@ -68,7 +68,7 @@ struct fipsd_ipv6_shim {
     fipsd_ipv6_fragments *frags;
     _Atomic uint64_t read, hairpinned, off_mesh, unreachable_sent, too_big, forwarded, fragments, send_refused;
     _Atomic uint64_t delivered, undeliverable, written, write_errors, clamped_out, clamped_in, passed_through, path_updates;
-    _Atomic uint64_t passthrough_drops;
+    _Atomic uint64_t passthrough_drops, send_parked;
 };
 #define COUNT(s, field) atomic_fetch_add_explicit(&(s)->field, 1, memory_order_relaxed)
 static fips_instant now_of(fipsd_ipv6_shim *s) { return s->clock.now(s->clock.ctx); }
@@ -134,7 +134,7 @@ fipsd_ipv6_shim_counters fipsd_ipv6_shim_counters_read(const fipsd_ipv6_shim *s)
         .undeliverable = LOAD(undeliverable), .written = LOAD(written), .write_errors = LOAD(write_errors),
         .clamped_out = LOAD(clamped_out), .clamped_in = LOAD(clamped_in), .passed_through = LOAD(passed_through),
         .path_updates = LOAD(path_updates), .host_drops = fipsd_ipv6_queue_dropped(s->queue),
-        .passthrough_drops = LOAD(passthrough_drops)};
+        .passthrough_drops = LOAD(passthrough_drops), .send_parked = LOAD(send_parked)};
 #undef LOAD
 }
 
@@ -149,15 +149,28 @@ static void answer_oversize(fipsd_ipv6_shim *s, const uint8_t *packet, size_t le
 {
     if (fipsd_ipv6_answer_oversize(packet, len, mtu, s->limiter, now_of(s), s->queue)) COUNT(s, too_big);
 }
+/* Hands a datagram to the node, parking the reader while the dispatcher's
+ * mailbox is full, as upstream's reader blocks on its channel (nostrc-c65a5):
+ * back-pressure toward the host (the pipe fills, a TUN's kernel queue fills),
+ * never a wait inside the dispatcher, which takes commands without waiting on
+ * the shim. A stop ends the park; the datagram is then carried as the stop's
+ * drain carries the pipe: it parks again until the runtime itself is shutting
+ * down (its root context cancelled), after which it only takes the room there
+ * is. Refused (counted) only then, or for an oversize datagram. */
 static void send_datagram(fipsd_ipv6_shim *s, const fips_node_addr *peer, const uint8_t *payload, size_t len)
 {
-    if (fipsd_node_handlers_send(s->cfg.handlers, peer, FIPSD_IPV6_PORT, FIPSD_IPV6_PORT, payload, len) == 0) {
-        COUNT(s, forwarded); return;
-    }
-    /* The dispatcher's mailbox is full (upstream's reader blocks on its
-     * channel instead); dropped and counted, logged at each doubling. */
+    fipsd_node_handlers *h = s->cfg.handlers;
+    if (fipsd_node_handlers_send(h, peer, FIPSD_IPV6_PORT, FIPSD_IPV6_PORT, payload, len) == 0) { COUNT(s, forwarded); return; }
+    COUNT(s, send_parked);
+    int rc = -1;
+    if (!go_channel_is_closed(s->stop))
+        rc = fipsd_node_handlers_send_wait(h, peer, FIPSD_IPV6_PORT, FIPSD_IPV6_PORT, payload, len, s->stop);
+    if (rc != 0 && s->rt && !go_context_is_canceled(fipsd_runtime_context(s->rt)))
+        rc = fipsd_node_handlers_send_wait(h, peer, FIPSD_IPV6_PORT, FIPSD_IPV6_PORT, payload, len,
+                                           go_context_done(fipsd_runtime_context(s->rt)));
+    if (rc == 0) { COUNT(s, forwarded); return; }
     uint64_t n = COUNT(s, send_refused) + 1;
-    if ((n & (n - 1)) == 0) FIPSD_WARN(MOD, "node not taking datagrams; dropping packets toward it (dropped=%llu)", (unsigned long long)n);
+    if ((n & (n - 1)) == 0) FIPSD_WARN(MOD, "node not taking datagrams at shutdown; dropping packets toward it (dropped=%llu)", (unsigned long long)n);
 }
 /* The node-side judgement upstream takes on a datagram it holds, with the
  * shim's replica of the node's limits: a payload over the smaller of the
@@ -240,6 +253,7 @@ static void pipe_reader(void *arg)
         void *v = NULL, *stop = NULL;
         GoSelectCase cases[] = {{GO_SELECT_RECEIVE, outbound, NULL, &v}, {GO_SELECT_RECEIVE, s->stop, NULL, &stop}};
         if (go_select(cases, 2) != 0 || !v) continue;
+        fipsd_ipv6_pipe_took(s->cfg.pipe);
         fipsd_ipv6_packet *p = v;
         bool more = handle_tun_packet(s, p->bytes, p->len);
         free(p);
