@@ -740,6 +740,11 @@ set_tests_properties(FipsdIpv6ShimBackpressureTest FipsdIpv6ShimBackpressureSatu
   LABELS "fips;ipv6;node")
 nostrc_describe_test(FipsdIpv6ShimBackpressureTest OWNER fipsd TARGETS fipsd_ipv6_shim_backpressure_test)
 nostrc_describe_test(FipsdIpv6ShimBackpressureSaturateTest OWNER fipsd TARGETS fipsd_ipv6_shim_backpressure_test)
+fipsd_unit_test(fipsd_ipv6_held_order_test test_ipv6_held_order.c)
+add_dependencies(fipsd_tests fipsd_ipv6_held_order_test)
+add_test(NAME FipsdIpv6HeldOrderTest COMMAND fipsd_ipv6_held_order_test)
+set_tests_properties(FipsdIpv6HeldOrderTest PROPERTIES TIMEOUT 300 LABELS "fips;ipv6;node")
+nostrc_describe_test(FipsdIpv6HeldOrderTest OWNER fipsd TARGETS fipsd_ipv6_held_order_test)
 # Userspace TCP over the shim's packet pipe (nostrc-n64iq.3): two in-process
 # nodes and one stack, on the local stream pairs and on the loopback TCP pairs
 # every platform falls back to (nostrc-n64iq.4); and the assembly's embedded

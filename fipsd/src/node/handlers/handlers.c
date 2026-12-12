@@ -10,7 +10,7 @@ void fipsd_node_handlers_config_default(fipsd_node_handlers_config *c)
         .session_capacity = 256, .notice_capacity = 64, .command_capacity = 64,
         .pending_per_destination = 8, .tick_ms = 1000, .tree_announce_min_interval_ms = 500,
         .tree_reeval_ms = 60000, .bloom_debounce_ms = 500, .lookup_recent_expiry_ms = 10000,
-        .timing = fipsd_peer_timing_default(), .parent_hysteresis = 0.2};
+        .timing = fipsd_peer_timing_default(), .parent_hysteresis = 0.2, .routing_hold_ms = 30000};
 }
 fips_instant hs_now(handlers *h) { return h->clock.now(h->clock.ctx); }
 uint64_t hs_elapsed_ms(fips_instant now, fips_instant earlier)
@@ -64,7 +64,8 @@ void hs_notice_full(handlers *h, const fipsd_node_notice *notice, const uint8_t 
     if (!h->notices) return;
     /* A state-change notice is observable only after the control snapshot that
      * reflects it; per-datagram notices do not pay for a snapshot. */
-    if (notice->kind != FIPSD_NOTICE_DATAGRAM && h->attached) hs_publish(h, hs_now(h));
+    if (notice->kind != FIPSD_NOTICE_DATAGRAM && notice->kind != FIPSD_NOTICE_HOST_REFUSED && h->attached)
+        hs_publish(h, hs_now(h));
     fipsd_node_notice *n = malloc(sizeof(*n) + len);
     if (!n) { ++h->counters.notices_dropped; return; }
     *n = *notice; n->len = len;
@@ -100,6 +101,7 @@ fipsd_node_handlers *fipsd_node_handlers_create(const fipsd_node_handlers_config
     if (h->cfg.lookup_attempt_count > UINT8_MAX) h->cfg.lookup_attempt_count = UINT8_MAX;
     if (!fipsd_peer_timing_valid(h->cfg.timing)) h->cfg.timing = d.timing;
     if (h->cfg.parent_hysteresis <= 0) h->cfg.parent_hysteresis = d.parent_hysteresis;
+    if (!h->cfg.routing_hold_ms) h->cfg.routing_hold_ms = d.routing_hold_ms;
     h->notices = go_channel_create(h->cfg.notice_capacity);
     h->commands = go_channel_create(h->cfg.command_capacity);
     if (!h->notices || !h->commands || !hs_provider_init(h)) { fipsd_node_handlers_destroy(h); return NULL; }

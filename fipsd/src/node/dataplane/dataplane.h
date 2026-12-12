@@ -261,6 +261,11 @@ bool fipsd_dp_preopened(struct fipsd_node_handlers *, struct peer_rec *carrier, 
     const fips_node_addr *src, const uint8_t *frame, size_t len);
 void fipsd_dp_tighten_via(struct fipsd_node_handlers *, const fips_node_addr *, uint16_t);
 bool fipsd_dp_route(struct fipsd_node_handlers *, const fips_session_datagram *, const fips_node_addr *, bool, const fipsd_dp_packet *session_send);
+/* Whether a datagram this node originates toward dest has a next hop now, as
+ * fipsd_dp_route would pick it (nostrc-3231q): *mtu, that hop's link MTU
+ * under dest's learned path MTU; *has_peers, whether the node has any peer.
+ * Dispatcher only (it uses the route scratch). */
+bool fipsd_dp_route_probe(struct fipsd_node_handlers *, const fips_node_addr *dest, uint16_t *mtu, bool *has_peers);
 fips_status fipsd_dp_forward(const fipsd_dp_snapshot *, fips_router *, const fips_session_datagram *,
     const fips_node_addr *, bool, fips_instant, fips_tree_coordinate *, fips_routing_peer *,
     fips_writer *, fips_route_outcome *);

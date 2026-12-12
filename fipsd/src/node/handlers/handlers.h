@@ -33,6 +33,10 @@ typedef struct fipsd_node_handlers_config {
     fipsd_peer_timing timing; /* pending handshake legs */
     bool path_enabled, leaf_only;
     double parent_hysteresis;
+    /* How long after the node gains its first peer a host datagram whose
+     * route is lost keeps waiting even when no lookup can run (upstream's
+     * BLOOM_CONVERGENCE_HOLD); with no peers it always waits. 0: 30 s. */
+    uint64_t routing_hold_ms;
 } fipsd_node_handlers_config;
 void fipsd_node_handlers_config_default(fipsd_node_handlers_config *cfg);
 fipsd_node_handlers *fipsd_node_handlers_create(const fipsd_node_handlers_config *cfg);
@@ -53,8 +57,15 @@ typedef enum fipsd_notice_kind {
     FIPSD_NOTICE_SESSION_UP, FIPSD_NOTICE_SESSION_DOWN, FIPSD_NOTICE_DATAGRAM,
     FIPSD_NOTICE_LINK_REKEYED, FIPSD_NOTICE_SESSION_REKEYED, FIPSD_NOTICE_SEND_FAILED,
     FIPSD_NOTICE_LOOKUP_RESOLVED, FIPSD_NOTICE_LOOKUP_FAILED, FIPSD_NOTICE_PATH_EVENT,
-    FIPSD_NOTICE_PATH_MTU /* a per-destination path MTU changed: value, 0 when released */
+    FIPSD_NOTICE_PATH_MTU, /* a per-destination path MTU changed: value, 0 when released */
+    /* A host datagram on a reserved port (the IPv6 adapter's) that the node
+     * will not send (nostrc-3231q): value, a fipsd_host_refusal; depth, the
+     * payload limit for TOO_BIG; the ports and the datagram as sent. One per
+     * datagram, in the order the host sent them; the host answers each
+     * (ICMPv6). Owned plaintext, wiped by fipsd_node_notice_free. */
+    FIPSD_NOTICE_HOST_REFUSED
 } fipsd_notice_kind;
+typedef enum fipsd_host_refusal { FIPSD_HOST_REFUSED_NO_ROUTE, FIPSD_HOST_REFUSED_TOO_BIG } fipsd_host_refusal;
 typedef struct fipsd_node_notice {
     FIPSD_PERF_QUEUE_FIELD
     fipsd_notice_kind kind;
