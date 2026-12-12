@@ -38,3 +38,18 @@ foreach(_variant IN ITEMS shared static)
     nostrc_describe_test(${_test} OWNER fipsd TARGETS ${_target})
   endforeach()
 endforeach()
+# A static host with its own libgo and libnostr ahead of the archive and its
+# own definition of an internal name: no duplicate symbols, no binding to the
+# host's copies (nostrc-n64iq.16; MinGW renames the internals).
+add_executable(fipsnode_static_host_test test_fipsnode_host.c)
+target_link_libraries(fipsnode_static_host_test PRIVATE nostrgo nostr fipsnode_static Threads::Threads)
+if(WIN32)
+  target_link_libraries(fipsnode_static_host_test PRIVATE ws2_32)
+endif()
+set_target_properties(fipsnode_static_host_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+apply_warnings(fipsnode_static_host_test)
+apply_sanitizers(fipsnode_static_host_test)
+add_dependencies(fipsd_tests fipsnode_static_host_test)
+add_test(NAME FipsNodeStaticHostTest COMMAND fipsnode_static_host_test)
+set_tests_properties(FipsNodeStaticHostTest PROPERTIES TIMEOUT 300 LABELS "fips;ipv6;node;ustack;fipsnode")
+nostrc_describe_test(FipsNodeStaticHostTest OWNER fipsd TARGETS fipsnode_static_host_test)

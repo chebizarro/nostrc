@@ -2,8 +2,13 @@
 #       -DOSX_ARCH= -DEXPORTS=a,b -DINPUTS=x.o|y.o -DARCHIVES=a.a|b.a -P FipsNodeArchive.cmake
 # libfipsnode's static archive (FipsNode.cmake). ELF and Mach-O: partially
 # link the API objects with the archive members they need into one object,
-# keep only EXPORTS global, and archive that. MinGW (no partial link in lld's
-# COFF port): merge the API objects and the member archives as they are.
+# keep only EXPORTS global, and archive that. MinGW: lld's COFF port has no
+# partial link and COFF has no hidden visibility, so the API objects and the
+# member archives are merged as they are and every other global name defined
+# inside is renamed into the "fipsnode." namespace, consistently across the
+# members (a dot: no C identifier can define such a name). The host's own
+# fipsd, libgo, lwIP or libnostr then neither collides with them nor binds to
+# them, as with a localized object (nostrc-n64iq.16).
 # A -P script starts with every policy unset: the project's, for if(TRUE).
 cmake_minimum_required(VERSION 3.22)
 string(REPLACE "|" ";" INPUTS "${INPUTS}")
@@ -17,6 +22,15 @@ function(run)
   if(NOT _rc EQUAL 0)
     list(JOIN ARGV " " _cmd)
     message(FATAL_ERROR "libfipsnode archive: ${_cmd}\n${_out}${_err}")
+  endif()
+endfunction()
+
+# The node's own names: none may be left undefined for the host to supply.
+function(check_undefined undefined)
+  string(REGEX MATCHALL "(^|\n)[ \tU]*_?(fipsd_|gof_|go_|fips_|lwip_)[A-Za-z0-9_]*" _leaks "${undefined}")
+  if(_leaks)
+    string(REGEX REPLACE "[ \tU\n]+" " " _leaks "${_leaks}")
+    message(FATAL_ERROR "libfipsnode archive: undefined node symbols:${_leaks}")
   endif()
 endfunction()
 
@@ -35,6 +49,86 @@ if(WIN32)
   if(NOT _rc EQUAL 0)
     message(FATAL_ERROR "libfipsnode archive: ${AR} -M failed: ${_err}")
   endif()
+  # Every external name some member defines, other than EXPORTS. The
+  # compiler's helper names follow the name they serve: .refptr.<sym> (a
+  # COMDAT pointer to <sym>, shared by name with the host's own .refptr.<sym>
+  # for a symbol of the same name) and the import thunk __imp_<sym>; a weak
+  # default .weak.<sym>.default.<other> is renamed whole.
+  execute_process(COMMAND "${NM}" --defined-only --extern-only "${OUTPUT}"
+                  OUTPUT_VARIABLE _defined RESULT_VARIABLE _rc ERROR_QUIET)
+  if(NOT _rc EQUAL 0)
+    message(FATAL_ERROR "libfipsnode archive: ${NM} --defined-only failed")
+  endif()
+  string(REGEX MATCHALL "[ \t][A-Z][ \t]+[^ \t\n]+" _entries "${_defined}")
+  set(_names "")
+  foreach(_e IN LISTS _entries)
+    string(REGEX REPLACE "^[ \t][A-Z][ \t]+" "" _n "${_e}")
+    list(APPEND _names "${_n}")
+  endforeach()
+  list(REMOVE_DUPLICATES _names)
+  set(_renamed "")
+  foreach(_n IN LISTS _names)
+    if(NOT _n IN_LIST EXPORTS AND NOT _n MATCHES "^\\.refptr\\.")
+      list(APPEND _renamed "${_n}")
+    endif()
+  endforeach()
+  set(_map "")
+  foreach(_n IN LISTS _renamed)
+    if(_n MATCHES "^\\.weak\\.(.*)$")
+      string(APPEND _map "${_n} .weak.fipsnode.${CMAKE_MATCH_1}\n")
+    else()
+      string(APPEND _map "${_n} fipsnode.${_n}\n.refptr.${_n} .refptr.fipsnode.${_n}\n__imp_${_n} __imp_fipsnode.${_n}\n")
+    endif()
+  endforeach()
+  set(_map_file "${_dir}/fipsnode-static-rename.txt")
+  file(WRITE "${_map_file}" "${_map}")
+  run("${OBJCOPY}" "--redefine-syms=${_map_file}" "${OUTPUT}")
+  run("${RANLIB}" "${OUTPUT}")
+  # What is left global: EXPORTS, every one of them (an undecorated COFF
+  # target: i686 would prefix '_'), the renamed names, and .refptr.<sym> for
+  # a <sym> defined outside (__stack_chk_guard, imported data).
+  execute_process(COMMAND "${NM}" --defined-only --extern-only "${OUTPUT}"
+                  OUTPUT_VARIABLE _defined RESULT_VARIABLE _rc ERROR_QUIET)
+  if(NOT _rc EQUAL 0)
+    message(FATAL_ERROR "libfipsnode archive: ${NM} --defined-only failed after the rename")
+  endif()
+  string(REGEX MATCHALL "[ \t][A-Z][ \t]+[^ \t\n]+" _entries "${_defined}")
+  set(_bad "")
+  set(_api "")
+  foreach(_e IN LISTS _entries)
+    string(REGEX REPLACE "^[ \t][A-Z][ \t]+" "" _n "${_e}")
+    if(_n IN_LIST EXPORTS)
+      list(APPEND _api "${_n}")
+    elseif(NOT _n MATCHES "^(\\.weak\\.|\\.refptr\\.)?fipsnode\\." AND NOT _n MATCHES "^\\.refptr\\.")
+      list(APPEND _bad "${_n}")
+    endif()
+  endforeach()
+  if(_bad)
+    list(REMOVE_DUPLICATES _bad)
+    list(JOIN _bad " " _bad)
+    message(FATAL_ERROR "libfipsnode archive: global names left outside fipsnode.: ${_bad}")
+  endif()
+  set(_missing ${EXPORTS})
+  list(REMOVE_ITEM _missing ${_api})
+  if(_missing)
+    list(JOIN _missing " " _missing)
+    message(FATAL_ERROR "libfipsnode archive: API calls not defined after the rename: ${_missing}")
+  endif()
+  # The members' undefined names, without nm's member headers; one member
+  # calling another's API function is no leak.
+  execute_process(COMMAND "${NM}" --undefined-only "${OUTPUT}" OUTPUT_VARIABLE _out RESULT_VARIABLE _rc ERROR_QUIET)
+  if(NOT _rc EQUAL 0)
+    message(FATAL_ERROR "libfipsnode archive: ${NM} --undefined-only failed")
+  endif()
+  string(REGEX MATCHALL "[ \t]U[ \t]+[^ \t\n]+" _entries "${_out}")
+  set(_undefined "")
+  foreach(_e IN LISTS _entries)
+    string(REGEX REPLACE "^[ \t]U[ \t]+" "" _n "${_e}")
+    if(NOT _n IN_LIST EXPORTS)
+      string(APPEND _undefined "${_n}\n")
+    endif()
+  endforeach()
+  check_undefined("${_undefined}")
   return()
 endif()
 
@@ -87,10 +181,6 @@ execute_process(COMMAND "${NM}" -u "${OBJECT}" OUTPUT_VARIABLE _undefined RESULT
 if(NOT _rc EQUAL 0)
   message(FATAL_ERROR "libfipsnode archive: ${NM} -u failed")
 endif()
-string(REGEX MATCHALL "(^|\n)[ \tU]*_?(fipsd_|gof_|go_|fips_|lwip_)[A-Za-z0-9_]*" _leaks "${_undefined}")
-if(_leaks)
-  string(REGEX REPLACE "[ \tU\n]+" " " _leaks "${_leaks}")
-  message(FATAL_ERROR "libfipsnode archive: undefined node symbols:${_leaks}")
-endif()
+check_undefined("${_undefined}")
 run("${AR}" rc "${OUTPUT}" "${OBJECT}")
 run("${RANLIB}" "${OUTPUT}")

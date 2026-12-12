@@ -11,8 +11,9 @@
 #                    partially link (ELF, Mach-O) it is a single relocatable
 #                    object whose only global definitions are FIPSNODE_EXPORTS,
 #                    so a host linking it statically sees no fipsd, libgo or
-#                    lwIP names either. Elsewhere (MinGW) the member archives
-#                    are merged as they are.
+#                    lwIP names either. MinGW, which has no partial link,
+#                    merges the member archives and renames every other
+#                    global name into "fipsnode." (FipsNodeArchive.cmake).
 #   libfipsnode.pc / libfipsnode-static.pc   pkg-config for each.
 #
 # Both depend on system libraries only (libsodium, libsecp256k1, OpenSSL,
@@ -200,7 +201,8 @@ function(fipsnode_finish)
             "-DNM=${CMAKE_NM}" "-DAPPLE=${APPLE}" "-DWIN32=${WIN32}" "-DOSX_ARCH=${CMAKE_OSX_ARCHITECTURES}"
             "-DEXPORTS=${_exports}" "-DINPUTS=$<JOIN:${_inputs},|>" "-DARCHIVES=$<JOIN:${_archive_files},|>"
             -P "${_list_dir}/FipsNodeArchive.cmake"
-    COMMAND "${CMAKE_COMMAND}" "-DSHARED=$<TARGET_FILE:fipsnode>" "-DCC=${CMAKE_C_COMPILER}" "-DAPPLE=${APPLE}" "-DWIN32=${WIN32}"
+    COMMAND "${CMAKE_COMMAND}" "-DSHARED=$<TARGET_FILE:fipsnode>" "-DCC=${CMAKE_C_COMPILER}" "-DOBJDUMP=${CMAKE_OBJDUMP}"
+            "-DAPPLE=${APPLE}" "-DWIN32=${WIN32}"
             "-DTEMPLATE=${_bin}/libfipsnode-static.pc.in" "-DOUTPUT=${_bin}/libfipsnode-static.pc"
             -P "${_list_dir}/FipsNodePcLibs.cmake"
     DEPENDS ${_depends} "${_list_dir}/FipsNodeArchive.cmake" "${_list_dir}/FipsNodePcLibs.cmake"
