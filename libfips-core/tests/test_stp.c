@@ -1237,6 +1237,47 @@ static int sequence_exhaustion_is_atomic(void) {
     return 0;
 }
 
+static int silent_parent_confirmation(void) {
+    fips_stp_actions actions;
+    init(10);
+    put(1, 1, PATH(1));
+    parent(1, 2, 100);
+    /* Another visible root above us is not an escape route. */
+    put(11, 1, PATH(11));
+    OK(fips_stp_check_parent_confirmation(s, &ranking, 1000, 90000, at(1100), &actions));
+    CHECK(!actions.len && same(s->my_declaration.parent_id, A(1)) && !fips_tree_state_is_root(s));
+    put(3, 1, PATH(3, 2));
+    fips_tree_state_heard_from(s, A(1), at(100)); /* the frame that chose it doesn't confirm */
+    OK(fips_stp_check_parent_confirmation(s, &ranking, 1000, 99000, at(1099), &actions));
+    CHECK(!actions.len);
+    /* Monotonic deadline survives stepping wall time backwards. Switch
+     * despite hold-down and even though the alternative has a larger root. */
+    OK(fips_stp_check_parent_confirmation(s, &ranking, 1000, 123, at(1100), &actions));
+    CHECK(actions.len == 4 && actions.items[0].kind == FIPS_STP_SignDeclaration);
+    CHECK(same(s->my_declaration.parent_id, A(3)) && same(s->root, A(2)));
+    CHECK(s->my_declaration.timestamp == 123 && s->my_declaration.sequence == 3);
+    CHECK(fips_tree_state_peer(s, A(1))->shunned_since.ops);
+    OK(fips_stp_periodic(s, &ranking, 124, at(1101), &actions));
+    CHECK(same(s->my_declaration.parent_id, A(3)));
+    fips_tree_state_heard_from(s, A(1), at(1102));
+    CHECK(!fips_tree_state_peer(s, A(1))->shunned_since.ops);
+    OK(fips_stp_periodic(s, &ranking, 125, at(1102), &actions));
+    CHECK(same(s->my_declaration.parent_id, A(1)));
+    fips_tree_state_heard_from(s, A(1), at(1103));
+    OK(fips_stp_check_parent_confirmation(s, &ranking, 1000, 1, at(3000), &actions));
+    CHECK(!actions.len && !s->parent_pending_since.ops && same(s->my_declaration.parent_id, A(1)));
+
+    /* If the alternative physically disappears, never self-root solely
+     * because the previously silent parent was shunned. */
+    init(10); put(1, 1, PATH(1)); put(3, 1, PATH(3, 2)); parent(1, 2, 100);
+    OK(fips_stp_check_parent_confirmation(s, &ranking, 1000, 123, at(1100), &actions));
+    put(5, 1, PATH(5, 4));
+    OK(fips_stp_remove_peer(s, A(3), &ranking, 124, at(1101), &actions));
+    CHECK(!fips_tree_state_is_root(s) && same(s->my_declaration.parent_id, A(5)));
+    OK(fips_stp_remove_peer(s, A(5), &ranking, 125, at(1102), &actions));
+    CHECK(!fips_tree_state_is_root(s) && same(s->my_declaration.parent_id, A(1)));
+    return 0;
+}
 int main(void) {
     s = malloc(sizeof(*s));
     storage = calloc(8, sizeof(*storage));
@@ -1398,6 +1439,7 @@ int main(void) {
         {"declaration_codec_atomicity", declaration_codec_atomicity},
         {"regression_echo_signing_order", regression_echo_signing_order},
         {"sequence_exhaustion_is_atomic", sequence_exhaustion_is_atomic},
+        {"silent_parent_confirmation", silent_parent_confirmation},
     };
     size_t failed = 0;
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
@@ -1413,6 +1455,6 @@ int main(void) {
     free(coords);
     free(storage);
     free(s);
-    printf("STP: 89 upstream tests + 12 C/driver regressions, %zu failed\n", failed);
+    printf("STP: 89 upstream tests + 13 C/driver regressions, %zu failed\n", failed);
     return failed ? 1 : 0;
 }

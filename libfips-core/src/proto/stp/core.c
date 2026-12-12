@@ -170,6 +170,24 @@ fips_status fips_stp_periodic(fips_tree_state *s, const fips_stp_ranking *r, uin
     *out = a;
     return FIPS_OK;
 }
+fips_status fips_stp_check_parent_confirmation(fips_tree_state *s, const fips_stp_ranking *r,
+    uint64_t confirm_ms, uint64_t ts, fips_instant now, fips_stp_actions *out) {
+    fips_stp_actions actions = {0};
+    fips_instant since = s->parent_pending_since;
+    fips_node_addr old = s->my_declaration.parent_id, alt;
+    if (!fips_tree_state_is_root(s) && since.ops && now.ops &&
+        stp_ms(since, now) >= confirm_ms && fips_stp_viable_alternative(s, r, old, &alt)) {
+        if (s->my_declaration.sequence == UINT64_MAX || preflight(s) != FIPS_OK)
+            return FIPS_ERR_RANGE;
+        fips_tree_decision d = {.kind = FIPS_TREE_Switch, .parent = alt,
+            .new_seq = s->my_declaration.sequence + 1};
+        drive(s, d, r, ts, now, &actions);
+        for (size_t i = 0; i < s->peer_count; ++i)
+            if (!addr_cmp(s->peers[i].id, old)) { s->peers[i].shunned_since = since; break; }
+    }
+    *out = actions;
+    return FIPS_OK;
+}
 fips_status fips_stp_remove_peer(fips_tree_state *s, fips_node_addr peer, const fips_stp_ranking *r,
                                  uint64_t ts, fips_instant now, fips_stp_actions *out) {
     if (preflight(s) != FIPS_OK)
