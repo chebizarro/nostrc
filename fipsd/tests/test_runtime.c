@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "go.h"
+#include "libgo/fiber.h"
 #include "log.h"
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -181,6 +182,42 @@ static int scenario_start_failure(void)
     return 0;
 }
 
+/* The worker count the runtime picks is the scheduler's (nostrc-u3hqy: the
+ * preset was cleared before use and every runtime ran one worker). One
+ * scenario per process, as the scheduler is sized once; each sets the
+ * environment it needs instead of inheriting one that could mask it.
+ *   workers           no FIPSD_WORKERS/GOF_NWORKERS: cfg.workers (3)
+ *   workers-env       the daemon's FIPSD_WORKERS (2) over cfg.workers
+ *   workers-embedded  ignore_worker_env: cfg.workers despite both set to 1 */
+static int scenario_workers(const char *mode)
+{
+    int expected = 3;
+    bool embedded = strcmp(mode, "workers-embedded") == 0;
+    CHECK(unsetenv("FIPSD_WORKERS") == 0 && unsetenv("GOF_NWORKERS") == 0);
+    if (strcmp(mode, "workers-env") == 0) {
+        CHECK(setenv("FIPSD_WORKERS", "2", 1) == 0);
+        expected = 2;
+    } else if (embedded) {
+        CHECK(setenv("FIPSD_WORKERS", "1", 1) == 0 && setenv("GOF_NWORKERS", "1", 1) == 0);
+    }
+    fipsd_runtime_config cfg;
+    fipsd_runtime_config_default(&cfg);
+    cfg.handle_signals = false;
+    cfg.workers = 3;
+    cfg.ignore_worker_env = embedded;
+    fipsd_runtime *rt = fipsd_runtime_create(&cfg);
+    CHECK(rt != NULL);
+    CHECK(fipsd_runtime_start(rt) == 0);
+    gof_sched_stats st;
+    gof_get_stats(&st);
+    CHECK(st.nworkers == expected);
+    CHECK(fipsd_runtime_workers(rt) == expected);
+    fipsd_runtime_shutdown(rt);
+    CHECK(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
+    fipsd_runtime_destroy(rt);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *scenario = argc > 1 ? argv[1] : "signals";
@@ -193,6 +230,9 @@ int main(int argc, char **argv)
         rc = scenario_signals();
     else if (strcmp(scenario, "start-failure") == 0)
         rc = scenario_start_failure();
+    else if (strcmp(scenario, "workers") == 0 || strcmp(scenario, "workers-env") == 0 ||
+             strcmp(scenario, "workers-embedded") == 0)
+        rc = scenario_workers(scenario);
     else {
         fprintf(stderr, "unknown scenario %s\n", scenario);
         rc = 1;

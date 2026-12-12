@@ -85,6 +85,16 @@ set_tests_properties(FipsdRuntimeSignalsTest FipsdRuntimeStartFailureTest PROPER
   TIMEOUT 60 LABELS "fips;unit" ENVIRONMENT "FIPSD_WORKERS=${_fipsd_runtime_workers}")
 nostrc_describe_test(FipsdRuntimeSignalsTest OWNER fipsd TARGETS fipsd_runtime_test)
 nostrc_describe_test(FipsdRuntimeStartFailureTest OWNER fipsd TARGETS fipsd_runtime_test)
+# The scheduler really runs the requested workers (nostrc-u3hqy). No
+# ENVIRONMENT: each scenario sets or clears FIPSD_WORKERS/GOF_NWORKERS itself.
+foreach(_pair "Workers|workers" "WorkersEnv|workers-env" "WorkersEmbedded|workers-embedded")
+  string(REPLACE "|" ";" _pair "${_pair}")
+  list(GET _pair 0 _name)
+  list(GET _pair 1 _scenario)
+  add_test(NAME FipsdRuntime${_name}Test COMMAND fipsd_runtime_test ${_scenario})
+  set_tests_properties(FipsdRuntime${_name}Test PROPERTIES TIMEOUT 60 LABELS "fips;unit")
+  nostrc_describe_test(FipsdRuntime${_name}Test OWNER fipsd TARGETS fipsd_runtime_test)
+endforeach()
 
 fipsd_unit_test(fipsd_privilege_test test_privilege.c)
 add_test(NAME FipsdPrivilegeTest COMMAND fipsd_privilege_test)
