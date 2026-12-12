@@ -100,7 +100,8 @@ struct fipsd_nostr_runtime {
     unsigned query_serial;
     char query_peer[65];
     uint64_t query_eose, query_expected, query_deadline;
-    bool query_any, query_invalid;
+    bool query_any;
+    uint64_t forged_adverts;
     NostrEvent *query_best;
     Ticker *ticker;
 };
@@ -257,20 +258,27 @@ static peer_slot *peer(fipsd_nostr_runtime *r, const char *key, bool insert)
     if (!insert || !empty) return NULL;
     *empty = (peer_slot){.used = true}; memcpy(empty->key, key, 65); return empty;
 }
-static bool cache(fipsd_nostr_runtime *r, const NostrEvent *e, bool deliver, bool live)
+static bool advert_authentic(fipsd_nostr_runtime *r, const NostrEvent *e)
 {
-    fipsd_nostr_advert a; uint64_t expires, now = wall();
-    if (!key_valid(e->pubkey) || !strcmp(e->pubkey, r->key) ||
-        nostr_event_validate(e, NULL) != NOSTR_EVENT_VALIDATION_OK ||
-        fipsd_nostr_advert_parse(e, r->app, now, fn_mul1000(r->advert_ttl), &a, &expires) != FIPSD_NOSTR_OK) return false;
+    if (nostr_event_validate(e, NULL) == NOSTR_EVENT_VALIDATION_OK) return true;
+    uint64_t total = ++r->forged_adverts;
+    FIPSD_DEBUG("nostr", "bad event id/signature: kind=%d author=%.64s", e->kind, e->pubkey);
+    if (total && !(total & (total - 1)))
+        FIPSD_WARN("nostr", "bad event id/signature: kind=%d refused=%llu", e->kind, (unsigned long long)total);
+    return false;
+}
+
+static bool cache_decoded(fipsd_nostr_runtime *r, const NostrEvent *e,
+    const fipsd_nostr_advert *a, uint64_t expires, uint64_t now, bool live)
+{
     peer_slot *p = peer(r, e->pubkey, r->open);
     if (!p || (r->disabled && !p->configured)) return false;
     uint64_t created = (uint64_t)e->created_at > now / 1000 ? now / 1000 : (uint64_t)e->created_at;
     if (p->advert && (created < p->created || (created == p->created && strcmp(e->id, p->id) >= 0))) return true;
-    if (!p->advert) p->advert = malloc(sizeof(a));
+    if (!p->advert) p->advert = malloc(sizeof(*a));
     if (!p->advert) return false;
     p->delivered = false;
-    *p->advert = a; p->advert->created_at = p->created = created; p->expires = expires; memcpy(p->id, e->id, 65);
+    *p->advert = *a; p->advert->created_at = p->created = created; p->expires = expires; memcpy(p->id, e->id, 65);
     memcpy(p->advert->event_id, e->id, 65);
     if (r->driver.advert_cached) r->driver.advert_cached(r->driver.user, p->key, live);
     /* History is cached first. EOSE publishes its catch-up candidates; live
@@ -278,10 +286,19 @@ static bool cache(fipsd_nostr_runtime *r, const NostrEvent *e, bool deliver, boo
     const fipsd_nostr_failure *failure = fipsd_nostr_failure_get(&r->failures, p->key);
     /* A candidate the driver declines (e.g. an author with an active link) stays
      * cached and undelivered: its endpoints serve a later catch-up/reconnect. */
-    if (deliver && live && !r->disabled && (!failure || failure->cooldown_ms <= now) && r->driver.dial_candidate)
+    if (live && !r->disabled && (!failure || failure->cooldown_ms <= now) && r->driver.dial_candidate)
         p->delivered = r->driver.dial_candidate(r->driver.user, p->key, p->advert, false);
     return true;
 }
+static void cache(fipsd_nostr_runtime *r, const NostrEvent *e, bool live)
+{
+    if (fn_advert_screen(e, r->app) != FIPSD_NOSTR_OK ||
+        !key_valid(e->pubkey) || !strcmp(e->pubkey, r->key) || !advert_authentic(r, e)) return;
+    fipsd_nostr_advert a; uint64_t expires, now = wall();
+    if (fn_advert_decode(e, now, fn_mul1000(r->advert_ttl), &a, &expires) == FIPSD_NOSTR_OK)
+        cache_decoded(r, e, &a, expires, now, live);
+}
+
 /* Startup applies the node's maximum age filter. Later EOSEs catch up
  * without running the initial sweep again; budget re-offers are bounded and
  * resume where the last re-offer stopped. */
@@ -677,17 +694,17 @@ static void finish_query(fipsd_nostr_runtime *r, bool complete)
 {
     if (!r->query_source.pool) return;
     peer_slot *p = peer(r, r->query_peer, false);
-    bool valid = false; uint64_t next = 0, expires; fipsd_nostr_advert advert;
+    bool valid = false; uint64_t next = 0, expires = 0, now = wall(); fipsd_nostr_advert advert;
     if (r->query_best) {
         next = (uint64_t)r->query_best->created_at;
-        if (next > wall() / 1000) next = wall() / 1000;
-        valid = fipsd_nostr_advert_parse(r->query_best, r->app, wall(), fn_mul1000(r->advert_ttl), &advert, &expires) == FIPSD_NOSTR_OK;
+        if (next > now / 1000) next = now / 1000;
+        valid = fn_advert_decode(r->query_best, now, fn_mul1000(r->advert_ttl), &advert, &expires) == FIPSD_NOSTR_OK;
     }
     if (!p && valid) p = peer(r, r->query_peer, true);
-    fipsd_nostr_refetch_outcome outcome = fipsd_nostr_refetch_decide(complete && !r->query_invalid,
+    fipsd_nostr_refetch_outcome outcome = fipsd_nostr_refetch_decide(complete,
         r->query_any, r->query_best != NULL, valid, p != NULL,
         p && p->advert, p ? p->created : 0, next);
-    if (outcome == FIPSD_REFETCH_REFRESHED && !cache(r, r->query_best, false, false)) outcome = FIPSD_REFETCH_SKIPPED;
+    if (outcome == FIPSD_REFETCH_REFRESHED && !cache_decoded(r, r->query_best, &advert, expires, now, false)) outcome = FIPSD_REFETCH_SKIPPED;
     if (outcome == FIPSD_REFETCH_EVICTED && p) {
         free(p->advert); p->advert = NULL; p->expires = 0; p->created = 0; p->id[0] = 0;
     }
@@ -717,7 +734,7 @@ static void start_query(fipsd_nostr_runtime *r, const char *key)
     if (!n) goto skipped;
     NostrSimplePool *pool = nostr_simple_pool_new(); if (!pool) goto skipped;
     r->query_source = (callback_source){r, pool, ++r->query_serial};
-    r->query_eose = 0; r->query_expected = expected; r->query_any = false; r->query_invalid = false;
+    r->query_eose = 0; r->query_expected = expected; r->query_any = false;
     memcpy(r->query_peer, key, 65);
     r->query_deadline = fn_add(mono(), 10000); /* failure deadline, NEVER successful completion */
     nostr_simple_pool_set_auto_unsub_on_eose(pool, true);
@@ -779,10 +796,17 @@ static void process(fipsd_nostr_runtime *r, message *m)
     if (m->query) {
         if (!r->query_source.pool || m->query != r->query_source.id) return;
         if (m->kind == EVENT) {
+            const NostrEvent *e = m->event;
+            if (!e || !e->pubkey || strcmp(e->pubkey, r->query_peer) ||
+                e->kind != NOSTR_KIND_FIPS_OVERLAY_ADVERT) return;
+            if (fn_advert_screen(e, r->app) != FIPSD_NOSTR_OK) {
+                r->query_any = true; /* malformed matching response isn't proof of absence */
+                return;
+            }
+            if (!advert_authentic(r, e)) return; /* a forgery is not a result */
             r->query_any = true;
-            if (nostr_event_validate(m->event, NULL) != NOSTR_EVENT_VALIDATION_OK) r->query_invalid = true;
-            else if (m->event->pubkey && !strcmp(m->event->pubkey, r->query_peer) &&
-                (!r->query_best || m->event->created_at > r->query_best->created_at)) {
+            if (!r->query_best || e->created_at > r->query_best->created_at ||
+                (e->created_at == r->query_best->created_at && strcmp(e->id, r->query_best->id) < 0)) {
                 nostr_event_free(r->query_best); r->query_best = m->event; m->event = NULL;
             }
         } else if (m->kind == EOSE && m->relay < r->relay_count) {
@@ -794,7 +818,7 @@ static void process(fipsd_nostr_runtime *r, message *m)
     relay_slot *s = m->relay < r->relay_count ? &r->relays[m->relay] : NULL;
     if (s && m->connection && m->connection != (uintptr_t)s->relay && m->kind != EVENT && m->kind != CLOSED) return;
     switch (m->kind) {
-    case EVENT: cache(r, m->event, true, m->live); break;
+    case EVENT: cache(r, m->event, m->live); break;
     case EOSE:
         if (s) {
             /* A pending advert retry keeps its ladder position. */

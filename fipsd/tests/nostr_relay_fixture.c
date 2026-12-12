@@ -191,9 +191,9 @@ static gboolean on_server(gpointer user)
     for (int i = 0; i < 2; ++i) if (q->relay_index < 0 || i == q->relay_index) {
         relay *r = &q->f->relays[i];
         switch (q->op) {
-        case INJECT: case SEED: {
+        case INJECT: case SEED: case SEED_FORGED: {
             json_t *e = json_loads(q->json, 0, NULL); CHECK(e); NostrEvent *parsed = parse_event(e);
-            CHECK(nostr_event_check_signature(parsed)); nostr_event_free(parsed);
+            CHECK(nostr_event_check_signature(parsed) == (q->op != SEED_FORGED)); nostr_event_free(parsed);
             CHECK(json_array_append(r->events, e) == 0);
             if (q->op == INJECT) broadcast(r, e, true);
             json_decref(e); break;

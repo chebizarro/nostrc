@@ -47,6 +47,7 @@ fipsd_nostr_status fipsd_nostr_inbox_build(const fips_identity *id,
 fipsd_nostr_status fipsd_nostr_inbox_parse(const NostrEvent *e, fipsd_nostr_inbox *out)
 {
     if (!out || !fn_tags_bounded(e) || e->kind != NOSTR_KIND_DM_RELAY_LIST) return FIPSD_NOSTR_INVALID;
+    if (nostr_event_validate(e, NULL) != NOSTR_EVENT_VALIDATION_OK) return FIPSD_NOSTR_CRYPTO;
     fipsd_nostr_inbox inbox = {0};
     for (size_t i = 0; i < e->tags->count; ++i) {
         const NostrTag *t = e->tags->data[i];
@@ -64,7 +65,6 @@ fipsd_nostr_status fipsd_nostr_inbox_parse(const NostrEvent *e, fipsd_nostr_inbo
         if (inbox.count == FIPSD_NOSTR_RELAYS_MAX) return FIPSD_NOSTR_LIMIT;
         memcpy(inbox.relays[inbox.count++], normalized_url, strlen(normalized_url) + 1);
     }
-    if (nostr_event_validate(e, NULL) != NOSTR_EVENT_VALIDATION_OK) return FIPSD_NOSTR_CRYPTO;
     /* Feed the existing NIP-17 parser a bounded standardized tag view. */
     if (inbox.count) {
         NostrEvent view = { .kind = NOSTR_KIND_DM_RELAY_LIST, .tags = nostr_tags_new(0) };

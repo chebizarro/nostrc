@@ -80,6 +80,15 @@ static char *advert(fips_identity *id, uint64_t at, const char *app)
     NostrEvent *e = NULL; CHECK(fipsd_nostr_advert_build(id, &a, app, at, 3600, &e) == FIPSD_NOSTR_OK);
     char *json = fipsd_nostr_event_json(e, true); CHECK(json); nostr_event_free(e); return json;
 }
+static char *forge(char *signed_json)
+{
+    json_t *e = json_loads(signed_json, 0, NULL); CHECK(e); free(signed_json);
+    const char *sig = json_string_value(json_object_get(e, "sig")); CHECK(sig && strlen(sig) == 128);
+    char tampered[129]; memcpy(tampered, sig, sizeof tampered);
+    tampered[0] = tampered[0] == '0' ? '1' : '0';
+    CHECK(json_object_set_new(e, "sig", json_string(tampered)) == 0);
+    char *out = json_dumps(e, JSON_COMPACT); CHECK(out); json_decref(e); return out;
+}
 static void pure(void)
 {
     fn_sweep sweep = {0};
@@ -348,7 +357,9 @@ int main(void)
     CHECK(wait_notice(&o, PUBLISHED, NOSTR_KIND_FIPS_OVERLAY_ADVERT).ok);
     CHECK(wait_notice(&o, BOUNDARY, -1).ok);
     CHECK(atomic_load(&o.dials) == 1); /* identical history at two relays */
-    char *newer = advert(them, at - 5, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, SEED, -1, newer); free(newer);
+    char *newer = advert(them, at - 5, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, SEED, 0, newer); free(newer);
+    char *forged = forge(advert(them, at - 1, FIPSD_NOSTR_IDENTIFIER));
+    fixture_call(f, SEED_FORGED, 1, forged);
     CHECK(fipsd_nostr_runtime_refetch(r, key)); CHECK(wait_notice(&o, FETCHED, -1).value == FIPSD_REFETCH_REFRESHED);
     CHECK(fipsd_nostr_runtime_refetch(r, key)); CHECK(wait_notice(&o, FETCHED, -1).value == FIPSD_REFETCH_SAME_ADVERT);
     char *live = advert(them, at, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, INJECT, -1, live); free(live);
@@ -362,7 +373,9 @@ int main(void)
     fixture_call(f, DISCONNECT, 0, NULL); CHECK(!wait_notice(&o, BOUNDARY, -1).ok);
     do { resumed = wait_notice(&o, BOUNDARY, -1); } while (!resumed.ok || strcmp(resumed.text, fixture_url(f, 0)));
     CHECK(atomic_load(&o.dials) == 2);
-    fixture_call(f, CLEAR, -1, NULL); CHECK(fipsd_nostr_runtime_refetch(r, key)); CHECK(wait_notice(&o, FETCHED, -1).value == FIPSD_REFETCH_EVICTED);
+    fixture_call(f, CLEAR, -1, NULL); fixture_call(f, SEED_FORGED, 1, forged); free(forged);
+    CHECK(fipsd_nostr_runtime_refetch(r, key)); CHECK(wait_notice(&o, FETCHED, -1).value == FIPSD_REFETCH_EVICTED);
+    fixture_call(f, CLEAR, -1, NULL);
     char *wrong = advert(them, at + 1, "other-overlay"); fixture_call(f, SEED, -1, wrong); free(wrong);
     CHECK(fipsd_nostr_runtime_refetch(r, key)); CHECK(wait_notice(&o, FETCHED, -1).value == FIPSD_REFETCH_SKIPPED);
     for (int i = 0; i < 3; ++i) {

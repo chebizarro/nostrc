@@ -211,6 +211,9 @@ static void advert_inbox_bounds(void)
     nostr_tags_append(e->tags, nostr_tag_new("relay", "https://not-a-relay.example/", NULL));
     OK(fn_sign(e, id)); OK(fipsd_nostr_inbox_parse(e, &inbox));
     CHECK(inbox.count == 1 && !strcmp(inbox.relays[0], "wss://example.com"));
+    nostr_event_set_created_at(e, 2000000001); /* forged newer event, same output storage */
+    CHECK(fipsd_nostr_inbox_parse(e, &inbox) == FIPSD_NOSTR_CRYPTO);
+    CHECK(inbox.count == 1 && !strcmp(inbox.relays[0], "wss://example.com"));
     for (unsigned i = 0; i < FIPSD_NOSTR_RELAYS_MAX; ++i) {
         char url[80]; snprintf(url, sizeof(url), "wss://relay%u.example/", i);
         nostr_tags_append(e->tags, nostr_tag_new("r", url, NULL));

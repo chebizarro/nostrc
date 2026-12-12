@@ -1,6 +1,6 @@
 #ifndef FIPSD_NOSTR_INTERNAL_H
 #define FIPSD_NOSTR_INTERNAL_H
-#include "nostr/events.h"
+#include "nostr/advert.h"
 #include <jansson.h>
 /* Fixed token budget, depth 8, max 64 children per container; no heap. */
 #define FN_TOKENS 1024
@@ -16,6 +16,10 @@ bool fn_bool(const fn_json *j, unsigned tok, bool *out);
 bool fn_null(const fn_json *j, unsigned tok);
 const char *fn_tag(const NostrEvent *e, const char *key);
 bool fn_tags_bounded(const NostrEvent *e);
+fipsd_nostr_status fn_advert_screen(const NostrEvent *, const char *app);
+/* Requires a successfully screened and verified event. */
+fipsd_nostr_status fn_advert_decode(const NostrEvent *, uint64_t now, uint64_t max_age,
+    fipsd_nostr_advert *, uint64_t *until);
 void fn_secret(const fips_identity *id, char hex[65]);
 fipsd_nostr_status fn_sign(NostrEvent *event, const fips_identity *id);
 uint64_t fn_add(uint64_t a, uint64_t b);

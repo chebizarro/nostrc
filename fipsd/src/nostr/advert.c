@@ -267,15 +267,23 @@ static bool list(const fn_json *j, unsigned t, char *out, size_t cap, size_t *co
         if (!fn_string(j, k, out + (*count)++ * (FIPSD_NOSTR_URL_MAX + 1), FIPSD_NOSTR_URL_MAX + 1)) return false;
     return true;
 }
-fipsd_nostr_status fipsd_nostr_advert_parse(const NostrEvent *e, const char *app,
-    uint64_t now, uint64_t max_age, fipsd_nostr_advert *out, uint64_t *until)
+fipsd_nostr_status fn_advert_screen(const NostrEvent *e, const char *app)
 {
-    if (!out || !until || !app || !fn_tags_bounded(e) || e->kind != NOSTR_KIND_FIPS_OVERLAY_ADVERT ||
+    if (!e || !e->content) return FIPSD_NOSTR_INVALID;
+    if (strnlen(e->content, FIPSD_NOSTR_ADVERT_BODY_MAX + 1) > FIPSD_NOSTR_ADVERT_BODY_MAX)
+        return FIPSD_NOSTR_LIMIT;
+    if (!app || !fn_tags_bounded(e) || e->kind != NOSTR_KIND_FIPS_OVERLAY_ADVERT ||
         !fn_tag(e, "protocol") || strcmp(fn_tag(e, "protocol"), app) ||
         !fn_tag(e, "d") || strcmp(fn_tag(e, "d"), FIPSD_NOSTR_IDENTIFIER) ||
-        !fn_tag(e, "version") || strcmp(fn_tag(e, "version"), "1")) return FIPSD_NOSTR_INVALID;
+        !fn_tag(e, "version") || strcmp(fn_tag(e, "version"), "1") || e->created_at < 0)
+        return FIPSD_NOSTR_INVALID;
+    return FIPSD_NOSTR_OK;
+}
+fipsd_nostr_status fn_advert_decode(const NostrEvent *e, uint64_t now,
+    uint64_t max_age, fipsd_nostr_advert *out, uint64_t *until)
+{
     fn_json j;
-    if (!fn_parse(&j, e->content, strnlen(e->content, FIPSD_NOSTR_ADVERT_BODY_MAX + 1), FIPSD_NOSTR_ADVERT_BODY_MAX)) return FIPSD_NOSTR_LIMIT;
+    if (!fn_parse(&j, e->content, strlen(e->content), FIPSD_NOSTR_ADVERT_BODY_MAX)) return FIPSD_NOSTR_LIMIT;
     uint64_t version;
     if (!fn_eq(&j, fn_field(&j, 1, "identifier"), FIPSD_NOSTR_IDENTIFIER) ||
         !fn_u64(&j, fn_field(&j, 1, "version"), &version) || version != 1) return FIPSD_NOSTR_INVALID;
@@ -295,7 +303,6 @@ fipsd_nostr_status fipsd_nostr_advert_parse(const NostrEvent *e, const char *app
     if (!list(&j, fn_field(&j, 1, "signalRelays"), &a.relays[0][0], FIPSD_NOSTR_RELAYS_MAX, &a.relay_count, &a.has_relays) ||
         !list(&j, fn_field(&j, 1, "stunServers"), &a.stun[0][0], FIPSD_NOSTR_STUN_MAX, &a.stun_count, &a.has_stun) || !bounded(&a)) return FIPSD_NOSTR_INVALID;
     if (!nat(&a)) { a.has_relays = a.has_stun = false; a.relay_count = a.stun_count = 0; }
-    if (e->created_at < 0) return FIPSD_NOSTR_INVALID;
     uint64_t created = (uint64_t)e->created_at, ceiling = fn_add(now, FIPSD_NOSTR_SKEW_MS) / 1000;
     uint64_t horizon = fn_add(fn_mul1000(created < ceiling ? created : ceiling), max_age);
     int64_t expiry;
@@ -304,6 +311,14 @@ fipsd_nostr_status fipsd_nostr_advert_parse(const NostrEvent *e, const char *app
         uint64_t ms = fn_mul1000((uint64_t)expiry); if (ms < horizon) horizon = ms; }
     else if (fn_tag(e, "expiration")) return FIPSD_NOSTR_INVALID;
     if (horizon <= now) return FIPSD_NOSTR_STALE;
-    if (nostr_event_validate(e, NULL) != NOSTR_EVENT_VALIDATION_OK) return FIPSD_NOSTR_CRYPTO;
     *out = a; *until = horizon; return FIPSD_NOSTR_OK;
+}
+fipsd_nostr_status fipsd_nostr_advert_parse(const NostrEvent *e, const char *app,
+    uint64_t now, uint64_t max_age, fipsd_nostr_advert *out, uint64_t *until)
+{
+    if (!out || !until) return FIPSD_NOSTR_INVALID;
+    fipsd_nostr_status rc = fn_advert_screen(e, app);
+    if (rc != FIPSD_NOSTR_OK) return rc;
+    if (nostr_event_validate(e, NULL) != NOSTR_EVENT_VALIDATION_OK) return FIPSD_NOSTR_CRYPTO;
+    return fn_advert_decode(e, now, max_age, out, until);
 }
