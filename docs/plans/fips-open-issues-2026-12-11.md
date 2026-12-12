@@ -133,3 +133,14 @@ work can go to Codex.
 - **`3ski6`:** not reproduced in about 1,000 runs. Stays open at P3 with a deterministic lane-admission regression test (`FipsdTcpLaneAdmitTest`).
 - **New:** `n64iq.1`–`.12` (embedded library breakdown); `ckolp` (author-only advert feedback correlation); `9l5bo` (`FipsTopE2eTest` flake).
 - **Integrated gates:** macOS ASan 247/247 and TSan 246/246, `fips-diff` 11/11, soak passed; Linux GCC `-Werror` 248/248 with 0 warnings.
+
+**Wave 29 (merged at 888667a66):**
+- **Closed:** `qtpj9.11` (control socket inode pinned with a private hard link), `qtpj9.14` (orphaned FMP deciders removed; libfips-core goes to 0.2.0 Unreleased), and `f66sr.13.3` (four upstream divergences ported; the rest recorded as matching in UPSTREAM.md or filed as 18 P3 beads).
+- **Flakes closed:**
+  - `qxcu9`: a production bug. The dispatcher now stops taking inbound frames when the packet pool runs low. 31/4800 failures before, 0/4800 after.
+  - `ah6d0`: the TCP test now waits for events instead of assuming a stall. 9/1400 before, 0/1400 after.
+  - `9l5bo`: the fipstop test now reads the PTY to end-of-file after exit. 5/60 before, 0/60 after.
+- **`d5348`:** not reproduced in 260 runs; diagnostics landed and the bead stays open.
+- **Embedded library:** `n64iq.1` (IPv6 shim packet pipe), `n64iq.2` (vendored lwIP 2.2.1 with prefixed symbols) and `n64iq.6` (node assembly extracted from main.c) are closed.
+- **New:** `j2hi6` (P2: the TCP accept loop stops for good on a non-EINTR error), `tio2o` (P3: Tor/Nym lane tests make the same stall assumption), plus the 18 parity P3s.
+- **Integrated gates:** macOS ASan 250/250 and TSan 249/249, `fips-diff` 11/11, soak passed; Linux GCC `-Werror` 251/251 with 0 warnings; Windows ARM64 build and subset 142/142.
