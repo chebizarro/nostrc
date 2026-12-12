@@ -39,6 +39,8 @@ struct tcp_instance {
     fipsd_watcher *watcher;
     nsync_mu mu;
     tcp_conn *connections;
+    /* Accept syscall seam (as in UDP's batch send); set before start. */
+    gof_socket_t (*accept_socket)(gof_socket_t, struct sockaddr *, socklen_t *, int);
     int listener_fd;
     tcp_endpoint local;
     uint64_t generation;

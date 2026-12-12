@@ -122,16 +122,49 @@ static void *open_listener(void *arg)
 fail:
     close(fd); return NULL;
 }
+typedef enum { ACCEPT_RETRY, ACCEPT_BACKOFF, ACCEPT_FATAL } accept_action;
+static accept_action accept_error(int error)
+{
+    /* gof_accept has already normalized Winsock errors to errno values.
+     * Linux can return a pending connection's network error from accept. */
+    switch (error) {
+    case EINTR: case ECONNABORTED: case ECONNRESET: case EPERM: case EPROTO:
+    case ENETDOWN: case ENOPROTOOPT: case EHOSTDOWN:
+#ifdef ENONET
+    case ENONET:
+#endif
+    case EHOSTUNREACH: case EOPNOTSUPP: case ENETUNREACH:
+        return ACCEPT_RETRY;
+    case EBADF: case EINVAL: case ENOTSOCK: case EFAULT:
+        return ACCEPT_FATAL;
+    default:
+        /* EMFILE/ENFILE, ENOBUFS/ENOMEM, and other retryable failures.
+         * Socket readiness can't signal that a descriptor or memory became
+         * available; retry on a timer rather than spinning on a ready fd. */
+        return ACCEPT_BACKOFF;
+    }
+}
 static void accept_loop(void *arg)
 {
     tcp_instance *u = arg;
     for (;;) {
         if (go_channel_is_closed(u->stop) || go_context_is_canceled(u->root)) break;
         tcp_endpoint remote = {.len = sizeof remote.address};
-        int fd = gof_accept(u->listener_fd, (struct sockaddr *)&remote.address, &remote.len, -1);
+        int fd = u->accept_socket(u->listener_fd, (struct sockaddr *)&remote.address, &remote.len, -1);
         if (fd < 0) {
-            if (fipsd_io_errno() == EINTR) continue;
-            break;
+            int error = fipsd_io_errno();
+            if (error == ECANCELED || go_channel_is_closed(u->stop) || go_context_is_canceled(u->root)) break;
+            if (error == EINTR) continue;
+            accept_action action = accept_error(error);
+            FIPSD_WARN("tcp", "%s: accept failed: %s (%d)%s", u->name, strerror(error), error,
+                action == ACCEPT_FATAL ? "; closing binding" : "; retrying");
+            if (action == ACCEPT_FATAL) break;
+            if (action == ACCEPT_BACKOFF) {
+                GoSelectCase stop[] = {{GO_SELECT_RECEIVE, u->stop, NULL, NULL},
+                    {GO_SELECT_RECEIVE, go_context_done(u->root), NULL, NULL}};
+                (void)go_select_timeout(stop, 2, 100);
+            }
+            continue;
         }
         tcp_endpoint local = {.len = sizeof local.address}; fips_transport_addr peer;
         if (getsockname(fd, (struct sockaddr *)&local.address, &local.len) || !tcp_endpoint_addr(&remote, &peer)) {

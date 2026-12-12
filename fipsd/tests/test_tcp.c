@@ -601,6 +601,43 @@ static void notification_pressure(void *arg)
     puts("control backpressure: unpublished connect tears down; explicit close cancels exit event; no stale CONNECTED: ok");
     assert(go_channel_send(f->done, f) == 0);
 }
+/* Drive the real watcher and listener. The fatal error is released only
+ * after a real socket accepted after the transient failures delivers a frame. */
+static GoChannel *fail_accept;
+static _Atomic size_t accept_calls;
+static gof_socket_t inject_accept(gof_socket_t fd, struct sockaddr *sa, socklen_t *len, int timeout)
+{
+    static const int transient[] = {EINTR, ECONNABORTED, EPROTO, EMFILE, ENOBUFS};
+    size_t call = atomic_fetch_add(&accept_calls, 1);
+    size_t count = sizeof transient / sizeof transient[0];
+    if (call == count + 1) {
+        assert(receive(fail_accept));
+        fipsd_io_set_errno(EBADF);
+    } else if (call < count) {
+        fipsd_io_set_errno(transient[call]);
+    } else {
+        return gof_accept(fd, sa, len, timeout);
+    }
+    return GOF_INVALID_SOCKET;
+}
+static void accept_errors(void *arg)
+{
+    fixture *f = arg;
+    free(event(f->eb, FIPSD_TRANSPORT_BECAME_PRESENT));
+    int raw = raw_connect(f);
+    uint8_t msg[114] = {1, 0, 110, 0};
+    assert(gof_write(raw, msg, sizeof msg) == sizeof msg);
+    fipsd_transport_event *e = event(f->eb, FIPSD_TRANSPORT_PACKET);
+    assert(e->size == sizeof msg && !memcmp(e->bytes, msg, sizeof msg));
+    free(e);
+    assert(go_channel_send(fail_accept, f) == 0);
+    free(event(f->eb, FIPSD_TRANSPORT_BECAME_ABSENT));
+    size_t n = 0;
+    assert(gof_read(raw, &n, 1) == 0);
+    tcp_fd_close(raw);
+    puts("accept errors: transient failures allow a later frame; fatal failure reports binding loss: ok");
+    assert(go_channel_send(f->done, f) == 0);
+}
 static void lifecycle(const char *bind_addr, unsigned mode)
 {
     fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.workers = 2; rc.handle_signals = false;
@@ -615,18 +652,26 @@ static void lifecycle(const char *bind_addr, unsigned mode)
     f.b = fipsd_tcp_create((fips_transport_id){2}, "b", &c);
     c.bind_addr = NULL; c.max_outbound_connections = 1; f.dial = fipsd_tcp_create((fips_transport_id){3}, "dial", &c);
     assert(f.a && f.b && f.dial);
+    if (mode == 5) {
+        fail_accept = go_channel_create(1); assert(fail_accept);
+        atomic_store(&accept_calls, 0);
+        ((tcp_instance *)f.b->user)->accept_socket = inject_accept;
+    }
     watched[0] = f.a; watched[1] = f.b; watched[2] = f.dial;
-    atomic_store(&step, mode == 4 ? "lanes: start" : mode == 3 ? "admission limits" : mode == 2 ? "notification pressure" :
+    atomic_store(&step, mode == 5 ? "accept errors" : mode == 4 ? "lanes: start" : mode == 3 ? "admission limits" : mode == 2 ? "notification pressure" :
                         mode == 1 ? "deadlines" : "scenario");
     fipsd_subsystem sub = {.name = "tcp-test", .start = start, .stop = stop, .user = &f};
     assert(!fipsd_runtime_register(rt, &sub) && !fipsd_runtime_start(rt));
     assert(receive(fipsd_tcp_bound(f.a)) && receive(fipsd_tcp_bound(f.b)) && receive(fipsd_tcp_bound(f.dial)));
     assert(fipsd_tcp_address(f.b, &f.ba));
-    assert(fipsd_runtime_spawn(rt, mode == 4 ? lanes : mode == 3 ? admission_limits : mode == 2 ? notification_pressure : mode == 1 ? deadlines : scenario, &f) == 0 && receive(f.done));
+    void (*run)(void *) = mode == 5 ? accept_errors : mode == 4 ? lanes :
+        mode == 3 ? admission_limits : mode == 2 ? notification_pressure : mode == 1 ? deadlines : scenario;
+    assert(fipsd_runtime_spawn(rt, run, &f) == 0 && receive(f.done));
     fipsd_runtime_shutdown(rt); assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     assert(!atomic_load(&f.a->shared->stats.pool_outbound) && !atomic_load(&f.b->shared->stats.pool_inbound));
     watched[0] = watched[1] = watched[2] = NULL;
     fipsd_runtime_destroy(rt); fipsd_tcp_destroy(f.a); fipsd_tcp_destroy(f.b); fipsd_tcp_destroy(f.dial);
+    if (mode == 5) go_channel_unref(fail_accept);
     GoChannel *channels[] = {f.ea, f.eb, f.ed, f.done};
     for (size_t i = 0; i < 4; ++i) { void *v; while (go_channel_try_receive(channels[i], &v) == 0) free(v); go_channel_unref(channels[i]); }
 }
@@ -634,5 +679,5 @@ int main(void)
 {
     (void)fipsd_test_tmpdir(NULL); framing(); config(); lifecycle("127.0.0.1:0", 0); lifecycle("[::1]:0", 0);
     lifecycle("127.0.0.1:0", 1); lifecycle("127.0.0.1:0", 2); lifecycle("127.0.0.1:0", 3);
-    lifecycle("127.0.0.1:0", 4); return 0;
+    lifecycle("127.0.0.1:0", 4); lifecycle("127.0.0.1:0", 5); return 0;
 }

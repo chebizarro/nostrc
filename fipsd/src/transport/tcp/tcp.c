@@ -130,6 +130,7 @@ fipsd_transport *fipsd_tcp_create(fips_transport_id id, const char *name, const 
     }
     tcp_instance *u = calloc(1, sizeof *u); if (!u) return NULL;
     nsync_mu_init(&u->mu); u->listener_fd = -1; u->config = *c;
+    u->accept_socket = gof_accept;
     strcpy(u->name, name);
     if (c->bind_addr) { strcpy(u->bind_addr, c->bind_addr); u->config.bind_addr = u->bind_addr; }
     u->transport = (fipsd_transport){.ops = &ops, .id = id, .type = "tcp", .name = u->name,
