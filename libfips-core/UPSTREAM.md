@@ -516,6 +516,20 @@ the full delta was reviewed as follows.
 | macOS interface medium/Ethernet and FreeBSD rc restart | behaviour-only/platform | Correct Apple ifmediareq layout, avoid receiving own Ethernet frames, warn only when no prefix usable; wait for pidfiles on stop. No codec change. Platform host ports are outside this D1 core bump. |
 | remaining CI, packaging, chaos, test clock/backdate, docs | internal-only/test/build | No additional encoding/transcript/native protocol changes found. No inferred wire parity from these tests. |
 
+After the host cutover, nostrc-qtpj9.14 retires the C port of the upstream
+`proto/fmp/core.rs` establish, resend/timeout and promotion decisions,
+`proto/fmp/state.rs` pending-connection bookkeeping, and
+`proto/fmp/silent.rs` refusal/backoff decisions. The corresponding behaviors
+now live under `proto/settle` and are covered by its model/gates/table tests
+and vectors. FMP framing, ingress, setup digests, shared backoff and rekey stay
+intact, including the inbound decision type consumed by the rekey adapter;
+the FMP protocol and legacy-rekey differential fixtures exercise
+those live surfaces, not the old pending-leg APIs. The crossing-dial helper
+remains for the host integration test, and the silent-session initializer
+and storage remain for the host's current startup call; frozen settlement
+parameters still verify the shared silent/replay limits.
+This public API removal advances unreleased libfips-core to **0.2.0**.
+
 ### Regenerated oracle and compatibility limits
 
 Rehearsal command (old baseline still in place):

@@ -1,5 +1,10 @@
 # Settlement test mapping: core port, explorers and simulator boundary
 
+The legacy FMP establish, resend/timeout, pending-connection, promotion and
+silent-session decisions retired in nostrc-qtpj9.14 are tested here through
+settlement's model, gates and table rather than the old FMP decision APIs.
+FMP framing, ingress and rekey retain separate tests and differential vectors.
+
 Source: `crates/fips-core/src/proto/settle/` at
 `6e44e88b7f89cceea36f8c02e9b4d1baa1882801` (wave 27; previously
 `64f5b4d482cfe14abad108ffc2d92128f7658311`).
