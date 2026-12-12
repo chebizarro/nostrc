@@ -30,11 +30,11 @@ claimed. `nostrc-f12v2.8` tracks the qualification. Pinned upstream specs are in
 rule is implemented in this subset.
 
 The complete inventory below lists **422 Rust test functions in 36 files** at
-the pin, including feature-gated slow tests: **330 ported, 25 covered-by,
-67 not ported** (49 HARNESS, 13 LEGACY, 2 MUTATION, 1 STRUCTURE, 1 IGNORED
+the pin, including feature-gated slow tests: **333 ported, 25 covered-by,
+64 not ported** (49 HARNESS, 10 LEGACY, 2 MUTATION, 1 STRUCTURE, 1 IGNORED
 and the 181-name meta-sweep). Wave 27 ended at 262 ported, 25 covered-by
-and 135 not ported. The world replay ported 31 of the 56 WORLD rows and 37
-of the 64 JOINT rows; the joint rows replay the settlement core only (see
+and 135 not ported. The world replay ported 31 of the 56 WORLD rows, 37 of
+the 64 JOINT rows and 3 of the 11 LEGACY rows; the joint rows replay the settlement core only (see
 the world replay section). Covered-by is a many-to-many behavioral mapping, not
 a claim that every original assertion/helper was translated. Attribute-line
 numbers identify the pinned sources. The raw count excludes the string literal
@@ -306,15 +306,16 @@ its own, the explorer kills 19 of the 128 mutations.
   the oracle of the world replay. Each such test passes at the pin in the
   capture run, its guards are killed by the meta-sweep the capture runs
   first, and any core or model history it drives is replayed.
-- **LEGACY** (model of a release): the test checks upstream's Rust model of
-  the deployed `master` (or `maint`) node, a release C does not ship. Any
-  reference-model steps beside it are replayed. Deployed 0.5.x interop is
-  qualified through upstream's proto/rekey legacy models
-  (`FipsDiffRekeyLegacy`).
+- **LEGACY**: the test checks upstream's Rust model of the deployed `master`
+  (or `maint`) node, a release C does not ship. Any reference-model steps
+  beside it are replayed. The current-node legacy simulations, in which a
+  joint node (the real core) meets upstream's model of `maint`, are ported by
+  the world replay (`tests/legacy/maint.rs`). Deployed 0.5.x interop is
+  qualified through upstream's proto/rekey legacy models, whose vectors C
+  reuses (`FipsDiffRekeyLegacy`). No live compatibility or fipsd node-parity
+  claim (qtpj9) is made.
 - **IGNORED**: upstream `#[ignore]`s the test at the pin as a known defect of
   its own bundle model, so it runs nowhere upstream and has no oracle.
-- **LEGACY**: current-node/shell simulation and explorers need node parity,
-  which is Q's fipsd wiring (qtpj9). No legacy/live compatibility claim.
 - **MUTATION**: alternative candidate-policy sweeps and the 181-name
   world/harness meta-sweep are not ported. The 128 applicable runtime guard
   mutations are, with the complete fault inventory.
@@ -744,22 +745,22 @@ Local VM/host evidence is not hosted CI acceptance.
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `against_a_model_of_the_node_crossed_dials_on_one_connectionless_transport_leave_the_smaller_node_on_the_link_it_dialed_smaller_first` (L132) | not ported | LEGACY (see boundary above) |
-| `against_a_model_of_the_node_crossed_dials_on_one_connectionless_transport_leave_the_smaller_node_on_the_link_it_dialed_larger_first` (L138) | not ported | LEGACY (see boundary above) |
-| `against_a_model_of_the_node_crossed_dials_on_a_connection_oriented_transport_leave_the_smaller_node_on_the_link_it_dialed_smaller_first` (L144) | not ported | LEGACY (see boundary above) |
-| `against_a_model_of_the_node_crossed_dials_on_a_connection_oriented_transport_leave_the_smaller_node_on_the_link_it_dialed_larger_first` (L150) | not ported | LEGACY (see boundary above) |
-| `against_a_model_of_master_a_late_second_dial_answered_in_the_other_order_splits_the_session_larger_dialer` (L168) | not ported | LEGACY (see boundary above) |
-| `against_a_model_of_master_a_late_second_dial_answered_in_the_other_order_splits_the_session_smaller_dialer` (L174) | not ported | LEGACY (see boundary above) |
-| `against_a_model_of_master_a_dial_on_the_peers_aged_link_leaves_a_pending_the_peers_rekey_displaces` (L187) | not ported | LEGACY (see boundary above) |
-| `against_a_model_of_master_a_forward_wall_step_does_not_let_a_msg1_replace_a_peering_heard_just_now` (L210) | not ported | LEGACY (see boundary above) |
+| `against_a_model_of_the_node_crossed_dials_on_one_connectionless_transport_leave_the_smaller_node_on_the_link_it_dialed_smaller_first` (L132) | not ported | LEGACY: checks upstream's Rust model of the deployed `master` (or `maint`) node, a release C does not ship; its 130 model steps are replayed. Deployed 0.5.x interop is qualified through upstream's proto/rekey legacy models (`FipsDiffRekeyLegacy`). |
+| `against_a_model_of_the_node_crossed_dials_on_one_connectionless_transport_leave_the_smaller_node_on_the_link_it_dialed_larger_first` (L138) | not ported | LEGACY: checks upstream's Rust model of the deployed `master` (or `maint`) node, a release C does not ship; its 130 model steps are replayed. Deployed 0.5.x interop is qualified through upstream's proto/rekey legacy models (`FipsDiffRekeyLegacy`). |
+| `against_a_model_of_the_node_crossed_dials_on_a_connection_oriented_transport_leave_the_smaller_node_on_the_link_it_dialed_smaller_first` (L144) | not ported | LEGACY: checks upstream's Rust model of the deployed `master` (or `maint`) node, a release C does not ship; its 2188 model steps are replayed. Deployed 0.5.x interop is qualified through upstream's proto/rekey legacy models (`FipsDiffRekeyLegacy`). |
+| `against_a_model_of_the_node_crossed_dials_on_a_connection_oriented_transport_leave_the_smaller_node_on_the_link_it_dialed_larger_first` (L150) | not ported | LEGACY: checks upstream's Rust model of the deployed `master` (or `maint`) node, a release C does not ship; its 2186 model steps are replayed. Deployed 0.5.x interop is qualified through upstream's proto/rekey legacy models (`FipsDiffRekeyLegacy`). |
+| `against_a_model_of_master_a_late_second_dial_answered_in_the_other_order_splits_the_session_larger_dialer` (L168) | not ported | LEGACY: checks upstream's Rust model of the deployed `master` (or `maint`) node, a release C does not ship; its 144 model steps are replayed. Deployed 0.5.x interop is qualified through upstream's proto/rekey legacy models (`FipsDiffRekeyLegacy`). |
+| `against_a_model_of_master_a_late_second_dial_answered_in_the_other_order_splits_the_session_smaller_dialer` (L174) | not ported | LEGACY: checks upstream's Rust model of the deployed `master` (or `maint`) node, a release C does not ship; its 144 model steps are replayed. Deployed 0.5.x interop is qualified through upstream's proto/rekey legacy models (`FipsDiffRekeyLegacy`). |
+| `against_a_model_of_master_a_dial_on_the_peers_aged_link_leaves_a_pending_the_peers_rekey_displaces` (L187) | not ported | LEGACY: checks upstream's Rust model of the deployed `master` (or `maint`) node, a release C does not ship; its 640 model steps are replayed. Deployed 0.5.x interop is qualified through upstream's proto/rekey legacy models (`FipsDiffRekeyLegacy`). |
+| `against_a_model_of_master_a_forward_wall_step_does_not_let_a_msg1_replace_a_peering_heard_just_now` (L210) | not ported | LEGACY: checks upstream's Rust model of the deployed `master` (or `maint`) node, a release C does not ship; its 22 model steps are replayed. Deployed 0.5.x interop is qualified through upstream's proto/rekey legacy models (`FipsDiffRekeyLegacy`). |
 
 ### `tests/legacy/maint.rs`
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `a_path_message_reaches_the_model_as_a_frame_and_draws_no_answer` (L1386) | not ported | LEGACY (see boundary above) |
-| `a_joint_node_holds_the_model_on_the_models_frames_alone` (L1409) | not ported | LEGACY (see boundary above) |
-| `a_copy_of_the_models_msg2_to_a_dial_is_no_reply_to_an_own_rekey` (L1436) | not ported | LEGACY (see boundary above) |
+| `a_path_message_reaches_the_model_as_a_frame_and_draws_no_answer` (L1386) | ported | World replay (`FipsDiffSettleWorld*`): 44 core table operations, outputs and state digests compared. |
+| `a_joint_node_holds_the_model_on_the_models_frames_alone` (L1409) | ported | World replay (`FipsDiffSettleWorld*`): 16 core table operations, outputs and state digests compared. |
+| `a_copy_of_the_models_msg2_to_a_dial_is_no_reply_to_an_own_rekey` (L1436) | ported | World replay (`FipsDiffSettleWorld*`): 21 core table operations, outputs and state digests compared. |
 
 ### `tests/legs.rs`
 
