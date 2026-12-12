@@ -6,9 +6,11 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sodium.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -22,10 +24,8 @@ static bool wait_readable(torctl_fixture *f, int fd)
         return !p[1].revents;
     }
 }
-static void reply(torctl_fixture *f, int fd, const char *text)
+static void send_bytes(int fd, const char *text, size_t n)
 {
-    /* mu held: an injected event never splits a reply */
-    size_t n = strlen(text);
     int flags = 0;
 #ifdef MSG_NOSIGNAL
     flags = MSG_NOSIGNAL; /* a client that left is EPIPE, not a signal (Apple: SO_NOSIGPIPE at accept) */
@@ -36,7 +36,48 @@ static void reply(torctl_fixture *f, int fd, const char *text)
         if (k <= 0) return;
         sent += (size_t)k;
     }
-    (void)f;
+}
+/* mu held: an injected event never splits a reply */
+static void reply(torctl_fixture *f, int fd, const char *text) { (void)f; send_bytes(fd, text, strlen(text)); }
+static void safecookie_mac(const torctl_fixture *f, const char *key, uint8_t out[32])
+{
+    crypto_auth_hmacsha256_state s;
+    crypto_auth_hmacsha256_init(&s, (const unsigned char *)key, strlen(key));
+    crypto_auth_hmacsha256_update(&s, f->cookie, 32);
+    crypto_auth_hmacsha256_update(&s, f->client_nonce, 32);
+    crypto_auth_hmacsha256_update(&s, f->server_nonce, 32);
+    crypto_auth_hmacsha256_final(&s, out);
+}
+static void challenge(torctl_fixture *f, int fd, const char *arg)
+{
+    size_t n = 0;
+    if (!f->use_cookie || f->refuse_challenge || strncmp(arg, "SAFECOOKIE ", 11) ||
+        sodium_hex2bin(f->client_nonce, 32, arg + 11, strlen(arg + 11), NULL, &n, NULL) || n != 32) {
+        reply(f, fd, "513 Unrecognized authentication type\r\n"); return;
+    }
+    randombytes_buf(f->server_nonce, 32);
+    uint8_t hash[32]; char hh[65], nh[65], out[256];
+    safecookie_mac(f, "Tor safe cookie authentication server-to-controller hash", hash);
+    if (f->bad_server_hash) hash[0] ^= 1;
+    sodium_bin2hex(hh, sizeof hh, hash, 32); sodium_bin2hex(nh, sizeof nh, f->server_nonce, 32);
+    for (char *p = hh; *p; ++p) if (*p >= 'a') *p = (char)(*p - 32); /* tor answers upper case */
+    for (char *p = nh; *p; ++p) if (*p >= 'a') *p = (char)(*p - 32);
+    snprintf(out, sizeof out, "250 AUTHCHALLENGE SERVERHASH=%s SERVERNONCE=%s\r\n", hh, nh);
+    f->challenged = true; reply(f, fd, out);
+}
+/* The one-shot scripted answer; false when this command is not it. */
+static bool scripted(torctl_fixture *f, int fd, const char *line)
+{
+    if (!f->script_on || f->script_used || strncmp(line, f->script_on, strlen(f->script_on))) return false;
+    f->script_used = true;
+    if (f->script_mode == TORCTL_TEXT || f->script_mode == TORCTL_CLOSE) send_bytes(fd, f->script, f->script_len);
+    if (f->script_mode == TORCTL_CLOSE) (void)shutdown(fd, SHUT_RDWR);
+    else if (f->script_mode == TORCTL_TRICKLE) for (;;) {
+        send_bytes(fd, "650 BW 0 0\r\n", 12);
+        struct pollfd p[] = {{fd, POLLIN, 0}, {f->stop[0], POLLIN, 0}};
+        if (poll(p, 2, 20) > 0) break; /* the client left (EOF) or the fixture stops */
+    }
+    return true;
 }
 static void value(torctl_fixture *f, const char *key, char *out, size_t cap)
 {
@@ -77,11 +118,19 @@ static void command(torctl_fixture *f, int fd, char *line)
     char *copy = strdup(line); assert(copy);
     if (go_channel_try_send(f->commands, copy)) free(copy);
     pthread_mutex_lock(&f->mu);
-    if (!strncmp(line, "AUTHENTICATE", 12)) {
+    if (scripted(f, fd, line)) { pthread_mutex_unlock(&f->mu); return; }
+    if (!strncmp(line, "AUTHCHALLENGE ", 14)) challenge(f, fd, line + 14);
+    else if (!strncmp(line, "AUTHENTICATE", 12)) {
         const char *arg = line[12] == ' ' ? line + 13 : "";
         char expected[80];
         if (f->use_cookie) {
-            for (size_t i = 0; i < 32; ++i) snprintf(expected + 2 * i, 3, "%02x", f->cookie[i]);
+            char raw[65]; sodium_bin2hex(raw, sizeof raw, f->cookie, 32);
+            if (!strcasecmp(arg, raw)) ++f->raw_cookie;
+            uint8_t proof[32]; safecookie_mac(f, "Tor safe cookie authentication controller-to-server hash", proof);
+            sodium_bin2hex(expected, sizeof expected, proof, 32);
+            f->challenged = f->challenged && strcasecmp(arg, expected) == 0; /* tor's hex is either case */
+            if (f->challenged) strcpy(expected, arg); else strcpy(expected, "\x01"); /* SAFECOOKIE proof only */
+            f->challenged = false;
         } else { /* control-spec quoted string: backslash and quote escaped */
             char *e = expected; *e++ = '"';
             for (const char *s = f->password; *s; ++s) { if (*s == '\\' || *s == '"') *e++ = '\\'; *e++ = *s; }
@@ -123,16 +172,19 @@ static void *serve(void *arg)
         pthread_mutex_lock(&f->mu); f->client = fd; ++f->connections; pthread_mutex_unlock(&f->mu);
         session(f, fd);
         pthread_mutex_lock(&f->mu); f->client = -1; close(fd); pthread_mutex_unlock(&f->mu);
+        if (f->report_close) { char *m = strdup("<closed>"); assert(m); if (go_channel_try_send(f->commands, m)) free(m); }
     }
     return NULL;
 }
 void torctl_fixture_start(torctl_fixture *f, const char *unix_path)
 {
-    bool use_cookie = f->use_cookie, reject = f->reject_auth, refuse = f->refuse_batch, descriptor = f->descriptor;
-    uint8_t cookie[32]; memcpy(cookie, f->cookie, 32);
+    torctl_fixture cfg = *f;
     memset(f, 0, sizeof *f);
-    f->use_cookie = use_cookie; f->reject_auth = reject; f->refuse_batch = refuse; f->descriptor = descriptor;
-    memcpy(f->cookie, cookie, 32);
+    f->use_cookie = cfg.use_cookie; f->reject_auth = cfg.reject_auth; f->refuse_batch = cfg.refuse_batch;
+    f->descriptor = cfg.descriptor; f->refuse_challenge = cfg.refuse_challenge;
+    f->bad_server_hash = cfg.bad_server_hash; f->report_close = cfg.report_close;
+    f->script_on = cfg.script_on; f->script = cfg.script; f->script_len = cfg.script_len; f->script_mode = cfg.script_mode;
+    memcpy(f->cookie, cfg.cookie, 32);
     f->client = -1; f->bootstrap = 10; f->traffic_read = 1048576; f->traffic_written = 524288;
     strcpy(f->liveness, "up"); strcpy(f->version, "0.4.8.10"); strcpy(f->password, "test\"pa\\ss");
     assert(!pthread_mutex_init(&f->mu, NULL));

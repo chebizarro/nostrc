@@ -1115,3 +1115,11 @@ if(NOT DEFINED FIPSD_ENABLE_BLE OR FIPSD_ENABLE_BLE)
   set_tests_properties(FipsdBleAgentTest PROPERTIES TIMEOUT 300 LABELS "fips;transport" ENVIRONMENT "FIPSD_WORKERS=2")
   nostrc_describe_test(FipsdBleAgentTest OWNER fipsd TARGETS fipsd_ble_agent_test)
 endif()
+# Tor control client against an untrusted port (nostrc-5xicx): SAFECOOKIE
+# proof/refusal, CR/LF password refusal, bounded and deadlined replies.
+fipsd_unit_test(fipsd_tor_control_test test_tor_control.c)
+target_sources(fipsd_tor_control_test PRIVATE torctl_fixture.c)
+add_dependencies(fipsd_tests fipsd_tor_control_test)
+add_test(NAME FipsdTorControlTest COMMAND fipsd_tor_control_test)
+set_tests_properties(FipsdTorControlTest PROPERTIES TIMEOUT 120 LABELS "fips;transport" ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdTorControlTest OWNER fipsd TARGETS fipsd_tor_control_test)
