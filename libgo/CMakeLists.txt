@@ -687,6 +687,14 @@ apply_sanitizers(gof_test_tsan_migration)
 add_test(NAME GoFiberTsanMigrationTest COMMAND gof_test_tsan_migration)
 set_tests_properties(GoFiberTsanMigrationTest PROPERTIES TIMEOUT 30)
 
+# The pre-init worker/poller presets win over the environment (nostrc-u3hqy).
+add_executable(gof_test_sched_presets fiber/tests/test_sched_presets.c)
+target_link_libraries(gof_test_sched_presets PRIVATE go_fiber libgo ${NSYNC_LIB})
+apply_warnings(gof_test_sched_presets)
+apply_sanitizers(gof_test_sched_presets)
+add_test(NAME GoFiberSchedPresetsTest COMMAND gof_test_sched_presets)
+set_tests_properties(GoFiberSchedPresetsTest PROPERTIES TIMEOUT 30)
+
 foreach(_case io_idle background_lifecycle)
   add_executable(gof_test_${_case} fiber/tests/test_${_case}.c)
   target_link_libraries(gof_test_${_case} PRIVATE go_fiber libgo ${NSYNC_LIB})

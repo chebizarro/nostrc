@@ -80,7 +80,6 @@ static struct {
   /* One or more poller threads */
   pthread_t *poller_threads;
   int        npollers;
-  int        nworkers_preset;   /* gof_set_nworkers(); 0: GOF_NWORKERS */
   int        poll_partition_enable; /* GOF_POLL_PARTITION=1 to route wakeups to partitioned workers */
   int        bootstrapped; /* only worker0 drains inject until set */
   int        idle_cursor; /* S.mu: rotate untargeted notifications across idle workers */
@@ -100,6 +99,11 @@ static struct {
   atomic_ullong rebalances_attempted;
   atomic_ullong rebalances_migrated;
 } S;
+
+/* gof_set_nworkers()/gof_set_npollers(), 0: the environment's. They live
+ * outside S because gof_sched_init() clears S before sizing from them. */
+static _Atomic int nworkers_preset;
+static _Atomic int npollers_preset;
 
 /* Set once gof_sched_init has created the TLS keys. Before that S.worker_key
  * is a zero key that may alias another library's, whose value is no worker,
@@ -557,7 +561,8 @@ void gof_sched_init(size_t default_stack_bytes) {
   atomic_store(&S.inject_drains, 0);
   /* Determine number of workers */
   const char *env = getenv("GOF_NWORKERS");
-  int n = S.nworkers_preset > 0 ? S.nworkers_preset : (env ? atoi(env) : 1);
+  int preset = atomic_load(&nworkers_preset);
+  int n = preset > 0 ? preset : (env ? atoi(env) : 1);
   if (n < 1) n = 1;
   if (n > 64) n = 64;
   S.nworkers = n;
@@ -597,10 +602,8 @@ void gof_sched_init(size_t default_stack_bytes) {
   }
   pthread_condattr_destroy(&cvattr);
   /* Determine number of pollers (default 1, <= nworkers). If pre-set via API, honor it. */
-  int np;
-  if (S.npollers > 0) {
-    np = S.npollers;
-  } else {
+  int np = atomic_load(&npollers_preset);
+  if (np < 1) {
     const char *env_np = getenv("GOF_NPOLLERS");
     np = env_np ? atoi(env_np) : 1;
   }
@@ -620,18 +623,19 @@ int gof_sched_is_initialized(void) {
 
 void gof_sched_set_nworkers_preinit(int n) {
   if (S.initialized) return; /* no-op after init */
-  S.nworkers_preset = n;
+  atomic_store(&nworkers_preset, n);
 }
 
 void gof_sched_set_npollers_preinit(int n) {
   if (S.initialized) return; /* no-op after init */
   if (n < 1) n = 1;
-  S.npollers = n;
+  atomic_store(&npollers_preset, n);
 }
 
 int gof_sched_get_npollers_value(void) {
   if (S.npollers > 0) return S.npollers;
-  return 1; /* default before init */
+  int preset = atomic_load(&npollers_preset);
+  return preset > 0 ? preset : 1; /* before init */
 }
 
 gof_fiber* gof_fiber_create(void (*fn)(void*), void *arg, size_t stack_bytes) {
