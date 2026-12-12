@@ -108,21 +108,27 @@ static bool clamp_drop(void *user, uint8_t *p, size_t len, bool retransmission)
 /* The third phase's seam. After STEADY_ACKS of the receiver's bare ACKs
  * (the receiver sends no data) it fixes the receiver's right edge (the
  * furthest offered: the scaled window field rounds it down by up to 3 bytes,
- * so consecutive ACKs of one edge can differ); from then
- * every bare ACK carries a sequence number OLD_BY older (below the one the
- * sender took the window from) and the window that keeps that edge, until
- * its ACK is within EDGE_SLACK of it. Meanwhile nothing the sender sends may
+ * so consecutive ACKs of one edge can differ), at the first such ACK with at
+ * least HOLD_ROOM between it and the edge: a receiver whose reader is behind
+ * offers almost no window, and an edge the ACKs have already reached holds
+ * nothing back (the next ACK would end the phase with no ACK of new data under
+ * the held edge). From then every bare ACK carries a sequence number OLD_BY
+ * older (below the one the sender took the window from) and the window that
+ * keeps that edge, until its ACK is within EDGE_SLACK of it; the receiver
+ * acknowledges at least every second segment, so with HOLD_ROOM the edge
+ * holds over several ACKs of new data. Meanwhile nothing the sender sends may
  * end past the edge, data or bare ACK (its replies to those out-of-window
  * segments). */
 #define STEADY_ACKS 64u
 #define OLD_BY 65536u
-#define EDGE_SLACK 2440u
+#define EDGE_SLACK 2440u              /* two segments */
+#define HOLD_ROOM (4u * EDGE_SLACK)
 typedef struct edge {
     uint8_t from[16], to[16];
     uint8_t ports[4];         /* the connection's (A's source, B's), from A's first data */
     bool locked;
     unsigned steady, state;   /* 0 steady, 1 edge held, 2 done */
-    uint32_t edge, last_ack;
+    uint32_t edge, last_ack, room;   /* room: from the ACK to the edge when it was fixed */
     _Atomic unsigned held, fresh, past_data, past_ack;
 } edge;
 static bool edge_seam(void *user, uint8_t *p, size_t len, bool retransmission)
@@ -145,7 +151,9 @@ static bool edge_seam(void *user, uint8_t *p, size_t len, bool retransmission)
         uint32_t edge = ack + ((uint32_t)(t[14] << 8 | t[15]) << 2);   /* TCP_RCV_SCALE 2 */
         if (x->state == 0) {
             if (!x->steady++ || (int32_t)(edge - x->edge) > 0) x->edge = edge;
-            if (x->steady == STEADY_ACKS) { x->state = 1; x->last_ack = ack; }
+            if (x->steady >= STEADY_ACKS && (int32_t)(x->edge - ack) >= (int32_t)HOLD_ROOM) {
+                x->state = 1; x->last_ack = ack; x->room = x->edge - ack;
+            }
         }
         else if (x->state == 1) {
             if ((int32_t)(x->edge - ack) < (int32_t)EDGE_SLACK) { x->state = 2; return false; }
@@ -202,6 +210,7 @@ static void transfer(world *w, fipsd_ustack_listener *l, size_t bytes, uint32_t 
 
 int main(void)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);   /* each phase's line survives a failed check's abort */
     world w;
     world_init(&w, NULL);
     static lossy x;
@@ -251,9 +260,9 @@ int main(void)
     transfer(&w, l, STREAM_BYTES, 13);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     ustack_test_drop_out(NULL, NULL);
-    printf("%u KiB, the receiver's edge held over %u old-sequence ACKs (%u acknowledging new data): sent past it "
-           "%u data, %u bare ACKs, %.3f s\n", STREAM_BYTES / 1024, atomic_load(&z.held), atomic_load(&z.fresh),
-           atomic_load(&z.past_data), atomic_load(&z.past_ack),
+    printf("%u KiB, the receiver's edge held %u bytes ahead over %u old-sequence ACKs (%u acknowledging new data): "
+           "sent past it %u data, %u bare ACKs, %.3f s\n", STREAM_BYTES / 1024, z.room, atomic_load(&z.held),
+           atomic_load(&z.fresh), atomic_load(&z.past_data), atomic_load(&z.past_ack),
            (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9);
     CHECK(z.state == 2 && atomic_load(&z.fresh) > 0);   /* the window came on old segments acknowledging new data */
     CHECK(atomic_load(&z.past_data) == 0 && atomic_load(&z.past_ack) == 0);
