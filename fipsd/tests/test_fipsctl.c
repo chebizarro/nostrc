@@ -862,6 +862,12 @@ static void test_probe(void)
                 "  path mtu   1420 bytes (observed)\n\n  cleanup    session left in place (preexisting)\n"
                 "             2 coords-warmup message(s) were sent on a session this probe does not own\n"
                 "  overall    ok, 4000 ms   (stage timings quantized to the 1000 ms tick)\n");
+    free(data);
+    json_object_set_new(report, "cleanup", J("{\"session_created_and_torn_down\":false,\"left_intact_reason\":\"idle_timeout\",\"warmups_sent\":1}"));
+    data = NULL; out = open_memstream(&data, &size);
+    fipsctl_probe_detail(out, report, false); fclose(out);
+    CHECK(strstr(data, "session was opened by this probe and is left for the idle timeout to close"));
+    CHECK(!strstr(data, "does not own"));
     free(data); json_decref(report);
     puts("probe: ceiling, rows, block, walk, clip, notes, full golden rendering: ok");
 }

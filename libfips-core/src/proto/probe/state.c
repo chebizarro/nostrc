@@ -77,6 +77,7 @@ const char *fips_probe_left_intact_name(fips_probe_left_intact v)
     case FIPS_PROBE_LEFT_Preexisting: return "preexisting";
     case FIPS_PROBE_LEFT_AdoptedByTraffic: return "adopted_by_traffic";
     case FIPS_PROBE_LEFT_Replaced: return "replaced";
+    case FIPS_PROBE_LEFT_IdleTimeout: return "idle_timeout";
     }
     return "unknown";
 }
