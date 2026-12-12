@@ -91,6 +91,9 @@ struct fipsd_ustack_listener {
     fipsd_ustack_listener *prev, *next;
 };
 
+/* A retransmission the full pipe refused, waiting for its wake (stack.c). */
+typedef struct ustack_rexmit { struct ustack_rexmit *next; size_t len; uint8_t bytes[]; } ustack_rexmit;
+#define USTACK_REXMIT_HELD 64u
 typedef struct ustack_if {
     fipsd_ustack *st;
     fipsd_ipv6_pipe *pipe;
@@ -100,6 +103,8 @@ typedef struct ustack_if {
     uint16_t mtu;
     bool up;
     bool blocked;                   /* the pipe refused a segment: wait on its writable wake */
+    ustack_rexmit *rexmit_head, *rexmit_tail; /* oldest first, at most USTACK_REXMIT_HELD */
+    size_t rexmits;
 } ustack_if;
 
 #define USTACK_COUNTERS(X) X(frames_in) X(frames_out) X(out_full) X(out_closed) X(out_errors) X(in_errors) \
@@ -151,9 +156,10 @@ void ustack_stream_force_loopback(bool on);
  * token on it (try_send, never blocks). NULL stops it. */
 void ustack_test_watch_frees(GoChannel *freed);
 /* Test seam (stack.c): while set, a packet lwIP hands a pipe for which
- * drop(user, packet, len) is true is counted as sent and discarded, as a
- * lossy path would. Set before the stack starts; NULL stops it. */
-void ustack_test_drop_out(bool (*drop)(void *user, const uint8_t *packet, size_t len), void *user);
+ * drop(user, packet, len, retransmission) is true is counted as sent and
+ * discarded, as a lossy path would; retransmission is lwIP's own mark
+ * (fipsd_lwip_out_rexmit). Set before the stack starts; NULL stops it. */
+void ustack_test_drop_out(bool (*drop)(void *user, const uint8_t *packet, size_t len, bool retransmission), void *user);
 /* Unregister (after every user is joined) and close the stack end. */
 void ustack_stream_close_stack_end(gof_socket_t fd);
 void ustack_stream_close(gof_socket_t fd);

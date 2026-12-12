@@ -54,15 +54,15 @@ void fipsd_ipv6_pipe_destroy(fipsd_ipv6_pipe *p)
 
 int fipsd_ipv6_pipe_send(fipsd_ipv6_pipe *p, const uint8_t *packet, size_t len)
 {
-    if (!p || !packet || !len) { errno = EINVAL; return -1; }
-    if (len > p->mtu) { errno = EMSGSIZE; return -1; }
-    if (!atomic_load_explicit(&p->open, memory_order_acquire)) { COUNT(p, send_closed); errno = EPIPE; return -1; }
+    if (!p || !packet || !len) { fipsd_io_set_errno(EINVAL); return -1; }
+    if (len > p->mtu) { fipsd_io_set_errno(EMSGSIZE); return -1; }
+    if (!atomic_load_explicit(&p->open, memory_order_acquire)) { COUNT(p, send_closed); fipsd_io_set_errno(EPIPE); return -1; }
     fipsd_ipv6_packet *pk = malloc(sizeof *pk + len);
-    if (!pk) { errno = ENOMEM; return -1; }
+    if (!pk) { fipsd_io_set_errno(ENOMEM); return -1; }
     pk->len = len; memcpy(pk->bytes, packet, len);
     if (go_channel_try_send(p->outbound, pk) != 0) {
         atomic_store(&p->want_room, true);
-        if (go_channel_try_send(p->outbound, pk) != 0) { free(pk); COUNT(p, send_full); errno = EAGAIN; return -1; }
+        if (go_channel_try_send(p->outbound, pk) != 0) { free(pk); COUNT(p, send_full); fipsd_io_set_errno(EAGAIN); return -1; }
     }
     COUNT(p, sent);
     return 0;

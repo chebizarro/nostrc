@@ -45,20 +45,25 @@ struct netif *fipsd_lwip_route_by_source(const struct ip6_addr *src, const struc
 }
 
 uint64_t fipsd_lwip_retransmits;
+_Bool fipsd_lwip_out_rexmit;
 uint32_t *fipsd_lwip_tcp_out_opts(const struct pbuf *p, const struct tcp_hdr *hdr, const struct tcp_pcb *pcb,
                                   uint32_t *opts)
 {
+    fipsd_lwip_out_rexmit = 0;
     if (!pcb) return opts;   /* a RST for no connection */
     u16_t hdrlen = (u16_t)TCPH_HDRLEN_BYTES(hdr);
     u32_t space = (u32_t)(p->tot_len > hdrlen ? p->tot_len - hdrlen : 0) +
                   ((TCPH_FLAGS(hdr) & (TCP_SYN | TCP_FIN)) ? 1u : 0u);
-    if (space && TCP_SEQ_LT(lwip_ntohl(hdr->seqno), pcb->snd_nxt)) ++fipsd_lwip_retransmits;
+    if (space && TCP_SEQ_LT(lwip_ntohl(hdr->seqno), pcb->snd_nxt)) { ++fipsd_lwip_retransmits; fipsd_lwip_out_rexmit = 1; }
     return opts;
 }
 
 void (*fipsd_lwip_tcp_input_hook)(struct tcp_pcb *pcb);
-int fipsd_lwip_tcp_inpacket(struct tcp_pcb *pcb)
+int fipsd_lwip_tcp_inpacket(struct tcp_pcb *pcb, const struct tcp_hdr *hdr, const struct pbuf *p)
 {
+    /* A listener's PCB is a tcp_pcb_listen, without ooseq: test the state first. */
+    if (pcb->state >= ESTABLISHED && pcb->state != TIME_WAIT && pcb->ooseq && p->tot_len && hdr->seqno == pcb->rcv_nxt)
+        tcp_set_flags(pcb, TF_ACK_DELAY);
     if (fipsd_lwip_tcp_input_hook) fipsd_lwip_tcp_input_hook(pcb);
     return ERR_OK;
 }

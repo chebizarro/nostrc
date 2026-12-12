@@ -61,7 +61,8 @@
 #define LWIP_HOOK_IP6_ROUTE(src, dest) fipsd_lwip_route_by_source((src), (dest))
 /* Retransmission count (fipsd_lwip_hooks.h); adds no TCP option. */
 #define LWIP_HOOK_TCP_OUT_ADD_TCPOPTS(p, hdr, pcb, opts) fipsd_lwip_tcp_out_opts((p), (hdr), (pcb), (opts))
-/* NewReno's entry into fast recovery (fipsd_lwip_hooks.h, ustack stack.c). */
-#define LWIP_HOOK_TCP_INPACKET_PCB(pcb, hdr, optlen, opt1len, opt2, p) fipsd_lwip_tcp_inpacket((pcb))
+/* The immediate ACK for a segment that fills a gap, and NewReno's entry into
+ * fast recovery (fipsd_lwip_hooks.h, ustack stack.c). */
+#define LWIP_HOOK_TCP_INPACKET_PCB(pcb, hdr, optlen, opt1len, opt2, p) fipsd_lwip_tcp_inpacket((pcb), (hdr), (p))
 #define LWIP_DEBUG                  0
 #endif

@@ -24,6 +24,7 @@
 #include "transport/loopback.h"
 #include "config/config.h"
 #include "select.h"
+#include "fiber_errno.h"
 #include <fips/proto/framing.h>
 #include <fips/identity/address.h>
 #include <assert.h>
@@ -111,7 +112,7 @@ static bool host_send(tn *n, const uint8_t *frame, size_t len, uint64_t *waits)
 {
     for (;;) {
         if (fipsd_ipv6_pipe_send(n->pipe, frame, len) == 0) return true;
-        assert(errno == EAGAIN);
+        assert(fipsd_io_errno() == EAGAIN);
         ++*waits;
         void *v = NULL; GoSelectCase cases[] = {{GO_SELECT_RECEIVE, fipsd_ipv6_pipe_writable(n->pipe), NULL, &v}};
         if (go_select_timeout(cases, 1, WAIT_MS).selected_case != 0) return false;
