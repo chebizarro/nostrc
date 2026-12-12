@@ -900,9 +900,11 @@ address, so they interoperate with TUN-mode peers. The design and the spike
 behind it are in
 [docs/designs/fips-embedded-ipv6-spike-2026-12-11.md](../docs/designs/fips-embedded-ipv6-spike-2026-12-11.md).
 
-- **API.** [include/fips/node.h](include/fips/node.h) (ABI 1) is the
+- **API.** [include/fips/node.h](include/fips/node.h) (ABI 2) is the
   reference: configuration from in-memory YAML, create, start, stop and
-  destroy, status and per-peer status, a pollable event descriptor, and
+  destroy, status and per-peer status (RUNNING and DEGRADED follow the
+  node's transports, each change a `FIPS_EVENT_STATE`), a pollable event
+  descriptor, and
   stream connect, listen and accept (accept reports the remote npub). Its
   header comment covers the embedding rules: one node per process, no
   signal handlers, no files written, and reads only from the host's state

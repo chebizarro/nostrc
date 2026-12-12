@@ -6,7 +6,9 @@
  *         descriptor, a stream to the node's own npub (out through the
  *         userspace stack, the shim hairpins it back) accepted through the
  *         listener's descriptor with the remote npub, accept woken by
- *         close and by stop, start-once, and a new node after destroy.
+ *         close and by stop, start-once, a new node after destroy, and
+ *         the state as a level: RUNNING from a start whose transport binds,
+ *         DEGRADED while it cannot, then RUNNING with FIPS_EVENT_STATE.
  *   pair  two nodes in two processes over UDP 127.0.0.1: the child dials
  *         the parent; the parent learns the child's npub from its PEER_UP
  *         event, checks the peer status, connects by npub and exchanges
@@ -213,6 +215,18 @@ static void join_waiter(pthread_t t, waiter *w, int expected)
     pthread_mutex_destroy(&w->mu);
 }
 
+/* A UDP socket holding a loopback port, so that a node's bind there is refused. */
+static fips_socket_t udp_hold(unsigned *port)
+{
+    fips_socket_t s = (fips_socket_t)socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(s != FIPS_INVALID_SOCKET);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof a;
+    CHECK(bind(s, (struct sockaddr *)&a, sizeof a) == 0 && getsockname(s, (struct sockaddr *)&a, &len) == 0);
+    *port = ntohs(a.sin_port);
+    return s;
+}
+
 static void scenario_api(void)
 {
     CHECK(fips_node_abi_version() >= FIPS_NODE_ABI_VERSION && fips_node_version()[0]);
@@ -253,10 +267,12 @@ static void scenario_api(void)
 
     OK(fips_node_start(n));
     CHECK(readable(efd, 0));
+    /* Its one transport binds during start: healthy, not degraded (nostrc-n64iq.17). */
     fips_event e = await_event(n, FIPS_EVENT_STARTED, NULL);
+    CHECK(e.value == 0);
     fips_node_status st;
     OK(fips_node_status_get(n, &st));
-    CHECK((st.state == FIPS_NODE_RUNNING || st.state == FIPS_NODE_DEGRADED) && !strcmp(st.npub, npub1));
+    CHECK(st.state == FIPS_NODE_RUNNING && !strcmp(st.npub, npub1));
     CHECK(fips_node_start(n) == EALREADY);
     fips_peer_status ps;
     CHECK(fips_node_peer_status(n, "npub1notvalid", &ps) == EINVAL);
@@ -330,6 +346,31 @@ static void scenario_api(void)
     OK(fips_node_stop(n, FIPS_NODE_STOP_IMMEDIATE));
     fips_node_destroy(n);
     fips_node_config_free(c1);
+
+    /* A transport that cannot bind at start leaves the node DEGRADED; once it
+     * binds (the watcher retries), the node is RUNNING and says so with
+     * FIPS_EVENT_STATE (nostrc-n64iq.17). */
+    unsigned held_port;
+    fips_socket_t held = udp_hold(&held_port);
+    char yaml[256];
+    snprintf(yaml, sizeof yaml, "transports: {udp: {bind_addr: '127.0.0.1:%u'}}\n", held_port);
+    fips_node_config *c4 = config_for(yaml);
+    OK(fips_node_create(c4, &n, NULL, 0));
+    fips_node_config_free(c4);
+    OK(fips_node_start(n));
+    e = await_event(n, FIPS_EVENT_STARTED, NULL);
+    CHECK(e.value == 1);
+    OK(fips_node_status_get(n, &st));
+    CHECK(st.state == FIPS_NODE_DEGRADED);
+    CLOSE_SOCKET(held);
+    e = await_event(n, FIPS_EVENT_STATE, NULL);
+    CHECK(e.value == FIPS_NODE_RUNNING);
+    OK(fips_node_status_get(n, &st));
+    CHECK(st.state == FIPS_NODE_RUNNING);
+    OK(fips_node_stop(n, FIPS_NODE_STOP_GRACEFUL));
+    OK(fips_node_status_get(n, &st));
+    CHECK(st.state == FIPS_NODE_STOPPED);
+    fips_node_destroy(n);
     puts("libfipsnode api: ok");
 }
 

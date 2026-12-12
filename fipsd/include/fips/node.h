@@ -77,8 +77,9 @@ extern "C" {
 
 /* The interface version this header describes. It increases whenever a
  * function or a meaning is added; fips_node_abi_version() reports the
- * library's. A library serves every header with a version up to its own. */
-#define FIPS_NODE_ABI_VERSION 1u
+ * library's. A library serves every header with a version up to its own.
+ *   2: FIPS_EVENT_STATE; RUNNING and DEGRADED follow the node while it runs. */
+#define FIPS_NODE_ABI_VERSION 2u
 FIPS_NODE_API unsigned fips_node_abi_version(void);
 /* The library's release, e.g. "0.1.1". */
 FIPS_NODE_API const char *fips_node_version(void);
@@ -178,6 +179,9 @@ FIPS_NODE_API void fips_node_destroy(fips_node *node);
 typedef enum fips_node_state {
     FIPS_NODE_CREATED = 0,
     FIPS_NODE_STARTING = 1,
+    /* While the node runs it moves between these two as its pieces come and
+     * go (a transport binds, or loses its interface); each change is a
+     * FIPS_EVENT_STATE. */
     FIPS_NODE_RUNNING = 2,    /* every configured piece is up */
     FIPS_NODE_DEGRADED = 3,   /* running without one or more configured pieces (a transport) */
     FIPS_NODE_STOPPING = 4,
@@ -231,7 +235,10 @@ typedef enum fips_event_kind {
      * library's own queue of the node's notices behind it, was full; re-read
      * the status of whatever the host tracks. Queued after the events that
      * did fit, before any later one. */
-    FIPS_EVENT_OVERFLOW = 9
+    FIPS_EVENT_OVERFLOW = 9,
+    /* The running node's state changed between FIPS_NODE_RUNNING and
+     * FIPS_NODE_DEGRADED; value: the new fips_node_state (ABI 2). */
+    FIPS_EVENT_STATE = 10
 } fips_event_kind;
 
 typedef struct fips_event {

@@ -45,6 +45,10 @@ fipsd_lifecycle *fipsd_lifecycle_create(const fipsd_node_child *, size_t count);
 void fipsd_lifecycle_set_drain(fipsd_lifecycle *, const fipsd_lifecycle_drain *);
 fipsd_subsystem *fipsd_lifecycle_subsystem(fipsd_lifecycle *);
 GoSwap *fipsd_lifecycle_status(fipsd_lifecycle *);
+/* Holds a token (capacity 1, coalescing) whenever a status snapshot has been
+ * published since the last receive: one consumer selects on it and then
+ * loads fipsd_lifecycle_status, so it waits for changes instead of sampling. */
+GoChannel *fipsd_lifecycle_status_changed(fipsd_lifecycle *);
 /* Nonblocking bounded producer seam; on success takes malloc'd event. A full
  * queue refuses (caller retains); async producers may select inbox send against
  * root cancellation. One sole actor owns the reducer and publishes snapshots.

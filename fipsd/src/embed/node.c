@@ -158,6 +158,36 @@ static void post_peer(fips_node *node, fips_event_kind kind, const fips_node_add
     (void)fipsnode_wake_push(&node->events, &e);
 }
 
+/* The running node's state from the supervisor's latest snapshot: READY is
+ * RUNNING; DEGRADED, or every transport gone (FAILED while running), is
+ * DEGRADED; any other phase (starting, draining, stopping) leaves `current`. */
+static fips_node_state running_state(fips_node *node, fips_node_state current)
+{
+    GoRefPtr ref = fipsd_node_status_load(fipsd_node_status_slot(fipsd_assembly_node(node->assembly)));
+    const fipsd_node_status *st = ref.ptr;
+    fips_node_state state = current;
+    if (st && st->state == FIPSD_NODE_READY) state = FIPS_NODE_RUNNING;
+    else if (st && (st->state == FIPSD_NODE_DEGRADED || st->state == FIPSD_NODE_FAILED)) state = FIPS_NODE_DEGRADED;
+    go_refptr_release(&ref);
+    return state;
+}
+
+/* A status snapshot was published: a running node follows it, and a change
+ * between RUNNING and DEGRADED becomes FIPS_EVENT_STATE. Before the start
+ * path has set RUNNING/DEGRADED, and once a stop has begun, nothing changes. */
+static void follow_state(fips_node *node)
+{
+    nsync_mu_lock(&node->mu);
+    if (node->state == FIPS_NODE_RUNNING || node->state == FIPS_NODE_DEGRADED) {
+        fips_node_state now = running_state(node, node->state);
+        if (now != node->state) {
+            node->state = now;
+            post(node, FIPS_EVENT_STATE, (uint32_t)now);
+        }
+    }
+    nsync_mu_unlock(&node->mu);
+}
+
 static void on_notice(fips_node *node, const fipsd_node_notice *n)
 {
     switch (n->kind) {
@@ -174,18 +204,22 @@ static void on_notice(fips_node *node, const fipsd_node_notice *n)
 }
 
 /* The shim passes the node's notices through to this fiber, which turns the
- * ones a host cares about into events. It parks on the channel and the
+ * ones a host cares about into events; the lifecycle's status publications
+ * drive the node's state (follow_state). It parks on those channels and the
  * runtime's cancellation; it never polls. */
 static void notice_fiber(void *arg)
 {
     fips_node *node = arg;
     GoChannel *done = go_context_done(fipsd_runtime_context(node->runtime));
+    GoChannel *changed = fipsd_node_status_changed(fipsd_assembly_node(node->assembly));
     const fipsd_ipv6_shim *shim = fipsd_assembly_shim(node->assembly);
     uint64_t lost = 0;
     for (;;) {
-        void *v = NULL, *d = NULL;
-        GoSelectCase cases[] = {{GO_SELECT_RECEIVE, node->notices, NULL, &v}, {GO_SELECT_RECEIVE, done, NULL, &d}};
-        int i = go_select(cases, 2);
+        void *v = NULL, *d = NULL, *token = NULL;
+        GoSelectCase cases[] = {{GO_SELECT_RECEIVE, node->notices, NULL, &v}, {GO_SELECT_RECEIVE, done, NULL, &d},
+                                {GO_SELECT_RECEIVE, changed, NULL, &token}};
+        int i = go_select(cases, changed ? 3 : 2);
+        if (i == 2) { follow_state(node); continue; }
         if (i == 0 && v) {
             /* The shim drops notices only while this channel is full, so the
              * notices still queued then bring the fiber back here to report
@@ -408,27 +442,28 @@ static void *runtime_thread(void *arg)
     (void)pthread_sigmask(SIG_BLOCK, &all, NULL);
 #endif
     int started = fipsd_runtime_start(node->runtime);
-    bool degraded = false;
     if (started == 0) {
         fipsd_assembly_started(node->assembly);
         fipsnode_learn_identity(node);
-        GoRefPtr ref = fipsd_node_status_load(fipsd_node_status_slot(fipsd_assembly_node(node->assembly)));
-        const fipsd_node_status *st = ref.ptr;
-        degraded = st && st->state == FIPSD_NODE_DEGRADED;
-        go_refptr_release(&ref);
-        FIPSD_INFO(MODULE, "node %s running%s", node->npub, degraded ? " (degraded)" : "");
-        post(node, FIPS_EVENT_STARTED, degraded ? 1u : 0u);
-    } else {
-        FIPSD_ERROR(MODULE, "start-up failed");
-        post(node, FIPS_EVENT_STOPPED, EIO);
     }
+    /* The state and STARTED come from the supervisor's snapshot read under
+     * node->mu, the lock follow_state() takes: a change published meanwhile
+     * is either in this read or followed afterwards, never lost. */
     nsync_mu_lock(&node->mu);
     node->start_done = true;
     node->start_result = started == 0 ? 0 : EIO;
-    node->state = started != 0 ? FIPS_NODE_FAILED : degraded ? FIPS_NODE_DEGRADED : FIPS_NODE_RUNNING;
+    if (started == 0) {
+        node->state = running_state(node, FIPS_NODE_RUNNING);
+        post(node, FIPS_EVENT_STARTED, node->state == FIPS_NODE_DEGRADED ? 1u : 0u);
+    } else {
+        node->state = FIPS_NODE_FAILED;
+        post(node, FIPS_EVENT_STOPPED, EIO);
+    }
+    bool degraded = node->state == FIPS_NODE_DEGRADED;
     nsync_cv_broadcast(&node->cv);
     nsync_mu_unlock(&node->mu);
-    if (started != 0) return NULL;
+    if (started != 0) { FIPSD_ERROR(MODULE, "start-up failed"); return NULL; }
+    FIPSD_INFO(MODULE, "node %s running%s", node->npub, degraded ? " (degraded)" : "");
     int status = fipsd_runtime_run(node->runtime);
     if (status != FIPSD_RUN_OK) FIPSD_WARN(MODULE, "the stop did not complete within the grace period");
     nsync_mu_lock(&node->mu);

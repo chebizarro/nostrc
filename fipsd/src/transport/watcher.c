@@ -208,22 +208,29 @@ int fipsd_watcher_start(fipsd_watcher *w, fipsd_runtime *rt, const fipsd_node_co
         if (!w->ticker) return -1;
     }
     atomic_store(&w->transport->shared->state, FIPSD_TRANSPORT_ABSENT);
-    if (w->event_driven) {
-        /* Required raw/BPF privileges are a startup error when the device
-         * exists. Absence still starts the event-driven watcher normally. */
-        fipsd_presence_facts *f = go_blocking_submit(read_initial_facts, w);
-        /* The node starts transports before its dispatcher. Do not block
-         * startup publishing to an inbox a raw-frame burst may have filled. */
-        w->events = NULL;
-        int rc = fipsd_watcher_step(w, f ? *f : (fipsd_presence_facts){0}, now_ms(w));
-        w->events = events;
-        w->initial_announce = w->bound && w->announced;
-        free(f);
-        if (rc < 0 || (!w->bound && fipsd_presence_snapshot(&w->transport->shared->presence).attempts)) {
-            if (w->bound) detach(w, now_ms(w));
-            atomic_store(&w->transport->shared->state, FIPSD_TRANSPORT_FAILED);
-            return -1;
-        }
+    /* The first bind happens here, for polled watchers as for event-driven
+     * ones: the node classifies its health as soon as its children have
+     * started, and a transport whose first bind still waited for the actor
+     * would read as absent, the node as DEGRADED (nostrc-n64iq.17). */
+    fipsd_presence_facts *f = go_blocking_submit(read_initial_facts, w);
+    /* The node starts transports before its dispatcher. Do not block
+     * startup publishing to an inbox a raw-frame burst may have filled: the
+     * actor announces the binding once it runs. */
+    w->events = NULL;
+    int rc = fipsd_watcher_step(w, f ? *f : (fipsd_presence_facts){0}, now_ms(w));
+    w->events = events;
+    w->initial_announce = w->bound && w->announced;
+    free(f);
+    /* Event-driven: required raw/BPF privileges are a startup error when the
+     * device exists (absence still starts the watcher normally). Polled: a
+     * refused bind leaves the transport absent and the actor retries it; a
+     * stop that arrived during start (the step's only failure) is the
+     * actor's to observe, not a failed start. */
+    if (w->event_driven && (rc < 0 || (!w->bound && fipsd_presence_snapshot(&w->transport->shared->presence).attempts))) {
+        if (w->bound) detach(w, now_ms(w));
+        if (w->ticker) { go_blocking_submit(stop_timer, w->ticker); w->ticker = NULL; }
+        atomic_store(&w->transport->shared->state, FIPSD_TRANSPORT_FAILED);
+        return -1;
     }
     if (fipsd_runtime_spawn(rt, actor, w) != 0) {
         if (w->bound) detach(w, now_ms(w));

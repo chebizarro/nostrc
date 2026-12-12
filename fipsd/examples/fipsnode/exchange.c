@@ -106,7 +106,7 @@ static void log_record(void *ctx, fips_log_level level, const char *module, cons
 static bool drain_events(fips_node *node)
 {
     static const char *const names[] = {"?", "started", "stopped", "peer-up", "peer-down", "session-up",
-                                        "session-down", "path-mtu", "handshake-failed", "overflow"};
+                                        "session-down", "path-mtu", "handshake-failed", "overflow", "state"};
     bool running = true;
     fips_event e;
     while (fips_node_next_event(node, &e) == 0) {

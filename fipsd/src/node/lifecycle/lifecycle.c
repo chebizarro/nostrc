@@ -16,6 +16,7 @@ struct fipsd_lifecycle {
     GoChannel *inbox, *stop, *startup, *drain_request, *drained;
     GoChannel *cleared; /* the drain seam's, borrowed while draining */
     GoSwap *status;
+    GoChannel *status_changed; /* capacity 1: a token after each publish, coalesced */
     fips_clock clock;
     fips_instant epoch;
     bool start_failed;
@@ -31,6 +32,8 @@ static bool publish(fipsd_lifecycle *l)
     if (!st) return false;
     *st = l->supervisor.status;
     if (!go_swap_store(l->status, st)) { free(st); return false; }
+    /* After the store: whoever takes the token loads this snapshot or a later one. */
+    if (l->status_changed) (void)go_channel_try_send(l->status_changed, l);
     return true;
 }
 /* The children named by bits, comma separated, for the operator. */
@@ -192,8 +195,9 @@ fipsd_lifecycle *fipsd_lifecycle_create(const fipsd_node_child *children, size_t
     l->clock = fipsd_host_os_clock(); l->epoch = l->clock.now(l->clock.ctx);
     l->inbox = go_channel_create(64); l->stop = go_channel_create(1); l->startup = go_channel_create(1);
     l->drain_request = go_channel_create(1); l->drained = go_channel_create(1);
-    l->status = go_swap_create(NULL, free);
-    if (!l->inbox || !l->stop || !l->startup || !l->drain_request || !l->drained || !l->status || !publish(l)) {
+    l->status = go_swap_create(NULL, free); l->status_changed = go_channel_create(1);
+    if (!l->inbox || !l->stop || !l->startup || !l->drain_request || !l->drained || !l->status ||
+        !l->status_changed || !publish(l)) {
         fipsd_lifecycle_destroy(l); return NULL;
     }
     return l;
@@ -204,11 +208,12 @@ void fipsd_lifecycle_set_drain(fipsd_lifecycle *l, const fipsd_lifecycle_drain *
 }
 fipsd_subsystem *fipsd_lifecycle_subsystem(fipsd_lifecycle *l) { return &l->subsystem; }
 GoSwap *fipsd_lifecycle_status(fipsd_lifecycle *l) { return l->status; }
+GoChannel *fipsd_lifecycle_status_changed(fipsd_lifecycle *l) { return l->status_changed; }
 GoChannel *fipsd_lifecycle_inbox(fipsd_lifecycle *l) { return l->inbox; }
 void fipsd_lifecycle_destroy(fipsd_lifecycle *l)
 {
     if (!l) return;
-    GoChannel *channels[] = {l->inbox, l->stop, l->startup, l->drain_request, l->drained};
+    GoChannel *channels[] = {l->inbox, l->stop, l->startup, l->drain_request, l->drained, l->status_changed};
     for (size_t i = 0; i < sizeof channels / sizeof *channels; ++i)
         if (channels[i]) go_channel_unref(channels[i]);
     go_swap_free(l->status); free(l);
