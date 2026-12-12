@@ -33,7 +33,8 @@ add_custom_target(fipsd_build_info
 
 # Everything but main(), so the tests link the code the daemon runs.
 add_library(fipsd_lib STATIC
-  src/cli.c src/log.c src/runtime.c src/privilege.c src/host_os.c src/service.c)
+  src/cli.c src/log.c src/runtime.c src/privilege.c src/host_os.c src/service.c
+  src/assembly.c)
 add_dependencies(fipsd_lib fipsd_build_info)
 set_target_properties(fipsd_lib PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
