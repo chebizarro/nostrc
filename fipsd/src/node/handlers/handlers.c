@@ -9,7 +9,7 @@ void fipsd_node_handlers_config_default(fipsd_node_handlers_config *c)
     *c = (fipsd_node_handlers_config){.peer_capacity = 256, .tree_peer_capacity = 32,
         .session_capacity = 256, .notice_capacity = 64, .command_capacity = 64,
         .pending_per_destination = 8, .tick_ms = 1000, .tree_announce_min_interval_ms = 500,
-        .tree_reeval_ms = 60000, .bloom_debounce_ms = 500, .lookup_recent_expiry_ms = 30000,
+        .tree_reeval_ms = 60000, .bloom_debounce_ms = 500, .lookup_recent_expiry_ms = 10000,
         .timing = fipsd_peer_timing_default(), .parent_hysteresis = 0.2};
 }
 fips_instant hs_now(handlers *h) { return h->clock.now(h->clock.ctx); }

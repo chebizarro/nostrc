@@ -4,16 +4,25 @@
  * path or verified at the origin and written to the coordinate cache. */
 #include "node/handlers/internal.h"
 
+static uint64_t lookup_config_ms(const fipsd_config *cfg, const char *key, uint64_t fallback)
+{
+    const fipsd_config_value *value = fipsd_config_get(cfg, key);
+    if (!value) return fallback;
+    uint64_t seconds = fipsd_config_uint(value);
+    return seconds > UINT64_MAX / 1000 ? UINT64_MAX : seconds * 1000;
+}
+
 bool hs_lookup_init(handlers *h)
 {
     GoRefPtr cfg = fipsd_node_config(h->ctx);
     uint64_t interval_ms = FIPS_LOOKUP_FORWARD_MIN_INTERVAL_MS;
+    uint64_t base_secs = 0, max_secs = 0;
     if (cfg.ptr) {
-        const fipsd_config_value *interval = fipsd_config_get(cfg.ptr, "node.lookup.forward_min_interval_secs");
-        if (interval) {
-            uint64_t seconds = fipsd_config_uint(interval);
-            interval_ms = seconds > UINT64_MAX / 1000 ? UINT64_MAX : seconds * 1000;
-        }
+        interval_ms = lookup_config_ms(cfg.ptr, "node.lookup.forward_min_interval_secs", interval_ms);
+        h->cfg.lookup_recent_expiry_ms = lookup_config_ms(cfg.ptr, "node.lookup.recent_expiry_secs",
+            h->cfg.lookup_recent_expiry_ms);
+        base_secs = fipsd_config_uint(fipsd_config_get(cfg.ptr, "node.lookup.backoff_base_secs"));
+        max_secs = fipsd_config_uint(fipsd_config_get(cfg.ptr, "node.lookup.backoff_max_secs"));
         if (!h->cfg.lookup_attempt_count) {
             const fipsd_config_value *ladder = fipsd_config_get(cfg.ptr, "node.lookup.attempt_timeouts_secs");
             size_t n = fipsd_config_count(ladder);
@@ -29,7 +38,7 @@ bool hs_lookup_init(handlers *h)
         h->cfg.lookup_attempt_count = sizeof defaults / sizeof *defaults;
     }
     fips_lookup_backoff backoff; fips_lookup_forward_rate_limiter limiter;
-    if (fips_lookup_backoff_init(&backoff, h->backoff_entries, h->cfg.session_capacity, 5, 300) != FIPS_OK) return false;
+    if (fips_lookup_backoff_init(&backoff, h->backoff_entries, h->cfg.session_capacity, base_secs, max_secs) != FIPS_OK) return false;
     if (fips_lookup_forward_rate_limiter_init(&limiter, h->forward_entries, FIPS_MIN_RECENT_PER_PEER, interval_ms) != FIPS_OK) return false;
     return fips_lookup_init(&h->lookup, h->recent, FIPS_MIN_RECENT_PER_PEER * 2, h->pending_lookups, h->cfg.session_capacity, backoff, limiter) == FIPS_OK;
 }
