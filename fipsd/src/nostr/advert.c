@@ -204,7 +204,10 @@ bool fipsd_nostr_advert_source_endpoint(const fipsd_nostr_advert_source *s, fips
 }
 bool fipsd_nostr_advert_publishable(fipsd_nostr_advert *a)
 {
-    if (!a || a->endpoint_count > FIPSD_NOSTR_ENDPOINTS_MAX) return false;
+    if (!a) return false;
+    if (a->endpoint_count > FIPSD_NOSTR_ENDPOINTS_MAX) a->endpoint_count = FIPSD_NOSTR_ENDPOINTS_MAX;
+    if (a->relay_count > FIPSD_NOSTR_RELAYS_MAX) a->relay_count = FIPSD_NOSTR_RELAYS_MAX;
+    if (a->stun_count > FIPSD_NOSTR_STUN_MAX) a->stun_count = FIPSD_NOSTR_STUN_MAX;
     size_t kept = 0;
     for (size_t i = 0; i < a->endpoint_count; ++i)
         if (usable(&a->endpoints[i])) a->endpoints[kept++] = a->endpoints[i];
@@ -233,7 +236,7 @@ char *fipsd_nostr_advert_content(const fipsd_nostr_advert *a)
     fn_raw(&w, "]");
     if (a->has_relays) strings(&w, ",\"signalRelays\":[", &a->relays[0][0], a->relay_count, sizeof(a->relays[0]));
     if (a->has_stun) strings(&w, ",\"stunServers\":[", &a->stun[0][0], a->stun_count, sizeof(a->stun[0]));
-    fn_raw(&w, "}"); return fn_finish(&w);
+    fn_raw(&w, "}"); return w.len <= FIPSD_NOSTR_ADVERT_BODY_MAX ? fn_finish(&w) : NULL;
 }
 fipsd_nostr_status fipsd_nostr_advert_build(const fips_identity *id, const fipsd_nostr_advert *a,
     const char *app, uint64_t at, uint64_t ttl, NostrEvent **out)
@@ -272,7 +275,7 @@ fipsd_nostr_status fipsd_nostr_advert_parse(const NostrEvent *e, const char *app
         !fn_tag(e, "d") || strcmp(fn_tag(e, "d"), FIPSD_NOSTR_IDENTIFIER) ||
         !fn_tag(e, "version") || strcmp(fn_tag(e, "version"), "1")) return FIPSD_NOSTR_INVALID;
     fn_json j;
-    if (!fn_parse(&j, e->content, strnlen(e->content, FIPSD_NOSTR_BODY_MAX + 1), FIPSD_NOSTR_BODY_MAX)) return FIPSD_NOSTR_LIMIT;
+    if (!fn_parse(&j, e->content, strnlen(e->content, FIPSD_NOSTR_ADVERT_BODY_MAX + 1), FIPSD_NOSTR_ADVERT_BODY_MAX)) return FIPSD_NOSTR_LIMIT;
     uint64_t version;
     if (!fn_eq(&j, fn_field(&j, 1, "identifier"), FIPSD_NOSTR_IDENTIFIER) ||
         !fn_u64(&j, fn_field(&j, 1, "version"), &version) || version != 1) return FIPSD_NOSTR_INVALID;

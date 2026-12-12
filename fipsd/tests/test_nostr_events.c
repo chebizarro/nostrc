@@ -415,6 +415,49 @@ static void expect_body(const fipsd_nostr_advert *a, const char *want)
     if (strcmp(body, want)) { fprintf(stderr, "got  %s\nwant %s\n", body, want); CHECK(false); }
     free(body); ++checks;
 }
+static void advert_wire_bounds(void)
+{
+    fips_identity *id = identity("0000000000000000000000000000000000000000000000000000000000000003");
+    fipsd_nostr_advert a = {.endpoint_count = 1, .endpoints = {{FIPSD_NOSTR_TCP, "8.8.8.8:443"}}};
+    NostrEvent *e = NULL;
+    OK(fipsd_nostr_advert_build(id, &a, "bounds", 2000000000, 3600, &e));
+    char body[FIPSD_NOSTR_ADVERT_BODY_MAX + 2];
+    size_t len = strlen(e->content);
+    memcpy(body, e->content, len);
+    memset(body + len, ' ', sizeof body - len);
+    fipsd_nostr_advert parsed; uint64_t until;
+    body[FIPSD_NOSTR_ADVERT_BODY_MAX] = 0;
+    nostr_event_set_content(e, body); OK(fn_sign(e, id));
+    OK(fipsd_nostr_advert_parse(e, "bounds", UINT64_C(2000000000000), 3600000, &parsed, &until));
+    body[FIPSD_NOSTR_ADVERT_BODY_MAX] = ' ';
+    body[FIPSD_NOSTR_ADVERT_BODY_MAX + 1] = 0;
+    nostr_event_set_content(e, body); OK(fn_sign(e, id));
+    CHECK(fipsd_nostr_advert_parse(e, "bounds", UINT64_C(2000000000000), 3600000, &parsed, &until) == FIPSD_NOSTR_LIMIT);
+
+    a = (fipsd_nostr_advert){.endpoint_count = FIPSD_NOSTR_ENDPOINTS_MAX + 1,
+        .relay_count = FIPSD_NOSTR_RELAYS_MAX + 1, .stun_count = FIPSD_NOSTR_STUN_MAX + 1,
+        .has_relays = true, .has_stun = true, .endpoints = {{FIPSD_NOSTR_UDP, "nat"}}};
+    for (size_t i = 1; i < FIPSD_NOSTR_ENDPOINTS_MAX; ++i)
+        a.endpoints[i] = (fipsd_nostr_endpoint){FIPSD_NOSTR_TCP, "8.8.8.8:443"};
+    for (size_t i = 0; i < FIPSD_NOSTR_RELAYS_MAX; ++i) strcpy(a.relays[i], "wss://relay.example");
+    for (size_t i = 0; i < FIPSD_NOSTR_STUN_MAX; ++i) strcpy(a.stun[i], "stun.example:3478");
+    CHECK(fipsd_nostr_advert_publishable(&a));
+    CHECK(a.endpoint_count == FIPSD_NOSTR_ENDPOINTS_MAX &&
+        a.relay_count == FIPSD_NOSTR_RELAYS_MAX && a.stun_count == FIPSD_NOSTR_STUN_MAX);
+    char *valid = fipsd_nostr_advert_content(&a); CHECK(valid);
+    json_t *j = json_loads(valid, 0, NULL); CHECK(j); free(valid);
+    CHECK(json_array_append_new(json_object_get(j, "signalRelays"), json_string("wss://extra.example")) == 0);
+    char *over = json_dumps(j, JSON_COMPACT); CHECK(over); json_decref(j);
+    nostr_event_set_content(e, over); free(over); OK(fn_sign(e, id));
+    CHECK(fipsd_nostr_advert_parse(e, "bounds", UINT64_C(2000000000000), 3600000, &parsed, &until) == FIPSD_NOSTR_INVALID);
+    for (size_t i = 0; i < a.relay_count; ++i) {
+        memset(a.relays[i], 'a', FIPSD_NOSTR_URL_MAX);
+        a.relays[i][FIPSD_NOSTR_URL_MAX] = 0;
+    }
+    CHECK(fipsd_nostr_advert_content(&a) == NULL); /* refuse oversized serialization before signing */
+    nostr_event_free(e); fips_identity_destroy(id); ++checks;
+}
+
 static void local_adverts(void)
 {
     const char *tcp8 = BODY("{\"transport\":\"tcp\",\"addr\":\"8.8.8.8:443\"}") "}";
@@ -531,7 +574,7 @@ int main(void)
     CHECK(!strcmp(sval(doc, "pin"), "6e44e88b7f89cceea36f8c02e9b4d1baa1882801"));
     json_t *cases = json_object_get(doc, "cases"); CHECK(json_array_size(cases) == 4);
     for (size_t i = 0; i < json_array_size(cases); ++i) fixture(json_array_get(cases, i));
-    freshness(); bounds(); advert_inbox_bounds(); endpoint_ingest(); local_adverts(); properties();
+    freshness(); bounds(); advert_inbox_bounds(); advert_wire_bounds(); endpoint_ingest(); local_adverts(); properties();
     json_decref(doc); fips_identity_destroy_secp(secp);
     printf("Nostr: 4 fixtures, 256 seeded payload round trips, %u checks passed\n", checks); return 0;
 }

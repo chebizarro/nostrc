@@ -1846,3 +1846,13 @@ settled verified links is unchanged (upstream's). Re-check this divergence at
 every pin bump that touches `arbitrate`, `mark_verified` or the pool.
 
 Version decision: **fipsd stays 0.1.0 Unreleased**; libfips-core is unchanged.
+
+### Overlay advert list capacities (nostrc-o8s2v)
+
+At pin `6e44e88b`, both implementations reject overlay advert content larger
+than 8 KiB and cap endpoint lists at 32. fipsd intentionally retains 16 relay
+hints and 8 STUN hints per advert, rather than Rust's 32 each, to bound its
+fixed per-peer storage without raising the separate relay or STUN runtime
+capacities. Ingest rejects a list over the local cap; publication clips lists
+to local capacity and suppresses an over-8-KiB body rather than cutting JSON.
+Traversal messages and kind 10050 keep their independent limits.
