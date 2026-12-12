@@ -1,11 +1,17 @@
 /* Loss recovery of the userspace TCP stack (nostrc-o2xea): NewReno partial
  * acknowledgements (RFC 6582) around lwIP's Reno. Two in-process nodes
  * (ustack_harness.h); the stack's drop seam loses three new data segments
- * of one stream inside one window, a few segments apart. lwIP's fast
- * retransmit repairs the first hole; each partial ACK then retransmits the
- * next at once, so the three are sent again exactly once each and no RTO
- * (go-back-N over the whole window, at least 1 s) runs. Plain Reno leaves
- * fast recovery on the first new ACK and waits for the RTO for the other two.
+ * of one stream inside one window, every other one. lwIP's fast retransmit
+ * repairs the first hole; each partial ACK then retransmits the next at once,
+ * so the three are sent again exactly once each and no RTO (go-back-N over
+ * the whole window, at least 1 s) runs. Only two segments arrive between the
+ * holes, so the third duplicate ACK, which starts recovery, answers one sent
+ * after the last hole: all three are below the recovery point however far the
+ * sending application is behind. (Spaced further, a sender whose application
+ * is behind can start recovery before it sends the last hole, which is then a
+ * new loss after that recovery, RFC 6582's `recover`: an RTO, not a partial
+ * ACK, repairs it.) Plain Reno leaves fast recovery on the first new ACK and
+ * waits for the RTO or new duplicate ACKs for each of the other two.
  * The seam sees every segment, so the data segments sent again are counted
  * there, by the stack's own mark of a retransmission (its total also holds
  * the closing FIN some connections repeat; and a new segment a full pipe
@@ -30,7 +36,7 @@
 #include <time.h>
 
 #define STREAM_BYTES (2u * 1024u * 1024u)
-static const unsigned lose[] = {200, 203, 206};   /* new data segments, counted from the stream's first */
+static const unsigned lose[] = {200, 202, 204};   /* new data segments, counted from the stream's first */
 #define LOSSES (sizeof lose / sizeof lose[0])
 
 typedef struct lossy {
