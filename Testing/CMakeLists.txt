@@ -9,7 +9,7 @@ project(nostr_testing C)
 # Find required packages
 find_package(OpenSSL REQUIRED)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(SECP256K1 REQUIRED libsecp256k1)
+pkg_check_modules(SECP256K1 REQUIRED IMPORTED_TARGET libsecp256k1)
 pkg_check_modules(LWS REQUIRED libwebsockets)
 pkg_check_modules(JANSSON REQUIRED IMPORTED_TARGET jansson)
 
@@ -55,7 +55,7 @@ target_link_libraries(nostr_testing
         pthread
     PRIVATE
         OpenSSL::Crypto
-        ${SECP256K1_LIBRARIES}
+        PkgConfig::SECP256K1
 )
 
 # Link directories for secp256k1 and libwebsockets
@@ -106,7 +106,7 @@ target_link_libraries(test_harness_example PRIVATE
     ${NSYNC_LIB}
     OpenSSL::SSL
     OpenSSL::Crypto
-    ${SECP256K1_LIBRARIES}
+    PkgConfig::SECP256K1
 )
 target_include_directories(test_harness_example PRIVATE
     ${NSYNC_INCLUDE_DIR}
@@ -192,7 +192,7 @@ target_link_libraries(test_mock_relay_server PRIVATE
     PkgConfig::JANSSON
     OpenSSL::SSL
     OpenSSL::Crypto
-    ${SECP256K1_LIBRARIES}
+    PkgConfig::SECP256K1
     pthread
 )
 target_include_directories(test_mock_relay_server PRIVATE
@@ -240,7 +240,7 @@ target_link_libraries(test_mock_relay_integration PRIVATE
     PkgConfig::JANSSON
     OpenSSL::SSL
     OpenSSL::Crypto
-    ${SECP256K1_LIBRARIES}
+    PkgConfig::SECP256K1
     pthread
 )
 target_include_directories(test_mock_relay_integration PRIVATE
@@ -287,7 +287,7 @@ target_link_libraries(test_mock_relay PRIVATE
     ${NSYNC_LIB}
     OpenSSL::SSL
     OpenSSL::Crypto
-    ${SECP256K1_LIBRARIES}
+    PkgConfig::SECP256K1
     pthread
 )
 target_include_directories(test_mock_relay PRIVATE
@@ -321,7 +321,7 @@ target_link_libraries(test_signer_integration PRIVATE
     ${NSYNC_LIB}
     OpenSSL::SSL
     OpenSSL::Crypto
-    ${SECP256K1_LIBRARIES}
+    PkgConfig::SECP256K1
 )
 target_include_directories(test_signer_integration PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -371,7 +371,7 @@ target_link_libraries(test_nip46_mock_relay PRIVATE
     PkgConfig::JANSSON
     OpenSSL::SSL
     OpenSSL::Crypto
-    ${SECP256K1_LIBRARIES}
+    PkgConfig::SECP256K1
     pthread
 )
 target_include_directories(test_nip46_mock_relay PRIVATE
@@ -426,7 +426,7 @@ target_link_libraries(test_nip46_qr_socket PRIVATE
     PkgConfig::JANSSON
     OpenSSL::SSL
     OpenSSL::Crypto
-    ${SECP256K1_LIBRARIES}
+    PkgConfig::SECP256K1
     pthread
 )
 target_include_directories(test_nip46_qr_socket PRIVATE

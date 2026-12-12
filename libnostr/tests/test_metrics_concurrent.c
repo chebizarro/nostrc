@@ -73,7 +73,9 @@ static void *worker(void *arg)
 static void expect_value(const char *output, const char *name, unsigned value)
 {
     char line[128];
-    snprintf(line, sizeof(line), "\nnostr_%s %u\n", name, value);
+    enum { MAX_NAME = sizeof(names[0]) + sizeof("_count") - 2 };
+    assert(strlen(name) <= MAX_NAME);
+    snprintf(line, sizeof(line), "\nnostr_%.*s %u\n", MAX_NAME, name, value);
     assert(strstr(output, line) != NULL);
 }
 #endif
@@ -108,8 +110,9 @@ int main(void)
     expect_value(output, "metrics_concurrent_total", THREADS * (1 + SITES * RECORDS));
     expect_value(output, "metrics_concurrent_macro_count", THREADS);
     for (int i = 0; i < SITES; ++i) {
-        char count_name[64];
-        snprintf(count_name, sizeof(count_name), "%s_count", names[i]);
+        char count_name[sizeof(names[i]) + sizeof("_count") - 1];
+        snprintf(count_name, sizeof(count_name), "%.*s_count",
+                 (int)sizeof(names[i]) - 1, names[i]);
         expect_value(output, count_name, THREADS * RECORDS);
         expect_value(output, names[i], THREADS * RECORDS);
     }
