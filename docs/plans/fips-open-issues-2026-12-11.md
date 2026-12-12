@@ -181,3 +181,29 @@ work can go to Codex.
   - macOS: ASan 286/286 and TSan 285/285, `fips-diff` 18/18, the ustack/loopback/FipsNode/BLE/runtime set ×10 under both, soak passed.
   - Linux: GCC `-Werror` 287/287 with 0 warnings, `fips-diff` 18/18, ×20 repeat set clean.
   - Windows ARM64: build plus subset 166/166.
+
+**Wave 32 (merged at da8b2c230):**
+- **Embedded library:** `n64iq.9`, `.10`, `.11`, `.16` and `.17` are closed. The `n64iq` epic stays open for `n64iq.18`, the Windows leg of the example and out-of-tree tests.
+  - `.9`: the example program `fipsd/examples/fipsnode/` and an out-of-tree two-process pkg-config test, for both shared and static linking. libfipsnode now installs as its own `fipsnode` component. The static `.pc` now uses `-L<libdir>/fipsnode-static -lfipsnode` (GNU ld dropped the archive when it was named by path).
+  - `.10`: the in-tree two-node test already existed. Added an opt-in privileged netns interop test, `FipsNodeNetnsInteropTest`, that runs a TUN-mode fipsd against the embedded library.
+  - `.11`: the pair test runs on Windows against both the DLL and the static archive.
+  - `.16`: the Windows static archive renames every non-API global, and its `.pc` lists the system libraries. Covered by `FipsNodeStaticHostTest`.
+  - `.17`: node state follows the transports and arrives as `FIPS_EVENT_STATE` events; UDP and TCP bind during start. libfipsnode is now ABI 2.
+- **`r3nqp`:** Windows AF_UNIX can lose end-of-stream for a receive posted during shutdown; a standalone Win32 program reproduces it. Windows ustack stream pairs are now always loopback TCP, and `socket_dir` is removed.
+- **Shim and lwIP:**
+  - `c65a5` and `rm89s`: the shim waits when the node mailbox is full instead of dropping. `fipsd_ipv6_pipe_send` returning EAGAIN now means "hold the packet and resend when writable". Many-stream throughput went from 58 to 790 Mbit/s on macOS and from 52 to 390 on Linux; retransmits fell from about 270 to 16.
+  - `o2xea`: NewReno partial ACKs, immediate ACKs for gap-filling segments, a 1 s initial RTO, and three fixes for disagreements with a Linux peer. 1% loss on the TUN path passes 30/30.
+  - `3231q`: datagrams to an established session wait in order behind a route lookup; ICMPv6 Packet Too Big and No Route answers quote the original packet.
+  - Design note in `docs/designs/`.
+- **Small fixes:**
+  - `gztaj`: the gateway waits for NAT and NDP rules before answering DNS, and runs proxy NDP changes concurrently.
+  - `b6ww1`: the spike script uses `fips.key` files.
+  - `fnimg`: full-tree `-Werror` builds pass.
+  - `4cqex`: the libgo Darwin offset symbols are gone.
+- **`u60ic` stays open:** the BLE test's `settled()` also waits for the losing crossing IK leg, which can live about 30 s. The cause is identified but not yet fixed.
+- **Found at integration:** a lane-local conflict in `fipsnode.cmake` was resolved by merging C-win into C-embed. `FipsdUstackLossRecoveryTest` had two races in its own test seam, about 1 run in 60 on Linux; both are fixed in the test only, with no stack changes.
+- **New:** `n64iq.18`, `cz1sk` (Windows embedded nodes wake on a 1 s network timer), `tb7iq` (`-Wformat` in `tests/test_channel_incremental.c` on Windows), `nkmdx` (predictable lwIP ISN), `sluuo`, `s1dy6`, `ncqu2`, `bthow` (the notices channel drops delivered host datagrams), `fdv9b`, `rqzo4`, `oj8zv`.
+- **Integrated gates:**
+  - macOS: ASan 295/295 and TSan 294/294, `fips-diff` 18/18, the ustack/IPv6/loopback/FipsNode/BLE/runtime/process set ×10 under both, soak passed.
+  - Linux: GCC `-Werror` 290/290 with 0 warnings, `fips-diff` 18/18, the same set ×20 clean after the test fix, privileged netns interop passed.
+  - Windows ARM64: build plus subset 171/171, ustack/FipsNode ×30 clean.
