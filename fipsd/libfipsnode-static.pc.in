@@ -9,7 +9,7 @@ libdir=@FIPSNODE_PC_LIBDIR@
 includedir=@FIPSNODE_PC_INCLUDEDIR@
 
 Name: libfipsnode-static
-Description: Embedded FIPS mesh node, static archive (one archive; libnostr-json from ${libdir}/fipsd)
+Description: Embedded FIPS mesh node, static archive (one archive; system libraries only)
 Version: @fipsnode_VERSION@
 Libs: -L${libdir}/fipsnode-static -lfipsnode @FIPSNODE_PC_STATIC_LIBS@
 Cflags: -I${includedir} -DFIPS_NODE_STATIC
