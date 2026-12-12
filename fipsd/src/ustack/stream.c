@@ -33,11 +33,14 @@
  * its own SIGPIPE disposition, which a library must not change), and Windows
  * has no SIGPIPE. Neither end is inherited by child processes.
  *   POSIX:   socketpair(AF_UNIX, SOCK_STREAM).
- *   Windows: an AF_UNIX stream pair (Windows 10 1803+; overlapped I/O on
+ *   Windows: with a host-supplied directory (fipsd_ustack_config.socket_dir),
+ *            an AF_UNIX stream pair (Windows 10 1803+; overlapped I/O on
  *            libgo's completion port like any socket). Windows has no
- *            socketpair and its AF_UNIX has no abstract addresses, so the
- *            listener binds a random name in the user's temporary directory,
- *            removed as soon as the pair is connected.
+ *            socketpair and its AF_UNIX has no abstract addresses (connect
+ *            fails with 10022), so the listener binds a random name in that
+ *            directory, removed as soon as the pair is connected. Without
+ *            one, the loopback TCP pair: an embedded library writes no file
+ *            outside the paths its host gave it (nostrc-n64iq.13).
  *   Either, when the above is unavailable: a loopback TCP pair (TCP_NODELAY),
  *   the accepted end checked against our own connecting socket. */
 static _Atomic bool force_loopback;
@@ -93,14 +96,14 @@ fail:
     return -1;
 }
 #if defined(_WIN32)
-static int local_pair(gof_socket_t sv[2])
+static int local_pair(gof_socket_t sv[2], const char *dir)
 {
     struct sockaddr_un at = {.sun_family = AF_UNIX};
-    char dir[MAX_PATH];
-    DWORD n = GetTempPathA(sizeof dir, dir);
-    if (!n || n >= sizeof dir ||
-        snprintf(at.sun_path, sizeof at.sun_path, "%sfipsd-%08x%08x.sock", dir, randombytes_random(), randombytes_random()) >=
-            (int)sizeof at.sun_path) { errno = ENAMETOOLONG; return -1; }
+    if (!dir) { errno = ENOENT; return -1; }
+    size_t n = strlen(dir);
+    const char *sep = n && (dir[n - 1] == '\\' || dir[n - 1] == '/') ? "" : "\\";
+    if (snprintf(at.sun_path, sizeof at.sun_path, "%s%sfipsd-%08x%08x.sock", dir, sep, randombytes_random(),
+                 randombytes_random()) >= (int)sizeof at.sun_path) { errno = ENAMETOOLONG; return -1; }
     gof_socket_t l = socket(AF_UNIX, SOCK_STREAM, 0), c = GOF_INVALID_SOCKET, s = GOF_INVALID_SOCKET;
     if (l == GOF_INVALID_SOCKET) return -1;
     quiet(l);
@@ -118,8 +121,9 @@ static int local_pair(gof_socket_t sv[2])
     return 0;
 }
 #else
-static int local_pair(gof_socket_t sv[2])
+static int local_pair(gof_socket_t sv[2], const char *dir)
 {
+    (void)dir;   /* a socketpair has no name */
 #ifdef SOCK_CLOEXEC
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return -1;
 #else
@@ -129,10 +133,10 @@ static int local_pair(gof_socket_t sv[2])
     return 0;
 }
 #endif
-int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end, bool *probe)
+int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end, const char *dir, bool *probe)
 {
     gof_socket_t sv[2];
-    bool local = !atomic_load(&force_loopback) && local_pair(sv) == 0;
+    bool local = !atomic_load(&force_loopback) && local_pair(sv, dir) == 0;
     if (!local && loopback_pair(sv) != 0) return -1;
 #if defined(_WIN32)
     *probe = false;

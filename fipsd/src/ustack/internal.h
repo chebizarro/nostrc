@@ -113,6 +113,7 @@ struct fipsd_ustack {
     _Atomic bool running;           /* the stack fiber takes messages */
     bool started;
     unsigned quiesce_ms;
+    char *socket_dir;               /* fipsd_ustack_config.socket_dir, Windows only */
     size_t npipes;
     ustack_if pipes[FIPSD_USTACK_MAX_PIPES];
     /* stack fiber only */
@@ -129,9 +130,11 @@ struct fipsd_ustack {
 /* ---- stream.c, for the stack fiber ---- */
 /* A local connected stream pair: *stack_end for the pumps (registered for
  * fiber I/O), *app_end for the application (blocking); neither raises
- * SIGPIPE nor is inherited by child processes (stream.c). *probe: whether
- * ustack_stream_app_gone can see the application's close on this pair. */
-int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end, bool *probe);
+ * SIGPIPE nor is inherited by child processes (stream.c). `dir`: Windows'
+ * AF_UNIX directory (NULL: a loopback TCP pair); ignored elsewhere. *probe:
+ * whether ustack_stream_app_gone can see the application's close on this
+ * pair. */
+int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end, const char *dir, bool *probe);
 /* After the stack end read end of stream: true once the application has
  * closed its end (or shut down its reading side), false while it can still
  * read (it only shut down its writing side). Never parks. Meaningful only on

@@ -82,7 +82,7 @@ static ustack_conn *conn_new(fipsd_ustack *st, struct tcp_pcb *pcb)
     c->done[0] = calloc(1, sizeof(ustack_msg)); c->done[1] = calloc(1, sizeof(ustack_msg));
     c->credits = go_channel_create(USTACK_CREDITS); c->down = go_channel_create(USTACK_DOWN_DEPTH);
     if (!c->done[0] || !c->done[1] || !c->credits || !c->down) { conn_free(st, c); return NULL; }
-    if (ustack_stream_pair(&c->fd, &c->app_fd, &c->probe) != 0) { c->fd = c->app_fd = GOF_INVALID_SOCKET; conn_free(st, c); return NULL; }
+    if (ustack_stream_pair(&c->fd, &c->app_fd, st->socket_dir, &c->probe) != 0) { c->fd = c->app_fd = GOF_INVALID_SOCKET; conn_free(st, c); return NULL; }
     USTACK_COUNT(st, streams);
     for (unsigned i = 0; i < USTACK_CREDITS; ++i) (void)go_channel_try_send(c->credits, c);
     c->pcb = pcb;
@@ -672,6 +672,12 @@ static void sub_stop(fipsd_subsystem *self, fipsd_runtime *rt)
 fipsd_ustack *fipsd_ustack_create(const fipsd_ustack_config *config)
 {
     static _Atomic bool initialised;
+#if defined(_WIN32)
+    if (config && config->socket_dir && strlen(config->socket_dir) > FIPSD_USTACK_SOCKET_DIR_MAX) {
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
+#endif
     fipsd_ustack *st = calloc(1, sizeof *st);
     if (!st) return NULL;
     fipsd_ustack *none = NULL;
@@ -684,7 +690,11 @@ fipsd_ustack *fipsd_ustack_create(const fipsd_ustack_config *config)
     atomic_init(&st->stopping, false);
     st->quiesce_ms = config && config->quiesce_ms ? config->quiesce_ms : FIPSD_USTACK_QUIESCE_DEFAULT_MS;
     st->sub = (fipsd_subsystem){.name = "ustack", .start = sub_start, .stop = sub_stop, .user = st};
-    if (!st->events || !st->stop || !st->done) { fipsd_ustack_destroy(st); errno = ENOMEM; return NULL; }
+    bool dir_ok = true;
+#if defined(_WIN32)
+    dir_ok = !config || !config->socket_dir || (st->socket_dir = strdup(config->socket_dir));
+#endif
+    if (!st->events || !st->stop || !st->done || !dir_ok) { fipsd_ustack_destroy(st); errno = ENOMEM; return NULL; }
     return st;
 }
 int fipsd_ustack_attach(fipsd_ustack *st, fipsd_ipv6_pipe *pipe)
@@ -724,6 +734,7 @@ void fipsd_ustack_destroy(fipsd_ustack *st)
     if (st->events) go_channel_unref(st->events);
     if (st->stop) go_channel_unref(st->stop);
     if (st->done) go_channel_unref(st->done);
+    free(st->socket_dir);
     fipsd_ustack *self = st;
     (void)atomic_compare_exchange_strong(&g_stack, &self, NULL);
     free(st);

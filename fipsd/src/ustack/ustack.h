@@ -58,8 +58,10 @@
  * (fipsd_runtime_shutdown) skips 1: the stop resets everything at once.
  *
  * Descriptors are gof_socket_t: an int on POSIX (a socketpair end), a SOCKET
- * on Windows (a named AF_UNIX pair; a loopback TCP pair wherever the local
- * pair is unavailable). They are not inherited by child processes. The stack
+ * on Windows (a named AF_UNIX pair in fipsd_ustack_config.socket_dir, or a
+ * loopback TCP pair without one; nostrc-n64iq.13); a loopback TCP pair
+ * wherever the local pair is unavailable. The stack writes no file anywhere
+ * else. They are not inherited by child processes. The stack
  * raises no SIGPIPE whatever the application does; the application's own
  * writes on Linux need MSG_NOSIGNAL or its own SIGPIPE disposition (SO_NOSIGPIPE
  * covers them where it exists). A reset reaches the application as end of
@@ -111,10 +113,19 @@ typedef struct fipsd_ustack_counters {
 
 typedef struct fipsd_ustack_config {
     unsigned quiesce_ms;         /* the graceful stop's quiesce bound; 0: FIPSD_USTACK_QUIESCE_DEFAULT_MS */
+    /* Windows only (ignored elsewhere): a directory the host owns, where each
+     * stream pair's listener binds a randomly named AF_UNIX socket, removed
+     * as soon as the pair is connected (Windows has neither socketpair nor
+     * abstract AF_UNIX addresses). At most FIPSD_USTACK_SOCKET_DIR_MAX bytes
+     * (AF_UNIX's path limit less the name). NULL: loopback TCP pairs, which
+     * write no file. Copied by create. */
+    const char *socket_dir;
 } fipsd_ustack_config;
+#define FIPSD_USTACK_SOCKET_DIR_MAX 79u
 
 /* config NULL: defaults. NULL with errno EBUSY (a ustack exists in this
- * process) or ENOMEM. Initialises lwIP on first use. */
+ * process), ENAMETOOLONG (socket_dir on Windows) or ENOMEM. Initialises lwIP
+ * on first use. */
 fipsd_ustack *fipsd_ustack_create(const fipsd_ustack_config *config);
 /* Before start: serve `pipe` (it outlives the ustack). 0, or -1 with errno
  * EINVAL, EALREADY (started) or ENOSPC (FIPSD_USTACK_MAX_PIPES). */
