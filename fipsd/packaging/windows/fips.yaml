@@ -9,9 +9,13 @@
 
 node:
   identity:
-    # A new ephemeral keypair is generated on each start. Set an explicit
-    # key to keep the same identity (and fd00::/8 address) across restarts.
-    # nsec: "nsec1..."
+    # A new ephemeral keypair is generated on each start. Uncomment
+    # persistent to keep the same identity (and fd00::/8 address) across
+    # restarts; on first start a keypair is saved to fips.key/fips.pub in
+    # this directory (C:\ProgramData\fips). To use a key of your own, put
+    # it alone in fips.key before the first start. This file never holds
+    # the key: a node.identity.nsec setting is refused.
+    # persistent: true
 
   # The control socket for fipsctl and fipstop: TCP 127.0.0.1:21210. On
   # Windows socket_path is the port. Any local user can connect to it.

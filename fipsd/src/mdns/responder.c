@@ -172,12 +172,14 @@ static void restart_all(fipsd_mdns_responder *r, uint64_t now, uint32_t delay_bo
 }
 void fipsd_mdns_responder_set_port(fipsd_mdns_responder *r, uint16_t port, uint64_t now_ms)
 {
-    if (!port || port == r->port) return;
+    if (port == r->port) return;
     uint16_t old = r->port;
     r->port = port;
+    if (!port) r->queued = 0; /* replies built for the withdrawn advert */
     for (size_t i = 0; i < FIPSD_MDNS_MAX_INTERFACES; ++i) {
         riface *f = &r->ifs[i];
         if (!f->used) continue;
+        if (!port) { f->state = R_IDLE; f->step = 0; f->pending = 0; f->pending_defense = false; continue; }
         if (!old || f->state == R_IDLE) start_probing(r, f, now_ms + uniform(r, FIPSD_MDNS_PROBE_INTERVAL_MS + 1));
         else if (f->state == R_ANNOUNCING || f->state == R_ANNOUNCED) { f->state = R_ANNOUNCING; f->step = 0; f->next_ms = now_ms; }
     }

@@ -490,11 +490,13 @@ completion port (`libgo/fiber/README.md`, "Windows").
    `C:\ProgramData\fips\peers.{allow,deny}` and `hosts`. Ctrl+C/Ctrl+Break are
    SIGINT, closing the console, logoff and shutdown SIGTERM (a console control
    handler feeding the signal fiber through a loopback socket pair); there is
-   no SIGHUP reload on Windows yet. Two daemons on one host:
+   no SIGHUP reload on Windows yet. Two daemons on one host, each config in a
+   directory of its own beside that node's `fips.key` (written by `fipsctl
+   keygen -d <dir>`, or generated on first start):
 
    ```yaml
    node:
-     identity: {nsec: '1111111111111111111111111111111111111111111111111111111111111111', persistent: false}
+     identity: {persistent: true}
      control: {enabled: false}
    tun: {enabled: false}
    dns: {enabled: false}
@@ -1138,10 +1140,24 @@ mailbox. Mutable peer/table/session state belongs only to the peer dispatcher;
 other actors send commands, never share mutable peers. Crypto completion handlers
 run on the node event dispatcher and must return acceptance commands to that
 owner. The protocol handlers attach to that dispatcher (see below).
-Explicit `node.identity.nsec` is decoded by the core; otherwise a secure ephemeral
-identity is generated off-scheduler. A requested persistent identity without a
-key is refused visibly (Failed), never silently replaced by an ephemeral key;
-filesystem key persistence is not implemented by this task.
+The identity is resolved off-scheduler by `config/key_file.{c,h}` (nostrc-z5fxs,
+upstream bbf9f1e5): for a configuration loaded from a file the key lives only in
+`fips.key` beside that file. `persistent: true` reads it, or generates it (0600,
+created exclusively, never through a symlink) when genuinely absent; a key that
+cannot be examined or read, is not a regular file, exceeds 4 KiB, holds no valid
+key or (POSIX) grants group/other access or belongs to neither the daemon's user
+nor root refuses the start, as does a key that cannot be written: a persistent
+node never silently runs as a new ephemeral identity (upstream warns about loose
+modes and falls back to ephemeral on a failed write; C fails closed). Ephemeral
+starts generate a fresh key, write only `fips.pub`, and are refused beside an
+existing `fips.key` (a dangling symlink included). A loaded file that still sets
+`node.identity.nsec` is refused at load, naming the file and the key path, with
+the migration: put the key alone in `<config dir>/fips.key`, mode 0600, set
+`node.identity.persistent: true`, delete the nsec line. fips-gateway shares the
+loader. A configuration parsed from memory (an embedding host, in-process tests)
+has no key file: its `node.identity.nsec` is the host-supplied identity
+(upstream `Node::with_identity`), otherwise a fresh ephemeral one; persistent
+without it is refused. Key material never reaches a log or error.
 
 `node/worker_set.{c,h}` has a bounded input channel per worker and a bounded
 completion channel, round-robin nonblocking distribution and explicit ownership
@@ -2299,8 +2315,18 @@ publishes, and it never leaves the link unless the LAN bridges mDNS.
 
 The legacy `node.discovery.lan.*` block still maps to `node.rendezvous.lan.*`
 (config/normalize.c). The SRV record names the bound port of the lowest-id UDP
-transport. With no UDP transport configured the subsystem logs a warning and
-does not start. If the sockets cannot be opened it also warns and leaves the
+transport that accepts inbound handshakes (not `outbound_only`, not
+`accept_connections: false`; upstream `cc54849d`): a refusing binding would turn
+away a stranger's first message, and an outbound-only one's port is ephemeral.
+The A/AAAA records list only the families that binding's socket receives
+(upstream `9e3f0e30`): an IPv4 bind lists A records only, and an IPv6 bind,
+with `IPV6_V6ONLY` read back from the socket (fipsd always sets it), AAAA
+records only. With UDP bound but none accepting, the node browses only: its
+responder stays silent, and it still dials the peers it finds from the lowest-id
+binding of the address's family. When the advertised binding goes away, or
+another family's binding takes over, goodbyes withdraw the advert before the
+next one is probed. With no UDP transport configured the subsystem logs a
+warning and does not start. If the sockets cannot be opened it also warns and leaves the
 host up, as upstream does when its daemon fails to start.
 
 ### Records
@@ -2328,9 +2354,10 @@ cache-flush bit.
 | `socket.{h,c}` | Default I/O: IPv4 `0.0.0.0:5353` and IPv6 `[::]:5353` (V6ONLY). Multicast TTL/hops 255, multicast loop on, arrival interface from `IP_PKTINFO`/`IP_RECVIF`/`IPV6_PKTINFO`, `IP_MULTICAST_ALL` off on Linux. Membership and the outgoing interface are set per interface. |
 | `mdns.{h,c}` | The `mdns` subsystem and its engine fiber. |
 
-The only change outside `src/mdns/` is an additive `fipsd_udp_watch_bound`. The
-transport's existing bound channel already belongs to the Nostr traversal
-owner, so mDNS gets its own bind observer.
+The only changes outside `src/mdns/` are an additive `fipsd_udp_watch_bound`
+and `fipsd_udp_only_v6`. The transport's existing bound channel already belongs
+to the Nostr traversal owner, so mDNS gets its own observer, signalled on each
+bind and each unbind.
 
 ### Protocol subset
 
@@ -2392,9 +2419,9 @@ there either.
 
 These follow upstream and its `if-addrs` link-local handling.
 
-- **Announced.** On each up, non-loopback interface with an address, the node
-  announces only that interface's own IPv4 and IPv6 addresses, IPv6 link-local
-  ones included. The interface is used as long as at least one family joins its
+- **Announced.** On each up, non-loopback interface with an address of a family
+  the advertised socket receives, the node announces only that interface's own
+  addresses of those families, IPv6 link-local ones included. The interface is used as long as at least one family joins its
   group; utun/awdl-style interfaces join over IPv6 only, as with mdns-sd. This
   differs from mdns-sd in one way: mdns-sd filters by subnet, so other
   interfaces' `fe80::/64` addresses would leak onto an interface. Here they do

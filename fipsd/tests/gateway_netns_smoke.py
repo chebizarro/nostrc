@@ -37,7 +37,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'Testing' / 'fips-chaos'))
 sys.path.insert(0, str(ROOT / 'fipsd' / 'tests'))
 from chaoslib.net import Lab, LabError, run  # noqa: E402
-from udp_interop import Daemon, Failure, control  # noqa: E402
+from udp_interop import Daemon, Failure, control, fixture_key_config  # noqa: E402
 
 GATEWAY_SOCKET = '/run/fips/gateway.sock'
 STATE_DIR = Path('/var/run/fips-gateway')
@@ -78,7 +78,7 @@ class Smoke:
         return ns.sh(*argv, **kw).stdout
 
     def fipsd_yaml(self, name, nsec, ul_addr, peers=(), gateway=None):
-        lines = ['node:', f"  identity: {{nsec: '{nsec}', persistent: false}}",
+        lines = ['node:', "  identity: {persistent: true}",
                  f"  control: {{enabled: true, socket_path: '{self.work / (name + '.sock')}'}}",
                  'tun: {enabled: true, name: fips0}',
                  "dns: {enabled: true, bind_addr: '::1', port: 5354}",
@@ -90,7 +90,7 @@ class Smoke:
                           f"        addr: '{addr}:2121'", '    connect_policy: auto_connect', '    auto_reconnect: true']
         if gateway:
             lines.append(gateway)
-        path = self.work / f'{name}.yaml'
+        path = fixture_key_config(self.work / f'{name}.yaml', nsec)
         path.write_text('\n'.join(lines) + '\n')
         return path
 

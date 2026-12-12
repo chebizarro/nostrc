@@ -687,6 +687,13 @@ apply_sanitizers(gof_test_tsan_migration)
 add_test(NAME GoFiberTsanMigrationTest COMMAND gof_test_tsan_migration)
 set_tests_properties(GoFiberTsanMigrationTest PROPERTIES TIMEOUT 30)
 
+add_executable(gof_test_tsan_worker_errno fiber/tests/test_tsan_worker_errno.c)
+target_link_libraries(gof_test_tsan_worker_errno PRIVATE go_fiber libgo ${NSYNC_LIB})
+apply_warnings(gof_test_tsan_worker_errno)
+apply_sanitizers(gof_test_tsan_worker_errno)
+add_test(NAME GoFiberTsanWorkerErrnoTest COMMAND gof_test_tsan_worker_errno)
+set_tests_properties(GoFiberTsanWorkerErrnoTest PROPERTIES TIMEOUT 30)
+
 foreach(_case io_idle background_lifecycle)
   add_executable(gof_test_${_case} fiber/tests/test_${_case}.c)
   target_link_libraries(gof_test_${_case} PRIVATE go_fiber libgo ${NSYNC_LIB})
@@ -878,6 +885,7 @@ foreach(_pair
     "GoFiberHookLinkorderTest|go_fiber_hook_linkorder_test"
     "GoFiberSpawnLinkorderTest|go_fiber_spawn_linkorder_test"
     "GoFiberTsanMigrationTest|gof_test_tsan_migration"
+    "GoFiberTsanWorkerErrnoTest|gof_test_tsan_worker_errno"
     "GoFiberBasicTest|gof_test_basic" "GoFiberContextTest|gof_test_context"
     "GoFiberChanTest|gof_test_chan" "GoFiberChanExtTest|gof_test_chan_ext"
     "GoFiberIoTest|gof_test_io" "GoFiberIoDeadlockTest|gof_test_io_deadlock"

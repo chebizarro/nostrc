@@ -298,6 +298,7 @@ static int gateway_start(fipsd_subsystem *self, fipsd_runtime *rt)
     gateway *g = self->user;
     fipsd_gw_fibers_started();
     fipsd_gw_task_begin(&g->resolver_task);
+    g->dns.spawn = spawn_on; g->dns.spawn_user = rt; /* each .fips query on a fiber of its own */
     if (fipsd_runtime_spawn(rt, dns_fiber, g) != 0) { fipsd_gw_task_end(&g->resolver_task, true); return -1; }
     if (g->control_bound && fipsd_runtime_spawn(rt, control_fiber, g) != 0)
         FIPSD_WARN(MODULE, "Failed to start the gateway control socket; continuing without it");
@@ -311,7 +312,9 @@ static void hook_control(void *user) { gateway *g = user; if (g->control_bound) 
 static void hook_abort(void *user, fipsd_gw_task *task)
 {
     gateway *g = user;
-    if (task == &g->resolver_task) fipsd_gw_dns_server_stop(&g->dns);
+    /* Past the bound: the queries still waiting on a silent upstream are
+     * abandoned, answered SERVFAIL. */
+    if (task == &g->resolver_task) fipsd_gw_dns_server_abort(&g->dns);
 }
 static void gateway_stop(fipsd_subsystem *self, fipsd_runtime *rt)
 {
@@ -449,6 +452,10 @@ int main(int argc, char **argv)
         }
     }
     FIPSD_INFO(MODULE, "Gateway config loaded: pool=%s lan_interface=%s port_forwards=%zu", g.pool_cidr, g.lan, nforwards);
+    char conntrack_keys[256];
+    if (fipsd_gw_conntrack_keys(config, conntrack_keys, sizeof conntrack_keys))
+        FIPSD_WARN(MODULE, "gateway.conntrack is removed and ignored: it never had an effect, and the host's own conntrack timeouts apply. "
+                   "Delete it from the config.: keys=%s", conntrack_keys);
 
     /* --- Prerequisites --- */
     int forwarding = fipsd_gw_ipv6_forwarding(NULL);
@@ -545,10 +552,17 @@ int main(int argc, char **argv)
         (void)fipsd_gw_nat_cleanup(nat, &nerr); fipsd_gw_nat_free(nat); goto out_pool;
     }
     fipsd_gw_net_init(&g.net, g.lan, g.pool_cidr, NULL, NULL);
+    /* A forward whose target is routed back into the mesh is dropped by the
+     * forward chain; say so, since the rule above loads all the same. */
+    (void)fipsd_gw_net_warn_mesh_forwards(&g.net, forwards, nforwards, g.tun);
     if (fipsd_gw_net_add_pool_route(&g.net, err, sizeof err) != 0) {
         FIPSD_ERROR(MODULE, "Failed to add pool route: error=%s", err);
         (void)fipsd_gw_nat_cleanup(nat, &nerr); fipsd_gw_nat_free(nat); goto out_pool;
     }
+    /* Proxy NDP entries in the pool left by an earlier run that did not
+     * clean up, before any address is issued. */
+    size_t swept = fipsd_gw_net_sweep_proxy(&g.net);
+    if (swept) FIPSD_INFO(MODULE, "Removed proxy NDP entries in the pool left by an earlier run: count=%zu", swept);
 
     /* The NAT table exists, so a kernel with the proc file has loaded
      * nf_conntrack and the probe sees what the first tick will. The pool's

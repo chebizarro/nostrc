@@ -37,6 +37,10 @@ bool fipsd_udp_endpoint_numeric(const char *, fipsd_udp_endpoint *);
 gof_socket_t fipsd_udp_open(const fipsd_udp_endpoint *, const char *interface_name,
     bool join, size_t recv_size, size_t send_size,
     fipsd_buffer_granted *, fipsd_buffer_granted *, fipsd_udp_endpoint *local);
+/* Whether an IPv6 socket receives IPv6 only (IPV6_V6ONLY read back from the
+ * socket; fipsd_udp_open sets it). false for an IPv4 socket and when the
+ * option cannot be read, as upstream UdpRawSocket::only_v6. */
+bool fipsd_udp_socket_only_v6(gof_socket_t, int family);
 #if defined(__linux__)
 /* Whether the kernel offers UDP GSO (UDP_SEGMENT) on this socket. */
 bool fipsd_udp_gso_supported(gof_socket_t);

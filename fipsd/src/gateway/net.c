@@ -5,6 +5,7 @@
 #endif
 #include "gateway/net.h"
 #include "log.h"
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
@@ -121,7 +122,7 @@ int fipsd_gw_cmd_spawn(void *user, const char *const *argv, char *err, size_t ca
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, pipefd[1], 1);
     posix_spawn_file_actions_adddup2(&actions, pipefd[1], 2);
     posix_spawn_file_actions_addclose(&actions, pipefd[0]);
     pid_t pid;
@@ -174,8 +175,14 @@ int fipsd_gw_net_add_pool_route(fipsd_gw_net *net, char *err, size_t cap)
     int status = run(net, argv, out, sizeof out);
     if (status < 0) { snprintf(err, cap, "%s", out); return -1; }
     if (status) {
-        /* "File exists": the route is already present, not an error. */
-        if (strstr(out, "File exists")) { FIPSD_DEBUG(MODULE, "Pool route already exists: cidr=%s", net->pool_cidr); return 0; }
+        /* "File exists": the route is already present, most likely left by
+         * an earlier run that did not clean up. Taken over, so this run's
+         * cleanup removes it. */
+        if (strstr(out, "File exists")) {
+            net->route_added = true;
+            FIPSD_INFO(MODULE, "Pool route already present; taking it over: cidr=%s", net->pool_cidr);
+            return 0;
+        }
         trim(out);
         snprintf(err, cap, "Failed to add pool route: %s", out);
         return -1;
@@ -231,6 +238,7 @@ void fipsd_gw_net_cleanup(fipsd_gw_net *net)
         if (fipsd_gw_net_remove_proxy_ndp(net, &addr, err, sizeof err) != 0) { failed++; snprintf(last, sizeof last, "%s", err); }
     }
     if (failed) FIPSD_WARN(MODULE, "Failed to remove proxy NDP entries at shutdown: failed=%zu error=%s", failed, last);
+    (void)fipsd_gw_net_sweep_proxy(net);
     if (net->route_added) {
         const char *argv[] = {"ip", "-6", "route", "del", "local", net->pool_cidr, "dev", "lo", NULL};
         char out[1024];
@@ -241,6 +249,116 @@ void fipsd_gw_net_cleanup(fipsd_gw_net *net)
         else FIPSD_WARN(MODULE, "Failed to run ip route del: error=%s", out);
         net->route_added = false;
     }
+}
+
+bool fipsd_gw_in_cidr(const struct in6_addr *addr, const char *cidr)
+{
+    char network_text[64];
+    const char *slash = strchr(cidr, '/');
+    if (!slash || (size_t)(slash - cidr) >= sizeof network_text || !slash[1]) return false;
+    memcpy(network_text, cidr, (size_t)(slash - cidr)); network_text[slash - cidr] = 0;
+    char *end; errno = 0;
+    unsigned long len = strtoul(slash + 1, &end, 10);
+    struct in6_addr network;
+    if (*end || errno || len > 128 || inet_pton(AF_INET6, network_text, &network) != 1) return false;
+    for (unsigned i = 0; i < 16; ++i) {
+        unsigned bits = len >= 8 * (i + 1) ? 8 : len > 8 * i ? (unsigned)(len - 8 * i) : 0;
+        uint8_t mask = bits ? (uint8_t)(0xffu << (8 - bits)) : 0;
+        if ((addr->s6_addr[i] & mask) != (network.s6_addr[i] & mask)) return false;
+    }
+    return true;
+}
+/* One `ip -6 neigh show proxy` listing is read into this much; a longer one
+ * is swept again once the entries it named are gone. */
+#define SWEEP_OUTPUT (64u * 1024u)
+#define SWEEP_ROUNDS 64u
+size_t fipsd_gw_net_sweep_proxy(fipsd_gw_net *net)
+{
+    const char *argv[] = {"ip", "-6", "neigh", "show", "proxy", "dev", net->lan_interface, NULL};
+    char *out = malloc(SWEEP_OUTPUT);
+    if (!out) { FIPSD_WARN(MODULE, "Failed to list proxy NDP entries: error=%s", strerror(ENOMEM)); return 0; }
+    size_t removed = 0, failed = 0;
+    char last[1024] = "";
+    for (unsigned round = 0; round < SWEEP_ROUNDS; ++round) {
+        int status = run(net, argv, out, SWEEP_OUTPUT);
+        if (status) {
+            trim(out);
+            FIPSD_WARN(MODULE, status < 0 ? "Failed to run ip neigh show: error=%s" : "Failed to list proxy NDP entries: error=%s", out);
+            break;
+        }
+        /* A listing that filled the buffer may have been cut: its last,
+         * unterminated line is not read, and the sweep lists again. */
+        size_t len = strlen(out);
+        bool cut = len + 1 >= SWEEP_OUTPUT;
+        size_t this_round = 0;
+        for (char *line = out, *next; line && *line; line = next) {
+            next = strchr(line, '\n');
+            if (!next && cut) break;
+            if (next) *next++ = 0;
+            char first[64]; size_t n = strcspn(line, " \t");
+            if (!n || n >= sizeof first) continue;
+            memcpy(first, line, n); first[n] = 0;
+            struct in6_addr addr;
+            if (inet_pton(AF_INET6, first, &addr) != 1 || !fipsd_gw_in_cidr(&addr, net->pool_cidr)) continue;
+            char err[1024];
+            if (fipsd_gw_net_remove_proxy_ndp(net, &addr, err, sizeof err) == 0) { ++removed; ++this_round; }
+            else { ++failed; snprintf(last, sizeof last, "%s", err); }
+        }
+        if (!cut || !this_round) break;
+    }
+    free(out);
+    if (failed) FIPSD_WARN(MODULE, "Failed to remove proxy NDP entries in the pool: failed=%zu error=%s", failed, last);
+    return removed;
+}
+int fipsd_gw_net_route_dev(fipsd_gw_net *net, const struct in6_addr *addr, char *dev, size_t dev_cap, char *err, size_t cap)
+{
+    char text[48]; fipsd_gw_ip6_text(addr, text, sizeof text);
+    const char *argv[] = {"ip", "-6", "route", "get", text, NULL};
+    char out[1024];
+    int status = run(net, argv, out, sizeof out);
+    if (status) { trim(out); snprintf(err, cap, "ip -6 route get %s: %s", text, out); return -1; }
+    char *save = NULL;
+    for (char *word = strtok_r(out, " \t\r\n", &save); word; word = strtok_r(NULL, " \t\r\n", &save)) {
+        if (strcmp(word, "dev")) continue;
+        char *name = strtok_r(NULL, " \t\r\n", &save);
+        if (!name) return 0;
+        snprintf(dev, dev_cap, "%s", name);
+        return 1;
+    }
+    return 0;
+}
+size_t fipsd_gw_net_warn_mesh_forwards(fipsd_gw_net *net, const fipsd_gw_port_forward *forwards, size_t n, const char *mesh_if)
+{
+    size_t found = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const fipsd_gw_port_forward *pf = &forwards[i];
+        char dev[64], err[1200], target[48];
+        fipsd_gw_ip6_text(&pf->target, target, sizeof target);
+        int rc = fipsd_gw_net_route_dev(net, &pf->target, dev, sizeof dev, err, sizeof err);
+        if (rc < 0) { FIPSD_DEBUG(MODULE, "Could not look up the route to a port forward target: target=%s error=%s", target, err); continue; }
+        if (rc == 0) { FIPSD_DEBUG(MODULE, "No interface in the route to a port forward target: target=%s", target); continue; }
+        if (strcmp(dev, mesh_if)) continue;
+        ++found;
+        FIPSD_WARN(MODULE, "Port forward target is routed into the mesh, so the forward drops every connection; a target must be a LAN "
+                   "destination: listen_port=%u proto=%s target=[%s]:%u interface=%s", pf->listen_port,
+                   pf->proto == FIPSD_GW_PROTO_UDP ? "udp" : "tcp", target, pf->target_port, mesh_if);
+    }
+    return found;
+}
+
+size_t fipsd_gw_conntrack_keys(const fipsd_config *config, char *out, size_t cap)
+{
+    static const char *const keys[] = {"tcp_established", "udp_timeout", "udp_assured", "icmp_timeout"};
+    size_t n = 0, at = 0;
+    if (cap) out[0] = 0;
+    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; ++i) {
+        char path[64]; snprintf(path, sizeof path, "gateway.conntrack.%s", keys[i]);
+        if (!fipsd_config_get(config, path)) continue;
+        int w = snprintf(out + at, at < cap ? cap - at : 0, "%s%s", n ? ", " : "", path);
+        if (w > 0) at = at + (size_t)w < cap ? at + (size_t)w : cap;
+        ++n;
+    }
+    return n;
 }
 
 /* A failure's text with the address's own text taken out. */

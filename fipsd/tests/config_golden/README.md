@@ -28,7 +28,8 @@ Hand-checked groups:
 * Ethernet: 0x2121, auto MTU absent, 2 MiB buffers, listen=true and other
   discovery booleans false, beacon 30 s, optional=false.
 * TUN false/fips0/1280; DNS true/::1/5354/300. Gateway DNS [::1]:5365,
-  upstream [::1]:5354, TTL/grace 60; conntrack 432000/30/180/30.
+  upstream [::1]:5354, TTL/grace 60; `gateway.conntrack` absent (removed at
+  the current pin, cf3eade6: read only to warn, never serialized).
 * Tor/Nym/BLE defaults are taken from their configuration reference tables,
   including Tor's optional directory-service block (absent unless requested).
 * Paths: false/2/true, switch 1.3/2 s, probes 200/1000 ms; role normal and

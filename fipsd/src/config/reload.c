@@ -67,7 +67,11 @@ bool fipsd_config_reload(GoSwap *slot, const char *path, fipsd_config_log *log)
     if (!next) { go_refptr_release(&ref); return false; }
     fipsd_config *out=calloc(1,sizeof(*out));
     bool ok=out!=NULL;
-    if (out) { out->root=cfg_clone(old->root); out->core=old->core; ok=out->root!=NULL; }
+    if (out) {
+        out->root=cfg_clone(old->root); out->core=old->core;
+        out->source=old->source ? strdup(old->source) : NULL;
+        ok=out->root!=NULL && (!old->source || out->source);
+    }
     if (ok) ok=changes(out->root,old->root,next->root,"",log);
     if (ok && old->acl) { out->acl=fipsd_acl_load(out,NULL,old->acl); ok=out->acl!=NULL; }
     if (ok) ok=go_swap_store(slot,out);
@@ -105,8 +109,9 @@ static void *resource_job(void *arg)
         fipsd_config *out=calloc(1,sizeof *out);
         if (out) {
             out->root=cfg_clone(old->root); out->core=old->core;
+            out->source=old->source ? strdup(old->source) : NULL;
             out->acl=fipsd_acl_load(old,NULL,old->acl);
-            if (!out->root || !out->acl || !go_swap_store(service->snapshots,out)) fipsd_config_free(out);
+            if (!out->root || !out->acl || (old->source && !out->source) || !go_swap_store(service->snapshots,out)) fipsd_config_free(out);
         }
     }
     go_refptr_release(&ref); return NULL;

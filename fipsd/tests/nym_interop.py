@@ -17,7 +17,7 @@ import sys
 import time
 import traceback
 
-from udp_interop import Daemon, Failure, NativeFlow, Node, NotYet, watch_lifeline, rust_fixture_config
+from udp_interop import Daemon, Failure, NativeFlow, Node, NotYet, watch_lifeline, rust_fixture_config, fixture_key_config
 
 
 def observe(what, nodes, predicate, seconds=300):
@@ -66,7 +66,7 @@ def main():
         r_sock, r_api = root / 'r.sock', root / 'ra.sock'
         c_sock, c_api = root / 'c.sock', root / 'ca.sock'
         r_config = rust_fixture_config(root / 'rust.yaml', '2' * 64)
-        c_config = root / 'c.yaml'
+        c_config = fixture_key_config(root / 'c.yaml', '1' * 64)
         r_config.write_text(f'''node:
   identity: {{persistent: true}}
   control: {{enabled: true, socket_path: '{r_sock}'}}
@@ -85,7 +85,7 @@ transports:
         r = Node('rust', rd, r_sock)
         r.npub = r.query('show_status')['npub']
         c_config.write_text(f'''node:
-  identity: {{nsec: '{'1' * 64}', persistent: false}}
+  identity: {{persistent: true}}
   control: {{enabled: true, socket_path: '{c_sock}'}}
   native_api: {{enabled: true, socket_path: '{c_api}'}}
 tun: {{enabled: false}}

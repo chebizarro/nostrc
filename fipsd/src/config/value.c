@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "internal.h"
-#include <errno.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -91,10 +91,15 @@ const fipsd_config_value *fipsd_config_get(const fipsd_config *c, const char *pa
         if (n == 0 || n >= 256) return NULL;
         char key[256]; memcpy(key, path, n); key[n] = 0;
         if (v->kind == CFG_LIST) {
-            char *stop; errno = 0;
-            unsigned long i = strtoul(key, &stop, 10);
-            v = !errno && !*stop && key[0] >= '0' && key[0] <= '9'
-                ? fipsd_config_at(v, i) : NULL;
+            /* Decimal digits only, read without errno: lookups run on fibers,
+             * where errno is the worker's, not the fiber's (nostrc-qdoh7). */
+            size_t i = 0; bool ok = n > 0;
+            for (size_t k = 0; ok && k < n; ++k) {
+                unsigned d = (unsigned)(key[k] - '0');
+                ok = d <= 9 && i <= (SIZE_MAX - d) / 10;
+                if (ok) i = i * 10 + d;
+            }
+            v = ok ? fipsd_config_at(v, i) : NULL;
         } else v = fipsd_config_member(v, key);
         path = end ? end + 1 : NULL;
     }

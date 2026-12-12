@@ -134,8 +134,9 @@ def main():
         service = onion[:-len('.onion')]
         mark('tor_c_hostname_s')
         c_sock, r_sock = root / 'c.sock', root / 'r.sock'
-        (root / 'c.yaml').write_text(f'''node:
-  identity: {{nsec: '{'1' * 64}', persistent: false}}
+        c_yaml = ti.fixture_key_config(root / 'c.yaml', '1' * 64)
+        c_yaml.write_text(f'''node:
+  identity: {{persistent: true}}
   control: {{enabled: true, socket_path: '{c_sock}'}}
   log_level: info
   rendezvous:
@@ -151,7 +152,7 @@ transports:
     advertise_on_nostr: true
     directory_service: {{hostname_file: '{hostname}', bind_addr: '127.0.0.1:{c_tor['listen']}'}}
 ''')
-        c = ti.start([args.fipsd, '-c', str(root / 'c.yaml')], 'fipsd', root, procs)
+        c = ti.start([args.fipsd, '-c', str(c_yaml)], 'fipsd', root, procs)
         c.wait('control socket listening', 60)
         mark('fipsd_started_s')
         npub = ti.query(c_sock, 'show_status')['npub']

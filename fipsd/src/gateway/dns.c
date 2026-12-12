@@ -9,6 +9,7 @@
 #include <fips/identity/address.h>
 #include <fips/identity/node_addr.h>
 #include <libgo/fiber.h>
+#include <channel.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -16,6 +17,7 @@
 #include <net/if.h>
 #include <netdb.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sodium.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -210,6 +212,7 @@ int fipsd_gw_dns_bind_listener(const char *listen, char *err, size_t cap)
  * re-checks the deadline. */
 static ssize_t recv_until(int fd, void *buf, size_t cap, fipsd_gw_instant deadline)
 {
+    bool hung_up = false;
     for (;;) {
         uint64_t rest = fipsd_gw_since(deadline, fipsd_gw_now());
         uint64_t rest_ms = (rest + 999999u) / 1000000u;
@@ -224,10 +227,15 @@ static ssize_t recv_until(int fd, void *buf, size_t cap, fipsd_gw_instant deadli
         if (n >= 0) return n;
         if (errno == EINTR) continue; /* errno-after-park: allow -- thread-only fallback; fiber branch cannot reach this read */
         if (errno != EAGAIN && errno != EWOULDBLOCK) return -1; /* errno-after-park: allow -- thread-only fallback; fiber branch cannot reach this read */
+        /* Shut down (the resolver's cancellation): Linux keeps answering a
+         * nonblocking UDP receive EAGAIN while poll reports the hang-up at
+         * once, so the hang-up itself ends the receive, as macOS's 0 does. */
+        if (hung_up) return 0;
         if (!left) { fipsd_io_set_errno(ETIMEDOUT); return -1; }
         struct pollfd p = {.fd = fd, .events = POLLIN};
         int r = poll(&p, 1, left);
         if (r < 0 && errno != EINTR) return -1; /* errno-after-park: allow -- thread-only fallback; fiber branch cannot reach this read */
+        hung_up = r > 0 && (p.revents & POLLHUP);
     }
 }
 static ssize_t send_connected(int fd, const void *buf, size_t len)
@@ -273,6 +281,8 @@ int fipsd_gw_dns_probe_upstream(const struct sockaddr *upstream, socklen_t len, 
 }
 
 /* ---- resolving ----------------------------------------------------------- */
+/* One upstream query in flight, linked under fd_mu while it may wait. */
+struct fipsd_gw_upstream_wait { int fd; struct fipsd_gw_upstream_wait *next; };
 void fipsd_gw_dns_resolver_init(fipsd_gw_dns_resolver *r, const struct sockaddr *upstream, socklen_t len, uint32_t ttl,
                                 fipsd_gw_shared_pool *pool, fipsd_gw_emit_fn emit, void *user)
 {
@@ -280,14 +290,17 @@ void fipsd_gw_dns_resolver_init(fipsd_gw_dns_resolver *r, const struct sockaddr 
     memcpy(&r->upstream, upstream, len); r->upstream_len = len;
     r->ttl = ttl; r->pool = pool; r->emit = emit; r->emit_user = user;
     r->upstream_timeout_ms = FIPSD_GW_UPSTREAM_TIMEOUT_MS;
-    nsync_mu_init(&r->fd_mu); r->upstream_fd = -1; atomic_init(&r->stopping, false);
+    nsync_mu_init(&r->fd_mu); r->waits = NULL; atomic_init(&r->stopping, false);
     if (sodium_init() < 0) abort(); /* Never use uninitialised upstream-query entropy. */
 }
 void fipsd_gw_dns_resolver_cancel(fipsd_gw_dns_resolver *r)
 {
     nsync_mu_lock(&r->fd_mu);
     atomic_store(&r->stopping, true);
-    if (r->upstream_fd >= 0) { (void)gof_io_cancel_fd(r->upstream_fd); (void)shutdown(r->upstream_fd, SHUT_RDWR); }
+    for (struct fipsd_gw_upstream_wait *w = r->waits; w; w = w->next) {
+        (void)gof_io_cancel_fd(w->fd);
+        (void)shutdown(w->fd, SHUT_RDWR);
+    }
     nsync_mu_unlock(&r->fd_mu);
 }
 static size_t reply(const fipsd_dns_query *q, uint8_t rcode, const fipsd_dns_record *answers, size_t na,
@@ -317,9 +330,10 @@ static int exchange(fipsd_gw_dns_resolver *r, const fipsd_dns_query *q, const ch
     int fd = udp_socket(r->upstream.ss_family);
     if (fd < 0) { FIPSD_DEBUG(MODULE, "Failed to bind upstream socket: error=%s", strerror(errno)); return -1; }
     (void)gof_io_reset_fd(fd);
+    struct fipsd_gw_upstream_wait wait = {.fd = fd};
     nsync_mu_lock(&r->fd_mu);
     bool stopping = atomic_load(&r->stopping);
-    if (!stopping) r->upstream_fd = fd;
+    if (!stopping) { wait.next = r->waits; r->waits = &wait; }
     nsync_mu_unlock(&r->fd_mu);
     int rc = -1;
     char text[64];
@@ -345,7 +359,8 @@ static int exchange(fipsd_gw_dns_resolver *r, const fipsd_dns_query *q, const ch
     }
 out:
     nsync_mu_lock(&r->fd_mu);
-    r->upstream_fd = -1;
+    for (struct fipsd_gw_upstream_wait **at = &r->waits; *at; at = &(*at)->next)
+        if (*at == &wait) { *at = wait.next; break; }
     nsync_mu_unlock(&r->fd_mu);
     (void)gof_io_reset_fd(fd);
     close(fd);
@@ -468,13 +483,122 @@ int fipsd_gw_dns_server_init(fipsd_gw_dns_server *s, int fd, const char *mesh_if
     s->ipv6 = !readable || local.ss_family == AF_INET6;
     s->wildcard = readable && fipsd_dns_wildcard_bind((struct sockaddr *)&local);
     atomic_init(&s->stopping, false); atomic_init(&s->answered, 0); atomic_init(&s->dropped, 0);
+    s->max_queries = FIPSD_GW_DNS_MAX_QUERIES; atomic_init(&s->slots, 0); atomic_init(&s->live, 0);
     return gof_io_reset_fd(fd);
+}
+static void note(fipsd_gw_dns_server *s, fipsd_gw_dns_seen seen)
+{
+    atomic_fetch_add(seen == FIPSD_GW_DNS_SEEN_ANSWERED ? &s->answered : &s->dropped, 1);
+    if (s->observe) s->observe(s->observe_user, seen);
+}
+/* Send a reply to the client. A reply to a mesh source must not be drawn into
+ * the mesh by the TUN's route: pinned to the arrival interface on a wildcard
+ * bind, sent only when routed back out of it on a specific one. The mesh
+ * index is not passed, or a specific bind would withhold every LAN client
+ * holding a ULA address. */
+static void send_to_client(const fipsd_gw_dns_server *s, const uint8_t *out, size_t len, const struct sockaddr_storage *src,
+                           socklen_t src_len, const fipsd_dns_arrival *arrival, const char *text)
+{
+    const struct sockaddr *from = (const struct sockaddr *)src;
+    fipsd_dns_reply_path path = fipsd_dns_reply_path_for(from, arrival->has_ifindex, arrival->ifindex, false, 0,
+                                                         s->wildcard, FIPSD_DNS_STRICT_PIN);
+    const char *withheld = NULL;
+    ssize_t sent = fipsd_dns_send_reply(s->fd, out, len, from, src_len, path, NULL, &withheld);
+    if (sent < 0) FIPSD_DEBUG(MODULE, "Failed to send DNS response: error=%s", strerror(fipsd_io_errno()));
+    else if (withheld) FIPSD_DEBUG(MODULE, "DNS reply to %s withheld: reason=%s", text, withheld);
+}
+static uint16_t port_of(const struct sockaddr *from)
+{
+    return from->sa_family == AF_INET6 ? ntohs(((const struct sockaddr_in6 *)from)->sin6_port)
+         : from->sa_family == AF_INET ? ntohs(((const struct sockaddr_in *)from)->sin_port) : 0;
+}
+
+/* One .fips query on a task of its own: a copy of its datagram and where the
+ * reply goes. done is the task's own reference to the loop's channel. */
+typedef struct query_task {
+    fipsd_gw_dns_server *s;
+    GoChannel *done;
+    struct sockaddr_storage src; socklen_t src_len;
+    fipsd_dns_arrival arrival;
+    size_t len;
+    uint8_t datagram[];
+} query_task;
+static void run_query(void *arg)
+{
+    query_task *t = arg;
+    fipsd_gw_dns_server *s = t->s;
+    GoChannel *done = t->done;
+    if (fipsd_gw_on_fiber()) gof_set_name("gw-dns-query");
+    char text[64];
+    fipsd_dns_sockaddr_text((const struct sockaddr *)&t->src, text, sizeof text);
+    uint8_t *out = malloc(FIPSD_DNS_MAX_REPLY);
+    fipsd_gw_dns_outcome outcome = FIPSD_GW_DNS_DROP; fipsd_dns_drop_reason reason = FIPSD_DNS_DROP_SHORT; uint8_t rcode = 0;
+    size_t len = out ? fipsd_gw_dns_respond(s->resolver, t->datagram, t->len, port_of((const struct sockaddr *)&t->src), out,
+                                            FIPSD_DNS_MAX_REPLY, &outcome, &reason, &rcode)
+                     : 0;
+    bool answered = outcome != FIPSD_GW_DNS_DROP && len;
+    if (answered) send_to_client(s, out, len, &t->src, t->src_len, &t->arrival, text);
+    else FIPSD_DEBUG(MODULE, "DNS datagram dropped: src=%s len=%zu reason=%s", text, t->len, fipsd_dns_drop_reason_str(reason));
+    free(out);
+    free(t);
+    /* The slot is given back before the observer hears of the answer, and
+     * the server is not touched once the task is counted finished. */
+    atomic_fetch_sub(&s->slots, 1);
+    note(s, answered ? FIPSD_GW_DNS_SEEN_ANSWERED : FIPSD_GW_DNS_SEEN_DROPPED);
+    atomic_fetch_sub(&s->live, 1);
+    (void)go_channel_try_send(done, done); /* a full channel already holds a wake */
+    go_channel_unref(done);
+}
+static void *run_query_thread(void *arg) { run_query(arg); return NULL; }
+static int spawn_query(fipsd_gw_dns_server *s, query_task *t)
+{
+    if (s->spawn) return s->spawn(s->spawn_user, run_query, t);
+    pthread_attr_t attr; pthread_t thread;
+    if (pthread_attr_init(&attr) != 0) return -1;
+    int rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (rc == 0) rc = pthread_create(&thread, &attr, run_query_thread, t);
+    (void)pthread_attr_destroy(&attr);
+    return rc == 0 ? 0 : -1;
+}
+/* Hand a .fips query to a task of its own: true, or false when it must be
+ * answered here (every slot taken, or no task could be started). */
+static bool hand_off(fipsd_gw_dns_server *s, GoChannel *done, const uint8_t *datagram, size_t len,
+                     const struct sockaddr_storage *src, socklen_t src_len, const fipsd_dns_arrival *arrival, const char *text)
+{
+    /* Only this loop takes slots, so the check and the take cannot race. */
+    if (atomic_load(&s->slots) >= s->max_queries) {
+        FIPSD_DEBUG(MODULE, "Too many .fips queries in flight, returning SERVFAIL: src=%s limit=%u", text, s->max_queries);
+        return false;
+    }
+    query_task *t = malloc(sizeof *t + len);
+    if (!t) { FIPSD_DEBUG(MODULE, "No memory for a .fips query, returning SERVFAIL: src=%s", text); return false; }
+    t->s = s; t->done = go_channel_ref(done);
+    t->src = *src; t->src_len = src_len; t->arrival = *arrival;
+    t->len = len; memcpy(t->datagram, datagram, len);
+    atomic_fetch_add(&s->slots, 1);
+    atomic_fetch_add(&s->live, 1);
+    if (!t->done || spawn_query(s, t) != 0) {
+        atomic_fetch_sub(&s->live, 1);
+        atomic_fetch_sub(&s->slots, 1);
+        if (t->done) go_channel_unref(t->done);
+        free(t);
+        FIPSD_DEBUG(MODULE, "Failed to start a .fips query, returning SERVFAIL: src=%s", text);
+        return false;
+    }
+    return true;
 }
 int fipsd_gw_dns_serve(fipsd_gw_dns_server *s)
 {
     uint8_t *buf = malloc(FIPSD_DNS_MAX_DATAGRAM), *out = malloc(FIPSD_DNS_MAX_REPLY);
+    fipsd_dns_screen *screen = malloc(sizeof *screen);
+    unsigned max = s->max_queries ? s->max_queries : FIPSD_GW_DNS_MAX_QUERIES;
+    s->max_queries = max;
+    /* Each query task posts here when it finishes; the loop reads it only
+     * while waiting for them at shutdown. Room for every task, so a post
+     * never blocks, and a full channel already holds a wake. */
+    GoChannel *done = buf && out && screen ? go_channel_create(max) : NULL;
     int rc = 0;
-    if (!buf || !out) { free(buf); free(out); errno = ENOMEM; return -1; }
+    if (!done) { free(buf); free(out); free(screen); errno = ENOMEM; return -1; }
     char text[64], rcode_text[8];
     while (!atomic_load(&s->stopping)) {
         struct sockaddr_storage src; socklen_t src_len = 0; fipsd_dns_arrival arrival;
@@ -496,35 +620,42 @@ int fipsd_gw_dns_serve(fipsd_gw_dns_server *s)
             if (s->observe) s->observe(s->observe_user, FIPSD_GW_DNS_SEEN_MESH);
             continue;
         }
-        uint16_t port = from->sa_family == AF_INET6 ? ntohs(((const struct sockaddr_in6 *)from)->sin6_port)
-                      : from->sa_family == AF_INET ? ntohs(((const struct sockaddr_in *)from)->sin_port) : 0;
-        fipsd_gw_dns_outcome outcome; fipsd_dns_drop_reason reason = FIPSD_DNS_DROP_SHORT; uint8_t rcode = 0;
-        size_t len = fipsd_gw_dns_respond(s->resolver, buf, (size_t)n, port, out, FIPSD_DNS_MAX_REPLY, &outcome, &reason, &rcode);
-        if (outcome == FIPSD_GW_DNS_DROP || !len) {
-            FIPSD_DEBUG(MODULE, "DNS datagram dropped: src=%s len=%zd reason=%s", text, n, fipsd_dns_drop_reason_str(reason));
-            atomic_fetch_add(&s->dropped, 1);
-            if (s->observe) s->observe(s->observe_user, FIPSD_GW_DNS_SEEN_DROPPED);
-            continue;
+        fipsd_dns_screen_datagram(buf, (size_t)n, port_of(from), screen);
+        size_t len = 0;
+        switch (screen->kind) {
+        case FIPSD_DNS_SCREEN_DROP:
+            FIPSD_DEBUG(MODULE, "DNS datagram dropped: src=%s len=%zd reason=%s", text, n, fipsd_dns_drop_reason_str(screen->reason));
+            break;
+        case FIPSD_DNS_SCREEN_REPLY:
+            FIPSD_DEBUG(MODULE, "DNS query refused: src=%s len=%zd rcode=%s", text, n,
+                        fipsd_dns_rcode_name(screen->rcode, rcode_text, sizeof rcode_text));
+            len = screen->reply_len <= FIPSD_DNS_MAX_REPLY ? screen->reply_len : 0;
+            memcpy(out, screen->reply, len);
+            break;
+        case FIPSD_DNS_SCREEN_QUERY:
+            if (!fipsd_gw_dns_under_fips(&screen->query)) {
+                FIPSD_TRACE(MODULE, "Non-.fips query, returning REFUSED: id=%u", screen->query.id);
+                len = reply(&screen->query, FIPSD_DNS_RCODE_REFUSED, NULL, 0, NULL, 0, out, FIPSD_DNS_MAX_REPLY);
+                break;
+            }
+            if (hand_off(s, done, buf, (size_t)n, &src, src_len, &arrival, text)) continue;
+            len = servfail(&screen->query, out, FIPSD_DNS_MAX_REPLY);
+            break;
         }
-        if (outcome == FIPSD_GW_DNS_REFUSE)
-            FIPSD_DEBUG(MODULE, "DNS query refused: src=%s len=%zd rcode=%s", text, n, fipsd_dns_rcode_name(rcode, rcode_text, sizeof rcode_text));
-        /* A reply to a mesh source must not be drawn into the mesh by the
-         * TUN's route: pinned to the arrival interface on a wildcard bind,
-         * sent only when routed back out of it on a specific one. The mesh
-         * index is not passed, or a specific bind would withhold every LAN
-         * client holding a ULA address. */
-        fipsd_dns_reply_path path = fipsd_dns_reply_path_for(from, arrival.has_ifindex, arrival.ifindex, false, 0,
-                                                             s->wildcard, FIPSD_DNS_STRICT_PIN);
-        const char *withheld = NULL;
-        ssize_t sent = fipsd_dns_send_reply(s->fd, out, len, from, src_len, path, NULL, &withheld);
-        if (sent < 0) FIPSD_DEBUG(MODULE, "Failed to send DNS response: error=%s", strerror(fipsd_io_errno()));
-        else if (withheld) FIPSD_DEBUG(MODULE, "DNS reply to %s withheld: reason=%s", text, withheld);
-        atomic_fetch_add(&s->answered, 1);
-        if (s->observe) s->observe(s->observe_user, FIPSD_GW_DNS_SEEN_ANSWERED);
+        if (!len) { note(s, FIPSD_GW_DNS_SEEN_DROPPED); continue; }
+        send_to_client(s, out, len, &src, src_len, &arrival, text);
+        note(s, FIPSD_GW_DNS_SEEN_ANSWERED);
     }
-    if (rc == 0) FIPSD_INFO(MODULE, "DNS resolver shutting down");
     int saved = fipsd_io_errno();
-    free(buf); free(out);
+    if (rc == 0) FIPSD_INFO(MODULE, "DNS resolver shutting down");
+    /* Receiving has stopped: wait for the queries in flight, so their clients
+     * are answered. A post left from earlier only costs a recheck. */
+    while (atomic_load(&s->live) > 0) {
+        void *token = NULL;
+        if (go_channel_receive(done, &token) != 0) break;
+    }
+    go_channel_unref(done);
+    free(buf); free(out); free(screen);
     fipsd_io_set_errno(saved);
     return rc;
 }
@@ -532,5 +663,9 @@ void fipsd_gw_dns_server_stop(fipsd_gw_dns_server *s)
 {
     atomic_store(&s->stopping, true);
     (void)gof_io_cancel_fd(s->fd);
+}
+void fipsd_gw_dns_server_abort(fipsd_gw_dns_server *s)
+{
+    fipsd_gw_dns_server_stop(s);
     if (s->resolver) fipsd_gw_dns_resolver_cancel(s->resolver);
 }

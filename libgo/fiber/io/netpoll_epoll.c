@@ -6,6 +6,14 @@
 #include <stdatomic.h>
 
 static int epfd = -1;
+
+/* errno belongs to the OS worker, not the TSan fiber, and sched.c switches
+ * fibers without a happens-before edge, so an instrumented errno access here
+ * races with the errno any other fiber on the worker uses (nostrc-qdoh7).
+ * This load never suspends: no other fiber runs on the worker between the
+ * failed epoll_ctl and it. Exclude only it from instrumentation, as io.c's
+ * accessors do. */
+__attribute__((noinline, no_sanitize("thread"))) static int netpoll_errno(void) { return errno; }
 /* Written on the installing thread, read on the poller thread; plain
  * access raced under TSan (nostrc-ci). */
 static _Atomic gof_netpoll_ready_cb ready_cb = NULL;
@@ -32,7 +40,7 @@ int gof_netpoll_arm(int fd, int events, uint64_t deadline_ns) {
   ev.data.fd = fd;
 
   if (epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &ev) != 0) {
-    if (errno == ENOENT)
+    if (netpoll_errno() == ENOENT)
       return epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
     return -1;
   }

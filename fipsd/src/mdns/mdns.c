@@ -24,7 +24,6 @@
 
 #define MODULE "mdns"
 #define RX_QUEUE 256u
-#define RX_BATCH 32u
 #define SENT_RING 64u
 #define SENT_WINDOW_MS 5000u
 /* Upstream re-offers held LAN candidates on its one-second node tick; here
@@ -59,7 +58,9 @@ struct fipsd_mdns_service {
     fipsd_mdns_browser *browser;
     fipsd_lan_pending lan;
     uint64_t lan_next_ms;
-    uint16_t port;
+    bool browsing;                  /* a UDP transport bound: the browser runs from then on */
+    uint16_t port;                  /* advertised; 0 while no bound UDP transport accepts */
+    fipsd_mdns_families families;   /* the advertised socket's (when port) */
     size_t iface_count;
     fipsd_mdns_iface_addrs ifaces[FIPSD_MDNS_MAX_INTERFACES];
     bool joined[FIPSD_MDNS_MAX_INTERFACES][2];
@@ -111,16 +112,57 @@ static void post_peer(fipsd_mdns_service *s, fipsd_mdns_event_kind kind, const c
 }
 
 /* ---- transports ---------------------------------------------------- */
-static bool udp_bound(fipsd_transport *t, int *family, uint16_t *port)
+static bool udp_local(fipsd_transport *t, fipsd_mdns_sockaddr *local)
 {
     fips_transport_addr addr; const char *text; size_t len; char buf[300]; fipsd_udp_endpoint e;
     if (!fipsd_udp_address(t, &addr) || fips_transport_addr_as_str(&addr, &text, &len) != FIPS_OK || len >= sizeof buf) return false;
     memcpy(buf, text, len); buf[len] = 0;
     if (!fipsd_udp_endpoint_numeric(buf, &e)) return false;
-    *family = e.address.ss_family;
-    *port = ntohs(e.address.ss_family == AF_INET ? ((struct sockaddr_in *)&e.address)->sin_port
-                                                 : ((struct sockaddr_in6 *)&e.address)->sin6_port);
+    memset(local, 0, sizeof *local);
+    if (e.address.ss_family == AF_INET) {
+        const struct sockaddr_in *in = (const struct sockaddr_in *)&e.address;
+        local->ip.width = 4; memcpy(local->ip.bytes, &in->sin_addr, 4); local->port = ntohs(in->sin_port);
+    } else {
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)&e.address;
+        local->ip.width = 16; memcpy(local->ip.bytes, &in6->sin6_addr, 16); local->port = ntohs(in6->sin6_port);
+        local->scope_id = in6->sin6_scope_id;
+    }
     return true;
+}
+static bool udp_bound(fipsd_transport *t, int *family, uint16_t *port)
+{
+    fipsd_mdns_sockaddr local;
+    if (!udp_local(t, &local)) return false;
+    *family = local.ip.width == 4 ? AF_INET : AF_INET6;
+    *port = local.port;
+    return true;
+}
+/* Upstream Child::Mdns: the advert names the lowest-id bound UDP transport
+ * that accepts inbound handshakes (not outbound_only, accept_connections),
+ * listing only the families its socket receives. Bound UDP with none
+ * accepting browses only: an advert would name a port that refuses a
+ * stranger's first message, and the node still dials what it finds from the
+ * lowest-id binding (lowest_udp, upstream find_udp_transport_for_remote_addr). */
+typedef struct advert_choice { bool bound; uint16_t port; fipsd_mdns_families families; } advert_choice;
+static advert_choice choose_advert(const fipsd_mdns_service *s)
+{
+    advert_choice c = {0};
+    fipsd_transport *best = NULL;
+    for (size_t i = 0; i < s->transports->count; ++i) {
+        fipsd_transport *t = s->transports->items[i]; fipsd_mdns_sockaddr local;
+        if (strcmp(t->type, "udp") || !udp_local(t, &local)) continue;
+        c.bound = true;
+        if (!t->accept_connections || !local.port || (best && t->id.value >= best->id.value)) continue;
+        best = t;
+        c.port = local.port;
+        c.families = fipsd_mdns_socket_families(&local, fipsd_udp_only_v6(t));
+    }
+    return c;
+}
+static const char *families_text(uint16_t port, fipsd_mdns_families f)
+{
+    if (!port) return "browse-only";
+    return f.v4 && f.v6 ? "ipv4 ipv6" : f.v4 ? "ipv4" : "ipv6";
 }
 /* The lowest-id bound UDP transport, of `family` unless it is AF_UNSPEC. */
 static fipsd_transport *lowest_udp(const fipsd_mdns_service *s, int family, uint16_t *port)
@@ -456,7 +498,22 @@ static void lan_tick(fipsd_mdns_service *s, uint64_t now)
     free(v);
 }
 
-/* ---- network and port --------------------------------------------- */
+/* ---- network and advert ------------------------------------------- */
+/* The responder's interfaces: each with only the advertised socket's
+ * families' addresses (upstream disables mdns-sd's interfaces of a family
+ * the socket does not receive), so no A or AAAA record names an address the
+ * socket never answers on. An interface left with none is not announced. */
+static void push_interfaces(fipsd_mdns_service *s, uint64_t now)
+{
+    fipsd_mdns_iface_addrs adv[FIPSD_MDNS_MAX_INTERFACES]; size_t n = 0;
+    for (size_t i = 0; i < s->iface_count; ++i) {
+        fipsd_mdns_iface_addrs a = s->ifaces[i];
+        if (!s->families.v4) a.v4_count = 0;
+        if (!s->families.v6) a.v6_count = 0;
+        if (a.v4_count || a.v6_count) adv[n++] = a;
+    }
+    fipsd_mdns_responder_set_interfaces(s->responder, adv, n, now);
+}
 static bool same_addrs(const fipsd_mdns_iface_addrs *a, const fipsd_mdns_iface_addrs *b)
 {
     return a->v4_count == b->v4_count && a->v6_count == b->v6_count &&
@@ -514,31 +571,56 @@ static void apply_network(fipsd_mdns_service *s, uint64_t now)
     s->iface_count = nu;
     if (s->have_net) go_refptr_release(&s->net);
     s->net = ref; s->have_net = true; s->net_generation = snap->generation;
-    fipsd_mdns_responder_set_interfaces(s->responder, s->ifaces, s->iface_count, now);
-    if (added && s->port) fipsd_mdns_browser_restart(s->browser, now);
+    push_interfaces(s, now);
+    if (added && s->browsing) fipsd_mdns_browser_restart(s->browser, now);
     if (s->lan.count) s->lan_next_ms = now; /* re-judge held candidates against the new links */
 }
-static void update_port(fipsd_mdns_service *s, uint64_t now)
+/* On every UDP bind and unbind: the browser starts with the first bound UDP
+ * transport; the advert follows choose_advert. A change of families, or no
+ * accepting binding left, withdraws the advert with goodbyes for every
+ * record before any new one is probed; a port change alone re-announces
+ * (the SRV is a cache-flush record). */
+static void update_advert(fipsd_mdns_service *s, uint64_t now)
 {
-    uint16_t port = 0;
-    if (!lowest_udp(s, AF_UNSPEC, &port) || !port || port == s->port) return;
-    bool first = !s->port;
-    s->port = port;
-    fipsd_mdns_responder_set_port(s->responder, port, now);
+    advert_choice c = choose_advert(s);
+    if (!c.bound && !s->browsing) return;
+    bool first = !s->browsing;
+    bool families_changed = c.port && s->port && (c.families.v4 != s->families.v4 || c.families.v6 != s->families.v6);
+    if (!first && c.port == s->port && !families_changed) return;
+    if (s->port && (!c.port || families_changed)) {
+        size_t n = fipsd_mdns_responder_goodbye(s->responder, s->outs, OUT_MAX);
+        send_outs(s, n, now);
+        fipsd_mdns_responder_set_port(s->responder, 0, now);
+    }
+    uint16_t old = s->port;
+    s->port = c.port;
+    if (c.port) s->families = c.families;
+    push_interfaces(s, now);
+    if (c.port) fipsd_mdns_responder_set_port(s->responder, c.port, now);
+    const char *fam = families_text(c.port, c.families);
+    fipsd_mdns_event e = {.kind = first ? FIPSD_MDNS_EVENT_STARTED : FIPSD_MDNS_EVENT_ADVERTISED, .addr = {.port = c.port}};
+    snprintf(e.npub, sizeof e.npub, "%s", s->npub);
+    snprintf(e.reason, sizeof e.reason, "%s", fam);
     if (first) {
+        s->browsing = true;
         fipsd_mdns_browser_restart(s->browser, now);
-        FIPSD_INFO(MODULE, "lan: mDNS discovery started instance=%s.%s port=%u scope=%s", fipsd_mdns_responder_label(s->responder),
-                   s->service_type, port, s->has_scope ? s->scope : "(none)");
-        fipsd_mdns_event e = {.kind = FIPSD_MDNS_EVENT_STARTED, .addr = {.port = port}};
-        snprintf(e.npub, sizeof e.npub, "%s", s->npub);
-        post(s, &e);
-    } else FIPSD_INFO(MODULE, "lan: advertised UDP port changed port=%u", port);
+        if (c.port)
+            FIPSD_INFO(MODULE, "lan: mDNS discovery started instance=%s.%s port=%u families=%s scope=%s",
+                       fipsd_mdns_responder_label(s->responder), s->service_type, c.port, fam, s->has_scope ? s->scope : "(none)");
+        else
+            FIPSD_INFO(MODULE, "lan: mDNS discovery started browsing only; no UDP transport accepts inbound handshakes, "
+                       "so this node is not advertised scope=%s", s->has_scope ? s->scope : "(none)");
+    } else if (!c.port) FIPSD_INFO(MODULE, "lan: advert withdrawn; no bound UDP transport accepts inbound handshakes, browsing only");
+    else if (!old) FIPSD_INFO(MODULE, "lan: advertising UDP port=%u families=%s", c.port, fam);
+    else if (old != c.port && !families_changed) FIPSD_INFO(MODULE, "lan: advertised UDP port changed port=%u", c.port);
+    else FIPSD_INFO(MODULE, "lan: advert withdrawn and restarted for a binding of other families port=%u families=%s", c.port, fam);
+    post(s, &e);
 }
 
 /* ---- the engine ---------------------------------------------------- */
 static void handle_datagram(fipsd_mdns_service *s, fipsd_mdns_datagram *d, uint64_t now)
 {
-    if (!s->port || !d->ifindex || iface_slot(s, d->ifindex) == SIZE_MAX) return;
+    if (!s->browsing || !d->ifindex || iface_slot(s, d->ifindex) == SIZE_MAX) return;
     if (!fipsd_mdns_decode(d->bytes, d->len, s->msg)) return;
     /* RFC 6762 Section 6: a response not from port 5353 is ignored. */
     if (fipsd_mdns_is_response(s->msg) && d->src.port != FIPSD_MDNS_PORT) return;
@@ -557,7 +639,7 @@ static void run_due(fipsd_mdns_service *s, uint64_t now)
 {
     size_t n = fipsd_mdns_responder_poll(s->responder, now, s->outs, OUT_MAX);
     send_outs(s, n, now);
-    if (!s->port) return;
+    if (!s->browsing) return;
     fipsd_mdns_browser_expire(s->browser, now);
     drain_browser(s, now);
     uint8_t query[FIPSD_MDNS_MAX_PACKET];
@@ -568,7 +650,7 @@ static void run_due(fipsd_mdns_service *s, uint64_t now)
 static uint64_t next_deadline(const fipsd_mdns_service *s)
 {
     uint64_t at = fipsd_mdns_responder_deadline(s->responder);
-    if (s->port) {
+    if (s->browsing) {
         uint64_t b = fipsd_mdns_browser_deadline(s->browser);
         if (b < at) at = b;
         if (s->lan_next_ms < at) at = s->lan_next_ms;
@@ -584,7 +666,7 @@ static void engine(void *arg)
     GoChannel *done = go_context_done(fipsd_runtime_context(s->rt));
     uint64_t now = mono_ms();
     apply_network(s, now);
-    update_port(s, now);
+    update_advert(s, now);
     run_due(s, now);
     for (;;) {
         void *value = NULL, *cancel = NULL;
@@ -603,13 +685,13 @@ static void engine(void *arg)
         now = mono_ms();
         if (selected == 2 && value) {
             handle_datagram(s, value, now); free(value);
-            for (unsigned k = 1; k < RX_BATCH && go_channel_try_receive(s->rx, &value) == 0; ++k) { handle_datagram(s, value, now); free(value); }
+            for (unsigned k = 1; k < FIPSD_MDNS_RX_BATCH && go_channel_try_receive(s->rx, &value) == 0; ++k) { handle_datagram(s, value, now); free(value); }
         } else if (selected == 3) {
             /* The node's netmon events since the last wake, coalesced. */
             uint32_t kinds = fipsd_netmon_watch_take(s->watch);
             const uint32_t edges = 1u << FIPSD_INTERFACE_UP | 1u << FIPSD_INTERFACE_DOWN | 1u << FIPSD_INTERFACE_ADDR_CHANGE;
             if ((kinds & edges) || ((kinds & 1u << FIPSD_NETWORK_REFRESH) && !s->have_net)) apply_network(s, now);
-        } else if (selected == 4) update_port(s, now);
+        } else if (selected == 4) update_advert(s, now);
         run_due(s, now);
     }
     /* Goodbyes for every record (RFC 6762 Section 10.1), then the sockets. */

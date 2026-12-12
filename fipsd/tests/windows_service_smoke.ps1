@@ -148,10 +148,13 @@ try {
     Check ($r.Code -eq 0 -and $r.Text -match '"type": "udp"') 'fipsctl show transports'
 
     Write-Output "== 4. a second node ($($Peer.Tun), console) peers over UDP 127.0.0.1"
-    $peerConfig = Join-Path $WorkDir 'peer.yaml'
+    # The peer's key lives only in fips.key beside its config (nostrc-z5fxs).
+    $peerDir = Join-Path $WorkDir 'peer'; New-Item -ItemType Directory -Force $peerDir | Out-Null
+    Set-Content -Encoding ascii -LiteralPath (Join-Path $peerDir 'fips.key') -Value $Peer.Nsec
+    $peerConfig = Join-Path $peerDir 'fips.yaml'
     @"
 node:
-  identity: {nsec: '$($Peer.Nsec)', persistent: false}
+  identity: {persistent: true}
   control: {enabled: false}
 tun: {enabled: true, name: $($Peer.Tun)}
 dns: {enabled: false}

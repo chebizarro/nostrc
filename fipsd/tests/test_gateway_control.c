@@ -49,9 +49,9 @@ static void test_show_mappings_response(void)
     json_t *m = json_array_get(list, 0);
     CHECK(!strcmp(get_str(m, "state"), "Active") && get_int(m, "sessions") == 3 && !strcmp(get_str(m, "virtual_ip"), "fd01::1"));
     CHECK(json_is_true(json_object_get(m, "used")) && !strcmp(get_str(m, "mesh_addr"), "fd97:467a::1"));
-    CHECKM(!strcmp(get_str(m, "node_addr"), "00000000000000000000000000000000"), "the node address as lowercase hex");
+    CHECKM(!json_object_get(m, "node_addr"), "no node_addr: a mesh address carries only the node address's first 15 bytes (upstream 338bce8a)");
     CHECK(!strcmp(get_str(m, "dns_name"), "npub1test.fips") && get_int(m, "age_secs") == 120 && get_int(m, "last_ref_secs") == 5);
-    CHECK(json_object_size(m) == 9);
+    CHECK(json_object_size(m) == 8);
     json_decref(r); fipsd_gw_snapshot_release(s);
 }
 static void test_unknown_command(void)
@@ -97,7 +97,7 @@ static void the_line_protocol_answers_each_request_shape(void)
         {"{\"command\":\"nope\"}", "{\"status\":\"error\",\"message\":\"unknown command: nope\"}"},
         {"{\"command\":\"show_mappings\",\"params\":null}",
          "{\"status\":\"ok\",\"data\":{\"mappings\":[{\"age_secs\":120,\"dns_name\":\"npub1test.fips\",\"last_ref_secs\":5,"
-         "\"mesh_addr\":\"fd97:467a::1\",\"node_addr\":\"00000000000000000000000000000000\",\"sessions\":3,\"state\":\"Active\","
+         "\"mesh_addr\":\"fd97:467a::1\",\"sessions\":3,\"state\":\"Active\","
          "\"used\":true,\"virtual_ip\":\"fd01::1\"}]}}"},
         {"{\"command\":\"show_gateway\"}",
          "{\"status\":\"ok\",\"data\":{\"dns_listen\":\"[fd02::10]:53\",\"dns_ttl\":60,\"dns_upstream\":\"127.0.0.1:5354\","

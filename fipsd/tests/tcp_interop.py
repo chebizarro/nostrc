@@ -37,7 +37,7 @@ import sys
 import threading
 import time
 
-from udp_interop import rust_fixture_config
+from udp_interop import rust_fixture_config, fixture_key_config
 
 SANITIZER_MARKERS = (b'AddressSanitizer', b'LeakSanitizer', b'ThreadSanitizer',
                      b'UndefinedBehaviorSanitizer', b'runtime error:')
@@ -345,7 +345,7 @@ def rust_config(path, root, port, scenario, nsec, after_messages):
 def c_config(path, root, rust_npub, port, scenario, nsec, after_messages):
     lines = [
         'node:',
-        f"  identity: {{nsec: '{nsec}', persistent: false}}",
+        "  identity: {persistent: true}",
         f"  control: {{enabled: true, socket_path: '{root / 'c.sock'}'}}",
     ]
     if scenario == 'smoke':
@@ -575,8 +575,9 @@ def main():
         if args.scenario != 'smoke':
             relay = Relay(rust_port, args.relay_rate)
             dial = relay.port
-        c_config(root / 'c.yaml', root, rust_npub, dial, args.scenario, c_nsec, messages)
-        c = Daemon('c', [args.fipsd, '-c', str(root / 'c.yaml')], env, root)
+        c_yaml = fixture_key_config(root / 'c.yaml', c_nsec)
+        c_config(c_yaml, root, rust_npub, dial, args.scenario, c_nsec, messages)
+        c = Daemon('c', [args.fipsd, '-c', str(c_yaml)], env, root)
         daemons.append(c)
         if args.scenario == 'smoke':
             smoke(c_sock, r_sock, c)

@@ -8,7 +8,6 @@
 #include "control/protocol.h"
 #include "log.h"
 #include "privilege.h"
-#include <fips/identity/node_addr.h>
 #include <libgo/fiber.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -104,12 +103,10 @@ json_t *fipsd_gw_control_show_mappings(const fipsd_gw_snapshot *s)
     if (!list) return NULL;
     for (size_t i = 0; i < s->nmappings; ++i) {
         const fipsd_gw_mapping_info *m = &s->mappings[i];
-        char vip[48], mesh[48], node[40] = "";
-        (void)fips_node_addr_format(&m->node_addr, node, sizeof node);
+        char vip[48], mesh[48];
         json_t *row = json_object();
         json_object_set_new(row, "virtual_ip", json_string(fipsd_gw_ip6_text(&m->virtual_ip, vip, sizeof vip)));
         json_object_set_new(row, "mesh_addr", json_string(fipsd_gw_ip6_text(&m->mesh_addr, mesh, sizeof mesh)));
-        json_object_set_new(row, "node_addr", json_string(node));
         json_object_set_new(row, "dns_name", json_string(m->dns_name));
         json_object_set_new(row, "state", json_string(fipsd_gw_mapping_state_str(m->state)));
         json_object_set_new(row, "sessions", uint_json(m->session_count));

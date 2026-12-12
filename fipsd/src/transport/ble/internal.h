@@ -16,6 +16,10 @@
 #define BLE_RECALL_MAX_AGE_MS 600000u   /* RECALLED_ADDR_MAX_AGE */
 #define BLE_BOUND_LOG_HOLD_MS 60000u    /* pool.rs BOUND_LOG_HOLD */
 #define BLE_MAX_CHALLENGERS 2u          /* not upstream: pending challengers beside one verified link */
+#define BLE_DIAL_BACKOFF_BASE_MS 1000u  /* DIAL_BACKOFF_BASE */
+#define BLE_DIAL_BACKOFF_MAX_MS 60000u  /* DIAL_BACKOFF_MAX */
+#define BLE_DIAL_BACKOFF_SLACK_MS 100u  /* DIAL_BACKOFF_SLACK */
+#define BLE_MAX_DIAL_BACKOFFS 256u      /* MAX_DIAL_BACKOFFS */
 #define BLE_WRITER_DRAIN_MS 5000u       /* stream.rs WRITER_DRAIN_TIMEOUT */
 #define BLE_MIN_VERIFY_GRACE_MS 10000u  /* DEFAULT_BLE_CONNECT_TIMEOUT_MS */
 #define BLE_PROBE_QUEUE 64u             /* the scanner fan-in to the probe loop */
@@ -103,6 +107,20 @@ uint32_t ble_probes_record_failure(ble_probes *, const fipsd_ble_peer *, uint64_
 void ble_probes_resolve(ble_probes *, const fipsd_ble_peer *);
 void ble_probes_drop(ble_probes *, ble_peer_pred, void *);
 bool ble_probes_next_due(ble_probes *, uint64_t now, fipsd_ble_peer *out);
+
+/* Upstream DialBackoffs (1396405e): the node's own dials (connect_async) to an
+ * address whose last dials failed wait 1 s doubling to 60 s; a dial within
+ * 100 ms of its time goes ahead; a run quiet for longer than the cap starts
+ * again from 1 s; a dial that completes clears the address. At most 256
+ * addresses: past that expired entries go, then the one due soonest. The scan
+ * loop's probes keep their own book (ble_probes). */
+typedef struct ble_dial_backoff { fipsd_ble_peer peer; uint32_t failures; uint64_t retry_at_ms; } ble_dial_backoff;
+typedef struct ble_dial_backoffs { ble_dial_backoff entries[BLE_MAX_DIAL_BACKOFFS]; size_t count; } ble_dial_backoffs;
+/* The consecutive failures that make a dial to `a` wait at `now`, else 0. */
+uint32_t ble_dial_backoff_waiting(const ble_dial_backoffs *, const fipsd_ble_peer *a, uint64_t now);
+/* A dial to `a` failed, its wait running from `at`. */
+void ble_dial_backoff_failed(ble_dial_backoffs *, const fipsd_ble_peer *a, uint64_t at);
+void ble_dial_backoff_succeeded(ble_dial_backoffs *, const fipsd_ble_peer *a);
 
 typedef struct ble_recall_entry {
     bool used;
@@ -198,6 +216,7 @@ struct ble_instance {
     ble_dial *dials;
     ble_recall learned_psm, known_node;
     ble_probes probes;
+    ble_dial_backoffs dial_backoff; /* mu */
     size_t inbound_exchanges;
     bool started;
     _Atomic bool present; /* written under mu, read anywhere */

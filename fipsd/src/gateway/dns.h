@@ -8,7 +8,12 @@
  * the daemon's codec (dns/msg.h) and every reply built by it.
  *
  * The socket calls park the fiber when called on one and use plain syscalls
- * with poll deadlines on a thread, so the tests drive the same code. */
+ * with poll deadlines on a thread, so the tests drive the same code.
+ *
+ * Each .fips query waits on the upstream on a task of its own, at most
+ * FIPSD_GW_DNS_MAX_QUERIES at once, so one held by a slow or silent upstream
+ * holds up no other client; every other datagram is dropped or answered in
+ * the receive loop, in arrival order (upstream 61e94307). */
 #include "dns/msg.h"
 #include "dns/resolver.h"
 #include "gateway/pool.h"
@@ -17,6 +22,10 @@
 
 /* Timeout for upstream DNS queries. */
 #define FIPSD_GW_UPSTREAM_TIMEOUT_MS 5000u
+/* Most .fips queries in flight at once, each holding an upstream socket; one
+ * that arrives while this many are waiting is answered SERVFAIL at once
+ * (upstream MAX_QUERIES, 61e94307). */
+#define FIPSD_GW_DNS_MAX_QUERIES 64u
 /* The startup probe's transaction ID and name. */
 #define FIPSD_GW_PROBE_ID 0x1234u
 #define FIPSD_GW_PROBE_NAME "test.fips"
@@ -28,7 +37,11 @@ typedef struct fipsd_gw_shared_pool { nsync_mu mu; fipsd_gw_pool *pool; } fipsd_
 /* Whether a question name is under `fips`: two labels or more, the last
  * `fips` ignoring ASCII case, read from the wire labels. */
 bool fipsd_gw_dns_under_fips(const fipsd_dns_query *query);
-/* The node address of a FIPS mesh address (fd00::/8); false otherwise. */
+/* The pool key for a FIPS mesh address (fd00::/8): the node address prefix
+ * the address carries, its first 15 bytes, with a zero last byte; false
+ * otherwise. Not the node's address: a mesh address keeps only those bytes
+ * (FRC-1101 Section 5.3), so nothing outside the pool may present the key
+ * as a node address (upstream 338bce8a). */
 bool fipsd_gw_node_addr_from_mesh(const struct in6_addr *mesh, fips_node_addr *out);
 
 /* What an upstream datagram says, when it parses as a DNS message. */
@@ -69,12 +82,12 @@ typedef struct fipsd_gw_dns_resolver {
     fipsd_gw_shared_pool *pool;
     fipsd_gw_emit_fn emit; void *emit_user;
     unsigned upstream_timeout_ms;
-    nsync_mu fd_mu; int upstream_fd; /* the query in flight, under fd_mu, for cancellation */
+    nsync_mu fd_mu; struct fipsd_gw_upstream_wait *waits; /* the queries in flight, under fd_mu, for cancellation */
     atomic_bool stopping;
 } fipsd_gw_dns_resolver;
 void fipsd_gw_dns_resolver_init(fipsd_gw_dns_resolver *r, const struct sockaddr *upstream, socklen_t len, uint32_t ttl,
                                 fipsd_gw_shared_pool *pool, fipsd_gw_emit_fn emit, void *user);
-/* Cancel the upstream query in flight and any later one. */
+/* Cancel every upstream query in flight and any later one. */
 void fipsd_gw_dns_resolver_cancel(fipsd_gw_dns_resolver *r);
 
 typedef enum fipsd_gw_dns_outcome {
@@ -102,12 +115,24 @@ typedef struct fipsd_gw_dns_server {
     atomic_bool stopping;
     atomic_ulong answered, dropped;
     fipsd_gw_dns_observe_fn observe; void *observe_user; /* optional, set before serving */
+    /* Where .fips queries run, set before serving: spawn (a fiber in the
+     * gateway) or, when NULL, a detached thread each. */
+    fipsd_gw_spawn_fn spawn; void *spawn_user;
+    unsigned max_queries;  /* FIPSD_GW_DNS_MAX_QUERIES unless set before serving */
+    atomic_uint slots;     /* .fips queries holding a slot: taken in the loop, given back once answered */
+    atomic_uint live;      /* query tasks not yet finished; serve returns once none is */
 } fipsd_gw_dns_server;
 /* The server over a bound listener; the mesh interface is looked up by name
  * per query, so a daemon restart that recreates its TUN is followed. */
 int fipsd_gw_dns_server_init(fipsd_gw_dns_server *s, int fd, const char *mesh_if, fipsd_gw_dns_resolver *resolver);
-/* Serve until stopped: 0 on shutdown, -1 with errno when the listener fails. */
+/* Serve until stopped: 0 on shutdown, -1 with errno when the listener fails.
+ * Either way it stops receiving and then waits for the .fips queries in
+ * flight, so their clients are answered; the caller bounds that wait with
+ * fipsd_gw_dns_server_abort. */
 int fipsd_gw_dns_serve(fipsd_gw_dns_server *s);
-/* Wake the server and its upstream query; serve returns soon after. */
+/* Stop receiving; the queries in flight still wait on the upstream. */
 void fipsd_gw_dns_server_stop(fipsd_gw_dns_server *s);
+/* Stop, and cancel every upstream query, so the queries in flight are
+ * answered SERVFAIL at once and serve returns soon after. */
+void fipsd_gw_dns_server_abort(fipsd_gw_dns_server *s);
 #endif

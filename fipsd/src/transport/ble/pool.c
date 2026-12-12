@@ -256,6 +256,48 @@ bool ble_probes_next_due(ble_probes *b, uint64_t now, fipsd_ble_peer *out)
     return false;
 }
 
+static size_t backoff_at(const ble_dial_backoffs *b, const fipsd_ble_peer *a)
+{
+    for (size_t i = 0; i < b->count; ++i) if (fipsd_ble_peer_equal(&b->entries[i].peer, a)) return i;
+    return SIZE_MAX;
+}
+static void backoff_take(ble_dial_backoffs *b, size_t i) { b->entries[i] = b->entries[--b->count]; }
+uint32_t ble_dial_backoff_waiting(const ble_dial_backoffs *b, const fipsd_ble_peer *a, uint64_t now)
+{
+    size_t i = backoff_at(b, a);
+    return i != SIZE_MAX && now + BLE_DIAL_BACKOFF_SLACK_MS < b->entries[i].retry_at_ms ? b->entries[i].failures : 0;
+}
+void ble_dial_backoff_failed(ble_dial_backoffs *b, const fipsd_ble_peer *a, uint64_t at)
+{
+    size_t i = backoff_at(b, a);
+    uint32_t failures = 1;
+    if (i != SIZE_MAX) {
+        const ble_dial_backoff *e = &b->entries[i];
+        uint64_t quiet = at > e->retry_at_ms ? at - e->retry_at_ms : 0;
+        if (quiet < BLE_DIAL_BACKOFF_MAX_MS) failures = e->failures < UINT32_MAX ? e->failures + 1 : UINT32_MAX;
+    } else {
+        if (b->count >= BLE_MAX_DIAL_BACKOFFS) {
+            for (size_t j = 0; j < b->count;) {
+                if (at >= b->entries[j].retry_at_ms) backoff_take(b, j);
+                else ++j;
+            }
+        }
+        if (b->count >= BLE_MAX_DIAL_BACKOFFS) {
+            size_t soonest = 0;
+            for (size_t j = 1; j < b->count; ++j) if (b->entries[j].retry_at_ms < b->entries[soonest].retry_at_ms) soonest = j;
+            backoff_take(b, soonest);
+        }
+        i = b->count++;
+        b->entries[i].peer = *a;
+    }
+    uint32_t shift = failures - 1 < 6 ? failures - 1 : 6;
+    uint64_t wait = (uint64_t)BLE_DIAL_BACKOFF_BASE_MS << shift;
+    if (wait > BLE_DIAL_BACKOFF_MAX_MS) wait = BLE_DIAL_BACKOFF_MAX_MS;
+    b->entries[i].failures = failures; b->entries[i].retry_at_ms = at + wait;
+}
+void ble_dial_backoff_succeeded(ble_dial_backoffs *b, const fipsd_ble_peer *a)
+{ size_t i = backoff_at(b, a); if (i != SIZE_MAX) backoff_take(b, i); }
+
 /* recall.rs: bounded memory fed by untrusted adverts. Live addresses (pooled
  * or in the retry book) are never evicted or expired and do not count. */
 int ble_recall_init(ble_recall *r, size_t capacity)

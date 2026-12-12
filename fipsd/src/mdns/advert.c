@@ -171,3 +171,11 @@ bool fipsd_mdns_resolve_scope(const char *lan_scope, const char *nostr_app, char
     snprintf(out, cap, "%.*s", (int)n, s);
     return true;
 }
+fipsd_mdns_families fipsd_mdns_socket_families(const fipsd_mdns_sockaddr *local, bool only_v6)
+{
+    static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    static const uint8_t any[16] = {0};
+    if (local->ip.width == 4 || !memcmp(local->ip.bytes, mapped, sizeof mapped)) return (fipsd_mdns_families){true, false};
+    if (!memcmp(local->ip.bytes, any, sizeof any) && !only_v6) return (fipsd_mdns_families){true, true};
+    return (fipsd_mdns_families){false, true};
+}

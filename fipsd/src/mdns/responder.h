@@ -36,7 +36,8 @@
  *
  * An address change on an announced interface re-announces it, carrying
  * goodbyes (TTL 0) for the addresses it lost; a port change re-announces
- * every interface; shutdown sends goodbyes for every record (Section 10.1).
+ * every interface; a withdrawal (port 0) and shutdown follow goodbyes for
+ * every record (Section 10.1).
  *
  * Time and randomness are inputs; packets due are returned, never sent. */
 #include "mdns/advert.h"
@@ -79,7 +80,10 @@ typedef struct fipsd_mdns_responder_config {
 typedef struct fipsd_mdns_responder fipsd_mdns_responder;
 fipsd_mdns_responder *fipsd_mdns_responder_create(const fipsd_mdns_responder_config *cfg);
 void fipsd_mdns_responder_destroy(fipsd_mdns_responder *r);
-/* The advertised UDP port; 0 holds every interface idle until one is set. */
+/* The advertised UDP port; 0 holds every interface idle until one is set.
+ * Setting 0 after a port withdraws the advert: every interface goes idle
+ * and answers nothing (take fipsd_mdns_responder_goodbye first); a later
+ * port probes afresh. */
 void fipsd_mdns_responder_set_port(fipsd_mdns_responder *r, uint16_t port, uint64_t now_ms);
 /* The current enabled interfaces, replacing the previous set. */
 void fipsd_mdns_responder_set_interfaces(fipsd_mdns_responder *r, const fipsd_mdns_iface_addrs *ifaces, size_t n,

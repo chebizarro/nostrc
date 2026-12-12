@@ -156,7 +156,12 @@ GO_FIBER_API gof_socket_t gof_accept(gof_socket_t fd, struct sockaddr *sa, sockl
  * Sends return after one successful syscall, including short or zero sends;
  * they never split a datagram or resend ancillary data. Receives preserve
  * source addresses, iovecs, control data and message flags as supplied by the OS.
- * Call from a running fiber. On Windows the messages are translated to
+ * Call from a running fiber, except that a zero timeout never parks, so a
+ * plain OS thread may send with it (fipsd's crypto workers do): POSIX makes
+ * one nonblocking syscall; Windows issues the overlapped send, cancels at
+ * once an operation that pends and waits only for its completion packet,
+ * which the poller threads always dequeue; an aborted send fails ETIMEDOUT.
+ * On Windows the messages are translated to
  * WSAMSG (WSARecvMsg/WSASendMsg on datagram sockets, WSARecv/WSASend on
  * stream sockets, which carry no control data); a truncated datagram returns
  * its truncated length with MSG_TRUNC, as on POSIX. See libgo/fiber/README.md.

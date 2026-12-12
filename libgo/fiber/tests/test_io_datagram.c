@@ -14,10 +14,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <netinet/in.h>
-#include <pthread.h>
 #include <sched.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -655,12 +655,110 @@ static void test_mmsg(void) {
 }
 #endif
 
+/* nostrc-akn6b: fipsd's crypto workers send sealed UDP frames from plain
+ * threads with a zero timeout, on the socket the dispatcher's fiber also
+ * sends on and has a receive pending on. Every plain-thread send returns at
+ * once, with its datagram sent or ETIMEDOUT (ENOBUFS where the stack says
+ * so), and every datagram reported sent arrives. With a zero send buffer
+ * every Windows UDP send pends (probed on Windows 11 ARM64, loopback too),
+ * so each plain-thread send there takes the path that cancels the op and
+ * waits for its completion packet. */
+#define PLAIN_THREADS 4
+#define PLAIN_SENDS 64
+
+struct plain_sends {
+  gof_socket_t fd;
+  struct sockaddr_in to;
+  atomic_int sent, refused, done;
+};
+
+static ssize_t send_one(gof_socket_t fd, struct sockaddr_in *to, char byte, int msg, int timeout_ms) {
+  if (!msg) return gof_sendto(fd, &byte, 1, 0, (struct sockaddr *)to, sizeof(*to), timeout_ms);
+  struct iovec iov;
+  iov.iov_base = &byte;
+  iov.iov_len = 1;
+  struct msghdr m;
+  memset(&m, 0, sizeof(m));
+  m.msg_name = to;
+  m.msg_namelen = sizeof(*to);
+  m.msg_iov = &iov;
+  m.msg_iovlen = 1;
+  return gof_sendmsg(fd, &m, 0, timeout_ms);
+}
+
+static void *plain_send_thread(void *arg) {
+  struct plain_sends *p = arg;
+  for (int i = 0; i < PLAIN_SENDS; ++i) {
+    ssize_t n = send_one(p->fd, &p->to, 'p', i & 1, 0);
+    if (n == 1) { atomic_fetch_add(&p->sent, 1); continue; }
+    int e = test_errno();
+    assert(n == -1 && (e == ETIMEDOUT || e == ENOBUFS));
+    atomic_fetch_add(&p->refused, 1);
+  }
+  return NULL;
+}
+
+/* The dispatcher's own sends: a fiber, which may wait. */
+static void fiber_sends(void *arg) {
+  struct plain_sends *p = arg;
+  for (int i = 0; i < PLAIN_SENDS; ++i) assert(send_one(p->fd, &p->to, 'f', i & 1, IO_TIMEOUT_MS) == 1);
+  atomic_store(&p->done, 1);
+}
+
+/* The dispatcher's receive, pending on the shared socket meanwhile. */
+static void pending_receive(void *arg) {
+  struct plain_sends *p = arg;
+  char buf[8];
+  assert(gof_recvfrom(p->fd, buf, sizeof(buf), 0, NULL, NULL, 5 * IO_TIMEOUT_MS) == 4 && memcmp(buf, "done", 4) == 0);
+  atomic_store(&p->done, 1);
+}
+
+static void test_plain_thread_sends(int sndbuf) {
+  struct sockaddr_in sa, ra;
+  gof_socket_t s = udp_socket(&sa), r = udp_socket(&ra);
+  int space = 1 << 20; /* room for every datagram sent */
+  assert(setsockopt(r, SOL_SOCKET, SO_RCVBUF, (const char *)&space, sizeof(space)) == 0);
+  if (sndbuf >= 0) assert(setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&sndbuf, sizeof(sndbuf)) == 0);
+  struct plain_sends rx = { .fd = s }, plain = { .fd = s, .to = ra }, fiber = { .fd = s, .to = ra };
+  atomic_init(&rx.done, 0);
+  atomic_init(&plain.sent, 0);
+  atomic_init(&plain.refused, 0);
+  atomic_init(&fiber.done, 0);
+  assert(gof_spawn(pending_receive, &rx, 0));
+  assert(gof_spawn(fiber_sends, &fiber, 0));
+  pthread_t threads[PLAIN_THREADS];
+  for (int i = 0; i < PLAIN_THREADS; ++i) assert(pthread_create(&threads[i], NULL, plain_send_thread, &plain) == 0);
+  for (int i = 0; i < PLAIN_THREADS; ++i) assert(pthread_join(threads[i], NULL) == 0);
+  while (!atomic_load(&fiber.done)) gof_yield();
+  int sent = atomic_load(&plain.sent), refused = atomic_load(&plain.refused);
+  assert(sent + refused == PLAIN_THREADS * PLAIN_SENDS);
+  int plain_seen = 0;
+  for (int i = 0; i < sent + PLAIN_SENDS; ++i) {
+    char byte = 0;
+    assert(gof_recvfrom(r, &byte, 1, 0, NULL, NULL, IO_TIMEOUT_MS) == 1 && (byte == 'p' || byte == 'f'));
+    plain_seen += byte == 'p';
+  }
+  char extra;
+  assert(gof_recvfrom(r, &extra, 1, 0, NULL, NULL, 0) == -1 && test_errno() == ETIMEDOUT);
+  assert(plain_seen == sent);
+  assert(atomic_load(&rx.done) == 0);
+  assert(gof_sendto(r, "done", 4, 0, (struct sockaddr *)&sa, sizeof(sa), IO_TIMEOUT_MS) == 4);
+  while (!atomic_load(&rx.done)) gof_yield();
+  printf("plain-thread sends (sndbuf %d): %d sent, %d refused\n", sndbuf, sent, refused);
+  test_close(s);
+  test_close(r);
+}
+
 static void run_tests(void *arg) {
   (void)arg;
 #if !defined(_WIN32) && defined(MSG_DONTWAIT)
   test_nonblock_cache();
 #endif
   test_udp();
+  test_plain_thread_sends(-1);
+#if defined(_WIN32)
+  test_plain_thread_sends(0); /* every send pends */
+#endif
 #if !defined(_WIN32)
   test_rights();
 #endif

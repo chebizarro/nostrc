@@ -6,6 +6,8 @@
 #include "transport/tcp/internal.h"
 #include "blocking_executor.h"
 #include "log.h"
+#include <sodium.h>
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -17,14 +19,25 @@
 #include <sys/un.h>
 #include <unistd.h>
 #define MODULE "tor"
-#define REPLY_WAIT_MS 10000
+#define SEND_WAIT_MS 10000
 #define CONNECT_WAIT_MS 10000
+#define MAX_REPLY 65536         /* one reply's bytes, 650 events read meanwhile included */
+#define MAX_DATA_LINES 1024     /* data lines in one reply */
 #define BACKOFF_CAP_MS 30000u
 #define EVENTS "SETEVENTS STATUS_CLIENT NETWORK_LIVENESS BW"
 static const char *const snapshot_keys[] = {"status/bootstrap-phase", "status/circuit-established", "traffic/read",
     "traffic/written", "network-liveness", "version", "dormant"};
 #define SNAPSHOT_KEYS (sizeof snapshot_keys / sizeof snapshot_keys[0])
-typedef struct reply { int code; char status[256]; char data[8][512]; size_t count; } reply;
+typedef struct reply { int code; char status[512]; char data[8][512]; size_t count; } reply;
+/* What one reply may still spend: its absolute deadline, bytes and data lines. */
+typedef struct budget { uint64_t deadline; size_t bytes, lines; } budget;
+static budget reply_budget(const tor_control *c)
+{ return (budget){fipsd_transport_now_ms() + c->reply_ms, MAX_REPLY, MAX_DATA_LINES}; }
+/* SAFECOOKIE (control-spec 3.24): the port proves it holds the cookie with
+ * HMAC-SHA256(server key, cookie | client nonce | server nonce) before the
+ * client answers with the same MAC under the client key. */
+static const char safecookie_server_key[] = "Tor safe cookie authentication server-to-controller hash";
+static const char safecookie_client_key[] = "Tor safe cookie authentication controller-to-server hash";
 static bool stopped(tor_control *c)
 { return go_channel_is_closed(c->stop) || (c->root && go_context_is_canceled(c->root)); }
 static void control_error(tor_control *c)
@@ -41,7 +54,7 @@ int tor_control_init(tor_control *c, const char *owner, fipsd_transport_stats *s
     else if (!strncmp(auth, "cookie:", 7)) { c->auth = TOR_CONTROL_COOKIE; path = auth + 7; }
     else if (!strncmp(auth, "password:", 9)) {
         c->auth = TOR_CONTROL_PASSWORD;
-        if (strlen(auth + 9) >= sizeof c->password) return -1;
+        if (strlen(auth + 9) >= sizeof c->password || strpbrk(auth + 9, "\r\n")) return -1;
         strcpy(c->password, auth + 9);
     } else return -1;
     if (c->auth == TOR_CONTROL_COOKIE) {
@@ -49,6 +62,7 @@ int tor_control_init(tor_control *c, const char *owner, fipsd_transport_stats *s
         strcpy(c->cookie_path, path);
     }
     c->backoff_ms = backoff_ms ? backoff_ms : 1000; c->stall_ms = stall_ms ? stall_ms : 60000;
+    c->reply_ms = TOR_CONTROL_DEADLINE_MS;
     c->stop = go_channel_create(1); c->done = go_channel_create(1); c->updates = go_channel_create(1);
     if (!c->stop || !c->done || !c->updates) { tor_control_destroy(c); return -1; }
     return 0;
@@ -92,6 +106,13 @@ static int connect_control(tor_control *c)
         if (!stopped(c)) FIPSD_DEBUG(MODULE, "%s: control port %s connect failed: %s", c->owner, c->addr, strerror(e));
         close_session(c); return -1;
     }
+    if (c->auth == TOR_CONTROL_PASSWORD && family != AF_UNIX && !c->clear_warned) {
+        bool loopback = family == AF_INET ?
+            (ntohl(((struct sockaddr_in *)&ss)->sin_addr.s_addr) >> 24) == 127 :
+            IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6 *)&ss)->sin6_addr);
+        if (!loopback) FIPSD_WARN(MODULE, "%s: Tor control port password is sent in clear over non-loopback TCP (%s)", c->owner, c->addr);
+        c->clear_warned = true;
+    }
     return 0;
 }
 static bool send_command(int fd, const char *command)
@@ -99,11 +120,11 @@ static bool send_command(int fd, const char *command)
     char line[1024];
     int n = snprintf(line, sizeof line, "%s\r\n", command);
     if (n <= 0 || (size_t)n >= sizeof line) return false;
-    uint64_t deadline = fipsd_transport_now_ms() + REPLY_WAIT_MS;
-    size_t sent = 0;
+    uint64_t deadline = fipsd_transport_now_ms() + SEND_WAIT_MS;
+    size_t sent = 0; bool ok = true;
     while (sent < (size_t)n) {
         uint64_t now = fipsd_transport_now_ms();
-        if (now >= deadline) return false;
+        if (now >= deadline) { ok = false; break; }
         struct iovec v = {.iov_base = line + sent, .iov_len = (size_t)n - sent};
         struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1};
         int flags = 0;
@@ -111,32 +132,54 @@ static bool send_command(int fd, const char *command)
         flags = MSG_NOSIGNAL;
 #endif
         ssize_t k = gof_sendmsg(fd, &m, flags, (int)(deadline - now));
-        if (k < 0) { if (fipsd_io_errno() == EINTR) continue; return false; }
-        if (!k) return false;
+        if (k < 0) { if (fipsd_io_errno() == EINTR) continue; ok = false; break; }
+        if (!k) { ok = false; break; }
         sent += (size_t)k;
     }
-    return true;
+    sodium_memzero(line, sizeof line); /* AUTHENTICATE carries a password or proof */
+    return ok;
 }
-/* 1 line, 0 EOF, -errno (ETIMEDOUT for the bounded wait, ECANCELED on stop,
- * EPROTO for an overlong line). CR LF and LF line ends both accepted. */
-static int read_line(tor_control *c, int fd, char *line, size_t cap, int timeout_ms)
+/* One line into c->line without its CR LF (or bare LF): 1 line, 0 EOF,
+ * -errno. With a budget the wait ends at its absolute deadline (ETIMEDOUT)
+ * and the line's bytes, terminator included, are charged to it; without one
+ * each receive waits wait_ms (-1: until stop). EPROTO for a line over
+ * TOR_CONTROL_MAX_LINE or the budget's remaining bytes, or holding a NUL;
+ * ECANCELED on stop. */
+static int read_line(tor_control *c, int fd, budget *b, int wait_ms)
 {
     for (;;) {
         char *nl = memchr(c->buf, '\n', c->used);
+        size_t cap = b && b->bytes < sizeof c->buf ? b->bytes : sizeof c->buf;
         if (nl) {
-            size_t n = (size_t)(nl - c->buf);
+            size_t whole = (size_t)(nl - c->buf) + 1, n = whole - 1;
+            if (whole > cap) return -EPROTO;
             if (n && c->buf[n - 1] == '\r') --n;
-            if (n >= cap) return -EPROTO;
-            memcpy(line, c->buf, n); line[n] = 0;
-            size_t drop = (size_t)(nl - c->buf) + 1;
-            memmove(c->buf, c->buf + drop, c->used - drop); c->used -= drop;
+            if (memchr(c->buf, 0, n)) return -EPROTO;
+            memcpy(c->line, c->buf, n); c->line[n] = 0;
+            memmove(c->buf, c->buf + whole, c->used - whole); c->used -= whole;
+            if (b) b->bytes -= whole;
             return 1;
         }
-        if (c->used == sizeof c->buf) return -EPROTO;
-        ssize_t k = gof_recvfrom(fd, c->buf + c->used, sizeof c->buf - c->used, 0, NULL, NULL, timeout_ms);
+        if (c->used >= cap) return -EPROTO; /* no terminator within the cap */
+        int timeout = wait_ms;
+        if (b) {
+            uint64_t now = fipsd_transport_now_ms();
+            if (now >= b->deadline) return -ETIMEDOUT;
+            timeout = b->deadline - now > INT32_MAX ? INT32_MAX : (int)(b->deadline - now);
+        }
+        ssize_t k = gof_recvfrom(fd, c->buf + c->used, sizeof c->buf - c->used, 0, NULL, NULL, timeout);
         if (k < 0) { int e = fipsd_io_errno(); if (e == EINTR) continue; return -e; }
         if (!k) return 0;
         c->used += (size_t)k;
+    }
+}
+/* The dot-encoded body after a "+" line, up to its lone ".", charged to b. */
+static int skip_body(tor_control *c, int fd, budget *b)
+{
+    for (;;) {
+        int rc = read_line(c, fd, b, -1);
+        if (rc <= 0) return rc ? rc : -EPIPE;
+        if (!strcmp(c->line, ".")) return 0;
     }
 }
 static void publish(tor_control *c, const fipsd_tor_monitoring *m)
@@ -217,28 +260,42 @@ static void handle_event(tor_control *c, const char *content)
     } else return;
     observe(c, &m); publish(c, &m);
 }
-/* One complete reply; 650 lines seen meanwhile are dispatched, never lost. */
+static int keep(reply *r, budget *b, const char *s)
+{
+    if (!b->lines) return -EPROTO;
+    --b->lines;
+    if (r->count < 8) snprintf(r->data[r->count++], sizeof r->data[0], "%.*s", (int)sizeof r->data[0] - 1, s);
+    return 0;
+}
+/* One complete reply within one budget (deadline, bytes, data lines); 650
+ * lines seen meanwhile are dispatched, never lost, and charged to it. Any
+ * error leaves the stream out of step: callers retire the connection. */
 static int read_reply(tor_control *c, int fd, reply *r)
 {
     /* Snapshot text is diagnostic and intentionally capped, unlike framing. */
     r->count = 0; r->code = 0; r->status[0] = 0;
+    budget b = reply_budget(c);
     for (;;) {
-        char line[1024];
-        int rc = read_line(c, fd, line, sizeof line, REPLY_WAIT_MS);
+        int rc = read_line(c, fd, &b, -1);
         if (rc <= 0) return rc ? rc : -EPIPE;
+        const char *line = c->line;
         if (strlen(line) < 4 || !isdigit((unsigned char)line[0]) || !isdigit((unsigned char)line[1]) ||
             !isdigit((unsigned char)line[2])) return -EPROTO;
         int code = (line[0] - '0') * 100 + (line[1] - '0') * 10 + (line[2] - '0');
         char sep = line[3]; const char *content = line + 4;
-        if (code == 650) { if (sep == ' ' || sep == '-' || sep == '+') handle_event(c, content); continue; }
+        if (sep != ' ' && sep != '-' && sep != '+') return -EPROTO;
+        if (code == 650) {
+            handle_event(c, content);
+            if (sep == '+' && (rc = skip_body(c, fd, &b)) < 0) return rc;
+            continue;
+        }
         if (sep == ' ') { r->code = code; snprintf(r->status, sizeof r->status, "%.*s", (int)sizeof r->status - 1, content); return 0; }
-        if (sep != '-' && sep != '+') return -EPROTO;
-        if (r->count < 8) snprintf(r->data[r->count++], sizeof r->data[0], "%.*s", (int)sizeof r->data[0] - 1, content);
+        if ((rc = keep(r, &b, content)) < 0) return rc;
         if (sep == '+') for (;;) { /* dot-terminated body; kept only if room */
-            rc = read_line(c, fd, line, sizeof line, REPLY_WAIT_MS);
+            rc = read_line(c, fd, &b, -1);
             if (rc <= 0) return rc ? rc : -EPIPE;
-            if (!strcmp(line, ".")) break;
-            if (r->count < 8) snprintf(r->data[r->count++], sizeof r->data[0], "%.*s", (int)sizeof r->data[0] - 1, line[0] == '.' ? line + 1 : line);
+            if (!strcmp(c->line, ".")) break;
+            if ((rc = keep(r, &b, c->line[0] == '.' ? c->line + 1 : c->line)) < 0) return rc;
         }
     }
 }
@@ -252,32 +309,101 @@ static void *read_cookie(void *arg)
     if (ferror(f)) r->error = errno ? errno : EIO;
     fclose(f); return NULL;
 }
+static void safecookie_mac(const char *key, const uint8_t cookie[32], const uint8_t client_nonce[32],
+    const uint8_t server_nonce[32], uint8_t out[32])
+{
+    crypto_auth_hmacsha256_state s;
+    crypto_auth_hmacsha256_init(&s, (const unsigned char *)key, strlen(key));
+    crypto_auth_hmacsha256_update(&s, cookie, 32);
+    crypto_auth_hmacsha256_update(&s, client_nonce, 32);
+    crypto_auth_hmacsha256_update(&s, server_nonce, 32);
+    crypto_auth_hmacsha256_final(&s, out);
+    sodium_memzero(&s, sizeof s);
+}
+static bool hex32(const char *s, size_t len, uint8_t out[32])
+{
+    size_t n = 0;
+    return len == 64 && sodium_hex2bin(out, 32, s, len, NULL, &n, NULL) == 0 && n == 32;
+}
+/* "AUTHCHALLENGE SERVERHASH=<64 hex> SERVERNONCE=<64 hex>": other words are
+ * ignored, a malformed hash or nonce refuses the reply. */
+static bool parse_authchallenge(const char *s, uint8_t hash[32], uint8_t nonce[32])
+{
+    if (strncmp(s, "AUTHCHALLENGE", 13) || (s[13] && s[13] != ' ')) return false;
+    bool have_hash = false, have_nonce = false;
+    for (const char *w = s + 13; *w;) {
+        if (*w == ' ') { ++w; continue; }
+        size_t len = strcspn(w, " ");
+        if (!strncmp(w, "SERVERHASH=", 11)) { if (!hex32(w + 11, len - 11, hash)) return false; have_hash = true; }
+        else if (!strncmp(w, "SERVERNONCE=", 12)) { if (!hex32(w + 12, len - 12, nonce)) return false; have_nonce = true; }
+        w += len;
+    }
+    return have_hash && have_nonce;
+}
+/* Send command and require a 250; a refusal is logged with the port's text
+ * only, never the command (it holds the password or the cookie proof). */
+static int exchange(tor_control *c, int fd, const char *command, const char *what, reply *r)
+{
+    if (!send_command(fd, command)) return -1;
+    int rc = read_reply(c, fd, r);
+    if (rc < 0) return rc;
+    if (r->code != 250) { FIPSD_WARN(MODULE, "%s: control port %s refused: %d %s", c->owner, what, r->code, r->status); return -1; }
+    return 0;
+}
+/* SAFECOOKIE: a fresh client nonce, then the port's SERVERHASH must verify
+ * (constant time) against the cookie before anything derived from the
+ * cookie is sent. There is no fallback to plain COOKIE: that would hand the
+ * cookie to whatever answered on the control address. */
+static int authenticate_safecookie(tor_control *c, int fd, const uint8_t cookie[32])
+{
+    uint8_t client_nonce[32], server_nonce[32], server_hash[32], expect[32], proof[32];
+    char command[160], hex[65]; reply r; int rc = -1;
+    randombytes_buf(client_nonce, sizeof client_nonce);
+    sodium_bin2hex(hex, sizeof hex, client_nonce, sizeof client_nonce);
+    snprintf(command, sizeof command, "AUTHCHALLENGE SAFECOOKIE %s", hex);
+    if ((rc = exchange(c, fd, command, "AUTHCHALLENGE SAFECOOKIE", &r)) != 0) goto out;
+    rc = -1;
+    if (!parse_authchallenge(r.status, server_hash, server_nonce)) {
+        FIPSD_WARN(MODULE, "%s: control port sent a malformed AUTHCHALLENGE reply", c->owner); goto out;
+    }
+    safecookie_mac(safecookie_server_key, cookie, client_nonce, server_nonce, expect);
+    if (sodium_memcmp(expect, server_hash, sizeof expect) != 0) {
+        FIPSD_WARN(MODULE, "%s: control port did not prove it holds the cookie (SERVERHASH mismatch)", c->owner); goto out;
+    }
+    safecookie_mac(safecookie_client_key, cookie, client_nonce, server_nonce, proof);
+    sodium_bin2hex(command + 13, sizeof command - 13, proof, sizeof proof);
+    memcpy(command, "AUTHENTICATE ", 13);
+    rc = exchange(c, fd, command, "AUTHENTICATE", &r);
+out:
+    sodium_memzero(expect, sizeof expect); sodium_memzero(proof, sizeof proof);
+    sodium_memzero(command, sizeof command);
+    return rc;
+}
 static int authenticate(tor_control *c, int fd)
 {
-    char command[600];
+    reply r; int rc;
     if (c->auth == TOR_CONTROL_COOKIE) {
-        cookie_read r = {.path = c->cookie_path};
-        go_blocking_submit(read_cookie, &r);
-        if (r.error) { FIPSD_WARN(MODULE, "%s: failed to read cookie file '%s': %s", c->owner, c->cookie_path, strerror(r.error)); return -1; }
-        if (r.n != 32) { FIPSD_WARN(MODULE, "%s: cookie file '%s' has %zu bytes, expected 32", c->owner, c->cookie_path, r.n); return -1; }
-        static const char hex[] = "0123456789abcdef";
-        char *p = command + snprintf(command, sizeof command, "AUTHENTICATE ");
-        for (size_t i = 0; i < 32; ++i) { *p++ = hex[r.bytes[i] >> 4]; *p++ = hex[r.bytes[i] & 15]; }
-        *p = 0;
-    } else {
-        char *p = command + snprintf(command, sizeof command, "AUTHENTICATE \"");
-        for (const char *s = c->password; *s && p < command + sizeof command - 4; ++s) {
-            if (*s == '\\' || *s == '"') *p++ = '\\';
-            *p++ = *s;
-        }
-        *p++ = '"'; *p = 0;
+        cookie_read cr = {.path = c->cookie_path};
+        go_blocking_submit(read_cookie, &cr);
+        if (cr.error) FIPSD_WARN(MODULE, "%s: failed to read cookie file '%s': %s", c->owner, c->cookie_path, strerror(cr.error));
+        else if (cr.n != 32) FIPSD_WARN(MODULE, "%s: cookie file '%s' has %s32 bytes, expected 32", c->owner, c->cookie_path, cr.n > 32 ? "more than " : "fewer than ");
+        rc = cr.error || cr.n != 32 ? -1 : authenticate_safecookie(c, fd, cr.bytes);
+        sodium_memzero(cr.bytes, sizeof cr.bytes);
+        return rc;
     }
-    reply r;
-    if (!send_command(fd, command)) return -1;
-    int rc = read_reply(c, fd, &r);
-    if (rc < 0) return rc;
-    if (r.code != 250) { FIPSD_WARN(MODULE, "%s: control port AUTHENTICATE failed: %d %s", c->owner, r.code, r.status); return -1; }
-    return 0;
+    /* Refused before anything is built: a CR or LF would end the line and
+     * run the rest as a second control command (init refuses it too). */
+    if (strpbrk(c->password, "\r\n")) { FIPSD_WARN(MODULE, "%s: control_auth password contains a line break", c->owner); return -1; }
+    char command[600];
+    char *p = command + snprintf(command, sizeof command, "AUTHENTICATE \"");
+    for (const char *s = c->password; *s && p < command + sizeof command - 4; ++s) {
+        if (*s == '\\' || *s == '"') *p++ = '\\';
+        *p++ = *s;
+    }
+    *p++ = '"'; *p = 0;
+    rc = exchange(c, fd, command, "AUTHENTICATE", &r);
+    sodium_memzero(command, sizeof command);
+    return rc;
 }
 static void apply_value(fipsd_tor_monitoring *m, const char *line)
 {
@@ -351,8 +477,7 @@ static void session_run(tor_control *c)
             uint64_t now = fipsd_transport_now_ms(), until = c->started_ms + c->stall_ms;
             timeout = now >= until ? 0 : (int)(until - now > INT32_MAX ? INT32_MAX : until - now);
         }
-        char line[1024];
-        int rc = read_line(c, fd, line, sizeof line, timeout);
+        int rc = read_line(c, fd, NULL, timeout);
         if (rc == -ETIMEDOUT) { /* the one bounded wait: upstream's 60 s stall check */
             fipsd_tor_monitoring m; bool has;
             nsync_mu_lock(&c->mu); has = c->has_info; m = c->info; nsync_mu_unlock(&c->mu);
@@ -360,7 +485,13 @@ static void session_run(tor_control *c)
             continue;
         }
         if (rc <= 0) return;
-        if (strlen(line) >= 4 && !strncmp(line, "650", 3)) handle_event(c, line + 4);
+        if (strlen(c->line) >= 4 && !strncmp(c->line, "650", 3)) {
+            bool body = c->line[3] == '+';
+            handle_event(c, c->line + 4);
+            /* A multi-line event's dot body is one bounded reply of its own. */
+            budget b = reply_budget(c);
+            if (body && skip_body(c, fd, &b) < 0) return;
+        }
         if (c->refresh) { c->refresh = false; if (refresh_info(c, fd) != 0) return; }
     }
 }

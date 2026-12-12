@@ -9,7 +9,12 @@
  * false, as upstream). It publishes `_fips._udp.local.` (or
  * `node.rendezvous.lan.service_type`) for this node on every up,
  * non-loopback interface, with the bound port of the lowest-id UDP transport
- * in the SRV record, and browses for the same service type. Discovered peers
+ * that accepts inbound handshakes in the SRV record and only the address
+ * families that transport's socket receives in the A/AAAA records (upstream
+ * 9e3f0e30, cc54849d), and browses for the same service type. With UDP bound
+ * but none accepting it browses only, its responder silent; a change of the
+ * advertised binding's families, or no accepting binding left, withdraws the
+ * advert with goodbyes before a new one is probed. Discovered peers
  * pass upstream's advert checks (mdns/advert.h), the on-link and known-label
  * checks and the pending-candidate bounds (mdns/lan.h), then enter the dial
  * path the Nostr rendezvous uses: fipsd_node_handlers_learn_identity and
@@ -31,6 +36,8 @@
  * are each a deadline. Two receive fibers (IPv4 224.0.0.251:5353, IPv6
  * [ff02::fb]:5353, multicast loop on so nodes on one host see each other)
  * hand datagrams over a bounded channel; a full channel drops datagrams.
+ * One engine turn handles at most FIPSD_MDNS_RX_BATCH queued datagrams, then
+ * the work they made due (replies included) is sent.
  * Stop sends goodbyes for every record, cancels the receivers, waits for
  * them and closes the sockets. */
 #include "runtime.h"
@@ -41,6 +48,7 @@
 #include <swap.h>
 #include <sys/socket.h>
 
+#define FIPSD_MDNS_RX_BATCH 32u
 typedef struct fipsd_mdns_service fipsd_mdns_service;
 /* Before the runtime starts (it watches the UDP transports' binds). */
 fipsd_mdns_service *fipsd_mdns_service_create(GoSwap *configs, fipsd_node *node, fipsd_node_handlers *handlers);
@@ -76,11 +84,14 @@ typedef struct fipsd_mdns_io {
 /* Test and embedding seams, before the runtime starts. */
 void fipsd_mdns_service_set_io(fipsd_mdns_service *s, const fipsd_mdns_io *io);
 typedef enum fipsd_mdns_event_kind {
-    FIPSD_MDNS_EVENT_STARTED,     /* announcing began: addr.port is the advertised port */
+    FIPSD_MDNS_EVENT_STARTED,     /* browsing began: addr.port is the advertised port, 0 when browsing
+                                   * only; reason the advert's families ("ipv4", "ipv6", "ipv4 ipv6",
+                                   * "browse-only") */
     FIPSD_MDNS_EVENT_DISCOVERED,  /* an advert passed the browser's checks (upstream LanEvent::Discovered) */
     FIPSD_MDNS_EVENT_SKIPPED,     /* a resolved advert or address was refused; reason says why */
     FIPSD_MDNS_EVENT_DIALLED,     /* a held pair was handed to the dial path */
-    FIPSD_MDNS_EVENT_REMOVED      /* a resolved service stopped resolving (goodbye or expiry) */
+    FIPSD_MDNS_EVENT_REMOVED,     /* a resolved service stopped resolving (goodbye or expiry) */
+    FIPSD_MDNS_EVENT_ADVERTISED   /* the advert changed after STARTED: addr.port and reason as there */
 } fipsd_mdns_event_kind;
 typedef struct fipsd_mdns_event {
     fipsd_mdns_event_kind kind;

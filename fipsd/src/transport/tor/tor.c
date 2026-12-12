@@ -134,8 +134,9 @@ fipsd_transport *fipsd_tor_create(fips_transport_id id, const char *name, const 
             x->has_control = true; x->config.control_addr = x->control_addr;
             x->config.control_auth = x->control_auth; x->config.cookie_path = x->cookie_path;
         } else if (mode == TOR_MODE_CONTROL_PORT) { fipsd_tcp_destroy(x->tcp); free(x); return NULL; }
-        else FIPSD_WARN(MODULE, "%s: Tor control auth config error ('%s'); monitoring disabled", name,
-            c->control_auth ? c->control_auth : "");
+        /* Never quote control_auth: it may hold a (mistyped) password. */
+        else FIPSD_WARN(MODULE, "%s: Tor control auth config error (expected cookie, cookie:<path> or "
+            "password:<secret> without CR/LF); monitoring disabled", name);
     }
     atomic_init(&x->advertisable, false);
     if (!(x->advert = go_channel_create(1))) {

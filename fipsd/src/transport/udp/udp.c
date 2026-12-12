@@ -39,6 +39,7 @@ static void unbind_instance(void *arg, uint64_t generation)
         fipsd_udp_socket_close(peers[i]);
     }
     fipsd_udp_socket_close(listener); gate_unlock(u);
+    for (size_t i = 0; i < u->bound_watcher_count; ++i) (void)go_channel_try_send(u->bound_watchers[i], &u->transport);
 }
 static int start_async(fipsd_transport *t, fipsd_runtime *rt, const fipsd_node_context *node, GoChannel *events)
 {
@@ -306,19 +307,18 @@ static bool local_addr(const fipsd_transport *t, fips_transport_addr *out)
 /* send_frame is safe on any thread for a numeric peer: its state is under
  * u->mu, socket leases hold descriptors open, and the zero-timeout sendmsg
  * never parks. A hostname may need a blocking lookup: dispatcher only. On
- * Windows the fiber socket layer issues overlapped I/O: dispatcher only, as
- * upstream spawns no encrypt workers there. */
+ * Windows a plain thread's overlapped send completes inline, or pends and is
+ * cancelled at once, the caller waiting only for its completion packet
+ * (libgo io_win32.c run_op; GoFiberIoDatagramTest covers it with every send
+ * pending), so the crypto workers send there too, where upstream spawns no
+ * encrypt workers at all (nostrc-akn6b). */
 static bool send_concurrent(const fipsd_transport *t, const fips_transport_addr *to)
 {
     (void)t;
-#if defined(_WIN32)
-    (void)to; return false;
-#else
     char text[257]; fipsd_udp_endpoint numeric;
     if (!to || !to->len || to->len >= sizeof text || memchr(to->bytes, 0, to->len)) return false;
     memcpy(text, to->bytes, to->len); text[to->len] = 0;
     return fipsd_udp_endpoint_numeric(text, &numeric);
-#endif
 }
 static const fipsd_transport_ops ops = {.local_addr = local_addr, .start_async = start_async, .stop = stop,
     .state = fipsd_transport_shared_state, .mtu = mtu, .send = send_frame, .discover = discover,
@@ -369,6 +369,12 @@ bool fipsd_udp_address(fipsd_transport *t, fips_transport_addr *out)
     udp_instance *u = t->user; udp_mu_lock(&u->mu);
     bool ok = u->listener && fipsd_udp_endpoint_addr(&u->listener->local, out);
     udp_mu_unlock(&u->mu); return ok;
+}
+bool fipsd_udp_only_v6(fipsd_transport *t)
+{
+    udp_instance *u = t->user; udp_mu_lock(&u->mu);
+    bool only = u->listener && fipsd_udp_socket_only_v6(u->listener->fd, u->listener->local.address.ss_family);
+    udp_mu_unlock(&u->mu); return only;
 }
 GoChannel *fipsd_udp_bound(fipsd_transport *t) { return ((udp_instance *)t->user)->bound; }
 int fipsd_udp_watch_bound(fipsd_transport *t, GoChannel *ch)

@@ -10,9 +10,13 @@ node:
   identity:
     # By default a new ephemeral keypair is generated on each start.
     # Uncomment persistent to keep the same identity across restarts;
-    # or set an explicit key (overrides persistent).
+    # on first start a keypair is saved to fips.key/fips.pub next to
+    # this config file (mode 0600/0644).
     # persistent: true
-    # nsec: "nsec1..."
+    #
+    # To use a key of your own, put it alone in fips.key (mode 0600)
+    # and uncomment persistent above, before the first start. This file
+    # never holds the key: a node.identity.nsec setting is refused.
 
   # Unix control socket for fipsctl. Without socket_path the daemon uses
   # /run/fips/control.sock (systemd's RuntimeDirectory=fips, group fips, 0770).

@@ -1149,3 +1149,28 @@ nostrc_describe_test(FipsdProbeCancelXkTest OWNER fipsd TARGETS fipsd_probe_canc
 
 # libfipsnode, the embedded node library (nostrc-n64iq.7/.8). The same in windows.cmake.
 include("${CMAKE_CURRENT_LIST_DIR}/fipsnode.cmake")
+
+# Tor control client against an untrusted port (nostrc-5xicx): SAFECOOKIE
+# proof/refusal, CR/LF password refusal, bounded and deadlined replies.
+fipsd_unit_test(fipsd_tor_control_test test_tor_control.c)
+target_sources(fipsd_tor_control_test PRIVATE torctl_fixture.c)
+add_dependencies(fipsd_tests fipsd_tor_control_test)
+add_test(NAME FipsdTorControlTest COMMAND fipsd_tor_control_test)
+set_tests_properties(FipsdTorControlTest PROPERTIES TIMEOUT 120 LABELS "fips;transport" ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdTorControlTest OWNER fipsd TARGETS fipsd_tor_control_test)
+# Persistent identity from fips.key beside the loaded config (nostrc-z5fxs):
+# nsec refusal in loaded files, generation/reuse, ephemeral refusal beside a
+# key, fail-closed key checks, no key material in logs.
+fipsd_unit_test(fipsd_key_file_test test_key_file.c)
+add_dependencies(fipsd_tests fipsd_key_file_test)
+add_test(NAME FipsdKeyFileTest COMMAND fipsd_key_file_test)
+set_tests_properties(FipsdKeyFileTest PROPERTIES TIMEOUT 60 LABELS "fips;unit;config" ENVIRONMENT "FIPSD_WORKERS=1")
+nostrc_describe_test(FipsdKeyFileTest OWNER fipsd TARGETS fipsd_key_file_test)
+
+# mDNS advert posture and families (nostrc-ai6eh; upstream 9e3f0e30, cc54849d).
+fipsd_unit_test(fipsd_mdns_advert_test test_mdns_advert.c)
+target_compile_definitions(fipsd_mdns_advert_test PRIVATE FIPSD_TEST_UDP=1)
+add_dependencies(fipsd_tests fipsd_mdns_advert_test)
+add_test(NAME FipsdMdnsAdvertTest COMMAND fipsd_mdns_advert_test)
+set_tests_properties(FipsdMdnsAdvertTest PROPERTIES TIMEOUT 120 LABELS "fips;node;mdns")
+nostrc_describe_test(FipsdMdnsAdvertTest OWNER fipsd TARGETS fipsd_mdns_advert_test)

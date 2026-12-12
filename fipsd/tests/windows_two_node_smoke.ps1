@@ -117,10 +117,13 @@ New-Item -ItemType Directory $WorkDir | Out-Null
 foreach ($n in $nodes) {
     if (Get-NetAdapter -Name $n.Tun -IncludeHidden -ErrorAction SilentlyContinue) { Write-Output "FAIL: an adapter named $($n.Tun) already exists"; exit 1 }
     $peer = if ($n -eq $A) { $B } else { $A }
-    $n.Config = Join-Path $WorkDir "$($n.Name).yaml"; $n.Log = Join-Path $WorkDir "$($n.Name).log"
+    # Each node's key lives only in fips.key beside its own config (nostrc-z5fxs).
+    $dir = Join-Path $WorkDir $n.Name; New-Item -ItemType Directory $dir | Out-Null
+    Set-Content -Encoding ascii -LiteralPath (Join-Path $dir 'fips.key') -Value $n.Nsec
+    $n.Config = Join-Path $dir 'fips.yaml'; $n.Log = Join-Path $WorkDir "$($n.Name).log"
     @"
 node:
-  identity: {nsec: '$($n.Nsec)', persistent: false}
+  identity: {persistent: true}
   control: {enabled: false}
 tun: {enabled: true, name: $($n.Tun)}
 dns: {enabled: false}

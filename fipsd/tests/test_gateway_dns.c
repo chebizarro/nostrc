@@ -2,7 +2,9 @@
  * and tests/dns.rs: what each datagram gets (screened by the daemon's codec),
  * what reaches the upstream and what comes back, which pool events a query
  * mints, the startup probe, the listener and the serve loop's mesh filter.
- * The upstream is a fake on [::1] answering from a script on its own thread. */
+ * The upstream is a fake on [::1] answering from a script on its own thread,
+ * or a held one that answers each query only when the test says, in the
+ * order the test chooses. */
 #include "test_gateway.h"
 #include "gateway/dns.h"
 #include <arpa/inet.h>
@@ -166,13 +168,83 @@ static size_t garbage_then_answer_script(void *ctx, const uint8_t *q, size_t qle
     return 0;
 }
 
+/* ---- the held upstream ------------------------------------------------------ */
+/* Records every query and answers one only when the test says. */
+#define HELD_MAX 80
+typedef struct held {
+    int fd, wake[2];
+    struct sockaddr_in6 addr;
+    pthread_t thread;
+    nsync_mu mu; nsync_cv cv;
+    size_t n; /* under mu */
+    struct { uint8_t q[512]; size_t len; struct sockaddr_in6 src; } got[HELD_MAX];
+} held;
+static void *held_thread(void *arg)
+{
+    held *h = arg;
+    uint8_t buf[4096];
+    for (;;) {
+        struct pollfd p[2] = {{.fd = h->fd, .events = POLLIN}, {.fd = h->wake[0], .events = POLLIN}};
+        if (poll(p, 2, -1) < 0) continue;
+        if (p[1].revents) break;
+        struct sockaddr_in6 src; socklen_t slen = sizeof src;
+        ssize_t n = recvfrom(h->fd, buf, sizeof buf, 0, (struct sockaddr *)&src, &slen);
+        if (n <= 0 || (size_t)n > sizeof h->got[0].q) continue;
+        nsync_mu_lock(&h->mu);
+        if (h->n < HELD_MAX) { memcpy(h->got[h->n].q, buf, (size_t)n); h->got[h->n].len = (size_t)n; h->got[h->n].src = src; }
+        h->n++;
+        nsync_cv_broadcast(&h->cv);
+        nsync_mu_unlock(&h->mu);
+    }
+    return NULL;
+}
+static void held_start(held *h)
+{
+    memset(h, 0, sizeof *h);
+    h->fd = bound_v6_socket(&h->addr);
+    CHECK(pipe(h->wake) == 0);
+    nsync_mu_init(&h->mu); nsync_cv_init(&h->cv);
+    CHECK(pthread_create(&h->thread, NULL, held_thread, h) == 0);
+}
+static size_t held_count(held *h) { nsync_mu_lock(&h->mu); size_t n = h->n; nsync_mu_unlock(&h->mu); return n; }
+static void held_await(held *h, size_t n)
+{
+    nsync_mu_lock(&h->mu);
+    while (h->n < n) nsync_cv_wait(&h->cv, &h->mu);
+    nsync_mu_unlock(&h->mu);
+}
+/* Answer the held query for name with rcode and, when given, addr. The
+ * queries reach the upstream in whatever order their tasks run, so each is
+ * found by its name. */
+static void held_reply(held *h, const char *name, uint8_t rcode, const char *addr)
+{
+    uint8_t wire[256], out[1024];
+    size_t wlen = wire_name(name, wire);
+    nsync_mu_lock(&h->mu);
+    size_t i = 0;
+    while (i < h->n && i < HELD_MAX && !(h->got[i].len >= 12 + wlen && memcmp(h->got[i].q + 12, wire, wlen) == 0)) ++i;
+    CHECKM(i < h->n && i < HELD_MAX, "no query for %s reached the upstream", name);
+    size_t len = upstream_answer(h->got[i].q, h->got[i].len, rcode, addr, out);
+    struct sockaddr_in6 src = h->got[i].src;
+    nsync_mu_unlock(&h->mu);
+    CHECK(sendto(h->fd, out, len, 0, (struct sockaddr *)&src, sizeof src) == (ssize_t)len);
+}
+static void held_answer(held *h, const char *name, const char *addr) { held_reply(h, name, 0, addr); }
+static void held_stop(held *h)
+{
+    CHECK(write(h->wake[1], "x", 1) == 1);
+    pthread_join(h->thread, NULL);
+    close(h->fd); close(h->wake[0]); close(h->wake[1]);
+}
+
 /* ---- the resolver under test ------------------------------------------------ */
-typedef struct sink { nsync_mu mu; fipsd_gw_pool_event events[16]; size_t n; } sink;
+#define SINK_MAX 160
+typedef struct sink { nsync_mu mu; fipsd_gw_pool_event events[SINK_MAX]; size_t n; } sink;
 static int emit(void *user, const fipsd_gw_pool_event *e)
 {
     sink *s = user;
     nsync_mu_lock(&s->mu);
-    CHECK(s->n < 16); s->events[s->n++] = *e;
+    CHECK(s->n < SINK_MAX); s->events[s->n++] = *e;
     nsync_mu_unlock(&s->mu);
     return 0;
 }
@@ -801,6 +873,177 @@ static void a_lan_query_on_a_wildcard_listener_is_still_answered_with_a_pool_add
     gw_free(&g);
 }
 
+/* ---- .fips queries on tasks of their own (upstream 61e94307) ------------------ */
+/* A held query waits far beyond the test, so only a reply made without it
+ * can arrive while it is held. */
+#define HELD_UPSTREAM_TIMEOUT_MS 60000u
+static void gw_init_held(gw *g, held *h) { gw_init(g, &h->addr); g->r.upstream_timeout_ms = HELD_UPSTREAM_TIMEOUT_MS; }
+static void a_fips_query_held_by_the_upstream_does_not_hold_up_a_non_fips_query(void)
+{
+    held h; held_start(&h);
+    gw g; gw_init_held(&g, &h);
+    served v; serve_start(&v, &g, "[::1]:0", "fipsgw-absent0");
+    uint8_t q[512], r[1024]; size_t qlen = aaaa_query(0x7001, "slow.fips", q);
+    int c1 = client_socket(), c2 = client_socket();
+    send_to(&v, c1, q, qlen);
+    held_await(&h, 1);
+    qlen = aaaa_query(0x7002, "example.com", q);
+    send_to(&v, c2, q, qlen);
+    size_t n = await_reply(c2, r);
+    CHECKM(n && word(r, 0) == 0x7002 && rcode_of(r) == FIPSD_DNS_RCODE_REFUSED, "the non-.fips query waited on the held one");
+    held_answer(&h, "slow.fips", "fd00::1");
+    n = await_reply(c1, r);
+    CHECKM(n && word(r, 0) == 0x7001, "the held query was not answered once the upstream answered");
+    pool_address(r, n);
+    close(c1); close(c2); serve_stop(&v); held_stop(&h);
+    CHECK(g.events.n == 1);
+    gw_free(&g);
+}
+static void each_fips_query_is_answered_when_the_upstream_answers_it_whatever_the_order(void)
+{
+    held h; held_start(&h);
+    gw g; gw_init_held(&g, &h);
+    served v; serve_start(&v, &g, "[::1]:0", "fipsgw-absent0");
+    uint8_t q[512], r[1024];
+    int c = client_socket();
+    size_t qlen = aaaa_query(0x7101, "first.fips", q); send_to(&v, c, q, qlen);
+    qlen = aaaa_query(0x7102, "second.fips", q); send_to(&v, c, q, qlen);
+    held_await(&h, 2);
+    held_answer(&h, "second.fips", "fd00::2:0");
+    size_t n = await_reply(c, r);
+    CHECKM(n && word(r, 0) == 0x7102, "the second query's answer waited on the first: id %04x", n ? word(r, 0) : 0);
+    struct in6_addr second = pool_address(r, n);
+    CHECKM(pending_reply(c, r) == 0, "the first query was answered before its upstream answer");
+    held_answer(&h, "first.fips", "fd00::1:0");
+    n = await_reply(c, r);
+    CHECKM(n && word(r, 0) == 0x7101, "the first query was not answered");
+    struct in6_addr first = pool_address(r, n);
+    CHECK(memcmp(&first, &second, sizeof first) != 0);
+    close(c); serve_stop(&v); held_stop(&h);
+    CHECK(g.events.n == 2);
+    gw_free(&g);
+}
+static void a_fips_query_beyond_the_limit_in_flight_is_answered_servfail_at_once_and_never_forwarded(void)
+{
+    held h; held_start(&h);
+    gw g; gw_init_held(&g, &h);
+    served v; serve_start(&v, &g, "[::1]:0", "fipsgw-absent0");
+    CHECK(FIPSD_GW_DNS_MAX_QUERIES + 1 < HELD_MAX);
+    uint8_t q[512], r[1024]; char name[32];
+    int c = client_socket();
+    for (unsigned i = 0; i < FIPSD_GW_DNS_MAX_QUERIES; ++i) {
+        snprintf(name, sizeof name, "q%u.fips", i);
+        size_t qlen = aaaa_query((uint16_t)(0x7200 + i), name, q); send_to(&v, c, q, qlen);
+    }
+    held_await(&h, FIPSD_GW_DNS_MAX_QUERIES);
+    size_t qlen = aaaa_query(0x7300, "over.fips", q); send_to(&v, c, q, qlen);
+    size_t n = await_reply(c, r);
+    CHECKM(n && word(r, 0) == 0x7300 && rcode_of(r) == FIPSD_DNS_RCODE_SERVFAIL, "the query over the limit was not refused at once");
+    CHECKM(held_count(&h) == FIPSD_GW_DNS_MAX_QUERIES, "the query over the limit reached the upstream");
+    /* NXDOMAIN, so the answers mint no mappings and spend none of the
+     * pool's new-mapping burst. */
+    for (unsigned i = 0; i < FIPSD_GW_DNS_MAX_QUERIES; ++i) {
+        snprintf(name, sizeof name, "q%u.fips", i);
+        held_reply(&h, name, FIPSD_DNS_RCODE_NXDOMAIN, NULL);
+    }
+    bool seen[FIPSD_GW_DNS_MAX_QUERIES] = {false};
+    for (unsigned k = 0; k < FIPSD_GW_DNS_MAX_QUERIES; ++k) {
+        n = await_reply(c, r);
+        CHECKM(n, "reply %u of %u never came", k, FIPSD_GW_DNS_MAX_QUERIES);
+        unsigned i = (unsigned)(word(r, 0) - 0x7200);
+        CHECKM(i < FIPSD_GW_DNS_MAX_QUERIES && !seen[i], "unexpected reply id %04x", word(r, 0));
+        CHECKM(rcode_of(r) == FIPSD_DNS_RCODE_NXDOMAIN, "reply %04x has rcode %u", word(r, 0), rcode_of(r));
+        seen[i] = true;
+    }
+    /* Every slot is given back before its answer is reported. */
+    await_seen(&v, FIPSD_GW_DNS_MAX_QUERIES + 1u);
+    qlen = aaaa_query(0x7301, "again.fips", q); send_to(&v, c, q, qlen);
+    held_await(&h, FIPSD_GW_DNS_MAX_QUERIES + 1u);
+    held_answer(&h, "again.fips", "fd00::ffff:0");
+    n = await_reply(c, r);
+    CHECKM(n && word(r, 0) == 0x7301, "a slot freed by an answer was not reused");
+    pool_address(r, n);
+    close(c); serve_stop(&v); held_stop(&h);
+    gw_free(&g);
+}
+typedef struct stopper { served *v; pthread_t t; nsync_mu mu; nsync_cv cv; bool returned; bool aborting; } stopper;
+static void *stop_thread(void *arg)
+{
+    stopper *k = arg;
+    if (k->aborting) fipsd_gw_dns_server_abort(&k->v->s); else fipsd_gw_dns_server_stop(&k->v->s);
+    int c = socket(AF_INET6, SOCK_DGRAM, 0);
+    (void)sendto(c, "x", 1, 0, (struct sockaddr *)&k->v->addr, sizeof k->v->addr);
+    close(c);
+    pthread_join(k->v->t, NULL);
+    nsync_mu_lock(&k->mu); k->returned = true; nsync_cv_broadcast(&k->cv); nsync_mu_unlock(&k->mu);
+    return NULL;
+}
+static void stopper_start(stopper *k, served *v, bool aborting)
+{
+    memset(k, 0, sizeof *k); k->v = v; k->aborting = aborting;
+    nsync_mu_init(&k->mu); nsync_cv_init(&k->cv);
+    CHECK(pthread_create(&k->t, NULL, stop_thread, k) == 0);
+}
+/* Whether serve returned within ms. */
+static bool stopper_returned_within(stopper *k, unsigned ms)
+{
+    nsync_time deadline = nsync_time_add(nsync_time_now(), nsync_time_ms(ms));
+    nsync_mu_lock(&k->mu);
+    while (!k->returned && nsync_cv_wait_with_deadline(&k->cv, &k->mu, deadline, NULL) == 0) {}
+    bool returned = k->returned;
+    nsync_mu_unlock(&k->mu);
+    return returned;
+}
+static void a_stop_waits_for_the_fips_query_in_flight_and_its_client_is_answered(void)
+{
+    held h; held_start(&h);
+    gw g; gw_init_held(&g, &h);
+    served v; serve_start(&v, &g, "[::1]:0", "fipsgw-absent0");
+    uint8_t q[512], r[1024]; size_t qlen = aaaa_query(0x7401, "slow.fips", q);
+    int c = client_socket();
+    send_to(&v, c, q, qlen);
+    held_await(&h, 1);
+    stopper k; stopper_start(&k, &v, false);
+    /* A negative check: a serve that did not wait returns at once. */
+    CHECKM(!stopper_returned_within(&k, 300), "serve returned with a query in flight");
+    held_answer(&h, "slow.fips", "fd00::1");
+    size_t n = await_reply(c, r);
+    CHECKM(n && word(r, 0) == 0x7401, "the query in flight at the stop was not answered");
+    pool_address(r, n);
+    CHECK(stopper_returned_within(&k, 10000));
+    pthread_join(k.t, NULL);
+    CHECK(v.rc == 0);
+    close(v.s.fd); close(c); held_stop(&h);
+    gw_free(&g);
+}
+static void an_abort_answers_every_fips_query_in_flight_servfail_and_serve_returns(void)
+{
+    held h; held_start(&h);
+    gw g; gw_init_held(&g, &h);
+    served v; serve_start(&v, &g, "[::1]:0", "fipsgw-absent0");
+    uint8_t q[512], r[1024];
+    int c = client_socket();
+    size_t qlen = aaaa_query(0x7501, "slow.fips", q); send_to(&v, c, q, qlen);
+    qlen = aaaa_query(0x7502, "slower.fips", q); send_to(&v, c, q, qlen);
+    held_await(&h, 2);
+    stopper k; stopper_start(&k, &v, true);
+    /* Far below the held upstream's timeout: only the cancellation ends them. */
+    CHECKM(stopper_returned_within(&k, 10000), "an abort did not end the queries in flight");
+    pthread_join(k.t, NULL);
+    CHECK(v.rc == 0);
+    unsigned got = 0;
+    for (int i = 0; i < 2; ++i) {
+        size_t n = await_reply(c, r);
+        CHECKM(n && rcode_of(r) == FIPSD_DNS_RCODE_SERVFAIL, "an abandoned query was not answered SERVFAIL");
+        CHECK(word(r, 0) == 0x7501 || word(r, 0) == 0x7502);
+        got |= word(r, 0) == 0x7501 ? 1u : 2u;
+    }
+    CHECK(got == 3u);
+    close(v.s.fd); close(c); held_stop(&h);
+    CHECK(g.events.n == 0);
+    gw_free(&g);
+}
+
 int gw_suite_dns(void)
 {
     RUN(test_node_addr_from_mesh);
@@ -848,5 +1091,10 @@ int gw_suite_dns(void)
     RUN(serve_answers_an_opcode_4_query_with_a_header_only_notimp_and_then_the_next_query);
     RUN(serve_drops_a_query_arriving_on_the_named_mesh_interface_and_never_forwards_it);
     RUN(a_lan_query_on_a_wildcard_listener_is_still_answered_with_a_pool_address);
+    RUN(a_fips_query_held_by_the_upstream_does_not_hold_up_a_non_fips_query);
+    RUN(each_fips_query_is_answered_when_the_upstream_answers_it_whatever_the_order);
+    RUN(a_fips_query_beyond_the_limit_in_flight_is_answered_servfail_at_once_and_never_forwarded);
+    RUN(a_stop_waits_for_the_fips_query_in_flight_and_its_client_is_answered);
+    RUN(an_abort_answers_every_fips_query_in_flight_servfail_and_serve_returns);
     return 0;
 }
