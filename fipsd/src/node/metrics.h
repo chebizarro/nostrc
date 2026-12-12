@@ -109,6 +109,7 @@ typedef enum fipsd_metric {
     FIPSD_METRIC_errors_mtu_exceeded_uncorroborated,
     FIPSD_METRIC_errors_path_broken,
     FIPSD_METRIC_errors_path_mtu_notif_below_floor,
+    FIPSD_METRIC_errors_signal_undeliverable,
     FIPSD_METRIC_errors_unbound_broken,
     FIPSD_METRIC_errors_unbound_coords,
     FIPSD_METRIC_errors_unbound_forged,

@@ -117,6 +117,7 @@ static const char *const errors_fields[] = {
     "mtu_exceeded_uncorroborated",
     "path_broken",
     "path_mtu_notif_below_floor",
+    "signal_undeliverable",
     "unbound_broken",
     "unbound_coords",
     "unbound_forged",

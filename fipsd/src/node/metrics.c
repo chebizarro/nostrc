@@ -104,6 +104,7 @@ static const struct metric_info { const char *name; fipsd_metric_family family; 
     {"mtu_exceeded_uncorroborated", FIPSD_METRICS_errors},
     {"path_broken", FIPSD_METRICS_errors},
     {"path_mtu_notif_below_floor", FIPSD_METRICS_errors},
+    {"signal_undeliverable", FIPSD_METRICS_errors},
     {"unbound_broken", FIPSD_METRICS_errors},
     {"unbound_coords", FIPSD_METRICS_errors},
     {"unbound_forged", FIPSD_METRICS_errors},
