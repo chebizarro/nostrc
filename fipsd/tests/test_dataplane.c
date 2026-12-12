@@ -129,6 +129,70 @@ static void clamps(void)
     fipsd_dp_mtu_release(&d, &a); fipsd_dp_mtu_release(&d, &b);
     assert(d.stats.mtu_releases == 3); free(d.clamps);
 }
+static void expect_path_notice(handlers *h, fips_node_addr dest, uint16_t mtu)
+{
+    void *msg;
+    assert(!go_channel_try_receive(h->notices, &msg));
+    fipsd_node_notice *notice = msg;
+    assert(notice->kind == FIPSD_NOTICE_PATH_MTU && notice->value == mtu);
+    assert(!memcmp(dest.bytes, notice->peer.bytes, sizeof dest.bytes));
+    fipsd_node_notice_free(notice);
+}
+static void lookup_clamps_expire(void)
+{
+    handlers *h = calloc(1, sizeof *h); assert(h);
+    fips_test_clock clock = {0}; h->clock = fips_test_clock_adapter(&clock);
+    h->origin = hs_now(h);
+    h->notices = go_channel_create(2); assert(h->notices);
+    struct fipsd_dp_clamp clamps[4] = {0};
+    fipsd_dataplane dp = {.owner = h, .clamps = clamps, .clamp_capacity = 4};
+    h->dataplane = &dp;
+    enum { SLOTS = FIPS_COORD_CACHE_SLOTS(8), WORDS = FIPS_COORD_CACHE_INDEX_WORDS(SLOTS) };
+    fips_coord_slot *slots = calloc(SLOTS, sizeof *slots); uint32_t *index = calloc(WORDS, sizeof *index);
+    assert(slots && index);
+    fips_fixed_entropy entropy = {0x5a};
+    assert(fips_coord_cache_init(&h->cache, slots, SLOTS, index, WORDS, 8, 300, h->origin,
+        fips_fixed_entropy_adapter(&entropy)) == FIPS_OK);
+    fips_node_addr a = {{1}}, b = {{2}}, c = {{3}}, other = {{4}};
+    fips_node_addr destinations[] = {a, b, other};
+    for (size_t i = 0; i < sizeof destinations / sizeof *destinations; ++i) {
+        fips_cached_coord route;
+        uint8_t addrs[1][16]; memcpy(addrs[0], destinations[i].bytes, 16);
+        assert(fips_cached_coord_from_addrs(&route, (const uint8_t (*)[16])addrs, 1) == FIPS_OK);
+        assert(fips_coord_cache_insert_verified_with_path_mtu(&h->cache, destinations[i].bytes, &route, hs_now(h), 1200) == FIPS_OK);
+    }
+    fipsd_dp_mtu_set(&dp, &a, 1300);
+    expect_path_notice(h, a, 1300);
+    fipsd_dp_mtu_learn(&dp, &a, 1100, hs_now_ms(h), 100, false);
+    fipsd_dp_mtu_learn(&dp, &b, 1200, hs_now_ms(h), 200, false);
+    fipsd_dp_mtu_learn(&dp, &other, 1100, hs_now_ms(h), 200, false);
+    assert(!fipsd_dp_mtu_get(&dp, &other)); /* discovery may not spend the reserve */
+    fipsd_dp_mtu_set(&dp, &c, 1250); /* notice queue full, policy still installs */
+    assert(fipsd_dp_mtu_get(&dp, &c) == 1250);
+    expect_path_notice(h, a, 1100); expect_path_notice(h, b, 1200);
+    fipsd_dp_mtu_expire(&dp, hs_now_ms(h)); expect_path_notice(h, c, 1250);
+    clock.millis = 50;
+    fipsd_dp_mtu_learn(&dp, &a, 1100, hs_now_ms(h), 150, true); /* same MTU does not renew */
+    h->wall_offset_ms = 1000000;
+    assert(hs_wall_ms(h) > 200);
+    clock.millis = 100;
+    fipsd_dp_mtu_expire(&dp, hs_now_ms(h));
+    assert(fipsd_dp_mtu_get(&dp, &a) == 1100 && fipsd_dp_mtu_get(&dp, &b) == 1200);
+    assert(go_channel_get_depth(h->notices) == 0);
+    clock.millis = 101;
+    assert(fipsd_dp_mtu_get(&dp, &a) == 1300 && fipsd_dp_mtu_get(&dp, &b) == 1200);
+    fipsd_dp_mtu_expire(&dp, hs_now_ms(h)); expect_path_notice(h, a, 1300);
+    h->wall_offset_ms = 0;
+    clock.millis = 201;
+    fipsd_dp_mtu_expire(&dp, hs_now_ms(h)); expect_path_notice(h, b, 0);
+    assert(fipsd_dp_mtu_get(&dp, &a) == 1300 && !fipsd_dp_mtu_get(&dp, &b));
+    fipsd_dp_mtu_learn(&dp, &other, 1000, hs_now_ms(h), 300, false);
+    expect_path_notice(h, other, 1000);
+    assert(fips_coord_cache_remove(&h->cache, other.bytes, NULL));
+    assert(!fipsd_dp_mtu_get(&dp, &other));
+    fipsd_dp_mtu_expire(&dp, hs_now_ms(h)); expect_path_notice(h, other, 0);
+    go_channel_unref(h->notices); free(index); free(slots); free(h);
+}
 static void backpressure_and_counters(void)
 {
     fipsd_runtime_config cfg; fipsd_runtime_config_default(&cfg); cfg.workers = 4; cfg.handle_signals = false;
@@ -662,7 +726,7 @@ static void native_path_payload_limit(void)
 }
 int main(void)
 {
-    native_path_payload_limit();
+    native_path_payload_limit(); lookup_clamps_expire();
     concurrent_recycle(); cancelled_mailbox(); exact_wipe(); worker_send_gate(); gate_wire_order(false); gate_wire_order(true); preopen();
     forwarding(); errors(); clamps(); backpressure_and_counters(); authenticate_then_mark(); saturated_trial_retry(); delayed_transport_consumer(); coalesced_snapshots(); inline_backlog();
     puts("dataplane: forwarding/local/TTL/CE, reject limiter, clamp release, 4-worker unique reserved counters, bounded refusal: ok");

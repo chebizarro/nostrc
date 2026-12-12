@@ -74,13 +74,28 @@ static void send_actions(handlers *h, const fips_lookup_action_list *actions, co
             size_t n = a->coords->len < FIPS_CACHED_COORD_MAX_ENTRIES ? a->coords->len : FIPS_CACHED_COORD_MAX_ENTRIES;
             for (size_t j = 0; j < n; ++j) memcpy(addrs[j], a->coords->entries[j].node_addr.bytes, 16);
             if (fips_cached_coord_from_addrs(&cc, (const uint8_t (*)[16])addrs, n) == FIPS_OK) {
-                if (a->path_mtu && a->path_mtu != UINT16_MAX)
-                    (void)fips_coord_cache_insert_verified_with_path_mtu(&h->cache, a->target.bytes, &cc, hs_now(h), a->path_mtu);
-                else (void)fips_coord_cache_insert_verified(&h->cache, a->target.bytes, &cc, hs_now(h));
+                fips_instant now = hs_now(h);
+                uint64_t now_ms = hs_elapsed_ms(now, h->origin);
+                const fips_cache_entry *old = fips_coord_cache_get_entry(&h->cache, a->target.bytes);
+                bool same_route = old && old->source == FIPS_COORD_VERIFIED && old->has_path_mtu &&
+                    now_ms <= old->expires_at && old->coords.len == cc.len;
+                for (size_t k = 0; same_route && k < cc.len; ++k)
+                    same_route = !memcmp(old->coords.entries[k].node_addr, cc.entries[k].node_addr, 16);
+                if (a->path_mtu >= FIPS_MMP_MIN_ACTIONABLE_PATH_MTU && a->path_mtu != UINT16_MAX) {
+                    if (fips_coord_cache_insert_verified_with_path_mtu(&h->cache, a->target.bytes, &cc, now, a->path_mtu) == FIPS_OK) {
+                        const fips_cache_entry *row = fips_coord_cache_get_entry(&h->cache, a->target.bytes);
+                        if (row) fipsd_dp_mtu_learn(h->dataplane, &a->target, a->path_mtu,
+                            now_ms, row->expires_at, same_route);
+                    }
+                } else {
+                    if (a->path_mtu < FIPS_MMP_MIN_ACTIONABLE_PATH_MTU) METRIC(h, errors, lookup_resp_mtu_below_floor);
+                    if (fips_coord_cache_insert_verified(&h->cache, a->target.bytes, &cc, now) == FIPS_OK && !same_route)
+                        fips_coord_cache_clear_path_mtu(&h->cache, a->target.bytes);
+                }
             }
             break;
         }
-        case FIPS_LOOKUP_WritePathMtu: hs_host_link_mtu_changed(h, a->path_mtu); break;
+        case FIPS_LOOKUP_WritePathMtu: break; /* published with the successfully written route */
         case FIPS_LOOKUP_ResetWarmupIfEstablished: break;
         case FIPS_LOOKUP_RetryQueuedPackets:
             hs_session_coords_resolved(h, target ? target : &a->target);
@@ -221,7 +236,7 @@ bool hs_lookup_initiate(handlers *h, const fips_node_addr *target)
 }
 void hs_lookup_tick(handlers *h, fips_instant now)
 {
-    (void)now;
+    fipsd_dp_mtu_expire(h->dataplane, hs_elapsed_ms(now, h->origin));
     fips_lookup_poll_entry retries[16], timeouts[16];
     fips_lookup_poll_outcome out = {retries, timeouts, 0, 16, 0, 16};
     if (fips_lookup_poll_pending(&h->lookup, hs_now_ms(h), h->cfg.lookup_attempt_timeouts_secs, h->cfg.lookup_attempt_count, &out) == FIPS_OK) {

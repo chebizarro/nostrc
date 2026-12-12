@@ -38,7 +38,7 @@ void fipsd_dp_tighten_via(handlers *h, const fips_node_addr *peer, uint16_t mtu)
                 h->dataplane->coord_scratch, h->dataplane->route_peers, &w, &out) != FIPS_OK ||
             out.kind != FIPS_ROUTE_Forward || memcmp(out.next_hop.bytes, peer->bytes, 16)) continue;
         fips_mmp_path_mtu_seed_source_mtu(&x->mmp.path_mtu, mtu);
-        uint16_t clamp = fipsd_dp_mtu_get(h->dataplane, &entry->peer);
+        uint16_t clamp = fipsd_dp_mtu_get_held(h->dataplane, &entry->peer);
         if (!clamp || x->mmp.path_mtu.current_mtu < clamp)
             fipsd_dp_mtu_set(h->dataplane, &entry->peer, x->mmp.path_mtu.current_mtu);
     }
