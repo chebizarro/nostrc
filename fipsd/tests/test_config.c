@@ -30,6 +30,13 @@ static int defaults(void)
     CHECK(UINT(c,"node.cache.coord_ttl_secs")==300 && UINT(c,"node.cache.coord_size")==50000);
     CHECK(UINT(c,"node.mmp.owd_window_size")==32 && UINT(c,"node.session_mmp.owd_window_size")==32);
     CHECK(UINT(c,"node.lookup.attempt_timeouts_secs.3")==6);
+    /* A list index is decimal digits only, read without errno (nostrc-qdoh7). */
+    CHECK(UINT(c,"node.lookup.attempt_timeouts_secs.0")==3 && UINT(c,"node.lookup.attempt_timeouts_secs.03")==6);
+    CHECK(!GET(c,"node.lookup.attempt_timeouts_secs.4") && !GET(c,"node.lookup.attempt_timeouts_secs.-1"));
+    CHECK(!GET(c,"node.lookup.attempt_timeouts_secs.+1") && !GET(c,"node.lookup.attempt_timeouts_secs. 1"));
+    CHECK(!GET(c,"node.lookup.attempt_timeouts_secs.1x") && !GET(c,"node.lookup.attempt_timeouts_secs.x"));
+    CHECK(!GET(c,"node.lookup.attempt_timeouts_secs.18446744073709551616"));
+    CHECK(!GET(c,"node.lookup.attempt_timeouts_secs.99999999999999999999999999999"));
     CHECK(logged(&log,"applied default key=node.rekey.after_secs value=120"));
     fipsd_config_core core;
     fipsd_config_core_params(c,&core);
