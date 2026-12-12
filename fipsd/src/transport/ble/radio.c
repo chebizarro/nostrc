@@ -631,14 +631,23 @@ static void b_destroy(void *self)
     free(r);
 }
 static void post(fipsd_ble_radio *r, sim_req *q) { if (q && go_channel_try_send(r->commands, q)) req_unref(q); }
+/* A control returns once this radio's control thread has applied it. Every
+ * radio has its own control thread, and another radio's dial reads this one's
+ * state there: a control merely queued here could be overtaken by a dial the
+ * caller starts after it (nostrc-5vu81: a refusal set, then a dial accepted). */
+static void apply(fipsd_ble_radio *r, sim_req *q)
+{
+    (void)call(r, q, FIPSD_BLE_NO_DEADLINE); /* -ECANCELED: stopped, nothing left to apply to */
+    if (q) req_unref(q);
+}
 void fipsd_ble_radio_set_adapter(fipsd_ble_radio *r, bool present, bool powered)
-{ sim_req *q = req_new(CMD_ADAPTER, false); if (q) { q->a = present; q->b = powered; } post(r, q); }
+{ sim_req *q = req_new(CMD_ADAPTER, true); if (q) { q->a = present; q->b = powered; } apply(r, q); }
 void fipsd_ble_radio_set_stall(fipsd_ble_radio *r, bool stall)
-{ sim_req *q = req_new(CMD_STALL, false); if (q) q->a = stall; post(r, q); }
+{ sim_req *q = req_new(CMD_STALL, true); if (q) q->a = stall; apply(r, q); }
 void fipsd_ble_radio_set_refuse(fipsd_ble_radio *r, bool refuse)
-{ sim_req *q = req_new(CMD_REFUSE, false); if (q) q->a = refuse; post(r, q); }
+{ sim_req *q = req_new(CMD_REFUSE, true); if (q) q->a = refuse; apply(r, q); }
 void fipsd_ble_radio_set_assigned_psm(fipsd_ble_radio *r, uint16_t psm)
-{ sim_req *q = req_new(CMD_ASSIGN, false); if (q) q->psm = psm; post(r, q); }
+{ sim_req *q = req_new(CMD_ASSIGN, true); if (q) q->psm = psm; apply(r, q); }
 void fipsd_ble_radio_set_filter(fipsd_ble_radio *r, fipsd_ble_radio_filter filter, void *user)
 { r->filter = filter; r->filter_user = user; }
 size_t fipsd_ble_radio_drop_links(fipsd_ble_radio *r)

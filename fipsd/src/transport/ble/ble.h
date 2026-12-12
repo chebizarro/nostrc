@@ -119,8 +119,10 @@ fipsd_ble_radio *fipsd_ble_radio_create(fipsd_ble_air *, const fipsd_ble_radio_c
 /* The backend view; the transport owns it once created over it, so
  * destroying the transport destroys the radio. */
 fipsd_ble_backend fipsd_ble_radio_backend(fipsd_ble_radio *);
-/* Controls, any thread. Powering off or removing the adapter fails parked
- * operations with -ENODEV and kills the radio's live channels. */
+/* Controls, any thread (fiber or OS thread). Each returns once the radio has
+ * applied it, so a dial started afterwards, from any radio, sees it. Powering
+ * off or removing the adapter fails parked operations with -ENODEV and kills
+ * the radio's live channels. Not for use inside a sink callback. */
 void fipsd_ble_radio_set_adapter(fipsd_ble_radio *, bool present, bool powered);
 void fipsd_ble_radio_set_stall(fipsd_ble_radio *, bool stall); /* dials never answer */
 void fipsd_ble_radio_set_refuse(fipsd_ble_radio *, bool refuse); /* inbound dials refused */
