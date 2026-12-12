@@ -1,7 +1,7 @@
 /* What lwIP asks its host for (nostrc-n64iq.2): a millisecond clock for its
  * timers and a random source for initial sequence numbers and ports; and the
- * hooks (fipsd_lwip_hooks.h): the source-address route and the
- * retransmission count. */
+ * hooks (fipsd_lwip_hooks.h): the source-address route, the retransmission
+ * count and the TCP input seam. */
 #include <sodium.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -54,4 +54,11 @@ uint32_t *fipsd_lwip_tcp_out_opts(const struct pbuf *p, const struct tcp_hdr *hd
                   ((TCPH_FLAGS(hdr) & (TCP_SYN | TCP_FIN)) ? 1u : 0u);
     if (space && TCP_SEQ_LT(lwip_ntohl(hdr->seqno), pcb->snd_nxt)) ++fipsd_lwip_retransmits;
     return opts;
+}
+
+void (*fipsd_lwip_tcp_input_hook)(struct tcp_pcb *pcb);
+int fipsd_lwip_tcp_inpacket(struct tcp_pcb *pcb)
+{
+    if (fipsd_lwip_tcp_input_hook) fipsd_lwip_tcp_input_hook(pcb);
+    return ERR_OK;
 }

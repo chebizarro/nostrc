@@ -48,6 +48,12 @@
 #define LWIP_WND_SCALE              1
 #define TCP_RCV_SCALE               2
 #define LWIP_TCP_SACK_OUT           0
+/* RFC 6298 (2.1, 2.4): a 1 s initial RTO, instead of lwIP's 3 s. lwIP seeds
+ * the RTT variance with it, which is also the floor its estimator decays to
+ * at in-process round trips (2 slow ticks), so a segment lost before any RTT
+ * sample, or after a retransmission (Karn), costs 1 s, not 3 s and its
+ * doublings (nostrc-o2xea). */
+#define LWIP_TCP_RTO_TIME           1000
 #define LWIP_CALLBACK_API           1
 #define LWIP_STATS                  0
 /* One netif per packet pipe; route by source address (fipsd_lwip_hooks.h). */
@@ -55,5 +61,7 @@
 #define LWIP_HOOK_IP6_ROUTE(src, dest) fipsd_lwip_route_by_source((src), (dest))
 /* Retransmission count (fipsd_lwip_hooks.h); adds no TCP option. */
 #define LWIP_HOOK_TCP_OUT_ADD_TCPOPTS(p, hdr, pcb, opts) fipsd_lwip_tcp_out_opts((p), (hdr), (pcb), (opts))
+/* NewReno's entry into fast recovery (fipsd_lwip_hooks.h, ustack stack.c). */
+#define LWIP_HOOK_TCP_INPACKET_PCB(pcb, hdr, optlen, opt1len, opt2, p) fipsd_lwip_tcp_inpacket((pcb))
 #define LWIP_DEBUG                  0
 #endif

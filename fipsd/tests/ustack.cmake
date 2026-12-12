@@ -38,6 +38,14 @@ add_dependencies(fipsd_tests fipsd_ustack_backpressure_test)
 add_test(NAME FipsdUstackBackpressureTest COMMAND fipsd_ustack_backpressure_test)
 set_tests_properties(FipsdUstackBackpressureTest PROPERTIES TIMEOUT 300
   LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+# Loss recovery (nostrc-o2xea): NewReno partial ACKs repair a window that
+# lost several segments without an RTO.
+fipsd_unit_test(fipsd_ustack_loss_test test_ustack_loss.c)
+target_link_libraries(fipsd_ustack_loss_test PRIVATE Threads::Threads)
+add_dependencies(fipsd_tests fipsd_ustack_loss_test)
+add_test(NAME FipsdUstackLossRecoveryTest COMMAND fipsd_ustack_loss_test)
+set_tests_properties(FipsdUstackLossRecoveryTest PROPERTIES TIMEOUT 300
+  LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
 # The stack's throughput and retransmissions (nostrc-n64iq.12): a tool, not a
 # test; build fipsd_ustack_perf on demand.
 fipsd_unit_test(fipsd_ustack_perf perf_ustack.c)

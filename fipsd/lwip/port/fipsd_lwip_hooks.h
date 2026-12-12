@@ -25,4 +25,11 @@ struct netif *fipsd_lwip_route_by_source(const struct ip6_addr *src, const struc
 uint32_t *fipsd_lwip_tcp_out_opts(const struct pbuf *p, const struct tcp_hdr *hdr, const struct tcp_pcb *pcb,
                                   uint32_t *opts);
 extern uint64_t fipsd_lwip_retransmits;
+/* LWIP_HOOK_TCP_INPACKET_PCB, before lwIP processes each TCP segment that
+ * found a PCB (a listener's too): calls fipsd_lwip_tcp_input_hook when set
+ * and lets the segment through (0). The userspace stack sets it to note a
+ * connection entering fast recovery (NewReno, nostrc-o2xea). Set and called
+ * on the stack fiber only. */
+extern void (*fipsd_lwip_tcp_input_hook)(struct tcp_pcb *pcb);
+int fipsd_lwip_tcp_inpacket(struct tcp_pcb *pcb);
 #endif
