@@ -36,6 +36,10 @@ static const char *yaml_a = "node: {identity: {nsec: '11111111111111111111111111
 static const char *yaml_b = "node: {identity: {nsec: '2222222222222222222222222222222222222222222222222222222222222222', persistent: true}, control: {enabled: false}}";
 static fipsd_network_snapshot *network(void *arg) { (void)arg; fipsd_network_snapshot *s = calloc(1, sizeof *s); CHECK(s); return s; }
 
+/* Queue sizing, set by a test or tool before world_init: each pipe's depth
+ * per direction, each shim's host queue and each node's notice and command
+ * channels. */
+static size_t harness_pipe_depth = 1024, harness_host_queue = 1024, harness_notices = 256, harness_commands = 0;
 static void init(tn *n, fipsd_loopback_network *net, const char *name, const char *address, const char *yaml,
                  const fipsd_node_handlers_config *hcfg)
 {
@@ -50,10 +54,10 @@ static void init(tn *n, fipsd_loopback_network *net, const char *name, const cha
     n->transport = fipsd_loopback_transport_create(net, (fips_transport_id){1}, "loop", address, 1357); CHECK(n->transport);
     n->addr = fipsd_loopback_transport_address(n->transport);
     CHECK(fipsd_transport_register(fipsd_node_transports(n->node), n->transport) == 0);
-    n->pipe = fipsd_ipv6_pipe_create(&(fipsd_ipv6_pipe_config){.depth = 1024}); CHECK(n->pipe);
+    n->pipe = fipsd_ipv6_pipe_create(&(fipsd_ipv6_pipe_config){.depth = harness_pipe_depth}); CHECK(n->pipe);
     n->pass = go_channel_create(256); CHECK(n->pass);
     fipsd_ipv6_shim_config scfg = {.pipe = n->pipe, .node = n->node, .handlers = n->h, .passthrough = n->pass,
-        .payload_limit = fips_framing_payload_limit(1357), .host_queue = 1024, .path_capacity = 8, .key_capacity = 8};
+        .payload_limit = fips_framing_payload_limit(1357), .host_queue = harness_host_queue, .path_capacity = 8, .key_capacity = 8};
     n->shim = fipsd_ipv6_shim_create(&scfg); CHECK(n->shim);
 }
 static void identity(tn *n)
@@ -112,7 +116,8 @@ static void world_init(world *w, const fipsd_ustack_config *config)
     w->net = fipsd_loopback_network_create(); CHECK(w->net);
     fipsd_node_handlers_config *h = &w->hcfg;
     fipsd_node_handlers_config_default(h);
-    h->peer_capacity = 4; h->tree_peer_capacity = 4; h->session_capacity = 4; h->cache_entries = 64; h->notice_capacity = 256;
+    h->peer_capacity = 4; h->tree_peer_capacity = 4; h->session_capacity = 4; h->cache_entries = 64;
+    h->notice_capacity = harness_notices; h->command_capacity = harness_commands;
     h->tick_ms = 200; h->tree_announce_min_interval_ms = 100; h->bloom_debounce_ms = 100; h->link_dead_timeout_ms = 30000;
     init(&w->a, w->net, "A", "loop:a", yaml_a, h); init(&w->b, w->net, "B", "loop:b", yaml_b, h);
     w->st = fipsd_ustack_create(&cfg); CHECK(w->st);

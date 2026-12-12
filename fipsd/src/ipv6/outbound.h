@@ -63,6 +63,8 @@ typedef void (*fipsd_ipv6_owed_fn)(void *user, const fipsd_ipv6_owed *owed);
 /* The answers the host is owed for a refusal, in the order the payloads came,
  * each rebuilt with our address as its source; scratch (>= 2 * 2048) holds
  * each in turn. Returns how many were owed. */
+/* The scratch fipsd_ipv6_answer needs: a rebuilt packet and its answer. */
+#define FIPSD_IPV6_ANSWER_SCRATCH 4096u
 size_t fipsd_ipv6_answer(const fipsd_ipv6_refusal *refusal, const uint8_t our[16], uint8_t *scratch, size_t cap,
                          fipsd_ipv6_owed_fn fn, void *user);
 /* Whether split would send payload as fragments that each fit payload_limit. */

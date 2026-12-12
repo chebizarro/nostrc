@@ -72,6 +72,8 @@ typedef struct ustack_conn {
     bool app_gone;                  /* the application closed its end in both directions */
     ustack_req *connecting;
     fips_ipv6_address remote;
+    bool recovering;                /* NewReno: in fast recovery up to `recover` (stack.c) */
+    uint32_t recover;               /* snd_nxt when lwIP entered fast recovery */
     struct ustack_conn *prev, *next;
 } ustack_conn;
 
@@ -89,6 +91,9 @@ struct fipsd_ustack_listener {
     fipsd_ustack_listener *prev, *next;
 };
 
+/* A retransmission the full pipe refused, waiting for its wake (stack.c). */
+typedef struct ustack_rexmit { struct ustack_rexmit *next; size_t len; uint8_t bytes[]; } ustack_rexmit;
+#define USTACK_REXMIT_HELD 64u
 typedef struct ustack_if {
     fipsd_ustack *st;
     fipsd_ipv6_pipe *pipe;
@@ -97,11 +102,14 @@ typedef struct ustack_if {
     uint8_t *scratch;               /* the pipe's MTU: a chained pbuf made contiguous */
     uint16_t mtu;
     bool up;
+    bool blocked;                   /* the pipe refused a segment: wait on its writable wake */
+    ustack_rexmit *rexmit_head, *rexmit_tail; /* oldest first, at most USTACK_REXMIT_HELD */
+    size_t rexmits;
 } ustack_if;
 
 #define USTACK_COUNTERS(X) X(frames_in) X(frames_out) X(out_full) X(out_closed) X(out_errors) X(in_errors) \
     X(connects) X(connected) X(connect_failed) X(accepted) X(accept_dropped) X(resets) X(aborts) X(streams) X(quiesced) \
-    X(quiesce_expired) X(retransmits)
+    X(quiesce_expired) X(retransmits) X(partial_acks) X(rto_reorders)
 
 struct fipsd_ustack {
     fipsd_subsystem sub;
@@ -120,6 +128,7 @@ struct fipsd_ustack {
     fipsd_ustack_listener *listeners;
     ustack_req *quiesce;
     uint32_t ticks;                 /* lwIP's slow timer count at the last orphan check */
+    unsigned resume_turn;           /* rotates which PCB resumes first after a full pipe */
     uint64_t rexmit_base;           /* fipsd_lwip_retransmits at start (lwIP's count is per process) */
 #define USTACK_COUNTER_FIELD(name) _Atomic uint64_t name;
     USTACK_COUNTERS(USTACK_COUNTER_FIELD)
@@ -143,6 +152,13 @@ void ustack_stream_force_loopback(bool on);
 /* Test seam (stack.c): while `freed` is set, each freed connection posts a
  * token on it (try_send, never blocks). NULL stops it. */
 void ustack_test_watch_frees(GoChannel *freed);
+/* Test seam (stack.c): while set, a packet lwIP hands a pipe for which
+ * drop(user, packet, len, retransmission) is true is counted as sent and
+ * discarded, as a lossy path would; retransmission is lwIP's own mark
+ * (fipsd_lwip_out_rexmit). drop may rewrite the packet in place (a header
+ * field, its checksum adjusted) before it goes. Set before the stack starts;
+ * NULL stops it. */
+void ustack_test_drop_out(bool (*drop)(void *user, uint8_t *packet, size_t len, bool retransmission), void *user);
 /* Unregister (after every user is joined) and close the stack end. */
 void ustack_stream_close_stack_end(gof_socket_t fd);
 void ustack_stream_close(gof_socket_t fd);

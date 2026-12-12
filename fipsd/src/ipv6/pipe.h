@@ -14,6 +14,13 @@
  * fills the shim's host queue and further packets are dropped and counted
  * there (host_drops), as with a kernel queue that is not drained.
  *
+ * Toward the mesh the pipe is the burst buffer and its fullness is the
+ * back-pressure point (nostrc-c65a5, nostrc-rm89s): the shim's reader parks
+ * on the node's command mailbox instead of dropping, as upstream's reader
+ * blocks on its channel, so the pipe fills only while the node is behind. A
+ * send refused with EAGAIN is not lost: the host keeps the packet and sends
+ * it again once fipsd_ipv6_pipe_writable() wakes it.
+ *
  * One shim at a time uses a pipe (fipsd_ipv6_shim_config.pipe). The pipe takes
  * packets from the host only while that shim runs; the shim's stop refuses
  * further sends and carries what the host already queued into the node before
@@ -34,7 +41,7 @@ typedef struct fipsd_ipv6_pipe_config {
 } fipsd_ipv6_pipe_config;
 typedef struct fipsd_ipv6_pipe_counters {
     uint64_t sent;          /* host packets queued toward the mesh */
-    uint64_t send_full;     /* host packets refused: the queue toward the mesh was full */
+    uint64_t send_full;     /* host packets refused: the queue toward the mesh was full (EAGAIN) */
     uint64_t send_closed;   /* host packets refused: no shim running */
     uint64_t drained;       /* host packets the shim's stop carried into the node */
     uint64_t received;      /* packets handed to the host */
@@ -49,9 +56,16 @@ void fipsd_ipv6_pipe_destroy(fipsd_ipv6_pipe *pipe);
 /* ---- host side: any thread or fiber; never blocks ---- */
 /* Queues one IPv6 packet toward the mesh (copied). 0, or -1 with errno
  * EINVAL (empty or NULL), EMSGSIZE (longer than the MTU), EPIPE (no shim
- * running) or EAGAIN (the queue is full: dropped and counted, as a full TUN
- * queue drops a segment that TCP retransmits). */
+ * running) or EAGAIN (the queue is full: not queued, counted in send_full;
+ * the node is behind, so hold the packet and send it again on
+ * fipsd_ipv6_pipe_writable). */
 int fipsd_ipv6_pipe_send(fipsd_ipv6_pipe *pipe, const uint8_t *packet, size_t len);
+/* The wake for room toward the mesh: after a send refused with EAGAIN, one
+ * token arrives once the shim's reader has taken a packet, or the pipe opened
+ * or closed (a later send then answers EPIPE). Capacity one, never closed;
+ * a wake may be spurious, so send again and wait again on EAGAIN. Usable as a
+ * select case. */
+GoChannel *fipsd_ipv6_pipe_writable(fipsd_ipv6_pipe *pipe);
 /* Packets toward the host: each value is a fipsd_ipv6_packet * the receiver
  * owns (fipsd_ipv6_packet_free); usable as a select case. */
 GoChannel *fipsd_ipv6_pipe_inbound(fipsd_ipv6_pipe *pipe);
@@ -78,7 +92,11 @@ void fipsd_ipv6_pipe_close(fipsd_ipv6_pipe *pipe);
 /* Host packets for the shim's reader (a select case); values are
  * fipsd_ipv6_packet *. */
 GoChannel *fipsd_ipv6_pipe_outbound(fipsd_ipv6_pipe *pipe);
-/* The stop's drain: the next queued host packet, or NULL. Counted as drained. */
+/* The shim's reader, after each packet it took off fipsd_ipv6_pipe_outbound:
+ * wakes a host waiting on fipsd_ipv6_pipe_writable. */
+void fipsd_ipv6_pipe_took(fipsd_ipv6_pipe *pipe);
+/* The stop's drain: the next queued host packet, or NULL. Counted as drained
+ * (and wakes a waiting host, as fipsd_ipv6_pipe_took does). */
 fipsd_ipv6_packet *fipsd_ipv6_pipe_take_drain(fipsd_ipv6_pipe *pipe);
 /* The shim's writer: hands packet (ownership moves) to the host, parking while
  * the pipe is full until there is room or `stop` closes; once stop is closed

@@ -20,6 +20,46 @@ static const fips_tree_coordinate *cached(void *arg, const fips_node_addr *dest,
     }
     return v->scratch;
 }
+/* The next hop for dest, as routing picks it: a direct peer, else the best
+ * bloom candidate toward dest's cached coordinates, else the greedy tree
+ * fallback. Fills peers[0..*n) and rv for the router. */
+static bool pick_hop(const fipsd_dp_snapshot *s, route_view *v, const fips_node_addr *dest, const fips_node_addr *exclude,
+    uint8_t ttl, fips_instant now, fips_routing_peer *peers, size_t *np, fips_routing_view *rv, fips_next_hop *hop)
+{
+    size_t n = 0; const fipsd_dp_peer *direct = NULL;
+    for (size_t i = 0; i < s->peer_count; ++i) {
+        const fipsd_dp_peer *p = &s->peers[i];
+        if (exclude && !memcmp(exclude->bytes, p->addr.bytes, 16)) continue;
+        peers[n++] = (fips_routing_peer){p->addr, p->coords.ptr, p->filter.ptr, p->cost};
+        if (!memcmp(dest->bytes, p->addr.bytes, 16)) direct = p;
+    }
+    *np = n;
+    *rv = (fips_routing_view){.peers = peers, .peer_count = n, .ctx = v, .cached_coords = cached};
+    bool found = false;
+    if (direct) { *hop = (fips_next_hop){direct->addr, direct->mtu}; found = true; }
+    else if (memcmp(dest->bytes, s->me.bytes, 16) && ttl > 1) {
+        const fips_tree_coordinate *dc = cached(v, dest, now);
+        const fips_tree_coordinate *mine = s->my_coords.ptr;
+        fips_node_addr chosen;
+        if (dc && mine) {
+            found = fips_select_best_candidate(rv, dest, dc, mine, &chosen);
+            if (!found) {
+                /* Greedy tree fallback on a bloom miss; no reverse bounce. */
+                size_t distance = fips_tree_coordinate_distance_to(mine, dc);
+                for (size_t i = 0; i < n; ++i) if (peers[i].coords) {
+                    size_t next = fips_tree_coordinate_distance_to(peers[i].coords, dc);
+                    if (next < distance) { distance = next; chosen = peers[i].addr; found = true; }
+                }
+            }
+        }
+        if (found) {
+            found = false;
+            for (size_t i = 0; i < s->peer_count; ++i)
+                if (!memcmp(s->peers[i].addr.bytes, chosen.bytes, 16)) { *hop = (fips_next_hop){chosen, s->peers[i].mtu}; found = true; break; }
+        }
+    }
+    return found;
+}
 fips_status fipsd_dp_forward(const fipsd_dp_snapshot *s, fips_router *router,
     const fips_session_datagram *dg, const fips_node_addr *exclude, bool ce, fips_instant now,
     fips_tree_coordinate *scratch, fips_routing_peer *peers, fips_writer *wire, fips_route_outcome *out)
@@ -27,35 +67,28 @@ fips_status fipsd_dp_forward(const fipsd_dp_snapshot *s, fips_router *router,
     route_view v = {.s = s, .scratch = scratch};
     /* Cache timestamps are relative to the publisher's origin. */
     v.now = s->origin.ops ? hs_elapsed_ms(now, s->origin) : 0;
-    size_t n = 0; const fipsd_dp_peer *direct = NULL;
-    for (size_t i = 0; i < s->peer_count; ++i) {
-        const fipsd_dp_peer *p = &s->peers[i];
-        if (exclude && !memcmp(exclude->bytes, p->addr.bytes, 16)) continue;
-        peers[n++] = (fips_routing_peer){p->addr, p->coords.ptr, p->filter.ptr, p->cost};
-        if (!memcmp(dg->dest_addr.bytes, p->addr.bytes, 16)) direct = p;
-    }
-    fips_routing_view rv = {.peers = peers, .peer_count = n, .ctx = &v, .cached_coords = cached};
-    fips_next_hop hop = {0}; bool found = false;
-    if (direct) { hop = (fips_next_hop){direct->addr, direct->mtu}; found = true; }
-    else if (memcmp(dg->dest_addr.bytes, s->me.bytes, 16) && dg->ttl > 1) {
-        const fips_tree_coordinate *dest = cached(&v, &dg->dest_addr, now);
-        const fips_tree_coordinate *mine = s->my_coords.ptr;
-        fips_node_addr chosen;
-        if (dest && mine) {
-            found = fips_select_best_candidate(&rv, &dg->dest_addr, dest, mine, &chosen);
-            if (!found) {
-                /* Greedy tree fallback on a bloom miss; no reverse bounce. */
-                size_t distance = fips_tree_coordinate_distance_to(mine, dest);
-                for (size_t i = 0; i < n; ++i) if (peers[i].coords) {
-                    size_t next = fips_tree_coordinate_distance_to(peers[i].coords, dest);
-                    if (next < distance) { distance = next; chosen = peers[i].addr; found = true; }
-                }
-            }
-        }
-        if (found) for (size_t i = 0; i < s->peer_count; ++i)
-            if (!memcmp(s->peers[i].addr.bytes, chosen.bytes, 16)) { hop = (fips_next_hop){chosen, s->peers[i].mtu}; break; }
-    }
+    size_t n; fips_routing_view rv; fips_next_hop hop = {0};
+    bool found = pick_hop(s, &v, &dg->dest_addr, exclude, dg->ttl, now, peers, &n, &rv, &hop);
     return fips_router_route(router, dg, &s->me, ce, found ? &hop : NULL, &rv, wire, out, NULL);
+}
+bool fipsd_dp_route_probe(handlers *h, const fips_node_addr *dest, uint16_t *mtu, bool *has_peers)
+{
+    *mtu = 0; *has_peers = false;
+    if (!fipsd_dp_publish(h)) return false;
+    fipsd_dataplane *d = h->dataplane;
+    GoRefPtr ref = d->current; go_refptr_retain(&ref);
+    const fipsd_dp_snapshot *s = ref.ptr;
+    route_view v = {.s = s, .scratch = d->coord_scratch};
+    fips_instant now = hs_now(h);
+    v.now = s->origin.ops ? hs_elapsed_ms(now, s->origin) : 0;
+    size_t n; fips_routing_view rv; fips_next_hop hop = {0};
+    bool found = pick_hop(s, &v, dest, NULL, UINT8_MAX, now, d->route_peers, &n, &rv, &hop);
+    *has_peers = s->peer_count > 0;
+    go_refptr_release(&ref);
+    if (!found || !hs_rec_find(h, &hop.addr)) return false;
+    uint16_t clamp = fipsd_dp_mtu_get(d, dest);
+    *mtu = clamp && clamp < hop.link_mtu ? clamp : hop.link_mtu;
+    return true;
 }
 bool fipsd_dp_route(handlers *h, const fips_session_datagram *dg, const fips_node_addr *exclude, bool ce, const fipsd_dp_packet *session_send)
 {

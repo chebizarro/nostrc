@@ -74,6 +74,7 @@ static int rebuild(const uint8_t *payload, size_t len, const fips_node_addr *pee
 size_t fipsd_ipv6_answer(const fipsd_ipv6_refusal *r, const uint8_t our[16], uint8_t *scratch, size_t cap,
                          fipsd_ipv6_owed_fn fn, void *user)
 {
+    _Static_assert(FIPSD_IPV6_ANSWER_SCRATCH >= 2 * REBUILT_MAX, "answer scratch");
     if (cap < 2 * REBUILT_MAX) return 0;
     uint8_t *packet = scratch, *response = scratch + REBUILT_MAX;
     size_t owed = 0;

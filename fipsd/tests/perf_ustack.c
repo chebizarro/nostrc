@@ -6,8 +6,10 @@
  * oneway: A -> [B] one stream; both: A -> B and B -> A at once; streams: 16
  * concurrent A -> B streams sharing MiB. Each run prints Mbit/s (application
  * bytes over the time to the reader's end of stream), the stack's
- * retransmissions and dropped segments, and the shims' refusals; then the
- * medians. */
+ * retransmissions, segments held back by a full pipe (out_full), the shims'
+ * parked hand-overs and refusals, and the datagrams lost between the shims
+ * (forwarded by one, not delivered by the other: notices or host queue
+ * full); then the medians. */
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE 1
 #include "ustack_harness.h"
@@ -70,13 +72,19 @@ int main(int argc, char **argv)
     unsigned runs = argc > 3 ? (unsigned)strtoul(argv[3], NULL, 10) : 5;
     if (runs > MAXRUNS) runs = MAXRUNS;
     bool both = !strcmp(mode, "both"), many = !strcmp(mode, "streams");
+    /* Experiments: FIPSD_PERF_PIPE_DEPTH, _HOST_QUEUE, _NOTICES, _COMMANDS. */
+    const char *e;
+    if ((e = getenv("FIPSD_PERF_PIPE_DEPTH"))) harness_pipe_depth = strtoul(e, NULL, 10);
+    if ((e = getenv("FIPSD_PERF_HOST_QUEUE"))) harness_host_queue = strtoul(e, NULL, 10);
+    if ((e = getenv("FIPSD_PERF_NOTICES"))) harness_notices = strtoul(e, NULL, 10);
+    if ((e = getenv("FIPSD_PERF_COMMANDS"))) harness_commands = strtoul(e, NULL, 10);
     world w;
     world_init(&w, NULL);
     world_up(&w);
     tn a = w.a, b = w.b;
     fipsd_ustack_listener *lb = fipsd_ustack_listen(w.st, &b.our, 0), *la = fipsd_ustack_listen(w.st, &a.our, 0);
     CHECK(lb && la);
-    double mbps[MAXRUNS], rex[MAXRUNS], full[MAXRUNS], refused[MAXRUNS];
+    double mbps[MAXRUNS], rex[MAXRUNS], full[MAXRUNS], refused[MAXRUNS], parked[MAXRUNS], lost[MAXRUNS];
     for (unsigned r = 0; r < runs; ++r) {
         fipsd_ustack_counters k0 = fipsd_ustack_counters_read(w.st);
         fipsd_ipv6_shim_counters sa0 = fipsd_ipv6_shim_counters_read(w.a.shim), sb0 = fipsd_ipv6_shim_counters_read(w.b.shim);
@@ -98,13 +106,21 @@ int main(int argc, char **argv)
         rex[r] = (double)(k1.retransmits - k0.retransmits);
         full[r] = (double)(k1.out_full - k0.out_full);
         refused[r] = (double)(sa1.send_refused - sa0.send_refused + sb1.send_refused - sb0.send_refused);
-        printf("run %u: %s %zu MiB: %.1f Mbit/s, %.2f s, retransmits %.0f, out_full %.0f, shim send_refused %.0f, frames_out %llu\n",
-               r + 1, mode, mib, mbps[r], end - t0, rex[r], full[r], refused[r],
+        parked[r] = (double)(sa1.send_parked - sa0.send_parked + sb1.send_parked - sb0.send_parked);
+        /* Delivered counts what reached the host queue; host_drops what it then dropped. */
+        lost[r] = (double)(sa1.forwarded - sa0.forwarded + sb1.forwarded - sb0.forwarded) -
+                  (double)(sa1.delivered - sa0.delivered + sb1.delivered - sb0.delivered) +
+                  (double)(sa1.host_drops - sa0.host_drops + sb1.host_drops - sb0.host_drops);
+        printf("run %u: %s %zu MiB: %.1f Mbit/s, %.2f s, retransmits %.0f, out_full %.0f, shim send_parked %.0f, "
+               "send_refused %.0f, lost between shims %.0f, frames_out %llu\n",
+               r + 1, mode, mib, mbps[r], end - t0, rex[r], full[r], parked[r], refused[r], lost[r],
                (unsigned long long)(k1.frames_out - k0.frames_out));
         fflush(stdout);
     }
-    printf("median: %.1f Mbit/s, retransmits %.0f, out_full %.0f, shim send_refused %.0f (%u runs)\n",
-           median(mbps, runs), median(rex, runs), median(full, runs), median(refused, runs), runs);
+    printf("median: %.1f Mbit/s, retransmits %.0f, out_full %.0f, shim send_parked %.0f, send_refused %.0f, "
+           "lost between shims %.0f (%u runs)\n",
+           median(mbps, runs), median(rex, runs), median(full, runs), median(parked, runs), median(refused, runs),
+           median(lost, runs), runs);
     fipsd_ustack_listener_close(la); fipsd_ustack_listener_close(lb);
     fipsd_runtime_shutdown(w.rt); CHECK(fipsd_runtime_run(w.rt) == FIPSD_RUN_OK);
     world_destroy(&w);

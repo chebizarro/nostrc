@@ -129,12 +129,17 @@ static bool native_oversize(handlers *h, const fips_node_addr *dest, const sessi
     METRIC(h, native, drop_oversize);
     return true;
 }
+static bool reserved_port(uint16_t sp, uint16_t dp);
+static bool send_host(handlers *h, fips_session_entry *entry, session_ext *x, uint16_t sp, uint16_t dp,
+                      const uint8_t *payload, size_t len);
 static void flush_pending(handlers *h, fips_session_entry *entry, session_ext *x)
 {
     size_t n = x->pending_len; x->pending_len = 0;
     for (size_t i = 0; i < n; ++i) {
         pending_datagram *d = &x->pending[i];
-        if (entry->occupied && x->established &&
+        if (entry->occupied && x->established && reserved_port(d->src_port, d->dst_port))
+            (void)send_host(h, entry, x, d->src_port, d->dst_port, d->bytes, d->len); /* refusals are its own notices */
+        else if (entry->occupied && x->established &&
             !native_oversize(h, &entry->peer, x, d->src_port, d->dst_port, d->len) &&
             !send_data(h, entry, x, d->src_port, d->dst_port, d->bytes, d->len)) {
             fipsd_node_notice notice = {.kind = FIPSD_NOTICE_SEND_FAILED, .peer = x->peer};
@@ -155,18 +160,19 @@ static void queue_pending(handlers *h, session_ext *x, uint16_t sp, uint16_t dp,
     d->src_port = sp; d->dst_port = dp; d->len = len;
     if (len) memcpy(d->bytes, payload, len);
 }
-static void hold(handlers *h, const fips_node_addr *dest, uint16_t sp, uint16_t dp, const uint8_t *payload, size_t len)
+static bool hold(handlers *h, const fips_node_addr *dest, uint16_t sp, uint16_t dp, const uint8_t *payload, size_t len)
 {
     size_t slot = SIZE_MAX;
     for (size_t i = 0; i < h->cfg.session_capacity; ++i) {
         if (h->held[i].used && !memcmp(h->held[i].dest.bytes, dest->bytes, 16)) { slot = i; break; }
         if (!h->held[i].used && slot == SIZE_MAX) slot = i;
     }
-    if (slot == SIZE_MAX) { METRIC(h, session, pending_destinations_full); return; }
+    if (slot == SIZE_MAX) { METRIC(h, session, pending_destinations_full); return false; }
     if (!h->held[slot].used) {
         h->held[slot].items = h->held[slot].items ? h->held[slot].items : calloc(h->cfg.pending_per_destination, sizeof(pending_datagram));
-        if (!h->held[slot].items) return;
+        if (!h->held[slot].items) return false;
         h->held[slot].used = true; h->held[slot].dest = *dest; h->held[slot].len = 0; h->held[slot].since = hs_now(h);
+        ++h->held_used;
     }
     if (h->held[slot].len == h->cfg.pending_per_destination) {
         memmove(h->held[slot].items, h->held[slot].items + 1, (h->held[slot].len - 1) * sizeof(pending_datagram));
@@ -176,6 +182,7 @@ static void hold(handlers *h, const fips_node_addr *dest, uint16_t sp, uint16_t 
     pending_datagram *d = &h->held[slot].items[h->held[slot].len++];
     d->src_port = sp; d->dst_port = dp; d->len = len;
     if (len) memcpy(d->bytes, payload, len);
+    return true;
 }
 static bool admit_opening(handlers *h, bool new_entry, const fips_session_entry *replaced)
 {
@@ -221,6 +228,126 @@ static fips_session_entry *open_session(handlers *h, const fips_node_addr *dest)
     hs_mark_dirty(h);
     return entry->occupied ? entry : NULL;
 }
+/* ---- host datagrams behind a lost route (nostrc-3231q) ----
+ * Upstream's send_outbound / hold_for_relookup / send_held for the IPv6
+ * adapter's datagrams (a reserved port) on an established session. One goes
+ * only when routing has a next hop for it now; otherwise it is held behind a
+ * lookup in dest's held queue, and every later one to dest queues behind it,
+ * so the host's order survives. The queue goes again, in order, when the
+ * lookup resolves, when the session's peer sends, on a new datagram once the
+ * route is back, or on the tick; the first that still cannot go is held again
+ * with the rest behind it. A datagram over the route's payload limit (the
+ * next hop's link MTU under the path MTUs learned for dest) is refused Too
+ * Big, and one that cannot be held, or whose hold ages out, No Route: each a
+ * FIPSD_NOTICE_HOST_REFUSED carrying the datagram, which the IPv6 shim
+ * answers with ICMPv6. Native datagrams are untouched.
+ * The check runs before the session AEAD. A route lost between that and the
+ * sealed packet's completion (fipsd_dp_result's route and link send) still
+ * drops it there, counted; see docs/designs/fips-embedded-ipv6-spike. */
+static bool reserved_port(uint16_t sp, uint16_t dp)
+{ return sp <= FIPSD_NATIVE_PORT_STANDARD_MAX || dp <= FIPSD_NATIVE_PORT_STANDARD_MAX; }
+static size_t held_slot(handlers *h, const fips_node_addr *dest)
+{
+    if (!h->held_used) return SIZE_MAX;
+    for (size_t i = 0; i < h->cfg.session_capacity; ++i)
+        if (h->held[i].used && !memcmp(h->held[i].dest.bytes, dest->bytes, 16)) return i;
+    return SIZE_MAX;
+}
+static void refuse_host(handlers *h, const fips_node_addr *dest, fipsd_host_refusal why, uint16_t limit,
+                        uint16_t sp, uint16_t dp, const uint8_t *payload, size_t len)
+{
+    fipsd_node_notice n = {.kind = FIPSD_NOTICE_HOST_REFUSED, .peer = *dest, .value = why, .depth = limit,
+                           .src_port = sp, .dst_port = dp};
+    hs_notice_full(h, &n, payload, len);
+    ++h->counters.host_refused;
+}
+/* Upstream's RoutingHold: with no peers routing cannot have converged, and
+ * for routing_hold_ms after the first one blooms are still spreading. */
+static bool routing_hold_active(handlers *h, bool has_peers)
+{
+    fips_instant now = hs_now(h);
+    if (!has_peers) { h->peers_seen = false; return true; }
+    if (!h->peers_seen) { h->peers_seen = true; h->peers_since = now; }
+    return hs_elapsed_ms(now, h->peers_since) < h->cfg.routing_hold_ms;
+}
+/* Whether dest has a next hop now; *limit, the largest datagram payload it carries. */
+static bool host_route(handlers *h, const fips_node_addr *dest, const session_ext *x, uint16_t *limit, bool *has_peers)
+{
+    uint16_t mtu;
+    if (!fipsd_dp_route_probe(h, dest, &mtu, has_peers)) return false;
+    if (x && x->mmp_live && x->mmp.path_mtu.current_mtu && x->mmp.path_mtu.current_mtu < mtu) mtu = x->mmp.path_mtu.current_mtu;
+    *limit = mtu && mtu != UINT16_MAX ? fips_framing_payload_limit(mtu) : UINT16_MAX;
+    return true;
+}
+static bool hold_host(handlers *h, const fips_node_addr *dest, uint16_t sp, uint16_t dp, const uint8_t *payload, size_t len)
+{
+    if (hold(h, dest, sp, dp, payload, len)) { ++h->counters.host_held; return true; }
+    refuse_host(h, dest, FIPSD_HOST_REFUSED_NO_ROUTE, 0, sp, dp, payload, len);
+    return false;
+}
+/* Held while a lookup is out or routing is still converging; otherwise
+ * nothing is working to reach dest, and the host hears so now. */
+static bool hold_for_relookup(handlers *h, const fips_node_addr *dest, bool has_peers,
+                              uint16_t sp, uint16_t dp, const uint8_t *payload, size_t len)
+{
+    fips_probe_lookup_outcome_kind kind = hs_lookup_initiate_outcome(h, dest, NULL);
+    bool pending = kind == FIPS_PROBE_LOOKUP_Sent || kind == FIPS_PROBE_LOOKUP_Deduplicated;
+    if (!pending && !routing_hold_active(h, has_peers)) {
+        refuse_host(h, dest, FIPSD_HOST_REFUSED_NO_ROUTE, 0, sp, dp, payload, len);
+        return false;
+    }
+    if (!hold_host(h, dest, sp, dp, payload, len)) return false;
+    size_t slot = held_slot(h, dest);
+    if (kind == FIPS_PROBE_LOOKUP_Sent && slot != SIZE_MAX) { /* a new lookup restarts the age */
+        h->held[slot].since = hs_now(h); h->held_restamped = true;
+    }
+    return true;
+}
+static bool send_host(handlers *h, fips_session_entry *entry, session_ext *x, uint16_t sp, uint16_t dp,
+                      const uint8_t *payload, size_t len)
+{
+    fips_node_addr dest = entry->peer;
+    uint16_t limit; bool has_peers;
+    if (!host_route(h, &dest, x, &limit, &has_peers)) return hold_for_relookup(h, &dest, has_peers, sp, dp, payload, len);
+    if (len > limit) { refuse_host(h, &dest, FIPSD_HOST_REFUSED_TOO_BIG, limit, sp, dp, payload, len); return false; }
+    if (send_data(h, entry, x, sp, dp, payload, len)) return true;
+    /* Routed, but the link's lane or the seal refused it now: keep its place. */
+    return hold_host(h, &dest, sp, dp, payload, len);
+}
+static bool session_send(handlers *h, const fips_node_addr *dest, uint16_t sp, uint16_t dp, const uint8_t *payload,
+                         size_t len, bool replay);
+/* Send slot's held datagrams again in order (upstream send_held). Each goes
+ * as a new one would, so the first that still cannot go is held again (in a
+ * fresh queue) and the rest queue behind it. */
+static void release_held(handlers *h, size_t slot)
+{
+    fips_node_addr dest = h->held[slot].dest;
+    fips_instant since = h->held[slot].since;
+    pending_datagram *items = h->held[slot].items; size_t n = h->held[slot].len;
+    h->held[slot].items = NULL; h->held[slot].used = false; h->held[slot].len = 0; --h->held_used;
+    h->held_restamped = false;
+    for (size_t j = 0; j < n; ++j) {
+        pending_datagram *d = &items[j];
+        if (reserved_port(d->src_port, d->dst_port)) ++h->counters.host_released;
+        (void)session_send(h, &dest, d->src_port, d->dst_port, d->bytes, d->len, true);
+        hs_wipe(h, FIPSD_WIPE_HELD_CONSUMED, d, sizeof *d);
+    }
+    /* Held again: the destination keeps its age (upstream hold_again) unless a new lookup restarted it. */
+    size_t again = held_slot(h, &dest);
+    if (again != SIZE_MAX && !h->held_restamped) h->held[again].since = since;
+    if (!h->held[slot].items) h->held[slot].items = items;
+    else free(items); /* re-held meanwhile into a fresh array; this one is zero */
+}
+/* Release dest's held datagrams when its session is up and the route is back. */
+static void retry_held(handlers *h, const fips_node_addr *dest)
+{
+    size_t slot = held_slot(h, dest);
+    if (slot == SIZE_MAX) return;
+    fips_session_entry *entry = fips_session_table_by_peer(&h->sessions, *dest);
+    session_ext *x = entry ? hs_session_ext(h, entry) : NULL;
+    uint16_t limit; bool has_peers;
+    if (x && x->established && host_route(h, dest, x, &limit, &has_peers)) release_held(h, slot);
+}
 bool hs_session_open(handlers *h, const fips_node_addr *dest, bool *not_admitted)
 {
     if (not_admitted) *not_admitted = false;
@@ -231,12 +358,28 @@ bool hs_session_open(handlers *h, const fips_node_addr *dest, bool *not_admitted
     }
     return open_session(h, dest) != NULL;
 }
-bool hs_session_send(handlers *h, const fips_node_addr *dest, uint16_t sp, uint16_t dp, const uint8_t *payload, size_t len)
+static bool session_send(handlers *h, const fips_node_addr *dest, uint16_t sp, uint16_t dp, const uint8_t *payload,
+                         size_t len, bool replay)
 {
     if (!memcmp(dest->bytes, h->me.bytes, 16)) { hs_native_deliver(h, dest, sp, dp, payload, len); return true; }
     fips_session_entry *entry = fips_session_table_by_peer(&h->sessions, *dest);
     session_ext *x = entry ? hs_session_ext(h, entry) : NULL;
     if (native_oversize(h, dest, x, sp, dp, len)) return false;
+    if (entry && x->established && reserved_port(sp, dp)) {
+        size_t slot = held_slot(h, dest);
+        if (slot != SIZE_MAX) {
+            /* Behind dest's held datagrams, which go first once the route is
+             * back (upstream queues behind pending_tun_packets and flushes). A
+             * replay is already sending them in order. */
+            uint16_t limit; bool has_peers;
+            if (replay || !host_route(h, dest, x, &limit, &has_peers)) return hold_host(h, dest, sp, dp, payload, len);
+            release_held(h, slot);
+            if (held_slot(h, dest) != SIZE_MAX) return hold_host(h, dest, sp, dp, payload, len);
+            entry = fips_session_table_by_peer(&h->sessions, *dest);
+            x = entry ? hs_session_ext(h, entry) : NULL;
+        }
+        if (entry && x->established) return send_host(h, entry, x, sp, dp, payload, len);
+    }
     if (entry && x->established) return send_data(h, entry, x, sp, dp, payload, len);
     if (!entry) {
         if (!admit_opening(h, true, NULL)) {
@@ -267,6 +410,10 @@ bool hs_session_send(handlers *h, const fips_node_addr *dest, uint16_t sp, uint1
     queue_pending(h, x, sp, dp, payload, len);
     return true;
 }
+bool hs_session_send(handlers *h, const fips_node_addr *dest, uint16_t sp, uint16_t dp, const uint8_t *payload, size_t len)
+{
+    return session_send(h, dest, sp, dp, payload, len, false);
+}
 void hs_session_coords_resolved(handlers *h, const fips_node_addr *dest)
 {
     fips_session_entry *entry = fips_session_table_by_peer(&h->sessions, *dest);
@@ -275,20 +422,11 @@ void hs_session_coords_resolved(handlers *h, const fips_node_addr *dest)
         if (!x->has_dest_coords) (void)dest_coords(h, dest, x);
         if (x->established) flush_pending(h, entry, x);
     }
-    for (size_t i = 0; i < h->cfg.session_capacity; ++i) {
-        if (!h->held[i].used || memcmp(h->held[i].dest.bytes, dest->bytes, 16)) continue;
-        /* Detach the queue first: a replay that holds again takes a fresh array
-         * (hold allocates when items is NULL) instead of the one being drained. */
-        pending_datagram *items = h->held[i].items; size_t n = h->held[i].len;
-        h->held[i].items = NULL; h->held[i].used = false; h->held[i].len = 0;
-        for (size_t j = 0; j < n; ++j) {
-            pending_datagram *d = &items[j];
-            (void)hs_session_send(h, dest, d->src_port, d->dst_port, d->bytes, d->len);
-            hs_wipe(h, FIPSD_WIPE_HELD_CONSUMED, d, sizeof *d);
-        }
-        if (!h->held[i].items) h->held[i].items = items;
-        else free(items); /* re-held meanwhile into a fresh array; this one is zero */
-    }
+    /* release_held detaches the queue first: a replay that holds again takes
+     * a fresh array (hold allocates when items is NULL) instead of the one
+     * being drained. */
+    size_t slot = held_slot(h, dest);
+    if (slot != SIZE_MAX) release_held(h, slot);
 }
 static void setup_received(handlers *h, peer_rec *rec, const fips_session_datagram *dg, uint8_t *frame, size_t len)
 {
@@ -407,7 +545,9 @@ void hs_session_message(handlers *h, fips_session_entry *entry, uint64_t epoch, 
         fips_session_note_activity(entry, hs_now(h));
         const uint8_t *data = fips_reader_rest(&r);
         size_t data_len = fips_reader_remaining(&r);
-        hs_native_deliver(h, &entry->peer, ports.src_port, ports.dst_port, data, data_len);
+        fips_node_addr from = entry->peer;
+        hs_native_deliver(h, &from, ports.src_port, ports.dst_port, data, data_len);
+        if (h->held_used) retry_held(h, &from); /* the peer's traffic: try its held datagrams again */
         return;
     }
     if (x) hs_mmp_session_message(h, entry, x, epoch, inner.msg_type, payload.data, payload.len);
@@ -541,13 +681,23 @@ void hs_session_tick(handlers *h, fips_instant now)
         if (seconds > (UINT64_MAX - hold_ms) / 1000) { hold_ms = UINT64_MAX; break; }
         hold_ms += seconds * 1000;
     }
-    for (size_t i = 0; i < h->cfg.session_capacity; ++i)
-        if (h->held[i].used && hs_elapsed_ms(now, h->held[i].since) > hold_ms) {
-            fipsd_node_notice n = {.kind = FIPSD_NOTICE_SEND_FAILED, .peer = h->held[i].dest, .value = h->held[i].len};
-            hs_notice_full(h, &n, NULL, 0);
-            if (h->held[i].len) hs_wipe(h, FIPSD_WIPE_HELD_EXPIRED, h->held[i].items, h->held[i].len * sizeof(pending_datagram));
-            h->held[i].used = false; h->held[i].len = 0;
+    for (size_t i = 0; i < h->cfg.session_capacity && h->held_used; ++i) {
+        if (!h->held[i].used) continue;
+        fips_node_addr dest = h->held[i].dest;
+        retry_held(h, &dest);
+        if (!h->held[i].used || memcmp(h->held[i].dest.bytes, dest.bytes, 16) || hs_elapsed_ms(now, h->held[i].since) <= hold_ms)
+            continue;
+        fipsd_node_notice n = {.kind = FIPSD_NOTICE_SEND_FAILED, .peer = dest, .value = h->held[i].len};
+        hs_notice_full(h, &n, NULL, 0);
+        /* Each host datagram is answered as a final lookup timeout answers it (upstream release_held_tun). */
+        for (size_t j = 0; j < h->held[i].len; ++j) {
+            const pending_datagram *d = &h->held[i].items[j];
+            if (reserved_port(d->src_port, d->dst_port))
+                refuse_host(h, &dest, FIPSD_HOST_REFUSED_NO_ROUTE, 0, d->src_port, d->dst_port, d->bytes, d->len);
         }
+        if (h->held[i].len) hs_wipe(h, FIPSD_WIPE_HELD_EXPIRED, h->held[i].items, h->held[i].len * sizeof(pending_datagram));
+        h->held[i].used = false; h->held[i].len = 0; --h->held_used;
+    }
 }
 void hs_session_close_all(handlers *h)
 {

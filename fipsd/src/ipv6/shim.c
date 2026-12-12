@@ -57,6 +57,11 @@ struct fipsd_ipv6_shim {
     fipsd_ipv6_queue *queue;
     fipsd_ipv6_icmp_limiter *limiter;  /* reader-only */
     fips_token_bucket unreachable;     /* reader-only */
+    /* The mesh receiver's own, for the node's refusals (nostrc-3231q): the
+     * reader's are unsynchronized, and the two fibers run concurrently. */
+    fipsd_ipv6_icmp_limiter *mesh_limiter;
+    fips_token_bucket mesh_unreachable;
+    uint8_t *answer_scratch;           /* mesh receiver, FIPSD_IPV6_ANSWER_SCRATCH */
     fips_clock clock;
     uint8_t our[16];
     int fd;
@@ -68,7 +73,7 @@ struct fipsd_ipv6_shim {
     fipsd_ipv6_fragments *frags;
     _Atomic uint64_t read, hairpinned, off_mesh, unreachable_sent, too_big, forwarded, fragments, send_refused;
     _Atomic uint64_t delivered, undeliverable, written, write_errors, clamped_out, clamped_in, passed_through, path_updates;
-    _Atomic uint64_t passthrough_drops;
+    _Atomic uint64_t passthrough_drops, send_parked;
 };
 #define COUNT(s, field) atomic_fetch_add_explicit(&(s)->field, 1, memory_order_relaxed)
 static fips_instant now_of(fipsd_ipv6_shim *s) { return s->clock.now(s->clock.ctx); }
@@ -86,10 +91,11 @@ fipsd_ipv6_shim *fipsd_ipv6_shim_create(const fipsd_ipv6_shim_config *cfg)
     s->notices = cfg->notices ? cfg->notices : fipsd_node_handlers_notices(cfg->handlers);
     s->queue = fipsd_ipv6_queue_create(cfg->host_queue);
     s->limiter = calloc(1, sizeof *s->limiter);
+    s->mesh_limiter = calloc(1, sizeof *s->mesh_limiter); s->answer_scratch = malloc(FIPSD_IPV6_ANSWER_SCRATCH);
     s->read_buf = malloc(READ_MAX); s->scratch = malloc(READ_MAX); s->rx_scratch = malloc(RX_MAX);
     s->frags = calloc(1, sizeof *s->frags);
     s->stop = go_channel_create(1); s->done = go_channel_create(3);
-    if (!s->queue || !s->limiter || !s->read_buf || !s->scratch || !s->rx_scratch || !s->frags || !s->stop || !s->done ||
+    if (!s->queue || !s->limiter || !s->mesh_limiter || !s->answer_scratch || !s->read_buf || !s->scratch || !s->rx_scratch || !s->frags || !s->stop || !s->done ||
         !s->notices || fipsd_ipv6_mesh_state_init(&s->state, cfg->key_capacity, cfg->path_capacity) < 0) {
         fipsd_ipv6_shim_destroy(s); errno = ENOMEM; return NULL;
     }
@@ -97,7 +103,9 @@ fipsd_ipv6_shim *fipsd_ipv6_shim_create(const fipsd_ipv6_shim_config *cfg)
     fipsd_ipv6_from_mesh seed = {.kind = FIPSD_IPV6_MESH_NODE_MTU, .payload_limit = limit};
     (void)fipsd_ipv6_mesh_state_apply(&s->state, &seed, NULL);
     fipsd_ipv6_icmp_limiter_init(s->limiter);
+    fipsd_ipv6_icmp_limiter_init(s->mesh_limiter);
     fipsd_ipv6_unreachable_bucket_init(&s->unreachable, now_of(s));
+    fipsd_ipv6_unreachable_bucket_init(&s->mesh_unreachable, now_of(s));
     if (cfg->tun) fipsd_tun_set_host_drops(cfg->tun, fipsd_ipv6_queue_counter(s->queue));
     else {
         if (fipsd_ipv6_pipe_attach(cfg->pipe, fipsd_ipv6_queue_counter(s->queue)) < 0) { fipsd_ipv6_shim_destroy(s); errno = EBUSY; return NULL; }
@@ -116,7 +124,7 @@ void fipsd_ipv6_shim_destroy(fipsd_ipv6_shim *s)
     fipsd_ipv6_mesh_state_destroy(&s->state);
     if (s->stop) go_channel_unref(s->stop);
     if (s->done) go_channel_unref(s->done);
-    free(s->limiter); free(s->read_buf); free(s->scratch); free(s->rx_scratch); free(s->frags);
+    free(s->limiter); free(s->mesh_limiter); free(s->answer_scratch); free(s->read_buf); free(s->scratch); free(s->rx_scratch); free(s->frags);
     free(s);
 }
 fipsd_ipv6_mesh_state *fipsd_ipv6_shim_state(fipsd_ipv6_shim *s) { return &s->state; }
@@ -134,7 +142,7 @@ fipsd_ipv6_shim_counters fipsd_ipv6_shim_counters_read(const fipsd_ipv6_shim *s)
         .undeliverable = LOAD(undeliverable), .written = LOAD(written), .write_errors = LOAD(write_errors),
         .clamped_out = LOAD(clamped_out), .clamped_in = LOAD(clamped_in), .passed_through = LOAD(passed_through),
         .path_updates = LOAD(path_updates), .host_drops = fipsd_ipv6_queue_dropped(s->queue),
-        .passthrough_drops = LOAD(passthrough_drops)};
+        .passthrough_drops = LOAD(passthrough_drops), .send_parked = LOAD(send_parked)};
 #undef LOAD
 }
 
@@ -149,15 +157,28 @@ static void answer_oversize(fipsd_ipv6_shim *s, const uint8_t *packet, size_t le
 {
     if (fipsd_ipv6_answer_oversize(packet, len, mtu, s->limiter, now_of(s), s->queue)) COUNT(s, too_big);
 }
+/* Hands a datagram to the node, parking the reader while the dispatcher's
+ * mailbox is full, as upstream's reader blocks on its channel (nostrc-c65a5):
+ * back-pressure toward the host (the pipe fills, a TUN's kernel queue fills),
+ * never a wait inside the dispatcher, which takes commands without waiting on
+ * the shim. A stop ends the park; the datagram is then carried as the stop's
+ * drain carries the pipe: it parks again until the runtime itself is shutting
+ * down (its root context cancelled), after which it only takes the room there
+ * is. Refused (counted) only then, or for an oversize datagram. */
 static void send_datagram(fipsd_ipv6_shim *s, const fips_node_addr *peer, const uint8_t *payload, size_t len)
 {
-    if (fipsd_node_handlers_send(s->cfg.handlers, peer, FIPSD_IPV6_PORT, FIPSD_IPV6_PORT, payload, len) == 0) {
-        COUNT(s, forwarded); return;
-    }
-    /* The dispatcher's mailbox is full (upstream's reader blocks on its
-     * channel instead); dropped and counted, logged at each doubling. */
+    fipsd_node_handlers *h = s->cfg.handlers;
+    if (fipsd_node_handlers_send(h, peer, FIPSD_IPV6_PORT, FIPSD_IPV6_PORT, payload, len) == 0) { COUNT(s, forwarded); return; }
+    COUNT(s, send_parked);
+    int rc = -1;
+    if (!go_channel_is_closed(s->stop))
+        rc = fipsd_node_handlers_send_wait(h, peer, FIPSD_IPV6_PORT, FIPSD_IPV6_PORT, payload, len, s->stop);
+    if (rc != 0 && s->rt && !go_context_is_canceled(fipsd_runtime_context(s->rt)))
+        rc = fipsd_node_handlers_send_wait(h, peer, FIPSD_IPV6_PORT, FIPSD_IPV6_PORT, payload, len,
+                                           go_context_done(fipsd_runtime_context(s->rt)));
+    if (rc == 0) { COUNT(s, forwarded); return; }
     uint64_t n = COUNT(s, send_refused) + 1;
-    if ((n & (n - 1)) == 0) FIPSD_WARN(MOD, "node not taking datagrams; dropping packets toward it (dropped=%llu)", (unsigned long long)n);
+    if ((n & (n - 1)) == 0) FIPSD_WARN(MOD, "node not taking datagrams at shutdown; dropping packets toward it (dropped=%llu)", (unsigned long long)n);
 }
 /* The node-side judgement upstream takes on a datagram it holds, with the
  * shim's replica of the node's limits: a payload over the smaller of the
@@ -240,6 +261,7 @@ static void pipe_reader(void *arg)
         void *v = NULL, *stop = NULL;
         GoSelectCase cases[] = {{GO_SELECT_RECEIVE, outbound, NULL, &v}, {GO_SELECT_RECEIVE, s->stop, NULL, &stop}};
         if (go_select(cases, 2) != 0 || !v) continue;
+        fipsd_ipv6_pipe_took(s->cfg.pipe);
         fipsd_ipv6_packet *p = v;
         bool more = handle_tun_packet(s, p->bytes, p->len);
         free(p);
@@ -312,10 +334,34 @@ static void deliver(fipsd_ipv6_shim *s, const fipsd_node_notice *n)
     (void)fipsd_ipv6_queue_send(s->queue, s->rx_scratch, (size_t)len);
     FIPSD_PERF_END(tun_start, TUN_WRITE);
 }
+/* The node will not send a host datagram (nostrc-3231q): the host is owed
+ * an ICMPv6 answer quoting it, as upstream's ipv6tun.answer(refusal). */
+static void owed(void *user, const fipsd_ipv6_owed *o)
+{
+    fipsd_ipv6_shim *s = user;
+    if (o->kind == FIPSD_IPV6_OWED_TOO_BIG) {
+        if (fipsd_ipv6_answer_oversize(o->packet, o->len, o->mtu, s->mesh_limiter, now_of(s), s->queue)) COUNT(s, too_big);
+    } else if (fipsd_ipv6_answer_unreachable(o->packet, o->len, &s->mesh_unreachable, now_of(s), s->queue)) {
+        COUNT(s, unreachable_sent);
+    }
+}
+static void refused(fipsd_ipv6_shim *s, const fipsd_node_notice *n)
+{
+    const uint8_t *payloads[1] = {n->payload}; size_t lens[1] = {n->len};
+    fipsd_ipv6_refusal r = {.kind = n->value == FIPSD_HOST_REFUSED_TOO_BIG ? FIPSD_IPV6_REFUSAL_TOO_BIG : FIPSD_IPV6_REFUSAL_NO_ROUTE,
+        .peer = n->peer, .payload_limit = n->depth > UINT16_MAX ? UINT16_MAX : (uint16_t)n->depth,
+        .payloads = payloads, .lens = lens, .count = 1};
+    (void)fipsd_ipv6_answer(&r, s->our, s->answer_scratch, FIPSD_IPV6_ANSWER_SCRATCH, owed, s);
+}
 static void on_notice(fipsd_ipv6_shim *s, fipsd_node_notice *n)
 {
     fipsd_ipv6_from_mesh m;
     switch (n->kind) {
+    case FIPSD_NOTICE_HOST_REFUSED:
+        /* The host's own datagram: answered here, not passed through. */
+        if (n->dst_port == FIPSD_IPV6_PORT) refused(s, n);
+        fipsd_node_notice_free(n);
+        return;
     case FIPSD_NOTICE_DATAGRAM:
         if (n->dst_port == FIPSD_IPV6_PORT) { deliver(s, n); fipsd_node_notice_free(n); return; }
         /* A datagram on another port still proves the peer routable. */

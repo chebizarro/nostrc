@@ -365,6 +365,10 @@ struct fipsd_node_handlers {
     fips_session_setup_limiter setup_limiter;
     fips_setup_entry *setup_entries;
     struct { bool used; fips_node_addr dest; pending_datagram *items; size_t len; fips_instant since; } *held; /* awaiting lookup */
+    size_t held_used;          /* held[] slots in use: the hot paths skip the scan at 0 */
+    bool held_restamped;       /* a lookup sent during a release restarted the held age */
+    bool peers_seen;           /* routing hold (upstream RoutingHold): peers since peers_since */
+    fips_instant peers_since;
     /* Probes */
     probe_job probes[FIPSD_HANDLERS_PROBE_JOBS];
     uint64_t next_probe_id;

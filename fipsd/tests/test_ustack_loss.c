@@ -1,0 +1,265 @@
+/* Loss recovery of the userspace TCP stack (nostrc-o2xea): NewReno partial
+ * acknowledgements (RFC 6582) around lwIP's Reno. Two in-process nodes
+ * (ustack_harness.h); the stack's drop seam loses three new data segments
+ * of one stream inside one window, a few segments apart. lwIP's fast
+ * retransmit repairs the first hole; each partial ACK then retransmits the
+ * next at once, so the three are sent again exactly once each and no RTO
+ * (go-back-N over the whole window, at least 1 s) runs. Plain Reno leaves
+ * fast recovery on the first new ACK and waits for the RTO for the other two.
+ * The seam sees every segment, so the data segments sent again are counted
+ * there, by the stack's own mark of a retransmission (its total also holds
+ * the closing FIN some connections repeat; and a new segment a full pipe
+ * refused comes back to the seam when it is sent, which is not one).
+ * Then the mixed TUN run's stall at 1% loss: the second hole's partial ACK
+ * offers a window smaller than a segment (a kernel peer whose reader is
+ * behind does), so its retransmission cannot go and waits in front of
+ * segments in flight; the RTO puts those in front of it. Unless the stack
+ * restores the order, the head never fits the window, persist never sends,
+ * and the transfer stalls for good.
+ * Last, the same run's other half: a peer in loss recovery resends old data
+ * carrying fresh ACKs while its window edge stays put. lwIP took the window
+ * only from newer segments, so it advanced lastack under the old window and
+ * sent past the peer's edge. The receiver's ACKs are rewritten to an old
+ * sequence number with a window that keeps one edge; nothing the sender sends
+ * may end past it. */
+#define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE 1
+#include "ustack_harness.h"
+#include "ustack/internal.h"   /* ustack_test_drop_out */
+#include <pthread.h>
+#include <time.h>
+
+#define STREAM_BYTES (2u * 1024u * 1024u)
+static const unsigned lose[] = {200, 203, 206};   /* new data segments, counted from the stream's first */
+#define LOSSES (sizeof lose / sizeof lose[0])
+
+typedef struct lossy {
+    uint8_t from[16];
+    bool started; uint32_t next;   /* the sequence number after the highest sent */
+    unsigned segments;             /* new data segments seen */
+    _Atomic unsigned dropped, resent;
+} lossy;
+static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+/* The stack fiber's: new data from `from` (a sequence number at or past the
+ * highest seen; a retransmission always goes through, and so does a new
+ * segment seen before, which a full pipe refused). */
+static bool drop(void *user, uint8_t *p, size_t len, bool retransmission)
+{
+    lossy *x = user;
+    if (len < 60 || p[6] != 6 || memcmp(p + 8, x->from, 16)) return false;
+    size_t data = len - 40 - (size_t)(p[52] >> 4) * 4;
+    if (!data) return false;
+    if (retransmission) { atomic_fetch_add(&x->resent, 1); return false; }
+    uint32_t seq = be32(p + 44), end = seq + (uint32_t)data;
+    if (x->started && (int32_t)(seq - x->next) < 0) return false;
+    x->started = true; x->next = end;
+    unsigned i = x->segments++;
+    for (size_t k = 0; k < LOSSES; ++k)
+        if (i == lose[k]) { atomic_fetch_add(&x->dropped, 1); return true; }
+    return false;
+}
+/* The second phase's seam: loses two new segments of `from`'s stream; from
+ * the first retransmission until the second, every segment `to` sends offers
+ * a window of CLAMP_WINDOW bytes (lwIP takes it from the ACK that advances,
+ * the partial ACK). The second retransmission can only be the hole the
+ * window held back, sent once the RTO and persist get to it. */
+#define CLAMP_WINDOW 64u
+static const unsigned lose2[] = {200, 203};
+typedef struct clamp {
+    lossy l;
+    uint8_t to[16];
+    _Atomic bool clamping;
+    _Atomic unsigned clamped;
+} clamp;
+static void set16(uint8_t *tcp, size_t at, uint16_t v)   /* RFC 1624 incremental checksum */
+{
+    uint32_t sum = (uint16_t)~(tcp[16] << 8 | tcp[17]);
+    sum += (uint16_t)~(tcp[at] << 8 | tcp[at + 1]);
+    sum += v;
+    while (sum >> 16) sum = (sum & 0xffffu) + (sum >> 16);
+    uint16_t c = (uint16_t)~sum;
+    tcp[at] = (uint8_t)(v >> 8); tcp[at + 1] = (uint8_t)v;
+    tcp[16] = (uint8_t)(c >> 8); tcp[17] = (uint8_t)c;
+}
+static void set_window(uint8_t *tcp, uint16_t wnd) { set16(tcp, 14, wnd); }
+static bool clamp_drop(void *user, uint8_t *p, size_t len, bool retransmission)
+{
+    clamp *x = user;
+    if (len < 60 || p[6] != 6) return false;
+    if (!memcmp(p + 8, x->to, 16)) {
+        if (atomic_load(&x->clamping)) { set_window(p + 40, CLAMP_WINDOW >> 2); atomic_fetch_add(&x->clamped, 1); }   /* TCP_RCV_SCALE 2 */
+        return false;
+    }
+    if (memcmp(p + 8, x->l.from, 16)) return false;
+    size_t data = len - 40 - (size_t)(p[52] >> 4) * 4;
+    if (!data) return false;
+    if (retransmission) {
+        atomic_store(&x->clamping, atomic_fetch_add(&x->l.resent, 1) == 0);
+        return false;
+    }
+    uint32_t seq = be32(p + 44), end = seq + (uint32_t)data;
+    if (x->l.started && (int32_t)(seq - x->l.next) < 0) return false;
+    x->l.started = true; x->l.next = end;
+    unsigned i = x->l.segments++;
+    for (size_t k = 0; k < sizeof lose2 / sizeof lose2[0]; ++k)
+        if (i == lose2[k]) { atomic_fetch_add(&x->l.dropped, 1); return true; }
+    return false;
+}
+/* The third phase's seam. After STEADY_ACKS of the receiver's bare ACKs
+ * (the receiver sends no data) it fixes the receiver's right edge (the
+ * furthest offered: the scaled window field rounds it down by up to 3 bytes,
+ * so consecutive ACKs of one edge can differ); from then
+ * every bare ACK carries a sequence number OLD_BY older (below the one the
+ * sender took the window from) and the window that keeps that edge, until
+ * its ACK is within EDGE_SLACK of it. Meanwhile nothing the sender sends may
+ * end past the edge, data or bare ACK (its replies to those out-of-window
+ * segments). */
+#define STEADY_ACKS 64u
+#define OLD_BY 65536u
+#define EDGE_SLACK 2440u
+typedef struct edge {
+    uint8_t from[16], to[16];
+    uint8_t ports[4];         /* the connection's (A's source, B's), from A's first data */
+    bool locked;
+    unsigned steady, state;   /* 0 steady, 1 edge held, 2 done */
+    uint32_t edge, last_ack;
+    _Atomic unsigned held, fresh, past_data, past_ack;
+} edge;
+static bool edge_seam(void *user, uint8_t *p, size_t len, bool retransmission)
+{
+    (void)retransmission;
+    edge *x = user;
+    if (len < 60 || p[6] != 6) return false;
+    uint8_t *t = p + 40, flags = t[13];
+    size_t data = len - 40 - (size_t)(t[12] >> 4) * 4;
+    uint32_t seq = be32(t + 4), ack = be32(t + 8);
+    bool bare = !data && (flags & 0x10) && !(flags & 0x07);   /* ACK, no FIN/SYN/RST */
+    bool from_a = !memcmp(p + 8, x->from, 16);
+    if (!x->locked) {   /* earlier phases' connections may still send: only this one counts */
+        if (!from_a || !data) return false;
+        memcpy(x->ports, t, 4); x->locked = true;
+    }
+    if (from_a ? memcmp(t, x->ports, 4) : (memcmp(t, x->ports + 2, 2) || memcmp(t + 2, x->ports, 2))) return false;
+    if (!from_a) {
+        if (!bare) return false;
+        uint32_t edge = ack + ((uint32_t)(t[14] << 8 | t[15]) << 2);   /* TCP_RCV_SCALE 2 */
+        if (x->state == 0) {
+            if (!x->steady++ || (int32_t)(edge - x->edge) > 0) x->edge = edge;
+            if (x->steady == STEADY_ACKS) { x->state = 1; x->last_ack = ack; }
+        }
+        else if (x->state == 1) {
+            if ((int32_t)(x->edge - ack) < (int32_t)EDGE_SLACK) { x->state = 2; return false; }
+            if ((int32_t)(ack - x->last_ack) > 0) atomic_fetch_add(&x->fresh, 1);
+            x->last_ack = ack;
+            uint32_t old = seq - OLD_BY;
+            set16(t, 4, (uint16_t)(old >> 16)); set16(t, 6, (uint16_t)old);
+            uint32_t room = x->edge - ack;   /* at least EDGE_SLACK here */
+            set_window(t, (uint16_t)(room > 0x3ffffu ? 0xffffu : room >> 2));
+            atomic_fetch_add(&x->held, 1);
+        }
+        return false;
+    }
+    if (x->state != 1) return false;
+    if (data && (int32_t)(seq + (uint32_t)data - x->edge) > 0) atomic_fetch_add(&x->past_data, 1);
+    if (bare && (int32_t)(seq - x->edge) > 0) atomic_fetch_add(&x->past_ack, 1);
+    return false;
+}
+static void *send_run(void *arg)
+{
+    job *j = arg;
+    uint8_t buf[32768];
+    for (size_t off = 0; off < j->bytes; off += sizeof buf) {
+        size_t n = j->bytes - off < sizeof buf ? j->bytes - off : sizeof buf;
+        for (size_t i = 0; i < n; ++i) buf[i] = pattern(j->seed, off + i);
+        CHECK(write_all(j->fd, buf, n) == 0);
+    }
+    CHECK(shutdown(j->fd, SHUT_WR) == 0);
+    return NULL;
+}
+static void transfer(world *w, fipsd_ustack_listener *l, size_t bytes, uint32_t seed)
+{
+    gof_socket_t c = fipsd_ustack_connect(w->st, &w->a.our, &w->b.our, fipsd_ustack_listener_port(l), WAIT_MS);
+    CHECK(c != GOF_INVALID_SOCKET);
+    gof_socket_t a = fipsd_ustack_accept(l, NULL, WAIT_MS); CHECK(a != GOF_INVALID_SOCKET);
+    bound(c); bound(a);
+    job j = {c, bytes, seed, 0};
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, send_run, &j) == 0);
+    uint8_t buf[32768];
+    size_t got = 0;
+    for (;;) {
+        ssize_t n = app_recv(a, buf, sizeof buf);
+        if (n < 0 && app_errno() == EINTR) continue;
+        CHECK(n >= 0);
+        if (n == 0) break;
+        for (ssize_t i = 0; i < n; ++i)
+            if (buf[i] != pattern(seed, got + (size_t)i)) { fprintf(stderr, "mismatch at %zu\n", got + (size_t)i); abort(); }
+        got += (size_t)n;
+    }
+    CHECK(got == bytes && pthread_join(t, NULL) == 0);
+    CHECK(app_close(c) == 0 && app_close(a) == 0);
+}
+
+int main(void)
+{
+    world w;
+    world_init(&w, NULL);
+    static lossy x;
+    world_up(&w);
+    memcpy(x.from, w.a.our.bytes, 16);
+    fipsd_ustack_listener *l = fipsd_ustack_listen(w.st, &w.b.our, 0); CHECK(l);
+    transfer(&w, l, 64 * 1024, 7);   /* sessions up, an RTT sample taken */
+    fipsd_ustack_counters k0 = fipsd_ustack_counters_read(w.st);
+    struct timespec t0, t1;
+    ustack_test_drop_out(drop, &x);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    transfer(&w, l, STREAM_BYTES, 9);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ustack_test_drop_out(NULL, NULL);
+    fipsd_ustack_counters k1 = fipsd_ustack_counters_read(w.st);
+    uint64_t rex = k1.retransmits - k0.retransmits, partial = k1.partial_acks - k0.partial_acks;
+    printf("%u KiB with %u segments lost in one window: data segments sent again %u, partial ACKs %llu "
+           "(stack retransmits %llu, pipe full %llu), %.3f s\n", STREAM_BYTES / 1024, atomic_load(&x.dropped),
+           atomic_load(&x.resent), (unsigned long long)partial, (unsigned long long)rex,
+           (unsigned long long)(k1.out_full - k0.out_full),
+           (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9);
+    CHECK(atomic_load(&x.dropped) == LOSSES);
+    CHECK(partial == LOSSES - 1);                /* fast retransmit, then one partial ACK per later hole */
+    CHECK(atomic_load(&x.resent) == LOSSES);     /* each lost segment once: no RTO resent the window */
+
+    static clamp y;
+    memcpy(y.l.from, w.a.our.bytes, 16); memcpy(y.to, w.b.our.bytes, 16);
+    k0 = fipsd_ustack_counters_read(w.st);
+    ustack_test_drop_out(clamp_drop, &y);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    transfer(&w, l, STREAM_BYTES, 11);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ustack_test_drop_out(NULL, NULL);
+    k1 = fipsd_ustack_counters_read(w.st);
+    printf("%u KiB, %u segments lost, the partial ACK offering %u bytes: %u ACKs clamped, send queue reordered after "
+           "the RTO %llu, %.3f s\n", STREAM_BYTES / 1024, atomic_load(&y.l.dropped), CLAMP_WINDOW,
+           atomic_load(&y.clamped), (unsigned long long)(k1.rto_reorders - k0.rto_reorders),
+           (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9);
+    CHECK(atomic_load(&y.l.dropped) == 2);
+    CHECK(atomic_load(&y.clamped) > 0);
+    CHECK(k1.rto_reorders > k0.rto_reorders);    /* the state was reached, and repaired */
+
+    static edge z;
+    memcpy(z.from, w.a.our.bytes, 16); memcpy(z.to, w.b.our.bytes, 16);
+    ustack_test_drop_out(edge_seam, &z);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    transfer(&w, l, STREAM_BYTES, 13);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ustack_test_drop_out(NULL, NULL);
+    printf("%u KiB, the receiver's edge held over %u old-sequence ACKs (%u acknowledging new data): sent past it "
+           "%u data, %u bare ACKs, %.3f s\n", STREAM_BYTES / 1024, atomic_load(&z.held), atomic_load(&z.fresh),
+           atomic_load(&z.past_data), atomic_load(&z.past_ack),
+           (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9);
+    CHECK(z.state == 2 && atomic_load(&z.fresh) > 0);   /* the window came on old segments acknowledging new data */
+    CHECK(atomic_load(&z.past_data) == 0 && atomic_load(&z.past_ack) == 0);
+    fipsd_ustack_listener_close(l);
+    fipsd_runtime_drain(w.rt); CHECK(fipsd_runtime_run(w.rt) == FIPSD_RUN_OK);
+    world_destroy(&w);
+    puts("ustack NewReno loss recovery: ok");
+    return 0;
+}

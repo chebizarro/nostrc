@@ -6,6 +6,7 @@
 #include "ustack/internal.h"
 #include "log.h"
 #include "select.h"
+#include "fiber_errno.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,10 @@
 static _Atomic(fipsd_ustack *) g_stack;   /* lwIP is process-wide, so is the stack */
 static _Atomic(GoChannel *) g_freed;      /* ustack_test_watch_frees */
 void ustack_test_watch_frees(GoChannel *freed) { atomic_store(&g_freed, freed); }
+typedef bool (*drop_fn)(void *, uint8_t *, size_t, bool);
+static _Atomic(drop_fn) g_drop;           /* ustack_test_drop_out */
+static void *_Atomic g_drop_user;
+void ustack_test_drop_out(drop_fn drop, void *user) { atomic_store(&g_drop_user, user); atomic_store(&g_drop, drop); }
 
 static void set_ip(ip_addr_t *a, const uint8_t b[16])
 {
@@ -175,9 +180,30 @@ static void down_push(ustack_conn *c, ustack_msg *k)
     if (c->ovf_tail) c->ovf_tail->next = k; else c->ovf_head = k;
     c->ovf_tail = k;
 }
+/* lwIP appends a write to the last unsent segment, and puts a shutdown's
+ * FIN on it (tcp_write, tcp_send_fin). That is right while that segment ends
+ * where the queued stream ends (snd_lbb). A retransmission tcp_rexmit moved
+ * back to an empty unsent queue does not (fast retransmit, or a NewReno
+ * partial ACK, whose sent callback writes next): its successors are already
+ * out, so bytes appended to it take their sequence numbers while lwIP counts
+ * them at the stream's end, leaving a hole the receiver waits on for ever
+ * (FipsdUstackLossRecoveryTest stalled 1 run in ~40). Nothing is written or
+ * shut down until that segment has gone; its ACK or the pipe's wake comes
+ * back here. */
+static bool unsent_tail_behind(const struct tcp_pcb *p)
+{
+    const struct tcp_seg *s = p->unsent;
+    if (!s) return false;
+    while (s->next) s = s->next;
+    return TCP_SEQ_LT(lwip_ntohl(s->tcphdr->seqno) + TCP_TCPLEN(s), p->snd_lbb);
+}
 static void flush(ustack_conn *c)
 {
     if (!c->pcb) return;
+    if (unsent_tail_behind(c->pcb)) {
+        (void)tcp_output(c->pcb);   /* deferred inside tcp_input, which sends it as it returns */
+        if (unsent_tail_behind(c->pcb)) { maybe_release(c); return; }
+    }
     while (c->head) {
         ustack_msg *k = c->head;
         size_t left = k->len - k->off;
@@ -226,11 +252,43 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
     down_push(c, k);
     return ERR_OK;
 }
+/* ---- NewReno (RFC 6582) around lwIP's Reno (nostrc-o2xea) ----
+ * lwIP leaves fast recovery on the first ACK of new data, so a window that
+ * lost several segments retransmits the first and then waits out an RTO for
+ * each later one (its sender ignores SACK). Here the first new ACK below the
+ * recovery point (a partial ACK) retransmits the next hole at once and keeps
+ * the connection in fast recovery; only an ACK at or past the point ends it.
+ * lwIP calls on_sent after it has processed such an ACK (TF_INFR cleared,
+ * cwnd deflated to ssthresh, acknowledged segments freed) and sends what
+ * tcp_rexmit queued when its input processing returns. Connections released
+ * to lwIP (orphans) keep plain Reno. */
+static void on_tcp_input(struct tcp_pcb *pcb)
+{
+    /* Before lwIP processes a segment: a connection that entered fast
+     * recovery on an earlier duplicate ACK records its recovery point. */
+    if (pcb->state < ESTABLISHED || pcb->state == TIME_WAIT) return;   /* a listener's arg is the listener */
+    void *arg = pcb->callback_arg;
+    if (!arg || arg == (void *)atomic_load(&g_stack)) return;          /* detached, or an orphan */
+    ustack_conn *c = arg;
+    if (!c->recovering && (pcb->flags & TF_INFR) && !(pcb->flags & TF_RTO)) { c->recovering = true; c->recover = pcb->snd_nxt; }
+}
+static void newreno_ack(ustack_conn *c, struct tcp_pcb *pcb)
+{
+    if (!c->recovering) return;
+    /* An RTO took over, the ACK covers the recovery point, or nothing is
+     * outstanding: recovery is over (lwIP has already deflated cwnd). */
+    if ((pcb->flags & (TF_INFR | TF_RTO)) || !pcb->unacked || !TCP_SEQ_LT(pcb->lastack, c->recover)) {
+        c->recovering = false; return;
+    }
+    if (tcp_rexmit(pcb) != ERR_OK) { c->recovering = false; return; }
+    tcp_set_flags(pcb, TF_INFR);
+    USTACK_COUNT(c->st, partial_acks);
+}
 static err_t on_sent(void *arg, struct tcp_pcb *pcb, u16_t len)
 {
-    (void)pcb; (void)len;
+    (void)len;
     ustack_conn *c = arg;
-    if (c) { flush(c); (void)conn_maybe_free(c); }
+    if (c) { newreno_ack(c, pcb); flush(c); (void)conn_maybe_free(c); }
     return ERR_OK;
 }
 static int errno_of(err_t err, bool connecting)
@@ -469,20 +527,138 @@ static void check_orphans(fipsd_ustack *st)
 }
 
 /* ---- pipes ---- */
+static void count_unsent(ustack_if *u, int error)
+{
+    if (error == EPIPE) USTACK_COUNT(u->st, out_closed);   /* no shim: dropped, as a down link drops */
+    else USTACK_COUNT(u->st, out_errors);
+}
+/* Held retransmissions into the pipe, oldest first; false when it is full
+ * again (the pipe is marked blocked for its wake). */
+static bool flush_rexmits(ustack_if *u)
+{
+    while (u->rexmit_head) {
+        ustack_rexmit *r = u->rexmit_head;
+        if (fipsd_ipv6_pipe_send(u->pipe, r->bytes, r->len) == 0) USTACK_COUNT(u->st, frames_out);
+        else {
+            int error = fipsd_io_errno();
+            if (error == EAGAIN) { u->blocked = true; return false; }
+            count_unsent(u, error);
+        }
+        u->rexmit_head = r->next;
+        if (!u->rexmit_head) u->rexmit_tail = NULL;
+        --u->rexmits;
+        free(r);
+    }
+    return true;
+}
+static void free_rexmits(ustack_if *u)
+{
+    for (ustack_rexmit *r = u->rexmit_head, *next; r; r = next) { next = r->next; free(r); }
+    u->rexmit_head = u->rexmit_tail = NULL; u->rexmits = 0;
+}
+/* A full pipe is back-pressure, not loss (nostrc-rm89s): the shim parks on
+ * the node rather than dropping (nostrc-c65a5), so the pipe fills only while
+ * the node is behind. ERR_MEM leaves the segment on lwIP's unsent queue
+ * (tcp_output stops at it, a pure ACK keeps TF_ACK_NOW) and the stack fiber
+ * waits on the pipe's writable wake to send again (resume_output), instead of
+ * dropping it for an RTO to resend.
+ * Not a retransmission, though: a segment tcp_rexmit moved back to unsent
+ * should not linger there. While it is the unsent tail nothing can be written
+ * (unsent_tail_behind), and an RTO puts it behind its own successors until
+ * restore_rto_order repairs that. So lwIP sees every retransmission sent: a
+ * refused one waits here (at most USTACK_REXMIT_HELD per pipe; past that it
+ * is lost, as before back-pressure, for the RTO to repair) and goes first on
+ * the wake. */
 static err_t if_output(struct netif *n, struct pbuf *p, const ip6_addr_t *dst)
 {
     (void)dst;
     ustack_if *u = n->state;
+    bool rexmit = fipsd_lwip_out_rexmit;
+    fipsd_lwip_out_rexmit = false;
     if (p->tot_len > u->mtu) { USTACK_COUNT(u->st, out_errors); return ERR_OK; }
-    const uint8_t *bytes = p->payload;
+    uint8_t *bytes = p->payload;
     if (p->len != p->tot_len) { (void)pbuf_copy_partial(p, u->scratch, p->tot_len, 0); bytes = u->scratch; }
-    if (fipsd_ipv6_pipe_send(u->pipe, bytes, p->tot_len) == 0) { USTACK_COUNT(u->st, frames_out); return ERR_OK; }
-    switch (errno) {   /* never blocks: a dropped segment is retransmitted */
-    case EAGAIN: USTACK_COUNT(u->st, out_full); break;
-    case EPIPE: USTACK_COUNT(u->st, out_closed); break;
-    default: USTACK_COUNT(u->st, out_errors); break;
+    drop_fn drop = atomic_load_explicit(&g_drop, memory_order_relaxed);
+    if (drop && drop(atomic_load_explicit(&g_drop_user, memory_order_relaxed), bytes, p->tot_len, rexmit)) {
+        USTACK_COUNT(u->st, frames_out); return ERR_OK;
+    }
+    if (!u->rexmit_head || flush_rexmits(u)) {
+        if (fipsd_ipv6_pipe_send(u->pipe, bytes, p->tot_len) == 0) { USTACK_COUNT(u->st, frames_out); return ERR_OK; }
+        int error = fipsd_io_errno();
+        if (error != EAGAIN) { count_unsent(u, error); return ERR_OK; }
+    }
+    USTACK_COUNT(u->st, out_full);
+    u->blocked = true;
+    if (!rexmit) return ERR_MEM;
+    if (u->rexmits < USTACK_REXMIT_HELD) {
+        ustack_rexmit *r = malloc(sizeof *r + p->tot_len);
+        if (r) {
+            r->next = NULL; r->len = p->tot_len; memcpy(r->bytes, bytes, p->tot_len);
+            if (u->rexmit_tail) u->rexmit_tail->next = r; else u->rexmit_head = r;
+            u->rexmit_tail = r; ++u->rexmits;
+        }
     }
     return ERR_OK;
+}
+/* lwIP's RTO (tcp_rexmit_rto_prepare) puts the whole unacked queue in front
+ * of the unsent one, as if every unsent segment followed every unacked one.
+ * A retransmission tcp_rexmit moved back to unsent (lwIP's fast retransmit,
+ * a NewReno partial ACK) that could not go at once does not: the peer's
+ * window was smaller than it (a kernel peer whose reader is behind offers
+ * 512 bytes), or cwnd. After the RTO it sits behind its own successors.
+ * tcp_output measures the head from lastack, so the head never fits; with
+ * nothing in flight persist starts, which only splits the head down to the
+ * window, and that never fits past the hole either: nothing is sent again
+ * and the connection stalls for good (the mixed TUN run at 1% loss, about 1
+ * run in 5; base lwIP has it too). After lwIP's timers such a queue goes back
+ * in sequence order and tcp_output decides again; lwIP's RTO state (TF_RTO,
+ * rto_end, cwnd) stands. */
+static bool seg_before(const struct tcp_seg *a, const struct tcp_seg *b)
+{
+    return TCP_SEQ_LT(lwip_ntohl(a->tcphdr->seqno), lwip_ntohl(b->tcphdr->seqno));
+}
+static void restore_rto_order(fipsd_ustack *st)
+{
+    for (struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next) {
+        if (!(p->flags & TF_RTO) || !p->unsent) continue;
+        struct tcp_seg *s = p->unsent;
+        while (s->next && !seg_before(s->next, s)) s = s->next;
+        if (!s->next) continue;   /* in order */
+        struct tcp_seg *tail = s->next;
+        while (tail->next) tail = tail->next;
+        struct tcp_seg *sorted = NULL;
+        for (s = p->unsent; s;) {   /* stable insertion: short and nearly sorted */
+            struct tcp_seg *next = s->next, **at = &sorted;
+            while (*at && !seg_before(s, *at)) at = &(*at)->next;
+            s->next = *at; *at = s;
+            s = next;
+        }
+        p->unsent = sorted;
+        for (s = sorted; s->next; s = s->next) {}
+#if TCP_OVERSIZE
+        if (s != tail) p->unsent_oversize = 0;   /* the room tcp_write would fill was the old tail's */
+#endif
+        if (!p->unacked) p->persist_backoff = 0;   /* started for the misplaced head */
+        USTACK_COUNT(st, rto_reorders);
+        (void)tcp_output(p);
+    }
+}
+/* The pipe has room again: every PCB with output held back sends it, from a
+ * rotating start so no connection always goes first. A PCB whose output the
+ * pipe refuses again marks the pipe blocked, and the next wake resumes it. */
+static void resume_output(fipsd_ustack *st)
+{
+    size_t count = 0;
+    for (struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next) ++count;
+    if (!count) return;
+    size_t first = st->resume_turn++ % count;
+    for (size_t pass = 0; pass < 2; ++pass) {
+        size_t i = 0;
+        for (struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next, ++i) {
+            if ((pass == 0) != (i >= first)) continue;
+            if (p->unsent || (p->flags & TF_ACK_NOW)) (void)tcp_output(p);
+        }
+    }
 }
 static err_t if_init(struct netif *n)
 {
@@ -528,6 +704,7 @@ static bool if_up(ustack_if *u)
 }
 static void if_down(ustack_if *u)
 {
+    free_rexmits(u);
     if (!u->up) return;
     netif_remove(u->netif);
     u->up = false;
@@ -572,6 +749,7 @@ static void teardown(fipsd_ustack *st)
     }
     while (tcp_tw_pcbs) tcp_abort(tcp_tw_pcbs);
     for (size_t i = 0; i < st->npipes; ++i) if_down(&st->pipes[i]);
+    fipsd_lwip_tcp_input_hook = NULL;
     go_channel_close(st->events);
     go_channel_close(st->done);
 }
@@ -579,9 +757,10 @@ static void stack_fiber(void *arg)
 {
     fipsd_ustack *st = arg;
     for (;;) {
-        GoSelectCase cases[2 + FIPSD_USTACK_MAX_PIPES];
-        void *values[2 + FIPSD_USTACK_MAX_PIPES] = {0};
-        ustack_if *from[2 + FIPSD_USTACK_MAX_PIPES] = {0};
+        GoSelectCase cases[2 + 2 * FIPSD_USTACK_MAX_PIPES];
+        void *values[2 + 2 * FIPSD_USTACK_MAX_PIPES] = {0};
+        ustack_if *from[2 + 2 * FIPSD_USTACK_MAX_PIPES] = {0};
+        bool room[2 + 2 * FIPSD_USTACK_MAX_PIPES] = {0};
         size_t n = 0;
         cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, st->events, NULL, &values[n]}; ++n;
         cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, st->stop, NULL, &values[n]}; ++n;
@@ -590,8 +769,13 @@ static void stack_fiber(void *arg)
             from[n] = &st->pipes[i];
             cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, fipsd_ipv6_pipe_inbound(st->pipes[i].pipe), NULL, &values[n]};
             ++n;
+            if (!st->pipes[i].blocked) continue;
+            from[n] = &st->pipes[i]; room[n] = true;
+            cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, fipsd_ipv6_pipe_writable(st->pipes[i].pipe), NULL, &values[n]};
+            ++n;
         }
-        /* Wake for a message, a packet, the stop, or lwIP's next timer. */
+        /* Wake for a message, a packet, room toward the mesh, the stop, or
+         * lwIP's next timer. */
         u32_t sleep = sys_timeouts_sleeptime();
         int i = sleep == SYS_TIMEOUTS_SLEEPTIME_INFINITE ? go_select(cases, n)
                                                          : go_select_timeout(cases, n, sleep).selected_case;
@@ -600,6 +784,10 @@ static void stack_fiber(void *arg)
             handle(st, values[0]);
             void *v;
             for (int k = 0; k < BATCH && go_channel_try_receive(st->events, &v) == 0 && v; ++k) handle(st, v);
+        } else if (i >= 2 && room[i]) {
+            from[i]->blocked = false;
+            (void)flush_rexmits(from[i]);
+            resume_output(st);
         } else if (i >= 2) {
             ustack_if *u = from[i];
             if (!values[i]) {   /* the pipe's channel closed: it is gone */
@@ -611,6 +799,7 @@ static void stack_fiber(void *arg)
             }
         }
         sys_check_timeouts();
+        restore_rto_order(st);
         check_orphans(st);
         atomic_store_explicit(&st->retransmits, fipsd_lwip_retransmits - st->rexmit_base, memory_order_relaxed);
         if (st->quiesce && quiesced(st)) {
@@ -649,6 +838,7 @@ static int sub_start(fipsd_subsystem *self, fipsd_runtime *rt)
     st->started = true;
     st->rt = rt;
     st->rexmit_base = fipsd_lwip_retransmits;
+    fipsd_lwip_tcp_input_hook = on_tcp_input;
     size_t up = 0;
     for (size_t i = 0; i < st->npipes; ++i) {
         if (if_up(&st->pipes[i])) ++up;

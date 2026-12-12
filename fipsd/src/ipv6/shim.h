@@ -17,8 +17,10 @@
  * host frames, clamping inbound SYNs) and the mesh receiver (the node's
  * notices: port-256 datagrams, path MTU changes, routable peers; everything
  * else is passed through to an optional consumer). It never blocks the node's
- * dispatcher: datagrams go in through the handlers' nonblocking command
- * mailbox and notices are read off their bounded channel. */
+ * dispatcher: datagrams go in through the handlers' command mailbox, where a
+ * full mailbox parks the reader (back-pressure toward the host, as upstream's
+ * reader blocks on its channel; nostrc-c65a5), and notices are read off their
+ * bounded channel. */
 #include "ipv6/link.h"
 #include "ipv6/listening.h"
 #include "ipv6/pipe.h"
@@ -53,9 +55,12 @@ typedef struct fipsd_ipv6_shim_config {
     bool firewall_scope_check;        /* Linux, .tun: warn at start when inet fips polices another interface */
 } fipsd_ipv6_shim_config;
 typedef struct fipsd_ipv6_shim_counters {
+    /* send_refused: datagrams the node did not take, now only at shutdown
+     * (the runtime cancelled while the mailbox was full) or oversize. */
     uint64_t read, hairpinned, off_mesh, unreachable, too_big, forwarded, fragments, send_refused;
     uint64_t delivered, undeliverable, written, write_errors, clamped_out, clamped_in, passed_through, path_updates, host_drops;
     uint64_t passthrough_drops;       /* notices freed because .passthrough was full */
+    uint64_t send_parked;             /* datagrams the reader waited to hand over (mailbox full) */
 } fipsd_ipv6_shim_counters;
 /* NULL with errno EINVAL (no handlers, neither or both of .tun/.pipe, .pipe
  * without .node), EBUSY (the pipe serves another shim) or ENOMEM. */
