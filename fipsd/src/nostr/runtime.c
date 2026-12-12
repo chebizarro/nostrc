@@ -5,7 +5,11 @@
 #include "nostr/signal_route.h"
 #include "log.h"
 #include "host_os.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <nostr-simple-pool.h>
 #include <nostr-subscription.h>
@@ -71,6 +75,12 @@ struct fipsd_nostr_runtime {
     bool starting; /* startup probes all relays, then subscribes once */
     uint64_t advert_ttl, refresh, signal_ttl, replay;
     size_t peer_cap, session_cap, outgoing_cap, incoming_cap, sender_cap;
+    fn_sweep startup_sweep;
+    GoChannel *sweep_wake;
+    int sweep_stop[2];
+    pthread_t sweep_thread;
+    bool sweep_thread_started;
+    uint64_t sweep_delay_ms;
     size_t reoffer_next; /* re-offers rotate through the cache */
     peer_slot *peers;
     session_slot *sessions, *outgoing;
@@ -101,6 +111,54 @@ static uint64_t clock_ms(clockid_t clock)
 }
 static uint64_t wall(void) { return clock_ms(CLOCK_REALTIME); }
 static uint64_t mono(void) { return clock_ms(CLOCK_MONOTONIC); }
+/* go_select_timeout on a pthread waits on CLOCK_REALTIME. Use a one-shot
+ * relative poll of the shutdown fd to wake the actor independently of
+ * wall-clock changes. This worker never touches relay or peer state. */
+static void *sweep_timer(void *user)
+{
+    fipsd_nostr_runtime *r = user;
+    const uint64_t due = r->startup_sweep.due;
+    struct pollfd stop = {.fd = r->sweep_stop[0], .events = POLLIN};
+    for (;;) {
+        uint64_t now = mono();
+        if (now >= due) {
+            (void)go_channel_try_send(r->sweep_wake, NULL);
+            break;
+        }
+        uint64_t remaining = due - now;
+        int rc = poll(&stop, 1, remaining > INT_MAX ? INT_MAX : (int)remaining);
+        if (rc > 0) break; /* write end closed by actor teardown */
+        if (rc < 0 && errno != EINTR) {
+            FIPSD_ERROR("nostr", "startup sweep timer failed");
+            r->cancel.cancel(r->cancel.context);
+            break;
+        }
+    }
+    return NULL;
+}
+static bool arm_sweep(fipsd_nostr_runtime *r)
+{
+    if (r->startup_sweep.armed) return true;
+    fn_sweep_eose(&r->startup_sweep, mono(), r->sweep_delay_ms);
+    if (!r->sweep_delay_ms) return true; /* serviced directly by the actor */
+    if (pipe(r->sweep_stop) != 0) return false;
+    if (fcntl(r->sweep_stop[0], F_SETFD, FD_CLOEXEC) == 0 &&
+        fcntl(r->sweep_stop[1], F_SETFD, FD_CLOEXEC) == 0 &&
+        pthread_create(&r->sweep_thread, NULL, sweep_timer, r) == 0) {
+        r->sweep_thread_started = true;
+        return true;
+    }
+    close(r->sweep_stop[0]); close(r->sweep_stop[1]);
+    return false;
+}
+static void stop_sweep_timer(fipsd_nostr_runtime *r)
+{
+    if (!r->sweep_thread_started) return;
+    close(r->sweep_stop[1]);
+    pthread_join(r->sweep_thread, NULL);
+    close(r->sweep_stop[0]);
+    r->sweep_thread_started = false;
+}
 static bool canceled(void *user)
 { return go_context_is_canceled(((fipsd_nostr_runtime *)user)->cancel.context); }
 static bool key_valid(const char *key)
@@ -224,10 +282,9 @@ static bool cache(fipsd_nostr_runtime *r, const NostrEvent *e, bool deliver, boo
         p->delivered = r->driver.dial_candidate(r->driver.user, p->key, p->advert, false);
     return true;
 }
-/* Offer the undelivered cached adverts. sweep: an EOSE catch-up, the startup
- * sweep (held to startup_sweep_max_age_secs by the node); otherwise a
- * re-offer the node asked for once its overlay had room again, at most limit
- * open-discovery authors, resuming where the last re-offer stopped. */
+/* Startup applies the node's maximum age filter. Later EOSEs catch up
+ * without running the initial sweep again; budget re-offers are bounded and
+ * resume where the last re-offer stopped. */
 static void catchup(fipsd_nostr_runtime *r, bool sweep, size_t limit)
 {
     if (r->disabled || !r->driver.dial_candidate || !r->peer_cap) return;
@@ -741,7 +798,13 @@ static void process(fipsd_nostr_runtime *r, message *m)
     case EOSE:
         if (s) {
             /* A pending advert retry keeps its ladder position. */
-            s->live = true; if (!s->advert_at) s->backoff = 1000; catchup(r, true, SIZE_MAX);
+            s->live = true; if (!s->advert_at) s->backoff = 1000;
+            if (r->startup_sweep.done) catchup(r, false, SIZE_MAX);
+            else if (!arm_sweep(r)) {
+                FIPSD_ERROR("nostr", "could not arm startup sweep timer");
+                r->cancel.cancel(r->cancel.context);
+                break;
+            }
             if (r->driver.boundary) r->driver.boundary(r->driver.user, s->url, true, NULL);
             publish_local(r, s, false);
         }
@@ -778,7 +841,9 @@ static void process(fipsd_nostr_runtime *r, message *m)
         }
         break;
     }
-    case REOFFER: catchup(r, false, m->limit); break;
+    case REOFFER:
+        if (r->startup_sweep.done) catchup(r, false, m->limit);
+        break;
     case FINISH: {
         session_slot *q = find_session(r->sessions, r->session_cap, m->reason); if (q) q->active = false;
         q = find_session(r->outgoing, r->outgoing_cap, m->reason); if (q) { free(q->offer); *q = (session_slot){0}; }
@@ -838,7 +903,8 @@ static void *run(void *user)
             {.op = GO_SELECT_RECEIVE, .chan = r->commands, .recv_buf = &payload},
             {.op = GO_SELECT_RECEIVE, .chan = r->incoming, .recv_buf = &payload},
             {.op = GO_SELECT_RECEIVE, .chan = r->router.signals, .recv_buf = &payload},
-            {.op = GO_SELECT_RECEIVE, .chan = r->ticker ? r->ticker->c : NULL}
+            {.op = GO_SELECT_RECEIVE, .chan = r->ticker ? r->ticker->c : NULL},
+            {.op = GO_SELECT_RECEIVE, .chan = r->sweep_wake}
         };
         size_t count = sizeof(cases) / sizeof(cases[0]);
         GoSelectResult selected = deadline == UINT64_MAX ?
@@ -849,6 +915,10 @@ static void *run(void *user)
         else if (selected.selected_case == 3) receive_signal(r, payload);
         else if (selected.selected_case == 4) publish_local(r, NULL, true);
         now = mono();
+        if (fn_sweep_take(&r->startup_sweep, now)) {
+            stop_sweep_timer(r);
+            if (!canceled(r)) catchup(r, true, SIZE_MAX);
+        }
         if (r->query_deadline && r->query_deadline <= now) finish_query(r, false);
         for (size_t i = 0; i < r->relay_count && !canceled(r); ++i) {
             relay_slot *s = &r->relays[i];
@@ -864,6 +934,7 @@ static void *run(void *user)
         /* Reap timed-out reservations, without a periodic relay query. */
         find_session(r->sessions, r->session_cap, ""); find_session(r->outgoing, r->outgoing_cap, ""); awaiting(r);
     }
+    stop_sweep_timer(r);
     if (r->ticker) { stop_ticker(r->ticker); r->ticker = NULL; }
     if (r->query_source.pool) finish_query(r, false);
     if (r->main_source.pool) {
@@ -937,6 +1008,7 @@ fipsd_nostr_runtime *fipsd_nostr_runtime_create(const fipsd_config *c, const fip
 {
     fipsd_nostr_runtime *r = calloc(1, sizeof(*r)); if (!r) return NULL;
     r->subsystem = (fipsd_subsystem){"nostr-rendezvous", start, stop, r};
+    r->sweep_delay_ms = fn_mul1000(setting(c, "startup_sweep_delay_secs"));
     r->identity = id; r->node = node; r->driver = driver;
     const char *app = fipsd_config_string(fipsd_config_get(c, "node.rendezvous.nostr.app"));
     const char *policy = fipsd_config_string(fipsd_config_get(c, "node.rendezvous.nostr.policy"));
@@ -959,7 +1031,8 @@ fipsd_nostr_runtime *fipsd_nostr_runtime_create(const fipsd_config *c, const fip
     r->peers = calloc(r->peer_cap, sizeof(*r->peers)); r->sessions = calloc(r->session_cap, sizeof(*r->sessions));
     r->outgoing = calloc(r->outgoing_cap, sizeof(*r->outgoing));
     r->incoming = go_channel_create(4096); r->commands = go_channel_create(64);
-    if (!r->peers || !r->sessions || !r->outgoing || !r->incoming || !r->commands ||
+    r->sweep_wake = go_channel_create(1);
+    if (!r->peers || !r->sessions || !r->outgoing || !r->incoming || !r->commands || !r->sweep_wake ||
         fips_identity_init_secp(fipsd_host_os_entropy(), &r->secp) != FIPS_IDENTITY_OK ||
         !fipsd_nostr_failure_init(&r->failures, (size_t)setting(c, "failure_state_max_entries"),
             (uint32_t)setting(c, "failure_streak_threshold"), fn_mul1000(setting(c, "extended_cooldown_secs")),
@@ -1006,6 +1079,7 @@ void fipsd_nostr_runtime_destroy(fipsd_nostr_runtime *r)
         void *m; while (go_channel_try_receive(queues[i], &m) == 0) discard(m); go_channel_unref(queues[i]);
     }
     fips_identity_destroy_secp(r->secp); fipsd_nostr_failure_clear(&r->failures);
+    if (r->sweep_wake) go_channel_unref(r->sweep_wake);
     free(r->peers); free(r->sessions); free(r->outgoing); free(r->app); free(r->advertised); free(r);
 }
 static message *peer_command(message_kind kind, const char *key)

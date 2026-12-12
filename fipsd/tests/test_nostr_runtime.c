@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "nostr/runtime.h"
+#include "nostr/internal.h"
 #include "nostr/signal_gate.h"
 #include "nostr/signal_route.h"
 #include "host_os.h"
@@ -81,6 +82,14 @@ static char *advert(fips_identity *id, uint64_t at, const char *app)
 }
 static void pure(void)
 {
+    fn_sweep sweep = {0};
+    CHECK(!fn_sweep_take(&sweep, 999999)); /* no elapsed time substitutes for EOSE */
+    fn_sweep_eose(&sweep, 100, 5000);
+    fn_sweep_eose(&sweep, 200, 5000);
+    CHECK(sweep.due == 5100 && !fn_sweep_take(&sweep, 5099));
+    CHECK(fn_sweep_take(&sweep, 5100));
+    fn_sweep_eose(&sweep, 5200, 5000); /* reconnect cannot re-arm startup */
+    CHECK(!fn_sweep_take(&sweep, 10200));
     fipsd_signal_gate g; fipsd_signal_gate_init(&g, 100);
     for (int i = 0; i < 20; ++i) CHECK(fipsd_signal_gate_admit(&g, false, 100) == FIPSD_SIGNAL_ADMIT);
     CHECK(fipsd_signal_gate_admit(&g, false, 100) == FIPSD_SIGNAL_SHED_SHARED);
@@ -221,7 +230,7 @@ static void overlay_feedback(fips_identity *me, fips_identity *them)
     fixture *f = fixture_start(); fixture_call(f, HOLD_EOSE, 1, NULL);
     char key[65]; fips_xonly_pubkey pk = fips_identity_pubkey(them); sodium_bin2hex(key, sizeof key, pk.bytes, 32);
     char *old = advert(them, now_ms() / 1000 - 10, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, SEED, -1, old); free(old);
-    char yaml[1024]; snprintf(yaml, sizeof yaml, "node:\n  rendezvous:\n    nostr:\n      enabled: true\n      policy: open\n      advertise: false\n      advert_relays: ['%s', '%s']\n      dm_relays: ['%s']\n", fixture_url(f, 0), fixture_url(f, 1), fixture_url(f, 0));
+    char yaml[1024]; snprintf(yaml, sizeof yaml, "node:\n  rendezvous:\n    nostr:\n      enabled: true\n      policy: open\n      advertise: false\n      startup_sweep_delay_secs: 0\n      advert_relays: ['%s', '%s']\n      dm_relays: ['%s']\n", fixture_url(f, 0), fixture_url(f, 1), fixture_url(f, 0));
     fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(config);
     observer o = {.notices = go_channel_create(256)};
     fipsd_rendezvous_driver driver = {.user = &o, .dial_candidate = pending_dial, .local_advert = local,
@@ -244,7 +253,7 @@ static void overlay_feedback(fips_identity *me, fips_identity *them)
     CHECK(fipsd_nostr_runtime_refetch(r, key)); /* FIFO after the obsolete ACK */
     fixture_wait_refetch_req(f, 1);
     fixture_call(f, RELEASE_EOSE, 1, NULL);
-    notice second = wait_notice(&o, DIAL, -1); CHECK(second.ok && strcmp(second.text, first.text));
+    notice second = wait_notice(&o, DIAL, 0); CHECK(second.ok && strcmp(second.text, first.text));
     CHECK(wait_notice(&o, FETCHED, -1).value == FIPSD_REFETCH_SAME_ADVERT);
     CHECK(fipsd_nostr_runtime_overlay_result(r, key, second.text, true, "enqueued"));
     CHECK(fipsd_nostr_runtime_reoffer(r, 1));
@@ -320,7 +329,7 @@ int main(void)
     char key[65], mine[65]; sodium_bin2hex(key, sizeof(key), their_key.bytes, 32); sodium_bin2hex(mine, sizeof(mine), my_key.bytes, 32);
     uint64_t at = now_ms() / 1000;
     char *old = advert(them, at - 10, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, SEED, -1, old); free(old);
-    char yaml[2048]; snprintf(yaml, sizeof(yaml), "node:\n  rendezvous:\n    nostr:\n      enabled: true\n      policy: open\n      seen_sessions_max_entries: 2\n      advert_relays: ['%s', '%s']\n      dm_relays: ['%s', '%s']\n", fixture_url(f, 0), fixture_url(f, 1), fixture_url(f, 0), fixture_url(f, 1));
+    char yaml[2048]; snprintf(yaml, sizeof(yaml), "node:\n  rendezvous:\n    nostr:\n      enabled: true\n      policy: open\n      seen_sessions_max_entries: 2\n      startup_sweep_delay_secs: 1\n      advert_relays: ['%s', '%s']\n      dm_relays: ['%s', '%s']\n", fixture_url(f, 0), fixture_url(f, 1), fixture_url(f, 0), fixture_url(f, 1));
     fipsd_config_log log = {0}; fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), &log); CHECK(config); fipsd_config_log_clear(&log);
     observer o = {.notices = go_channel_create(256)};
     fipsd_rendezvous_driver driver = {.user = &o, .dial_candidate = dial, .local_advert = local,
@@ -331,8 +340,10 @@ int main(void)
     fipsd_runtime *host = fipsd_runtime_create(&rc); CHECK(host);
     CHECK(fipsd_runtime_register(host, fipsd_nostr_runtime_subsystem(r)) == 0 && fipsd_runtime_start(host) == 0);
     CHECK(!wait_notice(&o, CACHED, -1).ok); CHECK(atomic_load(&o.dials) == 0);
+    uint64_t released_at = mono_ms();
     fixture_call(f, RELEASE_EOSE, -1, NULL);
-    CHECK(wait_notice(&o, DIAL, -1).ok);
+    notice swept = wait_notice(&o, DIAL, -1);
+    CHECK(swept.ok && swept.at >= released_at + 1000);
     CHECK(wait_notice(&o, BOUNDARY, -1).ok);
     CHECK(wait_notice(&o, PUBLISHED, NOSTR_KIND_FIPS_OVERLAY_ADVERT).ok);
     CHECK(wait_notice(&o, BOUNDARY, -1).ok);
