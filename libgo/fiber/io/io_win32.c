@@ -277,7 +277,13 @@ static void run_op(SOCKET s, int events, uint64_t deadline_ns, op_issue_fn issue
       /* A cancel/stop that ran before the op was listed found nothing to
        * abort; honour its latch now. */
       if (op.e->cancelled || gof_bg_stop_requested()) (void)CancelIoEx((HANDLE)s, &op.ov);
-      else if (!op.f) (void)CancelIoEx((HANDLE)s, &op.ov); /* cannot park here */
+      else if (!op.f) {
+        /* Cannot park here. A zero (or spent) timeout is a nonblocking
+         * attempt: an op it aborts fails ETIMEDOUT, as POSIX reports a
+         * plain thread's zero-timeout attempt (nostrc-akn6b). */
+        out->timed_out = deadline_ns && now_ns() >= deadline_ns;
+        (void)CancelIoEx((HANDLE)s, &op.ov);
+      }
     }
     if (op.f) {
       atomic_store_explicit(&op.f->wait_fd, s, memory_order_relaxed);

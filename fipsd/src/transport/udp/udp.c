@@ -307,19 +307,18 @@ static bool local_addr(const fipsd_transport *t, fips_transport_addr *out)
 /* send_frame is safe on any thread for a numeric peer: its state is under
  * u->mu, socket leases hold descriptors open, and the zero-timeout sendmsg
  * never parks. A hostname may need a blocking lookup: dispatcher only. On
- * Windows the fiber socket layer issues overlapped I/O: dispatcher only, as
- * upstream spawns no encrypt workers there. */
+ * Windows a plain thread's overlapped send completes inline, or pends and is
+ * cancelled at once, the caller waiting only for its completion packet
+ * (libgo io_win32.c run_op; GoFiberIoDatagramTest covers it with every send
+ * pending), so the crypto workers send there too, where upstream spawns no
+ * encrypt workers at all (nostrc-akn6b). */
 static bool send_concurrent(const fipsd_transport *t, const fips_transport_addr *to)
 {
     (void)t;
-#if defined(_WIN32)
-    (void)to; return false;
-#else
     char text[257]; fipsd_udp_endpoint numeric;
     if (!to || !to->len || to->len >= sizeof text || memchr(to->bytes, 0, to->len)) return false;
     memcpy(text, to->bytes, to->len); text[to->len] = 0;
     return fipsd_udp_endpoint_numeric(text, &numeric);
-#endif
 }
 static const fipsd_transport_ops ops = {.local_addr = local_addr, .start_async = start_async, .stop = stop,
     .state = fipsd_transport_shared_state, .mtu = mtu, .send = send_frame, .discover = discover,

@@ -697,7 +697,6 @@ identical K flips (C 34.1-34.4 s, Rust 35.9-37.0 s).
 Deferred, with beads:
 
 - Outbound fusion (nostrc-ov6k4).
-- Windows worker-side send (nostrc-akn6b).
 - libfips-core's 58 KB output clear per executed step (nostrc-02p6s).
 - Per-wake timer scans (nostrc-w3tfz).
 - libgo's per-send `fcntl` (nostrc-bmsti).
@@ -773,9 +772,13 @@ that send.
 
 The worker that sealed a data-lane link frame now sends it, as upstream's
 encrypt workers do. This applies to transports whose new
-`send_concurrent(to)` op allows it: UDP to a numeric endpoint, POSIX only.
-On Windows the fiber socket layer uses overlapped I/O, and upstream spawns no
-encrypt workers there. The UDP instance and DNS-cache nsync locks are
+`send_concurrent(to)` op allows it: UDP to a numeric endpoint. On Windows the
+worker's zero-timeout send is libgo's overlapped send from a plain thread: it
+completes inline, or pends and is cancelled at once, the worker waiting only
+for its completion packet (an aborted send fails as backpressure,
+`ETIMEDOUT`). `GoFiberIoDatagramTest` proves it there with every send pending
+(a zero send buffer), alongside a fiber's sends and a pending receive on the
+same socket (`nostrc-akn6b`). Upstream spawns no encrypt workers on Windows. The UDP instance and DNS-cache nsync locks are
 published to TSan (`udp/lock.h`), as libgo's `NLOCK` does. TCP, Tor, Nym,
 Ethernet, BLE and the loopback test transport keep the completion-time send,
 as do farewells (which outlive the table) and addressed, control-lane path
