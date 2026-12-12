@@ -1,7 +1,7 @@
 # libfipsnode through its public header only (nostrc-n64iq.7/.8), against the
 # shared library and against the static archive; shared by the POSIX suite
 # (CMakeLists.txt) and the Windows subset (windows.cmake). The pair scenario
-# spawns a second process and is POSIX only for now (Windows: nostrc-n64iq.11).
+# spawns a second process of the same executable.
 find_package(Threads REQUIRED)
 foreach(_variant IN ITEMS shared static)
   set(_target fipsnode_${_variant}_test)
@@ -23,11 +23,8 @@ foreach(_variant IN ITEMS shared static)
   string(SUBSTRING "${_variant}" 1 -1 _rest)
   set(_name "FipsNode${_first}${_rest}")
   add_test(NAME ${_name}ApiTest COMMAND ${_target} api)
-  set(_tests ${_name}ApiTest)
-  if(NOT WIN32)
-    add_test(NAME ${_name}PairTest COMMAND ${_target} pair)
-    list(APPEND _tests ${_name}PairTest)
-  endif()
+  add_test(NAME ${_name}PairTest COMMAND ${_target} pair)
+  set(_tests ${_name}ApiTest ${_name}PairTest)
   set_tests_properties(${_tests} PROPERTIES TIMEOUT 300 LABELS "fips;ipv6;node;ustack;fipsnode")
   if(WIN32 AND _variant STREQUAL "shared")
     # Windows has no RPATH: the loader finds libfipsnode.dll through PATH.
