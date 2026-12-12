@@ -1,0 +1,528 @@
+/* libfipsnode: configuration, lifecycle, logging and events
+ * (nostrc-n64iq.7/.8). The node is fipsd's assembly with the userspace TCP
+ * stack (assembly.h) in a runtime of its own, run on a library thread. */
+#define _POSIX_C_SOURCE 200809L
+#include "embed/internal.h"
+#include "fipsnode-version.h"
+#include "host_os.h"
+#include "node/acl.h"
+#include "node/status.h"
+#include <fips/identity/local.h>
+#include <fips/identity/peer.h>
+#include <errno.h>
+#include <signal.h>
+#include <sodium.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if defined(_WIN32)
+#include <winsock2.h>
+#endif
+
+#define MODULE "fipsnode"
+#define EVENT_QUEUE 1024u
+#define NOTICE_QUEUE 1024u
+
+/* One node per process: the scheduler and the userspace stack are process-wide. */
+static _Atomic(fips_node *) the_node;
+
+unsigned fips_node_abi_version(void) { return FIPS_NODE_ABI_VERSION; }
+const char *fips_node_version(void) { return FIPSNODE_VERSION; }
+
+/* ---- configuration ---- */
+
+int fips_node_config_new(fips_node_config **out)
+{
+    if (!out) return EINVAL;
+    fips_node_config *c = calloc(1, sizeof *c);
+    if (!c) return ENOMEM;
+    c->log_level = FIPS_LOG_INFO;
+    *out = c;
+    return 0;
+}
+
+void fips_node_config_free(fips_node_config *c)
+{
+    if (!c) return;
+    if (c->yaml) { sodium_memzero(c->yaml, c->yaml_len); free(c->yaml); }
+    sodium_memzero(c->key, sizeof c->key);
+    free(c->state_dir);
+    free(c);
+}
+
+int fips_node_config_set_yaml(fips_node_config *c, const char *yaml, size_t len)
+{
+    if (!c || !yaml) return EINVAL;
+    if (!len) len = strlen(yaml);
+    char *copy = malloc(len + 1);
+    if (!copy) return ENOMEM;
+    memcpy(copy, yaml, len); copy[len] = 0;
+    if (c->yaml) { sodium_memzero(c->yaml, c->yaml_len); free(c->yaml); }
+    c->yaml = copy; c->yaml_len = len;
+    return 0;
+}
+
+int fips_node_config_set_secret_key(fips_node_config *c, const uint8_t key[32])
+{
+    if (!c || !key) return EINVAL;
+    memcpy(c->key, key, sizeof c->key);
+    c->has_key = true;
+    return 0;
+}
+
+int fips_node_config_set_state_dir(fips_node_config *c, const char *path)
+{
+    if (!c) return EINVAL;
+    char *copy = NULL;
+    if (path && !(copy = strdup(path))) return ENOMEM;
+    free(c->state_dir);
+    c->state_dir = copy;
+    return 0;
+}
+
+int fips_node_config_set_log(fips_node_config *c, fips_log_fn fn, void *ctx, fips_log_level max_level)
+{
+    if (!c || (unsigned)max_level > FIPS_LOG_TRACE) return EINVAL;
+    c->log = fn; c->log_ctx = ctx; c->log_level = max_level;
+    return 0;
+}
+
+int fips_node_config_set_workers(fips_node_config *c, int workers)
+{
+    if (!c || workers < 0 || workers > 64) return EINVAL;
+    c->workers = workers;
+    return 0;
+}
+
+int fips_node_config_set_stop_bounds(fips_node_config *c, unsigned quiesce_ms, unsigned grace_ms)
+{
+    if (!c) return EINVAL;
+    c->quiesce_ms = quiesce_ms; c->grace_ms = grace_ms;
+    return 0;
+}
+
+/* ---- logging: fipsd's logger with a sink that hands records to the host ---- */
+
+static fips_log_level level_of(const char *name, size_t len)
+{
+    static const char *const names[] = {"ERROR", "WARN", "INFO", "DEBUG", "TRACE"};
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i)
+        if (strlen(names[i]) == len && !memcmp(names[i], name, len)) return (fips_log_level)i;
+    return FIPS_LOG_INFO;
+}
+/* A line is "<timestamp> <LEVEL> <module>: <message>\n" (log.h). */
+static int log_write(void *ctx, const char *line, size_t len)
+{
+    fips_node *node = ctx;
+    if (!node->log_fn) return 0;
+    char buf[FIPSD_LOG_LINE_MAX + 1];
+    if (len > FIPSD_LOG_LINE_MAX) len = FIPSD_LOG_LINE_MAX;
+    memcpy(buf, line, len); buf[len] = 0;
+    while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = 0;
+    char *p = strchr(buf, ' ');
+    if (!p) { node->log_fn(node->log_ctx, FIPS_LOG_INFO, "fipsd", buf); return 0; }
+    while (*p == ' ') ++p;
+    char *level = p;
+    while (*p && *p != ' ') ++p;
+    fips_log_level lv = level_of(level, (size_t)(p - level));
+    while (*p == ' ') ++p;
+    char *module = p, *sep = strstr(p, ": ");
+    const char *message = p;
+    if (sep) { *sep = 0; message = sep + 2; } else module = "fipsd";
+    node->log_fn(node->log_ctx, lv, module, message);
+    return 0;
+}
+
+/* ---- events ---- */
+
+static void overflow_event(void *item, uint32_t dropped)
+{
+    fips_event *e = item;
+    memset(e, 0, sizeof *e);
+    e->kind = FIPS_EVENT_OVERFLOW; e->value = dropped;
+}
+
+static void post(fips_node *node, fips_event_kind kind, uint32_t value)
+{
+    fips_event e = {.kind = kind, .value = value};
+    (void)fipsnode_wake_push(&node->events, &e);
+}
+
+static void post_peer(fips_node *node, fips_event_kind kind, const fips_node_addr *peer, uint32_t value)
+{
+    fips_event e = {.kind = kind, .value = value};
+    fips_ipv6_address a = fipsd_ipv6_peer_address(peer);
+    memcpy(e.ipv6, a.bytes, 16);
+    (void)fipsnode_npub_of(node, e.ipv6, e.npub);
+    (void)fipsnode_wake_push(&node->events, &e);
+}
+
+static void on_notice(fips_node *node, const fipsd_node_notice *n)
+{
+    switch (n->kind) {
+    case FIPSD_NOTICE_LINK_UP: post_peer(node, FIPS_EVENT_PEER_UP, &n->peer, 0); break;
+    case FIPSD_NOTICE_LINK_DOWN: post_peer(node, FIPS_EVENT_PEER_DOWN, &n->peer, 0); break;
+    case FIPSD_NOTICE_SESSION_UP: post_peer(node, FIPS_EVENT_SESSION_UP, &n->peer, 0); break;
+    case FIPSD_NOTICE_SESSION_DOWN: post_peer(node, FIPS_EVENT_SESSION_DOWN, &n->peer, 0); break;
+    case FIPSD_NOTICE_HANDSHAKE_FAILED: post_peer(node, FIPS_EVENT_HANDSHAKE_FAILED, &n->peer, 0); break;
+    case FIPSD_NOTICE_PATH_MTU:
+        post_peer(node, FIPS_EVENT_PATH_MTU, &n->peer, n->value > UINT32_MAX ? UINT32_MAX : (uint32_t)n->value);
+        break;
+    default: break;
+    }
+}
+
+/* The shim passes the node's notices through to this fiber, which turns the
+ * ones a host cares about into events. It parks on the channel and the
+ * runtime's cancellation; it never polls. */
+static void notice_fiber(void *arg)
+{
+    fips_node *node = arg;
+    GoChannel *done = go_context_done(fipsd_runtime_context(node->runtime));
+    const fipsd_ipv6_shim *shim = fipsd_assembly_shim(node->assembly);
+    uint64_t lost = 0;
+    for (;;) {
+        void *v = NULL, *d = NULL;
+        GoSelectCase cases[] = {{GO_SELECT_RECEIVE, node->notices, NULL, &v}, {GO_SELECT_RECEIVE, done, NULL, &d}};
+        int i = go_select(cases, 2);
+        if (i == 0 && v) {
+            /* The shim drops notices only while this channel is full, so the
+             * notices still queued then bring the fiber back here to report
+             * the loss: the host re-reads the status it can no longer track. */
+            uint64_t now = shim ? fipsd_ipv6_shim_counters_read(shim).passthrough_drops : 0;
+            if (now > lost) {
+                post(node, FIPS_EVENT_OVERFLOW, now - lost > UINT32_MAX ? UINT32_MAX : (uint32_t)(now - lost));
+                lost = now;
+            }
+            on_notice(node, v);
+            fipsd_node_notice_free(v);
+            continue;
+        }
+        if (i != 0 || go_channel_is_closed(node->notices)) break;
+    }
+}
+
+static int events_start(fipsd_subsystem *self, fipsd_runtime *rt)
+{
+    return fipsd_runtime_spawn(rt, notice_fiber, self->user);
+}
+static void events_stop(fipsd_subsystem *self, fipsd_runtime *rt)
+{
+    (void)rt;
+    fips_node *node = self->user;
+    nsync_mu_lock(&node->mu);
+    node->spawn_closed = true;
+    nsync_mu_unlock(&node->mu);
+}
+
+/* ---- lifecycle ---- */
+
+static void set_error(char *error, size_t len, const char *fmt, const char *detail)
+{
+    if (error && len) snprintf(error, len, fmt, detail ? detail : "");
+}
+
+/* The configured peers' node addresses, for fips_peer_status.configured. */
+static void load_configured(fips_node *node)
+{
+    const fipsd_config_value *peers = fipsd_config_get(node->config, "peers");
+    size_t n = fipsd_config_count(peers);
+    node->configured = n ? calloc(n, sizeof *node->configured) : NULL;
+    if (!node->configured) return;
+    for (size_t i = 0; i < n; ++i) {
+        const char *npub = fipsd_config_string(fipsd_config_member(fipsd_config_at(peers, i), "npub"));
+        fips_peer_identity id;
+        if (npub && fips_peer_identity_from_npub(node->secp, npub, strlen(npub), &id) == FIPS_IDENTITY_OK)
+            node->configured[node->configured_count++] = id.node_addr;
+    }
+}
+
+/* The identity the configuration names, before start. */
+static void load_identity(fips_node *node)
+{
+    const char *secret = fipsd_config_string(fipsd_config_get(node->config, "node.identity.nsec"));
+    fips_identity *id = NULL;
+    if (!secret || fips_identity_from_secret_str(node->secp, fipsd_host_os_entropy(), secret, strlen(secret), &id) != FIPS_IDENTITY_OK)
+        return;
+    fips_ipv6_address a = fips_identity_address(id);
+    if (fips_identity_npub(id, node->npub, sizeof node->npub) == FIPS_IDENTITY_OK) {
+        memcpy(node->ipv6, a.bytes, 16);
+        node->identity_known = true;
+    }
+    fips_identity_destroy(id);
+}
+
+void fipsnode_learn_identity(fips_node *node)
+{
+    nsync_mu_lock(&node->identity_mu);
+    if (!node->identity_known) {
+        const fipsd_node_context *c = fipsd_node_get_context(fipsd_assembly_node(node->assembly));
+        const fips_identity *id = c ? fipsd_node_identity(c) : NULL;
+        if (id && fips_identity_npub(id, node->npub, sizeof node->npub) == FIPS_IDENTITY_OK) {
+            fips_ipv6_address a = fips_identity_address(id);
+            memcpy(node->ipv6, a.bytes, 16);
+            node->identity_known = true;
+        }
+    }
+    nsync_mu_unlock(&node->identity_mu);
+}
+
+static void node_free(fips_node *node)
+{
+    fipsd_runtime_destroy(node->runtime);
+    fipsnode_listeners_free(node);
+    fipsd_assembly_destroy(node->assembly);
+    if (node->notices) {
+        void *v;
+        while (go_channel_try_receive(node->notices, &v) == 0) fipsd_node_notice_free(v);
+        go_channel_unref(node->notices);
+    }
+    if (node->snapshots) go_swap_free(node->snapshots);
+    fipsnode_wake_destroy(&node->events);
+    if (node->secp) fips_identity_destroy_secp(node->secp);
+    free(node->configured);
+    if (node->log) {
+        if (fipsd_log_default() == node->log) fipsd_log_set_default(NULL);
+        fipsd_log_destroy(node->log);
+    }
+#if defined(_WIN32)
+    WSACleanup();
+#endif
+    fips_node *self = node;
+    (void)atomic_compare_exchange_strong(&the_node, &self, NULL);
+    sodium_memzero(node, sizeof *node);
+    free(node);
+}
+
+/* The host's YAML, then the library's own layer: the host's secret key. */
+static fipsd_config *parse_config(const fips_node_config *c, fipsd_config_log *held)
+{
+    /* The library's own layer, over the host's: the native API is a socket
+     * on the filesystem (the embedding rules: no control socket, no files),
+     * and the host's secret key wins over any nsec in the YAML. */
+    char override[192] = "node: {native_api: {enabled: false}}\n";
+    if (c->has_key) {
+        char hex[65];
+        sodium_bin2hex(hex, sizeof hex, c->key, sizeof c->key);
+        snprintf(override, sizeof override,
+                 "node: {native_api: {enabled: false}, identity: {nsec: '%s', persistent: true}}\n", hex);
+        sodium_memzero(hex, sizeof hex);
+    }
+    const char *layers[2] = {c->yaml ? c->yaml : "", override};
+    size_t lens[2] = {c->yaml ? c->yaml_len : 0, strlen(override)};
+    fipsd_config *config = fipsd_config_parse_layers(layers, lens, 2, held);
+    sodium_memzero(override, sizeof override);
+    return config;
+}
+
+int fips_node_create(const fips_node_config *c, fips_node **out, char *error, size_t error_len)
+{
+    if (error && error_len) error[0] = 0;
+    if (!c || !out) { set_error(error, error_len, "%s", "no configuration"); return EINVAL; }
+    if (sodium_init() < 0) return EIO;
+    fips_node *node = calloc(1, sizeof *node);
+    if (!node) return ENOMEM;
+    fips_node *none = NULL;
+    if (!atomic_compare_exchange_strong(&the_node, &none, node)) {
+        free(node);
+        set_error(error, error_len, "%s", "another node exists in this process");
+        return EBUSY;
+    }
+#if defined(_WIN32)
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { atomic_store(&the_node, NULL); free(node); return EIO; }
+#endif
+    node->state = FIPS_NODE_CREATED;
+    node->events.rd = node->events.wr = GOF_INVALID_SOCKET;
+    node->log_fn = c->log; node->log_ctx = c->log_ctx;
+    fipsd_log_sink sink = {.write = log_write, .ctx = node};
+    node->log = fipsd_log_create((fipsd_log_level)c->log_level, &sink);
+    int r = node->log ? fipsnode_wake_init(&node->events, sizeof(fips_event), EVENT_QUEUE, overflow_event) : ENOMEM;
+    if (r) { node_free(node); return r; }
+    /* The library's records go to the host from here on (one node per process). */
+    fipsd_log_set_default(node->log);
+    if (fips_identity_init_secp(fipsd_host_os_entropy(), &node->secp) != FIPS_IDENTITY_OK) { node_free(node); return ENOMEM; }
+
+    fipsd_config_log held = {0};
+    fipsd_config *config = parse_config(c, &held);
+    fipsd_config_log_replay(&held, node->log);
+    if (!config) {
+        set_error(error, error_len, "%s", held.error[0] ? held.error : "invalid configuration");
+        fipsd_config_log_clear(&held);
+        node_free(node);
+        return EINVAL;
+    }
+    fipsd_config_log_clear(&held);
+    if (c->state_dir) {
+        size_t n = strlen(c->state_dir) + 16;
+        char *allow = malloc(n), *deny = malloc(n), *hosts = malloc(n);
+        bool ok = allow && deny && hosts;
+        if (ok) {
+            snprintf(allow, n, "%s/peers.allow", c->state_dir);
+            snprintf(deny, n, "%s/peers.deny", c->state_dir);
+            snprintf(hosts, n, "%s/hosts", c->state_dir);
+            ok = fipsd_config_enable_acl(config, &(fipsd_acl_paths){.allow = allow, .deny = deny, .hosts = hosts});
+        }
+        free(allow); free(deny); free(hosts);
+        if (!ok) { fipsd_config_free(config); node_free(node); return ENOMEM; }
+    }
+    node->config = config;
+    node->snapshots = go_swap_create(config, fipsd_config_free);
+    if (!node->snapshots) { fipsd_config_free(config); node_free(node); return ENOMEM; }
+    load_identity(node);
+    load_configured(node);
+
+    node->notices = go_channel_create(NOTICE_QUEUE);
+    if (!node->notices) { node_free(node); return ENOMEM; }
+    fipsd_assembly_options options = {.userspace_stack = true, .quiesce_ms = c->quiesce_ms, .notices = node->notices};
+    node->assembly = fipsd_assembly_create_with(config, node->snapshots, &options);
+    if (!node->assembly) { node_free(node); return ENOMEM; }
+    if (!fipsd_assembly_handlers(node->assembly) || !fipsd_assembly_ustack(node->assembly)) {
+        set_error(error, error_len, "%s", "the node or its userspace TCP stack could not be built");
+        node_free(node);
+        return EIO;
+    }
+    node->events_subsystem = (fipsd_subsystem){.name = "fipsnode-events", .start = events_start,
+                                               .stop = events_stop, .user = node};
+    fipsd_runtime_config_default(&node->runtime_config);
+    node->runtime_config.workers = c->workers;
+    node->runtime_config.grace_ms = c->grace_ms;
+    node->runtime_config.handle_signals = false;
+    node->runtime_config.ignore_worker_env = true;
+    *out = node;
+    return 0;
+}
+
+/* The runtime thread: starts the runtime (so the scheduler's workers inherit
+ * this thread's signal mask), reports the outcome to fips_node_start() with
+ * its event already queued, runs until a stop, and reports the end. */
+static void *runtime_thread(void *arg)
+{
+    fips_node *node = arg;
+#if !defined(_WIN32)
+    sigset_t all;
+    sigfillset(&all);
+    /* Synchronous faults must still reach their handlers. */
+    sigdelset(&all, SIGSEGV); sigdelset(&all, SIGBUS); sigdelset(&all, SIGFPE); sigdelset(&all, SIGILL);
+    (void)pthread_sigmask(SIG_BLOCK, &all, NULL);
+#endif
+    int started = fipsd_runtime_start(node->runtime);
+    bool degraded = false;
+    if (started == 0) {
+        fipsd_assembly_started(node->assembly);
+        fipsnode_learn_identity(node);
+        GoRefPtr ref = fipsd_node_status_load(fipsd_node_status_slot(fipsd_assembly_node(node->assembly)));
+        const fipsd_node_status *st = ref.ptr;
+        degraded = st && st->state == FIPSD_NODE_DEGRADED;
+        go_refptr_release(&ref);
+        FIPSD_INFO(MODULE, "node %s running%s", node->npub, degraded ? " (degraded)" : "");
+        post(node, FIPS_EVENT_STARTED, degraded ? 1u : 0u);
+    } else {
+        FIPSD_ERROR(MODULE, "start-up failed");
+        post(node, FIPS_EVENT_STOPPED, EIO);
+    }
+    nsync_mu_lock(&node->mu);
+    node->start_done = true;
+    node->start_result = started == 0 ? 0 : EIO;
+    node->state = started != 0 ? FIPS_NODE_FAILED : degraded ? FIPS_NODE_DEGRADED : FIPS_NODE_RUNNING;
+    nsync_cv_broadcast(&node->cv);
+    nsync_mu_unlock(&node->mu);
+    if (started != 0) return NULL;
+    int status = fipsd_runtime_run(node->runtime);
+    if (status != FIPSD_RUN_OK) FIPSD_WARN(MODULE, "the stop did not complete within the grace period");
+    nsync_mu_lock(&node->mu);
+    node->state = FIPS_NODE_STOPPED;
+    nsync_cv_broadcast(&node->cv);
+    nsync_mu_unlock(&node->mu);
+    post(node, FIPS_EVENT_STOPPED, 0);
+    return NULL;
+}
+
+int fips_node_start(fips_node *node)
+{
+    if (!node) return EINVAL;
+    nsync_mu_lock(&node->mu);
+    if (node->started) { nsync_mu_unlock(&node->mu); return EALREADY; }
+    node->started = true;
+    node->state = FIPS_NODE_STARTING;
+    nsync_mu_unlock(&node->mu);
+    fipsd_subsystem *after_host[] = {&node->events_subsystem};
+    node->runtime = fipsd_runtime_create(&node->runtime_config);
+    int r = 0;
+    if (!node->runtime) {
+        r = ENOMEM;
+    } else if (fipsd_assembly_register(node->assembly, node->runtime, after_host, 1) != 0) {
+        FIPSD_ERROR(MODULE, "start-up failed: a configured piece is missing");
+        r = EIO;
+    } else if ((r = pthread_create(&node->thread, NULL, runtime_thread, node)) == 0) {
+        node->thread_created = true;
+    } else if (r != ENOMEM) {
+        r = EAGAIN; /* EPERM, EINVAL: the documented "no runtime thread" */
+    }
+    if (r) post(node, FIPS_EVENT_STOPPED, EIO);
+    nsync_mu_lock(&node->mu);
+    if (r) {
+        node->start_done = true; node->start_result = r;
+        node->state = FIPS_NODE_FAILED;
+        nsync_cv_broadcast(&node->cv);
+    }
+    while (!node->start_done) nsync_cv_wait(&node->cv, &node->mu);
+    r = node->start_result;
+    nsync_mu_unlock(&node->mu);
+    return r;
+}
+
+fipsd_runtime *fipsnode_running_runtime(fips_node *node)
+{
+    nsync_mu_lock(&node->mu);
+    bool running = node->state == FIPS_NODE_RUNNING || node->state == FIPS_NODE_DEGRADED;
+    nsync_mu_unlock(&node->mu);
+    return running ? node->runtime : NULL;
+}
+
+int fips_node_stop(fips_node *node, unsigned flags)
+{
+    if (!node || flags > FIPS_NODE_STOP_IMMEDIATE) return EINVAL;
+    nsync_mu_lock(&node->mu);
+    while (node->started && !node->start_done) nsync_cv_wait(&node->cv, &node->mu);
+    /* One caller stops and joins; any other waits for it. A runtime that
+     * ended by itself, or a thread whose start failed, is joined all the same. */
+    while (node->stopping) nsync_cv_wait(&node->cv, &node->mu);
+    bool join = node->thread_created && !node->joined;
+    bool stop = join && (node->state == FIPS_NODE_RUNNING || node->state == FIPS_NODE_DEGRADED);
+    if (stop) node->state = FIPS_NODE_STOPPING;
+    if (join) node->stopping = true;
+    nsync_mu_unlock(&node->mu);
+    if (!join) return 0;
+    if (stop && flags == FIPS_NODE_STOP_IMMEDIATE) fipsd_runtime_shutdown(node->runtime);
+    else if (stop) fipsd_runtime_drain(node->runtime);
+    (void)pthread_join(node->thread, NULL);
+    nsync_mu_lock(&node->mu);
+    node->joined = true; node->stopping = false;
+    if (node->state == FIPS_NODE_STOPPING) node->state = FIPS_NODE_STOPPED;
+    nsync_cv_broadcast(&node->cv);
+    nsync_mu_unlock(&node->mu);
+    return 0;
+}
+
+void fips_node_destroy(fips_node *node)
+{
+    if (!node) return;
+    (void)fips_node_stop(node, FIPS_NODE_STOP_GRACEFUL);
+    node_free(node);
+}
+
+int fips_node_event_fd(fips_node *node, fips_socket_t *out)
+{
+    if (!node || !out) return EINVAL;
+    *out = (fips_socket_t)node->events.rd;
+    return 0;
+}
+
+int fips_node_next_event(fips_node *node, fips_event *out)
+{
+    if (!node || !out) return EINVAL;
+    int r = fipsnode_wake_pop(&node->events, out);
+    return r == ECANCELED ? EAGAIN : r;
+}

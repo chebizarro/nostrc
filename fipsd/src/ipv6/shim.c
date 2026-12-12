@@ -68,6 +68,7 @@ struct fipsd_ipv6_shim {
     fipsd_ipv6_fragments *frags;
     _Atomic uint64_t read, hairpinned, off_mesh, unreachable_sent, too_big, forwarded, fragments, send_refused;
     _Atomic uint64_t delivered, undeliverable, written, write_errors, clamped_out, clamped_in, passed_through, path_updates;
+    _Atomic uint64_t passthrough_drops;
 };
 #define COUNT(s, field) atomic_fetch_add_explicit(&(s)->field, 1, memory_order_relaxed)
 static fips_instant now_of(fipsd_ipv6_shim *s) { return s->clock.now(s->clock.ctx); }
@@ -132,7 +133,8 @@ fipsd_ipv6_shim_counters fipsd_ipv6_shim_counters_read(const fipsd_ipv6_shim *s)
         .fragments = LOAD(fragments), .send_refused = LOAD(send_refused), .delivered = LOAD(delivered),
         .undeliverable = LOAD(undeliverable), .written = LOAD(written), .write_errors = LOAD(write_errors),
         .clamped_out = LOAD(clamped_out), .clamped_in = LOAD(clamped_in), .passed_through = LOAD(passed_through),
-        .path_updates = LOAD(path_updates), .host_drops = fipsd_ipv6_queue_dropped(s->queue)};
+        .path_updates = LOAD(path_updates), .host_drops = fipsd_ipv6_queue_dropped(s->queue),
+        .passthrough_drops = LOAD(passthrough_drops)};
 #undef LOAD
 }
 
@@ -292,7 +294,10 @@ static void writer(void *arg)
 /* ---- mesh receiver: the node's notices ---- */
 static void pass_through(fipsd_ipv6_shim *s, fipsd_node_notice *n)
 {
-    if (s->cfg.passthrough && go_channel_try_send(s->cfg.passthrough, n) == 0) { COUNT(s, passed_through); return; }
+    if (s->cfg.passthrough && !(s->cfg.passthrough_control_only && n->kind == FIPSD_NOTICE_DATAGRAM)) {
+        if (go_channel_try_send(s->cfg.passthrough, n) == 0) { COUNT(s, passed_through); return; }
+        COUNT(s, passthrough_drops);
+    }
     fipsd_node_notice_free(n);
 }
 static void deliver(fipsd_ipv6_shim *s, const fipsd_node_notice *n)

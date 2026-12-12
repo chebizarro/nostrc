@@ -218,3 +218,6 @@ foreach(_test FipsdHostOsTest FipsdCliParseTest FipsdServiceStatusTest FipsdCont
   list(GET _cmd 0 _target)
   nostrc_describe_test(${_test} OWNER fipsd TARGETS ${_target})
 endforeach()
+
+# libfipsnode, the embedded node library (nostrc-n64iq.7/.8).
+include("${CMAKE_CURRENT_LIST_DIR}/fipsnode.cmake")

@@ -95,7 +95,8 @@ fipsd_assembly *fipsd_assembly_create_with(const fipsd_config *config, GoSwap *s
          * budget, the device's own MTU input. */
         uint32_t budget = tun_config.transport_mtu > UINT16_MAX ? UINT16_MAX : tun_config.transport_mtu;
         fipsd_ipv6_shim_config shim_config = {.tun = a->tun, .pipe = a->pipe, .node = a->pipe ? a->node : NULL,
-            .handlers = a->handlers,
+            .handlers = a->handlers, .passthrough = a->pipe && options ? options->notices : NULL,
+            .passthrough_control_only = a->pipe && options && options->notices,
             .payload_limit = fips_framing_payload_limit((uint16_t)budget),
             .host_queue = (size_t)fipsd_config_uint(fipsd_config_get(config, "node.buffers.host_channel")),
             .firewall_scope_check = a->tun != NULL};

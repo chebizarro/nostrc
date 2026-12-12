@@ -16,7 +16,8 @@
  *   create -> register subsystems -> start -> run -> destroy
  *
  * start:  sizes the scheduler (FIPSD_WORKERS env, else cfg.workers, else
- *         GOF_NWORKERS env, else online CPUs; pollers cfg.pollers else
+ *         GOF_NWORKERS env, else online CPUs -- no env with
+ *         cfg.ignore_worker_env; pollers cfg.pollers else
  *         clamp(workers/4, 1, 4)), gof_start_background(), the blocking
  *         executor, the signal fiber, then each subsystem's start() in
  *         registration order on the calling thread. A failing start() stops
@@ -78,6 +79,9 @@ typedef struct fipsd_runtime_config {
     int blocking_threads;  /* 0: libgo default */
     unsigned grace_ms;     /* 0: FIPSD_RUNTIME_DEFAULT_GRACE_MS */
     bool handle_signals;   /* install SIGINT/SIGTERM/SIGHUP handling */
+    bool ignore_worker_env; /* embedders: workers, else the CPU count; the
+                             * FIPSD_WORKERS / GOF_NWORKERS overrides are the
+                             * daemon's, not the host process's */
 } fipsd_runtime_config;
 
 void fipsd_runtime_config_default(fipsd_runtime_config *cfg);

@@ -105,6 +105,9 @@ endif()
 # Vendored lwIP for the embedded node's userspace TCP (nostrc-n64iq.2), linked
 # into fipsd_lib for src/ustack and symbol-checked.
 include(lwip/FipsdLwip.cmake)
+# libfipsnode, the embedded node library (nostrc-n64iq.7/.8): fipsd_lib plus
+# src/embed/ behind include/fips/node.h; shared, static and pkg-config.
+include(cmake/FipsNode.cmake)
 # Spike nostrc-28k61's remaining two-process / mixed TUN interop tool, on the
 # assembly's userspace TCP stack (nostrc-n64iq.3). Off by default.
 option(FIPSD_ENABLE_USERSPACE_TCP_SPIKE "Build the userspace-TCP (lwIP) spike over the IPv6 shim" OFF)

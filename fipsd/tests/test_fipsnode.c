@@ -1,0 +1,489 @@
+/* libfipsnode through its public header only (nostrc-n64iq.7/.8). Built
+ * twice: against the shared library and against the static archive.
+ *
+ *   api   one node in this process: configuration and identity override,
+ *         one node per process (EBUSY), events through the pollable
+ *         descriptor, a stream to the node's own npub (out through the
+ *         userspace stack, the shim hairpins it back) accepted through the
+ *         listener's descriptor with the remote npub, accept woken by
+ *         close and by stop, start-once, and a new node after destroy.
+ *   pair  (POSIX) two nodes in two processes over UDP 127.0.0.1: the child
+ *         dials the parent; the parent learns the child's npub from its
+ *         PEER_UP event, checks the peer status, connects by npub and
+ *         exchanges 1 MiB both ways; the child checks the npub its accept
+ *         reports. (The out-of-tree pkg-config variant is nostrc-n64iq.9.) */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE 1
+#endif
+#include <fips/node.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#define POLL WSAPoll
+#define CLOSE_SOCKET closesocket
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#define POLL poll
+#define CLOSE_SOCKET close
+#endif
+
+#define WAIT_MS 60000
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
+#define OK(x) do { int r_ = (x); if (r_) { fprintf(stderr, "%s:%d: %s -> %d (%s)\n", __FILE__, __LINE__, #x, r_, strerror(r_)); abort(); } } while (0)
+
+static const char *who = "test";
+static void log_record(void *ctx, fips_log_level level, const char *module, const char *message)
+{
+    (void)ctx;
+    if (level <= FIPS_LOG_WARN) fprintf(stderr, "[%s] %d %s: %s\n", who, (int)level, module, message);
+}
+
+static bool readable(fips_socket_t fd, int timeout_ms)
+{
+#if defined(_WIN32)
+    WSAPOLLFD p = {.fd = (SOCKET)fd, .events = POLLRDNORM};
+#else
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+#endif
+    int r;
+    while ((r = POLL(&p, 1, timeout_ms)) < 0 && errno == EINTR) {}
+    return r > 0;
+}
+
+/* The next event of `kind` (and npub, when given), waiting on the event
+ * descriptor; other events are skipped. */
+static fips_event await_event(fips_node *node, fips_event_kind kind, const char *npub)
+{
+    fips_socket_t fd;
+    OK(fips_node_event_fd(node, &fd));
+    for (;;) {
+        fips_event e;
+        int r = fips_node_next_event(node, &e);
+        if (r == EAGAIN) {
+            if (!readable(fd, WAIT_MS)) { fprintf(stderr, "[%s] no event %d within %d ms\n", who, kind, WAIT_MS); abort(); }
+            continue;
+        }
+        OK(r);
+        if (e.kind == kind && (!npub || !strcmp(npub, e.npub))) return e;
+    }
+}
+
+static int send_all(fips_socket_t fd, const uint8_t *b, size_t n)
+{
+    while (n) {
+#if defined(_WIN32)
+        int w = send((SOCKET)fd, (const char *)b, (int)(n > 65536 ? 65536 : n), 0);
+#elif defined(MSG_NOSIGNAL)
+        ssize_t w = send(fd, b, n, MSG_NOSIGNAL);
+#else
+        ssize_t w = send(fd, b, n, 0);
+#endif
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return -1;
+        b += w; n -= (size_t)w;
+    }
+    return 0;
+}
+static long recv_some(fips_socket_t fd, uint8_t *b, size_t n)
+{
+    /* Wait in poll, never in recv under a timeout (macOS end-of-stream race). */
+    if (!readable(fd, WAIT_MS)) return -1;
+#if defined(_WIN32)
+    return recv((SOCKET)fd, (char *)b, (int)n, 0);
+#else
+    ssize_t r;
+    while ((r = recv(fd, b, n, 0)) < 0 && errno == EINTR) {}
+    return (long)r;
+#endif
+}
+static uint8_t pattern(size_t i) { return (uint8_t)((uint32_t)i * 2654435761u >> 13); }
+static void shut_wr(fips_socket_t fd)
+{
+#if defined(_WIN32)
+    CHECK(shutdown((SOCKET)fd, SD_SEND) == 0);
+#else
+    CHECK(shutdown(fd, SHUT_WR) == 0);
+#endif
+}
+
+static fips_node_config *config_for(const char *yaml)
+{
+    fips_node_config *c = NULL;
+    OK(fips_node_config_new(&c));
+    OK(fips_node_config_set_yaml(c, yaml, 0));
+    OK(fips_node_config_set_log(c, log_record, NULL, FIPS_LOG_WARN));
+    OK(fips_node_config_set_workers(c, 2));
+    return c;
+}
+
+static const char yaml_k1[] =
+    "node: {identity: {nsec: '4444444444444444444444444444444444444444444444444444444444444444'}}\n"
+    "transports: {udp: {bind_addr: '127.0.0.1:0'}}\n";
+static const char yaml_nokey[] = "transports: {udp: {bind_addr: '127.0.0.1:0'}}\n";
+
+/* npub of a configuration, from create (no start). */
+static void npub_of_config(fips_node_config *c, char out[FIPS_NPUB_MAX])
+{
+    fips_node *n = NULL;
+    OK(fips_node_create(c, &n, NULL, 0));
+    fips_node_status st;
+    OK(fips_node_status_get(n, &st));
+    CHECK(st.state == FIPS_NODE_CREATED && !strncmp(st.npub, "npub1", 5) && st.ipv6[0] == 0xfd);
+    strcpy(out, st.npub);
+    fips_node_destroy(n);
+}
+
+/* A thread blocked in fips_stream_accept. start_waiter knows it is inside
+ * when its own probe gets EBUSY; a waiter that hits the probe instead waits
+ * for it to end. Each side parks on the other; neither spins. */
+typedef struct waiter {
+    fips_listener *l;
+    int result;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    unsigned attempts, probes;
+    bool waiting;              /* the waiter met a probe and waits for its end */
+} waiter;
+static void *accept_waiter(void *arg)
+{
+    waiter *w = arg;
+    fips_socket_t fd;
+    for (;;) {
+        pthread_mutex_lock(&w->mu);
+        unsigned probes = w->probes;
+        ++w->attempts;
+        pthread_cond_broadcast(&w->cv);
+        pthread_mutex_unlock(&w->mu);
+        if ((w->result = fips_stream_accept(w->l, 0, &fd, NULL, NULL)) != EBUSY) return NULL;
+        pthread_mutex_lock(&w->mu);
+        w->waiting = true;
+        while (w->probes == probes) pthread_cond_wait(&w->cv, &w->mu);
+        w->waiting = false;
+        pthread_mutex_unlock(&w->mu);
+    }
+}
+/* Returns once `w`'s thread is inside fips_stream_accept on its listener. */
+static void start_waiter(pthread_t *t, waiter *w)
+{
+    CHECK(pthread_mutex_init(&w->mu, NULL) == 0 && pthread_cond_init(&w->cv, NULL) == 0);
+    CHECK(pthread_create(t, NULL, accept_waiter, w) == 0);
+    pthread_mutex_lock(&w->mu);
+    while (!w->attempts) pthread_cond_wait(&w->cv, &w->mu);
+    pthread_mutex_unlock(&w->mu);
+    for (;;) {
+        /* Between the waiter's attempt and its wait the probe times out;
+         * once it is waiting, the probe is refused. */
+        fips_socket_t fd;
+        int r = fips_stream_accept(w->l, 1, &fd, NULL, NULL);
+        pthread_mutex_lock(&w->mu);
+        ++w->probes;
+        pthread_cond_broadcast(&w->cv);
+        if (r != EBUSY && w->waiting) {
+            /* It met this probe: let it go first, or the next probe may
+             * meet it again. */
+            unsigned attempts = w->attempts;
+            while (w->attempts == attempts) pthread_cond_wait(&w->cv, &w->mu);
+        }
+        pthread_mutex_unlock(&w->mu);
+        if (r == EBUSY) return;
+        CHECK(r == ETIMEDOUT);
+    }
+}
+static void join_waiter(pthread_t t, waiter *w, int expected)
+{
+    CHECK(pthread_join(t, NULL) == 0 && w->result == expected);
+    pthread_cond_destroy(&w->cv);
+    pthread_mutex_destroy(&w->mu);
+}
+
+static void scenario_api(void)
+{
+    CHECK(fips_node_abi_version() >= FIPS_NODE_ABI_VERSION && fips_node_version()[0]);
+    char error[256];
+    fips_node *n = NULL;
+    /* A configuration that does not parse names the problem. */
+    fips_node_config *bad = config_for("node: [unclosed\n");
+    CHECK(fips_node_create(bad, &n, error, sizeof error) == EINVAL && error[0] && !n);
+    fips_node_config_free(bad);
+    CHECK(fips_node_create(NULL, &n, error, sizeof error) == EINVAL);
+
+    /* The host's secret key overrides node.identity.nsec. */
+    uint8_t k1[32], k2[32];
+    memset(k1, 0x44, sizeof k1); memset(k2, 0x55, sizeof k2);
+    char npub1[FIPS_NPUB_MAX], npub2[FIPS_NPUB_MAX], npub3[FIPS_NPUB_MAX];
+    fips_node_config *c1 = config_for(yaml_k1);
+    npub_of_config(c1, npub1);
+    fips_node_config *c2 = config_for(yaml_k1);
+    OK(fips_node_config_set_secret_key(c2, k2));
+    npub_of_config(c2, npub2);
+    fips_node_config *c3 = config_for(yaml_nokey);
+    OK(fips_node_config_set_secret_key(c3, k1));
+    npub_of_config(c3, npub3);
+    CHECK(strcmp(npub1, npub2) && !strcmp(npub1, npub3));
+    fips_node_config_free(c2); fips_node_config_free(c3);
+
+    /* One node per process. */
+    OK(fips_node_create(c1, &n, error, sizeof error));
+    fips_node *second = NULL;
+    CHECK(fips_node_create(c1, &second, NULL, 0) == EBUSY && !second);
+    fips_socket_t efd;
+    OK(fips_node_event_fd(n, &efd));
+    CHECK(!readable(efd, 0));
+    fips_listener *l = NULL;
+    fips_socket_t s;
+    CHECK(fips_stream_listen(n, 443, &l) == ENETDOWN);
+    CHECK(fips_stream_connect(n, npub1, 443, 1000, &s) == ENETDOWN);
+
+    OK(fips_node_start(n));
+    CHECK(readable(efd, 0));
+    fips_event e = await_event(n, FIPS_EVENT_STARTED, NULL);
+    fips_node_status st;
+    OK(fips_node_status_get(n, &st));
+    CHECK((st.state == FIPS_NODE_RUNNING || st.state == FIPS_NODE_DEGRADED) && !strcmp(st.npub, npub1));
+    CHECK(fips_node_start(n) == EALREADY);
+    fips_peer_status ps;
+    CHECK(fips_node_peer_status(n, "npub1notvalid", &ps) == EINVAL);
+    OK(fips_node_peer_status(n, npub2, &ps));
+    CHECK(!ps.configured && !ps.link_up && !ps.session_up && !ps.route_usable && ps.ipv6[0] == 0xfd);
+
+    /* A stream to the node's own npub, accepted through the listener's descriptor. */
+    OK(fips_stream_listen(n, 0, &l));
+    uint16_t port = fips_listener_port(l);
+    CHECK(port != 0);
+    fips_socket_t lfd;
+    OK(fips_listener_fd(l, &lfd));
+    CHECK(!readable(lfd, 0));
+    fips_socket_t c;
+    OK(fips_stream_connect(n, npub1, port, WAIT_MS, &c));
+    CHECK(readable(lfd, WAIT_MS));
+    char remote[FIPS_NPUB_MAX];
+    uint8_t remote_ip[16];
+    OK(fips_stream_accept(l, WAIT_MS, &s, remote, remote_ip));
+    CHECK(!strcmp(remote, npub1) && !memcmp(remote_ip, st.ipv6, 16));
+    CHECK(!readable(lfd, 0));
+    static uint8_t buf[1 << 16];
+    for (size_t i = 0; i < sizeof buf; ++i) buf[i] = pattern(i);
+    CHECK(send_all(c, buf, sizeof buf) == 0);
+    shut_wr(c);
+    size_t got = 0;
+    long r;
+    uint8_t in[8192];
+    while ((r = recv_some(s, in, sizeof in)) > 0) {
+        for (long i = 0; i < r; ++i) CHECK(in[i] == pattern(got + (size_t)i));
+        got += (size_t)r;
+    }
+    CHECK(r == 0 && got == sizeof buf);
+    CHECK(send_all(s, (const uint8_t *)"ok", 2) == 0);
+    shut_wr(s);
+    char reply[4] = {0};
+    CHECK(recv_some(c, (uint8_t *)reply, sizeof reply) == 2 && !memcmp(reply, "ok", 2) && recv_some(c, in, 1) == 0);
+    CLOSE_SOCKET(c); CLOSE_SOCKET(s);
+    OK(fips_node_status_get(n, &st));
+
+    /* Close wakes an accept another thread waits in. */
+    fips_listener *l2 = NULL;
+    OK(fips_stream_listen(n, 0, &l2));
+    waiter w2 = {.l = l2};
+    pthread_t t2;
+    start_waiter(&t2, &w2);
+    fips_listener_close(l2);
+    join_waiter(t2, &w2, ECANCELED);
+
+    /* So does a stop, which also makes the listener's descriptor readable. */
+    waiter w = {.l = l};
+    pthread_t t;
+    start_waiter(&t, &w);
+    OK(fips_node_stop(n, FIPS_NODE_STOP_GRACEFUL));
+    join_waiter(t, &w, ECANCELED);
+    CHECK(readable(lfd, 0));
+    e = await_event(n, FIPS_EVENT_STOPPED, NULL);
+    CHECK(e.value == 0);
+    OK(fips_node_status_get(n, &st));
+    CHECK(st.state == FIPS_NODE_STOPPED);
+    OK(fips_node_stop(n, FIPS_NODE_STOP_GRACEFUL));
+    CHECK(fips_stream_connect(n, npub1, port, 1000, &s) == ENETDOWN);
+    fips_listener_close(l);
+    fips_node_destroy(n);
+
+    /* A new node once the old one is gone, stopped immediately; destroy
+     * closes the listener left open. */
+    OK(fips_node_create(c1, &n, NULL, 0));
+    OK(fips_node_start(n));
+    OK(fips_stream_listen(n, 443, &l));
+    OK(fips_node_stop(n, FIPS_NODE_STOP_IMMEDIATE));
+    fips_node_destroy(n);
+    fips_node_config_free(c1);
+    puts("libfipsnode api: ok");
+}
+
+#if !defined(_WIN32)
+#define PAIR_PORT 7000
+#define PAIR_BYTES (1u << 20)
+
+static int free_udp_port(void)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(s >= 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof a;
+    CHECK(bind(s, (struct sockaddr *)&a, sizeof a) == 0 && getsockname(s, (struct sockaddr *)&a, &len) == 0);
+    close(s);
+    return ntohs(a.sin_port);
+}
+
+/* The child: dials the parent, accepts one stream, checks its npub, echoes. */
+static int pair_child(const char *parent_npub, const char *parent_port, const char *ready_fd)
+{
+    who = "child";
+    char yaml[1024];
+    snprintf(yaml, sizeof yaml,
+             "node: {identity: {nsec: '6666666666666666666666666666666666666666666666666666666666666666'}}\n"
+             "transports: {udp: {bind_addr: '127.0.0.1:0'}}\n"
+             "peers: [{npub: '%s', addresses: [{transport: udp, addr: '127.0.0.1:%s'}]}]\n",
+             parent_npub, parent_port);
+    fips_node_config *c = config_for(yaml);
+    fips_node *n = NULL;
+    char error[256];
+    if (fips_node_create(c, &n, error, sizeof error)) { fprintf(stderr, "child: %s\n", error); return 1; }
+    fips_node_config_free(c);
+    OK(fips_node_start(n));
+    fips_listener *l = NULL;
+    OK(fips_stream_listen(n, PAIR_PORT, &l));
+    /* The node dialled the parent during start; tell it the listener is up. */
+    int ready = atoi(ready_fd);
+    CHECK(write(ready, "L", 1) == 1);
+    close(ready);
+    fips_peer_status ps;
+    OK(fips_node_peer_status(n, parent_npub, &ps));
+    CHECK(ps.configured);
+    fips_socket_t s;
+    char remote[FIPS_NPUB_MAX];
+    OK(fips_stream_accept(l, WAIT_MS, &s, remote, NULL));
+    CHECK(!strcmp(remote, parent_npub));
+    static uint8_t in[16384];
+    long r;
+    while ((r = recv_some(s, in, sizeof in)) > 0) CHECK(send_all(s, in, (size_t)r) == 0);
+    CHECK(r == 0);
+    shut_wr(s);
+    /* Hold the descriptor until the parent has read the echo and closed. */
+    CHECK(recv_some(s, in, 1) == 0);
+    close(s);
+    fips_listener_close(l);
+    fips_node_destroy(n);
+    puts("libfipsnode pair child: ok");
+    return 0;
+}
+
+typedef struct reader { fips_socket_t fd; size_t got; int bad; } reader;
+static void *read_echo(void *arg)
+{
+    reader *rd = arg;
+    static uint8_t in[16384];
+    long r;
+    while ((r = recv_some(rd->fd, in, sizeof in)) > 0) {
+        for (long i = 0; i < r; ++i) if (in[i] != pattern(rd->got + (size_t)i)) rd->bad = 1;
+        rd->got += (size_t)r;
+    }
+    if (r < 0) rd->bad = 1;
+    return NULL;
+}
+
+static void scenario_pair(const char *self)
+{
+    who = "parent";
+    int port = free_udp_port();
+    char yaml[512];
+    snprintf(yaml, sizeof yaml,
+             "node: {identity: {nsec: '5555555555555555555555555555555555555555555555555555555555555555'}}\n"
+             "transports: {udp: {bind_addr: '127.0.0.1:%d'}}\n", port);
+    fips_node_config *c = config_for(yaml);
+    fips_node *n = NULL;
+    OK(fips_node_create(c, &n, NULL, 0));
+    fips_node_config_free(c);
+    fips_node_status st;
+    OK(fips_node_status_get(n, &st));
+    OK(fips_node_start(n));
+    (void)await_event(n, FIPS_EVENT_STARTED, NULL);
+
+    int ready[2];
+    CHECK(pipe(ready) == 0);
+    char port_arg[16], ready_arg[16];
+    snprintf(port_arg, sizeof port_arg, "%d", port);
+    snprintf(ready_arg, sizeof ready_arg, "%d", ready[1]);
+    char *argv[] = {(char *)self, "pair-child", st.npub, port_arg, ready_arg, NULL};
+    pid_t child;
+    extern char **environ;
+    posix_spawn_file_actions_t actions;
+    CHECK(posix_spawn_file_actions_init(&actions) == 0 && posix_spawn_file_actions_addclose(&actions, ready[0]) == 0);
+    CHECK(posix_spawn(&child, self, &actions, NULL, argv, environ) == 0);
+    posix_spawn_file_actions_destroy(&actions);
+    close(ready[1]);
+
+    /* The child's npub, from the event its link raises. */
+    fips_event e = await_event(n, FIPS_EVENT_PEER_UP, NULL);
+    CHECK(!strncmp(e.npub, "npub1", 5) && e.ipv6[0] == 0xfd);
+    char peer[FIPS_NPUB_MAX];
+    strcpy(peer, e.npub);
+    fips_peer_status ps;
+    OK(fips_node_peer_status(n, peer, &ps));
+    CHECK(!ps.configured && ps.link_up && ps.route_usable && !memcmp(ps.ipv6, e.ipv6, 16));
+    OK(fips_node_status_get(n, &st));
+    CHECK(st.peers >= 1);
+
+    /* Once the child says it listens, a refused connect is a bug: no retry. */
+    char byte = 0;
+    CHECK(readable(ready[0], WAIT_MS) && read(ready[0], &byte, 1) == 1 && byte == 'L');
+    close(ready[0]);
+    fips_socket_t s;
+    OK(fips_stream_connect(n, peer, PAIR_PORT, WAIT_MS, &s));
+    reader rd = {.fd = s};
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, read_echo, &rd) == 0);
+    static uint8_t buf[16384];
+    for (size_t off = 0; off < PAIR_BYTES; off += sizeof buf) {
+        for (size_t i = 0; i < sizeof buf; ++i) buf[i] = pattern(off + i);
+        CHECK(send_all(s, buf, sizeof buf) == 0);
+    }
+    shut_wr(s);
+    CHECK(pthread_join(t, NULL) == 0 && !rd.bad && rd.got == PAIR_BYTES);
+    OK(fips_node_peer_status(n, peer, &ps));
+    CHECK(ps.session_up && ps.route_usable);
+    close(s);
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    fips_node_destroy(n);
+    puts("libfipsnode pair: ok");
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_WIN32)
+    WSADATA wsa;
+    CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+#else
+    /* The library must not need the host to ignore SIGPIPE; leave it default. */
+    signal(SIGPIPE, SIG_DFL);
+#endif
+    const char *mode = argc > 1 ? argv[1] : "api";
+    if (!strcmp(mode, "api")) { scenario_api(); return 0; }
+#if !defined(_WIN32)
+    if (!strcmp(mode, "pair")) { scenario_pair(argv[0]); return 0; }
+    if (!strcmp(mode, "pair-child") && argc == 5) return pair_child(argv[2], argv[3], argv[4]);
+#endif
+    fprintf(stderr, "usage: %s [api|pair]\n", argv[0]);
+    return 2;
+}

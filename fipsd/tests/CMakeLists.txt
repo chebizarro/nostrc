@@ -1146,3 +1146,6 @@ add_dependencies(fipsd_tests fipsd_probe_cancel_xk_test)
 add_test(NAME FipsdProbeCancelXkTest COMMAND fipsd_probe_cancel_xk_test)
 set_tests_properties(FipsdProbeCancelXkTest PROPERTIES TIMEOUT 30 LABELS "fips;node" ENVIRONMENT "FIPSD_WORKERS=4")
 nostrc_describe_test(FipsdProbeCancelXkTest OWNER fipsd TARGETS fipsd_probe_cancel_xk_test)
+
+# libfipsnode, the embedded node library (nostrc-n64iq.7/.8). The same in windows.cmake.
+include("${CMAKE_CURRENT_LIST_DIR}/fipsnode.cmake")

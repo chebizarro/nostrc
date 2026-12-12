@@ -1,0 +1,10 @@
+prefix=@FIPSNODE_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@FIPSNODE_PC_LIBDIR@
+includedir=@FIPSNODE_PC_INCLUDEDIR@
+
+Name: libfipsnode
+Description: Embedded FIPS mesh node (in-process, no daemon, no TUN; streams over userspace TCP)
+Version: @fipsnode_VERSION@
+Libs: -L${libdir} -lfipsnode
+Cflags: -I${includedir}

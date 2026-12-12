@@ -160,6 +160,12 @@ uint16_t fipsd_ustack_listener_port(const fipsd_ustack_listener *listener);
  * `remote` is not NULL, the peer's address; or GOF_INVALID_SOCKET with errno
  * ETIMEDOUT or ECANCELED (closed or stopped). One accepting caller at a time. */
 gof_socket_t fipsd_ustack_accept(fipsd_ustack_listener *listener, fips_ipv6_address *remote, unsigned timeout_ms);
+/* fipsd_ustack_accept that also gives up with ECANCELED once `cancel` (a
+ * done channel; NULL: none) is closed, leaving the listener as it was: an
+ * owner that waits in accept on a fiber can then close the listener
+ * (nostrc-n64iq.7). */
+gof_socket_t fipsd_ustack_accept_until(fipsd_ustack_listener *listener, fips_ipv6_address *remote,
+                                       unsigned timeout_ms, GoChannel *cancel);
 /* Stops listening; connections queued for accept are closed. Not concurrently
  * with an accept on the same listener; the listener is gone afterwards (after
  * a stop, destroy frees it). */

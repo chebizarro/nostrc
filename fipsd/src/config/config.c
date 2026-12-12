@@ -300,6 +300,45 @@ static void recognized(struct fipsd_config_value *raw, const fipsd_config_value 
         recognized(raw->items[i],match); ++i;
     }
 }
+/* Overlays one layer (consumed; NULL: it could not be read, already logged)
+ * onto raw. `what` and `name` name it in errors. */
+static bool add_layer(struct fipsd_config_value *raw, struct fipsd_config_value *file, const char *what,
+                      const char *name, fipsd_config_log *log)
+{
+    if (!file) return false;
+    cfg_deprecated(file,log);
+    /* Check each layer's types before overlay, without applying floors or
+     * cross-field validation to a deliberately partial layer. */
+    struct fipsd_config_value *typed=cfg_clone(file);
+    fipsd_config_log layer={0};
+    bool ok=typed && cfg_normalize(typed,cfg_root,"",&layer);
+    for (size_t j=0;j<layer.count;++j)
+        if (layer.entries[j].level<=FIPSD_LOG_WARN)
+            cfg_log(log,layer.entries[j].level,"%s",layer.entries[j].message);
+    if (!ok) cfg_error(log,"failed to parse %s%s: %s",what,name,layer.error);
+    if (ok) recognized(file,typed);
+    fipsd_config_log_clear(&layer);
+    cfg_free(typed);
+    if (ok) ok=overlay(raw,file,"",log);
+    cfg_free(file);
+    return ok;
+}
+fipsd_config *fipsd_config_parse_layers(const char *const *yaml, const size_t *len, size_t count,
+                                        fipsd_config_log *log)
+{
+    if (!log) {
+        fipsd_config_log held={0};
+        fipsd_config *c=fipsd_config_parse_layers(yaml,len,count,&held);
+        fipsd_config_log_clear(&held); return c;
+    }
+    struct fipsd_config_value *raw=cfg_new(CFG_MAP);
+    if (!raw) { cfg_error(log,"out of memory"); return NULL; }
+    for (size_t i=0;i<count;++i) {
+        char name[32]; snprintf(name,sizeof name,"%zu",i);
+        if (!add_layer(raw,cfg_yaml(yaml[i],len[i],log),"configuration layer ",name,log)) { cfg_free(raw); return NULL; }
+    }
+    return finish(raw,log);
+}
 fipsd_config *fipsd_config_load_paths(const char *const *paths, size_t count, fipsd_config_log *log)
 {
     if (!log) {
@@ -314,23 +353,7 @@ fipsd_config *fipsd_config_load_paths(const char *const *paths, size_t count, fi
         struct stat st;
         if (stat(paths[i],&st)!=0 && errno==ENOENT) continue;
         struct fipsd_config_value *file=read_file(paths[i],log);
-        if (!file) { cfg_free(raw); return NULL; }
-        cfg_deprecated(file,log);
-        /* Check each layer's types before overlay, without applying floors or
-         * cross-field validation to a deliberately partial layer. */
-        struct fipsd_config_value *typed=cfg_clone(file);
-        fipsd_config_log layer={0};
-        bool ok=typed && cfg_normalize(typed,cfg_root,"",&layer);
-        for (size_t j=0;j<layer.count;++j)
-            if (layer.entries[j].level<=FIPSD_LOG_WARN)
-                cfg_log(log,layer.entries[j].level,"%s",layer.entries[j].message);
-        if (!ok) cfg_error(log,"failed to parse config file %s: %s",paths[i],layer.error);
-        if (ok) recognized(file,typed);
-        fipsd_config_log_clear(&layer);
-        cfg_free(typed);
-        if (ok) ok=overlay(raw,file,"",log);
-        cfg_free(file);
-        if (!ok) { cfg_free(raw); return NULL; }
+        if (!add_layer(raw,file,"config file ",paths[i],log)) { cfg_free(raw); return NULL; }
         last=paths[i];
         cfg_log(log,FIPSD_LOG_INFO,"Loaded configuration from %s",paths[i]);
     }
