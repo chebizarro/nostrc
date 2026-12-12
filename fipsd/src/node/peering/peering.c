@@ -1,6 +1,7 @@
 #include "node/peering/peering.h"
 #include <fips/proto/fmp/limits.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <sys/socket.h>
 #include <ctype.h>
 #include <stdlib.h>
@@ -375,4 +376,27 @@ bool fipsd_peering_open_dial_admits(const char *endpoint)
         return inet_pton(AF_INET6, host, ip) == 1 && !fipsd_peering_unroutable_ip(AF_INET6, ip);
     if (!dotted_quad(host) || inet_pton(AF_INET, host, ip) != 1) return false;
     return !fipsd_peering_unroutable_ip(AF_INET, ip);
+}
+
+bool fipsd_peering_open_dial_select(const struct addrinfo *answers, int family, uint16_t port,
+    fips_transport_addr *out)
+{
+    if (!out || !port) return false;
+    for (const struct addrinfo *a = answers; a; a = a->ai_next) {
+        if (!a->ai_addr || (family != AF_UNSPEC && family != a->ai_family)) continue;
+        const uint8_t *ip;
+        size_t size;
+        if (a->ai_family == AF_INET && a->ai_addrlen >= sizeof(struct sockaddr_in)) {
+            ip = (const uint8_t *)&((const struct sockaddr_in *)a->ai_addr)->sin_addr;
+            size = 4;
+        } else if (a->ai_family == AF_INET6 && a->ai_addrlen >= sizeof(struct sockaddr_in6)) {
+            const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)a->ai_addr;
+            if (v6->sin6_scope_id) continue;
+            ip = (const uint8_t *)&v6->sin6_addr;
+            size = 16;
+        } else continue;
+        if (!fipsd_peering_unroutable_ip(a->ai_family, ip) &&
+            fips_transport_addr_from_socket_addr(ip, size, port, 0, out) == FIPS_OK) return true;
+    }
+    return false;
 }

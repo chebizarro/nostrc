@@ -4,6 +4,9 @@
 #include "nostr/signal_gate.h"
 #include "nostr/signal_route.h"
 #include "host_os.h"
+#include "transport/presence.h"
+#include <arpa/inet.h>
+#include <netdb.h>
 #include <fips/identity/encoding.h>
 #include "nostr_relay_fixture.h"
 #include <select.h>
@@ -88,6 +91,41 @@ static char *forge(char *signed_json)
     tampered[0] = tampered[0] == '0' ? '1' : '0';
     CHECK(json_object_set_new(e, "sig", json_string(tampered)) == 0);
     char *out = json_dumps(e, JSON_COMPACT); CHECK(out); json_decref(e); return out;
+}
+static struct sockaddr_in dns_private, dns_public;
+static struct addrinfo dns_answers[3];
+static pthread_t dns_caller;
+static int synthetic_lookup(const char *host, const char *service, const struct addrinfo *hints,
+    struct addrinfo **answers)
+{
+    CHECK(!pthread_equal(pthread_self(), dns_caller)); /* libc work never runs on the caller */
+    CHECK(!service && hints->ai_socktype == SOCK_STREAM);
+    if (!strcmp(host, "private.example")) *answers = &dns_answers[2];
+    else { CHECK(!strcmp(host, "dial.example")); *answers = dns_answers; }
+    return 0;
+}
+static void synthetic_release(struct addrinfo *answers) { CHECK(answers == dns_answers || answers == &dns_answers[2]); }
+static void resolved_hostname(void)
+{
+    const fipsd_nostr_resolver fake = {synthetic_lookup, synthetic_release};
+    dns_caller = pthread_self();
+    dns_private.sin_family = dns_public.sin_family = AF_INET;
+    CHECK(inet_pton(AF_INET, "10.1.2.3", &dns_private.sin_addr) == 1);
+    CHECK(inet_pton(AF_INET, "8.8.4.4", &dns_public.sin_addr) == 1);
+    dns_answers[0] = (struct addrinfo){.ai_family = AF_INET, .ai_addrlen = sizeof dns_private,
+        .ai_addr = (struct sockaddr *)&dns_private};
+    dns_answers[1] = (struct addrinfo){.ai_family = AF_INET, .ai_addrlen = sizeof dns_public,
+        .ai_addr = (struct sockaddr *)&dns_public};
+    dns_answers[2] = dns_answers[0];
+    dns_answers[0].ai_next = &dns_answers[1];
+    fips_transport_addr target = {0};
+    CHECK(!fipsd_nostr_open_hostname("private.example:2121", AF_INET, SOCK_STREAM,
+        fipsd_transport_now_ms() + 250, &fake, &target));
+    CHECK(fipsd_nostr_open_hostname("dial.example:2121", AF_INET, SOCK_STREAM,
+        fipsd_transport_now_ms() + 250, &fake, &target));
+    const char *text; size_t size;
+    CHECK(fips_transport_addr_as_str(&target, &text, &size) == FIPS_OK);
+    CHECK(size == strlen("8.8.4.4:2121") && !memcmp(text, "8.8.4.4:2121", size));
 }
 static void pure(void)
 {
@@ -327,7 +365,7 @@ static void offer_policy(fips_identity *me, fips_identity *them, const char *pol
 
 int main(void)
 {
-    CHECK(sodium_init() >= 0); pure();
+    CHECK(sodium_init() >= 0); pure(); resolved_hostname();
     fixture *f = fixture_start();
     fixture_call(f, HOLD_EOSE, -1, NULL);
     fips_secp *secp; CHECK(fips_identity_init_secp(fipsd_host_os_entropy(), &secp) == FIPS_IDENTITY_OK);

@@ -8,6 +8,7 @@
 #include "nostr/driver.h"
 #include <fips/proto/fmp/limits.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <sys/socket.h>
 #include <assert.h>
 #include <stdio.h>
@@ -340,8 +341,33 @@ static void vetting(void)
     assert(fipsd_nostr_node_driver_admits(&pub, false) && fipsd_nostr_node_driver_admits(&onion, false));
     assert(fipsd_nostr_node_driver_admits(&nat, false));
 }
+static void resolved_advert(void)
+{
+    struct sockaddr_in loop = {.sin_family = AF_INET};
+    struct sockaddr_in6 local = {.sin6_family = AF_INET6};
+    struct sockaddr_in public = {.sin_family = AF_INET};
+    assert(inet_pton(AF_INET, "127.0.0.1", &loop.sin_addr) == 1);
+    assert(inet_pton(AF_INET6, "::ffff:10.1.2.3", &local.sin6_addr) == 1);
+    assert(inet_pton(AF_INET, "8.8.4.4", &public.sin_addr) == 1);
+    struct addrinfo answers[] = {
+        {.ai_family = AF_INET, .ai_addrlen = sizeof loop, .ai_addr = (struct sockaddr *)&loop},
+        {.ai_family = AF_INET6, .ai_addrlen = sizeof local, .ai_addr = (struct sockaddr *)&local},
+        {.ai_family = AF_INET, .ai_addrlen = sizeof public, .ai_addr = (struct sockaddr *)&public}
+    };
+    answers[0].ai_next = &answers[1];
+    fips_transport_addr target = {0};
+    assert(!fipsd_peering_open_dial_select(answers, AF_UNSPEC, 2121, &target));
+    answers[1].ai_next = &answers[2];
+    assert(!fipsd_peering_open_dial_select(answers, AF_INET6, 2121, &target));
+    assert(fipsd_peering_open_dial_select(answers, AF_UNSPEC, 2121, &target));
+    const char *text; size_t size;
+    const char expect[] = "8.8.4.4:2121";
+    assert(fips_transport_addr_as_str(&target, &text, &size) == FIPS_OK);
+    assert(size == sizeof expect - 1 && !memcmp(text, expect, size)); /* not the hostname */
+}
 int main(void)
 {
+    resolved_advert();
     fips_clock clock = fipsd_host_os_clock(); base = clock.now(clock.ctx);
     gate(); floor_layer(); monotonic_retry(); once_per_round(); retry_dial(); overlay_budget(); opportunistic(); vetting();
     puts("node peering: gate, floor, monotonic retry, once-per-round loss, retry cap, budget, overlay, growth, vetting: ok");
