@@ -298,13 +298,13 @@ static void a_failed_rebuild_stays_pending_and_retries_the_latest_desired_state(
 {
     backend b = {.fail = 1};
     fipsd_gw_nat *n = nat_state(&b, "br-lan", "fips0", "fd01::", 112);
-    fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1")};
+    fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1"), NULL};
     fipsd_gw_nat_applied applied;
     CHECK(fipsd_gw_nat_apply(n, &add, 1, &applied) == 0);
     CHECK(applied.outcomes[0].kind == FIPSD_GW_NAT_NFTABLES && strstr(applied.outcomes[0].message, "Operation not permitted"));
     fipsd_gw_nat_applied_clear(&applied);
     CHECKM(fipsd_gw_nat_rebuild_pending(n), "a failure leaves the rebuild pending");
-    fipsd_gw_nat_command add2 = {FIPSD_GW_NAT_ADD, gw_v6("fd01::2"), gw_v6("fd9a::2")};
+    fipsd_gw_nat_command add2 = {FIPSD_GW_NAT_ADD, gw_v6("fd01::2"), gw_v6("fd9a::2"), NULL};
     CHECK(fipsd_gw_nat_apply(n, &add2, 1, &applied) == 0); fipsd_gw_nat_applied_clear(&applied);
     b.fail = 0;
     fipsd_gw_pairs removed = {0}; fipsd_gw_nat_error err;
@@ -335,7 +335,7 @@ static void a_removal_is_reported_only_once_the_rebuild_succeeded(void)
 {
     backend b = {0};
     fipsd_gw_nat *n = nat_state(&b, "br-lan", "fips0", "fd01::", 112);
-    fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1")}, rm = add;
+    fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1"), NULL}, rm = add;
     rm.kind = FIPSD_GW_NAT_REMOVE;
     fipsd_gw_nat_applied applied;
     CHECK(fipsd_gw_nat_apply(n, &add, 1, &applied) == 0); fipsd_gw_nat_applied_clear(&applied);
@@ -357,11 +357,11 @@ static void a_stale_remove_does_not_unmap_a_reissued_address(void)
 {
     backend b = {0};
     fipsd_gw_nat *n = nat_state(&b, "br-lan", "fips0", "fd01::", 112);
-    fipsd_gw_nat_command cmds[] = {{FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::2")}};
+    fipsd_gw_nat_command cmds[] = {{FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::2"), NULL}};
     fipsd_gw_nat_applied applied;
     CHECK(fipsd_gw_nat_apply(n, cmds, 1, &applied) == 0); fipsd_gw_nat_applied_clear(&applied);
     /* The address was node 1's; its removal arrives after the reissue. */
-    fipsd_gw_nat_command stale = {FIPSD_GW_NAT_REMOVE, gw_v6("fd01::1"), gw_v6("fd9a::1")};
+    fipsd_gw_nat_command stale = {FIPSD_GW_NAT_REMOVE, gw_v6("fd01::1"), gw_v6("fd9a::1"), NULL};
     CHECK(fipsd_gw_nat_apply(n, &stale, 1, &applied) == 0);
     CHECK(applied.outcomes[0].kind == FIPSD_GW_NAT_RULE_NOT_FOUND);
     CHECKM(fipsd_gw_nat_mapping_count(n) == 1, "the new holder keeps its mapping");
@@ -373,7 +373,7 @@ static void a_reissued_address_reports_the_old_pair_once_the_new_table_is_in(voi
 {
     backend b = {0};
     fipsd_gw_nat *n = nat_state(&b, "br-lan", "fips0", "fd01::", 112);
-    fipsd_gw_nat_command first = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1")}, second = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::2")};
+    fipsd_gw_nat_command first = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1"), NULL}, second = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::2"), NULL};
     fipsd_gw_nat_applied applied;
     CHECK(fipsd_gw_nat_apply(n, &first, 1, &applied) == 0); fipsd_gw_nat_applied_clear(&applied);
     CHECK(fipsd_gw_nat_apply(n, &second, 1, &applied) == 0);
@@ -401,7 +401,7 @@ static void apply_failures_log_once_per_change_of_outcome(void)
     for (int k = 0; k < 3; ++k) {
         if (k == 2) b.fail = 0;
         char v[48]; snprintf(v, sizeof v, "fd01::%d", k + 1);
-        fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6(v), gw_v6("fd9a::1")};
+        fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6(v), gw_v6("fd9a::1"), NULL};
         fipsd_gw_nat_applied applied;
         CHECK(fipsd_gw_nat_apply(n, &add, 1, &applied) == 0);
         reports[k] = fipsd_gw_nat_report_apply(&log, &add, 1, &applied);
@@ -415,12 +415,12 @@ static void a_batch_of_stale_removes_during_a_failure_does_not_report_recovery(v
     backend b = {.fail = 1};
     fipsd_gw_nat *n = nat_state(&b, "br-lan", "fips0", "fd01::", 112);
     fipsd_gw_retry_log log = {0};
-    fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1")};
+    fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1"), NULL};
     fipsd_gw_nat_applied applied;
     CHECK(fipsd_gw_nat_apply(n, &add, 1, &applied) == 0);
     CHECK(fipsd_gw_nat_report_apply(&log, &add, 1, &applied) == FIPSD_GW_RETRY_FAILED);
     fipsd_gw_nat_applied_clear(&applied);
-    fipsd_gw_nat_command stale = {FIPSD_GW_NAT_REMOVE, gw_v6("fd01::9"), gw_v6("fd9a::9")};
+    fipsd_gw_nat_command stale = {FIPSD_GW_NAT_REMOVE, gw_v6("fd01::9"), gw_v6("fd9a::9"), NULL};
     CHECK(fipsd_gw_nat_apply(n, &stale, 1, &applied) == 0);
     CHECKM(fipsd_gw_nat_report_apply(&log, &stale, 1, &applied) == FIPSD_GW_RETRY_REPEATED, "nothing was rebuilt, so the failure stands");
     fipsd_gw_nat_applied_clear(&applied); free(b.last); fipsd_gw_nat_free(n);
@@ -450,7 +450,7 @@ typedef struct fake_table {
     nsync_mu mu; nsync_cv cv;
     fipsd_gw_nat_command log[64]; size_t nlog;   /* every command applied */
     size_t batches;                              /* apply calls */
-    bool hold_apply, hold_cleanup, in_apply, in_cleanup;
+    bool hold_apply, hold_cleanup, in_apply, in_cleanup, refuse;
     int cleanups;
     size_t count;
     bool destroyed;
@@ -474,7 +474,8 @@ static int fake_apply(void *self, const fipsd_gw_nat_command *c, size_t n, fipsd
     for (size_t i = 0; i < n; ++i) {
         out->commands[i] = c[i];
         if (f->nlog < 64) f->log[f->nlog++] = c[i];
-        if (c[i].kind == FIPSD_GW_NAT_ADD) f->count++;
+        if (f->refuse) out->outcomes[i].kind = FIPSD_GW_NAT_NFTABLES;
+        else if (c[i].kind == FIPSD_GW_NAT_ADD) f->count++;
         else { if (f->count) f->count--; (void)fipsd_gw_pairs_push(&out->removed, &c[i].virtual_ip, &c[i].mesh_addr); }
     }
     nsync_cv_broadcast(&f->cv);
@@ -511,7 +512,7 @@ static bool gone(fake_table *f) { return f->destroyed; }
 static void hold_next_apply(fake_table *f, fipsd_gw_nat_driver *d)
 {
     nsync_mu_lock(&f->mu); f->hold_apply = true; nsync_mu_unlock(&f->mu);
-    fipsd_gw_nat_command filler = {FIPSD_GW_NAT_ADD, gw_v6("fd01::ff"), gw_v6("fd9a::ff")};
+    fipsd_gw_nat_command filler = {FIPSD_GW_NAT_ADD, gw_v6("fd01::ff"), gw_v6("fd9a::ff"), NULL};
     CHECK(fipsd_gw_nat_driver_submit(d, &filler) == 0);
     fake_wait(f, applying);
 }
@@ -528,7 +529,7 @@ static void nat_worker_applies_add_remove_and_readd_in_order(void)
     exit_flag ex = {0}; nsync_mu_init(&ex.mu); nsync_cv_init(&ex.cv);
     fipsd_gw_nat_driver *d = fipsd_gw_nat_driver_start(fake_of(&f), on_exit_cb, &ex);
     CHECK(d);
-    fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1")}, rm = add;
+    fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1"), NULL}, rm = add;
     rm.kind = FIPSD_GW_NAT_REMOVE;
     CHECK(fipsd_gw_nat_driver_submit(d, &add) == 0 && fipsd_gw_nat_driver_submit(d, &rm) == 0 && fipsd_gw_nat_driver_submit(d, &add) == 0);
     wanted = 3; fake_wait(&f, logged_enough);
@@ -548,7 +549,7 @@ static void queued_changes_are_applied_in_one_rebuild(void)
     fake_table f; fake_init(&f);
     f.hold_apply = true;
     fipsd_gw_nat_driver *d = fipsd_gw_nat_driver_start(fake_of(&f), NULL, NULL);
-    fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1")};
+    fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1"), NULL};
     CHECK(fipsd_gw_nat_driver_submit(d, &add) == 0);
     fake_wait(&f, applying);
     /* The worker is inside the first apply; these queue behind it. */
@@ -567,7 +568,7 @@ static void a_stop_queued_behind_changes_still_runs_cleanup(void)
     fake_table f; fake_init(&f);
     f.hold_apply = true;
     fipsd_gw_nat_driver *d = fipsd_gw_nat_driver_start(fake_of(&f), NULL, NULL);
-    fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1")};
+    fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1"), NULL};
     CHECK(fipsd_gw_nat_driver_submit(d, &add) == 0);
     fake_wait(&f, applying);
     add.virtual_ip = gw_v6("fd01::2");
@@ -617,7 +618,7 @@ static void a_worker_out_of_memory_stops_and_reports_its_exit(void)
     fipsd_gw_nat_table table = fake_of(&f);
     table.apply = failing_apply;
     fipsd_gw_nat_driver *d = fipsd_gw_nat_driver_start(table, on_exit_cb, &ex);
-    fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1")};
+    fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1"), NULL};
     CHECK(fipsd_gw_nat_driver_submit(d, &add) == 0);
     nsync_mu_lock(&ex.mu);
     while (!ex.calls) nsync_cv_wait(&ex.cv, &ex.mu);
@@ -629,8 +630,35 @@ static void a_worker_out_of_memory_stops_and_reports_its_exit(void)
     CHECKM(ex.calls == 1, "the unasked exit is reported once");
     CHECKM(f.cleanups == 0 && f.destroyed, "the table is left for the restart to replace");
 }
+static void readiness_survives_a_refused_rebuild_but_not_a_removal(void)
+{
+    fake_table f; fake_init(&f);
+    f.hold_apply = true; f.refuse = true;
+    fipsd_gw_nat_driver *d = fipsd_gw_nat_driver_start(fake_of(&f), NULL, NULL);
+    fipsd_gw_rules *a = fipsd_gw_rules_new(), *b = fipsd_gw_rules_new();
+    CHECK(d && a && b);
+    fipsd_gw_nat_command add = {FIPSD_GW_NAT_ADD, gw_v6("fd01::1"), gw_v6("fd9a::1"), a};
+    fipsd_gw_nat_command another = {FIPSD_GW_NAT_ADD, gw_v6("fd01::2"), gw_v6("fd9a::2"), b};
+    CHECK(fipsd_gw_nat_driver_submit(d, &add) == 0);
+    fake_wait(&f, applying);
+    CHECK(!go_channel_is_closed(fipsd_gw_rules_nat_done(a)));
+    release_apply(&f);
+    wanted = 1; fake_wait(&f, logged_enough);
+    CHECK(fipsd_gw_nat_driver_submit(d, &another) == 0);
+    wanted = 2; fake_wait(&f, logged_enough);
+    CHECK(!go_channel_is_closed(fipsd_gw_rules_nat_done(a)));
+    CHECK(!go_channel_is_closed(fipsd_gw_rules_nat_done(b)));
+    nsync_mu_lock(&f.mu); f.refuse = false; nsync_mu_unlock(&f.mu);
+    another.kind = FIPSD_GW_NAT_REMOVE; another.rules = NULL;
+    CHECK(fipsd_gw_nat_driver_submit(d, &another) == 0);
+    CHECK(fipsd_gw_nat_driver_shutdown(d, 5000, NULL) == 0);
+    CHECK(fipsd_gw_rules_has_nat(a));
+    CHECK(go_channel_is_closed(fipsd_gw_rules_nat_done(b)) && !fipsd_gw_rules_has_nat(b));
+    fipsd_gw_rules_unref(a); fipsd_gw_rules_unref(b);
+}
 int gw_suite_nat(void)
 {
+    RUN(readiness_survives_a_refused_rebuild_but_not_a_removal);
     RUN(rebuild_matches_the_golden_batch_with_mappings_and_forwards);
     RUN(an_empty_table_matches_its_golden_and_sends_no_element_list);
     RUN(the_cleanup_batch_matches_its_golden_and_is_idempotent);

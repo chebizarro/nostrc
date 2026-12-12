@@ -63,6 +63,7 @@ typedef enum fipsd_gw_nat_command_kind { FIPSD_GW_NAT_ADD, FIPSD_GW_NAT_REMOVE }
 typedef struct fipsd_gw_nat_command {
     fipsd_gw_nat_command_kind kind;
     struct in6_addr virtual_ip, mesh_addr;
+    fipsd_gw_rules *rules; /* optional; driver takes a reference for an add */
 } fipsd_gw_nat_command;
 typedef struct fipsd_gw_ip_pair { struct in6_addr virtual_ip, mesh_addr; } fipsd_gw_ip_pair;
 typedef struct fipsd_gw_pairs { fipsd_gw_ip_pair *items; size_t len, cap; } fipsd_gw_pairs;

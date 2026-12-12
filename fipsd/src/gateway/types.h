@@ -4,6 +4,7 @@
  * pool is driven with, the events the pool emits for the NAT table and the
  * network setup, and the IPv6 helpers every module needs. Pure: no I/O. */
 #include <fips/identity/mod.h>
+#include <channel.h>
 #include <netinet/in.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -28,6 +29,20 @@ static inline uint64_t fipsd_gw_since(fipsd_gw_instant a, fipsd_gw_instant b) { 
 void fipsd_gw_fibers_started(void);
 bool fipsd_gw_on_fiber(void);
 
+/* One mapping generation's completion: NAT commits first, then NDP
+ * finishes. Both channels are broadcast latches (closed on completion or
+ * invalidation). Each asynchronous owner holds its own reference. */
+typedef struct fipsd_gw_rules fipsd_gw_rules;
+fipsd_gw_rules *fipsd_gw_rules_new(void);
+fipsd_gw_rules *fipsd_gw_rules_ref(fipsd_gw_rules *rules);
+void fipsd_gw_rules_unref(fipsd_gw_rules *rules);
+void fipsd_gw_rules_nat_ready(fipsd_gw_rules *rules);
+void fipsd_gw_rules_ready(fipsd_gw_rules *rules);
+void fipsd_gw_rules_fail(fipsd_gw_rules *rules);
+bool fipsd_gw_rules_has_nat(const fipsd_gw_rules *rules);
+GoChannel *fipsd_gw_rules_nat_done(fipsd_gw_rules *rules);
+bool fipsd_gw_rules_wait(fipsd_gw_rules *rules, GoChannel *cancel, unsigned timeout_ms);
+
 /* Events the pool emits on state transitions. */
 typedef enum fipsd_gw_event_kind {
     FIPSD_GW_EVENT_MAPPING_CREATED, /* NAT rules should be created */
@@ -36,6 +51,7 @@ typedef enum fipsd_gw_event_kind {
 typedef struct fipsd_gw_pool_event {
     fipsd_gw_event_kind kind;
     struct in6_addr virtual_ip, mesh_addr;
+    fipsd_gw_rules *rules; /* borrowed during emit, owned by a queued copy */
 } fipsd_gw_pool_event;
 typedef struct fipsd_gw_events { fipsd_gw_pool_event *items; size_t len, cap; } fipsd_gw_events;
 int fipsd_gw_events_push(fipsd_gw_events *events, const fipsd_gw_pool_event *event);

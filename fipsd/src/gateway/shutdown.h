@@ -4,7 +4,7 @@
  * (nostrc-iq1n9.3).
  *
  * The resolver, the pool tick and the control socket run as fibers, all
- * feeding pool events into one bounded channel that the main loop drains.
+ * feeding pool events into a queue that the main loop drains on a channel wake.
  * When the main loop ends, fipsd_gw_stop_tasks stops them in the order that
  * lets each end, and gives up on any that does not end in time, so the route,
  * proxy NDP and NAT cleanup that follows is always reached. */
@@ -12,9 +12,7 @@
 #include <nsync.h>
 #include <stdbool.h>
 
-/* Capacity of the pool-event channel from the resolver and the tick. */
-#define FIPSD_GW_EVENT_CAPACITY 64u
-/* How long the resolver and the tick together get to end after shutdown is
+/* How long the resolver, tick and proxy NDP jobs together get to end after shutdown is
  * signalled: well inside OpenWrt's kill 3 s after SIGTERM and systemd's
  * TimeoutStopSec=15, leaving time for the final state write and cleanup. */
 #define FIPSD_GW_STOP_TIMEOUT_MS 1000u

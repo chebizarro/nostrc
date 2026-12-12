@@ -1,5 +1,6 @@
 #include "gateway/types.h"
 #include <libgo/fiber.h>
+#include <select.h>
 #include <arpa/inet.h>
 #include <stdatomic.h>
 #include <errno.h>
@@ -10,6 +11,67 @@
 static atomic_bool fibers_live;
 void fipsd_gw_fibers_started(void) { atomic_store(&fibers_live, true); }
 bool fipsd_gw_on_fiber(void) { return atomic_load(&fibers_live) && gof_in_fiber(); }
+
+enum rules_state { RULES_PENDING, RULES_NAT_READY, RULES_READY, RULES_FAILED };
+struct fipsd_gw_rules {
+    atomic_uint refs;
+    atomic_int state;
+    GoChannel *nat_done, *done;
+};
+fipsd_gw_rules *fipsd_gw_rules_new(void)
+{
+    fipsd_gw_rules *r = calloc(1, sizeof *r);
+    if (!r) return NULL;
+    atomic_init(&r->refs, 1);
+    atomic_init(&r->state, RULES_PENDING);
+    r->nat_done = go_channel_create(0); r->done = go_channel_create(0);
+    if (!r->nat_done || !r->done) { fipsd_gw_rules_unref(r); return NULL; }
+    return r;
+}
+fipsd_gw_rules *fipsd_gw_rules_ref(fipsd_gw_rules *r)
+{
+    if (r) atomic_fetch_add_explicit(&r->refs, 1, memory_order_relaxed);
+    return r;
+}
+void fipsd_gw_rules_unref(fipsd_gw_rules *r)
+{
+    if (!r || atomic_fetch_sub_explicit(&r->refs, 1, memory_order_acq_rel) != 1) return;
+    if (r->nat_done) go_channel_free(r->nat_done);
+    if (r->done) go_channel_free(r->done);
+    free(r);
+}
+void fipsd_gw_rules_nat_ready(fipsd_gw_rules *r)
+{
+    int pending = RULES_PENDING;
+    if (r && atomic_compare_exchange_strong(&r->state, &pending, RULES_NAT_READY)) go_channel_close(r->nat_done);
+}
+void fipsd_gw_rules_ready(fipsd_gw_rules *r)
+{
+    int nat = RULES_NAT_READY;
+    if (r && atomic_compare_exchange_strong(&r->state, &nat, RULES_READY)) go_channel_close(r->done);
+}
+void fipsd_gw_rules_fail(fipsd_gw_rules *r)
+{
+    if (!r) return;
+    int old = atomic_exchange(&r->state, RULES_FAILED);
+    if (old != RULES_FAILED) { go_channel_close(r->nat_done); go_channel_close(r->done); }
+}
+bool fipsd_gw_rules_has_nat(const fipsd_gw_rules *r)
+{
+    return r && atomic_load(&r->state) == RULES_NAT_READY;
+}
+GoChannel *fipsd_gw_rules_nat_done(fipsd_gw_rules *r) { return r->nat_done; }
+bool fipsd_gw_rules_wait(fipsd_gw_rules *r, GoChannel *cancel, unsigned timeout_ms)
+{
+    if (!r) return false;
+    void *ignored;
+    GoSelectCase cases[] = {
+        {.op = GO_SELECT_RECEIVE, .chan = r->done, .recv_buf = &ignored},
+        {.op = GO_SELECT_RECEIVE, .chan = cancel, .recv_buf = &ignored},
+    };
+    if (go_select_timeout(cases, cancel ? 2 : 1, timeout_ms).selected_case != 0) return false;
+    return atomic_load(&r->state) == RULES_READY;
+}
 
 fipsd_gw_instant fipsd_gw_now(void)
 {

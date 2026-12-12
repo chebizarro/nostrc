@@ -165,6 +165,17 @@ static void settled(test_node *a, test_node *b, const test_node *root)
     }
     nt_drain(a); nt_drain(b);
 }
+/* Attribute slow convergence to the actual scenario phase. A healthy
+ * link can coexist with a crossing IK leg until its own msg2 or timeout. */
+static void discovery_settled(test_node *a, test_node *b, const test_node *root, const char *phase)
+{
+    const bool debug = getenv("FIPSD_TEST_DEBUG") != NULL;
+    uint64_t started = nt_ms();
+    if (debug) fprintf(stderr, "BLE discovery: waiting for %s convergence\n", phase);
+    settled(a, b, root);
+    if (debug) fprintf(stderr, "BLE discovery: %s converged in %llu ms\n",
+                       phase, (unsigned long long)(nt_ms() - started));
+}
 /* Link lost and no handshake leg left: nothing redials until the test does,
  * so this view is stable and the notices queued until it are spent. */
 static bool unlinked_view(const fipsd_control_snapshot *s, const void *arg)
@@ -218,7 +229,7 @@ static void discovery_proof(void)
     assert(!e->is_root && e->depth == 1 && !memcmp(e->root.bytes, root->identity.node_addr.bytes, 16));
     free(at_leaf[0].notice); free(at_leaf[1].notice); free(at_root[0].notice);
     assert(fipsd_ble_is_verified(a.transport, b.addr) == 1 && fipsd_ble_is_verified(b.transport, a.addr) == 1);
-    settled(&a, &b, root);
+    discovery_settled(&a, &b, root, "initial discovery");
     /* 3. XK session and datagrams both ways. */
     assert(fipsd_node_handlers_send(a.h, &b.identity.node_addr, 1000, 2000, (const uint8_t *)"hello from a", 13) == 0);
     expect up[] = {{FIPSD_NOTICE_SESSION_UP, &b.identity.node_addr, false, NULL}};
@@ -251,7 +262,7 @@ static void discovery_proof(void)
     links_down(&a, &b);
     assert(fipsd_node_handlers_connect(a.h, &b.identity, (fips_transport_id){1}, b.addr) == 0);
     links_up(&a, &b);
-    settled(&a, &b, root);
+    discovery_settled(&a, &b, root, "node-directed redial");
     datagram(&a, &b, 1000, 2000, "after the redial");
     /* 6. The link dies under both nodes, twice: the redial after the first loss
      * crosses the dial A's transport makes on rediscovery, and the second loss
@@ -281,7 +292,7 @@ static void discovery_proof(void)
                held_a, held_b, redialer->name, (unsigned long long)recovered, (unsigned long long)hcfg.timing.handshake_timeout_ms);
         assert(recovered < budget);
     }
-    settled(&a, &b, root);
+    discovery_settled(&a, &b, root, "carrier loss and redial");
     datagram(&b, &a, 2000, 1000, "after the link loss");
     /* 7. Adapter power cycle: absent, every link lost; present again, the
      * transport relistens, readvertises and rescans, and discovery alone
@@ -290,7 +301,7 @@ static void discovery_proof(void)
     links_down(&a, &b);
     fipsd_ble_radio_set_adapter(ra, true, true);
     links_up(&a, &b);
-    settled(&a, &b, root);
+    discovery_settled(&a, &b, root, "adapter power cycle");
     datagram(&a, &b, 1000, 2000, "after the power cycle");
     assert(fipsd_ble_radio_stats_read(ra).listens == 2 && fipsd_ble_radio_stats_read(rb).listens == 1);
     fipsd_runtime_shutdown(rt);

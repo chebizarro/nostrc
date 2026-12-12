@@ -239,14 +239,22 @@ static void held_stop(held *h)
 
 /* ---- the resolver under test ------------------------------------------------ */
 #define SINK_MAX 160
-typedef struct sink { nsync_mu mu; fipsd_gw_pool_event events[SINK_MAX]; size_t n; } sink;
+typedef struct sink { nsync_mu mu; fipsd_gw_pool_event events[SINK_MAX]; size_t n; bool refuse, hold; fipsd_gw_rules *held; } sink;
 static int emit(void *user, const fipsd_gw_pool_event *e)
 {
     sink *s = user;
     nsync_mu_lock(&s->mu);
     CHECK(s->n < SINK_MAX); s->events[s->n++] = *e;
+    s->events[s->n - 1].rules = NULL;
+    if (s->hold && e->rules) {
+        CHECK(!s->held); s->held = fipsd_gw_rules_ref(e->rules);
+    } else if (!s->refuse) {
+        fipsd_gw_rules_nat_ready(e->rules);
+        fipsd_gw_rules_ready(e->rules);
+    }
+    int rc = s->refuse ? -1 : 0;
     nsync_mu_unlock(&s->mu);
-    return 0;
+    return rc;
 }
 typedef struct gw { fipsd_gw_shared_pool pool; sink events; fipsd_gw_dns_resolver r; } gw;
 static void gw_init_pool(gw *g, const struct sockaddr_in6 *upstream, fipsd_gw_pool *pool)
@@ -1044,8 +1052,36 @@ static void an_abort_answers_every_fips_query_in_flight_servfail_and_serve_retur
     gw_free(&g);
 }
 
+static void a_query_reuses_pending_rules_and_servfails_until_confirmed(void)
+{
+    struct sockaddr_in6 none = no_upstream(); gw g; gw_init(&g, &none);
+    uint8_t out[1024];
+    g.events.hold = true;
+    CHECK(ask_upstream(&g, 1, "a.fips", "fd00::1", FIPSD_DNS_TYPE_AAAA, out) && rcode_of(out) == FIPSD_DNS_RCODE_SERVFAIL);
+    CHECK(g.events.n == 1 && g.events.held);
+    fipsd_gw_rules_nat_ready(g.events.held);
+    CHECK(ask_upstream(&g, 2, "a.fips", "fd00::1", FIPSD_DNS_TYPE_AAAA, out) && rcode_of(out) == FIPSD_DNS_RCODE_SERVFAIL);
+    CHECK(g.events.n == 1);
+    fipsd_gw_rules_ready(g.events.held);
+    struct in6_addr vip = pool_address(out, ask_upstream(&g, 3, "a.fips", "fd00::1", FIPSD_DNS_TYPE_AAAA, out));
+    CHECK(fipsd_gw_ip6_eq(&vip, &g.events.events[0].virtual_ip) && g.events.n == 1);
+    fipsd_gw_rules_unref(g.events.held);
+    gw_free(&g);
+}
+static void a_failed_event_does_not_return_an_unroutable_address(void)
+{
+    struct sockaddr_in6 none = no_upstream(); gw g; gw_init(&g, &none);
+    uint8_t out[1024];
+    g.events.refuse = true;
+    CHECK(ask_upstream(&g, 1, "a.fips", "fd00::1", FIPSD_DNS_TYPE_AAAA, out) && rcode_of(out) == FIPSD_DNS_RCODE_SERVFAIL);
+    CHECK(ask_upstream(&g, 2, "a.fips", "fd00::1", FIPSD_DNS_TYPE_AAAA, out) && rcode_of(out) == FIPSD_DNS_RCODE_SERVFAIL);
+    CHECK(g.events.n == 1);
+    gw_free(&g);
+}
 int gw_suite_dns(void)
 {
+    RUN(a_query_reuses_pending_rules_and_servfails_until_confirmed);
+    RUN(a_failed_event_does_not_return_an_unroutable_address);
     RUN(test_node_addr_from_mesh);
     RUN(test_node_addr_from_mesh_rejects_non_mesh);
     RUN(test_foreign_source_answer_not_accepted);

@@ -14,22 +14,22 @@
 //   uint8_t q8_q15[8*16];               // +24 + 96 + 8(pad) = +128, size 128
 // }
 
-.set GOF_OFF_SP, 0
-.set GOF_OFF_ENTRY, 8
-.set GOF_OFF_ARG, 16
-.set GOF_OFF_X19, 24
-.set GOF_OFF_X20, 32
-.set GOF_OFF_X21, 40
-.set GOF_OFF_X22, 48
-.set GOF_OFF_X23, 56
-.set GOF_OFF_X24, 64
-.set GOF_OFF_X25, 72
-.set GOF_OFF_X26, 80
-.set GOF_OFF_X27, 88
-.set GOF_OFF_X28, 96
-.set GOF_OFF_FP,  104
-.set GOF_OFF_LR,  112
-.set GOF_OFF_QBASE, 128
+#define GOF_OFF_SP 0
+#define GOF_OFF_ENTRY 8
+#define GOF_OFF_ARG 16
+#define GOF_OFF_X19 24
+#define GOF_OFF_X20 32
+#define GOF_OFF_X21 40
+#define GOF_OFF_X22 48
+#define GOF_OFF_X23 56
+#define GOF_OFF_X24 64
+#define GOF_OFF_X25 72
+#define GOF_OFF_X26 80
+#define GOF_OFF_X27 88
+#define GOF_OFF_X28 96
+#define GOF_OFF_FP 104
+#define GOF_OFF_LR 112
+#define GOF_OFF_QBASE 128
 
 // void gof_ctx_swap(gof_context *from, gof_context *to)
 // Save callee-saved state and SP into *from, load from *to, then branch to to->lr

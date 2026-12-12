@@ -48,6 +48,7 @@ Linux-only.
 | `nat.{c,h}` | `nat.rs` | The desired NAT state (mappings, forwards), rendering it as one nftables JSON batch, the cleanup batch, the pending and unconfirmed-removal bookkeeping, the outcome latches, and the NAT worker thread (`fipsd_gw_nat_driver`). |
 | `nat_nft.c` | the rustables calls | The libnftables backend: a fresh `nft_ctx` per batch, `nft_run_cmd_from_buffer` with the JSON flag, and the `Error:` lines as the failure text. |
 | `net.{c,h}` | `net.rs` | The forwarding and proxy-NDP sysctl checks; the `local <pool> dev lo` route; `ip -6 neigh add/del proxy` (forked, as upstream); interface lookup and the netlink wait for the daemon's TUN; cleanup of every entry added. |
+| `ndp.{c,h}` | `net.rs` (Neighbours) | Proxy NDP jobs: eight commands at once, per-address FIFO, and cancellation before the cleanup sweep. |
 | `dns.{c,h}` | `dns.rs` | The DNS proxy: the screen (`fipsd/src/dns/msg.{c,h}`, shared with the daemon's responder), `.fips` forwarding to the daemon with ID and question matching, pool allocation, the answer, the listener bind with in-use hints, and the serve loop. |
 | `control.{c,h}` | `control.rs` | `/run/fips/gateway.sock`: the published snapshot, `show_gateway`/`show_mappings`, the line protocol (the daemon's encoder from `fipsd/src/control/`) and the group (`fipsd_privilege_resolve_group`, best effort). |
 | `shutdown.{c,h}` | `shutdown.rs` | Task tracking and `fipsd_gw_stop_tasks`: the bounded, ordered stop of the resolver and the tick. |
@@ -61,20 +62,29 @@ Linux-only.
   no upstream are made here, in arrival order. Each `.fips` query is forwarded
   to the daemon on a fiber of its own and allocated under the pool lock, at
   most 64 at once; one that arrives while 64 are waiting gets `SERVFAIL` at
-  once (upstream 61e94307).
+  once (upstream 61e94307). For an AAAA answer the query waits up to 2 s for
+  NAT to commit and the proxy NDP command to finish. Refused rebuilds leave
+  the flag pending until a later successful rebuild; repeat queries wait on
+  the same mapping generation. Expiry, eviction and failure to enqueue the
+  create cannot give out an unready address. A failed NDP add is logged, but
+  does not prevent an answer when the NAT rules are installed.
 - **Tick fiber.** Runs every 10 s. It reads conntrack on the blocking executor
   (`go_blocking_submit`), outside the pool lock. Then it runs the pool tick,
-  publishes the control snapshot and sends the tick's pool events. The state
-  file write also runs on the executor, without the lock.
+  queues the tick's pool events and publishes the control snapshot. The
+  state file write runs on the executor without the pool lock.
 - **Loop fiber.** Receives pool events and turns each into a NAT command plus a
-  proxy NDP change (the `ip` fork runs on the executor). It ends the gateway
+  proxy NDP job. Jobs for different addresses can run in parallel, with at
+  most eight `ip` processes (on the blocking executor). Per-address FIFO
+  prevents a removal from overtaking its add. The loop ends the gateway
   when the NAT worker or the DNS fiber stops unexpectedly.
 - **Control fiber.** Accepts connections, with one fiber per connection.
 
 The NAT worker is a plain pthread that owns the table. A rebuild is a netlink
 round trip, and it never runs on a fiber. Every queued change goes into one
 rebuild. The pool is shared under an `nsync` mutex, the control snapshot is
-reference-counted, and events reach the loop through a channel of 64.
+reference-counted, and a wake channel signals the pool-event FIFO. Both
+producers enqueue without parking under the pool lock, preserving the order
+of allocations and removals.
 
 ### nftables backend: libnftables
 
@@ -212,12 +222,12 @@ same restart.
 
 The order is upstream's `shutdown.rs` and `bin/fips-gateway.rs`:
 
-1. **Stop the tasks.** Close the event channel, so a blocked send fails at
-   once, then stop the DNS server receiving and the control listener. The
-   resolver waits for the `.fips` queries in flight, so their clients are
-   answered. Wait at most 1 s for the resolver and the tick; past that, the
-   upstream queries still waiting are cancelled (answered `SERVFAIL`) and a
-   task that overruns is abandoned.
+1. **Stop the tasks.** Close the event FIFO, stop receiving DNS, and stop
+   the control listener. The resolver waits for in-flight queries. The
+   resolver, tick, and outstanding proxy NDP jobs share a 1 s deadline.
+   Queries still waiting are cancelled and answered `SERVFAIL`; outstanding
+   proxy NDP changes are abandoned and their `ip` children killed and reaped
+   before the cleanup sweep.
 2. **Record the pool.** Log the final pool status, then write the exact live
    addresses to `pool.json`. The write is skipped when the tick was abandoned:
    its last periodic write stands.
@@ -252,9 +262,6 @@ abandoned task can touch freed state.
 - **Port forwards into the mesh.** After set-up, each forward's target is
   looked up with `ip -6 route get`, and one routed out of the daemon's TUN is
   warned about by name, since the forward chain drops it (upstream 381f1f8d).
-- **Not yet ported from 61e94307** (`nostrc-gztaj`): answering a new mapping
-  only once its rules are in place, and running proxy NDP changes
-  concurrently. The loop still makes one proxy NDP change per event.
 - **Packaging.** Debian and RPM ship a separate `fips-gateway` package,
   requiring `fipsd` and the libnftables runtime (Debian derives it with
   dpkg-shlibdeps; Fedora uses `nftables`). Arch follows upstream's single
@@ -384,9 +391,9 @@ an expected datagram.
 | `FipsdGatewayPoolTest` | All 56 `pool.rs` tests, plus the map reservation the pool relies on. |
 | `FipsdGatewayConntrackTest` | Proc and kernel-format vectors; the ctnetlink dump built byte by byte (multi-message, IPv4 skip, `NLMSG_DONE`, `EPERM`, foreign sequence, `SEEN_REPLY`); the reader's fallback and probe; an unreadable file. |
 | `FipsdGatewayStateTest` | The state file round trip, tmpfs gating, holds and stretches, carry-over at start. |
-| `FipsdGatewayNatTest` | The golden batches (full, empty, cleanup) and each rule shape; pending retries, confirmed removals and reissued addresses; the latches; the worker (order, batching, stop behind changes, timeout, drop, an out-of-memory stop). |
-| `FipsdGatewayNetTest` | The sysctl checks, route and proxy NDP command lines and their cleanup (the pool route takeover, the in-pool proxy NDP sweep, a cut listing), the route lookup for forwards into the mesh, the conntrack keys warning, the report latches. |
-| `FipsdGatewayDnsTest` | The screen tables, `.fips` and non-`.fips` answers, upstream matching, eviction ordering, listener binds and hints, and the serve loop over loopback, including a held upstream answering in the test's order: no head-of-line blocking, the 64-query limit, the stop's wait and the abort. |
+| `FipsdGatewayNatTest` | The golden batches (full, empty, cleanup) and each rule shape; pending retries, confirmed removals and reissued addresses; the latches; the worker (order, batching, stop behind changes, timeout, drop, an out-of-memory stop, and readiness across a refused rebuild). |
+| `FipsdGatewayNetTest` | The sysctl checks, route and proxy NDP command lines and their cleanup (the pool route takeover, the in-pool proxy NDP sweep, a cut listing), the route lookup for forwards into the mesh, the conntrack keys warning, the report latches, bounded parallel NDP, per-address ordering, and subprocess termination before cleanup. |
+| `FipsdGatewayDnsTest` | The screen tables, `.fips` and non-`.fips` answers, upstream matching, eviction ordering, listener binds and hints, and the serve loop over loopback, including a held upstream answering in the test's order: no head-of-line blocking, the 64-query limit, the stop's wait and the abort. Rules-ready cases cover timeout before NAT and NDP complete, a repeat query, and enqueue failure. |
 | `FipsdGatewayControlTest` | The protocol vectors and both command shapes. |
 | `FipsdGatewayShutdownTest` | The stop ordering and the abandonment of an overrunning task. |
 | `FipsdGatewayPrivilegedSmokeTest` | Root-only, opt-in: the deployment above, end to end. |

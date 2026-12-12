@@ -11,6 +11,7 @@
 #include <net/if.h>
 #include <poll.h>
 #include <spawn.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -113,26 +114,104 @@ int fipsd_gw_wait_interface(const char *name, unsigned timeout_ms, int cancel_fd
 #endif
 }
 
-int fipsd_gw_cmd_spawn(void *user, const char *const *argv, char *err, size_t cap)
-{
-    (void)user;
-    if (cap) err[0] = 0;
-    int pipefd[2];
-    if (pipe(pipefd) != 0) return -1;
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_adddup2(&actions, pipefd[1], 1);
-    posix_spawn_file_actions_adddup2(&actions, pipefd[1], 2);
-    posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+struct fipsd_gw_child {
     pid_t pid;
-    int rc = posix_spawnp(&pid, argv[0], &actions, NULL, (char *const *)argv, environ);
-    posix_spawn_file_actions_destroy(&actions);
+    fipsd_gw_child *next;
+};
+static int cloexec_pipe(int fd[2])
+{
+#ifdef __linux__
+    return pipe2(fd, O_CLOEXEC);
+#else
+    if (pipe(fd) != 0) return -1;
+    if (fcntl(fd[0], F_SETFD, FD_CLOEXEC) == 0 && fcntl(fd[1], F_SETFD, FD_CLOEXEC) == 0) return 0;
+    int error = errno;
+    close(fd[0]); close(fd[1]);
+    errno = error;
+    return -1;
+#endif
+}
+int fipsd_gw_cmd_group_init(fipsd_gw_cmd_group *group)
+{
+    *group = (fipsd_gw_cmd_group){.abort_read = -1, .abort_write = -1};
+    nsync_mu_init(&group->mu);
+    int fd[2];
+    if (cloexec_pipe(fd) != 0) return -1;
+    group->abort_read = fd[0]; group->abort_write = fd[1];
+    return 0;
+}
+void fipsd_gw_cmd_group_clear(fipsd_gw_cmd_group *group)
+{
+    if (group->abort_read >= 0) close(group->abort_read);
+    if (group->abort_write >= 0) close(group->abort_write);
+}
+void fipsd_gw_cmd_group_abort(fipsd_gw_cmd_group *group)
+{
+    nsync_mu_lock(&group->mu);
+    group->aborted = true;
+    for (fipsd_gw_child *c = group->children; c; c = c->next) (void)kill(-c->pid, SIGKILL);
+    if (group->abort_write >= 0) { close(group->abort_write); group->abort_write = -1; }
+    nsync_mu_unlock(&group->mu);
+}
+static int spawn_cmd(fipsd_gw_cmd_group *group, const char *const *argv, char *err, size_t cap)
+{
+    if (cap) err[0] = 0;
+    if (group) {
+        nsync_mu_lock(&group->mu);
+        bool aborted = group->aborted;
+        nsync_mu_unlock(&group->mu);
+        if (aborted) { errno = ECANCELED; return -1; }
+    }
+    int pipefd[2];
+    if (cloexec_pipe(pipefd) != 0) return -1;
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    int rc = posix_spawn_file_actions_init(&actions);
+    bool actions_live = rc == 0;
+    if (actions_live) {
+        rc = posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+        if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, pipefd[1], 1);
+        if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, pipefd[1], 2);
+        if (!rc) rc = posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+    }
+
+    fipsd_gw_child child = {0};
+    if (!rc && group) {
+        rc = posix_spawnattr_init(&attr);
+        if (!rc) {
+            rc = posix_spawnattr_setpgroup(&attr, 0);
+            short flags = POSIX_SPAWN_SETPGROUP;
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+            flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+            if (!rc) rc = posix_spawnattr_setflags(&attr, flags);
+            if (!rc) rc = posix_spawnp(&child.pid, argv[0], &actions, &attr, (char *const *)argv, environ);
+            posix_spawnattr_destroy(&attr);
+        }
+    } else if (!rc) rc = posix_spawnp(&child.pid, argv[0], &actions, NULL, (char *const *)argv, environ);
+    if (actions_live) posix_spawn_file_actions_destroy(&actions);
     close(pipefd[1]);
+    if (group && !rc) {
+        nsync_mu_lock(&group->mu);
+        /* A launch that raced shutdown is still owned. The abort gate must
+         * not wait behind executable lookup or spawning another command. */
+        child.next = group->children; group->children = &child;
+        if (group->aborted) (void)kill(-child.pid, SIGKILL);
+        nsync_mu_unlock(&group->mu);
+    }
     if (rc != 0) { close(pipefd[0]); errno = rc; return -1; }
     size_t at = 0;
     char sink[256];
     for (;;) {
+        if (group) {
+            /* A wrapper may leave a descendant holding the capture pipe.
+             * Stop draining on abort even if there will be no EOF. */
+            struct pollfd ready[] = {{.fd = pipefd[0], .events = POLLIN},
+                                     {.fd = group->abort_read, .events = POLLIN}};
+            int n = poll(ready, 2, -1);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 || ready[1].revents) break;
+        }
         char *dst = at + 1 < cap ? err + at : sink;
         size_t room = at + 1 < cap ? cap - at - 1 : sizeof sink;
         ssize_t n = read(pipefd[0], dst, room);
@@ -141,15 +220,32 @@ int fipsd_gw_cmd_spawn(void *user, const char *const *argv, char *err, size_t ca
         if (dst != sink) { at += (size_t)n; err[at] = 0; }
     }
     close(pipefd[0]);
+    if (group) {
+        /* Keep the PID reserved until it has been taken out of the abort
+         * list. Don't hold the group lock while waiting for a live child. */
+        siginfo_t info;
+        do { rc = waitid(P_PID, (id_t)child.pid, &info, WEXITED | WNOWAIT); } while (rc < 0 && errno == EINTR);
+        nsync_mu_lock(&group->mu);
+        fipsd_gw_child **link = &group->children;
+        while (*link != &child) link = &(*link)->next;
+        *link = child.next;
+        nsync_mu_unlock(&group->mu);
+    }
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return -1;
+    while (waitpid(child.pid, &status, 0) < 0) if (errno != EINTR) return -1;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+}
+int fipsd_gw_cmd_spawn(void *user, const char *const *argv, char *err, size_t cap)
+{
+    (void)user;
+    return spawn_cmd(NULL, argv, err, cap);
 }
 
 void fipsd_gw_net_init(fipsd_gw_net *net, const char *lan_interface, const char *pool_cidr, fipsd_gw_cmd_fn run, void *user)
 {
     memset(net, 0, sizeof *net);
+    nsync_mu_init(&net->proxy_mu);
     snprintf(net->lan_interface, sizeof net->lan_interface, "%s", lan_interface);
     snprintf(net->pool_cidr, sizeof net->pool_cidr, "%s", pool_cidr);
     net->run = run ? run : fipsd_gw_cmd_spawn; net->user = user;
@@ -191,12 +287,19 @@ int fipsd_gw_net_add_pool_route(fipsd_gw_net *net, char *err, size_t cap)
     FIPSD_INFO(MODULE, "Added local pool route: cidr=%s", net->pool_cidr);
     return 0;
 }
+static int run_ndp(fipsd_gw_net *net, const char *const *argv, char *out, size_t cap)
+{
+    if (!net->ndp_group || net->run != fipsd_gw_cmd_spawn) return run(net, argv, out, cap);
+    int rc = spawn_cmd(net->ndp_group, argv, out, cap);
+    if (rc < 0 && cap) snprintf(out, cap, "%s", strerror(errno));
+    return rc;
+}
 int fipsd_gw_net_add_proxy_ndp(fipsd_gw_net *net, const struct in6_addr *addr, char *err, size_t cap)
 {
     char text[48]; fipsd_gw_ip6_text(addr, text, sizeof text);
     const char *argv[] = {"ip", "-6", "neigh", "add", "proxy", text, "dev", net->lan_interface, NULL};
     char out[1024];
-    int status = run(net, argv, out, sizeof out);
+    int status = run_ndp(net, argv, out, sizeof out);
     if (status < 0) { snprintf(err, cap, "%s", out); return -1; }
     if (status) {
         if (strstr(out, "File exists")) { FIPSD_DEBUG(MODULE, "Proxy NDP entry already exists: addr=%s", text); return 0; }
@@ -204,12 +307,14 @@ int fipsd_gw_net_add_proxy_ndp(fipsd_gw_net *net, const struct in6_addr *addr, c
         snprintf(err, cap, "Failed to add proxy NDP: %s", out);
         return -1;
     }
+    nsync_mu_lock(&net->proxy_mu);
     if (net->nproxy == net->cap) {
         size_t c = net->cap ? net->cap * 2 : 16;
         struct in6_addr *grown = realloc(net->proxy, c * sizeof *grown);
         if (grown) { net->proxy = grown; net->cap = c; }
     }
     if (net->nproxy < net->cap) net->proxy[net->nproxy++] = *addr;
+    nsync_mu_unlock(&net->proxy_mu);
     FIPSD_DEBUG(MODULE, "Added proxy NDP entry: addr=%s iface=%s", text, net->lan_interface);
     return 0;
 }
@@ -218,11 +323,13 @@ int fipsd_gw_net_remove_proxy_ndp(fipsd_gw_net *net, const struct in6_addr *addr
     char text[48]; fipsd_gw_ip6_text(addr, text, sizeof text);
     const char *argv[] = {"ip", "-6", "neigh", "del", "proxy", text, "dev", net->lan_interface, NULL};
     char out[1024];
-    int status = run(net, argv, out, sizeof out);
+    int status = run_ndp(net, argv, out, sizeof out);
+    nsync_mu_lock(&net->proxy_mu);
     for (size_t i = 0; i < net->nproxy;) {
         if (fipsd_gw_ip6_eq(&net->proxy[i], addr)) net->proxy[i] = net->proxy[--net->nproxy];
         else ++i;
     }
+    nsync_mu_unlock(&net->proxy_mu);
     if (status < 0) { snprintf(err, cap, "%s", out); return -1; }
     /* "No such file": the entry was already gone. */
     if (status && !strstr(out, "No such file")) { trim(out); snprintf(err, cap, "Failed to remove proxy NDP: %s", out); return -1; }
