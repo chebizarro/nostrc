@@ -196,6 +196,9 @@ set_tests_properties(FipsdIpv6CodecTest FipsdIpv6IcmpTest FipsdIpv6FirewallTest 
 fipsd_unit_test(fipsd_ipv6_pipe_test test_ipv6_pipe.c)
 add_test(NAME FipsdIpv6PipeTest COMMAND fipsd_ipv6_pipe_test)
 set_tests_properties(FipsdIpv6PipeTest PROPERTIES TIMEOUT 300 LABELS "fips;ipv6;node" ENVIRONMENT "FIPSD_WORKERS=1")
+# Userspace TCP over packet pipes (nostrc-n64iq.3/.4): named AF_UNIX stream
+# pairs, and the loopback TCP fallback, on libgo's completion port.
+include("${CMAKE_CURRENT_LIST_DIR}/ustack.cmake")
 # One unreachable peer does not fail the shared UDP socket (SIO_UDP_CONNRESET).
 fipsd_unit_test(fipsd_udp_connreset_test test_udp_connreset.c)
 add_test(NAME FipsdUdpConnResetTest COMMAND fipsd_udp_connreset_test)

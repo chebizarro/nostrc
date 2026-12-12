@@ -13,11 +13,17 @@
  *   5. RSTs and refusals: a closed port (ECONNREFUSED), a closed listener, a
  *      port in use, a local address no pipe holds;
  *   6. quiesce once every stream is closed.
+ * No SIGPIPE is raised along the way (nostrc-n64iq.4), on any platform. With
+ * the argument "tcp" the descriptors are the loopback TCP pairs every
+ * platform falls back to instead of the local stream pairs (AF_UNIX;
+ * on Windows a named AF_UNIX pair).
  * Every wait is a channel receive, a parked fiber or a blocking socket call
  * bounded by SO_RCVTIMEO/SO_SNDTIMEO; no sleeps, no polling. */
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE 1
 #include "ustack/ustack.h"
+#include "ustack/internal.h"   /* ustack_stream_force_loopback */
+#include "ustack_app.h"
 #include "ipv6/shim.h"
 #include "ipv6/pipe.h"
 #include "node/context.h"
@@ -30,19 +36,15 @@
 #include <fips/identity/address.h>
 #include <errno.h>
 #include <pthread.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
 
 #define WAIT_MS 60000u
 #define PAYLOAD (4u * 1024u * 1024u)
 #define STREAMS 16u
 #define STREAM_BYTES (256u * 1024u)
-#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: check failed: %s (errno %d)\n", __FILE__, __LINE__, #x, errno); abort(); } } while (0)
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: check failed: %s (errno %d, socket errno %d)\n", __FILE__, __LINE__, #x, errno, app_errno()); abort(); } } while (0)
 
 typedef struct tn {
     const char *name;
@@ -100,27 +102,13 @@ static void await(tn *n, fipsd_notice_kind kind, const fips_node_addr *peer)
 static void drain_notices(tn *n) { void *v; while (go_channel_try_receive(n->pass, &v) == 0) fipsd_node_notice_free(v); }
 
 /* ---- the applications ---- */
-static void bound(gof_socket_t fd)
-{
-    struct timeval tv = {.tv_sec = WAIT_MS / 1000u};
-    CHECK(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0);
-    CHECK(setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) == 0);
-}
-/* The application's own writes: it, not the stack, chooses how SIGPIPE is avoided. */
-static ssize_t app_send(gof_socket_t fd, const void *b, size_t n)
-{
-#ifdef MSG_NOSIGNAL
-    return send(fd, b, n, MSG_NOSIGNAL);
-#else
-    return send(fd, b, n, 0);
-#endif
-}
+static void bound(gof_socket_t fd) { CHECK(app_bound(fd, WAIT_MS) == 0); }
 static int write_all(gof_socket_t fd, const uint8_t *b, size_t n)
 {
     while (n) {
         ssize_t w = app_send(fd, b, n);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) return w < 0 ? errno : EIO;
+        if (w < 0 && app_errno() == EINTR) continue;
+        if (w <= 0) return w < 0 ? app_errno() : EIO;
         b += w; n -= (size_t)w;
     }
     return 0;
@@ -145,8 +133,8 @@ static void *echoer(void *arg)   /* echo until end of stream, then half-close */
     uint8_t buf[32768];
     size_t total = 0;
     for (;;) {
-        ssize_t n = read(j->fd, buf, sizeof buf);
-        if (n < 0 && errno == EINTR) continue;
+        ssize_t n = app_recv(j->fd, buf, sizeof buf);
+        if (n < 0 && app_errno() == EINTR) continue;
         CHECK(n >= 0);
         if (n == 0) break;
         CHECK(write_all(j->fd, buf, (size_t)n) == 0);
@@ -161,8 +149,8 @@ static void read_verify(gof_socket_t fd, size_t bytes, uint32_t seed)
     uint8_t buf[32768];
     size_t got = 0;
     for (;;) {
-        ssize_t n = read(fd, buf, sizeof buf);
-        if (n < 0 && errno == EINTR) continue;
+        ssize_t n = app_recv(fd, buf, sizeof buf);
+        if (n < 0 && app_errno() == EINTR) continue;
         CHECK(n >= 0);
         if (n == 0) break;
         for (ssize_t i = 0; i < n; ++i)
@@ -192,7 +180,7 @@ static void *session_run(void *arg)
     CHECK(pthread_create(&w, NULL, writer, &jw) == 0);
     read_verify(c, s->bytes, s->seed);
     CHECK(pthread_join(w, NULL) == 0 && pthread_join(e, NULL) == 0);
-    CHECK(close(c) == 0 && close(a) == 0);
+    CHECK(app_close(c) == 0 && app_close(a) == 0);
     return NULL;
 }
 static void *write_until_error(void *arg)
@@ -205,10 +193,10 @@ static void *write_until_error(void *arg)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    /* Until nostrc-n64iq.4 the pumps' writes may raise SIGPIPE on Linux. */
-    signal(SIGPIPE, SIG_IGN);
+    app_watch_sigpipe();
+    if (argc > 1 && !strcmp(argv[1], "tcp")) ustack_stream_force_loopback(true);
     fipsd_runtime_config rcfg; fipsd_runtime_config_default(&rcfg);
     rcfg.workers = 2; rcfg.handle_signals = false; rcfg.grace_ms = 20000;
     fipsd_runtime *rt = fipsd_runtime_create(&rcfg); CHECK(rt);
@@ -266,21 +254,21 @@ int main(void)
     CHECK(pthread_create(&tr, NULL, write_until_error, &jr) == 0);
     {
         uint8_t buf[65536]; size_t got = 0;
-        while (got < sizeof buf) { ssize_t n = read(a3, buf + got, sizeof buf - got); CHECK(n > 0); got += (size_t)n; }
+        while (got < sizeof buf) { ssize_t n = app_recv(a3, buf + got, sizeof buf - got); CHECK(n > 0); got += (size_t)n; }
         for (size_t i = 0; i < got; ++i) CHECK(buf[i] == pattern(3, i));
     }
-    CHECK(close(a3) == 0);
+    CHECK(app_close(a3) == 0);
     CHECK(pthread_join(tr, NULL) == 0);
-    CHECK(jr.error == EPIPE || jr.error == ECONNRESET);
+    CHECK(jr.error == EPIPE || jr.error == ECONNRESET || jr.error == ECONNABORTED);
     {
         uint8_t buf[256]; ssize_t n;
-        while ((n = read(c3, buf, sizeof buf)) > 0) {}
-        CHECK(n == 0 || errno == ECONNRESET);
+        while ((n = app_recv(c3, buf, sizeof buf)) > 0) {}
+        CHECK(n == 0 || app_errno() == ECONNRESET || app_errno() == ECONNABORTED);
     }
-    CHECK(close(c3) == 0);
+    CHECK(app_close(c3) == 0);
     fipsd_ustack_counters after = fipsd_ustack_counters_read(st);
     CHECK(after.aborts > before.aborts && after.resets > before.resets);
-    puts("3. peer closed mid-stream: reset, writer sees EPIPE: ok");
+    puts("3. peer closed mid-stream: reset, the writer's writes fail: ok");
 
     /* 4. Half-close: A's request and FIN, then B's answer on the open side. */
     fipsd_ustack_listener *lh = fipsd_ustack_listen(st, &b.our, 0); CHECK(lh);
@@ -297,7 +285,7 @@ int main(void)
     CHECK(pthread_create(&tq, NULL, writer, &ja) == 0);   /* B answers after A's FIN */
     read_verify(c4, 1u << 20, 5);
     CHECK(pthread_join(tq, NULL) == 0);
-    CHECK(close(c4) == 0 && close(a4) == 0);
+    CHECK(app_close(c4) == 0 && app_close(a4) == 0);
     puts("4. half-close: request, FIN, answer on the open side: ok");
 
     /* 5. Refusals. */
@@ -323,6 +311,7 @@ int main(void)
     unsigned streams = 2 + STREAMS + 2;
     CHECK(k.connected == streams && k.accepted == streams && k.connects == streams + 3 && k.connect_failed == 3);
     CHECK(k.quiesced == 1 && ka.clamped_out >= 1 && kb.clamped_out >= 1 && k.in_errors == 0);
+    CHECK(app_sigpipes == 0);
 
     fipsd_ustack_listener_close(la); fipsd_ustack_listener_close(lm); fipsd_ustack_listener_close(lr);
     /* lh is left open: the stop closes it and destroy frees it. */

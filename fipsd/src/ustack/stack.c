@@ -488,7 +488,7 @@ static void if_down(ustack_if *u)
 static void teardown(fipsd_ustack *st)
 {
     atomic_store(&st->running, false);
-    if (st->quiesce) { ustack_req_reply(st->quiesce, ESHUTDOWN, GOF_INVALID_SOCKET); st->quiesce = NULL; }
+    if (st->quiesce) { ustack_req_reply(st->quiesce, ECANCELED, GOF_INVALID_SOCKET); st->quiesce = NULL; }
     for (fipsd_ustack_listener *l = st->listeners; l; l = l->next) listener_close_pcb(l);
     for (ustack_conn *c = st->conns, *next; c; c = next) {
         next = c->next;
@@ -496,7 +496,7 @@ static void teardown(fipsd_ustack *st)
             ustack_req *r = c->connecting;
             c->connecting = NULL;
             USTACK_COUNT(st, connect_failed);
-            ustack_req_reply(r, ESHUTDOWN, GOF_INVALID_SOCKET);
+            ustack_req_reply(r, ECANCELED, GOF_INVALID_SOCKET);
         }
         conn_fail(c, true);
         (void)conn_maybe_free(c);
@@ -616,13 +616,13 @@ void fipsd_ustack_destroy(fipsd_ustack *st)
     void *v;
     while (st->events && go_channel_try_receive(st->events, &v) == 0) {
         ustack_msg *m = v;
-        if (m && m->req) ustack_req_reply(m->req, ESHUTDOWN, GOF_INVALID_SOCKET);
+        if (m && m->req) ustack_req_reply(m->req, ECANCELED, GOF_INVALID_SOCKET);
         free(m);
     }
-    if (st->quiesce) ustack_req_reply(st->quiesce, ESHUTDOWN, GOF_INVALID_SOCKET);
+    if (st->quiesce) ustack_req_reply(st->quiesce, ECANCELED, GOF_INVALID_SOCKET);
     while (st->conns) {
         ustack_conn *c = st->conns;
-        if (c->connecting) ustack_req_reply(c->connecting, ESHUTDOWN, GOF_INVALID_SOCKET);
+        if (c->connecting) ustack_req_reply(c->connecting, ECANCELED, GOF_INVALID_SOCKET);
         conn_free(st, c);
     }
     while (st->listeners) listener_free(st, st->listeners);

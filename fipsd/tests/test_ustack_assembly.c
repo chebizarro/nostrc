@@ -11,19 +11,16 @@
 #include "assembly.h"
 #include "ipv6/shim.h"
 #include "config/config.h"
+#include "ustack_app.h"
 #include <errno.h>
 #include <pthread.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
 
 #define WAIT_MS 60000u
 #define BYTES (1u << 20)
-#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: check failed: %s (errno %d)\n", __FILE__, __LINE__, #x, errno); abort(); } } while (0)
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: check failed: %s (errno %d, socket errno %d)\n", __FILE__, __LINE__, #x, errno, app_errno()); abort(); } } while (0)
 
 static const char yaml[] =
     "node: {identity: {nsec: '3333333333333333333333333333333333333333333333333333333333333333', persistent: true},"
@@ -31,12 +28,7 @@ static const char yaml[] =
     "transports: {udp: {bind_addr: '127.0.0.1:0'}}\n"
     "tun: {enabled: true}\n";   /* ignored with the userspace stack */
 
-static void bound(gof_socket_t fd)
-{
-    struct timeval tv = {.tv_sec = WAIT_MS / 1000u};
-    CHECK(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0);
-    CHECK(setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) == 0);
-}
+static void bound(gof_socket_t fd) { CHECK(app_bound(fd, WAIT_MS) == 0); }
 static uint8_t pattern(size_t i) { return (uint8_t)((uint32_t)i * 2654435761u >> 13); }
 static void *send_all(void *arg)
 {
@@ -45,8 +37,8 @@ static void *send_all(void *arg)
     for (size_t off = 0; off < BYTES; off += sizeof buf) {
         for (size_t i = 0; i < sizeof buf; ++i) buf[i] = pattern(off + i);
         for (size_t done = 0; done < sizeof buf;) {
-            ssize_t w = write(fd, buf + done, sizeof buf - done);
-            CHECK(w > 0 || errno == EINTR);
+            ssize_t w = app_send(fd, buf + done, sizeof buf - done);
+            CHECK(w > 0 || app_errno() == EINTR);
             if (w > 0) done += (size_t)w;
         }
     }
@@ -56,7 +48,7 @@ static void *send_all(void *arg)
 
 int main(void)
 {
-    signal(SIGPIPE, SIG_IGN);   /* until nostrc-n64iq.4 */
+    app_watch_sigpipe();
     fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(config);
     GoSwap *snapshots = go_swap_create(config, fipsd_config_free); CHECK(snapshots);
 
@@ -86,17 +78,17 @@ int main(void)
     pthread_t t;
     CHECK(pthread_create(&t, NULL, send_all, &c) == 0);
     uint8_t buf[32768]; size_t got = 0; ssize_t n;
-    while ((n = read(s, buf, sizeof buf)) > 0) {
+    while ((n = app_recv(s, buf, sizeof buf)) > 0) {
         for (ssize_t i = 0; i < n; ++i) CHECK(buf[i] == pattern(got + (size_t)i));
         got += (size_t)n;
     }
     CHECK(n == 0 && got == BYTES);
     CHECK(pthread_join(t, NULL) == 0);
     static const char reply[] = "done";
-    CHECK(write(s, reply, sizeof reply) == (ssize_t)sizeof reply && shutdown(s, SHUT_WR) == 0);
+    CHECK(app_send(s, reply, sizeof reply) == (ssize_t)sizeof reply && shutdown(s, SHUT_WR) == 0);
     char r[8] = {0};
-    CHECK(read(c, r, sizeof r) == (ssize_t)sizeof reply && !strcmp(r, reply) && read(c, r, sizeof r) == 0);
-    CHECK(close(c) == 0 && close(s) == 0);
+    CHECK(app_recv(c, r, sizeof r) == (ssize_t)sizeof reply && !strcmp(r, reply) && app_recv(c, r, sizeof r) == 0);
+    CHECK(app_close(c) == 0 && app_close(s) == 0);
     fipsd_ustack_listener_close(l);
     CHECK(fipsd_ustack_quiesce(st, WAIT_MS) == 0);
 
@@ -105,7 +97,7 @@ int main(void)
     printf("hairpinned %u bytes through the shim: pipe sent=%llu received=%llu; ustack connected=%llu accepted=%llu\n",
            BYTES, (unsigned long long)pk.sent, (unsigned long long)pk.received,
            (unsigned long long)k.connected, (unsigned long long)k.accepted);
-    CHECK(k.connected == 1 && k.accepted == 1 && pk.sent > 0 && pk.received > 0);
+    CHECK(k.connected == 1 && k.accepted == 1 && pk.sent > 0 && pk.received > 0 && app_sigpipes == 0);
 
     fipsd_runtime_shutdown(rt); CHECK(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     fipsd_runtime_destroy(rt);

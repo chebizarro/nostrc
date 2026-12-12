@@ -36,9 +36,14 @@
  * its address and comes up) -> streams -> quiesce -> stop (the stack aborts
  * what is left) -> runtime destroyed -> destroy. One start per ustack.
  *
- * Descriptors are gof_socket_t: an int on POSIX, a SOCKET on Windows. A
- * reset reaches the application as end of stream (reads return 0, writes
- * fail with EPIPE), as a local stream pair cannot carry ECONNRESET. */
+ * Descriptors are gof_socket_t: an int on POSIX (a socketpair end), a SOCKET
+ * on Windows (a named AF_UNIX pair; a loopback TCP pair wherever the local
+ * pair is unavailable). They are not inherited by child processes. The stack
+ * raises no SIGPIPE whatever the application does; the application's own
+ * writes on Linux need MSG_NOSIGNAL or its own SIGPIPE disposition (SO_NOSIGPIPE
+ * covers them where it exists). A reset reaches the application as end of
+ * stream (reads return 0, writes fail with EPIPE), as a local stream pair
+ * cannot carry ECONNRESET. */
 #include "ipv6/pipe.h"
 #include "runtime.h"
 #include <fips/identity/address.h>
@@ -91,18 +96,18 @@ fipsd_ustack_counters fipsd_ustack_counters_read(const fipsd_ustack *stack);
 /* A connected descriptor owned by the caller, or GOF_INVALID_SOCKET with
  * errno: ECONNREFUSED (reset by the peer), ETIMEDOUT (timeout_ms, or TCP gave
  * up), EHOSTUNREACH, EADDRNOTAVAIL (`local` is no up pipe's address), ENETDOWN
- * (the stack is not running, or no pipe is up), ESHUTDOWN (stopped meanwhile)
+ * (the stack is not running, or no pipe is up), ECANCELED (stopped meanwhile)
  * or ENOMEM. `local` NULL: the first pipe that is up. */
 gof_socket_t fipsd_ustack_connect(fipsd_ustack *stack, const fips_ipv6_address *local,
                                   const fips_ipv6_address *remote, uint16_t port, unsigned timeout_ms);
 /* Listens on [local]:port (`local` NULL: every pipe; port 0: an ephemeral
- * port). NULL with errno EADDRINUSE, EADDRNOTAVAIL, ENETDOWN, ESHUTDOWN or
+ * port). NULL with errno EADDRINUSE, EADDRNOTAVAIL, ENETDOWN, ECANCELED or
  * ENOMEM. */
 fipsd_ustack_listener *fipsd_ustack_listen(fipsd_ustack *stack, const fips_ipv6_address *local, uint16_t port);
 uint16_t fipsd_ustack_listener_port(const fipsd_ustack_listener *listener);
 /* The next inbound connection's descriptor (owned by the caller) and, when
  * `remote` is not NULL, the peer's address; or GOF_INVALID_SOCKET with errno
- * ETIMEDOUT or ESHUTDOWN (closed or stopped). One accepting caller at a time. */
+ * ETIMEDOUT or ECANCELED (closed or stopped). One accepting caller at a time. */
 gof_socket_t fipsd_ustack_accept(fipsd_ustack_listener *listener, fips_ipv6_address *remote, unsigned timeout_ms);
 /* Stops listening; connections queued for accept are closed. Not concurrently
  * with an accept on the same listener; the listener is gone afterwards (after
@@ -114,7 +119,7 @@ void fipsd_ustack_listener_close(fipsd_ustack_listener *listener);
  * peer, or behind a pending FIN), every byte the stack acknowledged has been
  * written into its descriptor, and every TIME_WAIT is FIPSD_USTACK_LINGER_MS
  * old (so the final ACK left through the shim and node); or -1 with errno
- * ETIMEDOUT, ENETDOWN or ESHUTDOWN. Connections still opening do not hold it.
+ * ETIMEDOUT, ENETDOWN or ECANCELED. Connections still opening do not hold it.
  * Evaluated by the stack fiber after each message and timer, never polled.
  * Stopping without it aborts PCBs with data still queued. */
 #define FIPSD_USTACK_LINGER_MS 1000u

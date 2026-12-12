@@ -122,8 +122,11 @@ struct fipsd_ustack {
 
 /* ---- stream.c, for the stack fiber ---- */
 /* A local connected stream pair: *stack_end for the pumps (registered for
- * fiber I/O), *app_end for the application; neither raises SIGPIPE. */
+ * fiber I/O), *app_end for the application (blocking); neither raises
+ * SIGPIPE nor is inherited by child processes (stream.c). */
 int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end);
+/* Test seam: the loopback TCP pair every platform falls back to, always. */
+void ustack_stream_force_loopback(bool on);
 /* Unregister (after every user is joined) and close the stack end. */
 void ustack_stream_close_stack_end(gof_socket_t fd);
 void ustack_stream_close(gof_socket_t fd);

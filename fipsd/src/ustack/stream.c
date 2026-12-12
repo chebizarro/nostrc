@@ -6,36 +6,145 @@
 #include "ustack/internal.h"
 #include "fiber_errno.h"
 #include "select.h"
+#include "transport/sockos.h"
 #include <errno.h>
-#include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
+#include <sodium.h>
+#include <arpa/inet.h>     /* on Windows the Winsock stand-ins (src/compat/win32) */
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
+#if defined(_WIN32)
+#include <afunix.h>
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
+#endif
 
-/* ---- stream pairs ---- */
+/* ---- stream pairs ----
+ * The application gets one end of a local connected stream pair; the pumps
+ * use the other. Neither end raises SIGPIPE: SO_NOSIGPIPE where the platform
+ * has it (Apple, BSD) covers both ends, the pumps send with MSG_NOSIGNAL where
+ * that exists (Linux; there the application's own writes need MSG_NOSIGNAL or
+ * its own SIGPIPE disposition, which a library must not change), and Windows
+ * has no SIGPIPE. Neither end is inherited by child processes.
+ *   POSIX:   socketpair(AF_UNIX, SOCK_STREAM).
+ *   Windows: an AF_UNIX stream pair (Windows 10 1803+; overlapped I/O on
+ *            libgo's completion port like any socket). Windows has no
+ *            socketpair and its AF_UNIX has no abstract addresses, so the
+ *            listener binds a random name in the user's temporary directory,
+ *            removed as soon as the pair is connected.
+ *   Either, when the above is unavailable: a loopback TCP pair (TCP_NODELAY),
+ *   the accepted end checked against our own connecting socket. */
+static _Atomic bool force_loopback;
+void ustack_stream_force_loopback(bool on) { atomic_store(&force_loopback, on); }
+
+static int sock_errno(void) { return gof_socket_errno(); }
+static void quiet(gof_socket_t s)
+{
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+#if defined(_WIN32)
+    (void)SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+#else
+    (void)fcntl(s, F_SETFD, FD_CLOEXEC);
+#endif
+}
+static void close_both(gof_socket_t a, gof_socket_t b) { fipsd_socket_close(a); fipsd_socket_close(b); }
+static int loopback_pair(gof_socket_t sv[2])
+{
+    struct sockaddr_in at = {.sin_family = AF_INET}, mine, peer;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof at;
+    gof_socket_t l = socket(AF_INET, SOCK_STREAM, 0), c = GOF_INVALID_SOCKET, s = GOF_INVALID_SOCKET;
+    if (l == GOF_INVALID_SOCKET) return -1;
+    quiet(l);
+    if (bind(l, (struct sockaddr *)&at, sizeof at) != 0 || listen(l, 4) != 0 ||
+        getsockname(l, (struct sockaddr *)&at, &len) != 0 ||
+        (c = socket(AF_INET, SOCK_STREAM, 0)) == GOF_INVALID_SOCKET) goto fail;
+    quiet(c);
+    if (connect(c, (struct sockaddr *)&at, sizeof at) != 0) goto fail;   /* loopback: completes at once */
+    len = sizeof mine;
+    if (getsockname(c, (struct sockaddr *)&mine, &len) != 0) goto fail;
+    for (int tries = 0; tries < 4 && s == GOF_INVALID_SOCKET; ++tries) {   /* ours is queued: accept does not wait */
+        len = sizeof peer;
+        if ((s = accept(l, (struct sockaddr *)&peer, &len)) == GOF_INVALID_SOCKET) goto fail;
+        if (peer.sin_port != mine.sin_port || peer.sin_addr.s_addr != mine.sin_addr.s_addr) {   /* another local process */
+            fipsd_socket_close(s);
+            s = GOF_INVALID_SOCKET;
+        }
+    }
+    if (s == GOF_INVALID_SOCKET) { errno = ECONNREFUSED; goto fail; }
+    fipsd_socket_close(l);
+    quiet(s);
+    int one = 1;
+    (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const void *)&one, sizeof one);
+    (void)setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const void *)&one, sizeof one);
+    sv[0] = s; sv[1] = c;
+    return 0;
+fail:
+    { int e = sock_errno(); fipsd_socket_close(l); close_both(c, s); errno = e ? e : EIO; }
+    return -1;
+}
+#if defined(_WIN32)
+static int local_pair(gof_socket_t sv[2])
+{
+    struct sockaddr_un at = {.sun_family = AF_UNIX};
+    char dir[MAX_PATH];
+    DWORD n = GetTempPathA(sizeof dir, dir);
+    if (!n || n >= sizeof dir ||
+        snprintf(at.sun_path, sizeof at.sun_path, "%sfipsd-%08x%08x.sock", dir, randombytes_random(), randombytes_random()) >=
+            (int)sizeof at.sun_path) { errno = ENAMETOOLONG; return -1; }
+    gof_socket_t l = socket(AF_UNIX, SOCK_STREAM, 0), c = GOF_INVALID_SOCKET, s = GOF_INVALID_SOCKET;
+    if (l == GOF_INVALID_SOCKET) return -1;
+    quiet(l);
+    bool bound = bind(l, (struct sockaddr *)&at, sizeof at) == 0;
+    if (bound && listen(l, 1) == 0 && (c = socket(AF_UNIX, SOCK_STREAM, 0)) != GOF_INVALID_SOCKET) {
+        quiet(c);
+        if (connect(c, (struct sockaddr *)&at, sizeof at) == 0) s = accept(l, NULL, NULL);
+    }
+    int e = sock_errno();
+    if (bound) (void)DeleteFileA(at.sun_path);
+    fipsd_socket_close(l);
+    if (s == GOF_INVALID_SOCKET) { fipsd_socket_close(c); errno = e ? e : EIO; return -1; }
+    quiet(s);
+    sv[0] = s; sv[1] = c;
+    return 0;
+}
+#else
+static int local_pair(gof_socket_t sv[2])
+{
+#ifdef SOCK_CLOEXEC
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return -1;
+#else
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+#endif
+    quiet(sv[0]); quiet(sv[1]);
+    return 0;
+}
+#endif
 int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end)
 {
-    int sv[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
-    for (int i = 0; i < 2; ++i) {
-        (void)fcntl(sv[i], F_SETFD, FD_CLOEXEC);
-#ifdef SO_NOSIGPIPE
-        int one = 1;
-        (void)setsockopt(sv[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    gof_socket_t sv[2];
+    if ((atomic_load(&force_loopback) || local_pair(sv) != 0) && loopback_pair(sv) != 0) return -1;
+#if !defined(_WIN32)
+    if (gof_io_register_owned_fd(sv[0]) != 0) { int e = fipsd_io_errno(); close_both(sv[0], sv[1]); errno = e; return -1; }
 #endif
-    }
-    if (gof_io_register_owned_fd(sv[0]) != 0) { int e = fipsd_io_errno(); close(sv[0]); close(sv[1]); errno = e; return -1; }
     *stack_end = sv[0]; *app_end = sv[1];
     return 0;
 }
 void ustack_stream_close_stack_end(gof_socket_t fd)
 {
     (void)gof_io_reset_fd(fd);
-    close(fd);
+    fipsd_socket_close(fd);
 }
-void ustack_stream_close(gof_socket_t fd) { close(fd); }
+void ustack_stream_close(gof_socket_t fd) { fipsd_socket_close(fd); }
 void ustack_stream_hang_up(gof_socket_t fd)
 {
     (void)shutdown(fd, SHUT_RDWR);
@@ -43,8 +152,22 @@ void ustack_stream_hang_up(gof_socket_t fd)
 }
 size_t ustack_stream_unread(gof_socket_t fd)
 {
+#if defined(_WIN32)
+    u_long unread = 0;
+    return ioctlsocket(fd, FIONREAD, &unread) == 0 ? (size_t)unread : 0;
+#else
     int unread = 0;
     return ioctl(fd, FIONREAD, &unread) == 0 && unread > 0 ? (size_t)unread : 0;
+#endif
+}
+/* The down pump's writes: never SIGPIPE (the application may have closed). */
+static ssize_t pump_send(gof_socket_t fd, const uint8_t *b, size_t n)
+{
+#ifdef MSG_NOSIGNAL
+    return gof_sendto(fd, b, n, MSG_NOSIGNAL, NULL, 0, -1);
+#else
+    return gof_write(fd, b, n);
+#endif
 }
 
 /* ---- pumps ---- */
@@ -97,7 +220,7 @@ static void pump_down(void *arg)
         if (k->len == 0) { (void)shutdown(c->fd, SHUT_WR); free(k); break; }   /* the peer's FIN */
         size_t off = 0;
         while (off < k->len) {
-            ssize_t w = gof_write(c->fd, k->bytes + off, k->len - off);
+            ssize_t w = pump_send(c->fd, k->bytes + off, k->len - off);
             if (w < 0 && fipsd_io_errno() == EINTR) continue;
             if (w <= 0) break;
             off += (size_t)w;
@@ -145,7 +268,7 @@ static int request(fipsd_ustack *st, ustack_msg_kind kind, ustack_req *r, unsign
     int error = !m ? ENOMEM : !atomic_load(&st->running) ? ENETDOWN : 0;
     if (!error) {
         m->kind = kind; m->req = r;
-        if (go_channel_send(st->events, m) != 0) error = ESHUTDOWN;   /* the stack fiber has gone */
+        if (go_channel_send(st->events, m) != 0) error = ECANCELED;   /* the stack fiber has gone */
     }
     if (error) {
         free(m);
@@ -160,7 +283,7 @@ static int request(fipsd_ustack *st, ustack_msg_kind kind, ustack_req *r, unsign
     if (go_channel_try_receive(r->reply, &v) == 0 && v) return 0;   /* answered as the wait ended */
     atomic_store(&r->abandoned, true);
     req_unref(r);
-    errno = i == 1 ? ESHUTDOWN : ETIMEDOUT;
+    errno = i == 1 ? ECANCELED : ETIMEDOUT;
     return -1;
 }
 static void req_done(ustack_req *r) { r->taken = true; req_unref(r); }
@@ -202,7 +325,7 @@ gof_socket_t fipsd_ustack_accept(fipsd_ustack_listener *l, fips_ipv6_address *re
     if (go_channel_try_receive(l->accepted, &v) != 0 || !v) {
         GoSelectCase cases[] = {{GO_SELECT_RECEIVE, l->accepted, NULL, &v}, {GO_SELECT_RECEIVE, l->st->done, NULL, &d}};
         int i = timeout_ms ? go_select_timeout(cases, 2, timeout_ms).selected_case : go_select(cases, 2);
-        if (i != 0 || !v) { errno = i < 0 ? ETIMEDOUT : ESHUTDOWN; return GOF_INVALID_SOCKET; }
+        if (i != 0 || !v) { errno = i < 0 ? ETIMEDOUT : ECANCELED; return GOF_INVALID_SOCKET; }
     }
     ustack_accepted *a = v;
     gof_socket_t fd = a->fd;
