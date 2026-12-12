@@ -889,6 +889,59 @@ described under "Windows service, control socket and packaging" above. The `fips
 helpers behind `fips-dns.service` and `fipsctl` are packaged when the tree
 has them (their own tasks); the unit is skipped, not failed, without them.
 
+## Embedded node library: libfipsnode (`nostrc-n64iq`)
+
+libfipsnode runs a FIPS node inside the host's own process, built from the
+same sources as fipsd (`src/assembly.c`). It needs no daemon, no TUN device
+and no privilege. The IPv6 shim sits on an in-process packet pipe with a
+userspace TCP stack (`src/ustack`, lwIP) behind it. Streams are ordinary
+connected socket descriptors carrying TCP over the node's `fd00::/8`
+address, so they interoperate with TUN-mode peers. The design and the spike
+behind it are in
+[docs/designs/fips-embedded-ipv6-spike-2026-12-11.md](../docs/designs/fips-embedded-ipv6-spike-2026-12-11.md).
+
+- **API.** [include/fips/node.h](include/fips/node.h) (ABI 2) is the
+  reference: configuration from in-memory YAML, create, start, stop and
+  destroy, status and per-peer status (RUNNING and DEGRADED follow the
+  node's transports, each change a `FIPS_EVENT_STATE`), a pollable event
+  descriptor, and
+  stream connect, listen and accept (accept reports the remote npub). Its
+  header comment covers the embedding rules: one node per process, no
+  signal handlers, no files written, and reads only from the host's state
+  directory.
+- **Build and install.** `cmake/FipsNode.cmake` builds `libfipsnode`
+  (shared, exporting only the `fips_*` calls) and `libfipsnode.a` (one
+  archive with every internal name hidden, installed alone in
+  `<libdir>/fipsnode-static/` so that the static `.pc` can name it with
+  `-L`/`-l`). It also writes the relocatable
+  `libfipsnode.pc` and `libfipsnode-static.pc`. The install rules form the
+  `fipsnode` component, so a tree that built only the library can install
+  it alone:
+
+  ```sh
+  cmake --build build --target fipsnode fipsnode_static_archive
+  cmake --install build/fipsd --component fipsnode --prefix <prefix>
+  ```
+
+- **Example.** [examples/fipsnode/](examples/fipsnode/README.md),
+  `fipsnode-exchange`, is about 300 lines. It is a standalone pkg-config
+  project in which two processes link, open a stream and exchange payloads,
+  from a single `poll()` loop over the event descriptor and the stream.
+- **Tests.**
+  - `FipsNode{Shared,Static}ApiTest` and `…PairTest`: the API through the
+    header, and two processes.
+  - `FipsNodeExampleTest`: the example, built in-tree.
+  - `FipsNodeOutOfTree{Shared,Static}Test` (the epic's acceptance): install
+    the component into a scratch prefix, build the example out of tree
+    through pkg-config alone, then run two unprivileged processes. Each
+    side verifies the bytes it receives and the remote npub.
+  - The in-process two-node ustack cases are `FipsdUstack*`.
+  - With `-DFIPSD_ENABLE_PRIVILEGED_TESTS=ON` (Linux),
+    `FipsNodeNetnsInteropTest` (label `privileged`) runs kernel TCP through
+    a TUN-mode fipsd, in a throwaway network namespace, in both directions
+    against the example running as the invoking user. It needs root or
+    passwordless `sudo -n` and is skipped without them.
+
 ## Peer owners (nostrc-9keoz.4)
 
 `src/peer/active.h` is an opaque, stable-address `fipsd_active_peer`. Its public

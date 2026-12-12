@@ -1,10 +1,15 @@
+# The archive lives alone in ${libdir}/fipsnode-static, so -lfipsnode can only
+# resolve to it there, before ${libdir}'s shared library. A bare archive path
+# in Libs is an "other" flag to pkg-config (--libs-only-other): CMake's
+# pkg_check_modules then puts it ahead of the host's objects, where GNU ld
+# drops it.
 prefix=@FIPSNODE_PC_PREFIX@
 exec_prefix=${prefix}
 libdir=@FIPSNODE_PC_LIBDIR@
 includedir=@FIPSNODE_PC_INCLUDEDIR@
 
 Name: libfipsnode-static
-Description: Embedded FIPS mesh node, static archive (one archive; libnostr-json from ${libdir}/fipsd)
+Description: Embedded FIPS mesh node, static archive (one archive; system libraries only)
 Version: @fipsnode_VERSION@
-Libs: ${libdir}/libfipsnode.a @FIPSNODE_PC_STATIC_LIBS@
+Libs: -L${libdir}/fipsnode-static -lfipsnode @FIPSNODE_PC_STATIC_LIBS@
 Cflags: -I${includedir} -DFIPS_NODE_STATIC

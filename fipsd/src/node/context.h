@@ -102,6 +102,8 @@ fipsd_transport_registry *fipsd_node_transports(fipsd_node *); /* pre-start only
 /* Call once AFTER registration; builds the ordered lifecycle children. */
 fipsd_subsystem *fipsd_node_subsystem(fipsd_node *);
 GoSwap *fipsd_node_status_slot(fipsd_node *);
+/* fipsd_lifecycle_status_changed of the node's lifecycle (NULL before it exists). */
+GoChannel *fipsd_node_status_changed(fipsd_node *);
 /* The same slot from the dispatcher's context (NULL before the lifecycle is built). */
 GoSwap *fipsd_node_context_status(const fipsd_node_context *);
 const fipsd_node_context *fipsd_node_get_context(const fipsd_node *);

@@ -236,12 +236,17 @@ set(FIPSNODE_PC_STATIC_LIBS "@FIPSNODE_PC_STATIC_LIBS@")
 configure_file("${CMAKE_CURRENT_LIST_DIR}/../libfipsnode-static.pc.in"
   "${CMAKE_CURRENT_BINARY_DIR}/libfipsnode-static.pc.in" @ONLY)
 
-install(TARGETS fipsnode
+# Component fipsnode: the library alone, installable from a tree that built
+# only fipsnode and fipsnode_static_archive (the full install also needs fipsd,
+# fipsctl, libfipsnative and the rest built):
+#   cmake --install <build>/fipsd --component fipsnode --prefix <prefix>
+install(TARGETS fipsnode COMPONENT fipsnode
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
   LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
   RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
   PUBLIC_HEADER DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/fips")
-install(FILES "${FIPSNODE_STATIC_ARCHIVE}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+# The archive goes in a directory of its own (libfipsnode-static.pc.in says why).
+install(FILES "${FIPSNODE_STATIC_ARCHIVE}" DESTINATION "${CMAKE_INSTALL_LIBDIR}/fipsnode-static" COMPONENT fipsnode)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/libfipsnode.pc" "${CMAKE_CURRENT_BINARY_DIR}/libfipsnode-static.pc"
-  DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig" COMPONENT fipsnode)
 cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL fipsnode_finish)
