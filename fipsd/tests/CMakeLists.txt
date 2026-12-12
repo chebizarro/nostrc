@@ -717,6 +717,10 @@ include("${CMAKE_CURRENT_LIST_DIR}/ustack.cmake")
 nostrc_describe_test(FipsdUstackTest OWNER fipsd TARGETS fipsd_ustack_test)
 nostrc_describe_test(FipsdUstackLoopbackTcpTest OWNER fipsd TARGETS fipsd_ustack_test)
 nostrc_describe_test(FipsdUstackAssemblyTest OWNER fipsd TARGETS fipsd_ustack_assembly_test)
+foreach(_case IN ITEMS Transfers Busy HalfOpen Connecting)
+  nostrc_describe_test(FipsdUstackStop${_case}Test OWNER fipsd TARGETS fipsd_ustack_stop_test)
+  nostrc_describe_test(FipsdUstackStop${_case}LoopbackTcpTest OWNER fipsd TARGETS fipsd_ustack_stop_test)
+endforeach()
 
 # Native datagram API (nostrc-9nxwk.4): the pure codec and registry, the
 # socket pair and descriptor hand-off with the C client library, the

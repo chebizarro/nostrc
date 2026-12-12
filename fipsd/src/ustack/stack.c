@@ -484,7 +484,10 @@ static void if_down(ustack_if *u)
 
 /* ---- the stack fiber ---- */
 /* After the stop: everything still open is aborted (the peers see a reset),
- * the pumps are woken to exit, and requesters are answered. */
+ * the pumps are woken to exit, and requesters are answered. The stop waits
+ * for the pumps, which exit at once (their descriptor shut down and woken,
+ * their channels closed), so each stack end closes now and the application
+ * sees end of stream or EPIPE during the stop, not at destroy. */
 static void teardown(fipsd_ustack *st)
 {
     atomic_store(&st->running, false);
@@ -500,6 +503,15 @@ static void teardown(fipsd_ustack *st)
         }
         conn_fail(c, true);
         (void)conn_maybe_free(c);
+    }
+    while (st->conns) {
+        void *v = NULL;
+        if (go_channel_receive(st->events, &v) != 0 || !v) break;
+        ustack_msg *m = v;
+        if (m->kind == USTACK_MSG_UNLISTEN) do_unlisten(st, m->req);
+        else if (m->req) ustack_req_reply(m->req, ECANCELED, GOF_INVALID_SOCKET);   /* posted as the stop began */
+        if (m->req) { free(m); continue; }
+        handle(st, m);
     }
     /* PCBs released to lwIP (closing, TIME_WAIT) die with the stack. */
     while (tcp_active_pcbs) { tcp_abort(tcp_active_pcbs); USTACK_COUNT(st, aborts); }
@@ -554,6 +566,25 @@ static void stack_fiber(void *arg)
 }
 
 /* ---- lifecycle ---- */
+static void stop_stack(fipsd_ustack *st)
+{
+    if (!atomic_exchange(&st->stopping, true)) go_channel_close(st->stop);
+}
+/* The graceful stop's first two steps (ustack.h): quiesce within the bound,
+ * then stop the stack fiber and wait for its teardown, so its last segments
+ * are in the pipe before the shim's drain carries the pipe into the node. */
+static void sub_drain(fipsd_subsystem *self, fipsd_runtime *rt)
+{
+    (void)rt;
+    fipsd_ustack *st = self->user;
+    if (fipsd_ustack_quiesce(st, st->quiesce_ms) != 0 && errno == ETIMEDOUT) { /* errno-after-park: allow -- set by the call after its own wait; the later wait has no back edge here */
+        USTACK_COUNT(st, quiesce_expired);
+        FIPSD_WARN(MOD, "streams still carrying data after %u ms; resetting them", st->quiesce_ms);
+    }
+    stop_stack(st);
+    void *v;
+    while (go_channel_receive(st->done, &v) == 0) {}   /* returns once done is closed */
+}
 static int sub_start(fipsd_subsystem *self, fipsd_runtime *rt)
 {
     fipsd_ustack *st = self->user;
@@ -572,16 +603,18 @@ static int sub_start(fipsd_subsystem *self, fipsd_runtime *rt)
         go_channel_close(st->done);
         return -1;
     }
+    (void)fipsd_runtime_set_drain(rt, self, sub_drain);
     FIPSD_INFO(MOD, "userspace TCP stack up on %zu of %zu packet pipe(s)", up, st->npipes);
     return 0;
 }
+/* An immediate stop, or the runtime's stop after the drain: the stack fiber
+ * tears down on its own; the runtime waits for it within its grace. */
 static void sub_stop(fipsd_subsystem *self, fipsd_runtime *rt)
 {
     (void)rt;
-    fipsd_ustack *st = self->user;
-    go_channel_close(st->stop);
+    stop_stack(self->user);
 }
-fipsd_ustack *fipsd_ustack_create(void)
+fipsd_ustack *fipsd_ustack_create(const fipsd_ustack_config *config)
 {
     static _Atomic bool initialised;
     fipsd_ustack *st = calloc(1, sizeof *st);
@@ -593,6 +626,8 @@ fipsd_ustack *fipsd_ustack_create(void)
     st->stop = go_channel_create(1);
     st->done = go_channel_create(1);
     atomic_init(&st->running, false);
+    atomic_init(&st->stopping, false);
+    st->quiesce_ms = config && config->quiesce_ms ? config->quiesce_ms : FIPSD_USTACK_QUIESCE_DEFAULT_MS;
     st->sub = (fipsd_subsystem){.name = "ustack", .start = sub_start, .stop = sub_stop, .user = st};
     if (!st->events || !st->stop || !st->done) { fipsd_ustack_destroy(st); errno = ENOMEM; return NULL; }
     return st;

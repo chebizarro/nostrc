@@ -98,16 +98,19 @@ typedef struct ustack_if {
 } ustack_if;
 
 #define USTACK_COUNTERS(X) X(frames_in) X(frames_out) X(out_full) X(out_closed) X(out_errors) X(in_errors) \
-    X(connects) X(connected) X(connect_failed) X(accepted) X(accept_dropped) X(resets) X(aborts) X(streams) X(quiesced)
+    X(connects) X(connected) X(connect_failed) X(accepted) X(accept_dropped) X(resets) X(aborts) X(streams) X(quiesced) \
+    X(quiesce_expired)
 
 struct fipsd_ustack {
     fipsd_subsystem sub;
     fipsd_runtime *rt;
     GoChannel *events;              /* ustack_msg * toward the stack fiber */
-    GoChannel *stop;                /* closed by the subsystem's stop */
+    GoChannel *stop;                /* closed once by the drain or the stop */
+    _Atomic bool stopping;
     GoChannel *done;                /* closed once the stack fiber has torn down */
     _Atomic bool running;           /* the stack fiber takes messages */
     bool started;
+    unsigned quiesce_ms;
     size_t npipes;
     ustack_if pipes[FIPSD_USTACK_MAX_PIPES];
     /* stack fiber only */

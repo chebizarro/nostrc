@@ -18,7 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define WAIT_MS 60000u
+#define WAIT_MS APP_WAIT_MS
 #define BYTES (1u << 20)
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: check failed: %s (errno %d, socket errno %d)\n", __FILE__, __LINE__, #x, errno, app_errno()); abort(); } } while (0)
 
@@ -28,7 +28,7 @@ static const char yaml[] =
     "transports: {udp: {bind_addr: '127.0.0.1:0'}}\n"
     "tun: {enabled: true}\n";   /* ignored with the userspace stack */
 
-static void bound(gof_socket_t fd) { CHECK(app_bound(fd, WAIT_MS) == 0); }
+static void bound(gof_socket_t fd) { CHECK(app_bound(fd) == 0); }
 static uint8_t pattern(size_t i) { return (uint8_t)((uint32_t)i * 2654435761u >> 13); }
 static void *send_all(void *arg)
 {

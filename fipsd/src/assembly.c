@@ -102,7 +102,8 @@ fipsd_assembly *fipsd_assembly_create_with(const fipsd_config *config, GoSwap *s
         a->shim = a->handlers ? fipsd_ipv6_shim_create(&shim_config) : NULL;
         if (a->shim && a->tun) fipsd_tun_service_set_shim(&a->tun_service, a->shim);
     }
-    a->ustack = a->pipe && a->shim ? fipsd_ustack_create() : NULL;
+    fipsd_ustack_config ustack_config = {.quiesce_ms = options ? options->quiesce_ms : 0};
+    a->ustack = a->pipe && a->shim ? fipsd_ustack_create(&ustack_config) : NULL;
     if (a->ustack && fipsd_ustack_attach(a->ustack, a->pipe) != 0) { fipsd_ustack_destroy(a->ustack); a->ustack = NULL; }
     /* Native datagram API (nostrc-9nxwk.4): off by default; layers its
      * flows and listeners onto the control snapshot for show_native_flows. */

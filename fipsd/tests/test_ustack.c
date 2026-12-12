@@ -17,104 +17,18 @@
  * the argument "tcp" the descriptors are the loopback TCP pairs every
  * platform falls back to instead of the local stream pairs (AF_UNIX;
  * on Windows a named AF_UNIX pair).
- * Every wait is a channel receive, a parked fiber or a blocking socket call
- * bounded by SO_RCVTIMEO/SO_SNDTIMEO; no sleeps, no polling. */
+ * Every wait is a channel receive, a parked fiber or a socket call bounded
+ * by APP_WAIT_MS (ustack_app.h); no sleeps, no polling. */
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE 1
-#include "ustack/ustack.h"
+#include "ustack_harness.h"
 #include "ustack/internal.h"   /* ustack_stream_force_loopback */
-#include "ustack_app.h"
-#include "ipv6/shim.h"
-#include "ipv6/pipe.h"
-#include "node/context.h"
-#include "node/handlers/handlers.h"
-#include "node/netmon.h"
-#include "transport/loopback.h"
-#include "config/config.h"
-#include "select.h"
-#include <fips/proto/framing.h>
-#include <fips/identity/address.h>
-#include <errno.h>
 #include <pthread.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
-#define WAIT_MS 60000u
 #define PAYLOAD (4u * 1024u * 1024u)
 #define STREAMS 16u
 #define STREAM_BYTES (256u * 1024u)
-#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: check failed: %s (errno %d, socket errno %d)\n", __FILE__, __LINE__, #x, errno, app_errno()); abort(); } } while (0)
 
-typedef struct tn {
-    const char *name;
-    fipsd_config *config; GoSwap *configs;
-    fipsd_node_handlers *h; fipsd_node *node; fipsd_transport *transport;
-    fipsd_netmon_source netmon; fips_peer_identity identity; const fips_transport_addr *addr;
-    fipsd_ipv6_pipe *pipe; fipsd_ipv6_shim *shim; GoChannel *pass;
-    fips_ipv6_address our;
-} tn;
-static const char *yaml_a = "node: {identity: {nsec: '1111111111111111111111111111111111111111111111111111111111111111', persistent: true}, control: {enabled: false}}";
-static const char *yaml_b = "node: {identity: {nsec: '2222222222222222222222222222222222222222222222222222222222222222', persistent: true}, control: {enabled: false}}";
-static fipsd_network_snapshot *network(void *arg) { (void)arg; fipsd_network_snapshot *s = calloc(1, sizeof *s); CHECK(s); return s; }
-
-static void init(tn *n, fipsd_loopback_network *net, const char *name, const char *address, const char *yaml,
-                 const fipsd_node_handlers_config *hcfg)
-{
-    memset(n, 0, sizeof *n); n->name = name;
-    n->config = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(n->config);
-    n->configs = go_swap_create(n->config, fipsd_config_free); CHECK(n->configs);
-    n->h = fipsd_node_handlers_create(hcfg); CHECK(n->h);
-    n->netmon = (fipsd_netmon_source){.read = network, .injected = true};
-    fipsd_node_options options = {.workers = 2, .peer_capacity = hcfg->peer_capacity, .netmon_source = &n->netmon};
-    fipsd_node_handlers_install(n->h, &options);
-    n->node = fipsd_node_create(n->configs, &options); CHECK(n->node);
-    n->transport = fipsd_loopback_transport_create(net, (fips_transport_id){1}, "loop", address, 1357); CHECK(n->transport);
-    n->addr = fipsd_loopback_transport_address(n->transport);
-    CHECK(fipsd_transport_register(fipsd_node_transports(n->node), n->transport) == 0);
-    n->pipe = fipsd_ipv6_pipe_create(&(fipsd_ipv6_pipe_config){.depth = 1024}); CHECK(n->pipe);
-    n->pass = go_channel_create(256); CHECK(n->pass);
-    fipsd_ipv6_shim_config scfg = {.pipe = n->pipe, .node = n->node, .handlers = n->h, .passthrough = n->pass,
-        .payload_limit = fips_framing_payload_limit(1357), .host_queue = 1024, .path_capacity = 8, .key_capacity = 8};
-    n->shim = fipsd_ipv6_shim_create(&scfg); CHECK(n->shim);
-}
-static void identity(tn *n)
-{
-    const fipsd_node_context *c = fipsd_node_get_context(n->node);
-    fips_xonly_pubkey key = fips_identity_pubkey(fipsd_node_identity(c));
-    CHECK(fips_peer_identity_from_pubkey(fipsd_node_secp(c), &key, &n->identity) == FIPS_IDENTITY_OK);
-    CHECK(fipsd_ipv6_pipe_address(n->pipe, &n->our));
-    CHECK(!memcmp(n->our.bytes, fips_identity_address(fipsd_node_identity(c)).bytes, 16));
-}
-static void await(tn *n, fipsd_notice_kind kind, const fips_node_addr *peer)
-{
-    for (;;) {
-        void *value = NULL;
-        GoSelectCase cases[] = {{GO_SELECT_RECEIVE, n->pass, NULL, &value}};
-        GoSelectResult r = go_select_timeout(cases, 1, WAIT_MS);
-        if (r.selected_case != 0 || !value) { fprintf(stderr, "%s: no notice of kind %d\n", n->name, kind); abort(); }
-        fipsd_node_notice *e = value;
-        bool match = e->kind == kind && (!peer || !memcmp(peer->bytes, e->peer.bytes, 16));
-        fipsd_node_notice_free(e);
-        if (match) return;
-    }
-}
-static void drain_notices(tn *n) { void *v; while (go_channel_try_receive(n->pass, &v) == 0) fipsd_node_notice_free(v); }
-
-/* ---- the applications ---- */
-static void bound(gof_socket_t fd) { CHECK(app_bound(fd, WAIT_MS) == 0); }
-static int write_all(gof_socket_t fd, const uint8_t *b, size_t n)
-{
-    while (n) {
-        ssize_t w = app_send(fd, b, n);
-        if (w < 0 && app_errno() == EINTR) continue;
-        if (w <= 0) return w < 0 ? app_errno() : EIO;
-        b += w; n -= (size_t)w;
-    }
-    return 0;
-}
-static uint8_t pattern(uint32_t seed, size_t i) { return (uint8_t)((uint32_t)(i + seed) * 2654435761u >> 13); }
-typedef struct job { gof_socket_t fd; size_t bytes; uint32_t seed; int error; } job;
 static void *writer(void *arg)   /* bytes of the pattern, then half-close */
 {
     job *j = arg;
@@ -197,30 +111,17 @@ int main(int argc, char **argv)
 {
     app_watch_sigpipe();
     if (argc > 1 && !strcmp(argv[1], "tcp")) ustack_stream_force_loopback(true);
-    fipsd_runtime_config rcfg; fipsd_runtime_config_default(&rcfg);
-    rcfg.workers = 2; rcfg.handle_signals = false; rcfg.grace_ms = 20000;
-    fipsd_runtime *rt = fipsd_runtime_create(&rcfg); CHECK(rt);
-    fipsd_loopback_network *net = fipsd_loopback_network_create(); CHECK(net);
-    fipsd_node_handlers_config hcfg; fipsd_node_handlers_config_default(&hcfg);
-    hcfg.peer_capacity = 4; hcfg.tree_peer_capacity = 4; hcfg.session_capacity = 4; hcfg.cache_entries = 64; hcfg.notice_capacity = 256;
-    hcfg.tick_ms = 200; hcfg.tree_announce_min_interval_ms = 100; hcfg.bloom_debounce_ms = 100; hcfg.link_dead_timeout_ms = 30000;
-    tn a, b;
-    init(&a, net, "A", "loop:a", yaml_a, &hcfg); init(&b, net, "B", "loop:b", yaml_b, &hcfg);
-    fipsd_ustack *st = fipsd_ustack_create(); CHECK(st);
-    errno = 0; CHECK(!fipsd_ustack_create() && errno == EBUSY);   /* one per process */
-    CHECK(fipsd_ustack_attach(st, a.pipe) == 0 && fipsd_ustack_attach(st, b.pipe) == 0);
+    world w;
+    world_init(&w, NULL);
+    fipsd_ustack *st = w.st;
+    tn *const pa = &w.a, *const pb = &w.b;
+    errno = 0; CHECK(!fipsd_ustack_create(NULL) && errno == EBUSY);   /* one per process */
     /* Before start: nothing runs the stack. */
     fips_ipv6_address nowhere = {{0xfd}};
     errno = 0; CHECK(fipsd_ustack_connect(st, NULL, &nowhere, 1, WAIT_MS) == GOF_INVALID_SOCKET && errno == ENETDOWN);
-    CHECK(fipsd_runtime_register(rt, fipsd_node_subsystem(a.node)) == 0 && fipsd_runtime_register(rt, fipsd_node_subsystem(b.node)) == 0);
-    CHECK(fipsd_runtime_register(rt, fipsd_ipv6_shim_subsystem(a.shim)) == 0 && fipsd_runtime_register(rt, fipsd_ipv6_shim_subsystem(b.shim)) == 0);
-    CHECK(fipsd_runtime_register(rt, fipsd_ustack_subsystem(st)) == 0);
-    CHECK(fipsd_runtime_start(rt) == 0);
-    errno = 0; CHECK(fipsd_ustack_attach(st, a.pipe) == -1 && errno == EALREADY);
-    identity(&a); identity(&b);
-    CHECK(fipsd_node_handlers_connect(a.h, &b.identity, (fips_transport_id){1}, b.addr) == 0);
-    await(&a, FIPSD_NOTICE_LINK_UP, &b.identity.node_addr); await(&b, FIPSD_NOTICE_LINK_UP, &a.identity.node_addr);
-    await(&a, FIPSD_NOTICE_FILTER_ACCEPTED, &b.identity.node_addr); await(&b, FIPSD_NOTICE_FILTER_ACCEPTED, &a.identity.node_addr);
+    world_up(&w);
+    errno = 0; CHECK(fipsd_ustack_attach(st, pa->pipe) == -1 && errno == EALREADY);
+    tn a = *pa, b = *pb;   /* addresses and pipes, read-only from here */
 
     /* 1. Both directions at once, PAYLOAD bytes each, echoed and verified. */
     fipsd_ustack_listener *lb = fipsd_ustack_listen(st, &b.our, 7000); CHECK(lb && fipsd_ustack_listener_port(lb) == 7000);
@@ -299,7 +200,7 @@ int main(int argc, char **argv)
     /* 6. Every stream closed: the stack quiesces. */
     CHECK(fipsd_ustack_quiesce(st, WAIT_MS) == 0);
     fipsd_ustack_counters k = fipsd_ustack_counters_read(st);
-    fipsd_ipv6_shim_counters ka = fipsd_ipv6_shim_counters_read(a.shim), kb = fipsd_ipv6_shim_counters_read(b.shim);
+    fipsd_ipv6_shim_counters ka = fipsd_ipv6_shim_counters_read(pa->shim), kb = fipsd_ipv6_shim_counters_read(pb->shim);
     printf("ustack: frames_in=%llu frames_out=%llu out_full=%llu out_closed=%llu connects=%llu connected=%llu failed=%llu accepted=%llu resets=%llu aborts=%llu streams=%llu\n",
            (unsigned long long)k.frames_in, (unsigned long long)k.frames_out, (unsigned long long)k.out_full,
            (unsigned long long)k.out_closed, (unsigned long long)k.connects, (unsigned long long)k.connected,
@@ -315,17 +216,9 @@ int main(int argc, char **argv)
 
     fipsd_ustack_listener_close(la); fipsd_ustack_listener_close(lm); fipsd_ustack_listener_close(lr);
     /* lh is left open: the stop closes it and destroy frees it. */
-    fipsd_runtime_shutdown(rt); CHECK(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
+    fipsd_runtime_shutdown(w.rt); CHECK(fipsd_runtime_run(w.rt) == FIPSD_RUN_OK);
     errno = 0; CHECK(fipsd_ustack_connect(st, &a.our, &b.our, 7001, WAIT_MS) == GOF_INVALID_SOCKET && errno == ENETDOWN);
-    drain_notices(&a); drain_notices(&b);
-    fipsd_runtime_destroy(rt);
-    fipsd_ustack_destroy(st);
-    for (tn *x = &a; x; x = x == &a ? &b : NULL) {
-        fipsd_ipv6_shim_destroy(x->shim); fipsd_ipv6_pipe_destroy(x->pipe);
-        fipsd_node_destroy(x->node); fipsd_node_handlers_destroy(x->h);
-        fipsd_loopback_transport_destroy(x->transport); go_swap_free(x->configs); go_channel_unref(x->pass);
-    }
-    fipsd_loopback_network_destroy(net);
+    world_destroy(&w);
     puts("userspace TCP over two nodes' packet pipes: ok");
     return 0;
 }

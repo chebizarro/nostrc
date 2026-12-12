@@ -43,6 +43,7 @@ typedef struct fipsd_assembly fipsd_assembly;
 fipsd_assembly *fipsd_assembly_create(const fipsd_config *config, GoSwap *snapshots);
 typedef struct fipsd_assembly_options {
     bool userspace_stack;   /* a packet pipe and the userspace TCP stack instead of a TUN */
+    unsigned quiesce_ms;    /* with it: the graceful stop's stream quiesce bound; 0: the stack's default */
 } fipsd_assembly_options;
 /* fipsd_assembly_create with options (NULL: fipsd's defaults). One userspace
  * stack per process: a second one makes fipsd_assembly_register() refuse. */

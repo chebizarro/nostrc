@@ -18,6 +18,7 @@
 #include <fips/identity/peer.h>
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -32,11 +33,20 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: check failed: %s (errno %d)\n", __FILE__, __LINE__, #x, errno); abort(); } } while (0)
 
 static uint8_t pattern(size_t i) { return (uint8_t)(i * 2654435761u >> 13); }
+/* Writes are bounded by SO_SNDTIMEO; reads wait in poll() first, as on macOS
+ * a read blocked under SO_RCVTIMEO can miss the peer's end of stream (ustack.h). */
 static void timeouts(int fd)
 {
     struct timeval tv = {.tv_sec = WAIT_MS / 1000u};
-    CHECK(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0);
     CHECK(setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) == 0);
+}
+static ssize_t read_bounded(int fd, void *b, size_t n)
+{
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    int r;
+    while ((r = poll(&p, 1, (int)WAIT_MS)) < 0 && errno == EINTR) {}
+    if (r == 0) errno = EAGAIN;
+    return r > 0 ? read(fd, b, n) : -1;
 }
 static void write_all(int fd, const uint8_t *b, size_t n)
 {
@@ -50,7 +60,7 @@ static void *echo_thread(void *arg)
     timeouts(fd);
     uint8_t buf[32768];
     for (;;) {
-        ssize_t n = read(fd, buf, sizeof buf);
+        ssize_t n = read_bounded(fd, buf, sizeof buf);
         if (n < 0 && errno == EINTR) continue;
         CHECK(n >= 0);
         if (n == 0) break;
@@ -130,7 +140,7 @@ int main(int argc, char **argv)
         CHECK(pthread_create(&sender, NULL, send_thread, &sj) == 0);
         static uint8_t buf[32768]; size_t got = 0;
         for (;;) {
-            ssize_t n = read(fd, buf, sizeof buf);
+            ssize_t n = read_bounded(fd, buf, sizeof buf);
             if (n < 0 && errno == EINTR) continue;
             if (n < 0) fprintf(stderr, "read stalled after %zu of %zu bytes\n", got, bytes);
             CHECK(n >= 0);

@@ -33,8 +33,29 @@
  *
  * Lifecycle: create -> attach pipes -> register the subsystem after each
  * pipe's shim subsystem -> runtime start (each pipe whose shim started gets
- * its address and comes up) -> streams -> quiesce -> stop (the stack aborts
- * what is left) -> runtime destroyed -> destroy. One start per ustack.
+ * its address and comes up) -> streams -> stop -> runtime destroyed ->
+ * destroy. One start per ustack.
+ *
+ * Stop (nostrc-n64iq.5). A graceful runtime drain (fipsd_runtime_drain) runs
+ * the drain hooks in reverse registration order, so with the registration
+ * above it goes:
+ *   1. stream quiesce: the stack's drain hook waits, bounded by
+ *      fipsd_ustack_config.quiesce_ms, until nothing the applications wrote is
+ *      still on its way and every acknowledged byte is in its descriptor
+ *      (fipsd_ustack_quiesce);
+ *   2. stack stop: it then stops the stack fiber and waits for its teardown,
+ *      which resets whatever is still open (streams still busy at the bound,
+ *      idle and half-open ones), closes each stream's stack end once its
+ *      pumps have exited (the application sees end of stream and EPIPE now),
+ *      answers pending connects and accepts with ECANCELED, and leaves those
+ *      segments in the pipe;
+ *   3. shim drain: the shim's drain hook stops the shim, carrying what the
+ *      pipe holds into the node;
+ *   4. node drain: the node's Disconnect, then the runtime stops everything.
+ * So a stop never truncates data the stack accepted or acknowledged unless
+ * the bound expires first (counted in quiesce_expired), and never waits
+ * longer than that bound plus the teardown. An immediate shutdown
+ * (fipsd_runtime_shutdown) skips 1: the stop resets everything at once.
  *
  * Descriptors are gof_socket_t: an int on POSIX (a socketpair end), a SOCKET
  * on Windows (a named AF_UNIX pair; a loopback TCP pair wherever the local
@@ -43,7 +64,11 @@
  * writes on Linux need MSG_NOSIGNAL or its own SIGPIPE disposition (SO_NOSIGPIPE
  * covers them where it exists). A reset reaches the application as end of
  * stream (reads return 0, writes fail with EPIPE), as a local stream pair
- * cannot carry ECONNRESET. */
+ * cannot carry ECONNRESET. On macOS do not block in recv() under SO_RCVTIMEO
+ * on a descriptor: the kernel can miss an end of stream signalled while the
+ * call goes to sleep and keep it asleep for the whole timeout (reproduced on
+ * macOS 27 with a bare socketpair); wait in poll()/kqueue, or block without a
+ * timeout. */
 #include "ipv6/pipe.h"
 #include "runtime.h"
 #include <fips/identity/address.h>
@@ -52,6 +77,7 @@
 #include <stdint.h>
 
 #define FIPSD_USTACK_MAX_PIPES 4u
+#define FIPSD_USTACK_QUIESCE_DEFAULT_MS 5000u
 
 typedef struct fipsd_ustack fipsd_ustack;
 typedef struct fipsd_ustack_listener fipsd_ustack_listener;
@@ -72,11 +98,16 @@ typedef struct fipsd_ustack_counters {
     uint64_t aborts;             /* connections this stack reset (application gone, allocation, stop) */
     uint64_t streams;            /* gauge: connections whose descriptor pair is open */
     uint64_t quiesced;           /* quiesce requests answered with success */
+    uint64_t quiesce_expired;    /* graceful stops whose quiesce reached its bound */
 } fipsd_ustack_counters;
 
-/* NULL with errno EBUSY (a ustack exists in this process) or ENOMEM.
- * Initialises lwIP on first use. */
-fipsd_ustack *fipsd_ustack_create(void);
+typedef struct fipsd_ustack_config {
+    unsigned quiesce_ms;         /* the graceful stop's quiesce bound; 0: FIPSD_USTACK_QUIESCE_DEFAULT_MS */
+} fipsd_ustack_config;
+
+/* config NULL: defaults. NULL with errno EBUSY (a ustack exists in this
+ * process) or ENOMEM. Initialises lwIP on first use. */
+fipsd_ustack *fipsd_ustack_create(const fipsd_ustack_config *config);
 /* Before start: serve `pipe` (it outlives the ustack). 0, or -1 with errno
  * EINVAL, EALREADY (started) or ENOSPC (FIPSD_USTACK_MAX_PIPES). */
 int fipsd_ustack_attach(fipsd_ustack *stack, fipsd_ipv6_pipe *pipe);

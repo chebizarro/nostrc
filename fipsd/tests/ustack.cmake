@@ -11,3 +11,14 @@ add_test(NAME FipsdUstackLoopbackTcpTest COMMAND fipsd_ustack_test tcp)
 add_test(NAME FipsdUstackAssemblyTest COMMAND fipsd_ustack_assembly_test)
 set_tests_properties(FipsdUstackTest FipsdUstackLoopbackTcpTest FipsdUstackAssemblyTest PROPERTIES TIMEOUT 300
   LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+# Stop ordering and close races (nostrc-n64iq.5): one scenario per process.
+fipsd_unit_test(fipsd_ustack_stop_test test_ustack_stop.c)
+target_link_libraries(fipsd_ustack_stop_test PRIVATE Threads::Threads)
+add_dependencies(fipsd_tests fipsd_ustack_stop_test)
+foreach(_case IN ITEMS Transfers Busy HalfOpen Connecting)
+  string(TOLOWER "${_case}" _arg)
+  add_test(NAME FipsdUstackStop${_case}Test COMMAND fipsd_ustack_stop_test ${_arg})
+  add_test(NAME FipsdUstackStop${_case}LoopbackTcpTest COMMAND fipsd_ustack_stop_test ${_arg} tcp)
+  set_tests_properties(FipsdUstackStop${_case}Test FipsdUstackStop${_case}LoopbackTcpTest PROPERTIES
+    TIMEOUT 300 LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+endforeach()
