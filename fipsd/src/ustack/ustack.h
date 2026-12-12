@@ -12,8 +12,8 @@
  *     lwIP's next timer deadline as the select timeout: it wakes for a packet,
  *     an application request or a protocol timer, and never polls.
  *   - Output is fipsd_ipv6_pipe_send() from the stack fiber: never blocks; a
- *     full pipe drops the segment (counted) and TCP retransmits, as a full TUN
- *     queue would.
+ *     full pipe is back-pressure (nostrc-rm89s): lwIP keeps the segment and
+ *     the stack fiber sends it again on the pipe's writable wake.
  *   - Each TCP connection reaches the application as an ordinary connected
  *     SOCK_STREAM descriptor, one end of a local stream pair. Two pump fibers
  *     per connection move bytes between the other end and the PCB: up with
@@ -112,6 +112,7 @@ typedef struct fipsd_ustack_counters {
     uint64_t quiesce_expired;    /* graceful stops whose quiesce reached its bound */
     uint64_t retransmits;        /* TCP segments lwIP sent again (RTO, fast retransmit), every connection */
     uint64_t partial_acks;       /* NewReno: a hole retransmitted on a partial ACK in fast recovery */
+    uint64_t rto_reorders;       /* send queues put back in sequence order after lwIP's RTO */
 } fipsd_ustack_counters;
 
 typedef struct fipsd_ustack_config {

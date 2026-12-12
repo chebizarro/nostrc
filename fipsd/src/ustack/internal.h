@@ -109,7 +109,7 @@ typedef struct ustack_if {
 
 #define USTACK_COUNTERS(X) X(frames_in) X(frames_out) X(out_full) X(out_closed) X(out_errors) X(in_errors) \
     X(connects) X(connected) X(connect_failed) X(accepted) X(accept_dropped) X(resets) X(aborts) X(streams) X(quiesced) \
-    X(quiesce_expired) X(retransmits) X(partial_acks)
+    X(quiesce_expired) X(retransmits) X(partial_acks) X(rto_reorders)
 
 struct fipsd_ustack {
     fipsd_subsystem sub;
@@ -158,8 +158,10 @@ void ustack_test_watch_frees(GoChannel *freed);
 /* Test seam (stack.c): while set, a packet lwIP hands a pipe for which
  * drop(user, packet, len, retransmission) is true is counted as sent and
  * discarded, as a lossy path would; retransmission is lwIP's own mark
- * (fipsd_lwip_out_rexmit). Set before the stack starts; NULL stops it. */
-void ustack_test_drop_out(bool (*drop)(void *user, const uint8_t *packet, size_t len, bool retransmission), void *user);
+ * (fipsd_lwip_out_rexmit). drop may rewrite the packet in place (a header
+ * field, its checksum adjusted) before it goes. Set before the stack starts;
+ * NULL stops it. */
+void ustack_test_drop_out(bool (*drop)(void *user, uint8_t *packet, size_t len, bool retransmission), void *user);
 /* Unregister (after every user is joined) and close the stack end. */
 void ustack_stream_close_stack_end(gof_socket_t fd);
 void ustack_stream_close(gof_socket_t fd);

@@ -25,7 +25,7 @@
 static _Atomic(fipsd_ustack *) g_stack;   /* lwIP is process-wide, so is the stack */
 static _Atomic(GoChannel *) g_freed;      /* ustack_test_watch_frees */
 void ustack_test_watch_frees(GoChannel *freed) { atomic_store(&g_freed, freed); }
-typedef bool (*drop_fn)(void *, const uint8_t *, size_t, bool);
+typedef bool (*drop_fn)(void *, uint8_t *, size_t, bool);
 static _Atomic(drop_fn) g_drop;           /* ustack_test_drop_out */
 static void *_Atomic g_drop_user;
 void ustack_test_drop_out(drop_fn drop, void *user) { atomic_store(&g_drop_user, user); atomic_store(&g_drop, drop); }
@@ -563,13 +563,12 @@ static void free_rexmits(ustack_if *u)
  * waits on the pipe's writable wake to send again (resume_output), instead of
  * dropping it for an RTO to resend.
  * Not a retransmission, though: a segment tcp_rexmit moved back to unsent
- * must not linger there. lwIP's RTO (tcp_rexmit_rto_prepare) appends the
- * unsent queue after the unacked one, assuming every unsent segment follows
- * every unacked one, so after an RTO it would sit behind its own successors;
- * and while it is the unsent tail a write would be appended to it (see
- * unsent_tail_behind). So lwIP sees every retransmission sent: a refused one
- * waits here (at most USTACK_REXMIT_HELD per pipe; past that it is lost, as
- * before back-pressure, for the RTO to repair) and goes first on the wake. */
+ * should not linger there. While it is the unsent tail nothing can be written
+ * (unsent_tail_behind), and an RTO puts it behind its own successors until
+ * restore_rto_order repairs that. So lwIP sees every retransmission sent: a
+ * refused one waits here (at most USTACK_REXMIT_HELD per pipe; past that it
+ * is lost, as before back-pressure, for the RTO to repair) and goes first on
+ * the wake. */
 static err_t if_output(struct netif *n, struct pbuf *p, const ip6_addr_t *dst)
 {
     (void)dst;
@@ -577,7 +576,7 @@ static err_t if_output(struct netif *n, struct pbuf *p, const ip6_addr_t *dst)
     bool rexmit = fipsd_lwip_out_rexmit;
     fipsd_lwip_out_rexmit = false;
     if (p->tot_len > u->mtu) { USTACK_COUNT(u->st, out_errors); return ERR_OK; }
-    const uint8_t *bytes = p->payload;
+    uint8_t *bytes = p->payload;
     if (p->len != p->tot_len) { (void)pbuf_copy_partial(p, u->scratch, p->tot_len, 0); bytes = u->scratch; }
     drop_fn drop = atomic_load_explicit(&g_drop, memory_order_relaxed);
     if (drop && drop(atomic_load_explicit(&g_drop_user, memory_order_relaxed), bytes, p->tot_len, rexmit)) {
@@ -600,6 +599,49 @@ static err_t if_output(struct netif *n, struct pbuf *p, const ip6_addr_t *dst)
         }
     }
     return ERR_OK;
+}
+/* lwIP's RTO (tcp_rexmit_rto_prepare) puts the whole unacked queue in front
+ * of the unsent one, as if every unsent segment followed every unacked one.
+ * A retransmission tcp_rexmit moved back to unsent (lwIP's fast retransmit,
+ * a NewReno partial ACK) that could not go at once does not: the peer's
+ * window was smaller than it (a kernel peer whose reader is behind offers
+ * 512 bytes), or cwnd. After the RTO it sits behind its own successors.
+ * tcp_output measures the head from lastack, so the head never fits; with
+ * nothing in flight persist starts, which only splits the head down to the
+ * window, and that never fits past the hole either: nothing is sent again
+ * and the connection stalls for good (the mixed TUN run at 1% loss, about 1
+ * run in 5; base lwIP has it too). After lwIP's timers such a queue goes back
+ * in sequence order and tcp_output decides again; lwIP's RTO state (TF_RTO,
+ * rto_end, cwnd) stands. */
+static bool seg_before(const struct tcp_seg *a, const struct tcp_seg *b)
+{
+    return TCP_SEQ_LT(lwip_ntohl(a->tcphdr->seqno), lwip_ntohl(b->tcphdr->seqno));
+}
+static void restore_rto_order(fipsd_ustack *st)
+{
+    for (struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next) {
+        if (!(p->flags & TF_RTO) || !p->unsent) continue;
+        struct tcp_seg *s = p->unsent;
+        while (s->next && !seg_before(s->next, s)) s = s->next;
+        if (!s->next) continue;   /* in order */
+        struct tcp_seg *tail = s->next;
+        while (tail->next) tail = tail->next;
+        struct tcp_seg *sorted = NULL;
+        for (s = p->unsent; s;) {   /* stable insertion: short and nearly sorted */
+            struct tcp_seg *next = s->next, **at = &sorted;
+            while (*at && !seg_before(s, *at)) at = &(*at)->next;
+            s->next = *at; *at = s;
+            s = next;
+        }
+        p->unsent = sorted;
+        for (s = sorted; s->next; s = s->next) {}
+#if TCP_OVERSIZE
+        if (s != tail) p->unsent_oversize = 0;   /* the room tcp_write would fill was the old tail's */
+#endif
+        if (!p->unacked) p->persist_backoff = 0;   /* started for the misplaced head */
+        USTACK_COUNT(st, rto_reorders);
+        (void)tcp_output(p);
+    }
 }
 /* The pipe has room again: every PCB with output held back sends it, from a
  * rotating start so no connection always goes first. A PCB whose output the
@@ -757,6 +799,7 @@ static void stack_fiber(void *arg)
             }
         }
         sys_check_timeouts();
+        restore_rto_order(st);
         check_orphans(st);
         atomic_store_explicit(&st->retransmits, fipsd_lwip_retransmits - st->rexmit_base, memory_order_relaxed);
         if (st->quiesce && quiesced(st)) {
