@@ -508,6 +508,13 @@ static bool command_ready(void *user)
     handlers *h = user;
     return !h->running || !h->dataplane || fipsd_dp_send_ready(h->dataplane);
 }
+/* The same for the transport-event mailbox: hold inbound frames while the
+ * pool lacks headroom to open them (fipsd_dp_open_ready). */
+static bool transport_ready(void *user)
+{
+    handlers *h = user;
+    return !h->running || !h->dataplane || fipsd_dp_open_ready(h->dataplane);
+}
 void fipsd_node_handlers_install(fipsd_node_handlers *h, fipsd_node_options *o)
 {
     o->user = h;
@@ -515,6 +522,7 @@ void fipsd_node_handlers_install(fipsd_node_handlers *h, fipsd_node_options *o)
     o->attach = attach; o->detach = detach; o->wait_ms = wait_ms; o->poll = poll;
     o->peer_effects = peer_effects; o->peer_result = NULL;
     o->commands = h->commands; o->command = on_command; o->command_ready = command_ready;
+    o->transport_ready = transport_ready;
     /* Every slab the pool can hand out must find a worker queue slot. */
     if (o->crypto_queue_capacity < FIPSD_DP_PACKETS) o->crypto_queue_capacity = FIPSD_DP_PACKETS;
     o->clock = h->cfg.clock;

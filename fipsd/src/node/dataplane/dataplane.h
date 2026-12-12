@@ -18,6 +18,10 @@
 /* Slabs kept free for inbound opens (one transport-event mailbox's worth)
  * while originated sends are being admitted; see fipsd_dp_send_ready. */
 #define FIPSD_DP_SEND_RESERVE 64u
+/* Slabs kept free while inbound frames are being admitted, for the work the
+ * dispatcher itself starts from a completion: a link frame's session open, an
+ * FSP trial retry, a reply it seals; see fipsd_dp_open_ready. */
+#define FIPSD_DP_OPEN_RESERVE 16u
 struct fipsd_node_handlers;
 struct peer_rec;
 struct session_ext;
@@ -209,6 +213,12 @@ uint64_t fipsd_dp_shard(const fips_node_addr *peer, bool session);
  * producer (a full mailbox, then a full client socket) instead of burning a
  * nonce on a seal the pool would refuse. */
 bool fipsd_dp_send_ready(const fipsd_dataplane *);
+/* Admission gate for inbound frames: false while the pool lacks headroom for
+ * FIPSD_DP_OPEN_RESERVE slabs. The dispatcher leaves the transport-event
+ * mailbox unread until completions return slabs, so a burst parks the
+ * transport's reader (its socket buffer, or a loopback sender) instead of
+ * reaching an open the pool would refuse and the frame being lost here. */
+bool fipsd_dp_open_ready(const fipsd_dataplane *);
 bool fipsd_dp_open_retry(struct fipsd_node_handlers *, const fipsd_dp_packet *);
 fipsd_dp_packet *fipsd_dp_acquire(struct fipsd_node_handlers *);
 bool fipsd_dp_submit(struct fipsd_node_handlers *, fipsd_dp_packet *);

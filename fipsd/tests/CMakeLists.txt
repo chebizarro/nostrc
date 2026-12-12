@@ -185,9 +185,10 @@ add_test(NAME FipsdNodeNetmonTest COMMAND fipsd_node_netmon_test)
 add_test(NAME FipsdNodeNetmonNativeTest COMMAND fipsd_node_netmon_test native)
 add_test(NAME FipsdNodeContextTest COMMAND fipsd_node_context_test)
 add_test(NAME FipsdNodeIdentityFailureTest COMMAND fipsd_node_context_test failure)
+add_test(NAME FipsdNodeTransportGateTest COMMAND fipsd_node_context_test gate)
 foreach(_node_test FipsdNodeLifecycleTest FipsdNodeLifecycleFailureTest
     FipsdNodeLifecycleDrainTest FipsdNodeWorkersTest FipsdNodeNetmonTest FipsdNodeNetmonNativeTest
-    FipsdNodeContextTest FipsdNodeIdentityFailureTest)
+    FipsdNodeContextTest FipsdNodeIdentityFailureTest FipsdNodeTransportGateTest)
   set_tests_properties(${_node_test} PROPERTIES TIMEOUT 30 LABELS "fips;node"
     ENVIRONMENT "FIPSD_WORKERS=2")
 endforeach()
@@ -198,6 +199,7 @@ nostrc_describe_test(FipsdNodeWorkersTest OWNER fipsd TARGETS fipsd_node_workers
 nostrc_describe_test(FipsdNodeNetmonTest OWNER fipsd TARGETS fipsd_node_netmon_test)
 nostrc_describe_test(FipsdNodeNetmonNativeTest OWNER fipsd TARGETS fipsd_node_netmon_test)
 nostrc_describe_test(FipsdNodeContextTest OWNER fipsd TARGETS fipsd_node_context_test)
+nostrc_describe_test(FipsdNodeTransportGateTest OWNER fipsd TARGETS fipsd_node_context_test)
 nostrc_describe_test(FipsdNodeIdentityFailureTest OWNER fipsd TARGETS fipsd_node_context_test)
 
 add_test(NAME FipsdNodeHandlerFailureTest COMMAND fipsd_node_context_test handler)

@@ -206,6 +206,9 @@ static void saturated_trial_retry(void)
     d.current = make_go_refptr(calloc(1, sizeof(fipsd_dp_snapshot)), free); assert(d.current.ptr);
     for (size_t i = 0; i < d.packet_count; ++i) {
         assert(fipsd_dp_send_ready(&d) == (i + FIPSD_DP_SEND_RESERVE < d.packet_count));
+        /* Inbound frames are admitted past the point originated sends stop,
+         * keeping only the dispatcher's own reserve (nostrc-qxcu9). */
+        assert(fipsd_dp_open_ready(&d) == (i + FIPSD_DP_OPEN_RESERVE < d.packet_count));
         assert(fipsd_dp_packet_take(&d));
         assert(atomic_load(&d.in_flight) == i + 1);
     }
@@ -216,7 +219,7 @@ static void saturated_trial_retry(void)
     assert(d.stats.backpressure == 1 && atomic_load(&d.packets[0].busy));
     for (size_t i = 0; i < d.packet_count; ++i) fipsd_crypto_job_destroy(&d.packets[i].job);
     for (size_t i = 0; i < d.packet_count; ++i) assert(!atomic_load(&d.packets[i].busy));
-    assert(atomic_load(&d.in_flight) == 0 && fipsd_dp_send_ready(&d));
+    assert(atomic_load(&d.in_flight) == 0 && fipsd_dp_send_ready(&d) && fipsd_dp_open_ready(&d));
     assert(atomic_load(d.current.ref_count) == 1);
     go_refptr_release(&d.current); free(d.packets);
 }

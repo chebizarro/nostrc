@@ -168,6 +168,8 @@ static void drain_peers(fipsd_node *n)
 static void dispatch_one(fipsd_node *n, dispatch_state *s, int selected, void *value);
 static bool admits_commands(fipsd_node *n)
 { return !n->options.command_ready || n->options.command_ready(n->options.user); }
+static bool admits_transport(fipsd_node *n)
+{ return !n->options.transport_ready || n->options.transport_ready(n->options.user); }
 static void dispatch(void *arg)
 {
     fipsd_node *n = arg;
@@ -183,7 +185,7 @@ static void dispatch(void *arg)
          * completions that free the gate (case 3) wake this select. */
         GoSelectCase cases[] = {
             {GO_SELECT_RECEIVE, n->dispatch_stop, NULL, &cancel},
-            {GO_SELECT_RECEIVE, n->transport_events, NULL, &value},
+            {GO_SELECT_RECEIVE, admits_transport(n) ? n->transport_events : NULL, NULL, &value},
             {GO_SELECT_RECEIVE, s.network, NULL, &value},
             {GO_SELECT_RECEIVE, s.results, NULL, &value},
             {GO_SELECT_RECEIVE, s.inbox, NULL, &value},
@@ -223,7 +225,7 @@ static void dispatch(void *arg)
         for (unsigned left = FIPSD_DISPATCH_BATCH - 1; left && !s.failed; --left) {
             void *v = NULL; int source;
             if (s.results && go_channel_try_receive(s.results, &v) == 0 && v) source = 3;
-            else if (go_channel_try_receive(n->transport_events, &v) == 0 && v) source = 1;
+            else if (admits_transport(n) && go_channel_try_receive(n->transport_events, &v) == 0 && v) source = 1;
             else if (s.inbox && go_channel_try_receive(s.inbox, &v) == 0 && v) source = 4;
             else if (s.commands && admits_commands(n) && go_channel_try_receive(s.commands, &v) == 0 && v) source = 5;
             else break;
