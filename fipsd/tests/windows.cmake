@@ -196,6 +196,18 @@ set_tests_properties(FipsdIpv6CodecTest FipsdIpv6IcmpTest FipsdIpv6FirewallTest 
 fipsd_unit_test(fipsd_ipv6_pipe_test test_ipv6_pipe.c)
 add_test(NAME FipsdIpv6PipeTest COMMAND fipsd_ipv6_pipe_test)
 set_tests_properties(FipsdIpv6PipeTest PROPERTIES TIMEOUT 300 LABELS "fips;ipv6;node" ENVIRONMENT "FIPSD_WORKERS=1")
+# The shim's back-pressure toward the host and its held-packet order
+# (nostrc-c65a5, nostrc-rm89s; nostrc-oj8zv): packet pipes and the loopback
+# transport, no device, so the POSIX registrations carry over unchanged.
+fipsd_unit_test(fipsd_ipv6_shim_backpressure_test test_ipv6_shim_backpressure.c)
+add_test(NAME FipsdIpv6ShimBackpressureTest COMMAND fipsd_ipv6_shim_backpressure_test serial)
+add_test(NAME FipsdIpv6ShimBackpressureSaturateTest COMMAND fipsd_ipv6_shim_backpressure_test saturate)
+set_tests_properties(FipsdIpv6ShimBackpressureTest FipsdIpv6ShimBackpressureSaturateTest PROPERTIES TIMEOUT 300
+  LABELS "fips;ipv6;node")
+fipsd_unit_test(fipsd_ipv6_held_order_test test_ipv6_held_order.c)
+add_test(NAME FipsdIpv6HeldOrderTest COMMAND fipsd_ipv6_held_order_test)
+set_tests_properties(FipsdIpv6HeldOrderTest PROPERTIES TIMEOUT 300 LABELS "fips;ipv6;node")
+add_dependencies(fipsd_tests fipsd_ipv6_shim_backpressure_test fipsd_ipv6_held_order_test)
 # Userspace TCP over packet pipes (nostrc-n64iq.3/.4): named AF_UNIX stream
 # pairs, and the loopback TCP fallback, on libgo's completion port.
 include("${CMAKE_CURRENT_LIST_DIR}/ustack.cmake")
@@ -213,7 +225,8 @@ foreach(_test FipsdHostOsTest FipsdCliParseTest FipsdServiceStatusTest FipsdCont
     FipsdNodeHandlersTest FipsdNodeStpAcksTest FipsdNodeStpAcksNoReportTest FipsdNodePathPresenceTest
     FipsdDataplaneTest FipsdAclTest FipsdNodeAclTest FipsdNodeAclAdmissionTest FipsdNodeRestartReplayTest
     FipsdStatsTest FipsdStatsViewTest FipsdNostrEventsTest FipsdTunWinnetTest FipsdTunWindowsTest FipsdTunPrivilegedSmokeTest
-    FipsdIpv6PrivilegedSmokeTest FipsdIpv6CodecTest FipsdIpv6IcmpTest FipsdIpv6FirewallTest FipsdIpv6PipeTest FipsdUdpConnResetTest)
+    FipsdIpv6PrivilegedSmokeTest FipsdIpv6CodecTest FipsdIpv6IcmpTest FipsdIpv6FirewallTest FipsdIpv6PipeTest FipsdUdpConnResetTest
+    FipsdIpv6ShimBackpressureTest FipsdIpv6ShimBackpressureSaturateTest FipsdIpv6HeldOrderTest)
   get_test_property(${_test} COMMAND _cmd)
   list(GET _cmd 0 _target)
   nostrc_describe_test(${_test} OWNER fipsd TARGETS ${_target})
