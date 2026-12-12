@@ -226,6 +226,7 @@ typedef struct probe_job {
      * handed to the core by the next observation (taken once). Without it the
      * bloom stage of any non-direct target can only time out as no_response. */
     bool has_lookup_outcome, has_lookup_fanout;
+    bool session_not_admitted;
     fips_probe_lookup_outcome_kind lookup_outcome;
     size_t lookup_fanout;
 } probe_job;
@@ -509,7 +510,7 @@ const fips_tree_coordinate *hs_cache_coords(void *ctx, const fips_node_addr *des
 /* session.c */
 bool hs_session_init(handlers *h);
 void hs_session_poll(handlers *h, fips_instant now);
-bool hs_session_open(handlers *h, const fips_node_addr *dest);
+bool hs_session_open(handlers *h, const fips_node_addr *dest, bool *not_admitted);
 bool hs_session_send_message(handlers *h, fips_session_entry *entry, session_ext *ext, uint8_t msg_type, const uint8_t *body, size_t len);
 void hs_session_datagram_received(handlers *h, peer_rec *rec, const uint8_t *body, size_t len);
 bool hs_session_send(handlers *h, const fips_node_addr *dest, uint16_t src_port, uint16_t dst_port, const uint8_t *payload, size_t len);

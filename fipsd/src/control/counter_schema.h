@@ -131,6 +131,7 @@ static const char *const native_fields[] = {
     "drop_listener_gone",
     "drop_listener_not_reading",
     "drop_no_port",
+    "drop_not_admitted",
     "drop_oversize",
     "drop_peer_share",
     "drop_pending_queue_full",

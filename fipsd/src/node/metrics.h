@@ -121,6 +121,7 @@ typedef enum fipsd_metric {
     FIPSD_METRIC_native_drop_listener_gone,
     FIPSD_METRIC_native_drop_listener_not_reading,
     FIPSD_METRIC_native_drop_no_port,
+    FIPSD_METRIC_native_drop_not_admitted,
     FIPSD_METRIC_native_drop_oversize,
     FIPSD_METRIC_native_drop_peer_share,
     FIPSD_METRIC_native_drop_pending_queue_full,

@@ -192,7 +192,7 @@ static bool command(void *user, void *message)
         assert(fips_mmp_receiver_report_encode(&rr, &w, NULL) == FIPS_OK);
         assert(hs_link_send(h, p, bytes, fips_writer_len(&w))); break;
     }
-    case OPEN_SESSION: assert(hs_session_open(h, &f->remote.node_addr)); break;
+    case OPEN_SESSION: assert(hs_session_open(h, &f->remote.node_addr, NULL)); break;
     case SESSION_MESSAGE:
     case SESSION_REPORT: {
         fips_session_entry *e = fips_session_table_by_peer(&h->sessions, f->remote.node_addr);

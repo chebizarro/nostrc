@@ -35,6 +35,11 @@ static void observe(handlers *h, probe_job *j, fips_probe_observation *obs, fips
     obs->target_is_direct_peer = hs_rec_find(h, &j->target) != NULL;
     fips_session_entry *entry = fips_session_table_by_peer(&h->sessions, j->target);
     session_ext *x = entry ? hs_session_ext(h, entry) : NULL;
+    if (j->session_not_admitted) {
+        static const char reason[] = "session not admitted (table full or half-open share used up)";
+        obs->session_error = reason;
+        obs->session_error_len = sizeof reason - 1;
+    }
     obs->session_present = entry != NULL;
     obs->session_established = x && x->established;
     obs->session_is_ours = session_is_ours(h, j, x);
@@ -87,7 +92,7 @@ static void execute(handlers *h, probe_job *j, const fips_probe_actions *actions
             break;
         }
         case FIPS_PROBE_OpenSession:
-            if (!fips_session_table_by_peer(&h->sessions, j->target)) (void)hs_session_open(h, &j->target);
+            (void)hs_session_open(h, &j->target, &j->session_not_admitted);
             break;
         case FIPS_PROBE_SendWarmup: {
             fips_session_entry *entry = fips_session_table_by_peer(&h->sessions, j->target);
