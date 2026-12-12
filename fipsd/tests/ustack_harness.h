@@ -20,9 +20,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(_WIN32)
-#include <windows.h>
-#endif
 
 #define WAIT_MS APP_WAIT_MS
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: check failed: %s (errno %d, socket errno %d)\n", __FILE__, __LINE__, #x, errno, app_errno()); abort(); } } while (0)
@@ -104,26 +101,10 @@ typedef struct world {
     tn a, b;
     fipsd_ustack *st;
 } world;
-/* The directory the tests, as the host, give the stack for Windows' AF_UNIX
- * pairs (nostrc-n64iq.13): the test's working directory (ctest's binary
- * directory). NULL elsewhere. */
-static const char *test_socket_dir(void)
-{
-#if defined(_WIN32)
-    static char dir[MAX_PATH];
-    DWORD n = GetCurrentDirectoryA(sizeof dir, dir);
-    CHECK(n && n < sizeof dir && n <= FIPSD_USTACK_SOCKET_DIR_MAX);
-    return dir;
-#else
-    return NULL;
-#endif
-}
-/* Everything built, both pipes attached; nothing registered or started.
- * config's socket_dir NULL: test_socket_dir(). */
+/* Everything built, both pipes attached; nothing registered or started. */
 static void world_init(world *w, const fipsd_ustack_config *config)
 {
     fipsd_ustack_config cfg = config ? *config : (fipsd_ustack_config){0};
-    if (!cfg.socket_dir) cfg.socket_dir = test_socket_dir();
     memset(w, 0, sizeof *w);
     fipsd_runtime_config rcfg; fipsd_runtime_config_default(&rcfg);
     rcfg.workers = 2; rcfg.handle_signals = false; rcfg.grace_ms = 20000;
