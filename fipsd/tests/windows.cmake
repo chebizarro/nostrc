@@ -49,9 +49,10 @@ add_test(NAME FipsdNodeLifecycleFailureTest COMMAND fipsd_node_lifecycle_test fa
 add_test(NAME FipsdNodeWorkersTest COMMAND fipsd_node_workers_test)
 add_test(NAME FipsdNodeContextTest COMMAND fipsd_node_context_test)
 add_test(NAME FipsdNodeIdentityFailureTest COMMAND fipsd_node_context_test failure)
+add_test(NAME FipsdNodeTransportGateTest COMMAND fipsd_node_context_test gate)
 add_test(NAME FipsdNodeHandlerFailureTest COMMAND fipsd_node_context_test handler)
 set_tests_properties(FipsdNodeLifecycleTest FipsdNodeLifecycleFailureTest FipsdNodeWorkersTest
-  FipsdNodeContextTest FipsdNodeIdentityFailureTest FipsdNodeHandlerFailureTest
+  FipsdNodeContextTest FipsdNodeIdentityFailureTest FipsdNodeTransportGateTest FipsdNodeHandlerFailureTest
   PROPERTIES TIMEOUT 30 LABELS "fips;node" ENVIRONMENT "FIPSD_WORKERS=2")
 
 # The two-node proof on the in-process loopback transport and on real UDP
@@ -200,7 +201,7 @@ add_dependencies(fipsd_tests fipsd_tun_winnet_test fipsd_tun_windows_test fipsd_
 foreach(_test FipsdHostOsTest FipsdCliParseTest FipsdServiceStatusTest FipsdControlTcpTest
     FipsdControlTcpCapacityTest FipsdPeerTest FipsdNodeLifecycleTest
     FipsdNodeLifecycleFailureTest FipsdNodeWorkersTest FipsdNodeContextTest FipsdNodeIdentityFailureTest
-    FipsdNodeHandlerFailureTest FipsdNodeTwoNodesTest FipsdUdpTwoNodesV4Test FipsdUdpTwoNodesV6Test
+    FipsdNodeTransportGateTest FipsdNodeHandlerFailureTest FipsdNodeTwoNodesTest FipsdUdpTwoNodesV4Test FipsdUdpTwoNodesV6Test
     FipsdNodeHandlersTest FipsdNodeStpAcksTest FipsdNodeStpAcksNoReportTest FipsdNodePathPresenceTest
     FipsdDataplaneTest FipsdAclTest FipsdNodeAclTest FipsdNodeAclAdmissionTest FipsdNodeRestartReplayTest
     FipsdStatsTest FipsdStatsViewTest FipsdNostrEventsTest FipsdTunWinnetTest FipsdTunWindowsTest FipsdTunPrivilegedSmokeTest
