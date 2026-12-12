@@ -98,6 +98,13 @@ of the BSD-only framing parameter allows one retry without it; fipsd's
 lossless framed flow is unchanged. No exported API/ABI, daemon, mesh wire,
 numeric version, release or tag change.
 
+nostrc-f66sr.13.3: fipsd stays **0.1.1 Unreleased** (PATCH-class
+session lifetime, lookup retry defaults, MTU diagnostics and Nostr offer
+admission corrections); fipsctl stays **0.1.0 Unreleased** (diagnostic result
+rendering); libfips-core stays **0.1.0 Unreleased** (additive probe cleanup reason
+at the end of the existing enum, no layout or encoding change). No published
+version or tag changes.
+
 nostrc-f66sr.13: libfips-core stays **0.1.0 Unreleased**; the eligible IK
 responder-pending replacement, RTT quantization and cached bond address fold
 into the unreleased core (additive abandonment value and machine layout
