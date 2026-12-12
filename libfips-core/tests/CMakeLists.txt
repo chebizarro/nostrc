@@ -189,8 +189,8 @@ nostrc_describe_test(FipsCoreLinkTest OWNER libfips-core TARGETS fips_core_link_
          "${CMAKE_CURRENT_SOURCE_DIR}/../UPSTREAM.md")
 add_dependencies(fips_core_host_test fips_core_link_test)
 
-# FMP lifecycle upstream ports and C bounded-storage/ingress regressions.
-add_executable(fips_core_fmp_test test_fmp.c fakes/host.c)
+# FMP wire, ingress and retained helper regressions.
+add_executable(fips_core_fmp_test test_fmp_wire.c)
 target_link_libraries(fips_core_fmp_test PRIVATE fips_core)
 set_target_properties(fips_core_fmp_test PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)

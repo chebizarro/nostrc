@@ -41,8 +41,9 @@ typedef struct fipsd_control_service {
     gof_socket_t cancel_socket; /* POSIX: preallocated non-listening replacement, independent of pathname */
     char path[PATH_MAX]; /* POSIX: the socket path; Windows: "127.0.0.1:<port>" */
     uint16_t port; /* Windows: the bound port (the ephemeral one for port 0) */
-    uint64_t socket_device, socket_inode;
-    bool bound;
+#if !defined(_WIN32)
+    char pin_dir[PATH_MAX]; /* owner-only directory holding a hard link to the bound inode */
+#endif
 } fipsd_control_service;
 void fipsd_control_service_init(fipsd_control_service *service, GoSwap *configs,
                                const fipsd_control_provider *provider);

@@ -81,6 +81,37 @@ static int socket_new(void)
 #endif
     return fd;
 }
+static bool same_socket(const struct stat *a, const struct stat *b)
+{
+    return S_ISSOCK(a->st_mode) && S_ISSOCK(b->st_mode) &&
+        a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+static int pin_socket(fipsd_control_service *s, const struct stat *bound)
+{
+    /* A private hard link in the same filesystem keeps this inode allocated
+     * after stop closes the listener and a successor unlinks the public name.
+     * Unlike timestamps, inode identity with a live reference cannot collide. */
+    const char *slash = strrchr(s->path, '/');
+    int parent_len = slash ? (int)(slash - s->path + 1) : 0;
+    int n = snprintf(s->pin_dir, sizeof s->pin_dir, "%.*s.fips-control.XXXXXX", parent_len, s->path);
+    if (n < 0 || (size_t)n >= sizeof s->pin_dir) { s->pin_dir[0] = '\0'; errno = ENAMETOOLONG; return -1; }
+    if (!mkdtemp(s->pin_dir)) { s->pin_dir[0] = '\0'; return -1; }
+    char pin[sizeof s->pin_dir + sizeof "/socket"];
+    snprintf(pin, sizeof pin, "%s/socket", s->pin_dir);
+    int e;
+    if (link(s->path, pin) == 0) {
+        struct stat pinned;
+        if (lstat(pin, &pinned) == 0 && same_socket(bound, &pinned)) return 0;
+        e = EEXIST;
+        (void)unlink(pin);
+    } else {
+        e = errno;
+    }
+    (void)rmdir(s->pin_dir);
+    s->pin_dir[0] = '\0';
+    errno = e;
+    return -1;
+}
 static int bind_listener(fipsd_control_service *s)
 {
     char err[512] = "";
@@ -103,7 +134,7 @@ static int bind_listener(fipsd_control_service *s)
         int e = errno; close(probe);
         if (rc == 0 || e != ECONNREFUSED) { errno = EADDRINUSE; return -1; }
         struct stat again;
-        if (lstat(s->path, &again) != 0 || again.st_dev != st.st_dev || again.st_ino != st.st_ino) {
+        if (lstat(s->path, &again) != 0 || !same_socket(&st, &again)) {
             errno = EEXIST; return -1;
         }
         if (unlink(s->path) != 0) return -1;
@@ -112,7 +143,12 @@ static int bind_listener(fipsd_control_service *s)
     if (fd < 0) return -1;
     if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0) { close(fd); return -1; }
     if (lstat(s->path, &st) != 0) { close(fd); return -1; }
-    s->bound = true; s->socket_device = (uint64_t)st.st_dev; s->socket_inode = (uint64_t)st.st_ino;
+    if (pin_socket(s, &st) != 0) {
+        int e = errno;
+        struct stat again;
+        if (lstat(s->path, &again) == 0 && same_socket(&st, &again)) (void)unlink(s->path);
+        close(fd); errno = e; return -1;
+    }
     if (fipsd_privilege_secure_socket(s->path, gid, err, sizeof(err)) != 0 || listen(fd, 128) != 0) {
         FIPSD_ERROR("control", "cannot secure/listen: %s", err); close(fd); return -1;
     }
@@ -143,7 +179,6 @@ static gof_socket_t bind_listener(fipsd_control_service *s, uint16_t port)
     }
     s->port = ntohs(a.sin_port);
     snprintf(s->path, sizeof s->path, "127.0.0.1:%u", (unsigned)s->port);
-    s->bound = true;
     return fd;
 }
 static bool loopback_peer(const struct sockaddr_storage *peer)
@@ -483,11 +518,17 @@ void fipsd_control_service_init(fipsd_control_service *s, GoSwap *configs, const
 }
 void fipsd_control_service_clear(fipsd_control_service *s)
 {
-    if (!s->bound) return;
 #if !defined(_WIN32)
-    struct stat st;
-    if (lstat(s->path, &st) == 0 && S_ISSOCK(st.st_mode) && (uint64_t)st.st_dev == s->socket_device &&
-        (uint64_t)st.st_ino == s->socket_inode) (void)unlink(s->path);
+    if (!s->pin_dir[0]) return;
+    char pin[sizeof s->pin_dir + sizeof "/socket"];
+    snprintf(pin, sizeof pin, "%s/socket", s->pin_dir);
+    struct stat st, owned;
+    if (lstat(pin, &owned) == 0 && lstat(s->path, &st) == 0 && same_socket(&st, &owned))
+        (void)unlink(s->path);
+    (void)unlink(pin);
+    (void)rmdir(s->pin_dir);
+    s->pin_dir[0] = '\0';
+#else
+    (void)s;
 #endif
-    s->bound = false;
 }

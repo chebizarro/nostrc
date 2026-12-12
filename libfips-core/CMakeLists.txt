@@ -3,7 +3,7 @@ project(libfips-core C)
 
 option(FIPS_ENABLE_FUZZERS "Build clang libFuzzer harnesses" OFF)
 
-declare_component_version(fips_core 0 1 0)
+declare_component_version(fips_core 0 2 0)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FIPS_CORE_SECP256K1 REQUIRED IMPORTED_TARGET libsecp256k1)
 pkg_check_modules(FIPS_CORE_SODIUM REQUIRED IMPORTED_TARGET libsodium)
@@ -125,7 +125,7 @@ target_sources(fips_core PRIVATE src/proto/link.c src/proto/framing.c)
 # FMP link wire/lifecycle (nostrc-82g9n.7); Noise/rekey profiles are separate.
 target_sources(fips_core PRIVATE
   src/proto/fmp/wire.c src/proto/fmp/core.c
-  src/proto/fmp/state.c src/proto/fmp/silent.c src/proto/fmp/limits.c)
+  src/proto/fmp/silent.c src/proto/fmp/limits.c)
 # Spanning-tree protocol (nostrc-82g9n.2), sans-IO state + host action list.
 target_sources(fips_core PRIVATE
   src/proto/stp/declaration.c src/proto/stp/wire.c src/proto/stp/limits.c
