@@ -53,6 +53,11 @@ bool fipsd_dp_send_ready(const fipsd_dataplane *d)
     size_t taken = atomic_load_explicit(&d->in_flight, memory_order_acquire);
     return taken + FIPSD_DP_SEND_RESERVE < d->packet_count;
 }
+bool fipsd_dp_open_ready(const fipsd_dataplane *d)
+{
+    size_t taken = atomic_load_explicit(&d->in_flight, memory_order_acquire);
+    return taken + FIPSD_DP_OPEN_RESERVE < d->packet_count;
+}
 fipsd_dp_packet *fipsd_dp_packet_take(fipsd_dataplane *d)
 {
     for (size_t n = 0; n < d->packet_count; ++n) {
@@ -346,9 +351,14 @@ static bool open_candidate(handlers *h, fipsd_dp_packet *p, size_t start)
 bool fipsd_dp_open(handlers *h, peer_rec *rec, fips_session_entry *entry,
     fips_transport_id transport, const fips_transport_addr *from, const uint8_t *frame, size_t len)
 {
-    if (len > FIPSD_DP_WIRE) return false;
-    fipsd_dp_packet *p = fipsd_dp_acquire(h);
-    if (!p) return false;
+    if (len > FIPSD_DP_WIRE || !fipsd_dp_publish(h)) return false;
+    fipsd_dp_packet *p = fipsd_dp_packet_take(h->dataplane);
+    if (!p) {
+        /* Past the admission gate's reserve: an inbound frame no slab could
+         * take is lost unauthenticated, as upstream's DecryptQueueFull. */
+        METRIC(h, dataplane, decrypt_queue_full);
+        return false;
+    }
     p->session = entry != NULL; p->peer = entry ? entry->peer : rec->addr;
     p->carrier = rec->addr; p->transport = transport; p->endpoint = *from; p->wire_size = len;
     if (entry) {

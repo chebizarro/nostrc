@@ -2,6 +2,7 @@
 #include "config/config.h"
 #include "peer/table.h"
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,8 +49,84 @@ static bool fail_after_dispatch(void *arg, const fipsd_transport_event *event)
     fips_cipher_state_destroy(&owner); fips_aead_key_destroy(&key);
     return false; /* shutdown must drain all 64 results even after this refusal */
 }
+/* The transport-event admission gate (nostrc-qxcu9): the handlers close it
+ * while the packet pool lacks headroom to open an inbound frame. */
+typedef struct gate_user {
+    fake_transport fake;
+    atomic_bool open;
+    atomic_size_t delivered;
+    GoChannel *packets, *served; /* one token per delivered event, per served command */
+} gate_user;
+static bool gate_ready(void *arg) { return atomic_load(&((gate_user *)arg)->open); }
+static bool gate_packet(void *arg, const fipsd_transport_event *event)
+{
+    gate_user *g = arg;
+    assert(event->kind == FIPSD_TRANSPORT_PACKET);
+    atomic_fetch_add(&g->delivered, 1);
+    return go_channel_send(g->packets, g) == 0;
+}
+static bool gate_command(void *arg, void *message)
+{
+    gate_user *g = arg;
+    bool last = *(bool *)message; free(message);
+    return !last || go_channel_send(g->served, g) == 0;
+}
+/* Two commands, the second acknowledged: the batch loop takes every admitted
+ * transport event before a command, so whatever transport event the gate
+ * admits has been delivered by the time the second is served. */
+static void serve_two_commands(GoChannel *commands, gate_user *g)
+{
+    for (int i = 0; i < 2; ++i) {
+        bool *last = malloc(sizeof *last); assert(last); *last = i == 1;
+        assert(go_channel_send(commands, last) == 0);
+    }
+    void *v; assert(go_channel_receive(g->served, &v) == 0);
+}
+static int gate_case(void)
+{
+    enum { CAPACITY = 8 };
+    const char *yaml = "node: {identity: {persistent: false}}";
+    fipsd_config *cfg = fipsd_config_parse(yaml, strlen(yaml), NULL); assert(cfg);
+    GoSwap *configs = go_swap_create(cfg, fipsd_config_free); assert(configs);
+    fipsd_netmon_source source = {.read = network, .injected = true};
+    gate_user g = {.packets = go_channel_create(CAPACITY), .served = go_channel_create(1)};
+    GoChannel *commands = go_channel_create(4); assert(g.packets && g.served && commands);
+    atomic_init(&g.open, false); atomic_init(&g.delivered, 0);
+    fipsd_node_options options = {.workers = 2, .queue_capacity = CAPACITY, .netmon_source = &source,
+        .transport_event = gate_packet, .commands = commands, .command = gate_command,
+        .transport_ready = gate_ready, .user = &g};
+    fipsd_node *node = fipsd_node_create(configs, &options); assert(node);
+    fipsd_transport transport = {.ops = &ops, .id = {7}, .type = "test", .name = "test-gate", .user = &g.fake};
+    assert(fipsd_transport_register(fipsd_node_transports(node), &transport) == 0);
+    fipsd_runtime_config rcfg; fipsd_runtime_config_default(&rcfg); rcfg.workers = 2; rcfg.handle_signals = false;
+    fipsd_runtime *rt = fipsd_runtime_create(&rcfg); assert(rt);
+    assert(fipsd_runtime_register(rt, fipsd_node_subsystem(node)) == 0 && fipsd_runtime_start(rt) == 0);
+    /* Closed: the mailbox fills and stays full, and the dispatcher, serving
+     * commands meanwhile, leaves every event in it. */
+    for (int i = 0; i < CAPACITY; ++i) {
+        fipsd_transport_event *event = calloc(1, sizeof(*event)); assert(event);
+        event->id = transport.id; event->kind = FIPSD_TRANSPORT_PACKET;
+        assert(go_channel_try_send(g.fake.events, event) == 0);
+    }
+    serve_two_commands(commands, &g);
+    assert(atomic_load(&g.delivered) == 0 && go_channel_get_depth(g.fake.events) == CAPACITY);
+    /* Open: the next event the dispatcher serves re-asks the gate, and every
+     * held event is delivered, once each. */
+    atomic_store(&g.open, true);
+    serve_two_commands(commands, &g);
+    for (int i = 0; i < CAPACITY; ++i) { void *v; assert(go_channel_receive(g.packets, &v) == 0); }
+    assert(atomic_load(&g.delivered) == CAPACITY && go_channel_get_depth(g.fake.events) == 0);
+    fipsd_runtime_shutdown(rt);
+    assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
+    fipsd_runtime_destroy(rt); fipsd_node_destroy(node); go_swap_free(configs);
+    void *v; while (go_channel_try_receive(commands, &v) == 0) free(v);
+    go_channel_unref(commands); go_channel_unref(g.packets); go_channel_unref(g.served);
+    puts("transport-event gate: a closed gate leaves the mailbox full while commands are served; opened, every event once: ok");
+    return 0;
+}
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "gate")) return gate_case();
     bool failed_identity = argc > 1 && !strcmp(argv[1], "failure");
     bool fail_handler = argc > 1 && !strcmp(argv[1], "handler");
     const char *yaml = failed_identity ? "node: {identity: {persistent: true}}" : "node: {identity: {persistent: false}}";
