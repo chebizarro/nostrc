@@ -2,6 +2,7 @@
 """Real fipsd entrypoint + upstream adapter fetch tests. No sleeps."""
 import argparse
 from collections import Counter
+import errno
 import faulthandler
 import json
 import fcntl
@@ -205,8 +206,14 @@ def terminal_case(binary, root, stop):
     finally:
         os.close(held)
     transcript = TERMINALS[process] = bytearray()
+    slave_open = True
     def read():
-        chunk = os.read(master, 65536)
+        try:
+            chunk = os.read(master, 65536)
+        except OSError as e:  # Linux: no slave descriptor left and nothing buffered
+            if e.errno != errno.EIO:
+                raise
+            chunk = b''
         transcript.extend(chunk)
         return chunk
     def until(needle):
@@ -238,9 +245,33 @@ def terminal_case(binary, root, stop):
                 elif not os.read(exited, 1):
                     break
             sel.unregister(exited)
-            while sel.select(0):  # what it wrote last, before exiting
-                output.extend(read())
-        return bytes(output)
+            # What is readable already: on macOS everything it wrote, so the
+            # close in drain_to_hangup cannot wait on unread output.
+            while sel.select(0):
+                chunk = read()
+                if not chunk:
+                    break
+                output.extend(chunk)
+        return output
+    def drain_to_hangup(output):
+        # Linux moves PTY output to the master through the tty flip buffer's
+        # workqueue, so endwin's last bytes can still be on their way after the
+        # exit (nostrc-9l5bo). The master reports EOF (EIO on Linux) only once
+        # no slave descriptor is open and every byte written has been read, so
+        # with ours closed, reading to EOF is reading everything it wrote.
+        nonlocal slave_open
+        os.close(slave)
+        slave_open = False
+        deadline = time.monotonic() + 10
+        with selectors.DefaultSelector() as sel:
+            sel.register(master, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0 and sel.select(remaining), ('PTY did not hang up after the exit', output[-2000:])
+                chunk = read()
+                if not chunk:
+                    return bytes(output)
+                output.extend(chunk)
     try:
         output = until(b'Refresh:')
         assert not re.search(rb'\x1b\[(?:3[0-7]|4[0-7]|38;|48;)', output), output
@@ -252,10 +283,12 @@ def terminal_case(binary, root, stop):
         else:
             process.send_signal(stop)
         output = drain_until_exit()
+        assert process.wait(timeout=10) == 0
+        # The modes the exited child left, read while our slave is still open.
+        current = termios.tcgetattr(slave)
+        output = drain_to_hangup(output)
         assert b'\x1b[?1049l' in output, ('endwin not observed', output[-2000:])
         assert not any(m in output for m in SANITIZER_MARKERS), output.decode(errors='replace')
-        assert process.wait(timeout=10) == 0
-        current = termios.tcgetattr(slave)
         # PENDIN describes the kernel's pending-input queue, not a terminal mode;
         # macOS sets it when q is injected. Check every actual setting unchanged.
         pending = getattr(termios, 'PENDIN', 0)
@@ -268,7 +301,8 @@ def terminal_case(binary, root, stop):
         os.close(master)  # hangs up the PTY: nothing can stay blocked draining into it
         process.wait(timeout=5)
         TERMINALS.pop(process, None)
-        os.close(slave)
+        if slave_open:
+            os.close(slave)
         os.close(exited)
     print(f'real ncurses PTY: initial frame, NO_COLOR, resize, stop={stop}, terminal restoration passed')
 
