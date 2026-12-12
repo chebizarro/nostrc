@@ -56,6 +56,12 @@ const char *fipsd_config_string(const fipsd_config_value *v);
 uint64_t fipsd_config_uint(const fipsd_config_value *v);
 double fipsd_config_number(const fipsd_config_value *v);
 bool fipsd_config_bool(const fipsd_config_value *v);
+/* The config file whose directory holds the node's key file (fips.key,
+ * fips.pub): the highest-priority file loaded, or the first search path when
+ * none existed. NULL for a configuration parsed from memory, whose identity
+ * is the embedding host's node.identity.nsec or a fresh ephemeral key. A
+ * loaded file that sets node.identity.nsec is refused (nostrc-z5fxs). */
+const char *fipsd_config_source(const fipsd_config *config);
 /* Stable, sorted, flattened effective dump. Secrets are always redacted. */
 int fipsd_config_dump(const fipsd_config *config, FILE *out);
 uint64_t fipsd_config_log_max_bytes(const fipsd_config *config);

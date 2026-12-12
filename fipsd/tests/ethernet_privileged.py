@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from udp_interop import Daemon, NativeFlow, control, Failure
+from udp_interop import Daemon, NativeFlow, control, Failure, fixture_key_config
 
 
 def run(argv):
@@ -66,10 +66,10 @@ def scenario(args, second, initiator, discovery=False):
             for i, binary in enumerate((args.fipsd, second)):
                 name = 'rust' if binary == args.rust else f'c{i}'
                 sock, api = root / f'{i}.sock', root / f'{i}a.sock'
-                cfg = root / f'{i}.yaml'
+                cfg = fixture_key_config(root / f'{i}.yaml', str(i + 1) * 64)
                 cfg.write_text(f"""
 node:
-  identity: {{nsec: '{str(i + 1) * 64}', persistent: false}}
+  identity: {{persistent: true}}
   control: {{enabled: true, socket_path: '{sock}'}}
   native_api: {{enabled: true, socket_path: '{api}'}}
 tun: {{enabled: false}}

@@ -184,10 +184,10 @@ def pretty(value):
 
 
 def fipsd_config(root, name, socket_path, port, nsec, extra=''):
-    path = root / f'{name}.yaml'
+    path = udp_interop.fixture_key_config(root / f'{name}.yaml', nsec)
     path.write_text(f'''
 node:
-  identity: {{nsec: '{nsec}', persistent: false}}
+  identity: {{persistent: true}}
   control: {{enabled: true, socket_path: '{socket_path}'}}
   native_api: {{enabled: false}}
   path: {{enabled: true}}

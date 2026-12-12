@@ -467,7 +467,7 @@ int fipsctl_keygen(const char *dir, bool force, bool to_stdout, FILE *out, FILE 
     fprintf(err, "%s\n", npub);
     fprintf(err, "Key files written to: %s/\n\n", dir);
     fprintf(err, "NOTE: Set 'node.identity.persistent: true' in fips.yaml before the next daemon start.\n");
-    fprintf(err, "      Without it the daemon does not use this key: it moves fips.key aside to fips.key.unused.\n");
+    fprintf(err, "      Without it the daemon refuses to start beside this key rather than run as a new identity.\n");
     rc = 0;
 paths:
     free(key_path); free(pub_path);

@@ -15,7 +15,37 @@
 void fipsd_config_free(void *ptr)
 {
     fipsd_config *c=ptr;
-    if (c) { fipsd_acl_free(c->acl); cfg_free(c->root); free(c); }
+    if (c) { fipsd_acl_free(c->acl); cfg_free(c->root); free(c->source); free(c); }
+}
+const char *fipsd_config_source(const fipsd_config *c) { return c ? c->source : NULL; }
+/* The directory a key file lives in: path's, "." for a bare name. */
+static size_t dir_len(const char *path)
+{
+    size_t n=strlen(path);
+    while (n && path[n-1]!='/'
+#if defined(_WIN32)
+        && path[n-1]!='\\' && path[n-1]!=':'
+#endif
+        ) --n;
+    return n;
+}
+/* The node's key now lives only in its key file (upstream bbf9f1e5): a file
+ * that still sets node.identity.nsec is refused, naming the file and the key
+ * path, before the empty-config check. Configurations parsed from memory are
+ * not files: there nsec stays the embedding host's identity. */
+static bool removed_nsec(const struct fipsd_config_value *file, const char *path, fipsd_config_log *log)
+{
+    const struct fipsd_config_value *nsec=fipsd_config_member(fipsd_config_member(fipsd_config_member(file,"node"),"identity"),"nsec");
+    if (!nsec || nsec->kind==CFG_NULL) return false;
+    size_t n=dir_len(path);
+    cfg_error(log,"%s sets node.identity.nsec, which is no longer read: put the key alone in %.*sfips.key, mode 0600, "
+        "set node.identity.persistent: true, and delete the nsec line",path,(int)(n ? n : 2),n ? path : "./");
+    return true;
+}
+static fipsd_config *with_source(fipsd_config *c, const char *path, fipsd_config_log *log)
+{
+    if (c && !(c->source=strdup(path))) { fipsd_config_free(c); cfg_error(log,"out of memory"); return NULL; }
+    return c;
 }
 #if defined(_WIN32)
 /* Upstream's Windows defaults: the control socket is TCP 127.0.0.1 and its
@@ -160,10 +190,8 @@ static struct fipsd_config_value *read_file(const char *path, fipsd_config_log *
 }
 static bool nothing(const fipsd_config *c)
 {
-    const fipsd_config_value *identity=fipsd_config_get(c,"node.identity.nsec");
     const fipsd_config_value *gateway=fipsd_config_get(c,"gateway");
-    return (!identity || identity->kind==CFG_NULL) &&
-        !fipsd_config_bool(fipsd_config_get(c,"node.identity.persistent")) &&
+    return !fipsd_config_bool(fipsd_config_get(c,"node.identity.persistent")) &&
         !fipsd_config_count(fipsd_config_get(c,"transports")) &&
         !fipsd_config_count(fipsd_config_get(c,"peers")) && (!gateway || gateway->kind==CFG_NULL);
 }
@@ -252,7 +280,9 @@ fipsd_config *fipsd_config_load(const char *path, fipsd_config_log *log)
         fipsd_config_search_paths_free(paths,count);
         return c;
     }
-    return check_loaded(finish(read_file(path,log),log),path,log);
+    struct fipsd_config_value *file=read_file(path,log);
+    if (file && removed_nsec(file,path,log)) { cfg_free(file); return NULL; }
+    return with_source(check_loaded(finish(file,log),path,log),path,log);
 }
 static bool overlay(struct fipsd_config_value *to, const struct fipsd_config_value *from,
                     const char *path, fipsd_config_log *log)
@@ -314,7 +344,7 @@ fipsd_config *fipsd_config_load_paths(const char *const *paths, size_t count, fi
         struct stat st;
         if (stat(paths[i],&st)!=0 && errno==ENOENT) continue;
         struct fipsd_config_value *file=read_file(paths[i],log);
-        if (!file) { cfg_free(raw); return NULL; }
+        if (!file || removed_nsec(file,paths[i],log)) { cfg_free(file); cfg_free(raw); return NULL; }
         cfg_deprecated(file,log);
         /* Check each layer's types before overlay, without applying floors or
          * cross-field validation to a deliberately partial layer. */
@@ -335,7 +365,8 @@ fipsd_config *fipsd_config_load_paths(const char *const *paths, size_t count, fi
         cfg_log(log,FIPSD_LOG_INFO,"Loaded configuration from %s",paths[i]);
     }
     fipsd_config *c=finish(raw,log);
-    return last ? check_loaded(c,last,log) : c;
+    if (last) return with_source(check_loaded(c,last,log),last,log);
+    return count ? with_source(c,paths[0],log) : c;
 }
 
 static int quote(FILE *out, const char *s)

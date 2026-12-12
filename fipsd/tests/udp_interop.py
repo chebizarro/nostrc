@@ -66,8 +66,10 @@ import threading
 import time
 import traceback
 
-def rust_fixture_config(config, secret):
-    """Give each Rust node its own test-only, mode-0600 key beside its YAML."""
+def fixture_key_config(config, secret):
+    """Give a node (C or Rust) its own test-only, mode-0600 fips.key beside its
+    YAML, in a directory of its own; both daemons read the key only from there
+    (a loaded config's node.identity.nsec is refused). Returns the YAML path."""
     directory = config.with_suffix("")
     directory.mkdir(mode=0o700, exist_ok=True)
     key = directory / "fips.key"
@@ -81,6 +83,9 @@ def rust_fixture_config(config, secret):
         with os.fdopen(fd, "w") as out:
             out.write(secret + "\n")
     return directory / config.name
+
+
+rust_fixture_config = fixture_key_config
 
 
 POLL = 0.1
@@ -434,10 +439,10 @@ dns: {{enabled: false}}
 transports:
   udp: {{bind_addr: '{self.host(rust_port)}'}}
 ''')
-        c_config = self.root / f'c-{self.tag}.yaml'
+        c_config = fixture_key_config(self.root / f'c-{self.tag}.yaml', '1' * 64)
         c_config.write_text(f'''
 node:
-  identity: {{nsec: '{'1' * 64}', persistent: false}}
+  identity: {{persistent: true}}
   control: {{enabled: true, socket_path: '{c_sock}'}}
   native_api: {{enabled: true, socket_path: '{c_api}'}}
   rekey: {{after_secs: {self.args.rekey_after_secs}}}
@@ -990,10 +995,8 @@ class MultiScenario(Scenario):
             sock, api = self.root / f'm{i}.sock', self.root / f'a{i}.sock'
             config = self.root / f'm{i}.yaml'
             secret = str(i + 1) * 64
-            identity = f"nsec: '{secret}', persistent: false"
-            if role == 'rust':
-                config = rust_fixture_config(config, secret)
-                identity = 'persistent: true'
+            config = fixture_key_config(config, secret)
+            identity = 'persistent: true'
             config.write_text(f"""
 node:
   identity: {{{identity}}}

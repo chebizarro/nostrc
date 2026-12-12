@@ -1,3 +1,4 @@
+#include "config/key_file.h"
 #include "instr/recorder.h"
 #include "instr/writer.h"
 #include "node/perf_profile.h"
@@ -87,12 +88,9 @@ static void *identity_load(void *arg)
     fipsd_node_context *c = &n->context;
     fips_entropy entropy = fipsd_host_os_entropy();
     if (fips_identity_init_secp(entropy, &c->secp) != FIPS_IDENTITY_OK) return NULL;
-    const fipsd_config *cfg = c->initial.ptr;
-    const char *secret = fipsd_config_string(fipsd_config_get(cfg, "node.identity.nsec"));
-    fips_identity_status status;
-    if (secret) status = fips_identity_from_secret_str(c->secp, entropy, secret, strlen(secret), &c->identity);
-    else status = fips_identity_generate(c->secp, entropy, &c->identity);
-    if (status != FIPS_IDENTITY_OK) return NULL;
+    /* fips.key beside the loaded config, or the embedding host's key for a
+     * configuration parsed from memory (config/key_file.h, nostrc-z5fxs). */
+    if (fipsd_identity_resolve(c->initial.ptr, c->secp, entropy, &c->identity, NULL) != 0) return NULL;
     entropy.fill(entropy.ctx, c->epoch, sizeof(c->epoch));
     fips_clock clock = fipsd_host_os_clock(); c->started_at = clock.now(clock.ctx);
     return c;
@@ -100,15 +98,7 @@ static void *identity_load(void *arg)
 static int identity_start(void *arg, fipsd_runtime *rt)
 {
     (void)rt; fipsd_node *n = arg;
-    const fipsd_config *cfg = n->context.initial.ptr;
-    if (!cfg) return -1;
-    /* Never silently turn a requested stable identity into a new ephemeral
-     * identity. Disk persistence is a separate host key-store integration. */
-    if (fipsd_config_bool(fipsd_config_get(cfg, "node.identity.persistent")) &&
-        !fipsd_config_string(fipsd_config_get(cfg, "node.identity.nsec"))) {
-        FIPSD_ERROR("node", "persistent identity needs an explicit nsec until host key persistence is implemented");
-        return -1;
-    }
+    if (!n->context.initial.ptr) return -1;
     return go_blocking_submit(identity_load, n) ? 0 : -1;
 }
 static int registry_start(void *arg, fipsd_runtime *rt)

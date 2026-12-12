@@ -128,6 +128,8 @@ target_sources(fipsd_lib PRIVATE
   src/config/schema.c src/config/node.c src/config/transport.c
   src/config/peer.c src/config/gateway.c src/config/floors.c
   src/config/loadlog.c src/config/validate.c src/config/core.c src/config/reload.c)
+# The node's identity from fips.key beside the loaded config (nostrc-z5fxs).
+target_sources(fipsd_lib PRIVATE src/config/key_file.c)
 
 # Node host lifecycle and transport registration (nostrc-9keoz.5).
 target_sources(fipsd_lib PRIVATE

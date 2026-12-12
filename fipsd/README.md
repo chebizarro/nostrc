@@ -490,11 +490,13 @@ completion port (`libgo/fiber/README.md`, "Windows").
    `C:\ProgramData\fips\peers.{allow,deny}` and `hosts`. Ctrl+C/Ctrl+Break are
    SIGINT, closing the console, logoff and shutdown SIGTERM (a console control
    handler feeding the signal fiber through a loopback socket pair); there is
-   no SIGHUP reload on Windows yet. Two daemons on one host:
+   no SIGHUP reload on Windows yet. Two daemons on one host, each config in a
+   directory of its own beside that node's `fips.key` (written by `fipsctl
+   keygen -d <dir>`, or generated on first start):
 
    ```yaml
    node:
-     identity: {nsec: '1111111111111111111111111111111111111111111111111111111111111111', persistent: false}
+     identity: {persistent: true}
      control: {enabled: false}
    tun: {enabled: false}
    dns: {enabled: false}
@@ -1138,10 +1140,24 @@ mailbox. Mutable peer/table/session state belongs only to the peer dispatcher;
 other actors send commands, never share mutable peers. Crypto completion handlers
 run on the node event dispatcher and must return acceptance commands to that
 owner. The protocol handlers attach to that dispatcher (see below).
-Explicit `node.identity.nsec` is decoded by the core; otherwise a secure ephemeral
-identity is generated off-scheduler. A requested persistent identity without a
-key is refused visibly (Failed), never silently replaced by an ephemeral key;
-filesystem key persistence is not implemented by this task.
+The identity is resolved off-scheduler by `config/key_file.{c,h}` (nostrc-z5fxs,
+upstream bbf9f1e5): for a configuration loaded from a file the key lives only in
+`fips.key` beside that file. `persistent: true` reads it, or generates it (0600,
+created exclusively, never through a symlink) when genuinely absent; a key that
+cannot be examined or read, is not a regular file, exceeds 4 KiB, holds no valid
+key or (POSIX) grants group/other access or belongs to neither the daemon's user
+nor root refuses the start, as does a key that cannot be written: a persistent
+node never silently runs as a new ephemeral identity (upstream warns about loose
+modes and falls back to ephemeral on a failed write; C fails closed). Ephemeral
+starts generate a fresh key, write only `fips.pub`, and are refused beside an
+existing `fips.key` (a dangling symlink included). A loaded file that still sets
+`node.identity.nsec` is refused at load, naming the file and the key path, with
+the migration: put the key alone in `<config dir>/fips.key`, mode 0600, set
+`node.identity.persistent: true`, delete the nsec line. fips-gateway shares the
+loader. A configuration parsed from memory (an embedding host, in-process tests)
+has no key file: its `node.identity.nsec` is the host-supplied identity
+(upstream `Node::with_identity`), otherwise a fresh ephemeral one; persistent
+without it is refused. Key material never reaches a log or error.
 
 `node/worker_set.{c,h}` has a bounded input channel per worker and a bounded
 completion channel, round-robin nonblocking distribution and explicit ownership

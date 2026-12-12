@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from udp_interop import Daemon, NativeFlow, control, Failure, rust_fixture_config
+from udp_interop import Daemon, NativeFlow, control, Failure, fixture_key_config
 
 PSMS = (0x0085, 0x0091)
 NSECS = ('1' * 64, '2' * 64)
@@ -105,10 +105,8 @@ class Radio:
 def config(root, i, adapter, initiator, psm, advertise=True, scan=True, rust=False):
     sock, api = root / f'{i}.sock', root / f'{i}a.sock'
     cfg = root / f'{i}.yaml'
-    identity = f"nsec: '{NSECS[i]}', persistent: false"
-    if rust:
-        cfg = rust_fixture_config(cfg, NSECS[i])
-        identity = 'persistent: true'
+    cfg = fixture_key_config(cfg, NSECS[i])
+    identity = 'persistent: true'
     cfg.write_text(f"""
 node:
   identity: {{{identity}}}
