@@ -78,6 +78,8 @@ through it:
 - `FipsNodeOutOfTree{Shared,Static}Test`: install the `fipsnode` component
   into a scratch prefix, build this directory through pkg-config, then run
   two processes.
+- `FipsNodeNetnsInteropTest`: opt-in and privileged. Kernel TCP through a
+  TUN-mode fipsd talks to this program, which runs unprivileged.
 
 ## Notes for hosts
 

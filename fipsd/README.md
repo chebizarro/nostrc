@@ -934,6 +934,11 @@ behind it are in
     through pkg-config alone, then run two unprivileged processes. Each
     side verifies the bytes it receives and the remote npub.
   - The in-process two-node ustack cases are `FipsdUstack*`.
+  - With `-DFIPSD_ENABLE_PRIVILEGED_TESTS=ON` (Linux),
+    `FipsNodeNetnsInteropTest` (label `privileged`) runs kernel TCP through
+    a TUN-mode fipsd, in a throwaway network namespace, in both directions
+    against the example running as the invoking user. It needs root or
+    passwordless `sudo -n` and is skipped without them.
 
 ## Peer owners (nostrc-9keoz.4)
 

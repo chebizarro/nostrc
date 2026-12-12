@@ -47,6 +47,9 @@ endforeach()
 #                                    install only the fipsnode component into a
 #                                    scratch prefix, build the example as its own
 #                                    project through pkg-config, run the pair
+#   FipsNodeNetnsInteropTest         (opt-in, privileged, Linux; nostrc-n64iq.10)
+#                                    kernel TCP through a TUN-mode fipsd in a
+#                                    throwaway netns <-> the example, unprivileged
 if(NOT WIN32)
   set(_fipsnode_example_dir "${CMAKE_CURRENT_LIST_DIR}/../examples/fipsnode")
   add_executable(fipsnode_exchange "${_fipsnode_example_dir}/exchange.c")
@@ -97,4 +100,18 @@ if(NOT WIN32)
   foreach(_name IN ITEMS FipsNodeOutOfTreeSharedTest FipsNodeOutOfTreeStaticTest)
     nostrc_describe_test(${_name} OWNER fipsd TARGETS fipsnode fipsnode_static fipsnode_two_process)
   endforeach()
+
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    option(FIPSD_ENABLE_PRIVILEGED_TESTS
+      "Register tests that need root (sudo -n): network namespaces and TUN devices" OFF)
+    if(FIPSD_ENABLE_PRIVILEGED_TESTS)
+      find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+      add_test(NAME FipsNodeNetnsInteropTest COMMAND "${Python3_EXECUTABLE}" -I
+        "${CMAKE_CURRENT_LIST_DIR}/fipsnode_netns_interop.py" $<TARGET_FILE:fipsd> $<TARGET_FILE:fipsnode_exchange>)
+      # 77: no root and no passwordless sudo, or no netns/TUN support.
+      set_tests_properties(FipsNodeNetnsInteropTest PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77
+        LABELS "fips;ipv6;node;ustack;fipsnode;tun;privileged")
+      nostrc_describe_test(FipsNodeNetnsInteropTest OWNER fipsd TARGETS fipsd fipsnode_exchange)
+    endif()
+  endif()
 endif()
