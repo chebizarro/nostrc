@@ -11,13 +11,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sodium.h>
 #include <arpa/inet.h>     /* on Windows the Winsock stand-ins (src/compat/win32) */
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #if defined(_WIN32)
-#include <afunix.h>
 #include <windows.h>
 #else
 #include <fcntl.h>
@@ -33,14 +31,13 @@
  * its own SIGPIPE disposition, which a library must not change), and Windows
  * has no SIGPIPE. Neither end is inherited by child processes.
  *   POSIX:   socketpair(AF_UNIX, SOCK_STREAM).
- *   Windows: with a host-supplied directory (fipsd_ustack_config.socket_dir),
- *            an AF_UNIX stream pair (Windows 10 1803+; overlapped I/O on
- *            libgo's completion port like any socket). Windows has no
- *            socketpair and its AF_UNIX has no abstract addresses (connect
- *            fails with 10022), so the listener binds a random name in that
- *            directory, removed as soon as the pair is connected. Without
- *            one, the loopback TCP pair: an embedded library writes no file
- *            outside the paths its host gave it (nostrc-n64iq.13).
+ *   Windows: the loopback TCP pair. Not AF_UNIX (nostrc-r3nqp): its streams
+ *            lose end-of-stream wakeups. A receive posted as the peer shuts
+ *            down, blocking or overlapped, can miss the shutdown and wait
+ *            forever (or out SO_RCVTIMEO) with the end of stream queued; about
+ *            1 stream in 200 on Windows 11 ARM64 with a bare pair, never on a
+ *            loopback TCP pair. Both ends post such receives: the application,
+ *            and pump up waiting for the application's end of stream.
  *   Either, when the above is unavailable: a loopback TCP pair (TCP_NODELAY),
  *   the accepted end checked against our own connecting socket. */
 static _Atomic bool force_loopback;
@@ -95,35 +92,9 @@ fail:
     { int e = sock_errno(); fipsd_socket_close(l); close_both(c, s); errno = e ? e : EIO; }
     return -1;
 }
-#if defined(_WIN32)
-static int local_pair(gof_socket_t sv[2], const char *dir)
+#if !defined(_WIN32)
+static int local_pair(gof_socket_t sv[2])
 {
-    struct sockaddr_un at = {.sun_family = AF_UNIX};
-    if (!dir) { errno = ENOENT; return -1; }
-    size_t n = strlen(dir);
-    const char *sep = n && (dir[n - 1] == '\\' || dir[n - 1] == '/') ? "" : "\\";
-    if (snprintf(at.sun_path, sizeof at.sun_path, "%s%sfipsd-%08x%08x.sock", dir, sep, randombytes_random(),
-                 randombytes_random()) >= (int)sizeof at.sun_path) { errno = ENAMETOOLONG; return -1; }
-    gof_socket_t l = socket(AF_UNIX, SOCK_STREAM, 0), c = GOF_INVALID_SOCKET, s = GOF_INVALID_SOCKET;
-    if (l == GOF_INVALID_SOCKET) return -1;
-    quiet(l);
-    bool bound = bind(l, (struct sockaddr *)&at, sizeof at) == 0;
-    if (bound && listen(l, 1) == 0 && (c = socket(AF_UNIX, SOCK_STREAM, 0)) != GOF_INVALID_SOCKET) {
-        quiet(c);
-        if (connect(c, (struct sockaddr *)&at, sizeof at) == 0) s = accept(l, NULL, NULL);
-    }
-    int e = sock_errno();
-    if (bound) (void)DeleteFileA(at.sun_path);
-    fipsd_socket_close(l);
-    if (s == GOF_INVALID_SOCKET) { fipsd_socket_close(c); errno = e ? e : EIO; return -1; }
-    quiet(s);
-    sv[0] = s; sv[1] = c;
-    return 0;
-}
-#else
-static int local_pair(gof_socket_t sv[2], const char *dir)
-{
-    (void)dir;   /* a socketpair has no name */
 #ifdef SOCK_CLOEXEC
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return -1;
 #else
@@ -133,17 +104,16 @@ static int local_pair(gof_socket_t sv[2], const char *dir)
     return 0;
 }
 #endif
-int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end, const char *dir, bool *probe)
+int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end, bool *probe)
 {
     gof_socket_t sv[2];
-    bool local = !atomic_load(&force_loopback) && local_pair(sv, dir) == 0;
-    if (!local && loopback_pair(sv) != 0) return -1;
 #if defined(_WIN32)
+    if (loopback_pair(sv) != 0) return -1;
     *probe = false;
 #else
+    bool local = !atomic_load(&force_loopback) && local_pair(sv) == 0;
+    if (!local && loopback_pair(sv) != 0) return -1;
     *probe = local;
-#endif
-#if !defined(_WIN32)
     if (gof_io_register_owned_fd(sv[0]) != 0) { int e = fipsd_io_errno(); close_both(sv[0], sv[1]); errno = e; return -1; }
 #endif
     *stack_end = sv[0]; *app_end = sv[1];
@@ -189,9 +159,7 @@ size_t ustack_stream_unread(gof_socket_t fd)
 /* A zero-length send fails with EPIPE once the other end of a POSIX
  * socketpair is closed or has shut down its reading side (Linux, macOS), and
  * succeeds after it only shut down its writing side. Nothing tells those
- * apart on a TCP pair (both are a FIN) or on Windows AF_UNIX (zero-length
- * sends succeed and WSAPoll reports POLLHUP for both), so those pairs report
- * *probe false. */
+ * apart on a TCP pair (both are a FIN), so those pairs report *probe false. */
 bool ustack_stream_app_gone(gof_socket_t fd)
 {
 #if defined(_WIN32)

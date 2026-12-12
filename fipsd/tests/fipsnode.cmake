@@ -1,7 +1,7 @@
 # libfipsnode through its public header only (nostrc-n64iq.7/.8), against the
 # shared library and against the static archive; shared by the POSIX suite
 # (CMakeLists.txt) and the Windows subset (windows.cmake). The pair scenario
-# spawns a second process and is POSIX only for now (Windows: nostrc-n64iq.11).
+# spawns a second process of the same executable.
 find_package(Threads REQUIRED)
 foreach(_variant IN ITEMS shared static)
   set(_target fipsnode_${_variant}_test)
@@ -23,11 +23,8 @@ foreach(_variant IN ITEMS shared static)
   string(SUBSTRING "${_variant}" 1 -1 _rest)
   set(_name "FipsNode${_first}${_rest}")
   add_test(NAME ${_name}ApiTest COMMAND ${_target} api)
-  set(_tests ${_name}ApiTest)
-  if(NOT WIN32)
-    add_test(NAME ${_name}PairTest COMMAND ${_target} pair)
-    list(APPEND _tests ${_name}PairTest)
-  endif()
+  add_test(NAME ${_name}PairTest COMMAND ${_target} pair)
+  set(_tests ${_name}ApiTest ${_name}PairTest)
   set_tests_properties(${_tests} PROPERTIES TIMEOUT 300 LABELS "fips;ipv6;node;ustack;fipsnode")
   if(WIN32 AND _variant STREQUAL "shared")
     # Windows has no RPATH: the loader finds libfipsnode.dll through PATH.
@@ -38,3 +35,18 @@ foreach(_variant IN ITEMS shared static)
     nostrc_describe_test(${_test} OWNER fipsd TARGETS ${_target})
   endforeach()
 endforeach()
+# A static host with its own libgo and libnostr ahead of the archive and its
+# own definition of an internal name: no duplicate symbols, no binding to the
+# host's copies (nostrc-n64iq.16; MinGW renames the internals).
+add_executable(fipsnode_static_host_test test_fipsnode_host.c)
+target_link_libraries(fipsnode_static_host_test PRIVATE nostrgo nostr fipsnode_static Threads::Threads)
+if(WIN32)
+  target_link_libraries(fipsnode_static_host_test PRIVATE ws2_32)
+endif()
+set_target_properties(fipsnode_static_host_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+apply_warnings(fipsnode_static_host_test)
+apply_sanitizers(fipsnode_static_host_test)
+add_dependencies(fipsd_tests fipsnode_static_host_test)
+add_test(NAME FipsNodeStaticHostTest COMMAND fipsnode_static_host_test)
+set_tests_properties(FipsNodeStaticHostTest PROPERTIES TIMEOUT 300 LABELS "fips;ipv6;node;ustack;fipsnode")
+nostrc_describe_test(FipsNodeStaticHostTest OWNER fipsd TARGETS fipsnode_static_host_test)
