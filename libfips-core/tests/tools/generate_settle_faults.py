@@ -37,7 +37,7 @@ def boundary(name):
         return 'alternative candidate-policy experiments; not production rules'
     if any('/' not in origin for origin in v['faults'][name]):
         return 'core mutation not yet ported'
-    return 'guard of the unported world/joint/legacy/comparison infrastructure'
+    return "guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep)"
 
 content = ['/* Generated inventory, not a coverage claim; see runtime mutation matrix. */',
            'static const struct {const char *name;bool supported;const char *boundary;} faults[]={']

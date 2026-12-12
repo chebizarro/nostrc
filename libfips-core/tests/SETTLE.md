@@ -160,8 +160,9 @@ literal false, and the archive contains no fault, parity or model symbols.
 `SETTLE-FAULTS.md` inventories all 181 upstream names and the C-local ones
 (`settle_fault_origins.json` `c_local`, each required to have a C site): `IndexStale` is structurally
 absent, because C derives its index; `AgedTieBreak` needs the alternative
-candidate policy; 51 guard only unported world/joint/legacy/comparison
-harnesses. Those refuse activation rather than being no-op toggles.
+candidate policy; 51 guard upstream's Rust oracle harness (world, joint,
+legacy and comparison), which the capture script's meta-sweep runs at the pin.
+Those refuse activation in C rather than being no-op toggles.
 
 `FIPS_ENABLE_FUZZERS=ON` adds `fips_fuzz_settle`, with the core instrumented
 with `-fsanitize=fuzzer-no-link`. The fuzzer drives bounded link/leg
@@ -257,8 +258,9 @@ there; its rekey and path machines are qualified by their own vectors
 
 ## Explorers (`FipsSettleExplore`, `tests/explore_settle.c`)
 
-These are C-local bounded explorers, written to qualify what the unported
-Rust explorers cover at the core boundary. They are not translations of
+These are C-local bounded explorers, written to qualify what the untranslated
+Rust explorers cover at the core boundary (the world replay checks every table
+operation those Rust explorers make). They are not translations of
 `tests/explore.rs` or `tests/joint/explore.rs`.
 
 - **Gates beside the model.** Every history up to depth 5 from 3 roots, plus
@@ -316,16 +318,26 @@ its own, the explorer kills 19 of the 128 mutations.
   claim (qtpj9) is made.
 - **IGNORED**: upstream `#[ignore]`s the test at the pin as a known defect of
   its own bundle model, so it runs nowhere upstream and has no oracle.
-- **MUTATION**: alternative candidate-policy sweeps and the 181-name
-  world/harness meta-sweep are not ported. The 128 applicable runtime guard
-  mutations are, with the complete fault inventory.
+- **MUTATION**: the two alternative candidate-policy tests run upstream's
+  `cfg(test)`-only candidate rules (`Table::under`), which neither upstream's
+  production nor its test-hooks build contains; porting them would extend the
+  frozen C API with non-production rules. Their production-rule table
+  operations are replayed by the world shards; their candidate tables are
+  counted and excluded. The 128 applicable runtime guard mutations are ported,
+  with the complete fault inventory.
+- **META**: the 181-name meta-sweep is run at the pin by
+  `capture-settle-worlds.sh` before every capture (181 rows, 2 rekey rows, 276
+  tests), so the Rust oracle harness the fixture comes from is itself
+  qualified. Its 51 harness guards mutate that harness, not the core.
 - **STRUCTURE**: `FipsSettleStructure` (`tests/tools/check_settle_structure.py
   --self-test`) is the C equivalent of upstream's source fences: file
   classification, the production archive list, the `FIPS_TEST_HOOKS` fence,
   core↔model include fences, no `default:` in core switches (C's
   wildcard-arm fence, with `-Wswitch`/`-Werror`), no setters, and no retired
-  `RekeySide`. Nine planted violations must each be caught. Only the
-  test-name↔guard listing, which serves the unported meta-sweep, remains.
+  `RekeySide`. Nine planted violations must each be caught. The
+  test-name↔guard listing scans upstream's Rust test names for the meta-sweep;
+  it passes at the pin in the capture run, and C's catalog drift check is
+  `generate_settle_faults.py --check`.
 
 Infrastructure helpers without test attributes are not counted as tests.
 Test-only replant/naming/drive helpers are not exposed. See the module README
@@ -544,8 +556,8 @@ Local VM/host evidence is not hosted CI acceptance.
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `both_late_dial_candidates_settle_a_late_second_dial_answered_in_the_other_order` (L57) | not ported | MUTATION (see boundary above) |
-| `the_aged_move_candidate_has_the_pending_a_dial_on_the_aged_link_leaves_adopted_and_every_rule_answers_the_rekey` (L74) | not ported | MUTATION (see boundary above) |
+| `both_late_dial_candidates_settle_a_late_second_dial_answered_in_the_other_order` (L57) | not ported | MUTATION: upstream's `cfg(test)`-only candidate rules (`Table::under`), which neither its production nor its test-hooks build contains; C runs the production rule. Its 12 candidate tables are not replayed; its 120 production-rule table operations are. |
+| `the_aged_move_candidate_has_the_pending_a_dial_on_the_aged_link_leaves_adopted_and_every_rule_answers_the_rekey` (L74) | not ported | MUTATION: upstream's `cfg(test)`-only candidate rules (`Table::under`), which neither its production nor its test-hooks build contains; C runs the production rule. Its 18 candidate tables are not replayed; its 119 production-rule table operations are. |
 
 ### `tests/cmp.rs`
 
@@ -565,7 +577,7 @@ Local VM/host evidence is not hosted CI acceptance.
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `every_guard_switch_turns_each_test_it_names_red_and_each_passes_with_none` (L2309) | not ported | Original 181-name world/guard meta-test not translated; the C-local `FipsSettleFaults` sweep kills all 128 implemented runtime mutations with unmutated controls (the explorers alone kill 19). Unsupported 51 harness guards, 1 candidate-policy name and the structurally absent cached-index mutation are explicitly inventoried. |
+| `every_guard_switch_turns_each_test_it_names_red_and_each_passes_with_none` (L2309) | not ported | META: `capture-settle-worlds.sh` runs it at the pin before capturing (181 rows, 2 rekey rows, 276 tests, every one red under its switch and green with none), qualifying the oracle harness it captures from; its 51 harness guards mutate that Rust harness, not the core. C: `FipsSettleFaults` kills all 128 core and 10 C-local mutations. |
 
 ### `tests/gates.rs`
 
@@ -800,7 +812,7 @@ Local VM/host evidence is not hosted CI acceptance.
 | `no_core_source_reaches_into_the_model_and_the_scan_finds_a_planted_path` (L182) | covered-by | `FipsSettleStructure` `fences`: no core source or header includes `model/` or `parity.h`; planted negative caught. |
 | `no_model_source_reaches_into_the_core_and_the_scan_finds_a_planted_path` (L259) | covered-by | `FipsSettleStructure` `fences`: the model includes no core settle header; planted negative caught. |
 | `every_core_and_model_source_file_is_scanned` (L281) | covered-by | `FipsSettleStructure` `classes`/`archive`: every settle file is classified, the production source list is exactly the core set; planted negatives caught. |
-| `every_settlement_test_is_named_by_a_switch_or_listed_and_the_scan_finds_a_planted_one` (L316) | not ported | STRUCTURE: the Rust test-name↔guard listing serves the 181-name meta-sweep, which is not ported (see `tests/faults.rs`). |
+| `every_settlement_test_is_named_by_a_switch_or_listed_and_the_scan_finds_a_planted_one` (L316) | not ported | STRUCTURE: scans upstream's Rust test names against the meta-sweep's guard listing; it passes at the pin in the capture run. C's catalog drift check is `generate_settle_faults.py --check`. |
 | `every_switch_has_a_row_and_the_scan_finds_a_row_removed` (L384) | covered-by | `generate_settle_faults.py --check` (run by `FipsSettleFaults`): every catalog name has its `SETTLE-FAULTS.md` row and data entry; drift fails. |
 | `no_joint_source_defines_a_setter_and_the_scan_finds_a_planted_one` (L434) | not ported | HARNESS: fences the Rust joint harness sources, which C does not port (the harness runs upstream as the oracle); it passes at the pin in the capture run. |
 | `no_joint_source_allows_a_wildcard_arm_and_the_scan_finds_a_planted_one` (L458) | not ported | HARNESS: fences the Rust joint harness sources, which C does not port (the harness runs upstream as the oracle); it passes at the pin in the capture run. |

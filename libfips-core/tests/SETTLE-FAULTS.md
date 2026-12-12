@@ -132,60 +132,60 @@ Unsupported names refuse activation, rather than silently doing nothing.
 | `CapLifted` | table.c | `table.rs` |
 | `AnswerBeforeAdmit` | table.c | `table.rs` |
 | `CapNotCounted` | table.c | `table.rs` |
-| `FlightByHash` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/world.rs` |
-| `FrameOpensAny` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/world.rs` |
-| `NoHeartbeat` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/party.rs` |
-| `ReplyNewConn` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/world.rs` |
-| `EofDropped` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/world.rs` |
-| `BleSecondConn` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/world.rs` |
-| `SendAtDial` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/world.rs` |
-| `DelayUnbounded` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/world.rs` |
-| `ConnectRefusedSilent` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/world.rs` |
-| `RefusedConnKept` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/party.rs`, `tests/legacy/maint.rs`, `tests/legacy/master.rs`, `tests/party.rs` |
-| `ReplacedConnKept` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/party.rs`, `tests/party.rs` |
-| `ShapeBlind` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/world.rs` |
-| `ShapeLoose` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/world.rs` |
-| `ExemptByPath` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/oracle.rs` |
-| `RightLinkOff` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/oracle.rs` |
-| `RightLinkPairOnly` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/oracle.rs` |
-| `RightLinkNoDirection` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/oracle.rs` |
-| `OneSessionNoSplit` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/oracle.rs` |
-| `OneSessionNoPending` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/oracle.rs` |
-| `OneSessionNoFresh` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/oracle.rs` |
-| `ClassifiedNoRefusal` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/shadow.rs` |
-| `ResyncKeepsAll` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/shadow.rs` |
-| `PacketStamp` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/party.rs` |
+| `FlightByHash` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/world.rs` |
+| `FrameOpensAny` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/world.rs` |
+| `NoHeartbeat` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/party.rs` |
+| `ReplyNewConn` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/world.rs` |
+| `EofDropped` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/world.rs` |
+| `BleSecondConn` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/world.rs` |
+| `SendAtDial` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/world.rs` |
+| `DelayUnbounded` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/world.rs` |
+| `ConnectRefusedSilent` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/world.rs` |
+| `RefusedConnKept` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/party.rs`, `tests/legacy/maint.rs`, `tests/legacy/master.rs`, `tests/party.rs` |
+| `ReplacedConnKept` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/party.rs`, `tests/party.rs` |
+| `ShapeBlind` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/world.rs` |
+| `ShapeLoose` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/world.rs` |
+| `ExemptByPath` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/oracle.rs` |
+| `RightLinkOff` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/oracle.rs` |
+| `RightLinkPairOnly` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/oracle.rs` |
+| `RightLinkNoDirection` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/oracle.rs` |
+| `OneSessionNoSplit` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/oracle.rs` |
+| `OneSessionNoPending` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/oracle.rs` |
+| `OneSessionNoFresh` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/oracle.rs` |
+| `ClassifiedNoRefusal` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/shadow.rs` |
+| `ResyncKeepsAll` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/shadow.rs` |
+| `PacketStamp` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/party.rs` |
 | `StoredByBytes` | table.c | `table.rs` |
 | `StoredAnswersAny` | table.c | `table.rs` |
-| `YieldKept` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/shadow.rs` |
-| `RekeyOutlivesPeer` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/shadow.rs` |
-| `PreviousUnheard` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/shadow.rs` |
-| `ReachablePeeks` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/party.rs` |
-| `NoShrink` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/sim.rs` |
-| `RecordedCompared` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/shadow.rs` |
-| `FrameCutoverMissed` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/shadow.rs` |
-| `CandidateHoldsNothing` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/party.rs` |
+| `YieldKept` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/shadow.rs` |
+| `RekeyOutlivesPeer` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/shadow.rs` |
+| `PreviousUnheard` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/shadow.rs` |
+| `ReachablePeeks` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/party.rs` |
+| `NoShrink` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/sim.rs` |
+| `RecordedCompared` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/shadow.rs` |
+| `FrameCutoverMissed` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/shadow.rs` |
+| `CandidateHoldsNothing` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/party.rs` |
 | `AgedTieBreak` | alternative candidate-policy experiments; not production rules | `table.rs` |
-| `WireByNumber` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/world.rs` |
+| `WireByNumber` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/world.rs` |
 | `MoveBuildsFresh` | join.c | `join.rs` |
-| `RenewSkipped` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/machines.rs` |
-| `ModeIgnored` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/machines.rs` |
-| `ReplaceDropped` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/route.rs` |
-| `PathsUnmirrored` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/route.rs` |
-| `RestartDropped` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/route.rs` |
-| `KeyFromView` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/machines.rs` |
-| `KeyOmitsBundle` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/machines.rs` |
-| `HeardFeedDropped` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/feeds.rs` |
-| `ArrivalIgnored` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/mod.rs` |
-| `ProvenCompared` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/shadow.rs` |
-| `RedialCompared` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/shadow.rs` |
-| `RedialUnnoted` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/drive.rs`, `tests/joint/party.rs`, `tests/legacy/master.rs` |
-| `ReopenedCompared` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/shadow.rs` |
-| `MoveBuildsStale` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/machines.rs` |
-| `ReplaceKeepsMachine` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/party.rs` |
-| `LeaseForgotten` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/party.rs` |
-| `CloseSkipped` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/party.rs` |
-| `OrphanKept` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/route.rs` |
+| `RenewSkipped` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/machines.rs` |
+| `ModeIgnored` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/machines.rs` |
+| `ReplaceDropped` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/route.rs` |
+| `PathsUnmirrored` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/route.rs` |
+| `RestartDropped` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/route.rs` |
+| `KeyFromView` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/machines.rs` |
+| `KeyOmitsBundle` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/machines.rs` |
+| `HeardFeedDropped` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/feeds.rs` |
+| `ArrivalIgnored` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/mod.rs` |
+| `ProvenCompared` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/shadow.rs` |
+| `RedialCompared` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/shadow.rs` |
+| `RedialUnnoted` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/drive.rs`, `tests/joint/party.rs`, `tests/legacy/master.rs` |
+| `ReopenedCompared` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/shadow.rs` |
+| `MoveBuildsStale` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/machines.rs` |
+| `ReplaceKeepsMachine` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/party.rs` |
+| `LeaseForgotten` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/party.rs` |
+| `CloseSkipped` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/party.rs` |
+| `OrphanKept` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/route.rs` |
 | `BackoffDoubles` | params.c | `params.rs` |
 | `FirstResendAtInterval` | legs.c | `legs.rs` |
 | `OriginIgnored` | legs.c | `legs.rs` |
@@ -194,7 +194,7 @@ Unsupported names refuse activation, rather than silently doing nothing.
 | `UnsendableCloses` | table.c | `table.rs` |
 | `TeardownIgnoresKeep` | table.c | `table.rs` |
 | `UnpinOwnOnly` | table.c | `table.rs` |
-| `TimerNever` | guard of the unported world/joint/legacy/comparison infrastructure | `tests/joint/party.rs` |
+| `TimerNever` | guard of upstream's Rust oracle harness (run at the pin by capture-settle-worlds.sh's meta-sweep) | `tests/joint/party.rs` |
 | `RetiredEpochForgotten` | table.c | C-local: a committed epoch change remembers no retired epoch |
 | `RetiredEpochIgnored` | table.c | C-local: Msg1 ignores retired epochs |
 | `RetiredRefusesUnheld` | table.c | C-local: the memory also refuses a peer that is not held |
