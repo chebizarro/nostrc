@@ -417,7 +417,7 @@ void hs_peering_overlay(handlers *h, const fips_peer_identity *peer, uint64_t cr
     if (outcome == FIPSD_OVERLAY_REFUSED_BUDGET || outcome == FIPSD_OVERLAY_REFUSED_NOT_RUNNING) {
         if (feedback && feedback->reoffer) { p->reoffer = *feedback; p->reoffer_wanted = true; }
     }
-    if (feedback && feedback->outcome) feedback->outcome(feedback->user, peer, outcome);
+    if (feedback && feedback->outcome) feedback->outcome(feedback->user, peer, feedback->event_id, outcome);
 }
 /* Event-driven re-offer: after a refusal for budget or before the node ran,
  * the first dispatcher pass that finds the node running with overlay room

@@ -30,7 +30,7 @@ typedef struct {
     uintptr_t connection;
     bool live, success, mismatch;
     NostrEvent *event;
-    char peer[65], reason[FIPSD_NOSTR_REASON_MAX + 1];
+    char peer[65], event_id[65], reason[FIPSD_NOSTR_REASON_MAX + 1];
     fipsd_nostr_traversal *signal;
 } message;
 typedef struct {
@@ -213,6 +213,7 @@ static bool cache(fipsd_nostr_runtime *r, const NostrEvent *e, bool deliver, boo
     if (!p->advert) return false;
     p->delivered = false;
     *p->advert = a; p->advert->created_at = p->created = created; p->expires = expires; memcpy(p->id, e->id, 65);
+    memcpy(p->advert->event_id, e->id, 65);
     if (r->driver.advert_cached) r->driver.advert_cached(r->driver.user, p->key, live);
     /* History is cached first. EOSE publishes its catch-up candidates; live
      * events can produce effects immediately. Cache replacement is idempotent. */
@@ -771,7 +772,7 @@ static void process(fipsd_nostr_runtime *r, message *m)
         /* Only an author the node took counts as delivered; a refused one
          * stays cached and undelivered for the next catch-up or re-offer. */
         peer_slot *p = peer(r, m->peer, false);
-        if (p && p->advert) {
+        if (p && p->advert && !strcmp(p->id, m->event_id)) {
             if (m->success) p->delivered = true;
             else FIPSD_DEBUG("nostr", "advert from %.16s not taken by the node: %s", m->peer, m->reason);
         }
@@ -1041,10 +1042,11 @@ bool fipsd_nostr_runtime_session_finished(fipsd_nostr_runtime *r, const char *id
     message *m = new_message(FINISH); if (m) memcpy(m->reason, id, strlen(id) + 1); return command(r, m);
 }
 
-bool fipsd_nostr_runtime_overlay_result(fipsd_nostr_runtime *r, const char *key, bool accepted, const char *reason)
+bool fipsd_nostr_runtime_overlay_result(fipsd_nostr_runtime *r, const char *key, const char *event_id, bool accepted, const char *reason)
 {
+    if (!key_valid(event_id)) return false;
     message *m = peer_command(OVERLAY, key);
-    if (m) { m->success = accepted; snprintf(m->reason, sizeof m->reason, "%s", reason ? reason : ""); }
+    if (m) { memcpy(m->event_id, event_id, 65); m->success = accepted; snprintf(m->reason, sizeof m->reason, "%s", reason ? reason : ""); }
     return command(r, m);
 }
 bool fipsd_nostr_runtime_reoffer(fipsd_nostr_runtime *r, size_t limit)

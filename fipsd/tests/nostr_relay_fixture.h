@@ -9,6 +9,8 @@ fixture *fixture_start(void);
 const char *fixture_url(fixture *, size_t index);
 void fixture_call(fixture *, operation, int relay, const char *json);
 void fixture_destroy(fixture *);
+/* Barrier for the first one-result refetch REQ seen at this relay. */
+void fixture_wait_refetch_req(fixture *, size_t index);
 /* Every accepted EVENT of `kind` by `author` (x-only hex) at relay `index`,
  * replaceable ones included (stored on each publish): how many, and the last
  * as JSON (owned; NULL when none). Ordered after every earlier OK it sent. */

@@ -214,30 +214,42 @@ static void nip11_ladder(fips_identity *me)
 static bool pending_dial(void *user, const char *key, const fipsd_nostr_advert *a, bool sweep)
 {
     observer *o = user; CHECK(a->endpoint_count == 1 && a->created_at); atomic_fetch_add(&o->dials, 1);
-    notify(o, DIAL, true, sweep, key); return false; /* handed to the node, not yet taken */
+    (void)key; notify(o, DIAL, true, sweep, a->event_id); return false; /* handed to the node, not yet taken */
 }
 static void overlay_feedback(fips_identity *me, fips_identity *them)
 {
-    fixture *f = fixture_start();
+    fixture *f = fixture_start(); fixture_call(f, HOLD_EOSE, 1, NULL);
     char key[65]; fips_xonly_pubkey pk = fips_identity_pubkey(them); sodium_bin2hex(key, sizeof key, pk.bytes, 32);
     char *old = advert(them, now_ms() / 1000 - 10, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, SEED, -1, old); free(old);
-    char yaml[1024]; snprintf(yaml, sizeof yaml, "node:\n  rendezvous:\n    nostr:\n      enabled: true\n      policy: open\n      advertise: false\n      advert_relays: ['%s']\n      dm_relays: ['%s']\n", fixture_url(f, 0), fixture_url(f, 0));
+    char yaml[1024]; snprintf(yaml, sizeof yaml, "node:\n  rendezvous:\n    nostr:\n      enabled: true\n      policy: open\n      advertise: false\n      advert_relays: ['%s', '%s']\n      dm_relays: ['%s']\n", fixture_url(f, 0), fixture_url(f, 1), fixture_url(f, 0));
     fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(config);
     observer o = {.notices = go_channel_create(256)};
     fipsd_rendezvous_driver driver = {.user = &o, .dial_candidate = pending_dial, .local_advert = local,
-        .boundary = boundary, .publish_result = published, .refetch_result = fetched};
+        .advert_cached = cached, .boundary = boundary, .publish_result = published, .refetch_result = fetched};
     fipsd_nostr_runtime *r = fipsd_nostr_runtime_create(config, me, NULL, driver); CHECK(r); fipsd_config_free(config);
     fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.handle_signals = false; rc.workers = 2;
     fipsd_runtime *host = fipsd_runtime_create(&rc); CHECK(host);
     CHECK(fipsd_runtime_register(host, fipsd_nostr_runtime_subsystem(r)) == 0 && fipsd_runtime_start(host) == 0);
-    CHECK(wait_text(&o, DIAL, 1, key).ok);                 /* EOSE catch-up: the startup sweep */
-    CHECK(fipsd_nostr_runtime_overlay_result(r, key, false, "no overlay budget"));
+    notice first = wait_notice(&o, DIAL, 1); CHECK(first.ok && strlen(first.text) == 64);
+    CHECK(!wait_notice(&o, CACHED, -1).ok); /* E1 from history */
+    CHECK(fipsd_nostr_runtime_overlay_result(r, key, first.text, false, "no overlay budget"));
     CHECK(fipsd_nostr_runtime_reoffer(r, 1));
-    CHECK(wait_text(&o, DIAL, 0, key).ok);                 /* re-offered, not as a sweep */
-    CHECK(fipsd_nostr_runtime_overlay_result(r, key, true, "enqueued"));
+    CHECK(wait_text(&o, DIAL, 0, first.text).ok);
+
+    char *newer = advert(them, now_ms() / 1000, FIPSD_NOSTR_IDENTIFIER);
+    fixture_call(f, INJECT, 1, newer); free(newer);
+    CHECK(!wait_notice(&o, CACHED, -1).ok); /* E2 arrives before relay 1's EOSE */
+    CHECK(atomic_load(&o.dials) == 2);
+    CHECK(fipsd_nostr_runtime_overlay_result(r, key, first.text, true, "enqueued late"));
+    CHECK(fipsd_nostr_runtime_refetch(r, key)); /* FIFO after the obsolete ACK */
+    fixture_wait_refetch_req(f, 1);
+    fixture_call(f, RELEASE_EOSE, 1, NULL);
+    notice second = wait_notice(&o, DIAL, -1); CHECK(second.ok && strcmp(second.text, first.text));
+    CHECK(wait_notice(&o, FETCHED, -1).value == FIPSD_REFETCH_SAME_ADVERT);
+    CHECK(fipsd_nostr_runtime_overlay_result(r, key, second.text, true, "enqueued"));
     CHECK(fipsd_nostr_runtime_reoffer(r, 1));
     CHECK(fipsd_nostr_runtime_refetch(r, key)); (void)wait_notice(&o, FETCHED, -1); /* FIFO barrier */
-    CHECK(atomic_load(&o.dials) == 2);                     /* delivered: not offered again */
+    CHECK(atomic_load(&o.dials) == 3);
     fipsd_runtime_shutdown(host); CHECK(fipsd_runtime_run(host) == FIPSD_RUN_OK);
     fipsd_runtime_destroy(host); fipsd_nostr_runtime_destroy(r); fixture_destroy(f);
     void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);

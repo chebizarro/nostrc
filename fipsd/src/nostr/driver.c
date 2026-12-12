@@ -47,12 +47,12 @@ bool fipsd_nostr_node_driver_admits(const fipsd_nostr_endpoint *e, bool held)
 /* The node's answer to an open-discovery advert, on its dispatcher fiber:
  * forwarded to the rendezvous actor's mailbox, never blocking. A lost answer
  * leaves the advert undelivered, so the next catch-up offers it again. */
-static void overlay_outcome(void *user, const fips_peer_identity *author, fipsd_node_overlay_outcome o)
+static void overlay_outcome(void *user, const fips_peer_identity *author, const char *event_id, fipsd_node_overlay_outcome o)
 {
     fipsd_nostr_node_driver *d = user;
     char hex[65];
     sodium_bin2hex(hex, sizeof hex, author->pubkey.bytes, sizeof author->pubkey.bytes);
-    if (!d->adverts || !fipsd_nostr_runtime_overlay_result(d->adverts->runtime, hex,
+    if (!d->adverts || !fipsd_nostr_runtime_overlay_result(d->adverts->runtime, hex, event_id,
             fipsd_node_overlay_accepted(o), fipsd_node_overlay_outcome_name(o)))
         FIPSD_DEBUG("nostr", "advert from %.16s: overlay answer not delivered (rendezvous mailbox full)", hex);
 }
@@ -111,6 +111,7 @@ static bool dial(void *user, const char *hex, const fipsd_nostr_advert *advert, 
     }
     if (opens) {
         fipsd_node_overlay_feedback feedback = {.user = d, .outcome = overlay_outcome, .reoffer = overlay_reoffer};
+        memcpy(feedback.event_id, advert->event_id, sizeof feedback.event_id);
         if (fipsd_node_handlers_overlay_advert(d->handlers, &peer, advert->created_at, sweep, open, opens, &feedback))
             FIPSD_DEBUG("nostr", "advert from %.16s: node mailbox full, offered again at the next catch-up", hex);
     }
