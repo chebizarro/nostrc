@@ -108,6 +108,7 @@ void gof_sched_get_rebalance_params(int *enable, int *threshold, int *interval_m
 
 /* Internal: configure number of netpollers. Set function is only effective before gof_sched_init. */
 void gof_sched_set_npollers_preinit(int n);
+void gof_sched_set_nworkers_preinit(int n);
 int  gof_sched_get_npollers_value(void);
 
 /* Internal: affinity toggle */

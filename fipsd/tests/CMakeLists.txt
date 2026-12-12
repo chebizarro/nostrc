@@ -1115,3 +1115,6 @@ if(NOT DEFINED FIPSD_ENABLE_BLE OR FIPSD_ENABLE_BLE)
   set_tests_properties(FipsdBleAgentTest PROPERTIES TIMEOUT 300 LABELS "fips;transport" ENVIRONMENT "FIPSD_WORKERS=2")
   nostrc_describe_test(FipsdBleAgentTest OWNER fipsd TARGETS fipsd_ble_agent_test)
 endif()
+
+# libfipsnode, the embedded node library (nostrc-n64iq.7/.8). The same in windows.cmake.
+include("${CMAKE_CURRENT_LIST_DIR}/fipsnode.cmake")

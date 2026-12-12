@@ -335,12 +335,17 @@ fipsd_ustack_listener *fipsd_ustack_listen(fipsd_ustack *st, const fips_ipv6_add
 }
 uint16_t fipsd_ustack_listener_port(const fipsd_ustack_listener *l) { return l ? l->port : 0; }
 gof_socket_t fipsd_ustack_accept(fipsd_ustack_listener *l, fips_ipv6_address *remote, unsigned timeout_ms)
+{ return fipsd_ustack_accept_until(l, remote, timeout_ms, NULL); }
+gof_socket_t fipsd_ustack_accept_until(fipsd_ustack_listener *l, fips_ipv6_address *remote, unsigned timeout_ms,
+                                       GoChannel *cancel)
 {
     if (!l) { errno = EINVAL; return GOF_INVALID_SOCKET; }
-    void *v = NULL, *d = NULL;
+    void *v = NULL, *d = NULL, *c = NULL;
     if (go_channel_try_receive(l->accepted, &v) != 0 || !v) {
-        GoSelectCase cases[] = {{GO_SELECT_RECEIVE, l->accepted, NULL, &v}, {GO_SELECT_RECEIVE, l->st->done, NULL, &d}};
-        int i = timeout_ms ? go_select_timeout(cases, 2, timeout_ms).selected_case : go_select(cases, 2);
+        GoSelectCase cases[] = {{GO_SELECT_RECEIVE, l->accepted, NULL, &v}, {GO_SELECT_RECEIVE, l->st->done, NULL, &d},
+                                {GO_SELECT_RECEIVE, cancel, NULL, &c}};
+        size_t n = cancel ? 3 : 2;
+        int i = timeout_ms ? go_select_timeout(cases, n, timeout_ms).selected_case : go_select(cases, n);
         if (i != 0 || !v) { errno = i < 0 ? ETIMEDOUT : ECANCELED; return GOF_INVALID_SOCKET; }
     }
     ustack_accepted *a = v;

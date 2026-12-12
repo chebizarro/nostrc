@@ -37,6 +37,11 @@ fipsd_config *fipsd_config_load(const char *path, fipsd_config_log *log);
 /* Low to high priority, missing files skipped. Explicit load never skips. */
 fipsd_config *fipsd_config_load_paths(const char *const *paths, size_t count,
                                     fipsd_config_log *log);
+/* In-memory layers, low to high priority, overlaid as load_paths overlays
+ * files (an embedded host's YAML plus its own overrides); like parse, it
+ * accepts a configuration that configures nothing. */
+fipsd_config *fipsd_config_parse_layers(const char *const *yaml, const size_t *len, size_t count,
+                                        fipsd_config_log *log);
 void fipsd_config_free(void *config);
 /* Owned absolute search paths, low to high priority. NULL on allocation/path
  * failure; free each entry and the array with search_paths_free. */

@@ -1,0 +1,315 @@
+#ifndef FIPS_NODE_H
+#define FIPS_NODE_H
+/* libfipsnode: an embedded FIPS node (nostrc-n64iq.7/.8).
+ *
+ * A FIPS mesh node that runs inside the host's process with no daemon, no TUN
+ * device and no privilege. It is built from the same sources as fipsd (the
+ * node, its transports, the Nostr rendezvous and mDNS when configured), with
+ * the IPv6 shim on an in-process packet pipe and a userspace TCP stack behind
+ * it. Streams are ordinary connected SOCK_STREAM descriptors carrying TCP over
+ * the node's fd00::/8 address, so they interoperate with TUN-mode fipsd peers
+ * and a host can hand them to OpenSSL's SSL_set_fd() unchanged.
+ *
+ * Link with pkg-config: `pkg-config --cflags --libs libfipsnode` (shared) or
+ * `pkg-config --cflags --libs libfipsnode-static` (static archive; it defines
+ * FIPS_NODE_STATIC).
+ *
+ * Conventions
+ *   - Handles are opaque. Structures the library fills (fips_node_status,
+ *     fips_peer_status, fips_event) are fixed-size: later versions only give
+ *     meaning to their reserved space, so their size never changes.
+ *   - Every function that can fail returns 0 or a positive errno value (as
+ *     pthreads does); it does not rely on the caller's errno. Results come
+ *     back through out-parameters, which are left untouched on failure unless
+ *     documented otherwise.
+ *   - Strings are NUL-terminated UTF-8; npubs are NIP-19 bech32 public keys
+ *     ("npub1..."), at most FIPS_NPUB_MAX bytes including the NUL.
+ *
+ * Process model
+ *   One node per process at a time: the fiber scheduler and the userspace TCP
+ *   stack are process-wide. fips_node_create() fails with EBUSY while another
+ *   node exists; once that one is destroyed a new one may be created. A node
+ *   starts at most once; to run again, destroy it and create a new one.
+ *   The library runs the node on threads it owns: a runtime thread created by
+ *   fips_node_start() and the fiber scheduler's workers, which it starts from
+ *   that thread with every asynchronous signal blocked (POSIX), so the host's
+ *   signal handling is unaffected. It installs no signal handlers, does not
+ *   modify the environment, and ignores fipsd's FIPSD_WORKERS/GOF_NWORKERS
+ *   variables. The scheduler and the stack are private to the library (their
+ *   symbols are not exported), so a host that uses libgo itself runs its own,
+ *   unaffected by the node's start and stop.
+ *
+ * Embedding rules
+ *   No TUN, no control or native API socket, no DNS responder, no privilege
+ *   drop, no umask change, no configuration reload. The library writes no files. It logs only
+ *   through the host's callback (none: logging is discarded) and ignores the
+ *   configuration's log file. It reads files only under the host's state
+ *   directory (fips_node_config_set_state_dir): the peer ACL files peers.allow,
+ *   peers.deny and hosts.
+ *
+ * Thread safety
+ *   Every function may be called from any thread, except that
+ *   fips_node_destroy() and fips_listener_close() must not race other calls on
+ *   the same handle (other than the documented wake-up of a blocked
+ *   fips_stream_accept()), and no function may be called from the log
+ *   callback. A fips_node_config is not synchronised: build it on one thread. */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(_WIN32)
+#  if defined(FIPS_NODE_BUILDING)
+#    define FIPS_NODE_API __declspec(dllexport)
+#  elif defined(FIPS_NODE_STATIC)
+#    define FIPS_NODE_API
+#  else
+#    define FIPS_NODE_API __declspec(dllimport)
+#  endif
+#elif defined(__GNUC__) || defined(__clang__)
+#  define FIPS_NODE_API __attribute__((visibility("default")))
+#else
+#  define FIPS_NODE_API
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The interface version this header describes. It increases whenever a
+ * function or a meaning is added; fips_node_abi_version() reports the
+ * library's. A library serves every header with a version up to its own. */
+#define FIPS_NODE_ABI_VERSION 1u
+FIPS_NODE_API unsigned fips_node_abi_version(void);
+/* The library's release, e.g. "0.1.1". */
+FIPS_NODE_API const char *fips_node_version(void);
+
+#define FIPS_NPUB_MAX 64u
+
+/* A stream or wake-up descriptor: an int on POSIX, a SOCKET on Windows. */
+#if defined(_WIN32)
+typedef uintptr_t fips_socket_t;
+#  define FIPS_INVALID_SOCKET (~(fips_socket_t)0)
+#else
+typedef int fips_socket_t;
+#  define FIPS_INVALID_SOCKET (-1)
+#endif
+
+typedef struct fips_node fips_node;
+typedef struct fips_node_config fips_node_config;
+typedef struct fips_listener fips_listener;
+
+/* ---- configuration ---------------------------------------------------- */
+
+typedef enum fips_log_level {
+    FIPS_LOG_ERROR = 0,
+    FIPS_LOG_WARN = 1,
+    FIPS_LOG_INFO = 2,
+    FIPS_LOG_DEBUG = 3,
+    FIPS_LOG_TRACE = 4
+} fips_log_level;
+/* One record: `module` names the subsystem ("node", "udp", "ustack", ...),
+ * `message` is the text without a timestamp or newline. Called from the
+ * library's threads, one record at a time; keep it short and do not call into
+ * the library from it. */
+typedef void (*fips_log_fn)(void *ctx, fips_log_level level, const char *module, const char *message);
+
+/* ENOMEM, EINVAL (NULL). */
+FIPS_NODE_API int fips_node_config_new(fips_node_config **out);
+/* Wipes the secret key it may hold. NULL is a no-op. */
+FIPS_NODE_API void fips_node_config_free(fips_node_config *config);
+/* The node configuration in fipsd's YAML: node.identity, transports, peers,
+ * node.rendezvous (nostr, lan), node.buffers and so on. Copied; `len` 0 means
+ * strlen(yaml). The tun, dns, node.control and node.native_api sections and
+ * node.log_file are ignored. Parsed by fips_node_create(). EINVAL (NULL), ENOMEM. */
+FIPS_NODE_API int fips_node_config_set_yaml(fips_node_config *config, const char *yaml, size_t len);
+/* The node's identity as a 32-byte secp256k1 secret key; overrides
+ * node.identity.nsec in the YAML. Copied, and wiped on free. Without a key
+ * and without node.identity.nsec the node gets a fresh ephemeral identity at
+ * start. EINVAL (NULL). */
+FIPS_NODE_API int fips_node_config_set_secret_key(fips_node_config *config, const uint8_t key[32]);
+/* The only directory the library reads files from (see "Embedding rules").
+ * NULL (the default): none, and no peer ACL applies. Copied. EINVAL, ENOMEM. */
+FIPS_NODE_API int fips_node_config_set_state_dir(fips_node_config *config, const char *path);
+/* Log records up to `max_level` go to `fn` (NULL: discarded, the default).
+ * EINVAL (NULL config, level out of range). */
+FIPS_NODE_API int fips_node_config_set_log(fips_node_config *config, fips_log_fn fn, void *ctx,
+                                           fips_log_level max_level);
+/* Fiber scheduler workers; 0 (the default): the number of online CPUs. Only
+ * the first scheduler start in a process sizes it. EINVAL (negative or above
+ * 64). */
+FIPS_NODE_API int fips_node_config_set_workers(fips_node_config *config, int workers);
+/* The graceful stop's bounds in milliseconds (0: the default):
+ *   quiesce_ms: how long fips_node_stop() waits for the streams' data in
+ *     flight to be delivered and acknowledged before resetting what remains
+ *     (default 5000);
+ *   grace_ms: how long it then waits for the node's own fibers to finish
+ *     (default 5000). EINVAL (NULL). */
+FIPS_NODE_API int fips_node_config_set_stop_bounds(fips_node_config *config, unsigned quiesce_ms,
+                                                   unsigned grace_ms);
+
+/* ---- lifecycle -------------------------------------------------------- */
+
+/* Builds a node from `config` (which the caller still owns and may free
+ * afterwards). The configuration is parsed and validated here; on EINVAL a
+ * description goes into `error` when `error_len` is not 0. Errors: EINVAL (no
+ * configuration, invalid YAML or values), EBUSY (another node exists in this
+ * process), ENOMEM, EIO (a node piece could not be built; see the log). */
+FIPS_NODE_API int fips_node_create(const fips_node_config *config, fips_node **out,
+                                   char *error, size_t error_len);
+/* Starts the node and returns once it runs (its identity is loaded, the
+ * transports are bound or failed, configured peers are being dialled) or its
+ * start failed. Errors: EALREADY (started before), EIO (start-up failed: the
+ * node is FAILED; see the log), EAGAIN or ENOMEM (no runtime thread). */
+FIPS_NODE_API int fips_node_start(fips_node *node);
+
+#define FIPS_NODE_STOP_GRACEFUL 0u   /* quiesce streams, then disconnect from peers */
+#define FIPS_NODE_STOP_IMMEDIATE 1u  /* reset streams and stop at once */
+/* Stops a running node and joins its runtime thread. Afterwards every stream
+ * descriptor the library gave out reads end of stream (writes fail with
+ * EPIPE); the host still closes them. A node that is not running is left as
+ * it is (0). Not from the library's own threads (the log callback). EINVAL. */
+FIPS_NODE_API int fips_node_stop(fips_node *node, unsigned flags);
+/* Stops the node gracefully if it runs, closes its listeners and the event
+ * descriptor and frees everything. NULL is a no-op. */
+FIPS_NODE_API void fips_node_destroy(fips_node *node);
+
+/* ---- status ----------------------------------------------------------- */
+
+typedef enum fips_node_state {
+    FIPS_NODE_CREATED = 0,
+    FIPS_NODE_STARTING = 1,
+    FIPS_NODE_RUNNING = 2,    /* every configured piece is up */
+    FIPS_NODE_DEGRADED = 3,   /* running without one or more configured pieces (a transport) */
+    FIPS_NODE_STOPPING = 4,
+    FIPS_NODE_STOPPED = 5,
+    FIPS_NODE_FAILED = 6      /* start-up failed */
+} fips_node_state;
+
+typedef struct fips_node_status {
+    fips_node_state state;
+    /* The node's identity: known from create when the configuration names it
+     * (a secret key or node.identity.nsec), otherwise once it runs; until
+     * then `npub` is empty and `ipv6` zero. */
+    char npub[FIPS_NPUB_MAX];
+    uint8_t ipv6[16];          /* its fd00::/8 address */
+    uint32_t peers;            /* authenticated direct links to peers */
+    uint32_t sessions;         /* established end-to-end sessions */
+    uint32_t streams;          /* stream descriptor pairs the stack holds open */
+    uint32_t reserved[16];
+} fips_node_status;
+/* EINVAL (NULL). */
+FIPS_NODE_API int fips_node_status_get(fips_node *node, fips_node_status *out);
+
+typedef struct fips_peer_status {
+    bool configured;     /* listed under peers: in the configuration */
+    bool link_up;        /* an authenticated direct link to it */
+    bool link_usable;    /* ... heard from recently (fipsd's connectivity "connected" or "stale") */
+    bool session_up;     /* an established end-to-end session (direct or routed) */
+    /* Streams to it can flow now: an established session, or a usable direct
+     * link (the session then forms on the first packet). */
+    bool route_usable;
+    uint16_t path_mtu;   /* the path MTU learned toward it; 0: none yet */
+    uint8_t ipv6[16];    /* its fd00::/8 address (always filled) */
+    uint32_t reserved[16];
+} fips_peer_status;
+/* The node's current view of `npub`; a peer it knows nothing about reports
+ * all false. EINVAL (NULL, or not a valid npub). */
+FIPS_NODE_API int fips_node_peer_status(fips_node *node, const char *npub, fips_peer_status *out);
+
+/* ---- events ----------------------------------------------------------- */
+
+typedef enum fips_event_kind {
+    FIPS_EVENT_STARTED = 1,          /* the node runs; value 1 when degraded */
+    FIPS_EVENT_STOPPED = 2,          /* the runtime ended; value 0, or EIO when start-up failed */
+    FIPS_EVENT_PEER_UP = 3,          /* a direct link to the peer is up */
+    FIPS_EVENT_PEER_DOWN = 4,        /* ... is gone */
+    FIPS_EVENT_SESSION_UP = 5,       /* an end-to-end session with the peer is established */
+    FIPS_EVENT_SESSION_DOWN = 6,     /* ... is gone */
+    FIPS_EVENT_PATH_MTU = 7,         /* the path MTU toward the peer is value (0: released) */
+    FIPS_EVENT_HANDSHAKE_FAILED = 8, /* a link handshake with the peer failed */
+    /* Events were lost (value: how many) because the event queue, or the
+     * library's own queue of the node's notices behind it, was full; re-read
+     * the status of whatever the host tracks. Queued after the events that
+     * did fit, before any later one. */
+    FIPS_EVENT_OVERFLOW = 9
+} fips_event_kind;
+
+typedef struct fips_event {
+    fips_event_kind kind;
+    uint32_t value;
+    /* The peer, for peer events: its npub when the node knows the key behind
+     * the address (it does for linked and session peers), else empty; the
+     * fd00::/8 address is always filled. Zero for node events. */
+    char npub[FIPS_NPUB_MAX];
+    uint8_t ipv6[16];
+    uint32_t reserved[8];
+} fips_event;
+
+/* A descriptor that is readable while events are queued, for poll, epoll,
+ * kqueue or a GLib source (on Windows a SOCKET for WSAPoll or
+ * WSAEventSelect). Owned by the node and valid until fips_node_destroy();
+ * only wait on it (do not read, write or close it). Level-triggered: it stays
+ * readable until fips_node_next_event() has taken the last queued event.
+ * Valid from create, so a host can watch it before starting. */
+FIPS_NODE_API int fips_node_event_fd(fips_node *node, fips_socket_t *out);
+/* Takes the oldest queued event without blocking: 0, or EAGAIN when none is
+ * queued. Events are hints in order of occurrence; the status functions
+ * report the state. */
+FIPS_NODE_API int fips_node_next_event(fips_node *node, fips_event *out);
+
+/* ---- streams ---------------------------------------------------------- */
+/* TCP over FIPS IPv6 (fd00::/8), byte-identical to a TUN-mode fipsd's, so
+ * either end may be a TUN-mode peer. Every descriptor returned is an ordinary
+ * connected SOCK_STREAM descriptor (one end of a local stream pair) owned by
+ * the caller, not inherited by child processes, usable with read/write/send/
+ * recv/poll and SSL_set_fd(). Notes:
+ *   - A reset by the peer reads as end of stream (writes fail with EPIPE): a
+ *     local pair cannot carry ECONNRESET.
+ *   - The library never raises SIGPIPE; the host's own writes on Linux need
+ *     MSG_NOSIGNAL or its own SIGPIPE disposition (SO_NOSIGPIPE is set where
+ *     it exists).
+ *   - On macOS do not block in recv() under SO_RCVTIMEO on these descriptors:
+ *     the kernel can miss an end of stream signalled while the call goes to
+ *     sleep and keep it asleep for the whole timeout (reproduced on macOS 27
+ *     with a bare socketpair). Wait in poll()/kqueue, or block without a
+ *     timeout.
+ *   - Closing the descriptor closes the connection (FIN after the bytes
+ *     written); a graceful fips_node_stop() delivers what was written first.
+ *   - timeout_ms 0 waits without a bound of its own (TCP's SYN retries, or
+ *     the node's stop, end it). */
+
+/* Connects to `port` on the node `npub`. The node learns the peer's key for
+ * the session; the peer need not be configured when the mesh can route to
+ * it. Errors: EINVAL, ENETDOWN (the node is not running), ECONNREFUSED
+ * (nothing listens there), ETIMEDOUT, EHOSTUNREACH, ECANCELED (the node
+ * stopped meanwhile), EAGAIN (the node's command queue was full), ENOMEM. */
+FIPS_NODE_API int fips_stream_connect(fips_node *node, const char *npub, uint16_t port,
+                                      unsigned timeout_ms, fips_socket_t *out);
+/* Listens on `port` (0: an ephemeral port) of the node's address. Errors:
+ * EINVAL, ENETDOWN (not running), EADDRINUSE, ECANCELED, ENOMEM. */
+FIPS_NODE_API int fips_stream_listen(fips_node *node, uint16_t port, fips_listener **out);
+/* The port listened on; 0 for NULL. */
+FIPS_NODE_API uint16_t fips_listener_port(const fips_listener *listener);
+/* Readable while a connection waits to be accepted, and once the listener can
+ * accept nothing more (the node stopped), so a waiting host wakes. Owned by
+ * the listener; only wait on it. EINVAL. */
+FIPS_NODE_API int fips_listener_fd(fips_listener *listener, fips_socket_t *out);
+/* The next inbound connection, waiting up to timeout_ms (0: until one
+ * arrives or the listener closes). Also reports the remote's npub (empty when
+ * the node cannot name it) and fd00::/8 address when those pointers are not
+ * NULL; the npub is the authenticated identity of the session the connection
+ * arrived on. One accepting caller at a time. Errors: ETIMEDOUT, ECANCELED
+ * (the listener was closed, or the node stopped), EBUSY (another caller is
+ * accepting), EINVAL. */
+FIPS_NODE_API int fips_stream_accept(fips_listener *listener, unsigned timeout_ms, fips_socket_t *out,
+                                     char npub[FIPS_NPUB_MAX], uint8_t ipv6[16]);
+/* Stops listening and frees the listener; connections not yet accepted are
+ * closed. May be called while another thread waits in fips_stream_accept()
+ * on it: that call returns ECANCELED, and close returns after it has. NULL is
+ * a no-op. Listeners left open are closed by fips_node_destroy(). */
+FIPS_NODE_API void fips_listener_close(fips_listener *listener);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

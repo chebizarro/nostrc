@@ -517,10 +517,11 @@ static int env_int(const char *name)
 
 static void size_scheduler(fipsd_runtime *rt)
 {
-    int workers = env_int("FIPSD_WORKERS");
+    bool env = !rt->cfg.ignore_worker_env;
+    int workers = env ? env_int("FIPSD_WORKERS") : 0;
     if (workers <= 0)
         workers = rt->cfg.workers;
-    if (workers <= 0)
+    if (workers <= 0 && env)
         workers = env_int("GOF_NWORKERS");
     if (workers <= 0) {
 #if defined(_WIN32)
@@ -532,15 +533,9 @@ static void size_scheduler(fipsd_runtime *rt)
     }
     if (workers > 64)
         workers = 64;
-    /* The scheduler reads its worker count from this variable in gof_init();
-     * we are single-threaded here, so setenv() is safe. */
-    char buf[16];
-    snprintf(buf, sizeof(buf), "%d", workers);
-#if defined(_WIN32)
-    _putenv_s("GOF_NWORKERS", buf);
-#else
-    setenv("GOF_NWORKERS", buf, 1);
-#endif
+    /* Applied at the scheduler's first initialization, without setenv(): an
+     * embedding host's other threads may be using the environment. */
+    (void)gof_set_nworkers(workers); /* -1 once the scheduler is initialized */
 
     int pollers = rt->cfg.pollers;
     if (pollers <= 0) {
@@ -605,7 +600,7 @@ int fipsd_runtime_start(fipsd_runtime *rt)
     if (!rt || atomic_load(&rt->state) != STATE_CREATED)
         return -1;
     size_scheduler(rt);
-    gof_init(0); /* reads GOF_NWORKERS set above; a no-op if already initialized */
+    gof_init(0); /* sized by gof_set_nworkers() above; a no-op if already initialized */
     if (start_signal_fiber(rt) != 0)
         return -1;
     if (gof_start_background(0) != 0) {

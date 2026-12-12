@@ -150,6 +150,16 @@ int gof_set_npollers(int n) {
   return 0;
 }
 
+int gof_set_nworkers(int n) {
+  if (n < 1 || n > 64) return -1;
+  if (gof_sched_is_initialized()) {
+    /* must be set before scheduler initialization */
+    return -1;
+  }
+  gof_sched_set_nworkers_preinit(n);
+  return 0;
+}
+
 int gof_get_npollers(void) {
   /* If not initialized yet, returns preset or default value. */
   return gof_sched_get_npollers_value();

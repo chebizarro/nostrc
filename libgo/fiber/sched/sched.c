@@ -80,6 +80,7 @@ static struct {
   /* One or more poller threads */
   pthread_t *poller_threads;
   int        npollers;
+  int        nworkers_preset;   /* gof_set_nworkers(); 0: GOF_NWORKERS */
   int        poll_partition_enable; /* GOF_POLL_PARTITION=1 to route wakeups to partitioned workers */
   int        bootstrapped; /* only worker0 drains inject until set */
   int        idle_cursor; /* S.mu: rotate untargeted notifications across idle workers */
@@ -556,7 +557,7 @@ void gof_sched_init(size_t default_stack_bytes) {
   atomic_store(&S.inject_drains, 0);
   /* Determine number of workers */
   const char *env = getenv("GOF_NWORKERS");
-  int n = env ? atoi(env) : 1;
+  int n = S.nworkers_preset > 0 ? S.nworkers_preset : (env ? atoi(env) : 1);
   if (n < 1) n = 1;
   if (n > 64) n = 64;
   S.nworkers = n;
@@ -615,6 +616,11 @@ void gof_sched_init(size_t default_stack_bytes) {
 
 int gof_sched_is_initialized(void) {
   return S.initialized;
+}
+
+void gof_sched_set_nworkers_preinit(int n) {
+  if (S.initialized) return; /* no-op after init */
+  S.nworkers_preset = n;
 }
 
 void gof_sched_set_npollers_preinit(int n) {

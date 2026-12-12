@@ -45,6 +45,7 @@ typedef struct fipsd_ipv6_shim_config {
     fipsd_node_handlers *handlers;    /* datagrams out; notices in */
     GoChannel *notices;               /* NULL: fipsd_node_handlers_notices(handlers) */
     GoChannel *passthrough;           /* notices the shim does not consume (owned by that consumer); NULL frees them */
+    bool passthrough_control_only;    /* .passthrough gets no datagrams (a consumer of the node's events only) */
     uint16_t payload_limit;           /* node-wide seed; 0: the limit of the default 1357-byte transport */
     size_t host_queue;                /* node.buffers.host_channel; 0: 4096 (ahead of the pipe's own depth) */
     size_t path_capacity, key_capacity;
@@ -54,6 +55,7 @@ typedef struct fipsd_ipv6_shim_config {
 typedef struct fipsd_ipv6_shim_counters {
     uint64_t read, hairpinned, off_mesh, unreachable, too_big, forwarded, fragments, send_refused;
     uint64_t delivered, undeliverable, written, write_errors, clamped_out, clamped_in, passed_through, path_updates, host_drops;
+    uint64_t passthrough_drops;       /* notices freed because .passthrough was full */
 } fipsd_ipv6_shim_counters;
 /* NULL with errno EINVAL (no handlers, neither or both of .tun/.pipe, .pipe
  * without .node), EBUSY (the pipe serves another shim) or ENOMEM. */

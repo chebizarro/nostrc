@@ -344,6 +344,13 @@ GO_FIBER_API int  gof_get_affinity_enabled(void);
 GO_FIBER_API int  gof_set_npollers(int n);
 /** Returns the configured number of pollers (>=1). */
 GO_FIBER_API int  gof_get_npollers(void);
+/**
+ * @brief Number of scheduler workers, 1..64, set before scheduler init. It
+ * takes precedence over GOF_NWORKERS, so an embedder can size the scheduler
+ * without setenv(), which races every other thread's environment access.
+ * @return 0 on success, -1 if called after scheduler initialization or invalid n.
+ */
+GO_FIBER_API int  gof_set_nworkers(int n);
 
 /** Weak trace hooks (no-op by default); attributes best-effort across compilers.
  * on_block reports a committed I/O park on its worker; on_unblock reports an
