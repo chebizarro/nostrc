@@ -338,7 +338,8 @@ compares `fips_node_status.npub` with a running daemon's `show_status`.
 **Windows.** The userspace-TCP path does not use the native datagram API, which is Unix-only
 (`native/api_unsupported.c`). libgo fibers do run on Windows (`gof_read`/`gof_write` over IOCP, sockets only), and
 lwIP is portable. The pieces still needed on Windows are the application-facing descriptor pair: no `socketpair()`,
-so use `AF_UNIX SOCK_STREAM` (Windows 10 1803+) or a loopback TCP pair, returned as `SOCKET`. Also not covered:
+so use a loopback TCP pair, returned as `SOCKET` (not `AF_UNIX SOCK_STREAM`: its streams lose end-of-stream
+wakeups, nostrc-r3nqp). Also not covered:
 `SO_NOSIGPIPE`/`MSG_NOSIGNAL` equivalents, and a Windows build of the spike, which this spike did not run.
 Position: expected to work; not yet demonstrated. Tracked as a bead below and in md-yqcl.6.
 

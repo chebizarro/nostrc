@@ -1,19 +1,20 @@
-# cmake -DSHARED=<libfipsnode.so|dylib> -DCC=<compiler> -DAPPLE= -DWIN32= -DTEMPLATE=<pc.in> -DOUTPUT=<pc>
-#       -P FipsNodePcLibs.cmake
+# cmake -DSHARED=<libfipsnode.so|dylib|dll> -DCC=<compiler> -DOBJDUMP= -DAPPLE= -DWIN32= -DTEMPLATE=<pc.in>
+#       -DOUTPUT=<pc> -P FipsNodePcLibs.cmake
 # The static .pc's libraries are the shared library's own dependencies: both
 # link the same archive members, and the shared link keeps only the
-# libraries it uses (--as-needed, -dead_strip_dylibs). Those must all be
-# system libraries: an in-tree shared library (@rpath, libnostr-json) would
-# be a library the installed tree does not provide.
+# libraries it uses (--as-needed, -dead_strip_dylibs; a DLL imports only
+# what it calls). Those must all be system libraries: an in-tree shared
+# library (@rpath, libnostr-json) would be a library the installed tree does
+# not provide.
 # A -P script starts with every policy unset: the project's, for if(TRUE).
 cmake_minimum_required(VERSION 3.22)
 set(_libs "")
 
 # The -l name for a library file name stem ("yaml-0.2", "glib-2.0.0",
-# "sodium.23"): the shortest prefix, cut at a '.' or '-', that a linker finds
-# as lib<name>.<suffix> in one of `dirs`; with no dirs, the stem without its
-# trailing version numbers.
-function(link_name stem suffix dirs out)
+# "sodium.23", "crypto-4-arm64"): the shortest prefix, cut at a '.' or '-',
+# that a linker finds as lib<name>.<suffix> (one of `suffixes`) in one of
+# `dirs`; with no dirs, the stem without its trailing version numbers.
+function(link_name stem suffixes dirs out)
   string(REGEX REPLACE "([.-][0-9]+)+$" "" _bare "${stem}")
   if(NOT dirs)
     set(${out} "${_bare}" PARENT_SCOPE)
@@ -23,9 +24,11 @@ function(link_name stem suffix dirs out)
   set(_candidate "${stem}")
   while(TRUE)
     foreach(_d IN LISTS dirs)
-      if(EXISTS "${_d}/lib${_candidate}.${suffix}")
-        set(_best "${_candidate}")
-      endif()
+      foreach(_s IN LISTS suffixes)
+        if(_d AND EXISTS "${_d}/lib${_candidate}.${_s}")
+          set(_best "${_candidate}")
+        endif()
+      endforeach()
     endforeach()
     if(NOT _candidate MATCHES "^(.+)[.-][^.-]*$")
       break()
@@ -69,7 +72,35 @@ if(APPLE)
       endif()
     endif()
   endforeach()
-elseif(NOT WIN32)
+elseif(WIN32)
+  # The DLLs it imports from, as -l names the MinGW linker finds as import
+  # (or static) libraries; the C runtime and kernel32 come with every link.
+  execute_process(COMMAND "${OBJDUMP}" -p "${SHARED}" OUTPUT_VARIABLE _out RESULT_VARIABLE _rc)
+  if(NOT _rc EQUAL 0)
+    message(FATAL_ERROR "${OBJDUMP} -p ${SHARED} failed")
+  endif()
+  execute_process(COMMAND "${CC}" -print-search-dirs OUTPUT_VARIABLE _search)
+  set(_dirs "")
+  if(_search MATCHES "libraries: =([^\r\n]*)")
+    set(_dirs "${CMAKE_MATCH_1}")   # ';'-separated on Windows: already a list
+  endif()
+  string(REGEX MATCHALL "DLL Name: [^\r\n]+" _imports "${_out}")
+  foreach(_entry IN LISTS _imports)
+    string(REGEX REPLACE "^DLL Name: " "" _dll "${_entry}")
+    string(STRIP "${_dll}" _dll)
+    string(TOLOWER "${_dll}" _lower)
+    if(_lower MATCHES "^(api-ms-win-|kernel32\\.dll$|ucrtbase|msvcr|libclang_rt|libc\\+\\+|libunwind|libgcc_s)")
+      continue()
+    endif()
+    if(_lower MATCHES "^libnostr-json")
+      message(FATAL_ERROR "libfipsnode depends on in-tree ${_dll}")
+    endif()
+    string(REGEX REPLACE "\\.dll$" "" _stem "${_lower}")
+    string(REGEX REPLACE "^lib" "" _stem "${_stem}")
+    link_name("${_stem}" "dll.a;a" "${_dirs}" _l)
+    list(APPEND _libs "-l${_l}")
+  endforeach()
+else()
   execute_process(COMMAND readelf -d "${SHARED}" OUTPUT_VARIABLE _out RESULT_VARIABLE _rc)
   if(NOT _rc EQUAL 0)
     message(FATAL_ERROR "readelf -d ${SHARED} failed")

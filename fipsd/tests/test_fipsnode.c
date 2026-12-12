@@ -7,11 +7,14 @@
  *         userspace stack, the shim hairpins it back) accepted through the
  *         listener's descriptor with the remote npub, accept woken by
  *         close and by stop, start-once, and a new node after destroy.
- *   pair  (POSIX) two nodes in two processes over UDP 127.0.0.1: the child
- *         dials the parent; the parent learns the child's npub from its
- *         PEER_UP event, checks the peer status, connects by npub and
- *         exchanges 1 MiB both ways; the child checks the npub its accept
- *         reports. (The out-of-tree pkg-config variant is nostrc-n64iq.9.) */
+ *   pair  two nodes in two processes over UDP 127.0.0.1: the child dials
+ *         the parent; the parent learns the child's npub from its PEER_UP
+ *         event, checks the peer status, connects by npub and exchanges
+ *         1 MiB both ways; the child checks the npub its accept reports. The
+ *         child says its listener is up over a loopback TCP connection to
+ *         the parent. On Windows too (nostrc-n64iq.11): libgo's completion
+ *         port, lwIP, the loopback TCP stream pairs. (The out-of-tree
+ *         pkg-config variant is nostrc-n64iq.9.) */
 #if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE 1
@@ -25,6 +28,7 @@
 #if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #define POLL WSAPoll
 #define CLOSE_SOCKET closesocket
 #else
@@ -329,23 +333,102 @@ static void scenario_api(void)
     puts("libfipsnode api: ok");
 }
 
-#if !defined(_WIN32)
 #define PAIR_PORT 7000
 #define PAIR_BYTES (1u << 20)
 
 static int free_udp_port(void)
 {
-    int s = socket(AF_INET, SOCK_DGRAM, 0);
-    CHECK(s >= 0);
+    fips_socket_t s = (fips_socket_t)socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(s != FIPS_INVALID_SOCKET);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     socklen_t len = sizeof a;
     CHECK(bind(s, (struct sockaddr *)&a, sizeof a) == 0 && getsockname(s, (struct sockaddr *)&a, &len) == 0);
-    close(s);
+    CLOSE_SOCKET(s);
     return ntohs(a.sin_port);
 }
 
+/* The child's "listening" signal: one byte over a loopback TCP connection
+ * to the parent's listener, whose port the child gets as an argument. */
+static fips_socket_t ready_listen(char port[16])
+{
+    fips_socket_t l = (fips_socket_t)socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(l != FIPS_INVALID_SOCKET);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof a;
+    CHECK(bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, 1) == 0 &&
+          getsockname(l, (struct sockaddr *)&a, &len) == 0);
+    snprintf(port, 16, "%u", (unsigned)ntohs(a.sin_port));
+    return l;
+}
+static void ready_signal(const char *port)
+{
+    fips_socket_t s = (fips_socket_t)socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(s != FIPS_INVALID_SOCKET);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                            .sin_port = htons((uint16_t)atoi(port))};
+    CHECK(connect(s, (struct sockaddr *)&a, sizeof a) == 0 && send_all(s, (const uint8_t *)"L", 1) == 0);
+    CLOSE_SOCKET(s);
+}
+static void ready_wait(fips_socket_t l)
+{
+    CHECK(readable(l, WAIT_MS));
+    fips_socket_t s = (fips_socket_t)accept(l, NULL, NULL);
+    CHECK(s != FIPS_INVALID_SOCKET);
+    uint8_t byte = 0;
+    CHECK(recv_some(s, &byte, 1) == 1 && byte == 'L');
+    CLOSE_SOCKET(s);
+    CLOSE_SOCKET(l);
+}
+
+/* This executable again, with argv; `keep_out` is closed in the child. */
+#if defined(_WIN32)
+typedef HANDLE child_t;
+static child_t child_spawn(char *const argv[], fips_socket_t keep_out)
+{
+    (void)keep_out;   /* nothing is inherited */
+    char self[MAX_PATH], cmd[1024];
+    DWORD n = GetModuleFileNameA(NULL, self, sizeof self);
+    CHECK(n > 0 && n < sizeof self);
+    size_t off = (size_t)snprintf(cmd, sizeof cmd, "\"%s\"", self);
+    for (size_t i = 1; argv[i]; ++i) {   /* no argument holds a quote */
+        CHECK(off < sizeof cmd);
+        off += (size_t)snprintf(cmd + off, sizeof cmd - off, " \"%s\"", argv[i]);
+    }
+    CHECK(off < sizeof cmd);
+    STARTUPINFOA si = {.cb = sizeof si};
+    PROCESS_INFORMATION pi;
+    CHECK(CreateProcessA(self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+static bool child_ok(child_t c)
+{
+    DWORD code = 1;
+    bool ok = WaitForSingleObject(c, INFINITE) == WAIT_OBJECT_0 && GetExitCodeProcess(c, &code) && code == 0;
+    CloseHandle(c);
+    return ok;
+}
+#else
+typedef pid_t child_t;
+static child_t child_spawn(char *const argv[], fips_socket_t keep_out)
+{
+    extern char **environ;
+    posix_spawn_file_actions_t actions;
+    pid_t child;
+    CHECK(posix_spawn_file_actions_init(&actions) == 0 && posix_spawn_file_actions_addclose(&actions, keep_out) == 0);
+    CHECK(posix_spawn(&child, argv[0], &actions, NULL, argv, environ) == 0);
+    posix_spawn_file_actions_destroy(&actions);
+    return child;
+}
+static bool child_ok(child_t c)
+{
+    int status = 0;
+    return waitpid(c, &status, 0) == c && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+#endif
+
 /* The child: dials the parent, accepts one stream, checks its npub, echoes. */
-static int pair_child(const char *parent_npub, const char *parent_port, const char *ready_fd)
+static int pair_child(const char *parent_npub, const char *parent_port, const char *ready_port)
 {
     who = "child";
     char yaml[1024];
@@ -363,9 +446,7 @@ static int pair_child(const char *parent_npub, const char *parent_port, const ch
     fips_listener *l = NULL;
     OK(fips_stream_listen(n, PAIR_PORT, &l));
     /* The node dialled the parent during start; tell it the listener is up. */
-    int ready = atoi(ready_fd);
-    CHECK(write(ready, "L", 1) == 1);
-    close(ready);
+    ready_signal(ready_port);
     fips_peer_status ps;
     OK(fips_node_peer_status(n, parent_npub, &ps));
     CHECK(ps.configured);
@@ -380,7 +461,7 @@ static int pair_child(const char *parent_npub, const char *parent_port, const ch
     shut_wr(s);
     /* Hold the descriptor until the parent has read the echo and closed. */
     CHECK(recv_some(s, in, 1) == 0);
-    close(s);
+    CLOSE_SOCKET(s);
     fips_listener_close(l);
     fips_node_destroy(n);
     puts("libfipsnode pair child: ok");
@@ -418,19 +499,11 @@ static void scenario_pair(const char *self)
     OK(fips_node_start(n));
     (void)await_event(n, FIPS_EVENT_STARTED, NULL);
 
-    int ready[2];
-    CHECK(pipe(ready) == 0);
     char port_arg[16], ready_arg[16];
+    fips_socket_t ready = ready_listen(ready_arg);
     snprintf(port_arg, sizeof port_arg, "%d", port);
-    snprintf(ready_arg, sizeof ready_arg, "%d", ready[1]);
     char *argv[] = {(char *)self, "pair-child", st.npub, port_arg, ready_arg, NULL};
-    pid_t child;
-    extern char **environ;
-    posix_spawn_file_actions_t actions;
-    CHECK(posix_spawn_file_actions_init(&actions) == 0 && posix_spawn_file_actions_addclose(&actions, ready[0]) == 0);
-    CHECK(posix_spawn(&child, self, &actions, NULL, argv, environ) == 0);
-    posix_spawn_file_actions_destroy(&actions);
-    close(ready[1]);
+    child_t child = child_spawn(argv, ready);
 
     /* The child's npub, from the event its link raises. */
     fips_event e = await_event(n, FIPS_EVENT_PEER_UP, NULL);
@@ -444,9 +517,7 @@ static void scenario_pair(const char *self)
     CHECK(st.peers >= 1);
 
     /* Once the child says it listens, a refused connect is a bug: no retry. */
-    char byte = 0;
-    CHECK(readable(ready[0], WAIT_MS) && read(ready[0], &byte, 1) == 1 && byte == 'L');
-    close(ready[0]);
+    ready_wait(ready);
     fips_socket_t s;
     OK(fips_stream_connect(n, peer, PAIR_PORT, WAIT_MS, &s));
     reader rd = {.fd = s};
@@ -461,13 +532,11 @@ static void scenario_pair(const char *self)
     CHECK(pthread_join(t, NULL) == 0 && !rd.bad && rd.got == PAIR_BYTES);
     OK(fips_node_peer_status(n, peer, &ps));
     CHECK(ps.session_up && ps.route_usable);
-    close(s);
-    int status = 0;
-    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CLOSE_SOCKET(s);
+    CHECK(child_ok(child));
     fips_node_destroy(n);
     puts("libfipsnode pair: ok");
 }
-#endif
 
 int main(int argc, char **argv)
 {
@@ -480,10 +549,8 @@ int main(int argc, char **argv)
 #endif
     const char *mode = argc > 1 ? argv[1] : "api";
     if (!strcmp(mode, "api")) { scenario_api(); return 0; }
-#if !defined(_WIN32)
     if (!strcmp(mode, "pair")) { scenario_pair(argv[0]); return 0; }
     if (!strcmp(mode, "pair-child") && argc == 5) return pair_child(argv[2], argv[3], argv[4]);
-#endif
     fprintf(stderr, "usage: %s [api|pair]\n", argv[0]);
     return 2;
 }
