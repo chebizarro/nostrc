@@ -12,23 +12,8 @@
 #include "privilege.h"
 #include "runtime.h"
 #include "service.h"
-#include "node/context.h"
-#include "node/handlers/handlers.h"
-#include "node/lifecycle/drain.h"
-#include "tun/lifecycle.h"
-#include "tun/status.h"
-#include "ipv6/shim.h"
-#include <fips/proto/framing.h>
-#include "native/api.h"
+#include "assembly.h"
 #include "dns/service.h"
-#include "transport/udp/udp.h"
-#include "transport/ethernet/ethernet.h"
-#include "transport/tcp/tcp.h"
-#include "transport/tor/tor.h"
-#include "transport/nym/nym.h"
-#include "transport/ble/ble.h"
-#include "nostr/runtime.h"
-#include "mdns/mdns.h"
 
 #define MODULE "main"
 
@@ -153,80 +138,19 @@ static int run_daemon(const fipsd_options *in, const fipsd_daemon_hooks *hooks, 
     fipsd_config_service service;
     fipsd_config_service_init(&service, snapshots, opts.config_path, log, log_file);
 
-    /* Protocol handlers run on the node's dispatcher fiber (nostrc-9keoz.6);
-     * the control provider reads their published snapshots. */
-    fipsd_node_handlers_config handlers_config;
-    fipsd_node_handlers_config_default(&handlers_config);
-    fipsd_node_handlers *handlers = fipsd_node_handlers_create(&handlers_config);
-    fipsd_node_options node_options = {0};
-    if (handlers) fipsd_node_handlers_install(handlers, &node_options);
-    /* Graceful drain (nostrc-qtpj9.9): the shutdown Disconnect at drain entry. */
-    if (handlers && !node_options.drain) node_options.drain = fipsd_lifecycle_drain_via_handlers;
-    fipsd_node *node = handlers ? fipsd_node_create(snapshots, &node_options) : NULL;
-    fipsd_transport *udp[FIPSD_TRANSPORT_MAX] = {0};
-    size_t udp_count = 0;
-    bool udp_ok = node && fipsd_udp_register_config(fipsd_node_transports(node), config, udp, &udp_count) == 0;
-    fipsd_transport *tcp[FIPSD_TRANSPORT_MAX] = {0};
-    size_t tcp_count = 0;
-    fipsd_transport *ethernet[FIPSD_TRANSPORT_MAX] = {0};
-    size_t ethernet_count = 0;
-    bool ethernet_ok = udp_ok && fipsd_ethernet_register_config(fipsd_node_transports(node), config, ethernet, &ethernet_count) == 0;
-    bool tcp_ok = ethernet_ok && fipsd_tcp_register_config(fipsd_node_transports(node), config, tcp, &tcp_count) == 0;
-    /* Proxied stream owners (nostrc-gfi8h.4): Tor always, Nym when built in. */
-    fipsd_transport *tor[FIPSD_TRANSPORT_MAX] = {0}, *nym[FIPSD_TRANSPORT_MAX] = {0};
-    size_t tor_count = 0, nym_count = 0;
-    bool tor_ok = tcp_ok && fipsd_tor_register_config(fipsd_node_transports(node), config, tor, &tor_count) == 0;
-    bool nym_ok = tor_ok && fipsd_nym_register_config(fipsd_node_transports(node), config, nym, &nym_count) == 0;
-    /* BLE (nostrc-gfi8h.6.1) over this build's platform backend; without one a
-     * configured instance is ignored with a warning, as upstream. */
-    fipsd_transport *ble[FIPSD_TRANSPORT_MAX] = {0};
-    size_t ble_count = 0;
-    bool ble_ok = nym_ok && fipsd_ble_register_config(fipsd_node_transports(node), config, ble, &ble_count) == 0;
-    /* Asking for the subsystem seals the transport registry. */
-    fipsd_subsystem *node_subsystem = udp_ok ? fipsd_node_subsystem(node) : NULL;
+    /* The node itself (handlers, node, transports, TUN and IPv6 shim, native
+     * API, rendezvous), shared with the embedded node library (assembly.h).
+     * What follows around it is the daemon's own. */
+    fipsd_assembly *assembly = fipsd_assembly_create(config, snapshots);
+    fipsd_node_handlers *handlers = fipsd_assembly_handlers(assembly);
     fipsd_control_service control;
-    fipsd_control_provider provider = handlers ? fipsd_node_handlers_provider(handlers) : (fipsd_control_provider){0};
-    bool tun_enabled = fipsd_config_bool(fipsd_config_get(config, "tun.enabled"));
-    fipsd_tun_config tun_config = {
-        .name = fipsd_config_string(fipsd_config_get(config, "tun.name")),
-        .mtu = (uint16_t)fipsd_config_uint(fipsd_config_get(config, "tun.mtu")),
-        .transport_mtu = fipsd_tun_transport_mtu(config)};
-    fipsd_tun *tun = tun_enabled ? fipsd_tun_create(&tun_config, NULL, NULL) : NULL;
-    fipsd_tun_service tun_service;
-    fipsd_ipv6_shim *shim = NULL;
-    if (tun) {
-        fipsd_tun_service_init(&tun_service, tun, node);
-        provider = fipsd_tun_provider(tun, provider);
-        /* The packet adapter between the device's frames and the node's
-         * sessions (nostrc-9nxwk.2); seeded with the configured transport
-         * budget, the device's own MTU input. */
-        uint32_t budget = tun_config.transport_mtu > UINT16_MAX ? UINT16_MAX : tun_config.transport_mtu;
-        fipsd_ipv6_shim_config shim_config = {.tun = tun, .handlers = handlers,
-            .payload_limit = fips_framing_payload_limit((uint16_t)budget),
-            .host_queue = (size_t)fipsd_config_uint(fipsd_config_get(config, "node.buffers.host_channel")),
-            .firewall_scope_check = true};
-        shim = fipsd_ipv6_shim_create(&shim_config);
-        if (shim) fipsd_tun_service_set_shim(&tun_service, shim);
-    }
-    /* Native datagram API (nostrc-9nxwk.4): off by default; layers its
-     * flows and listeners onto the control snapshot for show_native_flows. */
-    bool native_enabled = fipsd_config_bool(fipsd_config_get(config, "node.native_api.enabled"));
-    fipsd_native_api *native = native_enabled && node && handlers ? fipsd_native_api_create(snapshots, node, handlers) : NULL;
-    if (native) provider = fipsd_native_api_provider(native, provider);
+    fipsd_control_provider provider = fipsd_assembly_provider(assembly);
     /* The .fips DNS responder (nostrc-9nxwk.3): on by default; it reads the
      * TUN's mesh side at start, so it registers after the TUN service. */
     bool dns_enabled = fipsd_config_bool(fipsd_config_get(config, "dns.enabled"));
-    fipsd_dns_service *dns = dns_enabled && handlers ? fipsd_dns_service_create(snapshots, handlers, tun) : NULL;
+    fipsd_dns_service *dns = dns_enabled && handlers ? fipsd_dns_service_create(snapshots, handlers, fipsd_assembly_tun(assembly)) : NULL;
     fipsd_control_service_init(&control, snapshots, handlers ? &provider : NULL);
     bool control_enabled = fipsd_config_bool(fipsd_config_get(config, "node.control.enabled"));
-    bool nostr_enabled = fipsd_config_bool(fipsd_config_get(config, "node.rendezvous.nostr.enabled"));
-    fipsd_nostr_node_driver nostr_driver;
-    fipsd_nostr_runtime *rendezvous = nostr_enabled && node ? fipsd_nostr_runtime_create(config, NULL,
-        fipsd_node_get_context(node), fipsd_nostr_node_driver_init(&nostr_driver,
-            fipsd_node_get_context(node), handlers, fipsd_node_transports(node))) : NULL;
-    /* mDNS LAN rendezvous (nostrc-9nxwk.5): off by default, as upstream. */
-    bool lan_enabled = fipsd_config_bool(fipsd_config_get(config, "node.rendezvous.lan.enabled"));
-    fipsd_mdns_service *mdns = lan_enabled && node && handlers ? fipsd_mdns_service_create(snapshots, node, handlers) : NULL;
 
 
     /* Host adapters for the core (time, entropy) are linked and ready for the
@@ -243,30 +167,19 @@ static int run_daemon(const fipsd_options *in, const fipsd_daemon_hooks *hooks, 
     fipsd_runtime *rt = fipsd_runtime_create(&cfg);
     if (rt && hooks && hooks->attach)
         hooks->attach(hooks->ctx, rt);
+    fipsd_subsystem *after_host[] = {dns_enabled && dns ? fipsd_dns_service_subsystem(dns) : NULL};
     if (!rt) {
         FIPSD_ERROR(MODULE, "cannot allocate the runtime");
         code = FIPSD_EXIT_FAILURE;
-    } else if (!node_subsystem || !udp_ok || !tcp_ok || !nym_ok || !ble_ok || (tun_enabled && !tun) || (tun && !shim) ||
+    } else if (!assembly || (dns_enabled && !dns) ||
                fipsd_runtime_register(rt, &service.subsystem) != 0 ||
-               fipsd_runtime_register(rt, node_subsystem) != 0 ||
-               (tun && fipsd_runtime_register(rt, &tun_service.subsystem) != 0) ||
-               (dns_enabled && (!dns || fipsd_runtime_register(rt, fipsd_dns_service_subsystem(dns)) != 0)) ||
-               (native_enabled && (!native || fipsd_runtime_register(rt, fipsd_native_api_subsystem(native)) != 0)) ||
-               (nostr_enabled && (!rendezvous || fipsd_runtime_register(rt, fipsd_nostr_runtime_subsystem(rendezvous)) != 0)) ||
-               (lan_enabled && (!mdns || fipsd_runtime_register(rt, fipsd_mdns_service_subsystem(mdns)) != 0)) ||
+               fipsd_assembly_register(assembly, rt, after_host, sizeof after_host / sizeof after_host[0]) != 0 ||
                (control_enabled && fipsd_runtime_register(rt, &control.subsystem) != 0) ||
                fipsd_runtime_start(rt) != 0) {
         FIPSD_ERROR(MODULE, "start-up failed");
         code = FIPSD_EXIT_FAILURE;
     } else {
-        GoRefPtr node_status = fipsd_node_status_load(fipsd_node_status_slot(node));
-        const fipsd_node_status *state = node_status.ptr;
-        /* A start that resolved FAILED has already failed fipsd_runtime_start. */
-        if (state && state->state == FIPSD_NODE_DEGRADED)
-            FIPSD_WARN(MODULE, "node degraded: serving without one or more configured children");
-        if (fipsd_node_handlers_dial_configured(handlers) != 0)
-            FIPSD_WARN(MODULE, "configured peers could not be queued for dialing");
-        go_refptr_release(&node_status);
+        fipsd_assembly_started(assembly);
         FIPSD_INFO(MODULE, "fipsd running");
         if (hooks && hooks->running)
             hooks->running(hooks->ctx);
@@ -279,20 +192,8 @@ static int run_daemon(const fipsd_options *in, const fipsd_daemon_hooks *hooks, 
     if (rt && hooks && hooks->detach)
         hooks->detach(hooks->ctx);
     fipsd_runtime_destroy(rt);
-    fipsd_ipv6_shim_destroy(shim);
-    fipsd_native_api_destroy(native);
     fipsd_dns_service_destroy(dns);
-    fipsd_tun_destroy(tun);
-    fipsd_nostr_runtime_destroy(rendezvous);
-    fipsd_mdns_service_destroy(mdns);
-    fipsd_node_destroy(node);
-    fipsd_node_handlers_destroy(handlers);
-    for (size_t i = 0; i < udp_count; ++i) fipsd_udp_destroy(udp[i]);
-    for (size_t i = 0; i < ethernet_count; ++i) fipsd_ethernet_destroy(ethernet[i]);
-    for (size_t i = 0; i < tcp_count; ++i) fipsd_tcp_destroy(tcp[i]);
-    for (size_t i = 0; i < tor_count; ++i) fipsd_tor_destroy(tor[i]);
-    for (size_t i = 0; i < nym_count; ++i) fipsd_nym_destroy(nym[i]);
-    for (size_t i = 0; i < ble_count; ++i) fipsd_ble_destroy(ble[i]);
+    fipsd_assembly_destroy(assembly);
     fipsd_control_service_clear(&control);
     go_swap_free(snapshots);
     FIPSD_INFO(MODULE, "fipsd shutdown complete (exit %d)", code);

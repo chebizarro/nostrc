@@ -97,14 +97,14 @@ Integration model that fits libgo, with no polling loop (all verified in the pro
 
 ## Prototype and evidence
 
-All code is in `fipsd/spike/userspace_tcp/`, built only with `-DFIPSD_ENABLE_USERSPACE_TCP_SPIKE=ON`. lwIP is
-fetched at commit 77dcd25 (STABLE-2_2_1_RELEASE); `FETCHCONTENT_SOURCE_DIR_FIPSD_SPIKE_LWIP` points at a local
-checkout for offline builds.
+All code is in `fipsd/spike/userspace_tcp/`, built only with `-DFIPSD_ENABLE_USERSPACE_TCP_SPIKE=ON`. The spike
+originally fetched lwIP at commit 77dcd25 (STABLE-2_2_1_RELEASE); since nostrc-n64iq.2 it builds the vendored copy
+(`third_party/lwip`) with fipsd's configuration (`fipsd/lwip/`) plus its route hook.
 
 - `ustack.{h,c}`: lwIP on libgo fibers: stack fiber, interface readers, stream-fd pumps, listen/accept/connect from
   any thread, `ustack_quiesce()`.
-- `port/`: `lwipopts.h` (IPv6+TCP, NO_SYS), `arch/cc.h`, and the IPv6 route hook that chooses the outgoing netif
-  by source address. That hook is only needed because the in-process test puts two nodes in one lwIP instance.
+- `port/`: `lwipopts.h` (fipsd's `fipsd_lwipopts.h` plus a hook) and `ustack_hooks.h`, the IPv6 route hook that
+  chooses the outgoing netif by source address. That hook is only needed because the in-process test puts two nodes in one lwIP instance.
 - `spike_two_nodes.c` (`fipsd_spike_userspace_tcp`, ctest `FipsdSpikeUserspaceTcpTest`): two nodes over the
   loopback transport, real shims on packet pipes, applications on plain threads.
 - `spike_peer.c` (`fipsd_spike_userspace_peer`): one embedded node from a normal fipsd YAML file (identity, UDP,
@@ -307,7 +307,7 @@ userspace TCP over the IPv6 shim.**
 ## How to run the prototype
 
 ```sh
-cmake -B build -DFIPSD_ENABLE_USERSPACE_TCP_SPIKE=ON [-DFETCHCONTENT_SOURCE_DIR_FIPSD_SPIKE_LWIP=/path/to/lwip]
+cmake -B build -DFIPSD_ENABLE_USERSPACE_TCP_SPIKE=ON
 cmake --build build --target fipsd_spike_userspace_tcp fipsd_spike_userspace_peer fipsd
 ctest --test-dir build -R FipsdSpikeUserspaceTcpTest --output-on-failure     # in-process, no root
 # two processes, no root: see spike_peer.c's header; configs as in mixed_tun_interop.sh

@@ -190,12 +190,17 @@ add_test(NAME FipsdIpv6CodecTest COMMAND fipsd_ipv6_codec_test)
 add_test(NAME FipsdIpv6IcmpTest COMMAND fipsd_ipv6_icmp_test)
 add_test(NAME FipsdIpv6FirewallTest COMMAND fipsd_ipv6_firewall_test)
 set_tests_properties(FipsdIpv6CodecTest FipsdIpv6IcmpTest FipsdIpv6FirewallTest PROPERTIES TIMEOUT 120 LABELS "fips;tun;ipv6")
+# The shim on packet pipes (nostrc-n64iq.1): no device and no socketpair, so it
+# runs here as in the POSIX suite (one worker for its deterministic drain).
+fipsd_unit_test(fipsd_ipv6_pipe_test test_ipv6_pipe.c)
+add_test(NAME FipsdIpv6PipeTest COMMAND fipsd_ipv6_pipe_test)
+set_tests_properties(FipsdIpv6PipeTest PROPERTIES TIMEOUT 300 LABELS "fips;ipv6;node" ENVIRONMENT "FIPSD_WORKERS=1")
 # One unreachable peer does not fail the shared UDP socket (SIO_UDP_CONNRESET).
 fipsd_unit_test(fipsd_udp_connreset_test test_udp_connreset.c)
 add_test(NAME FipsdUdpConnResetTest COMMAND fipsd_udp_connreset_test)
 set_tests_properties(FipsdUdpConnResetTest PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 LABELS "fips;transport;unit")
 add_dependencies(fipsd_tests fipsd_tun_winnet_test fipsd_tun_windows_test fipsd_tun_privileged_test
-  fipsd_ipv6_codec_test fipsd_ipv6_icmp_test fipsd_ipv6_firewall_test fipsd_udp_connreset_test)
+  fipsd_ipv6_codec_test fipsd_ipv6_icmp_test fipsd_ipv6_firewall_test fipsd_ipv6_pipe_test fipsd_udp_connreset_test)
 
 foreach(_test FipsdHostOsTest FipsdCliParseTest FipsdServiceStatusTest FipsdControlTcpTest
     FipsdControlTcpCapacityTest FipsdPeerTest FipsdNodeLifecycleTest
@@ -204,7 +209,7 @@ foreach(_test FipsdHostOsTest FipsdCliParseTest FipsdServiceStatusTest FipsdCont
     FipsdNodeHandlersTest FipsdNodeStpAcksTest FipsdNodeStpAcksNoReportTest FipsdNodePathPresenceTest
     FipsdDataplaneTest FipsdAclTest FipsdNodeAclTest FipsdNodeAclAdmissionTest FipsdNodeRestartReplayTest
     FipsdStatsTest FipsdStatsViewTest FipsdNostrEventsTest FipsdTunWinnetTest FipsdTunWindowsTest FipsdTunPrivilegedSmokeTest
-    FipsdIpv6PrivilegedSmokeTest FipsdIpv6CodecTest FipsdIpv6IcmpTest FipsdIpv6FirewallTest FipsdUdpConnResetTest)
+    FipsdIpv6PrivilegedSmokeTest FipsdIpv6CodecTest FipsdIpv6IcmpTest FipsdIpv6FirewallTest FipsdIpv6PipeTest FipsdUdpConnResetTest)
   get_test_property(${_test} COMMAND _cmd)
   list(GET _cmd 0 _target)
   nostrc_describe_test(${_test} OWNER fipsd TARGETS ${_target})

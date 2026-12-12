@@ -680,25 +680,32 @@ fipsd_unit_test(fipsd_ipv6_codec_test test_ipv6_codec.c)
 fipsd_unit_test(fipsd_ipv6_icmp_test test_ipv6_icmp.c)
 fipsd_unit_test(fipsd_ipv6_firewall_test test_ipv6_firewall.c)
 fipsd_unit_test(fipsd_ipv6_two_nodes_test test_ipv6_two_nodes.c)
+fipsd_unit_test(fipsd_ipv6_pipe_test test_ipv6_pipe.c)
 fipsd_unit_test(fipsd_ipv6_privileged_test test_ipv6_privileged.c)
 add_dependencies(fipsd_tests fipsd_ipv6_codec_test fipsd_ipv6_icmp_test fipsd_ipv6_firewall_test
-  fipsd_ipv6_two_nodes_test fipsd_ipv6_privileged_test)
+  fipsd_ipv6_two_nodes_test fipsd_ipv6_pipe_test fipsd_ipv6_privileged_test)
 add_test(NAME FipsdIpv6CodecTest COMMAND fipsd_ipv6_codec_test)
 add_test(NAME FipsdIpv6IcmpTest COMMAND fipsd_ipv6_icmp_test)
 add_test(NAME FipsdIpv6FirewallTest COMMAND fipsd_ipv6_firewall_test)
 add_test(NAME FipsdIpv6TwoNodesTest COMMAND fipsd_ipv6_two_nodes_test)
+add_test(NAME FipsdIpv6PipeTest COMMAND fipsd_ipv6_pipe_test)
 add_test(NAME FipsdIpv6PrivilegedSmokeTest COMMAND fipsd_ipv6_privileged_test)
 foreach(_ipv6_test FipsdIpv6CodecTest FipsdIpv6IcmpTest FipsdIpv6FirewallTest)
   set_tests_properties(${_ipv6_test} PROPERTIES TIMEOUT 120 LABELS "fips;tun;ipv6")
 endforeach()
 set_tests_properties(FipsdIpv6TwoNodesTest PROPERTIES TIMEOUT 300 LABELS "fips;tun;ipv6;node"
   ENVIRONMENT "FIPSD_WORKERS=2")
+# One worker: the drain-on-stop step relies on the shim's reader not running
+# between the sends and the stop.
+set_tests_properties(FipsdIpv6PipeTest PROPERTIES TIMEOUT 300 LABELS "fips;ipv6;node"
+  ENVIRONMENT "FIPSD_WORKERS=1")
 set_tests_properties(FipsdIpv6PrivilegedSmokeTest PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
   LABELS "fips;tun;ipv6;privileged" ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdIpv6CodecTest OWNER fipsd TARGETS fipsd_ipv6_codec_test)
 nostrc_describe_test(FipsdIpv6IcmpTest OWNER fipsd TARGETS fipsd_ipv6_icmp_test)
 nostrc_describe_test(FipsdIpv6FirewallTest OWNER fipsd TARGETS fipsd_ipv6_firewall_test)
 nostrc_describe_test(FipsdIpv6TwoNodesTest OWNER fipsd TARGETS fipsd_ipv6_two_nodes_test)
+nostrc_describe_test(FipsdIpv6PipeTest OWNER fipsd TARGETS fipsd_ipv6_pipe_test)
 nostrc_describe_test(FipsdIpv6PrivilegedSmokeTest OWNER fipsd TARGETS fipsd_ipv6_privileged_test)
 
 # Native datagram API (nostrc-9nxwk.4): the pure codec and registry, the

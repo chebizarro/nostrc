@@ -33,7 +33,8 @@ add_custom_target(fipsd_build_info
 
 # Everything but main(), so the tests link the code the daemon runs.
 add_library(fipsd_lib STATIC
-  src/cli.c src/log.c src/runtime.c src/privilege.c src/host_os.c src/service.c)
+  src/cli.c src/log.c src/runtime.c src/privilege.c src/host_os.c src/service.c
+  src/assembly.c)
 add_dependencies(fipsd_lib fipsd_build_info)
 set_target_properties(fipsd_lib PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
@@ -101,8 +102,11 @@ endif()
 if(BUILD_TESTING)
   add_subdirectory(tests)
 endif()
+# Vendored lwIP for the embedded node's userspace TCP (nostrc-n64iq.2); built
+# and symbol-checked, not linked into fipsd.
+include(lwip/FipsdLwip.cmake)
 # Spike nostrc-28k61: the IPv6 shim behind an in-process lwIP stack (no TUN).
-# Off by default; fetches lwIP at a pinned commit when enabled.
+# Off by default; builds the vendored lwIP with the spike's route hook.
 option(FIPSD_ENABLE_USERSPACE_TCP_SPIKE "Build the userspace-TCP (lwIP) spike over the IPv6 shim" OFF)
 if(FIPSD_ENABLE_USERSPACE_TCP_SPIKE)
   add_subdirectory(spike/userspace_tcp)
@@ -210,7 +214,8 @@ target_sources(fipsd_lib PRIVATE src/nostr/stun.c src/nostr/traversal_machine.c 
 target_sources(fipsd_lib PRIVATE
   src/ipv6/mtu.c src/ipv6/shim.c src/ipv6/exthdr.c src/ipv6/tcp_mss.c src/ipv6/mss.c
   src/ipv6/icmp_rate_limit.c src/ipv6/icmp.c src/ipv6/frag.c src/ipv6/queue.c src/ipv6/inbound.c
-  src/ipv6/outbound.c src/ipv6/link.c src/ipv6/listening.c src/ipv6/firewall_state.c)
+  src/ipv6/outbound.c src/ipv6/link.c src/ipv6/listening.c src/ipv6/firewall_state.c
+  src/ipv6/pipe.c)
 
 # Native datagram API (nostrc-9nxwk.4): the SOCK_SEQPACKET line-protocol
 # server, flow registry and SCM_RIGHTS hand-off inside the daemon, and

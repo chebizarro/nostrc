@@ -1,0 +1,58 @@
+#ifndef FIPSD_ASSEMBLY_H
+#define FIPSD_ASSEMBLY_H
+/* The FIPS node assembly (nostrc-n64iq.6): everything that makes a running
+ * node out of a loaded configuration, shared by fipsd's main and the embedded
+ * node library (nostrc-n64iq.7) so the two cannot drift. It builds, in this
+ * order, the protocol handlers (with the graceful-drain Disconnect), the node,
+ * the transports (UDP, Ethernet, TCP, Tor, Nym, BLE), the TUN device and its
+ * IPv6 shim (tun.enabled), the native datagram API (node.native_api.enabled),
+ * the Nostr rendezvous runtime and node driver (node.rendezvous.nostr.enabled)
+ * and mDNS (node.rendezvous.lan.enabled), and chains the control provider
+ * (handlers, then TUN, then native API).
+ *
+ * The host keeps what belongs to a daemon: logging and its file, the umask,
+ * loading and reloading the configuration (fipsd_config_service, SIGHUP), the
+ * .fips DNS responder, the control socket and the runtime itself (signals,
+ * Windows service hooks). Its subsystems go around the assembly's: before it
+ * (configuration reload), between its host interface and the rest (the DNS
+ * responder reads the TUN's mesh side at start) and after it (control).
+ *
+ * Lifecycle: create -> register into the host's runtime -> runtime start ->
+ * started() -> runtime run -> runtime destroy -> destroy. */
+#include "config/config.h"
+#include "control/control.h"
+#include "node/context.h"
+#include "node/handlers/handlers.h"
+#include "runtime.h"
+#include "tun/tun.h"
+
+typedef struct fipsd_assembly fipsd_assembly;
+
+/* `config` is the snapshot `snapshots` holds; both outlive the assembly.
+ * A piece that cannot be built (an invalid transport, a failed allocation)
+ * is not reported here: fipsd_assembly_register() refuses the assembly, as
+ * the daemon's start-up always has. NULL only when out of memory. */
+fipsd_assembly *fipsd_assembly_create(const fipsd_config *config, GoSwap *snapshots);
+/* After the runtime is destroyed: every piece, in dependency order. NULL is a no-op. */
+void fipsd_assembly_destroy(fipsd_assembly *assembly);
+
+/* Registers, in order: the node; the TUN service when tun.enabled; then the
+ * host's `after_host` subsystems (NULL entries skipped); the native API, the
+ * Nostr rendezvous runtime and mDNS when enabled. 0, or -1 when a required
+ * piece is missing or a registration fails (the host reports start-up
+ * failure). Register host subsystems that must start first before this call,
+ * and the control socket after it. */
+int fipsd_assembly_register(fipsd_assembly *assembly, fipsd_runtime *runtime,
+                            fipsd_subsystem *const *after_host, size_t after_host_count);
+/* After fipsd_runtime_start() succeeded: warns about a degraded node and
+ * queues the configured peers for dialing. */
+void fipsd_assembly_started(fipsd_assembly *assembly);
+
+/* NULL when the handlers could not be created. */
+fipsd_node_handlers *fipsd_assembly_handlers(const fipsd_assembly *assembly);
+fipsd_node *fipsd_assembly_node(const fipsd_assembly *assembly);
+/* NULL unless tun.enabled (and the device could be created). */
+fipsd_tun *fipsd_assembly_tun(const fipsd_assembly *assembly);
+/* The chained control provider; meaningful only with handlers. */
+fipsd_control_provider fipsd_assembly_provider(const fipsd_assembly *assembly);
+#endif

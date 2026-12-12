@@ -22,7 +22,6 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 
 #define MAX_IFS 4
@@ -82,11 +81,6 @@ static int token;
 #define TOKEN ((void *)&token)
 #define COUNT(st, f) atomic_fetch_add_explicit(&(st)->f, 1, memory_order_relaxed)
 
-u32_t sys_now(void)
-{
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (u32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
-}
 static void set_ip(ip_addr_t *a, const uint8_t b[16])
 {
     memset(a, 0, sizeof *a);
