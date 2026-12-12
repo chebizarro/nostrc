@@ -6,6 +6,7 @@
 #include "node/acl.h"
 #include "test_tmpdir.h"
 #include <stdatomic.h>
+#include <sys/stat.h>
 static GoChannel *reloaded;
 static _Atomic uint64_t msg1_from_b, msg2_from_b;
 static const fips_transport_addr *b_addr;
@@ -38,9 +39,17 @@ int main(int argc, char **argv)
     char allow[4096], deny[4096], hosts[4096], config[4096];
     snprintf(allow, sizeof allow, "%s/peers.allow", tmp); snprintf(deny, sizeof deny, "%s/peers.deny", tmp);
     snprintf(hosts, sizeof hosts, "%s/hosts", tmp); snprintf(config, sizeof config, "%s/b.yaml", tmp);
+    char key[4096]; snprintf(key, sizeof key, "%s/fips.key", tmp);
+#define B_HEX "2222222222222222222222222222222222222222222222222222222222222222"
     const char *ya = "node: {identity: {nsec: '1111111111111111111111111111111111111111111111111111111111111111'}, control: {enabled: false}}";
-    const char *yb = "node: {identity: {nsec: '2222222222222222222222222222222222222222222222222222222222222222'}, control: {enabled: false}}";
-    put(deny, "ALL\n"); put(config, yb);
+    const char *yb = "node: {identity: {nsec: '" B_HEX "'}, control: {enabled: false}}";
+    /* The parsed (embedding) configurations above keep nsec; a loaded file
+     * names its key only through fips.key beside it (nostrc-z5fxs). */
+    put(deny, "ALL\n"); put(key, B_HEX "\n");
+#if !defined(_WIN32)
+    assert(chmod(key, 0600) == 0);
+#endif
+    put(config, "node: {identity: {persistent: true}, control: {enabled: false}}");
     fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.workers = 2; rc.handle_signals = false;
     fipsd_runtime *rt = fipsd_runtime_create(&rc); assert(rt);
     fipsd_loopback_network *net = fipsd_loopback_network_create(); assert(net);
