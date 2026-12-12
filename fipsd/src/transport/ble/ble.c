@@ -548,10 +548,13 @@ static void forget_psm(ble_instance *u, const fipsd_ble_peer *p, uint16_t dialle
     if (e && e->psm == dialled) (void)ble_recall_remove(&u->learned_psm, p);
     nsync_mu_unlock(&u->mu);
 }
+/* How a dial failed, for the node dials' backoff: a refused connect is timed
+ * from the dial, a connect timeout or failed key exchange from the failure. */
+typedef enum ble_dial_failure { DIAL_OK, DIAL_REFUSED, DIAL_TIMED_OUT, DIAL_EXCHANGE, DIAL_NOT_COUNTED } ble_dial_failure;
 /* Dial, adopt and exchange: 0 with the offer filled, or -errno (counted). */
-static int dial_and_exchange(ble_instance *u, const fipsd_ble_peer *p, ble_offer *o, bool *timed_out)
+static int dial_and_exchange(ble_instance *u, const fipsd_ble_peer *p, ble_offer *o, ble_dial_failure *why)
 {
-    *timed_out = false;
+    *why = DIAL_NOT_COUNTED;
     *o = (ble_offer){.peer = *p, .fd = -1};
     if (!fipsd_ble_peer_to_addr(p, &o->addr)) return -EINVAL;
     uint64_t deadline = deadline_in(u->config.connect_timeout_ms);
@@ -562,8 +565,8 @@ static int dial_and_exchange(ble_instance *u, const fipsd_ble_peer *p, ble_offer
     if (!rc && !s) rc = -EIO;
     if (rc) {
         if (rc == -ECANCELED || rc == -ENODEV || rc == -EISCONN || stopped(u)) return rc;
-        if (rc == -ETIMEDOUT) { BLE_STAT(u, connect_timeouts); *timed_out = true; }
-        else { BLE_STAT(u, connect_errors); if (learned) forget_psm(u, p, psm); }
+        if (rc == -ETIMEDOUT) { BLE_STAT(u, connect_timeouts); *why = DIAL_TIMED_OUT; }
+        else { BLE_STAT(u, connect_errors); *why = DIAL_REFUSED; if (learned) forget_psm(u, p, psm); }
         FIPSD_DEBUG(MOD, "%s: connect to psm 0x%04x failed (%d)", u->name, psm, rc);
         return rc;
     }
@@ -573,33 +576,40 @@ static int dial_and_exchange(ble_instance *u, const fipsd_ble_peer *p, ble_offer
     if (ble_io_adopt(s, &o->fd) || ble_reader_init(&o->reader, s, o->fd, recv_mtu)) {
         ble_io_cancel(s, o->fd); ble_io_close(s, o->fd); o->stream = NULL; return -ENOMEM;
     }
-    if (!u->has_identity) return 0;
+    if (!u->has_identity) { *why = DIAL_OK; return 0; }
     ble_exchange *x = exchange_begin(u, s, o->fd, false);
     if (!x) { offer_close(o); return -ECANCELED; }
     rc = pubkey_exchange(u, s, o->fd, &o->reader, o->key, &o->node);
     bool aborted = exchange_end(u, x);
     if (rc) {
-        if (!aborted && !stopped(u) && rc != -ECANCELED) BLE_STAT(u, pubkey_exchange_failures);
+        if (!aborted && !stopped(u) && rc != -ECANCELED) { BLE_STAT(u, pubkey_exchange_failures); *why = DIAL_EXCHANGE; }
         offer_close(o);
         return rc;
     }
     o->has_node = true;
+    *why = DIAL_OK;
     return 0;
 }
-typedef struct dial_job { ble_instance *u; ble_dial *entry; fipsd_ble_peer peer; } dial_job;
+typedef struct dial_job { ble_instance *u; ble_dial *entry; fipsd_ble_peer peer; uint64_t dialled_ms; } dial_job;
 /* connect_async's background task: connect, exchange, settle, and tell the
  * node whether the address is now connected. */
 static void dial_fiber(void *arg)
 {
     dial_job *j = arg; ble_instance *u = j->u;
-    ble_offer o; bool timed_out;
-    int rc = dial_and_exchange(u, &j->peer, &o, &timed_out);
+    ble_offer o; ble_dial_failure why;
+    int rc = dial_and_exchange(u, &j->peer, &o, &why);
     ble_outcome outcome = OFFER_FAILED;
     fipsd_ble_peer kept = j->peer;
     if (!rc) outcome = offer(u, &o, ROLE_DIAL, &kept);
     if (outcome == OFFER_POOLED || outcome == OFFER_CHALLENGER) BLE_STAT(u, connections_established);
     offer_close(&o);
     nsync_mu_lock(&u->mu);
+    /* The outcome is recorded before the dial's entry goes, under the same
+     * lock, so no send in between finds neither and dials again. A completed
+     * key exchange clears the address whatever becomes of the link. */
+    if (why == DIAL_OK) ble_dial_backoff_succeeded(&u->dial_backoff, &j->peer);
+    else if (why != DIAL_NOT_COUNTED)
+        ble_dial_backoff_failed(&u->dial_backoff, &j->peer, why == DIAL_REFUSED ? j->dialled_ms : ble_now());
     for (ble_dial **p = &u->dials; *p; p = &(*p)->next) if (*p == j->entry) { *p = j->entry->next; break; }
     bool abandoned = j->entry->abandoned;
     /* Connected exactly when a link holds the address now, whichever link;
@@ -642,8 +652,8 @@ static void probe(ble_instance *u, const fipsd_ble_peer *p)
     ble_probes_mark_attempt(&u->probes, p, now);
     nsync_mu_unlock(&u->mu);
     if (!u->has_identity) { announce(u, p, NULL); return; }
-    ble_offer o; bool timed_out;
-    int rc = dial_and_exchange(u, p, &o, &timed_out);
+    ble_offer o; ble_dial_failure why;
+    int rc = dial_and_exchange(u, p, &o, &why);
     if (rc) {
         if (rc != -ECANCELED && rc != -ENODEV && rc != -EISCONN && !stopped(u)) {
             nsync_mu_lock(&u->mu); (void)ble_probes_record_failure(&u->probes, p, ble_now()); nsync_mu_unlock(&u->mu);
@@ -946,21 +956,28 @@ static int connect_async(fipsd_transport *t, const fips_transport_addr *to)
     if (!u->started || stopped(u) || !fipsd_ble_peer_from_addr(to, &p)) return -1;
     fips_transport_addr canonical;
     if (!fipsd_ble_peer_to_addr(&p, &canonical)) return -1;
+    uint64_t now = ble_now();
     nsync_mu_lock(&u->mu);
-    int rc = 0;
+    int rc = 0; uint32_t failures = 0;
     if (ble_pool_get(&u->pool, &canonical)) rc = publish_locked(u, FIPSD_TRANSPORT_CONNECTED, &canonical);
-    else {
+    else if ((failures = ble_dial_backoff_waiting(&u->dial_backoff, &p, now))) {
+        /* Failed lately and not due again: every send to an unconnected
+         * address lands here, so without this a refusing peer is dialled on
+         * every retry. The node sees the failure it is (upstream Failed). */
+        rc = -1;
+    } else {
         bool pending = false;
         for (ble_dial *d = u->dials; d && !pending; d = d->next) pending = !d->abandoned && fips_transport_addr_equal(&d->addr, &canonical);
         dial_job *j = pending ? NULL : calloc(1, sizeof *j);
         ble_dial *d = j ? calloc(1, sizeof *d) : NULL;
-        if (!pending && (!d || (j->u = u, j->entry = d, j->peer = p, d->addr = canonical, d->next = u->dials, u->dials = d,
+        if (!pending && (!d || (j->u = u, j->entry = d, j->peer = p, j->dialled_ms = now, d->addr = canonical, d->next = u->dials, u->dials = d,
                 fipsd_runtime_spawn(u->runtime, dial_fiber, j)))) {
             if (d && u->dials == d) u->dials = d->next;
             free(d); free(j); rc = -1;
         }
     }
     nsync_mu_unlock(&u->mu);
+    if (failures) FIPSD_DEBUG(MOD, "%s: dial backing off after %u failed dial(s)", u->name, (unsigned)failures);
     return rc;
 }
 static void close_connection(fipsd_transport *t, const fips_transport_addr *to)

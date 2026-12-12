@@ -1,6 +1,6 @@
 /* BLE transport core (nostrc-gfi8h.6.1): ports of upstream
  * transport/ble/{psm,pool,stream_read,stats,io,io_radio,recall,mod}.rs tests
- * and tests/{admission,close,retry,recall}.rs, over pure state and over the
+ * and tests/{admission,close,retry,recall,dial_backoff}.rs, over pure state and over the
  * simulated radio. Every wait is a bounded channel select on an event, never
  * a sleep. */
 #define _POSIX_C_SOURCE 200809L
@@ -314,6 +314,52 @@ static void challengers(void)
     assert(ADMITTED(ins(&p, challenger_of(12, 2, 9, t0 + 20000), t0 + 20000), &links[10]));
     ble_pool_free(&p);
     puts("challengers: own address, bounded per device, unproven for the deadline, verified link never proves one, mismatch refused, promotion displaces, unverified replaced: ok");
+}
+/* ---- mod.rs DialBackoffs (1396405e tests/dial_backoff.rs) ---- */
+static fipsd_ble_peer peer_k(unsigned k)
+{ fipsd_ble_peer p = {{0}, {0xAA, 0xBB, 0xCC, 0xDD, (uint8_t)(k >> 8), (uint8_t)k}}; strcpy(p.adapter, "hci0"); return p; }
+static const ble_dial_backoff *backoff_of(const ble_dial_backoffs *b, const fipsd_ble_peer *p)
+{
+    for (size_t i = 0; i < b->count; ++i) if (fipsd_ble_peer_equal(&b->entries[i].peer, p)) return &b->entries[i];
+    return NULL;
+}
+static void dial_backoff_book(void)
+{
+    ble_dial_backoffs *b = calloc(1, sizeof *b); assert(b);
+    fipsd_ble_peer p = peer_k(1), q = peer_k(2);
+    const uint64_t t = 1000000;
+    assert(!ble_dial_backoff_waiting(b, &p, t));
+    ble_dial_backoff_failed(b, &p, t);
+    /* 1 s, and a dial within 100 ms of its time goes ahead */
+    assert(ble_dial_backoff_waiting(b, &p, t) == 1 && ble_dial_backoff_waiting(b, &p, t + 899) == 1);
+    assert(!ble_dial_backoff_waiting(b, &p, t + 900) && !ble_dial_backoff_waiting(b, &q, t)); /* addresses independent */
+    /* consecutive failures double the wait up to 60 s */
+    static const uint64_t waits[] = {2000, 4000, 8000, 16000, 32000, 60000, 60000};
+    for (size_t i = 0; i < sizeof waits / sizeof waits[0]; ++i) {
+        uint64_t at = backoff_of(b, &p)->retry_at_ms;
+        ble_dial_backoff_failed(b, &p, at);
+        assert(backoff_of(b, &p)->retry_at_ms - at == waits[i] && backoff_of(b, &p)->failures == i + 2);
+    }
+    /* a run quiet for longer than the cap starts again from 1 s */
+    uint64_t late = backoff_of(b, &p)->retry_at_ms + BLE_DIAL_BACKOFF_MAX_MS;
+    ble_dial_backoff_failed(b, &p, late);
+    assert(backoff_of(b, &p)->failures == 1 && backoff_of(b, &p)->retry_at_ms == late + 1000);
+    /* a completed dial clears the address, and only it */
+    ble_dial_backoff_failed(b, &q, late);
+    ble_dial_backoff_succeeded(b, &p);
+    assert(!backoff_of(b, &p) && !ble_dial_backoff_waiting(b, &p, late) && ble_dial_backoff_waiting(b, &q, late) == 1);
+    /* bounded: past 256 the one due soonest goes, after anything expired */
+    memset(b, 0, sizeof *b);
+    for (unsigned k = 0; k < BLE_MAX_DIAL_BACKOFFS; ++k) { fipsd_ble_peer x = peer_k(100 + k); ble_dial_backoff_failed(b, &x, t + k); }
+    assert(b->count == BLE_MAX_DIAL_BACKOFFS);
+    fipsd_ble_peer extra = peer_k(1000), first = peer_k(100), second = peer_k(101);
+    ble_dial_backoff_failed(b, &extra, t + 300); /* nothing expired: the soonest (the first) goes */
+    assert(b->count == BLE_MAX_DIAL_BACKOFFS && !backoff_of(b, &first) && backoff_of(b, &second) && backoff_of(b, &extra));
+    fipsd_ble_peer more = peer_k(1001);
+    ble_dial_backoff_failed(b, &more, t + 1100); /* entries due by then (k = 1..100) go first */
+    assert(b->count == BLE_MAX_DIAL_BACKOFFS - 100 + 1 && backoff_of(b, &more) && !backoff_of(b, &second));
+    free(b);
+    puts("dial backoff book: 1 s doubling to 60 s, 100 ms slack, quiet reset, success clears, independent addresses, 256 bounded: ok");
 }
 /* ---- mod.rs PendingProbes ---- */
 static void probe_book(void)
@@ -631,6 +677,22 @@ static bool raw_until_closed(fipsd_ble_stream *s, uint8_t *got, size_t cap, size
 }
 static void raw_close(fipsd_ble_stream *s) { s->ops->cancel(s); s->ops->close(s); }
 static fipsd_ble_stats_view stats(tnode *n) { return fipsd_ble_stats_snapshot(n->t); }
+/* Let every dial backoff of `n` run out, as the node's next tick after the
+ * wait would find it: the book's own times are rewound, never slept on. */
+static void backoff_elapse(tnode *n)
+{
+    ble_instance *u = n->t->user; uint64_t now = ble_now();
+    nsync_mu_lock(&u->mu);
+    for (size_t i = 0; i < u->dial_backoff.count; ++i) u->dial_backoff.entries[i].retry_at_ms = now;
+    nsync_mu_unlock(&u->mu);
+}
+static uint32_t backoff_failures(tnode *n, const fipsd_ble_peer *p)
+{
+    ble_instance *u = n->t->user;
+    nsync_mu_lock(&u->mu); const ble_dial_backoff *e = backoff_of(&u->dial_backoff, p);
+    uint32_t f = e ? e->failures : 0; nsync_mu_unlock(&u->mu);
+    return f;
+}
 static int stop_all(fipsd_subsystem *s, fipsd_runtime *r) { (void)s; (void)r; return 0; }
 static void stop_nodes(fipsd_subsystem *s, fipsd_runtime *r)
 {
@@ -840,6 +902,48 @@ static fipsd_ble_event *raw_event(raw *x, fipsd_ble_event_kind kind)
         free(e);
     }
 }
+/* 1396405e tests/dial_backoff.rs over the radio: repeated refusals and a
+ * failed key exchange hold the node's next dial to that address off (the
+ * node sees connect_async fail, nothing reaches the radio), other addresses
+ * dial on, the wait doubles, and a dial whose exchange completes clears it. */
+static void dial_backoff_body(void)
+{
+    fipsd_ble_config c = fast_cfg(); c.scan = false; /* no probes: only connect_async dials */
+    tnode *a = tnode_new(1, NULL, &c, true);
+    raw *r = raw_new(30, NULL, 30); raw_serve(r, FIPSD_BLE_DEFAULT_PSM, 0);
+    raw *x = raw_new(31, NULL, 31); raw_serve(x, FIPSD_BLE_DEFAULT_PSM, 0);
+    tnode_start(a); await_free(a, FIPSD_TRANSPORT_BECAME_PRESENT, NULL);
+    fips_transport_addr ra, xa;
+    assert(fipsd_ble_peer_to_addr(&r->peer, &ra) && fipsd_ble_peer_to_addr(&x->peer, &xa));
+    fipsd_ble_radio_set_refuse(r->radio, true);
+    assert(a->t->ops->connect_async(a->t, &ra) == 0); await_free(a, FIPSD_TRANSPORT_DISCONNECTED, &ra);
+    uint64_t connects = fipsd_ble_radio_stats_read(a->radio).connects;
+    assert(stats(a).connect_errors == 1 && backoff_failures(a, &r->peer) == 1);
+    for (int i = 0; i < 5; ++i) assert(a->t->ops->connect_async(a->t, &ra) == -1); /* every send retry */
+    assert(fipsd_ble_radio_stats_read(a->radio).connects == connects && stats(a).connect_errors == 1);
+    /* the wait runs out: one more dial, refused again, waits twice as long */
+    backoff_elapse(a);
+    assert(a->t->ops->connect_async(a->t, &ra) == 0); await_free(a, FIPSD_TRANSPORT_DISCONNECTED, &ra);
+    assert(backoff_failures(a, &r->peer) == 2 && a->t->ops->connect_async(a->t, &ra) == -1);
+    /* a failed key exchange backs off too; another address is unaffected */
+    assert(a->t->ops->connect_async(a->t, &xa) == 0);
+    fipsd_ble_event *in = raw_event(x, FIPSD_BLE_INBOUND_STREAM); raw_hello(x, in->stream, 0x01);
+    await_free(a, FIPSD_TRANSPORT_DISCONNECTED, &xa);
+    raw_close(in->stream); free(in);
+    assert(stats(a).pubkey_exchange_failures == 1 && backoff_failures(a, &x->peer) == 1);
+    assert(a->t->ops->connect_async(a->t, &xa) == -1 && backoff_failures(a, &r->peer) == 2);
+    /* a dial whose exchange completes clears the address */
+    fipsd_ble_radio_set_refuse(r->radio, false);
+    backoff_elapse(a);
+    assert(a->t->ops->connect_async(a->t, &ra) == 0);
+    in = raw_event(r, FIPSD_BLE_INBOUND_STREAM); raw_hello(r, in->stream, 0);
+    await_free(a, FIPSD_TRANSPORT_CONNECTED, &ra);
+    assert(!backoff_failures(a, &r->peer) && backoff_failures(a, &x->peer) == 1);
+    assert(a->t->ops->connect_async(a->t, &ra) == 0); /* connected: reported at once, never held off */
+    await_free(a, FIPSD_TRANSPORT_CONNECTED, &ra);
+    raw_close(in->stream); free(in);
+    puts("dial backoff: refusals and a failed exchange hold the next node dial off (nothing reaches the radio), others dial, wait doubles, completed exchange clears: ok");
+}
 /* mod.rs advertised PSM tests and the GATT PSM characteristic */
 static void psm_body(void)
 {
@@ -859,6 +963,8 @@ static void psm_body(void)
     /* the advertised PSM is dialled; a refusal forgets it, and the fallback then reaches the listener */
     assert(a->t->ops->connect_async(a->t, &ra_addr) == 0); await_free(a, FIPSD_TRANSPORT_DISCONNECTED, &ra_addr);
     fipsd_ble_stats_view s = stats(a); assert(s.connect_errors == 1 && !s.connect_timeouts);
+    assert(a->t->ops->connect_async(a->t, &ra_addr) == -1); /* the refusal backs the next dial off */
+    backoff_elapse(a);
     assert(a->t->ops->connect_async(a->t, &ra_addr) == 0); await_free(a, FIPSD_TRANSPORT_CONNECTED, &ra_addr);
     fipsd_ble_event *in = raw_event(r, FIPSD_BLE_INBOUND_STREAM); raw_close(in->stream); free(in);
     /* a timed-out dial keeps what it learned */
@@ -866,6 +972,7 @@ static void psm_body(void)
     assert(a->t->ops->connect_async(a->t, &r2_addr) == 0); await_free(a, FIPSD_TRANSPORT_DISCONNECTED, &r2_addr);
     assert(stats(a).connect_timeouts == 1 && stats(a).connect_errors == 1);
     fipsd_ble_radio_set_stall(a->radio, false);
+    backoff_elapse(a);
     assert(a->t->ops->connect_async(a->t, &r2_addr) == 0); await_free(a, FIPSD_TRANSPORT_CONNECTED, &r2_addr);
     in = raw_event(r2, FIPSD_BLE_INBOUND_STREAM); raw_close(in->stream); free(in);
     /* a UUID-only advertiser serving its OS-assigned PSM over GATT */
@@ -1271,7 +1378,7 @@ int main(void)
 {
     (void)fipsd_test_tmpdir(NULL);
     assert(fips_identity_init_secp(fipsd_host_os_entropy(), &secp) == FIPS_IDENTITY_OK);
-    psm_wire(); addresses(); pool_rules(); arbitration(); challengers(); probe_book(); recall_bounds(); reader_rules(); stats_and_config();
+    psm_wire(); addresses(); pool_rules(); arbitration(); challengers(); dial_backoff_book(); probe_book(); recall_bounds(); reader_rules(); stats_and_config();
     scenario(radio_body);
     scenario(lifecycle_body);
     scenario(discovery_body);
@@ -1280,6 +1387,7 @@ int main(void)
     scenario(pair_fd_body);
     scenario(reconnect_body);
     scenario(psm_body);
+    scenario(dial_backoff_body);
     scenario(exchange_body);
     scenario(flood_body);
     scenario(claims_body);
