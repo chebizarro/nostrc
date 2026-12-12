@@ -21,6 +21,8 @@
 #define BATCH 32
 
 static _Atomic(fipsd_ustack *) g_stack;   /* lwIP is process-wide, so is the stack */
+static _Atomic(GoChannel *) g_freed;      /* ustack_test_watch_frees */
+void ustack_test_watch_frees(GoChannel *freed) { atomic_store(&g_freed, freed); }
 
 static void set_ip(ip_addr_t *a, const uint8_t b[16])
 {
@@ -67,6 +69,8 @@ static void conn_free(fipsd_ustack *st, ustack_conn *c)
         atomic_fetch_sub_explicit(&st->streams, 1, memory_order_relaxed);
     }
     if (c->app_fd != GOF_INVALID_SOCKET) ustack_stream_close(c->app_fd);
+    GoChannel *freed = atomic_load(&g_freed);
+    if (freed) (void)go_channel_try_send(freed, st);
     free(c);
 }
 static ustack_conn *conn_new(fipsd_ustack *st, struct tcp_pcb *pcb)
@@ -78,7 +82,7 @@ static ustack_conn *conn_new(fipsd_ustack *st, struct tcp_pcb *pcb)
     c->done[0] = calloc(1, sizeof(ustack_msg)); c->done[1] = calloc(1, sizeof(ustack_msg));
     c->credits = go_channel_create(USTACK_CREDITS); c->down = go_channel_create(USTACK_DOWN_DEPTH);
     if (!c->done[0] || !c->done[1] || !c->credits || !c->down) { conn_free(st, c); return NULL; }
-    if (ustack_stream_pair(&c->fd, &c->app_fd) != 0) { c->fd = c->app_fd = GOF_INVALID_SOCKET; conn_free(st, c); return NULL; }
+    if (ustack_stream_pair(&c->fd, &c->app_fd, &c->probe) != 0) { c->fd = c->app_fd = GOF_INVALID_SOCKET; conn_free(st, c); return NULL; }
     USTACK_COUNT(st, streams);
     for (unsigned i = 0; i < USTACK_CREDITS; ++i) (void)go_channel_try_send(c->credits, c);
     c->pcb = pcb;
@@ -113,14 +117,43 @@ static void conn_fail(ustack_conn *c, bool abort_pcb)
     go_channel_close(c->credits); go_channel_close(c->down);
     ustack_stream_hang_up(c->fd);
 }
-/* Both FINs are through: lwIP finishes the PCB on its own (LAST_ACK,
- * TIME_WAIT). Never tcp_close() here: with the receive window not fully
- * reopened (the application has not drained what was acknowledged) lwIP
- * answers that with a RST and drops unacknowledged data. */
+/* An orphan's PCB (maybe_release) has gone: data arrived after the
+ * application's close (lwIP reset the peer), the peer reset, or FIN_WAIT_2
+ * outlived TCP_FIN_WAIT_TIMEOUT. */
+static void on_orphan_err(void *arg, err_t err)
+{
+    fipsd_ustack *st = arg;
+    if (err == ERR_RST) USTACK_COUNT(st, resets);
+    else USTACK_COUNT(st, aborts);
+}
+/* Our FIN is queued and the connection is done on this side, so lwIP
+ * finishes the PCB on its own:
+ *   - Both FINs are through (LAST_ACK, TIME_WAIT). Never tcp_close() here:
+ *     with the receive window not fully reopened (the application has not
+ *     drained what was acknowledged) lwIP answers that with a RST and drops
+ *     unacknowledged data.
+ *   - The application closed its descriptor while the peer has not finished
+ *     (nostrc-n64iq.14): the connection is an orphan, as a closed kernel
+ *     socket is. TF_RXCLOSED makes lwIP reset the peer if more data arrives
+ *     and drop the PCB in FIN_WAIT_2 once TCP_FIN_WAIT_TIMEOUT has passed
+ *     since now (lwIP stops refreshing pcb->tmr); without it a peer that
+ *     never sends its FIN keeps the PCB forever, and the connection, its
+ *     pair and pump down with it.
+ *     Only once every acknowledged byte is in the descriptor; until then
+ *     pump down writes into the closed pair, fails and the connection is
+ *     reset, as a close with unread data is. */
 static void maybe_release(ustack_conn *c)
 {
-    if (!c->pcb || !c->shut_done || !c->remote_fin) return;
-    detach(c->pcb); c->pcb = NULL;
+    if (!c->pcb || !c->shut_done) return;
+    struct tcp_pcb *pcb = c->pcb;
+    if (c->remote_fin) { detach(pcb); c->pcb = NULL; return; }
+    if (!c->app_gone || c->failed || c->received != c->consumed || c->ovf_head) return;
+    (void)tcp_shutdown(pcb, 1, 0);
+    pcb->tmr = tcp_ticks;
+    detach(pcb);
+    tcp_arg(pcb, c->st); tcp_err(pcb, on_orphan_err);
+    c->pcb = NULL;
+    go_channel_close(c->down);   /* nothing is queued toward the application: pump down exits */
 }
 
 /* Toward the application, in order, never refused: lwIP holds refused data
@@ -377,6 +410,7 @@ static void handle(fipsd_ustack *st, ustack_msg *m)
         return;
     case USTACK_MSG_SHUT:
         c->shut_req = true;
+        c->app_gone = c->probe && !c->remote_fin && ustack_stream_app_gone(c->fd);
         flush(c);
         free(m);
         (void)conn_maybe_free(c);
@@ -385,6 +419,7 @@ static void handle(fipsd_ustack *st, ustack_msg *m)
         c->consumed += m->len;
         if (c->pcb) tcp_recved(c->pcb, (u16_t)m->len);
         down_flush(c);
+        maybe_release(c);
         break;
     case USTACK_MSG_PUMP_DONE:
         c->exited[m->pump] = true;
@@ -415,6 +450,21 @@ static bool quiesced(const fipsd_ustack *st)
     for (const struct tcp_pcb *p = tcp_tw_pcbs; p; p = p->next)
         if ((u32_t)(tcp_ticks - p->tmr) * TCP_SLOW_INTERVAL < FIPSD_USTACK_LINGER_MS) return false;
     return true;
+}
+
+/* An application that shut down its writing side and closed its descriptor
+ * later, while the peer stays silent, leaves no event behind: the pair is
+ * checked again on each lwIP slow timer tick, which runs anyway while the
+ * PCB is open (it adds no wakeup), and only for connections waiting for the
+ * peer's FIN on a pair that shows the close. */
+static void check_orphans(fipsd_ustack *st)
+{
+    if (tcp_ticks == st->ticks) return;
+    st->ticks = tcp_ticks;
+    for (ustack_conn *c = st->conns; c; c = c->next) {
+        if (!c->pcb || !c->probe || !c->shut_done || c->remote_fin || c->app_gone || c->failed) continue;
+        if ((c->app_gone = ustack_stream_app_gone(c->fd))) maybe_release(c);   /* c stays until pump down exits */
+    }
 }
 
 /* ---- pipes ---- */
@@ -514,7 +564,11 @@ static void teardown(fipsd_ustack *st)
         handle(st, m);
     }
     /* PCBs released to lwIP (closing, TIME_WAIT) die with the stack. */
-    while (tcp_active_pcbs) { tcp_abort(tcp_active_pcbs); USTACK_COUNT(st, aborts); }
+    while (tcp_active_pcbs) {
+        tcp_err(tcp_active_pcbs, NULL);   /* an orphan's callback would count it twice */
+        tcp_abort(tcp_active_pcbs);
+        USTACK_COUNT(st, aborts);
+    }
     while (tcp_tw_pcbs) tcp_abort(tcp_tw_pcbs);
     for (size_t i = 0; i < st->npipes; ++i) if_down(&st->pipes[i]);
     go_channel_close(st->events);
@@ -556,6 +610,7 @@ static void stack_fiber(void *arg)
             }
         }
         sys_check_timeouts();
+        check_orphans(st);
         if (st->quiesce && quiesced(st)) {
             USTACK_COUNT(st, quiesced);
             ustack_req_reply(st->quiesce, 0, GOF_INVALID_SOCKET);

@@ -64,7 +64,15 @@
  * writes on Linux need MSG_NOSIGNAL or its own SIGPIPE disposition (SO_NOSIGPIPE
  * covers them where it exists). A reset reaches the application as end of
  * stream (reads return 0, writes fail with EPIPE), as a local stream pair
- * cannot carry ECONNRESET. On macOS do not block in recv() under SO_RCVTIMEO
+ * cannot carry ECONNRESET. Closing a descriptor while the peer has not
+ * finished makes the connection an orphan, as closing a kernel socket does
+ * (nostrc-n64iq.14): it is freed at once and lwIP finishes the PCB, resetting
+ * the peer if it sends more and dropping it in FIN_WAIT_2 once
+ * TCP_FIN_WAIT_TIMEOUT has passed since the close. Only a POSIX local pair shows the close (shutdown(SHUT_WR)
+ * looks the same on a TCP pair and on Windows): there, a closed connection
+ * whose peer stays open and silent lasts until the peer sends or the stop. A
+ * close after a shutdown(SHUT_WR) is seen on lwIP's next slow timer tick.
+ * On macOS do not block in recv() under SO_RCVTIMEO
  * on a descriptor: the kernel can miss an end of stream signalled while the
  * call goes to sleep and keep it asleep for the whole timeout (reproduced on
  * macOS 27 with a bare socketpair); wait in poll()/kqueue, or block without a

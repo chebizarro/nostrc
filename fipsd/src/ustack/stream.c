@@ -129,10 +129,16 @@ static int local_pair(gof_socket_t sv[2])
     return 0;
 }
 #endif
-int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end)
+int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end, bool *probe)
 {
     gof_socket_t sv[2];
-    if ((atomic_load(&force_loopback) || local_pair(sv) != 0) && loopback_pair(sv) != 0) return -1;
+    bool local = !atomic_load(&force_loopback) && local_pair(sv) == 0;
+    if (!local && loopback_pair(sv) != 0) return -1;
+#if defined(_WIN32)
+    *probe = false;
+#else
+    *probe = local;
+#endif
 #if !defined(_WIN32)
     if (gof_io_register_owned_fd(sv[0]) != 0) { int e = fipsd_io_errno(); close_both(sv[0], sv[1]); errno = e; return -1; }
 #endif
@@ -174,6 +180,25 @@ size_t ustack_stream_unread(gof_socket_t fd)
 #else
     int unread = 0;
     return ioctl(fd, FIONREAD, &unread) == 0 && unread > 0 ? (size_t)unread : 0;
+#endif
+}
+/* A zero-length send fails with EPIPE once the other end of a POSIX
+ * socketpair is closed or has shut down its reading side (Linux, macOS), and
+ * succeeds after it only shut down its writing side. Nothing tells those
+ * apart on a TCP pair (both are a FIN) or on Windows AF_UNIX (zero-length
+ * sends succeed and WSAPoll reports POLLHUP for both), so those pairs report
+ * *probe false. */
+bool ustack_stream_app_gone(gof_socket_t fd)
+{
+#if defined(_WIN32)
+    (void)fd;
+    return false;
+#else
+    int flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;   /* elsewhere SO_NOSIGPIPE (quiet) */
+#endif
+    return send(fd, "", 0, flags) < 0 && (errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN);
 #endif
 }
 /* The down pump's writes: never SIGPIPE (the application may have closed). */

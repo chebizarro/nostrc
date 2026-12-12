@@ -68,6 +68,8 @@ typedef struct ustack_conn {
     uint64_t received, consumed;    /* bytes toward the application: queued; written into fd */
     bool spawned[2], exited[2];
     bool shut_req, shut_done, remote_fin, failed;
+    bool probe;                     /* the pair shows the application's close (ustack_stream_app_gone) */
+    bool app_gone;                  /* the application closed its end in both directions */
     ustack_req *connecting;
     fips_ipv6_address remote;
     struct ustack_conn *prev, *next;
@@ -117,6 +119,7 @@ struct fipsd_ustack {
     ustack_conn *conns;
     fipsd_ustack_listener *listeners;
     ustack_req *quiesce;
+    uint32_t ticks;                 /* lwIP's slow timer count at the last orphan check */
 #define USTACK_COUNTER_FIELD(name) _Atomic uint64_t name;
     USTACK_COUNTERS(USTACK_COUNTER_FIELD)
 #undef USTACK_COUNTER_FIELD
@@ -126,10 +129,19 @@ struct fipsd_ustack {
 /* ---- stream.c, for the stack fiber ---- */
 /* A local connected stream pair: *stack_end for the pumps (registered for
  * fiber I/O), *app_end for the application (blocking); neither raises
- * SIGPIPE nor is inherited by child processes (stream.c). */
-int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end);
+ * SIGPIPE nor is inherited by child processes (stream.c). *probe: whether
+ * ustack_stream_app_gone can see the application's close on this pair. */
+int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end, bool *probe);
+/* After the stack end read end of stream: true once the application has
+ * closed its end (or shut down its reading side), false while it can still
+ * read (it only shut down its writing side). Never parks. Meaningful only on
+ * a pair whose *probe was true; false otherwise. */
+bool ustack_stream_app_gone(gof_socket_t fd);
 /* Test seam: the loopback TCP pair every platform falls back to, always. */
 void ustack_stream_force_loopback(bool on);
+/* Test seam (stack.c): while `freed` is set, each freed connection posts a
+ * token on it (try_send, never blocks). NULL stops it. */
+void ustack_test_watch_frees(GoChannel *freed);
 /* Unregister (after every user is joined) and close the stack end. */
 void ustack_stream_close_stack_end(gof_socket_t fd);
 void ustack_stream_close(gof_socket_t fd);
