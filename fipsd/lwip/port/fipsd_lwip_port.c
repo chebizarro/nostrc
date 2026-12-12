@@ -1,5 +1,6 @@
 /* What lwIP asks its host for (nostrc-n64iq.2): a millisecond clock for its
- * timers and a random source for initial sequence numbers and ports. */
+ * timers and a random source for initial sequence numbers and ports; and the
+ * source-address route hook (fipsd_lwip_hooks.h). */
 #include <sodium.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -8,6 +9,8 @@
 #endif
 #include "lwip/opt.h"
 #include "lwip/sys.h"
+#include "lwip/netif.h"
+#include "lwip/ip6_addr.h"
 
 u32_t sys_now(void)
 {
@@ -23,4 +26,17 @@ u32_t sys_now(void)
 uint32_t fipsd_lwip_port_rand(void)
 {
     return randombytes_random();
+}
+
+struct netif *fipsd_lwip_route_by_source(const struct ip6_addr *src, const struct ip6_addr *dest)
+{
+    (void)dest;
+    struct netif *netif;
+    if (!src || ip6_addr_isany(src)) return NULL;
+    NETIF_FOREACH(netif) {
+        if (!netif_is_up(netif) || !netif_is_link_up(netif)) continue;
+        for (int i = 0; i < LWIP_IPV6_NUM_ADDRESSES; ++i)
+            if (ip6_addr_isvalid(netif_ip6_addr_state(netif, i)) && ip6_addr_eq(src, netif_ip6_addr(netif, i))) return netif;
+    }
+    return NULL;
 }

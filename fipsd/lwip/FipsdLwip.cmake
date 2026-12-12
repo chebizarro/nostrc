@@ -8,7 +8,9 @@
 #   port/fipsd_lwip_prefix.h every external lwIP symbol renamed fipsd_lwip_*, so
 #                            the archive links next to fipsd_lib (its own tcp_*
 #                            names) and inside host programs
-# Built but not linked into fipsd; FipsdLwipSymbolPrefixTest fails when an lwIP
+#   port/fipsd_lwip_hooks.h  the source-address route hook (one netif per pipe)
+# Linked into fipsd_lib for the userspace TCP stack (src/ustack); only its
+# stack.c includes lwIP headers. FipsdLwipSymbolPrefixTest fails when an lwIP
 # global escapes the prefix. To regenerate the list after an lwIP update:
 #   cmake --build <build> --target fipsd_lwip_symbols
 include_guard(GLOBAL)

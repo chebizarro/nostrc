@@ -1,0 +1,139 @@
+#ifndef FIPSD_USTACK_INTERNAL_H
+#define FIPSD_USTACK_INTERNAL_H
+/* Shared by stack.c (the stack fiber: every lwIP call) and stream.c (the
+ * application-facing side: requests, stream pairs, pump fibers). stream.c
+ * includes no lwIP header, so lwIP's renaming macros and byte-order helpers
+ * stay away from socket code; lwIP types appear here only as opaque structs. */
+#include "ustack/ustack.h"
+#include "channel.h"
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define USTACK_CHUNK 16384u          /* bytes per pump read toward TCP */
+#define USTACK_CREDITS 8u            /* chunks in flight per connection toward TCP */
+#define USTACK_DOWN_DEPTH 64u        /* segments queued toward a pump; more wait in order behind it */
+#define USTACK_EVENT_DEPTH 1024u
+#define USTACK_ACCEPT_DEPTH 64u
+
+struct tcp_pcb;
+struct netif;
+
+typedef enum ustack_msg_kind {
+    USTACK_MSG_CONNECT, USTACK_MSG_LISTEN, USTACK_MSG_UNLISTEN, USTACK_MSG_QUIESCE,
+    USTACK_MSG_DATA,       /* pump up: application bytes */
+    USTACK_MSG_SHUT,       /* pump up: the application's end of stream */
+    USTACK_MSG_CONSUMED,   /* pump down: a chunk written into the descriptor */
+    USTACK_MSG_PUMP_DONE   /* a pump exited (pump: 0 up, 1 down; failed) */
+} ustack_msg_kind;
+
+/* An application request, answered on `reply` by the stack fiber. */
+typedef struct ustack_req {
+    _Atomic int refs;               /* the requester and the stack fiber */
+    _Atomic bool abandoned;         /* the requester stopped waiting */
+    GoChannel *reply;               /* capacity 1; the value is the request */
+    bool has_local;
+    fips_ipv6_address local, remote;
+    uint16_t port;
+    fipsd_ustack_listener *listener; /* LISTEN result, UNLISTEN argument */
+    int error;
+    gof_socket_t fd;                /* CONNECT result; closed with the request unless taken */
+    bool taken;
+} ustack_req;
+
+/* Every message to the stack fiber; DATA and CONSUMED carry bytes. */
+typedef struct ustack_msg {
+    ustack_msg_kind kind;
+    struct ustack_conn *conn;
+    ustack_req *req;
+    struct ustack_msg *next;        /* the stack fiber's in-order lists */
+    int pump;
+    bool failed;
+    size_t len, off;
+    uint8_t bytes[];
+} ustack_msg;
+
+typedef struct ustack_conn {
+    fipsd_ustack *st;
+    gof_socket_t fd;                /* the stack end, read and written by the pumps */
+    gof_socket_t app_fd;            /* the application end until it is handed over */
+    GoChannel *credits, *down;
+    ustack_msg *done[2];            /* each pump's exit message, preallocated */
+    _Atomic uint64_t up_pending;    /* bytes pump up has taken off fd that the stack has not queued yet */
+    /* stack fiber only */
+    struct tcp_pcb *pcb;            /* NULL once released to lwIP, reset or aborted */
+    ustack_msg *head, *tail;        /* application bytes lwIP has not taken yet */
+    ustack_msg *ovf_head, *ovf_tail;/* bytes toward the application behind a full `down` */
+    uint64_t received, consumed;    /* bytes toward the application: queued; written into fd */
+    bool spawned[2], exited[2];
+    bool shut_req, shut_done, remote_fin, failed;
+    ustack_req *connecting;
+    fips_ipv6_address remote;
+    struct ustack_conn *prev, *next;
+} ustack_conn;
+
+/* What an accept queue carries. */
+typedef struct ustack_accepted {
+    gof_socket_t fd;
+    fips_ipv6_address remote;
+} ustack_accepted;
+
+struct fipsd_ustack_listener {
+    fipsd_ustack *st;
+    struct tcp_pcb *pcb;            /* stack fiber */
+    GoChannel *accepted;            /* ustack_accepted * */
+    uint16_t port;
+    fipsd_ustack_listener *prev, *next;
+};
+
+typedef struct ustack_if {
+    fipsd_ustack *st;
+    fipsd_ipv6_pipe *pipe;
+    struct netif *netif;            /* allocated by stack.c */
+    uint8_t addr[16];
+    uint8_t *scratch;               /* the pipe's MTU: a chained pbuf made contiguous */
+    uint16_t mtu;
+    bool up;
+} ustack_if;
+
+#define USTACK_COUNTERS(X) X(frames_in) X(frames_out) X(out_full) X(out_closed) X(out_errors) X(in_errors) \
+    X(connects) X(connected) X(connect_failed) X(accepted) X(accept_dropped) X(resets) X(aborts) X(streams) X(quiesced)
+
+struct fipsd_ustack {
+    fipsd_subsystem sub;
+    fipsd_runtime *rt;
+    GoChannel *events;              /* ustack_msg * toward the stack fiber */
+    GoChannel *stop;                /* closed by the subsystem's stop */
+    GoChannel *done;                /* closed once the stack fiber has torn down */
+    _Atomic bool running;           /* the stack fiber takes messages */
+    bool started;
+    size_t npipes;
+    ustack_if pipes[FIPSD_USTACK_MAX_PIPES];
+    /* stack fiber only */
+    ustack_conn *conns;
+    fipsd_ustack_listener *listeners;
+    ustack_req *quiesce;
+#define USTACK_COUNTER_FIELD(name) _Atomic uint64_t name;
+    USTACK_COUNTERS(USTACK_COUNTER_FIELD)
+#undef USTACK_COUNTER_FIELD
+};
+#define USTACK_COUNT(st, f) atomic_fetch_add_explicit(&(st)->f, 1, memory_order_relaxed)
+
+/* ---- stream.c, for the stack fiber ---- */
+/* A local connected stream pair: *stack_end for the pumps (registered for
+ * fiber I/O), *app_end for the application; neither raises SIGPIPE. */
+int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end);
+/* Unregister (after every user is joined) and close the stack end. */
+void ustack_stream_close_stack_end(gof_socket_t fd);
+void ustack_stream_close(gof_socket_t fd);
+/* Ends both directions of the stack end and cancels pump waits on it: the
+ * application reads what is buffered and then end of stream. */
+void ustack_stream_hang_up(gof_socket_t fd);
+/* Bytes the application wrote into the pair that the stack end has not read. */
+size_t ustack_stream_unread(gof_socket_t fd);
+/* Spawns pump `which` (0 up, 1 down) on the runtime. 0 or -1. */
+int ustack_pump_spawn(ustack_conn *c, int which);
+/* Answers a request and drops the stack fiber's reference. */
+void ustack_req_reply(ustack_req *r, int error, gof_socket_t fd);
+#endif

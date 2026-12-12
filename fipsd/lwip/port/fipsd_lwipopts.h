@@ -3,9 +3,8 @@
 /* lwIP configuration for fipsd's embedded node (nostrc-n64iq.2): IPv6 + TCP
  * only, raw API, no OS layer. One fiber owns every lwIP call, so NO_SYS=1 with
  * no locking is sound even on a multi-worker scheduler: the fiber may migrate
- * between threads but never runs twice at once. Validated by the spike
- * (fipsd/spike/userspace_tcp, nostrc-28k61); its lwipopts.h adds a route hook
- * on top of this file. */
+ * between threads but never runs twice at once (fipsd/src/ustack, nostrc-n64iq.3;
+ * validated by the spike nostrc-28k61). */
 #include "fipsd_lwip_prefix.h"
 
 #define NO_SYS                      1
@@ -51,5 +50,8 @@
 #define LWIP_TCP_SACK_OUT           0
 #define LWIP_CALLBACK_API           1
 #define LWIP_STATS                  0
+/* One netif per packet pipe; route by source address (fipsd_lwip_hooks.h). */
+#define LWIP_HOOK_FILENAME          "fipsd_lwip_hooks.h"
+#define LWIP_HOOK_IP6_ROUTE(src, dest) fipsd_lwip_route_by_source((src), (dest))
 #define LWIP_DEBUG                  0
 #endif

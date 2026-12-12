@@ -4,11 +4,16 @@
  * node out of a loaded configuration, shared by fipsd's main and the embedded
  * node library (nostrc-n64iq.7) so the two cannot drift. It builds, in this
  * order, the protocol handlers (with the graceful-drain Disconnect), the node,
- * the transports (UDP, Ethernet, TCP, Tor, Nym, BLE), the TUN device and its
- * IPv6 shim (tun.enabled), the native datagram API (node.native_api.enabled),
+ * the transports (UDP, Ethernet, TCP, Tor, Nym, BLE), the host interface, the
+ * native datagram API (node.native_api.enabled),
  * the Nostr rendezvous runtime and node driver (node.rendezvous.nostr.enabled)
  * and mDNS (node.rendezvous.lan.enabled), and chains the control provider
  * (handlers, then TUN, then native API).
+ *
+ * The host interface is the TUN device and its IPv6 shim (tun.enabled; fipsd),
+ * or, with fipsd_assembly_options.userspace_stack (the embedded node), a
+ * packet pipe, the shim on it and the userspace TCP stack (ustack/ustack.h)
+ * whatever tun.enabled says: no device, no privilege, streams as descriptors.
  *
  * The host keeps what belongs to a daemon: logging and its file, the umask,
  * loading and reloading the configuration (fipsd_config_service, SIGHUP), the
@@ -25,6 +30,9 @@
 #include "node/handlers/handlers.h"
 #include "runtime.h"
 #include "tun/tun.h"
+#include "ipv6/pipe.h"
+#include "ipv6/shim.h"
+#include "ustack/ustack.h"
 
 typedef struct fipsd_assembly fipsd_assembly;
 
@@ -33,11 +41,22 @@ typedef struct fipsd_assembly fipsd_assembly;
  * is not reported here: fipsd_assembly_register() refuses the assembly, as
  * the daemon's start-up always has. NULL only when out of memory. */
 fipsd_assembly *fipsd_assembly_create(const fipsd_config *config, GoSwap *snapshots);
+typedef struct fipsd_assembly_options {
+    bool userspace_stack;   /* a packet pipe and the userspace TCP stack instead of a TUN */
+} fipsd_assembly_options;
+/* fipsd_assembly_create with options (NULL: fipsd's defaults). One userspace
+ * stack per process: a second one makes fipsd_assembly_register() refuse. */
+fipsd_assembly *fipsd_assembly_create_with(const fipsd_config *config, GoSwap *snapshots,
+                                           const fipsd_assembly_options *options);
 /* After the runtime is destroyed: every piece, in dependency order. NULL is a no-op. */
 void fipsd_assembly_destroy(fipsd_assembly *assembly);
 
-/* Registers, in order: the node; the TUN service when tun.enabled; then the
- * host's `after_host` subsystems (NULL entries skipped); the native API, the
+/* Registers, in order: the node; the host interface (the TUN service when
+ * tun.enabled; with the userspace stack, the shim's subsystem and then the
+ * stack's, so a graceful drain quiesces and stops the stack, then stops the
+ * shim, which carries the pipe's last packets into the node, and then drains
+ * the node); then the host's `after_host` subsystems (NULL entries skipped);
+ * the native API, the
  * Nostr rendezvous runtime and mDNS when enabled. 0, or -1 when a required
  * piece is missing or a registration fails (the host reports start-up
  * failure). Register host subsystems that must start first before this call,
@@ -53,6 +72,11 @@ fipsd_node_handlers *fipsd_assembly_handlers(const fipsd_assembly *assembly);
 fipsd_node *fipsd_assembly_node(const fipsd_assembly *assembly);
 /* NULL unless tun.enabled (and the device could be created). */
 fipsd_tun *fipsd_assembly_tun(const fipsd_assembly *assembly);
+/* NULL unless the userspace stack was asked for (and could be created). */
+fipsd_ipv6_pipe *fipsd_assembly_pipe(const fipsd_assembly *assembly);
+fipsd_ustack *fipsd_assembly_ustack(const fipsd_assembly *assembly);
+/* The IPv6 shim on the TUN or the pipe; NULL without a host interface. */
+fipsd_ipv6_shim *fipsd_assembly_shim(const fipsd_assembly *assembly);
 /* The chained control provider; meaningful only with handlers. */
 fipsd_control_provider fipsd_assembly_provider(const fipsd_assembly *assembly);
 #endif

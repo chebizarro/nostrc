@@ -1,0 +1,640 @@
+/* The stack fiber of the userspace TCP stack (ustack.h): the only code that
+ * calls lwIP. lwIP headers come last: they rename lwIP's external symbols
+ * with object-like macros (fipsd/lwip/port/fipsd_lwip_prefix.h). */
+#define _DEFAULT_SOURCE 1
+#define _DARWIN_C_SOURCE 1
+#include "ustack/internal.h"
+#include "log.h"
+#include "select.h"
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lwip/init.h"
+#include "lwip/timeouts.h"
+#include "lwip/netif.h"
+#include "lwip/ip6.h"
+#include "lwip/tcp.h"
+#include "lwip/pbuf.h"
+#include "lwip/priv/tcp_priv.h"   /* tcp_active_pcbs, tcp_tw_pcbs: the quiesce check and the stop */
+
+#define MOD "ustack"
+#define BATCH 32
+
+static _Atomic(fipsd_ustack *) g_stack;   /* lwIP is process-wide, so is the stack */
+
+static void set_ip(ip_addr_t *a, const uint8_t b[16])
+{
+    memset(a, 0, sizeof *a);
+    memcpy(ip_2_ip6(a)->addr, b, 16);
+    IP_SET_TYPE_VAL(*a, IPADDR_TYPE_V6);
+}
+static void get_ip(fips_ipv6_address *out, const ip_addr_t *a) { memcpy(out->bytes, ip_2_ip6(a)->addr, 16); }
+/* The up pipe that holds `local`, or the first up pipe; NULL with *error. */
+static ustack_if *find_if(fipsd_ustack *st, const ustack_req *r, int *error)
+{
+    *error = r->has_local ? EADDRNOTAVAIL : ENETDOWN;
+    for (size_t i = 0; i < st->npipes; ++i) {
+        ustack_if *u = &st->pipes[i];
+        if (u->up && (!r->has_local || !memcmp(u->addr, r->local.bytes, 16))) return u;
+    }
+    return NULL;
+}
+
+/* ---- connections ---- */
+static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err);
+static err_t on_sent(void *arg, struct tcp_pcb *pcb, u16_t len);
+static void on_err(void *arg, err_t err);
+
+static void detach(struct tcp_pcb *pcb)
+{
+    tcp_arg(pcb, NULL); tcp_recv(pcb, NULL); tcp_sent(pcb, NULL); tcp_err(pcb, NULL);
+}
+static void free_list(ustack_msg *m)
+{
+    while (m) { ustack_msg *next = m->next; free(m); m = next; }
+}
+static void conn_free(fipsd_ustack *st, ustack_conn *c)
+{
+    if (c->prev) c->prev->next = c->next; else if (st->conns == c) st->conns = c->next;
+    if (c->next) c->next->prev = c->prev;
+    free_list(c->head); free_list(c->ovf_head);
+    void *v;
+    if (c->down) { while (go_channel_try_receive(c->down, &v) == 0) free(v); go_channel_unref(c->down); }
+    if (c->credits) go_channel_unref(c->credits);
+    for (int i = 0; i < 2; ++i) if (!c->spawned[i]) free(c->done[i]);   /* a spawned pump hands its own over */
+    if (c->fd != GOF_INVALID_SOCKET) {
+        ustack_stream_close_stack_end(c->fd);
+        atomic_fetch_sub_explicit(&st->streams, 1, memory_order_relaxed);
+    }
+    if (c->app_fd != GOF_INVALID_SOCKET) ustack_stream_close(c->app_fd);
+    free(c);
+}
+static ustack_conn *conn_new(fipsd_ustack *st, struct tcp_pcb *pcb)
+{
+    ustack_conn *c = calloc(1, sizeof *c);
+    if (!c) return NULL;
+    c->st = st; c->fd = c->app_fd = GOF_INVALID_SOCKET;
+    atomic_init(&c->up_pending, 0);
+    c->done[0] = calloc(1, sizeof(ustack_msg)); c->done[1] = calloc(1, sizeof(ustack_msg));
+    c->credits = go_channel_create(USTACK_CREDITS); c->down = go_channel_create(USTACK_DOWN_DEPTH);
+    if (!c->done[0] || !c->done[1] || !c->credits || !c->down) { conn_free(st, c); return NULL; }
+    if (ustack_stream_pair(&c->fd, &c->app_fd) != 0) { c->fd = c->app_fd = GOF_INVALID_SOCKET; conn_free(st, c); return NULL; }
+    USTACK_COUNT(st, streams);
+    for (unsigned i = 0; i < USTACK_CREDITS; ++i) (void)go_channel_try_send(c->credits, c);
+    c->pcb = pcb;
+    tcp_arg(pcb, c); tcp_recv(pcb, on_recv); tcp_sent(pcb, on_sent); tcp_err(pcb, on_err);
+    c->next = st->conns;
+    if (st->conns) st->conns->prev = c;
+    st->conns = c;
+    return c;
+}
+/* Freed once lwIP no longer calls back, no request waits on it and every
+ * spawned pump has exited (they use fd and the channels). */
+static bool conn_maybe_free(ustack_conn *c)
+{
+    if (c->pcb || c->connecting) return false;
+    for (int i = 0; i < 2; ++i) if (c->spawned[i] && !c->exited[i]) return false;
+    conn_free(c->st, c);
+    return true;
+}
+/* The connection is over without a graceful close: abort the PCB (RST) when
+ * lwIP still has it, drop what lwIP had not taken, and hang up the pair so
+ * both pumps exit. */
+static void conn_fail(ustack_conn *c, bool abort_pcb)
+{
+    if (c->pcb) {
+        struct tcp_pcb *pcb = c->pcb;
+        detach(pcb); c->pcb = NULL;
+        if (abort_pcb) { tcp_abort(pcb); USTACK_COUNT(c->st, aborts); }
+    }
+    if (c->failed) return;
+    c->failed = true;
+    free_list(c->head); c->head = c->tail = NULL;
+    go_channel_close(c->credits); go_channel_close(c->down);
+    ustack_stream_hang_up(c->fd);
+}
+/* Both FINs are through: lwIP finishes the PCB on its own (LAST_ACK,
+ * TIME_WAIT). Never tcp_close() here: with the receive window not fully
+ * reopened (the application has not drained what was acknowledged) lwIP
+ * answers that with a RST and drops unacknowledged data. */
+static void maybe_release(ustack_conn *c)
+{
+    if (!c->pcb || !c->shut_done || !c->remote_fin) return;
+    detach(c->pcb); c->pcb = NULL;
+}
+
+/* Toward the application, in order, never refused: lwIP holds refused data
+ * and offers it again from its fast timer, which no longer visits a PCB that
+ * a FIN behind that data moved to TIME_WAIT, stranding the bytes and the EOF.
+ * Bounded by the receive window, as tcp_recved() follows consumption. */
+static void down_flush(ustack_conn *c)
+{
+    while (c->ovf_head && go_channel_try_send(c->down, c->ovf_head) == 0) {
+        c->ovf_head = c->ovf_head->next;
+        if (!c->ovf_head) c->ovf_tail = NULL;
+    }
+}
+static void down_push(ustack_conn *c, ustack_msg *k)
+{
+    k->next = NULL;
+    if (!c->ovf_head && go_channel_try_send(c->down, k) == 0) return;
+    if (c->ovf_tail) c->ovf_tail->next = k; else c->ovf_head = k;
+    c->ovf_tail = k;
+}
+static void flush(ustack_conn *c)
+{
+    if (!c->pcb) return;
+    while (c->head) {
+        ustack_msg *k = c->head;
+        size_t left = k->len - k->off;
+        u16_t room = tcp_sndbuf(c->pcb);
+        if (!room) break;
+        u16_t n = (u16_t)(left < room ? left : room);
+        if (tcp_write(c->pcb, k->bytes + k->off, n, TCP_WRITE_FLAG_COPY) != ERR_OK) break;   /* queue full: on_sent resumes */
+        k->off += n;
+        if (k->off == k->len) {
+            c->head = k->next;
+            if (!c->head) c->tail = NULL;
+            free(k);
+            (void)go_channel_try_send(c->credits, c);
+        }
+    }
+    /* With a full send queue lwIP marks the FIN pending (TF_CLOSEPEND) and
+     * sends it later on its own; the quiesce check counts that. */
+    if (!c->head && c->shut_req && !c->shut_done) { (void)tcp_shutdown(c->pcb, 0, 1); c->shut_done = true; }
+    (void)tcp_output(c->pcb);
+    maybe_release(c);
+}
+static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
+{
+    (void)err;
+    ustack_conn *c = arg;
+    if (!c) { if (p) { tcp_recved(pcb, p->tot_len); pbuf_free(p); } return ERR_OK; }
+    ustack_msg *k = malloc(sizeof *k + (p ? p->tot_len : 0));
+    if (!k) {   /* refusing would strand data: reset instead */
+        if (p) pbuf_free(p);
+        conn_fail(c, true);
+        (void)conn_maybe_free(c);
+        return ERR_ABRT;
+    }
+    memset(k, 0, sizeof *k);
+    if (!p) {   /* the peer's FIN: an empty chunk ends the application's stream */
+        if (c->remote_fin) { free(k); return ERR_OK; }
+        c->remote_fin = true;
+        down_push(c, k);
+        maybe_release(c);
+        (void)conn_maybe_free(c);
+        return ERR_OK;
+    }
+    k->len = pbuf_copy_partial(p, k->bytes, p->tot_len, 0);
+    pbuf_free(p);
+    c->received += k->len;
+    down_push(c, k);
+    return ERR_OK;
+}
+static err_t on_sent(void *arg, struct tcp_pcb *pcb, u16_t len)
+{
+    (void)pcb; (void)len;
+    ustack_conn *c = arg;
+    if (c) { flush(c); (void)conn_maybe_free(c); }
+    return ERR_OK;
+}
+static int errno_of(err_t err, bool connecting)
+{
+    switch (err) {
+    case ERR_RST: return connecting ? ECONNREFUSED : ECONNRESET;
+    case ERR_ABRT: return ETIMEDOUT;   /* lwIP gave up retransmitting */
+    case ERR_CLSD: return ENOTCONN;
+    default: return EIO;
+    }
+}
+/* lwIP has freed the PCB. */
+static void on_err(void *arg, err_t err)
+{
+    ustack_conn *c = arg;
+    if (!c) return;
+    c->pcb = NULL;
+    if (c->connecting) {
+        ustack_req *r = c->connecting;
+        c->connecting = NULL;
+        USTACK_COUNT(c->st, connect_failed);
+        ustack_req_reply(r, errno_of(err, true), GOF_INVALID_SOCKET);
+    } else if (err == ERR_RST) {
+        USTACK_COUNT(c->st, resets);
+    }
+    conn_fail(c, false);
+    (void)conn_maybe_free(c);
+}
+/* Spawns both pumps; false (the connection failed, a spawned pump exits on
+ * its own) when one cannot be. */
+static bool conn_pumps(ustack_conn *c)
+{
+    for (int i = 0; i < 2; ++i) {
+        c->spawned[i] = ustack_pump_spawn(c, i) == 0;
+        if (!c->spawned[i]) return false;
+    }
+    return true;
+}
+static err_t on_connected(void *arg, struct tcp_pcb *pcb, err_t err)
+{
+    (void)pcb; (void)err;   /* lwIP calls this with ERR_OK only */
+    ustack_conn *c = arg;
+    fipsd_ustack *st = c->st;
+    ustack_req *r = c->connecting;
+    c->connecting = NULL;
+    int error = atomic_load(&r->abandoned) ? ECANCELED : conn_pumps(c) ? 0 : ENOMEM;
+    if (error) {
+        USTACK_COUNT(st, connect_failed);
+        ustack_req_reply(r, error, GOF_INVALID_SOCKET);
+        conn_fail(c, true);
+        (void)conn_maybe_free(c);
+        return ERR_ABRT;
+    }
+    gof_socket_t fd = c->app_fd;
+    c->app_fd = GOF_INVALID_SOCKET;   /* the requester's now */
+    USTACK_COUNT(st, connected);
+    ustack_req_reply(r, 0, fd);
+    return ERR_OK;
+}
+static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err)
+{
+    fipsd_ustack_listener *l = arg;
+    if (!l || err != ERR_OK || !pcb) return ERR_VAL;
+    fipsd_ustack *st = l->st;
+    ustack_conn *c = conn_new(st, pcb);
+    if (!c) { tcp_abort(pcb); USTACK_COUNT(st, aborts); return ERR_ABRT; }
+    get_ip(&c->remote, &pcb->remote_ip);
+    ustack_accepted *a = malloc(sizeof *a);
+    if (a) { a->fd = c->app_fd; a->remote = c->remote; }
+    if (!a || go_channel_try_send(l->accepted, a) != 0) {
+        free(a);
+        USTACK_COUNT(st, accept_dropped);
+        conn_fail(c, true);
+        (void)conn_maybe_free(c);
+        return ERR_ABRT;
+    }
+    c->app_fd = GOF_INVALID_SOCKET;   /* queued for the application */
+    USTACK_COUNT(st, accepted);
+    if (!conn_pumps(c)) { conn_fail(c, true); return ERR_ABRT; }   /* the application reads end of stream */
+    return ERR_OK;
+}
+
+/* ---- requests ---- */
+static void do_connect(fipsd_ustack *st, ustack_req *r)
+{
+    USTACK_COUNT(st, connects);
+    int error = 0;
+    ustack_if *u = find_if(st, r, &error);
+    struct tcp_pcb *pcb = u ? tcp_new_ip_type(IPADDR_TYPE_V6) : NULL;
+    if (u && !pcb) error = ENOMEM;
+    ip_addr_t local, remote;
+    if (pcb) {
+        set_ip(&local, u->addr); set_ip(&remote, r->remote.bytes);
+        if (tcp_bind(pcb, &local, 0) != ERR_OK) { (void)tcp_close(pcb); pcb = NULL; error = EADDRNOTAVAIL; }
+    }
+    ustack_conn *c = pcb ? conn_new(st, pcb) : NULL;
+    if (pcb && !c) { (void)tcp_close(pcb); error = ENOMEM; }
+    if (c) {
+        c->remote = r->remote;
+        c->connecting = r;
+        err_t e = tcp_connect(pcb, &remote, r->port, on_connected);
+        if (e == ERR_OK) return;
+        c->connecting = NULL;
+        detach(pcb); c->pcb = NULL;
+        (void)tcp_close(pcb);
+        (void)conn_maybe_free(c);
+        error = e == ERR_RTE ? EHOSTUNREACH : e == ERR_MEM ? ENOMEM : EINVAL;
+    }
+    USTACK_COUNT(st, connect_failed);
+    ustack_req_reply(r, error, GOF_INVALID_SOCKET);
+}
+static void do_listen(fipsd_ustack *st, ustack_req *r)
+{
+    int error = 0;
+    ip_addr_t local;
+    static const uint8_t any[16];
+    ustack_if *u = r->has_local ? find_if(st, r, &error) : NULL;
+    if (r->has_local && !u) { ustack_req_reply(r, error, GOF_INVALID_SOCKET); return; }
+    set_ip(&local, u ? u->addr : any);
+    struct tcp_pcb *pcb = tcp_new_ip_type(IPADDR_TYPE_V6);
+    if (!pcb) { ustack_req_reply(r, ENOMEM, GOF_INVALID_SOCKET); return; }
+    if (tcp_bind(pcb, &local, r->port) != ERR_OK) { (void)tcp_close(pcb); ustack_req_reply(r, EADDRINUSE, GOF_INVALID_SOCKET); return; }
+    struct tcp_pcb *lpcb = tcp_listen(pcb);
+    fipsd_ustack_listener *l = lpcb ? calloc(1, sizeof *l) : NULL;
+    if (l && !(l->accepted = go_channel_create(USTACK_ACCEPT_DEPTH))) { free(l); l = NULL; }
+    if (!l) { (void)tcp_close(lpcb ? lpcb : pcb); ustack_req_reply(r, ENOMEM, GOF_INVALID_SOCKET); return; }
+    l->st = st; l->pcb = lpcb; l->port = lpcb->local_port;
+    l->next = st->listeners;
+    if (st->listeners) st->listeners->prev = l;
+    st->listeners = l;
+    tcp_arg(lpcb, l); tcp_accept(lpcb, on_accept);
+    r->listener = l;
+    ustack_req_reply(r, 0, GOF_INVALID_SOCKET);
+}
+static void listener_free(fipsd_ustack *st, fipsd_ustack_listener *l)
+{
+    if (l->prev) l->prev->next = l->next; else if (st->listeners == l) st->listeners = l->next;
+    if (l->next) l->next->prev = l->prev;
+    void *v;
+    while (go_channel_try_receive(l->accepted, &v) == 0) { ustack_accepted *a = v; ustack_stream_close(a->fd); free(a); }
+    go_channel_unref(l->accepted);
+    free(l);
+}
+static void listener_close_pcb(fipsd_ustack_listener *l)
+{
+    if (!l->pcb) return;
+    tcp_arg(l->pcb, NULL); tcp_accept(l->pcb, NULL);
+    (void)tcp_close(l->pcb);
+    l->pcb = NULL;
+    go_channel_close(l->accepted);
+}
+static void do_unlisten(fipsd_ustack *st, ustack_req *r)
+{
+    listener_close_pcb(r->listener);
+    listener_free(st, r->listener);
+    ustack_req_reply(r, 0, GOF_INVALID_SOCKET);
+}
+
+static void handle(fipsd_ustack *st, ustack_msg *m)
+{
+    ustack_conn *c = m->conn;
+    switch (m->kind) {
+    case USTACK_MSG_CONNECT: do_connect(st, m->req); break;
+    case USTACK_MSG_LISTEN: do_listen(st, m->req); break;
+    case USTACK_MSG_UNLISTEN: do_unlisten(st, m->req); break;
+    case USTACK_MSG_QUIESCE:   /* a newer request replaces one whose requester gave up */
+        if (st->quiesce) ustack_req_reply(st->quiesce, ETIMEDOUT, GOF_INVALID_SOCKET);
+        st->quiesce = m->req;
+        break;
+    case USTACK_MSG_DATA:
+        atomic_fetch_sub_explicit(&c->up_pending, m->len, memory_order_relaxed);
+        if (!c->pcb || c->failed || c->shut_req) break;
+        m->next = NULL; m->off = 0;
+        if (c->tail) c->tail->next = m; else c->head = m;
+        c->tail = m;
+        flush(c);
+        (void)conn_maybe_free(c);
+        return;
+    case USTACK_MSG_SHUT:
+        c->shut_req = true;
+        flush(c);
+        free(m);
+        (void)conn_maybe_free(c);
+        return;
+    case USTACK_MSG_CONSUMED:
+        c->consumed += m->len;
+        if (c->pcb) tcp_recved(c->pcb, (u16_t)m->len);
+        down_flush(c);
+        break;
+    case USTACK_MSG_PUMP_DONE:
+        c->exited[m->pump] = true;
+        if (m->failed) conn_fail(c, true);   /* e.g. the application closed while the peer still sends */
+        free(m);
+        (void)conn_maybe_free(c);
+        return;
+    }
+    free(m);
+}
+
+/* ---- quiesce ---- */
+static bool quiesced(const fipsd_ustack *st)
+{
+    for (const ustack_conn *c = st->conns; c; c = c->next) {
+        if (c->failed || c->connecting) continue;
+        if (c->head || atomic_load_explicit(&c->up_pending, memory_order_acquire)) return false;
+        if (c->spawned[0] && !c->exited[0] && !c->shut_req && ustack_stream_unread(c->fd)) return false;
+        if (!c->exited[1] && c->received != c->consumed) return false;   /* acknowledged, not yet in fd */
+    }
+    /* Data, not states: lwIP leaves a PCB in ESTABLISHED or CLOSE_WAIT with
+     * TF_CLOSEPEND when the FIN could not be queued behind a full send queue. */
+    for (const struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next) {
+        if (p->state == SYN_SENT || p->state == SYN_RCVD) continue;
+        if (p->unsent || p->unacked || (p->flags & TF_CLOSEPEND) ||
+            p->state == FIN_WAIT_1 || p->state == CLOSING || p->state == LAST_ACK) return false;
+    }
+    for (const struct tcp_pcb *p = tcp_tw_pcbs; p; p = p->next)
+        if ((u32_t)(tcp_ticks - p->tmr) * TCP_SLOW_INTERVAL < FIPSD_USTACK_LINGER_MS) return false;
+    return true;
+}
+
+/* ---- pipes ---- */
+static err_t if_output(struct netif *n, struct pbuf *p, const ip6_addr_t *dst)
+{
+    (void)dst;
+    ustack_if *u = n->state;
+    if (p->tot_len > u->mtu) { USTACK_COUNT(u->st, out_errors); return ERR_OK; }
+    const uint8_t *bytes = p->payload;
+    if (p->len != p->tot_len) { (void)pbuf_copy_partial(p, u->scratch, p->tot_len, 0); bytes = u->scratch; }
+    if (fipsd_ipv6_pipe_send(u->pipe, bytes, p->tot_len) == 0) { USTACK_COUNT(u->st, frames_out); return ERR_OK; }
+    switch (errno) {   /* never blocks: a dropped segment is retransmitted */
+    case EAGAIN: USTACK_COUNT(u->st, out_full); break;
+    case EPIPE: USTACK_COUNT(u->st, out_closed); break;
+    default: USTACK_COUNT(u->st, out_errors); break;
+    }
+    return ERR_OK;
+}
+static err_t if_init(struct netif *n)
+{
+    ustack_if *u = n->state;
+    n->name[0] = 'f'; n->name[1] = 'p';
+    n->output_ip6 = if_output;
+    n->mtu = u->mtu;
+#if LWIP_ND6_ALLOW_RA_UPDATES
+    n->mtu6 = u->mtu;
+#endif
+    n->flags = 0;
+    return ERR_OK;
+}
+static void input(ustack_if *u, fipsd_ipv6_packet *packet)
+{
+    USTACK_COUNT(u->st, frames_in);
+    struct pbuf *p = packet->len <= 0xffffu ? pbuf_alloc(PBUF_RAW, (u16_t)packet->len, PBUF_RAM) : NULL;
+    if (p && pbuf_take(p, packet->bytes, (u16_t)packet->len) == ERR_OK) {
+        if (u->netif->input(p, u->netif) != ERR_OK) { pbuf_free(p); USTACK_COUNT(u->st, in_errors); }
+    } else {
+        if (p) pbuf_free(p);
+        USTACK_COUNT(u->st, in_errors);
+    }
+    fipsd_ipv6_packet_free(packet);
+}
+/* On the starting thread, before the stack fiber exists. */
+static bool if_up(ustack_if *u)
+{
+    fips_ipv6_address address;
+    if (!fipsd_ipv6_pipe_address(u->pipe, &address)) return false;
+    if (!u->netif && !(u->netif = calloc(1, sizeof *u->netif))) return false;
+    memcpy(u->addr, address.bytes, 16);
+    if (!netif_add_noaddr(u->netif, u, if_init, ip6_input)) return false;
+    ip6_addr_t a;
+    memset(&a, 0, sizeof a);
+    memcpy(a.addr, u->addr, 16);
+    netif_ip6_addr_set(u->netif, 0, &a);
+    netif_ip6_addr_set_state(u->netif, 0, IP6_ADDR_PREFERRED);
+    netif_set_up(u->netif);
+    netif_set_link_up(u->netif);
+    u->up = true;
+    return true;
+}
+static void if_down(ustack_if *u)
+{
+    if (!u->up) return;
+    netif_remove(u->netif);
+    u->up = false;
+}
+
+/* ---- the stack fiber ---- */
+/* After the stop: everything still open is aborted (the peers see a reset),
+ * the pumps are woken to exit, and requesters are answered. */
+static void teardown(fipsd_ustack *st)
+{
+    atomic_store(&st->running, false);
+    if (st->quiesce) { ustack_req_reply(st->quiesce, ESHUTDOWN, GOF_INVALID_SOCKET); st->quiesce = NULL; }
+    for (fipsd_ustack_listener *l = st->listeners; l; l = l->next) listener_close_pcb(l);
+    for (ustack_conn *c = st->conns, *next; c; c = next) {
+        next = c->next;
+        if (c->connecting) {
+            ustack_req *r = c->connecting;
+            c->connecting = NULL;
+            USTACK_COUNT(st, connect_failed);
+            ustack_req_reply(r, ESHUTDOWN, GOF_INVALID_SOCKET);
+        }
+        conn_fail(c, true);
+        (void)conn_maybe_free(c);
+    }
+    /* PCBs released to lwIP (closing, TIME_WAIT) die with the stack. */
+    while (tcp_active_pcbs) { tcp_abort(tcp_active_pcbs); USTACK_COUNT(st, aborts); }
+    while (tcp_tw_pcbs) tcp_abort(tcp_tw_pcbs);
+    for (size_t i = 0; i < st->npipes; ++i) if_down(&st->pipes[i]);
+    go_channel_close(st->events);
+    go_channel_close(st->done);
+}
+static void stack_fiber(void *arg)
+{
+    fipsd_ustack *st = arg;
+    for (;;) {
+        GoSelectCase cases[2 + FIPSD_USTACK_MAX_PIPES];
+        void *values[2 + FIPSD_USTACK_MAX_PIPES] = {0};
+        ustack_if *from[2 + FIPSD_USTACK_MAX_PIPES] = {0};
+        size_t n = 0;
+        cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, st->events, NULL, &values[n]}; ++n;
+        cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, st->stop, NULL, &values[n]}; ++n;
+        for (size_t i = 0; i < st->npipes; ++i) {
+            if (!st->pipes[i].up) continue;
+            from[n] = &st->pipes[i];
+            cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, fipsd_ipv6_pipe_inbound(st->pipes[i].pipe), NULL, &values[n]};
+            ++n;
+        }
+        /* Wake for a message, a packet, the stop, or lwIP's next timer. */
+        u32_t sleep = sys_timeouts_sleeptime();
+        int i = sleep == SYS_TIMEOUTS_SLEEPTIME_INFINITE ? go_select(cases, n)
+                                                         : go_select_timeout(cases, n, sleep).selected_case;
+        if (i == 1) break;
+        if (i == 0 && values[0]) {
+            handle(st, values[0]);
+            void *v;
+            for (int k = 0; k < BATCH && go_channel_try_receive(st->events, &v) == 0 && v; ++k) handle(st, v);
+        } else if (i >= 2) {
+            ustack_if *u = from[i];
+            if (!values[i]) {   /* the pipe's channel closed: it is gone */
+                if_down(u);
+            } else {
+                input(u, values[i]);
+                fipsd_ipv6_packet *packet;
+                for (int k = 0; k < BATCH && (packet = fipsd_ipv6_pipe_try_receive(u->pipe)); ++k) input(u, packet);
+            }
+        }
+        sys_check_timeouts();
+        if (st->quiesce && quiesced(st)) {
+            USTACK_COUNT(st, quiesced);
+            ustack_req_reply(st->quiesce, 0, GOF_INVALID_SOCKET);
+            st->quiesce = NULL;
+        }
+    }
+    teardown(st);
+}
+
+/* ---- lifecycle ---- */
+static int sub_start(fipsd_subsystem *self, fipsd_runtime *rt)
+{
+    fipsd_ustack *st = self->user;
+    if (st->started) { errno = EALREADY; return -1; }
+    st->started = true;
+    st->rt = rt;
+    size_t up = 0;
+    for (size_t i = 0; i < st->npipes; ++i) {
+        if (if_up(&st->pipes[i])) ++up;
+        else FIPSD_WARN(MOD, "packet pipe %zu has no address (its shim is not running); it stays down", i);
+    }
+    atomic_store(&st->running, true);
+    if (fipsd_runtime_spawn(rt, stack_fiber, st) != 0) {
+        atomic_store(&st->running, false);
+        for (size_t i = 0; i < st->npipes; ++i) if_down(&st->pipes[i]);
+        go_channel_close(st->done);
+        return -1;
+    }
+    FIPSD_INFO(MOD, "userspace TCP stack up on %zu of %zu packet pipe(s)", up, st->npipes);
+    return 0;
+}
+static void sub_stop(fipsd_subsystem *self, fipsd_runtime *rt)
+{
+    (void)rt;
+    fipsd_ustack *st = self->user;
+    go_channel_close(st->stop);
+}
+fipsd_ustack *fipsd_ustack_create(void)
+{
+    static _Atomic bool initialised;
+    fipsd_ustack *st = calloc(1, sizeof *st);
+    if (!st) return NULL;
+    fipsd_ustack *none = NULL;
+    if (!atomic_compare_exchange_strong(&g_stack, &none, st)) { free(st); errno = EBUSY; return NULL; }
+    if (!atomic_exchange(&initialised, true)) lwip_init();
+    st->events = go_channel_create(USTACK_EVENT_DEPTH);
+    st->stop = go_channel_create(1);
+    st->done = go_channel_create(1);
+    atomic_init(&st->running, false);
+    st->sub = (fipsd_subsystem){.name = "ustack", .start = sub_start, .stop = sub_stop, .user = st};
+    if (!st->events || !st->stop || !st->done) { fipsd_ustack_destroy(st); errno = ENOMEM; return NULL; }
+    return st;
+}
+int fipsd_ustack_attach(fipsd_ustack *st, fipsd_ipv6_pipe *pipe)
+{
+    if (!st || !pipe) { errno = EINVAL; return -1; }
+    if (st->started) { errno = EALREADY; return -1; }
+    if (st->npipes == FIPSD_USTACK_MAX_PIPES) { errno = ENOSPC; return -1; }
+    ustack_if *u = &st->pipes[st->npipes];
+    memset(u, 0, sizeof *u);
+    u->st = st; u->pipe = pipe; u->mtu = fipsd_ipv6_pipe_mtu(pipe);
+    if (!(u->scratch = malloc(u->mtu))) { errno = ENOMEM; return -1; }
+    ++st->npipes;
+    return 0;
+}
+fipsd_subsystem *fipsd_ustack_subsystem(fipsd_ustack *st) { return st ? &st->sub : NULL; }
+void fipsd_ustack_destroy(fipsd_ustack *st)
+{
+    if (!st) return;
+    void *v;
+    while (st->events && go_channel_try_receive(st->events, &v) == 0) {
+        ustack_msg *m = v;
+        if (m && m->req) ustack_req_reply(m->req, ESHUTDOWN, GOF_INVALID_SOCKET);
+        free(m);
+    }
+    if (st->quiesce) ustack_req_reply(st->quiesce, ESHUTDOWN, GOF_INVALID_SOCKET);
+    while (st->conns) {
+        ustack_conn *c = st->conns;
+        if (c->connecting) ustack_req_reply(c->connecting, ESHUTDOWN, GOF_INVALID_SOCKET);
+        conn_free(st, c);
+    }
+    while (st->listeners) listener_free(st, st->listeners);
+    for (size_t i = 0; i < st->npipes; ++i) {
+        if_down(&st->pipes[i]);
+        free(st->pipes[i].netif);
+        free(st->pipes[i].scratch);
+    }
+    if (st->events) go_channel_unref(st->events);
+    if (st->stop) go_channel_unref(st->stop);
+    if (st->done) go_channel_unref(st->done);
+    fipsd_ustack *self = st;
+    (void)atomic_compare_exchange_strong(&g_stack, &self, NULL);
+    free(st);
+}

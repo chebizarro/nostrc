@@ -36,6 +36,9 @@ struct fipsd_assembly {
     fipsd_tun *tun;
     fipsd_tun_service tun_service;     /* registered: lives as long as the runtime */
     fipsd_ipv6_shim *shim;
+    bool userspace;                    /* the host is the userspace stack on a packet pipe */
+    fipsd_ipv6_pipe *pipe;
+    fipsd_ustack *ustack;
     fipsd_native_api *native;
     fipsd_nostr_node_driver nostr_driver;
     fipsd_nostr_runtime *rendezvous;
@@ -43,6 +46,12 @@ struct fipsd_assembly {
 };
 
 fipsd_assembly *fipsd_assembly_create(const fipsd_config *config, GoSwap *snapshots)
+{
+    return fipsd_assembly_create_with(config, snapshots, NULL);
+}
+
+fipsd_assembly *fipsd_assembly_create_with(const fipsd_config *config, GoSwap *snapshots,
+                                           const fipsd_assembly_options *options)
 {
     fipsd_assembly *a = calloc(1, sizeof *a);
     if (!a) return NULL;
@@ -69,26 +78,32 @@ fipsd_assembly *fipsd_assembly_create(const fipsd_config *config, GoSwap *snapsh
     /* Asking for the subsystem seals the transport registry. */
     a->node_subsystem = a->udp_ok ? fipsd_node_subsystem(a->node) : NULL;
     a->provider = a->handlers ? fipsd_node_handlers_provider(a->handlers) : (fipsd_control_provider){0};
-    a->tun_enabled = fipsd_config_bool(fipsd_config_get(config, "tun.enabled"));
+    a->userspace = options && options->userspace_stack;
+    a->tun_enabled = !a->userspace && fipsd_config_bool(fipsd_config_get(config, "tun.enabled"));
     fipsd_tun_config tun_config = {
         .name = fipsd_config_string(fipsd_config_get(config, "tun.name")),
         .mtu = (uint16_t)fipsd_config_uint(fipsd_config_get(config, "tun.mtu")),
         .transport_mtu = fipsd_tun_transport_mtu(config)};
     a->tun = a->tun_enabled ? fipsd_tun_create(&tun_config, NULL, NULL) : NULL;
-    if (a->tun) {
-        fipsd_tun_service_init(&a->tun_service, a->tun, a->node);
-        a->provider = fipsd_tun_provider(a->tun, a->provider);
-        /* The packet adapter between the device's frames and the node's
+    if (a->tun) fipsd_tun_service_init(&a->tun_service, a->tun, a->node);
+    if (a->tun) a->provider = fipsd_tun_provider(a->tun, a->provider);
+    /* The embedded host (nostrc-n64iq.3): the shim on a packet pipe, lwIP behind it. */
+    a->pipe = a->userspace ? fipsd_ipv6_pipe_create(&(fipsd_ipv6_pipe_config){0}) : NULL;
+    if (a->tun || a->pipe) {
+        /* The packet adapter between the host's frames and the node's
          * sessions (nostrc-9nxwk.2); seeded with the configured transport
          * budget, the device's own MTU input. */
         uint32_t budget = tun_config.transport_mtu > UINT16_MAX ? UINT16_MAX : tun_config.transport_mtu;
-        fipsd_ipv6_shim_config shim_config = {.tun = a->tun, .handlers = a->handlers,
+        fipsd_ipv6_shim_config shim_config = {.tun = a->tun, .pipe = a->pipe, .node = a->pipe ? a->node : NULL,
+            .handlers = a->handlers,
             .payload_limit = fips_framing_payload_limit((uint16_t)budget),
             .host_queue = (size_t)fipsd_config_uint(fipsd_config_get(config, "node.buffers.host_channel")),
-            .firewall_scope_check = true};
-        a->shim = fipsd_ipv6_shim_create(&shim_config);
-        if (a->shim) fipsd_tun_service_set_shim(&a->tun_service, a->shim);
+            .firewall_scope_check = a->tun != NULL};
+        a->shim = a->handlers ? fipsd_ipv6_shim_create(&shim_config) : NULL;
+        if (a->shim && a->tun) fipsd_tun_service_set_shim(&a->tun_service, a->shim);
     }
+    a->ustack = a->pipe && a->shim ? fipsd_ustack_create() : NULL;
+    if (a->ustack && fipsd_ustack_attach(a->ustack, a->pipe) != 0) { fipsd_ustack_destroy(a->ustack); a->ustack = NULL; }
     /* Native datagram API (nostrc-9nxwk.4): off by default; layers its
      * flows and listeners onto the control snapshot for show_native_flows. */
     a->native_enabled = fipsd_config_bool(fipsd_config_get(config, "node.native_api.enabled"));
@@ -107,10 +122,13 @@ fipsd_assembly *fipsd_assembly_create(const fipsd_config *config, GoSwap *snapsh
 int fipsd_assembly_register(fipsd_assembly *a, fipsd_runtime *rt, fipsd_subsystem *const *after_host, size_t after_host_count)
 {
     if (!a || !rt || !a->node_subsystem || !a->udp_ok || !a->tcp_ok || !a->nym_ok || !a->ble_ok ||
-        (a->tun_enabled && !a->tun) || (a->tun && !a->shim))
+        (a->tun_enabled && !a->tun) || (a->tun && !a->shim) || (a->userspace && !a->ustack))
         return -1;
     if (fipsd_runtime_register(rt, a->node_subsystem) != 0) return -1;
     if (a->tun && fipsd_runtime_register(rt, &a->tun_service.subsystem) != 0) return -1;
+    if (a->ustack && (fipsd_runtime_register(rt, fipsd_ipv6_shim_subsystem(a->shim)) != 0 ||
+                      fipsd_runtime_register(rt, fipsd_ustack_subsystem(a->ustack)) != 0))
+        return -1;
     for (size_t i = 0; i < after_host_count; ++i)
         if (after_host[i] && fipsd_runtime_register(rt, after_host[i]) != 0) return -1;
     if (a->native_enabled && (!a->native || fipsd_runtime_register(rt, fipsd_native_api_subsystem(a->native)) != 0)) return -1;
@@ -134,7 +152,9 @@ void fipsd_assembly_started(fipsd_assembly *a)
 void fipsd_assembly_destroy(fipsd_assembly *a)
 {
     if (!a) return;
+    fipsd_ustack_destroy(a->ustack);
     fipsd_ipv6_shim_destroy(a->shim);
+    fipsd_ipv6_pipe_destroy(a->pipe);
     fipsd_native_api_destroy(a->native);
     fipsd_tun_destroy(a->tun);
     fipsd_nostr_runtime_destroy(a->rendezvous);
@@ -153,5 +173,8 @@ void fipsd_assembly_destroy(fipsd_assembly *a)
 fipsd_node_handlers *fipsd_assembly_handlers(const fipsd_assembly *a) { return a ? a->handlers : NULL; }
 fipsd_node *fipsd_assembly_node(const fipsd_assembly *a) { return a ? a->node : NULL; }
 fipsd_tun *fipsd_assembly_tun(const fipsd_assembly *a) { return a ? a->tun : NULL; }
+fipsd_ipv6_pipe *fipsd_assembly_pipe(const fipsd_assembly *a) { return a ? a->pipe : NULL; }
+fipsd_ustack *fipsd_assembly_ustack(const fipsd_assembly *a) { return a ? a->ustack : NULL; }
+fipsd_ipv6_shim *fipsd_assembly_shim(const fipsd_assembly *a) { return a ? a->shim : NULL; }
 fipsd_control_provider fipsd_assembly_provider(const fipsd_assembly *a)
 { return a ? a->provider : (fipsd_control_provider){0}; }

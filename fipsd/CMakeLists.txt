@@ -102,11 +102,11 @@ endif()
 if(BUILD_TESTING)
   add_subdirectory(tests)
 endif()
-# Vendored lwIP for the embedded node's userspace TCP (nostrc-n64iq.2); built
-# and symbol-checked, not linked into fipsd.
+# Vendored lwIP for the embedded node's userspace TCP (nostrc-n64iq.2), linked
+# into fipsd_lib for src/ustack and symbol-checked.
 include(lwip/FipsdLwip.cmake)
-# Spike nostrc-28k61: the IPv6 shim behind an in-process lwIP stack (no TUN).
-# Off by default; builds the vendored lwIP with the spike's route hook.
+# Spike nostrc-28k61's remaining two-process / mixed TUN interop tool, on the
+# assembly's userspace TCP stack (nostrc-n64iq.3). Off by default.
 option(FIPSD_ENABLE_USERSPACE_TCP_SPIKE "Build the userspace-TCP (lwIP) spike over the IPv6 shim" OFF)
 if(FIPSD_ENABLE_USERSPACE_TCP_SPIKE)
   add_subdirectory(spike/userspace_tcp)
@@ -216,6 +216,11 @@ target_sources(fipsd_lib PRIVATE
   src/ipv6/icmp_rate_limit.c src/ipv6/icmp.c src/ipv6/frag.c src/ipv6/queue.c src/ipv6/inbound.c
   src/ipv6/outbound.c src/ipv6/link.c src/ipv6/listening.c src/ipv6/firewall_state.c
   src/ipv6/pipe.c)
+# Userspace TCP over the shim's packet pipe (nostrc-n64iq.3): lwIP on one
+# stack fiber, streams as descriptors; the embedded node's host interface
+# (fipsd_assembly_options.userspace_stack). fipsd itself keeps the TUN.
+target_sources(fipsd_lib PRIVATE src/ustack/stack.c src/ustack/stream.c)
+target_link_libraries(fipsd_lib PRIVATE fipsd_lwip)
 
 # Native datagram API (nostrc-9nxwk.4): the SOCK_SEQPACKET line-protocol
 # server, flow registry and SCM_RIGHTS hand-off inside the daemon, and

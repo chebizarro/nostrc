@@ -709,6 +709,17 @@ nostrc_describe_test(FipsdIpv6FirewallTest OWNER fipsd TARGETS fipsd_ipv6_firewa
 nostrc_describe_test(FipsdIpv6TwoNodesTest OWNER fipsd TARGETS fipsd_ipv6_two_nodes_test)
 nostrc_describe_test(FipsdIpv6PipeTest OWNER fipsd TARGETS fipsd_ipv6_pipe_test)
 nostrc_describe_test(FipsdIpv6PrivilegedSmokeTest OWNER fipsd TARGETS fipsd_ipv6_privileged_test)
+# Userspace TCP over the shim's packet pipe (nostrc-n64iq.3): two in-process
+# nodes and one stack; and the assembly's embedded host interface.
+fipsd_unit_test(fipsd_ustack_test test_ustack.c)
+fipsd_unit_test(fipsd_ustack_assembly_test test_ustack_assembly.c)
+add_dependencies(fipsd_tests fipsd_ustack_test fipsd_ustack_assembly_test)
+add_test(NAME FipsdUstackTest COMMAND fipsd_ustack_test)
+add_test(NAME FipsdUstackAssemblyTest COMMAND fipsd_ustack_assembly_test)
+set_tests_properties(FipsdUstackTest FipsdUstackAssemblyTest PROPERTIES TIMEOUT 300
+  LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdUstackTest OWNER fipsd TARGETS fipsd_ustack_test)
+nostrc_describe_test(FipsdUstackAssemblyTest OWNER fipsd TARGETS fipsd_ustack_assembly_test)
 
 # Native datagram API (nostrc-9nxwk.4): the pure codec and registry, the
 # socket pair and descriptor hand-off with the C client library, the
