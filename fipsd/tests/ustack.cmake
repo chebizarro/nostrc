@@ -30,3 +30,8 @@ add_test(NAME FipsdUstackOrphanTest COMMAND fipsd_ustack_orphan_test)
 add_test(NAME FipsdUstackOrphanLoopbackTcpTest COMMAND fipsd_ustack_orphan_test tcp)
 set_tests_properties(FipsdUstackOrphanTest FipsdUstackOrphanLoopbackTcpTest PROPERTIES TIMEOUT 300
   LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+# The stack's throughput and retransmissions (nostrc-n64iq.12): a tool, not a
+# test; build fipsd_ustack_perf on demand.
+fipsd_unit_test(fipsd_ustack_perf perf_ustack.c)
+target_link_libraries(fipsd_ustack_perf PRIVATE Threads::Threads)
+set_target_properties(fipsd_ustack_perf PROPERTIES EXCLUDE_FROM_ALL TRUE)

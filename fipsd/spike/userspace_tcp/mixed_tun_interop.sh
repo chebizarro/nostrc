@@ -6,6 +6,11 @@
 #   kernel TCP client  --fips0 TUN--> fipsd ==mesh==> embedded lwIP listener (echo)
 #   embedded lwIP client ==mesh==> fipsd --fips0 TUN--> kernel TCP server (echo)
 # Usage: sudo mixed_tun_interop.sh /path/to/fipsd /path/to/fipsd_spike_userspace_peer
+# Optional environment: BYTES (default 4 MiB each way); DELAY_MS and LOSS_PCT
+# put netem on the namespace's loopback, which carries only the mesh link (UDP
+# between the two nodes; the kernel's TCP goes through fips0), so the round
+# trip gains 2 x DELAY_MS and each mesh packet is lost with LOSS_PCT percent
+# (nostrc-n64iq.12 measurements).
 set -euo pipefail
 FIPSD=$(realpath "$1"); PEER=$(realpath "$2")
 RUN_AS=${SUDO_USER:?run under sudo so the embedded node can drop back to the invoking user}
@@ -28,6 +33,10 @@ trap cleanup EXIT
 wait_for() { timeout "$1" bash -c 'tail -n +1 -F "$0" 2>/dev/null | grep -q -m1 -e "$1"' "$2" "$3"; }
 ip netns add "$NS"
 ip -n "$NS" link set lo up
+if [ -n "${DELAY_MS:-}${LOSS_PCT:-}" ]; then
+  tc -n "$NS" qdisc add dev lo root netem ${DELAY_MS:+delay "${DELAY_MS}ms"} ${LOSS_PCT:+loss "${LOSS_PCT}%"}
+  echo "mesh link: netem ${DELAY_MS:+delay ${DELAY_MS}ms }${LOSS_PCT:+loss ${LOSS_PCT}%}"
+fi
 
 cat > "$WORK/tun.yaml" <<YAML
 node:
@@ -76,6 +85,11 @@ ip netns exec "$NS" sudo -u "$RUN_AS" "$PEER" -c "$WORK/emb.yaml" --peer "$TUN_N
   --listen 7200 --connect 7100 --bytes "$BYTES" > "$WORK/emb.out" 2> "$WORK/emb.err" & EMB_PID=$!
 wait_for 90 "$WORK/emb.out" "^LISTENING"
 EMB_ADDR=$(awk '/^LISTENING/ {print $2; exit}' "$WORK/emb.out")
+# The embedded node listens before its link to the daemon is up; until then
+# the daemon answers a SYN toward it with Destination Unreachable, which fails
+# a kernel connect at once. Its own connect (SYN retries) completing means the
+# link and the session are up.
+wait_for 90 "$WORK/emb.out" "^CONNECTED"
 
 # A kernel TCP client reaches the embedded node through fips0.
 ip netns exec "$NS" python3 -I - "$EMB_ADDR" 7200 "$BYTES" <<'PY'

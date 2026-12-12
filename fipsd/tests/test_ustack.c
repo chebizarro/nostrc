@@ -222,8 +222,8 @@ int main(int argc, char **argv)
     CHECK(fipsd_ustack_quiesce(st, WAIT_MS) == 0);
     fipsd_ustack_counters k = fipsd_ustack_counters_read(st);
     fipsd_ipv6_shim_counters ka = fipsd_ipv6_shim_counters_read(pa->shim), kb = fipsd_ipv6_shim_counters_read(pb->shim);
-    printf("ustack: frames_in=%llu frames_out=%llu out_full=%llu out_closed=%llu connects=%llu connected=%llu failed=%llu accepted=%llu resets=%llu aborts=%llu streams=%llu\n",
-           (unsigned long long)k.frames_in, (unsigned long long)k.frames_out, (unsigned long long)k.out_full,
+    printf("ustack: frames_in=%llu frames_out=%llu out_full=%llu retransmits=%llu out_closed=%llu connects=%llu connected=%llu failed=%llu accepted=%llu resets=%llu aborts=%llu streams=%llu\n",
+           (unsigned long long)k.frames_in, (unsigned long long)k.frames_out, (unsigned long long)k.out_full, (unsigned long long)k.retransmits,
            (unsigned long long)k.out_closed, (unsigned long long)k.connects, (unsigned long long)k.connected,
            (unsigned long long)k.connect_failed, (unsigned long long)k.accepted, (unsigned long long)k.resets,
            (unsigned long long)k.aborts, (unsigned long long)k.streams);
@@ -233,6 +233,7 @@ int main(int argc, char **argv)
     unsigned streams = 2 + STREAMS + 2;
     CHECK(k.connected == streams && k.accepted == streams && k.connects == streams + 3 && k.connect_failed == 3);
     CHECK(k.quiesced == 1 && ka.clamped_out >= 1 && kb.clamped_out >= 1 && k.in_errors == 0);
+    CHECK(k.retransmits < k.frames_out);   /* counted by lwIP's transmit hook (nostrc-n64iq.12) */
     CHECK(app_sigpipes == 0);
 
     fipsd_ustack_listener_close(la); fipsd_ustack_listener_close(lm); fipsd_ustack_listener_close(lr);

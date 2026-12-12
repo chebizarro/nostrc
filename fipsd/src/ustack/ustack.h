@@ -109,6 +109,7 @@ typedef struct fipsd_ustack_counters {
     uint64_t streams;            /* gauge: connections whose descriptor pair is open */
     uint64_t quiesced;           /* quiesce requests answered with success */
     uint64_t quiesce_expired;    /* graceful stops whose quiesce reached its bound */
+    uint64_t retransmits;        /* TCP segments lwIP sent again (RTO, fast retransmit), every connection */
 } fipsd_ustack_counters;
 
 typedef struct fipsd_ustack_config {

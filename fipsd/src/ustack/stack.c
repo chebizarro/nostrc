@@ -16,6 +16,7 @@
 #include "lwip/tcp.h"
 #include "lwip/pbuf.h"
 #include "lwip/priv/tcp_priv.h"   /* tcp_active_pcbs, tcp_tw_pcbs: the quiesce check and the stop */
+#include "fipsd_lwip_hooks.h"      /* fipsd_lwip_retransmits */
 
 #define MOD "ustack"
 #define BATCH 32
@@ -611,6 +612,7 @@ static void stack_fiber(void *arg)
         }
         sys_check_timeouts();
         check_orphans(st);
+        atomic_store_explicit(&st->retransmits, fipsd_lwip_retransmits - st->rexmit_base, memory_order_relaxed);
         if (st->quiesce && quiesced(st)) {
             USTACK_COUNT(st, quiesced);
             ustack_req_reply(st->quiesce, 0, GOF_INVALID_SOCKET);
@@ -646,6 +648,7 @@ static int sub_start(fipsd_subsystem *self, fipsd_runtime *rt)
     if (st->started) { errno = EALREADY; return -1; }
     st->started = true;
     st->rt = rt;
+    st->rexmit_base = fipsd_lwip_retransmits;
     size_t up = 0;
     for (size_t i = 0; i < st->npipes; ++i) {
         if (if_up(&st->pipes[i])) ++up;

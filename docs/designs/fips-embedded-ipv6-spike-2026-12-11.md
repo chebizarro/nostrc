@@ -164,6 +164,58 @@ Findings the prototype surfaced (each was handled in the spike's `ustack.c` and 
 Unrelated observation: `fipsd` on macOS logs `started DEGRADED: udp` for a `127.0.0.1` UDP bind with
 `public: false`. The stock daemon shows the same thing, and links still form.
 
+## Performance measurements (nostrc-n64iq.12, 2026-12-12)
+
+Tools: `fipsd_ustack_perf` (`fipsd/tests/perf_ustack.c`, built on demand; two in-process nodes over the loopback
+transport, application bytes timed to the reader's end of stream) and `mixed_tun_interop.sh` (kernel TCP through a
+TUN-mode fipsd and the embedded node in a netns; `DELAY_MS`/`LOSS_PCT` put netem on the mesh link only).
+Retransmissions are counted by lwIP's own transmit path (`fipsd_ustack_counters.retransmits`, a
+`LWIP_HOOK_TCP_OUT_ADD_TCPOPTS` hook that adds no option). All figures are medians; the VM
+is noisy and shared with other lanes; single runs vary by several times, so only differences well outside that spread are claimed.
+
+In-process, 32 MiB per run, 5 runs, Release, Mbit/s (retransmissions and shim `send_refused` per run for 16 streams;
+1–2 streams had 1–2 retransmissions, no drops):
+
+| lwIP options | one stream | both ways | 16 streams | 16-stream retransmits / refused |
+|---|---|---|---|---|
+| as shipped: TCP_WND = TCP_SND_BUF = 32 × MSS, scale 2, no SACK (macOS) | 591 | 709 | 53 | 285 / 210 |
+| same (Linux VM, GCC) | 453 | 463 | 53 | 270 / 201 |
+| `LWIP_TCP_SACK_OUT 1` (macOS) | 586 | 697 | 59 | 389 / 254 |
+| 16 × MSS (macOS) | 570 | 632 | 53 | 150 / 99 |
+| 64 × MSS (macOS) | 759 | 859 | 52 | 426 / 292 |
+| `TCP_TMR_INTERVAL 100` (macOS) | 614 | 675 | 91 | 239 / 175 |
+
+Mixed, Linux VM netns, both directions at once (each an echo), Mbit/s each way, 5 runs (3 with delay):
+
+| lwIP options | kernel → embedded | embedded → kernel | RTT 50 ms: k → e / e → k | 1 % loss: k → e / e → k |
+|---|---|---|---|---|
+| as shipped | 38 | 161 | 3.9 / 3.9 | 4.8 / 3.6 |
+| `LWIP_TCP_SACK_OUT 1` | 41 | 149 | 4.0 / 3.8 | 4.8 / 5.4 (1 of 5 runs stalled > 15 s) |
+| 64 × MSS | 15 | 27 (1 of 5 runs stalled > 15 s) | 3.6 / 2.4 (`send_refused` 197–508 vs 0–88) | — |
+
+Findings:
+
+1. The drops are the shim's, not the stack's: `out_full` (the packet pipe) stayed 0 everywhere; every loss was a
+   `send_refused` in `fipsd/src/ipv6/shim.c`, which drops a host packet when the node dispatcher's mailbox is full
+   (upstream's reader blocks instead), nostrc-c65a5. Bursts from many streams, or from bigger windows, overflow it.
+2. lwIP then recovers mostly by RTO: it leaves fast recovery on the first new ACK (Reno), its sender ignores SACK,
+   and RTO runs on 500 ms ticks with backoff, so 16 streams spend most of their time waiting (a 100 ms timer
+   interval gave +70 %), and 1 % random loss costs an order of magnitude with occasional stalls over 15 s
+   (nostrc-o2xea; the Windows stall nostrc-r3nqp looks like the same chain).
+3. Window size is not the limit while (1) stands: 64 × MSS gains 28 % in-process without loss but loses 2–6× in the
+   mixed run. At 50 ms RTT a 32 × MSS window caps a stream near 6 Mbit/s (3.9 each way measured with both
+   directions busy); the larger window is the right next step once the shim pushes back instead of dropping, and
+   the ustack can then treat a full pipe as backpressure rather than loss (nostrc-rm89s).
+4. `LWIP_TCP_SACK_OUT` (the receiver's SACK blocks, for a kernel sender) showed no difference outside the noise;
+   it is left off. Window scaling (shift 2, windows up to 256 KiB) stays on for the larger window later.
+
+Decision: the options stay as shipped (TCP_MSS 1220, TCP_WND = TCP_SND_BUF = 32 × MSS, window scale 2, no SACK, 250 ms
+timer). Memory per connection stays bounded: up to TCP_SND_BUF (39 KiB) in lwIP's send queue, up to TCP_WND (39 KiB)
+queued toward the application, out-of-order segments within the window, and up to `USTACK_CREDITS × USTACK_CHUNK`
+(128 KiB) of application bytes read ahead of lwIP; doubling the window would add about 78 KiB per connection.
+A shorter timer interval was not taken: it raises the stack fiber's idle wakeups from 4/s to 10/s while any
+connection is open, which an embedded (battery) host pays for.
+
 ## Recommended design
 
 ```
@@ -301,7 +353,7 @@ userspace TCP over the IPv6 shim.**
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| Throughput variance in mixed mode (11–106 Mbit/s; `frames_out` well above the minimum, so retransmissions) on a loaded 2-vCPU VM | slow sessions under loss | perf bead: find the drop point (pipe full vs `send_refused` vs UDP buffers); lwIP SACK (`LWIP_TCP_SACK_OUT`), window scaling, larger TCP_WND; zero-copy pbufs |
+| Throughput variance in mixed mode (11–106 Mbit/s; `frames_out` well above the minimum, so retransmissions) on a loaded 2-vCPU VM | slow sessions under loss | measured ("Performance measurements"): the drop point is the shim's `send_refused` (nostrc-c65a5), recovery is lwIP's RTO (nostrc-o2xea); SACK and a larger TCP_WND wait on those (nostrc-rm89s) |
 | lwIP symbol namespace | link clashes in consumers (one already) | prefixed vendored build + hidden visibility in `libfipsnode` |
 | Graceful-stop correctness (findings 2–3) | truncated streams or hung peers at shutdown | quiesce semantics + pipe drain on shim stop; tests for FIN/TIME_WAIT/CLOSEPEND paths |
 | Process-global fiber scheduler | a host using libgo or wanting two nodes | document one node per process; `gof_init` coexistence test |

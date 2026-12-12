@@ -1,6 +1,7 @@
 /* What lwIP asks its host for (nostrc-n64iq.2): a millisecond clock for its
  * timers and a random source for initial sequence numbers and ports; and the
- * source-address route hook (fipsd_lwip_hooks.h). */
+ * hooks (fipsd_lwip_hooks.h): the source-address route and the
+ * retransmission count. */
 #include <sodium.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -11,6 +12,8 @@
 #include "lwip/sys.h"
 #include "lwip/netif.h"
 #include "lwip/ip6_addr.h"
+#include "lwip/tcp.h"
+#include "lwip/priv/tcp_priv.h"
 
 u32_t sys_now(void)
 {
@@ -39,4 +42,16 @@ struct netif *fipsd_lwip_route_by_source(const struct ip6_addr *src, const struc
             if (ip6_addr_isvalid(netif_ip6_addr_state(netif, i)) && ip6_addr_eq(src, netif_ip6_addr(netif, i))) return netif;
     }
     return NULL;
+}
+
+uint64_t fipsd_lwip_retransmits;
+uint32_t *fipsd_lwip_tcp_out_opts(const struct pbuf *p, const struct tcp_hdr *hdr, const struct tcp_pcb *pcb,
+                                  uint32_t *opts)
+{
+    if (!pcb) return opts;   /* a RST for no connection */
+    u16_t hdrlen = (u16_t)TCPH_HDRLEN_BYTES(hdr);
+    u32_t space = (u32_t)(p->tot_len > hdrlen ? p->tot_len - hdrlen : 0) +
+                  ((TCPH_FLAGS(hdr) & (TCP_SYN | TCP_FIN)) ? 1u : 0u);
+    if (space && TCP_SEQ_LT(lwip_ntohl(hdr->seqno), pcb->snd_nxt)) ++fipsd_lwip_retransmits;
+    return opts;
 }

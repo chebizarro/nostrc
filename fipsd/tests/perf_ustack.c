@@ -1,0 +1,112 @@
+/* Throughput and retransmissions of the userspace TCP stack (nostrc-n64iq.12):
+ * two in-process nodes (ustack_harness.h), so every segment crosses both
+ * shims, the sessions and the loopback mesh link. Not a ctest: a measuring
+ * tool, built on demand (fipsd_ustack_perf).
+ *   fipsd_ustack_perf [oneway|both|streams] [MiB] [runs]
+ * oneway: A -> [B] one stream; both: A -> B and B -> A at once; streams: 16
+ * concurrent A -> B streams sharing MiB. Each run prints Mbit/s (application
+ * bytes over the time to the reader's end of stream), the stack's
+ * retransmissions and dropped segments, and the shims' refusals; then the
+ * medians. */
+#define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE 1
+#include "ustack_harness.h"
+#include <pthread.h>
+#include <time.h>
+
+#define MAXSTREAMS 16u
+#define MAXRUNS 64u
+
+static double now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+typedef struct flow { fipsd_ustack *st; fipsd_ustack_listener *l; const tn *from, *to; size_t bytes; double done; } flow;
+static void *send_run(void *arg)
+{
+    job *j = arg;
+    uint8_t buf[65536];
+    for (size_t i = 0; i < sizeof buf; ++i) buf[i] = pattern(1, i);
+    for (size_t off = 0; off < j->bytes; off += sizeof buf) {
+        size_t n = j->bytes - off < sizeof buf ? j->bytes - off : sizeof buf;
+        CHECK(write_all(j->fd, buf, n) == 0);
+    }
+    CHECK(shutdown(j->fd, SHUT_WR) == 0);
+    return NULL;
+}
+static void *flow_run(void *arg)
+{
+    flow *f = arg;
+    gof_socket_t c = fipsd_ustack_connect(f->st, &f->from->our, &f->to->our, fipsd_ustack_listener_port(f->l), WAIT_MS);
+    CHECK(c != GOF_INVALID_SOCKET);
+    gof_socket_t a = fipsd_ustack_accept(f->l, NULL, WAIT_MS); CHECK(a != GOF_INVALID_SOCKET);
+    bound(c); bound(a);
+    job j = {c, f->bytes, 0, 0};
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, send_run, &j) == 0);
+    uint8_t buf[65536];
+    size_t got = 0;
+    for (;;) {
+        ssize_t n = app_recv(a, buf, sizeof buf);
+        if (n < 0 && app_errno() == EINTR) continue;
+        CHECK(n >= 0);
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    f->done = now_s();
+    CHECK(got == f->bytes && pthread_join(t, NULL) == 0);
+    CHECK(app_close(c) == 0 && app_close(a) == 0);
+    return NULL;
+}
+static int cmp(const void *x, const void *y) { double a = *(const double *)x, b = *(const double *)y; return (a > b) - (a < b); }
+static double median(double *v, unsigned n) { qsort(v, n, sizeof *v, cmp); return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2; }
+
+int main(int argc, char **argv)
+{
+    const char *mode = argc > 1 ? argv[1] : "oneway";
+    size_t mib = argc > 2 ? (size_t)strtoul(argv[2], NULL, 10) : 32;
+    unsigned runs = argc > 3 ? (unsigned)strtoul(argv[3], NULL, 10) : 5;
+    if (runs > MAXRUNS) runs = MAXRUNS;
+    bool both = !strcmp(mode, "both"), many = !strcmp(mode, "streams");
+    world w;
+    world_init(&w, NULL);
+    world_up(&w);
+    tn a = w.a, b = w.b;
+    fipsd_ustack_listener *lb = fipsd_ustack_listen(w.st, &b.our, 0), *la = fipsd_ustack_listen(w.st, &a.our, 0);
+    CHECK(lb && la);
+    double mbps[MAXRUNS], rex[MAXRUNS], full[MAXRUNS], refused[MAXRUNS];
+    for (unsigned r = 0; r < runs; ++r) {
+        fipsd_ustack_counters k0 = fipsd_ustack_counters_read(w.st);
+        fipsd_ipv6_shim_counters sa0 = fipsd_ipv6_shim_counters_read(w.a.shim), sb0 = fipsd_ipv6_shim_counters_read(w.b.shim);
+        unsigned nf = many ? MAXSTREAMS : both ? 2 : 1;
+        flow f[MAXSTREAMS]; pthread_t t[MAXSTREAMS];
+        size_t each = (mib << 20) / (many ? MAXSTREAMS : 1);
+        double t0 = now_s();
+        for (unsigned i = 0; i < nf; ++i) {
+            bool back = both && i == 1;
+            f[i] = (flow){w.st, back ? la : lb, back ? &b : &a, back ? &a : &b, each, 0};
+            CHECK(pthread_create(&t[i], NULL, flow_run, &f[i]) == 0);
+        }
+        double end = t0;
+        for (unsigned i = 0; i < nf; ++i) { CHECK(pthread_join(t[i], NULL) == 0); if (f[i].done > end) end = f[i].done; }
+        fipsd_ustack_counters k1 = fipsd_ustack_counters_read(w.st);
+        fipsd_ipv6_shim_counters sa1 = fipsd_ipv6_shim_counters_read(w.a.shim), sb1 = fipsd_ipv6_shim_counters_read(w.b.shim);
+        double total = (double)each * nf * 8.0;
+        mbps[r] = total / (end - t0) / 1e6;
+        rex[r] = (double)(k1.retransmits - k0.retransmits);
+        full[r] = (double)(k1.out_full - k0.out_full);
+        refused[r] = (double)(sa1.send_refused - sa0.send_refused + sb1.send_refused - sb0.send_refused);
+        printf("run %u: %s %zu MiB: %.1f Mbit/s, %.2f s, retransmits %.0f, out_full %.0f, shim send_refused %.0f, frames_out %llu\n",
+               r + 1, mode, mib, mbps[r], end - t0, rex[r], full[r], refused[r],
+               (unsigned long long)(k1.frames_out - k0.frames_out));
+        fflush(stdout);
+    }
+    printf("median: %.1f Mbit/s, retransmits %.0f, out_full %.0f, shim send_refused %.0f (%u runs)\n",
+           median(mbps, runs), median(rex, runs), median(full, runs), median(refused, runs), runs);
+    fipsd_ustack_listener_close(la); fipsd_ustack_listener_close(lb);
+    fipsd_runtime_shutdown(w.rt); CHECK(fipsd_runtime_run(w.rt) == FIPSD_RUN_OK);
+    world_destroy(&w);
+    return 0;
+}
