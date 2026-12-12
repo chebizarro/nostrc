@@ -624,8 +624,45 @@ static void coalesced_snapshots(void)
     fipsd_runtime_destroy(rt); fipsd_node_destroy(node); fipsd_node_handlers_destroy(h); go_swap_free(configs);
     fipsd_loopback_transport_destroy(loop); fipsd_loopback_network_destroy(net);
 }
+static void native_path_payload_limit(void)
+{
+    handlers *h = calloc(1, sizeof *h); assert(h);
+    h->cfg.session_capacity = 1;
+    h->me = (fips_node_addr){{1}};
+    h->held = calloc(1, sizeof *h->held); assert(h->held);
+    fips_node_addr dest = {{2}};
+    fips_session_entry entry;
+    session_ext ext = {.peer = dest, .used = true, .has_dest_coords = true, .mmp_live = true};
+    pending_datagram pending = {0};
+    ext.pending = &pending; ext.pending_capacity = 1;
+    h->session_entries = &entry; h->session_ext = &ext;
+    assert(hs_session_init(h));
+    entry.occupied = true; entry.peer = dest;
+    ext.mmp.path_mtu.current_mtu = 1400;
+    uint8_t payload[1000] = {1};
+    assert(hs_session_send(h, &dest, 4242, 4243, payload, sizeof payload));
+    assert(ext.pending_len == 1 && pending.len == sizeof payload);
+
+    ext.established = true;
+    ext.mmp.path_mtu.current_mtu = 900;
+    assert(!hs_session_send(h, &dest, 4242, 4243, payload, sizeof payload));
+    assert(fipsd_metrics_get(&h->metrics, FIPSD_METRIC_native_drop_oversize) == 1);
+    assert(ext.pending_len == 1 && !ext.sent && !h->counters.send_failed);
+    hs_session_coords_resolved(h, &dest);
+    assert(fipsd_metrics_get(&h->metrics, FIPSD_METRIC_native_drop_oversize) == 2);
+    assert(!ext.pending_len && !ext.sent && !h->counters.send_failed && sodium_is_zero((const uint8_t *)&pending, sizeof pending));
+
+    ext.established = false;
+    assert(hs_session_send(h, &dest, 4242, 4243, payload, fips_framing_payload_limit(900)));
+    assert(ext.pending_len == 1 && pending.len == fips_framing_payload_limit(900));
+    assert(hs_session_send(h, &dest, 256, 256, payload, sizeof payload));
+    assert(ext.pending_len == 1 && pending.len == sizeof payload);
+    assert(fipsd_metrics_get(&h->metrics, FIPSD_METRIC_native_drop_oversize) == 2);
+    free(h->held); free(h);
+}
 int main(void)
 {
+    native_path_payload_limit();
     concurrent_recycle(); cancelled_mailbox(); exact_wipe(); worker_send_gate(); gate_wire_order(false); gate_wire_order(true); preopen();
     forwarding(); errors(); clamps(); backpressure_and_counters(); authenticate_then_mark(); saturated_trial_retry(); delayed_transport_consumer(); coalesced_snapshots(); inline_backlog();
     puts("dataplane: forwarding/local/TTL/CE, reject limiter, clamp release, 4-worker unique reserved counters, bounded refusal: ok");

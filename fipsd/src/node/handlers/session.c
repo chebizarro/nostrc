@@ -5,6 +5,7 @@
  * and re-sealed on the next hop's link. Pending application datagrams wait,
  * bounded, for the first handshake or a coordinate lookup. */
 #include "node/handlers/internal.h"
+#include "native/protocol.h"
 
 bool hs_session_init(handlers *h)
 {
@@ -114,12 +115,27 @@ static bool send_data(handlers *h, fips_session_entry *entry, session_ext *x, ui
     fips_session_note_activity(entry, hs_now(h));
     return true;
 }
+/* The native socket reader already enforces its local payload ceiling. The
+ * dispatch owner also checks the current path before accepting or replaying
+ * a native datagram; the reserved-port host adapters own their own limits. */
+static bool native_oversize(handlers *h, const fips_node_addr *dest, const session_ext *x,
+                            uint16_t sp, uint16_t dp, size_t len)
+{
+    if (sp <= FIPSD_NATIVE_PORT_STANDARD_MAX || dp <= FIPSD_NATIVE_PORT_STANDARD_MAX) return false;
+    uint16_t mtu = fipsd_dp_mtu_get(h->dataplane, dest);
+    if (x && x->mmp_live && x->mmp.path_mtu.current_mtu && (!mtu || x->mmp.path_mtu.current_mtu < mtu))
+        mtu = x->mmp.path_mtu.current_mtu;
+    if (!mtu || mtu == UINT16_MAX || len <= fips_framing_payload_limit(mtu)) return false;
+    METRIC(h, native, drop_oversize);
+    return true;
+}
 static void flush_pending(handlers *h, fips_session_entry *entry, session_ext *x)
 {
     size_t n = x->pending_len; x->pending_len = 0;
     for (size_t i = 0; i < n; ++i) {
         pending_datagram *d = &x->pending[i];
         if (entry->occupied && x->established &&
+            !native_oversize(h, &entry->peer, x, d->src_port, d->dst_port, d->len) &&
             !send_data(h, entry, x, d->src_port, d->dst_port, d->bytes, d->len)) {
             fipsd_node_notice notice = {.kind = FIPSD_NOTICE_SEND_FAILED, .peer = x->peer};
             hs_notice_full(h, &notice, NULL, 0);
@@ -189,6 +205,7 @@ bool hs_session_send(handlers *h, const fips_node_addr *dest, uint16_t sp, uint1
     if (!memcmp(dest->bytes, h->me.bytes, 16)) { hs_native_deliver(h, dest, sp, dp, payload, len); return true; }
     fips_session_entry *entry = fips_session_table_by_peer(&h->sessions, *dest);
     session_ext *x = entry ? hs_session_ext(h, entry) : NULL;
+    if (native_oversize(h, dest, x, sp, dp, len)) return false;
     if (entry && x->established) return send_data(h, entry, x, sp, dp, payload, len);
     if (!entry) {
         fips_peer_key key;

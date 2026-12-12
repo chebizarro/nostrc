@@ -54,9 +54,24 @@ static bool bad_params(const char *command, const char *reason, char *message, s
 }
 /* serde-shaped field readers: a missing field, a wrong type and a value
  * outside the integer's range each refuse with the reason serde would give. */
-static bool take_object(const json_t *params, const char *command, const char *shape, char *message, size_t cap)
+static bool take_object(const json_t *params, const char *command, const char *shape,
+                        const char *const fields[], char *message, size_t cap)
 {
-    if (json_is_object(params)) return true;
+    if (json_is_object(params)) {
+        const char *key;
+        json_t *value;
+        json_object_foreach((json_t *)params, key, value) {
+            (void)value;
+            size_t i = 0;
+            while (fields[i] && strcmp(key, fields[i])) ++i;
+            if (!fields[i]) {
+                char reason[256];
+                snprintf(reason, sizeof reason, "unknown field `%.200s`", key);
+                return bad_params(command, reason, message, cap);
+            }
+        }
+        return true;
+    }
     char what[128], reason[256]; describe(params, what, sizeof what);
     snprintf(reason, sizeof reason, "invalid type: %s, expected struct %s", what, shape);
     return bad_params(command, reason, message, cap);
@@ -101,9 +116,8 @@ static bool take_string(const json_t *params, const char *command, const char *f
     if (!*out) return bad_params(command, "allocation failed", message, cap);
     return true;
 }
-/* `framing`, which upstream does not know (its serde structs ignore it, so a
- * client may send it to either daemon): absent, null or "datagram" is the
- * platform's datagram pair, "stream" asks for a framed stream flow. */
+/* C/BSD extension: absent, null or "datagram" uses the platform's datagram
+ * pair, and "stream" asks for a framed stream flow. */
 static bool take_framing(const json_t *params, const char *command, bool *stream, char *message, size_t cap)
 {
     const json_t *v = json_object_get(params, "framing");
@@ -179,7 +193,8 @@ fipsd_native_command_error fipsd_native_parse(const json_t *request, fipsd_nativ
     fipsd_native_command_error e;
     switch (kind) {
     case FIPSD_NATIVE_CMD_CONNECT:
-        if (!take_object(params, command, "ConnectParams", message, cap)) return FIPSD_NATIVE_CMD_BAD_PARAMS;
+        if (!take_object(params, command, "ConnectParams",
+            (const char *const[]){"peer", "remote_port", "local_port", "framing", NULL}, message, cap)) return FIPSD_NATIVE_CMD_BAD_PARAMS;
         if (!take_string(params, command, "peer", &out->peer, message, cap)) goto bad;
         if (!take_uint(params, command, "remote_port", UINT16_MAX, "u16", true, &present, &n, message, cap)) goto bad;
         out->remote = (uint16_t)n;
@@ -194,7 +209,8 @@ fipsd_native_command_error fipsd_native_parse(const json_t *request, fipsd_nativ
         }
         return FIPSD_NATIVE_CMD_OK;
     case FIPSD_NATIVE_CMD_LISTEN:
-        if (!take_object(params, command, "ListenParams", message, cap)) return FIPSD_NATIVE_CMD_BAD_PARAMS;
+        if (!take_object(params, command, "ListenParams",
+            (const char *const[]){"local_port", "framing", NULL}, message, cap)) return FIPSD_NATIVE_CMD_BAD_PARAMS;
         if (!take_uint(params, command, "local_port", UINT16_MAX, "u16", false, &present, &n, message, cap)) goto bad;
         if (!take_framing(params, command, &out->stream, message, cap)) goto bad;
         if (present && n != 0) {
@@ -203,12 +219,14 @@ fipsd_native_command_error fipsd_native_parse(const json_t *request, fipsd_nativ
         }
         return FIPSD_NATIVE_CMD_OK;
     case FIPSD_NATIVE_CMD_STATS:
-        if (!take_object(params, command, "FlowParams", message, cap)) return FIPSD_NATIVE_CMD_BAD_PARAMS;
+        if (!take_object(params, command, "FlowParams",
+            (const char *const[]){"flow_id", NULL}, message, cap)) return FIPSD_NATIVE_CMD_BAD_PARAMS;
         if (!take_uint(params, command, "flow_id", UINT64_MAX, "u64", true, &present, &n, message, cap)) goto bad;
         out->flow = n;
         return FIPSD_NATIVE_CMD_OK;
     case FIPSD_NATIVE_CMD_ARRIVE: {
-        if (!take_object(params, command, "ArriveParams", message, cap)) return FIPSD_NATIVE_CMD_BAD_PARAMS;
+        if (!take_object(params, command, "ArriveParams",
+            (const char *const[]){"peer", "src_port", "dst_port", "data", NULL}, message, cap)) return FIPSD_NATIVE_CMD_BAD_PARAMS;
         if (!take_string(params, command, "peer", &out->peer, message, cap)) goto bad;
         if (!take_uint(params, command, "src_port", UINT16_MAX, "u16", true, &present, &n, message, cap)) goto bad;
         out->src = (uint16_t)n;
@@ -222,7 +240,8 @@ fipsd_native_command_error fipsd_native_parse(const json_t *request, fipsd_nativ
         return FIPSD_NATIVE_CMD_OK;
     }
     case FIPSD_NATIVE_CMD_INJECT: {
-        if (!take_object(params, command, "InjectParams", message, cap)) return FIPSD_NATIVE_CMD_BAD_PARAMS;
+        if (!take_object(params, command, "InjectParams",
+            (const char *const[]){"flow_id", "data", "repeat", NULL}, message, cap)) return FIPSD_NATIVE_CMD_BAD_PARAMS;
         if (!take_uint(params, command, "flow_id", UINT64_MAX, "u64", true, &present, &n, message, cap)) goto bad;
         out->flow = n;
         char *hex = NULL;
