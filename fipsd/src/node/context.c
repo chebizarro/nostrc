@@ -166,8 +166,14 @@ static void drain_peers(fipsd_node *n)
     free(peers);
 }
 static void dispatch_one(fipsd_node *n, dispatch_state *s, int selected, void *value);
+/* Originated traffic also waits for every transport's send backlog
+ * (nostrc-gptnw): sends never park the dispatcher on a peer's mailbox. */
 static bool admits_commands(fipsd_node *n)
-{ return !n->options.command_ready || n->options.command_ready(n->options.user); }
+{
+    for (size_t i = 0; i < n->registry.count; ++i)
+        if (!fipsd_transport_send_ready(n->registry.items[i])) return false;
+    return !n->options.command_ready || n->options.command_ready(n->options.user);
+}
 static bool admits_transport(fipsd_node *n)
 { return !n->options.transport_ready || n->options.transport_ready(n->options.user); }
 static void dispatch(void *arg)
@@ -268,7 +274,9 @@ static void dispatch_one(fipsd_node *n, dispatch_state *s, int selected, void *v
         FIPSD_PERF_WAIT(e, TRANSPORT_QUEUE_WAIT);
         fipsd_transport *t = fipsd_transport_find(&n->registry, e->id);
         if (!t) failed = true;
-        else if (e->kind == FIPSD_TRANSPORT_BECAME_ABSENT ||
+        else if (e->kind == FIPSD_TRANSPORT_SEND_READY) {
+            /* A wake only: the next select re-asks admits_commands. */
+        } else if (e->kind == FIPSD_TRANSPORT_BECAME_ABSENT ||
                  e->kind == FIPSD_TRANSPORT_BECAME_PRESENT || e->kind == FIPSD_TRANSPORT_EXITED) {
             for (size_t i = 0; i < n->registry.count; ++i) if (n->registry.items[i] == t)
                 notify(n, e->kind == FIPSD_TRANSPORT_EXITED ? FIPSD_NODE_EXITED :

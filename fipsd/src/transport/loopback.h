@@ -6,6 +6,9 @@
  * Endpoints on one network deliver to each other by opaque text address with
  * owned PACKET events on the destination node's channel, bounded by that
  * channel and the destination's root context (never a raw blocking send).
+ * A send never waits on the destination: it joins the endpoint's bounded
+ * backlog, and the endpoint's delivery fiber does the waiting while
+ * send_ready holds the node's originated traffic (nostrc-gptnw).
  * This is test/interop infrastructure: main.c registers no loopback transport
  * and it fabricates no network readiness. An optional filter drops or
  * observes frames so tests can exercise loss and resends deterministically. */
@@ -27,4 +30,6 @@ void fipsd_loopback_transport_destroy(fipsd_transport *transport);
 const fips_transport_addr *fipsd_loopback_transport_address(const fipsd_transport *transport);
 uint64_t fipsd_loopback_transport_sent(const fipsd_transport *transport);
 uint64_t fipsd_loopback_transport_dropped(const fipsd_transport *transport);
+/* Deliveries that found the destination's events channel full and waited. */
+uint64_t fipsd_loopback_transport_parked(const fipsd_transport *transport);
 #endif

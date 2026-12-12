@@ -14,7 +14,10 @@ typedef enum fipsd_transport_event_kind {
     FIPSD_TRANSPORT_PACKET, FIPSD_TRANSPORT_DISCOVERED,
     FIPSD_TRANSPORT_CONNECTED, FIPSD_TRANSPORT_DISCONNECTED,
     FIPSD_TRANSPORT_BECAME_ABSENT, FIPSD_TRANSPORT_BECAME_PRESENT,
-    FIPSD_TRANSPORT_EXITED, FIPSD_TRANSPORT_MEDIUM_CHANGED
+    FIPSD_TRANSPORT_EXITED, FIPSD_TRANSPORT_MEDIUM_CHANGED,
+    /* A send_ready transport that answered false has room again (see
+     * send_ready). Carries nothing: the node only re-asks its gates. */
+    FIPSD_TRANSPORT_SEND_READY
 } fipsd_transport_event_kind;
 typedef struct fipsd_transport_event {
     FIPSD_PERF_QUEUE_FIELD
@@ -116,6 +119,14 @@ typedef struct fipsd_transport_ops {
      * AEAD work the lane then discards. Advisory: send_lane stays the verdict.
      * Never parks. NULL: always admitted. */
     int (*lane_admit)(fipsd_transport *, fipsd_transport_lane, const fips_transport_addr *);
+    /* Optional (nostrc-gptnw), dispatcher-only: false while the transport's
+     * own bounded send backlog is too deep to take originated traffic. The
+     * node then leaves its command mailbox unread (lossless back-pressure on
+     * the senders) but keeps reading inbound, so a send never waits on a
+     * peer that is itself waiting to send. After answering false the
+     * transport owes one SEND_READY event on the node's events channel once
+     * it has room again. Never parks. NULL: always ready. */
+    bool (*send_ready)(fipsd_transport *);
 } fipsd_transport_ops;
 struct fipsd_transport {
     const fipsd_transport_ops *ops;
@@ -148,6 +159,8 @@ static inline int fipsd_transport_send_lane(fipsd_transport *t, fipsd_transport_
 static inline int fipsd_transport_lane_admit(fipsd_transport *t, fipsd_transport_lane lane,
     const fips_transport_addr *to)
 { return t->ops->lane_admit ? t->ops->lane_admit(t, lane, to) : 0; }
+static inline bool fipsd_transport_send_ready(fipsd_transport *t)
+{ return !t->ops->send_ready || t->ops->send_ready(t); }
 static inline size_t fipsd_transport_send_batch(fipsd_transport *t, const fipsd_transport_frame *f,
     size_t n, int *rc)
 {

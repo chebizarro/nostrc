@@ -373,6 +373,16 @@ set_tests_properties(FipsdAclTest FipsdNodeAclTest PROPERTIES TIMEOUT 120 LABELS
 nostrc_describe_test(FipsdAclTest OWNER fipsd TARGETS fipsd_acl_test)
 nostrc_describe_test(FipsdNodeAclTest OWNER fipsd TARGETS fipsd_node_acl_test)
 
+# nostrc-gptnw: bidirectional bursts with both nodes' mailboxes full must
+# not park either dispatcher on the other's mailbox.
+fipsd_unit_test(fipsd_loopback_cross_burst_test test_loopback_cross_burst.c)
+find_package(Threads REQUIRED)
+target_link_libraries(fipsd_loopback_cross_burst_test PRIVATE Threads::Threads)
+add_dependencies(fipsd_tests fipsd_loopback_cross_burst_test)
+add_test(NAME FipsdLoopbackCrossBurstTest COMMAND fipsd_loopback_cross_burst_test)
+set_tests_properties(FipsdLoopbackCrossBurstTest PROPERTIES TIMEOUT 180 LABELS "fips;node;loopback" ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdLoopbackCrossBurstTest OWNER fipsd TARGETS fipsd_loopback_cross_burst_test)
+
 fipsd_unit_test(fipsd_stats_test test_stats.c)
 add_dependencies(fipsd_tests fipsd_stats_test)
 add_test(NAME FipsdStatsTest COMMAND fipsd_stats_test)
