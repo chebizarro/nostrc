@@ -89,6 +89,7 @@ typedef struct hs_seen {
 } hs_seen;
 typedef struct peer_rec {
     bool used, path_live, tree_pending, filter_pending, heard, disconnecting;
+    bool tree_mtu_warned;
     fips_node_addr addr;
     fipsd_active_peer *peer;
     restart_candidate restart;

@@ -725,30 +725,16 @@ transports:
         self.note(f'rust native connect -> {json.dumps(self.flow.data)}')
         payload = bytes(range(64)) + b'nostrc fipsd <- fips (rust)'
         if self.initiator == 'c':
-            # C opens the XK session through its probe; the Rust->C datagram
-            # below rides that session and adopts it, so the probe leaves it
-            # intact (`cleanup.session_left_intact`) rather than tearing it down.
+            # C opens XK without application traffic. Rust sends first only
+            # once C's probe is done, over the session it left to idle expiry.
             started = c.query('probe_start', {'npub': rust.npub})
             self.note(f'c probe_start (opens the XK session) -> {started}')
-            def ready():
-                rows = self.session_established('c')
-                # The probe records its adoption baseline in the observe that
-                # passes its session stage; the datagram must land after that.
-                poll = c.query('probe_poll', {'probe_id': started['probe_id']})
-                if poll['state'] != 'running':
-                    raise Failure(f'c probe finished before the Rust->C datagram could adopt its session: {json.dumps(poll)}')
-                verdict = poll['report']['session']['verdict']
-                if verdict != 'ok':
-                    raise NotYet({'probe_session_verdict': verdict})
-                return rows
-
-            rows = self.wait('XK session established on both sides (C initiator) and probe session stage passed',
-                             time.monotonic() + self.args.session_timeout, ready)
+            rows = self.wait('XK session established on both sides (C initiator)',
+                             time.monotonic() + self.args.session_timeout,
+                             lambda: self.session_established('c'))
             self.session_up_at = time.monotonic()
-            for name, s in rows.items():
-                self.note(f'{name} show_sessions: {json.dumps(s[0])}')
-            self.send_native(payload, 'Rust->C datagram over the C-initiated session')
-
+            for name, session_rows in rows.items():
+                self.note(f'{name} show_sessions: {json.dumps(session_rows[0])}')
             reports = self.probe_reports(c, rust, started, retry_quantized=True)
             report, measured = reports[0], reports[-1]
             if measured['overall'] != 'ok' or report['session']['verdict'] != 'ok' or measured['rtt']['verdict'] != 'ok':
@@ -758,12 +744,13 @@ transports:
             if measured['rtt']['samples'] < 1:
                 raise Failure(f'c probe measured no RTT: {json.dumps(reports)}')
             if report['cleanup']['session_created_and_torn_down'] or not report['cleanup']['session_left_intact']:
-                raise Failure('c probe tore its session down before the Rust->C datagram adopted it: '
+                raise Failure('c probe tore its established session down: '
                               + json.dumps(report['cleanup']))
-            if report['cleanup']['left_intact_reason'] != 'adopted_by_traffic':
+            if report['cleanup']['left_intact_reason'] != 'idle_timeout':
                 raise Failure(f'c probe left the session for an unexpected reason: {json.dumps(report["cleanup"])}')
             self.wait('session survives the C probe on both sides', time.monotonic() + self.args.session_timeout,
                       lambda: self.session_established('c'))
+            self.send_native(payload, 'Rust->C datagram after the C probe finished')
         else:
             # Rust opens the XK session for its first native datagram.
             self.send_native(payload, 'Rust->C datagram opening a Rust-initiated session')

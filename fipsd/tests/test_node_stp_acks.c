@@ -14,7 +14,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 
-typedef enum operation { DIAL, TICK, ANNOUNCE, HEARTBEAT, REPORT, WAIT_COUNTER, WAIT_RR, OPEN_SESSION, WAIT_SESSION, SESSION_MESSAGE, WAIT_SESSION_RX, SESSION_REPORT, WAIT_SESSION_RR, PUBLISH } operation;
+typedef enum operation { DIAL, TICK, ANNOUNCE, ANNOUNCE_TOO_LARGE, HEARTBEAT, REPORT, WAIT_COUNTER, WAIT_RR, OPEN_SESSION, WAIT_SESSION, SESSION_MESSAGE, WAIT_SESSION_RX, SESSION_REPORT, WAIT_SESSION_RR, PUBLISH } operation;
 #define NO_DROP UINT64_MAX
 typedef struct request { operation op; uint64_t ms, value; } request;
 typedef struct sample {
@@ -45,6 +45,19 @@ static fixture *refusing;
 static _Atomic uint64_t refused_counter = NO_DROP;
 static _Atomic bool worker_refusal;
 static _Atomic unsigned batch_refusals;
+static _Atomic uint16_t mtu_override;
+static _Atomic unsigned mtu_warnings;
+static uint16_t link_mtu(const fipsd_transport *t, const fips_transport_addr *to)
+{
+    uint16_t override = atomic_load(&mtu_override);
+    return override ? override : refusing->loopback_ops->mtu(t, to);
+}
+static int log_warning(void *ctx, const char *line, size_t len)
+{
+    (void)ctx; (void)len;
+    if (strstr(line, "TreeAnnounce refused by link MTU")) atomic_fetch_add(&mtu_warnings, 1);
+    return 0;
+}
 static bool can_send_on_worker(const fipsd_transport *t, const fips_transport_addr *to)
 {
     (void)to;
@@ -159,6 +172,10 @@ static bool command(void *user, void *message)
     case ANNOUNCE:
         if (r->value == 2) atomic_store(&refused_counter, before);
         assert(p && hs_tree_send_announce(h, p, false)); break;
+    case ANNOUNCE_TOO_LARGE:
+        assert(p && !hs_tree_send_announce(h, p, true));
+        assert(p->tree_pending && reserved(p) == before);
+        break;
     case HEARTBEAT: {
         if (r->value) atomic_store(&refused_counter, before);
         uint8_t hb = FIPS_LINK_Heartbeat;
@@ -307,7 +324,10 @@ int main(int argc, char **argv)
     a.loopback_ops = a.transport->ops;
     a.ops = *a.loopback_ops;
     a.ops.send = send_or_refuse; a.ops.send_concurrent = can_send_on_worker;
-    a.ops.send_batch = batch_or_refuse;
+    a.ops.send_batch = batch_or_refuse; a.ops.mtu = link_mtu;
+    fipsd_log_sink sink = {.write = log_warning};
+    fipsd_log *log = fipsd_log_create(FIPSD_LOG_WARN, &sink); assert(log);
+    fipsd_log_set_default(log);
     a.transport->ops = &a.ops;
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(a.node)) == 0);
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(b.node)) == 0);
@@ -364,6 +384,13 @@ int main(int argc, char **argv)
         assert(json_integer_value(json_object_get(sl, "unsent_frames")) == 1);
         go_refptr_release(&snapshot);
         puts("local send refusals and overclaim: link, STP, and nested session accounting");
+        /* Leave the deliberately pending announce to teardown, not the MMP fixture. */
+        atomic_store(&mtu_override, 100);
+        (void)call(&a, ANNOUNCE_TOO_LARGE, ms, 0);
+        assert(atomic_load(&mtu_warnings) == 1);
+        (void)call(&a, ANNOUNCE_TOO_LARGE, ms, 0);
+        assert(atomic_load(&mtu_warnings) == 1);
+        atomic_store(&mtu_override, 0);
         goto cleanup;
     }
     assert(call(&a, TICK, 999, 0).sent == acked.sent);
@@ -416,5 +443,6 @@ int main(int argc, char **argv)
 cleanup:
     fipsd_runtime_shutdown(rt); assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     fipsd_runtime_destroy(rt); destroy(&a); destroy(&b); fipsd_loopback_network_destroy(net);
+    fipsd_log_set_default(NULL); fipsd_log_destroy(log);
     return 0;
 }

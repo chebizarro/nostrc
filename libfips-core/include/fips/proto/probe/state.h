@@ -38,7 +38,8 @@ typedef enum fips_probe_lookup_outcome_kind {
     FIPS_PROBE_LOOKUP_Deduplicated, FIPS_PROBE_LOOKUP_ZeroFanout, FIPS_PROBE_LOOKUP_Sent
 } fips_probe_lookup_outcome_kind;
 typedef enum fips_probe_left_intact {
-    FIPS_PROBE_LEFT_Preexisting, FIPS_PROBE_LEFT_AdoptedByTraffic, FIPS_PROBE_LEFT_Replaced
+    FIPS_PROBE_LEFT_Preexisting, FIPS_PROBE_LEFT_AdoptedByTraffic, FIPS_PROBE_LEFT_Replaced,
+    FIPS_PROBE_LEFT_IdleTimeout
 } fips_probe_left_intact;
 
 typedef struct fips_probe_stage_record {

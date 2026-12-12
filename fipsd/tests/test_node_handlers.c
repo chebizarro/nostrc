@@ -10,9 +10,9 @@
 #include <stdatomic.h>
 
 static const char *yaml_a =
-    "node: {identity: {nsec: '3333333333333333333333333333333333333333333333333333333333333333', persistent: true}, control: {enabled: false}}";
+    "node: {identity: {nsec: '3333333333333333333333333333333333333333333333333333333333333333', persistent: true}, lookup: {attempt_timeouts_secs: [1]}, control: {enabled: false}}";
 static const char *yaml_b =
-    "node: {identity: {nsec: '4444444444444444444444444444444444444444444444444444444444444444', persistent: true}, control: {enabled: false}}";
+    "node: {identity: {nsec: '4444444444444444444444444444444444444444444444444444444444444444', persistent: true}, lookup: {attempt_timeouts_secs: [1]}, control: {enabled: false}}";
 typedef struct filter_state { _Atomic int drop_msg2_once, drop_all_from_b, drop_msg1, dropped; const fips_transport_addr *b; } filter_state;
 static filter_state filter;
 static bool keep(void *user, const fips_transport_addr *from, const fips_transport_addr *to, const uint8_t *bytes, size_t len)
@@ -78,7 +78,6 @@ int main(void)
      * observable in seconds; the ladder/timeouts keep their shapes. */
     hcfg.link_dead_timeout_ms = 3000;
     hcfg.timing = (fipsd_peer_timing){500, 4000, 1000, 5, 2.0};
-    hcfg.lookup_attempt_timeouts_secs[0] = 1; hcfg.lookup_attempt_count = 1;
     test_node a, b;
     assert(nt_init(&a, net, "A", "loop:a", yaml_a, &hcfg, 1));
     assert(nt_init(&b, net, "B", "loop:b", yaml_b, &hcfg, 1));

@@ -10,7 +10,6 @@ void fipsd_node_handlers_config_default(fipsd_node_handlers_config *c)
         .session_capacity = 256, .notice_capacity = 64, .command_capacity = 64,
         .pending_per_destination = 8, .tick_ms = 1000, .tree_announce_min_interval_ms = 500,
         .tree_reeval_ms = 60000, .bloom_debounce_ms = 500, .lookup_recent_expiry_ms = 30000,
-        .lookup_attempt_timeouts_secs = {1, 2, 4, 8}, .lookup_attempt_count = 4,
         .timing = fipsd_peer_timing_default(), .parent_hysteresis = 0.2};
 }
 fips_instant hs_now(handlers *h) { return h->clock.now(h->clock.ctx); }
@@ -98,7 +97,7 @@ fipsd_node_handlers *fipsd_node_handlers_create(const fipsd_node_handlers_config
     if (!h->cfg.tree_announce_min_interval_ms) h->cfg.tree_announce_min_interval_ms = d.tree_announce_min_interval_ms;
     if (!h->cfg.bloom_debounce_ms) h->cfg.bloom_debounce_ms = d.bloom_debounce_ms;
     if (!h->cfg.lookup_recent_expiry_ms) h->cfg.lookup_recent_expiry_ms = d.lookup_recent_expiry_ms;
-    if (!h->cfg.lookup_attempt_count) { memcpy(h->cfg.lookup_attempt_timeouts_secs, d.lookup_attempt_timeouts_secs, sizeof d.lookup_attempt_timeouts_secs); h->cfg.lookup_attempt_count = d.lookup_attempt_count; }
+    if (h->cfg.lookup_attempt_count > UINT8_MAX) h->cfg.lookup_attempt_count = UINT8_MAX;
     if (!fipsd_peer_timing_valid(h->cfg.timing)) h->cfg.timing = d.timing;
     if (h->cfg.parent_hysteresis <= 0) h->cfg.parent_hysteresis = d.parent_hysteresis;
     h->notices = go_channel_create(h->cfg.notice_capacity);

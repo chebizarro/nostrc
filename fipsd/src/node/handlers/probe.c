@@ -99,8 +99,9 @@ static void execute(handlers *h, probe_job *j, const fips_probe_actions *actions
             fips_session_entry *entry = fips_session_table_by_peer(&h->sessions, j->target);
             session_ext *x = entry ? hs_session_ext(h, entry) : NULL;
             /* probe.rs probe_teardown/probe_session_disowned: only a session
-             * this job created, still owns and that carried no data since it
-             * was established is torn down. Otherwise the refusal and its
+             * this job opened and still owns can be cleaned up. Preserve
+             * established sessions for idle expiry on both ends; FSP
+             * has no session teardown message. The override and its
              * reason are recorded for the report; a session already gone is
              * neither torn down nor reported as left in place. */
             if (!entry || !x) break;
@@ -109,6 +110,9 @@ static void execute(handlers *h, probe_job *j, const fips_probe_actions *actions
             if (j->has_baseline && (x->sent != j->sent_at_establish || x->received != j->received_at_establish ||
                     memcmp(x->last_data.opaque, j->last_data_at_establish.opaque, sizeof x->last_data.opaque) != 0)) {
                 j->teardown_refused = true; j->refused_reason = FIPS_PROBE_LEFT_AdoptedByTraffic; break;
+            }
+            if (x->established) {
+                j->teardown_refused = true; j->refused_reason = FIPS_PROBE_LEFT_IdleTimeout; break;
             }
             {
                 fips_rekey_carry carry = {0};

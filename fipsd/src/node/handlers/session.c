@@ -472,10 +472,15 @@ void hs_session_tick(handlers *h, fips_instant now)
         FIPSD_INSTR_END(purge_on, purge_start, PURGE_IDLE_SESSIONS);
     }
     /* Held datagrams whose lookup never resolved are released after the ladder. */
-    uint64_t ladder_ms = 0;
-    for (size_t i = 0; i < h->cfg.lookup_attempt_count; ++i) ladder_ms += h->cfg.lookup_attempt_timeouts_secs[i] * 1000;
+    uint64_t hold_ms = h->cfg.timing.handshake_timeout_ms;
+    hold_ms += h->cfg.tick_ms > UINT64_MAX - hold_ms ? UINT64_MAX - hold_ms : h->cfg.tick_ms;
+    for (size_t i = 0; i < h->cfg.lookup_attempt_count; ++i) {
+        uint64_t seconds = h->cfg.lookup_attempt_timeouts_secs[i];
+        if (seconds > (UINT64_MAX - hold_ms) / 1000) { hold_ms = UINT64_MAX; break; }
+        hold_ms += seconds * 1000;
+    }
     for (size_t i = 0; i < h->cfg.session_capacity; ++i)
-        if (h->held[i].used && hs_elapsed_ms(now, h->held[i].since) > ladder_ms + h->cfg.timing.handshake_timeout_ms + h->cfg.tick_ms) {
+        if (h->held[i].used && hs_elapsed_ms(now, h->held[i].since) > hold_ms) {
             fipsd_node_notice n = {.kind = FIPSD_NOTICE_SEND_FAILED, .peer = h->held[i].dest, .value = h->held[i].len};
             hs_notice_full(h, &n, NULL, 0);
             if (h->held[i].len) hs_wipe(h, FIPSD_WIPE_HELD_EXPIRED, h->held[i].items, h->held[i].len * sizeof(pending_datagram));

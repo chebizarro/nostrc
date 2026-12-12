@@ -174,7 +174,21 @@ bool hs_tree_send_announce(handlers *h, peer_rec *rec, bool force)
     fips_writer w; fips_writer_init(&w, h->tx_msg, sizeof h->tx_msg);
     if (fips_tree_announce_encode(a, &w, NULL) != FIPS_OK) return false;
     uint64_t sequence = a->declaration.sequence;
-    if (!hs_link_send(h, rec, h->tx_msg, fips_writer_len(&w))) { rec->tree_pending = true; METRIC(h, tree, send_failed); return false; }
+    size_t len = fips_writer_len(&w);
+    if (!hs_link_send(h, rec, h->tx_msg, len)) {
+        rec->tree_pending = true;
+        METRIC(h, tree, send_failed);
+        const fipsd_peer_info *info = fipsd_active_peer_info(rec->peer);
+        uint16_t mtu = fipsd_dp_link_mtu(h, rec, info->transport, &info->addr);
+        size_t frame_size = len + FIPS_FRAMING_FMP_FRAME_OVERHEAD;
+        if (hs_transport(h, info->transport) && frame_size > mtu && !rec->tree_mtu_warned) {
+            rec->tree_mtu_warned = true;
+            char peer[33]; (void)fips_node_addr_format(&rec->addr, peer, sizeof peer);
+            FIPSD_WARN(HMOD, "TreeAnnounce refused by link MTU peer=%s mtu=%u frame_size=%zu",
+                       peer, (unsigned)mtu, frame_size);
+        }
+        return false;
+    }
     rec->last_tree_announce = now; rec->tree_pending = false; ++rec->tree_sent; ++h->counters.tree_sent;
     fipsd_peer_data_tree_sent(fipsd_active_peer_data(rec->peer), hs_now_ms(h));
     /* Like upstream, sample after the successful encrypted link send. */

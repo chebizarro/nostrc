@@ -3,6 +3,7 @@
 #include "nostr/signal_gate.h"
 #include "nostr/signal_route.h"
 #include "host_os.h"
+#include <fips/identity/encoding.h>
 #include "nostr_relay_fixture.h"
 #include <select.h>
 #include <ticker.h>
@@ -242,6 +243,41 @@ static void overlay_feedback(fips_identity *me, fips_identity *them)
     void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);
     puts("overlay feedback: catch-up is the startup sweep; a refusal is re-offered; only an accepted advert is delivered: OK");
 }
+/* The same authenticated offer takes a slot only for a configured traversal
+ * peer. Startup/ingress are real: the relay's EOSE is the readiness barrier. */
+static void offer_policy(fips_identity *me, fips_identity *them, const char *policy,
+                         const char *peer_settings, bool expect_admitted)
+{
+    fixture *f = fixture_start();
+    char npub[FIPS_NIP19_CAPACITY]; CHECK(fips_identity_npub(them, npub, sizeof npub) == FIPS_IDENTITY_OK);
+    char yaml[2048];
+    snprintf(yaml, sizeof yaml,
+        "node: {rendezvous: {nostr: {enabled: true, policy: %s, advert_relays: ['%s'], dm_relays: ['%s'], stun_servers: ['stun.example.com:3478']}}}\n"
+        "peers: [{npub: '%s', %s}]\n", policy, fixture_url(f, 0), fixture_url(f, 0), npub, peer_settings);
+    fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(config);
+    observer o = {.notices = go_channel_create(256)};
+    fipsd_rendezvous_driver driver = {.user = &o, .traversal_offer = offer, .signal_admission = admission, .boundary = boundary};
+    fipsd_nostr_runtime *r = fipsd_nostr_runtime_create(config, me, NULL, driver); CHECK(r); fipsd_config_free(config);
+    fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.handle_signals = false; rc.workers = 2;
+    fipsd_runtime *host = fipsd_runtime_create(&rc); CHECK(host);
+    CHECK(fipsd_runtime_register(host, fipsd_nostr_runtime_subsystem(r)) == 0 && fipsd_runtime_start(host) == 0);
+    CHECK(wait_notice(&o, BOUNDARY, -1).ok);
+    fips_xonly_pubkey recipient = fips_identity_pubkey(me);
+    char key[65]; sodium_bin2hex(key, sizeof key, recipient.bytes, 32);
+    fipsd_nostr_traversal p = {.issued_at = now_ms(), .expires_at = now_ms() + 120000};
+    strcpy(p.sender_npub, npub);
+    CHECK(fips_identity_npub(me, p.recipient_npub, sizeof p.recipient_npub) == FIPS_IDENTITY_OK);
+    strcpy(p.session_id, "policy"); strcpy(p.nonce, "policy-nonce");
+    NostrEvent *e; CHECK(fipsd_nostr_traversal_build(them, key, &p, now_ms() / 1000, 120, &e) == FIPSD_NOSTR_OK);
+    char *json = fipsd_nostr_event_json(e, true); CHECK(json); fixture_call(f, INJECT, 0, json); free(json); nostr_event_free(e);
+    CHECK(wait_text(&o, ADMISSION, -1, p.session_id).ok == expect_admitted);
+    if (expect_admitted) CHECK(wait_text(&o, OFFERED, -1, p.session_id).ok);
+    fipsd_runtime_shutdown(host); CHECK(fipsd_runtime_run(host) == FIPSD_RUN_OK);
+    CHECK(atomic_load(&o.offers) == (unsigned)expect_admitted);
+    fipsd_runtime_destroy(host); fipsd_nostr_runtime_destroy(r); fixture_destroy(f);
+    void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);
+}
+
 int main(void)
 {
     CHECK(sodium_init() >= 0); pure();
@@ -330,6 +366,9 @@ int main(void)
     fixture_destroy(f);
     void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);
     advert_refusals(me); nip11_ladder(me); overlay_feedback(me, them);
+    offer_policy(me, them, "configured_only", "addresses: [{transport: udp, addr: '8.8.8.8:2121'}]", false);
+    offer_policy(me, them, "configured_only", "addresses: [{transport: udp, addr: nat}]", true);
+    offer_policy(me, them, "disabled", "via_nostr: true", true);
     fips_identity_destroy(them); fips_identity_destroy(me); fips_identity_destroy_secp(secp);
     puts("Nostr runtime: local WebSocket relay, OK/EOSE/CLOSED/AUTH, dedupe, refetch, sessions, freshness, failures passed");
     return 0;

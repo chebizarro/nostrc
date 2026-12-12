@@ -458,12 +458,14 @@ static void probe_close(FILE *out, const json_t *report)
     fprintf(out, "\n");
     bool torn = as_bool(cleanup, "session_created_and_torn_down");
     const char *reason = json_string_value(json_object_get(cleanup, "left_intact_reason"));
+    bool idle = reason && !strcmp(reason, "idle_timeout");
     if (torn) fprintf(out, "  cleanup    session was opened by this probe and has been torn down\n");
+    else if (idle) fprintf(out, "  cleanup    session was opened by this probe and is left for the idle timeout to close\n");
     else if (reason) fprintf(out, "  cleanup    session left in place (%s)\n", reason);
     else fprintf(out, "  cleanup    nothing to clean up\n");
     uint64_t warmups = 0, tick = 0, elapsed = 0;
     (void)as_u64(cleanup, "warmups_sent", &warmups);
-    if (warmups > 0 && !torn)
+    if (warmups > 0 && !torn && !idle)
         fprintf(out, "             %llu coords-warmup message(s) were sent on a session this probe does not own\n",
                 (unsigned long long)warmups);
     (void)as_u64(report, "tick_ms", &tick);

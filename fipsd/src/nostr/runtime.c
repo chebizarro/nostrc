@@ -43,7 +43,7 @@ typedef struct {
     uint64_t advert_at;  /* transient advert refusal: republish here, on the same ladder */
 } relay_slot;
 typedef struct {
-    bool used, configured, delivered;
+    bool used, configured, traversal_configured, delivered;
     char key[65], id[65];
     uint64_t created, expires;
     fipsd_nostr_advert *advert;
@@ -65,7 +65,7 @@ struct fipsd_nostr_runtime {
     const fipsd_node_context *node;
     fipsd_rendezvous_driver driver;
     fips_secp *secp;
-    uint64_t mismatch_ms;
+    uint64_t mismatch_ms, offer_warn_at, offer_refused;
     char *app, key[65];
     bool open, disabled, advertise, started, subscribed;
     bool starting; /* startup probes all relays, then subscribes once */
@@ -553,14 +553,23 @@ static void receive_signal(fipsd_nostr_runtime *r, NostrEvent *e)
             free(s->offer); *s = (session_slot){0};
             if (r->driver.traversal_answer) r->driver.traversal_answer(r->driver.user, &p);
         }
-    } else if (!r->disabled) {
+    } else {
         bool allowed = r->open;
-        for (size_t i = 0; !allowed && i < r->peer_cap; ++i) {
-            peer_slot *q = &r->peers[i]; fips_peer_identity identity;
-            if (q->used && q->configured && fips_peer_identity_from_npub(r->secp, p.sender_npub,
-                strlen(p.sender_npub), &identity) == FIPS_IDENTITY_OK) {
-                char hex[65]; sodium_bin2hex(hex, sizeof(hex), identity.pubkey.bytes, 32);
-                allowed = !strcmp(hex, q->key);
+        fips_peer_identity sender;
+        if (!allowed && fips_peer_identity_from_npub(r->secp, p.sender_npub,
+                strlen(p.sender_npub), &sender) == FIPS_IDENTITY_OK) {
+            char hex[65]; sodium_bin2hex(hex, sizeof(hex), sender.pubkey.bytes, 32);
+            peer_slot *q = peer(r, hex, false);
+            allowed = q && q->traversal_configured;
+        }
+        if (!allowed) {
+            uint64_t now = mono();
+            ++r->offer_refused;
+            FIPSD_DEBUG("nostr", "traversal offer from non-traversal peer refused sender=%s", p.sender_npub);
+            if (now >= r->offer_warn_at) {
+                FIPSD_WARN("nostr", "traversal offers from non-traversal peers refused sender=%s count=%llu",
+                    p.sender_npub, (unsigned long long)r->offer_refused);
+                r->offer_warn_at = fn_add(now, 60000); r->offer_refused = 0;
             }
         }
         session_slot *s = allowed ? reserve_session(r, &p, false) : NULL;
@@ -939,6 +948,14 @@ fipsd_nostr_runtime *fipsd_nostr_runtime_create(const fipsd_config *c, const fip
         if (!npub || fips_peer_identity_from_npub(r->secp, npub, strlen(npub), &identity) != FIPS_IDENTITY_OK) goto fail;
         char key[65]; sodium_bin2hex(key, sizeof(key), identity.pubkey.bytes, 32);
         peer_slot *slot = peer(r, key, true); if (!slot) goto fail; slot->configured = true;
+        slot->traversal_configured = fipsd_config_bool(fipsd_config_member(p, "via_nostr"));
+        const fipsd_config_value *addresses = fipsd_config_member(p, "addresses");
+        for (size_t j = 0; !slot->traversal_configured && j < fipsd_config_count(addresses); ++j) {
+            const fipsd_config_value *address = fipsd_config_at(addresses, j);
+            const char *transport = fipsd_config_string(fipsd_config_member(address, "transport"));
+            const char *addr = fipsd_config_string(fipsd_config_member(address, "addr"));
+            slot->traversal_configured = transport && addr && !strcmp(transport, "udp") && !strcmp(addr, "nat");
+        }
     }
     if (r->driver.prepare && !r->driver.prepare(r->driver.user, c, r)) goto fail;
     return r;

@@ -6,9 +6,31 @@
 
 bool hs_lookup_init(handlers *h)
 {
+    GoRefPtr cfg = fipsd_node_config(h->ctx);
+    uint64_t interval_ms = FIPS_LOOKUP_FORWARD_MIN_INTERVAL_MS;
+    if (cfg.ptr) {
+        const fipsd_config_value *interval = fipsd_config_get(cfg.ptr, "node.lookup.forward_min_interval_secs");
+        if (interval) {
+            uint64_t seconds = fipsd_config_uint(interval);
+            interval_ms = seconds > UINT64_MAX / 1000 ? UINT64_MAX : seconds * 1000;
+        }
+        if (!h->cfg.lookup_attempt_count) {
+            const fipsd_config_value *ladder = fipsd_config_get(cfg.ptr, "node.lookup.attempt_timeouts_secs");
+            size_t n = fipsd_config_count(ladder);
+            h->cfg.lookup_attempt_count = n > UINT8_MAX ? UINT8_MAX : n;
+            for (size_t i = 0; i < h->cfg.lookup_attempt_count; ++i)
+                h->cfg.lookup_attempt_timeouts_secs[i] = fipsd_config_uint(fipsd_config_at(ladder, i));
+        }
+    }
+    go_refptr_release(&cfg);
+    if (!h->cfg.lookup_attempt_count) {
+        const uint64_t defaults[] = {3, 3, 3, 6};
+        memcpy(h->cfg.lookup_attempt_timeouts_secs, defaults, sizeof defaults);
+        h->cfg.lookup_attempt_count = sizeof defaults / sizeof *defaults;
+    }
     fips_lookup_backoff backoff; fips_lookup_forward_rate_limiter limiter;
     if (fips_lookup_backoff_init(&backoff, h->backoff_entries, h->cfg.session_capacity, 5, 300) != FIPS_OK) return false;
-    if (fips_lookup_forward_rate_limiter_init(&limiter, h->forward_entries, FIPS_MIN_RECENT_PER_PEER, FIPS_LOOKUP_FORWARD_MIN_INTERVAL_MS) != FIPS_OK) return false;
+    if (fips_lookup_forward_rate_limiter_init(&limiter, h->forward_entries, FIPS_MIN_RECENT_PER_PEER, interval_ms) != FIPS_OK) return false;
     return fips_lookup_init(&h->lookup, h->recent, FIPS_MIN_RECENT_PER_PEER * 2, h->pending_lookups, h->cfg.session_capacity, backoff, limiter) == FIPS_OK;
 }
 static fips_node_addr view_peer_at(void *ctx, size_t index)
