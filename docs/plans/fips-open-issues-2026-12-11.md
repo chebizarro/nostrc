@@ -154,3 +154,30 @@ work can go to Codex.
 - **Design:** `docs/designs/libgo-scheduler-placement-2026-12-11.md` (home-worker placement with backpressure, an idle-worker netpoll token, and staged experiments 0–6 with go/no-go criteria). The experiments need quiet hardware (bare-metal Linux; the HVF VM is too noisy); notes are on each `u19cz` bead.
 - **New:** `n64iq.13` (P2: the Windows stream pair writes a socket file under %TEMP%), `n64iq.14` (P2 bug: PCBs released in FIN_WAIT_2 can leak), `n64iq.15` (P3: the design doc still points at deleted spike files).
 - **Integrated gates (after the fixes):** macOS ASan 269/269 and TSan 268/268, `fips-diff` 18/18, ustack/loopback/NativeBurst set ×10 clean under both, soak passed; Linux GCC `-Werror` 270/270 with 0 warnings, `fips-diff` 18/18, ustack/loopback ×20 clean; Windows ARM64 build and subset 160/160.
+
+**Wave 31 (merged at 110f71da7):**
+- **Embedded library:**
+  - `n64iq.7` and `n64iq.8` are closed. libfipsnode ships as a shared library (soversion 0) and a static archive, with `libfipsnode.pc` and `libfipsnode-static.pc`. The public header is `fipsd/include/fips/node.h`, ABI 1. The shared library exports exactly 24 `fips_*` symbols. The API has a pollable event fd and returns the remote npub on accept.
+  - `n64iq.12`–`.15` are closed:
+    - `.14`: closed connections whose peer never FINs no longer leak.
+    - `.13`: the Windows stream pair writes no file unless the host supplies a directory.
+    - `.15`: the design doc paths are updated.
+    - `.12`: measured; the lwIP options stay. The 16-stream collapse comes from the shim dropping packets when the node mailbox is full; filed as `c65a5` and `rm89s`.
+  - Remaining: `n64iq.9`–`.11` and `.16`.
+- **Parity P3s closed (18):**
+  - Nostr discovery: `0hgjo`, `7p3kq`, `ckolp`, `d78re`, `md08m`, `o8s2v`. The protocol review found nothing.
+  - Node: `fwwvh`, `dzg08`, `eoh6r`, `i4em0`, `tvvyu`, `o3q6v`, `6d21r`.
+  - Edge: `5xicx` (Tor SAFECOOKIE), `z5fxs`, `5vu81`, `ai6eh`, `qhl4n`.
+  - Also closed: `qdoh7` and `akn6b`. `3231q` stays open: the dispatcher must hold the IPv6 FIFO head until the link send completes.
+- **Breaking config change (`z5fxs`):** a config file that sets `node.identity.nsec` is now refused at load. The error names the migration: put the key alone in `<config dir>/fips.key` with mode 0600, set `node.identity.persistent: true`, and delete the nsec line. In-memory YAML from embedding hosts (libfipsnode) may still carry `nsec`.
+- **Found at integration and fixed before merge:**
+  - `5vu81` test race (1ca90f49b): the simulated BLE radio controls now return only after they have been applied. Before, 6 of 120 runs aborted on Linux.
+  - `u3hqy` (2d1ae8056): `gof_sched_init` cleared the scheduler state before reading the worker and poller presets. With libfipsnode's switch from `setenv` to `gof_set_nworkers`, fipsd would have run on 1 worker. Now covered by regression tests.
+- **New:**
+  - P2: `n64iq.16` (Windows static archive symbol hiding).
+  - P3: `r3nqp` (a Windows `FipsdUstackTest` stall that predates this wave), `c65a5` and `rm89s` (shim back-pressure instead of drops), `o2xea` (lwIP loss recovery), `gztaj` (gateway rules-ready wait and proxy NDP), `b6ww1` (spike script still uses `nsec`), `u60ic` (`FipsdBleTwoNodesSduTest` sometimes waits about 30 s), `fnimg` (full-tree `-Werror` breakages outside FIPS).
+  - P4: `4cqex`.
+- **Integrated gates:**
+  - macOS: ASan 286/286 and TSan 285/285, `fips-diff` 18/18, the ustack/loopback/FipsNode/BLE/runtime set ×10 under both, soak passed.
+  - Linux: GCC `-Werror` 287/287 with 0 warnings, `fips-diff` 18/18, ×20 repeat set clean.
+  - Windows ARM64: build plus subset 166/166.
