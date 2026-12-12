@@ -567,9 +567,9 @@ static void test_socket(const char *tmp)
     fipsd_control_service_clear(&service); CHECK(lstat(path,&st)==0 && S_ISREG(st.st_mode));
     CHECK(unlink(path)==0);
     go_swap_free(state);
-    /* A later replacement is not ours to unlink. */
+    /* Clear is idempotent and leaves a later replacement alone. */
     int file=creat(path,0600); CHECK(file>=0 && close(file)==0);
-    service.bound=true; fipsd_control_service_clear(&service); CHECK(stat(path,&st)==0 && S_ISREG(st.st_mode));
+    fipsd_control_service_clear(&service); CHECK(stat(path,&st)==0 && S_ISREG(st.st_mode));
     CHECK(unlink(path)==0);
     go_swap_free(configs); CHECK(rmdir(parent)==0); CHECK(rmdir(xdg)==0);
 }

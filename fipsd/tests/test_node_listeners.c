@@ -9,6 +9,7 @@
 #include "config/config.h"
 #include "test_tmpdir.h"
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -34,7 +35,6 @@ int main(void)
     GoSwap *configs = go_swap_create(config, fipsd_config_free); assert(configs);
     fipsd_control_service services[2];
     struct stat st, first;
-    bool reused = false;
     for (int run = 0; run < 2; ++run) {
         fipsd_control_service *service = &services[run];
         fipsd_control_service_init(service, configs, NULL);
@@ -44,8 +44,18 @@ int main(void)
          * owner has even been cleared. */
         assert(fipsd_runtime_register(rt, &service->subsystem) == 0 && fipsd_runtime_start(rt) == 0);
         assert(lstat(path, &st) == 0 && S_ISSOCK(st.st_mode));
-        if (!run) first = st;
-        else reused = st.st_dev == first.st_dev && st.st_ino == first.st_ino;
+        assert(st.st_nlink == 2); /* public name and private lifetime pin */
+        if (!run) {
+            first = st;
+        } else {
+            /* The old inode is still allocated even though the original
+             * name now refers to the live successor. No allocator luck. */
+            assert(st.st_dev == first.st_dev && st.st_ino != first.st_ino);
+            fipsd_control_service_clear(&services[0]);
+            struct stat successor;
+            assert(lstat(path, &successor) == 0 && S_ISSOCK(successor.st_mode));
+            assert(successor.st_dev == st.st_dev && successor.st_ino == st.st_ino);
+        }
         assert(connects(path));
         fipsd_runtime_drain(rt); /* no drain hook: an immediate stop */
         assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
@@ -53,16 +63,9 @@ int main(void)
         assert(!connects(path));
         fipsd_runtime_destroy(rt);
     }
-    /* The first owner's clear leaves its successor's socket alone; the
-     * successor's removes it. Ownership is (device, inode): a filesystem that
-     * hands the successor the same inode number defeats it (nostrc-qtpj9.11). */
-    if (reused) puts("node listeners: successor reused the inode; ownership check not exercised");
-    else {
-        fipsd_control_service_clear(&services[0]);
-        assert(lstat(path, &st) == 0);
-    }
+    /* Only the successor can remove its own (now stopped) socket. */
     fipsd_control_service_clear(&services[1]);
-    assert(lstat(path, &st) != 0);
+    assert(lstat(path, &st) != 0 && errno == ENOENT);
     go_swap_free(configs); assert(rmdir(dir) == 0);
     puts("node listeners: the control socket ends with its run and rebinds on the next: ok");
     return 0;
