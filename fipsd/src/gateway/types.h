@@ -9,6 +9,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Runs fn(arg) on a task of its own: 0, or -1 when none could be started. */
+typedef int (*fipsd_gw_spawn_fn)(void *user, void (*fn)(void *), void *arg);
+
 /* CLOCK_MONOTONIC nanoseconds, the port of std::time::Instant. */
 typedef uint64_t fipsd_gw_instant;
 #define FIPSD_GW_SEC UINT64_C(1000000000)

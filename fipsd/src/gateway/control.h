@@ -71,7 +71,6 @@ typedef struct fipsd_gw_control {
 int fipsd_gw_control_bind(fipsd_gw_control *c, const char *path, fipsd_gw_snapshot_slot *slot, char *err, size_t cap);
 /* Accept and answer connections until stopped; each connection is served on
  * a fiber of its own when spawn is given, in line otherwise. */
-typedef int (*fipsd_gw_spawn_fn)(void *user, void (*fn)(void *), void *arg);
 void fipsd_gw_control_accept_loop(fipsd_gw_control *c, fipsd_gw_spawn_fn spawn, void *user);
 /* Serve one accepted connection (owns fd). */
 void fipsd_gw_control_serve_fd(fipsd_gw_control *c, int fd);

@@ -57,8 +57,11 @@ Linux-only.
 
 `main.c` runs the gateway as one `fipsd_runtime` subsystem on libgo fibers:
 
-- **DNS fiber.** Serves the listener. Each `.fips` query is forwarded to the
-  daemon and allocated under the pool lock.
+- **DNS fiber.** Serves the listener. Screening and every answer that needs
+  no upstream are made here, in arrival order. Each `.fips` query is forwarded
+  to the daemon on a fiber of its own and allocated under the pool lock, at
+  most 64 at once; one that arrives while 64 are waiting gets `SERVFAIL` at
+  once (upstream 61e94307).
 - **Tick fiber.** Runs every 10 s. It reads conntrack on the blocking executor
   (`go_blocking_submit`), outside the pool lock. Then it runs the pool tick,
   publishes the control snapshot and sends the tick's pool events. The state
@@ -180,8 +183,9 @@ per line, each answered with `{"status":"ok","data":…}` or
   `pool_refused`, `nat_mappings`, `dns_listen`, `uptime_secs`, `pool_cidr`,
   `lan_interface`, `dns_upstream`, `dns_ttl`, `pool_grace_period`.
 - **`show_mappings`:** `{"mappings":[…]}` with `virtual_ip`, `mesh_addr`,
-  `node_addr`, `dns_name`, `state`, `sessions`, `age_secs`, `last_ref_secs`,
-  `used`.
+  `dns_name`, `state`, `sessions`, `age_secs`, `last_ref_secs`, `used`. No
+  `node_addr`: the pool key is only the mesh address's first 15 bytes, not a
+  node address (upstream 338bce8a).
 - **Errors:** an unknown command gets `unknown command: <name>`, and a request
   before the first tick gets `gateway not yet initialized`.
 - **Binding:** a socket already held by a live gateway refuses the bind. A
@@ -209,13 +213,19 @@ same restart.
 The order is upstream's `shutdown.rs` and `bin/fips-gateway.rs`:
 
 1. **Stop the tasks.** Close the event channel, so a blocked send fails at
-   once, then stop the DNS server and the control listener. Wait at most 1 s
-   for the resolver and the tick, and abandon a task that overruns.
+   once, then stop the DNS server receiving and the control listener. The
+   resolver waits for the `.fips` queries in flight, so their clients are
+   answered. Wait at most 1 s for the resolver and the tick; past that, the
+   upstream queries still waiting are cancelled (answered `SERVFAIL`) and a
+   task that overruns is abandoned.
 2. **Record the pool.** Log the final pool status, then write the exact live
    addresses to `pool.json`. The write is skipped when the tick was abandoned:
    its last periodic write stands.
-3. **Clean up the network.** Remove every proxy NDP entry, then the pool
-   route.
+3. **Clean up the network.** Remove every proxy NDP entry this run added,
+   then every proxy NDP entry on the LAN interface inside the pool, whoever
+   added it, then the pool route. Start takes over a pool route left by a
+   crashed run ("File exists") and sweeps the pool's proxy NDP entries before
+   any address is issued (upstream 61e94307).
 4. **Delete the table.** The NAT worker deletes it, with a wait of at most
    10 s. A worker that overruns is left behind, and the logger is kept for
    it.
@@ -235,9 +245,16 @@ abandoned task can touch freed state.
 - **Logging.** `-l/--log-level`, `FIPSD_LOG_LEVEL`, or `RUST_LOG` holding a
   bare level (`trace` to `error`). Per-module tracing directives are not
   parsed.
-- **`gateway.conntrack.*` and `gateway.global_prefix`** are accepted and not
-  acted on. Upstream does the same: its `src/config/gateway.rs` parses them,
-  and only the OpenWrt init script reads `global_prefix`.
+- **`gateway.conntrack.*`** is removed (upstream 381f1f8d, cf3eade6): still
+  accepted so old configs load, never applied, and logged at start in one
+  warning naming each key that is set. **`gateway.global_prefix`** is accepted
+  and not acted on, as upstream, where only the OpenWrt init script reads it.
+- **Port forwards into the mesh.** After set-up, each forward's target is
+  looked up with `ip -6 route get`, and one routed out of the daemon's TUN is
+  warned about by name, since the forward chain drops it (upstream 381f1f8d).
+- **Not yet ported from 61e94307** (`nostrc-gztaj`): answering a new mapping
+  only once its rules are in place, and running proxy NDP changes
+  concurrently. The loop still makes one proxy NDP change per event.
 - **Packaging.** Debian and RPM ship a separate `fips-gateway` package,
   requiring `fipsd` and the libnftables runtime (Debian derives it with
   dpkg-shlibdeps; Fedora uses `nftables`). Arch follows upstream's single
@@ -368,8 +385,8 @@ an expected datagram.
 | `FipsdGatewayConntrackTest` | Proc and kernel-format vectors; the ctnetlink dump built byte by byte (multi-message, IPv4 skip, `NLMSG_DONE`, `EPERM`, foreign sequence, `SEEN_REPLY`); the reader's fallback and probe; an unreadable file. |
 | `FipsdGatewayStateTest` | The state file round trip, tmpfs gating, holds and stretches, carry-over at start. |
 | `FipsdGatewayNatTest` | The golden batches (full, empty, cleanup) and each rule shape; pending retries, confirmed removals and reissued addresses; the latches; the worker (order, batching, stop behind changes, timeout, drop, an out-of-memory stop). |
-| `FipsdGatewayNetTest` | The sysctl checks, route and proxy NDP command lines and their cleanup, the report latches. |
-| `FipsdGatewayDnsTest` | The screen tables, `.fips` and non-`.fips` answers, upstream matching, eviction ordering, listener binds and hints, and the serve loop over loopback. |
+| `FipsdGatewayNetTest` | The sysctl checks, route and proxy NDP command lines and their cleanup (the pool route takeover, the in-pool proxy NDP sweep, a cut listing), the route lookup for forwards into the mesh, the conntrack keys warning, the report latches. |
+| `FipsdGatewayDnsTest` | The screen tables, `.fips` and non-`.fips` answers, upstream matching, eviction ordering, listener binds and hints, and the serve loop over loopback, including a held upstream answering in the test's order: no head-of-line blocking, the 64-query limit, the stop's wait and the abort. |
 | `FipsdGatewayControlTest` | The protocol vectors and both command shapes. |
 | `FipsdGatewayShutdownTest` | The stop ordering and the abandonment of an overrunning task. |
 | `FipsdGatewayPrivilegedSmokeTest` | Root-only, opt-in: the deployment above, end to end. |

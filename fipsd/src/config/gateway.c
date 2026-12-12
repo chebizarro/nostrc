@@ -8,11 +8,15 @@ static const cfg_field schema_gateway_dns[] = {
     U32("ttl","60"),
     END
 };
+/* Removed upstream (381f1f8d deprecated, cf3eade6 removed): never applied.
+ * Still accepted so configs that set them load; the section and its keys have
+ * no defaults, so an unset one is absent and nothing writes it back.
+ * fips-gateway warns per key set. */
 static const cfg_field schema_gateway_conntrack[] = {
-    U("tcp_established","432000"),
-    U("udp_timeout","30"),
-    U("udp_assured","180"),
-    U("icmp_timeout","30"),
+    U("tcp_established",NULL),
+    U("udp_timeout",NULL),
+    U("udp_assured",NULL),
+    U("icmp_timeout",NULL),
     END
 };
 static const cfg_field schema_gateway_port_forwards[] = {
@@ -28,7 +32,7 @@ const cfg_field cfg_gateway[] = {
     B("global_prefix","false"),
     U("pool_grace_period","60"),
     M("dns",schema_gateway_dns),
-    M("conntrack",schema_gateway_conntrack),
+    O("conntrack",schema_gateway_conntrack), /* absent unless set, as upstream never serializes it */
     A("port_forwards",schema_gateway_port_forwards),
     END
 };
