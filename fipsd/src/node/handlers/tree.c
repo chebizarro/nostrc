@@ -215,6 +215,7 @@ void hs_tree_tick(handlers *h, fips_instant now)
         peer_rec *rec = &h->recs[i];
         fips_stp_link_evidence link;
         fips_stp_resend_reason reason;
+        if (rec->used && rec->heard) fips_tree_state_heard_from(h->tree, rec->addr, rec->last_heard);
         if (rec->used && fips_tree_state_announce_outstanding(h->tree, rec->addr) &&
             link_evidence(rec, &link) &&
             fips_tree_state_check_announce(h->tree, rec->addr, &link, now, &reason))
@@ -222,6 +223,22 @@ void hs_tree_tick(handlers *h, fips_instant now)
     }
     for (size_t i = 0; i < h->cfg.peer_capacity; ++i)
         if (h->recs[i].used && h->recs[i].tree_pending) (void)hs_tree_send_announce(h, &h->recs[i], false);
+    const fips_instant pending = h->tree->parent_pending_since;
+    const uint64_t report = FIPS_MMP_MAX_REPORT_INTERVAL_MS;
+    const uint64_t heartbeat = h->cfg.timing.heartbeat_ms;
+    const uint64_t confirmation = heartbeat > UINT64_MAX - report ? UINT64_MAX : heartbeat + report;
+    if (pending.ops && hs_elapsed_ms(now, pending) >= confirmation) {
+        fips_stp_peer_cost costs[64]; fips_stp_ranking ranking;
+        hs_tree_ranking(h, costs, 64, &ranking);
+        fips_node_addr old_root = *fips_tree_state_root(h->tree);
+        fips_stp_actions actions;
+        if (fips_stp_check_parent_confirmation(h->tree, &ranking, confirmation, hs_wall_secs(h), now, &actions) == FIPS_OK && actions.len) {
+            (void)fips_coord_cache_invalidate_via_node(&h->cache, h->me.bytes);
+            if (memcmp(old_root.bytes, fips_tree_state_root(h->tree)->bytes, sizeof old_root.bytes))
+                (void)fips_coord_cache_invalidate_other_roots(&h->cache, fips_tree_state_root(h->tree)->bytes);
+            execute(h, &actions);
+        }
+    }
     if (h->cfg.tree_reeval_ms && (!h->last_reeval.ops || hs_elapsed_ms(now, h->last_reeval) >= h->cfg.tree_reeval_ms)) {
         h->last_reeval = now;
         fips_stp_peer_cost costs[64]; fips_stp_ranking ranking;

@@ -355,11 +355,12 @@ static snap *build(handlers *h, fips_instant now)
             "mode", fips_mmp_mode_name(mmp->mode), "link_layer", layer_json(&mmp->metrics, false, mmp->spin_bit.is_initiator, mmp->receiver.ecn_ce_count, 0)));
         json_t *trow = json_pack("{s:s,s:s}", "node_addr", hex, "display_name", display);
         if (coords) {
-            size_t distance = 0; (void)fips_tree_state_distance_to_peer(h->tree, rec->addr, &distance);
+            size_t distance;
+            bool known = fips_tree_state_distance_to_peer(h->tree, rec->addr, &distance) && distance != SIZE_MAX;
             char root[33]; (void)fips_node_addr_format(fips_tree_coordinate_root_id(coords), root, sizeof root);
             json_object_set_new(trow, "depth", json_integer((json_int_t)fips_tree_coordinate_depth(coords)));
             json_object_set_new(trow, "root", json_string(root)); json_object_set_new(trow, "coords", coords_json(coords));
-            json_object_set_new(trow, "distance_to_us", json_integer((json_int_t)distance));
+            json_object_set_new(trow, "distance_to_us", known ? json_integer((json_int_t)distance) : json_null());
         }
         json_array_append_new(tree_rows, trow);
         fips_bloom_peer *bp = fips_bloom_state_peer(&h->bloom, &rec->addr);

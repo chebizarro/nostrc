@@ -23,6 +23,13 @@ void fipsd_dp_reject_frame(handlers *h, fipsd_dp_reject why)
 }
 void fipsd_dp_route_error(handlers *h, const fips_session_datagram *dg, const fips_node_addr *from, uint16_t mtu)
 {
+    fips_fsp_common_prefix prefix;
+    if (fips_fsp_common_prefix_parse(dg->payload, dg->payload_len, &prefix) &&
+        prefix.phase == FIPS_FSP_PHASE_ESTABLISHED && fips_fsp_common_prefix_is_unencrypted(&prefix)) {
+        /* FRC-1501 §4.6.1: never send a routing signal about a routing signal. */
+        METRIC(h, errors, signal_undeliverable);
+        return;
+    }
     peer_rec *rec = hs_rec_find(h, from);
     if (!rec || !memcmp(dg->src_addr.bytes, h->me.bytes, 16)) return;
     uint8_t bytes[FIPSD_DP_WIRE]; fips_writer w; fips_writer_init(&w, bytes, sizeof bytes);

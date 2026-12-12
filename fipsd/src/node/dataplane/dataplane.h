@@ -192,7 +192,12 @@ typedef struct fipsd_dataplane {
     _Atomic size_t in_flight; /* taken slabs; released by recycle on any thread */
     fips_tree_coordinate *coord_scratch;
     fips_routing_peer *route_peers;
-    struct { bool used; fips_node_addr peer; uint16_t mtu; bool notify_pending; } *clamps;
+    struct fipsd_dp_clamp {
+        bool used;
+        fips_node_addr peer;
+        uint16_t mtu, lookup_mtu, published_mtu;
+        uint64_t lookup_expires_ms;
+    } *clamps;
     size_t clamp_capacity;
     fipsd_dp_stats stats;
     struct fipsd_node_handlers *owner; /* for change-only path MTU notices */
@@ -264,5 +269,8 @@ void fipsd_dp_route_error(struct fipsd_node_handlers *, const fips_session_datag
 uint16_t fipsd_dp_link_mtu(struct fipsd_node_handlers *, const struct peer_rec *, fips_transport_id, const fips_transport_addr *);
 void fipsd_dp_mtu_set(fipsd_dataplane *, const fips_node_addr *, uint16_t);
 uint16_t fipsd_dp_mtu_get(const fipsd_dataplane *, const fips_node_addr *);
+uint16_t fipsd_dp_mtu_get_held(const fipsd_dataplane *, const fips_node_addr *);
+void fipsd_dp_mtu_learn(fipsd_dataplane *, const fips_node_addr *, uint16_t, uint64_t now_ms, uint64_t expires_ms, bool same_route);
+void fipsd_dp_mtu_expire(fipsd_dataplane *, uint64_t now_ms);
 void fipsd_dp_mtu_release(fipsd_dataplane *, const fips_node_addr *);
 #endif

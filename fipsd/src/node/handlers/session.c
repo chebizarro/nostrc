@@ -5,6 +5,7 @@
  * and re-sealed on the next hop's link. Pending application datagrams wait,
  * bounded, for the first handshake or a coordinate lookup. */
 #include "node/handlers/internal.h"
+#include "native/protocol.h"
 
 bool hs_session_init(handlers *h)
 {
@@ -114,12 +115,27 @@ static bool send_data(handlers *h, fips_session_entry *entry, session_ext *x, ui
     fips_session_note_activity(entry, hs_now(h));
     return true;
 }
+/* The native socket reader already enforces its local payload ceiling. The
+ * dispatch owner also checks the current path before accepting or replaying
+ * a native datagram; the reserved-port host adapters own their own limits. */
+static bool native_oversize(handlers *h, const fips_node_addr *dest, const session_ext *x,
+                            uint16_t sp, uint16_t dp, size_t len)
+{
+    if (sp <= FIPSD_NATIVE_PORT_STANDARD_MAX || dp <= FIPSD_NATIVE_PORT_STANDARD_MAX) return false;
+    uint16_t mtu = fipsd_dp_mtu_get(h->dataplane, dest);
+    if (x && x->mmp_live && x->mmp.path_mtu.current_mtu && (!mtu || x->mmp.path_mtu.current_mtu < mtu))
+        mtu = x->mmp.path_mtu.current_mtu;
+    if (!mtu || mtu == UINT16_MAX || len <= fips_framing_payload_limit(mtu)) return false;
+    METRIC(h, native, drop_oversize);
+    return true;
+}
 static void flush_pending(handlers *h, fips_session_entry *entry, session_ext *x)
 {
     size_t n = x->pending_len; x->pending_len = 0;
     for (size_t i = 0; i < n; ++i) {
         pending_datagram *d = &x->pending[i];
         if (entry->occupied && x->established &&
+            !native_oversize(h, &entry->peer, x, d->src_port, d->dst_port, d->len) &&
             !send_data(h, entry, x, d->src_port, d->dst_port, d->bytes, d->len)) {
             fipsd_node_notice notice = {.kind = FIPSD_NOTICE_SEND_FAILED, .peer = x->peer};
             hs_notice_full(h, &notice, NULL, 0);
@@ -161,6 +177,32 @@ static void hold(handlers *h, const fips_node_addr *dest, uint16_t sp, uint16_t 
     d->src_port = sp; d->dst_port = dp; d->len = len;
     if (len) memcpy(d->bytes, payload, len);
 }
+static bool admit_opening(handlers *h, bool new_entry, const fips_session_entry *replaced)
+{
+    const fips_session_table *table = &h->sessions;
+    if (new_entry && table->count >= table->capacity) {
+        METRIC(h, session, table_full);
+        return false;
+    }
+    size_t share = table->capacity > 1 ? table->capacity / 2 : 1;
+    size_t openings = 0;
+    for (size_t i = 0; i < table->capacity; ++i) {
+        const fips_session_entry *entry = &table->entries[i];
+        if (!entry->occupied || entry == replaced) continue;
+        fips_rekey_view view = fips_rekey_get_view(&entry->machine);
+        if (view.current.present) continue;
+        /* An outbound entry reserves one slot; its first crossing responder
+         * can use that reservation. Additional responder candidates count
+         * individually. Refusing the first crossing at both ends deadlocks XK. */
+        bool outbound = view.cycle == FIPS_REKEY_Init || view.cycle == FIPS_REKEY_PendI;
+        openings += view.candidates ? view.candidates : outbound;
+        if (openings >= share) {
+            METRIC(h, session, half_open_full);
+            return false;
+        }
+    }
+    return true;
+}
 static fips_session_entry *open_session(handlers *h, const fips_node_addr *dest)
 {
     fips_peer_key key;
@@ -179,9 +221,14 @@ static fips_session_entry *open_session(handlers *h, const fips_node_addr *dest)
     hs_mark_dirty(h);
     return entry->occupied ? entry : NULL;
 }
-bool hs_session_open(handlers *h, const fips_node_addr *dest)
+bool hs_session_open(handlers *h, const fips_node_addr *dest, bool *not_admitted)
 {
+    if (not_admitted) *not_admitted = false;
     if (fips_session_table_by_peer(&h->sessions, *dest)) return true;
+    if (!admit_opening(h, true, NULL)) {
+        if (not_admitted) *not_admitted = true;
+        return false;
+    }
     return open_session(h, dest) != NULL;
 }
 bool hs_session_send(handlers *h, const fips_node_addr *dest, uint16_t sp, uint16_t dp, const uint8_t *payload, size_t len)
@@ -189,8 +236,18 @@ bool hs_session_send(handlers *h, const fips_node_addr *dest, uint16_t sp, uint1
     if (!memcmp(dest->bytes, h->me.bytes, 16)) { hs_native_deliver(h, dest, sp, dp, payload, len); return true; }
     fips_session_entry *entry = fips_session_table_by_peer(&h->sessions, *dest);
     session_ext *x = entry ? hs_session_ext(h, entry) : NULL;
+    if (native_oversize(h, dest, x, sp, dp, len)) return false;
     if (entry && x->established) return send_data(h, entry, x, sp, dp, payload, len);
     if (!entry) {
+        if (!admit_opening(h, true, NULL)) {
+            if (sp > FIPSD_NATIVE_PORT_STANDARD_MAX && dp > FIPSD_NATIVE_PORT_STANDARD_MAX)
+                METRIC(h, native, drop_not_admitted);
+            else {
+                fipsd_node_notice n = {.kind = FIPSD_NOTICE_SEND_FAILED, .peer = *dest};
+                hs_notice_full(h, &n, NULL, 0);
+            }
+            return false;
+        }
         fips_peer_key key;
         if (!peer_key_for(h, dest, &key)) {
             fipsd_node_notice n = {.kind = FIPSD_NOTICE_SEND_FAILED, .peer = *dest};
@@ -258,6 +315,10 @@ static void setup_received(handlers *h, peer_rec *rec, const fips_session_datagr
     }
     if (entry) {
         session_ext *x = hs_session_ext(h, entry);
+        fips_rekey_view view = fips_rekey_get_view(&entry->machine);
+        bool reserved = !view.candidates && (view.cycle == FIPS_REKEY_Init || view.cycle == FIPS_REKEY_PendI);
+        if (!x->established && !reserved && fips_rekey_grows(&entry->machine, hs_now(h), msg.handshake_payload.data,
+                msg.handshake_payload.len, rec->addr) && !admit_opening(h, false, NULL)) return;
         x->carrier = rec->addr;
         hs_outputs_clear(&h->session_out);
         size_t held = fips_rekey_get_view(&entry->machine).candidates;
@@ -268,6 +329,7 @@ static void setup_received(handlers *h, peer_rec *rec, const fips_session_datagr
         else hs_outputs_clear(&h->session_out);
         return;
     }
+    if (!admit_opening(h, true, NULL)) return;
     fips_rekey_input in = {.kind = FIPS_REKEY_IN_Setup, .bytes = msg.handshake_payload.data, .len = msg.handshake_payload.len,
         .carrier = rec->addr, .route = route_of(h, rec)};
     hs_outputs_clear(&h->session_out);
@@ -512,7 +574,7 @@ void hs_session_seen(handlers *h, const fips_node_addr *src, const fips_node_add
 bool hs_session_redial(handlers *h, const fips_node_addr *peer)
 {
     fips_session_entry *entry = fips_session_table_by_peer(&h->sessions, *peer);
-    if (!entry) return false;
+    if (!entry || !admit_opening(h, false, entry)) return false;
     close_entry(h, entry, FIPS_REKEY_CLOSE_CrossConnectionMove);
-    return hs_session_open(h, peer);
+    return open_session(h, peer) != NULL;
 }

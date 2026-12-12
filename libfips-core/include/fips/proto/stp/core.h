@@ -80,6 +80,10 @@ FIPS_CORE_API fips_status fips_stp_receive_announce(fips_tree_state *s, fips_nod
 FIPS_CORE_API fips_status fips_stp_periodic(fips_tree_state *s, const fips_stp_ranking *r,
                                             uint64_t now_secs, fips_instant now,
                                             fips_stp_actions *out);
+/* Replace a still-unconfirmed parent after confirm_ms only when another
+ * loop-free parent can be taken. The old peer stays linked but shunned. */
+FIPS_CORE_API fips_status fips_stp_check_parent_confirmation(fips_tree_state *, const fips_stp_ranking *,
+    uint64_t confirm_ms, uint64_t now_secs, fips_instant now, fips_stp_actions *);
 FIPS_CORE_API fips_status fips_stp_remove_peer(fips_tree_state *s, fips_node_addr peer,
                                                const fips_stp_ranking *r, uint64_t now_secs,
                                                fips_instant now, fips_stp_actions *out);

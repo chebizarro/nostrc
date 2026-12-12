@@ -248,8 +248,27 @@ static void test_line_take(void)
     CHECK(!fipsd_native_line_take((const uint8_t *)two, 5, &line_len, &consumed, &too_large) && !too_large);
     free(buf);
 }
+static void test_parameter_field_sets(void)
+{
+    const char *const commands[] = {"connect", "listen", "stats", "arrive", "inject"};
+    fipsd_native_command c;
+    char request[256], m[256];
+    for (size_t i = 0; i < sizeof commands / sizeof *commands; ++i) {
+        snprintf(request, sizeof request, "{\"command\":\"%s\",\"params\":{\"typo\":null}}", commands[i]);
+        CHECK(parse(request, &c, m, sizeof m) == FIPSD_NATIVE_CMD_BAD_PARAMS);
+        CHECK(strstr(m, "unknown field `typo`"));
+    }
+    CHECK(parse("{\"command\":\"stats\",\"params\":{\"flow_id\":9,\"framing\":\"stream\"}}", &c, m, sizeof m) == FIPSD_NATIVE_CMD_BAD_PARAMS);
+    CHECK(strstr(m, "unknown field `framing`"));
+    CHECK(parse("{\"command\":\"listen\",\"params\":{\"framing\":\"stream\"},\"extension\":true}", &c, m, sizeof m) == FIPSD_NATIVE_CMD_OK && c.stream);
+    fipsd_native_command_clear(&c);
+    CHECK(parse("{\"command\":\"connect\",\"params\":{\"peer\":\"npub1abc\",\"remote_port\":4242,\"framing\":\"datagram\"}}", &c, m, sizeof m) == FIPSD_NATIVE_CMD_OK && !c.stream);
+    fipsd_native_command_clear(&c);
+}
+
 int main(void)
 {
+    test_parameter_field_sets();
     test_connect_carries_the_peer_and_both_ports();
     test_port_tiers();
     test_refusals_name_themselves();

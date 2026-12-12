@@ -151,7 +151,9 @@ bool fipsd_dp_init(handlers *h)
     h->dataplane = d; d->needs_publish = true; d->owner = h;
     fipsd_dp_cache_view_init(&d->cache_view, h->entropy.fill ? h->entropy : fipsd_host_os_entropy());
     d->packet_count = FIPSD_DP_PACKETS;
-    d->clamp_capacity = h->cfg.session_capacity + h->cfg.peer_capacity;
+    if (h->cfg.session_capacity > SIZE_MAX / 2 || h->cfg.peer_capacity > SIZE_MAX / 2 - h->cfg.session_capacity)
+        return false;
+    d->clamp_capacity = 2 * (h->cfg.session_capacity + h->cfg.peer_capacity);
     d->packets = calloc(d->packet_count, sizeof *d->packets);
     d->clamps = calloc(d->clamp_capacity, sizeof *d->clamps);
     d->coord_scratch = calloc(1, sizeof *d->coord_scratch);

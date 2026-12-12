@@ -37,6 +37,7 @@ typedef struct fips_stp_peer {
     fips_parent_declaration declaration;
     fips_tree_coordinate ancestry;
     fips_stp_ack_state ack;
+    fips_instant shunned_since;
 } fips_stp_peer;
 typedef struct fips_tree_state {
     fips_node_addr my_node_addr, root;
@@ -47,6 +48,7 @@ typedef struct fips_tree_state {
     double parent_hysteresis;
     fips_flap_dampener flap;
     uint64_t fallback_ms;
+    fips_instant parent_pending_since;
 } fips_tree_state;
 typedef struct fips_stp_peer_cost {
     fips_node_addr peer;
@@ -88,6 +90,8 @@ FIPS_CORE_API fips_status fips_tree_state_update_peer(fips_tree_state *s,
                                                       const fips_parent_declaration *d,
                                                       const fips_tree_coordinate *c, bool *updated);
 FIPS_CORE_API void fips_tree_state_remove_peer(fips_tree_state *s, fips_node_addr peer);
+/* Only authenticated frames count, and only after the parent switch. */
+FIPS_CORE_API void fips_tree_state_heard_from(fips_tree_state *, fips_node_addr peer, fips_instant at);
 FIPS_CORE_API bool fips_tree_state_set_parent(fips_tree_state *s, fips_node_addr parent,
                                               uint64_t sequence, uint64_t timestamp,
                                               fips_instant now);

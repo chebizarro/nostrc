@@ -77,11 +77,23 @@ bool fips_tree_state_set_parent(fips_tree_state *s, fips_node_addr parent, uint6
     s->my_declaration = fips_parent_declaration_new(s->my_node_addr, parent, seq, ts);
     if (!changed)
         return false;
+    s->parent_pending_since = now;
     fips_flap_dampener_mark_switch(&s->flap, now);
     return fips_flap_dampener_record_parent_switch(&s->flap, now);
 }
+void fips_tree_state_heard_from(fips_tree_state *s, fips_node_addr peer, fips_instant at) {
+    if (!at.ops) return;
+    if (s->parent_pending_since.ops && !addr_cmp(s->my_declaration.parent_id, peer) &&
+        at.ops->compare(at, s->parent_pending_since) > 0)
+        s->parent_pending_since = (fips_instant){0};
+    size_t i = peer_index(s, peer);
+    if (i < s->peer_count && !addr_cmp(s->peers[i].id, peer) && s->peers[i].shunned_since.ops &&
+        at.ops->compare(at, s->peers[i].shunned_since) > 0)
+        s->peers[i].shunned_since = (fips_instant){0};
+}
 fips_status fips_tree_state_recompute_coords(fips_tree_state *s) {
     if (fips_parent_declaration_is_root(&s->my_declaration)) {
+        s->parent_pending_since = (fips_instant){0};
         fips_tree_coordinate_root_with_meta(&s->my_coords, s->my_node_addr,
                                             s->my_declaration.sequence,
                                             s->my_declaration.timestamp);
@@ -182,14 +194,19 @@ static bool cost_for(const fips_stp_ranking *r, fips_node_addr id, double *cost)
         }
     return false;
 }
+static bool eligible(const fips_tree_state *s, const fips_stp_ranking *r, const fips_stp_peer *p,
+                     bool allow_shunned, const fips_node_addr *exclude) {
+    return p->has_declaration && (allow_shunned || !p->shunned_since.ops) &&
+           (!exclude || addr_cmp(p->id, *exclude)) && !skipped(p->id, r->skip, r->skip_count) &&
+           !fips_tree_coordinate_contains(&p->ancestry, &s->my_node_addr);
+}
 static const fips_stp_peer *best_candidate(const fips_tree_state *s, const fips_stp_ranking *r,
-                                           fips_node_addr root, bool measured, double *eff) {
+                                           fips_node_addr root, bool measured, bool allow_shunned,
+                                           const fips_node_addr *exclude, double *eff) {
     const fips_stp_peer *best = NULL;
     for (size_t i = 0; i < s->peer_count; i++) {
         const fips_stp_peer *p = &s->peers[i];
-        if (!p->has_declaration || addr_cmp(*fips_tree_coordinate_root_id(&p->ancestry), root) ||
-            skipped(p->id, r->skip, r->skip_count) ||
-            fips_tree_coordinate_contains(&p->ancestry, &s->my_node_addr))
+        if (!eligible(s, r, p, allow_shunned, exclude) || addr_cmp(*fips_tree_coordinate_root_id(&p->ancestry), root))
             continue;
         double cost = 1;
         if (!cost_for(r, p->id, &cost) && measured)
@@ -202,17 +219,49 @@ static const fips_stp_peer *best_candidate(const fips_tree_state *s, const fips_
     }
     return best;
 }
-fips_parent_eval fips_tree_state_evaluate_parent(const fips_tree_state *s,
-                                                 const fips_stp_ranking *r) {
+static bool viable_root(const fips_tree_state *s, const fips_stp_ranking *r,
+                        const fips_node_addr *exclude, fips_node_addr *root) {
+    *root = s->my_node_addr;
+    for (size_t i = 0; i < s->peer_count; ++i) {
+        const fips_stp_peer *p = &s->peers[i];
+        if (!eligible(s, r, p, false, exclude)) continue;
+        fips_node_addr candidate = *fips_tree_coordinate_root_id(&p->ancestry);
+        if (addr_cmp(candidate, *root) < 0) *root = candidate;
+    }
+    return addr_cmp(*root, s->my_node_addr) < 0;
+}
+bool fips_stp_viable_alternative(const fips_tree_state *s, const fips_stp_ranking *r,
+                                  fips_node_addr exclude, fips_node_addr *out) {
+    fips_node_addr root;
+    if (!viable_root(s, r, &exclude, &root)) return false;
+    double eff = 0;
+    const fips_stp_peer *alt = best_candidate(s, r, root, r->cost_count != 0, false, &exclude, &eff);
+    if (!alt && r->cost_count) alt = best_candidate(s, r, root, false, false, &exclude, &eff);
+    if (!alt) return false;
+    *out = alt->id;
+    return true;
+}
+static fips_parent_eval evaluate_parent(const fips_tree_state *s, const fips_stp_ranking *r, bool allow_shunned) {
     fips_parent_eval none = {.kind = FIPS_PARENT_None};
     fips_node_addr root;
     if (!fips_tree_state_smallest_visible_root(s, &root) || addr_cmp(s->my_node_addr, root) <= 0)
         return none;
     double best_eff = 0;
-    const fips_stp_peer *best = best_candidate(s, r, root, r->cost_count != 0, &best_eff);
+    const fips_stp_peer *best = best_candidate(s, r, root, r->cost_count != 0, allow_shunned, NULL, &best_eff);
     bool fallback = !best && r->cost_count != 0;
     if (fallback)
-        best = best_candidate(s, r, root, false, &best_eff);
+        best = best_candidate(s, r, root, false, allow_shunned, NULL, &best_eff);
+    if (!best && !allow_shunned) {
+        bool shunned = false;
+        for (size_t i = 0; i < s->peer_count; ++i) shunned |= s->peers[i].shunned_since.ops != NULL;
+        /* A lower root visible solely through a shunned peer cannot hide
+         * a viable root, especially during recovery from an actual loss. */
+        if (shunned && viable_root(s, r, NULL, &root)) {
+            best = best_candidate(s, r, root, r->cost_count != 0, false, NULL, &best_eff);
+            fallback = !best && r->cost_count != 0;
+            if (fallback) best = best_candidate(s, r, root, false, false, NULL, &best_eff);
+        }
+    }
     if (!best)
         return none;
     bool is_root = fips_tree_state_is_root(s);
@@ -239,6 +288,9 @@ fips_parent_eval fips_tree_state_evaluate_parent(const fips_tree_state *s,
     double current = (double)fips_tree_coordinate_depth(&parent->ancestry) + cost;
     return best_eff < current * (1 - s->parent_hysteresis) ? discretionary : none;
 }
+fips_parent_eval fips_tree_state_evaluate_parent(const fips_tree_state *s, const fips_stp_ranking *r) {
+    return evaluate_parent(s, r, false);
+}
 fips_status fips_tree_state_recover(fips_tree_state *s, const fips_stp_ranking *r, uint64_t ts,
                                     fips_instant now, fips_parent_loss *out) {
     if (s->my_declaration.sequence == UINT64_MAX)
@@ -247,7 +299,11 @@ fips_status fips_tree_state_recover(fips_tree_state *s, const fips_stp_ranking *
     fips_stp_ranking recovery = *r;
     recovery.skip = NULL;
     recovery.skip_count = 0;
-    fips_parent_eval e = fips_tree_state_evaluate_parent(s, &recovery);
+    fips_parent_eval e = evaluate_parent(s, &recovery, false);
+    /* A dead/looping path is worse than a formerly silent peer. Ordinary
+     * reevaluation cannot use this last-resort fallback. */
+    if (e.kind == FIPS_PARENT_None && !fips_tree_state_should_be_root(s))
+        e = evaluate_parent(s, &recovery, true);
     bool use = e.kind == FIPS_PARENT_Mandatory || (e.kind == FIPS_PARENT_Discretionary &&
                                                    !fips_tree_state_is_switch_suppressed(s, now));
     bool dampened = false;

@@ -1,6 +1,8 @@
 #ifndef FIPS_STP_INTERNAL_H
 #define FIPS_STP_INTERNAL_H
-#include <fips/proto/stp/declaration.h>
+#include <fips/proto/stp/state.h>
+bool fips_stp_viable_alternative(const fips_tree_state *, const fips_stp_ranking *,
+                                  fips_node_addr exclude, fips_node_addr *out);
 #include <string.h>
 #include <limits.h>
 static inline int addr_cmp(fips_node_addr a, fips_node_addr b) {

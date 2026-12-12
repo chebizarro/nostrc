@@ -125,6 +125,14 @@ fips_status fips_rekey_opening_inbound(fips_rekey *m, const fips_rekey_profile *
         rk_output(out, FIPS_REKEY_OUT_Teardown)->teardown = FIPS_REKEY_TEARDOWN_OpeningIdle;
     return status;
 }
+bool fips_rekey_cancel_fsp_opening(fips_rekey *m, fips_rekey_outputs *out) {
+    if (!m->live || m->profile->layer != FIPS_REKEY_LAYER_Fsp || m->cur.present ||
+        !m->cands.count || out->count ||
+        (m->cycle.kind != FIPS_REKEY_Init && m->cycle.kind != FIPS_REKEY_PendI))
+        return false;
+    rk_cycle_end(m, FIPS_REKEY_ABANDON_Closed, FIPS_REKEY_CLOSE_Admin, out);
+    return true;
+}
 bool fips_rekey_close_machine(fips_rekey *m, fips_rekey_close why, fips_rekey_outputs *out,
                               fips_rekey_carry *carry) {
     if (!m->live || out->count)
