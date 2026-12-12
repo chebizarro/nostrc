@@ -17,7 +17,7 @@
 #include "lwip/tcp.h"
 #include "lwip/pbuf.h"
 #include "lwip/priv/tcp_priv.h"   /* tcp_active_pcbs, tcp_tw_pcbs: the quiesce check and the stop */
-#include "fipsd_lwip_hooks.h"      /* fipsd_lwip_retransmits */
+#include "fipsd_lwip_hooks.h"      /* fipsd_lwip_retransmits, fipsd_lwip_isn_rekey */
 
 #define MOD "ustack"
 #define BATCH 32
@@ -870,6 +870,9 @@ fipsd_ustack *fipsd_ustack_create(const fipsd_ustack_config *config)
     fipsd_ustack *none = NULL;
     if (!atomic_compare_exchange_strong(&g_stack, &none, st)) { free(st); errno = EBUSY; return NULL; }
     if (!atomic_exchange(&initialised, true)) lwip_init();
+    /* Each stack's ISNs under a new key (RFC 6528, nostrc-nkmdx): no stack
+     * runs (g_stack), so no fiber reads it. */
+    if (fipsd_lwip_isn_rekey() != 0) { fipsd_ustack_destroy(st); errno = EIO; return NULL; }
     st->events = go_channel_create(USTACK_EVENT_DEPTH);
     st->stop = go_channel_create(1);
     st->done = go_channel_create(1);
