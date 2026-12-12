@@ -39,6 +39,7 @@ static void unbind_instance(void *arg, uint64_t generation)
         fipsd_udp_socket_close(peers[i]);
     }
     fipsd_udp_socket_close(listener); gate_unlock(u);
+    for (size_t i = 0; i < u->bound_watcher_count; ++i) (void)go_channel_try_send(u->bound_watchers[i], &u->transport);
 }
 static int start_async(fipsd_transport *t, fipsd_runtime *rt, const fipsd_node_context *node, GoChannel *events)
 {
@@ -369,6 +370,12 @@ bool fipsd_udp_address(fipsd_transport *t, fips_transport_addr *out)
     udp_instance *u = t->user; udp_mu_lock(&u->mu);
     bool ok = u->listener && fipsd_udp_endpoint_addr(&u->listener->local, out);
     udp_mu_unlock(&u->mu); return ok;
+}
+bool fipsd_udp_only_v6(fipsd_transport *t)
+{
+    udp_instance *u = t->user; udp_mu_lock(&u->mu);
+    bool only = u->listener && fipsd_udp_socket_only_v6(u->listener->fd, u->listener->local.address.ss_family);
+    udp_mu_unlock(&u->mu); return only;
 }
 GoChannel *fipsd_udp_bound(fipsd_transport *t) { return ((udp_instance *)t->user)->bound; }
 int fipsd_udp_watch_bound(fipsd_transport *t, GoChannel *ch)

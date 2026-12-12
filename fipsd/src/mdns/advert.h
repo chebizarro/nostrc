@@ -108,4 +108,10 @@ size_t fipsd_mdns_sockaddr_text(const fipsd_mdns_sockaddr *a, char *out, size_t 
  * trimmed `lan_scope`, else the trimmed Nostr `app` with any
  * `fips-overlay-v1:` prefix stripped; false (no scope) when both are empty. */
 bool fipsd_mdns_resolve_scope(const char *lan_scope, const char *nostr_app, char *out, size_t cap);
+/* The address families a UDP socket bound at `local` receives, and so the
+ * ones its advert may list (upstream AdvertFamilies::of_socket): an IPv4 or
+ * IPv4-mapped bind receives IPv4; a wildcard [::] bind both unless
+ * `only_v6` (IPV6_V6ONLY) is set; any other IPv6 bind IPv6 alone. */
+typedef struct fipsd_mdns_families { bool v4, v6; } fipsd_mdns_families;
+fipsd_mdns_families fipsd_mdns_socket_families(const fipsd_mdns_sockaddr *local, bool only_v6);
 #endif

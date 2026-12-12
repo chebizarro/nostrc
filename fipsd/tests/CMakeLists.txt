@@ -1131,3 +1131,11 @@ add_dependencies(fipsd_tests fipsd_key_file_test)
 add_test(NAME FipsdKeyFileTest COMMAND fipsd_key_file_test)
 set_tests_properties(FipsdKeyFileTest PROPERTIES TIMEOUT 60 LABELS "fips;unit;config" ENVIRONMENT "FIPSD_WORKERS=1")
 nostrc_describe_test(FipsdKeyFileTest OWNER fipsd TARGETS fipsd_key_file_test)
+
+# mDNS advert posture and families (nostrc-ai6eh; upstream 9e3f0e30, cc54849d).
+fipsd_unit_test(fipsd_mdns_advert_test test_mdns_advert.c)
+target_compile_definitions(fipsd_mdns_advert_test PRIVATE FIPSD_TEST_UDP=1)
+add_dependencies(fipsd_tests fipsd_mdns_advert_test)
+add_test(NAME FipsdMdnsAdvertTest COMMAND fipsd_mdns_advert_test)
+set_tests_properties(FipsdMdnsAdvertTest PROPERTIES TIMEOUT 120 LABELS "fips;node;mdns")
+nostrc_describe_test(FipsdMdnsAdvertTest OWNER fipsd TARGETS fipsd_mdns_advert_test)

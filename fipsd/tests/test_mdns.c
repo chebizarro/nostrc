@@ -563,6 +563,35 @@ static void test_responder(void)
     fipsd_mdns_responder_set_interfaces(r, NULL, 0, 2000);
     CHECK(fipsd_mdns_responder_deadline(r) == UINT64_MAX);
     fipsd_mdns_responder_destroy(r);
+
+    /* Withdrawal (no accepting UDP binding, nostrc-ai6eh): goodbyes, then
+     * port 0. Nothing is answered, a queued legacy reply is dropped, and an
+     * interface that appears meanwhile stays idle; a later port probes. */
+    fixed_value = 100;
+    r = fipsd_mdns_responder_create(&cfg);
+    fipsd_mdns_responder_set_interfaces(r, &ifc, 1, 0);
+    fipsd_mdns_responder_set_port(r, 2121, 0);
+    for (uint64_t t = 100; t <= 600; t += 250) CHECK(poll_at(r, t) == 1);
+    CHECK(poll_at(r, 850) == 1 && fipsd_mdns_responder_announced(r, 4));
+    fipsd_mdns_writer_init(&w, q, sizeof q, 0x4343, 0);
+    CHECK(fipsd_mdns_put_question(&w, &svc, FIPSD_MDNS_TYPE_PTR, false));
+    qn = fipsd_mdns_writer_finish(&w); qm = *decode(q, qn);
+    fipsd_mdns_responder_on_message(r, &qm, 4, &legacy, false, 900);
+    CHECK(fipsd_mdns_responder_deadline(r) == 0);
+    CHECK(fipsd_mdns_responder_goodbye(r, outs, 16) == 1);
+    fipsd_mdns_responder_set_port(r, 0, 900);
+    CHECK(fipsd_mdns_responder_deadline(r) == UINT64_MAX && !poll_at(r, 900) && !fipsd_mdns_responder_announced(r, 4));
+    fipsd_mdns_responder_on_message(r, &qm, 4, &legacy, false, 1000);
+    fipsd_mdns_responder_on_message(r, &qm, 4, &from, false, 1000);
+    CHECK(fipsd_mdns_responder_deadline(r) == UINT64_MAX && !poll_at(r, 5000));
+    fipsd_mdns_iface_addrs both[2] = {ifc, {.index = 5, .v4_count = 1, .v4 = {{10, 0, 0, 5}}}};
+    fipsd_mdns_responder_set_interfaces(r, both, 2, 6000);
+    CHECK(fipsd_mdns_responder_deadline(r) == UINT64_MAX && !poll_at(r, 7000));
+    fipsd_mdns_responder_set_port(r, 3030, 8000);
+    CHECK(fipsd_mdns_responder_deadline(r) == 8100 && poll_at(r, 8100) == 2);
+    m = decode(outs[0].bytes, outs[0].len);
+    CHECK(!fipsd_mdns_is_response(m) && m->nscount == 4);
+    fipsd_mdns_responder_destroy(r);
     printf("responder: ok\n");
 }
 

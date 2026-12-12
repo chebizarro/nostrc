@@ -189,6 +189,12 @@ bool fipsd_udp_endpoint_addr(const fipsd_udp_endpoint *e, fips_transport_addr *o
 /* (const void *): Winsock takes const char *. */
 static int option(gof_socket_t fd, int level, int name, int value)
 { return setsockopt(fd, level, name, (const void *)&value, sizeof value); }
+bool fipsd_udp_socket_only_v6(gof_socket_t fd, int family)
+{
+    int value = 0; socklen_t len = sizeof value;
+    if (family != AF_INET6 || getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (void *)&value, &len)) return false;
+    return value != 0;
+}
 #if defined(_WIN32)
 /* An ICMP port/net unreachable answer would otherwise fail the next receive
  * on this socket, which every peer shares (upstream ignore_port_unreachable). */

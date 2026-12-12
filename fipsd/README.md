@@ -2315,8 +2315,18 @@ publishes, and it never leaves the link unless the LAN bridges mDNS.
 
 The legacy `node.discovery.lan.*` block still maps to `node.rendezvous.lan.*`
 (config/normalize.c). The SRV record names the bound port of the lowest-id UDP
-transport. With no UDP transport configured the subsystem logs a warning and
-does not start. If the sockets cannot be opened it also warns and leaves the
+transport that accepts inbound handshakes (not `outbound_only`, not
+`accept_connections: false`; upstream `cc54849d`): a refusing binding would turn
+away a stranger's first message, and an outbound-only one's port is ephemeral.
+The A/AAAA records list only the families that binding's socket receives
+(upstream `9e3f0e30`): an IPv4 bind lists A records only, and an IPv6 bind,
+with `IPV6_V6ONLY` read back from the socket (fipsd always sets it), AAAA
+records only. With UDP bound but none accepting, the node browses only: its
+responder stays silent, and it still dials the peers it finds from the lowest-id
+binding of the address's family. When the advertised binding goes away, or
+another family's binding takes over, goodbyes withdraw the advert before the
+next one is probed. With no UDP transport configured the subsystem logs a
+warning and does not start. If the sockets cannot be opened it also warns and leaves the
 host up, as upstream does when its daemon fails to start.
 
 ### Records
@@ -2344,9 +2354,10 @@ cache-flush bit.
 | `socket.{h,c}` | Default I/O: IPv4 `0.0.0.0:5353` and IPv6 `[::]:5353` (V6ONLY). Multicast TTL/hops 255, multicast loop on, arrival interface from `IP_PKTINFO`/`IP_RECVIF`/`IPV6_PKTINFO`, `IP_MULTICAST_ALL` off on Linux. Membership and the outgoing interface are set per interface. |
 | `mdns.{h,c}` | The `mdns` subsystem and its engine fiber. |
 
-The only change outside `src/mdns/` is an additive `fipsd_udp_watch_bound`. The
-transport's existing bound channel already belongs to the Nostr traversal
-owner, so mDNS gets its own bind observer.
+The only changes outside `src/mdns/` are an additive `fipsd_udp_watch_bound`
+and `fipsd_udp_only_v6`. The transport's existing bound channel already belongs
+to the Nostr traversal owner, so mDNS gets its own observer, signalled on each
+bind and each unbind.
 
 ### Protocol subset
 
@@ -2408,9 +2419,9 @@ there either.
 
 These follow upstream and its `if-addrs` link-local handling.
 
-- **Announced.** On each up, non-loopback interface with an address, the node
-  announces only that interface's own IPv4 and IPv6 addresses, IPv6 link-local
-  ones included. The interface is used as long as at least one family joins its
+- **Announced.** On each up, non-loopback interface with an address of a family
+  the advertised socket receives, the node announces only that interface's own
+  addresses of those families, IPv6 link-local ones included. The interface is used as long as at least one family joins its
   group; utun/awdl-style interfaces join over IPv6 only, as with mdns-sd. This
   differs from mdns-sd in one way: mdns-sd filters by subnet, so other
   interfaces' `fe80::/64` addresses would leak onto an interface. Here they do

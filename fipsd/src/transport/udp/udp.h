@@ -17,11 +17,15 @@ void fipsd_udp_config_default(fipsd_udp_config *);
 fipsd_transport *fipsd_udp_create(fips_transport_id, const char *, const fipsd_udp_config *);
 void fipsd_udp_destroy(fipsd_transport *); /* after runtime join */
 bool fipsd_udp_address(fipsd_transport *, fips_transport_addr *);
+/* Whether the bound listener is IPv6 and receives IPv6 only (IPV6_V6ONLY, as
+ * read back from the socket); false when unbound or IPv4. */
+bool fipsd_udp_only_v6(fipsd_transport *);
 GoChannel *fipsd_udp_bound(fipsd_transport *); /* borrowed, one notification per bind */
-/* A further observer of binds, for owners other than the one reading
- * fipsd_udp_bound (the mDNS responder advertises the bound port): each bind
- * try-sends the transport to ch, so give it capacity. Before the runtime
- * starts; ch must outlive the transport. -1 past FIPSD_UDP_BOUND_WATCHERS. */
+/* A further observer of the listener, for owners other than the one reading
+ * fipsd_udp_bound (the mDNS responder advertises an accepting binding's
+ * port): each bind and each unbind try-sends the transport to ch, so give it
+ * capacity and read fipsd_udp_address afresh. Before the runtime starts; ch
+ * must outlive the transport. -1 past FIPSD_UDP_BOUND_WATCHERS. */
 #define FIPSD_UDP_BOUND_WATCHERS 4u
 int fipsd_udp_watch_bound(fipsd_transport *, GoChannel *ch);
 bool fipsd_udp_register_classifier(fipsd_transport *, const char *, fipsd_udp_classifier, void *);
