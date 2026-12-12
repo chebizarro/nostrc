@@ -55,7 +55,7 @@ static const cfg_field schema_node_cache[] = {
 static const cfg_field schema_node_lookup_attempt_timeouts_secs_element[] = {{"",CFG_UINT,NULL,UINT64_MAX,NULL,NULL}, END};
 static const cfg_field schema_node_lookup[] = {
     U8("ttl","64"),
-    {"attempt_timeouts_secs",CFG_LIST,"[1, 2, 4, 8]",0,schema_node_lookup_attempt_timeouts_secs_element,NULL},
+    {"attempt_timeouts_secs",CFG_LIST,"[3, 3, 3, 6]",0,schema_node_lookup_attempt_timeouts_secs_element,NULL},
     U("recent_expiry_secs","10"),
     U("backoff_base_secs","0"),
     U("backoff_max_secs","0"),

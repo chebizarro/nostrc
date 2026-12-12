@@ -60,18 +60,27 @@ void cfg_floors(fipsd_config *c, fipsd_config_log *log)
         "configured value is below the 4 traversal offers a node must handle at once from one sender; running at 4",NULL);
     struct fipsd_config_value *ladder=cfg_get(c->root,"node.lookup.attempt_timeouts_secs");
     if (!ladder->count) {
-        struct fipsd_config_value *defaults=cfg_yaml("[1, 2, 4, 8]",strlen("[1, 2, 4, 8]"),log);
+        struct fipsd_config_value *defaults=cfg_yaml("[3, 3, 3, 6]",strlen("[3, 3, 3, 6]"),log);
         if (defaults) {
-            for (size_t i=0;i<defaults->count;++i) cfg_set_uint(defaults->items[i],UINT64_C(1)<<i);
+            const uint64_t rungs[] = {3, 3, 3, 6};
+            for (size_t i=0;i<defaults->count;++i) cfg_set_uint(defaults->items[i],rungs[i]);
             if (!cfg_put(cfg_get(c->root,"node.lookup"),"attempt_timeouts_secs",defaults)) {
                 cfg_free(defaults); cfg_error(log,"out of memory");
             }
         }
-        cfg_log(log,FIPSD_LOG_WARN,"configured lookup ladder is empty; running the default ladder key=node.lookup.attempt_timeouts_secs configured=[] used=[1, 2, 4, 8]");
+        cfg_log(log,FIPSD_LOG_WARN,"configured lookup ladder is empty; running the default ladder key=node.lookup.attempt_timeouts_secs configured=[] used=[3, 3, 3, 6]");
     } else if (ladder->count>255) {
         cfg_log(log,FIPSD_LOG_WARN,"configured lookup ladder has more than 255 entries (configured and used are lengths); running its first 255 key=node.lookup.attempt_timeouts_secs configured=%zu used=255",ladder->count);
         for (size_t i=255;i<ladder->count;++i) cfg_free(ladder->items[i]);
         ladder->count=255;
+    }
+    ladder=cfg_get(c->root,"node.lookup.attempt_timeouts_secs");
+    uint64_t interval=fipsd_config_uint(cfg_get(c->root,"node.lookup.forward_min_interval_secs"));
+    for (size_t i=0; i+1<ladder->count; ++i) {
+        if (ladder->items[i]->u > interval) continue;
+        cfg_log(log,FIPSD_LOG_WARN,"lookup retry rung is not longer than node.lookup.forward_min_interval_secs; a transit may suppress the retry key=node.lookup.attempt_timeouts_secs rung=%zu wait_secs=%llu interval_secs=%llu",
+                i,(unsigned long long)ladder->items[i]->u,(unsigned long long)interval);
+        break;
     }
     const char *owd[]={"node.mmp.owd_window_size","node.session_mmp.owd_window_size"};
     for (size_t i=0;i<2;++i) bound(c,log,owd[i],2,4096,

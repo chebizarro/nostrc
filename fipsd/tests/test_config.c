@@ -29,7 +29,7 @@ static int defaults(void)
     CHECK(UINT(c,"node.rekey.after_secs")==120 && UINT(c,"node.rekey.after_messages")==65536);
     CHECK(UINT(c,"node.cache.coord_ttl_secs")==300 && UINT(c,"node.cache.coord_size")==50000);
     CHECK(UINT(c,"node.mmp.owd_window_size")==32 && UINT(c,"node.session_mmp.owd_window_size")==32);
-    CHECK(UINT(c,"node.lookup.attempt_timeouts_secs.3")==8);
+    CHECK(UINT(c,"node.lookup.attempt_timeouts_secs.3")==6);
     CHECK(logged(&log,"applied default key=node.rekey.after_secs value=120"));
     fipsd_config_core core;
     fipsd_config_core_params(c,&core);
@@ -80,7 +80,7 @@ static int floors(void)
     }
     fipsd_config_log log={0};
     fipsd_config *c=parse("node: {lookup: {attempt_timeouts_secs: []}, rate_limit: {handshake_max_resends: 9, handshake_timeout_secs: 60}, cache: {coord_ttl_secs: 1, test_coord_ttl_secs: 2}}",&log);
-    CHECK(c && logged(&log,"configured lookup ladder is empty") && UINT(c,"node.lookup.attempt_timeouts_secs.3")==8);
+    CHECK(c && logged(&log,"configured lookup ladder is empty") && UINT(c,"node.lookup.attempt_timeouts_secs.3")==6);
     CHECK(UINT(c,"node.rate_limit.handshake_max_resends")==9 && UINT(c,"node.rate_limit.handshake_timeout_secs")==60);
     CHECK(logged(&log,"those handshakes resend at most 5 times") && logged(&log,"link rekey attempts end within 30 s"));
     fipsd_config_core core; fipsd_config_core_params(c,&core);
@@ -90,6 +90,12 @@ static int floors(void)
     CHECK(core.coord_ttl_ms==300000 && logged(&log,"test-only key, honoured only"));
 #endif
     CHECK(core.link_rekey.handshake.secs==30 && core.session_rekey.handshake.secs==60);
+    fipsd_config_free(c); fipsd_config_log_clear(&log);
+    c=parse("node: {lookup: {attempt_timeouts_secs: [2, 1], forward_min_interval_secs: 2}}",&log);
+    CHECK(c && logged(&log,"lookup retry rung is not longer") && UINT(c,"node.lookup.attempt_timeouts_secs.0")==2);
+    fipsd_config_free(c); fipsd_config_log_clear(&log);
+    c=parse("node: {lookup: {attempt_timeouts_secs: [3, 1], forward_min_interval_secs: 2}}",&log);
+    CHECK(c && !logged(&log,"lookup retry rung is not longer"));
     fipsd_config_free(c); fipsd_config_log_clear(&log);
     char ladder[2048]="node: {lookup: {attempt_timeouts_secs: [";
     for (size_t i=0;i<260;++i) strcat(ladder,i ? ",1" : "1");

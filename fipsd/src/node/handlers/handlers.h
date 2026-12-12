@@ -23,7 +23,8 @@ typedef struct fipsd_node_handlers_config {
     size_t notice_capacity, command_capacity, pending_per_destination;
     uint64_t tick_ms, tree_announce_min_interval_ms, tree_reeval_ms, bloom_debounce_ms;
     uint64_t link_dead_timeout_ms, session_idle_timeout_ms, lookup_recent_expiry_ms;
-    uint64_t lookup_attempt_timeouts_secs[8];
+    /* Zero count uses the startup config (or shipped fallback). */
+    uint64_t lookup_attempt_timeouts_secs[UINT8_MAX];
     size_t lookup_attempt_count;
     /* Core parameters (rekey, rate limits, cache, MMP). has_core false: derived
      * from the node configuration at attach (fipsd_config_core_params). */
