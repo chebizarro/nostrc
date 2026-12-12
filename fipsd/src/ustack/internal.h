@@ -133,8 +133,10 @@ void ustack_stream_force_loopback(bool on);
 /* Unregister (after every user is joined) and close the stack end. */
 void ustack_stream_close_stack_end(gof_socket_t fd);
 void ustack_stream_close(gof_socket_t fd);
-/* Ends both directions of the stack end and cancels pump waits on it: the
- * application reads what is buffered and then end of stream. */
+/* Ends the stack end's sending side (both directions on Windows) and
+ * cancels every pump wait on it, present and future: the application reads
+ * what is buffered and then end of stream, and its writes fail once the pumps
+ * have exited and the stack end is closed (stream.c). */
 void ustack_stream_hang_up(gof_socket_t fd);
 /* Bytes the application wrote into the pair that the stack end has not read. */
 size_t ustack_stream_unread(gof_socket_t fd);

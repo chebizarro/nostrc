@@ -145,9 +145,25 @@ void ustack_stream_close_stack_end(gof_socket_t fd)
     fipsd_socket_close(fd);
 }
 void ustack_stream_close(gof_socket_t fd) { fipsd_socket_close(fd); }
+/* The cancel, which latches for later waits too, is what stops the pumps; the
+ * shutdown is for the application. On POSIX only the write side: after
+ * SHUT_RD Linux keeps queued bytes readable but sends no window update, so on
+ * a loopback TCP pair a stack end that had advertised a zero window and was
+ * then drained (pump up takes what its remaining credits allow) closes with
+ * nothing unread, sends no RST, and its FIN_WAIT2 orphan answers the
+ * application's window probes with that zero window until tcp_fin_timeout:
+ * the application's writes block for a minute instead of failing. With the
+ * read side open, each drain reopens the window, so the application's next
+ * bytes are unread at the close or reach the closed end, and either resets
+ * it. Windows keeps SD_BOTH: there, bytes queued or arriving after
+ * SD_RECEIVE reset a TCP connection at once. */
 void ustack_stream_hang_up(gof_socket_t fd)
 {
+#if defined(_WIN32)
     (void)shutdown(fd, SHUT_RDWR);
+#else
+    (void)shutdown(fd, SHUT_WR);
+#endif
     (void)gof_io_cancel_fd(fd);
 }
 size_t ustack_stream_unread(gof_socket_t fd)
