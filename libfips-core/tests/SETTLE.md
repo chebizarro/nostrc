@@ -30,10 +30,12 @@ claimed. `nostrc-f12v2.8` tracks the qualification. Pinned upstream specs are in
 rule is implemented in this subset.
 
 The complete inventory below lists **422 Rust test functions in 36 files** at
-the pin, including feature-gated slow tests: **293 ported, 25 covered-by,
-104 not ported** (64 JOINT, 24 HARNESS, 12 LEGACY, 2 MUTATION, 1 STRUCTURE
+the pin, including feature-gated slow tests: **330 ported, 25 covered-by,
+67 not ported** (49 HARNESS, 13 LEGACY, 2 MUTATION, 1 STRUCTURE, 1 IGNORED
 and the 181-name meta-sweep). Wave 27 ended at 262 ported, 25 covered-by
-and 135 not ported; the world replay ported 31 of the 56 WORLD rows. Covered-by is a many-to-many behavioral mapping, not
+and 135 not ported. The world replay ported 31 of the 56 WORLD rows and 37
+of the 64 JOINT rows; the joint rows replay the settlement core only (see
+the world replay section). Covered-by is a many-to-many behavioral mapping, not
 a claim that every original assertion/helper was translated. Attribute-line
 numbers identify the pinned sources. The raw count excludes the string literal
 `"#[test]"` in `tests/mod.rs`'s own scanner.
@@ -309,9 +311,8 @@ its own, the explorer kills 19 of the 128 mutations.
   reference-model steps beside it are replayed. Deployed 0.5.x interop is
   qualified through upstream's proto/rekey legacy models
   (`FipsDiffRekeyLegacy`).
-- **JOINT**: the joint explorers/oracles compose settlement, rekey/FMP/FSP,
-  multipath and ordered effects. C's composed lifecycle test and explorers do
-  not qualify that composition. Joint-source fences need joint sources.
+- **IGNORED**: upstream `#[ignore]`s the test at the pin as a known defect of
+  its own bundle model, so it runs nowhere upstream and has no oracle.
 - **LEGACY**: current-node/shell simulation and explorers need node parity,
   which is Q's fipsd wiring (qtpj9). No legacy/live compatibility claim.
 - **MUTATION**: alternative candidate-policy sweeps and the 181-name
@@ -632,112 +633,112 @@ Local VM/host evidence is not hosted CI acceptance.
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `two_worlds_on_one_path_have_one_digest` (L33) | not ported | JOINT (see boundary above) |
-| `a_state_differing_only_inside_a_machine_has_its_own_key` (L112) | not ported | JOINT (see boundary above) |
-| `each_breach_the_pins_hold_is_exempted_by_its_own_cause_and_a_settled_pair_by_none` (L281) | not ported | JOINT (see boundary above) |
+| `two_worlds_on_one_path_have_one_digest` (L33) | not ported | HARNESS: checks the joint explorer's digest, keys and exemptions, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 41973 core table operations are replayed. |
+| `a_state_differing_only_inside_a_machine_has_its_own_key` (L112) | not ported | HARNESS: checks the joint explorer's digest, keys and exemptions, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 34 core table operations are replayed. |
+| `each_breach_the_pins_hold_is_exempted_by_its_own_cause_and_a_settled_pair_by_none` (L281) | not ported | HARNESS: checks the joint explorer's digest, keys and exemptions, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 4061 core table operations and 1892 model steps are replayed. |
 
 ### `tests/joint/feeds.rs`
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `an_on_pair_with_a_candidate_becomes_capable_and_holds_a_second_path` (L214) | not ported | JOINT (see boundary above) |
-| `an_on_end_against_an_off_end_stays_not_capable_within_the_probe_budget` (L233) | not ported | JOINT (see boundary above) |
-| `a_capable_live_peer_is_not_dialled_and_a_stale_or_not_capable_one_is` (L254) | not ported | JOINT (see boundary above) |
-| `a_rekey_answer_goes_on_the_arrival_path_at_on_and_the_established_link_at_off` (L312) | not ported | JOINT (see boundary above) |
-| `a_closed_connection_on_a_link_of_two_paths_fails_that_path_and_keeps_the_link` (L377) | not ported | JOINT (see boundary above) |
-| `a_path_message_roams_a_one_path_link_at_off_and_not_at_on` (L417) | not ported | JOINT (see boundary above) |
+| `an_on_pair_with_a_candidate_becomes_capable_and_holds_a_second_path` (L214) | ported | World replay (`FipsDiffSettleWorld*`): 2083 core table operations and 2068 model steps, outputs and state digests compared. |
+| `an_on_end_against_an_off_end_stays_not_capable_within_the_probe_budget` (L233) | ported | World replay (`FipsDiffSettleWorld*`): 2166 core table operations and 71 model steps, outputs and state digests compared. |
+| `a_capable_live_peer_is_not_dialled_and_a_stale_or_not_capable_one_is` (L254) | ported | World replay (`FipsDiffSettleWorld*`): 2298 core table operations, outputs and state digests compared. |
+| `a_rekey_answer_goes_on_the_arrival_path_at_on_and_the_established_link_at_off` (L312) | ported | World replay (`FipsDiffSettleWorld*`): 3488 core table operations and 3465 model steps, outputs and state digests compared. |
+| `a_closed_connection_on_a_link_of_two_paths_fails_that_path_and_keeps_the_link` (L377) | ported | World replay (`FipsDiffSettleWorld*`): 2085 core table operations, outputs and state digests compared. |
+| `a_path_message_roams_a_one_path_link_at_off_and_not_at_on` (L417) | ported | World replay (`FipsDiffSettleWorld*`): 39 core table operations, outputs and state digests compared. |
 
 ### `tests/joint/machines.rs`
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `two_peers_machines_rekey_and_both_cut_over_on_one_session` (L1246) | not ported | JOINT (see boundary above) |
-| `a_move_keeps_the_record_the_link_age_and_renews_the_bundle` (L1314) | not ported | JOINT (see boundary above) |
-| `an_abstract_far_ends_frame_opens_at_the_machine_holding_its_session` (L1378) | not ported | JOINT (see boundary above) |
-| `a_disabled_bundle_takes_a_candidate_as_a_poll_and_an_enabled_one_holds_it` (L1410) | not ported | JOINT (see boundary above) |
+| `two_peers_machines_rekey_and_both_cut_over_on_one_session` (L1246) | not ported | HARNESS: checks the joint machine composition (upstream's rekey and path machines over the test-only stub IK profile), which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
+| `a_move_keeps_the_record_the_link_age_and_renews_the_bundle` (L1314) | not ported | HARNESS: checks the joint machine composition (upstream's rekey and path machines over the test-only stub IK profile), which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
+| `an_abstract_far_ends_frame_opens_at_the_machine_holding_its_session` (L1378) | not ported | HARNESS: checks the joint machine composition (upstream's rekey and path machines over the test-only stub IK profile), which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
+| `a_disabled_bundle_takes_a_candidate_as_a_poll_and_an_enabled_one_holds_it` (L1410) | not ported | HARNESS: checks the joint machine composition (upstream's rekey and path machines over the test-only stub IK profile), which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
 
 ### `tests/joint/names.rs`
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `the_stub_keys_keep_the_worlds_address_order_in_both_flips` (L240) | not ported | JOINT (see boundary above) |
-| `an_abstract_msg1_reads_as_the_ik_msg1_of_its_handshake` (L264) | not ported | JOINT (see boundary above) |
-| `an_abstract_msg2_reads_as_the_ik_msg2_of_its_handshake` (L307) | not ported | JOINT (see boundary above) |
-| `an_abstract_frame_opens_only_under_its_handshake` (L344) | not ported | JOINT (see boundary above) |
-| `the_stub_profile_selects_the_rows_the_link_profile_does_but_those_of_a_third_message` (L386) | not ported | JOINT (see boundary above) |
+| `the_stub_keys_keep_the_worlds_address_order_in_both_flips` (L240) | not ported | HARNESS: checks the joint harness's test-only stub IK names, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
+| `an_abstract_msg1_reads_as_the_ik_msg1_of_its_handshake` (L264) | not ported | HARNESS: checks the joint harness's test-only stub IK names, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
+| `an_abstract_msg2_reads_as_the_ik_msg2_of_its_handshake` (L307) | not ported | HARNESS: checks the joint harness's test-only stub IK names, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
+| `an_abstract_frame_opens_only_under_its_handshake` (L344) | not ported | HARNESS: checks the joint harness's test-only stub IK names, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
+| `the_stub_profile_selects_the_rows_the_link_profile_does_but_those_of_a_third_message` (L386) | not ported | HARNESS: checks the joint harness's test-only stub IK names, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
 
 ### `tests/joint/oracle.rs`
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `one_view_reads_a_restart_on_both_sides_of_the_core` (L644) | not ported | JOINT (see boundary above) |
-| `one_view_reads_the_session_a_move_built_from` (L691) | not ported | JOINT (see boundary above) |
-| `one_view_fires_on_a_planted_identity` (L713) | not ported | JOINT (see boundary above) |
-| `leases_fire_on_a_free_the_shell_lost` (L787) | not ported | JOINT (see boundary above) |
-| `no_orphan_fires_on_a_machine_past_its_peer` (L808) | not ported | JOINT (see boundary above) |
-| `mirrored_fires_on_a_path_the_core_did_not_take` (L831) | not ported | JOINT (see boundary above) |
-| `delivered_matches_each_output_to_its_input` (L868) | not ported | JOINT (see boundary above) |
-| `attributed_reads_a_roamed_link_as_the_node_does` (L920) | not ported | JOINT (see boundary above) |
-| `each_machine_predicate_fires_on_a_planted_state` (L969) | not ported | JOINT (see boundary above) |
-| `each_path_check_fires_on_a_planted_output` (L1155) | not ported | JOINT (see boundary above) |
+| `one_view_reads_a_restart_on_both_sides_of_the_core` (L644) | not ported | HARNESS: checks a joint oracle predicate, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 140 core table operations and 1603 model steps are replayed. |
+| `one_view_reads_the_session_a_move_built_from` (L691) | not ported | HARNESS: checks a joint oracle predicate, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 87 core table operations and 605 model steps are replayed. |
+| `one_view_fires_on_a_planted_identity` (L713) | not ported | HARNESS: checks a joint oracle predicate, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 17 core table operations are replayed. |
+| `leases_fire_on_a_free_the_shell_lost` (L787) | not ported | HARNESS: checks a joint oracle predicate, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 32 core table operations and 65 model steps are replayed. |
+| `no_orphan_fires_on_a_machine_past_its_peer` (L808) | not ported | HARNESS: checks a joint oracle predicate, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 18 core table operations and 16 model steps are replayed. |
+| `mirrored_fires_on_a_path_the_core_did_not_take` (L831) | not ported | HARNESS: checks a joint oracle predicate, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 2102 core table operations and 4144 model steps are replayed. |
+| `delivered_matches_each_output_to_its_input` (L868) | not ported | HARNESS: checks a joint oracle predicate, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 84 core table operations and 201 model steps are replayed. |
+| `attributed_reads_a_roamed_link_as_the_node_does` (L920) | not ported | HARNESS: checks a joint oracle predicate, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 36 core table operations and 26 model steps are replayed. |
+| `each_machine_predicate_fires_on_a_planted_state` (L969) | not ported | HARNESS: checks a joint oracle predicate, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; its 49 core table operations are replayed. |
+| `each_path_check_fires_on_a_planted_output` (L1155) | not ported | HARNESS: checks a joint oracle predicate, which C does not port (it runs upstream as the oracle); it passes at the pin in the capture run; it makes no core or model call. |
 
 ### `tests/joint/parity.rs`
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `every_shared_schedule_gives_its_trace_on_the_model_of_the_node` (L318) | not ported | JOINT (see boundary above) |
-| `every_shared_schedule_gives_its_trace_on_joint_nodes` (L337) | not ported | JOINT (see boundary above) |
+| `every_shared_schedule_gives_its_trace_on_the_model_of_the_node` (L318) | not ported | LEGACY: checks upstream's Rust model of the deployed `master` (or `maint`) node, a release C does not ship; it makes no core or model call. Deployed 0.5.x interop is qualified through upstream's proto/rekey legacy models (`FipsDiffRekeyLegacy`). |
+| `every_shared_schedule_gives_its_trace_on_joint_nodes` (L337) | ported | World replay (`FipsDiffSettleWorld*`): 14719 core table operations, outputs and state digests compared. |
 
 ### `tests/joint/party.rs`
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `a_crossing_on_a_connection_oriented_transport_leaves_the_smaller_node_at_its_dials_pair_on_real_machines` (L3108) | not ported | JOINT (see boundary above) |
-| `a_crossing_settles_on_one_session_on_real_machines` (L3125) | not ported | JOINT (see boundary above) |
-| `a_rekey_cuts_over_at_both_ends_and_the_old_session_drains` (L3141) | not ported | JOINT (see boundary above) |
-| `after_a_frame_from_another_transport_sends_stay_on_the_active_path` (L3174) | not ported | JOINT (see boundary above) |
-| `a_restart_revealed_in_a_rekey_msg2_reaches_the_core` (L3226) | not ported | JOINT (see boundary above) |
-| `a_fresh_msg1_on_a_young_link_reaches_the_gates` (L3271) | not ported | JOINT (see boundary above) |
-| `a_one_path_roam_reaches_the_link_record` (L3299) | not ported | JOINT (see boundary above) |
-| `a_peer_silent_for_the_link_dead_timeout_is_removed_then_and_redialled` (L3345) | not ported | JOINT (see boundary above) |
-| `a_peer_silent_past_the_link_dead_timeout_on_a_link_of_several_paths_is_removed_and_the_pair_heals` (L3405) | not ported | JOINT (see boundary above) |
-| `every_start_settles_scripted_off_with_off` (L3478) | not ported | JOINT (see boundary above) |
-| `an_on_link_replacement_in_a_rekeys_drain_is_held_by_the_heard_floor_off_with_off_and_on_with_on` (L3514) | not ported | JOINT (see boundary above) |
-| `start_6_shows_its_split_and_start_7_a_stray_pending_its_rekey_displaces_on_real_machines` (L3567) | not ported | JOINT (see boundary above) |
+| `a_crossing_on_a_connection_oriented_transport_leaves_the_smaller_node_at_its_dials_pair_on_real_machines` (L3108) | ported | World replay (`FipsDiffSettleWorld*`): 30 core table operations, outputs and state digests compared. |
+| `a_crossing_settles_on_one_session_on_real_machines` (L3125) | ported | World replay (`FipsDiffSettleWorld*`): 141 core table operations and 65 model steps, outputs and state digests compared. |
+| `a_rekey_cuts_over_at_both_ends_and_the_old_session_drains` (L3141) | ported | World replay (`FipsDiffSettleWorld*`): 48 core table operations, outputs and state digests compared. |
+| `after_a_frame_from_another_transport_sends_stay_on_the_active_path` (L3174) | ported | World replay (`FipsDiffSettleWorld*`): 50 core table operations, outputs and state digests compared. |
+| `a_restart_revealed_in_a_rekey_msg2_reaches_the_core` (L3226) | ported | World replay (`FipsDiffSettleWorld*`): 69 core table operations and 57 model steps, outputs and state digests compared. |
+| `a_fresh_msg1_on_a_young_link_reaches_the_gates` (L3271) | ported | World replay (`FipsDiffSettleWorld*`): 20 core table operations, outputs and state digests compared. |
+| `a_one_path_roam_reaches_the_link_record` (L3299) | ported | World replay (`FipsDiffSettleWorld*`): 19 core table operations and 8 model steps, outputs and state digests compared. |
+| `a_peer_silent_for_the_link_dead_timeout_is_removed_then_and_redialled` (L3345) | ported | World replay (`FipsDiffSettleWorld*`): 28 core table operations, outputs and state digests compared. |
+| `a_peer_silent_past_the_link_dead_timeout_on_a_link_of_several_paths_is_removed_and_the_pair_heals` (L3405) | ported | World replay (`FipsDiffSettleWorld*`): 4061 core table operations and 3846 model steps, outputs and state digests compared. |
+| `every_start_settles_scripted_off_with_off` (L3478) | ported | World replay (`FipsDiffSettleWorld*`): 1453 core table operations and 1317 model steps, outputs and state digests compared. |
+| `an_on_link_replacement_in_a_rekeys_drain_is_held_by_the_heard_floor_off_with_off_and_on_with_on` (L3514) | ported | World replay (`FipsDiffSettleWorld*`): 396 core table operations and 256 model steps, outputs and state digests compared. |
+| `start_6_shows_its_split_and_start_7_a_stray_pending_its_rekey_displaces_on_real_machines` (L3567) | ported | World replay (`FipsDiffSettleWorld*`): 350 core table operations and 459 model steps, outputs and state digests compared. |
 
 ### `tests/joint/pins.rs`
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `a_crossing_moved_onto_the_pair_of_the_peers_dial_keeps_that_connection_open` (L23) | not ported | JOINT (see boundary above) |
-| `a_proven_path_whose_connection_failed_is_not_counted_in_use_without_a_connection` (L77) | not ported | JOINT (see boundary above) |
-| `a_frame_from_another_transport_leaves_the_cores_record_of_the_peer_at_the_active_path` (L189) | not ported | JOINT (see boundary above) |
-| `a_switch_moves_the_cores_record_of_the_peer_to_the_new_active_path` (L209) | not ported | JOINT (see boundary above) |
-| `a_msg1_from_a_capable_peers_setup_pair_with_no_path_is_off_the_link` (L240) | not ported | JOINT (see boundary above) |
-| `a_switch_to_a_path_that_is_not_live_leaves_it_acknowledged_in_the_core` (L263) | not ported | JOINT (see boundary above) |
-| `a_msg1_from_the_pair_a_frame_from_another_transport_came_from_is_off_the_link` (L296) | not ported | JOINT (see boundary above) |
-| `a_msg1_from_the_pair_a_frame_moved_the_cores_record_to_whose_path_is_probing_is_off_the_link` (L321) | not ported | JOINT (see boundary above) |
+| `a_crossing_moved_onto_the_pair_of_the_peers_dial_keeps_that_connection_open` (L23) | ported | World replay (`FipsDiffSettleWorld*`): 56 core table operations, outputs and state digests compared. |
+| `a_proven_path_whose_connection_failed_is_not_counted_in_use_without_a_connection` (L77) | not ported | IGNORED: upstream `#[ignore]`s it at the pin as a known defect of its own bundle model ("the bundle asks for a connection only for a path it admitted from a candidate or whose connect failed, never after a failed send"); it runs nowhere upstream. |
+| `a_frame_from_another_transport_leaves_the_cores_record_of_the_peer_at_the_active_path` (L189) | ported | World replay (`FipsDiffSettleWorld*`): 50 core table operations, outputs and state digests compared. |
+| `a_switch_moves_the_cores_record_of_the_peer_to_the_new_active_path` (L209) | ported | World replay (`FipsDiffSettleWorld*`): 2085 core table operations, outputs and state digests compared. |
+| `a_msg1_from_a_capable_peers_setup_pair_with_no_path_is_off_the_link` (L240) | ported | World replay (`FipsDiffSettleWorld*`): 2090 core table operations, outputs and state digests compared. |
+| `a_switch_to_a_path_that_is_not_live_leaves_it_acknowledged_in_the_core` (L263) | ported | World replay (`FipsDiffSettleWorld*`): 2086 core table operations, outputs and state digests compared. |
+| `a_msg1_from_the_pair_a_frame_from_another_transport_came_from_is_off_the_link` (L296) | ported | World replay (`FipsDiffSettleWorld*`): 55 core table operations, outputs and state digests compared. |
+| `a_msg1_from_the_pair_a_frame_moved_the_cores_record_to_whose_path_is_probing_is_off_the_link` (L321) | ported | World replay (`FipsDiffSettleWorld*`): 2132 core table operations, outputs and state digests compared. |
 
 ### `tests/joint/runs.rs`
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `every_start_settles_scripted_on_with_on` (L72) | not ported | JOINT (see boundary above) |
-| `simultaneous_rekeys_settle_on_one_session` (L88) | not ported | JOINT (see boundary above) |
-| `a_rekey_msg1_answered_as_a_redial_off_the_link_is_refused_as_a_copy_when_it_comes_on_the_link` (L135) | not ported | JOINT (see boundary above) |
-| `a_copy_of_an_answered_rekey_msg1_after_a_move_is_refused_as_answered_before` (L224) | not ported | JOINT (see boundary above) |
+| `every_start_settles_scripted_on_with_on` (L72) | ported | World replay (`FipsDiffSettleWorld*`): 12403 core table operations and 11505 model steps, outputs and state digests compared. |
+| `simultaneous_rekeys_settle_on_one_session` (L88) | ported | World replay (`FipsDiffSettleWorld*`): 109 core table operations and 62 model steps, outputs and state digests compared. |
+| `a_rekey_msg1_answered_as_a_redial_off_the_link_is_refused_as_a_copy_when_it_comes_on_the_link` (L135) | ported | World replay (`FipsDiffSettleWorld*`): 40 core table operations and 26 model steps, outputs and state digests compared. |
+| `a_copy_of_an_answered_rekey_msg1_after_a_move_is_refused_as_answered_before` (L224) | ported | World replay (`FipsDiffSettleWorld*`): 41 core table operations, outputs and state digests compared. |
 
 ### `tests/joint/starts.rs`
 
 | Upstream test (attribute line) | Disposition | C coverage / reason |
 |---|---|---|
-| `a_crossing_while_capability_probes_are_out_renews_the_bundle_and_keeps_both_ends_mirrored` (L505) | not ported | JOINT (see boundary above) |
-| `a_carrier_loss_and_a_mandatory_switch_keep_both_ends_mirrored` (L545) | not ported | JOINT (see boundary above) |
-| `the_only_paths_transport_removed_orphans_the_peer_and_a_redial_settles` (L567) | not ported | JOINT (see boundary above) |
-| `a_nat_rebound_of_the_second_path_moves_it_in_the_link_record` (L596) | not ported | JOINT (see boundary above) |
-| `a_nat_rebound_of_the_active_path_moves_the_peer_with_it` (L617) | not ported | JOINT (see boundary above) |
-| `a_path_removed_at_the_peer_leaves_the_link_record` (L652) | not ported | JOINT (see boundary above) |
-| `a_link_retired_beside_a_dial_in_flight_keeps_the_connection_the_dial_uses` (L670) | not ported | JOINT (see boundary above) |
+| `a_crossing_while_capability_probes_are_out_renews_the_bundle_and_keeps_both_ends_mirrored` (L505) | ported | World replay (`FipsDiffSettleWorld*`): 2204 core table operations and 2103 model steps, outputs and state digests compared. |
+| `a_carrier_loss_and_a_mandatory_switch_keep_both_ends_mirrored` (L545) | ported | World replay (`FipsDiffSettleWorld*`): 2250 core table operations and 2123 model steps, outputs and state digests compared. |
+| `the_only_paths_transport_removed_orphans_the_peer_and_a_redial_settles` (L567) | ported | World replay (`FipsDiffSettleWorld*`): 85 core table operations and 54 model steps, outputs and state digests compared. |
+| `a_nat_rebound_of_the_second_path_moves_it_in_the_link_record` (L596) | ported | World replay (`FipsDiffSettleWorld*`): 3571 core table operations and 2781 model steps, outputs and state digests compared. |
+| `a_nat_rebound_of_the_active_path_moves_the_peer_with_it` (L617) | ported | World replay (`FipsDiffSettleWorld*`): 3571 core table operations and 2781 model steps, outputs and state digests compared. |
+| `a_path_removed_at_the_peer_leaves_the_link_record` (L652) | ported | World replay (`FipsDiffSettleWorld*`): 1104 core table operations and 1279 model steps, outputs and state digests compared. |
+| `a_link_retired_beside_a_dial_in_flight_keeps_the_connection_the_dial_uses` (L670) | ported | World replay (`FipsDiffSettleWorld*`): 52 core table operations, outputs and state digests compared. |
 
 ### `tests/legacy/findings.rs`
 
@@ -800,9 +801,9 @@ Local VM/host evidence is not hosted CI acceptance.
 | `every_core_and_model_source_file_is_scanned` (L281) | covered-by | `FipsSettleStructure` `classes`/`archive`: every settle file is classified, the production source list is exactly the core set; planted negatives caught. |
 | `every_settlement_test_is_named_by_a_switch_or_listed_and_the_scan_finds_a_planted_one` (L316) | not ported | STRUCTURE: the Rust test-name↔guard listing serves the 181-name meta-sweep, which is not ported (see `tests/faults.rs`). |
 | `every_switch_has_a_row_and_the_scan_finds_a_row_removed` (L384) | covered-by | `generate_settle_faults.py --check` (run by `FipsSettleFaults`): every catalog name has its `SETTLE-FAULTS.md` row and data entry; drift fails. |
-| `no_joint_source_defines_a_setter_and_the_scan_finds_a_planted_one` (L434) | not ported | JOINT: C has no joint sources to fence. |
-| `no_joint_source_allows_a_wildcard_arm_and_the_scan_finds_a_planted_one` (L458) | not ported | JOINT: C has no joint sources to fence. |
-| `the_cores_record_of_where_a_peer_is_is_read_only_for_the_oracles_and_the_scan_finds_a_planted_read` (L538) | not ported | JOINT: the joint oracles are not ported; the model's own fence is `FipsSettleStructure` `fences`. |
+| `no_joint_source_defines_a_setter_and_the_scan_finds_a_planted_one` (L434) | not ported | HARNESS: fences the Rust joint harness sources, which C does not port (the harness runs upstream as the oracle); it passes at the pin in the capture run. |
+| `no_joint_source_allows_a_wildcard_arm_and_the_scan_finds_a_planted_one` (L458) | not ported | HARNESS: fences the Rust joint harness sources, which C does not port (the harness runs upstream as the oracle); it passes at the pin in the capture run. |
+| `the_cores_record_of_where_a_peer_is_is_read_only_for_the_oracles_and_the_scan_finds_a_planted_read` (L538) | not ported | HARNESS: fences the Rust joint harness sources, which C does not port (the harness runs upstream as the oracle); it passes at the pin in the capture run. |
 | `no_settlement_test_names_the_retired_rekey_transcription_and_the_scan_finds_a_planted_one` (L593) | covered-by | `FipsSettleStructure` `retired`: no settle source or test names RekeySide; planted negative caught. |
 
 ### `tests/oracle.rs`
