@@ -143,7 +143,7 @@ static void accept_loop(void *arg)
         fipsd_watcher_binding_exited(u->watcher, u->generation);
     go_channel_close(u->accept_done);
 }
-fipsd_bind_result tcp_bind(void *arg, fipsd_runtime *rt, GoChannel *stop,
+fipsd_bind_result tcp_binder_bind(void *arg, fipsd_runtime *rt, GoChannel *stop,
     const fipsd_presence_facts *facts, uint64_t generation)
 {
     (void)rt; (void)facts; tcp_instance *u = arg;
@@ -167,7 +167,7 @@ fipsd_bind_result tcp_bind(void *arg, fipsd_runtime *rt, GoChannel *stop,
     }
     return FIPSD_BIND_OK;
 }
-void tcp_unbind(void *arg, uint64_t generation)
+void tcp_binder_unbind(void *arg, uint64_t generation)
 {
     tcp_instance *u = arg; (void)generation;
     nsync_mu_lock(&u->mu); u->binding = false; int fd = u->listener_fd; nsync_mu_unlock(&u->mu);

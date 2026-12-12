@@ -1,0 +1,9 @@
+lwIP (lightweight TCP/IP stack)
+Upstream: https://github.com/lwip-tcpip/lwip
+Tag:      STABLE-2_2_1_RELEASE (2.2.1)
+Commit:   77dcd25a72509eb83f72b033d219b1d40cd8eb95
+Files:    COPYING, README, src/core/**, src/include/**
+License:  BSD-3-Clause (see COPYING)
+Vendored: 2026-12-11 (beads nostrc-n64iq.2)
+
+Modifications: none. Verbatim copy.

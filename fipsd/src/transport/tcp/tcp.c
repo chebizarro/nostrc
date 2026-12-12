@@ -137,7 +137,7 @@ fipsd_transport *fipsd_tcp_create(fips_transport_id id, const char *name, const 
     fipsd_transport_shared_init(&u->transport, &u->shared, false);
     u->stop = go_channel_create(1); u->bound = go_channel_create(1);
     u->accept_done = go_channel_create(1); u->changed = go_channel_create(1);
-    fipsd_binder_ops binder = {.bind = tcp_bind, .unbind = tcp_unbind, .user = u};
+    fipsd_binder_ops binder = {.bind = tcp_binder_bind, .unbind = tcp_binder_unbind, .user = u};
     u->watcher = fipsd_watcher_create(&u->transport, &binder, c->watcher_source);
     if (!u->stop || !u->bound || !u->accept_done || !u->changed || !u->watcher) {
         fipsd_tcp_destroy(&u->transport); return NULL;

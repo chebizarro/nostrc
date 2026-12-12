@@ -101,8 +101,11 @@ endif()
 if(BUILD_TESTING)
   add_subdirectory(tests)
 endif()
+# Vendored lwIP for the embedded node's userspace TCP (nostrc-n64iq.2); built
+# and symbol-checked, not linked into fipsd.
+include(lwip/FipsdLwip.cmake)
 # Spike nostrc-28k61: the IPv6 shim behind an in-process lwIP stack (no TUN).
-# Off by default; fetches lwIP at a pinned commit when enabled.
+# Off by default; builds the vendored lwIP with the spike's route hook.
 option(FIPSD_ENABLE_USERSPACE_TCP_SPIKE "Build the userspace-TCP (lwIP) spike over the IPv6 shim" OFF)
 if(FIPSD_ENABLE_USERSPACE_TCP_SPIKE)
   add_subdirectory(spike/userspace_tcp)

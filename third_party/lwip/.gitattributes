@@ -1,0 +1,4 @@
+# Verbatim upstream lwIP: keep its whitespace so refreshes stay trivial diffs.
+COPYING whitespace=-trailing-space,-space-before-tab
+README whitespace=-trailing-space,-space-before-tab
+src/** whitespace=-trailing-space,-space-before-tab

@@ -60,7 +60,7 @@ uint16_t tcp_socket_mss(int, uint16_t);
 void tcp_fd_close(int); /* joins precede this call */
 bool tcp_endpoint_addr(const tcp_endpoint *, fips_transport_addr *);
 bool tcp_resolve(const fips_transport_addr *, bool numeric, tcp_endpoint **, size_t *);
-fipsd_bind_result tcp_bind(void *, fipsd_runtime *, GoChannel *, const fipsd_presence_facts *, uint64_t);
-void tcp_unbind(void *, uint64_t);
+fipsd_bind_result tcp_binder_bind(void *, fipsd_runtime *, GoChannel *, const fipsd_presence_facts *, uint64_t);
+void tcp_binder_unbind(void *, uint64_t);
 void tcp_stats_error(tcp_instance *, bool send);
 #endif
