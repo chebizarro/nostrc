@@ -4,6 +4,7 @@
  * retransmission count and the TCP input seam. */
 #include <sodium.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -114,14 +115,51 @@ uint32_t *fipsd_lwip_tcp_out_opts(const struct pbuf *p, struct tcp_hdr *hdr, con
     if (!space && !(TCPH_FLAGS(hdr) & TCP_RST) && pcb->state >= ESTABLISHED && seqno == pcb->snd_nxt) {
         u32_t edge = pcb->snd_wl2 + pcb->snd_wnd;   /* the peer's right edge, never below what it acknowledged */
         if (TCP_SEQ_LT(edge, pcb->lastack)) edge = pcb->lastack;
-        if (TCP_SEQ_GT(seqno, edge)) hdr->seqno = lwip_htonl(edge);
+        /* The peer's window comes in units of 1 << snd_scale, rounded down,
+         * so this view of its edge can fall short of the edge it announced,
+         * and of data already sent up to it, by less than a unit: snd_nxt
+         * stands then, as in Linux's tcp_acceptable_seq. Numbering at the
+         * rounded edge put the ACK below the receiver's RCV.NXT (nostrc-0fqh4). */
+        if (TCP_SEQ_GT(seqno, edge) && seqno - edge >= (1u << pcb->snd_scale)) hdr->seqno = lwip_htonl(edge);
     }
     return opts;
 }
 
+/* RFC 9293 3.10.7.4 for a segment without data, SYN or FIN: acceptable from
+ * RCV.NXT to the window's right edge, the edge included, as BSD and Linux
+ * take it; at a zero window that is SEG.SEQ = RCV.NXT. tcp_receive's own test
+ * for its reply is the same (the one-token lwIP change, nostrc-0fqh4). */
+static bool empty_acceptable(const struct tcp_pcb *pcb, u32_t seqno)
+{
+    return TCP_SEQ_BETWEEN(seqno, pcb->rcv_nxt, pcb->rcv_nxt + pcb->rcv_wnd);
+}
+/* Linux's tcp_invalid_ratelimit: at most one reply to an unacceptable bare
+ * ACK per connection every 500 ms, so two ends whose views of each other's
+ * window disagree cannot answer each other for ever. The last reply's
+ * sys_now() (never 0) lives in the PCB's ext arg; a new PCB's is NULL. */
+#define OOW_REPLY_MS 500u
+static u8_t oow_id = 0xff;
+static bool oow_reply_due(struct tcp_pcb *pcb)
+{
+    if (oow_id == 0xff) oow_id = tcp_ext_arg_alloc_id();
+    u32_t now = sys_now() | 1u, last = (u32_t)(uintptr_t)tcp_ext_arg_get(pcb, oow_id);
+    if (last && now - last < OOW_REPLY_MS) return false;
+    tcp_ext_arg_set(pcb, oow_id, (void *)(uintptr_t)now);
+    return true;
+}
+
+uint64_t fipsd_lwip_oow_acks;
 void (*fipsd_lwip_tcp_input_hook)(struct tcp_pcb *pcb);
 int fipsd_lwip_tcp_inpacket(struct tcp_pcb *pcb, const struct tcp_hdr *hdr, const struct pbuf *p)
 {
+    /* An unacceptable bare ACK is dropped before lwIP reads its ACK field,
+     * which it would otherwise count as a duplicate ACK (nostrc-0fqh4). */
+    if (pcb->state >= ESTABLISHED && pcb->state != TIME_WAIT && !p->tot_len &&
+        (TCPH_FLAGS(hdr) & (TCP_SYN | TCP_FIN | TCP_RST | TCP_ACK)) == TCP_ACK && !empty_acceptable(pcb, hdr->seqno)) {
+        ++fipsd_lwip_oow_acks;
+        if (oow_reply_due(pcb)) (void)tcp_send_empty_ack(pcb);
+        return ERR_ABRT;
+    }
     /* A listener's PCB is a tcp_pcb_listen, without ooseq: test the state first. */
     if (pcb->state >= ESTABLISHED && pcb->state != TIME_WAIT && pcb->ooseq && p->tot_len && hdr->seqno == pcb->rcv_nxt)
         tcp_set_flags(pcb, TF_ACK_DELAY);

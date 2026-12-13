@@ -388,11 +388,96 @@ cannot take another flow's connection; one unmeasured stream each way brings the
 cold session overflowed the node's pending queue and cost a 1 s SYN RTO); counters are read after
 `fipsd_ustack_quiesce`, so closing segments still crossing no longer show as losses.
 
-**Open (nostrc-0fqh4).** `FipsdUstackTest`'s 4 MiB echo both ways makes about 1,000 retransmissions with no loss:
-lwIP ACKs every zero-length segment it finds outside its window (Linux rate-limits that and ignores the segment's
-ACK field) and counts that response as a duplicate ACK, so two window-limited lwIP endpoints trip spurious fast
-retransmits, which NewReno partial ACKs then turn into half a window of resends. The perf tool's both mode does not
-hit it.
+**nostrc-0fqh4** (spurious fast retransmits with no loss, open at the end of wave 33): fixed in wave 34, below.
+
+## Spurious fast retransmits without loss (wave 34, nostrc-0fqh4)
+
+**Mechanism, measured.** A temporary classifier on every bare ACK in `FipsdUstackTest` (macOS, Release) found
+700–1,400 per run arriving 1–3 bytes below the receiver's RCV.NXT, and none at the right edge or at a zero window.
+They came from o2xea's bare-ACK numbering: once `snd_nxt` is past the peer's right edge it puts the ACK on the edge,
+but the edge lwIP sees comes in units of 1 << `snd_scale` (4 bytes at `TCP_RCV_SCALE` 2), rounded down, so a sender
+that had filled the window to the byte saw `snd_nxt` 1–3 bytes past it and numbered the ACK below data the receiver
+already held. lwIP read the ACK field of each (a duplicate ACK when it carried nothing new) and answered each:
+`tcp_receive` ACKs every zero-length segment outside RCV.NXT … RCV.NXT + RCV.WND − 1, after processing its ACK
+field. The answer, acceptable at the other end, was another duplicate ACK there (50–300 per run). Three made a fast
+retransmit of a segment the receiver held; with no hole, every cumulative ACK after it was a NewReno partial ACK and
+resent the next segment (691 of base's 761 retransmissions in ten macOS runs were partial-ACK resends). Linux drops
+an unacceptable segment before its ACK field and rate-limits its answer (`tcp_invalid_ratelimit`).
+
+**Fix, three parts.**
+1. *Sender* (output hook): Linux's `tcp_acceptable_seq` slop. Past the edge it sees by less than one window-scale
+   unit, `snd_nxt` stands. This alone takes the in-process runs to 0.
+2. *Receiver* (input hook): RFC 9293 3.10.7.4 for a bare ACK (no data, SYN, FIN or RST) in a synchronized state:
+   acceptable when RCV.NXT ≤ SEG.SEQ ≤ RCV.NXT + RCV.WND. The edge is included, as BSD and Linux accept a
+   zero-length segment there and Linux numbers its bare ACKs there once its data runs past the window; at a zero
+   window this is RFC 9293's SEG.SEQ = RCV.NXT. An unacceptable one is dropped before lwIP reads its ACK field
+   (`oow_acks`) and answered at most every 500 ms per connection, as Linux does; the time of the last answer lives
+   in the PCB's one lwIP ext arg (`LWIP_TCP_PCB_NUM_EXT_ARGS 1`).
+3. *lwIP, the one source change:* `tcp_receive`'s own test for answering a zero-length segment takes the same
+   window, edge included (`rcv_wnd - 1` → `rcv_wnd`). It cannot be done from outside: lwIP processes the ACK field
+   first and only then decides to answer, with no hook in between. The input hook can only drop the segment, which
+   loses an acceptable ACK (perhaps a real duplicate ACK of loss recovery), or let it through and get the answer.
+   Upstream answered every bare ACK at the right edge or at a zero window, so two lwIP ends with full windows
+   answered each other, and a Linux peer's edge ACKs each drew one. Marked `fipsd (nostrc-0fqh4)` in
+   `third_party/lwip/src/core/tcp_in.c`; `fipsd/lwip/FipsdLwip.cmake` says to carry it over on an lwIP update.
+
+**The amplifier: evaluated, nothing added.** With the trigger gone, no in-process run without loss has had a
+partial ACK (or any retransmission) on any platform, so NewReno has no spurious recovery to amplify; three forged
+duplicate ACKs, when the drop is switched off, still make about 60 resends (the loss test's fourth phase). The
+candidates measured against that:
+- RFC 6582's careful variant (no fast retransmit on duplicate ACKs at or below `recover`) guards only after an RTO
+  or a recovery. At 1 % loss the embedded side retransmits a median 85 segments per run with fix and base alike,
+  and nothing in the counters points at spurious recoveries to take away.
+- Timestamps with Eifel or F-RTO undo: lwIP's TSval is `sys_now()` in ms. In process, and on a LAN, the round trip
+  is far below 1 ms, so the echo cannot tell an original from its retransmission, and RFC 7323 asks for a clock of
+  1 ms to 1 s per tick.
+- SACK was several times slower at 1 % loss in wave 33.
+
+**Numbers.** Base `1b6bd8b4d` against the fix, interleaved run by run; Linux arm64 VM (GCC Release) and macOS
+M-series. The VM was shared with two other lanes and ran well below wave 33's figures throughout, so only the
+interleaved pairs compare. `FipsdUstackTest` scenario 1 (4 MiB echoed both ways at once), retransmissions per run,
+median (range):
+
+| build, runs | scenario 1, base → fix | whole test, base → fix | scenario 1 Mbit/s each way, base → fix |
+|---|---|---|---|
+| macOS Release, 10 | 19.5 (0–288) → 0 (all) | 39 (5–307) → 0 | 138 → 138 |
+| macOS ASan, 5 | 0 (0–141) → 0 | 15 (2–142) → 0 | 63 → 61 |
+| Linux GCC Release, 10 | 0 (0–93) → 0 | 2 (0–133) → 0 | 59.5 → 64.5 |
+| Linux, three copies at once, 15 | 0 → 0 | 0 (0–88) → 0 | 17 → 18 |
+
+Base's retransmissions come in bursts: a handful in most runs, 40–300 once a cascade starts. Neither machine
+reproduced wave 33's 1,080 in one run. The fix retransmitted nothing in any run above, nor in the gate repeats
+(macOS ASan and TSan, Windows).
+
+`FipsdUstackLossRecoveryTest` (Linux, 10 each, median s): three losses in one window 0.162 → 0.163, clamped
+partial ACK 2.240 → 2.244, held edge 0.153 → 0.159. `fipsd_ustack_perf` (Linux, 32 MiB, three rounds of 5-run
+medians, Mbit/s; 0 retransmissions in every run): oneway 79.3 → 107.2, both 144.7 → 146.6, streams 106.6 → 103.6
+(single rounds swing 70–158, noise). `mixed_tun_interop.sh` (Linux, 4 MiB each way at once, all runs passed),
+medians:
+
+| mesh link | runs each | embedded → kernel Mbit/s | kernel → embedded s | embedded retransmissions |
+|---|---|---|---|---|
+| no netem | 5 | 12.8 → 12.3 | 2.26 → 2.28 | 1 → 1 |
+| 1 % loss | 12 | 11.2 → 12.2 | 2.30 → 2.27 | 85.5 → 85 |
+| 50 ms RTT, pooled | 59 | 5.3 → 4.8 | 4.16 → 5.37 | 75 → 131 |
+
+At 50 ms RTT both builds lose segments inside fipsd: netem, the UDP sockets and `fips0` drop nothing, yet the
+kernel's fast retransmits and the embedded side's partial ACKs show several holes per window (nostrc-9q3af). Runs
+are bimodal (3.1–3.3 s clean, up to 11 s otherwise; 34 and 40 slow of 59), and the share of slow runs swung by round
+from 2 in 8 to 11 in 12 for base alone. A build of the fix with all three parts switched off at run time tracked the
+fix, not base, in the rounds that carried it (13, 14 and 13 slow runs of 20 for base, switched off and fix), as did
+each part switched off alone. Base plus only the ext arg also matched. So no part of the change accounts for the
+pooled difference.
+
+Tests: `FipsdUstackTest` now asserts at most 8 retransmissions in scenario 1, counted after a quiesce, and prints
+the scenario's rate. `FipsdUstackLossRecoveryTest` gains two phases:
+- Three bare ACKs forged into duplicates one below the sender's RCV.NXT: dropped, answered once, no retransmission
+  (with the drop off: about 60 retransmissions).
+- Every bare ACK numbered at the sender's right edge: never answered (upstream lwIP answered some).
+
+Its third phase now numbers the held ACKs inside the sender's window: first ahead, then at their own sequence
+number, older than the one the window came from. Below RCV.NXT, as before, they would now be dropped unread and
+the window rule untested; without the rule the phase fails 5 runs in 5.
 
 ## Recommended design
 

@@ -71,6 +71,9 @@
  * doublings (nostrc-o2xea). */
 #define LWIP_TCP_RTO_TIME           1000
 #define LWIP_CALLBACK_API           1
+/* One per-PCB slot: when the input hook last answered an unacceptable bare
+ * ACK (its 500 ms rate limit, fipsd_lwip_hooks.h; nostrc-0fqh4). */
+#define LWIP_TCP_PCB_NUM_EXT_ARGS   1
 #define LWIP_STATS                  0
 /* One netif per packet pipe; route by source address (fipsd_lwip_hooks.h). */
 #define LWIP_HOOK_FILENAME          "fipsd_lwip_hooks.h"

@@ -3,7 +3,8 @@
  * and one ustack serving both pipes, so every segment crosses the real shims,
  * sessions and the mesh link. The applications are plain threads with
  * blocking descriptors. Covers:
- *   1. echo of PAYLOAD bytes both ways at once (A -> [B]:7000, B -> [A]:7001);
+ *   1. echo of PAYLOAD bytes both ways at once (A -> [B]:7000, B -> [A]:7001),
+ *      with next to no retransmissions: nothing is lost (nostrc-0fqh4);
  *   2. STREAMS concurrent echoed streams A -> [B]:7002;
  *   3. a peer that closes mid-stream: B reads a little and closes while A
  *      keeps writing; B's stack resets, A's writes fail with EPIPE and its
@@ -24,10 +25,12 @@
 #include "ustack_harness.h"
 #include "ustack/internal.h"   /* ustack_stream_force_loopback */
 #include <pthread.h>
+#include <time.h>
 
 #define PAYLOAD (4u * 1024u * 1024u)
 #define STREAMS 16u
 #define STREAM_BYTES (256u * 1024u)
+#define SCENARIO1_REXMITS 8u   /* see scenario 1 */
 
 static void *writer(void *arg)   /* bytes of the pattern, then half-close */
 {
@@ -140,8 +143,27 @@ int main(int argc, char **argv)
     errno = 0; CHECK(!fipsd_ustack_listen(st, &b.our, 7000) && errno == EADDRINUSE);
     session s1 = {st, lb, &a.our, &b.our, 7000, PAYLOAD, 1}, s2 = {st, la, &b.our, &a.our, 7001, PAYLOAD, 2};
     pthread_t t1, t2;
+    fipsd_ustack_counters k0 = fipsd_ustack_counters_read(st);
+    struct timespec c0, c1;
+    clock_gettime(CLOCK_MONOTONIC, &c0);
     CHECK(pthread_create(&t1, NULL, session_run, &s1) == 0 && pthread_create(&t2, NULL, session_run, &s2) == 0);
     CHECK(pthread_join(t1, NULL) == 0 && pthread_join(t2, NULL) == 0);
+    clock_gettime(CLOCK_MONOTONIC, &c1);
+    /* Nothing is lost in process, so nothing should go twice. Both directions
+     * window-limited made about 1,000 retransmissions (nostrc-0fqh4): lwIP read
+     * the ACK field of bare ACKs outside its window as duplicate ACKs, and
+     * answered every one at the window's edge, so the two ends' answers
+     * tripped spurious fast retransmits, each turned by NewReno's partial ACKs
+     * into half a window of resends. Quiesced first, so the closing
+     * segments count here too. */
+    CHECK(fipsd_ustack_quiesce(st, WAIT_MS) == 0);
+    fipsd_ustack_counters k1 = fipsd_ustack_counters_read(st);
+    double secs = (double)(c1.tv_sec - c0.tv_sec) + (double)(c1.tv_nsec - c0.tv_nsec) / 1e9;
+    printf("1. retransmits=%llu partial_acks=%llu oow_acks=%llu frames_out=%llu, %.2f s (%.0f Mbit/s each way)\n",
+           (unsigned long long)(k1.retransmits - k0.retransmits), (unsigned long long)(k1.partial_acks - k0.partial_acks),
+           (unsigned long long)(k1.oow_acks - k0.oow_acks), (unsigned long long)(k1.frames_out - k0.frames_out),
+           secs, 2.0 * PAYLOAD * 8 / secs / 1e6);
+    CHECK(k1.retransmits - k0.retransmits <= SCENARIO1_REXMITS);
     puts("1. 4 MiB echoed both ways at once: ok");
 
     /* 2. Many concurrent streams. */
@@ -218,8 +240,9 @@ int main(int argc, char **argv)
     CHECK(fipsd_ustack_quiesce(st, WAIT_MS) == 0);
     fipsd_ustack_counters k = fipsd_ustack_counters_read(st);
     fipsd_ipv6_shim_counters ka = fipsd_ipv6_shim_counters_read(pa->shim), kb = fipsd_ipv6_shim_counters_read(pb->shim);
-    printf("ustack: frames_in=%llu frames_out=%llu out_full=%llu retransmits=%llu out_closed=%llu connects=%llu connected=%llu failed=%llu accepted=%llu resets=%llu aborts=%llu streams=%llu\n",
+    printf("ustack: frames_in=%llu frames_out=%llu out_full=%llu retransmits=%llu partial_acks=%llu oow_acks=%llu out_closed=%llu connects=%llu connected=%llu failed=%llu accepted=%llu resets=%llu aborts=%llu streams=%llu\n",
            (unsigned long long)k.frames_in, (unsigned long long)k.frames_out, (unsigned long long)k.out_full, (unsigned long long)k.retransmits,
+           (unsigned long long)k.partial_acks, (unsigned long long)k.oow_acks,
            (unsigned long long)k.out_closed, (unsigned long long)k.connects, (unsigned long long)k.connected,
            (unsigned long long)k.connect_failed, (unsigned long long)k.accepted, (unsigned long long)k.resets,
            (unsigned long long)k.aborts, (unsigned long long)k.streams);
@@ -228,7 +251,7 @@ int main(int argc, char **argv)
            (unsigned long long)kb.forwarded, (unsigned long long)kb.delivered, (unsigned long long)kb.clamped_out);
     unsigned streams = 2 + STREAMS + 2;
     CHECK(k.connected == streams && k.accepted == streams && k.connects == streams + 3 && k.connect_failed == 3);
-    CHECK(k.quiesced == 1 && ka.clamped_out >= 1 && kb.clamped_out >= 1 && k.in_errors == 0);
+    CHECK(k.quiesced == 2 && ka.clamped_out >= 1 && kb.clamped_out >= 1 && k.in_errors == 0);
     CHECK(k.retransmits < k.frames_out);   /* counted by lwIP's transmit hook (nostrc-n64iq.12) */
     CHECK(app_sigpipes == 0);
 

@@ -147,6 +147,11 @@
 #define tcp_eff_send_mss_netif fipsd_lwip_tcp_eff_send_mss_netif
 #define tcp_enqueue_flags fipsd_lwip_tcp_enqueue_flags
 #define tcp_err fipsd_lwip_tcp_err
+#define tcp_ext_arg_alloc_id fipsd_lwip_tcp_ext_arg_alloc_id
+#define tcp_ext_arg_get fipsd_lwip_tcp_ext_arg_get
+#define tcp_ext_arg_invoke_callbacks_passive_open fipsd_lwip_tcp_ext_arg_invoke_callbacks_passive_open
+#define tcp_ext_arg_set fipsd_lwip_tcp_ext_arg_set
+#define tcp_ext_arg_set_callbacks fipsd_lwip_tcp_ext_arg_set_callbacks
 #define tcp_fasttmr fipsd_lwip_tcp_fasttmr
 #define tcp_free fipsd_lwip_tcp_free
 #define tcp_free_ooseq fipsd_lwip_tcp_free_ooseq

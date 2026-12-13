@@ -112,6 +112,7 @@ typedef struct fipsd_ustack_counters {
     uint64_t retransmits;        /* TCP segments lwIP sent again (RTO, fast retransmit), every connection */
     uint64_t partial_acks;       /* NewReno: a hole retransmitted on a partial ACK in fast recovery */
     uint64_t rto_reorders;       /* send queues put back in sequence order after lwIP's RTO */
+    uint64_t oow_acks;           /* bare ACKs outside the receive window, dropped unread (RFC 9293), every connection */
 } fipsd_ustack_counters;
 
 typedef struct fipsd_ustack_config {

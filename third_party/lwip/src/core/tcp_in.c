@@ -1894,7 +1894,11 @@ tcp_receive(struct tcp_pcb *pcb)
   } else {
     /* Segments with length 0 is taken care of here. Segments that
        fall out of the window are ACKed. */
-    if (!TCP_SEQ_BETWEEN(seqno, pcb->rcv_nxt, pcb->rcv_nxt + pcb->rcv_wnd - 1)) {
+    /* fipsd (nostrc-0fqh4): the right edge included, as BSD and Linux accept
+       a zero-length segment there; at a zero window that is RFC 9293's
+       SEG.SEQ = RCV.NXT. Upstream has rcv_wnd - 1 and so ACKs every bare ACK
+       at the edge or a zero window, and two lwIP ends answer each other. */
+    if (!TCP_SEQ_BETWEEN(seqno, pcb->rcv_nxt, pcb->rcv_nxt + pcb->rcv_wnd)) {
       tcp_ack_now(pcb);
     }
   }
