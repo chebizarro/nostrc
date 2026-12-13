@@ -3,6 +3,7 @@
  * the source-address route, RFC 6528 initial sequence numbers, the
  * retransmission count and the TCP input seam. */
 #include <sodium.h>
+#include <stdbool.h>
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -98,7 +99,11 @@ uint32_t *fipsd_lwip_tcp_out_opts(const struct pbuf *p, struct tcp_hdr *hdr, con
     u32_t space = (u32_t)(p->tot_len > hdrlen ? p->tot_len - hdrlen : 0) +
                   ((TCPH_FLAGS(hdr) & (TCP_SYN | TCP_FIN)) ? 1u : 0u);
     u32_t seqno = lwip_ntohl(hdr->seqno);
-    if (space && TCP_SEQ_LT(seqno, pcb->snd_nxt)) { ++fipsd_lwip_retransmits; fipsd_lwip_out_rexmit = 1; }
+    /* An active open numbers its SYN ISN - 1 with snd_nxt at the ISN (tcp_connect),
+     * so every SYN is below snd_nxt: only one an RTO resends (nrtx) is a
+     * retransmission (nostrc-sluuo). */
+    bool rexmit = pcb->state == SYN_SENT ? pcb->nrtx > 0 : TCP_SEQ_LT(seqno, pcb->snd_nxt);
+    if (space && rexmit) { ++fipsd_lwip_retransmits; fipsd_lwip_out_rexmit = 1; }
     if (!space && !(TCPH_FLAGS(hdr) & TCP_RST) && pcb->state >= ESTABLISHED && seqno == pcb->snd_nxt) {
         u32_t edge = pcb->snd_wl2 + pcb->snd_wnd;   /* the peer's right edge, never below what it acknowledged */
         if (TCP_SEQ_LT(edge, pcb->lastack)) edge = pcb->lastack;

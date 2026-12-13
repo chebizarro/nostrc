@@ -9,7 +9,9 @@
  *    moves by far more than the clock did;
  *  - the SYN and SYN-ACK lwIP sends carry the hook's ISN, through the drop
  *    seam: the hook, computed again on the same tuple when the segment
- *    leaves, is at most a few clock ticks ahead of it.
+ *    leaves, is at most a few clock ticks ahead of it; and the stack counts
+ *    no retransmission for them (it took every active open's SYN for one,
+ *    nostrc-sluuo).
  * "Near" is within 2^16 (0.26 s of clock); a keyed hash's offsets land there
  * by chance with probability 2^-16 per pair, and each check allows one. */
 #define _POSIX_C_SOURCE 200809L
@@ -88,24 +90,15 @@ static void stacks_unrelated(void)
     CHECK(nearby <= 1);
 }
 
-typedef struct syns {
-    unsigned seen; uint32_t keys[16];   /* the stack fiber's: each segment's ports and flags, once */
-    _Atomic unsigned syn, synack, behind; _Atomic uint32_t worst;
-} syns;
-/* The stack fiber's: each connection's first SYN or SYN-ACK against the hook
- * on its tuple now. (Not by lwIP's retransmission mark: lwIP numbers an
- * active open's SYN ISN - 1 with snd_nxt at the ISN, so the hook that sets
- * the mark takes the first SYN for one; nostrc-sluuo.) */
+typedef struct syns { _Atomic unsigned syn, synack, behind; _Atomic uint32_t worst; } syns;
+/* The stack fiber's: each first SYN or SYN-ACK against the hook on its tuple
+ * now. (lwIP's active open numbers its SYN ISN - 1.) */
 static bool watch(void *user, uint8_t *p, size_t len, bool retransmission)
 {
-    (void)retransmission;
     syns *s = user;
-    if (len < 60 || p[6] != 6) return false;
+    if (len < 60 || p[6] != 6 || retransmission) return false;
     uint8_t flags = p[53] & 0x3f;
     if (flags != 0x02 && flags != 0x12) return false;
-    uint32_t key = (uint32_t)be16(p + 40) << 16 ^ be16(p + 42) ^ (uint32_t)flags << 8;
-    for (unsigned k = 0; k < s->seen; ++k) if (s->keys[k] == key) return false;
-    if (s->seen < sizeof s->keys / sizeof s->keys[0]) s->keys[s->seen++] = key;
     uint32_t seq = be32(p + 44), now = fipsd_lwip_isn(p + 8, be16(p + 40), p + 24, be16(p + 42));
     uint32_t d = now - seq;
     atomic_fetch_add(flags == 0x02 ? &s->syn : &s->synack, 1);
@@ -120,6 +113,7 @@ static void wire(void)
     world_init(&w, NULL);
     world_up(&w);
     static syns s;
+    fipsd_ustack_counters k0 = fipsd_ustack_counters_read(w.st);
     ustack_test_drop_out(watch, &s);
     fipsd_ustack_listener *l = fipsd_ustack_listen(w.st, &w.b.our, 0); CHECK(l);
     for (int i = 0; i < 4; ++i) {
@@ -140,10 +134,13 @@ static void wire(void)
         CHECK(app_close(c) == 0 && app_close(a) == 0);
     }
     ustack_test_drop_out(NULL, NULL);
-    printf("%u SYNs and %u SYN-ACKs: %u not from the hook, the hook at most %u ticks ahead\n",
-           atomic_load(&s.syn), atomic_load(&s.synack), atomic_load(&s.behind), atomic_load(&s.worst));
+    fipsd_ustack_counters k1 = fipsd_ustack_counters_read(w.st);
+    printf("%u SYNs and %u SYN-ACKs: %u not from the hook, the hook at most %u ticks ahead; retransmits %llu\n",
+           atomic_load(&s.syn), atomic_load(&s.synack), atomic_load(&s.behind), atomic_load(&s.worst),
+           (unsigned long long)(k1.retransmits - k0.retransmits));
     CHECK(atomic_load(&s.syn) == 4 && atomic_load(&s.synack) == 4);
     CHECK(atomic_load(&s.behind) == 0);
+    CHECK(k1.retransmits == k0.retransmits);   /* a SYN sent once is not one (nostrc-sluuo) */
     fipsd_ustack_listener_close(l);
     fipsd_runtime_drain(w.rt); CHECK(fipsd_runtime_run(w.rt) == FIPSD_RUN_OK);
     world_destroy(&w);

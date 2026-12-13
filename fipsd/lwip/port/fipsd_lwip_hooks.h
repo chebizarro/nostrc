@@ -33,7 +33,8 @@ int fipsd_lwip_isn_rekey(void);
  *    never moves snd_nxt back (an RTO records rto_end instead), and the hook
  *    runs before a segment advances it, so a segment that carries sequence
  *    space below snd_nxt is a retransmission (RTO, fast retransmit, or a
- *    repeated zero-window probe). fipsd_lwip_out_rexmit says whether the
+ *    repeated zero-window probe); in SYN_SENT, where lwIP numbers the SYN
+ *    below snd_nxt from the start, a SYN an RTO resent (nostrc-sluuo). fipsd_lwip_out_rexmit says whether the
  *    packet lwIP is about to hand its netif is one (the netif's output reads
  *    and clears it; nostrc-rm89s).
  *  - sends a bare ACK at the peer's right edge when snd_nxt is past it, as

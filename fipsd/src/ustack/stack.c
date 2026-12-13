@@ -645,9 +645,16 @@ static void restore_rto_order(fipsd_ustack *st)
 }
 /* The pipe has room again: every PCB with output held back sends it, from a
  * rotating start so no connection always goes first. A PCB whose output the
- * pipe refuses again marks the pipe blocked, and the next wake resumes it. */
+ * pipe refuses again marks the pipe blocked, and the next wake resumes it.
+ * A connection that enters TIME_WAIT leaves tcp_active_pcbs for tcp_tw_pcbs
+ * with its last ACK (of the peer's FIN) owed: when the pipe refused that ACK,
+ * TF_ACK_NOW stays set and nothing else sends it (lwIP's timers walk only
+ * the active list), so the peer waited out an RTO and sent its FIN again
+ * (nostrc-sluuo). The wake sends it too. */
 static void resume_output(fipsd_ustack *st)
 {
+    for (struct tcp_pcb *p = tcp_tw_pcbs; p; p = p->next)
+        if (p->flags & TF_ACK_NOW) (void)tcp_output(p);
     size_t count = 0;
     for (struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next) ++count;
     if (!count) return;

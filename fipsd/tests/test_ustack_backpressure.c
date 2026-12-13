@@ -5,8 +5,11 @@
  * time in both directions. lwIP gets ERR_MEM for a segment the pipe refuses,
  * keeps it unsent and sends it when the pipe's writable wake comes. Every
  * byte arrives in order, the pipes were met full, nothing was refused by a
- * shim, and the stack retransmitted no more than a few segments per stream
- * (a refused segment dropped instead waits out an RTO: hundreds here). Ends
+ * shim, and the stack retransmitted nothing (a refused segment dropped
+ * instead waits out an RTO: hundreds here). That includes the last ACK of a
+ * connection entering TIME_WAIT, which a full pipe refused and nothing sent
+ * again until the peer's FIN came back after its RTO (nostrc-sluuo), and the
+ * SYNs, which the count took for retransmissions. Ends
  * with the graceful drain, so a stall anywhere fails the bounded waits. */
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE 1
@@ -94,7 +97,7 @@ int main(void)
     CHECK(full > 0);                                       /* the pipes were met full */
     CHECK(sa.send_refused == 0 && sb.send_refused == 0);   /* the shims never dropped */
     CHECK(k2.out_closed == k0.out_closed && k2.out_errors == k0.out_errors);
-    CHECK(rex <= 4u * 2u * PER_DIRECTION);
+    CHECK(rex == 0 && k1.retransmits == k0.retransmits);
     for (unsigned i = 0; i < 2 * PER_DIRECTION; ++i) fipsd_ustack_listener_close(l[i]);
     fipsd_ustack_listener_close(lb);
     fipsd_runtime_drain(w.rt); CHECK(fipsd_runtime_run(w.rt) == FIPSD_RUN_OK);
