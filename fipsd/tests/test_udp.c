@@ -302,8 +302,8 @@ static void recv_batch(void)
     puts("recvmmsg: one call per queued burst, per-datagram source/pktinfo/ECN, oversize spill: ok");
 }
 /* Batched sends (udp.c send_batch) through the syscall seam. */
-enum { HOOK_PASS, HOOK_PARTIAL, HOOK_FAIL_FIRST, HOOK_EAGAIN_GSO, HOOK_REFUSE_GSO };
-static int hook_mode; static unsigned hook_calls, hook_gso, hook_once;
+enum { HOOK_PASS, HOOK_PARTIAL, HOOK_FAIL_FIRST, HOOK_EAGAIN_GSO, HOOK_REFUSE_GSO, HOOK_FULL_AFTER_ONE };
+static int hook_mode, hook_full = ETIMEDOUT; static unsigned hook_calls, hook_gso, hook_once;
 static int hooked_sendmmsg(gof_socket_t fd, struct mmsghdr *m, unsigned n, int flags)
 {
     ++hook_calls;
@@ -313,6 +313,13 @@ static int hooked_sendmmsg(gof_socket_t fd, struct mmsghdr *m, unsigned n, int f
     if (hook_once && hook_mode == HOOK_FAIL_FIRST) { --hook_once; errno = ENOBUFS; return -1; }
     if (hook_once && hook_mode == HOOK_EAGAIN_GSO && gso) { --hook_once; errno = EAGAIN; return -1; }
     if (hook_mode == HOOK_REFUSE_GSO && gso) { errno = EIO; return -1; }
+    /* The socket buffer fills after one message: the kernel takes it, then
+     * refuses the next, which libgo's zero-timeout send reports as ETIMEDOUT
+     * (the raw EAGAIN with hook_full set to it). */
+    if (hook_once && hook_mode == HOOK_FULL_AFTER_ONE) {
+        if (hook_calls == 1) return gof_sendmmsg(fd, m, 1, flags, 0);
+        --hook_once; errno = hook_full; return -1;
+    }
     return gof_sendmmsg(fd, m, n, flags, 0);
 }
 /* An established-phase frame of n bytes, marked in its counter field. */
@@ -380,9 +387,19 @@ static void batched(fixture *f, fipsd_transport *t, const fips_transport_addr *t
     size_t over[3] = {100, 1358, 100};
     assert(send_marked(t, dest, over, 3, HOOK_PASS, 0, rc) == 1 && !rc[0] && rc[1] == -1 && !rc[2]);
     expect_marked(f, id, 100, 0); expect_marked(f, id, 100, 2);
+    /* A full socket buffer (nostrc-6onh5): the frame it refused and every
+     * later frame are deferred, neither sent nor failed, for the node to send
+     * from its dispatcher; frames failing their own checks stay failed. */
+    uint64_t deferred = atomic_load(&t->shared->diagnostics.send_deferred);
+    size_t full[5] = {100, 150, 200, 1358, 250};
+    assert(send_marked(t, dest, full, 5, HOOK_FULL_AFTER_ONE, 1, rc) == 2);
+    assert(!rc[0] && rc[1] == FIPSD_TRANSPORT_SEND_DEFERRED && rc[2] == FIPSD_TRANSPORT_SEND_DEFERRED &&
+        rc[3] == -1 && rc[4] == FIPSD_TRANSPORT_SEND_DEFERRED);
+    assert(atomic_load(&t->shared->diagnostics.send_deferred) - deferred == 3);
+    expect_marked(f, id, 100, 0);
     fipsd_transport_stats_view after = fipsd_transport_stats_read(&t->shared->stats);
-    assert(after.packets_sent - before.packets_sent == 11 + 7 + 4 + 2 + 2);
-    assert(after.send_errors - before.send_errors == 1 && after.mtu_exceeded - before.mtu_exceeded == 1);
+    assert(after.packets_sent - before.packets_sent == 11 + 7 + 4 + 2 + 2 + 1);
+    assert(after.send_errors - before.send_errors == 1 && after.mtu_exceeded - before.mtu_exceeded == 2);
     size_t equal[4] = {200, 200, 200, 200};
     if (gso) {
         /* Backpressure on a GSO message: resent as plain messages; GSO stays. */
@@ -395,7 +412,7 @@ static void batched(fixture *f, fipsd_transport *t, const fips_transport_addr *t
     assert(send_marked(t, dest, equal, 4, HOOK_PASS, 0, rc) == 1 && hook_gso == 0);
     for (uint8_t i = 0; i < 4; ++i) expect_marked(f, id, 200, i);
     atomic_store(&s->gso, gso);
-    printf("batched send (%s, GSO %s): runs, partial sendmmsg, failed message, MTU, GSO backpressure/refusal fallback: ok\n",
+    printf("batched send (%s, GSO %s): runs, partial sendmmsg, failed message, MTU, full socket defers, GSO backpressure/refusal fallback: ok\n",
         s->connected ? "connected" : "listener", gso ? "probed" : "unavailable");
 }
 #endif
@@ -479,6 +496,17 @@ static void scenario(void *arg)
         free(e);
     }
     assert(got_a && next_b == 4);
+    /* Deferred in the first destination's run: the second's frames follow
+     * it back unsent, unsent by any call, so no frame overtakes another. */
+    uint64_t deferred = atomic_load(&f->a->shared->diagnostics.send_deferred);
+    const fips_transport_addr *split[3] = {&f->ba, &f->ba, &f->aa};
+    size_t unequal[3] = {100, 150, 100}; /* two messages even with GSO */
+    hook_full = EAGAIN;
+    assert(send_marked(f->a, split, unequal, 3, HOOK_FULL_AFTER_ONE, 1, rc) == 2);
+    hook_full = ETIMEDOUT;
+    assert(!rc[0] && rc[1] == FIPSD_TRANSPORT_SEND_DEFERRED && rc[2] == FIPSD_TRANSPORT_SEND_DEFERRED);
+    assert(atomic_load(&f->a->shared->diagnostics.send_deferred) - deferred == 2);
+    expect_marked(f, 2, 100, 0);
 #endif
     if (f->can_bind) {
         for (unsigned generation = 1; generation <= 2; ++generation) {

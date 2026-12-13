@@ -36,12 +36,17 @@ static fipsd_ble_radio *radio_of[2];
 /* Armed per radio: lose that many of the FMP msg1 frames it writes next
  * (SDU mode; an FD stream bypasses the radio's filter). */
 static atomic_uint lose_msg1[2];
+/* Told of each msg1 the filter loses, when a test sets it before arming. */
+static GoChannel *msg1_lost;
 static bool radio_filter(void *user, const uint8_t *bytes, size_t len)
 {
     atomic_uint *armed = user;
     unsigned n = atomic_load(armed);
     while (n && len && bytes[0] == FIPS_FMP_PHASE_MSG1)
-        if (atomic_compare_exchange_weak(armed, &n, n - 1)) return false;
+        if (atomic_compare_exchange_weak(armed, &n, n - 1)) {
+            if (msg1_lost) (void)go_channel_try_send(msg1_lost, armed);
+            return false;
+        }
     return true;
 }
 static json_t *data_of(json_t *response, const char *key)
@@ -775,6 +780,50 @@ static void stale_disconnect(void)
          "and the dial carried its handshake: ok");
 }
 
+#ifndef FIPSD_TEST_BLE_FD /* the msg1 filter acts on SDU writes */
+/* A dial leg whose channel dies after its msg1 went out redials at its next resend (nostrc-ingdr). The
+ * leg no longer reads its address's events once msg1 is out, so it is its resend that finds the address
+ * empty and connects it again, as upstream's send_nowait does; the handshake then completes on the new
+ * channel well inside its timeout. Before, every resend failed on the empty address until the handshake
+ * timeout: in the load trace, a node-directed redial rode a probe channel the peer had declined beside
+ * the link it still held, lost both channels, and never reached LINK_UP. Y dials: X does not
+ * auto-connect, so Y's leg is the only one, and with no advert left to probe nothing else redials. */
+static void carrier_lost_under_msg1(void)
+{
+    duo d; duo_up(&d, false);
+    test_node *x = &d.x, *y = &d.y;
+    tally tx = {.only = &y->identity.node_addr}, ty = {.only = &x->identity.node_addr};
+    /* Link lost and no leg left: nothing redials until the test does. */
+    const uint64_t lost = nt_ms();
+    assert(fipsd_ble_radio_drop_links(d.ry) >= 1);
+    assert(nt_await_converged(x, unlinked_view, NULL, lost + NT_WAIT_MS) && nt_await_converged(y, unlinked_view, NULL, lost + NT_WAIT_MS));
+    nt_drain(x); nt_drain(y);
+    /* Y dials X and its msg1 is lost on the air: the leg is live and unanswered on the new channel. */
+    GoChannel *told = go_channel_create(1); assert(told);
+    msg1_lost = told;
+    atomic_store(&lose_msg1[1], 1);
+    assert(fipsd_node_handlers_connect(y->h, &x->identity, (fips_transport_id){1}, x->addr) == 0);
+    void *v = NULL;
+    GoSelectCase lost_msg1[] = {{GO_SELECT_RECEIVE, told, NULL, &v}};
+    assert(go_select_timeout(lost_msg1, 1, NT_WAIT_MS).selected_case == 0 && v == &lose_msg1[1]);
+    /* The channel dies under the leg: only the leg's own resend can bring X back. */
+    const uint64_t cut = nt_ms();
+    assert(fipsd_ble_radio_drop_links(d.ry) == 1);
+    fipsd_node_notice *e = await_tallied(y, &ty, FIPSD_NOTICE_LINK_UP, &x->identity.node_addr); assert(e); free(e);
+    e = await_tallied(x, &tx, FIPSD_NOTICE_LINK_UP, &y->identity.node_addr); assert(e); free(e);
+    const uint64_t recovered = nt_ms() - cut, budget = d.hcfg.timing.handshake_timeout_ms / 4;
+    assert(!tx.handshake_failed && !ty.handshake_failed && tx.link_up == 1 && ty.link_up == 1);
+    assert(recovered < budget);
+    settled(x, y, x);
+    datagram(y, x, 2000, 1000, "after the channel under msg1 died");
+    duo_down(&d);
+    msg1_lost = NULL;
+    go_channel_unref(told);
+    printf("ble two nodes msg1 carrier loss: the leg's resend redialled the address its channel died at, "
+           "LINK_UP in %llu ms (budget %llu ms): ok\n", (unsigned long long)recovered, (unsigned long long)budget);
+}
+#endif
+
 int main(void)
 {
     (void)nt_init; (void)nt_destroy; /* the shared harness's loopback constructors are not used here */
@@ -784,6 +833,9 @@ int main(void)
     challenger_promoted();
     challenger_refused();
     stale_disconnect();
+#ifndef FIPSD_TEST_BLE_FD
+    carrier_lost_under_msg1();
+#endif
     if (test_log) { fipsd_log_set_default(NULL); fipsd_log_destroy(test_log); }
     return 0;
 }

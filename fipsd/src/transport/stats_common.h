@@ -41,7 +41,13 @@ enum { FIPSD_TRANSPORT_STATS_COUNT = 0 FIPSD_STATS_ALL(FIPSD_STATS_COUNT) };
 /* Per-lane send queues (TCP send_lane, nostrc-085xw): refusals of a connected
  * peer's full or closed lane (each also counted in dropped and send_errors),
  * and frames written from the control lane. Appended last. */
-#define FIPSD_TRANSPORT_LANE_DIAGNOSTICS(X) X(control_dropped) X(data_dropped) X(control_sent)
+#define FIPSD_TRANSPORT_LANE_DIAGNOSTICS(X) X(control_dropped) X(data_dropped) X(control_sent) \
+    FIPSD_TRANSPORT_SEND_DIAGNOSTICS(X)
+/* Datagram send backpressure (UDP, nostrc-6onh5): sends that found the socket
+ * buffer full and parked until it took the datagram (none of them lost), and
+ * worker frames handed back unsent for the dispatcher to send in order (each
+ * then counted again by its own send). Appended last. */
+#define FIPSD_TRANSPORT_SEND_DIAGNOSTICS(X) X(send_parked) X(send_deferred)
 #define FIPSD_STATS_DECLARE(name) _Atomic uint64_t name;
 typedef struct fipsd_transport_diagnostics { FIPSD_TRANSPORT_DIAGNOSTICS(FIPSD_STATS_DECLARE) } fipsd_transport_diagnostics;
 #undef FIPSD_STATS_DECLARE

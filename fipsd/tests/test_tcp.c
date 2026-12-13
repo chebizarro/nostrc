@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE 1
 #include "transport/tcp/internal.h"
 #include "transport/medium.h"
 #include "test_tmpdir.h"
@@ -14,6 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 static pthread_mutex_t park_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t park_cv = PTHREAD_COND_INITIALIZER;
 static int watch_fd = -1, watch_events;
@@ -338,8 +342,9 @@ typedef struct {
     bool close;
     int raw, fd, parked_read; /* far end, B's end, read end of parked_pipe */
     const uint8_t *big;
-    size_t whole;             /* stalled-lane frames the writer finished before one stalled */
-    size_t consumed;          /* of those, read off the far end while stalling */
+    uint64_t written0;        /* b's packets_sent before this stall */
+    size_t sent, whole;       /* stalled-lane frames sent; of those, seen whole at the far end */
+    size_t taken, queued;     /* of those sent, taken by the writer (the last one stalled); still on the data lane */
 } lane_batch;
 /* Readiness of the far end once `bytes` are queued on it. False where the
  * kernel caps the low-water mark below that: Linux at half the receive
@@ -357,63 +362,63 @@ static int sockbuf(int fd, int option)
     assert(getsockopt(fd, SOL_SOCKET, option, &size, &len) == 0);
     return size;
 }
-/* Read frames already known to be whole off the far end: they are queued
- * there, so these reads do not wait. A low-water mark also gates BSD reads. */
-static void consume_whole(lane_batch *batch, size_t frames)
-{
-    uint8_t *got = malloc(LANE_BIG); assert(got);
-    assert(arrival_at(batch->raw, 1));
-    for (size_t i = 0; i < frames; ++i) {
-        for (size_t n = 0; n < LANE_BIG;) {
-            ssize_t r = recv(batch->raw, got + n, LANE_BIG - n, 0);
-            assert(r > 0); n += (size_t)r;
-        }
-        assert(!memcmp(got, batch->big, LANE_BIG));
-    }
-    free(got);
-}
-/* Stall B's writer on a real backpressured write (nostrc-ah6d0). One frame
- * used to be assumed to stall, but a writer descheduled between its partial
- * writes lets loopback deliver and acknowledge each part, and macOS grows the
- * far end's window (it autotunes loopback even past a set SO_RCVBUF), so the
- * frame left whole, the writer never armed and the scenario waited for a
- * stall that never came. So frames go out one at a time, left unread so the
- * window shrinks, until one stalls, and each wait is for whichever happens:
- * the arm hook holds the writer (parked_pipe), or the frame has arrived whole
- * (the far end's low-water mark). When the kernel caps that mark below the
- * frames now queued, the earlier whole frames are read off first. When it
- * caps it below one frame (Linux), the far end's receive buffer and B's send
- * buffer together hold less than a frame, so the stall is the only outcome. */
+/* Stall B's writer on a real backpressured write (nostrc-ah6d0), as
+ * stream_lanes.h does since nostrc-65sa6 (nostrc-o6g67). One frame used to be
+ * assumed to stall, but a writer descheduled between its partial writes lets
+ * loopback deliver and acknowledge each part, and macOS grows the far end's
+ * window, so the frame left whole and the writer never armed. Reading whole
+ * frames off the far end whenever its low-water mark could not cover one more
+ * frame, as this then did, reopened the window exactly when the next frame
+ * would have backpressured, leaving the park to the writer arming while its
+ * send buffer was momentarily full (the Tor lane fixture needed up to 29173
+ * frames). Now nothing reads the far end before the park, and `ahead` frames
+ * are always sent but not yet seen whole, more than one frame plus the
+ * writer's send buffer. Each wait is for the park (the arm hook writes
+ * parked_pipe) or, while the mark covers it, the next frame arriving whole;
+ * once arrival stops (the window closed short of the mark, or the mark
+ * capped: Linux at half the receive buffer, macOS at its size), the far end
+ * takes less than one more frame and the writer's buffer the rest, so it
+ * parks inside those frames. lanes() keeps the far end's receive buffer from
+ * growing. The frames the writer took are counted from its packets_sent
+ * while the hook holds it inside the last one. */
 static void stall_writer(lane_batch *batch)
 {
+    tcp_instance *b = batch->f->b->user;
     char drained;
     while (read(batch->parked_read, &drained, 1) == 1) {}
-    batch->whole = batch->consumed = 0;
-    for (;; ++batch->whole) {
-        size_t unread = batch->whole - batch->consumed;
-        bool exact = arrival_at(batch->raw, (unread + 1) * LANE_BIG);
-        if (!exact && unread) {
-            consume_whole(batch, unread);
-            batch->consumed += unread;
-            exact = arrival_at(batch->raw, LANE_BIG);
-        }
-        if (!exact) assert(sockbuf(batch->raw, SO_RCVBUF) + sockbuf(batch->fd, SO_SNDBUF) < LANE_BIG);
-        assert(batch->f->b->ops->send(batch->f->b, batch->remote, batch->big, LANE_BIG) == 0);
+    batch->sent = batch->whole = 0;
+    batch->written0 = atomic_load(&b->shared.stats.packets_sent);
+    size_t ahead = 0;
+    for (;;) {
+        ahead = 2 + (size_t)sockbuf(batch->fd, SO_SNDBUF) / LANE_BIG;
+        for (; batch->sent - batch->whole < ahead; ++batch->sent)
+            assert(batch->f->b->ops->send(batch->f->b, batch->remote, batch->big, LANE_BIG) == 0);
+        bool exact = arrival_at(batch->raw, (batch->whole + 1) * LANE_BIG);
+        /* A capped mark means the far end has room for less than one more frame. */
+        if (!exact) assert((batch->whole + 1) * LANE_BIG > (size_t)sockbuf(batch->raw, SO_RCVBUF));
         struct pollfd ready[2] = {{.fd = batch->parked_read, .events = POLLIN}, {.fd = batch->raw, .events = POLLIN}};
         int n;
         do n = poll(ready, exact ? 2 : 1, -1); while (n < 0 && errno == EINTR);
-        assert(n > 0 && !(ready[1].revents & (POLLERR | POLLHUP)));
+        assert(n > 0 && !(ready[1].revents & (POLLERR | POLLHUP | POLLNVAL)));
         if (ready[0].revents & POLLIN) break;
+        assert(ready[1].revents & POLLIN);
+        ++batch->whole;
     }
     assert(arrival_at(batch->raw, 1)); /* reads below take what is there */
-    pthread_mutex_lock(&park_mu); assert(parked); watch_fd = -1; pthread_mutex_unlock(&park_mu);
-    printf("lanes: writer stalled after %zu whole frame(s), %zu read off first\n", batch->whole, batch->consumed);
+    pthread_mutex_lock(&park_mu);
+    assert(parked); watch_fd = -1;
+    batch->taken = (size_t)(atomic_load(&b->shared.stats.packets_sent) - batch->written0) + 1;
+    pthread_mutex_unlock(&park_mu);
+    assert(batch->taken > batch->whole && batch->taken <= batch->sent);
+    batch->queued = batch->sent - batch->taken;
+    printf("lanes: writer parked in large frame %zu of %zu sent (%zu ahead), %zu seen whole at the far end first\n",
+        batch->taken, batch->sent, ahead, batch->whole);
 }
 static void *queue_while_armed(void *arg)
 {
     lane_batch *batch = arg;
     stall_writer(batch);
-    assert(fill(batch->f, batch->remote, FIPSD_TRANSPORT_LANE_DATA, 1) == batch->depth);
+    assert(fill(batch->f, batch->remote, FIPSD_TRANSPORT_LANE_DATA, 1) == batch->depth - batch->queued);
     assert(fill(batch->f, batch->remote, FIPSD_TRANSPORT_LANE_CONTROL, 2) == FIPSD_TCP_CONTROL_DEPTH);
     if (batch->close) batch->f->b->ops->close_connection(batch->f->b, batch->remote);
     pthread_mutex_lock(&park_mu);
@@ -432,18 +437,21 @@ static void stall_and_queue(lane_batch *batch, int fd)
     pthread_mutex_unlock(&park_mu);
     go_blocking_submit(queue_while_armed, batch);
 }
-/* The stalled-lane frames (those finished whole, then the stalled one), then
- * every control frame, then the data queued before them: what the far end
- * must read once it reads again. */
-static void expect_order(int raw, uint8_t *buf, size_t bigs, size_t controls, size_t data)
+/* The stalled-lane frames the writer took (the last one stalled), then every
+ * control frame, then the data queued before them (the large frames still on
+ * the data lane, then the small ones): what the far end must read once it
+ * reads again. */
+static void expect_order(int raw, uint8_t *buf, const lane_batch *batch, size_t controls)
 {
     size_t n = 0;
-    for (size_t i = 0; i < bigs; ++i)
+    for (size_t i = 0; i < batch->taken; ++i)
         assert(fipsd_stream_read(raw, buf, UINT16_MAX, &n) == 1 && n == LANE_BIG && buf[n - 1] == 3);
-    for (size_t i = 0; i < controls + data; ++i) {
-        assert(fipsd_stream_read(raw, buf, UINT16_MAX, &n) == 1 && n == LANE_SMALL);
-        assert(buf[n - 1] == (i < controls ? 2 : 1));
-    }
+    for (size_t i = 0; i < controls; ++i)
+        assert(fipsd_stream_read(raw, buf, UINT16_MAX, &n) == 1 && n == LANE_SMALL && buf[n - 1] == 2);
+    for (size_t i = 0; i < batch->queued; ++i)
+        assert(fipsd_stream_read(raw, buf, UINT16_MAX, &n) == 1 && n == LANE_BIG && buf[n - 1] == 3);
+    for (size_t i = 0; i < batch->depth - batch->queued; ++i)
+        assert(fipsd_stream_read(raw, buf, UINT16_MAX, &n) == 1 && n == LANE_SMALL && buf[n - 1] == 1);
 }
 static void lanes(void *arg)
 {
@@ -458,6 +466,16 @@ static void lanes(void *arg)
     fipsd_transport_event *e = event(f->eb, FIPSD_TRANSPORT_PACKET);
     fips_transport_addr remote = e->address; free(e);
     nsync_mu_lock(&b->mu); tcp_conn *conn = tcp_pool_find(b, &remote); assert(conn); int fd = conn->fd; nsync_mu_unlock(&b->mu);
+    /* A far end whose receive buffer grew while the writer fills it could
+     * absorb the frames sent ahead. Linux locks the SO_RCVBUF raw_connect set.
+     * macOS grows loopback buffers even past a set SO_RCVBUF, up to
+     * net.inet.tcp.autorcvbufmax; one set at that maximum stays put. */
+#if defined(__APPLE__)
+    int recv_buf = 0; size_t recv_len = sizeof recv_buf;
+    assert(sysctlbyname("net.inet.tcp.autorcvbufmax", &recv_buf, &recv_len, NULL, 0) == 0 && recv_buf > 0);
+    assert(setsockopt(raw, SOL_SOCKET, SO_RCVBUF, &recv_buf, sizeof recv_buf) == 0);
+    assert(sockbuf(raw, SO_RCVBUF) >= recv_buf);
+#endif
     /* A full data lane refuses data but still takes control frames, up to
      * their own bound, and the writer sends every one before that data. */
     int pipe_fds[2]; assert(pipe(pipe_fds) == 0);
@@ -466,28 +484,28 @@ static void lanes(void *arg)
     lane_batch batch = {.f = f, .remote = &remote, .depth = depth, .raw = raw, .fd = fd, .parked_read = pipe_fds[0], .big = big};
     atomic_store(&step, "lanes: stalled write, then fill both lanes");
     stall_and_queue(&batch, fd);
-    size_t bigs = batch.whole + 1;
+    size_t bigs = batch.sent, smalls = depth - batch.queued;
     atomic_store(&step, "lanes: read the stalled frame, control, then data");
     assert(atomic_load(&d->data_dropped) == 1 && atomic_load(&d->control_dropped) == 1);
     assert(atomic_load(&d->dropped) == 2 && atomic_load(&b->shared.stats.send_errors) == 2);
-    expect_order(raw, buf, batch.whole - batch.consumed + 1, FIPSD_TCP_CONTROL_DEPTH, depth);
+    expect_order(raw, buf, &batch, FIPSD_TCP_CONTROL_DEPTH);
     assert(atomic_load(&d->control_sent) == FIPSD_TCP_CONTROL_DEPTH);
     puts("lanes: full data lane still queues control, written before the queued data; per-lane refusals: ok");
     /* Deliberate close drains both lanes in the same order, then closes. */
     batch.close = true;
     atomic_store(&step, "lanes: stalled write, fill both lanes, close");
     stall_and_queue(&batch, fd);
-    bigs += batch.whole + 1;
+    bigs += batch.sent; smalls += depth - batch.queued;
     pthread_mutex_lock(&park_mu); parked_pipe = -1; pthread_mutex_unlock(&park_mu);
     close(pipe_fds[0]); close(pipe_fds[1]);
     atomic_store(&step, "lanes: read the drained lanes after close");
-    expect_order(raw, buf, batch.whole - batch.consumed + 1, FIPSD_TCP_CONTROL_DEPTH, depth);
+    expect_order(raw, buf, &batch, FIPSD_TCP_CONTROL_DEPTH);
     atomic_store(&step, "lanes: EOF after the drained lanes");
     size_t n = 0; assert(fipsd_stream_read(raw, buf, UINT16_MAX, &n) == 0);
     atomic_store(&step, "lanes: pool drained after close");
     pool_drained(b); tcp_fd_close(raw);
     assert(atomic_load(&d->control_sent) == 2 * FIPSD_TCP_CONTROL_DEPTH);
-    assert(atomic_load(&b->shared.stats.packets_sent) == bigs + 2 * (FIPSD_TCP_CONTROL_DEPTH + depth));
+    assert(atomic_load(&b->shared.stats.packets_sent) == bigs + 2 * FIPSD_TCP_CONTROL_DEPTH + smalls);
     free(big); free(buf);
     puts("lanes: deliberate close drains control, then data, then EOF: ok");
     assert(go_channel_send(f->done, f) == 0);

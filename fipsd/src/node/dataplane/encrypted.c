@@ -107,7 +107,11 @@ bool fipsd_dp_submit(handlers *h, fipsd_dp_packet *p)
  * is decided frame by frame in queue order under one hold of the lock, as
  * single sends would be (a held frame holds every later one), and the frames
  * it may send leave in one transport batch, in that order, before the lock
- * is released. Each keeps its own result for its completion's accounting. */
+ * is released. Each keeps its own result for its completion's accounting.
+ * Frames the transport deferred (its socket full, nostrc-6onh5) become held
+ * frames: the completion sends them from the dispatcher, where a send may
+ * park until the socket takes them, and the slot's later frames wait behind
+ * them, so none is lost or reordered. */
 #define WORKER_SEND_RUN 32u
 void fipsd_dp_worker_send_batch(fipsd_crypto_job **jobs, size_t n)
 {
@@ -134,7 +138,10 @@ void fipsd_dp_worker_send_batch(fipsd_crypto_job **jobs, size_t n)
         }
         if (count) {
             (void)fipsd_transport_send_batch(first->via, frames, count, rc);
-            for (size_t m = 0; m < count; ++m) { sending[m]->send_rc = rc[m]; sending[m]->worker_sent = true; }
+            for (size_t m = 0; m < count; ++m) {
+                if (rc[m] == FIPSD_TRANSPORT_SEND_DEFERRED) { ++g->held; sending[m]->gate_held = true; }
+                else { sending[m]->send_rc = rc[m]; sending[m]->worker_sent = true; }
+            }
         }
         pthread_mutex_unlock(&g->mu);
         i = k;
@@ -167,8 +174,8 @@ static void worker_route(handlers *h, peer_rec *rec, fipsd_dp_packet *p, size_t 
     p->via = t; p->transport = info->transport; p->endpoint = info->addr;
     p->gate = &d->gates[slot];
     p->gate_generation = atomic_load_explicit(&p->gate->generation, memory_order_relaxed);
-    /* A transport that batches sends (Linux UDP) gets the worker's run in one
-     * batch; any other sends each frame as its AEAD finishes, as before. */
+    /* A transport with send_batch (UDP) gets the worker's run in one batch;
+     * any other sends each frame as its AEAD finishes, as before. */
     if (t->ops->send_batch) p->job.after_batch = fipsd_dp_worker_send_batch;
     else p->job.after = fipsd_dp_worker_send;
 }

@@ -109,6 +109,25 @@ static bool leg_send(handlers *h, pending_leg *leg, const uint8_t *bytes, size_t
     if (ok) ++h->counters.frames_sent; else ++h->counters.send_failed;
     return ok;
 }
+/* A msg1 resend that found no connection at the address its leg dialled
+ * starts a connect there in the background, as upstream's send_nowait
+ * (nowait_on and may_dial; BLE's send_lane does the same on a miss): the leg
+ * is outbound, so the address is one it may dial, and its next resend finds
+ * the connection. A live leg no longer reads its address's CONNECTED or
+ * DISCONNECTED (hs_leg_transport_event), so without this a connection that
+ * died under the leg leaves every resend failing until the handshake timeout
+ * (nostrc-ingdr). A connect in flight, or held off by the transport's dial
+ * backoff, is left alone. */
+static bool leg_resend(handlers *h, pending_leg *leg, const uint8_t *bytes, size_t len)
+{
+    if (leg_send(h, leg, bytes, len)) return true;
+    fipsd_transport *t = hs_transport(h, leg->transport);
+    if (t && t->ops->connect_async && t->ops->connection_state &&
+        t->ops->connection_state(t, &leg->addr) == FIPSD_TRANSPORT_CONN_NONE &&
+        t->ops->connect_async(t, &leg->addr) != 0)
+        FIPSD_DEBUG(HMOD, "msg1 resend: background connect not started");
+    return false;
+}
 /* ending: the failed leg's link while it is still registered, NULL once freed.
  * A dial toward a peer held meanwhile on another link lost only a way to
  * reach it, not the peer: as upstream, whose dial-failure reflex drops it
@@ -606,7 +625,7 @@ static void apply_plan(void *ctx, const fips_settle_output *o, fips_rekey_index_
             for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
                 pending_leg *leg = &h->legs[i];
                 if (!leg->used || !leg->hs_live || leg->link.value != o->link) continue;
-                leg->feedback = leg_send(h, leg, o->bytes, o->length) ? HS_DIAL_SENT : HS_DIAL_UNSENT;
+                leg->feedback = leg_resend(h, leg, o->bytes, o->length) ? HS_DIAL_SENT : HS_DIAL_UNSENT;
                 break;
             }
         }
