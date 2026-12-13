@@ -20,6 +20,14 @@ typedef struct handler_counters {
     uint64_t notices_dropped, commands_refused, commands_cancelled, native_delivered;
     uint64_t host_held, host_released, host_refused; /* reserved-port datagrams behind a lost route (nostrc-3231q) */
 } handler_counters;
+/* Local drops the upstream-pinned control schema has no field for, logged from
+ * the stats tick (nostrc-9q3af): send_failed, dataplane backpressure and stale
+ * completions, frames_dropped, decrypt_failed, replay. */
+#define FIPSD_DROP_LOG_COUNT 6
+/* True at a counter's first nonzero value and at each doubling after it;
+ * *next (zero-initialized) is the value the next report waits for, and
+ * UINT64_MAX once a report was made at saturation (none follows). */
+bool fipsd_drop_log_due(uint64_t *next, uint64_t count);
 struct fipsd_node_handlers;
 bool hs_stats_mesh(struct fipsd_node_handlers *, uint64_t *);
 void hs_stats_tick(struct fipsd_node_handlers *, fips_instant);

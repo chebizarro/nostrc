@@ -21,11 +21,41 @@ bool hs_stats_mesh(handlers *h, uint64_t *out)
     *out = (uint64_t)round(estimate); FIPSD_INSTR_RETURN(timer_on, timer_start, COMPUTE_MESH_SIZE, true);
 }
 
+bool fipsd_drop_log_due(uint64_t *next, uint64_t count)
+{
+    if (!count || count < *next || *next == UINT64_MAX) return false; /* UINT64_MAX: reported at saturation */
+    *next = count > UINT64_MAX / 2 ? UINT64_MAX : count * 2;
+    return true;
+}
+/* Counted, but in no control answer: upstream pins show_metrics, and these
+ * have no field there. Without them a node that discarded mesh traffic looks
+ * clean from outside, and a TCP retransmitting through it points at fipsd for
+ * loss the kernel made (nostrc-9q3af). Logged as the host queue's drops are
+ * (ipv6/queue.c): at the first and at each doubling; local drops at WARN,
+ * inbound frames a peer chose to send at INFO. All are dispatcher-only. */
+static void log_drops(handlers *h)
+{
+    const fipsd_dp_stats *d = h->dataplane ? &h->dataplane->stats : NULL;
+    const struct { const char *what; uint64_t count; bool local; } rows[FIPSD_DROP_LOG_COUNT] = {
+        {"local sends refused or failed (send_failed)", h->counters.send_failed, true},
+        {"crypto jobs refused with no packet slab or worker slot (backpressure)", d ? d->backpressure : 0, true},
+        {"crypto completions discarded after their epoch moved (stale)", d ? d->stale : 0, true},
+        {"inbound frames dropped before authentication (frames_dropped)", h->counters.frames_dropped, false},
+        {"inbound frames failing authentication (decrypt_failed)", h->counters.decrypt_failed, false},
+        {"inbound frames refused as replays (replay)", h->counters.replay, false},
+    };
+    for (size_t i = 0; i < FIPSD_DROP_LOG_COUNT; ++i) {
+        if (!fipsd_drop_log_due(&h->drop_log[i], rows[i].count)) continue;
+        if (rows[i].local) FIPSD_WARN("node", "Dropped %s: %llu so far", rows[i].what, (unsigned long long)rows[i].count);
+        else FIPSD_INFO("node", "Dropped %s: %llu so far", rows[i].what, (unsigned long long)rows[i].count);
+    }
+}
 void hs_stats_tick(handlers *h, fips_instant now)
 {
     fips_stats_snapshot s = {.tree_depth = (uint32_t)fips_tree_coordinate_depth(fips_tree_state_my_coords(h->tree)),
         .parent_switches_total = h->counters.tree_switches, .active_sessions = 0};
     if (h->history->has_data && hs_elapsed_ms(now, h->history->last_tick) < 1000) return;
+    log_drops(h);
     fips_peer_snapshot *peers = h->history_samples; size_t n = 0;
     double loss_sum = 0; size_t loss_n = 0;
     for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {

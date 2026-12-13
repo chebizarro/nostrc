@@ -1,9 +1,25 @@
 /* Fake-fed host collector: more than 64 peers, retained churn, forwarding
  * totals, half-open session count, one-second sampling and mesh union. */
 #include "node/handlers/internal.h"
+#include "log.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
+static char logged[4096];
+static size_t logged_len;
+static int capture(void *ctx, const char *line, size_t len)
+{
+    (void)ctx;
+    if (logged_len + len < sizeof logged) { memcpy(logged + logged_len, line, len); logged_len += len; logged[logged_len] = 0; }
+    return 0;
+}
+static size_t logged_count(const char *needle)
+{
+    size_t n = 0;
+    for (const char *p = logged; (p = strstr(p, needle)); p += strlen(needle)) ++n;
+    return n;
+}
 int main(void)
 {
     handlers *h = calloc(1, sizeof *h); assert(h);
@@ -54,9 +70,30 @@ int main(void)
         fips_bloom_init(&p->inbound); fips_bloom_insert(&p->inbound, &id.node_addr);
     }
     uint64_t mesh = 0; assert(hs_stats_mesh(h, &mesh) && mesh == 2); /* overlapping peers dedupe */
+    /* Local drops no control answer carries reach the log at the first and
+     * at each doubling (nostrc-9q3af); no dataplane, no dataplane rows. */
+    uint64_t next = 0;
+    assert(!fipsd_drop_log_due(&next, 0) && fipsd_drop_log_due(&next, 1) && next == 2 && !fipsd_drop_log_due(&next, 1));
+    assert(fipsd_drop_log_due(&next, 3) && next == 6 && !fipsd_drop_log_due(&next, 5));
+    next = 0; assert(fipsd_drop_log_due(&next, UINT64_MAX / 2 + 1) && next == UINT64_MAX);
+    assert(!fipsd_drop_log_due(&next, UINT64_MAX)); /* saturated: reported once */
+    fipsd_log_sink sink = {.write = capture};
+    fipsd_log *log = fipsd_log_create(FIPSD_LOG_INFO, &sink); assert(log);
+    fipsd_log_set_default(log);
+    h->counters.send_failed = 1;
+    hs_stats_tick(h, fips_deadline(now, (fips_duration){2,0}));
+    assert(logged_count("(send_failed): 1 so far") == 1 && logged_count("Dropped") == 1);
+    hs_stats_tick(h, fips_deadline(now, (fips_duration){3,0})); assert(logged_count("Dropped") == 1);
+    h->counters.send_failed = 3; h->counters.replay = 1;
+    hs_stats_tick(h, fips_deadline(now, (fips_duration){4,0}));
+    assert(logged_count("(send_failed): 3 so far") == 1 && logged_count("(replay): 1 so far") == 1);
+    assert(logged_count("WARN") == 2); /* the replay, a peer's frame, is INFO */
+    h->counters.send_failed = 5;
+    hs_stats_tick(h, fips_deadline(now, (fips_duration){5,0})); assert(logged_count("Dropped") == 3);
+    fipsd_log_set_default(NULL); fipsd_log_destroy(log);
     for (size_t i = 0; i < 65; ++i) assert(fipsd_active_peer_destroy(h->recs[i].peer));
     free(h->bloom.peers); free(h->recs); free(h->tree); free(h->session_entries);
     free(h->history); free(h->history_peers); free(h->history_samples); free(h);
-    puts("host history: 65 peers, 66 retained after churn, no 200ms oversampling, forwarding deltas, half-open count, NaN, mesh union: ok");
+    puts("host history: 65 peers, 66 retained after churn, no 200ms oversampling, forwarding deltas, half-open count, NaN, mesh union, drops logged per doubling: ok");
     return 0;
 }

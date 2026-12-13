@@ -15,6 +15,7 @@
 #include "assembly.h"
 #include "node/context.h"
 #include "config/config.h"
+#include "control/protocol.h"
 #include <fips/identity/peer.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -82,11 +83,27 @@ static void *send_thread(void *arg)
     CHECK(shutdown(j->fd, SHUT_WR) == 0);
     return NULL;
 }
+/* --stats FILE: the node's own control answers, one JSON line per query, for
+ * the mixed script's drop accounting (nostrc-9q3af). */
+static void write_stats(const char *path, fipsd_control_provider provider)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) { fprintf(stderr, "--stats %s: errno %d\n", path, errno); return; }
+    static const char *const queries[] = {"show_transports", "show_metrics", "show_links", "show_sessions"};
+    for (size_t i = 0; i < sizeof queries / sizeof *queries; ++i) {
+        json_t *request = json_pack("{s:s}", "command", queries[i]);
+        json_t *response = request ? fipsd_control_dispatch(&provider, request) : NULL;
+        char *text = response ? json_dumps(response, JSON_COMPACT | JSON_SORT_KEYS) : NULL;
+        fprintf(f, "%s %s\n", queries[i], text ? text : "null");
+        free(text); json_decref(response); json_decref(request);
+    }
+    fclose(f);
+}
 static double now_s(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9; }
 
 int main(int argc, char **argv)
 {
-    const char *config_path = NULL, *peer_npub = NULL;
+    const char *config_path = NULL, *peer_npub = NULL, *stats_path = NULL;
     unsigned listen_port = 0, connect_port = 0;
     size_t bytes = 1u << 20;
     for (int i = 1; i + 1 < argc; i += 2) {
@@ -95,9 +112,10 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--listen")) listen_port = (unsigned)strtoul(argv[i + 1], NULL, 10);
         else if (!strcmp(argv[i], "--connect")) connect_port = (unsigned)strtoul(argv[i + 1], NULL, 10);
         else if (!strcmp(argv[i], "--bytes")) bytes = (size_t)strtoull(argv[i + 1], NULL, 10);
+        else if (!strcmp(argv[i], "--stats")) stats_path = argv[i + 1];
     }
     if (!config_path || !peer_npub) {
-        fprintf(stderr, "usage: %s -c CONFIG.yaml --peer NPUB [--listen PORT] [--connect PORT] [--bytes N]\n", argv[0]);
+        fprintf(stderr, "usage: %s -c CONFIG.yaml --peer NPUB [--listen PORT] [--connect PORT] [--bytes N] [--stats FILE]\n", argv[0]);
         return 2;
     }
     signal(SIGPIPE, SIG_IGN);   /* this program's own writes; the stack raises none */
@@ -165,6 +183,7 @@ int main(int argc, char **argv)
            (unsigned long long)us.retransmits, (unsigned long long)us.partial_acks, (unsigned long long)us.oow_acks,
            (unsigned long long)k.forwarded, (unsigned long long)k.delivered,
            (unsigned long long)k.send_refused, (unsigned long long)k.clamped_out, (unsigned long long)k.clamped_in);
+    if (stats_path) write_stats(stats_path, fipsd_assembly_provider(a));
     CHECK(fipsd_ustack_quiesce(st, WAIT_MS) == 0);  /* every stream delivered and closed before the node stops */
     fipsd_runtime_shutdown(rt); CHECK(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     fipsd_runtime_destroy(rt);

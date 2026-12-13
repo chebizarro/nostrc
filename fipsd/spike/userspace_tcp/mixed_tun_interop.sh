@@ -10,7 +10,13 @@
 # put netem on the namespace's loopback, which carries only the mesh link (UDP
 # between the two nodes; the kernel's TCP goes through fips0), so the round
 # trip gains 2 x DELAY_MS and each mesh packet is lost with LOSS_PCT percent
-# (nostrc-n64iq.12 measurements).
+# (nostrc-n64iq.12 measurements); see REORDER below. STATS_DIR (an existing directory) collects,
+# after the transfers, the namespace's nstat, the netem qdisc and fips0 link
+# counters and both nodes' transport and metrics counters (fipsctl beside
+# fipsd for the daemon, --stats for the embedded node), and prints a summary
+# line of every drop and retransmit count (nostrc-9q3af). With STATS_DIR, PCAP=1
+# also captures the headers on lo (the mesh's UDP, whose FMP counters are
+# cleartext) and fips0 (the kernel's TCP) for mixed_stats.py to locate gaps.
 set -euo pipefail
 FIPSD=$(realpath "$1"); PEER=$(realpath "$2")
 RUN_AS=${SUDO_USER:?run under sudo so the embedded node can drop back to the invoking user}
@@ -22,6 +28,7 @@ WORK=$(mktemp -d); chmod 755 "$WORK"
 TUN_NPUB=npub1fu64hh9hes90w2808n8tjc2ajp5yhddjef0ctx4s7zmsgp6cwx4qgy4eg9
 cleanup() {
   set +e
+  [ -n "${LO_CAP:-}" ] && kill "$LO_CAP" "$TUN_CAP" 2>/dev/null
   [ -n "${FIPSD_PID:-}" ] && kill "$FIPSD_PID" 2>/dev/null && wait "$FIPSD_PID" 2>/dev/null
   [ -n "${SERVER_PID:-}" ] && kill "$SERVER_PID" 2>/dev/null
   ip netns del "$NS" 2>/dev/null
@@ -31,11 +38,31 @@ trap cleanup EXIT
 # Block until a line matching $3 appears in file $2, at most $1 seconds (the
 # status is grep's; tail's SIGPIPE on grep's exit is not a failure).
 wait_for() { timeout "$1" bash -c 'tail -n +1 -F "$0" 2>/dev/null | grep -q -m1 -e "$1"' "$2" "$3"; }
+# Packets the kernel dropped at a full per-CPU input backlog (second column of
+# softnet_stat, hex): loopback delivery from netem lands there, outside every
+# qdisc, socket and link counter. Host-wide, so read as a before/after delta.
+softnet_dropped() { local d=0 _ b _rest; while read -r _ b _rest; do d=$((d + 16#$b)); done < /proc/net/softnet_stat; echo "$d"; }
 ip netns add "$NS"
 ip -n "$NS" link set lo up
 if [ -n "${DELAY_MS:-}${LOSS_PCT:-}" ]; then
   tc -n "$NS" qdisc add dev lo root netem ${DELAY_MS:+delay "${DELAY_MS}ms"} ${LOSS_PCT:+loss "${LOSS_PCT}%"}
-  echo "mesh link: netem ${DELAY_MS:+delay ${DELAY_MS}ms }${LOSS_PCT:+loss ${LOSS_PCT}%}"
+  # netem releases a delayed datagram on whichever CPU next runs lo's qdisc (a
+  # sender's own transmit, or the qdisc's watchdog timer), and loopback
+  # delivery queues it on that CPU's input backlog. Consecutive datagrams of
+  # one flow then sit on several CPUs' backlogs and overtake each other, by up
+  # to a dozen frames when a vCPU stalls. Over Reno (lwIP offers no SACK) that
+  # retransmitted on both sides in about half the 25 ms runs, while fipsd's
+  # own traces had every frame sent and received, in counter order, and
+  # every drop counter at zero (nostrc-9q3af). A real link keeps a flow on one
+  # receive queue, as a NIC's RSS does: steer lo's receive processing to one
+  # CPU. REORDER=1 keeps the per-CPU delivery, as a reordering stress.
+  if [ -z "${REORDER:-}" ]; then
+    ip netns exec "$NS" sh -c 'echo 1 > /sys/class/net/lo/queues/rx-0/rps_cpus'
+    RPS=$(ip netns exec "$NS" cat /sys/class/net/lo/queues/rx-0/rps_cpus | tr -d ,)
+    [ "$((16#$RPS))" = 1 ] || { echo "lo rps_cpus is $RPS, not CPU 0 alone: the link would reorder" >&2; exit 1; }
+    echo "mesh link: lo receive steered to CPU 0"
+  fi
+  echo "mesh link: netem ${DELAY_MS:+delay ${DELAY_MS}ms }${LOSS_PCT:+loss ${LOSS_PCT}%}${REORDER:+ (per-CPU delivery: reordering)}"
 fi
 
 mkdir -m 755 "$WORK/tun"
@@ -69,6 +96,14 @@ chown "$RUN_AS" "$WORK/emb" "$WORK/emb/fips.key" "$WORK/emb/fips.yaml"
 ip netns exec "$NS" "$FIPSD" -c "$WORK/tun/fips.yaml" > "$WORK/fipsd.log" 2>&1 & FIPSD_PID=$!
 wait_for 60 "$WORK/fipsd.log" "fipsd running"
 TUN_ADDR=$(ip -n "$NS" -6 -o addr show dev fips0 | awk '$4 ~ /^fd/ {sub("/.*", "", $4); print $4; exit}')
+if [ -n "${STATS_DIR:-}" ]; then
+  softnet_dropped > "$STATS_DIR/softnet.before"
+  if [ -n "${PCAP:-}" ]; then
+    ip netns exec "$NS" tcpdump -Z root -i lo -s 96 -U -w "$STATS_DIR/lo.pcap" udp > "$STATS_DIR/tcpdump-lo.log" 2>&1 & LO_CAP=$!
+    ip netns exec "$NS" tcpdump -Z root -i fips0 -s 128 -U -w "$STATS_DIR/fips0.pcap" tcp > "$STATS_DIR/tcpdump-fips0.log" 2>&1 & TUN_CAP=$!
+    wait_for 10 "$STATS_DIR/tcpdump-lo.log" "listening on"; wait_for 10 "$STATS_DIR/tcpdump-fips0.log" "listening on"
+  fi
+fi
 echo "TUN daemon up: fips0 $TUN_ADDR ($(ip -n "$NS" -6 route show | grep -c 'fd00::/8') fd00::/8 route)"
 
 # The kernel's side behind the TUN: an echo server on the daemon's address.
@@ -89,7 +124,7 @@ PY
 wait_for 30 "$WORK/server.log" listening
 
 ip netns exec "$NS" sudo -u "$RUN_AS" "$PEER" -c "$WORK/emb/fips.yaml" --peer "$TUN_NPUB" \
-  --listen 7200 --connect 7100 --bytes "$BYTES" > "$WORK/emb.out" 2> "$WORK/emb.err" & EMB_PID=$!
+  --listen 7200 --connect 7100 --bytes "$BYTES" ${STATS_DIR:+--stats "$WORK/emb/stats"} > "$WORK/emb.out" 2> "$WORK/emb.err" & EMB_PID=$!
 wait_for 90 "$WORK/emb.out" "^LISTENING"
 EMB_ADDR=$(awk '/^LISTENING/ {print $2; exit}' "$WORK/emb.out")
 # The embedded node listens before its link to the daemon is up; until then
@@ -119,6 +154,20 @@ print(f"kernel client -> [{addr}]:{port} via fips0: {total} bytes echoed by the 
 PY
 rc=0; wait "$EMB_PID" || rc=$?
 cat "$WORK/emb.out"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=; cat "$WORK/server.log"
+if [ -n "${STATS_DIR:-}" ]; then
+  FIPSCTL=${FIPSCTL:-$(dirname "$FIPSD")/fipsctl}
+  softnet_dropped > "$STATS_DIR/softnet.after"
+  if [ -n "${LO_CAP:-}" ]; then kill -INT "$LO_CAP" "$TUN_CAP" 2>/dev/null; wait "$LO_CAP" "$TUN_CAP" 2>/dev/null || true; LO_CAP=; fi
+  ip netns exec "$NS" nstat -asz > "$STATS_DIR/nstat.txt" 2>&1 || true
+  tc -n "$NS" -s qdisc show dev lo > "$STATS_DIR/qdisc.txt" 2>&1 || true
+  ip -n "$NS" -s -s link show fips0 > "$STATS_DIR/fips0.txt" 2>&1 || true
+  for q in "show transports" "stats metrics" "show links" "show sessions"; do
+    printf '%s ' "${q// /_}"; "$FIPSCTL" -s "$WORK/tun.sock" $q 2>&1 | tr -d '\n'; echo
+  done > "$STATS_DIR/tun.stats" || true
+  cp "$WORK/emb/stats" "$STATS_DIR/emb.stats" 2>/dev/null || true
+  cp "$WORK/emb.out" "$WORK/fipsd.log" "$WORK/emb.err" "$STATS_DIR/" 2>/dev/null || true
+  python3 -I "$(dirname "$(realpath "$0")")/mixed_stats.py" "$STATS_DIR" || true
+fi
 grep -q '^VERIFIED' "$WORK/emb.out" && grep -q '^ECHOED' "$WORK/emb.out" && grep -q '^DONE' "$WORK/emb.out" && [ "$rc" = 0 ] \
   || { echo "--- fipsd.log"; tail -20 "$WORK/fipsd.log"; echo "--- emb.err"; tail -20 "$WORK/emb.err"; exit 1; }
 echo "mixed TUN/embedded interop: ok"

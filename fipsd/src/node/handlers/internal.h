@@ -384,6 +384,7 @@ struct fipsd_node_handlers {
     uint64_t next_probe_id;
     /* Diagnostics */
     handler_counters counters;
+    uint64_t drop_log[FIPSD_DROP_LOG_COUNT]; /* fipsd_drop_log_due thresholds, stats tick only */
     fipsd_metrics metrics;
     fipsd_diag_budget diag;
     fipsd_dataplane *dataplane; /* .7: bounded jobs + immutable routing/epoch tables */
