@@ -564,7 +564,8 @@ static bool on_command(void *user, void *message)
 static bool command_ready(void *user)
 {
     handlers *h = user;
-    return !h->running || (!h->host_notice_head && (!h->dataplane || fipsd_dp_send_ready(h->dataplane)));
+    return !h->running || (!h->host_notice_head && !h->host_attempt_full &&
+        (!h->dataplane || fipsd_dp_send_ready(h->dataplane)));
 }
 /* The same for the transport-event mailbox: hold inbound frames while the
  * pool lacks headroom to open them (fipsd_dp_open_ready). */

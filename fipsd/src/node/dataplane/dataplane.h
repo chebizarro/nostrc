@@ -166,6 +166,7 @@ typedef struct fipsd_dp_packet {
      * Transit frames don't have a local reservation. */
     fips_node_addr session_dest;
     uint64_t session_tag, session_counter;
+    uint64_t host_attempt; /* dispatcher-owned FIFO head, zero for other traffic */
     bool has_session_send;
     bool worker_sent, gate_held; /* gate_held: counted in gate->held until recycle */
     /* Inbound fusion (fipsd_dp_worker_preopen): a link open's session frame,
@@ -235,7 +236,7 @@ bool fipsd_dp_link_send(struct fipsd_node_handlers *, struct peer_rec *, fips_tr
     const fips_transport_addr *, const uint8_t *, size_t);
 bool fipsd_dp_seal(struct fipsd_node_handlers *, struct peer_rec *, fips_session_entry *,
     const fips_rekey_sealed *, const uint8_t *, size_t, bool,
-    fips_transport_id, const fips_transport_addr *, bool, const fipsd_dp_packet *session_send);
+    fips_transport_id, const fips_transport_addr *, bool, const fipsd_dp_packet *session_send, uint64_t host_attempt);
 bool fipsd_dp_open(struct fipsd_node_handlers *, struct peer_rec *, fips_session_entry *,
     fips_transport_id, const fips_transport_addr *, const uint8_t *, size_t);
 void fipsd_dp_link_deliver(struct fipsd_node_handlers *, struct peer_rec *, fipsd_dp_packet *, uint8_t *, size_t);

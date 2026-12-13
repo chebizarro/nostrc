@@ -71,7 +71,7 @@ fipsd_dp_packet *fipsd_dp_packet_take(fipsd_dataplane *d)
         p->session = p->ce = p->prompt = p->farewell = p->path_message = p->restart = false;
         p->body = p->wire_size = 0; /* recycle's wipe extents start empty */
         p->via = NULL; p->gate = NULL; p->worker_sent = p->gate_held = false;
-        p->has_session_send = false;
+        p->has_session_send = false; p->host_attempt = 0;
         p->fsp_tried = p->fsp_ok = false;
         return p;
     }
@@ -231,7 +231,7 @@ void fipsd_dp_link_moved(handlers *h, const peer_rec *rec)
 }
 bool fipsd_dp_seal(handlers *h, peer_rec *rec, fips_session_entry *entry,
     const fips_rekey_sealed *s, const uint8_t *plain, size_t len, bool prompt,
-    fips_transport_id transport, const fips_transport_addr *to, bool ce, const fipsd_dp_packet *session_send)
+    fips_transport_id transport, const fips_transport_addr *to, bool ce, const fipsd_dp_packet *session_send, uint64_t host_attempt)
 {
     fipsd_dp_packet *p = fipsd_dp_acquire(h);
     if (!p) return false;
@@ -239,6 +239,7 @@ bool fipsd_dp_seal(handlers *h, peer_rec *rec, fips_session_entry *entry,
     size_t aad = session ? FIPS_FRAMING_FSP_HEADER_SIZE : FIPS_FRAMING_FMP_ESTABLISHED_HEADER_SIZE;
     p->body = aad; p->session = session; p->peer = session ? entry->peer : rec->addr;
     p->transport = transport; if (to) p->endpoint = *to;
+    p->host_attempt = session_send ? session_send->host_attempt : host_attempt;
     if (session_send) {
         p->has_session_send = true;
         p->session_dest = session_send->peer;
@@ -318,7 +319,7 @@ bool fipsd_dp_link_send_ce(handlers *h, peer_rec *rec, fips_transport_id transpo
     uint32_t ts = (uint32_t)(s.elapsed.secs * 1000 + s.elapsed.nanos / 1000000);
     fips_writer w; fips_writer_init(&w, h->link_plain, sizeof h->link_plain);
     bool ok = fips_fmp_prepend_inner_header(ts, message, len, &w, NULL) == FIPS_OK &&
-        fipsd_dp_seal(h, rec, NULL, &s, h->link_plain, fips_writer_len(&w), false, transport, to, ce, session_send);
+        fipsd_dp_seal(h, rec, NULL, &s, h->link_plain, fips_writer_len(&w), false, transport, to, ce, session_send, 0);
     if (!ok) hs_mmp_link_unsent(h, rec, s.tag, s.counter);
     /* Reservations are burned even on backpressure. Never roll a nonce back. */
     fips_rekey_sealed_clear(&s);
