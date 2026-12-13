@@ -109,12 +109,17 @@ static bool leg_send(handlers *h, pending_leg *leg, const uint8_t *bytes, size_t
     if (ok) ++h->counters.frames_sent; else ++h->counters.send_failed;
     return ok;
 }
-/* ending: the failed leg's link while it is still registered, NULL once freed. */
+/* ending: the failed leg's link while it is still registered, NULL once freed.
+ * A dial toward a peer held meanwhile on another link lost only a way to
+ * reach it, not the peer: as upstream, whose dial-failure reflex drops it
+ * (note_dial_failure's connected guard) and whose leg reap only logs, the
+ * host is told nothing, so a linked peer is never announced HANDSHAKE_FAILED
+ * (nostrc-hllw3). */
 static void handshake_failed(handlers *h, const fips_node_addr *peer, const fips_link_id *ending)
 {
     ++h->counters.hs_failed;
     hs_peering_dial_failed(h, peer, ending);
-    hs_notice(h, FIPSD_NOTICE_HANDSHAKE_FAILED, peer, NULL, 0);
+    if (!hs_rec_find(h, peer)) hs_notice(h, FIPSD_NOTICE_HANDSHAKE_FAILED, peer, NULL, 0);
 }
 static void dial_lost(handlers *h, pending_leg *leg, bool timed_out)
 {
@@ -122,6 +127,21 @@ static void dial_lost(handlers *h, pending_leg *leg, bool timed_out)
     if (timed_out) ++h->counters.hs_timeouts;
     leg_free(h, leg);
     handshake_failed(h, &peer, NULL);
+}
+/* Upstream reap_leg: the dial's leg is past its handshake deadline. It is
+ * lost as any dial is; then, as upstream hold_lost_dial, a dial that raced a
+ * sibling and lost (its peer came up on another link meanwhile, typically by
+ * answering there first) leaves its address to the peer's path machine, by
+ * the dial's origin. A dial still connecting is not reaped here: upstream
+ * holds nothing for a pending connect that fails. */
+static void dial_reaped(handlers *h, pending_leg *leg)
+{
+    fips_node_addr peer = leg->expected.node_addr;
+    fips_transport_id transport = leg->transport;
+    fips_transport_addr addr = leg->addr;
+    fipsd_dial_origin origin = leg->origin;
+    dial_lost(h, leg, true);
+    hs_path_hold_lost_dial(h, &peer, transport, &addr, origin);
 }
 
 static bool dial_start(handlers *h, pending_leg *leg, fips_instant now)
@@ -180,6 +200,9 @@ static bool dial_open(handlers *h, pending_leg *leg)
 }
 
 bool hs_dial(handlers *h, const fips_peer_identity *peer, fips_transport_id transport, const fips_transport_addr *addr, bool configured)
+{ return hs_dial_from(h, peer, transport, addr, configured, FIPSD_DIAL_ADDRESSED); }
+bool hs_dial_from(handlers *h, const fips_peer_identity *peer, fips_transport_id transport, const fips_transport_addr *addr,
+                  bool configured, fipsd_dial_origin origin)
 {
     if (!memcmp(peer->node_addr.bytes, h->me.bytes, 16)) return false;
     /* Upstream OutboundConnect gate: before reserve, index allocation or DH. */
@@ -193,7 +216,8 @@ bool hs_dial(handlers *h, const fips_peer_identity *peer, fips_transport_id tran
     for (size_t i = 0; i < h->cfg.peer_capacity && !leg; ++i) if (!h->legs[i].used) leg = &h->legs[i];
     if (!leg) return false;
     memset(leg, 0, sizeof *leg);
-    leg->used = true; leg->configured = configured; leg->expected = *peer; leg->transport = transport; leg->addr = *addr;
+    leg->used = true; leg->configured = configured; leg->origin = origin;
+    leg->expected = *peer; leg->transport = transport; leg->addr = *addr;
     leg->started = hs_now(h);
     if (fipsd_peer_table_reserve(h->peers->table, transport, &leg->ticket) != FIPSD_ADMIT_OK) {
         FIPSD_WARN(HMOD, "dial refused by admission caps");
@@ -1044,7 +1068,7 @@ static bool msg2(handlers *h, fipsd_transport *t, const fips_transport_addr *fro
     if (!leg->hs_live || !dial) return false;
     fips_instant arrival_at = hs_now(h);
     if (dial->deadline.ops->compare(arrival_at, dial->deadline) >= 0) {
-        dial_lost(h, leg, true);
+        dial_reaped(h, leg); /* the poll's reap, met first by a late msg2 */
         return false;
     }
     fips_rekey_record record = {0};
@@ -1166,7 +1190,7 @@ bool hs_legs_poll(handlers *h, fips_instant now)
         if (!leg->used) continue;
         if (leg->feedback == HS_DIAL_RETIRED) {
             leg->settled = false; /* terminal output already freed the lease and carrier */
-            dial_lost(h, leg, true);
+            dial_reaped(h, leg);
         } else if (!leg->hs_live && leg->connect_deadline.ops->compare(now, leg->connect_deadline) >= 0) {
             dial_lost(h, leg, true);
         } else if (leg->feedback != HS_DIAL_IDLE) {
