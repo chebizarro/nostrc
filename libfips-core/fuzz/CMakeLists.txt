@@ -14,7 +14,6 @@ target_link_libraries(fips_fuzz_host PRIVATE fips_core)
 set_target_properties(fips_fuzz_host PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_host)
-apply_sanitizers(fips_fuzz_host)
 target_compile_options(fips_fuzz_host PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_host PRIVATE -fsanitize=fuzzer)
 
@@ -23,7 +22,6 @@ target_link_libraries(fips_fuzz_codec PRIVATE fips_core)
 set_target_properties(fips_fuzz_codec PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_codec)
-apply_sanitizers(fips_fuzz_codec)
 target_compile_options(fips_fuzz_codec PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_codec PRIVATE -fsanitize=fuzzer)
 
@@ -33,7 +31,6 @@ target_link_libraries(fips_fuzz_identity PRIVATE fips_core PkgConfig::FIPS_CORE_
 set_target_properties(fips_fuzz_identity PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_identity)
-apply_sanitizers(fips_fuzz_identity)
 target_compile_options(fips_fuzz_identity PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_identity PRIVATE -fsanitize=fuzzer)
 
@@ -43,7 +40,6 @@ target_link_libraries(fips_fuzz_aead PRIVATE fips_core)
 set_target_properties(fips_fuzz_aead PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_aead)
-apply_sanitizers(fips_fuzz_aead)
 target_compile_options(fips_fuzz_aead PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_aead PRIVATE -fsanitize=fuzzer)
 add_executable(fips_fuzz_coord fuzz_coord.c)
@@ -51,7 +47,6 @@ target_link_libraries(fips_fuzz_coord PRIVATE fips_core)
 set_target_properties(fips_fuzz_coord PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_coord)
-apply_sanitizers(fips_fuzz_coord)
 target_compile_options(fips_fuzz_coord PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_coord PRIVATE -fsanitize=fuzzer)
 # SessionDatagram body decoding, TTL hop rule and encode round trips (nostrc-82g9n.6).
@@ -60,7 +55,6 @@ target_link_libraries(fips_fuzz_link PRIVATE fips_core)
 set_target_properties(fips_fuzz_link PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_link)
-apply_sanitizers(fips_fuzz_link)
 target_compile_options(fips_fuzz_link PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_link PRIVATE -fsanitize=fuzzer)
 
@@ -70,7 +64,6 @@ target_link_libraries(fips_fuzz_fmp PRIVATE fips_core)
 set_target_properties(fips_fuzz_fmp PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_fmp)
-apply_sanitizers(fips_fuzz_fmp)
 target_compile_options(fips_fuzz_fmp PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_fmp PRIVATE -fsanitize=fuzzer)
 # STP signing preimage and TreeAnnounce Reader/Writer properties.
@@ -78,7 +71,6 @@ add_executable(fips_fuzz_stp fuzz_stp.c)
 target_link_libraries(fips_fuzz_stp PRIVATE fips_core)
 set_target_properties(fips_fuzz_stp PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_stp)
-apply_sanitizers(fips_fuzz_stp)
 target_compile_options(fips_fuzz_stp PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_stp PRIVATE -fsanitize=fuzzer)
 # Bloom raw/announce codecs and merge invariants (nostrc-82g9n.3).
@@ -86,7 +78,6 @@ add_executable(fips_fuzz_bloom fuzz_bloom.c)
 target_link_libraries(fips_fuzz_bloom PRIVATE fips_core)
 set_target_properties(fips_fuzz_bloom PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_bloom)
-apply_sanitizers(fips_fuzz_bloom)
 target_compile_options(fips_fuzz_bloom PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_bloom PRIVATE -fsanitize=fuzzer)
 
@@ -95,7 +86,6 @@ add_executable(fips_fuzz_fsp fuzz_fsp.c)
 target_link_libraries(fips_fuzz_fsp PRIVATE fips_core)
 set_target_properties(fips_fuzz_fsp PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_fsp)
-apply_sanitizers(fips_fuzz_fsp)
 target_compile_options(fips_fuzz_fsp PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_fsp PRIVATE -fsanitize=fuzzer)
 # Routing signal bodies (FSP prefix/type already dispatched).
@@ -103,7 +93,6 @@ add_executable(fips_fuzz_routing fuzz_routing.c)
 target_link_libraries(fips_fuzz_routing PRIVATE fips_core)
 set_target_properties(fips_fuzz_routing PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_routing)
-apply_sanitizers(fips_fuzz_routing)
 target_compile_options(fips_fuzz_routing PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_routing PRIVATE -fsanitize=fuzzer)
 # Both mesh lookup codecs and proof preimage bounds.
@@ -111,7 +100,6 @@ add_executable(fips_fuzz_lookup fuzz_lookup.c)
 target_link_libraries(fips_fuzz_lookup PRIVATE fips_core)
 set_target_properties(fips_fuzz_lookup PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_lookup)
-apply_sanitizers(fips_fuzz_lookup)
 target_compile_options(fips_fuzz_lookup PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_lookup PRIVATE -fsanitize=fuzzer)
 # IK/XK arbitrary handshake ingress and immutable read-on-Fork.
@@ -120,7 +108,6 @@ target_link_libraries(fips_fuzz_handshake PRIVATE fips_core PkgConfig::FIPS_CORE
 set_target_properties(fips_fuzz_handshake PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_handshake)
-apply_sanitizers(fips_fuzz_handshake)
 target_compile_options(fips_fuzz_handshake PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_handshake PRIVATE -fsanitize=fuzzer)
 
@@ -130,7 +117,6 @@ target_link_libraries(fips_fuzz_session PRIVATE fips_core)
 set_target_properties(fips_fuzz_session PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_session)
-apply_sanitizers(fips_fuzz_session)
 target_compile_options(fips_fuzz_session PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_session PRIVATE -fsanitize=fuzzer)
 
@@ -139,14 +125,12 @@ add_executable(fips_fuzz_probe fuzz_probe.c)
 target_link_libraries(fips_fuzz_probe PRIVATE fips_core)
 set_target_properties(fips_fuzz_probe PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_probe)
-apply_sanitizers(fips_fuzz_probe)
 target_compile_options(fips_fuzz_probe PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_probe PRIVATE -fsanitize=fuzzer)
 add_executable(fips_fuzz_mmp fuzz_mmp.c)
 target_link_libraries(fips_fuzz_mmp PRIVATE fips_core)
 set_target_properties(fips_fuzz_mmp PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_mmp)
-apply_sanitizers(fips_fuzz_mmp)
 target_compile_options(fips_fuzz_mmp PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_mmp PRIVATE -fsanitize=fuzzer)
 # Shared rekey event sequences; no production handshake profile is linked.
@@ -154,7 +138,6 @@ add_executable(fips_fuzz_rekey fuzz_rekey.c ../tests/fakes/rekey.c ../tests/fake
 target_link_libraries(fips_fuzz_rekey PRIVATE fips_core PkgConfig::FIPS_CORE_SODIUM)
 set_target_properties(fips_fuzz_rekey PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_rekey)
-apply_sanitizers(fips_fuzz_rekey)
 target_compile_options(fips_fuzz_rekey PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_rekey PRIVATE -fsanitize=fuzzer)
 
@@ -164,7 +147,6 @@ add_executable(fips_fuzz_rekey_profile fuzz_rekey_profile.c
 target_link_libraries(fips_fuzz_rekey_profile PRIVATE fips_core PkgConfig::FIPS_CORE_SODIUM)
 set_target_properties(fips_fuzz_rekey_profile PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_rekey_profile)
-apply_sanitizers(fips_fuzz_rekey_profile)
 target_compile_options(fips_fuzz_rekey_profile PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_rekey_profile PRIVATE -fsanitize=fuzzer)
 # All three multipath codecs, malformed extensions and canonical re-encoding.
@@ -172,7 +154,6 @@ add_executable(fips_fuzz_path fuzz_path.c)
 target_link_libraries(fips_fuzz_path PRIVATE fips_core)
 set_target_properties(fips_fuzz_path PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_path)
-apply_sanitizers(fips_fuzz_path)
 target_compile_options(fips_fuzz_path PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_path PRIVATE -fsanitize=fuzzer)
 
@@ -181,7 +162,6 @@ target_compile_definitions(fips_fuzz_settle PRIVATE FIPS_TEST_HOOKS)
 target_link_libraries(fips_fuzz_settle PRIVATE fips_core)
 set_target_properties(fips_fuzz_settle PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 apply_warnings(fips_fuzz_settle)
-apply_sanitizers(fips_fuzz_settle)
 target_compile_options(fips_fuzz_settle PRIVATE -fsanitize=fuzzer)
 target_link_options(fips_fuzz_settle PRIVATE -fsanitize=fuzzer)
 add_test(NAME FipsFuzzSettleRegression COMMAND fips_fuzz_settle -runs=1

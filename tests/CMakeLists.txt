@@ -11,25 +11,6 @@ enable_testing()
 # Directory-wide fallback timeout (seconds) so no test can run forever
 set_property(DIRECTORY PROPERTY TEST_TIMEOUT 90)
 
-# Sanitizer helper (Debug builds)
-function(apply_sanitizers target)
-  if (CMAKE_BUILD_TYPE STREQUAL "Debug")
-    if (GO_ENABLE_TSAN)
-      target_compile_options(${target} PRIVATE -fsanitize=thread)
-      target_link_options(${target} PRIVATE -fsanitize=thread)
-    else()
-      if (GO_ENABLE_ASAN)
-        target_compile_options(${target} PRIVATE -fsanitize=address)
-        target_link_options(${target} PRIVATE -fsanitize=address)
-      endif()
-      if (GO_ENABLE_UBSAN)
-        target_compile_options(${target} PRIVATE -fsanitize=undefined)
-        target_link_options(${target} PRIVATE -fsanitize=undefined)
-      endif()
-    endif()
-  endif()
-endfunction()
-
 # Find OpenSSL for hashing/crypto used by tests
 find_package(OpenSSL REQUIRED)
 if (OpenSSL_FOUND)
@@ -102,7 +83,6 @@ endif()
 add_executable(test_channel_incremental test_channel_incremental.c)
 target_include_directories(test_channel_incremental PRIVATE ${CMAKE_SOURCE_DIR}/libgo/include)
 target_link_libraries(test_channel_incremental PRIVATE libgo nostr pthread ${NSYNC_LIB})
-apply_sanitizers(test_channel_incremental)
 add_test(NAME GoChannelIncremental COMMAND test_channel_incremental)
 
 # New tests for event canonicalization and NIP-04 AEAD
@@ -113,7 +93,6 @@ if(TARGET nip04)
   add_executable(test_nip04_aead test_nip04_aead.c)
   target_link_libraries(test_nip04_aead PRIVATE nip04 libnostr ${NSYNC_LIB} nostr_json OpenSSL::SSL OpenSSL::Crypto PkgConfig::SECP256K1)
   target_include_directories(test_nip04_aead PRIVATE ${CMAKE_SOURCE_DIR}/nips/nip04/include)
-  apply_sanitizers(test_nip04_aead)
   add_test(NAME test_nip04_aead COMMAND test_nip04_aead)
   set_tests_properties(test_nip04_aead PROPERTIES TIMEOUT 20)
 endif()
@@ -158,37 +137,6 @@ target_link_libraries(test_event_priority PRIVATE libnostr ${NSYNC_LIB} nostr_js
 
 target_link_libraries(test_json_parse PRIVATE libnostr ${NSYNC_LIB} nostr_json OpenSSL::SSL OpenSSL::Crypto PkgConfig::SECP256K1)
 
-# Apply sanitizers to tests if enabled
-apply_sanitizers(test_nostr)
-apply_sanitizers(test_relay)
-apply_sanitizers(test_relay_shutdown)
-apply_sanitizers(test_pool_redial)
-apply_sanitizers(test_subscription_lifecycle)
-apply_sanitizers(test_subscription_backpressure)
-apply_sanitizers(test_subscription_backpressure_long)
-apply_sanitizers(test_subscription_blocking_depth)
-apply_sanitizers(test_relay_unsubscribe)
-apply_sanitizers(test_connection_shutdown_order)
-apply_sanitizers(test_connection_idle_writable)
-apply_sanitizers(test_connection_writable_rearm)
-apply_sanitizers(test_connection_tls_no_resumption)
-apply_sanitizers(test_connection_recv_drain)
-apply_sanitizers(test_envelope_parse)
-apply_sanitizers(test_json_event)
-apply_sanitizers(test_json_event_fuzzlite)
-apply_sanitizers(test_json_envelope)
-apply_sanitizers(test_envelope_fallback)
-apply_sanitizers(test_json_filter)
-apply_sanitizers(test_json_filter_tags)
-apply_sanitizers(test_json_filter_robust)
-apply_sanitizers(test_json_filter_fuzzlite)
-apply_sanitizers(test_json_int_array)
-apply_sanitizers(test_json_raw)
-apply_sanitizers(test_filters_move_semantics)
-apply_sanitizers(microbench_json)
-apply_sanitizers(test_event_canonical)
-apply_sanitizers(test_event_priority)
-apply_sanitizers(test_json_parse)
 
 # Register tests for CTest. Run with: `ctest --output-on-failure`
 add_test(NAME test_nostr COMMAND test_nostr)
@@ -286,7 +234,6 @@ add_executable(test_fuzz_filter_parse test_fuzz_filter_parse.c fuzz_filter_parse
 target_link_libraries(test_fuzz_filter_parse PRIVATE libnostr ${NSYNC_LIB} nostr_json OpenSSL::SSL OpenSSL::Crypto PkgConfig::SECP256K1)
 target_include_directories(test_fuzz_filter_parse PRIVATE ${SECP256K1_INCLUDE_DIRS})
 target_link_directories(test_fuzz_filter_parse PRIVATE ${SECP256K1_LIBRARY_DIRS})
-apply_sanitizers(test_fuzz_filter_parse)
 add_test(NAME test_fuzz_filter_parse COMMAND test_fuzz_filter_parse
   ${CMAKE_SOURCE_DIR}/tests/fuzz_seeds/filters/good_minimal.json
   ${CMAKE_SOURCE_DIR}/tests/fuzz_seeds/filters/fallback_duplicate_explicit_tag.json
@@ -308,7 +255,6 @@ add_executable(test_envelope test_envelope.c)
 target_link_libraries(test_envelope PRIVATE nostr_internal_test ${NSYNC_LIB} OpenSSL::SSL OpenSSL::Crypto PkgConfig::SECP256K1)
 target_include_directories(test_envelope PRIVATE ${SECP256K1_INCLUDE_DIRS})
 target_link_directories(test_envelope PRIVATE ${SECP256K1_LIBRARY_DIRS})
-apply_sanitizers(test_envelope)
 add_test(NAME test_envelope COMMAND test_envelope)
 set_tests_properties(test_envelope PROPERTIES TIMEOUT 60)
 
@@ -319,7 +265,6 @@ add_executable(test_fuzz_envelope_roundtrip fuzz_envelope_deserialize.c fuzz_dri
 target_link_libraries(test_fuzz_envelope_roundtrip PRIVATE libnostr ${NSYNC_LIB} nostr_json OpenSSL::SSL OpenSSL::Crypto PkgConfig::SECP256K1)
 target_include_directories(test_fuzz_envelope_roundtrip PRIVATE ${SECP256K1_INCLUDE_DIRS})
 target_link_directories(test_fuzz_envelope_roundtrip PRIVATE ${SECP256K1_LIBRARY_DIRS})
-apply_sanitizers(test_fuzz_envelope_roundtrip)
 add_test(NAME test_fuzz_envelope_roundtrip COMMAND test_fuzz_envelope_roundtrip
   ${CMAKE_SOURCE_DIR}/tests/fuzz_seeds/envelopes)
 if(COMMAND nostrc_describe_test)
@@ -560,7 +505,6 @@ endif() # _gnostr_test_app_available
 # Test: Channel operations
 add_executable(test_concurrency_channels test_concurrency_channels.c)
 target_link_libraries(test_concurrency_channels PRIVATE libgo nostr pthread)
-apply_sanitizers(test_concurrency_channels)
 add_test(NAME concurrency_channels COMMAND test_concurrency_channels)
 set_tests_properties(concurrency_channels PROPERTIES
   TIMEOUT 30
@@ -570,7 +514,6 @@ set_tests_properties(concurrency_channels PROPERTIES
 # Test: Subscription shutdown invariants
 add_executable(test_concurrency_subscription_shutdown test_concurrency_subscription_shutdown.c)
 target_link_libraries(test_concurrency_subscription_shutdown PRIVATE libgo nostr pthread)
-apply_sanitizers(test_concurrency_subscription_shutdown)
 add_test(NAME concurrency_subscription_shutdown COMMAND test_concurrency_subscription_shutdown)
 set_tests_properties(concurrency_subscription_shutdown PROPERTIES
   TIMEOUT 60
@@ -611,7 +554,6 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0)
 add_executable(test_glib_async_integration test_glib_async_integration.c)
 target_link_libraries(test_glib_async_integration PRIVATE libgo nostr pthread PkgConfig::GLIB)
-apply_sanitizers(test_glib_async_integration)
 add_test(NAME glib_async_integration COMMAND test_glib_async_integration)
 set_tests_properties(glib_async_integration PROPERTIES
   TIMEOUT 5
@@ -621,7 +563,6 @@ set_tests_properties(glib_async_integration PROPERTIES
 # Test: Profile fetch simulation (simulates real profile fetch scenario)
 add_executable(test_profile_fetch_simulation test_profile_fetch_simulation.c)
 target_link_libraries(test_profile_fetch_simulation PRIVATE libgo nostr pthread PkgConfig::GLIB)
-apply_sanitizers(test_profile_fetch_simulation)
 add_test(NAME profile_fetch_simulation COMMAND test_profile_fetch_simulation)
 set_tests_properties(profile_fetch_simulation PROPERTIES
   TIMEOUT 60
@@ -632,7 +573,6 @@ set_tests_properties(profile_fetch_simulation PROPERTIES
 # Test: Profile fetch stress test (monitors thread leaks)
 add_executable(test_profile_fetch_stress test_profile_fetch_stress.c)
 target_link_libraries(test_profile_fetch_stress PRIVATE libgo nostr pthread PkgConfig::GLIB)
-apply_sanitizers(test_profile_fetch_stress)
 add_test(NAME profile_fetch_stress COMMAND test_profile_fetch_stress)
 set_tests_properties(profile_fetch_stress PROPERTIES
   TIMEOUT 120
@@ -644,5 +584,4 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/TestInventory.cmake")
 
 add_executable(test_url_normalize test_url_normalize.c)
 target_link_libraries(test_url_normalize PRIVATE nostr_internal_test)
-apply_sanitizers(test_url_normalize)
 add_test(NAME url_normalize COMMAND test_url_normalize)

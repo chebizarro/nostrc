@@ -1,0 +1,48 @@
+# Apply the GO_ENABLE_* policy once before creating targets. The workspace
+# includes this at the root; independent library builds use the same policy.
+include_guard(DIRECTORY)
+
+option(GO_ENABLE_ASAN "Enable AddressSanitizer" OFF)
+option(GO_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)
+option(GO_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+
+# Use the compiler driver to select its runtime, not explicit -lasan/-ltsan.
+# Preserve the TSan compile/link flags from nostrc-85vxz (including Debug -O2).
+if (GO_ENABLE_TSAN)
+  if (CMAKE_BUILD_TYPE STREQUAL "Debug")
+    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer -O2)
+  else()
+    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+  endif()
+  add_link_options(-fsanitize=thread)
+  set(CMAKE_EXE_LINKER_FLAGS_DEBUG "${CMAKE_EXE_LINKER_FLAGS_DEBUG} -fsanitize=thread")
+  set(CMAKE_SHARED_LINKER_FLAGS_DEBUG "${CMAKE_SHARED_LINKER_FLAGS_DEBUG} -fsanitize=thread")
+  set(CMAKE_MODULE_LINKER_FLAGS_DEBUG "${CMAKE_MODULE_LINKER_FLAGS_DEBUG} -fsanitize=thread")
+  set(CMAKE_C_STANDARD_LIBRARIES "${CMAKE_C_STANDARD_LIBRARIES} -fsanitize=thread")
+  # Also set for single-config generators
+  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=thread")
+  set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fsanitize=thread")
+  set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -fsanitize=thread")
+else()
+  set(_nostrc_sanitizers "")
+  if (GO_ENABLE_ASAN)
+    list(APPEND _nostrc_sanitizers address)
+  endif()
+  if (GO_ENABLE_UBSAN)
+    list(APPEND _nostrc_sanitizers undefined)
+  endif()
+
+  foreach(_san IN LISTS _nostrc_sanitizers)
+    set(_flags -fsanitize=${_san})
+    if (_san STREQUAL "address")
+      list(APPEND _flags -fno-omit-frame-pointer)
+    endif()
+    if (CMAKE_BUILD_TYPE STREQUAL "Debug")
+      list(APPEND _flags -O2)
+    endif()
+    add_compile_options(${_flags})
+    add_link_options(-fsanitize=${_san})
+  endforeach()
+  unset(_nostrc_sanitizers)
+  unset(_flags)
+endif()

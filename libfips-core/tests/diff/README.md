@@ -29,7 +29,8 @@ workflow edits are needed. This does not qualify a sans-IO core for threading.
 For warnings-as-errors and combined ASan/UBSan, configure Debug with
 `-DGO_WARNINGS_AS_ERRORS=ON -DGO_ENABLE_ASAN=ON -DGO_ENABLE_UBSAN=ON`, then build
 FIPS targets and run `ctest --test-dir /absolute/build -R '^Fips' -V`.
-The runner uses the shared `apply_warnings`/`apply_sanitizers` helpers.
+The runner inherits the root sanitizer options and uses the shared
+`apply_warnings` helper. Sanitizer options also apply in non-Debug builds.
 On macOS, use `ASAN_OPTIONS=detect_leaks=0:strict_string_checks=1:halt_on_error=1`
 (the platform does not support LeakSanitizer) and
 `UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`, as in existing FIPS CI.

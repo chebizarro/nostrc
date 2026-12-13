@@ -69,7 +69,6 @@ if(GO_ENABLE_TSAN)
   # (src/noise/aead_primitive.c, nostrc-u19cz.16).
   target_compile_definitions(fips_core PRIVATE FIPS_AEAD_TSAN_ANNOTATE=1)
 else()
-  apply_sanitizers(fips_core)
 endif()
 
 set(FIPS_CORE_PC_STATIC_CFLAGS "")

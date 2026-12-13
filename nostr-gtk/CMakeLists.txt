@@ -197,7 +197,6 @@ target_link_libraries(gn_content_parser
     nostr_gobject
     PkgConfig::JSON_GLIB)
 set_target_properties(gn_content_parser PROPERTIES POSITION_INDEPENDENT_CODE ON)
-apply_sanitizers(gn_content_parser)
 
 # Standalone builds link installed libraries; the in-tree helper (root
 # CMakeLists.txt) only changes how sibling archives are linked.
@@ -221,7 +220,6 @@ nostrc_link_archives(gn_issue_model PUBLIC nip34)
 target_compile_definitions(gn_issue_model PRIVATE
   NOSTR_GTK_LOCALEDIR="${CMAKE_INSTALL_FULL_LOCALEDIR}")
 set_target_properties(gn_issue_model PROPERTIES POSITION_INDEPENDENT_CODE ON)
-apply_sanitizers(gn_issue_model)
 
 # ── Portable library target ─────────────────────────────────────────
 add_library(nostr_gtk_portable SHARED ${NOSTR_GTK_PORTABLE_SOURCES}
@@ -280,7 +278,6 @@ target_compile_definitions(nostr_gtk_portable PRIVATE
   GDK_VERSION_MAX_ALLOWED=GDK_VERSION_4_6
   GTK_VERSION_MIN_REQUIRED=GDK_VERSION_4_6
   GTK_VERSION_MAX_ALLOWED=GDK_VERSION_4_6)
-apply_sanitizers(nostr_gtk_portable)
 add_library(NostrGtk::Portable ALIAS nostr_gtk_portable)
 if (TARGET nostr-gtk-i18n)
   add_dependencies(nostr_gtk_portable nostr-gtk-i18n)
@@ -356,7 +353,6 @@ if(_nostr_gtk_type STREQUAL "SHARED_LIBRARY" AND NOT APPLE AND NOT WIN32)
 endif()
 
 # Inherit sanitizer flags from root CMakeLists.txt
-apply_sanitizers(nostr_gtk)
 
 # Ensure blueprints are compiled before the library
 if(BLUEPRINT_COMPILER)

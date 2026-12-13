@@ -166,9 +166,6 @@ else()
 endif()
 
 # Sanitizer support
-if(COMMAND apply_sanitizers)
-  apply_sanitizers(hanami)
-endif()
 
 # --- pkg-config ---
 
@@ -205,9 +202,6 @@ if(BUILD_TESTING)
     LABELS "libhanami;types;unit"
   )
 
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test-hanami-types)
-  endif()
 
   add_executable(test-hanami-index tests/test_hanami_index.c)
   target_compile_features(test-hanami-index PRIVATE c_std_11)
@@ -218,9 +212,6 @@ if(BUILD_TESTING)
     LABELS "libhanami;index;unit"
   )
 
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test-hanami-index)
-  endif()
 
   add_executable(test-hanami-odb-backend tests/test_hanami_odb_backend.c)
   target_compile_features(test-hanami-odb-backend PRIVATE c_std_11)
@@ -231,9 +222,6 @@ if(BUILD_TESTING)
     LABELS "libhanami;odb;unit"
   )
 
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test-hanami-odb-backend)
-  endif()
 
   add_executable(test-hanami-nostr tests/test_hanami_nostr.c)
   target_compile_features(test-hanami-nostr PRIVATE c_std_11)
@@ -244,9 +232,6 @@ if(BUILD_TESTING)
     LABELS "libhanami;nostr;unit"
   )
 
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test-hanami-nostr)
-  endif()
 
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   find_package(CURL REQUIRED)
@@ -259,9 +244,6 @@ if(BUILD_TESTING)
             $<TARGET_FILE:test_hanami_sealed_roundtrip>)
   set_tests_properties(test_hanami_sealed_roundtrip PROPERTIES
     TIMEOUT 180 LABELS "libhanami;sealed;integration")
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test_hanami_sealed_roundtrip)
-  endif()
   add_executable(test-hanami-clone tests/test_hanami_clone.c)
   target_compile_options(test-hanami-clone PRIVATE -Wall -Wextra -UNDEBUG)
   target_link_libraries(test-hanami-clone PRIVATE hanami nostr nip34
@@ -272,9 +254,6 @@ if(BUILD_TESTING)
             relayfail outbox unreachable)
   set_tests_properties(test-hanami-clone PROPERTIES
     TIMEOUT 180 LABELS "libhanami;clone;integration")
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test-hanami-clone)
-  endif()
   add_executable(test-hanami-nostr-protocol tests/test_hanami_nostr_protocol.c)
   target_link_libraries(test-hanami-nostr-protocol PRIVATE hanami nostr nip34)
   add_test(NAME test-hanami-nostr-protocol
@@ -282,9 +261,6 @@ if(BUILD_TESTING)
             $<TARGET_FILE:test-hanami-nostr-protocol>)
   set_tests_properties(test-hanami-nostr-protocol PROPERTIES
     TIMEOUT 90 LABELS "libhanami;nostr;integration")
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test-hanami-nostr-protocol)
-  endif()
 
   add_executable(test-hanami-grasp-workflow tests/test_hanami_grasp_workflow.c)
   target_compile_options(test-hanami-grasp-workflow PRIVATE -Wall -Wextra -UNDEBUG)
@@ -294,9 +270,6 @@ if(BUILD_TESTING)
             $<TARGET_FILE:test-hanami-grasp-workflow>)
   set_tests_properties(test-hanami-grasp-workflow PROPERTIES
     TIMEOUT 180 LABELS "libhanami;grasp;integration")
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test-hanami-grasp-workflow)
-  endif()
 
   add_executable(test-hanami-grasp-fetch-workflow tests/test_hanami_grasp_fetch_workflow.c)
   target_compile_options(test-hanami-grasp-fetch-workflow PRIVATE -Wall -Wextra -UNDEBUG)
@@ -306,9 +279,6 @@ if(BUILD_TESTING)
             $<TARGET_FILE:test-hanami-grasp-fetch-workflow>)
   set_tests_properties(test-hanami-grasp-fetch-workflow PROPERTIES
     TIMEOUT 300 LABELS "libhanami;grasp;integration")
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test-hanami-grasp-fetch-workflow)
-  endif()
 
   add_executable(test-hanami-refdb-backend tests/test_hanami_refdb_backend.c)
   target_compile_features(test-hanami-refdb-backend PRIVATE c_std_11)
@@ -321,9 +291,6 @@ if(BUILD_TESTING)
     LABELS "libhanami;refdb;unit"
   )
 
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test-hanami-refdb-backend)
-  endif()
 
   add_executable(test-hanami-refdb-acceptance tests/test_hanami_refdb_acceptance.c)
   target_compile_options(test-hanami-refdb-acceptance PRIVATE -Wall -Wextra -UNDEBUG)
@@ -333,9 +300,6 @@ if(BUILD_TESTING)
             $<TARGET_FILE:test-hanami-refdb-acceptance> refdb-acceptance)
   set_tests_properties(test-hanami-refdb-acceptance PROPERTIES
     TIMEOUT 30 LABELS "libhanami;refdb;integration")
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test-hanami-refdb-acceptance)
-  endif()
 
   add_executable(test-hanami-transport tests/test_hanami_transport.c)
   target_compile_features(test-hanami-transport PRIVATE c_std_11)
@@ -346,9 +310,6 @@ if(BUILD_TESTING)
     LABELS "libhanami;transport;unit"
   )
 
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test-hanami-transport)
-  endif()
 
   add_executable(test-hanami-config tests/test_hanami_config.c)
   target_compile_features(test-hanami-config PRIVATE c_std_11)
@@ -359,9 +320,6 @@ if(BUILD_TESTING)
     LABELS "libhanami;config;unit"
   )
 
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test-hanami-config)
-  endif()
 
   add_executable(test-hanami-integration tests/test_hanami_integration.c)
   target_include_directories(test-hanami-integration PRIVATE "${HANAMI_VERSION_HEADER_DIR}")
@@ -375,9 +333,6 @@ if(BUILD_TESTING)
     LABELS "libhanami;integration"
   )
 
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test-hanami-integration)
-  endif()
 
   add_executable(test-hanami-grasp tests/test_hanami_grasp.c)
   target_compile_features(test-hanami-grasp PRIVATE c_std_11)
@@ -388,7 +343,4 @@ if(BUILD_TESTING)
     LABELS "libhanami;grasp;unit"
   )
 
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test-hanami-grasp)
-  endif()
 endif()

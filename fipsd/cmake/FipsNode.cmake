@@ -44,7 +44,6 @@ function(fipsnode_common target)
   target_include_directories(${target} PRIVATE "${fipsnode_VERSION_HEADER_DIR}")
   target_link_libraries(${target} PRIVATE fipsd_lib)
   apply_warnings(${target})
-  apply_sanitizers(${target})
 endfunction()
 
 # libnostr's JSON backend (libjson/src/json.c), compiled into libfipsnode.
@@ -64,7 +63,6 @@ if(NOT WIN32)
   target_compile_definitions(fipsnode_json PRIVATE NOSTR_JSON_STATIC_DEFINE
     "$<TARGET_PROPERTY:nostr_json,COMPILE_DEFINITIONS>")
   target_compile_options(fipsnode_json PRIVATE "$<TARGET_PROPERTY:nostr_json,COMPILE_OPTIONS>")
-  apply_sanitizers(fipsnode_json)
 endif()
 
 # ---- shared ----

@@ -335,7 +335,6 @@ endforeach()
 nostrc_link_archives(nostr_gobject ${_LINK_VIS} ${_nostr_gobject_archives})
 
 # Inherit sanitizer flags from root CMakeLists.txt
-apply_sanitizers(nostr_gobject)
 
 # Executable consumers supply the archives intentionally omitted from the ELF
 # shared runtime. Keep nostr_gobject's existing transitive interface intact;
@@ -345,7 +344,6 @@ add_library(nostrc::gobject_executable ALIAS nostr_gobject_executable)
 target_link_libraries(nostr_gobject_executable INTERFACE nostr_gobject)
 add_executable(nostr_gobject_link_contract EXCLUDE_FROM_ALL link_contract.c)
 target_link_libraries(nostr_gobject_link_contract PRIVATE nostrc::gobject_executable)
-apply_sanitizers(nostr_gobject_link_contract)
 
 # Like marmot-build-tree.pc, this is deliberately never installed. Exact target
 # artifacts bind consumers to this tree, not a same-named system installation.
@@ -414,7 +412,6 @@ if(BUILD_TESTING)
     if(_test STREQUAL "mute_list_compat")
       target_link_libraries(test_nostr_gobject_${_test} PRIVATE PkgConfig::LIST_TEST_SOUP)
     endif()
-    apply_sanitizers(test_nostr_gobject_${_test})
     add_test(NAME test_nostr_gobject_${_test} COMMAND test_nostr_gobject_${_test})
     set_tests_properties(test_nostr_gobject_${_test} PROPERTIES TIMEOUT 30)
   endforeach()
@@ -634,7 +631,6 @@ if(BUILD_TESTING)
   add_executable(test_nostr_gobject_vault tests/test_vault.c)
   target_link_libraries(test_nostr_gobject_vault PRIVATE nostr_gobject)
   target_compile_options(test_nostr_gobject_vault PRIVATE -Wall -Wextra -Werror)
-  apply_sanitizers(test_nostr_gobject_vault)
   add_test(NAME test_nostr_gobject_vault COMMAND test_nostr_gobject_vault)
   set_tests_properties(test_nostr_gobject_vault PROPERTIES
     TIMEOUT 30 LABELS "nostr-gobject;libvault;unit"
@@ -643,7 +639,6 @@ if(BUILD_TESTING)
   if(TARGET PkgConfig::BLOSSOM_TEST_SOUP)
     add_executable(test_nostr_gobject_blossom tests/test_blossom_client.c)
     target_link_libraries(test_nostr_gobject_blossom PRIVATE nostr_gobject nostrc::bud02 PkgConfig::BLOSSOM_TEST_SOUP)
-    apply_sanitizers(test_nostr_gobject_blossom)
     add_test(NAME test_nostr_gobject_blossom COMMAND test_nostr_gobject_blossom)
     set_tests_properties(test_nostr_gobject_blossom PROPERTIES TIMEOUT 30 LABELS "nostr-gobject;integration")
   else()

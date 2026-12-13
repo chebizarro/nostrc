@@ -28,9 +28,6 @@ declare_component_version(bud02 0 1 1)
 set_target_properties(bud02 PROPERTIES
   COMPONENT_VERSION_HEADER_INSTALL_DIR "${CMAKE_INSTALL_INCLUDEDIR}/nostr/bud02")
 apply_versioning(bud02)
-if(COMMAND apply_sanitizers)
-  apply_sanitizers(bud02)
-endif()
 
 configure_file(bud02.pc.in bud02.pc @ONLY)
 install(TARGETS bud02
@@ -50,7 +47,4 @@ if(BUILD_TESTING)
   target_link_libraries(test-bud02-auth PRIVATE nostrc::bud02)
   add_test(NAME test-bud02-auth COMMAND test-bud02-auth)
   set_tests_properties(test-bud02-auth PROPERTIES TIMEOUT 30 LABELS "bud02;unit")
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test-bud02-auth)
-  endif()
 endif()

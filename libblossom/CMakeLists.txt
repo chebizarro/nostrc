@@ -37,9 +37,6 @@ declare_component_version(blossom 0 3 2)
 set_target_properties(blossom PROPERTIES
   COMPONENT_VERSION_HEADER_INSTALL_DIR "${CMAKE_INSTALL_INCLUDEDIR}/blossom")
 apply_versioning(blossom)
-if(COMMAND apply_sanitizers)
-  apply_sanitizers(blossom)
-endif()
 # libnostrgo.pc names nsync but older installations omit its nonstandard
 # system search directory. Preserve the resolved external dependency location;
 # vendored nsync installs alongside our own libraries and needs no extra path.
@@ -72,9 +69,6 @@ if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_executable(blossom-transport-driver tests/transport_driver.c)
   target_link_libraries(blossom-transport-driver PRIVATE nostrc::blossom nostrc::bud02 OpenSSL::Crypto)
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(blossom-transport-driver)
-  endif()
   add_test(NAME test-blossom-transport COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_transport.py $<TARGET_FILE:blossom-transport-driver>)
   set_tests_properties(test-blossom-transport PROPERTIES TIMEOUT 120 LABELS "libblossom;integration")
@@ -89,8 +83,5 @@ if(BUILD_TESTING)
     target_link_libraries(test-blossom-${name} PRIVATE nostrc::blossom nostrc::bud02 OpenSSL::Crypto Threads::Threads)
     add_test(NAME test-blossom-${name} COMMAND test-blossom-${name})
     set_tests_properties(test-blossom-${name} PROPERTIES TIMEOUT 90 LABELS "libblossom;unit")
-    if(COMMAND apply_sanitizers)
-      apply_sanitizers(test-blossom-${name})
-    endif()
   endforeach()
 endif()

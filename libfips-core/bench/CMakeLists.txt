@@ -8,7 +8,6 @@ foreach(bench IN ITEMS noise_aead routing_next_hop coord_cache transport_addr st
   set_target_properties(fips_bench_${bench} PROPERTIES
     C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
   apply_warnings(fips_bench_${bench})
-  apply_sanitizers(fips_bench_${bench})
 endforeach()
 add_custom_target(fips_benches DEPENDS fips_bench_noise_aead
   fips_bench_routing_next_hop fips_bench_coord_cache fips_bench_transport_addr
