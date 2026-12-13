@@ -91,6 +91,12 @@ int fipsd_udp_recv_batch(udp_rx *, gof_socket_t);
  * default. Replace it only while no transport sends. */
 extern int (*fipsd_udp_sendmmsg)(gof_socket_t, struct mmsghdr *, unsigned, int flags);
 #endif
+/* Test seam: one datagram send (send_frame, and send_batch off Linux),
+ * gof_sendmsg by default. Replace it only while no transport sends. */
+extern ssize_t (*fipsd_udp_sendmsg)(gof_socket_t, const struct msghdr *, int flags, int timeout_ms);
+/* A zero-timeout send's errno meaning the socket lacks send-buffer space now
+ * (udp.c; libgo reports it as ETIMEDOUT). */
+bool fipsd_udp_would_block(int error);
 /* Lifecycle calls hold the channel gate, never a scheduler-blocking mutex. */
 udp_socket *fipsd_udp_socket_open(udp_instance *, const fipsd_udp_endpoint *,
     const fipsd_udp_endpoint *remote, uint64_t, fips_link_direction);

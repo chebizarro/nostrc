@@ -50,6 +50,8 @@ typedef struct fipsd_transport_frame {
     const uint8_t *bytes;
     size_t len;
 } fipsd_transport_frame;
+/* send_batch's rc for a frame it handed back unsent (see send_batch). */
+#define FIPSD_TRANSPORT_SEND_DEFERRED 1
 struct fipsd_netmon_event;
 struct fips_node_addr;
 typedef struct fipsd_transport_ops {
@@ -105,18 +107,25 @@ typedef struct fipsd_transport_ops {
      * none), and fipsd_transport_send_lane falls back to send. */
     int (*send_lane)(fipsd_transport *, fipsd_transport_lane, const fips_transport_addr *,
                      const uint8_t *, size_t);
-    /* Optional (nostrc-u19cz.3): true when send(to) may run on any OS thread,
-     * concurrently with the dispatcher and other senders, and returns without
-     * parking or waiting on name resolution. Crypto workers then send sealed
-     * data-lane frames to `to` themselves. NULL: dispatcher-only sends. */
+    /* Optional (nostrc-u19cz.3): true when sends to `to` through
+     * fipsd_transport_send_batch (send_batch, else send) may run on any OS
+     * thread, concurrently with the dispatcher and other senders, and return
+     * without parking or waiting on name resolution. Crypto workers then send
+     * sealed data-lane frames to `to` themselves. A transport whose send may
+     * park its fiber (UDP on a full socket buffer, nostrc-6onh5) supplies a
+     * send_batch that does not. NULL: dispatcher-only sends. */
     bool (*send_concurrent)(const fipsd_transport *, const fips_transport_addr *to);
     /* Optional (nostrc-u19cz.4): n data-lane sends with send's contract, in
      * order, as n send calls would make them, in fewer syscalls (Linux UDP:
-     * sendmmsg, and UDP GSO for runs of equal-size datagrams). rc[i] is frame
-     * i's send result (0 or -1); one frame's failure never skips the frames
-     * after it. Returns how many were sent. Thread rules are send's for each
-     * frame's `to` (see send_concurrent). NULL: fipsd_transport_send_batch
-     * makes the n sends. */
+     * sendmmsg, and UDP GSO for runs of equal-size datagrams), except that it
+     * never parks. rc[i] is frame i's send result: 0, -1, or
+     * FIPSD_TRANSPORT_SEND_DEFERRED; one frame's failure never skips the
+     * frames after it. A frame the transport cannot take now without parking
+     * (a full socket buffer) and every later frame of the call are deferred:
+     * neither sent nor failed, for the caller to send again from a context
+     * that may park (the dispatcher's send), in order. Returns how many were
+     * sent. Thread rules are send's for each frame's `to` (see
+     * send_concurrent). NULL: fipsd_transport_send_batch makes the n sends. */
     size_t (*send_batch)(fipsd_transport *, const fipsd_transport_frame *, size_t n, int *rc);
     /* Optional: 0 when send_lane(lane, to) would currently accept a frame,
      * -1 when it would refuse one as full, accounted as that refusal. The node

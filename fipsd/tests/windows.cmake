@@ -250,3 +250,11 @@ endforeach()
 
 # libfipsnode, the embedded node library (nostrc-n64iq.7/.8).
 include("${CMAKE_CURRENT_LIST_DIR}/fipsnode.cmake")
+
+# A full UDP send buffer holds sends, never drops them (nostrc-6onh5): the
+# seam cases, including WSAEWOULDBLOCK and an aborted pending overlapped send.
+fipsd_unit_test(fipsd_udp_backpressure_test test_udp_backpressure.c)
+add_dependencies(fipsd_tests fipsd_udp_backpressure_test)
+add_test(NAME FipsdUdpBackpressureTest COMMAND fipsd_udp_backpressure_test)
+set_tests_properties(FipsdUdpBackpressureTest PROPERTIES TIMEOUT 60 LABELS "fips;transport" ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdUdpBackpressureTest OWNER fipsd TARGETS fipsd_udp_backpressure_test)

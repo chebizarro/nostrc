@@ -528,6 +528,18 @@ add_dependencies(fipsd_tests fipsd_udp_test)
 add_test(NAME FipsdUdpTest COMMAND fipsd_udp_test)
 set_tests_properties(FipsdUdpTest PROPERTIES TIMEOUT 60 LABELS "fips;transport" ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdUdpTest OWNER fipsd TARGETS fipsd_udp_test)
+# A full UDP send buffer holds sends, never drops them (nostrc-6onh5): the
+# seam cases everywhere; a real full SO_SNDBUF (sch_plug on lo in a private
+# network namespace) as root on Linux, 77 otherwise.
+fipsd_unit_test(fipsd_udp_backpressure_test test_udp_backpressure.c)
+add_dependencies(fipsd_tests fipsd_udp_backpressure_test)
+add_test(NAME FipsdUdpBackpressureTest COMMAND fipsd_udp_backpressure_test)
+add_test(NAME FipsdUdpSndbufPrivilegedTest COMMAND fipsd_udp_backpressure_test --kernel)
+set_tests_properties(FipsdUdpBackpressureTest PROPERTIES TIMEOUT 60 LABELS "fips;transport" ENVIRONMENT "FIPSD_WORKERS=2")
+set_tests_properties(FipsdUdpSndbufPrivilegedTest PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+  LABELS "fips;transport;privileged" ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdUdpBackpressureTest OWNER fipsd TARGETS fipsd_udp_backpressure_test)
+nostrc_describe_test(FipsdUdpSndbufPrivilegedTest OWNER fipsd TARGETS fipsd_udp_backpressure_test)
 
 # Preserve shared probe sessions; retry only RTT-only no_echo (or, where a sample is
 # required, a loopback quantized echo, UPSTREAM.md I-5), not other failures.

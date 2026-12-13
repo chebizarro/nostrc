@@ -77,6 +77,35 @@ static udp_socket *lease(udp_instance *u, const fips_transport_addr *to, fipsd_u
     udp_mu_unlock(&u->mu);
     return s;
 }
+/* Test seam: one datagram send, gof_sendmsg by default. Replace it only
+ * while no transport sends. */
+static ssize_t sendmsg_gof(gof_socket_t fd, const struct msghdr *m, int flags, int timeout_ms)
+{ return gof_sendmsg(fd, m, flags, timeout_ms); }
+ssize_t (*fipsd_udp_sendmsg)(gof_socket_t, const struct msghdr *, int, int) = sendmsg_gof;
+/* A zero-timeout send's answer that the socket could not take the datagram
+ * now for want of send-buffer space (upstream is_send_backpressure's
+ * WouldBlock). libgo reports such a send as its deadline expiring, ETIMEDOUT:
+ * POSIX after EAGAIN (io.c wait_message_ready), Windows for an overlapped
+ * send that pended and was aborted (io_win32.c run_op). EAGAIN/EWOULDBLOCK
+ * (Winsock's WSAEWOULDBLOCK) are the raw refusal, as a synchronous Winsock
+ * failure or the send seams give it. ENOBUFS/ENOMEM are not: no readiness
+ * event announces their end, so a sender could only spin or sleep on them
+ * (upstream's encrypt workers do); they fail the frame, as upstream's
+ * send_to path does. */
+bool fipsd_udp_would_block(int error)
+{
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+    if (error == EWOULDBLOCK) return true;
+#endif
+    return error == EAGAIN || error == ETIMEDOUT;
+}
+/* Upstream AsyncUdpSocket::send_to: a full send buffer parks the sender until
+ * the socket is writable (POSIX readiness; on Windows the overlapped send
+ * pends until the stack takes the datagram), never drops the datagram. That
+ * park waits only on this host's own transmit path, never on a peer reading,
+ * so it cannot join a cross-node wait cycle (nostrc-gptnw), and it is
+ * cancelled by close (fipsd_udp_socket_close) and scheduler stop. Only a
+ * fiber parks: a plain thread's send stays one zero-timeout attempt. */
 static int send_frame(fipsd_transport *t, const fips_transport_addr *to, const uint8_t *bytes, size_t len)
 {
     udp_instance *u = t->user;
@@ -93,16 +122,29 @@ static int send_frame(fipsd_transport *t, const fips_transport_addr *to, const u
         m.msg_controllen = fipsd_udp_source_control(control.data, sizeof control.data, &source);
         if (m.msg_controllen) m.msg_control = control.data;
     }
-    /* Datagram backpressure is a send failure, not an unbounded dispatcher
-     * stall. All bytes remain borrowed only through this single sendmsg. */
+    /* All bytes remain borrowed only through these sendmsg calls. */
     FIPSD_PERF_BEGIN(send_start);
-    ssize_t n = gof_sendmsg(s->fd, &m, 0, 0);
+    ssize_t n = fipsd_udp_sendmsg(s->fd, &m, 0, 0);
+    if (n < 0 && fipsd_udp_would_block(fipsd_io_errno()) && gof_in_fiber()) {
+        atomic_fetch_add(&u->shared.diagnostics.send_parked, 1);
+        FIPSD_PERF_EVENT(UDP_SEND_BACKPRESSURE, 1);
+        n = fipsd_udp_sendmsg(s->fd, &m, 0, -1);
+    }
     FIPSD_PERF_END(send_start, UDP_SEND);
     FIPSD_PERF_EVENT(UDP_SEND_CONNECTED, n == (ssize_t)len && s->connected ? 1 : 0);
     FIPSD_PERF_EVENT(UDP_SEND_WILDCARD, n == (ssize_t)len && !s->connected ? 1 : 0);
     fipsd_udp_socket_release(s);
     if (n != (ssize_t)len) { fipsd_transport_stats_error(&u->shared.stats, true); return -1; }
     fipsd_transport_stats_sent(&u->shared.stats, len); return 0;
+}
+/* Worker sends (send_batch) never park. A frame the socket cannot take now
+ * and every later frame of the call are handed back deferred, uncounted
+ * except here, for the node to send from its dispatcher, in order. */
+static void defer_rest(udp_instance *u, int *rc, size_t from, size_t n)
+{
+    for (size_t j = from; j < n; ++j) if (!rc[j]) {
+        rc[j] = FIPSD_TRANSPORT_SEND_DEFERRED; atomic_fetch_add(&u->shared.diagnostics.send_deferred, 1);
+    }
 }
 #if defined(__linux__)
 /* Batched sends (nostrc-u19cz.4, upstream encrypt_worker.rs flush_batch_sync):
@@ -164,9 +206,10 @@ static void tx_build(tx_run *r, const udp_socket *s, const fipsd_udp_endpoint *t
         p = q;
     }
 }
-/* Frames f[0..n) to one destination through s, n <= FIPSD_UDP_SEND_BATCH. */
+/* Frames f[0..n) to one destination through s, n <= FIPSD_UDP_SEND_BATCH.
+ * *deferred: backpressure deferred the run's tail (rc FIPSD_TRANSPORT_SEND_DEFERRED). */
 static size_t send_run(udp_instance *u, udp_socket *s, const fipsd_udp_endpoint *target,
-    const fipsd_udp_packet_info *source, const fipsd_transport_frame *f, size_t n, int *rc)
+    const fipsd_udp_packet_info *source, const fipsd_transport_frame *f, size_t n, int *rc, bool *deferred)
 {
     tx_run r; r.frames = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -195,6 +238,10 @@ static size_t send_run(udp_instance *u, udp_socket *s, const fipsd_udp_endpoint 
                 FIPSD_WARN("udp", "%s: UDP GSO refused (errno %d); this socket sends without it", u->name, error);
             tx_build(&r, s, target, source, at, r.first[at], false); continue;
         }
+        if (fipsd_udp_would_block(error)) {
+            FIPSD_PERF_EVENT(UDP_SEND_BACKPRESSURE, 1);
+            defer_rest(u, rc, r.frame[r.first[at]], n); *deferred = true; break;
+        }
         for (size_t e = r.first[at]; e < r.first[at] + r.count[at]; ++e) {
             rc[r.frame[e]] = -1; fipsd_transport_stats_error(&u->shared.stats, true);
         }
@@ -208,7 +255,7 @@ static size_t send_run(udp_instance *u, udp_socket *s, const fipsd_udp_endpoint 
 static size_t send_batch(fipsd_transport *t, const fipsd_transport_frame *f, size_t n, int *rc)
 {
     udp_instance *u = t->user;
-    bool live = u->started && !go_context_is_canceled(u->root);
+    bool live = u->started && !go_context_is_canceled(u->root), deferred = false;
     size_t sent = 0;
     for (size_t i = 0; i < n;) {
         size_t k = i + 1;
@@ -219,16 +266,55 @@ static size_t send_batch(fipsd_transport *t, const fipsd_transport_frame *f, siz
             if (!rc[j] && f[j].len > u->config.mtu) { atomic_fetch_add(&u->shared.stats.mtu_exceeded, 1); rc[j] = -1; }
             ready += !rc[j];
         }
-        if (ready) {
+        if (deferred) defer_rest(u, rc + i, 0, k - i); /* behind an earlier deferred frame */
+        else if (ready) {
             fipsd_udp_endpoint target; fipsd_udp_packet_info source; bool unresolved;
             udp_socket *s = lease(u, f[i].to, &target, &source, &unresolved);
-            if (s) { sent += send_run(u, s, &target, &source, f + i, k - i, rc + i); fipsd_udp_socket_release(s); }
+            if (s) { sent += send_run(u, s, &target, &source, f + i, k - i, rc + i, &deferred); fipsd_udp_socket_release(s); }
             else for (size_t j = i; j < k; ++j) if (!rc[j]) {
                 if (unresolved) fipsd_transport_stats_error(&u->shared.stats, true);
                 rc[j] = -1;
             }
         }
         i = k;
+    }
+    return sent;
+}
+#else
+/* One zero-timeout sendmsg per frame, in order (no sendmmsg here). */
+static size_t send_batch(fipsd_transport *t, const fipsd_transport_frame *f, size_t n, int *rc)
+{
+    udp_instance *u = t->user;
+    bool live = u->started && !go_context_is_canceled(u->root);
+    size_t sent = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!live || !f[i].bytes || !f[i].len) { rc[i] = -1; continue; }
+        if (f[i].len > u->config.mtu) { atomic_fetch_add(&u->shared.stats.mtu_exceeded, 1); rc[i] = -1; continue; }
+        fipsd_udp_endpoint target; fipsd_udp_packet_info source; bool unresolved;
+        udp_socket *s = lease(u, f[i].to, &target, &source, &unresolved);
+        if (!s) { if (unresolved) fipsd_transport_stats_error(&u->shared.stats, true); rc[i] = -1; continue; }
+        struct iovec iov = {.iov_base = (void *)f[i].bytes, .iov_len = f[i].len};
+        union { struct cmsghdr align; uint8_t data[128]; } control;
+        struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1};
+        if (!s->connected) {
+            m.msg_name = &target.address; m.msg_namelen = target.len;
+            m.msg_controllen = fipsd_udp_source_control(control.data, sizeof control.data, &source);
+            if (m.msg_controllen) m.msg_control = control.data;
+        }
+        FIPSD_PERF_BEGIN(send_start);
+        ssize_t r = fipsd_udp_sendmsg(s->fd, &m, 0, 0);
+        int error = r < 0 ? fipsd_io_errno() : 0;
+        FIPSD_PERF_END(send_start, UDP_SEND);
+        FIPSD_PERF_EVENT(UDP_SEND_CONNECTED, r == (ssize_t)f[i].len && s->connected ? 1 : 0);
+        FIPSD_PERF_EVENT(UDP_SEND_WILDCARD, r == (ssize_t)f[i].len && !s->connected ? 1 : 0);
+        fipsd_udp_socket_release(s);
+        if (r == (ssize_t)f[i].len) {
+            rc[i] = 0; ++sent; fipsd_transport_stats_sent(&u->shared.stats, f[i].len);
+        } else if (r < 0 && fipsd_udp_would_block(error)) {
+            FIPSD_PERF_EVENT(UDP_SEND_BACKPRESSURE, 1);
+            for (size_t j = i; j < n; ++j) rc[j] = 0; /* the completion rechecks each */
+            defer_rest(u, rc, i, n); break;
+        } else { rc[i] = -1; fipsd_transport_stats_error(&u->shared.stats, true); }
     }
     return sent;
 }
@@ -304,14 +390,15 @@ static void close_connection(fipsd_transport *t, const fips_transport_addr *addr
 }
 static bool local_addr(const fipsd_transport *t, fips_transport_addr *out)
 { return fipsd_udp_address((fipsd_transport *)t, out); }
-/* send_frame is safe on any thread for a numeric peer: its state is under
- * u->mu, socket leases hold descriptors open, and the zero-timeout sendmsg
- * never parks. A hostname may need a blocking lookup: dispatcher only. On
- * Windows a plain thread's overlapped send completes inline, or pends and is
- * cancelled at once, the caller waiting only for its completion packet
- * (libgo io_win32.c run_op; GoFiberIoDatagramTest covers it with every send
- * pending), so the crypto workers send there too, where upstream spawns no
- * encrypt workers at all (nostrc-akn6b). */
+/* send_batch is safe on any thread for a numeric peer: its state is under
+ * u->mu, socket leases hold descriptors open, and its zero-timeout sends
+ * never park (a full socket defers frames instead). A hostname may need a
+ * blocking lookup: dispatcher only. On Windows a plain thread's overlapped
+ * send completes inline, or pends and is cancelled at once, the caller
+ * waiting only for its completion packet (libgo io_win32.c run_op;
+ * GoFiberIoDatagramTest covers it with every send pending), so the crypto
+ * workers send there too, where upstream spawns no encrypt workers at all
+ * (nostrc-akn6b). */
 static bool send_concurrent(const fipsd_transport *t, const fips_transport_addr *to)
 {
     (void)t;
@@ -323,10 +410,7 @@ static bool send_concurrent(const fipsd_transport *t, const fips_transport_addr 
 static const fipsd_transport_ops ops = {.local_addr = local_addr, .start_async = start_async, .stop = stop,
     .state = fipsd_transport_shared_state, .mtu = mtu, .send = send_frame, .discover = discover,
     .close_connection = close_connection, .network_changed = network_changed, .authenticated = authenticated,
-    .send_concurrent = send_concurrent,
-#if defined(__linux__)
-    .send_batch = send_batch,
-#endif
+    .send_concurrent = send_concurrent, .send_batch = send_batch,
 };
 void fipsd_udp_config_default(fipsd_udp_config *c)
 {

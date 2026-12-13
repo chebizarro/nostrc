@@ -410,7 +410,7 @@ static void worker_send_gate(void)
  * peers' gates keeps each gate's rules and order. */
 static pthread_mutex_t wire_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wire_cv = PTHREAD_COND_INITIALIZER;
-static uint8_t wire_order[64], wire_fail = 0xff;
+static uint8_t wire_order[64], wire_fail = 0xff, wire_full = 0xff;
 static size_t wire_count, batch_calls, batch_sizes[64];
 static void wire_record(uint8_t seq)
 {
@@ -429,7 +429,13 @@ static size_t wire_batch(fipsd_transport *t, const fipsd_transport_frame *f, siz
 {
     pthread_mutex_lock(&wire_mu); assert(batch_calls < 64); batch_sizes[batch_calls++] = n; pthread_mutex_unlock(&wire_mu);
     size_t sent = 0;
-    for (size_t i = 0; i < n; ++i) sent += (rc[i] = wire_send(t, f[i].to, f[i].bytes, f[i].len)) == 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (f[i].bytes[0] == wire_full) { /* socket full: it and the rest come back unsent */
+            for (; i < n; ++i) rc[i] = FIPSD_TRANSPORT_SEND_DEFERRED;
+            break;
+        }
+        sent += (rc[i] = wire_send(t, f[i].to, f[i].bytes, f[i].len)) == 0;
+    }
     return sent;
 }
 static fipsd_dp_packet *wire_frame(fipsd_dataplane *d, fipsd_transport *t, const fips_aead_key *key, uint8_t seq,
@@ -539,12 +545,48 @@ static void gate_wire_order(bool batched)
     for (size_t i = 0; i < 2; ++i) {
         pthread_mutex_lock(&d.gates[i].mu); assert(d.gates[i].held == 0); pthread_mutex_unlock(&d.gates[i].mu);
     }
+    if (batched) {
+        /* A full socket (nostrc-6onh5): the transport defers 43 and the rest
+         * of its batch, which come back held, neither sent nor failed; 48-50,
+         * submitted while they are held, wait behind them. The completions
+         * send 43-50 from the dispatcher, after 40-42, in order. */
+        wire_reset();
+        sentinels = fill(results);
+        assert(fipsd_worker_set_dispatch(s, &wire_frame(&d, &t, &key, 39, 0, batched)->job) == 0);
+        wire_wait(1);
+        wire_full = 43;
+        for (uint8_t seq = 40; seq <= 47; ++seq)
+            assert(fipsd_worker_set_dispatch(s, &wire_frame(&d, &t, &key, seq, 0, batched)->job) == 0);
+        unfill(results, sentinels);
+        fipsd_crypto_job *full[12];
+        for (size_t i = 0; i < 9; ++i) { assert(go_channel_receive(results, &v) == 0); full[i] = v; }
+        wire_full = 0xff;
+        for (uint8_t seq = 48; seq <= 50; ++seq)
+            assert(fipsd_worker_set_dispatch(s, &wire_frame(&d, &t, &key, seq, 0, batched)->job) == 0);
+        for (size_t i = 9; i < 12; ++i) { assert(go_channel_receive(results, &v) == 0); full[i] = v; }
+        pthread_mutex_lock(&d.gates[0].mu); assert(d.gates[0].held == 8); pthread_mutex_unlock(&d.gates[0].mu);
+        for (size_t i = 0; i < 12; ++i) {
+            fipsd_dp_packet *p = full[i]->owner;
+            bool deferred = i >= 4;
+            assert(p->output[0] == 39 + i && p->worker_sent == !deferred && p->gate_held == deferred);
+            if (!p->worker_sent) wire_record(p->output[0]); /* the completion's own send */
+            fipsd_crypto_job_destroy(full[i]);
+        }
+        pthread_mutex_lock(&d.gates[0].mu); assert(d.gates[0].held == 0); pthread_mutex_unlock(&d.gates[0].mu);
+        pthread_mutex_lock(&wire_mu);
+        assert(wire_count == 12);
+        for (size_t i = 0; i < 12; ++i) assert(wire_order[i] == 39 + i);
+        /* 39 alone; 40-47 in one batch (43-47 deferred); 48-50 held, never batched */
+        assert(batch_calls == 2 && batch_sizes[1] == 8);
+        pthread_mutex_unlock(&wire_mu);
+    }
     fipsd_worker_set_stop(s);
     assert(go_channel_receive(results, &v) != 0); /* EOF */
     fipsd_worker_set_destroy(s); fips_aead_key_destroy(&key);
     for (size_t i = 0; i < 2; ++i) pthread_mutex_destroy(&d.gates[i].mu);
     go_refptr_release(&d.current); free(d.packets); free(d.gates);
-    printf("worker send gate wire order (%s): ok\n", batched ? "batched" : "single");
+    printf("worker send gate wire order (%s%s): ok\n", batched ? "batched" : "single",
+        batched ? ", full socket defers in order" : "");
 }
 /* nostrc-u19cz.3 inbound fusion: a link open's after-step opens the session
  * frame it carries only when it is addressed to this node, with the packet

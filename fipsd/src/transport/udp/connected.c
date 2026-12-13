@@ -74,14 +74,16 @@ void fipsd_udp_socket_close(udp_socket *s)
     s->detached = true;
     if (!s->users) go_channel_close(s->unused);
     udp_mu_unlock(&u->mu);
-    /* Detached from every lookup before this call; await send leases before
-     * changing socket association. Receivers get their own cancellation for
-     * channel backpressure as well as a latched readiness cancellation. */
+    /* Detached from every lookup before this call. Receivers get their own
+     * cancellation for channel backpressure as well as a latched readiness
+     * cancellation, which also ends a send parked on a full socket buffer
+     * (nostrc-6onh5): cancel before awaiting send leases, which such a
+     * sender holds. No route/interface dependency: shutdown of unconnected
+     * UDP is not a portable wake, and close is never cancellation of a
+     * parked fiber. */
     go_channel_close(s->stop);
-    void *value = NULL; (void)go_channel_receive(s->unused, &value);
-    /* No route/interface dependency: shutdown of unconnected UDP is not a
-     * portable wake, and close is never cancellation of a parked fiber. */
     (void)gof_io_cancel_fd(s->fd); /* reset at open preallocated the registry entry */
+    void *value = NULL; (void)go_channel_receive(s->unused, &value);
     (void)go_channel_receive(s->done, &value);
     (void)gof_io_reset_fd(s->fd); /* all leases and the drain have joined */
     go_blocking_submit(close_fd, s); free_socket(s);
