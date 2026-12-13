@@ -1,7 +1,7 @@
 /* What lwIP asks its host for (nostrc-n64iq.2): a millisecond clock for its
  * timers and a random source for its ports; and the hooks (fipsd_lwip_hooks.h):
  * the source-address route, RFC 6528 initial sequence numbers, the
- * retransmission count and the TCP input seam. */
+ * retransmission count, D-SACK and the TCP input seam. */
 #include <sodium.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -17,6 +17,7 @@
 #include "lwip/ip6_addr.h"
 #include "lwip/tcp.h"
 #include "lwip/priv/tcp_priv.h"
+#include "fipsd_lwip_hooks.h"
 
 /* tcp_init's seed for tcp_new_port() (fipsd_lwipopts.h, nostrc-4zmkn): in range, never its end. */
 _Static_assert(TCP_ENSURE_LOCAL_PORT_RANGE(0xffffffffu) < TCP_LOCAL_PORT_RANGE_END &&
@@ -97,12 +98,52 @@ uint32_t fipsd_lwip_tcp_isn(const struct ip6_addr *local_ip, u16_t local_port, c
     return fipsd_lwip_isn((const uint8_t *)local_ip->addr, local_port, (const uint8_t *)remote_ip->addr, remote_port);
 }
 
+/* D-SACK (RFC 2883; nostrc-ywdqs): the connection whose rcv_sacks start
+ * with a D-SACK block the input hook put there, and the blocks it displaced.
+ * The first segment that connection transmits (lwIP's duplicate ACK, built
+ * with its SACK option before this hook runs) carries it; then they go back. */
+uint64_t fipsd_lwip_dsacks;
+#if LWIP_TCP_SACK_OUT
+static struct tcp_pcb *dsack_pcb;
+static struct tcp_sack_range dsack_saved[LWIP_TCP_MAX_SACK_NUM];
+static void dsack_restore(void)
+{
+    memcpy(dsack_pcb->rcv_sacks, dsack_saved, sizeof dsack_saved);
+    dsack_pcb = NULL;
+}
+static void dsack_mark(struct tcp_pcb *pcb, u32_t left, u32_t right)
+{
+    if (dsack_pcb) dsack_restore();   /* fipsd_lwip_tcp_input_done runs after every input */
+    memcpy(dsack_saved, pcb->rcv_sacks, sizeof dsack_saved);
+    memmove(&pcb->rcv_sacks[1], &pcb->rcv_sacks[0], sizeof pcb->rcv_sacks - sizeof pcb->rcv_sacks[0]);
+    pcb->rcv_sacks[0].left = left;
+    pcb->rcv_sacks[0].right = right;
+    dsack_pcb = pcb;
+}
+#endif
+void fipsd_lwip_tcp_input_done(void)
+{
+#if LWIP_TCP_SACK_OUT
+    if (!dsack_pcb) return;
+    for (struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next)
+        if (p == dsack_pcb) { dsack_restore(); return; }
+    dsack_pcb = NULL;   /* gone with its connection */
+#endif
+}
+
 uint64_t fipsd_lwip_retransmits;
 _Bool fipsd_lwip_out_rexmit;
+void (*fipsd_lwip_tcp_rexmit_hook)(const struct tcp_pcb *pcb, uint32_t seqno, uint32_t len);
 uint32_t *fipsd_lwip_tcp_out_opts(const struct pbuf *p, struct tcp_hdr *hdr, const struct tcp_pcb *pcb, uint32_t *opts)
 {
     fipsd_lwip_out_rexmit = 0;
     if (!pcb) return opts;   /* a RST for no connection */
+#if LWIP_TCP_SACK_OUT
+    if (pcb == dsack_pcb) {
+        if (TCPH_HDRLEN_BYTES(hdr) > TCP_HLEN && !(TCPH_FLAGS(hdr) & (TCP_SYN | TCP_FIN | TCP_RST))) ++fipsd_lwip_dsacks;
+        dsack_restore();
+    }
+#endif
     u16_t hdrlen = (u16_t)TCPH_HDRLEN_BYTES(hdr);
     u32_t space = (u32_t)(p->tot_len > hdrlen ? p->tot_len - hdrlen : 0) +
                   ((TCPH_FLAGS(hdr) & (TCP_SYN | TCP_FIN)) ? 1u : 0u);
@@ -111,7 +152,10 @@ uint32_t *fipsd_lwip_tcp_out_opts(const struct pbuf *p, struct tcp_hdr *hdr, con
      * so every SYN is below snd_nxt: only one an RTO resends (nrtx) is a
      * retransmission (nostrc-sluuo). */
     bool rexmit = pcb->state == SYN_SENT ? pcb->nrtx > 0 : TCP_SEQ_LT(seqno, pcb->snd_nxt);
-    if (space && rexmit) { ++fipsd_lwip_retransmits; fipsd_lwip_out_rexmit = 1; }
+    if (space && rexmit) {
+        ++fipsd_lwip_retransmits; fipsd_lwip_out_rexmit = 1;
+        if (fipsd_lwip_tcp_rexmit_hook && pcb->state != SYN_SENT) fipsd_lwip_tcp_rexmit_hook(pcb, seqno, space);
+    }
     if (!space && !(TCPH_FLAGS(hdr) & TCP_RST) && pcb->state >= ESTABLISHED && seqno == pcb->snd_nxt) {
         u32_t edge = pcb->snd_wl2 + pcb->snd_wnd;   /* the peer's right edge, never below what it acknowledged */
         if (TCP_SEQ_LT(edge, pcb->lastack)) edge = pcb->lastack;
@@ -148,9 +192,64 @@ static bool oow_reply_due(struct tcp_pcb *pcb)
     return true;
 }
 
+/* The TCP options of a segment lwIP is reading: the first opt1len bytes
+ * follow the header, the rest are at opt2 (tcp_get_next_optbyte). */
+typedef struct optview { const u8_t *first, *rest; u16_t len, first_len; } optview;
+static u8_t opt_byte(const optview *o, u16_t i) { return !o->rest || i < o->first_len ? o->first[i] : o->rest[i - o->first_len]; }
+static u32_t opt_u32(const optview *o, u16_t i)
+{
+    return (u32_t)opt_byte(o, i) << 24 | (u32_t)opt_byte(o, (u16_t)(i + 1)) << 16 |
+           (u32_t)opt_byte(o, (u16_t)(i + 2)) << 8 | opt_byte(o, (u16_t)(i + 3));
+}
+/* The SACK option (RFC 2018): its highest right edge above the cumulative
+ * ACK, and whether its first block is a D-SACK (RFC 2883 4: below the ACK,
+ * or inside the second block), as Linux's tcp_check_dsack reads it. */
+static void read_sack(fipsd_lwip_tcp_seg *s, const optview *o)
+{
+    for (u16_t i = 0; i < o->len;) {
+        u8_t kind = opt_byte(o, i);
+        if (kind == LWIP_TCP_OPT_EOL) return;
+        if (kind == LWIP_TCP_OPT_NOP) { ++i; continue; }
+        if (i + 1 >= o->len) return;
+        u8_t len = opt_byte(o, (u16_t)(i + 1));
+        if (len < 2 || i + len > o->len) return;
+        if (kind == 5 && len >= 10 && (len - 2) % 8 == 0) {
+            unsigned n = (len - 2u) / 8u;
+            u32_t l0 = opt_u32(o, (u16_t)(i + 2)), r0 = opt_u32(o, (u16_t)(i + 6));
+            s->dsack = TCP_SEQ_LT(l0, s->ackno);
+            if (!s->dsack && n > 1) {
+                u32_t l1 = opt_u32(o, (u16_t)(i + 10)), r1 = opt_u32(o, (u16_t)(i + 14));
+                s->dsack = TCP_SEQ_LEQ(l1, l0) && TCP_SEQ_LEQ(r0, r1);
+            }
+            if (s->dsack) { s->dsack_left = l0; s->dsack_right = r0; }
+            for (unsigned k = s->dsack ? 1 : 0; k < n; ++k) {
+                u32_t r = opt_u32(o, (u16_t)(i + 6 + 8 * k));
+                if (TCP_SEQ_GT(r, s->ackno) && (!s->sack || TCP_SEQ_GT(r, s->sack_high))) { s->sack = 1; s->sack_high = r; }
+            }
+            return;
+        }
+        i = (u16_t)(i + len);
+    }
+}
+/* tcp_receive's duplicate ACK (its clauses 1-5), read before it runs: no
+ * data, SYN or FIN, the ACK at lastack with data outstanding (the RTO timer
+ * running), and the right edge of the send window where it was after
+ * tcp_receive's own window update. */
+static bool will_dupack(const struct tcp_pcb *pcb, const struct tcp_hdr *hdr, const struct pbuf *p)
+{
+    if ((TCPH_FLAGS(hdr) & (TCP_ACK | TCP_SYN | TCP_FIN | TCP_RST)) != TCP_ACK || p->tot_len) return false;
+    if (pcb->state < ESTABLISHED || pcb->state == TIME_WAIT || hdr->ackno != pcb->lastack || pcb->rtime < 0) return false;
+    u32_t wnd = SND_WND_SCALE(pcb, hdr->wnd), edge = pcb->snd_wl2 + pcb->snd_wnd, after = edge;
+    if (TCP_SEQ_LT(pcb->snd_wl1, hdr->seqno) || (pcb->snd_wl1 == hdr->seqno && TCP_SEQ_LT(pcb->snd_wl2, hdr->ackno)) ||
+        (pcb->snd_wl2 == hdr->ackno && wnd > pcb->snd_wnd))
+        after = hdr->ackno + wnd;
+    return after == edge;
+}
+
 uint64_t fipsd_lwip_oow_acks;
-void (*fipsd_lwip_tcp_input_hook)(struct tcp_pcb *pcb);
-int fipsd_lwip_tcp_inpacket(struct tcp_pcb *pcb, const struct tcp_hdr *hdr, const struct pbuf *p)
+void (*fipsd_lwip_tcp_input_hook)(struct tcp_pcb *pcb, const fipsd_lwip_tcp_seg *seg);
+int fipsd_lwip_tcp_inpacket(struct tcp_pcb *pcb, const struct tcp_hdr *hdr, u16_t optlen, u16_t opt1len,
+                            const u8_t *opt2, const struct pbuf *p)
 {
     /* An unacceptable bare ACK is dropped before lwIP reads its ACK field,
      * which it would otherwise count as a duplicate ACK (nostrc-0fqh4). */
@@ -160,8 +259,22 @@ int fipsd_lwip_tcp_inpacket(struct tcp_pcb *pcb, const struct tcp_hdr *hdr, cons
         if (oow_reply_due(pcb)) (void)tcp_send_empty_ack(pcb);
         return ERR_ABRT;
     }
-    /* A listener's PCB is a tcp_pcb_listen, without ooseq: test the state first. */
-    if (pcb->state >= ESTABLISHED && pcb->state != TIME_WAIT && pcb->ooseq && p->tot_len && hdr->seqno == pcb->rcv_nxt)
+    /* A listener's PCB is a tcp_pcb_listen, without ooseq or SACK state: test the state first. */
+    bool synced = pcb->state >= ESTABLISHED && pcb->state != TIME_WAIT;
+    fipsd_lwip_tcp_seg seg = {.seqno = hdr->seqno, .ackno = hdr->ackno, .len = p->tot_len, .flags = (u8_t)TCPH_FLAGS(hdr)};
+    if (synced) {
+        seg.dupack = will_dupack(pcb, hdr, p);
+        optview o = {(const u8_t *)hdr + TCP_HLEN, opt2, optlen, opt1len};
+        if (optlen) read_sack(&seg, &o);
+    }
+#if LWIP_TCP_SACK_OUT
+    /* lwIP reads segment text up to FIN_WAIT_2 and answers one wholly below
+     * rcv_nxt with an ACK at once (tcp_receive), touching no SACK block. */
+    if (synced && pcb->state < CLOSE_WAIT && (pcb->flags & TF_SACK) && p->tot_len &&
+        !(TCPH_FLAGS(hdr) & (TCP_SYN | TCP_FIN | TCP_RST)) && TCP_SEQ_LEQ(hdr->seqno + p->tot_len, pcb->rcv_nxt))
+        dsack_mark(pcb, hdr->seqno, hdr->seqno + p->tot_len);
+#endif
+    if (synced && pcb->ooseq && p->tot_len && hdr->seqno == pcb->rcv_nxt)
         tcp_set_flags(pcb, TF_ACK_DELAY);
     if (pcb->state >= ESTABLISHED && pcb->state != TIME_WAIT && (TCPH_FLAGS(hdr) & TCP_ACK) &&
         TCP_SEQ_LT(hdr->seqno, pcb->snd_wl1) && TCP_SEQ_BETWEEN(hdr->ackno, pcb->lastack + 1, pcb->snd_nxt)) {
@@ -169,6 +282,6 @@ int fipsd_lwip_tcp_inpacket(struct tcp_pcb *pcb, const struct tcp_hdr *hdr, cons
         if (pcb->snd_wnd_max < pcb->snd_wnd) pcb->snd_wnd_max = pcb->snd_wnd;
         pcb->snd_wl2 = hdr->ackno;
     }
-    if (fipsd_lwip_tcp_input_hook) fipsd_lwip_tcp_input_hook(pcb);
+    if (fipsd_lwip_tcp_input_hook) fipsd_lwip_tcp_input_hook(pcb, &seg);
     return ERR_OK;
 }

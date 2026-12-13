@@ -74,6 +74,19 @@ typedef struct ustack_conn {
     fips_ipv6_address remote;
     bool recovering;                /* NewReno: in fast recovery up to `recover` (stack.c) */
     uint32_t recover;               /* snd_nxt when lwIP entered fast recovery */
+    /* Reordering tolerance (stack.c, nostrc-ywdqs). */
+    uint8_t dupthresh;              /* duplicate ACKs that start fast retransmit: 3, raised by a spurious one */
+    uint8_t dups;                   /* duplicate ACKs since lastack last moved */
+    bool sack_above;                /* the last ACK SACKed data above its cumulative ACK */
+    uint32_t sack_seen;             /* the highest byte SACKed, within lastack .. snd_nxt */
+    uint32_t lt;                    /* cwnd lent by extended limited transmit */
+    bool undo_armed;                /* a fast recovery that D-SACKs may yet prove needless */
+    bool degree_known;              /* the ACK that covered undo_low came: its dups are `degree` */
+    uint8_t degree;                 /* duplicate ACKs before that ACK: how far the segment was overtaken */
+    uint16_t undo_retrans;          /* retransmissions of that recovery not D-SACKed yet */
+    uint16_t undo_sent;             /* retransmissions of that recovery */
+    uint32_t undo_low, undo_high;   /* the sequence space it retransmitted */
+    uint32_t prior_cwnd, prior_ssthresh;   /* before it */
     struct ustack_conn *prev, *next;
 } ustack_conn;
 
@@ -94,6 +107,8 @@ struct fipsd_ustack_listener {
 /* A retransmission the full pipe refused, waiting for its wake (stack.c). */
 typedef struct ustack_rexmit { struct ustack_rexmit *next; size_t len; uint8_t bytes[]; } ustack_rexmit;
 #define USTACK_REXMIT_HELD 64u
+/* A packet ustack_test_hold_out holds back (stack.c). */
+typedef struct ustack_held { struct ustack_held *next; unsigned after; uint32_t since; size_t len; uint8_t bytes[]; } ustack_held;
 typedef struct ustack_if {
     fipsd_ustack *st;
     fipsd_ipv6_pipe *pipe;
@@ -105,11 +120,13 @@ typedef struct ustack_if {
     bool blocked;                   /* the pipe refused a segment: wait on its writable wake */
     ustack_rexmit *rexmit_head, *rexmit_tail; /* oldest first, at most USTACK_REXMIT_HELD */
     size_t rexmits;
+    ustack_held *held;              /* ustack_test_hold_out, in the order held */
 } ustack_if;
 
 #define USTACK_COUNTERS(X) X(frames_in) X(frames_out) X(out_full) X(out_closed) X(out_errors) X(in_errors) \
     X(connects) X(connected) X(connect_failed) X(accepted) X(accept_dropped) X(resets) X(aborts) X(streams) X(quiesced) \
-    X(quiesce_expired) X(retransmits) X(partial_acks) X(rto_reorders) X(oow_acks)
+    X(quiesce_expired) X(retransmits) X(partial_acks) X(rto_reorders) X(oow_acks) X(dsacks) X(reorder_undos) \
+    X(partial_held)
 
 struct fipsd_ustack {
     fipsd_subsystem sub;
@@ -131,6 +148,7 @@ struct fipsd_ustack {
     unsigned resume_turn;           /* rotates which PCB resumes first after a full pipe */
     uint64_t rexmit_base;           /* fipsd_lwip_retransmits at start (lwIP's count is per process) */
     uint64_t oow_base;              /* fipsd_lwip_oow_acks at start, likewise */
+    uint64_t dsack_base;            /* fipsd_lwip_dsacks at start, likewise */
 #define USTACK_COUNTER_FIELD(name) _Atomic uint64_t name;
     USTACK_COUNTERS(USTACK_COUNTER_FIELD)
 #undef USTACK_COUNTER_FIELD
@@ -160,6 +178,17 @@ void ustack_test_watch_frees(GoChannel *freed);
  * field, its checksum adjusted) before it goes. Set before the stack starts;
  * NULL stops it. */
 void ustack_test_drop_out(bool (*drop)(void *user, uint8_t *packet, size_t len, bool retransmission), void *user);
+/* Test seam (stack.c), a path that reorders: while set, a packet lwIP hands
+ * a pipe for which hold(user, packet, len, retransmission) returns n > 0 is
+ * counted as sent and held back until n later packets have gone into that
+ * pipe, then goes behind them (packets due at once go in the order held).
+ * One held USTACK_HOLD_MAX_MS goes on a later turn of the stack fiber
+ * instead, so a flight that ends before n more cannot stall;
+ * ustack_test_hold_expired counts those. Asked after the drop seam. Set
+ * before the stack starts; NULL stops it (held packets still go). */
+#define USTACK_HOLD_MAX_MS 200u
+void ustack_test_hold_out(unsigned (*hold)(void *user, const uint8_t *packet, size_t len, bool retransmission), void *user);
+uint64_t ustack_test_hold_expired(void);
 /* Unregister (after every user is joined) and close the stack end. */
 void ustack_stream_close_stack_end(gof_socket_t fd);
 void ustack_stream_close(gof_socket_t fd);

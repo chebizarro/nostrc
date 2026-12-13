@@ -177,10 +177,12 @@ int main(int argc, char **argv)
     }
     fipsd_ustack_counters us = fipsd_ustack_counters_read(st);
     fipsd_ipv6_shim_counters k = fipsd_ipv6_shim_counters_read(fipsd_assembly_shim(a));
-    printf("ustack frames_in=%llu frames_out=%llu out_full=%llu retransmits=%llu partial_acks=%llu oow_acks=%llu; "
+    printf("ustack frames_in=%llu frames_out=%llu out_full=%llu retransmits=%llu partial_acks=%llu oow_acks=%llu "
+           "dsacks=%llu reorder_undos=%llu partial_held=%llu; "
            "shim forwarded=%llu delivered=%llu send_refused=%llu clamped_out=%llu clamped_in=%llu\n",
            (unsigned long long)us.frames_in, (unsigned long long)us.frames_out, (unsigned long long)us.out_full,
            (unsigned long long)us.retransmits, (unsigned long long)us.partial_acks, (unsigned long long)us.oow_acks,
+           (unsigned long long)us.dsacks, (unsigned long long)us.reorder_undos, (unsigned long long)us.partial_held,
            (unsigned long long)k.forwarded, (unsigned long long)k.delivered,
            (unsigned long long)k.send_refused, (unsigned long long)k.clamped_out, (unsigned long long)k.clamped_in);
     if (stats_path) write_stats(stats_path, fipsd_assembly_provider(a));

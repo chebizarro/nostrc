@@ -61,9 +61,15 @@
 #define MEMP_NUM_TCP_SEG            512
 #define LWIP_WND_SCALE              1
 #define TCP_RCV_SCALE               2   /* windows up to 256 KiB */
-/* Off: with a kernel sender at 1 % loss it made transfers several times
- * slower (nostrc-ncqu2). */
-#define LWIP_TCP_SACK_OUT           0
+/* SACK toward the peer, and the peer's SACK toward us (nostrc-ywdqs): a
+ * Linux peer's RACK, reordering detection and D-SACK undo need it (the
+ * input hook adds D-SACK, fipsd_lwip_hooks.h), and so does the stack's own
+ * reordering tolerance (ustack stack.c). It was off because with it a Linux
+ * receiver compresses duplicate ACKs or carries them on its data, which
+ * lwIP's Reno does not count, and every loss waited for the RTO (several
+ * times slower at 1 % loss, nostrc-ncqu2); the stack now counts them as
+ * RFC 6675 does. */
+#define LWIP_TCP_SACK_OUT           1
 /* RFC 6298 (2.1, 2.4): a 1 s initial RTO, instead of lwIP's 3 s. lwIP seeds
  * the RTT variance with it, which is also the floor its estimator decays to
  * at in-process round trips (2 slow ticks), so a segment lost before any RTT
@@ -85,6 +91,7 @@
 #define LWIP_HOOK_TCP_OUT_ADD_TCPOPTS(p, hdr, pcb, opts) fipsd_lwip_tcp_out_opts((p), (hdr), (pcb), (opts))
 /* The immediate ACK for a segment that fills a gap, and NewReno's entry into
  * fast recovery (fipsd_lwip_hooks.h, ustack stack.c). */
-#define LWIP_HOOK_TCP_INPACKET_PCB(pcb, hdr, optlen, opt1len, opt2, p) fipsd_lwip_tcp_inpacket((pcb), (hdr), (p))
+#define LWIP_HOOK_TCP_INPACKET_PCB(pcb, hdr, optlen, opt1len, opt2, p) \
+    fipsd_lwip_tcp_inpacket((pcb), (hdr), (optlen), (opt1len), (opt2), (p))
 #define LWIP_DEBUG                  0
 #endif

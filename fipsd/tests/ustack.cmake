@@ -60,3 +60,10 @@ add_dependencies(fipsd_tests fipsd_ustack_isn_test)
 add_test(NAME FipsdUstackIsnTest COMMAND fipsd_ustack_isn_test)
 set_tests_properties(FipsdUstackIsnTest PROPERTIES TIMEOUT 300
   LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+
+fipsd_unit_test(fipsd_ustack_reorder_test test_ustack_reorder.c)
+target_link_libraries(fipsd_ustack_reorder_test PRIVATE Threads::Threads)
+add_dependencies(fipsd_tests fipsd_ustack_reorder_test)
+add_test(NAME FipsdUstackReorderTest COMMAND fipsd_ustack_reorder_test)
+set_tests_properties(FipsdUstackReorderTest PROPERTIES TIMEOUT 300
+  LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
