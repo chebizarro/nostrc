@@ -14,8 +14,10 @@ typedef struct socket_setup { tcp_instance *u; int fd, family, result, error; } 
 static void *configure(void *arg)
 {
     socket_setup *s = arg;
-    if (s->fd < 0) s->fd = socket(s->family, SOCK_STREAM, IPPROTO_TCP);
-    s->result = s->fd < 0 ? -1 : tcp_socket_configure(s->u, s->fd);
+    bool accepted = s->fd >= 0;
+    if (!accepted) s->fd = socket(s->family, SOCK_STREAM, IPPROTO_TCP);
+    s->result = accepted ? s->u->configure_accepted_socket(s->u, s->fd) :
+        s->fd < 0 ? -1 : tcp_socket_configure(s->u, s->fd);
     s->error = s->result ? errno : 0;
     return NULL;
 }
@@ -161,7 +163,8 @@ void tcp_conn_owner(void *arg)
             if (has_writer) {
                 nsync_mu_lock(&u->mu);
                 bool admitted = !c->closing && !stopped(c);
-                if (admitted && c->direction == FIPS_LINK_OUTBOUND) admitted = tcp_connected_locked(c) == 0;
+                if (admitted && (c->direction == FIPS_LINK_OUTBOUND || c->notify_connected))
+                    admitted = tcp_connected_locked(c) == 0;
                 if (admitted) {
                     c->established = true;
                     if (c->direction == FIPS_LINK_OUTBOUND) fipsd_transport_stats_pool(&u->shared.stats, c->direction, true);

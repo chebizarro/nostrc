@@ -138,7 +138,7 @@ static void config(void)
 typedef struct fixture {
     fipsd_transport *a, *b, *dial;
     fipsd_runtime *rt;
-    GoChannel *ea, *eb, *ed, *done;
+    GoChannel *ea, *eb, *ed, *done, *dial_held, *dial_release;
     fips_transport_addr ba;
 } fixture;
 #define event(ch, kind) event_at((ch), (kind), #ch, __LINE__)
@@ -601,6 +601,74 @@ static void notification_pressure(void *arg)
     puts("control backpressure: unpublished connect tears down; explicit close cancels exit event; no stale CONNECTED: ok");
     assert(go_channel_send(f->done, f) == 0);
 }
+static int hold_dial(void *user, int fd, const fips_transport_addr *to, uint64_t deadline, int *error)
+{
+    (void)fd; (void)to; (void)deadline; (void)error;
+    fixture *f = user;
+    assert(go_channel_send(f->dial_held, f) == 0);
+    assert(receive(f->dial_release) == f);
+    return 0;
+}
+static void stale_disconnect(void *arg)
+{
+    fixture *f = arg; fipsd_transport *a = f->a;
+    assert(a->ops->connect_async(a, &f->ba) == 0);
+    assert(receive(f->dial_held) == f && go_channel_send(f->dial_release, f) == 0);
+    free(event(f->ea, FIPSD_TRANSPORT_CONNECTED));
+    uint8_t msg[114] = {1, 0, 110, 0};
+    assert(a->ops->send(a, &f->ba, msg, sizeof msg) == 0);
+    fipsd_transport_event *e = event(f->eb, FIPSD_TRANSPORT_PACKET);
+    f->b->ops->close_connection(f->b, &e->address); free(e);
+    pool_drained(a->user); pool_drained(f->b->user);
+
+    /* The old owner's DISCONNECTED is still queued. Admit a replacement
+     * for the same address and hold it before CONNECTED can be published. */
+    assert(a->ops->connect_async(a, &f->ba) == 0 && receive(f->dial_held) == f);
+    e = event(f->ea, FIPSD_TRANSPORT_DISCONNECTED);
+    assert(e->id.value == a->id.value && fips_transport_addr_equal(&e->address, &f->ba));
+    assert(a->ops->connection_state &&
+           a->ops->connection_state(a, &e->address) == FIPSD_TRANSPORT_CONN_CONNECTING);
+    free(e);
+    assert(go_channel_send(f->dial_release, f) == 0);
+    e = event(f->ea, FIPSD_TRANSPORT_CONNECTED);
+    assert(a->ops->connection_state(a, &e->address) == FIPSD_TRANSPORT_CONN_CONNECTED);
+    free(e);
+    assert(a->ops->send(a, &f->ba, msg, sizeof msg) == 0);
+    free(event(f->eb, FIPSD_TRANSPORT_PACKET));
+    a->ops->close_connection(a, &f->ba);
+    pool_drained(a->user);
+    assert(a->ops->connection_state(a, &f->ba) == FIPSD_TRANSPORT_CONN_NONE);
+    puts("stale disconnect: old event sees the replacement dial as connecting; replacement carries traffic: ok");
+    assert(go_channel_send(f->done, f) == 0);
+}
+/* Hold accepted socket setup after the owner is pooled but before it can
+ * establish. The blocking executor owns this wait, not the TCP pool lock. */
+static GoChannel *inbound_held, *inbound_release;
+static int hold_inbound(tcp_instance *u, int fd)
+{
+    assert(go_channel_send(inbound_held, u) == 0 && receive(inbound_release) == u);
+    return tcp_socket_configure(u, fd);
+}
+static void adopt_inbound(void *arg)
+{
+    fixture *f = arg; fipsd_transport *b = f->b;
+    for (unsigned via_dial = 0; via_dial < 2; ++via_dial) {
+        int raw = raw_connect(f);
+        tcp_endpoint local = {.len = sizeof local.address}; fips_transport_addr peer;
+        assert(getsockname(raw, (struct sockaddr *)&local.address, &local.len) == 0 && tcp_endpoint_addr(&local, &peer));
+        assert(receive(inbound_held) == b->user);
+        if (via_dial) assert(b->ops->connect_async(b, &peer) == 0);
+        else assert(b->ops->connection_state(b, &peer) == FIPSD_TRANSPORT_CONN_CONNECTING);
+        assert(go_channel_send(inbound_release, b->user) == 0);
+        fipsd_transport_event *e = event(f->eb, FIPSD_TRANSPORT_CONNECTED);
+        assert(fips_transport_addr_equal(&e->address, &peer)); free(e);
+        assert(b->ops->connection_state(b, &peer) == FIPSD_TRANSPORT_CONN_CONNECTED);
+        tcp_fd_close(raw);
+        peer_removed(f);
+    }
+    puts("inbound adoption: state query and connect both get an establishment wakeup: ok");
+    assert(go_channel_send(f->done, f) == 0);
+}
 /* Drive the real watcher and listener. The fatal error is released only
  * after a real socket accepted after the transient failures delivers a frame. */
 static GoChannel *fail_accept;
@@ -646,7 +714,14 @@ static void lifecycle(const char *bind_addr, unsigned mode)
     fipsd_tcp_config c; fipsd_tcp_config_default(&c); c.bind_addr = bind_addr; c.max_outbound_connections = 1;
     c.max_inbound_connections = c.max_inbound_per_source = 0;
     c.mtu = 1280; c.recv_buf_size = c.send_buf_size = 4096;
+    fipsd_stream_dialer held = {.via = &f.ba, .upgrade = hold_dial, .user = &f};
+    if (mode == 6) {
+        f.dial_held = go_channel_create(1); f.dial_release = go_channel_create(1);
+        assert(f.dial_held && f.dial_release);
+        c.dialer = &held;
+    }
     f.a = fipsd_tcp_create((fips_transport_id){1}, "a", &c);
+    c.dialer = NULL;
     if (mode == 1) c.first_frame_ms = c.idle_ms = 100;
     c.mtu = mode == 4 ? 60000 : 128; c.max_outbound_connections = 0; c.max_inbound_connections = mode == 3 ? 1 : 2; c.max_inbound_per_source = 1;
     f.b = fipsd_tcp_create((fips_transport_id){2}, "b", &c);
@@ -657,14 +732,19 @@ static void lifecycle(const char *bind_addr, unsigned mode)
         atomic_store(&accept_calls, 0);
         ((tcp_instance *)f.b->user)->accept_socket = inject_accept;
     }
+    if (mode == 7) {
+        inbound_held = go_channel_create(1); inbound_release = go_channel_create(1);
+        assert(inbound_held && inbound_release);
+        ((tcp_instance *)f.b->user)->configure_accepted_socket = hold_inbound;
+    }
     watched[0] = f.a; watched[1] = f.b; watched[2] = f.dial;
-    atomic_store(&step, mode == 5 ? "accept errors" : mode == 4 ? "lanes: start" : mode == 3 ? "admission limits" : mode == 2 ? "notification pressure" :
+    atomic_store(&step, mode == 7 ? "inbound adoption" : mode == 6 ? "stale disconnect" : mode == 5 ? "accept errors" : mode == 4 ? "lanes: start" : mode == 3 ? "admission limits" : mode == 2 ? "notification pressure" :
                         mode == 1 ? "deadlines" : "scenario");
     fipsd_subsystem sub = {.name = "tcp-test", .start = start, .stop = stop, .user = &f};
     assert(!fipsd_runtime_register(rt, &sub) && !fipsd_runtime_start(rt));
     assert(receive(fipsd_tcp_bound(f.a)) && receive(fipsd_tcp_bound(f.b)) && receive(fipsd_tcp_bound(f.dial)));
     assert(fipsd_tcp_address(f.b, &f.ba));
-    void (*run)(void *) = mode == 5 ? accept_errors : mode == 4 ? lanes :
+    void (*run)(void *) = mode == 7 ? adopt_inbound : mode == 6 ? stale_disconnect : mode == 5 ? accept_errors : mode == 4 ? lanes :
         mode == 3 ? admission_limits : mode == 2 ? notification_pressure : mode == 1 ? deadlines : scenario;
     assert(fipsd_runtime_spawn(rt, run, &f) == 0 && receive(f.done));
     fipsd_runtime_shutdown(rt); assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
@@ -672,6 +752,8 @@ static void lifecycle(const char *bind_addr, unsigned mode)
     watched[0] = watched[1] = watched[2] = NULL;
     fipsd_runtime_destroy(rt); fipsd_tcp_destroy(f.a); fipsd_tcp_destroy(f.b); fipsd_tcp_destroy(f.dial);
     if (mode == 5) go_channel_unref(fail_accept);
+    if (mode == 6) { go_channel_unref(f.dial_held); go_channel_unref(f.dial_release); }
+    if (mode == 7) { go_channel_unref(inbound_held); go_channel_unref(inbound_release); }
     GoChannel *channels[] = {f.ea, f.eb, f.ed, f.done};
     for (size_t i = 0; i < 4; ++i) { void *v; while (go_channel_try_receive(channels[i], &v) == 0) free(v); go_channel_unref(channels[i]); }
 }
@@ -679,5 +761,6 @@ int main(void)
 {
     (void)fipsd_test_tmpdir(NULL); framing(); config(); lifecycle("127.0.0.1:0", 0); lifecycle("[::1]:0", 0);
     lifecycle("127.0.0.1:0", 1); lifecycle("127.0.0.1:0", 2); lifecycle("127.0.0.1:0", 3);
-    lifecycle("127.0.0.1:0", 4); lifecycle("127.0.0.1:0", 5); return 0;
+    lifecycle("127.0.0.1:0", 4); lifecycle("127.0.0.1:0", 5);
+    lifecycle("127.0.0.1:0", 6); lifecycle("127.0.0.1:0", 7); return 0;
 }

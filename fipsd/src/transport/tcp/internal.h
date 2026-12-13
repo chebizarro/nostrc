@@ -23,6 +23,7 @@ struct tcp_conn {
     int fd; /* owner.mu; published before connect; close only after I/O join */
     uint16_t mss_mtu; /* diagnostic, never a frame bound */
     bool established, closing; /* owner.mu */
+    bool notify_connected; /* owner.mu; a dial is waiting on this inbound owner */
     /* queue: the data lane, closed to end a deliberate drain. control: the
      * control lane, drained first, never closed (conn.c writer). */
     GoChannel *stop, *notify_stop, *close, *ready, *run, *reader_done, *writer_done, *progress, *queue, *control;
@@ -41,6 +42,7 @@ struct tcp_instance {
     tcp_conn *connections;
     /* Accept syscall seam (as in UDP's batch send); set before start. */
     gof_socket_t (*accept_socket)(gof_socket_t, struct sockaddr *, socklen_t *, int);
+    int (*configure_accepted_socket)(tcp_instance *, int); /* set before start */
     int listener_fd;
     tcp_endpoint local;
     uint64_t generation;

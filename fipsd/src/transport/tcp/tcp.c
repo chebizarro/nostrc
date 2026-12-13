@@ -34,15 +34,22 @@ static int connect_async(fipsd_transport *t, const fips_transport_addr *to)
 {
     tcp_instance *u = t->user;
     if (!u->started || !to || !to->len || to->len > 256 || memchr(to->bytes, 0, to->len)) return -1;
+    return tcp_pool_launch(u, -1, to, NULL, NULL, FIPS_LINK_OUTBOUND);
+}
+/* Events can describe an earlier owner. Read the live pool, under the
+ * same lock that publishes CONNECTED and detaches closing entries. */
+static fipsd_transport_connection connection_state(fipsd_transport *t, const fips_transport_addr *to)
+{
+    tcp_instance *u = t->user;
     nsync_mu_lock(&u->mu);
     tcp_conn *c = tcp_pool_find(u, to);
-    if (c && c->established) {
-        /* Publication and close share the lock: DISCONNECTED cannot overtake
-         * an established fast-path CONNECTED notification. */
-        int rc = tcp_connected_locked(c); nsync_mu_unlock(&u->mu); return rc;
-    }
+    /* The dispatcher may adopt an inbound replacement when it consumes an
+     * old event. An inbound owner ordinarily doesn't publish CONNECTED. */
+    if (c && !c->established && c->direction == FIPS_LINK_INBOUND) c->notify_connected = true;
+    fipsd_transport_connection state = !c ? FIPSD_TRANSPORT_CONN_NONE :
+        c->established ? FIPSD_TRANSPORT_CONN_CONNECTED : FIPSD_TRANSPORT_CONN_CONNECTING;
     nsync_mu_unlock(&u->mu);
-    return tcp_pool_launch(u, -1, to, NULL, NULL, FIPS_LINK_OUTBOUND);
+    return state;
 }
 static int send_lane(fipsd_transport *t, fipsd_transport_lane lane, const fips_transport_addr *to,
     const uint8_t *bytes, size_t n)
@@ -108,7 +115,7 @@ static bool local_addr(const fipsd_transport *t, fips_transport_addr *out)
 static const fipsd_transport_ops ops = {.local_addr = local_addr, .start_async = start_async, .stop = stop,
     .state = fipsd_transport_shared_state, .mtu = mtu, .send = send_frame, .discover = discover,
     .connect_async = connect_async, .close_connection = close_connection, .network_changed = network_changed,
-    .send_lane = send_lane, .lane_admit = lane_admit};
+    .send_lane = send_lane, .lane_admit = lane_admit, .connection_state = connection_state};
 void fipsd_tcp_config_default(fipsd_tcp_config *c)
 {
     *c = (fipsd_tcp_config){.mtu = 1400, .connect_timeout_ms = 5000, .keepalive_secs = 30,
@@ -131,6 +138,7 @@ fipsd_transport *fipsd_tcp_create(fips_transport_id id, const char *name, const 
     tcp_instance *u = calloc(1, sizeof *u); if (!u) return NULL;
     nsync_mu_init(&u->mu); u->listener_fd = -1; u->config = *c;
     u->accept_socket = gof_accept;
+    u->configure_accepted_socket = tcp_socket_configure;
     strcpy(u->name, name);
     if (c->bind_addr) { strcpy(u->bind_addr, c->bind_addr); u->config.bind_addr = u->bind_addr; }
     u->transport = (fipsd_transport){.ops = &ops, .id = id, .type = "tcp", .name = u->name,

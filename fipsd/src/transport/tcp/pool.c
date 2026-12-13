@@ -30,11 +30,20 @@ int tcp_pool_launch(tcp_instance *u, int fd, const fips_transport_addr *peer,
     bool inbound = direction == FIPS_LINK_INBOUND;
     nsync_mu_lock(&u->mu);
     if (!u->binding || go_channel_is_closed(u->stop) || go_context_is_canceled(u->root)) goto fail;
+    if (!inbound) {
+        tcp_conn *existing = tcp_pool_find(u, peer);
+        if (existing) {
+            int rc = 0;
+            if (existing->established) rc = tcp_connected_locked(existing);
+            else if (existing->direction == FIPS_LINK_INBOUND) existing->notify_connected = true;
+            nsync_mu_unlock(&u->mu);
+            return rc;
+        }
+    }
     /* Keep disconnect notification ordered before any replacement at this
      * endpoint. The event seam names an endpoint, not a connection id. */
     for (tcp_conn *old = u->connections; old; old = old->next)
         if (old->closing && fips_transport_addr_equal(&old->peer, peer)) goto fail;
-    if (!inbound && tcp_pool_find(u, peer)) { nsync_mu_unlock(&u->mu); return 0; }
     size_t from = 0;
     if (inbound) for (tcp_conn *c = u->connections; c; c = c->next)
         if (c->direction == FIPS_LINK_INBOUND && tcp_same_source(&c->remote, remote)) ++from;
