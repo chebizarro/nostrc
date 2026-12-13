@@ -7,7 +7,7 @@
 # route codecs and socketpair fakes, FipsdIpv6TwoNodesTest's socketpair
 # devices), runtime signals (POSIX signals), FipsdUdpTest (socketpair and the
 # SO_REUSEPORT connected pool), config/log (POSIX file modes, fifos,
-# symlinks), netmon/transport/watcher (ifaddrs, socketpair fixtures).
+# symlinks), transport/watcher (ifaddrs, socketpair fixtures).
 add_custom_target(fipsd_tests DEPENDS fipsd)
 
 fipsd_unit_test(fipsd_host_os_test test_host_os.c)
@@ -54,6 +54,21 @@ add_test(NAME FipsdNodeHandlerFailureTest COMMAND fipsd_node_context_test handle
 set_tests_properties(FipsdNodeLifecycleTest FipsdNodeLifecycleFailureTest FipsdNodeWorkersTest
   FipsdNodeContextTest FipsdNodeIdentityFailureTest FipsdNodeTransportGateTest FipsdNodeHandlerFailureTest
   PROPERTIES TIMEOUT 30 LABELS "fips;node" ENVIRONMENT "FIPSD_WORKERS=2")
+
+# The network monitor on IP Helper's change notifications (nostrc-cz1sk):
+# the injected-source rounds, the native read plus a backstop tick, and (elevated,
+# opt-in like the TUN smokes) a loopback address change that must arrive by
+# notification rather than by the backstop.
+fipsd_unit_test(fipsd_node_netmon_test test_node_netmon.c)
+target_sources(fipsd_node_netmon_test PRIVATE test_node_netmon_win32.c)
+add_test(NAME FipsdNodeNetmonTest COMMAND fipsd_node_netmon_test)
+add_test(NAME FipsdNodeNetmonNativeTest COMMAND fipsd_node_netmon_test native)
+add_test(NAME FipsdNodeNetmonChangeTest COMMAND fipsd_node_netmon_test change)
+set_tests_properties(FipsdNodeNetmonTest FipsdNodeNetmonNativeTest PROPERTIES TIMEOUT 30 LABELS "fips;node"
+  ENVIRONMENT "FIPSD_WORKERS=2")
+set_tests_properties(FipsdNodeNetmonChangeTest PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+  LABELS "fips;node;privileged" ENVIRONMENT "FIPSD_WORKERS=2")
+add_dependencies(fipsd_tests fipsd_node_netmon_test)
 
 # The two-node proof on the in-process loopback transport and on real UDP
 # sockets (IPv4 and IPv6 loopback), i.e. through libgo's completion port:
@@ -196,6 +211,18 @@ set_tests_properties(FipsdIpv6CodecTest FipsdIpv6IcmpTest FipsdIpv6FirewallTest 
 fipsd_unit_test(fipsd_ipv6_pipe_test test_ipv6_pipe.c)
 add_test(NAME FipsdIpv6PipeTest COMMAND fipsd_ipv6_pipe_test)
 set_tests_properties(FipsdIpv6PipeTest PROPERTIES TIMEOUT 300 LABELS "fips;ipv6;node" ENVIRONMENT "FIPSD_WORKERS=1")
+# The shim's back-pressure toward the host and its held-packet order
+# (nostrc-c65a5, nostrc-rm89s; nostrc-oj8zv): packet pipes and the loopback
+# transport, no device, so the POSIX registrations carry over unchanged.
+fipsd_unit_test(fipsd_ipv6_shim_backpressure_test test_ipv6_shim_backpressure.c)
+add_test(NAME FipsdIpv6ShimBackpressureTest COMMAND fipsd_ipv6_shim_backpressure_test serial)
+add_test(NAME FipsdIpv6ShimBackpressureSaturateTest COMMAND fipsd_ipv6_shim_backpressure_test saturate)
+set_tests_properties(FipsdIpv6ShimBackpressureTest FipsdIpv6ShimBackpressureSaturateTest PROPERTIES TIMEOUT 300
+  LABELS "fips;ipv6;node")
+fipsd_unit_test(fipsd_ipv6_held_order_test test_ipv6_held_order.c)
+add_test(NAME FipsdIpv6HeldOrderTest COMMAND fipsd_ipv6_held_order_test)
+set_tests_properties(FipsdIpv6HeldOrderTest PROPERTIES TIMEOUT 300 LABELS "fips;ipv6;node")
+add_dependencies(fipsd_tests fipsd_ipv6_shim_backpressure_test fipsd_ipv6_held_order_test)
 # Userspace TCP over packet pipes (nostrc-n64iq.3/.4): named AF_UNIX stream
 # pairs, and the loopback TCP fallback, on libgo's completion port.
 include("${CMAKE_CURRENT_LIST_DIR}/ustack.cmake")
@@ -213,7 +240,9 @@ foreach(_test FipsdHostOsTest FipsdCliParseTest FipsdServiceStatusTest FipsdCont
     FipsdNodeHandlersTest FipsdNodeStpAcksTest FipsdNodeStpAcksNoReportTest FipsdNodePathPresenceTest
     FipsdDataplaneTest FipsdAclTest FipsdNodeAclTest FipsdNodeAclAdmissionTest FipsdNodeRestartReplayTest
     FipsdStatsTest FipsdStatsViewTest FipsdNostrEventsTest FipsdTunWinnetTest FipsdTunWindowsTest FipsdTunPrivilegedSmokeTest
-    FipsdIpv6PrivilegedSmokeTest FipsdIpv6CodecTest FipsdIpv6IcmpTest FipsdIpv6FirewallTest FipsdIpv6PipeTest FipsdUdpConnResetTest)
+    FipsdIpv6PrivilegedSmokeTest FipsdIpv6CodecTest FipsdIpv6IcmpTest FipsdIpv6FirewallTest FipsdIpv6PipeTest FipsdUdpConnResetTest
+    FipsdIpv6ShimBackpressureTest FipsdIpv6ShimBackpressureSaturateTest FipsdIpv6HeldOrderTest
+    FipsdNodeNetmonTest FipsdNodeNetmonNativeTest FipsdNodeNetmonChangeTest)
   get_test_property(${_test} COMMAND _cmd)
   list(GET _cmd 0 _target)
   nostrc_describe_test(${_test} OWNER fipsd TARGETS ${_target})

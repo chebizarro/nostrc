@@ -13,7 +13,8 @@ calls a host makes:
 2. **Lifecycle.** `fips_node_create`, then `fips_node_start`. At the end,
    `fips_node_stop` (graceful) and `fips_node_destroy`.
 3. **Events.** `fips_node_event_fd` returns a level-triggered descriptor that
-   sits in the same `poll()` set as the streams. Each wake-up drains
+   sits in the same `poll()` set as the streams (on Windows a `SOCKET`, in the
+   same `select()` set). Each wake-up drains
    `fips_node_next_event`. The program treats events as hints and re-reads
    `fips_node_peer_status` until `route_usable` holds.
 4. **Streams.** `fips_stream_listen` and `fips_stream_accept` (woken through
@@ -47,6 +48,17 @@ cc exchange.c $(pkg-config --cflags --libs libfipsnode) -Wl,-rpath,"$(pkg-config
 cc exchange.c $(pkg-config --cflags --libs libfipsnode-static)
 ```
 
+On Windows (MSYS2, e.g. CLANGARM64) the same commands work. The
+component installs `bin/libfipsnode.dll` with its import library
+`lib/libfipsnode.dll.a`. Windows has no rpath, so a shared build runs with
+`<prefix>/bin` on `PATH`. The program also links Winsock itself:
+
+```sh
+cc exchange.c $(pkg-config --cflags --libs libfipsnode) -lws2_32
+PATH="$HOME/.local/fipsnode/bin:$PATH" ./a.exe --bind 127.0.0.1:9100 listen 7000
+cc exchange.c $(pkg-config --cflags --libs libfipsnode-static) -lws2_32
+```
+
 ## Run two nodes
 
 ```sh
@@ -71,7 +83,8 @@ the receiver verifies the payload against the remote npub the library
 reported, it also checks who sent the bytes.
 
 The program's standard output is a stable, line-per-step protocol, described
-in the header comment of `exchange.c`. The nostrc tests drive the program
+in the header comment of `exchange.c`. On Windows its lines end in `\r\n`. On
+any platform, a reader should act only on complete lines. The nostrc tests drive the program
 through it:
 
 - `FipsNodeExampleTest`: the in-tree build, two processes.
@@ -92,3 +105,10 @@ through it:
   macOS the library sets `SO_NOSIGPIPE` for you.
 - **macOS.** Do not block in `recv()` under `SO_RCVTIMEO` on these
   descriptors. Wait in `poll()` or kqueue instead, as this program does.
+- **Windows.** The descriptors are `SOCKET`s: call `WSAStartup` first, then
+  use `send`, `recv`, `shutdown(SD_SEND)`, `ioctlsocket(FIONBIO)` and
+  `closesocket`. `WSAPoll` reports `POLLHUP` as soon as the peer shuts down
+  its side, whatever events you asked for. An end that is still writing
+  would therefore spin. This program waits in `select()` (`WSAEventSelect`
+  also works), which reports a socket writable only once a send can
+  proceed.

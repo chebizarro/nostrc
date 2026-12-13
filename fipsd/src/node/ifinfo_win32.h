@@ -24,5 +24,16 @@ void fipsd_win_ifrow_read(const char *name, fipsd_win_ifrow *out);
 /* Interfaces (if_indextoname() names) and unicast addresses with their
  * on-link prefix lengths; false (snapshot partially filled) on failure. */
 bool fipsd_win_network_read(struct fipsd_network_snapshot *s);
+/* The network monitor's kernel source (nostrc-cz1sk): IP interface and
+ * unicast address change notifications for both families
+ * (NotifyIpInterfaceChange, NotifyUnicastIpAddressChange). `wake(ctx)` runs on
+ * a system thread-pool thread for every change and must not block; what
+ * changed is left to the next fipsd_win_network_read. NULL when a
+ * registration fails, with the Win32 error in *error. */
+typedef struct fipsd_win_network_notify fipsd_win_network_notify;
+fipsd_win_network_notify *fipsd_win_network_notify_start(void (*wake)(void *ctx), void *ctx, uint32_t *error);
+/* Cancels both registrations, waiting out a callback in progress, then
+ * frees. Never from inside `wake`. NULL is a no-op. */
+void fipsd_win_network_notify_stop(fipsd_win_network_notify *);
 #endif
 #endif

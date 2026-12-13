@@ -6,7 +6,8 @@
 #   cmake --build build
 #
 # Point PKG_CONFIG_PATH at <prefix>/lib/pkgconfig when libfipsnode is not
-# installed where pkg-config already looks.
+# installed where pkg-config already looks. On Windows the shared build runs
+# with <prefix>/bin (libfipsnode.dll) on PATH.
 cmake_minimum_required(VERSION 3.16)
 project(fipsnode_exchange LANGUAGES C)
 option(FIPSNODE_STATIC "Link libfipsnode's static archive (libfipsnode-static.pc)" OFF)
@@ -19,3 +20,7 @@ endif()
 add_executable(fipsnode-exchange exchange.c)
 set_target_properties(fipsnode-exchange PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 target_link_libraries(fipsnode-exchange PRIVATE PkgConfig::FIPSNODE)
+if(WIN32)
+  # The program's own socket calls (select, send, recv) are Winsock's.
+  target_link_libraries(fipsnode-exchange PRIVATE ws2_32)
+endif()

@@ -14,9 +14,10 @@
  * `listen` accepts one stream on PORT, `connect` opens one to PORT on the node
  * NPUB. Then both ends send N bytes and read the other's N bytes until end of
  * stream, at the same time, from one poll() loop that also watches the node's
- * event descriptor. A sender's payload is derived from its npub (payload_*
- * below), so checking the bytes against the remote npub the library reports
- * also checks who sent them.
+ * event descriptor (on Windows the same loop, over select(): see below). A
+ * sender's payload is derived from its npub (payload_* below), so checking
+ * the bytes against the remote npub the library reports also checks who sent
+ * them.
  *
  * Standard output carries one line per step, for scripts (diagnostics go to
  * standard error; the exit status is 0 on success):
@@ -26,6 +27,8 @@
  *   connected NPUB           the stream to NPUB is open (connect)
  *   received NPUB BYTES      the peer's payload arrived intact
  *   done
+ * (On Windows the lines end in \r\n. A line can reach a pipe in pieces: a
+ * reader acts on complete lines.)
  *
  * Two processes on one host:
  *   $ fipsnode-exchange --bind 127.0.0.1:9100 listen 7000
@@ -34,22 +37,87 @@
  *   $ fipsnode-exchange --peer npub1xyz...@127.0.0.1:9100 connect npub1xyz... 7000
  *
  * Build: see README.md (pkg-config libfipsnode or libfipsnode-static). */
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include <fips/node.h>
-#include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0 /* macOS: the library sets SO_NOSIGPIPE on the descriptors it returns */
+#endif
+
+/* ---- the calls that differ between POSIX and Windows ----
+ * The descriptors are sockets on both (a SOCKET on Windows). */
+#if defined(_WIN32)
+typedef unsigned long nfds_t;
+#define SHUT_WR SD_SEND
+static long long now_ms(void) { return (long long)GetTickCount64(); }
+static int set_nonblocking(fips_socket_t s) { u_long on = 1; return ioctlsocket(s, FIONBIO, &on) ? -1 : 0; }
+static void close_socket(fips_socket_t s) { closesocket(s); }
+/* The last socket call's error as an errno value. */
+static int socket_errno(void)
+{
+    switch (WSAGetLastError()) {
+    case WSAEWOULDBLOCK: return EWOULDBLOCK;
+    case WSAEINTR: return EINTR;
+    case WSAECONNRESET: return ECONNRESET;
+    case WSAECONNABORTED: return ECONNABORTED;
+    case WSAENOTCONN: return ENOTCONN;
+    case WSAESHUTDOWN: return EPIPE;
+    case WSAENOBUFS: return ENOBUFS;
+    case WSAEINVAL: return EINVAL;
+    default: return EIO;
+    }
+}
+/* poll() for Windows, over select() rather than WSAPoll(): WSAPoll() reports
+ * POLLHUP as soon as the peer shuts down its side, whatever was asked for, so
+ * an end still waiting for POLLOUT after its peer finished would spin.
+ * select() calls a socket writable only once a send can proceed. */
+static int poll(struct pollfd *fds, nfds_t n, int timeout_ms)
+{
+    fd_set in, out, err;
+    FD_ZERO(&in); FD_ZERO(&out); FD_ZERO(&err);
+    for (nfds_t i = 0; i < n; ++i) {
+        if (fds[i].events & POLLIN) FD_SET(fds[i].fd, &in);
+        if (fds[i].events & POLLOUT) FD_SET(fds[i].fd, &out);
+        FD_SET(fds[i].fd, &err);
+    }
+    struct timeval tv = {.tv_sec = timeout_ms / 1000, .tv_usec = timeout_ms % 1000 * 1000};
+    if (select(0, &in, &out, &err, &tv) == SOCKET_ERROR) return -1;
+    int ready = 0;
+    for (nfds_t i = 0; i < n; ++i) {
+        fds[i].revents = (short)((FD_ISSET(fds[i].fd, &in) ? POLLIN : 0) | (FD_ISSET(fds[i].fd, &out) ? POLLOUT : 0) |
+                                 (FD_ISSET(fds[i].fd, &err) ? POLLERR : 0));
+        if (fds[i].revents) ++ready;
+    }
+    return ready;
+}
+#else
+static long long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static int set_nonblocking(int s) { return fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK); }
+static void close_socket(int s) { close(s); }
+static int socket_errno(void) { return errno; }
 #endif
 
 /* ---- the payload: xorshift32 seeded with the FNV-1a hash of the sender's npub ---- */
@@ -70,12 +138,6 @@ static uint8_t payload_next(payload *p)
 
 /* ---- one deadline for the whole run ---- */
 static long long deadline_ms;
-static long long now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 /* What is left of it, at least 1 ms (0 means "no bound" to the library). */
 static unsigned left_ms(void)
 {
@@ -89,7 +151,7 @@ static int wait_fds(struct pollfd *fds, nfds_t n)
         if (now_ms() >= deadline_ms) return ETIMEDOUT;
         int r = poll(fds, n, (int)left_ms());
         if (r > 0) return 0;
-        if (r < 0 && errno != EINTR) return errno;
+        if (r < 0 && (r = socket_errno()) != EINTR) return r;
     }
 }
 
@@ -154,11 +216,11 @@ static int await_accept(fips_node *node, fips_socket_t efd, fips_listener *l, fi
 static int exchange(fips_node *node, fips_socket_t efd, fips_socket_t s, const char *self, const char *peer,
                     unsigned long long bytes, unsigned long long *got)
 {
-    if (fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK) < 0) return errno;
+    if (set_nonblocking(s) < 0) return socket_errno();
     payload tx, rx;
     payload_init(&tx, self);
     payload_init(&rx, peer);
-    uint8_t out[16384], in[16384];
+    char out[16384], in[16384];
     size_t out_len = 0, out_off = 0;
     unsigned long long unsent = bytes;
     bool sent = false, eof = false;
@@ -166,12 +228,12 @@ static int exchange(fips_node *node, fips_socket_t efd, fips_socket_t s, const c
     while (!sent || !eof) {
         if (!sent && out_off == out_len) {
             if (!unsent) {
-                if (shutdown(s, SHUT_WR) < 0) return errno;  /* FIN after the last byte */
+                if (shutdown(s, SHUT_WR) < 0) return socket_errno(); /* FIN after the last byte */
                 sent = true;
                 continue;
             }
             out_len = unsent < sizeof out ? (size_t)unsent : sizeof out;
-            for (size_t i = 0; i < out_len; ++i) out[i] = payload_next(&tx);
+            for (size_t i = 0; i < out_len; ++i) out[i] = (char)payload_next(&tx);
             out_off = 0;
             unsent -= out_len;
         }
@@ -182,16 +244,18 @@ static int exchange(fips_node *node, fips_socket_t efd, fips_socket_t s, const c
         if (p[0].revents && !drain_events(node)) return ENETDOWN;
         if (!eof && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t n = recv(s, in, sizeof in, 0);
+            int e = n < 0 ? socket_errno() : 0;
             if (n == 0) eof = true;
-            else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return errno;
+            else if (n < 0 && e != EAGAIN && e != EWOULDBLOCK && e != EINTR) return e;
             for (ssize_t i = 0; i < n; ++i)
-                if (*got + (unsigned long long)i >= bytes || in[i] != payload_next(&rx)) return EBADMSG;
+                if (*got + (unsigned long long)i >= bytes || (uint8_t)in[i] != payload_next(&rx)) return EBADMSG;
             if (n > 0) *got += (unsigned long long)n;
         }
         if (!sent && (p[1].revents & (POLLOUT | POLLHUP | POLLERR))) {
             ssize_t n = send(s, out + out_off, out_len - out_off, MSG_NOSIGNAL);
+            int e = n < 0 ? socket_errno() : 0;
             if (n > 0) out_off += (size_t)n;
-            else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return errno;
+            else if (n < 0 && e != EAGAIN && e != EWOULDBLOCK && e != EINTR) return e;
         }
     }
     return *got == bytes ? 0 : EBADMSG;
@@ -229,7 +293,17 @@ int main(int argc, char **argv)
     if (peer) memcpy(peer_npub, peer, (size_t)(peer_addr++ - peer));
     if (port < 1 || port > 65535 || timeout_s < 1 || !plain(bind) || (peer && (!plain(peer_npub) || !plain(peer_addr))))
         return usage();
+    /* A line per step, out as it happens. Windows' C runtime has no line
+     * buffering (_IOLBF is full buffering there), so stdout is unbuffered
+     * there; as on any pipe, a reader acts on complete lines. Winsock must be
+     * started before this program's own socket calls. */
+#if defined(_WIN32)
+    setvbuf(stdout, NULL, _IONBF, 0);
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa)) return 1;
+#else
     setvbuf(stdout, NULL, _IOLBF, 0);
+#endif
     deadline_ms = now_ms() + timeout_s * 1000;
 
     /* 1. The node's configuration: fipsd's YAML, in memory. No identity is
@@ -282,7 +356,7 @@ int main(int argc, char **argv)
     if (!r) printf("received %s %llu\n", remote, got);
 
     /* 5. Close, stop (graceful: what was written is delivered first), destroy. */
-    if (s != FIPS_INVALID_SOCKET) close(s);
+    if (s != FIPS_INVALID_SOCKET) close_socket(s);
     fips_listener_close(listener);
     if (node) {
         fips_node_stop(node, FIPS_NODE_STOP_GRACEFUL);
