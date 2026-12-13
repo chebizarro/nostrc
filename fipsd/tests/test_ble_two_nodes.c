@@ -7,6 +7,9 @@
  * redial, a link loss and redial, and an adapter power cycle the transport
  * recovers from by itself through rediscovery. Both nodes auto-connect, so the
  * first IK handshakes cross over the one shared device address (nostrc-8rtmi).
+ * While discovery forms the pair's channel, B refuses inbound channels, so
+ * every channel runs from B to A: a second channel the other way would be
+ * replaced by the transport's tie-break under both first msg1s (nostrc-u60ic).
  * Then the verified-link challenger (nostrc-o14sw, nostrc-z3kcb): a peer that
  * reconnects at the device address of a link the node still holds as verified
  * is held, unannounced, until Noise authenticates it as the same node, and only
@@ -206,11 +209,22 @@ static void discovery_proof(void)
     fipsd_runtime *rt = runtime_new();
     fipsd_node_handlers_config hcfg; handlers_config(&hcfg);
     test_node a, b;
-    /* Both transports scan, advertise, probe and settle their simultaneous
-     * dials, and both nodes auto-connect on the key hint, so two IK handshakes
-     * cross over the one channel between the two device addresses. */
+    /* Both transports scan and advertise, and both nodes auto-connect on the
+     * key hint, so two IK handshakes cross over the one channel between the
+     * two device addresses. Each node dials before it reads the other's msg2
+     * or not at all (a held link refuses the dial), and the channel keeps
+     * order, so each reads the other's msg1 first and both legs end at their
+     * msg2s. That needs one channel: were both probes to connect, the
+     * tie-break (test_ble.c's arbitration) would replace one channel under
+     * the msg1s on it, each leg would resend a second after its own dial, and
+     * a msg1 that reaches a peering already held and heard is refused (as
+     * upstream's gate does), leaving its leg until the handshake deadline.
+     * So B refuses inbound channels while discovery runs: A's probe fails, and
+     * B's probe, the only channel, joins the pair. Simultaneous dials
+     * themselves are settled by the tie-break test_ble.c covers. */
     assert(ble_node_init(&a, "A", yaml_a, &hcfg, 0x0A, true) && ble_node_init(&b, "B", yaml_b, &hcfg, 0x0B, true));
     fipsd_ble_radio *ra = radio_of[0], *rb = radio_of[1];
+    fipsd_ble_radio_set_refuse(rb, true);
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(a.node)) == 0);
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(b.node)) == 0);
     nt_watch_publications();
@@ -230,6 +244,7 @@ static void discovery_proof(void)
     free(at_leaf[0].notice); free(at_leaf[1].notice); free(at_root[0].notice);
     assert(fipsd_ble_is_verified(a.transport, b.addr) == 1 && fipsd_ble_is_verified(b.transport, a.addr) == 1);
     discovery_settled(&a, &b, root, "initial discovery");
+    fipsd_ble_radio_set_refuse(rb, false);
     /* 3. XK session and datagrams both ways. */
     assert(fipsd_node_handlers_send(a.h, &b.identity.node_addr, 1000, 2000, (const uint8_t *)"hello from a", 13) == 0);
     expect up[] = {{FIPSD_NOTICE_SESSION_UP, &b.identity.node_addr, false, NULL}};
@@ -296,12 +311,16 @@ static void discovery_proof(void)
     datagram(&b, &a, 2000, 1000, "after the link loss");
     /* 7. Adapter power cycle: absent, every link lost; present again, the
      * transport relistens, readvertises and rescans, and discovery alone
-     * brings the link back. */
+     * brings the link back. As at step 1, only B's channels join the pair
+     * (its probe, or its node's reconnect), so the crossing settles at its
+     * msg2s. */
     fipsd_ble_radio_set_adapter(ra, true, false);
     links_down(&a, &b);
+    fipsd_ble_radio_set_refuse(rb, true);
     fipsd_ble_radio_set_adapter(ra, true, true);
     links_up(&a, &b);
     discovery_settled(&a, &b, root, "adapter power cycle");
+    fipsd_ble_radio_set_refuse(rb, false);
     datagram(&a, &b, 1000, 2000, "after the power cycle");
     assert(fipsd_ble_radio_stats_read(ra).listens == 2 && fipsd_ble_radio_stats_read(rb).listens == 1);
     fipsd_runtime_shutdown(rt);
