@@ -11,7 +11,6 @@
 #     (G_SLICE is a no-op on GLib >= 2.76 where GSlice was removed,
 #      but kept for compatibility with older distros and ASan/Valgrind)
 #   - Register with CTest
-#   - Apply sanitizers if the apply_sanitizers() function is available
 #
 # The _xvfb variant wraps the test command in xvfb-run for headless GTK tests.
 #
@@ -55,10 +54,6 @@ function(gn_add_gtest NAME)
     set_tests_properties(${NAME} PROPERTIES TIMEOUT 60)
   endif()
 
-  # Apply sanitizers if the function exists (defined in root CMakeLists.txt)
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(${NAME})
-  endif()
 endfunction()
 
 # ── GTK widget test (requires Xvfb for headless rendering) ───────────
@@ -120,7 +115,4 @@ function(gn_add_gtest_xvfb NAME)
   # Label for CI filtering
   set_property(TEST ${NAME} APPEND PROPERTY LABELS "gtk;widget")
 
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(${NAME})
-  endif()
 endfunction()

@@ -305,11 +305,3 @@ configure_file(systemd/nostr-relayd.service.in
   "${CMAKE_CURRENT_BINARY_DIR}/nostr-relayd.service" @ONLY)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/nostr-relayd.service"
   DESTINATION "${NOSTR_RELAYD_SYSTEMD_SYSTEM_UNIT_DIR}")
-
-# Cover both static libraries and both daemon frontends, including future targets.
-if(COMMAND apply_sanitizers)
-  get_property(_relayd_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
-  foreach(_target IN LISTS _relayd_targets)
-    apply_sanitizers(${_target})
-  endforeach()
-endif()

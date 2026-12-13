@@ -13,7 +13,3 @@ set_tests_properties(grelay_ingress_security PROPERTIES
   TIMEOUT 20
   LABELS "security;relay;ingress;grelay"
 )
-
-if(COMMAND apply_sanitizers)
-  apply_sanitizers(grelay_ingress_security)
-endif()

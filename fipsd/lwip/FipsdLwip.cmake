@@ -43,7 +43,6 @@ function(fipsd_add_lwip_library name)
   # Upstream code, built with its own defaults rather than nostrc's warning set.
   target_compile_options(${name} PRIVATE -w)
   target_link_libraries(${name} PRIVATE PkgConfig::FIPSD_SODIUM)
-  apply_sanitizers(${name})
 endfunction()
 
 fipsd_add_lwip_library(fipsd_lwip)

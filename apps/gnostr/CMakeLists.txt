@@ -1,6 +1,18 @@
 cmake_minimum_required(VERSION 3.22)
 project(gnostr)
 
+# The workspace already applies these options at the root. Keep the
+# GNOSTR_ENABLE_* aliases for builds against an installed NOSTR_GTK package.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  foreach(_san IN ITEMS ASAN UBSAN TSAN)
+    option(GNOSTR_ENABLE_${_san} "Enable ${_san} for standalone GNostr" OFF)
+    if(GNOSTR_ENABLE_${_san})
+      set(GO_ENABLE_${_san} ON)
+    endif()
+  endforeach()
+  include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/NostrcSanitizers.cmake")
+endif()
+
 include(GNUInstallDirs)
 
 if(NOT COMMAND declare_component_version)
@@ -545,34 +557,6 @@ if (TARGET nostrdb_storage)
   endif()
 endif()
 
-# Local sanitizer helper (root apply_sanitizers() is defined after add_subdirectory(apps))
-# Use GNOSTR_ENABLE_* toggles for the app; fallback to GO_ENABLE_* if unset.
-option(GNOSTR_ENABLE_ASAN "Enable AddressSanitizer for GNostr app" OFF)
-option(GNOSTR_ENABLE_UBSAN "Enable UBSan for GNostr app" OFF)
-option(GNOSTR_ENABLE_TSAN "Enable TSan for GNostr app" OFF)
-
-function(_gnostr_apply_sanitizers target)
-  if (CMAKE_BUILD_TYPE STREQUAL "Debug")
-    # Prefer GNOSTR_* toggles; fallback to GO_* to match root cache if the app-specific ones are OFF.
-    if (GNOSTR_ENABLE_TSAN OR GO_ENABLE_TSAN)
-      target_compile_options(${target} PRIVATE -fsanitize=thread)
-      target_link_options(${target} PRIVATE -fsanitize=thread)
-    else()
-      if (GNOSTR_ENABLE_ASAN OR GO_ENABLE_ASAN)
-        target_compile_options(${target} PRIVATE -fsanitize=address)
-        target_link_options(${target} PRIVATE -fsanitize=address)
-      endif()
-      if (GNOSTR_ENABLE_UBSAN OR GO_ENABLE_UBSAN)
-        target_compile_options(${target} PRIVATE -fsanitize=undefined)
-        target_link_options(${target} PRIVATE -fsanitize=undefined)
-      endif()
-    endif()
-  endif()
-endfunction()
-
-_gnostr_apply_sanitizers(${APP_CLIENT_BIN})
-_gnostr_apply_sanitizers(gnostr-widgets)
-_gnostr_apply_sanitizers(gnostr-widget-resources)
 
 # ---- Headless live logger CLI ----
 add_executable(gnostr-live-log src/cli_live_logger.c)
@@ -624,7 +608,6 @@ target_link_libraries(gnostr-live-log PRIVATE PkgConfig::GLIB)
 if (SQLITE3_FOUND)
   target_link_libraries(gnostr-live-log PRIVATE PkgConfig::SQLITE3)
 endif()
-_gnostr_apply_sanitizers(gnostr-live-log)
 
 install(TARGETS ${APP_CLIENT_BIN} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
@@ -653,7 +636,6 @@ if (BUILD_TESTING)
     ${GRESOURCE_C})
   target_compile_features(gnostr-test-resource-icons PRIVATE c_std_11)
   target_link_libraries(gnostr-test-resource-icons PRIVATE PkgConfig::GTK4)
-  _gnostr_apply_sanitizers(gnostr-test-resource-icons)
   add_test(NAME gnostr-test-resource-icons COMMAND gnostr-test-resource-icons)
   set_tests_properties(gnostr-test-resource-icons PROPERTIES
     TIMEOUT 30
@@ -699,7 +681,6 @@ if (BUILD_TESTING)
   list(REMOVE_ITEM _gnostr_widget_test_libs nostr_gtk)
   target_link_libraries(gnostr-widget-test-support PUBLIC
     ${_gnostr_widget_test_libs})
-  _gnostr_apply_sanitizers(gnostr-widget-test-support)
 
   add_executable(gnostr-test-relays tests/test_relays.c)
   target_compile_features(gnostr-test-relays PRIVATE c_std_11)
@@ -728,7 +709,6 @@ if (BUILD_TESTING)
   else()
     target_link_options(gnostr-test-relays PRIVATE -Wl,--unresolved-symbols=ignore-in-object-files)
   endif()
-  _gnostr_apply_sanitizers(gnostr-test-relays)
   add_test(NAME gnostr-test-relays COMMAND gnostr-test-relays)
 
   # Blossom (BUD-01/BUD-02) unit tests
@@ -762,7 +742,6 @@ if (BUILD_TESTING)
   else()
     target_link_options(gnostr-test-blossom PRIVATE -Wl,--unresolved-symbols=ignore-in-object-files)
   endif()
-  _gnostr_apply_sanitizers(gnostr-test-blossom)
   add_test(NAME gnostr-test-blossom COMMAND gnostr-test-blossom)
   set_tests_properties(gnostr-test-blossom PROPERTIES
     TIMEOUT 30
@@ -775,7 +754,6 @@ if (BUILD_TESTING)
   target_compile_definitions(gnostr-test-blossom-transport PRIVATE GNOSTR_BLOSSOM_LOCAL_TEST=1)
   target_link_libraries(gnostr-test-blossom-transport PRIVATE
     nostr_gobject bud02 PkgConfig::JSON_GLIB PkgConfig::SOUP3)
-  _gnostr_apply_sanitizers(gnostr-test-blossom-transport)
   add_test(NAME gnostr-test-blossom-transport COMMAND gnostr-test-blossom-transport)
   set_tests_properties(gnostr-test-blossom-transport PROPERTIES TIMEOUT 30 LABELS "blossom;integration;gnostr")
 
@@ -813,7 +791,6 @@ if (BUILD_TESTING)
   else()
     target_link_options(gnostr-test-blossom-settings PRIVATE -Wl,--unresolved-symbols=ignore-in-object-files)
   endif()
-  _gnostr_apply_sanitizers(gnostr-test-blossom-settings)
   add_test(NAME gnostr-test-blossom-settings COMMAND gnostr-test-blossom-settings)
   set_tests_properties(gnostr-test-blossom-settings PROPERTIES
     TIMEOUT 30
@@ -848,7 +825,6 @@ if (BUILD_TESTING)
   # nostrc-gcu4: a private bus bound to the test's lifetime, never GTestDBus.
   include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/NostrcTestBus.cmake)
   target_link_libraries(gnostr-test-keystore PRIVATE nostr PkgConfig::GLIB PkgConfig::GIO nostrc-test-bus)
-  _gnostr_apply_sanitizers(gnostr-test-keystore)
   add_test(NAME gnostr-test-keystore COMMAND gnostr-test-keystore)
   set_tests_properties(gnostr-test-keystore PROPERTIES
     TIMEOUT 30
@@ -879,7 +855,6 @@ if (BUILD_TESTING)
   endif()
   target_link_libraries(gnostr-test-profile-guard PRIVATE nostr PkgConfig::GLIB PkgConfig::GIO)
   target_compile_options(gnostr-test-profile-guard PRIVATE -Wall -Wextra -Werror)
-  _gnostr_apply_sanitizers(gnostr-test-profile-guard)
   add_test(NAME gnostr-test-profile-guard COMMAND gnostr-test-profile-guard)
   set_tests_properties(gnostr-test-profile-guard PROPERTIES
     TIMEOUT 30
@@ -895,7 +870,6 @@ if (BUILD_TESTING)
     ${PROJECT_ROOT}/libnostr/include)
   target_link_libraries(gnostr-test-profile-event-validation PRIVATE
     PkgConfig::GLIB nostr_gobject nostr_json)
-  _gnostr_apply_sanitizers(gnostr-test-profile-event-validation)
   add_test(NAME gnostr-test-profile-event-validation COMMAND gnostr-test-profile-event-validation)
   set_tests_properties(gnostr-test-profile-event-validation PROPERTIES
     TIMEOUT 30
@@ -973,7 +947,6 @@ if (BUILD_TESTING)
   if (TARGET nostr_nip46_core)
     target_link_libraries(gnostr-test-signer-nip55l-identity PRIVATE nostr_nip46_core)
   endif()
-  _gnostr_apply_sanitizers(gnostr-test-signer-nip55l-identity)
   add_test(NAME gnostr-test-signer-nip55l-identity COMMAND gnostr-test-signer-nip55l-identity)
   set_tests_properties(gnostr-test-signer-nip55l-identity PROPERTIES
     TIMEOUT 30
@@ -992,7 +965,6 @@ if (BUILD_TESTING)
     ${PROJECT_ROOT}/libnostr/include)
   target_link_libraries(gnostr-test-nwc-wallet-agent PRIVATE
     PkgConfig::GLIB PkgConfig::GIO nostr_nip47_core nostr nostrc-test-bus)
-  _gnostr_apply_sanitizers(gnostr-test-nwc-wallet-agent)
   add_test(NAME gnostr-test-nwc-wallet-agent COMMAND gnostr-test-nwc-wallet-agent)
   set_tests_properties(gnostr-test-nwc-wallet-agent PROPERTIES
     TIMEOUT 60
@@ -1014,7 +986,6 @@ if (BUILD_TESTING)
       ${PROJECT_ROOT}/libnostr/include)
     target_link_libraries(gnostr-test-kp-discovery PRIVATE
       PkgConfig::GLIB PkgConfig::GIO PkgConfig::JSON_GLIB marmot-gobject marmot nostr)
-    _gnostr_apply_sanitizers(gnostr-test-kp-discovery)
     add_test(NAME gnostr-test-kp-discovery COMMAND gnostr-test-kp-discovery)
     set_tests_properties(gnostr-test-kp-discovery PROPERTIES
       TIMEOUT 60
@@ -1037,7 +1008,6 @@ if (BUILD_TESTING)
     GNOSTR_DESKTOP_FILE="${CMAKE_CURRENT_SOURCE_DIR}/data/org.gnostr.gnostr.desktop")
   target_link_libraries(gnostr-test-nostr-target PRIVATE
     PkgConfig::GLIB PkgConfig::GIO nostr_gtk_portable nostr_gobject nostr_json nostrc-test-bus)
-  _gnostr_apply_sanitizers(gnostr-test-nostr-target)
   add_test(NAME gnostr-test-nostr-target COMMAND gnostr-test-nostr-target)
   set_tests_properties(gnostr-test-nostr-target PROPERTIES
     TIMEOUT 30
@@ -1053,7 +1023,6 @@ if (BUILD_TESTING)
     ${PROJECT_ROOT}/libnostr/include)
   target_link_libraries(gnostr-test-profile-cache-privacy PRIVATE
     PkgConfig::GLIB PkgConfig::GIO nostr_gobject nostr_json)
-  _gnostr_apply_sanitizers(gnostr-test-profile-cache-privacy)
   add_test(NAME gnostr-test-profile-cache-privacy
     COMMAND gnostr-test-profile-cache-privacy)
   set_tests_properties(gnostr-test-profile-cache-privacy PROPERTIES
@@ -1082,7 +1051,6 @@ if (BUILD_TESTING)
   if (TARGET nostr_json)
     target_link_libraries(gnostr-test-plugin-raw-relay-api PRIVATE nostr_json)
   endif()
-  _gnostr_apply_sanitizers(gnostr-test-plugin-raw-relay-api)
 
   # Plugin publish that completes on the relay's OK (nostrc-4gf4), against
   # the libwebsockets mock relay from Testing/.
@@ -1096,7 +1064,6 @@ if (BUILD_TESTING)
       $<TARGET_PROPERTY:gnostr-test-plugin-raw-relay-api,INCLUDE_DIRECTORIES>)
     target_link_libraries(gnostr-test-plugin-publish-ack PRIVATE
       $<TARGET_PROPERTY:gnostr-test-plugin-raw-relay-api,LINK_LIBRARIES> nostr_testing)
-    _gnostr_apply_sanitizers(gnostr-test-plugin-publish-ack)
     add_test(NAME gnostr-test-plugin-publish-ack COMMAND gnostr-test-plugin-publish-ack)
     set_tests_properties(gnostr-test-plugin-publish-ack PROPERTIES
       TIMEOUT 60
@@ -1119,7 +1086,6 @@ if (BUILD_TESTING)
     ${_NOSTR_CONFIG_DIR})
   target_link_libraries(gnostr-test-dm-gift-wrap-validation PRIVATE
       PkgConfig::GLIB libnostr nostr_json)
-  _gnostr_apply_sanitizers(gnostr-test-dm-gift-wrap-validation)
   add_test(NAME gnostr-test-dm-gift-wrap-validation COMMAND gnostr-test-dm-gift-wrap-validation)
   set_tests_properties(gnostr-test-dm-gift-wrap-validation PROPERTIES
     TIMEOUT 30
@@ -1144,7 +1110,6 @@ if (BUILD_TESTING)
       ${PROJECT_ROOT}/nostr-gobject/include)
     target_link_libraries(gnostr-test-dm-files-key-encoding PRIVATE
       PkgConfig::GLIB PkgConfig::GIO PkgConfig::JSON_GLIB OpenSSL::Crypto)
-    _gnostr_apply_sanitizers(gnostr-test-dm-files-key-encoding)
     add_test(NAME gnostr-test-dm-files-key-encoding COMMAND gnostr-test-dm-files-key-encoding)
     set_tests_properties(gnostr-test-dm-files-key-encoding PROPERTIES
       TIMEOUT 30
@@ -1172,7 +1137,6 @@ if (BUILD_TESTING)
   if (TARGET nip04)
     target_link_libraries(gnostr-test-nip46-e2e PRIVATE nip04)
   endif()
-  _gnostr_apply_sanitizers(gnostr-test-nip46-e2e)
   add_test(NAME gnostr-test-nip46-e2e COMMAND gnostr-test-nip46-e2e)
   set_tests_properties(gnostr-test-nip46-e2e PROPERTIES
     TIMEOUT 60
@@ -1182,7 +1146,6 @@ if (BUILD_TESTING)
   add_executable(gnostr-test-thread-graph tests/test_thread_graph.c)
   target_compile_features(gnostr-test-thread-graph PRIVATE c_std_11)
   target_link_libraries(gnostr-test-thread-graph PRIVATE PkgConfig::GLIB)
-  _gnostr_apply_sanitizers(gnostr-test-thread-graph)
   add_test(NAME gnostr-test-thread-graph COMMAND gnostr-test-thread-graph)
   set_tests_properties(gnostr-test-thread-graph PROPERTIES
     TIMEOUT 30
@@ -1218,7 +1181,6 @@ if (BUILD_TESTING)
       endif()
     endif()
   endif()
-  _gnostr_apply_sanitizers(gnostr-test-thread-sub)
   add_test(NAME gnostr-test-thread-sub COMMAND gnostr-test-thread-sub)
   set_tests_properties(gnostr-test-thread-sub PROPERTIES
     TIMEOUT 30
@@ -1243,7 +1205,6 @@ if (BUILD_TESTING)
   else()
     target_link_options(gnostr-test-startup-live-eose PRIVATE -Wl,--unresolved-symbols=ignore-in-object-files)
   endif()
-  _gnostr_apply_sanitizers(gnostr-test-startup-live-eose)
   add_test(NAME gnostr-test-startup-live-eose COMMAND gnostr-test-startup-live-eose)
   set_tests_properties(gnostr-test-startup-live-eose PROPERTIES
     TIMEOUT 30
@@ -1280,7 +1241,6 @@ if (BUILD_TESTING)
     # fmax/fmin: glibc keeps them in libm, which GNU ld does not add implicitly.
     target_link_libraries(gnostr-test-image-viewer-remote-media PRIVATE m)
   endif()
-  _gnostr_apply_sanitizers(gnostr-test-image-viewer-remote-media)
   add_test(NAME gnostr-test-image-viewer-remote-media COMMAND gnostr-test-image-viewer-remote-media)
   set_tests_properties(gnostr-test-image-viewer-remote-media PROPERTIES
     TIMEOUT 30
@@ -1300,7 +1260,6 @@ if (BUILD_TESTING)
     ${_NOSTR_CONFIG_DIR})
   target_link_libraries(gnostr-test-live-state-kinds PRIVATE
     PkgConfig::GLIB nostr_json nostr_gobject)
-  _gnostr_apply_sanitizers(gnostr-test-live-state-kinds)
   add_test(NAME gnostr-test-live-state-kinds COMMAND gnostr-test-live-state-kinds)
   set_tests_properties(gnostr-test-live-state-kinds PROPERTIES
     TIMEOUT 30
@@ -1315,7 +1274,6 @@ if (BUILD_TESTING)
     ${PROJECT_ROOT}/nostr-gobject/include)
   target_link_libraries(gnostr-test-sync-bridge-mute-reload PRIVATE
     PkgConfig::GLIB)
-  _gnostr_apply_sanitizers(gnostr-test-sync-bridge-mute-reload)
   add_test(NAME gnostr-test-sync-bridge-mute-reload COMMAND gnostr-test-sync-bridge-mute-reload)
   set_tests_properties(gnostr-test-sync-bridge-mute-reload PROPERTIES
     TIMEOUT 30
@@ -1331,7 +1289,6 @@ if (BUILD_TESTING)
     ${PROJECT_ROOT}/nostr-gobject/include)
   target_link_libraries(gnostr-test-sync-bridge-user-state PRIVATE
     PkgConfig::GLIB nostr_gobject)
-  _gnostr_apply_sanitizers(gnostr-test-sync-bridge-user-state)
   add_test(NAME gnostr-test-sync-bridge-user-state COMMAND gnostr-test-sync-bridge-user-state)
   set_tests_properties(gnostr-test-sync-bridge-user-state PROPERTIES
     TIMEOUT 30
@@ -1351,7 +1308,6 @@ if (BUILD_TESTING)
   else()
     target_link_options(gnostr-test-mute-filter PRIVATE -Wl,--unresolved-symbols=ignore-in-object-files)
   endif()
-  _gnostr_apply_sanitizers(gnostr-test-mute-filter)
   add_test(NAME gnostr-test-mute-filter COMMAND gnostr-test-mute-filter)
   set_tests_properties(gnostr-test-mute-filter PROPERTIES
     TIMEOUT 30
@@ -1371,7 +1327,6 @@ if (BUILD_TESTING)
   else()
     target_link_options(gnostr-test-mute-row-data PRIVATE -Wl,--unresolved-symbols=ignore-in-object-files)
   endif()
-  _gnostr_apply_sanitizers(gnostr-test-mute-row-data)
   add_test(NAME gnostr-test-mute-row-data COMMAND gnostr-test-mute-row-data)
   set_tests_properties(gnostr-test-mute-row-data PROPERTIES
     TIMEOUT 30
@@ -1390,7 +1345,6 @@ if (BUILD_TESTING)
   if (TARGET nostr_json)
     target_link_libraries(gnostr-test-thread-graph-model PRIVATE nostr_json)
   endif()
-  _gnostr_apply_sanitizers(gnostr-test-thread-graph-model)
   add_test(NAME gnostr-test-thread-graph-model COMMAND gnostr-test-thread-graph-model)
   set_tests_properties(gnostr-test-thread-graph-model PROPERTIES
     TIMEOUT 30
@@ -1409,7 +1363,6 @@ if (BUILD_TESTING)
   if (TARGET nostr_json)
     target_link_libraries(gnostr-test-nip10-thread-mgr PRIVATE nostr_json)
   endif()
-  _gnostr_apply_sanitizers(gnostr-test-nip10-thread-mgr)
   add_test(NAME gnostr-test-nip10-thread-mgr COMMAND gnostr-test-nip10-thread-mgr)
   set_tests_properties(gnostr-test-nip10-thread-mgr PROPERTIES
     TIMEOUT 30
@@ -1421,7 +1374,6 @@ if (BUILD_TESTING)
   target_include_directories(gnostr-test-ndb-ingest-sync PRIVATE
     ${PROJECT_ROOT}/nostr-gobject/include)
   target_link_libraries(gnostr-test-ndb-ingest-sync PRIVATE PkgConfig::GLIB nostr_gobject)
-  _gnostr_apply_sanitizers(gnostr-test-ndb-ingest-sync)
   add_test(NAME gnostr-test-ndb-ingest-sync COMMAND gnostr-test-ndb-ingest-sync)
   set_tests_properties(gnostr-test-ndb-ingest-sync PROPERTIES
     TIMEOUT 30
@@ -1434,7 +1386,6 @@ if (BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${PROJECT_ROOT}/nostr-gobject/include)
   target_link_libraries(gnostr-test-timeline-query PRIVATE PkgConfig::GLIB nostr_gobject)
-  _gnostr_apply_sanitizers(gnostr-test-timeline-query)
   add_test(NAME gnostr-test-timeline-query COMMAND gnostr-test-timeline-query)
   set_tests_properties(gnostr-test-timeline-query PROPERTIES
     TIMEOUT 30
@@ -1454,7 +1405,6 @@ if (BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(gnostr-test-timeline-snapshot PRIVATE
     PkgConfig::GLIB PkgConfig::GIO gn_content_parser)
-  _gnostr_apply_sanitizers(gnostr-test-timeline-snapshot)
   add_test(NAME gnostr-test-timeline-snapshot COMMAND gnostr-test-timeline-snapshot)
   set_tests_properties(gnostr-test-timeline-snapshot PROPERTIES
     TIMEOUT 30
@@ -1469,7 +1419,6 @@ if (BUILD_TESTING)
     ${PROJECT_ROOT}/nostr-gtk/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(gnostr-test-timeline-geometry PRIVATE PkgConfig::GLIB gn_content_parser)
-  _gnostr_apply_sanitizers(gnostr-test-timeline-geometry)
   add_test(NAME gnostr-test-timeline-geometry COMMAND gnostr-test-timeline-geometry)
   set_tests_properties(gnostr-test-timeline-geometry PROPERTIES
     TIMEOUT 30
@@ -1486,7 +1435,6 @@ if (BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/src/util)
   target_link_libraries(gnostr-test-media-url-policy PRIVATE
     PkgConfig::GLIB PkgConfig::GIO)
-  _gnostr_apply_sanitizers(gnostr-test-media-url-policy)
   add_test(NAME gnostr-test-media-url-policy
     COMMAND gnostr-test-media-url-policy)
   set_tests_properties(gnostr-test-media-url-policy PROPERTIES
@@ -1515,7 +1463,6 @@ if (BUILD_TESTING)
       target_compile_definitions(gnostr-test-media-service PRIVATE
         HAVE_GSTREAMER=1)
     endif()
-    _gnostr_apply_sanitizers(gnostr-test-media-service)
     add_test(NAME gnostr-test-media-service COMMAND gnostr-test-media-service)
     set_tests_properties(gnostr-test-media-service PROPERTIES
       TIMEOUT 30
@@ -1534,7 +1481,6 @@ if (BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(gnostr-test-timeline-hydrator PRIVATE
     PkgConfig::GLIB PkgConfig::GIO gn_content_parser)
-  _gnostr_apply_sanitizers(gnostr-test-timeline-hydrator)
   add_test(NAME gnostr-test-timeline-hydrator COMMAND gnostr-test-timeline-hydrator)
   set_tests_properties(gnostr-test-timeline-hydrator PROPERTIES
     TIMEOUT 30
@@ -1560,7 +1506,6 @@ if (BUILD_TESTING)
     ${PROJECT_ROOT}/nostr-gobject/include)
   target_link_libraries(gnostr-test-timeline-feed-controller PRIVATE
     PkgConfig::GLIB PkgConfig::GIO nostr_gobject gn_content_parser)
-  _gnostr_apply_sanitizers(gnostr-test-timeline-feed-controller)
   add_test(NAME gnostr-test-timeline-feed-controller COMMAND gnostr-test-timeline-feed-controller)
   set_tests_properties(gnostr-test-timeline-feed-controller PROPERTIES
     TIMEOUT 30
@@ -1594,7 +1539,6 @@ if (BUILD_TESTING)
     target_link_options(gnostr-test-timeline-source PRIVATE
       -Wl,--unresolved-symbols=ignore-in-object-files)
   endif()
-  _gnostr_apply_sanitizers(gnostr-test-timeline-source)
   add_test(NAME gnostr-test-timeline-source-live COMMAND gnostr-test-timeline-source)
   set_tests_properties(gnostr-test-timeline-source-live PROPERTIES
     TIMEOUT 30
@@ -1616,7 +1560,6 @@ if (BUILD_TESTING)
   # Disable async discovery (avoids nostr_simple_pool and relay dependencies)
   target_compile_definitions(gnostr-test-nip66-relay-discovery PRIVATE GNOSTR_NIP66_TEST_ONLY=1)
   target_link_libraries(gnostr-test-nip66-relay-discovery PRIVATE PkgConfig::GLIB PkgConfig::GIO PkgConfig::JSON_GLIB nostr_json libgo nostr_gobject)
-  _gnostr_apply_sanitizers(gnostr-test-nip66-relay-discovery)
   add_test(NAME gnostr-test-nip66-relay-discovery COMMAND gnostr-test-nip66-relay-discovery)
   set_tests_properties(gnostr-test-nip66-relay-discovery PROPERTIES
     TIMEOUT 30
@@ -1627,7 +1570,6 @@ if (BUILD_TESTING)
   target_compile_features(gnostr-test-youtube-url PRIVATE c_std_11)
   target_include_directories(gnostr-test-youtube-url PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(gnostr-test-youtube-url PRIVATE PkgConfig::GLIB)
-  _gnostr_apply_sanitizers(gnostr-test-youtube-url)
   add_test(NAME gnostr-test-youtube-url COMMAND gnostr-test-youtube-url)
   set_tests_properties(gnostr-test-youtube-url PROPERTIES
     TIMEOUT 30
@@ -1642,7 +1584,6 @@ if (BUILD_TESTING)
   if (UNIX AND NOT APPLE)
     target_link_libraries(gnostr-test-chess-engine PRIVATE m)
   endif()
-  _gnostr_apply_sanitizers(gnostr-test-chess-engine)
   add_test(NAME gnostr-test-chess-engine COMMAND gnostr-test-chess-engine)
   set_tests_properties(gnostr-test-chess-engine PROPERTIES
     TIMEOUT 60
@@ -1657,7 +1598,6 @@ if (BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(gnostr-test-filter-set PRIVATE
     PkgConfig::GLIB PkgConfig::GIO PkgConfig::JSON_GLIB)
-  _gnostr_apply_sanitizers(gnostr-test-filter-set)
   add_test(NAME gnostr-test-filter-set COMMAND gnostr-test-filter-set)
   set_tests_properties(gnostr-test-filter-set PROPERTIES
     TIMEOUT 30
@@ -1673,7 +1613,6 @@ if (BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(gnostr-test-filter-set-manager PRIVATE
     PkgConfig::GLIB PkgConfig::GIO PkgConfig::JSON_GLIB)
-  _gnostr_apply_sanitizers(gnostr-test-filter-set-manager)
   add_test(NAME gnostr-test-filter-set-manager
     COMMAND gnostr-test-filter-set-manager)
   set_tests_properties(gnostr-test-filter-set-manager PROPERTIES
@@ -1695,7 +1634,6 @@ if (BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(gnostr-test-filter-set-predefined PRIVATE
     PkgConfig::GLIB PkgConfig::GIO PkgConfig::JSON_GLIB)
-  _gnostr_apply_sanitizers(gnostr-test-filter-set-predefined)
   add_test(NAME gnostr-test-filter-set-predefined
     COMMAND gnostr-test-filter-set-predefined)
   set_tests_properties(gnostr-test-filter-set-predefined PROPERTIES
@@ -1717,7 +1655,6 @@ if (BUILD_TESTING)
   target_link_libraries(gnostr-test-filter-set-query PRIVATE
     PkgConfig::GLIB PkgConfig::GIO PkgConfig::JSON_GLIB
     nostr_gobject)
-  _gnostr_apply_sanitizers(gnostr-test-filter-set-query)
   add_test(NAME gnostr-test-filter-set-query
     COMMAND gnostr-test-filter-set-query)
   set_tests_properties(gnostr-test-filter-set-query PROPERTIES
@@ -1740,7 +1677,6 @@ if (BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(gnostr-test-filter-set-sync PRIVATE
     PkgConfig::GLIB PkgConfig::GIO PkgConfig::JSON_GLIB)
-  _gnostr_apply_sanitizers(gnostr-test-filter-set-sync)
   add_test(NAME gnostr-test-filter-set-sync
     COMMAND gnostr-test-filter-set-sync)
   set_tests_properties(gnostr-test-filter-set-sync PROPERTIES
@@ -1765,7 +1701,6 @@ if (BUILD_TESTING)
       PkgConfig::GLIB PkgConfig::GIO PkgConfig::JSON_GLIB
       nostr_gobject
       nostr_nip51_core)
-    _gnostr_apply_sanitizers(gnostr-test-nip51-loader)
     add_test(NAME gnostr-test-nip51-loader
       COMMAND gnostr-test-nip51-loader)
     set_tests_properties(gnostr-test-nip51-loader PROPERTIES
@@ -1821,7 +1756,6 @@ if (BUILD_TESTING)
     else()
       target_link_options(gnostr-test-event-model-windowing PRIVATE -Wl,--unresolved-symbols=ignore-in-object-files)
     endif()
-    _gnostr_apply_sanitizers(gnostr-test-event-model-windowing)
     set_tests_properties(gnostr-test-event-model-windowing PROPERTIES
       LABELS "model;windowing;unit;gnostr")
 
@@ -1874,7 +1808,6 @@ if (BUILD_TESTING)
     else()
       target_link_options(gnostr-test-event-item-txn-budget PRIVATE -Wl,--unresolved-symbols=ignore-in-object-files)
     endif()
-    _gnostr_apply_sanitizers(gnostr-test-event-item-txn-budget)
     set_tests_properties(gnostr-test-event-item-txn-budget PROPERTIES
       LABELS "model;item;txn;unit;gnostr")
 
@@ -1925,7 +1858,6 @@ if (BUILD_TESTING)
         endif()
       endif()
     endif()
-    _gnostr_apply_sanitizers(gnostr-test-delete-authorization)
     set_tests_properties(gnostr-test-delete-authorization PROPERTIES
         LABELS "nip09;delete;integ;gnostr")
 
@@ -1976,7 +1908,6 @@ if (BUILD_TESTING)
       endif()
     endif()
     target_compile_definitions(gnostr-test-ndb-main-thread-violations PRIVATE GNOSTR_TESTING)
-    _gnostr_apply_sanitizers(gnostr-test-ndb-main-thread-violations)
     set_tests_properties(gnostr-test-ndb-main-thread-violations PROPERTIES
       LABELS "architecture;latency;ndb;integ;gnostr")
 
@@ -2026,7 +1957,6 @@ if (BUILD_TESTING)
       endif()
     endif()
     target_compile_definitions(gnostr-test-real-bind-latency PRIVATE GNOSTR_TESTING)
-    _gnostr_apply_sanitizers(gnostr-test-real-bind-latency)
     set_tests_properties(gnostr-test-real-bind-latency PROPERTIES
       LABELS "latency;bind;real;integ;gnostr;gtk;widget")
 

@@ -89,11 +89,6 @@ if(HAVE_LMDB)
   endif()
 endif()
 
-# Apply sanitizer link flags when available
-if(COMMAND apply_sanitizers)
-  apply_sanitizers(${APP_NAME})
-endif()
-
 install(TARGETS ${APP_NAME} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # ---- GSettings schema compilation (development builds) ----

@@ -31,7 +31,6 @@ if(TARGET grotto-daemon AND "NIP55L_TEST_TRUST_ENV=1" IN_LIST _nip55l_definition
   target_compile_definitions(test-profile-integration PRIVATE PROFILE_DAEMON_BIN="$<TARGET_FILE:grotto-daemon>"
       PROFILE_TEST_TLS_PEM="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/profile-images-test.pem")
   add_dependencies(test-profile-integration grotto-daemon grotto-schemas)
-  apply_test_sanitizers(test-profile-integration)
   add_test(NAME signer/profile-integration COMMAND test-profile-integration)
   set_tests_properties(signer/profile-integration PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "signer;profile;integration"
     ENVIRONMENT "${_UI_TEST_ENV};GSETTINGS_SCHEMA_DIR=${CMAKE_CURRENT_BINARY_DIR}/..;GSETTINGS_BACKEND=memory;ADW_DISABLE_PORTAL=1")
@@ -46,7 +45,6 @@ foreach(suite onboarding home-model)
   add_executable(test-${suite} test-${suite}.c ${APP_GRESOURCE_C})
   target_link_libraries(test-${suite} PRIVATE grotto_app_test_core nostrc-test-bus)
   target_include_directories(test-${suite} PRIVATE ${SIGNER_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/tests/common)
-  apply_test_sanitizers(test-${suite})
   set(_identity_suite ${suite})
   if(suite STREQUAL "home-model")
     set(_identity_suite identity-model)

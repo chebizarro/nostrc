@@ -151,10 +151,3 @@ if(UNIX AND NOT APPLE AND NOT CYGWIN AND SESSION_RELAYD_GIO_FOUND)
     ENVIRONMENT "NOSTR_SESSION_RELAYD=$<TARGET_FILE:nostr-session-relayd>"
     LABELS "relay;session-relay;dbus;integration")
 endif()
-
-if(COMMAND apply_sanitizers)
-  get_property(_relayd_test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
-  foreach(_target IN LISTS _relayd_test_targets)
-    apply_sanitizers(${_target})
-  endforeach()
-endif()

@@ -21,7 +21,6 @@ target_compile_definitions(fips_diff PRIVATE
   FIPS_DIFF_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/../vectors"
   FIPS_DIFF_PIN="${diff_pin}")
 apply_warnings(fips_diff)
-apply_sanitizers(fips_diff)
 
 # Existing fips-ci.yml builds explicit targets, including only the host in TSan.
 # Keep its build closure complete without changing the workflow or linking the
@@ -103,7 +102,6 @@ target_link_libraries(fips_diff_settle PRIVATE fips_core PkgConfig::FIPS_DIFF_JA
 set_target_properties(fips_diff_settle PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 target_compile_definitions(fips_diff_settle PRIVATE FIPS_TEST_HOOKS FIPS_SETTLE_VECTOR="${CMAKE_CURRENT_SOURCE_DIR}/../vectors/settle.json")
 apply_warnings(fips_diff_settle)
-apply_sanitizers(fips_diff_settle)
 add_test(NAME FipsDiffSettle COMMAND fips_diff_settle)
 set_tests_properties(FipsDiffSettle PROPERTIES TIMEOUT 30 LABELS "fips;diff;fips-diff")
 nostrc_describe_test(FipsDiffSettle OWNER libfips-core TARGETS fips_diff_settle

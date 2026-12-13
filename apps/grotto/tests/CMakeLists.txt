@@ -3,6 +3,7 @@
 
 cmake_minimum_required(VERSION 3.22)
 project(grotto-tests C)
+include("${CMAKE_CURRENT_LIST_DIR}/../../../cmake/NostrcSanitizers.cmake")
 
 enable_testing()
 
@@ -77,21 +78,6 @@ if(TARGET nostr_nip55l_core)
     list(APPEND SIGNER_TEST_LIBS nostr_nip55l_core)
 endif()
 
-# Sanitizer helper
-function(apply_test_sanitizers target)
-    if(GO_ENABLE_TSAN)
-        target_compile_options(${target} PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
-        target_link_options(${target} PRIVATE -fsanitize=thread)
-    elseif(GO_ENABLE_ASAN)
-        target_compile_options(${target} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
-        target_link_options(${target} PRIVATE -fsanitize=address)
-    endif()
-    if(GO_ENABLE_UBSAN)
-        target_compile_options(${target} PRIVATE -fsanitize=undefined)
-        target_link_options(${target} PRIVATE -fsanitize=undefined)
-    endif()
-endfunction()
-
 # ==============================================================================
 # Test: Crypto operations (key generation, signing, verification, NIP-49)
 # ==============================================================================
@@ -100,7 +86,6 @@ target_include_directories(test-crypto PRIVATE ${SIGNER_INCLUDE_DIRS})
 target_link_libraries(test-crypto PRIVATE ${SIGNER_TEST_LIBS})
 target_link_directories(test-crypto PRIVATE ${SIGNER_TEST_LINK_DIRS})
 target_compile_features(test-crypto PRIVATE c_std_11)
-apply_test_sanitizers(test-crypto)
 
 add_test(NAME signer/crypto COMMAND test-crypto)
 set_tests_properties(signer/crypto PROPERTIES
@@ -117,7 +102,6 @@ target_include_directories(test-identity PRIVATE ${SIGNER_INCLUDE_DIRS})
 target_link_libraries(test-identity PRIVATE ${SIGNER_TEST_LIBS})
 target_link_directories(test-identity PRIVATE ${SIGNER_TEST_LINK_DIRS})
 target_compile_features(test-identity PRIVATE c_std_11)
-apply_test_sanitizers(test-identity)
 
 add_test(NAME signer/identity COMMAND test-identity)
 set_tests_properties(signer/identity PROPERTIES
@@ -134,7 +118,6 @@ target_include_directories(test-session PRIVATE ${SIGNER_INCLUDE_DIRS})
 target_link_libraries(test-session PRIVATE ${SIGNER_TEST_LIBS})
 target_link_directories(test-session PRIVATE ${SIGNER_TEST_LINK_DIRS})
 target_compile_features(test-session PRIVATE c_std_11)
-apply_test_sanitizers(test-session)
 
 add_test(NAME signer/session COMMAND test-session)
 set_tests_properties(signer/session PROPERTIES
@@ -159,7 +142,6 @@ target_include_directories(test-dbus PRIVATE ${SIGNER_INCLUDE_DIRS})
 target_link_libraries(test-dbus PRIVATE ${SIGNER_TEST_LIBS})
 target_link_directories(test-dbus PRIVATE ${SIGNER_TEST_LINK_DIRS})
 target_compile_features(test-dbus PRIVATE c_std_11)
-apply_test_sanitizers(test-dbus)
 
 add_test(NAME signer/dbus COMMAND test-dbus)
 set_tests_properties(signer/dbus PROPERTIES
@@ -181,7 +163,6 @@ target_include_directories(test-legacy-dirs PRIVATE ${SIGNER_INCLUDE_DIRS})
 target_link_libraries(test-legacy-dirs PRIVATE ${SIGNER_TEST_LIBS})
 target_link_directories(test-legacy-dirs PRIVATE ${SIGNER_TEST_LINK_DIRS})
 target_compile_features(test-legacy-dirs PRIVATE c_std_11)
-apply_test_sanitizers(test-legacy-dirs)
 add_test(NAME signer/legacy-dirs COMMAND test-legacy-dirs)
 
 add_executable(test-rate-limiter
@@ -192,7 +173,6 @@ target_include_directories(test-rate-limiter PRIVATE ${SIGNER_INCLUDE_DIRS})
 target_link_libraries(test-rate-limiter PRIVATE ${SIGNER_TEST_LIBS})
 target_link_directories(test-rate-limiter PRIVATE ${SIGNER_TEST_LINK_DIRS})
 target_compile_features(test-rate-limiter PRIVATE c_std_11)
-apply_test_sanitizers(test-rate-limiter)
 
 add_test(NAME signer/rate-limiter COMMAND test-rate-limiter)
 set_tests_properties(signer/rate-limiter PROPERTIES
@@ -217,7 +197,6 @@ target_link_libraries(test-ui PRIVATE
 )
 target_link_directories(test-ui PRIVATE ${SIGNER_TEST_LINK_DIRS})
 target_compile_features(test-ui PRIVATE c_std_11)
-apply_test_sanitizers(test-ui)
 
 add_test(NAME signer/ui COMMAND test-ui)
 # On macOS there is no x11 backend; use the native backend instead.
@@ -259,7 +238,6 @@ add_executable(test-approval-dialog
 target_include_directories(test-approval-dialog PRIVATE ${SIGNER_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/tests/common)
 target_link_libraries(test-approval-dialog PRIVATE PkgConfig::GTK4 PkgConfig::ADWAITA PkgConfig::GLIB PkgConfig::JSON_GLIB libnostr nostr_json nip19)
 target_compile_features(test-approval-dialog PRIVATE c_std_11)
-apply_test_sanitizers(test-approval-dialog)
 
 add_test(NAME signer/approval-dialog COMMAND test-approval-dialog)
 set_tests_properties(signer/approval-dialog PROPERTIES
@@ -285,7 +263,6 @@ if(SODIUM_FOUND)
     target_link_libraries(test-secure-mem PRIVATE PkgConfig::SODIUM)
     target_compile_definitions(test-secure-mem PRIVATE GNOSTR_HAVE_SODIUM=1)
 endif()
-apply_test_sanitizers(test-secure-mem)
 
 add_test(NAME signer/secure-mem COMMAND test-secure-mem)
 set_tests_properties(signer/secure-mem PROPERTIES
@@ -301,7 +278,6 @@ if(GST_FOUND AND ZBAR_FOUND AND QRENCODE_FOUND)
   target_include_directories(test-qr-scanner PRIVATE ${SIGNER_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/tests/common)
   target_compile_definitions(test-qr-scanner PRIVATE HAVE_GSTREAMER=1 HAVE_ZBAR=1 HAVE_QRENCODE=1 GROTTO_QR_TESTING=1)
   target_link_libraries(test-qr-scanner PRIVATE ${SIGNER_TEST_LIBS} PkgConfig::GTK4 PkgConfig::GST PkgConfig::ZBAR PkgConfig::QRENCODE nostr_nip46_core)
-  apply_test_sanitizers(test-qr-scanner)
   add_test(NAME signer/qr-scanner COMMAND test-qr-scanner)
   set_tests_properties(signer/qr-scanner PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 LABELS "signer;ui;camera" ENVIRONMENT "${_UI_TEST_ENV}")
 endif()
@@ -323,7 +299,6 @@ if(TARGET nostr_nip44_core)
 endif()
 target_link_directories(test-signer-core PRIVATE ${SIGNER_TEST_LINK_DIRS})
 target_compile_features(test-signer-core PRIVATE c_std_11)
-apply_test_sanitizers(test-signer-core)
 
 add_test(NAME signer/signer-core COMMAND test-signer-core)
 set_tests_properties(signer/signer-core PROPERTIES
@@ -363,7 +338,6 @@ if(TARGET grotto_bunker_core)
     target_link_directories(test-profile-guard PRIVATE ${SIGNER_TEST_LINK_DIRS})
     target_compile_features(test-profile-guard PRIVATE c_std_11)
     target_compile_options(test-profile-guard PRIVATE -Wall -Wextra -Werror)
-    apply_test_sanitizers(test-profile-guard)
     add_test(NAME signer/profile-guard COMMAND test-profile-guard)
     set_tests_properties(signer/profile-guard PROPERTIES
         TIMEOUT 60
@@ -377,7 +351,6 @@ if(UNIX AND TARGET grotto_bunker_core)
     target_link_libraries(test-bunker-startup PRIVATE grotto_bunker_core PkgConfig::G00_SOUP)
     target_compile_features(test-bunker-startup PRIVATE c_std_11)
     target_compile_options(test-bunker-startup PRIVATE -Wall -Wextra -Werror)
-    apply_test_sanitizers(test-bunker-startup)
     add_dependencies(test-bunker-startup grotto-schemas)
     add_dependencies(signer-tests test-bunker-startup)
     add_test(NAME signer/bunker-startup COMMAND test-bunker-startup)
@@ -400,7 +373,6 @@ if(UNIX AND TARGET grotto-daemon AND TARGET nostr_nip46_core)
     target_link_directories(test-bunker-e2e PRIVATE ${SIGNER_TEST_LINK_DIRS})
     target_compile_features(test-bunker-e2e PRIVATE c_std_11)
     target_compile_options(test-bunker-e2e PRIVATE -Wall -Wextra -Werror)
-    apply_test_sanitizers(test-bunker-e2e)
     add_dependencies(test-bunker-e2e grotto-daemon grotto-schemas)
     add_dependencies(signer-tests test-bunker-e2e)
     add_test(NAME signer/bunker-e2e COMMAND test-bunker-e2e

@@ -278,101 +278,7 @@ option(ENABLE_NSON "Enable NSON compilation" OFF)
 
 # (enable_testing already called at the top)
 
-# Sanitizer helper (Debug builds)
-function(apply_sanitizers target)
-  # A static archive has no link step of its own: its consumers must select
-  # the compiler's sanitizer runtime when they link the instrumented objects.
-  get_target_property(_type ${target} TYPE)
-  set(_link_scope PRIVATE)
-  if(_type STREQUAL "STATIC_LIBRARY")
-    set(_link_scope PUBLIC)
-  endif()
-  # Always honor GO_ENABLE_* toggles regardless of build type so CI (which may
-  # use RelWithDebInfo) still links sanitizer DSOs for executables.
-  # -fsanitize=* on the link line selects the compiler's own runtime. Never name
-  # tsan/asan/ubsan libraries explicitly: under Clang that adds GCC's shared
-  # runtime beside Clang's static one, and two TSan runtimes crash at startup.
-  if (GO_ENABLE_TSAN)
-    target_compile_options(${target} PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
-    target_link_options(${target} ${_link_scope} -fsanitize=thread)
-  endif()
-  if (GO_ENABLE_ASAN)
-    target_compile_options(${target} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
-    target_link_options(${target} ${_link_scope} -fsanitize=address)
-  endif()
-  if (GO_ENABLE_UBSAN)
-    target_compile_options(${target} PRIVATE -fsanitize=undefined)
-    target_link_options(${target} ${_link_scope} -fsanitize=undefined)
-  endif()
-endfunction()
-
-# Workspace-wide sanitizer flags: every library and executable configured below
-# is compiled and linked with them. -fsanitize=* on the link line selects the
-# compiler's own runtime; an explicit -ltsan/-lasan would add a second one (see
-# apply_sanitizers).
-#
-# ThreadSanitizer applies in every build type (nostrc-85vxz). TSan models only
-# the synchronization it compiled, and FindOrVendorNsync instruments the
-# vendored nsync whenever it is on, so a build type that skipped these flags
-# instrumented nothing else and could not even link a shared library that
-# pulls those nsync objects (libnostr-json). AddressSanitizer and UBSan keep
-# their Debug-only workspace flags.
-if (GO_ENABLE_TSAN)
-  if (CMAKE_BUILD_TYPE STREQUAL "Debug")
-    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer -O2)
-  else()
-    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
-  endif()
-  add_link_options(-fsanitize=thread)
-  set(CMAKE_EXE_LINKER_FLAGS_DEBUG "${CMAKE_EXE_LINKER_FLAGS_DEBUG} -fsanitize=thread")
-  set(CMAKE_SHARED_LINKER_FLAGS_DEBUG "${CMAKE_SHARED_LINKER_FLAGS_DEBUG} -fsanitize=thread")
-  set(CMAKE_MODULE_LINKER_FLAGS_DEBUG "${CMAKE_MODULE_LINKER_FLAGS_DEBUG} -fsanitize=thread")
-  set(CMAKE_C_STANDARD_LIBRARIES "${CMAKE_C_STANDARD_LIBRARIES} -fsanitize=thread")
-  # Also set for single-config generators
-  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=thread")
-  set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fsanitize=thread")
-  set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -fsanitize=thread")
-elseif (CMAKE_BUILD_TYPE STREQUAL "Debug")
-  if (GO_ENABLE_ASAN)
-    add_compile_options(-fsanitize=address -fno-omit-frame-pointer -O2)
-    add_link_options(-fsanitize=address)
-    # Ensure compile/link driver always carries sanitizer in Debug (optimized)
-    set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -fsanitize=address -fno-omit-frame-pointer -O2")
-    set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -fsanitize=address -fno-omit-frame-pointer -O2")
-    # Apply to all executables/shared libs as well (AppleClang needs it on the final link)
-    set(CMAKE_EXE_LINKER_FLAGS_DEBUG "${CMAKE_EXE_LINKER_FLAGS_DEBUG} -fsanitize=address")
-    set(CMAKE_SHARED_LINKER_FLAGS_DEBUG "${CMAKE_SHARED_LINKER_FLAGS_DEBUG} -fsanitize=address")
-    set(CMAKE_MODULE_LINKER_FLAGS_DEBUG "${CMAKE_MODULE_LINKER_FLAGS_DEBUG} -fsanitize=address")
-  endif()
-  if (GO_ENABLE_UBSAN)
-    add_compile_options(-fsanitize=undefined -O2)
-    add_link_options(-fsanitize=undefined)
-    set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -fsanitize=undefined -O2")
-    set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -fsanitize=undefined -O2")
-    set(CMAKE_EXE_LINKER_FLAGS_DEBUG "${CMAKE_EXE_LINKER_FLAGS_DEBUG} -fsanitize=undefined")
-    set(CMAKE_SHARED_LINKER_FLAGS_DEBUG "${CMAKE_SHARED_LINKER_FLAGS_DEBUG} -fsanitize=undefined")
-    set(CMAKE_MODULE_LINKER_FLAGS_DEBUG "${CMAKE_MODULE_LINKER_FLAGS_DEBUG} -fsanitize=undefined")
-  endif()
-  # Ensure executables and shared libs link the sanitizer runtime
-  if (GO_ENABLE_ASAN)
-    set(CMAKE_EXE_LINKER_FLAGS_DEBUG "${CMAKE_EXE_LINKER_FLAGS_DEBUG} -fsanitize=address")
-    set(CMAKE_SHARED_LINKER_FLAGS_DEBUG "${CMAKE_SHARED_LINKER_FLAGS_DEBUG} -fsanitize=address")
-    set(CMAKE_MODULE_LINKER_FLAGS_DEBUG "${CMAKE_MODULE_LINKER_FLAGS_DEBUG} -fsanitize=address")
-    set(CMAKE_C_STANDARD_LIBRARIES "${CMAKE_C_STANDARD_LIBRARIES} -fsanitize=address")
-    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=address")
-    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fsanitize=address")
-    set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -fsanitize=address")
-  endif()
-  if (GO_ENABLE_UBSAN)
-    set(CMAKE_EXE_LINKER_FLAGS_DEBUG "${CMAKE_EXE_LINKER_FLAGS_DEBUG} -fsanitize=undefined")
-    set(CMAKE_SHARED_LINKER_FLAGS_DEBUG "${CMAKE_SHARED_LINKER_FLAGS_DEBUG} -fsanitize=undefined")
-    set(CMAKE_MODULE_LINKER_FLAGS_DEBUG "${CMAKE_MODULE_LINKER_FLAGS_DEBUG} -fsanitize=undefined")
-    set(CMAKE_C_STANDARD_LIBRARIES "${CMAKE_C_STANDARD_LIBRARIES} -fsanitize=undefined")
-    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=undefined")
-    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fsanitize=undefined")
-    set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -fsanitize=undefined")
-  endif()
-endif()
+include(NostrcSanitizers)
 
 # Resolve this option before libjson tests inspect it on the first configure.
 option(NOSTR_WITH_GLIB "Enable GLib integration layer in libnostr (fails if requested but unavailable)" ON)
@@ -381,7 +287,6 @@ option(NOSTR_WITH_GLIB "Enable GLib integration layer in libnostr (fails if requ
 add_subdirectory(libgo)
 add_subdirectory(libjson)
 add_subdirectory(libnostr)
-apply_sanitizers(nostr)
 
 # Applications inherit sanitizer setup and the foundations' usage requirements.
 option(BUILD_RELAYD "Build the relayd application (requires nsync)" ON)
@@ -635,7 +540,6 @@ target_link_libraries(relay_smoke PRIVATE libnostr nostr_json)
 # nsync resolved once at the top of this file; nostrc::nsync (INTERFACE)
 # carries include dirs + link line for both system and vendored modes.
 target_link_libraries(relay_smoke PRIVATE nostrc::nsync)
-apply_sanitizers(relay_smoke)
 
 # NostrdB store demo (optional; requires an installed 'nostrdb' library)
 option(ENABLE_NOSTRDB_DEMO "Build ndb_store_demo (requires nostrdb library)" OFF)
@@ -646,7 +550,6 @@ if (ENABLE_NOSTRDB_DEMO)
     target_link_libraries(ndb_store_demo PRIVATE libnostr nostr_json ${NOSTRDB_LIB})
     target_include_directories(ndb_store_demo PRIVATE ${NSYNC_INCLUDE_DIR})
     target_link_libraries(ndb_store_demo PRIVATE ${NSYNC_LIB})
-    apply_sanitizers(ndb_store_demo)
   else()
     message(WARNING "nostrdb library not found; skipping ndb_store_demo. Set ENABLE_NOSTRDB_DEMO=ON and provide NOSTRDB_LIB path to build.")
   endif()
@@ -790,7 +693,6 @@ if (TARGET nostr)
       # nsync dependency required via libgo headers used transitively;
       # nostrc::nsync is resolved centrally (system or vendored copy).
       target_link_libraries(json_provider_demo PRIVATE nostrc::nsync)
-      apply_sanitizers(json_provider_demo)
     endif()
   endif()
 endif()

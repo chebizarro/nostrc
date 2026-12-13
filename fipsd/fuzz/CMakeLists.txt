@@ -15,7 +15,6 @@ foreach(_surface control config)
   set_target_properties(${_target} PROPERTIES
     C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
   apply_warnings(${_target})
-  apply_sanitizers(${_target})
   target_compile_options(${_target} PRIVATE -fsanitize=fuzzer)
   target_link_options(${_target} PRIVATE -fsanitize=fuzzer)
 endforeach()

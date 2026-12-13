@@ -74,23 +74,6 @@ set(NOSTR_TESTING_LIBRARY nostr_testing PARENT_SCOPE)
 set(NOSTR_TESTING_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include PARENT_SCOPE)
 set(NOSTR_TEST_FIXTURES_DIR ${CMAKE_CURRENT_SOURCE_DIR}/fixtures PARENT_SCOPE)
 
-# Sanitizer support (inherit from root)
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    if(GO_ENABLE_TSAN)
-        target_compile_options(nostr_testing PRIVATE -fsanitize=thread)
-        target_link_options(nostr_testing PRIVATE -fsanitize=thread)
-    else()
-        if(GO_ENABLE_ASAN)
-            target_compile_options(nostr_testing PRIVATE -fsanitize=address)
-            target_link_options(nostr_testing PRIVATE -fsanitize=address)
-        endif()
-        if(GO_ENABLE_UBSAN)
-            target_compile_options(nostr_testing PRIVATE -fsanitize=undefined)
-            target_link_options(nostr_testing PRIVATE -fsanitize=undefined)
-        endif()
-    endif()
-endif()
-
 # Compiler warnings
 target_compile_options(nostr_testing PRIVATE -Wall -Wextra)
 
@@ -113,23 +96,6 @@ target_include_directories(test_harness_example PRIVATE
     ${SECP256K1_INCLUDE_DIRS}
 )
 target_link_directories(test_harness_example PRIVATE ${SECP256K1_LIBRARY_DIRS})
-
-# Apply sanitizers to example test
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    if(GO_ENABLE_TSAN)
-        target_compile_options(test_harness_example PRIVATE -fsanitize=thread)
-        target_link_options(test_harness_example PRIVATE -fsanitize=thread)
-    else()
-        if(GO_ENABLE_ASAN)
-            target_compile_options(test_harness_example PRIVATE -fsanitize=address)
-            target_link_options(test_harness_example PRIVATE -fsanitize=address)
-        endif()
-        if(GO_ENABLE_UBSAN)
-            target_compile_options(test_harness_example PRIVATE -fsanitize=undefined)
-            target_link_options(test_harness_example PRIVATE -fsanitize=undefined)
-        endif()
-    endif()
-endif()
 
 # Register test with CTest
 add_test(NAME TestHarnessExample COMMAND test_harness_example)
@@ -160,23 +126,6 @@ target_include_directories(mock-relay PRIVATE
 )
 target_link_directories(mock-relay PRIVATE ${LWS_LIBRARY_DIRS})
 
-# Apply sanitizers to mock-relay
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    if(GO_ENABLE_TSAN)
-        target_compile_options(mock-relay PRIVATE -fsanitize=thread)
-        target_link_options(mock-relay PRIVATE -fsanitize=thread)
-    else()
-        if(GO_ENABLE_ASAN)
-            target_compile_options(mock-relay PRIVATE -fsanitize=address)
-            target_link_options(mock-relay PRIVATE -fsanitize=address)
-        endif()
-        if(GO_ENABLE_UBSAN)
-            target_compile_options(mock-relay PRIVATE -fsanitize=undefined)
-            target_link_options(mock-relay PRIVATE -fsanitize=undefined)
-        endif()
-    endif()
-endif()
-
 # ============================================================================
 # Mock Relay Server Tests
 # ============================================================================
@@ -205,23 +154,6 @@ target_link_directories(test_mock_relay_server PRIVATE
     ${SECP256K1_LIBRARY_DIRS}
     ${LWS_LIBRARY_DIRS}
 )
-
-# Apply sanitizers to mock relay server test
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    if(GO_ENABLE_TSAN)
-        target_compile_options(test_mock_relay_server PRIVATE -fsanitize=thread)
-        target_link_options(test_mock_relay_server PRIVATE -fsanitize=thread)
-    else()
-        if(GO_ENABLE_ASAN)
-            target_compile_options(test_mock_relay_server PRIVATE -fsanitize=address)
-            target_link_options(test_mock_relay_server PRIVATE -fsanitize=address)
-        endif()
-        if(GO_ENABLE_UBSAN)
-            target_compile_options(test_mock_relay_server PRIVATE -fsanitize=undefined)
-            target_link_options(test_mock_relay_server PRIVATE -fsanitize=undefined)
-        endif()
-    endif()
-endif()
 
 add_test(NAME MockRelayServerBasic COMMAND test_mock_relay_server)
 set_tests_properties(MockRelayServerBasic PROPERTIES
@@ -253,23 +185,6 @@ target_link_directories(test_mock_relay_integration PRIVATE
     ${SECP256K1_LIBRARY_DIRS}
     ${LWS_LIBRARY_DIRS}
 )
-
-# Apply sanitizers to integration test
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    if(GO_ENABLE_TSAN)
-        target_compile_options(test_mock_relay_integration PRIVATE -fsanitize=thread)
-        target_link_options(test_mock_relay_integration PRIVATE -fsanitize=thread)
-    else()
-        if(GO_ENABLE_ASAN)
-            target_compile_options(test_mock_relay_integration PRIVATE -fsanitize=address)
-            target_link_options(test_mock_relay_integration PRIVATE -fsanitize=address)
-        endif()
-        if(GO_ENABLE_UBSAN)
-            target_compile_options(test_mock_relay_integration PRIVATE -fsanitize=undefined)
-            target_link_options(test_mock_relay_integration PRIVATE -fsanitize=undefined)
-        endif()
-    endif()
-endif()
 
 add_test(NAME MockRelayIntegration COMMAND test_mock_relay_integration)
 set_tests_properties(MockRelayIntegration PROPERTIES
@@ -333,23 +248,6 @@ target_include_directories(test_signer_integration PRIVATE
 )
 target_link_directories(test_signer_integration PRIVATE ${SECP256K1_LIBRARY_DIRS})
 
-# Apply sanitizers
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    if(GO_ENABLE_TSAN)
-        target_compile_options(test_signer_integration PRIVATE -fsanitize=thread)
-        target_link_options(test_signer_integration PRIVATE -fsanitize=thread)
-    else()
-        if(GO_ENABLE_ASAN)
-            target_compile_options(test_signer_integration PRIVATE -fsanitize=address)
-            target_link_options(test_signer_integration PRIVATE -fsanitize=address)
-        endif()
-        if(GO_ENABLE_UBSAN)
-            target_compile_options(test_signer_integration PRIVATE -fsanitize=undefined)
-            target_link_options(test_signer_integration PRIVATE -fsanitize=undefined)
-        endif()
-    endif()
-endif()
-
 add_test(NAME SignerIntegration COMMAND test_signer_integration)
 set_tests_properties(SignerIntegration PROPERTIES
     TIMEOUT 60
@@ -386,23 +284,6 @@ target_link_directories(test_nip46_mock_relay PRIVATE
     ${SECP256K1_LIBRARY_DIRS}
     ${LWS_LIBRARY_DIRS}
 )
-
-# Apply sanitizers
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    if(GO_ENABLE_TSAN)
-        target_compile_options(test_nip46_mock_relay PRIVATE -fsanitize=thread)
-        target_link_options(test_nip46_mock_relay PRIVATE -fsanitize=thread)
-    else()
-        if(GO_ENABLE_ASAN)
-            target_compile_options(test_nip46_mock_relay PRIVATE -fsanitize=address)
-            target_link_options(test_nip46_mock_relay PRIVATE -fsanitize=address)
-        endif()
-        if(GO_ENABLE_UBSAN)
-            target_compile_options(test_nip46_mock_relay PRIVATE -fsanitize=undefined)
-            target_link_options(test_nip46_mock_relay PRIVATE -fsanitize=undefined)
-        endif()
-    endif()
-endif()
 
 add_test(NAME Nip46MockRelay COMMAND test_nip46_mock_relay)
 set_tests_properties(Nip46MockRelay PROPERTIES
@@ -441,22 +322,6 @@ target_link_directories(test_nip46_qr_socket PRIVATE
     ${SECP256K1_LIBRARY_DIRS}
     ${LWS_LIBRARY_DIRS}
 )
-
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    if(GO_ENABLE_TSAN)
-        target_compile_options(test_nip46_qr_socket PRIVATE -fsanitize=thread)
-        target_link_options(test_nip46_qr_socket PRIVATE -fsanitize=thread)
-    else()
-        if(GO_ENABLE_ASAN)
-            target_compile_options(test_nip46_qr_socket PRIVATE -fsanitize=address)
-            target_link_options(test_nip46_qr_socket PRIVATE -fsanitize=address)
-        endif()
-        if(GO_ENABLE_UBSAN)
-            target_compile_options(test_nip46_qr_socket PRIVATE -fsanitize=undefined)
-            target_link_options(test_nip46_qr_socket PRIVATE -fsanitize=undefined)
-        endif()
-    endif()
-endif()
 
 add_test(NAME Nip46QRSocket COMMAND test_nip46_qr_socket)
 set_tests_properties(Nip46QRSocket PROPERTIES
@@ -499,9 +364,6 @@ if(TARGET PkgConfig::MOCK_JSON_GLIB)
   add_executable(test_mock_relay_json_glib tests/test_mock_relay_json_glib.c)
   target_link_libraries(test_mock_relay_json_glib PRIVATE
     PkgConfig::MOCK_JSON_GLIB nostr_testing nostr nostr_json)
-  if(COMMAND apply_sanitizers)
-    apply_sanitizers(test_mock_relay_json_glib)
-  endif()
   add_test(NAME MockRelayJsonGlib COMMAND test_mock_relay_json_glib)
   set_tests_properties(MockRelayJsonGlib PROPERTIES TIMEOUT 30)
 else()

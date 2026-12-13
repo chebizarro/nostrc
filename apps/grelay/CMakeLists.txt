@@ -75,11 +75,6 @@ if(APPLE)
   target_link_options(grelay PRIVATE "SHELL:-framework Security")
 endif()
 
-# Apply sanitizer link flags so TSAN/ASAN DSOs are present when needed
-if (COMMAND apply_sanitizers)
-  apply_sanitizers(grelay)
-endif()
-
 if(BUILD_TESTING)
   add_subdirectory(tests)
 endif()
