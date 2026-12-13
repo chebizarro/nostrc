@@ -207,3 +207,30 @@ work can go to Codex.
   - macOS: ASan 295/295 and TSan 294/294, `fips-diff` 18/18, the ustack/IPv6/loopback/FipsNode/BLE/runtime/process set ×10 under both, soak passed.
   - Linux: GCC `-Werror` 290/290 with 0 warnings, `fips-diff` 18/18, the same set ×20 clean after the test fix, privileged netns interop passed.
   - Windows ARM64: build plus subset 171/171, ustack/FipsNode ×30 clean.
+
+**Wave 33 (merged at 1b6bd8b4d):**
+- **Host IPv6 path:**
+  - `bthow`: IPv6 notices that reach the host wait when the channel is full instead of being dropped.
+  - `fdv9b`: the dispatcher keeps the head of the IPv6 queue until the datagram is sealed and sent. If the final send fails, the ICMP answer quotes the original packet.
+  - `rqzo4`: Packet Too Big at release is documented as intended C behaviour.
+- **Embedded library:** `n64iq.18` is done, so the `n64iq` epic is closed. The example and the out-of-tree two-process test now run on Windows. The out-of-tree test checks that no `--allow-multiple-definition` is needed.
+- **Windows:**
+  - `cz1sk`: netmon wakes on `NotifyIpInterfaceChange` and `NotifyUnicastIpAddressChange`; a new elevated test, `FipsdNodeNetmonChangeTest`, covers it.
+  - `oj8zv`: the IPv6 shim tests are registered on Windows.
+  - `tb7iq`: the `-Wformat` warning is fixed.
+- **Userspace TCP stack:**
+  - `nkmdx`: initial sequence numbers follow RFC 6528, a keyed SipHash of the 4-tuple plus a 4 µs clock, with a new key for each stack.
+  - `sluuo`: the stack resends a TIME_WAIT ACK that the pipe refused, and a SYN no longer counts as a retransmission.
+  - `ncqu2`: windows are 64×MSS. One stream is 31–35% faster, and mixed TUN at 50 ms round trip is 44–86% faster. Memory per connection goes from about 204 to 280 KiB.
+  - `s1dy6`: the perf tool pairs each stream with its own listener, warms up first, and samples after the stack goes quiet.
+  - `4zmkn`: lwIP's ephemeral port could wrap to 0, failing 1 in 16,384 processes. Fixed.
+- **Flaky tests:**
+  - `u60ic`: the BLE two-node test forms its pair over one channel. Its 30 s waits went from 60/150 runs to 0/1,500.
+  - `dyelh` (a node bug): a dial leg now checks its address's state through a new optional transport op, `connection_state`, instead of trusting a stale DISCONNECTED. BLE implements the op. Failures went from 7/750 to 0/750.
+  - `d5348` and `3ski6` stay open. Neither reproduced in about 2,000 runs. `d5348` now prints its peers and legs when it times out.
+- **Found at integration:** `VERSION_MANIFEST.md` conflicted; both entries were kept. The opt-in soak needs `-DFIPSD_ENABLE_INTEROP_SOAK=ON` in a fresh build.
+- **New beads:** `0fqh4` (spurious fast-retransmit cascade), `t94a7`, `jqi14`, `hllw3` and `mmbvh`. Wave 34 is taking all five.
+- **Integrated gates:**
+  - macOS: ASan and TSan 295/295, `fips-diff` 18/18. The ustack/IPv6/loopback/FipsNode/BLE/runtime/process/lwIP set passed ×10 under both (45/45). Soak passed (653 s).
+  - Linux: GCC `-Werror` 291/291 with 0 warnings. The set passed ×20 (43/43). Privileged netns interop passed.
+  - Windows ARM64: 0 warnings. The subset passed 180/180, and ustack/FipsNode/IPv6 ×30 passed 31/31.
