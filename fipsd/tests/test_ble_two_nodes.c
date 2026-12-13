@@ -196,11 +196,10 @@ static void settled(test_node *a, test_node *b, const test_node *root)
  * flow; the link is too young to rekey within the leg's life). The leg can
  * never draw a msg2 or move the link, and is reaped at its handshake
  * deadline with nothing announced (nostrc-hllw3). So the discovery phases
- * after which no step reads the legs (steps 1 and 7: step 5 starts with a
- * disconnect, which ends every leg) are settled once each node's remaining
- * legs are all late, rather than waiting the deadline out; any other leg is
- * still waited for. Step 6 reads the legs step 5 leaves, so step 5 and step
- * 6 keep the zero-leg wait.
+ * in steps 1, 5 and 7 are settled once each node's remaining legs are all
+ * late, rather than waiting the deadline out; any other leg is still waited
+ * for. The disconnect in step 5 and the first carrier loss in step 6 must
+ * end all legs, including any such leg.
  * Read on the node's dispatcher at each convergence barrier, as the
  * snapshot that follows the barrier is published. */
 typedef struct leg_audit { handlers *node; atomic_size_t legs, late; } leg_audit;
@@ -364,7 +363,7 @@ static void discovery_proof(void)
     links_down(&a, &b);
     assert(fipsd_node_handlers_connect(a.h, &b.identity, (fips_transport_id){1}, b.addr) == 0);
     links_up(&a, &b);
-    discovery_settled(&a, &b, root, "node-directed redial", false);
+    discovery_settled(&a, &b, root, "node-directed redial", true);
     datagram(&a, &b, 1000, 2000, "after the redial");
     /* 6. The link dies under both nodes, twice: the redial after the first loss
      * crosses the dial A's transport makes on rediscovery, and the second loss
@@ -379,14 +378,22 @@ static void discovery_proof(void)
     for (int loss = 0; loss < 2; ++loss) {
         size_t held_a = legs_of(&a), held_b = legs_of(&b);
 #ifndef FIPSD_TEST_BLE_FD
-        if (loss == 0) atomic_store(&lose_msg1[1], 1);
-        else assert(atomic_load(&lose_msg1[1]) == 0 && held_b == 1);
+        if (loss == 1) assert(atomic_load(&lose_msg1[1]) == 0 && held_b == 1);
 #endif
-        test_node *redialer = held_a && !held_b ? &a : &b, *answerer = redialer == &a ? &b : &a;
+        /* The first redial must come from B to exercise B's dropped msg1
+         * in SDU mode, regardless of which late legs step 5 left behind.
+         * After the second loss, redial from the holder of a pending leg
+         * when there is one. */
+        test_node *redialer = loss == 1 && held_a && !held_b ? &a : &b;
+        test_node *answerer = redialer == &a ? &b : &a;
         uint64_t lost = nt_ms();
         assert(fipsd_ble_radio_drop_links(rb) >= 1);
         assert(nt_await_converged(&a, unlinked_view, NULL, lost + budget) && nt_await_converged(&b, unlinked_view, NULL, lost + budget));
         nt_drain(&a); nt_drain(&b);
+#ifndef FIPSD_TEST_BLE_FD
+        /* Arm only after the old leg is gone; it must not consume the drop. */
+        if (loss == 0) atomic_store(&lose_msg1[1], 1);
+#endif
         assert(fipsd_node_handlers_connect(redialer->h, &answerer->identity, (fips_transport_id){1}, answerer->addr) == 0);
         links_up(&a, &b);
         uint64_t recovered = nt_ms() - lost;

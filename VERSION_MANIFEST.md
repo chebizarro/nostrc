@@ -1,3 +1,5 @@
+Wave 35 `nostrc-n11dl`: test-only, no version change. The simulated BLE node-directed redial settles past late handshake legs; the first carrier-loss redial always uses B and still requires both nodes to clear all legs before redialling.
+
 Wave 35 `nostrc-7kojg`: fipsd 0.1.1 → 0.2.0 (unreleased). Control `connect` to a live peer now uses the upstream reply (`npub`, `address`, `transport`, `refreshed`, `detail`) in place of `result: connected`. With multipath enabled the address is offered as a Request candidate. No mesh wire or libfipsnode ABI change.
 
 Wave 34 `nostrc-mmbvh`: the network monitor now honours the existing `node.netmon.poll_interval_secs` (default 5 s) alongside native notifications on all platforms. Values that overflow the ticker's unsigned millisecond input are rejected rather than wrapping. This PATCH-class correction folds into unreleased fipsd 0.1.1 and libfipsnode 0.1.0; no ABI or wire change.
