@@ -22,9 +22,9 @@
 #include <pthread.h>
 #include <time.h>
 
-#define NEAR (1u << 16)
+#define ISN_NEAR (1u << 16)
 #define TUPLES 64
-static bool is_near(uint32_t a, uint32_t b) { uint32_t d = a - b; return d < NEAR || d > 0u - NEAR; }
+static bool is_near(uint32_t a, uint32_t b) { uint32_t d = a - b; return d < ISN_NEAR || d > 0u - ISN_NEAR; }
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
 static uint64_t now_us(void)
@@ -102,7 +102,7 @@ static bool watch(void *user, uint8_t *p, size_t len, bool retransmission)
     uint32_t seq = be32(p + 44), now = fipsd_lwip_isn(p + 8, be16(p + 40), p + 24, be16(p + 42));
     uint32_t d = now - seq;
     atomic_fetch_add(flags == 0x02 ? &s->syn : &s->synack, 1);
-    if (d >= NEAR) atomic_fetch_add(&s->behind, 1);
+    if (d >= ISN_NEAR) atomic_fetch_add(&s->behind, 1);
     uint32_t w = atomic_load(&s->worst);
     while (d > w && !atomic_compare_exchange_weak(&s->worst, &w, d)) {}
     return false;
