@@ -1,0 +1,415 @@
+/* libfipsnode runtime peers (nostrc-5ectc) through the public header, against
+ * the shared library and the static archive. POSIX only: the Nostr
+ * rendezvous is not ported to Windows (nostr/runtime_unsupported.c), where
+ * test_fipsnode.c's api scenario checks the calls' ENOTSUP instead.
+ *
+ * Three processes, each embedding one node with
+ * node.rendezvous.nostr.policy: configured_only and no peers in its YAML,
+ * meet on the in-process relay fixture (never a public relay) with a
+ * loopback STUN responder; every UDP endpoint is advertised as "nat", so
+ * every link is made by a traversal offer the other side must answer.
+ *   - A (this process) and B each add the other at run time: they link.
+ *   - C adds A, which never adds C: A refuses C's offer (its log says so).
+ *   - A removes B: the link stays up (as upstream's update_peers); B then
+ *     restarts with the same key and adds A again: A refuses its offer.
+ * The children take commands over a loopback TCP connection to the parent.
+ * Every wait is on an event, a log record or a socket; WAIT_MS only bounds a
+ * failure. */
+#define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE 1
+#include <fips/node.h>
+#include "nostr_relay_fixture.h"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define WAIT_MS 60000
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "[%s] %s:%d: check failed: %s\n", who, __FILE__, __LINE__, #x); abort(); } } while (0)
+#define OK(x) do { int r_ = (x); if (r_) { fprintf(stderr, "[%s] %s:%d: %s -> %d (%s)\n", who, __FILE__, __LINE__, #x, r_, strerror(r_)); abort(); } } while (0)
+
+static const char *who = "parent";
+
+/* ---- refusals in this node's log ---- */
+#define REFUSED "refused sender="
+static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t log_cv = PTHREAD_COND_INITIALIZER;
+static char refused[16][FIPS_NPUB_MAX];
+static size_t refused_count;
+
+static void log_record(void *ctx, fips_log_level level, const char *module, const char *message)
+{
+    (void)ctx;
+    if (level <= FIPS_LOG_WARN) fprintf(stderr, "[%s] %d %s: %s\n", who, (int)level, module, message);
+    const char *at = strcmp(module, "nostr") ? NULL : strstr(message, REFUSED);
+    if (!at) return;
+    at += strlen(REFUSED);
+    size_t n = strcspn(at, " ");
+    pthread_mutex_lock(&log_mu);
+    if (n < FIPS_NPUB_MAX && refused_count < sizeof refused / sizeof refused[0]) {
+        memcpy(refused[refused_count], at, n);
+        refused[refused_count++][n] = 0;
+        pthread_cond_broadcast(&log_cv);
+    }
+    pthread_mutex_unlock(&log_mu);
+}
+static void refusals_clear(void)
+{
+    pthread_mutex_lock(&log_mu);
+    refused_count = 0;
+    pthread_mutex_unlock(&log_mu);
+}
+static bool refused_locked(const char *npub)
+{
+    for (size_t i = 0; i < refused_count; ++i) if (!strcmp(refused[i], npub)) return true;
+    return false;
+}
+/* Parks until this node's log has refused an offer from `npub`. */
+static void await_refusal(const char *npub)
+{
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += WAIT_MS / 1000;
+    pthread_mutex_lock(&log_mu);
+    int r = 0;
+    while (!refused_locked(npub) && r != ETIMEDOUT) r = pthread_cond_timedwait(&log_cv, &log_mu, &deadline);
+    bool seen = refused_locked(npub);
+    pthread_mutex_unlock(&log_mu);
+    if (!seen) fprintf(stderr, "[%s] no refused offer from %s within %d ms\n", who, npub, WAIT_MS);
+    CHECK(seen);
+}
+
+/* ---- sockets ---- */
+static bool readable(int fd, int timeout_ms)
+{
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    int r;
+    while ((r = poll(&p, 1, timeout_ms)) < 0 && errno == EINTR) {}
+    return r > 0;
+}
+static void send_line(int fd, const char *line)
+{
+    size_t n = strlen(line);
+    CHECK(send(fd, line, n, 0) == (ssize_t)n && send(fd, "\n", 1, 0) == 1);
+}
+/* One line, without its newline; one byte at a time so nothing is read past it. */
+static void recv_line(int fd, char *out, size_t cap)
+{
+    size_t n = 0;
+    for (;;) {
+        CHECK(readable(fd, WAIT_MS));
+        char c;
+        ssize_t r = recv(fd, &c, 1, 0);
+        if (r < 0 && errno == EINTR) continue;
+        CHECK(r == 1);
+        if (c == '\n') break;
+        CHECK(n + 1 < cap);
+        out[n++] = c;
+    }
+    out[n] = 0;
+}
+static void expect_line(int fd, const char *want)
+{
+    char line[128];
+    recv_line(fd, line, sizeof line);
+    if (strcmp(line, want)) fprintf(stderr, "[%s] got '%s', want '%s'\n", who, line, want);
+    CHECK(!strcmp(line, want));
+}
+static int tcp_listen(uint16_t *port)
+{
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof a;
+    CHECK(l >= 0 && bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, 4) == 0 &&
+          getsockname(l, (struct sockaddr *)&a, &len) == 0);
+    *port = ntohs(a.sin_port);
+    return l;
+}
+static int tcp_connect(const char *port)
+{
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                            .sin_port = htons((uint16_t)atoi(port))};
+    CHECK(s >= 0 && connect(s, (struct sockaddr *)&a, sizeof a) == 0);
+    return s;
+}
+
+/* ---- a loopback STUN responder: XOR-MAPPED-ADDRESS = the request's source ---- */
+typedef struct { int fd, stop[2]; pthread_t thread; char url[64]; } stun_server;
+static void *stun_serve(void *arg)
+{
+    stun_server *s = arg;
+    for (;;) {
+        struct pollfd wait[] = {{s->fd, POLLIN, 0}, {s->stop[0], POLLIN, 0}};
+        if (poll(wait, 2, -1) < 0) { CHECK(errno == EINTR); continue; }
+        if (wait[1].revents) break;
+        struct sockaddr_in from;
+        socklen_t len = sizeof from;
+        uint8_t req[64];
+        ssize_t n = recvfrom(s->fd, req, sizeof req, 0, (struct sockaddr *)&from, &len);
+        if (n != 20 || req[0] != 0 || req[1] != 1) continue;
+        uint8_t reply[32] = {0};
+        memcpy(reply, req, 20);
+        reply[0] = 1; reply[3] = 12;                  /* Binding success, 12 bytes of attributes */
+        reply[21] = 0x20; reply[23] = 8; reply[25] = 1; /* XOR-MAPPED-ADDRESS, IPv4 */
+        uint16_t port = ntohs(from.sin_port) ^ 0x2112;
+        reply[26] = (uint8_t)(port >> 8); reply[27] = (uint8_t)port;
+        const uint8_t *ip = (const uint8_t *)&from.sin_addr;
+        for (size_t i = 0; i < 4; ++i) reply[28 + i] = ip[i] ^ req[4 + i];
+        (void)sendto(s->fd, reply, sizeof reply, 0, (struct sockaddr *)&from, len);
+    }
+    return NULL;
+}
+static void stun_start(stun_server *s)
+{
+    s->fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof a;
+    CHECK(s->fd >= 0 && bind(s->fd, (struct sockaddr *)&a, sizeof a) == 0 &&
+          getsockname(s->fd, (struct sockaddr *)&a, &len) == 0 && pipe(s->stop) == 0);
+    snprintf(s->url, sizeof s->url, "stun:127.0.0.1:%u", (unsigned)ntohs(a.sin_port));
+    CHECK(pthread_create(&s->thread, NULL, stun_serve, s) == 0);
+}
+static void stun_stop(stun_server *s)
+{
+    close(s->stop[1]);
+    CHECK(pthread_join(s->thread, NULL) == 0);
+    close(s->stop[0]); close(s->fd);
+}
+
+/* ---- nodes ---- */
+static fips_node *node_start(const char *relay, const char *stun, uint8_t key_byte, size_t cache)
+{
+    char yaml[1024];
+    snprintf(yaml, sizeof yaml,
+             "node:\n"
+             "  rendezvous:\n"
+             "    nostr:\n"
+             "      enabled: true\n"
+             "      policy: configured_only\n"
+             "      advertise: true\n"
+             "      advert_relays: ['%s']\n"
+             "      dm_relays: ['%s']\n"
+             "      stun_servers: ['%s']\n"
+             "      share_local_candidates: false\n"
+             "      startup_sweep_delay_secs: 0\n"
+             "      advert_cache_max_entries: %zu\n"
+             "transports: {udp: {bind_addr: '127.0.0.1:0', advertise_on_nostr: true}}\n",
+             relay, relay, stun, cache);
+    fips_node_config *c = NULL;
+    OK(fips_node_config_new(&c));
+    OK(fips_node_config_set_yaml(c, yaml, 0));
+    uint8_t key[32];
+    memset(key, key_byte, sizeof key);
+    OK(fips_node_config_set_secret_key(c, key));
+    OK(fips_node_config_set_log(c, log_record, NULL, FIPS_LOG_DEBUG));
+    OK(fips_node_config_set_workers(c, 2));
+    fips_node *n = NULL;
+    char error[256];
+    int r = fips_node_create(c, &n, error, sizeof error);
+    if (r) fprintf(stderr, "[%s] create: %s\n", who, error);
+    OK(r);
+    fips_node_config_free(c);
+    return n;
+}
+static void npub_of(fips_node *n, char out[FIPS_NPUB_MAX])
+{
+    fips_node_status st;
+    OK(fips_node_status_get(n, &st));
+    CHECK(!strncmp(st.npub, "npub1", 5));
+    strcpy(out, st.npub);
+}
+/* The next event of `kind` for `npub`, waiting on the event descriptor. */
+static void await_event(fips_node *node, fips_event_kind kind, const char *npub)
+{
+    fips_socket_t fd;
+    OK(fips_node_event_fd(node, &fd));
+    for (;;) {
+        fips_event e;
+        int r = fips_node_next_event(node, &e);
+        if (r == EAGAIN) {
+            if (!readable(fd, WAIT_MS)) { fprintf(stderr, "[%s] no event %d within %d ms\n", who, kind, WAIT_MS); abort(); }
+            continue;
+        }
+        OK(r);
+        if (e.kind == kind && (!npub || !strcmp(npub, e.npub))) return;
+    }
+}
+static bool link_up(fips_node *n, const char *npub)
+{
+    fips_peer_status ps;
+    OK(fips_node_peer_status(n, npub, &ps));
+    CHECK(!ps.configured);
+    return ps.link_up;
+}
+
+/* ---- the children ---- */
+static int child(const char *role, const char *relay, const char *stun, const char *parent, const char *port)
+{
+    who = role;
+    bool b = !strcmp(role, "b");
+    fips_node *n = node_start(relay, stun, b ? 0x62 : 0x63, 64);
+    OK(fips_node_start(n));
+    await_event(n, FIPS_EVENT_STARTED, NULL);
+    char self[FIPS_NPUB_MAX], line[128];
+    npub_of(n, self);
+    int ctl = tcp_connect(port);
+    snprintf(line, sizeof line, "%s %s", role, self);
+    send_line(ctl, line);
+
+    expect_line(ctl, "add");
+    OK(fips_node_peer_add(n, parent, 0));
+    OK(fips_node_peer_add(n, parent, 0));   /* idempotent */
+    if (b) {
+        await_event(n, FIPS_EVENT_PEER_UP, parent);
+        send_line(ctl, "up");
+        /* Removed by the parent: restart with the same key and ask again. */
+        expect_line(ctl, "restart");
+        fips_node_destroy(n);
+        n = node_start(relay, stun, 0x62, 64);
+        OK(fips_node_peer_add(n, parent, 0));   /* before start */
+        OK(fips_node_start(n));
+    }
+    send_line(ctl, "ok");
+    expect_line(ctl, "quit");
+    /* Neither C nor the restarted B was answered. */
+    CHECK(!link_up(n, parent));
+    close(ctl);
+    fips_node_destroy(n);
+    printf("libfipsnode rendezvous child %s: ok\n", role);
+    return 0;
+}
+
+static pid_t spawn(char *const argv[])
+{
+    extern char **environ;
+    pid_t pid;
+    CHECK(posix_spawn(&pid, argv[0], NULL, NULL, argv, environ) == 0);
+    return pid;
+}
+static bool child_ok(pid_t pid)
+{
+    int status = 0;
+    return waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+/* The calls' contract on a node that never starts: arguments, the runtime
+ * peer bound (advert_cache_max_entries less the configured peers), and
+ * idempotence, before start. */
+static void contract(const char *relay, const char *stun)
+{
+    fips_node *n = node_start(relay, stun, 0x61, 2);
+    char self[FIPS_NPUB_MAX], b[FIPS_NPUB_MAX], c[FIPS_NPUB_MAX], d[FIPS_NPUB_MAX];
+    npub_of(n, self);
+    fips_node_destroy(n);
+    n = node_start(relay, stun, 0x62, 2); npub_of(n, b); fips_node_destroy(n);
+    n = node_start(relay, stun, 0x63, 2); npub_of(n, c); fips_node_destroy(n);
+    n = node_start(relay, stun, 0x64, 2); npub_of(n, d); fips_node_destroy(n);
+    n = node_start(relay, stun, 0x61, 2);
+    CHECK(fips_node_peer_add(NULL, b, 0) == EINVAL && fips_node_peer_remove(NULL, b) == EINVAL);
+    CHECK(fips_node_peer_add(n, NULL, 0) == EINVAL && fips_node_peer_remove(n, NULL) == EINVAL);
+    CHECK(fips_node_peer_add(n, "npub1notvalid", 0) == EINVAL && fips_node_peer_remove(n, "npub1notvalid") == EINVAL);
+    CHECK(fips_node_peer_add(n, b, 1) == EINVAL);
+    CHECK(fips_node_peer_add(n, self, 0) == EINVAL);
+    OK(fips_node_peer_remove(n, b));            /* never added */
+    OK(fips_node_peer_add(n, b, 0));
+    OK(fips_node_peer_add(n, b, 0));            /* again: no second entry */
+    OK(fips_node_peer_add(n, c, 0));
+    CHECK(fips_node_peer_add(n, d, 0) == ENOSPC);
+    OK(fips_node_peer_remove(n, b));
+    OK(fips_node_peer_remove(n, b));
+    OK(fips_node_peer_add(n, d, 0));
+    fips_node_destroy(n);
+}
+
+static void scenario(const char *self)
+{
+    fixture *relays = fixture_start();
+    stun_server stun;
+    stun_start(&stun);
+    const char *relay = fixture_url(relays, 0);
+    contract(relay, stun.url);
+
+    fips_node *a = node_start(relay, stun.url, 0x61, 64);
+    OK(fips_node_start(a));
+    await_event(a, FIPS_EVENT_STARTED, NULL);
+    char npub_a[FIPS_NPUB_MAX], npub_b[FIPS_NPUB_MAX], npub_c[FIPS_NPUB_MAX];
+    npub_of(a, npub_a);
+
+    uint16_t port;
+    int l = tcp_listen(&port);
+    char port_arg[16];
+    snprintf(port_arg, sizeof port_arg, "%u", (unsigned)port);
+    char *argv_b[] = {(char *)self, "child", "b", (char *)relay, stun.url, npub_a, port_arg, NULL};
+    char *argv_c[] = {(char *)self, "child", "c", (char *)relay, stun.url, npub_a, port_arg, NULL};
+    pid_t pid_b = spawn(argv_b), pid_c = spawn(argv_c);
+    int ctl_b = -1, ctl_c = -1;
+    for (int i = 0; i < 2; ++i) {
+        CHECK(readable(l, WAIT_MS));
+        int s = accept(l, NULL, NULL);
+        CHECK(s >= 0);
+        char line[128];
+        recv_line(s, line, sizeof line);
+        if (!strncmp(line, "b ", 2)) { ctl_b = s; strcpy(npub_b, line + 2); }
+        else { CHECK(!strncmp(line, "c ", 2)); ctl_c = s; strcpy(npub_c, line + 2); }
+    }
+    close(l);
+    CHECK(ctl_b >= 0 && ctl_c >= 0);
+
+    /* A and B add each other: a traversal links them. */
+    OK(fips_node_peer_add(a, npub_b, 0));
+    send_line(ctl_b, "add");
+    await_event(a, FIPS_EVENT_PEER_UP, npub_b);
+    expect_line(ctl_b, "up");
+    CHECK(link_up(a, npub_b));
+
+    /* C adds A; A, which did not add C, refuses its offer. */
+    send_line(ctl_c, "add");
+    expect_line(ctl_c, "ok");
+    await_refusal(npub_c);
+    CHECK(!link_up(a, npub_c));
+
+    /* A removes B: the link stays; B's next offer (from the same key, after
+     * a restart) is refused. */
+    refusals_clear();
+    OK(fips_node_peer_remove(a, npub_b));
+    OK(fips_node_peer_remove(a, npub_b));
+    CHECK(link_up(a, npub_b));
+    send_line(ctl_b, "restart");
+    await_event(a, FIPS_EVENT_PEER_DOWN, npub_b);
+    expect_line(ctl_b, "ok");
+    await_refusal(npub_b);
+    CHECK(!link_up(a, npub_b));
+
+    send_line(ctl_b, "quit");
+    send_line(ctl_c, "quit");
+    CHECK(child_ok(pid_b) && child_ok(pid_c));
+    close(ctl_b); close(ctl_c);
+
+    OK(fips_node_stop(a, FIPS_NODE_STOP_GRACEFUL));
+    CHECK(fips_node_peer_add(a, npub_b, 0) == ENETDOWN);
+    OK(fips_node_peer_remove(a, npub_b));
+    fips_node_destroy(a);
+    stun_stop(&stun);
+    fixture_destroy(relays);
+    puts("libfipsnode rendezvous: ok");
+}
+
+int main(int argc, char **argv)
+{
+    signal(SIGPIPE, SIG_IGN);   /* the control connections */
+    if (argc == 1) { scenario(argv[0]); return 0; }
+    if (argc == 7 && !strcmp(argv[1], "child")) return child(argv[2], argv[3], argv[4], argv[5], argv[6]);
+    fprintf(stderr, "usage: %s\n", argv[0]);
+    return 2;
+}

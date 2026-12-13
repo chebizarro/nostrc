@@ -31,7 +31,8 @@ set(FIPSNODE_EXPORTS
   fips_node_config_set_state_dir fips_node_config_set_log fips_node_config_set_workers
   fips_node_config_set_stop_bounds
   fips_node_create fips_node_start fips_node_stop fips_node_destroy
-  fips_node_status_get fips_node_peer_status fips_node_event_fd fips_node_next_event
+  fips_node_status_get fips_node_peer_status fips_node_peer_add fips_node_peer_remove
+  fips_node_event_fd fips_node_next_event
   fips_stream_connect fips_stream_listen fips_listener_port fips_listener_fd fips_stream_accept
   fips_listener_close)
 set(FIPSNODE_SOURCES src/embed/node.c src/embed/status.c src/embed/stream.c src/embed/wake.c)

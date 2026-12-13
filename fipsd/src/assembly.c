@@ -178,5 +178,6 @@ fipsd_tun *fipsd_assembly_tun(const fipsd_assembly *a) { return a ? a->tun : NUL
 fipsd_ipv6_pipe *fipsd_assembly_pipe(const fipsd_assembly *a) { return a ? a->pipe : NULL; }
 fipsd_ustack *fipsd_assembly_ustack(const fipsd_assembly *a) { return a ? a->ustack : NULL; }
 fipsd_ipv6_shim *fipsd_assembly_shim(const fipsd_assembly *a) { return a ? a->shim : NULL; }
+fipsd_nostr_runtime *fipsd_assembly_rendezvous(const fipsd_assembly *a) { return a ? a->rendezvous : NULL; }
 fipsd_control_provider fipsd_assembly_provider(const fipsd_assembly *a)
 { return a ? a->provider : (fipsd_control_provider){0}; }

@@ -8,7 +8,9 @@
  *         listener's descriptor with the remote npub, accept woken by
  *         close and by stop, start-once, a new node after destroy, and
  *         the state as a level: RUNNING from a start whose transport binds,
- *         DEGRADED while it cannot, then RUNNING with FIPS_EVENT_STATE.
+ *         DEGRADED while it cannot, then RUNNING with FIPS_EVENT_STATE;
+ *         the runtime-peer calls' arguments and ENOTSUP without a Nostr
+ *         rendezvous (none at all on Windows yet).
  *   pair  two nodes in two processes over UDP 127.0.0.1: the child dials
  *         the parent; the parent learns the child's npub from its PEER_UP
  *         event, checks the peer status, connects by npub and exchanges
@@ -278,6 +280,13 @@ static void scenario_api(void)
     CHECK(fips_node_peer_status(n, "npub1notvalid", &ps) == EINVAL);
     OK(fips_node_peer_status(n, npub2, &ps));
     CHECK(!ps.configured && !ps.link_up && !ps.session_up && !ps.route_usable && ps.ipv6[0] == 0xfd);
+    /* Runtime peers (ABI 3) live in the Nostr rendezvous, which this node has
+     * not (the rendezvous itself: test_fipsnode_rendezvous.c, POSIX). */
+    CHECK(fips_node_peer_add(n, npub2, 0) == ENOTSUP && fips_node_peer_remove(n, npub2) == ENOTSUP);
+    CHECK(fips_node_peer_add(NULL, npub2, 0) == EINVAL && fips_node_peer_remove(NULL, npub2) == EINVAL);
+    CHECK(fips_node_peer_add(n, NULL, 0) == EINVAL && fips_node_peer_remove(n, NULL) == EINVAL);
+    CHECK(fips_node_peer_add(n, "npub1notvalid", 0) == EINVAL && fips_node_peer_remove(n, "npub1notvalid") == EINVAL);
+    CHECK(fips_node_peer_add(n, npub2, 1) == EINVAL && fips_node_peer_add(n, npub1, 0) == EINVAL);
 
     /* A stream to the node's own npub, accepted through the listener's descriptor. */
     OK(fips_stream_listen(n, 0, &l));
@@ -371,6 +380,18 @@ static void scenario_api(void)
     OK(fips_node_status_get(n, &st));
     CHECK(st.state == FIPS_NODE_STOPPED);
     fips_node_destroy(n);
+#if defined(_WIN32)
+    /* No relay rendezvous on this platform yet: a node configured for one is
+     * built (its start fails) and has no runtime peers either. Never started,
+     * so the relay is never contacted. */
+    fips_node_config *c5 = config_for(
+        "node: {rendezvous: {nostr: {enabled: true, advert_relays: ['ws://127.0.0.1:9/'], dm_relays: ['ws://127.0.0.1:9/']}}}\n"
+        "transports: {udp: {bind_addr: '127.0.0.1:0'}}\n");
+    OK(fips_node_create(c5, &n, NULL, 0));
+    fips_node_config_free(c5);
+    CHECK(fips_node_peer_add(n, npub2, 0) == ENOTSUP && fips_node_peer_remove(n, npub2) == ENOTSUP);
+    fips_node_destroy(n);
+#endif
     puts("libfipsnode api: ok");
 }
 

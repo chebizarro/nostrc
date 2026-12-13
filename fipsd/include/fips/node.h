@@ -78,8 +78,9 @@ extern "C" {
 /* The interface version this header describes. It increases whenever a
  * function or a meaning is added; fips_node_abi_version() reports the
  * library's. A library serves every header with a version up to its own.
- *   2: FIPS_EVENT_STATE; RUNNING and DEGRADED follow the node while it runs. */
-#define FIPS_NODE_ABI_VERSION 2u
+ *   2: FIPS_EVENT_STATE; RUNNING and DEGRADED follow the node while it runs.
+ *   3: fips_node_peer_add and fips_node_peer_remove (runtime peers). */
+#define FIPS_NODE_ABI_VERSION 3u
 FIPS_NODE_API unsigned fips_node_abi_version(void);
 /* The library's release, e.g. "0.1.1". */
 FIPS_NODE_API const char *fips_node_version(void);
@@ -219,6 +220,45 @@ typedef struct fips_peer_status {
 /* The node's current view of `npub`; a peer it knows nothing about reports
  * all false. EINVAL (NULL, or not a valid npub). */
 FIPS_NODE_API int fips_node_peer_status(fips_node *node, const char *npub, fips_peer_status *out);
+
+/* ---- runtime peers (ABI 3) -------------------------------------------- */
+/* For a host that learns its counterpart's npub only once the node runs and
+ * must reach exactly that node over the Nostr rendezvous, without a restart
+ * and without node.rendezvous.nostr.policy: open.
+ *
+ * An added peer is held as a peer listed in the configuration with
+ * `via_nostr: true` is: the node follows the peer's advert on the advert
+ * relays and dials it as advertised (NAT traversal for a "nat" endpoint),
+ * and it answers the peer's traversal offers under every policy,
+ * configured_only included. (Policy disabled dials no advert, so there only
+ * the peer's own offers connect.) The answering is in effect when the call
+ * returns; the dial follows the peer's advert. The resulting link is
+ * reported as any other is (FIPS_EVENT_PEER_UP, ...); adding and removing
+ * post no event of their own. The peer does not join the configuration
+ * (fips_peer_status.configured stays false) and is forgotten with the node.
+ * Either call may be made before fips_node_start(). */
+
+/* Adds `npub` as a runtime peer. `flags`: 0 (reserved). Idempotent: adding
+ * a peer already added succeeds and changes nothing. Errors: EINVAL (NULL,
+ * not a valid npub, the node's own npub, flags not 0), ENOTSUP (the node has
+ * no Nostr rendezvous: node.rendezvous.nostr.enabled is false, or the
+ * platform has none yet, as on Windows), ENETDOWN (the node is stopping,
+ * stopped or failed), ENOSPC (the runtime peers already fill
+ * node.rendezvous.nostr.advert_cache_max_entries less the configured peers),
+ * EAGAIN (the rendezvous's command queue was full; nothing changed),
+ * ENOMEM. */
+FIPS_NODE_API int fips_node_peer_add(fips_node *node, const char *npub, unsigned flags);
+/* Removes the runtime peer `npub`: the node stops answering its traversal
+ * offers (in effect when the call returns) and stops following its advert.
+ * A link already up stays up, as with upstream's runtime peer-list update
+ * (which drops a removed peer's retries and offer admission, not its link),
+ * and is not redialled once lost; a traversal already answered runs to its
+ * end. A peer also listed in the configuration keeps the configuration's
+ * treatment. Idempotent: removing a peer not added succeeds; so does any
+ * removal once the node has stopped (it admits nothing). Errors: EINVAL
+ * (NULL, not a valid npub), ENOTSUP (as for add), EAGAIN (the rendezvous's
+ * command queue was full; nothing changed), ENOMEM. */
+FIPS_NODE_API int fips_node_peer_remove(fips_node *node, const char *npub);
 
 /* ---- events ----------------------------------------------------------- */
 

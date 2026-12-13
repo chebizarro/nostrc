@@ -16,6 +16,20 @@ bool fipsd_nostr_runtime_track_peer(fipsd_nostr_runtime *, const char *pubkey_he
 bool fipsd_nostr_runtime_refetch(fipsd_nostr_runtime *, const char *pubkey_hex);
 bool fipsd_nostr_runtime_send_signal(fipsd_nostr_runtime *, const char *pubkey_hex, const fipsd_nostr_traversal *);
 bool fipsd_nostr_runtime_refresh_advert(fipsd_nostr_runtime *);
+/* Peers the host names at run time (libfipsnode's fips_node_peer_add and
+ * fips_node_peer_remove, nostrc-5ectc), from any thread. An added peer is
+ * held as a configured `via_nostr: true` peer is: its advert is tracked and
+ * dialled as given, and its traversal offers are admitted under every policy
+ * (upstream's offer peer set after Node::update_peers). The admission change
+ * is in effect when the call returns; the tracking follows on the actor, in
+ * call order. Removing stops admitting its offers and untracks it (its
+ * cached advert is dropped; a configured peer stays tracked); it does not
+ * touch a link or a traversal already admitted. Both are idempotent.
+ * 0, or ENOSPC (the runtime peer set is full: advert_cache_max_entries less
+ * the configured peers), EAGAIN (the actor's command queue is full; nothing
+ * changed), ENOMEM. */
+int fipsd_nostr_runtime_add_peer(fipsd_nostr_runtime *, const uint8_t pubkey[32]);
+int fipsd_nostr_runtime_remove_peer(fipsd_nostr_runtime *, const uint8_t pubkey[32]);
 /* Rendezvous thread only (from a driver callback): whether author_hex is a
  * configured or tracked peer, whose advert is dialled as given (upstream
  * vet::Provenance::Held); any other author was found by open discovery. */

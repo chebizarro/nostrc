@@ -23,6 +23,16 @@ calls a host makes:
    `shutdown`, and `SSL_set_fd` if you need TLS. The accept call also returns
    the remote node's authenticated npub.
 
+The program links two nodes whose addresses it knows. A host that learns its
+counterpart's npub only at run time, and must reach it over the Nostr
+rendezvous (`node.rendezvous.nostr` in the YAML, policy `configured_only`),
+names the counterpart with `fips_node_peer_add(node, npub, 0)` once its own
+node runs (ABI 3). The node then follows that peer's advert and answers its
+traversal offers, and the link arrives as `FIPS_EVENT_PEER_UP`.
+`fips_node_peer_remove` stops answering the peer's offers but keeps a link
+that is already up. These calls return `ENOTSUP` on Windows, which has no
+relay rendezvous yet.
+
 ## Build against an installed libfipsnode
 
 Install only the library from a nostrc build tree:

@@ -6,6 +6,7 @@
 #include "log.h"
 #include "host_os.h"
 #include <errno.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
@@ -25,7 +26,7 @@
 #define RELAY_MAX (FIPSD_NOSTR_RELAYS_MAX * 2u)
 #define RETRY_MAX_MS UINT64_C(300000)
 typedef enum { EVENT, EOSE, CLOSED, AUTH, DISCONNECTED, TRACK, REFETCH, SEND, FINISH, RESULT, LOCAL_READY, RESEND,
-    OVERLAY, REOFFER } message_kind;
+    OVERLAY, REOFFER, UNTRACK } message_kind;
 typedef struct {
     message_kind kind;
     size_t relay;
@@ -47,7 +48,9 @@ typedef struct {
     uint64_t advert_at;  /* transient advert refusal: republish here, on the same ladder */
 } relay_slot;
 typedef struct {
-    bool used, configured, traversal_configured, delivered;
+    /* configured: held (a configured peer, or one TRACKed); listed: in the
+     * startup configuration's peers, which an UNTRACK never releases. */
+    bool used, configured, listed, traversal_configured, delivered;
     char key[65], id[65];
     uint64_t created, expires;
     fipsd_nostr_advert *advert;
@@ -104,6 +107,14 @@ struct fipsd_nostr_runtime {
     uint64_t forged_adverts;
     NostrEvent *query_best;
     Ticker *ticker;
+    /* The host's runtime peers (fipsd_nostr_runtime_add_peer): x-only keys
+     * whose traversal offers are admitted. Written by any thread and read by
+     * the actor, under admit_mu; each change enqueues its TRACK/UNTRACK under
+     * the same lock, so the actor applies them in the order the set changed. */
+    pthread_mutex_t admit_mu;
+    bool admit_ready;
+    uint8_t (*admitted)[32];
+    size_t admitted_count, admitted_cap;
 };
 static uint64_t clock_ms(clockid_t clock)
 {
@@ -257,6 +268,17 @@ static peer_slot *peer(fipsd_nostr_runtime *r, const char *key, bool insert)
     }
     if (!insert || !empty) return NULL;
     *empty = (peer_slot){.used = true}; memcpy(empty->key, key, 65); return empty;
+}
+static peer_slot *make_room(fipsd_nostr_runtime *r, const char *key)
+{
+    peer_slot *victim = NULL;
+    for (size_t i = 0; i < r->peer_cap; ++i) {
+        peer_slot *p = &r->peers[i];
+        if (p->used && !p->configured && (!victim || p->expires < victim->expires)) victim = p;
+    }
+    if (!victim) return NULL;
+    free(victim->advert); *victim = (peer_slot){0};
+    return peer(r, key, true);
 }
 static bool advert_authentic(fipsd_nostr_runtime *r, const NostrEvent *e)
 {
@@ -611,16 +633,34 @@ static bool traversal_peer(const fipsd_config_value *p)
     return false;
 }
 
+static size_t admitted_index(const fipsd_nostr_runtime *r, const uint8_t key[32])
+{
+    size_t i = 0;
+    while (i < r->admitted_count && memcmp(r->admitted[i], key, 32)) ++i;
+    return i;
+}
+static bool runtime_admitted(fipsd_nostr_runtime *r, const fips_peer_identity *sender)
+{
+    pthread_mutex_lock(&r->admit_mu);
+    bool admitted = admitted_index(r, sender->pubkey.bytes) < r->admitted_count;
+    pthread_mutex_unlock(&r->admit_mu);
+    return admitted;
+}
+/* Upstream's offer peer set: the configured peers that use Nostr traversal,
+ * which Node::update_peers also changes at run time. Here those are the
+ * published configuration's and the host's runtime peers. */
 static bool traversal_allowed(fipsd_nostr_runtime *r, const fips_peer_identity *sender)
 {
+    if (runtime_admitted(r, sender)) return true;
     if (!r->node) {
         /* Standalone runtime has no reload source; use the validated startup set. */
         char hex[65]; sodium_bin2hex(hex, sizeof hex, sender->pubkey.bytes, 32);
         peer_slot *p = peer(r, hex, false);
         return p && p->traversal_configured;
     }
-    /* A published config is the authority, not a TRACK command or cached
-     * advert. Hold one immutable generation through the admission decision. */
+    /* For configured peers a published config is the authority, not a TRACK
+     * command or cached advert. Hold one immutable generation through the
+     * admission decision. */
     GoRefPtr ref = fipsd_node_config(r->node);
     if (!ref.ptr) return false;
     const fipsd_config_value *peers = fipsd_config_get(ref.ptr, "peers");
@@ -848,8 +888,24 @@ static void process(fipsd_nostr_runtime *r, message *m)
         break;
     case AUTH: if (s && s->usable) authenticate(r, s); break;
     case TRACK: {
+        /* Held authors never exceed the cache (add_peer's bound), so an
+         * open-discovery entry, the one nearest expiry, makes room. */
         peer_slot *p = peer(r, m->peer, true);
-        if (p) { p->configured = true; if (!subscribe_main(r)) r->cancel.cancel(r->cancel.context); }
+        if (!p) p = make_room(r, m->peer);
+        if (p && !p->configured) {
+            /* A cached advert is offered again, now as a held one, at the
+             * new subscription's EOSE (catchup). */
+            p->configured = true; p->delivered = false;
+            if (!subscribe_main(r)) r->cancel.cancel(r->cancel.context);
+        }
+        break;
+    }
+    case UNTRACK: {
+        peer_slot *p = peer(r, m->peer, false);
+        if (p && p->configured && !p->listed) {
+            free(p->advert); *p = (peer_slot){0};
+            if (!subscribe_main(r)) r->cancel.cancel(r->cancel.context);
+        }
         break;
     }
     case REFETCH: start_query(r, m->peer); break;
@@ -1079,9 +1135,14 @@ fipsd_nostr_runtime *fipsd_nostr_runtime_create(const fipsd_config *c, const fip
         const char *npub = fipsd_config_string(fipsd_config_member(p, "npub")); fips_peer_identity identity;
         if (!npub || fips_peer_identity_from_npub(r->secp, npub, strlen(npub), &identity) != FIPS_IDENTITY_OK) goto fail;
         char key[65]; sodium_bin2hex(key, sizeof(key), identity.pubkey.bytes, 32);
-        peer_slot *slot = peer(r, key, true); if (!slot) goto fail; slot->configured = true;
+        peer_slot *slot = peer(r, key, true); if (!slot) goto fail; slot->configured = slot->listed = true;
         slot->traversal_configured = traversal_peer(p);
     }
+    /* Runtime peers take the cache slots the configured ones leave. */
+    for (size_t i = 0; i < r->peer_cap; ++i) if (!r->peers[i].listed) ++r->admitted_cap;
+    r->admitted = r->admitted_cap ? calloc(r->admitted_cap, sizeof *r->admitted) : NULL;
+    if ((r->admitted_cap && !r->admitted) || pthread_mutex_init(&r->admit_mu, NULL)) goto fail;
+    r->admit_ready = true;
     if (r->driver.prepare && !r->driver.prepare(r->driver.user, c, r)) goto fail;
     return r;
 fail:
@@ -1104,6 +1165,8 @@ void fipsd_nostr_runtime_destroy(fipsd_nostr_runtime *r)
     }
     fips_identity_destroy_secp(r->secp); fipsd_nostr_failure_clear(&r->failures);
     if (r->sweep_wake) go_channel_unref(r->sweep_wake);
+    if (r->admit_ready) pthread_mutex_destroy(&r->admit_mu);
+    free(r->admitted);
     free(r->peers); free(r->sessions); free(r->outgoing); free(r->app); free(r->advertised); free(r);
 }
 static message *peer_command(message_kind kind, const char *key)
@@ -1159,6 +1222,36 @@ bool fipsd_nostr_runtime_author_held(const fipsd_nostr_runtime *r, const char *k
 }
 bool fipsd_nostr_runtime_refresh_advert(fipsd_nostr_runtime *r)
 { return command(r, new_message(LOCAL_READY)); }
+/* The set and the actor's queue change together, under admit_mu: a failed
+ * enqueue leaves both as they were. */
+static int runtime_peer(fipsd_nostr_runtime *r, const uint8_t key[32], bool add)
+{
+    char hex[65]; sodium_bin2hex(hex, sizeof hex, key, 32);
+    message *m = peer_command(add ? TRACK : UNTRACK, hex);
+    if (!m) return ENOMEM;
+    pthread_mutex_lock(&r->admit_mu);
+    size_t i = admitted_index(r, key);
+    bool present = i < r->admitted_count;
+    int rc = 0;
+    if (present == add) {
+        /* Already in the requested state: nothing to change or enqueue. */
+    } else if (add && r->admitted_count == r->admitted_cap) {
+        rc = ENOSPC;
+    } else if (go_channel_try_send(r->commands, m)) {
+        rc = EAGAIN;
+    } else {
+        m = NULL;
+        if (add) memcpy(r->admitted[r->admitted_count++], key, 32);
+        else memmove(r->admitted[i], r->admitted[--r->admitted_count], 32);
+    }
+    pthread_mutex_unlock(&r->admit_mu);
+    discard(m);
+    return rc;
+}
+int fipsd_nostr_runtime_add_peer(fipsd_nostr_runtime *r, const uint8_t key[32])
+{ return r && key ? runtime_peer(r, key, true) : EINVAL; }
+int fipsd_nostr_runtime_remove_peer(fipsd_nostr_runtime *r, const uint8_t key[32])
+{ return r && key ? runtime_peer(r, key, false) : EINVAL; }
 bool fipsd_nostr_runtime_resend_signal(fipsd_nostr_runtime *r, const char *key, const fipsd_nostr_traversal *p)
 {
     message *m = peer_command(RESEND, key);
