@@ -1,3 +1,5 @@
+nostrc-85vxz (wave35): build-only; no version, API, ABI or wire change. `-DGO_ENABLE_TSAN=ON` now instruments and links the whole workspace in every build type, not only Debug: a Release or RelWithDebInfo TSan build had instrumented only the vendored nsync and failed to link `libnostr-json` against it. libjson's per-library sanitizer copy is gone; Debug TSan, ASan/UBSan and non-sanitizer builds generate identical build graphs.
+
 Wave 34 `nostrc-mmbvh`: the network monitor now honours the existing `node.netmon.poll_interval_secs` (default 5 s) alongside native notifications on all platforms. Values that overflow the ticker's unsigned millisecond input are rejected rather than wrapping. This PATCH-class correction folds into unreleased fipsd 0.1.1 and libfipsnode 0.1.0; no ABI or wire change.
 
 Wave 34 `nostrc-jqi14`: PATCH-class correction folds into unreleased fipsd 0.1.1 and libfipsnode 0.1.0. TCP, Tor, and Nym report the current pool state for a dial address, so a queued event for a previous connection cannot end its replacement dial. No public API, ABI, or wire change.

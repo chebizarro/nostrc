@@ -119,6 +119,8 @@ else()
   # This runs before the workspace-wide sanitizer flags are added, so a TSan
   # build instruments nsync here: TSan models only the synchronization it
   # compiled, and an opaque nsync makes every nsync-guarded access a race.
+  # Its consumers link the TSan runtime through those workspace flags, which
+  # apply in every build type (nostrc-85vxz).
   if(GO_ENABLE_TSAN OR GNOSTR_ENABLE_TSAN OR "${SANITIZE}" MATCHES "thread")
     target_compile_options(nsync PRIVATE -fsanitize=thread)
     # Linux nsync parks threads in raw futex syscalls, which TSan does not
