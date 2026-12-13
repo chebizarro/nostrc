@@ -39,6 +39,7 @@
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -342,6 +343,21 @@ int main(int argc, char **argv)
         if (unshare(CLONE_NEWNET) != 0) { perror("SKIP: unshare(CLONE_NEWNET)"); return 77; }
         if (system("ip link set lo up") != 0 || system("tc qdisc add dev lo root plug limit 1000") != 0 ||
             system("tc qdisc del dev lo root") != 0) { puts("SKIP: no ip/tc or sch_plug"); return 77; }
+        /* A datagram the plug still holds keeps its socket, and the socket
+         * the namespace, alive, while the plug goes only with the namespace:
+         * a run that ends with datagrams held (an assertion between hold and
+         * release) would leak both and pin sch_plug. The test runs in a
+         * child; this process stays in the namespace and deletes the qdisc,
+         * and with it every held datagram, however the child ended. */
+        pid_t child = fork();
+        if (child < 0) { perror("fork"); return 1; }
+        if (child > 0) {
+            int status = 0;
+            while (waitpid(child, &status, 0) < 0) if (errno != EINTR) { perror("waitpid"); return 1; }
+            int deleted = system("tc qdisc del dev lo root"); /* frees whatever the plug still holds */
+            (void)deleted;
+            return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+        }
 #else
         (void)argv; puts("SKIP: --kernel is Linux only (a plug qdisc fills the send buffer)"); return 77;
 #endif
