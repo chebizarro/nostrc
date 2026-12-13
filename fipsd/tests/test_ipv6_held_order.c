@@ -276,6 +276,9 @@ int main(void)
     const size_t large = 1200;
     uint16_t narrow_limit = fips_framing_payload_limit(MTU_NARROW);
     assert(large - 33 > narrow_limit && large - 33 <= fips_framing_payload_limit(MTU_WIDE));
+    uint8_t fragmentable[1200];
+    udp(a.our, b.our, large, PORT0 + 22, fragmentable);
+    assert(fipsd_ipv6_can_fragment(fragmentable, large, fipsd_ipv6_mtu_of_limit(narrow_limit)));
     base = fipsd_ipv6_shim_counters_read(a.shim).forwarded;
     host_send(&a, &b, 200, PORT0 + 21); host_send(&a, &b, large, PORT0 + 22); host_send(&a, &b, 200, PORT0 + 23);
     taken(&a, base, 3);
