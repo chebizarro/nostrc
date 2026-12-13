@@ -7,6 +7,7 @@
 #include "host_os.h"
 #include "node/acl.h"
 #include "node/status.h"
+#include "nostr/runtime.h"
 #include <fips/identity/local.h>
 #include <fips/identity/peer.h>
 #include <errno.h>
@@ -546,6 +547,49 @@ void fips_node_destroy(fips_node *node)
     if (!node) return;
     (void)fips_node_stop(node, FIPS_NODE_STOP_GRACEFUL);
     node_free(node);
+}
+
+/* ---- runtime peers (nostrc-5ectc): the rendezvous runtime holds them ---- */
+
+/* The peer's x-only key; false for an npub that does not decode. */
+static bool peer_key(fips_node *node, const char *npub, fips_peer_identity *id)
+{
+    return npub && fips_peer_identity_from_npub(node->secp, npub, strlen(npub), id) == FIPS_IDENTITY_OK;
+}
+
+int fips_node_peer_add(fips_node *node, const char *npub, unsigned flags)
+{
+    fips_peer_identity id;
+    if (!node || flags || !peer_key(node, npub, &id)) return EINVAL;
+    nsync_mu_lock(&node->identity_mu);
+    bool self = node->identity_known && !memcmp(node->ipv6, id.address.bytes, 16);
+    nsync_mu_unlock(&node->identity_mu);
+    if (self) return EINVAL;
+    fipsd_nostr_runtime *rendezvous = fipsd_assembly_rendezvous(node->assembly);
+    if (!rendezvous) return ENOTSUP;
+    /* Under node->mu: an add either precedes a stop or is refused by it. */
+    nsync_mu_lock(&node->mu);
+    int r = ENETDOWN;
+    if (!node->stopping && node->state != FIPS_NODE_STOPPING && node->state != FIPS_NODE_STOPPED &&
+        node->state != FIPS_NODE_FAILED)
+        r = fipsd_nostr_runtime_add_peer(rendezvous, id.pubkey.bytes);
+    nsync_mu_unlock(&node->mu);
+    return r;
+}
+
+int fips_node_peer_remove(fips_node *node, const char *npub)
+{
+    fips_peer_identity id;
+    if (!node || !peer_key(node, npub, &id)) return EINVAL;
+    fipsd_nostr_runtime *rendezvous = fipsd_assembly_rendezvous(node->assembly);
+    if (!rendezvous) return ENOTSUP;
+    nsync_mu_lock(&node->mu);
+    int r = 0;
+    if (!node->stopping && node->state != FIPS_NODE_STOPPING && node->state != FIPS_NODE_STOPPED &&
+        node->state != FIPS_NODE_FAILED)
+        r = fipsd_nostr_runtime_remove_peer(rendezvous, id.pubkey.bytes);
+    nsync_mu_unlock(&node->mu);
+    return r;
 }
 
 int fips_node_event_fd(fips_node *node, fips_socket_t *out)

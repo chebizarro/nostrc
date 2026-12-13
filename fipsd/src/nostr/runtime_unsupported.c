@@ -21,3 +21,13 @@ fipsd_nostr_runtime *fipsd_nostr_runtime_create(const fipsd_config *config, cons
 }
 fipsd_subsystem *fipsd_nostr_runtime_subsystem(fipsd_nostr_runtime *r) { (void)r; return NULL; }
 void fipsd_nostr_runtime_destroy(fipsd_nostr_runtime *r) { (void)r; }
+int fipsd_nostr_runtime_add_peer(fipsd_nostr_runtime *r, const uint8_t pubkey[32])
+{
+    (void)r; (void)pubkey;
+    return ENOTSUP;
+}
+int fipsd_nostr_runtime_remove_peer(fipsd_nostr_runtime *r, const uint8_t pubkey[32])
+{
+    (void)r; (void)pubkey;
+    return ENOTSUP;
+}

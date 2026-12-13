@@ -84,6 +84,9 @@ fipsd_ipv6_pipe *fipsd_assembly_pipe(const fipsd_assembly *assembly);
 fipsd_ustack *fipsd_assembly_ustack(const fipsd_assembly *assembly);
 /* The IPv6 shim on the TUN or the pipe; NULL without a host interface. */
 fipsd_ipv6_shim *fipsd_assembly_shim(const fipsd_assembly *assembly);
+/* The Nostr rendezvous runtime; NULL unless node.rendezvous.nostr.enabled
+ * (and it could be created on this platform). */
+struct fipsd_nostr_runtime *fipsd_assembly_rendezvous(const fipsd_assembly *assembly);
 /* The chained control provider; meaningful only with handlers. */
 fipsd_control_provider fipsd_assembly_provider(const fipsd_assembly *assembly);
 #endif

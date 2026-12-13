@@ -135,3 +135,34 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     nostrc_describe_test(FipsNodeNetnsInteropTest OWNER fipsd TARGETS fipsd fipsnode_exchange)
   endif()
 endif()
+
+# Runtime peers over the Nostr rendezvous (nostrc-5ectc): three processes,
+# configured_only, no peers in YAML, the in-process relay fixture and a
+# loopback STUN responder; against the shared library and the static archive.
+# POSIX only: the rendezvous is not ported to Windows (runtime_unsupported.c),
+# where FipsNode{Shared,Static}ApiTest check the calls' ENOTSUP. fipsd_lib is
+# linked for the relay fixture alone (libnostr, libgo); the test itself uses
+# only fips/node.h, and libfipsnode's own copies stay hidden.
+if(NOT WIN32 AND TARGET PkgConfig::FIPSD_RELAY_TEST)
+  foreach(_variant IN ITEMS shared static)
+    set(_target fipsnode_rendezvous_${_variant}_test)
+    add_executable(${_target} test_fipsnode_rendezvous.c nostr_relay_fixture.c)
+    if(_variant STREQUAL "shared")
+      target_link_libraries(${_target} PRIVATE fipsnode)
+    else()
+      target_link_libraries(${_target} PRIVATE fipsnode_static)
+    endif()
+    target_link_libraries(${_target} PRIVATE fipsd_lib PkgConfig::FIPSD_RELAY_TEST Threads::Threads)
+    set_target_properties(${_target} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+    apply_warnings(${_target})
+    apply_sanitizers(${_target})
+    add_dependencies(fipsd_tests ${_target})
+    string(SUBSTRING "${_variant}" 0 1 _first)
+    string(TOUPPER "${_first}" _first)
+    string(SUBSTRING "${_variant}" 1 -1 _rest)
+    set(_name FipsNode${_first}${_rest}RendezvousTest)
+    add_test(NAME ${_name} COMMAND ${_target})
+    set_tests_properties(${_name} PROPERTIES TIMEOUT 300 LABELS "fips;nostr;relay;traversal;node;fipsnode")
+    nostrc_describe_test(${_name} OWNER fipsd TARGETS ${_target})
+  endforeach()
+endif()
