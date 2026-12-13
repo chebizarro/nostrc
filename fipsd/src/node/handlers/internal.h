@@ -364,9 +364,17 @@ struct fipsd_node_handlers {
     session_ext *session_ext;
     fips_session_setup_limiter setup_limiter;
     fips_setup_entry *setup_entries;
-    struct { bool used; fips_node_addr dest; pending_datagram *items; size_t len; fips_instant since; } *held; /* awaiting lookup */
+    struct hs_held {
+        bool used, retrying;
+        fips_node_addr dest;
+        pending_datagram *items;
+        size_t len;
+        fips_instant since;
+        uint64_t attempt;
+    } *held;
+    uint64_t next_host_attempt;
+    size_t host_attempt_full; /* full FIFOs that a terminal completion can free */
     size_t held_used;          /* held[] slots in use: the hot paths skip the scan at 0 */
-    bool held_restamped;       /* a lookup sent during a release restarted the held age */
     bool peers_seen;           /* routing hold (upstream RoutingHold): peers since peers_since */
     fips_instant peers_since;
     /* Probes */
@@ -385,6 +393,9 @@ struct fipsd_node_handlers {
     GoSwap *snapshot;
     bool dirty;
     GoChannel *commands, *notices;
+    struct host_notice *host_notice_head, *host_notice_tail;
+    _Atomic bool host_notices_active;
+    GoChannel *host_notices_changed;
     uint64_t snapshot_generation;
     struct cache_view *cache_view; /* provider.c: the coordinate-cache section snapshots share */
     /* Native datagram API sink (handlers.h); loaded on every delivery. */
@@ -524,6 +535,7 @@ void hs_session_close_all(handlers *h);
 void hs_session_peer_removed(handlers *h, const fips_node_addr *peer);
 bool hs_session_redial(handlers *, const fips_node_addr *); /* whether the session opened again */
 void hs_session_coords_resolved(handlers *h, const fips_node_addr *dest);
+void hs_host_complete(handlers *h, const fips_node_addr *dest, uint64_t attempt, bool sent);
 session_ext *hs_session_ext(handlers *h, const fips_session_entry *entry);
 bool hs_route_datagram(handlers *h, const fips_session_datagram *dg, const fips_node_addr *exclude, bool incoming_ce);
 void hs_session_message(handlers *h, fips_session_entry *entry, uint64_t epoch, uint64_t counter, const uint8_t *plaintext, size_t len);

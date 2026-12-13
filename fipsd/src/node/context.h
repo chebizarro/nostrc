@@ -83,6 +83,10 @@ typedef struct fipsd_node_options {
      * mailbox unread (its producers park on it), re-asking after every event
      * it does service. The handlers use it for packet-pool back-pressure. */
     bool (*command_ready)(void *);
+    /* Optional dispatcher-owned output: the send competes with all inputs. */
+    GoChannel *(*output_ready)(void *, void **);
+    void (*output_sent)(void *);
+    GoChannel *output_changed; /* optional wake when the consumer changes */
     /* The same gate for the transport-event mailbox: while false its
      * producers (transport readers) park on it. The handlers use it so an
      * inbound burst waits for packet-pool headroom instead of being refused

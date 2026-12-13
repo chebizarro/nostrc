@@ -297,13 +297,21 @@ node dispatcher on something it must drain itself.
    ICMPv6 through `fipsd_ipv6_answer` (rate-limited by the mesh receiver's own limiters). Native datagrams are
    unchanged.
 
-   *Qualified:* the check runs before the session AEAD. A route lost between it and the sealed packet's completion
-   (`fipsd_dp_result`: route, then link seal and transport send) still drops that datagram there, counted, without an
-   ICMP answer, and datagrams already in flight behind it are not recalled, so order can break only across that
-   window (one crypto round trip). Closing it needs the plaintext retained through both completions with a
-   dispatch-owned attempt id and an in-flight fence per destination; upstream's send is synchronous, so it has no
-   such window. Splitting an over-limit held datagram into IPv6 fragments at release (upstream's `outbound::split`)
-   is not done here: it is answered Too Big.
+   **Wave 33:** the dispatcher retains the original FIFO head through the session seal, routing, and the link
+   seal/send result (`nostrc-fdv9b`). The attempt ID moves with the local job, not the wire packet. Only successful
+   local transport acceptance advances the FIFO; this is not remote delivery acknowledgement. On failure the head
+   stays in place, with its original ICMP quote. Full active FIFOs back-pressure the command mailbox; once
+   blocked on routing rather than a completion, overflow refuses newcomers instead of evicting the head.
+
+   **Release-time MTU qualification (`nostrc-rqzo4`):** C deliberately reports Packet Too Big when a retained
+   datagram no longer fits the selected route, even if it could be split. Rust's `ipv6tun::outbound::split` can
+   instead rebuild the original packet, fragment it and compress the fragments separately. C leaves the original
+   intact at this late boundary: sending some fragments before a later seal/send failure would require tracking
+   the whole fragment train and the original quotation rather than treating a partial train as a completed FIFO
+   head. Packet Too Big feeds source PMTU discovery and quotes the original datagram; it does not silently lose
+   the packet or change the shim's earlier fragmentation path. The tradeoff is that the host must react to ICMP
+   rather than having its first held datagram delivered by release-time fragmentation. `FipsdIpv6HeldOrderTest`
+   exercises that policy with a fragmentable datagram and verifies the quote, MTU, and surrounding FIFO order.
 
 **Numbers.** `fipsd_ustack_perf`, 32 MiB, median of 5, base `2e9de04f1` against this work (macOS M-series,
 Release; Linux arm64 VM, GCC Release):

@@ -282,8 +282,7 @@ static void write_packet(fipsd_ipv6_shim *s, fipsd_ipv6_packet *p)
         COUNT(s, clamped_in); FIPSD_TRACE(MOD, "Clamped TCP MSS in inbound SYN packet to %u", mss);
     }
     if (s->cfg.pipe) {
-        /* The pipe owns the packet from here; a full pipe parks the writer, so
-         * the host queue behind it fills and counts host_drops, as a TUN does. */
+        /* The pipe owns the packet from here; a full pipe parks the writer. */
         if (fipsd_ipv6_pipe_write(s->cfg.pipe, p, s->stop) == 0) COUNT(s, written);
         else COUNT(s, write_errors);
         return;
@@ -331,7 +330,17 @@ static void deliver(fipsd_ipv6_shim *s, const fipsd_node_notice *n)
     int len = fipsd_ipv6_unpack(&d, src.bytes, s->our, s->rx_scratch, RX_MAX);
     if (len < 0) { COUNT(s, undeliverable); FIPSD_PERF_END(tun_start, TUN_WRITE); return; }
     COUNT(s, delivered);
-    (void)fipsd_ipv6_queue_send(s->queue, s->rx_scratch, (size_t)len);
+    /* Only the shim's mesh receiver waits for writer capacity. The node
+     * dispatcher can still run completions and shutdown while we wait. */
+    fipsd_ipv6_packet *p = malloc(sizeof *p + (size_t)len);
+    if (p) {
+        p->len = (size_t)len;
+        memcpy(p->bytes, s->rx_scratch, p->len);
+        void *stop = NULL;
+        GoSelectCase cases[] = {{GO_SELECT_RECEIVE, s->stop, NULL, &stop},
+            {GO_SELECT_SEND, fipsd_ipv6_queue_channel(s->queue), p, NULL}};
+        if (go_select(cases, 2) != 1) free(p);
+    } else COUNT(s, undeliverable);
     FIPSD_PERF_END(tun_start, TUN_WRITE);
 }
 /* The node will not send a host datagram (nostrc-3231q): the host is owed
@@ -427,6 +436,7 @@ int fipsd_ipv6_shim_start(fipsd_ipv6_shim *s, fipsd_runtime *rt)
         if (fipsd_runtime_spawn(rt, fns[i], s) != 0) { (void)fipsd_ipv6_shim_stop(s); fipsd_io_set_errno(EAGAIN); return -1; }
         ++s->fibers;
     }
+    if (!s->cfg.notices) fipsd_node_handlers_host_notices(s->cfg.handlers, true);
     unsigned ipv6_mtu = fipsd_ipv6_mesh_state_ipv6_mtu(&s->state);
     unsigned mss_ceiling = fipsd_ipv6_mesh_state_ceiling(&s->state);
     FIPSD_INFO(MOD, "IPv6 shim up on %s (ipv6 mtu %u, mss ceiling %u)", host_name(s),
@@ -442,6 +452,7 @@ int fipsd_ipv6_shim_stop(fipsd_ipv6_shim *s)
 {
     if (!s || !s->running) return 0;
     s->running = false;
+    if (!s->cfg.notices) fipsd_node_handlers_host_notices(s->cfg.handlers, false);
     if (s->cfg.pipe) {
         fipsd_ipv6_pipe_close(s->cfg.pipe); /* before the stop: the reader's drain ends */
         go_channel_close(s->stop);

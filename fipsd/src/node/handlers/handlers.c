@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "node/handlers/internal.h"
 #include "node/settle/table.h"
+#include "ipv6/link.h"
 #include <stdatomic.h>
 #include <time.h>
 
@@ -59,6 +60,35 @@ bool hs_peer_identity(handlers *h, const fips_peer_key *key, fips_peer_identity 
     if (fips_peer_key_to_xonly(h->secp, key, &x) != FIPS_IDENTITY_OK) return false;
     return fips_peer_identity_from_pubkey(h->secp, &x, out) == FIPS_IDENTITY_OK;
 }
+typedef struct host_notice {
+    struct host_notice *next;
+    fipsd_node_notice *notice;
+} host_notice;
+
+static void output_sent(void *user)
+{
+    handlers *h = user;
+    host_notice *head = h->host_notice_head;
+    h->host_notice_head = head->next;
+    if (!h->host_notice_head) h->host_notice_tail = NULL;
+    free(head); /* the consumer may already have freed the notice */
+}
+static void discard_host_notices(handlers *h)
+{
+    while (h->host_notice_head) {
+        fipsd_node_notice_free(h->host_notice_head->notice);
+        output_sent(h);
+    }
+}
+static GoChannel *output_ready(void *user, void **value)
+{
+    handlers *h = user;
+    if (!atomic_load_explicit(&h->host_notices_active, memory_order_acquire)) discard_host_notices(h);
+    if (!h->host_notice_head) return NULL;
+    *value = h->host_notice_head->notice;
+    return h->notices;
+}
+
 void hs_notice_full(handlers *h, const fipsd_node_notice *notice, const uint8_t *payload, size_t len)
 {
     if (!h->notices) return;
@@ -71,7 +101,25 @@ void hs_notice_full(handlers *h, const fipsd_node_notice *notice, const uint8_t 
     *n = *notice; n->len = len;
     FIPSD_PERF_STAMP(n);
     if (len) memcpy(n->payload, payload, len);
-    if (go_channel_try_send(h->notices, n) != 0) { fipsd_node_notice_free(n); ++h->counters.notices_dropped; }
+    bool host = n->dst_port == FIPSD_IPV6_PORT &&
+        atomic_load_explicit(&h->host_notices_active, memory_order_acquire) &&
+        (n->kind == FIPSD_NOTICE_DATAGRAM || n->kind == FIPSD_NOTICE_HOST_REFUSED);
+    if ((!host || !h->host_notice_head) && go_channel_try_send(h->notices, n) == 0) return;
+    if (host) {
+        /* Once there is a backlog, stop both packet-producing admissions.
+         * Already admitted opens and held refusals may still complete. Keep
+         * them in order without making the dispatcher wait on the consumer. */
+        host_notice *item = malloc(sizeof *item);
+        if (item) {
+            *item = (host_notice){.notice = n};
+            if (h->host_notice_tail) h->host_notice_tail->next = item;
+            else h->host_notice_head = item;
+            h->host_notice_tail = item;
+            return;
+        }
+    }
+    fipsd_node_notice_free(n);
+    ++h->counters.notices_dropped;
 }
 void hs_notice(handlers *h, fipsd_notice_kind kind, const fips_node_addr *peer, const uint8_t *payload, size_t len)
 {
@@ -104,7 +152,9 @@ fipsd_node_handlers *fipsd_node_handlers_create(const fipsd_node_handlers_config
     if (!h->cfg.routing_hold_ms) h->cfg.routing_hold_ms = d.routing_hold_ms;
     h->notices = go_channel_create(h->cfg.notice_capacity);
     h->commands = go_channel_create(h->cfg.command_capacity);
-    if (!h->notices || !h->commands || !hs_provider_init(h)) { fipsd_node_handlers_destroy(h); return NULL; }
+    h->host_notices_changed = go_channel_create(1);
+    atomic_init(&h->host_notices_active, false);
+    if (!h->notices || !h->commands || !h->host_notices_changed || !hs_provider_init(h)) { fipsd_node_handlers_destroy(h); return NULL; }
     return h;
 }
 static void free_storage(handlers *h)
@@ -149,6 +199,8 @@ void fipsd_node_handlers_destroy(fipsd_node_handlers *h)
         while (go_channel_try_receive(h->commands, &m) == 0) command_discard(m);
         go_channel_unref(h->commands);
     }
+    discard_host_notices(h);
+    if (h->host_notices_changed) go_channel_unref(h->host_notices_changed);
     if (h->notices) {
         void *m;
         while (go_channel_try_receive(h->notices, &m) == 0) fipsd_node_notice_free(m);
@@ -159,6 +211,11 @@ void fipsd_node_handlers_destroy(fipsd_node_handlers *h)
     free(h);
 }
 GoChannel *fipsd_node_handlers_notices(fipsd_node_handlers *h) { return h->notices; }
+void fipsd_node_handlers_host_notices(fipsd_node_handlers *h, bool active)
+{
+    atomic_store_explicit(&h->host_notices_active, active, memory_order_release);
+    (void)go_channel_try_send(h->host_notices_changed, h);
+}
 
 /* M7 (nostrc-f66sr.9): a live control command's waiting timeout is an
  * execution deadline. The queued command and the waiting connection fiber share
@@ -507,14 +564,15 @@ static bool on_command(void *user, void *message)
 static bool command_ready(void *user)
 {
     handlers *h = user;
-    return !h->running || !h->dataplane || fipsd_dp_send_ready(h->dataplane);
+    return !h->running || (!h->host_notice_head && !h->host_attempt_full &&
+        (!h->dataplane || fipsd_dp_send_ready(h->dataplane)));
 }
 /* The same for the transport-event mailbox: hold inbound frames while the
  * pool lacks headroom to open them (fipsd_dp_open_ready). */
 static bool transport_ready(void *user)
 {
     handlers *h = user;
-    return !h->running || !h->dataplane || fipsd_dp_open_ready(h->dataplane);
+    return !h->running || (!h->host_notice_head && (!h->dataplane || fipsd_dp_open_ready(h->dataplane)));
 }
 void fipsd_node_handlers_install(fipsd_node_handlers *h, fipsd_node_options *o)
 {
@@ -524,6 +582,8 @@ void fipsd_node_handlers_install(fipsd_node_handlers *h, fipsd_node_options *o)
     o->peer_effects = peer_effects; o->peer_result = NULL;
     o->commands = h->commands; o->command = on_command; o->command_ready = command_ready;
     o->transport_ready = transport_ready;
+    o->output_ready = output_ready; o->output_sent = output_sent;
+    o->output_changed = h->host_notices_changed;
     /* Every slab the pool can hand out must find a worker queue slot. */
     if (o->crypto_queue_capacity < FIPSD_DP_PACKETS) o->crypto_queue_capacity = FIPSD_DP_PACKETS;
     o->clock = h->cfg.clock;

@@ -202,7 +202,7 @@ static fips_status prompt_worker(void *c, fips_rekey *m, fips_instant now, const
         transport = info->transport; to = x->arrival ? x->arrival : &info->addr;
     }
     bool ok = fipsd_dp_seal(x->h, x->rec, x->entry, &p.sealed, p.plaintext.bytes,
-        p.plaintext.len, true, transport, to, false, NULL);
+        p.plaintext.len, true, transport, to, false, NULL, 0);
     if (!ok) {
         if (x->rec) hs_mmp_link_unsent(x->h, x->rec, p.sealed.tag, p.sealed.counter);
         else if (x->entry) hs_mmp_session_unsent(x->h, &x->entry->peer, p.sealed.tag, p.sealed.counter);

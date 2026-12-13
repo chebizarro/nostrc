@@ -5,7 +5,9 @@
  * the loopback transport, each with a packet pipe; the test is both hosts.
  *   serial:   one worker. A fiber queues a burst in A's pipe without yielding,
  *             so A's reader meets the two-slot mailbox full and must park:
- *             every datagram reaches B exactly once, none refused.
+ *             every datagram reaches B exactly once, none refused. B's real
+ *             host queue and notice channel are both much smaller than the
+ *             burst, and the test pauses its host until both are full.
  *   saturate: two workers, a one-slot mailbox and four-slot pipes, both hosts
  *             sending at once and retrying on the writable wake. The queues
  *             past the node hold a whole burst, so any loss is the shim's or
@@ -19,7 +21,7 @@
 #include "ipv6/icmp.h"
 #include "ipv6/tcp_mss.h"
 #include "node/context.h"
-#include "node/handlers/handlers.h"
+#include "node/handlers/internal.h"
 #include "node/netmon.h"
 #include "transport/loopback.h"
 #include "config/config.h"
@@ -50,6 +52,18 @@ static const char *yaml_b = "node: {identity: {nsec: '22222222222222222222222222
 static fipsd_network_snapshot *network(void *arg) { (void)arg; fipsd_network_snapshot *s = calloc(1, sizeof *s); assert(s); return s; }
 static uint16_t be16(const uint8_t *p) { return (uint16_t)((unsigned)p[0] << 8 | p[1]); }
 static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static GoChannel *stalled_host;
+static bool (*transport_ready)(void *);
+static bool observe_transport_ready(void *user)
+{
+    handlers *h = user;
+    bool ready = transport_ready(user);
+    if (h->host_notice_head) {
+        assert(!ready);
+        (void)go_channel_try_send(stalled_host, h);
+    }
+    return ready;
+}
 static void init(tn *n, fipsd_loopback_network *net, const char *name, const char *address, const char *yaml,
                  const fipsd_node_handlers_config *hcfg, size_t pipe_depth, size_t host_queue)
 {
@@ -60,6 +74,10 @@ static void init(tn *n, fipsd_loopback_network *net, const char *name, const cha
     n->netmon = (fipsd_netmon_source){.read = network, .injected = true};
     fipsd_node_options options = {.workers = 2, .peer_capacity = hcfg->peer_capacity, .netmon_source = &n->netmon};
     fipsd_node_handlers_install(n->h, &options);
+    if (stalled_host && !strcmp(name, "B")) {
+        transport_ready = options.transport_ready;
+        options.transport_ready = observe_transport_ready;
+    }
     n->node = fipsd_node_create(n->configs, &options); assert(n->node);
     n->transport = fipsd_loopback_transport_create(net, (fips_transport_id){1}, "loop", address, 1357); assert(n->transport);
     n->addr = fipsd_loopback_transport_address(n->transport);
@@ -185,10 +203,12 @@ int main(int argc, char **argv)
     /* The mailbox the readers meet full; everything past the node holds a
      * whole burst (notices, host queues), so delivery is lossless there. */
     hcfg.command_capacity = saturate ? 1 : 2;
-    hcfg.notice_capacity = 2 * SATURATE_BURST + 256;
+    hcfg.notice_capacity = saturate ? 2 * SATURATE_BURST + 256 : 16;
     size_t depth = saturate ? 4 : 2 * SERIAL_BURST, host_queue = 2 * SATURATE_BURST;
     tn a, b;
-    init(&a, net, "A", "loop:a", yaml_a, &hcfg, depth, host_queue); init(&b, net, "B", "loop:b", yaml_b, &hcfg, depth, host_queue);
+    if (!saturate) { stalled_host = go_channel_create(1); assert(stalled_host); }
+    init(&a, net, "A", "loop:a", yaml_a, &hcfg, depth, host_queue);
+    init(&b, net, "B", "loop:b", yaml_b, &hcfg, saturate ? depth : 4, saturate ? host_queue : 4);
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(a.node)) == 0 && fipsd_runtime_register(rt, fipsd_node_subsystem(b.node)) == 0);
     assert(fipsd_runtime_register(rt, fipsd_ipv6_shim_subsystem(a.shim)) == 0 && fipsd_runtime_register(rt, fipsd_ipv6_shim_subsystem(b.shim)) == 0);
     assert(fipsd_runtime_start(rt) == 0);
@@ -208,6 +228,7 @@ int main(int argc, char **argv)
         burst x = {.a = &a, .b = &b, .done = go_channel_create(1)}; assert(x.done);
         assert(fipsd_runtime_spawn(rt, queue_burst, &x) == 0);
         wait_done(x.done, 1);
+        wait_done(stalled_host, 1); /* don't drain B until its dispatcher sees host pressure */
         expect_all(&b, &a, SERIAL_BURST, seen);
         go_channel_unref(x.done);
         fipsd_ipv6_shim_counters ca = fipsd_ipv6_shim_counters_read(a.shim);
@@ -244,6 +265,7 @@ int main(int argc, char **argv)
         fipsd_loopback_transport_destroy(x->transport); go_swap_free(x->configs); go_channel_unref(x->pass);
     }
     fipsd_loopback_network_destroy(net);
+    if (stalled_host) go_channel_unref(stalled_host);
     puts(saturate ? "shim back-pressure, both directions saturated: ok" : "shim back-pressure, serial: ok");
     return 0;
 }

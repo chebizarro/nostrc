@@ -23,7 +23,7 @@
 #include "ipv6/mtu.h"
 #include "ipv6/tcp_mss.h"
 #include "node/context.h"
-#include "node/handlers/handlers.h"
+#include "node/handlers/internal.h"
 #include "node/netmon.h"
 #include "transport/loopback.h"
 #include "config/config.h"
@@ -54,6 +54,39 @@ static fipsd_network_snapshot *network(void *arg) { (void)arg; fipsd_network_sna
 static uint16_t be16(const uint8_t *p) { return (uint16_t)((unsigned)p[0] << 8 | p[1]); }
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+/* A transport fault, armed only after session setup. The real crypto
+ * completion runs unchanged and calls the real loopback send seam. Select
+ * just the failing datagram by its wire length, not link control traffic. */
+static _Atomic bool arm_fault;
+static GoChannel *fault_seen;
+static bool fail_send;
+static size_t failed_wire;
+static uint64_t refused_before;
+static fipsd_transport_ops fault_ops;
+static int (*send_frame)(fipsd_transport *, const fips_transport_addr *, const uint8_t *, size_t);
+static bool (*crypto_result)(void *, const fipsd_crypto_job *);
+static int fault_send(fipsd_transport *t, const fips_transport_addr *to, const uint8_t *frame, size_t len)
+{
+    if (!fail_send) return send_frame(t, to, frame, len);
+    assert(len == failed_wire);
+    fail_send = false;
+    (void)go_channel_try_send(fault_seen, t);
+    return -1;
+}
+static bool fault_result(void *user, const fipsd_crypto_job *j)
+{
+    handlers *h = user;
+    const fipsd_dp_packet *p = j->recycle ? j->owner : NULL;
+    if (atomic_load(&arm_fault) && p && !p->session && p->host_attempt && j->result == FIPS_NOISE_OK) {
+        size_t wire = p->body + j->output_size;
+        if (!failed_wire) { failed_wire = wire; refused_before = h->counters.host_refused; }
+        fail_send = wire == failed_wire;
+        if (!fail_send) assert(h->counters.host_refused == refused_before + 1);
+    }
+    bool ok = crypto_result(user, j);
+    assert(!fail_send); /* the first failure really was the final transport send */
+    return ok;
+}
 static void init(tn *n, fipsd_loopback_network *net, const char *name, const char *address, const char *narrow,
                  const char *yaml, const fipsd_node_handlers_config *hcfg)
 {
@@ -64,8 +97,13 @@ static void init(tn *n, fipsd_loopback_network *net, const char *name, const cha
     n->netmon = (fipsd_netmon_source){.read = network, .injected = true};
     fipsd_node_options options = {.workers = 2, .peer_capacity = hcfg->peer_capacity, .netmon_source = &n->netmon};
     fipsd_node_handlers_install(n->h, &options);
+    if (!strcmp(name, "A")) { crypto_result = options.crypto_result; options.crypto_result = fault_result; }
     n->node = fipsd_node_create(n->configs, &options); assert(n->node);
     n->transport = fipsd_loopback_transport_create(net, (fips_transport_id){1}, "loop", address, MTU_WIDE); assert(n->transport);
+    if (!strcmp(name, "A")) {
+        fault_ops = *n->transport->ops; send_frame = fault_ops.send; fault_ops.send = fault_send;
+        n->transport->ops = &fault_ops;
+    }
     n->narrow = fipsd_loopback_transport_create(net, (fips_transport_id){2}, "narrow", narrow, MTU_NARROW); assert(n->narrow);
     assert(fipsd_transport_register(fipsd_node_transports(n->node), n->transport) == 0);
     assert(fipsd_transport_register(fipsd_node_transports(n->node), n->narrow) == 0);
@@ -150,7 +188,7 @@ static uint32_t expect_icmp(tn *to, const tn *dest, uint8_t type, size_t len, ui
         abort();
     }
     size_t quoted = p->len - 48;
-    assert(quoted <= len);
+    assert(quoted == (len < 1280 - 48 ? len : 1280 - 48));
     if (memcmp(p->bytes + 48, sent, quoted)) {
         fprintf(stderr, "%s: ICMPv6 type %u quotes port %u, wanted %u\n", to->name, type, be16(p->bytes + 88), port);
         abort();
@@ -200,6 +238,19 @@ int main(void)
     host_send(&a, &b, 200, PORT0); expect_datagram(&b, &a, 200, PORT0);
     host_send(&b, &a, 200, PORT0); expect_datagram(&a, &b, 200, PORT0);
 
+    fault_seen = go_channel_create(1); assert(fault_seen);
+    atomic_store(&arm_fault, true);
+    host_send(&a, &b, 777, PORT0 + 31);
+    void *failed = NULL;
+    GoSelectCase fc = {GO_SELECT_RECEIVE, fault_seen, NULL, &failed};
+    assert(go_select_timeout(&fc, 1, WAIT_MS).selected_case == 0 && failed == a.transport);
+    host_send(&a, &b, 200, PORT0 + 32);
+    (void)expect_icmp(&a, &b, 1, 777, PORT0 + 31);
+    expect_datagram(&b, &a, 200, PORT0 + 32);
+    atomic_store(&arm_fault, false);
+    expect_nothing(&a); expect_nothing(&b);
+    puts("async send failure: exact ICMP for the retained head before its follower can send");
+
     /* order */
     link_down(&a, &b);
     uint64_t base = fipsd_ipv6_shim_counters_read(a.shim).forwarded;
@@ -225,6 +276,9 @@ int main(void)
     const size_t large = 1200;
     uint16_t narrow_limit = fips_framing_payload_limit(MTU_NARROW);
     assert(large - 33 > narrow_limit && large - 33 <= fips_framing_payload_limit(MTU_WIDE));
+    uint8_t fragmentable[1200];
+    udp(a.our, b.our, large, PORT0 + 22, fragmentable);
+    assert(fipsd_ipv6_can_fragment(fragmentable, large, fipsd_ipv6_mtu_of_limit(narrow_limit)));
     base = fipsd_ipv6_shim_counters_read(a.shim).forwarded;
     host_send(&a, &b, 200, PORT0 + 21); host_send(&a, &b, large, PORT0 + 22); host_send(&a, &b, 200, PORT0 + 23);
     taken(&a, base, 3);
@@ -241,6 +295,7 @@ int main(void)
     fipsd_runtime_drain(rt); assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     drain_notices(&a); drain_notices(&b);
     fipsd_runtime_destroy(rt);
+    go_channel_unref(fault_seen);
     for (tn *x = &a; x; x = x == &a ? &b : NULL) {
         fipsd_ipv6_shim_destroy(x->shim); fipsd_ipv6_pipe_destroy(x->pipe); fipsd_node_destroy(x->node); fipsd_node_handlers_destroy(x->h);
         fipsd_loopback_transport_destroy(x->transport); fipsd_loopback_transport_destroy(x->narrow);
