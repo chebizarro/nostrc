@@ -113,6 +113,9 @@ typedef struct fipsd_ustack_counters {
     uint64_t partial_acks;       /* NewReno: a hole retransmitted on a partial ACK in fast recovery */
     uint64_t rto_reorders;       /* send queues put back in sequence order after lwIP's RTO */
     uint64_t oow_acks;           /* bare ACKs outside the receive window, dropped unread (RFC 9293), every connection */
+    uint64_t dsacks;             /* D-SACKs sent: duplicate data reported to the peer (RFC 2883), every connection */
+    uint64_t reorder_undos;      /* fast recoveries D-SACKs proved needless (reordering): cwnd restored (RFC 3708) */
+    uint64_t partial_held;       /* NewReno partial ACKs that resent nothing: the peer SACKed nothing above the ACK */
 } fipsd_ustack_counters;
 
 typedef struct fipsd_ustack_config {

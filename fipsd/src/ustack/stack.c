@@ -12,6 +12,7 @@
 #include <string.h>
 #include "lwip/init.h"
 #include "lwip/timeouts.h"
+#include "lwip/sys.h"         /* sys_now: ustack_test_hold_out's bound */
 #include "lwip/netif.h"
 #include "lwip/ip6.h"
 #include "lwip/tcp.h"
@@ -21,6 +22,7 @@
 
 #define MOD "ustack"
 #define BATCH 32
+#define DUPTHRESH 3u        /* Reno's duplicate ACK threshold; see Reordering */
 
 static _Atomic(fipsd_ustack *) g_stack;   /* lwIP is process-wide, so is the stack */
 static _Atomic(GoChannel *) g_freed;      /* ustack_test_watch_frees */
@@ -29,6 +31,12 @@ typedef bool (*drop_fn)(void *, uint8_t *, size_t, bool);
 static _Atomic(drop_fn) g_drop;           /* ustack_test_drop_out */
 static void *_Atomic g_drop_user;
 void ustack_test_drop_out(drop_fn drop, void *user) { atomic_store(&g_drop_user, user); atomic_store(&g_drop, drop); }
+typedef unsigned (*hold_fn)(void *, const uint8_t *, size_t, bool);
+static _Atomic(hold_fn) g_hold;           /* ustack_test_hold_out */
+static void *_Atomic g_hold_user;
+static _Atomic uint64_t g_hold_expired;
+void ustack_test_hold_out(hold_fn hold, void *user) { atomic_store(&g_hold_user, user); atomic_store(&g_hold, hold); }
+uint64_t ustack_test_hold_expired(void) { return atomic_load(&g_hold_expired); }
 
 static void set_ip(ip_addr_t *a, const uint8_t b[16])
 {
@@ -84,6 +92,7 @@ static ustack_conn *conn_new(fipsd_ustack *st, struct tcp_pcb *pcb)
     ustack_conn *c = calloc(1, sizeof *c);
     if (!c) return NULL;
     c->st = st; c->fd = c->app_fd = GOF_INVALID_SOCKET;
+    c->dupthresh = DUPTHRESH;
     atomic_init(&c->up_pending, 0);
     c->done[0] = calloc(1, sizeof(ustack_msg)); c->done[1] = calloc(1, sizeof(ustack_msg));
     c->credits = go_channel_create(USTACK_CREDITS); c->down = go_channel_create(USTACK_DOWN_DEPTH);
@@ -262,15 +271,180 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
  * cwnd deflated to ssthresh, acknowledged segments freed) and sends what
  * tcp_rexmit queued when its input processing returns. Connections released
  * to lwIP (orphans) keep plain Reno. */
-static void on_tcp_input(struct tcp_pcb *pcb)
+/* ---- Reordering, and loss recovery against a SACK peer (nostrc-ywdqs) ----
+ * A path that reorders by three segments or more (per-CPU delivery, several
+ * transports striping one session) looks to Reno like loss: three duplicate
+ * ACKs, a fast retransmit of a segment that was only overtaken, cwnd halved;
+ * and NewReno then resends on every partial ACK of the recovery, since the
+ * overtaken segment's arrival acknowledges only what came before the
+ * segments still on their way. lwIP has a fixed threshold, no D-SACK and no
+ * SACK-based recovery; Linux at the other end has RACK, D-SACK undo and an
+ * adaptive tp->reordering, but only with SACK. So both ends offer SACK
+ * (lwIP's SACK_OUT; the hooks add D-SACK, fipsd_lwip_hooks.h), and a
+ * connection whose peer accepted it recovers here instead of in lwIP:
+ *  - Loss is declared as RFC 6675 does: an ACK that SACKs new data counts as
+ *    a duplicate even when it carries data or moves the window, and a hole
+ *    is lost once the connection's threshold of duplicate ACKs, or of
+ *    segments SACKed above it, has come. lwIP's own count (a pure ACK, the
+ *    window unchanged) is kept from starting a recovery: against a Linux
+ *    peer it seldom reaches three (see on_tcp_input). The stack calls lwIP's
+ *    tcp_rexmit_fast itself, and in recovery inflates cwnd by what the peer
+ *    SACKs, which has left the network.
+ *  - Undo (RFC 3708, as Linux's tcp_try_undo_dsack): a fast recovery whose
+ *    every retransmission the peer reports as a duplicate (D-SACK) was
+ *    needless. cwnd and ssthresh go back to what they were before it, and the
+ *    threshold rises past how far the segment was overtaken (the duplicate
+ *    ACKs, or segments SACKed above it, before it arrived), up to
+ *    DUPTHRESH_MAX. An RTO after three or more duplicate ACKs outside
+ *    recovery says the threshold was too high: back to 3 (tcp_enter_loss).
+ *  - Below the threshold each byte the peer SACKs lets as much new data go
+ *    (extended limited transmit, RFC 4653 TCP-NCR, after RFC 3042), so the
+ *    ACK clock runs on and a real loss still brings the threshold's SACKs;
+ *    the loan is repaid when the cumulative ACK moves or recovery starts.
+ *    When nothing more can go (nothing queued, or the peer's window full) and
+ *    the flight is too small for the threshold, the rest of the flight
+ *    SACKed declares the hole lost (never fewer than three segments).
+ *  - NewReno's partial ACK resends the next segment only when the peer SACKs
+ *    data above it. On a path that delivers in order, everything sent before
+ *    the retransmission reached the peer before the ACK it caused; an ACK
+ *    with nothing SACKed above it came from an overtaken original, and the
+ *    segments after it are still on their way. Such a hole is resent when the
+ *    threshold comes after all (or the RTO), as a lost one would be.
+ * A peer that did not offer SACK keeps lwIP's Reno with NewReno partial ACKs,
+ * as before; so do orphans (no ustack_conn), against any peer. */
+#define DUPTHRESH_MAX 32u   /* half the window (TCP_WND, 64 segments) */
+#if LWIP_TCP_SACK_OUT
+#define PEER_SACKS(pcb) (((pcb)->flags & TF_SACK) != 0)   /* both ends offered SACK */
+#else
+#define PEER_SACKS(pcb) false
+#endif
+static ustack_conn *conn_of(const struct tcp_pcb *pcb)
 {
-    /* Before lwIP processes a segment: a connection that entered fast
-     * recovery on an earlier duplicate ACK records its recovery point. */
-    if (pcb->state < ESTABLISHED || pcb->state == TIME_WAIT) return;   /* a listener's arg is the listener */
+    if (pcb->state < ESTABLISHED || pcb->state == TIME_WAIT) return NULL;   /* a listener's arg is the listener */
     void *arg = pcb->callback_arg;
-    if (!arg || arg == (void *)atomic_load(&g_stack)) return;          /* detached, or an orphan */
-    ustack_conn *c = arg;
+    if (!arg || arg == (void *)atomic_load(&g_stack)) return NULL;          /* detached, or an orphan */
+    return arg;
+}
+/* The duplicate ACKs (segments SACKed above the hole) that declare it lost
+ * now: the connection's threshold, unless nothing more can be sent (nothing
+ * queued, or the peer's window full) and the flight is too small to bring it,
+ * when the rest of the flight SACKed is enough (never below 3). */
+static unsigned dupthresh(const ustack_conn *c, const struct tcp_pcb *pcb)
+{
+    unsigned t = c->dupthresh;
+    if (t <= DUPTHRESH || !pcb->mss) return t;
+    const struct tcp_seg *u = pcb->unsent;
+    if (u && TCP_SEQ_LEQ(lwip_ntohl(u->tcphdr->seqno) + TCP_TCPLEN(u), pcb->lastack + pcb->snd_wnd)) return t;
+    u32_t flight = (pcb->snd_nxt - pcb->lastack + pcb->mss - 1u) / pcb->mss;
+    if (flight > t) return t;
+    return flight > DUPTHRESH + 1u ? flight - 1u : DUPTHRESH;
+}
+/* Repays what extended limited transmit lent cwnd. */
+static void limited_transmit_end(ustack_conn *c, struct tcp_pcb *pcb)
+{
+    if (!c->lt) return;
+    pcb->cwnd = pcb->cwnd > c->lt + pcb->mss ? pcb->cwnd - c->lt : pcb->mss;
+    c->lt = 0;
+}
+static void undo_recovery(ustack_conn *c, struct tcp_pcb *pcb)
+{
+    c->undo_armed = false;
+    if (pcb->cwnd < c->prior_cwnd) pcb->cwnd = c->prior_cwnd;
+    if (pcb->ssthresh < c->prior_ssthresh) pcb->ssthresh = c->prior_ssthresh;
+    if (pcb->flags & TF_INFR) tcp_clear_flags(pcb, TF_INFR);
+    c->recovering = false;
+    unsigned degree = (c->degree_known ? c->degree : c->dups) + 1u;
+    if (degree > c->dupthresh)
+        c->dupthresh = (uint8_t)(degree < DUPTHRESH_MAX ? degree : DUPTHRESH_MAX);
+    USTACK_COUNT(c->st, reorder_undos);
+}
+/* Segments sent after the first unacknowledged one and ending at or below
+ * `high` (the highest byte the peer SACKed): with one hole, those the peer
+ * holds above it; with more, an upper bound (RFC 6675's IsLost counts SACKed
+ * segments above a hole). */
+static unsigned sacked_above(const struct tcp_pcb *pcb, u32_t high)
+{
+    unsigned n = 0;
+    for (const struct tcp_seg *s = pcb->unacked ? pcb->unacked->next : NULL; s; s = s->next) {
+        if (TCP_SEQ_GT(lwip_ntohl(s->tcphdr->seqno) + TCP_TCPLEN(s), high)) break;
+        ++n;
+    }
+    return n;
+}
+/* Before lwIP processes each segment of a connection (the input hook). */
+static void on_tcp_input(struct tcp_pcb *pcb, const fipsd_lwip_tcp_seg *seg)
+{
+    ustack_conn *c = conn_of(pcb);
+    if (!c) return;
+    /* A connection that entered fast recovery on an earlier duplicate ACK
+     * records its recovery point. */
     if (!c->recovering && (pcb->flags & TF_INFR) && !(pcb->flags & TF_RTO)) { c->recovering = true; c->recover = pcb->snd_nxt; }
+    if (!(seg->flags & TCP_ACK) || !PEER_SACKS(pcb)) return;   /* without SACK: lwIP's Reno */
+    c->sack_above = seg->sack;
+    if (!TCP_SEQ_BETWEEN(c->sack_seen, pcb->lastack, pcb->snd_nxt)) c->sack_seen = pcb->lastack;
+    if (seg->dsack && c->undo_armed && c->undo_sent &&
+        TCP_SEQ_LEQ(c->undo_low, seg->dsack_left) && TCP_SEQ_LEQ(seg->dsack_right, c->undo_high) &&
+        (!c->undo_retrans || !--c->undo_retrans))
+        undo_recovery(c, pcb);
+    if (seg->dupack) pcb->dupacks = 0;   /* lwIP's own count never starts a recovery here */
+    if (TCP_SEQ_BETWEEN(seg->ackno, pcb->lastack + 1, pcb->snd_nxt)) {
+        if (c->undo_armed && !c->degree_known && TCP_SEQ_GT(seg->ackno, c->undo_low)) {
+            unsigned above = sacked_above(pcb, c->sack_seen);
+            c->degree = (uint8_t)LWIP_MIN(LWIP_MAX(above, (unsigned)c->dups), UINT8_MAX);
+            c->degree_known = true;
+        }
+        c->dups = 0;
+        if (TCP_SEQ_LT(c->sack_seen, seg->ackno)) c->sack_seen = seg->ackno;   /* blocks above the ACK stay SACKed */
+        if (!(pcb->flags & TF_INFR)) limited_transmit_end(c, pcb);
+        return;
+    }
+    if (seg->ackno != pcb->lastack || !pcb->unacked) return;
+    /* RFC 6675's duplicate ACK: one that SACKs new data, even carrying data
+     * or a window update. A Linux peer sends three pure duplicate ACKs for a
+     * hole and then compresses them, or carries the SACK on its own data,
+     * and its window moves meanwhile: lwIP's count (a pure ACK, the window
+     * unchanged) never reached three, and every loss waited for the RTO (why
+     * SACK_OUT made transfers several times slower in nostrc-ncqu2). */
+    u32_t from = TCP_SEQ_GT(c->sack_seen, pcb->lastack) ? c->sack_seen : pcb->lastack;
+    u32_t newly = seg->sack && TCP_SEQ_GT(seg->sack_high, from) ? seg->sack_high - from : 0;
+    if (!newly && !seg->dupack) return;
+    if (newly) c->sack_seen = seg->sack_high;
+    if (c->dups < UINT8_MAX) ++c->dups;
+    if (pcb->flags & TF_INFR) {   /* in recovery: what the peer SACKed left the network */
+        if (newly) TCP_WND_INC(pcb->cwnd, newly);
+        return;
+    }
+    unsigned t = dupthresh(c, pcb);
+    if (c->dups < t && sacked_above(pcb, c->sack_seen) < t) {
+        if (newly && !c->recovering) { TCP_WND_INC(pcb->cwnd, newly); c->lt += newly; }
+        return;
+    }
+    limited_transmit_end(c, pcb);
+    if (c->recovering) {   /* a partial ACK held its resend (newreno_ack): the hole is lost after all */
+        if (tcp_rexmit(pcb) == ERR_OK) { tcp_set_flags(pcb, TF_INFR); USTACK_COUNT(c->st, partial_acks); }
+        return;
+    }
+    /* Fast retransmit: a recovery D-SACKs may undo. */
+    c->undo_armed = true; c->degree_known = false; c->undo_retrans = c->undo_sent = 0;
+    c->undo_low = c->undo_high = pcb->lastack;
+    c->prior_cwnd = pcb->cwnd; c->prior_ssthresh = pcb->ssthresh;
+    tcp_rexmit_fast(pcb);
+}
+/* Each retransmission lwIP sends (the transmit hook). */
+static void on_tcp_rexmit(const struct tcp_pcb *pcb, uint32_t seqno, uint32_t len)
+{
+    ustack_conn *c = conn_of(pcb);
+    if (!c) return;
+    if (pcb->flags & TF_RTO) {   /* no undo of an RTO (no F-RTO); lwIP's cwnd is one segment now */
+        c->undo_armed = false;
+        c->lt = 0;
+        if (c->dups >= DUPTHRESH && c->dupthresh > DUPTHRESH && !c->recovering) c->dupthresh = DUPTHRESH;
+        return;
+    }
+    if (!c->undo_armed) return;
+    if (c->undo_sent < UINT16_MAX) { ++c->undo_sent; ++c->undo_retrans; }
+    if (TCP_SEQ_LT(seqno, c->undo_low)) c->undo_low = seqno;
+    if (TCP_SEQ_GT(seqno + len, c->undo_high)) c->undo_high = seqno + len;
 }
 static void newreno_ack(ustack_conn *c, struct tcp_pcb *pcb)
 {
@@ -280,6 +454,7 @@ static void newreno_ack(ustack_conn *c, struct tcp_pcb *pcb)
     if ((pcb->flags & (TF_INFR | TF_RTO)) || !pcb->unacked || !TCP_SEQ_LT(pcb->lastack, c->recover)) {
         c->recovering = false; return;
     }
+    if (PEER_SACKS(pcb) && !c->sack_above) { USTACK_COUNT(c->st, partial_held); return; }   /* overtaken, not lost */
     if (tcp_rexmit(pcb) != ERR_OK) { c->recovering = false; return; }
     tcp_set_flags(pcb, TF_INFR);
     USTACK_COUNT(c->st, partial_acks);
@@ -551,6 +726,24 @@ static bool flush_rexmits(ustack_if *u)
     }
     return true;
 }
+/* ustack_test_hold_out: one more packet went into u's pipe (all: or the
+ * oldest held packet waited USTACK_HOLD_MAX_MS); those due go now. */
+static void release_held(ustack_if *u, bool all)
+{
+    for (ustack_held **at = &u->held; *at;) {
+        ustack_held *h = *at;
+        if (!all && --h->after) { at = &h->next; continue; }
+        *at = h->next;
+        if (fipsd_ipv6_pipe_send(u->pipe, h->bytes, h->len) != 0) USTACK_COUNT(u->st, out_errors);
+        free(h);
+    }
+}
+static void expire_held(ustack_if *u)
+{
+    if (!u->held || sys_now() - u->held->since < USTACK_HOLD_MAX_MS) return;
+    atomic_fetch_add(&g_hold_expired, 1);
+    release_held(u, true);
+}
 static void free_rexmits(ustack_if *u)
 {
     for (ustack_rexmit *r = u->rexmit_head, *next; r; r = next) { next = r->next; free(r); }
@@ -582,8 +775,22 @@ static err_t if_output(struct netif *n, struct pbuf *p, const ip6_addr_t *dst)
     if (drop && drop(atomic_load_explicit(&g_drop_user, memory_order_relaxed), bytes, p->tot_len, rexmit)) {
         USTACK_COUNT(u->st, frames_out); return ERR_OK;
     }
+    hold_fn hold = atomic_load_explicit(&g_hold, memory_order_relaxed);
+    unsigned after = hold ? hold(atomic_load_explicit(&g_hold_user, memory_order_relaxed), bytes, p->tot_len, rexmit) : 0;
+    ustack_held *h = after ? malloc(sizeof *h + p->tot_len) : NULL;
+    if (h) {
+        h->next = NULL; h->after = after; h->since = sys_now(); h->len = p->tot_len; memcpy(h->bytes, bytes, p->tot_len);
+        ustack_held **at = &u->held;
+        while (*at) at = &(*at)->next;
+        *at = h;
+        USTACK_COUNT(u->st, frames_out); return ERR_OK;
+    }
     if (!u->rexmit_head || flush_rexmits(u)) {
-        if (fipsd_ipv6_pipe_send(u->pipe, bytes, p->tot_len) == 0) { USTACK_COUNT(u->st, frames_out); return ERR_OK; }
+        if (fipsd_ipv6_pipe_send(u->pipe, bytes, p->tot_len) == 0) {
+            USTACK_COUNT(u->st, frames_out);
+            if (u->held) release_held(u, false);
+            return ERR_OK;
+        }
         int error = fipsd_io_errno();
         if (error != EAGAIN) { count_unsent(u, error); return ERR_OK; }
     }
@@ -685,6 +892,7 @@ static void input(ustack_if *u, fipsd_ipv6_packet *packet)
     struct pbuf *p = packet->len <= 0xffffu ? pbuf_alloc(PBUF_RAW, (u16_t)packet->len, PBUF_RAM) : NULL;
     if (p && pbuf_take(p, packet->bytes, (u16_t)packet->len) == ERR_OK) {
         if (u->netif->input(p, u->netif) != ERR_OK) { pbuf_free(p); USTACK_COUNT(u->st, in_errors); }
+        fipsd_lwip_tcp_input_done();
     } else {
         if (p) pbuf_free(p);
         USTACK_COUNT(u->st, in_errors);
@@ -712,6 +920,8 @@ static bool if_up(ustack_if *u)
 static void if_down(ustack_if *u)
 {
     free_rexmits(u);
+    for (ustack_held *h = u->held, *next; h; h = next) { next = h->next; free(h); }
+    u->held = NULL;
     if (!u->up) return;
     netif_remove(u->netif);
     u->up = false;
@@ -757,6 +967,7 @@ static void teardown(fipsd_ustack *st)
     while (tcp_tw_pcbs) tcp_abort(tcp_tw_pcbs);
     for (size_t i = 0; i < st->npipes; ++i) if_down(&st->pipes[i]);
     fipsd_lwip_tcp_input_hook = NULL;
+    fipsd_lwip_tcp_rexmit_hook = NULL;
     go_channel_close(st->events);
     go_channel_close(st->done);
 }
@@ -784,6 +995,8 @@ static void stack_fiber(void *arg)
         /* Wake for a message, a packet, room toward the mesh, the stop, or
          * lwIP's next timer. */
         u32_t sleep = sys_timeouts_sleeptime();
+        for (size_t k = 0; k < st->npipes; ++k)   /* ustack_test_hold_out: a held packet's bound */
+            if (st->pipes[k].held && (sleep == SYS_TIMEOUTS_SLEEPTIME_INFINITE || sleep > USTACK_HOLD_MAX_MS)) sleep = USTACK_HOLD_MAX_MS;
         int i = sleep == SYS_TIMEOUTS_SLEEPTIME_INFINITE ? go_select(cases, n)
                                                          : go_select_timeout(cases, n, sleep).selected_case;
         if (i == 1) break;
@@ -806,10 +1019,12 @@ static void stack_fiber(void *arg)
             }
         }
         sys_check_timeouts();
+        for (size_t k = 0; k < st->npipes; ++k) if (st->pipes[k].up) expire_held(&st->pipes[k]);
         restore_rto_order(st);
         check_orphans(st);
         atomic_store_explicit(&st->retransmits, fipsd_lwip_retransmits - st->rexmit_base, memory_order_relaxed);
         atomic_store_explicit(&st->oow_acks, fipsd_lwip_oow_acks - st->oow_base, memory_order_relaxed);
+        atomic_store_explicit(&st->dsacks, fipsd_lwip_dsacks - st->dsack_base, memory_order_relaxed);
         if (st->quiesce && quiesced(st)) {
             USTACK_COUNT(st, quiesced);
             ustack_req_reply(st->quiesce, 0, GOF_INVALID_SOCKET);
@@ -847,7 +1062,9 @@ static int sub_start(fipsd_subsystem *self, fipsd_runtime *rt)
     st->rt = rt;
     st->rexmit_base = fipsd_lwip_retransmits;
     st->oow_base = fipsd_lwip_oow_acks;
+    st->dsack_base = fipsd_lwip_dsacks;
     fipsd_lwip_tcp_input_hook = on_tcp_input;
+    fipsd_lwip_tcp_rexmit_hook = on_tcp_rexmit;
     size_t up = 0;
     for (size_t i = 0; i < st->npipes; ++i) {
         if (if_up(&st->pipes[i])) ++up;

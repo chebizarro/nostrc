@@ -51,6 +51,10 @@ int fipsd_lwip_isn_rekey(void);
 uint32_t *fipsd_lwip_tcp_out_opts(const struct pbuf *p, struct tcp_hdr *hdr, const struct tcp_pcb *pcb, uint32_t *opts);
 extern uint64_t fipsd_lwip_retransmits;
 extern _Bool fipsd_lwip_out_rexmit;
+/* Called by the same hook for each retransmission it counts (not an RTO's
+ * resent SYN), with its sequence space, when set: the userspace stack's
+ * D-SACK undo counts what a recovery resent (nostrc-ywdqs). */
+extern void (*fipsd_lwip_tcp_rexmit_hook)(const struct tcp_pcb *pcb, uint32_t seqno, uint32_t len);
 /* LWIP_HOOK_TCP_INPACKET_PCB, before lwIP processes each TCP segment that
  * found a PCB (a listener's too; hdr's sequence number already in host
  * order, p holding only the segment's data). A bare ACK (no data, SYN, FIN
@@ -77,10 +81,36 @@ extern _Bool fipsd_lwip_out_rexmit;
  *    old data with a fresh ACK and a smaller window, so lwIP advanced lastack
  *    under the old window and its right edge slid past the peer's: it sent
  *    11 KB beyond the window in the mixed TUN run at 1% loss (nostrc-o2xea).
- *  - It calls fipsd_lwip_tcp_input_hook when set. The userspace stack sets it
- *    to note a connection entering fast recovery (NewReno, nostrc-o2xea).
+ *  - A data segment wholly below RCV.NXT (a retransmission of what this end
+ *    already holds, or a duplicate) is reported to the peer as a D-SACK
+ *    (RFC 2883) when the connection uses SACK: the hook puts its range
+ *    first among the SACK blocks lwIP keeps (rcv_sacks), so the duplicate
+ *    ACK lwIP sends for it at once carries it, and the transmit hook puts
+ *    the blocks back as that ACK leaves (fipsd_lwip_dsacks counts them;
+ *    nostrc-ywdqs). lwIP has no D-SACK. Without it a sender cannot tell a
+ *    retransmission the path's reordering made needless from a repair: a
+ *    kernel peer undoes such a recovery and widens its reordering window
+ *    (RACK, tp->reordering) only on one.
+ *  - It calls fipsd_lwip_tcp_input_hook when set, with what it read of the
+ *    segment (fipsd_lwip_tcp_seg). The userspace stack sets it to note a
+ *    connection entering fast recovery (NewReno, nostrc-o2xea) and for its
+ *    reordering tolerance (nostrc-ywdqs).
+ * fipsd_lwip_tcp_input_done, after lwIP's input returns, puts back blocks a
+ * D-SACK displaced if no ACK carried it (an ACK lwIP could not send).
  * Set and called on the stack fiber only. */
-extern void (*fipsd_lwip_tcp_input_hook)(struct tcp_pcb *pcb);
-extern uint64_t fipsd_lwip_oow_acks;
-int fipsd_lwip_tcp_inpacket(struct tcp_pcb *pcb, const struct tcp_hdr *hdr, const struct pbuf *p);
+typedef struct fipsd_lwip_tcp_seg {
+    uint32_t seqno, ackno;
+    uint32_t len;               /* data bytes */
+    uint8_t flags;              /* TCP_ACK, TCP_SYN, ... */
+    _Bool dupack;               /* lwIP's tcp_receive will count it as a duplicate ACK */
+    _Bool sack;                 /* it carries SACK blocks (D-SACK or not) */
+    uint32_t sack_high;         /* with sack: the right edge of its highest block */
+    _Bool dsack;                /* its first SACK block is a D-SACK (RFC 2883 4) */
+    uint32_t dsack_left, dsack_right;
+} fipsd_lwip_tcp_seg;
+extern void (*fipsd_lwip_tcp_input_hook)(struct tcp_pcb *pcb, const fipsd_lwip_tcp_seg *seg);
+extern uint64_t fipsd_lwip_oow_acks, fipsd_lwip_dsacks;
+int fipsd_lwip_tcp_inpacket(struct tcp_pcb *pcb, const struct tcp_hdr *hdr, uint16_t optlen, uint16_t opt1len,
+                            const uint8_t *opt2, const struct pbuf *p);
+void fipsd_lwip_tcp_input_done(void);
 #endif

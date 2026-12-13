@@ -119,7 +119,7 @@ were measured with them.
   in place of the TUN (nostrc-n64iq.6).
 - Tests: `FipsdUstackTest` (`fipsd/tests/test_ustack.c`) supersedes `spike_two_nodes.c`; `FipsdUstackStop*Test`
   (stop order and close races), `FipsdUstackAssemblyTest`, `FipsdUstackOrphanTest`; each also runs on the loopback
-  TCP pairs (`*LoopbackTcpTest`).
+  TCP pairs (`*LoopbackTcpTest`). Loss and reordering: `FipsdUstackLossRecoveryTest`, `FipsdUstackReorderTest`.
 - `fipsd/spike/userspace_tcp/spike_peer.c` (`fipsd_spike_userspace_peer`): one embedded node built by
   `fipsd_assembly_create_with` from a normal fipsd YAML file (identity, UDP, peers), using the `fipsd_ustack_*`
   stream calls; the peer is addressed by npub.
@@ -365,7 +365,7 @@ All 44 mixed runs passed, none stalled (wave 31's 64 × MSS run stalled and lost
 loss, kernel → embedded has a slightly longer tail at 64 × MSS (5 of 12 runs over 1.7 s; at 32, 3 of 12 over
 1.4 s): a larger receive window lets the kernel put more in flight, and lwIP offers it no SACK. Turning
 `LWIP_TCP_SACK_OUT` on did not help that; it made it several times slower (7 runs: median 3.57 s, embedded → kernel
-15 Mbit/s), so it stays off. Memory per connection: up to 76 KiB in lwIP's send queue, up to 76 KiB toward the
+15 Mbit/s), so it stayed off (wave 36 found why, in lwIP's sender, and turned it on: "Reordering, SACK and D-SACK"). Memory per connection: up to 76 KiB in lwIP's send queue, up to 76 KiB toward the
 application (`tcp_recved` follows consumption), out-of-order segments within the window, and the pumps' 128 KiB
 read-ahead, about 280 KiB in all (+76 KiB).
 
@@ -431,7 +431,7 @@ candidates measured against that:
 - Timestamps with Eifel or F-RTO undo: lwIP's TSval is `sys_now()` in ms. In process, and on a LAN, the round trip
   is far below 1 ms, so the echo cannot tell an original from its retransmission, and RFC 7323 asks for a clock of
   1 ms to 1 s per tick.
-- SACK was several times slower at 1 % loss in wave 33.
+- SACK was several times slower at 1 % loss in wave 33 (until wave 36, below).
 
 **Numbers.** Base `1b6bd8b4d` against the fix, interleaved run by run; Linux arm64 VM (GCC Release) and macOS
 M-series. The VM was shared with two other lanes and ran well below wave 33's figures throughout, so only the
@@ -478,6 +478,118 @@ the scenario's rate. `FipsdUstackLossRecoveryTest` gains two phases:
 Its third phase now numbers the held ACKs inside the sender's window: first ahead, then at their own sequence
 number, older than the one the window came from. Below RCV.NXT, as before, they would now be dropped unread and
 the window rule untested; without the rule the phase fails 5 runs in 5.
+
+## Reordering, SACK and D-SACK (wave 36, nostrc-ywdqs)
+
+**Problem.** Kernel TCP and the embedded lwIP talked Reno to each other. lwIP offered no SACK (`LWIP_TCP_SACK_OUT`
+0), so the kernel could use neither RACK nor its reordering detection, and lwIP's own sender had a
+fixed threshold of three duplicate ACKs. On a path that reorders by three segments or more, each end paid for every
+reorder with a spurious fast retransmit and a halved cwnd. Such paths include per-CPU loopback delivery under netem
+(nostrc-9q3af) and several transports striping one session. NewReno then resent on every partial ACK of the
+needless recovery.
+
+**Why SACK was slower at 1 % loss (wave 33).** lwIP's SACK blocks were correct in every capture. The problem was
+lwIP's sender. Once SACK is negotiated, a Linux receiver sends three duplicate ACKs for a hole at once and then
+compresses the rest (`TCPAckCompressed`, 581 in one run), or carries them, SACK blocks and all, on its own data
+(here the kernel's echo). Its advertised window also moves between them as its reader drains. lwIP counts a
+duplicate ACK only when it is a pure ACK with an unchanged window (`tcp_receive`), so it seldom reached three, and
+every loss waited for the RTO. Captures of a build with only `LWIP_TCP_SACK_OUT` on showed a 1 s pause before each
+retransmission, after ACKs at the hole that carried data and SACK blocks. Against base in the same rounds,
+kernel → embedded went from 3.4 to 28.0 s and embedded → kernel from 11.1 to 2.5 Mbit/s (medians).
+
+**Change.** Hooks and `fipsd_lwipopts.h` only; the vendored lwIP is unchanged beyond wave 34's one line.
+1. `LWIP_TCP_SACK_OUT 1`: lwIP offers SACK and sends SACK blocks. The kernel's SACK, RACK and reordering detection
+   now work against it, and its ACKs to lwIP carry SACK blocks.
+2. D-SACK (RFC 2883), added by the input hook. lwIP has no D-SACK, and without it a sender cannot tell a needless
+   retransmission from a repair. Linux undoes a recovery, and widens RACK's reordering window, only on a D-SACK.
+   When a data segment lies wholly below RCV.NXT, the hook puts its range first among lwIP's SACK blocks
+   (`rcv_sacks`). The duplicate ACK lwIP sends for it at once then carries the D-SACK, and the transmit hook puts
+   the blocks back as that ACK leaves (`dsacks`).
+3. Loss recovery against a SACK peer moves from lwIP into the stack (`stack.c`, Reordering). It works from what the
+   hooks read of each segment: its SACK and D-SACK blocks, and whether `tcp_receive` would count it as a duplicate.
+   - Duplicate ACKs as RFC 6675 counts them. An ACK that SACKs new data counts even when it carries data or moves
+     the window. A hole is lost once the connection's threshold of duplicate ACKs, or of segments SACKed above it,
+     has come. The stack calls lwIP's `tcp_rexmit_fast` itself and keeps lwIP's own count (`pcb->dupacks`) from
+     starting a recovery. During recovery it inflates cwnd by what the peer SACKs, which has left the network.
+   - Undo (RFC 3708, as Linux's `tcp_try_undo_dsack`). A fast recovery whose every retransmission came back as a
+     D-SACK was needless, so cwnd and ssthresh go back to their earlier values. The connection's threshold rises
+     past how far the segment was overtaken (the duplicate ACKs, or segments SACKed above it, before it arrived),
+     up to 32 (half the window). An RTO after three or more duplicate ACKs outside recovery resets it to 3, as
+     Linux's `tcp_enter_loss` does.
+   - Extended limited transmit (RFC 4653's TCP-NCR, after RFC 3042). Below the threshold, each byte the peer SACKs
+     lets as much new data go. The ACK clock keeps running, and a real loss still brings the threshold's SACKs. The
+     loan is repaid when the cumulative ACK moves or recovery starts. If nothing more can be sent (nothing queued,
+     or the peer's window full) and the flight is too small to reach the threshold, the hole is lost once the rest
+     of the flight is SACKed (never fewer than three segments).
+   - NewReno's partial ACK resends the next segment only when the peer SACKs data above it (`partial_held` counts
+     the others). On a path that delivers in order, everything sent before a retransmission reaches the peer before
+     the ACK it causes. A partial ACK with nothing SACKed above it therefore came from an overtaken original, and
+     the segments after it are still on their way. Such a hole is resent if the threshold comes after all, or by
+     the RTO.
+
+   A peer that doesn't offer SACK keeps lwIP's Reno and NewReno as before. So do orphans (connections released to
+   lwIP at close) against any peer. Against a Linux peer that now negotiates SACK, an orphan's tail recovers as wave
+   33's SACK build did, mostly by RTO (nostrc-gvvki).
+
+The other candidates:
+- Timestamps (`LWIP_TCP_TIMESTAMPS 1`), measured as separate builds over the same two rounds:
+  - Alone, at 50 ms RTT with reordering, the kernel's Eifel undo cut its retransmissions from 130 to 6.5, and
+    kernel → embedded went from 6.0 to 4.3 s (SACK alone: 3.9 s). But lwIP's retransmissions rose from 114 to 347.
+  - Added to SACK they made no consistent difference (kernel 3 → 2, lwIP 50 → 44, 3.9 → 4.4 s) and cost 12 bytes
+    a segment.
+  - lwIP's TSval is `sys_now()` in ms, which is too coarse for Eifel at sub-ms round trips (wave 34).
+
+  Not taken.
+- Keeping a session's frames on one path is a property of the mesh's multipath, outside the userspace stack. With
+  this change, TCP no longer needs it to perform.
+
+**Test.** `FipsdUstackReorderTest` uses a new seam (`ustack_test_hold_out`) to make a path that reorders
+deterministically: it holds back a packet that lwIP hands a pipe until n later packets have gone in.
+- One 4 MiB stream with 60 data segments overtaken by 6 each, every 24th segment from the 100th.
+- With SACK off (lwIP's Reno and NewReno, as before): 110 retransmissions, at least one per reorder. An
+  observation build of base made 168–199 for 149 reorders.
+- With this change: 5 retransmissions, every one reported back as a D-SACK. One recovery was undone, and none came
+  after the 10th reorder.
+- Later in the same stream one segment is lost. It is resent once, by fast retransmit, 2–12 ms after the loss across
+  the three platforms (the RTO is at least 1 s).
+- The seam counts the spurious retransmission as one of the six later packets, so the first overtaken segment
+  arrives behind five. The learnt threshold is 6, and one more undo takes it to 7, as on a real path.
+
+The test fails with SACK off (110 > 8). It passed every repeat on macOS (Release, ASan+UBSan and TSan, 10 each), Linux
+(10) and Windows (6).
+
+**Numbers.** Linux arm64 VM, GCC Release, base `c3900e724` against the change, interleaved run by run, 4 MiB each
+way at once, all runs passed. The table gives medians (worst in brackets) over 10 runs each. Retransmissions are
+the namespace's `TcpRetransSegs` and lwIP's count (1 is the SYN):
+
+| mesh link | kernel → embedded, s | embedded → kernel, Mbit/s | kernel retransmissions | lwIP retransmissions |
+|---|---|---|---|---|
+| no netem | 4.14 → 3.30 | 7.1 → 8.9 | 1 → 1 | 1 → 1 |
+| 50 ms RTT, steered | 3.84 → 3.77 | 6.05 → 6.2 | 1 → 1 | 1 → 1 |
+| 50 ms RTT, `REORDER=1` | 7.45 (19.2) → 3.74 (8.52) | 4.8 → 5.9 | 121 → 2 | 205 → 14 |
+| 1 % loss, steered | 4.57 (10.6) → 4.49 (5.68) | 7.95 → 7.15 | 74 → 80 | 74 → 78.5 |
+| 1 % loss, `REORDER=1` | 4.66 → 4.66 | 7.6 → 7.0 | 73.5 → 76 | 78 → 74 |
+| 1 % loss, `REORDER=1`, 12 more | 2.36 → 2.47 | 9.5 → 15.5 | 74 → 80.5 | 76.5 → 85 |
+
+With reordering, both builds saw about 130 reordered mesh frames per run:
+- The kernel's Reno recoveries fell from 5.5 per run to 0. Its SACK reordering detection fired 38.5 times per run
+  and widened RACK's window.
+- lwIP's partial-ACK resends fell from 186 to 9, with 81 partial ACKs that resent nothing.
+- 4 of lwIP's recoveries per run were undone.
+
+At 1 % loss both ends now recover from SACK, and the kernel's RTOs fell from 3.5 per run to 0 (6 → 0 with
+reordering). Embedded → kernel steered was lower in 7 of 10 pairs, by less than the spread between runs (base
+2.6–13.9, now 5.4–10.6 Mbit/s). It was higher in the second, 12-round reordering set (9.4–44.9 against
+5.3–12.9 Mbit/s). One run of 10 in the first reordering set took 24.7 s kernel → embedded with no kernel RTO (lwIP
+retransmitted 73, its usual count). It did not recur in 10 captured runs or the 12 above.
+
+In process (Linux, base against the change, interleaved), nothing changed beyond noise, and no run without loss
+retransmitted anything:
+- `FipsdUstackLossRecoveryTest`, 10 runs each, median s: three losses in one window 0.156 → 0.150, clamped
+  partial ACK 2.263 → 2.278, held edge 0.142 → 0.123.
+- `FipsdUstackTest` scenario 1: 0 retransmissions in every run; 63 → 68 Mbit/s each way.
+- `fipsd_ustack_perf`, 32 MiB, three rounds of 5-run medians, Mbit/s: oneway 106.5 → 126.7, both 160.1 → 152.8,
+  streams 100.1 → 104.7. Single rounds swung from 56 to 162 on the shared VM.
 
 ## Recommended design
 
@@ -617,7 +729,7 @@ userspace TCP over the IPv6 shim.**
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| Throughput variance in mixed mode (11–106 Mbit/s; `frames_out` well above the minimum, so retransmissions) on a loaded 2-vCPU VM | slow sessions under loss | the shim and the stack push back instead of dropping, and lwIP recovers several losses per window without the RTO ("Back-pressure, loss recovery and held host datagrams"); SACK and a larger TCP_WND are the next measurement |
+| Throughput variance in mixed mode (11–106 Mbit/s; `frames_out` well above the minimum, so retransmissions) on a loaded 2-vCPU VM | slow sessions under loss | the shim and the stack push back instead of dropping, and lwIP recovers several losses per window without the RTO ("Back-pressure, loss recovery and held host datagrams"); both ends SACK and tolerate reordering ("Reordering, SACK and D-SACK"); orphans still recover as Reno |
 | lwIP symbol namespace | link clashes in consumers (one already) | prefixed vendored build + hidden visibility in `libfipsnode` |
 | Graceful-stop correctness (findings 2–3) | truncated streams or hung peers at shutdown | quiesce semantics + pipe drain on shim stop; tests for FIN/TIME_WAIT/CLOSEPEND paths |
 | Process-global fiber scheduler | a host using libgo or wanting two nodes | document one node per process; `gof_init` coexistence test |
