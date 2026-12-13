@@ -456,7 +456,7 @@ static bool on_transport_event(void *user, const fipsd_transport_event *e)
             memcpy(key.bytes, e->bytes, 32);
             if (fips_peer_identity_from_pubkey(h->secp, &key, &peer) == FIPS_IDENTITY_OK &&
                 memcmp(peer.node_addr.bytes, h->me.bytes, 16) && !hs_rec_find(h, &peer.node_addr))
-                (void)hs_dial(h, &peer, e->id, &e->address, true);
+                (void)hs_dial_from(h, &peer, e->id, &e->address, true, FIPSD_DIAL_NEIGHBOUR_CLAIM);
         }
         for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
             configured_peer *c = &h->configured[i];
@@ -471,7 +471,7 @@ static bool on_transport_event(void *user, const fipsd_transport_event *e)
             fips_xonly_pubkey key; fips_peer_identity identity;
             memcpy(key.bytes, e->bytes, 32);
             if (fips_peer_identity_from_pubkey(h->secp, &key, &identity) == FIPS_IDENTITY_OK)
-                (void)hs_dial(h, &identity, e->id, &e->address, false);
+                (void)hs_dial_from(h, &identity, e->id, &e->address, false, FIPSD_DIAL_NEIGHBOUR_CLAIM);
         }
         return true;
     }
@@ -527,7 +527,7 @@ static bool on_command(void *user, void *message)
     hs_timers_touch(h);
     if (c->kind != HCMD_SEND) { h->dataplane->needs_publish = true; hs_timers_invalidate(h); }
     switch (c->kind) {
-    case HCMD_CONNECT: (void)hs_dial(h, &c->identity, c->transport, &c->addr, false); break;
+    case HCMD_CONNECT: (void)hs_dial_from(h, &c->identity, c->transport, &c->addr, false, c->origin); break;
     case HCMD_DISCONNECT: (void)hs_disconnect(h, &c->node, FIPS_FMP_Shutdown, true); break;
     case HCMD_SEND:
         FIPSD_PERF_WAIT(c, ENDPOINT_COMMAND_WAIT);
@@ -602,10 +602,14 @@ static handler_command *command_new(handler_command_kind kind, size_t len)
 }
 int fipsd_node_handlers_connect(fipsd_node_handlers *h, const fips_peer_identity *peer,
                                 fips_transport_id transport, const fips_transport_addr *addr)
+{ return fipsd_node_handlers_connect_from(h, peer, transport, addr, FIPSD_DIAL_ADDRESSED); }
+int fipsd_node_handlers_connect_from(fipsd_node_handlers *h, const fips_peer_identity *peer,
+                                     fips_transport_id transport, const fips_transport_addr *addr,
+                                     fipsd_dial_origin origin)
 {
     handler_command *c = command_new(HCMD_CONNECT, 0);
     if (!c) return -1;
-    c->identity = *peer; c->transport = transport; c->addr = *addr;
+    c->identity = *peer; c->transport = transport; c->addr = *addr; c->origin = origin;
     return enqueue(h, c);
 }
 int fipsd_node_handlers_disconnect(fipsd_node_handlers *h, const fips_node_addr *peer)

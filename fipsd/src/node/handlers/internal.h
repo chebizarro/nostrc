@@ -53,6 +53,7 @@ typedef struct fipsd_node_handlers handlers;
  * owns the transcript, index lease and all handshake timers. */
 typedef struct pending_leg {
     bool used, hs_live, has_ticket, configured, settled;
+    fipsd_dial_origin origin;
     enum {HS_DIAL_IDLE, HS_DIAL_RETIRED, HS_DIAL_SENT, HS_DIAL_UNSENT} feedback;
     fips_rekey_hs hs;
     fips_rekey_index_lease lease; /* owns only until DIAL commits */
@@ -249,6 +250,7 @@ typedef struct handler_command {
     fips_transport_addr addr;
     uint16_t src_port, dst_port;
     fipsd_path_feed feed; /* HCMD_PATH_INTAKE */
+    fipsd_dial_origin origin; /* HCMD_CONNECT */
     uint64_t created_at_secs; /* HCMD_OVERLAY_ADVERT; endpoints in payload */
     bool sweep;
     fipsd_node_overlay_feedback feedback;
@@ -440,6 +442,10 @@ bool hs_acl_authorize(handlers *, const fips_peer_identity *, const char *contex
 /* handshake.c */
 bool hs_handshake_frame(handlers *h, fipsd_transport *t, const fips_transport_addr *from, uint8_t *frame, size_t len, int phase);
 bool hs_dial(handlers *h, const fips_peer_identity *peer, fips_transport_id transport, const fips_transport_addr *addr, bool configured);
+/* hs_dial, recording where the dial came from on its leg; hs_dial is this
+ * with FIPSD_DIAL_ADDRESSED (upstream initiate_connection_from). */
+bool hs_dial_from(handlers *h, const fips_peer_identity *peer, fips_transport_id transport, const fips_transport_addr *addr,
+                  bool configured, fipsd_dial_origin origin);
 bool hs_disconnect(handlers *h, const fips_node_addr *peer, fips_fmp_disconnect_reason reason, bool notify_peer);
 /* Clear a redial-loop bar (fipsctl acl unbar): false when none is running. */
 bool hs_unbar(handlers *h, const fips_node_addr *peer);
@@ -569,6 +575,10 @@ void hs_path_poll(handlers *h, fips_instant now);
 void hs_path_network_event(handlers *h, const fipsd_netmon_event *e);
 void hs_path_intake(handlers *h, const fips_node_addr *peer, fipsd_path_feed feed,
                     fips_transport_id transport, const fips_transport_addr *addr);
+/* A dial of `origin` to `peer` at (transport, addr) was reaped at its
+ * handshake deadline (upstream hold_lost_dial). */
+void hs_path_hold_lost_dial(handlers *h, const fips_node_addr *peer, fips_transport_id transport,
+                            const fips_transport_addr *addr, fipsd_dial_origin origin);
 json_t *hs_path_show(handlers *h, const fips_node_addr *peer, const char *npub);
 json_t *hs_path_refuse(handlers *h, const fips_node_addr *peer, const char *npub);
 json_t *hs_path_pin(handlers *h, const fips_node_addr *peer, const char *npub, fips_transport_id transport,

@@ -326,8 +326,12 @@ static void dial_pending(fipsd_mdns_service *s, peer_view *v, uint64_t now)
         if (fips_peer_identity_short_npub(&p->identity, short_npub, sizeof short_npub) != FIPS_IDENTITY_OK) short_npub[0] = 0;
         if (fips_transport_addr_from_socket_addr(p->addr.ip.bytes, p->addr.ip.width, p->addr.port, p->addr.scope_id, &to) != FIPS_OK)
             continue;
+        /* Upstream poll_lan_rendezvous: the dial is addressed for a
+         * configured peer and an mDNS advert's otherwise (DialOrigin). */
+        bool conf = fipsd_lan_nodes_contain(configured, &p->identity.node_addr);
         if (fipsd_node_handlers_learn_identity(s->handlers, &p->identity) != 0 ||
-            fipsd_node_handlers_connect(s->handlers, &p->identity, p->transport, &to) != 0) {
+            fipsd_node_handlers_connect_from(s->handlers, &p->identity, p->transport, &to,
+                conf ? FIPSD_DIAL_ADDRESSED : FIPSD_DIAL_MDNS_ADVERT) != 0) {
             FIPSD_DEBUG(MODULE, "lan: dial not queued; the dispatcher's command queue is full npub=%s addr=%s", short_npub, text);
             continue;
         }
@@ -336,7 +340,7 @@ static void dial_pending(fipsd_mdns_service *s, peer_view *v, uint64_t now)
         if (fips_peer_identity_npub(&p->identity, npub, sizeof npub) != FIPS_IDENTITY_OK) npub[0] = 0;
         post_peer(s, FIPSD_MDNS_EVENT_DIALLED, npub, NULL, &p->addr, p->ifaces, p->iface_count, NULL, NULL);
         fipsd_lan_take(&s->lan, &p->identity.node_addr, &p->addr);
-        if (!fipsd_lan_nodes_contain(configured, &p->identity.node_addr))
+        if (!conf)
             fipsd_lan_note_dialed(&s->lan, &p->identity.node_addr, &p->addr, now, wall);
     }
     if (s->lan.count) s->lan_next_ms = now + LAN_RETRY_MS;

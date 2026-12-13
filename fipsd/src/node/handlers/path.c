@@ -319,6 +319,43 @@ void hs_path_intake(handlers *h, const fips_node_addr *peer, fipsd_path_feed fee
         step(h, rec, &out);
     }
 }
+/* Upstream active_peer_link_is_live for a held peer: one known capable, on a
+ * node with multipath enabled, is live while an authenticated frame arrived
+ * within link_dead_timeout (multipath v1 draft, Section 5.4); any other while
+ * it is not idle past the heartbeat interval, at least a second
+ * (peer_link_is_stale). */
+static bool link_is_live(handlers *h, const peer_rec *rec, fips_instant now)
+{
+    fips_instant since = rec->last_heard.ops ? rec->last_heard : rec->established_at;
+    uint64_t idle = since.ops ? hs_elapsed_ms(now, since) : 0;
+    if (h->cfg.path_enabled && rec->path_live && rec->path->capable) return idle <= h->cfg.link_dead_timeout_ms;
+    uint64_t stale_after = h->cfg.timing.heartbeat_ms > 1000 ? h->cfg.timing.heartbeat_ms : 1000;
+    return idle <= stale_after;
+}
+/* Upstream hold_lost_dial (handlers/timeout.rs): a dial to `peer` at
+ * (transport, addr) timed out. If the peer came up meanwhile on another link
+ * (a dial that raced a sibling and lost, typically because the peer answered
+ * on the other first), the address is still a way to reach it: it is held as
+ * a path candidate, as a connect request for a live peer is, so the path
+ * machine opens it. An mDNS advert's address goes through the feed's listing,
+ * as every other mDNS report does, so the feed can unlist it later; a
+ * neighbour's key claim leaves nothing, since the neighbour is offered again
+ * while it stays. Otherwise the address goes with the dial. */
+void hs_path_hold_lost_dial(handlers *h, const fips_node_addr *peer, fips_transport_id transport,
+                            const fips_transport_addr *addr, fipsd_dial_origin origin)
+{
+    if (!h->cfg.path_enabled || origin == FIPSD_DIAL_NEIGHBOUR_CLAIM) return;
+    peer_rec *rec = hs_rec_find(h, peer);
+    if (!rec || !rec->path_live || !link_is_live(h, rec, hs_now(h))) return;
+    char hex[33]; (void)fips_node_addr_format(peer, hex, sizeof hex);
+    FIPSD_DEBUG(HMOD, "dial to a live peer %s timed out; holding its address as a path candidate", hex);
+    if (origin == FIPSD_DIAL_MDNS_ADVERT) {
+        hs_path_intake(h, peer, FIPSD_PATH_FEED_MDNS, transport, addr);
+        return;
+    }
+    fips_path_input in = {.kind = FIPS_PATH_INPUT_Candidate, .to = {transport, *addr}, .as.source = FIPS_PATH_Request};
+    step(h, rec, &in);
+}
 static const char *state_name(fips_path_state s)
 { return s == FIPS_PATH_Probing ? "probing" : s == FIPS_PATH_Live ? "live" : s == FIPS_PATH_Suspect ? "suspect" : "dead"; }
 static json_t *not_found(const char *npub)

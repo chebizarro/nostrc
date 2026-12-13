@@ -92,6 +92,22 @@ void fipsd_node_notice_free(fipsd_node_notice *n);
  * dispatcher (-1 when full or not attached). Results arrive as notices. */
 int fipsd_node_handlers_connect(fipsd_node_handlers *h, const fips_peer_identity *peer,
                                 fips_transport_id transport, const fips_transport_addr *addr);
+/* Where a dial came from (upstream DialOrigin, peer/handshake.rs), carried by
+ * its leg for the whole dial. ADDRESSED: the address was held for the peer
+ * (configuration, an operator connect, a retry, an overlay advert, a LAN
+ * advert for a configured peer). MDNS_ADVERT: an mDNS advert named the address
+ * for a node this node is not configured to dial. NEIGHBOUR_CLAIM: a transport
+ * neighbour (a BLE or Ethernet beacon) claimed the peer's key. A dial that
+ * times out beside its peer's live link keeps its address as a path candidate
+ * by its origin (hs_path_hold_lost_dial). */
+typedef enum fipsd_dial_origin {
+    FIPSD_DIAL_ADDRESSED, FIPSD_DIAL_MDNS_ADVERT, FIPSD_DIAL_NEIGHBOUR_CLAIM
+} fipsd_dial_origin;
+/* fipsd_node_handlers_connect, recording where the dial came from; that call
+ * is this one with FIPSD_DIAL_ADDRESSED. */
+int fipsd_node_handlers_connect_from(fipsd_node_handlers *h, const fips_peer_identity *peer,
+                                     fips_transport_id transport, const fips_transport_addr *addr,
+                                     fipsd_dial_origin origin);
 int fipsd_node_handlers_disconnect(fipsd_node_handlers *h, const fips_node_addr *peer);
 /* Native seam (Tier B4 host_link/native owners): originate an application
  * datagram. Session setup, lookup and queueing happen on the dispatcher. */

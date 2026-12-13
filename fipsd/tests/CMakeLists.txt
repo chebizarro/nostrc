@@ -1201,3 +1201,15 @@ add_dependencies(fipsd_tests fipsd_mdns_advert_test)
 add_test(NAME FipsdMdnsAdvertTest COMMAND fipsd_mdns_advert_test)
 set_tests_properties(FipsdMdnsAdvertTest PROPERTIES TIMEOUT 120 LABELS "fips;node;mdns")
 nostrc_describe_test(FipsdMdnsAdvertTest OWNER fipsd TARGETS fipsd_mdns_advert_test)
+
+# A dial reaped beside its peer's live link (nostrc-hllw3): its address held
+# as a path candidate by the dial's origin, and no HANDSHAKE_FAILED for the
+# linked peer. Reads the candidate table through the control hook.
+fipsd_unit_test(fipsd_udp_lost_dial_test test_node_lost_dial.c)
+target_sources(fipsd_udp_lost_dial_test PRIVATE $<TARGET_OBJECTS:fipsd_provider_hooked>)
+target_compile_definitions(fipsd_udp_lost_dial_test PRIVATE FIPSD_TEST_UDP=1 FIPSD_TEST_HOOKS=1)
+add_dependencies(fipsd_tests fipsd_udp_lost_dial_test)
+add_test(NAME FipsdUdpLostDialTest COMMAND fipsd_udp_lost_dial_test)
+set_tests_properties(FipsdUdpLostDialTest PROPERTIES TIMEOUT 120 LABELS "fips;transport;node"
+  ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdUdpLostDialTest OWNER fipsd TARGETS fipsd_udp_lost_dial_test)
