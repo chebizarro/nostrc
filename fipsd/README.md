@@ -3205,6 +3205,12 @@ How the platform beads map onto it:
   A non-deliberate link loss reports `DISCONNECTED`. It is ordered before
   anything that replaces the link at that address: a newcomer waits for the
   old link's notification.
+  For a dial leg those events are only a wake-up. As upstream's pending
+  connects poll `connection_state`, the leg reads the address's state through
+  the optional `connection_state` op: a link holds it, a dial is in flight,
+  the dial backoff holds it off, or none. It waits while a dial is in flight,
+  so an older link's `DISCONNECTED`, queued ahead of a later dial's outcome,
+  no longer ends the leg (nostrc-dyelh).
 - **Pool.** `max_connections` with a verify grace of
   `max(connect_timeout_ms, 10 s)`. Verified links are never evicted; an
   unverified link past its grace is, a node's duplicates first. The refusal

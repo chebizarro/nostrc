@@ -125,6 +125,7 @@ fipsd_ble_backend fipsd_ble_radio_backend(fipsd_ble_radio *);
  * the radio's live channels. Not for use inside a sink callback. */
 void fipsd_ble_radio_set_adapter(fipsd_ble_radio *, bool present, bool powered);
 void fipsd_ble_radio_set_stall(fipsd_ble_radio *, bool stall); /* dials never answer */
+void fipsd_ble_radio_set_hold(fipsd_ble_radio *, bool hold); /* dials wait, and are made on release */
 void fipsd_ble_radio_set_refuse(fipsd_ble_radio *, bool refuse); /* inbound dials refused */
 void fipsd_ble_radio_set_assigned_psm(fipsd_ble_radio *, uint16_t); /* next listen */
 size_t fipsd_ble_radio_drop_links(fipsd_ble_radio *); /* break every live channel */

@@ -7,6 +7,9 @@
  * redial, a link loss and redial, and an adapter power cycle the transport
  * recovers from by itself through rediscovery. Both nodes auto-connect, so the
  * first IK handshakes cross over the one shared device address (nostrc-8rtmi).
+ * While discovery forms the pair's channel, B refuses inbound channels, so
+ * every channel runs from B to A: a second channel the other way would be
+ * replaced by the transport's tie-break under both first msg1s (nostrc-u60ic).
  * Then the verified-link challenger (nostrc-o14sw, nostrc-z3kcb): a peer that
  * reconnects at the device address of a link the node still holds as verified
  * is held, unannounced, until Noise authenticates it as the same node, and only
@@ -99,7 +102,7 @@ static void ble_node_destroy(test_node *n)
 typedef struct expect { fipsd_notice_kind kind; const fips_node_addr *peer; bool seen; fipsd_node_notice *notice; } expect;
 /* A wait that expired: which step, what it still lacked, and every notice
  * so far, so the failure names the missing event. */
-static void await_set_report(const test_node *n, const expect *want, size_t count, int line)
+static void await_set_report(test_node *n, const expect *want, size_t count, int line)
 {
     fprintf(stderr, "test_ble_two_nodes.c:%d: node %s: no notice for %u ms; still waiting for:", line, n->name, NT_WAIT_MS);
     for (size_t i = 0; i < count; ++i) {
@@ -109,6 +112,15 @@ static void await_set_report(const test_node *n, const expect *want, size_t coun
         fprintf(stderr, " %s(peer %s)", nt_kind_name(want[i].kind), peer);
     }
     fprintf(stderr, "; BLE links connected %zu\n", (size_t)fipsd_ble_connected_count(n->transport));
+    /* As an expired convergence wait does (nostrc-d5348): the node's peers and its pending legs, so a leg
+     * left waiting on a refused msg1 is told from a dial that ended early or never ran. */
+    const char *queries[] = {"show_peers", "show_connections"};
+    for (size_t i = 0; i < sizeof queries / sizeof queries[0]; ++i) {
+        json_t *out = nt_query(n, queries[i]);
+        char *text = json_dumps(out, JSON_COMPACT);
+        fprintf(stderr, "%s %s: %s\n", n->name, queries[i], text ? text : "<no snapshot>");
+        free(text); json_decref(out);
+    }
     nt_print_trace("notices before the expired wait");
 }
 #define await_set(n, want, count) await_set_at((n), (want), (count), __LINE__)
@@ -206,11 +218,22 @@ static void discovery_proof(void)
     fipsd_runtime *rt = runtime_new();
     fipsd_node_handlers_config hcfg; handlers_config(&hcfg);
     test_node a, b;
-    /* Both transports scan, advertise, probe and settle their simultaneous
-     * dials, and both nodes auto-connect on the key hint, so two IK handshakes
-     * cross over the one channel between the two device addresses. */
+    /* Both transports scan and advertise, and both nodes auto-connect on the
+     * key hint, so two IK handshakes cross over the one channel between the
+     * two device addresses. Each node dials before it reads the other's msg2
+     * or not at all (a held link refuses the dial), and the channel keeps
+     * order, so each reads the other's msg1 first and both legs end at their
+     * msg2s. That needs one channel: were both probes to connect, the
+     * tie-break (test_ble.c's arbitration) would replace one channel under
+     * the msg1s on it, each leg would resend a second after its own dial, and
+     * a msg1 that reaches a peering already held and heard is refused (as
+     * upstream's gate does), leaving its leg until the handshake deadline.
+     * So B refuses inbound channels while discovery runs: A's probe fails, and
+     * B's probe, the only channel, joins the pair. Simultaneous dials
+     * themselves are settled by the tie-break test_ble.c covers. */
     assert(ble_node_init(&a, "A", yaml_a, &hcfg, 0x0A, true) && ble_node_init(&b, "B", yaml_b, &hcfg, 0x0B, true));
     fipsd_ble_radio *ra = radio_of[0], *rb = radio_of[1];
+    fipsd_ble_radio_set_refuse(rb, true);
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(a.node)) == 0);
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(b.node)) == 0);
     nt_watch_publications();
@@ -230,6 +253,7 @@ static void discovery_proof(void)
     free(at_leaf[0].notice); free(at_leaf[1].notice); free(at_root[0].notice);
     assert(fipsd_ble_is_verified(a.transport, b.addr) == 1 && fipsd_ble_is_verified(b.transport, a.addr) == 1);
     discovery_settled(&a, &b, root, "initial discovery");
+    fipsd_ble_radio_set_refuse(rb, false);
     /* 3. XK session and datagrams both ways. */
     assert(fipsd_node_handlers_send(a.h, &b.identity.node_addr, 1000, 2000, (const uint8_t *)"hello from a", 13) == 0);
     expect up[] = {{FIPSD_NOTICE_SESSION_UP, &b.identity.node_addr, false, NULL}};
@@ -296,12 +320,16 @@ static void discovery_proof(void)
     datagram(&b, &a, 2000, 1000, "after the link loss");
     /* 7. Adapter power cycle: absent, every link lost; present again, the
      * transport relistens, readvertises and rescans, and discovery alone
-     * brings the link back. */
+     * brings the link back. As at step 1, only B's channels join the pair
+     * (its probe, or its node's reconnect), so the crossing settles at its
+     * msg2s. */
     fipsd_ble_radio_set_adapter(ra, true, false);
     links_down(&a, &b);
+    fipsd_ble_radio_set_refuse(rb, true);
     fipsd_ble_radio_set_adapter(ra, true, true);
     links_up(&a, &b);
     discovery_settled(&a, &b, root, "adapter power cycle");
+    fipsd_ble_radio_set_refuse(rb, false);
     datagram(&a, &b, 1000, 2000, "after the power cycle");
     assert(fipsd_ble_radio_stats_read(ra).listens == 2 && fipsd_ble_radio_stats_read(rb).listens == 1);
     fipsd_runtime_shutdown(rt);
@@ -626,6 +654,40 @@ static void challenger_refused(void)
          "verified link and session untouched: ok");
 }
 
+/* A dial leg goes by its address's state, not by whatever event it reads next (nostrc-dyelh). A link the
+ * address had before leaves its DISCONNECTED queued; read after the node's dial has joined a dial still on
+ * the air, it says nothing of that dial, which then connects and carries the node's handshake. */
+static void stale_disconnect(void)
+{
+    duo d; duo_up(&d, false);
+    test_node *x = &d.x, *y = &d.y;
+    tally tx = {.only = &y->identity.node_addr}, ty = {.only = &x->identity.node_addr};
+    /* Link lost and no leg left: nothing redials until the test does. */
+    const uint64_t lost = nt_ms();
+    assert(fipsd_ble_radio_drop_links(d.ry) >= 1);
+    assert(nt_await_converged(x, unlinked_view, NULL, lost + NT_WAIT_MS) && nt_await_converged(y, unlinked_view, NULL, lost + NT_WAIT_MS));
+    nt_drain(x); nt_drain(y);
+    /* X's node dials Y and its transport's dial waits on the air: the command barrier puts the leg on it. */
+    fipsd_ble_radio_set_hold(d.rx, true);
+    assert(fipsd_node_handlers_connect(x->h, &y->identity, (fips_transport_id){1}, y->addr) == 0);
+    assert(legs_of(x) == 1);
+    /* The old link's DISCONNECTED, read now: queued ahead of the dial's own outcome, as the transport's events are. */
+    ble_instance *ux = x->transport->user;
+    assert(fipsd_transport_emit(ux->events, ux->root, ux->stop, FIPSD_TRANSPORT_DISCONNECTED, ux->transport.id, y->addr, NULL, 0) == 0);
+    fipsd_ble_radio_set_hold(d.rx, false);
+    fipsd_node_notice *e = await_tallied(x, &tx, FIPSD_NOTICE_LINK_UP, &y->identity.node_addr); assert(e); free(e);
+    e = await_tallied(y, &ty, FIPSD_NOTICE_LINK_UP, &x->identity.node_addr); assert(e); free(e);
+    assert(!tx.handshake_failed && !ty.handshake_failed);
+    ble_instance *uy = y->transport->user;
+    nsync_mu_lock(&uy->mu); const ble_link *l = ble_pool_get(&uy->pool, x->addr); bool x_dialled = l && !l->outbound; nsync_mu_unlock(&uy->mu);
+    assert(x_dialled); /* the link is the dial the leg was waiting on */
+    settled(x, y, x);
+    datagram(x, y, 1000, 2000, "after the stale disconnect");
+    duo_down(&d);
+    puts("ble two nodes stale disconnect: a dial leg kept its dial through an older link's queued DISCONNECTED, "
+         "and the dial carried its handshake: ok");
+}
+
 int main(void)
 {
     (void)nt_init; (void)nt_destroy; /* the shared harness's loopback constructors are not used here */
@@ -634,6 +696,7 @@ int main(void)
     discovery_proof();
     challenger_promoted();
     challenger_refused();
+    stale_disconnect();
     if (test_log) { fipsd_log_set_default(NULL); fipsd_log_destroy(test_log); }
     return 0;
 }

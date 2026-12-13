@@ -11,7 +11,7 @@
  *   - bytes never cross the control thread (io_radio "bytes never cross the
  *     command surface"): they move through bounded per-direction channels, or
  *     a socketpair in fd mode, and a full channel backpressures the writer.
- * Adapter loss (power off, removal) fails parked operations with -ENODEV,
+ * Adapter loss (power off, removal) fails parked operations (held ones too) with -ENODEV,
  * withdraws the radio's adverts (PEER_LOST at the scanners) and kills its
  * channels (STREAM_CLOSED at both ends). */
 #define _POSIX_C_SOURCE 200809L
@@ -26,7 +26,7 @@
 #define SIM_SEEN 64u
 #define SIM_COMMANDS 256u
 enum { CMD_QUIT, CMD_LISTEN, CMD_ADVERTISE, CMD_ADVERTISE_STOP, CMD_SCAN_START, CMD_SCAN_STOP, CMD_READ_PSM,
-    CMD_CONNECT, CMD_ADAPTER, CMD_STALL, CMD_REFUSE, CMD_ASSIGN, CMD_DROP, CMD_INJECT, CMD_ORPHAN };
+    CMD_CONNECT, CMD_ADAPTER, CMD_STALL, CMD_REFUSE, CMD_ASSIGN, CMD_DROP, CMD_INJECT, CMD_ORPHAN, CMD_HOLD };
 typedef struct sim_req {
     _Atomic int refs;
     int kind;
@@ -43,7 +43,8 @@ typedef struct sim_req {
     uint8_t value[FIPSD_BLE_GATT_VALUE_MAX];
     size_t value_len, count;
     fipsd_ble_stream *stream;
-    struct sim_req *next; /* parked on the control thread (out of reach, stalled) */
+    struct sim_req *next; /* parked on the control thread (out of reach, stalled, held) */
+    bool held; /* a connect parked by a hold, made when it is released */
 } sim_req;
 typedef struct sim_chunk { size_t len, off; uint8_t bytes[]; } sim_chunk;
 typedef struct sim_channel sim_channel;
@@ -88,7 +89,7 @@ struct fipsd_ble_radio {
     /* air.mu */
     fipsd_ble_sink *sink;
     unsigned sink_users;
-    bool stopped, present, powered, stall, refuse, listening, advertising, scanning;
+    bool stopped, present, powered, stall, hold, refuse, listening, advertising, scanning;
     uint16_t assigned, bound_psm, advertised_psm;
     fipsd_ble_peer seen[SIM_SEEN];
     int32_t seen_psm[SIM_SEEN]; /* -1: legacy advert */
@@ -390,8 +391,28 @@ static fipsd_ble_stream *channel_new(fipsd_ble_air *air, fipsd_ble_radio *from, 
 }
 
 /* ---- the control thread ------------------------------------------------------------ */
+static void process(fipsd_ble_radio *r, sim_req *q);
+/* Releasing a hold makes the held connects, oldest first, before it answers. */
+static void hold(fipsd_ble_radio *r, sim_req *q)
+{
+    fipsd_ble_air *air = r->air;
+    sim_req *released = NULL;
+    nsync_mu_lock(&air->mu);
+    r->hold = q->a;
+    for (sim_req **p = &r->parked; !r->hold && *p;) { /* parked is newest first */
+        if (!(*p)->held) { p = &(*p)->next; continue; }
+        sim_req *h = *p; *p = h->next; h->held = false; h->next = released; released = h;
+    }
+    nsync_mu_unlock(&air->mu);
+    while (released) {
+        sim_req *h = released; released = h->next; h->next = NULL;
+        if (atomic_load(&h->abandoned)) req_unref(h); else process(r, h);
+    }
+    nsync_mu_lock(&air->mu); answer(q, 0); nsync_mu_unlock(&air->mu);
+}
 static void process(fipsd_ble_radio *r, sim_req *q)
 {
+    if (q->kind == CMD_HOLD) { hold(r, q); return; }
     fipsd_ble_air *air = r->air;
     fipsd_ble_stream *inbound = NULL;
     fipsd_ble_radio *target = NULL;
@@ -440,6 +461,7 @@ static void process(fipsd_ble_radio *r, sim_req *q)
         break;
     case CMD_CONNECT:
         if (!up(r)) { rc = -ENODEV; break; }
+        if (r->hold) { q->held = parked = true; break; }
         target = find(air, &q->peer);
         if (r->stall || !target || !up(target)) { parked = true; break; }
         if (target->refuse || !target->listening || target->bound_psm != q->psm || !target->sink) {
@@ -644,6 +666,8 @@ void fipsd_ble_radio_set_adapter(fipsd_ble_radio *r, bool present, bool powered)
 { sim_req *q = req_new(CMD_ADAPTER, true); if (q) { q->a = present; q->b = powered; } apply(r, q); }
 void fipsd_ble_radio_set_stall(fipsd_ble_radio *r, bool stall)
 { sim_req *q = req_new(CMD_STALL, true); if (q) q->a = stall; apply(r, q); }
+void fipsd_ble_radio_set_hold(fipsd_ble_radio *r, bool hold)
+{ sim_req *q = req_new(CMD_HOLD, true); if (q) q->a = hold; apply(r, q); }
 void fipsd_ble_radio_set_refuse(fipsd_ble_radio *r, bool refuse)
 { sim_req *q = req_new(CMD_REFUSE, true); if (q) q->a = refuse; apply(r, q); }
 void fipsd_ble_radio_set_assigned_psm(fipsd_ble_radio *r, uint16_t psm)

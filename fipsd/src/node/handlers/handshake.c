@@ -151,6 +151,15 @@ static bool dial_start(handlers *h, pending_leg *leg, fips_instant now)
 void hs_leg_transport_event(handlers *h, pending_leg *leg, bool connected)
 {
     if (leg->hs_live) return;
+    /* As upstream's pending connects poll the address, the event only says
+     * to look: one queued by a link the address had before this leg joined a
+     * dial in flight is not that dial's outcome (nostrc-dyelh). */
+    fipsd_transport *t = hs_transport(h, leg->transport);
+    if (t && t->ops->connection_state) {
+        fipsd_transport_connection state = t->ops->connection_state(t, &leg->addr);
+        if (state == FIPSD_TRANSPORT_CONN_CONNECTING) return;
+        connected = state == FIPSD_TRANSPORT_CONN_CONNECTED;
+    }
     fips_instant now = hs_now(h);
     bool expired = leg->connect_deadline.ops->compare(now, leg->connect_deadline) >= 0;
     if (!connected || expired || !hs_acl_authorize(h, &leg->expected, "outbound_connect") ||
