@@ -37,16 +37,23 @@
 #define MEM_LIBC_MALLOC             1
 #define MEMP_MEM_MALLOC             1
 #define MEM_ALIGNMENT               8
-#define PBUF_POOL_SIZE              64
+#define PBUF_POOL_SIZE              128
 /* 1280 (the IPv6 minimum MTU the shim presents) - 40 (IPv6) - 20 (TCP). */
 #define TCP_MSS                     1220
-#define TCP_WND                     (32 * TCP_MSS)
-#define TCP_SND_BUF                 (32 * TCP_MSS)
+/* 64 x MSS (76 KiB) each way, up from 32 now that a full pipe is back-pressure
+ * rather than loss (nostrc-ncqu2, measured in docs/designs/
+ * fips-embedded-ipv6-spike-2026-12-11.md): +31-35 % in process, +44-86 % at a
+ * 50 ms round trip, even at 1 % loss and without delay; +76 KiB per
+ * connection. The queue and pools scale with it. */
+#define TCP_WND                     (64 * TCP_MSS)
+#define TCP_SND_BUF                 (64 * TCP_MSS)
 #define TCP_SND_QUEUELEN            (4 * TCP_SND_BUF / TCP_MSS)
 #define TCP_LISTEN_BACKLOG          1
-#define MEMP_NUM_TCP_SEG            256
+#define MEMP_NUM_TCP_SEG            512
 #define LWIP_WND_SCALE              1
-#define TCP_RCV_SCALE               2
+#define TCP_RCV_SCALE               2   /* windows up to 256 KiB */
+/* Off: with a kernel sender at 1 % loss it made transfers several times
+ * slower (nostrc-ncqu2). */
 #define LWIP_TCP_SACK_OUT           0
 /* RFC 6298 (2.1, 2.4): a 1 s initial RTO, instead of lwIP's 3 s. lwIP seeds
  * the RTT variance with it, which is also the floor its estimator decays to
