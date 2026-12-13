@@ -40,7 +40,10 @@ struct fipsd_netmon {
     GoSwap *snapshots;
     GoChannel *events, *wake, *stop;
     Ticker *ticker;
-    int fd;
+    int fd; /* the route socket (POSIX); -1 when timer-only */
+#if defined(_WIN32)
+    fipsd_win_network_notify *notify; /* IP Helper change callbacks; NULL when timer-only */
+#endif
     bool started;
     nsync_mu watch_mu;
     fipsd_netmon_watch watches[FIPSD_NETMON_WATCHES];
@@ -109,8 +112,8 @@ fipsd_network_snapshot *fipsd_onlink_read_system(void)
     (void)fipsd_network_snapshot_prepare(s);
     return s;
 }
-/* No route socket: NotifyIpInterfaceChange wakes are follow-up work, so the
- * monitor runs on its 1 s backstop (logged at start). */
+/* No route socket on Windows: the monitor's kernel source is IP Helper's
+ * change callbacks (fipsd_win_network_notify, nostrc-cz1sk). */
 int fipsd_network_fd_prepare(int fd) { (void)fd; errno = ENOTSUP; return -1; }
 int fipsd_network_socket(bool notifications) { (void)notifications; errno = ENOTSUP; return -1; }
 #else
@@ -190,6 +193,16 @@ int fipsd_network_socket(bool notifications)
     return fd;
 }
 #endif /* _WIN32 */
+#if defined(_WIN32)
+/* On a system thread-pool thread, once per interface or address change: a
+ * try-send coalesces a burst into the one pending wake, as the POSIX reader
+ * does. */
+static void native_wake(void *arg)
+{
+    fipsd_netmon *m = arg;
+    (void)go_channel_try_send(m->wake, m);
+}
+#endif
 static bool stopping(fipsd_netmon *m)
 {
     return go_channel_is_closed(m->stop) ||
@@ -347,12 +360,27 @@ int fipsd_netmon_start(fipsd_netmon *m, fipsd_runtime *rt)
         m->ticker = create_ticker(1000);
         if (!m->ticker) return -1;
     }
+    /* The kernel source is registered before the monitor's first read, so a
+     * change in between is either in that read or wakes the next one. */
+#if defined(_WIN32)
+    if (!m->source.injected) {
+        uint32_t error = 0;
+        m->notify = fipsd_win_network_notify_start(native_wake, m, &error);
+        if (!m->notify)
+            FIPSD_WARN("netmon", "network change notifications unavailable (error %u); using 1 s backstop",
+                       (unsigned)error);
+    }
+#else
     if (!m->source.injected) m->fd = fipsd_network_socket(true);
     if (m->fd < 0 && !m->source.injected)
         FIPSD_WARN("netmon", "kernel notification socket unavailable; using 1 s backstop");
+#endif
     if (fipsd_runtime_spawn(rt, monitor, m) != 0) {
         stop_ticker(m->ticker); m->ticker = NULL;
         if (m->fd >= 0) { close(m->fd); m->fd = -1; }
+#if defined(_WIN32)
+        fipsd_win_network_notify_stop(m->notify); m->notify = NULL;
+#endif
         return -1;
     }
     m->started = true;
@@ -365,6 +393,9 @@ void fipsd_netmon_destroy(fipsd_netmon *m)
 {
     if (!m) return;
     if (m->fd >= 0) close(m->fd);
+#if defined(_WIN32)
+    fipsd_win_network_notify_stop(m->notify); /* before the wake channel goes */
+#endif
     if (m->ticker) stop_ticker(m->ticker);
     if (m->events) {
         void *e;
@@ -405,3 +436,11 @@ void fipsd_netmon_watch_remove(fipsd_netmon *m, fipsd_netmon_watch *w)
 GoChannel *fipsd_netmon_events(fipsd_netmon *m) { return m->events; }
 GoRefPtr fipsd_netmon_snapshot(fipsd_netmon *m) { return go_swap_load(m->snapshots); }
 int fipsd_netmon_fd(const fipsd_netmon *m) { return m->fd; }
+bool fipsd_netmon_native(const fipsd_netmon *m)
+{
+#if defined(_WIN32)
+    return m->notify != NULL;
+#else
+    return m->fd >= 0;
+#endif
+}

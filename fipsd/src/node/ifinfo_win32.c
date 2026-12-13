@@ -79,4 +79,46 @@ bool fipsd_win_network_read(fipsd_network_snapshot *s)
     free(all);
     return ok;
 }
+struct fipsd_win_network_notify {
+    void (*wake)(void *ctx);
+    void *ctx;
+    HANDLE interfaces, addresses;
+};
+static VOID WINAPI interface_changed(PVOID context, PMIB_IPINTERFACE_ROW row, MIB_NOTIFICATION_TYPE type)
+{
+    (void)row; (void)type;
+    fipsd_win_network_notify *n = context;
+    n->wake(n->ctx);
+}
+static VOID WINAPI address_changed(PVOID context, PMIB_UNICASTIPADDRESS_ROW row, MIB_NOTIFICATION_TYPE type)
+{
+    (void)row; (void)type;
+    fipsd_win_network_notify *n = context;
+    n->wake(n->ctx);
+}
+fipsd_win_network_notify *fipsd_win_network_notify_start(void (*wake)(void *ctx), void *ctx, uint32_t *error)
+{
+    fipsd_win_network_notify *n = calloc(1, sizeof *n);
+    if (!n) { *error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    n->wake = wake;
+    n->ctx = ctx;
+    /* No initial notification: the monitor reads the system once it runs,
+     * after both registrations, so a change in between is read or wakes it. */
+    DWORD code = NotifyIpInterfaceChange(AF_UNSPEC, interface_changed, n, FALSE, &n->interfaces);
+    if (!code) code = NotifyUnicastIpAddressChange(AF_UNSPEC, address_changed, n, FALSE, &n->addresses);
+    if (code) {
+        fipsd_win_network_notify_stop(n);
+        *error = code;
+        return NULL;
+    }
+    *error = 0;
+    return n;
+}
+void fipsd_win_network_notify_stop(fipsd_win_network_notify *n)
+{
+    if (!n) return;
+    if (n->addresses) (void)CancelMibChangeNotify2(n->addresses);
+    if (n->interfaces) (void)CancelMibChangeNotify2(n->interfaces);
+    free(n);
+}
 #endif /* _WIN32 */

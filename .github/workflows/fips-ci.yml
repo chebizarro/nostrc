@@ -282,7 +282,7 @@ jobs:
           path: build/Testing/Temporary/
   windows:
     # fipsd/README.md "Building on Windows (MSYS2)" and "Windows CI": the
-    # Windows subset, then the privileged TUN, two-node and service smokes
+    # Windows subset, then the privileged TUN, two-node, service and netmon smokes
     # (hosted Windows runners are elevated), which must run rather than skip.
     name: Windows 11 ARM64 • FIPS • MSYS2 CLANGARM64
     if: github.event_name != 'schedule'
@@ -431,8 +431,8 @@ jobs:
             echo "== $t"
             FIPSD_WORKERS=2 lldb --batch -o run -o 'bt all' -o 'register read pc lr sp' -o 'image lookup -a $pc' -- "$t" 2>&1 | tail -80 || true
           done
-      # Elevated runner: the TUN, two-node and service smokes must run.
-      - name: Privileged smokes (Wintun, two nodes, the fipsd service)
+      # Elevated runner: the TUN, two-node, service and netmon smokes must run.
+      - name: Privileged smokes (Wintun, two nodes, the fipsd service, netmon)
         shell: msys2 {0}
         run: |
           export PATH="$SECP256K1_PREFIX/bin:$PATH"
@@ -443,7 +443,7 @@ jobs:
           if grep -E '\*\*\*Skipped|SKIP:' build/privileged.log; then
             echo "::error::a privileged smoke skipped on an elevated runner"; exit 1
           fi
-          test "$(grep -cE 'Test +#[0-9]+: Fipsd.* +Passed' build/privileged.log)" -eq 4
+          test "$(grep -cE 'Test +#[0-9]+: Fipsd.* +Passed' build/privileged.log)" -eq 5
           exit "$status"
       - name: Package (build-zip.ps1)
         if: (success() || failure()) && steps.build.outcome == 'success'

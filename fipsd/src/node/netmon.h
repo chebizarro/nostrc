@@ -83,8 +83,13 @@ void fipsd_netmon_watch_remove(fipsd_netmon *, fipsd_netmon_watch *);
  * for the one-monitor-per-daemon rule. */
 size_t fipsd_netmon_instances(void);
 GoRefPtr fipsd_netmon_snapshot(fipsd_netmon *);
-/* Native backend diagnostic, -1 when timer-only. Valid until destroy. */
+/* Native backend diagnostic, -1 when timer-only (always on Windows, which has
+ * no route socket). Valid until destroy. */
 int fipsd_netmon_fd(const fipsd_netmon *);
+/* Whether a kernel source wakes the monitor beside its 1 s backstop: the
+ * route socket (netlink, PF_ROUTE) or, on Windows, IP Helper's interface and
+ * address change notifications. False when timer-only. */
+bool fipsd_netmon_native(const fipsd_netmon *);
 /* Shared native descriptor helpers; route changes use notifications=false. */
 int fipsd_network_fd_prepare(int fd);
 int fipsd_network_socket(bool notifications);
