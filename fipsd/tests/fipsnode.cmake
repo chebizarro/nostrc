@@ -53,7 +53,8 @@ nostrc_describe_test(FipsNodeStaticHostTest OWNER fipsd TARGETS fipsnode_static_
 
 # The example program (fipsd/examples/fipsnode, nostrc-n64iq.9) and the n64iq
 # acceptance: two unprivileged processes, each embedding a node, exchange data
-# both ways. POSIX: the example and its driver are poll()/posix_spawn based.
+# both ways. The example waits in poll() (select() on Windows) and the driver
+# spawns with posix_spawn (CreateProcess); on Windows too since nostrc-n64iq.18.
 #   FipsNodeExampleTest              the example built in-tree against fipsnode
 #   FipsNodeOutOfTree{Shared,Static}Test
 #                                    install only the fipsnode component into a
@@ -62,68 +63,75 @@ nostrc_describe_test(FipsNodeStaticHostTest OWNER fipsd TARGETS fipsnode_static_
 #   FipsNodeNetnsInteropTest         (opt-in, privileged, Linux; nostrc-n64iq.10)
 #                                    kernel TCP through a TUN-mode fipsd in a
 #                                    throwaway netns <-> the example, unprivileged
-if(NOT WIN32)
-  set(_fipsnode_example_dir "${CMAKE_CURRENT_LIST_DIR}/../examples/fipsnode")
-  add_executable(fipsnode_exchange "${_fipsnode_example_dir}/exchange.c")
-  set_target_properties(fipsnode_exchange PROPERTIES OUTPUT_NAME fipsnode-exchange
-    C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
-  target_link_libraries(fipsnode_exchange PRIVATE fipsnode)
-  add_executable(fipsnode_two_process fipsnode_two_process.c)
-  set_target_properties(fipsnode_two_process PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
-  foreach(_target fipsnode_exchange fipsnode_two_process)
-    apply_warnings(${_target})
-    apply_sanitizers(${_target})
-  endforeach()
-  # The out-of-tree tests install what fipsnode and the static archive build.
-  add_dependencies(fipsd_tests fipsnode_exchange fipsnode_two_process fipsnode fipsnode_static)
-
-  add_test(NAME FipsNodeExampleTest COMMAND fipsnode_two_process $<TARGET_FILE:fipsnode_exchange>)
-  set(_fipsnode_example_tests FipsNodeExampleTest)
-
-  # The consumer is compiled as the tree is: same compiler, same sanitizers
-  # (an instrumented library needs an instrumented link).
-  set(_fipsnode_san "")
-  if(GO_ENABLE_TSAN)
-    list(APPEND _fipsnode_san -fsanitize=thread)
+set(_fipsnode_example_dir "${CMAKE_CURRENT_LIST_DIR}/../examples/fipsnode")
+add_executable(fipsnode_exchange "${_fipsnode_example_dir}/exchange.c")
+set_target_properties(fipsnode_exchange PROPERTIES OUTPUT_NAME fipsnode-exchange
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+target_link_libraries(fipsnode_exchange PRIVATE fipsnode)
+add_executable(fipsnode_two_process fipsnode_two_process.c)
+set_target_properties(fipsnode_two_process PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+foreach(_target fipsnode_exchange fipsnode_two_process)
+  apply_warnings(${_target})
+  apply_sanitizers(${_target})
+  if(WIN32)
+    target_link_libraries(${_target} PRIVATE ws2_32)
   endif()
-  if(GO_ENABLE_ASAN)
-    list(APPEND _fipsnode_san -fsanitize=address)
-  endif()
-  if(GO_ENABLE_UBSAN)
-    list(APPEND _fipsnode_san -fsanitize=undefined)
-  endif()
-  list(JOIN _fipsnode_san " " _fipsnode_san)
-  foreach(_variant IN ITEMS shared static)
-    string(SUBSTRING "${_variant}" 0 1 _first)
-    string(TOUPPER "${_first}" _first)
-    string(SUBSTRING "${_variant}" 1 -1 _rest)
-    set(_name FipsNodeOutOfTree${_first}${_rest}Test)
-    add_test(NAME ${_name} COMMAND "${CMAKE_COMMAND}"
-      "-DVARIANT=${_variant}" "-DFIPSD_BINARY_DIR=${PROJECT_BINARY_DIR}" "-DLIBDIR=${CMAKE_INSTALL_LIBDIR}"
-      "-DEXAMPLE_DIR=${_fipsnode_example_dir}" "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/fipsnode-oot-${_variant}"
-      "-DDRIVER=$<TARGET_FILE:fipsnode_two_process>" "-DGENERATOR=${CMAKE_GENERATOR}"
-      "-DMAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}" "-DC_COMPILER=${CMAKE_C_COMPILER}"
-      "-DC_FLAGS=${_fipsnode_san}" "-DLINK_FLAGS=${_fipsnode_san}"
-      -P "${CMAKE_CURRENT_LIST_DIR}/fipsnode_out_of_tree.cmake")
-    list(APPEND _fipsnode_example_tests ${_name})
-  endforeach()
-  set_tests_properties(${_fipsnode_example_tests} PROPERTIES TIMEOUT 600 LABELS "fips;ipv6;node;ustack;fipsnode")
-  nostrc_describe_test(FipsNodeExampleTest OWNER fipsd TARGETS fipsnode_exchange fipsnode_two_process)
-  foreach(_name IN ITEMS FipsNodeOutOfTreeSharedTest FipsNodeOutOfTreeStaticTest)
-    nostrc_describe_test(${_name} OWNER fipsd TARGETS fipsnode fipsnode_static fipsnode_two_process)
-  endforeach()
+endforeach()
+# The out-of-tree tests install what fipsnode and the static archive build.
+add_dependencies(fipsd_tests fipsnode_exchange fipsnode_two_process fipsnode fipsnode_static)
 
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    option(FIPSD_ENABLE_PRIVILEGED_TESTS
-      "Register tests that need root (sudo -n): network namespaces and TUN devices" OFF)
-    if(FIPSD_ENABLE_PRIVILEGED_TESTS)
-      find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
-      add_test(NAME FipsNodeNetnsInteropTest COMMAND "${Python3_EXECUTABLE}" -I
-        "${CMAKE_CURRENT_LIST_DIR}/fipsnode_netns_interop.py" $<TARGET_FILE:fipsd> $<TARGET_FILE:fipsnode_exchange>)
-      # 77: no root and no passwordless sudo, or no netns/TUN support.
-      set_tests_properties(FipsNodeNetnsInteropTest PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77
-        LABELS "fips;ipv6;node;ustack;fipsnode;tun;privileged")
-      nostrc_describe_test(FipsNodeNetnsInteropTest OWNER fipsd TARGETS fipsd fipsnode_exchange)
-    endif()
+add_test(NAME FipsNodeExampleTest COMMAND fipsnode_two_process $<TARGET_FILE:fipsnode_exchange>)
+set(_fipsnode_example_tests FipsNodeExampleTest)
+
+# The consumer is compiled as the tree is: same compiler, same sanitizers
+# (an instrumented library needs an instrumented link).
+set(_fipsnode_san "")
+if(GO_ENABLE_TSAN)
+  list(APPEND _fipsnode_san -fsanitize=thread)
+endif()
+if(GO_ENABLE_ASAN)
+  list(APPEND _fipsnode_san -fsanitize=address)
+endif()
+if(GO_ENABLE_UBSAN)
+  list(APPEND _fipsnode_san -fsanitize=undefined)
+endif()
+list(JOIN _fipsnode_san " " _fipsnode_san)
+foreach(_variant IN ITEMS shared static)
+  string(SUBSTRING "${_variant}" 0 1 _first)
+  string(TOUPPER "${_first}" _first)
+  string(SUBSTRING "${_variant}" 1 -1 _rest)
+  set(_name FipsNodeOutOfTree${_first}${_rest}Test)
+  add_test(NAME ${_name} COMMAND "${CMAKE_COMMAND}"
+    "-DVARIANT=${_variant}" "-DFIPSD_BINARY_DIR=${PROJECT_BINARY_DIR}" "-DLIBDIR=${CMAKE_INSTALL_LIBDIR}"
+    "-DEXAMPLE_DIR=${_fipsnode_example_dir}" "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/fipsnode-oot-${_variant}"
+    "-DDRIVER=$<TARGET_FILE:fipsnode_two_process>" "-DGENERATOR=${CMAKE_GENERATOR}"
+    "-DMAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}" "-DC_COMPILER=${CMAKE_C_COMPILER}"
+    "-DC_FLAGS=${_fipsnode_san}" "-DLINK_FLAGS=${_fipsnode_san}" "-DEXE_SUFFIX=${CMAKE_EXECUTABLE_SUFFIX}"
+    -P "${CMAKE_CURRENT_LIST_DIR}/fipsnode_out_of_tree.cmake")
+  list(APPEND _fipsnode_example_tests ${_name})
+endforeach()
+set_tests_properties(${_fipsnode_example_tests} PROPERTIES TIMEOUT 600 LABELS "fips;ipv6;node;ustack;fipsnode")
+if(WIN32)
+  # The in-tree example links the DLL; the out-of-tree tests put their own
+  # prefix's bin/ on PATH.
+  set_tests_properties(FipsNodeExampleTest PROPERTIES
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:fipsnode>")
+endif()
+nostrc_describe_test(FipsNodeExampleTest OWNER fipsd TARGETS fipsnode_exchange fipsnode_two_process)
+foreach(_name IN ITEMS FipsNodeOutOfTreeSharedTest FipsNodeOutOfTreeStaticTest)
+  nostrc_describe_test(${_name} OWNER fipsd TARGETS fipsnode fipsnode_static fipsnode_two_process)
+endforeach()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  option(FIPSD_ENABLE_PRIVILEGED_TESTS
+    "Register tests that need root (sudo -n): network namespaces and TUN devices" OFF)
+  if(FIPSD_ENABLE_PRIVILEGED_TESTS)
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME FipsNodeNetnsInteropTest COMMAND "${Python3_EXECUTABLE}" -I
+      "${CMAKE_CURRENT_LIST_DIR}/fipsnode_netns_interop.py" $<TARGET_FILE:fipsd> $<TARGET_FILE:fipsnode_exchange>)
+    # 77: no root and no passwordless sudo, or no netns/TUN support.
+    set_tests_properties(FipsNodeNetnsInteropTest PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77
+      LABELS "fips;ipv6;node;ustack;fipsnode;tun;privileged")
+    nostrc_describe_test(FipsNodeNetnsInteropTest OWNER fipsd TARGETS fipsd fipsnode_exchange)
   endif()
 endif()
