@@ -115,7 +115,11 @@ static bool transport_absent(void *arg)
 static void transport_stop(void *arg)
 { transport_child *c = arg; c->transport->ops->stop(c->transport); }
 static int netmon_start(void *arg, fipsd_runtime *rt)
-{ fipsd_node *n = arg; return fipsd_netmon_start(n->context.netmon, rt); }
+{
+    fipsd_node *n = arg;
+    uint64_t poll_interval_secs = fipsd_config_uint(fipsd_config_get(n->context.initial.ptr, "node.netmon.poll_interval_secs"));
+    return fipsd_netmon_start(n->context.netmon, rt, poll_interval_secs);
+}
 static void netmon_stop(void *arg)
 { fipsd_node *n = arg; fipsd_netmon_stop(n->context.netmon); }
 static bool effects(void *arg, fipsd_active_peer *peer, const fipsd_peer_actions *actions)

@@ -1,6 +1,7 @@
 #include "internal.h"
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -105,6 +106,8 @@ bool cfg_validate(fipsd_config *c, fipsd_config_log *log)
         return BAD("NAT UDP advert publishing requires `node.rendezvous.nostr.dm_relays` to be non-empty");
     if (nostr && nat && !fipsd_config_count(V("node.rendezvous.nostr.stun_servers")))
         return BAD("NAT UDP advert publishing requires `node.rendezvous.nostr.stun_servers` to be non-empty");
+    if (CU("node.netmon.poll_interval_secs") > UINT_MAX / 1000u)
+        return BAD("`node.netmon.poll_interval_secs` must be at most %u seconds (ticker limit)", UINT_MAX / 1000u);
     if (CB("node.netmon.enabled")) {
         if (!CU("node.netmon.poll_interval_secs")) return BAD("`node.netmon.poll_interval_secs` must be at least 1; it is the backstop period behind the kernel event source, and the only detection signal at all on a platform without one");
         uint64_t debounce=CU("node.netmon.debounce_ms"), dead=CU("node.link_dead_timeout_secs");

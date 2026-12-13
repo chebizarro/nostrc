@@ -1,6 +1,7 @@
 #include "node/context.h"
 #include "config/config.h"
 #include "peer/table.h"
+#include "transport/presence.h"
 #include <assert.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -31,8 +32,20 @@ static int send_packet(fipsd_transport *t, const fips_transport_addr *a, const u
 { (void)t; (void)a; (void)b; (void)n; return -1; }
 static const fipsd_transport_ops ops = {.start_async = start_transport, .stop = stop_transport,
     .state = transport_state, .mtu = mtu, .send = send_packet};
+typedef struct cadence {
+    GoChannel *reads;
+    uint64_t second_read_ms;
+    unsigned count;
+} cadence;
 static fipsd_network_snapshot *network(void *arg)
-{ (void)arg; fipsd_network_snapshot *s = calloc(1, sizeof(*s)); assert(s); return s; }
+{
+    cadence *c = arg;
+    if (c && ++c->count == 2) {
+        c->second_read_ms = fipsd_transport_now_ms();
+        assert(go_channel_send(c->reads, c) == 0);
+    }
+    fipsd_network_snapshot *s = calloc(1, sizeof(*s)); assert(s); return s;
+}
 static bool fail_after_dispatch(void *arg, const fipsd_transport_event *event)
 {
     (void)event; fake_transport *f = arg;
@@ -129,10 +142,15 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "gate")) return gate_case();
     bool failed_identity = argc > 1 && !strcmp(argv[1], "failure");
     bool fail_handler = argc > 1 && !strcmp(argv[1], "handler");
-    const char *yaml = failed_identity ? "node: {identity: {persistent: true}}" : "node: {identity: {persistent: false}}";
+    const char *yaml = failed_identity ? "node: {identity: {persistent: true}}" :
+        "node: {identity: {persistent: false}, netmon: {poll_interval_secs: 2}}";
     fipsd_config *cfg = fipsd_config_parse(yaml, strlen(yaml), NULL); assert(cfg);
     GoSwap *configs = go_swap_create(cfg, fipsd_config_free); assert(configs);
-    fipsd_netmon_source source = {.read = network, .injected = true};
+    cadence c = {.reads = go_channel_create(1)}; assert(c.reads);
+    /* No native wakes or injected ticks: the second read is the real
+     * backstop, with the period taken from the node's startup config. */
+    fipsd_netmon_source source = {.read = network, .injected = true,
+        .user = !failed_identity && !fail_handler ? &c : NULL};
     fake_transport fake = {0};
     fipsd_node_options options = {.workers = 2, .netmon_source = &source,
         .transport_event = fail_handler ? fail_after_dispatch : NULL, .user = &fake};
@@ -146,6 +164,7 @@ int main(int argc, char **argv)
     fipsd_runtime *rt = fipsd_runtime_create(&rcfg); assert(rt);
     /* A required child that fails makes the start fatal (nostrc-qtpj9.9):
      * what came up is torn down and the runtime start fails. */
+    uint64_t started = fipsd_transport_now_ms();
     assert(fipsd_runtime_register(rt, subsystem) == 0 && fipsd_runtime_start(rt) == (failed_identity ? -1 : 0));
     GoRefPtr status = fipsd_node_status_load(fipsd_node_status_slot(node)); assert(status.ptr);
     fipsd_node_status *st = status.ptr;
@@ -163,12 +182,20 @@ int main(int argc, char **argv)
         fipsd_transport_event *event = calloc(1, sizeof(*event)); assert(event);
         event->id = transport.id; event->kind = FIPSD_TRANSPORT_PACKET;
         assert(go_channel_send(fake.events, event) == 0);
-    } else fipsd_runtime_shutdown(rt);
+    } else {
+        if (!failed_identity) {
+            void *read = NULL; assert(go_channel_receive(c.reads, &read) == 0 && read == &c);
+            uint64_t elapsed = c.second_read_ms - started;
+            assert(elapsed >= 2000 && elapsed < 4500); /* neither the old 1 s nor the default 5 s */
+        }
+        fipsd_runtime_shutdown(rt);
+    }
     assert(fipsd_runtime_run(rt) == (failed_identity ? -1 : FIPSD_RUN_OK));
     assert(!fail_handler || fake.accepted == 64);
     assert(fake.started == (failed_identity ? 0u : 1u) && fake.stopped == fake.started);
     status = fipsd_node_status_load(fipsd_node_status_slot(node));
     assert(((fipsd_node_status *)status.ptr)->state == FIPSD_NODE_STOPPED); go_refptr_release(&status);
     fipsd_runtime_destroy(rt); fipsd_node_destroy(node); go_swap_free(configs);
-    puts("real node lifecycle, context, transport registration: ok"); return 0;
+    go_channel_unref(c.reads);
+    puts("real node lifecycle, context, transport registration and configured backstop: ok"); return 0;
 }
