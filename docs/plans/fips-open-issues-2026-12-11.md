@@ -234,3 +234,22 @@ work can go to Codex.
   - macOS: ASan and TSan 295/295, `fips-diff` 18/18. The ustack/IPv6/loopback/FipsNode/BLE/runtime/process/lwIP set passed ×10 under both (45/45). Soak passed (653 s).
   - Linux: GCC `-Werror` 291/291 with 0 warnings. The set passed ×20 (43/43). Privileged netns interop passed.
   - Windows ARM64: 0 warnings. The subset passed 180/180, and ustack/FipsNode/IPv6 ×30 passed 31/31.
+
+**Wave 34 (merged at 7bb191d25):**
+- **Dial legs:**
+  - `hllw3`: a dial leg reaped at its deadline while its peer still has a live link is now kept, ported from upstream `hold_lost_dial`. An addressed dial becomes a Request path candidate, an mDNS advert goes back to the mDNS feed, and a neighbour claim keeps nothing. Legs now record where their dial came from. `HANDSHAKE_FAILED` is no longer sent for a peer that is still linked, as upstream; hosts see this change. New test: `FipsdUdpLostDialTest`.
+  - `t94a7`: upstream has the same late leg, so this is a test change. BLE two-node steps 1 and 7 count as settled once only "late" legs remain, meaning legs whose first msg1 went out after the node had linked that peer. Slow ~31 s runs went from 19/600 to 0 (SDU) and from 1/240 to 0 (FD).
+- **Transports:**
+  - `jqi14`: TCP, Tor and Nym implement `connection_state`, so a stale DISCONNECTED can't end a new dial. Covered by a deterministic TCP regression test.
+  - `mmbvh`: the netmon fallback timer runs at `node.netmon.poll_interval_secs` (default 5 s) on every platform, alongside the native change notifications.
+- **Userspace TCP stack, `0fqh4`:** bare ACKs were numbered 1–3 bytes below `RCV.NXT`, because the peer's window edge is rounded to the window scale. lwIP took them as duplicate ACKs and replied, which set off false fast retransmits and NewReno partial-ACK resends. Three fixes:
+  - The output hook numbers ACKs from the actual send sequence when the edge is off by less than one window-scale unit, as Linux `tcp_acceptable_seq` does.
+  - The input hook drops bare ACKs outside the window and answers them at most every 500 ms, counted in a new `oow_acks`.
+  - A one-token lwIP change in `tcp_in.c` (`rcv_wnd - 1` → `rcv_wnd`), marked and documented.
+  The zero-loss scenario went from up to 288 retransmissions to 0 on every platform. Loss recovery and throughput are unchanged.
+- **Found at integration:** `VERSION_MANIFEST.md` conflicted at each merge; every entry was kept.
+- **New beads:** `65sa6` (Tor watchdog flake, predates jqi14), `7kojg`, `n11dl`, `9q3af` (P2, mixed 50 ms segment loss inside fipsd) and `85vxz`. Wave 35 is taking them.
+- **Integrated gates:**
+  - macOS: ASan and TSan 296/296, `fips-diff` 18/18, the repeat set ×10 under both (57/57), soak passed (658 s).
+  - Linux: GCC `-Werror` 292/292 with 0 warnings, the set ×20 (55/55), privileged netns interop passed.
+  - Windows ARM64: 0 warnings, 180/180, ustack/FipsNode/IPv6/TCP/netmon ×30 (33/33).
