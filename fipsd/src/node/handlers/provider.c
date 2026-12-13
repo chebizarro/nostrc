@@ -8,6 +8,7 @@
 #include "control/counter_schema.h"
 #include "cli.h"
 #include "transport/transport.h"
+#include "transport/udp/io.h"
 #include "control/transport.h"
 #include <stdatomic.h>
 #include <unistd.h>
@@ -584,12 +585,16 @@ static bool parse_peer(handlers *h, const json_t *params, const char *key, fips_
     const char *npub = json_string_value(json_object_get(params, key));
     return npub && fips_peer_identity_from_npub(h->secp, npub, strlen(npub), out) == FIPS_IDENTITY_OK;
 }
+static json_t *transport_param(const json_t *params)
+{
+    json_t *v = json_object_get(params, "transport");
+    return v ? v : json_object_get(params, "transport_id");
+}
 /* `transport` as fipsctl sends it: an instance name, a type, or the numeric
  * id `path show` prints (as a string on the wire; an integer is taken too). */
 static fipsd_transport *parse_transport(handlers *h, const json_t *params)
 {
-    json_t *v = json_object_get(params, "transport");
-    if (!v) v = json_object_get(params, "transport_id");
+    json_t *v = transport_param(params);
     const char *text = json_is_string(v) ? json_string_value(v) : NULL;
     bool numeric = text && text[0] && strspn(text, "0123456789") == strlen(text) && strlen(text) <= 9;
     unsigned long id = numeric ? strtoul(text, NULL, 10) : 0;
@@ -621,7 +626,23 @@ json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
         if (!t || !addr || fipsd_transport_parse_address(t, addr, &a) != FIPS_OK) return fipsd_control_error("unknown transport or address");
         (void)fipsd_identity_cache_put(&h->identities, peer, hs_wall_ms(h));
         bool ok = hs_dial(h, &peer, t->id, &a, false);
-        if (ok) return fipsd_control_ok(json_pack("{s:s}", "result", hs_rec_find(h, &peer.node_addr) ? "connected" : "connecting"));
+        if (ok) {
+            /* hs_dial checks admission and does not open a leg for a held peer. */
+            /* A hostname is not a path pair: received UDP/TCP frames name
+             * numeric socket endpoints, not the name the dialler looked up. */
+            fipsd_udp_endpoint numeric;
+            bool ip_transport = !strcmp(t->type, "udp") || !strcmp(t->type, "tcp");
+            const fips_transport_addr *candidate = ip_transport && !fipsd_udp_endpoint_numeric(addr, &numeric) ? NULL : &a;
+            bool new_path;
+            if (hs_path_connect_live(h, &peer.node_addr, t->id, candidate, &new_path)) {
+                const char *transport = json_string_value(transport_param(params));
+                return fipsd_control_ok(json_pack("{s:O,s:s,s:s,s:b,s:s}",
+                    "npub", json_object_get(params, "npub"), "address", addr,
+                    "transport", transport ? transport : t->name, "refreshed", false,
+                    "detail", new_path ? "peer live, address held as a path candidate" : "peer live, not dialled"));
+            }
+            return fipsd_control_ok(json_pack("{s:s}", "result", hs_rec_find(h, &peer.node_addr) ? "connected" : "connecting"));
+        }
         fips_settle_barring b;
         const fips_settle_table *view = hs_settle_view(h);
         if (view && fips_settle_gate_barred(fips_settle_table_gates(view), &peer.node_addr, hs_now(h), &b)) {

@@ -1213,3 +1213,11 @@ add_test(NAME FipsdUdpLostDialTest COMMAND fipsd_udp_lost_dial_test)
 set_tests_properties(FipsdUdpLostDialTest PROPERTIES TIMEOUT 120 LABELS "fips;transport;node"
   ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdUdpLostDialTest OWNER fipsd TARGETS fipsd_udp_lost_dial_test)
+
+fipsd_unit_test(fipsd_node_connect_candidate_test test_node_connect_candidate.c)
+target_sources(fipsd_node_connect_candidate_test PRIVATE $<TARGET_OBJECTS:fipsd_provider_hooked>)
+target_compile_definitions(fipsd_node_connect_candidate_test PRIVATE FIPSD_TEST_HOOKS=1)
+add_dependencies(fipsd_tests fipsd_node_connect_candidate_test)
+add_test(NAME FipsdNodeConnectCandidateTest COMMAND fipsd_node_connect_candidate_test)
+set_tests_properties(FipsdNodeConnectCandidateTest PROPERTIES TIMEOUT 60 LABELS "fips;node;control")
+nostrc_describe_test(FipsdNodeConnectCandidateTest OWNER fipsd TARGETS fipsd_node_connect_candidate_test)

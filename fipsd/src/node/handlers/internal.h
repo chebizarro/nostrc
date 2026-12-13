@@ -575,6 +575,9 @@ void hs_path_poll(handlers *h, fips_instant now);
 void hs_path_network_event(handlers *h, const fipsd_netmon_event *e);
 void hs_path_intake(handlers *h, const fips_node_addr *peer, fipsd_path_feed feed,
                     fips_transport_id transport, const fips_transport_addr *addr);
+/* Control connect for a live peer; new_path selects the candidate reply. */
+bool hs_path_connect_live(handlers *h, const fips_node_addr *peer, fips_transport_id transport,
+                          const fips_transport_addr *addr, bool *new_path);
 /* A dial of `origin` to `peer` at (transport, addr) was reaped at its
  * handshake deadline (upstream hold_lost_dial). */
 void hs_path_hold_lost_dial(handlers *h, const fips_node_addr *peer, fips_transport_id transport,
