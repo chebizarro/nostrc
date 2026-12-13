@@ -759,6 +759,7 @@ foreach(_case IN ITEMS Transfers Busy HalfOpen Connecting)
   nostrc_describe_test(FipsdUstackStop${_case}Test OWNER fipsd TARGETS fipsd_ustack_stop_test)
   nostrc_describe_test(FipsdUstackStop${_case}LoopbackTcpTest OWNER fipsd TARGETS fipsd_ustack_stop_test)
 endforeach()
+nostrc_describe_test(FipsdUstackIsnTest OWNER fipsd TARGETS fipsd_ustack_isn_test)
 
 # Native datagram API (nostrc-9nxwk.4): the pure codec and registry, the
 # socket pair and descriptor hand-off with the C client library, the

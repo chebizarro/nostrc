@@ -51,3 +51,12 @@ set_tests_properties(FipsdUstackLossRecoveryTest PROPERTIES TIMEOUT 300
 fipsd_unit_test(fipsd_ustack_perf perf_ustack.c)
 target_link_libraries(fipsd_ustack_perf PRIVATE Threads::Threads)
 set_target_properties(fipsd_ustack_perf PROPERTIES EXCLUDE_FROM_ALL TRUE)
+# RFC 6528 initial sequence numbers (nostrc-nkmdx): the hook's clock and key,
+# and the SYNs lwIP sends.
+fipsd_unit_test(fipsd_ustack_isn_test test_ustack_isn.c)
+target_link_libraries(fipsd_ustack_isn_test PRIVATE Threads::Threads)
+target_include_directories(fipsd_ustack_isn_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../lwip/port")
+add_dependencies(fipsd_tests fipsd_ustack_isn_test)
+add_test(NAME FipsdUstackIsnTest COMMAND fipsd_ustack_isn_test)
+set_tests_properties(FipsdUstackIsnTest PROPERTIES TIMEOUT 300
+  LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")

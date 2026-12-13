@@ -209,7 +209,7 @@ Findings:
 4. `LWIP_TCP_SACK_OUT` (the receiver's SACK blocks, for a kernel sender) showed no difference outside the noise;
    it is left off. Window scaling (shift 2, windows up to 256 KiB) stays on for the larger window later.
 
-Decision: the options stay as shipped (TCP_MSS 1220, TCP_WND = TCP_SND_BUF = 32 × MSS, window scale 2, no SACK, 250 ms
+Decision (superseded by 64 × MSS in wave 33, below): the options stay as shipped (TCP_MSS 1220, TCP_WND = TCP_SND_BUF = 32 × MSS, window scale 2, no SACK, 250 ms
 timer). Memory per connection stays bounded: up to TCP_SND_BUF (39 KiB) in lwIP's send queue, up to TCP_WND (39 KiB)
 queued toward the application, out-of-order segments within the window, and up to `USTACK_CREDITS × USTACK_CHUNK`
 (128 KiB) of application bytes read ahead of lwIP; doubling the window would add about 78 KiB per connection.
@@ -337,6 +337,62 @@ through full pipes and mailboxes: every byte in order, nothing refused, a few re
 drain); `FipsdUstackLossRecoveryTest` (above); `FipsdIpv6HeldOrderTest` (six datagrams held behind a lost route
 arrive in order; three aged out answered No Route in order, each quoting its packet; small/large/small across a
 smaller link answered Packet Too Big for the large one at the new limit, the small ones in order).
+
+## Window, initial sequence numbers and retransmission accounting (wave 33)
+
+**Window (nostrc-ncqu2): 64 × MSS.** Re-measured now that a full pipe is back-pressure (c65a5, rm89s), with
+TCP_SND_QUEUELEN (4 × TCP_SND_BUF / MSS), MEMP_NUM_TCP_SEG and PBUF_POOL_SIZE scaled with the window. Linux arm64
+VM, GCC Release, the two configurations built side by side and interleaved run by run (the VM is shared and noisy:
+only medians are compared). `fipsd_ustack_perf` (after s1dy6, below), 32 MiB, three rounds of 5-run medians, Mbit/s:
+
+| mode | 32 × MSS (rounds) | 64 × MSS (rounds) | median of the rounds |
+|---|---|---|---|
+| oneway | 264 / 328 / 284 | 339 / 381 / 372 | 284 → 372 (+31 %) |
+| both | 310 / 347 / 293 | 393 / 434 / 419 | 310 → 419 (+35 %) |
+| streams (16) | 349 / 315 / 334 | 360 / 346 / 339 | 334 → 346 (noise) |
+
+Every run: 0 retransmissions, 0 pipe-full holds, 0 lost between the shims, all 16 streams done within 0.04 s of
+each other. `mixed_tun_interop.sh` (4 MiB each way at once, both echoes verified), medians, Mbit/s; kernel → embedded
+is 4 MiB over the kernel client's time:
+
+| mesh link | runs per config | embedded → kernel, 32 / 64 | kernel → embedded, 32 / 64 |
+|---|---|---|---|
+| no netem | 5 | 77 / 66 (34–78 / 54–100) | 82 / 82 |
+| 50 ms RTT (`DELAY_MS=25`) | 5 | 4.1 / 5.9 (+44 %, every run) | 4.7 / 8.8 (+86 %) |
+| 1 % loss (`LOSS_PCT=1`) | 12 | 23.5 / 27.7 | 66 / 76 (0.51 / 0.44 s) |
+
+All 44 mixed runs passed, none stalled (wave 31's 64 × MSS run stalled and lost 2–6× to the shim's drops). At 1 %
+loss, kernel → embedded has a slightly longer tail at 64 × MSS (5 of 12 runs over 1.7 s; at 32, 3 of 12 over
+1.4 s): a larger receive window lets the kernel put more in flight, and lwIP offers it no SACK. Turning
+`LWIP_TCP_SACK_OUT` on did not help that; it made it several times slower (7 runs: median 3.57 s, embedded → kernel
+15 Mbit/s), so it stays off. Memory per connection: up to 76 KiB in lwIP's send queue, up to 76 KiB toward the
+application (`tcp_recved` follows consumption), out-of-order segments within the window, and the pumps' 128 KiB
+read-ahead, about 280 KiB in all (+76 KiB).
+
+**Initial sequence numbers (nostrc-nkmdx).** lwIP's own `tcp_next_iss()` is a process-wide counter (6510 plus
+its timer ticks). `LWIP_HOOK_TCP_ISN` now gives RFC 6528's M + F(local, local port, remote, remote port, key):
+SipHash-2-4 (libsodium `crypto_shorthash`) under a 128-bit key drawn from the CSPRNG for each stack
+(`fipsd_ustack_create`), plus a 4 µs monotonic clock. `FipsdUstackIsnTest` checks that one tuple's ISN advances
+with the clock, that 64 neighbouring tuples (and the same 64 after a new stack) land nowhere near each other, and
+that every SYN and SYN-ACK on the wire carries the hook's value.
+
+**Retransmission accounting (nostrc-sluuo).** The repeated closing FINs were real: a connection entering
+TIME_WAIT owes the ACK of the peer's FIN, and when a full pipe refused it nothing sent it again (the pipe's wake
+resumed only `tcp_active_pcbs`; lwIP's timers skip TIME_WAIT), so the peer waited out its RTO. The wake now also
+sends TIME_WAIT PCBs' owed ACKs. The count also took every active open's SYN for a retransmission (lwIP numbers it
+ISN − 1 with `snd_nxt` at the ISN); in SYN_SENT only an RTO's resend counts now. The back-pressure test now sees 0
+retransmissions (it allowed 32, and saw 2–5 FINs plus 9 SYNs per run).
+
+**Perf tool (nostrc-s1dy6).** Each flow now has its own listener and pattern, which the reader verifies, so a reader
+cannot take another flow's connection; one unmeasured stream each way brings the sessions up first (16 SYNs into a
+cold session overflowed the node's pending queue and cost a 1 s SYN RTO); counters are read after
+`fipsd_ustack_quiesce`, so closing segments still crossing no longer show as losses.
+
+**Open (nostrc-0fqh4).** `FipsdUstackTest`'s 4 MiB echo both ways makes about 1,000 retransmissions with no loss:
+lwIP ACKs every zero-length segment it finds outside its window (Linux rate-limits that and ignores the segment's
+ACK field) and counts that response as a duplicate ACK, so two window-limited lwIP endpoints trip spurious fast
+retransmits, which NewReno partial ACKs then turn into half a window of resends. The perf tool's both mode does not
+hit it.
 
 ## Recommended design
 

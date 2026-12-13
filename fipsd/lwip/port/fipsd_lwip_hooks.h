@@ -15,13 +15,26 @@ struct tcp_pcb;
  * would leave through B's pipe instead of A's and never cross the mesh. With
  * one netif lwIP returns before consulting the hook. */
 struct netif *fipsd_lwip_route_by_source(const struct ip6_addr *src, const struct ip6_addr *dest);
+/* LWIP_HOOK_TCP_ISN (nostrc-nkmdx): the initial sequence number of a new
+ * connection (an active open's SYN, a listener's SYN-ACK), RFC 6528's
+ * M + F(local, local_port, remote, remote_port, key): a 4 us clock plus a
+ * keyed hash of the 4-tuple, ports in host order. lwIP's own (no hook) is a
+ * process-wide counter, so anyone who saw one connection's ISN could predict
+ * the next and inject into or reset it off-path. fipsd_lwip_isn is the same
+ * over addresses' 16 wire bytes. fipsd_lwip_isn_rekey draws a new key from
+ * libsodium's CSPRNG: fipsd_ustack_create calls it for each stack, while no
+ * other stack runs. 0, or -1 when libsodium cannot initialise. */
+uint32_t fipsd_lwip_tcp_isn(const struct ip6_addr *local_ip, uint16_t local_port, const struct ip6_addr *remote_ip, uint16_t remote_port);
+uint32_t fipsd_lwip_isn(const uint8_t local[16], uint16_t local_port, const uint8_t remote[16], uint16_t remote_port);
+int fipsd_lwip_isn_rekey(void);
 /* LWIP_HOOK_TCP_OUT_ADD_TCPOPTS, for every TCP segment lwIP transmits
  * (before its checksum): adds no option (returns opts) and
  *  - counts retransmissions in fipsd_lwip_retransmits (nostrc-n64iq.12). lwIP
  *    never moves snd_nxt back (an RTO records rto_end instead), and the hook
  *    runs before a segment advances it, so a segment that carries sequence
  *    space below snd_nxt is a retransmission (RTO, fast retransmit, or a
- *    repeated zero-window probe). fipsd_lwip_out_rexmit says whether the
+ *    repeated zero-window probe); in SYN_SENT, where lwIP numbers the SYN
+ *    below snd_nxt from the start, a SYN an RTO resent (nostrc-sluuo). fipsd_lwip_out_rexmit says whether the
  *    packet lwIP is about to hand its netif is one (the netif's output reads
  *    and clears it; nostrc-rm89s).
  *  - sends a bare ACK at the peer's right edge when snd_nxt is past it, as

@@ -1,8 +1,10 @@
 /* What lwIP asks its host for (nostrc-n64iq.2): a millisecond clock for its
- * timers and a random source for initial sequence numbers and ports; and the
- * hooks (fipsd_lwip_hooks.h): the source-address route, the retransmission
- * count and the TCP input seam. */
+ * timers and a random source for its ports; and the hooks (fipsd_lwip_hooks.h):
+ * the source-address route, RFC 6528 initial sequence numbers, the
+ * retransmission count and the TCP input seam. */
 #include <sodium.h>
+#include <stdbool.h>
+#include <string.h>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -14,6 +16,13 @@
 #include "lwip/ip6_addr.h"
 #include "lwip/tcp.h"
 #include "lwip/priv/tcp_priv.h"
+
+/* tcp_init's seed for tcp_new_port() (fipsd_lwipopts.h, nostrc-4zmkn): in range, never its end. */
+_Static_assert(TCP_ENSURE_LOCAL_PORT_RANGE(0xffffffffu) < TCP_LOCAL_PORT_RANGE_END &&
+               TCP_ENSURE_LOCAL_PORT_RANGE(0x3fffu) < TCP_LOCAL_PORT_RANGE_END &&
+               TCP_ENSURE_LOCAL_PORT_RANGE(0x3ffeu) == TCP_LOCAL_PORT_RANGE_END - 1 &&
+               TCP_ENSURE_LOCAL_PORT_RANGE(0u) == TCP_LOCAL_PORT_RANGE_START,
+               "the ephemeral port seed must stay below TCP_LOCAL_PORT_RANGE_END");
 
 u32_t sys_now(void)
 {
@@ -44,6 +53,49 @@ struct netif *fipsd_lwip_route_by_source(const struct ip6_addr *src, const struc
     return NULL;
 }
 
+/* RFC 6528 (nostrc-nkmdx): ISN = M + F(4-tuple, key). F is SipHash-2-4
+ * (libsodium's crypto_shorthash), a keyed PRF, under a key fipsd_ustack_create
+ * draws from the CSPRNG for each stack; M counts 4 us on the monotonic clock,
+ * so one 4-tuple's ISNs advance with time (RFC 9293 3.4.1) while another
+ * tuple's, or another stack's, are offset by a value an off-path host cannot
+ * compute. Written while no stack exists, read on the stack fiber. */
+static uint8_t isn_key[crypto_shorthash_KEYBYTES];
+int fipsd_lwip_isn_rekey(void)
+{
+    if (sodium_init() < 0) return -1;
+    randombytes_buf(isn_key, sizeof isn_key);
+    return 0;
+}
+static uint32_t isn_clock(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    uint64_t hz = (uint64_t)f.QuadPart, t = (uint64_t)c.QuadPart;
+    return (uint32_t)(t / hz * 250000u + t % hz * 250000u / hz);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)((uint64_t)ts.tv_sec * 250000u + (uint64_t)ts.tv_nsec / 4000u);
+#endif
+}
+uint32_t fipsd_lwip_isn(const uint8_t local[16], uint16_t local_port, const uint8_t remote[16], uint16_t remote_port)
+{
+    uint8_t in[36], h[crypto_shorthash_BYTES];
+    memcpy(in, local, 16);
+    in[16] = (uint8_t)(local_port >> 8); in[17] = (uint8_t)local_port;
+    memcpy(in + 18, remote, 16);
+    in[34] = (uint8_t)(remote_port >> 8); in[35] = (uint8_t)remote_port;
+    crypto_shorthash(h, in, sizeof in, isn_key);
+    return isn_clock() + ((uint32_t)h[0] | (uint32_t)h[1] << 8 | (uint32_t)h[2] << 16 | (uint32_t)h[3] << 24);
+}
+uint32_t fipsd_lwip_tcp_isn(const struct ip6_addr *local_ip, u16_t local_port, const struct ip6_addr *remote_ip, u16_t remote_port)
+{
+    /* addr[] holds the address in network order: its bytes are the wire's. */
+    return fipsd_lwip_isn((const uint8_t *)local_ip->addr, local_port, (const uint8_t *)remote_ip->addr, remote_port);
+}
+
 uint64_t fipsd_lwip_retransmits;
 _Bool fipsd_lwip_out_rexmit;
 uint32_t *fipsd_lwip_tcp_out_opts(const struct pbuf *p, struct tcp_hdr *hdr, const struct tcp_pcb *pcb, uint32_t *opts)
@@ -54,7 +106,11 @@ uint32_t *fipsd_lwip_tcp_out_opts(const struct pbuf *p, struct tcp_hdr *hdr, con
     u32_t space = (u32_t)(p->tot_len > hdrlen ? p->tot_len - hdrlen : 0) +
                   ((TCPH_FLAGS(hdr) & (TCP_SYN | TCP_FIN)) ? 1u : 0u);
     u32_t seqno = lwip_ntohl(hdr->seqno);
-    if (space && TCP_SEQ_LT(seqno, pcb->snd_nxt)) { ++fipsd_lwip_retransmits; fipsd_lwip_out_rexmit = 1; }
+    /* An active open numbers its SYN ISN - 1 with snd_nxt at the ISN (tcp_connect),
+     * so every SYN is below snd_nxt: only one an RTO resends (nrtx) is a
+     * retransmission (nostrc-sluuo). */
+    bool rexmit = pcb->state == SYN_SENT ? pcb->nrtx > 0 : TCP_SEQ_LT(seqno, pcb->snd_nxt);
+    if (space && rexmit) { ++fipsd_lwip_retransmits; fipsd_lwip_out_rexmit = 1; }
     if (!space && !(TCPH_FLAGS(hdr) & TCP_RST) && pcb->state >= ESTABLISHED && seqno == pcb->snd_nxt) {
         u32_t edge = pcb->snd_wl2 + pcb->snd_wnd;   /* the peer's right edge, never below what it acknowledged */
         if (TCP_SEQ_LT(edge, pcb->lastack)) edge = pcb->lastack;

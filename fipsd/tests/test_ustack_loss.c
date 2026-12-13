@@ -13,9 +13,10 @@
  * ACK, repairs it.) Plain Reno leaves fast recovery on the first new ACK and
  * waits for the RTO or new duplicate ACKs for each of the other two.
  * The seam sees every segment, so the data segments sent again are counted
- * there, by the stack's own mark of a retransmission (its total also holds
- * the closing FIN some connections repeat; and a new segment a full pipe
- * refused comes back to the seam when it is sent, which is not one).
+ * there, by the stack's own mark of a retransmission (a new segment a full
+ * pipe refused comes back to the seam when it is sent, which is not one).
+ * The stack's own count agrees: it took each active open's SYN for a
+ * retransmission (nostrc-sluuo; the "repeated FIN" was that SYN here).
  * Then the mixed TUN run's stall at 1% loss: the second hole's partial ACK
  * offers a window smaller than a segment (a kernel peer whose reader is
  * behind does), so its retransmission cannot go and waits in front of
@@ -241,6 +242,7 @@ int main(void)
     CHECK(atomic_load(&x.dropped) == LOSSES);
     CHECK(partial == LOSSES - 1);                /* fast retransmit, then one partial ACK per later hole */
     CHECK(atomic_load(&x.resent) == LOSSES);     /* each lost segment once: no RTO resent the window */
+    CHECK(rex == atomic_load(&x.resent));        /* and nothing else, a SYN or a FIN, counted as one */
 
     static clamp y;
     memcpy(y.l.from, w.a.our.bytes, 16); memcpy(y.to, w.b.our.bytes, 16);

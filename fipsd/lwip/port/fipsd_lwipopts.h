@@ -37,16 +37,32 @@
 #define MEM_LIBC_MALLOC             1
 #define MEMP_MEM_MALLOC             1
 #define MEM_ALIGNMENT               8
-#define PBUF_POOL_SIZE              64
+#define PBUF_POOL_SIZE              128
 /* 1280 (the IPv6 minimum MTU the shim presents) - 40 (IPv6) - 20 (TCP). */
 #define TCP_MSS                     1220
-#define TCP_WND                     (32 * TCP_MSS)
-#define TCP_SND_BUF                 (32 * TCP_MSS)
+/* 64 x MSS (76 KiB) each way, up from 32 now that a full pipe is back-pressure
+ * rather than loss (nostrc-ncqu2, measured in docs/designs/
+ * fips-embedded-ipv6-spike-2026-12-11.md): +31-35 % in process, +44-86 % at a
+ * 50 ms round trip, even at 1 % loss and without delay; +76 KiB per
+ * connection. The queue and pools scale with it. */
+#define TCP_WND                     (64 * TCP_MSS)
+#define TCP_SND_BUF                 (64 * TCP_MSS)
 #define TCP_SND_QUEUELEN            (4 * TCP_SND_BUF / TCP_MSS)
 #define TCP_LISTEN_BACKLOG          1
-#define MEMP_NUM_TCP_SEG            256
+/* lwIP's ephemeral ports (49152-65535), seeded from LWIP_RAND, but never at
+ * the range's end: tcp_new_port() increments before it compares with the end,
+ * so a seed of 0xffff wrapped to port 0, which tcp_bind refused (ERR_BUF: an
+ * EADDRINUSE listen or a failed connect in 1 process of 16384; nostrc-4zmkn).
+ * fipsd_lwip_port.c checks it at compile time. */
+#define TCP_LOCAL_PORT_RANGE_START  0xc000
+#define TCP_LOCAL_PORT_RANGE_END    0xffff
+#define TCP_ENSURE_LOCAL_PORT_RANGE(port) \
+    ((u16_t)(TCP_LOCAL_PORT_RANGE_START + (u32_t)(port) % (u32_t)(TCP_LOCAL_PORT_RANGE_END - TCP_LOCAL_PORT_RANGE_START)))
+#define MEMP_NUM_TCP_SEG            512
 #define LWIP_WND_SCALE              1
-#define TCP_RCV_SCALE               2
+#define TCP_RCV_SCALE               2   /* windows up to 256 KiB */
+/* Off: with a kernel sender at 1 % loss it made transfers several times
+ * slower (nostrc-ncqu2). */
 #define LWIP_TCP_SACK_OUT           0
 /* RFC 6298 (2.1, 2.4): a 1 s initial RTO, instead of lwIP's 3 s. lwIP seeds
  * the RTT variance with it, which is also the floor its estimator decays to
@@ -59,6 +75,9 @@
 /* One netif per packet pipe; route by source address (fipsd_lwip_hooks.h). */
 #define LWIP_HOOK_FILENAME          "fipsd_lwip_hooks.h"
 #define LWIP_HOOK_IP6_ROUTE(src, dest) fipsd_lwip_route_by_source((src), (dest))
+/* RFC 6528 initial sequence numbers, keyed per stack (fipsd_lwip_hooks.h). */
+#define LWIP_HOOK_TCP_ISN(local_ip, local_port, remote_ip, remote_port) \
+    fipsd_lwip_tcp_isn((local_ip), (local_port), (remote_ip), (remote_port))
 /* Retransmission count (fipsd_lwip_hooks.h); adds no TCP option. */
 #define LWIP_HOOK_TCP_OUT_ADD_TCPOPTS(p, hdr, pcb, opts) fipsd_lwip_tcp_out_opts((p), (hdr), (pcb), (opts))
 /* The immediate ACK for a segment that fills a gap, and NewReno's entry into

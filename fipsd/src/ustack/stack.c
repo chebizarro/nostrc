@@ -17,7 +17,7 @@
 #include "lwip/tcp.h"
 #include "lwip/pbuf.h"
 #include "lwip/priv/tcp_priv.h"   /* tcp_active_pcbs, tcp_tw_pcbs: the quiesce check and the stop */
-#include "fipsd_lwip_hooks.h"      /* fipsd_lwip_retransmits */
+#include "fipsd_lwip_hooks.h"      /* fipsd_lwip_retransmits, fipsd_lwip_isn_rekey */
 
 #define MOD "ustack"
 #define BATCH 32
@@ -645,9 +645,16 @@ static void restore_rto_order(fipsd_ustack *st)
 }
 /* The pipe has room again: every PCB with output held back sends it, from a
  * rotating start so no connection always goes first. A PCB whose output the
- * pipe refuses again marks the pipe blocked, and the next wake resumes it. */
+ * pipe refuses again marks the pipe blocked, and the next wake resumes it.
+ * A connection that enters TIME_WAIT leaves tcp_active_pcbs for tcp_tw_pcbs
+ * with its last ACK (of the peer's FIN) owed: when the pipe refused that ACK,
+ * TF_ACK_NOW stays set and nothing else sends it (lwIP's timers walk only
+ * the active list), so the peer waited out an RTO and sent its FIN again
+ * (nostrc-sluuo). The wake sends it too. */
 static void resume_output(fipsd_ustack *st)
 {
+    for (struct tcp_pcb *p = tcp_tw_pcbs; p; p = p->next)
+        if (p->flags & TF_ACK_NOW) (void)tcp_output(p);
     size_t count = 0;
     for (struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next) ++count;
     if (!count) return;
@@ -870,6 +877,9 @@ fipsd_ustack *fipsd_ustack_create(const fipsd_ustack_config *config)
     fipsd_ustack *none = NULL;
     if (!atomic_compare_exchange_strong(&g_stack, &none, st)) { free(st); errno = EBUSY; return NULL; }
     if (!atomic_exchange(&initialised, true)) lwip_init();
+    /* Each stack's ISNs under a new key (RFC 6528, nostrc-nkmdx): no stack
+     * runs (g_stack), so no fiber reads it. */
+    if (fipsd_lwip_isn_rekey() != 0) { fipsd_ustack_destroy(st); errno = EIO; return NULL; }
     st->events = go_channel_create(USTACK_EVENT_DEPTH);
     st->stop = go_channel_create(1);
     st->done = go_channel_create(1);
