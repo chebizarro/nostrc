@@ -102,7 +102,7 @@ static void ble_node_destroy(test_node *n)
 typedef struct expect { fipsd_notice_kind kind; const fips_node_addr *peer; bool seen; fipsd_node_notice *notice; } expect;
 /* A wait that expired: which step, what it still lacked, and every notice
  * so far, so the failure names the missing event. */
-static void await_set_report(const test_node *n, const expect *want, size_t count, int line)
+static void await_set_report(test_node *n, const expect *want, size_t count, int line)
 {
     fprintf(stderr, "test_ble_two_nodes.c:%d: node %s: no notice for %u ms; still waiting for:", line, n->name, NT_WAIT_MS);
     for (size_t i = 0; i < count; ++i) {
@@ -112,6 +112,15 @@ static void await_set_report(const test_node *n, const expect *want, size_t coun
         fprintf(stderr, " %s(peer %s)", nt_kind_name(want[i].kind), peer);
     }
     fprintf(stderr, "; BLE links connected %zu\n", (size_t)fipsd_ble_connected_count(n->transport));
+    /* As an expired convergence wait does (nostrc-d5348): the node's peers and its pending legs, so a leg
+     * left waiting on a refused msg1 is told from a dial that ended early or never ran. */
+    const char *queries[] = {"show_peers", "show_connections"};
+    for (size_t i = 0; i < sizeof queries / sizeof queries[0]; ++i) {
+        json_t *out = nt_query(n, queries[i]);
+        char *text = json_dumps(out, JSON_COMPACT);
+        fprintf(stderr, "%s %s: %s\n", n->name, queries[i], text ? text : "<no snapshot>");
+        free(text); json_decref(out);
+    }
     nt_print_trace("notices before the expired wait");
 }
 #define await_set(n, want, count) await_set_at((n), (want), (count), __LINE__)
