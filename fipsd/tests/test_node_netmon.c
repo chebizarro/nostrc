@@ -1,6 +1,8 @@
 #define _DARWIN_C_SOURCE 1
 #define _POSIX_C_SOURCE 200809L
 #include "node/netmon.h"
+#include "transport/presence.h"
+#include "select.h"
 #include <arpa/inet.h>
 #include <assert.h>
 #include <net/if.h>
@@ -41,7 +43,7 @@ static void injected(void)
     fipsd_netmon *m = fipsd_netmon_create(&source); assert(m);
     fipsd_runtime_config cfg; fipsd_runtime_config_default(&cfg); cfg.workers = 2; cfg.handle_signals = false;
     fipsd_runtime *rt = fipsd_runtime_create(&cfg); assert(rt && fipsd_runtime_start(rt) == 0);
-    assert(fipsd_netmon_start(m, rt) == 0 && fipsd_netmon_fd(m) == -1 && !fipsd_netmon_native(m));
+    assert(fipsd_netmon_start(m, rt, 1) == 0 && fipsd_netmon_fd(m) == -1 && !fipsd_netmon_native(m));
     assert(round_events(m, 1, false) == ((1u << FIPSD_INTERFACE_UP) | (1u << FIPSD_INTERFACE_ADDR_CHANGE) | (1u << FIPSD_NETWORK_REFRESH)));
     GoRefPtr retained = fipsd_netmon_snapshot(m); assert(retained.ptr);
     assert(((fipsd_network_snapshot *)retained.ptr)->onlink.count == 1);
@@ -119,7 +121,9 @@ static void native(void)
     fipsd_netmon *m = fipsd_netmon_create(NULL); assert(m);
     fipsd_runtime_config cfg; fipsd_runtime_config_default(&cfg); cfg.workers = 2; cfg.handle_signals = false;
     fipsd_runtime *rt = fipsd_runtime_create(&cfg); assert(rt && fipsd_runtime_start(rt) == 0);
-    assert(fipsd_netmon_start(m, rt) == 0);
+    const uint64_t period_secs = 5;
+    uint64_t started = fipsd_transport_now_ms();
+    assert(fipsd_netmon_start(m, rt, period_secs) == 0);
     assert(fipsd_netmon_native(m)); /* this smoke MUST exercise native backend */
 #if !defined(_WIN32)
     assert(fipsd_netmon_fd(m) >= 0);
@@ -130,31 +134,51 @@ static void native(void)
         fipsd_netmon_event *e = value;
         tick = e->kind == FIPSD_NETWORK_REFRESH && e->backstop; free(e);
     }
+    /* The configured period starts after the timestamp. The existing CTest
+     * timeout bounds a missing tick; arbitrary native wakes are not ticks. */
+    assert(fipsd_transport_now_ms() - started >= period_secs * 1000);
     fipsd_netmon_stop(m); fipsd_runtime_shutdown(rt); assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     fipsd_netmon_destroy(m); fipsd_runtime_destroy(rt);
-    puts("native kernel source + 1 s backstop: ok");
+    puts("native kernel source + default 5 s backstop: ok");
 }
 #if defined(_WIN32)
 /* test_node_netmon_win32.c */
 bool test_netmon_elevated(void);
 uint32_t test_netmon_loopback_address(bool add, const uint8_t ip[16], uint32_t *index);
-/* The next FIPSD_INTERFACE_ADDR_CHANGE on `index`: whether the backstop,
- * rather than a notification, found it. The backstop bounds the wait. */
-static bool next_change(fipsd_netmon *m, uint32_t index)
+/* Await the address change by notification. The deadline is only a
+ * failure watchdog, so the caller can remove the address even on failure. */
+static bool notified_change(fipsd_netmon *m, uint32_t index, const uint8_t ip[16], bool added)
 {
-    for (;;) {
-        void *value; assert(go_channel_receive(fipsd_netmon_events(m), &value) == 0);
+    uint64_t deadline = fipsd_transport_now_ms() + 10000;
+    uint64_t now;
+    while ((now = fipsd_transport_now_ms()) < deadline) {
+        void *value = NULL;
+        GoSelectCase event = {GO_SELECT_RECEIVE, fipsd_netmon_events(m), NULL, &value};
+        GoSelectResult result = go_select_timeout(&event, 1, deadline - now);
+        if (result.selected_case != 0 || !result.ok) return false;
         fipsd_netmon_event *e = value;
         bool found = e->kind == FIPSD_INTERFACE_ADDR_CHANGE && e->index == index, backstop = e->backstop;
         free(e);
-        if (found) return backstop;
+        if (!found) continue;
+        GoRefPtr ref = fipsd_netmon_snapshot(m);
+        const fipsd_network_snapshot *snapshot = ref.ptr;
+        assert(snapshot);
+        bool present = false;
+        for (size_t i = 0; i < snapshot->address_count; ++i) {
+            const fipsd_interface_address *a = &snapshot->addresses[i];
+            if (a->index == index && a->ip.width == 16 && !memcmp(a->ip.bytes, ip, 16)) {
+                present = true; break;
+            }
+        }
+        go_refptr_release(&ref);
+        if (present == added) return !backstop;
     }
+    return false;
 }
 /* nostrc-cz1sk: a real change wakes the monitor through IP Helper's
- * notifications, not the 1 s backstop. Elevated and opt-in, as the other
- * Windows privileged smokes: it adds and removes a 2001:db8::/32
- * documentation address on the loopback interface. A cycle the backstop
- * happened to see first proves nothing either way and is repeated. */
+ * notifications, not the configured backstop. Elevated and opt-in, as
+ * the other Windows privileged smokes: it adds and removes a 2001:db8::/32
+ * documentation address on the loopback interface. */
 static int change(void)
 {
     const char *opt = getenv("FIPSD_TUN_PRIVILEGED_SMOKE");
@@ -165,21 +189,22 @@ static int change(void)
     fipsd_netmon *m = fipsd_netmon_create(NULL); assert(m);
     fipsd_runtime_config cfg; fipsd_runtime_config_default(&cfg); cfg.workers = 2; cfg.handle_signals = false;
     fipsd_runtime *rt = fipsd_runtime_create(&cfg); assert(rt && fipsd_runtime_start(rt) == 0);
-    assert(fipsd_netmon_start(m, rt) == 0 && fipsd_netmon_native(m));
+    /* Longer than the 30 s CTest bound: a timer refresh cannot pass this
+     * smoke. The native scenario exercises the backstop separately. */
+    assert(fipsd_netmon_start(m, rt, 60) == 0 && fipsd_netmon_native(m));
+    /* Finish the initial read before mutating the interface: baseline
+     * discovery of the loopback interface is not an IP Helper notification. */
+    assert(round_events(m, 1, false) & (1u << FIPSD_NETWORK_REFRESH));
     uint32_t pid = (uint32_t)_getpid();
     uint8_t ip[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0xf1, 0x95, 0, 0, 0, 0,
                       (uint8_t)(pid >> 24), (uint8_t)(pid >> 16), (uint8_t)(pid >> 8), (uint8_t)pid};
     uint32_t index = 0;
-    bool added = false, removed = false;
-    for (int cycle = 0; cycle < 3 && !(added && removed); ++cycle) {
-        uint32_t code = test_netmon_loopback_address(true, ip, &index);
-        if (code) { fprintf(stderr, "CreateUnicastIpAddressEntry: %u\n", (unsigned)code); abort(); }
-        added |= !next_change(m, index);
-        code = test_netmon_loopback_address(false, ip, &index);
-        if (code) { fprintf(stderr, "DeleteUnicastIpAddressEntry: %u\n", (unsigned)code); abort(); }
-        removed |= !next_change(m, index);
-        printf("cycle %d: added by notification %d, removed by notification %d\n", cycle, added, removed);
-    }
+    uint32_t code = test_netmon_loopback_address(true, ip, &index);
+    if (code) { fprintf(stderr, "CreateUnicastIpAddressEntry: %u\n", (unsigned)code); abort(); }
+    bool added = notified_change(m, index, ip, true);
+    code = test_netmon_loopback_address(false, ip, &index);
+    if (code) { fprintf(stderr, "DeleteUnicastIpAddressEntry: %u\n", (unsigned)code); abort(); }
+    bool removed = notified_change(m, index, ip, false);
     assert(added && removed);
     fipsd_netmon_stop(m); fipsd_runtime_shutdown(rt); assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     fipsd_netmon_destroy(m); fipsd_runtime_destroy(rt);

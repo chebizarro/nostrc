@@ -62,7 +62,7 @@ typedef struct fipsd_netmon_source {
 } fipsd_netmon_source;
 typedef struct fipsd_netmon fipsd_netmon;
 fipsd_netmon *fipsd_netmon_create(const fipsd_netmon_source *);
-int fipsd_netmon_start(fipsd_netmon *, fipsd_runtime *);
+int fipsd_netmon_start(fipsd_netmon *, fipsd_runtime *, uint64_t poll_interval_secs);
 /* Prompt stop; destroys nothing. Runtime joins tracked fibers under its grace. */
 void fipsd_netmon_stop(fipsd_netmon *);
 void fipsd_netmon_destroy(fipsd_netmon *); /* after join */

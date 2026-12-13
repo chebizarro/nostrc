@@ -13,6 +13,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #if defined(_WIN32)
 #include "node/ifinfo_win32.h"
 #else
@@ -352,12 +353,14 @@ fipsd_netmon *fipsd_netmon_create(const fipsd_netmon_source *source)
     }
     return m;
 }
-int fipsd_netmon_start(fipsd_netmon *m, fipsd_runtime *rt)
+int fipsd_netmon_start(fipsd_netmon *m, fipsd_runtime *rt, uint64_t poll_interval_secs)
 {
     if (m->started) return -1;
     m->runtime = rt;
     if (!m->source.ticks) {
-        m->ticker = create_ticker(1000);
+        /* nsync_time_ms (inside libgo's ticker) takes unsigned milliseconds. */
+        if (poll_interval_secs > UINT_MAX / 1000u) return -1;
+        m->ticker = create_ticker((size_t)(poll_interval_secs ? poll_interval_secs : 1) * 1000u);
         if (!m->ticker) return -1;
     }
     /* The kernel source is registered before the monitor's first read, so a
@@ -367,13 +370,13 @@ int fipsd_netmon_start(fipsd_netmon *m, fipsd_runtime *rt)
         uint32_t error = 0;
         m->notify = fipsd_win_network_notify_start(native_wake, m, &error);
         if (!m->notify)
-            FIPSD_WARN("netmon", "network change notifications unavailable (error %u); using 1 s backstop",
+            FIPSD_WARN("netmon", "network change notifications unavailable (error %u); using configured backstop",
                        (unsigned)error);
     }
 #else
     if (!m->source.injected) m->fd = fipsd_network_socket(true);
     if (m->fd < 0 && !m->source.injected)
-        FIPSD_WARN("netmon", "kernel notification socket unavailable; using 1 s backstop");
+        FIPSD_WARN("netmon", "kernel notification socket unavailable; using configured backstop");
 #endif
     if (fipsd_runtime_spawn(rt, monitor, m) != 0) {
         stop_ticker(m->ticker); m->ticker = NULL;
@@ -385,7 +388,7 @@ int fipsd_netmon_start(fipsd_netmon *m, fipsd_runtime *rt)
     }
     m->started = true;
     if (m->fd >= 0 && fipsd_runtime_spawn(rt, kernel_reader, m) != 0)
-        FIPSD_WARN("netmon", "kernel reader spawn failed; using 1 s backstop");
+        FIPSD_WARN("netmon", "kernel reader spawn failed; using configured backstop");
     return 0;
 }
 void fipsd_netmon_stop(fipsd_netmon *m) { if (m && m->stop) go_channel_close(m->stop); }

@@ -138,6 +138,7 @@ static int invalid(void)
         "node: {path: {switch: {margin: .nan}}}",
         "node: {path: {switch: {margin: 0.9}}}",
         "node: {netmon: {poll_interval_secs: 0}}",
+        "node: {netmon: {poll_interval_secs: 4294968}}",
         "node: {netmon: {debounce_ms: 3750}}",
         "node: {native_api: {backlog: 0}}",
         "node: {native_api: {max_flows: 0}}",

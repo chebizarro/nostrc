@@ -189,7 +189,7 @@ static void actor(void)
     fipsd_watcher *w = fipsd_watcher_create(&t, &ops, &source); assert(w);
     fipsd_runtime_config cfg; fipsd_runtime_config_default(&cfg); cfg.workers = 2; cfg.handle_signals = false;
     fipsd_runtime *rt = fipsd_runtime_create(&cfg); assert(rt && !fipsd_runtime_start(rt));
-    assert(go_channel_send(reads, sample(false, 0)) == 0); assert(!fipsd_netmon_start(f.netmon, rt));
+    assert(go_channel_send(reads, sample(false, 0)) == 0); assert(!fipsd_netmon_start(f.netmon, rt, 5));
     forward(f.netmon, w);
     assert(fipsd_watcher_start(w, rt, NULL, events) == 0); /* absent is success */
     assert(!atomic_load(&f.binds));
