@@ -385,6 +385,9 @@ struct fipsd_node_handlers {
     GoSwap *snapshot;
     bool dirty;
     GoChannel *commands, *notices;
+    struct host_notice *host_notice_head, *host_notice_tail;
+    _Atomic bool host_notices_active;
+    GoChannel *host_notices_changed;
     uint64_t snapshot_generation;
     struct cache_view *cache_view; /* provider.c: the coordinate-cache section snapshots share */
     /* Native datagram API sink (handlers.h); loaded on every delivery. */

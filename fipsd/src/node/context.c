@@ -176,17 +176,22 @@ static void dispatch(void *arg)
     void *user = n->options.user;
     bool attached = n->attached;
     for (;;) {
-        void *value = NULL, *cancel = NULL;
-        /* A gated mailbox stays unread: its producers park on it, and the
-         * completions that free the gate (case 3) wake this select. */
+        void *value = NULL, *cancel = NULL, *output = NULL;
+        GoChannel *out = !s.failed && n->options.output_ready && n->options.output_sent ?
+            n->options.output_ready(user, &output) : NULL;
+        /* Gated mailboxes stay unread; crypto completions and available host
+         * output wake this select. On failure, drain transport ownership
+         * regardless of admission; no further frames enter the handlers. */
         GoSelectCase cases[] = {
             {GO_SELECT_RECEIVE, n->dispatch_stop, NULL, &cancel},
-            {GO_SELECT_RECEIVE, admits_transport(n) ? n->transport_events : NULL, NULL, &value},
+            {GO_SELECT_RECEIVE, (s.failed || admits_transport(n)) ? n->transport_events : NULL, NULL, &value},
             {GO_SELECT_RECEIVE, s.network, NULL, &value},
             {GO_SELECT_RECEIVE, s.results, NULL, &value},
             {GO_SELECT_RECEIVE, s.inbox, NULL, &value},
             {GO_SELECT_RECEIVE, admits_commands(n) ? s.commands : NULL, NULL, &value},
-            {GO_SELECT_RECEIVE, s.drain, NULL, &cancel}};
+            {GO_SELECT_RECEIVE, s.drain, NULL, &cancel},
+            {GO_SELECT_SEND, out, output, NULL},
+            {GO_SELECT_RECEIVE, n->options.output_changed, NULL, &cancel}};
         fips_instant now = c->peers.clock.now(c->peers.clock.ctx);
         /* One select multiplexes every source with the nearest stored deadline:
          * peer machines/links and the handlers' timer wheel. A failed node
@@ -197,9 +202,14 @@ static void dispatch(void *arg)
             if (w < timeout) timeout = w;
         }
         int selected;
-        if (timeout == UINT64_MAX) selected = go_select(cases, 7);
-        else selected = go_select_timeout(cases, 7, timeout).selected_case;
+        if (timeout == UINT64_MAX) selected = go_select(cases, sizeof cases / sizeof *cases);
+        else selected = go_select_timeout(cases, sizeof cases / sizeof *cases, timeout).selected_case;
         if (selected == 0) break;
+        if (selected == 8) selected = -1; /* just re-evaluate output/admission */
+        if (selected == 7) {
+            n->options.output_sent(user);
+            selected = -1;
+        }
         if (selected == 6) {
             s.drain = NULL; s.draining = true; /* closed: once */
             if (!s.failed) drain_peers(n);
