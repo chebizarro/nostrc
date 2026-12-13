@@ -35,10 +35,33 @@
 #define ONION_B ID_B ".onion"
 #define HSDIR " UNKNOWN $0101010101010101010101010101010101010101~hsdir"
 static const char *dir;
-static void *receive(GoChannel *channel)
+/* The 15 s receive watchdog names the signal it waited for, the scenario
+ * fiber's last wait, and the lane case's live state (nostrc-65sa6). */
+static _Atomic(const char *) awaiting;
+static void *within(GoChannel *channel, const char *awaited)
 {
     void *v = NULL; GoSelectCase c = {GO_SELECT_RECEIVE, channel, NULL, &v};
-    GoSelectResult r = go_select_timeout(&c, 1, 15000); assert(r.selected_case == 0); return v;
+    GoSelectResult r = go_select_timeout(&c, 1, 15000);
+    if (r.selected_case == 0) return v;
+    const char *last = atomic_load(&awaiting);
+    fflush(stdout);
+    fprintf(stderr, "test_tor: watchdog: no %s within 15 s (scenario fiber last awaited %s)\n", awaited, last ? last : "nothing");
+    stream_lanes_report(stderr);
+    abort();
+}
+/* On the scenario fiber. */
+static void *receive(GoChannel *channel, const char *awaited)
+{
+    atomic_store(&awaiting, awaited); return within(channel, awaited);
+}
+static const char *kind_name(fipsd_transport_event_kind kind)
+{
+    switch (kind) {
+    case FIPSD_TRANSPORT_CONNECTED: return "CONNECTED";
+    case FIPSD_TRANSPORT_DISCONNECTED: return "DISCONNECTED";
+    case FIPSD_TRANSPORT_PACKET: return "PACKET";
+    default: return "transport event";
+    }
 }
 static void frame(uint8_t *p, size_t n)
 {
@@ -49,7 +72,7 @@ static void frame(uint8_t *p, size_t n)
 static fipsd_transport_event *event(GoChannel *ch, fipsd_transport_event_kind kind)
 {
     for (;;) {
-        fipsd_transport_event *e = receive(ch); assert(e);
+        fipsd_transport_event *e = receive(ch, kind_name(kind)); assert(e);
         if (e->kind == kind) return e;
         assert(e->kind == FIPSD_TRANSPORT_BECAME_PRESENT || e->kind == FIPSD_TRANSPORT_CONNECTED);
         free(e);
@@ -63,7 +86,7 @@ static void drained(fipsd_transport *t)
     for (;;) {
         nsync_mu_lock(&u->mu); bool empty = !u->connections; nsync_mu_unlock(&u->mu);
         if (empty) return;
-        (void)receive(u->changed);
+        (void)receive(u->changed, "pool removal");
     }
 }
 static fips_transport_addr addr_of(const char *s)
@@ -174,7 +197,7 @@ static fips_transport_addr listener(fipsd_transport *t)
     fips_transport_addr a;
     assert(is_tor(t) ? fipsd_tor_listener_address(t, &a) : fipsd_tcp_address(t, &a)); return a;
 }
-static s5_request *request(fixture *f) { return receive(f->proxy.requests); }
+static s5_request *request(fixture *f) { return receive(f->proxy.requests, "proxy request"); }
 /* `from` sends a `len`-byte frame to `to`; `at` receives it on events `e`. */
 static fips_transport_addr deliver(fipsd_transport *from, const fips_transport_addr *to, GoChannel *e, size_t len)
 {
@@ -338,7 +361,7 @@ static void inbound(fixture *f)
 static char *expect_line(torctl_fixture *c, const char *prefix)
 {
     for (;;) {
-        char *line = receive(c->commands); assert(line);
+        char *line = receive(c->commands, "control command"); assert(line);
         assert(strncmp(line, "ADD_ONION", 9) && strncmp(line, "DEL_ONION", 9));
         if (!strncmp(line, prefix, strlen(prefix))) return line;
         free(line);
@@ -348,7 +371,7 @@ static void expect_command(torctl_fixture *c, const char *prefix) { free(expect_
 static fipsd_tor_monitoring until(fipsd_transport *t, bool (*ok)(const fipsd_tor_monitoring *))
 {
     fipsd_tor_monitoring m;
-    while (!fipsd_tor_monitoring_snapshot(t, &m) || !ok(&m)) (void)receive(fipsd_tor_monitoring_updates(t));
+    while (!fipsd_tor_monitoring_snapshot(t, &m) || !ok(&m)) (void)receive(fipsd_tor_monitoring_updates(t), "monitoring update");
     return m;
 }
 static bool half(const fipsd_tor_monitoring *m) { return m->bootstrap == 50; }
@@ -387,7 +410,7 @@ static void control(fixture *f)
     (void)until(J, half); /* every earlier line was handled */
     assert(!fipsd_tor_advertised_onion(J) && go_channel_try_receive(ready, &v) != 0);
     torctl_fixture_event(&ctl[0], "HS_DESC UPLOADED " ID_A HSDIR);
-    assert(receive(ready) == J->user && !strcmp(fipsd_tor_advertised_onion(J), ONION_A));
+    assert(receive(ready, "advert update") == J->user && !strcmp(fipsd_tor_advertised_onion(J), ONION_A));
     torctl_fixture_event(&ctl[0], "HS_DESC UPLOADED " ID_A " UNKNOWN $0202020202020202020202020202020202020202~other");
     torctl_fixture_event(&ctl[0], "STATUS_CLIENT NOTICE BOOTSTRAP PROGRESS=100 TAG=done SUMMARY=\"Done\"");
     (void)until(J, done);
@@ -443,7 +466,7 @@ static void control(fixture *f)
      * and, with no session to confirm the descriptor, latches the hostname-file
      * advert, in that order. Starting the fixture before that event let a slow
      * monitor fiber connect first and never fail. */
-    assert(receive(fipsd_tor_advert_updates(M)) == M->user && stats(M).control_errors >= 1);
+    assert(receive(fipsd_tor_advert_updates(M), "advert update") == M->user && stats(M).control_errors >= 1);
     torctl_fixture_start(&ctl[3], late);
     expect_command(&ctl[3], "GETINFO status/bootstrap-phase status/circuit-established");
     expect_command(&ctl[3], "GETINFO version");
@@ -460,14 +483,14 @@ static void control(fixture *f)
     fipsd_transport *P = fipsd_tor_create((fips_transport_id){24}, "current", &c); assert(P);
     assert(P->ops->start_async(P, f->rt, NULL, f->e[6]) == 0);
     expect_command(&ctl[4], "GETINFO hs/service/desc/id/" ID_B);
-    assert(receive(fipsd_tor_advert_updates(P)) == P->user && !strcmp(fipsd_tor_advertised_onion(P), ONION_B));
+    assert(receive(fipsd_tor_advert_updates(P), "advert update") == P->user && !strcmp(fipsd_tor_advertised_onion(P), ONION_B));
     /* A configured monitor that never gets a first session cannot confirm
      * anything: the hostname file suffices, as without a monitor (upstream). */
     char absent[512]; snprintf(absent, sizeof absent, "%s/absent.sock", dir);
     c.control_addr = absent; c.hostname_file = write_file("absent.hostname", text, (size_t)n);
     fipsd_transport *N = fipsd_tor_create((fips_transport_id){25}, "absent", &c); assert(N);
     assert(N->ops->start_async(N, f->rt, NULL, f->e[7]) == 0);
-    assert(receive(fipsd_tor_advert_updates(N)) == N->user && !strcmp(fipsd_tor_advertised_onion(N), ONION_A));
+    assert(receive(fipsd_tor_advert_updates(N), "advert update") == N->user && !strcmp(fipsd_tor_advertised_onion(N), ONION_A));
     assert(stats(N).control_errors >= 1);
     puts("advert onion: HS_DESC UPLOADED for this service only, latched once; current descriptor at subscribe; unmonitored fallback: ok");
     J->ops->stop(J); K->ops->stop(K); L->ops->stop(L); M->ops->stop(M); P->ops->stop(P); N->ops->stop(N);
@@ -483,7 +506,7 @@ static void lanes(fixture *f)
     socks5_fixture_behave(&f->proxy, S5_HOLD, 0);
     assert(t->ops->connect_async(t, &to) == 0);
     free(event(f->e[0], FIPSD_TRANSPORT_CONNECTED)); free(request(f));
-    void *held = receive(f->proxy.held);
+    void *held = receive(f->proxy.held, "proxy hold");
     stream_lanes(t, fipsd_tor_stream(t), &to, (int)((intptr_t)held - 1));
     drained(t);
     socks5_fixture_behave(&f->proxy, S5_RELAY, 0);
@@ -492,7 +515,7 @@ static void lanes(fixture *f)
 static void run(void *arg)
 {
     fixture *f = arg;
-    for (size_t i = 0; i < f->count; ++i) assert(receive(bound(f->t[i])));
+    for (size_t i = 0; i < f->count; ++i) assert(receive(bound(f->t[i]), "bound"));
     switch (f->mode) {
     case 0: dial_and_mtu(f); break;
     case 1: errors(f); break;
@@ -548,8 +571,9 @@ static void lifecycle(unsigned mode)
     for (size_t i = 0; i < f.count; ++i) assert(f.t[i]);
     fipsd_subsystem sub = {.name = "tor-test", .start = start, .stop = stop, .user = &f};
     assert(!fipsd_runtime_register(rt, &sub) && !fipsd_runtime_start(rt));
+    atomic_store(&awaiting, NULL);
     assert(fipsd_runtime_spawn(rt, run, &f) == 0);
-    void *result = receive(f.done); assert(result);
+    void *result = within(f.done, "done"); assert(result);
     fipsd_runtime_shutdown(rt); assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     fipsd_runtime_destroy(rt);
     size_t total = mode <= 1 ? 4 : mode == 2 ? 6 : mode == 4 ? 1 : 8;

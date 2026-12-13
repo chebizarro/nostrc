@@ -36,10 +36,13 @@ int main(void)
 #include "transport/tcp/internal.h"
 #include "socks5_fixture.h"
 #include "stream_lanes.h"
+/* The 15 s watchdog prints the lane case's live state, if it is running. */
 static void *receive(GoChannel *channel)
 {
     void *v = NULL; GoSelectCase c = {GO_SELECT_RECEIVE, channel, NULL, &v};
-    GoSelectResult r = go_select_timeout(&c, 1, 15000); assert(r.selected_case == 0); return v;
+    GoSelectResult r = go_select_timeout(&c, 1, 15000);
+    if (r.selected_case != 0) { fflush(stdout); stream_lanes_report(stderr); }
+    assert(r.selected_case == 0); return v;
 }
 static fipsd_transport_event *event(GoChannel *ch, fipsd_transport_event_kind kind)
 {
