@@ -159,6 +159,14 @@ if (GIO_FOUND AND ENABLE_NIP55L)
     nostr/nip55l/glib-export.h "${CMAKE_INSTALL_INCLUDEDIR}/nostr/nip55l")
   target_link_libraries(nostr_nip55l_glib PUBLIC nostr_nip55l_core PkgConfig::GIO)
   target_compile_options(nostr_nip55l_glib PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  # GCC diagnoses the callback casts emitted by gdbus-codegen. Keep -Werror
+  # and all other diagnostics on the generated file and leave the service's
+  # handwritten sources under -Wpedantic.
+  if (CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    set_source_files_properties(${GENERATED_DBUS_C} PROPERTIES COMPILE_OPTIONS "-Wno-pedantic")
+  elseif (CMAKE_C_COMPILER_ID MATCHES "Clang")
+    set_source_files_properties(${GENERATED_DBUS_C} PROPERTIES COMPILE_OPTIONS "-Wno-error=pedantic")
+  endif()
   target_include_directories(nostr_nip55l_glib PUBLIC
     $<BUILD_INTERFACE:${GENERATED_DIR}>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/nostr/nip55l>)
@@ -180,10 +188,6 @@ if (GIO_FOUND AND ENABLE_NIP55L)
   if (TARGET nostr_nip5f_core)
     target_link_libraries(nostr_nip55l_service PRIVATE nostr_nip5f_core)
     target_compile_definitions(nostr_nip55l_service PRIVATE NIP55L_HAVE_NIP5F)
-  endif()
-  # Generated gdbus code may trip -Wpedantic in some GCC versions; don't fail build on it
-  if (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-    set_source_files_properties(${GENERATED_DBUS_C} PROPERTIES COMPILE_OPTIONS "-Wno-error=pedantic")
   endif()
   target_include_directories(nostr_nip55l_service
     PUBLIC

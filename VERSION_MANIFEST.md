@@ -1,3 +1,5 @@
+nostrc-lwzr1 (wave36): build-only; no version, API, ABI or wire change. GCC suppresses pedantic diagnostics only for the generated NIP-55L D-Bus binding; handwritten code retains its warning policy.
+
 nostrc-69pyw (wave36): build-only; no version, API, ABI or wire change. Root ASan/UBSan options instrument and link first-party targets in every build type, not only Debug. Redundant per-target sanitizer flags are removed; Debug retains its effective instrumentation and optimization.
 
 Wave 35 `nostrc-n11dl`: test-only, no version change. The simulated BLE node-directed redial settles past late handshake legs; the first carrier-loss redial always uses B and still requires both nodes to clear all legs before redialling.
