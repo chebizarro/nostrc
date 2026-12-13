@@ -21,6 +21,7 @@
 #include "transport/ble/ble.h"
 #include "transport/ble/internal.h"
 #include "node/handlers/internal.h"
+#include "node/settle/table.h"
 #include "log.h"
 #include <stdatomic.h>
 
@@ -177,14 +178,91 @@ static void settled(test_node *a, test_node *b, const test_node *root)
     }
     nt_drain(a); nt_drain(b);
 }
+/* A late leg (nostrc-t94a7): a node's dial whose first msg1 went out after
+ * the node had promoted that peer by answering the peer's own msg1. A node
+ * dials on a neighbour's key claim when the peer's channel pools, and the
+ * dial starts at the transport's CONNECTED, which an already pooled channel
+ * queues at once; when the peer's msg1 is read first, the node answers it
+ * and only then sends its own msg1. Upstream
+ * 6e44e88b does the same (its pending connect sends msg1 at the next tick's
+ * poll_pending_connects, whatever was promoted since, and nothing drops a
+ * leg because its peer is held), so the leg is kept as upstream keeps it.
+ * Over one channel that keeps order, the node's msg2 reaches the peer before
+ * that msg1 (the pool holds one link per peer device address, so a node's
+ * frames to its peer arrive in the order sent, or are lost with a replaced
+ * link; a lost msg2 leaves the peer a leg that is not late, still waited
+ * for), so the peer holds the node, heard, when the msg1 arrives, and
+ * refuses it and every resend (the restart gate's Heard refusal while frames
+ * flow; the link is too young to rekey within the leg's life). The leg can
+ * never draw a msg2 or move the link, and is reaped at its handshake
+ * deadline with nothing announced (nostrc-hllw3). So the discovery phases
+ * after which no step reads the legs (steps 1 and 7: step 5 starts with a
+ * disconnect, which ends every leg) are settled once each node's remaining
+ * legs are all late, rather than waiting the deadline out; any other leg is
+ * still waited for. Step 6 reads the legs step 5 leaves, so step 5 and step
+ * 6 keep the zero-leg wait.
+ * Read on the node's dispatcher at each convergence barrier, as the
+ * snapshot that follows the barrier is published. */
+typedef struct leg_audit { handlers *node; atomic_size_t legs, late; } leg_audit;
+static leg_audit audits[2];
+static void audit_legs(void *unused, handlers *h, const char *name)
+{
+    (void)unused;
+    leg_audit *audit = NULL;
+    for (size_t i = 0; i < 2 && !audit; ++i) if (audits[i].node == h) audit = &audits[i];
+    if (!audit || strcmp(name, "path_show")) return;
+    const fips_settle_table *table = hs_settle_view(h);
+    fips_duration timeout = fips_duration_from_millis(h->cfg.timing.handshake_timeout_ms);
+    size_t legs = 0, late = 0;
+    for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
+        const pending_leg *leg = &h->legs[i];
+        if (!leg->used) continue;
+        ++legs;
+        const peer_rec *rec = hs_rec_find(h, &leg->expected.node_addr);
+        const fips_settle_leg *dial = leg->hs_live && table ?
+            fips_settle_leg_get(fips_settle_table_legs(table), leg->link.value) : NULL;
+        /* The core set the leg's deadline a handshake timeout after its
+         * msg1; strictly later than the peer's install is a late msg1. */
+        if (rec && dial && rec->established_at.ops &&
+            dial->deadline.ops->compare(dial->deadline, fips_deadline(rec->established_at, timeout)) > 0)
+            ++late;
+    }
+    atomic_store(&audit->legs, legs); atomic_store(&audit->late, late);
+}
+typedef struct late_settle { nt_pair_state pair; leg_audit *audit; } late_settle;
+static bool late_settled_view(const fipsd_control_snapshot *s, const void *arg)
+{
+    const late_settle *want = arg;
+    size_t legs = atomic_load(&want->audit->legs), late = atomic_load(&want->audit->late);
+    return legs == late && s->connections_count == late && nt_pair_converged(s, &want->pair);
+}
+/* settled(), with late legs kept. */
+static void settled_past_late_legs(test_node *a, test_node *b, const test_node *root, const char *phase)
+{
+    audits[0] = (leg_audit){.node = (handlers *)a->h}; audits[1] = (leg_audit){.node = (handlers *)b->h};
+    fipsd_test_control_hook = audit_legs;
+    for (size_t i = 0; i < 2; ++i) {
+        test_node *n = i ? b : a;
+        late_settle want = {{.root = root, .is_root = n == root}, &audits[i]};
+        assert(nt_await_converged(n, late_settled_view, &want, nt_ms() + NT_WAIT_MS));
+    }
+    fipsd_test_control_hook = NULL;
+    size_t late_a = atomic_load(&audits[0].late), late_b = atomic_load(&audits[1].late);
+    if (late_a || late_b)
+        printf("ble %s: late legs kept beside the link A=%zu B=%zu (reaped at the handshake deadline)\n",
+               phase, late_a, late_b);
+    fflush(stdout);
+    nt_drain(a); nt_drain(b);
+}
 /* Attribute slow convergence to the actual scenario phase. A healthy
  * link can coexist with a crossing IK leg until its own msg2 or timeout. */
-static void discovery_settled(test_node *a, test_node *b, const test_node *root, const char *phase)
+static void discovery_settled(test_node *a, test_node *b, const test_node *root, const char *phase, bool late_ok)
 {
     const bool debug = getenv("FIPSD_TEST_DEBUG") != NULL;
     uint64_t started = nt_ms();
     if (debug) fprintf(stderr, "BLE discovery: waiting for %s convergence\n", phase);
-    settled(a, b, root);
+    if (late_ok) settled_past_late_legs(a, b, root, phase);
+    else settled(a, b, root);
     if (debug) fprintf(stderr, "BLE discovery: %s converged in %llu ms\n",
                        phase, (unsigned long long)(nt_ms() - started));
 }
@@ -252,7 +330,7 @@ static void discovery_proof(void)
     assert(!e->is_root && e->depth == 1 && !memcmp(e->root.bytes, root->identity.node_addr.bytes, 16));
     free(at_leaf[0].notice); free(at_leaf[1].notice); free(at_root[0].notice);
     assert(fipsd_ble_is_verified(a.transport, b.addr) == 1 && fipsd_ble_is_verified(b.transport, a.addr) == 1);
-    discovery_settled(&a, &b, root, "initial discovery");
+    discovery_settled(&a, &b, root, "initial discovery", true);
     fipsd_ble_radio_set_refuse(rb, false);
     /* 3. XK session and datagrams both ways. */
     assert(fipsd_node_handlers_send(a.h, &b.identity.node_addr, 1000, 2000, (const uint8_t *)"hello from a", 13) == 0);
@@ -286,7 +364,7 @@ static void discovery_proof(void)
     links_down(&a, &b);
     assert(fipsd_node_handlers_connect(a.h, &b.identity, (fips_transport_id){1}, b.addr) == 0);
     links_up(&a, &b);
-    discovery_settled(&a, &b, root, "node-directed redial");
+    discovery_settled(&a, &b, root, "node-directed redial", false);
     datagram(&a, &b, 1000, 2000, "after the redial");
     /* 6. The link dies under both nodes, twice: the redial after the first loss
      * crosses the dial A's transport makes on rediscovery, and the second loss
@@ -316,19 +394,21 @@ static void discovery_proof(void)
                held_a, held_b, redialer->name, (unsigned long long)recovered, (unsigned long long)hcfg.timing.handshake_timeout_ms);
         assert(recovered < budget);
     }
-    discovery_settled(&a, &b, root, "carrier loss and redial");
+    discovery_settled(&a, &b, root, "carrier loss and redial", false);
     datagram(&b, &a, 2000, 1000, "after the link loss");
     /* 7. Adapter power cycle: absent, every link lost; present again, the
      * transport relistens, readvertises and rescans, and discovery alone
      * brings the link back. As at step 1, only B's channels join the pair
      * (its probe, or its node's reconnect), so the crossing settles at its
-     * msg2s. */
+     * msg2s, or, where a node answered the other's msg1 before its own dial
+     * sent one, that dial is a late leg kept beside the link
+     * (settled_past_late_legs). */
     fipsd_ble_radio_set_adapter(ra, true, false);
     links_down(&a, &b);
     fipsd_ble_radio_set_refuse(rb, true);
     fipsd_ble_radio_set_adapter(ra, true, true);
     links_up(&a, &b);
-    discovery_settled(&a, &b, root, "adapter power cycle");
+    discovery_settled(&a, &b, root, "adapter power cycle", true);
     fipsd_ble_radio_set_refuse(rb, false);
     datagram(&a, &b, 1000, 2000, "after the power cycle");
     assert(fipsd_ble_radio_stats_read(ra).listens == 2 && fipsd_ble_radio_stats_read(rb).listens == 1);
