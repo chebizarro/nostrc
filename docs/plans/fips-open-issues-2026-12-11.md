@@ -253,3 +253,21 @@ work can go to Codex.
   - macOS: ASan and TSan 296/296, `fips-diff` 18/18, the repeat set ×10 under both (57/57), soak passed (658 s).
   - Linux: GCC `-Werror` 292/292 with 0 warnings, the set ×20 (55/55), privileged netns interop passed.
   - Windows ARM64: 0 warnings, 180/180, ustack/FipsNode/IPv6/TCP/netmon ×30 (33/33).
+
+**Wave 35 (merged at 4a1c31ead):**
+- **Mixed-mode loss, `9q3af`:** nothing was lost inside fipsd. Frames left and arrived in order. The cause was netem delay on the test namespace's loopback: the kernel spread one flow across several CPUs' receive queues, so it arrived reordered. Both TCP ends run Reno without SACK, so the reordering looked like loss.
+  - `mixed_tun_interop.sh` now steers the loopback's receive work to CPU 0, as a real card's RSS would, and checks that the setting took. `REORDER=1` keeps the old behaviour as a stress mode. `STATS_DIR`/`PCAP` and `mixed_stats.py` report late and missing frames per link and holes per flow.
+  - At 25 ms, kernel retransmits went from a median of 118 to 1 (the SYN), and median run time went from 4.29/7.49 s to 3.27/5.00 s (kernel/embedded).
+  - Six fipsd drop counters that were counted but never reported (`send_failed`, `backpressure`, `stale`, `frames_dropped`, `decrypt_failed`, `replay`) are now logged at the first drop and at every doubling.
+- **Paths:**
+  - `7kojg`: a control `connect` naming an address of a live peer now gets upstream's `connect_candidate` reply, and with multipath on, the address is held as a Request path candidate. fipsd is now 0.2.0, unreleased, because the control reply changed; no ABI or wire change.
+  - `n11dl`: BLE step 5 settles past late legs. Step 6 no longer assumes step 5 left no legs. Slow step-5 waits went from 3/600 to 0.
+- **Tor and the build:**
+  - `65sa6`: the stream-lane fixture now makes the writer park deterministically, by never reading the far end first. It was a test bug; under load the pass rate went from 17/40 to 40/40. The watchdog now names the signal it was waiting for.
+  - `85vxz`: `-DGO_ENABLE_TSAN=ON` now instruments the whole workspace in every build type. Before, non-Debug TSan builds instrumented only nsync.
+- **Found at integration:** ASan/UBSan have the same problem without a Debug build type, filed as `69pyw` (P2); the gates use Debug, so they are unaffected. `VERSION_MANIFEST.md` conflicted at each merge; every entry was kept. The soak now runs separately, to stay under the 2-hour background limit.
+- **New beads:** `69pyw`, `6onh5` (UDP EAGAIN drops where upstream retries), `ywdqs` (Reno without SACK can't absorb reordering), `ingdr`, `lwzr1` and `o6g67`.
+- **Integrated gates:**
+  - macOS: ASan and TSan 297/297, `fips-diff` 18/18, the repeat set ×10 under both (66/66), soak passed (660 s).
+  - Linux: GCC `-Werror` 293/293 with 0 warnings, the set ×20 (64/64), privileged netns interop passed.
+  - Windows ARM64: 0 warnings, 180/180, ustack/FipsNode/IPv6/TCP/netmon/stats ×30 (35/35).
