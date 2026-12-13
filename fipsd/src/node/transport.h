@@ -10,6 +10,11 @@ typedef enum fipsd_transport_state {
     FIPSD_TRANSPORT_STOPPED, FIPSD_TRANSPORT_ABSENT,
     FIPSD_TRANSPORT_BOUND, FIPSD_TRANSPORT_FAILED
 } fipsd_transport_state;
+/* Upstream ConnectionState: what a dial to an address finds now. */
+typedef enum fipsd_transport_connection {
+    FIPSD_TRANSPORT_CONN_NONE, FIPSD_TRANSPORT_CONN_CONNECTING,
+    FIPSD_TRANSPORT_CONN_CONNECTED, FIPSD_TRANSPORT_CONN_FAILED
+} fipsd_transport_connection;
 typedef enum fipsd_transport_event_kind {
     FIPSD_TRANSPORT_PACKET, FIPSD_TRANSPORT_DISCOVERED,
     FIPSD_TRANSPORT_CONNECTED, FIPSD_TRANSPORT_DISCONNECTED,
@@ -127,6 +132,12 @@ typedef struct fipsd_transport_ops {
      * transport owes one SEND_READY event on the node's events channel once
      * it has room again. Never parks. NULL: always ready. */
     bool (*send_ready)(fipsd_transport *);
+    /* Optional, dispatcher-only (upstream Transport::connection_state, which
+     * the node's pending connects poll): the address's state now. The node
+     * asks on each CONNECTED or DISCONNECTED for a dial's address, since a
+     * queued event may be an older link's, read after this dial began
+     * (nostrc-dyelh). Never parks. NULL: the event is taken as it stands. */
+    fipsd_transport_connection (*connection_state)(fipsd_transport *, const fips_transport_addr *);
 } fipsd_transport_ops;
 struct fipsd_transport {
     const fipsd_transport_ops *ops;

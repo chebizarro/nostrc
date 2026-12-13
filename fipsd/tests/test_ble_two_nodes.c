@@ -645,6 +645,40 @@ static void challenger_refused(void)
          "verified link and session untouched: ok");
 }
 
+/* A dial leg goes by its address's state, not by whatever event it reads next (nostrc-dyelh). A link the
+ * address had before leaves its DISCONNECTED queued; read after the node's dial has joined a dial still on
+ * the air, it says nothing of that dial, which then connects and carries the node's handshake. */
+static void stale_disconnect(void)
+{
+    duo d; duo_up(&d, false);
+    test_node *x = &d.x, *y = &d.y;
+    tally tx = {.only = &y->identity.node_addr}, ty = {.only = &x->identity.node_addr};
+    /* Link lost and no leg left: nothing redials until the test does. */
+    const uint64_t lost = nt_ms();
+    assert(fipsd_ble_radio_drop_links(d.ry) >= 1);
+    assert(nt_await_converged(x, unlinked_view, NULL, lost + NT_WAIT_MS) && nt_await_converged(y, unlinked_view, NULL, lost + NT_WAIT_MS));
+    nt_drain(x); nt_drain(y);
+    /* X's node dials Y and its transport's dial waits on the air: the command barrier puts the leg on it. */
+    fipsd_ble_radio_set_hold(d.rx, true);
+    assert(fipsd_node_handlers_connect(x->h, &y->identity, (fips_transport_id){1}, y->addr) == 0);
+    assert(legs_of(x) == 1);
+    /* The old link's DISCONNECTED, read now: queued ahead of the dial's own outcome, as the transport's events are. */
+    ble_instance *ux = x->transport->user;
+    assert(fipsd_transport_emit(ux->events, ux->root, ux->stop, FIPSD_TRANSPORT_DISCONNECTED, ux->transport.id, y->addr, NULL, 0) == 0);
+    fipsd_ble_radio_set_hold(d.rx, false);
+    fipsd_node_notice *e = await_tallied(x, &tx, FIPSD_NOTICE_LINK_UP, &y->identity.node_addr); assert(e); free(e);
+    e = await_tallied(y, &ty, FIPSD_NOTICE_LINK_UP, &x->identity.node_addr); assert(e); free(e);
+    assert(!tx.handshake_failed && !ty.handshake_failed);
+    ble_instance *uy = y->transport->user;
+    nsync_mu_lock(&uy->mu); const ble_link *l = ble_pool_get(&uy->pool, x->addr); bool x_dialled = l && !l->outbound; nsync_mu_unlock(&uy->mu);
+    assert(x_dialled); /* the link is the dial the leg was waiting on */
+    settled(x, y, x);
+    datagram(x, y, 1000, 2000, "after the stale disconnect");
+    duo_down(&d);
+    puts("ble two nodes stale disconnect: a dial leg kept its dial through an older link's queued DISCONNECTED, "
+         "and the dial carried its handshake: ok");
+}
+
 int main(void)
 {
     (void)nt_init; (void)nt_destroy; /* the shared harness's loopback constructors are not used here */
@@ -653,6 +687,7 @@ int main(void)
     discovery_proof();
     challenger_promoted();
     challenger_refused();
+    stale_disconnect();
     if (test_log) { fipsd_log_set_default(NULL); fipsd_log_destroy(test_log); }
     return 0;
 }

@@ -980,6 +980,25 @@ static int connect_async(fipsd_transport *t, const fips_transport_addr *to)
     if (failures) FIPSD_DEBUG(MOD, "%s: dial backing off after %u failed dial(s)", u->name, (unsigned)failures);
     return rc;
 }
+/* Upstream connection_state_sync, for the node's dial legs: a link holds the
+ * address, a dial to it is in flight, or the last dial failed and the next is
+ * held off. Each event a dial leg reads is checked against this, because the
+ * DISCONNECTED of a link the address had before is queued ahead of a later
+ * dial's outcome (nostrc-dyelh). */
+static fipsd_transport_connection connection_state(fipsd_transport *t, const fips_transport_addr *a)
+{
+    ble_instance *u = t->user;
+    fipsd_ble_peer p; fips_transport_addr canonical;
+    if (!fipsd_ble_peer_from_addr(a, &p) || !fipsd_ble_peer_to_addr(&p, &canonical)) return FIPSD_TRANSPORT_CONN_NONE;
+    uint64_t now = ble_now();
+    nsync_mu_lock(&u->mu);
+    fipsd_transport_connection s = ble_pool_get(&u->pool, &canonical) ? FIPSD_TRANSPORT_CONN_CONNECTED : FIPSD_TRANSPORT_CONN_NONE;
+    for (ble_dial *d = u->dials; d && s == FIPSD_TRANSPORT_CONN_NONE; d = d->next)
+        if (!d->abandoned && fips_transport_addr_equal(&d->addr, &canonical)) s = FIPSD_TRANSPORT_CONN_CONNECTING;
+    if (s == FIPSD_TRANSPORT_CONN_NONE && ble_dial_backoff_waiting(&u->dial_backoff, &p, now)) s = FIPSD_TRANSPORT_CONN_FAILED;
+    nsync_mu_unlock(&u->mu);
+    return s;
+}
 static void close_connection(fipsd_transport *t, const fips_transport_addr *to)
 {
     ble_instance *u = t->user;
@@ -1052,7 +1071,7 @@ static const fipsd_transport_ops ops = {.start_async = start_async, .stop = stop
     .state = fipsd_transport_shared_state, .mtu = mtu, .send = send_frame, .discover = discover,
     .connect_async = connect_async, .close_connection = close_connection, .network_changed = network_changed,
     .peer_link = peer_link, .close_unproven = fipsd_ble_close_unproven,
-    .replaces_verified = fipsd_ble_replaces_verified};
+    .replaces_verified = fipsd_ble_replaces_verified, .connection_state = connection_state};
 
 /* ---- construction ------------------------------------------------------------- */
 void fipsd_ble_config_default(fipsd_ble_config *c)
