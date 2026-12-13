@@ -809,6 +809,7 @@ static void stack_fiber(void *arg)
         restore_rto_order(st);
         check_orphans(st);
         atomic_store_explicit(&st->retransmits, fipsd_lwip_retransmits - st->rexmit_base, memory_order_relaxed);
+        atomic_store_explicit(&st->oow_acks, fipsd_lwip_oow_acks - st->oow_base, memory_order_relaxed);
         if (st->quiesce && quiesced(st)) {
             USTACK_COUNT(st, quiesced);
             ustack_req_reply(st->quiesce, 0, GOF_INVALID_SOCKET);
@@ -845,6 +846,7 @@ static int sub_start(fipsd_subsystem *self, fipsd_runtime *rt)
     st->started = true;
     st->rt = rt;
     st->rexmit_base = fipsd_lwip_retransmits;
+    st->oow_base = fipsd_lwip_oow_acks;
     fipsd_lwip_tcp_input_hook = on_tcp_input;
     size_t up = 0;
     for (size_t i = 0; i < st->npipes; ++i) {

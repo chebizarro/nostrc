@@ -44,15 +44,26 @@ int fipsd_lwip_isn_rekey(void);
  *    sent then never hears lwIP's ACKs, so its own sender stalls, its reader
  *    with it, and the window never opens (the mixed TUN run at 1% loss; Linux
  *    also drops lwIP's 1-byte window probes while its receive queue holds
- *    data).
+ *    data). The peer's window arrives in units of 1 << snd_scale, so the
+ *    edge lwIP sees can be short of the real one by less than a unit: past
+ *    it by less than that, snd_nxt stands, as in Linux (nostrc-0fqh4).
  * Written by lwIP's caller only: the ustack's stack fiber. */
 uint32_t *fipsd_lwip_tcp_out_opts(const struct pbuf *p, struct tcp_hdr *hdr, const struct tcp_pcb *pcb, uint32_t *opts);
 extern uint64_t fipsd_lwip_retransmits;
 extern _Bool fipsd_lwip_out_rexmit;
 /* LWIP_HOOK_TCP_INPACKET_PCB, before lwIP processes each TCP segment that
  * found a PCB (a listener's too; hdr's sequence number already in host
- * order, p holding only the segment's data). It lets the segment through (0)
- * after three things:
+ * order, p holding only the segment's data). A bare ACK (no data, SYN, FIN
+ * or RST) in a synchronized state that RFC 9293 3.10.7.4 finds unacceptable,
+ * a sequence number outside RCV.NXT up to the window's right edge (the edge
+ * included, as BSD and Linux take it, which covers a zero window), it drops
+ * (non-zero) before lwIP reads its ACK field, and counts in
+ * fipsd_lwip_oow_acks (nostrc-0fqh4). lwIP processes that field first and
+ * counted such an ACK as a duplicate: two window-limited lwIP ends answered
+ * each other's ACKs and tripped spurious fast retransmits. The reply RFC 9293
+ * asks for goes at most every 500 ms per connection (Linux's
+ * tcp_invalid_ratelimit; the PCB's ext arg holds the time). Any other segment
+ * it lets through (0) after three things:
  *  - A data segment that starts at rcv_nxt while out-of-order data is queued
  *    fills (part of) a gap, which RFC 5681 4.2 acknowledges at once. lwIP's
  *    tcp_ack() delays that ACK unless one is already owed, so the sender's
@@ -70,5 +81,6 @@ extern _Bool fipsd_lwip_out_rexmit;
  *    to note a connection entering fast recovery (NewReno, nostrc-o2xea).
  * Set and called on the stack fiber only. */
 extern void (*fipsd_lwip_tcp_input_hook)(struct tcp_pcb *pcb);
+extern uint64_t fipsd_lwip_oow_acks;
 int fipsd_lwip_tcp_inpacket(struct tcp_pcb *pcb, const struct tcp_hdr *hdr, const struct pbuf *p);
 #endif

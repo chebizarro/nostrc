@@ -109,7 +109,7 @@ typedef struct ustack_if {
 
 #define USTACK_COUNTERS(X) X(frames_in) X(frames_out) X(out_full) X(out_closed) X(out_errors) X(in_errors) \
     X(connects) X(connected) X(connect_failed) X(accepted) X(accept_dropped) X(resets) X(aborts) X(streams) X(quiesced) \
-    X(quiesce_expired) X(retransmits) X(partial_acks) X(rto_reorders)
+    X(quiesce_expired) X(retransmits) X(partial_acks) X(rto_reorders) X(oow_acks)
 
 struct fipsd_ustack {
     fipsd_subsystem sub;
@@ -130,6 +130,7 @@ struct fipsd_ustack {
     uint32_t ticks;                 /* lwIP's slow timer count at the last orphan check */
     unsigned resume_turn;           /* rotates which PCB resumes first after a full pipe */
     uint64_t rexmit_base;           /* fipsd_lwip_retransmits at start (lwIP's count is per process) */
+    uint64_t oow_base;              /* fipsd_lwip_oow_acks at start, likewise */
 #define USTACK_COUNTER_FIELD(name) _Atomic uint64_t name;
     USTACK_COUNTERS(USTACK_COUNTER_FIELD)
 #undef USTACK_COUNTER_FIELD

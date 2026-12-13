@@ -1,14 +1,16 @@
-# lwIP 2.2.1 (BSD-3-Clause), vendored verbatim under third_party/lwip, as the
+# lwIP 2.2.1 (BSD-3-Clause), vendored under third_party/lwip, as the
 # userspace TCP/IP stack for the embedded FIPS node (nostrc-n64iq.2; design
-# docs/designs/fips-embedded-ipv6-spike-2026-12-11.md). fipsd's configuration
-# and port live next to this file:
+# docs/designs/fips-embedded-ipv6-spike-2026-12-11.md). Verbatim but for one
+# change marked "fipsd (nostrc-0fqh4)" in src/core/tcp_in.c (tcp_receive's
+# window test for a zero-length segment; the design doc says why): carry it
+# over when updating lwIP. fipsd's configuration and port live next to this file:
 #   port/fipsd_lwipopts.h    IPv6 + TCP only, raw API, NO_SYS=1
 #   port/arch/cc.h           compiler/platform glue
 #   port/fipsd_lwip_port.c   sys_now() and the random source lwIP asks its host for
 #   port/fipsd_lwip_prefix.h every external lwIP symbol renamed fipsd_lwip_*, so
 #                            the archive links next to fipsd_lib (its own tcp_*
 #                            names) and inside host programs
-#   port/fipsd_lwip_hooks.h  the source-address route hook (one netif per pipe)
+#   port/fipsd_lwip_hooks.h  the hooks: source-address route, ISNs, TCP in/out
 # Linked into fipsd_lib for the userspace TCP stack (src/ustack); only its
 # stack.c includes lwIP headers. FipsdLwipSymbolPrefixTest fails when an lwIP
 # global escapes the prefix. To regenerate the list after an lwIP update:
