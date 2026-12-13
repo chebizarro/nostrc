@@ -17,6 +17,13 @@
 #include "lwip/tcp.h"
 #include "lwip/priv/tcp_priv.h"
 
+/* tcp_init's seed for tcp_new_port() (fipsd_lwipopts.h, nostrc-4zmkn): in range, never its end. */
+_Static_assert(TCP_ENSURE_LOCAL_PORT_RANGE(0xffffffffu) < TCP_LOCAL_PORT_RANGE_END &&
+               TCP_ENSURE_LOCAL_PORT_RANGE(0x3fffu) < TCP_LOCAL_PORT_RANGE_END &&
+               TCP_ENSURE_LOCAL_PORT_RANGE(0x3ffeu) == TCP_LOCAL_PORT_RANGE_END - 1 &&
+               TCP_ENSURE_LOCAL_PORT_RANGE(0u) == TCP_LOCAL_PORT_RANGE_START,
+               "the ephemeral port seed must stay below TCP_LOCAL_PORT_RANGE_END");
+
 u32_t sys_now(void)
 {
 #ifdef _WIN32

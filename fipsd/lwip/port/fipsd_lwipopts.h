@@ -49,6 +49,15 @@
 #define TCP_SND_BUF                 (64 * TCP_MSS)
 #define TCP_SND_QUEUELEN            (4 * TCP_SND_BUF / TCP_MSS)
 #define TCP_LISTEN_BACKLOG          1
+/* lwIP's ephemeral ports (49152-65535), seeded from LWIP_RAND, but never at
+ * the range's end: tcp_new_port() increments before it compares with the end,
+ * so a seed of 0xffff wrapped to port 0, which tcp_bind refused (ERR_BUF: an
+ * EADDRINUSE listen or a failed connect in 1 process of 16384; nostrc-4zmkn).
+ * fipsd_lwip_port.c checks it at compile time. */
+#define TCP_LOCAL_PORT_RANGE_START  0xc000
+#define TCP_LOCAL_PORT_RANGE_END    0xffff
+#define TCP_ENSURE_LOCAL_PORT_RANGE(port) \
+    ((u16_t)(TCP_LOCAL_PORT_RANGE_START + (u32_t)(port) % (u32_t)(TCP_LOCAL_PORT_RANGE_END - TCP_LOCAL_PORT_RANGE_START)))
 #define MEMP_NUM_TCP_SEG            512
 #define LWIP_WND_SCALE              1
 #define TCP_RCV_SCALE               2   /* windows up to 256 KiB */
