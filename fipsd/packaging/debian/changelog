@@ -1,3 +1,10 @@
+fipsd (0.2.0-1) unstable; urgency=medium
+
+  * Match upstream's control connect reply for live peers and offer the
+    requested address to the multipath state machine when enabled.
+
+ -- Biz <chebizarro@protonmail.com>  Sun, 13 Dec 2026 06:00:00 +0000
+
 fipsd (0.1.1-1) unstable; urgency=medium
 
   * fips.yaml.example: the commented peer example uses the schema the daemon

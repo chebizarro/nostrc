@@ -332,6 +332,30 @@ static bool link_is_live(handlers *h, const peer_rec *rec, fips_instant now)
     uint64_t stale_after = h->cfg.timing.heartbeat_ms > 1000 ? h->cfg.timing.heartbeat_ms : 1000;
     return idle <= stale_after;
 }
+static void request_candidate(handlers *h, peer_rec *rec, fips_transport_id transport,
+                              const fips_transport_addr *addr)
+{
+    fips_path_input in = {.kind = FIPS_PATH_INPUT_Candidate, .to = {transport, *addr}, .as.source = FIPS_PATH_Request};
+    step(h, rec, &in);
+}
+/* A live link never needs a new handshake. Each request reoffers its pair,
+ * including a candidate previously given up on. Only an already capable
+ * peer gets the candidate-specific reply, and only for a pair not yet a path. */
+bool hs_path_connect_live(handlers *h, const fips_node_addr *peer, fips_transport_id transport,
+                          const fips_transport_addr *addr, bool *new_path)
+{
+    peer_rec *rec = hs_rec_find(h, peer);
+    *new_path = false;
+    if (!rec || !link_is_live(h, rec, hs_now(h))) return false;
+    if (addr && h->cfg.path_enabled && rec->path_live) {
+        /* Upstream reports capability and whether the pair was a path
+         * before submitting the candidate, not the admission outcome. */
+        *new_path = rec->path->capable &&
+            fips_path_set_classify(&rec->path->set, transport, addr).kind == FIPS_PATH_MatchNone;
+        request_candidate(h, rec, transport, addr);
+    }
+    return true;
+}
 /* Upstream hold_lost_dial (handlers/timeout.rs): a dial to `peer` at
  * (transport, addr) timed out. If the peer came up meanwhile on another link
  * (a dial that raced a sibling and lost, typically because the peer answered
@@ -353,8 +377,7 @@ void hs_path_hold_lost_dial(handlers *h, const fips_node_addr *peer, fips_transp
         hs_path_intake(h, peer, FIPSD_PATH_FEED_MDNS, transport, addr);
         return;
     }
-    fips_path_input in = {.kind = FIPS_PATH_INPUT_Candidate, .to = {transport, *addr}, .as.source = FIPS_PATH_Request};
-    step(h, rec, &in);
+    request_candidate(h, rec, transport, addr);
 }
 static const char *state_name(fips_path_state s)
 { return s == FIPS_PATH_Probing ? "probing" : s == FIPS_PATH_Live ? "live" : s == FIPS_PATH_Suspect ? "suspect" : "dead"; }
