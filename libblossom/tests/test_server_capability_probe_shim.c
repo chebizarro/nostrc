@@ -28,24 +28,21 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "nostrc-test-loopback.h"
 #include "blossom/client.h"
 #include "blossom/shim.h"
 #include "blossom/capability.h"
 #include <blossom/types.h>
 #include <nostr/bud02/auth.h>
 
-#include <arpa/inet.h>
 #include <assert.h>
-#include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/types.h>
-#include <unistd.h>
 
 /* ------------------------------------------------------------------ *
  * Tiny programmable HTTP stub                                        *
@@ -57,7 +54,7 @@ typedef struct {
     int    status_codes[STUB_MAX_RECORDS];
     size_t n_codes;
 
-    int    listen_fd;
+    TestSocket    listen_fd;
     int    port;
     pthread_t thr;
     atomic_int stop;
@@ -80,7 +77,7 @@ static void stub_init(stub_t *s)
     atomic_init(&s->put_count, 0);
     atomic_init(&s->head_count, 0);
     atomic_init(&s->delete_count, 0);
-    s->listen_fd = -1;
+    s->listen_fd = TEST_SOCKET_INVALID;
 }
 
 static void stub_free_records(stub_t *s)
@@ -93,7 +90,7 @@ static void stub_free_records(stub_t *s)
 }
 
 /* Read a full HTTP request off `fd` (headers + body). */
-static ssize_t stub_read_request(int fd, char *buf, size_t cap)
+static ssize_t stub_read_request(TestSocket fd, char *buf, size_t cap)
 {
     size_t total = 0;
     size_t content_length = 0;
@@ -107,7 +104,7 @@ static ssize_t stub_read_request(int fd, char *buf, size_t cap)
             char *end = strstr(buf, "\r\n\r\n");
             if (end) {
                 have_hdr_end = 1;
-                char *cl = strcasestr(buf, "\r\ncontent-length:");
+                char *cl = nostrc_test_find_header(buf, "\r\ncontent-length:");
                 if (cl) {
                     cl += strlen("\r\ncontent-length:");
                     while (*cl == ' ') cl++;
@@ -129,19 +126,22 @@ static ssize_t stub_read_request(int fd, char *buf, size_t cap)
 static void *stub_thread(void *arg)
 {
     stub_t *s = (stub_t *)arg;
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#endif
 
     while (!atomic_load(&s->stop)) {
         struct sockaddr_in cli;
-        socklen_t cl = sizeof(cli);
-        int fd = accept(s->listen_fd, (struct sockaddr *)&cli, &cl);
-        if (fd < 0) {
-            if (atomic_load(&s->stop)) break;
-            continue;
+        TestSocklen cl = sizeof(cli);
+        TestSocket fd = accept(s->listen_fd, (struct sockaddr *)&cli, &cl);
+        assert(fd != TEST_SOCKET_INVALID);
+        if (atomic_load(&s->stop)) {
+            test_socket_close(fd);
+            break;
         }
         char buf[64 * 1024];
         ssize_t n = stub_read_request(fd, buf, sizeof buf);
-        if (n <= 0) { close(fd); continue; }
+        if (n <= 0) { test_socket_close(fd); continue; }
         buf[n < (ssize_t)sizeof(buf) ? n : (ssize_t)sizeof(buf) - 1] = '\0';
 
         char method[16] = {0}, path[256] = {0};
@@ -153,7 +153,7 @@ static void *stub_thread(void *arg)
             idx = atomic_fetch_add(&s->put_count, 1);
             if (idx < STUB_MAX_RECORDS) {
                 /* Content-Type header. */
-                char *ct = strcasestr(buf, "\r\ncontent-type:");
+                char *ct = nostrc_test_find_header(buf, "\r\ncontent-type:");
                 if (ct) {
                     ct += strlen("\r\ncontent-type:");
                     while (*ct == ' ') ct++;
@@ -203,7 +203,7 @@ static void *stub_thread(void *arg)
             "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             status, reason);
         send(fd, resp, (size_t)rn, 0);
-        close(fd);
+        test_socket_close(fd);
     }
     return NULL;
 }
@@ -211,28 +211,25 @@ static void *stub_thread(void *arg)
 static void stub_start(stub_t *s)
 {
     s->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    assert(s->listen_fd >= 0);
-    int one = 1;
-    setsockopt(s->listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    assert(s->listen_fd != TEST_SOCKET_INVALID);
     struct sockaddr_in sa = {0};
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     sa.sin_port = 0;
     assert(bind(s->listen_fd, (struct sockaddr *)&sa, sizeof sa) == 0);
-    socklen_t sl = sizeof sa;
+    TestSocklen sl = sizeof sa;
     assert(getsockname(s->listen_fd, (struct sockaddr *)&sa, &sl) == 0);
     s->port = ntohs(sa.sin_port);
     assert(listen(s->listen_fd, 32) == 0);
-    struct timeval tv = { .tv_sec = 0, .tv_usec = 200 * 1000 };
-    setsockopt(s->listen_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     assert(pthread_create(&s->thr, NULL, stub_thread, s) == 0);
 }
 
 static void stub_stop(stub_t *s)
 {
     atomic_store(&s->stop, 1);
-    if (s->listen_fd >= 0) { shutdown(s->listen_fd, SHUT_RDWR); close(s->listen_fd); s->listen_fd = -1; }
-    pthread_join(s->thr, NULL);
+    assert(nostrc_test_wake_listener((unsigned short)s->port) == 0);
+    assert(pthread_join(s->thr, NULL) == 0);
+    test_socket_close(s->listen_fd);
     stub_free_records(s);
 }
 
@@ -409,6 +406,7 @@ static void test_probe_extension_budget(void)
 
 int main(void)
 {
+    assert(test_socket_init() == 0);
     printf("libhanami server-capability probe (raw + shim) tests\n");
     printf("====================================================\n");
 
@@ -418,5 +416,6 @@ int main(void)
     TEST(probe_extension_budget);
 
     printf("\n%d passed, 0 failed\n", tests_passed);
+    test_socket_cleanup();
     return 0;
 }

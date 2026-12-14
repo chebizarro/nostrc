@@ -1,4 +1,5 @@
 /* Probe policy, environment independence and 24h cache discipline. */
+#include "nostrc-test-env.h"
 #include <blossom/client.h>
 #include <assert.h>
 #include <stdlib.h>
@@ -17,13 +18,13 @@ int main(void) {
     assert(blossom_shim_active_for_ex(urls, 2, &reason, who, sizeof who));
     assert(reason == BLOSSOM_SHIM_REASON_AUTO_REQUIRED && !strcmp(who, urls[1]));
     /* Neither direction of the retired override may change the wire address. */
-    setenv("NOSTR_HOMED_BLOSSOM_PNG_SHIM", "0", 1);
+    nostrc_test_setenv("NOSTR_HOMED_BLOSSOM_PNG_SHIM", "0");
     assert(blossom_shim_active_for(urls, 2));
-    setenv("NOSTR_HOMED_BLOSSOM_PNG_SHIM", "1", 1);
+    nostrc_test_setenv("NOSTR_HOMED_BLOSSOM_PNG_SHIM", "1");
     assert(!blossom_shim_active_for(urls, 1));
     assert(!blossom_shim_active_for(NULL, 0));
     assert(!blossom_shim_active());
-    unsetenv("NOSTR_HOMED_BLOSSOM_PNG_SHIM");
+    nostrc_test_unsetenv("NOSTR_HOMED_BLOSSOM_PNG_SHIM");
     /* UNKNOWN is conservative and does not override positive observations. */
     blossom_shim_cache_set(urls[1], BLOSSOM_CAP_UNKNOWN, BLOSSOM_CAP_YES);
     assert(!blossom_shim_active_for_ex(urls, 2, &reason, NULL, 0));
