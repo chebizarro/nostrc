@@ -1,3 +1,5 @@
+Wave 39 `nostrc-eymbm`: no version bumps. Windows CTest registrations in NIP-05, NIP-11, NIP-46, and NIP-47 can locate the build-tree JSON DLL without changing the invoking shell PATH or installed artifacts.
+
 Wave 39 W-build (`nostrc-2dx8n`): no version bumps. NIP-55L core, libblossom, libvault, and top-level test fixtures build on native Windows without changing shipped artifacts. Top-level Windows CTest registrations use the build-tree JSON DLL. The fork/waitpid TLS regression test remains POSIX-only; the NIP-55L service option does not disable its core test coverage.
 
 Wave 38 `nostrc-a5g07`: PATCH-class receive-backpressure fix folds into unreleased libnostr 2.5.3, with no public API, ABI, or wire change. Managed WebSockets retain frames delivered in the current libwebsockets input batch after receive flow control takes effect, then drain them in order before resuming reads. The managed socket no longer closes on a local receive pause deadline; drain drives resumption. WebSocket keepalive and subscription-level overflow recovery policies are unchanged.
