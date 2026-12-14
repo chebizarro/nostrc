@@ -858,6 +858,37 @@ packets in); lwIP's RTO does not. 24 runs under CPU starvation on macOS (28 busy
 thread that long. A deterministic test would need control over `go_select`'s order and lwIP's tick parity. Without
 evidence the stack loop is unchanged; nostrc-73694 tracks reading queued input before lwIP's timers.
 
+**Wave 39: the candidate fixed, and a larger campaign.** nostrc-73694 (above, "Queued input before lwIP's timers")
+showed the mechanism deterministically: with a pipe's ACK left queued while lwIP's timers ran, the RTO fired in 3 runs
+of 3. It also fixed it: the stack now inputs every pipe's queued packets before the timers. The wave 37 failure came
+before the tail loss probes existed, and nothing is lost or reordered in process, so its lone retransmission can only
+have been lwIP's RTO. An RTO needs an ACK that has not reached lwIP for at least two slow ticks. Either the ACK sat
+queued in a pipe, which is now fixed, or a stall of the node and shim fibers held it before the pipe. Since wave 38,
+the second case first draws a needless tail loss probe at 200 ms, which the instrumented test would attribute. That
+case is nostrc-99vl0 (below).
+
+Counts, Windows 11 ARM64, CLANGARM64 Debug. Base `3a82eabad` (before) and wave 39 (after) were built side by side and
+interleaved round by round:
+
+| build | 3 at once plus FipsdUstackTest, 134 rounds | `ctest -R ^FipsdUstack -E SynBackoff -j2`, 15 rounds | failures | retransmissions of any kind |
+|---|---|---|---|---|
+| before | 402 | 15 | 0 | 0 |
+| after | 402 | 15 | 0 | 0 |
+
+With wave 38's 623, that is 1,457 Windows runs since the one failure. The campaign cannot separate the builds: base
+did not fail either, so the fix is supported by the mechanism, not by the counts. FipsdUstackTest, run beside the
+three, aborted once on the after build early in the campaign, before its output was captured (1 of 149 after, 0 of 149
+before; 49 later runs of each with output were clean). nostrc-99vl0 has the related macOS finding.
+
+**Needless probes under starvation (nostrc-99vl0).** While gating on macOS ASan, FipsdUstackTest's scenario 1 exceeded its
+bound of 8 retransmissions in 2 of 20 runs (both variants, `ctest -R ^FipsdUstack -j4 --repeat until-fail:10`). It
+passed all 20 in a second identical gate and failed 1 of 100 runs with 4 processes at once. An A/B stress then ran 8
+ASan processes at once, 4 per build, for 40 rounds. It failed base 4 times and wave 39 twice, all in the first round. Each failing run had 10 to 14
+retransmissions, every one a tail loss probe answered by a D-SACK, with no RTO. The probe's 200 ms floor (wave 38) is
+reached when the node and shim fibers stall while no packet waits in a pipe, so the busy guard does not hold the
+probe. That is not a regression of this wave. It is filed without weakening the bound.
+
+
 ## The quiesce and the bytes the up pump holds (wave 39, nostrc-ip5iq)
 
 **The race.** Pump up moves an application's bytes in three steps: it peeks them on the stack end of the pair,
