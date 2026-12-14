@@ -190,16 +190,17 @@ int main(void)
     CHECK(app_recv(c, &one, 1) == 0);
     fipsd_ustack_counters k1 = fipsd_ustack_counters_read(st);
     atomic_store(&x.phase, OFF);
+    unsigned resent = atomic_load(&x.resent);
     printf("tail: B read %zu of %zu bytes before end of stream (segments of %u bytes); hole at segment %u resent %u time(s), %.3f s after the "
            "duplicate ACKs (%u ACKs dropped before the tail was out); FINs from A %u, %u not at the stream's end; "
            "FINs held %llu, RTOs %llu\n",
-           tail, tail_bytes, atomic_load(&x.mss), LOSE_SEG, atomic_load(&x.resent), atomic_load(&x.resent) ? x.resent_at - x.stuck_at : -1.0,
+           tail, tail_bytes, atomic_load(&x.mss), LOSE_SEG, resent, resent ? x.resent_at - x.stuck_at : -1.0,
            atomic_load(&x.acks_dropped), atomic_load(&x.fins), atomic_load(&x.fins_misplaced),
            (unsigned long long)(k1.fins_held - k0.fins_held), (unsigned long long)(k1.rtos - k0.rtos));
     CHECK(atomic_load(&x.fins_misplaced) == 0);       /* never a FIN inside the stream */
     CHECK(tail == tail_bytes);                         /* the whole stream before its end */
     CHECK(atomic_load(&x.fins) >= 1);
-    CHECK(atomic_load(&x.resent) >= 1 && x.resent_at - x.stuck_at >= STUCK_MS / 2000.0);   /* the retransmission did wait */
+    CHECK(resent >= 1 && x.resent_at - x.stuck_at >= STUCK_MS / 2000.0);   /* the retransmission did wait */
     CHECK(k1.fins_held - k0.fins_held == 1);
     CHECK(app_close(c) == 0 && app_close(s) == 0);
     ustack_test_drop_out(NULL, NULL);
