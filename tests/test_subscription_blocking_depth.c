@@ -1,3 +1,4 @@
+#include "common/nostrc-test-env.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,12 +55,12 @@ static void *consumer_thread(void *arg) {
 }
 
 int main(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
-    setenv("NOSTR_METRICS_DUMP", "1", 1);
+    nostrc_test_setenv("NOSTR_TEST_MODE", "1");
+    nostrc_test_setenv("NOSTR_METRICS_DUMP", "1");
     const int interval_ms = getenv_int("NOSTR_METRICS_INTERVAL_MS", 200);
     char buf[16]; snprintf(buf, sizeof(buf), "%d", interval_ms);
-    setenv("NOSTR_METRICS_INTERVAL_MS", buf, 1);
-    setenv("NOSTR_METRICS_DUMP_ON_EXIT", "1", 1);
+    nostrc_test_setenv("NOSTR_METRICS_INTERVAL_MS", buf);
+    nostrc_test_setenv("NOSTR_METRICS_DUMP_ON_EXIT", "1");
     nostr_global_init();
 
     Error *err = NULL;

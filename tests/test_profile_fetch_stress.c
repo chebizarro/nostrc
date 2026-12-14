@@ -2,11 +2,18 @@
  * Profile Fetch Stress Test - Monitors thread leaks
  */
 
+#include "common/nostrc-test-env.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <windows.h>
+#include <tlhelp32.h>
+#else
 #include <dirent.h>
+#endif
 #include <glib.h>
 #include "go.h"
 #include "wait_group.h"
@@ -43,6 +50,24 @@ typedef struct {
 } FetchCtx;
 
 static int get_thread_count(void) {
+#ifdef _WIN32
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+        g_error("Cannot snapshot threads: %lu", (unsigned long)GetLastError());
+    DWORD pid = GetCurrentProcessId();
+    THREADENTRY32 entry = {.dwSize = sizeof entry};
+    int count = 0;
+    for (BOOL ok = Thread32First(snapshot, &entry); ok; ok = Thread32Next(snapshot, &entry)) {
+        if (entry.th32OwnerProcessID == pid)
+            ++count;
+        entry.dwSize = sizeof entry;
+    }
+    DWORD error = GetLastError();
+    CloseHandle(snapshot);
+    if (error != ERROR_NO_MORE_FILES || count == 0)
+        g_error("Cannot enumerate current process threads: %lu", (unsigned long)error);
+    return count;
+#else
     char path[256];
     snprintf(path, sizeof(path), "/proc/%d/task", getpid());
     DIR *dir = opendir(path);
@@ -52,6 +77,7 @@ static int get_thread_count(void) {
     while ((e = readdir(dir))) if (e->d_name[0] != '.') count++;
     closedir(dir);
     return count;
+#endif
 }
 
 static void *fetch_goroutine(void *arg) {
@@ -105,7 +131,7 @@ static void *fetch_goroutine(void *arg) {
 
 int main(void) {
     printf("=== Profile Fetch Stress Test ===\n");
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    nostrc_test_setenv("NOSTR_TEST_MODE", "1");
     
     g_filters = g_ptr_array_new_with_free_func((GDestroyNotify)nostr_filters_free);
     NostrSimplePool *pool = nostr_simple_pool_new();

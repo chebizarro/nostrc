@@ -1,3 +1,4 @@
+#include "common/nostrc-test-env.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -49,9 +50,9 @@ static int poll_receive(GoChannel *ch, void **out, int max_ms) {
 }
 
 int main(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    nostrc_test_setenv("NOSTR_TEST_MODE", "1");
     // Set capacity to 1 for this test to verify backpressure/drop behavior
-    setenv("NOSTR_SUB_EVENTS_CAP", "1", 1);
+    nostrc_test_setenv("NOSTR_SUB_EVENTS_CAP", "1");
     Error *err = NULL;
     GoContext *ctx = go_context_background();
     NostrRelay *relay = nostr_relay_new(ctx, "wss://example.invalid", &err);
@@ -100,7 +101,7 @@ int main(void) {
     go_context_free(ctx);
 
     // Reset capacity for other tests
-    unsetenv("NOSTR_SUB_EVENTS_CAP");
+    nostrc_test_unsetenv("NOSTR_SUB_EVENTS_CAP");
 
     printf("test_subscription_backpressure: OK\n");
     return 0;

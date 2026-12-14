@@ -23,6 +23,7 @@
  * LSan reported every queued frame, allocated in websocket_callback.
  */
 
+#include "common/nostrc-test-env.h"
 #include <libwebsockets.h>
 #include <limits.h>
 #include <pthread.h>
@@ -150,7 +151,7 @@ static void release_connection(NostrConnection *conn) {
 }
 
 int main(void) {
-    unsetenv("NOSTR_TEST_MODE"); /* the real network path */
+    nostrc_test_unsetenv("NOSTR_TEST_MODE"); /* the real network path */
     lws_set_log_level(LLL_ERR, NULL);
 
     struct lws_context_creation_info info;

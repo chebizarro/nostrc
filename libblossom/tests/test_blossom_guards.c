@@ -4,6 +4,7 @@
  * End-to-end round-trip is covered by tests/integration/test_porthome_smallhome.py.
  */
 
+#include "nostrc-test-env.h"
 #include <blossom/pool.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -35,7 +36,7 @@ static int test_url_ok(void) {
 static int test_client_new_rejects_bad_urls(void) {
     /* new() must refuse a server list that contains a non-https URL,
      * even when the escape hatch env var is unset. */
-    unsetenv("NH_PORTHOME_ALLOW_INSECURE");
+    nostrc_test_unsetenv("NH_PORTHOME_ALLOW_INSECURE");
     const char *bad_servers[] = { "https://s1.example.com", "http://s2.example.com" };
     blossom_pool_opts_t opts = {0};
     opts.servers = bad_servers;

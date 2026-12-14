@@ -271,3 +271,5 @@ if(TARGET nostr_nip46_glib)
   nostrc_install_nip(nostr_nip46_glib nip46-glib "nip46 >= 0.2.2" "" EXTERNAL_PUBLIC gio-2.0)
   install(FILES ${NIP46_INC}/nostr/nip46/nip46_client_g.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/nostr/nip46)
 endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/NostrcCTestJsonDll.cmake")

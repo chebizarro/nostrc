@@ -19,13 +19,18 @@
  *      (the bounded fallback sweep self-terminates).
  */
 
+#include "common/nostrc-test-env.h"
 #include <libwebsockets.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/resource.h>
+#endif
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -89,10 +94,19 @@ static void *server_thread(void *arg) {
 }
 
 static double cpu_seconds_self(void) {
+#ifdef _WIN32
+    FILETIME created, exited, kernel, user;
+    CHECK(GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user),
+          "read process CPU time");
+    ULARGE_INTEGER k = {.LowPart = kernel.dwLowDateTime, .HighPart = kernel.dwHighDateTime};
+    ULARGE_INTEGER u = {.LowPart = user.dwLowDateTime, .HighPart = user.dwHighDateTime};
+    return (double)(k.QuadPart + u.QuadPart) / 1e7; /* 100 ns units */
+#else
     struct rusage ru;
-    getrusage(RUSAGE_SELF, &ru);
+    CHECK(getrusage(RUSAGE_SELF, &ru) == 0, "read process CPU time");
     return (double)ru.ru_utime.tv_sec + (double)ru.ru_utime.tv_usec / 1e6 +
            (double)ru.ru_stime.tv_sec + (double)ru.ru_stime.tv_usec / 1e6;
+#endif
 }
 
 static double now_seconds(void) {
@@ -113,7 +127,7 @@ static int wait_srv_msgs(unsigned long msgs, double timeout_s) {
 
 int main(void) {
     /* Real network path: test mode must be off. */
-    unsetenv("NOSTR_TEST_MODE");
+    CHECK(nostrc_test_unsetenv("NOSTR_TEST_MODE") == 0, "disable test mode");
     lws_set_log_level(LLL_ERR | LLL_WARN, NULL);
 
     /* --- Start local WebSocket server --- */

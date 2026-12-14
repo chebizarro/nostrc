@@ -22,6 +22,7 @@
  * ever sent.  White-box: needs libgo's MPMC channels; skipped otherwise.
  */
 
+#include "common/nostrc-test-env.h"
 #include <libwebsockets.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -109,7 +110,7 @@ static WebSocketMessage *frame(const char *text) {
 }
 
 int main(void) {
-    unsetenv("NOSTR_TEST_MODE"); /* real network path */
+    nostrc_test_unsetenv("NOSTR_TEST_MODE"); /* real network path */
     lws_set_log_level(LLL_ERR | LLL_WARN, NULL);
 
     struct lws_context_creation_info info;

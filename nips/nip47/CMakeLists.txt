@@ -105,3 +105,5 @@ endif()
 
 # Install headers
 install(DIRECTORY ${NIP47_INC}/ DESTINATION include/nostr/nip47)
+
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/NostrcCTestJsonDll.cmake")

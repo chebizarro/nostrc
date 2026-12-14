@@ -1,3 +1,4 @@
+#include "common/nostrc-test-env.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,7 +73,7 @@ static void write_file(const char *path, const char *content){
 
 int main(void) {
   const char *policy = "./test_policy.json";
-  setenv("NOSTR_RELAY_POLICY", policy, 1);
+  nostrc_test_setenv("NOSTR_RELAY_POLICY", policy);
 
   /* Seed initial policy */
   write_file(policy, "{\n  \"banned_pubkeys\":[],\n  \"allowed_pubkeys\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"],\n  \"banned_events\":[],\n  \"allowed_kinds\":[1,3],\n  \"blocked_ips\":[\"203.0.113.9\"],\n  \"relay_name\":\"test\",\n  \"relay_description\":\"desc\",\n  \"relay_icon\":\"http://icon\"\n}\n");

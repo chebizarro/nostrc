@@ -14,6 +14,7 @@
  *   - A zero created_at is filled with the current time (not the epoch).
  *   - Malformed input is refused with NOSTR_SIGNER_ERROR_INVALID_JSON.
  */
+#include "nostrc-test-env.h"
 #include "nostr/nip55l/signer_ops.h"
 #include "nostr/nip55l/error.h"
 
@@ -62,7 +63,7 @@ int main(void) {
   CHECK(sk_hex);
   char *pk_hex = nostr_key_get_public(sk_hex);
   CHECK(pk_hex);
-  CHECK(setenv("NOSTR_SIGNER_SECKEY_HEX", sk_hex, 1) == 0);
+  CHECK(nostrc_test_setenv("NOSTR_SIGNER_SECKEY_HEX", sk_hex) == 0);
 
   /* Template with the caller's own pubkey and a real timestamp. */
   int64_t now = (int64_t)time(NULL);
@@ -98,7 +99,7 @@ int main(void) {
   CHECK(rc == NOSTR_SIGNER_ERROR_INVALID_JSON);
   CHECK(out_c == NULL);
 
-  unsetenv("NOSTR_SIGNER_SECKEY_HEX");
+  CHECK(nostrc_test_unsetenv("NOSTR_SIGNER_SECKEY_HEX") == 0);
   free(sk_hex); free(pk_hex);
   printf("test_nip55l_sign_event_json: PASS\n");
   return 0;

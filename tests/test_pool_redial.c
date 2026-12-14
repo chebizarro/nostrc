@@ -28,6 +28,7 @@
  * .invalid precisely so it never resolves.
  */
 
+#include "common/nostrc-test-env.h"
 #include "nostr-simple-pool.h"
 #include "nostr-relay.h"
 
@@ -175,7 +176,7 @@ static void test_async_register_does_not_wait_for_dial(void) {
    * instead of asserting a bound that a fast-failing environment satisfies for
    * the wrong reason. */
   const int64_t delay_ms = 1000;
-  CHECK(setenv("NOSTR_TEST_DIAL_DELAY_MS", "1000", 1) == 0);
+  CHECK(nostrc_test_setenv("NOSTR_TEST_DIAL_DELAY_MS", "1000") == 0);
 
   NostrSimplePool *pool = nostr_simple_pool_new();
   CHECK(pool != NULL);
@@ -213,7 +214,7 @@ static void test_async_register_does_not_wait_for_dial(void) {
     fprintf(stderr, "[dial never completed here; ratio not asserted] ");
   }
 
-  CHECK(unsetenv("NOSTR_TEST_DIAL_DELAY_MS") == 0);
+  CHECK(nostrc_test_unsetenv("NOSTR_TEST_DIAL_DELAY_MS") == 0);
   nostr_simple_pool_free(pool);
   printf("PASS\n");
 }
@@ -317,7 +318,7 @@ static void *ensure_claimed_relay(void *data) {
 static void test_sync_ensure_joins_claimed_dial(void) {
   printf("  TEST sync_ensure_joins_claimed_dial ... ");
   fflush(stdout);
-  CHECK(setenv("NOSTR_TEST_MODE", "1", 1) == 0);
+  CHECK(nostrc_test_setenv("NOSTR_TEST_MODE", "1") == 0);
 
   DialGate gate = { .mutex = PTHREAD_MUTEX_INITIALIZER,
                     .changed = PTHREAD_COND_INITIALIZER };
@@ -379,7 +380,7 @@ static void test_sync_ensure_joins_claimed_dial(void) {
 
   nostr_relay_set_state_callback(gate.relay, NULL, NULL);
   nostr_simple_pool_free(gate.pool);
-  CHECK(unsetenv("NOSTR_TEST_MODE") == 0);
+  CHECK(nostrc_test_unsetenv("NOSTR_TEST_MODE") == 0);
   CHECK(pthread_cond_destroy(&gate.changed) == 0);
   CHECK(pthread_mutex_destroy(&gate.mutex) == 0);
   printf("PASS\n");

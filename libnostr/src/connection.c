@@ -1150,7 +1150,11 @@ static void *lws_service_loop(void *arg) {
                 lws_set_timer_usecs(wsi, LWS_SET_TIMER_USEC_CANCEL);
                 lws_set_opaque_user_data(wsi, NULL);
                 priv->wsi = NULL;
-                lws_wsi_close(wsi, LWS_TO_KILL_ASYNC);
+                /* We own the WSI between service calls. An async kill uses
+                 * the WSI timeout slot: on Windows the next service call can
+                 * advance a writable upgrade and replace that timeout before
+                 * it fires, leaving a detached connection open. */
+                lws_wsi_close(wsi, LWS_TO_KILL_SYNC);
             }
             conn->priv = NULL;
             priv_close_and_unref(priv);

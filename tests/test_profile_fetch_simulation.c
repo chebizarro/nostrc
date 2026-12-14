@@ -3,6 +3,7 @@
  * Simulates the exact conditions causing thread leaks in profile fetching
  */
 
+#include "common/nostrc-test-env.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -163,7 +164,7 @@ static void *fetch_goroutine(void *arg) {
 /* Test: Single fetch */
 static void test_single_fetch(void) {
     printf("\n=== Single Profile Fetch ===\n");
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    nostrc_test_setenv("NOSTR_TEST_MODE", "1");
     
     NostrSimplePool *pool = nostr_simple_pool_new();
     const char *urls[] = {"wss://test1.invalid", "wss://test2.invalid"};
@@ -208,7 +209,7 @@ static void test_single_fetch(void) {
 /* Test: Multiple concurrent fetches */
 static void test_concurrent_fetches(void) {
     printf("\n=== Concurrent Profile Fetches ===\n");
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    nostrc_test_setenv("NOSTR_TEST_MODE", "1");
     
     NostrSimplePool *pool = nostr_simple_pool_new();
     const char *urls[] = {"wss://test1.invalid", "wss://test2.invalid"};
