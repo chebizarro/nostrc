@@ -6,8 +6,11 @@
  * was lost (LinkDead, TransportFailure).
  *
  * Both operator removals: the control `disconnect` (upstream api_disconnect,
- * reason ConfigurationChange), then, after a redial, the drain's per-peer
- * disconnect (reason Shutdown). Every wait is a notice; nothing sleeps. */
+ * reason ConfigurationChange) on A's outbound connection, then, after B
+ * dials A, the drain's per-peer disconnect (reason Shutdown) on A's inbound
+ * one. B dials, not A: A's closed connection to B's address may still be
+ * draining its writer, and until it ends the transport refuses a new one to
+ * that address (nostrc-qi3vl). Every wait is a notice; nothing sleeps. */
 #include "node_test.h"
 #include "node/handlers/internal.h"
 
@@ -16,6 +19,7 @@ static const char *yaml_a =
 static const char *yaml_b =
     "node: {identity: {nsec: '2222222222222222222222222222222222222222222222222222222222222222', persistent: true}, control: {enabled: false}}";
 
+/* `a` dials `b`. */
 static void link_up(test_node *a, test_node *b)
 {
     assert(fipsd_node_handlers_connect(a->h, &b->identity, (fips_transport_id){1}, b->addr) == 0);
@@ -77,7 +81,7 @@ int main(void)
     json_decref(reply); json_decref(params);
     farewell_read(&a, &b, FIPS_FMP_ConfigurationChange, "control disconnect");
 
-    link_up(&a, &b);
+    link_up(&b, &a);
     assert(fipsd_node_handlers_disconnect(a.h, &b.identity.node_addr) == 0);
     farewell_read(&a, &b, FIPS_FMP_Shutdown, "drain disconnect");
 
