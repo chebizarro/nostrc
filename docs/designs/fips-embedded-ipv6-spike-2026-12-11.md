@@ -888,6 +888,30 @@ pump posts `USTACK_MSG_SHUT` only after its peek returns 0. A stop that quiesces
 application had just half-closed, instead of sending its FIN. No bytes are lost, and a reset reaches an ustack
 application as end of stream, but a kernel peer sees ECONNRESET.
 
+## Queued input before lwIP's timers (wave 39, nostrc-73694)
+
+**The order.** Each turn, the stack fiber's wait takes one case: a batch of messages, room in a pipe, or one pipe's
+packets (`go_select` starts its scan at a random case). It then runs lwIP's timers. lwIP's RTO fires on the slow
+tick where a PCB's `rtime` reaches its `rto`, at least two 500 ms ticks after the last ACK that moved anything. lwIP
+does not catch up overdue ticks: an overdue cyclic timer runs once and restarts from now (`timeouts.c`), so after a
+stall a PCB's `rtime` moves by at most one. Suppose the PCB is one tick short and the stack's thread stalls past the
+next tick while the answering ACK reaches a pipe. The first turn after the stall may take another case, and its
+timers then declare an RTO on a segment that was delivered: a go-back-N resend and a collapsed cwnd. The tail loss
+probes already waited while a pipe had packets in; lwIP's RTO had no such guard.
+
+**Fix (stack only; lwIP unchanged).** Before lwIP's timers on every turn, the stack feeds each pipe's queued packets
+into lwIP, up to `BATCH` (32) per pipe, so arrivals cannot hold off the timers. The wait's own case is unchanged, so
+this adds no wakeup. When nothing is queued it costs one empty `try_receive` per pipe.
+
+**Test.** `FipsdUstackQueuedAckTest` uses two new seams. `ustack_test_mute_in` leaves A's pipe out of the stack
+fiber's wait for good, as if every turn chose another case first, which is the worst order the wait could take;
+packets still queue in that pipe. `ustack_test_watch_ticks` posts each of lwIP's slow ticks. After a warm-up, A sends
+one segment (under the MSS, so Nagle lets it go with nothing in flight). B reads it, and its ACK queues in A's pipe.
+lwIP's slow timer then ticks 8 times (4 s, past any RTO here). There must be no retransmission, RTO or probe, and a
+quiesce, which needs A's flight acknowledged, must succeed with A's pipe still left out.
+- Before: 2 RTOs (the first and its backoff) in 3 runs of 3, with the ACK still in A's pipe.
+- After: none, and the pipe is empty.
+
 ## Recommended design
 
 ```

@@ -133,6 +133,7 @@ struct fipsd_ustack {
     fipsd_ustack_listener *listeners;
     ustack_req *quiesce;
     uint32_t ticks;                 /* lwIP's slow timer count at the last orphan check */
+    uint32_t ticks_seen;            /* lwIP's slow timer count last posted to ustack_test_watch_ticks */
     unsigned resume_turn;           /* rotates which PCB resumes first after a full pipe */
     uint64_t rexmit_base;           /* fipsd_lwip_retransmits at start (lwIP's count is per process) */
     uint64_t oow_base;              /* fipsd_lwip_oow_acks at start, likewise */
@@ -183,6 +184,12 @@ uint64_t ustack_test_hold_expired(void);
  * ustack_test_fins_to_fail: how many of the n are still to come. */
 void ustack_test_fail_fins(unsigned n);
 unsigned ustack_test_fins_to_fail(void);
+/* Test seams (nostrc-73694). While `pipe` is set, the stack fiber's wait
+ * leaves out that pipe's inbound channel, as if every turn chose another case
+ * first; packets still queue in it. While `ticks` is set, each of lwIP's slow
+ * timer ticks posts a token on it (try_send, never blocks). NULL stops each. */
+void ustack_test_mute_in(fipsd_ipv6_pipe *pipe);
+void ustack_test_watch_ticks(GoChannel *ticks);
 /* Test seam (nostrc-ip5iq): while set, seam(user, point, c, busy) runs at
  * each point below, on the fiber that reaches it, and may park that fiber
  * (a channel wait) to hold the point open. NULL stops it. */

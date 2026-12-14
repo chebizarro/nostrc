@@ -109,3 +109,11 @@ foreach(_variant IN ITEMS "" LoopbackTcp)
   set_tests_properties(FipsdUstackStopInflight${_variant}Test PROPERTIES
     TIMEOUT 300 LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
 endforeach()
+# An ACK already queued in a pipe reaches lwIP before its timers, whatever
+# case the stack fiber's wait chose (nostrc-73694).
+fipsd_unit_test(fipsd_ustack_queued_ack_test test_ustack_queued_ack.c)
+target_link_libraries(fipsd_ustack_queued_ack_test PRIVATE Threads::Threads)
+add_dependencies(fipsd_tests fipsd_ustack_queued_ack_test)
+add_test(NAME FipsdUstackQueuedAckTest COMMAND fipsd_ustack_queued_ack_test)
+set_tests_properties(FipsdUstackQueuedAckTest PROPERTIES TIMEOUT 300
+  LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
