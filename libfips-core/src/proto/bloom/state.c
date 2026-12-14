@@ -75,34 +75,45 @@ void fips_bloom_state_outgoing(const fips_bloom_state *s, const fips_node_addr *
     }
 }
 /* Bit multiplicities are an allocation-free equivalent of Rust's prefix/
- * suffix OR unions. A target's own contribution subtracts at most one. */
-static void contributions(const fips_bloom_state *s, size_t counts[FIPS_BLOOM_DEFAULT_BITS])
+ * suffix OR unions. A target's own contribution subtracts at most one, so a
+ * count saturated at two decides every bit: any (one or more peers) and multi
+ * (two or more). Two bitmaps rather than a count per bit: 2 KB, not 64 KB, on
+ * the node dispatcher's bounded fiber stack (nostrc-4pg4o). */
+typedef struct bit_counts {
+    uint8_t any[FIPS_BLOOM_DEFAULT_BITS / 8], multi[FIPS_BLOOM_DEFAULT_BITS / 8];
+} bit_counts;
+static void contributions(const fips_bloom_state *s, bit_counts *counts)
 {
-    memset(counts, 0, sizeof(size_t) * FIPS_BLOOM_DEFAULT_BITS);
+    memset(counts, 0, sizeof(*counts));
     for (size_t i = 0; i < s->peer_count; ++i) {
         const fips_bloom_peer *p = &s->peers[i];
         if (!p->tree || !p->has_inbound || p->inbound.num_bits != FIPS_BLOOM_DEFAULT_BITS) continue;
-        for (size_t bit = 0; bit < FIPS_BLOOM_DEFAULT_BITS; ++bit) counts[bit] += (p->inbound.bits[bit / 8] >> (bit % 8)) & 1u;
+        for (size_t b = 0; b < FIPS_BLOOM_DEFAULT_BITS / 8; ++b) {
+            counts->multi[b] |= (uint8_t)(counts->any[b] & p->inbound.bits[b]);
+            counts->any[b] |= p->inbound.bits[b];
+        }
     }
 }
-static void outgoing_from_counts(const fips_bloom_peer *p, const fips_bloom_filter *base, const size_t counts[FIPS_BLOOM_DEFAULT_BITS], fips_bloom_filter *out)
+/* A bit goes out when more peers than the target itself set it: any bit the
+ * target did not set, and any bit at least two set. */
+static void outgoing_from_counts(const fips_bloom_peer *p, const fips_bloom_filter *base, const bit_counts *counts, fips_bloom_filter *out)
 {
     *out = *base;
     bool subtract = p->tree && p->has_inbound && p->inbound.num_bits == FIPS_BLOOM_DEFAULT_BITS;
-    for (size_t bit = 0; bit < FIPS_BLOOM_DEFAULT_BITS; ++bit) {
-        size_t own = subtract ? (size_t)((p->inbound.bits[bit / 8] >> (bit % 8)) & 1u) : 0;
-        if (counts[bit] > own) out->bits[bit / 8] |= (uint8_t)(1u << (bit % 8));
+    for (size_t b = 0; b < FIPS_BLOOM_DEFAULT_BITS / 8; ++b) {
+        uint8_t own = subtract ? p->inbound.bits[b] : 0;
+        out->bits[b] |= (uint8_t)((counts->any[b] & (uint8_t)~own) | counts->multi[b]);
     }
 }
 void fips_bloom_state_mark_changed(fips_bloom_state *s, const fips_node_addr *exclude)
 {
-    size_t counts[FIPS_BLOOM_DEFAULT_BITS];
+    bit_counts counts;
     fips_bloom_filter base, out;
-    contributions(s, counts); fips_bloom_state_base_filter(s, &base); ++s->inbound_recomputes;
+    contributions(s, &counts); fips_bloom_state_base_filter(s, &base); ++s->inbound_recomputes;
     for (size_t i = 0; i < s->peer_count; ++i) {
         fips_bloom_peer *p = &s->peers[i];
         if (exclude && same(&p->addr, exclude)) continue;
-        outgoing_from_counts(p, &base, counts, &out);
+        outgoing_from_counts(p, &base, &counts, &out);
         if (!p->sent_len || !fips_bloom_equal(&out, &p->sent[0])) p->pending = true;
     }
 }
@@ -176,9 +187,9 @@ void fips_bloom_state_peer_restarted(fips_bloom_state *s, fips_bloom_peer *p)
 }
 fips_status fips_bloom_state_refresh(fips_bloom_state *s, uint64_t now, uint64_t floor, fips_bloom_actions *actions)
 {
-    size_t counts[FIPS_BLOOM_DEFAULT_BITS];
+    bit_counts counts;
     fips_bloom_filter base, outgoing;
-    contributions(s, counts); fips_bloom_state_base_filter(s, &base);
+    contributions(s, &counts); fips_bloom_state_base_filter(s, &base);
     bool dirty = s->inbound_dirty;
     size_t needed = 0;
     /* Count actual sends without changing pending bits, dirty state, sequences
@@ -187,7 +198,7 @@ fips_status fips_bloom_state_refresh(fips_bloom_state *s, uint64_t now, uint64_t
         const fips_bloom_peer *p = &s->peers[i];
         bool pending = p->pending;
         if (dirty) {
-            outgoing_from_counts(p, &base, counts, &outgoing);
+            outgoing_from_counts(p, &base, &counts, &outgoing);
             pending |= !p->sent_len || !fips_bloom_equal(&outgoing, &p->sent[0]);
         }
         bool due = !p->has_last_sent || now < p->last_sent_ms || now - p->last_sent_ms >= s->update_debounce_ms;
@@ -197,7 +208,7 @@ fips_status fips_bloom_state_refresh(fips_bloom_state *s, uint64_t now, uint64_t
     if (dirty) { s->inbound_dirty = false; ++s->inbound_recomputes; }
     for (size_t i = 0; i < s->peer_count; ++i) {
         fips_bloom_peer *p = &s->peers[i];
-        outgoing_from_counts(p, &base, counts, &outgoing);
+        outgoing_from_counts(p, &base, &counts, &outgoing);
         if (dirty && (!p->sent_len || !fips_bloom_equal(&outgoing, &p->sent[0]))) p->pending = true;
         if (!p->authenticated || !fips_bloom_peer_should_send(s, p, now)) continue;
         fips_bloom_action action = {.kind = FIPS_BLOOM_SEND, .peer = p->addr, .resend = p->pending_resend};

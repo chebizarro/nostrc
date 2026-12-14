@@ -14,26 +14,53 @@ void fips_settle_legs_init(fips_settle_legs *s, fips_settle_leg *slots, size_t c
     if (capacity) memset(slots,0,capacity*sizeof(*slots));
     *s=(fips_settle_legs){.slots=slots,.capacity=capacity};
 }
+/* The slot a leg on start->link opens in: its current leg's, else a free one. */
+static fips_settle_leg *slot_for(fips_settle_legs *s, const fips_settle_start *start, size_t msg2_len)
+{
+    if (!start->lease->live || start->msg1_len>FIPS_SETTLE_MESSAGE_CAPACITY ||
+        msg2_len>FIPS_SETTLE_MESSAGE_CAPACITY) return NULL;
+    fips_settle_leg *slot=find(s,start->link);
+    if (!slot) for (size_t i=0; i<s->capacity; ++i) if (!s->slots[i].active) { slot=&s->slots[i]; break; }
+    return slot;
+}
+/* Written in place: no leg-sized temporary on the caller's stack. */
+static void fill(fips_settle_leg *slot, const fips_settle_start *start, bool answer,
+    const uint8_t *msg2, size_t msg2_len, fips_instant now, const fips_settle_params *p)
+{
+    uint32_t cap=answer ? 0 : start->has_cap && !SETTLE_FAULT(OriginIgnored) && start->cap<p->resends ? start->cap : p->resends;
+    memset(slot,0,sizeof(*slot));
+    slot->active=true; slot->answer=answer; slot->has_peer=start->has_peer;
+    slot->has_held=start->has_held; slot->link=start->link; slot->held=start->held; slot->peer=start->peer;
+    slot->msg1_len=start->msg1_len; slot->msg2_len=answer ? msg2_len : 0; slot->resends=cap;
+    slot->has_next=cap>0; slot->deadline=settle_deadline(now,p->handshake); slot->lease=*start->lease;
+    if (cap) slot->next=settle_deadline(now,SETTLE_FAULT(FirstResendAtInterval) ? p->resend : p->first);
+    if (slot->msg1_len) memcpy(slot->msg1,start->msg1,slot->msg1_len);
+    if (slot->msg2_len) memcpy(slot->msg2,msg2,slot->msg2_len);
+    *start->lease=(fips_rekey_index_lease){0};
+}
+static fips_settle_leg_owned owned(const fips_settle_leg *leg)
+{
+    return (fips_settle_leg_owned){.active=leg->active,.has_held=leg->has_held,.link=leg->link,
+        .held=leg->held,.lease=leg->lease};
+}
 fips_status fips_settle_leg_open(fips_settle_legs *s, const fips_settle_start *start,
     bool answer, const uint8_t *msg2, size_t msg2_len, fips_instant now,
     const fips_settle_params *p, fips_settle_leg *old)
 {
-    if (!start->lease->live || start->msg1_len>FIPS_SETTLE_MESSAGE_CAPACITY ||
-        msg2_len>FIPS_SETTLE_MESSAGE_CAPACITY) return FIPS_ERR_RANGE;
-    fips_settle_leg *slot=find(s,start->link);
-    if (!slot) for (size_t i=0; i<s->capacity; ++i) if (!s->slots[i].active) { slot=&s->slots[i]; break; }
+    fips_settle_leg *slot=slot_for(s,start,msg2_len);
     if (!slot) return FIPS_ERR_RANGE;
-    uint32_t cap=answer ? 0 : start->has_cap && !SETTLE_FAULT(OriginIgnored) && start->cap<p->resends ? start->cap : p->resends;
-    fips_settle_leg leg={.active=true,.answer=answer,.has_peer=start->has_peer,
-        .has_held=start->has_held,.link=start->link,.held=start->held,.peer=start->peer,
-        .msg1_len=start->msg1_len,.msg2_len=answer ? msg2_len : 0,.resends=cap,
-        .has_next=cap>0,.deadline=settle_deadline(now,p->handshake),.lease=*start->lease};
-    if (cap) leg.next=settle_deadline(now,SETTLE_FAULT(FirstResendAtInterval) ? p->resend : p->first);
-    if (leg.msg1_len) memcpy(leg.msg1,start->msg1,leg.msg1_len);
-    if (leg.msg2_len) memcpy(leg.msg2,msg2,leg.msg2_len);
     *old=*slot;
-    *slot=leg;
-    *start->lease=(fips_rekey_index_lease){0};
+    fill(slot,start,answer,msg2,msg2_len,now,p);
+    return FIPS_OK;
+}
+fips_status fips_settle_leg_open_owned(fips_settle_legs *s, const fips_settle_start *start,
+    bool answer, const uint8_t *msg2, size_t msg2_len, fips_instant now,
+    const fips_settle_params *p, fips_settle_leg_owned *old)
+{
+    fips_settle_leg *slot=slot_for(s,start,msg2_len);
+    if (!slot) return FIPS_ERR_RANGE;
+    *old=owned(slot);
+    fill(slot,start,answer,msg2,msg2_len,now,p);
     return FIPS_OK;
 }
 const fips_settle_leg *fips_settle_leg_get(const fips_settle_legs *s, uint64_t link) { return find(s,link); }
@@ -42,6 +69,14 @@ bool fips_settle_leg_take(fips_settle_legs *s, uint64_t link, fips_settle_leg *o
     fips_settle_leg *leg=find(s,link);
     if (!leg) return false;
     *out=*leg;
+    memset(leg,0,sizeof(*leg));
+    return true;
+}
+bool fips_settle_leg_take_owned(fips_settle_legs *s, uint64_t link, fips_settle_leg_owned *out)
+{
+    fips_settle_leg *leg=find(s,link);
+    if (!leg) return false;
+    *out=owned(leg);
     memset(leg,0,sizeof(*leg));
     return true;
 }

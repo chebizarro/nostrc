@@ -265,7 +265,7 @@ typedef struct {
   uint64_t   id;
   const char*name;
   size_t     stack_size;
-  size_t     stack_used;
+  size_t     stack_used; /* high-water mark of a painted stack (gof_stack_paint), else 0 */
   int        state;
   uint64_t   last_run_ns;
 } gof_info;
@@ -283,6 +283,17 @@ GO_FIBER_API void        gof_dump_stacks(int fd);
 
 /** Set a human-readable name for the current fiber (for diagnostics and tracing). */
 GO_FIBER_API void        gof_set_name(const char *name);
+
+/**
+ * @brief Stack high-water accounting, for tests and diagnostics.
+ *
+ * While enabled, each fiber stack allocated is filled with a pattern, and
+ * gof_list() reports in stack_used the deepest any frame on it has written
+ * so far. Costs a full write of each new stack. stack_used stays 0 for stacks
+ * allocated while disabled and where the fiber reserves its own stack
+ * (Windows, CreateFiberEx).
+ */
+GO_FIBER_API void        gof_stack_paint(int enable);
 
 /* Scheduler statistics */
 /**

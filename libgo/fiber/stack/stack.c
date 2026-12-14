@@ -3,10 +3,39 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdatomic.h>
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+
+/* The paint and the scan touch a stack another fiber may be running on, below
+ * its frames and across their redzones: neither is a program access. */
+#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 8)
+#define GOF_STACK_UNSANITIZED __attribute__((no_sanitize("address", "thread")))
+#else
+#define GOF_STACK_UNSANITIZED
+#endif
+#define GOF_STACK_PAINT_WORD UINT64_C(0xa5c3a5c3a5c3a5c3)
+static atomic_int gof_stack_paint_on;
+void gof_stack_set_paint(int enable) { atomic_store(&gof_stack_paint_on, enable != 0); }
+#if !defined(_WIN32)
+GOF_STACK_UNSANITIZED static void paint(void *base, size_t size)
+{
+  volatile uint64_t *w = (volatile uint64_t *)base;
+  for (size_t i = 0; i < size / sizeof(uint64_t); ++i) w[i] = GOF_STACK_PAINT_WORD;
+}
+#endif
+/* Stacks grow down from the top: the first word above the base that no
+ * longer holds the paint is as deep as the stack has been used. */
+GOF_STACK_UNSANITIZED size_t gof_stack_used(const gof_stack *st)
+{
+  if (!st || !st->painted || !st->base) return 0;
+  const volatile uint64_t *w = (const volatile uint64_t *)st->base;
+  size_t words = st->size / sizeof(uint64_t), i = 0;
+  while (i < words && w[i] == GOF_STACK_PAINT_WORD) ++i;
+  return st->size - i * sizeof(uint64_t);
+}
 
 int gof_stack_alloc(gof_stack *out, size_t size) {
   if (!out) return -1;
@@ -20,6 +49,7 @@ int gof_stack_alloc(gof_stack *out, size_t size) {
   out->guard = NULL;
   out->base = NULL;
   out->size = size;
+  out->painted = 0; /* the fiber's own reservation: not painted here */
   return 0;
 #else
   long pagesz = sysconf(_SC_PAGESIZE);
@@ -44,6 +74,8 @@ int gof_stack_alloc(gof_stack *out, size_t size) {
   out->guard = mem;
   out->base = (uint8_t*)mem + (size_t)pagesz;
   out->size = size;
+  out->painted = atomic_load(&gof_stack_paint_on);
+  if (out->painted) paint(out->base, size);
   return 0;
 #endif
 }

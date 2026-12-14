@@ -422,12 +422,13 @@ static inline bool hs_rec_multipath(const peer_rec *rec)
 void hs_index_forget_peer(handlers *h, const fips_node_addr *peer);
 
 /* settle/exec/install.c: the caller retains cleanup responsibility for a
- * ticket/lease not consumed by the install. */
+ * ticket/lease not consumed by the install. Settlement effects only: facts
+ * (completed in place) and the closing carry are the run's scratch. */
 bool hs_import_link(handlers *, fipsd_active_peer *, fips_rekey_completed *,
-    fips_rekey_index_lease *, fips_rekey_index, const fips_rekey_carry *);
+    fips_rekey_index_lease *, fips_rekey_index, fips_rekey_setup_facts *facts);
 peer_rec *hs_install_prepared_peer(handlers *h, fipsd_active_peer *peer, fipsd_transport *t,
     fips_rekey_completed *done, fips_rekey_index_lease *lease, fips_rekey_index theirs,
-    const fips_rekey_carry *carry, fipsd_peer_ticket *ticket);
+    fips_rekey_setup_facts *facts, fipsd_peer_ticket *ticket);
 /* handlers.c */
 fips_instant hs_now(handlers *h);
 uint64_t hs_now_ms(handlers *h);     /* monotonic millis since origin */

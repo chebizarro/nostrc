@@ -1259,3 +1259,13 @@ add_dependencies(fipsd_tests fipsd_node_farewell_test)
 add_test(NAME FipsdNodeFarewellTest COMMAND fipsd_node_farewell_test)
 set_tests_properties(FipsdNodeFarewellTest PROPERTIES TIMEOUT 60 LABELS "fips;node" ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdNodeFarewellTest OWNER fipsd TARGETS fipsd_node_farewell_test)
+
+# nostrc-4pg4o: the dispatcher's dial/settle and install chains stay within a
+# budget of its fiber stack (libgo's stack paint high-water mark).
+fipsd_unit_test(fipsd_node_stack_budget_test test_node_stack_budget.c)
+target_sources(fipsd_node_stack_budget_test PRIVATE handshake_fixture.c)
+add_dependencies(fipsd_tests fipsd_node_stack_budget_test)
+add_test(NAME FipsdNodeStackBudgetTest COMMAND fipsd_node_stack_budget_test)
+set_tests_properties(FipsdNodeStackBudgetTest PROPERTIES TIMEOUT 60 LABELS "fips;node" SKIP_RETURN_CODE 77
+  ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdNodeStackBudgetTest OWNER fipsd TARGETS fipsd_node_stack_budget_test)

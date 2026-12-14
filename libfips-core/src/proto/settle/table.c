@@ -30,9 +30,27 @@ static fips_settle_meta *redial(fips_settle_table_state *s,const fips_node_addr 
 }
 static void clear_meta(fips_settle_table_state *s,uint64_t link)
 { fips_settle_meta *m=meta(s,link); if (m) memset(m,0,sizeof(*m)); }
+/* A leg's metadata without its msg1 copy, as a step reads it back after
+ * clearing or rewriting the slot. Steps run on the node dispatcher's bounded
+ * fiber stack and inline into run(), so none copies a whole fips_settle_meta
+ * or fips_settle_leg (FIPS_SETTLE_MESSAGE_CAPACITY bytes each) onto it
+ * (nostrc-4pg4o). */
+typedef struct meta_head {
+    bool active, asked, answered, connecting, redial, pending_redial;
+    bool replaces, sent, has_cap, has_held, restart, staged_replace;
+    fips_node_addr peer; uint64_t link, held; uint32_t cap;
+    uint8_t ephemeral[32], epoch[8]; fips_instant armed;
+} meta_head;
+static meta_head head(const fips_settle_meta *m)
+{
+    meta_head a={.active=m->active,.asked=m->asked,.answered=m->answered,.connecting=m->connecting,.redial=m->redial,
+        .pending_redial=m->pending_redial,.replaces=m->replaces,.sent=m->sent,.has_cap=m->has_cap,.has_held=m->has_held,
+        .restart=m->restart,.staged_replace=m->staged_replace,.peer=m->peer,.link=m->link,.held=m->held,.cap=m->cap,.armed=m->armed};
+    memcpy(a.ephemeral,m->ephemeral,32); memcpy(a.epoch,m->epoch,8); return a;
+}
 /* A missing redial-erase mutation retains the coalesced metadata slot until
  * reuse; production always erases it with its leg/answer. */
-static void retain_redial(fips_settle_meta *slot,const fips_settle_meta *old)
+static void retain_redial(fips_settle_meta *slot,const meta_head *old)
 { *slot=(fips_settle_meta){.active=true,.link=old->link,.peer=old->peer,.pending_redial=true,.armed=old->armed}; }
 static fips_settle_output *emit(context *c,fips_settle_output_kind kind)
 {
@@ -112,7 +130,7 @@ static fips_settle_refusal remembered(context *c,const fips_settle_read *read)
 }
 /* An answered candidate held beside an incumbent, reaped unproven at its
  * deadline: its ephemeral cools for one more handshake window. */
-static void cool(context *c,const fips_settle_meta *m)
+static void cool(context *c,const meta_head *m)
 {
     if (!m->active || !m->answered || !m->redial || SETTLE_FAULT(CooldownForgotten)) return;
     fips_instant until=settle_deadline(c->now,c->table->params.handshake);
@@ -182,8 +200,8 @@ static fips_status abandon(context *c,uint64_t link)
 {
     fips_settle_meta *m=meta(c->s,link);
     if (m && m->connecting) return retire(c,link,true,!SETTLE_FAULT(ConnectingCloses));
-    fips_settle_leg leg;
-    if (!fips_settle_leg_take(&c->s->legs,link,&leg)) return FIPS_OK;
+    fips_settle_leg_owned leg;
+    if (!fips_settle_leg_take_owned(&c->s->legs,link,&leg)) return FIPS_OK;
     uncross(c->s,link); TRY(free_lease(c,&leg.lease)); return retire(c,link,true,false);
 }
 static bool capped(context *c,const fips_node_addr *peer)
@@ -284,7 +302,7 @@ static fips_status install(context *c,fips_settle_held value,fips_settle_build b
     OUT(o,FIPS_SETTLE_OUT_INSTALL); o->has_peer=true; o->peer=value.peer; o->link=value.link; o->pair=value.current; o->build=build; o->initiator=initiator;
     o->lease=*lease; *lease=(fips_rekey_index_lease){0}; return reset(c,value.peer,transition);
 }
-static fips_status refuse_leg(context *c,fips_node_addr peer,fips_settle_leg *leg)
+static fips_status refuse_leg(context *c,fips_node_addr peer,fips_settle_leg_owned *leg)
 {
     TRY(reject(c,&peer,NULL,FIPS_SETTLE_DENIAL_CAP,FIPS_SETTLE_GATE_ACCEPT)); TRY(free_lease(c,&leg->lease)); return retire(c,leg->link,true,false);
 }
@@ -297,11 +315,11 @@ static fips_status sent(context *c,uint64_t link)
     if (held(c->s,&peer)) { if (m && m->answered && m->redial && SETTLE_FAULT(RedialInstallsAtSent)) return swap(c,link,NULL,m->staged_replace ? FIPS_SETTLE_WHY_REPLACEMENT : m->restart ? FIPS_SETTLE_WHY_RESTART : FIPS_SETTLE_WHY_REDIAL,NULL); if (m && m->answered) m->sent=true; return FIPS_OK; }
     bool keep=m && m->pending_redial && (SETTLE_FAULT(RedialLegKept) || SETTLE_FAULT(RedialEntryKeptAtPromote));
     if (m && !keep) m->pending_redial=false;
-    fips_settle_leg leg;
-    if (capped(c,&peer)) { if (fips_settle_leg_take(&c->s->legs,link,&leg)) return refuse_leg(c,peer,&leg); return FIPS_OK; }
+    fips_settle_leg_owned leg;
+    if (capped(c,&peer)) { if (fips_settle_leg_take_owned(&c->s->legs,link,&leg)) return refuse_leg(c,peer,&leg); return FIPS_OK; }
     const fips_settle_link *r=fips_settle_link_get(&c->s->links,link);
     if (!m || !m->answered || !r) return FIPS_OK;
-    fips_settle_meta a=*m; if (!fips_settle_leg_take(&c->s->legs,link,&leg)) return FIPS_OK;
+    meta_head a=head(m); if (!fips_settle_leg_take_owned(&c->s->legs,link,&leg)) return FIPS_OK;
     clear_meta(c->s,link); if (keep) retain_redial(m,&a);
     fips_settle_held h={.peer=peer,.link=link,.current=r->setup,.installed=c->now,.has_setup=true};
     memcpy(h.epoch,a.epoch,8); memcpy(h.setup,a.ephemeral,32);
@@ -319,15 +337,18 @@ static bool inside(context *c,const fips_node_addr *peer)
 static fips_status hello(context *c,uint64_t link,fips_settle_bytes msg2,fips_rekey_index_lease *lease)
 {
     fips_settle_meta *m=meta(c->s,link); if (!m || !m->asked) return free_lease(c,lease);
-    fips_settle_meta a=*m;
+    meta_head a=head(m);
     if (a.redial) {
+        /* Another link's pending redial: this asked slot is not one. */
         fips_settle_meta *old=redial(c->s,&a.peer); if (old) TRY(abandon(c,old->link));
         if (!SETTLE_FAULT(RedialMemoryIgnored)) TRY(fips_settle_gate_redialed(&c->s->gates,a.peer,a.ephemeral,c->now,&c->table->params));
     }
-    fips_settle_start start={.link=link,.has_peer=true,.peer=a.peer,.msg1=a.msg1,.msg1_len=a.msg1_len,.lease=lease}; fips_settle_leg old;
-    TRY(fips_settle_leg_open(&c->s->legs,&start,true,msg2.bytes,msg2.length,c->now,&c->table->params,&old));
+    /* Nothing above wrote this link's slot: its msg1 opens the leg in place. */
+    m=meta(c->s,link); if (!m) return FIPS_ERR_RANGE;
+    fips_settle_start start={.link=link,.has_peer=true,.peer=a.peer,.msg1=m->msg1,.msg1_len=m->msg1_len,.lease=lease}; fips_settle_leg_owned old;
+    TRY(fips_settle_leg_open_owned(&c->s->legs,&start,true,msg2.bytes,msg2.length,c->now,&c->table->params,&old));
     if (old.active) TRY(free_lease(c,&old.lease));
-    m=meta(c->s,link); *m=a; m->asked=false; m->answered=true; m->pending_redial=a.redial; m->armed=c->now;
+    m->asked=false; m->answered=true; m->pending_redial=a.redial; m->armed=c->now;
     /* A peer that restarted holds no session on this node's dial. */
     if (a.redial && !a.restart && inside(c,&a.peer)) { fips_settle_held *h=held(c->s,&a.peer); h->has_crossed=true; h->crossed=link; }
     if (a.redial && SETTLE_FAULT(RedialNeverExpires)) for (size_t i=0;i<c->s->legs.capacity;++i) if (c->s->legs.slots[i].active && c->s->legs.slots[i].link==link) c->s->legs.slots[i].deadline=settle_deadline(c->now,(fips_duration){86400,0});
@@ -336,19 +357,19 @@ static fips_status hello(context *c,uint64_t link,fips_settle_bytes msg2,fips_re
 }
 static fips_status dial(context *c,const fips_settle_dial *d)
 {
-    uint64_t link=d->link; bool opened=!d->has_link; fips_settle_meta connect={.peer=d->peer,.has_cap=d->has_cap,.cap=d->cap};
+    uint64_t link=d->link; bool opened=!d->has_link; meta_head connect={.peer=d->peer,.has_cap=d->has_cap,.cap=d->cap};
     fips_settle_held *h=held(c->s,&d->peer); if (h) { connect.has_held=true; connect.held=h->link; }
     if (d->has_link) {
         fips_settle_meta *m=meta(c->s,link);
         if (m && m->connecting) {
-            connect=*m; memset(m,0,sizeof(*m));
+            connect=head(m); memset(m,0,sizeof(*m));
             if (!fips_settle_link_get(&c->s->links,link)) opened=true;
         } else if (!fips_settle_link_get(&c->s->links,link)) return free_lease(c,d->lease);
     }
     if (opened) TRY(open_link(c,&d->to,FIPS_LINK_OUTBOUND,&link));
     fips_settle_start start={.link=link,.has_peer=true,.peer=connect.peer,.has_cap=connect.has_cap,.cap=connect.cap,
         .has_held=connect.has_held,.held=connect.held,.msg1=d->msg1.bytes,.msg1_len=d->msg1.length,.lease=d->lease};
-    fips_settle_leg old; TRY(fips_settle_leg_open(&c->s->legs,&start,false,NULL,0,c->now,&c->table->params,&old));
+    fips_settle_leg_owned old; TRY(fips_settle_leg_open_owned(&c->s->legs,&start,false,NULL,0,c->now,&c->table->params,&old));
     if (old.active) TRY(free_lease(c,&old.lease));
     if (opened) { OUT(o,FIPS_SETTLE_OUT_OPENED); o->link=link; }
     return FIPS_OK;
@@ -380,17 +401,17 @@ static fips_status answer_stored(context *c,const fips_settle_leg *leg)
 }
 static fips_status dialed(context *c,fips_node_addr peer,uint64_t link,const uint8_t epoch[8],const fips_settle_pair *from,fips_settle_transition transition)
 {
-    fips_settle_leg leg; if (!fips_settle_leg_take(&c->s->legs,link,&leg)) return FIPS_OK;
+    fips_settle_leg_owned leg; if (!fips_settle_leg_take_owned(&c->s->legs,link,&leg)) return FIPS_OK;
     if (capped(c,&peer)) return refuse_leg(c,peer,&leg);
     clear_meta(c->s,link); fips_settle_held h={.peer=peer,.link=link,.current=*from,.heard=true,.installed=c->now}; memcpy(h.epoch,epoch,8);
     return install(c,h,FIPS_SETTLE_BUILD_FRESH,true,&leg.lease,transition);
 }
 static fips_status moveto(context *c,fips_node_addr peer,uint64_t link,const fips_settle_pair *from,bool own)
 {
-    fips_settle_held *h=held(c->s,&peer); fips_settle_leg leg;
+    fips_settle_held *h=held(c->s,&peer); fips_settle_leg_owned leg;
     const fips_settle_meta *redialing=redial(c->s,&peer);
     bool pending=redialing && !(redialing->answered && redialing->restart); uint64_t crossing=redialing ? redialing->link : 0;
-    if (!h || !fips_settle_leg_take(&c->s->legs,link,&leg)) return FIPS_OK;
+    if (!h || !fips_settle_leg_take_owned(&c->s->legs,link,&leg)) return FIPS_OK;
     uint64_t old=h->link; bool unpin=own || (leg.has_held && leg.held==old && !SETTLE_FAULT(UnpinOwnOnly));
     bool has_sending=h->has_sending; fips_settle_pair sending=h->sending; h->has_sending=false;
     const fips_settle_link *newrec=fips_settle_link_get(&c->s->links,link);
@@ -429,7 +450,7 @@ static fips_status moveto(context *c,fips_node_addr peer,uint64_t link,const fip
  * and its link is retired by the close rule. */
 static fips_status drop_dial(context *c,uint64_t link,bool *dropped)
 {
-    fips_settle_leg gone; *dropped=fips_settle_leg_take(&c->s->legs,link,&gone); if (!*dropped) return FIPS_OK;
+    fips_settle_leg_owned gone; *dropped=fips_settle_leg_take_owned(&c->s->legs,link,&gone); if (!*dropped) return FIPS_OK;
     TRY(free_lease(c,&gone.lease)); return retire(c,link,true,false);
 }
 /* The restart leg of the peer this dial, whose msg2 at `epoch` proves the
@@ -488,8 +509,8 @@ static fips_status swap(context *c,uint64_t link,const fips_settle_pair *from,fi
 {
     if (ran) *ran=false;
     if (!swappable(c,link)) return FIPS_OK;
-    fips_settle_meta a=*meta(c->s,link); const fips_settle_link *r=fips_settle_link_get(&c->s->links,link);
-    fips_settle_pair pair=from ? *from : r->setup; fips_settle_leg leg; (void)fips_settle_leg_take(&c->s->legs,link,&leg);
+    meta_head a=head(meta(c->s,link)); const fips_settle_link *r=fips_settle_link_get(&c->s->links,link);
+    fips_settle_pair pair=from ? *from : r->setup; fips_settle_leg_owned leg; (void)fips_settle_leg_take_owned(&c->s->legs,link,&leg);
     clear_meta(c->s,link); unpend(c->s,&a.peer);
     fips_settle_held *old=held(c->s,&a.peer); bool existed=old!=NULL, heard_before=old && old->heard;
     if (old) { old->has_crossed=false; old->has_moved=false; }
@@ -568,8 +589,8 @@ static fips_status hold_redial(context *c,fips_node_addr peer,uint64_t link)
 {
     fips_settle_held *h=held(c->s,&peer); if (!h) return FIPS_OK;
     uint64_t on=h->link; fips_settle_pair pair=h->current; fips_settle_liveness live=liveness(h);
-    fips_settle_meta *m=meta(c->s,link); bool answered=m && m->answered; fips_settle_meta a=answered ? *m : (fips_settle_meta){0};
-    fips_settle_leg leg; bool took=fips_settle_leg_take(&c->s->legs,link,&leg);
+    fips_settle_meta *m=meta(c->s,link); bool answered=m && m->answered; meta_head a=answered ? head(m) : (meta_head){0};
+    fips_settle_leg_owned leg; bool took=fips_settle_leg_take_owned(&c->s->legs,link,&leg);
     if (answered) clear_meta(c->s,link);
     if (!took || !answered) { if (took) fips_rekey_index_lease_drop(&leg.lease); return FIPS_OK; }
     unpend(c->s,&peer); h->has_crossed=false; h->has_moved=false;
@@ -588,8 +609,8 @@ static fips_status hold_redial(context *c,fips_node_addr peer,uint64_t link)
 static fips_status yield_leg(context *c,fips_node_addr peer,uint64_t link)
 {
     unpend(c->s,&peer); fips_settle_held *h=held(c->s,&peer); if (h) h->has_crossed=false;
-    clear_meta(c->s,link); fips_settle_leg leg;
-    if (fips_settle_leg_take(&c->s->legs,link,&leg)) TRY(free_lease(c,&leg.lease));
+    clear_meta(c->s,link); fips_settle_leg_owned leg;
+    if (fips_settle_leg_take_owned(&c->s->legs,link,&leg)) TRY(free_lease(c,&leg.lease));
     return retire(c,link,true,false);
 }
 /* The operator disconnected `peer`: its pending redial goes with it. */
@@ -778,8 +799,8 @@ static fips_status run(context *c,const fips_settle_input *in)
     }
     case FIPS_SETTLE_IN_UNSENDABLE: {
         const fips_settle_leg *leg=fips_settle_leg_get(&s->legs,in->data.link); if (!leg || !leg->answer) return FIPS_OK;
-        fips_settle_leg gone; if (!fips_settle_leg_take(&s->legs,in->data.link,&gone)) return FIPS_OK;
-        fips_settle_meta *m=meta(s,in->data.link); fips_settle_meta saved=m ? *m : (fips_settle_meta){0};
+        fips_settle_leg_owned gone; if (!fips_settle_leg_take_owned(&s->legs,in->data.link,&gone)) return FIPS_OK;
+        fips_settle_meta *m=meta(s,in->data.link); meta_head saved=m ? head(m) : (meta_head){0};
         uncross(s,in->data.link); TRY(free_lease(c,&gone.lease)); TRY(retire(c,in->data.link,true,!SETTLE_FAULT(UnsendableCloses)));
         if (m && saved.pending_redial && SETTLE_FAULT(UnsendableKeepsRedial)) retain_redial(m,&saved);
         if (SETTLE_FAULT(CooldownOnDenial)) cool(c,&saved); /* production: a denial starts no cooldown */
@@ -951,8 +972,8 @@ static fips_status reap(context *c,const uint64_t *only)
 {
     fips_settle_leg *found;
     while ((found=first_leg(&c->s->legs,true,c->now,only))!=NULL) {
-        uint64_t link=found->link; fips_settle_leg leg; (void)fips_settle_leg_take(&c->s->legs,link,&leg);
-        fips_settle_meta *m=meta(c->s,link); fips_settle_meta saved=m ? *m : (fips_settle_meta){0};
+        uint64_t link=found->link; fips_settle_leg_owned leg; (void)fips_settle_leg_take_owned(&c->s->legs,link,&leg);
+        fips_settle_meta *m=meta(c->s,link); meta_head saved=m ? head(m) : (meta_head){0};
         uncross(c->s,link); TRY(free_lease(c,&leg.lease)); TRY(retire(c,link,true,false));
         if (m && saved.pending_redial && SETTLE_FAULT(RedialLegKept)) retain_redial(m,&saved);
         cool(c,&saved);
@@ -985,7 +1006,7 @@ fips_status fips_settle_table_close(fips_settle_table *t,fips_instant now)
 {
     context c; TRY(begin(t,now,&c)); fips_settle_leg *found; bool first_lease=true;
     while ((found=first_leg(&c.s->legs,false,now,NULL))!=NULL) {
-        uint64_t link=found->link; fips_settle_leg leg; (void)fips_settle_leg_take(&c.s->legs,link,&leg);
+        uint64_t link=found->link; fips_settle_leg_owned leg; (void)fips_settle_leg_take_owned(&c.s->legs,link,&leg);
         if (first_lease && SETTLE_FAULT(LeaseKept)) fips_rekey_index_lease_drop(&leg.lease); else TRY(free_lease(&c,&leg.lease));
         first_lease=false; TRY(retire(&c,link,false,false));
     }
@@ -1036,7 +1057,7 @@ fips_status fips_settle_table_open_link(fips_settle_table *t,const fips_settle_p
 }
 fips_status fips_settle_table_drop_leg(fips_settle_table *t,uint64_t link,bool *found,fips_rekey_index_lease *lease)
 {
-    context c; TRY(begin(t,(fips_instant){0},&c)); fips_settle_leg leg; bool got=fips_settle_leg_take(&c.s->legs,link,&leg);
+    context c; TRY(begin(t,(fips_instant){0},&c)); fips_settle_leg_owned leg; bool got=fips_settle_leg_take_owned(&c.s->legs,link,&leg);
     if (got) { clear_meta(c.s,link); uncross(c.s,link); }
     commit(t); *found=got; if (got) *lease=leg.lease; return FIPS_OK;
 }
@@ -1047,12 +1068,12 @@ fips_status fips_settle_table_unadopt(fips_settle_table *t,const fips_node_addr 
     commit(t); *found=got; if (got) *out=value; return FIPS_OK;
 }
 #ifdef FIPS_TEST_HOOKS
-static fips_status answer_leg(context *c,uint64_t link,fips_settle_leg *leg)
-{ if (!fips_settle_leg_take(&c->s->legs,link,leg)) return FIPS_ERR_RANGE; clear_meta(c->s,link); uncross(c->s,link); return FIPS_OK; }
+static fips_status answer_leg(context *c,uint64_t link,fips_settle_leg_owned *leg)
+{ if (!fips_settle_leg_take_owned(&c->s->legs,link,leg)) return FIPS_ERR_RANGE; clear_meta(c->s,link); uncross(c->s,link); return FIPS_OK; }
 fips_status fips_settle_table_hold_answer(fips_settle_table *t,fips_node_addr peer,uint64_t link,const fips_settle_pair *pair,
     const uint8_t epoch[8],const uint8_t ephemeral[32],fips_instant now)
 {
-    context cx, *c=&cx; TRY(begin(t,now,c)); fips_settle_leg leg; TRY(answer_leg(c,link,&leg));
+    context cx, *c=&cx; TRY(begin(t,now,c)); fips_settle_leg_owned leg; TRY(answer_leg(c,link,&leg));
     fips_settle_held *h=held(c->s,&peer);
     if (h) { uint64_t on=h->link; TRY(seat(c,peer,on,pair,epoch,ephemeral)); TRY(rehold(c,peer,on,pair,&leg.lease)); }
     else TRY(free_lease(c,&leg.lease));
@@ -1061,7 +1082,7 @@ fips_status fips_settle_table_hold_answer(fips_settle_table *t,fips_node_addr pe
 fips_status fips_settle_table_move_answer(fips_settle_table *t,fips_node_addr peer,uint64_t link,const fips_settle_pair *pair,
     const uint8_t epoch[8],const uint8_t ephemeral[32],fips_instant now)
 {
-    context cx, *c=&cx; TRY(begin(t,now,c)); fips_settle_leg leg; TRY(answer_leg(c,link,&leg));
+    context cx, *c=&cx; TRY(begin(t,now,c)); fips_settle_leg_owned leg; TRY(answer_leg(c,link,&leg));
     fips_settle_held *h=held(c->s,&peer);
     if (!h) { TRY(free_lease(c,&leg.lease)); TRY(retire(c,link,true,true)); commit(t); return FIPS_OK; }
     uint64_t old=h->link; fips_settle_liveness live=liveness(h);
