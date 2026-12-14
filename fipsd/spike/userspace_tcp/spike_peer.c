@@ -53,7 +53,8 @@ static void write_all(int fd, const uint8_t *b, size_t n)
 {
     while (n) { ssize_t w = write(fd, b, n); if (w < 0 && errno == EINTR) continue; CHECK(w > 0); b += w; n -= (size_t)w; }
 }
-typedef struct echo_job { fipsd_ustack_listener *l; size_t total; } echo_job;
+static double now_s(void);
+typedef struct echo_job { fipsd_ustack_listener *l; size_t total; double eof_at; } echo_job;
 static void *echo_thread(void *arg)
 {
     echo_job *j = arg;
@@ -67,6 +68,7 @@ static void *echo_thread(void *arg)
         if (n == 0) break;
         write_all(fd, buf, (size_t)n); j->total += (size_t)n;
     }
+    j->eof_at = now_s();   /* what is still queued goes after the release (the close tail, nostrc-gvvki) */
     CHECK(shutdown(fd, SHUT_WR) == 0);
     close(fd);
     return NULL;
@@ -174,19 +176,22 @@ int main(int argc, char **argv)
     if (listen_port) {
         CHECK(pthread_join(echo, NULL) == 0);
         printf("ECHOED %zu bytes for a kernel TCP client over the TUN peer\n", ej.total);
+        printf("ECHO_EOF %.6f\n", ej.eof_at);   /* CLOCK_MONOTONIC, as the script's kernel client reads it */
     }
+    if (stats_path) write_stats(stats_path, fipsd_assembly_provider(a));
+    CHECK(fipsd_ustack_quiesce(st, WAIT_MS) == 0);  /* every stream delivered and closed before the node stops */
+    /* After the quiesce: what a connection released at close still sent (its tail's RTOs) is counted too. */
     fipsd_ustack_counters us = fipsd_ustack_counters_read(st);
     fipsd_ipv6_shim_counters k = fipsd_ipv6_shim_counters_read(fipsd_assembly_shim(a));
     printf("ustack frames_in=%llu frames_out=%llu out_full=%llu retransmits=%llu partial_acks=%llu oow_acks=%llu "
-           "dsacks=%llu reorder_undos=%llu partial_held=%llu; "
+           "dsacks=%llu reorder_undos=%llu partial_held=%llu rtos=%llu; "
            "shim forwarded=%llu delivered=%llu send_refused=%llu clamped_out=%llu clamped_in=%llu\n",
            (unsigned long long)us.frames_in, (unsigned long long)us.frames_out, (unsigned long long)us.out_full,
            (unsigned long long)us.retransmits, (unsigned long long)us.partial_acks, (unsigned long long)us.oow_acks,
            (unsigned long long)us.dsacks, (unsigned long long)us.reorder_undos, (unsigned long long)us.partial_held,
+           (unsigned long long)us.rtos,
            (unsigned long long)k.forwarded, (unsigned long long)k.delivered,
            (unsigned long long)k.send_refused, (unsigned long long)k.clamped_out, (unsigned long long)k.clamped_in);
-    if (stats_path) write_stats(stats_path, fipsd_assembly_provider(a));
-    CHECK(fipsd_ustack_quiesce(st, WAIT_MS) == 0);  /* every stream delivered and closed before the node stops */
     fipsd_runtime_shutdown(rt); CHECK(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     fipsd_runtime_destroy(rt);
     fipsd_assembly_destroy(a);

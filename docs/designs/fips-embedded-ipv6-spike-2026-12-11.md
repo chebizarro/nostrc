@@ -119,7 +119,8 @@ were measured with them.
   in place of the TUN (nostrc-n64iq.6).
 - Tests: `FipsdUstackTest` (`fipsd/tests/test_ustack.c`) supersedes `spike_two_nodes.c`; `FipsdUstackStop*Test`
   (stop order and close races), `FipsdUstackAssemblyTest`, `FipsdUstackOrphanTest`; each also runs on the loopback
-  TCP pairs (`*LoopbackTcpTest`). Loss and reordering: `FipsdUstackLossRecoveryTest`, `FipsdUstackReorderTest`.
+  TCP pairs (`*LoopbackTcpTest`). Loss and reordering: `FipsdUstackLossRecoveryTest`, `FipsdUstackReorderTest`,
+  `FipsdUstackOrphanLossTest` (loss in the tail of a connection released at close).
 - `fipsd/spike/userspace_tcp/spike_peer.c` (`fipsd_spike_userspace_peer`): one embedded node built by
   `fipsd_assembly_create_with` from a normal fipsd YAML file (identity, UDP, peers), using the `fipsd_ustack_*`
   stream calls; the peer is addressed by npub.
@@ -527,9 +528,8 @@ kernel → embedded went from 3.4 to 28.0 s and embedded → kernel from 11.1 to
      the segments after it are still on their way. Such a hole is resent if the threshold comes after all, or by
      the RTO.
 
-   A peer that doesn't offer SACK keeps lwIP's Reno and NewReno as before. So do orphans (connections released to
-   lwIP at close) against any peer. Against a Linux peer that now negotiates SACK, an orphan's tail recovers as wave
-   33's SACK build did, mostly by RTO (nostrc-gvvki).
+   A peer that doesn't offer SACK keeps lwIP's Reno and NewReno as before. Connections released to lwIP at close
+   kept lwIP's Reno against any peer until wave 37 ("Loss recovery after the close").
 
 The other candidates:
 - Timestamps (`LWIP_TCP_TIMESTAMPS 1`), measured as separate builds over the same two rounds:
@@ -590,6 +590,80 @@ retransmitted anything:
 - `FipsdUstackTest` scenario 1: 0 retransmissions in every run; 63 → 68 Mbit/s each way.
 - `fipsd_ustack_perf`, 32 MiB, three rounds of 5-run medians, Mbit/s: oneway 106.5 → 126.7, both 160.1 → 152.8,
   streams 100.1 → 104.7. Single rounds swung from 56 to 162 on the shared VM.
+
+## Loss recovery after the close (wave 37, nostrc-gvvki)
+
+**Problem.** The stack releases a connection's PCB to lwIP at close while data is still queued (`maybe_release`), in
+two ways:
+- An orphan. The application closed its descriptor while the peer's side stays open (nostrc-n64iq.14). The PCB's
+  callback arg is the stack.
+- Detached after the peer's FIN. The peer finished first and the application then shut down, so the PCB is in
+  LAST_ACK with up to `TCP_SND_BUF` (76 KiB) queued. Its callback arg is NULL. Any echo or request/response server
+  whose client half-closes ends this way, including the spike's echo in `mixed_tun_interop.sh`.
+
+Wave 36's recovery state lived on `ustack_conn`, and its hooks found it from the PCB's callback arg (`conn_of`), so a
+released PCB had none. It fell back to lwIP's Reno, which against a Linux peer that negotiates SACK seldom counts
+three duplicate ACKs: the window moves, or the SACK rides on data ("Reordering, SACK and D-SACK"). It also lost
+NewReno's partial ACKs (no sent callback). A loss in the tail therefore waited for the RTO.
+
+**Change.** The state moved off the connection into a `ustack_rec` per PCB. It is attached as an lwIP ext arg when
+the connection is made (`LWIP_TCP_PCB_NUM_EXT_ARGS` 1 → 2) and freed by the slot's `destroy` callback. lwIP calls that
+from `tcp_free`, which every end of a PCB passes through: close, RST, abort, the FIN_WAIT_2 timeout, the end of
+TIME_WAIT, the stack's teardown. So the state lives exactly as long as the PCB, and a hook that reaches it from a
+live PCB cannot see freed memory. lwIP also calls no sent callback on the ACK that frees a PCB in LAST_ACK. Keeping
+the whole `ustack_conn` alive in a draining state until the PCB is freed was the alternative, but it would mean
+holding the pair, channels and pumps open for a PCB that no longer needs them, and teaching every path that frees a
+connection about it. The hooks now look up `rec_of(pcb)`. A released PCB keeps a sent callback (`on_released_sent`)
+for NewReno, its error callback and arg unchanged. Vendored lwIP unchanged.
+
+A new counter, `rtos`, counts lwIP's retransmission timeouts: a retransmission from the first unacknowledged byte,
+with `TF_RTO`, sent while lwIP's timers run. Fast retransmits and partial ACKs go from input processing.
+
+**Test.** `FipsdUstackOrphanLossTest` (two in-process nodes) covers both kinds of release. B's window edge is held
+32 KiB into the stream, through the drop seam rewriting B's ACKs, until A's connection is freed. So 56 KiB is still
+queued in lwIP when the release happens. The seam then loses the 8th and 12th segments of that tail and makes B's
+window move as a Linux receiver's does: each pure ACK offers one unit (4 bytes) more than the last. Results:
+- Before (released PCBs without the stack's recovery, the same build otherwise): both holes resent only after the
+  RTO, 0.75–0.76 s after the loss, with one more go-back-N resend. The test fails on `rtos`, on macOS and Linux.
+- Now: hole 1 by fast retransmit from SACK, hole 2 by a NewReno partial ACK, each 1–3 ms after its loss, once each,
+  with no RTO.
+
+Where the pair cannot show the application's close (Windows) the orphan case is skipped. The detached case runs
+everywhere.
+
+**Gates.**
+- macOS Release (clang): the 26 tests labelled `ustack` pass.
+- macOS ASan+UBSan and TSan, Debug: the 18 `FipsdUstack*` tests, 10 rounds each, with no failures and no sanitizer
+  reports.
+- Linux arm64, GCC 13.3 Release `-Werror`: 0 warnings, and the 18 tests pass 10 rounds.
+- Windows ARM64 (CLANGARM64 Debug): builds with 0 warnings. The 18 tests passed in 8 rounds except one
+  `FipsdUstackBackpressureTest` run, which retransmitted once. Across all Windows runs that was 1 of 78 with the change
+  and 0 of 70 without it in an interleaved A/B. The difference is not attributable; it is filed as nostrc-xxptg.
+
+**Numbers.** Linux arm64 VM, GCC Release, 4 MiB each way at once, 1 % loss on the mesh link. "Before" is the same
+build with released PCBs denied the stack's recovery. The close tail runs from the embedded echo reading the kernel
+client's end of stream to the kernel client reading the echo's end; `mixed_tun_interop.sh` now prints it. Runs were
+interleaved. In the attributed runs, a diagnostic build logged each lwIP RTO's PCB, and the spike's counters are read
+after the quiesce, so the released PCBs' RTOs are counted too.
+
+| mesh link | runs | kernel → embedded, median s | close tail, median (worst) s | tails over 0.5 s | lwIP RTOs on released PCBs (attributed runs) | on live PCBs |
+|---|---|---|---|---|---|---|
+| steered | 27 → 27 | 2.34 → 2.27 | 0.004 (1.44) → 0.006 (1.46) | 6 → 3 | 2 → 2 (17 runs each) | 19 → 12 |
+| `REORDER=1` | 21 → 32 | 2.15 → 2.17 | 0.005 (2.60) → 0.001 (1.42) | 4 → 1 | 6 → 1 (11 → 23 runs) | 7 → 18 |
+
+What the RTOs on released PCBs show:
+- **Before:** all 8 were detached PCBs in LAST_ACK that never started a recovery, with 2–15 KiB in flight behind the
+  hole. Each was a loss that SACK could have repaired, and each cost a 1.2–2.6 s close tail.
+- **Now:** 3 remain, none of that kind. Two lost the stream's last one or two segments (327 and 2314 bytes in
+  flight), which leaves nothing behind the hole to SACK. One lost its own fast retransmit.
+
+Both remaining kinds need loss detection that lwIP does not have: a tail loss probe, or lost-retransmit detection
+(RACK-TLP, nostrc-w4ktp). The same lost retransmissions cause most of the RTOs on live PCBs, in both builds, during
+recovery with a full window. Throughput and the kernel's counts did not move beyond the spread between runs.
+
+One `REORDER=1` run with the change failed before any data moved. The embedded node aborted on a check before its
+connect returned, and the script deleted the logs. It did not recur in 12 more runs. It is filed as nostrc-zfm86, and
+the script now prints both nodes' logs on any failed exit.
 
 ## Recommended design
 
@@ -729,7 +803,7 @@ userspace TCP over the IPv6 shim.**
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| Throughput variance in mixed mode (11–106 Mbit/s; `frames_out` well above the minimum, so retransmissions) on a loaded 2-vCPU VM | slow sessions under loss | the shim and the stack push back instead of dropping, and lwIP recovers several losses per window without the RTO ("Back-pressure, loss recovery and held host datagrams"); both ends SACK and tolerate reordering ("Reordering, SACK and D-SACK"); orphans still recover as Reno |
+| Throughput variance in mixed mode (11–106 Mbit/s; `frames_out` well above the minimum, so retransmissions) on a loaded 2-vCPU VM | slow sessions under loss | the shim and the stack push back instead of dropping, and lwIP recovers several losses per window without the RTO ("Back-pressure, loss recovery and held host datagrams"); both ends SACK and tolerate reordering ("Reordering, SACK and D-SACK"), connections released at close included ("Loss recovery after the close") |
 | lwIP symbol namespace | link clashes in consumers (one already) | prefixed vendored build + hidden visibility in `libfipsnode` |
 | Graceful-stop correctness (findings 2–3) | truncated streams or hung peers at shutdown | quiesce semantics + pipe drain on shim stop; tests for FIN/TIME_WAIT/CLOSEPEND paths |
 | Process-global fiber scheduler | a host using libgo or wanting two nodes | document one node per process; `gof_init` coexistence test |
