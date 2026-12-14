@@ -995,8 +995,25 @@ static void send_miss_body(void)
     assert(a->t->ops->send(a->t, &alias, frame_buf, sizeof frame_buf) == -1);
     assert(a->t->ops->connection_state(a->t, &alias) == FIPSD_TRANSPORT_CONN_NONE);
     assert(dials_of(a) == 4);
+    /* The node closes an address while a send's dial to it is on the air (the
+     * link it lost), then asks for it again: its redial joins that dial, as
+     * upstream's connect_async joins `connecting`, which a close leaves alone.
+     * A second dial would race the first to a duplicate-node decline. */
+    assert(fipsd_ble_radio_drop_links(a->radio) == 1);
+    await_free(a, FIPSD_TRANSPORT_DISCONNECTED, &b->addr); await_pooled(a, 0);
+    fipsd_ble_radio_set_hold(a->radio, true);
+    assert(tsend(a, b, 64, 10) == -1);
+    a->t->ops->close_connection(a->t, &b->addr);
+    assert(a->t->ops->connection_state(a->t, &b->addr) == FIPSD_TRANSPORT_CONN_NONE);
+    assert(a->t->ops->connect_async(a->t, &b->addr) == 0);
+    assert(a->t->ops->connection_state(a->t, &b->addr) == FIPSD_TRANSPORT_CONN_CONNECTING);
+    assert(tsend(a, b, 64, 10) == -1);
+    fipsd_ble_radio_set_hold(a->radio, false);
+    await_free(a, FIPSD_TRANSPORT_CONNECTED, &b->addr);
+    assert(dials_of(a) == 5);
+    assert(tsend(a, b, 64, 11) == 0); await_packet(b, a, 64, 11);
     puts("send miss: fails and dials once (later sends join it), next send finds the channel, a lost link redialled by the next send, "
-         "a refusal backs the sends' dials off, a challenger alias never dialled: ok");
+         "a refusal backs the sends' dials off, a challenger alias never dialled, a closed address asked for again joins its dial: ok");
 }
 static bool probe_pending(tnode *n, const fipsd_ble_peer *p)
 {

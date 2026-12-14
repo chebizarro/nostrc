@@ -945,7 +945,14 @@ static int dial_locked(ble_instance *u, const fipsd_ble_peer *p, const fips_tran
                        uint32_t *failures)
 {
     if ((*failures = ble_dial_backoff_waiting(&u->dial_backoff, p, now))) return -1;
-    for (ble_dial *d = u->dials; d; d = d->next) if (!d->abandoned && fips_transport_addr_equal(&d->addr, canonical)) return 0;
+    /* A dial in flight is joined even when a close abandoned it: upstream's
+     * close_connection leaves the connect in `connecting`, where connect_async
+     * (and so send_lane) joins it. The close only keeps its outcome from the
+     * node until the address is asked for again; a second dial instead would
+     * race the first to a duplicate-node decline and strand the handshake
+     * that rode it until its deadline. */
+    for (ble_dial *d = u->dials; d; d = d->next)
+        if (fips_transport_addr_equal(&d->addr, canonical) && (!d->abandoned || !stopped(u))) { d->abandoned = false; return 0; }
     dial_job *j = calloc(1, sizeof *j);
     ble_dial *d = j ? calloc(1, sizeof *d) : NULL;
     if (!d) { free(j); return -1; }
