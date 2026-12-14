@@ -131,7 +131,12 @@ static size_t snapshot_connections(fipsd_node_handlers *h)
 static void expect_connecting(json_t *out)
 {
     CHECK(out && !strcmp(json_string_value(json_object_get(out, "status")), "ok"));
-    CHECK(!strcmp(json_string_value(json_object_get(json_object_get(out, "data"), "result")), "connecting"));
+    /* Upstream api_connect for a fresh dial (nostrc-3r1yt). */
+    json_t *data = json_object_get(out, "data");
+    CHECK(json_object_size(data) == 4 && json_is_string(json_object_get(data, "npub")));
+    CHECK(!strcmp(json_string_value(json_object_get(data, "address")), "loop:a"));
+    CHECK(!strcmp(json_string_value(json_object_get(data, "transport")), "loop"));
+    CHECK(json_is_false(json_object_get(data, "refreshed")));
     CHECK(out->refcount == 1); /* a single owner: the reply changed hands exactly once */
     json_decref(out);
 }
