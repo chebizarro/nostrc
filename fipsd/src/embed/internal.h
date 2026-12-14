@@ -76,7 +76,11 @@ struct fips_node {
     nsync_mu mu;               /* lifecycle state below */
     nsync_cv cv;
     fips_node_state state;
-    bool started, start_done, thread_created, stopping, joined;
+    /* start_done: the start's outcome is final and, when the runtime thread
+     * was made, `thread` and thread_created are published (fips_node_start
+     * sets it under mu once thread_reported, the runtime thread's own
+     * report, is in: nostrc-w66or). */
+    bool started, start_done, thread_reported, thread_created, stopping, joined;
     /* Set by the runtime's teardown (events_stop) before it waits for its
      * fibers: no accept fiber is spawned after that, so every one of them
      * runs, and exits, on a live scheduler. */
@@ -118,4 +122,18 @@ void fipsnode_learn_identity(fips_node *node);
 /* stream.c: after the runtime stopped; frees every listener left. */
 void fipsnode_listeners_free(fips_node *node);
 fipsd_runtime *fipsnode_running_runtime(fips_node *node);
+
+/* Test seams, compiled into the seam test's own copy of these sources only
+ * (FIPSNODE_TEST_SEAMS; never libfipsnode):
+ *   after_thread_create  fips_node_start, once the runtime thread exists and
+ *                        before the thread is published (no lock held)
+ *   stop_waiting         fips_node_stop, under node->mu, before each wait
+ *                        for a start in progress */
+#if defined(FIPSNODE_TEST_SEAMS)
+extern void (*fipsnode_seam_after_thread_create)(fips_node *node);
+extern void (*fipsnode_seam_stop_waiting)(fips_node *node);
+#define FIPSNODE_SEAM(name, node) do { if (fipsnode_seam_##name) fipsnode_seam_##name(node); } while (0)
+#else
+#define FIPSNODE_SEAM(name, node) ((void)0)
+#endif
 #endif

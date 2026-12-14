@@ -24,7 +24,8 @@ foreach(_variant IN ITEMS shared static)
   add_test(NAME ${_name}ApiTest COMMAND ${_target} api)
   add_test(NAME ${_name}PairTest COMMAND ${_target} pair)
   add_test(NAME ${_name}ConnectTest COMMAND ${_target} connect)
-  set(_tests ${_name}ApiTest ${_name}PairTest ${_name}ConnectTest)
+  add_test(NAME ${_name}StartStopTest COMMAND ${_target} startstop)
+  set(_tests ${_name}ApiTest ${_name}PairTest ${_name}ConnectTest ${_name}StartStopTest)
   set_tests_properties(${_tests} PROPERTIES TIMEOUT 300 LABELS "fips;ipv6;node;ustack;fipsnode")
   if(WIN32 AND _variant STREQUAL "shared")
     # Windows has no RPATH: the loader finds libfipsnode.dll through PATH.
@@ -161,3 +162,23 @@ if(TARGET PkgConfig::FIPSD_RELAY_TEST)
     nostrc_describe_test(${_name} OWNER fipsd TARGETS ${_target})
   endforeach()
 endif()
+
+# fips_node_stop() during fips_node_start() (nostrc-w66or): libfipsnode's
+# sources compiled again with their test seams (FIPSNODE_TEST_SEAMS), which
+# hold the start after pthread_create() while a second thread stops.
+add_executable(fipsnode_start_stop_test test_fipsnode_start_stop.c
+  ../src/embed/node.c ../src/embed/status.c ../src/embed/stream.c ../src/embed/wake.c)
+target_compile_definitions(fipsnode_start_stop_test PRIVATE FIPSNODE_TEST_SEAMS FIPS_NODE_STATIC)
+target_include_directories(fipsnode_start_stop_test PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/../include" "${CMAKE_CURRENT_LIST_DIR}/../src"
+  "$<TARGET_PROPERTY:fipsnode_objects,INCLUDE_DIRECTORIES>")
+target_link_libraries(fipsnode_start_stop_test PRIVATE fipsd_lib Threads::Threads)
+if(WIN32)
+  target_link_libraries(fipsnode_start_stop_test PRIVATE ws2_32)
+endif()
+set_target_properties(fipsnode_start_stop_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+apply_warnings(fipsnode_start_stop_test)
+add_dependencies(fipsd_tests fipsnode_start_stop_test)
+add_test(NAME FipsNodeStartStopRaceTest COMMAND fipsnode_start_stop_test)
+set_tests_properties(FipsNodeStartStopRaceTest PROPERTIES TIMEOUT 300 LABELS "fips;node;fipsnode")
+nostrc_describe_test(FipsNodeStartStopRaceTest OWNER fipsd TARGETS fipsnode_start_stop_test)

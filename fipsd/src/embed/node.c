@@ -452,7 +452,7 @@ static void *runtime_thread(void *arg)
      * node->mu, the lock follow_state() takes: a change published meanwhile
      * is either in this read or followed afterwards, never lost. */
     nsync_mu_lock(&node->mu);
-    node->start_done = true;
+    node->thread_reported = true;
     node->start_result = started == 0 ? 0 : EIO;
     if (started == 0) {
         node->state = running_state(node, FIPS_NODE_RUNNING);
@@ -486,26 +486,34 @@ int fips_node_start(fips_node *node)
     nsync_mu_unlock(&node->mu);
     fipsd_subsystem *after_host[] = {&node->events_subsystem};
     node->runtime = fipsd_runtime_create(&node->runtime_config);
+    pthread_t thread;
+    memset(&thread, 0, sizeof thread);
     int r = 0;
     if (!node->runtime) {
         r = ENOMEM;
     } else if (fipsd_assembly_register(node->assembly, node->runtime, after_host, 1) != 0) {
         FIPSD_ERROR(MODULE, "start-up failed: a configured piece is missing");
         r = EIO;
-    } else if ((r = pthread_create(&node->thread, NULL, runtime_thread, node)) == 0) {
-        node->thread_created = true;
-    } else if (r != ENOMEM) {
+    } else if ((r = pthread_create(&thread, NULL, runtime_thread, node)) != 0 && r != ENOMEM) {
         r = EAGAIN; /* EPERM, EINVAL: the documented "no runtime thread" */
     }
     if (r) post(node, FIPS_EVENT_STOPPED, EIO);
+    else FIPSNODE_SEAM(after_thread_create, node);
+    /* The thread is published, and the start done, under node->mu (nostrc-w66or):
+     * a stop waits for start_done, so it never sees a runtime the thread
+     * reported running without the thread it must join. */
     nsync_mu_lock(&node->mu);
     if (r) {
-        node->start_done = true; node->start_result = r;
+        node->start_result = r;
         node->state = FIPS_NODE_FAILED;
-        nsync_cv_broadcast(&node->cv);
+    } else {
+        node->thread = thread;
+        node->thread_created = true;
+        while (!node->thread_reported) nsync_cv_wait(&node->cv, &node->mu);
+        r = node->start_result;
     }
-    while (!node->start_done) nsync_cv_wait(&node->cv, &node->mu);
-    r = node->start_result;
+    node->start_done = true;
+    nsync_cv_broadcast(&node->cv);
     nsync_mu_unlock(&node->mu);
     return r;
 }
@@ -522,7 +530,10 @@ int fips_node_stop(fips_node *node, unsigned flags)
 {
     if (!node || flags > FIPS_NODE_STOP_IMMEDIATE) return EINVAL;
     nsync_mu_lock(&node->mu);
-    while (node->started && !node->start_done) nsync_cv_wait(&node->cv, &node->mu);
+    while (node->started && !node->start_done) {
+        FIPSNODE_SEAM(stop_waiting, node);
+        nsync_cv_wait(&node->cv, &node->mu);
+    }
     /* One caller stops and joins; any other waits for it. A runtime that
      * ended by itself, or a thread whose start failed, is joined all the same. */
     while (node->stopping) nsync_cv_wait(&node->cv, &node->mu);
