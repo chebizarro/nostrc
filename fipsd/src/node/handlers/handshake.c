@@ -211,8 +211,11 @@ void hs_leg_transport_event(handlers *h, pending_leg *leg, bool connected)
         dial_lost(h, leg, !connected || expired);
 }
 /* Finish the CONNECTING plan before entering the DIAL executor. Both use
- * sizeable plan scratch and the dispatcher runs on a bounded fiber stack. */
-static bool dial_open(handlers *h, pending_leg *leg)
+ * sizeable plan scratch and the dispatcher runs on a bounded fiber stack, so
+ * this plan's frame must be gone before dial_start's: never inlined into its
+ * caller, where the plan would stay live under the DIAL settlement (the
+ * nostrc-fz3ea split of dial_leg let the inliner do exactly that). */
+__attribute__((noinline)) static bool dial_open(handlers *h, pending_leg *leg)
 {
     handshake_plan plan = {.h = h};
     fips_settle_input connecting = {.kind = FIPS_SETTLE_IN_CONNECTING,
@@ -298,7 +301,8 @@ static void crossing_leg_end(handlers *h, const fips_node_addr *peer, const fips
 {
     pending_leg *leg = leg_find(h, peer);
     if (!leg) return;
-    if (leg->beside && !fips_settle_pair_equal(lost, &(fips_settle_pair){leg->transport, leg->addr})) return;
+    /* Field by field: no pair temporary in settle's frame, which inlines this. */
+    if (leg->beside && !(lost->transport.value == leg->transport.value && fips_transport_addr_equal(&lost->addr, &leg->addr))) return;
     char hex[33]; (void)fips_node_addr_format(peer, hex, sizeof hex);
     FIPSD_DEBUG(HMOD, "link with %s lost: ending its crossing handshake leg", hex);
     leg_free(h, leg);
@@ -688,6 +692,14 @@ static bool restart_expired(handlers *h, peer_rec *rec, fips_instant now)
     return true;
 }
 
+/* LINK_DOWN with the removal's close and reason. Out of line: settle's frame
+ * stays live under every settlement's core run, so it carries no notice. */
+__attribute__((noinline)) static void link_down(handlers *h, const fips_node_addr *peer,
+                                                fips_rekey_close close, fips_fmp_disconnect_reason reason)
+{
+    fipsd_node_notice n = {.kind = FIPSD_NOTICE_LINK_DOWN, .peer = *peer, .depth = close, .value = reason};
+    hs_notice_full(h, &n, NULL, 0);
+}
 static bool settle(handshake_plan *x, const fips_settle_input *in, fips_instant now, const fips_node_addr *protect)
 {
     hs_settle_effects effects = {x, prepare_plan, apply_plan};
@@ -716,9 +728,7 @@ static bool settle(handshake_plan *x, const fips_settle_input *in, fips_instant 
     if (x->removed) {
         if (x->close == FIPS_REKEY_CLOSE_LinkDead || x->close == FIPS_REKEY_CLOSE_Disconnect)
             crossing_leg_end(x->h, &x->removed_peer, &x->removed_pair);
-        fipsd_node_notice down = {.kind = FIPSD_NOTICE_LINK_DOWN, .peer = x->removed_peer,
-            .depth = x->removed_close, .value = x->removed_reason};
-        hs_notice_full(x->h, &down, NULL, 0);
+        link_down(x->h, &x->removed_peer, x->removed_close, x->removed_reason);
     }
     if (x->adopt && x->created) hs_path_peer_renew(x->h, x->created);
     if (x->redial && x->created) {
