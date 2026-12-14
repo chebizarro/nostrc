@@ -8,9 +8,7 @@
  * Both operator removals: the control `disconnect` (upstream api_disconnect,
  * reason ConfigurationChange) on A's outbound connection, then, after B
  * dials A, the drain's per-peer disconnect (reason Shutdown) on A's inbound
- * one. B dials, not A: A's closed connection to B's address may still be
- * draining its writer, and until it ends the transport refuses a new one to
- * that address (nostrc-qi3vl). Every wait is a notice; nothing sleeps. */
+ * one, so B dials the second link. Every wait is a notice; nothing sleeps. */
 #include "node_test.h"
 #include "node/handlers/internal.h"
 
@@ -58,6 +56,7 @@ int main(void)
     assert(nt_init(&b, NULL, "B", NULL, yaml_b, &hcfg, 1));
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(a.node)) == 0);
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(b.node)) == 0);
+    nt_watch_publications();
     assert(fipsd_runtime_start(rt) == 0);
     for (test_node *n = &a; n; n = n == &a ? &b : NULL) {
         void *value = NULL;
@@ -89,6 +88,7 @@ int main(void)
     assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     nt_drain(&a); nt_drain(&b);
     nt_print_trace("TCP disconnect farewell");
+    nt_unwatch_publications();
     fipsd_runtime_destroy(rt);
     nt_destroy(&a); nt_destroy(&b);
     puts("tcp disconnect farewell: the peer read each Disconnect, with the sender's reason, before the close: ok");

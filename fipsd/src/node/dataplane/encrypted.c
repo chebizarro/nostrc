@@ -68,7 +68,7 @@ fipsd_dp_packet *fipsd_dp_packet_take(fipsd_dataplane *d)
         atomic_fetch_add_explicit(&d->in_flight, 1, memory_order_relaxed);
         p->plane = d; p->snapshot = d->current; go_refptr_retain(&p->snapshot);
         p->job = (fipsd_crypto_job){.owner = p, .recycle = recycle};
-        p->session = p->ce = p->prompt = p->path_message = p->restart = false;
+        p->session = p->ce = p->prompt = p->path_message = p->restart = p->link_open = false;
         p->body = p->wire_size = 0; /* recycle's wipe extents start empty */
         p->via = NULL; p->gate = NULL; p->worker_sent = p->gate_held = false;
         p->has_session_send = false; p->host_attempt = 0;
@@ -428,7 +428,10 @@ bool fipsd_dp_open(handlers *h, peer_rec *rec, fips_session_entry *entry,
     }
     if (p->body > len || len - p->body < FIPS_NOISE_TAG_SIZE) goto refuse;
     memcpy(p->ad, frame, p->body); memcpy(p->input, frame + p->body, len - p->body);
-    return open_candidate(h, p, 0);
+    p->link_open = !entry; p->carrier_serial = rec->serial;
+    if (!open_candidate(h, p, 0)) return false;
+    if (!entry) ++rec->link_opens;
+    return true;
 refuse:
     fipsd_crypto_job_destroy(&p->job); fipsd_dp_reject_frame(h, FIPSD_DP_DECODE); return false;
 }

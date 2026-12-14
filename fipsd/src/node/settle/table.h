@@ -1,6 +1,7 @@
 #ifndef FIPSD_NODE_SETTLE_TABLE_H
 #define FIPSD_NODE_SETTLE_TABLE_H
 #include <fips/proto/settle/table.h>
+#include <fips/proto/rekey/machine.h>
 
 typedef struct fipsd_node_handlers handlers;
 typedef struct hs_settlement hs_settlement;
@@ -41,6 +42,17 @@ bool hs_settle_expected(const handlers *, const fips_settle_pair *, fips_node_ad
 bool hs_settle_on_link(const handlers *, const fips_settle_pair *, uint64_t link);
 bool hs_settle_uses(const handlers *, const fips_settle_pair *, uint64_t except);
 hs_settle_result hs_settle_poll(handlers *, fips_instant, const hs_settle_effects *);
+/* The effects' working storage, zeroed as each run, poll, reap or close
+ * starts and valid only inside its prepare/apply callbacks (NULL otherwise).
+ * Each value is ~8.5 KB and the dispatcher runs on a bounded fiber stack, so
+ * no handshake plan or effect frame holds one (nostrc-4pg4o). */
+typedef struct hs_settle_scratch {
+    fips_rekey_record record;      /* the install's setup record (prepare) */
+    fips_rekey_carry carry;        /* what a removed link carries to an install */
+    fips_rekey_setup_facts facts;  /* the install's facts */
+    fips_rekey_carry discard;      /* a closed link's carry that nothing reads */
+} hs_settle_scratch;
+hs_settle_scratch *hs_settle_scratch_of(handlers *);
 hs_settle_result hs_settle_reap(handlers *, uint64_t link, fips_instant, const hs_settle_effects *);
 hs_settle_result hs_settle_close(handlers *, fips_instant, const hs_settle_effects *);
 /* Drain leases at dispatcher detach after the host peers close. */

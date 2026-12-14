@@ -129,6 +129,21 @@ FIPS_CORE_API fips_status fips_settle_leg_open(fips_settle_legs *s, const fips_s
     const fips_settle_params *p, fips_settle_leg *old);
 FIPS_CORE_API const fips_settle_leg *fips_settle_leg_get(const fips_settle_legs *s, uint64_t link);
 FIPS_CORE_API bool fips_settle_leg_take(fips_settle_legs *s, uint64_t link, fips_settle_leg *out);
+/* What a leg owns, without its two message copies (2 x
+ * FIPS_SETTLE_MESSAGE_CAPACITY bytes): the settle core runs on the node
+ * dispatcher's bounded fiber stack, so its steps take and replace legs through
+ * these rather than copying whole legs onto it (nostrc-4pg4o). */
+typedef struct fips_settle_leg_owned {
+    bool active, has_held;
+    uint64_t link, held;
+    fips_rekey_index_lease lease;
+} fips_settle_leg_owned;
+/* fips_settle_leg_open, built in its slot. start->msg1 and msg2 must not
+ * point into the legs' own storage. */
+FIPS_CORE_API fips_status fips_settle_leg_open_owned(fips_settle_legs *s, const fips_settle_start *start,
+    bool answer, const uint8_t *msg2, size_t msg2_len, fips_instant now,
+    const fips_settle_params *p, fips_settle_leg_owned *old);
+FIPS_CORE_API bool fips_settle_leg_take_owned(fips_settle_legs *s, uint64_t link, fips_settle_leg_owned *out);
 /* Borrowed stored answer; NULL means no answer (use msg2_len for empty bytes). */
 FIPS_CORE_API const uint8_t *fips_settle_leg_stored(const fips_settle_legs *s, uint64_t link,
     const uint8_t *msg1, size_t msg1_len, size_t *msg2_len);

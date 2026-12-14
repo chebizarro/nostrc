@@ -43,6 +43,7 @@ static bool event(void *user, const fipsd_transport_event *e)
 static bool crypto(void *user, const fipsd_crypto_job *j)
 {
     handshake_fixture *f = active;
+    if (j->operation == FIPSD_CRYPTO_OPEN && f->before_open) f->before_open(f, user, j);
     bool ok = f->on_crypto(user, j);
     if (j->operation == FIPSD_CRYPTO_OPEN) assert(go_channel_send(f->completed, f) == 0);
     return ok;

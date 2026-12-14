@@ -673,9 +673,9 @@ json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
                 "transport", transport ? transport : parse_transport(h, params)->name, "refreshed", false,
                 "detail", new_path ? "peer live, address held as a path candidate" : "peer live, not dialled"));
         }
-        case FIPSD_PEER_CONNECT_DIALING: return fipsd_control_ok(json_pack("{s:s}", "result", "connecting"));
-        case FIPSD_PEER_CONNECT_HELD: case FIPSD_PEER_CONNECT_REFRESHED: {
-            /* Upstream api_connect for a held peer whose link is not live. */
+        case FIPSD_PEER_CONNECT_DIALING: case FIPSD_PEER_CONNECT_HELD: case FIPSD_PEER_CONNECT_REFRESHED: {
+            /* Upstream api_connect: a fresh dial (refreshed false), or a held
+             * peer whose link is not live. */
             const char *addr = json_string_value(json_object_get(params, "addr"));
             if (!addr) addr = json_string_value(json_object_get(params, "address"));
             const char *transport = json_string_value(transport_param(params));
@@ -700,7 +700,10 @@ json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
         /* Upstream api_disconnect tells the peer ConfigurationChange, so it
          * drops its session and re-handshakes symmetrically. */
         bool any = hs_disconnect(h, &peer.node_addr, FIPS_FMP_ConfigurationChange, true);
-        return any ? fipsd_control_ok(json_pack("{s:s}", "result", "disconnected")) : fipsd_control_error("peer not found");
+        if (any) return fipsd_control_ok(json_pack("{s:O,s:b}", "npub", json_object_get(params, "npub"), "disconnected", true));
+        char message[200];
+        snprintf(message, sizeof message, "peer not found: %s", json_string_value(json_object_get(params, "npub")));
+        return fipsd_control_error(message);
     }
     if (!strcmp(name, "unbar")) {
         const char *npub = json_string_value(json_object_get(params, "npub"));

@@ -210,4 +210,9 @@ target_sources(fips_core PRIVATE ${FIPS_SETTLE_SOURCES})
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   set_source_files_properties(src/proto/settle/params.c PROPERTIES
     COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+  # nostrc-4pg4o: fipsd's dispatcher runs settlement and bloom state on a
+  # 256 KB fiber stack. No frame here holds a leg, table or per-bit copy; the
+  # whole chain is measured by fipsd's FipsdNodeStackBudgetTest.
+  set_property(SOURCE ${FIPS_SETTLE_SOURCES} src/proto/bloom/state.c
+    APPEND PROPERTY COMPILE_OPTIONS "-Wframe-larger-than=16384")
 endif()

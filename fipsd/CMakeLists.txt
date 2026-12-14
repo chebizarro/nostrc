@@ -155,6 +155,23 @@ target_sources(fipsd_lib PRIVATE
   src/node/handlers/lookup.c src/node/handlers/mmp.c src/node/handlers/path.c
   src/node/handlers/probe.c src/node/handlers/timeout.c src/node/handlers/native.c
   src/node/handlers/netmon.c src/node/handlers/provider.c src/node/handlers/peering.c)
+# nostrc-4pg4o: the dispatcher runs these on a 256 KB fiber stack, down the
+# dial/settle chain into libfips-core's settle core. No frame may hold a plan's
+# record or carry (scratch in node/settle/table.c) or another large copy, and
+# the compiler may not inline one into a caller: frames over 16 KB fail the
+# build; FipsdNodeStackBudgetTest holds the whole chain to a budget.
+# session.c is not yet under it: its send path still builds datagrams in
+# ~36 KB frames (nostrc-ulogl).
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  set_property(SOURCE src/node/context.c
+    src/node/settle/maps.c src/node/settle/table.c src/node/settle/exec/install.c
+    src/node/handlers/handlers.c src/node/handlers/handshake.c src/node/handlers/rekey.c
+    src/node/handlers/tree.c src/node/handlers/bloom.c
+    src/node/handlers/lookup.c src/node/handlers/mmp.c src/node/handlers/path.c
+    src/node/handlers/probe.c src/node/handlers/timeout.c src/node/handlers/native.c
+    src/node/handlers/netmon.c src/node/handlers/provider.c src/node/handlers/peering.c
+    APPEND PROPERTY COMPILE_OPTIONS "-Wframe-larger-than=16384")
+endif()
 
 # Snapshot dataplane and bounded packet crypto (nostrc-9keoz.7).
 target_sources(fipsd_lib PRIVATE

@@ -5,7 +5,18 @@ struct hs_settlement {
     fips_settle_table table;
     fips_settle_table_storage storage[2];
     bool executing;
+    hs_settle_scratch scratch;
 };
+/* Claim the settlement for one run: its effects own the scratch, fresh as
+ * the zeroed plan each run's caller used to build, until it is done. */
+static void enter(hs_settlement *s)
+{
+    s->executing = true;
+    memset(&s->scratch, 0, sizeof s->scratch);
+}
+static void leave(hs_settlement *s) { s->executing = false; }
+hs_settle_scratch *hs_settle_scratch_of(handlers *h)
+{ return h->settlement && h->settlement->executing ? &h->settlement->scratch : NULL; }
 
 static void destroy(hs_settlement *s)
 {
@@ -202,7 +213,7 @@ hs_settle_result hs_settle_run(handlers *h, const fips_settle_input *in, fips_in
     if (!h->settlement) h->settlement = create(h);
     if (!h->settlement || h->settlement->executing) return HS_SETTLE_REFUSED;
     hs_settlement *s = h->settlement;
-    s->executing = true;
+    enter(s);
     /* All msg1 variants are unproven even when the caller forgets to
      * supply a guard. HELLO/SENT use the caller's owning peer association. */
     const fips_node_addr *msg1_peer = NULL;
@@ -234,7 +245,7 @@ hs_settle_result hs_settle_run(handlers *h, const fips_settle_input *in, fips_in
             status = HS_SETTLE_BROKEN;
         }
     }
-    s->executing = false;
+    leave(s);
     return status;
 }
 
@@ -242,11 +253,11 @@ hs_settle_result hs_settle_poll(handlers *h, fips_instant now, const hs_settle_e
 {
     hs_settlement *s = h->settlement;
     if (!s || s->executing || !effects || !effects->apply) return HS_SETTLE_REFUSED;
-    s->executing = true;
+    enter(s);
     hs_settle_result status = HS_SETTLE_REFUSED;
     if (fips_settle_table_poll(&s->table, now) == FIPS_OK)
         status = execute(h, fips_settle_table_outputs(&s->table), effects);
-    s->executing = false;
+    leave(s);
     return status;
 }
 
@@ -254,13 +265,13 @@ hs_settle_result hs_settle_reap(handlers *h, uint64_t link, fips_instant now, co
 {
     hs_settlement *s = h->settlement;
     if (!s || s->executing || !effects || !effects->apply) return HS_SETTLE_REFUSED;
-    s->executing = true;
+    enter(s);
     hs_settle_result status = HS_SETTLE_REFUSED;
     /* The core commits expiry itself. Only terminal Free/Retire effects
      * follow, with no fallible allocation or new key/budget installation. */
     if (fips_settle_table_reap_leg(&s->table, link, now) == FIPS_OK)
         status = execute(h, fips_settle_table_outputs(&s->table), effects);
-    s->executing = false;
+    leave(s);
     return status;
 }
 
@@ -269,11 +280,11 @@ hs_settle_result hs_settle_close(handlers *h, fips_instant now, const hs_settle_
     hs_settlement *s = h->settlement;
     if (!s) return HS_SETTLE_APPLIED;
     if (s->executing || !effects || !effects->apply) return HS_SETTLE_REFUSED;
-    s->executing = true;
+    enter(s);
     hs_settle_result status = HS_SETTLE_REFUSED;
     if (fips_settle_table_close(&s->table, now) == FIPS_OK)
         status = execute(h, fips_settle_table_outputs(&s->table), effects);
-    s->executing = false;
+    leave(s);
     return status;
 }
 

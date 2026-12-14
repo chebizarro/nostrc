@@ -47,6 +47,8 @@ void gof_introspect_unregister(gof_fiber *f) {
   pthread_mutex_unlock(&registry_mu);
 }
 
+void gof_stack_paint(int enable) { gof_stack_set_paint(enable); }
+
 void gof_set_name(const char *name) {
   gof_fiber *f = gof_sched_current();
   if (f) {
@@ -78,7 +80,7 @@ size_t gof_list(gof_info *out, size_t max) {
     out[written].id = f->id;
     out[written].name = f->name;
     out[written].stack_size = f->stack.size;
-    out[written].stack_used = 0;  /* Stack usage tracking not yet implemented */
+    out[written].stack_used = gof_stack_used(&f->stack); /* 0 unless painted */
     out[written].state = atomic_load_explicit(&f->state, memory_order_relaxed);
     out[written].last_run_ns = 0;  /* Per-fiber timing not yet tracked */
     written++;
