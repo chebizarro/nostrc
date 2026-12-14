@@ -777,6 +777,45 @@ hold. `FipsdUstackReorderTest` now prints its probe and RACK counts.
 No run took an RTO, and no close tail reached a quarter of a second. With a 10 ms floor the same runs probed 168 and
 214 times; with 200 ms they probed 7 and 5 times, with no RTO either way.
 
+## The SYN's retransmission timeout (wave 38, nostrc-zfm86)
+
+**The failure.** In one run of 108 of `mixed_tun_interop.sh` at 1% loss (wave 37), the embedded spike peer aborted
+before `CONNECTED`. Campaigns of 1,260 runs at 1% loss on the Linux VM (64 KiB and 4 MiB, `REORDER=1`, logs kept
+for every connect over 1.5 s) did not repeat it. They did show where a connect's time goes:
+- 93% of connects take about 0.75 s: the first SYN goes before the mesh link is up and lwIP resends it.
+- The rest take whole extra seconds (1.75, 2.75 or 3.75 s). Every run with a slow link-up has 3 transport send
+  errors in the TUN daemon instead of the usual 1: a link handshake message lost, and the handshake's own 1 s
+  resend.
+
+At 35% loss the failure comes back 4 times in 6 with the same signature: `spike_peer.c:155: check failed: fd >= 0
+(errno 110)`, ETIMEDOUT from `fipsd_ustack_connect`, and the script's `wait_for` timing out with rc 124.
+
+**Root cause, from lwIP's source.** `tcp_slowtmr` backs off the RTO for every state but `SYN_SENT` ("unless we are
+trying to connect to somebody"), and gives up after `TCP_SYNMAXRTX` (6) resends. With fipsd's 1 s initial RTO
+(`LWIP_TCP_RTO_TIME`), a connect resent its SYN every second and failed after about 6.75 s. A kernel backs its SYN
+off as RFC 6298 5.5 says (Linux: 1, 2, 4 ... s, `tcp_syn_retries` 6, about 127 s). So upstream FIPS over TUN, whose
+TCP is the kernel's, waits out a mesh path that takes several seconds to come up (link or session handshakes losing
+messages and waiting out their resend backoff). The embedded node's connect gave up. `fipsd_embed`'s
+`fips_stream_connect` passes the caller's timeout, so with 0 an application saw the same ETIMEDOUT.
+
+**Fix (stack only; lwIP unchanged).** After lwIP's timers on every turn, `syn_backoff` doubles the RTO of each
+`SYN_SENT` PCB that has resent its SYN (initial RTO << resends, capped at 64 s), as lwIP does for every other
+segment. It keeps the same 6 resends, at about 1, 3, 7, 15, 31 and 63 s, and gives up at about 63.5 s. A connect's
+own timeout still bounds it sooner. On the SYN-ACK (`on_connected`), the RTO goes back to lwIP's estimate
+(`(sa >> 3) + sv`). A resent SYN gives no round trip sample (Karn), and without that the backed-off value stayed the
+data's RTO until the first sample. The test caught it: a lost first data segment waited 16.3 s instead of 1 s.
+
+**Test.** In `FipsdUstackSynBackoffTest`, the drop seam loses every SYN A sends during the first 10 s of a connect
+with no timeout of its own. The connect must succeed after the path comes up, with each resend's gap at least double
+the one before (half a second's tick slack). The connection's first data segment is then lost, and it must be resent
+within 2.5 s, so the RTO is lwIP's estimate again.
+- Results: SYN gaps of 0.76, 2.03, 4.08 and 8.17 s; connected at 15.0 s; data resent after 1.02 s.
+- Without the backoff: 7 SYNs one second apart, then ETIMEDOUT after 6.36 s (the zfm86 failure in-process).
+- Without the reset on the SYN-ACK: data resent after 16.34 s.
+
+Mixed interop at 35% loss (4 KiB) on Linux: base aborted at connect in 4 runs of 6. With the change, 8 of 8 connected,
+in 3.8 to 16.9 s; five of them took longer than the old 6.75 s.
+
 ## Recommended design
 
 ```

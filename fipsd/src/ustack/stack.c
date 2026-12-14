@@ -746,6 +746,34 @@ static void on_tcp_input(struct tcp_pcb *pcb, const fipsd_lwip_tcp_seg *seg)
  * firing (tcp_slowtmr); later ones of the same timeout, and fast
  * retransmissions, go from input processing. */
 static bool in_timers;
+/* ---- The SYN's retransmission timeout (nostrc-zfm86) ----
+ * lwIP resends a SYN at its initial RTO (LWIP_TCP_RTO_TIME, 1 s) without
+ * backing off and gives up after TCP_SYNMAXRTX (6) resends: a connect failed
+ * ETIMEDOUT after about 6.75 s. A kernel backs the SYN off as RFC 6298 5.5
+ * says (Linux: 1, 2, 4 ... s, 6 resends, about 127 s), so a path that takes
+ * a few seconds to come up (a mesh link or session handshake losing a
+ * message under loss and waiting out its own resend) delays a kernel's
+ * connect and failed ours. The stack doubles the SYN's RTO after each
+ * resend, as lwIP does for every other segment: the same 6 resends, at 1, 3,
+ * 7, 15, 31 and 63 s, giving up at about 63.5 s. A connect's own timeout
+ * bounds it sooner. On the SYN-ACK, the RTO is lwIP's estimate again: a
+ * resent SYN gives no round trip sample (Karn), and the backed-off value
+ * would have stayed the data's RTO until one. */
+#define SYN_BACKOFF_MAX 6u                  /* 64 s */
+static void syn_backoff(void)
+{
+    for (struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next) {
+        if (p->state != SYN_SENT || !p->nrtx) continue;
+        unsigned shift = p->nrtx < SYN_BACKOFF_MAX ? p->nrtx : SYN_BACKOFF_MAX;
+        s16_t rto = (s16_t)((LWIP_TCP_RTO_TIME / TCP_SLOW_INTERVAL) << shift);
+        if (p->rto < rto) p->rto = rto;
+    }
+}
+static void syn_backoff_end(struct tcp_pcb *pcb)
+{
+    s16_t est = (s16_t)((pcb->sa >> 3) + pcb->sv);
+    if (pcb->rto > est) pcb->rto = est;
+}
 /* Each data or FIN segment lwIP sends (the transmit hook). */
 static void on_tcp_xmit(const struct tcp_pcb *pcb, uint32_t seqno, uint32_t len, bool rexmit)
 {
@@ -842,7 +870,8 @@ static bool conn_pumps(ustack_conn *c)
 }
 static err_t on_connected(void *arg, struct tcp_pcb *pcb, err_t err)
 {
-    (void)pcb; (void)err;   /* lwIP calls this with ERR_OK only */
+    (void)err;   /* lwIP calls this with ERR_OK only */
+    syn_backoff_end(pcb);
     ustack_conn *c = arg;
     fipsd_ustack *st = c->st;
     ustack_req *r = c->connecting;
@@ -1365,6 +1394,7 @@ static void stack_fiber(void *arg)
         in_timers = true;
         sys_check_timeouts();
         in_timers = false;
+        syn_backoff();
         for (size_t k = 0; k < st->npipes; ++k) if (st->pipes[k].up) expire_held(&st->pipes[k]);
         restore_rto_order(st);
         send_held_fins();

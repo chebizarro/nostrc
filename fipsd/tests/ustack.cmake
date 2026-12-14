@@ -90,3 +90,11 @@ add_dependencies(fipsd_tests fipsd_ustack_rack_tlp_test)
 add_test(NAME FipsdUstackRackTlpTest COMMAND fipsd_ustack_rack_tlp_test)
 set_tests_properties(FipsdUstackRackTlpTest PROPERTIES TIMEOUT 300
   LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+# A connect outlasts a path that comes up late: the SYN backs off as a
+# kernel's does (nostrc-zfm86).
+fipsd_unit_test(fipsd_ustack_syn_backoff_test test_ustack_syn_backoff.c)
+target_link_libraries(fipsd_ustack_syn_backoff_test PRIVATE Threads::Threads)
+add_dependencies(fipsd_tests fipsd_ustack_syn_backoff_test)
+add_test(NAME FipsdUstackSynBackoffTest COMMAND fipsd_ustack_syn_backoff_test)
+set_tests_properties(FipsdUstackSynBackoffTest PROPERTIES TIMEOUT 300
+  LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
