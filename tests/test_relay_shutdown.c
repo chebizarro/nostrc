@@ -1,3 +1,4 @@
+#include "common/nostrc-test-env.h"
 #include "nostr-relay.h"
 #include "go.h"
 #include <stdio.h>
@@ -12,7 +13,7 @@ static long long now_ms(void) {
 
 int main(void) {
     // Ensure deterministic, no-network run when possible
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    nostrc_test_setenv("NOSTR_TEST_MODE", "1");
 
     GoContext *bg = go_context_background();
     Error *err = NULL;

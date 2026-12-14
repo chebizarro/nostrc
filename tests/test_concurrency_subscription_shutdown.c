@@ -2,6 +2,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "common/nostrc-test-env.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -129,7 +130,7 @@ static void wait_then_abandon_cleanup(void) {
 }
 
 int main(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    nostrc_test_setenv("NOSTR_TEST_MODE", "1");
     basic_lifecycle();
     abandon_cleanup(1, false);
     abandon_cleanup(10, true);

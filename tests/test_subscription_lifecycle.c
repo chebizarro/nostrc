@@ -1,3 +1,4 @@
+#include "common/nostrc-test-env.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -48,7 +49,7 @@ static int poll_receive(GoChannel *ch, void **out, int max_ms) {
 }
 
 static void test_eose_then_receive_signal(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    nostrc_test_setenv("NOSTR_TEST_MODE", "1");
     Error *err = NULL;
     GoContext *ctx = go_context_background();
     NostrRelay *relay = nostr_relay_new(ctx, "wss://example.invalid", &err);
@@ -78,7 +79,7 @@ static void test_eose_then_receive_signal(void) {
 }
 
 static void test_closed_with_reason(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    nostrc_test_setenv("NOSTR_TEST_MODE", "1");
     Error *err = NULL;
     GoContext *ctx = go_context_background();
     NostrRelay *relay = nostr_relay_new(ctx, "wss://example.invalid", &err);
@@ -108,7 +109,7 @@ static void test_closed_with_reason(void) {
 }
 
 static void test_unsubscribe_closes_events_channel(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    nostrc_test_setenv("NOSTR_TEST_MODE", "1");
     Error *err = NULL;
     GoContext *ctx = go_context_background();
     NostrRelay *relay = nostr_relay_new(ctx, "wss://example.invalid", &err);
@@ -139,9 +140,9 @@ static void test_unsubscribe_closes_events_channel(void) {
 }
 
 static void test_event_queue_full_drops(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    nostrc_test_setenv("NOSTR_TEST_MODE", "1");
     // Set capacity to 1 for this test to verify drop behavior
-    setenv("NOSTR_SUB_EVENTS_CAP", "1", 1);
+    nostrc_test_setenv("NOSTR_SUB_EVENTS_CAP", "1");
     Error *err = NULL;
     GoContext *ctx = go_context_background();
     NostrRelay *relay = nostr_relay_new(ctx, "wss://example.invalid", &err);
@@ -183,7 +184,7 @@ static void test_event_queue_full_drops(void) {
     go_context_free(ctx);
 
     // Reset capacity for other tests
-    unsetenv("NOSTR_SUB_EVENTS_CAP");
+    nostrc_test_unsetenv("NOSTR_SUB_EVENTS_CAP");
 }
 
 int main(void) {

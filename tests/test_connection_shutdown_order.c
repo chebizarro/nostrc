@@ -1,3 +1,4 @@
+#include "common/nostrc-test-env.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +12,7 @@
 #include "../libnostr/src/relay-private.h"
 
 int main(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    nostrc_test_setenv("NOSTR_TEST_MODE", "1");
 
     Error *err = NULL;
     GoContext *ctx = go_context_background();

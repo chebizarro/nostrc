@@ -1,3 +1,4 @@
+#include "common/nostrc-test-env.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,11 +55,11 @@ static void notice_stub(const char *msg) {
 }
 
 int main(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    nostrc_test_setenv("NOSTR_TEST_MODE", "1");
     // Ensure metrics are initialized and periodic dumps are enabled for this test
-    setenv("NOSTR_METRICS_DUMP", "1", 1);
-    setenv("NOSTR_METRICS_INTERVAL_MS", "200", 1);
-    setenv("NOSTR_METRICS_DUMP_ON_EXIT", "1", 1);
+    nostrc_test_setenv("NOSTR_METRICS_DUMP", "1");
+    nostrc_test_setenv("NOSTR_METRICS_INTERVAL_MS", "200");
+    nostrc_test_setenv("NOSTR_METRICS_DUMP_ON_EXIT", "1");
     nostr_global_init();
 
     Error *err = NULL;

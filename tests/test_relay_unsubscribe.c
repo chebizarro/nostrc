@@ -1,3 +1,4 @@
+#include "common/nostrc-test-env.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -24,7 +25,7 @@ static NostrFilters *make_min_filters(void) {
 }
 
 int main(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    nostrc_test_setenv("NOSTR_TEST_MODE", "1");
     Error *err = NULL;
     GoContext *ctx = go_context_background();
     NostrRelay *relay = nostr_relay_new(ctx, "wss://example.invalid", &err);
