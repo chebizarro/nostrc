@@ -184,6 +184,14 @@ static ssize_t pump_send(gof_socket_t fd, const uint8_t *b, size_t n)
 }
 
 /* ---- pumps ---- */
+static _Atomic(ustack_seam_fn) g_seam;   /* ustack_test_seam */
+static void *_Atomic g_seam_user;
+void ustack_test_seam(ustack_seam_fn seam, void *user) { atomic_store(&g_seam_user, user); atomic_store(&g_seam, seam); }
+void ustack_seam(ustack_seam_point point, const ustack_conn *c, bool busy)
+{
+    ustack_seam_fn seam = atomic_load(&g_seam);
+    if (seam) seam(atomic_load(&g_seam_user), point, c, busy);
+}
 static void pump_exit(ustack_conn *c, int which, bool failed)
 {
     ustack_msg *m = c->done[which];
@@ -193,8 +201,9 @@ static void pump_exit(ustack_conn *c, int which, bool failed)
 /* Application -> TCP, USTACK_CREDITS chunks in flight. Bytes are peeked
  * before they are taken off the descriptor and counted in up_pending before
  * the take, so at every instant each byte the application wrote is either
- * readable on fd or counted: the quiesce check cannot miss a chunk in
- * transit between the two. */
+ * readable on fd or counted. The quiesce check samples the two in the
+ * reverse order, fd first (conn_busy, stack.c), so it cannot miss a chunk in
+ * transit between them (nostrc-ip5iq). */
 static void pump_up(void *arg)
 {
     ustack_conn *c = arg;
@@ -207,9 +216,11 @@ static void pump_up(void *arg)
         ssize_t n = gof_recvfrom(c->fd, m->bytes, USTACK_CHUNK, MSG_PEEK, NULL, NULL, -1);
         if (n < 0 && fipsd_io_errno() == EINTR) { free(m); (void)go_channel_try_send(c->credits, tok); continue; }
         if (n > 0) {
+            ustack_seam(USTACK_SEAM_PUMP_PEEKED, c, false);
             atomic_fetch_add_explicit(&c->up_pending, (uint64_t)n, memory_order_release);
             ssize_t got = gof_recvfrom(c->fd, m->bytes, (size_t)n, 0, NULL, NULL, 0);
             if (got != n) { free(m); failed = true; break; }   /* only this pump reads fd */
+            ustack_seam(USTACK_SEAM_PUMP_TAKEN, c, false);
         }
         if (n < 0) { free(m); failed = true; break; }
         memset(m, 0, sizeof *m);

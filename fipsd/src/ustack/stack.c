@@ -40,6 +40,10 @@ uint64_t ustack_test_hold_expired(void) { return atomic_load(&g_hold_expired); }
 static _Atomic unsigned g_fail_fins;      /* ustack_test_fail_fins */
 void ustack_test_fail_fins(unsigned n) { atomic_store(&g_fail_fins, n); }
 unsigned ustack_test_fins_to_fail(void) { return atomic_load(&g_fail_fins); }
+static _Atomic(fipsd_ipv6_pipe *) g_mute_in;   /* ustack_test_mute_in */
+void ustack_test_mute_in(fipsd_ipv6_pipe *pipe) { atomic_store(&g_mute_in, pipe); }
+static _Atomic(GoChannel *) g_ticks;            /* ustack_test_watch_ticks */
+void ustack_test_watch_ticks(GoChannel *ticks) { atomic_store(&g_ticks, ticks); }
 
 static void set_ip(ip_addr_t *a, const uint8_t b[16])
 {
@@ -1033,13 +1037,37 @@ static void handle(fipsd_ustack *st, ustack_msg *m)
 }
 
 /* ---- quiesce ---- */
+/* Whether c still carries data: bytes queued here (head), on their way from
+ * the application (unread on fd, or taken by pump up and not yet handled
+ * here: up_pending), or acknowledged and not yet in the application's fd.
+ *
+ * The two samples of what is on its way come in the reverse of the order in
+ * which pump up changes them (nostrc-ip5iq). The pump counts a chunk in
+ * up_pending (release) and only then takes it off fd; this reads fd first and
+ * up_pending second (acquire). If fd no longer shows the chunk, the recv that
+ * took it has run, and the socket's own lock orders that recv before this
+ * FIONREAD (both are syscalls on the one socket buffer). So the count the
+ * pump made before its recv happens before the load below, which sees it
+ * (only this fiber subtracts it, as it queues the chunk on head). The other
+ * order let a chunk fall between the samples: up_pending read before the
+ * pump counted, fd read after it took. Nothing showed it, and a graceful
+ * stop dropped it. A chunk the pump has not peeked yet shows on fd. */
+static bool conn_busy(const ustack_conn *c)
+{
+    if (c->head) return true;
+    bool reading = c->spawned[0] && !c->exited[0] && !c->shut_req;
+    size_t unread = reading ? ustack_stream_unread(c->fd) : 0;
+    ustack_seam(USTACK_SEAM_QUIESCE_SAMPLED, c, false);
+    if (unread || atomic_load_explicit(&c->up_pending, memory_order_acquire)) return true;
+    return !c->exited[1] && c->received != c->consumed;   /* acknowledged, not yet in fd */
+}
 static bool quiesced(const fipsd_ustack *st)
 {
     for (const ustack_conn *c = st->conns; c; c = c->next) {
         if (c->failed || c->connecting) continue;
-        if (c->head || atomic_load_explicit(&c->up_pending, memory_order_acquire)) return false;
-        if (c->spawned[0] && !c->exited[0] && !c->shut_req && ustack_stream_unread(c->fd)) return false;
-        if (!c->exited[1] && c->received != c->consumed) return false;   /* acknowledged, not yet in fd */
+        bool busy = conn_busy(c);
+        ustack_seam(USTACK_SEAM_QUIESCE_VERDICT, c, busy);
+        if (busy) return false;
     }
     /* Data, not states: a PCB stays in ESTABLISHED or CLOSE_WAIT with its FIN
      * held when lwIP could not queue it (shutdown_tx). */
@@ -1350,11 +1378,14 @@ static void stack_fiber(void *arg)
         size_t n = 0;
         cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, st->events, NULL, &values[n]}; ++n;
         cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, st->stop, NULL, &values[n]}; ++n;
+        fipsd_ipv6_pipe *muted = atomic_load_explicit(&g_mute_in, memory_order_relaxed);
         for (size_t i = 0; i < st->npipes; ++i) {
             if (!st->pipes[i].up) continue;
-            from[n] = &st->pipes[i];
-            cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, fipsd_ipv6_pipe_inbound(st->pipes[i].pipe), NULL, &values[n]};
-            ++n;
+            if (st->pipes[i].pipe != muted) {
+                from[n] = &st->pipes[i];
+                cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, fipsd_ipv6_pipe_inbound(st->pipes[i].pipe), NULL, &values[n]};
+                ++n;
+            }
             if (!st->pipes[i].blocked) continue;
             from[n] = &st->pipes[i]; room[n] = true;
             cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, fipsd_ipv6_pipe_writable(st->pipes[i].pipe), NULL, &values[n]};
@@ -1391,9 +1422,22 @@ static void stack_fiber(void *arg)
                 for (int k = 0; k < BATCH && (packet = fipsd_ipv6_pipe_try_receive(u->pipe)); ++k) input(u, packet);
             }
         }
+        /* What the pipes already hold goes into lwIP before its timers
+         * (nostrc-73694). The wait above takes one case per turn, so after a
+         * stall of this thread a turn that chose another case would run a
+         * due RTO (or probe) while the ACK that answers it sat unread in a
+         * pipe: a go-back-N resend and a cwnd collapse for a segment that
+         * arrived. Bounded per pipe, so arrivals cannot hold off the timers. */
+        for (size_t k = 0; k < st->npipes; ++k) {
+            ustack_if *u = &st->pipes[k];
+            fipsd_ipv6_packet *packet;
+            for (int b = 0; u->up && b < BATCH && (packet = fipsd_ipv6_pipe_try_receive(u->pipe)); ++b) input(u, packet);
+        }
         in_timers = true;
         sys_check_timeouts();
         in_timers = false;
+        GoChannel *ticks = atomic_load_explicit(&g_ticks, memory_order_relaxed);
+        if (ticks && tcp_ticks != st->ticks_seen) { st->ticks_seen = tcp_ticks; (void)go_channel_try_send(ticks, st); }
         syn_backoff();
         for (size_t k = 0; k < st->npipes; ++k) if (st->pipes[k].up) expire_held(&st->pipes[k]);
         restore_rto_order(st);
