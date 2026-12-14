@@ -25,7 +25,9 @@ struct relay {
     SoupServer *server;
     GPtrArray *clients;
     json_t *events;
-    GoChannel *refetch_req;
+    GoChannel *refetch_req, *req_fanout, *req_refused;
+    json_t *armed; /* ARM_ON_REQ */
+    char refuse[128]; /* REFUSE_REQ */
     char *url;
     bool hold_eose, reject_publish, nip11_unsupported;
     int reject_kind, reject_remaining, nip11_failures;
@@ -54,18 +56,18 @@ static bool matches(json_t *filter, NostrEvent *e)
 static void deliver(client *c, const char *id, json_t *event)
 { send_frame(c, json_pack("[sso]", "EVENT", id, json_incref(event))); }
 static void eose(client *c, const char *id) { send_frame(c, json_pack("[ss]", "EOSE", id)); }
-static void broadcast(relay *r, json_t *event, bool hostile)
+static size_t broadcast(relay *r, json_t *event, bool hostile)
 {
-    NostrEvent *e = parse_event(event);
+    NostrEvent *e = parse_event(event); size_t delivered = 0;
     for (guint i = 0; i < r->clients->len; ++i) {
         client *c = g_ptr_array_index(r->clients, i); const char *id; json_t *request;
         json_object_foreach(c->subscriptions, id, request) {
             bool match = hostile;
             for (size_t j = 2; !match && j < json_array_size(request); ++j) match = matches(json_array_get(request, j), e);
-            if (match) deliver(c, id, event);
+            if (match) { deliver(c, id, event); ++delivered; }
         }
     }
-    nostr_event_free(e);
+    nostr_event_free(e); return delivered;
 }
 static void backfill(client *c, const char *id, json_t *request)
 {
@@ -104,6 +106,20 @@ static void message_received(SoupWebsocketConnection *socket, SoupWebsocketDataT
     const char *verb = json_string_value(json_array_get(frame, 0)); CHECK(verb);
     if (!strcmp(verb, "REQ")) {
         const char *id = json_string_value(json_array_get(frame, 1)); CHECK(id);
+        size_t open = 0;
+        for (guint j = 0; j < r->clients->len; ++j)
+            open += json_object_size(((client *)g_ptr_array_index(r->clients, j))->subscriptions);
+        if (r->refuse[0]) {
+            send_frame(c, json_pack("[sss]", "CLOSED", id, r->refuse)); r->refuse[0] = 0;
+            CHECK(go_channel_try_send(r->req_refused, (void *)(uintptr_t)(open + 1)) == 0);
+            json_decref(frame); return;
+        }
+        if (r->armed) {
+            size_t *fanout = malloc(2 * sizeof *fanout); CHECK(fanout);
+            fanout[0] = broadcast(r, r->armed, false); fanout[1] = open;
+            json_decref(r->armed); r->armed = NULL;
+            CHECK(go_channel_try_send(r->req_fanout, fanout) == 0);
+        }
         CHECK(json_object_set(c->subscriptions, id, frame) == 0); backfill(c, id, frame);
         if (json_integer_value(json_object_get(json_array_get(frame, 2), "limit")) == 1)
             (void)go_channel_try_send(r->refetch_req, NULL);
@@ -176,7 +192,7 @@ static void *serve(void *user)
     g_source_destroy(requests); g_source_unref(requests);
     for (size_t i = 0; i < 2; ++i) {
         relay *r = &f->relays[i]; soup_server_disconnect(r->server); g_ptr_array_unref(r->clients);
-        g_object_unref(r->server); json_decref(r->events); g_free(r->url);
+        g_object_unref(r->server); json_decref(r->events); json_decref(r->armed); g_free(r->url);
     }
     g_main_context_pop_thread_default(f->context); return NULL;
 }
@@ -205,6 +221,9 @@ static gboolean on_server(gpointer user)
             snprintf(r->reject_reason, sizeof r->reject_reason, "%s", q->json); break;
         case NIP11_MODE: r->nip11_failures = q->number; r->nip11_unsupported = q->flag; break;
         case COUNTS: q->rejected = r->rejected; q->nip11 = r->nip11_requests; break;
+        case ARM_ON_REQ:
+            CHECK(!r->armed); r->armed = json_loads(q->json, 0, NULL); CHECK(r->armed); break;
+        case REFUSE_REQ: CHECK(!r->refuse[0]); snprintf(r->refuse, sizeof r->refuse, "%s", q->json); break;
         case HOLD_EOSE: r->hold_eose = true; break;
         case STOP: g_main_loop_quit(q->f->loop); break;
         case QUERY:
@@ -259,7 +278,11 @@ void fixture_call(fixture *f, operation op, int relay_index, const char *json)
 fixture *fixture_start(void)
 {
     fixture *f = calloc(1, sizeof(*f)); CHECK(f); f->context = g_main_context_new(); f->ready = go_channel_create(1);
-    for (size_t i = 0; i < 2; ++i) { f->relays[i].refetch_req = go_channel_create(1); CHECK(f->relays[i].refetch_req); }
+    for (size_t i = 0; i < 2; ++i) {
+        f->relays[i].refetch_req = go_channel_create(1); f->relays[i].req_fanout = go_channel_create(1);
+        f->relays[i].req_refused = go_channel_create(1);
+        CHECK(f->relays[i].refetch_req && f->relays[i].req_fanout && f->relays[i].req_refused);
+    }
     f->requests = go_channel_create(16); CHECK(f->requests && pipe(f->wake) == 0);
     f->loop = g_main_loop_new(f->context, FALSE); CHECK(pthread_create(&f->thread, NULL, serve, f) == 0);
     void *ready; CHECK(go_channel_receive(f->ready, &ready) == 0 && ready == f); return f;
@@ -306,6 +329,30 @@ void fixture_destroy(fixture *f)
 {
     fixture_call(f, STOP, 0, NULL); CHECK(pthread_join(f->thread, NULL) == 0);
     close(f->wake[0]); close(f->wake[1]); go_channel_unref(f->requests);
-    for (size_t i = 0; i < 2; ++i) go_channel_unref(f->relays[i].refetch_req);
+    for (size_t i = 0; i < 2; ++i) { go_channel_unref(f->relays[i].refetch_req); go_channel_unref(f->relays[i].req_fanout); go_channel_unref(f->relays[i].req_refused); }
     g_main_loop_unref(f->loop); g_main_context_unref(f->context); go_channel_unref(f->ready); free(f);
+}
+void fixture_arm_on_req(fixture *f, size_t index, const char *json)
+{
+    CHECK(index < 2 && json);
+    request q = {.f = f, .op = ARM_ON_REQ, .relay_index = (int)index, .json = json}; call(&q);
+}
+void fixture_wait_req_fanout(fixture *f, size_t index, size_t *reached, size_t *open)
+{
+    CHECK(index < 2); void *p = NULL;
+    GoSelectCase c = {.op = GO_SELECT_RECEIVE, .chan = f->relays[index].req_fanout, .recv_buf = &p};
+    CHECK(go_select_timeout(&c, 1, 15000).selected_case == 0 && p);
+    size_t *fanout = p; *reached = fanout[0]; *open = fanout[1]; free(fanout);
+}
+void fixture_refuse_req(fixture *f, size_t index, const char *reason)
+{
+    CHECK(index < 2 && reason && strlen(reason) < 128);
+    request q = {.f = f, .op = REFUSE_REQ, .relay_index = (int)index, .json = reason}; call(&q);
+}
+size_t fixture_wait_req_refused(fixture *f, size_t index)
+{
+    CHECK(index < 2); void *p = NULL;
+    GoSelectCase c = {.op = GO_SELECT_RECEIVE, .chan = f->relays[index].req_refused, .recv_buf = &p};
+    CHECK(go_select_timeout(&c, 1, 15000).selected_case == 0 && p);
+    return (size_t)(uintptr_t)p - 1;
 }

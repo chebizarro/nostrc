@@ -363,6 +363,123 @@ static void offer_policy(fips_identity *me, fips_identity *them, const char *pol
     void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);
 }
 
+/* nostrc-da3zw: a host peer_add/_remove replaces only the advert REQ, make
+ * before break. The relay fans an offer out as the change's new REQ arrives,
+ * the gap a re-REQ that drops its old subscription first leaves; it must
+ * meet the traversal REQ and be admitted with no sender retry, ahead of an
+ * offer sent after the change on the same connection. */
+static char *offer_json(fips_identity *from, fips_identity *to, const char *session)
+{
+    fips_xonly_pubkey recipient = fips_identity_pubkey(to);
+    char key[65]; sodium_bin2hex(key, sizeof key, recipient.bytes, 32);
+    fipsd_nostr_traversal p = {.issued_at = now_ms(), .expires_at = now_ms() + 120000};
+    CHECK(fips_identity_npub(from, p.sender_npub, sizeof p.sender_npub) == FIPS_IDENTITY_OK);
+    CHECK(fips_identity_npub(to, p.recipient_npub, sizeof p.recipient_npub) == FIPS_IDENTITY_OK);
+    snprintf(p.session_id, sizeof p.session_id, "%s", session);
+    snprintf(p.nonce, sizeof p.nonce, "%s-nonce", session);
+    NostrEvent *e; CHECK(fipsd_nostr_traversal_build(from, key, &p, now_ms() / 1000, 120, &e) == FIPSD_NOSTR_OK);
+    char *json = fipsd_nostr_event_json(e, true); CHECK(json); nostr_event_free(e); return json;
+}
+/* A notice already received, without waiting for more. */
+static bool received(observer *o, notice_kind kind, const char *text, bool *ok)
+{
+    for (size_t i = 0; i < o->count; ++i) if (wanted(&o->pending[i], kind, -1, text)) {
+        *ok = o->pending[i].ok; memmove(&o->pending[i], &o->pending[i + 1], (--o->count - i) * sizeof(notice)); return true;
+    }
+    return false;
+}
+static void offer_in_gap(fixture *f, observer *o, fipsd_nostr_runtime *r, fips_identity *me, fips_identity *from,
+    const char *session, const fips_identity *change, bool add, size_t burst, fips_identity **extra)
+{
+    char *json = offer_json(from, me, session); fixture_arm_on_req(f, 0, json); free(json);
+    fips_xonly_pubkey k = fips_identity_pubkey(change);
+    CHECK((add ? fipsd_nostr_runtime_add_peer(r, k.bytes) : fipsd_nostr_runtime_remove_peer(r, k.bytes)) == 0);
+    for (size_t i = 0; i < burst; ++i) { k = fips_identity_pubkey(extra[i]); CHECK(fipsd_nostr_runtime_add_peer(r, k.bytes) == 0); }
+    size_t reached, open; fixture_wait_req_fanout(f, 0, &reached, &open);
+    char after[64]; snprintf(after, sizeof after, "%s-after", session);
+    json = offer_json(from, me, after); fixture_call(f, INJECT, 0, json); free(json);
+    CHECK(wait_text(o, ADMISSION, -1, after).ok);
+    bool ok = false;
+    CHECK(received(o, ADMISSION, session, &ok) && ok); /* in order on one connection: not lost */
+    CHECK(reached == 1);
+    /* Traversal and the one advert REQ: a superseded advert REQ is CLOSEd
+     * (on the actor, before this REQ was opened). */
+    CHECK(open == 2);
+    CHECK(wait_text(o, OFFERED, -1, session).ok); CHECK(wait_text(o, OFFERED, -1, after).ok);
+    CHECK(fipsd_nostr_runtime_session_finished(r, session)); CHECK(fipsd_nostr_runtime_session_finished(r, after));
+}
+static void offer_during_peer_change(fips_identity *me, fips_identity *them, fips_secp *secp)
+{
+    fixture *f = fixture_start();
+    char yaml[1024]; snprintf(yaml, sizeof yaml, "node: {rendezvous: {nostr: {enabled: true, policy: configured_only, "
+        "advertise: false, advert_relays: ['%s'], dm_relays: ['%s']}}}\n", fixture_url(f, 0), fixture_url(f, 0));
+    fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(config);
+    observer o = {.notices = go_channel_create(256)};
+    fipsd_rendezvous_driver driver = {.user = &o, .traversal_offer = offer, .signal_admission = admission, .boundary = boundary};
+    fipsd_nostr_runtime *r = fipsd_nostr_runtime_create(config, me, NULL, driver); CHECK(r); fipsd_config_free(config);
+    fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.handle_signals = false; rc.workers = 2;
+    fipsd_runtime *host = fipsd_runtime_create(&rc); CHECK(host);
+    CHECK(fipsd_runtime_register(host, fipsd_nostr_runtime_subsystem(r)) == 0 && fipsd_runtime_start(host) == 0);
+    CHECK(wait_notice(&o, BOUNDARY, -1).ok);
+    fips_identity *others[4];
+    for (size_t i = 0; i < 4; ++i) CHECK(fips_identity_generate(secp, fipsd_host_os_entropy(), &others[i]) == FIPS_IDENTITY_OK);
+    offer_in_gap(f, &o, r, me, them, "added", them, true, 0, NULL);
+    offer_in_gap(f, &o, r, me, them, "added-other", others[0], true, 0, NULL);
+    offer_in_gap(f, &o, r, me, them, "removed", others[0], false, 0, NULL);
+    /* A burst coalesces or supersedes a replacement still awaiting EOSE. */
+    offer_in_gap(f, &o, r, me, them, "burst", others[0], true, 3, &others[1]);
+    fipsd_runtime_shutdown(host); CHECK(fipsd_runtime_run(host) == FIPSD_RUN_OK);
+    CHECK(atomic_load(&o.offers) == 8);
+    fipsd_runtime_destroy(host); fipsd_nostr_runtime_destroy(r); fixture_destroy(f);
+    for (size_t i = 0; i < 4; ++i) fips_identity_destroy(others[i]);
+    void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);
+    puts("peer add/remove: advert REQ replaced make-before-break; an offer sent as it is re-REQd is admitted: OK");
+}
+
+/* A relay that refuses a replacement advert REQ: a verdict on the connection
+ * (restricted:) keeps the advert REQ it serves, so a held author's live advert
+ * still arrives; a cap (error:) makes room, and the pool's reissue after its
+ * backoff brings every held author's advert. */
+static void replacement_refused(fips_identity *me, fips_secp *secp)
+{
+    fixture *f = fixture_start();
+    fips_identity *peers[3]; char keys[3][65];
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK(fips_identity_generate(secp, fipsd_host_os_entropy(), &peers[i]) == FIPS_IDENTITY_OK);
+        fips_xonly_pubkey k = fips_identity_pubkey(peers[i]); sodium_bin2hex(keys[i], sizeof keys[i], k.bytes, 32);
+        char *json = advert(peers[i], now_ms() / 1000 - 10, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, SEED, 0, json); free(json);
+    }
+    char yaml[1024]; snprintf(yaml, sizeof yaml, "node: {rendezvous: {nostr: {enabled: true, policy: configured_only, "
+        "advertise: false, startup_sweep_delay_secs: 0, advert_relays: ['%s'], dm_relays: ['%s']}}}\n", fixture_url(f, 0), fixture_url(f, 0));
+    fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(config);
+    observer o = {.notices = go_channel_create(256)};
+    fipsd_rendezvous_driver driver = {.user = &o, .dial_candidate = dial, .boundary = boundary};
+    fipsd_nostr_runtime *r = fipsd_nostr_runtime_create(config, me, NULL, driver); CHECK(r); fipsd_config_free(config);
+    fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.handle_signals = false; rc.workers = 2;
+    fipsd_runtime *host = fipsd_runtime_create(&rc); CHECK(host);
+    CHECK(fipsd_runtime_register(host, fipsd_nostr_runtime_subsystem(r)) == 0 && fipsd_runtime_start(host) == 0);
+    CHECK(wait_notice(&o, BOUNDARY, -1).ok);
+    fips_xonly_pubkey k = fips_identity_pubkey(peers[0]);
+    CHECK(fipsd_nostr_runtime_add_peer(r, k.bytes) == 0);
+    CHECK(wait_text(&o, DIAL, -1, keys[0]).ok); /* replaced at its EOSE */
+    fixture_refuse_req(f, 0, "restricted: not for this key");
+    k = fips_identity_pubkey(peers[1]); CHECK(fipsd_nostr_runtime_add_peer(r, k.bytes) == 0);
+    CHECK(fixture_wait_req_refused(f, 0) == 2);
+    char *json = advert(peers[0], now_ms() / 1000, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, INJECT, 0, json); free(json);
+    CHECK(wait_text(&o, DIAL, -1, keys[0]).ok); /* the kept advert REQ, after the CLOSED (one connection) */
+    fixture_refuse_req(f, 0, "error: too many subscriptions");
+    k = fips_identity_pubkey(peers[2]); CHECK(fipsd_nostr_runtime_add_peer(r, k.bytes) == 0);
+    CHECK(fixture_wait_req_refused(f, 0) == 2); /* traversal and the kept advert REQ */
+    CHECK(!wait_notice(&o, BOUNDARY, -1).ok); /* room made: no advert REQ until the reissue */
+    CHECK(wait_text(&o, DIAL, -1, keys[1]).ok && wait_text(&o, DIAL, -1, keys[2]).ok);
+    CHECK(wait_notice(&o, BOUNDARY, -1).ok);
+    fipsd_runtime_shutdown(host); CHECK(fipsd_runtime_run(host) == FIPSD_RUN_OK);
+    fipsd_runtime_destroy(host); fipsd_nostr_runtime_destroy(r); fixture_destroy(f);
+    for (size_t i = 0; i < 3; ++i) fips_identity_destroy(peers[i]);
+    void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);
+    puts("refused replacement advert REQ: restricted keeps the served one; a cap makes room and recovers: OK");
+}
+
 int main(void)
 {
     CHECK(sodium_init() >= 0); pure(); resolved_hostname();
@@ -460,6 +577,8 @@ int main(void)
     offer_policy(me, them, "configured_only", "addresses: [{transport: udp, addr: '8.8.8.8:2121'}]", false);
     offer_policy(me, them, "configured_only", "addresses: [{transport: udp, addr: nat}]", true);
     offer_policy(me, them, "disabled", "via_nostr: true", true);
+    offer_during_peer_change(me, them, secp);
+    replacement_refused(me, secp);
     fips_identity_destroy(them); fips_identity_destroy(me); fips_identity_destroy_secp(secp);
     puts("Nostr runtime: local WebSocket relay, OK/EOSE/CLOSED/AUTH, dedupe, refetch, sessions, freshness, failures passed");
     return 0;
