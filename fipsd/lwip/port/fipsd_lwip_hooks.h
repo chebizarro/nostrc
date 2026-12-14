@@ -51,10 +51,16 @@ int fipsd_lwip_isn_rekey(void);
 uint32_t *fipsd_lwip_tcp_out_opts(const struct pbuf *p, struct tcp_hdr *hdr, const struct tcp_pcb *pcb, uint32_t *opts);
 extern uint64_t fipsd_lwip_retransmits;
 extern _Bool fipsd_lwip_out_rexmit;
-/* Called by the same hook for each retransmission it counts (not an RTO's
- * resent SYN), with its sequence space, when set: the userspace stack's
- * D-SACK undo counts what a recovery resent (nostrc-ywdqs). */
-extern void (*fipsd_lwip_tcp_rexmit_hook)(const struct tcp_pcb *pcb, uint32_t seqno, uint32_t len);
+/* Called by the same hook, when set, for each segment with sequence space
+ * (data or FIN) a synchronized connection sends, with that space and
+ * whether it is a retransmission as counted above: the userspace stack's
+ * D-SACK undo counts what a recovery resent (nostrc-ywdqs), and its RTT
+ * estimate, lost-retransmission detection and tail loss probe time what goes
+ * (nostrc-w4ktp). A segment the netif refused (a full pipe) comes again when
+ * lwIP sends it again. */
+extern void (*fipsd_lwip_tcp_xmit_hook)(const struct tcp_pcb *pcb, uint32_t seqno, uint32_t len, _Bool rexmit);
+/* A monotonic clock in microseconds (sys_now is lwIP's, in milliseconds). */
+uint64_t fipsd_lwip_now_us(void);
 /* LWIP_HOOK_TCP_INPACKET_PCB, before lwIP processes each TCP segment that
  * found a PCB (a listener's too; hdr's sequence number already in host
  * order, p holding only the segment's data). A bare ACK (no data, SYN, FIN

@@ -665,6 +665,199 @@ One `REORDER=1` run with the change failed before any data moved. The embedded n
 connect returned, and the script deleted the logs. It did not recur in 12 more runs. It is filed as nostrc-zfm86, and
 the script now prints both nodes' logs on any failed exit.
 
+## A pending FIN behind a waiting retransmission (wave 38, nostrc-46i2p)
+
+**The lwIP behaviour, from its source.** `tcp_send_fin` (`tcp_out.c`) sets FIN on the last segment of `unsent`
+whatever its sequence number, and only allocates a segment of its own when `unsent` is empty. If that allocation
+fails, `tcp_close_shutdown_fin` marks the FIN pending (`TF_CLOSEPEND`), and `tcp_fasttmr` (and `tcp_alloc`'s
+`tcp_handle_closepend`) tries again later on whatever `unsent` holds then. `tcp_enqueue_flags` does not check
+`snd_queuelen` for a FIN, so in fipsd (`MEM_LIBC_MALLOC`, `MEMP_MEM_MALLOC`) the FIN goes pending only when
+`malloc` fails. The comments in `stack.c` that blamed a full send queue were wrong. `tcp_rexmit` (fast retransmit, a
+NewReno partial ACK, the stack's SACK recovery) moves the first unacknowledged segment back into `unsent` in
+sequence order. When `unsent` was otherwise empty and that retransmission cannot go at once (the peer's window is
+smaller than it), the retry puts the FIN on it. The FIN then sits below data already sent:
+- A receiver that holds the data above it takes the stream as ended there. lwIP bins its out-of-order queue on an
+  in-order FIN, and Linux's `tcp_fin` purges it. The application reads a truncated stream with a clean end.
+- A receiver that already had that segment ignores the FIN as old. lwIP never sends another, and takes the FIN as
+  acknowledged once the rest of the data is, so the peer never sees the end of the stream.
+
+**Fix (stack only; lwIP unchanged).** The stack now ends a stream through `shutdown_tx`. When lwIP leaves the FIN
+pending, the stack clears `TF_CLOSEPEND` and holds the FIN itself (`fin_held` in the PCB's `ustack_rec`), so lwIP's
+timers never see it. After lwIP's timers on every turn, `send_held_fins` asks lwIP again for each PCB whose `unsent`
+tail is the stream's end. That is the same guard `flush` already applied before its own shutdown
+(`unsent_tail_behind`). Released PCBs are included. The quiesce counts a held FIN as unfinished, and a new counter
+`fins_held` counts them. A hook could do it because the only way in is the stack's own `tcp_shutdown`.
+
+**Test.** `FipsdUstackPendingFinTest` (two in-process nodes) uses a new seam, `ustack_test_fail_fins`, which makes
+the FINs the stack asks for stay pending, as lwIP's own allocation failure does:
+1. A sends 256 KiB, which B reads, then 12 full segments (the mesh clamps the MSS to 1143), and shuts down.
+2. The drop seam loses the sixth. B's ACKs at the hole offer 512 bytes, so the fast retransmission the later
+   segments' duplicate ACKs bring cannot go.
+3. After 300 ms (one of lwIP's fast timer periods) the FIN may be queued, and B writes a byte whose window lets the
+   retransmission go.
+
+Every FIN from A must end at the stream's end, and B must read all 12 segments before end of stream. With the hold
+disabled, the test failed 5 runs in 5: the FIN rode on the retransmission, and B read end of stream after 6 of the 12
+segments. With the fix, the FIN is held once and goes at the end.
+
+## Lost retransmissions and lost tails: RACK-TLP, lighter (wave 38, nostrc-w4ktp)
+
+**What cost an RTO.** The stack's recovery (RFC 6675 SACK recovery with NewReno partial ACKs, wave 32–36) finds a
+hole from duplicate ACKs and SACKs. Two losses still waited for lwIP's RTO. lwIP's RTO estimator counts 500 ms
+ticks, so in practice the RTO fires 0.5 to 1 s after the last ACK that moved, then resends go-back-N.
+- A retransmission that is itself lost: the duplicate ACKs that triggered it are used up, and nothing marks it lost
+  again.
+- A loss in the last one or two segments of a flight brings fewer than three duplicate ACKs, or none.
+
+At 1% loss on the Linux VM, mixed interop took about one RTO per run in base, and a close tail of up to 1.3 s when
+the RTO fell on the stream's end.
+
+**Design (RFC 8985, on the hooks and state the stack already keeps; lwIP unchanged).**
+- *Timing.* The transmit hook (renamed `fipsd_lwip_tcp_xmit_hook`) now reports every data or FIN segment lwIP
+  sends, new or resent, before `snd_nxt` moves. `fipsd_lwip_now_us` gives a microsecond monotonic clock.
+- *Round trip.* Each connection keeps the ends and send times of up to 32 segments sent once (`ustack_rec.sent`).
+  Each ACK that moves gives one sample, from the last segment it covers, so the queueing of a burst's later segments
+  behind the earlier ones is included, as RACK's per-segment times include it. A retransmission clears the ring
+  (Karn). SRTT and RTTVAR follow RFC 6298; the least sample is kept for RACK's reordering window.
+- *RACK for the hole's retransmission.* The recovery resends one hole at a time, the first unacknowledged segment,
+  so only its latest retransmission is tracked: its start, `snd_nxt` then, and its time. The first new segment sent
+  at least `reo_wnd` after it is its mark. A SACK above the mark means the retransmission was lost, and it goes again
+  at once (`lost_retransmits`). `reo_wnd` is 0 until a D-SACK shows reordering, which RFC 8985 allows in recovery.
+  After that it is a quarter of the least round trip (at most SRTT). A SACK above the retransmission but not above
+  the mark arms RACK's reordering timer (SRTT + `reo_wnd` after the retransmission).
+- *Tail loss probe.* PTO is max(2 SRTT, SRTT + 4 RTTVAR, 200 ms), at least 1.5 SRTT + 300 ms when one data
+  segment is out (its ACK may be a delayed one: lwIP delays up to its 250 ms fast timer, Linux up to 200 ms). It is
+  armed from the last send or the last ACK that moved anything, and fires once per silence:
+  - The first unacknowledged segment is known to be a hole (it was resent, the peer SACKed above it, or it is all
+    that is out): it is resent, through fast retransmit outside recovery, so a needless one is undone by D-SACK.
+  - Otherwise the last segment is resent (RFC 8985 7.3). It is moved in front of `unsent` for `tcp_output`, with cwnd
+    and Nagle out of its way for that segment only, and put back if the window refuses it. Its SACK, with the first
+    unacknowledged segment still missing, starts fast retransmit (RFC 8985 7.4).
+  A probe never carries new data: lwIP's queue would have to give up cwnd for it.
+- *Guards.* Only against a SACK peer, and never during an RTO's recovery; an RTO clears all of it. Nothing fires
+  while a pipe has packets waiting to come in (an ACK may be among them), is full, or holds retransmissions; the
+  stack fiber's sleep is bounded by the next due probe or RACK timer.
+
+**The PTO's floor.** Linux's floor is 10 ms, set by a kernel's timer. Here a round trip crosses fibers and threads,
+and one of them stalling holds an ACK far past 2 SRTT, so probes fired in lossless tests (each one a needless
+retransmission their zero-retransmit checks caught). The ustack ctest set was run with the floor set at runtime by a
+temporary knob (not committed). Windows ran it with per-segment sampling and with an earlier first-segment one,
+macOS with per-segment sampling only:
+
+| platform | 10 ms | 25 ms | 50 ms | 100 ms | 200 ms |
+|---|---|---|---|---|---|
+| Windows Debug, `ctest -R ^FipsdUstack -j2` | 8 of 8 runs failed | 4 of 4 failed | 0 of 8 failed | | 0 of 4 failed |
+| macOS TSan, `ctest -L ustack -j4` | 1 of 1 failed | 2 of 2 failed | 2 of 2 failed | 1 of 3 failed | 0 of 3 failed |
+
+Per-segment sampling put a burst's queueing into SRTT and RTTVAR but did not remove the outliers. The floor is
+200 ms (Linux's `TCP_RTO_MIN`), still well inside lwIP's 0.5 to 1 s RTO, and it does not touch RACK. RACK needs no
+timer when no reordering has been seen: a SACK decides.
+
+**Tests.** In `FipsdUstackRackTlpTest` (two in-process nodes, one connection, the drop seam losing A's segments by
+their order), B must read every byte in order with no RTO in each case:
+1. A fresh connection's 256 KiB loses segment 20 and then its fast retransmission. In slow start, cwnd (not B's
+   window) bounds the flight, so new data follows the retransmission. Its SACK marks the retransmission lost: resent
+   after 1 ms.
+2. The last of 8 segments is lost: a probe resends it after 0.31 s.
+3. The last two are lost: the probe resends the last, and its SACK sends the other at once, both after 0.20 s.
+
+With RACK and the probe disabled, each case waited for the RTO: 0.75, 1.01 and 1.01 s. The lossless tests'
+zero-retransmit checks (back-pressure, FipsdUstackTest scenario 1, reordering, orphan and loss recovery) all still
+hold. `FipsdUstackReorderTest` now prints its probe and RACK counts.
+
+**Mixed interop, Linux VM, 1% loss** (4 MiB each way; base is 25 runs, interleaved with the new build's 20):
+
+| | RTOs (runs with any) | close tail mean / max | retransmissions per run | probes / RACK resends |
+|---|---|---|---|---|
+| base, steered | 26 (17 of 25) | 0.179 / 1.505 s | about 87 | |
+| RACK-TLP, steered | 0 (0 of 20) | 0.042 / 0.245 s | 76 | 7 / 9 |
+| base, `REORDER=1` | 21 (16 of 25) | 0.049 / 1.097 s | about 87 | |
+| RACK-TLP, `REORDER=1` | 0 (0 of 20) | 0.011 / 0.037 s | 76 | 5 / 17 |
+
+No run took an RTO, and no close tail reached a quarter of a second. With a 10 ms floor the same runs probed 168 and
+214 times; with 200 ms they probed 7 and 5 times, with no RTO either way.
+
+## The SYN's retransmission timeout (wave 38, nostrc-zfm86)
+
+**The failure.** In one run of 108 of `mixed_tun_interop.sh` at 1% loss (wave 37), the embedded spike peer aborted
+before `CONNECTED`. Campaigns of 1,260 runs at 1% loss on the Linux VM (64 KiB and 4 MiB, `REORDER=1`, logs kept
+for every connect over 1.5 s) did not repeat it. They did show where a connect's time goes:
+- 93% of connects take about 0.75 s: the first SYN goes before the mesh link is up and lwIP resends it.
+- The rest take whole extra seconds (1.75, 2.75 or 3.75 s). Every run with a slow link-up has 3 transport send
+  errors in the TUN daemon instead of the usual 1: a link handshake message lost, and the handshake's own 1 s
+  resend.
+
+At 35% loss the failure comes back 4 times in 6 with the same signature: `spike_peer.c:155: check failed: fd >= 0
+(errno 110)`, ETIMEDOUT from `fipsd_ustack_connect`, and the script's `wait_for` timing out with rc 124.
+
+**Root cause, from lwIP's source.** `tcp_slowtmr` backs off the RTO for every state but `SYN_SENT` ("unless we are
+trying to connect to somebody"), and gives up after `TCP_SYNMAXRTX` (6) resends. With fipsd's 1 s initial RTO
+(`LWIP_TCP_RTO_TIME`), a connect resent its SYN every second and failed after about 6.75 s. A kernel backs its SYN
+off as RFC 6298 5.5 says (Linux: 1, 2, 4 ... s, `tcp_syn_retries` 6, about 127 s). So upstream FIPS over TUN, whose
+TCP is the kernel's, waits out a mesh path that takes several seconds to come up (link or session handshakes losing
+messages and waiting out their resend backoff). The embedded node's connect gave up. `fipsd_embed`'s
+`fips_stream_connect` passes the caller's timeout, so with 0 an application saw the same ETIMEDOUT.
+
+**Fix (stack only; lwIP unchanged).** After lwIP's timers on every turn, `syn_backoff` doubles the RTO of each
+`SYN_SENT` PCB that has resent its SYN (initial RTO << resends, capped at 64 s), as lwIP does for every other
+segment. It keeps the same 6 resends, at about 1, 3, 7, 15, 31 and 63 s, and gives up at about 63.5 s. A connect's
+own timeout still bounds it sooner. On the SYN-ACK (`on_connected`), the RTO goes back to lwIP's estimate
+(`(sa >> 3) + sv`). A resent SYN gives no round trip sample (Karn), and without that the backed-off value stayed the
+data's RTO until the first sample. The test caught it: a lost first data segment waited 16.3 s instead of 1 s.
+
+**Test.** In `FipsdUstackSynBackoffTest`, the drop seam loses every SYN A sends during the first 10 s of a connect
+with no timeout of its own. The connect must succeed after the path comes up, with each resend's gap at least double
+the one before (half a second's tick slack). The connection's first data segment is then lost, and it must be resent
+within 2.5 s, so the RTO is lwIP's estimate again.
+- Results: SYN gaps of 0.76, 2.03, 4.08 and 8.17 s; connected at 15.0 s; data resent after 1.02 s.
+- Without the backoff: 7 SYNs one second apart, then ETIMEDOUT after 6.36 s (the zfm86 failure in-process).
+- Without the reset on the SYN-ACK: data resent after 16.34 s.
+
+Mixed interop at 35% loss (4 KiB) on Linux: base aborted at connect in 4 runs of 6. With the change, 8 of 8 connected,
+in 3.8 to 16.9 s; five of them took longer than the old 6.75 s.
+
+## The back-pressure test's lone retransmission (wave 38, nostrc-xxptg)
+
+**The report.** In wave 37, `FipsdUstackBackpressureTest` failed its zero-retransmission check once in 78 Windows
+runs (Debug, `ctest -R ^FipsdUstack -j2 --repeat until-fail:3`). Its counts were lost because stdout was fully
+buffered at the abort.
+
+**What the test now says.** stdout is unbuffered. A summary line gives the streams' and the warm-up's RTOs, tail loss
+probes, RACK resends, partial ACKs, D-SACKs, undos and out-of-window ACKs. A counting-only drop seam (it drops
+nothing) splits retransmissions into SYNs, bare FINs and data, and each connect is timed. A recurrence will say
+which it was.
+
+**Ruled out.**
+- *A drop in the process.* The path between the two nodes parks rather than drops at every bounded queue:
+  `fipsd_ipv6_pipe_write` waits for room, the shim's delivery waits on its queue, and the shims refused nothing (the
+  test checks it). Only a timer can retransmit here.
+- *A SYN sent before its session.* That SYN would wait in the node's pending queue past lwIP's 1 s initial RTO. Over
+  300 runs on Windows Debug under load (3 tests at once plus FipsdUstackTest), warm-up connects took 2 ms (median)
+  and at most 6 ms; stream connects at most 21 ms.
+- *This wave's probes.* The first RACK-TLP build (10 ms PTO floor) produced exactly this failure: a probe on the
+  warm-up stream in one of three `-j2` repeats on Windows. The 200 ms floor removed it (see above).
+
+**Counts (Windows 11 ARM64, CLANGARM64 Debug).**
+
+| build | runs | failures | retransmissions |
+|---|---|---|---|
+| wave 37 (reported) | 78 under `ctest -j2` | 1 | 1 (kind unknown) |
+| base, 3 at once plus FipsdUstackTest, 100 rounds | 300 | 0 | 0 |
+| base, `ctest -R ^FipsdUstack -E SynBackoff -j2` (only 6 of its 18 tests built in that tree) | 10 | 0 | 0 |
+| wave 38, 3 at once plus FipsdUstackTest, 100 rounds | 300 | 0 | 0 of every kind |
+| wave 38, `ctest -R ^FipsdUstack -j2 --repeat until-fail:3` | 3 | 0 | 0 |
+| wave 38, `ctest -R ^FipsdUstack -E SynBackoff -j2` (all 20) | 10 | 0 | 0 |
+| first RACK-TLP build (10 ms PTO floor), `ctest -R ^FipsdUstack -j2 --repeat until-fail:3` | 3 | 1 | 1 (a probe on the warm-up) |
+
+**Remaining candidate (not reproduced).** The stack fiber handles one `go_select` case per turn (a batch of messages
+or one pipe's packets; `go_select` starts its scan at a random case), then runs lwIP's timers. lwIP's RTO fires two
+500 ms ticks after the last ACK that moved anything. If the stack's thread is descheduled for about half a second
+while ACKs reach a pipe, the first turn afterwards may run the overdue tick before that pipe is read, and declare an
+RTO on an ACK that has already arrived. The tail loss probes have a guard for this (no probe while a pipe has
+packets in); lwIP's RTO does not. 24 runs under CPU starvation on macOS (28 busy loops on 14 cores) did not stall a
+thread that long. A deterministic test would need control over `go_select`'s order and lwIP's tick parity. Without
+evidence the stack loop is unchanged; nostrc-73694 tracks reading queued input before lwIP's timers.
+
 ## Recommended design
 
 ```

@@ -117,6 +117,9 @@ typedef struct fipsd_ustack_counters {
     uint64_t reorder_undos;      /* fast recoveries D-SACKs proved needless (reordering): cwnd restored (RFC 3708) */
     uint64_t partial_held;       /* NewReno partial ACKs that resent nothing: the peer SACKed nothing above the ACK */
     uint64_t rtos;               /* lwIP's retransmission timeouts after the SYN (each backoff counts), every connection */
+    uint64_t fins_held;          /* FINs lwIP could not queue, held until they could go at the stream's end */
+    uint64_t tlps;               /* tail loss probes: a segment resent after 2 SRTT without an ACK (RFC 8985) */
+    uint64_t lost_retransmits;   /* retransmissions found lost (RACK: later data arrived) and resent before the RTO */
 } fipsd_ustack_counters;
 
 typedef struct fipsd_ustack_config {

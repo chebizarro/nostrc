@@ -37,6 +37,9 @@ static void *_Atomic g_hold_user;
 static _Atomic uint64_t g_hold_expired;
 void ustack_test_hold_out(hold_fn hold, void *user) { atomic_store(&g_hold_user, user); atomic_store(&g_hold, hold); }
 uint64_t ustack_test_hold_expired(void) { return atomic_load(&g_hold_expired); }
+static _Atomic unsigned g_fail_fins;      /* ustack_test_fail_fins */
+void ustack_test_fail_fins(unsigned n) { atomic_store(&g_fail_fins, n); }
+unsigned ustack_test_fins_to_fail(void) { return atomic_load(&g_fail_fins); }
 
 static void set_ip(ip_addr_t *a, const uint8_t b[16])
 {
@@ -74,6 +77,7 @@ static void on_err(void *arg, err_t err);
  * and went with it. Released PCBs fell back to lwIP's Reno, which seldom
  * counts three duplicate ACKs from a Linux peer that negotiated SACK
  * (Reordering, below), so a loss in the tail waited for the RTO. */
+#define RTT_RING 32u   /* segments timed at once (ustack_rec.sent) */
 typedef struct ustack_rec {
     bool recovering;                /* NewReno: in fast recovery up to `recover` */
     uint32_t recover;               /* snd_nxt when lwIP entered fast recovery */
@@ -90,6 +94,21 @@ typedef struct ustack_rec {
     uint16_t undo_sent;             /* retransmissions of that recovery */
     uint32_t undo_low, undo_high;   /* the sequence space it retransmitted */
     uint32_t prior_cwnd, prior_ssthresh;   /* before it */
+    bool fin_held;                  /* a FIN lwIP could not queue, kept here (shutdown_tx, nostrc-46i2p) */
+    /* Lost retransmissions and tail losses (RACK-TLP, lighter; nostrc-w4ktp).
+     * Times are fipsd_lwip_now_us(). */
+    uint32_t srtt_us, rttvar_us, min_rtt_us;   /* smoothed round trip, its variation (RFC 6298), least (0: no sample yet) */
+    struct { uint32_t end; uint64_t at; } sent[RTT_RING];   /* segments sent once and not yet acknowledged, oldest first: */
+    uint8_t sent_first, sent_n;     /* their ends and send times, for a round trip sample from each ACK */
+    bool rtx_on;                    /* the hole at lastack was retransmitted and is still unacknowledged: */
+    uint32_t rtx_seq, rtx_nxt;      /* its start; snd_nxt when that retransmission went */
+    uint64_t rtx_at;
+    bool mark_on; uint32_t mark;    /* the first new data sent reo_wnd or more after it */
+    uint64_t reo_at;                /* RACK's reordering timer for it (0: off) */
+    bool reo_seen;                  /* a D-SACK came: the path reorders (or repeats) */
+    uint64_t pto_from;              /* the last send or ACK progress: the probe is due PTO after it (0: off) */
+    bool probe_on;                  /* a probe of the last segment awaits its ACK: */
+    uint32_t probe_end;
 } ustack_rec;
 static u8_t rec_id = 0xff;          /* the ext arg slot, taken once per process (fipsd_ustack_create) */
 static void rec_destroy(u8_t id, void *data) { (void)id; free(data); }
@@ -258,6 +277,46 @@ static bool unsent_tail_behind(const struct tcp_pcb *p)
     while (s->next) s = s->next;
     return TCP_SEQ_LT(lwip_ntohl(s->tcphdr->seqno) + TCP_TCPLEN(s), p->snd_lbb);
 }
+/* Ends the sending side: lwIP puts the FIN on the last unsent segment, or in
+ * a segment of its own (tcp_send_fin). When it cannot allocate that segment
+ * it marks the FIN pending (TF_CLOSEPEND) and tries again from its fast timer
+ * (tcp_fasttmr; tcp_alloc's tcp_handle_closepend too), on whatever the
+ * unsent queue holds then. That may be a retransmission tcp_rexmit moved
+ * back to an otherwise empty queue that could not go at once (the peer's
+ * window was smaller than it): the FIN then sits inside the stream, below
+ * data already sent. A peer that has the data above it takes the stream as
+ * ended there (lwIP bins its out-of-order queue, Linux's tcp_fin purges it),
+ * and one that already had that segment never sees the FIN at all, while
+ * lwIP takes it as acknowledged once the rest is (nostrc-46i2p). So the
+ * stack keeps a pending FIN itself (fin_held) and asks lwIP again once the
+ * unsent tail is the stream's end (send_held_fins), as flush does before its
+ * own shutdown. */
+static void shutdown_tx(struct tcp_pcb *pcb)
+{
+    unsigned fail = atomic_load_explicit(&g_fail_fins, memory_order_relaxed);
+    if (fail && atomic_compare_exchange_strong(&g_fail_fins, &fail, fail - 1))
+        tcp_set_flags(pcb, TF_CLOSEPEND);   /* ustack_test_fail_fins: what tcp_close_shutdown_fin does on ERR_MEM */
+    else
+        (void)tcp_shutdown(pcb, 0, 1);
+    ustack_rec *r = rec_of(pcb);
+    if (!r) return;
+    bool held = (pcb->flags & TF_CLOSEPEND) != 0;
+    if (held) {
+        tcp_clear_flags(pcb, TF_CLOSEPEND);
+        if (!r->fin_held) USTACK_COUNT(stack_now(), fins_held);
+    }
+    r->fin_held = held;
+}
+/* After lwIP's timers: every held FIN whose connection's unsent tail is the
+ * stream's end again (released connections included). */
+static void send_held_fins(void)
+{
+    for (struct tcp_pcb *p = tcp_active_pcbs, *next; p; p = next) {
+        next = p->next;
+        ustack_rec *r = rec_of(p);
+        if (r && r->fin_held && !unsent_tail_behind(p)) shutdown_tx(p);
+    }
+}
 static void flush(ustack_conn *c)
 {
     if (!c->pcb) return;
@@ -280,9 +339,8 @@ static void flush(ustack_conn *c)
             (void)go_channel_try_send(c->credits, c);
         }
     }
-    /* With a full send queue lwIP marks the FIN pending (TF_CLOSEPEND) and
-     * sends it later on its own; the quiesce check counts that. */
-    if (!c->head && c->shut_req && !c->shut_done) { (void)tcp_shutdown(c->pcb, 0, 1); c->shut_done = true; }
+    /* A FIN lwIP cannot queue yet is held (shutdown_tx); the quiesce check counts it. */
+    if (!c->head && c->shut_req && !c->shut_done) { shutdown_tx(c->pcb); c->shut_done = true; }
     (void)tcp_output(c->pcb);
     maybe_release(c);
 }
@@ -417,6 +475,200 @@ static unsigned sacked_above(const struct tcp_pcb *pcb, u32_t high)
     }
     return n;
 }
+/* ---- Lost retransmissions and tail losses (RACK-TLP, lighter; nostrc-w4ktp) ----
+ * RFC 6675 and NewReno cannot see a retransmission that is itself lost, and
+ * a loss in the last one or two segments of a flight brings fewer than three
+ * duplicate ACKs, or none: either waited for lwIP's RTO (about 1 s, and a
+ * go-back-N resend). From RFC 8985, on the state the hooks already keep:
+ *  - A round trip estimate in microseconds (lwIP's counts 500 ms ticks):
+ *    each ACK that moves times the last segment it covers, sent once, from
+ *    the transmit hook (up to RTT_RING segments timed at once, so a burst's
+ *    queueing counts, as RACK's per-segment times do); a retransmission
+ *    voids the ones out (Karn). SRTT and RTTVAR as RFC 6298.
+ *  - RACK for the hole's retransmission. The recovery resends one hole at a
+ *    time, the first unacknowledged segment, so only its latest
+ *    retransmission is tracked. It is lost once data first sent after it is
+ *    SACKed, sent at least reo_wnd after it: with no reordering seen, reo_wnd
+ *    is 0 and the first such SACK decides, as RFC 8985 does in recovery;
+ *    once D-SACKs have shown reordering, reo_wnd is a quarter of the least
+ *    round trip, and a SACK of data sent within it waits on RACK's
+ *    reordering timer. The hole goes again at once (lost_retransmits).
+ *  - A tail loss probe after PTO = max(2 SRTT, SRTT + 4 RTTVAR, TLP_MIN_US)
+ *    without a send or an ACK that moves anything, at least 1.5 SRTT +
+ *    TLP_DELACK_US when one data segment is out (its ACK may be a delayed
+ *    one); one probe per silence. It resends
+ *    the first unacknowledged segment when that is known to be a hole (it was
+ *    retransmitted, the peer SACKed above it, or it is all there is):
+ *    through fast retransmit outside recovery, so D-SACK undo covers a needless
+ *    one. Otherwise it resends the last segment, as RFC 8985 7.3 does, and its
+ *    SACK with the first unacknowledged segment still missing declares that
+ *    one lost. A probe never carries new data (lwIP's queue would have to give
+ *    up cwnd). Probes wait while a pipe has packets in or is full.
+ * Only against a SACK peer (RFC 8985 needs SACK); the RTO stays as the last
+ * resort, and an RTO ends all of it. */
+/* The PTO's floor. Linux's is 10 ms, for a kernel's timer; here a round trip
+ * crosses fibers and threads, and a stalled one holds an ACK far past 2 SRTT:
+ * under ctest -j2, Windows Debug made needless probes in lossless tests at
+ * 25 ms and macOS TSan at 50 and 100 ms; none at 200 ms (Linux's
+ * TCP_RTO_MIN), still well inside lwIP's RTO of 0.5 to 1 s. */
+#define TLP_MIN_US 200000u
+#define TLP_DELACK_US 300000u      /* WCDelAckT: lwIP delays an ACK up to its 250 ms fast timer, Linux up to 200 ms */
+static void rtt_sample(ustack_rec *r, uint64_t now, uint64_t at)
+{
+    uint64_t d = now - at;
+    uint32_t m = d >= UINT32_MAX ? UINT32_MAX - 1u : (uint32_t)d;
+    if (!m) m = 1;
+    if (!r->srtt_us) { r->srtt_us = m; r->rttvar_us = m / 2u; }
+    else {
+        uint32_t dev = r->srtt_us > m ? r->srtt_us - m : m - r->srtt_us;
+        r->rttvar_us = (uint32_t)(((uint64_t)r->rttvar_us * 3u + dev) / 4u);
+        r->srtt_us = (uint32_t)(((uint64_t)r->srtt_us * 7u + m) / 8u);
+    }
+    if (!r->min_rtt_us || m < r->min_rtt_us) r->min_rtt_us = m;
+}
+/* A segment sent once: timed until an ACK covers it. */
+static void rtt_sent(ustack_rec *r, uint32_t end, uint64_t now)
+{
+    if (r->sent_n == RTT_RING) { r->sent_first = (uint8_t)((r->sent_first + 1u) % RTT_RING); --r->sent_n; }
+    unsigned i = (r->sent_first + r->sent_n) % RTT_RING;
+    r->sent[i].end = end; r->sent[i].at = now;
+    ++r->sent_n;
+}
+/* An ACK up to `ackno`: one sample, from the last segment it covers (its
+ * queueing behind the ones before it included, as RACK's per-segment
+ * times do). */
+static void rtt_acked(ustack_rec *r, uint32_t ackno, uint64_t now)
+{
+    uint64_t at = 0;
+    while (r->sent_n && TCP_SEQ_LEQ(r->sent[r->sent_first].end, ackno)) {
+        at = r->sent[r->sent_first].at;
+        r->sent_first = (uint8_t)((r->sent_first + 1u) % RTT_RING); --r->sent_n;
+    }
+    if (at) rtt_sample(r, now, at);
+}
+static uint32_t reo_wnd(const ustack_rec *r)
+{
+    if (!r->reo_seen) return 0;
+    uint32_t w = r->min_rtt_us / 4u;
+    return w < r->srtt_us ? w : r->srtt_us;
+}
+static uint64_t pto_us(const ustack_rec *r, const struct tcp_pcb *pcb)
+{
+    uint64_t t = 2u * (uint64_t)r->srtt_us, v = (uint64_t)r->srtt_us + 4u * (uint64_t)r->rttvar_us;
+    if (t < v) t = v;
+    if (t < TLP_MIN_US) t = TLP_MIN_US;
+    const struct tcp_seg *u = pcb->unacked;
+    uint64_t one = (uint64_t)r->srtt_us * 3u / 2u + TLP_DELACK_US;
+    if (u && !u->next && u->len && !(TCPH_FLAGS(u->tcphdr) & TCP_FIN) && t < one) t = one;
+    return t;
+}
+/* Fast retransmit of the first unacknowledged segment: a recovery D-SACKs may undo. */
+static void fast_retransmit(ustack_rec *r, struct tcp_pcb *pcb)
+{
+    limited_transmit_end(r, pcb);
+    r->undo_armed = true; r->degree_known = false; r->undo_retrans = r->undo_sent = 0;
+    r->undo_low = r->undo_high = pcb->lastack;
+    r->prior_cwnd = pcb->cwnd; r->prior_ssthresh = pcb->ssthresh;
+    tcp_rexmit_fast(pcb);
+}
+/* RACK for the hole's retransmission on a SACK reaching `high`: lost now
+ * (true), or RACK's reordering timer armed for it. */
+static bool rtx_lost(ustack_rec *r, const struct tcp_pcb *pcb, u32_t high, uint64_t now)
+{
+    if (!r->rtx_on || r->rtx_seq != pcb->lastack || !TCP_SEQ_GT(high, r->rtx_nxt)) return false;
+    if (r->mark_on && TCP_SEQ_GT(high, r->mark)) return true;
+    if (!r->reo_at) r->reo_at = r->rtx_at + r->srtt_us + reo_wnd(r) > now ? r->rtx_at + r->srtt_us + reo_wnd(r) : now;
+    return false;
+}
+/* The hole at lastack again, in recovery: found lost (RACK; in input
+ * processing lwIP sends it as the input returns), or probed. */
+static void resend_hole(ustack_rec *r, struct tcp_pcb *pcb, bool send, bool lost)
+{
+    r->rtx_on = false; r->reo_at = 0;
+    if (tcp_rexmit(pcb) != ERR_OK) return;
+    tcp_set_flags(pcb, TF_INFR);
+    if (lost) USTACK_COUNT(stack_now(), lost_retransmits);
+    if (send) (void)tcp_output(pcb);
+}
+/* The tail loss probe's other kind: the last unacknowledged segment again,
+ * moved in front of unsent for tcp_output (which keeps unacked in sequence
+ * order), with cwnd and Nagle out of its way for this one segment. False,
+ * and the queue as it was, when the peer's window cannot take it. */
+static bool rexmit_last(struct tcp_pcb *pcb)
+{
+    struct tcp_seg **at = &pcb->unacked;
+    while ((*at)->next) at = &(*at)->next;
+    struct tcp_seg *s = *at;
+    if (lwip_ntohl(s->tcphdr->seqno) + s->len - pcb->lastack > pcb->snd_wnd) return false;
+    *at = NULL;
+    s->next = pcb->unsent;
+    pcb->unsent = s;
+#if TCP_OVERSIZE
+    if (!s->next) pcb->unsent_oversize = 0;
+#endif
+    tcpwnd_size_t cwnd = pcb->cwnd;
+    u32_t flight = pcb->snd_nxt - pcb->lastack;
+    if (pcb->cwnd < flight) pcb->cwnd = (tcpwnd_size_t)flight;
+    bool nagle = !tcp_nagle_disabled(pcb);
+    tcp_nagle_disable(pcb);
+    pcb->rttest = 0;   /* Karn, for lwIP's own estimator */
+    (void)tcp_output(pcb);
+    pcb->cwnd = cwnd;
+    if (nagle) tcp_nagle_enable(pcb);
+    if (pcb->unsent != s) return true;
+    pcb->unsent = s->next;   /* not sent: back to the tail of unacked */
+    s->next = NULL;
+    for (at = &pcb->unacked; *at; at = &(*at)->next) {}
+    *at = s;
+    return false;
+}
+static void tail_loss_probe(ustack_rec *r, struct tcp_pcb *pcb)
+{
+    r->pto_from = 0;
+    bool hole = r->rtx_on || !pcb->unacked->next ||
+                (TCP_SEQ_GT(r->sack_seen, pcb->lastack) && TCP_SEQ_LEQ(r->sack_seen, pcb->snd_nxt));
+    if (hole) {
+        if ((pcb->flags & TF_INFR) || r->recovering) resend_hole(r, pcb, true, false);
+        else { fast_retransmit(r, pcb); (void)tcp_output(pcb); }
+    } else {
+        r->probe_end = pcb->snd_nxt;
+        r->probe_on = rexmit_last(pcb);
+        if (!r->probe_on) return;
+    }
+    r->pto_from = 0;   /* the probe's own send armed it: one probe per silence */
+    USTACK_COUNT(stack_now(), tlps);
+}
+/* After lwIP's timers: probes and RACK timers that are due; the earliest
+ * still to come (0: none). Nothing goes while a pipe has packets waiting to
+ * come in (an ACK may be among them) or toward the mesh. */
+static uint64_t loss_timers(fipsd_ustack *st)
+{
+    bool busy = false;
+    for (size_t i = 0; i < st->npipes; ++i) {
+        const ustack_if *u = &st->pipes[i];
+        if (u->up && (u->blocked || u->rexmit_head || go_channel_has_data(fipsd_ipv6_pipe_inbound(u->pipe)))) busy = true;
+    }
+    uint64_t now = fipsd_lwip_now_us(), next = 0;
+    for (struct tcp_pcb *p = tcp_active_pcbs, *nx; p; p = nx) {
+        nx = p->next;
+        ustack_rec *r = rec_of(p);
+        if (!r || !PEER_SACKS(p)) continue;
+        if (!p->unacked || (p->flags & TF_RTO)) { r->pto_from = 0; r->reo_at = 0; continue; }
+        uint64_t due = r->reo_at;
+        if (due && now >= due && !busy) {
+            r->reo_at = 0;
+            if (r->rtx_on && r->rtx_seq == p->lastack) resend_hole(r, p, true, true);
+            continue;
+        }
+        if (r->pto_from && r->srtt_us) {
+            uint64_t pto = r->pto_from + pto_us(r, p);
+            if (now >= pto && !busy) { tail_loss_probe(r, p); continue; }
+            if (!due || pto < due) due = pto;
+        }
+        if (due && !busy && (!next || due < next)) next = due;
+    }
+    return next;
+}
 /* Before lwIP processes each segment of a connection, released or not (the
  * input hook). */
 static void on_tcp_input(struct tcp_pcb *pcb, const fipsd_lwip_tcp_seg *seg)
@@ -427,6 +679,9 @@ static void on_tcp_input(struct tcp_pcb *pcb, const fipsd_lwip_tcp_seg *seg)
      * records its recovery point. */
     if (!r->recovering && (pcb->flags & TF_INFR) && !(pcb->flags & TF_RTO)) { r->recovering = true; r->recover = pcb->snd_nxt; }
     if (!(seg->flags & TCP_ACK) || !PEER_SACKS(pcb)) return;   /* without SACK: lwIP's Reno */
+    uint64_t now = fipsd_lwip_now_us();
+    if (seg->dsack) r->reo_seen = true;
+    if (r->sent_n && TCP_SEQ_LEQ(seg->ackno, pcb->snd_nxt)) rtt_acked(r, seg->ackno, now);
     r->sack_above = seg->sack;
     if (!TCP_SEQ_BETWEEN(r->sack_seen, pcb->lastack, pcb->snd_nxt)) r->sack_seen = pcb->lastack;
     if (seg->dsack && r->undo_armed && r->undo_sent &&
@@ -441,6 +696,9 @@ static void on_tcp_input(struct tcp_pcb *pcb, const fipsd_lwip_tcp_seg *seg)
             r->degree_known = true;
         }
         r->dups = 0;
+        r->pto_from = now;
+        if (r->rtx_on && TCP_SEQ_GT(seg->ackno, r->rtx_seq)) { r->rtx_on = false; r->reo_at = 0; }
+        if (r->probe_on && TCP_SEQ_GEQ(seg->ackno, r->probe_end)) r->probe_on = false;
         if (TCP_SEQ_LT(r->sack_seen, seg->ackno)) r->sack_seen = seg->ackno;   /* blocks above the ACK stay SACKed */
         if (!(pcb->flags & TF_INFR)) limited_transmit_end(r, pcb);
         return;
@@ -455,7 +713,17 @@ static void on_tcp_input(struct tcp_pcb *pcb, const fipsd_lwip_tcp_seg *seg)
     u32_t from = TCP_SEQ_GT(r->sack_seen, pcb->lastack) ? r->sack_seen : pcb->lastack;
     u32_t newly = seg->sack && TCP_SEQ_GT(seg->sack_high, from) ? seg->sack_high - from : 0;
     if (!newly && !seg->dupack) return;
-    if (newly) r->sack_seen = seg->sack_high;
+    if (newly) {
+        r->sack_seen = seg->sack_high;
+        r->pto_from = now;
+        /* The probe of the last segment arrived and the first unacknowledged
+         * one still has not: lost (RFC 8985 7.4, RACK on the probe's ACK). */
+        if (r->probe_on && TCP_SEQ_GEQ(seg->sack_high, r->probe_end)) {
+            r->probe_on = false;
+            if (!(pcb->flags & TF_INFR) && !r->recovering) { fast_retransmit(r, pcb); return; }
+        }
+        if (rtx_lost(r, pcb, seg->sack_high, now)) { resend_hole(r, pcb, false, true); return; }
+    }
     if (r->dups < UINT8_MAX) ++r->dups;
     if (pcb->flags & TF_INFR) {   /* in recovery: what the peer SACKed left the network */
         if (newly) TCP_WND_INC(pcb->cwnd, newly);
@@ -471,28 +739,65 @@ static void on_tcp_input(struct tcp_pcb *pcb, const fipsd_lwip_tcp_seg *seg)
         if (tcp_rexmit(pcb) == ERR_OK) { tcp_set_flags(pcb, TF_INFR); USTACK_COUNT(stack_now(), partial_acks); }
         return;
     }
-    /* Fast retransmit: a recovery D-SACKs may undo. */
-    r->undo_armed = true; r->degree_known = false; r->undo_retrans = r->undo_sent = 0;
-    r->undo_low = r->undo_high = pcb->lastack;
-    r->prior_cwnd = pcb->cwnd; r->prior_ssthresh = pcb->ssthresh;
-    tcp_rexmit_fast(pcb);
+    fast_retransmit(r, pcb);
 }
 /* lwIP's timers run (stack_fiber): a retransmission from the first
  * unacknowledged byte with TF_RTO set then is a retransmission timeout
  * firing (tcp_slowtmr); later ones of the same timeout, and fast
  * retransmissions, go from input processing. */
 static bool in_timers;
-/* Each retransmission lwIP sends (the transmit hook). */
-static void on_tcp_rexmit(const struct tcp_pcb *pcb, uint32_t seqno, uint32_t len)
+/* ---- The SYN's retransmission timeout (nostrc-zfm86) ----
+ * lwIP resends a SYN at its initial RTO (LWIP_TCP_RTO_TIME, 1 s) without
+ * backing off and gives up after TCP_SYNMAXRTX (6) resends: a connect failed
+ * ETIMEDOUT after about 6.75 s. A kernel backs the SYN off as RFC 6298 5.5
+ * says (Linux: 1, 2, 4 ... s, 6 resends, about 127 s), so a path that takes
+ * a few seconds to come up (a mesh link or session handshake losing a
+ * message under loss and waiting out its own resend) delays a kernel's
+ * connect and failed ours. The stack doubles the SYN's RTO after each
+ * resend, as lwIP does for every other segment: the same 6 resends, at 1, 3,
+ * 7, 15, 31 and 63 s, giving up at about 63.5 s. A connect's own timeout
+ * bounds it sooner. On the SYN-ACK, the RTO is lwIP's estimate again: a
+ * resent SYN gives no round trip sample (Karn), and the backed-off value
+ * would have stayed the data's RTO until one. */
+#define SYN_BACKOFF_MAX 6u                  /* 64 s */
+static void syn_backoff(void)
 {
-    if (in_timers && (pcb->flags & TF_RTO) && TCP_SEQ_LEQ(seqno, pcb->lastack)) USTACK_COUNT(stack_now(), rtos);
+    for (struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next) {
+        if (p->state != SYN_SENT || !p->nrtx) continue;
+        unsigned shift = p->nrtx < SYN_BACKOFF_MAX ? p->nrtx : SYN_BACKOFF_MAX;
+        s16_t rto = (s16_t)((LWIP_TCP_RTO_TIME / TCP_SLOW_INTERVAL) << shift);
+        if (p->rto < rto) p->rto = rto;
+    }
+}
+static void syn_backoff_end(struct tcp_pcb *pcb)
+{
+    s16_t est = (s16_t)((pcb->sa >> 3) + pcb->sv);
+    if (pcb->rto > est) pcb->rto = est;
+}
+/* Each data or FIN segment lwIP sends (the transmit hook). */
+static void on_tcp_xmit(const struct tcp_pcb *pcb, uint32_t seqno, uint32_t len, bool rexmit)
+{
+    if (rexmit && in_timers && (pcb->flags & TF_RTO) && TCP_SEQ_LEQ(seqno, pcb->lastack)) USTACK_COUNT(stack_now(), rtos);
     ustack_rec *r = rec_of(pcb);
     if (!r) return;
+    uint64_t now = fipsd_lwip_now_us();
     if (pcb->flags & TF_RTO) {   /* no undo of an RTO (no F-RTO); lwIP's cwnd is one segment now */
         r->undo_armed = false;
         r->lt = 0;
         if (r->dups >= DUPTHRESH && r->dupthresh > DUPTHRESH && !r->recovering) r->dupthresh = DUPTHRESH;
+        r->sent_n = 0; r->rtx_on = r->probe_on = false; r->reo_at = r->pto_from = 0;
         return;
+    }
+    r->pto_from = now;
+    if (!rexmit) {
+        rtt_sent(r, seqno + len, now);   /* sent again as new when a full pipe refused it: the later time counts */
+        if (r->rtx_on && !r->mark_on && now - r->rtx_at >= reo_wnd(r)) { r->mark_on = true; r->mark = seqno; }
+        return;
+    }
+    r->sent_n = 0;   /* Karn: no sample across a retransmission */
+    if (seqno == pcb->lastack) {
+        r->rtx_on = true; r->rtx_seq = seqno; r->rtx_nxt = pcb->snd_nxt; r->rtx_at = now;
+        r->mark_on = false; r->reo_at = 0;
     }
     if (!r->undo_armed) return;
     if (r->undo_sent < UINT16_MAX) { ++r->undo_sent; ++r->undo_retrans; }
@@ -565,7 +870,8 @@ static bool conn_pumps(ustack_conn *c)
 }
 static err_t on_connected(void *arg, struct tcp_pcb *pcb, err_t err)
 {
-    (void)pcb; (void)err;   /* lwIP calls this with ERR_OK only */
+    (void)err;   /* lwIP calls this with ERR_OK only */
+    syn_backoff_end(pcb);
     ustack_conn *c = arg;
     fipsd_ustack *st = c->st;
     ustack_req *r = c->connecting;
@@ -735,11 +1041,12 @@ static bool quiesced(const fipsd_ustack *st)
         if (c->spawned[0] && !c->exited[0] && !c->shut_req && ustack_stream_unread(c->fd)) return false;
         if (!c->exited[1] && c->received != c->consumed) return false;   /* acknowledged, not yet in fd */
     }
-    /* Data, not states: lwIP leaves a PCB in ESTABLISHED or CLOSE_WAIT with
-     * TF_CLOSEPEND when the FIN could not be queued behind a full send queue. */
+    /* Data, not states: a PCB stays in ESTABLISHED or CLOSE_WAIT with its FIN
+     * held when lwIP could not queue it (shutdown_tx). */
     for (const struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next) {
         if (p->state == SYN_SENT || p->state == SYN_RCVD) continue;
-        if (p->unsent || p->unacked || (p->flags & TF_CLOSEPEND) ||
+        const ustack_rec *r = rec_of(p);
+        if (p->unsent || p->unacked || (p->flags & TF_CLOSEPEND) || (r && r->fin_held) ||
             p->state == FIN_WAIT_1 || p->state == CLOSING || p->state == LAST_ACK) return false;
     }
     for (const struct tcp_pcb *p = tcp_tw_pcbs; p; p = p->next)
@@ -1028,7 +1335,7 @@ static void teardown(fipsd_ustack *st)
     while (tcp_tw_pcbs) tcp_abort(tcp_tw_pcbs);
     for (size_t i = 0; i < st->npipes; ++i) if_down(&st->pipes[i]);
     fipsd_lwip_tcp_input_hook = NULL;
-    fipsd_lwip_tcp_rexmit_hook = NULL;
+    fipsd_lwip_tcp_xmit_hook = NULL;
     go_channel_close(st->events);
     go_channel_close(st->done);
 }
@@ -1053,9 +1360,14 @@ static void stack_fiber(void *arg)
             cases[n] = (GoSelectCase){GO_SELECT_RECEIVE, fipsd_ipv6_pipe_writable(st->pipes[i].pipe), NULL, &values[n]};
             ++n;
         }
-        /* Wake for a message, a packet, room toward the mesh, the stop, or
-         * lwIP's next timer. */
+        /* Wake for a message, a packet, room toward the mesh, the stop,
+         * lwIP's next timer, or a loss probe's. */
         u32_t sleep = sys_timeouts_sleeptime();
+        if (st->loss_due) {
+            uint64_t now = fipsd_lwip_now_us();
+            uint64_t ms = st->loss_due > now ? (st->loss_due - now + 999u) / 1000u : 0;
+            if (sleep == SYS_TIMEOUTS_SLEEPTIME_INFINITE || ms < sleep) sleep = (u32_t)ms;
+        }
         for (size_t k = 0; k < st->npipes; ++k)   /* ustack_test_hold_out: a held packet's bound */
             if (st->pipes[k].held && (sleep == SYS_TIMEOUTS_SLEEPTIME_INFINITE || sleep > USTACK_HOLD_MAX_MS)) sleep = USTACK_HOLD_MAX_MS;
         int i = sleep == SYS_TIMEOUTS_SLEEPTIME_INFINITE ? go_select(cases, n)
@@ -1082,8 +1394,11 @@ static void stack_fiber(void *arg)
         in_timers = true;
         sys_check_timeouts();
         in_timers = false;
+        syn_backoff();
         for (size_t k = 0; k < st->npipes; ++k) if (st->pipes[k].up) expire_held(&st->pipes[k]);
         restore_rto_order(st);
+        send_held_fins();
+        st->loss_due = loss_timers(st);
         check_orphans(st);
         atomic_store_explicit(&st->retransmits, fipsd_lwip_retransmits - st->rexmit_base, memory_order_relaxed);
         atomic_store_explicit(&st->oow_acks, fipsd_lwip_oow_acks - st->oow_base, memory_order_relaxed);
@@ -1127,7 +1442,7 @@ static int sub_start(fipsd_subsystem *self, fipsd_runtime *rt)
     st->oow_base = fipsd_lwip_oow_acks;
     st->dsack_base = fipsd_lwip_dsacks;
     fipsd_lwip_tcp_input_hook = on_tcp_input;
-    fipsd_lwip_tcp_rexmit_hook = on_tcp_rexmit;
+    fipsd_lwip_tcp_xmit_hook = on_tcp_xmit;
     size_t up = 0;
     for (size_t i = 0; i < st->npipes; ++i) {
         if (if_up(&st->pipes[i])) ++up;
