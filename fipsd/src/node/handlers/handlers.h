@@ -52,6 +52,8 @@ fipsd_control_provider fipsd_node_handlers_provider(fipsd_node_handlers *h);
  * bounded channel; a full channel drops the notice and counts it. Never
  * block the dispatcher on an observer. */
 typedef enum fipsd_notice_kind {
+    /* LINK_DOWN: depth, the removal's fips_rekey_close; value, its
+     * fips_fmp_disconnect_reason (a received Disconnect's own reason). */
     FIPSD_NOTICE_LINK_UP, FIPSD_NOTICE_LINK_DOWN, FIPSD_NOTICE_HANDSHAKE_FAILED,
     FIPSD_NOTICE_TREE_CHANGED, FIPSD_NOTICE_FILTER_ACCEPTED, FIPSD_NOTICE_FILTER_SENT,
     FIPSD_NOTICE_SESSION_UP, FIPSD_NOTICE_SESSION_DOWN, FIPSD_NOTICE_DATAGRAM,

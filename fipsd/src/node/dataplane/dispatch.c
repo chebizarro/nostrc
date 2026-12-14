@@ -119,7 +119,7 @@ bool fipsd_dp_result(handlers *h, const fipsd_crypto_job *j)
         host_complete(h, p, p->send_rc == 0);
         FIPSD_PERF_RETURN(perf_start, LINK_DISPATCH, true);
     }
-    if (!h->running || (!p->farewell && (!m || !generation_matches(m, p)))) {
+    if (!h->running || !m || !generation_matches(m, p)) {
         if (j->operation == FIPSD_CRYPTO_SEAL) send_unsent(h, rec, p);
         bloom_result(h, rec, p, j, false);
         host_complete(h, p, false);
@@ -155,7 +155,7 @@ bool fipsd_dp_result(handlers *h, const fipsd_crypto_job *j)
              * dispatcher at completion, so a job queued before a switch cannot
              * send via its captured old pair. Path control is deliberately
              * addressed, but a released path must not send queued probes. */
-            if (rec && !p->farewell) {
+            if (rec) {
                 if (p->path_message) {
                     if (rec->path_live && fips_path_set_find(&rec->path->set, p->transport, &p->endpoint) == SIZE_MAX) {
                         send_unsent(h, rec, p);
@@ -175,15 +175,6 @@ bool fipsd_dp_result(handlers *h, const fipsd_crypto_job *j)
                     fipsd_dp_reject_frame(h, FIPSD_DP_MTU); FIPSD_PERF_RETURN(perf_start, LINK_DISPATCH, true);
                 }
             }
-            /* A farewell is sealed as its link's removal begins, and the node
-             * closes the link's connection in that same step, so it returns
-             * here after the close. It goes only on a connection the transport
-             * still holds: one that connects on a miss (BLE, as upstream
-             * send_lane) must not dial the address the node just closed, which
-             * upstream never meets because it sends the farewell before the
-             * close (nostrc-n8pt0). */
-            if (p->farewell && t && t->ops->connection_state &&
-                t->ops->connection_state(t, &p->endpoint) != FIPSD_TRANSPORT_CONN_CONNECTED) t = NULL;
             ok = t && fipsd_transport_send_lane(t, p->path_message ? FIPSD_TRANSPORT_LANE_CONTROL :
                 FIPSD_TRANSPORT_LANE_DATA, &p->endpoint, p->output, len) == 0;
             bloom_result(h, rec, p, j, ok);

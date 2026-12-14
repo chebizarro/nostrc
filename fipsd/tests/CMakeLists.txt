@@ -654,6 +654,15 @@ add_test(NAME FipsdTcpLaneAdmitTest COMMAND fipsd_tcp_lane_admit_test)
 set_tests_properties(FipsdTcpLaneAdmitTest PROPERTIES TIMEOUT 120 LABELS "fips;transport;node"
   ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdTcpLaneAdmitTest OWNER fipsd TARGETS fipsd_tcp_lane_admit_test)
+# nostrc-zx71h: a notified removal's Disconnect reaches the TCP peer before
+# the connection closes, with the sender's reason.
+fipsd_unit_test(fipsd_tcp_disconnect_farewell_test test_node_disconnect_farewell.c)
+target_compile_definitions(fipsd_tcp_disconnect_farewell_test PRIVATE FIPSD_TEST_TCP=1)
+add_dependencies(fipsd_tests fipsd_tcp_disconnect_farewell_test)
+add_test(NAME FipsdTcpDisconnectFarewellTest COMMAND fipsd_tcp_disconnect_farewell_test)
+set_tests_properties(FipsdTcpDisconnectFarewellTest PROPERTIES TIMEOUT 120 LABELS "fips;transport;node"
+  ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdTcpDisconnectFarewellTest OWNER fipsd TARGETS fipsd_tcp_disconnect_farewell_test)
 fipsd_unit_test(fipsd_tcp_test test_tcp.c)
 add_dependencies(fipsd_tests fipsd_tcp_test)
 add_test(NAME FipsdTcpTest COMMAND fipsd_tcp_test)
@@ -1225,9 +1234,9 @@ add_dependencies(fipsd_tests fipsd_node_connect_candidate_test)
 add_test(NAME FipsdNodeConnectCandidateTest COMMAND fipsd_node_connect_candidate_test)
 set_tests_properties(FipsdNodeConnectCandidateTest PROPERTIES TIMEOUT 60 LABELS "fips;node;control")
 nostrc_describe_test(FipsdNodeConnectCandidateTest OWNER fipsd TARGETS fipsd_node_connect_candidate_test)
-
-# nostrc-n8pt0: a farewell sealed after its link's connection closed is not
-# sent, so a transport that connects on a miss (BLE) never redials for it.
+# nostrc-zx71h (was n8pt0): a link's farewell reaches the transport before the
+# node closes the connection, and only on a connection still held, so a
+# transport that connects on a miss (BLE) never dials for it.
 fipsd_unit_test(fipsd_node_farewell_test test_node_farewell.c)
 target_sources(fipsd_node_farewell_test PRIVATE handshake_fixture.c)
 add_dependencies(fipsd_tests fipsd_node_farewell_test)

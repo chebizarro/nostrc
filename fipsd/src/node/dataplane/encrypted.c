@@ -68,7 +68,7 @@ fipsd_dp_packet *fipsd_dp_packet_take(fipsd_dataplane *d)
         atomic_fetch_add_explicit(&d->in_flight, 1, memory_order_relaxed);
         p->plane = d; p->snapshot = d->current; go_refptr_retain(&p->snapshot);
         p->job = (fipsd_crypto_job){.owner = p, .recycle = recycle};
-        p->session = p->ce = p->prompt = p->farewell = p->path_message = p->restart = false;
+        p->session = p->ce = p->prompt = p->path_message = p->restart = false;
         p->body = p->wire_size = 0; /* recycle's wipe extents start empty */
         p->via = NULL; p->gate = NULL; p->worker_sent = p->gate_held = false;
         p->has_session_send = false; p->host_attempt = 0;
@@ -283,18 +283,15 @@ bool fipsd_dp_seal(handlers *h, peer_rec *rec, fips_session_entry *entry,
     p->job.output = p->output + p->body; p->job.capacity = FIPSD_DP_WIRE - p->body;
     p->job.worker_counts = h->dataplane->stats.sealed;
     p->job.shard = fipsd_dp_shard(&p->peer, session);
-    /* Disconnect is sealed asynchronously but deliberately outlives table removal. */
     uint32_t timestamp; const uint8_t *message; size_t message_len;
-    if (!session && !prompt && fips_fmp_strip_inner_header(plain, len, &timestamp, &message, &message_len)) {
-        p->farewell = message_len && message[0] == FIPS_LINK_Disconnect;
+    if (!session && !prompt && fips_fmp_strip_inner_header(plain, len, &timestamp, &message, &message_len))
         p->path_message = path_message(message, message_len);
-    }
-    /* Farewells (which outlive the table) and addressed path control stay
-     * on the completion's send. A data-lane frame left to the completion
-     * holds the slot's later worker sends behind it (wire order). Path
-     * messages take the control lane, outside data-lane order. */
+    /* Addressed path control stays on the completion's send. A data-lane
+     * frame left to the completion holds the slot's later worker sends
+     * behind it (wire order). Path messages take the control lane, outside
+     * data-lane order. */
     if (!session && rec && !p->path_message) {
-        if (!p->farewell) worker_route(h, rec, p, p->body + len + FIPS_NOISE_TAG_SIZE);
+        worker_route(h, rec, p, p->body + len + FIPS_NOISE_TAG_SIZE);
         if (!p->job.after && !p->job.after_batch) gate_hold(h, rec, p);
     }
     return fipsd_dp_submit(h, p);
@@ -314,9 +311,8 @@ bool fipsd_dp_link_send_ce(handlers *h, peer_rec *rec, fips_transport_id transpo
     /* A data-lane frame the lane would refuse now is refused before it takes a
      * counter or an AEAD. Under saturation nearly every sealed frame was
      * discarded at the lane, and that dispatcher and worker time starved
-     * rekey and receive processing. Farewells keep their attempt. */
-    if (!path_message(message, len) && !(len && message[0] == FIPS_LINK_Disconnect) &&
-        fipsd_transport_lane_admit(t, FIPSD_TRANSPORT_LANE_DATA, to)) {
+     * rekey and receive processing. */
+    if (!path_message(message, len) && fipsd_transport_lane_admit(t, FIPSD_TRANSPORT_LANE_DATA, to)) {
         ++h->counters.send_failed; return false;
     }
     fips_rekey_sealed s = {0};
@@ -331,6 +327,49 @@ bool fipsd_dp_link_send_ce(handlers *h, peer_rec *rec, fips_transport_id transpo
     /* Reservations are burned even on backpressure. Never roll a nonce back. */
     fips_rekey_sealed_clear(&s);
     if (!ok) ++h->counters.send_failed;
+    return ok;
+}
+/* A link's Disconnect farewell, sealed here on the dispatcher and handed to
+ * the transport before the link's removal closes its connection (nostrc-
+ * zx71h). Upstream 6e44e88b sends it the same way: send_disconnect_to_peer
+ * runs before admin_removal closes the pair, and its non-UDP send seals
+ * inline under the link's counter. A worker seal completes after the close,
+ * when a connection-oriented transport (TCP, BLE) has nothing left to put it
+ * on; queued before, it is drained by the deliberate close. One short AEAD
+ * per removal, as leg_notify's. It goes only on a connection the transport
+ * still holds: one that connects on a miss (BLE send_lane) must not dial the
+ * address the node is closing for a farewell nobody can hear. */
+bool fipsd_dp_link_farewell(handlers *h, peer_rec *rec, const uint8_t *message, size_t len)
+{
+    const fipsd_peer_info *info = fipsd_active_peer_info(rec->peer);
+    fipsd_transport *t = hs_transport(h, info->transport);
+    enum { HDR = FIPS_FRAMING_FMP_ESTABLISHED_HEADER_SIZE };
+    uint8_t inner[FIPS_FRAMING_FMP_INNER_HEADER_SIZE + 8], frame[HDR + sizeof inner + FIPS_NOISE_TAG_SIZE];
+    if (!t || len > sizeof inner - FIPS_FRAMING_FMP_INNER_HEADER_SIZE ||
+        (t->ops->connection_state && t->ops->connection_state(t, &info->addr) != FIPSD_TRANSPORT_CONN_CONNECTED)) {
+        ++h->counters.send_failed; return false;
+    }
+    fips_rekey_sealed s = {0};
+    if (fipsd_active_peer_link_seal(rec->peer, hs_now(h), &s) != FIPS_REKEY_SEAL_OK) {
+        ++h->counters.send_failed; return false;
+    }
+    uint32_t ts = (uint32_t)(s.elapsed.secs * 1000 + s.elapsed.nanos / 1000000);
+    fips_writer w; fips_writer_init(&w, inner, sizeof inner);
+    size_t sealed = 0;
+    bool ok = s.theirs.some && fips_fmp_prepend_inner_header(ts, message, len, &w, NULL) == FIPS_OK;
+    if (ok) {
+        size_t n = fips_writer_len(&w);
+        fips_fmp_build_established_header((fips_session_index){s.theirs.value}, s.counter,
+            s.k ? FIPS_FMP_FLAG_KEY_EPOCH : 0, (uint16_t)n, frame);
+        ok = fips_cipher_state_seal_with_counter(&s.key, s.counter, frame, HDR, inner, n,
+                frame + HDR, sizeof frame - HDR, &sealed) == FIPS_NOISE_OK &&
+            fipsd_transport_send_lane(t, FIPSD_TRANSPORT_LANE_DATA, &info->addr, frame, HDR + sealed) == 0;
+    }
+    if (ok) ++h->counters.frames_sent;
+    else { hs_mmp_link_unsent(h, rec, s.tag, s.counter); ++h->counters.send_failed; }
+    /* The counter stays burned either way. Never roll a nonce back. */
+    sodium_memzero(inner, sizeof inner);
+    fips_rekey_sealed_clear(&s);
     return ok;
 }
 static bool open_candidate(handlers *h, fipsd_dp_packet *p, size_t start)

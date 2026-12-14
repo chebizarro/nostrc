@@ -25,6 +25,8 @@ typedef struct handshake_plan {
     fips_node_addr removed_peer;
     bool removed;
     fips_settle_why removed_why;
+    fips_rekey_close removed_close; /* the removal's own, for LINK_DOWN */
+    fips_fmp_disconnect_reason removed_reason;
     fips_rekey_close close;
     fips_fmp_disconnect_reason reason;
     /* A redial's proof (LEG_HEARD): the leg's address, and what the node read
@@ -287,16 +289,20 @@ static void remove_peer_carry(handlers *h, peer_rec *rec, fips_rekey_close why, 
     restart_forget(h, rec);
     rec->disconnecting = true;
     /* From here a queued data frame comes back unsent and is dropped as stale
-     * at completion, as before worker send; the farewell is dispatcher-sent. */
+     * at completion, as before worker send. */
     fipsd_dp_link_moved(h, rec);
     {
         char hex[33]; (void)fips_node_addr_format(&rec->addr, hex, sizeof hex);
         FIPSD_INFO(HMOD, "closing link with %s (%s, close=%d)", hex, fips_fmp_disconnect_reason_name(reason), (int)why);
     }
+    /* The farewell reaches the transport here, before anything closes the
+     * link's connection: the host close after settlement and a core Close
+     * both follow this Remove (nostrc-zx71h; upstream api_disconnect,
+     * bar_redial and shutdown all send it before the removal). */
     if (notify_peer) {
         fips_fmp_disconnect d = {reason};
         uint8_t msg[8]; fips_writer w; fips_writer_init(&w, msg, sizeof msg);
-        if (fips_fmp_disconnect_encode(&d, &w, NULL) == FIPS_OK) (void)hs_link_send(h, rec, msg, fips_writer_len(&w));
+        if (fips_fmp_disconnect_encode(&d, &w, NULL) == FIPS_OK) (void)fipsd_dp_link_farewell(h, rec, msg, fips_writer_len(&w));
     }
     fips_node_addr addr = rec->addr;
     fipsd_active_peer *peer = rec->peer;
@@ -531,6 +537,7 @@ static void apply_plan(void *ctx, const fips_settle_output *o, fips_rekey_index_
             sodium_memzero(&rec->restart, sizeof rec->restart);
         }
         x->removed = true; x->removed_peer = rec->addr; x->removed_why = o->why;
+        x->removed_close = why; x->removed_reason = reason;
         remove_peer_carry(h, rec, why, x->notify, reason, &x->carry, same_process);
         hs_peering_removed(h, &o->peer, o->why, replaced);
         break;
@@ -570,6 +577,7 @@ static void apply_plan(void *ctx, const fips_settle_output *o, fips_rekey_index_
                 }
             }
             x->removed = true; x->removed_peer = old->addr;
+            x->removed_close = FIPS_REKEY_CLOSE_CrossConnectionMove; x->removed_reason = FIPS_FMP_Other;
             remove_peer_carry(h, old, FIPS_REKEY_CLOSE_CrossConnectionMove,
                 false, FIPS_FMP_Other, &x->carry, carry_peer);
             ++h->counters.hs_cross_swap;
@@ -682,7 +690,9 @@ static bool settle(handshake_plan *x, const fips_settle_input *in, fips_instant 
     if (x->removed) {
         if (x->close == FIPS_REKEY_CLOSE_LinkDead || x->close == FIPS_REKEY_CLOSE_Disconnect)
             crossing_leg_end(x->h, &x->removed_peer);
-        hs_notice(x->h, FIPSD_NOTICE_LINK_DOWN, &x->removed_peer, NULL, 0);
+        fipsd_node_notice down = {.kind = FIPSD_NOTICE_LINK_DOWN, .peer = x->removed_peer,
+            .depth = x->removed_close, .value = x->removed_reason};
+        hs_notice_full(x->h, &down, NULL, 0);
     }
     if (x->adopt && x->created) hs_path_peer_renew(x->h, x->created);
     if (x->redial && x->created) {

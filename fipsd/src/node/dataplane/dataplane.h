@@ -176,7 +176,7 @@ typedef struct fipsd_dp_packet {
     uint64_t fsp_tag, fsp_counter;
     size_t fsp_body, fsp_plain, fsp_frame;
     fips_node_addr fsp_src;
-    bool session, k, ce, prompt, farewell, path_message, restart; /* restart: tag is the candidate link id */
+    bool session, k, ce, prompt, path_message, restart; /* restart: tag is the candidate link id */
     uint64_t tag;
     uint32_t timestamp;
     size_t body, wire_size, candidate;
@@ -246,6 +246,9 @@ bool fipsd_dp_peer_rebind(struct fipsd_node_handlers *, struct peer_rec *);
 /* Bump the slot's worker send gate (fipsd_dp_gate): call before changing the
  * link's send pair or epoch set, and on releasing the slot. */
 void fipsd_dp_link_moved(struct fipsd_node_handlers *, const struct peer_rec *);
+/* A link's Disconnect farewell, sealed and handed to the transport inline, so
+ * it precedes the removal's close of the connection (nostrc-zx71h). */
+bool fipsd_dp_link_farewell(struct fipsd_node_handlers *, struct peer_rec *, const uint8_t *message, size_t len);
 /* The jobs' after_batch step for worker-sent link frames, and the same for
  * one job (both exposed for tests). */
 void fipsd_dp_worker_send_batch(fipsd_crypto_job **, size_t);

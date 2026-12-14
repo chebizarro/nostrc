@@ -45,7 +45,6 @@ static bool crypto(void *user, const fipsd_crypto_job *j)
     handshake_fixture *f = active;
     bool ok = f->on_crypto(user, j);
     if (j->operation == FIPSD_CRYPTO_OPEN) assert(go_channel_send(f->completed, f) == 0);
-    if (j->operation == FIPSD_CRYPTO_SEAL && f->sealed) (void)go_channel_try_send(f->sealed, f);
     return ok;
 }
 static bool command(void *user, void *msg)

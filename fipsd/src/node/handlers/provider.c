@@ -679,7 +679,9 @@ json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
     }
     if (!strcmp(name, "disconnect")) {
         if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");
-        bool any = hs_disconnect(h, &peer.node_addr, FIPS_FMP_Shutdown, true);
+        /* Upstream api_disconnect tells the peer ConfigurationChange, so it
+         * drops its session and re-handshakes symmetrically. */
+        bool any = hs_disconnect(h, &peer.node_addr, FIPS_FMP_ConfigurationChange, true);
         return any ? fipsd_control_ok(json_pack("{s:s}", "result", "disconnected")) : fipsd_control_error("peer not found");
     }
     if (!strcmp(name, "unbar")) {
