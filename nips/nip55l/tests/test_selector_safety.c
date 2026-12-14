@@ -1,4 +1,5 @@
 /* Direct C callers must treat identity selectors as identities, not key material. */
+#include "nostrc-test-env.h"
 #include "nostr/nip55l/signer_ops.h"
 #include "nostr/nip55l/error.h"
 
@@ -28,7 +29,7 @@ int main(void) {
   CHECK(nostr_nip19_encode_npub(bytes, &npub) == 0 && npub);
   CHECK(nostr_hex2bin(bytes, sk, sizeof bytes));
   CHECK(nostr_nip19_encode_nsec(bytes, &nsec) == 0 && nsec);
-  CHECK(setenv("NOSTR_SIGNER_SECKEY_HEX", sk, 1) == 0);
+  CHECK(nostrc_test_setenv("NOSTR_SIGNER_SECKEY_HEX", sk) == 0);
 
   char *signed_json = NULL;
   CHECK(nostr_nip55l_sign_event_json(event, pk, "test", &signed_json) == 0);
@@ -74,7 +75,7 @@ int main(void) {
     CHECK(signed_json == NULL);
   }
 
-  unsetenv("NOSTR_SIGNER_SECKEY_HEX");
+  CHECK(nostrc_test_unsetenv("NOSTR_SIGNER_SECKEY_HEX") == 0);
   free(pk); free(other_pk); free(npub); free(nsec);
   puts("test_nip55l_selector_safety: PASS");
   return 0;

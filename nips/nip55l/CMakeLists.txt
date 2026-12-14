@@ -312,16 +312,23 @@ if (BUILD_TESTING)
   # Most unit tests provision throwaway keys via the environment. Selector
   # safety also probes absent identities: keep its libsecret lookup off the
   # real session bus. Fuzz harnesses and the private-bus contract test follow.
+  pkg_check_modules(NIP55L_TEST_GLIB REQUIRED IMPORTED_TARGET glib-2.0)
+  get_filename_component(_nip55l_test_common "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/common" ABSOLUTE)
+  target_include_directories(test_nip55l_nip44_b64 PRIVATE "${_nip55l_test_common}")
   foreach(t sign_event_json getrelays)
     add_executable(test_nip55l_${t} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${t}.c)
     target_link_libraries(test_nip55l_${t} PRIVATE nostr_nip55l_core nostr_nip44_core nostr)
+    target_include_directories(test_nip55l_${t} PRIVATE "${_nip55l_test_common}")
     target_compile_options(test_nip55l_${t} PRIVATE -Wall -Wextra -Werror)
     add_test(NAME nip55l_${t} COMMAND test_nip55l_${t})
     set_tests_properties(nip55l_${t} PROPERTIES LABELS "nip55l;signer;unit" TIMEOUT 60)
   endforeach()
 
+  target_link_libraries(test_nip55l_getrelays PRIVATE PkgConfig::NIP55L_TEST_GLIB)
+
   add_executable(test_nip55l_selector_safety ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_selector_safety.c)
   target_link_libraries(test_nip55l_selector_safety PRIVATE nostr_nip55l_core nostr nip19)
+  target_include_directories(test_nip55l_selector_safety PRIVATE "${_nip55l_test_common}")
   target_compile_options(test_nip55l_selector_safety PRIVATE -Wall -Wextra -Werror)
   add_test(NAME nip55l_selector_safety COMMAND test_nip55l_selector_safety)
   set(_nip55l_selector_home "${CMAKE_CURRENT_BINARY_DIR}/selector-safety-home")
@@ -333,7 +340,8 @@ if (BUILD_TESTING)
 
   # Profile guard (nostrc-wqn0u): under test the key store is off limits.
   add_executable(test_nip55l_profile_guard ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_profile_guard.c)
-  target_link_libraries(test_nip55l_profile_guard PRIVATE nostr_nip55l_core nostr)
+  target_include_directories(test_nip55l_profile_guard PRIVATE "${_nip55l_test_common}")
+  target_link_libraries(test_nip55l_profile_guard PRIVATE nostr_nip55l_core nostr PkgConfig::NIP55L_TEST_GLIB)
   target_compile_options(test_nip55l_profile_guard PRIVATE -Wall -Wextra -Werror)
   if ((NIP55L_USE_LIBSECRET AND LIBSECRET_FOUND) OR
       (NIP55L_USE_KEYCHAIN AND SECURITY_FRAMEWORK AND COREFOUNDATION_FRAMEWORK))

@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "nostrc-test-env.h"
 #include "nostr/nip55l/error.h"
 #include "nostr/nip55l/signer_ops.h"
 
@@ -24,10 +25,10 @@
 static void
 no_private_bus(void)
 {
-  g_unsetenv(TEST_NOSTRC_TEST_BUS_ENV);
-  g_setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent-nostrc-bus", TRUE);
-  g_unsetenv("NOSTR_SIGNER_SECKEY_HEX");
-  g_unsetenv("NOSTR_SIGNER_NSEC");
+  g_assert_cmpint(nostrc_test_unsetenv(TEST_NOSTRC_TEST_BUS_ENV), ==, 0);
+  g_assert_cmpint(nostrc_test_setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent-nostrc-bus"), ==, 0);
+  g_assert_cmpint(nostrc_test_unsetenv("NOSTR_SIGNER_SECKEY_HEX"), ==, 0);
+  g_assert_cmpint(nostrc_test_unsetenv("NOSTR_SIGNER_NSEC"), ==, 0);
 }
 
 static void
@@ -61,7 +62,7 @@ test_reads_see_no_store(void)
   free(npubs);
 
   /* The environment key is not the owner's store: it still signs. */
-  g_setenv("NOSTR_SIGNER_SECKEY_HEX", TEST_SK_HEX, TRUE);
+  g_assert_cmpint(nostrc_test_setenv("NOSTR_SIGNER_SECKEY_HEX", TEST_SK_HEX), ==, 0);
   g_assert_cmpint(nostr_nip55l_get_public_key(&npub), ==, 0);
   g_assert_true(npub && strncmp(npub, "npub1", 5) == 0);
   free(npub);
@@ -70,7 +71,7 @@ test_reads_see_no_store(void)
   g_assert_cmpint(count, ==, 1);
   free(npubs[0]);
   free(npubs);
-  g_unsetenv("NOSTR_SIGNER_SECKEY_HEX");
+  g_assert_cmpint(nostrc_test_unsetenv("NOSTR_SIGNER_SECKEY_HEX"), ==, 0);
 }
 
 static void
@@ -78,12 +79,12 @@ test_private_bus_not_refused(void)
 {
 #ifdef NIP55L_TEST_HAVE_LIBSECRET_STORE
   no_private_bus();
-  g_setenv(TEST_NOSTRC_TEST_BUS_ENV, "unix:path=/nonexistent-nostrc-bus", TRUE);
+  g_assert_cmpint(nostrc_test_setenv(TEST_NOSTRC_TEST_BUS_ENV, "unix:path=/nonexistent-nostrc-bus"), ==, 0);
   g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*StoreKey*");
   int rc = nostr_nip55l_store_key(TEST_SK_HEX, NULL);
   g_test_assert_expected_messages();
   g_assert_cmpint(rc, ==, NOSTR_SIGNER_ERROR_BACKEND);
-  g_unsetenv(TEST_NOSTRC_TEST_BUS_ENV);
+  g_assert_cmpint(nostrc_test_unsetenv(TEST_NOSTRC_TEST_BUS_ENV), ==, 0);
 #else
   /* The Keychain has no private variant: under test it is always refused. */
   g_assert_cmpstr(g_getenv("NOSTRC_TEST_ISOLATION"), ==, "1");
