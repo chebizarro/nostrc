@@ -665,6 +665,41 @@ One `REORDER=1` run with the change failed before any data moved. The embedded n
 connect returned, and the script deleted the logs. It did not recur in 12 more runs. It is filed as nostrc-zfm86, and
 the script now prints both nodes' logs on any failed exit.
 
+## A pending FIN behind a waiting retransmission (wave 38, nostrc-46i2p)
+
+**The lwIP behaviour, from its source.** `tcp_send_fin` (`tcp_out.c`) sets FIN on the last segment of `unsent`
+whatever its sequence number, and only allocates a segment of its own when `unsent` is empty. If that allocation
+fails, `tcp_close_shutdown_fin` marks the FIN pending (`TF_CLOSEPEND`), and `tcp_fasttmr` (and `tcp_alloc`'s
+`tcp_handle_closepend`) tries again later on whatever `unsent` holds then. `tcp_enqueue_flags` does not check
+`snd_queuelen` for a FIN, so in fipsd (`MEM_LIBC_MALLOC`, `MEMP_MEM_MALLOC`) the FIN goes pending only when
+`malloc` fails. The comments in `stack.c` that blamed a full send queue were wrong. `tcp_rexmit` (fast retransmit, a
+NewReno partial ACK, the stack's SACK recovery) moves the first unacknowledged segment back into `unsent` in
+sequence order. When `unsent` was otherwise empty and that retransmission cannot go at once (the peer's window is
+smaller than it), the retry puts the FIN on it. The FIN then sits below data already sent:
+- A receiver that holds the data above it takes the stream as ended there. lwIP bins its out-of-order queue on an
+  in-order FIN, and Linux's `tcp_fin` purges it. The application reads a truncated stream with a clean end.
+- A receiver that already had that segment ignores the FIN as old. lwIP never sends another, and takes the FIN as
+  acknowledged once the rest of the data is, so the peer never sees the end of the stream.
+
+**Fix (stack only; lwIP unchanged).** The stack now ends a stream through `shutdown_tx`. When lwIP leaves the FIN
+pending, the stack clears `TF_CLOSEPEND` and holds the FIN itself (`fin_held` in the PCB's `ustack_rec`), so lwIP's
+timers never see it. After lwIP's timers on every turn, `send_held_fins` asks lwIP again for each PCB whose `unsent`
+tail is the stream's end. That is the same guard `flush` already applied before its own shutdown
+(`unsent_tail_behind`). Released PCBs are included. The quiesce counts a held FIN as unfinished, and a new counter
+`fins_held` counts them. A hook could do it because the only way in is the stack's own `tcp_shutdown`.
+
+**Test.** `FipsdUstackPendingFinTest` (two in-process nodes) uses a new seam, `ustack_test_fail_fins`, which makes
+the FINs the stack asks for stay pending, as lwIP's own allocation failure does:
+1. A sends 256 KiB, which B reads, then 12 full segments (the mesh clamps the MSS to 1143), and shuts down.
+2. The drop seam loses the sixth. B's ACKs at the hole offer 512 bytes, so the fast retransmission the later
+   segments' duplicate ACKs bring cannot go.
+3. After 300 ms (one of lwIP's fast timer periods) the FIN may be queued, and B writes a byte whose window lets the
+   retransmission go.
+
+Every FIN from A must end at the stream's end, and B must read all 12 segments before end of stream. With the hold
+disabled, the test failed 5 runs in 5: the FIN rode on the retransmission, and B read end of stream after 6 of the 12
+segments. With the fix, the FIN is held once and goes at the end.
+
 ## Recommended design
 
 ```

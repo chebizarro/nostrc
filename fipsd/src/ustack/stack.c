@@ -37,6 +37,9 @@ static void *_Atomic g_hold_user;
 static _Atomic uint64_t g_hold_expired;
 void ustack_test_hold_out(hold_fn hold, void *user) { atomic_store(&g_hold_user, user); atomic_store(&g_hold, hold); }
 uint64_t ustack_test_hold_expired(void) { return atomic_load(&g_hold_expired); }
+static _Atomic unsigned g_fail_fins;      /* ustack_test_fail_fins */
+void ustack_test_fail_fins(unsigned n) { atomic_store(&g_fail_fins, n); }
+unsigned ustack_test_fins_to_fail(void) { return atomic_load(&g_fail_fins); }
 
 static void set_ip(ip_addr_t *a, const uint8_t b[16])
 {
@@ -90,6 +93,7 @@ typedef struct ustack_rec {
     uint16_t undo_sent;             /* retransmissions of that recovery */
     uint32_t undo_low, undo_high;   /* the sequence space it retransmitted */
     uint32_t prior_cwnd, prior_ssthresh;   /* before it */
+    bool fin_held;                  /* a FIN lwIP could not queue, kept here (shutdown_tx, nostrc-46i2p) */
 } ustack_rec;
 static u8_t rec_id = 0xff;          /* the ext arg slot, taken once per process (fipsd_ustack_create) */
 static void rec_destroy(u8_t id, void *data) { (void)id; free(data); }
@@ -258,6 +262,46 @@ static bool unsent_tail_behind(const struct tcp_pcb *p)
     while (s->next) s = s->next;
     return TCP_SEQ_LT(lwip_ntohl(s->tcphdr->seqno) + TCP_TCPLEN(s), p->snd_lbb);
 }
+/* Ends the sending side: lwIP puts the FIN on the last unsent segment, or in
+ * a segment of its own (tcp_send_fin). When it cannot allocate that segment
+ * it marks the FIN pending (TF_CLOSEPEND) and tries again from its fast timer
+ * (tcp_fasttmr; tcp_alloc's tcp_handle_closepend too), on whatever the
+ * unsent queue holds then. That may be a retransmission tcp_rexmit moved
+ * back to an otherwise empty queue that could not go at once (the peer's
+ * window was smaller than it): the FIN then sits inside the stream, below
+ * data already sent. A peer that has the data above it takes the stream as
+ * ended there (lwIP bins its out-of-order queue, Linux's tcp_fin purges it),
+ * and one that already had that segment never sees the FIN at all, while
+ * lwIP takes it as acknowledged once the rest is (nostrc-46i2p). So the
+ * stack keeps a pending FIN itself (fin_held) and asks lwIP again once the
+ * unsent tail is the stream's end (send_held_fins), as flush does before its
+ * own shutdown. */
+static void shutdown_tx(struct tcp_pcb *pcb)
+{
+    unsigned fail = atomic_load_explicit(&g_fail_fins, memory_order_relaxed);
+    if (fail && atomic_compare_exchange_strong(&g_fail_fins, &fail, fail - 1))
+        tcp_set_flags(pcb, TF_CLOSEPEND);   /* ustack_test_fail_fins: what tcp_close_shutdown_fin does on ERR_MEM */
+    else
+        (void)tcp_shutdown(pcb, 0, 1);
+    ustack_rec *r = rec_of(pcb);
+    if (!r) return;
+    bool held = (pcb->flags & TF_CLOSEPEND) != 0;
+    if (held) {
+        tcp_clear_flags(pcb, TF_CLOSEPEND);
+        if (!r->fin_held) USTACK_COUNT(stack_now(), fins_held);
+    }
+    r->fin_held = held;
+}
+/* After lwIP's timers: every held FIN whose connection's unsent tail is the
+ * stream's end again (released connections included). */
+static void send_held_fins(void)
+{
+    for (struct tcp_pcb *p = tcp_active_pcbs, *next; p; p = next) {
+        next = p->next;
+        ustack_rec *r = rec_of(p);
+        if (r && r->fin_held && !unsent_tail_behind(p)) shutdown_tx(p);
+    }
+}
 static void flush(ustack_conn *c)
 {
     if (!c->pcb) return;
@@ -280,9 +324,8 @@ static void flush(ustack_conn *c)
             (void)go_channel_try_send(c->credits, c);
         }
     }
-    /* With a full send queue lwIP marks the FIN pending (TF_CLOSEPEND) and
-     * sends it later on its own; the quiesce check counts that. */
-    if (!c->head && c->shut_req && !c->shut_done) { (void)tcp_shutdown(c->pcb, 0, 1); c->shut_done = true; }
+    /* A FIN lwIP cannot queue yet is held (shutdown_tx); the quiesce check counts it. */
+    if (!c->head && c->shut_req && !c->shut_done) { shutdown_tx(c->pcb); c->shut_done = true; }
     (void)tcp_output(c->pcb);
     maybe_release(c);
 }
@@ -735,11 +778,12 @@ static bool quiesced(const fipsd_ustack *st)
         if (c->spawned[0] && !c->exited[0] && !c->shut_req && ustack_stream_unread(c->fd)) return false;
         if (!c->exited[1] && c->received != c->consumed) return false;   /* acknowledged, not yet in fd */
     }
-    /* Data, not states: lwIP leaves a PCB in ESTABLISHED or CLOSE_WAIT with
-     * TF_CLOSEPEND when the FIN could not be queued behind a full send queue. */
+    /* Data, not states: a PCB stays in ESTABLISHED or CLOSE_WAIT with its FIN
+     * held when lwIP could not queue it (shutdown_tx). */
     for (const struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next) {
         if (p->state == SYN_SENT || p->state == SYN_RCVD) continue;
-        if (p->unsent || p->unacked || (p->flags & TF_CLOSEPEND) ||
+        const ustack_rec *r = rec_of(p);
+        if (p->unsent || p->unacked || (p->flags & TF_CLOSEPEND) || (r && r->fin_held) ||
             p->state == FIN_WAIT_1 || p->state == CLOSING || p->state == LAST_ACK) return false;
     }
     for (const struct tcp_pcb *p = tcp_tw_pcbs; p; p = p->next)
@@ -1084,6 +1128,7 @@ static void stack_fiber(void *arg)
         in_timers = false;
         for (size_t k = 0; k < st->npipes; ++k) if (st->pipes[k].up) expire_held(&st->pipes[k]);
         restore_rto_order(st);
+        send_held_fins();
         check_orphans(st);
         atomic_store_explicit(&st->retransmits, fipsd_lwip_retransmits - st->rexmit_base, memory_order_relaxed);
         atomic_store_explicit(&st->oow_acks, fipsd_lwip_oow_acks - st->oow_base, memory_order_relaxed);

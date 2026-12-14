@@ -113,7 +113,7 @@ typedef struct ustack_if {
 #define USTACK_COUNTERS(X) X(frames_in) X(frames_out) X(out_full) X(out_closed) X(out_errors) X(in_errors) \
     X(connects) X(connected) X(connect_failed) X(accepted) X(accept_dropped) X(resets) X(aborts) X(streams) X(quiesced) \
     X(quiesce_expired) X(retransmits) X(partial_acks) X(rto_reorders) X(oow_acks) X(dsacks) X(reorder_undos) \
-    X(partial_held) X(rtos)
+    X(partial_held) X(rtos) X(fins_held)
 
 struct fipsd_ustack {
     fipsd_subsystem sub;
@@ -176,6 +176,12 @@ void ustack_test_drop_out(bool (*drop)(void *user, uint8_t *packet, size_t len, 
 #define USTACK_HOLD_MAX_MS 200u
 void ustack_test_hold_out(unsigned (*hold)(void *user, const uint8_t *packet, size_t len, bool retransmission), void *user);
 uint64_t ustack_test_hold_expired(void);
+/* Test seam (stack.c): the next n FINs the stack asks lwIP for stay pending
+ * (TF_CLOSEPEND), as when lwIP cannot allocate the FIN's segment; the stack
+ * then holds them until they can go at the stream's end (nostrc-46i2p).
+ * ustack_test_fins_to_fail: how many of the n are still to come. */
+void ustack_test_fail_fins(unsigned n);
+unsigned ustack_test_fins_to_fail(void);
 /* Unregister (after every user is joined) and close the stack end. */
 void ustack_stream_close_stack_end(gof_socket_t fd);
 void ustack_stream_close(gof_socket_t fd);

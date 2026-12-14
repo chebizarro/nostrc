@@ -74,3 +74,11 @@ add_dependencies(fipsd_tests fipsd_ustack_orphan_loss_test)
 add_test(NAME FipsdUstackOrphanLossTest COMMAND fipsd_ustack_orphan_loss_test)
 set_tests_properties(FipsdUstackOrphanLossTest PROPERTIES TIMEOUT 300
   LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+# A FIN lwIP could not queue goes at the stream's end, not on a waiting
+# retransmission (nostrc-46i2p).
+fipsd_unit_test(fipsd_ustack_pending_fin_test test_ustack_pending_fin.c)
+target_link_libraries(fipsd_ustack_pending_fin_test PRIVATE Threads::Threads)
+add_dependencies(fipsd_tests fipsd_ustack_pending_fin_test)
+add_test(NAME FipsdUstackPendingFinTest COMMAND fipsd_ustack_pending_fin_test)
+set_tests_properties(FipsdUstackPendingFinTest PROPERTIES TIMEOUT 300
+  LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
