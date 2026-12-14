@@ -67,3 +67,10 @@ add_dependencies(fipsd_tests fipsd_ustack_reorder_test)
 add_test(NAME FipsdUstackReorderTest COMMAND fipsd_ustack_reorder_test)
 set_tests_properties(FipsdUstackReorderTest PROPERTIES TIMEOUT 300
   LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+# Loss recovery in the tail a connection leaves queued at close (nostrc-gvvki).
+fipsd_unit_test(fipsd_ustack_orphan_loss_test test_ustack_orphan_loss.c)
+target_link_libraries(fipsd_ustack_orphan_loss_test PRIVATE Threads::Threads)
+add_dependencies(fipsd_tests fipsd_ustack_orphan_loss_test)
+add_test(NAME FipsdUstackOrphanLossTest COMMAND fipsd_ustack_orphan_loss_test)
+set_tests_properties(FipsdUstackOrphanLossTest PROPERTIES TIMEOUT 300
+  LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")

@@ -17,6 +17,10 @@
 # line of every drop and retransmit count (nostrc-9q3af). With STATS_DIR, PCAP=1
 # also captures the headers on lo (the mesh's UDP, whose FMP counters are
 # cleartext) and fips0 (the kernel's TCP) for mixed_stats.py to locate gaps.
+# The run also prints the close tail (nostrc-gvvki): from the embedded echo
+# reading the kernel client's end of stream (its shutdown follows; what is
+# still queued is sent by a connection the stack has released to lwIP) to the
+# kernel client reading the echo's end.
 set -euo pipefail
 FIPSD=$(realpath "$1"); PEER=$(realpath "$2")
 RUN_AS=${SUDO_USER:?run under sudo so the embedded node can drop back to the invoking user}
@@ -27,7 +31,14 @@ WORK=$(mktemp -d); chmod 755 "$WORK"
 # Keys as in the in-process spike: 1111... is the TUN daemon, 2222... the embedded node.
 TUN_NPUB=npub1fu64hh9hes90w2808n8tjc2ajp5yhddjef0ctx4s7zmsgp6cwx4qgy4eg9
 cleanup() {
+  local rc=$?
   set +e
+  # Any failed exit (a wait_for timing out too) shows why before $WORK goes.
+  if [ "$rc" != 0 ]; then
+    echo "--- fipsd.log"; tail -20 "$WORK/fipsd.log" 2>/dev/null
+    echo "--- emb.out"; tail -20 "$WORK/emb.out" 2>/dev/null
+    echo "--- emb.err"; tail -20 "$WORK/emb.err" 2>/dev/null
+  fi
   [ -n "${LO_CAP:-}" ] && kill "$LO_CAP" "$TUN_CAP" 2>/dev/null
   [ -n "${FIPSD_PID:-}" ] && kill "$FIPSD_PID" 2>/dev/null && wait "$FIPSD_PID" 2>/dev/null
   [ -n "${SERVER_PID:-}" ] && kill "$SERVER_PID" 2>/dev/null
@@ -134,7 +145,7 @@ EMB_ADDR=$(awk '/^LISTENING/ {print $2; exit}' "$WORK/emb.out")
 wait_for 90 "$WORK/emb.out" "^CONNECTED"
 
 # A kernel TCP client reaches the embedded node through fips0.
-ip netns exec "$NS" python3 -I - "$EMB_ADDR" 7200 "$BYTES" <<'PY'
+ip netns exec "$NS" python3 -I - "$EMB_ADDR" 7200 "$BYTES" "$WORK/k2e.eof" <<'PY'
 import os, socket, sys, threading, time
 addr, port, total = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 data = os.urandom(total)
@@ -148,12 +159,17 @@ while True:
     b = c.recv(65536)
     if not b: break
     got += b
+eof_at = time.monotonic()
+with open(sys.argv[4], "w") as f: f.write(f"{eof_at:.6f}\n")
 th.join(); dt = time.monotonic() - t0
 assert bytes(got) == data, f"echo mismatch: {len(got)} of {total}"
 print(f"kernel client -> [{addr}]:{port} via fips0: {total} bytes echoed by the embedded node and verified in {dt:.2f} s")
 PY
 rc=0; wait "$EMB_PID" || rc=$?
 cat "$WORK/emb.out"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=; cat "$WORK/server.log"
+ECHO_EOF=$(awk '/^ECHO_EOF/ {print $2; exit}' "$WORK/emb.out")
+[ -n "$ECHO_EOF" ] && [ -s "$WORK/k2e.eof" ] &&
+  awk -v a="$ECHO_EOF" '{printf "close tail: %.3f s (embedded echo read EOF -> kernel client read the echo'"'"'s EOF)\n", $1 - a}' "$WORK/k2e.eof"
 if [ -n "${STATS_DIR:-}" ]; then
   FIPSCTL=${FIPSCTL:-$(dirname "$FIPSD")/fipsctl}
   softnet_dropped > "$STATS_DIR/softnet.after"
@@ -169,5 +185,5 @@ if [ -n "${STATS_DIR:-}" ]; then
   python3 -I "$(dirname "$(realpath "$0")")/mixed_stats.py" "$STATS_DIR" || true
 fi
 grep -q '^VERIFIED' "$WORK/emb.out" && grep -q '^ECHOED' "$WORK/emb.out" && grep -q '^DONE' "$WORK/emb.out" && [ "$rc" = 0 ] \
-  || { echo "--- fipsd.log"; tail -20 "$WORK/fipsd.log"; echo "--- emb.err"; tail -20 "$WORK/emb.err"; exit 1; }
+  || exit 1
 echo "mixed TUN/embedded interop: ok"
