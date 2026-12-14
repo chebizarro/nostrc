@@ -204,9 +204,12 @@ typedef enum fips_node_state {
  * lists 42 too (the node answers AUTH with its own key); no
  * limitation.payment_required and no limitation.min_pow_difficulty; and,
  * when stated, limitation.max_filters at least 1 and
- * limitation.max_subscriptions at least 2. A relay whose document cannot be
- * fetched is re-tried and not used meanwhile; one whose document refuses it
- * is not used for the node's run. A usable relay must also keep NIP-01 semantics: store the
+ * limitation.max_subscriptions at least the subscriptions the node keeps
+ * open on it at once: 1 on a signal relay (dm_relays), 2 on an advert relay
+ * (advert_relays: the advert subscription and a one-result refetch), 3 on a
+ * relay that is both. A relay whose document cannot be fetched is re-tried
+ * and not used meanwhile; one whose document refuses it is not used for the
+ * node's run. A usable relay must also keep NIP-01 semantics: store the
  * addressable advert (kind 37195, the newest per author and d tag), deliver
  * the ephemeral traversal signal (kind 21059) without storing it, honour
  * NIP-40 expiration, and answer every EVENT with OK and every REQ with EOSE

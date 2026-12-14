@@ -73,9 +73,12 @@ fipsd_nostr_refetch_outcome fipsd_nostr_refetch_decide(bool complete, bool any,
     bool matching_author, bool valid, bool cache_room, bool cached,
     uint64_t cached_created, uint64_t relay_created);
 /* NIP-11 refusal is based on affirmative incompatibility: missing required
- * NIP-01/40 (and NIP-42 when authentication is required), payment/PoW, insufficient filter budget.
+ * NIP-01/40 (and NIP-42 when authentication is required), payment/PoW, insufficient filter budget,
+ * or a stated max_subscriptions below the REQs the relay must carry at once
+ * (nostrc-iyyk8): 1 for a signal relay, 2 for an advert relay (the advert
+ * REQ and the refetch), 3 for both.
  * No document is unknown, not compatible: this returns false, and the actor
  * re-probes a relay whose fetch failed on its backoff ladder (never admitting
  * it unverified) while a fetched incompatible document refuses it for the run. */
-bool fipsd_nostr_relay_capable(const RelayInformationDocument *, bool signals);
+bool fipsd_nostr_relay_capable(const RelayInformationDocument *, bool adverts, bool signals);
 #endif

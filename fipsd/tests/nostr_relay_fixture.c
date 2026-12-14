@@ -31,10 +31,10 @@ struct relay {
     json_t *armed; /* ARM_ON_REQ */
     char refuse[128]; /* REFUSE_REQ */
     char *url;
-    bool hold_eose, reject_publish, nip11_unsupported;
-    int reject_kind, reject_remaining, nip11_failures, max_filters;
+    bool hold_eose, reject_publish, nip11_unsupported, subs_stated;
+    int reject_kind, reject_remaining, nip11_failures, max_filters, max_subs;
     char reject_reason[128];
-    size_t rejected, nip11_requests, reqs, over_cap;
+    size_t rejected, nip11_requests, reqs, over_cap, subs_refused;
 };
 struct fixture {
     GMainContext *context; GMainLoop *loop; pthread_t thread; GoChannel *ready;
@@ -119,6 +119,10 @@ static void message_received(SoupWebsocketConnection *socket, SoupWebsocketDataT
             ++r->over_cap; send_frame(c, json_pack("[sss]", "CLOSED", id, "error: too many filters"));
             json_decref(frame); return;
         }
+        if (!json_object_get(c->subscriptions, id) && json_object_size(c->subscriptions) >= (size_t)r->max_subs) {
+            ++r->subs_refused; send_frame(c, json_pack("[sss]", "CLOSED", id, "error: too many subscriptions"));
+            json_decref(frame); return;
+        }
         size_t open = 0;
         for (guint j = 0; j < r->clients->len; ++j)
             open += json_object_size(((client *)g_ptr_array_index(r->clients, j))->subscriptions);
@@ -181,7 +185,9 @@ static void nip11(SoupServer *server, SoupServerMessage *message, const char *pa
     }
     char doc[160];
     if (r->nip11_unsupported) snprintf(doc, sizeof doc, "{\"supported_nips\":[1,11,42]}");
-    else snprintf(doc, sizeof doc, "{\"supported_nips\":[1,11,40,42],\"limitation\":{\"max_filters\":%d,\"max_subscriptions\":8}}", r->max_filters);
+    else if (!r->subs_stated) snprintf(doc, sizeof doc, "{\"supported_nips\":[1,11,40,42],\"limitation\":{\"max_filters\":%d}}", r->max_filters);
+    else snprintf(doc, sizeof doc, "{\"supported_nips\":[1,11,40,42],\"limitation\":{\"max_filters\":%d,\"max_subscriptions\":%d}}",
+                  r->max_filters, r->max_subs);
     soup_server_message_set_status(message, SOUP_STATUS_OK, NULL);
     soup_server_message_set_response(message, "application/nostr+json", SOUP_MEMORY_COPY, doc, strlen(doc));
 }
@@ -219,7 +225,7 @@ static void *serve(void *user)
 typedef struct {
     fixture *f; operation op; int relay_index; const char *json; GoChannel *done;
     int kind; const char *author; size_t count; char *latest; /* QUERY */
-    int number; bool flag; size_t rejected, nip11, reqs, over_cap; /* REJECT_KIND, NIP11_MODE, COUNTS, MAX_FILTERS, REQ_COUNTS */
+    int number; bool flag; size_t rejected, nip11, reqs, over_cap, subs_refused; /* REJECT_KIND, NIP11_MODE, COUNTS, MAX_FILTERS, REQ_COUNTS, MAX_SUBS */
 } request;
 static gboolean on_server(gpointer user)
 {
@@ -242,7 +248,8 @@ static gboolean on_server(gpointer user)
         case NIP11_MODE: r->nip11_failures = q->number; r->nip11_unsupported = q->flag; break;
         case COUNTS: q->rejected = r->rejected; q->nip11 = r->nip11_requests; break;
         case MAX_FILTERS: r->max_filters = q->number; break;
-        case REQ_COUNTS: q->reqs = r->reqs; q->over_cap = r->over_cap; break;
+        case REQ_COUNTS: q->reqs = r->reqs; q->over_cap = r->over_cap; q->subs_refused = r->subs_refused; break;
+        case MAX_SUBS: r->max_subs = q->number; r->subs_stated = q->flag; break;
         case ARM_ON_REQ:
             CHECK(!r->armed); r->armed = json_loads(q->json, 0, NULL); CHECK(r->armed); break;
         case REFUSE_REQ: CHECK(!r->refuse[0]); snprintf(r->refuse, sizeof r->refuse, "%s", q->json); break;
@@ -313,6 +320,7 @@ fixture *fixture_start(void)
     for (size_t i = 0; i < 2; ++i) {
         f->relays[i].refetch_req = go_channel_create(1); f->relays[i].req_fanout = go_channel_create(1);
         f->relays[i].req_refused = go_channel_create(1); f->relays[i].max_filters = 2;
+        f->relays[i].max_subs = 8; f->relays[i].subs_stated = true;
         CHECK(f->relays[i].refetch_req && f->relays[i].req_fanout && f->relays[i].req_refused);
     }
 #if !defined(_WIN32)
@@ -403,4 +411,15 @@ void fixture_req_counts(fixture *f, size_t index, size_t *reqs, size_t *over_cap
     request q = {.f = f, .op = REQ_COUNTS, .relay_index = (int)index}; call(&q);
     if (reqs) *reqs = q.reqs;
     if (over_cap) *over_cap = q.over_cap;
+}
+void fixture_max_subscriptions(fixture *f, size_t index, int max, bool stated)
+{
+    CHECK(index < 2 && max > 0);
+    request q = {.f = f, .op = MAX_SUBS, .relay_index = (int)index, .number = max, .flag = stated}; call(&q);
+}
+size_t fixture_subs_refused(fixture *f, size_t index)
+{
+    CHECK(index < 2);
+    request q = {.f = f, .op = REQ_COUNTS, .relay_index = (int)index}; call(&q);
+    return q.subs_refused;
 }
