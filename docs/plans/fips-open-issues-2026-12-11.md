@@ -271,3 +271,28 @@ work can go to Codex.
   - macOS: ASan and TSan 297/297, `fips-diff` 18/18, the repeat set ×10 under both (66/66), soak passed (660 s).
   - Linux: GCC `-Werror` 293/293 with 0 warnings, the set ×20 (64/64), privileged netns interop passed.
   - Windows ARM64: 0 warnings, 180/180, ustack/FipsNode/IPv6/TCP/netmon/stats ×30 (35/35).
+
+**Wave 36 (merged at 26507056f):**
+- **Embedded library, `5ectc` (P1):** new `fips_node_peer_add` and `fips_node_peer_remove`. A host can name a rendezvous peer on a running node and have its traversal offers admitted under `configured_only`, without a restart. This covers metadesk's runtime counterpart.
+  - `traversal_allowed()` checks a lock-guarded set of runtime-added peers before the config. TRACK and UNTRACK are queued in call order.
+  - Removing a peer keeps an existing link and doesn't redial it, matching upstream `update_peers`.
+  - libfipsnode is now ABI 3 (additive), exporting 26 symbols.
+  - New test: three processes, `FipsNode{Shared,Static}RendezvousTest`, on the local relay fixture. On Windows the calls return `ENOTSUP` until rendezvous is ported (`k2vq7`).
+  - The Nostr protocol review raised `da3zw` (P2): an add or remove reopens the main subscription with a gap, so an offer sent in that window waits for the sender's retry.
+- **Build:**
+  - `69pyw`: `cmake/NostrcSanitizers.cmake` applies ASan, UBSan and TSan before every first-party target in every build type. The per-library Debug-only copies are gone, so Release ASan builds now instrument code.
+  - `lwzr1`: generated `signer_dbus.c` builds without `-Wpedantic`, so a full Linux GCC `-Werror` build has 0 warnings.
+- **Userspace TCP stack, `ywdqs`:** SACK is on (`LWIP_TCP_SACK_OUT 1`). The hooks add D-SACK. Against a SACK peer, the stack recovers as RFC 6675 describes: it counts duplicate ACKs that carry data or move the window. It also undoes a needless recovery (RFC 3708), raising that connection's threshold up to 32, and sends new data below the threshold (RFC 4653).
+  - With `REORDER=1` at 25 ms, kernel/lwIP retransmissions went from 121/205 to 2/14 and transfer time from 7.45 s to 3.74 s. 1% loss is neutral, and the kernel's timeouts there went from 3.5 to 0.
+  - ncqu2's SACK slowdown was lwIP's Reno not counting Linux's compressed or data-carrying duplicate ACKs.
+  - New test: `FipsdUstackReorderTest`.
+- **Transports:**
+  - `6onh5`: UDP waits for the socket to become writable on EAGAIN, ENOBUFS or WSAEWOULDBLOCK. A zero-timeout try holds the frame and the rest of its batch in order. `send_failed` now counts only real failures, and macOS and Windows batch sends too. New test: `test_udp_backpressure.c`, which on Linux fills `SO_SNDBUF` in the kernel with `sch_plug`.
+  - `o6g67`: `test_tcp.c`'s lane writer parks deterministically. With 256 KiB buffers it went from 0/40 to 40/40.
+  - `ingdr`: a product race. A msg1 resend over a dead channel now starts a background connect, as upstream's `may_dial` does. New test: `carrier_lost_under_msg1`.
+- **Found at integration:** wave36/embed's rendezvous test called `apply_sanitizers`, which wave36/build had removed. Fixed at 26507056f. The macOS TSan ×10 repeat hit the 2-hour background limit after 688 passes and 0 failures, and the 5 tests it hadn't reached then passed ×10 separately.
+- **New beads:** `da3zw` (P2), `zgxad`, `k2vq7`, `gvvki` (orphan recovery), `3ey7y` and `dhu8j` (Windows, pre-existing), `n9rbl` and `n8pt0`.
+- **Integrated gates:**
+  - macOS: ASan and TSan 302/302, `fips-diff` 18/18, the repeat set ×10 (ASan 77/77, TSan complete as above), soak passed (658 s).
+  - Linux: GCC `-Werror` 297/297 with 0 warnings, the set ×20 (74/74), privileged netns interop passed.
+  - Windows ARM64: 0 warnings, 182/182, ustack/FipsNode/IPv6/TCP/UDP/netmon/stats ×30 (40/40).
