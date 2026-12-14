@@ -42,11 +42,10 @@
 #include <string.h>
 #include <time.h>
 
+/* Bounds a failure only. It is shorter than the 120 s answer window a
+ * swallowed offer waits out, so a same-key restart that is not re-linked
+ * by its own advert and offer fails here (nostrc-89qiv). */
 #define WAIT_MS 60000
-/* A same-key restart re-links through one advert-driven traversal (about
- * the 2 s punch delay): well inside the 120 s answer window a swallowed
- * offer waits out. Bounds a failure, like WAIT_MS. */
-#define RELINK_MS 30000
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "[%s] %s:%d: check failed: %s\n", who, __FILE__, __LINE__, #x); abort(); } } while (0)
 #define OK(x) do { int r_ = (x); if (r_) { fprintf(stderr, "[%s] %s:%d: %s -> %d (%s)\n", who, __FILE__, __LINE__, #x, r_, strerror(r_)); abort(); } } while (0)
 
@@ -543,15 +542,15 @@ static void scenario(const char *self)
     /* B restarts with the same key while A still has it added, at once, so
      * A's traversal session from the first link is still handed-off: the
      * new advert and offer link them again (nostrc-89qiv). Before the fix
-     * nothing re-linked them inside B's 120 s answer window. */
+     * nothing re-linked them inside B's 120 s answer window, so PEER_UP
+     * never came within WAIT_MS. The time taken is a printed metric, not a
+     * check: completion is the event. */
     clock_gettime(CLOCK_MONOTONIC, &t0);
     send_line(ctl_b, "bounce");
     await_event(a, FIPS_EVENT_PEER_DOWN, npub_b);
     await_event(a, FIPS_EVENT_PEER_UP, npub_b);
     expect_line(ctl_b, "up");
-    long relink = elapsed_ms(&t0);
-    printf("same-key restart re-linked in %ld ms\n", relink);
-    CHECK(relink < RELINK_MS);
+    printf("same-key restart re-linked in %ld ms\n", elapsed_ms(&t0));
     CHECK(link_up(a, npub_b));
 
     /* C adds A; A, which did not add C, refuses its offer. */
