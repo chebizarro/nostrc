@@ -1,15 +1,15 @@
 /* Loopback regression: a reconnect REQ overlaps the resume cursor, but an
  * already delivered ID must not be delivered again, and an event dated ahead of
  * the local clock must never become the REQ's `since` (nostrc-c8rjw). */
-#include <netinet/in.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "test_mode_env.h"
 #include <libwebsockets.h>
 #include <nsync_mu_wait.h>
 /* libwebsockets < 4.3 (e.g. Debian bookworm) lacks this terminator macro. */
@@ -330,29 +330,19 @@ static void *service(void *unused) {
     return NULL;
 }
 
-static int free_port(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(fd >= 0);
-    struct sockaddr_in addr = {0};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    CHECK(bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
-    socklen_t len = sizeof(addr);
-    CHECK(getsockname(fd, (struct sockaddr *)&addr, &len) == 0);
-    close(fd);
-    return ntohs(addr.sin_port);
-}
-
 static void fixture_start(void) {
-    fx.port = free_port();
     struct lws_context_creation_info info = {0};
-    info.port = fx.port;
+    info.port = 0;
     info.iface = "127.0.0.1";
     info.protocols = protocols;
     info.gid = -1;
     info.uid = -1;
     fx.ctx = lws_create_context(&info);
     CHECK(fx.ctx);
+    struct lws_vhost *vhost = lws_get_vhost_by_name(fx.ctx, "default");
+    CHECK(vhost);
+    fx.port = lws_get_vhost_listen_port(vhost);
+    CHECK(fx.port > 0);
     atomic_store(&fx.running, true);
     CHECK(pthread_create(&fx.thread, NULL, service, NULL) == 0);
 }
@@ -445,9 +435,9 @@ static void run_case(FixtureMode mode, char *ids[4]) {
     nostr_filter_set_kinds(filter, &kind, 1);
     CHECK(nostr_filters_add(filters, filter));
     nostr_filter_free(filter);
-    if (mode == FIXTURE_SUB_OVERFLOW) CHECK(setenv("NOSTR_SUB_EVENTS_CAP", "1", 1) == 0);
+    if (mode == FIXTURE_SUB_OVERFLOW) CHECK(test_env_set("NOSTR_SUB_EVENTS_CAP", "1") == 0);
     NostrSubscription *sub = nostr_relay_prepare_subscription(relay, NULL, filters);
-    if (mode == FIXTURE_SUB_OVERFLOW) unsetenv("NOSTR_SUB_EVENTS_CAP");
+    if (mode == FIXTURE_SUB_OVERFLOW) CHECK(test_env_set("NOSTR_SUB_EVENTS_CAP", NULL) == 0);
     CHECK(sub);
     GoChannel *ordered = NULL;
     if (mode == FIXTURE_SUB_OVERFLOW) {
@@ -631,9 +621,9 @@ static void run_backpressure_case(FixtureMode mode, bool cancel_while_paused) {
     nostr_filter_set_kinds(filter, &kind, 1);
     CHECK(nostr_filters_add(filters, filter));
     nostr_filter_free(filter);
-    CHECK(setenv("NOSTR_SUB_EVENTS_CAP", mode == FIXTURE_SUB_BACKPRESSURE ? "1" : "32", 1) == 0);
+    CHECK(test_env_set("NOSTR_SUB_EVENTS_CAP", mode == FIXTURE_SUB_BACKPRESSURE ? "1" : "32") == 0);
     NostrSubscription *sub = nostr_relay_prepare_subscription(relay, NULL, filters);
-    unsetenv("NOSTR_SUB_EVENTS_CAP");
+    CHECK(test_env_set("NOSTR_SUB_EVENTS_CAP", NULL) == 0);
     CHECK(sub);
     GoChannel *ordered = go_channel_create(1);
     CHECK(ordered && nostr_subscription_enable_ordered(sub, ordered));
@@ -728,7 +718,7 @@ cleanup:
 }
 
 int main(int argc, char **argv) {
-    unsetenv("NOSTR_TEST_MODE");
+    CHECK(test_mode_set(false) == 0);
     fx.created_at = 1700000000;
     char *sk = nostr_key_generate_private();
     CHECK(sk);

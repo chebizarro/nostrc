@@ -2,6 +2,7 @@
 #include "metrics-private.h"
 
 #include <assert.h>
+#include "test_mode_env.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -84,7 +85,7 @@ int main(void)
 {
     /* Force a non-default configuration so an unsynchronized first counter
      * call cannot accidentally escape TSan through the default value. */
-    assert(setenv("NOSTR_COUNTER_FLUSH_NS", "1000000000", 1) == 0);
+    assert(test_env_set("NOSTR_COUNTER_FLUSH_NS", "1000000000") == 0);
     for (int i = 0; i < SITES; ++i) {
         atomic_init(&caches[i], NULL);
         snprintf(names[i], sizeof(names[i]), "metrics_concurrent_%d", i);

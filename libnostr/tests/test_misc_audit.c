@@ -16,6 +16,7 @@
  *   4. storage_registry.c: concurrent register/create must be race-free and
  *      not crash.
  */
+#include "test_mode_env.h"
 #include "security_limits_runtime.h"
 #include "security_limits.h"
 #include "nostr/metrics.h"
@@ -49,16 +50,16 @@ static int g_failures = 0;
  * ------------------------------------------------------------------------- */
 static void test_limits_env_parsing(void) {
   /* Malformed / out-of-range -> fallback (compile-time default). */
-  setenv("NOSTR_MAX_FRAME_LEN_BYTES", "123abc", 1);                 /* trailing junk */
-  setenv("NOSTR_MAX_FRAMES_PER_SEC", "999999999999999999999", 1);  /* overflow (ERANGE) */
-  setenv("NOSTR_MAX_TAGS_PER_EVENT", "0", 1);                      /* non-positive */
-  setenv("NOSTR_MAX_TAG_DEPTH", "-5", 1);                         /* negative */
-  setenv("NOSTR_MAX_IDS_PER_FILTER", "  12x", 1);                 /* junk after ws+digits */
+  CHECK(test_env_set("NOSTR_MAX_FRAME_LEN_BYTES", "123abc") == 0, "set frame length");
+  CHECK(test_env_set("NOSTR_MAX_FRAMES_PER_SEC", "999999999999999999999") == 0, "set frame rate");
+  CHECK(test_env_set("NOSTR_MAX_TAGS_PER_EVENT", "0") == 0, "set tag count");
+  CHECK(test_env_set("NOSTR_MAX_TAG_DEPTH", "-5") == 0, "set tag depth");
+  CHECK(test_env_set("NOSTR_MAX_IDS_PER_FILTER", "  12x") == 0, "set IDs per filter");
 
   /* Valid values -> parsed (incl. surrounding whitespace). */
-  setenv("NOSTR_MAX_BYTES_PER_SEC", "4096", 1);
-  setenv("NOSTR_MAX_EVENT_SIZE_BYTES", "  789  ", 1);
-  setenv("NOSTR_MAX_FILTERS_PER_REQ", "7", 1);
+  CHECK(test_env_set("NOSTR_MAX_BYTES_PER_SEC", "4096") == 0, "set byte rate");
+  CHECK(test_env_set("NOSTR_MAX_EVENT_SIZE_BYTES", "  789  ") == 0, "set event size");
+  CHECK(test_env_set("NOSTR_MAX_FILTERS_PER_REQ", "7") == 0, "set filters per REQ");
 
   /* First getter call triggers init of ALL limits from the env above. */
   CHECK_EQ(nostr_limit_max_frame_len(), NOSTR_MAX_FRAME_LEN_BYTES,

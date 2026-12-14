@@ -14,13 +14,11 @@
  * Pre-fix, part B's event never arrives (the frame is dropped as "unknown
  * subscription") and the test fails on the deadline.
  */
-#include <netinet/in.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -30,6 +28,7 @@
 #define LWS_PROTOCOL_LIST_TERM { .name = NULL, .callback = NULL }
 #endif
 
+#include "test_mode_env.h"
 #include "error.h"
 #include "go.h"
 #include "json.h"
@@ -77,7 +76,7 @@ static void clear_error(Error **err) {
 /* ---------------------------------------------------------------- Part A */
 
 static void test_offline_registration(void) {
-    CHECK(setenv("NOSTR_TEST_MODE", "1", 1) == 0);
+    CHECK(test_mode_set(true) == 0);
     Error *err = NULL;
     NostrRelay *relay = nostr_relay_new(NULL, "wss://prqu4.invalid", &err);
     CHECK(relay && err == NULL);
@@ -120,7 +119,7 @@ static void test_offline_registration(void) {
     nostr_filters_free(fs);
     nostr_relay_close(relay, NULL);
     nostr_relay_free(relay);
-    unsetenv("NOSTR_TEST_MODE");
+    CHECK(test_mode_set(false) == 0);
     printf("  [ok] offline: NULL ctx accepted; new()+fire registers; free unregisters\n");
 }
 
@@ -227,35 +226,23 @@ static void *fx_service(void *arg) {
     return NULL;
 }
 
-static int pick_free_port(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(fd >= 0);
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    sa.sin_port = 0;
-    CHECK(bind(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
-    socklen_t sl = sizeof(sa);
-    CHECK(getsockname(fd, (struct sockaddr *)&sa, &sl) == 0);
-    close(fd);
-    return ntohs(sa.sin_port);
-}
-
 static void fx_start_mode(const char *event_json, bool close_first) {
     memset(&g_fx, 0, sizeof(g_fx));
     g_fx.close_first = close_first;
     g_fx.event_json = strdup(event_json);
-    g_fx.port = pick_free_port();
     struct lws_context_creation_info info;
     memset(&info, 0, sizeof(info));
-    info.port = g_fx.port;
+    info.port = 0; /* Keep the kernel-assigned port bound by the fixture. */
     info.iface = "127.0.0.1";
     info.protocols = fx_protocols;
     info.gid = -1;
     info.uid = -1;
     g_fx.ctx = lws_create_context(&info);
     CHECK(g_fx.ctx != NULL);
+    struct lws_vhost *vhost = lws_get_vhost_by_name(g_fx.ctx, "default");
+    CHECK(vhost != NULL);
+    g_fx.port = lws_get_vhost_listen_port(vhost);
+    CHECK(g_fx.port > 0);
     atomic_store(&g_fx.running, true);
     CHECK(pthread_create(&g_fx.thread, NULL, fx_service, NULL) == 0);
 }
@@ -321,7 +308,7 @@ static void run_loopback_case(NostrRelay *relay, bool use_prepare, const char *w
 }
 
 static void test_loopback_fixture_relay(void) {
-    unsetenv("NOSTR_TEST_MODE");
+    CHECK(test_mode_set(false) == 0);
 
     char *sk = nostr_key_generate_private();
     CHECK(sk);
@@ -464,7 +451,7 @@ static void *config_subscriber(void *arg) {
 }
 
 static void test_pool_config_concurrent(void) {
-    unsetenv("NOSTR_TEST_MODE");
+    CHECK(test_mode_set(false) == 0);
     char *sk = nostr_key_generate_private();
     CHECK(sk);
     NostrEvent *event = nostr_event_new();

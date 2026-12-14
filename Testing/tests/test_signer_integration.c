@@ -7,6 +7,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include "../../libnostr/tests/test_mode_env.h"
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
@@ -518,7 +519,12 @@ int main(void) {
     printf("  PK: %s\n\n", pk_hex);
 
     /* Set environment variable for signer to use */
-    setenv("NOSTR_SIGNER_SECKEY_HEX", sk_hex, 1);
+    if (test_env_set("NOSTR_SIGNER_SECKEY_HEX", sk_hex) != 0) {
+        fprintf(stderr, "Failed to set test signer environment\n");
+        free(sk_hex);
+        free(pk_hex);
+        return 1;
+    }
 
     /* Run tests */
     test_get_public_key(pk_hex);
@@ -534,7 +540,10 @@ int main(void) {
     test_invalid_peer_pubkey();
 
     /* Cleanup */
-    unsetenv("NOSTR_SIGNER_SECKEY_HEX");
+    if (test_env_set("NOSTR_SIGNER_SECKEY_HEX", NULL) != 0) {
+        fprintf(stderr, "Failed to clear test signer environment\n");
+        tests_failed++;
+    }
     free(sk_hex);
     free(pk_hex);
 

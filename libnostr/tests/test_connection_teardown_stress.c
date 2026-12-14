@@ -22,16 +22,17 @@
  * lws_service_loop (10 of 10 runs on the Linux gate image); without the fill
  * the stale node survives until its memory is reused, which is the hosted
  * __lws_sul_insert crash. Bounded: every wait has a deadline. */
-#include <arpa/inet.h>
-#include <netinet/in.h>
+#include "test_socket.h"
+
+#ifndef _WIN32
 #include <poll.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -70,17 +71,15 @@ static atomic_bool stop_listener;
 static atomic_int dials;
 static atomic_uint accepted;
 
-static int bind_loopback(int *port_out) {
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(s >= 0);
-    int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+static TestSocket bind_loopback(int *port_out) {
+    TestSocket s = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(s != TEST_SOCKET_INVALID);
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     CHECK(bind(s, (struct sockaddr *)&a, sizeof a) == 0);
-    socklen_t len = sizeof a;
+    TestSocklen len = sizeof a;
     CHECK(getsockname(s, (struct sockaddr *)&a, &len) == 0);
     *port_out = ntohs(a.sin_port);
     return s;
@@ -91,28 +90,32 @@ static int bind_loopback(int *port_out) {
  * CLOSED_CLIENT_HTTP + WSI_DESTROY only (sometimes as a plain connection
  * error, depending on timing), the path that left priv->wsi dangling. */
 static void *hangup_listener(void *arg) {
-    int s = *(int *)arg;
+    TestSocket s = *(TestSocket *)arg;
     while (!atomic_load(&stop_listener)) {
         struct pollfd p = { .fd = s, .events = POLLIN };
+#ifdef _WIN32
+        if (WSAPoll(&p, 1, 50) <= 0) continue;
+#else
         if (poll(&p, 1, 50) <= 0) continue;
-        int c = accept(s, NULL, NULL);
-        if (c < 0) continue;
+#endif
+        TestSocket c = accept(s, NULL, NULL);
+        if (c == TEST_SOCKET_INVALID) continue;
         if (atomic_fetch_add(&accepted, 1) & 1) {
             /* Every other one with a reset instead of a FIN. */
             struct linger l = { .l_onoff = 1, .l_linger = 0 };
-            setsockopt(c, SOL_SOCKET, SO_LINGER, &l, sizeof l);
+            setsockopt(c, SOL_SOCKET, SO_LINGER, (const char *)&l, sizeof l);
         }
-        close(c);
+        test_socket_close(c);
     }
     return NULL;
 }
 
 static void *worker(void *arg) {
-    unsigned seed = (unsigned)(uintptr_t)arg * 2654435761u;
+    unsigned worker_id = (unsigned)(uintptr_t)arg;
     char url[64];
     for (int round = 0; round < ROUNDS; round++) {
         /* Mostly the hang-up path; some refused dials for variety. */
-        int port = (rand_r(&seed) % 4 == 0) ? refused_port : hangup_port;
+        int port = ((worker_id + (unsigned)round) % 4 == 0) ? refused_port : hangup_port;
         snprintf(url, sizeof url, "ws://127.0.0.1:%d/", port);
         Error *err = NULL;
         NostrRelay *relay = nostr_relay_new(NULL, url, &err);
@@ -135,9 +138,9 @@ static void *worker(void *arg) {
 }
 
 int main(void) {
-    int refused = bind_loopback(&refused_port);
-    close(refused); /* nothing listens there any more */
-    int hangup = bind_loopback(&hangup_port);
+    CHECK(test_socket_init() == 0);
+    TestSocket refused = bind_loopback(&refused_port); /* Bound, but not listening. */
+    TestSocket hangup = bind_loopback(&hangup_port);
     CHECK(listen(hangup, 128) == 0);
     pthread_t listener;
     CHECK(pthread_create(&listener, NULL, hangup_listener, &hangup) == 0);
@@ -150,7 +153,9 @@ int main(void) {
 
     atomic_store(&stop_listener, true);
     CHECK(pthread_join(listener, NULL) == 0);
-    close(hangup);
+    test_socket_close(hangup);
+    test_socket_close(refused);
+    test_socket_cleanup();
     fprintf(stderr, "ok - %d dials over %d workers, service thread survived\n",
             atomic_load(&dials), WORKERS);
     CHECK(atomic_load(&dials) > 0);
