@@ -109,6 +109,27 @@ int fipsd_node_handlers_connect_from(fipsd_node_handlers *h, const fips_peer_ide
                                      fips_transport_id transport, const fips_transport_addr *addr,
                                      fipsd_dial_origin origin);
 int fipsd_node_handlers_disconnect(fipsd_node_handlers *h, const fips_node_addr *peer);
+/* The control `connect` command's decision (upstream Node::api_connect): an
+ * ephemeral dial, not persisted and not redialled; for a peer whose link is
+ * live, no dial, and under multipath the address is held as a path candidate. */
+typedef enum fipsd_peer_connect_outcome {
+    FIPSD_PEER_CONNECT_DIALING,   /* a dial started, or one to the peer is under way */
+    FIPSD_PEER_CONNECT_HELD,      /* a session is held, its link not live: not dialled */
+    FIPSD_PEER_CONNECT_LIVE,      /* the link is live: not dialled */
+    FIPSD_PEER_CONNECT_CANDIDATE, /* live; the address is held as a new path candidate */
+    FIPSD_PEER_CONNECT_BAD_PEER,  /* not a peer npub (or the node's own) */
+    FIPSD_PEER_CONNECT_NO_TRANSPORT, /* no transport of that name, type or id */
+    FIPSD_PEER_CONNECT_BAD_ADDRESS,  /* the transport does not take that address */
+    FIPSD_PEER_CONNECT_BARRED,    /* barred after a redial loop */
+    FIPSD_PEER_CONNECT_REFUSED    /* refused by admission (ACL, capacity, transport) */
+} fipsd_peer_connect_outcome;
+/* That command for (npub, transport, addr) from any thread: queued to the
+ * dispatcher and waited for until it ran, without a deadline of its own, or
+ * until `shutdown` is done. 0 with *outcome; EAGAIN (the mailbox is full or
+ * not attached: nothing queued), ECANCELED (shutdown, or the dispatcher
+ * dropped it unexecuted: nothing changed), ENOMEM. Never from the dispatcher. */
+int fipsd_node_handlers_peer_connect(fipsd_node_handlers *h, const char *npub, const char *transport,
+    const char *addr, GoContext *shutdown, fipsd_peer_connect_outcome *outcome);
 /* Native seam (Tier B4 host_link/native owners): originate an application
  * datagram. Session setup, lookup and queueing happen on the dispatcher. */
 int fipsd_node_handlers_send(fipsd_node_handlers *h, const fips_node_addr *dest,

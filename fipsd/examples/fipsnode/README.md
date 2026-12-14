@@ -33,6 +33,13 @@ traversal offers, and the link arrives as `FIPS_EVENT_PEER_UP`.
 that is already up. These calls return `ENOTSUP` on Windows, which has no
 relay rendezvous yet.
 
+A host that already knows a peer's address can dial it once, like the control
+`connect` command, with `fips_node_peer_connect(node, npub, "tcp",
+"192.0.2.1:8443", 0, &outcome)` (ABI 4). The dial is not persisted or retried,
+and the link arrives as `FIPS_EVENT_PEER_UP`. Calling it again for a linked
+peer returns `FIPS_CONNECT_PEER_LIVE` (or `FIPS_CONNECT_PATH_CANDIDATE` with
+multipath enabled).
+
 ## Build against an installed libfipsnode
 
 Install only the library from a nostrc build tree:

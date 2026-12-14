@@ -606,6 +606,36 @@ static fipsd_transport *parse_transport(handlers *h, const json_t *params)
     }
     return NULL;
 }
+/* Runs on the dispatcher. The peer is dialled as an operator connect is
+ * (upstream Node::api_connect): not configured, not redialled. hs_dial
+ * checks admission and opens no leg for a peer already held. */
+fipsd_peer_connect_outcome hs_connect(handlers *h, const json_t *params, fips_settle_barring *barred)
+{
+    fips_peer_identity peer;
+    if (!parse_peer(h, params, "npub", &peer)) return FIPSD_PEER_CONNECT_BAD_PEER;
+    fipsd_transport *t = parse_transport(h, params);
+    if (!t) return FIPSD_PEER_CONNECT_NO_TRANSPORT;
+    const char *addr = json_string_value(json_object_get(params, "addr"));
+    if (!addr) addr = json_string_value(json_object_get(params, "address"));
+    fips_transport_addr a;
+    if (!addr || fipsd_transport_parse_address(t, addr, &a) != FIPS_OK) return FIPSD_PEER_CONNECT_BAD_ADDRESS;
+    (void)fipsd_identity_cache_put(&h->identities, peer, hs_wall_ms(h));
+    if (hs_dial(h, &peer, t->id, &a, false)) {
+        /* A hostname is not a path pair: received UDP/TCP frames name
+         * numeric socket endpoints, not the name the dialler looked up. */
+        fipsd_udp_endpoint numeric;
+        bool ip_transport = !strcmp(t->type, "udp") || !strcmp(t->type, "tcp");
+        const fips_transport_addr *candidate = ip_transport && !fipsd_udp_endpoint_numeric(addr, &numeric) ? NULL : &a;
+        bool new_path;
+        if (hs_path_connect_live(h, &peer.node_addr, t->id, candidate, &new_path))
+            return new_path ? FIPSD_PEER_CONNECT_CANDIDATE : FIPSD_PEER_CONNECT_LIVE;
+        return hs_rec_find(h, &peer.node_addr) ? FIPSD_PEER_CONNECT_HELD : FIPSD_PEER_CONNECT_DIALING;
+    }
+    const fips_settle_table *view = hs_settle_view(h);
+    if (view && fips_settle_gate_barred(fips_settle_table_gates(view), &peer.node_addr, hs_now(h), barred))
+        return FIPSD_PEER_CONNECT_BARRED;
+    return FIPSD_PEER_CONNECT_REFUSED;
+}
 #ifdef FIPSD_TEST_HOOKS
 fipsd_control_hook fipsd_test_control_hook;
 void *fipsd_test_control_user;
@@ -618,39 +648,32 @@ json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
     if (fipsd_test_control_hook) fipsd_test_control_hook(fipsd_test_control_user, h, name);
 #endif
     if (!strcmp(name, "connect")) {
-        if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");
-        fipsd_transport *t = parse_transport(h, params);
-        const char *addr = json_string_value(json_object_get(params, "addr"));
-        if (!addr) addr = json_string_value(json_object_get(params, "address"));
-        fips_transport_addr a;
-        if (!t || !addr || fipsd_transport_parse_address(t, addr, &a) != FIPS_OK) return fipsd_control_error("unknown transport or address");
-        (void)fipsd_identity_cache_put(&h->identities, peer, hs_wall_ms(h));
-        bool ok = hs_dial(h, &peer, t->id, &a, false);
-        if (ok) {
-            /* hs_dial checks admission and does not open a leg for a held peer. */
-            /* A hostname is not a path pair: received UDP/TCP frames name
-             * numeric socket endpoints, not the name the dialler looked up. */
-            fipsd_udp_endpoint numeric;
-            bool ip_transport = !strcmp(t->type, "udp") || !strcmp(t->type, "tcp");
-            const fips_transport_addr *candidate = ip_transport && !fipsd_udp_endpoint_numeric(addr, &numeric) ? NULL : &a;
-            bool new_path;
-            if (hs_path_connect_live(h, &peer.node_addr, t->id, candidate, &new_path)) {
-                const char *transport = json_string_value(transport_param(params));
-                return fipsd_control_ok(json_pack("{s:O,s:s,s:s,s:b,s:s}",
-                    "npub", json_object_get(params, "npub"), "address", addr,
-                    "transport", transport ? transport : t->name, "refreshed", false,
-                    "detail", new_path ? "peer live, address held as a path candidate" : "peer live, not dialled"));
-            }
-            return fipsd_control_ok(json_pack("{s:s}", "result", hs_rec_find(h, &peer.node_addr) ? "connected" : "connecting"));
-        }
         fips_settle_barring b;
-        const fips_settle_table *view = hs_settle_view(h);
-        if (view && fips_settle_gate_barred(fips_settle_table_gates(view), &peer.node_addr, hs_now(h), &b)) {
+        fipsd_peer_connect_outcome outcome = hs_connect(h, params, &b);
+        switch (outcome) {
+        case FIPSD_PEER_CONNECT_BAD_PEER: return fipsd_control_error("invalid peer npub");
+        case FIPSD_PEER_CONNECT_NO_TRANSPORT: case FIPSD_PEER_CONNECT_BAD_ADDRESS:
+            return fipsd_control_error("unknown transport or address");
+        case FIPSD_PEER_CONNECT_LIVE: case FIPSD_PEER_CONNECT_CANDIDATE: {
+            const char *addr = json_string_value(json_object_get(params, "addr"));
+            if (!addr) addr = json_string_value(json_object_get(params, "address"));
+            const char *transport = json_string_value(transport_param(params));
+            bool new_path = outcome == FIPSD_PEER_CONNECT_CANDIDATE;
+            return fipsd_control_ok(json_pack("{s:O,s:s,s:s,s:b,s:s}",
+                "npub", json_object_get(params, "npub"), "address", addr,
+                "transport", transport ? transport : parse_transport(h, params)->name, "refreshed", false,
+                "detail", new_path ? "peer live, address held as a path candidate" : "peer live, not dialled"));
+        }
+        case FIPSD_PEER_CONNECT_DIALING: return fipsd_control_ok(json_pack("{s:s}", "result", "connecting"));
+        case FIPSD_PEER_CONNECT_HELD: return fipsd_control_ok(json_pack("{s:s}", "result", "connected"));
+        case FIPSD_PEER_CONNECT_BARRED: {
             const char *npub = json_string_value(json_object_get(params, "npub"));
             char message[320];
             snprintf(message, sizeof message, "peer %s barred after a redial loop for %llu s more; fipsctl acl unbar %s clears it",
                 npub, (unsigned long long)b.remaining.secs, npub);
             return fipsd_control_error(message);
+        }
+        case FIPSD_PEER_CONNECT_REFUSED: break;
         }
         return fipsd_control_error("connection refused by admission");
     }

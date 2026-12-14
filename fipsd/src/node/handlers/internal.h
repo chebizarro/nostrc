@@ -235,7 +235,8 @@ typedef struct probe_job {
 typedef enum handler_command_kind {
     HCMD_CONNECT, HCMD_DISCONNECT, HCMD_SEND, HCMD_LEARN_IDENTITY, HCMD_DIAL_CONFIGURED,
     HCMD_PATH_INTAKE, HCMD_OVERLAY_ADVERT,
-    HCMD_CONTROL /* live control command with a shared execution ticket */
+    HCMD_CONTROL, /* live control command with a shared execution ticket */
+    HCMD_PEER_CONNECT /* libfipsnode's connect: params and a ticket, answered with its outcome */
 } handler_command_kind;
 /* Shared by a queued HCMD_CONTROL and its waiting connection fiber (handlers.c).
  * The dispatcher claims it before any state mutation; the waiter abandons it at
@@ -256,7 +257,7 @@ typedef struct handler_command {
     fipsd_node_overlay_feedback feedback;
     char name[32];
     json_t *params;
-    hs_control_ticket *ticket; /* HCMD_CONTROL: one of the ticket's two references */
+    hs_control_ticket *ticket; /* HCMD_CONTROL, HCMD_PEER_CONNECT: one of the ticket's two references */
     size_t len;
     uint8_t payload[];
 } handler_command;
@@ -618,4 +619,8 @@ void hs_provider_free(handlers *h);
 void hs_provider_cache_reset(handlers *h); /* after the coordinate cache is re-initialized */
 void hs_publish(handlers *h, fips_instant now);
 json_t *hs_control_command(handlers *h, const char *name, const json_t *params);
+/* The control `connect` command (upstream Node::api_connect) for params
+ * {npub, transport, addr|address}, shared with libfipsnode's
+ * fips_node_peer_connect. *barred is set for FIPSD_PEER_CONNECT_BARRED. */
+fipsd_peer_connect_outcome hs_connect(handlers *h, const json_t *params, fips_settle_barring *barred);
 #endif

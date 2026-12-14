@@ -4,7 +4,7 @@
 #include <stddef.h>
 typedef struct fixture fixture;
 typedef enum { INJECT, SEED, CLEAR, CHALLENGE, CLOSE_SUBS, REJECT_PUBLISH, AUTH_CLOSED, DISCONNECT, HOLD_EOSE, RELEASE_EOSE, STOP, QUERY,
-    REJECT_KIND, NIP11_MODE, COUNTS, SEED_FORGED } operation;
+    REJECT_KIND, NIP11_MODE, COUNTS, SEED_FORGED, ARM_ON_REQ, REFUSE_REQ } operation;
 fixture *fixture_start(void);
 const char *fixture_url(fixture *, size_t index);
 void fixture_call(fixture *, operation, int relay, const char *json);
@@ -24,4 +24,16 @@ void fixture_nip11(fixture *, size_t index, int failures, bool unsupported);
 /* At relay `index`: EVENTs refused by fixture_reject, NIP-11 requests seen.
  * Ordered after every earlier frame the relay handled. */
 void fixture_counts(fixture *, size_t index, size_t *rejected, size_t *nip11);
+/* nostrc-da3zw: at relay `index`, fan the (ephemeral) event `json` out to
+ * the matching subscriptions when the next REQ arrives, before the relay
+ * registers it: the gap of a re-REQ that drops its old subscription first. */
+void fixture_arm_on_req(fixture *, size_t index, const char *json);
+/* Barrier for that fan-out: the subscriptions it reached, and how many were
+ * open (all clients) when that REQ arrived. */
+void fixture_wait_req_fanout(fixture *, size_t index, size_t *reached, size_t *open);
+/* At relay `index`, answer the next REQ with CLOSED `reason` (a NIP-01
+ * prefixed string) instead of registering it. */
+void fixture_refuse_req(fixture *, size_t index, const char *reason);
+/* Barrier for that refusal: how many subscriptions were open (all clients). */
+size_t fixture_wait_req_refused(fixture *, size_t index);
 #endif

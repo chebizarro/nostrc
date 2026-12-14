@@ -2,6 +2,7 @@
 #include "node/handlers/internal.h"
 #include "node/settle/table.h"
 #include "ipv6/link.h"
+#include <errno.h>
 #include <stdatomic.h>
 #include <time.h>
 
@@ -519,7 +520,7 @@ static bool on_command(void *user, void *message)
     if (!h->running) { command_discard(c); return true; }
     /* Execution deadline: a waiter that already gave up (timeout or shutdown)
      * abandoned the ticket, so nothing below runs: no mutation, no publish. */
-    if (c->kind == HCMD_CONTROL && !ticket_leave_pending(c->ticket, TICKET_CLAIMED)) {
+    if (c->ticket && !ticket_leave_pending(c->ticket, TICKET_CLAIMED)) {
         ++h->counters.commands_cancelled;
         command_free(c);
         return true;
@@ -550,6 +551,11 @@ static bool on_command(void *user, void *message)
         json_t *reply = hs_control_command(h, c->name, c->params);
         hs_publish(h, hs_now(h));
         ticket_resolve(c->ticket, reply);
+        break;
+    }
+    case HCMD_PEER_CONNECT: {
+        fips_settle_barring barred;
+        ticket_resolve(c->ticket, json_integer(hs_connect(h, c->params, &barred)));
         break;
     }
     }
@@ -680,6 +686,29 @@ int fipsd_node_handlers_overlay_advert(fipsd_node_handlers *h, const fips_peer_i
 }
 /* Live control commands run on connection fibers (provider.c builds them). */
 json_t *hs_control_enqueue(handlers *h, const char *name, const json_t *params, const fipsd_control_request_context *rc);
+/* The waiter's side of a queued ticket: its reply, or NULL when `budget_ms`
+ * (0: none) ran out or `shutdown` ended first and the command was abandoned
+ * unexecuted, or the dispatcher dropped it. Takes the waiter's reference. */
+static json_t *ticket_wait(hs_control_ticket *t, uint64_t budget_ms, GoContext *shutdown)
+{
+    void *token = NULL, *cancel = NULL;
+    GoSelectCase cases[] = {
+        {GO_SELECT_RECEIVE, t->done, NULL, &token},
+        {GO_SELECT_RECEIVE, shutdown ? go_context_done(shutdown) : NULL, NULL, &cancel}};
+    GoSelectResult r = budget_ms ? go_select_timeout(cases, 2, budget_ms) : (GoSelectResult){.selected_case = go_select(cases, 2)};
+    if (r.selected_case != 0) {
+        /* Deadline or shutdown. If the dispatcher has not reached the command
+         * it now never will: abandoned, dropped unexecuted, counted there. */
+        if (ticket_leave_pending(t, TICKET_ABANDONED)) { ticket_unref(t); return NULL; }
+        /* Claimed (or dropped) in the same instant: the dispatcher is committed
+         * to exactly one signal, so take it rather than orphan a reply that may
+         * reflect a mutation. One bounded wait on that signal, not a poll. */
+        (void)go_channel_receive(t->done, &token);
+    }
+    json_t *out = atomic_exchange(&t->response, NULL);
+    ticket_unref(t);
+    return out;
+}
 json_t *hs_control_enqueue(handlers *h, const char *name, const json_t *params, const fipsd_control_request_context *rc)
 {
     handler_command *c = command_new(HCMD_CONTROL, 0);
@@ -694,21 +723,23 @@ json_t *hs_control_enqueue(handlers *h, const char *name, const json_t *params, 
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
     uint64_t budget_ms = rc && rc->deadline_ns > now_ns ? (rc->deadline_ns - now_ns) / 1000000u : 0;
-    void *token = NULL, *cancel = NULL;
-    GoSelectCase cases[] = {
-        {GO_SELECT_RECEIVE, t->done, NULL, &token},
-        {GO_SELECT_RECEIVE, rc && rc->shutdown ? go_context_done(rc->shutdown) : NULL, NULL, &cancel}};
-    GoSelectResult r = go_select_timeout(cases, 2, budget_ms ? budget_ms : 1);
-    if (r.selected_case != 0) {
-        /* Deadline or shutdown. If the dispatcher has not reached the command
-         * it now never will: abandoned, dropped unexecuted, counted there. */
-        if (ticket_leave_pending(t, TICKET_ABANDONED)) { ticket_unref(t); return NULL; }
-        /* Claimed (or dropped) in the same instant: the dispatcher is committed
-         * to exactly one signal, so take it rather than orphan a reply that may
-         * reflect a mutation. One bounded wait on that signal, not a poll. */
-        (void)go_channel_receive(t->done, &token);
-    }
-    json_t *out = atomic_exchange(&t->response, NULL);
-    ticket_unref(t);
-    return out;
+    return ticket_wait(t, budget_ms ? budget_ms : 1, rc ? rc->shutdown : NULL);
+}
+int fipsd_node_handlers_peer_connect(fipsd_node_handlers *h, const char *npub, const char *transport,
+    const char *addr, GoContext *shutdown, fipsd_peer_connect_outcome *outcome)
+{
+    /* Two references: the queued command's and this waiter's. */
+    hs_control_ticket *t = ticket_new();
+    if (!t) return ENOMEM;
+    handler_command *c = command_new(HCMD_PEER_CONNECT, 0);
+    if (!c) { ticket_unref(t); ticket_unref(t); return ENOMEM; }
+    c->ticket = t;
+    c->params = json_pack("{s:s,s:s,s:s}", "npub", npub, "transport", transport, "addr", addr);
+    if (!c->params) { command_free(c); ticket_unref(t); return ENOMEM; }
+    if (go_channel_try_send(h->commands, c) != 0) { command_free(c); ticket_unref(t); return EAGAIN; }
+    json_t *reply = ticket_wait(t, 0, shutdown);
+    if (!reply) return ECANCELED;
+    *outcome = (fipsd_peer_connect_outcome)json_integer_value(reply);
+    json_decref(reply);
+    return 0;
 }

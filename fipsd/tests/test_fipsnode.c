@@ -10,7 +10,8 @@
  *         the state as a level: RUNNING from a start whose transport binds,
  *         DEGRADED while it cannot, then RUNNING with FIPS_EVENT_STATE;
  *         the runtime-peer calls' arguments and ENOTSUP without a Nostr
- *         rendezvous (none at all on Windows yet).
+ *         rendezvous (none at all on Windows yet); fips_node_peer_connect's
+ *         contract (ABI 4).
  *   pair  two nodes in two processes over UDP 127.0.0.1: the child dials
  *         the parent; the parent learns the child's npub from its PEER_UP
  *         event, checks the peer status, connects by npub and exchanges
@@ -18,7 +19,12 @@
  *         child says its listener is up over a loopback TCP connection to
  *         the parent. On Windows too (nostrc-n64iq.11): libgo's completion
  *         port, lwIP, the loopback TCP stream pairs. (The out-of-tree
- *         pkg-config variant is nostrc-n64iq.9.) */
+ *         pkg-config variant is nostrc-n64iq.9.)
+ *   connect  two nodes in two processes, neither configured with the other
+ *         (nostrc-zgxad): the parent dials the child by npub, transport and
+ *         address with fips_node_peer_connect over UDP, sees its PEER_UP, finds
+ *         the peer unconfigured, connects again (live: not dialled) and
+ *         exchanges a stream with it; the child checks the npub it accepts. */
 #if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE 1
@@ -266,6 +272,8 @@ static void scenario_api(void)
     fips_socket_t s;
     CHECK(fips_stream_listen(n, 443, &l) == ENETDOWN);
     CHECK(fips_stream_connect(n, npub1, 443, 1000, &s) == ENETDOWN);
+    fips_connect_outcome outcome = FIPS_CONNECT_PATH_CANDIDATE;
+    CHECK(fips_node_peer_connect(n, npub2, "udp", "127.0.0.1:9", 0, &outcome) == ENETDOWN);
 
     OK(fips_node_start(n));
     CHECK(readable(efd, 0));
@@ -287,6 +295,23 @@ static void scenario_api(void)
     CHECK(fips_node_peer_add(n, NULL, 0) == EINVAL && fips_node_peer_remove(n, NULL) == EINVAL);
     CHECK(fips_node_peer_add(n, "npub1notvalid", 0) == EINVAL && fips_node_peer_remove(n, "npub1notvalid") == EINVAL);
     CHECK(fips_node_peer_add(n, npub2, 1) == EINVAL && fips_node_peer_add(n, npub1, 0) == EINVAL);
+    /* fips_node_peer_connect (ABI 4): refusals dial nothing (the dial itself:
+     * scenario_connect). */
+    CHECK(fips_node_peer_connect(NULL, npub2, "udp", "127.0.0.1:9", 0, &outcome) == EINVAL);
+    CHECK(fips_node_peer_connect(n, NULL, "udp", "127.0.0.1:9", 0, &outcome) == EINVAL);
+    CHECK(fips_node_peer_connect(n, "npub1notvalid", "udp", "127.0.0.1:9", 0, &outcome) == EINVAL);
+    CHECK(fips_node_peer_connect(n, npub1, "udp", "127.0.0.1:9", 0, &outcome) == EINVAL); /* itself */
+    CHECK(fips_node_peer_connect(n, npub2, "udp", "127.0.0.1:9", 1, &outcome) == EINVAL);
+    CHECK(fips_node_peer_connect(n, npub2, NULL, "127.0.0.1:9", 0, &outcome) == EINVAL);
+    CHECK(fips_node_peer_connect(n, npub2, "", "127.0.0.1:9", 0, &outcome) == EINVAL);
+    CHECK(fips_node_peer_connect(n, npub2, "udp", NULL, 0, &outcome) == EINVAL);
+    CHECK(fips_node_peer_connect(n, npub2, "udp", "", 0, &outcome) == EINVAL);
+    CHECK(fips_node_peer_connect(n, npub2, "udp", "\xff:9", 0, &outcome) == EINVAL); /* not UTF-8 */
+    CHECK(fips_node_peer_connect(n, npub2, "tcp", "127.0.0.1:9", 0, &outcome) == ENODEV); /* none configured */
+    CHECK(fips_node_peer_connect(n, npub2, "4242", "127.0.0.1:9", 0, &outcome) == ENODEV);
+    CHECK(outcome == FIPS_CONNECT_PATH_CANDIDATE); /* untouched by a refusal */
+    OK(fips_node_peer_status(n, npub2, &ps));
+    CHECK(!ps.configured && !ps.link_up);
 
     /* A stream to the node's own npub, accepted through the listener's descriptor. */
     OK(fips_stream_listen(n, 0, &l));
@@ -344,6 +369,7 @@ static void scenario_api(void)
     CHECK(st.state == FIPS_NODE_STOPPED);
     OK(fips_node_stop(n, FIPS_NODE_STOP_GRACEFUL));
     CHECK(fips_stream_connect(n, npub1, port, 1000, &s) == ENETDOWN);
+    CHECK(fips_node_peer_connect(n, npub2, "udp", "127.0.0.1:9", 0, &outcome) == ENETDOWN);
     fips_listener_close(l);
     fips_node_destroy(n);
 
@@ -600,6 +626,110 @@ static void scenario_pair(const char *self)
     puts("libfipsnode pair: ok");
 }
 
+/* scenario_connect's child: a node with a UDP transport on the given port
+ * (TCP is not on Windows yet) and no peers, which accepts one stream, checks
+ * its npub and echoes it. */
+static int connect_child(const char *udp_port, const char *ready_port, const char *parent_npub)
+{
+    who = "connect-child";
+    char yaml[1024];
+    snprintf(yaml, sizeof yaml,
+             "node: {identity: {nsec: '6666666666666666666666666666666666666666666666666666666666666666'}}\n"
+             "transports: {udp: {bind_addr: '127.0.0.1:%s'}}\n",
+             udp_port);
+    fips_node_config *c = config_for(yaml);
+    fips_node *n = NULL;
+    char error[256];
+    if (fips_node_create(c, &n, error, sizeof error)) { fprintf(stderr, "connect-child: %s\n", error); return 1; }
+    fips_node_config_free(c);
+    OK(fips_node_start(n));
+    fips_event e = await_event(n, FIPS_EVENT_STARTED, NULL);
+    CHECK(e.value == 0); /* the transport bound */
+    fips_listener *l = NULL;
+    OK(fips_stream_listen(n, PAIR_PORT, &l));
+    ready_signal(ready_port);
+    fips_socket_t s;
+    char remote[FIPS_NPUB_MAX];
+    OK(fips_stream_accept(l, WAIT_MS, &s, remote, NULL));
+    CHECK(!strcmp(remote, parent_npub));
+    fips_peer_status ps;
+    OK(fips_node_peer_status(n, parent_npub, &ps));
+    CHECK(!ps.configured && ps.link_up);
+    static uint8_t in[16384];
+    long r;
+    while ((r = recv_some(s, in, sizeof in)) > 0) CHECK(send_all(s, in, (size_t)r) == 0);
+    CHECK(r == 0);
+    shut_wr(s);
+    CHECK(recv_some(s, in, 1) == 0);
+    CLOSE_SOCKET(s);
+    fips_listener_close(l);
+    fips_node_destroy(n);
+    puts("libfipsnode connect child: ok");
+    return 0;
+}
+
+static void scenario_connect(const char *self)
+{
+    who = "parent";
+    char child_npub[FIPS_NPUB_MAX];
+    fips_node_config *cc = config_for(
+        "node: {identity: {nsec: '6666666666666666666666666666666666666666666666666666666666666666'}}\n"
+        "transports: {udp: {bind_addr: '127.0.0.1:0'}}\n");
+    npub_of_config(cc, child_npub);
+    fips_node_config_free(cc);
+    fips_node_config *c = config_for(
+        "node: {identity: {nsec: '5555555555555555555555555555555555555555555555555555555555555555'}}\n"
+        "transports: {udp: {bind_addr: '127.0.0.1:0'}}\n");
+    fips_node *n = NULL;
+    OK(fips_node_create(c, &n, NULL, 0));
+    fips_node_config_free(c);
+    fips_node_status st;
+    OK(fips_node_status_get(n, &st));
+    OK(fips_node_start(n));
+    (void)await_event(n, FIPS_EVENT_STARTED, NULL);
+
+    char udp_arg[16], ready_arg[16], addr[32];
+    snprintf(udp_arg, sizeof udp_arg, "%d", free_udp_port());
+    fips_socket_t ready = ready_listen(ready_arg);
+    char *argv[] = {(char *)self, "connect-child", udp_arg, ready_arg, st.npub, NULL};
+    child_t child = child_spawn(argv, ready);
+    ready_wait(ready);
+
+    /* Neither side knows the other: this call is the only dial. */
+    fips_peer_status ps;
+    OK(fips_node_peer_status(n, child_npub, &ps));
+    CHECK(!ps.configured && !ps.link_up);
+    snprintf(addr, sizeof addr, "127.0.0.1:%s", udp_arg);
+    fips_connect_outcome outcome = FIPS_CONNECT_PATH_CANDIDATE;
+    OK(fips_node_peer_connect(n, child_npub, "udp", addr, 0, &outcome));
+    CHECK(outcome == FIPS_CONNECT_DIALING);
+    fips_event e = await_event(n, FIPS_EVENT_PEER_UP, child_npub);
+    CHECK(e.ipv6[0] == 0xfd);
+    OK(fips_node_peer_status(n, child_npub, &ps));
+    CHECK(!ps.configured && ps.link_up && !memcmp(ps.ipv6, e.ipv6, 16));
+    /* Idempotent: the link is live, so the same address dials nothing more. */
+    OK(fips_node_peer_connect(n, child_npub, "udp", addr, 0, &outcome));
+    CHECK(outcome == FIPS_CONNECT_PEER_LIVE);
+    OK(fips_node_peer_connect(n, child_npub, "udp", addr, 0, NULL));
+
+    fips_socket_t s;
+    OK(fips_stream_connect(n, child_npub, PAIR_PORT, WAIT_MS, &s));
+    reader rd = {.fd = s};
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, read_echo, &rd) == 0);
+    static uint8_t buf[16384];
+    for (size_t off = 0; off < (1u << 16); off += sizeof buf) {
+        for (size_t i = 0; i < sizeof buf; ++i) buf[i] = pattern(off + i);
+        CHECK(send_all(s, buf, sizeof buf) == 0);
+    }
+    shut_wr(s);
+    CHECK(pthread_join(t, NULL) == 0 && !rd.bad && rd.got == (1u << 16));
+    CLOSE_SOCKET(s);
+    CHECK(child_ok(child));
+    fips_node_destroy(n);
+    puts("libfipsnode connect: ok");
+}
+
 int main(int argc, char **argv)
 {
 #if defined(_WIN32)
@@ -613,6 +743,8 @@ int main(int argc, char **argv)
     if (!strcmp(mode, "api")) { scenario_api(); return 0; }
     if (!strcmp(mode, "pair")) { scenario_pair(argv[0]); return 0; }
     if (!strcmp(mode, "pair-child") && argc == 5) return pair_child(argv[2], argv[3], argv[4]);
-    fprintf(stderr, "usage: %s [api|pair]\n", argv[0]);
+    if (!strcmp(mode, "connect")) { scenario_connect(argv[0]); return 0; }
+    if (!strcmp(mode, "connect-child") && argc == 5) return connect_child(argv[2], argv[3], argv[4]);
+    fprintf(stderr, "usage: %s [api|pair|connect]\n", argv[0]);
     return 2;
 }

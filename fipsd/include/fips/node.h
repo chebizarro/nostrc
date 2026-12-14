@@ -79,8 +79,9 @@ extern "C" {
  * function or a meaning is added; fips_node_abi_version() reports the
  * library's. A library serves every header with a version up to its own.
  *   2: FIPS_EVENT_STATE; RUNNING and DEGRADED follow the node while it runs.
- *   3: fips_node_peer_add and fips_node_peer_remove (runtime peers). */
-#define FIPS_NODE_ABI_VERSION 3u
+ *   3: fips_node_peer_add and fips_node_peer_remove (runtime peers).
+ *   4: fips_node_peer_connect (a dial to a peer at a given address). */
+#define FIPS_NODE_ABI_VERSION 4u
 FIPS_NODE_API unsigned fips_node_abi_version(void);
 /* The library's release, e.g. "0.1.1". */
 FIPS_NODE_API const char *fips_node_version(void);
@@ -259,6 +260,44 @@ FIPS_NODE_API int fips_node_peer_add(fips_node *node, const char *npub, unsigned
  * (NULL, not a valid npub), ENOTSUP (as for add), EAGAIN (the rendezvous's
  * command queue was full; nothing changed), ENOMEM. */
 FIPS_NODE_API int fips_node_peer_remove(fips_node *node, const char *npub);
+
+/* ---- connecting to an address (ABI 4) --------------------------------- */
+/* For a host that knows where a peer is: dials `npub` at `addr` over
+ * `transport`, as fipsd's control `connect` (fipsctl connect) does and as
+ * upstream's control connect does. The connection is ephemeral: the peer
+ * does not join the configuration or the runtime peers, and a link that
+ * fails or is lost later is not redialled. Independent of the Nostr
+ * rendezvous (fips_node_peer_add), which it neither needs nor changes.
+ *
+ * `transport`: the name of one of the node's transport instances, a type
+ * ("udp", "tcp", ...: the first of that type), or its numeric id as a
+ * string. `addr`: an address in that transport's form ("host:port" for UDP
+ * and TCP). `flags`: 0 (reserved).
+ *
+ * The call returns once the node has decided, without waiting for the
+ * handshake; the dial's end is reported as any other link's is
+ * (FIPS_EVENT_PEER_UP, or FIPS_EVENT_HANDSHAKE_FAILED). Idempotent: a call
+ * for a peer already being dialled or linked dials nothing more. `*outcome`
+ * (when not NULL) says what was done: */
+typedef enum fips_connect_outcome {
+    FIPS_CONNECT_DIALING = 0,        /* a dial started, or one to the peer was already under way */
+    FIPS_CONNECT_HELD = 1,           /* the node holds a session with the peer whose link is not
+                                        live now: not dialled; its own recovery runs */
+    FIPS_CONNECT_PEER_LIVE = 2,      /* the peer's link is live: not dialled */
+    FIPS_CONNECT_PATH_CANDIDATE = 3  /* live, and with multipath (node.path) the address is new to
+                                        the link: held as a path candidate, which the path layer probes */
+} fips_connect_outcome;
+/* Thread-safe; it waits for the node's dispatcher, so do not call it from the
+ * log callback. Errors: EINVAL (NULL, not a valid npub, the node's own npub,
+ * an empty transport or address, an address the transport does not take,
+ * flags not 0), ENODEV (no transport of that name, type or id), EPERM (the
+ * peer is barred after a redial loop; fipsctl acl unbar clears it),
+ * ECONNREFUSED (refused by the node's admission: its peer ACL, or its peer or
+ * handshake capacity, or the transport could not open the dial), ENETDOWN
+ * (the node is not running), ECANCELED (the node stopped meanwhile), EAGAIN
+ * (the node's command queue was full; nothing changed), ENOMEM. */
+FIPS_NODE_API int fips_node_peer_connect(fips_node *node, const char *npub, const char *transport,
+                                         const char *addr, unsigned flags, fips_connect_outcome *outcome);
 
 /* ---- events ----------------------------------------------------------- */
 
