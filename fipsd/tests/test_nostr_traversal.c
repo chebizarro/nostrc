@@ -282,7 +282,14 @@ static void traverse(void)
      * connect(), fake driver offer callback or injected traversal packet. */
     link_up(&nodes[0]);link_up(&nodes[1]);
     (void)receive(nodes[0].published);(void)receive(nodes[1].published);
-    for(unsigned i=0;i<2;++i)assert(fipsd_udp_connected_count(nodes[i].udp)==1);
+    /* Windows keeps traversal and established peers on the shared UDP socket:
+     * unlike POSIX it does not install a connected per-peer socket. */
+#if defined(_WIN32)
+    const size_t connected_sockets = 0;
+#else
+    const size_t connected_sockets = 1;
+#endif
+    for(unsigned i=0;i<2;++i)assert(fipsd_udp_connected_count(nodes[i].udp)==connected_sockets);
     fips_transport_addr bound[2];for(unsigned i=0;i<2;++i)assert(fipsd_udp_address(nodes[i].udp,&bound[i]));
     /* One advert-round transaction per node on its shared UDP tuple. The
      * fixture drops the first request, so one round retransmits; how often a
@@ -318,12 +325,12 @@ static void traverse(void)
      * other request would be a new STUN transaction. */
     while(!go_channel_try_receive(server.requests,&v)){assert(stun_round(&rounds,v,false));free(v);}
     assert(go_channel_try_receive(nodes[0].published,&v));
-    assert(fipsd_udp_connected_count(nodes[0].udp)==1);
+    assert(fipsd_udp_connected_count(nodes[0].udp)==connected_sockets);
     puts("advert refresh for an IK-linked peer, two cycles: dial declined, zero STUN/offer activity: OK");
     fipsd_runtime_shutdown(rt);assert(fipsd_runtime_run(rt)==FIPSD_RUN_OK);fipsd_runtime_destroy(rt);
     for(unsigned i=0;i<2;++i)destroy_node(&nodes[i]);
     stun_fixture_stop(&server);fixture_destroy(f);
-    puts("two nodes: STUN on shared UDP tuple -> Nostr advert/offer/answer -> NPTC/NPTA -> authenticated IK + connected UDP: OK (loopback, not NAT)");
+    puts("two nodes: STUN on shared UDP tuple -> Nostr advert/offer/answer -> NPTC/NPTA -> authenticated UDP IK link: OK (loopback, not NAT)");
 }
 typedef struct { GoChannel *live, *signals; } signal_observer;
 static void signal_ready(void *arg, const char *url, bool ready, const char *reason)

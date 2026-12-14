@@ -325,6 +325,7 @@ jobs:
             mingw-w64-clang-aarch64-libyaml
             mingw-w64-clang-aarch64-nsync
             mingw-w64-clang-aarch64-libwebsockets
+            mingw-w64-clang-aarch64-libsoup3
             mingw-w64-clang-aarch64-curl
             mingw-w64-clang-aarch64-glib2
             mingw-w64-clang-aarch64-python
@@ -417,7 +418,7 @@ jobs:
         shell: msys2 {0}
         run: |
           export PATH="$SECP256K1_PREFIX/bin:$PATH"
-          ctest --test-dir build -R '^Go|^FipsCore|^FipsDiff|^Fipsd|^FipsTop' -LE privileged -j 2 \
+          ctest --test-dir build -R '^Go|^FipsCore|^FipsDiff|^Fipsd|^FipsTop|^FipsNode(Shared|Static)RendezvousTest$' -LE privileged -j 2 \
             --timeout 600 --no-tests=error --output-on-failure
       - name: Backtrace a crashing test (diagnostic)
         if: failure() && steps.build.outcome == 'success'

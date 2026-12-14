@@ -419,7 +419,7 @@ completion port (`libgo/fiber/README.md`, "Windows").
 1. Packages (from an MSYS2 CLANGARM64 shell):
 
    ```sh
-   pacman -S --needed git mingw-w64-clang-aarch64-{cmake,ninja,pkgconf,openssl,libsodium,jansson,libyaml,nsync,libwebsockets,curl,glib2,python,ncurses}
+   pacman -S --needed git mingw-w64-clang-aarch64-{cmake,ninja,pkgconf,openssl,libsodium,jansson,libyaml,nsync,libwebsockets,curl,glib2,libsoup3,python,ncurses}
    ```
 
    `glib2` is needed because `src/nostr/events.c` includes `glib.h` and the
@@ -519,8 +519,8 @@ connected per-peer sockets, so every peer uses the listener as upstream does on
 Windows; `SIO_UDP_CONNRESET`/`SIO_UDP_NETRESET` off; `IP_PKTINFO`/`IPV6_PKTINFO`
 and `IP_RECVECN`/`IPV6_RECVECN` ancillary data), the in-process loopback
 transport, node, handlers, dataplane and crypto workers, the TUN device on
-Wintun and the IPv6 shim, configuration, ACLs, peer owners, the Nostr event
-contracts, logging and the runtime. Interface
+Wintun and the IPv6 shim, configuration, ACLs, peer owners, Nostr relay
+rendezvous and UDP NAT traversal, logging and the runtime. Interface
 presence, medium and the network monitor read the IP Helper API (one
 translation unit, `src/node/ifinfo_win32.c`, because its headers include
 `ole2.h`); the monitor runs on its 1 s backstop (no route-change wakes yet).
@@ -528,8 +528,9 @@ POSIX socket headers map to Winsock through `src/compat/win32/`.
 
 Not yet on Windows (each replaced by a `*_unsupported.c` stub that fails
 start-up when configured; the default-on DNS responder warns and serves
-nothing instead): the `.fips` DNS responder, the TCP, Tor and Nym
-transports, Nostr relay rendezvous and traversal, mDNS and BLE. Not on
+nothing instead): the `.fips` DNS responder, TCP and Tor mesh transports,
+mDNS and BLE. The optional Nym transport also requires the TCP stream owner;
+CMake rejects `-DFIPSD_ENABLE_NYM=ON` on Windows. Not on
 Windows by design, as upstream: the native datagram API and libfipsnative
 (it hands descriptors over `SCM_RIGHTS`, which Windows does not have; upstream
 builds it on Linux, FreeBSD and macOS only) and the gateway (nftables and

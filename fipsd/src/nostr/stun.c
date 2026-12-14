@@ -1,5 +1,10 @@
 #include "nostr/stun.h"
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 static const uint8_t cookie[4] = {0x21, 0x12, 0xa4, 0x42};

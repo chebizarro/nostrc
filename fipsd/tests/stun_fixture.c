@@ -3,20 +3,22 @@
 #include "stun_fixture.h"
 #include "transport/udp/io.h"
 #include <assert.h>
-#include <arpa/inet.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 static void *serve(void *arg)
 {
     stun_fixture *f = arg; unsigned received = 0;
     for (;;) {
+#if !defined(_WIN32)
         struct pollfd wait[] = {{f->fd, POLLIN, 0}, {f->stop[0], POLLIN, 0}};
         assert(poll(wait, 2, -1) > 0); if (wait[1].revents) break;
+#endif
         struct sockaddr_in from; socklen_t len = sizeof from; uint8_t bytes[64];
-        ssize_t n = recvfrom(f->fd, bytes, sizeof bytes, 0, (struct sockaddr *)&from, &len);
+        ssize_t n = recvfrom(f->fd, (char *)bytes, sizeof bytes, 0, (struct sockaddr *)&from, &len);
+#if defined(_WIN32)
+        if (fixture_udp_woken(f->fd, &from, (int)n)) break;
+#endif
         assert(n == 20 && bytes[0] == 0 && bytes[1] == 1);
         stun_request *r = calloc(1, sizeof *r); assert(r);
         fipsd_udp_endpoint ep = {.len = len}; memcpy(&ep.address, &from, len);
@@ -28,7 +30,7 @@ static void *serve(void *arg)
         uint16_t port = ntohs(from.sin_port) ^ 0x2112; reply[26] = (uint8_t)(port >> 8); reply[27] = (uint8_t)port;
         const uint8_t *ip = (const uint8_t *)&from.sin_addr;
         for (size_t i = 0; i < 4; ++i) reply[28 + i] = ip[i] ^ bytes[4 + i];
-        assert(sendto(f->fd, reply, sizeof reply, 0, (struct sockaddr *)&from, len) == sizeof reply);
+        assert(sendto(f->fd, (const char *)reply, sizeof reply, 0, (struct sockaddr *)&from, len) == sizeof reply);
     }
     return NULL;
 }
@@ -36,7 +38,12 @@ void stun_fixture_start(stun_fixture *f, unsigned drop, bool blackhole)
 {
     *f = (stun_fixture){.drop = drop, .blackhole = blackhole};
     f->requests = go_channel_create(64); assert(f->requests);
-    f->fd = socket(AF_INET, SOCK_DGRAM, 0); assert(f->fd >= 0 && !pipe(f->stop));
+#if defined(_WIN32)
+    WSADATA wsa; assert(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+#else
+    assert(!pipe(f->stop));
+#endif
+    f->fd = socket(AF_INET, SOCK_DGRAM, 0); assert(f->fd != FIXTURE_INVALID_SOCKET);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     assert(!bind(f->fd, (struct sockaddr *)&a, sizeof a)); socklen_t len = sizeof a;
     assert(!getsockname(f->fd, (struct sockaddr *)&a, &len));
@@ -46,7 +53,17 @@ void stun_fixture_start(stun_fixture *f, unsigned drop, bool blackhole)
 }
 void stun_fixture_stop(stun_fixture *f)
 {
-    assert(write(f->stop[1], "x", 1) == 1); assert(!pthread_join(f->thread, NULL));
-    close(f->fd); close(f->stop[0]); close(f->stop[1]);
+#if defined(_WIN32)
+    assert(fixture_udp_wake(f->fd));
+#else
+    assert(write(f->stop[1], "x", 1) == 1);
+#endif
+    assert(!pthread_join(f->thread, NULL));
+    fixture_socket_close(f->fd);
+#if defined(_WIN32)
+    assert(WSACleanup() == 0);
+#else
+    close(f->stop[0]); close(f->stop[1]);
+#endif
     void *p; while (!go_channel_try_receive(f->requests, &p)) free(p); go_channel_unref(f->requests);
 }

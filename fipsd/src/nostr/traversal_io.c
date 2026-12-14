@@ -11,9 +11,14 @@
 #include "log.h"
 #include <select.h>
 #include <sodium.h>
+#if defined(_WIN32)
+#include "node/ifinfo_win32.h"
+#include "node/netmon.h"
+#else
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -109,6 +114,53 @@ static bool address(const fips_transport_addr *a, fipsd_nostr_address *out)
     out->port = ntohs(sa->sa_family == AF_INET ? ((const struct sockaddr_in *)sa)->sin_port : ((const struct sockaddr_in6 *)sa)->sin6_port);
     return inet_ntop(sa->sa_family, ip_bytes(sa), out->ip, sizeof out->ip) != NULL;
 }
+static void add_local_address(udp_path *p, int family, const uint8_t *own,
+    const uint8_t *ip, const uint8_t *mask, const fipsd_nostr_address *base)
+{
+    size_t bytes = family == AF_INET ? 4 : 16;
+    if ((!unspecified(family, own) && memcmp(own, ip, bytes)) || forbidden(family, ip, p->loopback)) return;
+    if (p->prefix_count < PREFIX_MAX) {
+        prefix *net = &p->prefixes[p->prefix_count++]; net->family = family;
+        memcpy(net->ip, ip, bytes); memcpy(net->mask, mask, bytes);
+    }
+    if (p->owner->share_local && p->addresses.local_count < FIPSD_NOSTR_CANDIDATES_MAX) {
+        fipsd_nostr_address a = *base;
+        if (inet_ntop(family, ip, a.ip, sizeof a.ip)) p->addresses.local[p->addresses.local_count++] = a;
+    }
+}
+static void enumerate_local_addresses(udp_path *p, int family, const uint8_t *own, const fipsd_nostr_address *base)
+{
+#if defined(_WIN32)
+    fipsd_network_snapshot *s = calloc(1, sizeof(*s));
+    if (!s) return;
+    /* On truncation the snapshot still contains valid entries; on an
+     * IP Helper query failure the zero-initialized snapshot stays empty. */
+    (void)fipsd_win_network_read(s);
+    size_t bytes = family == AF_INET ? 4 : 16;
+    for (size_t i = 0; i < s->address_count; ++i) {
+        const fipsd_interface_address *a = &s->addresses[i];
+        if (a->ip.width != bytes || a->prefix > bytes * 8) continue;
+        for (size_t j = 0; j < s->interface_count; ++j) {
+            const fipsd_interface *iface = &s->interfaces[j];
+            if (iface->index != a->index || !iface->up ||
+                (p->transport->interface_name && strcmp(p->transport->interface_name, iface->name))) continue;
+            uint8_t mask[16] = {0};
+            for (unsigned bit = 0; bit < a->prefix; ++bit) mask[bit / 8] |= (uint8_t)(0x80u >> (bit % 8));
+            add_local_address(p, family, own, a->ip.bytes, mask, base);
+            break;
+        }
+    }
+    free(s);
+#else
+    struct ifaddrs *list = NULL; if (getifaddrs(&list)) return;
+    for (struct ifaddrs *i = list; i; i = i->ifa_next) {
+        if (!i->ifa_addr || !i->ifa_netmask || !(i->ifa_flags & IFF_UP) || i->ifa_addr->sa_family != family ||
+            (p->transport->interface_name && strcmp(i->ifa_name, p->transport->interface_name))) continue;
+        add_local_address(p, family, own, ip_bytes(i->ifa_addr), ip_bytes(i->ifa_netmask), base);
+    }
+    freeifaddrs(list);
+#endif
+}
 static void *local_addresses(void *arg)
 {
     udp_path *p = arg; fipsd_udp_endpoint bound;
@@ -117,24 +169,9 @@ static void *local_addresses(void *arg)
     const uint8_t *own = ip_bytes((struct sockaddr *)&bound.address);
     p->loopback = is_loopback(family, own); p->prefix_count = 0;
     p->addresses = (fipsd_nostr_traversal){0};
-    fipsd_nostr_address base; if (!address(&p->bound, &base)) return NULL;
-    struct ifaddrs *list = NULL; if (getifaddrs(&list)) return NULL;
-    for (struct ifaddrs *i = list; i; i = i->ifa_next) {
-        if (!i->ifa_addr || !i->ifa_netmask || !(i->ifa_flags & IFF_UP) || i->ifa_addr->sa_family != family ||
-            (p->transport->interface_name && strcmp(i->ifa_name, p->transport->interface_name))) continue;
-        const uint8_t *ip = ip_bytes(i->ifa_addr), *mask = ip_bytes(i->ifa_netmask);
-        size_t bytes = family == AF_INET ? 4 : 16;
-        if ((!unspecified(family, own) && memcmp(own, ip, bytes)) || forbidden(family, ip, p->loopback)) continue;
-        if (p->prefix_count < PREFIX_MAX) {
-            prefix *net = &p->prefixes[p->prefix_count++]; net->family = family;
-            memcpy(net->ip, ip, bytes); memcpy(net->mask, mask, bytes);
-        }
-        if (p->owner->share_local && p->addresses.local_count < FIPSD_NOSTR_CANDIDATES_MAX) {
-            fipsd_nostr_address a = base;
-            if (inet_ntop(family, ip, a.ip, sizeof a.ip)) p->addresses.local[p->addresses.local_count++] = a;
-        }
-    }
-    freeifaddrs(list); return NULL;
+    fipsd_nostr_address base;
+    if (address(&p->bound, &base)) enumerate_local_addresses(p, family, own, &base);
+    return NULL;
 }
 static bool target(udp_path *p, const fipsd_nostr_address *a, fips_transport_addr *out)
 {

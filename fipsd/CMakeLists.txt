@@ -204,7 +204,7 @@ endif()
 target_sources(fipsd_lib PRIVATE src/transport/udp/udp.c src/transport/udp/io.c
   src/transport/udp/connected.c src/transport/udp/classify.c src/transport/udp/dns.c)
 # Relay-backed rendezvous actor and node/traversal driver (nostrc-8hvs6.2).
-target_sources(fipsd_lib PRIVATE src/nostr/runtime.c src/nostr/driver.c
+target_sources(fipsd_lib PRIVATE src/nostr/runtime.c src/nostr/sweep_wait.c src/nostr/driver.c
   src/nostr/failure_state.c src/nostr/signal_gate.c src/nostr/signal_route.c)
 target_link_libraries(fipsd_lib PUBLIC nip11)
 
@@ -295,11 +295,11 @@ if(WIN32)
   # mechanism it is built on (upstream does not build it there either).
   get_target_property(_fipsd_sources fipsd_lib SOURCES)
   list(FILTER _fipsd_sources EXCLUDE REGEX
-    "^src/(dns/(resolver|service|hosts)\\.c|mdns/|native/|transport/(tcp|tor|socks5)/|nostr/(runtime|driver|stun|traversal_machine|traversal_io|failure_state|signal_gate|signal_route)\\.c)")
+    "^src/(dns/(resolver|service|hosts)\\.c|mdns/|native/|transport/(tcp|tor|socks5)/)")
   set_property(TARGET fipsd_lib PROPERTY SOURCES ${_fipsd_sources})
   target_sources(fipsd_lib PRIVATE src/node/ifinfo_win32.c
     src/dns/service_unsupported.c src/mdns/mdns_unsupported.c
-    src/native/api_unsupported.c src/nostr/runtime_unsupported.c
+    src/native/api_unsupported.c
     src/transport/tcp/tcp_unsupported.c src/transport/tor/tor_unsupported.c)
 endif()
 # Packaging payload (nostrc-iq1n9.5). Every package format under packaging/

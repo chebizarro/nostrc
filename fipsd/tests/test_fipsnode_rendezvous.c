@@ -1,7 +1,5 @@
 /* libfipsnode runtime peers (nostrc-5ectc) through the public header, against
- * the shared library and the static archive. POSIX only: the Nostr
- * rendezvous is not ported to Windows (nostr/runtime_unsupported.c), where
- * test_fipsnode.c's api scenario checks the calls' ENOTSUP instead.
+ * the shared library and the static archive.
  *
  * Three processes, each embedding one node with
  * node.rendezvous.nostr.policy: configured_only and no peers in its YAML,
@@ -19,20 +17,20 @@
 #define _DARWIN_C_SOURCE 1
 #include <fips/node.h>
 #include "nostr_relay_fixture.h"
-#include <arpa/inet.h>
+#include "rendezvous_test_socket.h"
 #include <errno.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <pthread.h>
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <signal.h>
 #include <spawn.h>
+#include <sys/wait.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/wait.h>
 #include <time.h>
-#include <unistd.h>
 
 #define WAIT_MS 60000
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "[%s] %s:%d: check failed: %s\n", who, __FILE__, __LINE__, #x); abort(); } } while (0)
@@ -90,20 +88,24 @@ static void await_refusal(const char *npub)
 }
 
 /* ---- sockets ---- */
-static bool readable(int fd, int timeout_ms)
+static bool readable(fixture_socket fd, int timeout_ms)
 {
-    struct pollfd p = {.fd = fd, .events = POLLIN};
+    struct pollfd p = {.fd = fd, .events = FIXTURE_POLLIN};
     int r;
-    while ((r = poll(&p, 1, timeout_ms)) < 0 && errno == EINTR) {}
+#if defined(_WIN32)
+    r = fixture_poll(&p, 1, timeout_ms);
+#else
+    while ((r = fixture_poll(&p, 1, timeout_ms)) < 0 && errno == EINTR) {}
+#endif
     return r > 0;
 }
-static void send_line(int fd, const char *line)
+static void send_line(fixture_socket fd, const char *line)
 {
-    size_t n = strlen(line);
+    int n = (int)strlen(line);
     CHECK(send(fd, line, n, 0) == (ssize_t)n && send(fd, "\n", 1, 0) == 1);
 }
 /* One line, without its newline; one byte at a time so nothing is read past it. */
-static void recv_line(int fd, char *out, size_t cap)
+static void recv_line(fixture_socket fd, char *out, size_t cap)
 {
     size_t n = 0;
     for (;;) {
@@ -118,45 +120,56 @@ static void recv_line(int fd, char *out, size_t cap)
     }
     out[n] = 0;
 }
-static void expect_line(int fd, const char *want)
+static void expect_line(fixture_socket fd, const char *want)
 {
     char line[128];
     recv_line(fd, line, sizeof line);
     if (strcmp(line, want)) fprintf(stderr, "[%s] got '%s', want '%s'\n", who, line, want);
     CHECK(!strcmp(line, want));
 }
-static int tcp_listen(uint16_t *port)
+static fixture_socket tcp_listen(uint16_t *port)
 {
-    int l = socket(AF_INET, SOCK_STREAM, 0);
+    fixture_socket l = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     socklen_t len = sizeof a;
-    CHECK(l >= 0 && bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, 4) == 0 &&
+    CHECK(l != FIXTURE_INVALID_SOCKET && bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, 4) == 0 &&
           getsockname(l, (struct sockaddr *)&a, &len) == 0);
     *port = ntohs(a.sin_port);
     return l;
 }
-static int tcp_connect(const char *port)
+static fixture_socket tcp_connect(const char *port)
 {
-    int s = socket(AF_INET, SOCK_STREAM, 0);
+    fixture_socket s = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
                             .sin_port = htons((uint16_t)atoi(port))};
-    CHECK(s >= 0 && connect(s, (struct sockaddr *)&a, sizeof a) == 0);
+    CHECK(s != FIXTURE_INVALID_SOCKET && connect(s, (struct sockaddr *)&a, sizeof a) == 0);
     return s;
 }
 
 /* ---- a loopback STUN responder: XOR-MAPPED-ADDRESS = the request's source ---- */
-typedef struct { int fd, stop[2]; pthread_t thread; char url[64]; } stun_server;
+typedef struct {
+    fixture_socket fd;
+#if !defined(_WIN32)
+    int stop[2];
+#endif
+    pthread_t thread; char url[64];
+} stun_server;
 static void *stun_serve(void *arg)
 {
     stun_server *s = arg;
     for (;;) {
+#if !defined(_WIN32)
         struct pollfd wait[] = {{s->fd, POLLIN, 0}, {s->stop[0], POLLIN, 0}};
         if (poll(wait, 2, -1) < 0) { CHECK(errno == EINTR); continue; }
         if (wait[1].revents) break;
+#endif
         struct sockaddr_in from;
         socklen_t len = sizeof from;
         uint8_t req[64];
-        ssize_t n = recvfrom(s->fd, req, sizeof req, 0, (struct sockaddr *)&from, &len);
+        ssize_t n = recvfrom(s->fd, (char *)req, sizeof req, 0, (struct sockaddr *)&from, &len);
+#if defined(_WIN32)
+        if (fixture_udp_woken(s->fd, &from, (int)n)) break;
+#endif
         if (n != 20 || req[0] != 0 || req[1] != 1) continue;
         uint8_t reply[32] = {0};
         memcpy(reply, req, 20);
@@ -166,7 +179,7 @@ static void *stun_serve(void *arg)
         reply[26] = (uint8_t)(port >> 8); reply[27] = (uint8_t)port;
         const uint8_t *ip = (const uint8_t *)&from.sin_addr;
         for (size_t i = 0; i < 4; ++i) reply[28 + i] = ip[i] ^ req[4 + i];
-        (void)sendto(s->fd, reply, sizeof reply, 0, (struct sockaddr *)&from, len);
+        (void)sendto(s->fd, (const char *)reply, sizeof reply, 0, (struct sockaddr *)&from, len);
     }
     return NULL;
 }
@@ -175,16 +188,26 @@ static void stun_start(stun_server *s)
     s->fd = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     socklen_t len = sizeof a;
-    CHECK(s->fd >= 0 && bind(s->fd, (struct sockaddr *)&a, sizeof a) == 0 &&
-          getsockname(s->fd, (struct sockaddr *)&a, &len) == 0 && pipe(s->stop) == 0);
+    CHECK(s->fd != FIXTURE_INVALID_SOCKET && bind(s->fd, (struct sockaddr *)&a, sizeof a) == 0 &&
+          getsockname(s->fd, (struct sockaddr *)&a, &len) == 0);
+#if !defined(_WIN32)
+    CHECK(pipe(s->stop) == 0);
+#endif
     snprintf(s->url, sizeof s->url, "stun:127.0.0.1:%u", (unsigned)ntohs(a.sin_port));
     CHECK(pthread_create(&s->thread, NULL, stun_serve, s) == 0);
 }
 static void stun_stop(stun_server *s)
 {
+#if defined(_WIN32)
+    CHECK(fixture_udp_wake(s->fd));
+#else
     close(s->stop[1]);
+#endif
     CHECK(pthread_join(s->thread, NULL) == 0);
-    close(s->stop[0]); close(s->fd);
+#if !defined(_WIN32)
+    close(s->stop[0]);
+#endif
+    fixture_socket_close(s->fd);
 }
 
 /* ---- nodes ---- */
@@ -263,7 +286,7 @@ static int child(const char *role, const char *relay, const char *stun, const ch
     await_event(n, FIPS_EVENT_STARTED, NULL);
     char self[FIPS_NPUB_MAX], line[128];
     npub_of(n, self);
-    int ctl = tcp_connect(port);
+    fixture_socket ctl = tcp_connect(port);
     snprintf(line, sizeof line, "%s %s", role, self);
     send_line(ctl, line);
 
@@ -284,13 +307,42 @@ static int child(const char *role, const char *relay, const char *stun, const ch
     expect_line(ctl, "quit");
     /* Neither C nor the restarted B was answered. */
     CHECK(!link_up(n, parent));
-    close(ctl);
+    fixture_socket_close(ctl);
     fips_node_destroy(n);
     printf("libfipsnode rendezvous child %s: ok\n", role);
     return 0;
 }
 
-static pid_t spawn(char *const argv[])
+#if defined(_WIN32)
+typedef HANDLE child_process;
+static child_process spawn(char *const argv[])
+{
+    char self[MAX_PATH], cmd[1024];
+    DWORD n = GetModuleFileNameA(NULL, self, sizeof self);
+    CHECK(n > 0 && n < sizeof self);
+    size_t off = (size_t)snprintf(cmd, sizeof cmd, "\"%s\"", self);
+    for (size_t i = 1; argv[i]; ++i) {
+        CHECK(off < sizeof cmd && !strchr(argv[i], '"'));
+        off += (size_t)snprintf(cmd + off, sizeof cmd - off, " \"%s\"", argv[i]);
+    }
+    CHECK(off < sizeof cmd);
+    STARTUPINFOA si = {.cb = sizeof si};
+    PROCESS_INFORMATION pi;
+    CHECK(CreateProcessA(self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+static bool child_ok(child_process process)
+{
+    DWORD code;
+    bool ok = WaitForSingleObject(process, WAIT_MS) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(process, &code) && code == 0;
+    CloseHandle(process);
+    return ok;
+}
+#else
+typedef pid_t child_process;
+static child_process spawn(char *const argv[])
 {
     extern char **environ;
     pid_t pid;
@@ -302,6 +354,8 @@ static bool child_ok(pid_t pid)
     int status = 0;
     return waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
+
+#endif
 
 /* The calls' contract on a node that never starts: arguments, the runtime
  * peer bound (advert_cache_max_entries less the configured peers), and
@@ -347,24 +401,24 @@ static void scenario(const char *self)
     npub_of(a, npub_a);
 
     uint16_t port;
-    int l = tcp_listen(&port);
+    fixture_socket l = tcp_listen(&port);
     char port_arg[16];
     snprintf(port_arg, sizeof port_arg, "%u", (unsigned)port);
     char *argv_b[] = {(char *)self, "child", "b", (char *)relay, stun.url, npub_a, port_arg, NULL};
     char *argv_c[] = {(char *)self, "child", "c", (char *)relay, stun.url, npub_a, port_arg, NULL};
-    pid_t pid_b = spawn(argv_b), pid_c = spawn(argv_c);
-    int ctl_b = -1, ctl_c = -1;
+    child_process pid_b = spawn(argv_b), pid_c = spawn(argv_c);
+    fixture_socket ctl_b = FIXTURE_INVALID_SOCKET, ctl_c = FIXTURE_INVALID_SOCKET;
     for (int i = 0; i < 2; ++i) {
         CHECK(readable(l, WAIT_MS));
-        int s = accept(l, NULL, NULL);
-        CHECK(s >= 0);
+        fixture_socket s = accept(l, NULL, NULL);
+        CHECK(s != FIXTURE_INVALID_SOCKET);
         char line[128];
         recv_line(s, line, sizeof line);
         if (!strncmp(line, "b ", 2)) { ctl_b = s; strcpy(npub_b, line + 2); }
         else { CHECK(!strncmp(line, "c ", 2)); ctl_c = s; strcpy(npub_c, line + 2); }
     }
-    close(l);
-    CHECK(ctl_b >= 0 && ctl_c >= 0);
+    fixture_socket_close(l);
+    CHECK(ctl_b != FIXTURE_INVALID_SOCKET && ctl_c != FIXTURE_INVALID_SOCKET);
 
     /* A and B add each other: a traversal links them. */
     OK(fips_node_peer_add(a, npub_b, 0));
@@ -394,7 +448,7 @@ static void scenario(const char *self)
     send_line(ctl_b, "quit");
     send_line(ctl_c, "quit");
     CHECK(child_ok(pid_b) && child_ok(pid_c));
-    close(ctl_b); close(ctl_c);
+    fixture_socket_close(ctl_b); fixture_socket_close(ctl_c);
 
     OK(fips_node_stop(a, FIPS_NODE_STOP_GRACEFUL));
     CHECK(fips_node_peer_add(a, npub_b, 0) == ENETDOWN);
@@ -407,9 +461,18 @@ static void scenario(const char *self)
 
 int main(int argc, char **argv)
 {
+#if defined(_WIN32)
+    WSADATA wsa;
+    CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+#else
     signal(SIGPIPE, SIG_IGN);   /* the control connections */
-    if (argc == 1) { scenario(argv[0]); return 0; }
-    if (argc == 7 && !strcmp(argv[1], "child")) return child(argv[2], argv[3], argv[4], argv[5], argv[6]);
-    fprintf(stderr, "usage: %s\n", argv[0]);
-    return 2;
+#endif
+    int result = 0;
+    if (argc == 1) scenario(argv[0]);
+    else if (argc == 7 && !strcmp(argv[1], "child")) result = child(argv[2], argv[3], argv[4], argv[5], argv[6]);
+    else { fprintf(stderr, "usage: %s\n", argv[0]); result = 2; }
+#if defined(_WIN32)
+    CHECK(WSACleanup() == 0);
+#endif
+    return result;
 }

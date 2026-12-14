@@ -53,21 +53,27 @@ endfunction()
 # libfipsnode keeps its libnostr hidden, so that library cannot load beside
 # it. The private copy here is hidden too and its constructor registers it
 # with libfipsnode's own libnostr, the copy fipsd's code calls; the shared
-# link then no longer needs libnostr-json at all (--as-needed,
-# -dead_strip_dylibs). Windows keeps libnostr-json.dll, which embeds its own
-# libnostr and leaves nothing for the host to resolve.
-if(NOT WIN32)
-  add_library(fipsnode_json OBJECT "${PROJECT_SOURCE_DIR}/../libjson/src/json.c")
-  set_target_properties(fipsnode_json PROPERTIES C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON)
-  # The same compilation as nostr_json's, minus its exports.
-  target_include_directories(fipsnode_json PRIVATE "$<TARGET_PROPERTY:nostr_json,INCLUDE_DIRECTORIES>")
-  target_compile_definitions(fipsnode_json PRIVATE NOSTR_JSON_STATIC_DEFINE
-    "$<TARGET_PROPERTY:nostr_json,COMPILE_DEFINITIONS>")
-  target_compile_options(fipsnode_json PRIVATE "$<TARGET_PROPERTY:nostr_json,COMPILE_OPTIONS>")
+# link then no longer needs libnostr-json at all. On Windows the stock
+# nip11 objects use DLL import thunks for the JSON calls, so compile a
+# private NIP-11 object for both libfipsnode variants with static JSON calls.
+add_library(fipsnode_json OBJECT "${PROJECT_SOURCE_DIR}/../libjson/src/json.c")
+set_target_properties(fipsnode_json PROPERTIES C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON)
+target_include_directories(fipsnode_json PRIVATE "$<TARGET_PROPERTY:nostr_json,INCLUDE_DIRECTORIES>")
+target_compile_definitions(fipsnode_json PRIVATE NOSTR_JSON_STATIC_DEFINE
+  "$<TARGET_PROPERTY:nostr_json,COMPILE_DEFINITIONS>")
+target_compile_options(fipsnode_json PRIVATE "$<TARGET_PROPERTY:nostr_json,COMPILE_OPTIONS>")
+if(WIN32)
+  target_link_libraries(fipsnode_json PRIVATE libnostr)
+  add_library(fipsnode_nip11 OBJECT "$<TARGET_PROPERTY:nip11,SOURCES>")
+  target_link_libraries(fipsnode_nip11 PRIVATE nip11)
+  target_compile_definitions(fipsnode_nip11 PRIVATE NOSTR_JSON_STATIC_DEFINE)
 endif()
 
 # ---- shared ----
-add_library(fipsnode SHARED ${FIPSNODE_SOURCES} $<$<TARGET_EXISTS:fipsnode_json>:$<TARGET_OBJECTS:fipsnode_json>>)
+add_library(fipsnode SHARED ${FIPSNODE_SOURCES} $<TARGET_OBJECTS:fipsnode_json>)
+if(WIN32)
+  target_sources(fipsnode PRIVATE $<TARGET_OBJECTS:fipsnode_nip11>)
+endif()
 fipsnode_common(fipsnode)
 target_compile_definitions(fipsnode PRIVATE FIPS_NODE_BUILDING)
 set_target_properties(fipsnode PROPERTIES OUTPUT_NAME fipsnode
@@ -179,9 +185,12 @@ function(fipsnode_finish)
   get_property(_objects GLOBAL PROPERTY _FIPSNODE_OBJECTS)
   set(_inputs "$<TARGET_OBJECTS:fipsnode_objects>")
   set(_depends fipsnode_objects fipsnode)
-  if(TARGET fipsnode_json)
-    list(APPEND _inputs "$<TARGET_OBJECTS:fipsnode_json>")
-    list(APPEND _depends fipsnode_json)
+  list(APPEND _inputs "$<TARGET_OBJECTS:fipsnode_json>")
+  list(APPEND _depends fipsnode_json)
+  if(WIN32)
+    list(APPEND _inputs "$<TARGET_OBJECTS:fipsnode_nip11>")
+    list(APPEND _depends fipsnode_nip11)
+    list(REMOVE_ITEM _archives nip11)  # replaced by the private objects
   endif()
   foreach(_o IN LISTS _objects)
     list(APPEND _inputs "$<TARGET_OBJECTS:${_o}>")
