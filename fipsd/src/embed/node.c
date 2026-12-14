@@ -10,6 +10,7 @@
 #include "nostr/runtime.h"
 #include <fips/identity/local.h>
 #include <fips/identity/peer.h>
+#include <fips/transport/types.h>
 #include <errno.h>
 #include <signal.h>
 #include <sodium.h>
@@ -590,6 +591,45 @@ int fips_node_peer_remove(fips_node *node, const char *npub)
         r = fipsd_nostr_runtime_remove_peer(rendezvous, id.pubkey.bytes);
     nsync_mu_unlock(&node->mu);
     return r;
+}
+
+/* ---- connecting to an address (nostrc-zgxad): the control `connect` ---- */
+
+int fips_node_peer_connect(fips_node *node, const char *npub, const char *transport,
+                           const char *addr, unsigned flags, fips_connect_outcome *outcome)
+{
+    fips_peer_identity id;
+    fips_transport_addr text;
+    /* Transport names and addresses are bounded UTF-8 (as every transport
+     * address is): anything else names nothing, whatever the transport. */
+    if (!node || flags || !transport || !*transport || !addr || !*addr || !peer_key(node, npub, &id) ||
+        fips_transport_addr_from_string(transport, strlen(transport), &text) != FIPS_OK ||
+        fips_transport_addr_from_string(addr, strlen(addr), &text) != FIPS_OK) return EINVAL;
+    nsync_mu_lock(&node->identity_mu);
+    bool self = node->identity_known && !memcmp(node->ipv6, id.address.bytes, 16);
+    nsync_mu_unlock(&node->identity_mu);
+    if (self) return EINVAL;
+    /* The runtime outlives a stop until fips_node_destroy(); its context
+     * ends with the stop, which releases the wait below. */
+    fipsd_runtime *rt = fipsnode_running_runtime(node);
+    if (!rt) return ENETDOWN;
+    fipsd_peer_connect_outcome o;
+    int r = fipsd_node_handlers_peer_connect(fipsd_assembly_handlers(node->assembly), npub, transport, addr,
+        fipsd_runtime_context(rt), &o);
+    if (r) return r;
+    fips_connect_outcome done;
+    switch (o) {
+    case FIPSD_PEER_CONNECT_DIALING: done = FIPS_CONNECT_DIALING; break;
+    case FIPSD_PEER_CONNECT_HELD: done = FIPS_CONNECT_HELD; break;
+    case FIPSD_PEER_CONNECT_LIVE: done = FIPS_CONNECT_PEER_LIVE; break;
+    case FIPSD_PEER_CONNECT_CANDIDATE: done = FIPS_CONNECT_PATH_CANDIDATE; break;
+    case FIPSD_PEER_CONNECT_NO_TRANSPORT: return ENODEV;
+    case FIPSD_PEER_CONNECT_BAD_PEER: case FIPSD_PEER_CONNECT_BAD_ADDRESS: return EINVAL;
+    case FIPSD_PEER_CONNECT_BARRED: return EPERM;
+    default: return ECONNREFUSED;
+    }
+    if (outcome) *outcome = done;
+    return 0;
 }
 
 int fips_node_event_fd(fips_node *node, fips_socket_t *out)
