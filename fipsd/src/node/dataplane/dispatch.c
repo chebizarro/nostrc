@@ -100,7 +100,7 @@ static void host_complete(handlers *h, const fipsd_dp_packet *p, bool sent)
 {
     if (p->host_attempt) hs_host_complete(h, p->session ? &p->peer : &p->session_dest, p->host_attempt, sent);
 }
-bool fipsd_dp_result(handlers *h, const fipsd_crypto_job *j)
+static bool complete(handlers *h, const fipsd_crypto_job *j)
 {
     FIPSD_PERF_BEGIN(perf_start);
     if (!j->recycle || !h->dataplane) FIPSD_PERF_RETURN(perf_start, LINK_DISPATCH, true);
@@ -215,4 +215,15 @@ bool fipsd_dp_result(handlers *h, const fipsd_crypto_job *j)
      * tick, as upstream does. A per-packet snapshot build was the dataplane's
      * dominant cost (nostrc-pxwaj). */
     FIPSD_PERF_RETURN(perf_start, LINK_DISPATCH, true);
+}
+/* A link open's completion is counted off its carrier record after the frame
+ * took effect (nostrc-2fbim). */
+bool fipsd_dp_result(handlers *h, const fipsd_crypto_job *j)
+{
+    bool ok = complete(h, j);
+    if (j->recycle && h->dataplane) {
+        const fipsd_dp_packet *p = j->owner;
+        if (p->link_open) hs_link_open_done(h, &p->carrier, p->carrier_serial);
+    }
+    return ok;
 }

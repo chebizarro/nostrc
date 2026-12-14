@@ -177,6 +177,7 @@ typedef struct fipsd_dp_packet {
     size_t fsp_body, fsp_plain, fsp_frame;
     fips_node_addr fsp_src;
     bool session, k, ce, prompt, path_message, restart; /* restart: tag is the candidate link id */
+    bool link_open; uint64_t carrier_serial; /* counted in the carrier record's link_opens (nostrc-2fbim) */
     uint64_t tag;
     uint32_t timestamp;
     size_t body, wire_size, candidate;

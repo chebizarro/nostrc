@@ -108,6 +108,13 @@ typedef struct peer_rec {
     bool has_rtt;
     fipsd_peer_tokens coord_hints;
     hs_seen seen;
+    /* nostrc-2fbim: this incarnation's link opens submitted and not yet
+     * completed; a carrier loss read meanwhile, at the closed endpoint, waits
+     * for the closed_wait of them submitted before it (hs_carrier_closed). */
+    uint64_t serial;
+    uint32_t link_opens, closed_wait;
+    fips_transport_id closed_transport;
+    fips_transport_addr closed_addr;
 } peer_rec;
 typedef struct index_entry { bool used; uint32_t index; fips_rekey_transport transport; fips_node_addr peer; } index_entry;
 /* L4 (nostrc-f66sr.10) plaintext ownership. A user datagram is copied, never
@@ -384,6 +391,7 @@ struct fipsd_node_handlers {
     /* Probes */
     probe_job probes[FIPSD_HANDLERS_PROBE_JOBS];
     uint64_t next_probe_id;
+    uint64_t rec_serial; /* peer_rec.serial of the last record allocated */
     /* Diagnostics */
     handler_counters counters;
     uint64_t drop_log[FIPSD_DROP_LOG_COUNT]; /* fipsd_drop_log_due thresholds, stats tick only */
@@ -471,6 +479,8 @@ bool hs_peer_effects(handlers *h, fipsd_active_peer *peer, const fipsd_peer_acti
 fips_instant hs_legs_next(handlers *h, fips_instant now);
 bool hs_legs_poll(handlers *h, fips_instant now);
 void hs_carrier_lost(handlers *, peer_rec *, bool orphaned);
+void hs_carrier_closed(handlers *, peer_rec *, fips_transport_id, const fips_transport_addr *);
+void hs_link_open_done(handlers *, const fips_node_addr *carrier, uint64_t serial);
 void hs_remove_peer(handlers *h, peer_rec *rec, fips_rekey_close why, bool notify_peer, fips_fmp_disconnect_reason reason);
 void hs_close_all(handlers *h);
 bool hs_dial_configured(handlers *h);

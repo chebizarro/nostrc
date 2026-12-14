@@ -485,7 +485,7 @@ static bool on_transport_event(void *user, const fipsd_transport_event *e)
         if (e->kind == FIPSD_TRANSPORT_DISCONNECTED) {
             fipsd_active_peer *p = fipsd_peer_table_endpoint(h->peers->table, e->id, &e->address);
             peer_rec *rec = p ? hs_rec_by_peer(h, p) : NULL;
-            if (rec) hs_carrier_lost(h, rec, false);
+            if (rec) hs_carrier_closed(h, rec, e->id, &e->address);
         }
     }
     return true;

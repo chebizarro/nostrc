@@ -22,7 +22,7 @@ peer_rec *hs_rec_alloc(handlers *h, fipsd_active_peer *peer)
         peer_rec *r = &h->recs[i];
         fips_path_bundle *path = r->path;
         memset(r, 0, sizeof(*r));
-        r->path = path; r->used = true; r->peer = peer;
+        r->path = path; r->used = true; r->peer = peer; r->serial = ++h->rec_serial;
         r->addr = fipsd_active_peer_info(peer)->identity.node_addr;
         h->dataplane->needs_publish = true;
         return r;

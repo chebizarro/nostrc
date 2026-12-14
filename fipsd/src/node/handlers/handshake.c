@@ -803,6 +803,44 @@ void hs_carrier_lost(handlers *h, peer_rec *rec, bool orphaned)
     remove_via(h, rec, orphaned ? FIPS_SETTLE_IN_ORPHANED : FIPS_SETTLE_IN_ENDED,
         FIPS_REKEY_CLOSE_LinkDead, false, FIPS_FMP_TransportFailure);
 }
+/* Whether `rec` still sends on the connection a DISCONNECTED at (id, addr)
+ * ended. The event names an endpoint, not a connection: once the transport
+ * holds a newer connection there it is stale, as for a leg
+ * (hs_leg_transport_event, nostrc-dyelh), and the peer carries on over the new
+ * one, as upstream's peers outlive their connections (nostrc-qi3vl). */
+static bool carrier_ended(handlers *h, const peer_rec *rec, fips_transport_id id, const fips_transport_addr *addr)
+{
+    if (fipsd_peer_table_endpoint(h->peers->table, id, addr) != rec->peer) return false;
+    fipsd_transport *t = hs_transport(h, id);
+    if (!t || !t->ops->connection_state) return true;
+    fipsd_transport_connection state = t->ops->connection_state(t, addr);
+    return state != FIPSD_TRANSPORT_CONN_CONNECTING && state != FIPSD_TRANSPORT_CONN_CONNECTED;
+}
+/* A transport's DISCONNECTED at the endpoint `rec` sends on. Frames read
+ * before the close may still be opening off the dispatcher, among them the
+ * Disconnect a peer sends before it closes (nostrc-zx71h): the loss waits for
+ * the opens submitted before it, which complete first (one shard per link),
+ * so it cannot overtake what the peer said (nostrc-2fbim). */
+void hs_carrier_closed(handlers *h, peer_rec *rec, fips_transport_id id, const fips_transport_addr *addr)
+{
+    rec->closed_wait = 0;
+    if (!carrier_ended(h, rec, id, addr)) return;
+    if (rec->link_opens) {
+        rec->closed_wait = rec->link_opens; rec->closed_transport = id; rec->closed_addr = *addr;
+        return;
+    }
+    hs_carrier_lost(h, rec, false);
+}
+/* A link open submitted for record incarnation `serial` of `carrier` has
+ * completed, after its frame took effect. */
+void hs_link_open_done(handlers *h, const fips_node_addr *carrier, uint64_t serial)
+{
+    peer_rec *rec = hs_rec_find(h, carrier);
+    if (!rec || rec->serial != serial || !rec->link_opens) return;
+    --rec->link_opens;
+    if (!rec->closed_wait || --rec->closed_wait) return;
+    if (carrier_ended(h, rec, rec->closed_transport, &rec->closed_addr)) hs_carrier_lost(h, rec, false);
+}
 bool hs_disconnect(handlers *h, const fips_node_addr *peer, fips_fmp_disconnect_reason reason, bool notify_peer)
 {
     bool any = false;

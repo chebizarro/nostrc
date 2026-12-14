@@ -40,6 +40,9 @@ typedef struct handshake_fixture {
     bool (*on_event)(void *, const fipsd_transport_event *);
     bool (*on_crypto)(void *, const fipsd_crypto_job *);
     bool (*on_command)(void *, void *);
+    /* Seam: runs on the dispatcher just before each OPEN result is handled;
+     * `user` is the handlers' transport-event argument. */
+    void (*before_open)(struct handshake_fixture *, void *user, const fipsd_crypto_job *);
 } handshake_fixture;
 void hf_init(handshake_fixture *);
 /* hf_init with the node's handler config adjusted first (its parsed config is passed along). */

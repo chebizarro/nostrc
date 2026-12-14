@@ -1272,7 +1272,32 @@ nostrc_describe_test(FipsdNodeStackBudgetTest OWNER fipsd TARGETS fipsd_node_sta
 
 # nostrc-3r1yt: the control connect (fresh dial) and disconnect replies are upstream's, byte for byte.
 fipsd_unit_test(fipsd_control_replies_test test_control_replies.c)
+target_sources(fipsd_control_replies_test PRIVATE $<TARGET_OBJECTS:fipsd_provider_hooked>)
+target_compile_definitions(fipsd_control_replies_test PRIVATE FIPSD_TEST_HOOKS=1)
 add_dependencies(fipsd_tests fipsd_control_replies_test)
 add_test(NAME FipsdControlRepliesTest COMMAND fipsd_control_replies_test)
 set_tests_properties(FipsdControlRepliesTest PROPERTIES TIMEOUT 60 LABELS "fips;node;control" ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdControlRepliesTest OWNER fipsd TARGETS fipsd_control_replies_test)
+# nostrc-qi3vl: a control connect at once after a disconnect links over TCP.
+fipsd_unit_test(fipsd_tcp_reconnect_test test_node_tcp_reconnect.c)
+target_sources(fipsd_tcp_reconnect_test PRIVATE $<TARGET_OBJECTS:fipsd_provider_hooked>)
+target_compile_definitions(fipsd_tcp_reconnect_test PRIVATE FIPSD_TEST_TCP=1 FIPSD_TEST_HOOKS=1)
+add_dependencies(fipsd_tests fipsd_tcp_reconnect_test)
+add_test(NAME FipsdTcpReconnectTest COMMAND fipsd_tcp_reconnect_test)
+set_tests_properties(FipsdTcpReconnectTest PROPERTIES TIMEOUT 120 LABELS "fips;transport;node;control"
+  ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdTcpReconnectTest OWNER fipsd TARGETS fipsd_tcp_reconnect_test)
+
+# nostrc-2fbim, nostrc-qi3vl: a connection's end waits for the frames read
+# before it, and an end the transport has replaced is stale.
+fipsd_unit_test(fipsd_node_carrier_closed_test test_node_carrier_closed.c)
+target_sources(fipsd_node_carrier_closed_test PRIVATE handshake_fixture.c)
+add_dependencies(fipsd_tests fipsd_node_carrier_closed_test)
+add_test(NAME FipsdNodeCarrierClosedTest COMMAND fipsd_node_carrier_closed_test)
+set_tests_properties(FipsdNodeCarrierClosedTest PROPERTIES TIMEOUT 60 LABELS "fips;node" ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdNodeCarrierClosedTest OWNER fipsd TARGETS fipsd_node_carrier_closed_test)
+# The TCP farewell test's convergence waits wake on publications, as every
+# other nt_await_converged user's: a peer's tree announce changes the view
+# without a notice (nostrc-2fbim gate, TSan).
+target_sources(fipsd_tcp_disconnect_farewell_test PRIVATE $<TARGET_OBJECTS:fipsd_provider_hooked>)
+target_compile_definitions(fipsd_tcp_disconnect_farewell_test PRIVATE FIPSD_TEST_HOOKS=1)

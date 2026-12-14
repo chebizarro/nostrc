@@ -41,9 +41,13 @@ int tcp_pool_launch(tcp_instance *u, int fd, const fips_transport_addr *peer,
         }
     }
     /* Keep disconnect notification ordered before any replacement at this
-     * endpoint. The event seam names an endpoint, not a connection id. */
+     * endpoint. The event seam names an endpoint, not a connection id. A
+     * deliberately closed entry publishes none and only drains its writer,
+     * so it does not hold a replacement back: upstream close_connection_async
+     * takes it out of the pool first (nostrc-qi3vl). The dispatcher reads an
+     * event that slips past the close against the live pool. */
     for (tcp_conn *old = u->connections; old; old = old->next)
-        if (old->closing && fips_transport_addr_equal(&old->peer, peer)) goto fail;
+        if (old->closing && !go_channel_is_closed(old->close) && fips_transport_addr_equal(&old->peer, peer)) goto fail;
     size_t from = 0;
     if (inbound) for (tcp_conn *c = u->connections; c; c = c->next)
         if (c->direction == FIPS_LINK_INBOUND && tcp_same_source(&c->remote, remote)) ++from;
