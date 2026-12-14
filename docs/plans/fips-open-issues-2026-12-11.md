@@ -296,3 +296,28 @@ work can go to Codex.
   - macOS: ASan and TSan 302/302, `fips-diff` 18/18, the repeat set ×10 (ASan 77/77, TSan complete as above), soak passed (658 s).
   - Linux: GCC `-Werror` 297/297 with 0 warnings, the set ×20 (74/74), privileged netns interop passed.
   - Windows ARM64: 0 warnings, 182/182, ustack/FipsNode/IPv6/TCP/UDP/netmon/stats ×30 (40/40).
+
+**Wave 37 (merged at 00e107839):**
+- **Nostr rendezvous and the embedded library:**
+  - `da3zw` (P2): when the peer set changes, the advert REQ is replaced make-before-break. Each relay and role gets its own libnostr pool subscription handle, as upstream's `push_subscribe` does. The traversal REQ is never touched, and the old advert REQ is CLOSEd at the replacement's EOSE. The replacement uses `since` = now − TTL, adverts are deduplicated by `event.id`, and a burst of adds/removes becomes one replacement. If NIP-11 `max_subscriptions` leaves no room, the old REQ closes first. If the relay CLOSEs the replacement, the old REQ is given up only for a cap, rate-limit or AUTH reason. Relay retries and NIP-11 re-probes no longer `pool_stop`. New `FipsdNostrRuntimeTest` cases cover an offer sent in mid-change and a refused replacement.
+  - `zgxad`: `fips_node_peer_connect(node, npub, transport, addr, flags, &outcome)`, ported from upstream `api_connect`: a one-shot dial that isn't persisted and never reconnects. It shares `hs_connect` with the control `connect`. libfipsnode is now ABI 4 (27 exports). New test: `FipsNode{Shared,Static}ConnectTest`.
+- **Windows:**
+  - `k2vq7`: Nostr relay rendezvous and UDP traversal now run on Windows. The rendezvous, Nostr runtime and traversal tests pass there, against both the DLL and the static archive. libsoup-3.0 is now a required test dependency on Windows; on the shared VM it was provisioned in a private prefix (`0odrl`).
+  - `dhu8j`: turning on Nym on Windows is rejected at configure time, because the SOCKS5 stream owner isn't ported.
+  - `3ey7y`: the mock relay formats frames portably. It stays open for `nwhh3`: POSIX-only `libnostr` tests still break a full Windows build.
+- **Userspace TCP stack, `gvvki`:** SACK recovery state now lives in a per-PCB ext-arg slot that lwIP frees in `tcp_free`, so orphaned and detached PCBs keep RFC 6675 recovery, D-SACK undo and NewReno partial ACKs. There is a new `rtos` counter. At 1% loss with reordering, the worst close tail went from 2.60 s to 1.42 s. New test: `FipsdUstackOrphanLossTest`.
+- **BLE:**
+  - `n8pt0`: a send that finds no link starts a background dial, as upstream's `send_lane` does. The Disconnect farewell is only sent while the link is still held, and a redial joins an abandoned dial already in flight. New tests: `FipsdNodeFarewellTest` and a send-miss case in `FipsdBleTest`.
+  - `n9rbl`: pooling a link resolves that device's pending probe.
+- **Long-standing flakes closed:**
+  - `d5348`: reproduced at the CI commit 8fb9a5fcb in 5/150 runs. The cause was the crossing-probe replace killing both links; `u60ic` (wave 33) removed it. The final tree passed 3,000/3,000 loaded runs.
+  - `3ski6`: 2,800 stress runs with 0 failures. The likely fixes are 6d3fd6bad and the qxcu9 headroom gating.
+- **Found at integration:**
+  - Three conflicts: the relay fixture (resolved with both lanes' hooks), the `test_fipsnode.c` header comment, and `windows.cmake`. In `windows.cmake` the farewell test is registered before the directory-wide DLL PATH block.
+  - `node.h` and the fipsnode README drop the Windows `ENOTSUP` exception.
+  - The macOS TSan ×10 again hit the 2-hour background limit, after 695 passes and 0 failures. The 16 tests it hadn't reached passed ×10 separately. From now on the TSan repeat set is split.
+- **New beads:** `bubmr` (NIP-11 `max_filters >= 1`), `fz3ea` (connect to a held but unlinked peer), `zx71h` (farewell after a notified removal), `nwhh3`, `0odrl`, `46i2p`, `xxptg`, `w4ktp` (RACK-TLP style tail loss) and `zfm86`.
+- **Integrated gates:**
+  - macOS: ASan and TSan 306/306, `fips-diff` 18/18, the repeat set ×10 (ASan 89/89; TSan complete as above), soak passed (659 s).
+  - Linux: GCC `-Werror` 301/301 with 0 warnings, the set ×20 (86/86), privileged netns interop passed.
+  - Windows ARM64: 0 warnings, 194/194, ustack/FipsNode/IPv6/TCP/UDP/netmon/stats/Nostr/farewell ×30 (53/53).
