@@ -61,6 +61,19 @@ bool fipsnode_npub_of(fips_node *node, const uint8_t ipv6[16], char npub[FIPS_NP
     return found;
 }
 
+fips_rendezvous_state fipsnode_rendezvous(fips_node *node, fipsd_nostr_health *out)
+{
+    fipsd_nostr_runtime *r = fipsd_assembly_rendezvous(node->assembly);
+    memset(out, 0, sizeof *out);
+    if (!r) return FIPS_RENDEZVOUS_NONE;
+    fipsd_nostr_runtime_health(r, out);
+    switch (out->state) {
+    case FIPSD_NOSTR_HEALTH_UP: return FIPS_RENDEZVOUS_UP;
+    case FIPSD_NOSTR_HEALTH_FAILED: return FIPS_RENDEZVOUS_FAILED;
+    default: return FIPS_RENDEZVOUS_CONNECTING;
+    }
+}
+
 int fips_node_status_get(fips_node *node, fips_node_status *out)
 {
     if (!node || !out) return EINVAL;
@@ -82,6 +95,10 @@ int fips_node_status_get(fips_node *node, fips_node_status *out)
     go_refptr_release(&ref);
     fipsd_ustack_counters k = fipsd_ustack_counters_read(fipsd_assembly_ustack(node->assembly));
     st.streams = k.streams > UINT32_MAX ? UINT32_MAX : (uint32_t)k.streams;
+    fipsd_nostr_health h;
+    st.rendezvous = (uint32_t)fipsnode_rendezvous(node, &h);
+    st.relays = h.relays; st.relays_usable = h.usable; st.relays_live = h.live;
+    st.advert_published = h.advert ? 1u : 0u;
     *out = st;
     return 0;
 }

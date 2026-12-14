@@ -8,6 +8,7 @@
 #include "host_os.h"
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <limits.h>
 #include <stdio.h>
 #include <nostr-simple-pool.h>
@@ -132,6 +133,17 @@ struct fipsd_nostr_runtime {
     bool admit_ready;
     uint8_t (*admitted)[32];
     size_t admitted_count, admitted_cap;
+    /* Host-visible health (nostrc-edu77): recomputed by the actor after each
+     * event it handles; the published copy is read under health_mu. */
+    GoContext *host_context;  /* the host runtime's: its shutdown cancels it before stop() */
+    atomic_bool stopping;     /* stop() began: leaving the loop is no error */
+    bool probed;              /* startup's NIP-11 round is done */
+    bool failed;              /* startup failed, or the actor stopped on an error */
+    bool advert_acked;        /* a relay accepted (OK) the current local advert */
+    pthread_mutex_t health_mu;
+    bool health_ready;
+    fipsd_nostr_health health;
+    GoChannel *health_changed;
 };
 static uint64_t clock_ms(clockid_t clock)
 {
@@ -511,7 +523,7 @@ static bool published(fipsd_nostr_runtime *r, relay_slot *s, NostrEvent *event)
     if (event->kind != NOSTR_KIND_FIPS_OVERLAY_ADVERT) {
         if (!ok) FIPSD_WARN("nostr", "publish kind %d refused by %s: %s", event->kind, s->url, why);
     } else if (ok) {
-        s->advert_refused = false; s->advert_at = 0; s->backoff = 1000;
+        s->advert_refused = false; s->advert_at = 0; s->backoff = 1000; r->advert_acked = true;
     } else if (transient_refusal(err, event->id)) {
         /* A dropped socket's reconnect EOSE republishes; do not climb twice. */
         s->advert_at = nostr_relay_is_connected(s->relay) ? ladder(s) : 0;
@@ -540,7 +552,7 @@ static void publish_local(fipsd_nostr_runtime *r, relay_slot *only, bool refresh
     if (changed) {
         if (content) FIPSD_INFO("nostr", "local advert endpoint set changed: %s", content);
         else FIPSD_INFO("nostr", "local advert has no publishable endpoint; the published one ages out by NIP-40 expiration");
-        free(r->advertised); r->advertised = content; content = NULL; only = NULL;
+        free(r->advertised); r->advertised = content; content = NULL; only = NULL; r->advert_acked = false;
         for (size_t i = 0; i < r->relay_count; ++i) r->relays[i].advert_refused = false;
     } else if (refresh) only = NULL;
     free(content);
@@ -1064,6 +1076,32 @@ static void process(fipsd_nostr_runtime *r, message *m)
         break;
     }
 }
+/* Whether the actor is asked to leave (the host stops) rather than failing. */
+static bool leaving(fipsd_nostr_runtime *r)
+{ return atomic_load(&r->stopping) || go_context_is_canceled(r->host_context); }
+/* Recompute the health from the relay slots and publish a change: a token
+ * on health_changed for whoever follows it (libfipsnode's notice fiber). */
+static void publish_health(fipsd_nostr_runtime *r)
+{
+    fipsd_nostr_health h = {.state = FIPSD_NOSTR_HEALTH_CONNECTING, .relays = (unsigned)r->relay_count,
+        .advert = r->advert_acked};
+    bool adverts = false, signals = false, advert_live = false, signal_live = false, possible = false;
+    for (size_t i = 0; i < r->relay_count; ++i) {
+        const relay_slot *s = &r->relays[i];
+        adverts |= s->adverts; signals |= s->signals;
+        possible |= s->usable || s->probing;
+        if (!s->usable) continue;
+        ++h.usable;
+        if (s->live) { ++h.live; advert_live |= s->adverts; signal_live |= s->signals; }
+    }
+    if (r->failed || (r->probed && !possible)) h.state = FIPSD_NOSTR_HEALTH_FAILED;
+    else if (h.live && (!adverts || advert_live) && (!signals || signal_live)) h.state = FIPSD_NOSTR_HEALTH_UP;
+    pthread_mutex_lock(&r->health_mu);
+    bool changed = memcmp(&h, &r->health, sizeof h) != 0;
+    if (changed) r->health = h;
+    pthread_mutex_unlock(&r->health_mu);
+    if (changed) (void)go_channel_try_send(r->health_changed, NULL);
+}
 static bool startup(fipsd_nostr_runtime *r)
 {
     NostrSimplePool *pool = nostr_simple_pool_new();
@@ -1079,7 +1117,7 @@ static bool startup(fipsd_nostr_runtime *r)
         if (!probe(r, s)) return false;
         if (s->usable || s->probing) ++candidates;
     }
-    r->starting = false;
+    r->starting = false; r->probed = true;
     if (!candidates || canceled(r)) return false;
     nostr_simple_pool_start(pool);
     if (!atomic_load(&pool->running)) return false;
@@ -1091,8 +1129,13 @@ static bool startup(fipsd_nostr_runtime *r)
 static void *run(void *user)
 {
     fipsd_nostr_runtime *r = user;
-    if (!startup(r)) FIPSD_ERROR("nostr", "rendezvous startup failed; no compatible relay runtime");
-    else while (!canceled(r)) {
+    bool up = startup(r);
+    if (!up) {
+        FIPSD_ERROR("nostr", "rendezvous startup failed; no compatible relay runtime");
+        if (!leaving(r)) r->failed = true;
+    }
+    publish_health(r);
+    if (up) while (!canceled(r)) {
         uint64_t now = mono(), deadline = UINT64_MAX;
         if (r->query_deadline) deadline = r->query_deadline;
         for (size_t i = 0; i < r->relay_count; ++i) {
@@ -1150,7 +1193,16 @@ static void *run(void *user)
         }
         /* Reap timed-out reservations, without a periodic relay query. */
         find_session(r->sessions, r->session_cap, ""); find_session(r->outgoing, r->outgoing_cap, ""); awaiting(r);
+        publish_health(r);
     }
+    /* Leaving while the host runs on: the mailbox ran out, or a REQ or a
+     * relay could not be made. The rendezvous is gone for this run. */
+    if (up && !leaving(r)) {
+        FIPSD_ERROR("nostr", "rendezvous runtime stopped on an error; no relay runtime until the node restarts");
+        r->failed = true;
+    }
+    for (size_t i = 0; i < r->relay_count; ++i) r->relays[i].live = false;
+    publish_health(r);
     stop_sweep_timer(r);
     if (r->ticker) { stop_ticker(r->ticker); r->ticker = NULL; }
     if (r->query_source.pool) finish_query(r, false);
@@ -1176,7 +1228,8 @@ static int start(fipsd_subsystem *sub, fipsd_runtime *host)
     if (!r->identity || r->started) return -1;
     fips_xonly_pubkey key = fips_identity_pubkey(r->identity);
     sodium_bin2hex(r->key, sizeof(r->key), key.bytes, 32);
-    r->cancel = go_context_with_cancel(fipsd_runtime_context(host));
+    r->host_context = fipsd_runtime_context(host);
+    r->cancel = go_context_with_cancel(r->host_context);
     if (!r->cancel.context) return -1;
     if (!fipsd_signal_router_init(&r->router, r->key, mono(), fn_mul1000(r->replay))) return -1;
     r->router_ready = true;
@@ -1191,6 +1244,7 @@ static void stop(fipsd_subsystem *sub, fipsd_runtime *host)
 {
     (void)host; fipsd_nostr_runtime *r = sub->user;
     if (!r->started) return;
+    atomic_store(&r->stopping, true);
     r->cancel.cancel(r->cancel.context);
     pthread_join(r->thread, NULL); r->started = false;
     if (r->driver.stop) r->driver.stop(r->driver.user);
@@ -1248,8 +1302,9 @@ fipsd_nostr_runtime *fipsd_nostr_runtime_create(const fipsd_config *c, const fip
     r->peers = calloc(r->peer_cap, sizeof(*r->peers)); r->sessions = calloc(r->session_cap, sizeof(*r->sessions));
     r->outgoing = calloc(r->outgoing_cap, sizeof(*r->outgoing));
     r->incoming = go_channel_create(4096); r->commands = go_channel_create(64);
-    r->sweep_wake = go_channel_create(1);
+    r->sweep_wake = go_channel_create(1); r->health_changed = go_channel_create(1);
     if (!r->peers || !r->sessions || !r->outgoing || !r->incoming || !r->commands || !r->sweep_wake ||
+        !r->health_changed ||
         fips_identity_init_secp(fipsd_host_os_entropy(), &r->secp) != FIPS_IDENTITY_OK ||
         !fipsd_nostr_failure_init(&r->failures, (size_t)setting(c, "failure_state_max_entries"),
             (uint32_t)setting(c, "failure_streak_threshold"), fn_mul1000(setting(c, "extended_cooldown_secs")),
@@ -1280,6 +1335,9 @@ fipsd_nostr_runtime *fipsd_nostr_runtime_create(const fipsd_config *c, const fip
     r->admitted = r->admitted_cap ? calloc(r->admitted_cap, sizeof *r->admitted) : NULL;
     if ((r->admitted_cap && !r->admitted) || pthread_mutex_init(&r->admit_mu, NULL)) goto fail;
     r->admit_ready = true;
+    if (pthread_mutex_init(&r->health_mu, NULL)) goto fail;
+    r->health_ready = true;
+    r->health = (fipsd_nostr_health){.state = FIPSD_NOSTR_HEALTH_CONNECTING, .relays = (unsigned)r->relay_count};
     if (r->driver.prepare && !r->driver.prepare(r->driver.user, c, r)) goto fail;
     return r;
 fail:
@@ -1302,7 +1360,9 @@ void fipsd_nostr_runtime_destroy(fipsd_nostr_runtime *r)
     }
     fips_identity_destroy_secp(r->secp); fipsd_nostr_failure_clear(&r->failures);
     if (r->sweep_wake) go_channel_unref(r->sweep_wake);
+    if (r->health_changed) go_channel_unref(r->health_changed);
     if (r->admit_ready) pthread_mutex_destroy(&r->admit_mu);
+    if (r->health_ready) pthread_mutex_destroy(&r->health_mu);
     free(r->admitted);
     free(r->peers); free(r->sessions); free(r->outgoing); free(r->app); free(r->advertised); free(r);
 }
@@ -1396,3 +1456,10 @@ bool fipsd_nostr_runtime_resend_signal(fipsd_nostr_runtime *r, const char *key, 
     if (!m || !m->signal) { discard(m); return false; }
     return command(r, m);
 }
+void fipsd_nostr_runtime_health(fipsd_nostr_runtime *r, fipsd_nostr_health *out)
+{
+    pthread_mutex_lock(&r->health_mu);
+    *out = r->health;
+    pthread_mutex_unlock(&r->health_mu);
+}
+GoChannel *fipsd_nostr_runtime_health_changed(fipsd_nostr_runtime *r) { return r ? r->health_changed : NULL; }

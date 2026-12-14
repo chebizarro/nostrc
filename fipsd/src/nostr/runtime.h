@@ -34,6 +34,31 @@ int fipsd_nostr_runtime_remove_peer(fipsd_nostr_runtime *, const uint8_t pubkey[
  * configured or tracked peer, whose advert is dialled as given (upstream
  * vet::Provenance::Held); any other author was found by open discovery. */
 bool fipsd_nostr_runtime_author_held(const fipsd_nostr_runtime *, const char *author_hex);
+/* The rendezvous's health for a host (libfipsnode's fips_node_status and
+ * FIPS_EVENT_RENDEZVOUS, nostrc-edu77). The actor recomputes it after every
+ * event it handles (a NIP-11 document or failed fetch, an EOSE, CLOSED, OK
+ * or disconnect), never on a timer, and puts a token on `changed` (capacity
+ * 1, never closed) whenever it differs from the last one published.
+ *   CONNECTING  no relay is live yet or now, and one may become so: its
+ *               NIP-11 document is being fetched (or re-fetched after a
+ *               failure), it is connecting or reconnecting, or a REQ on it
+ *               awaits EOSE. The state before start.
+ *   UP          live: an advert relay and a signal relay (each kind that is
+ *               configured) are connected with every REQ past EOSE.
+ *   FAILED      not for this run: no configured relay is capable (every
+ *               NIP-11 document fetched refuses it, none left to re-probe),
+ *               or the actor could not start or stopped on an error. */
+typedef enum { FIPSD_NOSTR_HEALTH_CONNECTING = 1, FIPSD_NOSTR_HEALTH_UP = 2,
+    FIPSD_NOSTR_HEALTH_FAILED = 3 } fipsd_nostr_health_state;
+typedef struct {
+    fipsd_nostr_health_state state;
+    unsigned relays;   /* configured relay URLs (advert and signal, each once) */
+    unsigned usable;   /* ... whose NIP-11 document passed fipsd_nostr_relay_capable */
+    unsigned live;     /* ... usable, connected, every REQ past EOSE */
+    bool advert;       /* a relay accepted (OK true) the current local advert */
+} fipsd_nostr_health;
+void fipsd_nostr_runtime_health(fipsd_nostr_runtime *, fipsd_nostr_health *out);
+GoChannel *fipsd_nostr_runtime_health_changed(fipsd_nostr_runtime *);
 bool fipsd_nostr_runtime_resend_signal(fipsd_nostr_runtime *, const char *, const fipsd_nostr_traversal *);
 bool fipsd_nostr_runtime_session_finished(fipsd_nostr_runtime *, const char *session_id);
 bool fipsd_nostr_runtime_peer_result(fipsd_nostr_runtime *, const char *pubkey_hex, bool success, bool mismatch);

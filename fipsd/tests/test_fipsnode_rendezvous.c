@@ -12,6 +12,11 @@
  *     A's handed-off traversal session with B's key used to swallow both
  *     its own new attempt and B's fresh offer, so B waited out its 120 s
  *     answer window).
+ *   - The rendezvous's health (nostrc-edu77, ABI 5): A reports UP, with its
+ *     relay usable and live and its advert published, by FIPS_EVENT_RENDEZVOUS
+ *     and fips_node_status; before that, a node whose only relay's NIP-11
+ *     document lacks NIP-40 reports FAILED and is DEGRADED, and
+ *     fips_node_peer_add fails with ENETDOWN.
  *   - C adds A, which never adds C: A refuses C's offer (its log says so).
  *   - A removes B: the link stays up (as upstream's update_peers); B then
  *     restarts with the same key and adds A again: A refuses its offer.
@@ -284,12 +289,89 @@ static void await_event(fips_node *node, fips_event_kind kind, const char *npub)
         if (e.kind == kind && (!npub || !strcmp(npub, e.npub))) return;
     }
 }
+/* The value of the next event of `kind`. */
+static uint32_t await_event_value(fips_node *node, fips_event_kind kind)
+{
+    fips_socket_t fd;
+    OK(fips_node_event_fd(node, &fd));
+    for (;;) {
+        fips_event e;
+        int r = fips_node_next_event(node, &e);
+        if (r == EAGAIN) {
+            if (!readable(fd, WAIT_MS)) { fprintf(stderr, "[%s] no event %d within %d ms\n", who, kind, WAIT_MS); abort(); }
+            continue;
+        }
+        OK(r);
+        if (e.kind == kind) return e.value;
+    }
+}
 static bool link_up(fips_node *n, const char *npub)
 {
     fips_peer_status ps;
     OK(fips_node_peer_status(n, npub, &ps));
     CHECK(!ps.configured);
     return ps.link_up;
+}
+
+/* ---- rendezvous health (nostrc-edu77) ---- */
+/* The next FIPS_EVENT_RENDEZVOUS with value `want`; STARTED's value (1:
+ * degraded) and any FIPS_EVENT_STATE on the way are passed back. */
+static void await_rendezvous(fips_node *node, fips_rendezvous_state want, int *started, int *state)
+{
+    fips_socket_t fd;
+    OK(fips_node_event_fd(node, &fd));
+    for (;;) {
+        fips_event e;
+        int r = fips_node_next_event(node, &e);
+        if (r == EAGAIN) {
+            if (!readable(fd, WAIT_MS)) { fprintf(stderr, "[%s] no rendezvous event %d within %d ms\n", who, want, WAIT_MS); abort(); }
+            continue;
+        }
+        OK(r);
+        if (e.kind == FIPS_EVENT_STARTED && started) *started = (int)e.value;
+        if (e.kind == FIPS_EVENT_STATE && state) *state = (int)e.value;
+        if (e.kind == FIPS_EVENT_RENDEZVOUS && e.value == (uint32_t)want) return;
+    }
+}
+/* A node whose only relay is not capable (its NIP-11 document lacks NIP-40):
+ * the rendezvous fails, the node says so and is DEGRADED, and a runtime
+ * peer is refused rather than queued for an actor that is not running. */
+static void unusable_relay(fixture *relays, const char *stun)
+{
+    fips_node *n = node_start(fixture_url(relays, 0), stun, 0x66, 64);
+    char other[FIPS_NPUB_MAX];
+    npub_of(n, other);
+    fips_node_destroy(n);
+    fixture_nip11(relays, 1, 0, true);
+    n = node_start(fixture_url(relays, 1), stun, 0x65, 64);
+    fips_node_status st;
+    OK(fips_node_status_get(n, &st));
+    CHECK(st.rendezvous == FIPS_RENDEZVOUS_CONNECTING && st.relays == 1 && !st.relays_usable && !st.relays_live);
+    OK(fips_node_start(n));
+    int started = -1, state = -1;
+    await_rendezvous(n, FIPS_RENDEZVOUS_FAILED, &started, &state);
+    CHECK(started == 0 || started == 1);
+    /* RUNNING at start: the failure follows as DEGRADED, right after it. */
+    if (started == 0 && state != FIPS_NODE_DEGRADED) CHECK(await_event_value(n, FIPS_EVENT_STATE) == FIPS_NODE_DEGRADED);
+    OK(fips_node_status_get(n, &st));
+    CHECK(st.state == FIPS_NODE_DEGRADED && st.rendezvous == FIPS_RENDEZVOUS_FAILED);
+    CHECK(st.relays == 1 && st.relays_usable == 0 && st.relays_live == 0 && st.advert_published == 0);
+    CHECK(fips_node_peer_add(n, other, 0) == ENETDOWN);
+    OK(fips_node_peer_remove(n, other));
+    OK(fips_node_stop(n, FIPS_NODE_STOP_GRACEFUL));
+    fips_node_destroy(n);
+}
+/* A running node's rendezvous comes UP on its live relay and publishes its
+ * advert: each change is a FIPS_EVENT_RENDEZVOUS. */
+static void rendezvous_up(fips_node *n)
+{
+    fips_node_status st;
+    for (;;) {
+        await_rendezvous(n, FIPS_RENDEZVOUS_UP, NULL, NULL);
+        OK(fips_node_status_get(n, &st));
+        if (st.rendezvous == FIPS_RENDEZVOUS_UP && st.advert_published) break;
+    }
+    CHECK(st.state == FIPS_NODE_RUNNING && st.relays == 1 && st.relays_usable == 1 && st.relays_live == 1);
 }
 
 /* ---- the children ---- */
@@ -419,10 +501,12 @@ static void scenario(const char *self)
     stun_start(&stun);
     const char *relay = fixture_url(relays, 0);
     contract(relay, stun.url);
+    unusable_relay(relays, stun.url);
 
     fips_node *a = node_start(relay, stun.url, 0x61, 64);
     OK(fips_node_start(a));
     await_event(a, FIPS_EVENT_STARTED, NULL);
+    rendezvous_up(a);
     char npub_a[FIPS_NPUB_MAX], npub_b[FIPS_NPUB_MAX], npub_c[FIPS_NPUB_MAX];
     npub_of(a, npub_a);
 

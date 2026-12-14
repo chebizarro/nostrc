@@ -162,8 +162,9 @@ static void post_peer(fips_node *node, fips_event_kind kind, const fips_node_add
 
 /* The running node's state from the supervisor's latest snapshot: READY is
  * RUNNING; DEGRADED, or every transport gone (FAILED while running), is
- * DEGRADED; any other phase (starting, draining, stopping) leaves `current`. */
-static fips_node_state running_state(fips_node *node, fips_node_state current)
+ * DEGRADED; any other phase (starting, draining, stopping) leaves `current`.
+ * A failed Nostr rendezvous (ABI 5) makes a READY node DEGRADED too. */
+static fips_node_state running_state(fips_node *node, fips_node_state current, fips_rendezvous_state rendezvous)
 {
     GoRefPtr ref = fipsd_node_status_load(fipsd_node_status_slot(fipsd_assembly_node(node->assembly)));
     const fipsd_node_status *st = ref.ptr;
@@ -171,7 +172,23 @@ static fips_node_state running_state(fips_node *node, fips_node_state current)
     if (st && st->state == FIPSD_NODE_READY) state = FIPS_NODE_RUNNING;
     else if (st && (st->state == FIPSD_NODE_DEGRADED || st->state == FIPSD_NODE_FAILED)) state = FIPS_NODE_DEGRADED;
     go_refptr_release(&ref);
+    if (state == FIPS_NODE_RUNNING && rendezvous == FIPS_RENDEZVOUS_FAILED) state = FIPS_NODE_DEGRADED;
     return state;
+}
+
+/* Under node->mu, while the node runs: the rendezvous's health, read once
+ * for both the report and the state (each change is published before its
+ * token, so a later one brings the notice fiber back); one the host has not
+ * been told of becomes FIPS_EVENT_RENDEZVOUS. */
+static fips_rendezvous_state report_rendezvous(fips_node *node)
+{
+    fipsd_nostr_health h;
+    fips_rendezvous_state now = fipsnode_rendezvous(node, &h);
+    if (now != node->rendezvous_seen || h.advert != node->advert_seen) {
+        node->rendezvous_seen = now; node->advert_seen = h.advert;
+        post(node, FIPS_EVENT_RENDEZVOUS, (uint32_t)now);
+    }
+    return now;
 }
 
 /* A status snapshot was published: a running node follows it, and a change
@@ -181,7 +198,7 @@ static void follow_state(fips_node *node)
 {
     nsync_mu_lock(&node->mu);
     if (node->state == FIPS_NODE_RUNNING || node->state == FIPS_NODE_DEGRADED) {
-        fips_node_state now = running_state(node, node->state);
+        fips_node_state now = running_state(node, node->state, report_rendezvous(node));
         if (now != node->state) {
             node->state = now;
             post(node, FIPS_EVENT_STATE, (uint32_t)now);
@@ -207,21 +224,22 @@ static void on_notice(fips_node *node, const fipsd_node_notice *n)
 
 /* The shim passes the node's notices through to this fiber, which turns the
  * ones a host cares about into events; the lifecycle's status publications
- * drive the node's state (follow_state). It parks on those channels and the
- * runtime's cancellation; it never polls. */
+ * and the rendezvous's health changes drive the node's state (follow_state).
+ * It parks on those channels and the runtime's cancellation; it never polls. */
 static void notice_fiber(void *arg)
 {
     fips_node *node = arg;
     GoChannel *done = go_context_done(fipsd_runtime_context(node->runtime));
     GoChannel *changed = fipsd_node_status_changed(fipsd_assembly_node(node->assembly));
+    GoChannel *health = fipsd_nostr_runtime_health_changed(fipsd_assembly_rendezvous(node->assembly));
     const fipsd_ipv6_shim *shim = fipsd_assembly_shim(node->assembly);
     uint64_t lost = 0;
     for (;;) {
         void *v = NULL, *d = NULL, *token = NULL;
         GoSelectCase cases[] = {{GO_SELECT_RECEIVE, node->notices, NULL, &v}, {GO_SELECT_RECEIVE, done, NULL, &d},
-                                {GO_SELECT_RECEIVE, changed, NULL, &token}};
-        int i = go_select(cases, changed ? 3 : 2);
-        if (i == 2) { follow_state(node); continue; }
+                                {GO_SELECT_RECEIVE, changed, NULL, &token}, {GO_SELECT_RECEIVE, health, NULL, &token}};
+        int i = go_select(cases, health ? 4 : changed ? 3 : 2);
+        if (i == 2 || i == 3) { follow_state(node); continue; }
         if (i == 0 && v) {
             /* The shim drops notices only while this channel is full, so the
              * notices still queued then bring the fiber back here to report
@@ -419,6 +437,7 @@ int fips_node_create(const fips_node_config *c, fips_node **out, char *error, si
         node_free(node);
         return EIO;
     }
+    node->rendezvous_seen = fipsd_assembly_rendezvous(node->assembly) ? FIPS_RENDEZVOUS_CONNECTING : FIPS_RENDEZVOUS_NONE;
     node->events_subsystem = (fipsd_subsystem){.name = "fipsnode-events", .start = events_start,
                                                .stop = events_stop, .user = node};
     fipsd_runtime_config_default(&node->runtime_config);
@@ -455,8 +474,15 @@ static void *runtime_thread(void *arg)
     node->thread_reported = true;
     node->start_result = started == 0 ? 0 : EIO;
     if (started == 0) {
-        node->state = running_state(node, FIPS_NODE_RUNNING);
+        /* STARTED first; a rendezvous health change the notice fiber saw
+         * before RUNNING is told right after it. */
+        fipsd_nostr_health h;
+        node->state = running_state(node, FIPS_NODE_RUNNING, fipsnode_rendezvous(node, &h));
         post(node, FIPS_EVENT_STARTED, node->state == FIPS_NODE_DEGRADED ? 1u : 0u);
+        if (report_rendezvous(node) == FIPS_RENDEZVOUS_FAILED && node->state == FIPS_NODE_RUNNING) {
+            node->state = FIPS_NODE_DEGRADED;
+            post(node, FIPS_EVENT_STATE, (uint32_t)node->state);
+        }
     } else {
         node->state = FIPS_NODE_FAILED;
         post(node, FIPS_EVENT_STOPPED, EIO);
@@ -579,11 +605,13 @@ int fips_node_peer_add(fips_node *node, const char *npub, unsigned flags)
     if (self) return EINVAL;
     fipsd_nostr_runtime *rendezvous = fipsd_assembly_rendezvous(node->assembly);
     if (!rendezvous) return ENOTSUP;
-    /* Under node->mu: an add either precedes a stop or is refused by it. */
+    /* Under node->mu: an add either precedes a stop or is refused by it. A
+     * failed rendezvous (ABI 5) has no actor to follow the peer. */
+    fipsd_nostr_health h;
     nsync_mu_lock(&node->mu);
     int r = ENETDOWN;
     if (!node->stopping && node->state != FIPS_NODE_STOPPING && node->state != FIPS_NODE_STOPPED &&
-        node->state != FIPS_NODE_FAILED)
+        node->state != FIPS_NODE_FAILED && fipsnode_rendezvous(node, &h) != FIPS_RENDEZVOUS_FAILED)
         r = fipsd_nostr_runtime_add_peer(rendezvous, id.pubkey.bytes);
     nsync_mu_unlock(&node->mu);
     return r;
@@ -595,10 +623,11 @@ int fips_node_peer_remove(fips_node *node, const char *npub)
     if (!node || !peer_key(node, npub, &id)) return EINVAL;
     fipsd_nostr_runtime *rendezvous = fipsd_assembly_rendezvous(node->assembly);
     if (!rendezvous) return ENOTSUP;
+    fipsd_nostr_health h;
     nsync_mu_lock(&node->mu);
     int r = 0;
     if (!node->stopping && node->state != FIPS_NODE_STOPPING && node->state != FIPS_NODE_STOPPED &&
-        node->state != FIPS_NODE_FAILED)
+        node->state != FIPS_NODE_FAILED && fipsnode_rendezvous(node, &h) != FIPS_RENDEZVOUS_FAILED)
         r = fipsd_nostr_runtime_remove_peer(rendezvous, id.pubkey.bytes);
     nsync_mu_unlock(&node->mu);
     return r;

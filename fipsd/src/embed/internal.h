@@ -7,6 +7,7 @@
 #include "assembly.h"
 #include "log.h"
 #include <fips/identity/mod.h>
+#include "nostr/runtime.h"
 #include "select.h"
 #include <nsync.h>
 #include <pthread.h>
@@ -88,6 +89,9 @@ struct fips_node {
     int start_result;
     pthread_t thread;
     fips_listener *listeners;
+    /* The rendezvous health last reported by FIPS_EVENT_RENDEZVOUS (ABI 5). */
+    fips_rendezvous_state rendezvous_seen;
+    bool advert_seen;
 
     fips_log_fn log_fn;
     void *log_ctx;
@@ -122,6 +126,9 @@ void fipsnode_learn_identity(fips_node *node);
 /* stream.c: after the runtime stopped; frees every listener left. */
 void fipsnode_listeners_free(fips_node *node);
 fipsd_runtime *fipsnode_running_runtime(fips_node *node);
+/* status.c: the Nostr rendezvous's health as the API names it (ABI 5);
+ * FIPS_RENDEZVOUS_NONE, with *out zeroed, when the node has none. */
+fips_rendezvous_state fipsnode_rendezvous(fips_node *node, fipsd_nostr_health *out);
 
 /* Test seams, compiled into the seam test's own copy of these sources only
  * (FIPSNODE_TEST_SEAMS; never libfipsnode):

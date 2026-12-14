@@ -10,7 +10,8 @@
  *         the state as a level: RUNNING from a start whose transport binds,
  *         DEGRADED while it cannot, then RUNNING with FIPS_EVENT_STATE;
  *         the runtime-peer calls' arguments and ENOTSUP without a Nostr
- *         rendezvous; fips_node_peer_connect's contract (ABI 4).
+ *         rendezvous, and its health NONE (ABI 5); fips_node_peer_connect's
+ *         contract (ABI 4).
  *   pair  two nodes in two processes over UDP 127.0.0.1: the child dials
  *         the parent; the parent learns the child's npub from its PEER_UP
  *         event, checks the peer status, connects by npub and exchanges
@@ -301,6 +302,13 @@ static void scenario_api(void)
     CHECK(fips_node_peer_add(n, NULL, 0) == EINVAL && fips_node_peer_remove(n, NULL) == EINVAL);
     CHECK(fips_node_peer_add(n, "npub1notvalid", 0) == EINVAL && fips_node_peer_remove(n, "npub1notvalid") == EINVAL);
     CHECK(fips_node_peer_add(n, npub2, 1) == EINVAL && fips_node_peer_add(n, npub1, 0) == EINVAL);
+    /* No rendezvous, no rendezvous health (ABI 5). */
+    {
+        fips_node_status none;
+        OK(fips_node_status_get(n, &none));
+        CHECK(none.rendezvous == FIPS_RENDEZVOUS_NONE && !none.relays && !none.relays_usable &&
+              !none.relays_live && !none.advert_published);
+    }
     /* fips_node_peer_connect (ABI 4): refusals dial nothing (the dial itself:
      * scenario_connect). */
     CHECK(fips_node_peer_connect(NULL, npub2, "udp", "127.0.0.1:9", 0, &outcome) == EINVAL);
