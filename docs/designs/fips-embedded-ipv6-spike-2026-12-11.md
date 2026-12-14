@@ -816,6 +816,48 @@ within 2.5 s, so the RTO is lwIP's estimate again.
 Mixed interop at 35% loss (4 KiB) on Linux: base aborted at connect in 4 runs of 6. With the change, 8 of 8 connected,
 in 3.8 to 16.9 s; five of them took longer than the old 6.75 s.
 
+## The back-pressure test's lone retransmission (wave 38, nostrc-xxptg)
+
+**The report.** In wave 37, `FipsdUstackBackpressureTest` failed its zero-retransmission check once in 78 Windows
+runs (Debug, `ctest -R ^FipsdUstack -j2 --repeat until-fail:3`). Its counts were lost because stdout was fully
+buffered at the abort.
+
+**What the test now says.** stdout is unbuffered. A summary line gives the streams' and the warm-up's RTOs, tail loss
+probes, RACK resends, partial ACKs, D-SACKs, undos and out-of-window ACKs. A counting-only drop seam (it drops
+nothing) splits retransmissions into SYNs, bare FINs and data, and each connect is timed. A recurrence will say
+which it was.
+
+**Ruled out.**
+- *A drop in the process.* The path between the two nodes parks rather than drops at every bounded queue:
+  `fipsd_ipv6_pipe_write` waits for room, the shim's delivery waits on its queue, and the shims refused nothing (the
+  test checks it). Only a timer can retransmit here.
+- *A SYN sent before its session.* That SYN would wait in the node's pending queue past lwIP's 1 s initial RTO. Over
+  300 runs on Windows Debug under load (3 tests at once plus FipsdUstackTest), warm-up connects took 2 ms (median)
+  and at most 6 ms; stream connects at most 21 ms.
+- *This wave's probes.* The first RACK-TLP build (10 ms PTO floor) produced exactly this failure: a probe on the
+  warm-up stream in one of three `-j2` repeats on Windows. The 200 ms floor removed it (see above).
+
+**Counts (Windows 11 ARM64, CLANGARM64 Debug).**
+
+| build | runs | failures | retransmissions |
+|---|---|---|---|
+| wave 37 (reported) | 78 under `ctest -j2` | 1 | 1 (kind unknown) |
+| base, 3 at once plus FipsdUstackTest, 100 rounds | 300 | 0 | 0 |
+| base, `ctest -R ^FipsdUstack -E SynBackoff -j2` (only 6 of its 18 tests built in that tree) | 10 | 0 | 0 |
+| wave 38, 3 at once plus FipsdUstackTest, 100 rounds | 300 | 0 | 0 of every kind |
+| wave 38, `ctest -R ^FipsdUstack -j2 --repeat until-fail:3` | 3 | 0 | 0 |
+| wave 38, `ctest -R ^FipsdUstack -E SynBackoff -j2` (all 20) | 10 | 0 | 0 |
+| first RACK-TLP build (10 ms PTO floor), `ctest -R ^FipsdUstack -j2 --repeat until-fail:3` | 3 | 1 | 1 (a probe on the warm-up) |
+
+**Remaining candidate (not reproduced).** The stack fiber handles one `go_select` case per turn (a batch of messages
+or one pipe's packets; `go_select` starts its scan at a random case), then runs lwIP's timers. lwIP's RTO fires two
+500 ms ticks after the last ACK that moved anything. If the stack's thread is descheduled for about half a second
+while ACKs reach a pipe, the first turn afterwards may run the overdue tick before that pipe is read, and declare an
+RTO on an ACK that has already arrived. The tail loss probes have a guard for this (no probe while a pipe has
+packets in); lwIP's RTO does not. 24 runs under CPU starvation on macOS (28 busy loops on 14 cores) did not stall a
+thread that long. A deterministic test would need control over `go_select`'s order and lwIP's tick parity. Without
+evidence the stack loop is unchanged; nostrc-73694 tracks reading queued input before lwIP's timers.
+
 ## Recommended design
 
 ```
