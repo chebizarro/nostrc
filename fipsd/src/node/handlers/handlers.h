@@ -116,7 +116,9 @@ int fipsd_node_handlers_disconnect(fipsd_node_handlers *h, const fips_node_addr 
  * live, no dial, and under multipath the address is held as a path candidate. */
 typedef enum fipsd_peer_connect_outcome {
     FIPSD_PEER_CONNECT_DIALING,   /* a dial started, or one to the peer is under way */
-    FIPSD_PEER_CONNECT_HELD,      /* a session is held, its link not live: not dialled */
+    FIPSD_PEER_CONNECT_HELD,      /* held, its link not live: not dialled (no path to dial,
+                                     or a dial to the peer is already under way) */
+    FIPSD_PEER_CONNECT_REFRESHED, /* held, its link not live: dialled on the address beside it */
     FIPSD_PEER_CONNECT_LIVE,      /* the link is live: not dialled */
     FIPSD_PEER_CONNECT_CANDIDATE, /* live; the address is held as a new path candidate */
     FIPSD_PEER_CONNECT_BAD_PEER,  /* not a peer npub (or the node's own) */

@@ -1234,6 +1234,16 @@ add_dependencies(fipsd_tests fipsd_node_connect_candidate_test)
 add_test(NAME FipsdNodeConnectCandidateTest COMMAND fipsd_node_connect_candidate_test)
 set_tests_properties(FipsdNodeConnectCandidateTest PROPERTIES TIMEOUT 60 LABELS "fips;node;control")
 nostrc_describe_test(FipsdNodeConnectCandidateTest OWNER fipsd TARGETS fipsd_node_connect_candidate_test)
+# nostrc-fz3ea: a control connect to a held peer whose link is not live dials
+# the address beside that link (upstream refreshed: true).
+fipsd_unit_test(fipsd_node_connect_held_test test_node_connect_held.c)
+target_sources(fipsd_node_connect_held_test PRIVATE $<TARGET_OBJECTS:fipsd_provider_hooked>)
+target_compile_definitions(fipsd_node_connect_held_test PRIVATE FIPSD_TEST_HOOKS=1)
+add_dependencies(fipsd_tests fipsd_node_connect_held_test)
+add_test(NAME FipsdNodeConnectHeldTest COMMAND fipsd_node_connect_held_test)
+set_tests_properties(FipsdNodeConnectHeldTest PROPERTIES TIMEOUT 120 LABELS "fips;node;control" ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdNodeConnectHeldTest OWNER fipsd TARGETS fipsd_node_connect_held_test)
+
 # nostrc-zx71h (was n8pt0): a link's farewell reaches the transport before the
 # node closes the connection, and only on a connection still held, so a
 # transport that connects on a miss (BLE) never dials for it.

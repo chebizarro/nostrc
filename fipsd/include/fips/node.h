@@ -279,9 +279,12 @@ FIPS_NODE_API int fips_node_peer_remove(fips_node *node, const char *npub);
  * for a peer already being dialled or linked dials nothing more. `*outcome`
  * (when not NULL) says what was done: */
 typedef enum fips_connect_outcome {
-    FIPS_CONNECT_DIALING = 0,        /* a dial started, or one to the peer was already under way */
+    FIPS_CONNECT_DIALING = 0,        /* a dial started, or one to the peer was already under way;
+                                        for a held peer whose link is not live, a dial on the
+                                        address beside that link (upstream refreshed: true) */
     FIPS_CONNECT_HELD = 1,           /* the node holds a session with the peer whose link is not
-                                        live now: not dialled; its own recovery runs */
+                                        live now, and dialled nothing: the address names no path
+                                        (UDP "nat"), or a dial to the peer is already under way */
     FIPS_CONNECT_PEER_LIVE = 2,      /* the peer's link is live: not dialled */
     FIPS_CONNECT_PATH_CANDIDATE = 3  /* live, and with multipath (node.path) the address is new to
                                         the link: held as a path candidate, which the path layer probes */
