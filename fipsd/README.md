@@ -419,12 +419,47 @@ completion port (`libgo/fiber/README.md`, "Windows").
 1. Packages (from an MSYS2 CLANGARM64 shell):
 
    ```sh
-   pacman -S --needed git mingw-w64-clang-aarch64-{cmake,ninja,pkgconf,openssl,libsodium,jansson,libyaml,nsync,libwebsockets,curl,glib2,libsoup3,python,ncurses}
+   pacman -S --needed git mingw-w64-clang-aarch64-{cmake,ninja,pkgconf,openssl,libsodium,jansson,libyaml,nsync,libwebsockets,curl,glib2,python,ncurses}
    ```
 
    `glib2` is needed because `src/nostr/events.c` includes `glib.h` and the
    top-level test tree configures against it; `ncurses` (optional) builds
    `fipstop`.
+
+   `libsoup-3.0` is optional and test-only on both POSIX and Windows. It
+   enables the local WebSocket relay fixtures for the shared/static libfipsnode
+   rendezvous, Nostr runtime, traversal, and (on POSIX) advert tests. CMake
+   lists the skipped tests when pkg-config cannot find it. On POSIX use the
+   libsoup 3 development package (for example, `libsoup-3.0-dev` on Ubuntu).
+   On an owned Windows installation use `mingw-w64-clang-aarch64-libsoup3`.
+
+   On a shared Windows machine, download and extract into a new private
+   directory from CLANGARM64, without installing into MSYS2. Copying the
+   installed-package records lets pacman download only missing dependencies.
+
+   ```sh
+   (
+     set -e
+     deps="$HOME/fips-test-deps"
+     mkdir "$deps"
+     mkdir "$deps/db" "$deps/cache"
+     cp -a /var/lib/pacman/local "$deps/db/"
+     pacman --dbpath "$deps/db" --cachedir "$deps/cache" \
+       --logfile "$deps/pacman.log" -Syw --noconfirm mingw-w64-clang-aarch64-libsoup3
+     for pkg in "$deps"/cache/*.pkg.tar.zst; do
+       bsdtar -xf "$pkg" -C "$deps" clangarm64
+     done
+   )
+   prefix="$HOME/fips-test-deps/clangarm64"
+   export PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$prefix/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+   export PATH="$prefix/bin:$PATH"
+   pkg-config --modversion libsoup-3.0
+   pkg-config --variable=prefix libsoup-3.0
+   ```
+
+   Configure in a fresh build directory, then build and run CTest in the
+   same shell so the fixture DLLs stay on `PATH`. Remove the private directory
+   when finished.
 
 2. libsecp256k1 (no MSYS2 package), installed into the environment prefix:
 
@@ -467,7 +502,7 @@ completion port (`libgo/fiber/README.md`, "Windows").
    `PATH`):
 
    ```sh
-   ctest --test-dir build -R '^Go|^FipsCore|^FipsDiff|^Fipsd|^FipsTop' --timeout 300
+   ctest --test-dir build -R '^Go|^FipsCore|^FipsDiff|^Fipsd|^FipsNode|^FipsTop' --timeout 300
    ```
 
    `tests/windows.cmake` lists the Windows subset (same names, labels and
