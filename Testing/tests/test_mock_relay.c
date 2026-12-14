@@ -11,6 +11,7 @@
  * - Statistics tracking
  */
 
+#include "../../libnostr/tests/test_mode_env.h"
 #include "nostr/testing/mock_relay.h"
 #include "nostr-relay.h"
 #include "nostr-subscription.h"
@@ -102,7 +103,7 @@ static void test_mock_relay_free_null(void) {
 }
 
 static void test_mock_relay_attach_detach(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    ASSERT_EQ(test_mode_set(true), 0);
 
     NostrMockRelay *mock = nostr_mock_relay_new(NULL);
     ASSERT_NOT_NULL(mock);
@@ -291,7 +292,7 @@ static void test_mock_relay_clear_published(void) {
 /* === Response Injection Tests === */
 
 static void test_mock_relay_inject_notice(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    ASSERT_EQ(test_mode_set(true), 0);
 
     NostrMockRelay *mock = nostr_mock_relay_new(NULL);
     ASSERT_NOT_NULL(mock);
@@ -315,7 +316,7 @@ static void test_mock_relay_inject_notice(void) {
 }
 
 static void test_mock_relay_inject_ok(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    ASSERT_EQ(test_mode_set(true), 0);
 
     NostrMockRelay *mock = nostr_mock_relay_new(NULL);
     ASSERT_NOT_NULL(mock);
@@ -342,7 +343,7 @@ static void test_mock_relay_inject_ok(void) {
 }
 
 static void test_mock_relay_inject_eose(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    ASSERT_EQ(test_mode_set(true), 0);
 
     NostrMockRelay *mock = nostr_mock_relay_new(NULL);
     ASSERT_NOT_NULL(mock);
@@ -365,7 +366,7 @@ static void test_mock_relay_inject_eose(void) {
 }
 
 static void test_mock_relay_inject_closed(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    ASSERT_EQ(test_mode_set(true), 0);
 
     NostrMockRelay *mock = nostr_mock_relay_new(NULL);
     ASSERT_NOT_NULL(mock);
@@ -388,7 +389,7 @@ static void test_mock_relay_inject_closed(void) {
 }
 
 static void test_mock_relay_inject_auth(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    ASSERT_EQ(test_mode_set(true), 0);
 
     NostrMockRelay *mock = nostr_mock_relay_new(NULL);
     ASSERT_NOT_NULL(mock);
@@ -411,7 +412,7 @@ static void test_mock_relay_inject_auth(void) {
 }
 
 static void test_mock_relay_inject_event(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    ASSERT_EQ(test_mode_set(true), 0);
 
     NostrMockRelay *mock = nostr_mock_relay_new(NULL);
     ASSERT_NOT_NULL(mock);
@@ -473,7 +474,7 @@ static void test_mock_relay_config_default(void) {
 /* === Integration Tests === */
 
 static void test_mock_relay_full_lifecycle(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    ASSERT_EQ(test_mode_set(true), 0);
 
     /* Create mock with custom config */
     NostrMockRelayConfig config = nostr_mock_relay_config_default();

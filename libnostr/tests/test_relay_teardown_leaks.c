@@ -48,15 +48,14 @@
  * Leaks themselves are visible to LeakSanitizer only (the Linux ASAN build:
  * groundhog-ci.yml's groundhog-sanitizers job runs this test); without it the
  * counters and white-box checks still pin the order and the release. */
-#include <arpa/inet.h>
+#include "test_socket.h"
+#include "test_mode_env.h"
 #include <errno.h>
-#include <netinet/in.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include <libwebsockets.h>
@@ -199,25 +198,25 @@ static void server_stop(void) {
 /* Nothing accepts: the kernel's listen backlog completes the TCP handshake
  * and the client's upgrade request waits there, unanswered. */
 static struct {
-    int fd;
+    TestSocket fd;
     int port;
 } mute;
 
 static void mute_start(void) {
     mute.fd = socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(mute.fd >= 0);
+    CHECK(mute.fd != TEST_SOCKET_INVALID);
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     CHECK(bind(mute.fd, (struct sockaddr *)&addr, sizeof addr) == 0);
     CHECK(listen(mute.fd, 4) == 0);
-    socklen_t len = sizeof addr;
+    TestSocklen len = sizeof addr;
     CHECK(getsockname(mute.fd, (struct sockaddr *)&addr, &len) == 0);
     mute.port = ntohs(addr.sin_port);
 }
 
 static void mute_stop(void) {
-    close(mute.fd);
+    test_socket_close(mute.fd);
 }
 
 /* ---- helpers ---------------------------------------------------------------------- */
@@ -912,7 +911,8 @@ static void test_client_context_uses_private_log_cx(void) {
 }
 
 int main(void) {
-    unsetenv("NOSTR_TEST_MODE"); /* the real network path */
+    CHECK(test_mode_set(false) == 0); /* the real network path */
+    CHECK(test_socket_init() == 0);
     lws_set_log_level(LLL_ERR, NULL);
     server_start();
 
@@ -937,6 +937,7 @@ int main(void) {
     test_close_answers_writes_when_not_connected();
 
     server_stop();
+    test_socket_cleanup();
 
     puts("test_relay_teardown_leaks: OK");
     return 0;

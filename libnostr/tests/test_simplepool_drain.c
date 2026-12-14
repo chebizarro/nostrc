@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "test_mode_env.h"
 #include "channel.h"
 #include "select.h"
 #include "nostr-simple-pool.h"
@@ -552,7 +553,7 @@ static void test_query(int selection) {
     o.pool->relay_count = 1;
     const char *urls[] = {"wss://chqxa.invalid"};
     NostrFilter filter = {0};
-    setenv("NOSTR_SIMPLE_POOL_ONESHOT", "1", 1);
+    assert(test_env_set("NOSTR_SIMPLE_POOL_ONESHOT", "1") == 0);
     query_selection = selection;
     nostr_simple_pool_query_single(o.pool, urls, 1, filter);
     query_selection = -1;
@@ -562,8 +563,8 @@ static void test_query(int selection) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    setenv("NOSTR_TEST_MODE", "1", 1);
-    setenv("NOSTR_SUB_EVENTS_CAP", "1024", 1);
+    assert(test_mode_set(true) == 0);
+    assert(test_env_set("NOSTR_SUB_EVENTS_CAP", "1024") == 0);
     if (strcmp(argv[1], "budget") == 0) test_budget();
     else if (strcmp(argv[1], "batch") == 0) test_batch();
     else if (strcmp(argv[1], "queue-full") == 0) test_full_queue();

@@ -21,7 +21,6 @@
  *   pool-blocked  blocked: yields one REQ per connection over N reconnects
  *   pool-backoff  rate-limited: reissued after the ladder delay
  */
-#include <netinet/in.h>
 #include <errno.h>
 #include <nostr/testing/relay_control.h>
 #include <pthread.h>
@@ -29,9 +28,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "test_mode_env.h"
 #include <libwebsockets.h>
 #ifndef LWS_PROTOCOL_LIST_TERM
 #define LWS_PROTOCOL_LIST_TERM { .name = NULL, .callback = NULL }
@@ -306,19 +306,6 @@ static void *service(void *unused) {
     return NULL;
 }
 
-static int free_port(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(fd >= 0);
-    struct sockaddr_in addr = {0};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    CHECK(bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
-    socklen_t len = sizeof(addr);
-    CHECK(getsockname(fd, (struct sockaddr *)&addr, &len) == 0);
-    close(fd);
-    return ntohs(addr.sin_port);
-}
-
 static void fixture_start(ReqPolicy policy, bool accept) {
     atomic_store(&fx.policy, (int)policy);
     atomic_store(&fx.accept_auth, accept);
@@ -334,16 +321,19 @@ static void fixture_start(ReqPolicy policy, bool accept) {
     atomic_store(&fx.auths_valid, 0);
     atomic_store(&fx.auth_as_event, 0);
     fx.active = NULL;
-    fx.port = free_port();
-    snprintf(fx.url, sizeof(fx.url), "ws://127.0.0.1:%d", fx.port);
     struct lws_context_creation_info info = {0};
-    info.port = fx.port;
+    info.port = 0;
     info.iface = "127.0.0.1";
     info.protocols = protocols;
     info.gid = -1;
     info.uid = -1;
     fx.ctx = lws_create_context(&info);
     CHECK(fx.ctx);
+    struct lws_vhost *vhost = lws_get_vhost_by_name(fx.ctx, "default");
+    CHECK(vhost);
+    fx.port = lws_get_vhost_listen_port(vhost);
+    CHECK(fx.port > 0);
+    snprintf(fx.url, sizeof(fx.url), "ws://127.0.0.1:%d", fx.port);
     atomic_store(&fx.running, true);
     CHECK(pthread_create(&fx.thread, NULL, service, NULL) == 0);
 }
@@ -1418,7 +1408,7 @@ static void test_publish_cancel_race(void) {
 }
 
 int main(int argc, char **argv) {
-    unsetenv("NOSTR_TEST_MODE");
+    CHECK(test_mode_set(false) == 0);
     lws_set_log_level(LLL_ERR, NULL);
     pthread_mutex_init(&obs.mu, NULL);
     pthread_cond_init(&obs.cv, NULL);

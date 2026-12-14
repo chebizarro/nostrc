@@ -8,6 +8,7 @@
 #include <string.h>
 #include <nsync_mu_wait.h>
 #include <nsync_time.h>
+#include "test_mode_env.h"
 #include "nostr-subscription.h"
 #include "subscription-private.h"
 #include "relay-private.h"
@@ -93,7 +94,7 @@ static void check(bool refire, int retirement) {
     free(id); nostr_relay_unref(relay);
 }
 int main(void) {
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    assert(test_mode_set(true) == 0);
     for (int refire = 0; refire < 2; refire++)
         for (int retirement = 0; retirement < 3; retirement++) check(refire, retirement);
     return 0;

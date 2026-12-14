@@ -19,6 +19,7 @@
  *      cleanly within the caller-supplied deadline.
  */
 
+#include "../../libnostr/tests/test_socket.h"
 #include "nostr/testing/mock_relay_server.h"
 #include "nostr/nip46/nip46_client.h"
 #include "nostr/nip46/nip46_bunker.h"
@@ -34,8 +35,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-#include <sys/socket.h>
+#ifndef _WIN32
 #include <netdb.h>
+#endif
 
 /* Deterministic keys — user's signer identity. */
 static const char SIGNER_SK[] =
@@ -284,6 +286,11 @@ int main(void) {
         fprintf(stderr, "could not start mock relay\n");
         return 1;
     }
+    if (test_socket_init() != 0) {
+        fprintf(stderr, "could not initialize sockets\n");
+        nostr_mock_server_free(g_mock);
+        return 1;
+    }
     g_mock_url = nostr_mock_server_get_url(g_mock);
     fprintf(stderr, "test suite: mock relay URL = %s\n", g_mock_url);
     /* Wait until the mock relay's TCP listener is actually accepting: a bare
@@ -298,10 +305,10 @@ int main(void) {
             snprintf(port_buf, sizeof(port_buf), "%u",
                      (unsigned)nostr_mock_server_get_port(g_mock));
             if (getaddrinfo("127.0.0.1", port_buf, &hints, &res) == 0 && res) {
-                int probe = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-                int ok = (probe >= 0 &&
-                          connect(probe, res->ai_addr, res->ai_addrlen) == 0);
-                if (probe >= 0) close(probe);
+                TestSocket probe = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+                int ok = (probe != TEST_SOCKET_INVALID &&
+                          connect(probe, res->ai_addr, (TestSocklen)res->ai_addrlen) == 0);
+                if (probe != TEST_SOCKET_INVALID) test_socket_close(probe);
                 freeaddrinfo(res);
                 if (ok) break;
             }
@@ -322,5 +329,6 @@ int main(void) {
     RUN(test_qr_timeout_over_socket);
     printf("\nResults: %d/%d passed\n", passed, total);
     nostr_mock_server_free(g_mock);
+    test_socket_cleanup();
     return rc;
 }

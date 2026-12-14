@@ -323,11 +323,18 @@ target_link_directories(test_nip46_qr_socket PRIVATE
     ${LWS_LIBRARY_DIRS}
 )
 
+if(WIN32)
+    target_link_libraries(test_nip46_qr_socket PRIVATE ws2_32)
+endif()
 add_test(NAME Nip46QRSocket COMMAND test_nip46_qr_socket)
 set_tests_properties(Nip46QRSocket PROPERTIES
     TIMEOUT 90
     LABELS "nip46;signer;integration;socket"
 )
+if(WIN32)
+    set_property(TEST Nip46MockRelay Nip46QRSocket APPEND PROPERTY ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:nostr_json>")
+endif()
 
 # ============================================================================
 # Install Rules

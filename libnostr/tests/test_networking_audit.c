@@ -10,9 +10,14 @@
  * inspection: they depend on resource exhaustion/service-loop failure that is
  * not deterministic enough for a unit test in this suite.
  */
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+#include "test_mode_env.h"
 
 #include "nostr-connection.h"
 #include "nostr-relay.h"
@@ -28,7 +33,7 @@ static void clear_error(Error **err) {
 }
 
 static void test_relay_connect_error_path_discards_connection(void) {
-    assert(setenv("NOSTR_TEST_MODE", "1", 1) == 0);
+    assert(test_mode_set(true) == 0);
 
     Error *err = NULL;
     NostrRelay *relay = nostr_relay_new(NULL, "wss://audit.invalid", &err);
@@ -52,12 +57,12 @@ static void test_relay_connect_error_path_discards_connection(void) {
     clear_error(&err);
 
     nostr_relay_free(relay);
-    unsetenv("NOSTR_TEST_MODE");
+    assert(test_mode_set(false) == 0);
     printf("  [ok] relay connect error path discards connection\n");
 }
 
 static void test_write_message_allows_null_error_out(void) {
-    assert(setenv("NOSTR_TEST_MODE", "1", 1) == 0);
+    assert(test_mode_set(true) == 0);
 
     NostrConnection *conn = nostr_connection_new("wss://audit.invalid");
     assert(conn != NULL);
@@ -74,7 +79,7 @@ static void test_write_message_allows_null_error_out(void) {
     /* Guarded invalid-argument path with err == NULL must also not crash. */
     nostr_connection_write_message(NULL, NULL, "[]", NULL);
 
-    unsetenv("NOSTR_TEST_MODE");
+    assert(test_mode_set(false) == 0);
     printf("  [ok] write_message tolerates NULL err out\n");
 }
 

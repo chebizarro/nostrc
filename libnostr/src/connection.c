@@ -55,7 +55,7 @@ static void conn_mark_rx_gap_locked(NostrConnection *conn, NostrConnectionPrivat
     if (conn->recv_channel) go_channel_close(conn->recv_channel);
 }
 
-/* Keep the existing read deadline independent from the flow-control timer. */
+/* Arm the read deadline only while the consumer allows socket reads. */
 static void conn_arm_read_check(struct lws *wsi, NostrConnectionPrivate *priv) {
     uint64_t delay = 30000000;
     int64_t timeout = nostr_limit_ws_read_timeout_seconds();
@@ -85,9 +85,10 @@ static void conn_apply_rx_flow_locked(NostrConnection *conn, NostrConnectionPriv
     }
     priv->rx_paused = pause;
     if (pause) {
-        lws_set_timer_usecs(wsi, NOSTR_RX_PAUSE_MS * 1000U);
+        lws_set_timer_usecs(wsi, LWS_SET_TIMER_USEC_CANCEL);
         nostr_metric_counter_add("ws_rx_pauses", 1);
     } else {
+        priv->last_rx_ns = (uint64_t)lws_now_usecs();
         conn_arm_read_check(wsi, priv);
         nostr_metric_counter_add("ws_rx_resumes", 1);
     }
@@ -100,28 +101,33 @@ static void conn_apply_rx_flow_locked(NostrConnection *conn, NostrConnectionPriv
  * conn->recv_channel to NULL under the same mutex (relay.c) before they
  * release it, so once detached no frame can join it: what
  * nostr_connection_recv_channel_free() drains then is everything that will
- * ever be queued there, and nothing is left to leak.  (It used to take a
- * channel ref under the mutex and send after dropping it; a frame sent after
- * the owner's detach was never freed.)
+ * ever be queued there.
  *
- * Lock order: priv->mutex, then the channel's own.  try_send never blocks,
- * and nothing takes priv->mutex while holding a channel lock.  Non-blocking:
- * the LWS service thread serves every connection. Pause managed sockets at
- * capacity; if a frame still cannot be queued, fence the gapped stream.
+ * LWS 4.5.8's client block parser may deliver the rest of its current input
+ * after disabling new reads. Keep those frames in order until the reader
+ * makes room. This FIFO holds in-flight input only: flow control gates the
+ * next read, and the shared service loop never waits for the consumer.
  *
- * Returns 0 when queued, 1 when the channel stayed full, -1 when it is
- * detached or closed.  The caller frees msg unless it was queued. */
+ * Returns 0 on ownership transfer, 1 on unmanaged overflow, -1 when detached
+ * or closed. Lock order is priv->mutex, then the channel lock. */
 static int recv_channel_enqueue(NostrConnection *conn, NostrConnectionPrivate *priv,
                                 struct lws *wsi, WebSocketMessage *msg) {
     int rc = -1;
     nsync_mu_lock(&priv->mutex);
     GoChannel *chan = conn->recv_channel;
     if (chan && chan->magic == GO_CHANNEL_MAGIC && !go_channel_is_closed(chan)) {
-        rc = go_channel_try_send(chan, msg) == 0 ? 0 : 1;
+        rc = !priv->rx_pending_head && go_channel_try_send(chan, msg) == 0 ? 0 : 1;
+        if (rc == 1 && priv->rx_managed) {
+            msg->rx_next = NULL;
+            if (priv->rx_pending_tail) priv->rx_pending_tail->rx_next = msg;
+            else priv->rx_pending_head = msg;
+            priv->rx_pending_tail = msg;
+            rc = 0;
+        }
         if (rc == 1) {
             conn_mark_rx_gap_locked(conn, priv);
         } else if (priv->rx_managed) {
-            if (go_channel_get_depth(chan) >= chan->capacity)
+            if (priv->rx_pending_head || go_channel_get_depth(chan) >= chan->capacity)
                 priv->rx_queue_blocked = true;
             conn_apply_rx_flow_locked(conn, priv, wsi, false);
         }
@@ -216,13 +222,14 @@ static void conn_wsi_gone(NostrConnection *conn, struct lws *wsi) {
     /* Reset reassembly state to prevent stale partial data from
      * being prepended to the first message on reconnect. */
     priv->rx_reassembly_len = 0;
-    if (conn->recv_channel) {
+    if (conn->recv_channel && !priv->rx_pending_head) {
         recv_chan = conn->recv_channel;
         go_channel_ref(recv_chan);
     }
     nsync_mu_unlock(&priv->mutex);
-    /* Wake the relay reader after it drains queued EVENT/EOSE frames.
-     * Otherwise a remote close leaves it blocked and no re-REQ occurs. */
+    /* If in-flight input remains, the reader closes the channel after moving
+     * the last staged frame into it. Otherwise close now so it observes EOF
+     * after reading the queued EVENT/EOSE frames. */
     if (recv_chan) {
         go_channel_close(recv_chan);
         go_channel_unref(recv_chan);
@@ -607,15 +614,9 @@ queue_message:;
             break;
         }
         if (priv->rx_paused) {
-            if (priv->rx_queue_blocked || priv->rx_delivery_blocked) {
-                conn_mark_rx_gap_locked(conn, priv);
-                nsync_mu_unlock(&priv->mutex);
-                nostr_metric_counter_add("ws_rx_pause_expired", 1);
-                nostr_rl_log(NLOG_WARN, "ws", "receive pause expired; closing stream");
-                priv_unref(priv);
-                return -1;
-            }
-            conn_apply_rx_flow_locked(conn, priv, wsi, false);
+            nsync_mu_unlock(&priv->mutex);
+            priv_unref(priv);
+            break;
         }
         bool gap = atomic_load(&priv->recv_overflow);
         nsync_mu_unlock(&priv->mutex);
@@ -1694,7 +1695,15 @@ void nostr_connection_close(NostrConnection *conn) {
          * forever).  (libnostr-idle-writable-busy-poll-20260817) */
         nsync_mu_lock(&conn->priv->mutex);
         conn_set_writable_pending_locked(conn->priv, 0);
+        WebSocketMessage *pending = priv->rx_pending_head;
+        priv->rx_pending_head = priv->rx_pending_tail = NULL;
         nsync_mu_unlock(&conn->priv->mutex);
+        while (pending) {
+            WebSocketMessage *next = pending->rx_next;
+            free(pending->data);
+            free(pending);
+            pending = next;
+        }
 
         /* Keep the owner's private-state reference until the service thread
          * has detached and requested actual WSI shutdown. This also lets a
@@ -1902,9 +1911,23 @@ void nostr_connection_read_message(NostrConnection *conn, GoContext *ctx, char *
 
     NostrConnectionPrivate *priv = conn->priv;
     nsync_mu_lock(&priv->mutex);
-    bool drained = priv->rx_queue_blocked && conn->recv_channel == recv_chan &&
-                   go_channel_get_depth(recv_chan) <= recv_chan->capacity / 2;
-    if (drained) priv->rx_queue_blocked = false;
+    bool drained = false;
+    if (conn->recv_channel == recv_chan && !go_channel_is_closed(recv_chan)) {
+        while (priv->rx_pending_head) {
+            WebSocketMessage *pending = priv->rx_pending_head;
+            /* The consumer may free pending immediately after the send. */
+            WebSocketMessage *next = pending->rx_next;
+            if (go_channel_try_send(recv_chan, pending) != 0) break;
+            priv->rx_pending_head = next;
+            if (!next) {
+                priv->rx_pending_tail = NULL;
+                if (!priv->wsi) go_channel_close(recv_chan);
+            }
+        }
+        drained = priv->rx_queue_blocked && !priv->rx_pending_head &&
+                  go_channel_get_depth(recv_chan) <= recv_chan->capacity / 2;
+        if (drained) priv->rx_queue_blocked = false;
+    }
     nsync_mu_unlock(&priv->mutex);
     if (drained) conn_schedule_rx_flow(priv);
     if (atomic_load(&priv->recv_overflow)) {

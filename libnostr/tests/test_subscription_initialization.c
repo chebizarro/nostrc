@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
+#include "test_mode_env.h"
 #include "nostr-subscription.h"
 #include "subscription-private.h"
 
@@ -40,7 +41,7 @@ static void assert_ordered_defaults(NostrSubscription *sub) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    setenv("NOSTR_TEST_MODE", "1", 1);
+    assert(test_mode_set(true) == 0);
     Error *err = NULL;
     GoContext *ctx = go_context_background();
     NostrRelay *relay = nostr_relay_new(ctx, "wss://subscription-init.invalid", &err);
