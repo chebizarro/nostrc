@@ -8,6 +8,7 @@
 #include "host_os.h"
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <limits.h>
 #include <stdio.h>
 #include <nostr-simple-pool.h>
@@ -121,6 +122,8 @@ struct fipsd_nostr_runtime {
     char query_peer[65];
     uint64_t query_eose, query_expected, query_deadline;
     bool query_any;
+    bool query_retried; /* sent again after a cap's CLOSED: a second one fails it */
+    uint64_t query_retry_at; /* rate-limited: the refetch for query_peer is sent again then */
     uint64_t forged_adverts;
     NostrEvent *query_best;
     Ticker *ticker;
@@ -132,6 +135,17 @@ struct fipsd_nostr_runtime {
     bool admit_ready;
     uint8_t (*admitted)[32];
     size_t admitted_count, admitted_cap;
+    /* Host-visible health (nostrc-edu77): recomputed by the actor after each
+     * event it handles; the published copy is read under health_mu. */
+    GoContext *host_context;  /* the host runtime's: its shutdown cancels it before stop() */
+    atomic_bool stopping;     /* stop() began: leaving the loop is no error */
+    bool probed;              /* startup's NIP-11 round is done */
+    bool failed;              /* startup failed, or the actor stopped on an error */
+    bool advert_acked;        /* a relay accepted (OK) the current local advert */
+    pthread_mutex_t health_mu;
+    bool health_ready;
+    fipsd_nostr_health health;
+    GoChannel *health_changed;
 };
 static uint64_t clock_ms(clockid_t clock)
 {
@@ -278,14 +292,20 @@ static bool nip(const RelayInformationDocument *doc, int n)
 /* Every REQ fipsd sends carries one filter: traversal (21059 #p), the advert
  * REQ and its replacement (37195 #d), and the one-result refetch. */
 #define FILTERS_PER_REQ 1
-bool fipsd_nostr_relay_capable(const RelayInformationDocument *doc, bool signals)
+/* The REQs a relay carries at once on its one connection (nostrc-iyyk8):
+ * traversal on a signal relay; on an advert relay the advert REQ and the
+ * one-result refetch, which shares the connection. The advert REQ's
+ * replacement overlaps only where the cap leaves room (break-before-make
+ * otherwise: resubscribe_adverts, swap_advert_now). */
+static int subscriptions_needed(bool adverts, bool signals) { return (signals ? 1 : 0) + (adverts ? 2 : 0); }
+bool fipsd_nostr_relay_capable(const RelayInformationDocument *doc, bool adverts, bool signals)
 {
-    (void)signals; /* 21059 is NIP-01 ephemeral; NIP-59 is client-side crypto. */
+    /* 21059 is NIP-01 ephemeral; NIP-59 is client-side crypto. */
     if (!doc || !nip(doc, 1) || !nip(doc, 40)) return false;
     const RelayLimitationDocument *l = doc->limitation;
     return !l || ((!l->auth_required || nip(doc, 42)) && !l->payment_required && !l->min_pow_difficulty &&
         (!l->max_filters || l->max_filters >= FILTERS_PER_REQ) &&
-        (!l->max_subscriptions || l->max_subscriptions >= 2));
+        (!l->max_subscriptions || l->max_subscriptions >= subscriptions_needed(adverts, signals)));
 }
 fipsd_nostr_refetch_outcome fipsd_nostr_refetch_decide(bool complete, bool any,
     bool matching, bool valid, bool room, bool cached, uint64_t old, uint64_t next)
@@ -446,6 +466,29 @@ static void close_relay(relay_slot *s)
     close_handle(&s->advert_next); close_handle(&s->advert); close_handle(&s->traversal);
     s->traversal_eose = s->advert_eose = false;
 }
+/* Whether the one-result refetch holds a REQ on relay i: sent there and
+ * not yet past its EOSE (auto-unsubscribed at EOSE). */
+static bool query_open(const fipsd_nostr_runtime *r, size_t i)
+{
+    uint64_t bit = UINT64_C(1) << i;
+    return r->query_source.pool && (r->query_expected & bit) && !(r->query_eose & bit);
+}
+/* The REQs open on relay i's connection, the refetch's included. */
+static int subscriptions_open(const fipsd_nostr_runtime *r, size_t i)
+{
+    const relay_slot *s = &r->relays[i];
+    return !!s->traversal + !!s->advert + !!s->advert_next + (query_open(r, i) ? 1 : 0);
+}
+/* A relay at its subscription cap with a replacement advert REQ in flight:
+ * the replacement takes over at once, break-before-make, as at a cap's
+ * CLOSED (nostrc-da3zw). Its history covers the gap; traversal is untouched.
+ * False when there was no overlap to give up. */
+static bool swap_advert_now(relay_slot *s)
+{
+    if (!s->advert_next) return false;
+    close_handle(&s->advert); s->advert = s->advert_next; s->advert_next = NULL; s->advert_eose = false;
+    return true;
+}
 /* A connected relay's REQs, scoped as upstream's: traversal on the signal
  * (dm) relays, adverts on the advert relays. */
 static bool open_relay(fipsd_nostr_runtime *r, relay_slot *s)
@@ -474,7 +517,9 @@ static bool resubscribe_adverts(fipsd_nostr_runtime *r)
         relay_slot *s = &r->relays[i];
         if (!s->advert) continue; /* not subscribed yet: opens with the current set */
         close_handle(&s->advert_next);
-        int needed = (s->signals ? 1 : 0) + 2;
+        /* The overlap: traversal, the advert REQ, its replacement, and a
+         * refetch the relay still carries. */
+        int needed = (s->signals ? 1 : 0) + 2 + (query_open(r, i) ? 1 : 0);
         if (s->max_subs > 0 && s->max_subs < needed) {
             close_handle(&s->advert); s->advert_eose = false;
             if (!(s->advert = open_handle(r, i, advert_filter(r, NULL, false)))) return false;
@@ -511,7 +556,7 @@ static bool published(fipsd_nostr_runtime *r, relay_slot *s, NostrEvent *event)
     if (event->kind != NOSTR_KIND_FIPS_OVERLAY_ADVERT) {
         if (!ok) FIPSD_WARN("nostr", "publish kind %d refused by %s: %s", event->kind, s->url, why);
     } else if (ok) {
-        s->advert_refused = false; s->advert_at = 0; s->backoff = 1000;
+        s->advert_refused = false; s->advert_at = 0; s->backoff = 1000; r->advert_acked = true;
     } else if (transient_refusal(err, event->id)) {
         /* A dropped socket's reconnect EOSE republishes; do not climb twice. */
         s->advert_at = nostr_relay_is_connected(s->relay) ? ladder(s) : 0;
@@ -540,7 +585,7 @@ static void publish_local(fipsd_nostr_runtime *r, relay_slot *only, bool refresh
     if (changed) {
         if (content) FIPSD_INFO("nostr", "local advert endpoint set changed: %s", content);
         else FIPSD_INFO("nostr", "local advert has no publishable endpoint; the published one ages out by NIP-40 expiration");
-        free(r->advertised); r->advertised = content; content = NULL; only = NULL;
+        free(r->advertised); r->advertised = content; content = NULL; only = NULL; r->advert_acked = false;
         for (size_t i = 0; i < r->relay_count; ++i) r->relays[i].advert_refused = false;
     } else if (refresh) only = NULL;
     free(content);
@@ -583,6 +628,9 @@ static void authenticate(fipsd_nostr_runtime *r, relay_slot *s)
 
 }
 static void finish_query(fipsd_nostr_runtime *, bool);
+static void drop_query(fipsd_nostr_runtime *);
+static void abandon_query_retry(fipsd_nostr_runtime *);
+static void start_query(fipsd_nostr_runtime *, const char *, bool);
 static NostrRelay *create_relay(fipsd_nostr_runtime *r, const char *url)
 {
     Error *err = NULL; NostrRelay *relay = nostr_relay_new(r->cancel.context, url, &err);
@@ -602,6 +650,7 @@ static void retry(fipsd_nostr_runtime *r, relay_slot *s)
      * a fresh relay before releasing the old identity (generation fence).
      * All accepted old EVENTs remain queued; stale control frames are inert. */
     if (r->query_source.pool) finish_query(r, false);
+    abandon_query_retry(r);
     /* Only this relay's handles go; every other relay keeps its REQs. */
     close_relay(s);
     NostrRelay *old = s->relay, *next = create_relay(r, s->url);
@@ -649,7 +698,7 @@ static bool probe(fipsd_nostr_runtime *r, relay_slot *s)
         return true;
     }
     bool retried = s->probing; s->probing = false;
-    s->usable = fipsd_nostr_relay_capable(info, s->signals);
+    s->usable = fipsd_nostr_relay_capable(info, s->adverts, s->signals);
     s->max_subs = info->limitation ? info->limitation->max_subscriptions : 0;
     FIPSD_INFO("nostr", "NIP-11 %s: nip1=%d nip40=%d nip42=%d auth=%d capable=%d", s->url,
         nip(info, 1), nip(info, 40), nip(info, 42), info->limitation ? info->limitation->auth_required : 0, s->usable);
@@ -820,6 +869,22 @@ static void receive_signal(fipsd_nostr_runtime *r, NostrEvent *e)
     }
     awaiting(r); nostr_event_free(e);
 }
+/* A refetch waiting out a relay's rate limit fails with its connection or
+ * the actor: SKIPPED, as any refetch that could not complete. */
+static void abandon_query_retry(fipsd_nostr_runtime *r)
+{
+    if (!r->query_retry_at) return;
+    r->query_retry_at = 0;
+    if (r->driver.refetch_result) r->driver.refetch_result(r->driver.user, r->query_peer, FIPSD_REFETCH_SKIPPED);
+}
+/* The refetch's pool and result go; no outcome is reported. */
+static void drop_query(fipsd_nostr_runtime *r)
+{
+    nostr_simple_pool_set_subscription_callback(r->query_source.pool, NULL, NULL);
+    nostr_simple_pool_stop(r->query_source.pool);
+    nostr_simple_pool_free(r->query_source.pool); r->query_source.pool = NULL;
+    nostr_event_free(r->query_best); r->query_best = NULL; r->query_deadline = 0;
+}
 static void finish_query(fipsd_nostr_runtime *r, bool complete)
 {
     if (!r->query_source.pool) return;
@@ -840,15 +905,12 @@ static void finish_query(fipsd_nostr_runtime *r, bool complete)
     }
     if (outcome == FIPSD_REFETCH_REFRESHED || outcome == FIPSD_REFETCH_EVICTED)
         fipsd_nostr_failure_refresh(&r->failures, r->query_peer);
-    nostr_simple_pool_set_subscription_callback(r->query_source.pool, NULL, NULL);
-    nostr_simple_pool_stop(r->query_source.pool);
-    nostr_simple_pool_free(r->query_source.pool); r->query_source.pool = NULL;
-    nostr_event_free(r->query_best); r->query_best = NULL; r->query_deadline = 0;
+    drop_query(r);
     if (r->driver.refetch_result) r->driver.refetch_result(r->driver.user, r->query_peer, outcome);
 }
-static void start_query(fipsd_nostr_runtime *r, const char *key)
+static void start_query(fipsd_nostr_runtime *r, const char *key, bool retry)
 {
-    if (r->query_source.pool || r->query_serial == UINT_MAX) {
+    if (r->query_source.pool || r->query_retry_at || r->query_serial == UINT_MAX) {
         if (r->driver.refetch_result) r->driver.refetch_result(r->driver.user, key, FIPSD_REFETCH_SKIPPED);
         return;
     }
@@ -862,9 +924,16 @@ static void start_query(fipsd_nostr_runtime *r, const char *key)
         expected |= UINT64_C(1) << i; urls[n++] = r->relays[i].url;
     }
     if (!n) goto skipped;
+    /* Counted against each relay's stated cap (nostrc-iyyk8): an overlapping
+     * replacement advert REQ takes over first; a relay still without room
+     * (the gate admits none such) makes the refetch fail, not overrun it. */
+    for (size_t i = 0; i < r->relay_count; ++i) if (expected & (UINT64_C(1) << i)) {
+        relay_slot *s = &r->relays[i];
+        if (s->max_subs > 0 && subscriptions_open(r, i) + 1 > s->max_subs && !swap_advert_now(s)) goto skipped;
+    }
     NostrSimplePool *pool = nostr_simple_pool_new(); if (!pool) goto skipped;
     r->query_source = (callback_source){r, pool, ++r->query_serial};
-    r->query_eose = 0; r->query_expected = expected; r->query_any = false;
+    r->query_eose = 0; r->query_expected = expected; r->query_any = false; r->query_retried = retry;
     memcpy(r->query_peer, key, 65);
     r->query_deadline = fn_add(mono(), 10000); /* failure deadline, NEVER successful completion */
     nostr_simple_pool_set_auto_unsub_on_eose(pool, true);
@@ -942,7 +1011,31 @@ static void process(fipsd_nostr_runtime *r, message *m)
         } else if (m->kind == EOSE && m->relay < r->relay_count) {
             r->query_eose |= UINT64_C(1) << m->relay;
             if (r->query_eose == r->query_expected) finish_query(r, true);
-        } else if (m->kind == CLOSED) finish_query(r, false);
+        } else if (m->kind == CLOSED) {
+            /* The refetch is sent again once (nostrc-iyyk8, as nostrc-da3zw
+             * recovers its replacement advert REQ):
+             *   "error:" (a cap)   at once, where an overlapping replacement
+             *                      advert REQ takes over to make room;
+             *   "rate-limited:"    not before the relay's backoff deadline
+             *                      (its ladder), which the actor's select
+             *                      waits for.
+             * Any other refusal, a second CLOSED, or a cap with no room to
+             * make fails the refetch. */
+            relay_slot *s = m->relay < r->relay_count ? &r->relays[m->relay] : NULL;
+            bool again = !r->query_retried && s &&
+                nostr_simple_pool_classify_closed(m->reason, NULL) == NOSTR_POOL_RECOVERY_BACKOFF;
+            if (again && !strncmp(m->reason, "rate-limited:", 13)) {
+                r->query_retry_at = ladder(s);
+                FIPSD_WARN("nostr", "CLOSED %s: %s; refetch sent again in %llu ms", s->url, m->reason,
+                    (unsigned long long)(r->query_retry_at - mono()));
+                drop_query(r);
+            } else if (again && swap_advert_now(s)) {
+                FIPSD_WARN("nostr", "CLOSED %s: %s; refetch sent again after its advert REQ swap", s->url, m->reason);
+                char key[65]; memcpy(key, r->query_peer, sizeof key);
+                drop_query(r);
+                start_query(r, key, true);
+            } else finish_query(r, false);
+        }
         return;
     }
     relay_slot *s = m->relay < r->relay_count ? &r->relays[m->relay] : NULL;
@@ -994,7 +1087,7 @@ static void process(fipsd_nostr_runtime *r, message *m)
              * AUTH first: make room. The pool reissues the replacement on its
              * backoff or after AUTH, and its replay covers the advert gap;
              * traversal stays subscribed. */
-            close_handle(&s->advert); s->advert = s->advert_next; s->advert_next = NULL; s->advert_eose = false;
+            (void)swap_advert_now(s);
         } else if (s->advert && m->handle == s->advert->serial) s->advert_eose = false;
         else if (s->traversal && m->handle == s->traversal->serial) s->traversal_eose = false;
         else break; /* a closed handle's */
@@ -1031,7 +1124,7 @@ static void process(fipsd_nostr_runtime *r, message *m)
         }
         break;
     }
-    case REFETCH: start_query(r, m->peer); break;
+    case REFETCH: start_query(r, m->peer, false); break;
     case SEND: case RESEND: send_signal(r, m); break;
     case LOCAL_READY: publish_local(r, NULL, false); break;
     case OVERLAY: {
@@ -1059,10 +1152,36 @@ static void process(fipsd_nostr_runtime *r, message *m)
         else {
             fipsd_nostr_failure_decision decision = fipsd_nostr_failure_record(&r->failures, m->peer, wall());
             if (decision.warn) FIPSD_WARN("nostr", "peer traversal failed; streak=%u", decision.streak);
-            if (decision.crossed_threshold) start_query(r, m->peer);
+            if (decision.crossed_threshold) start_query(r, m->peer, false);
         }
         break;
     }
+}
+/* Whether the actor is asked to leave (the host stops) rather than failing. */
+static bool leaving(fipsd_nostr_runtime *r)
+{ return atomic_load(&r->stopping) || go_context_is_canceled(r->host_context); }
+/* Recompute the health from the relay slots and publish a change: a token
+ * on health_changed for whoever follows it (libfipsnode's notice fiber). */
+static void publish_health(fipsd_nostr_runtime *r)
+{
+    fipsd_nostr_health h = {.state = FIPSD_NOSTR_HEALTH_CONNECTING, .relays = (unsigned)r->relay_count,
+        .advert = r->advert_acked};
+    bool adverts = false, signals = false, advert_live = false, signal_live = false, possible = false;
+    for (size_t i = 0; i < r->relay_count; ++i) {
+        const relay_slot *s = &r->relays[i];
+        adverts |= s->adverts; signals |= s->signals;
+        possible |= s->usable || s->probing;
+        if (!s->usable) continue;
+        ++h.usable;
+        if (s->live) { ++h.live; advert_live |= s->adverts; signal_live |= s->signals; }
+    }
+    if (r->failed || (r->probed && !possible)) h.state = FIPSD_NOSTR_HEALTH_FAILED;
+    else if (h.live && (!adverts || advert_live) && (!signals || signal_live)) h.state = FIPSD_NOSTR_HEALTH_UP;
+    pthread_mutex_lock(&r->health_mu);
+    bool changed = memcmp(&h, &r->health, sizeof h) != 0;
+    if (changed) r->health = h;
+    pthread_mutex_unlock(&r->health_mu);
+    if (changed) (void)go_channel_try_send(r->health_changed, NULL);
 }
 static bool startup(fipsd_nostr_runtime *r)
 {
@@ -1079,7 +1198,7 @@ static bool startup(fipsd_nostr_runtime *r)
         if (!probe(r, s)) return false;
         if (s->usable || s->probing) ++candidates;
     }
-    r->starting = false;
+    r->starting = false; r->probed = true;
     if (!candidates || canceled(r)) return false;
     nostr_simple_pool_start(pool);
     if (!atomic_load(&pool->running)) return false;
@@ -1091,10 +1210,16 @@ static bool startup(fipsd_nostr_runtime *r)
 static void *run(void *user)
 {
     fipsd_nostr_runtime *r = user;
-    if (!startup(r)) FIPSD_ERROR("nostr", "rendezvous startup failed; no compatible relay runtime");
-    else while (!canceled(r)) {
+    bool up = startup(r);
+    if (!up) {
+        FIPSD_ERROR("nostr", "rendezvous startup failed; no compatible relay runtime");
+        if (!leaving(r)) r->failed = true;
+    }
+    publish_health(r);
+    if (up) while (!canceled(r)) {
         uint64_t now = mono(), deadline = UINT64_MAX;
         if (r->query_deadline) deadline = r->query_deadline;
+        if (r->query_retry_at && r->query_retry_at < deadline) deadline = r->query_retry_at;
         for (size_t i = 0; i < r->relay_count; ++i) {
             if (r->relays[i].retry_at && r->relays[i].retry_at < deadline) deadline = r->relays[i].retry_at;
             if (r->relays[i].advert_at && r->relays[i].advert_at < deadline) deadline = r->relays[i].advert_at;
@@ -1137,6 +1262,11 @@ static void *run(void *user)
             if (!canceled(r)) catchup(r, true, SIZE_MAX);
         }
         if (r->query_deadline && r->query_deadline <= now) finish_query(r, false);
+        if (r->query_retry_at && r->query_retry_at <= now && !canceled(r)) {
+            r->query_retry_at = 0;
+            char key[65]; memcpy(key, r->query_peer, sizeof key);
+            start_query(r, key, true);
+        }
         for (size_t i = 0; i < r->relay_count && !canceled(r); ++i) {
             relay_slot *s = &r->relays[i];
             if (s->retry_at && s->retry_at <= now) {
@@ -1150,10 +1280,20 @@ static void *run(void *user)
         }
         /* Reap timed-out reservations, without a periodic relay query. */
         find_session(r->sessions, r->session_cap, ""); find_session(r->outgoing, r->outgoing_cap, ""); awaiting(r);
+        publish_health(r);
     }
+    /* Leaving while the host runs on: the mailbox ran out, or a REQ or a
+     * relay could not be made. The rendezvous is gone for this run. */
+    if (up && !leaving(r)) {
+        FIPSD_ERROR("nostr", "rendezvous runtime stopped on an error; no relay runtime until the node restarts");
+        r->failed = true;
+    }
+    for (size_t i = 0; i < r->relay_count; ++i) r->relays[i].live = false;
+    publish_health(r);
     stop_sweep_timer(r);
     if (r->ticker) { stop_ticker(r->ticker); r->ticker = NULL; }
     if (r->query_source.pool) finish_query(r, false);
+    abandon_query_retry(r);
     if (r->main_source.pool) {
         for (size_t i = 0; i < r->relay_count; ++i) close_relay(&r->relays[i]);
         nostr_simple_pool_stop(r->main_source.pool);
@@ -1176,7 +1316,8 @@ static int start(fipsd_subsystem *sub, fipsd_runtime *host)
     if (!r->identity || r->started) return -1;
     fips_xonly_pubkey key = fips_identity_pubkey(r->identity);
     sodium_bin2hex(r->key, sizeof(r->key), key.bytes, 32);
-    r->cancel = go_context_with_cancel(fipsd_runtime_context(host));
+    r->host_context = fipsd_runtime_context(host);
+    r->cancel = go_context_with_cancel(r->host_context);
     if (!r->cancel.context) return -1;
     if (!fipsd_signal_router_init(&r->router, r->key, mono(), fn_mul1000(r->replay))) return -1;
     r->router_ready = true;
@@ -1191,6 +1332,7 @@ static void stop(fipsd_subsystem *sub, fipsd_runtime *host)
 {
     (void)host; fipsd_nostr_runtime *r = sub->user;
     if (!r->started) return;
+    atomic_store(&r->stopping, true);
     r->cancel.cancel(r->cancel.context);
     pthread_join(r->thread, NULL); r->started = false;
     if (r->driver.stop) r->driver.stop(r->driver.user);
@@ -1248,8 +1390,9 @@ fipsd_nostr_runtime *fipsd_nostr_runtime_create(const fipsd_config *c, const fip
     r->peers = calloc(r->peer_cap, sizeof(*r->peers)); r->sessions = calloc(r->session_cap, sizeof(*r->sessions));
     r->outgoing = calloc(r->outgoing_cap, sizeof(*r->outgoing));
     r->incoming = go_channel_create(4096); r->commands = go_channel_create(64);
-    r->sweep_wake = go_channel_create(1);
+    r->sweep_wake = go_channel_create(1); r->health_changed = go_channel_create(1);
     if (!r->peers || !r->sessions || !r->outgoing || !r->incoming || !r->commands || !r->sweep_wake ||
+        !r->health_changed ||
         fips_identity_init_secp(fipsd_host_os_entropy(), &r->secp) != FIPS_IDENTITY_OK ||
         !fipsd_nostr_failure_init(&r->failures, (size_t)setting(c, "failure_state_max_entries"),
             (uint32_t)setting(c, "failure_streak_threshold"), fn_mul1000(setting(c, "extended_cooldown_secs")),
@@ -1280,6 +1423,9 @@ fipsd_nostr_runtime *fipsd_nostr_runtime_create(const fipsd_config *c, const fip
     r->admitted = r->admitted_cap ? calloc(r->admitted_cap, sizeof *r->admitted) : NULL;
     if ((r->admitted_cap && !r->admitted) || pthread_mutex_init(&r->admit_mu, NULL)) goto fail;
     r->admit_ready = true;
+    if (pthread_mutex_init(&r->health_mu, NULL)) goto fail;
+    r->health_ready = true;
+    r->health = (fipsd_nostr_health){.state = FIPSD_NOSTR_HEALTH_CONNECTING, .relays = (unsigned)r->relay_count};
     if (r->driver.prepare && !r->driver.prepare(r->driver.user, c, r)) goto fail;
     return r;
 fail:
@@ -1302,7 +1448,9 @@ void fipsd_nostr_runtime_destroy(fipsd_nostr_runtime *r)
     }
     fips_identity_destroy_secp(r->secp); fipsd_nostr_failure_clear(&r->failures);
     if (r->sweep_wake) go_channel_unref(r->sweep_wake);
+    if (r->health_changed) go_channel_unref(r->health_changed);
     if (r->admit_ready) pthread_mutex_destroy(&r->admit_mu);
+    if (r->health_ready) pthread_mutex_destroy(&r->health_mu);
     free(r->admitted);
     free(r->peers); free(r->sessions); free(r->outgoing); free(r->app); free(r->advertised); free(r);
 }
@@ -1396,3 +1544,10 @@ bool fipsd_nostr_runtime_resend_signal(fipsd_nostr_runtime *r, const char *key, 
     if (!m || !m->signal) { discard(m); return false; }
     return command(r, m);
 }
+void fipsd_nostr_runtime_health(fipsd_nostr_runtime *r, fipsd_nostr_health *out)
+{
+    pthread_mutex_lock(&r->health_mu);
+    *out = r->health;
+    pthread_mutex_unlock(&r->health_mu);
+}
+GoChannel *fipsd_nostr_runtime_health_changed(fipsd_nostr_runtime *r) { return r ? r->health_changed : NULL; }

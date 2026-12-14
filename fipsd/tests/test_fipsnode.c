@@ -10,7 +10,8 @@
  *         the state as a level: RUNNING from a start whose transport binds,
  *         DEGRADED while it cannot, then RUNNING with FIPS_EVENT_STATE;
  *         the runtime-peer calls' arguments and ENOTSUP without a Nostr
- *         rendezvous; fips_node_peer_connect's contract (ABI 4).
+ *         rendezvous, and its health NONE (ABI 5); fips_node_peer_connect's
+ *         contract (ABI 4).
  *   pair  two nodes in two processes over UDP 127.0.0.1: the child dials
  *         the parent; the parent learns the child's npub from its PEER_UP
  *         event, checks the peer status, connects by npub and exchanges
@@ -23,7 +24,13 @@
  *         (nostrc-zgxad): the parent dials the child by npub, transport and
  *         address with fips_node_peer_connect over UDP, sees its PEER_UP, finds
  *         the peer unconfigured, connects again (live: not dialled) and
- *         exchanges a stream with it; the child checks the npub it accepts. */
+ *         exchanges a stream with it; the child checks the npub it accepts.
+ *   startstop  fips_node_stop() from this thread while fips_node_start() runs
+ *         on another (nostrc-w66or), repeated: the stop follows the start's
+ *         first log record (the sink is synchronous, so the start is under
+ *         way), and every round ends STOPPED with its STOPPED event, the
+ *         runtime thread joined (the seam-driven case is
+ *         FipsNodeStartStopRaceTest). */
 #if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE 1
@@ -34,6 +41,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -294,6 +302,13 @@ static void scenario_api(void)
     CHECK(fips_node_peer_add(n, NULL, 0) == EINVAL && fips_node_peer_remove(n, NULL) == EINVAL);
     CHECK(fips_node_peer_add(n, "npub1notvalid", 0) == EINVAL && fips_node_peer_remove(n, "npub1notvalid") == EINVAL);
     CHECK(fips_node_peer_add(n, npub2, 1) == EINVAL && fips_node_peer_add(n, npub1, 0) == EINVAL);
+    /* No rendezvous, no rendezvous health (ABI 5). */
+    {
+        fips_node_status none;
+        OK(fips_node_status_get(n, &none));
+        CHECK(none.rendezvous == FIPS_RENDEZVOUS_NONE && !none.relays && !none.relays_usable &&
+              !none.relays_live && !none.advert_published);
+    }
     /* fips_node_peer_connect (ABI 4): refusals dial nothing (the dial itself:
      * scenario_connect). */
     CHECK(fips_node_peer_connect(NULL, npub2, "udp", "127.0.0.1:9", 0, &outcome) == EINVAL);
@@ -717,6 +732,62 @@ static void scenario_connect(const char *self)
     puts("libfipsnode connect: ok");
 }
 
+/* ---- startstop (nostrc-w66or) ---- */
+#define STARTSTOP_ROUNDS 40
+static pthread_mutex_t ss_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ss_cv = PTHREAD_COND_INITIALIZER;
+static bool ss_armed, ss_logged;
+static void ss_log(void *ctx, fips_log_level level, const char *module, const char *message)
+{
+    log_record(ctx, level, module, message);
+    pthread_mutex_lock(&ss_mu);
+    if (ss_armed && !ss_logged) { ss_logged = true; pthread_cond_broadcast(&ss_cv); }
+    pthread_mutex_unlock(&ss_mu);
+}
+typedef struct { fips_node *node; int result; } ss_start;
+static void *ss_starter(void *arg)
+{
+    ss_start *s = arg;
+    s->result = fips_node_start(s->node);
+    return NULL;
+}
+static void scenario_startstop(void)
+{
+    for (unsigned i = 0; i < STARTSTOP_ROUNDS; ++i) {
+        fips_node_config *c = config_for(yaml_k1);
+        OK(fips_node_config_set_log(c, ss_log, NULL, FIPS_LOG_DEBUG));
+        fips_node *n = NULL;
+        OK(fips_node_create(c, &n, NULL, 0));
+        fips_node_config_free(c);
+        pthread_mutex_lock(&ss_mu);
+        ss_armed = true; ss_logged = false;
+        pthread_mutex_unlock(&ss_mu);
+        ss_start s = {.node = n, .result = -1};
+        pthread_t t;
+        CHECK(pthread_create(&t, NULL, ss_starter, &s) == 0);
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += WAIT_MS / 1000;
+        pthread_mutex_lock(&ss_mu);
+        int r = 0;
+        while (!ss_logged && r != ETIMEDOUT) r = pthread_cond_timedwait(&ss_cv, &ss_mu, &deadline);
+        bool logged = ss_logged;
+        ss_armed = false;
+        pthread_mutex_unlock(&ss_mu);
+        CHECK(logged);
+        OK(fips_node_stop(n, i % 2 ? FIPS_NODE_STOP_IMMEDIATE : FIPS_NODE_STOP_GRACEFUL));
+        fips_node_status st;
+        OK(fips_node_status_get(n, &st));
+        CHECK(st.state == FIPS_NODE_STOPPED);
+        CHECK(pthread_join(t, NULL) == 0);
+        OK(s.result);
+        CHECK(await_event(n, FIPS_EVENT_STOPPED, NULL).value == 0);
+        OK(fips_node_stop(n, FIPS_NODE_STOP_GRACEFUL));
+        fips_node_destroy(n);
+    }
+    puts("libfipsnode startstop: ok");
+}
+
 int main(int argc, char **argv)
 {
 #if defined(_WIN32)
@@ -732,6 +803,7 @@ int main(int argc, char **argv)
     if (!strcmp(mode, "pair-child") && argc == 5) return pair_child(argv[2], argv[3], argv[4]);
     if (!strcmp(mode, "connect")) { scenario_connect(argv[0]); return 0; }
     if (!strcmp(mode, "connect-child") && argc == 5) return connect_child(argv[2], argv[3], argv[4]);
-    fprintf(stderr, "usage: %s [api|pair|connect]\n", argv[0]);
+    if (!strcmp(mode, "startstop")) { scenario_startstop(); return 0; }
+    fprintf(stderr, "usage: %s [api|pair|connect|startstop]\n", argv[0]);
     return 2;
 }

@@ -4,7 +4,7 @@
 #include <stddef.h>
 typedef struct fixture fixture;
 typedef enum { INJECT, SEED, CLEAR, CHALLENGE, CLOSE_SUBS, REJECT_PUBLISH, AUTH_CLOSED, DISCONNECT, HOLD_EOSE, RELEASE_EOSE, STOP, QUERY,
-    REJECT_KIND, NIP11_MODE, COUNTS, SEED_FORGED, ARM_ON_REQ, REFUSE_REQ, MAX_FILTERS, REQ_COUNTS } operation;
+    REJECT_KIND, NIP11_MODE, COUNTS, SEED_FORGED, ARM_ON_REQ, REFUSE_REQ, MAX_FILTERS, REQ_COUNTS, MAX_SUBS } operation;
 fixture *fixture_start(void);
 const char *fixture_url(fixture *, size_t index);
 void fixture_call(fixture *, operation, int relay, const char *json);
@@ -44,4 +44,12 @@ void fixture_max_filters(fixture *, size_t index, int max);
 /* At relay `index`: REQs seen, and how many exceeded max_filters. Ordered
  * after every earlier frame the relay handled. */
 void fixture_req_counts(fixture *, size_t index, size_t *reqs, size_t *over_cap);
+/* nostrc-iyyk8: relay `index` enforces `max` subscriptions per connection
+ * (default 8): a REQ under a new id while `max` are open is answered CLOSED
+ * "error: too many subscriptions" and never registered. Its NIP-11
+ * limitation.max_subscriptions says `max` when `stated`, nothing otherwise.
+ * Set before a client starts. */
+void fixture_max_subscriptions(fixture *, size_t index, int max, bool stated);
+/* At relay `index`: REQs refused for max_subscriptions. Ordered as above. */
+size_t fixture_subs_refused(fixture *, size_t index);
 #endif

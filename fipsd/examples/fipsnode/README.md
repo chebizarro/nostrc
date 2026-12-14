@@ -33,6 +33,17 @@ traversal offers, and the link arrives as `FIPS_EVENT_PEER_UP`.
 that is already up. These calls return `ENOTSUP` when the node has no Nostr
 rendezvous (`node.rendezvous.nostr.enabled` is false).
 
+The rendezvous reports its health (ABI 5). `fips_node_status.rendezvous`
+is `FIPS_RENDEZVOUS_CONNECTING`, `FIPS_RENDEZVOUS_UP` (an advert relay and a
+signal relay are live) or `FIPS_RENDEZVOUS_FAILED`, with counts of the
+configured, usable and live relays and whether the node's advert is
+published. Each change is a `FIPS_EVENT_RENDEZVOUS`. A relay is used only if
+its NIP-11 document shows the capabilities `fips/node.h` lists (NIP-1 and
+NIP-40 among them). When no relay qualifies, or the rendezvous stops on an
+error, it is FAILED: the node is `FIPS_NODE_DEGRADED` and
+`fips_node_peer_add` returns `ENETDOWN`, so the host learns at once rather
+than when a connect times out.
+
 A host that already knows a peer's address can dial it once, like the control
 `connect` command, with `fips_node_peer_connect(node, npub, "tcp",
 "192.0.2.1:8443", 0, &outcome)` (ABI 4). The dial is not persisted or retried,

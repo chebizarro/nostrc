@@ -7,6 +7,16 @@
  * loopback STUN responder; every UDP endpoint is advertised as "nat", so
  * every link is made by a traversal offer the other side must answer.
  *   - A (this process) and B each add the other at run time: they link.
+ *   - B restarts with the same key while A still has it added, and adds A
+ *     again: they link again as promptly as the first time (nostrc-89qiv;
+ *     A's handed-off traversal session with B's key used to swallow both
+ *     its own new attempt and B's fresh offer, so B waited out its 120 s
+ *     answer window).
+ *   - The rendezvous's health (nostrc-edu77, ABI 5): A reports UP, with its
+ *     relay usable and live and its advert published, by FIPS_EVENT_RENDEZVOUS
+ *     and fips_node_status; before that, a node whose only relay's NIP-11
+ *     document lacks NIP-40 reports FAILED and is DEGRADED, and
+ *     fips_node_peer_add fails with ENETDOWN.
  *   - C adds A, which never adds C: A refuses C's offer (its log says so).
  *   - A removes B: the link stays up (as upstream's update_peers); B then
  *     restarts with the same key and adds A again: A refuses its offer.
@@ -32,6 +42,9 @@
 #include <string.h>
 #include <time.h>
 
+/* Bounds a failure only. It is shorter than the 120 s answer window a
+ * swallowed offer waits out, so a same-key restart that is not re-linked
+ * by its own advert and offer fails here (nostrc-89qiv). */
 #define WAIT_MS 60000
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "[%s] %s:%d: check failed: %s\n", who, __FILE__, __LINE__, #x); abort(); } } while (0)
 #define OK(x) do { int r_ = (x); if (r_) { fprintf(stderr, "[%s] %s:%d: %s -> %d (%s)\n", who, __FILE__, __LINE__, #x, r_, strerror(r_)); abort(); } } while (0)
@@ -85,6 +98,13 @@ static void await_refusal(const char *npub)
     pthread_mutex_unlock(&log_mu);
     if (!seen) fprintf(stderr, "[%s] no refused offer from %s within %d ms\n", who, npub, WAIT_MS);
     CHECK(seen);
+}
+
+static long elapsed_ms(const struct timespec *since)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long)((now.tv_sec - since->tv_sec) * 1000 + (now.tv_nsec - since->tv_nsec) / 1000000);
 }
 
 /* ---- sockets ---- */
@@ -268,12 +288,89 @@ static void await_event(fips_node *node, fips_event_kind kind, const char *npub)
         if (e.kind == kind && (!npub || !strcmp(npub, e.npub))) return;
     }
 }
+/* The value of the next event of `kind`. */
+static uint32_t await_event_value(fips_node *node, fips_event_kind kind)
+{
+    fips_socket_t fd;
+    OK(fips_node_event_fd(node, &fd));
+    for (;;) {
+        fips_event e;
+        int r = fips_node_next_event(node, &e);
+        if (r == EAGAIN) {
+            if (!readable(fd, WAIT_MS)) { fprintf(stderr, "[%s] no event %d within %d ms\n", who, kind, WAIT_MS); abort(); }
+            continue;
+        }
+        OK(r);
+        if (e.kind == kind) return e.value;
+    }
+}
 static bool link_up(fips_node *n, const char *npub)
 {
     fips_peer_status ps;
     OK(fips_node_peer_status(n, npub, &ps));
     CHECK(!ps.configured);
     return ps.link_up;
+}
+
+/* ---- rendezvous health (nostrc-edu77) ---- */
+/* The next FIPS_EVENT_RENDEZVOUS with value `want`; STARTED's value (1:
+ * degraded) and any FIPS_EVENT_STATE on the way are passed back. */
+static void await_rendezvous(fips_node *node, fips_rendezvous_state want, int *started, int *state)
+{
+    fips_socket_t fd;
+    OK(fips_node_event_fd(node, &fd));
+    for (;;) {
+        fips_event e;
+        int r = fips_node_next_event(node, &e);
+        if (r == EAGAIN) {
+            if (!readable(fd, WAIT_MS)) { fprintf(stderr, "[%s] no rendezvous event %d within %d ms\n", who, want, WAIT_MS); abort(); }
+            continue;
+        }
+        OK(r);
+        if (e.kind == FIPS_EVENT_STARTED && started) *started = (int)e.value;
+        if (e.kind == FIPS_EVENT_STATE && state) *state = (int)e.value;
+        if (e.kind == FIPS_EVENT_RENDEZVOUS && e.value == (uint32_t)want) return;
+    }
+}
+/* A node whose only relay is not capable (its NIP-11 document lacks NIP-40):
+ * the rendezvous fails, the node says so and is DEGRADED, and a runtime
+ * peer is refused rather than queued for an actor that is not running. */
+static void unusable_relay(fixture *relays, const char *stun)
+{
+    fips_node *n = node_start(fixture_url(relays, 0), stun, 0x66, 64);
+    char other[FIPS_NPUB_MAX];
+    npub_of(n, other);
+    fips_node_destroy(n);
+    fixture_nip11(relays, 1, 0, true);
+    n = node_start(fixture_url(relays, 1), stun, 0x65, 64);
+    fips_node_status st;
+    OK(fips_node_status_get(n, &st));
+    CHECK(st.rendezvous == FIPS_RENDEZVOUS_CONNECTING && st.relays == 1 && !st.relays_usable && !st.relays_live);
+    OK(fips_node_start(n));
+    int started = -1, state = -1;
+    await_rendezvous(n, FIPS_RENDEZVOUS_FAILED, &started, &state);
+    CHECK(started == 0 || started == 1);
+    /* RUNNING at start: the failure follows as DEGRADED, right after it. */
+    if (started == 0 && state != FIPS_NODE_DEGRADED) CHECK(await_event_value(n, FIPS_EVENT_STATE) == FIPS_NODE_DEGRADED);
+    OK(fips_node_status_get(n, &st));
+    CHECK(st.state == FIPS_NODE_DEGRADED && st.rendezvous == FIPS_RENDEZVOUS_FAILED);
+    CHECK(st.relays == 1 && st.relays_usable == 0 && st.relays_live == 0 && st.advert_published == 0);
+    CHECK(fips_node_peer_add(n, other, 0) == ENETDOWN);
+    OK(fips_node_peer_remove(n, other));
+    OK(fips_node_stop(n, FIPS_NODE_STOP_GRACEFUL));
+    fips_node_destroy(n);
+}
+/* A running node's rendezvous comes UP on its live relay and publishes its
+ * advert: each change is a FIPS_EVENT_RENDEZVOUS. */
+static void rendezvous_up(fips_node *n)
+{
+    fips_node_status st;
+    for (;;) {
+        await_rendezvous(n, FIPS_RENDEZVOUS_UP, NULL, NULL);
+        OK(fips_node_status_get(n, &st));
+        if (st.rendezvous == FIPS_RENDEZVOUS_UP && st.advert_published) break;
+    }
+    CHECK(st.state == FIPS_NODE_RUNNING && st.relays == 1 && st.relays_usable == 1 && st.relays_live == 1);
 }
 
 /* ---- the children ---- */
@@ -294,6 +391,16 @@ static int child(const char *role, const char *relay, const char *stun, const ch
     OK(fips_node_peer_add(n, parent, 0));
     OK(fips_node_peer_add(n, parent, 0));   /* idempotent */
     if (b) {
+        await_event(n, FIPS_EVENT_PEER_UP, parent);
+        send_line(ctl, "up");
+        /* nostrc-89qiv: restart with the same key while the parent still has
+         * this node added, and add it again: the two link again. */
+        expect_line(ctl, "bounce");
+        fips_node_destroy(n);
+        n = node_start(relay, stun, 0x62, 64);
+        OK(fips_node_start(n));
+        await_event(n, FIPS_EVENT_STARTED, NULL);
+        OK(fips_node_peer_add(n, parent, 0));
         await_event(n, FIPS_EVENT_PEER_UP, parent);
         send_line(ctl, "up");
         /* Removed by the parent: restart with the same key and ask again. */
@@ -393,10 +500,12 @@ static void scenario(const char *self)
     stun_start(&stun);
     const char *relay = fixture_url(relays, 0);
     contract(relay, stun.url);
+    unusable_relay(relays, stun.url);
 
     fips_node *a = node_start(relay, stun.url, 0x61, 64);
     OK(fips_node_start(a));
     await_event(a, FIPS_EVENT_STARTED, NULL);
+    rendezvous_up(a);
     char npub_a[FIPS_NPUB_MAX], npub_b[FIPS_NPUB_MAX], npub_c[FIPS_NPUB_MAX];
     npub_of(a, npub_a);
 
@@ -421,10 +530,27 @@ static void scenario(const char *self)
     CHECK(ctl_b != FIXTURE_INVALID_SOCKET && ctl_c != FIXTURE_INVALID_SOCKET);
 
     /* A and B add each other: a traversal links them. */
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     OK(fips_node_peer_add(a, npub_b, 0));
     send_line(ctl_b, "add");
     await_event(a, FIPS_EVENT_PEER_UP, npub_b);
     expect_line(ctl_b, "up");
+    printf("first link in %ld ms\n", elapsed_ms(&t0));
+    CHECK(link_up(a, npub_b));
+
+    /* B restarts with the same key while A still has it added, at once, so
+     * A's traversal session from the first link is still handed-off: the
+     * new advert and offer link them again (nostrc-89qiv). Before the fix
+     * nothing re-linked them inside B's 120 s answer window, so PEER_UP
+     * never came within WAIT_MS. The time taken is a printed metric, not a
+     * check: completion is the event. */
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    send_line(ctl_b, "bounce");
+    await_event(a, FIPS_EVENT_PEER_DOWN, npub_b);
+    await_event(a, FIPS_EVENT_PEER_UP, npub_b);
+    expect_line(ctl_b, "up");
+    printf("same-key restart re-linked in %ld ms\n", elapsed_ms(&t0));
     CHECK(link_up(a, npub_b));
 
     /* C adds A; A, which did not add C, refuses its offer. */

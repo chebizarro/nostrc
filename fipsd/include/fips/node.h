@@ -80,8 +80,11 @@ extern "C" {
  * library's. A library serves every header with a version up to its own.
  *   2: FIPS_EVENT_STATE; RUNNING and DEGRADED follow the node while it runs.
  *   3: fips_node_peer_add and fips_node_peer_remove (runtime peers).
- *   4: fips_node_peer_connect (a dial to a peer at a given address). */
-#define FIPS_NODE_ABI_VERSION 4u
+ *   4: fips_node_peer_connect (a dial to a peer at a given address).
+ *   5: the Nostr rendezvous's health: fips_node_status.rendezvous and its
+ *      relay counts, FIPS_EVENT_RENDEZVOUS, DEGRADED once the rendezvous has
+ *      failed, and ENETDOWN from fips_node_peer_add on a failed one. */
+#define FIPS_NODE_ABI_VERSION 5u
 FIPS_NODE_API unsigned fips_node_abi_version(void);
 /* The library's release, e.g. "0.1.1". */
 FIPS_NODE_API const char *fips_node_version(void);
@@ -185,11 +188,49 @@ typedef enum fips_node_state {
      * go (a transport binds, or loses its interface); each change is a
      * FIPS_EVENT_STATE. */
     FIPS_NODE_RUNNING = 2,    /* every configured piece is up */
-    FIPS_NODE_DEGRADED = 3,   /* running without one or more configured pieces (a transport) */
+    /* running without one or more configured pieces: a transport, or (ABI 5)
+     * the Nostr rendezvous once it has failed (FIPS_RENDEZVOUS_FAILED) */
+    FIPS_NODE_DEGRADED = 3,
     FIPS_NODE_STOPPING = 4,
     FIPS_NODE_STOPPED = 5,
     FIPS_NODE_FAILED = 6      /* start-up failed */
 } fips_node_state;
+
+/* The Nostr rendezvous (node.rendezvous.nostr) as the node sees it (ABI 5).
+ *
+ * Relays it requires. A relay is used only once its NIP-11 document (fetched
+ * over http(s) from the relay's URL) shows it can serve the rendezvous:
+ * supported_nips lists 1 and 40; when limitation.auth_required is set it
+ * lists 42 too (the node answers AUTH with its own key); no
+ * limitation.payment_required and no limitation.min_pow_difficulty; and,
+ * when stated, limitation.max_filters at least 1 and
+ * limitation.max_subscriptions at least the subscriptions the node keeps
+ * open on it at once: 1 on a signal relay (dm_relays), 2 on an advert relay
+ * (advert_relays: the advert subscription and a one-result refetch), 3 on a
+ * relay that is both. A relay whose document cannot be fetched is re-tried
+ * and not used meanwhile; one whose document refuses it is not used for the
+ * node's run. A usable relay must also keep NIP-01 semantics: store the
+ * addressable advert (kind 37195, the newest per author and d tag), deliver
+ * the ephemeral traversal signal (kind 21059) without storing it, honour
+ * NIP-40 expiration, and answer every EVENT with OK and every REQ with EOSE
+ * or CLOSED. */
+typedef enum fips_rendezvous_state {
+    FIPS_RENDEZVOUS_NONE = 0,       /* the node has no Nostr rendezvous */
+    /* No relay is live yet or now, and one may become so: its NIP-11
+     * document is being fetched (or fetched again after a failure), it is
+     * connecting or reconnecting, or a subscription awaits EOSE. Also the
+     * state before the node starts and after it stops. */
+    FIPS_RENDEZVOUS_CONNECTING = 1,
+    /* Live: an advert relay and a signal relay (one relay may be both) are
+     * connected, every subscription past EOSE. Runtime peers' adverts are
+     * followed and their offers answered. */
+    FIPS_RENDEZVOUS_UP = 2,
+    /* Not for this run of the node: no configured relay is usable (every
+     * NIP-11 document fetched refuses it), or the rendezvous could not
+     * start or stopped on an error (see the log). The node is DEGRADED;
+     * fips_node_peer_add fails with ENETDOWN. */
+    FIPS_RENDEZVOUS_FAILED = 3
+} fips_rendezvous_state;
 
 typedef struct fips_node_status {
     fips_node_state state;
@@ -201,7 +242,14 @@ typedef struct fips_node_status {
     uint32_t peers;            /* authenticated direct links to peers */
     uint32_t sessions;         /* established end-to-end sessions */
     uint32_t streams;          /* stream descriptor pairs the stack holds open */
-    uint32_t reserved[16];
+    /* The Nostr rendezvous (ABI 5; all 0 without one). Relays are the
+     * configured advert and signal relay URLs, each counted once. */
+    uint32_t rendezvous;       /* fips_rendezvous_state */
+    uint32_t relays;           /* configured relays */
+    uint32_t relays_usable;    /* ... whose NIP-11 document passed (see above) */
+    uint32_t relays_live;      /* ... usable, connected, every subscription past EOSE */
+    uint32_t advert_published; /* 1: a relay accepted (OK) the node's current advert */
+    uint32_t reserved[11];
 } fips_node_status;
 /* EINVAL (NULL). */
 FIPS_NODE_API int fips_node_status_get(fips_node *node, fips_node_status *out);
@@ -246,7 +294,8 @@ FIPS_NODE_API int fips_node_peer_status(fips_node *node, const char *npub, fips_
  * (the node is stopping, stopped or failed), ENOSPC (the runtime peers fill
  * node.rendezvous.nostr.advert_cache_max_entries less the configured peers),
  * EAGAIN (the rendezvous's command queue was full; nothing changed),
- * ENOMEM. */
+ * ENOMEM. ABI 5: ENETDOWN also once the rendezvous has failed
+ * (FIPS_RENDEZVOUS_FAILED; nothing changed). */
 FIPS_NODE_API int fips_node_peer_add(fips_node *node, const char *npub, unsigned flags);
 /* Removes the runtime peer `npub`: the node stops answering its traversal
  * offers (in effect when the call returns) and stops following its advert.
@@ -255,7 +304,8 @@ FIPS_NODE_API int fips_node_peer_add(fips_node *node, const char *npub, unsigned
  * and is not redialled once lost; a traversal already answered runs to its
  * end. A peer also listed in the configuration keeps the configuration's
  * treatment. Idempotent: removing a peer not added succeeds; so does any
- * removal once the node has stopped (it admits nothing). Errors: EINVAL
+ * removal once the node has stopped, or (ABI 5) once its rendezvous has
+ * failed (it admits nothing). Errors: EINVAL
  * (NULL, not a valid npub), ENOTSUP (as for add), EAGAIN (the rendezvous's
  * command queue was full; nothing changed), ENOMEM. */
 FIPS_NODE_API int fips_node_peer_remove(fips_node *node, const char *npub);
@@ -319,7 +369,12 @@ typedef enum fips_event_kind {
     FIPS_EVENT_OVERFLOW = 9,
     /* The running node's state changed between FIPS_NODE_RUNNING and
      * FIPS_NODE_DEGRADED; value: the new fips_node_state (ABI 2). */
-    FIPS_EVENT_STATE = 10
+    FIPS_EVENT_STATE = 10,
+    /* The Nostr rendezvous's health changed: its state, or whether the
+     * node's advert is published; value: the new fips_rendezvous_state, the
+     * rest is in fips_node_status (ABI 5). A change to FAILED comes with
+     * FIPS_EVENT_STATE (DEGRADED) when the node was RUNNING. */
+    FIPS_EVENT_RENDEZVOUS = 11
 } fips_event_kind;
 
 typedef struct fips_event {

@@ -936,11 +936,14 @@ address, so they interoperate with TUN-mode peers. The design and the spike
 behind it are in
 [docs/designs/fips-embedded-ipv6-spike-2026-12-11.md](../docs/designs/fips-embedded-ipv6-spike-2026-12-11.md).
 
-- **API.** [include/fips/node.h](include/fips/node.h) (ABI 2) is the
+- **API.** [include/fips/node.h](include/fips/node.h) (ABI 5) is the
   reference: configuration from in-memory YAML, create, start, stop and
   destroy, status and per-peer status (RUNNING and DEGRADED follow the
-  node's transports, each change a `FIPS_EVENT_STATE`), a pollable event
-  descriptor, and
+  node's transports and, from ABI 5, its Nostr rendezvous, each change a
+  `FIPS_EVENT_STATE`), a pollable event descriptor, runtime peers over the
+  rendezvous (ABI 3), a dial to a known address (ABI 4), the rendezvous's
+  health (ABI 5: `fips_node_status.rendezvous`, its relay counts and
+  `FIPS_EVENT_RENDEZVOUS`), and
   stream connect, listen and accept (accept reports the remote npub). Its
   header comment covers the embedding rules: one node per process, no
   signal handlers, no files written, and reads only from the host's state
@@ -966,6 +969,12 @@ behind it are in
 - **Tests.**
   - `FipsNode{Shared,Static}ApiTest` and `…PairTest`: the API through the
     header, and two processes.
+  - `FipsNode{Shared,Static}StartStopTest` and `FipsNodeStartStopRaceTest`
+    (nostrc-w66or): a stop during a start, repeated through the API and
+    held open by a test seam in a seam-enabled copy of the sources.
+  - `FipsNode{Shared,Static}RendezvousTest`: runtime peers over the
+    in-process relay fixture, a same-key restart (nostrc-89qiv), and the
+    rendezvous's health, UP and FAILED (nostrc-edu77).
   - `FipsNodeExampleTest`: the example, built in-tree.
   - `FipsNodeOutOfTree{Shared,Static}Test` (the epic's acceptance): install
     the component into a scratch prefix, build the example out of tree
