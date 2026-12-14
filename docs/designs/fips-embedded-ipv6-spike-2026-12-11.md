@@ -700,6 +700,83 @@ Every FIN from A must end at the stream's end, and B must read all 12 segments b
 disabled, the test failed 5 runs in 5: the FIN rode on the retransmission, and B read end of stream after 6 of the 12
 segments. With the fix, the FIN is held once and goes at the end.
 
+## Lost retransmissions and lost tails: RACK-TLP, lighter (wave 38, nostrc-w4ktp)
+
+**What cost an RTO.** The stack's recovery (RFC 6675 SACK recovery with NewReno partial ACKs, wave 32–36) finds a
+hole from duplicate ACKs and SACKs. Two losses still waited for lwIP's RTO. lwIP's RTO estimator counts 500 ms
+ticks, so in practice the RTO fires 0.5 to 1 s after the last ACK that moved, then resends go-back-N.
+- A retransmission that is itself lost: the duplicate ACKs that triggered it are used up, and nothing marks it lost
+  again.
+- A loss in the last one or two segments of a flight brings fewer than three duplicate ACKs, or none.
+
+At 1% loss on the Linux VM, mixed interop took about one RTO per run in base, and a close tail of up to 1.3 s when
+the RTO fell on the stream's end.
+
+**Design (RFC 8985, on the hooks and state the stack already keeps; lwIP unchanged).**
+- *Timing.* The transmit hook (renamed `fipsd_lwip_tcp_xmit_hook`) now reports every data or FIN segment lwIP
+  sends, new or resent, before `snd_nxt` moves. `fipsd_lwip_now_us` gives a microsecond monotonic clock.
+- *Round trip.* Each connection keeps the ends and send times of up to 32 segments sent once (`ustack_rec.sent`).
+  Each ACK that moves gives one sample, from the last segment it covers, so the queueing of a burst's later segments
+  behind the earlier ones is included, as RACK's per-segment times include it. A retransmission clears the ring
+  (Karn). SRTT and RTTVAR follow RFC 6298; the least sample is kept for RACK's reordering window.
+- *RACK for the hole's retransmission.* The recovery resends one hole at a time, the first unacknowledged segment,
+  so only its latest retransmission is tracked: its start, `snd_nxt` then, and its time. The first new segment sent
+  at least `reo_wnd` after it is its mark. A SACK above the mark means the retransmission was lost, and it goes again
+  at once (`lost_retransmits`). `reo_wnd` is 0 until a D-SACK shows reordering, which RFC 8985 allows in recovery.
+  After that it is a quarter of the least round trip (at most SRTT). A SACK above the retransmission but not above
+  the mark arms RACK's reordering timer (SRTT + `reo_wnd` after the retransmission).
+- *Tail loss probe.* PTO is max(2 SRTT, SRTT + 4 RTTVAR, 200 ms), at least 1.5 SRTT + 300 ms when one data
+  segment is out (its ACK may be a delayed one: lwIP delays up to its 250 ms fast timer, Linux up to 200 ms). It is
+  armed from the last send or the last ACK that moved anything, and fires once per silence:
+  - The first unacknowledged segment is known to be a hole (it was resent, the peer SACKed above it, or it is all
+    that is out): it is resent, through fast retransmit outside recovery, so a needless one is undone by D-SACK.
+  - Otherwise the last segment is resent (RFC 8985 7.3). It is moved in front of `unsent` for `tcp_output`, with cwnd
+    and Nagle out of its way for that segment only, and put back if the window refuses it. Its SACK, with the first
+    unacknowledged segment still missing, starts fast retransmit (RFC 8985 7.4).
+  A probe never carries new data: lwIP's queue would have to give up cwnd for it.
+- *Guards.* Only against a SACK peer, and never during an RTO's recovery; an RTO clears all of it. Nothing fires
+  while a pipe has packets waiting to come in (an ACK may be among them), is full, or holds retransmissions; the
+  stack fiber's sleep is bounded by the next due probe or RACK timer.
+
+**The PTO's floor.** Linux's floor is 10 ms, set by a kernel's timer. Here a round trip crosses fibers and threads,
+and one of them stalling holds an ACK far past 2 SRTT, so probes fired in lossless tests (each one a needless
+retransmission their zero-retransmit checks caught). The ustack ctest set was run with the floor set at runtime by a
+temporary knob (not committed). Windows ran it with per-segment sampling and with an earlier first-segment one,
+macOS with per-segment sampling only:
+
+| platform | 10 ms | 25 ms | 50 ms | 100 ms | 200 ms |
+|---|---|---|---|---|---|
+| Windows Debug, `ctest -R ^FipsdUstack -j2` | 8 of 8 runs failed | 4 of 4 failed | 0 of 8 failed | | 0 of 4 failed |
+| macOS TSan, `ctest -L ustack -j4` | 1 of 1 failed | 2 of 2 failed | 2 of 2 failed | 1 of 3 failed | 0 of 3 failed |
+
+Per-segment sampling put a burst's queueing into SRTT and RTTVAR but did not remove the outliers. The floor is
+200 ms (Linux's `TCP_RTO_MIN`), still well inside lwIP's 0.5 to 1 s RTO, and it does not touch RACK. RACK needs no
+timer when no reordering has been seen: a SACK decides.
+
+**Tests.** In `FipsdUstackRackTlpTest` (two in-process nodes, one connection, the drop seam losing A's segments by
+their order), B must read every byte in order with no RTO in each case:
+1. A fresh connection's 256 KiB loses segment 20 and then its fast retransmission. In slow start, cwnd (not B's
+   window) bounds the flight, so new data follows the retransmission. Its SACK marks the retransmission lost: resent
+   after 1 ms.
+2. The last of 8 segments is lost: a probe resends it after 0.31 s.
+3. The last two are lost: the probe resends the last, and its SACK sends the other at once, both after 0.20 s.
+
+With RACK and the probe disabled, each case waited for the RTO: 0.75, 1.01 and 1.01 s. The lossless tests'
+zero-retransmit checks (back-pressure, FipsdUstackTest scenario 1, reordering, orphan and loss recovery) all still
+hold. `FipsdUstackReorderTest` now prints its probe and RACK counts.
+
+**Mixed interop, Linux VM, 1% loss** (4 MiB each way; base is 25 runs, interleaved with the new build's 20):
+
+| | RTOs (runs with any) | close tail mean / max | retransmissions per run | probes / RACK resends |
+|---|---|---|---|---|
+| base, steered | 26 (17 of 25) | 0.179 / 1.505 s | about 87 | |
+| RACK-TLP, steered | 0 (0 of 20) | 0.042 / 0.245 s | 76 | 7 / 9 |
+| base, `REORDER=1` | 21 (16 of 25) | 0.049 / 1.097 s | about 87 | |
+| RACK-TLP, `REORDER=1` | 0 (0 of 20) | 0.011 / 0.037 s | 76 | 5 / 17 |
+
+No run took an RTO, and no close tail reached a quarter of a second. With a 10 ms floor the same runs probed 168 and
+214 times; with 200 ms they probed 7 and 5 times, with no RTO either way.
+
 ## Recommended design
 
 ```

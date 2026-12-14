@@ -113,7 +113,7 @@ typedef struct ustack_if {
 #define USTACK_COUNTERS(X) X(frames_in) X(frames_out) X(out_full) X(out_closed) X(out_errors) X(in_errors) \
     X(connects) X(connected) X(connect_failed) X(accepted) X(accept_dropped) X(resets) X(aborts) X(streams) X(quiesced) \
     X(quiesce_expired) X(retransmits) X(partial_acks) X(rto_reorders) X(oow_acks) X(dsacks) X(reorder_undos) \
-    X(partial_held) X(rtos) X(fins_held)
+    X(partial_held) X(rtos) X(fins_held) X(tlps) X(lost_retransmits)
 
 struct fipsd_ustack {
     fipsd_subsystem sub;
@@ -125,6 +125,7 @@ struct fipsd_ustack {
     _Atomic bool running;           /* the stack fiber takes messages */
     bool started;
     unsigned quiesce_ms;
+    uint64_t loss_due;              /* the next tail loss probe or RACK timer (fipsd_lwip_now_us; 0: none) */
     size_t npipes;
     ustack_if pipes[FIPSD_USTACK_MAX_PIPES];
     /* stack fiber only */

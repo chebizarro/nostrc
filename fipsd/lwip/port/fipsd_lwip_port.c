@@ -37,6 +37,21 @@ u32_t sys_now(void)
 #endif
 }
 
+uint64_t fipsd_lwip_now_us(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    uint64_t hz = (uint64_t)f.QuadPart, t = (uint64_t)c.QuadPart;
+    return t / hz * 1000000u + t % hz * 1000000u / hz;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+#endif
+}
+
 uint32_t fipsd_lwip_port_rand(void)
 {
     return randombytes_random();
@@ -133,7 +148,7 @@ void fipsd_lwip_tcp_input_done(void)
 
 uint64_t fipsd_lwip_retransmits;
 _Bool fipsd_lwip_out_rexmit;
-void (*fipsd_lwip_tcp_rexmit_hook)(const struct tcp_pcb *pcb, uint32_t seqno, uint32_t len);
+void (*fipsd_lwip_tcp_xmit_hook)(const struct tcp_pcb *pcb, uint32_t seqno, uint32_t len, _Bool rexmit);
 uint32_t *fipsd_lwip_tcp_out_opts(const struct pbuf *p, struct tcp_hdr *hdr, const struct tcp_pcb *pcb, uint32_t *opts)
 {
     fipsd_lwip_out_rexmit = 0;
@@ -152,10 +167,8 @@ uint32_t *fipsd_lwip_tcp_out_opts(const struct pbuf *p, struct tcp_hdr *hdr, con
      * so every SYN is below snd_nxt: only one an RTO resends (nrtx) is a
      * retransmission (nostrc-sluuo). */
     bool rexmit = pcb->state == SYN_SENT ? pcb->nrtx > 0 : TCP_SEQ_LT(seqno, pcb->snd_nxt);
-    if (space && rexmit) {
-        ++fipsd_lwip_retransmits; fipsd_lwip_out_rexmit = 1;
-        if (fipsd_lwip_tcp_rexmit_hook && pcb->state != SYN_SENT) fipsd_lwip_tcp_rexmit_hook(pcb, seqno, space);
-    }
+    if (space && rexmit) { ++fipsd_lwip_retransmits; fipsd_lwip_out_rexmit = 1; }
+    if (space && fipsd_lwip_tcp_xmit_hook && pcb->state >= ESTABLISHED) fipsd_lwip_tcp_xmit_hook(pcb, seqno, space, rexmit);
     if (!space && !(TCPH_FLAGS(hdr) & TCP_RST) && pcb->state >= ESTABLISHED && seqno == pcb->snd_nxt) {
         u32_t edge = pcb->snd_wl2 + pcb->snd_wnd;   /* the peer's right edge, never below what it acknowledged */
         if (TCP_SEQ_LT(edge, pcb->lastack)) edge = pcb->lastack;

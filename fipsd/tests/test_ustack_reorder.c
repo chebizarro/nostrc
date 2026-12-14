@@ -138,12 +138,14 @@ int main(void)
     unsigned held = atomic_load(&x.held), resent = atomic_load(&x.resent), resent_late = atomic_load(&x.resent_late);
     unsigned lost_resent = atomic_load(&x.lost_resent);
     printf("%u KiB, %u segments each overtaken by %u: resent %u (%u after the first %u), D-SACKs %llu, recoveries undone %llu, "
-           "partial ACKs %llu (%llu resent nothing); then a loss resent %u time(s) after %.3f s; holds expired %llu, %.3f s\n",
+           "partial ACKs %llu (%llu resent nothing); then a loss resent %u time(s) after %.3f s; holds expired %llu, %.3f s; "
+           "tail loss probes %llu, lost retransmissions %llu, RTOs %llu\n",
            STREAM_BYTES / 1024, held, DISPLACE, resent, resent_late, LEARNED,
            (unsigned long long)(k1.dsacks - k0.dsacks), (unsigned long long)(k1.reorder_undos - k0.reorder_undos),
            (unsigned long long)(k1.partial_acks - k0.partial_acks), (unsigned long long)(k1.partial_held - k0.partial_held),
            lost_resent, lost_resent ? x.resent_at - x.lost_at : -1.0,
-           (unsigned long long)expired, t1 - t0);
+           (unsigned long long)expired, t1 - t0, (unsigned long long)(k1.tlps - k0.tlps),
+           (unsigned long long)(k1.lost_retransmits - k0.lost_retransmits), (unsigned long long)(k1.rtos - k0.rtos));
     CHECK(held == REORDERS && expired == 0);              /* each overtaken by DISPLACE, not released by the bound */
     CHECK(resent <= REXMIT_BOUND);                        /* Reno: at least one per reorder */
     CHECK(resent_late == 0);                              /* the threshold was learned */

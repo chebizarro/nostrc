@@ -82,3 +82,11 @@ add_dependencies(fipsd_tests fipsd_ustack_pending_fin_test)
 add_test(NAME FipsdUstackPendingFinTest COMMAND fipsd_ustack_pending_fin_test)
 set_tests_properties(FipsdUstackPendingFinTest PROPERTIES TIMEOUT 300
   LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+# A lost retransmission and a lost tail are resent before the RTO (RACK-TLP,
+# nostrc-w4ktp).
+fipsd_unit_test(fipsd_ustack_rack_tlp_test test_ustack_rack_tlp.c)
+target_link_libraries(fipsd_ustack_rack_tlp_test PRIVATE Threads::Threads)
+add_dependencies(fipsd_tests fipsd_ustack_rack_tlp_test)
+add_test(NAME FipsdUstackRackTlpTest COMMAND fipsd_ustack_rack_tlp_test)
+set_tests_properties(FipsdUstackRackTlpTest PROPERTIES TIMEOUT 300
+  LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
