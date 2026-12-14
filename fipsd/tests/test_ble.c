@@ -944,6 +944,60 @@ static void dial_backoff_body(void)
     raw_close(in->stream); free(in);
     puts("dial backoff: refusals and a failed exchange hold the next node dial off (nothing reaches the radio), others dial, wait doubles, completed exchange clears: ok");
 }
+/* 6e44e88b send_lane and tests/dial_backoff.rs, which dials through sends
+ * (nostrc-n8pt0): a send that finds no link fails, after starting a
+ * background dial there; sends while that dial is on the air join it; the
+ * next send finds the channel. A lost link is redialled by the next send. A
+ * refusing peer's dial backoff holds every later send's dial off, and a
+ * challenger's alias, no device address, is never dialled. */
+/* Every dial that reached the air, made or refused. */
+static uint64_t dials_of(tnode *n)
+{ fipsd_ble_radio_stats r = fipsd_ble_radio_stats_read(n->radio); return r.connects + r.refused; }
+static void send_miss_body(void)
+{
+    fipsd_ble_config c = fast_cfg(); c.scan = false; /* no probes: only sends dial */
+    fipsd_ble_config passive = passive_cfg();
+    tnode *a = tnode_new(1, NULL, &c, true), *b = tnode_new(2, NULL, &passive, true);
+    tnode_start(a); tnode_start(b);
+    assert(take(fipsd_ble_bound(a->t), WAIT_MS) && take(fipsd_ble_bound(b->t), WAIT_MS));
+    fipsd_ble_radio_set_hold(a->radio, true);
+    assert(tsend(a, b, 64, 1) == -1);
+    assert(a->t->ops->connection_state(a->t, &b->addr) == FIPSD_TRANSPORT_CONN_CONNECTING);
+    for (int i = 0; i < 5; ++i) assert(tsend(a, b, 64, 1) == -1);
+    fipsd_ble_radio_set_hold(a->radio, false);
+    await_free(a, FIPSD_TRANSPORT_CONNECTED, &b->addr);
+    assert(dials_of(a) == 1);
+    assert(tsend(a, b, 64, 2) == 0); await_packet(b, a, 64, 2);
+    /* the link is lost: nothing re-advertises, and the next send redials */
+    assert(fipsd_ble_radio_drop_links(a->radio) == 1);
+    await_free(a, FIPSD_TRANSPORT_DISCONNECTED, &b->addr); await_pooled(a, 0);
+    assert(tsend(a, b, 64, 3) == -1); await_free(a, FIPSD_TRANSPORT_CONNECTED, &b->addr);
+    assert(tsend(a, b, 64, 4) == 0); await_packet(b, a, 64, 4);
+    assert(dials_of(a) == 2);
+    /* a refusing peer: one dial, then the backoff holds the sends' dials off */
+    fipsd_ble_radio_set_refuse(b->radio, true);
+    assert(fipsd_ble_radio_drop_links(a->radio) == 1);
+    await_free(a, FIPSD_TRANSPORT_DISCONNECTED, &b->addr); await_pooled(a, 0);
+    assert(tsend(a, b, 64, 5) == -1); await_free(a, FIPSD_TRANSPORT_DISCONNECTED, &b->addr);
+    assert(dials_of(a) == 3 && backoff_failures(a, &b->peer) == 1);
+    for (int i = 0; i < 5; ++i) assert(tsend(a, b, 64, 5) == -1);
+    assert(a->t->ops->connection_state(a->t, &b->addr) == FIPSD_TRANSPORT_CONN_FAILED);
+    assert(dials_of(a) == 3);
+    /* the wait runs out: the next send dials again */
+    fipsd_ble_radio_set_refuse(b->radio, false);
+    backoff_elapse(a);
+    assert(tsend(a, b, 64, 6) == -1); await_free(a, FIPSD_TRANSPORT_CONNECTED, &b->addr);
+    assert(!backoff_failures(a, &b->peer) && dials_of(a) == 4);
+    assert(tsend(a, b, 64, 7) == 0); await_packet(b, a, 64, 7);
+    /* a challenger's alias: the send fails and nothing is dialled */
+    fips_transport_addr alias; uint8_t frame_buf[64]; frame(frame_buf, sizeof frame_buf, 8);
+    assert(ble_challenger_addr(&b->peer, 7, &alias));
+    assert(a->t->ops->send(a->t, &alias, frame_buf, sizeof frame_buf) == -1);
+    assert(a->t->ops->connection_state(a->t, &alias) == FIPSD_TRANSPORT_CONN_NONE);
+    assert(dials_of(a) == 4);
+    puts("send miss: fails and dials once (later sends join it), next send finds the channel, a lost link redialled by the next send, "
+         "a refusal backs the sends' dials off, a challenger alias never dialled: ok");
+}
 /* mod.rs advertised PSM tests and the GATT PSM characteristic */
 static void psm_body(void)
 {
@@ -1388,6 +1442,7 @@ int main(void)
     scenario(reconnect_body);
     scenario(psm_body);
     scenario(dial_backoff_body);
+    scenario(send_miss_body);
     scenario(exchange_body);
     scenario(flood_body);
     scenario(claims_body);

@@ -26,6 +26,9 @@ typedef struct handshake_fixture {
     fips_transport_id close_transport;
     size_t closed;
     GoChannel *wire, *received, *completed, *commands_done;
+    /* Optional, set by a test: told after each SEAL result the dispatcher has
+     * processed (never blocks; size it for the seals the test awaits). */
+    GoChannel *sealed;
     fips_secp *secp;
     fips_identity *id;
     fips_peer_identity remote, server_identity;

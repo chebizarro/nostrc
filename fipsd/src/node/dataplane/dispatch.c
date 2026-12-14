@@ -175,6 +175,15 @@ bool fipsd_dp_result(handlers *h, const fipsd_crypto_job *j)
                     fipsd_dp_reject_frame(h, FIPSD_DP_MTU); FIPSD_PERF_RETURN(perf_start, LINK_DISPATCH, true);
                 }
             }
+            /* A farewell is sealed as its link's removal begins, and the node
+             * closes the link's connection in that same step, so it returns
+             * here after the close. It goes only on a connection the transport
+             * still holds: one that connects on a miss (BLE, as upstream
+             * send_lane) must not dial the address the node just closed, which
+             * upstream never meets because it sends the farewell before the
+             * close (nostrc-n8pt0). */
+            if (p->farewell && t && t->ops->connection_state &&
+                t->ops->connection_state(t, &p->endpoint) != FIPSD_TRANSPORT_CONN_CONNECTED) t = NULL;
             ok = t && fipsd_transport_send_lane(t, p->path_message ? FIPSD_TRANSPORT_LANE_CONTROL :
                 FIPSD_TRANSPORT_LANE_DATA, &p->endpoint, p->output, len) == 0;
             bloom_result(h, rec, p, j, ok);

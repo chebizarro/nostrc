@@ -111,13 +111,16 @@ static bool leg_send(handlers *h, pending_leg *leg, const uint8_t *bytes, size_t
 }
 /* A msg1 resend that found no connection at the address its leg dialled
  * starts a connect there in the background, as upstream's send_nowait
- * (nowait_on and may_dial; BLE's send_lane does the same on a miss): the leg
- * is outbound, so the address is one it may dial, and its next resend finds
- * the connection. A live leg no longer reads its address's CONNECTED or
- * DISCONNECTED (hs_leg_transport_event), so without this a connection that
- * died under the leg leaves every resend failing until the handshake timeout
- * (nostrc-ingdr). A connect in flight, or held off by the transport's dial
- * backoff, is left alone. */
+ * (nowait_on and may_dial): the leg is outbound, so the address is one it may
+ * dial, and its next resend finds the connection. A live leg no longer reads
+ * its address's CONNECTED or DISCONNECTED (hs_leg_transport_event), so without
+ * this a connection that died under the leg leaves every resend failing until
+ * the handshake timeout (nostrc-ingdr). A connect in flight, or held off by
+ * the transport's dial backoff, is left alone. Upstream's split: the node
+ * dials for a transport whose send reports NotConnected (TCP, Tor, Nym); BLE's
+ * send dials on a miss itself and reports SendFailed (nostrc-n8pt0), leaving
+ * the address CONNECTING, or FAILED under its backoff, so nothing more is
+ * started here. */
 static bool leg_resend(handlers *h, pending_leg *leg, const uint8_t *bytes, size_t len)
 {
     if (leg_send(h, leg, bytes, len)) return true;
