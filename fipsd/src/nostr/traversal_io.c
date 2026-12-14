@@ -314,10 +314,26 @@ static session *reserve(fipsd_traversal_io *io, const char *key, const fips_peer
     }
     return NULL;
 }
+/* A session that handed its tuple to the node (ESTABLISHED) lingers only to
+ * answer the peer's late probes; upstream ends a session once it hands over
+ * (Rendezvous::punched). A new attempt with the same peer, ours (the driver
+ * dials only an unlinked peer) or its fresh offer (a restart with the same
+ * key, nostrc-89qiv), supersedes it: the lingering one is cancelled, its
+ * reservation released, and the slot freed. Any other session stands. */
+static bool superseded(fipsd_traversal_io *io, session *s)
+{
+    if (!s || s->machine.state != FIPSD_TR_ESTABLISHED) return false;
+    FIPSD_DEBUG("nostr", "traversal with %.16s: a new attempt supersedes the handed-off session", s->key);
+    effects(io, s, fipsd_tr_step(&s->machine, (fipsd_tr_input){.event = FIPSD_TR_CANCEL}, mono()));
+    *s = (session){0};
+    return true;
+}
 static void process(fipsd_traversal_io *io, const command *c)
 {
     if (c->kind == CONNECT) {
-        if ((c->open_advert && !node_running(io)) || find_peer(io, c->key)) return;
+        if (c->open_advert && !node_running(io)) return;
+        session *old = find_peer(io, c->key);
+        if (old && !superseded(io, old)) return;
         fips_xonly_pubkey pk; fips_peer_identity peer;
         if (sodium_hex2bin(pk.bytes, 32, c->key, 64, NULL, NULL, NULL) ||
             fips_peer_identity_from_pubkey(fipsd_node_secp(io->driver->node), &pk, &peer) != FIPS_IDENTITY_OK ||
@@ -367,9 +383,11 @@ static void process(fipsd_traversal_io *io, const command *c)
                 s->resend_pending = fipsd_nostr_runtime_resend_signal(io->relay, s->key, &s->local);
             (void)fipsd_nostr_runtime_session_finished(io->relay, p->session_id); return;
         }
-        if (!active) { (void)fipsd_nostr_runtime_session_finished(io->relay, p->session_id); return; }
-        effects(io, s, fipsd_tr_step(&s->machine, (fipsd_tr_input){.event = FIPSD_TR_CANCEL}, mono()));
-        *s = (session){0};
+        if (!active && !superseded(io, s)) { (void)fipsd_nostr_runtime_session_finished(io->relay, p->session_id); return; }
+        if (active) {
+            effects(io, s, fipsd_tr_step(&s->machine, (fipsd_tr_input){.event = FIPSD_TR_CANCEL}, mono()));
+            *s = (session){0};
+        }
     }
     s = reserve(io, key, &peer, false);
     if (!s || !(s->path = usable_path(io))) {

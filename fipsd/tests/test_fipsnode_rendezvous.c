@@ -7,6 +7,11 @@
  * loopback STUN responder; every UDP endpoint is advertised as "nat", so
  * every link is made by a traversal offer the other side must answer.
  *   - A (this process) and B each add the other at run time: they link.
+ *   - B restarts with the same key while A still has it added, and adds A
+ *     again: they link again as promptly as the first time (nostrc-89qiv;
+ *     A's handed-off traversal session with B's key used to swallow both
+ *     its own new attempt and B's fresh offer, so B waited out its 120 s
+ *     answer window).
  *   - C adds A, which never adds C: A refuses C's offer (its log says so).
  *   - A removes B: the link stays up (as upstream's update_peers); B then
  *     restarts with the same key and adds A again: A refuses its offer.
@@ -33,6 +38,10 @@
 #include <time.h>
 
 #define WAIT_MS 60000
+/* A same-key restart re-links through one advert-driven traversal (about
+ * the 2 s punch delay): well inside the 120 s answer window a swallowed
+ * offer waits out. Bounds a failure, like WAIT_MS. */
+#define RELINK_MS 30000
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "[%s] %s:%d: check failed: %s\n", who, __FILE__, __LINE__, #x); abort(); } } while (0)
 #define OK(x) do { int r_ = (x); if (r_) { fprintf(stderr, "[%s] %s:%d: %s -> %d (%s)\n", who, __FILE__, __LINE__, #x, r_, strerror(r_)); abort(); } } while (0)
 
@@ -85,6 +94,13 @@ static void await_refusal(const char *npub)
     pthread_mutex_unlock(&log_mu);
     if (!seen) fprintf(stderr, "[%s] no refused offer from %s within %d ms\n", who, npub, WAIT_MS);
     CHECK(seen);
+}
+
+static long elapsed_ms(const struct timespec *since)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long)((now.tv_sec - since->tv_sec) * 1000 + (now.tv_nsec - since->tv_nsec) / 1000000);
 }
 
 /* ---- sockets ---- */
@@ -296,6 +312,16 @@ static int child(const char *role, const char *relay, const char *stun, const ch
     if (b) {
         await_event(n, FIPS_EVENT_PEER_UP, parent);
         send_line(ctl, "up");
+        /* nostrc-89qiv: restart with the same key while the parent still has
+         * this node added, and add it again: the two link again. */
+        expect_line(ctl, "bounce");
+        fips_node_destroy(n);
+        n = node_start(relay, stun, 0x62, 64);
+        OK(fips_node_start(n));
+        await_event(n, FIPS_EVENT_STARTED, NULL);
+        OK(fips_node_peer_add(n, parent, 0));
+        await_event(n, FIPS_EVENT_PEER_UP, parent);
+        send_line(ctl, "up");
         /* Removed by the parent: restart with the same key and ask again. */
         expect_line(ctl, "restart");
         fips_node_destroy(n);
@@ -421,10 +447,27 @@ static void scenario(const char *self)
     CHECK(ctl_b != FIXTURE_INVALID_SOCKET && ctl_c != FIXTURE_INVALID_SOCKET);
 
     /* A and B add each other: a traversal links them. */
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     OK(fips_node_peer_add(a, npub_b, 0));
     send_line(ctl_b, "add");
     await_event(a, FIPS_EVENT_PEER_UP, npub_b);
     expect_line(ctl_b, "up");
+    printf("first link in %ld ms\n", elapsed_ms(&t0));
+    CHECK(link_up(a, npub_b));
+
+    /* B restarts with the same key while A still has it added, at once, so
+     * A's traversal session from the first link is still handed-off: the
+     * new advert and offer link them again (nostrc-89qiv). Before the fix
+     * nothing re-linked them inside B's 120 s answer window. */
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    send_line(ctl_b, "bounce");
+    await_event(a, FIPS_EVENT_PEER_DOWN, npub_b);
+    await_event(a, FIPS_EVENT_PEER_UP, npub_b);
+    expect_line(ctl_b, "up");
+    long relink = elapsed_ms(&t0);
+    printf("same-key restart re-linked in %ld ms\n", relink);
+    CHECK(relink < RELINK_MS);
     CHECK(link_up(a, npub_b));
 
     /* C adds A; A, which did not add C, refuses its offer. */
