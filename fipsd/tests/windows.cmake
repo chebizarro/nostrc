@@ -262,6 +262,14 @@ add_test(NAME FipsdUdpBackpressureTest COMMAND fipsd_udp_backpressure_test)
 set_tests_properties(FipsdUdpBackpressureTest PROPERTIES TIMEOUT 60 LABELS "fips;transport" ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdUdpBackpressureTest OWNER fipsd TARGETS fipsd_udp_backpressure_test)
 
+# nostrc-n8pt0: a farewell sealed after its link's connection closed is not sent.
+fipsd_unit_test(fipsd_node_farewell_test test_node_farewell.c)
+target_sources(fipsd_node_farewell_test PRIVATE handshake_fixture.c)
+add_dependencies(fipsd_tests fipsd_node_farewell_test)
+add_test(NAME FipsdNodeFarewellTest COMMAND fipsd_node_farewell_test)
+set_tests_properties(FipsdNodeFarewellTest PROPERTIES TIMEOUT 60 LABELS "fips;node" ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdNodeFarewellTest OWNER fipsd TARGETS fipsd_node_farewell_test)
+
 # Nostr over the local relay; UDP NAT traversal needs neither TUN nor mesh TCP.
 fipsd_unit_test(fipsd_nostr_runtime_test test_nostr_runtime.c)
 target_sources(fipsd_nostr_runtime_test PRIVATE nostr_relay_fixture.c)

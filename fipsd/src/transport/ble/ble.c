@@ -4,7 +4,7 @@
  * cancellation (u->stop, backend stop, per-stream cancel):
  *   actor   - backend events and adapter presence; spawns inbound admissions
  *   prober  - upstream scan_probe_loop: one probe at a time, retry book tick
- *   dial    - one per connect_async (the node's own dials)
+ *   dial    - one per connect_async, or per send that finds no link
  *   admit   - one per inbound channel, at most BLE_INBOUND_INFLIGHT
  *   owner, reader, writer - one set per pooled link, as transport/tcp
  * A stream belongs to exactly one fiber until it is pooled; the pool and every
@@ -503,6 +503,13 @@ static ble_outcome offer(ble_instance *u, ble_offer *o, ble_role role, fipsd_ble
         fipsd_transport_stats_pool(&u->shared.stats, outbound ? FIPS_LINK_OUTBOUND : FIPS_LINK_INBOUND, false);
         goto out;
     }
+    /* A link pooled for the device is a conclusive outcome for its pending
+     * probe: the retry tick's drop (upstream drop_connected), made as the link
+     * pools rather than at the next tick. Left to the tick, a failed probe
+     * outlived a link closed before a tick ran, and the prober re-probed the
+     * peer as soon as the node's close took the link from the pool, while the
+     * peer still held it (nostrc-n9rbl). */
+    ble_probes_resolve(&u->probes, &o->peer);
     result = challenger ? OFFER_CHALLENGER : OFFER_POOLED; why = challenger ? "challenger" : "pooled";
     o->stream = NULL; /* now the link's */
 out:
@@ -929,8 +936,40 @@ static uint16_t mtu(const fipsd_transport *t, const fips_transport_addr *to)
     nsync_mu_unlock(&u->mu);
     return m;
 }
-/* Enqueue for the link's writer and return; fail fast when not connected
- * (the node's retry machine dials through connect_async first). */
+/* Start connect_async's background dial to p unless one to the address is in
+ * flight, or its last dial failed and the next is not due yet (-1, *failures
+ * set: every send to an unconnected address lands here, so without this a
+ * refusing peer is dialled on every retry). Caller holds mu and has found
+ * nothing pooled at the address. */
+static int dial_locked(ble_instance *u, const fipsd_ble_peer *p, const fips_transport_addr *canonical, uint64_t now,
+                       uint32_t *failures)
+{
+    if ((*failures = ble_dial_backoff_waiting(&u->dial_backoff, p, now))) return -1;
+    /* A dial in flight is joined even when a close abandoned it: upstream's
+     * close_connection leaves the connect in `connecting`, where connect_async
+     * (and so send_lane) joins it. The close only keeps its outcome from the
+     * node until the address is asked for again; a second dial instead would
+     * race the first to a duplicate-node decline and strand the handshake
+     * that rode it until its deadline. */
+    for (ble_dial *d = u->dials; d; d = d->next)
+        if (fips_transport_addr_equal(&d->addr, canonical) && (!d->abandoned || !stopped(u))) { d->abandoned = false; return 0; }
+    dial_job *j = calloc(1, sizeof *j);
+    ble_dial *d = j ? calloc(1, sizeof *d) : NULL;
+    if (!d) { free(j); return -1; }
+    *j = (dial_job){.u = u, .entry = d, .peer = *p, .dialled_ms = now};
+    d->addr = *canonical; d->next = u->dials; u->dials = d;
+    if (fipsd_runtime_spawn(u->runtime, dial_fiber, j)) { u->dials = d->next; free(d); free(j); return -1; }
+    return 0;
+}
+/* Enqueue for the link's writer and return. With no link at the address the
+ * send fails, after starting a background dial there (upstream send_lane:
+ * connect_async on a miss), so a later send to it, a msg1 resend or data,
+ * finds the channel; an in-flight dial or the dial backoff holds it off, and
+ * its outcome reaches the node as connect_async's does. A challenger's alias
+ * is no device address and is never dialled. The node owns the rest of the
+ * split: it sends nothing to an address it closed except a farewell sealed
+ * before the close, and sends that only on a connection still held
+ * (nostrc-n8pt0). */
 static int send_frame(fipsd_transport *t, const fips_transport_addr *to, const uint8_t *bytes, size_t n)
 {
     ble_instance *u = t->user;
@@ -938,12 +977,16 @@ static int send_frame(fipsd_transport *t, const fips_transport_addr *to, const u
     ble_frame *frame = malloc(sizeof *frame + n);
     if (!frame) return -1;
     frame->len = n; memcpy(frame->bytes, bytes, n);
+    fipsd_ble_peer p; fips_transport_addr canonical;
+    uint32_t failures = 0;
     nsync_mu_lock(&u->mu);
     ble_link *l = ble_pool_get(&u->pool, to);
     int rc = -1;
     if (l && n > ble_link_mtu(l)) BLE_STAT(u, mtu_exceeded);
     else if (l && !(rc = go_channel_try_send(conn_of(l)->queue, frame) ? -1 : 0)) frame = NULL;
     else if (l) { fipsd_transport_stats_error(&u->shared.stats, true); atomic_fetch_add(&u->shared.diagnostics.dropped, 1); }
+    else if (fipsd_ble_peer_from_addr(to, &p) && fipsd_ble_peer_to_addr(&p, &canonical) && !ble_pool_get(&u->pool, &canonical))
+        (void)dial_locked(u, &p, &canonical, ble_now(), &failures);
     nsync_mu_unlock(&u->mu);
     free(frame);
     return rc;
@@ -960,22 +1003,8 @@ static int connect_async(fipsd_transport *t, const fips_transport_addr *to)
     nsync_mu_lock(&u->mu);
     int rc = 0; uint32_t failures = 0;
     if (ble_pool_get(&u->pool, &canonical)) rc = publish_locked(u, FIPSD_TRANSPORT_CONNECTED, &canonical);
-    else if ((failures = ble_dial_backoff_waiting(&u->dial_backoff, &p, now))) {
-        /* Failed lately and not due again: every send to an unconnected
-         * address lands here, so without this a refusing peer is dialled on
-         * every retry. The node sees the failure it is (upstream Failed). */
-        rc = -1;
-    } else {
-        bool pending = false;
-        for (ble_dial *d = u->dials; d && !pending; d = d->next) pending = !d->abandoned && fips_transport_addr_equal(&d->addr, &canonical);
-        dial_job *j = pending ? NULL : calloc(1, sizeof *j);
-        ble_dial *d = j ? calloc(1, sizeof *d) : NULL;
-        if (!pending && (!d || (j->u = u, j->entry = d, j->peer = p, j->dialled_ms = now, d->addr = canonical, d->next = u->dials, u->dials = d,
-                fipsd_runtime_spawn(u->runtime, dial_fiber, j)))) {
-            if (d && u->dials == d) u->dials = d->next;
-            free(d); free(j); rc = -1;
-        }
-    }
+    /* Held off by the dial backoff, the node sees the failure it is (upstream Failed). */
+    else rc = dial_locked(u, &p, &canonical, now, &failures);
     nsync_mu_unlock(&u->mu);
     if (failures) FIPSD_DEBUG(MOD, "%s: dial backing off after %u failed dial(s)", u->name, (unsigned)failures);
     return rc;
