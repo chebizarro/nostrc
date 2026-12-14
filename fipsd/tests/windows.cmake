@@ -248,6 +248,9 @@ foreach(_test FipsdHostOsTest FipsdCliParseTest FipsdServiceStatusTest FipsdCont
   nostrc_describe_test(${_test} OWNER fipsd TARGETS ${_target})
 endforeach()
 
+# Native MSYS2 libsoup supplies the local HTTP/WebSocket relay fixture.
+pkg_check_modules(FIPSD_RELAY_TEST REQUIRED IMPORTED_TARGET libsoup-3.0)
+
 # libfipsnode, the embedded node library (nostrc-n64iq.7/.8).
 include("${CMAKE_CURRENT_LIST_DIR}/fipsnode.cmake")
 
@@ -258,3 +261,30 @@ add_dependencies(fipsd_tests fipsd_udp_backpressure_test)
 add_test(NAME FipsdUdpBackpressureTest COMMAND fipsd_udp_backpressure_test)
 set_tests_properties(FipsdUdpBackpressureTest PROPERTIES TIMEOUT 60 LABELS "fips;transport" ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdUdpBackpressureTest OWNER fipsd TARGETS fipsd_udp_backpressure_test)
+
+# Nostr over the local relay; UDP NAT traversal needs neither TUN nor mesh TCP.
+fipsd_unit_test(fipsd_nostr_runtime_test test_nostr_runtime.c)
+target_sources(fipsd_nostr_runtime_test PRIVATE nostr_relay_fixture.c)
+target_link_libraries(fipsd_nostr_runtime_test PRIVATE PkgConfig::FIPSD_RELAY_TEST)
+fipsd_unit_test(fipsd_nostr_traversal_test test_nostr_traversal.c)
+target_sources(fipsd_nostr_traversal_test PRIVATE stun_fixture.c nostr_relay_fixture.c)
+target_link_libraries(fipsd_nostr_traversal_test PRIVATE PkgConfig::FIPSD_RELAY_TEST)
+add_dependencies(fipsd_tests fipsd_nostr_runtime_test fipsd_nostr_traversal_test)
+add_test(NAME FipsdNostrRuntimeTest COMMAND fipsd_nostr_runtime_test)
+set_tests_properties(FipsdNostrRuntimeTest PROPERTIES TIMEOUT 90 LABELS "fips;nostr;relay"
+  ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdNostrRuntimeTest OWNER fipsd TARGETS fipsd_nostr_runtime_test)
+foreach(scenario IN ITEMS codecs states stun traverse guards)
+  add_test(NAME FipsdNostrTraversal_${scenario} COMMAND fipsd_nostr_traversal_test ${scenario})
+  set_tests_properties(FipsdNostrTraversal_${scenario} PROPERTIES TIMEOUT 90
+    LABELS "fips;nostr;traversal" ENVIRONMENT "FIPSD_WORKERS=2")
+  nostrc_describe_test(FipsdNostrTraversal_${scenario} OWNER fipsd TARGETS fipsd_nostr_traversal_test)
+endforeach()
+
+# With rendezvous linked in, fipsd_lib consumers import libnostr-json.dll
+# even if their config leaves rendezvous off. The build tree has no RPATH.
+get_property(_fipsd_windows_tests DIRECTORY PROPERTY TESTS)
+set_property(TEST ${_fipsd_windows_tests} APPEND PROPERTY ENVIRONMENT_MODIFICATION
+  "PATH=path_list_prepend:$<TARGET_FILE_DIR:nostr_json>")
+set_property(TEST FipsNodeSharedRendezvousTest APPEND PROPERTY ENVIRONMENT_MODIFICATION
+  "PATH=path_list_prepend:$<TARGET_FILE_DIR:fipsnode>")

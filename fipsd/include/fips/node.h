@@ -242,9 +242,8 @@ FIPS_NODE_API int fips_node_peer_status(fips_node *node, const char *npub, fips_
 /* Adds `npub` as a runtime peer. `flags`: 0 (reserved). Idempotent: adding
  * a peer already added succeeds and changes nothing. Errors: EINVAL (NULL,
  * not a valid npub, the node's own npub, flags not 0), ENOTSUP (the node has
- * no Nostr rendezvous: node.rendezvous.nostr.enabled is false, or the
- * platform has none yet, as on Windows), ENETDOWN (the node is stopping,
- * stopped or failed), ENOSPC (the runtime peers already fill
+ * no Nostr rendezvous: node.rendezvous.nostr.enabled is false), ENETDOWN
+ * (the node is stopping, stopped or failed), ENOSPC (the runtime peers fill
  * node.rendezvous.nostr.advert_cache_max_entries less the configured peers),
  * EAGAIN (the rendezvous's command queue was full; nothing changed),
  * ENOMEM. */

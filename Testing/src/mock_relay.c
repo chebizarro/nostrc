@@ -13,12 +13,39 @@
 #include "go.h"
 #include "select.h"
 
+#include <stdarg.h>
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <stdio.h>
 #include <nsync.h>
 #include <unistd.h>
+
+/* Format into a malloc-owned buffer, including on platforms without asprintf. */
+static int mock_relay_format(char **out, const char *format, ...)
+    __attribute__((format(printf, 2, 3)));
+
+static int mock_relay_format(char **out, const char *format, ...)
+{
+    va_list args, copy;
+    va_start(args, format);
+    va_copy(copy, args);
+    int length = vsnprintf(NULL, 0, format, copy);
+    va_end(copy);
+
+    *out = NULL;
+    if (length >= 0) {
+        size_t capacity = (size_t)length + 1;
+        char *buffer = malloc(capacity);
+        if (buffer && vsnprintf(buffer, capacity, format, args) == length) {
+            *out = buffer;
+        } else {
+            free(buffer);
+        }
+    }
+    va_end(args);
+    return *out ? length : -1;
+}
 
 /* Internal subscription tracking */
 typedef struct MockSubscription {
@@ -444,7 +471,7 @@ int nostr_mock_relay_inject_notice(NostrMockRelay *mock, const char *message) {
     if (!mock || !message) return -1;
 
     char *json = NULL;
-    if (asprintf(&json, "[\"NOTICE\",\"%s\"]", message) < 0) {
+    if (mock_relay_format(&json, "[\"NOTICE\",\"%s\"]", message) < 0) {
         return -1;
     }
 
@@ -458,11 +485,11 @@ int nostr_mock_relay_inject_ok(NostrMockRelay *mock, const char *event_id, bool 
 
     char *json = NULL;
     if (reason) {
-        if (asprintf(&json, "[\"OK\",\"%s\",%s,\"%s\"]", event_id, ok ? "true" : "false", reason) < 0) {
+        if (mock_relay_format(&json, "[\"OK\",\"%s\",%s,\"%s\"]", event_id, ok ? "true" : "false", reason) < 0) {
             return -1;
         }
     } else {
-        if (asprintf(&json, "[\"OK\",\"%s\",%s,\"\"]", event_id, ok ? "true" : "false") < 0) {
+        if (mock_relay_format(&json, "[\"OK\",\"%s\",%s,\"\"]", event_id, ok ? "true" : "false") < 0) {
             return -1;
         }
     }
@@ -476,7 +503,7 @@ int nostr_mock_relay_inject_closed(NostrMockRelay *mock, const char *sub_id, con
     if (!mock || !sub_id || !reason) return -1;
 
     char *json = NULL;
-    if (asprintf(&json, "[\"CLOSED\",\"%s\",\"%s\"]", sub_id, reason) < 0) {
+    if (mock_relay_format(&json, "[\"CLOSED\",\"%s\",\"%s\"]", sub_id, reason) < 0) {
         return -1;
     }
 
@@ -489,7 +516,7 @@ int nostr_mock_relay_inject_auth(NostrMockRelay *mock, const char *challenge) {
     if (!mock || !challenge) return -1;
 
     char *json = NULL;
-    if (asprintf(&json, "[\"AUTH\",\"%s\"]", challenge) < 0) {
+    if (mock_relay_format(&json, "[\"AUTH\",\"%s\"]", challenge) < 0) {
         return -1;
     }
 
@@ -502,7 +529,7 @@ int nostr_mock_relay_inject_eose(NostrMockRelay *mock, const char *sub_id) {
     if (!mock || !sub_id) return -1;
 
     char *json = NULL;
-    if (asprintf(&json, "[\"EOSE\",\"%s\"]", sub_id) < 0) {
+    if (mock_relay_format(&json, "[\"EOSE\",\"%s\"]", sub_id) < 0) {
         return -1;
     }
 
@@ -518,7 +545,7 @@ int nostr_mock_relay_inject_event(NostrMockRelay *mock, const char *sub_id, Nost
     if (!event_json) return -1;
 
     char *json = NULL;
-    if (asprintf(&json, "[\"EVENT\",\"%s\",%s]", sub_id, event_json) < 0) {
+    if (mock_relay_format(&json, "[\"EVENT\",\"%s\",%s]", sub_id, event_json) < 0) {
         free(event_json);
         return -1;
     }

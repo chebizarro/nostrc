@@ -5,7 +5,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "nostr_relay_fixture.h"
 #include <libsoup/soup.h>
+#if !defined(_WIN32)
 #include <glib-unix.h>
+#include <unistd.h>
+#endif
 #include <jansson.h>
 #include <nostr-event.h>
 #include <json.h>
@@ -17,7 +20,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
 typedef struct relay relay;
 typedef struct { relay *owner; SoupWebsocketConnection *socket; json_t *subscriptions; } client;
@@ -34,7 +36,13 @@ struct relay {
     char reject_reason[128];
     size_t rejected, nip11_requests;
 };
-struct fixture { GMainContext *context; GMainLoop *loop; pthread_t thread; GoChannel *ready, *requests; int wake[2]; relay relays[2]; };
+struct fixture {
+    GMainContext *context; GMainLoop *loop; pthread_t thread; GoChannel *ready;
+#if !defined(_WIN32)
+    GoChannel *requests; int wake[2];
+#endif
+    relay relays[2];
+};
 static void send_frame(client *c, json_t *frame)
 {
     char *text = json_dumps(frame, JSON_COMPACT); CHECK(text); json_decref(frame);
@@ -171,7 +179,9 @@ static void nip11(SoupServer *server, SoupServerMessage *message, const char *pa
     soup_server_message_set_status(message, SOUP_STATUS_OK, NULL);
     soup_server_message_set_response(message, "application/nostr+json", SOUP_MEMORY_COPY, doc, strlen(doc));
 }
+#if !defined(_WIN32)
 static gboolean receive_request(gint fd, GIOCondition condition, gpointer user);
+#endif
 static void *serve(void *user)
 {
     fixture *f = user; g_main_context_push_thread_default(f->context);
@@ -185,11 +195,15 @@ static void *serve(void *user)
         r->url = g_strdup_printf("ws://127.0.0.1:%d/", g_uri_get_port(uris->data));
         g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
     }
+#if !defined(_WIN32)
     GSource *requests = g_unix_fd_source_new(f->wake[0], G_IO_IN);
     g_source_set_callback(requests, G_SOURCE_FUNC(receive_request), f, NULL);
     g_source_attach(requests, f->context);
+#endif
     CHECK(go_channel_send(f->ready, f) == 0); g_main_loop_run(f->loop);
+#if !defined(_WIN32)
     g_source_destroy(requests); g_source_unref(requests);
+#endif
     for (size_t i = 0; i < 2; ++i) {
         relay *r = &f->relays[i]; soup_server_disconnect(r->server); g_ptr_array_unref(r->clients);
         g_object_unref(r->server); json_decref(r->events); json_decref(r->armed); g_free(r->url);
@@ -254,6 +268,7 @@ static gboolean on_server(gpointer user)
     }
     CHECK(go_channel_send(q->done, q) == 0); return G_SOURCE_REMOVE;
 }
+#if !defined(_WIN32)
 /* Only the server thread touches the live GMainContext, including its source
  * list during shutdown. The channel owns request publication; the pipe wakes
  * the owner without invoking GLib from a second thread. */
@@ -264,10 +279,19 @@ static gboolean receive_request(gint fd, GIOCondition condition, gpointer user)
     CHECK(go_channel_try_receive(f->requests, &q) == 0 && q);
     (void)on_server(q); return G_SOURCE_CONTINUE;
 }
+#endif
 static void dispatch(fixture *f, request *q)
 {
+#if defined(_WIN32)
+    /* Attaching (unlike invoking) never runs the request on its caller. */
+    GSource *source = g_idle_source_new();
+    g_source_set_callback(source, on_server, q, NULL);
+    CHECK(g_source_attach(source, f->context));
+    g_source_unref(source);
+#else
     CHECK(go_channel_send(f->requests, q) == 0);
     CHECK(write(f->wake[1], "x", 1) == 1);
+#endif
     void *done; CHECK(go_channel_receive(q->done, &done) == 0 && done == q);
 }
 void fixture_call(fixture *f, operation op, int relay_index, const char *json)
@@ -283,7 +307,9 @@ fixture *fixture_start(void)
         f->relays[i].req_refused = go_channel_create(1);
         CHECK(f->relays[i].refetch_req && f->relays[i].req_fanout && f->relays[i].req_refused);
     }
+#if !defined(_WIN32)
     f->requests = go_channel_create(16); CHECK(f->requests && pipe(f->wake) == 0);
+#endif
     f->loop = g_main_loop_new(f->context, FALSE); CHECK(pthread_create(&f->thread, NULL, serve, f) == 0);
     void *ready; CHECK(go_channel_receive(f->ready, &ready) == 0 && ready == f); return f;
 }
@@ -299,8 +325,8 @@ char *fixture_latest(fixture *f, size_t index, int kind, const char *author, siz
 static void call(request *q)
 {
     q->done = go_channel_create(1); CHECK(q->done);
-    g_main_context_invoke(q->f->context, on_server, q);
-    void *done; CHECK(go_channel_receive(q->done, &done) == 0 && done == q); go_channel_unref(q->done);
+    dispatch(q->f, q);
+    go_channel_unref(q->done);
 }
 void fixture_reject(fixture *f, size_t index, int kind, int count, const char *reason)
 {
@@ -328,7 +354,9 @@ void fixture_wait_refetch_req(fixture *f, size_t index)
 void fixture_destroy(fixture *f)
 {
     fixture_call(f, STOP, 0, NULL); CHECK(pthread_join(f->thread, NULL) == 0);
+#if !defined(_WIN32)
     close(f->wake[0]); close(f->wake[1]); go_channel_unref(f->requests);
+#endif
     for (size_t i = 0; i < 2; ++i) { go_channel_unref(f->relays[i].refetch_req); go_channel_unref(f->relays[i].req_fanout); go_channel_unref(f->relays[i].req_refused); }
     g_main_loop_unref(f->loop); g_main_context_unref(f->context); go_channel_unref(f->ready); free(f);
 }

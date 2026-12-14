@@ -137,11 +137,9 @@ endif()
 # Runtime peers over the Nostr rendezvous (nostrc-5ectc): three processes,
 # configured_only, no peers in YAML, the in-process relay fixture and a
 # loopback STUN responder; against the shared library and the static archive.
-# POSIX only: the rendezvous is not ported to Windows (runtime_unsupported.c),
-# where FipsNode{Shared,Static}ApiTest check the calls' ENOTSUP. fipsd_lib is
-# linked for the relay fixture alone (libnostr, libgo); the test itself uses
-# only fips/node.h, and libfipsnode's own copies stay hidden.
-if(NOT WIN32 AND TARGET PkgConfig::FIPSD_RELAY_TEST)
+# fipsd_lib is linked for the relay fixture alone (libnostr, libgo); the
+# test itself uses only fips/node.h, and libfipsnode's own copies stay hidden.
+if(TARGET PkgConfig::FIPSD_RELAY_TEST)
   foreach(_variant IN ITEMS shared static)
     set(_target fipsnode_rendezvous_${_variant}_test)
     add_executable(${_target} test_fipsnode_rendezvous.c nostr_relay_fixture.c)

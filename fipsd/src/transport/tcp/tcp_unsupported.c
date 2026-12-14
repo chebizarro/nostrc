@@ -4,6 +4,8 @@
 #include "transport/tcp/tcp.h"
 #include "log.h"
 void fipsd_tcp_destroy(fipsd_transport *t) { (void)t; }
+bool fipsd_tcp_is(const fipsd_transport *t) { (void)t; return false; }
+GoChannel *fipsd_tcp_bound(fipsd_transport *t) { (void)t; return NULL; }
 int fipsd_tcp_register_config(fipsd_transport_registry *r, const fipsd_config *config,
     fipsd_transport **owned, size_t *count)
 {

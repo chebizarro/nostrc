@@ -30,8 +30,8 @@ names the counterpart with `fips_node_peer_add(node, npub, 0)` once its own
 node runs (ABI 3). The node then follows that peer's advert and answers its
 traversal offers, and the link arrives as `FIPS_EVENT_PEER_UP`.
 `fips_node_peer_remove` stops answering the peer's offers but keeps a link
-that is already up. These calls return `ENOTSUP` on Windows, which has no
-relay rendezvous yet.
+that is already up. These calls return `ENOTSUP` when the node has no Nostr
+rendezvous (`node.rendezvous.nostr.enabled` is false).
 
 A host that already knows a peer's address can dial it once, like the control
 `connect` command, with `fips_node_peer_connect(node, npub, "tcp",

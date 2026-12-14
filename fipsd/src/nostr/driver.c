@@ -9,7 +9,12 @@
 #include "transport/udp/udp.h"
 #include <select.h>
 #include <ctype.h>
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <netdb.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sodium.h>

@@ -10,8 +10,7 @@
  *         the state as a level: RUNNING from a start whose transport binds,
  *         DEGRADED while it cannot, then RUNNING with FIPS_EVENT_STATE;
  *         the runtime-peer calls' arguments and ENOTSUP without a Nostr
- *         rendezvous (none at all on Windows yet); fips_node_peer_connect's
- *         contract (ABI 4).
+ *         rendezvous; fips_node_peer_connect's contract (ABI 4).
  *   pair  two nodes in two processes over UDP 127.0.0.1: the child dials
  *         the parent; the parent learns the child's npub from its PEER_UP
  *         event, checks the peer status, connects by npub and exchanges
@@ -406,18 +405,6 @@ static void scenario_api(void)
     OK(fips_node_status_get(n, &st));
     CHECK(st.state == FIPS_NODE_STOPPED);
     fips_node_destroy(n);
-#if defined(_WIN32)
-    /* No relay rendezvous on this platform yet: a node configured for one is
-     * built (its start fails) and has no runtime peers either. Never started,
-     * so the relay is never contacted. */
-    fips_node_config *c5 = config_for(
-        "node: {rendezvous: {nostr: {enabled: true, advert_relays: ['ws://127.0.0.1:9/'], dm_relays: ['ws://127.0.0.1:9/']}}}\n"
-        "transports: {udp: {bind_addr: '127.0.0.1:0'}}\n");
-    OK(fips_node_create(c5, &n, NULL, 0));
-    fips_node_config_free(c5);
-    CHECK(fips_node_peer_add(n, npub2, 0) == ENOTSUP && fips_node_peer_remove(n, npub2) == ENOTSUP);
-    fips_node_destroy(n);
-#endif
     puts("libfipsnode api: ok");
 }
 

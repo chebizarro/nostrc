@@ -1,12 +1,15 @@
 #define _POSIX_C_SOURCE 200809L
+#include "nostr/sweep_wait.h"
 #include "nostr/runtime.h"
 #include "nostr/internal.h"
 #include "nostr/signal_gate.h"
 #include "nostr/signal_route.h"
 #include "host_os.h"
 #include "transport/presence.h"
-#include <arpa/inet.h>
+#include "rendezvous_test_socket.h"
+#if !defined(_WIN32)
 #include <netdb.h>
+#endif
 #include <fips/identity/encoding.h>
 #include "nostr_relay_fixture.h"
 #include <select.h>
@@ -129,6 +132,12 @@ static void resolved_hostname(void)
 }
 static void pure(void)
 {
+    fn_sweep_wait wait;
+    CHECK(fn_sweep_wait_init(&wait));
+    CHECK(fn_sweep_wait_for(&wait, 0) == 0);
+    fn_sweep_wait_stop(&wait);
+    CHECK(fn_sweep_wait_for(&wait, 1000) == 1); /* stop before the deadline wakes the waiter */
+    fn_sweep_wait_destroy(&wait);
     fn_sweep sweep = {0};
     CHECK(!fn_sweep_take(&sweep, 999999)); /* no elapsed time substitutes for EOSE */
     fn_sweep_eose(&sweep, 100, 5000);

@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "nostr/sweep_wait.h"
 #include "nostr/runtime.h"
 #include "nostr/internal.h"
 #include "nostr/inbox.h"
@@ -7,10 +8,7 @@
 #include "host_os.h"
 #include <errno.h>
 #include <pthread.h>
-#include <fcntl.h>
 #include <limits.h>
-#include <poll.h>
-#include <unistd.h>
 #include <stdio.h>
 #include <nostr-simple-pool.h>
 #include <nostr-subscription.h>
@@ -99,7 +97,7 @@ struct fipsd_nostr_runtime {
     size_t peer_cap, session_cap, outgoing_cap, incoming_cap, sender_cap;
     fn_sweep startup_sweep;
     GoChannel *sweep_wake;
-    int sweep_stop[2];
+    fn_sweep_wait sweep_stop;
     pthread_t sweep_thread;
     bool sweep_thread_started;
     uint64_t sweep_delay_ms;
@@ -143,13 +141,12 @@ static uint64_t clock_ms(clockid_t clock)
 static uint64_t wall(void) { return clock_ms(CLOCK_REALTIME); }
 static uint64_t mono(void) { return clock_ms(CLOCK_MONOTONIC); }
 /* go_select_timeout on a pthread waits on CLOCK_REALTIME. Use a one-shot
- * relative poll of the shutdown fd to wake the actor independently of
+ * relative wait to wake the actor independently of
  * wall-clock changes. This worker never touches relay or peer state. */
 static void *sweep_timer(void *user)
 {
     fipsd_nostr_runtime *r = user;
     const uint64_t due = r->startup_sweep.due;
-    struct pollfd stop = {.fd = r->sweep_stop[0], .events = POLLIN};
     for (;;) {
         uint64_t now = mono();
         if (now >= due) {
@@ -157,9 +154,9 @@ static void *sweep_timer(void *user)
             break;
         }
         uint64_t remaining = due - now;
-        int rc = poll(&stop, 1, remaining > INT_MAX ? INT_MAX : (int)remaining);
-        if (rc > 0) break; /* write end closed by actor teardown */
-        if (rc < 0 && errno != EINTR) {
+        int rc = fn_sweep_wait_for(&r->sweep_stop, remaining > INT_MAX ? INT_MAX : (int)remaining);
+        if (rc > 0) break;
+        if (rc < 0) {
             FIPSD_ERROR("nostr", "startup sweep timer failed");
             r->cancel.cancel(r->cancel.context);
             break;
@@ -172,22 +169,20 @@ static bool arm_sweep(fipsd_nostr_runtime *r)
     if (r->startup_sweep.armed) return true;
     fn_sweep_eose(&r->startup_sweep, mono(), r->sweep_delay_ms);
     if (!r->sweep_delay_ms) return true; /* serviced directly by the actor */
-    if (pipe(r->sweep_stop) != 0) return false;
-    if (fcntl(r->sweep_stop[0], F_SETFD, FD_CLOEXEC) == 0 &&
-        fcntl(r->sweep_stop[1], F_SETFD, FD_CLOEXEC) == 0 &&
-        pthread_create(&r->sweep_thread, NULL, sweep_timer, r) == 0) {
+    if (!fn_sweep_wait_init(&r->sweep_stop)) return false;
+    if (pthread_create(&r->sweep_thread, NULL, sweep_timer, r) == 0) {
         r->sweep_thread_started = true;
         return true;
     }
-    close(r->sweep_stop[0]); close(r->sweep_stop[1]);
+    fn_sweep_wait_destroy(&r->sweep_stop);
     return false;
 }
 static void stop_sweep_timer(fipsd_nostr_runtime *r)
 {
     if (!r->sweep_thread_started) return;
-    close(r->sweep_stop[1]);
+    fn_sweep_wait_stop(&r->sweep_stop);
     pthread_join(r->sweep_thread, NULL);
-    close(r->sweep_stop[0]);
+    fn_sweep_wait_destroy(&r->sweep_stop);
     r->sweep_thread_started = false;
 }
 static bool canceled(void *user)
