@@ -619,7 +619,7 @@ int fips_node_peer_connect(fips_node *node, const char *npub, const char *transp
     if (r) return r;
     fips_connect_outcome done;
     switch (o) {
-    case FIPSD_PEER_CONNECT_DIALING: done = FIPS_CONNECT_DIALING; break;
+    case FIPSD_PEER_CONNECT_DIALING: case FIPSD_PEER_CONNECT_REFRESHED: done = FIPS_CONNECT_DIALING; break;
     case FIPSD_PEER_CONNECT_HELD: done = FIPS_CONNECT_HELD; break;
     case FIPSD_PEER_CONNECT_LIVE: done = FIPS_CONNECT_PEER_LIVE; break;
     case FIPSD_PEER_CONNECT_CANDIDATE: done = FIPS_CONNECT_PATH_CANDIDATE; break;

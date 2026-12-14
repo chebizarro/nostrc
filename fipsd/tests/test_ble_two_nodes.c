@@ -158,6 +158,21 @@ static void links_down(test_node *a, test_node *b)
     fipsd_node_notice *e = nt_await(a, FIPSD_NOTICE_LINK_DOWN, &b->identity.node_addr, NT_WAIT_MS); assert(e); free(e);
     e = nt_await(b, FIPSD_NOTICE_LINK_DOWN, &a->identity.node_addr, NT_WAIT_MS); assert(e); free(e);
 }
+/* nostrc-zx71h: a node-directed disconnect's Disconnect reaches the peer over
+ * BLE before the node closes the channel, so the peer's LINK_DOWN is that
+ * Disconnect, with the sender's reason, not the lost carrier (LinkDead,
+ * TransportFailure). Upstream 6e44e88b
+ * ble_lifecycle::api_disconnect_over_ble_delivers_the_disconnect_before_closing. */
+static void farewell_down(test_node *a, test_node *b, fips_fmp_disconnect_reason reason)
+{
+    fipsd_node_notice *e = nt_await(a, FIPSD_NOTICE_LINK_DOWN, &b->identity.node_addr, NT_WAIT_MS); assert(e); free(e);
+    e = nt_await(b, FIPSD_NOTICE_LINK_DOWN, &a->identity.node_addr, NT_WAIT_MS); assert(e);
+    if (e->depth != FIPS_REKEY_CLOSE_Disconnect || e->value != reason)
+        fprintf(stderr, "peer's LINK_DOWN: close %llu, reason %s\n", (unsigned long long)e->depth,
+            fips_fmp_disconnect_reason_name((fips_fmp_disconnect_reason)e->value));
+    assert(e->depth == FIPS_REKEY_CLOSE_Disconnect && e->value == reason);
+    free(e);
+}
 /* Pending handshake legs in a fresh view (show_connections). */
 static size_t legs_of(test_node *n)
 {
@@ -365,7 +380,7 @@ static void discovery_proof(void)
     }
     /* 5. A node-directed disconnect, then the node's redial over the learned PSM. */
     assert(fipsd_node_handlers_disconnect(a.h, &b.identity.node_addr) == 0);
-    links_down(&a, &b);
+    farewell_down(&a, &b, FIPS_FMP_Shutdown);
     assert(fipsd_node_handlers_connect(a.h, &b.identity, (fips_transport_id){1}, b.addr) == 0);
     links_up(&a, &b);
     discovery_settled(&a, &b, root, "node-directed redial", true);

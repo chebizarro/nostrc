@@ -1,32 +1,35 @@
-/* nostrc-n8pt0: a farewell goes only on the connection it was sealed for.
- * The node seals Disconnect as a link's removal begins and closes the link's
- * connection in that same dispatcher step, so the sealed farewell reaches the
- * send after the close; upstream sends it before the close. A transport that
- * connects on a miss (BLE, as upstream send_lane) would dial the address the
- * node had just closed, so the dispatcher sends a farewell only while the
- * transport still holds a connection at its address. The fixture's server
- * stands in for a connection-oriented transport: it reports the address
- * connected (while the connection is held, or until the node closes it), and
- * counts the sends that reach it once the node has closed the address. */
+/* nostrc-zx71h (was nostrc-n8pt0): a link's Disconnect farewell reaches the
+ * transport before the node closes the link's connection, as upstream
+ * 6e44e88b sends it before admin_removal closes the pair. The node seals it
+ * inline as the removal begins; the close that follows in the same dispatcher
+ * step drains it (TCP, BLE). It goes only on a connection the transport still
+ * holds: a transport that connects on a miss (BLE send_lane) must not dial
+ * the address the node is closing for a farewell nobody can hear. The
+ * fixture's server stands in for a connection-oriented transport: it reports
+ * the address connected (until the node closes it, or never when the
+ * connection was already lost), and counts the sends that reach it once the
+ * node has closed the address. */
 #include "handshake_fixture.h"
 #include <stdatomic.h>
 #include <stdio.h>
 
 static handshake_fixture *fx;
 static fipsd_transport_ops loop_ops; /* the fixture's server ops, wrapped below */
-static atomic_bool keeps_connection, closed;
-static atomic_uint after_close;
+static atomic_bool lost, closed;
+static atomic_uint after_close, to_client;
 static void close_wrapped(fipsd_transport *t, const fips_transport_addr *a)
 { loop_ops.close_connection(t, a); atomic_store(&closed, true); }
 static fipsd_transport_connection state_of(fipsd_transport *t, const fips_transport_addr *a)
 {
     (void)t; (void)a;
-    return atomic_load(&keeps_connection) || !atomic_load(&closed) ? FIPSD_TRANSPORT_CONN_CONNECTED : FIPSD_TRANSPORT_CONN_NONE;
+    return !atomic_load(&lost) && !atomic_load(&closed) ? FIPSD_TRANSPORT_CONN_CONNECTED : FIPSD_TRANSPORT_CONN_NONE;
 }
 static int send_wrapped(fipsd_transport *t, const fips_transport_addr *to, const uint8_t *bytes, size_t n)
 {
-    if (atomic_load(&closed) && fips_transport_addr_equal(to, fipsd_loopback_transport_address(fx->client)))
-        atomic_fetch_add(&after_close, 1);
+    if (fips_transport_addr_equal(to, fipsd_loopback_transport_address(fx->client))) {
+        atomic_fetch_add(&to_client, 1);
+        if (atomic_load(&closed)) atomic_fetch_add(&after_close, 1);
+    }
     return loop_ops.send(t, to, bytes, n);
 }
 static void read_send_failed(handshake_fixture *f, void *arg) { *(uint64_t *)arg = f->h->counters.send_failed; }
@@ -47,10 +50,11 @@ static bool is_farewell(handshake_fixture *f, const fipsd_transport_event *e)
     fips_fmp_disconnect d;
     return fips_fmp_disconnect_decode(&r, &d, NULL) == FIPS_OK && d.reason == FIPS_FMP_Shutdown;
 }
-static void farewell(bool held)
+static void farewell(bool connection_lost)
 {
     handshake_fixture f; hf_init(&f); fx = &f;
-    atomic_store(&keeps_connection, held); atomic_store(&closed, false); atomic_store(&after_close, 0);
+    atomic_store(&lost, false); atomic_store(&closed, false);
+    atomic_store(&after_close, 0); atomic_store(&to_client, 0);
     loop_ops = f.server_ops;
     f.server_ops.close_connection = close_wrapped; f.server_ops.connection_state = state_of; f.server_ops.send = send_wrapped;
     hf_start(&f, 0x42);
@@ -59,38 +63,33 @@ static void farewell(bool held)
     hf_heartbeat(&f);
     hf_state s; hf_snapshot(&f, &s); assert(s.peers == 1);
     uint64_t failed_before = 0; hf_call(&f, read_send_failed, &failed_before);
-    f.sealed = go_channel_create(256); assert(f.sealed);
+    atomic_store(&lost, connection_lost);
+    unsigned sends_before = atomic_load(&to_client);
     hf_call(&f, disconnect, NULL);
-    assert(f.closed == 1 && atomic_load(&closed)); /* the close ran in the disconnect's own step */
-    if (held) {
-        /* The transport still holds the connection: the farewell goes on it. */
+    /* The close ran in the disconnect's own step, and the farewell's send
+     * (or its refusal) before it: nothing reached the address afterwards. */
+    assert(f.closed == 1 && atomic_load(&closed) && !atomic_load(&after_close));
+    uint64_t failed = 0; hf_call(&f, read_send_failed, &failed);
+    if (!connection_lost) {
+        assert(atomic_load(&to_client) == sends_before + 1 && failed == failed_before);
         for (;;) {
             fipsd_transport_event *e = hf_wire(&f, FIPS_FMP_PHASE_ESTABLISHED);
             bool found = is_farewell(&f, e); free(e);
             if (found) break;
         }
-        assert(atomic_load(&after_close) >= 1);
     } else {
-        /* Every seal result after the close is a wake; the farewell's is the
-         * one that leaves it unsent. It never reaches the transport. */
-        uint64_t failed = failed_before;
-        while (failed == failed_before && !atomic_load(&after_close)) {
-            hf_wait(f.sealed);
-            hf_call(&f, read_send_failed, &failed);
-        }
-        assert(!atomic_load(&after_close) && failed == failed_before + 1);
+        /* Unsent and accounted so; the transport never saw it. */
+        assert(atomic_load(&to_client) == sends_before && failed == failed_before + 1);
         void *v; while (go_channel_try_receive(f.wire, &v) == 0) { assert(!is_farewell(&f, v)); free(v); }
     }
     hf_snapshot(&f, &s); assert(s.peers == 0);
-    GoChannel *sealed = f.sealed;
     hf_destroy(&f); fx = NULL;
-    go_channel_unref(sealed);
 }
 int main(void)
 {
-    farewell(true);
-    puts("farewell: sealed after the close, sent on the connection the transport still holds: ok");
     farewell(false);
-    puts("farewell: the transport closed the connection, so the farewell is not sent and nothing is dialled for it: ok");
+    puts("farewell: sealed and sent on the held connection before the node closed it: ok");
+    farewell(true);
+    puts("farewell: the connection was already lost, so it is not sent and nothing is dialled for it: ok");
     return 0;
 }

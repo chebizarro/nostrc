@@ -25,6 +25,8 @@ typedef struct handshake_plan {
     fips_node_addr removed_peer;
     bool removed;
     fips_settle_why removed_why;
+    fips_rekey_close removed_close; /* the removal's own, for LINK_DOWN */
+    fips_fmp_disconnect_reason removed_reason;
     fips_rekey_close close;
     fips_fmp_disconnect_reason reason;
     /* A redial's proof (LEG_HEARD): the leg's address, and what the node read
@@ -223,22 +225,44 @@ static bool dial_open(handlers *h, pending_leg *leg)
 
 bool hs_dial(handlers *h, const fips_peer_identity *peer, fips_transport_id transport, const fips_transport_addr *addr, bool configured)
 { return hs_dial_from(h, peer, transport, addr, configured, FIPSD_DIAL_ADDRESSED); }
+/* Upstream OutboundConnect gate: before reserve, index allocation or DH. */
+static bool dial_admitted(handlers *h, const fips_peer_identity *peer)
+{
+    if (!memcmp(peer->node_addr.bytes, h->me.bytes, 16)) return false;
+    if (hs_acl_authorize(h, peer, "outbound_connect")) return true;
+    hs_notice(h, FIPSD_NOTICE_HANDSHAKE_FAILED, &peer->node_addr, NULL, 0); return false;
+}
+static bool dial_leg(handlers *h, const fips_peer_identity *peer, fips_transport_id transport,
+                     const fips_transport_addr *addr, bool configured, fipsd_dial_origin origin, bool beside);
 bool hs_dial_from(handlers *h, const fips_peer_identity *peer, fips_transport_id transport, const fips_transport_addr *addr,
                   bool configured, fipsd_dial_origin origin)
 {
-    if (!memcmp(peer->node_addr.bytes, h->me.bytes, 16)) return false;
-    /* Upstream OutboundConnect gate: before reserve, index allocation or DH. */
-    if (!hs_acl_authorize(h, peer, "outbound_connect")) {
-        hs_notice(h, FIPSD_NOTICE_HANDSHAKE_FAILED, &peer->node_addr, NULL, 0); return false;
-    }
+    if (!dial_admitted(h, peer)) return false;
     if (hs_rec_find(h, &peer->node_addr) || leg_find(h, &peer->node_addr)) return true;
+    return dial_leg(h, peer, transport, addr, configured, origin, false);
+}
+/* The core opens the leg's link beside the held one (its CONNECTING records
+ * where the peer is held) and settles it at the leg's msg2, as it does the
+ * other half of a crossing: a restart at a newer epoch, or a move onto the
+ * leg's link. */
+bool hs_dial_beside(handlers *h, const fips_peer_identity *peer, fips_transport_id transport,
+                    const fips_transport_addr *addr, bool *started)
+{
+    *started = false;
+    if (!dial_admitted(h, peer)) return false;
+    if (leg_find(h, &peer->node_addr)) return true;
+    return *started = dial_leg(h, peer, transport, addr, false, FIPSD_DIAL_ADDRESSED, true);
+}
+static bool dial_leg(handlers *h, const fips_peer_identity *peer, fips_transport_id transport,
+                     const fips_transport_addr *addr, bool configured, fipsd_dial_origin origin, bool beside)
+{
     fipsd_transport *t = hs_transport(h, transport);
     if (!t) { hs_notice(h, FIPSD_NOTICE_HANDSHAKE_FAILED, &peer->node_addr, NULL, 0); return false; }
     pending_leg *leg = NULL;
     for (size_t i = 0; i < h->cfg.peer_capacity && !leg; ++i) if (!h->legs[i].used) leg = &h->legs[i];
     if (!leg) return false;
     memset(leg, 0, sizeof *leg);
-    leg->used = true; leg->configured = configured; leg->origin = origin;
+    leg->used = true; leg->configured = configured; leg->origin = origin; leg->beside = beside;
     leg->expected = *peer; leg->transport = transport; leg->addr = *addr;
     leg->started = hs_now(h);
     if (fipsd_peer_table_reserve(h->peers->table, transport, &leg->ticket) != FIPSD_ADMIT_OK) {
@@ -261,16 +285,20 @@ bool hs_dial_from(handlers *h, const fips_peer_identity *peer, fips_transport_id
  * dial guard does (a shared-address transport carries both directions on one
  * address, so the address cannot tell them apart), admits one per peer and none
  * while a link is held: a leg alive beside a link was dialled before that link
- * promoted, the other half of a crossing. As upstream, only its own msg2
- * settles the tie-break (Swap/Keep, or a restart at a newer epoch), or its
- * handshake timeout ends it. Nothing else known before that msg2 decides it:
- * a msg1 is IK-authentic but replayable, and the link's first AEAD frame says
- * nothing about the epoch the leg's msg2 will carry. The one addition is the
- * link's loss, below. */
-static void crossing_leg_end(handlers *h, const fips_node_addr *peer)
+ * promoted, the other half of a crossing, unless an operator connect dialled
+ * it beside a link gone quiet (hs_dial_beside, nostrc-fz3ea). As upstream,
+ * only its own msg2 settles the tie-break (Swap/Keep, or a restart at a newer
+ * epoch), or its handshake timeout ends it. Nothing else known before that
+ * msg2 decides it: a msg1 is IK-authentic but replayable, and the link's first
+ * AEAD frame says nothing about the epoch the leg's msg2 will carry. The one
+ * addition is the link's loss, below, which ends a crossing leg (it may ride
+ * the lost channel). A leg dialled beside the link is there to replace it and
+ * survives its loss, unless it shares the lost link's pair. */
+static void crossing_leg_end(handlers *h, const fips_node_addr *peer, const fips_settle_pair *lost)
 {
     pending_leg *leg = leg_find(h, peer);
     if (!leg) return;
+    if (leg->beside && !fips_settle_pair_equal(lost, &(fips_settle_pair){leg->transport, leg->addr})) return;
     char hex[33]; (void)fips_node_addr_format(peer, hex, sizeof hex);
     FIPSD_DEBUG(HMOD, "link with %s lost: ending its crossing handshake leg", hex);
     leg_free(h, leg);
@@ -287,16 +315,20 @@ static void remove_peer_carry(handlers *h, peer_rec *rec, fips_rekey_close why, 
     restart_forget(h, rec);
     rec->disconnecting = true;
     /* From here a queued data frame comes back unsent and is dropped as stale
-     * at completion, as before worker send; the farewell is dispatcher-sent. */
+     * at completion, as before worker send. */
     fipsd_dp_link_moved(h, rec);
     {
         char hex[33]; (void)fips_node_addr_format(&rec->addr, hex, sizeof hex);
         FIPSD_INFO(HMOD, "closing link with %s (%s, close=%d)", hex, fips_fmp_disconnect_reason_name(reason), (int)why);
     }
+    /* The farewell reaches the transport here, before anything closes the
+     * link's connection: the host close after settlement and a core Close
+     * both follow this Remove (nostrc-zx71h; upstream api_disconnect,
+     * bar_redial and shutdown all send it before the removal). */
     if (notify_peer) {
         fips_fmp_disconnect d = {reason};
         uint8_t msg[8]; fips_writer w; fips_writer_init(&w, msg, sizeof msg);
-        if (fips_fmp_disconnect_encode(&d, &w, NULL) == FIPS_OK) (void)hs_link_send(h, rec, msg, fips_writer_len(&w));
+        if (fips_fmp_disconnect_encode(&d, &w, NULL) == FIPS_OK) (void)fipsd_dp_link_farewell(h, rec, msg, fips_writer_len(&w));
     }
     fips_node_addr addr = rec->addr;
     fipsd_active_peer *peer = rec->peer;
@@ -531,6 +563,7 @@ static void apply_plan(void *ctx, const fips_settle_output *o, fips_rekey_index_
             sodium_memzero(&rec->restart, sizeof rec->restart);
         }
         x->removed = true; x->removed_peer = rec->addr; x->removed_why = o->why;
+        x->removed_close = why; x->removed_reason = reason;
         remove_peer_carry(h, rec, why, x->notify, reason, &x->carry, same_process);
         hs_peering_removed(h, &o->peer, o->why, replaced);
         break;
@@ -570,6 +603,7 @@ static void apply_plan(void *ctx, const fips_settle_output *o, fips_rekey_index_
                 }
             }
             x->removed = true; x->removed_peer = old->addr;
+            x->removed_close = FIPS_REKEY_CLOSE_CrossConnectionMove; x->removed_reason = FIPS_FMP_Other;
             remove_peer_carry(h, old, FIPS_REKEY_CLOSE_CrossConnectionMove,
                 false, FIPS_FMP_Other, &x->carry, carry_peer);
             ++h->counters.hs_cross_swap;
@@ -681,8 +715,10 @@ static bool settle(handshake_plan *x, const fips_settle_input *in, fips_instant 
      * connection also retires here, before notifying either endpoint. */
     if (x->removed) {
         if (x->close == FIPS_REKEY_CLOSE_LinkDead || x->close == FIPS_REKEY_CLOSE_Disconnect)
-            crossing_leg_end(x->h, &x->removed_peer);
-        hs_notice(x->h, FIPSD_NOTICE_LINK_DOWN, &x->removed_peer, NULL, 0);
+            crossing_leg_end(x->h, &x->removed_peer, &x->removed_pair);
+        fipsd_node_notice down = {.kind = FIPSD_NOTICE_LINK_DOWN, .peer = x->removed_peer,
+            .depth = x->removed_close, .value = x->removed_reason};
+        hs_notice_full(x->h, &down, NULL, 0);
     }
     if (x->adopt && x->created) hs_path_peer_renew(x->h, x->created);
     if (x->redial && x->created) {

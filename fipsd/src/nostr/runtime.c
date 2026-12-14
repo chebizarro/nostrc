@@ -275,13 +275,17 @@ static bool nip(const RelayInformationDocument *doc, int n)
     for (int i = 0; i < doc->supported_nips_count; ++i) if (doc->supported_nips[i] == n) return true;
     return false;
 }
+/* Every REQ fipsd sends carries one filter: traversal (21059 #p), the advert
+ * REQ and its replacement (37195 #d), and the one-result refetch. */
+#define FILTERS_PER_REQ 1
 bool fipsd_nostr_relay_capable(const RelayInformationDocument *doc, bool signals)
 {
     (void)signals; /* 21059 is NIP-01 ephemeral; NIP-59 is client-side crypto. */
     if (!doc || !nip(doc, 1) || !nip(doc, 40)) return false;
     const RelayLimitationDocument *l = doc->limitation;
     return !l || ((!l->auth_required || nip(doc, 42)) && !l->payment_required && !l->min_pow_difficulty &&
-        (!l->max_filters || l->max_filters >= 2) && (!l->max_subscriptions || l->max_subscriptions >= 2));
+        (!l->max_filters || l->max_filters >= FILTERS_PER_REQ) &&
+        (!l->max_subscriptions || l->max_subscriptions >= 2));
 }
 fipsd_nostr_refetch_outcome fipsd_nostr_refetch_decide(bool complete, bool any,
     bool matching, bool valid, bool room, bool cached, uint64_t old, uint64_t next)

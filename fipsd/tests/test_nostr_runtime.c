@@ -190,6 +190,11 @@ static void pure(void)
     CHECK(fipsd_nostr_relay_capable(info, true)); nostr_nip11_free_info(info);
     info = nostr_nip11_parse_info("{\"supported_nips\":[1],\"limitation\":{\"payment_required\":true}}");
     CHECK(!fipsd_nostr_relay_capable(info, false)); nostr_nip11_free_info(info);
+    /* nostrc-bubmr: one filter per REQ; concurrency is max_subscriptions'. */
+    info = nostr_nip11_parse_info("{\"supported_nips\":[1,40],\"limitation\":{\"max_filters\":1,\"max_subscriptions\":2}}");
+    CHECK(fipsd_nostr_relay_capable(info, true)); nostr_nip11_free_info(info);
+    info = nostr_nip11_parse_info("{\"supported_nips\":[1,40],\"limitation\":{\"max_filters\":1,\"max_subscriptions\":1}}");
+    CHECK(!fipsd_nostr_relay_capable(info, true)); nostr_nip11_free_info(info);
     /* A one-hour publish ticker must not delay cancellation for an hour. */
     Ticker *ticker = create_ticker(3600000); CHECK(ticker); stop_ticker(ticker);
 }
@@ -488,6 +493,49 @@ static void replacement_refused(fips_identity *me, fips_secp *secp)
     void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);
     puts("refused replacement advert REQ: restricted keeps the served one; a cap makes room and recovers: OK");
 }
+/* nostrc-bubmr: every REQ carries one filter, so a relay whose NIP-11 caps
+ * limitation.max_filters at 1 is usable. Both relays enforce that cap (CLOSED
+ * on a REQ with more): the traversal and advert REQs, the advert REQ's
+ * replacement and the one-result refetch all reach them, none over it. */
+static void one_filter_relays(fips_identity *me, fips_secp *secp)
+{
+    fixture *f = fixture_start();
+    fixture_max_filters(f, 0, 1); fixture_max_filters(f, 1, 1);
+    fips_identity *peer; char key[65];
+    CHECK(fips_identity_generate(secp, fipsd_host_os_entropy(), &peer) == FIPS_IDENTITY_OK);
+    fips_xonly_pubkey k = fips_identity_pubkey(peer); sodium_bin2hex(key, sizeof key, k.bytes, 32);
+    char *json = advert(peer, now_ms() / 1000 - 10, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, SEED, -1, json); free(json);
+    char yaml[1024]; snprintf(yaml, sizeof yaml, "node: {rendezvous: {nostr: {enabled: true, policy: configured_only, "
+        "advertise: true, startup_sweep_delay_secs: 0, advert_relays: ['%s', '%s'], dm_relays: ['%s', '%s']}}}\n",
+        fixture_url(f, 0), fixture_url(f, 1), fixture_url(f, 0), fixture_url(f, 1));
+    fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(config);
+    observer o = {.notices = go_channel_create(256)};
+    fipsd_rendezvous_driver driver = {.user = &o, .dial_candidate = dial, .local_advert = local,
+        .boundary = boundary, .publish_result = published, .refetch_result = fetched};
+    fipsd_nostr_runtime *r = fipsd_nostr_runtime_create(config, me, NULL, driver); CHECK(r); fipsd_config_free(config);
+    fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.handle_signals = false; rc.workers = 2;
+    fipsd_runtime *host = fipsd_runtime_create(&rc); CHECK(host);
+    CHECK(fipsd_runtime_register(host, fipsd_nostr_runtime_subsystem(r)) == 0 && fipsd_runtime_start(host) == 0);
+    /* Live at both, not "NIP-11 incompatible". */
+    notice live[2] = {wait_notice(&o, BOUNDARY, -1), wait_notice(&o, BOUNDARY, -1)};
+    CHECK(live[0].ok && live[1].ok && strcmp(live[0].text, live[1].text));
+    CHECK(advert_result(&o).ok && advert_result(&o).ok);
+    CHECK(fipsd_nostr_runtime_add_peer(r, k.bytes) == 0);
+    CHECK(wait_text(&o, DIAL, -1, key).ok); /* from the replacement advert REQ's replay */
+    CHECK(fipsd_nostr_runtime_refetch(r, key));
+    CHECK(wait_notice(&o, FETCHED, -1).value == FIPSD_REFETCH_SAME_ADVERT); /* answered by both relays */
+    for (size_t i = 0; i < 2; ++i) {
+        size_t reqs, over;
+        fixture_req_counts(f, i, &reqs, &over);
+        /* Traversal, advert, its replacement (sent to both in one pass,
+         * before the DIAL), the refetch (same connection, answered). */
+        CHECK(reqs >= 4 && over == 0);
+    }
+    fipsd_runtime_shutdown(host); CHECK(fipsd_runtime_run(host) == FIPSD_RUN_OK);
+    fipsd_runtime_destroy(host); fipsd_nostr_runtime_destroy(r); fixture_destroy(f); fips_identity_destroy(peer);
+    void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);
+    puts("NIP-11 max_filters 1: both relays usable, every REQ (traversal, advert, replacement, refetch) one filter: OK");
+}
 
 int main(void)
 {
@@ -588,6 +636,7 @@ int main(void)
     offer_policy(me, them, "disabled", "via_nostr: true", true);
     offer_during_peer_change(me, them, secp);
     replacement_refused(me, secp);
+    one_filter_relays(me, secp);
     fips_identity_destroy(them); fips_identity_destroy(me); fips_identity_destroy_secp(secp);
     puts("Nostr runtime: local WebSocket relay, OK/EOSE/CLOSED/AUTH, dedupe, refetch, sessions, freshness, failures passed");
     return 0;

@@ -4,7 +4,7 @@
 #include <stddef.h>
 typedef struct fixture fixture;
 typedef enum { INJECT, SEED, CLEAR, CHALLENGE, CLOSE_SUBS, REJECT_PUBLISH, AUTH_CLOSED, DISCONNECT, HOLD_EOSE, RELEASE_EOSE, STOP, QUERY,
-    REJECT_KIND, NIP11_MODE, COUNTS, SEED_FORGED, ARM_ON_REQ, REFUSE_REQ } operation;
+    REJECT_KIND, NIP11_MODE, COUNTS, SEED_FORGED, ARM_ON_REQ, REFUSE_REQ, MAX_FILTERS, REQ_COUNTS } operation;
 fixture *fixture_start(void);
 const char *fixture_url(fixture *, size_t index);
 void fixture_call(fixture *, operation, int relay, const char *json);
@@ -36,4 +36,12 @@ void fixture_wait_req_fanout(fixture *, size_t index, size_t *reached, size_t *o
 void fixture_refuse_req(fixture *, size_t index, const char *reason);
 /* Barrier for that refusal: how many subscriptions were open (all clients). */
 size_t fixture_wait_req_refused(fixture *, size_t index);
+/* nostrc-bubmr: relay `index` advertises NIP-11 limitation.max_filters
+ * `max` (default 2) and enforces it: a REQ with more filters is answered
+ * CLOSED "error: too many filters" and never registered. Set before a
+ * client starts. */
+void fixture_max_filters(fixture *, size_t index, int max);
+/* At relay `index`: REQs seen, and how many exceeded max_filters. Ordered
+ * after every earlier frame the relay handled. */
+void fixture_req_counts(fixture *, size_t index, size_t *reqs, size_t *over_cap);
 #endif

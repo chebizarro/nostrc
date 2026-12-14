@@ -52,6 +52,8 @@ fipsd_control_provider fipsd_node_handlers_provider(fipsd_node_handlers *h);
  * bounded channel; a full channel drops the notice and counts it. Never
  * block the dispatcher on an observer. */
 typedef enum fipsd_notice_kind {
+    /* LINK_DOWN: depth, the removal's fips_rekey_close; value, its
+     * fips_fmp_disconnect_reason (a received Disconnect's own reason). */
     FIPSD_NOTICE_LINK_UP, FIPSD_NOTICE_LINK_DOWN, FIPSD_NOTICE_HANDSHAKE_FAILED,
     FIPSD_NOTICE_TREE_CHANGED, FIPSD_NOTICE_FILTER_ACCEPTED, FIPSD_NOTICE_FILTER_SENT,
     FIPSD_NOTICE_SESSION_UP, FIPSD_NOTICE_SESSION_DOWN, FIPSD_NOTICE_DATAGRAM,
@@ -114,7 +116,9 @@ int fipsd_node_handlers_disconnect(fipsd_node_handlers *h, const fips_node_addr 
  * live, no dial, and under multipath the address is held as a path candidate. */
 typedef enum fipsd_peer_connect_outcome {
     FIPSD_PEER_CONNECT_DIALING,   /* a dial started, or one to the peer is under way */
-    FIPSD_PEER_CONNECT_HELD,      /* a session is held, its link not live: not dialled */
+    FIPSD_PEER_CONNECT_HELD,      /* held, its link not live: not dialled (no path to dial,
+                                     or a dial to the peer is already under way) */
+    FIPSD_PEER_CONNECT_REFRESHED, /* held, its link not live: dialled on the address beside it */
     FIPSD_PEER_CONNECT_LIVE,      /* the link is live: not dialled */
     FIPSD_PEER_CONNECT_CANDIDATE, /* live; the address is held as a new path candidate */
     FIPSD_PEER_CONNECT_BAD_PEER,  /* not a peer npub (or the node's own) */

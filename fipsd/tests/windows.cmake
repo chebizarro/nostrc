@@ -262,13 +262,22 @@ add_test(NAME FipsdUdpBackpressureTest COMMAND fipsd_udp_backpressure_test)
 set_tests_properties(FipsdUdpBackpressureTest PROPERTIES TIMEOUT 60 LABELS "fips;transport" ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdUdpBackpressureTest OWNER fipsd TARGETS fipsd_udp_backpressure_test)
 
-# nostrc-n8pt0: a farewell sealed after its link's connection closed is not sent.
+# nostrc-zx71h (was n8pt0): a link's farewell is sent before the close, only on a held connection.
 fipsd_unit_test(fipsd_node_farewell_test test_node_farewell.c)
 target_sources(fipsd_node_farewell_test PRIVATE handshake_fixture.c)
 add_dependencies(fipsd_tests fipsd_node_farewell_test)
 add_test(NAME FipsdNodeFarewellTest COMMAND fipsd_node_farewell_test)
 set_tests_properties(FipsdNodeFarewellTest PROPERTIES TIMEOUT 60 LABELS "fips;node" ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdNodeFarewellTest OWNER fipsd TARGETS fipsd_node_farewell_test)
+
+# nostrc-fz3ea: a control connect to a held peer whose link is not live dials beside it.
+fipsd_unit_test(fipsd_node_connect_held_test test_node_connect_held.c)
+target_sources(fipsd_node_connect_held_test PRIVATE $<TARGET_OBJECTS:fipsd_provider_hooked>)
+target_compile_definitions(fipsd_node_connect_held_test PRIVATE FIPSD_TEST_HOOKS=1)
+add_dependencies(fipsd_tests fipsd_node_connect_held_test)
+add_test(NAME FipsdNodeConnectHeldTest COMMAND fipsd_node_connect_held_test)
+set_tests_properties(FipsdNodeConnectHeldTest PROPERTIES TIMEOUT 120 LABELS "fips;node;control" ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdNodeConnectHeldTest OWNER fipsd TARGETS fipsd_node_connect_held_test)
 
 # Nostr over the local relay; UDP NAT traversal needs neither TUN nor mesh TCP.
 if(TARGET PkgConfig::FIPSD_RELAY_TEST)

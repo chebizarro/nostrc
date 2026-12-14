@@ -53,6 +53,7 @@ typedef struct fipsd_node_handlers handlers;
  * owns the transcript, index lease and all handshake timers. */
 typedef struct pending_leg {
     bool used, hs_live, has_ticket, configured, settled;
+    bool beside; /* dialled beside a held link gone quiet (hs_dial_beside) */
     fipsd_dial_origin origin;
     enum {HS_DIAL_IDLE, HS_DIAL_RETIRED, HS_DIAL_SENT, HS_DIAL_UNSENT} feedback;
     fips_rekey_hs hs;
@@ -448,6 +449,13 @@ bool hs_dial(handlers *h, const fips_peer_identity *peer, fips_transport_id tran
  * with FIPSD_DIAL_ADDRESSED (upstream initiate_connection_from). */
 bool hs_dial_from(handlers *h, const fips_peer_identity *peer, fips_transport_id transport, const fips_transport_addr *addr,
                   bool configured, fipsd_dial_origin origin);
+/* Upstream try_active_peer_alternative_addresses' dial (nostrc-fz3ea): a
+ * held peer whose link is not live is dialled at `addr` beside that link,
+ * as an operator dial (not configured). False when refused (ACL, admission,
+ * a bar, the transport); true with *started when this call began the dial,
+ * without it when one to the peer is already under way (one leg per peer). */
+bool hs_dial_beside(handlers *h, const fips_peer_identity *peer, fips_transport_id transport,
+                    const fips_transport_addr *addr, bool *started);
 bool hs_disconnect(handlers *h, const fips_node_addr *peer, fips_fmp_disconnect_reason reason, bool notify_peer);
 /* Clear a redial-loop bar (fipsctl acl unbar): false when none is running. */
 bool hs_unbar(handlers *h, const fips_node_addr *peer);

@@ -11,6 +11,7 @@
 #include "transport/udp/io.h"
 #include "control/transport.h"
 #include <stdatomic.h>
+#include <strings.h>
 #include <unistd.h>
 
 struct cache_view;
@@ -607,8 +608,12 @@ static fipsd_transport *parse_transport(handlers *h, const json_t *params)
     return NULL;
 }
 /* Runs on the dispatcher. The peer is dialled as an operator connect is
- * (upstream Node::api_connect): not configured, not redialled. hs_dial
- * checks admission and opens no leg for a peer already held. */
+ * (upstream Node::api_connect): not configured, not redialled. A peer the
+ * node already holds is treated as upstream update_peers treats a refreshed
+ * runtime peer: one whose link is live is not dialled (with multipath the
+ * address may be held as a path candidate); one gone quiet is dialled on the
+ * address beside the link it holds (try_active_peer_alternative_addresses,
+ * nostrc-fz3ea), unless the address names no path (UDP "nat"). */
 fipsd_peer_connect_outcome hs_connect(handlers *h, const json_t *params, fips_settle_barring *barred)
 {
     fips_peer_identity peer;
@@ -617,20 +622,24 @@ fipsd_peer_connect_outcome hs_connect(handlers *h, const json_t *params, fips_se
     if (!t) return FIPSD_PEER_CONNECT_NO_TRANSPORT;
     const char *addr = json_string_value(json_object_get(params, "addr"));
     if (!addr) addr = json_string_value(json_object_get(params, "address"));
+    bool held = hs_rec_find(h, &peer.node_addr) != NULL;
+    bool nat = held && addr && !strcmp(t->type, "udp") && !strcasecmp(addr, "nat");
     fips_transport_addr a;
-    if (!addr || fipsd_transport_parse_address(t, addr, &a) != FIPS_OK) return FIPSD_PEER_CONNECT_BAD_ADDRESS;
+    if (!addr || (!nat && fipsd_transport_parse_address(t, addr, &a) != FIPS_OK)) return FIPSD_PEER_CONNECT_BAD_ADDRESS;
     (void)fipsd_identity_cache_put(&h->identities, peer, hs_wall_ms(h));
-    if (hs_dial(h, &peer, t->id, &a, false)) {
+    if (held) {
         /* A hostname is not a path pair: received UDP/TCP frames name
          * numeric socket endpoints, not the name the dialler looked up. */
         fipsd_udp_endpoint numeric;
         bool ip_transport = !strcmp(t->type, "udp") || !strcmp(t->type, "tcp");
-        const fips_transport_addr *candidate = ip_transport && !fipsd_udp_endpoint_numeric(addr, &numeric) ? NULL : &a;
-        bool new_path;
+        const fips_transport_addr *candidate = nat || (ip_transport && !fipsd_udp_endpoint_numeric(addr, &numeric)) ? NULL : &a;
+        bool new_path, started;
         if (hs_path_connect_live(h, &peer.node_addr, t->id, candidate, &new_path))
             return new_path ? FIPSD_PEER_CONNECT_CANDIDATE : FIPSD_PEER_CONNECT_LIVE;
-        return hs_rec_find(h, &peer.node_addr) ? FIPSD_PEER_CONNECT_HELD : FIPSD_PEER_CONNECT_DIALING;
-    }
+        if (nat) return FIPSD_PEER_CONNECT_HELD;
+        if (hs_dial_beside(h, &peer, t->id, &a, &started))
+            return started ? FIPSD_PEER_CONNECT_REFRESHED : FIPSD_PEER_CONNECT_HELD;
+    } else if (hs_dial(h, &peer, t->id, &a, false)) return FIPSD_PEER_CONNECT_DIALING;
     const fips_settle_table *view = hs_settle_view(h);
     if (view && fips_settle_gate_barred(fips_settle_table_gates(view), &peer.node_addr, hs_now(h), barred))
         return FIPSD_PEER_CONNECT_BARRED;
@@ -665,7 +674,16 @@ json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
                 "detail", new_path ? "peer live, address held as a path candidate" : "peer live, not dialled"));
         }
         case FIPSD_PEER_CONNECT_DIALING: return fipsd_control_ok(json_pack("{s:s}", "result", "connecting"));
-        case FIPSD_PEER_CONNECT_HELD: return fipsd_control_ok(json_pack("{s:s}", "result", "connected"));
+        case FIPSD_PEER_CONNECT_HELD: case FIPSD_PEER_CONNECT_REFRESHED: {
+            /* Upstream api_connect for a held peer whose link is not live. */
+            const char *addr = json_string_value(json_object_get(params, "addr"));
+            if (!addr) addr = json_string_value(json_object_get(params, "address"));
+            const char *transport = json_string_value(transport_param(params));
+            return fipsd_control_ok(json_pack("{s:O,s:s,s:s,s:b}",
+                "npub", json_object_get(params, "npub"), "address", addr,
+                "transport", transport ? transport : parse_transport(h, params)->name,
+                "refreshed", outcome == FIPSD_PEER_CONNECT_REFRESHED));
+        }
         case FIPSD_PEER_CONNECT_BARRED: {
             const char *npub = json_string_value(json_object_get(params, "npub"));
             char message[320];
@@ -679,7 +697,9 @@ json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
     }
     if (!strcmp(name, "disconnect")) {
         if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");
-        bool any = hs_disconnect(h, &peer.node_addr, FIPS_FMP_Shutdown, true);
+        /* Upstream api_disconnect tells the peer ConfigurationChange, so it
+         * drops its session and re-handshakes symmetrically. */
+        bool any = hs_disconnect(h, &peer.node_addr, FIPS_FMP_ConfigurationChange, true);
         return any ? fipsd_control_ok(json_pack("{s:s}", "result", "disconnected")) : fipsd_control_error("peer not found");
     }
     if (!strcmp(name, "unbar")) {
