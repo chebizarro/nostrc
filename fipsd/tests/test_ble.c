@@ -998,6 +998,54 @@ static void send_miss_body(void)
     puts("send miss: fails and dials once (later sends join it), next send finds the channel, a lost link redialled by the next send, "
          "a refusal backs the sends' dials off, a challenger alias never dialled: ok");
 }
+static bool probe_pending(tnode *n, const fipsd_ble_peer *p)
+{
+    ble_instance *u = n->t->user;
+    nsync_mu_lock(&u->mu); bool pending = ble_probes_contains(&u->probes, p); nsync_mu_unlock(&u->mu);
+    return pending;
+}
+/* A probe of `p` that failed, as the refused discovery of the two-node
+ * fixture leaves one: in the book, and due again a cooldown on. */
+static void probe_failed(tnode *n, const fipsd_ble_peer *p)
+{
+    ble_instance *u = n->t->user; uint64_t now = ble_now();
+    nsync_mu_lock(&u->mu);
+    ble_probes_observe(&u->probes, p, now); ble_probes_mark_attempt(&u->probes, p, now);
+    assert(ble_probes_record_failure(&u->probes, p, now) == 1);
+    nsync_mu_unlock(&u->mu);
+}
+/* nostrc-n9rbl: a link pooled for a device resolves its pending probe at once,
+ * whichever role pooled it (a channel the peer opened, the node's dial), as
+ * the retry tick's drop (upstream drop_connected) does when a tick runs while
+ * the link is up. Left to the tick, a failed probe outlived a link closed
+ * before one ran, and the prober re-probed the peer as soon as the node's
+ * deliberate close took the link from the pool, while the peer still held the
+ * link: the peer declined the probe as a duplicate node, and once the old
+ * link's close landed neither channel was left. The tick never runs here (a
+ * ten-minute cooldown), and B does not advertise, so nothing else probes it. */
+static void probe_pooled_body(void)
+{
+    fipsd_ble_config c = fast_cfg(); c.probe_cooldown_ms = 600000;
+    fipsd_ble_config quiet = passive_cfg(); quiet.advertise = false;
+    tnode *a = tnode_new(1, NULL, &c, true), *b = tnode_new(2, NULL, &quiet, true);
+    tnode_start(a); tnode_start(b);
+    assert(take(fipsd_ble_bound(a->t), WAIT_MS) && take(fipsd_ble_bound(b->t), WAIT_MS));
+    /* a channel B opens */
+    probe_failed(a, &b->peer); assert(probe_pending(a, &b->peer));
+    assert(b->t->ops->connect_async(b->t, &a->addr) == 0); await_free(b, FIPSD_TRANSPORT_CONNECTED, &a->addr);
+    fipsd_transport_event *e = await(a, FIPSD_TRANSPORT_DISCOVERED, &b->addr); free(e);
+    assert(fipsd_ble_connected_count(a->t) == 1 && !probe_pending(a, &b->peer));
+    /* the node closes it: nothing is left to re-probe B with while B's end of the link drains */
+    a->t->ops->close_connection(a->t, &b->addr);
+    await_pooled(a, 0); assert(!probe_pending(a, &b->peer));
+    await_free(b, FIPSD_TRANSPORT_DISCONNECTED, &a->addr); await_pooled(b, 0);
+    /* the node's own dial */
+    probe_failed(a, &b->peer); assert(probe_pending(a, &b->peer));
+    assert(a->t->ops->connect_async(a->t, &b->addr) == 0); await_free(a, FIPSD_TRANSPORT_CONNECTED, &b->addr);
+    assert(fipsd_ble_connected_count(a->t) == 1 && !probe_pending(a, &b->peer));
+    puts("probe pooled: a link pooled for the device (inbound, or the node's dial) resolves its failed probe at once, "
+         "so a deliberate close leaves nothing to re-probe: ok");
+}
 /* mod.rs advertised PSM tests and the GATT PSM characteristic */
 static void psm_body(void)
 {
@@ -1443,6 +1491,7 @@ int main(void)
     scenario(psm_body);
     scenario(dial_backoff_body);
     scenario(send_miss_body);
+    scenario(probe_pooled_body);
     scenario(exchange_body);
     scenario(flood_body);
     scenario(claims_body);

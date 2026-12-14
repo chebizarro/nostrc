@@ -503,6 +503,13 @@ static ble_outcome offer(ble_instance *u, ble_offer *o, ble_role role, fipsd_ble
         fipsd_transport_stats_pool(&u->shared.stats, outbound ? FIPS_LINK_OUTBOUND : FIPS_LINK_INBOUND, false);
         goto out;
     }
+    /* A link pooled for the device is a conclusive outcome for its pending
+     * probe: the retry tick's drop (upstream drop_connected), made as the link
+     * pools rather than at the next tick. Left to the tick, a failed probe
+     * outlived a link closed before a tick ran, and the prober re-probed the
+     * peer as soon as the node's close took the link from the pool, while the
+     * peer still held it (nostrc-n9rbl). */
+    ble_probes_resolve(&u->probes, &o->peer);
     result = challenger ? OFFER_CHALLENGER : OFFER_POOLED; why = challenger ? "challenger" : "pooled";
     o->stream = NULL; /* now the link's */
 out:
