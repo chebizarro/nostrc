@@ -858,6 +858,36 @@ packets in); lwIP's RTO does not. 24 runs under CPU starvation on macOS (28 busy
 thread that long. A deterministic test would need control over `go_select`'s order and lwIP's tick parity. Without
 evidence the stack loop is unchanged; nostrc-73694 tracks reading queued input before lwIP's timers.
 
+## The quiesce and the bytes the up pump holds (wave 39, nostrc-ip5iq)
+
+**The race.** Pump up moves an application's bytes in three steps: it peeks them on the stack end of the pair,
+counts them in the connection's `up_pending`, and takes them off the descriptor; it then posts them to the stack
+fiber as `USTACK_MSG_DATA`. At every instant each byte is readable on the descriptor or counted. The quiesce check
+read the two in the same order as the pump changed them, count first. A chunk could fall between the samples: the
+check read `up_pending` before the pump counted, and the descriptor (`FIONREAD`) after the pump took. Nothing in the
+stack held the chunk yet (not `head`, not a PCB's queue), so a graceful stop quiesced and tore the stream down,
+reporting success without the application's last bytes and without reaching its bound.
+
+**Fix.** The check (`conn_busy`) now reads the descriptor first and `up_pending` second (acquire), the reverse of the
+pump's count (release) and take. If the descriptor no longer shows a chunk, the pump's `recv` that took it ran before
+the check's `FIONREAD`: both are syscalls on the one socket buffer, ordered by its lock. The count the pump made
+before that `recv` therefore happens before the load, which sees it. Only the stack fiber subtracts it, when it queues
+the chunk on `head`, which the check also reads. A per-connection in-flight flag was the alternative, but the pump's
+peek blocks, so the flag could not be raised before it without holding every quiesce.
+
+**Test.** `FipsdUstackStopInflightTest` (and its loopback-TCP variant) uses a new seam, `ustack_test_seam`, which
+pauses pump up after its peek and after its take, and the quiesce check between its two samples, to run the race step
+by step. The pump peeks 3000 bytes. The graceful stop's check takes its first sample. The pump counts and takes the
+bytes and stops before posting them. The check takes its second sample. Its verdict must be busy, and the stop must
+deliver all 3000 bytes. With the old order the verdict was "quiesced" in 4 runs of 4 (both pair kinds). With the
+assertion on the verdict disabled, the stop finished in 17 ms and the reader got 0 of 3000 bytes. Now the stop takes
+about 260 ms and delivers every byte.
+
+**Left as is (nostrc-7axc8).** The application's end of stream has no count. `FIONREAD` does not show it, and the
+pump posts `USTACK_MSG_SHUT` only after its peek returns 0. A stop that quiesces in that gap resets a stream whose
+application had just half-closed, instead of sending its FIN. No bytes are lost, and a reset reaches an ustack
+application as end of stream, but a kernel peer sees ECONNRESET.
+
 ## Recommended design
 
 ```
