@@ -123,6 +123,7 @@ struct fipsd_nostr_runtime {
     uint64_t query_eose, query_expected, query_deadline;
     bool query_any;
     bool query_retried; /* sent again after a cap's CLOSED: a second one fails it */
+    uint64_t query_retry_at; /* rate-limited: the refetch for query_peer is sent again then */
     uint64_t forged_adverts;
     NostrEvent *query_best;
     Ticker *ticker;
@@ -628,6 +629,7 @@ static void authenticate(fipsd_nostr_runtime *r, relay_slot *s)
 }
 static void finish_query(fipsd_nostr_runtime *, bool);
 static void drop_query(fipsd_nostr_runtime *);
+static void abandon_query_retry(fipsd_nostr_runtime *);
 static void start_query(fipsd_nostr_runtime *, const char *, bool);
 static NostrRelay *create_relay(fipsd_nostr_runtime *r, const char *url)
 {
@@ -648,6 +650,7 @@ static void retry(fipsd_nostr_runtime *r, relay_slot *s)
      * a fresh relay before releasing the old identity (generation fence).
      * All accepted old EVENTs remain queued; stale control frames are inert. */
     if (r->query_source.pool) finish_query(r, false);
+    abandon_query_retry(r);
     /* Only this relay's handles go; every other relay keeps its REQs. */
     close_relay(s);
     NostrRelay *old = s->relay, *next = create_relay(r, s->url);
@@ -866,6 +869,14 @@ static void receive_signal(fipsd_nostr_runtime *r, NostrEvent *e)
     }
     awaiting(r); nostr_event_free(e);
 }
+/* A refetch waiting out a relay's rate limit fails with its connection or
+ * the actor: SKIPPED, as any refetch that could not complete. */
+static void abandon_query_retry(fipsd_nostr_runtime *r)
+{
+    if (!r->query_retry_at) return;
+    r->query_retry_at = 0;
+    if (r->driver.refetch_result) r->driver.refetch_result(r->driver.user, r->query_peer, FIPSD_REFETCH_SKIPPED);
+}
 /* The refetch's pool and result go; no outcome is reported. */
 static void drop_query(fipsd_nostr_runtime *r)
 {
@@ -899,7 +910,7 @@ static void finish_query(fipsd_nostr_runtime *r, bool complete)
 }
 static void start_query(fipsd_nostr_runtime *r, const char *key, bool retry)
 {
-    if (r->query_source.pool || r->query_serial == UINT_MAX) {
+    if (r->query_source.pool || r->query_retry_at || r->query_serial == UINT_MAX) {
         if (r->driver.refetch_result) r->driver.refetch_result(r->driver.user, key, FIPSD_REFETCH_SKIPPED);
         return;
     }
@@ -1001,13 +1012,24 @@ static void process(fipsd_nostr_runtime *r, message *m)
             r->query_eose |= UINT64_C(1) << m->relay;
             if (r->query_eose == r->query_expected) finish_query(r, true);
         } else if (m->kind == CLOSED) {
-            /* A cap or a rate limit ("error:", "rate-limited:"): where a
-             * replacement advert REQ overlaps, it takes over and the refetch
-             * is sent again, once (nostrc-iyyk8, as nostrc-da3zw). Any other
-             * refusal, or no room to make, fails the refetch. */
+            /* The refetch is sent again once (nostrc-iyyk8, as nostrc-da3zw
+             * recovers its replacement advert REQ):
+             *   "error:" (a cap)   at once, where an overlapping replacement
+             *                      advert REQ takes over to make room;
+             *   "rate-limited:"    not before the relay's backoff deadline
+             *                      (its ladder), which the actor's select
+             *                      waits for.
+             * Any other refusal, a second CLOSED, or a cap with no room to
+             * make fails the refetch. */
             relay_slot *s = m->relay < r->relay_count ? &r->relays[m->relay] : NULL;
-            if (!r->query_retried && s && nostr_simple_pool_classify_closed(m->reason, NULL) == NOSTR_POOL_RECOVERY_BACKOFF &&
-                swap_advert_now(s)) {
+            bool again = !r->query_retried && s &&
+                nostr_simple_pool_classify_closed(m->reason, NULL) == NOSTR_POOL_RECOVERY_BACKOFF;
+            if (again && !strncmp(m->reason, "rate-limited:", 13)) {
+                r->query_retry_at = ladder(s);
+                FIPSD_WARN("nostr", "CLOSED %s: %s; refetch sent again in %llu ms", s->url, m->reason,
+                    (unsigned long long)(r->query_retry_at - mono()));
+                drop_query(r);
+            } else if (again && swap_advert_now(s)) {
                 FIPSD_WARN("nostr", "CLOSED %s: %s; refetch sent again after its advert REQ swap", s->url, m->reason);
                 char key[65]; memcpy(key, r->query_peer, sizeof key);
                 drop_query(r);
@@ -1197,6 +1219,7 @@ static void *run(void *user)
     if (up) while (!canceled(r)) {
         uint64_t now = mono(), deadline = UINT64_MAX;
         if (r->query_deadline) deadline = r->query_deadline;
+        if (r->query_retry_at && r->query_retry_at < deadline) deadline = r->query_retry_at;
         for (size_t i = 0; i < r->relay_count; ++i) {
             if (r->relays[i].retry_at && r->relays[i].retry_at < deadline) deadline = r->relays[i].retry_at;
             if (r->relays[i].advert_at && r->relays[i].advert_at < deadline) deadline = r->relays[i].advert_at;
@@ -1239,6 +1262,11 @@ static void *run(void *user)
             if (!canceled(r)) catchup(r, true, SIZE_MAX);
         }
         if (r->query_deadline && r->query_deadline <= now) finish_query(r, false);
+        if (r->query_retry_at && r->query_retry_at <= now && !canceled(r)) {
+            r->query_retry_at = 0;
+            char key[65]; memcpy(key, r->query_peer, sizeof key);
+            start_query(r, key, true);
+        }
         for (size_t i = 0; i < r->relay_count && !canceled(r); ++i) {
             relay_slot *s = &r->relays[i];
             if (s->retry_at && s->retry_at <= now) {
@@ -1265,6 +1293,7 @@ static void *run(void *user)
     stop_sweep_timer(r);
     if (r->ticker) { stop_ticker(r->ticker); r->ticker = NULL; }
     if (r->query_source.pool) finish_query(r, false);
+    abandon_query_retry(r);
     if (r->main_source.pool) {
         for (size_t i = 0; i < r->relay_count; ++i) close_relay(&r->relays[i]);
         nostr_simple_pool_stop(r->main_source.pool);

@@ -594,6 +594,53 @@ static void capped_subscriptions(fips_identity *me, fips_secp *secp, bool stated
         "is CLOSED once; the replacement takes over and it is sent again");
 }
 
+/* Audit follow-up to nostrc-iyyk8: a refetch the relay CLOSEs with
+ * "rate-limited:" is sent again once, and not before the relay's backoff
+ * deadline (its ladder, at least 1000 ms once live): never at once, even
+ * where a replacement advert REQ is in flight (its EOSE held) and an
+ * "error:" cap would make room and resend at once. The second REQ is
+ * registered and the refetch completes. */
+static void rate_limited_refetch(fips_identity *me, fips_secp *secp)
+{
+    fixture *f = fixture_start();
+    fips_identity *peer, *stranger; char key[65];
+    CHECK(fips_identity_generate(secp, fipsd_host_os_entropy(), &peer) == FIPS_IDENTITY_OK);
+    CHECK(fips_identity_generate(secp, fipsd_host_os_entropy(), &stranger) == FIPS_IDENTITY_OK);
+    fips_xonly_pubkey k = fips_identity_pubkey(peer); sodium_bin2hex(key, sizeof key, k.bytes, 32);
+    char *json = advert(peer, now_ms() / 1000 - 10, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, SEED, 0, json); free(json);
+    char yaml[1024]; snprintf(yaml, sizeof yaml, "node: {rendezvous: {nostr: {enabled: true, policy: configured_only, "
+        "advertise: false, startup_sweep_delay_secs: 0, advert_relays: ['%s'], dm_relays: ['%s']}}}\n", fixture_url(f, 0), fixture_url(f, 0));
+    fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(config);
+    observer o = {.notices = go_channel_create(256)};
+    fipsd_rendezvous_driver driver = {.user = &o, .dial_candidate = dial, .boundary = boundary, .refetch_result = fetched};
+    fipsd_nostr_runtime *r = fipsd_nostr_runtime_create(config, me, NULL, driver); CHECK(r); fipsd_config_free(config);
+    fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.handle_signals = false; rc.workers = 2;
+    fipsd_runtime *host = fipsd_runtime_create(&rc); CHECK(host);
+    CHECK(fipsd_runtime_register(host, fipsd_nostr_runtime_subsystem(r)) == 0 && fipsd_runtime_start(host) == 0);
+    CHECK(wait_notice(&o, BOUNDARY, -1).ok);
+    fixture_call(f, HOLD_EOSE, 0, NULL);
+    json = advert(stranger, now_ms() / 1000, FIPSD_NOSTR_IDENTIFIER); fixture_arm_on_req(f, 0, json); free(json);
+    CHECK(fipsd_nostr_runtime_add_peer(r, k.bytes) == 0);
+    size_t reached, open; fixture_wait_req_fanout(f, 0, &reached, &open);
+    CHECK(open == 2); /* traversal and advert, then the replacement */
+    fixture_refuse_req(f, 0, "rate-limited: slow down");
+    uint64_t asked = mono_ms();
+    CHECK(fipsd_nostr_runtime_refetch(r, key));
+    CHECK(fixture_wait_req_refused(f, 0) == 3); /* the refetch; traversal, advert, replacement open */
+    fixture_wait_refetch_req(f, 0);             /* sent again, registered */
+    uint64_t waited = mono_ms() - asked;
+    CHECK(waited >= 1000);
+    fixture_call(f, RELEASE_EOSE, 0, NULL);
+    int outcome = wait_notice(&o, FETCHED, -1).value;
+    CHECK(outcome != FIPSD_REFETCH_SKIPPED);
+    fipsd_runtime_shutdown(host); CHECK(fipsd_runtime_run(host) == FIPSD_RUN_OK);
+    fipsd_runtime_destroy(host); fipsd_nostr_runtime_destroy(r); fixture_destroy(f);
+    fips_identity_destroy(peer); fips_identity_destroy(stranger);
+    void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);
+    printf("refetch CLOSED rate-limited: sent again after %llu ms (the relay's backoff), not at once; completed: OK\n",
+        (unsigned long long)waited);
+}
+
 int main(void)
 {
     CHECK(sodium_init() >= 0); pure(); resolved_hostname();
@@ -696,6 +743,7 @@ int main(void)
     one_filter_relays(me, secp);
     capped_subscriptions(me, secp, true);
     capped_subscriptions(me, secp, false);
+    rate_limited_refetch(me, secp);
     fips_identity_destroy(them); fips_identity_destroy(me); fips_identity_destroy_secp(secp);
     puts("Nostr runtime: local WebSocket relay, OK/EOSE/CLOSED/AUTH, dedupe, refetch, sessions, freshness, failures passed");
     return 0;
