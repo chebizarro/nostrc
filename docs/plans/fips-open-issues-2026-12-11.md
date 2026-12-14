@@ -321,3 +321,28 @@ work can go to Codex.
   - macOS: ASan and TSan 306/306, `fips-diff` 18/18, the repeat set ×10 (ASan 89/89; TSan complete as above), soak passed (659 s).
   - Linux: GCC `-Werror` 301/301 with 0 warnings, the set ×20 (86/86), privileged netns interop passed.
   - Windows ARM64: 0 warnings, 194/194, ustack/FipsNode/IPv6/TCP/UDP/netmon/stats/Nostr/farewell ×30 (53/53).
+
+**Wave 38 (merged at 573990f28):**
+- **Node and Nostr rendezvous:**
+  - `bubmr`: the NIP-11 gate accepts `max_filters` of 1, since every REQ carries one filter.
+  - `zx71h`: a link's Disconnect farewell is sealed and sent before the node closes the connection, so TCP and BLE peers now receive it after a notified removal. `FipsdNodeFarewellTest` relinks B->A over TCP.
+  - `fz3ea`: connecting to a held peer that has gone quiet dials the new address beside the existing link, as upstream's `refreshed: true` does.
+- **Userspace TCP stack:**
+  - `46i2p`: a FIN that lwIP could not queue (`TF_CLOSEPEND`) is held until the stream's last segment can carry it, instead of being appended to a retransmission moved back to unsent.
+  - `w4ktp`: a lighter RACK-TLP. A lost retransmission or a lost tail is resent before the RTO. At 1% loss, mixed runs went from 47 RTOs in 50 runs to 0 in 40.
+  - `zfm86`: SYNs back off as a kernel does, for about 63 s in total, instead of lwIP's 6.75 s budget without backoff. **Behaviour change:** an embedded connect to an unreachable peer now takes about 63 s to fail.
+  - `xxptg` (still open): `FipsdUstackBackpressureTest` now reports which kind of retransmission happened (SYN, bare FIN or data) and the TLP and RTO counters. It didn't reproduce in 300+ Windows runs. The remaining candidate is filed as `73694`.
+- **Windows:**
+  - `nwhh3` and `3ey7y`: libnostr and the `Testing/` mock relay build on Windows ARM64 with 0 warnings, and their fixtures pass. The remaining non-FIPS all-target failures are split out as `2dx8n`.
+  - `0odrl`: libsoup is optional again. Without it, Windows configures and names the eight relay tests it skips. With a private libsoup 3.8.1, all eight pass.
+  - `a5g07`: the managed WebSocket keeps lws's in-flight receive frames during a receive pause and resumes reading on drain. lws 4.5.8 keeps parsing after `lws_rx_flow_control`. This is a PATCH-level fix in the unreleased libnostr 2.5.3, with no API or ABI change.
+- **Found at integration:**
+  - `FipsdNodePathPresenceTest` and `FipsdNodeAclAdmissionTest` failed every time under macOS ASan Debug, with a fiber stack overflow in `fips_settle_leg_open`. The failures bisected to the node lane.
+  - Cause: fz3ea's split of `dial_leg` let the compiler inline `dial_open`, which needs about 19 KB of stack, into it.
+  - Fix (33b3e750f): `dial_open` and a new `link_down` helper are `noinline`.
+  - Master's dial/settle chain already used about 243 KB of the 256 KB fiber stack, so this is filed as `4pg4o` (P2).
+- **New beads:** `4pg4o` (P2), `73694`, `iyyk8`, `qi3vl`, `3r1yt`, `2fbim` and `2dx8n`.
+- **Integrated gates:**
+  - macOS: ASan and TSan 311/311 with 0 warnings, `fips-diff` 18/18, the repeat set ×10 (ASan 94/94; TSan, split into two halves, 44/44 and 50/50), soak passed (655 s).
+  - Linux: GCC `-Werror` 306/306 with 0 warnings, the set ×20 (91/91), privileged netns interop passed.
+  - Windows ARM64: 0 warnings with a private libsoup 3.8.1, 198/198, ustack/FipsNode/IPv6/TCP/UDP/netmon/stats/Nostr/farewell/connect ×30 (57/57).
