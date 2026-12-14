@@ -452,14 +452,16 @@ static void run_case(FixtureMode mode, char *ids[4]) {
         if (mode == FIXTURE_RECV_OVERFLOW) {
             (void)receive(fx.reader_parked);
             (void)receive(sub->end_of_stored_events);
-            /* The reader is in the custom callback, not borrowing the queue.
-             * The fixture cannot send more until the explicit fill command. */
+            /* Exercise the unmanaged overflow recovery path. The reader is
+             * parked in the custom callback and cannot re-arm managed flow
+             * control before the explicit fill command. */
             NostrConnection *conn = relay->connection;
             nsync_mu_lock(&conn->priv->mutex);
             GoChannel *old = conn->recv_channel;
             CHECK(go_channel_get_depth(old) == 0);
             conn->recv_channel = go_channel_create(1);
             CHECK(conn->recv_channel);
+            conn->priv->rx_managed = false;
             nsync_mu_unlock(&conn->priv->mutex);
             go_channel_free(old);
             GoChannel *answer = nostr_relay_write(relay, "[\"TEST-FILL\"]");

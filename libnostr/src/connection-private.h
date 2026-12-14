@@ -2,8 +2,7 @@
 #define CONNECTION_PRIVATE_H
 
 #define NOSTR_CONNECT_RESULT_TIMEOUT_MS 30000U
-/* Receive flow control also delays inbound WS control frames. Never wait on
- * a slow consumer indefinitely, or extend the WebSocket keepalive policy. */
+/* Ordered subscription delivery's existing replay policy; not a socket deadline. */
 #define NOSTR_RX_PAUSE_MS 1000U
 
 #include "../include/rate_limiter.h"
@@ -33,6 +32,7 @@ struct _NostrConnectionPrivate {
     bool rx_queue_blocked;
     bool rx_delivery_blocked;
     bool rx_paused;
+    struct WebSocketMessage *rx_pending_head, *rx_pending_tail;
     bool rx_work_queued; /* these two fields are guarded by g_lws_mutex */
     struct _NostrConnectionPrivate *rx_work_next;
     unsigned relay_leases; /* protected by the owning relay's mutex */
@@ -84,6 +84,7 @@ void nostr_connection_test_set_stop_hook(NostrConnectionStopHook hook, void *dat
 typedef struct WebSocketMessage {
     char *data;
     size_t length;
+    struct WebSocketMessage *rx_next; /* Only used for the in-flight receive batch. */
 } WebSocketMessage;
 
 /* nostrc-lpvj: Frees the WebSocketMessages still queued in a recv_channel,
