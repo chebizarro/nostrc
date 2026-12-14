@@ -32,9 +32,9 @@ struct relay {
     char refuse[128]; /* REFUSE_REQ */
     char *url;
     bool hold_eose, reject_publish, nip11_unsupported;
-    int reject_kind, reject_remaining, nip11_failures;
+    int reject_kind, reject_remaining, nip11_failures, max_filters;
     char reject_reason[128];
-    size_t rejected, nip11_requests;
+    size_t rejected, nip11_requests, reqs, over_cap;
 };
 struct fixture {
     GMainContext *context; GMainLoop *loop; pthread_t thread; GoChannel *ready;
@@ -114,6 +114,11 @@ static void message_received(SoupWebsocketConnection *socket, SoupWebsocketDataT
     const char *verb = json_string_value(json_array_get(frame, 0)); CHECK(verb);
     if (!strcmp(verb, "REQ")) {
         const char *id = json_string_value(json_array_get(frame, 1)); CHECK(id);
+        ++r->reqs;
+        if (json_array_size(frame) - 2 > (size_t)r->max_filters) {
+            ++r->over_cap; send_frame(c, json_pack("[sss]", "CLOSED", id, "error: too many filters"));
+            json_decref(frame); return;
+        }
         size_t open = 0;
         for (guint j = 0; j < r->clients->len; ++j)
             open += json_object_size(((client *)g_ptr_array_index(r->clients, j))->subscriptions);
@@ -174,8 +179,9 @@ static void nip11(SoupServer *server, SoupServerMessage *message, const char *pa
     if (r->nip11_failures > 0) {
         --r->nip11_failures; soup_server_message_set_status(message, SOUP_STATUS_SERVICE_UNAVAILABLE, NULL); return;
     }
-    const char *doc = r->nip11_unsupported ? "{\"supported_nips\":[1,11,42]}" :
-        "{\"supported_nips\":[1,11,40,42],\"limitation\":{\"max_filters\":2,\"max_subscriptions\":8}}";
+    char doc[160];
+    if (r->nip11_unsupported) snprintf(doc, sizeof doc, "{\"supported_nips\":[1,11,42]}");
+    else snprintf(doc, sizeof doc, "{\"supported_nips\":[1,11,40,42],\"limitation\":{\"max_filters\":%d,\"max_subscriptions\":8}}", r->max_filters);
     soup_server_message_set_status(message, SOUP_STATUS_OK, NULL);
     soup_server_message_set_response(message, "application/nostr+json", SOUP_MEMORY_COPY, doc, strlen(doc));
 }
@@ -213,7 +219,7 @@ static void *serve(void *user)
 typedef struct {
     fixture *f; operation op; int relay_index; const char *json; GoChannel *done;
     int kind; const char *author; size_t count; char *latest; /* QUERY */
-    int number; bool flag; size_t rejected, nip11; /* REJECT_KIND, NIP11_MODE, COUNTS */
+    int number; bool flag; size_t rejected, nip11, reqs, over_cap; /* REJECT_KIND, NIP11_MODE, COUNTS, MAX_FILTERS, REQ_COUNTS */
 } request;
 static gboolean on_server(gpointer user)
 {
@@ -235,6 +241,8 @@ static gboolean on_server(gpointer user)
             snprintf(r->reject_reason, sizeof r->reject_reason, "%s", q->json); break;
         case NIP11_MODE: r->nip11_failures = q->number; r->nip11_unsupported = q->flag; break;
         case COUNTS: q->rejected = r->rejected; q->nip11 = r->nip11_requests; break;
+        case MAX_FILTERS: r->max_filters = q->number; break;
+        case REQ_COUNTS: q->reqs = r->reqs; q->over_cap = r->over_cap; break;
         case ARM_ON_REQ:
             CHECK(!r->armed); r->armed = json_loads(q->json, 0, NULL); CHECK(r->armed); break;
         case REFUSE_REQ: CHECK(!r->refuse[0]); snprintf(r->refuse, sizeof r->refuse, "%s", q->json); break;
@@ -304,7 +312,7 @@ fixture *fixture_start(void)
     fixture *f = calloc(1, sizeof(*f)); CHECK(f); f->context = g_main_context_new(); f->ready = go_channel_create(1);
     for (size_t i = 0; i < 2; ++i) {
         f->relays[i].refetch_req = go_channel_create(1); f->relays[i].req_fanout = go_channel_create(1);
-        f->relays[i].req_refused = go_channel_create(1);
+        f->relays[i].req_refused = go_channel_create(1); f->relays[i].max_filters = 2;
         CHECK(f->relays[i].refetch_req && f->relays[i].req_fanout && f->relays[i].req_refused);
     }
 #if !defined(_WIN32)
@@ -383,4 +391,16 @@ size_t fixture_wait_req_refused(fixture *f, size_t index)
     GoSelectCase c = {.op = GO_SELECT_RECEIVE, .chan = f->relays[index].req_refused, .recv_buf = &p};
     CHECK(go_select_timeout(&c, 1, 15000).selected_case == 0 && p);
     return (size_t)(uintptr_t)p - 1;
+}
+void fixture_max_filters(fixture *f, size_t index, int max)
+{
+    CHECK(index < 2 && max > 0);
+    request q = {.f = f, .op = MAX_FILTERS, .relay_index = (int)index, .number = max}; call(&q);
+}
+void fixture_req_counts(fixture *f, size_t index, size_t *reqs, size_t *over_cap)
+{
+    CHECK(index < 2);
+    request q = {.f = f, .op = REQ_COUNTS, .relay_index = (int)index}; call(&q);
+    if (reqs) *reqs = q.reqs;
+    if (over_cap) *over_cap = q.over_cap;
 }
