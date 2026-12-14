@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 #include "nostrc-test-vault.h"
-#include <sys/socket.h>
-#include <sys/wait.h>
-#include <netinet/in.h>
+#include "../../libnostr/tests/test_socket.h"
+
+#include <pthread.h>
+#ifndef _WIN32
 #include <arpa/inet.h>
-#include <unistd.h>
 #include <signal.h>
-#include <errno.h>
+#endif
+
 typedef struct {
     NostrEvent *event;
     uint8_t sender[32];
@@ -46,53 +47,54 @@ static void grant_bad(const char *source, const char *find, const char *replace)
     memset(s, 0, strlen(s));
     free(s);
 }
+static void *serve_private_probe(void *arg)
+{
+    TestSocket fd = *(const TestSocket *)arg;
+    for (unsigned i = 0; i < 2; ++i) {
+        TestSocket c = accept(fd, NULL, NULL);
+        assert(c != TEST_SOCKET_INVALID);
+        char request[8192];
+        size_t used = 0;
+        while (used + 1 < sizeof(request)) {
+            ssize_t n = recv(c, request + used, sizeof(request) - used - 1, 0);
+            assert(n > 0);
+            used += (size_t)n;
+            request[used] = 0;
+            if (strstr(request, "\r\n\r\n"))
+                break;
+        }
+        const char *response =
+            i == 0
+                ? "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                  "16\r\nConnection: close\r\n\r\n{\"private\":true}"
+                : "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        size_t sent = 0, len = strlen(response);
+        while (sent < len) {
+            ssize_t n = send(c, response + sent, len - sent, 0);
+            assert(n > 0);
+            sent += (size_t)n;
+        }
+        test_socket_close(c);
+    }
+    return NULL;
+}
+
 static void probe_private(void)
 {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    assert(fd >= 0);
+    assert(test_socket_init() == 0);
+#ifndef _WIN32
+    signal(SIGPIPE, SIG_IGN);
+#endif
+    TestSocket fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd != TEST_SOCKET_INVALID);
     struct sockaddr_in a = {0};
     a.sin_family = AF_INET;
     assert(inet_pton(AF_INET, "127.0.0.1", &a.sin_addr) == 1);
     assert(bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(fd, 2) == 0);
-    socklen_t size = sizeof(a);
+    TestSocklen size = sizeof(a);
     assert(getsockname(fd, (struct sockaddr *)&a, &size) == 0);
-    pid_t child = fork();
-    assert(child >= 0);
-    if (!child) {
-        signal(SIGPIPE, SIG_IGN);
-        alarm(10);
-        for (unsigned i = 0; i < 2; ++i) {
-            int c = accept(fd, NULL, NULL);
-            if (c < 0)
-                _exit(2);
-            char request[8192];
-            size_t used = 0;
-            while (used + 1 < sizeof(request)) {
-                ssize_t n = read(c, request + used, sizeof(request) - used - 1);
-                if (n <= 0)
-                    _exit(3);
-                used += (size_t)n;
-                request[used] = 0;
-                if (strstr(request, "\r\n\r\n"))
-                    break;
-            }
-            const char *response =
-                i == 0
-                    ? "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
-                      "16\r\nConnection: close\r\n\r\n{\"private\":true}"
-                    : "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            size_t sent = 0, len = strlen(response);
-            while (sent < len) {
-                ssize_t n = write(c, response + sent, len - sent);
-                if (n <= 0)
-                    _exit(4);
-                sent += (size_t)n;
-            }
-            close(c);
-        }
-        close(fd);
-        _exit(0);
-    }
+    pthread_t server;
+    assert(pthread_create(&server, NULL, serve_private_probe, &fd) == 0);
     char endpoint[128];
     snprintf(endpoint, sizeof(endpoint), "http://127.0.0.1:%u", (unsigned)ntohs(a.sin_port));
     blossom_client_opts_t opts = {
@@ -103,12 +105,10 @@ static void probe_private(void)
     if (!rc)
         rc = vault_vsp_probe_blossom(client, &state);
     blossom_client_free(client);
-    close(fd);
-    if (rc)
-        kill(child, SIGKILL);
-    int status = 0;
-    assert(waitpid(child, &status, 0) == child);
-    assert(rc == 0 && state == BLOSSOM_CAP_YES && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(rc == 0 && state == BLOSSOM_CAP_YES);
+    assert(pthread_join(server, NULL) == 0);
+    test_socket_close(fd);
+    test_socket_cleanup();
 }
 int main(void)
 {

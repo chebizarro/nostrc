@@ -2,24 +2,22 @@
  * SV-A2: vault_file_export_nip94 against a bounded local Blossom stub. The
  * stub answers BUD-02 PUT /upload with a descriptor and BUD-01 GET /<sha256>
  * from memory; no real server or relay is contacted. */
+#include "nostrc-test-loopback.h"
 #include "nostrc-test-vault.h"
 #include <vault/tree.h>
 #include <nostr/nip44/kdf.h>
 #include <openssl/evp.h>
-#include <arpa/inet.h>
-#include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
-#include <sys/socket.h>
 #include <sys/time.h>
 #include <strings.h>
-#include <unistd.h>
 #include <time.h>
 
 typedef enum { STUB_OK, STUB_WRONG_HASH, STUB_FAIL_500, STUB_UNAUTHORIZED } stub_mode;
 typedef struct {
-    int listen_fd, port;
+    TestSocket listen_fd;
+    int port;
     pthread_t thread;
     atomic_int stop, mode, puts, authed_puts;
     uint8_t *blob;
@@ -28,7 +26,7 @@ typedef struct {
     pthread_mutex_t lock;
 } stub;
 
-/* Case-insensitive header lookup within the received headers (POSIX-only). */
+/* Case-insensitive header lookup within the received headers. */
 static const char *header_value(const char *buf, const char *name)
 {
     size_t n = strlen(name);
@@ -38,7 +36,7 @@ static const char *header_value(const char *buf, const char *name)
     return NULL;
 }
 
-static size_t read_request(int fd, char *buf, size_t cap)
+static size_t read_request(TestSocket fd, char *buf, size_t cap)
 {
     size_t total = 0, body_len = 0, header_len = 0;
     while (total + 1 < cap) {
@@ -59,7 +57,7 @@ static size_t read_request(int fd, char *buf, size_t cap)
     return header_len && total - header_len >= body_len ? header_len : 0;
 }
 
-static void send_all(int fd, const char *data, size_t len)
+static void send_all(TestSocket fd, const char *data, size_t len)
 {
     while (len) {
         ssize_t n = send(fd, data, len, 0);
@@ -73,12 +71,17 @@ static void send_all(int fd, const char *data, size_t len)
 static void *stub_thread(void *arg)
 {
     stub *s = arg;
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#endif
     static char buf[256 * 1024];
     while (!atomic_load(&s->stop)) {
-        int fd = accept(s->listen_fd, NULL, NULL);
-        if (fd < 0)
-            continue;
+        TestSocket fd = accept(s->listen_fd, NULL, NULL);
+        assert(fd != TEST_SOCKET_INVALID);
+        if (atomic_load(&s->stop)) {
+            test_socket_close(fd);
+            break;
+        }
         size_t header_len = read_request(fd, buf, sizeof buf);
         char method[8] = {0}, path[160] = {0};
         if (header_len)
@@ -145,7 +148,7 @@ static void *stub_thread(void *arg)
                          "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             send_all(fd, response, (size_t)n);
         }
-        close(fd);
+        test_socket_close(fd);
     }
     return NULL;
 }
@@ -155,26 +158,24 @@ static void stub_start(stub *s)
     memset(s, 0, sizeof *s);
     pthread_mutex_init(&s->lock, NULL);
     s->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    assert(s->listen_fd >= 0);
+    assert(s->listen_fd != TEST_SOCKET_INVALID);
     struct sockaddr_in a = {0};
     a.sin_family = AF_INET;
     assert(inet_pton(AF_INET, "127.0.0.1", &a.sin_addr) == 1);
     assert(bind(s->listen_fd, (struct sockaddr *)&a, sizeof a) == 0);
-    socklen_t size = sizeof a;
+    TestSocklen size = sizeof a;
     assert(getsockname(s->listen_fd, (struct sockaddr *)&a, &size) == 0);
     s->port = ntohs(a.sin_port);
     assert(listen(s->listen_fd, 8) == 0);
-    struct timeval tv = {.tv_usec = 100 * 1000};
-    setsockopt(s->listen_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     assert(pthread_create(&s->thread, NULL, stub_thread, s) == 0);
 }
 
 static void stub_stop(stub *s)
 {
     atomic_store(&s->stop, 1);
-    shutdown(s->listen_fd, SHUT_RDWR);
-    close(s->listen_fd);
-    pthread_join(s->thread, NULL);
+    assert(nostrc_test_wake_listener((unsigned short)s->port) == 0);
+    assert(pthread_join(s->thread, NULL) == 0);
+    test_socket_close(s->listen_fd);
     free(s->blob);
     pthread_mutex_destroy(&s->lock);
 }
@@ -314,6 +315,7 @@ static void assert_key_independent(const world *w, const porthome_ring_t *ring,
 
 int main(void)
 {
+    assert(test_socket_init() == 0);
     world w;
     world_init(&w);
     stub s;
@@ -441,5 +443,6 @@ int main(void)
     world_dispose(&w);
     puts("OK NIP-94/kind-15 export: fresh AES-GCM key, tags-only decrypt, epochs, limits, "
          "classified upload failures (local Blossom stub)");
+    test_socket_cleanup();
     return 0;
 }
