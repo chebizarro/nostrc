@@ -391,6 +391,14 @@ static void discovery_proof(void)
          * when there is one. */
         test_node *redialer = loss == 1 && held_a && !held_b ? &a : &b;
         test_node *answerer = redialer == &a ? &b : &a;
+        /* A frame either node sends while the loss is in flight finds no link
+         * and its transport dials the address, as upstream send_lane does
+         * (nostrc-n8pt0); landing straight after LINK_UP, the second loss
+         * meets the tree and bloom traffic. Both radios hold their dials until
+         * both nodes have seen the loss, so it is observed before a channel
+         * can form again; a dial held here is made on release, beside the
+         * redial below. */
+        fipsd_ble_radio_set_hold(ra, true); fipsd_ble_radio_set_hold(rb, true);
         uint64_t lost = nt_ms();
         assert(fipsd_ble_radio_drop_links(rb) >= 1);
         assert(nt_await_converged(&a, unlinked_view, NULL, lost + budget) && nt_await_converged(&b, unlinked_view, NULL, lost + budget));
@@ -399,6 +407,7 @@ static void discovery_proof(void)
         /* Arm only after the old leg is gone; it must not consume the drop. */
         if (loss == 0) atomic_store(&lose_msg1[1], 1);
 #endif
+        fipsd_ble_radio_set_hold(ra, false); fipsd_ble_radio_set_hold(rb, false);
         assert(fipsd_node_handlers_connect(redialer->h, &answerer->identity, (fips_transport_id){1}, answerer->addr) == 0);
         links_up(&a, &b);
         uint64_t recovered = nt_ms() - lost;
