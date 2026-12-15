@@ -321,6 +321,69 @@ typedef struct {
 /** Retrieve current scheduler statistics (thread-safe snapshot). */
 GO_FIBER_API void        gof_get_stats(gof_sched_stats *out);
 
+/**
+ * @brief Opt-in placement and wake statistics (nostrc-u19cz.23).
+ *
+ * Off by default; GOF_SCHED_STATS=1 at scheduler init, or
+ * gof_sched_stats_set_enabled(), turns them on. While off, each context switch
+ * and wake site pays one relaxed atomic load. While on, each fiber run costs
+ * two monotonic clock reads and a few relaxed stores. Statistics never change
+ * a scheduling decision.
+ *
+ * Fibers are aggregated by role: a short static label a fiber gives itself
+ * with gof_set_role() (at most GOF_STATS_MAX_ROLES - 1 distinct labels; later
+ * ones count as untagged). Index 0 is untagged.
+ */
+#define GOF_STATS_MAX_ROLES   16
+#define GOF_STATS_MAX_WORKERS 64
+
+/** Tag the current fiber with a role. `role` must outlive the process (a string
+ * literal); NULL clears the tag. No-op outside a fiber. Cheap while off. */
+GO_FIBER_API void gof_set_role(const char *role);
+/** Turn statistics on or off at runtime; returns the previous setting. */
+GO_FIBER_API int  gof_sched_stats_set_enabled(int enable);
+GO_FIBER_API int  gof_sched_stats_enabled(void);
+/** Start a new window: every counter below restarts from zero. */
+GO_FIBER_API void gof_sched_stats_reset(void);
+
+/** One role's fibers over the current window. */
+typedef struct {
+  const char *role;          /* label; "(untagged)" for index 0 */
+  uint64_t    fibers;        /* fibers of this role that ran in the window */
+  uint64_t    runs;          /* runs (switches into a fiber of this role) */
+  uint64_t    migrations;    /* runs on a different worker than that fiber's previous run */
+  uint64_t    run_ns;        /* time spent running */
+  uint64_t    max_quantum_ns;/* longest single run */
+  uint64_t    on_worker[GOF_STATS_MAX_WORKERS]; /* runs per worker */
+  /* with_role[r]: runs that started on the worker where a fiber of role r
+   * (r >= 1, r != this role) most recently started a run. with_role[r] / runs
+   * is the share of this role's runs co-located with role r. */
+  uint64_t    with_role[GOF_STATS_MAX_ROLES];
+} gof_role_stats;
+
+/** Wake counters over the current window, see the per-field notes in
+ * libgo/fiber/README.md ("Placement and wake statistics"). */
+typedef struct {
+  uint64_t enq_local, enq_timer, enq_poller, enq_external, enq_inject;
+  uint64_t requeue_yield, requeue_woken;
+  uint64_t sig_poller, poller_target_busy, sig_external, sig_worker, sig_inject, sig_sleepers, sig_all;
+  uint64_t sleepers_add, sleepers_redundant;
+  uint64_t idle_timed, idle_untimed, timed_timeout, timed_signalled, timed_spurious;
+  uint64_t untimed_signalled, untimed_spurious, wasted_wakes;
+  uint64_t timed_late_ns, timed_late_max_ns;
+  uint64_t poll_returns, poll_events;
+} gof_wake_stats;
+
+/** Fill up to `max` roles (index order, index 0 first); returns the number of
+ * roles known. out may be NULL to query the count. */
+GO_FIBER_API size_t gof_sched_role_stats(gof_role_stats *out, size_t max);
+GO_FIBER_API void   gof_sched_wake_stats(gof_wake_stats *out);
+/** The window as one JSON object, snprintf-style: writes at most cap bytes
+ * including the NUL and returns the length the whole object needs. */
+GO_FIBER_API size_t gof_sched_stats_json(char *buf, size_t cap);
+/** Write gof_sched_stats_json() and a newline to fd (best effort). */
+GO_FIBER_API void   gof_sched_stats_dump(int fd);
+
 /* Runtime configuration for work-stealing */
 /**
  * @brief Work-stealing runtime parameters.

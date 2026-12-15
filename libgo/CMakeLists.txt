@@ -521,6 +521,8 @@ set(GOF_COMMON_SOURCES
   ${GOF_FIBER_DIR}/sched/sched.c
   ${GOF_FIBER_DIR}/sched/park.c
   ${GOF_FIBER_DIR}/sched/fiber_hooks_impl.c
+  ${GOF_FIBER_DIR}/sched/stats.c
+  ${GOF_FIBER_DIR}/sched/thread_name.c
   ${GOF_FIBER_DIR}/stack/stack.c
   ${GOF_FIBER_DIR}/chan/chan.c
   ${GOF_FIBER_DIR}/io/io.c
@@ -629,6 +631,15 @@ target_link_libraries(gof_test_tsan_worker_errno PRIVATE go_fiber libgo ${NSYNC_
 apply_warnings(gof_test_tsan_worker_errno)
 add_test(NAME GoFiberTsanWorkerErrnoTest COMMAND gof_test_tsan_worker_errno)
 set_tests_properties(GoFiberTsanWorkerErrnoTest PROPERTIES TIMEOUT 30)
+# Opt-in placement and wake statistics (nostrc-u19cz.23).
+add_executable(gof_test_sched_stats fiber/tests/test_sched_stats.c)
+target_link_libraries(gof_test_sched_stats PRIVATE go_fiber libgo ${NSYNC_LIB})
+apply_warnings(gof_test_sched_stats)
+add_test(NAME GoFiberSchedStatsTest COMMAND gof_test_sched_stats)
+set_tests_properties(GoFiberSchedStatsTest PROPERTIES TIMEOUT 30)
+if(COMMAND nostrc_describe_test)
+  nostrc_describe_test(GoFiberSchedStatsTest OWNER libgo TARGETS gof_test_sched_stats)
+endif()
 # The pre-init worker/poller presets win over the environment (nostrc-u3hqy).
 add_executable(gof_test_sched_presets fiber/tests/test_sched_presets.c)
 target_link_libraries(gof_test_sched_presets PRIVATE go_fiber libgo ${NSYNC_LIB})
@@ -761,6 +772,10 @@ if(NOT WIN32) # Unix socket pairs
   add_executable(gof_bench_poll_partition fiber/bench/bench_poll_partition.c)
   target_link_libraries(gof_bench_poll_partition PRIVATE go_fiber libgo ${NSYNC_LIB})
   apply_warnings(gof_bench_poll_partition)
+  # Idle wake-bracket probe for fipsd/tests/perf_loopback.py --wake-bracket.
+  add_executable(gof_bench_wake_bracket fiber/bench/bench_wake_bracket.c)
+  target_link_libraries(gof_bench_wake_bracket PRIVATE go_fiber libgo ${NSYNC_LIB})
+  apply_warnings(gof_bench_wake_bracket)
 endif()
 
 # Datagram/message I/O uses the same scheduler and both native poller backends.
