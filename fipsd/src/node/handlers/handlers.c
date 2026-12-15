@@ -525,8 +525,10 @@ static bool on_command(void *user, void *message)
         command_free(c);
         return true;
     }
-    hs_timers_touch(h);
-    if (c->kind != HCMD_SEND) { h->dataplane->needs_publish = true; hs_timers_invalidate(h); }
+    if (c->kind != HCMD_TRAVERSAL_IDLE) {
+        hs_timers_touch(h);
+        if (c->kind != HCMD_SEND) { h->dataplane->needs_publish = true; hs_timers_invalidate(h); }
+    }
     switch (c->kind) {
     case HCMD_CONNECT: (void)hs_dial_from(h, &c->identity, c->transport, &c->addr, false, c->origin); break;
     case HCMD_DISCONNECT: (void)hs_disconnect(h, &c->node, FIPS_FMP_Shutdown, true); break;
@@ -558,10 +560,13 @@ static bool on_command(void *user, void *message)
         ticket_resolve(c->ticket, json_integer(hs_connect(h, c->params, &barred)));
         break;
     }
+    case HCMD_TRAVERSAL_IDLE:
+        ticket_resolve(c->ticket, json_boolean(!hs_rec_find(h, &c->node) && !hs_dial_pending(h, &c->node)));
+        break;
     }
     /* Originated datagrams change counters only; those are published from the
      * tick. Every other command may have changed control-visible state. */
-    if (c->kind != HCMD_SEND && c->kind != HCMD_CONTROL) hs_mark_dirty(h);
+    if (c->kind != HCMD_SEND && c->kind != HCMD_CONTROL && c->kind != HCMD_TRAVERSAL_IDLE) hs_mark_dirty(h);
     command_free(c);
     return true;
 }
@@ -687,14 +692,14 @@ int fipsd_node_handlers_overlay_advert(fipsd_node_handlers *h, const fips_peer_i
 /* Live control commands run on connection fibers (provider.c builds them). */
 json_t *hs_control_enqueue(handlers *h, const char *name, const json_t *params, const fipsd_control_request_context *rc);
 /* The waiter's side of a queued ticket: its reply, or NULL when `budget_ms`
- * (0: none) ran out or `shutdown` ended first and the command was abandoned
+ * (0: none) ran out or `stop` closed first and the command was abandoned
  * unexecuted, or the dispatcher dropped it. Takes the waiter's reference. */
-static json_t *ticket_wait(hs_control_ticket *t, uint64_t budget_ms, GoContext *shutdown)
+static json_t *ticket_wait(hs_control_ticket *t, uint64_t budget_ms, GoChannel *stop)
 {
     void *token = NULL, *cancel = NULL;
     GoSelectCase cases[] = {
         {GO_SELECT_RECEIVE, t->done, NULL, &token},
-        {GO_SELECT_RECEIVE, shutdown ? go_context_done(shutdown) : NULL, NULL, &cancel}};
+        {GO_SELECT_RECEIVE, stop, NULL, &cancel}};
     GoSelectResult r = budget_ms ? go_select_timeout(cases, 2, budget_ms) : (GoSelectResult){.selected_case = go_select(cases, 2)};
     if (r.selected_case != 0) {
         /* Deadline or shutdown. If the dispatcher has not reached the command
@@ -723,7 +728,7 @@ json_t *hs_control_enqueue(handlers *h, const char *name, const json_t *params, 
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
     uint64_t budget_ms = rc && rc->deadline_ns > now_ns ? (rc->deadline_ns - now_ns) / 1000000u : 0;
-    return ticket_wait(t, budget_ms ? budget_ms : 1, rc ? rc->shutdown : NULL);
+    return ticket_wait(t, budget_ms ? budget_ms : 1, rc && rc->shutdown ? go_context_done(rc->shutdown) : NULL);
 }
 int fipsd_node_handlers_peer_connect(fipsd_node_handlers *h, const char *npub, const char *transport,
     const char *addr, GoContext *shutdown, fipsd_peer_connect_outcome *outcome)
@@ -737,9 +742,23 @@ int fipsd_node_handlers_peer_connect(fipsd_node_handlers *h, const char *npub, c
     c->params = json_pack("{s:s,s:s,s:s}", "npub", npub, "transport", transport, "addr", addr);
     if (!c->params) { command_free(c); ticket_unref(t); return ENOMEM; }
     if (go_channel_try_send(h->commands, c) != 0) { command_free(c); ticket_unref(t); return EAGAIN; }
-    json_t *reply = ticket_wait(t, 0, shutdown);
+    json_t *reply = ticket_wait(t, 0, shutdown ? go_context_done(shutdown) : NULL);
     if (!reply) return ECANCELED;
     *outcome = (fipsd_peer_connect_outcome)json_integer_value(reply);
     json_decref(reply);
     return 0;
+}
+
+bool fipsd_node_handlers_traversal_idle(fipsd_node_handlers *h, const fips_node_addr *peer, GoChannel *cancel)
+{
+    handler_command *c = command_new(HCMD_TRAVERSAL_IDLE, 0);
+    if (!c) return false;
+    hs_control_ticket *t = ticket_new();
+    if (!t) { command_free(c); return false; }
+    c->node = *peer; c->ticket = t;
+    if (enqueue(h, c)) { ticket_unref(t); return false; }
+    json_t *reply = ticket_wait(t, 0, cancel);
+    bool idle = json_is_true(reply);
+    json_decref(reply);
+    return idle;
 }

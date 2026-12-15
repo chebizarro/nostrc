@@ -292,14 +292,14 @@ if(TARGET PkgConfig::FIPSD_RELAY_TEST)
   set_tests_properties(FipsdNostrRuntimeTest PROPERTIES TIMEOUT 90 LABELS "fips;nostr;relay"
     ENVIRONMENT "FIPSD_WORKERS=2")
   nostrc_describe_test(FipsdNostrRuntimeTest OWNER fipsd TARGETS fipsd_nostr_runtime_test)
-  foreach(scenario IN ITEMS codecs states stun traverse guards)
+  foreach(scenario IN ITEMS codecs states stun traverse guards handoff)
     add_test(NAME FipsdNostrTraversal_${scenario} COMMAND fipsd_nostr_traversal_test ${scenario})
     set_tests_properties(FipsdNostrTraversal_${scenario} PROPERTIES TIMEOUT 90
       LABELS "fips;nostr;traversal" ENVIRONMENT "FIPSD_WORKERS=2")
     nostrc_describe_test(FipsdNostrTraversal_${scenario} OWNER fipsd TARGETS fipsd_nostr_traversal_test)
   endforeach()
 else()
-  message(STATUS "FIPSD: libsoup-3.0 not found; skipping FipsNodeSharedRendezvousTest, FipsNodeStaticRendezvousTest, FipsdNostrRuntimeTest, and FipsdNostrTraversal_{codecs,states,stun,traverse,guards}")
+  message(STATUS "FIPSD: libsoup-3.0 not found; skipping FipsNodeSharedRendezvousTest, FipsNodeStaticRendezvousTest, FipsdNostrRuntimeTest, and FipsdNostrTraversal_{codecs,states,stun,traverse,guards,handoff}")
 endif()
 
 # nostrc-3r1yt: the control connect (fresh dial) and disconnect replies are upstream's, byte for byte.

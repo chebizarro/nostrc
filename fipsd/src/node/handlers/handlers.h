@@ -110,6 +110,11 @@ typedef enum fipsd_dial_origin {
 int fipsd_node_handlers_connect_from(fipsd_node_handlers *h, const fips_peer_identity *peer,
                                      fips_transport_id transport, const fips_transport_addr *addr,
                                      fipsd_dial_origin origin);
+/* Before initiating NAT traversal: true only if no link or outbound leg
+ * exists for this peer. The dispatcher reads after earlier queued handoffs,
+ * not from a possibly older control snapshot. Waits for the read or cancel;
+ * false also on enqueue failure or shutdown. Never from the dispatcher. */
+bool fipsd_node_handlers_traversal_idle(fipsd_node_handlers *h, const fips_node_addr *peer, GoChannel *cancel);
 int fipsd_node_handlers_disconnect(fipsd_node_handlers *h, const fips_node_addr *peer);
 /* The control `connect` command's decision (upstream Node::api_connect): an
  * ephemeral dial, not persisted and not redialled; for a peer whose link is

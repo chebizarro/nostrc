@@ -316,10 +316,9 @@ static session *reserve(fipsd_traversal_io *io, const char *key, const fips_peer
 }
 /* A session that handed its tuple to the node (ESTABLISHED) lingers only to
  * answer the peer's late probes; upstream ends a session once it hands over
- * (Rendezvous::punched). A new attempt with the same peer, ours (the driver
- * dials only an unlinked peer) or its fresh offer (a restart with the same
- * key, nostrc-89qiv), supersedes it: the lingering one is cancelled, its
- * reservation released, and the slot freed. Any other session stands. */
+ * (Rendezvous::punched). A new local attempt for an idle peer, or its fresh
+ * offer (including a restart with the same key, nostrc-89qiv), cancels the
+ * lingering session, releases its reservation and frees the slot. */
 static bool superseded(fipsd_traversal_io *io, session *s)
 {
     if (!s || s->machine.state != FIPSD_TR_ESTABLISHED) return false;
@@ -333,11 +332,22 @@ static void process(fipsd_traversal_io *io, const command *c)
     if (c->kind == CONNECT) {
         if (c->open_advert && !node_running(io)) return;
         session *old = find_peer(io, c->key);
-        if (old && !superseded(io, old)) return;
+        if (old && old->machine.state != FIPSD_TR_ESTABLISHED) return;
         fips_xonly_pubkey pk; fips_peer_identity peer;
         if (sodium_hex2bin(pk.bytes, 32, c->key, 64, NULL, NULL, NULL) ||
             fips_peer_identity_from_pubkey(fipsd_node_secp(io->driver->node), &pk, &peer) != FIPS_IDENTITY_OK ||
             !memcmp(peer.node_addr.bytes, io->ours.bytes, 16)) return;
+        /* A HANDOFF enqueues IK before the actor can see another CONNECT.
+         * Ask the dispatcher in that same command order: the earlier dial
+         * may not be in a snapshot yet, or may outlive the traversal slot.
+         * A fresh inbound offer is independent and does not take this gate. */
+        if (!fipsd_node_handlers_traversal_idle(io->driver->handlers, &peer.node_addr, io->stop)) {
+            FIPSD_DEBUG("nostr", "traversal with %.16s: node not idle, local CONNECT skipped", c->key);
+            return;
+        }
+        if (go_channel_is_closed(io->stop) || go_context_is_canceled(fipsd_runtime_context(io->host)) ||
+            (c->open_advert && !node_running(io))) return;
+        if (old) (void)superseded(io, old);
         session *s = reserve(io, c->key, &peer, true);
         if (s) {
             s->open_advert = c->open_advert;

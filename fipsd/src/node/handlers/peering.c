@@ -171,7 +171,7 @@ static hs_overlay_slot *overlay_find(handlers *h, const fips_node_addr *peer)
         if (p->overlay[i].used && !memcmp(p->overlay[i].identity.node_addr.bytes, peer->bytes, 16)) return &p->overlay[i];
     return NULL;
 }
-static bool leg_toward(const handlers *h, const fips_node_addr *peer)
+bool hs_dial_pending(const handlers *h, const fips_node_addr *peer)
 {
     for (size_t i = 0; i < h->cfg.peer_capacity; ++i)
         if (h->legs[i].used && !memcmp(h->legs[i].expected.node_addr.bytes, peer->bytes, 16)) return true;
@@ -184,7 +184,7 @@ static hs_overlay_slot *overlay_slot(handlers *h, const fips_node_addr *peer)
     hs_overlay_slot *s = overlay_find(h, peer);
     for (size_t i = 0; i < p->overlay_capacity && !s; ++i) {
         hs_overlay_slot *o = &p->overlay[i];
-        if (o->used && (fipsd_peering_find(&p->core, &o->identity.node_addr) || leg_toward(h, &o->identity.node_addr)))
+        if (o->used && (fipsd_peering_find(&p->core, &o->identity.node_addr) || hs_dial_pending(h, &o->identity.node_addr)))
             continue;
         s = o;
     }
@@ -200,7 +200,7 @@ static void connect(handlers *h, const fipsd_peering_action *a, size_t *traversa
     const fips_node_addr *peer = &a->candidate.peer;
     if (a->source == FIPSD_PEERING_OPEN_ADVERT) {
         const hs_overlay_slot *s = overlay_find(h, peer);
-        if (!s || hs_rec_find(h, peer) || leg_toward(h, peer)) return;
+        if (!s || hs_rec_find(h, peer) || hs_dial_pending(h, peer)) return;
         for (size_t i = 0; i < s->count; ++i) {
             const fipsd_node_overlay_endpoint *to = &s->to[i];
             if (to->traverse) {
@@ -355,7 +355,7 @@ static size_t overlay_room(handlers *h)
     for (size_t i = 0; i < p->overlay_capacity; ++i) {
         const hs_overlay_slot *o = &p->overlay[i];
         store += !o->used || (!fipsd_peering_find(&p->core, &o->identity.node_addr) &&
-            !leg_toward(h, &o->identity.node_addr));
+            !hs_dial_pending(h, &o->identity.node_addr));
     }
     fipsd_peering_budget b = budget(h);
     size_t room = p->policy.open_max_pending > open ? p->policy.open_max_pending - open : 0;

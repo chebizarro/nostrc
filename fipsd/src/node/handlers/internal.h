@@ -244,9 +244,10 @@ typedef enum handler_command_kind {
     HCMD_CONNECT, HCMD_DISCONNECT, HCMD_SEND, HCMD_LEARN_IDENTITY, HCMD_DIAL_CONFIGURED,
     HCMD_PATH_INTAKE, HCMD_OVERLAY_ADVERT,
     HCMD_CONTROL, /* live control command with a shared execution ticket */
-    HCMD_PEER_CONNECT /* libfipsnode's connect: params and a ticket, answered with its outcome */
+    HCMD_PEER_CONNECT, /* libfipsnode's connect: params and a ticket, answered with its outcome */
+    HCMD_TRAVERSAL_IDLE /* read-only, ordered behind any queued IK dial */
 } handler_command_kind;
-/* Shared by a queued HCMD_CONTROL and its waiting connection fiber (handlers.c).
+/* Shared by a queued handler command and its waiting fiber (handlers.c).
  * The dispatcher claims it before any state mutation; the waiter abandons it at
  * its execution deadline or shutdown. The ticket owns the JSON reply. */
 typedef struct hs_control_ticket hs_control_ticket;
@@ -265,7 +266,7 @@ typedef struct handler_command {
     fipsd_node_overlay_feedback feedback;
     char name[32];
     json_t *params;
-    hs_control_ticket *ticket; /* HCMD_CONTROL, HCMD_PEER_CONNECT: one of the ticket's two references */
+    hs_control_ticket *ticket; /* one of the ticket's two references, when present */
     size_t len;
     uint8_t payload[];
 } handler_command;
@@ -417,6 +418,7 @@ struct fipsd_node_handlers {
 
 /* settle/maps.c */
 peer_rec *hs_rec_find(handlers *h, const fips_node_addr *addr);
+bool hs_dial_pending(const handlers *h, const fips_node_addr *peer);
 peer_rec *hs_rec_by_peer(handlers *h, const fipsd_active_peer *peer);
 peer_rec *hs_rec_alloc(handlers *h, fipsd_active_peer *peer);
 void hs_rec_free(handlers *h, peer_rec *rec);

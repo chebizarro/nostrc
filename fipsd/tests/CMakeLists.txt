@@ -591,7 +591,7 @@ if(TARGET PkgConfig::FIPSD_RELAY_TEST)
     ENVIRONMENT "FIPSD_WORKERS=2")
   nostrc_describe_test(FipsdNostrAdvertTest OWNER fipsd TARGETS fipsd_nostr_adverts_test)
 else()
-  message(STATUS "FIPSD: libsoup-3.0 not found; skipping FipsNodeSharedRendezvousTest, FipsNodeStaticRendezvousTest, FipsdNostrRuntimeTest, FipsdNostrAdvertTest, and FipsdNostrTraversal_{codecs,states,stun,traverse,guards}")
+  message(STATUS "FIPSD: libsoup-3.0 not found; skipping FipsNodeSharedRendezvousTest, FipsNodeStaticRendezvousTest, FipsdNostrRuntimeTest, FipsdNostrAdvertTest, and FipsdNostrTraversal_{codecs,states,stun,traverse,guards,handoff}")
 endif()
 
 # Detected medium -> dispatcher -> Bundle selection with virtual time.
@@ -711,7 +711,7 @@ if(TARGET PkgConfig::FIPSD_RELAY_TEST)
   target_sources(fipsd_nostr_traversal_test PRIVATE stun_fixture.c nostr_relay_fixture.c)
   target_link_libraries(fipsd_nostr_traversal_test PRIVATE PkgConfig::FIPSD_RELAY_TEST)
   add_dependencies(fipsd_tests fipsd_nostr_traversal_test)
-  foreach(scenario IN ITEMS codecs states stun traverse guards)
+  foreach(scenario IN ITEMS codecs states stun traverse guards handoff)
     add_test(NAME FipsdNostrTraversal_${scenario} COMMAND fipsd_nostr_traversal_test ${scenario})
     set_tests_properties(FipsdNostrTraversal_${scenario} PROPERTIES TIMEOUT 90
       LABELS "fips;nostr;traversal" ENVIRONMENT "FIPSD_WORKERS=2")

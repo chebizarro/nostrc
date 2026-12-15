@@ -1,3 +1,5 @@
+Wave 40 `nostrc-frbjo`: PATCH-class correction folds into unreleased fipsd 0.2.0 and libfipsnode 0.1.0 (ABI 5 unchanged). A live Nostr advert cannot start another NAT traversal while the node is running IK on a handed-off tuple. Before making a local CONNECT attempt, the traversal actor asks the node dispatcher whether a link or dial leg exists, ordered behind the handoff. An IK failure or link removal leaves the next attempt eligible; fresh inbound offers retain the same-key restart path. No public API, wire, CLI, or configuration change. Regression: `FipsdNostrTraversal_handoff` (signed local relay adverts, gated UDP IK, and successful retry after IK failure).
+
 Wave 39 `nostrc-lv8g1`: PATCH-class fix folds into unreleased libnostr 2.5.3. The WebSocket owner closes retired sockets directly between service calls, so a pending upgrade cannot overwrite a queued asynchronous kill and leave an ownerless socket alive. No public API, ABI, or Nostr wire change.
 
 Wave 39 `nostrc-eymbm`: no version bumps. Windows CTest registrations in NIP-05, NIP-11, NIP-46, and NIP-47 can locate the build-tree JSON DLL without changing the invoking shell PATH or installed artifacts.
