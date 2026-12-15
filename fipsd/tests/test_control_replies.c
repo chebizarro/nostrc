@@ -84,7 +84,6 @@ int main(void)
     assert(nt_init(&b, net, "B", "loop:b", yaml_b, &cfg, 1));
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(a.node)) == 0);
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(b.node)) == 0);
-    nt_watch_publications();
     assert(fipsd_runtime_start(rt) == 0);
     nt_identity(&a); nt_identity(&b);
     char npub[FIPS_NIP19_CAPACITY], want[512];
@@ -135,7 +134,6 @@ int main(void)
     assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     nt_drain(&a); nt_drain(&b);
     nt_print_trace("control connect/disconnect replies");
-    nt_unwatch_publications();
     fipsd_runtime_destroy(rt);
     nt_destroy(&a); nt_destroy(&b);
     fipsd_loopback_network_destroy(net);

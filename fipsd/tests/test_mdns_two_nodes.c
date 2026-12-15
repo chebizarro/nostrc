@@ -259,7 +259,6 @@ int main(void)
     }
     for (size_t i = 0; i < NODES; ++i) assert(fipsd_runtime_register(rt, fipsd_node_subsystem(nodes[i].node)) == 0);
     for (size_t i = 0; i < NODES; ++i) assert(fipsd_runtime_register(rt, fipsd_mdns_service_subsystem(mdns[i])) == 0);
-    nt_watch_publications();
     assert(fipsd_runtime_start(rt) == 0);
     /* One network monitor per node: the mDNS engines watch their node's. */
     assert(fipsd_netmon_instances() == monitors + NODES);
@@ -361,7 +360,6 @@ int main(void)
     nt_print_trace("mDNS discovery, four nodes on one in-memory LAN");
     assert(nodes[0].h->counters.hs_cross_keep + nodes[0].h->counters.hs_cross_swap +
            nodes[1].h->counters.hs_cross_keep + nodes[1].h->counters.hs_cross_swap > 0);
-    nt_unwatch_publications();
     fipsd_runtime_destroy(rt);
     go_channel_unref(dial_ready); go_channel_unref(dial_release);
     for (size_t i = 0; i < NODES; ++i) {

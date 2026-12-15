@@ -91,7 +91,6 @@ static void check_on_dispatcher(void *unused, handlers *h, const char *name)
 
 int main(void)
 {
-    nt_watch_publications();
     (void)fipsd_test_tmpdir(NULL);
     memset(marked, 0xA5, sizeof marked);
     fipsd_runtime_config rcfg; fipsd_runtime_config_default(&rcfg); rcfg.workers = 2; rcfg.handle_signals = false;
@@ -165,7 +164,6 @@ int main(void)
     go_channel_free(sink);
     a.transport->ops = real_ops;
     nt_destroy(&a); nt_destroy(&b);
-    nt_unwatch_publications();
     puts("tcp lane admission: refused datagrams take no session or link counter; next datagram delivered: ok");
     return 0;
 }

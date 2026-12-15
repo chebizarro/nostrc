@@ -62,13 +62,6 @@ static bool nt_tor_address(fipsd_transport *t, fips_transport_addr *out)
 #include <string.h>
 #include <time.h>
 
-#ifdef FIPSD_TEST_HOOKS
-static inline void nt_watch_publications(void)
-{ fipsd_test_published = go_channel_create(1); assert(fipsd_test_published); }
-static inline void nt_unwatch_publications(void)
-{ go_channel_unref(fipsd_test_published); fipsd_test_published = NULL; }
-#endif
-
 #define NT_WAIT_MS 60000u
 static uint64_t nt_ms(void)
 {
@@ -90,6 +83,7 @@ typedef struct test_node {
     const fips_transport_addr *addr;
     fips_transport_addr udp_addr;
     bool link_stable; /* fail on churn during a test-defined stable phase */
+    GoChannel *published; /* the handlers' publication pulses (capacity one) */
 } test_node;
 typedef struct nt_trace { char lines[256][128]; size_t count; } nt_trace;
 static nt_trace nt_events;
@@ -131,6 +125,24 @@ static void nt_drain(test_node *n)
     void *value;
     while (go_channel_try_receive(fipsd_node_handlers_notices(n->h), &value) == 0) { nt_record(n, value); free(value); }
 }
+/* The node's handlers, reporting each publication to n->published, which
+ * nt_await_converged wakes on in every build (nostrc-l0blp). A test with its
+ * own node constructor uses this pair too. */
+static inline fipsd_node_handlers *nt_handlers_create(test_node *n, const fipsd_node_handlers_config *hcfg)
+{
+    n->published = go_channel_create(1);
+    if (!n->published) return NULL;
+    fipsd_node_handlers_config watched = *hcfg;
+    watched.published = n->published;
+    return n->h = fipsd_node_handlers_create(&watched);
+}
+/* After the node that attached them was destroyed. */
+static inline void nt_handlers_destroy(test_node *n)
+{
+    fipsd_node_handlers_destroy(n->h); n->h = NULL;
+    if (n->published) go_channel_unref(n->published);
+    n->published = NULL;
+}
 static bool nt_init_with_options(test_node *n, fipsd_loopback_network *net, const char *name, const char *address,
                     const char *yaml, const fipsd_node_handlers_config *hcfg, uint32_t transport_id,
                     void (*configure)(fipsd_node_options *))
@@ -140,7 +152,7 @@ static bool nt_init_with_options(test_node *n, fipsd_loopback_network *net, cons
     n->config = fipsd_config_parse(yaml, strlen(yaml), NULL);
     if (!n->config) return false;
     n->configs = go_swap_create(n->config, fipsd_config_free);
-    n->h = fipsd_node_handlers_create(hcfg);
+    if (!nt_handlers_create(n, hcfg)) return false;
     n->netmon = (fipsd_netmon_source){.read = nt_network, .injected = true};
     fipsd_node_options options = {.workers = 2, .peer_capacity = hcfg->peer_capacity, .netmon_source = &n->netmon};
     fipsd_node_handlers_install(n->h, &options);
@@ -235,18 +247,19 @@ static inline bool nt_barrier(test_node *n, uint64_t deadline)
     json_decref(reply);
     return completed && nt_ms() < deadline;
 }
+/* Waits until `predicate` holds on n's view. The view can change without a
+ * notice (a peer's tree announce is published on the next tick), so this
+ * wakes on n's publications as well as its notices (nostrc-l0blp). */
 static inline bool nt_await_converged(test_node *n, nt_converged_predicate predicate,
                                       const void *arg, uint64_t deadline)
 {
+    assert(n->published);
     while (nt_barrier(n, deadline)) {
         /* The barrier itself emits a pulse. Drain BEFORE loading the view:
          * a publication racing the subsequent read is either in that view or
          * leaves a pulse for the select. Never spin on our own barrier. */
-#ifdef FIPSD_TEST_HOOKS
-        assert(fipsd_test_published);
         void *pulse;
-        (void)go_channel_try_receive(fipsd_test_published, &pulse);
-#endif
+        (void)go_channel_try_receive(n->published, &pulse);
         GoRefPtr ref = nt_snapshot(n);
         bool ready = ref.ptr && predicate(ref.ptr, arg);
         go_refptr_release(&ref);
@@ -259,9 +272,7 @@ static inline bool nt_await_converged(test_node *n, nt_converged_predicate predi
         void *value = NULL;
         GoSelectCase cases[] = {
             {GO_SELECT_RECEIVE, fipsd_node_handlers_notices(n->h), NULL, &value},
-#ifdef FIPSD_TEST_HOOKS
-            {GO_SELECT_RECEIVE, fipsd_test_published, NULL, &value},
-#endif
+            {GO_SELECT_RECEIVE, n->published, NULL, &value},
         };
         GoSelectResult result = go_select_timeout(cases, sizeof cases / sizeof cases[0], deadline - now);
         if (result.selected_case < 0 || !value) break;
@@ -301,7 +312,7 @@ static inline bool nt_leg_count(const fipsd_control_snapshot *s, const void *arg
 static void nt_destroy(test_node *n)
 {
     fipsd_node_destroy(n->node);
-    fipsd_node_handlers_destroy(n->h);
+    nt_handlers_destroy(n);
 #if defined(FIPSD_TEST_UDP) || defined(FIPSD_TEST_TCP)
 #ifdef FIPSD_TEST_TOR
     fipsd_tor_destroy(n->transport);

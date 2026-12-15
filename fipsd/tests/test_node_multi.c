@@ -180,13 +180,14 @@ static bool converged(void)
 static bool await_change(uint64_t deadline)
 {
     void *value = NULL;
-    GoSelectCase cases[NT_MAX_NODES + 1];
-    for (size_t i = 0; i < count; ++i)
+    GoSelectCase cases[2 * NT_MAX_NODES];
+    for (size_t i = 0; i < count; ++i) {
         cases[i] = (GoSelectCase){GO_SELECT_RECEIVE, fipsd_node_handlers_notices(nodes[i].h), NULL, &value};
-    cases[count] = (GoSelectCase){GO_SELECT_RECEIVE, fipsd_test_published, NULL, &value};
+        cases[count + i] = (GoSelectCase){GO_SELECT_RECEIVE, nodes[i].published, NULL, &value};
+    }
     uint64_t now = nt_ms();
     if (now >= deadline) return false;
-    GoSelectResult result = go_select_timeout(cases, count + 1, deadline - now);
+    GoSelectResult result = go_select_timeout(cases, 2 * count, deadline - now);
     if (result.selected_case < 0 || !value) return false;
     if ((size_t)result.selected_case < count) {
         nt_record(&nodes[result.selected_case], value);
@@ -197,7 +198,7 @@ static bool await_change(uint64_t deadline)
 static void discard_publication(void)
 {
     void *value;
-    (void)go_channel_try_receive(fipsd_test_published, &value);
+    for (size_t i = 0; i < count; ++i) (void)go_channel_try_receive(nodes[i].published, &value);
 }
 static void await_tree(const char *phase, uint64_t start)
 {
@@ -384,7 +385,6 @@ int main(int argc, char **argv)
         assert(nt_init_with_options(&nodes[i], NULL, names[i], NULL, yaml, &hc, 1, multi_options));
         assert(fipsd_runtime_register(runtime, fipsd_node_subsystem(nodes[i].node)) == 0);
     }
-    nt_watch_publications();
     assert(fipsd_runtime_start(runtime) == 0);
     for (size_t i = 0; i < count; ++i) {
         void *v = NULL; GoSelectCase bound = {GO_SELECT_RECEIVE, nt_socket_bound(nodes[i].transport), NULL, &v};
@@ -443,7 +443,6 @@ int main(int argc, char **argv)
     fipsd_runtime_shutdown(runtime); assert(fipsd_runtime_run(runtime) == FIPSD_RUN_OK);
     for (size_t i = 0; i < count; ++i) nt_drain(&nodes[i]);
     fipsd_runtime_destroy(runtime);
-    nt_unwatch_publications();
     for (size_t i = 0; i < count; ++i) nt_destroy(&nodes[i]);
     if (return_route) go_channel_free(return_route_done);
     go_channel_free(bloom_done);

@@ -235,7 +235,6 @@ int main(int argc, char **argv)
     assert(argc == 1 || (argc == 2 && !strcmp(argv[1], "--concurrent-open")));
     const bool concurrent_open = argc == 2;
     fipsd_test_control_hook = dump_dispatcher;
-    nt_watch_publications();
     test_started = nt_ms();
     (void)fipsd_test_tmpdir(NULL);
     fipsd_runtime_config rcfg; fipsd_runtime_config_default(&rcfg); rcfg.workers = 2; rcfg.handle_signals = false; rcfg.grace_ms = 20000;
@@ -390,7 +389,6 @@ int main(int argc, char **argv)
         go_channel_free(sinks[i]);
     }
     nt_destroy(&a); nt_destroy(&b);
-    nt_unwatch_publications();
     puts("tcp saturated rekey: data lanes refusing, link rekey K flip on both ends, no link churn: ok");
     return 0;
 }

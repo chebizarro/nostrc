@@ -56,7 +56,6 @@ int main(void)
     assert(nt_init(&b, NULL, "B", NULL, yaml_b, &hcfg, 1));
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(a.node)) == 0);
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(b.node)) == 0);
-    nt_watch_publications();
     assert(fipsd_runtime_start(rt) == 0);
     for (test_node *n = &a; n; n = n == &a ? &b : NULL) {
         void *value = NULL;
@@ -88,7 +87,6 @@ int main(void)
     assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     nt_drain(&a); nt_drain(&b);
     nt_print_trace("TCP disconnect farewell");
-    nt_unwatch_publications();
     fipsd_runtime_destroy(rt);
     nt_destroy(&a); nt_destroy(&b);
     puts("tcp disconnect farewell: the peer read each Disconnect, with the sender's reason, before the close: ok");
