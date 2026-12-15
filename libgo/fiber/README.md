@@ -423,7 +423,7 @@ Set before `gof_init()` to configure the runtime. All have sensible defaults.
 | `GOF_STEAL_MIN_LIVE` | `4` | Skip steal when victim has fewer runnables |
 | `GOF_STEAL_MIN_VICTIM` | `3` | Victim must have ≥ N runnables (min 2) |
 | `GOF_NPOLLERS` | `1` | Netpoll threads (capped by nworkers) |
-| `GOF_POLL_PARTITION` | `1` | Partition-aware wakeups to poller-owned workers |
+| `GOF_POLL_PARTITION` | `1` | A poller wakes a fiber with no worker affinity on its own partition's first worker; fibers with an affinity always return to that worker |
 | `GOF_AFFINITY` | `1` | Prefer last-run worker for locality |
 | `GOF_REBALANCE` | `0` | Enable periodic rebalancing |
 | `GOF_REBALANCE_THRESHOLD` | `4` | Migrate when imbalance ≥ threshold (min 1) |

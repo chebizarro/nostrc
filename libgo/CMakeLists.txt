@@ -885,6 +885,18 @@ if(NOT WIN32)
   if(COMMAND nostrc_describe_test)
     nostrc_describe_test(GoFiberIoOwnedTest OWNER libgo TARGETS gof_test_io_owned)
   endif()
+  # A poller wake returns the fiber to its worker whichever poller saw the
+  # readiness (nostrc-u19cz.24). The presets set 4 workers and 3 pollers; the
+  # environment repeats them for anyone reading the test list.
+  add_executable(gof_test_poller_route fiber/tests/test_poller_route.c)
+  target_link_libraries(gof_test_poller_route PRIVATE go_fiber libgo ${NSYNC_LIB})
+  apply_warnings(gof_test_poller_route)
+  add_test(NAME GoFiberPollerRouteTest COMMAND gof_test_poller_route)
+  set_tests_properties(GoFiberPollerRouteTest PROPERTIES TIMEOUT 30
+    ENVIRONMENT "GOF_NWORKERS=4;GOF_NPOLLERS=3")
+  if(COMMAND nostrc_describe_test)
+    nostrc_describe_test(GoFiberPollerRouteTest OWNER libgo TARGETS gof_test_poller_route)
+  endif()
 endif()
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)

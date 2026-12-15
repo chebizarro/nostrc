@@ -193,12 +193,14 @@ static int scenario_workers(const char *mode)
 {
     int expected = 3;
     bool embedded = strcmp(mode, "workers-embedded") == 0;
-    CHECK(unsetenv("FIPSD_WORKERS") == 0 && unsetenv("GOF_NWORKERS") == 0);
+    CHECK(unsetenv("FIPSD_WORKERS") == 0 && unsetenv("GOF_NWORKERS") == 0 &&
+          unsetenv("GOF_NPOLLERS") == 0);
     if (strcmp(mode, "workers-env") == 0) {
         CHECK(setenv("FIPSD_WORKERS", "2", 1) == 0);
         expected = 2;
     } else if (embedded) {
-        CHECK(setenv("FIPSD_WORKERS", "1", 1) == 0 && setenv("GOF_NWORKERS", "1", 1) == 0);
+        CHECK(setenv("FIPSD_WORKERS", "1", 1) == 0 && setenv("GOF_NWORKERS", "1", 1) == 0 &&
+              setenv("GOF_NPOLLERS", "2", 1) == 0);
     }
     fipsd_runtime_config cfg;
     fipsd_runtime_config_default(&cfg);
@@ -212,6 +214,42 @@ static int scenario_workers(const char *mode)
     gof_get_stats(&st);
     CHECK(st.nworkers == expected);
     CHECK(fipsd_runtime_workers(rt) == expected);
+    CHECK(gof_get_npollers() == 1); /* embedded: GOF_NPOLLERS ignored too */
+    fipsd_runtime_shutdown(rt);
+    CHECK(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
+    fipsd_runtime_destroy(rt);
+    return 0;
+}
+
+/* The poller count (nostrc-u19cz.24). Every poller waits on libgo's one
+ * shared set and Darwin's kqueue wakes them all per readiness, so the
+ * default is one poller whatever the worker count (it was workers/4, two
+ * for these eight workers); cfg.pollers and then GOF_NPOLLERS still choose.
+ *   pollers           neither set: 1
+ *   pollers-env       GOF_NPOLLERS=2: 2
+ *   pollers-explicit  cfg.pollers 3 over GOF_NPOLLERS=2: 3 */
+static int scenario_pollers(const char *mode)
+{
+    int expected = 1;
+    CHECK(unsetenv("FIPSD_WORKERS") == 0 && unsetenv("GOF_NWORKERS") == 0 &&
+          unsetenv("GOF_NPOLLERS") == 0);
+    fipsd_runtime_config cfg;
+    fipsd_runtime_config_default(&cfg);
+    cfg.handle_signals = false;
+    cfg.workers = 8;
+    if (strcmp(mode, "pollers-env") == 0) {
+        CHECK(setenv("GOF_NPOLLERS", "2", 1) == 0);
+        expected = 2;
+    } else if (strcmp(mode, "pollers-explicit") == 0) {
+        CHECK(setenv("GOF_NPOLLERS", "2", 1) == 0);
+        cfg.pollers = 3;
+        expected = 3;
+    }
+    fipsd_runtime *rt = fipsd_runtime_create(&cfg);
+    CHECK(rt != NULL);
+    CHECK(fipsd_runtime_start(rt) == 0);
+    CHECK(fipsd_runtime_workers(rt) == 8);
+    CHECK(gof_get_npollers() == expected);
     fipsd_runtime_shutdown(rt);
     CHECK(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     fipsd_runtime_destroy(rt);
@@ -233,6 +271,8 @@ int main(int argc, char **argv)
     else if (strcmp(scenario, "workers") == 0 || strcmp(scenario, "workers-env") == 0 ||
              strcmp(scenario, "workers-embedded") == 0)
         rc = scenario_workers(scenario);
+    else if (strncmp(scenario, "pollers", 7) == 0)
+        rc = scenario_pollers(scenario);
     else {
         fprintf(stderr, "unknown scenario %s\n", scenario);
         rc = 1;

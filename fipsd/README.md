@@ -285,7 +285,7 @@ retry loop, so a fiber is never held on a slow disk longer than one append.
 create → register subsystems → start → run → destroy
 
 start: size scheduler (FIPSD_WORKERS | cfg | GOF_NWORKERS | online CPUs;
-       pollers = clamp(workers/4, 1, 4)) → gof_init → spawn signal fiber →
+       pollers = cfg | GOF_NPOLLERS | 1) → gof_init → spawn signal fiber →
        gof_start_background → blocking executor → wait for the signal fiber's
        ready token (scheduler live, fiber hooks verified) → install
        SIGINT/SIGTERM/SIGHUP handlers → subsystem start() in order

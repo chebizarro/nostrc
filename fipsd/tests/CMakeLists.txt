@@ -86,7 +86,10 @@ nostrc_describe_test(FipsdRuntimeSignalsTest OWNER fipsd TARGETS fipsd_runtime_t
 nostrc_describe_test(FipsdRuntimeStartFailureTest OWNER fipsd TARGETS fipsd_runtime_test)
 # The scheduler really runs the requested workers (nostrc-u3hqy). No
 # ENVIRONMENT: each scenario sets or clears FIPSD_WORKERS/GOF_NWORKERS itself.
-foreach(_pair "Workers|workers" "WorkersEnv|workers-env" "WorkersEmbedded|workers-embedded")
+# The poller default is 1 whatever the worker count (nostrc-u19cz.24).
+foreach(_pair "Workers|workers" "WorkersEnv|workers-env" "WorkersEmbedded|workers-embedded"
+              "WorkersPollers|pollers" "WorkersPollersEnv|pollers-env"
+              "WorkersPollersExplicit|pollers-explicit")
   string(REPLACE "|" ";" _pair "${_pair}")
   list(GET _pair 0 _name)
   list(GET _pair 1 _scenario)

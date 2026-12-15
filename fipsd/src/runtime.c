@@ -537,14 +537,16 @@ static void size_scheduler(fipsd_runtime *rt)
      * embedding host's other threads may be using the environment. */
     (void)gof_set_nworkers(workers); /* -1 once the scheduler is initialized */
 
+    /* One poller unless configured (nostrc-u19cz.24). Every poller waits on
+     * libgo's one shared kqueue/epoll set, and Darwin's kqueue wakes all of
+     * them per readiness, so extra pollers add context switches, not
+     * capacity. This is also what every fipsd ran before nostrc-u3hqy made the
+     * preset effective. */
     int pollers = rt->cfg.pollers;
-    if (pollers <= 0) {
-        pollers = workers / 4;
-        if (pollers < 1)
-            pollers = 1;
-        if (pollers > 4)
-            pollers = 4;
-    }
+    if (pollers <= 0 && env)
+        pollers = env_int("GOF_NPOLLERS");
+    if (pollers <= 0)
+        pollers = 1;
     (void)gof_set_npollers(pollers); /* -1 once the scheduler is initialized: keep its value */
     rt->workers = workers;
 }

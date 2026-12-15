@@ -1087,7 +1087,12 @@ void gof_sched_make_runnable(gof_fiber *f) {
   pthread_mutex_unlock(&S.mu);
 }
 
-/* Partition-aware runnable enqueue: try to keep ready fiber within same poller partition. */
+/* Poller enqueue. A fiber with a worker affinity goes back to that worker,
+ * whichever poller saw its readiness: every poller waits on the one shared
+ * set, and on Darwin each readiness wakes all of them, so the poller index
+ * says nothing about where the fiber lives (nostrc-u19cz.24). Routing to the
+ * poller's partition instead moved I/O fibers among workers 0..npollers-1 on
+ * every readiness. The partition only places fibers without an affinity. */
 void gof_sched_make_runnable_from_poller(gof_fiber *f, int poller_index) {
   if (!f) return;
   if (!S.poll_partition_enable || S.npollers <= 0 || poller_index < 0 ||
@@ -1105,28 +1110,17 @@ void gof_sched_make_runnable_from_poller(gof_fiber *f, int poller_index) {
   gof_worker *W = cur_worker();
   sleepers_cancel(f);
   if (W) { rq_push_to(W, f); GOF_WK(enq_local); return; }
-  int target = -1;
-  /* If affinity is enabled and falls within this partition, prefer that */
-  if (S.affinity_enable && f->w_affinity >= 0 && f->w_affinity < S.nworkers) {
-    if ((f->w_affinity % S.npollers) == poller_index) {
-      target = f->w_affinity;
-    }
-  }
-  if (target < 0) {
-    /* Choose first worker that belongs to this poller partition */
-    for (int w = poller_index; w < S.nworkers; w += S.npollers) { target = w; break; }
-  }
-  if (target >= 0) {
-    gof_worker *WT = &S.workers[target];
-    rq_push_to(WT, f);
-    GOF_WK(enq_poller);
-    pthread_mutex_lock(&S.mu);
-    if (wake_worker_locked(WT)) GOF_WK(sig_poller);
-    else GOF_WK(poller_target_busy);
-    pthread_mutex_unlock(&S.mu);
-    return;
-  }
-  /* Valid poller partitions always have a worker. */
+  /* npollers <= nworkers, so poller_index is its partition's first worker. */
+  int target = poller_index;
+  if (S.affinity_enable && f->w_affinity >= 0 && f->w_affinity < S.nworkers)
+    target = f->w_affinity;
+  gof_worker *WT = &S.workers[target];
+  rq_push_to(WT, f);
+  GOF_WK(enq_poller);
+  pthread_mutex_lock(&S.mu);
+  if (wake_worker_locked(WT)) GOF_WK(sig_poller);
+  else GOF_WK(poller_target_busy);
+  pthread_mutex_unlock(&S.mu);
 }
 
 void gof_sched_park_until(uint64_t deadline_ns) {
