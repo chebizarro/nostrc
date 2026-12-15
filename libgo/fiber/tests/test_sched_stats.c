@@ -101,8 +101,15 @@ int main(void) {
   test_net_init();
   assert(gof_set_nworkers(1) == 0);
   assert(gof_start_background(0) == 0);
-  /* Off (the test environment does not set GOF_SCHED_STATS): nothing counts. */
-  assert(!gof_sched_stats_enabled());
+  /* Off by default. A suite-wide GOF_SCHED_STATS=1 run turns it on: check
+   * that the environment was honoured, then switch it off and start a clean
+   * window. Off, nothing counts. */
+  const char *env = getenv("GOF_SCHED_STATS");
+  assert(gof_sched_stats_enabled() == (env && atoi(env) != 0));
+  if (gof_sched_stats_enabled()) {
+    assert(gof_sched_stats_set_enabled(0) == 1);
+    gof_sched_stats_reset();
+  }
   run_pingpong();
   gof_wake_stats w;
   gof_sched_wake_stats(&w);
