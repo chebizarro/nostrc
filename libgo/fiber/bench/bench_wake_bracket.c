@@ -73,7 +73,7 @@ static void print_threads(void) {
   int first = 1;
   for (struct dirent *e; d && (e = readdir(d));) {
     if (e->d_name[0] == '.') continue;
-    char path[64], comm[32] = "";
+    char path[sizeof "/proc/self/task//comm" + sizeof e->d_name], comm[32] = "";
     snprintf(path, sizeof(path), "/proc/self/task/%s/comm", e->d_name);
     FILE *f = fopen(path, "r");
     if (!f) continue;
