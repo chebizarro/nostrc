@@ -914,7 +914,7 @@ deliver all 3000 bytes. With the old order the verdict was "quiesced" in 4 runs 
 assertion on the verdict disabled, the stop finished in 17 ms and the reader got 0 of 3000 bytes. Now the stop takes
 about 260 ms and delivers every byte.
 
-**Left as is (nostrc-7axc8).** The application's end of stream has no count. `FIONREAD` does not show it, and the
+**Left as is (nostrc-7axc8; fixed in wave 40, below).** The application's end of stream has no count. `FIONREAD` does not show it, and the
 pump posts `USTACK_MSG_SHUT` only after its peek returns 0. A stop that quiesces in that gap resets a stream whose
 application had just half-closed, instead of sending its FIN. No bytes are lost, and a reset reaches an ustack
 application as end of stream, but a kernel peer sees ECONNRESET.
@@ -942,6 +942,62 @@ lwIP's slow timer then ticks 8 times (4 s, past any RTO here). There must be no 
 quiesce, which needs A's flight acknowledged, must succeed with A's pipe still left out.
 - Before: 2 RTOs (the first and its backoff) in 3 runs of 3, with the ACK still in A's pipe.
 - After: none, and the pipe is empty.
+
+## A half-close, and a loopback pair's bytes, in the quiesce (wave 40, nostrc-7axc8)
+
+**The gaps.** The quiesce check (`conn_busy`) missed two things.
+- The application's end of stream. `FIONREAD` does not show it, and pump up posts `USTACK_MSG_SHUT` only after its
+  peek returns 0. A graceful stop whose check fell in that gap quiesced, and the stream was reset: the peer got a RST
+  where the application had just sent a FIN.
+- On a loopback-TCP pair (Windows, and the fallback everywhere), what the application wrote can still be in its own
+  end's send buffer or in transit to the stack end, where the stack end shows nothing. That covers bytes and the FIN.
+
+**Fix.** The fix uses ip5iq's ordering argument: sample the upstream stage first, because each stage lets go of a byte
+only after the next stage holds it.
+- **The stack end:** one sample that includes the end of stream, `ustack_stream_pending()`, giving empty, data or
+  end.
+  - POSIX: a one-byte `recv(MSG_PEEK | MSG_DONTWAIT)`, under the same socket-buffer lock as the pump's peek and take.
+    0 means the end. If it fails, a zero-timeout `poll` separates an error (readable) from nothing (not readable).
+    It does this without reading errno, which other fibers on the worker thread write (TSan flagged the first
+    version).
+  - Windows: `FIONREAD`, then a zero-timeout `select`. Readable with nothing to read is the end.
+- **The application's end of a loopback-TCP pair,** sampled before the stack end. `ustack_stream_app_unacked()`
+  gives the bytes and FIN that end holds, sent or not, which the stack end has not acknowledged.
+  - Linux: `SIOCOUTQ` (`write_seq - snd_una`, which counts the FIN).
+  - macOS: `TCP_CONNECTION_INFO`'s `tcpi_snd_sbbytes`, plus FIN_WAIT_1, CLOSING or LAST_ACK for a FIN not yet
+    acknowledged.
+  - Windows: `SIO_TCP_INFO` (`TCP_INFO_v0`) `BytesInFlight`, plus the same states.
+  - The application's end gives a byte up only when the stack end acknowledges it, which happens once the byte is
+    queued there. So sampling the application's end first, then the stack end, misses nothing.
+- **Which socket is queried.** The query goes through the connection's copy of the application's handle
+  (`app_end`); the stack never reads, writes or closes it. After the query, `getsockname`/`getpeername` must still
+  give the pair's two loopback ports. If they don't, the application closed its end and the number may have been
+  reused, so the connection counts as busy until the end shows on the stack end.
+- **The check's order:** the application's end, then the stack end, then `up_pending`.
+
+**Tests.** Pre-fix figures are with the new samples switched off.
+- **`FipsdUstackStopHalfCloseTest`** and its loopback-TCP variant.
+  - A new seam point, `USTACK_SEAM_PUMP_EOF`, holds pump up after it reads the end and before it posts it. Meanwhile
+    the application writes 3000 bytes, shuts down its writing side, and the stop's check runs.
+  - The verdict must be busy, and the peer must read every byte, then the end of stream. An observer on A's outbound
+    packets requires the FIN to come before any RST.
+  - Before: "quiesced" in 4 runs of 4 for both pair kinds. With that assertion disabled, the peer got the RST and no
+    FIN at all.
+- **`FipsdUstackStopUnsentLoopbackTcpTest`.**
+  - The application's 3000 bytes are held in its end's send buffer: `TCP_NOPUSH` on macOS, `TCP_CORK` on Linux (up to
+    its 200 ms ceiling). Windows has no such hold and its loopback is effectively synchronous, so the scenario is
+    skipped there.
+  - Pass 1: only the application-end sample shows the bytes, and the verdict must be busy. Before: "quiesced" in 4
+    runs of 4.
+  - Pass 2: the bytes cross into the stack end between the two samples, and pump up is held at its peek. The verdict
+    must be busy again.
+  - On Linux the cork can release them before pass 2 (the stack's next turn can be lwIP's 250 ms timer away). Pump
+    up is then held at its peek all the same, and the stack-end sample has to show them.
+- The existing `FipsdUstackStop*` tests still pass.
+
+**Left as is.** An application that duplicates its end of a loopback-TCP pair and closes the original fails the
+identity check, while the duplicate keeps the connection open. Its stop then waits out the quiesce bound and resets
+the stream. Nothing is lost; the stop just takes the bound. Follow-up: nostrc-891h5.
 
 ## Recommended design
 

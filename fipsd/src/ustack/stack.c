@@ -161,15 +161,16 @@ static ustack_conn *conn_new(fipsd_ustack *st, struct tcp_pcb *pcb)
 {
     ustack_conn *c = calloc(1, sizeof *c);
     if (!c) return NULL;
-    c->st = st; c->fd = c->app_fd = GOF_INVALID_SOCKET;
+    c->st = st; c->fd = c->app_fd = c->app_end = GOF_INVALID_SOCKET;
     atomic_init(&c->up_pending, 0);
     c->done[0] = calloc(1, sizeof(ustack_msg)); c->done[1] = calloc(1, sizeof(ustack_msg));
     c->credits = go_channel_create(USTACK_CREDITS); c->down = go_channel_create(USTACK_DOWN_DEPTH);
     ustack_rec *r = calloc(1, sizeof *r);
     if (!c->done[0] || !c->done[1] || !c->credits || !c->down || !r) { free(r); conn_free(st, c); return NULL; }
-    if (ustack_stream_pair(&c->fd, &c->app_fd, &c->probe) != 0) {
+    if (ustack_stream_pair(&c->fd, &c->app_fd, &c->probe, c->pair_ports) != 0) {
         c->fd = c->app_fd = GOF_INVALID_SOCKET; free(r); conn_free(st, c); return NULL;
     }
+    if (c->pair_ports[0]) c->app_end = c->app_fd;   /* a loopback TCP pair */
     USTACK_COUNT(st, streams);
     for (unsigned i = 0; i < USTACK_CREDITS; ++i) (void)go_channel_try_send(c->credits, c);
     c->pcb = pcb;
@@ -1038,27 +1039,44 @@ static void handle(fipsd_ustack *st, ustack_msg *m)
 
 /* ---- quiesce ---- */
 /* Whether c still carries data: bytes queued here (head), on their way from
- * the application (unread on fd, or taken by pump up and not yet handled
- * here: up_pending), or acknowledged and not yet in the application's fd.
+ * the application (on a loopback TCP pair still in or leaving its end's send
+ * buffer; on fd; taken by pump up and not yet handled here: up_pending), the
+ * application's end of stream on its way (its FIN, or on fd before pump up
+ * posted USTACK_MSG_SHUT), or bytes acknowledged and not yet in the
+ * application's fd.
  *
- * The two samples of what is on its way come in the reverse of the order in
- * which pump up changes them (nostrc-ip5iq). The pump counts a chunk in
- * up_pending (release) and only then takes it off fd; this reads fd first and
- * up_pending second (acquire). If fd no longer shows the chunk, the recv that
- * took it has run, and the socket's own lock orders that recv before this
- * FIONREAD (both are syscalls on the one socket buffer). So the count the
- * pump made before its recv happens before the load below, which sees it
- * (only this fiber subtracts it, as it queues the chunk on head). The other
- * order let a chunk fall between the samples: up_pending read before the
- * pump counted, fd read after it took. Nothing showed it, and a graceful
- * stop dropped it. A chunk the pump has not peeked yet shows on fd. */
+ * What is on its way is sampled upstream first, the reverse of the order in
+ * which each step hands it on, and every step takes a byte only after the
+ * next one holds it. The application end's send buffer keeps a byte or the
+ * FIN until the stack end acknowledges it, after it is in fd
+ * (ustack_stream_app_unacked). Pump up counts a chunk in up_pending (release)
+ * and only then takes it off fd (nostrc-ip5iq): if fd no longer shows the
+ * chunk, the recv that took it has run, and the socket's own lock orders that
+ * recv before this sample (both are syscalls on the one socket buffer), so
+ * the count made before that recv happens before the load below, which sees
+ * it (only this fiber subtracts it, as it queues the chunk on head). Read
+ * downstream first, a chunk could fall between two samples and a graceful
+ * stop would drop it.
+ *
+ * The application's end of stream has no count (nostrc-7axc8): pump up posts
+ * USTACK_MSG_SHUT only after its peek returns 0, and only once the scheduler
+ * wakes it. So the fd sample shows it (ustack_stream_pending), as it shows
+ * bytes, until this fiber handles the message and sets shut_req, after which
+ * the FIN it queued in lwIP holds the quiesce (quiesced). A check that ran in
+ * that gap found the connection idle, and the stop reset a stream whose
+ * application had just half-closed: its peer got a RST, not the FIN. */
 static bool conn_busy(const ustack_conn *c)
 {
     if (c->head) return true;
     bool reading = c->spawned[0] && !c->exited[0] && !c->shut_req;
-    size_t unread = reading ? ustack_stream_unread(c->fd) : 0;
+    int sent = 0;
+    if (c->app_end != GOF_INVALID_SOCKET) {
+        if (reading) sent = ustack_stream_app_unacked(c->app_end, c->pair_ports);   /* -1: closed, its end still to show */
+        ustack_seam(USTACK_SEAM_QUIESCE_APP_SAMPLED, c, false);
+    }
+    ustack_fd_state fd = reading ? ustack_stream_pending(c->fd) : USTACK_FD_EMPTY;
     ustack_seam(USTACK_SEAM_QUIESCE_SAMPLED, c, false);
-    if (unread || atomic_load_explicit(&c->up_pending, memory_order_acquire)) return true;
+    if (sent || fd != USTACK_FD_EMPTY || atomic_load_explicit(&c->up_pending, memory_order_acquire)) return true;
     return !c->exited[1] && c->received != c->consumed;   /* acknowledged, not yet in fd */
 }
 static bool quiesced(const fipsd_ustack *st)
