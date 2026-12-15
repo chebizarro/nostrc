@@ -3415,3 +3415,141 @@ dedicated poller and leave the bead open.
 The retained changes for this round are documentation-only (no version
 bump). Both static plan checkers and whitespace check passed. VM build,
 trace and matrix files and the local transfer directory were removed.
+
+## Wave 40: per-packet clock reads (nostrc-1uyih)
+
+Base: master `62376d6fe`. This section records a negative result. The
+dispatcher-batch clock candidate was measured and **not retained**, and no
+runtime code changed. Everything here is local measurement, not a capacity or
+release claim.
+
+### Where the clock reads come from now
+
+Release, C-C IPv4 UDP loopback, 1,200-byte datagrams, one fixed-100 pair
+(14 s). On macOS, `sample <pid> 6 1` ran on both daemons 3 s into traffic. On
+the Linux VM, `perf record -F 2999 -g -p <both pids> -- sleep 6` did the same.
+"Busy" means samples whose leaf is not an idle wait (`__psynch_cvwait`,
+`kevent`). Shares are from one run per variant.
+
+| Platform / daemon | Clock share of busy samples | Biggest source |
+|---|---:|---|
+| macOS sender | 5.1% (30/586) | libgo `worker_main` idle wait: `pthread_cond_timedwait` → `__gettimeofday` (16), plus its own `clock_gettime` (8) |
+| macOS receiver | 5.2% (13/250) | the same idle wait (7); dataplane `hs_now` 5 |
+| Linux sender + receiver | ≈0.35% of all samples | vDSO `clock_gettime`, `__kernel_clock_gettime` |
+
+The bead's 7–15% figure (November) no longer holds. The dataplane `hs_now()`
+sites (`hs_link_step`, `fipsd_dp_link_send_ce`, `hs_session_execute`,
+`hs_path_account`, `fipsd_dp_preopened`) are about 1–2% of busy samples on
+macOS. `go_select_timeout`'s `gettimeofday` is 1–4 samples. The remaining
+macOS clock cost is libgo's Darwin idle wait. It converts the monotonic
+deadline to `CLOCK_REALTIME`, and `pthread_cond_timedwait` reads
+`gettimeofday` again to make it relative. That is nostrc-u19cz.21's
+`pthread_cond_timedwait_relative_np` item, which is outside this bead.
+
+A per-read microbenchmark (20M reads, `-O2`) bounds what a cheaper clock could
+save:
+
+| Clock | macOS ns/read | Linux VM ns/read | Resolution |
+|---|---:|---:|---|
+| `CLOCK_MONOTONIC` (current `hs_now`) | 17.5 | 14.5 | 1 µs (macOS), 1 ns (Linux) |
+| `CLOCK_UPTIME_RAW` / `clock_gettime_nsec_np` | 13.2 / 9.1 | — | 41.7 ns |
+| `mach_absolute_time` | 5.3 | — | 41.7 ns |
+| `CLOCK_UPTIME_RAW_APPROX` / `mach_continuous_approximate_time` | 4.9 / 1.3 | — | updated only at kernel entry |
+| `CLOCK_MONOTONIC_COARSE` | — | 3.3 | 1 ms here (HZ=1000); 4 ms at HZ=250 |
+
+The precise alternatives save at most about 8 ns per read. With roughly ten
+reads per datagram, that is under 0.3% of the 30–50 µs/datagram cost: smaller
+than the batch candidate below, which itself did not measure. The coarse
+clocks would quantize MMP's receive times and the seal instant behind the
+wire timestamp to the kernel tick, while loopback RTT is about 150 µs. They
+are not safe for `hs_now()`. On macOS, `CLOCK_UPTIME_RAW` also stops counting
+during system sleep. That matches Rust `Instant` on Darwin, but it is a
+timer-semantics change, not a performance one. No clock-source candidate was
+built.
+
+### Candidate: one clock read per dispatcher turn
+
+`hs_batch_now(h)` returned the turn's most recent instant: the last `hs_now()`
+(which also refreshed the cache), or a fresh read. The cache was cleared in the
+handlers' `wait_ms` callback (before each select), in `poll` (after each batch
+of at most `FIPSD_DISPATCH_BATCH` = 64 items), and on entry to `peer_effects`
+(the peer dispatcher steps machines on its own fresh read). So a batch instant
+was never older than one already read in the turn, and at most one batch
+stale. The dispatcher loop in `node/context.c` was not touched. Sites switched,
+each by call expression only:
+
+- `dispatch.c` `fipsd_dp_preopened` and `complete` (three `fips_rekey_step`
+  calls: AuthenticatedFrame and DataSent). Rekey and drain timers work in
+  seconds; the replay window is counter-based.
+- `rekey.c` `hs_link_step` and `hs_session_execute`. The machine and executor
+  steps use the same timers.
+- `peer_actions.c` `fipsd_dp_link_deliver`. Heard and `last_heard` are
+  second-scale liveness; the wall time feeds the identity cache.
+- `forwarding.c` `fipsd_dp_route`. The coordinate and route cache TTLs are in
+  seconds.
+- `path.c` `hs_path_account`. Path accounting windows are seconds long.
+- `session.c` (N-node's file; call expressions only) `send_data` and
+  `hs_session_message`: `last_data` and `fips_session_note_activity` (idle
+  timeouts).
+
+Left per-packet: the link and session seals (`encrypted.c`
+`fipsd_dp_link_send_ce` and `fipsd_dp_link_farewell`, `session.c` seal),
+whose instant becomes the inner-header wire timestamp; and the MMP receive and
+echo times (`mmp.c`, `hs_now_ms` in `hs_session_message`). In a sample of the
+candidate, the switched sites appeared only as the turn's first read
+(`hs_now` under `hs_link_step`), beside those precise MMP reads.
+
+### Alternating locked matrix
+
+The same harness flags as Wave 27's clock screen: `--pairs c-c --runs 1
+--paced-rate 100 --paced-seconds 8 --latency-samples 300`, with fresh daemons
+per run. Twelve pairs per platform, run as two six-round matrices. Odd rounds
+ran base then candidate; even rounds ran candidate then base. macOS ran under
+`lockf /tmp/w40-mac-perf.lock caffeinate -ims`, the VM under
+`flock /tmp/w40-perf.lock`, and the two platforms never ran at the same time.
+The host's load average was 11–22 on 14 cores from sibling lanes' VMs; the
+locks don't exclude that.
+
+| Matrix | Base median CPU send / receive µs/datagram | Candidate | Base worst loss | Candidate worst loss |
+|---|---|---|---:|---:|
+| macOS 1 | 36.06 / 36.24 | 41.57 / 38.65 | 10.892% | 6.186% |
+| macOS 2 | 35.17 / 35.29 | 31.62 / 32.76 | 0.031% | 0.000% |
+| Linux 1 | 48.91 / 43.98 | 48.92 / 43.44 | 0.088% | 0.602% |
+| Linux 2 | 49.62 / 44.04 | 49.33 / 43.98 | 0.206% | 0.530% |
+
+Pooled over 12 pairs per variant:
+
+| Platform | Variant | Median CPU send / receive | Worst CPU | Median / worst loss | Runs >0.1% loss | Median / min throughput Mbit/s | Median / worst loaded p99 ms |
+|---|---|---|---|---|---:|---|---|
+| macOS | base | 35.52 / 35.52 | 43.68 / 40.80 | 0.003% / 10.892% | 2 | 100.00 / 89.11 | 0.201 / 80.418 |
+| macOS | candidate | 36.68 / 36.44 | 48.00 / 44.28 | 0.000% / 6.186% | 3 | 100.00 / 93.81 | 0.172 / 26.946 |
+| Linux VM | base | 48.96 / 43.98 | 56.04 / 45.57 | 0.000% / 0.206% | 1 | 100.00 / 99.79 | 0.450 / 1.939 |
+| Linux VM | candidate | 49.20 / 43.75 | 53.64 / 44.52 | 0.010% / 0.602% | 5 | 99.99 / 99.40 | 0.602 / 21.601 |
+
+On macOS the two matrices point opposite ways. Paired candidate−base send
+deltas run from −12.7 to +18.8 µs, against an expected saving of about
+0.1–0.2 µs per datagram, so the host can't resolve the effect. On Linux, the
+receiver was lower in 9 of 12 pairs but by only 0.5% at the median; the sender
+was flat (+0.5%). The candidate's loss tail was worse in both Linux matrices
+(5/12 runs over 0.1% loss versus 1/12). No mechanism linking the batch clock
+to loss was found, and with this noise the loss result may be unrelated. Even
+so, the acceptance rule needs an improvement on both platforms with no loss
+regression, and this candidate shows neither. The code was reverted.
+
+### Disposition
+
+The dataplane batch clock is not retained. A cheaper `hs_now()` clock is
+either too small a saving (precise sources) or unsafe for MMP and wire
+timestamps (coarse ones). Wave 27 already screened out the timed-select
+monotonic deadline. The clock cost that remains measurable is libgo's Darwin
+idle wait, which belongs to nostrc-u19cz.21. Its macOS share from this profile
+is recorded on that bead.
+
+Reproduction: the profile scripts launch `fipsd/tests/perf_loopback.py` as
+above, with base and candidate `fipsd` copied from one Release build tree
+(`-DFIPS_ENABLE_BENCH=ON`, plus the Linux `-DGO_WARNINGS_AS_ERRORS=ON
+-DCMAKE_C_FLAGS=-Werror`, the component closure from the Wave 27
+reproduction). The stock `fipsd_perf_native` was the driver for both. The
+`--rust` preflight was given the C daemon under test, and only C-C ran. They
+wait for the driver, sleep 3 s, then attach `sample` or `perf` to both
+daemons. Scratch builds and VM directories were removed afterwards.
