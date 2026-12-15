@@ -132,7 +132,10 @@ def placement_summary(stats):
     """Per role, from one sched_stats window: runs, share of runs on the
     role's busiest worker, share started on the dispatcher's current worker,
     migrations and longest quantum. Collapse (wave 30 design 4.1): ingress and
-    delivery share the dispatcher's worker for >= 90% of their runs."""
+    delivery share the dispatcher's worker for >= 90% of their runs. Only
+    datapath roles that carried traffic count: at least 100 runs and 1% of
+    the dispatcher's (a sender's udp-rx sees only acknowledgements, a
+    receiver's native-read nothing)."""
     if not stats:
         return None
     roles = {}
@@ -146,8 +149,11 @@ def placement_summary(stats):
             'with_dispatch_share': (role['with'].get('dispatch', 0) / runs
                                     if role['role'] != 'dispatch' else None),
             'max_quantum_ms': role['max_quantum_ns'] / 1e6, 'run_ms': role['run_ns'] / 1e6}
-    shares = [roles[r]['with_dispatch_share'] for r in ('udp-rx', 'native-rx', 'native-feed') if r in roles]
-    return {'roles': roles, 'collapsed': bool(shares) and 'dispatch' in roles and min(shares) >= .9}
+    floor = max(100, roles['dispatch']['runs'] / 100) if 'dispatch' in roles else None
+    considered = [r for r in ('udp-rx', 'native-read', 'native-rx', 'native-feed')
+                  if floor is not None and r in roles and roles[r]['runs'] >= floor]
+    return {'roles': roles, 'considered': considered,
+            'collapsed': bool(considered) and min(roles[r]['with_dispatch_share'] for r in considered) >= .9}
 
 
 def run_driver(command, pids, timeout, on_marker=None):

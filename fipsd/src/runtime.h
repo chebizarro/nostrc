@@ -123,9 +123,10 @@ int fipsd_runtime_spawn(fipsd_runtime *rt, void (*fn)(void *arg), void *arg);
  * libgo's opt-in scheduler statistics (GOF_SCHED_STATS=1, the control request
  * `sched_stats`) report placement per role (nostrc-u19cz.23). In the wave 30
  * placement design's terms: DISPATCH is the dispatcher; INGRESS is UDP
- * receive; DELIVERY is the native receive fiber, the flow feeders and the
- * flow readers. FIPSD_ROLE_TIMER marks timer-driven actors. Labels only:
- * nothing schedules by them. */
+ * receive, and on a sending node the flow readers that take the client's
+ * datagrams in; DELIVERY is the native receive fiber and the flow feeders.
+ * FIPSD_ROLE_TIMER marks timer-driven actors. Labels only: nothing schedules
+ * by them. */
 #define FIPSD_ROLE_DISPATCH    "dispatch"
 #define FIPSD_ROLE_UDP_RX      "udp-rx"
 #define FIPSD_ROLE_NATIVE_RX   "native-rx"

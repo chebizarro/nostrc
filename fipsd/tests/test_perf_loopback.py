@@ -117,16 +117,27 @@ class PlacementTest(unittest.TestCase):
                 'max_quantum_ns': 2000000, 'on_worker': on_worker, 'with': {'dispatch': with_dispatch}}
 
     def test_collapse_needs_ingress_and_delivery_on_the_dispatchers_worker(self):
-        collapsed = {'roles': [self.role('(untagged)', 0, [0, 0]), self.role('dispatch', 100, [100, 0]),
-                               self.role('udp-rx', 50, [50, 0], 48), self.role('native-rx', 40, [40, 0], 39)]}
+        collapsed = {'roles': [self.role('(untagged)', 0, [0, 0]), self.role('dispatch', 1000, [1000, 0]),
+                               self.role('udp-rx', 500, [500, 0], 480), self.role('native-rx', 400, [400, 0], 390)]}
         summary = placement_summary(collapsed)
         self.assertTrue(summary['collapsed'])
         self.assertNotIn('(untagged)', summary['roles'])
         self.assertAlmostEqual(summary['roles']['udp-rx']['with_dispatch_share'], .96)
         self.assertEqual(summary['roles']['dispatch']['max_quantum_ms'], 2.0)
-        spread = {'roles': [self.role('dispatch', 100, [100, 0]), self.role('udp-rx', 50, [5, 45], 5)]}
+        spread = {'roles': [self.role('dispatch', 1000, [1000, 0]), self.role('udp-rx', 500, [50, 450], 50)]}
         self.assertFalse(placement_summary(spread)['collapsed'])
         self.assertIsNone(placement_summary(None))
+
+    def test_only_roles_that_carried_traffic_decide(self):
+        # A sender: the client's flow reader carries the traffic; udp-rx sees
+        # a few acknowledgements on the other worker and must not decide.
+        sender = {'roles': [self.role('dispatch', 20000, [20000, 0]),
+                            self.role('native-read', 10000, [10000, 0], 9990),
+                            self.role('udp-rx', 19, [0, 19], 1)]}
+        summary = placement_summary(sender)
+        self.assertEqual(summary['considered'], ['native-read'])
+        self.assertTrue(summary['collapsed'])
+        self.assertFalse(placement_summary({'roles': [self.role('dispatch', 20000, [20000, 0])]})['collapsed'])
 
 
 class WakeBracketTest(unittest.TestCase):
