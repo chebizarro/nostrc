@@ -48,6 +48,7 @@ typedef struct {
     NostrPoolSubscription *sub;
     size_t relay;
     uint64_t serial;
+    int kind; /* the one kind its REQ asks for */
 } sub_handle;
 typedef struct {
     char url[FIPSD_NOSTR_URL_MAX + 1];
@@ -249,7 +250,12 @@ static void subscription(NostrRelay *relay, const char *state, const char *reaso
 static void handle_event(NostrPoolSubscription *sub, NostrIncomingEvent *in, void *user)
 {
     (void)sub; sub_handle *h = user; fipsd_nostr_runtime *r = h->owner;
-    if (in->event->kind == NOSTR_KIND_FIPS_TRAVERSAL) {
+    /* A relay may send any event on any REQ; only the kind the REQ asked for
+     * is taken. Each REQ is delivered in wire order, but the pool drains one
+     * REQ after another, so a signal taken from an advert REQ would overtake
+     * an earlier one still queued on the traversal REQ (nostrc-q9vyo). */
+    if (in->event->kind != h->kind) { nostr_event_free(in->event); return; }
+    if (h->kind == NOSTR_KIND_FIPS_TRAVERSAL) {
         fipsd_signal_router_route(&r->router, in->event, mono(), wall()); return;
     }
     message *m = new_message(EVENT);
@@ -443,13 +449,13 @@ static NostrFilter *traversal_filter(fipsd_nostr_runtime *r)
 }
 /* Takes the filter. Unique=false: the signal router's replay set and the
  * advert cache dedupe by event.id, and refetches must see an unchanged advert. */
-static sub_handle *open_handle(fipsd_nostr_runtime *r, size_t relay, NostrFilter *f)
+static sub_handle *open_handle(fipsd_nostr_runtime *r, size_t relay, NostrFilter *f, int kind)
 {
     NostrFilters *fs = nostr_filters_new();
     if (!fs) { if (f) { nostr_filter_clear(f); free(f); } return NULL; }
     sub_handle *h = filter_add(fs, f) ? calloc(1, sizeof(*h)) : NULL;
     if (h) {
-        *h = (sub_handle){r, NULL, relay, ++r->handle_serial};
+        *h = (sub_handle){r, NULL, relay, ++r->handle_serial, kind};
         const char *url = r->relays[relay].url;
         h->sub = nostr_simple_pool_subscription_open(r->main_source.pool, &url, 1, fs, false, handle_event, handle_state, h);
         if (!h->sub) { free(h); h = NULL; }
@@ -496,8 +502,8 @@ static bool open_relay(fipsd_nostr_runtime *r, relay_slot *s)
 {
     size_t i = (size_t)(s - r->relays);
     s->traversal_eose = !s->signals; s->advert_eose = !s->adverts;
-    if (s->signals && !s->traversal && !(s->traversal = open_handle(r, i, traversal_filter(r)))) return false;
-    return !s->adverts || s->advert || (s->advert = open_handle(r, i, advert_filter(r, NULL, false)));
+    if (s->signals && !s->traversal && !(s->traversal = open_handle(r, i, traversal_filter(r), NOSTR_KIND_FIPS_TRAVERSAL))) return false;
+    return !s->adverts || s->advert || (s->advert = open_handle(r, i, advert_filter(r, NULL, false), NOSTR_KIND_FIPS_OVERLAY_ADVERT));
 }
 /* The held author set changed (coalesced TRACK/UNTRACKs). Each subscribed
  * advert relay gets a replacement REQ; the one it supersedes is CLOSEd at
@@ -523,8 +529,8 @@ static bool resubscribe_adverts(fipsd_nostr_runtime *r)
         int needed = (s->signals ? 1 : 0) + 2 + (query_open(r, i) ? 1 : 0);
         if (s->max_subs > 0 && s->max_subs < needed) {
             close_handle(&s->advert); s->advert_eose = false;
-            if (!(s->advert = open_handle(r, i, advert_filter(r, NULL, false)))) return false;
-        } else if (!(s->advert_next = open_handle(r, i, advert_filter(r, NULL, false)))) return false;
+            if (!(s->advert = open_handle(r, i, advert_filter(r, NULL, false), NOSTR_KIND_FIPS_OVERLAY_ADVERT))) return false;
+        } else if (!(s->advert_next = open_handle(r, i, advert_filter(r, NULL, false), NOSTR_KIND_FIPS_OVERLAY_ADVERT))) return false;
     }
     return true;
 }

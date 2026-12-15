@@ -456,6 +456,45 @@ static void offer_during_peer_change(fips_identity *me, fips_identity *them, fip
     puts("peer add/remove: advert REQ replaced make-before-break; an offer sent as it is re-REQd is admitted: OK");
 }
 
+/* nostrc-q9vyo: a relay may send any event on any REQ. A traversal offer it
+ * sends on the advert REQ is not a signal: taken there, it would be routed
+ * ahead of an earlier offer still queued on the traversal REQ, because the
+ * pool drains one REQ after another. The advert sent after it on the same
+ * REQ is the barrier (that REQ is delivered in order): once it has been
+ * dialed, the stray offer had already reached the router if it was taken,
+ * so it would be admitted before the offer sent next on the traversal REQ. */
+static void stray_signal(fips_identity *me, fips_identity *them)
+{
+    fixture *f = fixture_start();
+    char key[65]; fips_xonly_pubkey k = fips_identity_pubkey(them); sodium_bin2hex(key, sizeof key, k.bytes, 32);
+    char *json = advert(them, now_ms() / 1000 - 10, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, SEED, 0, json); free(json);
+    char yaml[1024]; snprintf(yaml, sizeof yaml, "node: {rendezvous: {nostr: {enabled: true, policy: configured_only, "
+        "advertise: false, startup_sweep_delay_secs: 0, advert_relays: ['%s'], dm_relays: ['%s']}}}\n", fixture_url(f, 0), fixture_url(f, 0));
+    fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(config);
+    observer o = {.notices = go_channel_create(256)};
+    fipsd_rendezvous_driver driver = {.user = &o, .dial_candidate = dial, .traversal_offer = offer,
+        .signal_admission = admission, .boundary = boundary};
+    fipsd_nostr_runtime *r = fipsd_nostr_runtime_create(config, me, NULL, driver); CHECK(r); fipsd_config_free(config);
+    fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.handle_signals = false; rc.workers = 2;
+    fipsd_runtime *host = fipsd_runtime_create(&rc); CHECK(host);
+    CHECK(fipsd_runtime_register(host, fipsd_nostr_runtime_subsystem(r)) == 0 && fipsd_runtime_start(host) == 0);
+    CHECK(wait_notice(&o, BOUNDARY, -1).ok);
+    CHECK(fipsd_nostr_runtime_add_peer(r, k.bytes) == 0);
+    CHECK(wait_text(&o, DIAL, -1, key).ok); /* the replacement advert REQ, holding them, at its EOSE */
+    json = offer_json(them, me, "stray"); fixture_call(f, INJECT_STRAY, 0, json); free(json);
+    json = advert(them, now_ms() / 1000, FIPSD_NOSTR_IDENTIFIER); fixture_call(f, INJECT_MATCHING, 0, json); free(json);
+    CHECK(wait_text(&o, DIAL, -1, key).ok); /* after the stray offer, on the same REQ */
+    json = offer_json(them, me, "sent"); fixture_call(f, INJECT_MATCHING, 0, json); free(json);
+    CHECK(wait_text(&o, ADMISSION, -1, "sent").ok);
+    bool ok; CHECK(!received(&o, ADMISSION, "stray", &ok));
+    CHECK(wait_text(&o, OFFERED, -1, "sent").ok);
+    fipsd_runtime_shutdown(host); CHECK(fipsd_runtime_run(host) == FIPSD_RUN_OK);
+    CHECK(atomic_load(&o.offers) == 1);
+    fipsd_runtime_destroy(host); fipsd_nostr_runtime_destroy(r); fixture_destroy(f);
+    void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);
+    puts("an offer a relay sends on the advert REQ is not a signal; the traversal REQ's stay in order: OK");
+}
+
 /* A relay that refuses a replacement advert REQ: a verdict on the connection
  * (restricted:) keeps the advert REQ it serves, so a held author's live advert
  * still arrives; a cap (error:) makes room, and the pool's reissue after its
@@ -739,6 +778,7 @@ int main(void)
     offer_policy(me, them, "configured_only", "addresses: [{transport: udp, addr: nat}]", true);
     offer_policy(me, them, "disabled", "via_nostr: true", true);
     offer_during_peer_change(me, them, secp);
+    stray_signal(me, them);
     replacement_refused(me, secp);
     one_filter_relays(me, secp);
     capped_subscriptions(me, secp, true);
