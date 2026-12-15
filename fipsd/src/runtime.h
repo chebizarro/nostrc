@@ -119,4 +119,19 @@ int fipsd_runtime_workers(const fipsd_runtime *rt);
  * the spawn and decremented when fn returns. Returns 0 or -1. */
 int fipsd_runtime_spawn(fipsd_runtime *rt, void (*fn)(void *arg), void *arg);
 
+/* Roles a long-lived datapath fiber gives itself with gof_set_role(), so
+ * libgo's opt-in scheduler statistics (GOF_SCHED_STATS=1, the control request
+ * `sched_stats`) report placement per role (nostrc-u19cz.23). In the wave 30
+ * placement design's terms: DISPATCH is the dispatcher; INGRESS is UDP
+ * receive, and on a sending node the flow readers that take the client's
+ * datagrams in; DELIVERY is the native receive fiber and the flow feeders.
+ * FIPSD_ROLE_TIMER marks timer-driven actors. Labels only: nothing schedules
+ * by them. */
+#define FIPSD_ROLE_DISPATCH    "dispatch"
+#define FIPSD_ROLE_UDP_RX      "udp-rx"
+#define FIPSD_ROLE_NATIVE_RX   "native-rx"
+#define FIPSD_ROLE_NATIVE_FEED "native-feed"
+#define FIPSD_ROLE_NATIVE_READ "native-read"
+#define FIPSD_ROLE_TIMER       "timer"
+
 #endif /* FIPSD_RUNTIME_H */

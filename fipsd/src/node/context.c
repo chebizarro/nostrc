@@ -173,6 +173,7 @@ static bool admits_transport(fipsd_node *n)
 static void dispatch(void *arg)
 {
     gof_set_name("fipsd-dispatch"); /* FipsdNodeStackBudgetTest finds it by name */
+    gof_set_role(FIPSD_ROLE_DISPATCH);
     fipsd_node *n = arg;
     fipsd_node_context *c = &n->context;
     dispatch_state s = {.network = fipsd_netmon_events(c->netmon), .results = fipsd_worker_set_results(c->workers),

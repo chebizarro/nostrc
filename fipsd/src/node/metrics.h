@@ -125,6 +125,7 @@ typedef enum fipsd_metric {
     FIPSD_METRIC_native_drop_oversize,
     FIPSD_METRIC_native_drop_peer_share,
     FIPSD_METRIC_native_drop_pending_queue_full,
+    FIPSD_METRIC_native_drop_sink_full,
     FIPSD_METRIC_native_drop_too_many_flows,
     FIPSD_METRIC_native_flows_accepted,
     FIPSD_METRIC_native_flows_closed,

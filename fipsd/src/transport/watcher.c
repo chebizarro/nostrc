@@ -4,6 +4,7 @@
 #include "ticker.h"
 #include "select.h"
 #include "log.h"
+#include <libgo/fiber.h>
 #include <stdlib.h>
 #include <string.h>
 struct fipsd_watcher {
@@ -152,6 +153,7 @@ static void *new_timer(void *unused) { (void)unused; return create_ticker(1000);
 static void *stop_timer(void *t) { stop_ticker(t); return NULL; }
 static void actor(void *arg)
 {
+    gof_set_role(FIPSD_ROLE_TIMER);
     fipsd_watcher *w = arg;
     while (!stopped(w)) {
         if (w->initial_announce) {

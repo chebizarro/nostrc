@@ -120,6 +120,7 @@ static const struct metric_info { const char *name; fipsd_metric_family family; 
     {"drop_oversize", FIPSD_METRICS_native},
     {"drop_peer_share", FIPSD_METRICS_native},
     {"drop_pending_queue_full", FIPSD_METRICS_native},
+    {"drop_sink_full", FIPSD_METRICS_native},
     {"drop_too_many_flows", FIPSD_METRICS_native},
     {"flows_accepted", FIPSD_METRICS_native},
     {"flows_closed", FIPSD_METRICS_native},

@@ -304,6 +304,75 @@ typedef struct gof_sched_stats {
 void gof_get_stats(gof_sched_stats *out);
 ```
 
+### Placement and wake statistics
+
+Opt-in counters that show where fibers run and how workers are woken. They
+are off by default; enable them with `GOF_SCHED_STATS=1` before `gof_init()`
+or at runtime with `gof_sched_stats_set_enabled(1)` (the API call wins over
+the environment). Off, each instrumented site costs one relaxed load of a
+global flag and nothing else. On, a counter is a relaxed atomic add, and a
+fiber run adds two monotonic clock reads. No counter feeds a scheduling
+decision.
+
+```c
+void   gof_set_role(const char *role);   /* tag the current fiber; NULL clears */
+int    gof_sched_stats_set_enabled(int enable); /* returns the previous state */
+int    gof_sched_stats_enabled(void);
+void   gof_sched_stats_reset(void);      /* start a new window */
+size_t gof_sched_role_stats(gof_role_stats *out, size_t max);
+void   gof_sched_wake_stats(gof_wake_stats *out);
+size_t gof_sched_stats_json(char *buf, size_t cap); /* snprintf-style */
+void   gof_sched_stats_dump(int fd);     /* JSON plus a newline */
+```
+
+**Roles.** `gof_set_role()` tags the calling fiber with a label. Equal
+strings share one role, and the pointer is kept, so pass a string with
+static storage duration. Up to `GOF_STATS_MAX_ROLES - 1` (15) labels are
+interned; later ones, and untagged fibers, count under role 0
+(`(untagged)`). Per role, over the window, `gof_role_stats` reports the
+number of fibers that ran, their runs, migrations (a run on a different
+worker from the same fiber's previous run), total and longest single run
+(`max_quantum_ns`), runs per worker (`on_worker`), and `with_role[r]`: runs
+that started on the worker where a fiber of role `r` most recently started a
+run. `with_role[r] / runs` is the share of the role's runs co-located with
+role `r`. That is the collapse measure: ingress and delivery roles whose
+runs nearly all start on the dispatcher's worker share one thread with it.
+Retired fibers' counts are kept in their role until the next reset.
+
+**Wakes** (`gof_wake_stats`, all counts over the window):
+
+| Field | Counts |
+|---|---|
+| `enq_local` | wakes enqueued by a worker onto its own queue (a fiber waking a fiber) |
+| `enq_timer` | sleeping fibers made runnable by the timer pass |
+| `enq_poller` | fibers made runnable by a netpoller's readiness |
+| `enq_external` | fibers made runnable from a non-scheduler thread |
+| `enq_inject` | spawns and wakes routed through the inject queue |
+| `requeue_yield`, `requeue_woken` | runs that ended runnable: a yield, or a wake claimed while the fiber was still running |
+| `sig_poller` | condvar signals sent by a poller to an idle target worker |
+| `poller_target_busy` | poller wakes whose target worker was running, so no signal was sent |
+| `sig_external`, `sig_worker`, `sig_inject`, `sig_sleepers`, `sig_all` | signals sent for external wakes, targeted worker-to-worker wakes (rebalance), inject wakes, new sleep deadlines, and broadcasts (`gof_sched_wake_all()`, last fiber exit) |
+| `sleepers_add`, `sleepers_redundant` | timed parks added to the sleep heap; those whose signal was skipped because every idle worker was already due to wake by that deadline (monotonic condvars only) |
+| `idle_timed`, `idle_untimed` | idle waits with and without a timer deadline |
+| `timed_timeout`, `timed_signalled`, `timed_spurious` | how timed idle waits ended (spurious: woken without a signal before the deadline) |
+| `untimed_signalled`, `untimed_spurious` | how untimed idle waits ended |
+| `wasted_wakes` | idle waits that ended with nothing to run |
+| `timed_late_ns`, `timed_late_max_ns` | total and worst lateness of timed waits that ended by timeout |
+| `poll_returns`, `poll_events` | netpoller wait returns and the readiness events they carried |
+
+The thread wakes for one readiness on an idle worker are its poller wake plus
+`sig_poller`: two when the target worker slept. `gof_bench_wake_bracket`
+(POSIX) measures exactly that, one worker, one poller and a socket pair, and
+prints the counters with each send/read window. `fipsd/tests/perf_loopback.py
+--wake-bracket` runs it and, on Linux, brackets `sched:sched_wakeup` from
+`perf record` against the windows.
+
+The JSON object has `enabled`, `window_ns`, `nworkers`, `roles` (one object
+per role that ran, with `with` mapping other roles' labels to `with_role`
+counts), `wakes` and the work-stealing totals. Worker threads are named
+`gof-w<N>` and netpollers `gof-poll<N>` (Linux and macOS), so profilers and
+`/proc/<pid>/task/*/comm` can tell them apart.
+
 ### Runtime configuration
 
 All parameters can also be set via environment variables (see below).
@@ -359,6 +428,7 @@ Set before `gof_init()` to configure the runtime. All have sensible defaults.
 | `GOF_REBALANCE` | `0` | Enable periodic rebalancing |
 | `GOF_REBALANCE_THRESHOLD` | `4` | Migrate when imbalance ≥ threshold (min 1) |
 | `GOF_REBALANCE_INTERVAL_MS` | `10` | Rebalance check interval in ms (min 1) |
+| `GOF_SCHED_STATS` | `0` | Placement and wake statistics (see above); `gof_sched_stats_set_enabled()` overrides it |
 
 ### CMake options
 
@@ -389,6 +459,8 @@ fiber/
 │   │                         #   inject queue, work-stealing, idle loop
 │   ├── api.c                 # Public API impl, pthread_once init, background mode
 │   ├── park.h / park.c       # Park/unpark bridge for timers + netpoll
+│   ├── stats.c               # Opt-in placement and wake statistics
+│   ├── thread_name.c         # gof-wN / gof-pollN thread names
 │   └── fiber_hooks_impl.c   # libgo hook integration (block/unblock/current)
 ├── io/
 │   ├── netpoll.h             # Netpoll interface (arm, wait, close, callback)
@@ -414,12 +486,14 @@ fiber/
 │   ├── test_chan.c            # Channel producer/consumer
 │   ├── test_io.c             # Pipe read/write through netpoller
 │   ├── test_io_timeout.c     # Connect timeout via IO layer
-│   └── test_starvation.c     # Fair scheduling under contention
+│   ├── test_starvation.c     # Fair scheduling under contention
+│   └── test_sched_stats.c    # Placement and wake statistics
 └── bench/
     ├── bench_yield.c          # Cooperative yield overhead
     ├── bench_pingpong.c       # Fiber-to-fiber latency via channel
     ├── bench_sleep.c          # Timed sleep accuracy
-    └── bench_poll_partition.c # IO throughput: partitioned vs non-partitioned
+    ├── bench_poll_partition.c # IO throughput: partitioned vs non-partitioned
+    └── bench_wake_bracket.c   # Thread wakes per readiness on an idle worker
 ```
 
 ## Build

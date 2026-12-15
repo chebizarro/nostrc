@@ -14,6 +14,5 @@ extern _Atomic uint64_t gof_unparks;
  * Called by scheduler on fiber create/destroy to maintain fiber list. */
 void gof_introspect_register(gof_fiber *f);
 void gof_introspect_unregister(gof_fiber *f);
-
 /* Weak hooks declared in public header are defined as no-ops here unless overridden */
 #endif /* LIBGO_FIBER_DEBUG_DEBUG_H */

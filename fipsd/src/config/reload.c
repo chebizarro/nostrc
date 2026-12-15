@@ -3,6 +3,7 @@
 #include "select.h"
 #include <blocking_executor.h>
 #include <go.h>
+#include <libgo/fiber.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -134,6 +135,7 @@ static void *reload_job(void *arg)
 }
 static void reload_fiber(void *arg)
 {
+    gof_set_role(FIPSD_ROLE_TIMER);
     fipsd_config_service *service=arg;
     GoContext *context=fipsd_runtime_context(service->runtime);
     while (!go_context_is_canceled(context)) {

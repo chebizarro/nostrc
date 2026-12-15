@@ -116,25 +116,30 @@ static _Atomic int tls_keys_ready;
  * the bootstrap queue. Claim the wait when signaling: repeated untargeted
  * notifications must not pick a worker already removed from its cv wait but
  * still waiting to reacquire S.mu. Global exit/stop still reaches all. */
-static void wake_worker_locked(gof_worker *w) {
-  if (!w->idle_until || w->wake_pending) return;
+/* Each returns whether it signalled a worker (for the opt-in statistics). */
+static int wake_worker_locked(gof_worker *w) {
+  if (!w->idle_until || w->wake_pending) return 0;
   w->wake_pending = 1;
   pthread_cond_signal(&w->cv);
+  return 1;
 }
 
-static void wake_one_locked(void) {
-  if (!S.bootstrapped) { wake_worker_locked(&S.workers[0]); return; }
+static int wake_one_locked(void) {
+  if (!S.bootstrapped) return wake_worker_locked(&S.workers[0]);
   for (int off = 0; off < S.nworkers; ++off) {
     int i = (S.idle_cursor + off) % S.nworkers;
     if (S.workers[i].idle_until && !S.workers[i].wake_pending) {
       S.idle_cursor = (i + 1) % S.nworkers;
-      wake_worker_locked(&S.workers[i]); return;
+      return wake_worker_locked(&S.workers[i]);
     }
   }
+  return 0;
 }
 
 static void wake_all_locked(void) {
-  for (int i = 0; i < S.nworkers; ++i) wake_worker_locked(&S.workers[i]);
+  int signalled = 0;
+  for (int i = 0; i < S.nworkers; ++i) signalled += wake_worker_locked(&S.workers[i]);
+  gof_wk_add(GOF_WK_sig_all, (uint64_t)signalled);
 }
 
 static inline gof_worker* cur_worker(void) {
@@ -226,7 +231,7 @@ static void maybe_rebalance(void) {
     atomic_fetch_add(&S.rebalances_migrated, 1);
     /* Only the destination needs to observe this targeted migration. */
     pthread_mutex_lock(&S.mu);
-    wake_worker_locked(&S.workers[min_i]);
+    if (wake_worker_locked(&S.workers[min_i])) GOF_WK(sig_worker);
     pthread_mutex_unlock(&S.mu);
   }
 }
@@ -476,13 +481,15 @@ static void sleepers_add(gof_fiber *f, uint64_t deadline_ns) {
    * dispatcher parks per packet at moderate rates, and on a VM each such
    * wake is an IPI). The REALTIME fallback (macOS) can oversleep its
    * recorded deadline after a clock step, so it always signals. */
+  GOF_WK(sleepers_add);
   pthread_mutex_lock(&S.mu);
   int redundant = S.cv_monotonic;
   for (int i = 0; i < S.nworkers && redundant; ++i) {
     uint64_t until = S.workers[i].idle_until;
     if (until == UINT64_MAX || until > deadline_ns) redundant = 0;
   }
-  if (!redundant) wake_one_locked();
+  if (redundant) GOF_WK(sleepers_redundant);
+  else if (wake_one_locked()) GOF_WK(sig_sleepers);
   pthread_mutex_unlock(&S.mu);
 }
 
@@ -504,6 +511,7 @@ static void sleepers_wake_ready(uint64_t now_ns) {
       if (claim == 2) {
         LOGF("[gof] wake fiber %llu\n", (unsigned long long)f->id);
         atomic_fetch_add_explicit(&gof_unparks, 1, memory_order_relaxed);
+        GOF_WK(enq_timer);
         pthread_mutex_unlock(&sleepheap.mu);
         rq_push(f);
         pthread_mutex_lock(&sleepheap.mu);
@@ -559,6 +567,7 @@ void gof_sched_init(size_t default_stack_bytes) {
   atomic_store(&S.steals_success, 0);
   atomic_store(&S.inject_enqueues, 0);
   atomic_store(&S.inject_drains, 0);
+  gof_stats_init_from_env();
   /* Determine number of workers */
   const char *env = getenv("GOF_NWORKERS");
   int preset = atomic_load(&nworkers_preset);
@@ -670,24 +679,26 @@ void gof_sched_enqueue(gof_fiber *f) {
   gof_worker *W = cur_worker();
   /* Cancel any pending timed park for this fiber to avoid double-wake. */
   sleepers_cancel(f);
-  if (W) { rq_push_to(W, f); return; }
+  if (W) { rq_push_to(W, f); GOF_WK(enq_local); return; }
   /* External thread: prefer affinity if set, else route through inject queue and signal. */
   if (S.affinity_enable && f && f->w_affinity >= 0 && f->w_affinity < S.nworkers) {
     gof_worker *WA = &S.workers[f->w_affinity];
     rq_push_to(WA, f);
+    GOF_WK(enq_external);
     pthread_mutex_lock(&S.mu);
     /* Only WA can drain its queue when stealing is disabled. */
-    wake_worker_locked(WA);
+    if (wake_worker_locked(WA)) GOF_WK(sig_external);
     pthread_mutex_unlock(&S.mu);
     return;
   }
   gof_node *n = (gof_node*)malloc(sizeof(*n));
   if (!n) { fprintf(stderr, "[gof] FATAL: malloc failed in gof_sched_enqueue\\n"); abort(); }
   n->next = NULL; n->f = f;
+  GOF_WK(enq_inject);
   pthread_mutex_lock(&S.mu);
   if (!S.inj_tail) { S.inj_head = S.inj_tail = n; }
   else { S.inj_tail->next = n; S.inj_tail = n; }
-  wake_one_locked();
+  if (wake_one_locked()) GOF_WK(sig_inject);
   pthread_mutex_unlock(&S.mu);
   atomic_fetch_add(&S.inject_enqueues, 1);
 }
@@ -760,6 +771,7 @@ static void* worker_main(void *arg) {
       /* Idle: wait on condition variable until either inject queue gets items or next sleeper is due. */
       pthread_mutex_lock(&S.mu);
       int exit_sched = 0;
+      int signalled_wake = 0; /* statistics: the last wait ended on a signal */
       for (;;) {
         int have_inject = (S.inj_head != NULL);
         /* Check sleepheap under its own lock (quick peek at len) */
@@ -798,10 +810,15 @@ static void* worker_main(void *arg) {
           if (gof_bg_stop_requested() && !gof_io_have_waiters()) { exit_sched = 1; break; }
           if (!gof_bg_running() && !gof_io_have_waiters() && !have_live) { exit_sched = 1; break; }
           /* Otherwise, wait indefinitely for injected work */
+          if (signalled_wake) GOF_WK(wasted_wakes);
+          GOF_WK(idle_untimed);
           W->idle_until = UINT64_MAX;
           pthread_cond_wait(&W->cv, &S.mu);
+          signalled_wake = W->wake_pending;
           W->idle_until = 0;
           W->wake_pending = 0;
+          if (signalled_wake) GOF_WK(untimed_signalled);
+          else GOF_WK(untimed_spurious);
           continue;
         }
         uint64_t now = gof_now_ns();
@@ -825,10 +842,24 @@ static void* worker_main(void *arg) {
           abstime.tv_sec = (time_t)(abs_ns / 1000000000ull);
           abstime.tv_nsec = (long)(abs_ns % 1000000000ull);
         }
+        if (signalled_wake) GOF_WK(wasted_wakes);
+        GOF_WK(idle_timed);
         W->idle_until = next_deadline;
-        pthread_cond_timedwait(&W->cv, &S.mu, &abstime);
+        int wait_rc = pthread_cond_timedwait(&W->cv, &S.mu, &abstime);
+        signalled_wake = W->wake_pending;
         W->idle_until = 0;
         W->wake_pending = 0;
+        if (gof_stats_enabled_fast()) {
+          if (signalled_wake) {
+            GOF_WK(timed_signalled);
+          } else if (wait_rc == ETIMEDOUT) {
+            GOF_WK(timed_timeout);
+            uint64_t woke = gof_now_ns();
+            if (woke > next_deadline) gof_stats_note_late(woke - next_deadline);
+          } else {
+            GOF_WK(timed_spurious);
+          }
+        }
         /* loop and re-check predicate */
       }
       pthread_mutex_unlock(&S.mu);
@@ -842,6 +873,8 @@ static void* worker_main(void *arg) {
     if (f) f->w_affinity = W->index;
     LOGF("[gof] switch to fiber id=%llu\n", (unsigned long long)f->id);
     atomic_fetch_add_explicit(&gof_ctx_switches, 1, memory_order_relaxed);
+    /* Opt-in statistics bracket the run; begin returns 0 while off. */
+    uint64_t stats_begin = gof_stats_enabled_fast() ? gof_stats_run_begin(f, W->index, S.nworkers) : 0;
     /* A context switch is not user synchronization. Queue locks and the
      * park/wake protocol provide the actual ordering; don't hide races
      * between otherwise independent fibers by adding a switch HB edge. */
@@ -850,7 +883,9 @@ static void* worker_main(void *arg) {
     __tsan_acquire(&W->tsan_started);
 #endif
     gof_ctx_swap(&W->sched_ctx, &f->ctx);
-    /* Returned from fiber (yield/finish/block) */
+    /* Returned from fiber (yield/finish/block). Account the run before any
+     * state transition below can hand f to another worker. */
+    if (stats_begin) gof_stats_run_end(f, stats_begin);
     pthread_mutex_lock(&W->rq_mu);
     W->running = 0;
     pthread_mutex_unlock(&W->rq_mu);
@@ -881,10 +916,13 @@ static void* worker_main(void *arg) {
       goto requeue_woken;
     } else if (fstate == GOF_RUNNABLE) {
       LOGF("[gof] fiber %llu yielded; requeue\n", (unsigned long long)f->id);
+      GOF_WK(requeue_yield);
       rq_push(f);
     } else if (fstate == GOF_FINISHED) {
       LOGF("[gof] fiber %llu cleanup\n", (unsigned long long)f->id);
+      gof_stats_retire(f);
       gof_introspect_unregister(f);
+      gof_stats_release(f);
 #if GOF_TSAN
       /* Back on the worker's own TSan context before freeing the fiber. */
       __tsan_destroy_fiber(f->tsan_fiber);
@@ -913,12 +951,24 @@ requeue_woken:
     atomic_store_explicit(&f->state, GOF_RUNNABLE, memory_order_seq_cst);
     sleepers_cancel(f);
     LOGF("[gof] fiber %llu woken during park; requeue\n", (unsigned long long)f->id);
+    GOF_WK(requeue_woken);
     rq_push(f);
     atomic_store_explicit(&W->current, NULL, memory_order_relaxed);
   }
   gof_ctx_thread_leave(&W->sched_ctx);
   pthread_setspecific(S.worker_key, NULL);
   return NULL;
+}
+
+/* A worker thread libgo created itself (not the caller's, which stays worker
+ * 0 under gof_run): name it for tracers before it runs anything. */
+static void* worker_thread_main(void *arg) {
+  gof_name_thread("gof-w", ((gof_worker*)arg)->index);
+  return worker_main(arg);
+}
+
+int gof_sched_nworkers(void) {
+  return S.nworkers;
 }
 
 void gof_sched_run(void) {
@@ -931,7 +981,7 @@ void gof_sched_run(void) {
    * an indeterminate tid for the join below — nostrc-val0v) */
   int created = 1; /* worker 0 runs on this thread */
   for (int i = 1; i < S.nworkers; ++i) {
-    if (pthread_create(&S.workers[i].tid, NULL, worker_main, &S.workers[i]) != 0) {
+    if (pthread_create(&S.workers[i].tid, NULL, worker_thread_main, &S.workers[i]) != 0) {
       fprintf(stderr, "[gof] WARNING: failed to start worker %d; continuing with %d\n",
               i, created);
       break;
@@ -1009,13 +1059,19 @@ void gof_sched_make_runnable(gof_fiber *f) {
    * safe and required. */
   gof_worker *W = cur_worker();
   sleepers_cancel(f);
-  if (W) { rq_push_to(W, f); return; }
+  if (W) { rq_push_to(W, f); GOF_WK(enq_local); return; }
   /* External thread (e.g., poller): prefer to enqueue to affinity worker if any */
   if (S.affinity_enable && f && f->w_affinity >= 0 && f->w_affinity < S.nworkers) {
     gof_worker *WA = &S.workers[f->w_affinity];
+    int from_poller = gof_stats_enabled_fast() && gof_sched_current_poller_index() >= 0;
     rq_push_to(WA, f);
+    if (from_poller) GOF_WK(enq_poller); else GOF_WK(enq_external);
     pthread_mutex_lock(&S.mu);
-    wake_worker_locked(WA);
+    if (wake_worker_locked(WA)) {
+      if (from_poller) GOF_WK(sig_poller); else GOF_WK(sig_external);
+    } else if (from_poller) {
+      GOF_WK(poller_target_busy);
+    }
     pthread_mutex_unlock(&S.mu);
     return;
   }
@@ -1023,10 +1079,11 @@ void gof_sched_make_runnable(gof_fiber *f) {
   gof_node *n = (gof_node*)malloc(sizeof(*n));
   if (!n) { fprintf(stderr, "[gof] FATAL: malloc failed in gof_sched_make_runnable\n"); abort(); }
   n->next = NULL; n->f = f;
+  GOF_WK(enq_inject);
   pthread_mutex_lock(&S.mu);
   if (!S.inj_tail) { S.inj_head = S.inj_tail = n; }
   else { S.inj_tail->next = n; S.inj_tail = n; }
-  wake_one_locked();
+  if (wake_one_locked()) GOF_WK(sig_inject);
   pthread_mutex_unlock(&S.mu);
 }
 
@@ -1047,7 +1104,7 @@ void gof_sched_make_runnable_from_poller(gof_fiber *f, int poller_index) {
   /* If called accidentally from a worker, use fast path */
   gof_worker *W = cur_worker();
   sleepers_cancel(f);
-  if (W) { rq_push_to(W, f); return; }
+  if (W) { rq_push_to(W, f); GOF_WK(enq_local); return; }
   int target = -1;
   /* If affinity is enabled and falls within this partition, prefer that */
   if (S.affinity_enable && f->w_affinity >= 0 && f->w_affinity < S.nworkers) {
@@ -1062,8 +1119,10 @@ void gof_sched_make_runnable_from_poller(gof_fiber *f, int poller_index) {
   if (target >= 0) {
     gof_worker *WT = &S.workers[target];
     rq_push_to(WT, f);
+    GOF_WK(enq_poller);
     pthread_mutex_lock(&S.mu);
-    wake_worker_locked(WT);
+    if (wake_worker_locked(WT)) GOF_WK(sig_poller);
+    else GOF_WK(poller_target_busy);
     pthread_mutex_unlock(&S.mu);
     return;
   }
@@ -1105,9 +1164,14 @@ void gof_sched_unpark_ready(void) {
 static void* poller_main(void* arg) {
   int idx = (int)(intptr_t)arg;
   pthread_setspecific(S.poller_key, (void*)((intptr_t)idx + 1));
+  gof_name_thread("gof-poll", idx);
   for(;;) {
-    (void)gof_netpoll_wait(-1);
+    int events = gof_netpoll_wait(-1);
     /* Callback path enqueues runnables and signals condvar */
+    if (gof_stats_enabled_fast()) {
+      GOF_WK(poll_returns);
+      if (events > 0) gof_wk_add(GOF_WK_poll_events, (uint64_t)events);
+    }
   }
   return NULL;
 }
@@ -1120,6 +1184,7 @@ void *gof_worker_main_external(void *arg) {
   if (idx < 0 || idx >= S.nworkers) return NULL;
   gof_worker *W = &S.workers[idx];
   pthread_setspecific(S.worker_key, W);
+  gof_name_thread("gof-w", idx);
   return worker_main(W);
 }
 

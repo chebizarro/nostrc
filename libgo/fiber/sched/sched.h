@@ -62,6 +62,12 @@ typedef struct gof_fiber {
    * tracing across no-sync TSan contexts without ordering application data. */
   _Atomic gof_socket_t wait_fd; /* fd waited on (GOF_INVALID_SOCKET if none) */
   _Atomic int wait_events;/* GOF_POLL_READ/WRITE bitmask for current wait */
+  /* Opt-in scheduler statistics (stats.c, nostrc-u19cz.23). role: interned
+   * gof_set_role() index, 0 untagged. stats: allocated by the first worker to
+   * run the fiber while statistics are on; written only by the worker running
+   * the fiber, read by snapshots under the introspection registry lock. */
+  _Atomic int role;
+  _Atomic(struct gof_fiber_stats *) stats;
 } gof_fiber;
 
 void gof_register_channel_hooks(void);
@@ -117,6 +123,76 @@ int  gof_sched_get_affinity_enabled(void);
 
 /* Query whether the scheduler has been initialized */
 int gof_sched_is_initialized(void);
+
+/* ── Opt-in scheduler statistics (stats.c, nostrc-u19cz.23) ──────────────
+ * Off by default: every site below costs one relaxed load of gof_stats_on and
+ * a predictable branch. Nothing here changes a scheduling decision. */
+#define GOF_WAKE_COUNTERS(X) \
+  X(enq_local)          /* claim or spawn pushed onto the calling worker's own queue */ \
+  X(enq_timer)          /* timer-heap scan pushed onto the scanning worker's queue */ \
+  X(enq_poller)         /* poller thread pushed onto a target worker */ \
+  X(enq_external)       /* plain thread (crypto completion, executor) pushed onto affinity */ \
+  X(enq_inject)         /* untargeted: global inject queue */ \
+  X(requeue_yield)      /* fiber yielded and was requeued */ \
+  X(requeue_woken)      /* woken between park announce and commit; requeued */ \
+  X(sig_poller)         /* poller -> idle worker condvar signal */ \
+  X(poller_target_busy) /* poller push needed no signal: target running or already notified */ \
+  X(sig_external)       /* plain thread -> idle worker targeted signal */ \
+  X(sig_worker)         /* worker thread -> another idle worker, targeted (rebalance) */ \
+  X(sig_inject)         /* untargeted signal for inject work */ \
+  X(sig_sleepers)       /* sleepers_add signalled an idle worker */ \
+  X(sig_all)            /* stop / last-fiber broadcast, per worker signalled */ \
+  X(sleepers_add)       /* timed parks registered */ \
+  X(sleepers_redundant) /* ...whose signal was skipped: every idle worker already due */ \
+  X(idle_timed)         /* timed condvar waits entered */ \
+  X(idle_untimed)       /* untimed condvar waits entered */ \
+  X(timed_timeout)      /* timed wait returned at its deadline, unsignalled */ \
+  X(timed_signalled)    /* timed wait returned after a signal */ \
+  X(timed_spurious)     /* timed wait returned early, unsignalled */ \
+  X(untimed_signalled)  \
+  X(untimed_spurious)   \
+  X(wasted_wakes)       /* signalled, found nothing to run, waited again */ \
+  X(timed_late_ns)      /* sum over timeouts of (return time - deadline) */ \
+  X(timed_late_max_ns)  /* maximum of the same */ \
+  X(poll_returns)       /* poller thread returns from netpoll (kernel -> poller wakes) */ \
+  X(poll_events)        /* readiness events those returns carried */
+enum {
+#define GOF_WK_ENUM(name) GOF_WK_##name,
+  GOF_WAKE_COUNTERS(GOF_WK_ENUM)
+#undef GOF_WK_ENUM
+  GOF_WK_COUNT
+};
+extern _Atomic int gof_stats_on;
+extern _Atomic uint64_t gof_wake_counters[GOF_WK_COUNT];
+static inline int gof_stats_enabled_fast(void) {
+  return atomic_load_explicit(&gof_stats_on, memory_order_relaxed);
+}
+static inline void gof_wk_add(int counter, uint64_t n) {
+  if (gof_stats_enabled_fast())
+    atomic_fetch_add_explicit(&gof_wake_counters[counter], n, memory_order_relaxed);
+}
+#define GOF_WK(name) gof_wk_add(GOF_WK_##name, 1)
+/* Called only while gof_stats_enabled_fast(): bracket one run of f on worker
+ * `worker` (of `nworkers`). begin returns a nonzero start time for end. */
+uint64_t gof_stats_run_begin(gof_fiber *f, int worker, int nworkers);
+void     gof_stats_run_end(gof_fiber *f, uint64_t begin_ns);
+/* A timed idle wait returned `late_ns` after its deadline. */
+void     gof_stats_note_late(uint64_t late_ns);
+/* The worker is about to free f: fold its counters into its role. */
+void     gof_stats_retire(gof_fiber *f);
+/* ...and, once it left the registry, free its counters. */
+void     gof_stats_release(gof_fiber *f);
+/* Read once at scheduler init: GOF_SCHED_STATS=1 turns statistics on unless
+ * gof_sched_stats_set_enabled() already chose. */
+void     gof_stats_init_from_env(void);
+/* debug/introspect.c: call fn for every registered fiber under the registry
+ * lock, so a fiber cannot be unregistered (and freed) while fn runs. fn must
+ * not take scheduler locks that a worker holds while unregistering. */
+void     gof_introspect_foreach(void (*fn)(gof_fiber *f, void *user), void *user);
+/* Name a libgo-created thread for tracers (gof-wN, gof-pollN). Not applied to
+ * a caller's thread that becomes worker 0 under gof_run(). */
+void     gof_name_thread(const char *prefix, int index);
+int      gof_sched_nworkers(void);
 
 /* Background mode: externally callable worker loop for pthread_create */
 void *gof_worker_main_external(void *arg);

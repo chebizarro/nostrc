@@ -190,6 +190,7 @@ static void flow_end(fipsd_native_api *a, flow_rec *f)
 /* Drain one flow's daemon half, forwarding what the client writes. */
 static void flow_reader_fiber(void *arg)
 {
+    gof_set_role(FIPSD_ROLE_NATIVE_READ);
     flow_rec *f = arg;
     fipsd_native_api *a = f->api;
     fipsd_native_frame_reader frames = {0};
@@ -353,6 +354,7 @@ static int feed_frames(flow_rec *f, fipsd_native_datagram **items, size_t nitems
  * flow. Upstream drops it uncounted; here it is native.drop_client_buffer_full. */
 static void flow_feeder_fiber(void *arg)
 {
+    gof_set_role(FIPSD_ROLE_NATIVE_FEED);
     flow_rec *f = arg;
     fipsd_native_api *a = f->api;
 #if FIPSD_NATIVE_DGRAM_PARK
@@ -1147,6 +1149,7 @@ static void expire(fipsd_native_api *a, uint64_t now)
 }
 static void rx_fiber(void *arg)
 {
+    gof_set_role(FIPSD_ROLE_NATIVE_RX);
     fipsd_native_api *a = arg;
     GoContext *ctx = fipsd_runtime_context(a->runtime);
     uint64_t last = mono_ms();

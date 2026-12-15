@@ -217,6 +217,7 @@ static bool rx_deliver(udp_socket *s, udp_rx *rx, size_t i, size_t *route, uint3
 }
 void fipsd_udp_receive(void *arg)
 {
+    gof_set_role(FIPSD_ROLE_UDP_RX);
     udp_socket *s = arg; udp_instance *u = s->owner;
     udp_rx *rx = fipsd_udp_rx_create(u->config.mtu); /* a uint16_t, below FIPSD_UDP_RECV_MAX */
     if (!rx) goto done;
@@ -244,6 +245,7 @@ done:
 #else
 void fipsd_udp_receive(void *arg)
 {
+    gof_set_role(FIPSD_ROLE_UDP_RX);
     udp_socket *s = arg; udp_instance *u = s->owner;
     uint8_t *bytes = malloc(FIPSD_UDP_RECV_MAX);
     if (!bytes) goto done;

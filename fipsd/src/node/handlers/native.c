@@ -44,8 +44,11 @@ void hs_native_deliver(handlers *h, const fips_node_addr *src, uint16_t src_port
         if (len) memcpy(m->payload, payload, len);
         FIPSD_PERF_BEGIN(delivery_start);
         if (go_channel_try_send(sink, m) != 0) {
+            /* The native API's shared receive fiber is FIPSD_NATIVE_SINK_CAPACITY
+             * notices behind: not one flow's full queue (nostrc-u19cz.23, the
+             * wave 30 design's B2), though both drop after AEAD. */
             fipsd_node_notice_free(m);
-            METRIC(h, native, drop_flow_queue_full);
+            METRIC(h, native, drop_sink_full);
         }
         FIPSD_PERF_END(delivery_start, ENDPOINT_DELIVER);
         return;

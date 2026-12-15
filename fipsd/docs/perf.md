@@ -3553,3 +3553,205 @@ reproduction). The stock `fipsd_perf_native` was the driver for both. The
 `--rust` preflight was given the C daemon under test, and only C-C ran. They
 wait for the driver, sleep 3 s, then attach `sample` or `perf` to both
 daemons. Scratch builds and VM directories were removed afterwards.
+
+## Wave 41: scheduler placement instrumentation (nostrc-u19cz.23)
+
+Base: master `0d990723e`. This is stage 1 of the wave 30 placement design
+(`docs/designs/libgo-scheduler-placement-2026-12-11.md`, sections 7.2 and
+7.3): instrumentation that changes no scheduling decision, plus harness
+additions. Everything here is local measurement, not a capacity or release
+claim.
+
+### What was added
+
+- **libgo placement and wake statistics** (`libgo/fiber/README.md`, "Placement
+  and wake statistics"). Off by default; `GOF_SCHED_STATS=1` or
+  `gof_sched_stats_set_enabled()` turns them on. Per fiber role over a window:
+  runs per worker, migrations, longest quantum, and co-location with every
+  other role. Per wake kind: poller, local, timer, external and inject
+  enqueues; condvar signals by source; `sleepers_add` signals and skips; idle
+  waits by how they ended; wasted wakes. Workers and pollers are named
+  `gof-wN` and `gof-pollN`.
+- **fipsd**: long-lived fibers tag themselves `dispatch`, `udp-rx`,
+  `native-read`, `native-rx`, `native-feed` and `timer`. A new C-only control
+  request, `sched_stats` (`{"reset":true}` starts a new window), and with
+  statistics on, a dump at shutdown. Design item B2: a datagram that finds
+  the native API's shared 256-entry sink full now counts in
+  `native.drop_sink_full`, not `native.drop_flow_queue_full`.
+- **Harness** (`fipsd/tests`):
+  - `fipsd_perf_native` reports the client's longest inter-read gap.
+    `perf_loopback.py` compares that gap with H/λ, the time one flow's
+    headroom (H = 86 datagrams on macOS, 89 on Linux) lasts at the offered
+    rate. A row whose gap exceeds it is *client-stall-exposed*; its loss
+    still counts, but it is tallied apart.
+  - On Linux, each daemon thread's and the driver's
+    `/proc/<pid>/task/*/schedstat` run-delay delta between the traffic
+    markers.
+  - `--sched-stats` gives an untimed placement trace: the daemons run with
+    statistics on and are read at the markers.
+  - `--wake-bracket` gives the idle wake bracket.
+  - `perf_matrix.py` runs the alternating A/B matrix, with a secondary
+    fixed-300 cell.
+
+### A/A equivalence (macOS)
+
+Base and candidate (statistics off) `fipsd` come from one Release tree
+(LLVM clang, `-DFIPS_ENABLE_BENCH=ON -DGO_WARNINGS_AS_ERRORS=ON`), base built
+first and the candidate's sources synced over it. The candidate was built at
+`90963c3b6`; later commits change only tests, the probe, comments and where
+one internal prototype is declared. The candidate's
+`fipsd_perf_native` drove both arms; it differs only in the read-gap fields.
+The harness flags were `perf_matrix.py --cells fixed100,fixed300` (C-C,
+`--latency-samples 300`, 8 s per cell, fresh daemons per run). Odd rounds ran
+base first and even rounds the candidate. Everything ran under
+`lockf /tmp/w41-mac-perf.lock caffeinate -ims`, with none of this lane's
+builds running. The host's load average during the matrices was 5–7.
+
+| Matrix | Pairs | Base CPU µs/datagram send / receive | Candidate | Pooled change | Median paired Δ µs |
+|---|---:|---|---|---|---|
+| 1, fixed-100 | 8 | 28.02 / 27.90 | 28.38 / 28.20 | +1.27% / +1.06% | +0.54 / +0.60 |
+| 2, fixed-100 | 8 | 31.02 / 31.80 | 29.64 / 30.48 | −4.45% / −4.15% | −0.48 / −0.06 |
+| **1+2, fixed-100** | **16** | **29.16 / 28.98** | **28.92 / 29.16** | **−0.82% / +0.62%** | **+0.12 / +0.24** |
+| Control: base vs a byte-identical copy, fixed-100 | 6 | 27.78 / 27.42 | 28.75 / 28.21 | +3.48% / +2.87% | +0.97 / +0.79 |
+| 1, fixed-300 | 8 | 34.19 / 31.98 | 33.94 / 31.56 | −0.73% / −1.31% | +0.08 / −0.16 |
+
+Over 16 fixed-100 pairs the candidate is within the +1% bound (−0.82% send,
++0.62% receive). The paired deltas are balanced in sign (9 and 8 of 16
+positive). One matrix on its own can't resolve 1%. Two identical binaries
+differed by +3.5% / +2.9% over six pairs, and matrix 1's +1.27% reversed to
+−4.45% in matrix 2. That matches the cost model: off, each instrumented site
+is one relaxed load of a global and a predictable branch, a few per
+datagram, against 28 µs.
+
+Loss at fixed-100: no base run and one candidate run of 16 exceeded 0.1%
+(0.221%, in a run whose client read gap of 21.5 ms exceeded the 8.3 ms
+headroom time, so it was client-stall-exposed). At fixed-300: one base run
+(0.151%, stall-exposed with a 7.5 ms gap against 2.75 ms) and no candidate
+run. Stall-exposed runs at fixed-300: base 4 of 8, candidate 2 of 8. Neither
+of these lossy runs counted any native-layer drop, so the datagrams were lost
+below the native API (socket buffers).
+
+### Placement traces: the collapse is confirmed
+
+Untimed, candidate with `GOF_SCHED_STATS=1`, two runs each at fixed-100
+(8 s) and fixed-500 (4 s), on macOS and the Linux VM (GCC 13 Release
+`-Werror`). Each daemon has two workers. Each window covers exactly the
+driver's traffic markers. A role "shares the dispatcher's worker" in a run
+when it starts on the worker where the dispatcher last started; the harness
+judges only the datapath roles that carried traffic (at least 100 runs and 1%
+of the dispatcher's).
+
+| Platform, rate | Daemon | Datapath roles (runs, share with dispatcher) | Dispatcher on one worker | Steals |
+|---|---|---|---|---:|
+| macOS 100 | receiver | udp-rx 82.8k/83.3k 1.000, native-rx 82.8k/83.3k 1.000 | 100.0% / 100.0% | 0 |
+| macOS 100 | sender | native-read 82.8k/83.3k 0.999 / 1.000 | 100.0% / 100.0% | 0 |
+| macOS 500 | receiver | udp-rx 131k/119k 1.000, native-rx 131k/119k 1.000 | 100% | 0 |
+| macOS 500 | sender | native-read 103k/103k 1.000 | 100% | 0 |
+| Linux 100 | receiver | udp-rx 56.6k/55.9k 1.000, native-rx 56.6k/55.9k 1.000 | 100% | 0 |
+| Linux 100 | sender | native-read 66.0k/65.2k 1.000 | 100% | 0 |
+| Linux 500 | receiver | udp-rx 27.0k/29.5k 1.000, native-rx 26.1k/28.5k 1.000 | 100% | 0 |
+| Linux 500 | sender | native-read 33.2k/35.8k 1.000 | 100% | 0 |
+
+All 16 daemon windows collapse (wave 30 design 4.1: ingress and delivery share
+the dispatcher's worker for ≥ 90% of their runs). Here the share is at least
+99.9%. The other worker runs only the sender's acknowledgement-only `udp-rx`
+(10–19 runs per window), timers and untagged control fibers. On Linux at
+500 Mbit/s, `udp-rx` takes about 7.5 datagrams per run (`recvmmsg`). Longest
+quanta: dispatcher 0.39–4.46 ms; macOS `udp-rx` ≤ 0.06 ms; Linux `udp-rx`
+≤ 0.31 ms, except one 3.48 ms run in the Linux fixed-500 window that lost
+0.163%. Feeders barely run (`native-feed` ≤ 20 runs): direct client writes
+carry delivery.
+
+Wakes per delivered datagram from the same windows (both runs):
+
+| Platform, rate | Daemon | poller enqueue | poller signal / target busy | local enqueue | sleepers_add (skipped) | sleepers_add signals = wasted wakes |
+|---|---|---:|---|---:|---|---:|
+| macOS 100 | receiver | 1.00 | 0.99 / 0.00 | 1.99 | 1.99 (0) | 1.02 |
+| macOS 100 | sender | 1.00 | 0.99 / 0.00 | 0.99 | 0.99 (0) | 0.99 |
+| macOS 500 | receiver | 0.60 | 0.37 / 0.23 | 1.05 | 1.44 (0) | 0.61 |
+| Linux 100 | receiver | 0.67 | 0.65 / 0.03 | 1.35 | 1.65 (1.65) | 0.0008 |
+| Linux 500 | receiver | 0.14 | 0.08 / 0.06 | 0.22 | 0.37 (0.37) | 0.0002 |
+
+On macOS, each timed park's `sleepers_add` signals the idle second worker,
+which finds nothing and waits again. That is about one wasted condvar wake
+per datagram per daemon at 100 Mbit/s. The REALTIME condvar fallback always
+signals (nostrc-e08s7). On Linux the monotonic-condvar skip suppresses
+99.95% of those signals. This is the Darwin idle-wait cost tracked as
+nostrc-u19cz.21, now counted directly.
+
+### Idle wake bracket
+
+`perf_loopback.py --wake-bracket gof_bench_wake_bracket` with 200 rounds and
+8 ms spacing. The probe has one worker, one poller and a Unix datagram pair.
+Each byte is sent only after the reader's park has committed.
+
+| Platform | Kernel `sched_wakeup` in send→read windows | libgo counters |
+|---|---|---|
+| Linux VM (perf 7.0, `--clockid mono`) | 400 in 200 windows: `gof-poll0` 200, `gof-w0` 200, every window exactly 2 (2 outside windows) | 2.0 per readiness: `poll_returns` 200, `sig_poller` 200, `untimed_signalled` 200 |
+| macOS | n/a | 2.0 per readiness (same counts) |
+
+Exactly 2.0 thread wakes per idle readiness (wave 27 measured 2.005): the
+poller's own wake and its targeted signal to the sleeping worker.
+
+### Stall exposure and run delay
+
+The client's longest read gap at fixed-100 was 1.4–4.5 ms (macOS) and
+1.9–2.3 ms (Linux), under the 8.3–8.5 ms headroom time. At fixed-500 the
+headroom lasts 1.65 ms (macOS) or 1.71 ms (Linux). One macOS run (1.77 ms gap,
+0.022% loss) and one Linux run (9.2 ms gap, 22 gaps over 1 ms, 0.163% loss)
+were exposed. The Linux run is the only one in this wave with native-layer
+drops: 62 in the receiver's `native.drop_flow_queue_full`, from a full
+per-flow queue behind a lagging client. `native.drop_sink_full` stayed 0 in
+every run.
+
+Linux run delay between the markers: each daemon's threads waited 72–109 ms
+in total per window. The poller led with 33–58 ms spread over 27k–66k
+timeslices (under 1 µs per slice). The dispatcher's worker waited 26–46 ms,
+and the crypto threads 10–18 ms at 500 Mbit/s. The driver waited 28–51 ms.
+The exposed fixed-500 run's totals (daemons 108.7 / 78.6 ms, driver 28.6 ms)
+are in the same range as the clean one's (93.8 / 71.7 ms, 28.7 ms). A
+per-window total can't show whether one long delay caused the 9.2 ms gap;
+that needs the per-event sched_switch trace.
+
+### Gates
+
+- libgo TSan (Debug): macOS 54/54 and Linux 54/54 (base's suite plus `GoFiberSchedStatsTest`).
+- Focused TSan, `GoFiber(TsanMigrationTest|SchedWakeTest|ChanExtTestW8|IoIdleMultiPollerTestW4)`
+  with `--repeat until-fail:10`: 4/4 on both platforms.
+- The libgo suite with `GOF_SCHED_STATS=1` under TSan: 54/54 on both platforms.
+- Linux TSan with GCC 13 needs `setarch "$(uname -m)" -R`: the VM's mmap
+  randomisation otherwise aborts every test with "unexpected memory mapping".
+- FIPS `^Fips|^GoFiberSchedPresets` under macOS ASan+UBSan (Debug): 329/329
+  (InteropSoak disabled; the privileged, Tor and Nym tests skip themselves).
+- macOS TSan with `--repeat until-fail:10`, run on the fipsd and libgo tests
+  this change touches: 21/21. Those are `GoFiberSchedStatsTest`,
+  `GoFiberSchedPresetsTest`, `FipsdControl*`, `FipsdNative*` (with
+  `FipsdNativeSinkFullTest`), `FipsdNodeStackBudgetTest`,
+  `FipsdTransportWatcherTest`, `FipsdUdpTwoNodesV4Test`, `FipsdUdpTest` and
+  `FipsdUdpBackpressureTest`.
+- Windows CLANGARM64 Release: 0 warnings, and `GoFiberSchedStatsTest` and
+  `GoFiberSchedPresetsTest` pass.
+- Linux GCC 13 Release `-Werror`: 0 warnings.
+  `-DFIPS_ENABLE_BENCH=ON` also builds `libfips-core/bench/coord_cache.c`,
+  which fails `-Wpedantic` on base too; filed as nostrc-ojbrq.
+- Static checkers: no unsequenced arguments and no errno read after a park.
+  `check-package-boundaries.py` reports the same five violations as base,
+  all in test files this change doesn't touch. `git diff --check` is clean.
+
+### Reproduction
+
+```sh
+# macOS A/A (perf lock held; base and candidate fipsd from one Release tree)
+lockf /tmp/w41-mac-perf.lock caffeinate -ims python3 fipsd/tests/perf_matrix.py \
+  --variant base=<base>/fipsd --variant cand=<cand>/fipsd \
+  --native-tool <cand>/fipsd_perf_native --rounds 8 --cells fixed100,fixed300 --out-dir <dir>
+# placement trace (untimed)
+python3 fipsd/tests/perf_loopback.py --fipsd <fipsd> --rust <fipsd> --native-tool <fipsd_perf_native> \
+  --pairs c-c --runs 2 --paced-rate 100 --paced-seconds 8 --latency-samples 300 --sched-stats
+# idle wake bracket (Linux: passwordless sudo perf)
+python3 fipsd/tests/perf_loopback.py --wake-bracket <build>/libgo/gof_bench_wake_bracket \
+  --wake-rounds 200 --wake-spacing-ms 8
+```
+
+Harness unit tests: `python3 -m unittest test_perf_loopback test_perf_matrix`
+in `fipsd/tests`. Scratch builds and VM directories were removed afterwards.

@@ -589,6 +589,13 @@ static int teardown(fipsd_runtime *rt)
     gof_request_stop();
     if (gof_join_background() != 0)
         FIPSD_WARN(MODULE, "fiber runtime was not running at shutdown");
+    if (gof_sched_stats_enabled()) {
+        /* Opt-in (GOF_SCHED_STATS=1, nostrc-u19cz.23): the last window, every
+         * fiber now retired, as one JSON line after this marker (too long for
+         * a log line). */
+        FIPSD_INFO(MODULE, "scheduler statistics follow on stderr");
+        gof_sched_stats_dump(STDERR_FILENO);
+    }
     go_blocking_executor_shutdown();
     atomic_store(&rt->state, STATE_STOPPED);
     FIPSD_INFO(MODULE, "runtime stopped");

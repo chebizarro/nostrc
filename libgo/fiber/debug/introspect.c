@@ -47,6 +47,13 @@ void gof_introspect_unregister(gof_fiber *f) {
   pthread_mutex_unlock(&registry_mu);
 }
 
+void gof_introspect_foreach(void (*fn)(gof_fiber *f, void *user), void *user) {
+  pthread_mutex_lock(&registry_mu);
+  for (fiber_node *node = fiber_registry; node; node = node->next)
+    if (node->f) fn(node->f, user);
+  pthread_mutex_unlock(&registry_mu);
+}
+
 void gof_stack_paint(int enable) { gof_stack_set_paint(enable); }
 
 void gof_set_name(const char *name) {
