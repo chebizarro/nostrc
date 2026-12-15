@@ -3755,3 +3755,186 @@ python3 fipsd/tests/perf_loopback.py --wake-bracket <build>/libgo/gof_bench_wake
 
 Harness unit tests: `python3 -m unittest test_perf_loopback test_perf_matrix`
 in `fipsd/tests`. Scratch builds and VM directories were removed afterwards.
+
+## Wave 41: scheduler stages 0 and 1 (nostrc-u19cz.24, nostrc-u19cz.21)
+
+Base: wave 41 staging `2c78321f2` (the worker-pollers design and I-instr's
+statistics). These are stages 0 and 1 of
+`docs/designs/libgo-scheduler-worker-pollers-2026-12-15.md` (section 8), with
+its metrics M1–M4 and section 7.1 decision rules. Everything ran on the M4 Max
+(macOS 27, AC power) under `lockf /tmp/w41-mac-perf.lock caffeinate -ims`,
+builds included. A 1 Hz sampler recorded compiler or VM build activity during
+every timed block and found none. The machine's load average was 3–6 with the
+shared VMs up.
+
+### Stage 0: affinity routing and one poller (u19cz.24)
+
+**Change.**
+- libgo: a poller wake returns the fiber to its `w_affinity` worker, whichever
+  poller saw the readiness. The partition-first fallback is gone; the
+  partition now places only fibers without an affinity.
+- fipsd: one poller by default (`cfg.pollers`, then `GOF_NPOLLERS`, then 1),
+  instead of `clamp(workers/4, 1, 4)`. On this 14-core host the daemon log now
+  says "14 worker(s), 1 poller(s)"; base said "3 poller(s)".
+
+**Route test.** `GoFiberPollerRouteTest` uses 4 workers and 3 pollers, with a
+reader whose last run was on worker 3 (found by its `gof-w3` thread name) and
+200 readinesses, each written after the park committed. Linked against base
+libgo it fails in every run: 1 or 2 of the 200 runs were on worker 3, with
+160–182 migrations. Now all 200 runs are on worker 3, with no migrations.
+
+**P6** (the design's `wakecount` with a poller count argument; 1,000
+readinesses at 1 ms; 4 alternating rounds; context switches per readiness):
+
+| Build, pollers / workers | idle: median (range) | timed: median (range) |
+|---|---|---|
+| base, 3 / 4 (the "before") | 5.319 (5.304–5.333) | 6.322 (6.285–6.383) |
+| stage 0, 3 / 4 | 5.287 (5.198–5.326) | 6.267 (6.139–6.390) |
+| stage 0, 1 / 2 | **2.045 (2.000–2.137)** | 3.027 (3.012–3.085) |
+| stage 0, 1 / 4 | 2.040 (2.011–2.091) | 3.084 (3.004–3.178) |
+
+- The before figure is the ≈5 that P7 predicted: each of the 3 pollers wakes
+  on every readiness.
+- Routing by affinity doesn't remove that herd. Only fewer pollers on the
+  shared kqueue does, which is why the fipsd default is now 1.
+- At 1 poller, idle stays at 2.1 ± 0.15 (go criterion).
+- The receiver CPU column of P6 (not a criterion) was noisy at 3 pollers:
+  15.5–17.5 µs base, 15.9–19.2 µs stage 0.
+
+**Decision: go.** The route test passes 200/200 and the standing gates are
+green (below). u19cz.24 is closed.
+
+### Stage 1: Darwin per-worker kqueue idle wait (u19cz.21), opt-in
+
+**Change** (`GOF_IDLE_WAIT=kqueue`, Darwin only, default unchanged):
+- Each worker idles in its own kqueue: an `EVFILT_USER` wake source (latched,
+  `EV_CLEAR`) and a one-shot `EVFILT_TIMER` with `NOTE_NSECONDS |
+  NOTE_CRITICAL` on the monotonic deadline (rules R1, R2).
+- This path has no `CLOCK_REALTIME` conversion and no `gettimeofday`.
+- The precise wait turns on `sleepers_add`'s redundant-signal skip. A deadline
+  earlier than some idle workers' notifies each of them (R3, wave 30 O6).
+
+**Tests.** `GoFiberIdleWait{Skip,Deadline,EarlierTimer,Stop,StopBg,Seam}Test`
+all pass. Linked against base libgo:
+- skip: 999 sleeper signals and 999 wasted wakes for 999 timed parks (now 0
+  and 0);
+- deadline: p50 lateness 999 µs (now 28 µs);
+- earlier: 1 worker notified instead of 2;
+- seam: times out.
+
+With the wake source made non-latching, the seam scenario blocks.
+
+**Micro** (block 1, 4 alternating rounds, 2 workers, 1 poller):
+
+| Measure | condvar (default) | kqueue | Go |
+|---|---|---|---|
+| P6 `timed`, csw per readiness: median (runs) | 3.082 (3.031, 3.227, 3.066, 3.098) | **2.163** (2.223, 2.115, 2.211, 2.035) | ≤ 2.25 |
+| P6 `idle`, csw per readiness | 2.072 | 2.149 | — |
+| P6 `timed`, receiver CPU per event | 14.07 µs | 10.61 µs | — |
+| In-process lateness, 1 ms sleeps, 2 workers: p50 / p99 | 508.5 / 553.5 µs | **21.5** / 46.5 µs | p50 ≤ 50 µs |
+| The same, 1 worker | 511.5 / 539.5 µs | 21.5 / 69.5 µs | — |
+| The same, 5 ms sleeps | 2504 / 2530 µs | 24.5 / 72.0 µs | — |
+
+P6 `busy` depends on where the reader lands relative to the yielding fiber,
+not on the mode: 1.22–1.60 with condvars, 1.33–2.24 with kqueue.
+
+**M1, wakes per delivered datagram** (block 1, `--sched-stats`, two untimed
+fixed-100 runs per arm, both daemons):
+
+| | sleeper signals | wasted wakes | skipped `sleepers_add` | timed idle waits |
+|---|---|---|---|---|
+| condvar | 1.00–1.02 | 1.00–1.02 | 0 | 2.00–2.02 |
+| kqueue | 0.000 | 0.000 | all (0.99–2.00) | 0.99–1.00 |
+
+**M4, CPU per delivered datagram** (`perf_matrix.py`, C-C, fresh daemons per
+run, alternating order, paired same-round differences, kqueue minus
+default):
+- Block 1 compared byte-identical copies of the binary.
+- Blocks 2–5 ran both arms from one binary file; only `GOF_IDLE_WAIT`
+  differed, set by a wrapper that `exec`s fipsd, so the pid is the daemon's.
+- Each block began with an A/A between two arms with the variable unset.
+
+| Block | A/A pairs | A/A fixed-100 paired median send / recv | Fixed-100: base µs, paired median send / recv | Same sign | Fixed-500 paired median send / recv | Fixed-500 runs ≥ 1% loss, base / kqueue (worst %) |
+|---|---:|---|---|---|---|---|
+| 1 (copies) | 4 | **+2.41% / +2.87%** | 27.4 / 27.1: −4.44 µs (−16.2%) / −7.50 (−27.7%) | 8/8, 8/8 | −18.8% / −22.1% | 0/8 (0.031) / 0/8 (0.420) |
+| 2 | 4 | −0.89% / **−1.11%** | 26.9 / 26.8: −4.02 (−15.0%) / −6.96 (−26.0%) | 8/8, 8/8 | −18.1% / −21.2% | 0/8 (0.204) / 0/8 (0.113) |
+| 3 | 4 | **−1.12% / −1.55%** | 27.0 / 27.1: −4.13 (−15.3%) / −7.07 (−26.1%) | 8/8, 8/8 | −18.5% / −21.3% | 0/8 (0.178) / 0/8 (0.000) |
+| 4 | 8 | **+2.04% / +1.58%** | 27.2 / 26.9: −4.32 (−15.9%) / −7.08 (−26.3%) | 8/8, 8/8 | −18.0% / −21.3% | 0/8 (0.573) / 0/8 (0.226) |
+| 5 | 4 | +0.23% / −0.00% | 27.8 / 28.7: −4.62 (−16.6%) / −8.58 (−29.9%) | 8/8, 8/8 | −17.9% / −21.0% | 0/8 (0.625) / 0/8 (0.504) |
+
+- No fixed-100 run in any arm reached 0.1% loss.
+- The A/A worst fixed-500 losses were 0.543% (block 1), 0.802% (block 4)
+  and 0.378% (block 5).
+- The same-binary A/A deltas kept one sign within a block (blocks 3 and 4:
+  4/4 and 7/7 nonzero pairs), and that sign flipped between blocks: about
+  −1% in blocks 2–3 and +2% in block 4. Block 1's copy arm ran +2.4–2.9%.
+  This window's A/A noise floor is about ±1–3%, larger than the design's ±1%
+  gate.
+- Block 5 (10:39–10:45 PST, AC power, load 6–12, no overlapping build) is
+  the first whose fresh A/A passed: fixed-100 +0.23% / −0.00% with 2/2 signs
+  on each endpoint. Its fixed-500 A/A CPU medians were +0.99% / +1.00%; the
+  fixed-500 criterion is loss, not CPU.
+
+**Go/no-go, stage 1:**
+- P6 `timed` with 2 workers: 2.163 csw per readiness (every run ≤ 2.223),
+  down from 3.082. **Go** (≤ 2.25).
+- In-process lateness at 1 ms: p50 21.5 µs. **Go** (≤ 50 µs).
+- M4 fixed-100, block 5 (A/A passed): paired median −16.6% send and −29.9%
+  receive, 8/8 negative on each endpoint. **Go** (≤ −3% on both, ≥ 7/8 same
+  sign). Blocks 1–4 failed their A/A gate under section 7.1 and don't decide
+  M4 on their own, but agree: −15.0% to −16.2% send and −26.0% to −27.7%
+  receive, 32/32 pairs negative on each endpoint. Even if their worst A/A
+  deviation (+2.87%) were all bias in the kqueue arm's favour, they would
+  still show ≤ −12% / −23%.
+- Fixed-500 in the same blocks: 0/8 runs at ≥ 1% loss in either arm, every
+  block, including block 5. **Go** (≤ base + 1 of 8). The kqueue arm's worst fixed-500 loss
+  stayed within the same block's base or A/A spread: block 1 0.420% against
+  an A/A worst of 0.543%; block 2 0.113% against base 0.204%; blocks 3 and 4
+  0.000% and 0.226% against base 0.178% and 0.573%; block 5 0.504% against
+  base 0.625%.
+- No no-go condition fired: the tests pass, csw fell, the paired CPU median
+  is far below −1%, and fixed-500 didn't regress.
+
+**Decision: go, kept opt-in.** Every stage 1 go criterion holds in a block
+whose A/A passed, so u19cz.21 is closed. `GOF_IDLE_WAIT=kqueue` stays opt-in;
+any default flip is the orchestrator's call.
+
+### Gates
+
+Stage 0 (commit `c1b6bfcda`):
+- macOS, LLVM clang Debug: FIPS `^Fips|^GoFiberSchedPresets|^GoFiberPollerRoute` under ASan+UBSan 333/333
+  (`FipsdInteropSoakTest` excluded); TSan libgo (`^Go`) 56/56; `GoFiber(TsanMigrationTest|SchedWakeTest|
+  ChanExtTestW8|IoIdleMultiPollerTestW4|PollerRouteTest)` `--repeat until-fail:10` 5/5; TSan `^Fips` 331/331;
+  `^FipsdRuntime` TSan ×10 8/8.
+- Linux VM, GCC 13: Release `-Werror` 0 warnings, `^Go|^FipsdRuntime` 64/64; TSan (`setarch -R`) libgo 56/56,
+  focused ×10 5/5, `^FipsdRuntime` ×10 8/8.
+
+Stage 1 (commit `3f18d93f2`), libgo suites run with `GOF_IDLE_WAIT=kqueue` set:
+- macOS: ASan+UBSan FIPS (same selection plus `^GoFiberIdleWait`) 339/339; TSan libgo 62/62, and 62/62 with
+  the variable unset; focused ×10, now with the six `GoFiberIdleWait*Test`s, 11/11; TSan `^Fips` 331/331;
+  `^FipsdRuntime` TSan ×10 8/8.
+- Linux VM: GCC Release `-Werror` 0 warnings, 70/70; TSan libgo 62/62; focused ×10 11/11; `^FipsdRuntime`
+  ×10 8/8. EarlierTimer and Seam skip (exit 77) on Linux by design.
+- Windows CLANGARM64 Release (stage 0 + 1 tree): 0 warnings; `^GoFiber|^FipsdRuntime` 31/31, including the
+  new poller scenarios.
+- Static checkers on the final tree: `check-unsequenced-args.py` and `check-errno-after-park.py` clean;
+  `check-package-boundaries.py` reports base's five test-file violations; `git diff --check` clean.
+- The first Linux stage 1 build failed `-Werror` on Darwin-only test helpers left unused there; they are now
+  guarded. The Linux deadline scenario then exposed nostrc-vsri2 (filed): the Linux path is unchanged from
+  base, and the scenario's p50 bound is the Darwin claim. Linux keeps the "every deadline served" assertion.
+
+### Reproduction
+
+```sh
+# P6 / lateness probes: the design's wakecount.c (Appendix A.3) plus a 5th
+# argument, the poller count; lateness.c sleeps one fiber <ms> <n> times.
+lockf /tmp/w41-mac-perf.lock caffeinate -ims sh -c \
+  'GOF_IDLE_WAIT=kqueue ./wakecount 2 1000 1000 timed 1; GOF_IDLE_WAIT=kqueue ./lateness 2 1 500'
+# M4 block: A/A, then base vs kqueue (wrappers exec one fipsd file; the kqueue
+# wrapper exports GOF_IDLE_WAIT=kqueue)
+lockf /tmp/w41-mac-perf.lock caffeinate -ims sh -c '
+  python3 fipsd/tests/perf_matrix.py --variant base=w-A --variant same=w-A2 --native-tool fipsd_perf_native \
+    --rounds 4 --cells fixed100,fixed500 --out-dir aa &&
+  python3 fipsd/tests/perf_matrix.py --variant base=w-A --variant kqueue=w-KQ --native-tool fipsd_perf_native \
+    --rounds 8 --cells fixed100,fixed500 --out-dir main'
+```
