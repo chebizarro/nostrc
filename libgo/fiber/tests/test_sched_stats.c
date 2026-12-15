@@ -19,7 +19,6 @@
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static int finished;
-static int parked;
 static gof_chan_t *to_pong, *to_ping;
 
 static void done(void) {
@@ -78,6 +77,7 @@ static void run_pingpong(void) {
 
 #if !defined(_WIN32)
 static gof_socket_t sv[2];
+static int parked; /* committed parks on sv[0] (mu) */
 void gof_trace_on_block(gof_socket_t fd, int events) {
   (void)events;
   if (fd != sv[0]) return;
