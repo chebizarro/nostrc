@@ -340,6 +340,21 @@ static void test_validation(void)
     r=fipsd_control_parse(NULL,valid,strlen(valid)); CHECK(json_object_get(r,"data"));
     char *wire=fipsd_control_encode(r); CHECK(!strcmp(wire,"{\"status\":\"ok\",\"data\":{\"peers\":[]}}")); free(wire); json_decref(r);
 }
+/* C-only `sched_stats` (nostrc-u19cz.23): refused while libgo's statistics
+ * are off; a window of roles and wake counters while on. */
+static void test_sched_stats(void)
+{
+    int was=gof_sched_stats_set_enabled(0);
+    expect_error(request(NULL,"sched_stats",NULL),"scheduler statistics are off (start fipsd with GOF_SCHED_STATS=1)");
+    expect_error(request(NULL,"sched_stats",json_pack("{s:i}","reset",1)),"'reset' must be a boolean");
+    gof_sched_stats_set_enabled(1);
+    json_t *r=request(NULL,"sched_stats",json_pack("{s:b}","reset",1)), *d=json_object_get(r,"data");
+    CHECK(!strcmp(json_string_value(json_object_get(r,"status")),"ok"));
+    CHECK(json_is_true(json_object_get(d,"enabled")) && json_is_array(json_object_get(d,"roles")));
+    CHECK(json_is_integer(json_object_get(json_object_get(d,"wakes"),"poll_returns")));
+    json_decref(r);
+    gof_sched_stats_set_enabled(was);
+}
 static size_t fail_at, alloc_index, outstanding_allocations;
 static bool allocation_failed;
 static void *fault_alloc(size_t n)
@@ -670,7 +685,7 @@ int main(int argc, char **argv)
     CHECK(argc==1);
     test_depth_limit();
     const char *tmp = fipsd_test_tmpdir("/runtime/fips/control.sock");
-    test_paths(tmp); test_validation(); test_render_failures(); test_query_goldens(); test_transport_goldens(); test_registry_and_history(); test_probe_golden(); test_path_requests();
+    test_paths(tmp); test_validation(); test_sched_stats(); test_render_failures(); test_query_goldens(); test_transport_goldens(); test_registry_and_history(); test_probe_golden(); test_path_requests();
     CHECK(golden_count==31); printf("goldens: %u/31 (including 5 registry/history replays)\n",golden_count);
     test_socket(tmp); CHECK(rmdir(tmp)==0);
     const char *sym = fipsd_test_tmpdir("/link/made/fips/control.sock");

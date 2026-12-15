@@ -1,5 +1,6 @@
 #include "instr/writer.h"
 #include "control/protocol.h"
+#include <libgo/fiber.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +64,32 @@ static json_t *live_validate(const char *name, const json_t *params)
     }
     return NULL;
 }
+/* C-only diagnostic `sched_stats` (nostrc-u19cz.23): the current window of
+ * libgo's opt-in scheduler statistics (placement per fiber role, wake counts),
+ * as libgo renders it. {"reset": true} starts a new window after this read,
+ * which is how perf_loopback.py brackets its traffic. Off unless the daemon
+ * started with GOF_SCHED_STATS=1. */
+static json_t *sched_stats(const json_t *params)
+{
+    const json_t *reset = params ? json_object_get(params, "reset") : NULL;
+    if (reset && !json_is_boolean(reset)) return fipsd_control_error("'reset' must be a boolean");
+    if (!gof_sched_stats_enabled())
+        return fipsd_control_error("scheduler statistics are off (start fipsd with GOF_SCHED_STATS=1)");
+    json_t *data = NULL;
+    /* The window can change between sizing and rendering (a new role, more
+     * digits): parse what was rendered, and retry if it no longer fit. */
+    for (int attempt = 0; attempt < 3 && !data; ++attempt) {
+        size_t need = gof_sched_stats_json(NULL, 0);
+        char *text = malloc(need + 1);
+        if (!text) return NULL;
+        size_t len = gof_sched_stats_json(text, need + 1);
+        if (len <= need) data = json_loadb(text, len, 0, NULL);
+        free(text);
+    }
+    if (!data) return fipsd_control_error("scheduler statistics unavailable");
+    if (json_is_true(reset)) gof_sched_stats_reset();
+    return fipsd_control_ok(data);
+}
 static json_t *dispatch(const fipsd_control_provider *provider, const json_t *request,
                          const fipsd_control_request_context *context)
 {
@@ -76,6 +103,7 @@ static json_t *dispatch(const fipsd_control_provider *provider, const json_t *re
         return fipsd_control_error("invalid request: NUL in command");
     const json_t *params = json_object_get(request, "params");
     if (json_is_null(params)) params = NULL;
+    if (!strcmp(name, "sched_stats")) return sched_stats(params);
 #ifdef FIPSD_ENABLE_PROFILING
     if (!strcmp(name, "profile_tick_on") || !strcmp(name, "profile_tick_off") || !strcmp(name, "profile_tick_status")) {
         GoRefPtr ref = {0};

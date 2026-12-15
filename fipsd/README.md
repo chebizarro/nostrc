@@ -1590,6 +1590,16 @@ claim that upstream constructs a node without an identity. Once a node owner
 supplies a real identity, even its `created` state is reportable. History uses
 `fips_stats_series_walk`: **all NaN and +/-infinity values become JSON null**.
 
+One C-only diagnostic is answered beside them, before and after the node
+attaches: `sched_stats` (`nostrc-u19cz.23`) returns libgo's placement and
+wake statistics (see `libgo/fiber/README.md`, "Placement and wake
+statistics") when the daemon started with `GOF_SCHED_STATS=1`, and the error
+`scheduler statistics are off (start fipsd with GOF_SCHED_STATS=1)`
+otherwise. `{"reset": true}` starts a new window after the read. The daemon's
+long-lived fibers carry the roles `dispatch`, `udp-rx`, `native-rx`,
+`native-feed`, `native-read` and `timer` (`src/runtime.h`); with statistics on,
+shutdown also writes the current window's statistics to stderr.
+
 ### Control verification
 
 `FipsdControlTest` links the production library: independently constructed
