@@ -17,7 +17,14 @@
  *               not hold the stop; both calls return ECANCELED;
  *   inflight    bytes pump up has taken off the descriptor but not yet
  *               posted hold the quiesce, whatever the order of the pump's
- *               steps and the quiesce check's two samples (nostrc-ip5iq).
+ *               steps and the quiesce check's two samples (nostrc-ip5iq);
+ *   halfclose   an application that half-closes just before the stop: its
+ *               end of stream, seen by pump up and not yet posted, holds the
+ *               quiesce, and the peer gets the FIN, not a reset (nostrc-7axc8);
+ *   unsent      loopback TCP pairs only: bytes still in the application
+ *               end's send buffer (TCP_NOPUSH, TCP_CORK) hold the quiesce,
+ *               and the check samples that end before the stack end's
+ *               (nostrc-7axc8; skipped where nothing can hold them).
  * A second argument "tcp" runs it over the loopback TCP descriptor pairs
  * (test_ustack.c). A reader's end is a clean end of stream or a reset, never
  * its receive timeout: the stop closes each stream's stack end.
@@ -30,6 +37,14 @@
 #include <stdint.h>
 #include <pthread.h>
 #include <time.h>
+#if defined(__APPLE__) || defined(__linux__)
+#include <netinet/in.h>
+#include <netinet/tcp.h>       /* TCP_NOPUSH, TCP_CONNECTION_INFO; TCP_CORK */
+#endif
+#if defined(__linux__)
+#include <sys/ioctl.h>
+#include <linux/sockios.h>   /* SIOCOUTQ */
+#endif
 
 #define STREAMS 4u
 #define BYTES (1u << 20)
@@ -349,23 +364,253 @@ static void inflight(world *w, unsigned bound_ms)
     go_channel_unref(seam.to_test); go_channel_unref(seam.to_pump); go_channel_unref(seam.to_check);
 }
 
+/* nostrc-7axc8. A counting-only drop seam (it drops nothing): the order of
+ * the first FIN and the first RST A sends toward B's listener (port 7100). */
+static _Atomic unsigned seen_out, first_fin, first_rst;
+static bool observe(void *user, uint8_t *packet, size_t len, bool retransmission)
+{
+    (void)user; (void)retransmission;
+    if (len < 40u + 20u || packet[6] != 6u) return false;   /* IPv6, TCP, no extension header */
+    const uint8_t *tcp = packet + 40;
+    if (((unsigned)tcp[2] << 8 | tcp[3]) != 7100u) return false;
+    unsigned n = atomic_fetch_add(&seen_out, 1) + 1, none = 0;
+    if (tcp[13] & 0x01u) (void)atomic_compare_exchange_strong(&first_fin, &none, n);
+    none = 0;
+    if (tcp[13] & 0x04u) (void)atomic_compare_exchange_strong(&first_rst, &none, n);
+    return false;
+}
+static void check_fin_first(const char *name)
+{
+    unsigned fin = atomic_load(&first_fin), rst = atomic_load(&first_rst);
+    printf("%s: A's first FIN was its segment %u toward B, its first RST %u (0: none)\n", name, fin, rst);
+    CHECK(fin && (!rst || fin < rst));   /* the peer got the FIN, not a reset */
+}
+
+/* nostrc-7axc8. The application writes and half-closes. The seam holds
+ * pump up as its peek returns the end of stream, before it posts
+ * USTACK_MSG_SHUT, and the graceful stop's check then judges the connection:
+ * nothing is queued, unread or counted, and only the descriptor's pending end
+ * of stream shows that the application has not finished. It must be busy.
+ * The check used to say idle here, and the stop reset the stream instead of
+ * sending its FIN. */
+enum { EOF_ARMED, EOF_SEEN, EOF_VERDICT, EOF_DONE };
+static void halfclose_hook(void *user, ustack_seam_point point, const ustack_conn *c, bool busy)
+{
+    inflight_seam *s = user;
+    const ustack_conn *mine = NULL;
+    int stage = atomic_load(&s->stage);
+    if (point == USTACK_SEAM_PUMP_EOF && stage == EOF_ARMED) {
+        if (atomic_compare_exchange_strong(&s->conn, &mine, c)) seam_pause(s, EOF_SEEN, s->to_pump);
+    } else if (point == USTACK_SEAM_QUIESCE_VERDICT && stage == EOF_SEEN && c == atomic_load(&s->conn)) {
+        atomic_store(&s->busy, busy);
+        atomic_store(&s->stage, EOF_VERDICT);
+        CHECK(go_channel_send(s->to_test, (void *)(intptr_t)EOF_VERDICT) == 0);
+    }
+}
+static void halfclose(world *w, unsigned bound_ms)
+{
+    fipsd_ustack_listener *l = fipsd_ustack_listen(w->st, &w->b.our, 7100); CHECK(l);
+    gof_socket_t c, s;
+    open_stream(w, l, 7100, &c, &s);
+    inflight_seam seam = {go_channel_create(4), go_channel_create(1), go_channel_create(1), NULL, EOF_ARMED, false};
+    CHECK(seam.to_test && seam.to_pump && seam.to_check);
+    ustack_test_seam(halfclose_hook, &seam);
+    stream in;
+    stream_init(&in, s, 6);
+    pthread_t tr;
+    CHECK(pthread_create(&tr, NULL, reader, &in) == 0);
+    uint8_t buf[INFLIGHT];
+    for (size_t i = 0; i < sizeof buf; ++i) buf[i] = pattern(6, i);
+    CHECK(write_all(c, buf, sizeof buf) == 0);
+    CHECK(shutdown(c, SHUT_WR) == 0);
+    seam_expect(&seam, EOF_SEEN);                  /* pump up: end of stream peeked, not posted */
+    uint64_t t0 = now_ms();
+    fipsd_runtime_drain(w->rt);
+    seam_expect(&seam, EOF_VERDICT);
+    bool busy = atomic_load(&seam.busy);
+    printf("halfclose: the application's end of stream is on the descriptor, not yet posted; the quiesce check said %s\n",
+           busy ? "busy" : "quiesced");
+    CHECK(busy);
+    atomic_store(&seam.stage, EOF_DONE);
+    CHECK(go_channel_send(seam.to_pump, (void *)1) == 0);   /* the pump posts it: shutdown, FIN */
+    CHECK(fipsd_runtime_run(w->rt) == FIPSD_RUN_OK);
+    uint64_t took = now_ms() - t0;
+    CHECK(pthread_join(tr, NULL) == 0);
+    ustack_test_seam(NULL, NULL);
+    fipsd_ustack_counters k = fipsd_ustack_counters_read(w->st);
+    printf("halfclose: stop took %llu ms (bound %u ms); the reader got %zu of %u bytes, then %s\n",
+           (unsigned long long)took, bound_ms, in.bytes, INFLIGHT, in.error ? "an error" : "end of stream");
+    CHECK(in.bytes == INFLIGHT && in.error == 0);
+    check_fin_first("halfclose");
+    CHECK(k.quiesced == 1 && k.quiesce_expired == 0 && took < bound_ms);
+    CHECK(app_close(c) == 0 && app_close(s) == 0);
+    stream_fini(&in);
+    go_channel_unref(seam.to_test); go_channel_unref(seam.to_pump); go_channel_unref(seam.to_check);
+}
+
+/* nostrc-7axc8, loopback TCP pairs. The application's bytes are in its end's
+ * send buffer, held there (TCP_NOPUSH on macOS, TCP_CORK on Linux: up to its
+ * 200 ms ceiling), where the stack end shows nothing. Two passes of the
+ * graceful stop's check, each held by the seam after its sample of the
+ * application's end:
+ *   1. the bytes stay where they are: only that sample shows them, and the
+ *      verdict must be busy (without it the check saw nothing, and the stop
+ *      lost the bytes);
+ *   2. the bytes are released into the stack end, where pump up peeks them
+ *      and is held before counting them, and only then does the check sample
+ *      the stack end: busy again, as the bytes crossed between the two
+ *      samples in the order they are taken. (On Linux the cork's ceiling
+ *      can send them before this pass; pump up is held at its peek all the
+ *      same, and the stack end's sample must show them.)
+ * Then the stop must deliver every byte and the FIN. */
+#if defined(__APPLE__) || defined(__linux__)
+#define HOLD_SENDS 1
+static void hold_sends(gof_socket_t fd, bool on)
+{
+    int v = on ? 1 : 0, off = 0;
+#if defined(__APPLE__)
+    CHECK(setsockopt(fd, IPPROTO_TCP, TCP_NOPUSH, &v, sizeof v) == 0);
+#else
+    if (on) CHECK(setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &off, sizeof off) == 0);
+    CHECK(setsockopt(fd, IPPROTO_TCP, TCP_CORK, &v, sizeof v) == 0);
+#endif
+    (void)off;
+}
+static size_t held_sends(gof_socket_t fd)   /* bytes in fd's send buffer */
+{
+#if defined(__APPLE__)
+    struct tcp_connection_info info;
+    socklen_t len = sizeof info;
+    memset(&info, 0, sizeof info);
+    CHECK(getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &len) == 0);
+    return info.tcpi_snd_sbbytes;
+#else
+    int queued = 0;
+    CHECK(ioctl(fd, SIOCOUTQ, &queued) == 0);
+    return queued > 0 ? (size_t)queued : 0;
+#endif
+}
+enum { UNSENT_ARMED, UNSENT_APP1, UNSENT_VERDICT1, UNSENT_APP2, UNSENT_VERDICT2, UNSENT_DONE };
+typedef struct unsent_seam {
+    inflight_seam s;
+    gof_socket_t app;     /* the writer's end: c->app_end names its conn */
+    GoChannel *peeked;    /* one token: pump up peeked the bytes and is held */
+    _Atomic bool held;
+} unsent_seam;
+static void unsent_hook(void *user, ustack_seam_point point, const ustack_conn *c, bool busy)
+{
+    unsent_seam *u = user;
+    inflight_seam *s = &u->s;
+    if (c->app_end != u->app) return;
+    int stage = atomic_load(&s->stage);
+    /* Pump up is held at its first peek, whenever the bytes cross: on Linux
+     * the cork's ceiling can send them before pass 2 (the stack's next turn
+     * can be lwIP's 250 ms timer away), and they must still be in the stack
+     * end, uncounted, when that pass samples it. */
+    if (point == USTACK_SEAM_PUMP_PEEKED) {
+        if (stage != UNSENT_DONE && !atomic_exchange(&u->held, true)) {
+            CHECK(go_channel_send(u->peeked, (void *)1) == 0);
+            void *v = NULL;
+            CHECK(go_channel_receive(s->to_pump, &v) == 0 && v);
+        }
+    } else if (point == USTACK_SEAM_QUIESCE_APP_SAMPLED && (stage == UNSENT_ARMED || stage == UNSENT_VERDICT1)) {
+        seam_pause(s, stage == UNSENT_ARMED ? UNSENT_APP1 : UNSENT_APP2, s->to_check);
+    } else if (point == USTACK_SEAM_QUIESCE_VERDICT && (stage == UNSENT_APP1 || stage == UNSENT_APP2)) {
+        int next = stage == UNSENT_APP1 ? UNSENT_VERDICT1 : UNSENT_VERDICT2;
+        atomic_store(&s->busy, busy);
+        atomic_store(&s->stage, next);
+        CHECK(go_channel_send(s->to_test, (void *)(intptr_t)next) == 0);
+    }
+}
+#endif
+static void unsent(world *w, unsigned bound_ms)
+{
+    fipsd_ustack_listener *l = fipsd_ustack_listen(w->st, &w->b.our, 7100); CHECK(l);
+    gof_socket_t c, s;
+    open_stream(w, l, 7100, &c, &s);
+#if !defined(HOLD_SENDS)
+    (void)bound_ms;
+    printf("unsent: nothing holds a send on this platform; skipped\n");
+    CHECK(app_close(c) == 0 && app_close(s) == 0);
+    (void)graceful_stop(w);   /* every scenario ends with the stop */
+#else
+    unsent_seam seam = {{go_channel_create(4), go_channel_create(1), go_channel_create(1), NULL, UNSENT_ARMED, false}, c, go_channel_create(1), false};
+    CHECK(seam.s.to_test && seam.s.to_pump && seam.s.to_check && seam.peeked);
+    ustack_test_seam(unsent_hook, &seam);
+    stream in;
+    stream_init(&in, s, 8);
+    pthread_t tr;
+    CHECK(pthread_create(&tr, NULL, reader, &in) == 0);
+    hold_sends(c, true);
+    uint8_t buf[INFLIGHT];
+    for (size_t i = 0; i < sizeof buf; ++i) buf[i] = pattern(8, i);
+    CHECK(write_all(c, buf, sizeof buf) == 0);
+    CHECK(held_sends(c) == INFLIGHT);
+    uint64_t t0 = now_ms();
+    fipsd_runtime_drain(w->rt);
+    seam_expect(&seam.s, UNSENT_APP1);             /* pass 1 sampled the application's end */
+    bool held = held_sends(c) == INFLIGHT;         /* Linux sends a corked tail after 200 ms */
+    CHECK(go_channel_send(seam.s.to_check, (void *)1) == 0);
+    seam_expect(&seam.s, UNSENT_VERDICT1);
+    bool busy = atomic_load(&seam.s.busy);
+    printf("unsent: %u bytes %s the application end's send buffer; the quiesce check said %s\n",
+           INFLIGHT, held ? "held in" : "sent early from", busy ? "busy" : "quiesced");
+    CHECK(busy);
+    seam_expect(&seam.s, UNSENT_APP2);             /* pass 2 sampled the application's end */
+    bool early = held_sends(c) != INFLIGHT;        /* gone before that sample (Linux's cork) */
+    hold_sends(c, false);
+    CHECK(shutdown(c, SHUT_WR) == 0);              /* pushes the bytes and the FIN */
+    void *tok = NULL;                              /* in the stack end, peeked, not counted */
+    GoSelectCase peek[] = {{GO_SELECT_RECEIVE, seam.peeked, NULL, &tok}};
+    CHECK(go_select_timeout(peek, 1, WAIT_MS).selected_case == 0 && tok);
+    CHECK(go_channel_send(seam.s.to_check, (void *)1) == 0);
+    seam_expect(&seam.s, UNSENT_VERDICT2);
+    busy = atomic_load(&seam.s.busy);
+    printf("unsent: the bytes crossed into the stack end %s the check's samples; it said %s\n",
+           early ? "before" : "between", busy ? "busy" : "quiesced");
+    CHECK(busy);
+    atomic_store(&seam.s.stage, UNSENT_DONE);
+    CHECK(go_channel_send(seam.s.to_pump, (void *)1) == 0);
+    CHECK(fipsd_runtime_run(w->rt) == FIPSD_RUN_OK);
+    uint64_t took = now_ms() - t0;
+    CHECK(pthread_join(tr, NULL) == 0);
+    ustack_test_seam(NULL, NULL);
+    fipsd_ustack_counters k = fipsd_ustack_counters_read(w->st);
+    printf("unsent: stop took %llu ms (bound %u ms); the reader got %zu of %u bytes, then %s\n",
+           (unsigned long long)took, bound_ms, in.bytes, INFLIGHT, in.error ? "an error" : "end of stream");
+    CHECK(in.bytes == INFLIGHT && in.error == 0);
+    check_fin_first("unsent");
+    CHECK(k.quiesced == 1 && k.quiesce_expired == 0 && took < bound_ms);
+    CHECK(app_close(c) == 0 && app_close(s) == 0);
+    stream_fini(&in);
+    go_channel_unref(seam.s.to_test); go_channel_unref(seam.s.to_pump); go_channel_unref(seam.s.to_check);
+    go_channel_unref(seam.peeked);
+#endif
+}
+
 int main(int argc, char **argv)
 {
     app_watch_sigpipe();
     const char *which = argc > 1 ? argv[1] : "";
-    if (argc > 2 && !strcmp(argv[2], "tcp")) ustack_stream_force_loopback(true);
+    bool tcp = argc > 2 && !strcmp(argv[2], "tcp");
+    if (tcp) ustack_stream_force_loopback(true);
     bool is_busy = !strcmp(which, "busy");
     /* Graceful cases: a bound they must not reach. busy: a short one it must. */
     unsigned bound_ms = is_busy ? 1500u : 20000u;
     world w;
     world_init(&w, &(fipsd_ustack_config){.quiesce_ms = bound_ms});
+    bool watch = !strcmp(which, "halfclose") || !strcmp(which, "unsent");
+    if (watch) ustack_test_drop_out(observe, NULL);   /* set before the stack starts */
     world_up(&w);
     if (!strcmp(which, "transfers")) transfers(&w, bound_ms);
     else if (is_busy) busy(&w, bound_ms);
     else if (!strcmp(which, "halfopen")) halfopen(&w, bound_ms);
     else if (!strcmp(which, "connecting")) connecting(&w, bound_ms);
     else if (!strcmp(which, "inflight")) inflight(&w, bound_ms);
-    else { fprintf(stderr, "usage: %s transfers|busy|halfopen|connecting|inflight\n", argv[0]); return 2; }
+    else if (!strcmp(which, "halfclose")) halfclose(&w, bound_ms);
+    else if (!strcmp(which, "unsent") && tcp) unsent(&w, bound_ms);
+    else { fprintf(stderr, "usage: %s transfers|busy|halfopen|connecting|inflight|halfclose [tcp] | unsent tcp\n", argv[0]); return 2; }
+    if (watch) ustack_test_drop_out(NULL, NULL);
     CHECK(app_sigpipes == 0);
     world_destroy(&w);
     printf("stop ordering, %s%s: ok\n", which, argc > 2 ? " over loopback TCP" : "");

@@ -117,3 +117,27 @@ add_dependencies(fipsd_tests fipsd_ustack_queued_ack_test)
 add_test(NAME FipsdUstackQueuedAckTest COMMAND fipsd_ustack_queued_ack_test)
 set_tests_properties(FipsdUstackQueuedAckTest PROPERTIES TIMEOUT 300
   LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+# A graceful stop that races an application's half-close sends the FIN, not a
+# reset (nostrc-7axc8): a seam holds pump up on the end of stream it peeked.
+# On loopback TCP pairs, bytes still in the application end's send buffer
+# hold the quiesce too (skipped where nothing can hold a send: Windows).
+foreach(_variant IN ITEMS "" LoopbackTcp)
+  set(_args halfclose)
+  if(_variant)
+    list(APPEND _args tcp)
+  endif()
+  add_test(NAME FipsdUstackStopHalfClose${_variant}Test COMMAND fipsd_ustack_stop_test ${_args})
+  set_tests_properties(FipsdUstackStopHalfClose${_variant}Test PROPERTIES
+    TIMEOUT 300 LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+endforeach()
+add_test(NAME FipsdUstackStopUnsentLoopbackTcpTest COMMAND fipsd_ustack_stop_test unsent tcp)
+set_tests_properties(FipsdUstackStopUnsentLoopbackTcpTest PROPERTIES
+  TIMEOUT 300 LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+# ACKs later than the tail loss probe's floor raise SRTT, and the needless
+# probes stop (nostrc-99vl0).
+fipsd_unit_test(fipsd_ustack_late_acks_test test_ustack_late_acks.c)
+target_link_libraries(fipsd_ustack_late_acks_test PRIVATE Threads::Threads)
+add_dependencies(fipsd_tests fipsd_ustack_late_acks_test)
+add_test(NAME FipsdUstackLateAckTest COMMAND fipsd_ustack_late_acks_test)
+set_tests_properties(FipsdUstackLateAckTest PROPERTIES TIMEOUT 300
+  LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")

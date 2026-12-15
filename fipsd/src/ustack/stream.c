@@ -17,10 +17,17 @@
 #include <sys/socket.h>
 #if defined(_WIN32)
 #include <windows.h>
+#include <mstcpip.h>      /* SIO_TCP_INFO */
 #else
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <linux/sockios.h>  /* SIOCOUTQ */
+#elif defined(__APPLE__)
+#include <netinet/tcp_fsm.h> /* TCPS_* for TCP_CONNECTION_INFO */
 #endif
 
 /* ---- stream pairs ----
@@ -57,7 +64,7 @@ static void quiet(gof_socket_t s)
 #endif
 }
 static void close_both(gof_socket_t a, gof_socket_t b) { fipsd_socket_close(a); fipsd_socket_close(b); }
-static int loopback_pair(gof_socket_t sv[2])
+static int loopback_pair(gof_socket_t sv[2], uint16_t ports[2])
 {
     struct sockaddr_in at = {.sin_family = AF_INET}, mine, peer;
     at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -87,6 +94,7 @@ static int loopback_pair(gof_socket_t sv[2])
     (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const void *)&one, sizeof one);
     (void)setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const void *)&one, sizeof one);
     sv[0] = s; sv[1] = c;
+    ports[0] = mine.sin_port; ports[1] = at.sin_port;   /* the application end's, the stack end's (the listener's) */
     return 0;
 fail:
     { int e = sock_errno(); fipsd_socket_close(l); close_both(c, s); errno = e ? e : EIO; }
@@ -104,15 +112,16 @@ static int local_pair(gof_socket_t sv[2])
     return 0;
 }
 #endif
-int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end, bool *probe)
+int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end, bool *probe, uint16_t tcp_ports[2])
 {
     gof_socket_t sv[2];
+    tcp_ports[0] = tcp_ports[1] = 0;
 #if defined(_WIN32)
-    if (loopback_pair(sv) != 0) return -1;
+    if (loopback_pair(sv, tcp_ports) != 0) return -1;
     *probe = false;
 #else
     bool local = !atomic_load(&force_loopback) && local_pair(sv) == 0;
-    if (!local && loopback_pair(sv) != 0) return -1;
+    if (!local && loopback_pair(sv, tcp_ports) != 0) return -1;
     *probe = local;
     if (gof_io_register_owned_fd(sv[0]) != 0) { int e = fipsd_io_errno(); close_both(sv[0], sv[1]); errno = e; return -1; }
 #endif
@@ -155,6 +164,90 @@ size_t ustack_stream_unread(gof_socket_t fd)
     int unread = 0;
     return ioctl(fd, FIONREAD, &unread) == 0 && unread > 0 ? (size_t)unread : 0;
 #endif
+}
+/* One sample of the stack end's receive buffer (nostrc-7axc8): FIONREAD
+ * counts bytes but not the application's end of stream, which pump up posts
+ * only once its peek returns 0 and the scheduler has woken it. POSIX: a
+ * non-blocking one-byte peek, under the same socket buffer lock as the
+ * pump's peek and take, so it orders with them as FIONREAD did (conn_busy,
+ * stack.c). Windows has no non-blocking flag for a call: bytes from
+ * FIONREAD, and a socket that is readable with none is at its end (or
+ * reset). An end of stream stays readable until the stack end shuts down its
+ * own reading side, which it never does while pump up reads. */
+ustack_fd_state ustack_stream_pending(gof_socket_t fd)
+{
+#if defined(_WIN32)
+    u_long unread = 0;
+    if (ioctlsocket(fd, FIONREAD, &unread) == 0 && unread) return USTACK_FD_DATA;
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(fd, &readable);
+    struct timeval zero = {0, 0};
+    return select(0, &readable, NULL, NULL, &zero) > 0 ? USTACK_FD_END : USTACK_FD_EMPTY;
+#else
+    uint8_t byte;
+    ssize_t n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n > 0) return USTACK_FD_DATA;
+    if (n == 0) return USTACK_FD_END;
+    /* Nothing to peek, or an error (pump up reports it): told apart without
+     * reading errno, which other fibers on this worker thread write. A socket
+     * readable now has an error, or bytes or an end that came after the peek:
+     * busy either way. */
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    return poll(&p, 1, 0) == 0 ? USTACK_FD_EMPTY : USTACK_FD_END;
+#endif
+}
+/* nostrc-7axc8. On a loopback TCP pair the application's bytes and its FIN
+ * can still be on their way when its write or shutdown returns: in its end's
+ * send buffer (held behind the stack end's window, or by TCP_NOPUSH or
+ * TCP_CORK), or between the two ends (macOS's loopback delivers from a
+ * thread of its own), where the stack end shows nothing yet. Each leaves the
+ * application end's send buffer only on the stack end's acknowledgement,
+ * which follows its arrival in the stack end's receive buffer. So reading
+ * this first and the stack end second cannot miss one (the order
+ * nostrc-ip5iq gave the stack end and up_pending, one step further up).
+ * The queries go to the application's descriptor, which only it may close:
+ * a descriptor that no longer has the pair's two ports is not ours any more,
+ * and the application closed its end. Checked after the query, so a query of
+ * a reused descriptor is never taken (the pair's ports stay unique while the
+ * stack end holds the connection). */
+static bool app_end_is(gof_socket_t app, const uint16_t ports[2])
+{
+    struct sockaddr_in name, peer;
+    socklen_t len = sizeof name;
+    memset(&name, 0, sizeof name); memset(&peer, 0, sizeof peer);
+    if (getsockname(app, (struct sockaddr *)&name, &len) != 0 || name.sin_family != AF_INET || name.sin_port != ports[0]) return false;
+    len = sizeof peer;
+    return getpeername(app, (struct sockaddr *)&peer, &len) == 0 && peer.sin_family == AF_INET && peer.sin_port == ports[1] &&
+           name.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK);
+}
+int ustack_stream_app_unacked(gof_socket_t app, const uint16_t ports[2])
+{
+    bool unacked = false;
+#if defined(__linux__)
+    int queued = 0;   /* write_seq - snd_una: unsent and unacknowledged bytes, and the FIN */
+    unacked = ioctl(app, SIOCOUTQ, &queued) == 0 && queued > 0;
+#elif defined(__APPLE__)
+    struct tcp_connection_info info;
+    socklen_t len = sizeof info;
+    memset(&info, 0, sizeof info);
+    if (getsockopt(app, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &len) == 0)
+        unacked = info.tcpi_snd_sbbytes > 0 || info.tcpi_state == TCPS_FIN_WAIT_1 ||
+                  info.tcpi_state == TCPS_CLOSING || info.tcpi_state == TCPS_LAST_ACK;   /* bytes; the FIN */
+#elif defined(_WIN32)
+    /* Windows' loopback delivers and acknowledges within the send (measured
+     * on Windows 11 ARM64), so this seldom shows anything; it has no count of
+     * unsent bytes, which can only wait behind a window the stack end's full
+     * buffer closed, and that buffer shows them. */
+    TCP_INFO_v0 info;
+    DWORD version = 0, got = 0;
+    memset(&info, 0, sizeof info);
+    if (WSAIoctl(app, SIO_TCP_INFO, &version, sizeof version, &info, sizeof info, &got, NULL, NULL) == 0)
+        unacked = info.BytesInFlight > 0 || info.State == TCPSTATE_FIN_WAIT_1 ||
+                  info.State == TCPSTATE_CLOSING || info.State == TCPSTATE_LAST_ACK;
+#endif
+    if (!app_end_is(app, ports)) return -1;
+    return unacked ? 1 : 0;
 }
 /* A zero-length send fails with EPIPE once the other end of a POSIX
  * socketpair is closed or has shut down its reading side (Linux, macOS), and
@@ -223,6 +316,7 @@ static void pump_up(void *arg)
             ustack_seam(USTACK_SEAM_PUMP_TAKEN, c, false);
         }
         if (n < 0) { free(m); failed = true; break; }
+        if (n == 0) ustack_seam(USTACK_SEAM_PUMP_EOF, c, false);
         memset(m, 0, sizeof *m);
         m->conn = c;
         m->kind = n > 0 ? USTACK_MSG_DATA : USTACK_MSG_SHUT;

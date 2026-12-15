@@ -914,7 +914,7 @@ deliver all 3000 bytes. With the old order the verdict was "quiesced" in 4 runs 
 assertion on the verdict disabled, the stop finished in 17 ms and the reader got 0 of 3000 bytes. Now the stop takes
 about 260 ms and delivers every byte.
 
-**Left as is (nostrc-7axc8).** The application's end of stream has no count. `FIONREAD` does not show it, and the
+**Left as is (nostrc-7axc8; fixed in wave 40, below).** The application's end of stream has no count. `FIONREAD` does not show it, and the
 pump posts `USTACK_MSG_SHUT` only after its peek returns 0. A stop that quiesces in that gap resets a stream whose
 application had just half-closed, instead of sending its FIN. No bytes are lost, and a reset reaches an ustack
 application as end of stream, but a kernel peer sees ECONNRESET.
@@ -942,6 +942,120 @@ lwIP's slow timer then ticks 8 times (4 s, past any RTO here). There must be no 
 quiesce, which needs A's flight acknowledged, must succeed with A's pipe still left out.
 - Before: 2 RTOs (the first and its backoff) in 3 runs of 3, with the ACK still in A's pipe.
 - After: none, and the pipe is empty.
+
+## A half-close, and a loopback pair's bytes, in the quiesce (wave 40, nostrc-7axc8)
+
+**The gaps.** The quiesce check (`conn_busy`) missed two things.
+- The application's end of stream. `FIONREAD` does not show it, and pump up posts `USTACK_MSG_SHUT` only after its
+  peek returns 0. A graceful stop whose check fell in that gap quiesced, and the stream was reset: the peer got a RST
+  where the application had just sent a FIN.
+- On a loopback-TCP pair (Windows, and the fallback everywhere), what the application wrote can still be in its own
+  end's send buffer or in transit to the stack end, where the stack end shows nothing. That covers bytes and the FIN.
+
+**Fix.** The fix uses ip5iq's ordering argument: sample the upstream stage first, because each stage lets go of a byte
+only after the next stage holds it.
+- **The stack end:** one sample that includes the end of stream, `ustack_stream_pending()`, giving empty, data or
+  end.
+  - POSIX: a one-byte `recv(MSG_PEEK | MSG_DONTWAIT)`, under the same socket-buffer lock as the pump's peek and take.
+    0 means the end. If it fails, a zero-timeout `poll` separates an error (readable) from nothing (not readable).
+    It does this without reading errno, which other fibers on the worker thread write (TSan flagged the first
+    version).
+  - Windows: `FIONREAD`, then a zero-timeout `select`. Readable with nothing to read is the end.
+- **The application's end of a loopback-TCP pair,** sampled before the stack end. `ustack_stream_app_unacked()`
+  gives the bytes and FIN that end holds, sent or not, which the stack end has not acknowledged.
+  - Linux: `SIOCOUTQ` (`write_seq - snd_una`, which counts the FIN).
+  - macOS: `TCP_CONNECTION_INFO`'s `tcpi_snd_sbbytes`, plus FIN_WAIT_1, CLOSING or LAST_ACK for a FIN not yet
+    acknowledged.
+  - Windows: `SIO_TCP_INFO` (`TCP_INFO_v0`) `BytesInFlight`, plus the same states.
+  - The application's end gives a byte up only when the stack end acknowledges it, which happens once the byte is
+    queued there. So sampling the application's end first, then the stack end, misses nothing.
+- **Which socket is queried.** The query goes through the connection's copy of the application's handle
+  (`app_end`); the stack never reads, writes or closes it. After the query, `getsockname`/`getpeername` must still
+  give the pair's two loopback ports. If they don't, the application closed its end and the number may have been
+  reused, so the connection counts as busy until the end shows on the stack end.
+- **The check's order:** the application's end, then the stack end, then `up_pending`.
+
+**Tests.** Pre-fix figures are with the new samples switched off.
+- **`FipsdUstackStopHalfCloseTest`** and its loopback-TCP variant.
+  - A new seam point, `USTACK_SEAM_PUMP_EOF`, holds pump up after it reads the end and before it posts it. Meanwhile
+    the application writes 3000 bytes, shuts down its writing side, and the stop's check runs.
+  - The verdict must be busy, and the peer must read every byte, then the end of stream. An observer on A's outbound
+    packets requires the FIN to come before any RST.
+  - Before: "quiesced" in 4 runs of 4 for both pair kinds. With that assertion disabled, the peer got the RST and no
+    FIN at all.
+- **`FipsdUstackStopUnsentLoopbackTcpTest`.**
+  - The application's 3000 bytes are held in its end's send buffer: `TCP_NOPUSH` on macOS, `TCP_CORK` on Linux (up to
+    its 200 ms ceiling). Windows has no such hold and its loopback is effectively synchronous, so the scenario is
+    skipped there.
+  - Pass 1: only the application-end sample shows the bytes, and the verdict must be busy. Before: "quiesced" in 4
+    runs of 4.
+  - Pass 2: the bytes cross into the stack end between the two samples, and pump up is held at its peek. The verdict
+    must be busy again.
+  - On Linux the cork can release them before pass 2 (the stack's next turn can be lwIP's 250 ms timer away). Pump
+    up is then held at its peek all the same, and the stack-end sample has to show them.
+- The existing `FipsdUstackStop*` tests still pass.
+
+**Left as is.** An application that duplicates its end of a loopback-TCP pair and closes the original fails the
+identity check, while the duplicate keeps the connection open. Its stop then waits out the quiesce bound and resets
+the stream. Nothing is lost; the stop just takes the bound. Follow-up: nostrc-891h5.
+
+## Needless tail loss probes once ACKs come late (wave 40, nostrc-99vl0)
+
+**Symptom.** Under CPU starvation, `FipsdUstackTest` scenario 1 went over its bound of 8 retransmissions. In one
+8-process ASan round all 8 processes failed, with 27 to 42 retransmissions each: every one a tail loss probe, each
+reported back as a D-SACK, and no RTO. Base failed the same way.
+
+**Root cause.** A diagnostic build showed SRTT at 65–84 ms for the whole scenario while ACKs came 0.2–0.8 s after
+their segments, with 107–139 packets queued in the pipe toward A. The probe logic was right:
+- a PTO of `max(2 SRTT, SRTT + 4 RTTVAR, 200 ms)`;
+- the delayed-ACK allowance when one segment is out;
+- no probe while a pipe has input;
+- one probe per silence.
+
+The RTT estimator feeding it had two lockouts, either one enough on its own:
+1. **Every retransmission cleared the whole ring of send times,** a probe included: Karn applied to everything.
+   Each needless probe threw away the samples of the late ACKs that would have raised SRTT. The PTO stayed at its
+   floor, and the next silence drew the next probe.
+2. **When the ring was full, it dropped its oldest entry.** The ring times `RTT_RING` (32) segments, and the oldest
+   is the next one to be acknowledged. With more than 32 segments out and the ACKs late, each ACK let new segments
+   in, and they pushed out the entries the next ACKs covered. No sample was taken at all: in the test below, SRTT
+   stayed at 1.2 ms throughout with 61–66 segments out.
+
+**Fix.** Karn by sequence, as Linux samples:
+- The ring now holds only send times. Resends extend a hull of resent sequence space not yet acknowledged.
+- An ACK whose newly covered range (`lastack` to `ackno`) overlaps the hull gives no sample.
+- So does an ACK that jumps over data the peer had already SACKed (the `repaired` rule): its timing belongs to the
+  repair of the hole.
+- An RTO still clears everything.
+- When the ring is full, it keeps its oldest segments; a segment sent then goes untimed.
+- A segment sent again as new after a full pipe refused it takes the later send time.
+
+**Not done: D-SACK damping of the probe.** RFC 8985 has no rule that lengthens the PTO on a D-SACK. A D-SACK widens
+RACK's reordering window, which the stack has done since wave 36, and a needless probe costs no cwnd. With the
+estimator fixed, the only needless probes left come before SRTT catches up with a new delay: one in the test below. A
+damping rule would also slow the repair of real tail losses afterwards.
+
+**Test: `FipsdUstackLateAckTest`.**
+- After a warm-up, the hold seam keeps each of B's pure ACKs until it has waited 200 ms (the seam's bound). A's ACKs
+  then arrive in 15–16 batches, each 200 ms or more late, over 1 MB.
+- B's data reply goes through at once. Held, it would draw B's own probe on Windows, where the seam's release is
+  coarse.
+- The test allows at most 3 probes and no RTO.
+- Before: 14 probes, 14 D-SACKs and 0 RTOs in 4 runs of 4 with base's ring, the starvation failure's signature. With
+  only the first lockout fixed: 13.
+- After: 1 on macOS; 0–1 in 10 runs on Linux; 1 in 10 runs of 10 on Windows.
+
+**Stress.**
+- **macOS:** 100 rounds of 8 concurrent ASan `FipsdUstackTest` processes, 4 base and 4 fix, with the launch order
+  alternating, under `caffeinate` and the perf lock:
+  - base: 400 runs, no failures; scenario-1 retransmissions 36 in total, at most 7 in one run;
+  - fix: 400 runs, no failures; 15 in total, at most 3.
+- The starvation episode did not recur in that window. It didn't recur under 14 CPU hogs either: 40 runs per binary,
+  plus 8 more each with `nice 20` on the tests, and no failures for either binary. It needs ACKs delayed past 200 ms, which
+  time-slicing doesn't produce. The late-ACK test reproduces it on demand.
+- **Windows:** 20 rounds of 3 base and 3 fix processes at once on 10 vCPUs:
+  - base: 60 runs, no failures; retransmissions 0, except one run with 1 and one with 2;
+  - fix: 60 runs, no failures, all 0.
 
 ## Recommended design
 

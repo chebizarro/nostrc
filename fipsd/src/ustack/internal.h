@@ -58,6 +58,10 @@ typedef struct ustack_conn {
     fipsd_ustack *st;
     gof_socket_t fd;                /* the stack end, read and written by the pumps */
     gof_socket_t app_fd;            /* the application end until it is handed over */
+    gof_socket_t app_end;           /* a loopback TCP pair's application end, kept for the quiesce check's
+                                     * queries only (ustack_stream_app_unacked): never read, written or
+                                     * closed here. GOF_INVALID_SOCKET for a local pair */
+    uint16_t pair_ports[2];         /* that pair's ports (network order): the application end's, the stack end's */
     GoChannel *credits, *down;
     ustack_msg *done[2];            /* each pump's exit message, preallocated */
     _Atomic uint64_t up_pending;    /* bytes pump up has taken off fd that the stack has not queued yet */
@@ -148,8 +152,10 @@ struct fipsd_ustack {
 /* A local connected stream pair: *stack_end for the pumps (registered for
  * fiber I/O), *app_end for the application (blocking); neither raises
  * SIGPIPE nor is inherited by child processes (stream.c). *probe: whether
- * ustack_stream_app_gone can see the application's close on this pair. */
-int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end, bool *probe);
+ * ustack_stream_app_gone can see the application's close on this pair.
+ * tcp_ports: a loopback TCP pair's two ports, application end first
+ * (network order); zeros for a local pair. */
+int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end, bool *probe, uint16_t tcp_ports[2]);
 /* After the stack end read end of stream: true once the application has
  * closed its end (or shut down its reading side), false while it can still
  * read (it only shut down its writing side). Never parks. Meaningful only on
@@ -196,8 +202,11 @@ void ustack_test_watch_ticks(GoChannel *ticks);
 typedef enum ustack_seam_point {
     USTACK_SEAM_PUMP_PEEKED,      /* pump up peeked bytes on fd: not yet counted in up_pending, not yet taken */
     USTACK_SEAM_PUMP_TAKEN,       /* pump up counted and took them; USTACK_MSG_DATA not yet posted */
-    USTACK_SEAM_QUIESCE_SAMPLED,  /* the quiesce check took the first of c's two samples (fd, up_pending) */
-    USTACK_SEAM_QUIESCE_VERDICT   /* the quiesce check's verdict on c: busy holds the quiesce */
+    USTACK_SEAM_QUIESCE_SAMPLED,  /* the quiesce check sampled c's fd, before up_pending */
+    USTACK_SEAM_QUIESCE_VERDICT,  /* the quiesce check's verdict on c: busy holds the quiesce */
+    /* nostrc-7axc8 */
+    USTACK_SEAM_PUMP_EOF,         /* pump up peeked the application's end of stream; USTACK_MSG_SHUT not yet posted */
+    USTACK_SEAM_QUIESCE_APP_SAMPLED /* a loopback TCP pair: the check sampled the application's end, before fd */
 } ustack_seam_point;
 typedef void (*ustack_seam_fn)(void *user, ustack_seam_point point, const struct ustack_conn *c, bool busy);
 void ustack_test_seam(ustack_seam_fn seam, void *user);
@@ -212,6 +221,18 @@ void ustack_stream_close(gof_socket_t fd);
 void ustack_stream_hang_up(gof_socket_t fd);
 /* Bytes the application wrote into the pair that the stack end has not read. */
 size_t ustack_stream_unread(gof_socket_t fd);
+/* What the stack end holds that pump up has not taken, in one sample (one
+ * syscall on its receive buffer where the platform has a non-blocking peek):
+ * bytes, the application's end of stream (or an error pump up will report),
+ * or nothing. Never parks. */
+typedef enum ustack_fd_state { USTACK_FD_EMPTY, USTACK_FD_DATA, USTACK_FD_END } ustack_fd_state;
+ustack_fd_state ustack_stream_pending(gof_socket_t fd);
+/* A loopback TCP pair: 1 while the application's end `app` has bytes or its
+ * FIN that the stack end has not acknowledged (queued in its send buffer or
+ * on the way); 0 when it has none; -1 when `app` is no longer the pair's
+ * other end (the application closed it: its FIN or reset is still to show on
+ * the stack end, unless it already does). Queries only. Never parks. */
+int ustack_stream_app_unacked(gof_socket_t app, const uint16_t ports[2]);
 /* Spawns pump `which` (0 up, 1 down) on the runtime. 0 or -1. */
 int ustack_pump_spawn(ustack_conn *c, int which);
 /* Answers a request and drops the stack fiber's reference. */
