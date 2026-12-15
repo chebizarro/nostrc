@@ -144,6 +144,8 @@ target_sources(fipsd_lib PRIVATE
   src/control/control.c src/control/protocol.c src/control/queries.c)
 target_sources(fipsd_lib PRIVATE src/control/probe.c)
 target_sources(fipsd_lib PRIVATE src/control/render.c)
+# Upstream's npub refusal wording for the live commands (nostrc-jck95).
+target_sources(fipsd_lib PRIVATE src/control/npub.c)
 
 # In-process loopback transport behind the transport seam (nostrc-9keoz.6).
 target_sources(fipsd_lib PRIVATE src/node/transport_loopback.c)

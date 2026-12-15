@@ -5,8 +5,14 @@
  * not hold. Upstream's serde_json (no preserve_order) sorts keys, as fipsd's
  * control protocol does, so each reply's data is compared with the upstream
  * serialization as a string. Every wait is a notice or a converged view;
- * nothing sleeps. */
+ * nothing sleeps.
+ * nostrc-jck95: a disconnect for a peer this node is only dialling is
+ * "peer not found" and the dial runs on, as api_disconnect consults only
+ * its peers; an npub it cannot read is refused in PeerIdentity::from_npub's
+ * words, each case's text taken from upstream (the daemon's bech32 0.12
+ * links its std feature). */
 #include "node_test.h"
+#include <ctype.h>
 
 static const char *yaml_a =
     "node: {identity: {nsec: '1111111111111111111111111111111111111111111111111111111111111111', persistent: true}, control: {enabled: false}}";
@@ -35,6 +41,34 @@ static void expect(const char *what, json_t *reply, const char *status, const ch
     assert(got && !strcmp(got, want));
     free(got); json_decref(reply);
 }
+
+/* Pending handshake legs in the view a command published before replying. */
+static size_t legs(test_node *n)
+{
+    GoRefPtr ref = nt_snapshot(n);
+    assert(ref.ptr);
+    size_t count = ((const fipsd_control_snapshot *)ref.ptr)->connections_count;
+    go_refptr_release(&ref);
+    return count;
+}
+/* Each of from_npub's refusals, and upstream 6e44e88b's reply text for it. */
+static const struct { const char *npub, *reason; } refused[] = {
+    {"", "bech32 decoding error: parsing failed"},
+    {"npub1notvalid", "bech32 decoding error: parsing failed"},
+    {"npubxnlkhgjxc3r5e9lw28ugl2zwwy6dkyt7t7xuhyx7hhd4rp9syddayjjwrnm", "bech32 decoding error: parsing failed"},
+    {"npub1wk2wppsg8ey24a4r4g6zps6egmsmuux3q5r7t0ppp7jr8844whvszey6jt",
+     "bech32 decoding error: no valid bech32 or bech32m checksum"},
+    {"A1", "bech32 decoding error: no valid bech32 or bech32m checksum"},
+    {"nprofile17zn67ls97la6h7lur8utyxpj0zz7464y53zcqRux7v25plgcfztqdw9z9t",
+     "invalid npub: expected 'npub' prefix, got 'nprofile'"},
+    {"npub106246s", "invalid npub: expected 32 bytes, got 0"},
+    {"NPUB19DWXSKM2GP4ZHJL30RH8QNE6X5VCU550N7DXMJ5Z8H2GV20LKV5HNJCD", "invalid npub: expected 32 bytes, got 31"},
+    {"npub1drsqe47j2zauz4f6hsn572v9f7edxjnker7j3eykx47kapqs9w2sf4p2ne", "invalid secret key: malformed public key"},
+    {"npub1nlkhgjxc3r5e9lw28ugl2zwwy6dkyt7t7xuhyx7hhd4rp9syddayjjwrnm",
+     "invalid npub: not the NIP-19 form (bech32 checksum, zero padding bits)"},
+};
+/* A valid npub no node here holds: a dial to it is never answered. */
+static const char *npub_c = "npub1wk2wppsg8ey24a4r4g6zps6egmsmuux3q7r7t0ppp7jr8844whvszey6jt";
 
 int main(void)
 {
@@ -73,6 +107,29 @@ int main(void)
     /* Nothing held: api_disconnect's error. */
     snprintf(want, sizeof want, "peer not found: %s", npub);
     expect("disconnect (not held)", command(&a, "disconnect", json_pack("{s:s}", "npub", npub)), "error", want);
+    /* from_npub folds case; the reply names the npub as given. */
+    char upper[FIPS_NIP19_CAPACITY];
+    for (size_t i = 0; i <= strlen(npub); ++i) upper[i] = (char)toupper((unsigned char)npub[i]);
+    snprintf(want, sizeof want, "peer not found: %s", upper);
+    expect("disconnect (not held, upper case)", command(&a, "disconnect", json_pack("{s:s}", "npub", upper)), "error", want);
+
+    /* Only dialling (nostrc-jck95): no peer, so upstream's "peer not found",
+     * and the dial is left running. B cannot read a msg1 for C, so nothing
+     * answers it while this runs. */
+    snprintf(want, sizeof want, "{\"address\":\"loop:b\",\"npub\":\"%s\",\"refreshed\":false,\"transport\":\"loopback\"}", npub_c);
+    expect("connect (C, unanswered)", command(&a, "connect",
+        json_pack("{s:s,s:s,s:s}", "npub", npub_c, "address", "loop:b", "transport", "loopback")), "ok", want);
+    assert(legs(&a) == 1);
+    snprintf(want, sizeof want, "peer not found: %s", npub_c);
+    expect("disconnect (dialling)", command(&a, "disconnect", json_pack("{s:s}", "npub", npub_c)), "error", want);
+    assert(legs(&a) == 1);
+
+    /* An npub upstream cannot read. */
+    for (size_t i = 0; i < sizeof refused / sizeof *refused; ++i) {
+        snprintf(want, sizeof want, "invalid npub '%s': %s", refused[i].npub, refused[i].reason);
+        expect("disconnect (invalid npub)", command(&a, "disconnect", json_pack("{s:s}", "npub", refused[i].npub)), "error", want);
+    }
+    assert(legs(&a) == 1);
 
     fipsd_runtime_shutdown(rt);
     assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
@@ -82,6 +139,6 @@ int main(void)
     fipsd_runtime_destroy(rt);
     nt_destroy(&a); nt_destroy(&b);
     fipsd_loopback_network_destroy(net);
-    puts("control connect/disconnect replies: upstream api_connect/api_disconnect, byte for byte: ok");
+    puts("control connect/disconnect replies: upstream api_connect/api_disconnect, byte for byte; a dial survives a disconnect: ok");
     return 0;
 }
