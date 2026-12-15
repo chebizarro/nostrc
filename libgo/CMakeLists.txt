@@ -523,6 +523,7 @@ set(GOF_COMMON_SOURCES
   ${GOF_FIBER_DIR}/sched/fiber_hooks_impl.c
   ${GOF_FIBER_DIR}/sched/stats.c
   ${GOF_FIBER_DIR}/sched/thread_name.c
+  ${GOF_FIBER_DIR}/sched/idle_kqueue.c
   ${GOF_FIBER_DIR}/stack/stack.c
   ${GOF_FIBER_DIR}/chan/chan.c
   ${GOF_FIBER_DIR}/io/io.c
@@ -897,6 +898,23 @@ if(NOT WIN32)
   if(COMMAND nostrc_describe_test)
     nostrc_describe_test(GoFiberPollerRouteTest OWNER libgo TARGETS gof_test_poller_route)
   endif()
+  # Darwin per-worker kqueue idle wait, GOF_IDLE_WAIT=kqueue (nostrc-u19cz.21).
+  # Each scenario sets the variable itself; Earlier and Seam are Darwin-only
+  # and skip elsewhere, the rest also hold for Linux's monotonic condvars.
+  add_executable(gof_test_idle_wait fiber/tests/test_idle_wait.c)
+  target_link_libraries(gof_test_idle_wait PRIVATE go_fiber libgo ${NSYNC_LIB})
+  apply_warnings(gof_test_idle_wait)
+  foreach(_pair "Skip|skip" "Deadline|deadline" "EarlierTimer|earlier" "Stop|stop"
+                "StopBg|stop-bg" "Seam|seam")
+    string(REPLACE "|" ";" _pair "${_pair}")
+    list(GET _pair 0 _name)
+    list(GET _pair 1 _scenario)
+    add_test(NAME GoFiberIdleWait${_name}Test COMMAND gof_test_idle_wait ${_scenario})
+    set_tests_properties(GoFiberIdleWait${_name}Test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+    if(COMMAND nostrc_describe_test)
+      nostrc_describe_test(GoFiberIdleWait${_name}Test OWNER libgo TARGETS gof_test_idle_wait)
+    endif()
+  endforeach()
 endif()
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)

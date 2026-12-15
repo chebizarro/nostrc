@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <unistd.h>
 #include "../io/netpoll.h"
 #if GOF_TSAN
 #include <sanitizer/tsan_interface.h>
@@ -60,6 +61,9 @@ typedef struct gof_worker {
   uint64_t   idle_until;
   pthread_cond_t cv; /* one waiter: this worker; guarded by S.mu */
   int wake_pending; /* S.mu: notification claimed for this idle wait */
+#if defined(__APPLE__)
+  gof_idle_kq ikq; /* S.idle_kqueue: this worker's idle wait set */
+#endif
 } gof_worker;
 static struct {
   size_t      default_stack;
@@ -77,6 +81,10 @@ static struct {
   gof_node   *inj_tail;
   pthread_mutex_t mu;
   int             cv_monotonic; /* worker cvs use CLOCK_MONOTONIC abstime */
+  int             idle_kqueue;  /* Darwin: workers idle in their own kqueue (GOF_IDLE_WAIT=kqueue) */
+  /* An idle worker wakes at its recorded deadline (monotonic condvar or
+   * NOTE_CRITICAL timer), so sleepers_add may skip redundant notifications. */
+  int             timer_precise;
   /* One or more poller threads */
   pthread_t *poller_threads;
   int        npollers;
@@ -120,6 +128,11 @@ static _Atomic int tls_keys_ready;
 static int wake_worker_locked(gof_worker *w) {
   if (!w->idle_until || w->wake_pending) return 0;
   w->wake_pending = 1;
+#if defined(__APPLE__)
+  /* R2: the wake source latches, so a worker between its idle check and
+   * kevent() still sees it. */
+  if (S.idle_kqueue) { gof_idle_kq_trigger(&w->ikq); return 1; }
+#endif
   pthread_cond_signal(&w->cv);
   return 1;
 }
@@ -479,19 +492,66 @@ static void sleepers_add(gof_fiber *f, uint64_t deadline_ns) {
    * waiting untimed or longer still gets it. Every timed park used to wake a
    * worker that found nothing and slept again (nostrc-u19cz.14: a fipsd
    * dispatcher parks per packet at moderate rates, and on a VM each such
-   * wake is an IPI). The REALTIME fallback (macOS) can oversleep its
-   * recorded deadline after a clock step, so it always signals. */
+   * wake is an IPI). The REALTIME fallback (macOS condvars) can oversleep
+   * its recorded deadline by half the wait, so it always signals; Darwin's
+   * kqueue idle wait (NOTE_CRITICAL timer) is precise and skips like Linux
+   * (nostrc-u19cz.21). */
   GOF_WK(sleepers_add);
   pthread_mutex_lock(&S.mu);
-  int redundant = S.cv_monotonic;
+  int redundant = S.timer_precise;
   for (int i = 0; i < S.nworkers && redundant; ++i) {
     uint64_t until = S.workers[i].idle_until;
     if (until == UINT64_MAX || until > deadline_ns) redundant = 0;
   }
-  if (redundant) GOF_WK(sleepers_redundant);
-  else if (wake_one_locked()) GOF_WK(sig_sleepers);
+  if (redundant) {
+    GOF_WK(sleepers_redundant);
+  } else if (S.idle_kqueue) {
+    /* R3 (wave 30 O6): notify EVERY idle worker due later than this
+     * deadline, not one. One notified worker may then pick up other work
+     * and run past the deadline while the rest sleep on their later
+     * deadlines (or untimed). Workers already due by then wake anyway. */
+    uint64_t signalled = 0;
+    for (int i = 0; i < S.nworkers; ++i) {
+      uint64_t until = S.workers[i].idle_until;
+      if (until > deadline_ns) signalled += (uint64_t)wake_worker_locked(&S.workers[i]);
+    }
+    gof_wk_add(GOF_WK_sig_sleepers, signalled);
+  } else if (wake_one_locked()) {
+    GOF_WK(sig_sleepers);
+  }
   pthread_mutex_unlock(&S.mu);
 }
+
+#if defined(__APPLE__)
+/* R1: called with S.mu held after the final idle check, idle_until already
+ * recorded; drops S.mu, blocks in W's own set until its wake source fires or
+ * `deadline` (0: untimed) passes, and retakes S.mu. A notification sent in
+ * between latches in the set (R2), so it cannot be lost. */
+static int idle_block_kqueue(gof_worker *W, uint64_t deadline) {
+  pthread_mutex_unlock(&S.mu);
+  gof_sched_idle_seam(W->index, deadline != 0);
+  uint64_t timeout = 0;
+  if (deadline) {
+    uint64_t now = gof_now_ns();
+    timeout = deadline > now ? deadline - now : 1;
+  }
+  int r = gof_idle_kq_wait(&W->ikq, timeout);
+  pthread_mutex_lock(&S.mu);
+  return r;
+}
+
+/* After an idle wait returned, under S.mu: was it notified? A trigger sent
+ * after kevent() returned for another reason is still latched; retrieve it
+ * now, while no new one can be sent (idle_until is 0), or the next wait
+ * would end at once. */
+static int idle_end_kqueue(gof_worker *W, int r) {
+  int signalled = W->wake_pending;
+  W->idle_until = 0;
+  W->wake_pending = 0;
+  if (signalled && !(r & GOF_IDLE_KQ_WOKEN)) gof_idle_kq_consume(&W->ikq);
+  return signalled;
+}
+#endif
 
 static void sleepers_wake_ready(uint64_t now_ns) {
   pthread_mutex_lock(&sleepheap.mu);
@@ -556,7 +616,8 @@ void gof_sched_init(size_t default_stack_bytes) {
   pthread_condattr_t cvattr;
   pthread_condattr_init(&cvattr);
 #if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
-  /* macOS uses the REALTIME duration-conversion fallback below. */
+  /* macOS uses the REALTIME duration-conversion fallback below, or its own
+   * kqueue idle wait (GOF_IDLE_WAIT=kqueue). */
   if (pthread_condattr_setclock(&cvattr, CLOCK_MONOTONIC) == 0)
     S.cv_monotonic = 1;
 #endif
@@ -610,6 +671,23 @@ void gof_sched_init(size_t default_stack_bytes) {
     S.workers[i].last_victim = i;
   }
   pthread_condattr_destroy(&cvattr);
+#if defined(__APPLE__)
+  /* Opt-in (nostrc-u19cz.21): each worker idles in its own kqueue with a
+   * NOTE_CRITICAL deadline instead of a REALTIME condvar timed wait. Falls
+   * back to the condvars if a kqueue can't be created. Ignored elsewhere. */
+  const char *idle_wait = getenv("GOF_IDLE_WAIT");
+  if (idle_wait && strcmp(idle_wait, "kqueue") == 0) {
+    int opened = 0;
+    while (opened < S.nworkers && gof_idle_kq_open(&S.workers[opened].ikq) == 0) ++opened;
+    if (opened == S.nworkers) {
+      S.idle_kqueue = 1;
+    } else {
+      fprintf(stderr, "[gof] GOF_IDLE_WAIT=kqueue: cannot create a kqueue; using condvars\n");
+      while (opened > 0) close(S.workers[--opened].ikq.kq);
+    }
+  }
+#endif
+  S.timer_precise = S.cv_monotonic || S.idle_kqueue;
   /* Determine number of pollers (default 1, <= nworkers). If pre-set via API, honor it. */
   int np = atomic_load(&npollers_preset);
   if (np < 1) {
@@ -813,10 +891,17 @@ static void* worker_main(void *arg) {
           if (signalled_wake) GOF_WK(wasted_wakes);
           GOF_WK(idle_untimed);
           W->idle_until = UINT64_MAX;
-          pthread_cond_wait(&W->cv, &S.mu);
-          signalled_wake = W->wake_pending;
-          W->idle_until = 0;
-          W->wake_pending = 0;
+#if defined(__APPLE__)
+          if (S.idle_kqueue) {
+            signalled_wake = idle_end_kqueue(W, idle_block_kqueue(W, 0));
+          } else
+#endif
+          {
+            pthread_cond_wait(&W->cv, &S.mu);
+            signalled_wake = W->wake_pending;
+            W->idle_until = 0;
+            W->wake_pending = 0;
+          }
           if (signalled_wake) GOF_WK(untimed_signalled);
           else GOF_WK(untimed_spurious);
           continue;
@@ -826,33 +911,46 @@ static void* worker_main(void *arg) {
           /* sleeper due; break to outer to handle wake */
           break;
         }
-        /* Timed wait until next deadline or until signaled. next_deadline
-         * is monotonic (gof_now_ns); pass it directly when the condvar uses
-         * the monotonic clock, otherwise fall back to a duration conversion
-         * onto CLOCK_REALTIME. */
-        struct timespec abstime;
-        if (S.cv_monotonic) {
-          abstime.tv_sec = (time_t)(next_deadline / 1000000000ull);
-          abstime.tv_nsec = (long)(next_deadline % 1000000000ull);
-        } else {
-          uint64_t ns = next_deadline - now;
-          struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-          uint64_t cur_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-          uint64_t abs_ns = cur_ns + ns;
-          abstime.tv_sec = (time_t)(abs_ns / 1000000000ull);
-          abstime.tv_nsec = (long)(abs_ns % 1000000000ull);
-        }
         if (signalled_wake) GOF_WK(wasted_wakes);
         GOF_WK(idle_timed);
         W->idle_until = next_deadline;
-        int wait_rc = pthread_cond_timedwait(&W->cv, &S.mu, &abstime);
-        signalled_wake = W->wake_pending;
-        W->idle_until = 0;
-        W->wake_pending = 0;
+        int timed_out;
+#if defined(__APPLE__)
+        if (S.idle_kqueue) {
+          /* A relative NOTE_CRITICAL timer on the monotonic deadline: no
+           * REALTIME conversion and no gettimeofday on this path. */
+          int r = idle_block_kqueue(W, next_deadline);
+          signalled_wake = idle_end_kqueue(W, r);
+          timed_out = (r & GOF_IDLE_KQ_EXPIRED) != 0;
+        } else
+#endif
+        {
+          /* Timed wait until next deadline or until signaled. next_deadline
+           * is monotonic (gof_now_ns); pass it directly when the condvar uses
+           * the monotonic clock, otherwise fall back to a duration conversion
+           * onto CLOCK_REALTIME. */
+          struct timespec abstime;
+          if (S.cv_monotonic) {
+            abstime.tv_sec = (time_t)(next_deadline / 1000000000ull);
+            abstime.tv_nsec = (long)(next_deadline % 1000000000ull);
+          } else {
+            uint64_t ns = next_deadline - now;
+            struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+            uint64_t cur_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+            uint64_t abs_ns = cur_ns + ns;
+            abstime.tv_sec = (time_t)(abs_ns / 1000000000ull);
+            abstime.tv_nsec = (long)(abs_ns % 1000000000ull);
+          }
+          int wait_rc = pthread_cond_timedwait(&W->cv, &S.mu, &abstime);
+          signalled_wake = W->wake_pending;
+          W->idle_until = 0;
+          W->wake_pending = 0;
+          timed_out = wait_rc == ETIMEDOUT;
+        }
         if (gof_stats_enabled_fast()) {
           if (signalled_wake) {
             GOF_WK(timed_signalled);
-          } else if (wait_rc == ETIMEDOUT) {
+          } else if (timed_out) {
             GOF_WK(timed_timeout);
             uint64_t woke = gof_now_ns();
             if (woke > next_deadline) gof_stats_note_late(woke - next_deadline);

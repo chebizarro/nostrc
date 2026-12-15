@@ -352,7 +352,7 @@ Retired fibers' counts are kept in their role until the next reset.
 | `sig_poller` | condvar signals sent by a poller to an idle target worker |
 | `poller_target_busy` | poller wakes whose target worker was running, so no signal was sent |
 | `sig_external`, `sig_worker`, `sig_inject`, `sig_sleepers`, `sig_all` | signals sent for external wakes, targeted worker-to-worker wakes (rebalance), inject wakes, new sleep deadlines, and broadcasts (`gof_sched_wake_all()`, last fiber exit) |
-| `sleepers_add`, `sleepers_redundant` | timed parks added to the sleep heap; those whose signal was skipped because every idle worker was already due to wake by that deadline (monotonic condvars only) |
+| `sleepers_add`, `sleepers_redundant` | timed parks added to the sleep heap; those whose signal was skipped because every idle worker was already due to wake by that deadline (precise idle waits only: Linux monotonic condvars, Darwin `GOF_IDLE_WAIT=kqueue`) |
 | `idle_timed`, `idle_untimed` | idle waits with and without a timer deadline |
 | `timed_timeout`, `timed_signalled`, `timed_spurious` | how timed idle waits ended (spurious: woken without a signal before the deadline) |
 | `untimed_signalled`, `untimed_spurious` | how untimed idle waits ended |
@@ -429,6 +429,29 @@ Set before `gof_init()` to configure the runtime. All have sensible defaults.
 | `GOF_REBALANCE_THRESHOLD` | `4` | Migrate when imbalance ≥ threshold (min 1) |
 | `GOF_REBALANCE_INTERVAL_MS` | `10` | Rebalance check interval in ms (min 1) |
 | `GOF_SCHED_STATS` | `0` | Placement and wake statistics (see above); `gof_sched_stats_set_enabled()` overrides it |
+| `GOF_IDLE_WAIT` | `condvar` | Darwin only, opt-in: `kqueue` makes each idle worker wait in its own kqueue (see below); ignored elsewhere |
+
+### Darwin idle wait (`GOF_IDLE_WAIT=kqueue`)
+
+By default an idle worker waits on its condition variable. macOS has no
+monotonic condvar clock, so a timed idle wait converts the deadline to a
+`CLOCK_REALTIME` time, and Darwin runs those waits about half the wait late
+(about 500 µs at 1 ms). Because the worker may wake that late,
+`sleepers_add` must signal an idle worker on every timed park, which wakes
+it for nothing about once per park. With `GOF_IDLE_WAIT=kqueue` (opt-in,
+nostrc-u19cz.21), each worker idles in its own kqueue instead:
+
+- the wake source is an `EVFILT_USER` event. A notification latches, so one
+  sent after the worker's final idle check and before it blocks is not lost;
+- the deadline is a one-shot `EVFILT_TIMER` with `NOTE_NSECONDS |
+  NOTE_CRITICAL` on the monotonic deadline (about 25 µs late at 1 ms), with
+  no `CLOCK_REALTIME` conversion;
+- because idle workers now wake on time, a timed park whose deadline is no
+  earlier than every idle worker's skips the signal, as on Linux. A deadline
+  earlier than some idle workers' notifies each of them, not just one.
+
+If a kqueue can't be created at scheduler init, the workers keep their
+condvars. Other platforms ignore the variable.
 
 ### CMake options
 

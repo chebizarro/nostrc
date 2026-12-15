@@ -194,6 +194,28 @@ void     gof_introspect_foreach(void (*fn)(gof_fiber *f, void *user), void *user
 void     gof_name_thread(const char *prefix, int index);
 int      gof_sched_nworkers(void);
 
+#if defined(__APPLE__)
+/* Darwin per-worker idle wait (idle_kqueue.c; GOF_IDLE_WAIT=kqueue,
+ * nostrc-u19cz.21): a kqueue with a latched EVFILT_USER wake source and a
+ * one-shot NOTE_CRITICAL deadline timer. Only the owning worker waits on or
+ * re-arms it; any thread may trigger it. */
+typedef struct {
+  int kq;
+  int timer_armed; /* owner only: the deadline timer may still be queued */
+} gof_idle_kq;
+enum { GOF_IDLE_KQ_WOKEN = 1, GOF_IDLE_KQ_EXPIRED = 2 };
+int  gof_idle_kq_open(gof_idle_kq *q);
+void gof_idle_kq_trigger(gof_idle_kq *q);
+/* Block until the wake source fires or timeout_ns passes (0: untimed);
+ * returns GOF_IDLE_KQ_* bits (0: spurious). */
+int  gof_idle_kq_wait(gof_idle_kq *q, uint64_t timeout_ns);
+/* Retrieve a trigger that latched after the last wait returned. */
+void gof_idle_kq_consume(gof_idle_kq *q);
+/* Test seam (weak no-op): on the worker, after it dropped S.mu for a kqueue
+ * idle wait and before it blocks. */
+void gof_sched_idle_seam(int worker, int timed);
+#endif
+
 /* Background mode: externally callable worker loop for pthread_create */
 void *gof_worker_main_external(void *arg);
 
