@@ -161,6 +161,13 @@ class WakeBracketTest(unittest.TestCase):
         self.assertEqual(result['wakes_per_window_histogram'], {'2': 2})
         self.assertEqual(result['unbracketed_wakes'], 1)
 
+    def test_perf_7_tracepoint_format(self):
+        script = ("         swapper       0 [003] 45996.946074386: sched:sched_wakeup: gof-poll0:11 [120] CPU:003\n"
+                  "         swapper       0 [007] 45996.946154928: sched:sched_wakeup: gof-w0:12 [120] CPU:007\n"
+                  "         swapper       0 [004] 45998.296003407: sched:sched_wakeup: gof_bench_wake_:13 [120] CPU:004\n")
+        self.assertEqual(wakeup_events(script, {11: 'gof-poll0', 12: 'gof-w0'}),
+                         [(45996946074386, 11), (45996946154928, 12)])
+
     def test_counters_per_readiness(self):
         run = {'rounds': 10, 'sched_stats': {'wakes': {'poll_returns': 10, 'sig_poller': 10, 'sig_all': 0,
                                                        'enq_poller': 10, 'poller_target_busy': 0}}}

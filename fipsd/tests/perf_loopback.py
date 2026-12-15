@@ -457,7 +457,9 @@ transports:
 
 
 # One kernel sched_wakeup in `perf script --ns` output: timestamp, target comm, target pid.
-WAKEUP = re.compile(r'\s(\d+)\.(\d{9}):\s+sched:sched_wakeup:.*?comm=(\S+) pid=(\d+)')
+# perf script prints the tracepoint as 'comm=X pid=N prio=P target_cpu=C'
+# (older libtraceevent) or 'X:N [P] CPU:C' (perf 6.x/7.x).
+WAKEUP = re.compile(r'\s(\d+)\.(\d{9}):\s+sched:sched_wakeup:\s+(?:.*?comm=(\S+) pid=(\d+)|(\S+):(\d+) \[)')
 
 
 def wakeup_events(script, tids):
@@ -465,8 +467,9 @@ def wakeup_events(script, tids):
     events = []
     for line in script.splitlines():
         match = WAKEUP.search(line)
-        if match and int(match.group(4)) in tids:
-            events.append((int(match.group(1)) * 1000000000 + int(match.group(2)), int(match.group(4))))
+        tid = match and int(match.group(4) or match.group(6))
+        if tid in tids:
+            events.append((int(match.group(1)) * 1000000000 + int(match.group(2)), tid))
     return sorted(events)
 
 
