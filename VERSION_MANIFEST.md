@@ -1,3 +1,5 @@
+Wave 40 P-perf (`nostrc-1uyih`): no version bumps, documentation only. A dispatcher-turn clock for batch-tolerant dataplane `hs_now()` sites was measured in 12 alternating locked 100 Mbit/s pairs per platform. It showed no CPU-per-datagram improvement on either macOS or Linux, and a worse Linux loss tail, so it was not retained. The numbers and per-site analysis are in `fipsd/docs/perf.md` (Wave 40).
+
 Wave 39 `nostrc-lv8g1`: PATCH-class fix folds into unreleased libnostr 2.5.3. The WebSocket owner closes retired sockets directly between service calls, so a pending upgrade cannot overwrite a queued asynchronous kill and leave an ownerless socket alive. No public API, ABI, or Nostr wire change.
 
 Wave 39 `nostrc-eymbm`: no version bumps. Windows CTest registrations in NIP-05, NIP-11, NIP-46, and NIP-47 can locate the build-tree JSON DLL without changing the invoking shell PATH or installed artifacts.
