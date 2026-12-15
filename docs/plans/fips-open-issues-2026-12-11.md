@@ -384,3 +384,36 @@ work can go to Codex.
   - macOS: ASan 321/321 and TSan 321/321 (0 warnings in our code; nsync's deprecations only), `fips-diff` 18/18, the repeat set ×10 (ASan 108/108; TSan halves 47/47 and 61/61, with 0 TSan reports), soak passed (662 s).
   - Linux: GCC `-Werror` 316/316 with 0 warnings, the set ×20 (98/98), privileged netns interop passed.
   - Windows ARM64: 0 warnings with a private libsoup 3.8.2, 206/206, ustack/FipsNode/IPv6/TCP/UDP/netmon/stats/Nostr/farewell/connect ×30 (63/63).
+
+**Wave 40 (merged at 7f84d428a):**
+- **Userspace TCP stack:**
+  - `7axc8`: a graceful stop that races an application half-close now sends the FIN instead of a RST.
+    - The quiesce check sampled `FIONREAD`, which can't see the end of stream. It now takes one sample that does: a non-blocking peek on POSIX, or `FIONREAD` plus a zero-timeout `select` on Windows.
+    - On a loopback-TCP pair it first samples what the application end hasn't had acknowledged yet (`SIOCOUTQ`, `TCP_CONNECTION_INFO`, `SIO_TCP_INFO`), with the same ordering argument as ip5iq.
+    - New tests: `FipsdUstackStopHalfClose{,LoopbackTcp}Test` and `FipsdUstackStopUnsentLoopbackTcpTest`.
+  - `99vl0`: the RTT estimator locked out in two ways. Every retransmission wiped all send times, and a full 32-entry timing ring dropped its oldest entry, which is the next one to be ACKed. Late ACKs therefore never raised SRTT, and every silence drew a needless tail-loss probe.
+    - Now only an ACK covering resent data gives no sample (Karn by sequence range), and the ring keeps its oldest entries.
+    - New test: `FipsdUstackLateAckTest`, where probes went from 14 to 0–1. `FipsdUstackTest`'s limit is unchanged.
+- **Node:**
+  - `ulogl`: `session_send` and `hs_session_tick` each built a 33 KB `session_ext` on the dispatcher stack just to ask whether a destination has coordinates. A new `dest_known()` makes no copy, cutting the frames (TSan Debug) from 36,176 to 288 bytes and from 36,352 to 448.
+    - `session.c` is now under `-Wframe-larger-than=16384`.
+    - `FipsdNodeStackBudgetTest` gained send-path legs. The peak dispatcher stack is now 47,232 bytes under ASan and 28,336 under TSan.
+  - `jck95`: a control `disconnect` with no peer record answers `peer not found: <npub>` and leaves the dial running, as upstream does. Npub errors use upstream's exact wording, checked against upstream's own parser on 60,056 generated inputs. libfipsnode's `peer_remove` isn't affected.
+  - `l0blp`: handlers take an optional `published` channel, pulsed after every snapshot, so `nt_await_converged` is complete on events in every build. New test: `FipsdNodeConvergedWakeTest`.
+- **Nostr rendezvous:**
+  - `frbjo`: before a local CONNECT, the traversal actor asks the dispatcher, in order behind the handoff, whether the peer already has a link or a pending leg. A live advert no longer replaces a handed-off session still running IK. Upstream's reconcile skips peers that are already connecting too.
+  - `ka1el`: CONNECT is now answered by event id, so a queued CONNECT no longer marks the advert delivered.
+    - A decline because the node is busy, or an accepted HANDOFF whose IK leg ends unlinked, arms a one-shot dispatcher watch.
+    - The watch sends RECONSIDER, and the actor re-offers the cached advert only if the event id still matches and the advert is unexpired and out of cooldown.
+    - No timers are involved. New tests: `FipsdNostrTraversal_handoff` and `_handoff_failed`.
+  - `q9vyo`: a pre-existing product race. The relay delivers an injected event to every open REQ, so a copy of a traversal offer arriving on an advert REQ could overtake the armed offer on the traversal REQ. Each subscription handle now accepts only its own REQ's kind. Under 8 CPU spinners on Linux, base failed every round; the fix passed 90/90. New test: `stray_signal`.
+- **Performance, `1uyih`:** measured, not kept.
+  - Clock reads are now 5% of busy samples on macOS, mostly libgo's idle wait, and about 0.35% on Linux.
+  - A batch "now" per dispatcher pass, over 12 alternating locked pairs per platform, didn't improve CPU per datagram, so the code was reverted.
+  - The numbers and the per-call-site reasoning are in `fipsd/docs/perf.md`. The remaining Darwin idle-wait cost is tracked under `u19cz.21`.
+- **Found at integration:** only the usual `VERSION_MANIFEST.md` conflicts. The first E-nostr agent's steer couldn't be delivered, so a fresh session finished ka1el and q9vyo in the same worktree.
+- **New beads:** `891h5`, `jvrl9`, `om0oq` (P4) and `hxa8e`.
+- **Integrated gates:**
+  - macOS: ASan 328/328 and TSan 328/328 (0 warnings in our code), `fips-diff` 18/18, the repeat set ×10 (ASan 115/115; TSan halves 51/51 and 64/64, with 0 TSan reports), soak passed (657 s).
+  - Linux: GCC `-Werror` 323/323 with 0 warnings, the set ×20 (104/104), privileged netns interop passed.
+  - Windows ARM64: 0 warnings with a private libsoup 3.8.2, 213/213, ustack/FipsNode/IPv6/TCP/UDP/netmon/stats/Nostr/farewell/connect ×30 (69/69).
