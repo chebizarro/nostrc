@@ -13,7 +13,8 @@ void fipsd_traversal_io_destroy(fipsd_traversal_io *);
  * it came from, or NULL (an open-discovery advert, which the peering overlay
  * answers). With an event id the actor answers it through
  * fipsd_nostr_runtime_overlay_result: accepted once a traversal is under way;
- * declined otherwise, and when declined for a pending IK leg the advert is
+ * declined otherwise. When declined for a pending IK leg, or when the
+ * accepted traversal's own handed-off IK leg fails, the advert is
  * reconsidered (fipsd_nostr_runtime_reconsider) once that leg ends unlinked.
  * True only means queued, not that the advert was delivered. */
 bool fipsd_traversal_io_connect(fipsd_traversal_io *, const char *key, bool open_advert, const char *event_id);

@@ -35,6 +35,7 @@ typedef struct {
     size_t limit; /* REOFFER */
     uintptr_t connection;
     bool live, success, mismatch;
+    bool failed_handoff; /* RECONSIDER */
     NostrEvent *event;
     char peer[65], event_id[65], reason[FIPSD_NOSTR_REASON_MAX + 1];
     fipsd_nostr_traversal *signal;
@@ -990,6 +991,12 @@ static void send_signal(fipsd_nostr_runtime *r, message *m)
     if (s && !accepted) { free(s->offer); *s = (session_slot){0}; awaiting(r); }
     if (r->driver.signal_result) r->driver.signal_result(r->driver.user, p->session_id, accepted, m->kind == RESEND);
 }
+static void record_failure(fipsd_nostr_runtime *r, const char *key)
+{
+    fipsd_nostr_failure_decision decision = fipsd_nostr_failure_record(&r->failures, key, wall());
+    if (decision.warn) FIPSD_WARN("nostr", "peer traversal failed; streak=%u", decision.streak);
+    if (decision.crossed_threshold) start_query(r, key, false);
+}
 static void process(fipsd_nostr_runtime *r, message *m)
 {
     if (m->query) {
@@ -1141,14 +1148,19 @@ static void process(fipsd_nostr_runtime *r, message *m)
         if (r->startup_sweep.done) catchup(r, false, m->limit);
         break;
     case RECONSIDER: {
-        /* nostrc-ka1el: the traversal actor declined this held advert while
-         * an IK leg toward its author was pending, and that leg has ended
-         * with no link. Offer it again only while it is still the cached,
-         * undelivered, unexpired advert of a held author out of cooldown; a
-         * newer advert was offered on its own arrival. */
+        /* nostrc-ka1el: an IK leg toward this held author ended with no link,
+         * after the traversal actor declined this advert because the leg was
+         * pending, or after the advert's own traversal handed off that leg.
+         * The handoff counted as a success; its IK failure is a traversal
+         * failure, so a peer that never authenticates reaches the streak's
+         * cooldown rather than retrying without bound. Then offer the advert
+         * again only while it is still the author's cached, unexpired one and
+         * the author is held and out of cooldown; a newer advert was offered
+         * on its own arrival. */
+        if (m->failed_handoff) record_failure(r, m->peer);
         peer_slot *p = peer(r, m->peer, false);
         const fipsd_nostr_failure *failure = p ? fipsd_nostr_failure_get(&r->failures, p->key) : NULL;
-        if (p && p->configured && p->advert && !p->delivered && !strcmp(p->id, m->event_id) &&
+        if (p && p->configured && p->advert && !strcmp(p->id, m->event_id) &&
             p->expires > wall() && !r->disabled && r->driver.dial_candidate &&
             (!failure || failure->cooldown_ms <= wall())) {
             FIPSD_DEBUG("nostr", "advert from %.16s: IK leg ended unlinked, cached advert reconsidered", p->key);
@@ -1165,11 +1177,7 @@ static void process(fipsd_nostr_runtime *r, message *m)
         if (m->success) fipsd_nostr_failure_success(&r->failures, m->peer, wall());
         else if (m->mismatch) fipsd_nostr_failure_mismatch(&r->failures, m->peer, wall(),
             r->mismatch_ms);
-        else {
-            fipsd_nostr_failure_decision decision = fipsd_nostr_failure_record(&r->failures, m->peer, wall());
-            if (decision.warn) FIPSD_WARN("nostr", "peer traversal failed; streak=%u", decision.streak);
-            if (decision.crossed_threshold) start_query(r, m->peer, false);
-        }
+        else record_failure(r, m->peer);
         break;
     }
 }
@@ -1511,11 +1519,11 @@ bool fipsd_nostr_runtime_overlay_result(fipsd_nostr_runtime *r, const char *key,
     if (m) { memcpy(m->event_id, event_id, 65); m->success = accepted; snprintf(m->reason, sizeof m->reason, "%s", reason ? reason : ""); }
     return command(r, m);
 }
-bool fipsd_nostr_runtime_reconsider(fipsd_nostr_runtime *r, const char *key, const char *event_id)
+bool fipsd_nostr_runtime_reconsider(fipsd_nostr_runtime *r, const char *key, const char *event_id, bool failed_handoff)
 {
     if (!key_valid(event_id)) return false;
     message *m = peer_command(RECONSIDER, key);
-    if (m) memcpy(m->event_id, event_id, 65);
+    if (m) { memcpy(m->event_id, event_id, 65); m->failed_handoff = failed_handoff; }
     return command(r, m);
 }
 bool fipsd_nostr_runtime_reoffer(fipsd_nostr_runtime *r, size_t limit)

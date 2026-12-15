@@ -382,7 +382,12 @@ static void handshake_failed(node *n)
         if (k == FIPSD_NOTICE_HANDSHAKE_FAILED) return;
     }
 }
-static void handoff(void)
+/* refresh: a newer advert arrives while the handed-off IK leg is pending and
+ * is declined (frbjo, ka1el). Without it, the accepted traversal's own advert
+ * is the only one (the ka1el follow-up). Either way, after the real IK
+ * deadline retires both legs, nothing new arrives, and the cached advert
+ * must be reconsidered, supersede the lingering session and link. */
+static void handoff(bool refresh)
 {
     fixture *f = fixture_start();
     stun_fixture server; stun_fixture_start(&server, 0, false);
@@ -420,15 +425,18 @@ static void handoff(void)
     /* Both traversal actors handed off and neither node can authenticate.
      * The normal signed live-advert path must reach CONNECT, but the actor
      * must decline it rather than supersede and queue a second offer. */
-    inject_refresh(f, b, server.url);
-    assert((uintptr_t)receive(decisions) == SKIPPED_CONNECT);
-    void *extra = NULL;
-    assert(go_channel_try_receive(nodes[0].published, &extra) != 0);
+    if (refresh) {
+        inject_refresh(f, b, server.url);
+        assert((uintptr_t)receive(decisions) == SKIPPED_CONNECT);
+        void *extra = NULL;
+        assert(go_channel_try_receive(nodes[0].published, &extra) != 0);
+    }
 
     /* IK's own deadline retires both legs; only then may FMP pass, so no
      * old leg can link. nostrc-ka1el: no newer advert and no offer follows.
-     * The end of the leg alone must bring back the advert the actor declined
-     * above, still the cached one, supersede the lingering session and link. */
+     * The end of the leg alone must bring back the cached advert (the one
+     * declined above, or the accepted one whose IK failed), supersede the
+     * lingering session and link. */
     for (unsigned i = 0; i < 2; ++i) handshake_failed(&nodes[i]);
     for (unsigned i = 0; i < 2; ++i) atomic_store(&gates[i].muted, false);
     /* While undelivered, the same advert may be offered again (a catch-up
@@ -449,7 +457,8 @@ static void handoff(void)
     }
     fipsd_log_set_default(NULL); fipsd_log_destroy(log); go_channel_unref(decisions);
     stun_fixture_stop(&server); fixture_destroy(f);
-    puts("live advert during handed-off IK: no second offer; after real IK failure the same cached advert: traversal and link up");
+    puts(refresh ? "live advert during handed-off IK: no second offer; after real IK failure the same cached advert: traversal and link up"
+                 : "accepted traversal's IK failed: its cached advert reconsidered without a newer advert or offer: traversal and link up");
 }
 typedef struct { GoChannel *live, *signals; } signal_observer;
 static void signal_ready(void *arg, const char *url, bool ready, const char *reason)
@@ -534,6 +543,7 @@ int main(int argc,char **argv)
     (void)fipsd_test_tmpdir(NULL);assert(sodium_init()>=0);assert(argc==2);
     if(!strcmp(argv[1],"codecs"))codecs();else if(!strcmp(argv[1],"states"))states();
     else if(!strcmp(argv[1],"stun"))stun_io();else if(!strcmp(argv[1],"traverse"))traverse();
-    else if(!strcmp(argv[1],"guards"))guards();else if(!strcmp(argv[1],"handoff"))handoff();else abort();
+    else if(!strcmp(argv[1],"guards"))guards();else if(!strcmp(argv[1],"handoff"))handoff(true);
+    else if(!strcmp(argv[1],"handoff_failed"))handoff(false);else abort();
     return 0;
 }

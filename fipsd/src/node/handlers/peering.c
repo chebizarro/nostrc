@@ -433,8 +433,9 @@ void hs_peering_reoffer(handlers *h)
     if (room && p->reoffer.reoffer(p->reoffer.user, room)) p->reoffer_wanted = false;
 }
 
-/* nostrc-ka1el. A held advert's traversal declined because an IK leg toward
- * its author was pending is not lost when that leg fails: the watch kept
+/* nostrc-ka1el. A held advert is not lost when the IK leg toward its author
+ * fails: neither one whose traversal was declined because that leg was
+ * pending, nor the one whose own handed-off tuple the leg was. The watch kept
  * here, one per peer and at most one per leg (peer_capacity), hands the
  * advert's event back to its source on the first pass that finds the peer
  * with neither leg nor link. Only a leg holds a watch, so a peer with a link
@@ -455,8 +456,10 @@ bool hs_peering_traversal_idle(handlers *h, const fips_peer_identity *peer, cons
         FIPSD_WARN(HMOD, "traversal idle watch table full; a declined advert waits for its next delivery");
         return false;
     }
+    bool handed_off = slot->used && slot->watch.handed_off;
     if (!slot->used) ++p->idle_used;
     *slot = (struct hs_idle_watch){.used = true, .peer = *peer, .watch = *watch};
+    slot->watch.handed_off |= handed_off;
     return false;
 }
 void hs_peering_idle(handlers *h)
@@ -467,7 +470,8 @@ void hs_peering_idle(handlers *h)
         if (!w->used || (!hs_rec_find(h, &w->peer.node_addr) && hs_dial_pending(h, &w->peer.node_addr))) continue;
         /* A link came up: nothing to reconsider. Unlinked with no leg: the
          * attempt ended; a refused enqueue tries again on a later pass. */
-        if (!hs_rec_find(h, &w->peer.node_addr) && !w->watch.idle(w->watch.user, &w->peer, w->watch.event_id)) continue;
+        if (!hs_rec_find(h, &w->peer.node_addr) &&
+            !w->watch.idle(w->watch.user, &w->peer, w->watch.event_id, w->watch.handed_off)) continue;
         *w = (struct hs_idle_watch){0};
         --p->idle_used;
     }
