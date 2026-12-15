@@ -101,6 +101,7 @@ bool hs_poll(handlers *h, fips_instant now)
         do h->next_tick = fips_deadline(h->next_tick, fips_duration_from_millis(h->cfg.tick_ms));
         while (now.ops->compare(now, h->next_tick) >= 0);
     }
+    hs_peering_idle(h); /* after this pass's leg expiries */
     if (h->dirty && hs_until_ms(h->publish_allowed, now) == 0) {
         hs_publish(h, now);
         h->publish_allowed = fips_deadline(now, fips_duration_from_millis(FIPSD_PUBLISH_MIN_INTERVAL_MS));

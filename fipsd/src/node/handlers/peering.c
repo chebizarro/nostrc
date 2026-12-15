@@ -67,8 +67,9 @@ bool hs_peering_init(handlers *h)
     p->legs = calloc(cap, sizeof *p->legs);
     p->action_capacity = cap + FIPSD_PEERING_RETRY_PER_TICK + open;
     p->actions = calloc(p->action_capacity, sizeof *p->actions);
+    p->idle = calloc(cap, sizeof *p->idle);
     if (!p->entries || !p->peers || (open && !p->overlay) || !p->connected || !p->connecting || !p->barred ||
-        !p->legs || !p->actions) return false;
+        !p->legs || !p->actions || !p->idle) return false;
     fipsd_peering_init(&p->core, p->entries, p->capacity);
     policy.peers = p->peers;
     p->policy = policy;
@@ -79,7 +80,7 @@ void hs_peering_free(handlers *h)
 {
     hs_peering *p = &h->peering;
     free(p->entries); free(p->peers); free(p->overlay); free(p->connected); free(p->connecting);
-    free(p->barred); free(p->legs); free(p->actions);
+    free(p->barred); free(p->legs); free(p->actions); free(p->idle);
     *p = (hs_peering){0};
 }
 
@@ -171,7 +172,7 @@ static hs_overlay_slot *overlay_find(handlers *h, const fips_node_addr *peer)
         if (p->overlay[i].used && !memcmp(p->overlay[i].identity.node_addr.bytes, peer->bytes, 16)) return &p->overlay[i];
     return NULL;
 }
-static bool leg_toward(const handlers *h, const fips_node_addr *peer)
+bool hs_dial_pending(const handlers *h, const fips_node_addr *peer)
 {
     for (size_t i = 0; i < h->cfg.peer_capacity; ++i)
         if (h->legs[i].used && !memcmp(h->legs[i].expected.node_addr.bytes, peer->bytes, 16)) return true;
@@ -184,7 +185,7 @@ static hs_overlay_slot *overlay_slot(handlers *h, const fips_node_addr *peer)
     hs_overlay_slot *s = overlay_find(h, peer);
     for (size_t i = 0; i < p->overlay_capacity && !s; ++i) {
         hs_overlay_slot *o = &p->overlay[i];
-        if (o->used && (fipsd_peering_find(&p->core, &o->identity.node_addr) || leg_toward(h, &o->identity.node_addr)))
+        if (o->used && (fipsd_peering_find(&p->core, &o->identity.node_addr) || hs_dial_pending(h, &o->identity.node_addr)))
             continue;
         s = o;
     }
@@ -200,7 +201,7 @@ static void connect(handlers *h, const fipsd_peering_action *a, size_t *traversa
     const fips_node_addr *peer = &a->candidate.peer;
     if (a->source == FIPSD_PEERING_OPEN_ADVERT) {
         const hs_overlay_slot *s = overlay_find(h, peer);
-        if (!s || hs_rec_find(h, peer) || leg_toward(h, peer)) return;
+        if (!s || hs_rec_find(h, peer) || hs_dial_pending(h, peer)) return;
         for (size_t i = 0; i < s->count; ++i) {
             const fipsd_node_overlay_endpoint *to = &s->to[i];
             if (to->traverse) {
@@ -355,7 +356,7 @@ static size_t overlay_room(handlers *h)
     for (size_t i = 0; i < p->overlay_capacity; ++i) {
         const hs_overlay_slot *o = &p->overlay[i];
         store += !o->used || (!fipsd_peering_find(&p->core, &o->identity.node_addr) &&
-            !leg_toward(h, &o->identity.node_addr));
+            !hs_dial_pending(h, &o->identity.node_addr));
     }
     fipsd_peering_budget b = budget(h);
     size_t room = p->policy.open_max_pending > open ? p->policy.open_max_pending - open : 0;
@@ -430,4 +431,48 @@ void hs_peering_reoffer(handlers *h)
     if (!p->reoffer_wanted || p->gate != FIPSD_PEERING_RECONCILING) return;
     size_t room = overlay_room(h);
     if (room && p->reoffer.reoffer(p->reoffer.user, room)) p->reoffer_wanted = false;
+}
+
+/* nostrc-ka1el. A held advert is not lost when the IK leg toward its author
+ * fails: neither one whose traversal was declined because that leg was
+ * pending, nor the one whose own handed-off tuple the leg was. The watch kept
+ * here, one per peer and at most one per leg (peer_capacity), hands the
+ * advert's event back to its source on the first pass that finds the peer
+ * with neither leg nor link. Only a leg holds a watch, so a peer with a link
+ * is answered busy with none kept. */
+bool hs_peering_traversal_idle(handlers *h, const fips_peer_identity *peer, const fipsd_node_idle_watch *watch)
+{
+    if (hs_rec_find(h, &peer->node_addr)) return false;
+    if (!hs_dial_pending(h, &peer->node_addr)) return true;
+    hs_peering *p = &h->peering;
+    if (!watch || !watch->idle || !p->idle) return false;
+    struct hs_idle_watch *slot = NULL;
+    for (size_t i = 0; i < h->cfg.peer_capacity; ++i) {
+        struct hs_idle_watch *w = &p->idle[i];
+        if (w->used && !memcmp(w->peer.node_addr.bytes, peer->node_addr.bytes, 16)) { slot = w; break; }
+        if (!w->used && !slot) slot = w;
+    }
+    if (!slot) {
+        FIPSD_WARN(HMOD, "traversal idle watch table full; a declined advert waits for its next delivery");
+        return false;
+    }
+    bool handed_off = slot->used && slot->watch.handed_off;
+    if (!slot->used) ++p->idle_used;
+    *slot = (struct hs_idle_watch){.used = true, .peer = *peer, .watch = *watch};
+    slot->watch.handed_off |= handed_off;
+    return false;
+}
+void hs_peering_idle(handlers *h)
+{
+    hs_peering *p = &h->peering;
+    for (size_t i = 0; p->idle_used && i < h->cfg.peer_capacity; ++i) {
+        struct hs_idle_watch *w = &p->idle[i];
+        if (!w->used || (!hs_rec_find(h, &w->peer.node_addr) && hs_dial_pending(h, &w->peer.node_addr))) continue;
+        /* A link came up: nothing to reconsider. Unlinked with no leg: the
+         * attempt ended; a refused enqueue tries again on a later pass. */
+        if (!hs_rec_find(h, &w->peer.node_addr) &&
+            !w->watch.idle(w->watch.user, &w->peer, w->watch.event_id, w->watch.handed_off)) continue;
+        *w = (struct hs_idle_watch){0};
+        --p->idle_used;
+    }
 }

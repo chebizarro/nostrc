@@ -213,6 +213,10 @@ typedef struct hs_peering {
     uint64_t startup_max_age_secs;   /* node.rendezvous.nostr.startup_sweep_max_age_secs */
     bool reoffer_wanted;             /* a refusal asked for room again */
     fipsd_node_overlay_feedback reoffer;
+    /* Declined traversals waiting for their peer's pending leg to end
+     * (fipsd_node_handlers_traversal_idle, nostrc-ka1el): peer_capacity. */
+    struct hs_idle_watch { bool used; fips_peer_identity peer; fipsd_node_idle_watch watch; } *idle;
+    size_t idle_used;
 } hs_peering;
 typedef struct probe_job {
     bool used;
@@ -242,9 +246,10 @@ typedef enum handler_command_kind {
     HCMD_CONNECT, HCMD_DISCONNECT, HCMD_SEND, HCMD_LEARN_IDENTITY, HCMD_DIAL_CONFIGURED,
     HCMD_PATH_INTAKE, HCMD_OVERLAY_ADVERT,
     HCMD_CONTROL, /* live control command with a shared execution ticket */
-    HCMD_PEER_CONNECT /* libfipsnode's connect: params and a ticket, answered with its outcome */
+    HCMD_PEER_CONNECT, /* libfipsnode's connect: params and a ticket, answered with its outcome */
+    HCMD_TRAVERSAL_IDLE /* read-only, ordered behind any queued IK dial */
 } handler_command_kind;
-/* Shared by a queued HCMD_CONTROL and its waiting connection fiber (handlers.c).
+/* Shared by a queued handler command and its waiting fiber (handlers.c).
  * The dispatcher claims it before any state mutation; the waiter abandons it at
  * its execution deadline or shutdown. The ticket owns the JSON reply. */
 typedef struct hs_control_ticket hs_control_ticket;
@@ -261,9 +266,10 @@ typedef struct handler_command {
     uint64_t created_at_secs; /* HCMD_OVERLAY_ADVERT; endpoints in payload */
     bool sweep;
     fipsd_node_overlay_feedback feedback;
+    fipsd_node_idle_watch idle; /* HCMD_TRAVERSAL_IDLE; idle NULL: none */
     char name[32];
     json_t *params;
-    hs_control_ticket *ticket; /* HCMD_CONTROL, HCMD_PEER_CONNECT: one of the ticket's two references */
+    hs_control_ticket *ticket; /* one of the ticket's two references, when present */
     size_t len;
     uint8_t payload[];
 } handler_command;
@@ -419,6 +425,7 @@ struct fipsd_node_handlers {
 
 /* settle/maps.c */
 peer_rec *hs_rec_find(handlers *h, const fips_node_addr *addr);
+bool hs_dial_pending(const handlers *h, const fips_node_addr *peer);
 peer_rec *hs_rec_by_peer(handlers *h, const fipsd_active_peer *peer);
 peer_rec *hs_rec_alloc(handlers *h, fipsd_active_peer *peer);
 void hs_rec_free(handlers *h, peer_rec *rec);
@@ -500,6 +507,11 @@ void hs_peering_barred(handlers *h, const fips_node_addr *peer);
 void hs_peering_overlay(handlers *h, const fips_peer_identity *peer, uint64_t created_at_secs, bool sweep,
     const fipsd_node_overlay_endpoint *to, size_t count, const fipsd_node_overlay_feedback *feedback);
 void hs_peering_reoffer(handlers *h);
+/* HCMD_TRAVERSAL_IDLE's read: whether the peer has neither link nor pending
+ * leg; when only its leg is pending, keeps `watch` for hs_peering_idle. */
+bool hs_peering_traversal_idle(handlers *h, const fips_peer_identity *peer, const fipsd_node_idle_watch *watch);
+/* Each dispatcher pass: run the kept watches whose peer went idle unlinked. */
+void hs_peering_idle(handlers *h);
 /* H1 eviction gate: candidate frames use the ordinary worker pool under a
  * clone of the candidate's keys, never the live link's; the result on the
  * dispatcher is the only place the incumbent is closed for a restart. */

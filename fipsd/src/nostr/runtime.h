@@ -62,11 +62,18 @@ GoChannel *fipsd_nostr_runtime_health_changed(fipsd_nostr_runtime *);
 bool fipsd_nostr_runtime_resend_signal(fipsd_nostr_runtime *, const char *, const fipsd_nostr_traversal *);
 bool fipsd_nostr_runtime_session_finished(fipsd_nostr_runtime *, const char *session_id);
 bool fipsd_nostr_runtime_peer_result(fipsd_nostr_runtime *, const char *pubkey_hex, bool success, bool mismatch);
-/* The node's answer to an open-discovery advert (fipsd_node_overlay_feedback):
- * only accepted marks the cached advert delivered. reoffer: the node's
- * overlay has room for limit more authors; offer undelivered adverts again. */
+/* The node's answer to an open-discovery advert (fipsd_node_overlay_feedback)
+ * or the traversal actor's to a held advert's NAT CONNECT, by event id: only
+ * accepted marks the cached advert delivered. reoffer: the node's overlay
+ * has room for limit more authors; offer undelivered adverts again.
+ * reconsider (nostrc-ka1el): an IK leg toward the author ended with no link,
+ * after the traversal actor declined event_id for it or, failed_handoff,
+ * after event_id's own traversal handed that leg off (then recorded as a
+ * traversal failure first). Offers that advert again if it is still the
+ * author's cached one. Nonblocking, any thread. */
 bool fipsd_nostr_runtime_overlay_result(fipsd_nostr_runtime *, const char *pubkey_hex, const char *event_id, bool accepted, const char *reason);
 bool fipsd_nostr_runtime_reoffer(fipsd_nostr_runtime *, size_t limit);
+bool fipsd_nostr_runtime_reconsider(fipsd_nostr_runtime *, const char *pubkey_hex, const char *event_id, bool failed_handoff);
 /* Pure B6 decision: failed/incomplete fetch, foreign/invalid result, cache full
  * => Skipped; successful empty => Evicted; <= cached => SameAdvert. */
 fipsd_nostr_refetch_outcome fipsd_nostr_refetch_decide(bool complete, bool any,

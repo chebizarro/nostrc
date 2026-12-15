@@ -64,15 +64,17 @@ static bool matches(json_t *filter, NostrEvent *e)
 static void deliver(client *c, const char *id, json_t *event)
 { send_frame(c, json_pack("[sso]", "EVENT", id, json_incref(event))); }
 static void eose(client *c, const char *id) { send_frame(c, json_pack("[ss]", "EOSE", id)); }
-static size_t broadcast(relay *r, json_t *event, bool hostile)
+/* Every open REQ (hostile), those whose filters match, or (stray) the rest. */
+typedef enum { TO_MATCHING, TO_ALL, TO_STRAY } audience;
+static size_t broadcast(relay *r, json_t *event, audience to)
 {
     NostrEvent *e = parse_event(event); size_t delivered = 0;
     for (guint i = 0; i < r->clients->len; ++i) {
         client *c = g_ptr_array_index(r->clients, i); const char *id; json_t *request;
         json_object_foreach(c->subscriptions, id, request) {
-            bool match = hostile;
+            bool match = false;
             for (size_t j = 2; !match && j < json_array_size(request); ++j) match = matches(json_array_get(request, j), e);
-            if (match) { deliver(c, id, event); ++delivered; }
+            if (to == TO_ALL || match == (to == TO_MATCHING)) { deliver(c, id, event); ++delivered; }
         }
     }
     nostr_event_free(e); return delivered;
@@ -133,7 +135,7 @@ static void message_received(SoupWebsocketConnection *socket, SoupWebsocketDataT
         }
         if (r->armed) {
             size_t *fanout = malloc(2 * sizeof *fanout); CHECK(fanout);
-            fanout[0] = broadcast(r, r->armed, false); fanout[1] = open;
+            fanout[0] = broadcast(r, r->armed, TO_MATCHING); fanout[1] = open;
             json_decref(r->armed); r->armed = NULL;
             CHECK(go_channel_try_send(r->req_fanout, fanout) == 0);
         }
@@ -155,7 +157,7 @@ static void message_received(SoupWebsocketConnection *socket, SoupWebsocketDataT
             accepted ? "" : scripted ? r->reject_reason : "blocked: test fixture"));
         if (accepted && !auth) {
             if (!nostr_kind_is_ephemeral(e->kind)) CHECK(json_array_append(r->events, object) == 0);
-            broadcast(r, object, false);
+            broadcast(r, object, TO_MATCHING);
         }
         nostr_event_free(e);
     } else CHECK(false);
@@ -237,8 +239,12 @@ static gboolean on_server(gpointer user)
             json_t *e = json_loads(q->json, 0, NULL); CHECK(e); NostrEvent *parsed = parse_event(e);
             CHECK(nostr_event_check_signature(parsed) == (q->op != SEED_FORGED)); nostr_event_free(parsed);
             CHECK(json_array_append(r->events, e) == 0);
-            if (q->op == INJECT) broadcast(r, e, true);
+            if (q->op == INJECT) broadcast(r, e, TO_ALL);
             json_decref(e); break;
+        }
+        case INJECT_MATCHING: case INJECT_STRAY: {
+            json_t *e = json_loads(q->json, 0, NULL); CHECK(e);
+            broadcast(r, e, q->op == INJECT_STRAY ? TO_STRAY : TO_MATCHING); json_decref(e); break;
         }
         case CLEAR: json_decref(r->events); r->events = json_array(); break;
         case REJECT_PUBLISH: r->reject_publish = true; break;

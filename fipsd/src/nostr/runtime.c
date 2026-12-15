@@ -25,7 +25,7 @@
 #define RELAY_MAX (FIPSD_NOSTR_RELAYS_MAX * 2u)
 #define RETRY_MAX_MS UINT64_C(300000)
 typedef enum { EVENT, EOSE, CLOSED, AUTH, DISCONNECTED, TRACK, REFETCH, SEND, FINISH, RESULT, LOCAL_READY, RESEND,
-    OVERLAY, REOFFER, UNTRACK } message_kind;
+    OVERLAY, REOFFER, UNTRACK, RECONSIDER } message_kind;
 typedef struct {
     message_kind kind;
     size_t relay;
@@ -35,6 +35,7 @@ typedef struct {
     size_t limit; /* REOFFER */
     uintptr_t connection;
     bool live, success, mismatch;
+    bool failed_handoff; /* RECONSIDER */
     NostrEvent *event;
     char peer[65], event_id[65], reason[FIPSD_NOSTR_REASON_MAX + 1];
     fipsd_nostr_traversal *signal;
@@ -47,6 +48,7 @@ typedef struct {
     NostrPoolSubscription *sub;
     size_t relay;
     uint64_t serial;
+    int kind; /* the one kind its REQ asks for */
 } sub_handle;
 typedef struct {
     char url[FIPSD_NOSTR_URL_MAX + 1];
@@ -248,7 +250,12 @@ static void subscription(NostrRelay *relay, const char *state, const char *reaso
 static void handle_event(NostrPoolSubscription *sub, NostrIncomingEvent *in, void *user)
 {
     (void)sub; sub_handle *h = user; fipsd_nostr_runtime *r = h->owner;
-    if (in->event->kind == NOSTR_KIND_FIPS_TRAVERSAL) {
+    /* A relay may send any event on any REQ; only the kind the REQ asked for
+     * is taken. Each REQ is delivered in wire order, but the pool drains one
+     * REQ after another, so a signal taken from an advert REQ would overtake
+     * an earlier one still queued on the traversal REQ (nostrc-q9vyo). */
+    if (in->event->kind != h->kind) { nostr_event_free(in->event); return; }
+    if (h->kind == NOSTR_KIND_FIPS_TRAVERSAL) {
         fipsd_signal_router_route(&r->router, in->event, mono(), wall()); return;
     }
     message *m = new_message(EVENT);
@@ -442,13 +449,13 @@ static NostrFilter *traversal_filter(fipsd_nostr_runtime *r)
 }
 /* Takes the filter. Unique=false: the signal router's replay set and the
  * advert cache dedupe by event.id, and refetches must see an unchanged advert. */
-static sub_handle *open_handle(fipsd_nostr_runtime *r, size_t relay, NostrFilter *f)
+static sub_handle *open_handle(fipsd_nostr_runtime *r, size_t relay, NostrFilter *f, int kind)
 {
     NostrFilters *fs = nostr_filters_new();
     if (!fs) { if (f) { nostr_filter_clear(f); free(f); } return NULL; }
     sub_handle *h = filter_add(fs, f) ? calloc(1, sizeof(*h)) : NULL;
     if (h) {
-        *h = (sub_handle){r, NULL, relay, ++r->handle_serial};
+        *h = (sub_handle){r, NULL, relay, ++r->handle_serial, kind};
         const char *url = r->relays[relay].url;
         h->sub = nostr_simple_pool_subscription_open(r->main_source.pool, &url, 1, fs, false, handle_event, handle_state, h);
         if (!h->sub) { free(h); h = NULL; }
@@ -495,8 +502,8 @@ static bool open_relay(fipsd_nostr_runtime *r, relay_slot *s)
 {
     size_t i = (size_t)(s - r->relays);
     s->traversal_eose = !s->signals; s->advert_eose = !s->adverts;
-    if (s->signals && !s->traversal && !(s->traversal = open_handle(r, i, traversal_filter(r)))) return false;
-    return !s->adverts || s->advert || (s->advert = open_handle(r, i, advert_filter(r, NULL, false)));
+    if (s->signals && !s->traversal && !(s->traversal = open_handle(r, i, traversal_filter(r), NOSTR_KIND_FIPS_TRAVERSAL))) return false;
+    return !s->adverts || s->advert || (s->advert = open_handle(r, i, advert_filter(r, NULL, false), NOSTR_KIND_FIPS_OVERLAY_ADVERT));
 }
 /* The held author set changed (coalesced TRACK/UNTRACKs). Each subscribed
  * advert relay gets a replacement REQ; the one it supersedes is CLOSEd at
@@ -522,8 +529,8 @@ static bool resubscribe_adverts(fipsd_nostr_runtime *r)
         int needed = (s->signals ? 1 : 0) + 2 + (query_open(r, i) ? 1 : 0);
         if (s->max_subs > 0 && s->max_subs < needed) {
             close_handle(&s->advert); s->advert_eose = false;
-            if (!(s->advert = open_handle(r, i, advert_filter(r, NULL, false)))) return false;
-        } else if (!(s->advert_next = open_handle(r, i, advert_filter(r, NULL, false)))) return false;
+            if (!(s->advert = open_handle(r, i, advert_filter(r, NULL, false), NOSTR_KIND_FIPS_OVERLAY_ADVERT))) return false;
+        } else if (!(s->advert_next = open_handle(r, i, advert_filter(r, NULL, false), NOSTR_KIND_FIPS_OVERLAY_ADVERT))) return false;
     }
     return true;
 }
@@ -990,6 +997,12 @@ static void send_signal(fipsd_nostr_runtime *r, message *m)
     if (s && !accepted) { free(s->offer); *s = (session_slot){0}; awaiting(r); }
     if (r->driver.signal_result) r->driver.signal_result(r->driver.user, p->session_id, accepted, m->kind == RESEND);
 }
+static void record_failure(fipsd_nostr_runtime *r, const char *key)
+{
+    fipsd_nostr_failure_decision decision = fipsd_nostr_failure_record(&r->failures, key, wall());
+    if (decision.warn) FIPSD_WARN("nostr", "peer traversal failed; streak=%u", decision.streak);
+    if (decision.crossed_threshold) start_query(r, key, false);
+}
 static void process(fipsd_nostr_runtime *r, message *m)
 {
     if (m->query) {
@@ -1140,6 +1153,27 @@ static void process(fipsd_nostr_runtime *r, message *m)
     case REOFFER:
         if (r->startup_sweep.done) catchup(r, false, m->limit);
         break;
+    case RECONSIDER: {
+        /* nostrc-ka1el: an IK leg toward this held author ended with no link,
+         * after the traversal actor declined this advert because the leg was
+         * pending, or after the advert's own traversal handed off that leg.
+         * The handoff counted as a success; its IK failure is a traversal
+         * failure, so a peer that never authenticates reaches the streak's
+         * cooldown rather than retrying without bound. Then offer the advert
+         * again only while it is still the author's cached, unexpired one and
+         * the author is held and out of cooldown; a newer advert was offered
+         * on its own arrival. */
+        if (m->failed_handoff) record_failure(r, m->peer);
+        peer_slot *p = peer(r, m->peer, false);
+        const fipsd_nostr_failure *failure = p ? fipsd_nostr_failure_get(&r->failures, p->key) : NULL;
+        if (p && p->configured && p->advert && !strcmp(p->id, m->event_id) &&
+            p->expires > wall() && !r->disabled && r->driver.dial_candidate &&
+            (!failure || failure->cooldown_ms <= wall())) {
+            FIPSD_DEBUG("nostr", "advert from %.16s: IK leg ended unlinked, cached advert reconsidered", p->key);
+            p->delivered = r->driver.dial_candidate(r->driver.user, p->key, p->advert, false);
+        }
+        break;
+    }
     case FINISH: {
         session_slot *q = find_session(r->sessions, r->session_cap, m->reason); if (q) q->active = false;
         q = find_session(r->outgoing, r->outgoing_cap, m->reason); if (q) { free(q->offer); *q = (session_slot){0}; }
@@ -1149,11 +1183,7 @@ static void process(fipsd_nostr_runtime *r, message *m)
         if (m->success) fipsd_nostr_failure_success(&r->failures, m->peer, wall());
         else if (m->mismatch) fipsd_nostr_failure_mismatch(&r->failures, m->peer, wall(),
             r->mismatch_ms);
-        else {
-            fipsd_nostr_failure_decision decision = fipsd_nostr_failure_record(&r->failures, m->peer, wall());
-            if (decision.warn) FIPSD_WARN("nostr", "peer traversal failed; streak=%u", decision.streak);
-            if (decision.crossed_threshold) start_query(r, m->peer, false);
-        }
+        else record_failure(r, m->peer);
         break;
     }
 }
@@ -1493,6 +1523,13 @@ bool fipsd_nostr_runtime_overlay_result(fipsd_nostr_runtime *r, const char *key,
     if (!key_valid(event_id)) return false;
     message *m = peer_command(OVERLAY, key);
     if (m) { memcpy(m->event_id, event_id, 65); m->success = accepted; snprintf(m->reason, sizeof m->reason, "%s", reason ? reason : ""); }
+    return command(r, m);
+}
+bool fipsd_nostr_runtime_reconsider(fipsd_nostr_runtime *r, const char *key, const char *event_id, bool failed_handoff)
+{
+    if (!key_valid(event_id)) return false;
+    message *m = peer_command(RECONSIDER, key);
+    if (m) { memcpy(m->event_id, event_id, 65); m->failed_handoff = failed_handoff; }
     return command(r, m);
 }
 bool fipsd_nostr_runtime_reoffer(fipsd_nostr_runtime *r, size_t limit)

@@ -41,6 +41,7 @@ typedef struct udp_path {
 typedef struct {
     bool used, completed, resend_pending, resent, open_advert;
     char key[65];
+    char event_id[65]; /* the held advert a local attempt came from; empty: none */
     fips_peer_identity peer;
     udp_path *path;
     fipsd_tr_machine machine;
@@ -50,7 +51,11 @@ typedef struct {
     uint8_t hash[16];
 } session;
 typedef enum { CONNECT, SIGNAL, PUBLISH_RESULT } command_kind;
-typedef struct { command_kind kind; char key[129]; bool ok, repair, open_advert; fipsd_nostr_traversal signal; } command;
+typedef struct {
+    command_kind kind; char key[129]; bool ok, repair, open_advert;
+    char event_id[65]; /* CONNECT for a held advert: answered by event id; empty: no answer */
+    fipsd_nostr_traversal signal;
+} command;
 typedef struct { udp_path *path; fips_transport_addr from; size_t len; uint8_t bytes[]; } datagram;
 struct fipsd_traversal_io {
     fipsd_nostr_node_driver *driver;
@@ -221,6 +226,7 @@ static void finish(fipsd_traversal_io *io, session *s)
     if (*s->local.session_id && !fipsd_nostr_runtime_session_finished(io->relay, s->local.session_id))
         FIPSD_WARN("nostr", "traversal reservation release refused");
 }
+static void watch_handoff(fipsd_traversal_io *io, session *s);
 static void effects(fipsd_traversal_io *io, session *s, unsigned actions)
 {
     if (actions & (FIPSD_TR_SEND_OFFER | FIPSD_TR_SEND_ANSWER)) {
@@ -241,7 +247,8 @@ static void effects(fipsd_traversal_io *io, session *s, unsigned actions)
         bool ok = fipsd_nostr_node_driver_established(io->driver, &established);
         if (!fipsd_nostr_runtime_peer_result(io->relay, s->key, ok, false)) FIPSD_WARN("nostr", "traversal result refused");
         s->completed = ok; finish(io, s);
-        if (!ok) actions |= fipsd_tr_step(&s->machine, (fipsd_tr_input){.event = FIPSD_TR_CANCEL}, mono());
+        if (ok) watch_handoff(io, s);
+        else actions |= fipsd_tr_step(&s->machine, (fipsd_tr_input){.event = FIPSD_TR_CANCEL}, mono());
     }
     if (actions & FIPSD_TR_FAILED) {
         if (!fipsd_nostr_runtime_peer_result(io->relay, s->key, false, false)) FIPSD_WARN("nostr", "traversal failure refused");
@@ -316,10 +323,9 @@ static session *reserve(fipsd_traversal_io *io, const char *key, const fips_peer
 }
 /* A session that handed its tuple to the node (ESTABLISHED) lingers only to
  * answer the peer's late probes; upstream ends a session once it hands over
- * (Rendezvous::punched). A new attempt with the same peer, ours (the driver
- * dials only an unlinked peer) or its fresh offer (a restart with the same
- * key, nostrc-89qiv), supersedes it: the lingering one is cancelled, its
- * reservation released, and the slot freed. Any other session stands. */
+ * (Rendezvous::punched). A new local attempt for an idle peer, or its fresh
+ * offer (including a restart with the same key, nostrc-89qiv), cancels the
+ * lingering session, releases its reservation and frees the slot. */
 static bool superseded(fipsd_traversal_io *io, session *s)
 {
     if (!s || s->machine.state != FIPSD_TR_ESTABLISHED) return false;
@@ -328,23 +334,75 @@ static bool superseded(fipsd_traversal_io *io, session *s)
     *s = (session){0};
     return true;
 }
+/* A held advert's CONNECT is not delivered when queued (nostrc-ka1el): the
+ * actor answers its event, accepted once a traversal for the peer is under
+ * way, so a declined advert stays cached and undelivered. */
+static void answer(fipsd_traversal_io *io, const command *c, bool accepted, const char *why)
+{
+    if (*c->event_id && !fipsd_nostr_runtime_overlay_result(io->relay, c->key, c->event_id, accepted, why))
+        FIPSD_DEBUG("nostr", "traversal with %.16s: answer not delivered (rendezvous mailbox full)", c->key);
+}
+/* The dispatcher's idle watch, on its fiber: the IK leg that made the node
+ * busy ended with the peer unlinked. Only enqueues; the rendezvous actor
+ * offers the declined advert again if it is still the cached one. */
+static bool peer_idle(void *user, const fips_peer_identity *peer, const char *event_id, bool handed_off)
+{
+    fipsd_traversal_io *io = user;
+    char key[65]; sodium_bin2hex(key, sizeof key, peer->pubkey.bytes, sizeof peer->pubkey.bytes);
+    return fipsd_nostr_runtime_reconsider(io->relay, key, event_id, handed_off);
+}
+/* The handoff counted the traversal a success, and its advert delivered,
+ * before IK authenticated. Ordered behind the IK dial the handoff queued, ask
+ * to hear if that leg ends unlinked, so the advert can be offered again
+ * (nostrc-ka1el). No leg and no link means the node refused the dial; that
+ * is not retried from here. Open-discovery and answered sessions carry no
+ * event: the peering schedule or the peer drives them. */
+static void watch_handoff(fipsd_traversal_io *io, session *s)
+{
+    if (!*s->event_id) return;
+    fipsd_node_idle_watch watch = {.user = io, .idle = peer_idle, .handed_off = true};
+    memcpy(watch.event_id, s->event_id, sizeof watch.event_id);
+    if (fipsd_node_handlers_traversal_idle(io->driver->handlers, &s->peer, &watch, io->stop))
+        FIPSD_DEBUG("nostr", "traversal with %.16s: node took no IK leg for the handed-off tuple", s->key);
+}
 static void process(fipsd_traversal_io *io, const command *c)
 {
     if (c->kind == CONNECT) {
         if (c->open_advert && !node_running(io)) return;
         session *old = find_peer(io, c->key);
-        if (old && !superseded(io, old)) return;
+        if (old && old->machine.state != FIPSD_TR_ESTABLISHED) { answer(io, c, true, "traversal under way"); return; }
         fips_xonly_pubkey pk; fips_peer_identity peer;
         if (sodium_hex2bin(pk.bytes, 32, c->key, 64, NULL, NULL, NULL) ||
             fips_peer_identity_from_pubkey(fipsd_node_secp(io->driver->node), &pk, &peer) != FIPS_IDENTITY_OK ||
-            !memcmp(peer.node_addr.bytes, io->ours.bytes, 16)) return;
+            !memcmp(peer.node_addr.bytes, io->ours.bytes, 16)) { answer(io, c, false, "not a peer key"); return; }
+        /* A HANDOFF enqueues IK before the actor can see another CONNECT.
+         * Ask the dispatcher in that same command order: the earlier dial
+         * may not be in a snapshot yet, or may outlive the traversal slot.
+         * A fresh inbound offer is independent and does not take this gate.
+         * A held advert declined for a pending leg asks to hear when that
+         * leg ends unlinked, armed by the same dispatcher read. */
+        fipsd_node_idle_watch watch = {.user = io, .idle = peer_idle};
+        memcpy(watch.event_id, c->event_id, sizeof watch.event_id);
+        if (!fipsd_node_handlers_traversal_idle(io->driver->handlers, &peer, *c->event_id ? &watch : NULL, io->stop)) {
+            FIPSD_DEBUG("nostr", "traversal with %.16s: node not idle, local CONNECT skipped", c->key);
+            answer(io, c, false, "node busy with this peer");
+            return;
+        }
+        if (go_channel_is_closed(io->stop) || go_context_is_canceled(fipsd_runtime_context(io->host)) ||
+            (c->open_advert && !node_running(io))) return;
+        if (old) (void)superseded(io, old);
         session *s = reserve(io, c->key, &peer, true);
         if (s) {
             s->open_advert = c->open_advert;
+            memcpy(s->event_id, c->event_id, sizeof s->event_id);
             /* The peering schedule, not the traversal actor, admits retries. */
             if (s->open_advert) s->machine.config.retries = 0;
+            answer(io, c, true, "traversal started");
             begin(io, s);
-        } else (void)fipsd_nostr_runtime_peer_result(io->relay, c->key, false, false);
+        } else {
+            (void)fipsd_nostr_runtime_peer_result(io->relay, c->key, false, false);
+            answer(io, c, false, "traversal slots full");
+        }
         return;
     }
     if (c->kind == PUBLISH_RESULT) {
@@ -583,11 +641,14 @@ static bool enqueue(fipsd_traversal_io *io, command *c)
     if (!io || go_channel_is_closed(io->stop) || go_channel_try_send(io->commands, c)) { free(c); return false; }
     return true;
 }
-bool fipsd_traversal_io_connect(fipsd_traversal_io *io, const char *key, bool open_advert)
+bool fipsd_traversal_io_connect(fipsd_traversal_io *io, const char *key, bool open_advert, const char *event_id)
 {
-    if (!key || strlen(key) != 64) return false;
+    if (!key || strlen(key) != 64 || (event_id && strlen(event_id) != 64)) return false;
     command *c = calloc(1, sizeof *c);
-    if (c) { c->kind = CONNECT; c->open_advert = open_advert; strcpy(c->key, key); }
+    if (c) {
+        c->kind = CONNECT; c->open_advert = open_advert; strcpy(c->key, key);
+        if (event_id) memcpy(c->event_id, event_id, 65);
+    }
     return enqueue(io, c);
 }
 bool fipsd_traversal_io_signal(fipsd_traversal_io *io, const fipsd_nostr_traversal *p)

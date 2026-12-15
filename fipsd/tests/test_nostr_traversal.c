@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "nostr/stun.h"
+#include "nostr/events.h"
+#include "log.h"
 #include "nostr/traversal_machine.h"
 #include "nostr/runtime.h"
 #include "nostr/traversal_io.h"
@@ -12,6 +14,7 @@
 #include <sodium.h>
 #include <assert.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -178,13 +181,14 @@ static bool dialed(void *arg, const char *key, const fipsd_nostr_advert *a, bool
     node *n = arg; bool queued = n->dial(arg, key, a, sweep);
     assert(!go_channel_try_send(n->dialed, (void *)(uintptr_t)(queued ? 2 : 1))); return queued;
 }
-static void init_node(node *n, fipsd_runtime *rt, const char *yaml, bool relay)
+static void init_node(node *n, fipsd_runtime *rt, const char *yaml, bool relay, uint64_t handshake_ms)
 {
     *n = (node){0}; n->live = go_channel_create(8); n->published = go_channel_create(16); n->advertised = go_channel_create(16);
     n->cached = go_channel_create(16); n->fetched = go_channel_create(16); n->dialed = go_channel_create(64);
     n->config = fipsd_config_parse(yaml,strlen(yaml),NULL); assert(n->config);
     n->configs = go_swap_create(n->config,fipsd_config_free);
     fipsd_node_handlers_config hc; fipsd_node_handlers_config_default(&hc); hc.peer_capacity=4; hc.notice_capacity=256;
+    if (handshake_ms) hc.timing.handshake_timeout_ms = handshake_ms;
     n->handlers = fipsd_node_handlers_create(&hc); assert(n->handlers);
     n->netmon = (fipsd_netmon_source){.read=network,.injected=true};
     fipsd_node_options options={.workers=2,.peer_capacity=4,.netmon_source=&n->netmon};
@@ -222,7 +226,7 @@ static fipsd_udp_class collect(void *arg,const uint8_t *p,size_t n,const fips_tr
 static void stun_io(void)
 {
     fipsd_runtime *rt=runtime();node n;
-    init_node(&n,rt,"node: {control: {enabled: false}}",false);
+    init_node(&n,rt,"node: {control: {enabled: false}}",false, 0);
     GoChannel *responses=go_channel_create(16);assert(fipsd_udp_register_datagram_classifier(n.udp,"stun-test",collect,responses));
     assert(!fipsd_runtime_start(rt));(void)receive(fipsd_udp_bound(n.udp));
     fips_transport_addr bound;assert(fipsd_udp_address(n.udp,&bound));
@@ -274,7 +278,7 @@ static void traverse(void)
     for(unsigned i=0;i<2;++i){char yaml[2048];
         snprintf(yaml,sizeof yaml,"node:\n  identity: {nsec: '%s', persistent: true}\n  control: {enabled: false}\n  rendezvous:\n    nostr:\n      enabled: true\n      policy: open\n      advertise: true\n      advert_relays: ['%s']\n      dm_relays: ['%s']\n      stun_servers: ['%s']\n      share_local_candidates: false\ntransports: {udp: {bind_addr: '127.0.0.1:0', advertise_on_nostr: true}}\n",
             i?"2222222222222222222222222222222222222222222222222222222222222222":"1111111111111111111111111111111111111111111111111111111111111111",fixture_url(f,0),fixture_url(f,0),server.url);
-        init_node(&nodes[i],rt,yaml,true);
+        init_node(&nodes[i],rt,yaml,true,0);
     }
     assert(!fipsd_runtime_start(rt));
     (void)receive(nodes[0].live);(void)receive(nodes[1].live);
@@ -332,6 +336,130 @@ static void traverse(void)
     stun_fixture_stop(&server);fixture_destroy(f);
     puts("two nodes: STUN on shared UDP tuple -> Nostr advert/offer/answer -> NPTC/NPTA -> authenticated UDP IK link: OK (loopback, not NAT)");
 }
+/* Let STUN/punch through but drop FMP until both real IK legs have failed.
+ * Receipt of the first FMP datagram at each end proves the other handed off. */
+typedef struct { atomic_bool muted, saw_ik; GoChannel *first_ik; } ik_gate;
+static fipsd_udp_class mute_ik(void *user, const uint8_t *bytes, size_t len, const fips_transport_addr *from)
+{
+    (void)from;
+    ik_gate *g = user;
+    if (fipsd_is_punch_packet(bytes, len) || fipsd_stun_packet(bytes, len) || !atomic_load(&g->muted)) return FIPSD_UDP_FMP;
+    if (!atomic_exchange(&g->saw_ik, true)) assert(!go_channel_try_send(g->first_ik, g));
+    return FIPSD_UDP_DISCARD;
+}
+enum { SKIPPED_CONNECT = 1, SUPERSEDED_HANDOFF, RECONSIDERED };
+static int traversal_decision(void *user, const char *line, size_t len)
+{
+    (void)len;
+    if (strstr(line, "node not idle, local CONNECT skipped"))
+        assert(!go_channel_try_send(user, (void *)(uintptr_t)SKIPPED_CONNECT));
+    if (strstr(line, "cached advert reconsidered"))
+        assert(!go_channel_try_send(user, (void *)(uintptr_t)RECONSIDERED));
+    if (strstr(line, "a new attempt supersedes the handed-off session"))
+        assert(!go_channel_try_send(user, (void *)(uintptr_t)SUPERSEDED_HANDOFF));
+    return 0;
+}
+static void inject_refresh(fixture *f, const fips_identity *id, const char *stun)
+{
+    struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+    fipsd_nostr_advert a = {.endpoint_count = 1, .endpoints = {{FIPSD_NOSTR_UDP, "nat"}},
+        .has_relays = true, .relay_count = 1, .has_stun = true, .stun_count = 1};
+    snprintf(a.relays[0], sizeof a.relays[0], "%s", fixture_url(f, 0));
+    snprintf(a.stun[0], sizeof a.stun[0], "%s", stun);
+    NostrEvent *e = NULL;
+    assert(fipsd_nostr_advert_build(id, &a, "fips-overlay-v1", (uint64_t)now.tv_sec, 3600, &e) == FIPSD_NOSTR_OK);
+    char *json = fipsd_nostr_event_json(e, true); assert(json);
+    fixture_call(f, INJECT, 0, json);
+    free(json); nostr_event_free(e);
+}
+static void handshake_failed(node *n)
+{
+    for (;;) {
+        fipsd_node_notice *e = receive(fipsd_node_handlers_notices(n->handlers));
+        fipsd_notice_kind k = e->kind;
+        fipsd_node_notice_free(e);
+        assert(k != FIPSD_NOTICE_LINK_UP);
+        if (k == FIPSD_NOTICE_HANDSHAKE_FAILED) return;
+    }
+}
+/* refresh: a newer advert arrives while the handed-off IK leg is pending and
+ * is declined (frbjo, ka1el). Without it, the accepted traversal's own advert
+ * is the only one (the ka1el follow-up). Either way, after the real IK
+ * deadline retires both legs, nothing new arrives, and the cached advert
+ * must be reconsidered, supersede the lingering session and link. */
+static void handoff(bool refresh)
+{
+    fixture *f = fixture_start();
+    stun_fixture server; stun_fixture_start(&server, 0, false);
+    fipsd_runtime *rt = runtime();
+    node nodes[2]; ik_gate gates[2];
+    GoChannel *decisions = go_channel_create(16); assert(decisions);
+    fipsd_log_sink sink = {.write = traversal_decision, .ctx = decisions};
+    fipsd_log *log = fipsd_log_create(FIPSD_LOG_DEBUG, &sink); assert(log);
+    fipsd_log_set_default(log);
+    for (unsigned i = 0; i < 2; ++i) {
+        char yaml[2048];
+        snprintf(yaml, sizeof yaml,
+            "node:\n  identity: {nsec: '%s', persistent: true}\n  control: {enabled: false}\n"
+            "  rendezvous:\n    nostr:\n      enabled: true\n      policy: open\n      advertise: %s\n"
+            "      attempt_timeout_secs: 20\n      share_local_candidates: false\n"
+            "      advert_relays: ['%s']\n      dm_relays: ['%s']\n      stun_servers: ['%s']\n"
+            "transports: {udp: {bind_addr: '127.0.0.1:0', advertise_on_nostr: true}}\n",
+            i ? "2222222222222222222222222222222222222222222222222222222222222222" :
+                "1111111111111111111111111111111111111111111111111111111111111111",
+            i ? "true" : "false", fixture_url(f, 0), fixture_url(f, 0), server.url);
+        init_node(&nodes[i], rt, yaml, true, 6000);
+        atomic_init(&gates[i].muted, true); atomic_init(&gates[i].saw_ik, false);
+        gates[i].first_ik = go_channel_create(1); assert(gates[i].first_ik);
+        assert(fipsd_udp_register_datagram_classifier(nodes[i].udp, "ik-gate", mute_ik, &gates[i]));
+    }
+    assert(!fipsd_runtime_start(rt));
+    const fips_identity *b = fipsd_node_identity(fipsd_node_get_context(nodes[1].node));
+    fips_xonly_pubkey b_key = fips_identity_pubkey(b);
+    assert(!fipsd_nostr_runtime_add_peer(nodes[0].relay, b_key.bytes));
+    (void)receive(nodes[1].advertised);
+    (void)receive(nodes[0].published);
+    (void)receive(nodes[1].published);
+    (void)receive(gates[0].first_ik); (void)receive(gates[1].first_ik);
+
+    /* Both traversal actors handed off and neither node can authenticate.
+     * The normal signed live-advert path must reach CONNECT, but the actor
+     * must decline it rather than supersede and queue a second offer. */
+    if (refresh) {
+        inject_refresh(f, b, server.url);
+        assert((uintptr_t)receive(decisions) == SKIPPED_CONNECT);
+        void *extra = NULL;
+        assert(go_channel_try_receive(nodes[0].published, &extra) != 0);
+    }
+
+    /* IK's own deadline retires both legs; only then may FMP pass, so no
+     * old leg can link. nostrc-ka1el: no newer advert and no offer follows.
+     * The end of the leg alone must bring back the cached advert (the one
+     * declined above, or the accepted one whose IK failed), supersede the
+     * lingering session and link. */
+    for (unsigned i = 0; i < 2; ++i) handshake_failed(&nodes[i]);
+    for (unsigned i = 0; i < 2; ++i) atomic_store(&gates[i].muted, false);
+    /* While undelivered, the same advert may be offered again (a catch-up
+     * or the overlay's re-offer) and declined again with the same watch. */
+    for (bool reconsidered = false, superseded = false; !reconsidered || !superseded;) {
+        uintptr_t d = (uintptr_t)receive(decisions);
+        if (d == RECONSIDERED) reconsidered = true;
+        else if (d == SUPERSEDED_HANDOFF) superseded = true;
+        else assert(d == SKIPPED_CONNECT);
+    }
+    (void)receive(nodes[0].published);
+    link_up(&nodes[0]); link_up(&nodes[1]);
+
+    fipsd_runtime_shutdown(rt); assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK); fipsd_runtime_destroy(rt);
+    for (unsigned i = 0; i < 2; ++i) {
+        destroy_node(&nodes[i]);
+        go_channel_unref(gates[i].first_ik);
+    }
+    fipsd_log_set_default(NULL); fipsd_log_destroy(log); go_channel_unref(decisions);
+    stun_fixture_stop(&server); fixture_destroy(f);
+    puts(refresh ? "live advert during handed-off IK: no second offer; after real IK failure the same cached advert: traversal and link up"
+                 : "accepted traversal's IK failed: its cached advert reconsidered without a newer advert or offer: traversal and link up");
+}
 typedef struct { GoChannel *live, *signals; } signal_observer;
 static void signal_ready(void *arg, const char *url, bool ready, const char *reason)
 {
@@ -354,7 +482,7 @@ static void guards(void)
         "      advert_relays: ['%s']\n      dm_relays: ['%s']\n      stun_servers: ['%s']\n"
         "transports: {udp: {bind_addr: '127.0.0.1:0', advertise_on_nostr: true}}\n",
         fixture_url(f, 0), fixture_url(f, 0), server.url);
-    init_node(&n, rt, yaml, true);
+    init_node(&n, rt, yaml, true, 0);
     fips_secp *secp; assert(fips_identity_init_secp(fipsd_host_os_entropy(), &secp) == FIPS_IDENTITY_OK);
     fips_identity *identities[3];
     for (unsigned i = 0; i < 3; ++i)
@@ -397,7 +525,7 @@ static void guards(void)
     assert(fipsd_traversal_io_signal(n.driver.traversal, &offer));
     key = fips_identity_pubkey(identities[1]); char remote_key[65];
     sodium_bin2hex(remote_key, sizeof remote_key, key.bytes, 32);
-    assert(fipsd_traversal_io_connect(n.driver.traversal, remote_key, false));
+    assert(fipsd_traversal_io_connect(n.driver.traversal, remote_key, false, NULL));
     fipsd_nostr_traversal *outbound = receive(observers[1].signals);
     assert(!outbound->answer && outbound->has_reflexive); free(outbound);
     fipsd_runtime_shutdown(rt); assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK); fipsd_runtime_destroy(rt);
@@ -415,6 +543,7 @@ int main(int argc,char **argv)
     (void)fipsd_test_tmpdir(NULL);assert(sodium_init()>=0);assert(argc==2);
     if(!strcmp(argv[1],"codecs"))codecs();else if(!strcmp(argv[1],"states"))states();
     else if(!strcmp(argv[1],"stun"))stun_io();else if(!strcmp(argv[1],"traverse"))traverse();
-    else if(!strcmp(argv[1],"guards"))guards();else abort();
+    else if(!strcmp(argv[1],"guards"))guards();else if(!strcmp(argv[1],"handoff"))handoff(true);
+    else if(!strcmp(argv[1],"handoff_failed"))handoff(false);else abort();
     return 0;
 }

@@ -155,7 +155,7 @@ static bool traverse_open_advert(void *user, const fips_peer_identity *author)
     fipsd_nostr_node_driver *d = user;
     char hex[65];
     sodium_bin2hex(hex, sizeof hex, author->pubkey.bytes, sizeof author->pubkey.bytes);
-    return fipsd_traversal_io_connect(d->traversal, hex, true);
+    return fipsd_traversal_io_connect(d->traversal, hex, true, NULL);
 }
 static bool dial(void *user, const char *hex, const fipsd_nostr_advert *advert, bool sweep)
 {
@@ -174,7 +174,9 @@ static bool dial(void *user, const char *hex, const fipsd_nostr_advert *advert, 
     /* A held author is dialled as given. An open-discovery author goes to the
      * peering overlay (two-phase): the dispatcher enqueues it within the
      * overlay budget and its retry slot dials it (nostrc-qtpj9.8). It stays
-     * undelivered here until the node answers that it took it. */
+     * undelivered here until the node answers that it took it. A held NAT
+     * endpoint is two-phase too (nostrc-ka1el): the traversal actor answers
+     * the advert's event once it accepts or declines the CONNECT. */
     fipsd_node_overlay_endpoint open[FIPSD_NODE_OVERLAY_ENDPOINTS];
     size_t opens = 0;
     uint64_t dns_deadline = fipsd_transport_now_ms() + DIAL_DNS_MS;
@@ -182,8 +184,10 @@ static bool dial(void *user, const char *hex, const fipsd_nostr_advert *advert, 
         const fipsd_nostr_endpoint *e = &advert->endpoints[i];
         if (!strcasecmp(e->addr, "nat")) {
             if (e->transport != FIPSD_NOSTR_UDP) continue;
-            if (held) queued |= fipsd_traversal_io_connect(d->traversal, hex, false);
-            else if (opens < FIPSD_NODE_OVERLAY_ENDPOINTS)
+            if (held) {
+                if (!fipsd_traversal_io_connect(d->traversal, hex, false, advert->event_id[0] ? advert->event_id : NULL))
+                    FIPSD_DEBUG("nostr", "advert from %.16s: traversal mailbox full, offered again at the next catch-up", hex);
+            } else if (opens < FIPSD_NODE_OVERLAY_ENDPOINTS)
                 open[opens++] = (fipsd_node_overlay_endpoint){.traverse = traverse_open_advert, .traverse_user = d};
             continue;
         }
