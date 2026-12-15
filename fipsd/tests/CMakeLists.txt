@@ -16,7 +16,9 @@ if(WIN32)
 else()
   set(FIPSD_TEST_TMPDIR_SOURCE test_tmpdir.c)
 endif()
-# Publication pulses are test-only; the shipped library has no hook or wakeup.
+# The provider's test hook (fipsd_test_control_hook) is test-only; the shipped
+# library has none. Publication pulses are not a hook: node_test.h asks every
+# node's handlers for them (fipsd_node_handlers_config.published, nostrc-l0blp).
 add_library(fipsd_provider_hooked OBJECT ../src/node/handlers/provider.c)
 target_link_libraries(fipsd_provider_hooked PRIVATE fipsd_lib)
 target_compile_definitions(fipsd_provider_hooked PRIVATE FIPSD_TEST_HOOKS=1)
@@ -1296,8 +1298,11 @@ add_dependencies(fipsd_tests fipsd_node_carrier_closed_test)
 add_test(NAME FipsdNodeCarrierClosedTest COMMAND fipsd_node_carrier_closed_test)
 set_tests_properties(FipsdNodeCarrierClosedTest PROPERTIES TIMEOUT 60 LABELS "fips;node" ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdNodeCarrierClosedTest OWNER fipsd TARGETS fipsd_node_carrier_closed_test)
-# The TCP farewell test's convergence waits wake on publications, as every
-# other nt_await_converged user's: a peer's tree announce changes the view
-# without a notice (nostrc-2fbim gate, TSan).
-target_sources(fipsd_tcp_disconnect_farewell_test PRIVATE $<TARGET_OBJECTS:fipsd_provider_hooked>)
-target_compile_definitions(fipsd_tcp_disconnect_farewell_test PRIVATE FIPSD_TEST_HOOKS=1)
+
+# nostrc-l0blp: nt_await_converged wakes on a view change that comes with no
+# notice, in a build without test hooks.
+fipsd_unit_test(fipsd_node_converged_wake_test test_node_converged_wake.c)
+add_dependencies(fipsd_tests fipsd_node_converged_wake_test)
+add_test(NAME FipsdNodeConvergedWakeTest COMMAND fipsd_node_converged_wake_test)
+set_tests_properties(FipsdNodeConvergedWakeTest PROPERTIES TIMEOUT 90 LABELS "fips;node" ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdNodeConvergedWakeTest OWNER fipsd TARGETS fipsd_node_converged_wake_test)

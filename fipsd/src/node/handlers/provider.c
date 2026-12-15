@@ -10,6 +10,7 @@
 #include "transport/transport.h"
 #include "transport/udp/io.h"
 #include "control/transport.h"
+#include "control/npub.h"
 #include <stdatomic.h>
 #include <strings.h>
 #include <unistd.h>
@@ -538,11 +539,6 @@ static snap *build(handlers *h, fips_instant now)
     FIPSD_PERF_END(history_start, SNAPSHOT_HISTORY);
     return x;
 }
-#ifdef FIPSD_TEST_HOOKS
-/* Test binaries alone link this provider copy. Set before runtime start and
- * clear after join; capacity-one pulses coalesce without blocking dispatch. */
-GoChannel *fipsd_test_published;
-#endif
 void hs_publish(handlers *h, fips_instant now)
 {
     if (!h->attached) return;
@@ -552,9 +548,7 @@ void hs_publish(handlers *h, fips_instant now)
     if (!x) return;
     if (!go_swap_store(h->snapshot, x)) { snap_free(x); return; }
     ++h->snapshot_generation; h->dirty = false;
-#ifdef FIPSD_TEST_HOOKS
-    if (fipsd_test_published) (void)go_channel_try_send(fipsd_test_published, h);
-#endif
+    if (h->cfg.published) (void)go_channel_try_send(h->cfg.published, h);
 }
 static GoRefPtr acquire(void *user) { handlers *h = user; return go_swap_load(h->snapshot); }
 json_t *hs_control_enqueue(handlers *h, const char *name, const json_t *params, const fipsd_control_request_context *rc);
@@ -649,6 +643,18 @@ fipsd_peer_connect_outcome hs_connect(handlers *h, const json_t *params, fips_se
 fipsd_control_hook fipsd_test_control_hook;
 void *fipsd_test_control_user;
 #endif
+/* "invalid npub '<npub>': <reason>", as upstream formats from_npub's error;
+ * the npub is the caller's, of any length. */
+static json_t *npub_refused(const char *npub, const char *reason)
+{
+    size_t size = strlen(npub) + strlen(reason) + sizeof "invalid npub '': ";
+    char *message = malloc(size);
+    if (!message) return NULL;
+    snprintf(message, size, "invalid npub '%s': %s", npub, reason);
+    json_t *out = fipsd_control_error(message);
+    free(message);
+    return out;
+}
 /* Runs on the dispatcher: the mailbox command handler calls this. */
 json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
 {
@@ -696,14 +702,26 @@ json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
         return fipsd_control_error("connection refused by admission");
     }
     if (!strcmp(name, "disconnect")) {
-        if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");
-        /* Upstream api_disconnect tells the peer ConfigurationChange, so it
-         * drops its session and re-handshakes symmetrically. */
-        bool any = hs_disconnect(h, &peer.node_addr, FIPS_FMP_ConfigurationChange, true);
-        if (any) return fipsd_control_ok(json_pack("{s:O,s:b}", "npub", json_object_get(params, "npub"), "disconnected", true));
-        char message[200];
-        snprintf(message, sizeof message, "peer not found: %s", json_string_value(json_object_get(params, "npub")));
-        return fipsd_control_error(message);
+        /* Upstream 6e44e88b api_disconnect (nostrc-jck95): an npub it cannot
+         * read is refused in from_npub's words, and one it holds no peer for
+         * is "peer not found", with nothing touched: a dial in flight to it
+         * runs on, as does any reconnect. The control layer has checked that
+         * npub is a string. */
+        const json_t *value = json_object_get(params, "npub");
+        const char *npub = json_string_value(value);
+        char reason[FIPSD_CONTROL_NPUB_REASON];
+        if (!fipsd_control_npub_parse(h->secp, npub, json_string_length(value), &peer, reason, sizeof reason))
+            return npub_refused(npub, reason);
+        if (!hs_rec_find(h, &peer.node_addr)) {
+            char message[FIPS_NIP19_CAPACITY + 32];
+            snprintf(message, sizeof message, "peer not found: %s", npub);
+            return fipsd_control_error(message);
+        }
+        /* It tells the peer ConfigurationChange, so it drops its session and
+         * re-handshakes symmetrically; the core gives up this node's own dials
+         * to it too. */
+        (void)hs_disconnect(h, &peer.node_addr, FIPS_FMP_ConfigurationChange, true);
+        return fipsd_control_ok(json_pack("{s:s,s:b}", "npub", npub, "disconnected", true));
     }
     if (!strcmp(name, "unbar")) {
         const char *npub = json_string_value(json_object_get(params, "npub"));

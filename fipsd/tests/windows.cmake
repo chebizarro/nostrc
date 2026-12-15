@@ -320,6 +320,14 @@ add_test(NAME FipsdNodeCarrierClosedTest COMMAND fipsd_node_carrier_closed_test)
 set_tests_properties(FipsdNodeCarrierClosedTest PROPERTIES TIMEOUT 60 LABELS "fips;node" ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdNodeCarrierClosedTest OWNER fipsd TARGETS fipsd_node_carrier_closed_test)
 
+# nostrc-l0blp: nt_await_converged wakes on a view change that comes with no
+# notice, in a build without test hooks.
+fipsd_unit_test(fipsd_node_converged_wake_test test_node_converged_wake.c)
+add_dependencies(fipsd_tests fipsd_node_converged_wake_test)
+add_test(NAME FipsdNodeConvergedWakeTest COMMAND fipsd_node_converged_wake_test)
+set_tests_properties(FipsdNodeConvergedWakeTest PROPERTIES TIMEOUT 90 LABELS "fips;node" ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdNodeConvergedWakeTest OWNER fipsd TARGETS fipsd_node_converged_wake_test)
+
 # With rendezvous linked in, fipsd_lib consumers import libnostr-json.dll
 # even if their config leaves rendezvous off. The build tree has no RPATH.
 get_property(_fipsd_windows_tests DIRECTORY PROPERTY TESTS)

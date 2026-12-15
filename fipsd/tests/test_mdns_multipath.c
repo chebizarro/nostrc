@@ -226,7 +226,7 @@ static void init_node(size_t i, const char *name, const char *yaml)
     hcfg.peer_capacity = 4; hcfg.tree_peer_capacity = 4; hcfg.session_capacity = 4; hcfg.cache_entries = 64; hcfg.notice_capacity = 256;
     hcfg.path_enabled = true;
     if (i == 0) hcfg.clock = (fips_clock){skewed, NULL};
-    n->h = fipsd_node_handlers_create(&hcfg); assert(n->h);
+    (void)nt_handlers_create(n, &hcfg); assert(n->h);
     fipsd_node_options options = {.workers = 2, .peer_capacity = hcfg.peer_capacity, .netmon_source = &lan_source};
     fipsd_node_handlers_install(n->h, &options);
     hooks[i].h = options.user; hooks[i].poll = options.poll; hooks[i].command = options.command;
@@ -354,7 +354,6 @@ int main(void)
     }
     for (size_t i = 0; i < 2; ++i) assert(fipsd_runtime_register(rt, fipsd_node_subsystem(nodes[i].node)) == 0);
     for (size_t i = 0; i < 2; ++i) assert(fipsd_runtime_register(rt, fipsd_mdns_service_subsystem(mdns[i])) == 0);
-    nt_watch_publications();
     assert(fipsd_runtime_start(rt) == 0);
     assert(fipsd_netmon_instances() == monitors + 2); /* one per node, none of mDNS's own */
     uint16_t lan_port[2];
@@ -434,7 +433,6 @@ int main(void)
     for (size_t i = 0; i < 2; ++i) { nt_drain(&nodes[i]); drain_observed(i); }
     assert(!dialled[0] && !dialled[1]);
     nt_print_trace("mDNS multipath intake, two nodes");
-    nt_unwatch_publications();
     fipsd_runtime_destroy(rt);
     for (size_t i = 0; i < 2; ++i) {
         fipsd_mdns_service_destroy(mdns[i]);

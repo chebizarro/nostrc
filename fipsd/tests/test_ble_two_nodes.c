@@ -69,7 +69,7 @@ static bool ble_node_open(test_node *n, const char *name, const char *yaml, cons
     n->config = fipsd_config_parse(yaml, strlen(yaml), NULL);
     if (!n->config) return false;
     n->configs = go_swap_create(n->config, fipsd_config_free);
-    n->h = fipsd_node_handlers_create(hcfg);
+    (void)nt_handlers_create(n, hcfg);
     n->netmon = (fipsd_netmon_source){.read = nt_network, .injected = true};
     fipsd_node_options options = {.workers = 2, .peer_capacity = hcfg->peer_capacity, .netmon_source = &n->netmon};
     fipsd_node_handlers_install(n->h, &options);
@@ -99,7 +99,7 @@ static bool ble_node_init(test_node *n, const char *name, const char *yaml, cons
 static void ble_node_destroy(test_node *n)
 {
     fipsd_node_destroy(n->node);
-    fipsd_node_handlers_destroy(n->h);
+    nt_handlers_destroy(n);
     fipsd_ble_destroy(n->transport);
     go_swap_free(n->configs);
 }
@@ -333,7 +333,6 @@ static void discovery_proof(void)
     fipsd_ble_radio_set_refuse(rb, true);
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(a.node)) == 0);
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(b.node)) == 0);
-    nt_watch_publications();
     assert(fipsd_runtime_start(rt) == 0);
     nt_identity(&a); nt_identity(&b);
     /* 1. Discovery -> PSM -> L2CAP -> key exchange -> auto-connect -> IK. */
@@ -452,7 +451,6 @@ static void discovery_proof(void)
     assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
     nt_drain(&a); nt_drain(&b);
     nt_print_trace("two-node BLE proof over the simulated radio");
-    nt_unwatch_publications();
     fipsd_runtime_destroy(rt);
     ble_node_destroy(&a); ble_node_destroy(&b);
     fipsd_ble_air_destroy(air);
@@ -608,7 +606,6 @@ static void duo_up(duo *d, bool claimant)
     assert(ble_node_open(&d->x, "X", yaml_b, &d->hcfg, &sx, &d->rx) && ble_node_open(&d->y, "Y", yaml_a, &yc, &sy, &d->ry));
     assert(fipsd_runtime_register(d->rt, fipsd_node_subsystem(d->x.node)) == 0);
     assert(fipsd_runtime_register(d->rt, fipsd_node_subsystem(d->y.node)) == 0);
-    nt_watch_publications();
     assert(fipsd_runtime_start(d->rt) == 0);
     nt_identity(&d->x); nt_identity(&d->y);
     if (d->has_z) nt_identity(&d->z);
@@ -634,7 +631,6 @@ static void duo_down(duo *d)
     assert(fipsd_runtime_run(d->rt) == FIPSD_RUN_OK);
     nt_drain(&d->x); nt_drain(&d->y);
     if (d->has_z) nt_drain(&d->z);
-    nt_unwatch_publications();
     fipsd_runtime_destroy(d->rt);
     ble_node_destroy(&d->x); ble_node_destroy(&d->y);
     if (d->has_z) ble_node_destroy(&d->z);

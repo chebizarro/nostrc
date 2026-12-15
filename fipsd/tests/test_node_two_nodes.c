@@ -70,7 +70,6 @@ int main(void)
 #endif
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(a.node)) == 0);
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(b.node)) == 0);
-    nt_watch_publications();
     assert(fipsd_runtime_start(rt) == 0);
 #if defined(FIPSD_TEST_UDP) || defined(FIPSD_TEST_TCP)
     for (test_node *n = &a; n; n = n == &a ? &b : NULL) {
@@ -300,7 +299,6 @@ int main(void)
 #else
     nt_print_trace("two-node loopback proof");
 #endif
-    nt_unwatch_publications();
     fipsd_runtime_destroy(rt);
     nt_destroy(&a); nt_destroy(&b);
     fipsd_loopback_network_destroy(net);

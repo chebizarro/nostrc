@@ -80,7 +80,6 @@ static void run(bool enabled, bool remote_enabled)
     fipsd_test_control_hook = inspect;
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(a.node)) == 0);
     assert(fipsd_runtime_register(rt, fipsd_node_subsystem(b.node)) == 0);
-    nt_watch_publications();
     assert(fipsd_runtime_start(rt) == 0);
     nt_identity(&a); nt_identity(&b);
     assert(fipsd_node_handlers_connect(a.h, &b.identity, (fips_transport_id){1}, b.addr) == 0);
@@ -107,7 +106,6 @@ static void run(bool enabled, bool remote_enabled)
     fipsd_test_control_hook = NULL;
     nt_drain(&a); nt_drain(&b);
     nt_print_trace("control connect to live peers");
-    nt_unwatch_publications();
     fipsd_runtime_destroy(rt);
     nt_destroy(&a); nt_destroy(&b);
     fipsd_loopback_network_destroy(net);

@@ -37,6 +37,12 @@ typedef struct fipsd_node_handlers_config {
      * route is lost keeps waiting even when no lookup can run (upstream's
      * BLOOM_CONVERGENCE_HOLD); with no peers it always waits. 0: 30 s. */
     uint64_t routing_hold_ms;
+    /* Optional: after each control snapshot it publishes, the dispatcher
+     * try-sends the handlers here (a capacity-one channel coalesces; it never
+     * blocks). The view can change without a notice, e.g. on a peer's tree
+     * announce, so a host or test waiting on the view wakes here as well as
+     * on notices (nostrc-l0blp). Not owned; it outlives the handlers. */
+    GoChannel *published;
 } fipsd_node_handlers_config;
 void fipsd_node_handlers_config_default(fipsd_node_handlers_config *cfg);
 fipsd_node_handlers *fipsd_node_handlers_create(const fipsd_node_handlers_config *cfg);
