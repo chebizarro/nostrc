@@ -215,6 +215,10 @@ typedef struct hs_peering {
     uint64_t startup_max_age_secs;   /* node.rendezvous.nostr.startup_sweep_max_age_secs */
     bool reoffer_wanted;             /* a refusal asked for room again */
     fipsd_node_overlay_feedback reoffer;
+    /* Declined traversals waiting for their peer's pending leg to end
+     * (fipsd_node_handlers_traversal_idle, nostrc-ka1el): peer_capacity. */
+    struct hs_idle_watch { bool used; fips_peer_identity peer; fipsd_node_idle_watch watch; } *idle;
+    size_t idle_used;
 } hs_peering;
 typedef struct probe_job {
     bool used;
@@ -264,6 +268,7 @@ typedef struct handler_command {
     uint64_t created_at_secs; /* HCMD_OVERLAY_ADVERT; endpoints in payload */
     bool sweep;
     fipsd_node_overlay_feedback feedback;
+    fipsd_node_idle_watch idle; /* HCMD_TRAVERSAL_IDLE; idle NULL: none */
     char name[32];
     json_t *params;
     hs_control_ticket *ticket; /* one of the ticket's two references, when present */
@@ -500,6 +505,11 @@ void hs_peering_barred(handlers *h, const fips_node_addr *peer);
 void hs_peering_overlay(handlers *h, const fips_peer_identity *peer, uint64_t created_at_secs, bool sweep,
     const fipsd_node_overlay_endpoint *to, size_t count, const fipsd_node_overlay_feedback *feedback);
 void hs_peering_reoffer(handlers *h);
+/* HCMD_TRAVERSAL_IDLE's read: whether the peer has neither link nor pending
+ * leg; when only its leg is pending, keeps `watch` for hs_peering_idle. */
+bool hs_peering_traversal_idle(handlers *h, const fips_peer_identity *peer, const fipsd_node_idle_watch *watch);
+/* Each dispatcher pass: run the kept watches whose peer went idle unlinked. */
+void hs_peering_idle(handlers *h);
 /* H1 eviction gate: candidate frames use the ordinary worker pool under a
  * clone of the candidate's keys, never the live link's; the result on the
  * dispatcher is the only place the incumbent is closed for a restart. */

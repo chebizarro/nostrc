@@ -347,12 +347,14 @@ static fipsd_udp_class mute_ik(void *user, const uint8_t *bytes, size_t len, con
     if (!atomic_exchange(&g->saw_ik, true)) assert(!go_channel_try_send(g->first_ik, g));
     return FIPSD_UDP_DISCARD;
 }
-enum { SKIPPED_CONNECT = 1, SUPERSEDED_HANDOFF };
+enum { SKIPPED_CONNECT = 1, SUPERSEDED_HANDOFF, RECONSIDERED };
 static int traversal_decision(void *user, const char *line, size_t len)
 {
     (void)len;
     if (strstr(line, "node not idle, local CONNECT skipped"))
         assert(!go_channel_try_send(user, (void *)(uintptr_t)SKIPPED_CONNECT));
+    if (strstr(line, "cached advert reconsidered"))
+        assert(!go_channel_try_send(user, (void *)(uintptr_t)RECONSIDERED));
     if (strstr(line, "a new attempt supersedes the handed-off session"))
         assert(!go_channel_try_send(user, (void *)(uintptr_t)SUPERSEDED_HANDOFF));
     return 0;
@@ -423,12 +425,20 @@ static void handoff(void)
     void *extra = NULL;
     assert(go_channel_try_receive(nodes[0].published, &extra) != 0);
 
-    /* IK's own deadline retires both legs. The next genuine advert can
-     * supersede the still-lingering session and make a working link. */
+    /* IK's own deadline retires both legs; only then may FMP pass, so no
+     * old leg can link. nostrc-ka1el: no newer advert and no offer follows.
+     * The end of the leg alone must bring back the advert the actor declined
+     * above, still the cached one, supersede the lingering session and link. */
     for (unsigned i = 0; i < 2; ++i) handshake_failed(&nodes[i]);
     for (unsigned i = 0; i < 2; ++i) atomic_store(&gates[i].muted, false);
-    inject_refresh(f, b, server.url);
-    assert((uintptr_t)receive(decisions) == SUPERSEDED_HANDOFF);
+    /* While undelivered, the same advert may be offered again (a catch-up
+     * or the overlay's re-offer) and declined again with the same watch. */
+    for (bool reconsidered = false, superseded = false; !reconsidered || !superseded;) {
+        uintptr_t d = (uintptr_t)receive(decisions);
+        if (d == RECONSIDERED) reconsidered = true;
+        else if (d == SUPERSEDED_HANDOFF) superseded = true;
+        else assert(d == SKIPPED_CONNECT);
+    }
     (void)receive(nodes[0].published);
     link_up(&nodes[0]); link_up(&nodes[1]);
 
@@ -439,7 +449,7 @@ static void handoff(void)
     }
     fipsd_log_set_default(NULL); fipsd_log_destroy(log); go_channel_unref(decisions);
     stun_fixture_stop(&server); fixture_destroy(f);
-    puts("live advert during handed-off IK: no second offer; next advert after real IK failure: traversal and link up");
+    puts("live advert during handed-off IK: no second offer; after real IK failure the same cached advert: traversal and link up");
 }
 typedef struct { GoChannel *live, *signals; } signal_observer;
 static void signal_ready(void *arg, const char *url, bool ready, const char *reason)
@@ -506,7 +516,7 @@ static void guards(void)
     assert(fipsd_traversal_io_signal(n.driver.traversal, &offer));
     key = fips_identity_pubkey(identities[1]); char remote_key[65];
     sodium_bin2hex(remote_key, sizeof remote_key, key.bytes, 32);
-    assert(fipsd_traversal_io_connect(n.driver.traversal, remote_key, false));
+    assert(fipsd_traversal_io_connect(n.driver.traversal, remote_key, false, NULL));
     fipsd_nostr_traversal *outbound = receive(observers[1].signals);
     assert(!outbound->answer && outbound->has_reflexive); free(outbound);
     fipsd_runtime_shutdown(rt); assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK); fipsd_runtime_destroy(rt);

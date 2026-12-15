@@ -25,7 +25,7 @@
 #define RELAY_MAX (FIPSD_NOSTR_RELAYS_MAX * 2u)
 #define RETRY_MAX_MS UINT64_C(300000)
 typedef enum { EVENT, EOSE, CLOSED, AUTH, DISCONNECTED, TRACK, REFETCH, SEND, FINISH, RESULT, LOCAL_READY, RESEND,
-    OVERLAY, REOFFER, UNTRACK } message_kind;
+    OVERLAY, REOFFER, UNTRACK, RECONSIDER } message_kind;
 typedef struct {
     message_kind kind;
     size_t relay;
@@ -1140,6 +1140,22 @@ static void process(fipsd_nostr_runtime *r, message *m)
     case REOFFER:
         if (r->startup_sweep.done) catchup(r, false, m->limit);
         break;
+    case RECONSIDER: {
+        /* nostrc-ka1el: the traversal actor declined this held advert while
+         * an IK leg toward its author was pending, and that leg has ended
+         * with no link. Offer it again only while it is still the cached,
+         * undelivered, unexpired advert of a held author out of cooldown; a
+         * newer advert was offered on its own arrival. */
+        peer_slot *p = peer(r, m->peer, false);
+        const fipsd_nostr_failure *failure = p ? fipsd_nostr_failure_get(&r->failures, p->key) : NULL;
+        if (p && p->configured && p->advert && !p->delivered && !strcmp(p->id, m->event_id) &&
+            p->expires > wall() && !r->disabled && r->driver.dial_candidate &&
+            (!failure || failure->cooldown_ms <= wall())) {
+            FIPSD_DEBUG("nostr", "advert from %.16s: IK leg ended unlinked, cached advert reconsidered", p->key);
+            p->delivered = r->driver.dial_candidate(r->driver.user, p->key, p->advert, false);
+        }
+        break;
+    }
     case FINISH: {
         session_slot *q = find_session(r->sessions, r->session_cap, m->reason); if (q) q->active = false;
         q = find_session(r->outgoing, r->outgoing_cap, m->reason); if (q) { free(q->offer); *q = (session_slot){0}; }
@@ -1493,6 +1509,13 @@ bool fipsd_nostr_runtime_overlay_result(fipsd_nostr_runtime *r, const char *key,
     if (!key_valid(event_id)) return false;
     message *m = peer_command(OVERLAY, key);
     if (m) { memcpy(m->event_id, event_id, 65); m->success = accepted; snprintf(m->reason, sizeof m->reason, "%s", reason ? reason : ""); }
+    return command(r, m);
+}
+bool fipsd_nostr_runtime_reconsider(fipsd_nostr_runtime *r, const char *key, const char *event_id)
+{
+    if (!key_valid(event_id)) return false;
+    message *m = peer_command(RECONSIDER, key);
+    if (m) memcpy(m->event_id, event_id, 65);
     return command(r, m);
 }
 bool fipsd_nostr_runtime_reoffer(fipsd_nostr_runtime *r, size_t limit)

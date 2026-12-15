@@ -113,8 +113,23 @@ int fipsd_node_handlers_connect_from(fipsd_node_handlers *h, const fips_peer_ide
 /* Before initiating NAT traversal: true only if no link or outbound leg
  * exists for this peer. The dispatcher reads after earlier queued handoffs,
  * not from a possibly older control snapshot. Waits for the read or cancel;
- * false also on enqueue failure or shutdown. Never from the dispatcher. */
-bool fipsd_node_handlers_traversal_idle(fipsd_node_handlers *h, const fips_node_addr *peer, GoChannel *cancel);
+ * false also on enqueue failure or shutdown. Never from the dispatcher.
+ *
+ * watch (may be NULL; copied): when the answer is false because an outbound
+ * leg is pending and the peer holds no link, the dispatcher keeps it, one per
+ * peer (a later one replaces it), and runs idle on the first pass after that
+ * leg, and any leg that followed it, ended with the peer still unlinked: the
+ * IK attempt failed (nostrc-ka1el). A link coming up drops it unrun. idle
+ * runs on the dispatcher fiber, must only enqueue, and returns false when it
+ * could not (it runs again on a later pass). No timer: every leg's end is
+ * followed by a dispatcher pass. */
+typedef struct fipsd_node_idle_watch {
+    void *user;
+    bool (*idle)(void *user, const fips_peer_identity *peer, const char *event_id);
+    char event_id[65]; /* the advert the declined attempt came from */
+} fipsd_node_idle_watch;
+bool fipsd_node_handlers_traversal_idle(fipsd_node_handlers *h, const fips_peer_identity *peer,
+    const fipsd_node_idle_watch *watch, GoChannel *cancel);
 int fipsd_node_handlers_disconnect(fipsd_node_handlers *h, const fips_node_addr *peer);
 /* The control `connect` command's decision (upstream Node::api_connect): an
  * ephemeral dial, not persisted and not redialled; for a peer whose link is

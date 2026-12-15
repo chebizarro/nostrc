@@ -561,7 +561,7 @@ static bool on_command(void *user, void *message)
         break;
     }
     case HCMD_TRAVERSAL_IDLE:
-        ticket_resolve(c->ticket, json_boolean(!hs_rec_find(h, &c->node) && !hs_dial_pending(h, &c->node)));
+        ticket_resolve(c->ticket, json_boolean(hs_peering_traversal_idle(h, &c->identity, c->idle.idle ? &c->idle : NULL)));
         break;
     }
     /* Originated datagrams change counters only; those are published from the
@@ -749,13 +749,15 @@ int fipsd_node_handlers_peer_connect(fipsd_node_handlers *h, const char *npub, c
     return 0;
 }
 
-bool fipsd_node_handlers_traversal_idle(fipsd_node_handlers *h, const fips_node_addr *peer, GoChannel *cancel)
+bool fipsd_node_handlers_traversal_idle(fipsd_node_handlers *h, const fips_peer_identity *peer,
+    const fipsd_node_idle_watch *watch, GoChannel *cancel)
 {
     handler_command *c = command_new(HCMD_TRAVERSAL_IDLE, 0);
     if (!c) return false;
     hs_control_ticket *t = ticket_new();
     if (!t) { command_free(c); return false; }
-    c->node = *peer; c->ticket = t;
+    c->identity = *peer; c->ticket = t;
+    if (watch) c->idle = *watch;
     if (enqueue(h, c)) { ticket_unref(t); return false; }
     json_t *reply = ticket_wait(t, 0, cancel);
     bool idle = json_is_true(reply);
