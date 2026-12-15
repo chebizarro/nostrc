@@ -17,7 +17,6 @@
  * second writer. */
 #define _POSIX_C_SOURCE 200809L
 #include "sched.h"
-#include "../debug/debug.h"
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>

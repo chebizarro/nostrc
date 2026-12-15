@@ -185,6 +185,10 @@ void     gof_stats_release(gof_fiber *f);
 /* Read once at scheduler init: GOF_SCHED_STATS=1 turns statistics on unless
  * gof_sched_stats_set_enabled() already chose. */
 void     gof_stats_init_from_env(void);
+/* debug/introspect.c: call fn for every registered fiber under the registry
+ * lock, so a fiber cannot be unregistered (and freed) while fn runs. fn must
+ * not take scheduler locks that a worker holds while unregistering. */
+void     gof_introspect_foreach(void (*fn)(gof_fiber *f, void *user), void *user);
 /* Name a libgo-created thread for tracers (gof-wN, gof-pollN). Not applied to
  * a caller's thread that becomes worker 0 under gof_run(). */
 void     gof_name_thread(const char *prefix, int index);
