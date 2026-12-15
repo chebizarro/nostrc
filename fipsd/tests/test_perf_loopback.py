@@ -7,7 +7,9 @@ import sys
 from unittest.mock import patch
 from types import SimpleNamespace
 import unittest
-from perf_loopback import ControlError, Failure, counter_delta, metric_counters, run_driver, sustainable_search
+from perf_loopback import (ControlError, Failure, bracket, counter_bracket, counter_delta, metric_counters,
+                           placement_summary, run_driver, schedstat_delta, stall_exposure, sustainable_search,
+                           wakeup_events)
 
 
 class SearchTest(unittest.TestCase):
@@ -69,6 +71,90 @@ print('{}')
                 run_driver([sys.executable, '-c', script], [11], 5)
         with self.assertRaises(subprocess.TimeoutExpired):
             run_driver([sys.executable, '-c', 'import sys; sys.stdin.read()'], [], .1)
+
+
+class MarkerCallbackTest(unittest.TestCase):
+    def test_callback_runs_at_each_marker_before_the_acknowledgement(self):
+        script = """
+import sys
+for marker in ('START', 'END'):
+    print('FIPSD_PERF_TRAFFIC_' + marker, file=sys.stderr, flush=True)
+    assert sys.stdin.readline() == '\\n'
+print('{}')
+"""
+        seen = []
+        with patch('perf_loopback.cpu_seconds', return_value=0):
+            run_driver([sys.executable, '-c', script], [11], 5, on_marker=lambda name, pid: seen.append((name, pid > 0)))
+        self.assertEqual(seen, [('START', True), ('END', True)])
+
+
+class StallExposureTest(unittest.TestCase):
+    def test_run_delay_deltas(self):
+        before = {1: ('fipsd', 100, 1000000, 5), 2: ('gof-w0', 0, 0, 0)}
+        after = {1: ('fipsd', 200, 3000000, 9), 2: ('gof-w0', 50, 500000, 2), 3: ('gof-w1', 10, 4000000, 1)}
+        delta = schedstat_delta(before, after)
+        self.assertEqual([t['tid'] for t in delta['threads']], [3, 1, 2])
+        self.assertAlmostEqual(delta['delay_ms'], 6.5)
+        self.assertAlmostEqual(delta['max_thread_delay_ms'], 4.0)
+        self.assertIsNone(schedstat_delta(None, after))
+
+    def test_gap_against_flow_headroom(self):
+        with patch('perf_loopback.sys.platform', 'linux'):
+            exposed = stall_exposure({'max_read_gap_us': 2000.0, 'read_gaps_over_1ms': 1}, 500)
+            quiet = stall_exposure({'max_read_gap_us': 400.0, 'read_gaps_over_1ms': 0}, 500)
+        # 89 datagrams at 500 Mbit/s of 1200-byte payloads (52083.3 pps) last 1.709 ms.
+        self.assertAlmostEqual(exposed['threshold_us'], 1708.8, places=1)
+        self.assertTrue(exposed['client_stall_exposed'])
+        self.assertFalse(quiet['client_stall_exposed'])
+        self.assertNotIn('threshold_us', stall_exposure({'max_read_gap_us': 1.0}, None))
+        self.assertIsNone(stall_exposure({}, 500))
+
+
+class PlacementTest(unittest.TestCase):
+    @staticmethod
+    def role(name, runs, on_worker, with_dispatch=0):
+        return {'role': name, 'fibers': 1, 'runs': runs, 'migrations': 0, 'run_ns': runs * 1000,
+                'max_quantum_ns': 2000000, 'on_worker': on_worker, 'with': {'dispatch': with_dispatch}}
+
+    def test_collapse_needs_ingress_and_delivery_on_the_dispatchers_worker(self):
+        collapsed = {'roles': [self.role('(untagged)', 0, [0, 0]), self.role('dispatch', 100, [100, 0]),
+                               self.role('udp-rx', 50, [50, 0], 48), self.role('native-rx', 40, [40, 0], 39)]}
+        summary = placement_summary(collapsed)
+        self.assertTrue(summary['collapsed'])
+        self.assertNotIn('(untagged)', summary['roles'])
+        self.assertAlmostEqual(summary['roles']['udp-rx']['with_dispatch_share'], .96)
+        self.assertEqual(summary['roles']['dispatch']['max_quantum_ms'], 2.0)
+        spread = {'roles': [self.role('dispatch', 100, [100, 0]), self.role('udp-rx', 50, [5, 45], 5)]}
+        self.assertFalse(placement_summary(spread)['collapsed'])
+        self.assertIsNone(placement_summary(None))
+
+
+class WakeBracketTest(unittest.TestCase):
+    SCRIPT = """\
+    swapper     0 [001]   100.000000500: sched:sched_wakeup: comm=gof-poll0 pid=11 prio=120 target_cpu=002
+    swapper     0 [001]   100.000000700: sched:sched_wakeup: comm=gof-w0 pid=12 prio=120 target_cpu=003
+    other     999 [001]   100.000000800: sched:sched_wakeup: comm=gof-w0 pid=77 prio=120 target_cpu=003
+    swapper     0 [001]   100.000002000: sched:sched_wakeup: comm=gof-poll0 pid=11 prio=120 target_cpu=002
+    swapper     0 [001]   100.000002100: sched:sched_wakeup: comm=gof-w0 pid=12 prio=120 target_cpu=003
+    swapper     0 [001]   100.000009000: sched:sched_wakeup: comm=gof-w0 pid=12 prio=120 target_cpu=003
+"""
+
+    def test_wakes_are_counted_inside_send_read_windows(self):
+        tids = {11: 'gof-poll0', 12: 'gof-w0'}
+        events = wakeup_events(self.SCRIPT, tids)
+        self.assertEqual(len(events), 5)  # another process's gof-w0 is not ours
+        result = bracket([[100000000400, 100000001000], [100000001900, 100000002500]], events, tids)
+        self.assertEqual(result['wakes_in_windows'], 4)
+        self.assertEqual(result['wakes_per_readiness'], 2.0)
+        self.assertEqual(result['by_thread'], {'gof-poll0': 2, 'gof-w0': 2})
+        self.assertEqual(result['wakes_per_window_histogram'], {'2': 2})
+        self.assertEqual(result['unbracketed_wakes'], 1)
+
+    def test_counters_per_readiness(self):
+        run = {'rounds': 10, 'sched_stats': {'wakes': {'poll_returns': 10, 'sig_poller': 10, 'sig_all': 0,
+                                                       'enq_poller': 10, 'poller_target_busy': 0}}}
+        self.assertEqual(counter_bracket(run)['thread_wakes_per_readiness'], 2.0)
+        self.assertIsNone(counter_bracket({'rounds': 1, 'sched_stats': None}))
 
 
 class NativeCountersTest(unittest.TestCase):

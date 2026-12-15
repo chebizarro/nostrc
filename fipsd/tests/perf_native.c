@@ -77,6 +77,10 @@ typedef struct receiver {
     fips_native_stream *stream;
     int fd;
     uint64_t deadline, received, highest;
+    /* Stall exposure (nostrc-u19cz.23): the longest wait between two
+     * successful reads, measured with the clock read each loop already takes,
+     * and how many waits exceeded 1 ms. */
+    uint64_t max_read_gap, read_gaps_over_1ms;
 } receiver;
 static void *drain(void *arg)
 {
@@ -87,6 +91,7 @@ static void *drain(void *arg)
     CHECK(!pthread_mutex_unlock(&r->mu));
     size_t cap = 65536; uint8_t *seen = calloc(cap, 1); CHECK(seen);
     uint8_t expected[PAYLOAD]; memset(expected, 0xa5, sizeof expected);
+    uint64_t last_read = 0;
     for (;;) {
         uint64_t current = now();
         if (current >= r->deadline) break;
@@ -106,6 +111,12 @@ static void *drain(void *arg)
         }
         if (len == -EINTR) continue;
         CHECK(len == PAYLOAD);
+        if (last_read) {
+            uint64_t gap = current - last_read;
+            if (gap > r->max_read_gap) r->max_read_gap = gap;
+            if (gap > UINT64_C(1000000)) ++r->read_gaps_over_1ms;
+        }
+        last_read = current;
         uint64_t seq; memcpy(&seq, bytes, sizeof(seq));
         CHECK(seq < UINT64_C(1000000000));
         size_t slot = (size_t)(seq / 8);
@@ -237,6 +248,8 @@ int main(int argc, char **argv)
         PAYLOAD, WINDOW, received, sent, sent - received, (double)elapsed / 1e9,
         (double)received * PAYLOAD * 8 * 1000.0 / (double)elapsed, n);
     printf("\"local_backpressure\":%" PRIu64 ",", backpressure);
+    printf("\"max_read_gap_us\":%.3f,\"read_gaps_over_1ms\":%" PRIu64 ",",
+        (double)r.max_read_gap / 1000.0, r.read_gaps_over_1ms);
     if (mbps) printf("\"target_mbps\":%.6f,\"offered_mbps\":%.6f,\"accepted\":%" PRIu64
         ",\"loss_fraction\":%.9f,\"drain_s\":0.2,",
         mbps, (double)offered * PAYLOAD * 8 * 1000.0 / (double)elapsed, accepted,

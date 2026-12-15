@@ -6,12 +6,21 @@ is delivered 1200-byte payload Mbit/s under unpaced offered load (loss reported)
 serial same-clock one-way and round-trip, not RTT/2. CPU accounting records
 both the marked send window and the whole driver invocation; getrusage deltas
 also record each child's full lifetime. Setup observations are outside traffic.
+
+Stall exposure (nostrc-u19cz.23, wave 30 design 7.2): every row carries the
+client driver's longest gap between reads and, on Linux, each process's
+per-thread run delay (/proc/<pid>/task/*/schedstat) between the traffic
+markers. --sched-stats (untimed placement traces only) runs the C daemons with
+libgo's scheduler statistics on and reads them at the markers. --wake-bracket
+runs libgo's idle wake-bracket probe instead of a daemon pair.
 """
 import argparse
+import bisect
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import resource
 import socket
 import subprocess
@@ -62,8 +71,89 @@ def cpu_seconds(pid):
     return result + days * 86400
 
 
-def run_driver(command, pids, timeout):
-    """Read CPU boundary events without polling; retain a bounded child timeout."""
+def schedstat(pid):
+    """{tid: (comm, run_ns, run_delay_ns, timeslices)} of a Linux process's
+    threads, or None elsewhere. A thread may exit while it is read."""
+    if not sys.platform.startswith('linux'):
+        return None
+    threads = {}
+    try:
+        tasks = list(Path(f'/proc/{pid}/task').iterdir())
+    except OSError:
+        return None
+    for task in tasks:
+        try:
+            run, delay, slices = (int(x) for x in (task / 'schedstat').read_text().split()[:3])
+            comm = (task / 'comm').read_text().strip()
+        except (OSError, ValueError):
+            continue
+        threads[int(task.name)] = (comm, run, delay, slices)
+    return threads
+
+
+def schedstat_delta(before, after):
+    """Run delay (time runnable but not running) accrued between two
+    schedstat() snapshots: the process total, its worst thread, and every
+    thread, worst first. A thread born in between counts from zero."""
+    if before is None or after is None:
+        return None
+    threads = []
+    for tid, (comm, run, delay, slices) in after.items():
+        _, run0, delay0, slices0 = before.get(tid, (comm, 0, 0, 0))
+        threads.append({'tid': tid, 'comm': comm, 'run_ms': (run - run0) / 1e6,
+                        'delay_ms': (delay - delay0) / 1e6, 'timeslices': slices - slices0})
+    threads.sort(key=lambda t: -t['delay_ms'])
+    return {'delay_ms': sum(t['delay_ms'] for t in threads),
+            'max_thread_delay_ms': threads[0]['delay_ms'] if threads else 0.0, 'threads': threads}
+
+
+# Receiver headroom of one native flow in whole 1200-byte datagrams: client
+# socket + flow queue + feeder batch (wave 30 design 4.3, probe P1).
+FLOW_HEADROOM = {'darwin': 86, 'linux': 89}
+
+
+def stall_exposure(row, rate_mbps):
+    """The client's longest read gap against H/lambda, the time one flow's
+    headroom lasts at the offered rate. A paced row whose gap exceeded it is
+    client-stall-exposed: its loss still counts, tallied apart."""
+    gap = row.get('max_read_gap_us')
+    if gap is None:
+        return None
+    exposure = {'max_read_gap_us': gap, 'read_gaps_over_1ms': row.get('read_gaps_over_1ms')}
+    headroom = FLOW_HEADROOM.get('linux' if sys.platform.startswith('linux') else sys.platform)
+    if rate_mbps and headroom:
+        threshold = headroom / (rate_mbps * 1e6 / (1200 * 8)) * 1e6
+        exposure.update(headroom_datagrams=headroom, threshold_us=threshold,
+                        client_stall_exposed=gap > threshold)
+    return exposure
+
+
+def placement_summary(stats):
+    """Per role, from one sched_stats window: runs, share of runs on the
+    role's busiest worker, share started on the dispatcher's current worker,
+    migrations and longest quantum. Collapse (wave 30 design 4.1): ingress and
+    delivery share the dispatcher's worker for >= 90% of their runs."""
+    if not stats:
+        return None
+    roles = {}
+    for role in stats['roles']:
+        runs = role['runs']
+        if not runs:
+            continue
+        roles[role['role']] = {
+            'fibers': role['fibers'], 'runs': runs, 'migrations': role['migrations'],
+            'busiest_worker_share': max(role['on_worker'] or [0]) / runs,
+            'with_dispatch_share': (role['with'].get('dispatch', 0) / runs
+                                    if role['role'] != 'dispatch' else None),
+            'max_quantum_ms': role['max_quantum_ns'] / 1e6, 'run_ms': role['run_ns'] / 1e6}
+    shares = [roles[r]['with_dispatch_share'] for r in ('udp-rx', 'native-rx', 'native-feed') if r in roles]
+    return {'roles': roles, 'collapsed': bool(shares) and 'dispatch' in roles and min(shares) >= .9}
+
+
+def run_driver(command, pids, timeout, on_marker=None):
+    """Read CPU boundary events without polling; retain a bounded child timeout.
+    on_marker(name, driver_pid), if given, runs at each marker after the CPU
+    sample and before the driver is acknowledged."""
     boundaries, errors, stderr = [], [], []
     with tempfile.TemporaryFile(mode='w+t') as output:
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.PIPE,
@@ -77,6 +167,8 @@ def run_driver(command, pids, timeout):
                                     or line.strip() != 'FIPSD_PERF_TRAFFIC_' + expected[len(boundaries)]):
                                 raise Failure(f'unexpected driver CPU marker: {line.strip()}')
                             boundaries.append([cpu_seconds(pid) for pid in pids])
+                            if on_marker:
+                                on_marker(expected[len(boundaries) - 1], driver.pid)
                             driver.stdin.write('\n')
                             driver.stdin.flush()
                         else:
@@ -182,6 +274,8 @@ def counter_delta(before, after):
 
 def run_pair(args, roles, root):
     env = dict(os.environ, FIPSD_WORKERS='2', TOKIO_WORKER_THREADS='2', NO_COLOR='1')
+    if getattr(args, 'sched_stats', False):
+        env.update(GOF_SCHED_STATS='1')
     nodes, apis, ports = [], [], []
     result = None
     failure = None
@@ -272,12 +366,32 @@ transports:
                 # Native listener teardown is asynchronous. A distinct port
                 # isolates each probe without restarting either daemon.
                 command.extend((str(rate), str(4243 + probe_index)))
+            pids = [node.daemon.proc.pid for node in nodes]
+            marks = {}
+
+            def on_marker(name, driver_pid):
+                # Run delay of both daemons and the driver at each marker; the
+                # scheduler statistics window opens at START, read at END.
+                marks[name] = [schedstat(pid) for pid in pids + [driver_pid]]
+                if getattr(args, 'sched_stats', False):
+                    marks[name + '_sched'] = [node.query('sched_stats', {'reset': name == 'START'})
+                                              if role == 'c' else None for node, role in zip(nodes, roles)]
+
             stdout, traffic_before, traffic_after = run_driver(
-                command, [node.daemon.proc.pid for node in nodes], timeout=seconds + 120)
+                command, pids, timeout=seconds + 120, on_marker=on_marker)
             elapsed = time.monotonic() - start
             after = [cpu_seconds(node.daemon.proc.pid) for node in nodes]
             row = json.loads(stdout)
             row['traffic_wall_s'] = elapsed
+            row['stall'] = stall_exposure(row, rate)
+            row['stall_run_delay'] = None
+            if 'START' in marks and 'END' in marks and sys.platform.startswith('linux'):
+                row['stall_run_delay'] = [dict(process=label, **(schedstat_delta(b, a) or {}))
+                                          for label, b, a in zip(list(roles) + ['driver'],
+                                                                 marks['START'], marks['END'])]
+            if 'END_sched' in marks:
+                row['sched_stats'] = marks['END_sched']
+                row['placement'] = [placement_summary(stats) for stats in marks['END_sched']]
             # The probe's native counter changes per daemon (sender first):
             # where its losses were counted, e.g. native.drop_flow_queue_full.
             row['native_counters'] = [counter_delta(b, metric_counters(node))
@@ -336,13 +450,98 @@ transports:
     return result
 
 
+# One kernel sched_wakeup in `perf script --ns` output: timestamp, target comm, target pid.
+WAKEUP = re.compile(r'\s(\d+)\.(\d{9}):\s+sched:sched_wakeup:.*?comm=(\S+) pid=(\d+)')
+
+
+def wakeup_events(script, tids):
+    """(monotonic ns, tid) of every wakeup targeting one of tids."""
+    events = []
+    for line in script.splitlines():
+        match = WAKEUP.search(line)
+        if match and int(match.group(4)) in tids:
+            events.append((int(match.group(1)) * 1000000000 + int(match.group(2)), int(match.group(4))))
+    return sorted(events)
+
+
+def bracket(windows, events, tids):
+    """Kernel wakes of the libgo threads inside each send->read window (wave 27's
+    method): per readiness, per thread, the per-window histogram, and the wakes
+    no window holds (startup, teardown, the spacing sleeps)."""
+    starts = [window[0] for window in windows]
+    counts = [0] * len(windows)
+    by_thread = {comm: 0 for comm in tids.values()}
+    outside = 0
+    for ts, tid in events:
+        i = bisect.bisect_right(starts, ts) - 1
+        if i >= 0 and ts <= windows[i][1]:
+            counts[i] += 1
+            by_thread[tids[tid]] += 1
+        else:
+            outside += 1
+    histogram = {}
+    for n in counts:
+        histogram[str(n)] = histogram.get(str(n), 0) + 1
+    return {'windows': len(windows), 'wakes_in_windows': sum(counts),
+            'wakes_per_readiness': sum(counts) / len(windows) if windows else None,
+            'by_thread': by_thread, 'wakes_per_window_histogram': histogram, 'unbracketed_wakes': outside}
+
+
+def counter_bracket(run):
+    """libgo's own wake counters over the probe's windows: kernel->poller wakes
+    (poller returns) plus condvar signals to workers, per readiness."""
+    stats = run.get('sched_stats')
+    if not stats:
+        return None
+    wakes = stats['wakes']
+    signals = sum(value for key, value in wakes.items() if key.startswith('sig_'))
+    return {'readiness': run['rounds'], 'poll_returns': wakes['poll_returns'], 'worker_signals': signals,
+            'thread_wakes_per_readiness': (wakes['poll_returns'] + signals) / run['rounds'], 'wakes': wakes}
+
+
+def wake_bracket(args):
+    """Idle wake-bracket: libgo's bench_wake_bracket probe, its own counters
+    everywhere, and on Linux the kernel's sched_wakeup events of its poller and
+    worker bracketed by each send->read window (needs passwordless sudo perf)."""
+    command = [args.wake_bracket, str(args.wake_rounds), str(args.wake_spacing_ms)]
+    timeout = 60 + args.wake_rounds * (args.wake_spacing_ms + 50) / 1000
+    result = {'schema': 1, 'machine': {'system': platform.system(), 'release': platform.release(),
+              'arch': platform.machine(), 'cpus': os.cpu_count()}, 'probe': command}
+    run = json.loads(subprocess.run(command, env=dict(os.environ, GOF_SCHED_STATS='1'), capture_output=True,
+                                    text=True, check=True, timeout=timeout).stdout)
+    if run['reads'] != args.wake_rounds or run['parks'] < args.wake_rounds:
+        raise Failure(f'wake probe did not complete its rounds: {run["parks"]} parks, {run["reads"]} reads')
+    result['counters'] = counter_bracket(run)
+    if sys.platform.startswith('linux'):
+        with tempfile.TemporaryDirectory(prefix='wb', dir=args.work_dir) as tmp:
+            data = Path(tmp) / 'bracket.data'
+            # sudo drops the environment: the traced probe runs with statistics off.
+            traced = subprocess.run(['sudo', '-n', 'perf', 'record', '-q', '-a', '--clockid', 'mono',
+                                     '-e', 'sched:sched_wakeup', '--filter', 'comm == "gof-poll0" || comm == "gof-w0"',
+                                     '-o', str(data), '--', *command],
+                                    capture_output=True, text=True, check=True, timeout=timeout)
+            traced = json.loads(traced.stdout)
+            script = subprocess.run(['sudo', '-n', 'perf', 'script', '--ns', '-i', str(data)],
+                                    capture_output=True, text=True, check=True, timeout=300).stdout
+        tids = {t['tid']: t['comm'] for t in traced['threads'] if t['comm'] in ('gof-poll0', 'gof-w0')}
+        if len(tids) != 2:
+            raise Failure(f'probe threads not found: {traced["threads"]}')
+        result['kernel'] = bracket(traced['windows'], wakeup_events(script, tids), tids)
+    return result
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--fipsd', required=True)
+    p.add_argument('--fipsd')
     p.add_argument('--fipsctl', help='Capture each node with a profiling-enabled fipsctl')
     p.add_argument('--profile-dir', type=Path, help='Capture sink (non-root; root uses /var/log/fips)')
     p.add_argument('--rust', default=os.environ.get('FIPSD_UDP_INTEROP_RUST_BINARY', ''))
-    p.add_argument('--native-tool', required=True)
+    p.add_argument('--native-tool')
+    p.add_argument('--sched-stats', action='store_true',
+                   help='untimed placement trace: daemons run with GOF_SCHED_STATS=1, read at the traffic markers')
+    p.add_argument('--wake-bracket', metavar='PROBE', help="run libgo's gof_bench_wake_bracket instead of a pair")
+    p.add_argument('--wake-rounds', type=int, default=200)
+    p.add_argument('--wake-spacing-ms', type=int, default=8)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--paced', action='store_true', help='report-only sustainable offered-rate search')
     mode.add_argument('--paced-rate', type=float, metavar='MBPS', help='one fixed-rate probe per pairing')
@@ -358,6 +557,20 @@ def main():
     p.add_argument('--pairs', default='c-c,rust-rust,c-rust',
                    help='comma-separated sender-receiver pairings, in rotation order (default: all three)')
     args = p.parse_args()
+    if args.wake_bracket:
+        if not 1 <= args.wake_rounds <= 100000 or not 0 <= args.wake_spacing_ms <= 1000:
+            p.error('wake-rounds=1..100000, wake-spacing-ms=0..1000 required')
+        args.wake_bracket = str(Path(args.wake_bracket).resolve(strict=True))
+        args.work_dir.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(wake_bracket(args), indent=2, allow_nan=False) + '\n'
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(text)
+        else:
+            print(text, end='')
+        return 0
+    if not args.fipsd or not args.native_tool:
+        p.error('--fipsd and --native-tool are required (or --wake-bracket)')
     known = ('c-c', 'rust-rust', 'c-rust')
     selected = [pair.strip() for pair in args.pairs.split(',') if pair.strip()]
     if not selected or any(pair not in known for pair in selected) or len(set(selected)) != len(selected):
