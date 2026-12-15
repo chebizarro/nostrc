@@ -346,3 +346,41 @@ work can go to Codex.
   - macOS: ASan and TSan 311/311 with 0 warnings, `fips-diff` 18/18, the repeat set ×10 (ASan 94/94; TSan, split into two halves, 44/44 and 50/50), soak passed (655 s).
   - Linux: GCC `-Werror` 306/306 with 0 warnings, the set ×20 (91/91), privileged netns interop passed.
   - Windows ARM64: 0 warnings with a private libsoup 3.8.1, 198/198, ustack/FipsNode/IPv6/TCP/UDP/netmon/stats/Nostr/farewell/connect ×30 (57/57).
+
+**Wave 39 (merged at cbaf46034):**
+- **Embedded library (libfipsnode) and Nostr rendezvous:**
+  - `w66or` (P1): a `fips_node_stop()` that races `fips_node_start()` always drains, shuts down and joins the runtime. `fips_node_start` records the thread under `node->mu` before `start_done` is published. New test: `FipsNodeStartStopRaceTest` (seam-driven), plus a 40-round start/stop mode for the shared and static tests.
+  - `89qiv` (P1): a node restarted with the same key re-links over the rendezvous in about 2.3 s instead of after B's 120 s answer window.
+    - Cause: our traversal kept a handed-off session ESTABLISHED until the attempt deadline, where upstream ends it at `punched`, so A dropped both its own CONNECT and B's fresh offer.
+    - A new attempt for a key now supersedes that key's handed-off session.
+    - Both rendezvous tests gain a same-key restart phase.
+  - `edu77` (P2): the host can see rendezvous health. **libfipsnode is now ABI 5**, additively:
+    - new enum `fips_rendezvous_state` (NONE, CONNECTING, UP, FAILED);
+    - new `fips_node_status` fields `rendezvous`, `relays`, `relays_usable`, `relays_live` and `advert_published`, carved from the reserved space, so the struct size is unchanged;
+    - new event `FIPS_EVENT_RENDEZVOUS = 11`.
+    - A RUNNING node whose rendezvous FAILED reports DEGRADED, and `fips_node_peer_add` then returns ENETDOWN. The exports are unchanged (27).
+    - Health is driven by events: UP means every REQ on a live advert relay and a live signal relay is past EOSE, and `advert_published` is set only on an OK true.
+  - `iyyk8`: the NIP-11 gate counts the refetch's extra subscription. The refetch makes room through the da3zw swap or skips that relay. An `error:` CLOSED is re-sent once there's room; a `rate-limited:` CLOSED waits for the relay's backoff.
+- **Userspace TCP stack:**
+  - `ip5iq` (P1): a graceful stop no longer reports quiesced while the up pump holds bytes it has just read. The check now samples the socket before the in-flight count, the reverse of the pump's order. New tests: `FipsdUstackStopInflight{,LoopbackTcp}Test`, seam-driven; before the fix the reader got 0 of 3000 bytes.
+  - `73694`: packets already queued in the pipes are fed into lwIP before its timers run, so an ACK that has arrived can't lose to an RTO or TLP. New test: `FipsdUstackQueuedAckTest` (before the fix, 2 RTOs per run).
+  - `xxptg`: closed on the mechanism (73694). 402 loaded Windows runs per build showed 0 failures either way.
+- **Node:**
+  - `4pg4o` (P2): settlement plans, rekey records and Bloom's per-bit counts are off the dispatcher stack. The peak dispatcher stack under macOS ASan Debug went from 228,896 to 47,232 bytes of 262,144.
+    - Guards: `-Wframe-larger-than=16384` on the dial/settle sources, and `FipsdNodeStackBudgetTest`, which fails above half the stack. `session.c` is excluded from the frame limit and tracked as `ulogl`.
+    - libgo gains `gof_stack_paint` for the measurement.
+  - `2fbim`: a connection-closed event waits for the frames read before it, so a Disconnect followed by EOF is recorded as a Disconnect with the sender's reason. New test: `FipsdNodeCarrierClosedTest`.
+  - `qi3vl`: a close for a replaced connection is ignored, and TCP accepts a new connection while a closed one drains, matching upstream. An operator `connect` right after a `disconnect` links. New test: `FipsdTcpReconnectTest`.
+  - `3r1yt`: the control `connect` (fresh dial) and `disconnect` replies are byte-exact with upstream `api_connect`/`api_disconnect`. New test: `FipsdControlRepliesTest`. A disconnect of a peer that is only being dialled still differs from upstream; that's `jck95`.
+- **Windows build:**
+  - `2dx8n`: the non-FIPS test sources (nip55l core, libblossom, libvault, top-level tests) build on native Windows ARM64. The full all-target build has 0 warnings and its CTest passes from a plain MSYS2 PATH (454 passed, 6 capability skips, 0 failed).
+  - `eymbm`: the NIP-05/11/46/47 tests find the build-tree JSON DLL.
+  - `lv8g1`: libnostr closes a retired WebSocket synchronously between service calls. On Windows, lws can advance a writable upgrade and replace the timeout an async kill depends on, leaving a detached connection open. `test_relay_teardown_leaks` went from 21/30 to 30/30.
+- **Found at integration:**
+  - Only the usual `VERSION_MANIFEST.md` conflicts. The node lane's paragraphs no longer claim ABI 4 (cbaf46034).
+  - The first integrated gate run was invalidated because the Mac went into clamshell sleep mid-run. Its TSan "timeouts" were tests that had already finished but couldn't exit while suspended. Mac gates were rerun one at a time under `caffeinate`.
+- **New beads:** `frbjo`, `7axc8`, `99vl0`, `ulogl`, `l0blp` and `jck95`.
+- **Integrated gates:**
+  - macOS: ASan 321/321 and TSan 321/321 (0 warnings in our code; nsync's deprecations only), `fips-diff` 18/18, the repeat set ×10 (ASan 108/108; TSan halves 47/47 and 61/61, with 0 TSan reports), soak passed (662 s).
+  - Linux: GCC `-Werror` 316/316 with 0 warnings, the set ×20 (98/98), privileged netns interop passed.
+  - Windows ARM64: 0 warnings with a private libsoup 3.8.2, 206/206, ustack/FipsNode/IPv6/TCP/UDP/netmon/stats/Nostr/farewell/connect ×30 (63/63).
