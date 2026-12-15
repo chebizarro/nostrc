@@ -2,6 +2,8 @@
  * they attribute runs to roles and workers, survive fiber exit, restart on
  * reset, and count one poller enqueue per idle readiness. */
 #define _POSIX_C_SOURCE 200809L
+/* The assertions carry the test's calls; keep them in Release too. */
+#undef NDEBUG
 #include "libgo/fiber.h"
 #include "libgo/fiber_chan.h"
 #include "test_net.h"

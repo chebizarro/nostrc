@@ -15,7 +15,6 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 #include "libgo/fiber.h"
-#include <assert.h>
 #include <dirent.h>
 #include <errno.h>
 #include <pthread.h>
@@ -25,6 +24,10 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Checked in every build type: these calls are the probe's work, so they
+ * cannot sit inside assert(), which NDEBUG (Release) compiles out. */
+#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "%s:%d: %s failed\n", __FILE__, __LINE__, #expr); abort(); } } while (0)
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
@@ -93,11 +96,11 @@ int main(int argc, char **argv) {
   }
   sent_ns = calloc((size_t)rounds, sizeof(*sent_ns));
   read_ns = calloc((size_t)rounds, sizeof(*read_ns));
-  assert(sent_ns && read_ns);
-  assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
-  assert(gof_set_nworkers(1) == 0 && gof_set_npollers(1) == 0);
-  assert(gof_start_background(0) == 0);
-  assert(gof_spawn(reader, NULL, 0));
+  CHECK(sent_ns && read_ns);
+  CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+  CHECK(gof_set_nworkers(1) == 0 && gof_set_npollers(1) == 0);
+  CHECK(gof_start_background(0) == 0);
+  CHECK(gof_spawn(reader, NULL, 0));
   int stats = gof_sched_stats_enabled();
   for (int i = 0; i < rounds; ++i) {
     pthread_mutex_lock(&mu);
@@ -108,7 +111,7 @@ int main(int argc, char **argv) {
     if (i == 0 && stats) gof_sched_stats_reset(); /* the window: the sends and reads only */
     unsigned char byte = (unsigned char)i;
     sent_ns[i] = now_ns();
-    assert(write(sv[1], &byte, 1) == 1);
+    CHECK(write(sv[1], &byte, 1) == 1);
   }
   pthread_mutex_lock(&mu);
   while (reads < rounds) pthread_cond_wait(&cv, &mu);
@@ -117,7 +120,7 @@ int main(int argc, char **argv) {
   if (stats) {
     size_t need = gof_sched_stats_json(NULL, 0);
     json = malloc(need + 1);
-    assert(json);
+    CHECK(json);
     gof_sched_stats_json(json, need + 1);
   }
   printf("{\"rounds\":%d,\"spacing_ms\":%d,\"parks\":%d,\"reads\":%d,", rounds, spacing_ms, parks, reads);
