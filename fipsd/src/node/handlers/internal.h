@@ -326,6 +326,10 @@ struct fipsd_node_handlers {
     /* Output lists: a machine's outputs are executed to completion before any
      * nested machine step; deliveries are deferred past the execute call. */
     fips_rekey_outputs link_out, session_out, step_out;
+    /* A closed session's carry, which nothing reads: session.c close_entry's,
+     * wiped as soon as the removal returns (a ~8.5 KB stack local on the
+     * tick's idle purge before nostrc-ulogl). */
+    fips_rekey_carry session_discard;
     /* Peers and pending legs */
     peer_rec *recs;
     pending_leg *legs;
@@ -547,6 +551,7 @@ void fipsd_dp_stated(handlers *h, const fips_node_addr *peer, fips_fsp_coords co
 bool hs_lookup_initiate(handlers *h, const fips_node_addr *target);
 fips_probe_lookup_outcome_kind hs_lookup_initiate_outcome(handlers *h, const fips_node_addr *target, size_t *fanout);
 void hs_lookup_tick(handlers *h, fips_instant now);
+/* capacity 0 (addrs may be NULL): whether dest is cached, nothing copied. */
 bool hs_cache_lookup(handlers *h, const fips_node_addr *dest, fips_node_addr *addrs, size_t capacity, size_t *count, uint16_t *path_mtu);
 const fips_tree_coordinate *hs_cache_coords(void *ctx, const fips_node_addr *dest, fips_instant now);
 /* session.c */

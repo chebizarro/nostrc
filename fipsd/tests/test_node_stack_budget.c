@@ -9,6 +9,7 @@
  * does not own fiber stacks (Windows) nothing is painted and the test skips;
  * fipsd's -Wframe-larger-than on the chain's sources guards frames there. */
 #include "handshake_fixture.h"
+#include "node_test.h"
 #include <libgo/fiber.h>
 #include <stdio.h>
 #include <string.h>
@@ -90,8 +91,95 @@ static void inbound_chain(void)
     measure("msg1 install, proven restart, disconnect");
     hf_destroy(&f);
 }
+/* nostrc-ulogl: the session send path on the dispatcher, beside a live link
+ * with no session and no coordinates for the peer yet: a datagram is held
+ * behind a lookup (session_send's no-entry branch), a session opens and the
+ * next datagram queues on it, the tick steps it (its reachability probe and
+ * the held queue's retry) and every session closes. session_send and
+ * hs_session_tick each once held a whole session_ext (~33 KB) for their
+ * coordinate probe. */
+typedef struct session_leg { bool held, opened, queued; } session_leg;
+static void session_calls(handshake_fixture *f, void *arg)
+{
+    session_leg *r = arg;
+    uint8_t payload[1200];
+    memset(payload, 0x5a, sizeof payload);
+    r->held = hs_session_send(f->h, &f->remote.node_addr, 0x9000, 0x9001, payload, sizeof payload);
+    r->opened = hs_session_open(f->h, &f->remote.node_addr, NULL);
+    r->queued = hs_session_send(f->h, &f->remote.node_addr, 0x9000, 0x9001, payload, sizeof payload);
+    hs_session_tick(f->h, hs_now(f->h));
+    hs_session_close_all(f->h);
+}
+static void session_chain(void)
+{
+    handshake_fixture f; hf_init(&f);
+    hf_start(&f, 0x44);
+    hf_send(&f, f.client, f.msg1.bytes, f.msg1.len);
+    hf_finish(&f); hf_heartbeat(&f);
+    hf_state live; hf_snapshot(&f, &live); assert(live.peers == 1);
+    session_leg r = {0};
+    hf_call(&f, session_calls, &r);
+    assert(r.held && r.opened && r.queued);
+    measure("session send held, opened, queued, tick, close");
+    hf_destroy(&f);
+}
+/* Two production nodes on the loopback transport: an FSP session opens under
+ * a datagram, which goes once it is up (the pending flush), and datagrams
+ * then go both ways on the established session: send_data -> send_message ->
+ * the seal on each side's dispatcher, and the receive path beside it. */
+static const char *yaml_a =
+    "node: {identity: {nsec: '1111111111111111111111111111111111111111111111111111111111111111', persistent: true}, control: {enabled: false}}";
+static const char *yaml_b =
+    "node: {identity: {nsec: '2222222222222222222222222222222222222222222222222222222222222222', persistent: true}, control: {enabled: false}}";
+static void expect_datagram(test_node *to, const test_node *from, size_t len)
+{
+    fipsd_node_notice *e = nt_await(to, FIPSD_NOTICE_DATAGRAM, &from->identity.node_addr, NT_WAIT_MS);
+    assert(e && e->len == len); free(e);
+}
+static void established_sends(void)
+{
+    fipsd_runtime_config rcfg; fipsd_runtime_config_default(&rcfg);
+    rcfg.workers = 2; rcfg.handle_signals = false;
+    fipsd_runtime *rt = fipsd_runtime_create(&rcfg); assert(rt);
+    fipsd_loopback_network *net = fipsd_loopback_network_create(); assert(net);
+    fipsd_node_handlers_config cfg; fipsd_node_handlers_config_default(&cfg);
+    cfg.peer_capacity = 4; cfg.tree_peer_capacity = 4; cfg.session_capacity = 4;
+    cfg.cache_entries = 64; cfg.notice_capacity = 256;
+    test_node a, b;
+    assert(nt_init(&a, net, "A", "loop:a", yaml_a, &cfg, 1));
+    assert(nt_init(&b, net, "B", "loop:b", yaml_b, &cfg, 1));
+    assert(fipsd_runtime_register(rt, fipsd_node_subsystem(a.node)) == 0);
+    assert(fipsd_runtime_register(rt, fipsd_node_subsystem(b.node)) == 0);
+    assert(fipsd_runtime_start(rt) == 0);
+    nt_identity(&a); nt_identity(&b);
+    assert(fipsd_node_handlers_connect(a.h, &b.identity, (fips_transport_id){1}, b.addr) == 0);
+    fipsd_node_notice *e = nt_await(&a, FIPSD_NOTICE_LINK_UP, &b.identity.node_addr, NT_WAIT_MS); assert(e); free(e);
+    e = nt_await(&b, FIPSD_NOTICE_LINK_UP, &a.identity.node_addr, NT_WAIT_MS); assert(e); free(e);
+    /* The largest datagram the loopback's 1280-byte MTU carries. */
+    uint8_t payload[FIPSD_HANDLERS_DATAGRAM_MAX];
+    size_t len = fips_framing_payload_limit(1280);
+    assert(len && len <= sizeof payload);
+    memset(payload, 0xa5, len);
+    assert(fipsd_node_handlers_send(a.h, &b.identity.node_addr, 1000, 2000, payload, len) == 0);
+    e = nt_await(&a, FIPSD_NOTICE_SESSION_UP, &b.identity.node_addr, NT_WAIT_MS); assert(e); free(e);
+    expect_datagram(&b, &a, len);
+    assert(fipsd_node_handlers_send(b.h, &a.identity.node_addr, 2000, 1000, payload, len) == 0);
+    expect_datagram(&a, &b, len);
+    assert(fipsd_node_handlers_send(a.h, &b.identity.node_addr, 1000, 2000, payload, len) == 0);
+    expect_datagram(&b, &a, len);
+    measure("session opened under a datagram, established sends both ways");
+    fipsd_runtime_shutdown(rt);
+    assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK);
+    nt_drain(&a); nt_drain(&b);
+    fipsd_runtime_destroy(rt);
+    nt_destroy(&a); nt_destroy(&b);
+    fipsd_loopback_network_destroy(net);
+}
+/* node_test.h helpers this test does not need. */
+static void (*const unused_helpers[])(void) = {(void (*)(void))nt_query, (void (*)(void))nt_print_trace};
 int main(void)
 {
+    (void)unused_helpers;
     gof_stack_paint(1); /* before the fixtures spawn their dispatchers */
     dial_chain();
     if (!worst) {
@@ -99,9 +187,11 @@ int main(void)
         return 77;
     }
     inbound_chain();
+    session_chain();
+    established_sends();
     size_t budget = worst_size / 100u * STACK_BUDGET_PERCENT;
     printf("deepest: %zu bytes; budget %zu (%u%% of %zu)\n", worst, budget, STACK_BUDGET_PERCENT, worst_size);
     assert(worst <= budget);
-    puts("stack budget: the dispatcher's handshake settlement chains fit: ok");
+    puts("stack budget: the dispatcher's handshake settlement and session send chains fit: ok");
     return 0;
 }

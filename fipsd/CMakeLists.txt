@@ -159,9 +159,9 @@ target_sources(fipsd_lib PRIVATE
 # dial/settle chain into libfips-core's settle core. No frame may hold a plan's
 # record or carry (scratch in node/settle/table.c) or another large copy, and
 # the compiler may not inline one into a caller: frames over 16 KB fail the
-# build; FipsdNodeStackBudgetTest holds the whole chain to a budget.
-# session.c is not yet under it: its send path still builds datagrams in
-# ~36 KB frames (nostrc-ulogl).
+# build; FipsdNodeStackBudgetTest holds the whole chain to a budget. session.c
+# joined once its send path and tick stopped holding a session_ext for a
+# coordinate probe (~36 KB frames, nostrc-ulogl).
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   set_property(SOURCE src/node/context.c
     src/node/settle/maps.c src/node/settle/table.c src/node/settle/exec/install.c
@@ -170,6 +170,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     src/node/handlers/lookup.c src/node/handlers/mmp.c src/node/handlers/path.c
     src/node/handlers/probe.c src/node/handlers/timeout.c src/node/handlers/native.c
     src/node/handlers/netmon.c src/node/handlers/provider.c src/node/handlers/peering.c
+    src/node/handlers/session.c
     APPEND PROPERTY COMPILE_OPTIONS "-Wframe-larger-than=16384")
 endif()
 

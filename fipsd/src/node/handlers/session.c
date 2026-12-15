@@ -53,6 +53,17 @@ static bool dest_coords(handlers *h, const fips_node_addr *dest, session_ext *x)
     if (hs_cache_lookup(h, dest, x->dest_coords, FIPSD_HANDLERS_COORD_ADDRS, &x->dest_count, &mtu)) { x->has_dest_coords = true; return true; }
     return false;
 }
+/* Whether dest_coords would find coordinates for dest, without copying them
+ * (it touches the cache entry as dest_coords does). The send path and the tick
+ * only ask; a session_ext to receive them is ~33 KB, which put those frames at
+ * ~36 KB on the dispatcher's fiber stack (nostrc-ulogl). */
+static bool dest_known(handlers *h, const fips_node_addr *dest)
+{
+    const fips_tree_coordinate *c = hs_tree_peer_coords(h, dest);
+    if (c && c->len) return true;
+    size_t count; uint16_t mtu;
+    return hs_cache_lookup(h, dest, NULL, 0, &count, &mtu);
+}
 static bool peer_key_for(handlers *h, const fips_node_addr *dest, fips_peer_key *out)
 {
     fipsd_active_peer *p = fipsd_peer_table_find(h->peers->table, dest);
@@ -496,8 +507,7 @@ static bool session_send(handlers *h, const fips_node_addr *dest, uint16_t sp, u
             fipsd_node_notice n = {.kind = FIPSD_NOTICE_SEND_FAILED, .peer = *dest};
             hs_notice_full(h, &n, NULL, 0); return false;
         }
-        session_ext probe = {0};
-        if (!dest_coords(h, dest, &probe)) {
+        if (!dest_known(h, dest)) {
             bool queued = reserved_port(sp, dp) ? hold_host(h, dest, sp, dp, payload, len) :
                 hold(h, dest, sp, dp, payload, len);
             if (queued) (void)hs_lookup_initiate(h, dest);
@@ -710,9 +720,10 @@ static void close_entry(handlers *h, fips_session_entry *entry, fips_rekey_close
     fips_node_addr peer = entry->peer;
     fipsd_dp_mtu_release(h->dataplane, &peer);
     h->dataplane->needs_publish = true;
-    fips_rekey_carry carry = {0};
     hs_outputs_clear(&h->session_out);
-    if (fips_session_table_remove(&h->sessions, entry, why, &h->session_out, &carry)) {
+    bool removed = fips_session_table_remove(&h->sessions, entry, why, &h->session_out, &h->session_discard);
+    sodium_memzero(&h->session_discard, sizeof h->session_discard);
+    if (removed) {
         /* The entry is wiped; its released leases still need executing. */
         for (size_t i = 0; i < h->session_out.count; ++i)
             if (h->session_out.items[i].kind == FIPS_REKEY_OUT_Release) {
@@ -762,8 +773,7 @@ void hs_session_tick(handlers *h, fips_instant now)
         if (!entry->occupied || !entry->machine.live) continue;
         session_ext *x = hs_session_ext(h, entry);
         /* Route facts gate own rekeys: a reachable destination and the session SRTT. */
-        session_ext probe = {0};
-        bool reachable = hs_rec_find(h, &entry->peer) != NULL || dest_coords(h, &entry->peer, &probe);
+        bool reachable = hs_rec_find(h, &entry->peer) != NULL || dest_known(h, &entry->peer);
         fips_rekey_input facts = {.kind = FIPS_REKEY_IN_PathFacts, .reachable = reachable};
         double srtt;
         if (x && x->mmp_live && fips_mmp_metrics_srtt_ms(&x->mmp.roles.metrics, &srtt)) {
