@@ -102,8 +102,9 @@ typedef struct ustack_rec {
     /* Lost retransmissions and tail losses (RACK-TLP, lighter; nostrc-w4ktp).
      * Times are fipsd_lwip_now_us(). */
     uint32_t srtt_us, rttvar_us, min_rtt_us;   /* smoothed round trip, its variation (RFC 6298), least (0: no sample yet) */
-    struct { uint32_t end; uint64_t at; } sent[RTT_RING];   /* segments sent once and not yet acknowledged, oldest first: */
-    uint8_t sent_first, sent_n;     /* their ends and send times, for a round trip sample from each ACK */
+    struct { uint32_t start, end; uint64_t at; } sent[RTT_RING];   /* the oldest segments sent once and not yet acknowledged: */
+    uint8_t sent_first, sent_n;     /* their ranges and send times, for a round trip sample from each ACK */
+    bool resent_on; uint32_t resent_lo, resent_hi;   /* the span resent and not yet acknowledged (Karn) */
     bool rtx_on;                    /* the hole at lastack was retransmitted and is still unacknowledged: */
     uint32_t rtx_seq, rtx_nxt;      /* its start; snd_nxt when that retransmission went */
     uint64_t rtx_at;
@@ -486,10 +487,14 @@ static unsigned sacked_above(const struct tcp_pcb *pcb, u32_t high)
  * duplicate ACKs, or none: either waited for lwIP's RTO (about 1 s, and a
  * go-back-N resend). From RFC 8985, on the state the hooks already keep:
  *  - A round trip estimate in microseconds (lwIP's counts 500 ms ticks):
- *    each ACK that moves times the last segment it covers, sent once, from
- *    the transmit hook (up to RTT_RING segments timed at once, so a burst's
- *    queueing counts, as RACK's per-segment times do); a retransmission
- *    voids the ones out (Karn). SRTT and RTTVAR as RFC 6298.
+ *    each ACK that moves times the last segment it covers, from the transmit
+ *    hook (up to RTT_RING segments timed at once, so a burst's queueing
+ *    counts, as RACK's per-segment times do; the oldest, as those are
+ *    acknowledged next). Karn by sequence, as Linux samples: an ACK that
+ *    covers resent data, or that jumps over data the peer had already SACKed
+ *    (its timing is the hole's repair), gives no sample; one that covers
+ *    only data sent once does, whatever was resent elsewhere. SRTT and
+ *    RTTVAR as RFC 6298.
  *  - RACK for the hole's retransmission. The recovery resends one hole at a
  *    time, the first unacknowledged segment, so only its latest
  *    retransmission is tracked. It is lost once data first sent after it is
@@ -531,25 +536,61 @@ static void rtt_sample(ustack_rec *r, uint64_t now, uint64_t at)
     }
     if (!r->min_rtt_us || m < r->min_rtt_us) r->min_rtt_us = m;
 }
-/* A segment sent once: timed until an ACK covers it. */
-static void rtt_sent(ustack_rec *r, uint32_t end, uint64_t now)
+/* A segment sent for the first time: timed until an ACK covers it. The ring
+ * keeps the oldest such segments, the next to be acknowledged; one sent
+ * while it is full goes untimed (nostrc-99vl0: dropping the oldest instead,
+ * as before, left no sample at all once more than RTT_RING segments were
+ * out and their ACKs came late: each ACK let new segments in, which pushed
+ * out the ones the next ACKs covered). One sent again as new, when a full
+ * pipe refused it, takes the later time. */
+static void rtt_sent(ustack_rec *r, uint32_t start, uint32_t end, uint64_t now)
 {
-    if (r->sent_n == RTT_RING) { r->sent_first = (uint8_t)((r->sent_first + 1u) % RTT_RING); --r->sent_n; }
+    if (r->sent_n) {
+        unsigned last = (r->sent_first + r->sent_n - 1u) % RTT_RING;
+        if (TCP_SEQ_LT(start, r->sent[last].end)) {
+            for (unsigned k = 0; k < r->sent_n; ++k) {
+                unsigned i = (r->sent_first + k) % RTT_RING;
+                if (TCP_SEQ_LT(r->sent[i].start, end) && TCP_SEQ_GT(r->sent[i].end, start)) r->sent[i].at = now;
+            }
+            return;
+        }
+    }
+    if (r->sent_n == RTT_RING) return;
     unsigned i = (r->sent_first + r->sent_n) % RTT_RING;
-    r->sent[i].end = end; r->sent[i].at = now;
+    r->sent[i].start = start; r->sent[i].end = end; r->sent[i].at = now;
     ++r->sent_n;
 }
-/* An ACK up to `ackno`: one sample, from the last segment it covers (its
- * queueing behind the ones before it included, as RACK's per-segment
- * times do). */
-static void rtt_acked(ustack_rec *r, uint32_t ackno, uint64_t now)
+/* [start, end) sent again: an ACK that covers it may answer either copy
+ * (Karn), so such an ACK gives no sample, and only such an ACK
+ * (nostrc-99vl0). Clearing every send time here, as before, locked the
+ * estimator out once the path's delay outgrew the PTO: each needless probe
+ * voided the samples of the late ACKs that would have raised it, so SRTT
+ * stayed where it was and the next silence drew the next probe (under CPU
+ * starvation 27 to 42 probes in one FipsdUstackTest scenario, SRTT 65 ms
+ * against ACKs 0.2 to 0.8 s late). The span is the hull of what was resent:
+ * the ring does not time every segment, and a resend between two timed ones
+ * must still void the ACK that covers it. */
+static void rtt_resent(ustack_rec *r, uint32_t start, uint32_t end)
 {
+    if (!r->resent_on) { r->resent_on = true; r->resent_lo = start; r->resent_hi = end; return; }
+    if (TCP_SEQ_LT(start, r->resent_lo)) r->resent_lo = start;
+    if (TCP_SEQ_GT(end, r->resent_hi)) r->resent_hi = end;
+}
+/* An ACK moving the cumulative point from `lastack` to `ackno`: one sample,
+ * from the last timed segment it covers (its queueing behind the ones before
+ * it included, as RACK's per-segment times do), unless what it covers was
+ * resent, or `repaired`: the peer held data above the old cumulative point,
+ * so the ACK's timing is the hole's. */
+static void rtt_acked(ustack_rec *r, uint32_t lastack, uint32_t ackno, uint64_t now, bool repaired)
+{
+    bool resent = r->resent_on && TCP_SEQ_LT(r->resent_lo, ackno) && TCP_SEQ_GT(r->resent_hi, lastack);
+    if (r->resent_on && TCP_SEQ_GEQ(ackno, r->resent_hi)) r->resent_on = false;
     uint64_t at = 0;
     while (r->sent_n && TCP_SEQ_LEQ(r->sent[r->sent_first].end, ackno)) {
         at = r->sent[r->sent_first].at;
         r->sent_first = (uint8_t)((r->sent_first + 1u) % RTT_RING); --r->sent_n;
     }
-    if (at) rtt_sample(r, now, at);
+    if (at && !resent && !repaired) rtt_sample(r, now, at);
 }
 static uint32_t reo_wnd(const ustack_rec *r)
 {
@@ -686,7 +727,8 @@ static void on_tcp_input(struct tcp_pcb *pcb, const fipsd_lwip_tcp_seg *seg)
     if (!(seg->flags & TCP_ACK) || !PEER_SACKS(pcb)) return;   /* without SACK: lwIP's Reno */
     uint64_t now = fipsd_lwip_now_us();
     if (seg->dsack) r->reo_seen = true;
-    if (r->sent_n && TCP_SEQ_LEQ(seg->ackno, pcb->snd_nxt)) rtt_acked(r, seg->ackno, now);
+    if (TCP_SEQ_GT(seg->ackno, pcb->lastack) && TCP_SEQ_LEQ(seg->ackno, pcb->snd_nxt))
+        rtt_acked(r, pcb->lastack, seg->ackno, now, TCP_SEQ_GT(r->sack_seen, pcb->lastack) && TCP_SEQ_LEQ(r->sack_seen, pcb->snd_nxt));
     r->sack_above = seg->sack;
     if (!TCP_SEQ_BETWEEN(r->sack_seen, pcb->lastack, pcb->snd_nxt)) r->sack_seen = pcb->lastack;
     if (seg->dsack && r->undo_armed && r->undo_sent &&
@@ -790,16 +832,16 @@ static void on_tcp_xmit(const struct tcp_pcb *pcb, uint32_t seqno, uint32_t len,
         r->undo_armed = false;
         r->lt = 0;
         if (r->dups >= DUPTHRESH && r->dupthresh > DUPTHRESH && !r->recovering) r->dupthresh = DUPTHRESH;
-        r->sent_n = 0; r->rtx_on = r->probe_on = false; r->reo_at = r->pto_from = 0;
+        r->sent_n = 0; r->resent_on = r->rtx_on = r->probe_on = false; r->reo_at = r->pto_from = 0;
         return;
     }
     r->pto_from = now;
     if (!rexmit) {
-        rtt_sent(r, seqno + len, now);   /* sent again as new when a full pipe refused it: the later time counts */
+        rtt_sent(r, seqno, seqno + len, now);
         if (r->rtx_on && !r->mark_on && now - r->rtx_at >= reo_wnd(r)) { r->mark_on = true; r->mark = seqno; }
         return;
     }
-    r->sent_n = 0;   /* Karn: no sample across a retransmission */
+    rtt_resent(r, seqno, seqno + len);
     if (seqno == pcb->lastack) {
         r->rtx_on = true; r->rtx_seq = seqno; r->rtx_nxt = pcb->snd_nxt; r->rtx_at = now;
         r->mark_on = false; r->reo_at = 0;

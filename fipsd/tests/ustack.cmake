@@ -133,3 +133,11 @@ endforeach()
 add_test(NAME FipsdUstackStopUnsentLoopbackTcpTest COMMAND fipsd_ustack_stop_test unsent tcp)
 set_tests_properties(FipsdUstackStopUnsentLoopbackTcpTest PROPERTIES
   TIMEOUT 300 LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+# ACKs later than the tail loss probe's floor raise SRTT, and the needless
+# probes stop (nostrc-99vl0).
+fipsd_unit_test(fipsd_ustack_late_acks_test test_ustack_late_acks.c)
+target_link_libraries(fipsd_ustack_late_acks_test PRIVATE Threads::Threads)
+add_dependencies(fipsd_tests fipsd_ustack_late_acks_test)
+add_test(NAME FipsdUstackLateAckTest COMMAND fipsd_ustack_late_acks_test)
+set_tests_properties(FipsdUstackLateAckTest PROPERTIES TIMEOUT 300
+  LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
