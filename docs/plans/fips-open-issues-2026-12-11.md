@@ -417,3 +417,29 @@ work can go to Codex.
   - macOS: ASan 328/328 and TSan 328/328 (0 warnings in our code), `fips-diff` 18/18, the repeat set ×10 (ASan 115/115; TSan halves 51/51 and 64/64, with 0 TSan reports), soak passed (657 s).
   - Linux: GCC `-Werror` 323/323 with 0 warnings, the set ×20 (104/104), privileged netns interop passed.
   - Windows ARM64: 0 warnings with a private libsoup 3.8.2, 213/213, ustack/FipsNode/IPv6/TCP/UDP/netmon/stats/Nostr/farewell/connect ×30 (69/69).
+
+**Wave 41: libgo scheduler, a fresh design approach (merged at d70c230cb):**
+- **Design:** `docs/designs/libgo-scheduler-worker-pollers-2026-12-15.md`.
+  - It re-verified wave 30's design against current code. The diagnosis still holds: collapse is an absorbing state, colocation acts as flow control, and the receiver has about 1.7 ms of headroom.
+  - It compared five architectures and recommends **worker-owned pollers** (each worker owns its kqueue/epoll and idles in it) over wave 30's netpoll token. The token scatters fibers and relies on backstop timers that Darwin runs 25–50% late. Spin-then-park lost on CPU in every probe.
+  - Staged plan: 0, poller routing and 1 poller by default; 1, Darwin owned idle wait; 2, owned netpoll; 3, placement, only on quieter hardware; 4, dispatcher-owned UDP receive.
+  - Acceptance rests on noise-robust metrics: wakes per readiness, deterministic count-based tests, microbenchmarks, and CPU per datagram as *paired* same-round differences (≥ 8 pairs, ≥ 7/8 the same sign, ≥ 2%). An A/A gate run on this Mac showed arm medians 5.2% apart between identical binaries.
+  - New bead `u19cz.24`: with wave 31's `workers/4` pollers on one kqueue, every readiness woke every poller.
+- **Instrumentation (`u19cz.23`):**
+  - libgo: opt-in placement and wake statistics (`GOF_SCHED_STATS=1`): per role, runs per worker, migrations, longest quantum and co-location; per wake kind, signals, `sleepers_add` signals and skips, idle-wait endings and wasted wakes.
+  - fipsd: fiber roles, a `sched_stats` control request, and a separate `native.drop_sink_full` counter (B2).
+  - `perf_loopback.py`: stall exposure, schedstat run delay, placement traces, a scripted wake bracket and a fixed-300 point.
+  - Stats-off matches base within +1% over 16 pairs. Base traces confirm the collapse on both OSes: ingress and delivery ran on the dispatcher's worker in at least 99.9% of runs. The idle wake bracket is exactly 2.0, and every macOS timed park wasted one wake on the idle worker.
+- **Stage 0 (`u19cz.24`):** poller wakes route by the fiber's affinity whatever the poller index, and fipsd defaults to one poller (`cfg.pollers`, then `GOF_NPOLLERS`, then 1). In `GoFiberPollerRouteTest` the share of reads on the fiber's worker went from 1–2/200 to 200/200. Context switches per idle readiness with 4 workers went from 5.3 to 2.04.
+- **Stage 1 (`u19cz.21`), opt-in `GOF_IDLE_WAIT=kqueue` (Darwin):** each worker idles in its own kqueue, with a latched `EVFILT_USER` wake and a one-shot `EVFILT_TIMER NOTE_CRITICAL` deadline. This enables the redundant-signal skip, notifies each later idle worker of an earlier deadline, and drops the REALTIME conversion.
+  - Context switches per timed readiness: 3.08 → 2.16.
+  - Timer lateness at 1 ms (p50): 508 → 21.5 µs.
+  - Wasted wakes per datagram: about 1 → 0.
+  - Fixed-100 CPU per datagram (paired, 8/8 the same sign, fresh A/A within ±1%): **−16.6% send, −29.9% receive**.
+  - Fixed-500: 0/8 runs at ≥ 1% loss in either arm.
+  - It stays opt-in pending a default-flip decision. New bead: `vsri2` (Linux deadline lateness on the VM, P4).
+- **Integrated gates:**
+  - macOS: ASan 332/332 and TSan 332/332 (0 warnings in our code), `fips-diff` 18/18, the libgo suite under TSan 62/62 with and without `GOF_IDLE_WAIT=kqueue`, FIPS under TSan with `GOF_IDLE_WAIT=kqueue` 331/331 with 0 TSan reports, the repeat set ×10 (ASan 119/119; TSan halves 54/54 and 65/65, with 0 TSan reports), soak passed (657 s).
+  - Linux: GCC `-Werror` 327/327 with 0 warnings, the set ×20 (107/107), privileged netns interop passed.
+  - Windows ARM64: 0 warnings, 214/214, the set ×30 (69/69).
+- **Next (wave 42):** stage 2, owned netpoll (`u19cz.18`, `GOF_POLL=worker`), whose target is ≤ 1.2 context switches per idle readiness. Also decide whether `GOF_IDLE_WAIT=kqueue` becomes the Darwin default. Only processes that run the libgo fiber scheduler are affected: fipsd and libfipsnode hosts. gnostr and libnostr use `go_fiber_compat()`, which runs on OS threads. Before any flip: a second gated macOS block and an idle-node energy check, because `NOTE_CRITICAL` opts out of timer coalescing.
