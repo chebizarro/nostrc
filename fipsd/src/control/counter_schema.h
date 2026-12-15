@@ -135,6 +135,7 @@ static const char *const native_fields[] = {
     "drop_oversize",
     "drop_peer_share",
     "drop_pending_queue_full",
+    "drop_sink_full",
     "drop_too_many_flows",
     "flows_accepted",
     "flows_closed",

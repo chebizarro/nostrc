@@ -231,6 +231,14 @@ Linux (`SOCK_SEQPACKET`) and on a framed stream flow (macOS and FreeBSD with
 libfipsnative, `nostrc-6ljk8`) the writer waits too and the counter stays
 zero; see "Lossless delivery to a slow client" below.
 
+`native.drop_sink_full` is C-only too. The dispatcher hands each datagram for
+a native client to the native API's one receive fiber through a 256-entry
+sink, without waiting; a datagram that finds the sink full is dropped and
+counted here (`nostrc-u19cz.23`; before, these were `drop_flow_queue_full`).
+`native.drop_flow_queue_full` keeps a full per-flow queue (one slow flow) and a
+failed copy, so the two tell a lagging receive fiber from a lagging client.
+Upstream has no such sink.
+
 `show_stats_list`, `show_stats_history`, `show_stats_peers`,
 `show_stats_all_history` and `show_stats_history_all_peers` use the existing
 core rings, delta baselines, 60:1 downsampling, 24-hour peer retention and

@@ -189,7 +189,7 @@ int fipsd_node_handlers_path_intake(fipsd_node_handlers *h, const fips_node_addr
  * counts the `native` received/drop outcomes exactly as upstream's rx_loop
  * does. Datagrams for the protocol and standard-service tiers (port 256, the
  * IPv6 shim, among them) and every other notice keep the notice channel. A
- * full sink drops the datagram and counts `drop_flow_queue_full`. Install
+ * full sink drops the datagram and counts `drop_sink_full`. Install
  * before the sink's consumer starts; NULL uninstalls (after its consumer has
  * joined). Callable from any thread. */
 void fipsd_node_handlers_set_native_sink(fipsd_node_handlers *h, GoChannel *sink);
