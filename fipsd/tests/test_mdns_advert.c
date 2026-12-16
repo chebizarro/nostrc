@@ -222,6 +222,7 @@ static void rig_stop(rig *r)
     fipsd_mdns_service_destroy(r->mdns);
     fipsd_node_destroy(r->n.node);
     fipsd_node_handlers_destroy(r->n.h);
+    go_swap_free(r->n.configs);
     for (size_t i = 0; i < r->count; ++i) fipsd_udp_destroy(r->t[i]);
     free_all(r->events); go_channel_unref(r->events);
     free_all(captured); go_channel_unref(captured); captured = NULL;
