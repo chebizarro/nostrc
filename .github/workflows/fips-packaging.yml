@@ -16,7 +16,8 @@
 # the source job. Dispatch runs on a branch build 0.0.0-<sha> packages.
 # Publishing a GitHub release is not done here: scripts/tag_release.py
 # records the tag in VERSION_MANIFEST.md, and the artifacts of a tag run are
-# what a release attaches.
+# what a release attaches. The run also carries the release's one CI run
+# (ci-selective.yml, broad, with FIPS fuzz, netns chaos and performance).
 name: FIPS packaging
 
 on:
@@ -29,6 +30,11 @@ permissions:
   contents: read
 
 jobs:
+  # The release's one CI run (hosted CI runs only for releases).
+  ci:
+    uses: ./.github/workflows/ci-selective.yml
+    with:
+      sha: ${{ github.sha }}
   source:
     name: Source archive
     runs-on: ubuntu-24.04

@@ -3895,8 +3895,8 @@ helpers are imported from `tests/udp_interop.py`. Each scenario runs as `cc`
 | `nat` | two nodes behind nftables `masquerade` routers (or `--nat-mode cone`), relay + STUN on a `wan` bridge: STUN from each wan tuple → adverts → signals → punch conntrack → healthy link to the peer's reflexive address, probe and datagram through both NATs; a stall names the stage |
 | `netem` | `delay 40ms 10ms loss 5% 25%` on one leg plus iperf3 UDP load: link/tree form under impairment, FMP link rekey and (cr) FSP session rekey complete, traffic flows under the new keys, no mismatch/decrypt/replay counter |
 
-CI: the `chaos-netns` job of `.github/workflows/fips-ci.yml` runs on
-`schedule`/`workflow_dispatch` on ubuntu-24.04 with the `interop-udp` pin and
+CI: the `chaos-netns` job of `.github/workflows/fips-ci.yml` runs with every
+release's CI on ubuntu-24.04 with the `interop-udp` pin and
 Rust-daemon cache steps, `iproute2 nftables iperf3 conntrack`, fipsd under
 ASan/UBSan and `sudo -E run.sh`; evidence is uploaded on failure.
 

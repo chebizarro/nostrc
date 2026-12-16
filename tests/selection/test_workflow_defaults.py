@@ -367,10 +367,12 @@ class DefaultWorkflowWiringTests(unittest.TestCase):
     def test_unfiltered_read_only_entrypoint_and_stable_always_aggregate(self):
         text = workflow('ci-selective')
         header = text.split('jobs:', 1)[0]
-        for event in ['pull_request:', 'merge_group:', 'push:', 'release:', 'workflow_dispatch:']:
-            self.assertIn(event, header)
-        self.assertIn('branches: [main, master]', header)
-        self.assertIn("tags: ['v*', '**-v*']", header)
+        # Hosted CI runs only for a release: the release publishers call it.
+        self.assertIn('  workflow_call:', header)
+        for event in ['pull_request:', 'merge_group:', 'push:', 'release:', 'workflow_dispatch:', 'schedule:']:
+            self.assertNotIn('\n  ' + event, header)
+        self.assertIn('ci_selection.py select --sha "$REQUESTED_SHA"', text)
+        self.assertIn('--plan "$RUNNER_TEMP/ci-selection/plan.json" --full', text)   # every run is broad
         for forbidden in ['paths:', 'paths-ignore:', 'pull_request_target', 'workflow_run',
                           'secrets:', 'contents: write', 'actions: write']:
             self.assertNotIn(forbidden, text)
@@ -404,20 +406,58 @@ class DefaultWorkflowWiringTests(unittest.TestCase):
         self.assertNotIn('namespace-policy-regression.yml', text)
         self.assertNotIn('dependency_contract', (ROOT / '.github/workflows/ci_selection.py').read_text())
 
-    def test_manual_publishers_run_broad_and_do_not_promote_family_conclusions_to_attestations(self):
-        for name in ['release', 'groundhog-release', 'windows-build']:
-            text = workflow(name)
-            call = job_block(text, 'manual-broad')
-            self.assertIn("if: github.event_name == 'workflow_dispatch'", call)
-            self.assertIn('uses: ./.github/workflows/ci-selective.yml', call)
-            self.assertIn('full: true', call)
-            self.assertIn('uses: ./.github/workflows/release-validation.yml', text)
-            self.assertIn('vars.NOSTRC_DEPENDENCY_RELEASE_MODE', text)
-            if name != 'windows-build':
-                gate = job_block(text, 'release-aggregate')
-                self.assertIn('manual-broad', gate.split('needs:', 1)[1].splitlines()[0])
-                self.assertIn('if [[ "$MANUAL" == true ]]; then test "$MANUAL_BROAD" = success; fi', gate)
+    def test_each_release_runs_ci_once_and_does_not_promote_family_conclusions_to_attestations(self):
+        for name in ['release', 'groundhog-release', 'fips-packaging']:
+            with self.subTest(publisher=name):
+                text = workflow(name)
+                self.assertEqual(text.count('uses: ./.github/workflows/ci-selective.yml'), 1)
+                call = job_block(text, 'ci')
+                self.assertIn('uses: ./.github/workflows/ci-selective.yml', call)
+                self.assertNotIn('if:', call)   # the tag push and a manual re-run alike
+                self.assertNotIn('full:', call)
+                if name != 'fips-packaging':   # fips-packaging publishes nothing
+                    self.assertIn('uses: ./.github/workflows/release-validation.yml', text)
+                    self.assertIn('vars.NOSTRC_DEPENDENCY_RELEASE_MODE', text)
+                    gate = job_block(text, 'release-aggregate')
+                    self.assertIn(' ci,', gate.split('needs:', 1)[1].splitlines()[0])
+                    self.assertIn('RELEASE_CI: ${{ needs.ci.result }}', gate)
+                    self.assertIn('test "$RELEASE_CI" = success', gate)
+        # release.yml owns the CI run of a v* tag; Windows only builds its installer.
+        self.assertNotIn('uses: ./.github/workflows/ci-selective.yml', workflow('windows-build'))
+        self.assertIn("tags: ['v*']", workflow('windows-build'))
+        self.assertIn("      - 'v*'", workflow('release').split('jobs:', 1)[0])
+        # Signet's release CI is its own family workflow, gating its publish.
+        self.assertNotIn('uses: ./.github/workflows/ci-selective.yml', workflow('signet-release'))
+        self.assertIn('needs: [identity, signet-ci]', workflow('signet-release'))
+        callers = sorted(path.stem for path in (ROOT / '.github/workflows').glob('*.yml')
+                         if 'uses: ./.github/workflows/ci-selective.yml' in path.read_text())
+        self.assertEqual(callers, ['fips-packaging', 'groundhog-release', 'release'])
         self.assertNotIn('ci_legacy_conclusions', workflow('release-validation'))
+
+    def test_hosted_ci_has_no_push_pr_merge_queue_or_scheduled_trigger(self):
+        for path in sorted((ROOT / '.github/workflows').glob('*.yml')):
+            header = path.read_text().split('\njobs:', 1)[0]
+            on = re.search(r'^on:\n((?:[ #].*\n|\n)*)', header, re.M).group(1)
+            events = set(re.findall(r'^  ([a-z_]+):', on, re.M))
+            with self.subTest(workflow=path.name):
+                self.assertLessEqual(events, {'workflow_call', 'workflow_dispatch', 'push'})
+                if 'push' in events:   # only a release publisher's tags
+                    self.assertRegex(on, r'(?m)^    tags:')
+                    self.assertNotRegex(on, r'(?m)^    branches(-ignore)?:')
+
+    def test_fips_extended_jobs_run_with_every_release_ci(self):
+        text = workflow('fips-ci')
+        header = text.split('jobs:', 1)[0]
+        self.assertIn('  workflow_call:', header)
+        self.assertNotIn('workflow_dispatch:', header)
+        self.assertNotIn('schedule:', header)
+        self.assertNotIn('github.event_name', text)
+        for job in ['nightly-fuzz', 'chaos-netns', 'bench']:
+            with self.subTest(job=job):
+                block = job_block(text, job)
+                self.assertNotRegex(block, r'(?m)^    if:')   # no job-level gate
+                self.assertIn('ref: ${{ inputs.sha || github.sha }}', block)
+        self.assertIn('uses: ./.github/workflows/fips-ci.yml', job_block(workflow('ci-selective'), 'fips'))
 
     def test_shared_planner_immutable_full_history_and_cheap_guards_remain(self):
         text = workflow('ci-selective')

@@ -69,6 +69,7 @@ all four C chunk envelopes and SHA256 addresses byte-for-byte (empty, text,
 trailing-zero and binary), recovers each plaintext, refuses a wrong address, and
 links the NIP-59 carrier API without contacting a relay.
 
-The main `ci-selective.yml` dispatcher selects `rust-bindings-ci.yml` for changes
-in this consumer or its C dependencies. Rust-only edits do not select unrelated
-C package test suites. Hosted CI execution is separate from a local script pass.
+Release CI (`ci-selective.yml`, broad) runs `rust-bindings-ci.yml`; locally,
+affected selection picks it for changes in this consumer or its C dependencies,
+and Rust-only edits do not select unrelated C package test suites. Hosted CI
+execution is separate from a local script pass.

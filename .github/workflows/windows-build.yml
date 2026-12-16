@@ -6,9 +6,9 @@
 # NSIS installer package.
 #
 # Triggers:
-#   - PR/master checks are dispatched by ci-selective.yml, not this publisher.
-#   - Manual workflow dispatch
-#   - Release tags (v*)
+#   - Release tags (v*). release.yml owns that release's one CI run
+#     (ci-selective.yml); this workflow only builds and publishes the installer.
+#   - Manual workflow dispatch (re-runs the installer build)
 #
 # =============================================================================
 
@@ -77,13 +77,6 @@ jobs:
       tag: ${{ needs.identity.outputs.tag }}
       component: global
       dry_run: false
-  manual-broad:
-    if: github.event_name == 'workflow_dispatch'
-    uses: ./.github/workflows/ci-selective.yml
-    with:
-      sha: ${{ github.sha }}
-      full: true
-
   build:
     uses: ./.github/workflows/windows-validation.yml
     with:

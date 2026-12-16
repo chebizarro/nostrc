@@ -1,31 +1,17 @@
 name: CI
-# Operational defaults: affected PR/merge queue; broad master, tags, release and manual.
+# Hosted CI runs only for a release: each release publisher (release.yml,
+# groundhog-release.yml, fips-packaging.yml) calls this once for its tag, or
+# for a manual re-run of that release. Every run is broad.
 on:
-  pull_request:
-    branches: [main, master]
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
-  merge_group:
-    types: [checks_requested]
-  push:
-    branches: [main, master]
-    tags: ['v*', '**-v*']
-  release:
-    types: [published]
-  workflow_dispatch:
   workflow_call:
     inputs:
       sha:
         type: string
         required: true
-      full:
-        description: Force broad validation (reusable/manual runs are always broad)
-        type: boolean
-        default: true
 permissions:
   contents: read
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   select:
     runs-on: ubuntu-24.04
@@ -45,12 +31,9 @@ jobs:
         id: plan
         env:
           REQUESTED_SHA: ${{ inputs.sha || github.sha }}
-          FULL: ${{ inputs.full || false }}
         run: |
-          args=()
-          if [[ "$FULL" == true ]]; then args+=(--full); fi
           python3 .github/workflows/ci_selection.py select --sha "$REQUESTED_SHA" \
-            --plan "$RUNNER_TEMP/ci-selection/plan.json" "${args[@]}"
+            --plan "$RUNNER_TEMP/ci-selection/plan.json" --full
       - uses: actions/upload-artifact@v4
         if: always()
         with:

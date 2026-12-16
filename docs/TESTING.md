@@ -8,10 +8,10 @@ The owner-approved delivery contract is exactly:
    including relevant compatibility; explain selection and unrelated omission;
    conservatively broaden unknown or incomplete relevant dependency information.
    Building a prerequisite does not select that library's unrelated tests.
-2. **Operational defaults:** explicitly invoked local tests and PR checks use
-   affected selection; the push hook is static-only. Broad master/integration,
-   release and manual CI routes and an explicit local `--broad` override remain.
-   There is no scheduled/nightly tier.
+2. **Operational defaults:** explicitly invoked local tests use affected
+   selection; the push hook is static-only. Hosted CI runs only for a release
+   (broad, once per release tag); an explicit local `--broad` override remains.
+   Pushes, pull requests, the merge queue and schedules run no hosted CI.
 3. **Focused representative verification:** show relevant inclusion and unrelated
    omission and preserve honest failures, cancellations, unavailable prerequisites
    and unexecuted checks. A skip, plan or partial diagnostic is not execution proof.
@@ -136,7 +136,7 @@ unsupported combinations.
 Use relevant selector/adapter/workflow regressions and representative change
 plans. Demonstrate an affected consumer/compatibility inclusion, an unrelated
 omission and explained unknown fallback as appropriate to the change. Check that
-local/PR routes are affected and master/release/manual/full override are broad.
+local routes are affected and release CI and the local full override are broad.
 There is no fixed PR count, broad-run count, benchmark or exhaustive matrix gate.
 
 ```sh
@@ -184,13 +184,13 @@ The gnostr test suite validates memory safety, performance budgets, widget corre
 
 ```
 ┌──────────────────────────────────────────┐
-│  Real-Component Benchmarks (nightly)     │  ← RSS ceiling with real NDB data
+│  Real-Component Benchmarks (on demand)   │  ← RSS ceiling with real NDB data
 ├──────────────────────────────────────────┤
-│  Real-Component Integration (CI per-PR)  │  ← NDB violation detection, real bind
+│  Real-Component Integration (release CI) │  ← NDB violation detection, real bind
 ├──────────────────────────────────────────┤
-│  Mock-Based Integration (CI per-PR)      │  ← Event flow, delete authorization
+│  Mock-Based Integration (release CI)     │  ← Event flow, delete authorization
 ├──────────────────────────────────────────┤
-│  Widget Tests (Xvfb, CI per-PR)          │  ← Recycling stress, sizing, latency
+│  Widget Tests (Xvfb, release CI)         │  ← Recycling stress, sizing, latency
 ├──────────────────────────────────────────┤
 │  Unit Tests (no display, fast)           │  ← Store contract, cache bounds, lifecycle
 └──────────────────────────────────────────┘
@@ -539,12 +539,12 @@ environment guarantee:
 
 | Route | Selection policy |
 |---|---|
-| PR / merge-group | Affected checks, including relevant compatibility |
-| Master / integration | Broad checks |
-| Release | Broad exact-source validation; existing publication/package safeguards |
-| Manual | Broad by default |
+| Local (`scripts/test-gate.sh`) | Affected checks, including relevant compatibility; `--broad` on request |
+| Push / pull request / merge queue | No hosted CI; verify locally before pushing |
+| Release | Hosted CI, broad exact-source validation, once per release tag: `release.yml`, `groundhog-release.yml` and `fips-packaging.yml` each call `ci-selective.yml` (which runs FIPS fuzz, netns chaos and performance regression too); `signet-release.yml` runs `signet-ci.yml`; existing publication/package safeguards |
+| Manual re-run of a release | The same release CI call |
 
-No scheduled/nightly tier or benchmark acceptance gate. Native, display, sanitizer
+No scheduled/nightly tier or separate benchmark acceptance gate. Native, display, sanitizer
 and capability distinctions still apply to the checks actually selected; a missing
 required capability is not a passing check. This table states delivery policy,
 not evidence that any hosted route ran successfully.

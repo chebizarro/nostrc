@@ -308,7 +308,8 @@ To add a new NIP:
 1. Create a new folder in the `nips` directory.
 2. Implement the required functionality in C.
 3. Update the headers and add test cases.
-4. Ensure all tests pass and submit a pull request.
+4. Run the affected tests locally (`scripts/test-gate.sh`; hosted CI runs only
+   for releases, not on pull requests) and submit a pull request.
 
 ## License
 
