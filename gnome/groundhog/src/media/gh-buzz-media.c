@@ -125,7 +125,7 @@ blob_url(GhBuzzMedia *self, const gchar *input, gchar hash[65])
       return NULL;
     path = g_uri_get_path(uri);
   }
-  if (!g_str_has_prefix(path, "/media/") || strlen(path + 7) < 64)
+  if (!path || !g_str_has_prefix(path, "/media/") || strlen(path + 7) < 64)
     return NULL;
   const gchar *p = path + 7;
   for (guint i = 0; i < 64; i++)
