@@ -26,7 +26,7 @@
 #include "sched.h"
 
 #if defined(__APPLE__)
-#include "../io/netpoll.h"
+#include "io/netpoll.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
