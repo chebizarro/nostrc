@@ -189,7 +189,8 @@ test('lease_prune_daemon', find_program('python3'),
 if in_tree_found and ws_dep.found()
   queue_overflow_test = executable('test_reconnect_same_second',
     '../../libnostr/tests/test_reconnect_same_second.c',
-    include_directories: signet_includes, dependencies: signet_deps + [in_tree_dep],
+    include_directories: [signet_includes, include_directories('../../tests/common')],
+    dependencies: signet_deps + [in_tree_dep],
     install: false)
   test('libnostr_queue_overflow', queue_overflow_test,
     args: ['overflow'], timeout: 45, suite: ['libnostr', 'integration'])
