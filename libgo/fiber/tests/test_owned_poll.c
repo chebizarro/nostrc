@@ -4,12 +4,9 @@
  * environment already chose a mode (GOF_POLL=thread runs the same checks
  * against the poller threads, which the idle scenario then fails).
  *
- *   idle     2 workers; 1,000 readinesses 1 ms apart (the design's P6 shape:
- *            a busy-spaced plain-thread writer) reach a parked reader with no
- *            poller signal and <= 1.2 process context switches each (two
- *            with a poller thread: its wake, then the worker's). The writer
- *            is a child process (forked before any libgo thread exists), so
- *            its preemptions, which follow host load, are not counted.
+ *   idle     2 workers; release each byte after the reader's worker enters
+ *            its idle wait. Each byte produces one idle I/O wake and one
+ *            local enqueue, with no dedicated-poller handoff.
  *   starve   <W> workers each running a yielding fiber plus one I/O reader
  *            (wave 26's starvation case, which failed an idle-only owned
  *            poll): all 200 readinesses harvested while the yielders run; busy
@@ -42,20 +39,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#else
-#include <dirent.h>
-#endif
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static gof_socket_t watch_fd = GOF_INVALID_SOCKET; /* parks counted on it (mu) */
 static int parked;
 static int finished;
+static int idle_owner = -1; /* mu: worker with a committed idle-scenario read */
+static int idle_ready;      /* mu: that worker reached its kernel wait */
+static int watch_idle;      /* set before workers start */
 static _Atomic unsigned set_idlers; /* bit per worker that idled in its own set */
 
 static uint64_t now_ns(void) {
@@ -86,7 +80,8 @@ void gof_trace_on_block(gof_socket_t fd, int events) {
   pthread_mutex_lock(&mu);
   if (fd == watch_fd) {
     ++parked;
-    pthread_cond_broadcast(&cv); /* only then: a waiter here is a switch too */
+    if (watch_idle) idle_owner = worker_index();
+    else pthread_cond_broadcast(&cv);
   }
   pthread_mutex_unlock(&mu);
 }
@@ -94,6 +89,14 @@ void gof_trace_on_block(gof_socket_t fd, int events) {
 void gof_sched_idle_seam(int worker, int timed) {
   (void)timed;
   atomic_fetch_or(&set_idlers, 1u << worker);
+  if (!watch_idle) return;
+  pthread_mutex_lock(&mu);
+  if (worker == idle_owner) {
+    idle_owner = -1;
+    idle_ready = parked;
+    pthread_cond_broadcast(&cv);
+  }
+  pthread_mutex_unlock(&mu);
 }
 static void watch(gof_socket_t fd) {
   pthread_mutex_lock(&mu);
@@ -142,105 +145,42 @@ static const gof_role_stats *role(gof_role_stats *roles, size_t n, const char *n
     if (!strcmp(roles[i].role, name)) return &roles[i];
   return NULL;
 }
-/* Process context switches (the design's P6 counter). */
-static long context_switches(void) {
-#if defined(__APPLE__)
-  task_events_info_data_t e;
-  mach_msg_type_number_t c = TASK_EVENTS_INFO_COUNT;
-  assert(task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&e, &c) == KERN_SUCCESS);
-  return e.csw;
-#else
-  long total = 0;
-  DIR *d = opendir("/proc/self/task");
-  assert(d);
-  struct dirent *de;
-  char path[300], line[256];
-  while ((de = readdir(d))) {
-    if (de->d_name[0] == '.') continue;
-    snprintf(path, sizeof path, "/proc/self/task/%s/status", de->d_name);
-    FILE *f = fopen(path, "r");
-    if (!f) continue;
-    while (fgets(line, sizeof line, f)) {
-      long v;
-      if (sscanf(line, "voluntary_ctxt_switches: %ld", &v) == 1 ||
-          sscanf(line, "nonvoluntary_ctxt_switches: %ld", &v) == 1)
-        total += v;
-    }
-    fclose(f);
-  }
-  closedir(d);
-  return total;
-#endif
-}
-
 /* ── idle ───────────────────────────────────────────────────────────────── */
 #define IDLE_EVENTS 1000
 static gof_socket_t idle_sv[2];
-static int go_pipe[2];
-static pid_t writer_pid;
 static void idle_reader(void *arg) {
   (void)arg;
-  gof_set_role("reader");
   for (int i = 0; i < IDLE_EVENTS; ++i) {
     char byte;
-    assert(gof_read(idle_sv[0], &byte, 1) == 1);
+    int owner = worker_index();
+    assert(gof_read(idle_sv[0], &byte, 1) == 1 && byte == (char)i);
+    assert(worker_index() == owner);
   }
   done();
 }
-/* Called before any libgo thread exists: the child only blocks for the go
- * byte, then sends busy-spaced and exits. */
-static void fork_idle_writer(void) {
-  assert(test_socketpair(SOCK_DGRAM, idle_sv) == 0 && pipe(go_pipe) == 0);
-  writer_pid = fork();
-  assert(writer_pid >= 0);
-  if (writer_pid > 0) return;
-  char go;
-  if (read(go_pipe[0], &go, 1) != 1) _exit(1);
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  uint64_t t0 = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-  for (int i = 0; i < IDLE_EVENTS; ++i) {
-    uint64_t at = t0 + (uint64_t)i * 1000000ull, t;
-    do {
-      clock_gettime(CLOCK_MONOTONIC, &ts);
-      t = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-    } while (t < at);
-    char byte = 1;
-    if (send(idle_sv[1], &byte, 1, 0) != 1) _exit(1);
-  }
-  _exit(0);
-}
 static int scenario_idle(void) {
+  watch_idle = poll_worker();
   start(2);
+  assert(test_socketpair(SOCK_STREAM, idle_sv) == 0);
   watch(idle_sv[0]);
   assert(gof_spawn(idle_reader, NULL, 0));
-  await_parked(1);
-  watch(GOF_INVALID_SOCKET); /* parks no longer wake this thread */
-  sleep_ms(50);
-  gof_sched_stats_reset();
-  /* This thread blocks once until the reader is done; the window's other
-   * switches are the readiness path's. */
-  long c0 = context_switches();
-  char go = 1;
-  assert(write(go_pipe[1], &go, 1) == 1);
+  for (int i = 0; i < IDLE_EVENTS; ++i) {
+    pthread_mutex_lock(&mu);
+    while ((watch_idle ? idle_ready : parked) <= i) pthread_cond_wait(&cv, &mu);
+    pthread_mutex_unlock(&mu);
+    if (i == 0) gof_sched_stats_reset();
+    /* One outstanding byte, emitted only after the owning worker reaches
+     * its wait. Host preemption cannot fill the socket or batch readiness. */
+    char byte = (char)i;
+    assert(test_raw_write(idle_sv[1], &byte, 1) == 1);
+  }
   await_finished(1);
-  long c1 = context_switches();
-  int status = 0;
-  assert(waitpid(writer_pid, &status, 0) == writer_pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
   gof_wake_stats w = wake_stats();
-  /* A reader that falls behind (a sanitizer pause) takes several datagrams
-   * per readiness: count switches per readiness the workers delivered. */
-  uint64_t readiness = w.sig_poller ? w.enq_poller : w.owned_events;
-  double csw = readiness ? (double)(c1 - c0) / (double)readiness : 0;
-  printf("idle: %d datagrams, %llu readinesses: csw/readiness %.3f; sig_poller %llu, enq_poller %llu, "
-         "poll_returns %llu, owned_events %llu, idle_io %llu, enq_local %llu\n",
-         IDLE_EVENTS, (unsigned long long)readiness, csw, (unsigned long long)w.sig_poller,
-         (unsigned long long)w.enq_poller, (unsigned long long)w.poll_returns,
-         (unsigned long long)w.owned_events, (unsigned long long)w.idle_io, (unsigned long long)w.enq_local);
+  printf("idle: read %d bytes; owned %llu, idle I/O %llu, local enqueues %llu, poller signals %llu\n",
+         IDLE_EVENTS, (unsigned long long)w.owned_events, (unsigned long long)w.idle_io,
+         (unsigned long long)w.enq_local, (unsigned long long)w.sig_poller);
   assert(w.sig_poller == 0 && w.enq_poller == 0 && w.poll_returns == 0);
-  /* Every readiness ran the reader where it waited, from its worker's set. */
-  assert(w.owned_events >= IDLE_EVENTS / 2 && w.enq_local == w.owned_events);
-  assert(csw <= 1.2);
+  assert(w.owned_events == IDLE_EVENTS && w.idle_io == IDLE_EVENTS && w.enq_local == IDLE_EVENTS);
   stop();
   return 0;
 }
@@ -595,10 +535,7 @@ int main(int argc, char **argv) {
   test_net_init();
   alarm(50); /* a lost wake blocks for good: fail before the ctest timeout */
   assert(setenv("GOF_POLL", "worker", 0) == 0);
-  if (!strcmp(scenario, "idle")) {
-    fork_idle_writer();
-    return scenario_idle();
-  }
+  if (!strcmp(scenario, "idle")) return scenario_idle();
   if (!strcmp(scenario, "starve")) return scenario_starve(argc > 2 ? atoi(argv[2]) : 2);
   if (!strcmp(scenario, "indep")) return scenario_indep();
   if (!strcmp(scenario, "stale")) return scenario_stale();
