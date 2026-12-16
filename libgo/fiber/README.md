@@ -453,6 +453,22 @@ nostrc-u19cz.21), each worker idles in its own kqueue instead:
 If a kqueue can't be created at scheduler init, the workers keep their
 condvars. Other platforms ignore the variable.
 
+It stays opt-in (nostrc-u19cz.25, wave 42). It cuts fipsd's CPU per delivered
+datagram by 13–23% at 100 Mbit/s, but it costs wakeups at fipsd's default
+worker count (one per CPU, 14 on the measured host):
+- idle interrupt wakeups rise 21–35%, and package-idle wakeups 4–10×;
+- at 1 Mbit/s, wakeups rise 31–36%.
+
+Two effects combine:
+- late condvar waits merge nearby deadlines into one wake, and
+  `NOTE_CRITICAL` serves each of them separately;
+- every idle worker times out on the earliest sleeper deadline, which
+  multiplies each wake by the number of idle workers (nostrc-u19cz.26). Only
+processes that run the fiber scheduler are affected: fipsd and libfipsnode
+hosts. `go_fiber_compat()` users run on OS threads. Enable it on
+AC-powered, CPU-bound hosts. See `fipsd/docs/perf.md`, "Wave 42", for the
+measurements.
+
 ### CMake options
 
 | Option | Default | Effect |

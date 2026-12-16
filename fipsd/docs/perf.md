@@ -3938,3 +3938,214 @@ lockf /tmp/w41-mac-perf.lock caffeinate -ims sh -c '
   python3 fipsd/tests/perf_matrix.py --variant base=w-A --variant kqueue=w-KQ --native-tool fipsd_perf_native \
     --rounds 8 --cells fixed100,fixed500 --out-dir main'
 ```
+
+## Wave 42: Darwin idle-wait default (nostrc-u19cz.25)
+
+Should `GOF_IDLE_WAIT=kqueue` (wave 41 stage 1, `3f18d93f2`) become the
+Darwin default? Base: wave 41 master `3eaedd353`, one Release build (LLVM
+clang, `-DFIPS_ENABLE_BENCH=ON` plus the plan's base flags). Both arms ran from
+one `fipsd` file through wrappers that `exec` it, the condvar arm with
+`GOF_IDLE_WAIT` unset. Every timed run held `lockf /tmp/w42-mac-perf.lock
+caffeinate -ims`, builds included, on the M4 Max on AC power. Each energy run
+counted the daemons' kqueue descriptors (`lsof`) to confirm its arm: 1 with
+condvars (the netpoller), 1 + workers with the kqueue wait.
+
+**Who is affected.** Only processes that run libgo's fiber scheduler:
+- `fipsd/src/runtime.c` is the only caller of `gof_init` and
+  `gof_start_background` outside libgo. It is in `fipsd_lib`, which links into
+  `fipsd` and libfipsnode (`fipsd/cmake/FipsNode.cmake`).
+- gnostr, nostr-homed, libnostr and nostr-gobject call `go_fiber_compat()`,
+  which is `go()` (`pthread_create`) since nostrc-b0h-revert
+  (`libgo/src/go.c`). gnostr and nostr-homed keep their
+  `gof_start_background` calls commented out. Nothing outside libgo and fipsd
+  calls `gof_spawn` or `go_fiber`.
+
+### M4 replication (design 7.1)
+
+`perf_matrix.py`, C-C, fresh daemons per run, alternating order, paired
+same-round differences (kqueue minus condvar), cells fixed-100, fixed-300 and
+fixed-500. Each block starts with a fresh A/A of 4 pairs between two condvar
+wrappers of the same file. A 1 Hz sampler logged Mac compiles and VM builds
+driven over ssh.
+
+- **Block 1** (16:05 PST): the A/A failed, with fixed-100 +2.92% / +3.54%
+  (round 1 at +6.74 µs) while lane B-bugs' Linux VM build ran. The block is
+  void, and its main matrix didn't run.
+- **Block 2** (18:14–18:25 PST, load 5.5–6.5, the sampler saw no Mac or VM
+  build): the A/A passed, with fixed-100 −0.27% send and −0.57% receive (2/4
+  signs each), fixed-300 −0.72% / −0.93% and fixed-500 −0.67% / −0.96%. No
+  A/A run reached 0.1% loss; the worst was 0.090%.
+
+| Block 2 cell | condvar median send / recv µs | paired median, kqueue − condvar | same sign | runs ≥ 1% loss, condvar / kqueue (worst %) |
+|---|---|---|---|---|
+| fixed-100 | 22.50 / 21.12 | −2.87 µs (**−12.7%**) / −4.92 µs (**−23.3%**) | 8/8, 8/8 | 0/8 (0.000) / 0/8 (0.109) |
+| fixed-300 | 30.18 / 27.34 | −8.32 (−27.6%) / −9.57 (−35.0%) | 8/8, 8/8 | 0/8 (0.022) / 1/8 (1.598) |
+| fixed-500 | 19.18 / 18.36 | −3.84 (−20.0%) / −4.56 (−24.8%) | 8/8, 8/8 | 0/8 (0.000) / 0/8 (0.090) |
+
+- The CPU criterion is a **go**: ≤ −3% on both endpoints, 8/8 negative. The
+  saving is smaller than wave 41 block 5's −16.6% / −29.9%, but this window's
+  condvar base was also lower (22.5 µs against 27.8).
+- Fixed-500 is a **go**: 0/8 against 0/8.
+- Fixed-300 has one lossy kqueue run, which is within base + 1 of 8. That run
+  was a client stall: the driver's longest read gap was 41.5 ms
+  (`client_stall_exposed`), and the receiving daemon counted only 60
+  `drop_flow_queue_full`.
+
+### Energy: idle and light traffic
+
+`NOTE_CRITICAL` opts out of timer coalescing, so this measured the cost on
+battery-relevant loads. powermetrics needs root and was not used, and nothing
+here ran under sudo.
+
+**Method** (`fipsd/tests/perf_energy.py`, added here). A C-C pair was set up
+as `perf_loopback.run_pair` does it: XK proven, then 10 s settle. Each daemon's `proc_pid_rusage(RUSAGE_INFO_V6)` and
+`PROC_PIDTASKINFO` deltas over the window gave:
+- CPU ms/s, from user + system time in mach units converted to ns;
+- interrupt wakeups/s (`ri_interrupt_wkups`, timer and IPI wakeups of an idle
+  CPU) and package-idle wakeups/s (`ri_pkg_idle_wkups`);
+- context switches/s;
+- Apple's per-process energy estimate (`ri_energy_nj`) in mW.
+
+The workers were fipsd's default, one per CPU: "14 worker(s), 1 poller(s)" on
+this host. That is what a laptop user runs, and the worst case for a per-worker
+timer. Idle ran 10 minutes per arm with no traffic, only the daemons'
+periodic timers. Light traffic was 1 Mbit/s for 180 s through
+`fipsd_perf_native`: 18,750 datagrams per run, all delivered with 0 loss.
+Rounds alternate, and the A/A spread is the condvar arm's round-to-round
+spread.
+
+Idle, default workers (per daemon, sender / receiver):
+
+| Run | interrupt wakeups/s | pkg-idle wakeups/s | csw/s | CPU ms/s | energy est. mW |
+|---|---|---|---|---|---|
+| r1 condvar | 75.7 / 88.8 | 0.3 / 0.4 | 117 / 133 | 4.07 / 4.22 | 4.85 / 4.97 |
+| r1 kqueue | 101.4 / 109.0 | 1.3 / 1.5 | 144 / 158 | 4.34 / 4.51 | 4.32 / 4.43 |
+| r2 kqueue | 102.2 / 108.5 | 2.4 / 3.0 | 140 / 155 | 5.05 / 5.18 | 2.65 / 2.72 |
+| r2 condvar | 75.7 / 89.6 | 0.3 / 0.3 | 118 / 134 | 4.98 / 5.17 | 3.64 / 3.75 |
+
+- Condvar A/A spread: interrupt wakeups ≤ 0.9%, csw ≤ 0.8%, CPU 22%, energy
+  estimate 25–29%. The per-minute interrupt-wakeup rates stay within ±4.5% of
+  each arm's mean.
+- kqueue vs condvar, paired: interrupt wakeups **+33.9% / +22.8%** and
+  **+35.0% / +21.0%**; package-idle wakeups 4–10×; csw +16% to +23%. CPU was
+  +6.6% / +6.9% and +1.3% / +0.1%, and the energy estimate −11% and −27%; both
+  are within their A/A spread.
+
+Light traffic, 1 Mbit/s, default workers:
+
+| Run | interrupt wakeups/s | csw/s | CPU ms/s | energy est. mW |
+|---|---|---|---|---|
+| r1 condvar | 84.9 / 112.5 | 442 / 620 | 6.96 / 7.17 | 19.02 / 19.47 |
+| r1 kqueue | 113.3 / 153.1 | 397 / 438 | 7.66 / 7.18 | 19.01 / 18.08 |
+| r2 kqueue | 112.2 / 150.7 | 399 / 421 | 7.70 / 6.94 | 19.93 / 18.40 |
+| r2 condvar | 85.6 / 112.8 | 443 / 616 | 7.24 / 7.31 | 18.83 / 19.33 |
+
+- Condvar A/A spread: interrupt wakeups ≤ 0.8%, CPU 4.0% / 1.9%.
+- kqueue: interrupt wakeups **+33.5% / +36.1%** and **+31.0% / +33.5%**;
+  sender CPU **+10.0%** and **+6.3%**, beyond the A/A spread. Receiver CPU
+  +0.2% and −5.1%. csw −10% / −30%: the skipped sleeper signal still shows.
+
+**Mechanism.** An untimed 90 s idle window per arm, default workers, with
+`GOF_SCHED_STATS=1`, read through the control socket's `sched_stats` (per
+daemon, per second):
+
+| | sleepers added | sleeper signals (all wasted) | skipped as redundant | timed-wait expiries | mean lateness per expiry |
+|---|---|---|---|---|---|
+| condvar | 9.5 / 9.5 | 9.5 / 9.5 | 0 | 72.4 / 85.3 | 6.5 / 6.4 ms |
+| kqueue | 10.0 / 10.0 | 9.7 / 16.0 | 7.4 / 7.4 | 102.6 / 111.8 | 0.12 / 0.10 ms |
+
+- Sleepers fired at 6.9/s in both arms. Each idle worker waits until the
+  sleep heap's earliest deadline, so every idle worker times out on every
+  deadline.
+- The condvar waits run late (about half the wait), and that merges nearby
+  deadlines into one wake round. `NOTE_CRITICAL` serves each deadline on
+  time, so the expiries rise by about 30/s per daemon. That matches the
+  interrupt-wakeup increase.
+- R3's notify-every-later-worker adds 0–6.5 sleeper signals per second on top.
+- The datapath CPU saving (the skipped wasted wake, no `gettimeofday`) is
+  independent of this.
+
+### Hybrid: `NOTE_CRITICAL` only for near deadlines (measured, not shipped)
+
+This was an experiment build with one change in `idle_kqueue.c`: the timer
+keeps `NOTE_CRITICAL` only when the wait is ≤ `GOF_IDLE_KQ_NEAR_US` (2000 µs,
+which keeps the 1–2 ms lateness targets). Longer waits use the kernel's default
+coalesced `EVFILT_TIMER`. The `sleepers_add` skip stays on. Both arms ran from
+the experiment binary.
+
+| Idle, default workers | interrupt wakeups/s | pkg-idle wakeups/s | csw/s | CPU ms/s |
+|---|---|---|---|---|
+| r1 condvar | 74.7 / 87.9 | 0.9 / 1.1 | 111 / 128 | 4.61 / 4.80 |
+| r1 hybrid | 83.0 / 95.6 | 3.3 / 3.7 | 116 / 133 | 4.60 / 4.81 |
+| r2 hybrid | 84.1 / 96.1 | 2.4 / 2.9 | 117 / 134 | 4.69 / 4.90 |
+| r2 condvar | 74.8 / 89.0 | 0.6 / 0.9 | 111 / 127 | 4.48 / 4.60 |
+
+- Idle: interrupt wakeups **+11.1% / +8.8%** and **+12.4% / +8.0%**;
+  package-idle wakeups 3×; csw +3% to +6%; CPU −0.1% / +0.4% and +4.8% / +6.5%.
+- Light traffic (the same runs as above): interrupt wakeups **+14.0% /
+  +18.3%** and **+13.4% / +20.1%**; csw −17% / −35%; CPU −0.3% / −10.6% and
+  −2.6% / −12.0%.
+- The hybrid recovers the CPU and two-thirds of the wakeup penalty. It still
+  fails the wakeup rule: kevent's default coalescing slack is tighter than the
+  condvars' lateness, and R3 still notifies every later worker.
+
+### Idle with 2 workers (the harness's `FIPSD_WORKERS=2`; 5 minutes per arm)
+
+| Run | interrupt wakeups/s | pkg-idle wakeups/s | csw/s | CPU ms/s |
+|---|---|---|---|---|
+| r1 condvar | 9.9 / 11.2 | 0.1 / 0.2 | 33 / 35 | 3.50 / 3.45 |
+| r1 kqueue | 15.4 / 15.9 | 0.5 / 0.4 | 34 / 34 | 3.50 / 3.52 |
+| r1 hybrid | 14.0 / 14.3 | 0.4 / 0.5 | 30 / 31 | 3.14 / 3.15 |
+| r2 hybrid | 12.7 / 14.4 | 0.4 / 0.5 | 30 / 31 | 3.48 / 3.45 |
+| r2 kqueue | 15.3 / 15.9 | 0.5 / 0.5 | 33 / 34 | 3.54 / 3.49 |
+| r2 condvar | 9.9 / 11.4 | 0.1 / 0.2 | 34 / 35 | 3.64 / 3.59 |
+
+- The hybrid arm here is the experiment binary, and the condvar arm is the
+  main build.
+- With 2 idle workers instead of 14, the condvar wakeups fall 7–8× (9.9 / 11.2
+  per second against 75.7 / 88.8), so the herd sets the scale.
+- kqueue still adds about 5 wakeups per second per daemon (+56% / +42% and
+  +55% / +40%), and the hybrid about 3 (+28% to +41%). CPU and csw are equal
+  or lower.
+- So precision by itself costs wakeups, and the herd multiplies that cost by
+  the number of idle workers.
+
+### Decision: keep `GOF_IDLE_WAIT=kqueue` opt-in
+
+- M4 replication: **go** (fixed-100 −12.7% / −23.3%, 8/8; fixed-500 0/8 vs
+  0/8; fixed-300 1/8 vs 0/8, a client stall).
+- Energy rule (idle and light-traffic wakeups and CPU no worse than condvar
+  beyond the A/A spread): **no-go**.
+  - Idle wakeups +21–35% and package-idle wakeups 4–10×, at fipsd's default
+    worker count.
+  - Light-traffic wakeups +31–36% and sender CPU +6–10%.
+  - The hybrid narrows idle wakeups to +8–12% and light-traffic wakeups to
+    +13–20%, and still fails.
+- `sched.c` is unchanged: the Darwin default stays condvar.
+  `GOF_IDLE_WAIT=kqueue` remains the opt-in for CPU-bound deployments.
+- Every idle worker times out on the same deadline, so the herd multiplies
+  each wake by the number of idle workers. A single timer-owning idle worker
+  would cut that multiplier (follow-up nostrc-u19cz.26). Precision itself
+  still costs about 5 wakeups per second at 2 workers, so a later flip also
+  needs coalescing slack on far deadlines (the hybrid above). Re-run this
+  section's energy rule before any flip. A test of the selection would then
+  check three cases through the idle seam, which runs only on the kqueue
+  path: unset, `kqueue` and `condvar`.
+
+### Reproduction
+
+```sh
+# Arms: wrappers exec one Release fipsd (w-A, w-A2: GOF_IDLE_WAIT unset; w-KQ: =kqueue)
+lockf /tmp/w42-mac-perf.lock caffeinate -ims sh -c '
+  python3 fipsd/tests/perf_matrix.py --variant base=w-A --variant same=w-A2 --native-tool fipsd_perf_native \
+    --rounds 4 --cells fixed100,fixed300,fixed500 --out-dir b2-aa &&
+  python3 fipsd/tests/perf_matrix.py --variant condvar=w-A --variant kqueue=w-KQ --native-tool fipsd_perf_native \
+    --rounds 8 --cells fixed100,fixed300,fixed500 --out-dir b2-main'
+# Energy (fipsd/tests/perf_energy.py, macOS, no root): one arm per run, rounds alternating
+lockf /tmp/w42-mac-perf.lock caffeinate -ims sh -c '
+  python3 fipsd/tests/perf_energy.py --fipsd w-A  --native-tool fipsd_perf_native --mode idle --seconds 600 \
+    --workers default --out idle-r1-A.json &&
+  python3 fipsd/tests/perf_energy.py --fipsd w-KQ --native-tool fipsd_perf_native --mode idle --seconds 600 \
+    --workers default --out idle-r1-KQ.json'
+# light traffic: --mode light --seconds 180 --rate 1; mechanism: --mode idle --seconds 90 --sched-stats
+```
