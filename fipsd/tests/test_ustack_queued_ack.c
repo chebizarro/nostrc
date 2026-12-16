@@ -84,6 +84,9 @@ int main(void)
     CHECK(write_all(s, (const uint8_t *)"!", 1) == 0);
     uint8_t one = 0;
     CHECK(app_recv(c, &one, 1) == 1 && one == '!');
+    /* Reading B's reply does not acknowledge B's flight. Finish both
+     * directions before taking baseline counters for A's measured flight. */
+    CHECK(fipsd_ustack_quiesce(st, WAIT_MS) == 0);
 
     GoChannel *ticks = go_channel_create(64); CHECK(ticks);
     ustack_test_watch_ticks(ticks);

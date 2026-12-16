@@ -410,7 +410,8 @@ static void worker_send_gate(void)
  * peers' gates keeps each gate's rules and order. */
 static pthread_mutex_t wire_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wire_cv = PTHREAD_COND_INITIALIZER;
-static uint8_t wire_order[64], wire_fail = 0xff, wire_full = 0xff;
+static uint8_t wire_order[64];
+static _Atomic uint8_t wire_fail = 0xff, wire_full = 0xff;
 static size_t wire_count, batch_calls, batch_sizes[64];
 static void wire_record(uint8_t seq)
 {
