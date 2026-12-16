@@ -123,10 +123,18 @@ int main(void)
     expect("disconnect (dialling)", command(&a, "disconnect", json_pack("{s:s}", "npub", npub_c)), "error", want);
     assert(legs(&a) == 1);
 
-    /* An npub upstream cannot read. */
+    /* An npub upstream cannot read. Connect includes the input and says
+     * 'peer'; probe omits the input; all three path verbs match unbar. */
+    static const char *verbs[] = {"disconnect", "unbar", "path_show", "path_pin", "path_unpin", "connect", "probe_start"};
     for (size_t i = 0; i < sizeof refused / sizeof *refused; ++i) {
-        snprintf(want, sizeof want, "invalid npub '%s': %s", refused[i].npub, refused[i].reason);
-        expect("disconnect (invalid npub)", command(&a, "disconnect", json_pack("{s:s}", "npub", refused[i].npub)), "error", want);
+        for (size_t j = 0; j < sizeof verbs / sizeof *verbs; ++j) {
+            const char *verb = verbs[j];
+            bool connect = !strcmp(verb, "connect"), probe = !strcmp(verb, "probe_start");
+            if (probe) snprintf(want, sizeof want, "invalid peer npub: %s", refused[i].reason);
+            else snprintf(want, sizeof want, "invalid %snpub '%s': %s", connect ? "peer " : "", refused[i].npub, refused[i].reason);
+            json_t *params = json_pack("{s:s,s:s,s:s}", "npub", refused[i].npub, "transport", "loopback", "address", "bob");
+            expect(verb, command(&a, verb, params), "error", want);
+        }
     }
     assert(legs(&a) == 1);
 

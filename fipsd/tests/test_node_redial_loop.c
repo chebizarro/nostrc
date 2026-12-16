@@ -322,7 +322,8 @@ static void alternating_trip(void)
     char expected[200]; snprintf(expected, sizeof expected, "peer not barred: %s", npub);
     assert(!ok(r) && !strcmp(message_of(r), expected)); json_decref(r);
     r = command(&f, "unbar", json_pack("{s:s}", "npub", "npub1bogus"));
-    assert(!ok(r) && !strcmp(message_of(r), "invalid npub")); json_decref(r);
+    assert(!ok(r) && !strcmp(message_of(r), "invalid npub 'npub1bogus': bech32 decoding error: parsing failed"));
+    json_decref(r);
     bar_view v; hf_call(&f, view, &v);
     assert(!v.barred && v.entry && !v.held_back); /* the held-back reconnect is due now */
     json_t *acl = show_acl(&f);
