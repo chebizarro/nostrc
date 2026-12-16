@@ -37,6 +37,9 @@
 #include <stdint.h>
 #include <pthread.h>
 #include <time.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #if defined(__APPLE__) || defined(__linux__)
 #include <netinet/in.h>
 #include <netinet/tcp.h>       /* TCP_NOPUSH, TCP_CONNECTION_INFO; TCP_CORK */
@@ -588,6 +591,23 @@ static void unsent(world *w, unsigned bound_ms)
 #endif
 }
 
+#ifndef _WIN32
+static void dup_close(world *w, unsigned bound_ms)
+{
+    fipsd_ustack_listener *l = fipsd_ustack_listen(w->st, &w->b.our, 7100); CHECK(l);
+    gof_socket_t c, s;
+    open_stream(w, l, 7100, &c, &s);
+    int duplicate = dup(c); CHECK(duplicate >= 0);
+    CHECK(close(c) == 0);  /* The peer is still open: no FIN can clear the busy verdict. */
+    uint64_t took = graceful_stop(w);
+    fipsd_ustack_counters k = fipsd_ustack_counters_read(w->st);
+    printf("dup-close: stop took %llu ms; quiesced=%llu expired=%llu\n", (unsigned long long)took,
+           (unsigned long long)k.quiesced, (unsigned long long)k.quiesce_expired);
+    CHECK(k.quiesced == 1 && k.quiesce_expired == 0 && took < bound_ms);
+    CHECK(close(duplicate) == 0 && close(s) == 0);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     app_watch_sigpipe();
@@ -609,7 +629,10 @@ int main(int argc, char **argv)
     else if (!strcmp(which, "inflight")) inflight(&w, bound_ms);
     else if (!strcmp(which, "halfclose")) halfclose(&w, bound_ms);
     else if (!strcmp(which, "unsent") && tcp) unsent(&w, bound_ms);
-    else { fprintf(stderr, "usage: %s transfers|busy|halfopen|connecting|inflight|halfclose [tcp] | unsent tcp\n", argv[0]); return 2; }
+#ifndef _WIN32
+    else if (!strcmp(which, "dup-close") && tcp) dup_close(&w, bound_ms);
+#endif
+    else { fprintf(stderr, "usage: %s transfers|busy|halfopen|connecting|inflight|halfclose [tcp] | unsent tcp | dup-close tcp\n", argv[0]); return 2; }
     if (watch) ustack_test_drop_out(NULL, NULL);
     CHECK(app_sigpipes == 0);
     world_destroy(&w);

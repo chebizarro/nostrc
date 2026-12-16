@@ -141,3 +141,8 @@ add_dependencies(fipsd_tests fipsd_ustack_late_acks_test)
 add_test(NAME FipsdUstackLateAckTest COMMAND fipsd_ustack_late_acks_test)
 set_tests_properties(FipsdUstackLateAckTest PROPERTIES TIMEOUT 300
   LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+if(NOT WIN32) # Winsock SOCKETs are not POSIX file descriptors.
+  add_test(NAME FipsdUstackStopDupCloseTest COMMAND fipsd_ustack_stop_test dup-close tcp)
+  set_tests_properties(FipsdUstackStopDupCloseTest PROPERTIES
+    TIMEOUT 300 LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+endif()
