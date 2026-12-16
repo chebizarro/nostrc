@@ -33263,9 +33263,9 @@
         "static.policy"
       ],
       "coverage_gap": "workflow_profile_union",
-      "source_sha256": "14b2e256526d43b74f440d9de2d847a332770abf5c918b540956613a0ee997c5",
+      "source_sha256": "6a213572d210f2f6bb34639e299f38fc252ecc6248744f6300c37086ad7a1b35",
       "unsupported_reason": "Only the explicit provisioned static.policy controller route is authored here. Other dynamic native/toolchain/selected-worker variants and complete source/runtime/hosted union remain independently unaccepted.",
-      "workflow_sha256": "1eb0e2d8713d1086af85112074bb6ef23f8ea83947de8f3114023a56bed8a403"
+      "workflow_sha256": "a51c9c09927a23a0ebb77637e128048ff099248e14da6eb6f0c50dc2d930b108"
     },
     ".github/workflows/gnostr-appimage.yml:build-appimage": {
       "matrix_source": "matrix:\n        include:\n          - { arch: x86_64,  runner: ubuntu-24.04 }\n          - { arch: aarch64, runner: ubuntu-24.04-arm }",
@@ -33282,9 +33282,9 @@
         "grotto.linux.asan_ubsan"
       ],
       "coverage_gap": "workflow_profile_union",
-      "source_sha256": "f5c6d6e4e122370347410c0db313a25b917b256911750050b670a581a0d744a4",
+      "source_sha256": "5fb3440a664860f8099f57eae297948bdee775f3638bbcad5cd388de3f69e93f",
       "unsupported_reason": "Only fixed ubuntu-24.04 native/ASan configure and signer CTest selection projections are authored, with fresh Linux/aarch64 name-surface evidence (not x86_64 acceptance). Native uses the complete regex, including aliases and registered conditionals. Authored build2/test1 is supported. Default-all selector build attestation/coverage (.34), full audits/nonmember admission, native Go/nak baseline/quarantine, Meson/deb/shell extension steps, ubuntu-latest and TSan instrumented-GLib/nsync/linkage/advisory execution remain unsupported. No whole-job parity or nonmember approval is implied.",
-      "workflow_sha256": "a4351950c2deaab5a3df06c75e9021376b325790002455d000a7658f3b19cc3e",
+      "workflow_sha256": "1f34502b3ac3972739577782789c0bbaf928ce9efd81c44ba701e7494040fadf",
       "unimplemented_variants": [
         {
           "runner": "ubuntu-latest",
@@ -33387,7 +33387,7 @@
       "coverage_gap": "workflow_profile_union",
       "source_sha256": "5c8c7fa63a05995be94b3b49055c96f61e453addbcd69f396525561571d33fe6",
       "unsupported_reason": "Ordinary and live MDK011 registrations are separate diagnostic profiles. Ordinary selection does not claim live Docker lifecycle coverage; the dedicated live lane preserves docker/display/private_bus and visibly refuses without guarded custody. Full legacy job union, runtime/header audits and original image custody remain unaccepted.",
-      "workflow_sha256": "4a6c046eff343a5b9854804a48d37d55d5016ff7212376ccb86f24500bf5e0b5"
+      "workflow_sha256": "51744d1934c87686d0168706a2a632dd8d19e2db11a7dc2495c6cd7e3dc28f04"
     },
     ".github/workflows/groundhog-ci.yml:groundhog-sanitizers": {
       "matrix_source": "",
@@ -33395,9 +33395,9 @@
         "groundhog.linux.sanitizers"
       ],
       "coverage_gap": "groundhog_sanitizer_execution_contract",
-      "source_sha256": "b8671a91a5bf084e0933bcd668f2cb712494f27ad58c78bb57b8539efcf7ab07",
+      "source_sha256": "af8993505e0996f4726c1da46ea57825a7dddb813c5cd4ec11c6fcfd26025058",
       "unsupported_reason": "Ordinary Groundhog suite/MDK011 application configuration is authored but full registration/runtime/header closure and Docker image custody remain unaccepted.",
-      "workflow_sha256": "4a6c046eff343a5b9854804a48d37d55d5016ff7212376ccb86f24500bf5e0b5"
+      "workflow_sha256": "51744d1934c87686d0168706a2a632dd8d19e2db11a7dc2495c6cd7e3dc28f04"
     },
     ".github/workflows/groundhog-release.yml:identity": {
       "matrix_source": "",
@@ -33713,9 +33713,9 @@
       "matrix_source": "matrix:\n        passkeys: [ 'OFF', 'ON' ]\n        sqlcipher: [ 'OFF', 'ON' ]\n        build_type: [ 'Debug' ]\n        include:\n          # Exercise binding-race and forced-secret regressions in one test\n          # build; the Release configuration below keeps hooks disabled.\n          - passkeys: 'ON'\n            sqlcipher: 'OFF'\n            build_type: 'Debug'\n            test_hooks: 'ON'\n          # fp-52iq: assurance comes from running tests the way the project is\n          # shipped. Release optimizes signet_core and defines NDEBUG, so cover\n          # the shipped configuration too instead of testing Debug only.\n          - passkeys: 'ON'\n            sqlcipher: 'ON'\n            build_type: 'Release'",
       "profiles": [],
       "coverage_gap": "workflow_profile_union",
-      "source_sha256": "e8445fe6be3b7417c871ca4239a6a3536b52efc423103d3169e86c069d7a5551",
+      "source_sha256": "df5755cd85966132b675106e2867ff051ddaf4c6ab52606262e47da554911587",
       "unsupported_reason": "Five passkeys/sqlcipher/hooks/build-type Meson variants and daemon/control smoke lack distinct exact profile/membership/runtime contracts.",
-      "workflow_sha256": "eac7021cd71ddcc30ef12baac7339e2d85e336961c7747f698db83f3d86a57f2"
+      "workflow_sha256": "4c4428a5bee467b6162a8dfc8ebe184abd6204217d7a13dabc89a366718f0aa3"
     },
     ".github/workflows/static-checks.yml:static-checks": {
       "matrix_source": "",
@@ -33978,8 +33978,8 @@
       "coverage_gap": "workflow_profile_union",
       "unsupported_reason": "The selected sanitizer runner executes affected checks; it is not unrestricted legacy sanitizer union or native attested profile acceptance.",
       "matrix_source": "",
-      "source_sha256": "4eda2165fc5853779bbedeb97a06fd53255cd20ec7f64cf4e408d7b8d8d7ec60",
-      "workflow_sha256": "4a6c046eff343a5b9854804a48d37d55d5016ff7212376ccb86f24500bf5e0b5"
+      "source_sha256": "f9e165a7c1fadbef3ee719d0ba594d2f5b16df079f45ac2f9858f53a976ba552",
+      "workflow_sha256": "51744d1934c87686d0168706a2a632dd8d19e2db11a7dc2495c6cd7e3dc28f04"
     },
     ".github/workflows/groundhog-release.yml:manual-broad": {
       "profiles": [],

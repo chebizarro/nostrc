@@ -511,6 +511,12 @@ static gboolean deferred_run(gpointer data) {
     else if (!strcmp(d->notification, "CLOSED") && g_strcmp0(d->reason, "auth-rejected:"))
       current = d->subscription_revision == s->subscription_revision && s->required &&
         nostr_subscription_is_closed(s->required);
+    /* A reconnect (its CONNECTING is reported as DISCONNECTED too) can reach
+     * the replacement's EOSE on the relay worker before this runs. The same
+     * AUTH generation does not make the loss current; only a relay that is
+     * still not connected does (nostrc-9wn25). */
+    else if (!strcmp(d->notification, "DISCONNECTED"))
+      current = !nostr_relay_is_connected(s->relay);
     g_mutex_unlock(&s->mu);
     cb = current ? rp->on_subscription : NULL;
     cb_data = rp->subscription_data;

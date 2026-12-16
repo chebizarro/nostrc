@@ -31,6 +31,7 @@
 /* libnostr */
 #include <nostr-event.h>
 #include <nostr-keys.h>
+#include <nostr-tag.h>
 
 static int g_tests_passed = 0;
 static int g_tests_failed = 0;
@@ -751,8 +752,95 @@ static int test_wire_reconnect(const char *url) {
   return 0;
 }
 
+/* nostrc-9wn25: the old connection's DISCONNECTED (and the reconnect's
+ * CONNECTING, reported as DISCONNECTED) are queued for the main loop, but
+ * the relay worker can reach the replacement's EOSE first. Hold the main
+ * loop until a live event shows the worker is subscribed again, then let
+ * the backlog run: a disconnect the relay has recovered from is stale. */
+typedef struct {
+  SignetRelayPool *pool;
+  GMainLoop *loop;
+  GMutex mu;
+  GCond cond;
+  gboolean live;
+  gboolean complete;
+} StaleWire;
+static void stale_event(const SignetRelayEventView *event, void *data) {
+  StaleWire *w = data;
+  if (event->kind != 12345 || event->live_since <= 0) return;
+  g_mutex_lock(&w->mu);
+  w->live = TRUE; /* this REQ passed EOSE on the current connection */
+  g_cond_signal(&w->cond);
+  g_mutex_unlock(&w->mu);
+}
+static void stale_subscription(const char *url, const char *state, const char *reason, void *data) {
+  (void)url; (void)reason;
+  StaleWire *w = data;
+  if (!strcmp(state, "EOSE")) {
+    CHECK(signet_relay_pool_is_subscribed(w->pool));
+    w->complete = TRUE;
+    g_main_loop_quit(w->loop);
+  } else if (!strcmp(state, "DISCONNECTED") || !strcmp(state, "CLOSED")) {
+    CHECK(!signet_relay_pool_is_subscribed(w->pool));
+  }
+}
+static gboolean stale_deadline(gpointer data) {
+  StaleWire *w = data;
+  g_main_loop_quit(w->loop);
+  return G_SOURCE_CONTINUE;
+}
+static int test_wire_stale_disconnect(const char *url, int event_fd) {
+  StaleWire w = {.loop = g_main_loop_new(NULL, FALSE)};
+  g_mutex_init(&w.mu);
+  g_cond_init(&w.cond);
+  NostrEvent *event = nostr_event_new();
+  nostr_event_set_kind(event, 12345);
+  nostr_event_set_created_at(event, time(NULL));
+  nostr_event_set_content(event, "live-after-reconnect");
+  NostrTags *tags = nostr_tags_new(0);
+  nostr_tags_append(tags, nostr_tag_new("p",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", NULL));
+  nostr_event_set_tags(event, tags);
+  CHECK(!nostr_event_sign(event,
+    "0000000000000000000000000000000000000000000000000000000000000001"));
+  char *json = nostr_event_serialize_compact(event);
+  nostr_event_free(event);
+  CHECK(json);
+  size_t len = strlen(json);
+  CHECK(write(event_fd, json, len) == (ssize_t)len && write(event_fd, "\n", 1) == 1);
+  close(event_fd);
+  free(json);
+  SignetRelayPoolConfig cfg = {.relays = &url, .n_relays = 1,
+    .on_event = stale_event, .user_data = &w};
+  w.pool = signet_relay_pool_new(&cfg);
+  CHECK(w.pool);
+  signet_relay_pool_set_subscription_callback(w.pool, stale_subscription, &w);
+  int kinds[] = {12345};
+  CHECK(!signet_relay_pool_subscribe_scoped(w.pool, kinds, 1,
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 313131));
+  CHECK(!signet_relay_pool_start(w.pool));
+  /* Barrier: nothing queued for the main loop runs before this point. */
+  gint64 until = g_get_monotonic_time() + 15 * G_TIME_SPAN_SECOND;
+  g_mutex_lock(&w.mu);
+  while (!w.live) CHECK(g_cond_wait_until(&w.cond, &w.mu, until));
+  g_mutex_unlock(&w.mu);
+  CHECK(signet_relay_pool_is_subscribed(w.pool));
+  guint deadline = g_timeout_add_seconds(15, stale_deadline, &w);
+  g_main_loop_run(w.loop);
+  g_source_remove(deadline);
+  signet_relay_pool_free(w.pool);
+  g_main_loop_unref(w.loop);
+  g_cond_clear(&w.cond);
+  g_mutex_clear(&w.mu);
+  CHECK(w.complete);
+  puts("wire: disconnect queued behind the reconnect's EOSE is not reported PASS");
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "--wire-reconnect")) return test_wire_reconnect(argv[2]);
+  if (argc == 4 && !strcmp(argv[1], "--wire-stale-disconnect"))
+    return test_wire_stale_disconnect(argv[2], atoi(argv[3]));
   if (argc > 1 && !strcmp(argv[1], "--wire-bootstrap")) return test_bootstrap_wire(argc, argv);
   if (argc > 1 && (!strcmp(argv[1], "--wire") || !strcmp(argv[1], "--wire-timeout")))
     return test_wire(argc, argv);
