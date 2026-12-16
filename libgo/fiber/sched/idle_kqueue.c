@@ -13,13 +13,20 @@
  *     out of timer coalescing and measured 22-25 us late at 1 ms (design P5).
  * Only the owning worker waits on or re-arms its set; other threads only
  * trigger the wake source. Kept apart from sched.c: <sys/event.h> needs the
- * Darwin extensions, which sched.c's strict POSIX feature macros hide. */
+ * Darwin extensions, which sched.c's strict POSIX feature macros hide.
+ *
+ * GOF_POLL=worker (stage 2, rules R4-R5, nostrc-u19cz.18): io.c also arms
+ * its fds' EVFILT_READ/EVFILT_WRITE one-shots here (any thread may register;
+ * idents are fds, so they never collide with the two knotes above, whose
+ * filters differ). The owner dispatches their readiness itself, from its
+ * idle wait and from its busy harvests, without holding S.mu (R7). */
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1
 #endif
 #include "sched.h"
 
 #if defined(__APPLE__)
+#include "../io/netpoll.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,11 +62,34 @@ void gof_idle_kq_trigger(gof_idle_kq *q) {
   (void)kevent(q->kq, &kev, 1, NULL, 0, NULL);
 }
 
+void gof_idle_kq_close(gof_idle_kq *q) {
+  if (q->kq >= 0) close(q->kq);
+  q->kq = -1;
+}
+
+int gof_idle_kq_ns_timeout(void) { return 1; }
+
+/* Hand the fd readiness among `events` to io.c; returns how many. */
+static int dispatch_fds(const struct kevent *events, int n) {
+  int fds = 0;
+  for (int i = 0; i < n; ++i) {
+    if (events[i].flags & EV_ERROR) continue;
+    int ev = events[i].filter == EVFILT_READ ? GOF_POLL_READ
+           : events[i].filter == EVFILT_WRITE ? GOF_POLL_WRITE : 0;
+    if (!ev) continue;
+    gof_netpoll_dispatch((int)events[i].ident, ev);
+    ++fds;
+  }
+  if (fds) gof_wk_add(GOF_WK_owned_events, (uint64_t)fds);
+  return fds;
+}
+
 /* One kevent() call: (re)arms or removes the deadline timer and waits. A
  * timer left armed by a wait that ended on its wake source is deleted first,
  * together with any expiry it has queued, so it can never end a later wait. */
+#define IDLE_KQ_EVENTS 64
 static int idle_kq_wait(gof_idle_kq *q, uint64_t timeout_ns, const struct timespec *poll) {
-  struct kevent changes[2], events[2];
+  struct kevent changes[2], events[IDLE_KQ_EVENTS];
   int nchanges = 0;
   if (q->timer_armed) {
     EV_SET(&changes[nchanges++], IDLE_KQ_TIMER, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
@@ -70,7 +100,7 @@ static int idle_kq_wait(gof_idle_kq *q, uint64_t timeout_ns, const struct timesp
            NOTE_NSECONDS | NOTE_CRITICAL, (int64_t)timeout_ns, NULL);
     q->timer_armed = 1;
   }
-  int n = kevent(q->kq, changes, nchanges, events, 2, poll);
+  int n = kevent(q->kq, changes, nchanges, events, IDLE_KQ_EVENTS, poll);
   if (n < 0) {
     int err = idle_kq_errno();
     if (err == EINTR) return 0; /* spurious: the caller re-checks */
@@ -83,6 +113,7 @@ static int idle_kq_wait(gof_idle_kq *q, uint64_t timeout_ns, const struct timesp
     if (events[i].filter == EVFILT_USER) result |= GOF_IDLE_KQ_WOKEN;
     if (events[i].filter == EVFILT_TIMER) { result |= GOF_IDLE_KQ_EXPIRED; q->timer_armed = 0; }
   }
+  if (dispatch_fds(events, n)) result |= GOF_IDLE_KQ_IO;
   return result;
 }
 
@@ -93,6 +124,19 @@ int gof_idle_kq_wait(gof_idle_kq *q, uint64_t timeout_ns) {
 void gof_idle_kq_consume(gof_idle_kq *q) {
   static const struct timespec zero = {0, 0};
   (void)idle_kq_wait(q, 0, &zero);
+}
+
+/* No changes: a busy worker leaves its (idle-only) deadline timer alone. A
+ * stale expiry or trigger it retrieves is harmless; the wake source only
+ * fires while the worker is in the idle protocol, which consumes its own. */
+int gof_idle_kq_harvest(gof_idle_kq *q) {
+  static const struct timespec zero = {0, 0};
+  struct kevent events[IDLE_KQ_EVENTS];
+  int n = kevent(q->kq, NULL, 0, events, IDLE_KQ_EVENTS, &zero);
+  if (n <= 0) return 0; /* EINTR or nothing ready: the next harvest retries */
+  for (int i = 0; i < n; ++i)
+    if (events[i].filter == EVFILT_TIMER && !(events[i].flags & EV_ERROR)) q->timer_armed = 0;
+  return dispatch_fds(events, n);
 }
 
 /* Test seam: runs on the worker between dropping S.mu and blocking. */

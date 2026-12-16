@@ -124,6 +124,11 @@ typedef struct gof_fdwait {     /* fd entry with separate read/write queues */
   int64_t wr_lowat; /* the write queue's low-water mark (0: plain writability), see fdwait_arm */
   gof_waiter *rd_head, *rd_tail;
   gof_waiter *wr_head, *wr_tail;
+  /* GOF_POLL=worker (R4): the worker set each direction is armed on (-1:
+   * never), kept while that direction has waiters; and every set this fd
+   * was ever armed on, so a reset can remove stale one-shots. */
+  int rd_set, wr_set;
+  uint64_t sets;
   struct gof_fdwait *next;
 } gof_fdwait;
 
@@ -147,6 +152,7 @@ static gof_fdwait* fdwait_get(int fd, int create){
   if (!create) return NULL;
   e = (gof_fdwait*)calloc(1, sizeof(*e));
   if (!e) return NULL;
+  e->rd_set = e->wr_set = -1;
   e->fd = fd; e->next = fd_buckets[h]; fd_buckets[h] = e; return e;
 }
 
@@ -198,6 +204,36 @@ static int fdwait_arm(gof_fdwait *e, int events, uint64_t deadline_ns) {
   return gof_netpoll_arm(e->fd, events, deadline_ns);
 }
 
+/* GOF_POLL=worker: the directions with waiters whose owner is worker set s. */
+static int fdwait_owned_events(gof_fdwait *e, int s) {
+  return (e->rd_head && e->rd_set == s ? GOF_POLL_READ : 0) |
+         (e->wr_head && e->wr_set == s ? GOF_POLL_WRITE : 0);
+}
+
+/* GOF_POLL=worker (R4): (re)arm every direction set s owns, in one
+ * registration on s (epoll's MOD replaces the mask, so it must carry all of
+ * them; kqueue knotes are per filter). */
+static int fdwait_arm_set(gof_fdwait *e, int s) {
+  int events = fdwait_owned_events(e, s);
+  if (!events) return 0;
+  e->sets |= 1ull << s;
+  return gof_netpoll_arm_in(gof_sched_worker_pollfd(s), e->fd, events,
+                            (events & GOF_POLL_WRITE) ? e->wr_lowat : 0);
+}
+
+/* GOF_POLL=worker: drop the fd from every set it was armed on. Only with no
+ * waiters (a reset): kqueue and epoll drop a closed descriptor themselves,
+ * but a registration can outlive close() through a duplicate (epoll) and an
+ * fd's stale one-shot on a set it no longer uses would fire there. */
+static void fdwait_forget_sets(gof_fdwait *e) {
+  for (int s = 0; e->sets; ++s) {
+    if (!(e->sets & (1ull << s))) continue;
+    e->sets &= ~(1ull << s);
+    gof_netpoll_forget_in(gof_sched_worker_pollfd(s), e->fd);
+  }
+  e->rd_set = e->wr_set = -1;
+}
+
 static int prepare_fd(gof_socket_t fd, int owned) {
   if (fd < 0) { fiber_set_errno(EINVAL); return -1; }
   uint32_t generation = nonblock_cache_reset(fd);
@@ -212,7 +248,10 @@ static int prepare_fd(gof_socket_t fd, int owned) {
                                                        memory_order_acq_rel, memory_order_relaxed))
       error = EBUSY; /* a concurrent reset must not publish stale ownership */
   }
-  if (!error) { e->cancelled = 0; e->wr_pending = 0; e->wr_lowat = 0; }
+  if (!error) {
+    e->cancelled = 0; e->wr_pending = 0; e->wr_lowat = 0;
+    if (e->sets) fdwait_forget_sets(e);
+  }
   pthread_mutex_unlock(&io_mu);
   if (error) { fiber_set_errno(error); return -1; }
   return 0;
@@ -264,6 +303,7 @@ static int io_waiter_add_and_arm(int fd, int events, uint64_t deadline_ns,
       return 0;
     }
     int first_writer = e && !e->wr_head;
+    int first_reader = e && !e->rd_head;
     f->wait_fd = fd;
     f->wait_events = events;
     if (!e || ((events & GOF_POLL_READ) && waiter_push(&e->rd_head, &e->rd_tail, f)) ||
@@ -271,7 +311,28 @@ static int io_waiter_add_and_arm(int fd, int events, uint64_t deadline_ns,
       error = ENOMEM;
     } else {
       if (events & GOF_POLL_WRITE) e->wr_lowat = first_writer || lowat < e->wr_lowat ? lowat : e->wr_lowat;
-      if (fdwait_arm(e, fdwait_events(e), deadline_ns) != 0) error = fiber_get_errno();
+      if (gof_sched_poll_owned()) {
+        /* R4: a direction without waiters is armed on the set of the worker
+         * this fiber parks on (its affinity: readiness then runs it there
+         * with one wake). One that already has waiters keeps its owner, whose
+         * one-shot is still pending; ready_locked wakes all of them there. */
+        int cur = gof_sched_current_worker_index();
+        if (cur < 0) cur = 0; /* unreachable: a waiter is a fiber on a worker */
+        int rd = -1, wr = -1;
+        if (events & GOF_POLL_READ) {
+          if (first_reader || e->rd_set < 0) e->rd_set = cur;
+          rd = e->rd_set;
+        }
+        if (events & GOF_POLL_WRITE) {
+          if (first_writer || e->wr_set < 0) e->wr_set = cur;
+          wr = e->wr_set;
+        }
+        if ((rd >= 0 && fdwait_arm_set(e, rd) != 0) ||
+            (wr >= 0 && wr != rd && fdwait_arm_set(e, wr) != 0))
+          error = fiber_get_errno();
+      } else if (fdwait_arm(e, fdwait_events(e), deadline_ns) != 0) {
+        error = fiber_get_errno();
+      }
     }
     if (error) io_waiter_remove_fiber_locked(f);
     else atomic_fetch_add_explicit(&g_io_waiter_count, 1, memory_order_release);
@@ -312,10 +373,19 @@ static void wake_queue(gof_waiter **head, gof_waiter **tail) {
 }
 
 /* Pop AND wake under io_mu: a timeout may otherwise resume/free the fiber
- * before the callback touches it. Lock order remains io_mu -> scheduler. */
-static void ready_locked(int fd, int events) {
+ * before the callback touches it. Lock order remains io_mu -> scheduler.
+ * `from_set`: GOF_POLL=worker, the worker set that reported the readiness
+ * (its owner is the calling worker); -1 for the shared set or a direct wake. */
+static void ready_locked(int fd, int events, int from_set) {
   gof_fdwait *e = fdwait_get(fd, 0);
   if (e) {
+    int owned = gof_sched_poll_owned();
+    /* A one-shot left on a set the direction no longer uses (its waiter
+     * timed out and waits again elsewhere) is stale: the owner's own one-shot
+     * is pending and will run them where they wait. Ignore it. */
+    if (owned && from_set >= 0)
+      events &= (e->rd_set == from_set ? GOF_POLL_READ : 0) |
+                (e->wr_set == from_set ? GOF_POLL_WRITE : 0);
     /* An edge belongs to every matching waiter, not just the first reader.
      * Losers of the syscall race register again before rearming. */
     if (events & GOF_POLL_READ) wake_queue(&e->rd_head, &e->rd_tail);
@@ -323,8 +393,17 @@ static void ready_locked(int fd, int events) {
       wake_queue(&e->wr_head, &e->wr_tail);
       e->wr_lowat = 0;
     }
-    int remaining = fdwait_events(e);
-    if (remaining && fdwait_arm(e, remaining, 0) != 0) {
+    /* Re-arm what is still waited for. Owned: only from_set's directions;
+     * its one-shot fired (on epoll the whole registration), other sets'
+     * have not, and a direct wake consumed no one-shot at all. */
+    int failed;
+    if (owned) {
+      failed = from_set >= 0 && fdwait_arm_set(e, from_set) != 0;
+    } else {
+      int remaining = fdwait_events(e);
+      failed = remaining && fdwait_arm(e, remaining, 0) != 0;
+    }
+    if (failed) {
       wake_queue(&e->rd_head, &e->rd_tail);
       wake_queue(&e->wr_head, &e->wr_tail);
       e->wr_lowat = 0;
@@ -333,8 +412,9 @@ static void ready_locked(int fd, int events) {
 }
 
 static void on_ready(int fd, int events) {
+  int from_set = gof_sched_poll_owned() ? gof_sched_current_worker_index() : -1;
   pthread_mutex_lock(&io_mu);
-  ready_locked(fd, events);
+  ready_locked(fd, events, from_set);
   pthread_mutex_unlock(&io_mu);
 }
 
@@ -396,7 +476,7 @@ int gof_io_wake_writers(gof_socket_t fd) {
   if (fd < 0) { fiber_set_errno(EINVAL); return -1; }
   pthread_mutex_lock(&io_mu);
   gof_fdwait *e = fdwait_get(fd, 1);
-  if (e && e->wr_head) ready_locked(fd, GOF_POLL_WRITE);
+  if (e && e->wr_head) ready_locked(fd, GOF_POLL_WRITE, -1);
   else if (e) e->wr_pending = 1;
   pthread_mutex_unlock(&io_mu);
   if (!e) { fiber_set_errno(ENOMEM); return -1; }

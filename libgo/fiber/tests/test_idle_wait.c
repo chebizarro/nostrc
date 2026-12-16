@@ -23,7 +23,14 @@
  *            gof_run (foreground).
  *   stop-bg  the same for gof_request_stop with no fibers (background).
  *   seam     a readiness pushed and notified after the worker's final idle
- *            check, before it blocks, still wakes it (the wake latches). */
+ *            check, before it blocks, still wakes it (the wake latches).
+ *
+ * GOF_POLL=worker (stage 2, nostrc-u19cz.18) runs every scenario with the
+ * workers idling in their own sets on Linux too (epoll + eventfd), so
+ * earlier and seam run there as well. In that mode a readiness needs no
+ * notification (the worker's own set reports it), so seam's mid-window wake
+ * is an untargeted spawn from a plain thread instead, whose fiber then
+ * writes the byte the reader waits for. */
 #if defined(__linux__)
 #define _GNU_SOURCE
 #elif defined(__APPLE__)
@@ -52,6 +59,20 @@ static int parked;
 static int finished;
 static _Atomic unsigned seam_workers; /* bit per worker that idled in its kqueue */
 static _Atomic int seam_armed;
+
+static int poll_worker(void) {
+  const char *mode = getenv("GOF_POLL");
+  return mode && !strcmp(mode, "worker");
+}
+/* Workers idle in their own sets: Darwin always (the scenarios set
+ * GOF_IDLE_WAIT=kqueue), Linux with GOF_POLL=worker. */
+static int owned_sets(void) {
+#if defined(__APPLE__)
+  return 1;
+#else
+  return poll_worker();
+#endif
+}
 
 static uint64_t now_ns(void) {
   struct timespec ts;
@@ -90,21 +111,43 @@ static void await_finished(int n) {
   while (finished < n) pthread_cond_wait(&cv, &mu);
   pthread_mutex_unlock(&mu);
 }
-#if defined(__APPLE__)
 static uint64_t sig_sleepers(void) {
   gof_wake_stats w;
   gof_sched_wake_stats(&w);
   return w.sig_sleepers;
 }
-#endif
 
 /* The seam: on a worker, after it dropped the scheduler lock for a kqueue
  * idle wait and before kevent(). Armed once by the seam scenario. */
 static gof_socket_t seam_sv[2];
+static void seam_writer(void *arg) {
+  (void)arg;
+  char byte = 2;
+  assert(test_raw_write(seam_sv[1], &byte, 1) == 1);
+}
+static void *seam_spawner(void *arg) { /* off the worker: an untargeted wake */
+  (void)arg;
+  gof_wake_stats w;
+  gof_sched_wake_stats(&w);
+  uint64_t before = w.sig_inject;
+  assert(gof_spawn(seam_writer, NULL, 0));
+  gof_sched_wake_stats(&w);
+  assert(w.sig_inject == before + 1); /* the idle worker was notified */
+  return NULL;
+}
 void gof_sched_idle_seam(int worker, int timed) {
   (void)timed;
   atomic_fetch_or(&seam_workers, 1u << worker);
   if (!atomic_exchange(&seam_armed, 0)) return;
+  if (poll_worker()) {
+    /* The worker's own set would report the byte without any notification;
+     * notify it through the wake source instead, and let the woken fiber
+     * write the byte. A lost wake leaves the worker blocked for good. */
+    pthread_t t;
+    assert(pthread_create(&t, NULL, seam_spawner, NULL) == 0);
+    assert(pthread_join(t, NULL) == 0);
+    return;
+  }
   /* Make this worker's fiber ready and wait until the poller has queued it
    * and notified this worker, all before the worker blocks. */
   gof_wake_stats w;
@@ -119,11 +162,7 @@ void gof_sched_idle_seam(int worker, int timed) {
   } while (w.sig_poller == before);
 }
 static void expect_kqueue_idle(unsigned workers_mask) {
-#if defined(__APPLE__)
-  assert((atomic_load(&seam_workers) & workers_mask) == workers_mask);
-#else
-  (void)workers_mask;
-#endif
+  if (owned_sets()) assert((atomic_load(&seam_workers) & workers_mask) == workers_mask);
 }
 
 static void start(int workers) {
@@ -231,6 +270,8 @@ static int scenario_deadline(void) {
 #if defined(__APPLE__)
   assert(p50 <= 200000ull); /* the precise kqueue wait (design P5) */
 #endif
+  /* Linux (also with GOF_POLL=worker's epoll_pwait2 wait): no p50 bound, see
+   * nostrc-vsri2 and the header. */
   pthread_mutex_lock(&mu); /* every spinner ran to its end */
   while (spun < SAMPLES) pthread_cond_wait(&cv, &mu);
   pthread_mutex_unlock(&mu);
@@ -240,7 +281,6 @@ static int scenario_deadline(void) {
 }
 
 /* ── earlier ────────────────────────────────────────────────────────────── */
-#if defined(__APPLE__)
 static uint64_t early_late_ns[2];
 static uint64_t early_sig[2];
 static gof_socket_t p2_sv[2];
@@ -262,12 +302,11 @@ static void early2(void *arg) {
   early_sleep(1);
   done();
 }
-#endif
 static int scenario_earlier(void) {
-#if !defined(__APPLE__)
-  puts("earlier: Darwin kqueue idle wait only; skipped");
-  return SKIPPED;
-#else
+  if (!owned_sets()) {
+    puts("earlier: idle waits in worker sets only (Darwin, or GOF_POLL=worker); skipped");
+    return SKIPPED;
+  }
   start(3);
   assert(test_socketpair(SOCK_STREAM, p2_sv) == 0 && test_socketpair(SOCK_STREAM, anchor_sv) == 0);
   watch_fd = p2_sv[0];
@@ -303,7 +342,6 @@ static int scenario_earlier(void) {
   expect_kqueue_idle(0x7);
   stop();
   return 0;
-#endif
 }
 
 /* ── stop / stop-bg ─────────────────────────────────────────────────────── */
@@ -329,7 +367,6 @@ static int scenario_stop(int background) {
 }
 
 /* ── seam ───────────────────────────────────────────────────────────────── */
-#if defined(__APPLE__)
 static void seam_reader(void *arg) {
   (void)arg;
   char byte;
@@ -338,12 +375,11 @@ static void seam_reader(void *arg) {
   assert(gof_read(seam_sv[0], &byte, 1) == 1 && byte == 2);
   done();
 }
-#endif
 static int scenario_seam(void) {
-#if !defined(__APPLE__)
-  puts("seam: Darwin kqueue idle wait only; skipped");
-  return SKIPPED;
-#else
+  if (!owned_sets()) {
+    puts("seam: idle waits in worker sets only (Darwin, or GOF_POLL=worker); skipped");
+    return SKIPPED;
+  }
   start(1);
   assert(test_socketpair(SOCK_STREAM, seam_sv) == 0);
   watch_fd = seam_sv[0];
@@ -360,10 +396,9 @@ static int scenario_seam(void) {
   while (finished < 1) assert(pthread_cond_timedwait(&cv, &mu, &deadline) == 0);
   pthread_mutex_unlock(&mu);
   assert(!atomic_load(&seam_armed));
-  puts("seam: a wake sent between the idle check and kevent() was not lost");
+  puts("seam: a wake sent between the idle check and the blocking wait was not lost");
   stop();
   return 0;
-#endif
 }
 
 int main(int argc, char **argv) {

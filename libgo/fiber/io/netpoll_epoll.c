@@ -28,23 +28,43 @@ int gof_netpoll_init(void) {
   return epfd == -1 ? -1 : 0;
 }
 
-int gof_netpoll_arm(int fd, int events, uint64_t deadline_ns) {
-  (void)deadline_ns;
-  if (epfd == -1 && gof_netpoll_init() != 0)
-    return -1;
-
+/* MOD replaces the registration's mask: `events` is every direction armed
+ * on `set`. data.fd leaves data's upper bits 0, so it never equals the
+ * worker sets' wake-source tag (idle_epoll.c). */
+static int arm_in(int set, int fd, int events) {
   struct epoll_event ev = {0};
   if (events & GOF_POLL_READ)  ev.events |= EPOLLIN;
   if (events & GOF_POLL_WRITE) ev.events |= EPOLLOUT;
   ev.events |= EPOLLET | EPOLLONESHOT;
   ev.data.fd = fd;
 
-  if (epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &ev) != 0) {
+  if (epoll_ctl(set, EPOLL_CTL_MOD, fd, &ev) != 0) {
     if (netpoll_errno() == ENOENT)
-      return epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
+      return epoll_ctl(set, EPOLL_CTL_ADD, fd, &ev);
     return -1;
   }
   return 0;
+}
+
+int gof_netpoll_arm(int fd, int events, uint64_t deadline_ns) {
+  (void)deadline_ns;
+  if (epfd == -1 && gof_netpoll_init() != 0)
+    return -1;
+  return arm_in(epfd, fd, events);
+}
+
+int gof_netpoll_arm_in(int set, int fd, int events, int64_t write_lowat) {
+  (void)write_lowat; /* epoll has no per-registration low-water mark */
+  return arm_in(set, fd, events);
+}
+
+void gof_netpoll_forget_in(int set, int fd) {
+  (void)epoll_ctl(set, EPOLL_CTL_DEL, fd, NULL);
+}
+
+void gof_netpoll_dispatch(int fd, int events) {
+  gof_netpoll_ready_cb cb = atomic_load_explicit(&ready_cb, memory_order_acquire);
+  if (cb && events) cb(fd, events);
 }
 
 int gof_netpoll_wait(int timeout_ms) {

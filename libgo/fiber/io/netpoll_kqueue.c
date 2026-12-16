@@ -24,10 +24,7 @@ int gof_netpoll_init(void) {
 
 /* Re-adding an existing one-shot knote updates it (the filter's touch
  * re-evaluates it), so a plain arm after a low-water one clears NOTE_LOWAT. */
-static int arm(int fd, int events, int64_t write_lowat) {
-  if (kq == -1 && gof_netpoll_init() != 0)
-    return -1;
-
+static int arm_in(int set, int fd, int events, int64_t write_lowat) {
   struct kevent kev[2];
   int n = 0;
   if (events & GOF_POLL_READ)
@@ -37,7 +34,32 @@ static int arm(int fd, int events, int64_t write_lowat) {
            write_lowat > 0 ? NOTE_LOWAT : 0, write_lowat > 0 ? (intptr_t)write_lowat : 0, NULL);
   if (n == 0) return 0;
 
-  return kevent(kq, kev, n, NULL, 0, NULL);
+  return kevent(set, kev, n, NULL, 0, NULL);
+}
+
+static int arm(int fd, int events, int64_t write_lowat) {
+  if (kq == -1 && gof_netpoll_init() != 0)
+    return -1;
+  return arm_in(kq, fd, events, write_lowat);
+}
+
+int gof_netpoll_arm_in(int set, int fd, int events, int64_t write_lowat) {
+  return arm_in(set, fd, events, write_lowat);
+}
+
+/* Both filters, one change each: a failed EV_DELETE (ENOENT: never armed on
+ * this set, or removed when the descriptor closed) must not skip the other. */
+void gof_netpoll_forget_in(int set, int fd) {
+  struct kevent kev;
+  EV_SET(&kev, fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+  (void)kevent(set, &kev, 1, NULL, 0, NULL);
+  EV_SET(&kev, fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+  (void)kevent(set, &kev, 1, NULL, 0, NULL);
+}
+
+void gof_netpoll_dispatch(int fd, int events) {
+  gof_netpoll_ready_cb cb = atomic_load_explicit(&ready_cb, memory_order_acquire);
+  if (cb && events) cb(fd, events);
 }
 
 int gof_netpoll_arm(int fd, int events, uint64_t deadline_ns) {
@@ -74,11 +96,7 @@ int gof_netpoll_wait(int timeout_ms) {
 
 void gof_netpoll_close(int fd) {
   if (kq == -1) return;
-  struct kevent kev;
-  EV_SET(&kev, fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-  kevent(kq, &kev, 1, NULL, 0, NULL);
-  EV_SET(&kev, fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-  kevent(kq, &kev, 1, NULL, 0, NULL);
+  gof_netpoll_forget_in(kq, fd);
 }
 
 #elif !defined(__linux__) && !defined(_WIN32)
@@ -88,4 +106,9 @@ int  gof_netpoll_arm(int fd, int events, uint64_t deadline_ns) { (void)fd; (void
 int  gof_netpoll_wait(int timeout_ms) { (void)timeout_ms; return 0; }
 void gof_netpoll_close(int fd) { (void)fd; }
 void gof_netpoll_set_ready_callback(gof_netpoll_ready_cb cb) { (void)cb; }
+int  gof_netpoll_arm_in(int set, int fd, int events, int64_t write_lowat) {
+  (void)set; (void)fd; (void)events; (void)write_lowat; return 0;
+}
+void gof_netpoll_forget_in(int set, int fd) { (void)set; (void)fd; }
+void gof_netpoll_dispatch(int fd, int events) { (void)fd; (void)events; }
 #endif

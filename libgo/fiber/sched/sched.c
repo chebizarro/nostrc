@@ -18,6 +18,10 @@
 /* Forward declaration for poller thread entry */
 static void* poller_main(void* arg);
 
+/* GOF_POLL=worker busy-harvest interval T_poll (design R5): bounds the extra
+ * readiness latency of a busy worker's own fds. */
+#define GOF_T_POLL_NS 100000ull
+
 /* Debug logging */
 #if defined(GOF_DEBUG)
 #define LOGF(...) fprintf(stderr, __VA_ARGS__)
@@ -61,8 +65,9 @@ typedef struct gof_worker {
   uint64_t   idle_until;
   pthread_cond_t cv; /* one waiter: this worker; guarded by S.mu */
   int wake_pending; /* S.mu: notification claimed for this idle wait */
-#if defined(__APPLE__)
+#if GOF_OWNED_SETS
   gof_idle_kq ikq; /* S.idle_kqueue: this worker's idle wait set */
+  uint64_t last_harvest; /* owner only: GOF_POLL=worker, last poll of ikq (R5) */
 #endif
 } gof_worker;
 static struct {
@@ -81,7 +86,10 @@ static struct {
   gof_node   *inj_tail;
   pthread_mutex_t mu;
   int             cv_monotonic; /* worker cvs use CLOCK_MONOTONIC abstime */
-  int             idle_kqueue;  /* Darwin: workers idle in their own kqueue (GOF_IDLE_WAIT=kqueue) */
+  /* Workers idle in their own set (ikq): Darwin's kqueue (GOF_IDLE_WAIT=kqueue
+   * or GOF_POLL=worker), Linux's epoll set (GOF_POLL=worker). */
+  int             idle_kqueue;
+  int             poll_owned;   /* GOF_POLL=worker: fds armed on worker sets, no pollers */
   /* An idle worker wakes at its recorded deadline (monotonic condvar or
    * NOTE_CRITICAL timer), so sleepers_add may skip redundant notifications. */
   int             timer_precise;
@@ -128,7 +136,7 @@ static _Atomic int tls_keys_ready;
 static int wake_worker_locked(gof_worker *w) {
   if (!w->idle_until || w->wake_pending) return 0;
   w->wake_pending = 1;
-#if defined(__APPLE__)
+#if GOF_OWNED_SETS
   /* R2: the wake source latches, so a worker between its idle check and
    * kevent() still sees it. */
   if (S.idle_kqueue) { gof_idle_kq_trigger(&w->ikq); return 1; }
@@ -522,7 +530,7 @@ static void sleepers_add(gof_fiber *f, uint64_t deadline_ns) {
   pthread_mutex_unlock(&S.mu);
 }
 
-#if defined(__APPLE__)
+#if GOF_OWNED_SETS
 /* R1: called with S.mu held after the final idle check, idle_until already
  * recorded; drops S.mu, blocks in W's own set until its wake source fires or
  * `deadline` (0: untimed) passes, and retakes S.mu. A notification sent in
@@ -535,7 +543,10 @@ static int idle_block_kqueue(gof_worker *W, uint64_t deadline) {
     uint64_t now = gof_now_ns();
     timeout = deadline > now ? deadline - now : 1;
   }
+  /* GOF_POLL=worker: readiness in the set is dispatched inside the wait,
+   * on this worker and without S.mu (R7), onto its own run queue. */
   int r = gof_idle_kq_wait(&W->ikq, timeout);
+  if (S.poll_owned) W->last_harvest = gof_now_ns(); /* the wait was a harvest */
   pthread_mutex_lock(&S.mu);
   return r;
 }
@@ -595,6 +606,33 @@ static void sleepers_cancel(gof_fiber *f) {
     for (size_t i = kept / 2; i > 0; --i) heap_sift_down(i - 1);
   }
   pthread_mutex_unlock(&sleepheap.mu);
+}
+
+/* GOF_POLL=worker (wave 41 design stage 2, nostrc-u19cz.18; POSIX, opt-in):
+ * every worker idles in, and harvests, its own set, which also holds the
+ * one-shots of the fds its fibers wait on. Darwin extends the stage 1 kqueue
+ * (opened here when GOF_IDLE_WAIT did not already); Linux opens an epoll set
+ * with an eventfd wake source. Falls back to poller threads if a set can't
+ * be created. Windows keeps IOCP and its pollers. */
+static void poll_owned_init(void) {
+#if GOF_OWNED_SETS
+  const char *mode = getenv("GOF_POLL");
+  if (!mode || strcmp(mode, "worker") != 0) return;
+  if (!S.idle_kqueue) {
+    int opened = 0;
+    while (opened < S.nworkers && gof_idle_kq_open(&S.workers[opened].ikq) == 0) ++opened;
+    if (opened < S.nworkers) {
+      fprintf(stderr, "[gof] GOF_POLL=worker: cannot create a worker poll set; using poller threads\n");
+      while (opened > 0) gof_idle_kq_close(&S.workers[--opened].ikq);
+      return;
+    }
+    S.idle_kqueue = 1;
+  }
+  S.poll_owned = 1;
+  /* Both idle waits are precise (NOTE_CRITICAL; epoll_pwait2, or a rounded-up
+   * ms timeout recorded as the deadline), so sleepers_add may skip. */
+  S.timer_precise = 1;
+#endif
 }
 
 void gof_sched_init(size_t default_stack_bytes) {
@@ -697,8 +735,10 @@ void gof_sched_init(size_t default_stack_bytes) {
   if (np < 1) np = 1;
   if (np > S.nworkers) np = S.nworkers;
   S.npollers = np;
+  poll_owned_init();
   S.poller_threads = (pthread_t*)calloc((size_t)S.npollers, sizeof(pthread_t));
-  for (int i = 0; i < S.npollers; ++i) {
+  /* R6: GOF_POLL=worker starts no poller threads. */
+  for (int i = 0; i < S.npollers && !S.poll_owned; ++i) {
     pthread_create(&S.poller_threads[i], NULL, poller_main, (void*)(intptr_t)i);
     pthread_detach(S.poller_threads[i]);
   }
@@ -828,7 +868,22 @@ static void* worker_main(void *arg) {
     /* Drain any cross-thread injections first */
     drain_inject_queue();
     /* Wake any sleepers that are ready now */
-    sleepers_wake_ready(gof_now_ns());
+    uint64_t loop_now = gof_now_ns();
+    sleepers_wake_ready(loop_now);
+#if GOF_OWNED_SETS
+    /* R5: a busy worker polls its own set every T_poll; the readied fibers
+     * join its own queue. A time bound, not a turn count (the wave 26
+     * prototype harvested per turn). An idle worker's blocking wait is
+     * itself the harvest before idling, so there is no separate poll then. */
+    if (S.poll_owned && loop_now - W->last_harvest >= GOF_T_POLL_NS) {
+      W->last_harvest = loop_now;
+      int got = gof_idle_kq_harvest(&W->ikq);
+      if (gof_stats_enabled_fast()) {
+        GOF_WK(harvests);
+        if (!got) GOF_WK(harvest_empty);
+      }
+    }
+#endif
     /* Periodically rebalance from worker 0 */
     if (W->index == 0) { maybe_rebalance(); }
     gof_fiber *f = rq_pop_mark_running(W);
@@ -891,9 +946,12 @@ static void* worker_main(void *arg) {
           if (signalled_wake) GOF_WK(wasted_wakes);
           GOF_WK(idle_untimed);
           W->idle_until = UINT64_MAX;
-#if defined(__APPLE__)
+          int io_wake = 0;
+#if GOF_OWNED_SETS
           if (S.idle_kqueue) {
-            signalled_wake = idle_end_kqueue(W, idle_block_kqueue(W, 0));
+            int r = idle_block_kqueue(W, 0);
+            signalled_wake = idle_end_kqueue(W, r);
+            io_wake = (r & GOF_IDLE_KQ_IO) != 0;
           } else
 #endif
           {
@@ -903,6 +961,7 @@ static void* worker_main(void *arg) {
             W->wake_pending = 0;
           }
           if (signalled_wake) GOF_WK(untimed_signalled);
+          else if (io_wake) GOF_WK(idle_io);
           else GOF_WK(untimed_spurious);
           continue;
         }
@@ -914,14 +973,25 @@ static void* worker_main(void *arg) {
         if (signalled_wake) GOF_WK(wasted_wakes);
         GOF_WK(idle_timed);
         W->idle_until = next_deadline;
-        int timed_out;
-#if defined(__APPLE__)
+        int timed_out, io_wake = 0;
+#if GOF_OWNED_SETS
         if (S.idle_kqueue) {
-          /* A relative NOTE_CRITICAL timer on the monotonic deadline: no
-           * REALTIME conversion and no gettimeofday on this path. */
-          int r = idle_block_kqueue(W, next_deadline);
+#if defined(__linux__)
+          /* epoll_wait's ms fallback (no epoll_pwait2) wakes at the deadline
+           * rounded up to a ms: record that, so sleepers_add's skip (R3)
+           * notifies this worker for any deadline before it. */
+          if (!gof_idle_kq_ns_timeout()) {
+            uint64_t ms = (next_deadline - now + 999999ull) / 1000000ull;
+            W->idle_until = now + ms * 1000000ull;
+          }
+#endif
+          /* A relative NOTE_CRITICAL timer (Darwin) or epoll_pwait2 timeout
+           * (Linux) on the monotonic deadline: no REALTIME conversion and no
+           * gettimeofday on this path. */
+          int r = idle_block_kqueue(W, W->idle_until);
           signalled_wake = idle_end_kqueue(W, r);
           timed_out = (r & GOF_IDLE_KQ_EXPIRED) != 0;
+          io_wake = (r & GOF_IDLE_KQ_IO) != 0;
         } else
 #endif
         {
@@ -950,6 +1020,8 @@ static void* worker_main(void *arg) {
         if (gof_stats_enabled_fast()) {
           if (signalled_wake) {
             GOF_WK(timed_signalled);
+          } else if (io_wake) {
+            GOF_WK(idle_io);
           } else if (timed_out) {
             GOF_WK(timed_timeout);
             uint64_t woke = gof_now_ns();
@@ -1285,6 +1357,24 @@ void gof_sched_wake_all(void) {
   pthread_mutex_lock(&S.mu);
   wake_all_locked();
   pthread_mutex_unlock(&S.mu);
+}
+
+int gof_sched_poll_owned(void) {
+  return S.poll_owned;
+}
+
+int gof_sched_current_worker_index(void) {
+  gof_worker *W = cur_worker();
+  return W ? W->index : -1;
+}
+
+int gof_sched_worker_pollfd(int worker) {
+#if GOF_OWNED_SETS
+  if (S.poll_owned && worker >= 0 && worker < S.nworkers) return S.workers[worker].ikq.kq;
+#else
+  (void)worker;
+#endif
+  return -1;
 }
 
 /* Weak default for gof_bg_stop_requested if api.c is not linked */
