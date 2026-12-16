@@ -359,6 +359,9 @@ Retired fibers' counts are kept in their role until the next reset.
 | `wasted_wakes` | idle waits that ended with nothing to run |
 | `timed_late_ns`, `timed_late_max_ns` | total and worst lateness of timed waits that ended by timeout |
 | `poll_returns`, `poll_events` | netpoller wait returns and the readiness events they carried |
+| `harvests`, `harvest_empty` | `GOF_POLL=worker`: busy workers' zero-timeout polls of their own set, and those that found nothing |
+| `owned_events` | `GOF_POLL=worker`: readiness events taken from worker sets (harvests and idle waits) |
+| `idle_io` | `GOF_POLL=worker`: idle waits that ended on readiness in the worker's own set (one thread wake per readiness) |
 
 The thread wakes for one readiness on an idle worker are its poller wake plus
 `sig_poller`: two when the target worker slept. `gof_bench_wake_bracket`
@@ -422,7 +425,8 @@ Set before `gof_init()` to configure the runtime. All have sensible defaults.
 | `GOF_WORKSTEAL` | `1` | Enable work-stealing |
 | `GOF_STEAL_MIN_LIVE` | `4` | Skip steal when victim has fewer runnables |
 | `GOF_STEAL_MIN_VICTIM` | `3` | Victim must have ≥ N runnables (min 2) |
-| `GOF_NPOLLERS` | `1` | Netpoll threads (capped by nworkers) |
+| `GOF_NPOLLERS` | `1` | Netpoll threads (capped by nworkers); none run with `GOF_POLL=worker` |
+| `GOF_POLL` | `thread` | POSIX, opt-in: `worker` gives each worker its own poll set and no netpoll threads (see below); Windows keeps IOCP |
 | `GOF_POLL_PARTITION` | `1` | A poller wakes a fiber with no worker affinity on its own partition's first worker; fibers with an affinity always return to that worker |
 | `GOF_AFFINITY` | `1` | Prefer last-run worker for locality |
 | `GOF_REBALANCE` | `0` | Enable periodic rebalancing |
@@ -460,6 +464,34 @@ condvars. Other platforms ignore the variable.
 | `GOF_DEBUG` | `OFF` | Verbose scheduler logging |
 | `GOF_ENABLE_TRACING` | `OFF` | Lightweight trace hook compilation |
 | `GOF_PORTABLE_CONTEXT` | auto | Force `ucontext` fallback instead of asm |
+
+### Worker-owned netpoll (`GOF_POLL=worker`)
+
+By default readiness costs two thread wakes when the target worker is idle:
+a netpoll thread wakes in the shared kqueue/epoll set, then signals the
+worker that will run the fiber. With `GOF_POLL=worker` (opt-in, POSIX,
+nostrc-u19cz.18; design `docs/designs/libgo-scheduler-worker-pollers-2026-12-15.md`,
+stage 2) each worker owns a poll set and no netpoll threads run:
+
+- a waiting fiber arms its descriptor one-shot on the set of the worker it
+  parks on, which is its affinity. Per direction, the descriptor records that
+  owner and every set it was ever armed on. A second waiter of the same
+  direction keeps the existing owner, which then wakes both. A one-shot left
+  on another set (a timed-out wait that later waited elsewhere) is ignored
+  when it fires; `gof_io_reset_fd` removes the descriptor from every set;
+- an idle worker blocks in its own set, so a readiness wakes exactly that
+  worker, which runs the fiber (one wake). The set also holds the wake
+  source: Darwin's kqueue from `GOF_IDLE_WAIT=kqueue` (used whatever that
+  variable says), or on Linux an epoll set with an eventfd. The deadline is
+  Darwin's `NOTE_CRITICAL` timer or Linux's `epoll_pwait2` ns timeout (the
+  ms timeout of `epoll_wait`, rounded up, on kernels without it);
+- a busy worker polls its own set without blocking at most every 100 µs
+  (`harvests`), at the top of its scheduling loop, so a worker whose fibers
+  keep yielding still sees its readiness. A fiber that never yields delays
+  only the readiness of that worker's own descriptors.
+
+If a set can't be created at scheduler init, the netpoll threads run as
+usual.
 
 ## Directory Layout
 
@@ -510,6 +542,7 @@ fiber/
 │   ├── test_io.c             # Pipe read/write through netpoller
 │   ├── test_io_timeout.c     # Connect timeout via IO layer
 │   ├── test_starvation.c     # Fair scheduling under contention
+│   ├── test_owned_poll.c     # Worker-owned netpoll (GOF_POLL=worker)
 │   └── test_sched_stats.c    # Placement and wake statistics
 └── bench/
     ├── bench_yield.c          # Cooperative yield overhead

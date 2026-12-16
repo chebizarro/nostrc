@@ -155,7 +155,11 @@ int gof_sched_is_initialized(void);
   X(timed_late_ns)      /* sum over timeouts of (return time - deadline) */ \
   X(timed_late_max_ns)  /* maximum of the same */ \
   X(poll_returns)       /* poller thread returns from netpoll (kernel -> poller wakes) */ \
-  X(poll_events)        /* readiness events those returns carried */
+  X(poll_events)        /* readiness events those returns carried */ \
+  X(harvests)           /* GOF_POLL=worker: busy harvests (zero-timeout polls of the worker's set) */ \
+  X(harvest_empty)      /* ...that found no readiness */ \
+  X(owned_events)       /* readiness events taken from worker sets (harvests and idle waits) */ \
+  X(idle_io)            /* idle waits that ended on readiness in the worker's own set */
 enum {
 #define GOF_WK_ENUM(name) GOF_WK_##name,
   GOF_WAKE_COUNTERS(GOF_WK_ENUM)
@@ -194,27 +198,64 @@ void     gof_introspect_foreach(void (*fn)(gof_fiber *f, void *user), void *user
 void     gof_name_thread(const char *prefix, int index);
 int      gof_sched_nworkers(void);
 
+#if defined(__APPLE__) || defined(__linux__)
+#define GOF_OWNED_SETS 1
+#else
+#define GOF_OWNED_SETS 0
+#endif
 #if defined(__APPLE__)
 /* Darwin per-worker idle wait (idle_kqueue.c; GOF_IDLE_WAIT=kqueue,
  * nostrc-u19cz.21): a kqueue with a latched EVFILT_USER wake source and a
  * one-shot NOTE_CRITICAL deadline timer. Only the owning worker waits on or
- * re-arms it; any thread may trigger it. */
+ * re-arms it; any thread may trigger it. With GOF_POLL=worker (stage 2,
+ * nostrc-u19cz.18) the same kqueue also holds the worker's fd one-shots. */
 typedef struct {
   int kq;
   int timer_armed; /* owner only: the deadline timer may still be queued */
 } gof_idle_kq;
-enum { GOF_IDLE_KQ_WOKEN = 1, GOF_IDLE_KQ_EXPIRED = 2 };
+#elif defined(__linux__)
+/* Linux per-worker set (idle_epoll.c; GOF_POLL=worker only): an epoll set
+ * holding an eventfd wake source (level-triggered, so a trigger latches
+ * until the owner reads it) and the worker's fd one-shots. The deadline is
+ * the epoll_pwait2() timeout. The name is shared with Darwin's kqueue. */
+typedef struct {
+  int kq;  /* the epoll set */
+  int efd; /* the eventfd wake source */
+} gof_idle_kq;
+#endif
+#if GOF_OWNED_SETS
+/* WOKEN: the wake source fired; EXPIRED: the deadline passed; IO: fd
+ * readiness was dispatched (gof_netpoll_dispatch) before the call returned. */
+enum { GOF_IDLE_KQ_WOKEN = 1, GOF_IDLE_KQ_EXPIRED = 2, GOF_IDLE_KQ_IO = 4 };
 int  gof_idle_kq_open(gof_idle_kq *q);
+void gof_idle_kq_close(gof_idle_kq *q);
 void gof_idle_kq_trigger(gof_idle_kq *q);
-/* Block until the wake source fires or timeout_ns passes (0: untimed);
- * returns GOF_IDLE_KQ_* bits (0: spurious). */
+/* Block until the wake source fires, readiness arrives or timeout_ns passes
+ * (0: untimed); returns GOF_IDLE_KQ_* bits (0: spurious). Readiness is
+ * dispatched on the calling (owning) worker, which must not hold S.mu. */
 int  gof_idle_kq_wait(gof_idle_kq *q, uint64_t timeout_ns);
 /* Retrieve a trigger that latched after the last wait returned. */
 void gof_idle_kq_consume(gof_idle_kq *q);
-/* Test seam (weak no-op): on the worker, after it dropped S.mu for a kqueue
- * idle wait and before it blocks. */
+/* GOF_POLL=worker busy harvest (R5): poll the set without blocking and
+ * dispatch its readiness; returns the number of fd events dispatched. */
+int  gof_idle_kq_harvest(gof_idle_kq *q);
+/* Linux: 1 when the idle wait's timeout has ns resolution (epoll_pwait2),
+ * 0 when it falls back to epoll_wait's ms, rounded up. Darwin: always 1. */
+int  gof_idle_kq_ns_timeout(void);
+/* Test seam (weak no-op): on the worker, after it dropped S.mu for an idle
+ * wait in its own set and before it blocks. */
 void gof_sched_idle_seam(int worker, int timed);
 #endif
+
+/* GOF_POLL=worker (wave 41 design stage 2, nostrc-u19cz.18; POSIX): each
+ * worker owns a poll set; io.c arms an fd on the set of the worker its fiber
+ * waits on (R4), and that worker dispatches the readiness itself. No poller
+ * threads run in this mode (R6). Set once at init. */
+int  gof_sched_poll_owned(void);
+/* The calling worker's index, or -1 off a worker thread. */
+int  gof_sched_current_worker_index(void);
+/* Worker `worker`'s poll set descriptor (GOF_POLL=worker only). */
+int  gof_sched_worker_pollfd(int worker);
 
 /* Background mode: externally callable worker loop for pthread_create */
 void *gof_worker_main_external(void *arg);

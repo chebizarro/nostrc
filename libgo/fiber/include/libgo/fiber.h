@@ -372,6 +372,9 @@ typedef struct {
   uint64_t untimed_signalled, untimed_spurious, wasted_wakes;
   uint64_t timed_late_ns, timed_late_max_ns;
   uint64_t poll_returns, poll_events;
+  /* GOF_POLL=worker: busy harvests, those that found nothing, readiness events
+   * taken from worker sets, and idle waits that ended on such readiness. */
+  uint64_t harvests, harvest_empty, owned_events, idle_io;
 } gof_wake_stats;
 
 /** Fill up to `max` roles (index order, index 0 first); returns the number of

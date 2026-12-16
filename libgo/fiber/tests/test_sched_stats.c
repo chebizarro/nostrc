@@ -171,9 +171,17 @@ int main(void) {
   }
   await_finished(before + 1);
   gof_sched_wake_stats(&w);
-  assert(w.enq_poller == READS);
-  assert(w.sig_poller + w.poller_target_busy == READS);
-  assert(w.poll_returns >= READS && w.poll_events >= READS);
+  const char *poll_mode = getenv("GOF_POLL");
+  if (poll_mode && !strcmp(poll_mode, "worker")) {
+    /* GOF_POLL=worker (nostrc-u19cz.18): the worker takes each readiness
+     * from its own set and enqueues locally; no poller thread exists. */
+    assert(w.enq_poller == 0 && w.sig_poller == 0 && w.poll_returns == 0);
+    assert(w.owned_events >= READS && w.enq_local >= READS);
+  } else {
+    assert(w.enq_poller == READS);
+    assert(w.sig_poller + w.poller_target_busy == READS);
+    assert(w.poll_returns >= READS && w.poll_events >= READS);
+  }
   n = gof_sched_role_stats(roles, GOF_STATS_MAX_ROLES);
   const gof_role_stats *rd = find(roles, n, "reader");
   assert(rd && rd->fibers == 1 && rd->runs >= READS + 1);

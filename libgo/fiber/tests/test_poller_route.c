@@ -9,7 +9,9 @@
  * 4 workers, 3 pollers. Probe fibers report the worker they run on (libgo
  * names its workers gof-w<N>) until one lands on worker 3; that one becomes
  * the reader. Each byte is written only after the reader's park committed,
- * so every readiness goes through a poller. Every run must be on worker 3. */
+ * so every readiness goes through a poller. Every run must be on worker 3.
+ * With GOF_POLL=worker (nostrc-u19cz.18) no poller runs: worker 3 takes the
+ * readiness from its own set, and every run must still be on worker 3. */
 #if defined(__linux__)
 #define _GNU_SOURCE
 #elif defined(__APPLE__)
@@ -22,6 +24,7 @@
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define WORKERS 4
@@ -120,9 +123,13 @@ int main(void) {
          probes, TARGET, (unsigned long long)rd->runs, TARGET,
          (unsigned long long)rd->on_worker[TARGET], (unsigned long long)rd->migrations,
          (unsigned long long)w.enq_poller);
-  /* Every readiness reached the reader through a poller, and every run of
-   * the reader (one per readiness) started on worker 3. */
-  assert(w.enq_poller == READS);
+  /* Every readiness reached the reader through a poller (or worker 3's own
+   * set), and every run of the reader (one per readiness) started on worker 3. */
+  const char *poll_mode = getenv("GOF_POLL");
+  if (poll_mode && !strcmp(poll_mode, "worker"))
+    assert(w.enq_poller == 0 && w.poll_returns == 0 && w.owned_events >= READS);
+  else
+    assert(w.enq_poller == READS);
   assert(rd->runs == READS);
   assert(rd->on_worker[TARGET] == READS);
   assert(rd->migrations == 0);

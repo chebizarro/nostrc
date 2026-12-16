@@ -524,6 +524,7 @@ set(GOF_COMMON_SOURCES
   ${GOF_FIBER_DIR}/sched/stats.c
   ${GOF_FIBER_DIR}/sched/thread_name.c
   ${GOF_FIBER_DIR}/sched/idle_kqueue.c
+  ${GOF_FIBER_DIR}/sched/idle_epoll.c
   ${GOF_FIBER_DIR}/stack/stack.c
   ${GOF_FIBER_DIR}/chan/chan.c
   ${GOF_FIBER_DIR}/io/io.c
@@ -913,6 +914,40 @@ if(NOT WIN32)
     set_tests_properties(GoFiberIdleWait${_name}Test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
     if(COMMAND nostrc_describe_test)
       nostrc_describe_test(GoFiberIdleWait${_name}Test OWNER libgo TARGETS gof_test_idle_wait)
+    endif()
+  endforeach()
+  # Worker-owned netpoll, GOF_POLL=worker (nostrc-u19cz.18, design stage 2).
+  # Each scenario sets the variable itself unless the environment chose.
+  add_executable(gof_test_owned_poll fiber/tests/test_owned_poll.c)
+  target_link_libraries(gof_test_owned_poll PRIVATE go_fiber libgo ${NSYNC_LIB})
+  apply_warnings(gof_test_owned_poll)
+  foreach(_pair "Idle|idle" "StarveW1|starve;1" "StarveW2|starve;2" "StarveW4|starve;4"
+                "Independence|indep" "StaleArm|stale" "CloseReuse|reuse" "Stop|stop")
+    string(REPLACE "|" ";" _pair "${_pair}")
+    list(GET _pair 0 _name)
+    list(SUBLIST _pair 1 -1 _args)
+    add_test(NAME GoFiberOwnedPoll${_name}Test COMMAND gof_test_owned_poll ${_args})
+    set_tests_properties(GoFiberOwnedPoll${_name}Test PROPERTIES TIMEOUT 60)
+    if(COMMAND nostrc_describe_test)
+      nostrc_describe_test(GoFiberOwnedPoll${_name}Test OWNER libgo TARGETS gof_test_owned_poll)
+    endif()
+  endforeach()
+  # Stage 2 test (7): every GoFiberIo* suite again with GOF_POLL=worker.
+  foreach(_case "IoTest|gof_test_io|1" "IoDeadlockTest|gof_test_io_deadlock|1"
+                "IoTimeoutTest|gof_test_io_timeout|1" "IoTimeoutTestW4|gof_test_io_timeout|4"
+                "IoDeadlockTestW4|gof_test_io_deadlock|4" "IoDatagramTest|gof_test_io_datagram|1"
+                "IoDatagramTestW4|gof_test_io_datagram|4" "IoLoopbackTest|gof_test_io_loopback|1"
+                "IoLoopbackTestW4|gof_test_io_loopback|4" "IoIdleTestW1|gof_test_io_idle|1"
+                "IoIdleTestW4|gof_test_io_idle|4" "IoOwnedTest|gof_test_io_owned|1")
+    string(REPLACE "|" ";" _case "${_case}")
+    list(GET _case 0 _name)
+    list(GET _case 1 _target)
+    list(GET _case 2 _workers)
+    add_test(NAME GoFiber${_name}PollWorker COMMAND ${_target})
+    set_tests_properties(GoFiber${_name}PollWorker PROPERTIES TIMEOUT 60
+      ENVIRONMENT "GOF_NWORKERS=${_workers};GOF_POLL=worker")
+    if(COMMAND nostrc_describe_test)
+      nostrc_describe_test(GoFiber${_name}PollWorker OWNER libgo TARGETS ${_target})
     endif()
   endforeach()
 endif()

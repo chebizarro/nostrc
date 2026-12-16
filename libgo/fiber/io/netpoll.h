@@ -19,6 +19,19 @@ int  gof_netpoll_arm_lowat(int fd, int events, int64_t write_lowat);
 int  gof_netpoll_wait(int timeout_ms);
 void gof_netpoll_close(int fd);
 
+#if !defined(_WIN32)
+/* GOF_POLL=worker (nostrc-u19cz.18): the same one-shot registrations on a
+ * worker's own set `set` (a kqueue or epoll descriptor; sched.h's
+ * gof_sched_worker_pollfd). `events` is every direction armed on that set
+ * (epoll replaces the registration's mask); write_lowat as above, kqueue
+ * only. forget removes the fd from `set`, ignoring "not registered". */
+int  gof_netpoll_arm_in(int set, int fd, int events, int64_t write_lowat);
+void gof_netpoll_forget_in(int set, int fd);
+/* Hand one readiness to the installed callback (the worker that harvested
+ * it calls this; gof_netpoll_wait does it for the shared set). */
+void gof_netpoll_dispatch(int fd, int events);
+#endif
+
 /* Returns 1 if any fibers are waiting on I/O, 0 otherwise. (Provided by io.c) */
 int  gof_io_have_waiters(void);
 /* Wake pending I/O on background stop; registrations survive until consumed. */
