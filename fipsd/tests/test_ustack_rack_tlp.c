@@ -15,7 +15,9 @@
  *  3. lost last two: the probe resends the last; its SACK shows the one
  *     before it missing, which goes at once.
  * Each case: B reads every byte in order, no RTO, and the case's counter
- * moved. Every wait is bounded (ustack_app.h). */
+ * moved. Time from the dropped send is diagnostic: the PTO and RTO depend
+ * on when the last advancing ACK arrives, not when that send was dropped.
+ * Every wait is bounded (ustack_app.h). */
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE 1
 #include "ustack_harness.h"
@@ -26,7 +28,6 @@
 #define BULK_BYTES (256u * 1024u)
 #define LOSE 20u
 #define TAIL_SEGS 8u
-#define RESEND_BOUND_S 0.45   /* under lwIP's RTO, which is at least 0.5 s after the last ACK that moved */
 
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
@@ -140,6 +141,8 @@ static outcome run_case(fipsd_ustack *st, gof_socket_t c, gof_socket_t s, size_t
     CHECK(write_all(s, (const uint8_t *)"!", 1) == 0);
     uint8_t one = 0;
     CHECK(app_recv(c, &one, 1) == 1 && one == '!');
+    /* Drain both directions before assigning counters to this case. */
+    CHECK(fipsd_ustack_quiesce(st, WAIT_MS) == 0);
     atomic_store(&x.lose_n, 0);
     outcome o = {0};
     fipsd_ustack_counters k1 = fipsd_ustack_counters_read(st);
@@ -194,10 +197,9 @@ int main(void)
     outcome o3 = run_case(st, c, s, &at, TAIL_SEGS * mss, lose3, 2, false);
     report("lost last two segments", &o3, 2);
 
-    CHECK(o1.d.rtos == 0 && o1.d.lost_retransmits >= 1 && o1.d.tlps == 0 && o1.resends[0] >= 1 && o1.resend_after[0] < RESEND_BOUND_S);
-    CHECK(o2.d.rtos == 0 && o2.d.tlps >= 1 && o2.resends[0] >= 1 && o2.resend_after[0] < RESEND_BOUND_S);
-    CHECK(o3.d.rtos == 0 && o3.d.tlps >= 1 && o3.resends[0] >= 1 && o3.resends[1] >= 1 &&
-          o3.resend_after[0] < RESEND_BOUND_S && o3.resend_after[1] < RESEND_BOUND_S);
+    CHECK(o1.d.rtos == 0 && o1.d.lost_retransmits >= 1 && o1.d.tlps == 0 && o1.resends[0] >= 1);
+    CHECK(o2.d.rtos == 0 && o2.d.tlps >= 1 && o2.resends[0] >= 1);
+    CHECK(o3.d.rtos == 0 && o3.d.tlps >= 1 && o3.resends[0] >= 1 && o3.resends[1] >= 1);
 
     atomic_store(&x.on, false);
     ustack_test_drop_out(NULL, NULL);
