@@ -1,9 +1,9 @@
 # lwIP 2.2.1 (BSD-3-Clause), vendored under third_party/lwip, as the
 # userspace TCP/IP stack for the embedded FIPS node (nostrc-n64iq.2; design
-# docs/designs/fips-embedded-ipv6-spike-2026-12-11.md). Verbatim but for one
-# change marked "fipsd (nostrc-0fqh4)" in src/core/tcp_in.c (tcp_receive's
-# window test for a zero-length segment; the design doc says why): carry it
-# over when updating lwIP. fipsd's configuration and port live next to this file:
+# docs/designs/fips-embedded-ipv6-spike-2026-12-11.md). Carry the marked fipsd
+# changes forward when updating lwIP: the zero-length window test in tcp_in.c
+# (nostrc-0fqh4) and the timer start after accepted output in tcp_out.c
+# (nostrc-h3n5u.2). The configuration and port live next to this file:
 #   port/fipsd_lwipopts.h    IPv6 + TCP only, raw API, NO_SYS=1
 #   port/arch/cc.h           compiler/platform glue
 #   port/fipsd_lwip_port.c   sys_now() and the random source lwIP asks its host for
