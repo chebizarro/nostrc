@@ -3938,3 +3938,235 @@ lockf /tmp/w41-mac-perf.lock caffeinate -ims sh -c '
   python3 fipsd/tests/perf_matrix.py --variant base=w-A --variant kqueue=w-KQ --native-tool fipsd_perf_native \
     --rounds 8 --cells fixed100,fixed500 --out-dir main'
 ```
+
+## Wave 42: scheduler stage 2, worker-owned netpoll (nostrc-u19cz.18)
+
+Base: master `3eaedd353`. This is stage 2 of
+`docs/designs/libgo-scheduler-worker-pollers-2026-12-15.md` (rules R4–R7, section 8), judged by its section 7.1
+metrics and decision rules. macOS: the M4 Max (macOS 27, AC power), every build and timed run under
+`lockf /tmp/w42-mac-perf.lock caffeinate -ims`, load average 4–9 with the shared VMs up. Linux: the HVF VM (GCC 13,
+2 vCPU), timed runs under `flock /tmp/w42-perf.lock`. Stage 1 on macOS means `GOF_IDLE_WAIT=kqueue`, set in both
+arms of every macOS comparison; on Linux the comparison is with poller threads (stage 1 is Darwin only).
+
+### What changed (commits `4a16dc9c4`, `38278b99f`)
+
+With `GOF_POLL=worker` (Linux and Darwin; ignored on Windows; default unchanged):
+- Each worker owns a poll set. Darwin reuses the stage 1 kqueue; Linux opens an epoll set with an eventfd wake
+  source. The Linux idle wait is `epoll_pwait2` (glibc wrapper, else the raw syscall; probed once). Without it,
+  `epoll_wait`'s millisecond timeout is rounded up and recorded as `idle_until`, so `sleepers_add`'s skip stays
+  sound.
+- R4: a wait arms its direction one-shot on the current worker's set, which becomes that direction's owner; a
+  64-bit mask remembers every set the fd was armed on. Readiness from a set that no longer owns the direction is
+  stale and ignored. Only the reporting set's directions are re-armed. A reset removes the fd from every set.
+- R5: a busy worker polls its own set with a zero timeout every T_poll = 100 µs. An idle worker's blocking wait is
+  its harvest.
+- R6: no poller threads. R7: readiness is dispatched under `io_mu` without `S.mu`.
+- New counters in `gof_wake_stats`: `harvests`, `harvest_empty`, `owned_events`, `idle_io` (an idle wait ended by
+  readiness, counted apart from spurious wakes).
+
+### Tests
+
+`GoFiberOwnedPoll{Idle,StarveW1,StarveW2,StarveW4,Independence,StaleArm,CloseReuse,Stop}Test` and twelve
+`GoFiber<name>PollWorker` copies of the `GoFiberIo*` tests. Final-tree runs (Release):
+
+| Scenario (design test) | macOS | Linux VM | Bound |
+|---|---|---|---|
+| (1) idle, 1,000 datagrams from a forked writer: csw per readiness; `sig_poller` | 1.001–1.015 (4 runs); 0 | 1.001–1.002 (4 runs); 0 | ≤ 1.2; 0 |
+| The same with poller threads (`GOF_POLL=thread`) | 2.003, fails | 2.002, fails | — |
+| (2) starvation W = 1, 2, 4: max latency of 200 readinesses | 96 / 104 / 109 µs | 94 / 97 / 132 µs | ≤ 5 ms |
+| Empty busy harvests per busy worker, W = 2 / 4 | 4,999 / 7,396 per s | 4,984 / 7,251 per s | ≤ 10k per s |
+| The same latency with poller threads | 13 / 19 / 43 µs | 55 / 64 / 155 µs | — |
+| (3) independence: 20 readinesses during another worker's ≥ 50 ms spin | max 7 µs | max 83 µs | ≤ 5 ms |
+| (4) stale arm: timed out on worker 0, waited on 1 | 1 run, on worker 1 | 1 run, on worker 1 (`owned_events` 2, `enq_local` 1) | 1 run |
+| (5) close and reuse, with and without `gof_io_reset_fd` | no stale readiness | no stale readiness | — |
+| (6) stop with 4 readers parked | all cancelled | all cancelled, every worker idled in its set | — |
+
+The busy-harvest bound costs latency on a saturated worker: a readiness waits up to T_poll for the owner's next
+harvest (about 100 µs above) where a poller would enqueue it at once. W = 1 harvests are never empty because the
+probe writes after each park.
+
+### Wakes and CPU per readiness (M1, M3)
+
+P6 (the design's `wakecount`, A.3, 2 workers, 1 poller in the poller arm, 1,000 readinesses, 4 alternating rounds):
+
+| Shape | macOS stage 1: csw / receiver CPU µs | macOS worker | Linux pollers | Linux worker |
+|---|---|---|---|---|
+| idle, 1000 µs | 2.221 / 7.34 | **1.189** / 4.86 (66%) | 2.008 / 20.26 | **1.006** / 7.77 (38%) |
+| timed, 1000 µs | 2.202 / 8.46 | 1.189 / 6.27 (74%) | 2.004 / 18.27 | 1.009 / 8.30 (45%) |
+| idle, 96 µs | 2.021 / 7.40 | **1.016** / 4.97 (67%) | 1.995 / 12.68 | **1.000** / 3.48 (27%) |
+| timed, 96 µs | 2.020 / 8.20 | 1.019 / 5.63 (69%) | 1.997 / 13.06 | 1.000 / 3.90 (30%) |
+
+Medians of 4; percentages are worker over stage 1 (macOS) or pollers (Linux). Ranges: macOS worker idle 1000 µs
+1.165–1.220, 96 µs 1.015–1.036; Linux worker 0.999–1.010 everywhere.
+- On macOS, P6's writer is a busy-spinning thread of the measured process, and its preemptions under load add
+  about 0.2 csw per readiness at 1 ms in both arms (stage 1: 2.22 at 1 ms, 2.02 at 96 µs). The idle test's forked
+  writer measures the receiver alone: 1.00–1.02.
+- A.3's writer ignored `send()`'s result. A macOS `AF_UNIX` datagram send fails with `ENOBUFS` once the 4 KB
+  receive space (`net.local.dgram.recvspace`) is full, so under load the reader waited for a datagram that was
+  never queued: one stage 1 run hung with both socket queues empty. The probe now retries a failed send, as P4
+  does, and reports the retries; every run above had 0. Linux blocks the sender instead.
+
+**Wake bracket** (`perf_loopback.py --wake-bracket`, 200 windows at 8 ms): with poller threads 2.0 thread wakes per
+readiness on macOS (counters: 200 poller returns plus 200 worker signals) and 2.005 on Linux (`sched_wakeup`, 401
+in 200 windows); with `GOF_POLL=worker` 1.0 on both (200 `idle_io`, no poller returns or signals; Linux 200
+wakeups, all of `gof-w0`).
+
+### M4: CPU per delivered datagram
+
+`perf_matrix.py`, C-C, fresh daemons per run, alternating order, paired same-round differences, worker minus
+stage 1. Both arms run one fipsd file through `exec` wrappers; the worker wrapper adds `GOF_POLL=worker`.
+
+**Linux VM (indicative):** A/A 4 pairs, fixed-100 paired median −0.12% send, −0.32% receive, every pair within
+±0.8% (gate ±1.5%: pass). Then 8 pairs at fixed-100, pollers 50.5 / 44.8 µs: paired median **−35.5% send,
+−30.2% receive, 8/8 negative on each**. Worst loss 0.39% pollers, 0.05% worker.
+
+**macOS:**
+
+| Block | A/A fixed-100 paired median send / recv | Fixed-100: stage 1 µs, paired median send / recv | Same sign | Fixed-500 paired median send / recv | Fixed-500 worst loss, stage 1 / worker (runs ≥ 1%) |
+|---|---|---|---|---|---|
+| 2 | **+1.17%** / +0.34% | not run (harness socket path too long) | — | — | — |
+| 3 | −0.31% / **−2.52%** | 19.7 / 17.6: −10.67% / −20.48% | 8/8, 8/8 | −14.26% / −9.62% | 0.19% (0/8) / **8.14% (1/8)** |
+| 4 | −0.92% / **−1.08%** | 19.4 / 16.6: −10.19% / −16.25% | 8/8, 8/8 | −14.00% / −8.83% | 0.39% (0/8) / 0.10% (0/8) |
+| 5 | +0.00% / **+1.39%** | 20.5 / 17.6: −10.56% / −16.38% | 8/8, 8/8 | −14.05% / −10.73% | 0.21% (0/8) / 0.40% (0/8) |
+| 6 | **+0.84% / −0.98%** (pass) | 22.6 / 19.4: **−14.10% / −20.43%** | 8/8, 8/8 | −15.27% / −11.31% | 1.34% (1/8) / 0.03% (0/8) |
+
+- Blocks 2–5 failed their A/A gate under section 7.1 (paired medians +1.17% to −2.52%, single same-binary
+  pairs up to +7%) and don't decide M4 on their own. Block 6 (20:12–20:19 PST, load 5–7) is the first whose A/A passed.
+  Its fixed-500 A/A worst loss was 0.51%, and its A/A fixed-500 CPU medians +1.2% / +2.7%.
+- Blocks 3–5 agree with block 6: −10.2% to −10.7% send and −16.3% to −20.5% receive at fixed-100, 24/24 pairs
+  negative on each endpoint, far beyond their worst A/A deviation (2.52%).
+- Fixed-500: one worker run in 32 reached ≥ 1% loss (block 3, 8.14%); one stage 1 run did (block 6, 1.34%).
+
+**Read gaps at fixed-100 (not a section 7 metric; recorded for any default flip).** The client's reads paused
+over 1 ms more often in the worker arm, blocks 3–6:
+
+| Arm | runs | gaps > 1 ms per run | runs with ≥ 10 gaps | median max gap |
+|---|---:|---:|---:|---:|
+| stage 1 (main) | 32 | 2.4 | 3 | 1.1 ms |
+| worker (main) | 32 | **16.8** | **17** | 2.4 ms |
+| A/A arms (stage 1 twice) | 32 | 4.0 / 6.6 | 2 / 6 | 1.2 / 0.9 ms |
+
+At fixed-500 they don't differ (worker 6.0 per run, stage 1 4.6), so the pauses go with workers that idle between
+datagrams. Two worker runs lost data with a long pause: block 5 fixed-100 (0.75%, 37.7 ms) and block 3 fixed-500
+(8.1%, 16.9 ms). An untimed `--sched-stats` trace per arm (one run each at 100 and 500 Mbit/s) didn't show the
+cause: every readiness ended an idle wait (`idle_io` ≈ `owned_events`), busy harvests were rare (40–180 per run),
+timed waits were at most 33 µs late, and the longest fiber quantum was 1.5 ms in either mode. Filed as
+nostrc-u19cz.27.
+
+### Energy against stage 1 (lane K-flip's probe)
+
+`perf_energy.py` from K-flip's `fb75bf4aa`, a C-C pair with fipsd's default 14 workers, per daemon (sender /
+receiver), 2 alternating rounds; idle windows 300 s, light traffic 1 Mbit/s for 180 s. The worker arm has 23
+threads instead of 24 (no poller).
+
+| Idle | interrupt wakeups/s | csw/s | CPU ms/s | pkg-idle wakeups/s | energy est. mW |
+|---|---|---|---|---|---|
+| stage 1, r1 / r2 | 103.9 / 109.6; 101.7 / 106.7 | 150.5 / 162.4; 148.3 / 159.4 | 6.20 / 6.29; 5.12 / 5.33 | 1.45 / 0.88; 1.22 / 1.35 | 4.20 / 4.22; 3.83 / 3.91 |
+| worker, r1 / r2 | 106.7 / 112.5; 106.2 / 112.3 | 157.1 / 173.2; 155.6 / 172.6 | 6.53 / 6.81; 6.13 / 6.49 | 0.34 / 0.15; 0.32 / 0.31 | 3.07 / 3.18; 3.76 / 3.91 |
+
+| 1 Mbit/s | interrupt wakeups/s | csw/s | CPU ms/s | energy est. mW |
+|---|---|---|---|---|
+| stage 1, r1 / r2 | 114.5 / 154.6; 111.3 / 150.9 | 403.8 / 443.5; 396.9 / 425.7 | 12.29 / 10.04; 7.98 / 7.19 | 25.52 / 22.64; 19.02 / 17.79 |
+| worker, r1 / r2 | 117.3 / 155.1; 112.9 / 153.9 | 298.5 / 341.0; 295.8 / 335.0 | 12.54 / 10.38; 8.31 / 7.63 | 26.11 / 23.38; 20.44 / 19.36 |
+
+- Idle, worker minus stage 1 in the same round: interrupt wakeups +2.6% to +5.2% (stage 1's round-to-round
+  spread 2.1–2.7%), csw +4.4% to +8.3% (spread 1.5–1.9%), CPU within its spread (15–17%), package-idle wakeups
+  lower, energy estimate within its spread.
+- 1 Mbit/s: csw **−21% to −26%** (one thread wake per readiness instead of two), interrupt wakeups +0.3% to
+  +2.4% (spread 2.4–2.8%), CPU +2.0% to +6.1% and energy estimate +2.3% to +8.8%, both inside stage 1's
+  round-to-round drift (CPU 28–35%) but positive in all 4 pairs.
+- Mechanism (`--sched-stats`, 90 s idle per arm): timer expiries are the same, 101–112 per second per daemon in
+  both arms (K-flip's idle timer herd). The worker arm's idle waits end on readiness 4.5 times per second but
+  ready only ~2.5 fibers, the rate stage 1's poller sees (2.4). The difference is the design's "one fd, two
+  sets" case (section 10): a reader that timed out on one worker and waits on another leaves a one-shot that
+  fires once on the old set and wakes it for an ignored event. Deleting the one-shot on timeout is filed as
+  nostrc-u19cz.29.
+
+**u19cz.26 (one timer-owning idle worker) under stage 2.** Stage 2 neither causes nor cures the idle timer herd:
+its idle wait is stage 1's, with the worker's fds in the same set, and its busy harvest never runs while idle. It
+makes u19cz.26 no harder and slightly easier:
+- Every idle worker already blocks in its own set, so non-owners can wait untimed and still wake for their own
+  readiness and wake source; there is no poller to coordinate.
+- The deadline is per set (Darwin `EVFILT_TIMER` ident 1, Linux the `epoll_pwait2` timeout), so handing the
+  timer to another idle worker is one change on each of two sets.
+- One wrinkle: the timer owner also owns fds and wakes for its own I/O. Today a wait that ends without its timer
+  deletes the timer at the next registration; u19cz.26 must keep the owner's timer across those wakes (or
+  re-arm it) rather than hand it off on every readiness.
+- Stage 2's own idle cost, the stale one-shots, is separate and additive; u19cz.29 removes it.
+
+### Decision
+
+Go criteria (design section 8, stage 2):
+- Tests (1)–(7) pass on macOS and Linux; starvation and independence well inside 5 ms. **Go.**
+- P6 idle ≤ 1.2 csw per readiness: macOS 1.00–1.02 with a forked writer (`wakecount` 1.016 at 96 µs, 1.189 at
+  1 ms with its in-process writer), Linux 1.000–1.007. **Go.**
+- Wake bracket ≤ 1.1 thread wakes per readiness: 1.0 on both. **Go.**
+- M3, receiver CPU per readiness ≤ 60% of stage 1's: Linux 27–45% (**go**); macOS 66–74% (**missed**; P4's
+  bare `one` path is itself 52–59% of `spin:0` there, and libgo's worker path sits about 1 µs above it;
+  nostrc-u19cz.28).
+- M4 macOS fixed-100 ≤ −5% on both endpoints, ≥ 7/8: block 6 (A/A passed) −14.1% / −20.4%, 8/8. **Go.**
+- Linux VM fixed-100 ≤ −5% after a passing VM A/A: −35.5% / −30.2%, 8/8. **Go.**
+- Empty busy harvests ≤ 10k/s per busy worker: at most 7.4k. **Go.**
+
+No-go conditions: none fired. Starvation and independence pass, csw fell to 1.0, the paired CPU medians are far
+below −2%, and fixed-500 didn't regress (block 6: worker 0/8 runs at ≥ 1% loss, worst 0.03%, against an A/A
+worst of 0.51%).
+
+**Decision: kept, opt-in; nostrc-u19cz.18 stays open.** Every criterion but macOS M3 holds, and no no-go fired,
+so the design keeps the code; with one criterion missed, the bead isn't closed. Before any default:
+nostrc-u19cz.27 (more fixed-100 read pauses), nostrc-u19cz.28 (macOS M3), nostrc-u19cz.29 (stale one-shots), and
+stage 1's energy no-go (K-flip, nostrc-u19cz.26), which stage 2's idle wait inherits.
+
+### Gates (final tree)
+
+- macOS, LLVM clang Release: `^Go` 82/82 with `GOF_POLL` unset, `=worker`, and `=worker` with
+  `GOF_IDLE_WAIT=kqueue`. ASan+UBSan Debug, `GOF_POLL=worker`: `^Fips|^GoFiberSchedPresets` (`FipsdInteropSoakTest`
+  excluded) 332/332. TSan Debug: the same FIPS selection with `GOF_POLL=worker` 332/332; libgo `^Go` 82/82 unset and
+  82/82 `=worker`; `GoFiber(TsanMigrationTest|SchedWakeTest|ChanExtTestW8|IoIdleMultiPollerTestW4|PollerRouteTest|
+  IdleWait.*|OwnedPoll.*)` `--repeat until-fail:10` 19/19 unset and 19/19 `=worker`.
+- Linux VM, GCC 13: Release `-Werror` clean rebuild 2062/2062 targets, 0 warnings; `^Go|^FipsdRuntime` 90/90 unset
+  and 90/90 `=worker`; `^Fips|^GoFiberSchedPresets` with `=worker` 334/334. TSan Debug (`setarch -R`): `^Go` 82/82
+  unset and `=worker`; the focused set ×10 19/19 in both modes. `GoFiberOwnedPollIdleTest` fails with poller
+  threads forced (2.0 csw), by design; every other test passes in both modes.
+- Windows CLANGARM64 Release: 0 warnings; `^GoFiber|^FipsdRuntime` 31/31 (the variable is ignored there).
+- `check-unsequenced-args.py`, `check-errno-after-park.py` and `git diff --check` clean. Harness unit tests
+  (`fipsd/tests`) 18/18.
+- The Linux bench tree (`-DFIPS_ENABLE_BENCH=ON`) fails `-Wpedantic` in base's `libfips-core/bench/coord_cache.c`
+  (nostrc-ojbrq); the M4 tree built only `fipsd` and `fipsd_perf_native`.
+
+### nostrc-vsri2: Linux deadline lateness is the VM's
+
+`GoFiberIdleWaitDeadlineTest`'s shape (a 2 ms sleeper whose own worker then spins 10 ms, served by the other idle
+worker) runs as late in worker mode as with condvars on the Linux VM: 4 alternating rounds, condvar p50 58–1103 µs,
+p90 2.9–4.7 ms, max 4.9–7.4 ms; `epoll_pwait2` p50 65–1099 µs, p90 2.5–5.7 ms, max 6.3–7.1 ms.
+- A `perf sched` trace of 60 samples (31 over 500 µs late) refutes the filed hypothesis: the serving worker's
+  wakeup was raised by swapper on an idle CPU and it ran 4–8 µs later there, never behind the spinner.
+- The wakeup itself is late. The serving worker was already in a ~40 ms timed wait whose deadline was earlier than
+  the new one, so `sleepers_add` correctly skipped it (R3), and that wait expired up to 10 ms late.
+- Plain `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)` on the VM, no libgo, 40 samples each, both orders:
+  0.2 / 1 / 2 ms waits run 54–67 µs late at p50, but 5 ms 2.0–2.2 ms, 10 ms 2.3–4.4 ms, 20 ms 5.7–6.1 ms and
+  40 ms 6.0–6.9 ms late (15–44% of the wait; `timer_slack` is the default 50 µs). This is the Darwin host's timer
+  coalescing (design P5) on the idle vCPU's host-side wait.
+
+Not a libgo defect: no change. On bare-metal Linux hrtimers are precise. The test keeps "every deadline served" on
+Linux; its p50 bound stays Darwin-only because of the VM.
+
+### Reproduction
+
+```sh
+# P6 / M3: wakecount.c (A.3) with the poller-count argument and the send retry; base-env sets both arms
+for arm in "" "GOF_POLL=worker"; do env GOF_IDLE_WAIT=kqueue $arm ./wakecount 2 96 1000 idle 1; done
+# owned-poll scenarios (idle csw, starvation, harvest rate, independence)
+gof_test_owned_poll idle; gof_test_owned_poll starve 4; GOF_POLL=thread gof_test_owned_poll starve 4
+# wake bracket, both modes (Linux: passwordless sudo perf; the harness passes GOF_POLL through sudo)
+GOF_POLL=worker python3 fipsd/tests/perf_loopback.py --wake-bracket <build>/libgo/gof_bench_wake_bracket \
+  --wake-rounds 200 --wake-spacing-ms 8
+# M4 block: A/A between two stage 1 wrappers, then stage 1 vs worker (wrappers exec one fipsd; w-PW adds
+# GOF_POLL=worker). Keep --out-dir short: the daemons' Unix socket paths live under it.
+python3 fipsd/tests/perf_matrix.py --variant kq=w-KQ --variant kq2=w-KQ2 --native-tool fipsd_perf_native \
+  --rounds 4 --cells fixed100,fixed500 --out-dir /tmp/aa
+python3 fipsd/tests/perf_matrix.py --variant kq=w-KQ --variant worker=w-PW --native-tool fipsd_perf_native \
+  --rounds 8 --cells fixed100,fixed500 --out-dir /tmp/mn
+```
+
+Scratch builds, `/tmp` outputs and VM directories were removed afterwards.
