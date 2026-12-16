@@ -166,9 +166,15 @@ try {
         Write-Output "== $step. ping -S $($src.Name) $($dst.Name): out of $($src.Tun), across the mesh, back"
         $route = Find-NetRoute -RemoteIPAddress $dst.Addr -LocalIPAddress $src.Addr | Where-Object { $_.DestinationPrefix }
         Check ($route.InterfaceAlias -eq $src.Tun) "Windows sends $($src.Addr) -> $($dst.Addr) through $($src.Tun)"
-        $before = Mark
+        $srcBefore = Counters $src.Tun
+        $dstBefore = Counters $dst.Tun
         $out = Ping6 $src.Addr $dst.Addr; Write-Output $out
-        $w = Written $before
+        $srcAfter = Counters $src.Tun
+        $dstAfter = Counters $dst.Tun
+        $w = @{ }
+        $w[$src.Name] = $srcAfter.Received - $srcBefore.Received
+        $w[$dst.Name] = $dstAfter.Received - $dstBefore.Received
+        Write-Output "  Windows sent: $($src.Tun) +$($srcAfter.Sent - $srcBefore.Sent), $($dst.Tun) +$($dstAfter.Sent - $dstBefore.Sent) unicast packets"
         Write-Output "  shims wrote: node $($dst.Name) +$($w[$dst.Name]) into $($dst.Tun) (requests), node $($src.Name) +$($w[$src.Name]) into $($src.Tun) (replies)"
         Check ($out -match "Received = $pings") "$pings/$pings replies"
         Check ($w[$dst.Name] -ge $pings -and $w[$src.Name] -ge $pings) 'every request and reply crossed the mesh'
