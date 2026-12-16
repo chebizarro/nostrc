@@ -110,6 +110,29 @@ static void session_calls(handshake_fixture *f, void *arg)
     hs_session_tick(f->h, hs_now(f->h));
     hs_session_close_all(f->h);
 }
+static void probe_teardown(handshake_fixture *f, void *arg)
+{
+    (void)arg;
+    handlers *h = f->h;
+    fips_node_addr remote = f->remote.node_addr;
+    fips_tree_coordinate *coords = calloc(1, sizeof *coords); assert(coords);
+    coords->len = 2; coords->entries[0].node_addr = remote; coords->entries[1].node_addr = h->me;
+    fips_parent_declaration d = fips_parent_declaration_new(remote, h->me, 1, 1);
+    bool updated;
+    assert(fips_tree_state_update_peer(h->tree, &d, coords, &updated) == FIPS_OK);
+    free(coords);
+    json_t *r = hs_probe_start(h, &f->remote);
+    uint64_t id = (uint64_t)json_integer_value(json_object_get(json_object_get(r, "data"), "probe_id"));
+    assert(id); json_decref(r);
+    fips_session_entry *e = fips_session_table_by_peer(&h->sessions, remote);
+    assert(e && fips_rekey_get_view(&e->machine).cycle == FIPS_REKEY_Init);
+    /* A half-open session can return no carry. Even then, the shared discard
+     * must be wiped; the old stack-local implementation leaves this intact. */
+    memset(&h->session_discard, 0xa5, sizeof h->session_discard);
+    r = hs_probe_cancel(h, id); assert(r); json_decref(r);
+    assert(!fips_session_table_by_peer(&h->sessions, remote));
+    assert(sodium_is_zero((const unsigned char *)&h->session_discard, sizeof h->session_discard));
+}
 static void session_chain(void)
 {
     handshake_fixture f; hf_init(&f);
@@ -121,6 +144,8 @@ static void session_chain(void)
     hf_call(&f, session_calls, &r);
     assert(r.held && r.opened && r.queued);
     measure("session send held, opened, queued, tick, close");
+    hf_call(&f, probe_teardown, NULL);
+    measure("probe start and owned session teardown");
     hf_destroy(&f);
 }
 /* Two production nodes on the loopback transport: an FSP session opens under
