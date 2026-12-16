@@ -642,6 +642,17 @@ set_tests_properties(GoFiberSchedStatsTest PROPERTIES TIMEOUT 30)
 if(COMMAND nostrc_describe_test)
   nostrc_describe_test(GoFiberSchedStatsTest OWNER libgo TARGETS gof_test_sched_stats)
 endif()
+# libgo's TLS keys exist before any thread can race another library's first
+# pthread_key_create (nostrc-zeewl: winpthreads can hand both the same key).
+# Each round is a fresh child process.
+add_executable(gof_test_tls_key_race fiber/tests/test_tls_key_race.c)
+target_link_libraries(gof_test_tls_key_race PRIVATE go_fiber libgo ${NSYNC_LIB})
+apply_warnings(gof_test_tls_key_race)
+add_test(NAME GoFiberTlsKeyRaceTest COMMAND gof_test_tls_key_race)
+set_tests_properties(GoFiberTlsKeyRaceTest PROPERTIES TIMEOUT 120)
+if(COMMAND nostrc_describe_test)
+  nostrc_describe_test(GoFiberTlsKeyRaceTest OWNER libgo TARGETS gof_test_tls_key_race)
+endif()
 # The pre-init worker/poller presets win over the environment (nostrc-u3hqy).
 add_executable(gof_test_sched_presets fiber/tests/test_sched_presets.c)
 target_link_libraries(gof_test_sched_presets PRIVATE go_fiber libgo ${NSYNC_LIB})
