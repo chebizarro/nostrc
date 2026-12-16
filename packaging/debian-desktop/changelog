@@ -1,8 +1,9 @@
-groundhog (0.14.0-1) UNRELEASED; urgency=medium
+groundhog (0.14.0~alpha1-1) unstable; urgency=medium
 
-  * Add Buzz Workspaces and upgrade the encrypted account store to schema v16.
+  * Preliminary Buzz relay support (Workspaces).
+  * Upgrade the encrypted account store to schema v16; 0.13.x cannot open it.
 
- -- Biz <chebizarro@protonmail.com>  Thu, 10 Dec 2026 00:00:00 -0800
+ -- Biz <chebizarro@protonmail.com>  Wed, 16 Dec 2026 12:00:00 -0800
 
 groundhog (0.13.1~alpha3-1) unstable; urgency=medium
 

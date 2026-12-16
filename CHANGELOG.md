@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Groundhog 0.14.0
 
+Buzz support is preliminary in 0.14.0-alpha1. Attachments have not been tested
+against a Buzz relay with object storage, and read-state sync has not been
+tested with another Buzz client (`nostrc-dsdu3.22`).
+
 - Add a Buzz relay as a Workspace. Sign in with your account, use a relay
   invite to join, and browse or join channels. Send, edit, react to and delete
   messages, follow threads, search channels, and start or hide Workspace DMs.
@@ -26,6 +30,12 @@ All notable changes to this project will be documented in this file.
   you may need to roll back.
 
 ### Released
+- Groundhog 0.14.0-alpha1 (`groundhog-v0.14.0-alpha1`, 2026-12-16):
+  preliminary Buzz relay support (Workspaces); see the limits under
+  "Groundhog 0.14.0" above. The encrypted account store upgrades to schema
+  v16, which Groundhog 0.13.x cannot open: back it up first. A relay
+  connection whose messages arrive faster than Groundhog reads them now
+  pauses instead of closing (nostrc-z8q29).
 - Groundhog 0.13.1-alpha3 (`groundhog-v0.13.1-alpha3`, 2026-12-07): fixes
   0.13.1-alpha1 and -alpha2 on Ubuntu 24.04, where messages to other people,
   issue reports and NIP-29 group joins were never sent (nostrc-o7o3m).
