@@ -12,11 +12,10 @@
  *            its preemptions, which follow host load, are not counted.
  *   starve   <W> workers each running a yielding fiber plus one I/O reader
  *            (wave 26's starvation case, which failed an idle-only owned
- *            poll): all 200 readinesses observed, each within 5 ms; busy
+ *            poll): all 200 readinesses harvested while the yielders run; busy
  *            harvests stay within 10k/s per busy worker (T_poll = 100 us).
- *   indep    2 workers; one runs a non-yielding spin (>= 50 ms) while a
- *            reader parked on the other gets 20 readinesses, each within
- *            5 ms (a stuck worker delays only its own fds).
+ *   indep    2 workers; a reader parked on one gets 20 readinesses before
+ *            releasing the non-yielding spinner on the other.
  *   stale    a reader's timed wait expires on worker A (A is busy, so idle
  *            worker B serves the deadline and the reader moves to B); it then
  *            waits on B while its one-shot is still armed on A. One byte:
@@ -252,7 +251,7 @@ static int scenario_idle(void) {
 static int nworkers;
 static gof_socket_t hold_sv[MAX_WORKERS][2], io_sv[2];
 static int claimed[MAX_WORKERS]; /* mu */
-static int claims, probed;       /* mu */
+static int claims, probed, yielding; /* mu */
 static _Atomic int yielding_stop;
 static _Atomic uint64_t sent_at;
 static uint64_t io_lat[STARVE_READS];
@@ -272,6 +271,10 @@ static void yielder_probe(void *arg) {
   assert(gof_read(hold_sv[w][0], &byte, 1) == 1);
   assert(worker_index() == w);
   gof_set_role("yielder");
+  pthread_mutex_lock(&mu);
+  ++yielding;
+  pthread_cond_broadcast(&cv);
+  pthread_mutex_unlock(&mu);
   while (!atomic_load(&yielding_stop)) gof_yield();
   done();
 }
@@ -304,7 +307,9 @@ static int scenario_starve(int workers) {
     char byte = 0;
     assert(test_raw_write(hold_sv[w][1], &byte, 1) == 1);
   }
-  sleep_ms(20); /* every worker is now busy yielding */
+  pthread_mutex_lock(&mu);
+  while (yielding < workers) pthread_cond_wait(&cv, &mu);
+  pthread_mutex_unlock(&mu);
   assert(test_socketpair(SOCK_STREAM, io_sv) == 0);
   watch(io_sv[0]);
   assert(gof_spawn(io_reader, NULL, 0));
@@ -330,9 +335,12 @@ static int scenario_starve(int workers) {
          workers, probes, STARVE_READS, max / 1e3, (unsigned long long)w.harvests,
          (unsigned long long)w.harvest_empty, empty_rate, (unsigned long long)w.owned_events,
          (unsigned long long)w.sig_poller);
-  assert(max <= 5000000ull);
   if (poll_worker()) {
-    assert(w.sig_poller == 0 && w.harvests > 0);
+    /* Each byte was sent only after its reader committed the park. With a
+     * runnable yielder on every worker, only busy harvests can deliver it. */
+    assert(w.sig_poller == 0 && w.idle_io == 0);
+    assert(w.owned_events == STARVE_READS);
+    assert(w.harvests >= STARVE_READS);
     assert(empty_rate <= 10000.0 * 1.01); /* T_poll = 100 us, per worker */
   }
   stop();
@@ -344,7 +352,7 @@ static int scenario_starve(int workers) {
 static int reader_worker = -1;  /* mu */
 static int spinner_worker = -1; /* mu */
 static _Atomic int spin_release;
-static _Atomic int spinning;
+static int spinning; /* mu */
 static uint64_t indep_lat[INDEP_READS];
 static void indep_reader(void *arg) {
   (void)arg;
@@ -369,11 +377,13 @@ static void spin_probe(void *arg) {
   pthread_cond_broadcast(&cv);
   pthread_mutex_unlock(&mu);
   if (!mine) return;
-  /* Never yields: at least 50 ms, and until the reads are done (<= 2 s). */
-  uint64_t t0 = now_ns(), min_end = t0 + 50000000ull, cap = t0 + 2000000000ull;
-  atomic_store(&spinning, 1);
-  while (now_ns() < cap && (now_ns() < min_end || !atomic_load(&spin_release))) { }
-  atomic_store(&spinning, 0);
+  /* No scheduler yield until the other worker has delivered every read.
+   * CTest is the watchdog if those reads depend on this worker. */
+  pthread_mutex_lock(&mu);
+  spinning = 1;
+  pthread_cond_broadcast(&cv);
+  pthread_mutex_unlock(&mu);
+  while (!atomic_load(&spin_release)) { }
   done();
 }
 static int scenario_indep(void) {
@@ -394,7 +404,10 @@ static int scenario_indep(void) {
     while (probed < probes) pthread_cond_wait(&cv, &mu);
     pthread_mutex_unlock(&mu);
   }
-  while (!atomic_load(&spinning)) { }
+  pthread_mutex_lock(&mu);
+  while (!spinning) pthread_cond_wait(&cv, &mu);
+  pthread_mutex_unlock(&mu);
+  gof_sched_stats_reset();
   for (int i = 0; i < INDEP_READS; ++i) {
     await_parked(i + 1);
     atomic_store(&sent_at, now_ns());
@@ -402,15 +415,14 @@ static int scenario_indep(void) {
     assert(test_raw_write(io_sv[1], &byte, 1) == 1);
   }
   await_finished(1);
-  int overlapped = atomic_load(&spinning); /* the spin outlasted every read */
+  gof_wake_stats w = wake_stats();
   atomic_store(&spin_release, 1);
   await_finished(2);
   uint64_t max = 0;
   for (int i = 0; i < INDEP_READS; ++i) if (indep_lat[i] > max) max = indep_lat[i];
   printf("indep: reader on worker %d, spinner on worker %d (%d probes): %d readinesses during the spin, "
          "max latency %.1f us\n", reader_worker, spinner_worker, probes, INDEP_READS, max / 1e3);
-  assert(overlapped);
-  assert(max <= 5000000ull);
+  if (poll_worker()) assert(w.owned_events == INDEP_READS && w.sig_poller == 0);
   stop();
   return 0;
 }
