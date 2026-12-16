@@ -37,6 +37,14 @@ function(fipsd_unit_test target source)
   endif()
 endfunction()
 
+# Test-only dispatcher/session seams; not linked into fipsd or libfipsnode.
+add_library(fipsd_handlers_hooked OBJECT ../src/node/handlers/handlers.c ../src/node/handlers/session.c)
+target_link_libraries(fipsd_handlers_hooked PRIVATE fipsd_lib)
+target_compile_definitions(fipsd_handlers_hooked PRIVATE FIPSD_TEST_HOOKS=1)
+set_target_properties(fipsd_handlers_hooked PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+apply_warnings(fipsd_handlers_hooked)
+
 if(WIN32)
   # Windows (nostrc-iq1n9.6.1): the portable subset. Everything below also
   # needs AF_UNIX control/native sockets, TUN devices or POSIX process tools.
@@ -614,12 +622,6 @@ nostrc_describe_test(FipsdNodePathMediumTest OWNER fipsd TARGETS fipsd_node_path
 # tenure. The test links its own copy of handlers.c/session.c compiled with the
 # FIPSD_TEST_HOOKS wipe seam (the fipsd_log_fault pattern); fipsd_lib and the
 # daemon carry no seam.
-add_library(fipsd_handlers_hooked OBJECT ../src/node/handlers/handlers.c ../src/node/handlers/session.c)
-target_link_libraries(fipsd_handlers_hooked PRIVATE fipsd_lib)
-target_compile_definitions(fipsd_handlers_hooked PRIVATE FIPSD_TEST_HOOKS=1)
-set_target_properties(fipsd_handlers_hooked PROPERTIES
-  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
-apply_warnings(fipsd_handlers_hooked)
 fipsd_unit_test(fipsd_node_wipe_test test_node_wipe.c)
 target_sources(fipsd_node_wipe_test PRIVATE $<TARGET_OBJECTS:fipsd_handlers_hooked>)
 target_compile_definitions(fipsd_node_wipe_test PRIVATE FIPSD_TEST_HOOKS=1)
@@ -1315,3 +1317,12 @@ add_dependencies(fipsd_tests fipsd_node_converged_wake_test)
 add_test(NAME FipsdNodeConvergedWakeTest COMMAND fipsd_node_converged_wake_test)
 set_tests_properties(FipsdNodeConvergedWakeTest PROPERTIES TIMEOUT 90 LABELS "fips;node" ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdNodeConvergedWakeTest OWNER fipsd TARGETS fipsd_node_converged_wake_test)
+
+if(TARGET fipsd_nostr_traversal_test)
+  target_sources(fipsd_nostr_traversal_test PRIVATE $<TARGET_OBJECTS:fipsd_handlers_hooked>)
+  target_compile_definitions(fipsd_nostr_traversal_test PRIVATE FIPSD_TEST_HOOKS=1)
+  add_test(NAME FipsdNostrTraversal_dispatcher_slow COMMAND fipsd_nostr_traversal_test dispatcher_slow)
+  set_tests_properties(FipsdNostrTraversal_dispatcher_slow PROPERTIES TIMEOUT 90
+    LABELS "fips;nostr;traversal" ENVIRONMENT "FIPSD_WORKERS=2")
+  nostrc_describe_test(FipsdNostrTraversal_dispatcher_slow OWNER fipsd TARGETS fipsd_nostr_traversal_test)
+endif()

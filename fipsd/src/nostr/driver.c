@@ -362,12 +362,12 @@ fipsd_rendezvous_driver fipsd_nostr_node_driver_init(fipsd_nostr_node_driver *d,
         .traversal_offer = traversal_signal, .traversal_answer = traversal_signal, .signal_result = published_signal};
 }
 
-bool fipsd_nostr_node_driver_established(fipsd_nostr_node_driver *d, const fipsd_established_traversal *e)
+bool fipsd_nostr_node_driver_established(fipsd_nostr_node_driver *d, const fipsd_established_traversal *e,
+    const fipsd_node_idle_watch *watch, fipsd_node_idle_reply reply)
 {
     fipsd_transport *t = fipsd_transport_find(d->transports, e->transport);
     fips_transport_addr current;
     if (!t || strcmp(t->type, "udp") || !fipsd_udp_address(t, &current) ||
         !fips_transport_addr_equal(&current, &e->local_addr)) return false;
-    return !fipsd_node_handlers_learn_identity(d->handlers, &e->peer) &&
-        !fipsd_node_handlers_connect(d->handlers, &e->peer, e->transport, &e->remote_addr);
+    return fipsd_node_handlers_traversal_handoff(d->handlers, &e->peer, e->transport, &e->remote_addr, watch, reply);
 }

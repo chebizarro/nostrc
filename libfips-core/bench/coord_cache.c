@@ -15,6 +15,9 @@
 
 #define SAMPLES 4096
 
+/* C11 does not implicitly add const to the elements of an array pointee. */
+typedef const uint8_t (*coord_rows)[16];
+
 static uint64_t seed = UINT64_C(0x123456789abcdef1);
 
 static void addr(uint8_t out[16])
@@ -61,7 +64,7 @@ static int run(size_t n)
         for (int j = 1; j < 6; ++j) addr(path[j]);
         fips_cached_coord coords;
         fips_hint_outcome outcome;
-        if (fips_cached_coord_from_addrs(&coords, path, 6) != FIPS_OK ||
+        if (fips_cached_coord_from_addrs(&coords, (coord_rows)path, 6) != FIPS_OK ||
             fips_coord_cache_insert(&cache, keys[i], &coords, fips_test_instant(1), &outcome) != FIPS_OK)
             return 1;
     }
@@ -73,9 +76,9 @@ static int run(size_t n)
     }
     char name[80];
     snprintf(name, sizeof(name), "coord_cache/get_hit/%zu", n);
-    time_gets(name, &cache, hits);
+    time_gets(name, &cache, (coord_rows)hits);
     snprintf(name, sizeof(name), "coord_cache/get_miss/%zu", n);
-    time_gets(name, &cache, misses);
+    time_gets(name, &cache, (coord_rows)misses);
     free(slots);
     free(index);
     free(keys);
@@ -107,7 +110,7 @@ static int run_purge(size_t n)
     fips_hint_outcome outcome;
     for (size_t i = 0; i < n; ++i) {
         for (int j = 0; j < 6; ++j) addr(path[j]);
-        if (fips_cached_coord_from_addrs(&coords, path, 6) != FIPS_OK ||
+        if (fips_cached_coord_from_addrs(&coords, (coord_rows)path, 6) != FIPS_OK ||
             fips_coord_cache_insert(&cache, path[0], &coords, fips_test_instant(1), &outcome) != FIPS_OK)
             return 1;
     }
@@ -125,7 +128,7 @@ static int run_purge(size_t n)
         for (unsigned round = 0; round < ROUNDS; ++round) {
             for (size_t i = 0; i < DUE; ++i) {
                 for (int j = 0; j < 6; ++j) addr(path[j]);
-                REQUIRE(fips_cached_coord_from_addrs(&coords, path, 6) == FIPS_OK);
+                REQUIRE(fips_cached_coord_from_addrs(&coords, (coord_rows)path, 6) == FIPS_OK);
                 REQUIRE(fips_coord_cache_insert_with_ttl(&cache, path[0], &coords, fips_test_instant(now), 1,
                                                          &outcome) == FIPS_OK && outcome == FIPS_HINT_INSERTED);
             }

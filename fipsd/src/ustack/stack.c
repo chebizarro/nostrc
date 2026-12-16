@@ -1111,9 +1111,12 @@ static bool conn_busy(const ustack_conn *c)
 {
     if (c->head) return true;
     bool reading = c->spawned[0] && !c->exited[0] && !c->shut_req;
-    int sent = 0;
+    bool sent = false;
     if (c->app_end != GOF_INVALID_SOCKET) {
-        if (reading) sent = ustack_stream_app_unacked(c->app_end, c->pair_ports);   /* -1: closed, its end still to show */
+        /* The saved handle is not ownership: it can disappear while a dup
+         * keeps the endpoint open. If the tuple no longer matches, only the
+         * stack-side samples are usable; a missing handle is not pending I/O. */
+        if (reading) sent = ustack_stream_app_unacked(c->app_end, c->pair_ports) > 0;
         ustack_seam(USTACK_SEAM_QUIESCE_APP_SAMPLED, c, false);
     }
     ustack_fd_state fd = reading ? ustack_stream_pending(c->fd) : USTACK_FD_EMPTY;

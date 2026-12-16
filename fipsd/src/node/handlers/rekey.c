@@ -380,9 +380,11 @@ static bool session_execute(handlers *h, fips_session_entry *entry, const uint8_
     if (x.session_teardown && entry->occupied) {
         fips_node_addr peer = entry->peer;
         fipsd_dp_mtu_release(h->dataplane, &peer);
-        fips_rekey_carry carry = {0};
         hs_outputs_clear(&h->session_out);
-        if (fips_session_table_remove(&h->sessions, entry, FIPS_REKEY_CLOSE_OpeningTeardown, &h->session_out, &carry)) {
+        bool removed = fips_session_table_remove(&h->sessions, entry, FIPS_REKEY_CLOSE_OpeningTeardown,
+                                                 &h->session_out, &h->session_discard);
+        sodium_memzero(&h->session_discard, sizeof h->session_discard);
+        if (removed) {
             exec_ctx y = {.h = h, .ext = ext};
             fips_session_executor exec2 = {.ctx = &y, .coords = coords, .send = send_wire, .effect = effect,
                 .release = release_index, .prompt = prompt_worker, .wire = h->session_exec_wire, .capacity = sizeof h->session_exec_wire};

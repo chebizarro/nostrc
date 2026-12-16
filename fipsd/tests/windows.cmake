@@ -328,6 +328,15 @@ add_test(NAME FipsdNodeConvergedWakeTest COMMAND fipsd_node_converged_wake_test)
 set_tests_properties(FipsdNodeConvergedWakeTest PROPERTIES TIMEOUT 90 LABELS "fips;node" ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdNodeConvergedWakeTest OWNER fipsd TARGETS fipsd_node_converged_wake_test)
 
+if(TARGET fipsd_nostr_traversal_test)
+  target_sources(fipsd_nostr_traversal_test PRIVATE $<TARGET_OBJECTS:fipsd_handlers_hooked>)
+  target_compile_definitions(fipsd_nostr_traversal_test PRIVATE FIPSD_TEST_HOOKS=1)
+  add_test(NAME FipsdNostrTraversal_dispatcher_slow COMMAND fipsd_nostr_traversal_test dispatcher_slow)
+  set_tests_properties(FipsdNostrTraversal_dispatcher_slow PROPERTIES TIMEOUT 90
+    LABELS "fips;nostr;traversal" ENVIRONMENT "FIPSD_WORKERS=2")
+  nostrc_describe_test(FipsdNostrTraversal_dispatcher_slow OWNER fipsd TARGETS fipsd_nostr_traversal_test)
+endif()
+
 # With rendezvous linked in, fipsd_lib consumers import libnostr-json.dll
 # even if their config leaves rendezvous off. The build tree has no RPATH.
 get_property(_fipsd_windows_tests DIRECTORY PROPERTY TESTS)

@@ -230,8 +230,8 @@ ustack_fd_state ustack_stream_pending(gof_socket_t fd);
 /* A loopback TCP pair: 1 while the application's end `app` has bytes or its
  * FIN that the stack end has not acknowledged (queued in its send buffer or
  * on the way); 0 when it has none; -1 when `app` is no longer the pair's
- * other end (the application closed it: its FIN or reset is still to show on
- * the stack end, unless it already does). Queries only. Never parks. */
+ * other end (the original handle was closed, possibly with a duplicate
+ * still open). Queries only. Never parks. */
 int ustack_stream_app_unacked(gof_socket_t app, const uint16_t ports[2]);
 /* Spawns pump `which` (0 up, 1 down) on the runtime. 0 or -1. */
 int ustack_pump_spawn(ustack_conn *c, int which);

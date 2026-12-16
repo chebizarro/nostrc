@@ -134,9 +134,27 @@ typedef struct fipsd_node_idle_watch {
     bool (*idle)(void *user, const fips_peer_identity *peer, const char *event_id, bool handed_off);
     char event_id[65]; /* the advert the attempt came from */
     bool handed_off;   /* armed by the caller's own handoff: the ended leg was its IK */
+    uint64_t order;    /* advert's original CONNECT order, unchanged by a recheck */
 } fipsd_node_idle_watch;
+/* Ordered after earlier dials. On success the dispatcher owns message and
+ * returns it once onto replies (caller reserves room), or frees it if the
+ * channel closed. resolve fills in the result and must not block. On failure
+ * the caller still owns message. No caller/actor lifetime is borrowed by a reply. */
+typedef struct fipsd_node_idle_reply {
+    GoChannel *channel;
+    void *message;
+    void (*resolve)(void *, bool);
+} fipsd_node_idle_reply;
 bool fipsd_node_handlers_traversal_idle(fipsd_node_handlers *h, const fips_peer_identity *peer,
-    const fipsd_node_idle_watch *watch, GoChannel *cancel);
+    const fipsd_node_idle_watch *watch, fipsd_node_idle_reply reply);
+/* A traversal handoff learns the identity, dials and arms the watch in one
+ * dispatcher command. The result is sampled after the dial. */
+bool fipsd_node_handlers_traversal_handoff(fipsd_node_handlers *h, const fips_peer_identity *peer,
+    fips_transport_id transport, const fips_transport_addr *addr,
+    const fipsd_node_idle_watch *watch, fipsd_node_idle_reply reply);
+#ifdef FIPSD_TEST_HOOKS
+extern void (*fipsd_test_traversal_idle_hook)(fipsd_node_handlers *);
+#endif
 int fipsd_node_handlers_disconnect(fipsd_node_handlers *h, const fips_node_addr *peer);
 /* The control `connect` command's decision (upstream Node::api_connect): an
  * ephemeral dial, not persisted and not redialled; for a peer whose link is

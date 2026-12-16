@@ -133,9 +133,11 @@ static void execute(handlers *h, probe_job *j, const fips_probe_actions *actions
                 break;
             }
             {
-                fips_rekey_carry carry = {0};
                 hs_outputs_clear(&h->session_out);
-                if (fips_session_table_remove(&h->sessions, entry, FIPS_REKEY_CLOSE_Admin, &h->session_out, &carry)) {
+                bool removed = fips_session_table_remove(&h->sessions, entry, FIPS_REKEY_CLOSE_Admin,
+                                                         &h->session_out, &h->session_discard);
+                sodium_memzero(&h->session_discard, sizeof h->session_discard);
+                if (removed) {
                     for (size_t k = 0; k < h->session_out.count; ++k) if (h->session_out.items[k].kind == FIPS_REKEY_OUT_Release) {
                         uint32_t index;
                         if (fips_rekey_index_lease_release(&h->session_out.items[k].lease, &index)) (void)fips_index_allocator_free(&h->indices, (fips_session_index){index});

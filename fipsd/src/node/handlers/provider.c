@@ -608,10 +608,9 @@ static fipsd_transport *parse_transport(handlers *h, const json_t *params)
  * address may be held as a path candidate); one gone quiet is dialled on the
  * address beside the link it holds (try_active_peer_alternative_addresses,
  * nostrc-fz3ea), unless the address names no path (UDP "nat"). */
-fipsd_peer_connect_outcome hs_connect(handlers *h, const json_t *params, fips_settle_barring *barred)
+static fipsd_peer_connect_outcome connect_peer(handlers *h, const json_t *params, fips_settle_barring *barred,
+                                              fips_peer_identity peer)
 {
-    fips_peer_identity peer;
-    if (!parse_peer(h, params, "npub", &peer)) return FIPSD_PEER_CONNECT_BAD_PEER;
     fipsd_transport *t = parse_transport(h, params);
     if (!t) return FIPSD_PEER_CONNECT_NO_TRANSPORT;
     const char *addr = json_string_value(json_object_get(params, "addr"));
@@ -639,18 +638,25 @@ fipsd_peer_connect_outcome hs_connect(handlers *h, const json_t *params, fips_se
         return FIPSD_PEER_CONNECT_BARRED;
     return FIPSD_PEER_CONNECT_REFUSED;
 }
+fipsd_peer_connect_outcome hs_connect(handlers *h, const json_t *params, fips_settle_barring *barred)
+{
+    fips_peer_identity peer;
+    if (!parse_peer(h, params, "npub", &peer)) return FIPSD_PEER_CONNECT_BAD_PEER;
+    return connect_peer(h, params, barred, peer);
+}
 #ifdef FIPSD_TEST_HOOKS
 fipsd_control_hook fipsd_test_control_hook;
 void *fipsd_test_control_user;
 #endif
-/* "invalid npub '<npub>': <reason>", as upstream formats from_npub's error;
- * the npub is the caller's, of any length. */
-static json_t *npub_refused(const char *npub, const char *reason)
+/* Upstream uses the same IdentityError in three envelopes: probe omits
+ * the input, connect names an invalid peer npub, the others name an npub. */
+static json_t *npub_refused(const char *npub, const char *reason, bool connect)
 {
-    size_t size = strlen(npub) + strlen(reason) + sizeof "invalid npub '': ";
+    size_t size = (npub ? strlen(npub) : 0) + strlen(reason) + sizeof "invalid peer npub '': ";
     char *message = malloc(size);
     if (!message) return NULL;
-    snprintf(message, size, "invalid npub '%s': %s", npub, reason);
+    if (npub) snprintf(message, size, "invalid %snpub '%s': %s", connect ? "peer " : "", npub, reason);
+    else snprintf(message, size, "invalid peer npub: %s", reason);
     json_t *out = fipsd_control_error(message);
     free(message);
     return out;
@@ -662,11 +668,20 @@ json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
 #ifdef FIPSD_TEST_HOOKS
     if (fipsd_test_control_hook) fipsd_test_control_hook(fipsd_test_control_user, h, name);
 #endif
-    if (!strcmp(name, "connect")) {
+    bool connect = !strcmp(name, "connect"), probe = !strcmp(name, "probe_start");
+    if (connect || probe || !strcmp(name, "disconnect") || !strcmp(name, "unbar") ||
+        !strcmp(name, "path_show") || !strcmp(name, "path_pin") || !strcmp(name, "path_unpin")) {
+        const json_t *value = json_object_get(params, "npub");
+        const char *npub = json_string_value(value);
+        char reason[FIPSD_CONTROL_NPUB_REASON];
+        if (!fipsd_control_npub_parse(h->secp, npub, json_string_length(value), &peer, reason, sizeof reason))
+            return npub_refused(probe ? NULL : npub, reason, connect);
+    }
+    if (connect) {
         fips_settle_barring b;
-        fipsd_peer_connect_outcome outcome = hs_connect(h, params, &b);
+        fipsd_peer_connect_outcome outcome = connect_peer(h, params, &b, peer);
         switch (outcome) {
-        case FIPSD_PEER_CONNECT_BAD_PEER: return fipsd_control_error("invalid peer npub");
+        case FIPSD_PEER_CONNECT_BAD_PEER: break; /* Already parsed on this path. */
         case FIPSD_PEER_CONNECT_NO_TRANSPORT: case FIPSD_PEER_CONNECT_BAD_ADDRESS:
             return fipsd_control_error("unknown transport or address");
         case FIPSD_PEER_CONNECT_LIVE: case FIPSD_PEER_CONNECT_CANDIDATE: {
@@ -707,11 +722,7 @@ json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
          * is "peer not found", with nothing touched: a dial in flight to it
          * runs on, as does any reconnect. The control layer has checked that
          * npub is a string. */
-        const json_t *value = json_object_get(params, "npub");
-        const char *npub = json_string_value(value);
-        char reason[FIPSD_CONTROL_NPUB_REASON];
-        if (!fipsd_control_npub_parse(h->secp, npub, json_string_length(value), &peer, reason, sizeof reason))
-            return npub_refused(npub, reason);
+        const char *npub = json_string_value(json_object_get(params, "npub"));
         if (!hs_rec_find(h, &peer.node_addr)) {
             char message[FIPS_NIP19_CAPACITY + 32];
             snprintf(message, sizeof message, "peer not found: %s", npub);
@@ -726,7 +737,6 @@ json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
     if (!strcmp(name, "unbar")) {
         const char *npub = json_string_value(json_object_get(params, "npub"));
         char message[200];
-        if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid npub");
         if (!hs_unbar(h, &peer.node_addr)) {
             snprintf(message, sizeof message, "peer not barred: %s", npub);
             return fipsd_control_error(message);
@@ -734,11 +744,9 @@ json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
         return fipsd_control_ok(json_pack("{s:s,s:b}", "npub", npub, "unbarred", 1));
     }
     if (!strcmp(name, "path_show")) {
-        if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");
         return hs_path_show(h, &peer.node_addr, json_string_value(json_object_get(params, "npub")));
     }
     if (!strcmp(name, "path_pin") || !strcmp(name, "path_unpin")) {
-        if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");
         bool pin = !strcmp(name, "path_pin");
         const char *npub = json_string_value(json_object_get(params, "npub"));
         json_t *refused = hs_path_refuse(h, &peer.node_addr, npub);
@@ -763,10 +771,7 @@ json_t *hs_control_command(handlers *h, const char *name, const json_t *params)
         }
         return hs_path_pin(h, &peer.node_addr, npub, transport, &a, has, pin);
     }
-    if (!strcmp(name, "probe_start")) {
-        if (!parse_peer(h, params, "npub", &peer)) return fipsd_control_error("invalid peer npub");
-        return hs_probe_start(h, &peer);
-    }
+    if (probe) return hs_probe_start(h, &peer);
     if (!strcmp(name, "probe_poll") || !strcmp(name, "probe_cancel")) {
         json_t *id = json_object_get(params, "probe_id");
         if (!id) id = json_object_get(params, "id");

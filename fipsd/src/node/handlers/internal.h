@@ -247,7 +247,8 @@ typedef enum handler_command_kind {
     HCMD_PATH_INTAKE, HCMD_OVERLAY_ADVERT,
     HCMD_CONTROL, /* live control command with a shared execution ticket */
     HCMD_PEER_CONNECT, /* libfipsnode's connect: params and a ticket, answered with its outcome */
-    HCMD_TRAVERSAL_IDLE /* read-only, ordered behind any queued IK dial */
+    HCMD_TRAVERSAL_IDLE, /* ordered behind any queued IK dial */
+    HCMD_TRAVERSAL_HANDOFF /* dial and arm the watch together */
 } handler_command_kind;
 /* Shared by a queued handler command and its waiting fiber (handlers.c).
  * The dispatcher claims it before any state mutation; the waiter abandons it at
@@ -267,6 +268,7 @@ typedef struct handler_command {
     bool sweep;
     fipsd_node_overlay_feedback feedback;
     fipsd_node_idle_watch idle; /* HCMD_TRAVERSAL_IDLE; idle NULL: none */
+    fipsd_node_idle_reply idle_reply;
     char name[32];
     json_t *params;
     hs_control_ticket *ticket; /* one of the ticket's two references, when present */

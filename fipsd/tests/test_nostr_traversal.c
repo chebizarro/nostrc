@@ -1,3 +1,4 @@
+#define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "nostr/stun.h"
 #include "nostr/events.h"
@@ -181,7 +182,8 @@ static bool dialed(void *arg, const char *key, const fipsd_nostr_advert *a, bool
     node *n = arg; bool queued = n->dial(arg, key, a, sweep);
     assert(!go_channel_try_send(n->dialed, (void *)(uintptr_t)(queued ? 2 : 1))); return queued;
 }
-static void init_node(node *n, fipsd_runtime *rt, const char *yaml, bool relay, uint64_t handshake_ms)
+static void init_node_paths(node *n, fipsd_runtime *rt, const char *yaml, bool relay, uint64_t handshake_ms,
+                            fipsd_transport *extra)
 {
     *n = (node){0}; n->live = go_channel_create(8); n->published = go_channel_create(16); n->advertised = go_channel_create(16);
     n->cached = go_channel_create(16); n->fetched = go_channel_create(16); n->dialed = go_channel_create(64);
@@ -196,6 +198,7 @@ static void init_node(node *n, fipsd_runtime *rt, const char *yaml, bool relay, 
     fipsd_udp_config uc; fipsd_udp_config_default(&uc); uc.bind_addr="127.0.0.1:0";
     n->udp=fipsd_udp_create((fips_transport_id){1},"udp",&uc); assert(n->udp);
     assert(!fipsd_transport_register(fipsd_node_transports(n->node),n->udp));
+    if (extra) assert(!fipsd_transport_register(fipsd_node_transports(n->node), extra));
     assert(!fipsd_runtime_register(rt,fipsd_node_subsystem(n->node)));
     if (relay) {
         fipsd_rendezvous_driver d=fipsd_nostr_node_driver_init(&n->driver,fipsd_node_get_context(n->node),n->handlers,fipsd_node_transports(n->node));
@@ -205,6 +208,8 @@ static void init_node(node *n, fipsd_runtime *rt, const char *yaml, bool relay, 
         assert(!fipsd_runtime_register(rt,fipsd_nostr_runtime_subsystem(n->relay)));
     }
 }
+static void init_node(node *n, fipsd_runtime *rt, const char *yaml, bool relay, uint64_t handshake_ms)
+{ init_node_paths(n, rt, yaml, relay, handshake_ms, NULL); }
 static void destroy_node(node *n)
 {
     fipsd_nostr_runtime_destroy(n->relay); fipsd_node_destroy(n->node); fipsd_node_handlers_destroy(n->handlers);
@@ -538,12 +543,130 @@ static void guards(void)
     fips_identity_destroy_secp(secp); stun_fixture_stop(&server); fixture_destroy(f);
     puts("real relay negative answer validation; retained inbound cooldown cannot consume outbound worker quota: OK");
 }
+#ifdef FIPSD_TEST_HOOKS
+static GoChannel *idle_entered, *idle_release;
+static void hold_idle_reply(fipsd_node_handlers *h)
+{
+    assert(!go_channel_try_send(idle_entered, h));
+    (void)receive(idle_release);
+}
+
+static void dispatcher_slow(void)
+{
+    fixture *f = fixture_start(); stun_fixture server; stun_fixture_start(&server, 0, false);
+    fipsd_runtime *rt = runtime(); node n; char yaml[2048];
+    snprintf(yaml, sizeof yaml,
+        "node:\n  control: {enabled: false}\n  rendezvous:\n    nostr:\n"
+        "      enabled: true\n      policy: open\n      advertise: true\n      share_local_candidates: false\n"
+        "      advert_relays: ['%s']\n      dm_relays: ['%s']\n      stun_servers: ['%s']\n"
+        "transports: {udp: {bind_addr: '127.0.0.1:0', advertise_on_nostr: true}}\n",
+        fixture_url(f, 0), fixture_url(f, 0), server.url);
+    fipsd_udp_config uc; fipsd_udp_config_default(&uc); uc.bind_addr = "127.0.0.1:0";
+    fipsd_transport *second = fipsd_udp_create((fips_transport_id){2}, "udp-second", &uc); assert(second);
+    init_node_paths(&n, rt, yaml, true, 0, second);
+
+    fips_secp *secp; assert(fips_identity_init_secp(fipsd_host_os_entropy(), &secp) == FIPS_IDENTITY_OK);
+    fips_identity *remote, *unrelated;
+    assert(fips_identity_generate(secp, fipsd_host_os_entropy(), &remote) == FIPS_IDENTITY_OK);
+    assert(fips_identity_generate(secp, fipsd_host_os_entropy(), &unrelated) == FIPS_IDENTITY_OK);
+    signal_observer o = {go_channel_create(8), go_channel_create(8)};
+    fipsd_rendezvous_driver d = {.user = &o, .boundary = signal_ready, .traversal_answer = record_signal};
+    fipsd_nostr_runtime *r = fipsd_nostr_runtime_create(n.config, remote, NULL, d); assert(r);
+    assert(!fipsd_runtime_register(rt, fipsd_nostr_runtime_subsystem(r)));
+
+    fixture_socket fd = socket(AF_INET, SOCK_DGRAM, 0); assert(fd != FIXTURE_INVALID_SOCKET);
+    struct sockaddr_in local = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(!bind(fd, (struct sockaddr *)&local, sizeof local));
+    socklen_t len = sizeof local;
+    assert(!getsockname(fd, (struct sockaddr *)&local, &len));
+    idle_entered = go_channel_create(1); idle_release = go_channel_create(1);
+    assert(idle_entered && idle_release);
+    fipsd_test_traversal_idle_hook = hold_idle_reply;
+    assert(!fipsd_runtime_start(rt));
+    (void)receive(n.live); (void)receive(n.advertised); (void)receive(o.live);
+
+    const fips_identity *ours = fipsd_node_identity(fipsd_node_get_context(n.node));
+    fips_xonly_pubkey key = fips_identity_pubkey(ours); char hex[65];
+    sodium_bin2hex(hex, sizeof hex, key.bytes, sizeof key.bytes);
+    uint64_t now = (uint64_t)time(NULL) * 1000;
+    fipsd_nostr_traversal offer = {.issued_at = now, .expires_at = now + 120000, .has_reflexive = true,
+        .reflexive = {.protocol = "udp", .ip = "127.0.0.1", .port = ntohs(local.sin_port)}};
+    assert(fips_identity_npub(ours, offer.recipient_npub, sizeof offer.recipient_npub) == FIPS_IDENTITY_OK);
+    assert(fips_identity_npub(remote, offer.sender_npub, sizeof offer.sender_npub) == FIPS_IDENTITY_OK);
+    strcpy(offer.session_id, "dispatcher-slow"); strcpy(offer.nonce, "dispatcher-slow-offer");
+    assert(fipsd_nostr_runtime_send_signal(r, hex, &offer));
+    fipsd_nostr_traversal *answer = receive(o.signals);
+    assert(answer->answer && answer->accepted && answer->has_reflexive);
+    struct sockaddr_in target = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+        .sin_port = htons(answer->reflexive.port)};
+    char text[64]; snprintf(text, sizeof text, "127.0.0.1:%u", answer->reflexive.port);
+    fips_transport_addr punch_path = addr(text), other;
+    assert(fipsd_udp_address(second, &other));
+    fipsd_transport *stun_path = second;
+    if (fips_transport_addr_equal(&punch_path, &other)) {
+        stun_path = n.udp; assert(fipsd_udp_address(stun_path, &other));
+    }
+    free(answer);
+
+    /* Identify the other path's initial STUN transaction so an old queued
+     * request or retry cannot masquerade as progress after the dispatcher parks. */
+    uint8_t initial[12];
+    for (;;) {
+        stun_request *req = receive(server.requests);
+        bool match = fips_transport_addr_equal(&other, &req->source);
+        if (match) memcpy(initial, req->request + 8, sizeof initial);
+        free(req);
+        if (match) break;
+    }
+    key = fips_identity_pubkey(unrelated); sodium_bin2hex(hex, sizeof hex, key.bytes, sizeof key.bytes);
+    assert(fipsd_traversal_io_connect(n.driver.traversal, hex, false, NULL));
+    assert(receive(idle_entered) == n.handlers);
+
+    /* Deliver a bound notification on the other path (same tuple is fine).
+     * The in-flight traversal on the first path must still answer a fresh
+     * numbered probe, and the second path must send a new STUN transaction. */
+    assert(!go_channel_try_send(fipsd_udp_bound(stun_path), stun_path));
+    uint8_t wire[FIPSD_PUNCH_SIZE];
+    const uint32_t sequence = UINT32_C(0xb16b00b5);
+    fipsd_punch_build(false, sequence, offer.session_id, wire);
+    assert(sendto(fd, (const char *)wire, sizeof wire, 0, (struct sockaddr *)&target, sizeof target) == sizeof wire);
+    for (;;) {
+        struct pollfd p = {.fd = fd, .events = FIXTURE_POLLIN};
+        assert(fixture_poll(&p, 1, 3000) > 0);
+        ssize_t nread = recv(fd, (char *)wire, sizeof wire, 0);
+        fipsd_punch_packet packet;
+        assert(nread == sizeof wire && fipsd_punch_parse(wire, sizeof wire, &packet));
+        if (packet.ack && packet.sequence == sequence) break;
+    }
+    for (;;) {
+        stun_request *req = receive(server.requests);
+        bool fresh = fips_transport_addr_equal(&other, &req->source) && memcmp(initial, req->request + 8, sizeof initial);
+        free(req);
+        if (fresh) break;
+    }
+    assert(!go_channel_try_send(idle_release, &n));
+    fipsd_runtime_shutdown(rt); assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK); fipsd_runtime_destroy(rt);
+    fipsd_test_traversal_idle_hook = NULL;
+    fipsd_nostr_runtime_destroy(r); destroy_node(&n); fipsd_udp_destroy(second);
+    void *p; while (!go_channel_try_receive(o.signals, &p)) free(p);
+    go_channel_unref(o.live); go_channel_unref(o.signals);
+    go_channel_unref(idle_entered); go_channel_unref(idle_release);
+    fixture_socket_close(fd); fips_identity_destroy(remote); fips_identity_destroy(unrelated);
+    fips_identity_destroy_secp(secp); stun_fixture_stop(&server); fixture_destroy(f);
+    puts("dispatcher held before idle reply: matched punch ACK and fresh STUN transaction arrived before release");
+}
+#endif
+
 int main(int argc,char **argv)
 {
     (void)fipsd_test_tmpdir(NULL);assert(sodium_init()>=0);assert(argc==2);
     if(!strcmp(argv[1],"codecs"))codecs();else if(!strcmp(argv[1],"states"))states();
     else if(!strcmp(argv[1],"stun"))stun_io();else if(!strcmp(argv[1],"traverse"))traverse();
     else if(!strcmp(argv[1],"guards"))guards();else if(!strcmp(argv[1],"handoff"))handoff(true);
-    else if(!strcmp(argv[1],"handoff_failed"))handoff(false);else abort();
+    else if(!strcmp(argv[1],"handoff_failed"))handoff(false);
+#ifdef FIPSD_TEST_HOOKS
+    else if(!strcmp(argv[1],"dispatcher_slow"))dispatcher_slow();
+#endif
+    else abort();
     return 0;
 }
