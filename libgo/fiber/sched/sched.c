@@ -77,8 +77,6 @@ static struct {
   int         initialized;
   int         nworkers;
   gof_worker *workers;
-  pthread_key_t worker_key; /* TLS for current worker */
-  pthread_key_t poller_key; /* TLS for current poller (index+1, 0 means not poller) */
   int         enable_steal; /* gated by GOF_WORKSTEAL=1 */
   int         affinity_enable; /* GOF_AFFINITY=1 to route to preferred worker */
   /* Cross-thread inject queue (MPSC) guarded by mutex */
@@ -121,10 +119,28 @@ static struct {
 static _Atomic int nworkers_preset;
 static _Atomic int npollers_preset;
 
-/* Set once gof_sched_init has created the TLS keys. Before that S.worker_key
- * is a zero key that may alias another library's, whose value is no worker,
- * so a thread asking gof_in_fiber() before any scheduler exists gets NULL. */
+/* TLS for the current worker, and for the current poller (index+1, 0: not a
+ * poller). They live outside S, which gof_sched_init() clears, and are made
+ * while the process (or the library holding libgo) loads, before any thread
+ * can race them (nostrc-zeewl): winpthreads can return one key to concurrent
+ * first pthread_key_create() calls in a process, and a worker key shared with
+ * nsync's waiter key made a plain thread queue fibers into its nsync waiter.
+ * Making the process's first key here also leaves every later library's first
+ * key uncontended. tls_keys_ready stays 0 if they could not be made: before
+ * it, a zero key may alias another library's, whose value is no worker, so
+ * cur_worker() answers NULL. */
+static pthread_key_t worker_key;
+static pthread_key_t poller_key;
+static pthread_once_t tls_keys_once = PTHREAD_ONCE_INIT;
 static _Atomic int tls_keys_ready;
+
+static void tls_keys_create(void) {
+  if (pthread_key_create(&worker_key, NULL) == 0 && pthread_key_create(&poller_key, NULL) == 0)
+    atomic_store_explicit(&tls_keys_ready, 1, memory_order_release);
+}
+__attribute__((constructor)) static void tls_keys_at_load(void) {
+  pthread_once(&tls_keys_once, tls_keys_create);
+}
 
 /* S.mu serializes the final idle predicate check and each notification.
  * Targeted work signals only the worker that can consume it (nostrc-y1y8n).
@@ -165,12 +181,12 @@ static void wake_all_locked(void) {
 
 static inline gof_worker* cur_worker(void) {
   if (!atomic_load_explicit(&tls_keys_ready, memory_order_acquire)) return NULL;
-  return (gof_worker*)pthread_getspecific(S.worker_key);
+  return (gof_worker*)pthread_getspecific(worker_key);
 }
 
 int gof_sched_current_poller_index(void) {
   if (!atomic_load_explicit(&tls_keys_ready, memory_order_acquire)) return -1;
-  void *val = pthread_getspecific(S.poller_key);
+  void *val = pthread_getspecific(poller_key);
   if (!val) return -1;
   int idx = (int)((intptr_t)val) - 1;
   return idx;
@@ -659,9 +675,13 @@ void gof_sched_init(size_t default_stack_bytes) {
   if (pthread_condattr_setclock(&cvattr, CLOCK_MONOTONIC) == 0)
     S.cv_monotonic = 1;
 #endif
-  pthread_key_create(&S.worker_key, NULL);
-  pthread_key_create(&S.poller_key, NULL);
-  atomic_store_explicit(&tls_keys_ready, 1, memory_order_release);
+  /* Made at load (tls_keys_at_load); this covers a toolchain without
+   * constructors. A scheduler cannot run without them. */
+  pthread_once(&tls_keys_once, tls_keys_create);
+  if (!atomic_load_explicit(&tls_keys_ready, memory_order_acquire)) {
+    fprintf(stderr, "[gof] FATAL: cannot create the scheduler's TLS keys\n");
+    abort();
+  }
   atomic_store(&S.steals_attempted, 0);
   atomic_store(&S.steals_success, 0);
   atomic_store(&S.inject_enqueues, 0);
@@ -854,7 +874,7 @@ static void drain_inject_queue(void) {
 static void* worker_main(void *arg) {
   /* Set TLS for this worker */
   gof_worker *W = (gof_worker*)arg;
-  pthread_setspecific(S.worker_key, W);
+  pthread_setspecific(worker_key, W);
   /* Bind this OS thread's own context (the Windows thread fiber). */
   gof_ctx_thread_enter(&W->sched_ctx);
 #if GOF_TSAN
@@ -1126,7 +1146,7 @@ requeue_woken:
     atomic_store_explicit(&W->current, NULL, memory_order_relaxed);
   }
   gof_ctx_thread_leave(&W->sched_ctx);
-  pthread_setspecific(S.worker_key, NULL);
+  pthread_setspecific(worker_key, NULL);
   return NULL;
 }
 
@@ -1159,7 +1179,7 @@ void gof_sched_run(void) {
     created++;
   }
   /* Run worker 0 on this thread */
-  (void)pthread_setspecific(S.worker_key, &S.workers[0]);
+  (void)pthread_setspecific(worker_key, &S.workers[0]);
   (void)worker_main(&S.workers[0]);
   /* Join remaining workers to prevent use-after-free on scheduler state */
   for (int i = 1; i < created; ++i) {
@@ -1327,7 +1347,7 @@ void gof_sched_unpark_ready(void) {
 /* Dedicated poller thread: waits for IO readiness and wakes fibers via callback path */
 static void* poller_main(void* arg) {
   int idx = (int)(intptr_t)arg;
-  pthread_setspecific(S.poller_key, (void*)((intptr_t)idx + 1));
+  pthread_setspecific(poller_key, (void*)((intptr_t)idx + 1));
   gof_name_thread("gof-poll", idx);
   for(;;) {
     int events = gof_netpoll_wait(-1);
@@ -1347,7 +1367,7 @@ void *gof_worker_main_external(void *arg) {
   int idx = (int)(intptr_t)arg;
   if (idx < 0 || idx >= S.nworkers) return NULL;
   gof_worker *W = &S.workers[idx];
-  pthread_setspecific(S.worker_key, W);
+  pthread_setspecific(worker_key, W);
   gof_name_thread("gof-w", idx);
   return worker_main(W);
 }
