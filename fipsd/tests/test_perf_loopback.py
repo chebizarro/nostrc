@@ -174,6 +174,14 @@ class WakeBracketTest(unittest.TestCase):
         self.assertEqual(counter_bracket(run)['thread_wakes_per_readiness'], 2.0)
         self.assertIsNone(counter_bracket({'rounds': 1, 'sched_stats': None}))
 
+    def test_counters_per_readiness_owned_poll(self):
+        # GOF_POLL=worker: no poller; each readiness ends one idle wait in the worker's own set.
+        run = {'rounds': 10, 'sched_stats': {'wakes': {'poll_returns': 0, 'sig_poller': 0, 'sig_all': 0,
+                                                       'idle_io': 10, 'owned_events': 10}}}
+        result = counter_bracket(run)
+        self.assertEqual(result['thread_wakes_per_readiness'], 1.0)
+        self.assertEqual(result['owned_idle_wakes'], 10)
+
 
 class NativeCountersTest(unittest.TestCase):
     def test_flattened_native_deltas(self):

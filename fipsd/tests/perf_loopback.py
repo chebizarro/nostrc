@@ -498,14 +498,18 @@ def bracket(windows, events, tids):
 
 def counter_bracket(run):
     """libgo's own wake counters over the probe's windows: kernel->poller wakes
-    (poller returns) plus condvar signals to workers, per readiness."""
+    (poller returns) plus condvar signals to workers, plus, with GOF_POLL=worker,
+    kernel->worker wakes (idle waits that ended on readiness), per readiness."""
     stats = run.get('sched_stats')
     if not stats:
         return None
     wakes = stats['wakes']
     signals = sum(value for key, value in wakes.items() if key.startswith('sig_'))
+    owned = wakes.get('idle_io', 0)
     return {'readiness': run['rounds'], 'poll_returns': wakes['poll_returns'], 'worker_signals': signals,
-            'thread_wakes_per_readiness': (wakes['poll_returns'] + signals) / run['rounds'], 'wakes': wakes}
+            'owned_idle_wakes': owned,
+            'thread_wakes_per_readiness': (wakes['poll_returns'] + signals + owned) / run['rounds'],
+            'wakes': wakes}
 
 
 def wake_bracket(args):
@@ -524,16 +528,19 @@ def wake_bracket(args):
     if sys.platform.startswith('linux'):
         with tempfile.TemporaryDirectory(prefix='wb', dir=args.work_dir) as tmp:
             data = Path(tmp) / 'bracket.data'
-            # sudo drops the environment: the traced probe runs with statistics off.
+            # sudo drops the environment: the traced probe runs with statistics
+            # off, and gets the libgo mode variables (GOF_POLL, GOF_IDLE_WAIT) back.
+            mode = [f'{k}={v}' for k, v in sorted(os.environ.items()) if k in ('GOF_POLL', 'GOF_IDLE_WAIT')]
             traced = subprocess.run(['sudo', '-n', 'perf', 'record', '-q', '-a', '--clockid', 'mono',
                                      '-e', 'sched:sched_wakeup', '--filter', 'comm == "gof-poll0" || comm == "gof-w0"',
-                                     '-o', str(data), '--', *command],
+                                     '-o', str(data), '--', 'env', *mode, *command],
                                     capture_output=True, text=True, check=True, timeout=timeout)
             traced = json.loads(traced.stdout)
             script = subprocess.run(['sudo', '-n', 'perf', 'script', '--ns', '-i', str(data)],
                                     capture_output=True, text=True, check=True, timeout=300).stdout
         tids = {t['tid']: t['comm'] for t in traced['threads'] if t['comm'] in ('gof-poll0', 'gof-w0')}
-        if len(tids) != 2:
+        # GOF_POLL=worker runs no poller thread; the worker must always be there.
+        if 'gof-w0' not in tids.values() or (os.environ.get('GOF_POLL') != 'worker' and len(tids) != 2):
             raise Failure(f'probe threads not found: {traced["threads"]}')
         result['kernel'] = bracket(traced['windows'], wakeup_events(script, tids), tids)
     return result
