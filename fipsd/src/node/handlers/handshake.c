@@ -807,14 +807,16 @@ void hs_carrier_lost(handlers *h, peer_rec *rec, bool orphaned)
  * ended. The event names an endpoint, not a connection: once the transport
  * holds a newer connection there it is stale, as for a leg
  * (hs_leg_transport_event, nostrc-dyelh), and the peer carries on over the new
- * one, as upstream's peers outlive their connections (nostrc-qi3vl). */
+ * one, as upstream's peers outlive their connections (nostrc-qi3vl).
+ * A replacement that is only dialing is not a live carrier: waiting for
+ * that dial can defer the loss until the dial times out and enters backoff. */
 static bool carrier_ended(handlers *h, const peer_rec *rec, fips_transport_id id, const fips_transport_addr *addr)
 {
     if (fipsd_peer_table_endpoint(h->peers->table, id, addr) != rec->peer) return false;
     fipsd_transport *t = hs_transport(h, id);
     if (!t || !t->ops->connection_state) return true;
     fipsd_transport_connection state = t->ops->connection_state(t, addr);
-    return state != FIPSD_TRANSPORT_CONN_CONNECTING && state != FIPSD_TRANSPORT_CONN_CONNECTED;
+    return state != FIPSD_TRANSPORT_CONN_CONNECTED;
 }
 /* A transport's DISCONNECTED at the endpoint `rec` sends on. Frames read
  * before the close may still be opening off the dispatcher, among them the
