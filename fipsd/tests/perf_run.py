@@ -55,7 +55,6 @@ def micro_run(build, iterations):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--build', type=Path, required=True)
-    p.add_argument('--legacy-c-identity', action='store_true')
     p.add_argument('--rust', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--work-dir', type=Path, required=True)
@@ -88,7 +87,10 @@ def main():
     for i in range(args.runs):
         print(f'micro run {i + 1}', file=sys.stderr, flush=True)
         result['micro_runs'].append(micro_run(args.build, args.iterations))
-    identity_args = ['--legacy-c-identity'] if args.legacy_c_identity else []
+    # The immutable comparison build predates fips.key. Use the same
+    # deterministic identities, encoded for that daemon's config contract.
+    baseline = json.loads(Path(__file__).with_name('perf_baseline.json').read_text())
+    identity_args = ['--legacy-c-identity'] if args.source_commit == baseline['reference_commit'] else []
     loopback = args.output.with_suffix('.loopback.json')
     subprocess.run([sys.executable, str(Path(__file__).with_name('perf_loopback.py')),
                     '--fipsd', str(args.build / 'fipsd/fipsd'), '--rust', str(args.rust.resolve(strict=True)),
