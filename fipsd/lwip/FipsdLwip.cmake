@@ -2,8 +2,8 @@
 # userspace TCP/IP stack for the embedded FIPS node (nostrc-n64iq.2; design
 # docs/designs/fips-embedded-ipv6-spike-2026-12-11.md). Carry the marked fipsd
 # changes forward when updating lwIP: the zero-length window test in tcp_in.c
-# (nostrc-0fqh4) and the timer start after accepted output in tcp_out.c
-# (nostrc-h3n5u.2). The configuration and port live next to this file:
+# (nostrc-0fqh4), the timer start after accepted output in tcp_out.c, and the
+# delayed ACK retry in tcp.c (nostrc-h3n5u.2). The port lives next to this file:
 #   port/fipsd_lwipopts.h    IPv6 + TCP only, raw API, NO_SYS=1
 #   port/arch/cc.h           compiler/platform glue
 #   port/fipsd_lwip_port.c   sys_now() and the random source lwIP asks its host for

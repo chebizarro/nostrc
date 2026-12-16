@@ -1497,8 +1497,9 @@ tcp_fasttmr_start:
       if (pcb->flags & TF_ACK_DELAY) {
         LWIP_DEBUGF(TCP_DEBUG, ("tcp_fasttmr: delayed ACK\n"));
         tcp_ack_now(pcb);
+        /* fipsd: tcp_output clears the ACK flags when it sends the ACK.
+         * A full packet pipe needs them for its writable retry. */
         tcp_output(pcb);
-        tcp_clear_flags(pcb, TF_ACK_DELAY | TF_ACK_NOW);
       }
       /* send pending FIN */
       if (pcb->flags & TF_CLOSEPEND) {

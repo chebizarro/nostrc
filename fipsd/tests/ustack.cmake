@@ -32,7 +32,7 @@ set_tests_properties(FipsdUstackOrphanTest FipsdUstackOrphanLoopbackTcpTest PROP
   LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
 # A full packet pipe is back-pressure, not loss (nostrc-rm89s): small pipes
 # and mailboxes, streams both ways.
-# Drive the netif refusal and slow timer directly, without a wall-clock race.
+# Drive the netif refusal and TCP timers directly, without a wall-clock race.
 fipsd_unit_test(fipsd_ustack_backpressure_timer_test test_ustack_backpressure_timer.c)
 target_link_libraries(fipsd_ustack_backpressure_timer_test PRIVATE fipsd_lwip)
 add_dependencies(fipsd_tests fipsd_ustack_backpressure_timer_test)
