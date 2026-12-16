@@ -185,6 +185,50 @@ def pool_wire(binary, timeout=False):
             os.close(replacement_write_fd)
 
 
+def stale_disconnect_wire(binary):
+    """nostrc-9wn25: drop the first connection at its REQ. The replacement
+    answers EOSE and then a live event, which the driver holds its main loop
+    for, so the queued disconnect notifications run after readiness."""
+    state = {'connections': 0}
+    event_read_fd, event_write_fd = os.pipe()
+    live = []
+
+    def opened(relay):
+        state['connections'] += 1
+
+    def handler(relay, frame):
+        if frame[0] != 'REQ':
+            return
+        assert frame[2]['#p'] == ['a' * 64]
+        assert frame[2]['since'] == 313131
+        if state['connections'] == 1:
+            relay.sock.shutdown(socket.SHUT_RDWR)  # drop before EOSE
+            return
+        if not live:
+            assert select.select([event_read_fd], [], [], 10)[0], 'driver sent no live event'
+            line = b''
+            while not line.endswith(b'\n'):
+                chunk = os.read(event_read_fd, 4096)
+                assert chunk, 'driver closed the live event pipe early'
+                line += chunk
+            live.append(json.loads(line))
+        relay.send(['EOSE', frame[1]])
+        relay.send(['EVENT', frame[1], live[0]])
+
+    relay = Relay(handler, opened)
+    try:
+        result = subprocess.run([binary, '--wire-stale-disconnect', relay.url, str(event_write_fd)],
+                                capture_output=True, text=True, timeout=40,
+                                pass_fds=(event_write_fd,))
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert state['connections'] >= 2, state
+        print(result.stdout.strip())
+    finally:
+        os.close(event_read_fd)
+        os.close(event_write_fd)
+        relay.close()
+
+
 def bootstrap_wire(binary, mode):
     events = []
     auth_ids = []
@@ -343,6 +387,7 @@ if __name__ == '__main__':
     pool_wire(sys.argv[1])
     pool_wire(sys.argv[1], timeout=True)
     reconnect_wire(sys.argv[1])
+    stale_disconnect_wire(sys.argv[1])
     for mode in ('reject', 'silent', 'auth', 'auth-rotate'):
         bootstrap_wire(sys.argv[1], mode)
     cli_wire(sys.argv[2])
