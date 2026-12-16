@@ -41,7 +41,9 @@ function(fipsd_add_lwip_library name)
   set_target_properties(${name} PROPERTIES
     C_STANDARD 11 C_EXTENSIONS YES POSITION_INDEPENDENT_CODE ON)
   # Upstream code, built with its own defaults rather than nostrc's warning set.
-  target_compile_options(${name} PRIVATE -w)
+  # ip_data has a tentative definition; emit it in BSS so archive indexes
+  # and relocatable links can find the defining member.
+  target_compile_options(${name} PRIVATE -w -fno-common)
   target_link_libraries(${name} PRIVATE PkgConfig::FIPSD_SODIUM)
 endfunction()
 
