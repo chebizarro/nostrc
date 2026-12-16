@@ -758,6 +758,7 @@ jobs:
           RUST_COMMIT: ${{ steps.pin.outputs.pin }}
         run: |
           python3 fipsd/tests/perf_run.py --build "$PWD/perf-reference/build-bench" \
+            --legacy-c-identity \
             --rust "${{ runner.temp }}/fips-rust-target/release/fips" \
             --source-commit "$BASELINE_COMMIT" --rust-commit "$RUST_COMMIT" \
             --output "$PWD/bench-results/reference.json" \

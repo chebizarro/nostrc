@@ -297,8 +297,13 @@ def run_pair(args, roles, root):
                 port = reserve_port(socket.AF_INET)
             config = root / f'{i}.yaml'
             secret = str(i + 1) * 64
-            config = fixture_key_config(config, secret)
             identity = 'persistent: true'
+            if role == 'c' and getattr(args, 'legacy_c_identity', False):
+                # Only the immutable reference uses inline fixture keys.
+                config.touch(mode=0o600, exist_ok=False)
+                identity += f", nsec: '{secret}'"
+            else:
+                config = fixture_key_config(config, secret)
             config.write_text(f"""node:
   identity: {{{identity}}}
   control: {{enabled: true, socket_path: '{ctl}'}}
@@ -549,6 +554,8 @@ def wake_bracket(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--fipsd')
+    p.add_argument('--legacy-c-identity', action='store_true',
+                   help='use inline fixture keys for the pre-key-file C reference only')
     p.add_argument('--fipsctl', help='Capture each node with a profiling-enabled fipsctl')
     p.add_argument('--profile-dir', type=Path, help='Capture sink (non-root; root uses /var/log/fips)')
     p.add_argument('--rust', default=os.environ.get('FIPSD_UDP_INTEROP_RUST_BINARY', ''))
