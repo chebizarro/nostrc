@@ -49,8 +49,11 @@ a vendor update must reconcile or retire the affected patch, not disable it.
 - **0010:** load tag-index note keys with `memcpy` when rebuilding reaction,
   reply and repost metadata, just as in the tag-query path.
 
-- **0011:** free transferred note metadata after the writer has consumed it.
-  A failed enqueue retains caller ownership.
+- **0011 (retired, nostrc-364y9):** freed transferred note metadata after the
+  writer consumed it (nostrc-q8d07). Upstream nostrdb 2c6d21c, included since the
+  `12398c260ec0` pin, frees `note_meta.metadata` in the writer's post-commit
+  cleanup loop, so the patch applied by offset and freed it twice. Upstream now
+  owns the release; a failed enqueue still leaves the caller to free it.
 
 - **0012:** clone finalized empty filters without NULL arithmetic or zero-length
   copies from NULL, and check allocation before deriving buffer pointers.
