@@ -11,7 +11,7 @@
  * - Statistics tracking
  */
 
-#include "../../libnostr/tests/test_mode_env.h"
+#include "nostrc-test-mode-env.h"
 #include "nostr/testing/mock_relay.h"
 #include "nostr-relay.h"
 #include "nostr-subscription.h"

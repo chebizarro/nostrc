@@ -19,7 +19,7 @@
  *      cleanly within the caller-supplied deadline.
  */
 
-#include "../../libnostr/tests/test_socket.h"
+#include "nostrc-test-socket.h"
 #include "nostr/testing/mock_relay_server.h"
 #include "nostr/nip46/nip46_client.h"
 #include "nostr/nip46/nip46_bunker.h"

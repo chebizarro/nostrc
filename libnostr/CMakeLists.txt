@@ -345,6 +345,19 @@ endif()
 # -----------------------------------------------------------------------------
 option(LIBNOSTR_BUILD_TESTS "Build libnostr unit tests" ON)
 if(BUILD_TESTING OR LIBNOSTR_BUILD_TESTS)
+  set_property(SOURCE
+    tests/test_connection_teardown_stress.c
+    tests/test_metrics_concurrent.c
+    tests/test_misc_audit.c
+    tests/test_networking_audit.c
+    tests/test_reconnect_same_second.c
+    tests/test_relay_auth.c
+    tests/test_relay_teardown_leaks.c
+    tests/test_simplepool_drain.c
+    tests/test_subscription_dispatch.c
+    tests/test_subscription_enqueue.c
+    tests/test_subscription_initialization.c
+    APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../tests/common")
   set(_nostr_internal_test_lib nostr)
   if(BUILD_SHARED_LIBS)
     # Private hooks are not a DLL ABI. These white-box tests use an uninstalled

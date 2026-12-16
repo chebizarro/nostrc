@@ -147,7 +147,10 @@ endif()
 
 if(APPLE)
   set(_list "${_dir}/fipsnode-static-exports.txt")
-  list(TRANSFORM _keep PREPEND "_" OUTPUT_VARIABLE _names)
+  # Mach-O emits the ASan guard as a private external common symbol.
+  # Leave it tentative so the final link coalesces it with the host guard;
+  # listing a private external as an export is rejected by Apple ld.
+  list(TRANSFORM EXPORTS PREPEND "_" OUTPUT_VARIABLE _names)
   list(JOIN _names "\n" _body)
   file(WRITE "${_list}" "${_body}\n")
   set(_arch "")
@@ -173,7 +176,10 @@ else()
   list(JOIN _keep "\n" _body)
   file(WRITE "${_list}" "${_body}\n")
   run("${LINKER}" -r -o "${OBJECT}" ${INPUTS} --start-group ${ARCHIVES} --end-group)
-  run("${OBJCOPY}" "--keep-global-symbols=${_list}" "${OBJECT}")
+  # The group selection inside this private link is final. A host can link
+  # the same dependency archives, but its COMDATs must not discard this
+  # object's now-local definitions (including compiler-generated .str groups).
+  run("${OBJCOPY}" --remove-section=.group "--keep-global-symbols=${_list}" "${OBJECT}")
 endif()
 # Nothing of the node itself may be left for the host to define: every
 # fipsd, libgo, lwIP and libfips-core symbol must come from inside.

@@ -5,7 +5,7 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
-#include "test_mode_env.h"
+#include "nostrc-test-mode-env.h"
 #include "nostr-subscription.h"
 #include "subscription-private.h"
 

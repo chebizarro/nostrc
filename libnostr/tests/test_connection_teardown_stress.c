@@ -22,7 +22,7 @@
  * lws_service_loop (10 of 10 runs on the Linux gate image); without the fill
  * the stale node survives until its memory is reused, which is the hosted
  * __lws_sul_insert crash. Bounded: every wait has a deadline. */
-#include "test_socket.h"
+#include "nostrc-test-socket.h"
 
 #ifndef _WIN32
 #include <poll.h>

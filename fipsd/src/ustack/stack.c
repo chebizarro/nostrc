@@ -1499,7 +1499,7 @@ static void stack_fiber(void *arg)
         in_timers = true;
         sys_check_timeouts();
         in_timers = false;
-        GoChannel *ticks = atomic_load_explicit(&g_ticks, memory_order_relaxed);
+        GoChannel *ticks = atomic_load_explicit(&g_ticks, memory_order_acquire);
         if (ticks && tcp_ticks != st->ticks_seen) { st->ticks_seen = tcp_ticks; (void)go_channel_try_send(ticks, st); }
         syn_backoff();
         for (size_t k = 0; k < st->npipes; ++k) if (st->pipes[k].up) expire_held(&st->pipes[k]);

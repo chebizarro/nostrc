@@ -2,7 +2,7 @@
 #include "metrics-private.h"
 
 #include <assert.h>
-#include "test_mode_env.h"
+#include "nostrc-test-mode-env.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>

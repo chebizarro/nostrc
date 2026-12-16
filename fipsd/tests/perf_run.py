@@ -87,13 +87,17 @@ def main():
     for i in range(args.runs):
         print(f'micro run {i + 1}', file=sys.stderr, flush=True)
         result['micro_runs'].append(micro_run(args.build, args.iterations))
+    # The immutable comparison build predates fips.key. Use the same
+    # deterministic identities, encoded for that daemon's config contract.
+    baseline = json.loads(Path(__file__).with_name('perf_baseline.json').read_text())
+    identity_args = ['--legacy-c-identity'] if args.source_commit == baseline['reference_commit'] else []
     loopback = args.output.with_suffix('.loopback.json')
     subprocess.run([sys.executable, str(Path(__file__).with_name('perf_loopback.py')),
                     '--fipsd', str(args.build / 'fipsd/fipsd'), '--rust', str(args.rust.resolve(strict=True)),
                     '--native-tool', str(args.build / 'fipsd/tests/fipsd_perf_native'),
                     '--output', str(loopback), '--work-dir', str(args.work_dir.resolve()),
                     '--runs', str(args.runs), '--seconds', str(args.seconds),
-                    '--latency-samples', str(args.latency_samples)], check=True)
+                    '--latency-samples', str(args.latency_samples), *identity_args], check=True)
     result['loopback'] = json.loads(loopback.read_text())
     if args.paced or args.paced_rate is not None:
         paced = args.output.with_suffix('.paced.json')
@@ -102,7 +106,7 @@ def main():
                         '--fipsd', str(args.build / 'fipsd/fipsd'), '--rust', str(args.rust.resolve(strict=True)),
                         '--native-tool', str(args.build / 'fipsd/tests/fipsd_perf_native'),
                         '--output', str(paced), '--work-dir', str(args.work_dir.resolve()),
-                        '--runs', str(args.runs), '--latency-samples', str(args.latency_samples), *paced_mode,
+                        '--runs', str(args.runs), '--latency-samples', str(args.latency_samples), *paced_mode, *identity_args,
                         '--paced-seconds', str(args.paced_seconds), '--loss-threshold', str(args.loss_threshold),
                         '--paced-resolution', str(args.paced_resolution),
                         '--paced-max-mbps', str(args.paced_max_mbps)], check=True)

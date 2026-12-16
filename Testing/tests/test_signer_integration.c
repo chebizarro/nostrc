@@ -7,7 +7,7 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include "../../libnostr/tests/test_mode_env.h"
+#include "nostrc-test-mode-env.h"
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>

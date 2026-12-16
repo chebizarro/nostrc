@@ -213,7 +213,7 @@ class RelayJsonDependencyEdges(Project):
         self.assertIn('#include "relay_ingress.h"', (ROOT / self.edges[2][3]).read_text())
         libraries = ["add_library(nostr INTERFACE)", "add_library(libnostr INTERFACE)"]
         libraries += [f"add_library({name} INTERFACE IMPORTED)" for name in
-                      ("OpenSSL::SSL", "OpenSSL::Crypto", "Threads::Threads", "nostrdb_storage")]
+                      ("OpenSSL::SSL", "OpenSSL::Crypto", "PkgConfig::SECP256K1", "Threads::Threads", "nostrdb_storage")]
         (self.root / "libjson/src").mkdir(parents=True)
         (self.root / "libjson/CMakeLists.txt").write_text(json_target + "\n")
         relay_dir = self.root / "apps/relayd"

@@ -944,6 +944,12 @@ if(NOT WIN32)
     list(SUBLIST _pair 1 -1 _args)
     add_test(NAME GoFiberOwnedPoll${_name}Test COMMAND gof_test_owned_poll ${_args})
     set_tests_properties(GoFiberOwnedPoll${_name}Test PROPERTIES TIMEOUT 60)
+    if(_name STREQUAL "StarveW4")
+      # This scenario occupies four busy worker threads while measuring a
+      # per-readiness wall-time bound. Don't run another CTest workload on
+      # the same runner (notably the owned-poll idle case's busy writer).
+      set_tests_properties(GoFiberOwnedPoll${_name}Test PROPERTIES RUN_SERIAL TRUE)
+    endif()
     if(COMMAND nostrc_describe_test)
       nostrc_describe_test(GoFiberOwnedPoll${_name}Test OWNER libgo TARGETS gof_test_owned_poll)
     endif()

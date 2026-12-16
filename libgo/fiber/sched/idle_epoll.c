@@ -19,7 +19,7 @@
 #include "sched.h"
 
 #if defined(__linux__)
-#include "../io/netpoll.h"
+#include "io/netpoll.h"
 #include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>

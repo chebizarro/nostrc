@@ -32,6 +32,14 @@ set_tests_properties(FipsdUstackOrphanTest FipsdUstackOrphanLoopbackTcpTest PROP
   LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
 # A full packet pipe is back-pressure, not loss (nostrc-rm89s): small pipes
 # and mailboxes, streams both ways.
+# Drive the netif refusal and TCP timers directly, without a wall-clock race.
+fipsd_unit_test(fipsd_ustack_backpressure_timer_test test_ustack_backpressure_timer.c)
+target_link_libraries(fipsd_ustack_backpressure_timer_test PRIVATE fipsd_lwip)
+add_dependencies(fipsd_tests fipsd_ustack_backpressure_timer_test)
+add_test(NAME FipsdUstackBackpressureTimerTest COMMAND fipsd_ustack_backpressure_timer_test)
+set_tests_properties(FipsdUstackBackpressureTimerTest PROPERTIES LABELS "fips;ipv6;ustack")
+nostrc_describe_test(FipsdUstackBackpressureTimerTest OWNER fipsd TARGETS fipsd_ustack_backpressure_timer_test)
+
 fipsd_unit_test(fipsd_ustack_backpressure_test test_ustack_backpressure.c)
 target_link_libraries(fipsd_ustack_backpressure_test PRIVATE Threads::Threads)
 add_dependencies(fipsd_tests fipsd_ustack_backpressure_test)
@@ -93,6 +101,7 @@ set_tests_properties(FipsdUstackRackTlpTest PROPERTIES TIMEOUT 300
 # A connect outlasts a path that comes up late: the SYN backs off as a
 # kernel's does (nostrc-zfm86).
 fipsd_unit_test(fipsd_ustack_syn_backoff_test test_ustack_syn_backoff.c)
+target_link_libraries(fipsd_ustack_syn_backoff_test PRIVATE fipsd_lwip)
 target_link_libraries(fipsd_ustack_syn_backoff_test PRIVATE Threads::Threads)
 add_dependencies(fipsd_tests fipsd_ustack_syn_backoff_test)
 add_test(NAME FipsdUstackSynBackoffTest COMMAND fipsd_ustack_syn_backoff_test)

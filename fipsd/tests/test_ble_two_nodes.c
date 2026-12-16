@@ -150,8 +150,10 @@ static void await_set_at(test_node *n, expect *want, size_t count, int line)
 }
 static void links_up(test_node *a, test_node *b)
 {
-    fipsd_node_notice *e = nt_await(a, FIPSD_NOTICE_LINK_UP, &b->identity.node_addr, NT_WAIT_MS); assert(e); free(e);
-    e = nt_await(b, FIPSD_NOTICE_LINK_UP, &a->identity.node_addr, NT_WAIT_MS); assert(e); free(e);
+    expect a_up = {.kind = FIPSD_NOTICE_LINK_UP, .peer = &b->identity.node_addr};
+    expect b_up = {.kind = FIPSD_NOTICE_LINK_UP, .peer = &a->identity.node_addr};
+    await_set(a, &a_up, 1); free(a_up.notice);
+    await_set(b, &b_up, 1); free(b_up.notice);
 }
 static void links_down(test_node *a, test_node *b)
 {

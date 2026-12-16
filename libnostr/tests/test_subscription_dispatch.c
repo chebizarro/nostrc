@@ -28,7 +28,7 @@
 #define LWS_PROTOCOL_LIST_TERM { .name = NULL, .callback = NULL }
 #endif
 
-#include "test_mode_env.h"
+#include "nostrc-test-mode-env.h"
 #include "error.h"
 #include "go.h"
 #include "json.h"

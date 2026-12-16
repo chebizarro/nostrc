@@ -1,5 +1,5 @@
-#ifndef LIBNOSTR_TEST_MODE_ENV_H
-#define LIBNOSTR_TEST_MODE_ENV_H
+#ifndef NOSTRC_TEST_MODE_ENV_H
+#define NOSTRC_TEST_MODE_ENV_H
 
 #include <stdbool.h>
 #include <stdlib.h>

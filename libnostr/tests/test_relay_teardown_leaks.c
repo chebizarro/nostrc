@@ -48,8 +48,8 @@
  * Leaks themselves are visible to LeakSanitizer only (the Linux ASAN build:
  * groundhog-ci.yml's groundhog-sanitizers job runs this test); without it the
  * counters and white-box checks still pin the order and the release. */
-#include "test_socket.h"
-#include "test_mode_env.h"
+#include "nostrc-test-socket.h"
+#include "nostrc-test-mode-env.h"
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>

@@ -1,5 +1,5 @@
-#ifndef LIBNOSTR_TEST_SOCKET_H
-#define LIBNOSTR_TEST_SOCKET_H
+#ifndef NOSTRC_TEST_SOCKET_H
+#define NOSTRC_TEST_SOCKET_H
 
 #ifdef _WIN32
 #include <winsock2.h>

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "nostrc-test-vault.h"
-#include "../../libnostr/tests/test_socket.h"
+#include "nostrc-test-socket.h"
 
 #include <pthread.h>
 #ifndef _WIN32

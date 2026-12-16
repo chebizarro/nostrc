@@ -10,7 +10,7 @@
  *  - the frame is a heartbeat: the carrier loss takes effect once it opened;
  *  - the transport already holds a newer connection at the address: the event
  *    is stale and the peer carries on (an event names an endpoint, not a
- *    connection);
+ *    connection); a dial in progress does not replace the old carrier;
  *  - no open in flight: the loss takes effect at once, as before. */
 #include "handshake_fixture.h"
 #include <stdatomic.h>
@@ -120,6 +120,12 @@ int main(void)
     state = FIPSD_TRANSPORT_CONN_NONE;
     hf_call(&f, deliver_end, NULL);
     expect_removed(&f, FIPS_REKEY_CLOSE_LinkDead, FIPS_FMP_TransportFailure, "the end with no open in flight");
+    hf_destroy(&f);
+
+    establish(&f);
+    frame_then_end(&f, &heartbeat, 1, FIPSD_TRANSPORT_CONN_CONNECTING);
+    expect_removed(&f, FIPS_REKEY_CLOSE_LinkDead, FIPS_FMP_TransportFailure,
+        "the established carrier ended while its replacement was still dialing");
     hf_destroy(&f);
 
     puts("carrier closed: a Disconnect read before the end takes effect; the end waits for opens and ignores a replaced connection: ok");
