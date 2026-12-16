@@ -270,14 +270,23 @@ static void command_free(handler_command *c)
 {
     if (c->params) json_decref(c->params);
     ticket_unref(c->ticket);
+    if (c->idle_reply.channel) go_channel_unref(c->idle_reply.channel);
+    free(c->idle_reply.message);
     if (c->len) hs_wipe(NULL, FIPSD_WIPE_COMMAND, c->payload, c->len);
     free(c);
+}
+static void traversal_idle_reply(handler_command *c, bool idle)
+{
+    fipsd_node_idle_reply *r = &c->idle_reply;
+    r->resolve(r->message, idle);
+    if (go_channel_try_send(r->channel, r->message) == 0) r->message = NULL;
 }
 /* A queued command that will never execute (node not running or destroyed):
  * wake a still-waiting fiber with no reply before releasing the command. */
 static void command_discard(handler_command *c)
 {
     if (c->ticket && ticket_leave_pending(c->ticket, TICKET_DROPPED)) ticket_resolve(c->ticket, NULL);
+    if (c->idle_reply.channel) traversal_idle_reply(c, false);
     command_free(c);
 }
 
@@ -513,6 +522,9 @@ static bool poll(void *user, fips_instant now)
         h->dataplane->needs_publish = true;
     return hs_poll(h, now) && fipsd_dp_publish(h);
 }
+#ifdef FIPSD_TEST_HOOKS
+void (*fipsd_test_traversal_idle_hook)(fipsd_node_handlers *);
+#endif
 static bool on_command(void *user, void *message)
 {
     handlers *h = user;
@@ -561,7 +573,18 @@ static bool on_command(void *user, void *message)
         break;
     }
     case HCMD_TRAVERSAL_IDLE:
-        ticket_resolve(c->ticket, json_boolean(hs_peering_traversal_idle(h, &c->identity, c->idle.idle ? &c->idle : NULL)));
+#ifdef FIPSD_TEST_HOOKS
+        if (fipsd_test_traversal_idle_hook) fipsd_test_traversal_idle_hook(h);
+#endif
+        if (!go_channel_is_closed(c->idle_reply.channel))
+            traversal_idle_reply(c, hs_peering_traversal_idle(h, &c->identity, c->idle.idle ? &c->idle : NULL));
+        break;
+    case HCMD_TRAVERSAL_HANDOFF:
+        if (!go_channel_is_closed(c->idle_reply.channel)) {
+            (void)fipsd_identity_cache_put(&h->identities, c->identity, hs_wall_ms(h));
+            (void)hs_dial_from(h, &c->identity, c->transport, &c->addr, false, FIPSD_DIAL_ADDRESSED);
+            traversal_idle_reply(c, hs_peering_traversal_idle(h, &c->identity, c->idle.idle ? &c->idle : NULL));
+        }
         break;
     }
     /* Originated datagrams change counters only; those are published from the
@@ -749,18 +772,30 @@ int fipsd_node_handlers_peer_connect(fipsd_node_handlers *h, const char *npub, c
     return 0;
 }
 
-bool fipsd_node_handlers_traversal_idle(fipsd_node_handlers *h, const fips_peer_identity *peer,
-    const fipsd_node_idle_watch *watch, GoChannel *cancel)
+static bool traversal_enqueue(handlers *h, handler_command *c, const fips_peer_identity *peer,
+                              const fipsd_node_idle_watch *watch, fipsd_node_idle_reply reply)
 {
-    handler_command *c = command_new(HCMD_TRAVERSAL_IDLE, 0);
     if (!c) return false;
-    hs_control_ticket *t = ticket_new();
-    if (!t) { command_free(c); return false; }
-    c->identity = *peer; c->ticket = t;
+    c->identity = *peer;
     if (watch) c->idle = *watch;
-    if (enqueue(h, c)) { ticket_unref(t); return false; }
-    json_t *reply = ticket_wait(t, 0, cancel);
-    bool idle = json_is_true(reply);
-    json_decref(reply);
-    return idle;
+    c->idle_reply = reply;
+    go_channel_ref(reply.channel);
+    if (go_channel_try_send(h->commands, c) == 0) return true;
+    c->idle_reply.message = NULL; /* The caller still owns it. */
+    command_free(c);
+    return false;
+}
+bool fipsd_node_handlers_traversal_idle(fipsd_node_handlers *h, const fips_peer_identity *peer,
+    const fipsd_node_idle_watch *watch, fipsd_node_idle_reply reply)
+{
+    return traversal_enqueue(h, command_new(HCMD_TRAVERSAL_IDLE, 0), peer, watch, reply);
+}
+bool fipsd_node_handlers_traversal_handoff(fipsd_node_handlers *h, const fips_peer_identity *peer,
+    fips_transport_id transport, const fips_transport_addr *addr,
+    const fipsd_node_idle_watch *watch, fipsd_node_idle_reply reply)
+{
+    handler_command *c = command_new(HCMD_TRAVERSAL_HANDOFF, 0);
+    if (!c) return false;
+    c->transport = transport; c->addr = *addr;
+    return traversal_enqueue(h, c, peer, watch, reply);
 }

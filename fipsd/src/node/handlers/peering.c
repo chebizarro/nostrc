@@ -456,6 +456,13 @@ bool hs_peering_traversal_idle(handlers *h, const fips_peer_identity *peer, cons
         FIPSD_WARN(HMOD, "traversal idle watch table full; a declined advert waits for its next delivery");
         return false;
     }
+    /* An older CONNECT can be rechecked after a more recent advert or handoff
+     * has already armed the watch. Keep the newest advert's event id, but
+     * still count a failure if this was a handed-off IK leg. */
+    if (slot->used && slot->watch.order > watch->order) {
+        slot->watch.handed_off |= watch->handed_off;
+        return false;
+    }
     bool handed_off = slot->used && slot->watch.handed_off;
     if (!slot->used) ++p->idle_used;
     *slot = (struct hs_idle_watch){.used = true, .peer = *peer, .watch = *watch};

@@ -71,7 +71,8 @@ typedef struct {
  * Resolver functions (if injected) must live through their return. */
 bool fipsd_nostr_open_hostname(const char *, int family, int socktype, uint64_t deadline_ms,
     const fipsd_nostr_resolver *, fips_transport_addr *);
-bool fipsd_nostr_node_driver_established(fipsd_nostr_node_driver *, const fipsd_established_traversal *);
+bool fipsd_nostr_node_driver_established(fipsd_nostr_node_driver *, const fipsd_established_traversal *,
+    const fipsd_node_idle_watch *, fipsd_node_idle_reply);
 fipsd_rendezvous_driver fipsd_nostr_node_driver_init(fipsd_nostr_node_driver *, const fipsd_node_context *,
     fipsd_node_handlers *, const fipsd_transport_registry *);
 #endif
