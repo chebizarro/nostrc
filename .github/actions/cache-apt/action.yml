@@ -31,6 +31,9 @@ runs:
         "${root[@]}" install -m 755 "$source_root/scripts/ci-apt-get.sh" /usr/local/bin/apt-get
         test "$(command -v apt-get)" = /usr/local/bin/apt-get
         "${root[@]}" sh -c 'test "$(command -v apt-get)" = /usr/local/bin/apt-get'
+        # Before any apt consumer: drop only the image's unused, intermittently
+        # 403ing packages.microsoft.com source; Ubuntu indexes stay mandatory.
+        "${root[@]}" bash "$source_root/scripts/ci-apt-disable-unused-sources.sh"
         printf '%s\n' \
           'Dir::Cache::archives "/var/cache/nostrc-apt/archives";' \
           'APT::Keep-Downloaded-Packages "true";' \
@@ -45,6 +48,7 @@ runs:
         # Hash source bytes even for the pre-git bootstrap checkout.
         files=("$source_root"/.github/workflows/*.yml
                "$ACTION_PATH/action.yml" "$source_root/scripts/ci-apt-get.sh"
+               "$source_root/scripts/ci-apt-disable-unused-sources.sh"
                "$source_root/scripts/linux-ci.Dockerfile"
                "$source_root"/scripts/ci/*.sh)
         for dir in "$source_root/packaging" "$source_root/debian"; do
