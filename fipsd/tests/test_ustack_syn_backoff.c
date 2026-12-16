@@ -6,9 +6,8 @@
  * minutes. Two in-process nodes (ustack_harness.h); the drop seam loses
  * every SYN A sends during the first PATH_DOWN_MS of a connect with no
  * timeout of its own. The connect must succeed, after the path came up,
- * with the gap before each resent SYN at least double the one before (the
- * stack's timers tick every 500 ms, so a gap is within half a second of its
- * RTO). Then a stream moves, its RTO back at lwIP's estimate, not the
+ * with the backoff measured in lwIP slow ticks, not host scheduling time.
+ * Then a stream moves, its RTO back at lwIP's estimate, not the
  * SYN's backed-off one: a lost data segment is resent within RTO_BOUND_S.
  * Every wait is bounded (ustack_app.h, lwIP's SYN retries). */
 #define _POSIX_C_SOURCE 200809L
@@ -16,10 +15,11 @@
 #include "ustack_harness.h"
 #include "ustack/internal.h"   /* ustack_test_drop_out */
 #include <time.h>
+#include "lwip/priv/tcp_priv.h" /* tcp_ticks on the stack fiber */
 
 #define PATH_DOWN_MS 10000u     /* past the old 6.75 s, before the backed-off SYN at about 15 s */
 #define MAX_SYNS 8u
-#define RTO_BOUND_S 2.5         /* lwIP's initial RTO is 1 s (two 500 ms ticks); the SYN's last was 16 s */
+#define RTO_BOUND_TICKS 5u      /* 2.5 s in lwIP slow ticks; initial data RTO is two ticks */
 
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
@@ -30,8 +30,9 @@ typedef struct path {
     _Atomic bool on, lose_data;
     /* the stack fiber's; read by the test after the connect */
     double syn_at[MAX_SYNS];
+    uint32_t syn_ticks[MAX_SYNS];
     _Atomic unsigned syns, dropped;
-    uint32_t lost_seq; double lost_at, resent_at;
+    uint32_t lost_seq, lost_tick, resent_tick; double lost_at, resent_at;
     _Atomic unsigned lost, resent;
 } path;
 static path x;
@@ -46,7 +47,7 @@ static bool seam(void *user, uint8_t *p, size_t len, bool retransmission)
     double now = now_s();
     if ((tcp[13] & 0x12) == 0x02) {   /* A's SYN */
         unsigned n = atomic_load(&q->syns);
-        if (n < MAX_SYNS) q->syn_at[n] = now;
+        if (n < MAX_SYNS) { q->syn_at[n] = now; q->syn_ticks[n] = tcp_ticks; }
         atomic_store(&q->syns, n + 1);
         if (now - q->t0 >= PATH_DOWN_MS / 1000.0) return false;
         atomic_fetch_add(&q->dropped, 1);
@@ -54,8 +55,8 @@ static bool seam(void *user, uint8_t *p, size_t len, bool retransmission)
     }
     if (!data || !atomic_load(&q->lose_data)) return false;
     uint32_t seq = be32(tcp + 4);
-    if (!atomic_load(&q->lost)) { q->lost_seq = seq; q->lost_at = now; atomic_store(&q->lost, 1); return true; }
-    if (seq == q->lost_seq && !atomic_load(&q->resent)) { q->resent_at = now; atomic_store(&q->resent, 1); }
+    if (!atomic_load(&q->lost)) { q->lost_seq = seq; q->lost_at = now; q->lost_tick = tcp_ticks; atomic_store(&q->lost, 1); return true; }
+    if (seq == q->lost_seq && !atomic_load(&q->resent)) { q->resent_at = now; q->resent_tick = tcp_ticks; atomic_store(&q->resent, 1); }
     return false;
 }
 
@@ -85,8 +86,10 @@ int main(void)
     CHECK(c != GOF_INVALID_SOCKET);                     /* not ETIMEDOUT at about 6.75 s */
     CHECK(took >= PATH_DOWN_MS / 1000.0);
     CHECK(atomic_load(&x.dropped) >= 4 && syns == atomic_load(&x.dropped) + 1 && syns <= MAX_SYNS);
-    for (unsigned i = 2; i < syns; ++i)                 /* each resend waits at least twice as long, give or take a tick */
-        CHECK(x.syn_at[i] - x.syn_at[i - 1] >= 2.0 * (x.syn_at[i - 1] - x.syn_at[i - 2]) - 0.5);
+    for (unsigned i = 1; i < syns; ++i) {
+        uint32_t ticks = x.syn_ticks[i] - x.syn_ticks[i - 1];
+        CHECK(ticks == (uint32_t)(LWIP_TCP_RTO_TIME / TCP_SLOW_INTERVAL) << (i - 1));
+    }
     gof_socket_t s = fipsd_ustack_accept(l, NULL, WAIT_MS); CHECK(s != GOF_INVALID_SOCKET);
     bound(c); bound(s);
 
@@ -103,7 +106,7 @@ int main(void)
     printf("data segment lost, resent %.2f s later; RTOs %llu\n",
            atomic_load(&x.resent) ? x.resent_at - x.lost_at : -1.0, (unsigned long long)(k1.rtos - k0.rtos));
     CHECK(atomic_load(&x.lost) == 1 && atomic_load(&x.resent) == 1);
-    CHECK(x.resent_at - x.lost_at < RTO_BOUND_S);
+    CHECK(x.resent_tick - x.lost_tick <= RTO_BOUND_TICKS);
     atomic_store(&x.on, false);
     ustack_test_drop_out(NULL, NULL);
     CHECK(app_close(c) == 0 && app_close(s) == 0);

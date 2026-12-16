@@ -7,6 +7,9 @@
  * resends go-back-N and collapses cwnd on a segment that was delivered.
  *
  * Two in-process nodes (ustack_harness.h), one connection, A sending to B.
+ * Cross-wire the real packet pipes at the output seam for the measured
+ * flight: the case is an ACK already queued, not a mesh worker scheduled
+ * too late to deliver one before the loss timer.
  * The seam ustack_test_mute_in leaves A's pipe out of the stack fiber's wait
  * for good: every turn chooses another case (B's packets, a message, a timer)
  * before it, the worst order the wait could take. A sends one segment, B
@@ -27,6 +30,31 @@
 #define TICKS 8u                 /* lwIP slow timer ticks with the ACKs queued: 4 s, past any RTO here */
 
 static const uint32_t seed = 73;
+static _Atomic bool cross_wire;
+static _Atomic unsigned queued_acks;
+
+static bool local_wire(void *arg, uint8_t *bytes, size_t len, bool retransmit)
+{
+    (void)retransmit;
+    world *w = arg;
+    if (!atomic_load(&cross_wire) || len < 60 || bytes[6] != 6) return false;
+    fipsd_ipv6_pipe *dst;
+    if (!memcmp(bytes + 8, w->a.our.bytes, 16) && !memcmp(bytes + 24, w->b.our.bytes, 16))
+        dst = w->b.pipe;
+    else if (!memcmp(bytes + 8, w->b.our.bytes, 16) && !memcmp(bytes + 24, w->a.our.bytes, 16))
+        dst = w->a.pipe;
+    else
+        return false;
+    fipsd_ipv6_packet *packet = malloc(sizeof(*packet) + len);
+    CHECK(packet);
+    packet->len = len;
+    memcpy(packet->bytes, bytes, len);
+    /* The stack is the receiver as well: fail, never park, on a full pipe. */
+    CHECK(go_channel_try_send(fipsd_ipv6_pipe_inbound(dst), packet) == 0);
+    if (dst == w->a.pipe && bytes[53] == 0x10 && len == 40u + 4u * (bytes[52] >> 4))
+        atomic_fetch_add(&queued_acks, 1);
+    return true;
+}
 static void read_exact(gof_socket_t fd, size_t from, size_t bytes)
 {
     uint8_t buf[16384];
@@ -66,6 +94,7 @@ int main(void)
     app_watch_sigpipe();
     world w;
     world_init(&w, NULL);
+    ustack_test_drop_out(local_wire, &w);
     world_up(&w);
     fipsd_ustack *st = w.st;
     fipsd_ustack_listener *l = fipsd_ustack_listen(st, &w.b.our, 0); CHECK(l);
@@ -91,6 +120,7 @@ int main(void)
     GoChannel *ticks = go_channel_create(64); CHECK(ticks);
     ustack_test_watch_ticks(ticks);
     ustack_test_mute_in(w.a.pipe);
+    atomic_store(&cross_wire, true);
     fipsd_ustack_counters k0 = fipsd_ustack_counters_read(st);
     send_exact(c, WARM_BYTES, SEND_BYTES);
     read_exact(s, WARM_BYTES, SEND_BYTES);       /* B has it all; its ACKs head for A's pipe */
@@ -103,6 +133,7 @@ int main(void)
            (unsigned long long)(k1.retransmits - k0.retransmits), (unsigned long long)(k1.rtos - k0.rtos),
            (unsigned long long)(k1.tlps - k0.tlps), (unsigned long long)(k1.partial_acks - k0.partial_acks),
            go_channel_has_data(fipsd_ipv6_pipe_inbound(w.a.pipe)) ? "still holds packets" : "is empty");
+    CHECK(atomic_load(&queued_acks) > 0);
     CHECK(k1.retransmits == k0.retransmits && k1.rtos == k0.rtos && k1.tlps == k0.tlps);
     /* A's flight is acknowledged although the wait never chose A's pipe. */
     CHECK(fipsd_ustack_quiesce(st, WAIT_MS) == 0);
@@ -115,6 +146,7 @@ int main(void)
     CHECK(app_sigpipes == 0);
     fipsd_ustack_listener_close(l);
     fipsd_runtime_shutdown(w.rt); CHECK(fipsd_runtime_run(w.rt) == FIPSD_RUN_OK);
+    ustack_test_drop_out(NULL, NULL);
     world_destroy(&w);
     go_channel_unref(ticks);
     puts("ustack queued ACKs reach lwIP before its timers: ok");

@@ -93,6 +93,7 @@ set_tests_properties(FipsdUstackRackTlpTest PROPERTIES TIMEOUT 300
 # A connect outlasts a path that comes up late: the SYN backs off as a
 # kernel's does (nostrc-zfm86).
 fipsd_unit_test(fipsd_ustack_syn_backoff_test test_ustack_syn_backoff.c)
+target_link_libraries(fipsd_ustack_syn_backoff_test PRIVATE fipsd_lwip)
 target_link_libraries(fipsd_ustack_syn_backoff_test PRIVATE Threads::Threads)
 add_dependencies(fipsd_tests fipsd_ustack_syn_backoff_test)
 add_test(NAME FipsdUstackSynBackoffTest COMMAND fipsd_ustack_syn_backoff_test)
