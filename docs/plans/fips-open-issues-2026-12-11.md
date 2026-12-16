@@ -443,3 +443,49 @@ work can go to Codex.
   - Linux: GCC `-Werror` 327/327 with 0 warnings, the set ×20 (107/107), privileged netns interop passed.
   - Windows ARM64: 0 warnings, 214/214, the set ×30 (69/69).
 - **Next (wave 42):** stage 2, owned netpoll (`u19cz.18`, `GOF_POLL=worker`), whose target is ≤ 1.2 context switches per idle readiness. Also decide whether `GOF_IDLE_WAIT=kqueue` becomes the Darwin default. Only processes that run the libgo fiber scheduler are affected: fipsd and libfipsnode hosts. gnostr and libnostr use `go_fiber_compat()`, which runs on OS threads. Before any flip: a second gated macOS block and an idle-node energy check, because `NOTE_CRITICAL` opts out of timer coalescing.
+
+**Wave 42: scheduler stage 2, the Darwin default decision, bugs, and hosted CI (landed at 4b423c5ae and 8ab7f056a):**
+- **B-bugs:** five fixes.
+  - `891h5`: the ustack quiesce waits its full bound when an app dups and closes its loopback-TCP pair.
+  - `jvrl9`: control refusals for connect, unbar, path and probe now match upstream wording.
+  - `hxa8e`: the traversal actor no longer blocks on a synchronous dispatcher round trip.
+  - `om0oq`: probe and rekey session removals drop the unread rekey carry.
+  - `ojbrq`: the `coord_cache` bench builds under GCC 13 with `-Wpedantic`.
+  - New bead: `aphkw`.
+- **K-flip (`u19cz.25`): no flip.** `GOF_IDLE_WAIT=kqueue` stays opt-in.
+  - A second gated block reproduced the CPU win: fixed-100 −12.7% send and −23.3% receive, 8/8 the same sign.
+  - The energy rule failed at fipsd's default worker count: idle wakeups +21–35%, package-idle wakeups 4–10×, and at 1 Mbit/s +31–36% wakeups with sender CPU +6–10%.
+  - A hybrid with `NOTE_CRITICAL` only for deadlines ≤ 2 ms also failed, at +8–20%.
+  - Harness: `fipsd/tests/perf_energy.py`. Follow-up `u19cz.26`: every idle worker times out on the sleep heap's earliest deadline.
+- **P-poll (`u19cz.18`, stage 2):** `GOF_POLL=worker` is opt-in on POSIX. Each worker owns its epoll or kqueue set and idles in it; no poller threads run.
+  - Context switches per idle readiness: macOS 1.00–1.02, Linux 1.000–1.007. Starvation max 96–132 µs at W = 1, 2 and 4.
+  - Kept, but `u19cz.18` stays open because macOS missed target M3: receiver CPU per readiness is 66–74% of stage 1 (`u19cz.28`).
+  - New beads: `u19cz.27` (P2, more read gaps over 1 ms at fixed-100 on macOS) and `u19cz.29`. `vsri2` closed.
+- **Hosted CI (epic `h3n5u`):** red on master since Dec 11; repaired.
+  - **libfipsnode static archive** (`.1`): symbol isolation fixed for Apple ld under ASan, lld COMDAT handling and GCC link order; lwIP's `ip_data` built with `-fno-common`. This was breaking the core, fips, gi and hanami builds.
+  - **FIPS tests on runners** (`.2`):
+    - BLE FD now retires a dead carrier while its replacement is still dialing.
+    - Two vendored lwIP back-pressure fixes: start the RTO and RTT sample only after the netif accepts a segment, and keep a delayed ACK when the pipe refuses it. Both are listed in `third_party/lwip/NOSTRC.md`.
+    - Fixture races fixed.
+  - **The rest:**
+    - Perf reference keys (`.3`).
+    - Shared test headers moved to `tests/common`, with no baseline growth (`.4`).
+    - Signet CVE exceptions reviewed (`.5`).
+    - The nip55l signer consumers were failing on a stale nostrdb patch that freed note metadata twice (`364y9`).
+    - Pango dbgsym version drift (`.6`).
+    - Signet relay-pool reconnect race (`9wn25`).
+    - libgo owned-poll and idle-wait tests now check progress rather than host latency (`.7`, `.9`, `.10`).
+    - The `packages.microsoft.com` 403 is now disabled once in `cache-apt` (`.11`).
+    - The pending-FIN test was racing an 8 KB send buffer; this predated wave 42 (`.12`).
+  - **Windows heap corruption (`zeewl`)**, found by the local ×30 repeat: winpthreads hands two threads the same key when both create their first TLS key at once, so libgo's worker key collided with nsync's and the runtime wrote run-queue entries into nsync's object. libgo now creates its keys at load. Regression test: `GoFiberTlsKeyRaceTest`. Upstream report: `6a41d`.
+  - **Still open:** `h3n5u.8` (Windows two-node smoke loses its first echo; predates wave 42, 1 failure in 50 on master), `2sqay` (netem flake), `582ks`, `1xiod` and `u19cz.30`. `u19cz.30` covers `GOF_POLL=worker` plus `GOF_IDLE_WAIT=kqueue`, which ran in poller mode for one window of about 20 minutes and could not be reproduced afterwards.
+- **CI policy change (`h3n5u.13`, user decision):** hosted CI runs only for a release, once per release.
+  - `ci-selective.yml` and `fips-ci.yml` can now only be called from a release workflow.
+  - `release.yml`, `groundhog-release.yml` and `fips-packaging.yml` each make the single CI call for their tags. `windows-build.yml` no longer calls CI, and signet releases run signet-ci only.
+  - There are no hosted runs on push, PR, merge queue, schedule or manual dispatch.
+  - Local gates before a land: one full pass per platform, plus repeats only for tests the diff touches.
+- **Integrated gates (local, on dfe523c1c and 4b423c5ae):**
+  - macOS ASan: 335/335, `fips-diff` 18/18, the repeat set ×10 (122/122).
+  - macOS TSan: FIPS 335/335 with and without `GOF_POLL=worker`; libgo `^Go` 83/83 in the default, worker and worker+kqueue modes under both TSan and ASan, apart from the one-off `u19cz.30` failures; TSan half A ×10 (68/68).
+  - Linux: GCC `-Werror` 330/330 with 0 warnings, the set ×20 (110/110), netns interop passed.
+  - Windows ARM64: 0 warnings, 217/217, the set ×30 (71/71).
