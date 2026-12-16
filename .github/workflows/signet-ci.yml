@@ -60,28 +60,6 @@ jobs:
         id: apt-cache
         uses: ./.github/actions/cache-apt
 
-      - name: Disable unused runner Microsoft apt source
-        # The ubuntu-latest image preinstalls packages.microsoft.com. Some of its
-        # CDN edges answer the resolute InRelease with 403, which apt rightly
-        # refuses. Signet installs nothing from it, so drop only that source;
-        # every Ubuntu index stays mandatory (APT::Update::Error-Mode=any).
-        shell: bash
-        run: |
-          set -euo pipefail
-          disabled="$RUNNER_TEMP/disabled-apt-sources"
-          mkdir -p "$disabled"
-          shopt -s nullglob
-          for source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-            if grep -qE '^[^#]*https?://packages\.microsoft\.com/' "$source"; then
-              echo "::notice::Disabling unused third-party apt source $source"
-              sudo mv -- "$source" "$disabled/"
-            fi
-          done
-          if grep -sqE '^[^#]*packages\.microsoft\.com' /etc/apt/sources.list /etc/apt/sources.list.d/*; then
-            echo '::error::packages.microsoft.com is still an apt source'
-            exit 1
-          fi
-
       - name: Packaging tools
         if: matrix.passkeys == 'OFF' && matrix.sqlcipher == 'OFF'
         run: sudo apt-get update && sudo apt-get install -y shellcheck python3-jsonschema python3-yaml cloud-init

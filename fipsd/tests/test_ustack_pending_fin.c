@@ -7,11 +7,15 @@
  * receiver, holding the data above it, takes the stream as ended there.
  *
  * Two in-process nodes (ustack_harness.h). A sends BULK_BYTES, which B
- * reads, then TAIL_SEGS full segments and shuts down, with the stack's
- * seam failing every FIN it asks lwIP for. The drop seam loses tail segment
- * LOSE_SEG; B's ACKs at the hole (once A's tail is all sent; earlier ones
- * are dropped, as lost ACKs) offer a window smaller than a segment, so the
- * fast retransmission the later segments' duplicate ACKs bring cannot go.
+ * reads, then TAIL_SEGS full segments in one write and shuts down, with the
+ * stack's seam failing every FIN it asks lwIP for. A's send buffer holds the
+ * whole tail, so the stack takes it in one pump chunk and sends it in one
+ * flight (an 8 KiB AF_UNIX buffer split it in two: B's ACK at the hole could
+ * close the window before the second half went, nostrc-h3n5u.12). The drop
+ * seam loses tail segment LOSE_SEG; B's ACKs at the hole (once A's tail is
+ * all sent; earlier ones are dropped, as lost ACKs) offer a window smaller
+ * than a segment, so the fast retransmission the later segments' duplicate
+ * ACKs bring cannot go.
  * After one of lwIP's fast timer periods (STUCK_MS) the FIN may be queued
  * again and B writes a byte, whose window lets the retransmission go.
  * Every FIN A sends must end at the stream's end, and B must read the whole
@@ -52,10 +56,12 @@ typedef struct path {
     _Atomic int phase;
     GoChannel *stuck;              /* the duplicate ACKs that bring the fast retransmission have passed */
     /* the stack fiber's */
-    bool started, all_out, lost;
+    bool started;
+    _Atomic bool all_out, lost;    /* atomic: also read by the test if the wait below times out */
     uint16_t port;                 /* A's port, from its first data */
     uint32_t base, lost_seq, next;
-    unsigned tail_segs, hole_acks;
+    unsigned tail_segs;
+    _Atomic unsigned hole_acks;
     double stuck_at, resent_at;
     /* read by the test once B has read everything */
     _Atomic unsigned fins, fins_misplaced, resent, acks_dropped;
@@ -97,7 +103,8 @@ static bool seam(void *user, uint8_t *p, size_t len, bool retransmission)
     if (!data) return false;
     if (data > atomic_load(&q->mss)) atomic_store(&q->mss, (uint32_t)data);
     uint32_t off = seq - q->base;
-    if (off + (uint32_t)data == BULK_BYTES + atomic_load(&q->tail_bytes)) q->all_out = true;
+    uint32_t tail = atomic_load(&q->tail_bytes);   /* 0 during the bulk, whose end is not the tail's */
+    if (tail && off + (uint32_t)data == BULK_BYTES + tail) q->all_out = true;
     if (retransmission) {
         if (q->lost && seq == q->lost_seq) {
             if (!atomic_load(&q->resent)) q->resent_at = now_s();
@@ -166,7 +173,9 @@ int main(void)
     CHECK(pthread_join(t, NULL) == 0);
 
     const size_t tail_bytes = TAIL_SEGS * (size_t)atomic_load(&x.mss);
-    CHECK(tail_bytes > 0 && tail_bytes <= 16384);   /* one pump chunk (USTACK_CHUNK) */
+    CHECK(tail_bytes > 0 && tail_bytes <= USTACK_CHUNK);   /* one pump chunk */
+    int sndbuf = (int)(4 * USTACK_CHUNK);   /* the whole tail fits: one write, one pump chunk */
+    CHECK(setsockopt(c, SOL_SOCKET, SO_SNDBUF, (const void *)&sndbuf, sizeof sndbuf) == 0);
     atomic_store(&x.tail_bytes, (uint32_t)tail_bytes);
     fipsd_ustack_counters k0 = fipsd_ustack_counters_read(st);
     ustack_test_fail_fins(UINT_MAX);   /* every FIN the stack asks for stays pending */
@@ -174,7 +183,14 @@ int main(void)
     CHECK(shutdown(c, SHUT_WR) == 0);
     void *v = NULL;
     GoSelectCase cases[] = {{GO_SELECT_RECEIVE, x.stuck, NULL, &v}};
-    CHECK(go_select_timeout(cases, 1, WAIT_MS).selected_case == 0 && v);
+    if (go_select_timeout(cases, 1, WAIT_MS).selected_case != 0 || !v) {
+        fipsd_ustack_counters k = fipsd_ustack_counters_read(st);
+        fprintf(stderr, "no stuck retransmission: tail all out %d, hole %s, ACKs at the hole dropped %u, counted %u; RTOs %llu\n",
+                (int)atomic_load(&x.all_out), atomic_load(&x.lost) ? "made" : "not made", atomic_load(&x.acks_dropped),
+                atomic_load(&x.hole_acks),
+                (unsigned long long)(k.rtos - k0.rtos));
+        CHECK(!"the duplicate ACKs that bring the fast retransmission behind the small window");
+    }
     /* The retransmission waits behind the window for one of lwIP's fast
      * timer periods, which retries a pending FIN (a sleep: that timer is
      * the subject). */

@@ -82,8 +82,10 @@ scripts/test-gate.sh --base "$BASE" --head "$HEAD_SHA"          # Execute affect
 scripts/test-gate.sh --broad                                 # Explicit broad local run
 ```
 
-- Local test commands and PR CI default to affected selection. Master/integration,
-  release and manual CI runs are broad. There is no scheduled/nightly tier.
+- Local test commands default to affected selection. Hosted CI runs only for a
+  release: each release publisher calls the broad CI once for its tag (or a manual
+  re-run of that release). Pushes, pull requests, the merge queue and schedules
+  run no hosted CI, so verify locally before pushing rather than waiting for CI.
 - Select checks from changed inputs and downstream consumers, including relevant
   compatibility checks. Build prerequisites without selecting unrelated tests for
   those prerequisites. Explain inclusions, omissions and conservative broad fallback

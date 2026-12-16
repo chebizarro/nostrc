@@ -88,6 +88,17 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(values[0]["compatible"], values[1]["compatible"])
             self.assertEqual(values[0]["packages"], values[1]["packages"])
 
+    def test_cache_action_alone_disables_unused_microsoft_source_before_apt(self):
+        prepare = load(".github/actions/cache-apt/action.yml")["runs"]["steps"][0]["run"]
+        command = '"${root[@]}" bash "$source_root/scripts/ci-apt-disable-unused-sources.sh"'
+        self.assertLess(prepare.index("/usr/local/bin/apt-get"), prepare.index(command))
+        self.assertLess(prepare.index(command), prepare.index("80nostrc-cache"))
+        self.assertIn('"$source_root/scripts/ci-apt-disable-unused-sources.sh"\n', prepare[prepare.index("files=("):])
+        # One shared owner: no workflow keeps a private copy of the source policy.
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            self.assertNotIn("packages.microsoft.com", path.read_text(), path.name)
+            self.assertNotIn("packages\\.microsoft\\.com", path.read_text(), path.name)
+
     def test_bootstrap_save_needs_no_deleted_local_action(self):
         job = load(".github/workflows/nostr-homed-ci.yml")["jobs"]["build-and-test"]
         steps = job["steps"]
@@ -294,6 +305,58 @@ sys.exit(results[min(len(calls), len(results)-1)])
         self.assertEqual(result.returncode, 130)
         self.assertEqual(len(calls), 1)
         self.assertFalse(self.backoff.exists())
+
+    def disable_sources(self):
+        script = (ROOT / "scripts/ci-apt-disable-unused-sources.sh").read_text()
+        script = script.replace("apt_dir=/etc/apt", f"apt_dir={self.root / 'apt'}")
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+
+    def test_unused_microsoft_sources_are_disabled_and_other_indexes_kept(self):
+        ubuntu = self.source.read_text()
+        debian = (self.root / "apt/sources.list").read_text()
+        one_line = self.sources / "microsoft-prod.list"
+        one_line.write_text("deb [arch=amd64,arm64,armhf] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n")
+        deb822 = self.sources / "microsoft-prod.sources"
+        deb822.write_text("Types: deb\nURIs: https://packages.microsoft.com/ubuntu/26.04/prod/\nSuites: resolute\n"
+                          "Components: main\nSigned-By: /usr/share/keyrings/microsoft-prod.gpg\n")
+        commented = self.sources / "other.list"
+        commented.write_text("# deb https://packages.microsoft.com/repos/code stable main\n"
+                             "deb https://ppa.launchpadcontent.net/example/ppa/ubuntu noble main\n")
+        result = self.disable_sources()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(one_line.exists())
+        self.assertFalse(deb822.exists())
+        disabled = self.root / "apt/nostrc-disabled-sources"
+        self.assertEqual(sorted(p.name for p in disabled.iterdir()), ["microsoft-prod.list", "microsoft-prod.sources"])
+        self.assertEqual(self.source.read_text(), ubuntu)
+        self.assertEqual((self.root / "apt/sources.list").read_text(), debian)
+        self.assertIn("launchpadcontent", commented.read_text())
+        self.assertIn("Disabling unused third-party apt source", result.stderr)
+        # Idempotent when the action runs again in the same job.
+        self.assertEqual(self.disable_sources().returncode, 0)
+
+    def test_source_mixing_microsoft_with_other_indexes_is_not_dropped(self):
+        for name, text in (
+                ("mixed.list", "deb https://packages.microsoft.com/ubuntu/24.04/prod noble main\n"
+                               "deb http://archive.ubuntu.com/ubuntu noble main\n"),
+                ("mixed.sources", "Types: deb\nURIs: https://packages.microsoft.com/ubuntu/24.04/prod "
+                                  "mirror+file:/etc/apt/apt-mirrors.txt\nSuites: noble\nComponents: main\n")):
+            with self.subTest(name=name):
+                mixed = self.sources / name
+                mixed.write_text(text)
+                result = self.disable_sources()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("refusing to drop", result.stderr)
+                self.assertEqual(mixed.read_text(), text)
+                mixed.unlink()
+
+    def test_microsoft_entry_in_main_sources_list_fails_visibly(self):
+        main = self.root / "apt/sources.list"
+        main.write_text(main.read_text() + "deb https://packages.microsoft.com/ubuntu/24.04/prod noble main\n")
+        result = self.disable_sources()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("still an active apt source", result.stderr)
+        self.assertIn("packages.microsoft.com", main.read_text())
 
     def test_msys2_mirrors_keep_literal_variables_and_bounded_curl(self):
         pacman = self.root / "pacman"
