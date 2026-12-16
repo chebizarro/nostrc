@@ -44,7 +44,7 @@ function(nostrc_patch_nostrdb target)
       0006-json-packed-kind.patch 0007-packed-note-id.patch
       0008-native-replay-test-length.patch
       0009-content-block-size-alignment.patch 0010-tag-metadata-alignment.patch
-      0011-note-meta-ownership.patch 0012-empty-filter-clone.patch
+      0012-empty-filter-clone.patch
       0013-custom-filter-alignment.patch)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_queue}/${_patch}")
     execute_process(

@@ -2,7 +2,7 @@
 
 `third_party/nostrdb` is a git submodule of
 [damus-io/nostrdb](https://github.com/damus-io/nostrdb), pinned at
-`2d459e8fa9ba0af5af091c37920e5d2078d881ca`. Its bundled LMDB is 0.9.31.
+`12398c260ec061fe2db2b696d841edb893ec239b`. Its bundled LMDB is 0.9.31.
 `components/nostrdb` is nostrc's adapter, not another vendor copy.
 The existing hex/talstr CMake compatibility headers are separate from this queue.
 
@@ -49,8 +49,9 @@ a vendor update must reconcile or retire the affected patch, not disable it.
 - **0010:** load tag-index note keys with `memcpy` when rebuilding reaction,
   reply and repost metadata, just as in the tag-query path.
 
-- **0011:** free transferred note metadata after the writer has consumed it.
-  A failed enqueue retains caller ownership.
+- **0011 (retired):** the pinned writer now frees transferred note metadata
+  in its own batch cleanup. Applying the old patch frees the metadata twice.
+  A failed enqueue still retains caller ownership.
 
 - **0012:** clone finalized empty filters without NULL arithmetic or zero-length
   copies from NULL, and check allocation before deriving buffer pointers.
