@@ -499,6 +499,7 @@ jobs:
           done | sudo tee /etc/apt/sources.list.d/groundhog-ddebs.list
           sudo apt-get update
           # Match the stock-library image, including its symbolized GTK fallback.
+          bash scripts/ci-match-pango-dbgsym.sh
           gtk_version="$(dpkg-query -W -f='${Version}' libgtk-4-1)"
           if ! apt-cache madison libgtk-4-1-dbgsym | grep -qF "| $gtk_version |"; then
             gtk_version="$(apt-cache policy libgtk-4-1-dbgsym | awk '/Candidate:/ {print $2}')"
@@ -653,6 +654,7 @@ jobs:
           done | sudo tee /etc/apt/sources.list.d/groundhog-ddebs.list
           sudo apt-get update
           # Match the stock-library image, including its symbolized GTK fallback.
+          bash scripts/ci-match-pango-dbgsym.sh
           gtk_version="$(dpkg-query -W -f='${Version}' libgtk-4-1)"
           if ! apt-cache madison libgtk-4-1-dbgsym | grep -qF "| $gtk_version |"; then
             gtk_version="$(apt-cache policy libgtk-4-1-dbgsym | awk '/Candidate:/ {print $2}')"

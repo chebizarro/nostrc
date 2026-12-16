@@ -183,6 +183,7 @@ jobs:
             echo "deb [signed-by=/usr/share/keyrings/ubuntu-dbgsym-keyring.gpg] http://ddebs.ubuntu.com $suite main universe"
           done | sudo tee /etc/apt/sources.list.d/ddebs.list
           sudo apt-get update
+          bash scripts/ci-match-pango-dbgsym.sh
           gtk_version="$(dpkg-query -W -f='${Version}' libgtk-4-1)"
           if ! apt-cache madison libgtk-4-1-dbgsym | grep -qF "| $gtk_version |"; then
             # Noble updates' 4.14.5+ds-0ubuntu0.10 has no amd64 dbgsym.
