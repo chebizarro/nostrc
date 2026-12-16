@@ -9,7 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "test_mode_env.h"
+#include "nostrc-test-mode-env.h"
 #include <libwebsockets.h>
 #include <nsync_mu_wait.h>
 /* libwebsockets < 4.3 (e.g. Debian bookworm) lacks this terminator macro. */

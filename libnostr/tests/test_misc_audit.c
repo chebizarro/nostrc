@@ -16,7 +16,7 @@
  *   4. storage_registry.c: concurrent register/create must be race-free and
  *      not crash.
  */
-#include "test_mode_env.h"
+#include "nostrc-test-mode-env.h"
 #include "security_limits_runtime.h"
 #include "security_limits.h"
 #include "nostr/metrics.h"

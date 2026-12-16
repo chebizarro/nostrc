@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "test_mode_env.h"
+#include "nostrc-test-mode-env.h"
 #include "channel.h"
 #include "select.h"
 #include "nostr-simple-pool.h"

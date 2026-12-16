@@ -17,7 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "test_mode_env.h"
+#include "nostrc-test-mode-env.h"
 
 #include "nostr-connection.h"
 #include "nostr-relay.h"

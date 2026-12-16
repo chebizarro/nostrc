@@ -206,6 +206,7 @@ target_link_libraries(test_mock_relay PRIVATE
     pthread
 )
 target_include_directories(test_mock_relay PRIVATE
+    ${CMAKE_SOURCE_DIR}/tests/common
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/libnostr/include
     ${CMAKE_SOURCE_DIR}/libgo/include
@@ -239,6 +240,7 @@ target_link_libraries(test_signer_integration PRIVATE
     PkgConfig::SECP256K1
 )
 target_include_directories(test_signer_integration PRIVATE
+    ${CMAKE_SOURCE_DIR}/tests/common
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/nips/nip55l/include
     ${CMAKE_SOURCE_DIR}/nips/nip19/include
@@ -311,6 +313,7 @@ target_link_libraries(test_nip46_qr_socket PRIVATE
     pthread
 )
 target_include_directories(test_nip46_qr_socket PRIVATE
+    ${CMAKE_SOURCE_DIR}/tests/common
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/nips/nip46/include
     ${CMAKE_SOURCE_DIR}/libnostr/include

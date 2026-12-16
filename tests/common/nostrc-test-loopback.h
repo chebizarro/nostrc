@@ -1,7 +1,7 @@
 #ifndef NOSTRC_TEST_LOOPBACK_H
 #define NOSTRC_TEST_LOOPBACK_H
 
-#include "../../libnostr/tests/test_socket.h"
+#include "nostrc-test-socket.h"
 
 #include <string.h>
 #include <strings.h>

@@ -31,7 +31,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "test_mode_env.h"
+#include "nostrc-test-mode-env.h"
 #include <libwebsockets.h>
 #ifndef LWS_PROTOCOL_LIST_TERM
 #define LWS_PROTOCOL_LIST_TERM { .name = NULL, .callback = NULL }

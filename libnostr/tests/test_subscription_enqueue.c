@@ -8,7 +8,7 @@
 #include <string.h>
 #include <nsync_mu_wait.h>
 #include <nsync_time.h>
-#include "test_mode_env.h"
+#include "nostrc-test-mode-env.h"
 #include "nostr-subscription.h"
 #include "subscription-private.h"
 #include "relay-private.h"
