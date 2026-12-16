@@ -900,8 +900,10 @@ if(NOT WIN32)
     nostrc_describe_test(GoFiberPollerRouteTest OWNER libgo TARGETS gof_test_poller_route)
   endif()
   # Darwin per-worker kqueue idle wait, GOF_IDLE_WAIT=kqueue (nostrc-u19cz.21).
-  # Each scenario sets the variable itself; Earlier and Seam are Darwin-only
-  # and skip elsewhere, the rest also hold for Linux's monotonic condvars.
+  # Each scenario sets the variable itself; the rest also hold for Linux's
+  # monotonic condvars. Earlier and Seam need workers idling in their own sets:
+  # Darwin always, Linux only with GOF_POLL=worker (nostrc-u19cz.18), so Linux
+  # runs those two in that mode rather than exiting 77 (nostrc-h3n5u.6).
   add_executable(gof_test_idle_wait fiber/tests/test_idle_wait.c)
   target_link_libraries(gof_test_idle_wait PRIVATE go_fiber libgo ${NSYNC_LIB})
   apply_warnings(gof_test_idle_wait)
@@ -912,6 +914,9 @@ if(NOT WIN32)
     list(GET _pair 1 _scenario)
     add_test(NAME GoFiberIdleWait${_name}Test COMMAND gof_test_idle_wait ${_scenario})
     set_tests_properties(GoFiberIdleWait${_name}Test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND _scenario MATCHES "^(earlier|seam)$")
+      set_tests_properties(GoFiberIdleWait${_name}Test PROPERTIES ENVIRONMENT "GOF_POLL=worker")
+    endif()
     if(COMMAND nostrc_describe_test)
       nostrc_describe_test(GoFiberIdleWait${_name}Test OWNER libgo TARGETS gof_test_idle_wait)
     endif()
