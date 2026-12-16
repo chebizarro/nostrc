@@ -34043,7 +34043,7 @@
       "unsupported_reason": "FIPS reusable sanitizer/fuzz execution or operational dispatch; no attested profile receipt is claimed.",
       "matrix_source": "matrix:\n        os: [ubuntu-24.04, macos-latest]\n        configuration: [asan_ubsan, tsan, optimized]\n        # GCC Release (-O3) beside the clang legs (nostrc-aqyad).\n        include:\n          - os: ubuntu-24.04\n            configuration: gcc",
       "source_sha256": "4c328538b620b32fccd8da0b64ee8ead410ad3ad01ace60ebe12bd772083ed02",
-      "workflow_sha256": "a69b341a5b5c7de27a26f9b013e3bdf2a57c92ceaef55114866f77d827fed961"
+      "workflow_sha256": "d8b32a31cb7ca5d5b96a8cbbca07bc72aa37035b1a2167bcd0bf6d9270f58b33"
     },
     ".github/workflows/fips-ci.yml:nightly-fuzz": {
       "profiles": [],
@@ -34051,7 +34051,7 @@
       "unsupported_reason": "FIPS reusable sanitizer/fuzz execution or operational dispatch; no attested profile receipt is claimed.",
       "matrix_source": "",
       "source_sha256": "158a547433f0dda049b6faddeaefe8df734a2e443629286eaf9c1512bddfa873",
-      "workflow_sha256": "a69b341a5b5c7de27a26f9b013e3bdf2a57c92ceaef55114866f77d827fed961"
+      "workflow_sha256": "d8b32a31cb7ca5d5b96a8cbbca07bc72aa37035b1a2167bcd0bf6d9270f58b33"
     },
     ".github/workflows/fips-ci.yml:interop-udp": {
       "profiles": [],
@@ -34059,15 +34059,15 @@
       "unsupported_reason": "Pinned Rust UDP/TCP, saturated rekey, multi-node, control and native interoperability execution, not an attested selected-normal profile receipt.",
       "matrix_source": "matrix:\n        os: [ubuntu-24.04, macos-latest]",
       "source_sha256": "e41f8b5aa37b54fa83ea2266ed15794f120f06010d6c27c92d2a81863280958a",
-      "workflow_sha256": "a69b341a5b5c7de27a26f9b013e3bdf2a57c92ceaef55114866f77d827fed961"
+      "workflow_sha256": "d8b32a31cb7ca5d5b96a8cbbca07bc72aa37035b1a2167bcd0bf6d9270f58b33"
     },
     ".github/workflows/fips-ci.yml:windows": {
       "profiles": [],
       "coverage_gap": "workflow_profile_union",
       "unsupported_reason": "Windows ARM64 MSYS2 build with the Windows fipsd subset and elevated Wintun/two-node/service smokes, not an attested selected-normal profile receipt.",
       "matrix_source": "",
-      "source_sha256": "21c5d11dae0159673d98eff5fa4c7ca639c50f5cdc4fe9cf27f6acfcbfc17477",
-      "workflow_sha256": "a69b341a5b5c7de27a26f9b013e3bdf2a57c92ceaef55114866f77d827fed961"
+      "source_sha256": "cf78d7d2fb8ca76e5fa07db71efeedefba17c5120a3c6ee09145e471b85606e6",
+      "workflow_sha256": "d8b32a31cb7ca5d5b96a8cbbca07bc72aa37035b1a2167bcd0bf6d9270f58b33"
     },
     ".github/workflows/fips-ci.yml:chaos-netns": {
       "profiles": [],
@@ -34075,7 +34075,7 @@
       "unsupported_reason": "Privileged scheduled network-namespace chaos, not an attested selected-normal profile receipt.",
       "matrix_source": "",
       "source_sha256": "144b1ac2a9781b5102540269c3f93b40b9e1c5ee9476008fafc305b32a080e5c",
-      "workflow_sha256": "a69b341a5b5c7de27a26f9b013e3bdf2a57c92ceaef55114866f77d827fed961"
+      "workflow_sha256": "d8b32a31cb7ca5d5b96a8cbbca07bc72aa37035b1a2167bcd0bf6d9270f58b33"
     },
     ".github/workflows/fips-ci.yml:bench": {
       "profiles": [],
@@ -34083,7 +34083,7 @@
       "unsupported_reason": "Opt-in same-runner performance comparison, not an attested selected-normal profile receipt.",
       "matrix_source": "",
       "source_sha256": "019754814576cb127be8bdfda2f3c56aca55423f59266e2514a6bb19e799ed87",
-      "workflow_sha256": "a69b341a5b5c7de27a26f9b013e3bdf2a57c92ceaef55114866f77d827fed961"
+      "workflow_sha256": "d8b32a31cb7ca5d5b96a8cbbca07bc72aa37035b1a2167bcd0bf6d9270f58b33"
     },
     ".github/workflows/fips-packaging.yml:source": {
       "profiles": [],
