@@ -148,7 +148,8 @@ differ.
 - **Debian: a separate recipe, not more packages in `debian/`.** The
   top-level recipe configures the headless flavour (`NOSTR_WITH_GLIB=OFF`,
   shared libraries); the desktop apps need the GLib flavour, linked
-  statically. `packaging/debian-desktop/` builds `groundhog` and `grotto`
+  statically. `packaging/debian-desktop/` builds `groundhog-messenger`
+  (named `groundhog` up to 0.14.0-alpha1; nostrc-fi7v8) and `grotto`
   (app + background service in one package) through
   `scripts/build-desktop-deb.sh`. Installed and exercised: all three bus names
   are activatable, a call to `org.nostr.Signer` starts `grotto-daemon`,

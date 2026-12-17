@@ -35,13 +35,13 @@ override_dh_auto_build:
 	dh_auto_build -- groundhog groundhog-schema gnome/groundhog/all apps/grotto/all
 
 override_dh_auto_install:
-	DESTDIR=$(CURDIR)/debian/groundhog cmake --install $(BUILDDIR)/gnome/groundhog
+	DESTDIR=$(CURDIR)/debian/groundhog-messenger cmake --install $(BUILDDIR)/gnome/groundhog
 	DESTDIR=$(CURDIR)/debian/grotto cmake --install $(BUILDDIR)/apps/grotto
 	# CMake fills in the activation files; an unconfigured @VAR@ must never ship.
-	! grep -rq '@[A-Z_]*@' debian/groundhog/usr/share/dbus-1 debian/grotto/usr/share/dbus-1
+	! grep -rq '@[A-Z_]*@' debian/groundhog-messenger/usr/share/dbus-1 debian/grotto/usr/share/dbus-1
 	# Locale catalogs ship with the app (nostrc-gofet.10).
-	test -f debian/groundhog/usr/share/locale/en@pseudo/LC_MESSAGES/groundhog.mo
-	test -f debian/groundhog/usr/share/locale/en@pseudo/LC_MESSAGES/nostr-gtk.mo
+	test -f debian/groundhog-messenger/usr/share/locale/en@pseudo/LC_MESSAGES/groundhog.mo
+	test -f debian/groundhog-messenger/usr/share/locale/en@pseudo/LC_MESSAGES/nostr-gtk.mo
 
 # The JSON backend in /usr/lib/<triplet>/<app>/ is private to each app: no
 # shlibs entry, no ldconfig trigger.

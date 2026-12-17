@@ -197,7 +197,8 @@ else
 	case $distro in
 	ubuntu24.04 | ubuntu26.04 | debian13)
 		kind=deb
-		files=$(pick "^(libgrotto-panels-0-0|grotto|groundhog)_[^_]+[.~]${distro}_${deb_arch}\.deb\$")
+		# The package was named groundhog up to 0.14.0-alpha1.
+		files=$(pick "^(libgrotto-panels-0-0|grotto|groundhog|groundhog-messenger)_[^_]+[.~]${distro}_${deb_arch}\.deb\$")
 		;;
 	fedora)
 		kind=rpm
@@ -221,6 +222,12 @@ printf '%s\n' "$files" | tr '~' '.' | sed 's/^/  /'
 if [ "$dry_run" = 1 ]; then
 	say "Dry run: nothing downloaded or installed."
 	exit 0
+fi
+
+# A hold on the old package name (the workaround for apt replacing it with the
+# unrelated game) stops apt from removing it for groundhog-messenger.
+if [ "$kind" = deb ] && have apt-mark && apt-mark showhold | grep -qx groundhog; then
+	die "the groundhog package is on hold: run 'sudo apt-mark unhold groundhog' and rerun"
 fi
 
 # --- privileges and prompts -----------------------------------------------------

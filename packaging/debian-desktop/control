@@ -1,4 +1,4 @@
-Source: groundhog
+Source: groundhog-messenger
 Section: net
 Priority: optional
 Maintainer: Biz <chebizarro@protonmail.com>
@@ -36,8 +36,14 @@ Vcs-Browser: https://github.com/chebizarro/nostrc
 Vcs-Git: https://github.com/chebizarro/nostrc.git
 Rules-Requires-Root: no
 
-Package: groundhog
+# Not "groundhog": Debian and Ubuntu ship an unrelated game under that name,
+# whose version (1.4) sorts above ours, so apt upgraded Groundhog to the game
+# (nostrc-fi7v8). The relation is deliberately unversioned: with (<< 1.0~) apt
+# satisfies it by installing the game.
+Package: groundhog-messenger
 Architecture: any
+Conflicts: groundhog
+Replaces: groundhog
 Depends: ${shlibs:Depends},
          ${misc:Depends},
          dbus-user-session,

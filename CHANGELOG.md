@@ -6,6 +6,13 @@ All notable changes to this project will be documented in this file.
 
 ### Groundhog 0.14.0
 
+- The Ubuntu and Debian package is now `groundhog-messenger`. The old name,
+  `groundhog`, belongs to an unrelated game in the Ubuntu and Debian archives,
+  and system updates could replace Groundhog with it. Installing the new
+  package removes the old one and keeps your data; the `groundhog` command is
+  unchanged. If you put `groundhog` on hold, run
+  `sudo apt-mark unhold groundhog` first (nostrc-fi7v8).
+
 Buzz support is preliminary in 0.14.0-alpha1. Attachments have not been tested
 against a Buzz relay with object storage, and read-state sync has not been
 tested with another Buzz client (`nostrc-dsdu3.22`).

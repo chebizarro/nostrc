@@ -24,6 +24,13 @@ include Grotto. Use `--version` to install a specific release such as
 `0.13.1-alpha1`, and `--help` for the other options. Every release is an alpha.
 Grotto is needed only for Grotto-backed accounts (see below).
 
+On Ubuntu and Debian the package is `groundhog-messenger`; the command is still
+`groundhog`. Up to 0.14.0-alpha1 the package was named `groundhog`, like an
+unrelated game in the Ubuntu and Debian archives, and system updates could
+replace Groundhog with that game. Installing `groundhog-messenger` removes
+either one and keeps your Groundhog data. If you put `groundhog` on hold, run
+`sudo apt-mark unhold groundhog` first.
+
 ## Accounts and signers
 
 An account can use the local Grotto signer (NIP-55L), or a NIP-46 remote
