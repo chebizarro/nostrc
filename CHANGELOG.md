@@ -6,16 +6,19 @@ All notable changes to this project will be documented in this file.
 
 ### Groundhog 0.14.0
 
+Buzz support is preliminary in the 0.14.0 alphas. Attachments have not been tested
+against a Buzz relay with object storage, and read-state sync has not been
+tested with another Buzz client (`nostrc-dsdu3.22`).
+
 - The Ubuntu and Debian package is now `groundhog-messenger`. The old name,
   `groundhog`, belongs to an unrelated game in the Ubuntu and Debian archives,
   and system updates could replace Groundhog with it. Installing the new
   package removes the old one and keeps your data; the `groundhog` command is
   unchanged. If you put `groundhog` on hold, run
   `sudo apt-mark unhold groundhog` first (nostrc-fi7v8).
-
-Buzz support is preliminary in 0.14.0-alpha1. Attachments have not been tested
-against a Buzz relay with object storage, and read-state sync has not been
-tested with another Buzz client (`nostrc-dsdu3.22`).
+- Upgrading the Ubuntu and Debian packages from 0.12.0-alpha8 or
+  0.12.1-alpha8 no longer stops halfway at `libgrotto-panels-0-0`
+  (nostrc-ka9mw).
 
 - Add a Buzz relay as a Workspace. Sign in with your account, use a relay
   invite to join, and browse or join channels. Send, edit, react to and delete
@@ -37,6 +40,13 @@ tested with another Buzz client (`nostrc-dsdu3.22`).
   you may need to roll back.
 
 ### Released
+- Groundhog 0.14.0-alpha2 (`groundhog-v0.14.0-alpha2`, 2026-12-17): packaging
+  fixes for Ubuntu and Debian, with no change to the app. The package is now
+  `groundhog-messenger`, so system updates no longer replace Groundhog with
+  the unrelated `groundhog` game (nostrc-fi7v8), and upgrading from 0.12.x no
+  longer stops at `libgrotto-panels-0-0` (nostrc-ka9mw). If you put
+  `groundhog` on hold, run `sudo apt-mark unhold groundhog` first
+  (nostrc-6fnmu).
 - Groundhog 0.14.0-alpha1 (`groundhog-v0.14.0-alpha1`, 2026-12-16):
   preliminary Buzz relay support (Workspaces); see the limits under
   "Groundhog 0.14.0" above. The encrypted account store upgrades to schema

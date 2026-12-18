@@ -10,7 +10,9 @@ Homepage: https://github.com/chebizarro/nostrc
 
 Package: libgrotto-panels-0-0
 Architecture: any
-Replaces: grotto (<< 0.1.4~)
+# Grotto shipped org.nostr.Grotto.Control1.xml through 0.12.1~alpha8 (the
+# Groundhog bundle numbers grotto with Groundhog); it is gone from 0.13.1~alpha1.
+Replaces: grotto (<< 0.13.1~alpha1)
 Depends: ${shlibs:Depends}, ${misc:Depends}, libgtk-4-1 (>= 4.14), libadwaita-1-0 (>= 1.5)
 Description: Grotto public-metadata management panel runtime
  GTK and libadwaita management panel infrastructure with an injected public

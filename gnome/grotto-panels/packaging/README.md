@@ -6,8 +6,8 @@ on RPM systems. The SDK providers are **libgrotto-panels-0-dev** and
 They own both the public panels and Control1 client DSOs, headers, CMake config,
 `grotto-panels-0.pc`, `grotto-control-client-0.pc` and the canonical Control1 XML.
 Grotto packages must not claim that XML too.
-Debian `Replaces: grotto (<< 0.1.4~)` permits transfer of the unchanged XML
-from older Grotto packages without breaking an otherwise compatible installed app.
+Debian `Replaces: grotto (<< 0.13.1~alpha1)` permits transfer of the unchanged XML
+from older Grotto packages (the last to ship it was the Groundhog bundle's 0.12.1~alpha8) without breaking an otherwise compatible installed app.
 The runtime is not hidden inside Grotto's private-library directory.
 
 Build the provider first from a repository archive containing this module and

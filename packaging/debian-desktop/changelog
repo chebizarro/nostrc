@@ -1,8 +1,10 @@
-groundhog-messenger (0.14.0~alpha1-2) unstable; urgency=medium
+groundhog-messenger (0.14.0~alpha2-1) unstable; urgency=medium
 
   * Rename the package from groundhog to groundhog-messenger. Debian and
     Ubuntu ship an unrelated game named groundhog with a higher version, and
     apt upgraded Groundhog to it. Installing this package removes either one.
+  * Upgrading from 0.12.0~alpha8 or 0.12.1~alpha8 no longer fails to unpack
+    libgrotto-panels-0-0.
 
  -- Biz <chebizarro@protonmail.com>  Thu, 17 Dec 2026 12:00:00 -0800
 

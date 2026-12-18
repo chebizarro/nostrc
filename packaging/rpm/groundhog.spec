@@ -5,19 +5,19 @@
 # it includes the nostrdb and nsync submodules, which GitHub's tag archives
 # leave out. To build from a checkout:
 #
-#   scripts/make-desktop-source-archive.sh 0.14.0-alpha1 ~/rpmbuild/SOURCES
+#   scripts/make-desktop-source-archive.sh 0.14.0-alpha2 ~/rpmbuild/SOURCES
 #   rpmbuild -ba packaging/rpm/groundhog.spec
 #
 # nsync: Fedora has no nsync package (nostrc-dd5y); the copy in third_party/
 # is linked statically and declared as bundled. `--with system_nsync` uses a
 # packaged one instead.
 
-%global upstream_version 0.14.0-alpha1
+%global upstream_version 0.14.0-alpha2
 %bcond_with system_nsync
 
 Name:           groundhog
 Version:        0.14.0
-Release:        0.1.alpha1%{?dist}
+Release:        0.2.alpha2%{?dist}
 Summary:        Private messaging on Nostr for GNOME (alpha)
 License:        MIT
 URL:            https://github.com/chebizarro/nostrc
@@ -196,6 +196,9 @@ appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/org.nostr.Grou
 %doc %{_datadir}/doc/grotto/examples/*.conf.example
 
 %changelog
+* Thu Dec 17 2026 Biz <chebizarro@protonmail.com> - 0.14.0-0.2.alpha2
+- Packaging fixes for Debian and Ubuntu; no change to the app.
+
 * Wed Dec 16 2026 Biz <chebizarro@protonmail.com> - 0.14.0-0.1.alpha1
 - Preliminary Buzz relay support (Workspaces).
 - Upgrade the encrypted account store to schema v16; 0.13.x cannot open it.

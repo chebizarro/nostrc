@@ -1,3 +1,10 @@
+grotto-panels (0.1.2-2) unstable; urgency=medium
+
+  * Replace the Control1 interface XML of every Grotto that shipped it:
+    upgrading from Grotto 0.12.0~alpha8 or 0.12.1~alpha8 failed to unpack.
+
+ -- Biz <chebizarro@protonmail.com>  Thu, 17 Dec 2026 12:00:00 -0800
+
 grotto-panels (0.1.2-1) unstable; urgency=medium
 
   * Package the separate Control1 client SDK and canonical interface XML.
