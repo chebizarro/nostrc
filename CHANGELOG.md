@@ -40,7 +40,7 @@ tested with another Buzz client (`nostrc-dsdu3.22`).
   you may need to roll back.
 
 ### Released
-- Groundhog 0.14.0-alpha2 (`groundhog-v0.14.0-alpha2`, 2026-12-17): packaging
+- Groundhog 0.14.0-alpha2 (`groundhog-v0.14.0-alpha2`, 2026-12-18): packaging
   fixes for Ubuntu and Debian, with no change to the app. The package is now
   `groundhog-messenger`, so system updates no longer replace Groundhog with
   the unrelated `groundhog` game (nostrc-fi7v8), and upgrading from 0.12.x no
