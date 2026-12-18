@@ -11,6 +11,10 @@
 typedef struct fipsd_interface {
     char name[FIPSD_INTERFACE_NAME_SIZE];
     uint32_t index;
+#if defined(_WIN32)
+    uint32_t ipv6_index; /* family-specific Winsock index, not the snapshot's adapter key */
+    bool no_multicast;
+#endif
     bool up, loopback;
     bool carrier; /* IFF_RUNNING diagnostic only; never a presence gate. */
 } fipsd_interface;

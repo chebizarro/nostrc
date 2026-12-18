@@ -194,6 +194,36 @@ static size_t iface_slot(const fipsd_mdns_service *s, uint32_t index)
     for (size_t i = 0; i < s->iface_count; ++i) if (s->ifaces[i].index == index) return i;
     return SIZE_MAX;
 }
+/* The engine keys both families' DNS records by adapter so a response
+ * arriving via IPv4 can also resolve a scoped AAAA record on that link. */
+static uint32_t socket_index(const fipsd_mdns_iface_addrs *iface, int family)
+{
+#if defined(_WIN32)
+    if (family == AF_INET6) return iface->ipv6_index;
+#else
+    (void)family;
+#endif
+    return iface->index;
+}
+static bool resolved_socket_addr(const fipsd_mdns_service *s, const fipsd_mdns_scoped_ip *ip,
+                                 uint16_t port, fipsd_mdns_sockaddr *out)
+{
+#if defined(_WIN32)
+    if (ip->ip.width == 16) {
+        size_t slot = iface_slot(s, ip->scope);
+        if (slot == SIZE_MAX || !s->joined[slot][1]) {
+            *out = (fipsd_mdns_sockaddr){.ip = ip->ip, .port = port};
+            return false;
+        }
+        fipsd_mdns_scoped_ip native = *ip;
+        native.scope = fipsd_mdns_ipv6_is_unicast_link_local(ip->ip.bytes) ? s->ifaces[slot].ipv6_index : 0;
+        return fipsd_mdns_socket_addr(&native, port, out);
+    }
+#else
+    (void)s;
+#endif
+    return fipsd_mdns_socket_addr(ip, port, out);
+}
 static void remember_sent(fipsd_mdns_service *s, const uint8_t *buf, size_t len, uint64_t now)
 {
     s->sent[s->sent_at] = (sent_hash){fnv(buf, len), now};
@@ -212,7 +242,7 @@ static void send_multicast(fipsd_mdns_service *s, size_t slot, const uint8_t *bu
     static const uint8_t none[4] = {0};
     remember_sent(s, buf, len, now);
     if (s->joined[slot][0]) (void)s->io.send(s->io.user, a->index, AF_INET, a->v4_count ? a->v4[0] : none, NULL, buf, len);
-    if (s->joined[slot][1]) (void)s->io.send(s->io.user, a->index, AF_INET6, none, NULL, buf, len);
+    if (s->joined[slot][1]) (void)s->io.send(s->io.user, socket_index(a, AF_INET6), AF_INET6, none, NULL, buf, len);
 }
 static void send_outs(fipsd_mdns_service *s, size_t n, uint64_t now)
 {
@@ -225,7 +255,7 @@ static void send_outs(fipsd_mdns_service *s, size_t n, uint64_t now)
         int family = o->dst.ip.width == 4 ? AF_INET : AF_INET6;
         const fipsd_mdns_iface_addrs *a = &s->ifaces[slot];
         remember_sent(s, o->bytes, o->len, now);
-        (void)s->io.send(s->io.user, a->index, family, a->v4_count ? a->v4[0] : none, &o->dst, o->bytes, o->len);
+        (void)s->io.send(s->io.user, socket_index(a, family), family, a->v4_count ? a->v4[0] : none, &o->dst, o->bytes, o->len);
     }
 }
 
@@ -470,7 +500,7 @@ static void on_resolved(fipsd_mdns_service *s, const fipsd_mdns_resolved *r, uin
     for (size_t i = 0; i < r->addr_count; ++i) {
         fipsd_mdns_sockaddr addr; uint32_t ifaces[FIPSD_MDNS_MAX_IFACES];
         size_t nif = fipsd_mdns_arrival_interfaces(&r->addrs[i], ifaces);
-        if (!fipsd_mdns_socket_addr(&r->addrs[i], f.port, &addr)) {
+        if (!resolved_socket_addr(s, &r->addrs[i], f.port, &addr)) {
             FIPSD_DEBUG(MODULE, "lan: skip scope-less IPv6 link-local advert npub=%.*s",
                         (int)fipsd_mdns_short_len(f.npub, f.npub_len), f.npub);
             post_peer(s, FIPSD_MDNS_EVENT_SKIPPED, f.npub, &f, &addr, NULL, 0, "scope-less-link-local", r->fullname);
@@ -520,7 +550,7 @@ static void publish_snapshot(fipsd_mdns_service *s)
         fips_lan_node *row = &next->nodes[j];
         for (size_t i = 0; i < r->addr_count && row->endpoint_count < FIPS_LAN_MAX_ENDPOINTS; ++i) {
             fipsd_mdns_sockaddr addr;
-            if (!fipsd_mdns_socket_addr(&r->addrs[i], f.port, &addr)) continue;
+            if (!resolved_socket_addr(s, &r->addrs[i], f.port, &addr)) continue;
             uint32_t ifaces[FIPSD_MDNS_MAX_IFACES];
             size_t n = fipsd_mdns_arrival_interfaces(&r->addrs[i], ifaces);
             bool on_link = false;
@@ -607,6 +637,10 @@ static void apply_network(fipsd_mdns_service *s, uint64_t now)
         const fipsd_interface *itf = &snap->interfaces[i];
         if (!itf->up || itf->loopback) continue;
         fipsd_mdns_iface_addrs a = {.index = itf->index};
+#if defined(_WIN32)
+        if (itf->no_multicast) continue;
+        a.ipv6_index = itf->ipv6_index;
+#endif
         for (size_t k = 0; k < snap->address_count; ++k) {
             const fipsd_interface_address *ad = &snap->addresses[k];
             if (ad->index != itf->index) continue;
@@ -616,7 +650,7 @@ static void apply_network(fipsd_mdns_service *s, uint64_t now)
         if (a.v4_count || a.v6_count) next[n++] = a;
     }
     bool next_joined[FIPSD_MDNS_MAX_INTERFACES][2] = {{false}};
-    bool added = false;
+    bool rebrowse = false;
     for (size_t i = 0; i < s->iface_count; ++i) {
         const fipsd_mdns_iface_addrs *old = &s->ifaces[i];
         size_t k = 0;
@@ -624,23 +658,35 @@ static void apply_network(fipsd_mdns_service *s, uint64_t now)
         bool v4_same = k < n && next[k].v4_count && old->v4_count && !memcmp(next[k].v4[0], old->v4[0], 4);
         if (s->joined[i][0] && !v4_same) s->io.leave(s->io.user, old->index, AF_INET, old->v4[0]);
         else if (s->joined[i][0]) next_joined[k][0] = true;
-        if (s->joined[i][1] && (k == n || !next[k].v6_count)) s->io.leave(s->io.user, old->index, AF_INET6, old->v6[0]);
+        uint32_t old_v6 = socket_index(old, AF_INET6);
+        bool v6_same = k < n && next[k].v6_count && socket_index(&next[k], AF_INET6) == old_v6;
+        if (s->joined[i][1] && !v6_same) s->io.leave(s->io.user, old_v6, AF_INET6, old->v6[0]);
         else if (s->joined[i][1]) next_joined[k][1] = true;
         if (k == n) { FIPSD_DEBUG(MODULE, "lan: interface %u left", old->index); fipsd_mdns_browser_forget_interface(s->browser, old->index); }
-        else if (!same_addrs(old, &next[k])) FIPSD_DEBUG(MODULE, "lan: interface %u addresses changed", old->index);
+        else if (!same_addrs(old, &next[k]) || socket_index(&next[k], AF_INET6) != old_v6) {
+            FIPSD_DEBUG(MODULE, "lan: interface %u addresses changed", old->index);
+#if defined(_WIN32)
+            /* A still-up adapter can have moved links. Don't project old
+             * records onto a replacement subnet or IPv6 zone. */
+            fipsd_mdns_browser_forget_interface(s->browser, old->index);
+            rebrowse = true;
+#endif
+        }
     }
     fipsd_mdns_iface_addrs usable[FIPSD_MDNS_MAX_INTERFACES]; size_t nu = 0;
     bool usable_joined[FIPSD_MDNS_MAX_INTERFACES][2];
     for (size_t k = 0; k < n; ++k) {
         bool known = iface_slot(s, next[k].index) != SIZE_MAX;
         if (next[k].v4_count && !next_joined[k][0]) next_joined[k][0] = s->io.join(s->io.user, next[k].index, AF_INET, next[k].v4[0]);
-        if (next[k].v6_count && !next_joined[k][1]) next_joined[k][1] = s->io.join(s->io.user, next[k].index, AF_INET6, next[k].v6[0]);
+        uint32_t v6 = socket_index(&next[k], AF_INET6);
+        if (v6 && next[k].v6_count && !next_joined[k][1])
+            next_joined[k][1] = s->io.join(s->io.user, v6, AF_INET6, next[k].v6[0]);
         if (!next_joined[k][0] && !next_joined[k][1]) {
             if (known && s->publication) fipsd_mdns_browser_forget_interface(s->browser, next[k].index);
             if (!known) FIPSD_DEBUG(MODULE, "lan: interface %u has no multicast membership; not used", next[k].index);
             continue;
         }
-        if (!known) { added = true; FIPSD_DEBUG(MODULE, "lan: interface %u joined (ipv4=%d ipv6=%d)", next[k].index, next_joined[k][0], next_joined[k][1]); }
+        if (!known) { rebrowse = true; FIPSD_DEBUG(MODULE, "lan: interface %u joined (ipv4=%d ipv6=%d)", next[k].index, next_joined[k][0], next_joined[k][1]); }
         usable[nu] = next[k];
         usable_joined[nu][0] = next_joined[k][0]; usable_joined[nu][1] = next_joined[k][1];
         ++nu;
@@ -652,7 +698,7 @@ static void apply_network(fipsd_mdns_service *s, uint64_t now)
     s->net = ref; s->have_net = true; s->net_generation = snap->generation;
     if (s->publication) s->publication->dirty = true;
     if (s->responder) push_interfaces(s, now);
-    if (added && s->browsing) fipsd_mdns_browser_restart(s->browser, now);
+    if (rebrowse && s->browsing) fipsd_mdns_browser_restart(s->browser, now);
     if (s->lan.count) s->lan_next_ms = now; /* re-judge held candidates against the new links */
 }
 /* On every UDP bind and unbind: the browser starts with the first bound UDP
@@ -700,7 +746,19 @@ static void update_advert(fipsd_mdns_service *s, uint64_t now)
 /* ---- the engine ---------------------------------------------------- */
 static void handle_datagram(fipsd_mdns_service *s, fipsd_mdns_datagram *d, uint64_t now)
 {
-    if (!s->browsing || !d->ifindex || iface_slot(s, d->ifindex) == SIZE_MAX) return;
+    if (!s->browsing || !d->ifindex) return;
+    uint32_t adapter = d->ifindex;
+#if defined(_WIN32)
+    bool v6 = d->src.ip.width == 16;
+    size_t slot = 0;
+    while (slot < s->iface_count &&
+           (!s->joined[slot][v6] || socket_index(&s->ifaces[slot], v6 ? AF_INET6 : AF_INET) != d->ifindex))
+        ++slot;
+    if (slot == s->iface_count) return;
+    adapter = s->ifaces[slot].index;
+#else
+    if (iface_slot(s, adapter) == SIZE_MAX) return;
+#endif
     if (!fipsd_mdns_decode(d->bytes, d->len, s->msg)) return;
     /* RFC 6762 Section 6: a response not from port 5353 is ignored. */
     if (fipsd_mdns_is_response(s->msg) && d->src.port != FIPSD_MDNS_PORT) return;
@@ -709,9 +767,9 @@ static void handle_datagram(fipsd_mdns_service *s, fipsd_mdns_datagram *d, uint6
      * from another node on this host can be byte-identical to ours, and must
      * still be answered. */
     bool own = (fipsd_mdns_is_response(s->msg) || s->msg->nscount) && is_own(s, d->bytes, d->len, now);
-    if (s->responder) fipsd_mdns_responder_on_message(s->responder, s->msg, d->ifindex, &d->src, own, now);
+    if (s->responder) fipsd_mdns_responder_on_message(s->responder, s->msg, adapter, &d->src, own, now);
     if (fipsd_mdns_is_response(s->msg)) {
-        fipsd_mdns_browser_ingest(s->browser, s->msg, d->ifindex, now);
+        fipsd_mdns_browser_ingest(s->browser, s->msg, adapter, now);
         drain_browser(s, now);
     }
 }

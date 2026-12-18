@@ -184,19 +184,17 @@ set_tests_properties(FipsNodeStartStopRaceTest PROPERTIES TIMEOUT 300 LABELS "fi
 nostrc_describe_test(FipsNodeStartStopRaceTest OWNER fipsd TARGETS fipsnode_start_stop_test)
 
 # Production browser and public event/snapshot path, with in-memory I/O.
-if(NOT WIN32)
-  add_executable(fipsnode_lan_test test_fipsnode_lan.c
-    ../src/embed/node.c ../src/embed/status.c ../src/embed/stream.c ../src/embed/wake.c)
-  target_compile_definitions(fipsnode_lan_test PRIVATE FIPSNODE_TEST_SEAMS FIPS_NODE_STATIC)
-  target_include_directories(fipsnode_lan_test PRIVATE
-    "${CMAKE_CURRENT_LIST_DIR}/../include" "${CMAKE_CURRENT_LIST_DIR}/../src"
-    "$<TARGET_PROPERTY:fipsnode_objects,INCLUDE_DIRECTORIES>")
-  target_link_libraries(fipsnode_lan_test PRIVATE fipsd_lib Threads::Threads)
-  set_target_properties(fipsnode_lan_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
-  target_compile_options(fipsnode_lan_test PRIVATE -UNDEBUG)
-  apply_warnings(fipsnode_lan_test)
-  add_dependencies(fipsd_tests fipsnode_lan_test)
-  add_test(NAME FipsNodeLanSnapshotTest COMMAND fipsnode_lan_test)
-  set_tests_properties(FipsNodeLanSnapshotTest PROPERTIES TIMEOUT 30 LABELS "fips;node;fipsnode;mdns")
-  nostrc_describe_test(FipsNodeLanSnapshotTest OWNER fipsd TARGETS fipsnode_lan_test)
-endif()
+add_executable(fipsnode_lan_test test_fipsnode_lan.c
+  ../src/embed/node.c ../src/embed/status.c ../src/embed/stream.c ../src/embed/wake.c)
+target_compile_definitions(fipsnode_lan_test PRIVATE FIPSNODE_TEST_SEAMS FIPS_NODE_STATIC)
+target_include_directories(fipsnode_lan_test PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/../include" "${CMAKE_CURRENT_LIST_DIR}/../src"
+  "$<TARGET_PROPERTY:fipsnode_objects,INCLUDE_DIRECTORIES>")
+target_link_libraries(fipsnode_lan_test PRIVATE fipsd_lib Threads::Threads)
+set_target_properties(fipsnode_lan_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+target_compile_options(fipsnode_lan_test PRIVATE -UNDEBUG)
+apply_warnings(fipsnode_lan_test)
+add_dependencies(fipsd_tests fipsnode_lan_test)
+add_test(NAME FipsNodeLanSnapshotTest COMMAND fipsnode_lan_test)
+set_tests_properties(FipsNodeLanSnapshotTest PROPERTIES TIMEOUT 30 LABELS "fips;node;fipsnode;mdns")
+nostrc_describe_test(FipsNodeLanSnapshotTest OWNER fipsd TARGETS fipsnode_lan_test)

@@ -6,7 +6,9 @@
 #include <fips/identity/encoding.h>
 #include <assert.h>
 #include <errno.h>
+#if !defined(_WIN32)
 #include <poll.h>
+#endif
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,12 +19,21 @@ void (*fipsnode_seam_after_thread_create)(fips_node *);
 void (*fipsnode_seam_stop_waiting)(fips_node *);
 
 #define IFINDEX 7u
+#if defined(_WIN32)
+#define IPV6_INDEX 17u
+#else
+#define IPV6_INDEX IFINDEX
+#endif
 #define SERVICE "_test-fips._udp.local."
 #define SCOPE "snapshot-test"
 
 typedef struct fixture {
     GoChannel *rx, *query_sent;
     atomic_bool up;
+#if defined(_WIN32)
+    _Atomic uint32_t zone; /* reported by netmon */
+    uint32_t rx_zone;      /* nonzero sends the fixture packet via IPv6 */
+#endif
     bool closed;
 } fixture;
 
@@ -34,6 +45,9 @@ static fipsd_network_snapshot *network(void *user)
     if (!atomic_load(&f->up)) return net;
     net->interface_count = 1;
     net->interfaces[0] = (fipsd_interface){.name = "test0", .index = IFINDEX, .up = true};
+#if defined(_WIN32)
+    net->interfaces[0].ipv6_index = atomic_load(&f->zone);
+#endif
     net->address_count = 2;
     net->addresses[0] = (fipsd_interface_address){.index = IFINDEX, .ip = {.bytes = {192, 168, 10, 1}, .width = 4}, .prefix = 24};
     net->addresses[1] = (fipsd_interface_address){.index = IFINDEX, .ip = {.bytes = {0xfe, 0x80, [15] = 1}, .width = 16}, .prefix = 64};
@@ -47,8 +61,11 @@ static int io_open(void *user, fipsd_runtime *rt, GoChannel *rx)
 }
 static bool io_join(void *user, uint32_t index, int family, const uint8_t v4[4])
 {
-    (void)user; (void)family; (void)v4;
-    return index == IFINDEX;
+    (void)user; (void)v4;
+#if defined(_WIN32)
+    if (family == AF_INET6) return index == IPV6_INDEX || index == IPV6_INDEX + 1;
+#endif
+    return index == (family == AF_INET6 ? IPV6_INDEX : IFINDEX);
 }
 static void io_leave(void *user, uint32_t index, int family, const uint8_t v4[4])
 {
@@ -76,6 +93,13 @@ static void inject(fixture *f, const uint8_t *buf, size_t len)
     d->ifindex = IFINDEX;
     d->src.port = FIPSD_MDNS_PORT;
     d->src.ip = (fips_ip_addr){.bytes = {192, 168, 10, 2}, .width = 4};
+#if defined(_WIN32)
+    if (f->rx_zone) {
+        d->ifindex = f->rx_zone;
+        d->src.ip = (fips_ip_addr){.bytes = {0xfe, 0x80, [15] = 2}, .width = 16};
+        d->src.scope_id = f->rx_zone;
+    }
+#endif
     d->len = len;
     memcpy(d->bytes, buf, len);
     assert(go_channel_try_send(f->rx, d) == 0);
@@ -114,17 +138,25 @@ static void inject_advert(fixture *f, const char *npub, uint32_t ttl, bool expan
     inject(f, buf, fipsd_mdns_writer_finish(&w));
 }
 
-static void await_event(fips_node *node, int fd, fips_event_kind kind)
+static void await_event(fips_node *node, fips_socket_t fd, fips_event_kind kind)
 {
     fips_event e;
+#if defined(_WIN32)
+    WSAPOLLFD p = {.fd = (SOCKET)fd, .events = POLLRDNORM};
+    assert(WSAPoll(&p, 1, 10000) == 1 && (p.revents & POLLRDNORM));
+#else
     struct pollfd p = {.fd = fd, .events = POLLIN};
     assert(poll(&p, 1, 10000) == 1 && (p.revents & POLLIN));
+#endif
     assert(fips_node_next_event(node, &e) == 0 && e.kind == kind && !e.value);
 }
 
 int main(void)
 {
     fixture f = {.up = true, .query_sent = go_channel_create(1)};
+#if defined(_WIN32)
+    atomic_init(&f.zone, IPV6_INDEX);
+#endif
     GoChannel *wake = go_channel_create(1), *ticks = go_channel_create(1);
     assert(f.query_sent && wake && ticks);
 
@@ -163,7 +195,7 @@ int main(void)
     snap = before;
     assert(fips_node_lan_snapshot(NULL, &snap) == EINVAL);
     assert(fips_node_lan_snapshot(node, &snap) == ENETDOWN && !memcmp(&before, &snap, sizeof snap));
-    int fd = -1;
+    fips_socket_t fd = FIPS_INVALID_SOCKET;
     assert(fips_node_event_fd(node, &fd) == 0);
     assert(fips_node_start(node) == 0);
     await_event(node, fd, FIPS_EVENT_STARTED);
@@ -194,7 +226,7 @@ int main(void)
     assert(fips_node_lan_snapshot(node, &before) == 0 && before.generation == 1 && before.node_count == 1);
     assert(!strcmp(before.nodes[0].npub, npub) && before.nodes[0].endpoint_count == 1);
     const fips_lan_endpoint *ep = &before.nodes[0].endpoints[0];
-    assert(ep->address_len == 16 && ep->scope_id == IFINDEX && ep->port == 3390 && ep->address[15] == 2);
+    assert(ep->address_len == 16 && ep->scope_id == IPV6_INDEX && ep->port == 3390 && ep->address[15] == 2);
     assert(fips_node_lan_snapshot(node, &snap) == 0 && !memcmp(&snap, &before, sizeof snap));
     snap.nodes[0].endpoints[0].port = 1;
     assert(fips_node_lan_snapshot(node, &snap) == 0 && !memcmp(&snap, &before, sizeof snap));
@@ -215,16 +247,31 @@ int main(void)
 
     inject_advert(&f, npub, 120, false);
     await_event(node, fd, FIPS_EVENT_LAN_CHANGED);
-    atomic_store(&f.up, false);
+    uint64_t removed_generation = 7;
+#if defined(_WIN32)
+    /* An unchanged address list with a replacement Winsock zone must
+     * invalidate the old cache entry, then accept IPv6 in the new zone. */
+    atomic_store(&f.zone, IPV6_INDEX + 1);
     assert(go_channel_try_send(wake, &f) == 0);
     await_event(node, fd, FIPS_EVENT_LAN_CHANGED);
     assert(fips_node_lan_snapshot(node, &snap) == 0 && snap.generation == 7 && !snap.node_count);
+    f.rx_zone = IPV6_INDEX + 1;
+    inject_advert(&f, npub, 120, false);
+    await_event(node, fd, FIPS_EVENT_LAN_CHANGED);
+    assert(fips_node_lan_snapshot(node, &snap) == 0 && snap.generation == 8 && snap.node_count == 1);
+    assert(snap.nodes[0].endpoint_count == 1 && snap.nodes[0].endpoints[0].scope_id == IPV6_INDEX + 1);
+    removed_generation = 9;
+#endif
+    atomic_store(&f.up, false);
+    assert(go_channel_try_send(wake, &f) == 0);
+    await_event(node, fd, FIPS_EVENT_LAN_CHANGED);
+    assert(fips_node_lan_snapshot(node, &snap) == 0 && snap.generation == removed_generation && !snap.node_count);
     fips_peer_status peer;
     assert(fips_node_peer_status(node, npub, &peer) == 0 && !peer.configured && !peer.link_up && !peer.session_up);
 
     assert(fips_node_stop(node, FIPS_NODE_STOP_GRACEFUL) == 0);
     await_event(node, fd, FIPS_EVENT_STOPPED);
-    assert(fips_node_lan_snapshot(node, &snap) == ENETDOWN && snap.generation == 7);
+    assert(fips_node_lan_snapshot(node, &snap) == ENETDOWN && snap.generation == removed_generation);
     fips_node_destroy(node);
     assert(f.closed && before.generation == 1 && ep->port == 3390 && !strcmp(before.nodes[0].npub, npub));
     go_channel_unref(wake);

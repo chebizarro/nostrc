@@ -66,7 +66,7 @@ void fipsd_mdns_service_destroy(fipsd_mdns_service *s);
 
 /* A datagram handed from a receiver to the engine; owned, free() it. */
 typedef struct fipsd_mdns_datagram {
-    uint32_t ifindex;          /* arrival interface, 0 when unknown */
+    uint32_t ifindex;          /* native arrival index for src family, 0 when unknown */
     fipsd_mdns_sockaddr src;
     size_t len;
     uint8_t bytes[];

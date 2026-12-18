@@ -308,17 +308,17 @@ if(WIN32)
   # (nostrc-iq1n9.6.2) the TUN owner on Wintun with the IPv6 shim, and
   # (nostrc-iq1n9.6.3) the control socket on TCP 127.0.0.1:21210. These
   # subsystems still need POSIX facilities (AF_UNIX/SCM_RIGHTS, ifaddrs,
-  # multicast enumeration, POSIX descriptors in the stream owners): their
+  # POSIX descriptors in the stream owners): their
   # sources leave the library and *_unsupported.c stubs stand in, which fail
   # start-up when the feature is configured (DNS, on by default, warns
   # instead). The native API stays out: Windows has no SCM_RIGHTS, the
   # mechanism it is built on (upstream does not build it there either).
   get_target_property(_fipsd_sources fipsd_lib SOURCES)
   list(FILTER _fipsd_sources EXCLUDE REGEX
-    "^src/(dns/(resolver|service|hosts)\\.c|mdns/|native/|transport/(tcp|tor|socks5)/)")
+    "^src/(dns/(resolver|service|hosts)\\.c|native/|transport/(tcp|tor|socks5)/)")
   set_property(TARGET fipsd_lib PROPERTY SOURCES ${_fipsd_sources})
   target_sources(fipsd_lib PRIVATE src/node/ifinfo_win32.c
-    src/dns/service_unsupported.c src/mdns/mdns_unsupported.c
+    src/dns/service_unsupported.c
     src/native/api_unsupported.c
     src/transport/tcp/tcp_unsupported.c src/transport/tor/tor_unsupported.c)
 endif()
