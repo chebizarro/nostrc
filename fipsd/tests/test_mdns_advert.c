@@ -28,6 +28,7 @@
 #include "node/context.h"
 #include "node/handlers/handlers.h"
 #include "transport/udp/udp.h"
+#include "transport/sockos.h"
 #include "config/config.h"
 #include "select.h"
 #include "test_tmpdir.h"
@@ -118,6 +119,9 @@ static fipsd_network_snapshot *lan_read(void *user)
     s->interface_count = 1;
     snprintf(s->interfaces[0].name, sizeof s->interfaces[0].name, "lan0");
     s->interfaces[0].index = LINK_IF; s->interfaces[0].up = true; s->interfaces[0].carrier = true;
+#if defined(_WIN32)
+    s->interfaces[0].ipv6_index = LINK_IF;
+#endif
     s->address_count = 2;
     s->addresses[0] = (fipsd_interface_address){.index = LINK_IF, .ip = {.bytes = {127, 0, 0, 1}, .width = 4}, .prefix = 8};
     s->addresses[1] = (fipsd_interface_address){.index = LINK_IF, .ip = {.width = 16}, .prefix = 64};
@@ -390,12 +394,12 @@ static bool answers_legacy(rig *r)
 /* ---- cases -------------------------------------------------------------- */
 static bool ipv6_loopback(void)
 {
-    int fd = socket(AF_INET6, SOCK_DGRAM, 0);
-    if (fd < 0) return false;
+    gof_socket_t fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd == GOF_INVALID_SOCKET) return false;
     struct sockaddr_in6 a = {.sin6_family = AF_INET6};
     a.sin6_addr = in6addr_loopback;
     bool ok = bind(fd, (struct sockaddr *)&a, sizeof a) == 0;
-    close(fd);
+    fipsd_socket_close(fd);
     return ok;
 }
 static void posture_and_families(void)
@@ -509,11 +513,18 @@ static void families(void)
 }
 int main(void)
 {
+#if defined(_WIN32)
+    WSADATA wsa;
+    assert(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+#endif
     (void)fipsd_test_tmpdir(NULL);
     families();
     posture_and_families();
     withdraw_to_browsing();
     browse_only();
+#if defined(_WIN32)
+    assert(WSACleanup() == 0);
+#endif
     puts("mdns advert: ok");
     return 0;
 }

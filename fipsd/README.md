@@ -2423,7 +2423,14 @@ LAN half of `src/node/lifecycle/mod.rs` and `src/node/peering/lan.rs`. It is a
 self-contained implementation of the needed protocol subset on two multicast
 UDP sockets under libgo fiber I/O. It adds no runtime dependency: no Avahi, no
 `dns_sd`, no mDNSResponder client. The sockets share port 5353 with the
-system responder through `SO_REUSEADDR`/`SO_REUSEPORT`.
+system responder through `SO_REUSEADDR` (and `SO_REUSEPORT` on POSIX).
+
+On Windows, the same engine uses overlapped Winsock datagrams. Packet info
+supplies the receiving interface index, and IP Helper supplies the adapter
+addresses, family-specific indices and interface/address change notifications.
+An IPv6 link-local endpoint carries the local adapter's IPv6 index as its zone.
+No Windows DNS-SD service is required. An inbound UDP 5353 firewall policy
+that blocks local-link multicast can prevent discovery.
 
 Off by default, as upstream. With `node.rendezvous.lan.enabled: true` the
 daemon publishes `_fips._udp.local.` on every up, non-loopback interface and

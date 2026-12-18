@@ -299,7 +299,14 @@ static bool refresh(fipsd_netmon *m, bool backstop)
             ok = emit(m, FIPSD_INTERFACE_UP, cur->index, s->generation, backstop, cur);
         if (was && was->up && !cur->up)
             ok = emit(m, FIPSD_INTERFACE_DOWN, cur->index, s->generation, backstop, cur);
-        if (ok && (!prev || !addresses_equal(prev, s, cur->index)))
+        bool address_change = !prev || !addresses_equal(prev, s, cur->index);
+#if defined(_WIN32)
+        /* A change of Winsock IPv6 zone or multicast eligibility matters
+         * to mDNS even if every address and prefix stays the same. */
+        if (was && (was->ipv6_index != cur->ipv6_index || was->no_multicast != cur->no_multicast))
+            address_change = true;
+#endif
+        if (ok && address_change)
             ok = emit(m, FIPSD_INTERFACE_ADDR_CHANGE, cur->index, s->generation, backstop, cur);
     }
     if (prev) for (size_t i = 0; ok && i < prev->interface_count; ++i) {

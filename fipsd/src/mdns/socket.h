@@ -1,7 +1,7 @@
 #ifndef FIPSD_MDNS_SOCKET_H
 #define FIPSD_MDNS_SOCKET_H
 /* The default mDNS I/O: one IPv4 socket on 0.0.0.0:5353 and one IPv6
- * (V6ONLY) on [::]:5353, both with SO_REUSEADDR/SO_REUSEPORT so they share
+ * (V6ONLY) on [::]:5353, with SO_REUSEADDR (and SO_REUSEPORT on POSIX) so they share
  * the port with the system responder (mDNSResponder, avahi-daemon,
  * systemd-resolved), multicast TTL/hop limit 255 (RFC 6762 Section 11),
  * multicast loop on (nodes on one host must hear each other), the arrival
@@ -11,12 +11,13 @@
  * whose socket cannot be opened is left out; open fails only when neither
  * opens. */
 #include "mdns/mdns.h"
+#include <libgo/fiber.h>
 #include <stdatomic.h>
 
 struct fipsd_mdns_sockets;
 typedef struct fipsd_mdns_receiver { struct fipsd_mdns_sockets *owner; int index; } fipsd_mdns_receiver;
 typedef struct fipsd_mdns_sockets {
-    int fd[2];                 /* IPv4, IPv6; -1 when absent */
+    gof_socket_t fd[2];        /* IPv4, IPv6; GOF_INVALID_SOCKET when absent */
     GoChannel *rx, *done;
     atomic_bool stopping;
     int receivers;

@@ -57,6 +57,9 @@
 /* One enabled interface and its own addresses. */
 typedef struct fipsd_mdns_iface_addrs {
     uint32_t index;
+#if defined(_WIN32)
+    uint32_t ipv6_index; /* I/O only; the responder and cache use index */
+#endif
     size_t v4_count, v6_count;
     uint8_t v4[FIPSD_MDNS_IFACE_ADDRS][4];
     uint8_t v6[FIPSD_MDNS_IFACE_ADDRS][16];

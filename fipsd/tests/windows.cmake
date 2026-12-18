@@ -253,6 +253,7 @@ pkg_check_modules(FIPSD_RELAY_TEST QUIET IMPORTED_TARGET libsoup-3.0)
 
 # libfipsnode, the embedded node library (nostrc-n64iq.7/.8).
 include("${CMAKE_CURRENT_LIST_DIR}/fipsnode.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/mdns.cmake")
 
 # A full UDP send buffer holds sends, never drops them (nostrc-6onh5): the
 # seam cases, including WSAEWOULDBLOCK and an aborted pending overlapped send.
