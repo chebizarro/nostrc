@@ -63,11 +63,13 @@ typedef enum {
     REQ_GATED,          /* auth-required: until authenticated, then EVENT+EOSE */
     REQ_REFUSE_ALWAYS,  /* auth-required: even after AUTH (identity not enough) */
     REQ_BLOCKED,        /* blocked: */
-    REQ_RATE_ONCE       /* first REQ rate-limited:, then EVENT+EOSE */
+    REQ_RATE_ONCE,      /* first REQ rate-limited:, then EVENT+EOSE */
+    REQ_LIVE           /* initial EOSE only; EVENT is sent later on command */
 } ReqPolicy;
 
-enum { CMD_RECHALLENGE = 1, CMD_DROP = 2, CMD_PUBLISH_OK, CMD_PUBLISH_REJECT, CMD_REPLAY };
+enum { CMD_RECHALLENGE = 1, CMD_DROP = 2, CMD_PUBLISH_OK, CMD_PUBLISH_REJECT, CMD_REPLAY, CMD_LIVE };
 static void fixture_signal(void);
+static void capture_req(int n, const char *text);
 
 typedef struct {
     struct lws_context *ctx;
@@ -85,6 +87,7 @@ typedef struct {
     atomic_int publishes;
     atomic_int recovered_since;
     atomic_bool expect_recovery_since;
+    atomic_bool capture_reqs;
     atomic_int connections;
     atomic_int reqs;
     atomic_int auths;          /* ["AUTH",...] frames received */
@@ -186,6 +189,7 @@ static void on_req(struct lws *wsi, Conn *c, const char *text) {
         nostr_envelope_free(env);
     }
     int n = atomic_fetch_add(&fx.reqs, 1);
+    if (atomic_load(&fx.capture_reqs) && n < 2) capture_req(n, text);
     ReqPolicy policy = (ReqPolicy)atomic_load(&fx.policy);
     const char *closed = NULL;
     if (policy == REQ_BLOCKED) closed = "blocked: you are blocked";
@@ -196,7 +200,8 @@ static void on_req(struct lws *wsi, Conn *c, const char *text) {
         push(wsi, c, fmt("[\"CLOSED\",\"%s\",\"%s\"]", id, closed));
         return;
     }
-    push(wsi, c, fmt("[\"EVENT\",\"%s\",%s]", id, fx.event_json));
+    if (policy != REQ_LIVE || n > 0)
+        push(wsi, c, fmt("[\"EVENT\",\"%s\",%s]", id, fx.event_json));
     push(wsi, c, fmt("[\"EOSE\",\"%s\"]", id, NULL));
 }
 
@@ -222,10 +227,11 @@ static int callback(struct lws *wsi, enum lws_callback_reasons reason,
                 "[\"OK\",\"%s\",false,\"%s\"]", a->publish_id,
                 cmd == CMD_PUBLISH_OK ? "" : "blocked: fixture rejection"));
         }
-        if (cmd == CMD_REPLAY)
+        if (cmd == CMD_REPLAY || cmd == CMD_LIVE)
             for (size_t i = 0; i < a->subscriptions_count; i++) {
                 push(fx.active, a, fmt("[\"EVENT\",\"%s\",%s]", a->subscriptions[i], fx.event_json));
-                push(fx.active, a, fmt("[\"EOSE\",\"%s\"]", a->subscriptions[i], NULL));
+                if (cmd == CMD_REPLAY)
+                    push(fx.active, a, fmt("[\"EOSE\",\"%s\"]", a->subscriptions[i], NULL));
             }
         if (cmd == CMD_REPLAY)
             push(fx.active, a, fmt("[\"OK\",\"%s\",true,\"%s\"]", "replay-barrier", ""));
@@ -316,6 +322,7 @@ static void fixture_start(ReqPolicy policy, bool accept) {
     atomic_store(&fx.publishes, 0);
     atomic_store(&fx.recovered_since, 0);
     atomic_store(&fx.expect_recovery_since, false);
+    atomic_store(&fx.capture_reqs, false);
     atomic_store(&fx.connections, 0);
     atomic_store(&fx.reqs, 0);
     atomic_store(&fx.auths, 0);
@@ -376,6 +383,7 @@ static struct {
     Boundary boundaries[64];
     int n_boundaries;
     int events;
+    char req_wire[2][1024];
     NostrRelayFrameInfo last_ok_frame;
     int ok_frames;
     char *sk;
@@ -394,11 +402,19 @@ static void fixture_signal(void) {
     pthread_mutex_unlock(&obs.mu);
 }
 
+static void capture_req(int n, const char *text) {
+    pthread_mutex_lock(&obs.mu);
+    CHECK(strlen(text) < sizeof(obs.req_wire[n]));
+    strcpy(obs.req_wire[n], text);
+    pthread_mutex_unlock(&obs.mu);
+}
+
 static void obs_reset(void) {
     pthread_mutex_lock(&obs.mu);
     for (int i = 0; i < obs.n_held; i++) nostr_relay_auth_request_unref(obs.held[i]);
     obs.n_held = obs.n_results = obs.n_boundaries = obs.events = obs.cancels = obs.ok_frames = 0;
     obs.challenges = 0;
+    memset(obs.req_wire, 0, sizeof(obs.req_wire));
     obs.async = false;
     pthread_mutex_unlock(&obs.mu);
 }
@@ -1114,6 +1130,10 @@ static void test_pool_backoff(void) {
  * and wire fixture. The only bounded waits are hang watchdogs. */
 typedef struct {
     int events, eoses, closed;
+    uint64_t eose_generation;
+    NostrPoolRecovery recovery;
+    NostrSimplePool *pool;
+    int64_t last_live_since;
     bool block, entered, release, close_started, close_done, self_close;
 } HandleObs;
 
@@ -1121,6 +1141,7 @@ static void handle_event(NostrPoolSubscription *h, NostrIncomingEvent *in, void 
     HandleObs *o = data;
     pthread_mutex_lock(&obs.mu);
     o->events++;
+    if (o->pool) o->last_live_since = nostr_simple_pool_get_callback_live_since(o->pool);
     if (o->block) {
         o->entered = true;
         pthread_cond_broadcast(&obs.cv);
@@ -1138,8 +1159,13 @@ static void handle_state(NostrPoolSubscription *h, NostrRelay *relay, const char
     CHECK(info && info->frame.connection_generation > 0);
     HandleObs *o = data;
     pthread_mutex_lock(&obs.mu);
-    if (!strcmp(state, "EOSE")) o->eoses++;
-    else o->closed++;
+    if (!strcmp(state, "EOSE")) {
+        o->eoses++;
+        o->eose_generation = info->frame.connection_generation;
+    } else {
+        o->closed++;
+        o->recovery = info->recovery;
+    }
     pthread_cond_broadcast(&obs.cv);
     pthread_mutex_unlock(&obs.mu);
 }
@@ -1227,6 +1253,94 @@ static void test_handles(void) {
     CHECK(before[0].url[0] && after[0].url[0]); /* outlive pool */
     nostr_simple_pool_snapshot_relays_free(before, n);
     nostr_simple_pool_snapshot_relays_free(after, n);
+}
+
+static void run_handle_recovery_filters(bool preserve, bool auth) {
+    PoolCase pc = pool_case(auth ? REQ_GATED : REQ_LIVE, true,
+                            NOSTR_RELAY_AUTH_ON_DEMAND, auth);
+    if (auth) CHECK(nostr_simple_pool_set_recovery_window(pc.pool, 60));
+    atomic_store(&fx.capture_reqs, true);
+
+    NostrFilters *filters = nostr_filters_new();
+    NostrFilter *f = nostr_filter_new();
+    int kind = 1;
+    nostr_filter_set_kinds(f, &kind, 1);
+    nostr_filter_set_since_i64(f, 42);
+    nostr_filter_set_limit(f, 3);
+    CHECK(nostr_filters_add(filters, f));
+    nostr_filter_free(f);
+    f = nostr_filter_new();
+    kind = 2;
+    nostr_filter_set_kinds(f, &kind, 1);
+    nostr_filter_set_limit(f, 7);
+    CHECK(nostr_filters_add(filters, f));
+    nostr_filter_free(f);
+
+    HandleObs o = {.pool = pc.pool};
+    const char *urls[] = {fx.url};
+    const int64_t started = (int64_t)time(NULL);
+    const uint64_t conn = nostr_relay_get_connection_generation(pc.relay);
+    NostrPoolSubscription *h = preserve
+        ? nostr_simple_pool_subscription_open_full(pc.pool, urls, 1, filters,
+                                                   false, true, handle_event, handle_state, &o)
+        : nostr_simple_pool_subscription_open(pc.pool, urls, 1, filters,
+                                              false, handle_event, handle_state, &o);
+    CHECK(h);
+    nostr_filters_free(filters);
+    if (auth) {
+        WAIT_FOR(o.eoses == 1 && obs.n_results == 1);
+        CHECK(o.closed == 1 && o.recovery == NOSTR_POOL_RECOVERY_AWAIT_AUTH);
+        CHECK(obs.results[0].state == NOSTR_RELAY_AUTH_STATE_ACCEPTED);
+        CHECK(o.eose_generation == conn && atomic_load(&fx.auths) == 1);
+    } else {
+        WAIT_FOR(o.eoses == 1);
+        CHECK(o.events == 0);
+        fixture_command(CMD_LIVE);
+        WAIT_FOR(o.events == 1); /* event after initial EOSE, before loss */
+        CHECK(o.last_live_since > 0);
+        fixture_command(CMD_DROP);
+        WAIT_FOR(o.eoses == 2);
+        CHECK(o.eose_generation > conn && o.events == 2 && o.closed == 0);
+        CHECK(o.last_live_since == 0); /* recovered history must not inherit live EOSE */
+    }
+    CHECK(atomic_load(&fx.reqs) == 2);
+    pthread_mutex_lock(&obs.mu);
+    const char *first = strchr(obs.req_wire[0] + strlen("[\"REQ\",\""), '"');
+    const char *second = strchr(obs.req_wire[1] + strlen("[\"REQ\",\""), '"');
+    CHECK(first && second);
+    /* Everything after the subscription ID (which can change after CLOSED)
+     * must be byte-identical with preservation enabled. */
+    CHECK((strcmp(first, second) == 0) == preserve);
+    for (int i = 0; i <= 1; i++) {
+        NostrEnvelope *env = nostr_envelope_parse(obs.req_wire[i]);
+        CHECK(env && env->type == NOSTR_ENVELOPE_REQ);
+        NostrFilters *wire = ((NostrReqEnvelope *)env)->filters;
+        CHECK(wire && wire->count == 2);
+        CHECK(wire->filters[0].limit == 3 && wire->filters[1].limit == 7);
+        if (i == 0 || preserve) {
+            CHECK(wire->filters[0].since == 42 && wire->filters[1].since == 0);
+        } else {
+            int64_t since = wire->filters[0].since;
+            CHECK(since >= started - 65 && since <= (int64_t)time(NULL));
+            CHECK(wire->filters[1].since == since);
+        }
+        nostr_envelope_free(env);
+    }
+    pthread_mutex_unlock(&obs.mu);
+    nostr_pool_subscription_free(h);
+    pool_case_end(&pc);
+}
+
+static void test_handle_reconnect_filters(void) {
+    run_handle_recovery_filters(false, false);
+    obs_reset();
+    run_handle_recovery_filters(true, false);
+}
+
+static void test_handle_auth_filters(void) {
+    run_handle_recovery_filters(false, true);
+    obs_reset();
+    run_handle_recovery_filters(true, true);
 }
 
 static void test_handle_held_close(void) {
@@ -1532,6 +1646,8 @@ int main(int argc, char **argv) {
         { "unanswered", test_unanswered }, { "admission", test_admission },
         { "pool-auth", test_pool_auth }, { "pool-reject", test_pool_reject },
         { "pool-refused", test_pool_refused }, { "pool-handrolled", test_pool_handrolled }, { "pool-reconnect", test_pool_reconnect },
+        { "handle-reconnect-filters", test_handle_reconnect_filters },
+        { "handle-auth-filters", test_handle_auth_filters },
         { "handles", test_handles }, { "handle-self-close", test_handle_self_close }, { "handle-held-close", test_handle_held_close },
         { "handle-close-race", test_handle_close_race },
         { "handle-backoff-snapshot", test_handle_backoff_snapshot },

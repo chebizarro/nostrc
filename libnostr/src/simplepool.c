@@ -52,6 +52,7 @@ struct NostrPoolSubscription {
     NostrRelay **relays;             /* borrowed from pool */
     size_t relay_count;
     bool unique;
+    bool preserve_filters_on_recovery;
     GoHashMap *seen;
     char *seen_ring[4096];
     size_t seen_pos;
@@ -1809,7 +1810,8 @@ static bool pool_fire_locked(NostrSimplePool *pool, NostrRelay *relay,
      * filters when AUTH accepts it later. Recompute from local time, never an
      * event's timestamp, just like the relay's live-subscription refire. */
     unsigned window = pool_recovery_window(pool);
-    if (recovery && window) {
+    bool preserve = owner && owner->preserve_filters_on_recovery;
+    if (recovery && window && !preserve) {
         int64_t since = (int64_t)time(NULL) - window;
         for (size_t i = 0; i < sub->filters->count; i++)
             sub->filters->filters[i].since = since;
@@ -1817,7 +1819,8 @@ static bool pool_fire_locked(NostrSimplePool *pool, NostrRelay *relay,
     PoolOwnedSub *binding = owner ? calloc(1, sizeof(*binding)) : NULL;
     if (owner && !binding) { nostr_subscription_free(sub); return false; }
     nostr_subscription_set_duplicate_delivery(sub, owner ? !owner->unique : !pool->dedup_unique);
-    nostr_subscription_set_recovery_window(sub, pool_recovery_window(pool));
+    nostr_subscription_set_recovery_window(sub, window);
+    if (preserve) nostr_subscription_preserve_filters_on_recovery(sub);
     Error *err = NULL;
     if (!nostr_subscription_fire(sub, &err)) {
         fprintf(stderr, "[simplepool] %s fire failed on %s: %s\n", what,
@@ -2353,6 +2356,14 @@ void nostr_simple_pool_get_brown_list_stats(NostrSimplePool *pool, NostrBrownLis
 NostrPoolSubscription *nostr_simple_pool_subscription_open(
     NostrSimplePool *pool, const char **urls, size_t count, const NostrFilters *filters,
     bool unique, NostrPoolEventFunc event, NostrPoolStateFunc state, void *data) {
+    return nostr_simple_pool_subscription_open_full(pool, urls, count, filters, unique,
+                                                    false, event, state, data);
+}
+
+NostrPoolSubscription *nostr_simple_pool_subscription_open_full(
+    NostrSimplePool *pool, const char **urls, size_t count, const NostrFilters *filters,
+    bool unique, bool preserve_filters_on_recovery,
+    NostrPoolEventFunc event, NostrPoolStateFunc state, void *data) {
     if (!pool || !pool->sub_registry || !urls || !count || !filters || !filters->count)
         return NULL;
     NostrPoolSubscription *h = calloc(1, sizeof(*h));
@@ -2378,6 +2389,7 @@ NostrPoolSubscription *nostr_simple_pool_subscription_open(
         if (!duplicate) h->relays[h->relay_count++] = r;
     }
     h->pool = pool; h->unique = unique;
+    h->preserve_filters_on_recovery = preserve_filters_on_recovery;
     h->event = event; h->state = state; h->data = data;
     pthread_mutex_lock(&pool->pool_mutex);
     atomic_fetch_add(&h->refs, 1); /* registry ownership */
