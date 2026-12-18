@@ -399,7 +399,7 @@ other components and all version/release/tag values are unchanged.
 
 | Component | Path | Declared version | Latest release | Release tag | Authoritative version source(s) |
 | --- | --- | --- | --- | --- | --- |
-| libnostr | `libnostr/` | 2.6.0 | Unreleased | — | `libnostr/CMakeLists.txt`; nostrc-x7fpk and nostrc-4kfpm: MINOR, additive per-relay reconnect and WebSocket idle policy and opt-in scoped recovery filter preservation |
+| libnostr | `libnostr/` | 2.6.0 | Unreleased | — | `libnostr/CMakeLists.txt`; nostrc-09y76, nostrc-x7fpk, nostrc-4kfpm: MINOR, opt-in dial admission, reconnect/idle policy and scoped recovery filters; no default, layout or wire change; nostrc-0cfsg.36.24: no bump, PATCH-class fold into 2.6.0: the libjson backend replaces (frees) the default empty tags when deserializing tags; no API/ABI change |
 | libjson (libnostr-json) | `libjson/` | 2.0.2 | Unreleased | — | `libjson/CMakeLists.txt` (`declare_component_version`) |
 | libgo | `libgo/` | 0.3.1 | Unreleased | — | `libgo/CMakeLists.txt` |
 | libfips-core | `libfips-core/` | 0.2.0 | Unreleased | — | `libfips-core/CMakeLists.txt` (`declare_component_version`); nostrc-qtpj9.14: MINOR (0.x breaking): remove superseded FMP pending-leg APIs; no published tag change |

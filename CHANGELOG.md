@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- libnostr 2.6.0: opt-in dial admission for discovered relays. Resolve and
+  check each candidate on every connection attempt, then dial a checked
+  numeric address without changing the verified TLS hostname (nostrc-09y76).
+
 ### Groundhog 0.14.0
 
 Buzz support is preliminary in the 0.14.0 alphas. Attachments have not been tested

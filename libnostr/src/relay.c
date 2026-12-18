@@ -145,13 +145,6 @@ static uint64_t calculate_backoff_with_jitter(int attempt,
                                               const NostrRelayReconnectPolicy *policy);
 static bool relay_attempt_reconnect(NostrRelay *r);
 
-static NostrConnection *relay_open_connection(NostrRelay *relay, GoContext *cancel) {
-    nsync_mu_lock(&relay->priv->mutex);
-    NostrRelayReconnectPolicy policy = relay->priv->reconnect_policy;
-    nsync_mu_unlock(&relay->priv->mutex);
-    return nostr_connection_new_with_keepalive(relay->url, cancel, policy.ws_ping_seconds,
-                                               policy.ws_hangup_seconds);
-}
 static void relay_debug_emit(NostrRelay *r, const char *s) {
     if (!r || !r->priv || !r->priv->debug_raw || !s) return;
     char *copy = strdup(s);
@@ -664,6 +657,15 @@ GoChannel *nostr_relay_get_write_channel(const NostrRelay *relay) {
 }
 
 NostrRelay *nostr_relay_new(GoContext *context, const char *url, Error **err) {
+    return nostr_relay_new_with_dial_policy(context, url, NULL, err);
+}
+
+NostrRelay *nostr_relay_new_with_dial_policy(GoContext *context, const char *url,
+                                           const NostrDialPolicy *policy, Error **err) {
+    if (policy && (!policy->resolve || !policy->allow_address)) {
+        if (err) *err = new_error(1, "incomplete relay dial policy");
+        return NULL;
+    }
     if (url == NULL) {
         if (err) *err = new_error(1, "invalid relay URL");
         return NULL;
@@ -683,6 +685,7 @@ NostrRelay *nostr_relay_new(GoContext *context, const char *url, Error **err) {
     relay->refcount = 1;
 
     relay->priv = priv;
+    if (policy) priv->dial_policy = *policy;
     nsync_mu_init(&relay->priv->mutex);
     relay->priv->connection_context = cancellabe.context;
     relay->priv->connection_context_cancel = cancellabe.cancel;
@@ -960,6 +963,18 @@ void nostr_relay_test_set_reconnect_hook(NostrRelayDialHook hook, void *data) {
     atomic_store(&g_reconnect_hook, hook);
 }
 
+/* Shared by initial connect, pool-driven redial, and the relay's reconnect. */
+static NostrConnection *relay_dial_connection(NostrRelay *relay, GoContext *cancel) {
+    const NostrDialPolicy *policy = &relay->priv->dial_policy;
+    nsync_mu_lock(&relay->priv->mutex);
+    NostrRelayReconnectPolicy reconnect = relay->priv->reconnect_policy;
+    nsync_mu_unlock(&relay->priv->mutex);
+    return nostr_connection_new_with_dial_options(relay->url, cancel,
+                                                  policy->resolve ? policy : NULL,
+                                                  reconnect.ws_ping_seconds,
+                                                  reconnect.ws_hangup_seconds);
+}
+
 bool nostr_relay_connect(NostrRelay *relay, Error **err) {
     return nostr_relay_connect_with_context(relay, NULL, err);
 }
@@ -988,7 +1003,7 @@ bool nostr_relay_connect_with_context(NostrRelay *relay, GoContext *cancel, Erro
     /* Set state to connecting (nostrc-4du) */
     relay_set_state(relay, NOSTR_RELAY_STATE_CONNECTING);
 
-    NostrConnection *conn = relay_open_connection(relay, cancel);
+    NostrConnection *conn = relay_dial_connection(relay, cancel);
     if (!conn) {
         relay_set_state(relay, NOSTR_RELAY_STATE_DISCONNECTED);
         if (err) *err = new_error(1, "error opening websocket to '%s'\n", relay->url);
@@ -1358,7 +1373,7 @@ static bool relay_attempt_reconnect(NostrRelay *r) {
     relay_retire_connection(r, old_conn);
 
     /* Create new connection */
-    NostrConnection *new_conn = relay_open_connection(r, r->priv->connection_context);
+    NostrConnection *new_conn = relay_dial_connection(r, r->priv->connection_context);
     if (!new_conn) {
         relay_set_state(r, NOSTR_RELAY_STATE_DISCONNECTED);
         return false;

@@ -20,7 +20,7 @@ struct _NostrRelayPrivate {
 
     GoContext *connection_context;
     CancelFunc connection_context_cancel;
-    // cancel_func
+    NostrDialPolicy dial_policy; /* immutable; resolve == NULL for legacy dials */
 
     char *challenge;
     uint64_t auth_generation; /* Changes on reconnect or a different challenge. */

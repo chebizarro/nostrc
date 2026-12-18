@@ -136,6 +136,12 @@ typedef struct _NostrDirectedFilters {
  * Returns: (transfer full): newly-allocated `NostrSimplePool*`
  */
 NOSTR_API NostrSimplePool *nostr_simple_pool_new(void);
+/* Apply one policy to every URL registered in this pool. Use a separate pool
+ * for legacy/configured relays. An opted-in pool does not accept externally
+ * constructed relays via add_relay(). The policy is copied, but user_data
+ * must outlive the pool and any retained references to its relays; callbacks
+ * must support concurrent calls. NULL preserves legacy behavior. */
+NOSTR_API NostrSimplePool *nostr_simple_pool_new_with_dial_policy(const NostrDialPolicy *policy);
 /**
  * nostr_simple_pool_free:
  * @pool: (transfer full): pool to free

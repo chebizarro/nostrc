@@ -9,6 +9,9 @@
 #include "nostr-connection.h"
 #include "nsync.h"
 #include <libwebsockets.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -64,6 +67,7 @@ struct _NostrConnectionPrivate {
     /* Persisted connect parameters (nostrc-dns-lifetime): pointers passed to
      * lws_client_connect_via_info() must outlive the transient request object. */
     char connect_host[256];
+    char connect_address[INET6_ADDRSTRLEN]; /* optional pinned destination */
     char connect_path[512];
     int connect_port;
     int connect_use_ssl;
@@ -71,9 +75,10 @@ struct _NostrConnectionPrivate {
 };
 
 struct _NostrConnection;
-NostrConnection *nostr_connection_new_with_keepalive(const char *url, GoContext *cancel,
-                                                     uint16_t ping_seconds,
-                                                     uint16_t hangup_seconds);
+NostrConnection *nostr_connection_new_with_dial_options(const char *url, GoContext *cancel,
+                                                        const NostrDialPolicy *policy,
+                                                        uint16_t ping_seconds,
+                                                        uint16_t hangup_seconds);
 int nostr_connection_wait_handshake(struct _NostrConnection *conn, uint32_t timeout_ms);
 bool nostr_connection_set_delivery_blocked(struct _NostrConnection *conn, bool blocked);
 int nostr_connection_wait_handshake_with_context(struct _NostrConnection *conn,
