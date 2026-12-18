@@ -654,6 +654,15 @@ GoChannel *nostr_relay_get_write_channel(const NostrRelay *relay) {
 }
 
 NostrRelay *nostr_relay_new(GoContext *context, const char *url, Error **err) {
+    return nostr_relay_new_with_dial_policy(context, url, NULL, err);
+}
+
+NostrRelay *nostr_relay_new_with_dial_policy(GoContext *context, const char *url,
+                                           const NostrDialPolicy *policy, Error **err) {
+    if (policy && (!policy->resolve || !policy->allow_address)) {
+        if (err) *err = new_error(1, "incomplete relay dial policy");
+        return NULL;
+    }
     if (url == NULL) {
         if (err) *err = new_error(1, "invalid relay URL");
         return NULL;
@@ -673,6 +682,7 @@ NostrRelay *nostr_relay_new(GoContext *context, const char *url, Error **err) {
     relay->refcount = 1;
 
     relay->priv = priv;
+    if (policy) priv->dial_policy = *policy;
     nsync_mu_init(&relay->priv->mutex);
     relay->priv->connection_context = cancellabe.context;
     relay->priv->connection_context_cancel = cancellabe.cancel;
@@ -950,6 +960,13 @@ void nostr_relay_test_set_reconnect_hook(NostrRelayDialHook hook, void *data) {
     atomic_store(&g_reconnect_hook, hook);
 }
 
+/* Shared by initial connect, pool-driven redial, and the relay's reconnect. */
+static NostrConnection *relay_dial_connection(NostrRelay *relay, GoContext *cancel) {
+    const NostrDialPolicy *policy = &relay->priv->dial_policy;
+    return nostr_connection_new_with_dial_policy(relay->url, cancel,
+                                                 policy->resolve ? policy : NULL);
+}
+
 bool nostr_relay_connect(NostrRelay *relay, Error **err) {
     return nostr_relay_connect_with_context(relay, NULL, err);
 }
@@ -978,7 +995,7 @@ bool nostr_relay_connect_with_context(NostrRelay *relay, GoContext *cancel, Erro
     /* Set state to connecting (nostrc-4du) */
     relay_set_state(relay, NOSTR_RELAY_STATE_CONNECTING);
 
-    NostrConnection *conn = nostr_connection_new_with_context(relay->url, cancel);
+    NostrConnection *conn = relay_dial_connection(relay, cancel);
     if (!conn) {
         relay_set_state(relay, NOSTR_RELAY_STATE_DISCONNECTED);
         if (err) *err = new_error(1, "error opening websocket to '%s'\n", relay->url);
@@ -1344,7 +1361,7 @@ static bool relay_attempt_reconnect(NostrRelay *r) {
     relay_retire_connection(r, old_conn);
 
     /* Create new connection */
-    NostrConnection *new_conn = nostr_connection_new_with_context(r->url, r->priv->connection_context);
+    NostrConnection *new_conn = relay_dial_connection(r, r->priv->connection_context);
     if (!new_conn) {
         relay_set_state(r, NOSTR_RELAY_STATE_DISCONNECTED);
         return false;

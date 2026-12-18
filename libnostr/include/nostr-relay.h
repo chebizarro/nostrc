@@ -58,6 +58,12 @@ NOSTR_API GType nostr_relay_get_type(void);
  * Returns: (transfer full) (nullable): new relay
  */
 NOSTR_API NostrRelay *nostr_relay_new(GoContext *context, const char *url, Error **err);
+/* Copies the policy; fresh resolution and admission run on every dial,
+ * including reconnect. NULL preserves the legacy behavior. Both callbacks
+ * must support concurrent calls; user_data is borrowed until the last relay
+ * reference is released and all caller-owned connects have returned. */
+NOSTR_API NostrRelay *nostr_relay_new_with_dial_policy(
+    GoContext *context, const char *url, const NostrDialPolicy *policy, Error **err);
 
 /**
  * nostr_relay_free:

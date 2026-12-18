@@ -135,6 +135,7 @@ typedef struct SubscriptionRegistry {
     PoolParked *parked;   /* nostrc-7i6w: pool_mutex */
     PoolLink *link;       /* nostrc-7i6w */
     PoolListen *listens;  /* nostrc-7i6w: pool_mutex */
+    NostrDialPolicy dial_policy; /* immutable after pool construction */
 } SubscriptionRegistry;
 
 /* Caller holds pool_mutex (or delivery_mutex while membership is stable). */
@@ -183,6 +184,7 @@ static SubscriptionRegistry *subscription_registry_new(void) {
     reg->closed_max_ms = POOL_CLOSED_BACKOFF_MAX_MS;
     reg->parked = NULL;
     reg->listens = NULL;
+    reg->dial_policy = (NostrDialPolicy){0};
     reg->link = calloc(1, sizeof(*reg->link));
     if (reg->link) {
         atomic_init(&reg->link->refs, 1);
@@ -578,6 +580,11 @@ static bool pool_dial_relay(NostrSimplePool *pool, NostrRelay *relay,
 
 // Function to create a SimplePool
 NostrSimplePool *nostr_simple_pool_new(void) {
+    return nostr_simple_pool_new_with_dial_policy(NULL);
+}
+
+NostrSimplePool *nostr_simple_pool_new_with_dial_policy(const NostrDialPolicy *policy) {
+    if (policy && (!policy->resolve || !policy->allow_address)) return NULL;
     NostrSimplePool *pool = (NostrSimplePool *)malloc(sizeof(NostrSimplePool));
     if (!pool)
         return NULL;
@@ -612,6 +619,14 @@ NostrSimplePool *nostr_simple_pool_new(void) {
     
     /* Phase 2: Initialize subscription registry and cleanup worker */
     pool->sub_registry = subscription_registry_new();
+    if (policy) {
+        if (!pool->sub_registry) {
+            pthread_mutex_destroy(&pool->pool_mutex);
+            free(pool);
+            return NULL;
+        }
+        pool->sub_registry->dial_policy = *policy;
+    }
     pool->cleanup_worker_running = false;
 
     /* Timeout-audit: wake channel for event-driven worker loop */
@@ -1040,7 +1055,9 @@ static NostrRelay *pool_register_relay(NostrSimplePool *pool, const char *url,
     pthread_mutex_unlock(&pool->pool_mutex);
 
     Error *err = NULL;
-    NostrRelay *relay = nostr_relay_new(NULL, url, &err);
+    const NostrDialPolicy *policy = pool->sub_registry && pool->sub_registry->dial_policy.resolve
+        ? &pool->sub_registry->dial_policy : NULL;
+    NostrRelay *relay = nostr_relay_new_with_dial_policy(NULL, url, policy, &err);
     if (err) free_error(err);
     if (!relay) {
         /* nostrc-py1: Record failure even if relay creation fails */
@@ -1144,7 +1161,7 @@ void nostr_simple_pool_ensure_relay_async(NostrSimplePool *pool, const char *url
 
 // Function to add an existing relay to the pool
 void nostr_simple_pool_add_relay(NostrSimplePool *pool, NostrRelay *relay) {
-    if (!pool || !relay) return;
+    if (!pool || !relay || (pool->sub_registry && pool->sub_registry->dial_policy.resolve)) return;
 
     pthread_mutex_lock(&pool->pool_mutex);
 
