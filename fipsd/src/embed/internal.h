@@ -6,6 +6,7 @@
 #include <fips/node.h>
 #include "assembly.h"
 #include "log.h"
+#include "mdns/mdns.h"
 #include <fips/identity/mod.h>
 #include "nostr/runtime.h"
 #include "select.h"
@@ -51,6 +52,11 @@ struct fips_node_config {
     fips_log_level log_level;
     int workers;
     unsigned quiesce_ms, grace_ms;
+    bool lan_report_only;
+#if defined(FIPSNODE_TEST_SEAMS)
+    const fipsd_netmon_source *lan_source;
+    const fipsd_mdns_io *lan_io;
+#endif
 };
 
 typedef struct fipsnode_accepted {
@@ -98,7 +104,9 @@ struct fips_node {
     fipsd_log *log;
     GoSwap *snapshots;         /* owns the configuration */
     const fipsd_config *config;
-    fipsd_assembly *assembly;
+    fipsd_assembly *assembly;  /* NULL for a report-only browser */
+    fipsd_mdns_service *lan;   /* owned by assembly or standalone */
+    bool lan_changed_before_start; /* guarded by mu */
     fipsd_runtime *runtime;
     fipsd_runtime_config runtime_config;
     GoChannel *notices;        /* the shim's passthrough */
