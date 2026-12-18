@@ -253,11 +253,15 @@ static void subscription_registry_free(SubscriptionRegistry *reg) {
 
 /* nostrc-7i6w: a relay connected, or an AUTH ended: re-evaluate held REQs. */
 static void pool_relay_event(NostrRelay *relay, NostrRelayListenEvent event, void *data) {
-    (void)relay; (void)event;
+    (void)relay;
     PoolLink *link = data;
     pthread_mutex_lock(&link->mu);
-    if (link->pool && link->pool->wake_ch)
+    if (link->pool && event == NOSTR_RELAY_LISTEN_REDIAL_WAKE) {
+        if (link->pool->redial_wake)
+            (void)go_channel_try_send(link->pool->redial_wake, (void *)(uintptr_t)1);
+    } else if (link->pool && link->pool->wake_ch) {
         (void)go_channel_try_send(link->pool->wake_ch, (void *)(uintptr_t)1);
+    }
     pthread_mutex_unlock(&link->mu);
 }
 
@@ -1314,6 +1318,10 @@ static void *pool_redial_thread(void *arg) {
                 if (pool->wake_ch)
                     (void)go_channel_try_send(pool->wake_ch, (void *)(uintptr_t)1);
                 wait_ms = 0;   /* re-evaluate immediately */
+            } else if (nostr_relay_has_reconnect_policy(r) &&
+                       nostr_relay_get_connection_state(r) == NOSTR_RELAY_STATE_BACKOFF) {
+                uint64_t remaining = nostr_relay_get_next_reconnect_ms(r);
+                if (remaining && remaining < wait_ms) wait_ms = remaining;
             }
         }
 
@@ -1843,8 +1851,9 @@ static bool pool_fire_locked(NostrSimplePool *pool, NostrRelay *relay,
 /* nostrc-7i6w: is the held REQ @p due on its relay now? Sets *@wait_ms to
  * a backoff deadline that is still ahead. Called with pool_mutex held. */
 static bool pool_parked_due(NostrSimplePool *pool, const PoolParked *p, uint64_t *wait_ms) {
-    if (nostr_relay_get_connection_generation(p->relay) != p->connection_generation)
-        return true; /* every recovery reissues on a new connection */
+    if (nostr_relay_get_connection_generation(p->relay) != p->connection_generation &&
+        !(p->recovery == NOSTR_POOL_RECOVERY_BACKOFF && nostr_relay_has_reconnect_policy(p->relay)))
+        return true; /* keep legacy cross-connection recovery; opt-in respects CLOSED backoff */
     switch (p->recovery) {
     case NOSTR_POOL_RECOVERY_BACKOFF: {
         uint64_t remaining = pool_closed_backoff_for(pool, p->relay, p->owner, 0);

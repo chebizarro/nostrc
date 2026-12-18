@@ -49,6 +49,7 @@
 #include "nostr-subscription.h"
 #include "nostr-tag.h"
 #include "../src/relay-private.h"
+#include "../src/connection-private.h"
 #include "../src/subscription-private.h"
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -527,6 +528,105 @@ static NostrRelay *relay_connect(void) {
     CHECK(nostr_relay_wait_established(relay, 10000, &err));
     return relay;
 }
+
+static void test_reconnect_policy_bounds(void) {
+    Error *err = NULL;
+    NostrRelay *relay = nostr_relay_new(NULL, "ws://127.0.0.1", &err);
+    CHECK(relay && !err);
+    /* Drive the pool-owned failed dial accounting without wall-clock sleeps. */
+    for (unsigned i = 0; i < 12; i++) {
+        CHECK(nostr_relay_dial_try_claim(relay));
+        nostr_relay_dial_release(relay, false);
+        uint64_t base = i < 9 ? 1000ULL << i : 300000;
+        CHECK(relay->priv->backoff_ms >= 3 * base / 4 &&
+              relay->priv->backoff_ms < 5 * base / 4);
+    }
+
+    NostrRelayReconnectPolicy policy = {500, 15000, 100, 10, 25};
+    CHECK(nostr_relay_set_reconnect_policy(relay, &policy));
+    for (unsigned i = 0; i < 20; i++) {
+        CHECK(nostr_relay_dial_try_claim(relay));
+        nostr_relay_dial_release(relay, false);
+        CHECK(relay->priv->backoff_ms > 0 && relay->priv->backoff_ms <= 15000);
+    }
+    nostr_relay_reconnect_now(relay);
+    CHECK(nostr_relay_get_reconnect_attempt(relay) == 0);
+    CHECK(nostr_relay_get_next_reconnect_ms(relay) == 0);
+
+    policy.jitter_percent = 0;
+    CHECK(nostr_relay_set_reconnect_policy(relay, &policy));
+    policy.ws_hangup_seconds = 10;
+    CHECK(!nostr_relay_set_reconnect_policy(relay, &policy));
+    for (unsigned i = 0; i < 8; i++) {
+        CHECK(nostr_relay_dial_try_claim(relay));
+        nostr_relay_dial_release(relay, false);
+        CHECK(relay->priv->backoff_ms == (i < 5 ? 500ULL << i : 15000));
+    }
+    nostr_relay_reconnect_now(relay); /* coalesced */
+    CHECK(nostr_relay_get_reconnect_attempt(relay) == 8);
+    CHECK(nostr_relay_set_reconnect_policy(relay, NULL));
+    CHECK(nostr_relay_dial_try_claim(relay));
+    nostr_relay_dial_release(relay, false);
+    CHECK(relay->priv->backoff_ms >= 192000 && relay->priv->backoff_ms < 320000);
+    nostr_relay_free(relay);
+}
+
+static void reconnect_state(NostrRelay *relay, NostrRelayConnectionState old_state,
+                            NostrRelayConnectionState state, void *data) {
+    (void)relay; (void)old_state; (void)state; (void)data;
+    fixture_signal();
+}
+
+static void check_idle_policy(NostrRelay *relay, uint16_t ping, uint16_t hangup) {
+    nsync_mu_lock(&relay->priv->mutex);
+    CHECK(relay->connection &&
+          relay->connection->priv->idle_policy.secs_since_valid_ping == ping &&
+          relay->connection->priv->idle_policy.secs_since_valid_hangup == hangup);
+    nsync_mu_unlock(&relay->priv->mutex);
+}
+
+static void run_reconnect_policy(bool pool_owned) {
+    fixture_start(REQ_GATED, true);
+    Error *err = NULL;
+    NostrRelay *relay = nostr_relay_new(NULL, fx.url, &err);
+    CHECK(relay && !err);
+    NostrRelayReconnectPolicy policy = {60000, 60000, 0, 10, 25};
+    CHECK(nostr_relay_set_reconnect_policy(relay, &policy));
+    nostr_relay_set_state_callback(relay, reconnect_state, NULL);
+    nostr_relay_set_auth_callback(relay, on_challenge, NULL);
+
+    NostrSimplePool *pool = NULL;
+    if (pool_owned) {
+        /* Seed the pool-owned failure that precedes creation of a reader. */
+        CHECK(nostr_relay_dial_try_claim(relay));
+        nostr_relay_dial_release(relay, false);
+        pool = nostr_simple_pool_new();
+        CHECK(pool);
+        nostr_simple_pool_set_brown_list_enabled(pool, false);
+        nostr_simple_pool_add_relay(pool, nostr_relay_ref(relay));
+        nostr_simple_pool_ensure_relay_async(pool, fx.url);
+    } else {
+        CHECK(nostr_relay_connect(relay, &err));
+        CHECK(nostr_relay_wait_established(relay, 10000, &err));
+        WAIT_FOR(obs.challenges == 1);
+        check_idle_policy(relay, 10, 25);
+        fixture_command(CMD_DROP);
+    }
+    WAIT_FOR(nostr_relay_get_connection_state(relay) == NOSTR_RELAY_STATE_BACKOFF);
+    CHECK(nostr_relay_get_reconnect_attempt(relay) == 1);
+    CHECK(nostr_relay_get_next_reconnect_ms(relay) > 20000);
+    nostr_relay_reconnect_now(relay);
+    /* An AUTH challenge on the new socket proves a real upgrade before the
+     * 60s backoff could expire. It still goes through the normal AUTH path. */
+    WAIT_FOR(obs.challenges == (pool_owned ? 1 : 2));
+    check_idle_policy(relay, 10, 25);
+    if (pool) nostr_simple_pool_free(pool);
+    nostr_relay_free(relay);
+    fixture_stop();
+}
+
+static void test_reconnect_policy_wake(void) { run_reconnect_policy(false); }
+static void test_reconnect_policy_pool_wake(void) { run_reconnect_policy(true); }
 
 static NostrRelayAuthStatus status_of(NostrRelay *relay) {
     NostrRelayAuthStatus st;
@@ -1424,6 +1524,9 @@ int main(int argc, char **argv) {
     nostr_event_free(ev);
 
     struct { const char *name; void (*fn)(void); } cases[] = {
+        { "reconnect-policy-bounds", test_reconnect_policy_bounds },
+        { "reconnect-policy-wake", test_reconnect_policy_wake },
+        { "reconnect-policy-pool-wake", test_reconnect_policy_pool_wake },
         { "accept", test_accept }, { "reject-hold", test_reject_hold },
         { "cancel", test_cancel }, { "legacy", test_legacy },
         { "unanswered", test_unanswered }, { "admission", test_admission },

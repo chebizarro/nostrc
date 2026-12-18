@@ -1088,7 +1088,8 @@ static void service_loop_process_connect_request(ConnectionRequest *req,
     /* nostrc-ping: Apply keepalive policy to each client connection.
      * Without this, LWS only uses the policy at context level (server).
      * Setting it here enables per-client WS PING/PONG. */
-    ci.retry_and_idle_policy = &g_retry_bo;
+    ci.retry_and_idle_policy = req->conn->priv->idle_policy.secs_since_valid_ping
+        ? &req->conn->priv->idle_policy : &g_retry_bo;
 
     struct lws *wsi = lws_client_connect_via_info(&ci);
 
@@ -1292,6 +1293,12 @@ NostrConnection *nostr_connection_new(const char *url) {
 }
 
 NostrConnection *nostr_connection_new_with_context(const char *url, GoContext *cancel) {
+    return nostr_connection_new_with_keepalive(url, cancel, 0, 0);
+}
+
+NostrConnection *nostr_connection_new_with_keepalive(const char *url, GoContext *cancel,
+                                                     uint16_t ping_seconds,
+                                                     uint16_t hangup_seconds) {
     nostr_connection_runtime_init();
     if (cancel && go_context_is_canceled(cancel)) return NULL;
     // Ensure global initialization runs (pulls in init.o and enables metrics auto-init)
@@ -1310,6 +1317,11 @@ NostrConnection *nostr_connection_new_with_context(const char *url, GoContext *c
         return NULL;
     }
     conn->priv = priv;
+    if (ping_seconds) {
+        priv->idle_policy = g_retry_bo;
+        priv->idle_policy.secs_since_valid_ping = ping_seconds;
+        priv->idle_policy.secs_since_valid_hangup = hangup_seconds;
+    }
     atomic_init(&priv->recv_overflow, false);
     conn->priv->enable_compression = 0;
     /* nostrc-priv-refcount: Initialize refcount to 1 (owner's ref).

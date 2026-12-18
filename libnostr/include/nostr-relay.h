@@ -526,11 +526,50 @@ NOSTR_API int nostr_relay_get_reconnect_attempt(NostrRelay *relay);
 NOSTR_API uint64_t nostr_relay_get_next_reconnect_ms(NostrRelay *relay);
 
 /**
+ * NostrRelayReconnectPolicy:
+ * @initial_delay_ms: positive starting delay before jitter
+ * @max_delay_ms: exponential backoff ceiling, including after jitter
+ * @jitter_percent: symmetric jitter (0–100); actual delay is at least 1 ms
+ * @ws_ping_seconds: idle time before sending a WebSocket ping
+ * @ws_hangup_seconds: idle time before hangup; must exceed @ws_ping_seconds
+ *
+ * Both WebSocket times must be positive, or both zero to use the process
+ * defaults. The delay doubles on each failed attempt until the ceiling.
+ *
+ * Since: 2.6
+ */
+typedef struct NostrRelayReconnectPolicy {
+    uint32_t initial_delay_ms;
+    uint32_t max_delay_ms;
+    uint16_t jitter_percent;
+    uint16_t ws_ping_seconds;
+    uint16_t ws_hangup_seconds;
+} NostrRelayReconnectPolicy;
+
+/**
+ * nostr_relay_set_reconnect_policy:
+ * @relay: relay
+ * @policy: (nullable): copied policy, or NULL to restore legacy behavior
+ *
+ * Applies to future backoff calculations and newly dialed sockets; does not
+ * interrupt an active wait or change an existing socket. Does not enable
+ * automatic reconnect. Returns false for invalid arguments, without change.
+ *
+ * Since: 2.6
+ */
+NOSTR_API bool nostr_relay_set_reconnect_policy(NostrRelay *relay,
+                                               const NostrRelayReconnectPolicy *policy);
+
+/**
  * nostr_relay_reconnect_now:
  * @relay: (nullable): relay
  *
  * Request immediate reconnection, bypassing backoff delay.
  * Has no effect if already connected or connection attempt in progress.
+ * With a reconnect policy, call only on observed network recovery or
+ * explicit Retry: during BACKOFF it wakes the waiting dial owner and resets
+ * the retry streak, at most once per relay per five seconds. It does not
+ * override subscription AUTH or CLOSED recovery.
  */
 NOSTR_API void nostr_relay_reconnect_now(NostrRelay *relay);
 

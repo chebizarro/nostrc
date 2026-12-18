@@ -6,7 +6,7 @@ if(NOT COMMAND declare_component_version)
   include("${CMAKE_CURRENT_LIST_DIR}/../cmake/VersionHelpers.cmake")
 endif()
 option(ENABLE_COMPONENT_VERSIONING "Enable generated component version headers" ON)
-declare_component_version(NOSTR 2 5 3)
+declare_component_version(NOSTR 2 6 0)
 
 # Core Nostr library. Provides event types, relays, subscriptions, filters, and utils.
 find_library(NSYNC_LIB nsync REQUIRED)
@@ -473,7 +473,8 @@ if(LIBNOSTR_BUILD_TESTS)
   target_include_directories(test_relay_auth PRIVATE include src ../Testing/include)
   foreach(_case accept reject-hold cancel legacy unanswered admission pool-auth pool-reject pool-refused
       pool-handrolled pool-reconnect pool-blocked pool-backoff handles handle-held-close
-      handle-close-race handle-self-close handle-backoff-snapshot publish-cancel publish-cancel-race)
+      handle-close-race handle-self-close handle-backoff-snapshot publish-cancel publish-cancel-race
+      reconnect-policy-bounds reconnect-policy-wake reconnect-policy-pool-wake)
     add_test(NAME libnostr_relay_auth_${_case} COMMAND test_relay_auth ${_case})
     set_tests_properties(libnostr_relay_auth_${_case} PROPERTIES TIMEOUT 60 LABELS "libnostr;pool;auth")
     if(COMMAND nostrc_describe_test)
