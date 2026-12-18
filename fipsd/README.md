@@ -944,7 +944,7 @@ address, so they interoperate with TUN-mode peers. The design and the spike
 behind it are in
 [docs/designs/fips-embedded-ipv6-spike-2026-12-11.md](../docs/designs/fips-embedded-ipv6-spike-2026-12-11.md).
 
-- **API.** [include/fips/node.h](include/fips/node.h) (ABI 5) is the
+- **API.** [include/fips/node.h](include/fips/node.h) (ABI 6) is the
   reference: configuration from in-memory YAML, create, start, stop and
   destroy, status and per-peer status (RUNNING and DEGRADED follow the
   node's transports and, from ABI 5, its Nostr rendezvous, each change a
@@ -956,6 +956,20 @@ behind it are in
   header comment covers the embedding rules: one node per process, no
   signal handlers, no files written, and reads only from the host's state
   directory.
+- **LAN discovery (ABI 6).** With mDNS enabled, `fips_node_lan_snapshot()`
+  copies up to 64 nodes with up to four checked on-link UDP endpoints each.
+  IPv6 scope is preserved. Re-read the copy on `FIPS_EVENT_LAN_CHANGED`
+  and `FIPS_EVENT_OVERFLOW`; use one owner to watch and drain the event
+  descriptor through the library. A snapshot contains untrusted node-key
+  hints, not account associations or dial authorization. Revalidate scope
+  before use and authenticate the peer with Noise.
+  For a passive Manager, set `fips_node_config_set_lan_report_only(cfg, true)`
+  before create: only the mDNS browser and network monitor run, with no
+  responder, identity, peer transport, STUN or Nostr runtime. This browser
+  still sends DNS-SD queries. Use a separate mesh process for connections.
+  On unsupported platforms report-only creation returns `ENOTSUP`.
+  ABI 5 clients retain their layout and default behaviour; a client built
+  for ABI 6 should check that the loaded library is at least version 6.
 - **Build and install.** `cmake/FipsNode.cmake` builds `libfipsnode`
   (shared, exporting only the `fips_*` calls) and `libfipsnode.a` (one
   archive with every internal name hidden, installed alone in

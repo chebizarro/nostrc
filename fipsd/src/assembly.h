@@ -87,6 +87,7 @@ fipsd_ipv6_shim *fipsd_assembly_shim(const fipsd_assembly *assembly);
 /* The Nostr rendezvous runtime; NULL unless node.rendezvous.nostr.enabled
  * (and it could be created on this platform). */
 struct fipsd_nostr_runtime *fipsd_assembly_rendezvous(const fipsd_assembly *assembly);
+struct fipsd_mdns_service *fipsd_assembly_mdns(const fipsd_assembly *assembly);
 /* The chained control provider; meaningful only with handlers. */
 fipsd_control_provider fipsd_assembly_provider(const fipsd_assembly *assembly);
 #endif

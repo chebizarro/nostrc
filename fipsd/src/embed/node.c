@@ -104,6 +104,13 @@ int fips_node_config_set_stop_bounds(fips_node_config *c, unsigned quiesce_ms, u
     return 0;
 }
 
+int fips_node_config_set_lan_report_only(fips_node_config *c, bool enabled)
+{
+    if (!c) return EINVAL;
+    c->lan_report_only = enabled;
+    return 0;
+}
+
 /* ---- logging: fipsd's logger with a sink that hands records to the host ---- */
 
 static fips_log_level level_of(const char *name, size_t len)
@@ -149,6 +156,16 @@ static void post(fips_node *node, fips_event_kind kind, uint32_t value)
 {
     fips_event e = {.kind = kind, .value = value};
     (void)fipsnode_wake_push(&node->events, &e);
+}
+
+static void lan_changed(void *user)
+{
+    fips_node *node = user;
+    nsync_mu_lock(&node->mu);
+    if (node->state == FIPS_NODE_STARTING) node->lan_changed_before_start = true;
+    else if (node->state == FIPS_NODE_RUNNING || node->state == FIPS_NODE_DEGRADED)
+        post(node, FIPS_EVENT_LAN_CHANGED, 0);
+    nsync_mu_unlock(&node->mu);
 }
 
 static void post_peer(fips_node *node, fips_event_kind kind, const fips_node_addr *peer, uint32_t value)
@@ -310,7 +327,7 @@ static void load_identity(fips_node *node)
 void fipsnode_learn_identity(fips_node *node)
 {
     nsync_mu_lock(&node->identity_mu);
-    if (!node->identity_known) {
+    if (node->assembly && !node->identity_known) {
         const fipsd_node_context *c = fipsd_node_get_context(fipsd_assembly_node(node->assembly));
         const fips_identity *id = c ? fipsd_node_identity(c) : NULL;
         if (id && fips_identity_npub(id, node->npub, sizeof node->npub) == FIPS_IDENTITY_OK) {
@@ -326,6 +343,7 @@ static void node_free(fips_node *node)
 {
     fipsd_runtime_destroy(node->runtime);
     fipsnode_listeners_free(node);
+    if (!node->assembly) fipsd_mdns_service_destroy(node->lan);
     fipsd_assembly_destroy(node->assembly);
     if (node->notices) {
         void *v;
@@ -356,7 +374,7 @@ static fipsd_config *parse_config(const fips_node_config *c, fipsd_config_log *h
      * on the filesystem (the embedding rules: no control socket, no files),
      * and the host's secret key wins over any nsec in the YAML. */
     char override[192] = "node: {native_api: {enabled: false}}\n";
-    if (c->has_key) {
+    if (!c->lan_report_only && c->has_key) {
         char hex[65];
         sodium_bin2hex(hex, sizeof hex, c->key, sizeof c->key);
         snprintf(override, sizeof override,
@@ -408,7 +426,7 @@ int fips_node_create(const fips_node_config *c, fips_node **out, char *error, si
         return EINVAL;
     }
     fipsd_config_log_clear(&held);
-    if (c->state_dir) {
+    if (!c->lan_report_only && c->state_dir) {
         size_t n = strlen(c->state_dir) + 16;
         char *allow = malloc(n), *deny = malloc(n), *hosts = malloc(n);
         bool ok = allow && deny && hosts;
@@ -424,22 +442,44 @@ int fips_node_create(const fips_node_config *c, fips_node **out, char *error, si
     node->config = config;
     node->snapshots = go_swap_create(config, fipsd_config_free);
     if (!node->snapshots) { fipsd_config_free(config); node_free(node); return ENOMEM; }
-    load_identity(node);
-    load_configured(node);
+    if (c->lan_report_only) {
+        const fipsd_netmon_source *source = NULL;
+#if defined(FIPSNODE_TEST_SEAMS)
+        source = c->lan_source;
+#endif
+        node->lan = fipsd_mdns_report_create(node->snapshots, node->secp, source);
+        if (!node->lan) {
+            r = errno;
+            set_error(error, error_len, "%s", "could not create the report-only mDNS browser");
+            node_free(node);
+            return r;
+        }
+    } else {
+        load_identity(node);
+        load_configured(node);
 
-    node->notices = go_channel_create(NOTICE_QUEUE);
-    if (!node->notices) { node_free(node); return ENOMEM; }
-    fipsd_assembly_options options = {.userspace_stack = true, .quiesce_ms = c->quiesce_ms, .notices = node->notices};
-    node->assembly = fipsd_assembly_create_with(config, node->snapshots, &options);
-    if (!node->assembly) { node_free(node); return ENOMEM; }
-    if (!fipsd_assembly_handlers(node->assembly) || !fipsd_assembly_ustack(node->assembly)) {
-        set_error(error, error_len, "%s", "the node or its userspace TCP stack could not be built");
-        node_free(node);
-        return EIO;
+        node->notices = go_channel_create(NOTICE_QUEUE);
+        if (!node->notices) { node_free(node); return ENOMEM; }
+        fipsd_assembly_options options = {.userspace_stack = true, .quiesce_ms = c->quiesce_ms, .notices = node->notices};
+        node->assembly = fipsd_assembly_create_with(config, node->snapshots, &options);
+        if (!node->assembly) { node_free(node); return ENOMEM; }
+        if (!fipsd_assembly_handlers(node->assembly) || !fipsd_assembly_ustack(node->assembly)) {
+            set_error(error, error_len, "%s", "the node or its userspace TCP stack could not be built");
+            node_free(node);
+            return EIO;
+        }
+        node->rendezvous_seen = fipsd_assembly_rendezvous(node->assembly) ? FIPS_RENDEZVOUS_CONNECTING : FIPS_RENDEZVOUS_NONE;
+        node->events_subsystem = (fipsd_subsystem){.name = "fipsnode-events", .start = events_start,
+                                                   .stop = events_stop, .user = node};
+        node->lan = fipsd_assembly_mdns(node->assembly);
     }
-    node->rendezvous_seen = fipsd_assembly_rendezvous(node->assembly) ? FIPS_RENDEZVOUS_CONNECTING : FIPS_RENDEZVOUS_NONE;
-    node->events_subsystem = (fipsd_subsystem){.name = "fipsnode-events", .start = events_start,
-                                               .stop = events_stop, .user = node};
+    if (node->lan) {
+        r = fipsd_mdns_enable_snapshot(node->lan, lan_changed, node);
+        if (r) { node_free(node); return r; }
+#if defined(FIPSNODE_TEST_SEAMS)
+        if (c->lan_io) fipsd_mdns_service_set_io(node->lan, c->lan_io);
+#endif
+    }
     fipsd_runtime_config_default(&node->runtime_config);
     node->runtime_config.workers = c->workers;
     node->runtime_config.grace_ms = c->grace_ms;
@@ -463,7 +503,7 @@ static void *runtime_thread(void *arg)
     (void)pthread_sigmask(SIG_BLOCK, &all, NULL);
 #endif
     int started = fipsd_runtime_start(node->runtime);
-    if (started == 0) {
+    if (started == 0 && node->assembly) {
         fipsd_assembly_started(node->assembly);
         fipsnode_learn_identity(node);
     }
@@ -477,8 +517,9 @@ static void *runtime_thread(void *arg)
         /* STARTED first; a rendezvous health change the notice fiber saw
          * before RUNNING is told right after it. */
         fipsd_nostr_health h;
-        node->state = running_state(node, FIPS_NODE_RUNNING, fipsnode_rendezvous(node, &h));
+        node->state = node->assembly ? running_state(node, FIPS_NODE_RUNNING, fipsnode_rendezvous(node, &h)) : FIPS_NODE_RUNNING;
         post(node, FIPS_EVENT_STARTED, node->state == FIPS_NODE_DEGRADED ? 1u : 0u);
+        if (node->lan_changed_before_start) post(node, FIPS_EVENT_LAN_CHANGED, 0);
         if (report_rendezvous(node) == FIPS_RENDEZVOUS_FAILED && node->state == FIPS_NODE_RUNNING) {
             node->state = FIPS_NODE_DEGRADED;
             post(node, FIPS_EVENT_STATE, (uint32_t)node->state);
@@ -491,7 +532,7 @@ static void *runtime_thread(void *arg)
     nsync_cv_broadcast(&node->cv);
     nsync_mu_unlock(&node->mu);
     if (started != 0) { FIPSD_ERROR(MODULE, "start-up failed"); return NULL; }
-    FIPSD_INFO(MODULE, "node %s running%s", node->npub, degraded ? " (degraded)" : "");
+    if (node->assembly) FIPSD_INFO(MODULE, "node %s running%s", node->npub, degraded ? " (degraded)" : "");
     int status = fipsd_runtime_run(node->runtime);
     if (status != FIPSD_RUN_OK) FIPSD_WARN(MODULE, "the stop did not complete within the grace period");
     nsync_mu_lock(&node->mu);
@@ -517,7 +558,8 @@ int fips_node_start(fips_node *node)
     int r = 0;
     if (!node->runtime) {
         r = ENOMEM;
-    } else if (fipsd_assembly_register(node->assembly, node->runtime, after_host, 1) != 0) {
+    } else if ((node->assembly ? fipsd_assembly_register(node->assembly, node->runtime, after_host, 1) :
+                fipsd_runtime_register(node->runtime, fipsd_mdns_service_subsystem(node->lan))) != 0) {
         FIPSD_ERROR(MODULE, "start-up failed: a configured piece is missing");
         r = EIO;
     } else if ((r = pthread_create(&thread, NULL, runtime_thread, node)) != 0 && r != ENOMEM) {
@@ -645,6 +687,7 @@ int fips_node_peer_connect(fips_node *node, const char *npub, const char *transp
     if (!node || flags || !transport || !*transport || !addr || !*addr || !peer_key(node, npub, &id) ||
         fips_transport_addr_from_string(transport, strlen(transport), &text) != FIPS_OK ||
         fips_transport_addr_from_string(addr, strlen(addr), &text) != FIPS_OK) return EINVAL;
+    if (!node->assembly) return ENOTSUP;
     nsync_mu_lock(&node->identity_mu);
     bool self = node->identity_known && !memcmp(node->ipv6, id.address.bytes, 16);
     nsync_mu_unlock(&node->identity_mu);
@@ -670,6 +713,16 @@ int fips_node_peer_connect(fips_node *node, const char *npub, const char *transp
     }
     if (outcome) *outcome = done;
     return 0;
+}
+
+int fips_node_lan_snapshot(fips_node *node, fips_lan_snapshot *out)
+{
+    if (!node || !out) return EINVAL;
+    nsync_mu_lock(&node->mu);
+    bool running = node->state == FIPS_NODE_RUNNING || node->state == FIPS_NODE_DEGRADED;
+    int r = running ? fipsd_mdns_snapshot(node->lan, out) : ENETDOWN;
+    nsync_mu_unlock(&node->mu);
+    return r;
 }
 
 int fips_node_event_fd(fips_node *node, fips_socket_t *out)

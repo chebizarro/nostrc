@@ -40,6 +40,7 @@
  * the work they made due (replies included) is sent.
  * Stop sends goodbyes for every record, cancels the receivers, waits for
  * them and closes the sockets. */
+#include <fips/node.h>
 #include "runtime.h"
 #include "node/context.h"
 #include "node/handlers/handlers.h"
@@ -53,6 +54,13 @@ typedef struct fipsd_mdns_service fipsd_mdns_service;
 /* Before the runtime starts (it watches the UDP transports' binds). */
 fipsd_mdns_service *fipsd_mdns_service_create(GoSwap *configs, fipsd_node *node, fipsd_node_handlers *handlers);
 fipsd_subsystem *fipsd_mdns_service_subsystem(fipsd_mdns_service *s);
+/* Standalone report-only engine. Owns a netmon; borrows the secp verifier,
+ * not a node identity. The optional source is for in-memory tests. */
+fipsd_mdns_service *fipsd_mdns_report_create(GoSwap *configs, const fips_secp *secp, const fipsd_netmon_source *source);
+/* Enable publication before startup. The callback is invoked by the engine
+ * after a changed view is published, outside the publication lock. */
+int fipsd_mdns_enable_snapshot(fipsd_mdns_service *s, void (*changed)(void *), void *user);
+int fipsd_mdns_snapshot(fipsd_mdns_service *s, fips_lan_snapshot *out);
 /* After the runtime that ran it was destroyed. */
 void fipsd_mdns_service_destroy(fipsd_mdns_service *s);
 
