@@ -193,6 +193,7 @@ NostrSubscription *nostr_subscription_new(NostrRelay *relay, NostrFilters *filte
     atomic_store(&sub->priv->last_seen_created_at, 0);
     sub->priv->seen_events = NULL;
     sub->priv->deliver_duplicates = false;
+    sub->priv->preserve_filters_on_recovery = false;
     sub->priv->recovery_window = 0;
     sub->priv->refired = false;
     sub->priv->queue_overflows = 0;
@@ -669,16 +670,25 @@ done:
 }
 
 
+void nostr_subscription_preserve_filters_on_recovery(NostrSubscription *sub) {
+    nsync_mu_lock(&sub->priv->sub_mutex);
+    sub->priv->preserve_filters_on_recovery = true;
+    nsync_mu_unlock(&sub->priv->sub_mutex);
+}
+
 int64_t nostr_subscription_prepare_refire(NostrSubscription *sub) {
     if (!sub || !sub->priv) return 0;
     nsync_mu_lock(&sub->priv->sub_mutex);
-    int64_t cursor = sub->priv->recovery_window
-        ? (int64_t)time(NULL) - sub->priv->recovery_window
-        : atomic_load(&sub->priv->last_seen_created_at);
-    if (!sub->priv->recovery_window && cursor > NOSTR_REFIRE_OVERLAP_SECONDS)
-        cursor -= NOSTR_REFIRE_OVERLAP_SECONDS;
-    if (sub->priv->overflow_since < cursor)
-        cursor = sub->priv->overflow_since;
+    int64_t cursor = 0;
+    if (!sub->priv->preserve_filters_on_recovery) {
+        cursor = sub->priv->recovery_window
+            ? (int64_t)time(NULL) - sub->priv->recovery_window
+            : atomic_load(&sub->priv->last_seen_created_at);
+        if (!sub->priv->recovery_window && cursor > NOSTR_REFIRE_OVERLAP_SECONDS)
+            cursor -= NOSTR_REFIRE_OVERLAP_SECONDS;
+        if (sub->priv->overflow_since < cursor)
+            cursor = sub->priv->overflow_since;
+    }
     sub->priv->refired = true;
     atomic_store(&sub->priv->eosed, false);
     if (sub->priv->ordered_notify) {

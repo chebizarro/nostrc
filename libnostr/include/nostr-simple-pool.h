@@ -337,6 +337,16 @@ typedef void (*NostrPoolStateFunc)(NostrPoolSubscription *, NostrRelay *, const 
 NOSTR_API NostrPoolSubscription *nostr_simple_pool_subscription_open(
     NostrSimplePool *, const char **urls, size_t url_count, const NostrFilters *,
     bool unique, NostrPoolEventFunc, NostrPoolStateFunc, void *user_data);
+/* Like subscription_open(). When preserve_filters_on_recovery is true, send
+ * the original copied filters on every recovery REQ instead of adjusting
+ * since for a resume cursor, overflow, or the pool recovery window. Choose
+ * a filter that bounds replay as appropriate; EOSE, AUTH/CLOSED recovery,
+ * delivery generations and the unique option retain their usual semantics.
+ * Since: 2.6 */
+NOSTR_API NostrPoolSubscription *nostr_simple_pool_subscription_open_full(
+    NostrSimplePool *, const char **urls, size_t url_count, const NostrFilters *,
+    bool unique, bool preserve_filters_on_recovery,
+    NostrPoolEventFunc, NostrPoolStateFunc, void *user_data);
 /* Idempotent; sends CLOSE for this handle's live REQs, drops held recovery and
  * queued events, and waits for its callbacks already executing on another thread.
  * May be called from its own callback. No callback starts after close returns.

@@ -71,9 +71,14 @@ struct _NostrConnectionPrivate {
     char connect_path[512];
     int connect_port;
     int connect_use_ssl;
+    lws_retry_bo_t idle_policy; /* owned for the life of the WSI */
 };
 
 struct _NostrConnection;
+NostrConnection *nostr_connection_new_with_dial_options(const char *url, GoContext *cancel,
+                                                        const NostrDialPolicy *policy,
+                                                        uint16_t ping_seconds,
+                                                        uint16_t hangup_seconds);
 int nostr_connection_wait_handshake(struct _NostrConnection *conn, uint32_t timeout_ms);
 bool nostr_connection_set_delivery_blocked(struct _NostrConnection *conn, bool blocked);
 int nostr_connection_wait_handshake_with_context(struct _NostrConnection *conn,

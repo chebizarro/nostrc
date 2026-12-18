@@ -45,11 +45,13 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "connection-private.h" /* nostr_connection_wait_handshake */
 #include "nostr-connection.h"
 #include "nostr-simple-pool.h"
+#include "relay-private.h"
 
 #define CHECK(cond, msg)                                                     \
     do {                                                                     \
@@ -444,7 +446,32 @@ typedef struct {
     const char *host;
     unsigned port;
     bool rebind;
+    int state_events[2];
+    unsigned backoffs; /* reader thread only */
+    uint64_t backoff_deadline[2];
 } FakeDns;
+
+static uint64_t dial_monotonic_ms(void) {
+    struct timespec now;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0, "monotonic clock");
+    return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
+
+static void dial_state_changed(NostrRelay *relay, NostrRelayConnectionState old_state,
+                               NostrRelayConnectionState state, void *data) {
+    (void)old_state;
+    FakeDns *dns = data;
+    if (state == NOSTR_RELAY_STATE_BACKOFF) {
+        CHECK(dns->backoffs < 2, "unexpected further backoff");
+        nsync_mu_lock(&relay->priv->mutex);
+        dns->backoff_deadline[dns->backoffs++] = relay->priv->next_reconnect_time_ms;
+        nsync_mu_unlock(&relay->priv->mutex);
+    } else if (state != NOSTR_RELAY_STATE_CONNECTED) {
+        return;
+    }
+    int event = state;
+    CHECK(write(dns->state_events[1], &event, sizeof event) == sizeof event, "relay state event");
+}
 
 static bool fake_resolve(const char *host, unsigned port, GoContext *cancel,
                          NostrDialEmitAddress emit, void *emit_data, void *data) {
@@ -452,8 +479,14 @@ static bool fake_resolve(const char *host, unsigned port, GoContext *cancel,
     CHECK(!strcmp(host, dns->host) && (!dns->port || port == dns->port),
           "resolver receives the URL authority");
     int attempt = atomic_fetch_add(&dns->calls, 1);
-    if (attempt == 2 && dns->rebind)
+    if (dns->rebind && attempt == 2) {
         CHECK(cancel != NULL, "reconnect supplies its cancellation context");
+        CHECK(dns->backoffs == 1 && dial_monotonic_ms() < dns->backoff_deadline[0],
+              "wake must trigger resolution before the original deadline");
+    }
+    if (dns->rebind && attempt == 3)
+        CHECK(dns->backoffs == 2 && dial_monotonic_ms() >= dns->backoff_deadline[1],
+              "a rejected wake must honor the next backoff deadline");
     if (!dns->rebind || attempt != 2) {
         if (!emit("127.0.0.1", emit_data)) return false;
     }
@@ -467,12 +500,16 @@ static bool allow_loopback_v4(const char *address, void *data) {
     return strcmp(address, "127.0.0.1") == 0;
 }
 
-static int dial_event(void) {
-    struct pollfd pfd = { .fd = g_dial_events[0], .events = POLLIN };
+static int read_dial_event(int event_fd) {
+    struct pollfd pfd = { .fd = event_fd, .events = POLLIN };
     int fd;
     CHECK(poll(&pfd, 1, 15000) == 1 && pfd.revents & POLLIN, "server dial event");
     CHECK(read(pfd.fd, &fd, sizeof fd) == sizeof fd, "read server dial event");
     return fd;
+}
+
+static int dial_event(void) {
+    return read_dial_event(g_dial_events[0]);
 }
 
 static void run_client_child(const char *exe, const char *mode, const char *kind, const char *url) {
@@ -539,15 +576,37 @@ static int run_dial_policy_test(const char *exe) {
     nostr_simple_pool_ensure_relay(pool, url);
     int first = dial_event();
     CHECK(first >= 0 && atomic_load(&dns.calls) == 2, "approved initial pool dial");
+    CHECK(pool->relay_count == 1 && pipe(dns.state_events) == 0, "relay state fixture");
+    NostrRelay *relay = pool->relays[0];
+    NostrRelayReconnectPolicy recovery = {60000, 60000, 0, 10, 25};
+    CHECK(nostr_relay_set_reconnect_policy(relay, &recovery), "set reconnect policy alongside dial policy");
+    nostr_relay_set_state_callback(relay, dial_state_changed, &dns);
     CHECK(shutdown(first, SHUT_RDWR) == 0, "induce a real connection loss");
+    CHECK(read_dial_event(dns.state_events[0]) == NOSTR_RELAY_STATE_BACKOFF &&
+          nostr_relay_get_next_reconnect_ms(relay) > 20000, "initial backoff awaits a recovery wake");
 
-    /* Resolution changes on the actual reconnect. A rejected reconnect must
-     * not reach the tripwire. The next fresh result permits recovery. */
+    /* Bound future retries without shortening the active wait. Only this
+     * explicit wake can make the first reconnect beat the original deadline. */
+    recovery.initial_delay_ms = recovery.max_delay_ms = 1500;
+    CHECK(nostr_relay_set_reconnect_policy(relay, &recovery), "configure the next backoff");
+    nostr_relay_reconnect_now(relay);
+    CHECK(read_dial_event(dns.state_events[0]) == NOSTR_RELAY_STATE_BACKOFF,
+          "rejected wake-triggered dial must return to backoff");
     int next = dial_event();
     CHECK(next >= 0 && next != first && atomic_load(&dns.calls) == 4,
           "only a newly approved reconnect may upgrade");
     CHECK(poll(&events[1], 1, 0) == 0, "rejected reconnect reached the forbidden address");
+    CHECK(read_dial_event(dns.state_events[0]) == NOSTR_RELAY_STATE_CONNECTED,
+          "approved reconnect must be installed");
+    nsync_mu_lock(&relay->priv->mutex);
+    CHECK(relay->connection &&
+          relay->connection->priv->idle_policy.secs_since_valid_ping == recovery.ws_ping_seconds &&
+          relay->connection->priv->idle_policy.secs_since_valid_hangup == recovery.ws_hangup_seconds,
+          "pinned socket must retain configured keepalive");
+    nsync_mu_unlock(&relay->priv->mutex);
     nostr_simple_pool_free(pool);
+    close(dns.state_events[0]);
+    close(dns.state_events[1]);
 
     snprintf(url, sizeof url, "wss://" PINNED_NAME ":%d/redirect", g_port);
     NostrConnection *redirect = nostr_connection_new_with_dial_policy(url, NULL, &policy);
