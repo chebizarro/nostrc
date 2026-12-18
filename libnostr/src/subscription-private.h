@@ -93,6 +93,7 @@ typedef struct _SubscriptionPrivate {
     /* IDs a reconnect REQ could replay: guarded by sub_mutex */
     SeenCursorEvents *seen_events;
     bool deliver_duplicates; /* opt-in RPC response replay, guarded by sub_mutex */
+    bool preserve_filters_on_recovery; /* guarded by sub_mutex */
     unsigned recovery_window; /* seconds; consumer owns admission/dedup, guarded by sub_mutex */
     uint64_t queue_overflows; /* guarded by sub_mutex */
     int64_t overflow_since; /* oldest missed timestamp, or INT64_MAX when clear */
@@ -175,6 +176,7 @@ NostrOrderedKind nostr_subscription_next_ordered(struct NostrSubscription *sub,
                                                 NostrOrderedDelivery *delivery);
 int64_t nostr_subscription_ordered_live_since(struct NostrSubscription *sub,
                                              uint64_t generation, int64_t since);
+void nostr_subscription_preserve_filters_on_recovery(struct NostrSubscription *sub);
 int64_t nostr_subscription_prepare_refire(struct NostrSubscription *sub);
 void nostr_subscription_dispatch_closed(struct NostrSubscription *sub, const char *reason);
 /* nostrc-7i6w: as above, carrying the relay frame's stamp (NULL: none). */

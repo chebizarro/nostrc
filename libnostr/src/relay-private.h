@@ -36,6 +36,8 @@ struct _NostrRelayPrivate {
 
     /* Reconnection with exponential backoff (nostrc-4du) */
     NostrRelayConnectionState connection_state;
+    NostrRelayReconnectPolicy reconnect_policy; /* zero initial delay selects legacy */
+    uint64_t next_reconnect_wake_ms;
     int reconnect_attempt;           /* Number of failed reconnection attempts */
     uint64_t backoff_ms;             /* Current backoff delay in milliseconds */
     uint64_t next_reconnect_time_ms; /* Absolute time (CLOCK_MONOTONIC ms) for next reconnect */
@@ -186,6 +188,7 @@ typedef struct _NostrRelayWorkerArg {
  * a relay whose first dial failed (no loop was ever spawned) or whose loop has
  * exited -- those are the relays nobody retries unless the pool does.
  */
+bool nostr_relay_has_reconnect_policy(struct NostrRelay *relay);
 bool nostr_relay_reconnect_is_self_managed(struct NostrRelay *relay);
 
 /**
@@ -266,7 +269,8 @@ void nostr_relay_emit_auth_result(struct NostrRelay *relay, const NostrRelayAuth
 typedef enum {
     NOSTR_RELAY_LISTEN_CONNECTED = 1,   /* a connection became CONNECTED */
     NOSTR_RELAY_LISTEN_AUTH_RESULT = 2, /* an AUTH ended (accepted/rejected/failed) */
-    NOSTR_RELAY_LISTEN_DISCONNECTED = 3
+    NOSTR_RELAY_LISTEN_DISCONNECTED = 3,
+    NOSTR_RELAY_LISTEN_REDIAL_WAKE = 4
 } NostrRelayListenEvent;
 typedef void (*NostrRelayListenFunc)(struct NostrRelay *relay, NostrRelayListenEvent event,
                                      void *user_data);
