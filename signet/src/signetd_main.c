@@ -29,7 +29,15 @@
 #include "signet/policy_store.h"
 #include "signet/policy_engine.h"
 #include "relay_pool_private.h"
-#include "signet/nip46_server.h"
+#include "nip46_server_private.h"
+#ifdef SIGNET_ENABLE_FIPS
+#include "key_store_private.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <nostr-keys.h>
+#include <nostr/nip19/nip19.h>
+#include <nostr/nip46/nip46_fips.h>
+#endif
 #include "signet/mgmt_protocol.h"
 #include "signet/cascadia.h"
 #include "signet/health_server.h"
@@ -101,7 +109,7 @@ static int signetd_subscribe_mgmt_kinds(SignetRelayPool *relays,
 #include <glib-unix.h>
 #include <json-glib/json-glib.h>
 
-#define SIGNET_VERSION "0.10.0"
+#define SIGNET_VERSION "0.11.0"
 #define SIGNET_NIP46_KIND_CIPHERTEXT 24133
 
 static volatile sig_atomic_t g_shutdown_requested = 0;
@@ -538,6 +546,140 @@ static gboolean signetd_on_sighup(gpointer data) {
   return G_SOURCE_CONTINUE;
 }
 
+#ifdef SIGNET_ENABLE_FIPS
+typedef struct {
+  SignetNip46Server *server;
+  char signer_pubkey[65];
+  char signer_secret[65];
+} SignetFipsIngress;
+
+static NostrNip46FipsAdmission signet_fips_ingress(const char *json, size_t len,
+    const char *peer, NostrNip46ReplySink *sink, void *data) {
+  const SignetFipsIngress *in = data;
+  switch (signet_nip46_server_ingest_event(in->server, in->signer_pubkey,
+      in->signer_secret, json, len, peer, sink, signet_now_unix())) {
+    case SIGNET_NIP46_PAIRED: return NOSTR_NIP46_FIPS_ADMITTED_PAIRED;
+    case SIGNET_NIP46_REPLY_ONLY: return NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY;
+    case SIGNET_NIP46_REJECTED: return NOSTR_NIP46_FIPS_NOT_FOR_US;
+  }
+  return NOSTR_NIP46_FIPS_NOT_FOR_US;
+}
+
+static void signet_fips_log(void *data, fips_log_level level,
+                             const char *module, const char *message) {
+  (void)data;
+  (void)message; /* Library text may contain raw configuration diagnostics. */
+  g_message("[signetd] FIPS %s in %s", level == FIPS_LOG_ERROR ? "error" : "warning",
+            module ? module : "node");
+}
+
+static int signet_fips_load_yaml(fips_node_config *config, const char *path) {
+  const size_t limit = 256 * 1024;
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) return errno;
+  struct stat st;
+  int rc = EINVAL;
+  size_t len = 0;
+  g_autofree char *buf = g_malloc(limit + 1);
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+      (uint64_t)st.st_size > limit) goto done;
+  while (len <= limit) {
+    ssize_t n = read(fd, buf + len, limit + 1 - len);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) goto done;
+    if (n == 0) break;
+    len += (size_t)n;
+  }
+  if (len && len <= limit && !memchr(buf, 0, len))
+    rc = fips_node_config_set_yaml(config, buf, len);
+done:
+  sodium_memzero(buf, len);
+  close(fd);
+  return rc;
+}
+
+static int signet_fips_load_key(fips_node_config *config, const char *signer_pubkey) {
+  char *key = NULL;
+  if (signet_secret_input_file(g_getenv("SIGNET_FIPS_NSEC_FILE"), &key) != 0)
+    return EINVAL;
+  unsigned char bytes[32] = {0};
+  char hex[65] = {0};
+  int rc = EINVAL;
+  if ((g_ascii_strncasecmp(key, "nsec1", 5) == 0 &&
+       nostr_nip19_decode_nsec(key, bytes) == 0) ||
+      (strlen(key) == 64 &&
+       sodium_hex2bin(bytes, sizeof(bytes), key, 64, NULL, NULL, NULL) == 0)) {
+    sodium_bin2hex(hex, sizeof(hex), bytes, sizeof(bytes));
+    char *pubkey = nostr_key_get_public(hex);
+    if (pubkey && g_ascii_strcasecmp(pubkey, signer_pubkey) != 0)
+      rc = fips_node_config_set_secret_key(config, bytes);
+    free(pubkey);
+  }
+  sodium_memzero(hex, sizeof(hex));
+  sodium_memzero(bytes, sizeof(bytes));
+  sodium_free(key);
+  return rc;
+}
+
+static int signet_fips_start(const SignetConfig *cfg, SignetFipsIngress *in,
+    SignetKeyStore *keys, fips_node **node, NostrNip46FipsListener **listener) {
+  if (fips_node_abi_version() < 6 || !in->server ||
+      !cfg->remote_signer_pubkey_hex[0] || !cfg->remote_signer_secret_key_hex[0]) {
+    g_printerr("signetd: FIPS requires node ABI >= 6 and a bunker identity\n");
+    return -1;
+  }
+  fips_node_config *profile = NULL;
+  int rc = fips_node_config_new(&profile);
+  const char *stage = "allocate node config";
+  if (!rc) {
+    stage = "read node YAML";
+    rc = signet_fips_load_yaml(profile, cfg->fips_node_yaml);
+  }
+  if (!rc) {
+    stage = "read protected SIGNET_FIPS_NSEC_FILE (must be a separate usable mesh key)";
+    rc = signet_fips_load_key(profile, cfg->remote_signer_pubkey_hex);
+  }
+  if (!rc && cfg->fips_state_dir[0]) {
+    stage = "set node state directory";
+    rc = fips_node_config_set_state_dir(profile, cfg->fips_state_dir);
+  }
+  if (!rc) {
+    stage = "configure node diagnostics";
+    rc = fips_node_config_set_log(profile, signet_fips_log, NULL, FIPS_LOG_WARN);
+  }
+  if (!rc) {
+    stage = "create node (check YAML)";
+    rc = fips_node_create(profile, node, NULL, 0);
+  }
+  fips_node_config_free(profile);
+  if (!rc) {
+    stage = "start node";
+    rc = fips_node_start(*node);
+  }
+  fips_node_status status = {0};
+  if (!rc) {
+    stage = "read node identity";
+    rc = fips_node_status_get(*node, &status);
+    if (!rc && !status.npub[0]) rc = EINVAL;
+  }
+  if (!rc) {
+    stage = "start listener";
+    memcpy(in->signer_pubkey, cfg->remote_signer_pubkey_hex, sizeof(in->signer_pubkey));
+    memcpy(in->signer_secret, cfg->remote_signer_secret_key_hex, sizeof(in->signer_secret));
+    rc = nostr_nip46_fips_listener_start(*node, (uint16_t)cfg->fips_port,
+                                       signet_fips_ingress, in, listener);
+  }
+  if (rc) {
+    g_printerr("signetd: FIPS startup failed: %s (error %d)\n", stage, rc);
+    return -1;
+  }
+  signet_key_store_set_fips_endpoint(keys, status.npub, (uint16_t)cfg->fips_port);
+  g_message("[signetd] FIPS listener started (node %.8s, mesh port %d); reachability not checked",
+            status.npub, cfg->fips_port);
+  return 0;
+}
+#endif
+
 static void signet_on_relay_event(const SignetRelayEventView *ev, void *user_data) {
   SignetDaemonCtx *ctx = (SignetDaemonCtx *)user_data;
   if (!ctx || !ctx->cfg || !ctx->nip46 || !ev) return;
@@ -622,6 +764,14 @@ int main(int argc, char **argv) {
     fprintf(stderr, "signetd: failed to load config\n");
     return 1;
   }
+
+#ifndef SIGNET_ENABLE_FIPS
+  if (cfg.fips_enabled) {
+    g_printerr("signetd: [fips] enabled but FIPS support was not built\n");
+    signet_config_clear(&cfg);
+    return 1;
+  }
+#endif
 
 #ifdef SIGNET_ENABLE_TEST_HOOKS
   const char *test_dbus_agent_id = g_getenv("SIGNET_DBUS_TEST_AGENT_ID");
@@ -1028,6 +1178,11 @@ bool passkeys_start_failed = false;
   SignetNip5lServer *nip5l = NULL;
   SignetSshAgent *ssh_agent = NULL;
   SignetHealthServer *health = NULL;
+#ifdef SIGNET_ENABLE_FIPS
+  fips_node *fips = NULL;
+  NostrNip46FipsListener *fips_listener = NULL;
+  SignetFipsIngress fips_ingress = { .server = nip46 };
+#endif
   if (cfg.bootstrap_port > 0) {
     char bs_listen[64];
     snprintf(bs_listen, sizeof(bs_listen), "127.0.0.1:%d", cfg.bootstrap_port);
@@ -1178,7 +1333,7 @@ bool passkeys_start_failed = false;
   }
 
 #ifdef SIGNET_ENABLE_TEST_HOOKS
-  if (test_dbus_skip_relay) {
+  if (test_dbus_skip_relay && !cfg.fips_enabled) {
     g_message("[signetd] test D-Bus skipping relay discovery/start/subscribe");
   } else
 #endif
@@ -1221,6 +1376,12 @@ bool passkeys_start_failed = false;
                 bunker_pk ? bunker_pk : "unscoped");
     }
   }
+
+#ifdef SIGNET_ENABLE_FIPS
+  if (cfg.fips_enabled && signet_fips_start(&cfg, &fips_ingress, keys, &fips,
+                                          &fips_listener) != 0)
+    goto cleanup;
+#endif
 
   /* NPA-07: Event-driven main loop using GMainLoop.
    * Replaces the old 250ms g_usleep poll loop. GMainLoop blocks efficiently
@@ -1281,6 +1442,17 @@ bool passkeys_start_failed = false;
   exit_code = 0;
 
 cleanup:
+#ifdef SIGNET_ENABLE_FIPS
+  if (fips_listener) {
+    signet_key_store_set_fips_endpoint(keys, NULL, 0);
+    nostr_nip46_fips_listener_free(fips_listener);
+  }
+  if (fips) {
+    (void)fips_node_stop(fips, FIPS_NODE_STOP_IMMEDIATE);
+    fips_node_destroy(fips);
+  }
+  sodium_memzero(&fips_ingress, sizeof(fips_ingress));
+#endif
   signet_audit_daemon_event(audit, SIGNET_AUDIT_EVENT_SHUTDOWN, signet_now_unix(),
                             "shutdown", SIGNET_VERSION, config_path);
 

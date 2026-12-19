@@ -91,6 +91,10 @@ static size_t reload_warn_restart_only(const SignetConfig *live,
   n += reload_warn_str("[dbus] tcp_host", live->dbus_tcp_host, cand->dbus_tcp_host);
   n += reload_warn_bool("[dbus] tcp_allow_credentials", live->dbus_tcp_allow_credentials,
                         cand->dbus_tcp_allow_credentials);
+  n += reload_warn_bool("[fips] enabled", live->fips_enabled, cand->fips_enabled);
+  n += reload_warn_int("[fips] port", live->fips_port, cand->fips_port);
+  n += reload_warn_str("[fips] node_yaml", live->fips_node_yaml, cand->fips_node_yaml);
+  n += reload_warn_str("[fips] state_dir", live->fips_state_dir, cand->fips_state_dir);
   n += reload_warn_bool("[nip5l] enabled", live->nip5l_enabled, cand->nip5l_enabled);
   n += reload_warn_str("[nip5l] socket_path", live->nip5l_socket_path,
                        cand->nip5l_socket_path);

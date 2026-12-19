@@ -120,6 +120,10 @@ typedef enum {
  * @dbus_tcp_port: default 47472.
  * @dbus_tcp_host: bind host (default 127.0.0.1).
  * @dbus_tcp_allow_credentials: permit secret-bearing Credentials replies over TCP (default false).
+ * @fips_enabled: Enable the FIPS NIP-46 door (restart-only).
+ * @fips_port: Mesh stream listener port (default 4846).
+ * @fips_node_yaml: Absolute path to the node profile.
+ * @fips_state_dir: Optional absolute path to node state.
  * @nip5l_enabled: NIP-5L socket (default false).
  * @nip5l_socket_path: nip5l socket path value.
  * @ssh_agent_enabled: SSH agent socket (default false).
@@ -201,6 +205,12 @@ typedef struct {
   int  dbus_tcp_port;              /* default 47472 */
   char dbus_tcp_host[256];         /* default 127.0.0.1 */
   bool dbus_tcp_allow_credentials; /* default false */
+
+  /* --- [fips] --- */
+  bool fips_enabled;
+  int fips_port;
+  char fips_node_yaml[SIGNET_MAX_STR];
+  char fips_state_dir[SIGNET_MAX_STR];
 
   /* --- [nip5l] --- */
   bool nip5l_enabled;              /* NIP-5L socket (default false) */

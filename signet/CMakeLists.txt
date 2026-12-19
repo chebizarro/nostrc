@@ -7,7 +7,7 @@
 
 cmake_minimum_required(VERSION 3.22)
 
-project(signet VERSION 0.10.0 LANGUAGES C)
+project(signet VERSION 0.11.0 LANGUAGES C)
 
 if (NOT DEFINED SIGNET_ENABLE)
   option(SIGNET_ENABLE "Build Signet NIP-46 bunker service (signetd + signetctl)" ON)
@@ -194,6 +194,11 @@ endif()
 
 add_executable(signetd ${CMAKE_CURRENT_SOURCE_DIR}/src/signetd_main.c)
 target_link_libraries(signetd PRIVATE signet_core)
+if(TARGET nostr_nip46_fips)
+  target_link_libraries(signetd PRIVATE nostr_nip46_fips)
+  target_compile_definitions(signetd PRIVATE SIGNET_ENABLE_FIPS=1)
+endif()
+
 target_include_directories(signetd PRIVATE
   ${CMAKE_SOURCE_DIR}/nips/nip11/include
   ${CMAKE_SOURCE_DIR}/nips/nip17/include

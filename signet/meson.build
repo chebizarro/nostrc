@@ -14,7 +14,7 @@
 #   set -Dnostrc_build_dir=../build (default) and ensure those libs are present.
 
 project('signet', 'c',
-  version: '0.10.0',
+  version: '0.11.0',
   default_options: [
     'c_std=c11',
     'warning_level=2',
@@ -47,7 +47,8 @@ endif
 nostrc_build_dir_opt = get_option('nostrc_build_dir')
 nostrc_build_dir = fs.is_absolute(nostrc_build_dir_opt) ? nostrc_build_dir_opt : (meson.current_source_dir() / nostrc_build_dir_opt)
 
-require_in_tree = get_option('signet_require_in_tree_libs')
+signet_enable_fips = get_option('signet_enable_fips')
+require_in_tree = get_option('signet_require_in_tree_libs') or signet_enable_fips
 
 # Core dependencies (runtime + security)
 glib_dep = dependency('glib-2.0', version: '>= 2.56', required: true)
@@ -335,12 +336,37 @@ signet_core = static_library('signet_core',
   install: false,
 )
 
+fips_adapter = []
+fips_deps = []
+if signet_enable_fips
+  if not ['linux', 'darwin'].contains(host_machine.system())
+    error('signet_enable_fips requires Linux or macOS')
+  endif
+  fips_sources = files(
+    '../nips/nip46/src/fips/door.c',
+    '../nips/nip46/src/fips/door_server.c',
+    '../nips/nip46/src/fips/door_client.c',
+    '../nips/nip46/src/fips/ws_codec.c',
+    '../nips/nip46/src/fips/ws_parse.c',
+  )
+  fips_deps = [
+    dependency('libfipsnode', version: '>= 0.2.0', method: 'pkg-config', static: false),
+    dependency('jansson'),
+    dependency('threads'),
+  ]
+  fips_adapter = [static_library('signet_nip46_fips', fips_sources,
+    include_directories: signet_includes,
+    dependencies: signet_deps + fips_deps,
+    install: false)]
+  signetd_cargs += '-DSIGNET_ENABLE_FIPS=1'
+endif
+
 # Daemon + CLI
 signetd_exe = executable('signetd',
   'src/signetd_main.c',
-  link_with: signet_core,
+  link_with: [signet_core] + fips_adapter,
   include_directories: signet_includes,
-  dependencies: signet_deps + [in_tree_dep],
+  dependencies: signet_deps + [in_tree_dep] + fips_deps,
   c_args: signetd_cargs,
   install: true,
 )

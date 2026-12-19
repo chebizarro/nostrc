@@ -1724,6 +1724,18 @@ const char *const *signet_relay_pool_get_urls(SignetRelayPool *rp, size_t *out_c
   return (const char *const *)rp->urls;
 }
 
+char **signet_relay_pool_dup_urls(SignetRelayPool *rp, size_t *out_count) {
+  *out_count = 0;
+  if (!rp) return NULL;
+  g_mutex_lock(&rp->mu);
+  size_t count = rp->n_urls;
+  char **urls = g_new0(char *, count + 1);
+  for (size_t i = 0; i < count; i++) urls[i] = g_strdup(rp->urls[i]);
+  *out_count = count;
+  g_mutex_unlock(&rp->mu);
+  return urls;
+}
+
 bool signet_relay_pool_is_connected(SignetRelayPool *rp) {
   if (!rp || !rp->pool) return false;
 

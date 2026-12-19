@@ -79,6 +79,7 @@ int main(int argc, char **argv) {
   keypair(&boot_secret, &boot_pubkey);
   keypair(&bunker_secret, &bunker_pubkey);
   protected_file(argv[1], "bunker.hex", bunker_secret);
+  protected_file(argv[1], "operator.hex", operator_secret);
   wipe_free(bunker_secret);
   uint8_t master[32];
   char master_hex[65];

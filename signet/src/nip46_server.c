@@ -14,7 +14,7 @@
  * BIP340, ECDH, AES, or event serialization in this file.
  */
 
-#include "signet/nip46_server.h"
+#include "nip46_server_private.h"
 #include "signet/cascadia.h"
 #include "signet/health_server.h"  /* g_signet_metrics */
 
@@ -121,7 +121,8 @@ static void signet_audit_nip46(SignetAuditLogger *audit,
                                const char *decision,
                                const char *reason_code,
                                const char *status,
-                               const char *code) {
+                               const char *code,
+                               const char *peer_npub) {
   if (!audit) return;
 
   JsonBuilder *b = json_builder_new();
@@ -135,6 +136,12 @@ static void signet_audit_nip46(SignetAuditLogger *audit,
   json_builder_set_member_name(b, "component");
   json_builder_add_string_value(b, "nip46");
 
+  if (peer_npub) {
+    json_builder_set_member_name(b, "route");
+    json_builder_add_string_value(b, "fips");
+    json_builder_set_member_name(b, "fips_peer_npub");
+    json_builder_add_string_value(b, peer_npub);
+  }
   if (identity) {
     json_builder_set_member_name(b, "identity");
     json_builder_add_string_value(b, identity);
@@ -366,7 +373,7 @@ static char *signet_nip46_relay_list_json(SignetRelayPool *relays) {
   JsonBuilder *b = json_builder_new();
   json_builder_begin_array(b);
   size_t n_urls = 0;
-  const char *const *urls = relays ? signet_relay_pool_get_urls(relays, &n_urls) : NULL;
+  g_auto(GStrv) urls = signet_relay_pool_dup_urls(relays, &n_urls);
   for (size_t i = 0; urls && i < n_urls; i++)
     if (urls[i] && urls[i][0]) json_builder_add_string_value(b, urls[i]);
   json_builder_end_array(b);
@@ -393,6 +400,10 @@ struct SignetNip46Server {
   struct SignetFidoService *fido;
 
   char *identity;
+  /* Decision -> key store -> SQLite. No relay or sink handoff under this lock. */
+  GMutex decision;
+  GCond logout_done;
+  bool logout_in_progress;
 #ifdef SIGNET_ENABLE_TEST_HOOKS
   void (*after_binding_hook)(void *);
   void *after_binding_data;
@@ -418,13 +429,11 @@ void signet_nip46_server_set_outgoing_event_hook(SignetNip46Server *s,
 }
 #endif
 
-static void signet_nip46_publish_cas_audit(SignetNip46Server *s,
-                                          const char *signer_sk_hex,
-                                          const char *agent_id,
-                                          int64_t now) {
-  if (!s->relays || !signer_sk_hex) return;
+static char *signet_nip46_build_cas_audit(const char *signer_sk_hex,
+                                         const char *agent_id, int64_t now) {
+  if (!signer_sk_hex) return NULL;
   NostrEvent *evt = nostr_event_new();
-  if (!evt) return;
+  if (!evt) return NULL;
   nostr_event_set_kind(evt, CAS_AUDIT);
   nostr_event_set_created_at(evt, now);
   g_autoptr(JsonBuilder) b = json_builder_new();
@@ -450,18 +459,10 @@ static void signet_nip46_publish_cas_audit(SignetNip46Server *s,
     if (agent_id) { NostrTag *agent = nostr_tag_new("agent", agent_id, NULL); if (agent) nostr_tags_append(tags, agent); }
     nostr_event_set_tags(evt, tags);
   }
-  if (nostr_event_sign(evt, signer_sk_hex) == 0) {
-    char *json = nostr_event_serialize_compact(evt);
-    if (json) {
-#ifdef SIGNET_ENABLE_TEST_HOOKS
-      if (s->outgoing_event_hook) s->outgoing_event_hook(s->outgoing_event_data, json);
-#endif
-      (void)signet_relay_pool_publish_tracked(s->relays, json,
-                                              SIGNET_PUBLISH_CAS_AUDIT, false);
-      free(json);
-    }
-  }
+  char *json = nostr_event_sign(evt, signer_sk_hex) == 0
+      ? nostr_event_serialize_compact(evt) : NULL;
   nostr_event_free(evt);
+  return json;
 }
 
 void signet_nip46_server_set_deny_list(SignetNip46Server *s,
@@ -503,11 +504,15 @@ SignetNip46Server *signet_nip46_server_new(SignetRelayPool *relays,
     return NULL;
   }
 
+  g_mutex_init(&s->decision);
+  g_cond_init(&s->logout_done);
   return s;
 }
 
 void signet_nip46_server_free(SignetNip46Server *s) {
   if (!s) return;
+  g_cond_clear(&s->logout_done);
+  g_mutex_clear(&s->decision);
   g_free(s->identity);
   free(s);
 }
@@ -611,17 +616,44 @@ static const char *nip46_admission_error(const char *method, size_t n_params) {
 
 /* ----------------------------- handle_event ------------------------------- */
 
-bool signet_nip46_server_handle_event(SignetNip46Server *s,
+static char *signet_nip46_build_reply(const char *secret, const char *client,
+                                      const char *event_id, int64_t now,
+                                      const char *response) {
+  if (!response || strlen(response) > UINT16_MAX) return NULL;
+  uint8_t sk[32], pk[32];
+  char *cipher = NULL, *outer = NULL, *error = NULL;
+  if (signet_hex_to_bytes32(secret, sk) && signet_hex_to_bytes32(client, pk) &&
+      nostr_nip44_encrypt_v2(sk, pk, (const uint8_t *)response, strlen(response),
+                             &cipher) == 0 && cipher)
+    outer = signet_build_outer_response_event_json(secret, client, event_id, now,
+                                                   cipher, &error);
+  signet_memzero(sk, sizeof(sk));
+  free(cipher);
+  g_free(error);
+  return outer;
+}
+
+static void signet_fips_reply_finished(int accepted, void *unused) {
+  (void)unused;
+  if (!accepted) g_message("[signetd] FIPS NIP-46 reply not delivered");
+}
+
+static bool signet_nip46_handle_request(SignetNip46Server *s,
                                       const char *remote_signer_pubkey_hex,
                                       const char *remote_signer_secret_key_hex,
                                       const char *client_pubkey_hex,
                                       const char *ciphertext,
                                       int64_t created_at,
                                       const char *event_id_hex,
-                                      int64_t now) {
+                                      int64_t now, const char *peer_npub,
+                                      NostrNip46ReplySink *sink,
+                                      SignetNip46Admission *admission) {
   if (!s) return false;
   if (!remote_signer_pubkey_hex || !remote_signer_secret_key_hex ||
       !client_pubkey_hex || !ciphertext) return false;
+
+  g_mutex_lock(&s->decision);
+  while (s->logout_in_progress) g_cond_wait(&s->logout_done, &s->decision);
 
   /* Classify by active binding (a cheap store/cache read, no crypto);
    * senders without one charge the separate unpaired budget, never the
@@ -886,6 +918,7 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
   char *err_str = NULL;
   bool allow = false;
   bool logout_requested = false;
+  char *cas_audit = NULL;
 
   if (rr == SIGNET_REPLAY_DUPLICATE) {
     code = "replay_duplicate";
@@ -977,7 +1010,7 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
           result_is_json = false;
           status = "ok";
           code = "ok";
-          signet_nip46_publish_cas_audit(s,
+          if (s->relays) cas_audit = signet_nip46_build_cas_audit(
               remote_signer_secret_key_hex, session_agent_id, now);
         }
       }
@@ -1076,7 +1109,7 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
     } else if (strcmp(method, "get_relays") == 0) {
       /* Relay URLs are JSON member names, not pre-escaped strings. */
       size_t n_urls = 0;
-      const char *const *urls = signet_relay_pool_get_urls(s->relays, &n_urls);
+      g_auto(GStrv) urls = signet_relay_pool_dup_urls(s->relays, &n_urls);
       g_autoptr(JsonBuilder) b = json_builder_new();
       json_builder_begin_object(b);
       for (size_t i = 0; i < n_urls; i++) {
@@ -1118,7 +1151,7 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
                      event_id_hex, req_id, method ? method : "unknown",
                      event_kind, decision,
                      pres.reason_code ? pres.reason_code : "n/a",
-                     status, code);
+                     status, code, peer_npub);
 
   /* 8) Build NIP-46 response JSON using library */
   char *resp_json = NULL;
@@ -1136,59 +1169,73 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
     signet_secret_gfree(result_json);
   }
 
-  /* 9) Encrypt response (NIP-44 v2) */
-  char *enc_resp = NULL;
-  char *enc_err = NULL;
-  bool enc_ok = false;
-
-  if (resp_json && rr == SIGNET_REPLAY_OK) {
-    uint8_t sk[32], pk[32];
-    if (signet_hex_to_bytes32(remote_signer_secret_key_hex, sk) &&
-        signet_hex_to_bytes32(client_pubkey_hex, pk)) {
-      int rc = nostr_nip44_encrypt_v2(sk, pk,
-                                      (const uint8_t *)resp_json, strlen(resp_json),
-                                      &enc_resp);
-      signet_memzero(sk, 32);
-      enc_ok = (rc == 0 && enc_resp != NULL);
-    }
-  }
-
-  /* 10) Build outer response event (signed) and publish */
-  bool handled = false;
-  if (enc_ok && enc_resp) {
-    char *outer_err = NULL;
-    char *outer_evt = signet_build_outer_response_event_json(
-        remote_signer_secret_key_hex, client_pubkey_hex,
-        event_id_hex, now, enc_resp, &outer_err);
-    if (outer_evt) {
-#ifdef SIGNET_ENABLE_TEST_HOOKS
-      if (s->outgoing_event_hook) s->outgoing_event_hook(s->outgoing_event_data, outer_evt);
-#endif
-      handled = true;
-      if (s->relays) {
-        /* The handler return reports handling, not relay acceptance. The
-         * tracked reply records terminal failure after exhausting failover. */
-        (void)signet_relay_pool_publish_reply(s->relays, outer_evt);
+  char *outer = NULL;
+  if (rr == SIGNET_REPLAY_OK && (!sink || (parse_ok && req_id && *req_id))) {
+    size_t cap = sink ? nostr_nip46_reply_sink_max_event_bytes(sink) : 0;
+    outer = signet_nip46_build_reply(remote_signer_secret_key_hex,
+        client_pubkey_hex, event_id_hex, now, resp_json);
+    if (sink && ((resp_json && strlen(resp_json) > UINT16_MAX) ||
+                 (cap && outer && strlen(outer) > cap))) {
+      free(outer);
+      char *error = nostr_nip46_response_build_err(req_id, "response too large");
+      outer = signet_nip46_build_reply(remote_signer_secret_key_hex,
+          client_pubkey_hex, event_id_hex, now, error);
+      free(error);
+      if (cap && outer && strlen(outer) > cap) {
+        free(outer);
+        outer = NULL;
       }
-      free(outer_evt);
     }
-    g_free(outer_err);
+    if (admission && (bound == 0 || pairing_admitted))
+      *admission = SIGNET_NIP46_PAIRED;
+    else if (admission && outer)
+      *admission = SIGNET_NIP46_REPLY_ONLY;
   }
 
-  /* NIP-46 logout: the "ack" above is queued; now end the session so any
-   * further request from this client needs a new connect. Done even when the
-   * reply could not be queued: the client asked to leave. */
+  /* Logout revokes after the enqueue attempt, even on failure. Keep later
+   * decisions fenced across that handoff without holding the mutex there. */
+  s->logout_in_progress = logout_requested;
+  g_mutex_unlock(&s->decision);
+
+  if (cas_audit) {
+#ifdef SIGNET_ENABLE_TEST_HOOKS
+    if (s->outgoing_event_hook) s->outgoing_event_hook(s->outgoing_event_data, cas_audit);
+#endif
+    (void)signet_relay_pool_publish_tracked(s->relays, cas_audit,
+                                            SIGNET_PUBLISH_CAS_AUDIT, false);
+    free(cas_audit);
+  }
+  bool handled = outer != NULL;
+  if (outer) {
+#ifdef SIGNET_ENABLE_TEST_HOOKS
+    if (s->outgoing_event_hook) s->outgoing_event_hook(s->outgoing_event_data, outer);
+#endif
+    if (sink) {
+      if (nostr_nip46_reply_sink_deliver(sink, outer, NULL,
+                                         signet_fips_reply_finished, NULL) != 0)
+        signet_fips_reply_finished(0, NULL);
+    } else {
+      if (s->relays) (void)signet_relay_pool_publish_reply(s->relays, outer);
+      free(outer);
+    }
+  }
+
   if (logout_requested) {
-    int urc = signet_nip46_unbind_client(s->keys, client_pubkey_hex, now);
-    if (urc < 0)
+    g_mutex_lock(&s->decision);
+    if (signet_nip46_unbind_client(s->keys, client_pubkey_hex, now) < 0) {
       g_warning("[signetd] nip46 logout: failed to remove client binding");
+    } else if (admission) {
+      /* A fresh stream sending logout gets its reply, not paired status. */
+      *admission = handled ? SIGNET_NIP46_REPLY_ONLY : SIGNET_NIP46_REJECTED;
+    }
+    s->logout_in_progress = false;
+    g_cond_broadcast(&s->logout_done);
+    g_mutex_unlock(&s->decision);
   }
 
   /* Cleanup — wipe sensitive material */
   if (plain) { signet_memzero(plain, plain_len); free(plain); }
   if (resp_json) { signet_memzero(resp_json, strlen(resp_json)); free(resp_json); }
-  if (enc_resp) { free(enc_resp); }
-  free(enc_err);
   if (result) { signet_memzero(result, strlen(result)); g_free(result); }
   g_free(err_str);
   g_free(pre_err);
@@ -1202,4 +1249,30 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
   nostr_nip46_request_free(&req);
 
   return handled;
+}
+
+bool signet_nip46_server_handle_event(SignetNip46Server *s,
+    const char *signer_pubkey, const char *signer_secret, const char *client,
+    const char *ciphertext, int64_t created_at, const char *event_id, int64_t now) {
+  return signet_nip46_handle_request(s, signer_pubkey, signer_secret, client,
+      ciphertext, created_at, event_id, now, NULL, NULL, NULL);
+}
+
+SignetNip46Admission signet_nip46_server_ingest_event(SignetNip46Server *s,
+    const char *signer_pubkey, const char *signer_secret, const char *json,
+    size_t len, const char *peer_npub, NostrNip46ReplySink *sink, int64_t now) {
+  if (!signer_pubkey || !peer_npub || !*peer_npub || !sink)
+    return SIGNET_NIP46_REJECTED;
+
+  NostrEvent *ev = NULL;
+  SignetNip46Admission admission = SIGNET_NIP46_REJECTED;
+  if (nostr_nip46_event_verify(json, len, &ev) == NOSTR_NIP46_EVENT_VERIFIED &&
+      nostr_nip46_event_matches_recipient(ev, signer_pubkey)) {
+    (void)signet_nip46_handle_request(s, signer_pubkey, signer_secret,
+        nostr_event_get_pubkey(ev), nostr_event_get_content(ev),
+        nostr_event_get_created_at(ev), nostr_event_get_id(ev), now,
+        peer_npub, sink, &admission);
+  }
+  if (ev) nostr_event_free(ev);
+  return admission;
 }

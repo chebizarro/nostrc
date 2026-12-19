@@ -90,3 +90,11 @@ int nostr_nip46_fips_client_attach(NostrNip46Session *session, fips_node *runnin
   extend the prove deadline, or keep a first-event reserved slot. Return the final classification for synchronous decisions;
   `NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED` is only for a `connect` still pending at classification.
 - **Owner-context classification:** after successful core ingress, return `NOSTR_NIP46_FIPS_ADMITTED_DEFERRED` if policy runs elsewhere. Call `nostr_nip46_fips_classify(nostr_nip46_bunker_request_reply_sink(request), admission)` before completing the request. The borrowed sink is NULL for relay requests; classification never grants permissions. Until classified, replies follow the proved-key rule without changing quotas or the prove deadline. Only a paired final decision retains a reserved slot; an unpaired hold ends when its sink settles.
+
+## W3 notes
+
+- Signet's relay and FIPS ingress both run off the daemon main loop. The decision mutex precedes key-store and SQLite locks; relay URLs are copied under the relay-pool mutex. RPC and CAS-audit enqueue run outside the decision lock. A logout fence stays in effect until revocation after the enqueue attempt.
+- Signet pairs synchronously and never returns pending admission. Replies to unbound clients (including a successful logout on a fresh stream) use reply-only admission; the connection does not earn paired status. The real-daemon test checks the resulting encrypted denial and prove deadline rather than two pending pairings.
+- The `agent/provision` management response carries the full link; `signetctl provision` retains its existing secret redaction. The explicit `signetctl reissue-connect --show-secret` path prints the link, including FIPS hints when the listener is running.
+- Daemon exit with a live mesh stream and an unsettled reply is the shutdown check. Immediate node stop is not a promise that the remote node receives a FIN or a final reply.
+- Signet moves to 0.11.0 (MINOR). Published release metadata is unchanged; no other component version or public adapter/core API changes.

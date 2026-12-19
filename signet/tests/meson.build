@@ -552,6 +552,19 @@ endif
     timeout: 45,
   )
 
+signet_fips_fixtures = []
+if signet_enable_fips
+  signet_fips_fixtures += executable('signet_fips_peer', 'test_nip46_fips.c',
+    include_directories: signet_includes + [include_directories('../../nips/nip46/src/fips')],
+    link_with: fips_adapter,
+    dependencies: signet_deps + [in_tree_dep] + fips_deps,
+    install: false)
+endif
+test('signet_nip46_fips_daemon', find_program('python3'),
+  args: [files('test_nip46_fips_daemon.py'), signetd_exe, signetctl_exe,
+         backend_admission_fixture] + signet_fips_fixtures,
+  timeout: 100)
+
 test('durable_replay_daemon', find_program('python3'),
   args: [files('test_durable_replay_daemon.py'), signetd_exe, backend_admission_fixture],
   timeout: 45)

@@ -467,6 +467,29 @@ if(COMMAND nostrc_describe_test)
            "${CMAKE_CURRENT_SOURCE_DIR}/test_relay_pool_wire.py")
 endif()
 
+set(_signet_fips_fixture "")
+set(_signet_fips_targets signetd signetctl backend_admission_fixture)
+if(TARGET nostr_nip46_fips)
+  add_executable(signet_fips_peer test_nip46_fips.c)
+  target_include_directories(signet_fips_peer PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../nips/nip46/src/fips")
+  target_link_libraries(signet_fips_peer PRIVATE signet_core nostr_nip46_fips)
+  set(_signet_fips_fixture $<TARGET_FILE:signet_fips_peer>)
+  list(APPEND _signet_fips_targets signet_fips_peer)
+endif()
+add_test(NAME signet_nip46_fips_daemon COMMAND ${Python3_EXECUTABLE}
+  "${CMAKE_CURRENT_SOURCE_DIR}/test_nip46_fips_daemon.py"
+  $<TARGET_FILE:signetd> $<TARGET_FILE:signetctl>
+  $<TARGET_FILE:backend_admission_fixture> ${_signet_fips_fixture})
+set_tests_properties(signet_nip46_fips_daemon PROPERTIES TIMEOUT 100)
+if(COMMAND nostrc_describe_test)
+  nostrc_describe_test(signet_nip46_fips_daemon OWNER signet
+    TARGETS ${_signet_fips_targets}
+    INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/test_nip46_fips_daemon.py"
+           "${CMAKE_CURRENT_SOURCE_DIR}/test_backend_admission_daemon.py"
+           "${CMAKE_CURRENT_SOURCE_DIR}/test_relay_pool_wire.py")
+endif()
+
 add_test(NAME durable_replay_daemon COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/test_durable_replay_daemon.py
   $<TARGET_FILE:signetd> $<TARGET_FILE:backend_admission_fixture>)

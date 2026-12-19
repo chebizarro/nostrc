@@ -144,10 +144,39 @@ struct SignetKeyStore {
   /* Spent hashes outlive bindings, which are dropped on revoke/rotate. */
   GHashTable *spent_secret_hashes;
   GMutex mu;
+  char fips_npub[64];
+  uint16_t fips_port;
 #ifdef SIGNET_ENABLE_TEST_HOOKS
   char *test_next_reissue_secret;
 #endif
 };
+
+void signet_key_store_set_fips_endpoint(SignetKeyStore *ks, const char *npub, uint16_t port) {
+  g_mutex_lock(&ks->mu);
+  g_strlcpy(ks->fips_npub, npub ? npub : "", sizeof(ks->fips_npub));
+  ks->fips_port = port;
+  g_mutex_unlock(&ks->mu);
+}
+
+/* Caller holds ks->mu. */
+static char *bunker_uri_locked(SignetKeyStore *ks, const char *bunker_pubkey_hex,
+                               const char *const *relay_urls, size_t n_relay_urls,
+                               const char *connect_secret) {
+  GString *uri = g_string_new("bunker://");
+  g_string_append(uri, bunker_pubkey_hex);
+  g_string_append_c(uri, '?');
+  for (size_t i = 0; i < n_relay_urls; i++) {
+    g_string_append(uri, "relay=");
+    g_string_append_uri_escaped(uri, relay_urls[i], NULL, FALSE);
+    g_string_append_c(uri, '&');
+  }
+  g_string_append(uri, "secret=");
+  g_string_append(uri, connect_secret);
+  if (ks->fips_port && ks->fips_npub[0])
+    g_string_append_printf(uri, "&fips=%s&fips_port=%u",
+                          ks->fips_npub, (unsigned)ks->fips_port);
+  return g_string_free(uri, FALSE);
+}
 
 #ifdef SIGNET_ENABLE_TEST_HOOKS
 void signet_key_store_test_next_reissue_secret(SignetKeyStore *ks, const char *secret) {
@@ -620,23 +649,12 @@ provision_done:
   }
 
   /* Build bunker:// URI if requested and provision succeeded.
-   * Format: bunker://<bunker_pubkey>?relay=<url1>&relay=<url2>&secret=<connect_secret> */
+   * Include the mesh endpoint only while the daemon publishes it. */
   if (rc == 0 && out_bunker_uri && bunker_pubkey_hex && bunker_pubkey_hex[0]) {
-    GString *uri = g_string_new("bunker://");
-    g_string_append(uri, bunker_pubkey_hex);
-    g_string_append_c(uri, '?');
-    for (size_t i = 0; i < n_relay_urls; i++) {
-      if (i > 0) g_string_append_c(uri, '&');
-      /* URL-encode the relay URL */
-      char *escaped = g_uri_escape_string(relay_urls[i], NULL, FALSE);
-      g_string_append(uri, "relay=");
-      g_string_append(uri, escaped ? escaped : relay_urls[i]);
-      g_free(escaped);
-    }
-    if (n_relay_urls > 0) g_string_append_c(uri, '&');
-    g_string_append(uri, "secret=");
-    g_string_append(uri, connect_secret);
-    *out_bunker_uri = g_string_free(uri, FALSE);
+    g_mutex_lock(&ks->mu);
+    *out_bunker_uri = bunker_uri_locked(ks, bunker_pubkey_hex, relay_urls,
+                                       n_relay_urls, connect_secret);
+    g_mutex_unlock(&ks->mu);
   }
 
   sodium_memzero(sk_raw, 32);
@@ -770,20 +788,8 @@ SignetAdoptResult signet_key_store_adopt_agent(SignetKeyStore *ks,
   result = SIGNET_ADOPT_OK;
 
   if (out_bunker_uri && bunker_pubkey_hex && bunker_pubkey_hex[0]) {
-    GString *uri = g_string_new("bunker://");
-    g_string_append(uri, bunker_pubkey_hex);
-    g_string_append_c(uri, '?');
-    for (size_t i = 0; i < n_relay_urls; i++) {
-      if (i > 0) g_string_append_c(uri, '&');
-      char *escaped = g_uri_escape_string(relay_urls[i], NULL, FALSE);
-      g_string_append(uri, "relay=");
-      g_string_append(uri, escaped ? escaped : relay_urls[i]);
-      g_free(escaped);
-    }
-    if (n_relay_urls > 0) g_string_append_c(uri, '&');
-    g_string_append(uri, "secret=");
-    g_string_append(uri, connect_secret);
-    *out_bunker_uri = g_string_free(uri, FALSE);
+    *out_bunker_uri = bunker_uri_locked(ks, bunker_pubkey_hex, relay_urls,
+                                       n_relay_urls, connect_secret);
   }
 
 done:
@@ -1306,23 +1312,9 @@ static int signet_key_store_reissue_connect_secret_locked(SignetKeyStore *ks,
   memcpy(out_pubkey_hex, pk_hex, 65);
   *out_connect_secret = g_strdup(connect_secret);
 
-  /* Build bunker:// URI embedding the fresh secret, if requested.
-   * Format: bunker://<bunker_pubkey>?relay=<url1>&relay=<url2>&secret=<connect_secret> */
   if (out_bunker_uri && bunker_pubkey_hex && bunker_pubkey_hex[0]) {
-    GString *uri = g_string_new("bunker://");
-    g_string_append(uri, bunker_pubkey_hex);
-    g_string_append_c(uri, '?');
-    for (size_t i = 0; i < n_relay_urls; i++) {
-      if (i > 0) g_string_append_c(uri, '&');
-      char *escaped = g_uri_escape_string(relay_urls[i], NULL, FALSE);
-      g_string_append(uri, "relay=");
-      g_string_append(uri, escaped ? escaped : relay_urls[i]);
-      g_free(escaped);
-    }
-    if (n_relay_urls > 0) g_string_append_c(uri, '&');
-    g_string_append(uri, "secret=");
-    g_string_append(uri, connect_secret);
-    *out_bunker_uri = g_string_free(uri, FALSE);
+    *out_bunker_uri = bunker_uri_locked(ks, bunker_pubkey_hex, relay_urls,
+                                       n_relay_urls, connect_secret);
   }
 
   sodium_memzero(connect_secret, sizeof(connect_secret));

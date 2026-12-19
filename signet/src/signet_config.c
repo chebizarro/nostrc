@@ -250,6 +250,7 @@ void signet_config_init(SignetConfig *cfg) {
   cfg->replay_max_entries = 50000;
   cfg->replay_ttl_seconds = 600;
   cfg->replay_skew_seconds = 120;
+  cfg->fips_port = 4846;
 
   signet_strlcpy(cfg->audit_path, "", sizeof(cfg->audit_path));
   cfg->audit_stdout = true;
@@ -311,6 +312,30 @@ static int signet_config_get_bounded_int(GKeyFile *kf, const char *group,
   }
   *out = n;
   return 0;
+}
+
+static bool signet_config_fips_path(GKeyFile *kf, const char *key,
+                                    bool required, char *out, size_t size) {
+  if (!g_key_file_has_key(kf, "fips", key, NULL)) return !required;
+  g_autofree char *path = g_key_file_get_string(kf, "fips", key, NULL);
+  return path && ((!required && !*path) || g_path_is_absolute(path)) &&
+         g_strlcpy(out, path, size) < size;
+}
+
+static int signet_config_load_fips(GKeyFile *kf, SignetConfig *cfg) {
+  if (g_key_file_has_key(kf, "fips", "enabled", NULL)) {
+    g_autofree char *value = g_key_file_get_string(kf, "fips", "enabled", NULL);
+    if (g_strcmp0(value, "true") == 0) cfg->fips_enabled = true;
+    else if (g_strcmp0(value, "false") != 0) return -1;
+  }
+  if (g_key_file_has_key(kf, "fips", "port", NULL) &&
+      signet_config_get_bounded_int(kf, "fips", "port", 1, 65535,
+                                    &cfg->fips_port) != 0) return -1;
+  return signet_config_fips_path(kf, "node_yaml", cfg->fips_enabled,
+                                cfg->fips_node_yaml, sizeof(cfg->fips_node_yaml)) &&
+         signet_config_fips_path(kf, "state_dir", false,
+                                cfg->fips_state_dir, sizeof(cfg->fips_state_dir))
+      ? 0 : -1;
 }
 
 static int signet_config_load_keyfile(GKeyFile *kf, SignetConfig *cfg) {
@@ -695,6 +720,12 @@ int signet_config_load(const char *path, SignetConfig *out_cfg) {
           signet_config_clear(out_cfg);
           return -1;
         }
+      }
+      if (signet_config_load_fips(kf, out_cfg) != 0) {
+        g_printerr("signet: invalid [fips] settings\n");
+        g_key_file_free(kf);
+        signet_config_clear(out_cfg);
+        return -1;
       }
       if (signet_config_load_keyfile(kf, out_cfg) != 0) {
         g_printerr("signet: cannot load config '%s' (out-of-range replay setting)\n", path);

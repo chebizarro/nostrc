@@ -361,6 +361,54 @@ value plus nonempty file path is ambiguous and refused; an empty env value does
 not conflict. Run local store commands as the file owner via the ops service.
 Bunker/provisioner key decoding is separate. Never put secrets in argv.
 
+### Optional FIPS signing route
+
+Build with CMake `-DBUILD_NIP46_FIPS=ON` (requires `BUILD_FIPS=ON`), or with
+standalone Meson `-Dsignet_enable_fips=true` and the matching prebuilt nostrc
+libraries. Meson needs shared `libfipsnode >= 0.2.0` from a CMake install on
+`PKG_CONFIG_PATH`. The embedded node ABI must be at least 6. Linux and macOS are
+supported; the default build and container image leave the route out.
+
+```ini
+[fips]
+enabled = true
+port = 4846
+node_yaml = /etc/signet/fips-node.yaml
+state_dir = /var/lib/signet/fips
+```
+
+Use an absolute YAML path (up to 256 KiB) and, if set, an absolute state
+path. Keep secrets out of YAML. Set `SIGNET_FIPS_NSEC_FILE` to a regular file
+owned by the daemon's effective UID, with no group or world permissions and
+no symlink. It must contain one `nsec` or 64-hex secret (up to 4 KiB; optional
+LF or CRLF). This is the **mesh** key, separate from the bunker key. Keep it
+stable across restarts; rotating it changes the endpoint, not the NIP-46 binding.
+
+For a static UDP deployment, configure a reachable UDP bind and static peers on
+both nodes. For example (replace the documentation addresses and `<peer-npub>`):
+
+```yaml
+transports:
+  udp: {bind_addr: '192.0.2.10:4847'}
+peers:
+  - npub: '<peer-npub>'
+    addresses: [{transport: udp, addr: '192.0.2.11:4847'}]
+```
+
+The UDP transport port is separate from the mesh TCP signing port (4846 by
+default). Use the node's peer ACL files for additional network admission control.
+The route does not discover peers from links or make public relay connections of
+its own. Signet still requires its normal configured NIP-46 relays. A startup
+failure with FIPS explicitly enabled is fatal; a later mesh outage does not stop
+relay or local signing. A started listener does not prove remote reachability.
+`[fips]` settings and referenced YAML, ACLs and key files require a restart.
+
+While listening, provisioning and token reissue links carry `fips` and
+`fips_port` alongside the existing relay hints. Treat the full link as a secret.
+FIPS signs under the ordinary NIP-46 client binding and writer fence; the mesh
+peer is audit context only (`route=fips`, `fips_peer_npub`). Pairing commits before
+reply delivery, so a timeout or disconnect does not mean a request did not run.
+
 ## CLI (signetctl)
 
 ### Remote Management (via Nostr relay)

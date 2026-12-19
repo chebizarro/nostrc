@@ -106,4 +106,7 @@ unsigned int signet_key_store_ephemeral_binding_count(SignetKeyStore *ks);
 void signet_key_store_test_next_reissue_secret(SignetKeyStore *ks, const char *secret);
 #endif
 
+/* Install/clear the running daemon's public FIPS endpoint. */
+void signet_key_store_set_fips_endpoint(SignetKeyStore *ks, const char *npub, uint16_t port);
+
 #endif /* SIGNET_KEY_STORE_PRIVATE_H */

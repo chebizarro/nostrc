@@ -126,6 +126,14 @@ tcp_port = 47472
 # startup warning and lifts only the transport block, not capability checks.
 tcp_allow_credentials = false
 
+# Optional NIP-46 door over embedded FIPS TCP (restart to change).
+# Requires a FIPS-enabled signetd and a protected SIGNET_FIPS_NSEC_FILE.
+[fips]
+enabled = false
+port = 4846
+# node_yaml = /etc/signet/fips-node.yaml
+# state_dir = /var/lib/signet/fips
+
 [nip5l]
 enabled = false
 socket_path = /run/signet/nip5l.sock

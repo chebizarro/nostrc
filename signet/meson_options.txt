@@ -59,3 +59,5 @@ option('nostrc_build_dir',
   value: '../build',
   description: 'Path to the monorepo CMake build directory for locating in-tree libraries (e.g. ../build)'
 )
+option('signet_enable_fips', type: 'boolean', value: false,
+  description: 'Build the optional NIP-46 FIPS door in signetd')

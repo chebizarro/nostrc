@@ -25,6 +25,9 @@ void signet_relay_pool_watch_auth_ok(SignetRelayPool *rp, NostrRelay *relay,
 void signet_relay_pool_watch_publish_ok(SignetRelayPool *rp, NostrRelay *relay, const char *event_id,
                                         SignetPublishOkCallback cb, void *user_data);
 
+/* Owned NULL-terminated snapshot, free with g_strfreev. */
+char **signet_relay_pool_dup_urls(SignetRelayPool *rp, size_t *out_count);
+
 /* NIP-46 replies: already signed bytes, sequential failover to other connected
  * relays on reject/deadline; no request execution or signing in this path. */
 int signet_relay_pool_publish_reply(SignetRelayPool *rp, const char *event_json);
