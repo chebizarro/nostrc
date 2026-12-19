@@ -11,6 +11,9 @@
 #include <netdb.h>
 #endif
 #include <fips/identity/encoding.h>
+#include <nostr/nip17/nip17.h>
+#include <nostr/nip40/nip40.h>
+#include <nostr/nip59/nip59.h>
 #include "nostr_relay_fixture.h"
 #include <select.h>
 #include <ticker.h>
@@ -495,6 +498,104 @@ static void stray_signal(fips_identity *me, fips_identity *them)
     puts("an offer a relay sends on the advert REQ is not a signal; the traversal REQ's stay in order: OK");
 }
 
+/* Same wire envelope as traversal, but with the Metadesk presence body. */
+static char *presence_json(fips_identity *sender, fips_identity *recipient, const char *body)
+{
+    const int64_t at = (int64_t)(now_ms() / 1000);
+    char from[65], to[65], sk[65];
+    fips_xonly_pubkey key = fips_identity_pubkey(sender);
+    sodium_bin2hex(from, sizeof from, key.bytes, 32);
+    key = fips_identity_pubkey(recipient);
+    sodium_bin2hex(to, sizeof to, key.bytes, 32);
+
+    NostrEvent *rumor = nostr_nip17_create_rumor(from, to, body, at); CHECK(rumor);
+    fn_secret(sender, sk);
+    NostrEvent *seal = nostr_nip17_create_seal(rumor, sk, to); CHECK(seal);
+    sodium_memzero(sk, sizeof sk); nostr_event_free(rumor);
+
+    char *esk = NULL, *epk = NULL;
+    CHECK(nostr_nip59_create_ephemeral_key(&esk, &epk) == 0);
+    NostrEvent *wrap = nostr_nip59_wrap(seal, to, esk); CHECK(wrap);
+    nostr_event_free(seal); free(epk);
+    nostr_event_set_kind(wrap, NOSTR_KIND_FIPS_TRAVERSAL);
+    nostr_event_set_created_at(wrap, at);
+    CHECK(nostr_nip40_set_expiration(wrap, at + 120) == 0);
+    CHECK(nostr_event_sign(wrap, esk) == 0);
+    sodium_memzero(esk, strlen(esk)); free(esk);
+    CHECK(wrap->tags->count == 2 && !strcmp(fn_tag(wrap, "p"), to));
+
+    /* Prove the fixture opens as presence, not merely that bad ciphertext
+     * would be ignored. Both envelope signatures and the unsigned id bind. */
+    fn_secret(recipient, sk);
+    seal = nostr_nip59_unwrap_kind(wrap, sk, NOSTR_KIND_FIPS_TRAVERSAL);
+    CHECK(seal && seal->kind == NOSTR_KIND_SEAL && seal->tags->count == 0 && !strcmp(seal->pubkey, from));
+    rumor = nostr_nip17_unwrap_seal(seal, sk);
+    sodium_memzero(sk, sizeof sk);
+    CHECK(rumor && rumor->kind == NOSTR_KIND_DIRECT_MESSAGE && !rumor->sig);
+    CHECK(!strcmp(rumor->pubkey, from) && !strcmp(fn_tag(rumor, "p"), to));
+    CHECK(!strcmp(rumor->content, body));
+    nostr_event_free(rumor); nostr_event_free(seal);
+
+    fipsd_nostr_traversal out = {.session_id = "untouched"};
+    fipsd_nostr_freshness fresh = FIPSD_NOSTR_FRESH;
+    CHECK(fipsd_nostr_traversal_open(recipient, wrap, (uint64_t)at * 1000, 120000, &out, &fresh)
+        == FIPSD_NOSTR_INVALID);
+    CHECK(!strcmp(out.session_id, "untouched") && fresh == FIPSD_NOSTR_FRESH);
+    char *json = fipsd_nostr_event_json(wrap, true); CHECK(json);
+    nostr_event_free(wrap); return json;
+}
+
+static void presence_not_traversal(fips_identity *me, fips_identity *configured, fips_secp *secp)
+{
+    static const char *const bodies[] = {
+        "{\"type\":\"presence_query\",\"v\":1,\"nonce\":\"0123456789abcdef0123456789abcdef\"}",
+        "{\"type\":\"presence_reply\",\"v\":1,\"nonce\":\"0123456789abcdef0123456789abcdef\",\"available_to_request\":true}",
+    };
+    fips_identity *unknown;
+    CHECK(fips_identity_generate(secp, fipsd_host_os_entropy(), &unknown) == FIPS_IDENTITY_OK);
+    fixture *f = fixture_start();
+    char npub[FIPS_NIP19_CAPACITY];
+    CHECK(fips_identity_npub(configured, npub, sizeof npub) == FIPS_IDENTITY_OK);
+    char yaml[1024];
+    snprintf(yaml, sizeof yaml,
+        "node: {rendezvous: {nostr: {enabled: true, policy: configured_only, advertise: false, "
+        "seen_sessions_max_entries: 1, advert_relays: ['%s'], dm_relays: ['%s']}}}\n"
+        "peers: [{npub: '%s', via_nostr: true}]\n", fixture_url(f, 0), fixture_url(f, 0), npub);
+    fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(config);
+    observer o = {.notices = go_channel_create(256)}; CHECK(o.notices);
+    fipsd_rendezvous_driver driver = {.user = &o, .dial_candidate = dial, .traversal_offer = offer,
+        .traversal_answer = answer, .signal_admission = admission, .boundary = boundary, .publish_result = published};
+    fipsd_nostr_runtime *r = fipsd_nostr_runtime_create(config, me, NULL, driver); CHECK(r);
+    fipsd_config_free(config);
+    fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.handle_signals = false; rc.workers = 2;
+    fipsd_runtime *host = fipsd_runtime_create(&rc); CHECK(host);
+    CHECK(fipsd_runtime_register(host, fipsd_nostr_runtime_subsystem(r)) == 0 && fipsd_runtime_start(host) == 0);
+    CHECK(wait_notice(&o, BOUNDARY, -1).ok);
+
+    fips_identity *senders[] = {configured, unknown};
+    for (size_t i = 0; i < sizeof senders / sizeof *senders; ++i)
+        for (size_t j = 0; j < sizeof bodies / sizeof *bodies; ++j) {
+            char *json = presence_json(senders[i], me, bodies[j]);
+            fixture_call(f, INJECT_MATCHING, 0, json); free(json);
+        }
+
+    /* A genuine offer is the in-order barrier on the same traversal REQ.
+     * Only it reaches admission and the worker handoff (where punch, answer
+     * and peer setup would start). It must also get the sole replay slot. */
+    char *json = offer_json(configured, me, "after-presence");
+    fixture_call(f, INJECT_MATCHING, 0, json); free(json);
+    notice admitted = wait_notice(&o, ADMISSION, -1);
+    CHECK(admitted.ok && !strcmp(admitted.text, "after-presence"));
+    CHECK(wait_text(&o, OFFERED, -1, "after-presence").ok);
+    fipsd_runtime_shutdown(host); CHECK(fipsd_runtime_run(host) == FIPSD_RUN_OK);
+    CHECK(atomic_load(&o.offers) == 1 && atomic_load(&o.answers) == 0 && atomic_load(&o.dials) == 0);
+    CHECK(o.count == 0);
+    void *n; CHECK(go_channel_try_receive(o.notices, &n) != 0);
+    fipsd_runtime_destroy(host); fipsd_nostr_runtime_destroy(r); fixture_destroy(f);
+    go_channel_unref(o.notices); fips_identity_destroy(unknown);
+    puts("kind 21059 presence query/reply rejected at traversal rumor parsing; next offer admitted: OK");
+}
+
 /* A relay that refuses a replacement advert REQ: a verdict on the connection
  * (restricted:) keeps the advert REQ it serves, so a held author's live advert
  * still arrives; a cap (error:) makes room, and the pool's reissue after its
@@ -779,6 +880,7 @@ int main(void)
     offer_policy(me, them, "disabled", "via_nostr: true", true);
     offer_during_peer_change(me, them, secp);
     stray_signal(me, them);
+    presence_not_traversal(me, them, secp);
     replacement_refused(me, secp);
     one_filter_relays(me, secp);
     capped_subscriptions(me, secp, true);

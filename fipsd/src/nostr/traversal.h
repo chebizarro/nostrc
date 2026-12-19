@@ -22,7 +22,8 @@ fipsd_nostr_status fipsd_nostr_traversal_answer_for_offer(const fipsd_nostr_trav
     const fipsd_nostr_traversal *answer, uint64_t now_ms, uint64_t ttl_ms,
     fipsd_nostr_freshness *out);
 /* Uses the identity's ONLY key for the seal, and a fresh CSPRNG key per wrap.
- * NIP-59 kind-1059 output is re-kinded to ephemeral FIPS 21059, given NIP-40
+ * The builder's kind-1059 output is re-kinded to 21059, the ephemeral gift
+ * wrap of NIP-59 section 4 (a standard kind, not FIPS's own), given NIP-40
  * expiration, then re-signed with the SAME one-time key. No RNG injection in
  * production; deterministic property tests exercise the pure payload surface. */
 fipsd_nostr_status fipsd_nostr_traversal_build(const fips_identity *identity,
