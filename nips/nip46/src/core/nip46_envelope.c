@@ -7,6 +7,7 @@
 #include <time.h>
 #include <pthread.h>
 #include "nip46_cancel_internal.h"
+#include "nip46_reply_sink_internal.h"
 
 NostrNip46EventStatus nostr_nip46_event_verify(const char *bytes, size_t len, NostrEvent **out_event) {
     if (!out_event) return NOSTR_NIP46_EVENT_INVALID;
@@ -40,6 +41,7 @@ int nostr_nip46_event_matches_recipient(const NostrEvent *event, const char *rec
 struct NostrNip46ReplySink {
     NostrNip46ReplySinkOps ops;
     void *ctx;
+    void (*finish)(void *, int);
     int refs;
     pthread_mutex_t mutex;
     int started, submitting, terminal, cancelled, accepted;
@@ -49,7 +51,8 @@ struct NostrNip46ReplySink {
     void *data;
 };
 
-NostrNip46ReplySink *nostr_nip46_reply_sink_new(const NostrNip46ReplySinkOps *ops, void *ctx) {
+NostrNip46ReplySink *nip46_reply_sink_new(const NostrNip46ReplySinkOps *ops, void *ctx,
+    void (*finish)(void *, int)) {
     if (!ops || !ops->enqueue || !ops->cancel || !ops->destroy) return NULL;
     NostrNip46ReplySink *sink = calloc(1, sizeof(*sink));
     if (!sink) return NULL;
@@ -57,7 +60,20 @@ NostrNip46ReplySink *nostr_nip46_reply_sink_new(const NostrNip46ReplySinkOps *op
     sink->refs = 1;
     sink->ops = *ops;
     sink->ctx = ctx;
+    sink->finish = finish;
     return sink;
+}
+
+NostrNip46ReplySink *nostr_nip46_reply_sink_new(const NostrNip46ReplySinkOps *ops, void *ctx) {
+    return nip46_reply_sink_new(ops, ctx, NULL);
+}
+
+void *nip46_reply_sink_live_context(NostrNip46ReplySink *sink, Nip46SinkEnqueue enqueue) {
+    if (!sink || sink->ops.enqueue != enqueue) return NULL;
+    pthread_mutex_lock(&sink->mutex);
+    void *ctx = sink->terminal || nostr_nip46_cancel_handle_is_cancelled(sink->cancel) ? NULL : sink->ctx;
+    pthread_mutex_unlock(&sink->mutex);
+    return ctx;
 }
 
 NostrNip46ReplySink *nostr_nip46_reply_sink_ref(NostrNip46ReplySink *sink) {
@@ -92,6 +108,7 @@ static void settle_sink(NostrNip46ReplySink *sink, int accepted, int cancel) {
     pthread_mutex_unlock(&sink->mutex);
     nip46_cancel_unwatch(sink->cancel, watch);
     if (cancel) sink->ops.cancel(sink->ctx);
+    else if (sink->finish) sink->finish(sink->ctx, accepted);
     if (notify) notify(accepted, data);
 }
 
@@ -153,6 +170,7 @@ int nostr_nip46_reply_sink_deliver(NostrNip46ReplySink *sink, char *json,
     pthread_mutex_lock(&sink->mutex);
     sink->submitting = 0;
     Nip46CancelWatch *watch = NULL;
+    int refused = rc && !sink->terminal;
     if (rc) {
         sink->terminal = 1;
         sink->notify = NULL;
@@ -163,6 +181,7 @@ int nostr_nip46_reply_sink_deliver(NostrNip46ReplySink *sink, char *json,
     int accepted = sink->accepted && !nostr_nip46_cancel_handle_is_cancelled(cancel);
     pthread_mutex_unlock(&sink->mutex);
     nip46_cancel_unwatch(cancel, watch);
+    if (refused && sink->finish) sink->finish(sink->ctx, 0);
     if (rc) free(json);
     if (notify) notify(accepted, data);
     return rc ? -1 : 0;

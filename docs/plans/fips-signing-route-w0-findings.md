@@ -88,4 +88,5 @@ int nostr_nip46_fips_client_attach(NostrNip46Session *session, fips_node *runnin
 - **Reply-only admission:** `NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY` routes replies to connections that proved the author's key,
   including through the held-reply buffer. It does not prove paired status, use a pending-pairing slot,
   extend the prove deadline, or keep a first-event reserved slot. Return the final classification for synchronous decisions;
-  `NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED` is only for a `connect` still pending when ingress returns.
+  `NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED` is only for a `connect` still pending at classification.
+- **Owner-context classification:** after successful core ingress, return `NOSTR_NIP46_FIPS_ADMITTED_DEFERRED` if policy runs elsewhere. Call `nostr_nip46_fips_classify(nostr_nip46_bunker_request_reply_sink(request), admission)` before completing the request. The borrowed sink is NULL for relay requests; classification never grants permissions. Until classified, replies follow the proved-key rule without changing quotas or the prove deadline. Only a paired final decision retains a reserved slot; an unpaired hold ends when its sink settles.

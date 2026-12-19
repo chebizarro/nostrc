@@ -118,6 +118,7 @@ struct Route {
     const char *client, *event_id;
     int64_t created_at;
     struct Delivery *delivery;
+    NostrNip46ReplySink *sink;
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     int calls, stops, destroyed, entered, wake, completed, block, transport_error;
@@ -131,6 +132,9 @@ static void bunker_handler(NostrNip46BunkerRequest *request, void *ctx) {
     assert(!strcmp(nostr_nip46_bunker_request_event_id(request), r->event_id));
     assert(nostr_nip46_bunker_request_created_at(request) == r->created_at);
     assert(!nostr_nip46_bunker_request_relay(request));
+    NostrNip46BunkerRequest *retained = nostr_nip46_bunker_request_ref(request);
+    assert(nostr_nip46_bunker_request_reply_sink(retained) == r->sink);
+    nostr_nip46_bunker_request_unref(retained);
     if (!strcmp(rpc->method, "connect")) {
         assert(rpc->n_params == 2 && !strcmp(rpc->params[0], r->signer));
         assert(!strcmp(rpc->params[1], "pair+token"));
@@ -192,6 +196,8 @@ static NostrNip46RpcError exchange(void *ctx, const char *address, uint16_t port
     r->delivery = &d;
     NostrNip46ReplySink *sink = nostr_nip46_reply_sink_new(&sink_ops, &d);
     assert(sink);
+    assert(!nostr_nip46_bunker_request_reply_sink(NULL));
+    r->sink = sink;
     char *bad = make_event(client_sk, r->client, 24133, "abc?iv=def");
     NostrEvent *foreign;
     assert(nostr_nip46_event_verify(bad, strlen(bad), &foreign) == NOSTR_NIP46_EVENT_VERIFIED);

@@ -263,6 +263,8 @@ typedef struct {
     NostrNip46ReplySink *saved[80];
     Receipt receipts[80];
     unsigned nsaved, next;
+    NostrNip46ReplySink *deferred[16];
+    unsigned ndeferred;
     int notify_fd;
     atomic_int_fast64_t clock;
     atomic_int mode;
@@ -287,7 +289,16 @@ static NostrNip46FipsAdmission ingress(const char *json, size_t len, const char 
     bool ours = nostr_nip46_event_matches_recipient(ev, signer);
     const char *content = nostr_event_get_content(ev);
     NostrNip46FipsAdmission result = NOSTR_NIP46_FIPS_NOT_FOR_US;
-    if (ours && (!strncmp(content, "hold:", 5) || !strncmp(content, "pending:", 8))) {
+    if (ours && !strncmp(content, "deferred:", 9)) {
+        if (!strcmp(content, "deferred:early"))
+            nostr_nip46_fips_classify(sink, NOSTR_NIP46_FIPS_ADMITTED_PAIRED);
+        OK(pthread_mutex_lock(&h->mu));
+        assert(h->ndeferred < sizeof h->deferred / sizeof h->deferred[0]);
+        h->deferred[h->ndeferred++] = nostr_nip46_reply_sink_ref(sink);
+        OK(pthread_mutex_unlock(&h->mu));
+        byte(h->notify_fd, 'D');
+        result = NOSTR_NIP46_FIPS_ADMITTED_DEFERRED;
+    } else if (ours && (!strncmp(content, "hold:", 5) || !strncmp(content, "pending:", 8))) {
         OK(pthread_mutex_lock(&h->mu));
         assert(h->nsaved < sizeof h->saved / sizeof h->saved[0]);
         h->saved[h->nsaved++] = nostr_nip46_reply_sink_ref(sink);
@@ -544,6 +555,23 @@ static void host_run(fips_node *node, int control, int ack, int notify_fd)
             if (verb == 'b') OK(nostr_nip46_reply_sink_deliver(sink, raw_reply(), NULL, ordered_notify, &h.receipts[idx]));
             else OK(nostr_nip46_reply_sink_deliver(sink, raw_reply(), NULL, notify, &h));
             if (verb == 'x') nostr_nip46_reply_sink_cancel(sink);
+        } else if (strchr("PURKVF", verb)) {
+            unsigned idx = (unsigned char)take(control);
+            OK(pthread_mutex_lock(&h.mu));
+            assert(idx < h.ndeferred);
+            NostrNip46ReplySink *sink = h.deferred[idx];
+            OK(pthread_mutex_unlock(&h.mu));
+            if (verb == 'K') {
+                nostr_nip46_reply_sink_cancel(sink);
+            } else if (verb == 'V' || verb == 'F') {
+                /* F forces an enqueue refusal, settling the sink as failed. */
+                int rc = nostr_nip46_reply_sink_deliver(sink,
+                    verb == 'V' ? raw_reply() : strdup("{}"), NULL, notify, &h);
+                assert(rc == (verb == 'V' ? 0 : -1));
+            } else {
+                nostr_nip46_fips_classify(sink, verb == 'P' ? NOSTR_NIP46_FIPS_ADMITTED_PAIRED :
+                    verb == 'U' ? NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED : NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY);
+            }
         } else if (verb == 't' || verb == 'g' || verb == 'e' || verb == 'd' || verb == 'i' || verb == 'o') {
             atomic_fetch_add(&h.clock, verb == 't' ? 2000 : verb == 'g' ? 3100 :
                 verb == 'd' ? 10000 : verb == 'i' ? 60000 : verb == 'o' ? 30000 : 120000);
@@ -570,6 +598,10 @@ static void host_run(fips_node *node, int control, int ack, int notify_fd)
     for (unsigned i = 0; i < h.nsaved; ++i) {
         assert(nostr_nip46_reply_sink_deliver(h.saved[i], raw_reply(), NULL, notify, &h) != 0);
         nostr_nip46_reply_sink_unref(h.saved[i]);
+    }
+    for (unsigned i = 0; i < h.ndeferred; ++i) {
+        nostr_nip46_fips_classify(h.deferred[i], NOSTR_NIP46_FIPS_ADMITTED_PAIRED);
+        nostr_nip46_reply_sink_unref(h.deferred[i]);
     }
     nostr_nip46_session_free(h.bunker);
     OK(pthread_mutex_destroy(&h.mu));
@@ -830,6 +862,114 @@ static void reply_only(fips_node *node, uint16_t port, int control, int ack, int
     close_nicely(&b);
 }
 
+static void deferred_action(int control, int ack, char action, unsigned index)
+{
+    byte(control, action);
+    byte(control, (char)index);
+    expect_byte(ack, action);
+}
+
+static void deferred_event(Socket *s, const char *content, int notifications)
+{
+    signed_command(s, client_sk, content, NULL);
+    expect_byte(notifications, 'D');
+    /* EOSE fences completion of the ingress callback on this worker. */
+    req(s, "deferred", author);
+}
+
+static void deferred_reply(Socket *s, int control, int ack, int notifications, unsigned index)
+{
+    deferred_action(control, ack, 'V', index);
+    char *got = read_text(s);
+    json_t *msg = door_parse(got, strlen(got));
+    assert(!strcmp(door_string(json_array_get(msg, 0)), "EVENT"));
+    assert(!strcmp(door_string(json_array_get(msg, 1)), "deferred"));
+    assert(!strcmp(door_string(json_object_get(json_array_get(msg, 2), "content")), "held-reply"));
+    json_decref(msg);
+    free(got);
+    expect_byte(notifications, 'Y');
+}
+
+static void deferred_admission(fips_node *node, uint16_t port, int control, int ack, int notifications)
+{
+    Socket a = dial(node, port), b = dial(node, port);
+    deferred_event(&a, "deferred:paired", notifications); /* 0 */
+    deferred_action(control, ack, 'P', 0);
+    deferred_event(&b, "deferred:early", notifications); /* 1, before ingress returns */
+    command(control, ack, 'd');
+    req(&a, "late-paired", author);
+    req(&b, "early-paired", author);
+    close_nicely(&a);
+    close_nicely(&b);
+
+    a = dial(node, port); b = dial(node, port);
+    Socket c = dial(node, port);
+    deferred_event(&a, "deferred:pending-deliver", notifications); /* 2 */
+    deferred_action(control, ack, 'U', 2);
+    deferred_event(&b, "deferred:pending-fail", notifications); /* 3 */
+    deferred_action(control, ack, 'U', 3);
+    /* No reply on b's subscription: a's delivery must settle on a. */
+    send_text(&b, "[\"CLOSE\",\"deferred\"]");
+    req(&b, "pending-b", other);
+    deferred_event(&c, "deferred:pending-cap", notifications); /* 4 */
+    deferred_action(control, ack, 'U', 4);
+    remote_close(&c);
+    command(control, ack, 'd');
+    req(&a, "pending-a", other);
+    req(&b, "still-pending-b", other);
+    deferred_reply(&a, control, ack, notifications, 2);
+    remote_close(&a);
+    c = dial(node, port);
+    deferred_event(&c, "deferred:pending-next", notifications); /* 5 */
+    deferred_action(control, ack, 'U', 5);
+    deferred_action(control, ack, 'F', 3);
+    remote_close(&b);
+    command(control, ack, 'd');
+    req(&c, "replacement-pending", author);
+    deferred_action(control, ack, 'K', 5);
+    remote_close(&c);
+
+    a = dial(node, port);
+    deferred_event(&a, "deferred:reply-only", notifications); /* 6 */
+    deferred_action(control, ack, 'R', 6);
+    deferred_action(control, ack, 'P', 6); /* Cannot overwrite the first decision. */
+    deferred_reply(&a, control, ack, notifications, 6);
+    send_text(&a, "[\"CLOSE\",\"deferred\"]");
+    req(&a, "reply-only-fence", other);
+    b = dial(node, port);
+    deferred_event(&b, "deferred:unclassified", notifications); /* 7 */
+    deferred_reply(&b, control, ack, notifications, 7);
+    deferred_action(control, ack, 'P', 7); /* Already terminal. */
+    command(control, ack, 'd');
+    remote_close(&a);
+    remote_close(&b);
+
+    a = dial(node, port);
+    deferred_event(&a, "deferred:disconnect", notifications); /* 8 */
+    close_nicely(&a);
+    a = dial(node, port);
+    req(&a, "new-connection", author);
+    deferred_action(control, ack, 'P', 8); /* Cannot classify a reused slot. */
+    command(control, ack, 'd');
+    remote_close(&a);
+
+    a = dial(node, port); b = dial(node, port); c = dial(node, port);
+    Socket reserved = dial(node, port);
+    deferred_event(&reserved, "deferred:reserved-no", notifications); /* 9 */
+    signed_command(&reserved, client_sk, "proof:reserved-second", "rate-limited: too many requests in flight");
+    deferred_action(control, ack, 'R', 9);
+    remote_close(&reserved);
+    reserved = dial(node, port);
+    deferred_event(&reserved, "deferred:reserved-yes", notifications); /* 10 */
+    deferred_action(control, ack, 'P', 10);
+    command(control, ack, 'd');
+    req(&reserved, "reserved-after-deadline", author);
+    remote_close(&a);
+    remote_close(&b);
+    remote_close(&c);
+    close_nicely(&reserved);
+}
+
 static NostrNip46Session *client_session_ex(fips_node *node, uint16_t port, DoorDial dial_fn, void *data)
 {
     char uri[256];
@@ -852,6 +992,7 @@ static NostrNip46Session *client_session(fips_node *node, uint16_t port)
 static void async_cancelled(NostrNip46Session *s, const char *result, const char *err, void *p)
 {
     assert(s && !result && err && !strcmp(err, "cancelled"));
+    free((void *)err); /* The async callback owns its result/error strings. */
     byte(*(int *)p, 'C');
 }
 
@@ -1007,12 +1148,18 @@ static void stop_live(fips_node *node, uint16_t port, int control, int ack, int 
         expect_byte(notifications, 'H');
     }
     signed_command(&s, client_sk, "hold:inflight-over", "rate-limited: too many requests in flight");
+    Socket deferred = dial(node, port);
+    signed_command(&deferred, client_sk, "deferred:stop", NULL); /* 11 */
+    expect_byte(notifications, 'D');
+    req(&deferred, "stop-fence", other);
     /* The first still-retained pairing sink has lost its connection. Stop must
      * fail its held delivery, wake the live connection, and fence late sinks. */
     command(control, ack, 'p');
     command(control, ack, 's');
+    deferred_action(control, ack, 'P', 11);
     expect_byte(notifications, 'N');
     remote_close(&s);
+    remote_close(&deferred);
 }
 
 static int remove_entry(const char *path, const struct stat *st, int kind, struct FTW *f)
@@ -1065,6 +1212,7 @@ int main(void)
         ping_policy(node, port, c[1], a[0]);
         limits(node, port, c[1], a[0], e[0]);
         reply_only(node, port, c[1], a[0], e[0]);
+        deferred_admission(node, port, c[1], a[0], e[0]);
         peer_quota(node, real_port);
         real_client(node, real_port, c[1], a[0], e[0]);
         client_validation(node, c[1], a[0]);

@@ -19,14 +19,17 @@ typedef enum {
     NOSTR_NIP46_FIPS_NOT_FOR_US = 0, /* Also used for requests not admitted. */
     NOSTR_NIP46_FIPS_ADMITTED_PAIRED,
     /* An admitted unpaired connect whose pairing decision is still pending
-     * when ingress returns. Only this result qualifies for the bounded
-     * pending-pairing connection exception. */
+     * at classification time. The bounded pending-pairing hold ends when
+     * this request's sink settles (delivered, failed or cancelled). */
     NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED,
     /* Addressed to this signer; route the sink reply to matching connections
      * that proved the author's key, including through the held-reply buffer.
      * This neither proves a paired client nor uses a pending-pairing slot:
      * it does not extend the prove deadline or keep a first-event reserved slot. */
-    NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY
+    NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY,
+    /* Reply routing as above, with no paired or pending status until classified.
+     * A reserved first EVENT may wait only within the original prove deadline. */
+    NOSTR_NIP46_FIPS_ADMITTED_DEFERRED
 } NostrNip46FipsAdmission;
 
 /* Invoked on a connection worker, concurrently with other workers, after
@@ -42,6 +45,15 @@ typedef enum {
 typedef NostrNip46FipsAdmission (*NostrNip46FipsIngress)(
     const char *event_json, size_t len, const char *peer_npub,
     NostrNip46ReplySink *sink, void *user_data);
+
+/* Classify a deferred request once, from any thread, before completing the
+ * reply. Pass PAIRED, UNPAIRED (pending connect only), or REPLY_ONLY. A call
+ * racing ingress return takes effect only if ingress returns DEFERRED.
+ * Until then the original prove deadline applies. Only a paired final
+ * decision retains a reserved slot. NULL, other transports, duplicate calls,
+ * terminal sinks and detached/expired sources are harmless no-ops. The caller
+ * must keep the sink (or its owning bunker request) alive during the call. */
+void nostr_nip46_fips_classify(NostrNip46ReplySink *sink, NostrNip46FipsAdmission admission);
 
 /* Positive errno on failure. Both entry points check runtime ABI >= 6.
  * Borrow the running node through listener stop / client session drain.

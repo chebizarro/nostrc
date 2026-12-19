@@ -37,6 +37,8 @@ NOSTR_NIP46_API int nostr_nip46_bunker_set_relay_handler(NostrNip46Session *, No
 NOSTR_NIP46_API void nostr_nip46_bunker_stop(NostrNip46Session *);
 NOSTR_NIP46_API NostrNip46BunkerRequest *nostr_nip46_bunker_request_ref(NostrNip46BunkerRequest *);
 NOSTR_NIP46_API void nostr_nip46_bunker_request_unref(NostrNip46BunkerRequest *);
+/* Borrowed for the lifetime of the request. NULL for relay requests or NULL input. */
+NOSTR_NIP46_API NostrNip46ReplySink *nostr_nip46_bunker_request_reply_sink(const NostrNip46BunkerRequest *);
 NOSTR_NIP46_API const NostrNip46Request *nostr_nip46_bunker_request_rpc(const NostrNip46BunkerRequest *);
 NOSTR_NIP46_API const char *nostr_nip46_bunker_request_client(const NostrNip46BunkerRequest *);
 NOSTR_NIP46_API const char *nostr_nip46_bunker_request_event_id(const NostrNip46BunkerRequest *);

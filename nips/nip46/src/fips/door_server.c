@@ -1,4 +1,5 @@
 #include "door.h"
+#include "../core/nip46_reply_sink_internal.h"
 
 #include <nostr-event.h>
 #include <errno.h>
@@ -46,7 +47,7 @@ struct Conn {
     Server *server;
     DoorWake wake;
     unsigned slot, inflight, nproof, pairing;
-    bool used, closing, ready, reserved, paired;
+    bool used, closing, ready, reserved, paired, reserved_waiting;
     int fd;
     int64_t born;
     char peer[FIPS_NPUB_MAX];
@@ -65,7 +66,8 @@ struct Request {
     int64_t expires, hold_until, created;
     uint64_t sequence;
     uint32_t targets[CONNECTIONS];
-    bool linked, cancelled, accepted, held, pairing;
+    bool linked, cancelled, accepted, held, pairing, dispatching, deferred;
+    NostrNip46FipsAdmission classification; /* NOT_FOR_US means not yet supplied. */
 };
 
 struct NostrNip46FipsListener {
@@ -142,6 +144,17 @@ static void replay(Conn *c)
     door_wake_signal(&c->wake);
 }
 
+static void end_pairing(Request *q)
+{
+    Conn *c = q->source;
+    if (!c || !q->pairing) return;
+    q->pairing = false;
+    if (--c->pairing == 0 && !c->paired) {
+        --c->server->pending;
+        door_wake_signal(&c->wake);
+    }
+}
+
 /* The list owns a sink ref. Transfer that ref to the retirement list under
  * the guard and settle it outside the guard. An in-progress write holds its
  * own ref and will discard a cancelled frame (or close on a partial write). */
@@ -159,10 +172,7 @@ static void retire(Server *s, Request **link, Request **retired)
     --s->outstanding;
     if (q->source) {
         --q->source->inflight;
-        if (q->pairing && --q->source->pairing == 0 && !q->source->paired) {
-            --s->pending;
-            door_wake_signal(&q->source->wake);
-        }
+        end_pairing(q);
         q->source = NULL;
     }
 }
@@ -257,6 +267,7 @@ static void cancel_request(void *arg)
     Guard *g = q->guard;
     pthread_mutex_lock(&g->mu);
     q->cancelled = true;
+    end_pairing(q);
     Server *s = g->server;
     if (s && q->linked) {
         door_wake_signal(&s->wake);
@@ -264,6 +275,15 @@ static void cancel_request(void *arg)
             if (q->targets[i]) door_wake_signal(&s->conns[i].wake);
     }
     pthread_mutex_unlock(&g->mu);
+}
+
+static void finish_request(void *arg, int accepted)
+{
+    if (!accepted) { cancel_request(arg); return; }
+    Request *q = arg;
+    pthread_mutex_lock(&q->guard->mu);
+    end_pairing(q);
+    pthread_mutex_unlock(&q->guard->mu);
 }
 
 static void destroy_request(void *arg)
@@ -285,7 +305,7 @@ static Request *new_request(Conn *c, const char *author)
     if (!q) return NULL;
     q->guard = s->guard;
     atomic_fetch_add_explicit(&q->guard->refs, 1, memory_order_relaxed);
-    q->sink = nostr_nip46_reply_sink_new(&ops, q);
+    q->sink = nip46_reply_sink_new(&ops, q, finish_request);
     if (!q->sink) { destroy_request(q); return NULL; }
     memcpy(q->author, author, sizeof q->author);
     q->source = c;
@@ -403,8 +423,13 @@ static int request(Conn *c, Nip46Ws *ws, Output *out, json_t *obj)
     Server *s = c->server;
     const char *id = door_string(json_object_get(obj, "id"));
     out->event_message = true;
-    out->close_after = c->reserved && !c->paired; /* A first EVENT must establish paired state. */
+    pthread_mutex_lock(&s->guard->mu);
+    bool waiting = c->reserved_waiting;
+    out->close_after = c->reserved && !c->paired && !waiting;
+    pthread_mutex_unlock(&s->guard->mu);
     if (!door_hex(id, 64)) return notice(out, ws, "invalid: not a NIP-01 message");
+    /* A later EVENT cannot replace the deferred first EVENT as reserved proof. */
+    if (waiting) return ok(out, ws, id, RATE);
     if (json_integer_value(json_object_get(obj, "kind")) != 24133)
         return ok(out, ws, id, WRONG_KIND);
     json_t *stamp = json_object_get(obj, "created_at");
@@ -472,8 +497,53 @@ static int message(Conn *c, Nip46Ws *ws, Output *out, const void *data, size_t l
     return rc;
 }
 
-/* After OK has been fully written. Pairing state is only a connection quota
- * classification, never authorization. No callbacks run under the guard. */
+static bool alive(Conn *c);
+
+/* Under the guard. This is connection quota classification, not authorization. */
+static bool apply_admission(Conn *c, Request *q, NostrNip46FipsAdmission admission)
+{
+    Server *s = c->server;
+    if (admission == NOSTR_NIP46_FIPS_ADMITTED_PAIRED) {
+        if (!c->paired && c->pairing) --s->pending;
+        c->paired = true;
+    } else if (admission == NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED && !c->paired &&
+               q->linked && nip46_reply_sink_live_context(q->sink, enqueue)) {
+        if (c->reserved || (!c->pairing && s->pending >= s->limits.pairing)) return true;
+        q->pairing = true;
+        if (!c->pairing++) ++s->pending;
+    }
+    return c->reserved && !c->paired;
+}
+
+static bool classification_live(Request *q)
+{
+    return q->linked && q->source && !q->accepted && !q->cancelled && alive(q->source) &&
+        now(q->source->server) < q->expires && nip46_reply_sink_live_context(q->sink, enqueue);
+}
+
+void nostr_nip46_fips_classify(NostrNip46ReplySink *sink, NostrNip46FipsAdmission admission)
+{
+    if (admission != NOSTR_NIP46_FIPS_ADMITTED_PAIRED &&
+        admission != NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED &&
+        admission != NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY) return;
+    Request *q = nip46_reply_sink_live_context(sink, enqueue);
+    if (!q) return;
+    Guard *g = q->guard;
+    pthread_mutex_lock(&g->mu);
+    if ((q->dispatching || q->deferred) && !q->classification && classification_live(q)) {
+        q->classification = admission;
+        if (q->deferred) {
+            Conn *c = q->source;
+            c->reserved_waiting = false;
+            if (apply_admission(c, q, admission)) c->closing = true;
+            door_wake_signal(&c->wake);
+        }
+    }
+    pthread_mutex_unlock(&g->mu);
+}
+
+/* Run ingress after the full OK write, outside the guard. The owner may
+ * classify before ingress returns; only DEFERRED commits that decision. */
 static void dispatch(Conn *c, Output *out)
 {
     Server *s = c->server;
@@ -481,25 +551,35 @@ static void dispatch(Conn *c, Output *out)
     if (!out->event_message) return;
     pthread_mutex_lock(&s->guard->mu);
     bool live = q && q->linked && !q->cancelled && !s->stopping && !c->closing;
+    if (live) q->dispatching = true;
     pthread_mutex_unlock(&s->guard->mu);
     NostrNip46FipsAdmission result = live ? s->ingress(out->event, out->event_len,
         c->peer, q->sink, s->data) : NOSTR_NIP46_FIPS_NOT_FOR_US;
     bool fail = false;
     pthread_mutex_lock(&s->guard->mu);
-    if (result == NOSTR_NIP46_FIPS_ADMITTED_PAIRED) {
-        if (!c->paired && c->pairing) --s->pending;
-        c->paired = true;
-        out->close_after = false;
-    } else if (result == NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED && q && q->linked && !c->paired) {
-        if (c->reserved || (!c->pairing && s->pending >= s->limits.pairing)) {
-            out->close_after = true;
-        } else {
-            q->pairing = true;
-            if (!c->pairing++) ++s->pending;
+    if (q) {
+        q->dispatching = false;
+        switch (result) {
+        case NOSTR_NIP46_FIPS_ADMITTED_DEFERRED:
+            q->deferred = true;
+            if (q->classification && classification_live(q)) {
+                out->close_after = apply_admission(c, q, q->classification);
+            } else if (out->close_after && c->reserved) {
+                c->reserved_waiting = true;
+                out->close_after = false;
+            }
+            break;
+        case NOSTR_NIP46_FIPS_ADMITTED_PAIRED:
+            out->close_after = apply_admission(c, q, result);
+            break;
+        case NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED:
+        case NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY:
+            if (apply_admission(c, q, result)) out->close_after = true;
+            break;
+        default:
+            fail = true;
+            break;
         }
-    } else if (q && result != NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED &&
-               result != NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY) {
-        fail = true;
     }
     if (!out->close_after) replay(c);
     pthread_mutex_unlock(&s->guard->mu);
@@ -630,6 +710,7 @@ static void *connection(void *arg)
                 q->targets[c->slot] &= ~tx.sub_bit;
                 notify = !q->accepted;
                 q->accepted = true;
+                end_pairing(q);
                 door_wake_signal(&s->wake);
             }
             pthread_mutex_unlock(&g->mu);

@@ -4002,6 +4002,10 @@ void nostr_nip46_bunker_stop(NostrNip46Session *s) {
         s->pool = NULL;
     }
 }
+NostrNip46ReplySink *nostr_nip46_bunker_request_reply_sink(const NostrNip46BunkerRequest *r) {
+    return r ? r->sink : NULL;
+}
+
 NostrNip46BunkerRequest *nostr_nip46_bunker_request_ref(NostrNip46BunkerRequest *r) {
     if (r) __atomic_add_fetch(&r->refs, 1, __ATOMIC_RELAXED);
     return r;
