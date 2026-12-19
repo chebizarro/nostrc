@@ -27,6 +27,19 @@ target_include_directories(nostr_nip46_core PUBLIC
   ${CMAKE_SOURCE_DIR}/nips/nip04/include
   ${CMAKE_SOURCE_DIR}/nips/nip44/include)
 target_link_libraries(nostr_nip46_core PUBLIC nostr nip04 nostr_nip44_core nostr_json)
+if(WIN32)
+  target_link_libraries(nostr_nip46_core PRIVATE ws2_32)
+endif()
+
+add_executable(test_nip46_fips_links tests/test_fips_links.c)
+target_link_libraries(test_nip46_fips_links PRIVATE nostr_nip46_core)
+add_test(NAME test_nip46_fips_links COMMAND test_nip46_fips_links
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/fips-links.json")
+
+add_executable(test_nip46_exchange tests/test_exchange.c)
+target_link_libraries(test_nip46_exchange PRIVATE nostr_nip46_core)
+add_test(NAME test_nip46_exchange COMMAND test_nip46_exchange)
+set_tests_properties(test_nip46_exchange PROPERTIES TIMEOUT 20)
 
 # Optional GLib layer if nostr_glib is available
 set(NIP46_GLIB_SRC
@@ -268,7 +281,7 @@ if(TARGET nostr_nip46_glib)
   set(nip46-glib_VERSION "$CACHE{nip46_VERSION}")
   set(nip46-glib_VERSION_HEADER "${nip46_VERSION_HEADER}")
   set(nip46-glib_VERSION_HEADER_DIR "${nip46_VERSION_HEADER_DIR}")
-  nostrc_install_nip(nostr_nip46_glib nip46-glib "nip46 >= 0.2.2" "" EXTERNAL_PUBLIC gio-2.0)
+  nostrc_install_nip(nostr_nip46_glib nip46-glib "nip46 >= 0.3.0" "" EXTERNAL_PUBLIC gio-2.0)
   install(FILES ${NIP46_INC}/nostr/nip46/nip46_client_g.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/nostr/nip46)
 endif()
 

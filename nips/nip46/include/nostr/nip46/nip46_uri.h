@@ -4,6 +4,7 @@
 #include <nostr/nip46/export.h>
 
 #include <stddef.h>
+#include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -14,6 +15,33 @@ typedef struct {
     char **relays; size_t n_relays; /* optional */
     char *secret; /* optional connect authorization token, never a private key */
 } NostrNip46BunkerURI;
+
+/* Strict FIPS view, separate from the ABI-stable legacy relay parser. */
+typedef struct {
+    char node_npub[64];
+    uint16_t port;
+} NostrNip46FipsEndpoint;
+
+typedef struct {
+    char signer_hex[65];
+    NostrNip46FipsEndpoint endpoint;
+    char *addrs[4]; /* validated legacy hints, never dialed */
+    size_t n_addrs;
+    char *secret;
+} NostrNip46FipsLink;
+
+typedef enum {
+    NOSTR_NIP46_FIPS_LINK_VALID = 0,
+    NOSTR_NIP46_FIPS_LINK_BROKEN = -1,
+    NOSTR_NIP46_FIPS_LINK_NOT_FIPS = 1
+} NostrNip46FipsLinkStatus;
+
+/* out may be NULL for classification only. Otherwise provide fresh storage;
+ * VALID transfers owned fields, other results leave it zeroed. Never fall back
+ * to a relay on BROKEN when selecting a route from a FIPS-aware consumer. */
+NOSTR_NIP46_API NostrNip46FipsLinkStatus nostr_nip46_uri_parse_fips_link(
+    const char *uri, NostrNip46FipsLink *out);
+NOSTR_NIP46_API void nostr_nip46_uri_fips_link_clear(NostrNip46FipsLink *link);
 
 /* nostrconnect://<client-pubkey>?relay=...&secret=...&perms=...&name=...&url=...&image=... */
 typedef struct {

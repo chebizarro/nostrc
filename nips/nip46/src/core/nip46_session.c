@@ -2,6 +2,8 @@
 #include "nostr/nip46/nip46_client.h"
 #include "nostr/nip46/nip46_bunker.h"
 #include "nip46_msg_internal.h"
+#include "nostr/nip46/nip46_envelope.h"
+#include "nip46_cancel_internal.h"
 #include "nostr/nip04.h"
 #include "nostr/nip44/nip44.h"
 #include "nostr-keys.h"
@@ -41,22 +43,63 @@ typedef enum {
     NIP46_STATE_STOPPING           /* Shutting down */
 } Nip46SessionState;
 
-/* C2 (nostrc-ot2c.3): opaque, thread-safe cancellation handle.
- *
- * The handle is intentionally minimal: an atomic cancelled flag polled by
- * the RPC wait loop at each 500 ms slice boundary. This bounds cancel
- * latency well below the default 30 s response timeout without introducing
- * cross-thread callback lock ordering. Callers may share one handle across
- * threads; a single handle may be attached to at most one active request
- * at a time (documented at the public API). */
+/* Relay waits keep their existing cancellation flag. An attached RPC can
+ * additionally install a readiness wake, synchronized with removal. */
 struct NostrNip46CancelHandle {
-    int cancelled;   /* atomic via __atomic_* */
-    int refcount;    /* atomic via __atomic_* */
+    int cancelled;
+    int refcount;
+    pthread_mutex_t wake_mutex;
+    void (*wake)(void *);
+    void *wake_data;
+    Nip46CancelWatch *watches;
 };
+
+struct Nip46CancelWatch {
+    Nip46CancelWatch *next;
+    int refs;
+    void (*cancelled)(void *);
+    void (*destroy)(void *);
+    void *data;
+};
+
+static void cancel_watch_unref(Nip46CancelWatch *watch) {
+    if (__atomic_sub_fetch(&watch->refs, 1, __ATOMIC_ACQ_REL)) return;
+    watch->destroy(watch->data);
+    free(watch);
+}
+
+Nip46CancelWatch *nip46_cancel_watch(NostrNip46CancelHandle *h,
+    void (*cancelled)(void *), void (*destroy)(void *), void *data) {
+    Nip46CancelWatch *watch = malloc(sizeof(*watch));
+    if (!watch) return NULL;
+    pthread_mutex_lock(&h->wake_mutex);
+    if (nostr_nip46_cancel_handle_is_cancelled(h)) {
+        pthread_mutex_unlock(&h->wake_mutex);
+        free(watch);
+        return NULL;
+    }
+    *watch = (Nip46CancelWatch){ h->watches, 2, cancelled, destroy, data };
+    h->watches = watch;
+    pthread_mutex_unlock(&h->wake_mutex);
+    return watch;
+}
+
+void nip46_cancel_unwatch(NostrNip46CancelHandle *h, Nip46CancelWatch *watch) {
+    if (!watch) return;
+    pthread_mutex_lock(&h->wake_mutex);
+    Nip46CancelWatch **entry = &h->watches;
+    while (*entry && *entry != watch) entry = &(*entry)->next;
+    const int linked = *entry != NULL;
+    if (linked) *entry = watch->next;
+    pthread_mutex_unlock(&h->wake_mutex);
+    if (linked) cancel_watch_unref(watch);
+    cancel_watch_unref(watch);
+}
 
 NostrNip46CancelHandle *nostr_nip46_cancel_handle_new(void) {
     NostrNip46CancelHandle *h = (NostrNip46CancelHandle *)calloc(1, sizeof(*h));
     if (!h) return NULL;
+    if (pthread_mutex_init(&h->wake_mutex, NULL)) { free(h); return NULL; }
     __atomic_store_n(&h->refcount, 1, __ATOMIC_RELAXED);
     __atomic_store_n(&h->cancelled, 0, __ATOMIC_RELAXED);
     return h;
@@ -68,15 +111,51 @@ NostrNip46CancelHandle *nostr_nip46_cancel_handle_ref(NostrNip46CancelHandle *h)
 }
 void nostr_nip46_cancel_handle_unref(NostrNip46CancelHandle *h) {
     if (!h) return;
-    if (__atomic_sub_fetch(&h->refcount, 1, __ATOMIC_ACQ_REL) == 0) free(h);
+    if (__atomic_sub_fetch(&h->refcount, 1, __ATOMIC_ACQ_REL) == 0) {
+        pthread_mutex_destroy(&h->wake_mutex);
+        free(h);
+    }
 }
 void nostr_nip46_cancel_handle_cancel(NostrNip46CancelHandle *h) {
     if (!h) return;
-    __atomic_store_n(&h->cancelled, 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&h->wake_mutex);
+    if (!__atomic_exchange_n(&h->cancelled, 1, __ATOMIC_ACQ_REL) && h->wake)
+        h->wake(h->wake_data);
+    Nip46CancelWatch *watches = h->watches;
+    h->watches = NULL;
+    pthread_mutex_unlock(&h->wake_mutex);
+    while (watches) {
+        Nip46CancelWatch *next = watches->next;
+        watches->cancelled(watches->data);
+        cancel_watch_unref(watches);
+        watches = next;
+    }
 }
 int nostr_nip46_cancel_handle_is_cancelled(const NostrNip46CancelHandle *h) {
     if (!h) return 0;
     return __atomic_load_n(&((NostrNip46CancelHandle *)h)->cancelled, __ATOMIC_ACQUIRE);
+}
+
+int nostr_nip46_cancel_handle_set_wake(NostrNip46CancelHandle *h,
+    void (*wake)(void *), void *data) {
+    if (!h || !wake) return -1;
+    pthread_mutex_lock(&h->wake_mutex);
+    int rc = -1;
+    if (!h->wake && !nostr_nip46_cancel_handle_is_cancelled(h)) {
+        h->wake = wake;
+        h->wake_data = data;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&h->wake_mutex);
+    return rc;
+}
+
+void nostr_nip46_cancel_handle_clear_wake(NostrNip46CancelHandle *h) {
+    if (!h) return;
+    pthread_mutex_lock(&h->wake_mutex);
+    h->wake = NULL;
+    h->wake_data = NULL;
+    pthread_mutex_unlock(&h->wake_mutex);
 }
 
 /* Pending RPC request entry - waiting for response from signer */
@@ -110,6 +189,12 @@ typedef struct ConnectWaiter {
 /* nostrc-13gf: Bounded prioritized RPC work queue.
  * Replaces the old one-detached-pthread-per-async-RPC model, which could
  * spawn unbounded threads during bulk DM hydration. */
+typedef struct AttachedCall {
+    struct AttachedCall *next;
+    NostrNip46CancelHandle *cancel;
+    uint64_t cancel_epoch;
+} AttachedCall;
+
 typedef struct RpcJob {
     char *method;
     char **params;
@@ -122,6 +207,7 @@ typedef struct RpcJob {
      * fire-and-forget while cancellation stays effective. */
     int64_t deadline_ms;                    /* 0 = session default */
     NostrNip46CancelHandle *cancel_handle;  /* strong ref, NULL if unset */
+    uint64_t exchange_generation;
     struct RpcJob *next;
 } RpcJob;
 
@@ -156,10 +242,13 @@ typedef struct BunkerReply {
     int accepted;
     NostrNip46CancelHandle *cancel;
     char *client, *json;
+    NostrNip46ReplySink *sink;
+    NostrNip46Session *session; /* retained for stream terminal notification */
+    unsigned generation;
+    char *rpc_id;
     struct BunkerReply *next;
 } BunkerReply;
 static void *bunker_reply_worker(void *);
-
 /* Session struct definition */
 struct NostrNip46Session {
     /* Session metadata */
@@ -204,6 +293,17 @@ struct NostrNip46Session {
     PendingRequest *pending_requests;     /* Linked list of pending RPC requests */
     char *derived_client_pubkey;          /* Client pubkey derived from secret */
 
+    /* Exchange configuration is owner-only; run lifetime is fenced by the
+     * rate gate. Generation also fences queued jobs that haven't entered it. */
+    NostrNip46ClientExchangeOps exchange_ops;
+    void *exchange_ctx;
+    NostrNip46FipsEndpoint exchange_endpoint;
+    NostrNip46CancelHandle *exchange_run;
+    _Atomic uint64_t exchange_generation;
+    int client_configured;
+    AttachedCall *attached_calls; /* pending_mutex */
+    uint64_t cancel_epoch;        /* pending_mutex */
+
     /* nostrc-z1fb Phase 1: unsolicited-connect waiter for nostrconnect://.
      * Guarded by pending_mutex. NULL when no `await_connect` is armed. */
     ConnectWaiter *connect_waiter;
@@ -212,13 +312,14 @@ struct NostrNip46Session {
     uint32_t timeout_ms;
 
     /* nostrc-32yf: Session state machine */
-    Nip46SessionState state;
+    _Atomic Nip46SessionState state;
 
     /* nostrc-prkl: Client RPC rate limiting (signer-relay flood protection).
      * Bulk operations (e.g. nip44_decrypt for every gift-wrapped DM) used to
      * publish kind-24133 requests unbounded, tripping relay rate limits. */
     pthread_mutex_t rpc_gate_mutex;
     pthread_cond_t  rpc_gate_cond;
+    clockid_t rpc_gate_clock;
     int      rpc_inflight;         /* currently active RPC round-trips */
     int      rpc_gate_waiters;     /* callers blocked waiting for a slot */
     int      rpc_gate_closing;     /* session teardown: reject new entrants */
@@ -453,7 +554,17 @@ static NostrNip46Session *session_new(const char *note) {
     pthread_cond_init(&s->bunker_reply_cond, NULL);
     /* nostrc-prkl: RPC rate limiting gate */
     pthread_mutex_init(&s->rpc_gate_mutex, NULL);
+    s->rpc_gate_clock = CLOCK_REALTIME;
+#if defined(__linux__)
+    pthread_condattr_t gate_attr;
+    pthread_condattr_init(&gate_attr);
+    if (!pthread_condattr_setclock(&gate_attr, CLOCK_MONOTONIC))
+        s->rpc_gate_clock = CLOCK_MONOTONIC;
+    pthread_cond_init(&s->rpc_gate_cond, &gate_attr);
+    pthread_condattr_destroy(&gate_attr);
+#else
     pthread_cond_init(&s->rpc_gate_cond, NULL);
+#endif
     s->rpc_inflight = 0;
     s->rpc_gate_waiters = 0;
     s->rpc_gate_closing = 0;
@@ -599,6 +710,7 @@ static int nip46_is_exact_nip04_aead(const char *ciphertext) {
  * nostr_nip46_session_free(); only memory and sync primitives remain. */
 static void session_destroy(NostrNip46Session *s) {
     if (!s) return;
+    if (s->exchange_ops.destroy) s->exchange_ops.destroy(s->exchange_ctx);
     if (s->note) { memset(s->note, 0, strlen(s->note)); free(s->note); }
     if (s->remote_pubkey_hex) { free(s->remote_pubkey_hex); }
     if (s->client_pubkey_hex) { free(s->client_pubkey_hex); }
@@ -697,8 +809,9 @@ void nostr_nip46_session_free(NostrNip46Session *s) {
     pthread_cond_broadcast(&s->rpc_gate_cond);
     pthread_mutex_unlock(&s->rpc_gate_mutex);
 
-    /* 3. wake in-flight response waiters */
-    nostr_nip46_client_cancel_all(s);
+    /* 3. wake in-flight response waiters before draining workers */
+    if (s->exchange_ops.exchange) nostr_nip46_client_stop(s);
+    else nostr_nip46_client_cancel_all(s);
 
     /* 4. stop async workers */
     nip46_rpc_queue_shutdown(s);
@@ -708,7 +821,7 @@ void nostr_nip46_session_free(NostrNip46Session *s) {
     pthread_mutex_lock(&s->rpc_gate_mutex);
     while (s->rpc_inflight > 0 || s->rpc_gate_waiters > 0) {
         struct timespec deadline;
-        clock_gettime(CLOCK_REALTIME, &deadline);
+        clock_gettime(s->rpc_gate_clock, &deadline);
         deadline.tv_nsec += 250 * 1000000L;
         if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
         pthread_cond_timedwait(&s->rpc_gate_cond, &s->rpc_gate_mutex, &deadline);
@@ -743,11 +856,45 @@ NostrNip46Session *nostr_nip46_client_new(void) {
     return session_new("client");
 }
 
+int nostr_nip46_client_set_exchange(NostrNip46Session *s,
+    const NostrNip46ClientExchangeOps *ops, void *ctx) {
+    if (!s || !ops || !ops->exchange || !ops->stop || !ops->destroy ||
+        !s->note || strcmp(s->note, "client") || s->client_configured ||
+        s->remote_pubkey_hex || s->client_pubkey_hex || s->client_pool ||
+        s->exchange_ops.exchange || s->shutting_down) return -1;
+    s->exchange_ops = *ops;
+    s->exchange_ctx = ctx;
+    s->transport_mode = NOSTR_NIP46_TRANSPORT_NIP44_V2;
+    return 0;
+}
+
 int nostr_nip46_client_connect(NostrNip46Session *s,
                                const char *bunker_uri,
                                const char *requested_perms_csv) {
     (void)requested_perms_csv;
     if (!s || !bunker_uri) return -1;
+    if (s->exchange_ops.exchange) {
+        /* Configuration is immutable after success; failed links do not
+         * replace credentials or turn into a relay/QR session. */
+        if (s->client_configured || s->shutting_down) return -1;
+        NostrNip46FipsLink link;
+        if (nostr_nip46_uri_parse_fips_link(bunker_uri, &link) != NOSTR_NIP46_FIPS_LINK_VALID)
+            return -1;
+        char *signer = strdup(link.signer_hex);
+        if (!s->secret) s->secret = nostr_key_generate_private();
+        if (!signer || !s->secret) {
+            free(signer);
+            nostr_nip46_uri_fips_link_clear(&link);
+            return -1;
+        }
+        s->remote_pubkey_hex = signer;
+        s->connect_token = link.secret;
+        link.secret = NULL;
+        s->exchange_endpoint = link.endpoint;
+        s->client_configured = 1;
+        nostr_nip46_uri_fips_link_clear(&link);
+        return 0;
+    }
     /* Reset stored fields */
     if (s->remote_pubkey_hex) { free(s->remote_pubkey_hex); s->remote_pubkey_hex=NULL; }
     if (s->client_pubkey_hex) { free(s->client_pubkey_hex); s->client_pubkey_hex=NULL; }
@@ -774,6 +921,7 @@ int nostr_nip46_client_connect(NostrNip46Session *s,
             fprintf(stderr, "  relay[%zu]: %s\n", i, s->relays[i] ? s->relays[i] : "(null)");
         }
         nostr_nip46_uri_bunker_free(&u);
+        s->client_configured = 1;
         return 0;
     } else if (strncmp(bunker_uri, "nostrconnect://", 15) == 0) {
         NostrNip46ConnectURI u; if (nostr_nip46_uri_parse_connect(bunker_uri, &u) != 0) return -1;
@@ -782,6 +930,7 @@ int nostr_nip46_client_connect(NostrNip46Session *s,
         s->connect_token = u.secret; u.secret=NULL;
         s->relays = u.relays; s->n_relays = u.n_relays; u.relays=NULL; u.n_relays=0;
         nostr_nip46_uri_connect_free(&u);
+        s->client_configured = 1;
         return 0;
     }
     return -1;
@@ -789,7 +938,7 @@ int nostr_nip46_client_connect(NostrNip46Session *s,
 
 /* nostrc-rrfr: Set the signer's pubkey after receiving connect response */
 int nostr_nip46_client_set_signer_pubkey(NostrNip46Session *s, const char *signer_pubkey_hex) {
-    if (!s || !signer_pubkey_hex) return -1;
+    if (!s || !signer_pubkey_hex || s->exchange_ops.exchange) return -1;
     if (strlen(signer_pubkey_hex) != 64) {
         fprintf(stderr, "[nip46] set_signer_pubkey: invalid pubkey length %zu (expected 64)\n",
                 strlen(signer_pubkey_hex));
@@ -808,7 +957,7 @@ int nostr_nip46_client_set_signer_pubkey(NostrNip46Session *s, const char *signe
 /* nostrc-1wfi: Set the client's secret key directly for ECDH encryption.
  * This bypasses URI parsing and sets the secret that's used for NIP-04/NIP-44. */
 int nostr_nip46_client_set_secret(NostrNip46Session *s, const char *secret_hex) {
-    if (!s || !secret_hex) return -1;
+    if (!s || !secret_hex || (s->exchange_ops.exchange && s->exchange_run)) return -1;
     if (strlen(secret_hex) != 64) {
         fprintf(stderr, "[nip46] set_secret: invalid secret length %zu (expected 64)\n",
                 strlen(secret_hex));
@@ -832,6 +981,10 @@ int nostr_nip46_client_set_secret(NostrNip46Session *s, const char *secret_hex) 
         free(s->secret);
     }
     s->secret = replacement;
+    if (s->exchange_ops.exchange) {
+        free(s->derived_client_pubkey);
+        s->derived_client_pubkey = NULL;
+    }
     return 0;
 }
 
@@ -929,29 +1082,9 @@ static void nip46_process_client_event(NostrIncomingEvent *incoming) {
      * with the right kind + author would be handed to decrypt using our
      * private key, which is a needless attacker oracle even when the
      * ciphertext will fail to open. */
-    if (session->derived_client_pubkey) {
-        NostrTags *tags = (NostrTags *)nostr_event_get_tags(ev);
-        int p_tag_matches = 0;
-        if (tags) {
-            size_t ntags = nostr_tags_size(tags);
-            for (size_t i = 0; i < ntags; i++) {
-                NostrTag *t = nostr_tags_get(tags, i);
-                if (!t || nostr_tag_size(t) < 2) continue;
-                const char *k = nostr_tag_get_key(t);
-                const char *v = nostr_tag_get_value(t);
-                if (k && v && !strcmp(k, "p") &&
-                    !strcmp(v, session->derived_client_pubkey)) {
-                    p_tag_matches = 1;
-                    break;
-                }
-            }
-        }
-        if (!p_tag_matches) {
-            fprintf(stderr, "[nip46] persistent_cb: dropping response with no p-tag for our client pk %s\n",
-                    session->derived_client_pubkey);
-            goto done;
-        }
-    }
+    if (session->derived_client_pubkey &&
+        !nostr_nip46_event_matches_recipient(ev, session->derived_client_pubkey))
+        goto done;
 
     /* C4: verify the outer event signature BEFORE handing the content to
      * the crypto oracle. libnostr's relay ingest may already validate on
@@ -1106,6 +1239,21 @@ static void diagnostic_relay_failure(NostrNip46IdentityDiagnostic *d, size_t i,
 /* nostrc-j2yu: Start the persistent relay connection for efficient RPC calls. */
 static int client_start(NostrNip46Session *s, NostrNip46IdentityDiagnostic *diagnostic) {
     if (!s) return -1;
+    if (s->exchange_ops.exchange) {
+        if (!s->client_configured || !s->secret || s->shutting_down) return -1;
+        if (s->state == NIP46_STATE_CONNECTED) return 0;
+        if (!s->derived_client_pubkey) s->derived_client_pubkey = nostr_key_get_public(s->secret);
+        if (!s->derived_client_pubkey) return -1;
+        NostrNip46CancelHandle *run = nostr_nip46_cancel_handle_new();
+        if (!run) return -1;
+        pthread_mutex_lock(&s->rpc_gate_mutex);
+        s->exchange_run = run;
+        s->rpc_next_send_ms = 0;
+        s->exchange_generation++;
+        s->state = NIP46_STATE_CONNECTED;
+        pthread_mutex_unlock(&s->rpc_gate_mutex);
+        return 0;
+    }
 
     if (s->client_pool_started) {
         fprintf(stderr, "[nip46] client_start: already running\n");
@@ -1265,6 +1413,32 @@ int nostr_nip46_client_start(NostrNip46Session *s) {
 /* nostrc-j2yu: Stop the persistent relay connection */
 void nostr_nip46_client_stop(NostrNip46Session *s) {
     if (!s) return;
+    if (s->exchange_ops.exchange) {
+        pthread_mutex_lock(&s->rpc_gate_mutex);
+        NostrNip46CancelHandle *run = s->exchange_run;
+        if (!run) {
+            s->state = NIP46_STATE_DISCONNECTED;
+            pthread_mutex_unlock(&s->rpc_gate_mutex);
+            return;
+        }
+        /* No observer is installed on the shared run cancellation flag. */
+        nostr_nip46_cancel_handle_cancel(run);
+        s->state = NIP46_STATE_STOPPING;
+        s->exchange_generation++;
+        pthread_cond_broadcast(&s->rpc_gate_cond);
+        pthread_mutex_unlock(&s->rpc_gate_mutex);
+
+        s->exchange_ops.stop(s->exchange_ctx);
+
+        pthread_mutex_lock(&s->rpc_gate_mutex);
+        while (s->rpc_inflight || s->rpc_gate_waiters)
+            pthread_cond_wait(&s->rpc_gate_cond, &s->rpc_gate_mutex);
+        s->exchange_run = NULL;
+        s->state = NIP46_STATE_DISCONNECTED;
+        pthread_mutex_unlock(&s->rpc_gate_mutex);
+        nostr_nip46_cancel_handle_unref(run);
+        return;
+    }
 
     s->state = NIP46_STATE_STOPPING;
 
@@ -1284,7 +1458,7 @@ void nostr_nip46_client_stop(NostrNip46Session *s) {
 /* nostrc-j2yu: Check if persistent pool is running */
 int nostr_nip46_client_is_running(NostrNip46Session *s) {
     if (!s) return 0;
-    return s->client_pool_started;
+    return s->exchange_ops.exchange ? s->state == NIP46_STATE_CONNECTED : s->client_pool_started;
 }
 
 /* nostrc-5wj9: Configurable request timeout */
@@ -1432,6 +1606,76 @@ static int nip46_rpc_gate_acquire(NostrNip46Session *s, const char *method) {
         nip46_sleep_until_ms(slot);
     }
     return 0;
+}
+
+static void exchange_gate_wake(void *data) {
+    NostrNip46Session *s = data;
+    pthread_mutex_lock(&s->rpc_gate_mutex);
+    pthread_cond_broadcast(&s->rpc_gate_cond);
+    pthread_mutex_unlock(&s->rpc_gate_mutex);
+}
+
+static void exchange_gate_wait(NostrNip46Session *s, int64_t ms) {
+    struct timespec ts;
+#if defined(__APPLE__)
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = ms % 1000 * 1000000L;
+    pthread_cond_timedwait_relative_np(&s->rpc_gate_cond, &s->rpc_gate_mutex, &ts);
+#else
+    clock_gettime(s->rpc_gate_clock, &ts);
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += ms % 1000 * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_cond_timedwait(&s->rpc_gate_cond, &s->rpc_gate_mutex, &ts);
+#endif
+}
+
+static NostrNip46RpcError exchange_gate_acquire(NostrNip46Session *s,
+    const char *method, const NostrNip46RequestOptions *opts, uint64_t generation) {
+    NostrNip46CancelHandle *cancel = opts->cancel_handle;
+    pthread_mutex_lock(&s->rpc_gate_mutex);
+    s->rpc_gate_waiters++;
+    pthread_mutex_unlock(&s->rpc_gate_mutex);
+    const int wake_ready = !nostr_nip46_cancel_handle_set_wake(cancel, exchange_gate_wake, s);
+
+    pthread_mutex_lock(&s->rpc_gate_mutex);
+    NostrNip46RpcError err;
+    for (;;) {
+        int64_t now = nip46_now_ms();
+        if (s->rpc_gate_closing || s->state != NIP46_STATE_CONNECTED ||
+            s->exchange_generation != generation) {
+            err = NOSTR_NIP46_RPC_ERR_TRANSPORT;
+            break;
+        }
+        if (now >= opts->deadline_ms || nostr_nip46_cancel_handle_is_cancelled(cancel)) {
+            err = NOSTR_NIP46_RPC_ERR_TIMEOUT;
+            break;
+        }
+        if (!wake_ready) { err = NOSTR_NIP46_RPC_ERR_PROTOCOL; break; }
+        int limit = s->rpc_max_inflight > 0 ? s->rpc_max_inflight : NIP46_DEFAULT_MAX_INFLIGHT;
+        if (limit > 1 && !nip46_method_is_interactive(method)) limit--;
+        int64_t wake_at = opts->deadline_ms;
+        if (s->rpc_inflight < limit) {
+            if (s->rpc_next_send_ms <= now) {
+                s->rpc_inflight++;
+                s->rpc_next_send_ms = now + (s->rpc_min_interval_ms ? s->rpc_min_interval_ms :
+                                             NIP46_DEFAULT_MIN_INTERVAL_MS);
+                err = NOSTR_NIP46_RPC_OK;
+                break;
+            }
+            if (s->rpc_next_send_ms < wake_at) wake_at = s->rpc_next_send_ms;
+        }
+        exchange_gate_wait(s, wake_at - now);
+    }
+    /* Clear outside the gate mutex: cancellation takes the locks in the
+     * opposite order. Count this entrant until its wake data is detached. */
+    pthread_mutex_unlock(&s->rpc_gate_mutex);
+    if (wake_ready) nostr_nip46_cancel_handle_clear_wake(cancel);
+    pthread_mutex_lock(&s->rpc_gate_mutex);
+    s->rpc_gate_waiters--;
+    pthread_cond_broadcast(&s->rpc_gate_cond);
+    pthread_mutex_unlock(&s->rpc_gate_mutex);
+    return err;
 }
 
 static void nip46_rpc_gate_release(NostrNip46Session *s) {
@@ -1589,11 +1833,80 @@ static char *nip46_rpc_call_opts(NostrNip46Session *s, const char *method,
                                   out_response_pubkey, NULL, NULL);
 }
 
+static char *nip46_rpc_call_run(NostrNip46Session *, const char *, const char **,
+    size_t, const NostrNip46RequestOptions *, char **, NostrNip46RpcError *,
+    NostrNip46IdentityDiagnostic *, uint64_t);
+
+static int64_t exchange_deadline(NostrNip46Session *s, const char *method, int64_t deadline) {
+    if (deadline > 0) return deadline;
+    return nip46_now_ms() + (s->timeout_ms ? s->timeout_ms :
+                            !strcmp(method, "connect") ? 120000 : 60000);
+}
+
 static char *nip46_rpc_call_opts_ex(NostrNip46Session *s, const char *method,
                                     const char **params, size_t n_params,
                                     const NostrNip46RequestOptions *opts,
                                     char **out_response_pubkey,
-                                    NostrNip46RpcError *out_err, NostrNip46IdentityDiagnostic *diagnostic) {
+                                    NostrNip46RpcError *out_err,
+                                    NostrNip46IdentityDiagnostic *diagnostic) {
+    return nip46_rpc_call_run(s, method, params, n_params, opts,
+                              out_response_pubkey, out_err, diagnostic, UINT64_MAX);
+}
+
+static char *nip46_call_attached(NostrNip46Session *s, const char *method,
+    const char **params, size_t n_params, const NostrNip46RequestOptions *opts,
+    char **out_response_pubkey, NostrNip46RpcError *out_err, uint64_t generation) {
+    NostrNip46RequestOptions options = opts ? *opts : (NostrNip46RequestOptions){0};
+    options.deadline_ms = exchange_deadline(s, method, options.deadline_ms);
+    options.cancel_handle = options.cancel_handle
+        ? nostr_nip46_cancel_handle_ref(options.cancel_handle) : nostr_nip46_cancel_handle_new();
+    if (!options.cancel_handle) {
+        if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_PROTOCOL;
+        return NULL;
+    }
+    if (generation == UINT64_MAX) generation = s->exchange_generation;
+    nostr_nip46_session_ref(s);
+    pthread_mutex_lock(&s->pending_mutex);
+    const uint64_t cancel_epoch = s->cancel_epoch;
+    AttachedCall active = { s->attached_calls, options.cancel_handle, cancel_epoch };
+    s->attached_calls = &active;
+    pthread_mutex_unlock(&s->pending_mutex);
+
+    char *result = NULL;
+    NostrNip46RpcError err = exchange_gate_acquire(s, method, &options, generation);
+    if (err == NOSTR_NIP46_RPC_OK) {
+        result = nip46_rpc_call_impl(s, method, params, n_params, &options, out_response_pubkey, &err, NULL);
+        if (nostr_nip46_cancel_handle_is_cancelled(s->exchange_run))
+            err = NOSTR_NIP46_RPC_ERR_TRANSPORT;
+        else if (nostr_nip46_cancel_handle_is_cancelled(options.cancel_handle) ||
+                 nip46_now_ms() >= options.deadline_ms)
+            err = NOSTR_NIP46_RPC_ERR_TIMEOUT;
+        nip46_rpc_gate_release(s);
+    }
+    pthread_mutex_lock(&s->pending_mutex);
+    AttachedCall **entry = &s->attached_calls;
+    while (*entry != &active) entry = &(*entry)->next;
+    *entry = active.next;
+    const int cancelled_all = active.cancel_epoch != cancel_epoch;
+    pthread_mutex_unlock(&s->pending_mutex);
+    if (cancelled_all) nostr_nip46_cancel_handle_cancel(active.cancel);
+    if (result && s->exchange_generation != generation) err = NOSTR_NIP46_RPC_ERR_TRANSPORT;
+    if (result && (err != NOSTR_NIP46_RPC_OK || nostr_nip46_cancel_handle_is_cancelled(active.cancel))) {
+        secure_wipe(result, strlen(result));
+        free(result);
+        result = NULL;
+        if (err == NOSTR_NIP46_RPC_OK) err = NOSTR_NIP46_RPC_ERR_TIMEOUT;
+    }
+    nostr_nip46_cancel_handle_unref(active.cancel);
+    nostr_nip46_session_unref(s);
+    if (out_err) *out_err = err;
+    return result;
+}
+
+static char *nip46_rpc_call_run(NostrNip46Session *s, const char *method,
+    const char **params, size_t n_params, const NostrNip46RequestOptions *opts,
+    char **out_response_pubkey, NostrNip46RpcError *out_err,
+    NostrNip46IdentityDiagnostic *diagnostic, uint64_t generation) {
     if (out_response_pubkey) *out_response_pubkey = NULL;
     if (out_err) *out_err = NOSTR_NIP46_RPC_OK;
     if (!s || !method) {
@@ -1609,6 +1922,8 @@ static char *nip46_rpc_call_opts_ex(NostrNip46Session *s, const char *method,
         if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_TIMEOUT;
         return NULL;
     }
+    if (s->exchange_ops.exchange)
+        return nip46_call_attached(s, method, params, n_params, opts, out_response_pubkey, out_err, generation);
     if (nip46_rpc_gate_acquire(s, method) != 0) {
         /* Session is closing — no wire attempt was made. Report
          * TRANSPORT so callers treat it like an unreachable signer. */
@@ -1630,6 +1945,128 @@ static char *nip46_rpc_call_opts_ex(NostrNip46Session *s, const char *method,
     return result;
 }
 
+static char *nip46_rpc_parse_result(char *response_json, const char *method,
+    int attached, const char *token, NostrNip46RpcError *out_err,
+    NostrNip46IdentityDiagnostic *diagnostic) {
+    char *result = NULL;
+    /* Parse response to extract result or error */
+    if (!nostr_json_is_valid(response_json)) {
+        fprintf(stderr, "[nip46] %s: invalid response JSON\n", method);
+        if (attached) secure_wipe(response_json, strlen(response_json));
+        free(response_json);
+        if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_PROTOCOL;
+        return NULL;
+    }
+
+    /* Check for error. nostrc-8hc9: classify the signer's `error` string
+     * so callers can distinguish policy denials from protocol errors. */
+    char *err_msg = NULL;
+    if (nostr_json_has_key(response_json, "error") &&
+        nostr_json_get_type(response_json, "error") == NOSTR_JSON_STRING &&
+        nostr_json_get_string(response_json, "error", &err_msg) == 0 && err_msg && *err_msg) {
+        if (!attached) {
+            char safe_error[192];
+            diagnostic_text(safe_error, sizeof(safe_error), err_msg, strlen(err_msg));
+            fprintf(stderr, "[nip46] %s: received error response: %s\n", method, safe_error);
+            if (diagnostic) {
+                diagnostic->outcome = NOSTR_NIP46_IDENTITY_SIGNER_ERROR;
+                memcpy(diagnostic->signer_error, safe_error, strlen(safe_error) + 1);
+            }
+        }
+        if (out_err) *out_err = nip46_classify_error_string(err_msg);
+        free(err_msg);
+        if (attached) secure_wipe(response_json, strlen(response_json));
+        free(response_json);
+        return NULL;
+    }
+    free(err_msg);
+
+    /* Extract result */
+    if (nostr_json_get_string(response_json, "result", &result) != 0 || !result) {
+        fprintf(stderr, "[nip46] %s: no result field in response\n", method);
+        if (attached) secure_wipe(response_json, strlen(response_json));
+        free(response_json);
+        if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_PROTOCOL;
+        return NULL;
+    }
+
+    if (attached && !strcmp(method, "connect") && strcmp(result, "ack") &&
+        (!token || !*token || strcmp(result, token))) {
+        secure_wipe(result, strlen(result));
+        free(result);
+        result = NULL;
+        if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_DENIED;
+    }
+    if (attached) secure_wipe(response_json, strlen(response_json));
+    free(response_json);
+
+
+    return result;
+}
+
+typedef struct {
+    NostrNip46Session *session;
+    const char *id;
+    const NostrNip46RequestOptions *opts;
+    char *response;
+} ExchangeResponse;
+
+static int consume_exchange_response(void *data, const char *bytes, size_t len) {
+    ExchangeResponse *r = data;
+    NostrNip46Session *s = r->session;
+    if (r->response || nostr_nip46_cancel_handle_is_cancelled(s->exchange_run) ||
+        nostr_nip46_cancel_handle_is_cancelled(r->opts->cancel_handle) ||
+        nip46_now_ms() >= r->opts->deadline_ms) return 0;
+    NostrEvent *ev;
+    if (nostr_nip46_event_verify(bytes, len, &ev) != NOSTR_NIP46_EVENT_VERIFIED) return 0;
+    char *plain = NULL;
+    const char *author = nostr_event_get_pubkey(ev);
+    if (!strcmp(author, s->remote_pubkey_hex) &&
+        nostr_nip46_event_matches_recipient(ev, s->derived_client_pubkey))
+        nostr_nip46_transport_decrypt(s, author, nostr_event_get_content(ev), &plain);
+    nostr_event_free(ev);
+    if (!plain) return 0; /* An undecryptable candidate has no trustworthy RPC ID. */
+    json_t *obj = json_loads(plain, JSON_REJECT_DUPLICATES, NULL);
+    const char *id = json_string_value(json_object_get(obj, "id"));
+    const char *result = json_string_value(json_object_get(obj, "result"));
+    const char *error = json_string_value(json_object_get(obj, "error"));
+    int matches = id && !strcmp(id, r->id) &&
+                  (error && *error ? 1 : result && strcmp(result, "auth_url"));
+    json_decref(obj);
+    if (matches) r->response = plain;
+    else { secure_wipe(plain, strlen(plain)); free(plain); }
+    return matches;
+}
+
+static char *exchange_event(NostrNip46Session *s, NostrEvent *ev, const char *id,
+    const NostrNip46RequestOptions *opts, const char *method, const char *token,
+    NostrNip46RpcError *out_err) {
+    char *json = nostr_event_serialize_compact(ev);
+    nostr_event_free(ev);
+    NostrNip46RpcError err = NOSTR_NIP46_RPC_ERR_PROTOCOL;
+    ExchangeResponse r = { .session = s, .id = id, .opts = opts };
+    if (nostr_nip46_cancel_handle_is_cancelled(s->exchange_run))
+        err = NOSTR_NIP46_RPC_ERR_TRANSPORT;
+    else if (nostr_nip46_cancel_handle_is_cancelled(opts->cancel_handle) ||
+             nip46_now_ms() >= opts->deadline_ms)
+        err = NOSTR_NIP46_RPC_ERR_TIMEOUT;
+    else if (json)
+        err = s->exchange_ops.exchange(s->exchange_ctx, s->exchange_endpoint.node_npub,
+            s->exchange_endpoint.port, json, strlen(json), opts->deadline_ms,
+            opts->cancel_handle, s->exchange_run, consume_exchange_response, &r);
+    free(json);
+    if (nostr_nip46_cancel_handle_is_cancelled(s->exchange_run))
+        err = NOSTR_NIP46_RPC_ERR_TRANSPORT;
+    else if (nostr_nip46_cancel_handle_is_cancelled(opts->cancel_handle) ||
+             nip46_now_ms() >= opts->deadline_ms)
+        err = NOSTR_NIP46_RPC_ERR_TIMEOUT;
+    if (err == NOSTR_NIP46_RPC_OK && r.response)
+        return nip46_rpc_parse_result(r.response, method, 1, token, out_err, NULL);
+    if (r.response) { secure_wipe(r.response, strlen(r.response)); free(r.response); }
+    if (out_err) *out_err = err == NOSTR_NIP46_RPC_OK ? NOSTR_NIP46_RPC_ERR_PROTOCOL : err;
+    return NULL;
+}
+
 static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
                                  const char **params, size_t n_params,
                                  const NostrNip46RequestOptions *opts,
@@ -1649,6 +2086,8 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
         return NULL;
     }
 
+    const int attached = s->exchange_ops.exchange != NULL;
+
     /* Validate session state */
     const char *peer = s->remote_pubkey_hex;
     if (!peer) {
@@ -1661,7 +2100,7 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
         if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_PROTOCOL;
         return NULL;
     }
-    if (s->n_relays == 0 || !s->relays) {
+    if (!attached && (s->n_relays == 0 || !s->relays)) {
         fprintf(stderr, "[nip46] %s: ERROR: no relays in session\n", method);
         if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_TRANSPORT;
         return NULL;
@@ -1672,7 +2111,7 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
      * Use pending_mutex to serialize the pool start and prevent double-start.
      * Holding mutex during client_start is safe — other RPC calls need the pool
      * anyway and will wait. No deadlock: pool_mutex is a different lock. */
-    if (!s->client_pool_started) {
+    if (!attached && !s->client_pool_started) {
         pthread_mutex_lock(&s->pending_mutex);
         if (!s->client_pool_started) {
             fprintf(stderr, "[nip46] %s: starting persistent pool\n", method);
@@ -1702,7 +2141,12 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
     }
     memcpy(req_id, generated_id, sizeof(req_id));
     free(generated_id);
-    fprintf(stderr, "[nip46] %s: request id = %s\n", method, req_id);
+    if (attached) {
+        req_id[32] = 0;
+        if (!strcmp(method, "connect") && n_params >= 2) n_params = 2;
+    } else {
+        fprintf(stderr, "[nip46] %s: request id = %s\n", method, req_id);
+    }
     char *req = nostr_nip46_request_build(req_id, method, params, n_params);
     if (!req) {
         fprintf(stderr, "[nip46] %s: ERROR: failed to build request JSON\n", method);
@@ -1710,6 +2154,12 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
         return NULL;
     }
 
+    if (attached && strlen(req) > 65535) {
+        secure_wipe(req, strlen(req));
+        free(req);
+        if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_PROTOCOL;
+        return NULL;
+    }
     char *cipher = NULL;
     if (nostr_nip46_transport_encrypt(
             s, peer, req, &cipher) != 0 || !cipher) {
@@ -1723,32 +2173,41 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
     secure_wipe(req, strlen(req));
     free(req);
 
-    /* nostrc-3l6f + C2: Create pending request with the request-specific
-     * deadline. If opts->deadline_ms is provided it is treated as an
-     * absolute CLOCK_MONOTONIC ms; otherwise we fall back to now +
-     * session default so the pending struct still stores an absolute
-     * deadline usable by the shared delivery path. */
-    int64_t deadline_us = 0;
-    if (opts && opts->deadline_ms > 0) {
-        deadline_us = opts->deadline_ms * 1000;
-    } else {
-        uint32_t timeout = nip46_effective_timeout(s);
-        deadline_us = (nip46_now_ms() + (int64_t)timeout) * 1000;
+    PendingRequest *pr = NULL;
+    if (!attached) {
+        /* nostrc-3l6f + C2: Create pending request with the request-specific
+         * deadline. If opts->deadline_ms is provided it is treated as an
+         * absolute CLOCK_MONOTONIC ms; otherwise we fall back to now +
+         * session default so the pending struct still stores an absolute
+         * deadline usable by the shared delivery path. */
+        int64_t deadline_us = 0;
+        if (opts && opts->deadline_ms > 0) {
+            deadline_us = opts->deadline_ms * 1000;
+        } else {
+            uint32_t timeout = nip46_effective_timeout(s);
+            deadline_us = (nip46_now_ms() + (int64_t)timeout) * 1000;
+        }
+        pr = pending_request_new_ex(
+            req_id, deadline_us, opts ? opts->cancel_handle : NULL);
+        if (!pr) {
+            fprintf(stderr, "[nip46] %s: ERROR: failed to create pending request\n", method);
+            free(cipher);
+            if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_PROTOCOL;
+            return NULL;
+        }
+
+        /* Add pending request to session BEFORE publishing to avoid race */
+        pending_request_add(s, pr);
     }
-    PendingRequest *pr = pending_request_new_ex(
-        req_id, deadline_us, opts ? opts->cancel_handle : NULL);
-    if (!pr) {
-        fprintf(stderr, "[nip46] %s: ERROR: failed to create pending request\n", method);
+
+    /* Build kind 24133 request event */
+    NostrEvent *req_ev = nostr_event_new();
+    if (!req_ev) {
+        if (!attached) pending_request_cancel(s, req_id);
         free(cipher);
         if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_PROTOCOL;
         return NULL;
     }
-
-    /* Add pending request to session BEFORE publishing to avoid race */
-    pending_request_add(s, pr);
-
-    /* Build kind 24133 request event */
-    NostrEvent *req_ev = nostr_event_new();
     nostr_event_set_kind(req_ev, NOSTR_EVENT_KIND_NIP46);
     nostr_event_set_content(req_ev, cipher);
     nostr_event_set_created_at(req_ev, (int64_t)time(NULL));
@@ -1758,7 +2217,7 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
         s->derived_client_pubkey = nostr_key_get_public(s->secret);
         if (!s->derived_client_pubkey) {
             fprintf(stderr, "[nip46] %s: ERROR: failed to derive client pubkey\n", method);
-            pending_request_cancel(s, req_id);
+            if (!attached) pending_request_cancel(s, req_id);
             free(cipher);
             nostr_event_free(req_ev);
             if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_PROTOCOL;
@@ -1774,7 +2233,7 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
     unsigned char sk_sign[32];
     if (parse_sk32(s->secret, sk_sign) != 0) {
         fprintf(stderr, "[nip46] %s: ERROR: failed to parse secret for signing\n", method);
-        pending_request_cancel(s, req_id);
+        if (!attached) pending_request_cancel(s, req_id);
         free(cipher);
         nostr_event_free(req_ev);
         if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_PROTOCOL;
@@ -1785,7 +2244,7 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
     if (!sb.ptr) {
         fprintf(stderr, "[nip46] %s: ERROR: failed to allocate secure buffer\n", method);
         secure_wipe(sk_sign, sizeof(sk_sign));
-        pending_request_cancel(s, req_id);
+        if (!attached) pending_request_cancel(s, req_id);
         free(cipher);
         nostr_event_free(req_ev);
         if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_PROTOCOL;
@@ -1797,7 +2256,7 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
     if (nostr_event_sign_secure(req_ev, &sb) != 0) {
         fprintf(stderr, "[nip46] %s: ERROR: failed to sign request event\n", method);
         secure_free(&sb);
-        pending_request_cancel(s, req_id);
+        if (!attached) pending_request_cancel(s, req_id);
         free(cipher);
         nostr_event_free(req_ev);
         if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_PROTOCOL;
@@ -1805,6 +2264,10 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
     }
     secure_free(&sb);
     free(cipher);
+
+    if (attached)
+        return exchange_event(s, req_ev, req_id, opts, method,
+                              n_params >= 2 ? params[1] : NULL, out_err);
 
     /* nostrc-3l6f: Publish request via persistent pool to all connected relays.
      * nostrc-koso: track per-relay publish state and keep the event alive —
@@ -1953,7 +2416,6 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
     }
     free(reject_reason);
 
-    char *result = NULL;
     int recv_ok = (response_sel.selected_case == 0 && response_sel.ok) ? 0 : -1;
     if (recv_ok != 0 || !recv_buf) {
         /* Channel closed without response (session shutdown or relay disconnect) */
@@ -1972,58 +2434,8 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
         return NULL;
     }
 
-    /* Parse response to extract result or error */
-    if (!nostr_json_is_valid(response_json)) {
-        fprintf(stderr, "[nip46] %s: invalid response JSON\n", method);
-        free(response_json);
-        /* Clean up channel since we received the response */
-        pending_request_cancel(s, req_id);
-        if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_PROTOCOL;
-        return NULL;
-    }
-
-    /* Check for error. nostrc-8hc9: classify the signer's `error` string
-     * so callers can distinguish policy denials from protocol errors. */
-    char *err_msg = NULL;
-    if (nostr_json_has_key(response_json, "error") &&
-        nostr_json_get_type(response_json, "error") == NOSTR_JSON_STRING &&
-        nostr_json_get_string(response_json, "error", &err_msg) == 0 && err_msg && *err_msg) {
-        char safe_error[192];
-        diagnostic_text(safe_error, sizeof(safe_error), err_msg, strlen(err_msg));
-        fprintf(stderr, "[nip46] %s: received error response: %s\n", method, safe_error);
-        if (diagnostic) {
-            diagnostic->outcome = NOSTR_NIP46_IDENTITY_SIGNER_ERROR;
-            memcpy(diagnostic->signer_error, safe_error, strlen(safe_error) + 1);
-        }
-        if (out_err) *out_err = nip46_classify_error_string(err_msg);
-        free(err_msg);
-        free(response_json);
-        pending_request_cancel(s, req_id);
-        return NULL;
-    }
-    free(err_msg);
-
-    /* Extract result */
-    if (nostr_json_get_string(response_json, "result", &result) != 0 || !result) {
-        fprintf(stderr, "[nip46] %s: no result field in response\n", method);
-        free(response_json);
-        pending_request_cancel(s, req_id);
-        if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_PROTOCOL;
-        return NULL;
-    }
-
-    free(response_json);
-    fprintf(stderr, "[nip46] %s: SUCCESS - result: %.50s\n", method, result);
-
-    /* Clean up pending request (channel already drained) */
     pending_request_cancel(s, req_id);
-
-    /* Note: out_response_pubkey not supported in simplified version.
-     * The callback dispatches response JSON, not the sender pubkey.
-     * This could be enhanced by including sender info in the channel message. */
-    (void)out_response_pubkey;
-
-    return result;
+    return nip46_rpc_parse_result(response_json, method, 0, NULL, out_err, diagnostic);
 }
 
 /* nostrc-13gf: Async RPC via a bounded, prioritized, per-session work queue.
@@ -2117,9 +2529,15 @@ static void *nip46_rpc_worker_main(void *arg) {
             .deadline_ms = job->deadline_ms,
             .cancel_handle = job->cancel_handle,
         };
-        char *result = nip46_rpc_call_opts(s, job->method,
-                                           (const char **)job->params, job->n_params,
-                                           &job_opts, NULL);
+        char *result = nip46_rpc_call_run(s, job->method,
+            (const char **)job->params, job->n_params, &job_opts, NULL, NULL, NULL,
+            job->exchange_generation);
+        if (result && s->exchange_ops.exchange &&
+            s->exchange_generation != job->exchange_generation) {
+            secure_wipe(result, strlen(result));
+            free(result);
+            result = NULL;
+        }
         const char *err = NULL;
         if (!result) {
             err = (job->cancel_handle &&
@@ -2229,11 +2647,20 @@ static void nip46_rpc_call_async_opts(NostrNip46Session *s, const char *method,
         return;
     }
 
+    /* Snapshot before checking readiness so a racing restart cannot admit
+     * a job from the previous run. The worker checks the generation again. */
+    const uint64_t generation = s->exchange_generation;
+    if (s->exchange_ops.exchange && s->state != NIP46_STATE_CONNECTED) {
+        nip46_async_deliver(s, callback, user_data, NULL, "session not running");
+        return;
+    }
+
     RpcJob *job = (RpcJob *)calloc(1, sizeof(RpcJob));
     if (!job) {
         nip46_async_deliver(s, callback, user_data, NULL, "out of memory");
         return;
     }
+    job->exchange_generation = generation;
     job->method = strdup(method);
     job->callback = callback;
     job->user_data = user_data;
@@ -2241,6 +2668,15 @@ static void nip46_rpc_call_async_opts(NostrNip46Session *s, const char *method,
         job->deadline_ms = opts->deadline_ms;
         if (opts->cancel_handle)
             job->cancel_handle = nostr_nip46_cancel_handle_ref(opts->cancel_handle);
+    }
+    if (s->exchange_ops.exchange) {
+        job->deadline_ms = exchange_deadline(s, method, job->deadline_ms);
+        if (!job->cancel_handle) job->cancel_handle = nostr_nip46_cancel_handle_new();
+        if (!job->cancel_handle) {
+            rpc_job_free(job);
+            nip46_async_deliver(s, callback, user_data, NULL, "out of memory");
+            return;
+        }
     }
     if (!job->method) {
         rpc_job_free(job);
@@ -2379,6 +2815,23 @@ void nostr_nip46_client_get_public_key_rpc_async(NostrNip46Session *s,
  * with a "channel closed" result. */
 void nostr_nip46_client_cancel_all(NostrNip46Session *s) {
     if (!s) return;
+    if (s->exchange_ops.exchange) {
+        pthread_mutex_lock(&s->pending_mutex);
+        const uint64_t epoch = ++s->cancel_epoch;
+        for (;;) {
+            AttachedCall *active = s->attached_calls;
+            while (active && active->cancel_epoch >= epoch) active = active->next;
+            if (!active) break;
+            active->cancel_epoch = epoch;
+            NostrNip46CancelHandle *cancel = nostr_nip46_cancel_handle_ref(active->cancel);
+            pthread_mutex_unlock(&s->pending_mutex);
+            nostr_nip46_cancel_handle_cancel(cancel);
+            nostr_nip46_cancel_handle_unref(cancel);
+            pthread_mutex_lock(&s->pending_mutex);
+        }
+        pthread_mutex_unlock(&s->pending_mutex);
+        return;
+    }
 
     /* nostrc-13gf: Close channels IN PLACE instead of detaching the list.
      * The woken waiter then finds its entry via pending_request_cancel()
@@ -2769,7 +3222,8 @@ int nostr_nip46_client_nip44_decrypt_b64_rpc(NostrNip46Session *s, const char *p
     return 0;
 }
 
-static int bunker_dispatch_deferred(NostrNip46Session *, const char *, const char *, const char *, int64_t, const char *);
+static int bunker_dispatch_deferred(NostrNip46Session *, const char *, const char *,
+    const char *, int64_t, const char *, NostrNip46ReplySink *);
 
 /* Bunker API */
 NostrNip46Session *nostr_nip46_bunker_new(const NostrNip46BunkerCallbacks *cbs) {
@@ -2890,7 +3344,7 @@ static void nip46_process_bunker_event(NostrIncomingEvent *incoming) {
 
     if (session->request_handler) {
         bunker_dispatch_deferred(session, sender_pubkey, content, ev->id,
-                                   nostr_event_get_created_at(ev), nostr_relay_get_url_const(incoming->relay));
+                                   nostr_event_get_created_at(ev), nostr_relay_get_url_const(incoming->relay), NULL);
         nostr_nip46_session_unref(session);
         return;
     }
@@ -2978,6 +3432,27 @@ static void bunker_relay_auth(NostrRelay *relay, const char *challenge, void *da
     (void)challenge;
     /* Fail closed: this server does not silently sign a relay AUTH request. */
     bunker_relay_notify(relay, "AUTH", NULL, data);
+}
+
+static int bunker_begin_listening(NostrNip46Session *s) {
+    pthread_mutex_lock(&s->bunker_mutex);
+    s->listening = 1;
+    if (s->request_handler && !s->bunker_reply_started) {
+        if (pthread_create(&s->bunker_reply_thread, NULL, bunker_reply_worker, s)) {
+            s->listening = 0;
+            pthread_mutex_unlock(&s->bunker_mutex);
+            return -1;
+        }
+        s->bunker_reply_started = 1;
+    }
+    pthread_mutex_unlock(&s->bunker_mutex);
+    return 0;
+}
+
+int nostr_nip46_bunker_start_ingress(NostrNip46Session *s) {
+    if (!s || !s->request_handler || !s->bunker_secret_hex || !s->bunker_pubkey_hex ||
+        s->listening || s->pool || s->shutting_down) return -1;
+    return bunker_begin_listening(s);
 }
 
 int nostr_nip46_bunker_listen(NostrNip46Session *s, const char *const *relays, size_t n_relays) {
@@ -3103,12 +3578,9 @@ int nostr_nip46_bunker_listen(NostrNip46Session *s, const char *const *relays, s
     session_registry_add(s->pool, s);
 
     /* Register before the first frame can arrive. */
-    s->listening = 1;
-    if (s->request_handler && !s->bunker_reply_started) {
-        if (pthread_create(&s->bunker_reply_thread, NULL, bunker_reply_worker, s)) {
-            s->listening = 0; return -1;
-        }
-        s->bunker_reply_started = 1;
+    if (bunker_begin_listening(s)) {
+        nostr_filters_free(filters);
+        return -1;
     }
     nostr_simple_pool_start(s->pool);
 
@@ -3172,11 +3644,23 @@ static char *percent_encode(const char *s) {
     out[j]='\0'; return out;
 }
 int nostr_nip46_bunker_issue_bunker_uri(NostrNip46Session *s, const char *remote_signer_pubkey_hex, const char *const *relays, size_t n_relays, const char *secret, char **out_uri) {
-    (void)s; if(!remote_signer_pubkey_hex||!out_uri) return -1; *out_uri=NULL;
+    return nostr_nip46_bunker_issue_bunker_uri_with_fips(s, remote_signer_pubkey_hex,
+        relays, n_relays, secret, NULL, out_uri);
+}
+
+int nostr_nip46_bunker_issue_bunker_uri_with_fips(NostrNip46Session *s,
+    const char *remote_signer_pubkey_hex, const char *const *relays, size_t n_relays,
+    const char *secret, const NostrNip46FipsEndpoint *endpoint, char **out_uri) {
+    (void)s;
+    if (!out_uri) return -1;
+    *out_uri = NULL;
+    if (!remote_signer_pubkey_hex || (endpoint && (!endpoint->port ||
+        !memchr(endpoint->node_npub, 0, sizeof(endpoint->node_npub))))) return -1;
     /* Calculate capacity: bunker:// (9) + pubkey (64) + separator (1) +
      * For each relay: "relay=" (6) + encoded_url (up to 3x length) + "&" (1)
      * For secret: "secret=" (7) + encoded_secret (up to 3x length) + "&" (1) */
-    size_t cap = 16 + 64 + 1;
+    size_t cap = 16 + strlen(remote_signer_pubkey_hex);
+    if (endpoint) cap += sizeof(endpoint->node_npub) + 32;
     if (relays && n_relays > 0) {
         for (size_t i = 0; i < n_relays; ++i) {
             if (relays[i]) cap += 8 + strlen(relays[i]) * 3;  /* "relay=" + 3x URL + "&" */
@@ -3193,47 +3677,51 @@ int nostr_nip46_bunker_issue_bunker_uri(NostrNip46Session *s, const char *remote
             first=0; free(enc);
         }
     }
+    if (endpoint) {
+        len += snprintf(buf + len, cap - len, "%sfips=%s&fips_port=%u",
+                        first ? "?" : "&", endpoint->node_npub, (unsigned)endpoint->port);
+        first = 0;
+    }
     if (secret && *secret) {
         char *encs = percent_encode(secret); if(!encs){ free(buf); return -1; }
         len += snprintf(buf+len, cap-len, "%ssecret=%s", first?"?":"&", encs);
         secure_wipe(encs, strlen(encs)); free(encs);
     }
+    if (endpoint) {
+        NostrNip46FipsLink link;
+        if (nostr_nip46_uri_parse_fips_link(buf, &link) != NOSTR_NIP46_FIPS_LINK_VALID ||
+            strcmp(link.endpoint.node_npub, endpoint->node_npub) ||
+            link.endpoint.port != endpoint->port) {
+            nostr_nip46_uri_fips_link_clear(&link);
+            secure_wipe(buf, strlen(buf));
+            free(buf);
+            return -1;
+        }
+        nostr_nip46_uri_fips_link_clear(&link);
+    }
     *out_uri = buf; return 0;
 }
 
-/* Helper: publish an encrypted NIP-46 response event to relays.
- * client_pubkey_hex: the recipient's pubkey (for p-tag and encryption)
- * plaintext_json: the response JSON to encrypt
- * Returns 0 on success, -1 on failure
- */
-static int nip46_publish_response(NostrNip46Session *s, const char *client_pubkey_hex, const char *plaintext_json, NostrNip46CancelHandle *cancel,
-                                 const char *const *destinations, size_t n_destinations) {
-    if (s && s->request_handler && !n_destinations) return -1;
-    if (!s || !client_pubkey_hex || !plaintext_json || nostr_nip46_cancel_handle_is_cancelled(cancel)) return -1;
-    if (!s->pool || !s->bunker_secret_hex || !s->bunker_pubkey_hex) {
-        if (getenv("NOSTR_DEBUG")) {
-            fprintf(stderr, "[nip46] publish_response: transport not initialized\n");
-        }
-        return -1;
-    }
-
+static NostrEvent *bunker_build_response(NostrNip46Session *s, const char *client_pubkey_hex,
+    const char *plaintext_json, NostrNip46TransportMode mode) {
+    if (!s->bunker_secret_hex || !s->bunker_pubkey_hex) return NULL;
     char *cipher = NULL;
-    if (nostr_nip46_transport_encrypt(
-            s, client_pubkey_hex, plaintext_json, &cipher) != 0 ||
+    if (nip46_transport_encrypt_mode(
+            s, mode, client_pubkey_hex, plaintext_json, &cipher) != 0 ||
         !cipher) {
         if (getenv("NOSTR_DEBUG")) {
             fprintf(stderr,
                     "[nip46] publish_response: encrypt failed (mode=%s)\n",
-                    nostr_nip46_transport_mode_name(s->transport_mode));
+                    nostr_nip46_transport_mode_name(mode));
         }
-        return -1;
+        return NULL;
     }
 
     /* Build the NIP-46 response event (kind 24133) */
     NostrEvent *ev = nostr_event_new();
     if (!ev) {
         free(cipher);
-        return -1;
+        return NULL;
     }
 
     nostr_event_set_kind(ev, NOSTR_EVENT_KIND_NIP46);
@@ -3253,7 +3741,7 @@ static int nip46_publish_response(NostrNip46Session *s, const char *client_pubke
         if (sb_sign.ptr) secure_free(&sb_sign);
         nostr_event_free(ev);
         free(cipher);
-        return -1;
+        return NULL;
     }
 
     if (nostr_event_sign_secure(ev, &sb_sign) != 0) {
@@ -3263,9 +3751,32 @@ static int nip46_publish_response(NostrNip46Session *s, const char *client_pubke
         if (getenv("NOSTR_DEBUG")) {
             fprintf(stderr, "[nip46] publish_response: signing failed\n");
         }
-        return -1;
+        return NULL;
     }
     secure_free(&sb_sign);
+
+    free(cipher);
+    return ev;
+}
+
+/* Helper: publish an encrypted NIP-46 response event to relays.
+ * client_pubkey_hex: the recipient's pubkey (for p-tag and encryption)
+ * plaintext_json: the response JSON to encrypt
+ * Returns 0 on success, -1 on failure
+ */
+static int nip46_publish_response(NostrNip46Session *s, const char *client_pubkey_hex, const char *plaintext_json, NostrNip46CancelHandle *cancel,
+                                 const char *const *destinations, size_t n_destinations) {
+    if (s && s->request_handler && !n_destinations) return -1;
+    if (!s || !client_pubkey_hex || !plaintext_json || nostr_nip46_cancel_handle_is_cancelled(cancel)) return -1;
+    if (!s->pool || !s->bunker_secret_hex || !s->bunker_pubkey_hex) {
+        if (getenv("NOSTR_DEBUG")) {
+            fprintf(stderr, "[nip46] publish_response: transport not initialized\n");
+        }
+        return -1;
+    }
+
+    NostrEvent *ev = bunker_build_response(s, client_pubkey_hex, plaintext_json, s->transport_mode);
+    if (!ev) return -1;
 
     /* Legacy sessions retain their transport contract. Request-aware replies
      * are restricted to their authenticated delivery or approved client relays. */
@@ -3301,7 +3812,6 @@ static int nip46_publish_response(NostrNip46Session *s, const char *client_pubke
     for (size_t i = 0; i < relay_count; i++) nostr_relay_unref(relays[i]);
     free(relays);
 
-    free(cipher);
     nostr_event_free(ev);
 
     if (getenv("NOSTR_DEBUG")) {
@@ -3316,8 +3826,65 @@ static void bunker_reply_free(BunkerReply *reply) {
     for (size_t i = 0; i < reply->n_relays; i++) free(reply->relays[i]);
     free(reply->relays);
     nostr_nip46_cancel_handle_unref(reply->cancel);
-    free(reply->client); secure_wipe(reply->json, strlen(reply->json)); free(reply->json); free(reply);
+    nostr_nip46_reply_sink_unref(reply->sink);
+    nostr_nip46_session_unref(reply->session);
+    free(reply->rpc_id);
+    free(reply->client);
+    if (reply->json) { secure_wipe(reply->json, strlen(reply->json)); free(reply->json); }
+    free(reply);
 }
+static int stream_reply_live(BunkerReply *reply) {
+    NostrNip46Session *s = reply->session;
+    pthread_mutex_lock(&s->bunker_mutex);
+    int live = s->listening && s->bunker_generation == reply->generation;
+    pthread_mutex_unlock(&s->bunker_mutex);
+    return live && !nostr_nip46_cancel_handle_is_cancelled(reply->cancel);
+}
+
+static void stream_reply_done(int accepted, void *data) {
+    BunkerReply *reply = data;
+    reply->accepted = accepted && stream_reply_live(reply);
+    bunker_reply_free(reply);
+}
+
+static char *serialize_stream_reply(BunkerReply *reply, const char *plain) {
+    NostrEvent *ev = bunker_build_response(reply->session, reply->client, plain,
+                                         NOSTR_NIP46_TRANSPORT_NIP44_V2);
+    if (!ev) return NULL;
+    char *json = nostr_event_serialize_compact(ev);
+    nostr_event_free(ev);
+    return json;
+}
+
+static void deliver_stream_reply(BunkerReply *reply) {
+    if (!stream_reply_live(reply) || nostr_nip46_reply_sink_is_cancelled(reply->sink)) {
+        bunker_reply_free(reply);
+        return;
+    }
+    const size_t limit = nostr_nip46_reply_sink_max_event_bytes(reply->sink);
+    int oversized = strlen(reply->json) > 65535;
+    char *json = oversized ? NULL : serialize_stream_reply(reply, reply->json);
+    if (oversized || (limit && json && strlen(json) > limit)) {
+        free(json);
+        char *error = nostr_nip46_response_build_err(reply->rpc_id, "response too large");
+        json = error ? serialize_stream_reply(reply, error) : NULL;
+        free(error);
+    }
+    if (!json || (limit && strlen(json) > limit) || !stream_reply_live(reply)) {
+        free(json);
+        bunker_reply_free(reply);
+        return;
+    }
+
+    /* Transfer the sink ref to this frame, not the callback: the adapter's
+     * asynchronous work (if any) holds its own ref. */
+    NostrNip46ReplySink *sink = reply->sink;
+    reply->sink = NULL;
+    if (nostr_nip46_reply_sink_deliver(sink, json, reply->cancel, stream_reply_done, reply))
+        bunker_reply_free(reply);
+    nostr_nip46_reply_sink_unref(sink);
+}
+
 static void *bunker_reply_worker(void *data) {
     NostrNip46Session *s = data;
     pthread_mutex_lock(&s->bunker_mutex);
@@ -3328,9 +3895,12 @@ static void *bunker_reply_worker(void *data) {
         if (!s->bunker_reply_head) s->bunker_reply_tail = NULL;
         s->bunker_reply_count--;
         pthread_mutex_unlock(&s->bunker_mutex);
-        reply->accepted = !nip46_publish_response(s, reply->client, reply->json, reply->cancel,
-            (const char *const *)reply->relays, reply->n_relays);
-        bunker_reply_free(reply);
+        if (reply->sink) deliver_stream_reply(reply);
+        else {
+            reply->accepted = !nip46_publish_response(s, reply->client, reply->json, reply->cancel,
+                (const char *const *)reply->relays, reply->n_relays);
+            bunker_reply_free(reply);
+        }
         pthread_mutex_lock(&s->bunker_mutex);
     }
     pthread_mutex_unlock(&s->bunker_mutex); return NULL;
@@ -3380,6 +3950,7 @@ struct NostrNip46BunkerRequest {
     unsigned generation;
     NostrNip46Request rpc;
     char *client, *event_id, *relay;
+    NostrNip46ReplySink *sink;
     int64_t created_at;
 };
 
@@ -3440,6 +4011,7 @@ void nostr_nip46_bunker_request_unref(NostrNip46BunkerRequest *r) {
     for (size_t i = 0; r->rpc.params && i < r->rpc.n_params; i++)
         if (r->rpc.params[i]) secure_wipe(r->rpc.params[i], strlen(r->rpc.params[i]));
     nostr_nip46_request_free(&r->rpc); free(r->client); free(r->event_id); free(r->relay);
+    nostr_nip46_reply_sink_unref(r->sink);
     nostr_nip46_session_unref(r->session); free(r);
 }
 const NostrNip46Request *nostr_nip46_bunker_request_rpc(const NostrNip46BunkerRequest *r) { return r ? &r->rpc : NULL; }
@@ -3454,6 +4026,8 @@ int nostr_nip46_bunker_request_complete_full(NostrNip46BunkerRequest *r, const c
     NostrNip46CancelHandle *cancel, NostrNip46PublishNotify notify, void *data) {
     if (!r || (!result && !error)) return -1;
     if (__atomic_exchange_n(&r->completed, 1, __ATOMIC_ACQ_REL)) return -1;
+    if (r->sink && (nostr_nip46_cancel_handle_is_cancelled(cancel) ||
+                    nostr_nip46_reply_sink_is_cancelled(r->sink))) return -1;
     char *json = error ? nostr_nip46_response_build_err(r->rpc.id, error) : nostr_nip46_response_build_ok(r->rpc.id, result);
     if (!json) return -1;
     NostrNip46Session *s = r->session;
@@ -3463,23 +4037,42 @@ int nostr_nip46_bunker_request_complete_full(NostrNip46BunkerRequest *r, const c
         BunkerReply *reply = calloc(1, sizeof(*reply));
         if (reply) {
             reply->client = strdup(r->client); reply->json = json;
-            if (reply->client && !reply_destinations(reply, (const char *const *)&r->relay, r->relay ? 1 : 0)) {
+            if (r->sink) reply->rpc_id = strdup(r->rpc.id);
+            if (reply->client && (r->sink ? reply->rpc_id != NULL :
+                !reply_destinations(reply, (const char *const *)&r->relay, r->relay ? 1 : 0))) {
+                reply->sink = nostr_nip46_reply_sink_ref(r->sink);
+                if (r->sink) {
+                    reply->session = nostr_nip46_session_ref(s);
+                    reply->generation = r->generation;
+                }
                 reply->cancel = nostr_nip46_cancel_handle_ref(cancel);
                 reply->notify = notify; reply->notify_data = data;
                 if (s->bunker_reply_tail) s->bunker_reply_tail->next = reply; else s->bunker_reply_head = reply;
                 s->bunker_reply_tail = reply; s->bunker_reply_count++; json = NULL; rc = 0;
                 pthread_cond_signal(&s->bunker_reply_cond);
-            } else { reply->json = NULL; free(reply->client); for (size_t i = 0; i < reply->n_relays; i++) free(reply->relays[i]); free(reply->relays); free(reply); }
+            } else { reply->json = NULL; bunker_reply_free(reply); }
         }
     }
     pthread_mutex_unlock(&s->bunker_mutex);
     if (json) { secure_wipe(json, strlen(json)); free(json); }
     return rc;
 }
-static int bunker_dispatch_deferred(NostrNip46Session *s, const char *client, const char *cipher, const char *event_id, int64_t created_at, const char *relay) {
-    if (!s || !s->request_handler || !is_valid_pubkey_hex_relaxed(client) || strlen(cipher) > 262144) return -1;
+static int bunker_dispatch_deferred(NostrNip46Session *s, const char *client, const char *cipher,
+    const char *event_id, int64_t created_at, const char *relay, NostrNip46ReplySink *sink) {
+    if (!s || !cipher || !is_valid_pubkey_hex_relaxed(client) || strlen(cipher) > 262144) return -1;
+    const int wire = sink || relay;
+    pthread_mutex_lock(&s->bunker_mutex);
+    const int listening = s->listening;
+    const unsigned generation = s->bunker_generation;
+    NostrNip46RequestHandler handler = s->request_handler;
+    void *handler_data = s->request_handler_data;
+    pthread_mutex_unlock(&s->bunker_mutex);
+    if (wire && !listening) return NOSTR_NIP46_INGRESS_STOPPED;
+    if (!handler || (sink && nostr_nip46_reply_sink_is_cancelled(sink))) return -1;
+
     char *plain = NULL;
-    if (nostr_nip46_transport_decrypt(s, client, cipher, &plain) || !plain) return -1;
+    NostrNip46TransportMode mode = sink ? NOSTR_NIP46_TRANSPORT_NIP44_V2 : s->transport_mode;
+    if (nip46_transport_decrypt_mode(s, mode, client, cipher, &plain) || !plain) return -1;
     NostrNip46BunkerRequest *r = calloc(1, sizeof(*r));
     if (!r) { secure_wipe(plain, strlen(plain)); free(plain); return -1; }
     r->refs = 1;
@@ -3488,17 +4081,43 @@ static int bunker_dispatch_deferred(NostrNip46Session *s, const char *client, co
     if (rc < 0) {
         nostr_nip46_request_free(&r->rpc); free(r); return -1;
     }
-    r->session = nostr_nip46_session_ref(s); r->generation = s->bunker_generation;
+    r->session = nostr_nip46_session_ref(s); r->generation = generation;
+    r->sink = nostr_nip46_reply_sink_ref(sink);
     r->client = strdup(client); r->event_id = event_id ? strdup(event_id) : NULL;
     r->created_at = created_at; r->relay = relay ? strdup(relay) : NULL;
     if (!r->client || (event_id && !r->event_id) || (relay && !r->relay)) {
         nostr_nip46_bunker_request_unref(r);
         return -1;
     }
-    if (!rc) s->request_handler(r, s->request_handler_data);
+    pthread_mutex_lock(&s->bunker_mutex);
+    const int live = !wire || (s->listening && s->bunker_generation == generation);
+    pthread_mutex_unlock(&s->bunker_mutex);
+    if (!live || (sink && nostr_nip46_reply_sink_is_cancelled(sink))) {
+        nostr_nip46_bunker_request_unref(r);
+        return live ? NOSTR_NIP46_INGRESS_REJECTED : NOSTR_NIP46_INGRESS_STOPPED;
+    }
+    if (!rc) handler(r, handler_data);
     else rc = nostr_nip46_bunker_request_complete(r, NULL, "invalid_params");
     nostr_nip46_bunker_request_unref(r);
     return rc < 0 ? -1 : 1; /* never enter the legacy ACL/crypto dispatcher */
+}
+
+NostrNip46IngressResult nostr_nip46_bunker_ingest_event(NostrNip46Session *s,
+    const char *bytes, size_t len, NostrNip46ReplySink *sink) {
+    if (!s || !sink) return NOSTR_NIP46_INGRESS_REJECTED;
+    if (!s->listening) return NOSTR_NIP46_INGRESS_STOPPED;
+    NostrEvent *ev;
+    if (nostr_nip46_event_verify(bytes, len, &ev) != NOSTR_NIP46_EVENT_VERIFIED)
+        return NOSTR_NIP46_INGRESS_REJECTED;
+    NostrNip46IngressResult rc = NOSTR_NIP46_INGRESS_REJECTED;
+    const char *author = nostr_event_get_pubkey(ev);
+    if (nostr_nip46_event_matches_recipient(ev, s->bunker_pubkey_hex) &&
+        strcmp(author, s->bunker_pubkey_hex)) {
+        rc = bunker_dispatch_deferred(s, author, nostr_event_get_content(ev), ev->id,
+                                     nostr_event_get_created_at(ev), NULL, sink);
+    }
+    nostr_event_free(ev);
+    return rc;
 }
 
 int nostr_nip46_bunker_reply(NostrNip46Session *s, const NostrNip46Request *req, const char *result_or_json, const char *error_or_null) {
@@ -3542,7 +4161,7 @@ int nostr_nip46_bunker_handle_cipher(NostrNip46Session *s,
     if (!s || !client_pubkey_hex || !ciphertext || !out_cipher_reply) return -1;
     *out_cipher_reply = NULL;
     if (s->request_handler)
-        return bunker_dispatch_deferred(s, client_pubkey_hex, ciphertext, NULL, (int64_t)time(NULL), NULL);
+        return bunker_dispatch_deferred(s, client_pubkey_hex, ciphertext, NULL, (int64_t)time(NULL), NULL, NULL);
     if (!s->secret) return -1; /* legacy account secret */
 
     /* Store client pubkey for response routing (used by bunker_reply if transport is active) */
@@ -3816,7 +4435,8 @@ int nostr_nip46_session_set_transport_mode(
         !nostr_nip04_legacy_decrypt_enabled()) {
         return -1;
     }
-    if (s->client_pool_started || s->listening) return -1;
+    if (s->client_pool_started || s->listening ||
+        (s->exchange_ops.exchange && mode != NOSTR_NIP46_TRANSPORT_NIP44_V2)) return -1;
     s->transport_mode = mode;
     return 0;
 }
@@ -4057,7 +4677,7 @@ static int nip46_try_deliver_unsolicited_connect(NostrNip46Session *s,
 int nostr_nip46_client_test_ingest_plaintext(NostrNip46Session *s,
                                              const char *sender_pubkey_hex,
                                              const char *plaintext_json) {
-    if (!s || !sender_pubkey_hex || !plaintext_json) return -1;
+    if (!s || !sender_pubkey_hex || !plaintext_json || s->exchange_ops.exchange) return -1;
     if (!nostr_json_is_valid(plaintext_json)) return -1;
 
     /* First: extract id and try pending-request delivery (same order as the
@@ -4097,6 +4717,7 @@ int nostr_nip46_client_new_qr_session(NostrNip46Session *s,
                                       char **out_uri) {
     if (!s || !relays || !n_relays || !out_uri) return -1;
     *out_uri = NULL;
+    if (s->exchange_ops.exchange) return -1;
 
     /* 1) Ephemeral client keypair. */
     char *priv_hex = nostr_key_generate_private();
@@ -4181,6 +4802,7 @@ int nostr_nip46_client_await_connect(NostrNip46Session *s,
     if (!s || !expected_secret || !*expected_secret || !out_signer_pubkey_hex)
         return -1;
     *out_signer_pubkey_hex = NULL;
+    if (s->exchange_ops.exchange) return -1;
 
     /* Arm the waiter. Refuse a second concurrent wait: the design mints
      * a fresh URI + waiter per attempt and the previous waiter must be

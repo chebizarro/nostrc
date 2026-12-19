@@ -3,6 +3,12 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
 
 #define URI_MAX 16384u
 #define RELAY_MAX 16u
@@ -133,6 +139,145 @@ static int add_relay(char ***items, size_t *n, const char *encoded) {
     (*items)[(*n)++] = relay;
     (*items)[*n] = NULL;
     return 0;
+}
+
+enum LinkKey { LINK_OTHER, LINK_NODE, LINK_PORT, LINK_ADDR, LINK_SECRET };
+
+static enum LinkKey link_key(const char *raw, size_t n) {
+    char key[10];
+    size_t j = 0;
+    for (size_t i = 0; i < n; i++) {
+        int c = (unsigned char)raw[i];
+        if (c == '%') {
+            if (n - i < 3) return LINK_OTHER;
+            int hi = hexval(raw[++i]), lo = hexval(raw[++i]);
+            if (hi < 0 || lo < 0) return LINK_OTHER;
+            c = hi * 16 + lo;
+        }
+        if (!c || j == sizeof(key) - 1) return LINK_OTHER;
+        key[j++] = (char)tolower(c);
+    }
+    key[j] = 0;
+    if (!strcmp(key, "fips")) return LINK_NODE;
+    if (!strcmp(key, "fips_port")) return LINK_PORT;
+    if (!strcmp(key, "fips_addr")) return LINK_ADDR;
+    if (!strcmp(key, "secret")) return LINK_SECRET;
+    return LINK_OTHER;
+}
+
+static uint16_t parse_port(const char *s) {
+    unsigned port = 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9') return 0;
+        port = port * 10 + (unsigned)(*s - '0');
+        if (port > UINT16_MAX) return 0;
+    }
+    return (uint16_t)port;
+}
+
+static int valid_link_addr(const char *s) {
+    char ip[INET6_ADDRSTRLEN];
+    unsigned char bytes[16];
+    const int v6 = *s == '[';
+    const char *start = s + v6;
+    const char *end = strchr(start, v6 ? ']' : ':');
+    if (!end || end == start || (size_t)(end - start) >= sizeof(ip) ||
+        (v6 && end[1] != ':') || !parse_port(end + 1 + v6)) return 0;
+    memcpy(ip, start, (size_t)(end - start));
+    ip[end - start] = 0;
+    if (strchr(ip, '%') || inet_pton(v6 ? AF_INET6 : AF_INET, ip, bytes) != 1) return 0;
+    if (v6) return (bytes[0] & 0xfe) == 0xfc;
+    for (const char *p = ip; *p; p++)
+        if ((p == ip || p[-1] == '.') && p[0] == '0' && p[1] >= '0' && p[1] <= '9') return 0;
+    return bytes[0] == 10 || (bytes[0] == 172 && (bytes[1] & 0xf0) == 16) ||
+           (bytes[0] == 192 && bytes[1] == 168) ||
+           (bytes[0] == 100 && (bytes[1] & 0xc0) == 64);
+}
+
+static int valid_link_node(const char *s) {
+    /* The pinned link contract is syntactic. The dialer interprets and
+     * validates the actual node identity before opening a connection. */
+    return strlen(s) == 63 && !strncmp(s, "npub1", 5) &&
+        strspn(s + 5, "qpzry9x8gf2tvdw0s3jn54khce6mua7l") == 58;
+}
+
+void nostr_nip46_uri_fips_link_clear(NostrNip46FipsLink *link) {
+    if (!link) return;
+    for (size_t i = 0; i < link->n_addrs; i++) free(link->addrs[i]);
+    wipe_free(&link->secret);
+    memset(link, 0, sizeof(*link));
+}
+
+NostrNip46FipsLinkStatus nostr_nip46_uri_parse_fips_link(const char *uri, NostrNip46FipsLink *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (!uri) return NOSTR_NIP46_FIPS_LINK_NOT_FIPS;
+    while (isspace((unsigned char)*uri)) uri++;
+    if (strncmp(uri, "bunker:", 7)) return NOSTR_NIP46_FIPS_LINK_NOT_FIPS;
+    const char *signer = uri + 7;
+    if (!strncmp(signer, "//", 2)) signer += 2;
+    const char *query = strchr(signer, '?');
+    if (!query) return NOSTR_NIP46_FIPS_LINK_NOT_FIPS;
+    const char *end = query + strlen(query);
+    while (end > query && isspace((unsigned char)end[-1])) end--;
+    int bad = (size_t)(end - uri) > URI_MAX || query - signer != 64;
+    NostrNip46FipsLink link = {0};
+    if (!bad) {
+        for (size_t i = 0; i < 64; i++) {
+            int h = hexval(signer[i]);
+            if (h < 0) { bad = 1; break; }
+            link.signer_hex[i] = "0123456789abcdef"[h];
+        }
+    }
+    int has_fips = 0;
+    for (const char *p = query + 1;;) {
+        const char *next = memchr(p, '&', (size_t)(end - p));
+        const char *stop = next ? next : end;
+        const char *eq = memchr(p, '=', (size_t)(stop - p));
+        enum LinkKey key = link_key(p, (size_t)((eq ? eq : stop) - p));
+        has_fips |= key == LINK_NODE || key == LINK_PORT || key == LINK_ADDR;
+        /* Even after a malformed pair, scan subsequent keys for route intent. */
+        if (!bad) {
+            char *raw_key = eq ? strndup(p, (size_t)(eq - p)) : NULL;
+            char *raw_value = eq ? strndup(eq + 1, (size_t)(stop - eq - 1)) : NULL;
+            char *decoded_key = NULL, *value = NULL;
+            bad = !raw_key || !raw_value || decode(raw_key, URI_MAX, &decoded_key) ||
+                  (*raw_value && decode(raw_value, URI_MAX, &value));
+            if (!bad) {
+                switch (key) {
+                case LINK_NODE:
+                    bad = link.endpoint.node_npub[0] || !value || !valid_link_node(value);
+                    if (!bad) memcpy(link.endpoint.node_npub, value, sizeof(link.endpoint.node_npub));
+                    break;
+                case LINK_PORT:
+                    if (link.endpoint.port || !value || !(link.endpoint.port = parse_port(value))) bad = 1;
+                    break;
+                case LINK_ADDR:
+                    bad = !value || link.n_addrs == 4 || !valid_link_addr(value);
+                    if (!bad) { link.addrs[link.n_addrs++] = value; value = NULL; }
+                    break;
+                case LINK_SECRET:
+                    bad = link.secret != NULL;
+                    if (!bad) { link.secret = value ? value : strdup(""); value = NULL; bad = !link.secret; }
+                    break;
+                default: break; /* relay hints and other unknown fields */
+                }
+            }
+            wipe_free(&value);
+            wipe_free(&raw_value);
+            free(decoded_key);
+            free(raw_key);
+        }
+        if (!next) break;
+        p = next + 1;
+    }
+    if (has_fips && !bad && link.endpoint.node_npub[0] && (link.endpoint.port || link.n_addrs)) {
+        if (!link.endpoint.port) link.endpoint.port = 80;
+        if (out) *out = link;
+        else nostr_nip46_uri_fips_link_clear(&link);
+        return NOSTR_NIP46_FIPS_LINK_VALID;
+    }
+    nostr_nip46_uri_fips_link_clear(&link);
+    return has_fips ? NOSTR_NIP46_FIPS_LINK_BROKEN : NOSTR_NIP46_FIPS_LINK_NOT_FIPS;
 }
 
 static int singleton(char **field, int *seen, const char *encoded) {

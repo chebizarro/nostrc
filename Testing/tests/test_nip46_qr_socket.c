@@ -30,6 +30,7 @@
 #include "nostr-json.h"
 
 #include <pthread.h>
+#include <jansson.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -279,6 +280,134 @@ static int test_qr_timeout_over_socket(void) {
     return 0;
 }
 
+/* Real bunker:// RPCs through the same loopback WebSocket fixture. These
+ * assertions are mandatory, unlike the optional post-QR calls in case A. */
+typedef struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    int ready, replies, accepted, waiting, cancelled;
+} RelayRpc;
+
+static void relay_ready(const char *url, const char *state, void *data) {
+    (void)url;
+    RelayRpc *rpc = data;
+    if (strcmp(state, "EOSE")) return;
+    pthread_mutex_lock(&rpc->mutex);
+    rpc->ready = 1;
+    pthread_cond_broadcast(&rpc->cond);
+    pthread_mutex_unlock(&rpc->mutex);
+}
+
+static void relay_reply_done(int accepted, void *data) {
+    RelayRpc *rpc = data;
+    pthread_mutex_lock(&rpc->mutex);
+    rpc->replies++;
+    rpc->accepted += accepted;
+    pthread_cond_broadcast(&rpc->cond);
+    pthread_mutex_unlock(&rpc->mutex);
+}
+
+static void relay_request(NostrNip46BunkerRequest *request, void *data) {
+    RelayRpc *rpc = data;
+    const NostrNip46Request *msg = nostr_nip46_bunker_request_rpc(request);
+    const char *result = NULL, *error = NULL;
+    char *owned_result = NULL;
+    if (!strcmp(msg->method, "connect")) {
+        if (msg->n_params == 3 && !strcmp(msg->params[1], "loopback-token"))
+            result = "\"relay-connect-result\""; /* historical relay compatibility */
+        else error = "denied";
+    } else if (!strcmp(msg->method, "sign_event") && msg->n_params == 1) {
+        char *signed_json = bunker_sign_with_sk(msg->params[0], (void *)SIGNER_SK);
+        json_t *string = signed_json ? json_string(signed_json) : NULL;
+        owned_result = string ? json_dumps(string, JSON_ENCODE_ANY) : NULL;
+        json_decref(string);
+        free(signed_json);
+        result = owned_result;
+        if (!result) error = "cannot sign";
+    } else if (!strcmp(msg->method, "get_public_key")) {
+        /* Signal only after the real WebSocket route admitted the request. */
+        pthread_mutex_lock(&rpc->mutex);
+        rpc->waiting = 1;
+        pthread_cond_broadcast(&rpc->cond);
+        pthread_mutex_unlock(&rpc->mutex);
+        return;
+    } else error = "unknown method";
+    if (nostr_nip46_bunker_request_complete_full(request, result, error, NULL,
+                                                 relay_reply_done, rpc) != 0)
+        relay_reply_done(0, rpc);
+    free(owned_result);
+}
+
+static void relay_call_done(NostrNip46Session *session, const char *result,
+                            const char *error, void *data) {
+    (void)session;
+    RelayRpc *rpc = data;
+    pthread_mutex_lock(&rpc->mutex);
+    rpc->cancelled = !result && error && !strcmp(error, "cancelled") ? 1 : -1;
+    pthread_cond_broadcast(&rpc->cond);
+    pthread_mutex_unlock(&rpc->mutex);
+}
+
+static int test_bunker_rpc_over_socket(void) {
+    const char *relays[] = { g_mock_url };
+    RelayRpc rpc = { .mutex = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
+    NostrNip46Session *bunker = nostr_nip46_bunker_new(NULL);
+    NostrNip46Session *client = nostr_nip46_client_new();
+    OK(bunker && client);
+    OK_EQI(nostr_nip46_client_set_secret(bunker, SIGNER_SK), 0);
+    OK_EQI(nostr_nip46_bunker_set_request_handler(bunker, relay_request, &rpc), 0);
+    OK_EQI(nostr_nip46_bunker_set_relay_handler(bunker, relay_ready, &rpc), 0);
+    OK_EQI(nostr_nip46_bunker_listen(bunker, relays, 1), 0);
+    pthread_mutex_lock(&rpc.mutex);
+    while (!rpc.ready) pthread_cond_wait(&rpc.cond, &rpc.mutex);
+    pthread_mutex_unlock(&rpc.mutex);
+    char *signer = nostr_key_get_public(SIGNER_SK), *uri = NULL;
+    OK(signer);
+    OK_EQI(nostr_nip46_bunker_issue_bunker_uri(bunker, signer, relays, 1, "loopback-token", &uri), 0);
+    OK_EQI(nostr_nip46_client_connect(client, uri, NULL), 0);
+    nostr_nip46_client_set_timeout(client, 5000);
+    char *answer = NULL;
+    OK_EQI(nostr_nip46_client_connect_rpc(client, NULL, NULL, &answer), 0);
+    OK_STR(answer, "relay-connect-result");
+    free(answer);
+    OK_EQI(nostr_nip46_client_connect_rpc(client, "wrong-token", NULL, &answer), -1);
+    OK(answer == NULL);
+    OK_EQI(nostr_nip46_client_sign_event(client,
+        "{\"kind\":1,\"created_at\":1700000000,\"tags\":[],\"content\":\"relay rpc\"}", &answer), 0);
+    NostrEvent *event = nostr_event_new();
+    OK(event && answer && nostr_event_deserialize_signed(event, answer, NULL) == NOSTR_EVENT_VALIDATION_OK);
+    OK(nostr_event_check_signature(event));
+    OK_STR(nostr_event_get_pubkey(event), signer);
+    nostr_event_free(event);
+    free(answer);
+
+    NostrNip46CancelHandle *cancel = nostr_nip46_cancel_handle_new();
+    OK(cancel);
+    NostrNip46RequestOptions opts = { .cancel_handle = cancel };
+    nostr_nip46_client_get_public_key_rpc_async_opts(client, &opts, relay_call_done, &rpc);
+    pthread_mutex_lock(&rpc.mutex);
+    while (!rpc.waiting && !rpc.cancelled) pthread_cond_wait(&rpc.cond, &rpc.mutex);
+    int admitted = rpc.waiting && !rpc.cancelled;
+    pthread_mutex_unlock(&rpc.mutex);
+    OK(admitted);
+    nostr_nip46_cancel_handle_cancel(cancel);
+    pthread_mutex_lock(&rpc.mutex);
+    while (!rpc.cancelled) pthread_cond_wait(&rpc.cond, &rpc.mutex);
+    int cancelled = rpc.cancelled;
+    pthread_mutex_unlock(&rpc.mutex);
+    nostr_nip46_cancel_handle_unref(cancel);
+    nostr_nip46_session_free(client);
+    nostr_nip46_session_free(bunker); /* drains the deferred relay OK notifications */
+    free(signer);
+    free(uri);
+    OK_EQI(cancelled, 1);
+    OK_EQI(rpc.replies, 3);
+    OK_EQI(rpc.accepted, 3);
+    pthread_cond_destroy(&rpc.cond);
+    pthread_mutex_destroy(&rpc.mutex);
+    return 0;
+}
+
 int main(void) {
     /* One mock relay for the whole suite. */
     g_mock = nostr_mock_server_new(NULL);
@@ -327,6 +456,7 @@ int main(void) {
     RUN(test_qr_handshake_over_socket);
     RUN(test_qr_wrong_secret_over_socket);
     RUN(test_qr_timeout_over_socket);
+    RUN(test_bunker_rpc_over_socket);
     printf("\nResults: %d/%d passed\n", passed, total);
     nostr_mock_server_free(g_mock);
     test_socket_cleanup();

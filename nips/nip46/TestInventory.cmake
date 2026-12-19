@@ -3,6 +3,12 @@ if(NOT COMMAND nostrc_add_test_owners)
   return()
 endif()
 
+foreach(test IN ITEMS test_nip46_exchange test_nip46_fips_links)
+  if(TEST "${test}")
+    nostrc_add_test_owners("${test}" OWNER nip46.test_inputs)
+  endif()
+endforeach()
+
 # Exact registration/input relationships retained from the ab5 production audit.
 if(TEST "test_nip46_async_api")
   nostrc_add_test_owners("test_nip46_async_api" OWNER nip46.test_inputs)

@@ -167,6 +167,38 @@ typedef enum {
     NOSTR_NIP46_RPC_ERR_DECRYPT
 } NostrNip46RpcError;
 
+typedef struct NostrNip46CancelHandle NostrNip46CancelHandle;
+typedef int (*NostrNip46ResponseConsumer)(void *data, const char *event_json, size_t len);
+
+typedef struct {
+    /* Synchronous, possibly concurrent across RPCs. Borrow all arguments;
+     * call consume only synchronously and serially for this invocation.
+     * Return OK only after consume returns 1; otherwise return TRANSPORT,
+     * TIMEOUT or PROTOCOL (e.g. the request cannot fit the frame). Never
+     * retry a sent request. The consumer rejects uncorrelated events.
+     * The current attached link grammar supplies a node npub as address.
+     * The per-request cancel handle is always present, including for RPCs
+     * issued without options; clear any installed wake before returning. */
+    NostrNip46RpcError (*exchange)(void *ctx, const char *address, uint16_t port,
+        const char *request_json, size_t len, int64_t deadline_ms,
+        NostrNip46CancelHandle *cancel, const NostrNip46CancelHandle *run_cancel,
+        NostrNip46ResponseConsumer consume, void *consume_data);
+    /* Fence/close/wake the current route, without waiting for exchange calls.
+     * An exchange racing stop must observe run_cancel before opening/sending.
+     * The next start uses a fresh run_cancel and may dial again. */
+    void (*stop)(void *ctx);
+    void (*destroy)(void *ctx);
+} NostrNip46ClientExchangeOps;
+
+/* Install once on a fresh client, before connect; copies ops and owns ctx
+ * only on success. Requires a valid FIPS bunker link, explicit start, and
+ * NIP-44 v2; never selects a relay. Serialize configuration/start/stop/free
+ * on the owner thread (not from exchange, consume or stop hooks). Stop
+ * fences RPCs, wakes and drains exchanges without discarding credentials;
+ * destroy runs once after drain when the last session ref is released. */
+NOSTR_NIP46_API int nostr_nip46_client_set_exchange(NostrNip46Session *,
+    const NostrNip46ClientExchangeOps *, void *ctx);
+
 /* nostrc-8hc9: Extended-error variants of the content-encrypt/decrypt
  * RPCs. Behave identically to the legacy _rpc functions above except
  * that *out_err (when non-NULL) receives the failure class on any
@@ -238,8 +270,9 @@ NOSTR_NIP46_API void nostr_nip46_client_cancel_all(NostrNip46Session *s);
  * NostrNip46CancelHandle is an opaque, thread-safe, refcounted handle that
  * lets a caller cancel a specific in-flight RPC without racing the
  * session-wide cancel_all path. It is safe to hold across threads and to
- * call `_cancel()` from any thread (including a signal handler-adjacent
- * context such as GCancellable::cancelled).
+ * call `_cancel()` from any thread (but not a POSIX signal handler).
+ * Attached reply sinks may synchronously settle on the cancelling thread;
+ * do not hold transport locks when cancelling.
  *
  * A single handle may be attached to at most one active request at a time;
  * cancelling it fires the wake-up on the currently-attached request (if
@@ -250,13 +283,19 @@ NOSTR_NIP46_API void nostr_nip46_client_cancel_all(NostrNip46Session *s);
  * NostrNip46RequestOptions.cancel_handle; when done, call _unref(). The
  * RPC internally takes an extra ref for the duration of the wait.
  */
-typedef struct NostrNip46CancelHandle NostrNip46CancelHandle;
-
 NOSTR_NIP46_API NostrNip46CancelHandle *nostr_nip46_cancel_handle_new(void);
 NOSTR_NIP46_API NostrNip46CancelHandle *nostr_nip46_cancel_handle_ref(NostrNip46CancelHandle *h);
 NOSTR_NIP46_API void nostr_nip46_cancel_handle_unref(NostrNip46CancelHandle *h);
 NOSTR_NIP46_API void nostr_nip46_cancel_handle_cancel(NostrNip46CancelHandle *h);
 NOSTR_NIP46_API int  nostr_nip46_cancel_handle_is_cancelled(const NostrNip46CancelHandle *h);
+
+/* Install the one wake for an active operation, or return -1 if already
+ * cancelled/occupied. wake must only signal readiness (no re-entry into
+ * handle APIs or application callbacks). Clear before releasing wake data;
+ * clear synchronizes with wake. Not for use from a POSIX signal handler. */
+NOSTR_NIP46_API int nostr_nip46_cancel_handle_set_wake(NostrNip46CancelHandle *,
+    void (*wake)(void *), void *data);
+NOSTR_NIP46_API void nostr_nip46_cancel_handle_clear_wake(NostrNip46CancelHandle *);
 
 /* Per-request options carried into the _opts sync/async entrypoints below.
  *   - deadline_ms: absolute deadline on CLOCK_MONOTONIC in milliseconds. 0
