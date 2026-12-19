@@ -1268,10 +1268,12 @@ SignetNip46Admission signet_nip46_server_ingest_event(SignetNip46Server *s,
   SignetNip46Admission admission = SIGNET_NIP46_REJECTED;
   if (nostr_nip46_event_verify(json, len, &ev) == NOSTR_NIP46_EVENT_VERIFIED &&
       nostr_nip46_event_matches_recipient(ev, signer_pubkey)) {
+    char *event_id = nostr_event_get_id(ev);
     (void)signet_nip46_handle_request(s, signer_pubkey, signer_secret,
         nostr_event_get_pubkey(ev), nostr_event_get_content(ev),
-        nostr_event_get_created_at(ev), nostr_event_get_id(ev), now,
+        nostr_event_get_created_at(ev), event_id, now,
         peer_npub, sink, &admission);
+    free(event_id);
   }
   if (ev) nostr_event_free(ev);
   return admission;
