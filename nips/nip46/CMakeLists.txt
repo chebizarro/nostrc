@@ -286,3 +286,5 @@ if(BUILD_TESTING AND UNIX)
     nostrc_describe_test(test_nip46_identity_diagnostic OWNER nip46 TARGETS test_nip46_identity_diagnostic)
   endif()
 endif()
+
+include(cmake/Nip46Fips.cmake)

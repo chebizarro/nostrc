@@ -295,6 +295,7 @@ if (BUILD_RELAYD AND EXISTS ${CMAKE_SOURCE_DIR}/apps/relayd/CMakeLists.txt)
 endif()
 
 # FIPS keeps pure protocol code separate from its runtime/I/O host.
+option(BUILD_NIP46_FIPS "Build the optional NIP-46 FIPS transport codec" OFF)
 option(BUILD_FIPS "Build the FIPS protocol core and host daemon skeletons" ON)
 if(BUILD_FIPS)
   add_subdirectory(libfips-core)
