@@ -497,7 +497,8 @@ static void dispatch(Conn *c, Output *out)
             q->pairing = true;
             if (!c->pairing++) ++s->pending;
         }
-    } else if (q && result != NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED) {
+    } else if (q && result != NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED &&
+               result != NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY) {
         fail = true;
     }
     if (!out->close_after) replay(c);

@@ -294,6 +294,11 @@ static NostrNip46FipsAdmission ingress(const char *json, size_t len, const char 
         OK(pthread_mutex_unlock(&h->mu));
         byte(h->notify_fd, 'H');
         result = content[0] == 'h' ? NOSTR_NIP46_FIPS_ADMITTED_PAIRED : NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED;
+    } else if (ours && !strncmp(content, "reply-only:", 11)) {
+        OK(nostr_nip46_reply_sink_deliver(sink,
+            event(signer_sk, nostr_event_get_pubkey(ev), 24133, content, fixture_wall - 40),
+            NULL, NULL, NULL));
+        result = NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY;
     } else if (ours && !strncmp(content, "proof:", 6)) {
         /* Terminal immediately, but confirms the fixture's paired status. */
         nostr_nip46_reply_sink_cancel(sink);
@@ -791,6 +796,40 @@ static void limits(fips_node *node, uint16_t port, int control, int ack, int not
     close_nicely(&b);
 }
 
+static void reply_only(fips_node *node, uint16_t port, int control, int ack, int notifications)
+{
+    Socket s = dial(node, port);
+    signed_command(&s, client_sk, "reply-only:held", NULL);
+    req(&s, "late-sub", author);
+    char *got = read_text(&s);
+    json_t *msg = door_parse(got, strlen(got));
+    assert(!strcmp(door_string(json_array_get(msg, 0)), "EVENT"));
+    assert(!strcmp(door_string(json_array_get(msg, 1)), "late-sub"));
+    assert(!strcmp(door_string(json_object_get(json_array_get(msg, 2), "content")), "reply-only:held"));
+    json_decref(msg);
+    free(got);
+
+    Socket a = dial(node, port), b = dial(node, port);
+    signed_command(&a, client_sk, "pending:alongside-a", NULL);
+    expect_byte(notifications, 'H');
+    req(&a, "pending-a-fence", other);
+    signed_command(&b, client_sk, "pending:alongside-b", NULL);
+    expect_byte(notifications, 'H');
+    req(&b, "pending-b-fence", other);
+
+    /* All three regular slots are occupied and still within the grace period. */
+    Socket reserved = dial(node, port);
+    signed_command(&reserved, other_sk, "reply-only:reserved", NULL);
+    remote_close(&reserved);
+
+    command(control, ack, 'd');
+    remote_close(&s);
+    req(&a, "pending-a-survived", author);
+    req(&b, "pending-b-survived", author);
+    close_nicely(&a);
+    close_nicely(&b);
+}
+
 static NostrNip46Session *client_session_ex(fips_node *node, uint16_t port, DoorDial dial_fn, void *data)
 {
     char uri[256];
@@ -1025,6 +1064,7 @@ int main(void)
         held(node, port, c[1], a[0], e[0]);
         ping_policy(node, port, c[1], a[0]);
         limits(node, port, c[1], a[0], e[0]);
+        reply_only(node, port, c[1], a[0], e[0]);
         peer_quota(node, real_port);
         real_client(node, real_port, c[1], a[0], e[0]);
         client_validation(node, c[1], a[0]);

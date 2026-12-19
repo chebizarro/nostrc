@@ -18,17 +18,24 @@ typedef struct NostrNip46FipsListener NostrNip46FipsListener;
 typedef enum {
     NOSTR_NIP46_FIPS_NOT_FOR_US = 0, /* Also used for requests not admitted. */
     NOSTR_NIP46_FIPS_ADMITTED_PAIRED,
-    /* An unpaired connect admitted for a pairing decision. Only this result
-     * qualifies for the bounded pending-pairing connection exception. */
-    NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED
+    /* An admitted unpaired connect whose pairing decision is still pending
+     * when ingress returns. Only this result qualifies for the bounded
+     * pending-pairing connection exception. */
+    NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED,
+    /* Addressed to this signer; route the sink reply to matching connections
+     * that proved the author's key, including through the held-reply buffer.
+     * This neither proves a paired client nor uses a pending-pairing slot:
+     * it does not extend the prove deadline or keep a first-event reserved slot. */
+    NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY
 } NostrNip46FipsAdmission;
 
 /* Invoked on a connection worker, concurrently with other workers, after
  * writing OK true. JSON, peer and sink are borrowed for the call. Ref the
  * sink to deliver asynchronously. The verified mesh npub is never the
  * signing principal. The host verifies recipient, checks its own replay and
- * policy, and reports pairing status synchronously; do not wait for approval
- * or synchronously invoke the stopping owner.
+ * policy. Return the final classification if decided synchronously (e.g.
+ * a connect paired inside ingress returns NOSTR_NIP46_FIPS_ADMITTED_PAIRED).
+ * Do not wait for approval or synchronously invoke the stopping owner.
  * Size replies using nostr_nip46_reply_sink_max_event_bytes(). Hosts building
  * their own replies must replace oversized ones with a signed bounded error;
  * the transport has neither the signer key nor the plaintext RPC id. */
