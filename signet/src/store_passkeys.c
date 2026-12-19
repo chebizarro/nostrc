@@ -6,6 +6,7 @@
 #include "signet/store_passkeys.h"
 #include "signet/store.h"
 #include "store_passkeys_schema.h"
+#include "store_sqlite_private.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -647,8 +648,7 @@ int signet_store_passkey_create(SignetStore *store,
     return -1;
   }
 
-  rc = sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", NULL, NULL, NULL);
-  if (rc != SQLITE_OK) {
+  if (signet_sqlite_write_begin(db) != 0) {
     free(ciphertext);
     return -1;
   }
@@ -661,7 +661,7 @@ int signet_store_passkey_create(SignetStore *store,
   sqlite3_stmt *stmt = NULL;
   rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
   if (rc != SQLITE_OK) {
-    sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    (void)signet_sqlite_write_end(db, false);
     free(ciphertext);
     return -1;
   }
@@ -678,7 +678,7 @@ int signet_store_passkey_create(SignetStore *store,
       sqlite3_bind_int64(stmt, 10, credential->created_at) != SQLITE_OK ||
       sqlite3_bind_int64(stmt, 11, credential->created_at) != SQLITE_OK) {
     sqlite3_finalize(stmt);
-    sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    (void)signet_sqlite_write_end(db, false);
     free(ciphertext);
     return -1;
   }
@@ -688,13 +688,11 @@ int signet_store_passkey_create(SignetStore *store,
   free(ciphertext);
 
   if (rc != SQLITE_DONE) {
-    sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    (void)signet_sqlite_write_end(db, false);
     return rc == SQLITE_CONSTRAINT ? 1 : -1;
   }
 
-  rc = sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
-  if (rc != SQLITE_OK) {
-    sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+  if (signet_sqlite_write_end(db, true) != 0) {
     return -1;
   }
 
@@ -954,8 +952,7 @@ int signet_store_passkey_import_container(SignetStore *store,
   signet_passkey_credential_clear(&payload_meta);
 
   int64_t ts = now > 0 ? now : (pe.created_at > 0 ? pe.created_at : 0);
-  rc = sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", NULL, NULL, NULL);
-  if (rc != SQLITE_OK) {
+  if (signet_sqlite_write_begin(db) != 0) {
     parsed_export_clear(&pe);
     return -1;
   }
@@ -968,7 +965,7 @@ int signet_store_passkey_import_container(SignetStore *store,
   sqlite3_stmt *stmt = NULL;
   rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
   if (rc != SQLITE_OK) {
-    sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    (void)signet_sqlite_write_end(db, false);
     parsed_export_clear(&pe);
     return -1;
   }
@@ -985,7 +982,7 @@ int signet_store_passkey_import_container(SignetStore *store,
       sqlite3_bind_int64(stmt, 10, ts) != SQLITE_OK ||
       sqlite3_bind_int64(stmt, 11, ts) != SQLITE_OK) {
     sqlite3_finalize(stmt);
-    sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    (void)signet_sqlite_write_end(db, false);
     parsed_export_clear(&pe);
     return -1;
   }
@@ -993,14 +990,12 @@ int signet_store_passkey_import_container(SignetStore *store,
   rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
   if (rc != SQLITE_DONE) {
-    sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    (void)signet_sqlite_write_end(db, false);
     parsed_export_clear(&pe);
     return rc == SQLITE_CONSTRAINT ? 1 : -1;
   }
 
-  rc = sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
-  if (rc != SQLITE_OK) {
-    sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+  if (signet_sqlite_write_end(db, true) != 0) {
     parsed_export_clear(&pe);
     return -1;
   }

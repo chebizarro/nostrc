@@ -24,6 +24,7 @@
 #include "signet/store.h"
 #include "signet/backend_admission.h"
 #include "store_passkeys_schema.h"
+#include "store_sqlite_private.h"
 #include "store_connect_private.h"
 
 #include <stdlib.h>
@@ -708,6 +709,12 @@ SignetStore *signet_store_open(const SignetStoreConfig *cfg) {
     sodium_munlock(store->dek, SIGNET_DEK_LEN);
     if (store->db) sqlite3_close(store->db);
     free(store);
+    return NULL;
+  }
+
+  if (!sqlite3_db_mutex(store->db)) {
+    g_critical("[signet] the store requires a serialized SQLite connection");
+    signet_store_close(store);
     return NULL;
   }
 
@@ -1727,9 +1734,9 @@ int signet_store_restore_agent_key(SignetStore *store,
                       (provenance && provenance[0]) ? provenance : "restored",
                       -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 5, agent_id, -1, SQLITE_TRANSIENT);
-    rc = sqlite3_step(stmt);
   }
-  int changed = sqlite3_changes(store->db);
+  int changed = 0;
+  if (rc == SQLITE_OK) rc = signet_sqlite_step_changes(stmt, &changed);
   if (stmt) sqlite3_finalize(stmt);
   sodium_memzero(ciphertext, sizeof(ciphertext));
   sodium_memzero(nonce, sizeof(nonce));
@@ -1833,8 +1840,8 @@ int signet_store_delete_agent(SignetStore *store, const char *agent_id) {
   if (rc != SQLITE_OK) return -1;
 
   sqlite3_bind_text(stmt, 1, agent_id, -1, SQLITE_TRANSIENT);
-  rc = sqlite3_step(stmt);
-  int changes = sqlite3_changes(store->db);
+  int changes;
+  rc = signet_sqlite_step_changes(stmt, &changes);
   sqlite3_finalize(stmt);
 
   if (rc != SQLITE_DONE) return -1;
@@ -1969,8 +1976,8 @@ int signet_store_set_agent_pubkey(SignetStore *store,
 
   sqlite3_bind_text(stmt, 1, canonical, -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 2, agent_id, -1, SQLITE_TRANSIENT);
-  rc = sqlite3_step(stmt);
-  int changes = sqlite3_changes(store->db);
+  int changes;
+  rc = signet_sqlite_step_changes(stmt, &changes);
   sqlite3_finalize(stmt);
 
   if (rc != SQLITE_DONE) {
@@ -2152,8 +2159,8 @@ int signet_store_revoke_client(SignetStore *store,
   if (sqlite3_prepare_v2(store->db, sql, -1, &stmt, NULL) != SQLITE_OK) return -1;
   sqlite3_bind_int64(stmt, 1, now);
   sqlite3_bind_text(stmt, 2, canonical, -1, SQLITE_TRANSIENT);
-  int rc = sqlite3_step(stmt);
-  int changes = sqlite3_changes(store->db);
+  int changes;
+  int rc = signet_sqlite_step_changes(stmt, &changes);
   sqlite3_finalize(stmt);
   if (rc != SQLITE_DONE) return -1;
   return (changes > 0) ? 0 : 1; /* 1 = not found or already revoked */
@@ -2171,8 +2178,8 @@ int signet_store_revoke_agent_clients(SignetStore *store,
   if (sqlite3_prepare_v2(store->db, sql, -1, &stmt, NULL) != SQLITE_OK) return -1;
   sqlite3_bind_int64(stmt, 1, now);
   sqlite3_bind_text(stmt, 2, agent_id, -1, SQLITE_TRANSIENT);
-  int rc = sqlite3_step(stmt);
-  int changes = sqlite3_changes(store->db);
+  int changes;
+  int rc = signet_sqlite_step_changes(stmt, &changes);
   sqlite3_finalize(stmt);
   if (rc != SQLITE_DONE) return -1;
   return changes; /* number of bindings revoked (>= 0) */
@@ -2260,8 +2267,7 @@ int signet_store_seed_provisioners(SignetStore *store,
                                    int64_t now) {
   if (!store || !store->open || !store->db || !pubkeys || count == 0)
     return -1;
-  if (sqlite3_exec(store->db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK)
-    return -1;
+  if (signet_sqlite_write_begin(store->db) != 0) return -1;
 
   sqlite3_stmt *check = NULL;
   int rc = sqlite3_prepare_v2(
@@ -2270,11 +2276,7 @@ int signet_store_seed_provisioners(SignetStore *store,
   bool initialized = rc == SQLITE_OK && sqlite3_step(check) == SQLITE_ROW;
   sqlite3_finalize(check);
   if (rc != SQLITE_OK) goto fail;
-  if (initialized) {
-    if (sqlite3_exec(store->db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK)
-      goto fail_no_tx;
-    return 1;
-  }
+  if (initialized) return signet_sqlite_write_end(store->db, true) == 0 ? 1 : -1;
 
   sqlite3_stmt *insert = NULL;
   rc = sqlite3_prepare_v2(
@@ -2310,13 +2312,10 @@ int signet_store_seed_provisioners(SignetStore *store,
   rc = sqlite3_step(mark);
   sqlite3_finalize(mark);
   if (rc != SQLITE_DONE) goto fail;
-  if (sqlite3_exec(store->db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK)
-    goto fail_no_tx;
-  return 0;
+  return signet_sqlite_write_end(store->db, true);
 
 fail:
-  (void)sqlite3_exec(store->db, "ROLLBACK;", NULL, NULL, NULL);
-fail_no_tx:
+  (void)signet_sqlite_write_end(store->db, false);
   return -1;
 }
 
@@ -2417,14 +2416,13 @@ int signet_store_grant_provisioner(SignetStore *store,
   if (!store || !store->open || !store->db ||
       !signet_store_valid_pubkey_hex(pubkey_hex))
     return -1;
-  if (sqlite3_exec(store->db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK)
-    return -1;
+  if (signet_sqlite_write_begin(store->db) != 0) return -1;
   if (signet_store_grant_provisioner_locked(store, pubkey_hex,
                                             actor_pubkey_hex, now) != 0) {
-    (void)sqlite3_exec(store->db, "ROLLBACK;", NULL, NULL, NULL);
+    (void)signet_sqlite_write_end(store->db, false);
     return -1;
   }
-  return sqlite3_exec(store->db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
+  return signet_sqlite_write_end(store->db, true);
 }
 
 int signet_store_revoke_provisioner_ex(SignetStore *store,
@@ -2434,14 +2432,13 @@ int signet_store_revoke_provisioner_ex(SignetStore *store,
   if (!store || !store->open || !store->db ||
       !signet_store_valid_pubkey_hex(pubkey_hex))
     return -1;
-  if (sqlite3_exec(store->db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK)
-    return -1;
+  if (signet_sqlite_write_begin(store->db) != 0) return -1;
   if (signet_store_revoke_provisioner_locked(store, pubkey_hex,
                                              actor_pubkey_hex, now) != 0) {
-    (void)sqlite3_exec(store->db, "ROLLBACK;", NULL, NULL, NULL);
+    (void)signet_sqlite_write_end(store->db, false);
     return -1;
   }
-  return sqlite3_exec(store->db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
+  return signet_sqlite_write_end(store->db, true);
 }
 
 int signet_store_revoke_provisioner(SignetStore *store,
@@ -2464,30 +2461,27 @@ int signet_store_policy_state_is_marked(SignetStore *store, const char *name) {
 int signet_store_policy_state_mark_once(SignetStore *store, const char *name,
                                         int64_t now) {
   if (!store || !store->open || !store->db || !name || !name[0]) return -1;
-  if (sqlite3_exec(store->db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK)
-    return -1;
+  if (signet_sqlite_write_begin(store->db) != 0) return -1;
 
   sqlite3_stmt *check = NULL;
   if (sqlite3_prepare_v2(store->db,
                          "SELECT 1 FROM policy_state WHERE name=?1;",
                          -1, &check, NULL) != SQLITE_OK) {
-    (void)sqlite3_exec(store->db, "ROLLBACK;", NULL, NULL, NULL);
+    (void)signet_sqlite_write_end(store->db, false);
     return -1;
   }
   sqlite3_bind_text(check, 1, name, -1, SQLITE_TRANSIENT);
   bool present = sqlite3_step(check) == SQLITE_ROW;
   sqlite3_finalize(check);
 
-  if (present) {
-    return sqlite3_exec(store->db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK ? 1 : -1;
-  }
+  if (present) return signet_sqlite_write_end(store->db, true) == 0 ? 1 : -1;
 
   sqlite3_stmt *mark = NULL;
   if (sqlite3_prepare_v2(
           store->db,
           "INSERT INTO policy_state(name,initialized_at) VALUES(?1,?2);",
           -1, &mark, NULL) != SQLITE_OK) {
-    (void)sqlite3_exec(store->db, "ROLLBACK;", NULL, NULL, NULL);
+    (void)signet_sqlite_write_end(store->db, false);
     return -1;
   }
   sqlite3_bind_text(mark, 1, name, -1, SQLITE_TRANSIENT);
@@ -2495,10 +2489,10 @@ int signet_store_policy_state_mark_once(SignetStore *store, const char *name,
   int rc = sqlite3_step(mark);
   sqlite3_finalize(mark);
   if (rc != SQLITE_DONE) {
-    (void)sqlite3_exec(store->db, "ROLLBACK;", NULL, NULL, NULL);
+    (void)signet_sqlite_write_end(store->db, false);
     return -1;
   }
-  return sqlite3_exec(store->db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
+  return signet_sqlite_write_end(store->db, true);
 }
 
 int64_t signet_store_provisioner_revoked_at(SignetStore *store,
@@ -2571,8 +2565,7 @@ int signet_store_reconcile_provisioners(SignetStore *store,
     if (!signet_store_valid_pubkey_hex(desired[i])) return -1;
   }
 
-  if (sqlite3_exec(store->db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK)
-    return -1;
+  if (signet_sqlite_write_begin(store->db) != 0) return -1;
 
   /* Snapshot the currently-authorized set so we can compute removals. */
   GHashTable *current = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
@@ -2669,15 +2662,14 @@ int signet_store_reconcile_provisioners(SignetStore *store,
   g_hash_table_destroy(keep);
   g_hash_table_destroy(current);
 
-  if (sqlite3_exec(store->db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK)
-    return -1;
+  if (signet_sqlite_write_end(store->db, true) != 0) return -1;
 
   if (out) *out = stats;
   return 0;
 
 fail:
   if (current) g_hash_table_destroy(current);
-  (void)sqlite3_exec(store->db, "ROLLBACK;", NULL, NULL, NULL);
+  (void)signet_sqlite_write_end(store->db, false);
   return -1;
 }
 
@@ -2754,8 +2746,8 @@ int signet_store_consume_connect_secret(SignetStore *store,
   if (rc != SQLITE_OK) return -1;
 
   sqlite3_bind_text(stmt, 1, agent_id, -1, SQLITE_TRANSIENT);
-  rc = sqlite3_step(stmt);
-  int changes = sqlite3_changes(store->db);
+  int changes;
+  rc = signet_sqlite_step_changes(stmt, &changes);
   sqlite3_finalize(stmt);
 
   if (rc != SQLITE_DONE) return -1;
@@ -3069,21 +3061,11 @@ static bool writer_owner_valid(const char *owner) {
 
 static int writer_begin(SignetStore *store) {
   if (!store || !store->open || !store->db) return -1;
-  sqlite3_mutex_enter(sqlite3_db_mutex(store->db));
-  if (sqlite3_exec(store->db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
-    sqlite3_mutex_leave(sqlite3_db_mutex(store->db));
-    return -1;
-  }
-  return 0;
+  return signet_sqlite_write_begin(store->db);
 }
 
 static int writer_end(SignetStore *store, bool commit) {
-  int rc = sqlite3_exec(store->db, commit ? "COMMIT;" : "ROLLBACK;",
-                        NULL, NULL, NULL);
-  if (rc != SQLITE_OK && commit)
-    (void)sqlite3_exec(store->db, "ROLLBACK;", NULL, NULL, NULL);
-  sqlite3_mutex_leave(sqlite3_db_mutex(store->db));
-  return rc == SQLITE_OK ? 0 : -1;
+  return signet_sqlite_write_end(store->db, commit);
 }
 
 /* 0 = row, 1 = no row, -1 = DB failure. Call with connection mutex held.

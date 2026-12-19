@@ -5,6 +5,7 @@
 
 #include "signet/store_leases.h"
 #include "signet/store.h"
+#include "store_sqlite_private.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -64,8 +65,8 @@ int signet_store_revoke_lease(SignetStore *store,
   sqlite3_bind_int64(stmt, 1, now);
   sqlite3_bind_text(stmt, 2, lease_id, -1, SQLITE_TRANSIENT);
 
-  rc = sqlite3_step(stmt);
-  int changes = sqlite3_changes(db);
+  int changes;
+  rc = signet_sqlite_step_changes(stmt, &changes);
   sqlite3_finalize(stmt);
 
   if (rc != SQLITE_DONE) return -1;
@@ -131,8 +132,8 @@ int signet_store_revoke_agent_leases(SignetStore *store,
   sqlite3_bind_int64(stmt, 1, now);
   sqlite3_bind_text(stmt, 2, agent_id, -1, SQLITE_TRANSIENT);
 
-  rc = sqlite3_step(stmt);
-  int changes = sqlite3_changes(db);
+  int changes;
+  rc = signet_sqlite_step_changes(stmt, &changes);
   sqlite3_finalize(stmt);
 
   return (rc == SQLITE_DONE) ? changes : -1;

@@ -5,6 +5,7 @@
 
 #include "signet/store_tokens.h"
 #include "signet/store.h"
+#include "store_sqlite_private.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -118,8 +119,8 @@ int signet_store_consume_bootstrap_token(SignetStore *store,
   sqlite3_bind_int64(stmt, 1, now);
   sqlite3_bind_text(stmt, 2, token_hash, -1, SQLITE_TRANSIENT);
 
-  rc = sqlite3_step(stmt);
-  int changes = sqlite3_changes(db);
+  int changes;
+  rc = signet_sqlite_step_changes(stmt, &changes);
   sqlite3_finalize(stmt);
 
   if (rc != SQLITE_DONE) return -1;
@@ -142,8 +143,8 @@ int signet_store_bind_bootstrap_token_handoff(SignetStore *store,
   sqlite3_bind_text(stmt, 1, connect_secret, -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 2, token_hash, -1, SQLITE_TRANSIENT);
 
-  rc = sqlite3_step(stmt);
-  int changes = sqlite3_changes(db);
+  int changes;
+  rc = signet_sqlite_step_changes(stmt, &changes);
   sqlite3_finalize(stmt);
 
   if (rc != SQLITE_DONE) return -1;
@@ -160,8 +161,8 @@ int signet_store_cleanup_expired_tokens(SignetStore *store, int64_t cutoff) {
   if (rc != SQLITE_OK) return -1;
 
   sqlite3_bind_int64(stmt, 1, cutoff);
-  rc = sqlite3_step(stmt);
-  int changes = sqlite3_changes(db);
+  int changes;
+  rc = signet_sqlite_step_changes(stmt, &changes);
   sqlite3_finalize(stmt);
 
   return (rc == SQLITE_DONE) ? changes : -1;

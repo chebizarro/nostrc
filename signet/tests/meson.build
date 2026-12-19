@@ -133,6 +133,15 @@ test_replay = executable('test_replay_cache',
   install: false,
 )
 
+test_replay_reload_race = executable('test_replay_reload_race',
+  'test_replay_reload_race.c',
+  link_with: signet_core,
+  include_directories: signet_includes,
+  dependencies: signet_deps + [in_tree_dep],
+  c_args: signet_test_c_args,
+  install: false,
+)
+
 test_policy = executable('test_policy_engine',
   'test_policy_engine.c',
   link_with: signet_core,
@@ -447,6 +456,7 @@ test('capability', test_capability)
 test('relay_pool_ok_lifetime', test_relay_pool_ok_lifetime, timeout: 60,
   env: ['MallocScribble=1', 'MALLOC_PERTURB_=165'])
 test('config_reload', test_config_reload, timeout: 60)
+test('replay_reload_race', test_replay_reload_race, timeout: 30)
 test('signing_crypto', test_signing_crypto)
 test('nostr_auth', test_nostr_auth)
 test('store_lifecycle', test_store_lifecycle)
