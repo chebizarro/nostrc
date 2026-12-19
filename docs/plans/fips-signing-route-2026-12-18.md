@@ -159,7 +159,7 @@ It still carries ordinary signed, NIP-44-encrypted NIP-46 events, so the authori
 
 Replies are delivered as `["EVENT", <sub>, <response event>]`.
 
-**Reply routing: the proof rule.** A response for client key C goes only to connections that have "proved" C, meaning that connection sent a fresh, signature-verified kind 24133 event authored by C. A REQ alone gets nothing. Responses with no proved connection are held for 120 seconds (at most 64) and replayed only to a connection that proves C, so a client that reconnects mid-request still gets its answer. A REQ's `since` is honoured with a 60-second allowance for held answers.
+**Reply routing: the proof rule.** A response for client key C goes only to connections that have "proved" C, meaning that connection sent a fresh, signature-verified kind 24133 event authored by C and the host ingress callback did not return `NOT_FOR_US`. A REQ alone gets nothing. Responses with no proved connection are held for 120 seconds (at most 64) and replayed only to a connection that proves C, so a client that reconnects mid-request still gets its answer. A REQ's `since` is honoured with a 60-second allowance for held answers.
 
 **Event rules**
 
@@ -387,16 +387,16 @@ The door's limits follow Meshign's, which were tuned against real abuse runs, ad
 Connection admission:
 
 - One accept worker and at most **32 connections** per listener, at most **4 per authenticated mesh peer**. Refuse excess before any allocation.
-- **Prove deadline.** A connection that has not, within **10 seconds**, sent a verified request authored by a paired client is closed. One exception, which Meshign does not need because its `connect` pairs at once: a connection whose `connect` request is waiting for a Grotto approval, or for a Signet pairing decision, is kept while that request is pending. At most **2** such pending-pairing connections exist per listener; further ones are closed. This is the earlier unpaired cap in connection form, and it stops approval-pending connections from crowding out paired clients.
+- **Prove deadline.** A connection that has not, within **10 seconds**, sent a verified request authored by a paired client is closed. One exception, which Meshign does not need because its `connect` pairs at once: a connection whose `connect` request is waiting for a Grotto approval, or for a Signet pairing decision, is kept while that request is pending. An accepted write of the pending pairing reply gives the receiving connection and any still-attached source a fresh **10 seconds** for a paired request. At most **2** such pending-pairing connections exist per listener; further ones are closed. This is the earlier unpaired cap in connection form, and it stops approval-pending connections from crowding out paired clients.
 - A new connection cannot be evicted for its first **3 seconds**. When the listener is full, the oldest unproven connection past that grace is closed to admit a newcomer; if every connection is proven or new, the newcomer is refused.
-- **4 reserved slots** beyond the 32 can be held only by a connection whose first event proves a paired client, so a paired client can reconnect through a flood of fresh connections.
-- A listener-wide pre-verification token bucket of **32 burst / 16 events per second** bounds signature-verification work. Over the limit: `OK false`, `rate-limited: too many requests in flight`.
+- **4 reserved slots** beyond the 32 allow paired clients to reconnect through a flood of fresh connections. A reserved connection has **2 seconds from accept**, including HTTP upgrade and any deferred decision, for its first event to establish paired status.
+- The listener-wide pre-verification budget is **32 burst / 16 events per second**, split into **24/12** for paired-classified connections and **8/4** for unproven connections. Each unproven connection is also capped at **4/2** and closes after its third bad signature. Over the limit: `OK false`, `rate-limited: too many requests in flight`.
 - Deployment docs recommend FIPS peer ACLs where the set of client nodes is known.
 
 Per-connection limits:
 
 - At most **20 subscriptions** and **8 requests in flight**.
-- Inbound message cap **512 KiB**; larger gets `NOTICE "invalid: message too large"`. Outbound frames never exceed **131,072 bytes**.
+- Inbound message cap **131,072 bytes**; larger gets `NOTICE "invalid: message too large"`. Outbound frames never exceed **131,072 bytes**.
 - The HTTP upgrade request is capped at 8 KiB and must complete within 5 seconds.
 - Fragmented messages are reassembled only up to the inbound cap. Reject reserved bits, unmasked client frames, and control frames over 125 bytes, per RFC 6455.
 
@@ -404,7 +404,7 @@ Listener-wide limits:
 
 - Held replies: at most **64**, each for at most **120 seconds**, replayed only to a connection that proves the client.
 - A recent-request-id set rejects duplicates with `OK false`, `duplicate: already taken`. It is sized to the skew window and is not the replay defence (section 4.2).
-- Per-listener memory is bounded by connections times the inbound cap, plus held replies times the outbound cap, plus existing downstream quotas.
+- Receive buffers are bounded by connections times the inbound cap; held reply payloads are bounded by the held-reply quota times the outbound cap. JSON parsing and downstream work have their own allocation overhead within these input and request bounds.
 - Existing per-principal gate and replay limits still apply. Rate-limit connection-level diagnostics.
 
 I/O rules:

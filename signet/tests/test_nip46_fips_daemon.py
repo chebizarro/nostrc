@@ -335,6 +335,9 @@ def exercise(daemon, ctl, bridge, root, crypto, env):
             client.subscribe(crypto.ready['operator_pubkey'])
             client.request(nip46(crypto, other, 'wrong-writer', 'sign_event', [signed_input]))
             assert 'denied' in client.response(crypto, other).get('error', '')
+            # A denial must not retain a fresh stream even though the client
+            # is still bound to the agent when the custody fence refuses it.
+            assert client.cmd('recv') == 'eof', 'bound denial earned paired status'
 
             send(intent(crypto, 'revoke', 'agent/revoke-client', {'client_pubkey': author}))
             assert 'result' in receive('operator', 1059)

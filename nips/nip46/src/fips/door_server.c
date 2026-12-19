@@ -20,11 +20,15 @@
 #define WRONG_KIND "blocked: this is a NIP-46 signer, not a relay"
 #define PING_MS 60000
 #define PONG_MS 30000
+#define MAX_OUTSTANDING (CONNECTIONS * 8u + 64u)
+#define PAIRED_RESERVE 32u
+#define BAD_SIGNATURE_LIMIT 3
 
 const DoorLimits door_default_limits = {
     .connections = 32, .reserved = 4, .per_peer = 4, .pairing = 2,
     .subs = SUBSCRIPTIONS, .inflight = 8, .held = 64,
-    .prove_ms = 10000, .grace_ms = 3000, .hold_ms = 120000, .request_ms = 300000
+    .prove_ms = 10000, .reserve_prove_ms = 2000, .grace_ms = 3000,
+    .hold_ms = 120000, .request_ms = 300000
 };
 
 typedef NostrNip46FipsListener Server;
@@ -43,13 +47,17 @@ typedef struct {
     uint64_t generation;
 } Sub;
 
+/* Thousandths of a token; refill rates are tokens per second. */
+typedef struct { int64_t tokens, updated; } Bucket;
+
 struct Conn {
     Server *server;
     DoorWake wake;
-    unsigned slot, inflight, nproof, pairing;
+    unsigned slot, inflight, nproof, pairing, bad_signatures;
     bool used, closing, ready, reserved, paired, reserved_waiting;
     int fd;
-    int64_t born;
+    int64_t born, prove_until;
+    Bucket unproven;
     char peer[FIPS_NPUB_MAX];
     char proof[SUBSCRIPTIONS][65];
     Sub subs[SUBSCRIPTIONS];
@@ -87,7 +95,7 @@ struct NostrNip46FipsListener {
     Conn conns[CONNECTIONS];
     unsigned workers, pending, cursor, outstanding;
     struct { char id[65]; int64_t until; } recent[RECENT];
-    int64_t tokens, token_time;
+    Bucket paired_budget, unproven_budget;
     uint64_t sequence;
     Request *requests;
 };
@@ -119,7 +127,8 @@ static bool proved(const Conn *c, const char *author)
 static uint32_t matching(const Conn *c, const Request *q, int allowance)
 {
     uint32_t mask = 0;
-    if (!c->used || !c->ready || c->closing || !proved(c, q->author)) return 0;
+    if (!c->used || !c->ready || c->closing || (c->reserved && !c->paired) ||
+        !proved(c, q->author)) return 0;
     for (unsigned i = 0; i < c->server->limits.subs; ++i) {
         const Sub *sub = &c->subs[i];
         if (sub->id[0] && !strcmp(sub->author, q->author) &&
@@ -203,7 +212,7 @@ static int64_t reap(Server *s, Request **retired)
             retire(s, p, retired);
             continue;
         }
-        if (q->reply && !q->accepted && !targets && !q->held) {
+        if (q->reply && !q->dispatching && !q->accepted && !targets && !q->held) {
             q->held = true;
             for (unsigned i = 0; i < CONNECTIONS; ++i) {
                 q->targets[i] = matching(&s->conns[i], q, 60);
@@ -223,6 +232,16 @@ static int64_t reap(Server *s, Request **retired)
         --held;
     }
     return next;
+}
+
+/* A synchronous reply is staged until ingress has returned and the source
+ * can prove its author. Use live matching before falling back to held replay. */
+static void target_reply(Server *s, Request *q)
+{
+    for (unsigned i = 0; i < CONNECTIONS; ++i) {
+        q->targets[i] = matching(&s->conns[i], q, 0);
+        if (q->targets[i]) door_wake_signal(&s->conns[i].wake);
+    }
 }
 
 static int enqueue(void *arg, NostrNip46ReplySink *sink, char *json, size_t len,
@@ -250,10 +269,7 @@ static int enqueue(void *arg, NostrNip46ReplySink *sink, char *json, size_t len,
     q->created = created;
     q->hold_until = now(s) + s->limits.hold_ms;
     q->sequence = ++s->sequence;
-    for (unsigned i = 0; i < CONNECTIONS; ++i) {
-        q->targets[i] = matching(&s->conns[i], q, 0);
-        if (q->targets[i]) door_wake_signal(&s->conns[i].wake);
-    }
+    if (!q->dispatching) target_reply(s, q);
     (void)reap(s, &retired);
     door_wake_signal(&s->wake);
     pthread_mutex_unlock(&g->mu);
@@ -392,18 +408,35 @@ static int subscription(Conn *c, Nip46Ws *ws, Output *out, json_t *msg, bool rem
         json_pack("[s,s,s]", "CLOSED", id, "error: too many subscriptions"));
 }
 
+static void refill(Bucket *b, int64_t t, int64_t rate, int64_t burst)
+{
+    int64_t elapsed = t - b->updated;
+    if (elapsed <= 0) return;
+    b->tokens += (elapsed > 2000 ? 2000 : elapsed) * rate;
+    if (b->tokens > burst) b->tokens = burst;
+    b->updated = t;
+}
+
+/* Check again after verification: concurrent workers can admit requests
+ * while this worker is outside the guard. */
+static bool request_capacity(const Conn *c)
+{
+    const Server *s = c->server;
+    return c->inflight < s->limits.inflight &&
+        s->outstanding < MAX_OUTSTANDING - (c->paired ? 0 : PAIRED_RESERVE);
+}
+
 static bool take_token(Conn *c)
 {
     Server *s = c->server;
-    int64_t t = now(s), elapsed = t - s->token_time;
-    if (elapsed > 0) {
-        s->tokens += (elapsed > 2000 ? 2000 : elapsed) * 16;
-        if (s->tokens > 32000) s->tokens = 32000;
-        s->token_time = t;
-    }
-    if (s->tokens < 1000 || c->inflight >= s->limits.inflight ||
-        s->outstanding >= CONNECTIONS * 8u + 64u) return false;
-    s->tokens -= 1000;
+    if (!request_capacity(c)) return false;
+    int64_t t = now(s);
+    Bucket *global = c->paired ? &s->paired_budget : &s->unproven_budget;
+    refill(global, t, c->paired ? 12 : 4, c->paired ? 24000 : 8000);
+    if (!c->paired) refill(&c->unproven, t, 2, 4000);
+    if (global->tokens < 1000 || (!c->paired && c->unproven.tokens < 1000)) return false;
+    global->tokens -= 1000;
+    if (!c->paired) c->unproven.tokens -= 1000;
     return true;
 }
 
@@ -446,24 +479,22 @@ static int request(Conn *c, Nip46Ws *ws, Output *out, json_t *obj)
     NostrEvent *ev = NULL;
     if (nostr_nip46_event_verify(event, len, &ev) != NOSTR_NIP46_EVENT_VERIFIED) {
         free(event);
+        pthread_mutex_lock(&s->guard->mu);
+        if (!c->paired && ++c->bad_signatures >= BAD_SIGNATURE_LIMIT) out->close_after = true;
+        pthread_mutex_unlock(&s->guard->mu);
         return ok(out, ws, id, BAD_SIGNATURE);
     }
     pthread_mutex_lock(&s->guard->mu);
     const char *reason = NULL;
-    if (s->stopping || c->closing) reason = RATE;
+    if (s->stopping || c->closing || !request_capacity(c)) reason = RATE;
     else if (duplicate(s, id)) reason = "duplicate: already taken";
     else {
         const char *author = nostr_event_get_pubkey(ev);
         const char *cipher = nostr_event_get_content(ev);
-        if (!proved(c, author)) {
-            if (c->nproof == SUBSCRIPTIONS) out->close_after = true;
-            else memcpy(c->proof[c->nproof++], author, 65);
-        }
-        if (!out->close_after || c->reserved) {
-            if (cipher && !strstr(cipher, "?iv=")) {
-                out->ingress = new_request(c, author);
-                if (!out->ingress) reason = RATE;
-            }
+        if (c->nproof == SUBSCRIPTIONS && !proved(c, author)) out->close_after = true;
+        else if (cipher && !strstr(cipher, "?iv=")) {
+            out->ingress = new_request(c, author);
+            if (!out->ingress) reason = RATE;
         }
     }
     pthread_mutex_unlock(&s->guard->mu);
@@ -473,8 +504,18 @@ static int request(Conn *c, Nip46Ws *ws, Output *out, json_t *obj)
     return ok(out, ws, id, reason);
 }
 
+static bool nip01_prefix(const char *p, size_t n)
+{
+    size_t i = 0;
+    while (i < n && p[i] && strchr(" \t\r\n", p[i])) ++i;
+    if (i == n || p[i++] != '[') return false;
+    while (i < n && p[i] && strchr(" \t\r\n", p[i])) ++i;
+    return i < n && p[i] == '"';
+}
+
 static int message(Conn *c, Nip46Ws *ws, Output *out, const void *data, size_t len)
 {
+    if (!nip01_prefix(data, len)) return notice(out, ws, "invalid: not a NIP-01 message");
     json_t *msg = door_parse(data, len);
     const char *verb = door_string(json_array_get(msg, 0));
     int rc;
@@ -535,8 +576,10 @@ void nostr_nip46_fips_classify(NostrNip46ReplySink *sink, NostrNip46FipsAdmissio
         if (q->deferred) {
             Conn *c = q->source;
             c->reserved_waiting = false;
-            if (apply_admission(c, q, admission)) c->closing = true;
-            door_wake_signal(&c->wake);
+            if (apply_admission(c, q, admission)) {
+                c->closing = true;
+                door_wake_signal(&c->wake);
+            } else replay(c);
         }
     }
     pthread_mutex_unlock(&g->mu);
@@ -559,6 +602,10 @@ static void dispatch(Conn *c, Output *out)
     pthread_mutex_lock(&s->guard->mu);
     if (q) {
         q->dispatching = false;
+        if (!alive(c)) {
+            result = NOSTR_NIP46_FIPS_NOT_FOR_US;
+            out->close_after = true;
+        }
         switch (result) {
         case NOSTR_NIP46_FIPS_ADMITTED_DEFERRED:
             q->deferred = true;
@@ -577,9 +624,14 @@ static void dispatch(Conn *c, Output *out)
             if (apply_admission(c, q, result)) out->close_after = true;
             break;
         default:
-            fail = true;
+            fail = q->cancelled = true;
             break;
         }
+        if (!fail && !out->close_after && !proved(c, q->author))
+            memcpy(c->proof[c->nproof++], q->author, sizeof q->author);
+        if (out->close_after) c->closing = true;
+        if (!fail && q->reply) target_reply(s, q);
+        door_wake_signal(&s->wake);
     }
     if (!out->close_after) replay(c);
     pthread_mutex_unlock(&s->guard->mu);
@@ -625,7 +677,7 @@ static int prepare_reply(Conn *c, Nip46Ws *ws, Output *out)
 static bool alive(Conn *c)
 {
     Server *s = c->server;
-    return !s->stopping && !c->closing && (c->paired || c->pairing || now(s) < c->born + s->limits.prove_ms);
+    return !s->stopping && !c->closing && (c->paired || c->pairing || now(s) < c->prove_until);
 }
 
 static bool stale_reply(Conn *c, const Output *out)
@@ -646,8 +698,11 @@ static void *connection(void *arg)
     Output tx = {0}, control = {0};
     bool finishing = false, oversized = false;
     int64_t quiet = now(s) + PING_MS, pong_deadline = INT64_MAX;
-    if (door_set_nonblocking(c->fd) || nip46_ws_new(&ws, c->fd, c->wake.rd, NIP46_WS_SERVER, DOOR_INBOUND) ||
-        nip46_ws_upgrade(ws, NULL, door_until(door_now() + 5000))) goto done;
+    int upgrade_ms = door_wait_ms(now(s), c->prove_until);
+    if (upgrade_ms > 5000) upgrade_ms = 5000;
+    if (!upgrade_ms || door_set_nonblocking(c->fd) ||
+        nip46_ws_new(&ws, c->fd, c->wake.rd, NIP46_WS_SERVER, DOOR_INBOUND) ||
+        nip46_ws_upgrade(ws, NULL, door_until(door_now() + upgrade_ms))) goto done;
     pthread_mutex_lock(&g->mu);
     c->ready = true;
     pthread_mutex_unlock(&g->mu);
@@ -661,7 +716,7 @@ static void *connection(void *arg)
             clear_output(&tx);
             continue;
         }
-        int64_t t = now(s), next = c->paired || c->pairing ? INT64_MAX : c->born + s->limits.prove_ms;
+        int64_t t = now(s), next = c->paired || c->pairing ? INT64_MAX : c->prove_until;
         if (pong_deadline != INT64_MAX && t >= pong_deadline) { pthread_mutex_unlock(&g->mu); break; }
         if (!tx.frame.bytes && control.frame.bytes) {
             tx = control;
@@ -708,9 +763,15 @@ static void *connection(void *arg)
             bool notify = false;
             if (q && !rc) {
                 q->targets[c->slot] &= ~tx.sub_bit;
-                notify = !q->accepted;
-                q->accepted = true;
-                end_pairing(q);
+                if (proved(c, q->author) && !q->accepted) {
+                    notify = q->accepted = true;
+                    if (q->pairing) {
+                        int64_t until = now(s) + s->limits.prove_ms;
+                        if (!c->paired) c->prove_until = until;
+                        if (q->source && !q->source->paired) q->source->prove_until = until;
+                    }
+                    end_pairing(q);
+                }
                 door_wake_signal(&s->wake);
             }
             pthread_mutex_unlock(&g->mu);
@@ -809,7 +870,9 @@ void door_admit_fd(Server *s, int fd, const char *peer)
         }
         if (!free_slot || (reserve && reserved >= s->limits.reserved)) break;
         Conn *c = free_slot;
-        *c = (Conn){.server = s, .slot = (unsigned)(c - s->conns), .fd = fd, .born = t, .reserved = reserve};
+        *c = (Conn){.server = s, .slot = (unsigned)(c - s->conns), .fd = fd, .born = t, .reserved = reserve,
+            .prove_until = t + (reserve ? s->limits.reserve_prove_ms : s->limits.prove_ms),
+            .unproven = {4000, t}};
         if (door_wake_open(&c->wake)) break;
         snprintf(c->peer, sizeof c->peer, "%s", peer);
         c->used = true;
@@ -885,8 +948,9 @@ int door_listener_start(fips_node *node, uint16_t port, NostrNip46FipsIngress in
     s->replacement_fd = -1;
     s->ingress = ingress;
     s->data = data;
-    s->token_time = now(s);
-    s->tokens = 32000;
+    int64_t t = now(s);
+    s->paired_budget = (Bucket){24000, t};
+    s->unproven_budget = (Bucket){8000, t};
     g->server = s;
     atomic_init(&g->refs, 1);
     int rc = pthread_mutex_init(&g->mu, NULL);

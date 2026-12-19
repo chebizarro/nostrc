@@ -1171,11 +1171,13 @@ static bool signet_nip46_handle_request(SignetNip46Server *s,
 
   char *outer = NULL;
   if (rr == SIGNET_REPLAY_OK && (!sink || (parse_ok && req_id && *req_id))) {
+    bool reply_error = err_str != NULL;
     size_t cap = sink ? nostr_nip46_reply_sink_max_event_bytes(sink) : 0;
     outer = signet_nip46_build_reply(remote_signer_secret_key_hex,
         client_pubkey_hex, event_id_hex, now, resp_json);
     if (sink && ((resp_json && strlen(resp_json) > UINT16_MAX) ||
                  (cap && outer && strlen(outer) > cap))) {
+      reply_error = true;
       free(outer);
       char *error = nostr_nip46_response_build_err(req_id, "response too large");
       outer = signet_nip46_build_reply(remote_signer_secret_key_hex,
@@ -1186,7 +1188,7 @@ static bool signet_nip46_handle_request(SignetNip46Server *s,
         outer = NULL;
       }
     }
-    if (admission && (bound == 0 || pairing_admitted))
+    if (admission && !reply_error && (bound == 0 || pairing_admitted))
       *admission = SIGNET_NIP46_PAIRED;
     else if (admission && outer)
       *admission = SIGNET_NIP46_REPLY_ONLY;

@@ -314,7 +314,7 @@ static NostrNip46FipsAdmission ingress(const char *json, size_t len, const char 
         /* Terminal immediately, but confirms the fixture's paired status. */
         nostr_nip46_reply_sink_cancel(sink);
         result = NOSTR_NIP46_FIPS_ADMITTED_PAIRED;
-    } else if (ours) {
+    } else if (ours && strcmp(content, "replay:host-refused")) {
         assert(!strstr(content, "?iv="));
         if (nostr_nip46_bunker_ingest_event(h->bunker, json, len, sink) == NOSTR_NIP46_INGRESS_ADMITTED)
             result = NOSTR_NIP46_FIPS_ADMITTED_PAIRED;
@@ -525,6 +525,7 @@ static void host_run(fips_node *node, int control, int ack, int notify_fd)
     DoorLimits limits = door_default_limits;
     limits.connections = 3;
     limits.reserved = 1;
+    limits.reserve_prove_ms = 750;
     limits.held = 2;
     limits.now = fake_now;
     limits.wall = test_wall;
@@ -572,6 +573,9 @@ static void host_run(fips_node *node, int control, int ack, int notify_fd)
                 nostr_nip46_fips_classify(sink, verb == 'P' ? NOSTR_NIP46_FIPS_ADMITTED_PAIRED :
                     verb == 'U' ? NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED : NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY);
             }
+        } else if (verb == 'm') {
+            atomic_fetch_add(&h.clock, limits.reserve_prove_ms);
+            door_listener_wake(h.door);
         } else if (verb == 't' || verb == 'g' || verb == 'e' || verb == 'd' || verb == 'i' || verb == 'o') {
             atomic_fetch_add(&h.clock, verb == 't' ? 2000 : verb == 'g' ? 3100 :
                 verb == 'd' ? 10000 : verb == 'i' ? 60000 : verb == 'o' ? 30000 : 120000);
@@ -685,8 +689,19 @@ static void transcript(fips_node *node, uint16_t port)
     expect(&s, "[\"CLOSED\",\"extra\",\"error: too many subscriptions\"]");
     send_text(&s, "[\"CLOSE\",\"kit\"]");
     req(&s, "extra", author);
-    const uint8_t oversized[] = {0x81, 0xff, 0, 0, 0, 0, 0, 8, 0, 1, 1, 2, 3, 4};
-    io(s.fd, (void *)oversized, sizeof oversized, true);
+    /* Exact cap is accepted. The next header declares one byte over and
+     * carries no payload; the receiver must reject without waiting for it. */
+    uint8_t header[] = {0x81, 0xff, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0};
+    char *at_cap = malloc(131072);
+    assert(at_cap);
+    memset(at_cap, ' ', 131072);
+    memcpy(at_cap, "[\"COUNT\"]", 9);
+    io(s.fd, header, sizeof header, true);
+    io(s.fd, at_cap, 131072, true);
+    free(at_cap);
+    expect(&s, "[\"NOTICE\",\"unsupported: COUNT\"]");
+    header[9] = 1;
+    io(s.fd, header, sizeof header, true);
     expect(&s, "[\"NOTICE\",\"invalid: message too large\"]");
     remote_close(&s);
 }
@@ -712,7 +727,20 @@ static void held(fips_node *node, uint16_t port, int control, int ack, int notif
     Socket second = dial(node, port);
     req(&second, "replay", author);
     command(control, ack, 'p');
-    signed_command(&second, other_sk, "proof:other", NULL);
+    char *foreign = event(client_sk, other, 24133, "foreign-proof", fixture_wall);
+    send_event(&second, "EVENT", foreign);
+    expect_ok(&second, foreign, NULL);
+    free(foreign);
+    signed_command(&second, client_sk, "replay:host-refused", NULL);
+    /* A later reply for a different, admitted key fences earlier delivery.
+     * The held reply must not have been targeted by either refused EVENT. */
+    req(&second, "other", other);
+    signed_command(&second, other_sk, "reply-only:proof-fence", NULL);
+    char *fence = read_text(&second);
+    json_t *fenced = door_parse(fence, strlen(fence));
+    assert(!strcmp(door_string(json_array_get(fenced, 1)), "other"));
+    json_decref(fenced);
+    free(fence);
     signed_command(&second, client_sk, "proof:reconnect", NULL);
     char *reply = raw_reply(), *got = read_text(&second);
     json_t *msg = door_parse(got, strlen(got)), *expected = door_parse(reply, strlen(reply));
@@ -779,14 +807,71 @@ static void ping_policy(fips_node *node, uint16_t port, int control, int ack)
     remote_close(&s);
 }
 
+static void pairing_handoff(fips_node *node, uint16_t port, int control, int ack, int notifications)
+{
+    command(control, ack, 't');
+    Socket source = dial(node, port), target = dial(node, port);
+    signed_command(&source, client_sk, "pending:handoff", NULL);
+    expect_byte(notifications, 'H');
+    /* Only the other connection can deliver the reply. Its write releases
+     * the source's hold, which must start a fresh window there as well. */
+    req(&source, "pending-fence", other);
+    req(&target, "handoff", author);
+    signed_command(&target, client_sk, "proof:handoff", NULL);
+    req(&target, "handoff-fence", other);
+    command(control, ack, 'd');
+    command(control, ack, 'p');
+    char *frame = read_text(&target);
+    json_t *msg = door_parse(frame, strlen(frame));
+    assert(!strcmp(door_string(json_array_get(msg, 1)), "handoff"));
+    json_decref(msg);
+    free(frame);
+    expect_byte(notifications, 'Y');
+    signed_command(&source, client_sk, "proof:after-handoff", NULL);
+    req(&source, "source-still-live", author);
+    close_nicely(&source);
+    close_nicely(&target);
+}
+
 static void limits(fips_node *node, uint16_t port, int control, int ack, int notifications)
 {
     command(control, ack, 't');
     Socket s = dial(node, port);
-    for (unsigned i = 0; i < 33; ++i) {
-        char content[32]; snprintf(content, sizeof content, "proof:rate-%u", i);
-        signed_command(&s, client_sk, content, i < 32 ? NULL : "rate-limited: too many requests in flight");
+    signed_command(&s, client_sk, "proof:paired-budget", NULL);
+    req(&s, "paired-budget", author);
+    command(control, ack, 't'); /* Refill the token spent establishing proof. */
+    const char *rate = "rate-limited: too many requests in flight";
+    Socket flood = dial(node, port);
+    /* Valid envelopes intentionally refused by the host never earn paired
+     * status. One connection can spend only four of the eight shared tokens. */
+    for (unsigned i = 0; i < 5; ++i) {
+        char content[32]; snprintf(content, sizeof content, "foreign-budget-%u", i);
+        char *json = event(client_sk, other, 24133, content, fixture_wall);
+        send_event(&flood, "EVENT", json);
+        expect_ok(&flood, json, i < 4 ? NULL : rate);
+        free(json);
     }
+    Socket bad_peer = dial(node, port);
+    char *bad = event(client_sk, signer, 24133, "unproven signature fixture", fixture_wall);
+    char *sig = strstr(bad, "\"sig\":\"");
+    assert(sig); sig[7] = sig[7] == '0' ? '1' : '0';
+    for (unsigned i = 0; i < 3; ++i) {
+        send_event(&bad_peer, "EVENT", bad);
+        expect_ok(&bad_peer, bad, "invalid: bad signature");
+    }
+    remote_close(&bad_peer);
+    bad_peer = dial(node, port);
+    send_event(&bad_peer, "EVENT", bad);
+    expect_ok(&bad_peer, bad, "invalid: bad signature");
+    send_event(&bad_peer, "EVENT", bad);
+    expect_ok(&bad_peer, bad, rate);
+    free(bad);
+    for (unsigned i = 0; i < 25; ++i) {
+        char content[32]; snprintf(content, sizeof content, "proof:rate-%u", i);
+        signed_command(&s, client_sk, content, i < 24 ? NULL : rate);
+    }
+    close_nicely(&flood);
+    close_nicely(&bad_peer);
     close_nicely(&s);
     command(control, ack, 't');
     Socket a = dial(node, port), b = dial(node, port), c = dial(node, port);
@@ -803,6 +888,10 @@ static void limits(fips_node *node, uint16_t port, int control, int ack, int not
     c = dial(node, port);
     req(&c, "unproven", author);
     Socket reserved = dial(node, port);
+    command(control, ack, 'm');
+    remote_close(&reserved); /* Silent reserved slot expired; regular one didn't. */
+    req(&c, "regular-still-live", author);
+    reserved = dial(node, port);
     char *foreign = event(client_sk, other, 24133, "reserved-unpaired", fixture_wall);
     send_event(&reserved, "EVENT", foreign);
     expect_ok(&reserved, foreign, NULL);
@@ -923,7 +1012,11 @@ static void deferred_admission(fips_node *node, uint16_t port, int control, int 
     req(&a, "pending-a", other);
     req(&b, "still-pending-b", other);
     deferred_reply(&a, control, ack, notifications, 2);
-    remote_close(&a);
+    /* The old prove window already elapsed while waiting for approval. The
+     * first request sent after the ack must be able to mark this stream. */
+    signed_command(&a, client_sk, "proof:after-slow-pairing", NULL);
+    req(&a, "paired-after-ack", author);
+    close_nicely(&a);
     c = dial(node, port);
     deferred_event(&c, "deferred:pending-next", notifications); /* 5 */
     deferred_action(control, ack, 'U', 5);
@@ -1226,6 +1319,7 @@ int main(void)
         transcript(node, port);
         held(node, port, c[1], a[0], e[0]);
         ping_policy(node, port, c[1], a[0]);
+        pairing_handoff(node, port, c[1], a[0], e[0]);
         limits(node, port, c[1], a[0], e[0]);
         reply_only(node, port, c[1], a[0], e[0]);
         deferred_admission(node, port, c[1], a[0], e[0]);

@@ -20,7 +20,9 @@ typedef enum {
     NOSTR_NIP46_FIPS_ADMITTED_PAIRED,
     /* An admitted unpaired connect whose pairing decision is still pending
      * at classification time. The bounded pending-pairing hold ends when
-     * this request's sink settles (delivered, failed or cancelled). */
+     * this request's sink settles (delivered, failed or cancelled). An accepted
+     * write gives the receiving connection and any still-attached source a
+     * fresh normal prove window if they have not yet established paired status. */
     NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED,
     /* Addressed to this signer; route the sink reply to matching connections
      * that proved the author's key, including through the held-reply buffer.
@@ -28,7 +30,8 @@ typedef enum {
      * it does not extend the prove deadline or keep a first-event reserved slot. */
     NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY,
     /* Reply routing as above, with no paired or pending status until classified.
-     * A reserved first EVENT may wait only within the original prove deadline. */
+     * A reserved stream cannot route replies while its first EVENT awaits a
+     * paired decision, and may wait only within the shorter reserve deadline. */
     NOSTR_NIP46_FIPS_ADMITTED_DEFERRED
 } NostrNip46FipsAdmission;
 
@@ -36,7 +39,9 @@ typedef enum {
  * writing OK true. JSON, peer and sink are borrowed for the call. Ref the
  * sink to deliver asynchronously. The verified mesh npub is never the
  * signing principal. The host verifies recipient, checks its own replay and
- * policy. Return the final classification if decided synchronously (e.g.
+ * policy. A non-NOT_FOR_US return records proof of the event author for
+ * reply routing, including on DEFERRED; proof is not a pairing decision.
+ * Return the final classification if decided synchronously (e.g.
  * a connect paired inside ingress returns NOSTR_NIP46_FIPS_ADMITTED_PAIRED).
  * Do not wait for approval or synchronously invoke the stopping owner.
  * Size replies using nostr_nip46_reply_sink_max_event_bytes(). Hosts building
@@ -60,6 +65,10 @@ void nostr_nip46_fips_classify(NostrNip46ReplySink *sink, NostrNip46FipsAdmissio
  * Attach locally, before configuring or starting a fresh client session.
  * The adapter never stops the node, adds peers, or selects a relay. */
 int nostr_nip46_fips_client_attach(NostrNip46Session *session, fips_node *running_node);
+/* Inbound messages are capped at 131,072 bytes; larger messages receive
+ * NOTICE "invalid: message too large" before close. The normal prove window
+ * is 10 seconds; a reserved connection has 2 seconds from accept, including
+ * upgrade and any deferred classification of its first EVENT. */
 int nostr_nip46_fips_listener_start(fips_node *running_node, uint16_t port,
     NostrNip46FipsIngress ingress, void *user_data, NostrNip46FipsListener **out_listener);
 
@@ -67,7 +76,8 @@ int nostr_nip46_fips_listener_start(fips_node *running_node, uint16_t port,
  * delivery notification. Stop is idempotent and drains ingress before return.
  * Keep user_data alive until then. Retained sinks become terminal and may be
  * released after stop/free. Delivery callbacks run outside transport locks;
- * accepted means fully written, not read by peer. */
+ * accepted means fully written on a connection that proved the reply author
+ * through host ingress, not read by peer. */
 void nostr_nip46_fips_listener_stop(NostrNip46FipsListener *listener);
 void nostr_nip46_fips_listener_free(NostrNip46FipsListener *listener);
 

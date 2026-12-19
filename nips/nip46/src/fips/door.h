@@ -6,7 +6,7 @@
 #include <nostr/nip46/nip46_fips.h>
 #include <stdbool.h>
 
-#define DOOR_INBOUND (512u * 1024u)
+#define DOOR_INBOUND 131072u
 #define DOOR_WRITE_MS 5000
 #define DOOR_EVENT_MAX (NIP46_WS_SERVER_SEND_MAX - DOOR_SUB_MAX * 6u - 16u)
 
@@ -33,7 +33,7 @@ void door_frame_clear(DoorFrame *);
  * be thread-safe. Wake the listener after manually advancing its clock. */
 typedef struct {
     unsigned connections, reserved, per_peer, pairing, subs, inflight, held;
-    int64_t prove_ms, grace_ms, hold_ms, request_ms;
+    int64_t prove_ms, reserve_prove_ms, grace_ms, hold_ms, request_ms;
     int64_t (*now)(void *);
     time_t (*wall)(void *);
     void *clock_data;
