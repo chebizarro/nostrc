@@ -1,5 +1,5 @@
 #include "door.h"
-#include "../core/nip46_reply_sink_internal.h"
+#include "nip46_reply_sink_internal.h"
 
 #include <nostr-event.h>
 #include <errno.h>

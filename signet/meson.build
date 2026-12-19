@@ -355,7 +355,7 @@ if signet_enable_fips
     dependency('threads'),
   ]
   fips_adapter = [static_library('signet_nip46_fips', fips_sources,
-    include_directories: signet_includes,
+    include_directories: signet_includes + [include_directories('../nips/nip46/src/core')],
     dependencies: signet_deps + fips_deps,
     install: false)]
   signetd_cargs += '-DSIGNET_ENABLE_FIPS=1'

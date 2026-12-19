@@ -17,6 +17,7 @@ target_link_libraries(nip46_fips_ws PRIVATE OpenSSL::Crypto)
 set_target_properties(nip46_fips_ws PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 
 add_library(nostr_nip46_fips STATIC src/fips/door.c src/fips/door_client.c src/fips/door_server.c)
+target_include_directories(nostr_nip46_fips PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 target_compile_definitions(nostr_nip46_fips PRIVATE _POSIX_C_SOURCE=200809L
   $<$<PLATFORM_ID:Darwin>:_DARWIN_C_SOURCE>)
 set_target_properties(nostr_nip46_fips PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
