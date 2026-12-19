@@ -431,13 +431,12 @@ Client behaviour:
 |---|---|
 | No route, refused, node stopped, handshake failure, socket closed, write failure, short dial timeout before the RPC deadline | transport error (`NOSTR_NIP46_RPC_ERR_TRANSPORT`) |
 | Overall deadline expiry | timeout |
-| Request too large to send | the existing invalid-argument class, with the byte count and limit in the message |
+| Request too large to send | protocol error (`NOSTR_NIP46_RPC_ERR_PROTOCOL`), rejected before the network is touched. Corrected during W2: the core has no invalid-argument class and none is added. |
 | Inbound frame over 131,072 bytes | connection closed, transport error |
-| Authenticated response fails decryption | decrypt error |
 | Remote method error, or a `connect` answer that is neither `ack` nor the secret | existing remote-error classification |
 | Async cancellation | existing `"cancelled"` behaviour |
 
-- Responses that fail a check are skipped, not errors; the call ends by deadline if no valid response arrives.
+- Responses that fail any check, including decryption, are skipped, not errors; the call ends by deadline if no valid response arrives. (Corrected during W2: an earlier row mapped a failed decryption to a decrypt error, which contradicted section 4.1 and could fail an unrelated call on a shared connection.)
 - No automatic retry of a request, no relay fallback.
 
 Shutdown order: admission fence → close connections, wake and drain their workers → fail held and outstanding deliveries → close listener → stop and destroy the owned node. Daemons use immediate node stop once deliveries are either written or failed. A caller-supplied client node is never stopped by the adapter.
