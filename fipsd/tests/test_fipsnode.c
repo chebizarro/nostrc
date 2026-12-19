@@ -17,9 +17,10 @@
  *         event, checks the peer status, connects by npub and exchanges
  *         1 MiB both ways; the child checks the npub its accept reports. The
  *         child says its listener is up over a loopback TCP connection to
- *         the parent. On Windows too (nostrc-n64iq.11): libgo's completion
- *         port, lwIP, the loopback TCP stream pairs. (The out-of-tree
- *         pkg-config variant is nostrc-n64iq.9.)
+ *         the parent. The pair also rebinds its listener with closed,
+ *         established and half-closed streams on the same port. On Windows too
+ *         (nostrc-n64iq.11): libgo's completion port, lwIP, the loopback TCP
+ *         stream pairs. (The out-of-tree pkg-config variant is nostrc-n64iq.9.)
  *   connect  two nodes in two processes, neither configured with the other
  *         (nostrc-zgxad): the parent dials the child by npub, transport and
  *         address with fips_node_peer_connect over UDP, sees its PEER_UP, finds
@@ -450,24 +451,33 @@ static fips_socket_t ready_listen(char port[16])
     snprintf(port, 16, "%u", (unsigned)ntohs(a.sin_port));
     return l;
 }
-static void ready_signal(const char *port)
+static fips_socket_t ready_signal_open(const char *port)
 {
     fips_socket_t s = (fips_socket_t)socket(AF_INET, SOCK_STREAM, 0);
     CHECK(s != FIPS_INVALID_SOCKET);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
                             .sin_port = htons((uint16_t)atoi(port))};
     CHECK(connect(s, (struct sockaddr *)&a, sizeof a) == 0 && send_all(s, (const uint8_t *)"L", 1) == 0);
-    CLOSE_SOCKET(s);
+    return s;
 }
-static void ready_wait(fips_socket_t l)
+static void ready_signal(const char *port) { CLOSE_SOCKET(ready_signal_open(port)); }
+static fips_socket_t ready_wait_open(fips_socket_t l)
 {
     CHECK(readable(l, WAIT_MS));
     fips_socket_t s = (fips_socket_t)accept(l, NULL, NULL);
     CHECK(s != FIPS_INVALID_SOCKET);
     uint8_t byte = 0;
     CHECK(recv_some(s, &byte, 1) == 1 && byte == 'L');
-    CLOSE_SOCKET(s);
     CLOSE_SOCKET(l);
+    return s;
+}
+static void ready_wait(fips_socket_t l) { CLOSE_SOCKET(ready_wait_open(l)); }
+
+static void send_byte(fips_socket_t fd, uint8_t byte) { CHECK(send_all(fd, &byte, 1) == 0); }
+static void expect_byte(fips_socket_t fd, uint8_t want)
+{
+    uint8_t byte;
+    CHECK(recv_some(fd, &byte, 1) == 1 && byte == want);
 }
 
 /* This executable again, with argv; `keep_out` is closed in the child. */
@@ -517,7 +527,7 @@ static bool child_ok(child_t c)
 }
 #endif
 
-/* The child: dials the parent, accepts one stream, checks its npub, echoes. */
+/* The child: dials the parent, serves the echo, then exercises same-port restarts. */
 static int pair_child(const char *parent_npub, const char *parent_port, const char *ready_port)
 {
     who = "child";
@@ -536,7 +546,7 @@ static int pair_child(const char *parent_npub, const char *parent_port, const ch
     fips_listener *l = NULL;
     OK(fips_stream_listen(n, PAIR_PORT, &l));
     /* The node dialled the parent during start; tell it the listener is up. */
-    ready_signal(ready_port);
+    fips_socket_t sync = ready_signal_open(ready_port);
     fips_peer_status ps;
     OK(fips_node_peer_status(n, parent_npub, &ps));
     CHECK(ps.configured);
@@ -545,13 +555,45 @@ static int pair_child(const char *parent_npub, const char *parent_port, const ch
     OK(fips_stream_accept(l, WAIT_MS, &s, remote, NULL));
     CHECK(!strcmp(remote, parent_npub));
     static uint8_t in[16384];
-    long r;
-    while ((r = recv_some(s, in, sizeof in)) > 0) CHECK(send_all(s, in, (size_t)r) == 0);
-    CHECK(r == 0);
+    for (size_t left = PAIR_BYTES; left;) {
+        long r = recv_some(s, in, left < sizeof in ? left : sizeof in);
+        CHECK(r > 0 && send_all(s, in, (size_t)r) == 0);
+        left -= (size_t)r;
+    }
+    /* The listener side closes first, so it retains TIME_WAIT after peer EOF. */
     shut_wr(s);
-    /* Hold the descriptor until the parent has read the echo and closed. */
     CHECK(recv_some(s, in, 1) == 0);
     CLOSE_SOCKET(s);
+    fips_listener_close(l);
+    OK(fips_stream_listen(n, PAIR_PORT, &l));
+    send_byte(sync, 'C');
+
+    OK(fips_stream_accept(l, WAIT_MS, &s, remote, NULL));
+    CHECK(!strcmp(remote, parent_npub));
+    expect_byte(s, 'a');
+    fips_listener_close(l);
+    OK(fips_stream_listen(n, PAIR_PORT, &l));
+    fips_listener *dup = NULL;
+    CHECK(fips_stream_listen(n, PAIR_PORT, &dup) == EADDRINUSE);
+    /* The established stream remains bidirectional after the rebind. */
+    send_byte(s, 'b');
+    expect_byte(s, 'c');
+    shut_wr(s);
+    expect_byte(sync, 'F'); /* peer saw EOF but still has its write end open */
+    fips_listener_close(l);
+    OK(fips_stream_listen(n, PAIR_PORT, &l));
+    send_byte(sync, 'H');
+
+    fips_socket_t fresh;
+    OK(fips_stream_accept(l, WAIT_MS, &fresh, remote, NULL));
+    CHECK(!strcmp(remote, parent_npub));
+    expect_byte(fresh, 'n');
+    expect_byte(s, 'd'); /* old and new streams still have distinct routing */
+    send_byte(fresh, 'y');
+    CHECK(recv_some(s, in, 1) == 0);
+    CLOSE_SOCKET(s);
+    CLOSE_SOCKET(fresh);
+    CLOSE_SOCKET(sync);
     fips_listener_close(l);
     fips_node_destroy(n);
     puts("libfipsnode pair child: ok");
@@ -607,7 +649,7 @@ static void scenario_pair(const char *self)
     CHECK(st.peers >= 1);
 
     /* Once the child says it listens, a refused connect is a bug: no retry. */
-    ready_wait(ready);
+    fips_socket_t sync = ready_wait_open(ready);
     fips_socket_t s;
     OK(fips_stream_connect(n, peer, PAIR_PORT, WAIT_MS, &s));
     reader rd = {.fd = s};
@@ -618,11 +660,31 @@ static void scenario_pair(const char *self)
         for (size_t i = 0; i < sizeof buf; ++i) buf[i] = pattern(off + i);
         CHECK(send_all(s, buf, sizeof buf) == 0);
     }
-    shut_wr(s);
     CHECK(pthread_join(t, NULL) == 0 && !rd.bad && rd.got == PAIR_BYTES);
+    shut_wr(s);
     OK(fips_node_peer_status(n, peer, &ps));
     CHECK(ps.session_up && ps.route_usable);
     CLOSE_SOCKET(s);
+    expect_byte(sync, 'C');
+
+    OK(fips_stream_connect(n, peer, PAIR_PORT, WAIT_MS, &s));
+    send_byte(s, 'a');
+    expect_byte(s, 'b');
+    send_byte(s, 'c');
+    uint8_t eof;
+    CHECK(recv_some(s, &eof, 1) == 0);
+    send_byte(sync, 'F');
+    expect_byte(sync, 'H');
+
+    fips_socket_t fresh;
+    OK(fips_stream_connect(n, peer, PAIR_PORT, WAIT_MS, &fresh));
+    send_byte(fresh, 'n');
+    send_byte(s, 'd');
+    shut_wr(s);
+    expect_byte(fresh, 'y');
+    CLOSE_SOCKET(fresh);
+    CLOSE_SOCKET(s);
+    CLOSE_SOCKET(sync);
     CHECK(child_ok(child));
     fips_node_destroy(n);
     puts("libfipsnode pair: ok");

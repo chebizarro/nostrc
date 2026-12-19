@@ -997,8 +997,22 @@ static void do_listen(fipsd_ustack *st, ustack_req *r)
     ustack_if *u = r->has_local ? find_if(st, r, &error) : NULL;
     if (r->has_local && !u) { ustack_req_reply(r, error, GOF_INVALID_SOCKET); return; }
     set_ip(&local, u ? u->addr : any);
+    /* SO_REUSEADDR permits replacement alongside accepted and TIME_WAIT PCBs.
+     * lwIP only checks exact listener addresses with reuse enabled, so retain
+     * exclusivity for overlapping wildcard and specific listeners here. */
+    if (r->port) {
+        for (fipsd_ustack_listener *l = st->listeners; l; l = l->next) {
+            if (l->pcb && l->port == r->port &&
+                (ip_addr_isany(&local) || ip_addr_isany(&l->pcb->local_ip) ||
+                 ip_addr_eq(&local, &l->pcb->local_ip))) {
+                ustack_req_reply(r, EADDRINUSE, GOF_INVALID_SOCKET);
+                return;
+            }
+        }
+    }
     struct tcp_pcb *pcb = tcp_new_ip_type(IPADDR_TYPE_V6);
     if (!pcb) { ustack_req_reply(r, ENOMEM, GOF_INVALID_SOCKET); return; }
+    ip_set_option(pcb, SOF_REUSEADDR);
     if (tcp_bind(pcb, &local, r->port) != ERR_OK) { (void)tcp_close(pcb); ustack_req_reply(r, EADDRINUSE, GOF_INVALID_SOCKET); return; }
     struct tcp_pcb *lpcb = tcp_listen(pcb);
     fipsd_ustack_listener *l = lpcb ? calloc(1, sizeof *l) : NULL;

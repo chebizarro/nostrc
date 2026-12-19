@@ -141,6 +141,9 @@ int main(int argc, char **argv)
     fipsd_ustack_listener *lb = fipsd_ustack_listen(st, &b.our, 7000); CHECK(lb && fipsd_ustack_listener_port(lb) == 7000);
     fipsd_ustack_listener *la = fipsd_ustack_listen(st, &a.our, 7001); CHECK(la);
     errno = 0; CHECK(!fipsd_ustack_listen(st, &b.our, 7000) && errno == EADDRINUSE);
+    errno = 0; CHECK(!fipsd_ustack_listen(st, NULL, 7000) && errno == EADDRINUSE);
+    fipsd_ustack_listener *other = fipsd_ustack_listen(st, &a.our, 7000); CHECK(other);
+    fipsd_ustack_listener_close(other);
     session s1 = {st, lb, &a.our, &b.our, 7000, PAYLOAD, 1}, s2 = {st, la, &b.our, &a.our, 7001, PAYLOAD, 2};
     pthread_t t1, t2;
     fipsd_ustack_counters k0 = fipsd_ustack_counters_read(st);
@@ -168,6 +171,7 @@ int main(int argc, char **argv)
 
     /* 2. Many concurrent streams. */
     fipsd_ustack_listener *lm = fipsd_ustack_listen(st, NULL, 7002); CHECK(lm);   /* every pipe */
+    errno = 0; CHECK(!fipsd_ustack_listen(st, &b.our, 7002) && errno == EADDRINUSE);
     session many[STREAMS]; pthread_t tm[STREAMS];
     for (unsigned i = 0; i < STREAMS; ++i) {
         many[i] = (session){st, lm, &a.our, &b.our, 7002, STREAM_BYTES, 100 + i};

@@ -49,6 +49,7 @@
 #define TCP_SND_BUF                 (64 * TCP_MSS)
 #define TCP_SND_QUEUELEN            (4 * TCP_SND_BUF / TCP_MSS)
 #define TCP_LISTEN_BACKLOG          1
+#define SO_REUSE                    1   /* opted in only by userspace TCP listeners */
 /* lwIP's ephemeral ports (49152-65535), seeded from LWIP_RAND, but never at
  * the range's end: tcp_new_port() increments before it compares with the end,
  * so a seed of 0xffff wrapped to port 0, which tcp_bind refused (ERR_BUF: an

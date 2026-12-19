@@ -580,6 +580,11 @@ static void host_run(fips_node *node, int control, int ack, int notify_fd)
             atomic_store(&h.mode, verb - '0');
         } else if (verb == 'r') {
             nostr_nip46_fips_listener_stop(real);
+            nostr_nip46_fips_listener_free(real);
+            real = NULL;
+        } else if (verb == 'z') {
+            assert(!real);
+            OK(nostr_nip46_fips_listener_start(node, real_port, ingress, &h, &real));
         } else if (verb == 'f') {
             fake_serve(node, ack);
         } else if (verb == 'j') {
@@ -1047,6 +1052,17 @@ static void real_client(fips_node *node, uint16_t port, int control, int ack, in
     command(control, ack, 'r');
     nostr_nip46_client_set_timeout(s, WAIT);
     assert(encrypt_rpc(s, "listener-stopped", NULL) == NOSTR_NIP46_RPC_ERR_TRANSPORT);
+    nostr_nip46_client_stop(s);
+    nostr_nip46_session_free(s);
+
+    /* Same port and same running node, with readiness acknowledged on the pipe. */
+    command(control, ack, '0');
+    command(control, ack, 'z');
+    s = client_session(node, port);
+    opts.deadline_ms = door_now() + WAIT;
+    OK(nostr_nip46_client_connect_rpc_opts(s, NULL, NULL, &opts, &result));
+    assert(result && !strcmp(result, "ack"));
+    free(result);
     nostr_nip46_client_stop(s);
     nostr_nip46_session_free(s);
 }
