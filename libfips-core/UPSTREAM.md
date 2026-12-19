@@ -827,8 +827,9 @@ particular, reproduce these bytes and semantics, not merely equivalent APIs:
   signalling (`TraversalOffer`/`TraversalAnswer`, NIP-44 encryption inside a
   NIP-59 gift wrap); **10050** is the NIP-17 inbox relay list. The same
   secp256k1 key is the FIPS identity and the Nostr identity. Follow
-  `docs/reference/nostr-events.md`; do not substitute generic gift-wrap kinds
-  for FIPS's signalling kind.
+  `docs/reference/nostr-events.md`. Kind 21059 is the ephemeral gift wrap
+  that NIP-59 section 4 defines, shared with other applications, not a kind
+  of FIPS's own; do not send signalling in the stored kind 1059.
 - **Addressing:** `fd || SHA-256(xonly_pubkey)[0..15]` gives the 16-byte IPv6
   address in `fd00::/8`; `.fips` names resolve through the daemon's DNS.
   **IPv6 overhead is 77 bytes** (`FIPS_IPV6_OVERHEAD`): 110-byte base
