@@ -14,6 +14,7 @@
 int fips_stream_connect(fips_node *node, const char *npub, uint16_t port, unsigned timeout_ms, fips_socket_t *out)
 {
     if (!node || !npub || !out || !port) return EINVAL;
+    if (!node->assembly) return ENOTSUP;
     fips_peer_identity id;
     if (fips_peer_identity_from_npub(node->secp, npub, strlen(npub), &id) != FIPS_IDENTITY_OK) return EINVAL;
     if (!fipsnode_running_runtime(node)) return ENETDOWN;
@@ -66,6 +67,7 @@ static void listener_free(fips_listener *l)
 int fips_stream_listen(fips_node *node, uint16_t port, fips_listener **out)
 {
     if (!node || !out) return EINVAL;
+    if (!node->assembly) return ENOTSUP;
     fipsd_runtime *rt = fipsnode_running_runtime(node);
     if (!rt) return ENETDOWN;
     fips_listener *l = calloc(1, sizeof *l);

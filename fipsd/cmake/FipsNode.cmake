@@ -23,16 +23,16 @@
 # dependencies at build time.
 include_guard(GLOBAL)
 
-declare_component_version(fipsnode 0 1 0)
+declare_component_version(fipsnode 0 2 0)
 set(fipsnode_SOVERSION 0)
 set(FIPSNODE_EXPORTS
   fips_node_abi_version fips_node_version
   fips_node_config_new fips_node_config_free fips_node_config_set_yaml fips_node_config_set_secret_key
   fips_node_config_set_state_dir fips_node_config_set_log fips_node_config_set_workers
-  fips_node_config_set_stop_bounds
+  fips_node_config_set_stop_bounds fips_node_config_set_lan_report_only
   fips_node_create fips_node_start fips_node_stop fips_node_destroy
   fips_node_status_get fips_node_peer_status fips_node_peer_add fips_node_peer_remove fips_node_peer_connect
-  fips_node_event_fd fips_node_next_event
+  fips_node_event_fd fips_node_next_event fips_node_lan_snapshot
   fips_stream_connect fips_stream_listen fips_listener_port fips_listener_fd fips_stream_accept
   fips_listener_close)
 set(FIPSNODE_SOURCES src/embed/node.c src/embed/status.c src/embed/stream.c src/embed/wake.c)

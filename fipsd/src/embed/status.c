@@ -10,7 +10,9 @@
 
 static GoRefPtr acquire(fips_node *node)
 {
-    fipsd_control_provider p = fipsd_node_handlers_provider(fipsd_assembly_handlers(node->assembly));
+    fipsd_node_handlers *handlers = fipsd_assembly_handlers(node->assembly);
+    if (!handlers) return (GoRefPtr){0};
+    fipsd_control_provider p = fipsd_node_handlers_provider(handlers);
     return p.acquire ? p.acquire(p.user) : (GoRefPtr){0};
 }
 

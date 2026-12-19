@@ -12,6 +12,8 @@
 #include "control/snapshot.h"
 #include "log.h"
 #include "transport/udp/udp.h"
+#include <errno.h>
+#include <nsync.h>
 #include <fips/identity/encoding.h>
 #include <fips/identity/node_addr.h>
 #include <libgo/fiber.h>
@@ -35,11 +37,21 @@
 #define OUT_MAX 16u
 #define NODES_MAX 256u
 
+typedef struct lan_publication {
+    nsync_mu mu;
+    fips_lan_snapshot current, next; /* next belongs to the engine only */
+    void (*changed)(void *);
+    void *user;
+    bool dirty, network_failed;
+} lan_publication;
+
 typedef struct sent_hash { uint64_t hash, at_ms; } sent_hash;
 struct fipsd_mdns_service {
     fipsd_subsystem subsystem;
     GoSwap *configs;
-    fipsd_node *node;
+    const fips_secp *secp;
+    bool report_only;
+    lan_publication *publication;
     fipsd_node_handlers *handlers;
     const fipsd_node_context *ctx;
     const fipsd_transport_registry *transports;
@@ -182,6 +194,36 @@ static size_t iface_slot(const fipsd_mdns_service *s, uint32_t index)
     for (size_t i = 0; i < s->iface_count; ++i) if (s->ifaces[i].index == index) return i;
     return SIZE_MAX;
 }
+/* The engine keys both families' DNS records by adapter so a response
+ * arriving via IPv4 can also resolve a scoped AAAA record on that link. */
+static uint32_t socket_index(const fipsd_mdns_iface_addrs *iface, int family)
+{
+#if defined(_WIN32)
+    if (family == AF_INET6) return iface->ipv6_index;
+#else
+    (void)family;
+#endif
+    return iface->index;
+}
+static bool resolved_socket_addr(const fipsd_mdns_service *s, const fipsd_mdns_scoped_ip *ip,
+                                 uint16_t port, fipsd_mdns_sockaddr *out)
+{
+#if defined(_WIN32)
+    if (ip->ip.width == 16) {
+        size_t slot = iface_slot(s, ip->scope);
+        if (slot == SIZE_MAX || !s->joined[slot][1]) {
+            *out = (fipsd_mdns_sockaddr){.ip = ip->ip, .port = port};
+            return false;
+        }
+        fipsd_mdns_scoped_ip native = *ip;
+        native.scope = fipsd_mdns_ipv6_is_unicast_link_local(ip->ip.bytes) ? s->ifaces[slot].ipv6_index : 0;
+        return fipsd_mdns_socket_addr(&native, port, out);
+    }
+#else
+    (void)s;
+#endif
+    return fipsd_mdns_socket_addr(ip, port, out);
+}
 static void remember_sent(fipsd_mdns_service *s, const uint8_t *buf, size_t len, uint64_t now)
 {
     s->sent[s->sent_at] = (sent_hash){fnv(buf, len), now};
@@ -200,7 +242,7 @@ static void send_multicast(fipsd_mdns_service *s, size_t slot, const uint8_t *bu
     static const uint8_t none[4] = {0};
     remember_sent(s, buf, len, now);
     if (s->joined[slot][0]) (void)s->io.send(s->io.user, a->index, AF_INET, a->v4_count ? a->v4[0] : none, NULL, buf, len);
-    if (s->joined[slot][1]) (void)s->io.send(s->io.user, a->index, AF_INET6, none, NULL, buf, len);
+    if (s->joined[slot][1]) (void)s->io.send(s->io.user, socket_index(a, AF_INET6), AF_INET6, none, NULL, buf, len);
 }
 static void send_outs(fipsd_mdns_service *s, size_t n, uint64_t now)
 {
@@ -213,7 +255,7 @@ static void send_outs(fipsd_mdns_service *s, size_t n, uint64_t now)
         int family = o->dst.ip.width == 4 ? AF_INET : AF_INET6;
         const fipsd_mdns_iface_addrs *a = &s->ifaces[slot];
         remember_sent(s, o->bytes, o->len, now);
-        (void)s->io.send(s->io.user, a->index, family, a->v4_count ? a->v4[0] : none, &o->dst, o->bytes, o->len);
+        (void)s->io.send(s->io.user, socket_index(a, family), family, a->v4_count ? a->v4[0] : none, &o->dst, o->bytes, o->len);
     }
 }
 
@@ -458,7 +500,7 @@ static void on_resolved(fipsd_mdns_service *s, const fipsd_mdns_resolved *r, uin
     for (size_t i = 0; i < r->addr_count; ++i) {
         fipsd_mdns_sockaddr addr; uint32_t ifaces[FIPSD_MDNS_MAX_IFACES];
         size_t nif = fipsd_mdns_arrival_interfaces(&r->addrs[i], ifaces);
-        if (!fipsd_mdns_socket_addr(&r->addrs[i], f.port, &addr)) {
+        if (!resolved_socket_addr(s, &r->addrs[i], f.port, &addr)) {
             FIPSD_DEBUG(MODULE, "lan: skip scope-less IPv6 link-local advert npub=%.*s",
                         (int)fipsd_mdns_short_len(f.npub, f.npub_len), f.npub);
             post_peer(s, FIPSD_MDNS_EVENT_SKIPPED, f.npub, &f, &addr, NULL, 0, "scope-less-link-local", r->fullname);
@@ -482,14 +524,76 @@ static void on_resolved(fipsd_mdns_service *s, const fipsd_mdns_resolved *r, uin
     dial_pending(s, v, now);
     free(v);
 }
+/* Project the existing browser cache, not the dial queue. Rebuild after
+ * changes so a removed endpoint never survives in a truncated/merged row. */
+static void publish_snapshot(fipsd_mdns_service *s)
+{
+    lan_publication *pub = s->publication;
+    if (!pub || !pub->dirty) return;
+    pub->dirty = false;
+    fips_lan_snapshot *next = &pub->next;
+    memset(next, 0, sizeof *next);
+    next->version = FIPS_LAN_SNAPSHOT_VERSION;
+    size_t cursor = 0;
+    while (!pub->network_failed && !onlink_failed(s) &&
+           fipsd_mdns_browser_resolved_at(s->browser, &cursor, s->resolved)) {
+        const fipsd_mdns_resolved *r = s->resolved;
+        fipsd_mdns_advert_fields f;
+        fips_peer_identity identity;
+        char npub[FIPS_NPUB_MAX] = {0};
+        if (fipsd_mdns_check_advert(r, s->npub, s->has_scope ? s->scope : NULL, &f) != FIPSD_MDNS_ADVERT_OK ||
+            fips_peer_identity_from_npub(s->secp, f.npub, f.npub_len, &identity) != FIPS_IDENTITY_OK ||
+            fips_peer_identity_npub(&identity, npub, sizeof npub) != FIPS_IDENTITY_OK) continue;
+        uint32_t j = 0;
+        while (j < next->node_count && strcmp(next->nodes[j].npub, npub)) ++j;
+        if (j >= FIPS_LAN_MAX_NODES) continue;
+        fips_lan_node *row = &next->nodes[j];
+        for (size_t i = 0; i < r->addr_count && row->endpoint_count < FIPS_LAN_MAX_ENDPOINTS; ++i) {
+            fipsd_mdns_sockaddr addr;
+            if (!resolved_socket_addr(s, &r->addrs[i], f.port, &addr)) continue;
+            uint32_t ifaces[FIPSD_MDNS_MAX_IFACES];
+            size_t n = fipsd_mdns_arrival_interfaces(&r->addrs[i], ifaces);
+            bool on_link = false;
+            for (size_t k = 0; k < n && !on_link; ++k) {
+                size_t slot = iface_slot(s, ifaces[k]);
+                on_link = slot != SIZE_MAX && s->joined[slot][addr.ip.width == 16] &&
+                    fipsd_lan_target_on_link(&addr, &ifaces[k], 1, on_link_of(s));
+            }
+            if (!on_link) continue;
+            fips_lan_endpoint ep = {.scope_id = addr.scope_id, .port = addr.port, .address_len = addr.ip.width};
+            memcpy(ep.address, addr.ip.bytes, addr.ip.width);
+            uint32_t k = 0;
+            while (k < row->endpoint_count && memcmp(&row->endpoints[k], &ep, sizeof ep)) ++k;
+            if (k == row->endpoint_count) row->endpoints[row->endpoint_count++] = ep;
+        }
+        if (row->endpoint_count && j == next->node_count) {
+            memcpy(row->npub, npub, sizeof npub);
+            ++next->node_count;
+        }
+    }
+    nsync_mu_lock(&pub->mu);
+    bool changed = next->node_count != pub->current.node_count ||
+        memcmp(next->nodes, pub->current.nodes, sizeof next->nodes) != 0;
+    if (changed) {
+        next->generation = pub->current.generation + 1;
+        pub->current = *next;
+    }
+    nsync_mu_unlock(&pub->mu);
+    if (changed && pub->changed) pub->changed(pub->user);
+}
+
 static void drain_browser(fipsd_mdns_service *s, uint64_t now)
 {
     char name[FIPSD_MDNS_TEXT_MAX];
     while (fipsd_mdns_browser_next_removed(s->browser, name, sizeof name)) {
+        if (s->publication) s->publication->dirty = true;
         FIPSD_DEBUG(MODULE, "lan: service removed fullname=%s", name);
         post_peer(s, FIPSD_MDNS_EVENT_REMOVED, NULL, NULL, NULL, NULL, 0, NULL, name);
     }
-    while (fipsd_mdns_browser_next_resolved(s->browser, s->resolved)) on_resolved(s, s->resolved, now);
+    while (fipsd_mdns_browser_next_resolved(s->browser, s->resolved)) {
+        if (s->publication) s->publication->dirty = true;
+        if (!s->report_only) on_resolved(s, s->resolved, now);
+    }
 }
 static void lan_tick(fipsd_mdns_service *s, uint64_t now)
 {
@@ -533,6 +637,10 @@ static void apply_network(fipsd_mdns_service *s, uint64_t now)
         const fipsd_interface *itf = &snap->interfaces[i];
         if (!itf->up || itf->loopback) continue;
         fipsd_mdns_iface_addrs a = {.index = itf->index};
+#if defined(_WIN32)
+        if (itf->no_multicast) continue;
+        a.ipv6_index = itf->ipv6_index;
+#endif
         for (size_t k = 0; k < snap->address_count; ++k) {
             const fipsd_interface_address *ad = &snap->addresses[k];
             if (ad->index != itf->index) continue;
@@ -542,7 +650,7 @@ static void apply_network(fipsd_mdns_service *s, uint64_t now)
         if (a.v4_count || a.v6_count) next[n++] = a;
     }
     bool next_joined[FIPSD_MDNS_MAX_INTERFACES][2] = {{false}};
-    bool added = false;
+    bool rebrowse = false;
     for (size_t i = 0; i < s->iface_count; ++i) {
         const fipsd_mdns_iface_addrs *old = &s->ifaces[i];
         size_t k = 0;
@@ -550,22 +658,35 @@ static void apply_network(fipsd_mdns_service *s, uint64_t now)
         bool v4_same = k < n && next[k].v4_count && old->v4_count && !memcmp(next[k].v4[0], old->v4[0], 4);
         if (s->joined[i][0] && !v4_same) s->io.leave(s->io.user, old->index, AF_INET, old->v4[0]);
         else if (s->joined[i][0]) next_joined[k][0] = true;
-        if (s->joined[i][1] && (k == n || !next[k].v6_count)) s->io.leave(s->io.user, old->index, AF_INET6, old->v6[0]);
+        uint32_t old_v6 = socket_index(old, AF_INET6);
+        bool v6_same = k < n && next[k].v6_count && socket_index(&next[k], AF_INET6) == old_v6;
+        if (s->joined[i][1] && !v6_same) s->io.leave(s->io.user, old_v6, AF_INET6, old->v6[0]);
         else if (s->joined[i][1]) next_joined[k][1] = true;
         if (k == n) { FIPSD_DEBUG(MODULE, "lan: interface %u left", old->index); fipsd_mdns_browser_forget_interface(s->browser, old->index); }
-        else if (!same_addrs(old, &next[k])) FIPSD_DEBUG(MODULE, "lan: interface %u addresses changed", old->index);
+        else if (!same_addrs(old, &next[k]) || socket_index(&next[k], AF_INET6) != old_v6) {
+            FIPSD_DEBUG(MODULE, "lan: interface %u addresses changed", old->index);
+#if defined(_WIN32)
+            /* A still-up adapter can have moved links. Don't project old
+             * records onto a replacement subnet or IPv6 zone. */
+            fipsd_mdns_browser_forget_interface(s->browser, old->index);
+            rebrowse = true;
+#endif
+        }
     }
     fipsd_mdns_iface_addrs usable[FIPSD_MDNS_MAX_INTERFACES]; size_t nu = 0;
     bool usable_joined[FIPSD_MDNS_MAX_INTERFACES][2];
     for (size_t k = 0; k < n; ++k) {
         bool known = iface_slot(s, next[k].index) != SIZE_MAX;
         if (next[k].v4_count && !next_joined[k][0]) next_joined[k][0] = s->io.join(s->io.user, next[k].index, AF_INET, next[k].v4[0]);
-        if (next[k].v6_count && !next_joined[k][1]) next_joined[k][1] = s->io.join(s->io.user, next[k].index, AF_INET6, next[k].v6[0]);
+        uint32_t v6 = socket_index(&next[k], AF_INET6);
+        if (v6 && next[k].v6_count && !next_joined[k][1])
+            next_joined[k][1] = s->io.join(s->io.user, v6, AF_INET6, next[k].v6[0]);
         if (!next_joined[k][0] && !next_joined[k][1]) {
+            if (known && s->publication) fipsd_mdns_browser_forget_interface(s->browser, next[k].index);
             if (!known) FIPSD_DEBUG(MODULE, "lan: interface %u has no multicast membership; not used", next[k].index);
             continue;
         }
-        if (!known) { added = true; FIPSD_DEBUG(MODULE, "lan: interface %u joined (ipv4=%d ipv6=%d)", next[k].index, next_joined[k][0], next_joined[k][1]); }
+        if (!known) { rebrowse = true; FIPSD_DEBUG(MODULE, "lan: interface %u joined (ipv4=%d ipv6=%d)", next[k].index, next_joined[k][0], next_joined[k][1]); }
         usable[nu] = next[k];
         usable_joined[nu][0] = next_joined[k][0]; usable_joined[nu][1] = next_joined[k][1];
         ++nu;
@@ -575,8 +696,9 @@ static void apply_network(fipsd_mdns_service *s, uint64_t now)
     s->iface_count = nu;
     if (s->have_net) go_refptr_release(&s->net);
     s->net = ref; s->have_net = true; s->net_generation = snap->generation;
-    push_interfaces(s, now);
-    if (added && s->browsing) fipsd_mdns_browser_restart(s->browser, now);
+    if (s->publication) s->publication->dirty = true;
+    if (s->responder) push_interfaces(s, now);
+    if (rebrowse && s->browsing) fipsd_mdns_browser_restart(s->browser, now);
     if (s->lan.count) s->lan_next_ms = now; /* re-judge held candidates against the new links */
 }
 /* On every UDP bind and unbind: the browser starts with the first bound UDP
@@ -624,7 +746,19 @@ static void update_advert(fipsd_mdns_service *s, uint64_t now)
 /* ---- the engine ---------------------------------------------------- */
 static void handle_datagram(fipsd_mdns_service *s, fipsd_mdns_datagram *d, uint64_t now)
 {
-    if (!s->browsing || !d->ifindex || iface_slot(s, d->ifindex) == SIZE_MAX) return;
+    if (!s->browsing || !d->ifindex) return;
+    uint32_t adapter = d->ifindex;
+#if defined(_WIN32)
+    bool v6 = d->src.ip.width == 16;
+    size_t slot = 0;
+    while (slot < s->iface_count &&
+           (!s->joined[slot][v6] || socket_index(&s->ifaces[slot], v6 ? AF_INET6 : AF_INET) != d->ifindex))
+        ++slot;
+    if (slot == s->iface_count) return;
+    adapter = s->ifaces[slot].index;
+#else
+    if (iface_slot(s, adapter) == SIZE_MAX) return;
+#endif
     if (!fipsd_mdns_decode(d->bytes, d->len, s->msg)) return;
     /* RFC 6762 Section 6: a response not from port 5353 is ignored. */
     if (fipsd_mdns_is_response(s->msg) && d->src.port != FIPSD_MDNS_PORT) return;
@@ -633,27 +767,27 @@ static void handle_datagram(fipsd_mdns_service *s, fipsd_mdns_datagram *d, uint6
      * from another node on this host can be byte-identical to ours, and must
      * still be answered. */
     bool own = (fipsd_mdns_is_response(s->msg) || s->msg->nscount) && is_own(s, d->bytes, d->len, now);
-    fipsd_mdns_responder_on_message(s->responder, s->msg, d->ifindex, &d->src, own, now);
+    if (s->responder) fipsd_mdns_responder_on_message(s->responder, s->msg, adapter, &d->src, own, now);
     if (fipsd_mdns_is_response(s->msg)) {
-        fipsd_mdns_browser_ingest(s->browser, s->msg, d->ifindex, now);
+        fipsd_mdns_browser_ingest(s->browser, s->msg, adapter, now);
         drain_browser(s, now);
     }
 }
 static void run_due(fipsd_mdns_service *s, uint64_t now)
 {
-    size_t n = fipsd_mdns_responder_poll(s->responder, now, s->outs, OUT_MAX);
-    send_outs(s, n, now);
+    if (s->responder) send_outs(s, fipsd_mdns_responder_poll(s->responder, now, s->outs, OUT_MAX), now);
     if (!s->browsing) return;
     fipsd_mdns_browser_expire(s->browser, now);
     drain_browser(s, now);
+    publish_snapshot(s);
     uint8_t query[FIPSD_MDNS_MAX_PACKET];
     size_t len = fipsd_mdns_browser_query(s->browser, now, query, sizeof query);
     if (len) for (size_t i = 0; i < s->iface_count; ++i) send_multicast(s, i, query, len, now);
-    if (s->lan_next_ms <= now) lan_tick(s, now);
+    if (!s->report_only && s->lan_next_ms <= now) lan_tick(s, now);
 }
 static uint64_t next_deadline(const fipsd_mdns_service *s)
 {
-    uint64_t at = fipsd_mdns_responder_deadline(s->responder);
+    uint64_t at = s->responder ? fipsd_mdns_responder_deadline(s->responder) : UINT64_MAX;
     if (s->browsing) {
         uint64_t b = fipsd_mdns_browser_deadline(s->browser);
         if (b < at) at = b;
@@ -670,15 +804,20 @@ static void engine(void *arg)
     GoChannel *done = go_context_done(fipsd_runtime_context(s->rt));
     uint64_t now = mono_ms();
     apply_network(s, now);
-    update_advert(s, now);
+    if (s->report_only) {
+        s->browsing = true;
+        fipsd_mdns_browser_restart(s->browser, now);
+        FIPSD_INFO(MODULE, "lan: report-only mDNS browser started");
+    } else update_advert(s, now);
     run_due(s, now);
+    GoChannel *network = s->report_only ? fipsd_netmon_events(s->netmon) : s->netwake;
     for (;;) {
         void *value = NULL, *cancel = NULL;
         GoSelectCase cases[] = {
             {GO_SELECT_RECEIVE, s->stop, NULL, &cancel},
             {GO_SELECT_RECEIVE, done, NULL, &cancel},
             {GO_SELECT_RECEIVE, s->rx, NULL, &value},
-            {GO_SELECT_RECEIVE, s->netwake, NULL, &value},
+            {GO_SELECT_RECEIVE, network, NULL, &value},
             {GO_SELECT_RECEIVE, s->bound, NULL, &value}};
         now = mono_ms();
         uint64_t at = next_deadline(s);
@@ -692,21 +831,34 @@ static void engine(void *arg)
             for (unsigned k = 1; k < FIPSD_MDNS_RX_BATCH && go_channel_try_receive(s->rx, &value) == 0; ++k) { handle_datagram(s, value, now); free(value); }
         } else if (selected == 3) {
             /* The node's netmon events since the last wake, coalesced. */
-            uint32_t kinds = fipsd_netmon_watch_take(s->watch);
+            uint32_t kinds;
+            if (s->report_only) {
+                fipsd_netmon_event *event = value;
+                if (!event) break; /* our monitor has stopped */
+                kinds = 1u << event->kind;
+                free(event);
+            } else kinds = fipsd_netmon_watch_take(s->watch);
             const uint32_t edges = 1u << FIPSD_INTERFACE_UP | 1u << FIPSD_INTERFACE_DOWN | 1u << FIPSD_INTERFACE_ADDR_CHANGE;
-            if ((kinds & edges) || ((kinds & 1u << FIPSD_NETWORK_REFRESH) && !s->have_net)) apply_network(s, now);
-        } else if (selected == 4) update_advert(s, now);
+            const bool refresh = kinds & (1u << FIPSD_NETWORK_REFRESH);
+            if (s->publication) {
+                bool failed = kinds & (1u << FIPSD_NETWORK_READ_FAILED);
+                if ((failed || refresh) && s->publication->network_failed != failed) {
+                    s->publication->network_failed = failed;
+                    s->publication->dirty = true;
+                }
+            }
+            if ((kinds & edges) || (refresh && !s->have_net)) apply_network(s, now);
+        } else if (selected == 4 && !s->report_only) update_advert(s, now);
         run_due(s, now);
     }
     /* Goodbyes for every record (RFC 6762 Section 10.1), then the sockets. */
-    size_t n = fipsd_mdns_responder_goodbye(s->responder, s->outs, OUT_MAX);
-    send_outs(s, n, mono_ms());
+    if (s->responder) send_outs(s, fipsd_mdns_responder_goodbye(s->responder, s->outs, OUT_MAX), mono_ms());
     for (size_t i = 0; i < s->iface_count; ++i) {
         if (s->joined[i][0]) s->io.leave(s->io.user, s->ifaces[i].index, AF_INET, s->ifaces[i].v4[0]);
         if (s->joined[i][1]) s->io.leave(s->io.user, s->ifaces[i].index, AF_INET6, s->ifaces[i].v6[0]);
     }
     s->io.close(s->io.user);
-    fipsd_netmon_watch_remove(s->netmon, s->watch);
+    if (!s->report_only) fipsd_netmon_watch_remove(s->netmon, s->watch);
     s->watch = NULL;
     FIPSD_INFO(MODULE, "lan: mDNS discovery stopped");
 }
@@ -728,42 +880,50 @@ static int start(fipsd_subsystem *subsystem, fipsd_runtime *rt)
     size_t tl = strlen(s->service_type);
     if (tl < 8 || strcmp(s->service_type + tl - 7, ".local.")) {
         FIPSD_WARN(MODULE, "LAN mDNS discovery not started: service type %s must end with .local.", s->service_type);
-        return 0;
+        return s->report_only ? -1 : 0;
     }
-    bool any_udp = false;
-    for (size_t i = 0; i < s->transports->count; ++i) any_udp |= !strcmp(s->transports->items[i]->type, "udp");
-    if (!any_udp) {
-        FIPSD_WARN(MODULE, "LAN mDNS discovery not started: no advertised port, configure a UDP transport");
-        return 0;
-    }
-    fips_xonly_pubkey key = fips_identity_pubkey(fipsd_node_identity(s->ctx));
-    if (fips_encode_npub(&key, s->npub, sizeof s->npub) != FIPS_IDENTITY_OK) { FIPSD_ERROR(MODULE, "cannot encode this node's npub"); return -1; }
-    fipsd_mdns_advert_label(s->npub, s->label, sizeof s->label);
-    fipsd_mdns_txt_entry txt[3]; size_t ntxt = 0;
-    txt[ntxt++] = (fipsd_mdns_txt_entry){FIPSD_MDNS_TXT_NPUB, s->npub};
-    if (s->has_scope && *s->scope) txt[ntxt++] = (fipsd_mdns_txt_entry){FIPSD_MDNS_TXT_SCOPE, s->scope};
-    txt[ntxt++] = (fipsd_mdns_txt_entry){FIPSD_MDNS_TXT_VERSION, FIPSD_MDNS_TXT_PROTOCOL_VERSION};
-    fipsd_mdns_responder_config rc = {.service_type = s->service_type, .label = s->label, .txt = txt, .txt_count = ntxt, .rng = rng};
     uint64_t now = mono_ms();
-    s->responder = fipsd_mdns_responder_create(&rc);
+    if (!s->report_only) {
+        bool any_udp = false;
+        for (size_t i = 0; i < s->transports->count; ++i) any_udp |= !strcmp(s->transports->items[i]->type, "udp");
+        if (!any_udp) {
+            FIPSD_WARN(MODULE, "LAN mDNS discovery not started: no advertised port, configure a UDP transport");
+            return 0;
+        }
+        s->secp = fipsd_node_secp(s->ctx);
+        fips_xonly_pubkey key = fips_identity_pubkey(fipsd_node_identity(s->ctx));
+        if (fips_encode_npub(&key, s->npub, sizeof s->npub) != FIPS_IDENTITY_OK) {
+            FIPSD_ERROR(MODULE, "cannot encode this node's npub"); return -1;
+        }
+        fipsd_mdns_advert_label(s->npub, s->label, sizeof s->label);
+        fipsd_mdns_txt_entry txt[3]; size_t ntxt = 0;
+        txt[ntxt++] = (fipsd_mdns_txt_entry){FIPSD_MDNS_TXT_NPUB, s->npub};
+        if (s->has_scope && *s->scope) txt[ntxt++] = (fipsd_mdns_txt_entry){FIPSD_MDNS_TXT_SCOPE, s->scope};
+        txt[ntxt++] = (fipsd_mdns_txt_entry){FIPSD_MDNS_TXT_VERSION, FIPSD_MDNS_TXT_PROTOCOL_VERSION};
+        fipsd_mdns_responder_config rc = {
+            .service_type = s->service_type, .label = s->label, .txt = txt, .txt_count = ntxt, .rng = rng};
+        s->responder = fipsd_mdns_responder_create(&rc);
+        s->outs = malloc(sizeof *s->outs * OUT_MAX);
+    }
     s->browser = fipsd_mdns_browser_create(s->service_type, rng, now);
     s->msg = malloc(sizeof *s->msg);
-    s->outs = malloc(sizeof *s->outs * OUT_MAX);
     s->resolved = malloc(sizeof *s->resolved);
-    if (!s->responder || !s->browser || !s->msg || !s->outs || !s->resolved) {
+    if ((!s->report_only && (!s->responder || !s->outs)) || !s->browser || !s->msg || !s->resolved) {
         FIPSD_WARN(MODULE, "LAN mDNS discovery not started: invalid service type %s or out of memory", s->service_type);
-        return 0;
+        return s->report_only ? -1 : 0;
     }
     if (s->io.open(s->io.user, rt, s->rx) != 0) {
         FIPSD_WARN(MODULE, "LAN mDNS discovery not started: cannot open the mDNS sockets on port %u", FIPSD_MDNS_PORT);
-        return 0;
+        return s->report_only ? -1 : 0;
     }
     /* One netmon per daemon: watch the node's. Changes from here on wake the
      * engine; it reads the snapshot already published when it starts. */
-    s->watch = fipsd_netmon_watch_add(s->netmon, s->netwake);
-    if (!s->watch || fipsd_runtime_spawn(rt, engine, s) != 0) {
+    if (!s->report_only) s->watch = fipsd_netmon_watch_add(s->netmon, s->netwake);
+    bool netmon_ok = s->report_only ? fipsd_netmon_start(s->netmon, rt, 1) == 0 : s->watch != NULL;
+    if (!netmon_ok || fipsd_runtime_spawn(rt, engine, s) != 0) {
         FIPSD_ERROR(MODULE, "cannot start the mDNS engine");
-        fipsd_netmon_watch_remove(s->netmon, s->watch);
+        if (s->report_only) fipsd_netmon_stop(s->netmon);
+        else fipsd_netmon_watch_remove(s->netmon, s->watch);
         s->watch = NULL;
         s->io.close(s->io.user);
         return -1;
@@ -777,28 +937,68 @@ static void stop(fipsd_subsystem *subsystem, fipsd_runtime *rt)
     fipsd_mdns_service *s = subsystem->user;
     if (!s->running) return;
     go_channel_close(s->stop);
+    if (s->report_only) fipsd_netmon_stop(s->netmon);
 }
-fipsd_mdns_service *fipsd_mdns_service_create(GoSwap *configs, fipsd_node *node, fipsd_node_handlers *handlers)
+static fipsd_mdns_service *service_create(GoSwap *configs, bool report_only)
 {
-    if (sodium_init() < 0) return NULL;
+    if (sodium_init() < 0) { errno = EIO; return NULL; }
     fipsd_mdns_service *s = calloc(1, sizeof *s);
     if (!s) return NULL;
-    s->configs = configs; s->node = node; s->handlers = handlers;
-    s->ctx = fipsd_node_get_context(node);
-    s->transports = fipsd_node_transports(node);
-    s->netmon = fipsd_node_netmon(s->ctx);
+    s->configs = configs; s->report_only = report_only;
     s->lan_next_ms = UINT64_MAX;
     fipsd_mdns_sockets_init(&s->sockets);
     s->io = fipsd_mdns_sockets_io(&s->sockets);
     s->rx = go_channel_create(RX_QUEUE);
     s->bound = go_channel_create(8);
     s->stop = go_channel_create(1);
-    s->netwake = go_channel_create(1);
-    if (!s->rx || !s->bound || !s->stop || !s->netwake) { fipsd_mdns_service_destroy(s); return NULL; }
-    for (size_t i = 0; i < s->transports->count; ++i)
-        if (!strcmp(s->transports->items[i]->type, "udp")) (void)fipsd_udp_watch_bound(s->transports->items[i], s->bound);
+    if (!report_only) s->netwake = go_channel_create(1);
+    if (!s->rx || !s->bound || !s->stop || (!report_only && !s->netwake)) {
+        fipsd_mdns_service_destroy(s);
+        errno = ENOMEM;
+        return NULL;
+    }
     s->subsystem = (fipsd_subsystem){.name = "mdns", .start = start, .stop = stop, .user = s};
     return s;
+}
+fipsd_mdns_service *fipsd_mdns_service_create(GoSwap *configs, fipsd_node *node, fipsd_node_handlers *handlers)
+{
+    fipsd_mdns_service *s = service_create(configs, false);
+    if (!s) return NULL;
+    s->handlers = handlers;
+    s->ctx = fipsd_node_get_context(node);
+    s->transports = fipsd_node_transports(node);
+    s->netmon = fipsd_node_netmon(s->ctx);
+    for (size_t i = 0; i < s->transports->count; ++i)
+        if (!strcmp(s->transports->items[i]->type, "udp")) (void)fipsd_udp_watch_bound(s->transports->items[i], s->bound);
+    return s;
+}
+fipsd_mdns_service *fipsd_mdns_report_create(GoSwap *configs, const fips_secp *secp, const fipsd_netmon_source *source)
+{
+    fipsd_mdns_service *s = service_create(configs, true);
+    if (!s) return NULL;
+    s->secp = secp;
+    s->netmon = fipsd_netmon_create(source);
+    if (!s->netmon) { fipsd_mdns_service_destroy(s); errno = ENOMEM; return NULL; }
+    return s;
+}
+int fipsd_mdns_enable_snapshot(fipsd_mdns_service *s, void (*changed)(void *), void *user)
+{
+    lan_publication *pub = calloc(1, sizeof *pub);
+    if (!pub) return ENOMEM;
+    pub->current.version = FIPS_LAN_SNAPSHOT_VERSION;
+    pub->changed = changed;
+    pub->user = user;
+    s->publication = pub;
+    return 0;
+}
+int fipsd_mdns_snapshot(fipsd_mdns_service *s, fips_lan_snapshot *out)
+{
+    if (!s || !s->running || !s->publication) return ENOTSUP;
+    lan_publication *pub = s->publication;
+    nsync_mu_lock(&pub->mu);
+    *out = pub->current;
+    nsync_mu_unlock(&pub->mu);
+    return 0;
 }
 fipsd_subsystem *fipsd_mdns_service_subsystem(fipsd_mdns_service *s) { return &s->subsystem; }
 static void drain_free(GoChannel *c)
@@ -819,6 +1019,8 @@ void fipsd_mdns_service_destroy(fipsd_mdns_service *s)
     if (s->netwake) { void *v; while (go_channel_try_receive(s->netwake, &v) == 0) {} go_channel_unref(s->netwake); }
     fipsd_mdns_responder_destroy(s->responder);
     fipsd_mdns_browser_destroy(s->browser);
+    if (s->report_only) fipsd_netmon_destroy(s->netmon);
+    free(s->publication);
     free(s->msg); free(s->outs); free(s->resolved);
     free(s);
 }

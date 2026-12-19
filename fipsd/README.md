@@ -944,7 +944,7 @@ address, so they interoperate with TUN-mode peers. The design and the spike
 behind it are in
 [docs/designs/fips-embedded-ipv6-spike-2026-12-11.md](../docs/designs/fips-embedded-ipv6-spike-2026-12-11.md).
 
-- **API.** [include/fips/node.h](include/fips/node.h) (ABI 5) is the
+- **API.** [include/fips/node.h](include/fips/node.h) (ABI 6) is the
   reference: configuration from in-memory YAML, create, start, stop and
   destroy, status and per-peer status (RUNNING and DEGRADED follow the
   node's transports and, from ABI 5, its Nostr rendezvous, each change a
@@ -956,6 +956,20 @@ behind it are in
   header comment covers the embedding rules: one node per process, no
   signal handlers, no files written, and reads only from the host's state
   directory.
+- **LAN discovery (ABI 6).** With mDNS enabled, `fips_node_lan_snapshot()`
+  copies up to 64 nodes with up to four checked on-link UDP endpoints each.
+  IPv6 scope is preserved. Re-read the copy on `FIPS_EVENT_LAN_CHANGED`
+  and `FIPS_EVENT_OVERFLOW`; use one owner to watch and drain the event
+  descriptor through the library. A snapshot contains untrusted node-key
+  hints, not account associations or dial authorization. Revalidate scope
+  before use and authenticate the peer with Noise.
+  For a passive Manager, set `fips_node_config_set_lan_report_only(cfg, true)`
+  before create: only the mDNS browser and network monitor run, with no
+  responder, identity, peer transport, STUN or Nostr runtime. This browser
+  still sends DNS-SD queries. Use a separate mesh process for connections.
+  On unsupported platforms report-only creation returns `ENOTSUP`.
+  ABI 5 clients retain their layout and default behaviour; a client built
+  for ABI 6 should check that the loaded library is at least version 6.
 - **Build and install.** `cmake/FipsNode.cmake` builds `libfipsnode`
   (shared, exporting only the `fips_*` calls) and `libfipsnode.a` (one
   archive with every internal name hidden, installed alone in
@@ -2409,7 +2423,14 @@ LAN half of `src/node/lifecycle/mod.rs` and `src/node/peering/lan.rs`. It is a
 self-contained implementation of the needed protocol subset on two multicast
 UDP sockets under libgo fiber I/O. It adds no runtime dependency: no Avahi, no
 `dns_sd`, no mDNSResponder client. The sockets share port 5353 with the
-system responder through `SO_REUSEADDR`/`SO_REUSEPORT`.
+system responder through `SO_REUSEADDR` (and `SO_REUSEPORT` on POSIX).
+
+On Windows, the same engine uses overlapped Winsock datagrams. Packet info
+supplies the receiving interface index, and IP Helper supplies the adapter
+addresses, family-specific indices and interface/address change notifications.
+An IPv6 link-local endpoint carries the local adapter's IPv6 index as its zone.
+No Windows DNS-SD service is required. An inbound UDP 5353 firewall policy
+that blocks local-link multicast can prevent discovery.
 
 Off by default, as upstream. With `node.rendezvous.lan.enabled: true` the
 daemon publishes `_fips._udp.local.` on every up, non-loopback interface and

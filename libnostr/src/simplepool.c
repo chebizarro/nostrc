@@ -52,6 +52,7 @@ struct NostrPoolSubscription {
     NostrRelay **relays;             /* borrowed from pool */
     size_t relay_count;
     bool unique;
+    bool preserve_filters_on_recovery;
     GoHashMap *seen;
     char *seen_ring[4096];
     size_t seen_pos;
@@ -135,6 +136,7 @@ typedef struct SubscriptionRegistry {
     PoolParked *parked;   /* nostrc-7i6w: pool_mutex */
     PoolLink *link;       /* nostrc-7i6w */
     PoolListen *listens;  /* nostrc-7i6w: pool_mutex */
+    NostrDialPolicy dial_policy; /* immutable after pool construction */
 } SubscriptionRegistry;
 
 /* Caller holds pool_mutex (or delivery_mutex while membership is stable). */
@@ -183,6 +185,7 @@ static SubscriptionRegistry *subscription_registry_new(void) {
     reg->closed_max_ms = POOL_CLOSED_BACKOFF_MAX_MS;
     reg->parked = NULL;
     reg->listens = NULL;
+    reg->dial_policy = (NostrDialPolicy){0};
     reg->link = calloc(1, sizeof(*reg->link));
     if (reg->link) {
         atomic_init(&reg->link->refs, 1);
@@ -253,11 +256,15 @@ static void subscription_registry_free(SubscriptionRegistry *reg) {
 
 /* nostrc-7i6w: a relay connected, or an AUTH ended: re-evaluate held REQs. */
 static void pool_relay_event(NostrRelay *relay, NostrRelayListenEvent event, void *data) {
-    (void)relay; (void)event;
+    (void)relay;
     PoolLink *link = data;
     pthread_mutex_lock(&link->mu);
-    if (link->pool && link->pool->wake_ch)
+    if (link->pool && event == NOSTR_RELAY_LISTEN_REDIAL_WAKE) {
+        if (link->pool->redial_wake)
+            (void)go_channel_try_send(link->pool->redial_wake, (void *)(uintptr_t)1);
+    } else if (link->pool && link->pool->wake_ch) {
         (void)go_channel_try_send(link->pool->wake_ch, (void *)(uintptr_t)1);
+    }
     pthread_mutex_unlock(&link->mu);
 }
 
@@ -578,6 +585,11 @@ static bool pool_dial_relay(NostrSimplePool *pool, NostrRelay *relay,
 
 // Function to create a SimplePool
 NostrSimplePool *nostr_simple_pool_new(void) {
+    return nostr_simple_pool_new_with_dial_policy(NULL);
+}
+
+NostrSimplePool *nostr_simple_pool_new_with_dial_policy(const NostrDialPolicy *policy) {
+    if (policy && (!policy->resolve || !policy->allow_address)) return NULL;
     NostrSimplePool *pool = (NostrSimplePool *)malloc(sizeof(NostrSimplePool));
     if (!pool)
         return NULL;
@@ -612,6 +624,14 @@ NostrSimplePool *nostr_simple_pool_new(void) {
     
     /* Phase 2: Initialize subscription registry and cleanup worker */
     pool->sub_registry = subscription_registry_new();
+    if (policy) {
+        if (!pool->sub_registry) {
+            pthread_mutex_destroy(&pool->pool_mutex);
+            free(pool);
+            return NULL;
+        }
+        pool->sub_registry->dial_policy = *policy;
+    }
     pool->cleanup_worker_running = false;
 
     /* Timeout-audit: wake channel for event-driven worker loop */
@@ -1040,7 +1060,9 @@ static NostrRelay *pool_register_relay(NostrSimplePool *pool, const char *url,
     pthread_mutex_unlock(&pool->pool_mutex);
 
     Error *err = NULL;
-    NostrRelay *relay = nostr_relay_new(NULL, url, &err);
+    const NostrDialPolicy *policy = pool->sub_registry && pool->sub_registry->dial_policy.resolve
+        ? &pool->sub_registry->dial_policy : NULL;
+    NostrRelay *relay = nostr_relay_new_with_dial_policy(NULL, url, policy, &err);
     if (err) free_error(err);
     if (!relay) {
         /* nostrc-py1: Record failure even if relay creation fails */
@@ -1144,7 +1166,7 @@ void nostr_simple_pool_ensure_relay_async(NostrSimplePool *pool, const char *url
 
 // Function to add an existing relay to the pool
 void nostr_simple_pool_add_relay(NostrSimplePool *pool, NostrRelay *relay) {
-    if (!pool || !relay) return;
+    if (!pool || !relay || (pool->sub_registry && pool->sub_registry->dial_policy.resolve)) return;
 
     pthread_mutex_lock(&pool->pool_mutex);
 
@@ -1314,6 +1336,10 @@ static void *pool_redial_thread(void *arg) {
                 if (pool->wake_ch)
                     (void)go_channel_try_send(pool->wake_ch, (void *)(uintptr_t)1);
                 wait_ms = 0;   /* re-evaluate immediately */
+            } else if (nostr_relay_has_reconnect_policy(r) &&
+                       nostr_relay_get_connection_state(r) == NOSTR_RELAY_STATE_BACKOFF) {
+                uint64_t remaining = nostr_relay_get_next_reconnect_ms(r);
+                if (remaining && remaining < wait_ms) wait_ms = remaining;
             }
         }
 
@@ -1801,7 +1827,8 @@ static bool pool_fire_locked(NostrSimplePool *pool, NostrRelay *relay,
      * filters when AUTH accepts it later. Recompute from local time, never an
      * event's timestamp, just like the relay's live-subscription refire. */
     unsigned window = pool_recovery_window(pool);
-    if (recovery && window) {
+    bool preserve = owner && owner->preserve_filters_on_recovery;
+    if (recovery && window && !preserve) {
         int64_t since = (int64_t)time(NULL) - window;
         for (size_t i = 0; i < sub->filters->count; i++)
             sub->filters->filters[i].since = since;
@@ -1809,7 +1836,8 @@ static bool pool_fire_locked(NostrSimplePool *pool, NostrRelay *relay,
     PoolOwnedSub *binding = owner ? calloc(1, sizeof(*binding)) : NULL;
     if (owner && !binding) { nostr_subscription_free(sub); return false; }
     nostr_subscription_set_duplicate_delivery(sub, owner ? !owner->unique : !pool->dedup_unique);
-    nostr_subscription_set_recovery_window(sub, pool_recovery_window(pool));
+    nostr_subscription_set_recovery_window(sub, window);
+    if (preserve) nostr_subscription_preserve_filters_on_recovery(sub);
     Error *err = NULL;
     if (!nostr_subscription_fire(sub, &err)) {
         fprintf(stderr, "[simplepool] %s fire failed on %s: %s\n", what,
@@ -1843,8 +1871,9 @@ static bool pool_fire_locked(NostrSimplePool *pool, NostrRelay *relay,
 /* nostrc-7i6w: is the held REQ @p due on its relay now? Sets *@wait_ms to
  * a backoff deadline that is still ahead. Called with pool_mutex held. */
 static bool pool_parked_due(NostrSimplePool *pool, const PoolParked *p, uint64_t *wait_ms) {
-    if (nostr_relay_get_connection_generation(p->relay) != p->connection_generation)
-        return true; /* every recovery reissues on a new connection */
+    if (nostr_relay_get_connection_generation(p->relay) != p->connection_generation &&
+        !(p->recovery == NOSTR_POOL_RECOVERY_BACKOFF && nostr_relay_has_reconnect_policy(p->relay)))
+        return true; /* keep legacy cross-connection recovery; opt-in respects CLOSED backoff */
     switch (p->recovery) {
     case NOSTR_POOL_RECOVERY_BACKOFF: {
         uint64_t remaining = pool_closed_backoff_for(pool, p->relay, p->owner, 0);
@@ -2344,6 +2373,14 @@ void nostr_simple_pool_get_brown_list_stats(NostrSimplePool *pool, NostrBrownLis
 NostrPoolSubscription *nostr_simple_pool_subscription_open(
     NostrSimplePool *pool, const char **urls, size_t count, const NostrFilters *filters,
     bool unique, NostrPoolEventFunc event, NostrPoolStateFunc state, void *data) {
+    return nostr_simple_pool_subscription_open_full(pool, urls, count, filters, unique,
+                                                    false, event, state, data);
+}
+
+NostrPoolSubscription *nostr_simple_pool_subscription_open_full(
+    NostrSimplePool *pool, const char **urls, size_t count, const NostrFilters *filters,
+    bool unique, bool preserve_filters_on_recovery,
+    NostrPoolEventFunc event, NostrPoolStateFunc state, void *data) {
     if (!pool || !pool->sub_registry || !urls || !count || !filters || !filters->count)
         return NULL;
     NostrPoolSubscription *h = calloc(1, sizeof(*h));
@@ -2369,6 +2406,7 @@ NostrPoolSubscription *nostr_simple_pool_subscription_open(
         if (!duplicate) h->relays[h->relay_count++] = r;
     }
     h->pool = pool; h->unique = unique;
+    h->preserve_filters_on_recovery = preserve_filters_on_recovery;
     h->event = event; h->state = state; h->data = data;
     pthread_mutex_lock(&pool->pool_mutex);
     atomic_fetch_add(&h->refs, 1); /* registry ownership */

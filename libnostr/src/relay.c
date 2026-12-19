@@ -1,4 +1,5 @@
 #include "nostr-relay.h"
+#include <limits.h>
 #include <errno.h>
 #include "nostr-event.h"
 #include "nostr-tag.h"
@@ -140,8 +141,10 @@ static void relay_set_state(NostrRelay *relay, NostrRelayConnectionState new_sta
 static NostrConnection *relay_connection_lease(NostrRelay *r);
 static void relay_connection_unlease(NostrRelay *r, NostrConnection *conn);
 static uint64_t get_monotonic_time_ms(void);
-static uint64_t calculate_backoff_with_jitter(int attempt);
+static uint64_t calculate_backoff_with_jitter(int attempt,
+                                              const NostrRelayReconnectPolicy *policy);
 static bool relay_attempt_reconnect(NostrRelay *r);
+
 static void relay_debug_emit(NostrRelay *r, const char *s) {
     if (!r || !r->priv || !r->priv->debug_raw || !s) return;
     char *copy = strdup(s);
@@ -654,6 +657,15 @@ GoChannel *nostr_relay_get_write_channel(const NostrRelay *relay) {
 }
 
 NostrRelay *nostr_relay_new(GoContext *context, const char *url, Error **err) {
+    return nostr_relay_new_with_dial_policy(context, url, NULL, err);
+}
+
+NostrRelay *nostr_relay_new_with_dial_policy(GoContext *context, const char *url,
+                                           const NostrDialPolicy *policy, Error **err) {
+    if (policy && (!policy->resolve || !policy->allow_address)) {
+        if (err) *err = new_error(1, "incomplete relay dial policy");
+        return NULL;
+    }
     if (url == NULL) {
         if (err) *err = new_error(1, "invalid relay URL");
         return NULL;
@@ -673,6 +685,7 @@ NostrRelay *nostr_relay_new(GoContext *context, const char *url, Error **err) {
     relay->refcount = 1;
 
     relay->priv = priv;
+    if (policy) priv->dial_policy = *policy;
     nsync_mu_init(&relay->priv->mutex);
     relay->priv->connection_context = cancellabe.context;
     relay->priv->connection_context_cancel = cancellabe.cancel;
@@ -950,6 +963,18 @@ void nostr_relay_test_set_reconnect_hook(NostrRelayDialHook hook, void *data) {
     atomic_store(&g_reconnect_hook, hook);
 }
 
+/* Shared by initial connect, pool-driven redial, and the relay's reconnect. */
+static NostrConnection *relay_dial_connection(NostrRelay *relay, GoContext *cancel) {
+    const NostrDialPolicy *policy = &relay->priv->dial_policy;
+    nsync_mu_lock(&relay->priv->mutex);
+    NostrRelayReconnectPolicy reconnect = relay->priv->reconnect_policy;
+    nsync_mu_unlock(&relay->priv->mutex);
+    return nostr_connection_new_with_dial_options(relay->url, cancel,
+                                                  policy->resolve ? policy : NULL,
+                                                  reconnect.ws_ping_seconds,
+                                                  reconnect.ws_hangup_seconds);
+}
+
 bool nostr_relay_connect(NostrRelay *relay, Error **err) {
     return nostr_relay_connect_with_context(relay, NULL, err);
 }
@@ -978,7 +1003,7 @@ bool nostr_relay_connect_with_context(NostrRelay *relay, GoContext *cancel, Erro
     /* Set state to connecting (nostrc-4du) */
     relay_set_state(relay, NOSTR_RELAY_STATE_CONNECTING);
 
-    NostrConnection *conn = nostr_connection_new_with_context(relay->url, cancel);
+    NostrConnection *conn = relay_dial_connection(relay, cancel);
     if (!conn) {
         relay_set_state(relay, NOSTR_RELAY_STATE_DISCONNECTED);
         if (err) *err = new_error(1, "error opening websocket to '%s'\n", relay->url);
@@ -1336,6 +1361,10 @@ static bool relay_attempt_reconnect(NostrRelay *r) {
      * closing it (as this did) left both channels to nobody: the service
      * thread frees the connection struct, never its channels. */
     nsync_mu_lock(&r->priv->mutex);
+    if (r->priv->reconnect_policy.initial_delay_ms && r->priv->reconnect_now) {
+        void *ignored = NULL;
+        (void)go_channel_try_receive(r->priv->reconnect_now, &ignored);
+    }
     NostrConnection *old_conn = r->connection;
     r->connection = NULL;
     nsync_mu_unlock(&r->priv->mutex);
@@ -1344,7 +1373,7 @@ static bool relay_attempt_reconnect(NostrRelay *r) {
     relay_retire_connection(r, old_conn);
 
     /* Create new connection */
-    NostrConnection *new_conn = nostr_connection_new_with_context(r->url, r->priv->connection_context);
+    NostrConnection *new_conn = relay_dial_connection(r, r->priv->connection_context);
     if (!new_conn) {
         relay_set_state(r, NOSTR_RELAY_STATE_DISCONNECTED);
         return false;
@@ -1745,22 +1774,18 @@ read_again:
 
         /* Increment reconnect attempt counter */
         nsync_mu_lock(&r->priv->mutex);
-        r->priv->reconnect_attempt++;
+        if (r->priv->reconnect_attempt < INT_MAX) r->priv->reconnect_attempt++;
         int attempt = r->priv->reconnect_attempt;
+        uint64_t backoff_ms = calculate_backoff_with_jitter(attempt - 1,
+                                                           &r->priv->reconnect_policy);
+        r->priv->backoff_ms = backoff_ms;
+        r->priv->next_reconnect_time_ms = get_monotonic_time_ms() + backoff_ms;
         nsync_mu_unlock(&r->priv->mutex);
-
-        /* Calculate backoff with jitter */
-        uint64_t backoff_ms = calculate_backoff_with_jitter(attempt - 1);
 
         fprintf(stderr, "[RECONNECT] Connection lost to %s, attempt %d, waiting %llums\n",
                 r->url ? r->url : "unknown", attempt, (unsigned long long)backoff_ms);
         nostr_metric_counter_add("relay_reconnect_attempt", 1);
 
-        /* Set state to backoff */
-        nsync_mu_lock(&r->priv->mutex);
-        r->priv->backoff_ms = backoff_ms;
-        r->priv->next_reconnect_time_ms = get_monotonic_time_ms() + backoff_ms;
-        nsync_mu_unlock(&r->priv->mutex);
         relay_set_state(r, NOSTR_RELAY_STATE_BACKOFF);
 
         /* Event-driven backoff wait.  Wake on cancellation or on the
@@ -2581,7 +2606,7 @@ void nostr_relay_disconnect(NostrRelay *relay) {
 /* Configuration constants */
 #define RECONNECT_INITIAL_DELAY_MS    1000    /* 1 second */
 #define RECONNECT_MAX_DELAY_MS        300000  /* 5 minutes */
-#define RECONNECT_JITTER_FACTOR       0.5     /* ±50% jitter */
+#define RECONNECT_JITTER_FACTOR       0.5     /* legacy ±25% */
 
 static uint64_t get_monotonic_time_ms(void) {
     struct timespec ts;
@@ -2623,7 +2648,20 @@ static double random_double(void) {
 }
 
 /* Calculate backoff with jitter: backoff * (1 - jitter/2 + random * jitter) */
-static uint64_t calculate_backoff_with_jitter(int attempt) {
+static uint64_t calculate_backoff_with_jitter(int attempt,
+                                              const NostrRelayReconnectPolicy *policy) {
+    if (policy->initial_delay_ms) {
+        uint64_t delay = policy->initial_delay_ms;
+        uint64_t cap = policy->max_delay_ms;
+        for (int i = 0; i < attempt && delay < cap; i++)
+            delay = delay * 2 > cap ? cap : delay * 2;
+        if (policy->jitter_percent) {
+            double unit = 2.0 * random_double() - 1.0;
+            delay = (uint64_t)(delay * (1.0 + unit * policy->jitter_percent / 100.0));
+        }
+        return delay > cap ? cap : delay ? delay : 1;
+    }
+
     /* Exponential backoff: initial * 2^attempt */
     uint64_t backoff = RECONNECT_INITIAL_DELAY_MS;
     for (int i = 0; i < attempt && backoff < RECONNECT_MAX_DELAY_MS; i++) {
@@ -2633,7 +2671,7 @@ static uint64_t calculate_backoff_with_jitter(int attempt) {
         backoff = RECONNECT_MAX_DELAY_MS;
     }
 
-    /* Apply jitter: backoff * (0.5 + random(0, 0.5)) = backoff * [0.5, 1.0] */
+    /* Preserve the legacy distribution (including above the nominal cap). */
     double jitter_multiplier = (1.0 - RECONNECT_JITTER_FACTOR / 2.0) +
                                random_double() * RECONNECT_JITTER_FACTOR;
     return (uint64_t)(backoff * jitter_multiplier);
@@ -2778,11 +2816,54 @@ uint64_t nostr_relay_get_next_reconnect_ms(NostrRelay *relay) {
     return next_time - now;
 }
 
+bool nostr_relay_set_reconnect_policy(NostrRelay *relay,
+                                      const NostrRelayReconnectPolicy *policy) {
+    if (!relay || !relay->priv ||
+        (policy && (!policy->initial_delay_ms ||
+                    policy->max_delay_ms < policy->initial_delay_ms ||
+                    policy->jitter_percent > 100 ||
+                    (policy->ws_ping_seconds
+                        ? policy->ws_hangup_seconds <= policy->ws_ping_seconds
+                        : policy->ws_hangup_seconds != 0))))
+        return false;
+
+    nsync_mu_lock(&relay->priv->mutex);
+    relay->priv->reconnect_policy = policy ? *policy : (NostrRelayReconnectPolicy){0};
+    nsync_mu_unlock(&relay->priv->mutex);
+    return true;
+}
+
+bool nostr_relay_has_reconnect_policy(NostrRelay *relay) {
+    nsync_mu_lock(&relay->priv->mutex);
+    bool enabled = relay->priv->reconnect_policy.initial_delay_ms != 0;
+    nsync_mu_unlock(&relay->priv->mutex);
+    return enabled;
+}
+
 void nostr_relay_reconnect_now(NostrRelay *relay) {
     if (!relay || !relay->priv) return;
     bool should_wake = false;
     nsync_mu_lock(&relay->priv->mutex);
     NostrRelayConnectionState state = relay->priv->connection_state;
+    if (relay->priv->reconnect_policy.initial_delay_ms) {
+        uint64_t now = get_monotonic_time_ms();
+        bool wake_pool = false;
+        if (state == NOSTR_RELAY_STATE_BACKOFF && relay->priv->auto_reconnect &&
+            !relay->priv->closing && !relay->priv->dial_in_progress &&
+            relay->priv->next_reconnect_time_ms > now &&
+            now >= relay->priv->next_reconnect_wake_ms) {
+            relay->priv->next_reconnect_wake_ms = now + 5000;
+            relay->priv->next_reconnect_time_ms = 0;
+            relay->priv->reconnect_attempt = 0;
+            if (!relay->priv->message_loop_active) wake_pool = true;
+            else if (relay->priv->reconnect_now)
+                (void)go_channel_try_send(relay->priv->reconnect_now, (void *)(uintptr_t)1);
+        }
+        nsync_mu_unlock(&relay->priv->mutex);
+        if (wake_pool)
+            nostr_relay_notify_listeners(relay, NOSTR_RELAY_LISTEN_REDIAL_WAKE);
+        return;
+    }
     if (state == NOSTR_RELAY_STATE_DISCONNECTED || state == NOSTR_RELAY_STATE_BACKOFF) {
         relay->priv->reconnect_requested = true;
         relay->priv->next_reconnect_time_ms = 0;  /* Clear backoff delay */
@@ -2866,16 +2947,9 @@ void nostr_relay_dial_release(NostrRelay *relay, bool connected) {
     nsync_mu_lock(&relay->priv->mutex);
     relay->priv->dial_in_progress = false;
     nsync_cv_broadcast(&relay->priv->dial_done_cv);
-    relay->priv->reconnect_attempt++;
-    int attempt = relay->priv->reconnect_attempt;
-    nsync_mu_unlock(&relay->priv->mutex);
-
-    /* Same curve message_loop uses: 1s doubling to a 5min ceiling, jittered.
-     * Bounded on purpose -- a relay whose hostname is a typo must not be
-     * dialled in a hot loop for the lifetime of the process. */
-    uint64_t backoff_ms = calculate_backoff_with_jitter(attempt - 1);
-
-    nsync_mu_lock(&relay->priv->mutex);
+    if (relay->priv->reconnect_attempt < INT_MAX) relay->priv->reconnect_attempt++;
+    uint64_t backoff_ms = calculate_backoff_with_jitter(relay->priv->reconnect_attempt - 1,
+                                                       &relay->priv->reconnect_policy);
     relay->priv->backoff_ms = backoff_ms;
     relay->priv->next_reconnect_time_ms = get_monotonic_time_ms() + backoff_ms;
     nsync_mu_unlock(&relay->priv->mutex);

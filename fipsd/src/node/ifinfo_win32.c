@@ -55,6 +55,8 @@ bool fipsd_win_network_read(fipsd_network_snapshot *s)
             fipsd_interface *iface = &s->interfaces[s->interface_count++];
             strcpy(iface->name, name);
             iface->index = index;
+            iface->ipv6_index = a->Ipv6IfIndex;
+            iface->no_multicast = a->NoMulticast != 0;
             iface->up = a->OperStatus == IfOperStatusUp;
             iface->carrier = iface->up;
             iface->loopback = a->IfType == IF_TYPE_SOFTWARE_LOOPBACK;

@@ -966,6 +966,7 @@ static uint64_t conn_graveyard_now_ns(void) {
 typedef struct {
     char host[256];
     char path[512];
+    char address[INET6_ADDRSTRLEN];
     int port;
     int use_ssl;
     NostrConnection *conn;   /* pre-allocated by caller */
@@ -1045,6 +1046,56 @@ static void deferred_cleanup_process(void) {
     }
 }
 
+static struct lws_context_creation_info connection_context_info(void) {
+    struct lws_context_creation_info context_info;
+    memset(&context_info, 0, sizeof(context_info));
+    context_info.retry_and_idle_policy = &g_retry_bo;
+    context_info.port = CONTEXT_PORT_NO_LISTEN;
+    context_info.protocols = protocols;
+    context_info.gid = -1;
+    context_info.uid = -1;
+    context_info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT |
+                           LWS_SERVER_OPTION_VALIDATE_UTF8;
+    /* nostrc-0d0d (privacy charter PD-6): no TLS session resumption.  lws
+     * built with LWS_WITH_TLS_SESSIONS (Homebrew's 4.5, among others) keeps a
+     * client session cache per vhost, keyed by host and port, and offers the
+     * cached session on the next connection to that relay.  Every libnostr
+     * connection shares this one context, so a relay could link connections
+     * made for different accounts or purposes, even across IP address
+     * changes.  Turn the cache off (lws then neither stores nor offers a
+     * session) and ask for no TLS 1.2 tickets.  The cost is a full handshake
+     * on each reconnect.  (The SSL_CTX settings in websocket_callback's
+     * LOAD_EXTRA_CLIENT_VERIFY_CERTS case never run: nostrc-86xt.)
+     * tests/test_connection_tls_no_resumption. */
+#ifdef LWS_SERVER_OPTION_DISABLE_TLS_SESSION_CACHE
+    context_info.options |= LWS_SERVER_OPTION_DISABLE_TLS_SESSION_CACHE;
+#endif
+    context_info.ssl_client_options_set = SSL_OP_NO_TICKET;
+    context_info.fd_limit_per_thread = 4096;
+    context_info.pt_serv_buf_size = 32 * 1024;
+#ifdef NOSTR_LWS_HAVE_LOG_CX
+    context_info.log_cx = &g_nostr_lws_log_cx; /* nostrc-e7ajy */
+#endif
+    return context_info;
+}
+
+/* Service-thread-owned, destroyed with the shared context. Explicit port-zero
+ * proxy settings prevent LWS from inheriting proxies from the environment.
+ * The default vhost keeps the legacy proxy configuration. */
+static struct lws_vhost *connection_direct_vhost(struct lws_context *ctx) {
+    static struct lws_vhost *direct;
+    if (!direct) {
+        struct lws_context_creation_info info = connection_context_info();
+        info.vhost_name = "nostrc-direct";
+        info.http_proxy_address = ":0";
+#if defined(LWS_WITH_SOCKS5)
+        info.socks_proxy_address = ":0";
+#endif
+        direct = lws_create_vhost(ctx, &info);
+    }
+    return direct;
+}
+
 /* hq-5ejm4: Process a connection request on the LWS service thread.
  * Called WITHOUT g_lws_mutex held — safe to do synchronous DNS inside
  * lws_client_connect_via_info() without blocking other mutex users. */
@@ -1069,11 +1120,21 @@ static void service_loop_process_connect_request(ConnectionRequest *req,
     memset(&ci, 0, sizeof(ci));
     ci.context = ctx;
     ci.address = req->conn->priv->connect_host;
+    if (req->address[0]) {
+        ci.vhost = connection_direct_vhost(ctx);
+        if (!ci.vhost) {
+            (void)go_channel_send(req->result, (void *)(intptr_t)0);
+            return;
+        }
+        memcpy(req->conn->priv->connect_address, req->address, sizeof req->address);
+        ci.address = req->conn->priv->connect_address;
+    }
     ci.port = req->conn->priv->connect_port;
     ci.path = req->conn->priv->connect_path;
     ci.host = req->conn->priv->connect_host;
     ci.origin = req->conn->priv->connect_host;
     ci.ssl_connection = req->conn->priv->connect_use_ssl ? LCCSCF_USE_SSL : 0;
+    if (req->address[0]) ci.ssl_connection |= LCCSCF_HTTP_NO_FOLLOW_REDIRECT;
     /* NIP-01 has no WebSocket subprotocol. Keep the local lws callback
      * binding separate from the protocol list offered on the wire. */
     ci.local_protocol_name = "wss";
@@ -1088,7 +1149,8 @@ static void service_loop_process_connect_request(ConnectionRequest *req,
     /* nostrc-ping: Apply keepalive policy to each client connection.
      * Without this, LWS only uses the policy at context level (server).
      * Setting it here enables per-client WS PING/PONG. */
-    ci.retry_and_idle_policy = &g_retry_bo;
+    ci.retry_and_idle_policy = req->conn->priv->idle_policy.secs_since_valid_ping
+        ? &req->conn->priv->idle_policy : &g_retry_bo;
 
     struct lws *wsi = lws_client_connect_via_info(&ci);
 
@@ -1287,11 +1349,93 @@ static void parse_ws_url(const char *url, int *use_ssl, char *host, size_t host_
     if (*port == 0) *port = *use_ssl ? 443 : 80;
 }
 
+typedef struct {
+    const NostrDialPolicy *policy;
+    GoContext *cancel;
+    char first[INET6_ADDRSTRLEN];
+    bool rejected;
+} DialAdmission;
+
+static bool connection_admit_address(const char *address, void *data) {
+    DialAdmission *admission = data;
+    if (admission->rejected) return false;
+    unsigned char bytes[16];
+    char numeric[INET6_ADDRSTRLEN];
+    int family = address && inet_pton(AF_INET, address, bytes) == 1 ? AF_INET : AF_INET6;
+    if ((admission->cancel && go_context_is_canceled(admission->cancel)) ||
+        !address || (family == AF_INET6 && inet_pton(AF_INET6, address, bytes) != 1) ||
+        !inet_ntop(family, bytes, numeric, sizeof numeric) ||
+        !admission->policy->allow_address(numeric, admission->policy->user_data)) {
+        admission->rejected = true;
+        return false;
+    }
+    if (!admission->first[0]) strcpy(admission->first, numeric);
+    return true;
+}
+
+/* The legacy parser silently truncates and accepts malformed authorities.
+ * Validate the policy input before calling it so admission and LWS agree
+ * on the origin, and never pass a partial or ambiguous authority to TLS. */
+static bool connection_validate_policy_url(const char *url, size_t path_size) {
+    if (!url || strncmp(url, "wss://", 6) != 0) return false;
+    const char *start = url + 6;
+    const char *p = start;
+    for (; (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+           (*p >= '0' && *p <= '9') || *p == '.' || *p == '-'; ++p) {}
+    /* LWS 4.3 stores the TLS verification name in a 128-byte buffer.
+     * Refuse longer names instead of verifying a truncated identity. */
+    if (p == start || p - start > 127) return false;
+    if (*p == ':') {
+        const char *digits = ++p;
+        unsigned port = 0;
+        for (; *p >= '0' && *p <= '9'; ++p) {
+            if (p - digits == 5) return false;
+            port = port * 10 + (unsigned)(*p - '0');
+        }
+        if (!port || port > 65535) return false;
+    }
+    if (*p && *p != '/') return false;
+    if (strlen(p) >= path_size) return false;
+    for (; *p; ++p)
+        if ((unsigned char)*p <= ' ' || *p == 127 || *p == '#') return false;
+    return true;
+}
+
+/* Runs before enqueue, outside the LWS service thread. Only the copied
+ * numeric result crosses the queue boundary. Check all answers before any
+ * socket can be opened, even if the first answer was already approved. */
+static bool connection_resolve_dial_address(ConnectionRequest *req,
+                                            const NostrDialPolicy *policy,
+                                            GoContext *cancel) {
+    DialAdmission admission = { .policy = policy, .cancel = cancel };
+    if ((cancel && go_context_is_canceled(cancel)) ||
+        !policy->resolve(req->host, (unsigned)req->port, cancel,
+                          connection_admit_address, &admission, policy->user_data) ||
+        admission.rejected || !admission.first[0] ||
+        (cancel && go_context_is_canceled(cancel)))
+        return false;
+    memcpy(req->address, admission.first, sizeof req->address);
+    return true;
+}
+
 NostrConnection *nostr_connection_new(const char *url) {
     return nostr_connection_new_with_context(url, NULL);
 }
 
 NostrConnection *nostr_connection_new_with_context(const char *url, GoContext *cancel) {
+    return nostr_connection_new_with_dial_options(url, cancel, NULL, 0, 0);
+}
+
+NostrConnection *nostr_connection_new_with_dial_policy(const char *url, GoContext *cancel,
+                                                      const NostrDialPolicy *policy) {
+    return nostr_connection_new_with_dial_options(url, cancel, policy, 0, 0);
+}
+
+NostrConnection *nostr_connection_new_with_dial_options(const char *url, GoContext *cancel,
+                                                        const NostrDialPolicy *policy,
+                                                        uint16_t ping_seconds,
+                                                        uint16_t hangup_seconds) {
+    if (policy && (!policy->resolve || !policy->allow_address)) return NULL;
     nostr_connection_runtime_init();
     if (cancel && go_context_is_canceled(cancel)) return NULL;
     // Ensure global initialization runs (pulls in init.o and enables metrics auto-init)
@@ -1310,6 +1454,11 @@ NostrConnection *nostr_connection_new_with_context(const char *url, GoContext *c
         return NULL;
     }
     conn->priv = priv;
+    if (ping_seconds) {
+        priv->idle_policy = g_retry_bo;
+        priv->idle_policy.secs_since_valid_ping = ping_seconds;
+        priv->idle_policy.secs_since_valid_hangup = hangup_seconds;
+    }
     atomic_init(&priv->recv_overflow, false);
     conn->priv->enable_compression = 0;
     /* nostrc-priv-refcount: Initialize refcount to 1 (owner's ref).
@@ -1326,6 +1475,7 @@ NostrConnection *nostr_connection_new_with_context(const char *url, GoContext *c
     int test_mode = (test_env && *test_env && strcmp(test_env, "0") != 0) ? 1 : 0;
 
     if (test_mode) {
+        if (policy) goto fail;
         fprintf(stderr, "[nostr] NOSTR_TEST_MODE=1: offline mode enabled (no network I/O)\n");
         conn->priv->test_mode = 1;
         conn->recv_channel = go_channel_create(256);
@@ -1346,40 +1496,26 @@ NostrConnection *nostr_connection_new_with_context(const char *url, GoContext *c
     conn->recv_channel = go_channel_create(2048);
     conn->send_channel = go_channel_create(16);
 
+    ConnectionRequest *req = calloc(1, sizeof(ConnectionRequest));
+    if (!req) goto fail;
+    if (policy && !connection_validate_policy_url(url, sizeof req->path)) {
+        free(req);
+        goto fail;
+    }
+    parse_ws_url(url, &req->use_ssl, req->host, sizeof req->host,
+                 &req->port, req->path, sizeof req->path);
+    if (policy && !connection_resolve_dial_address(req, policy, cancel)) {
+        free(req);
+        goto fail;
+    }
+
     /* Phase 2: Ensure shared context (fast mutex — microseconds, not seconds) */
-    struct lws_context_creation_info context_info;
-    memset(&context_info, 0, sizeof(context_info));
-    context_info.retry_and_idle_policy = &g_retry_bo;
-    context_info.port = CONTEXT_PORT_NO_LISTEN;
-    context_info.protocols = protocols;
-    context_info.gid = -1;
-    context_info.uid = -1;
-    context_info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT |
-                           LWS_SERVER_OPTION_VALIDATE_UTF8;
-    /* nostrc-0d0d (privacy charter PD-6): no TLS session resumption.  lws
-     * built with LWS_WITH_TLS_SESSIONS (Homebrew's 4.5, among others) keeps a
-     * client session cache per vhost, keyed by host and port, and offers the
-     * cached session on the next connection to that relay.  Every libnostr
-     * connection shares this one context, so a relay could link connections
-     * made for different accounts or purposes, even across IP address
-     * changes.  Turn the cache off (lws then neither stores nor offers a
-     * session) and ask for no TLS 1.2 tickets.  The cost is a full handshake
-     * on each reconnect.  (The SSL_CTX settings in websocket_callback's
-     * LOAD_EXTRA_CLIENT_VERIFY_CERTS case never run: nostrc-86xt.)
-     * tests/test_connection_tls_no_resumption. */
-#ifdef LWS_SERVER_OPTION_DISABLE_TLS_SESSION_CACHE
-    context_info.options |= LWS_SERVER_OPTION_DISABLE_TLS_SESSION_CACHE;
-#endif
-    context_info.ssl_client_options_set = SSL_OP_NO_TICKET;
-    context_info.fd_limit_per_thread = 4096;
-    context_info.pt_serv_buf_size = 32 * 1024;
-#ifdef NOSTR_LWS_HAVE_LOG_CX
-    context_info.log_cx = &g_nostr_lws_log_cx; /* nostrc-e7ajy */
-#endif
+    struct lws_context_creation_info context_info = connection_context_info();
 
     pthread_mutex_lock(&g_lws_mutex);
     if (g_lws_stopping) {
         pthread_mutex_unlock(&g_lws_mutex);
+        free(req);
         goto fail;
     }
     if (!g_lws_context) {
@@ -1390,6 +1526,7 @@ NostrConnection *nostr_connection_new_with_context(const char *url, GoContext *c
         g_lws_context = lws_create_context(&context_info);
         if (!g_lws_context) {
             pthread_mutex_unlock(&g_lws_mutex);
+            free(req);
             go_channel_close(conn->recv_channel);
             go_channel_free(conn->recv_channel);
             go_channel_close(conn->send_channel);
@@ -1407,6 +1544,7 @@ NostrConnection *nostr_connection_new_with_context(const char *url, GoContext *c
             g_lws_running = 0;
             pthread_mutex_unlock(&g_lws_mutex);
             lws_context_destroy(failed_ctx);
+            free(req);
             go_channel_close(conn->recv_channel);
             go_channel_free(conn->recv_channel);
             go_channel_close(conn->send_channel);
@@ -1423,13 +1561,8 @@ NostrConnection *nostr_connection_new_with_context(const char *url, GoContext *c
     pthread_mutex_unlock(&g_lws_mutex);
 
     /* Phase 3: Enqueue connection request + block on result.
-     * The service thread calls lws_client_connect_via_info() — which may do
-     * synchronous DNS — without holding g_lws_mutex, so other connections
-     * and the service loop remain unblocked. */
-    ConnectionRequest *req = calloc(1, sizeof(ConnectionRequest));
-    if (!req) goto fail;
-    parse_ws_url(url, &req->use_ssl, req->host, sizeof req->host,
-                 &req->port, req->path, sizeof req->path);
+     * Legacy dials may still resolve synchronously in LWS. The service
+     * thread calls LWS without holding g_lws_mutex. */
     req->conn = conn;
     req->result = go_channel_create(1);
     atomic_init(&req->refs, 1);      /* caller ownership */

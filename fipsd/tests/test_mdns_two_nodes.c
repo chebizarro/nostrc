@@ -223,6 +223,11 @@ static const char *const yaml[NODES] = {
     "node: {identity: {nsec: '4444444444444444444444444444444444444444444444444444444444444444', persistent: true}, control: {enabled: false},"
     " rendezvous: {lan: {enabled: true, service_type: '_fipstest-isolated._udp.local.', scope: 'scope-shared'}}}"};
 
+static void snapshot_changed(void *user)
+{
+    (void)go_channel_try_send(user, user);
+}
+
 int main(void)
 {
     (void)fipsd_test_tmpdir(NULL);
@@ -234,7 +239,8 @@ int main(void)
     dial_ready = go_channel_create(2); dial_release = go_channel_create(2);
     assert(dial_ready && dial_release);
     fipsd_mdns_service *mdns[NODES];
-    GoChannel *a_wake = go_channel_create(1); assert(a_wake);
+    GoChannel *a_wake = go_channel_create(1), *snapshot_wake = go_channel_create(1);
+    assert(a_wake && snapshot_wake);
     fipsd_netmon_source lan = {.read = lan_read, .injected = true};
     fipsd_netmon_source lan_a = {.read = lan_read, .user = &second_address, .wake = a_wake, .injected = true};
     size_t monitors = fipsd_netmon_instances();
@@ -251,6 +257,7 @@ int main(void)
         }
         mdns[i] = fipsd_mdns_service_create(nodes[i].configs, nodes[i].node, nodes[i].h);
         assert(mdns[i]);
+        if (i == 0) assert(fipsd_mdns_enable_snapshot(mdns[i], snapshot_changed, snapshot_wake) == 0);
         eps[i].src[0] = 10; eps[i].src[1] = 77; eps[i].src[2] = 0; eps[i].src[3] = (uint8_t)(1 + i);
         fipsd_mdns_io io = {.user = &eps[i], .open = link_open, .join = link_join, .leave = link_leave, .send = link_send, .close = link_close};
         fipsd_mdns_service_set_io(mdns[i], &io);
@@ -290,6 +297,14 @@ int main(void)
         assert(e->addr.port == port[j] && e->addr.ip.width == 4 && e->addr.ip.bytes[0] == 127);
         assert(e->iface_count == 1 && e->ifaces[0] == LINK_IF);
     }
+    /* Projection and change notification do not replace the active path. */
+    void *changed = NULL;
+    GoSelectCase snapshot_case = {GO_SELECT_RECEIVE, snapshot_wake, NULL, &changed};
+    assert(go_select_timeout(&snapshot_case, 1, WAIT_MS).selected_case == 0 && changed);
+    fips_lan_snapshot snap;
+    assert(fipsd_mdns_snapshot(mdns[0], &snap) == 0 && snap.node_count == 1);
+    assert(!strcmp(snap.nodes[0].npub, npub[1]) && snap.nodes[0].endpoint_count == 1);
+    assert(snap.nodes[0].endpoints[0].port == port[1]);
     /* ... and an IK link forms both ways, with no configured peer. */
     for (size_t i = 0; i < 2; ++i) {
         fipsd_node_notice *up = nt_await(&nodes[i], FIPSD_NOTICE_LINK_UP, &nodes[1 - i].identity.node_addr, WAIT_MS);
@@ -369,6 +384,7 @@ int main(void)
     }
     assert(fipsd_netmon_instances() == monitors);
     go_channel_unref(a_wake);
+    go_channel_unref(snapshot_wake);
     puts("mdns two nodes: discovered without configuration, IK link both ways; cross-scope and isolated types filtered;"
          " one netmon per node, re-announced on an address change: ok");
     return 0;

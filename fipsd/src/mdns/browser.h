@@ -55,6 +55,9 @@ void fipsd_mdns_browser_restart(fipsd_mdns_browser *b, uint64_t now_ms);
 /* The next resolved instance whose records changed since it was last
  * reported; false when none. */
 bool fipsd_mdns_browser_next_resolved(fipsd_mdns_browser *b, fipsd_mdns_resolved *out);
+/* Iterate the current view without consuming change notifications. Cursor
+ * starts at zero and is valid until the cache next changes. */
+bool fipsd_mdns_browser_resolved_at(const fipsd_mdns_browser *b, size_t *cursor, fipsd_mdns_resolved *out);
 /* The next instance that stopped resolving; false when none. */
 bool fipsd_mdns_browser_next_removed(fipsd_mdns_browser *b, char *fullname, size_t cap);
 /* The query due at now_ms, or 0 when none is (or it does not fit cap). */

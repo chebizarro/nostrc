@@ -196,6 +196,7 @@ static bool resolve(const fipsd_mdns_browser *b, const instance *in, fipsd_mdns_
     (void)fipsd_mdns_name_to_text(&target, out->host, sizeof out->host);
     out->port = port;
     out->txt_len = txt->rr.rdlen; memcpy(out->txt, txt->rr.rdata, txt->rr.rdlen);
+    if (!sig) return true;
     uint64_t h = 1469598103934665603ull;
     h = fnv(h, &port, sizeof port);
     for (size_t i = 0; i < target.len; ++i) { uint8_t c = target.wire[i]; c = c >= 'A' && c <= 'Z' ? (uint8_t)(c + 32) : c; h = fnv(h, &c, 1); }
@@ -306,6 +307,14 @@ bool fipsd_mdns_browser_next_resolved(fipsd_mdns_browser *b, fipsd_mdns_resolved
         if (!resolve(b, in, out, &sig, NULL, NULL, NULL)) continue;
         in->signature = sig; in->reported = true;
         return true;
+    }
+    return false;
+}
+bool fipsd_mdns_browser_resolved_at(const fipsd_mdns_browser *b, size_t *cursor, fipsd_mdns_resolved *out)
+{
+    while (*cursor < FIPSD_MDNS_INSTANCES_MAX) {
+        const instance *in = &b->inst[(*cursor)++];
+        if (in->used && has_live_ptr_to(b, &in->name) && resolve(b, in, out, NULL, NULL, NULL, NULL)) return true;
     }
     return false;
 }

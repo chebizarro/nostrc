@@ -49,6 +49,7 @@
 #include "nostr-subscription.h"
 #include "nostr-tag.h"
 #include "../src/relay-private.h"
+#include "../src/connection-private.h"
 #include "../src/subscription-private.h"
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -62,11 +63,13 @@ typedef enum {
     REQ_GATED,          /* auth-required: until authenticated, then EVENT+EOSE */
     REQ_REFUSE_ALWAYS,  /* auth-required: even after AUTH (identity not enough) */
     REQ_BLOCKED,        /* blocked: */
-    REQ_RATE_ONCE       /* first REQ rate-limited:, then EVENT+EOSE */
+    REQ_RATE_ONCE,      /* first REQ rate-limited:, then EVENT+EOSE */
+    REQ_LIVE           /* initial EOSE only; EVENT is sent later on command */
 } ReqPolicy;
 
-enum { CMD_RECHALLENGE = 1, CMD_DROP = 2, CMD_PUBLISH_OK, CMD_PUBLISH_REJECT, CMD_REPLAY };
+enum { CMD_RECHALLENGE = 1, CMD_DROP = 2, CMD_PUBLISH_OK, CMD_PUBLISH_REJECT, CMD_REPLAY, CMD_LIVE };
 static void fixture_signal(void);
+static void capture_req(int n, const char *text);
 
 typedef struct {
     struct lws_context *ctx;
@@ -84,6 +87,7 @@ typedef struct {
     atomic_int publishes;
     atomic_int recovered_since;
     atomic_bool expect_recovery_since;
+    atomic_bool capture_reqs;
     atomic_int connections;
     atomic_int reqs;
     atomic_int auths;          /* ["AUTH",...] frames received */
@@ -185,6 +189,7 @@ static void on_req(struct lws *wsi, Conn *c, const char *text) {
         nostr_envelope_free(env);
     }
     int n = atomic_fetch_add(&fx.reqs, 1);
+    if (atomic_load(&fx.capture_reqs) && n < 2) capture_req(n, text);
     ReqPolicy policy = (ReqPolicy)atomic_load(&fx.policy);
     const char *closed = NULL;
     if (policy == REQ_BLOCKED) closed = "blocked: you are blocked";
@@ -195,7 +200,8 @@ static void on_req(struct lws *wsi, Conn *c, const char *text) {
         push(wsi, c, fmt("[\"CLOSED\",\"%s\",\"%s\"]", id, closed));
         return;
     }
-    push(wsi, c, fmt("[\"EVENT\",\"%s\",%s]", id, fx.event_json));
+    if (policy != REQ_LIVE || n > 0)
+        push(wsi, c, fmt("[\"EVENT\",\"%s\",%s]", id, fx.event_json));
     push(wsi, c, fmt("[\"EOSE\",\"%s\"]", id, NULL));
 }
 
@@ -221,10 +227,11 @@ static int callback(struct lws *wsi, enum lws_callback_reasons reason,
                 "[\"OK\",\"%s\",false,\"%s\"]", a->publish_id,
                 cmd == CMD_PUBLISH_OK ? "" : "blocked: fixture rejection"));
         }
-        if (cmd == CMD_REPLAY)
+        if (cmd == CMD_REPLAY || cmd == CMD_LIVE)
             for (size_t i = 0; i < a->subscriptions_count; i++) {
                 push(fx.active, a, fmt("[\"EVENT\",\"%s\",%s]", a->subscriptions[i], fx.event_json));
-                push(fx.active, a, fmt("[\"EOSE\",\"%s\"]", a->subscriptions[i], NULL));
+                if (cmd == CMD_REPLAY)
+                    push(fx.active, a, fmt("[\"EOSE\",\"%s\"]", a->subscriptions[i], NULL));
             }
         if (cmd == CMD_REPLAY)
             push(fx.active, a, fmt("[\"OK\",\"%s\",true,\"%s\"]", "replay-barrier", ""));
@@ -315,6 +322,7 @@ static void fixture_start(ReqPolicy policy, bool accept) {
     atomic_store(&fx.publishes, 0);
     atomic_store(&fx.recovered_since, 0);
     atomic_store(&fx.expect_recovery_since, false);
+    atomic_store(&fx.capture_reqs, false);
     atomic_store(&fx.connections, 0);
     atomic_store(&fx.reqs, 0);
     atomic_store(&fx.auths, 0);
@@ -375,6 +383,7 @@ static struct {
     Boundary boundaries[64];
     int n_boundaries;
     int events;
+    char req_wire[2][1024];
     NostrRelayFrameInfo last_ok_frame;
     int ok_frames;
     char *sk;
@@ -393,11 +402,19 @@ static void fixture_signal(void) {
     pthread_mutex_unlock(&obs.mu);
 }
 
+static void capture_req(int n, const char *text) {
+    pthread_mutex_lock(&obs.mu);
+    CHECK(strlen(text) < sizeof(obs.req_wire[n]));
+    strcpy(obs.req_wire[n], text);
+    pthread_mutex_unlock(&obs.mu);
+}
+
 static void obs_reset(void) {
     pthread_mutex_lock(&obs.mu);
     for (int i = 0; i < obs.n_held; i++) nostr_relay_auth_request_unref(obs.held[i]);
     obs.n_held = obs.n_results = obs.n_boundaries = obs.events = obs.cancels = obs.ok_frames = 0;
     obs.challenges = 0;
+    memset(obs.req_wire, 0, sizeof(obs.req_wire));
     obs.async = false;
     pthread_mutex_unlock(&obs.mu);
 }
@@ -527,6 +544,105 @@ static NostrRelay *relay_connect(void) {
     CHECK(nostr_relay_wait_established(relay, 10000, &err));
     return relay;
 }
+
+static void test_reconnect_policy_bounds(void) {
+    Error *err = NULL;
+    NostrRelay *relay = nostr_relay_new(NULL, "ws://127.0.0.1", &err);
+    CHECK(relay && !err);
+    /* Drive the pool-owned failed dial accounting without wall-clock sleeps. */
+    for (unsigned i = 0; i < 12; i++) {
+        CHECK(nostr_relay_dial_try_claim(relay));
+        nostr_relay_dial_release(relay, false);
+        uint64_t base = i < 9 ? 1000ULL << i : 300000;
+        CHECK(relay->priv->backoff_ms >= 3 * base / 4 &&
+              relay->priv->backoff_ms < 5 * base / 4);
+    }
+
+    NostrRelayReconnectPolicy policy = {500, 15000, 100, 10, 25};
+    CHECK(nostr_relay_set_reconnect_policy(relay, &policy));
+    for (unsigned i = 0; i < 20; i++) {
+        CHECK(nostr_relay_dial_try_claim(relay));
+        nostr_relay_dial_release(relay, false);
+        CHECK(relay->priv->backoff_ms > 0 && relay->priv->backoff_ms <= 15000);
+    }
+    nostr_relay_reconnect_now(relay);
+    CHECK(nostr_relay_get_reconnect_attempt(relay) == 0);
+    CHECK(nostr_relay_get_next_reconnect_ms(relay) == 0);
+
+    policy.jitter_percent = 0;
+    CHECK(nostr_relay_set_reconnect_policy(relay, &policy));
+    policy.ws_hangup_seconds = 10;
+    CHECK(!nostr_relay_set_reconnect_policy(relay, &policy));
+    for (unsigned i = 0; i < 8; i++) {
+        CHECK(nostr_relay_dial_try_claim(relay));
+        nostr_relay_dial_release(relay, false);
+        CHECK(relay->priv->backoff_ms == (i < 5 ? 500ULL << i : 15000));
+    }
+    nostr_relay_reconnect_now(relay); /* coalesced */
+    CHECK(nostr_relay_get_reconnect_attempt(relay) == 8);
+    CHECK(nostr_relay_set_reconnect_policy(relay, NULL));
+    CHECK(nostr_relay_dial_try_claim(relay));
+    nostr_relay_dial_release(relay, false);
+    CHECK(relay->priv->backoff_ms >= 192000 && relay->priv->backoff_ms < 320000);
+    nostr_relay_free(relay);
+}
+
+static void reconnect_state(NostrRelay *relay, NostrRelayConnectionState old_state,
+                            NostrRelayConnectionState state, void *data) {
+    (void)relay; (void)old_state; (void)state; (void)data;
+    fixture_signal();
+}
+
+static void check_idle_policy(NostrRelay *relay, uint16_t ping, uint16_t hangup) {
+    nsync_mu_lock(&relay->priv->mutex);
+    CHECK(relay->connection &&
+          relay->connection->priv->idle_policy.secs_since_valid_ping == ping &&
+          relay->connection->priv->idle_policy.secs_since_valid_hangup == hangup);
+    nsync_mu_unlock(&relay->priv->mutex);
+}
+
+static void run_reconnect_policy(bool pool_owned) {
+    fixture_start(REQ_GATED, true);
+    Error *err = NULL;
+    NostrRelay *relay = nostr_relay_new(NULL, fx.url, &err);
+    CHECK(relay && !err);
+    NostrRelayReconnectPolicy policy = {60000, 60000, 0, 10, 25};
+    CHECK(nostr_relay_set_reconnect_policy(relay, &policy));
+    nostr_relay_set_state_callback(relay, reconnect_state, NULL);
+    nostr_relay_set_auth_callback(relay, on_challenge, NULL);
+
+    NostrSimplePool *pool = NULL;
+    if (pool_owned) {
+        /* Seed the pool-owned failure that precedes creation of a reader. */
+        CHECK(nostr_relay_dial_try_claim(relay));
+        nostr_relay_dial_release(relay, false);
+        pool = nostr_simple_pool_new();
+        CHECK(pool);
+        nostr_simple_pool_set_brown_list_enabled(pool, false);
+        nostr_simple_pool_add_relay(pool, nostr_relay_ref(relay));
+        nostr_simple_pool_ensure_relay_async(pool, fx.url);
+    } else {
+        CHECK(nostr_relay_connect(relay, &err));
+        CHECK(nostr_relay_wait_established(relay, 10000, &err));
+        WAIT_FOR(obs.challenges == 1);
+        check_idle_policy(relay, 10, 25);
+        fixture_command(CMD_DROP);
+    }
+    WAIT_FOR(nostr_relay_get_connection_state(relay) == NOSTR_RELAY_STATE_BACKOFF);
+    CHECK(nostr_relay_get_reconnect_attempt(relay) == 1);
+    CHECK(nostr_relay_get_next_reconnect_ms(relay) > 20000);
+    nostr_relay_reconnect_now(relay);
+    /* An AUTH challenge on the new socket proves a real upgrade before the
+     * 60s backoff could expire. It still goes through the normal AUTH path. */
+    WAIT_FOR(obs.challenges == (pool_owned ? 1 : 2));
+    check_idle_policy(relay, 10, 25);
+    if (pool) nostr_simple_pool_free(pool);
+    nostr_relay_free(relay);
+    fixture_stop();
+}
+
+static void test_reconnect_policy_wake(void) { run_reconnect_policy(false); }
+static void test_reconnect_policy_pool_wake(void) { run_reconnect_policy(true); }
 
 static NostrRelayAuthStatus status_of(NostrRelay *relay) {
     NostrRelayAuthStatus st;
@@ -1014,6 +1130,10 @@ static void test_pool_backoff(void) {
  * and wire fixture. The only bounded waits are hang watchdogs. */
 typedef struct {
     int events, eoses, closed;
+    uint64_t eose_generation;
+    NostrPoolRecovery recovery;
+    NostrSimplePool *pool;
+    int64_t last_live_since;
     bool block, entered, release, close_started, close_done, self_close;
 } HandleObs;
 
@@ -1021,6 +1141,7 @@ static void handle_event(NostrPoolSubscription *h, NostrIncomingEvent *in, void 
     HandleObs *o = data;
     pthread_mutex_lock(&obs.mu);
     o->events++;
+    if (o->pool) o->last_live_since = nostr_simple_pool_get_callback_live_since(o->pool);
     if (o->block) {
         o->entered = true;
         pthread_cond_broadcast(&obs.cv);
@@ -1038,8 +1159,13 @@ static void handle_state(NostrPoolSubscription *h, NostrRelay *relay, const char
     CHECK(info && info->frame.connection_generation > 0);
     HandleObs *o = data;
     pthread_mutex_lock(&obs.mu);
-    if (!strcmp(state, "EOSE")) o->eoses++;
-    else o->closed++;
+    if (!strcmp(state, "EOSE")) {
+        o->eoses++;
+        o->eose_generation = info->frame.connection_generation;
+    } else {
+        o->closed++;
+        o->recovery = info->recovery;
+    }
     pthread_cond_broadcast(&obs.cv);
     pthread_mutex_unlock(&obs.mu);
 }
@@ -1127,6 +1253,94 @@ static void test_handles(void) {
     CHECK(before[0].url[0] && after[0].url[0]); /* outlive pool */
     nostr_simple_pool_snapshot_relays_free(before, n);
     nostr_simple_pool_snapshot_relays_free(after, n);
+}
+
+static void run_handle_recovery_filters(bool preserve, bool auth) {
+    PoolCase pc = pool_case(auth ? REQ_GATED : REQ_LIVE, true,
+                            NOSTR_RELAY_AUTH_ON_DEMAND, auth);
+    if (auth) CHECK(nostr_simple_pool_set_recovery_window(pc.pool, 60));
+    atomic_store(&fx.capture_reqs, true);
+
+    NostrFilters *filters = nostr_filters_new();
+    NostrFilter *f = nostr_filter_new();
+    int kind = 1;
+    nostr_filter_set_kinds(f, &kind, 1);
+    nostr_filter_set_since_i64(f, 42);
+    nostr_filter_set_limit(f, 3);
+    CHECK(nostr_filters_add(filters, f));
+    nostr_filter_free(f);
+    f = nostr_filter_new();
+    kind = 2;
+    nostr_filter_set_kinds(f, &kind, 1);
+    nostr_filter_set_limit(f, 7);
+    CHECK(nostr_filters_add(filters, f));
+    nostr_filter_free(f);
+
+    HandleObs o = {.pool = pc.pool};
+    const char *urls[] = {fx.url};
+    const int64_t started = (int64_t)time(NULL);
+    const uint64_t conn = nostr_relay_get_connection_generation(pc.relay);
+    NostrPoolSubscription *h = preserve
+        ? nostr_simple_pool_subscription_open_full(pc.pool, urls, 1, filters,
+                                                   false, true, handle_event, handle_state, &o)
+        : nostr_simple_pool_subscription_open(pc.pool, urls, 1, filters,
+                                              false, handle_event, handle_state, &o);
+    CHECK(h);
+    nostr_filters_free(filters);
+    if (auth) {
+        WAIT_FOR(o.eoses == 1 && obs.n_results == 1);
+        CHECK(o.closed == 1 && o.recovery == NOSTR_POOL_RECOVERY_AWAIT_AUTH);
+        CHECK(obs.results[0].state == NOSTR_RELAY_AUTH_STATE_ACCEPTED);
+        CHECK(o.eose_generation == conn && atomic_load(&fx.auths) == 1);
+    } else {
+        WAIT_FOR(o.eoses == 1);
+        CHECK(o.events == 0);
+        fixture_command(CMD_LIVE);
+        WAIT_FOR(o.events == 1); /* event after initial EOSE, before loss */
+        CHECK(o.last_live_since > 0);
+        fixture_command(CMD_DROP);
+        WAIT_FOR(o.eoses == 2);
+        CHECK(o.eose_generation > conn && o.events == 2 && o.closed == 0);
+        CHECK(o.last_live_since == 0); /* recovered history must not inherit live EOSE */
+    }
+    CHECK(atomic_load(&fx.reqs) == 2);
+    pthread_mutex_lock(&obs.mu);
+    const char *first = strchr(obs.req_wire[0] + strlen("[\"REQ\",\""), '"');
+    const char *second = strchr(obs.req_wire[1] + strlen("[\"REQ\",\""), '"');
+    CHECK(first && second);
+    /* Everything after the subscription ID (which can change after CLOSED)
+     * must be byte-identical with preservation enabled. */
+    CHECK((strcmp(first, second) == 0) == preserve);
+    for (int i = 0; i <= 1; i++) {
+        NostrEnvelope *env = nostr_envelope_parse(obs.req_wire[i]);
+        CHECK(env && env->type == NOSTR_ENVELOPE_REQ);
+        NostrFilters *wire = ((NostrReqEnvelope *)env)->filters;
+        CHECK(wire && wire->count == 2);
+        CHECK(wire->filters[0].limit == 3 && wire->filters[1].limit == 7);
+        if (i == 0 || preserve) {
+            CHECK(wire->filters[0].since == 42 && wire->filters[1].since == 0);
+        } else {
+            int64_t since = wire->filters[0].since;
+            CHECK(since >= started - 65 && since <= (int64_t)time(NULL));
+            CHECK(wire->filters[1].since == since);
+        }
+        nostr_envelope_free(env);
+    }
+    pthread_mutex_unlock(&obs.mu);
+    nostr_pool_subscription_free(h);
+    pool_case_end(&pc);
+}
+
+static void test_handle_reconnect_filters(void) {
+    run_handle_recovery_filters(false, false);
+    obs_reset();
+    run_handle_recovery_filters(true, false);
+}
+
+static void test_handle_auth_filters(void) {
+    run_handle_recovery_filters(false, true);
+    obs_reset();
+    run_handle_recovery_filters(true, true);
 }
 
 static void test_handle_held_close(void) {
@@ -1424,11 +1638,16 @@ int main(int argc, char **argv) {
     nostr_event_free(ev);
 
     struct { const char *name; void (*fn)(void); } cases[] = {
+        { "reconnect-policy-bounds", test_reconnect_policy_bounds },
+        { "reconnect-policy-wake", test_reconnect_policy_wake },
+        { "reconnect-policy-pool-wake", test_reconnect_policy_pool_wake },
         { "accept", test_accept }, { "reject-hold", test_reject_hold },
         { "cancel", test_cancel }, { "legacy", test_legacy },
         { "unanswered", test_unanswered }, { "admission", test_admission },
         { "pool-auth", test_pool_auth }, { "pool-reject", test_pool_reject },
         { "pool-refused", test_pool_refused }, { "pool-handrolled", test_pool_handrolled }, { "pool-reconnect", test_pool_reconnect },
+        { "handle-reconnect-filters", test_handle_reconnect_filters },
+        { "handle-auth-filters", test_handle_auth_filters },
         { "handles", test_handles }, { "handle-self-close", test_handle_self_close }, { "handle-held-close", test_handle_held_close },
         { "handle-close-race", test_handle_close_race },
         { "handle-backoff-snapshot", test_handle_backoff_snapshot },

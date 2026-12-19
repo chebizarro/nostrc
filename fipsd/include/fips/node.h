@@ -16,7 +16,7 @@
  *
  * Conventions
  *   - Handles are opaque. Structures the library fills (fips_node_status,
- *     fips_peer_status, fips_event) are fixed-size: later versions only give
+ *     fips_peer_status, fips_event, fips_lan_snapshot) are fixed-size: later versions only give
  *     meaning to their reserved space, so their size never changes.
  *   - Every function that can fail returns 0 or a positive errno value (as
  *     pthreads does); it does not rely on the caller's errno. Results come
@@ -83,8 +83,9 @@ extern "C" {
  *   4: fips_node_peer_connect (a dial to a peer at a given address).
  *   5: the Nostr rendezvous's health: fips_node_status.rendezvous and its
  *      relay counts, FIPS_EVENT_RENDEZVOUS, DEGRADED once the rendezvous has
- *      failed, and ENETDOWN from fips_node_peer_add on a failed one. */
-#define FIPS_NODE_ABI_VERSION 5u
+ *      failed, and ENETDOWN from fips_node_peer_add on a failed one.
+ *   6: LAN snapshot, LAN_CHANGED event and report-only browser mode. */
+#define FIPS_NODE_ABI_VERSION 6u
 FIPS_NODE_API unsigned fips_node_abi_version(void);
 /* The library's release, e.g. "0.1.1". */
 FIPS_NODE_API const char *fips_node_version(void);
@@ -153,6 +154,16 @@ FIPS_NODE_API int fips_node_config_set_workers(fips_node_config *config, int wor
 FIPS_NODE_API int fips_node_config_set_stop_bounds(fips_node_config *config, unsigned quiesce_ms,
                                                    unsigned grace_ms);
 
+/* Enable an mDNS-only browser instead of a mesh node (default false).
+ * Browses even without a UDP transport and never advertises or dials. No
+ * FIPS identity, state directory, responder, transport, STUN, Nostr actor
+ * or TCP stack is opened. From YAML only the LAN service type and scope
+ * (including its existing Nostr app fallback) are used; LAN is enabled
+ * regardless of lan.enabled. Peer and stream operations that require a mesh
+ * return ENOTSUP. Create returns ENOTSUP where mDNS is not implemented.
+ * EINVAL for a NULL configuration. */
+FIPS_NODE_API int fips_node_config_set_lan_report_only(fips_node_config *config, bool enabled);
+
 /* ---- lifecycle -------------------------------------------------------- */
 
 /* Builds a node from `config` (which the caller still owns and may free
@@ -164,7 +175,8 @@ FIPS_NODE_API int fips_node_create(const fips_node_config *config, fips_node **o
                                    char *error, size_t error_len);
 /* Starts the node and returns once it runs (its identity is loaded, the
  * transports are bound or failed, configured peers are being dialled) or its
- * start failed. Errors: EALREADY (started before), EIO (start-up failed: the
+ * start failed. In report-only mode waits for mDNS socket startup, not for
+ * any particular interface or advert. Errors: EALREADY (started before), EIO (start-up failed: the
  * node is FAILED; see the log), EAGAIN or ENOMEM (no runtime thread). */
 FIPS_NODE_API int fips_node_start(fips_node *node);
 
@@ -351,6 +363,43 @@ typedef enum fips_connect_outcome {
 FIPS_NODE_API int fips_node_peer_connect(fips_node *node, const char *npub, const char *transport,
                                          const char *addr, unsigned flags, fips_connect_outcome *outcome);
 
+/* ---- LAN discovery (ABI 6) ------------------------------------------- */
+#define FIPS_LAN_SNAPSHOT_VERSION 1u
+#define FIPS_LAN_MAX_NODES 64u
+#define FIPS_LAN_MAX_ENDPOINTS 4u
+
+typedef struct fips_lan_endpoint {
+    uint8_t address[16]; /* network bytes, unused tail zero for IPv4 */
+    uint32_t scope_id;  /* IPv6 interface scope (0 for IPv4) */
+    uint16_t port;      /* host byte order, UDP */
+    uint8_t address_len; /* 4 (IPv4) or 16 (IPv6) */
+    uint8_t reserved;
+} fips_lan_endpoint;
+
+typedef struct fips_lan_node {
+    char npub[FIPS_NPUB_MAX];
+    uint32_t endpoint_count;
+    uint32_t reserved;
+    fips_lan_endpoint endpoints[FIPS_LAN_MAX_ENDPOINTS];
+} fips_lan_node;
+
+typedef struct fips_lan_snapshot {
+    uint64_t generation; /* per handle, starts at 0; changes with the view */
+    uint32_t version;    /* FIPS_LAN_SNAPSHOT_VERSION, written by the library */
+    uint32_t node_count;
+    fips_lan_node nodes[FIPS_LAN_MAX_NODES];
+} fips_lan_snapshot;
+
+/* Copy the latest published mDNS view into caller storage. It can be empty
+ * and is bounded (excess nodes/endpoints omitted; order is unspecified).
+ * Rows are untrusted hints, not authenticated peers or authorization. Check
+ * on-link scope again before dialing and authenticate the exact node key.
+ * The caller owns the copy; it stays valid across changes, stop and destroy.
+ * Concurrent reads and stop are safe; do not race destroy or share a writable
+ * out buffer. 0, EINVAL (NULL), ENOTSUP (LAN unavailable/inactive on a
+ * running node), or ENETDOWN (not running); out is untouched on error. */
+FIPS_NODE_API int fips_node_lan_snapshot(fips_node *node, fips_lan_snapshot *out);
+
 /* ---- events ----------------------------------------------------------- */
 
 typedef enum fips_event_kind {
@@ -374,7 +423,9 @@ typedef enum fips_event_kind {
      * node's advert is published; value: the new fips_rendezvous_state, the
      * rest is in fips_node_status (ABI 5). A change to FAILED comes with
      * FIPS_EVENT_STATE (DEGRADED) when the node was RUNNING. */
-    FIPS_EVENT_RENDEZVOUS = 11
+    FIPS_EVENT_RENDEZVOUS = 11,
+    /* The LAN view changed. Reread it on this event AND on OVERFLOW (ABI 6). */
+    FIPS_EVENT_LAN_CHANGED = 12
 } fips_event_kind;
 
 typedef struct fips_event {
@@ -393,7 +444,8 @@ typedef struct fips_event {
  * WSAEventSelect). Owned by the node and valid until fips_node_destroy();
  * only wait on it (do not read, write or close it). Level-triggered: it stays
  * readable until fips_node_next_event() has taken the last queued event.
- * Valid from create, so a host can watch it before starting. */
+ * Valid from create, so a host can watch it before starting. Use one owner
+ * to watch the descriptor and drain fips_node_next_event() until EAGAIN. */
 FIPS_NODE_API int fips_node_event_fd(fips_node *node, fips_socket_t *out);
 /* Takes the oldest queued event without blocking: 0, or EAGAIN when none is
  * queued. Events are hints in order of occurrence; the status functions

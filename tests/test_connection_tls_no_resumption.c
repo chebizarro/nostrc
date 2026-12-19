@@ -45,10 +45,13 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "connection-private.h" /* nostr_connection_wait_handshake */
 #include "nostr-connection.h"
+#include "nostr-simple-pool.h"
+#include "relay-private.h"
 
 #define CHECK(cond, msg)                                                     \
     do {                                                                     \
@@ -71,7 +74,7 @@ static EVP_PKEY *g_key;
 static X509 *g_cert;
 static char *g_cert_pem;
 
-static void make_certificate(void) {
+static void make_certificate(const char *san) {
     g_key = EVP_EC_gen("P-256");
     CHECK(g_key, "key generation");
     g_cert = X509_new();
@@ -80,16 +83,18 @@ static void make_certificate(void) {
     ASN1_INTEGER_set(X509_get_serialNumber(g_cert), 1);
     X509_gmtime_adj(X509_getm_notBefore(g_cert), -3600);
     X509_gmtime_adj(X509_getm_notAfter(g_cert), 3600L * 24);
-    X509_NAME *name = X509_get_subject_name(g_cert);
-    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)"127.0.0.1",
-                               -1, -1, 0);
-    X509_set_issuer_name(g_cert, name);
+    X509_NAME *name = X509_NAME_new();
+    const unsigned char *cn = (const unsigned char *)(strchr(san, ':') + 1);
+    CHECK(name && X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, cn, -1, -1, 0) &&
+          X509_set_subject_name(g_cert, name) && X509_set_issuer_name(g_cert, name),
+          "certificate identity");
+    X509_NAME_free(name);
     X509_set_pubkey(g_cert, g_key);
     X509V3_CTX v3;
     X509V3_set_ctx_nodb(&v3);
     X509V3_set_ctx(&v3, g_cert, g_cert, NULL, NULL, 0);
-    static const char *const extensions[][2] = {
-        { "subjectAltName", "IP:127.0.0.1" },
+    const char *const extensions[][2] = {
+        { "subjectAltName", san },
         { "basicConstraints", "critical,CA:TRUE" },
         { "keyUsage", "critical,digitalSignature,keyCertSign" },
         { "extendedKeyUsage", "serverAuth" },
@@ -136,6 +141,9 @@ static Hello g_hellos[MAX_HELLOS]; /* guarded by g_lock, in handshake order */
 static int g_nhellos;              /* guarded by g_lock */
 static int g_worker_fds[MAX_HELLOS];
 static pthread_t g_workers[MAX_HELLOS];
+#define PINNED_NAME "pinned.test.invalid"
+static int g_dial_events[2] = { -1, -1 }; /* upgrade fd, -1 for TLS refusal, -2 for redirect */
+static int g_redirect_port;
 static int g_nworkers; /* acceptor thread only, read after it is joined */
 
 typedef struct {
@@ -222,11 +230,26 @@ static void *serve(void *arg) {
         fprintf(stderr, "server handshake failed:\n");
         ERR_print_errors_fp(stderr);
     }
+    if (g_dial_events[1] >= 0 && pending.hello.failed) {
+        int refused = -1;
+        CHECK(write(g_dial_events[1], &refused, sizeof refused) == sizeof refused, "TLS refusal event");
+    }
     pthread_mutex_lock(&g_lock);
     if (g_nhellos < MAX_HELLOS) g_hellos[g_nhellos++] = pending.hello;
     pthread_mutex_unlock(&g_lock);
     char head[8192];
     if (!pending.hello.failed && read_head(ssl, head, sizeof head)) {
+        if (g_redirect_port && !strncmp(head, "GET /redirect ", sizeof("GET /redirect ") - 1)) {
+            char redirect[192];
+            snprintf(redirect, sizeof redirect,
+                     "HTTP/1.1 302 Found\r\nLocation: wss://127.0.0.1:%d/\r\n"
+                     "Content-Length: 0\r\nConnection: close\r\n\r\n", g_redirect_port);
+            write_all(ssl, redirect);
+            int sent = -2;
+            CHECK(write(g_dial_events[1], &sent, sizeof sent) == sizeof sent, "redirect event");
+            SSL_free(ssl);
+            return NULL;
+        }
         char *accept = websocket_accept(head);
         if (accept) {
             char reply[256];
@@ -238,6 +261,16 @@ static void *serve(void *arg) {
                      accept);
             free(accept);
             write_all(ssl, reply);
+            if (g_dial_events[1] >= 0) {
+                const char *sni = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+                CHECK(sni && !strcmp(sni, PINNED_NAME), "SNI must be the URL hostname");
+                const char *host = strstr(head, "\r\nHost: " PINNED_NAME);
+                if (!host) host = strstr(head, "\r\nhost: " PINNED_NAME);
+                CHECK(host && (host[sizeof("\r\nHost: " PINNED_NAME) - 1] == '\r' ||
+                               host[sizeof("\r\nHost: " PINNED_NAME) - 1] == ':'),
+                      "Host must be the URL hostname");
+                CHECK(write(g_dial_events[1], &fd, sizeof fd) == sizeof fd, "upgrade event");
+            }
             /* Kept open (frames ignored) until the client or the end closes it. */
             while (SSL_read(ssl, head, sizeof head) > 0)
                 ;
@@ -407,12 +440,222 @@ static void control_connect(int established_before) {
     CHECK(atomic_load(&g_lws_established) > established_before, "control lws never connected");
 }
 
+/* One real TCP/TLS fixture, with the DNS answers controlled per attempt. */
+typedef struct {
+    atomic_int calls;
+    const char *host;
+    unsigned port;
+    bool rebind;
+    int state_events[2];
+    unsigned backoffs; /* reader thread only */
+    uint64_t backoff_deadline[2];
+} FakeDns;
+
+static uint64_t dial_monotonic_ms(void) {
+    struct timespec now;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0, "monotonic clock");
+    return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
+
+static void dial_state_changed(NostrRelay *relay, NostrRelayConnectionState old_state,
+                               NostrRelayConnectionState state, void *data) {
+    (void)old_state;
+    FakeDns *dns = data;
+    if (state == NOSTR_RELAY_STATE_BACKOFF) {
+        CHECK(dns->backoffs < 2, "unexpected further backoff");
+        nsync_mu_lock(&relay->priv->mutex);
+        dns->backoff_deadline[dns->backoffs++] = relay->priv->next_reconnect_time_ms;
+        nsync_mu_unlock(&relay->priv->mutex);
+    } else if (state != NOSTR_RELAY_STATE_CONNECTED) {
+        return;
+    }
+    int event = state;
+    CHECK(write(dns->state_events[1], &event, sizeof event) == sizeof event, "relay state event");
+}
+
+static bool fake_resolve(const char *host, unsigned port, GoContext *cancel,
+                         NostrDialEmitAddress emit, void *emit_data, void *data) {
+    FakeDns *dns = data;
+    CHECK(!strcmp(host, dns->host) && (!dns->port || port == dns->port),
+          "resolver receives the URL authority");
+    int attempt = atomic_fetch_add(&dns->calls, 1);
+    if (dns->rebind && attempt == 2) {
+        CHECK(cancel != NULL, "reconnect supplies its cancellation context");
+        CHECK(dns->backoffs == 1 && dial_monotonic_ms() < dns->backoff_deadline[0],
+              "wake must trigger resolution before the original deadline");
+    }
+    if (dns->rebind && attempt == 3)
+        CHECK(dns->backoffs == 2 && dial_monotonic_ms() >= dns->backoff_deadline[1],
+              "a rejected wake must honor the next backoff deadline");
+    if (!dns->rebind || attempt != 2) {
+        if (!emit("127.0.0.1", emit_data)) return false;
+    }
+    if (dns->rebind && (attempt == 0 || attempt == 2))
+        (void)emit("::1", emit_data);
+    return true; /* admission must stay rejected if emit returned false */
+}
+
+static bool allow_loopback_v4(const char *address, void *data) {
+    (void)data;
+    return strcmp(address, "127.0.0.1") == 0;
+}
+
+static int read_dial_event(int event_fd) {
+    struct pollfd pfd = { .fd = event_fd, .events = POLLIN };
+    int fd;
+    CHECK(poll(&pfd, 1, 15000) == 1 && pfd.revents & POLLIN, "server dial event");
+    CHECK(read(pfd.fd, &fd, sizeof fd) == sizeof fd, "read server dial event");
+    return fd;
+}
+
+static int dial_event(void) {
+    return read_dial_event(g_dial_events[0]);
+}
+
+static void run_client_child(const char *exe, const char *mode, const char *kind, const char *url) {
+    pid_t child = fork();
+    CHECK(child >= 0, "fork fresh TLS client");
+    if (!child) {
+        execl(exe, exe, mode, kind, url, NULL);
+        _exit(127);
+    }
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status),
+          "TLS client subprocess failed");
+}
+
+static int run_dial_policy_test(const char *exe) {
+    make_certificate("DNS:" PINNED_NAME);
+    char ca_path[] = "/tmp/nostrc-dial-policy-XXXXXX";
+    int ca_fd = mkstemp(ca_path);
+    CHECK(ca_fd >= 0, "mkstemp");
+    CHECK(write(ca_fd, g_cert_pem, strlen(g_cert_pem)) == (ssize_t)strlen(g_cert_pem), "write CA");
+    close(ca_fd);
+    CHECK(setenv("SSL_CERT_FILE", ca_path, 1) == 0 && pipe(g_dial_events) == 0, "setup dial fixture");
+    int redirect_target = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in redirect_addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t addr_len = sizeof redirect_addr;
+    CHECK(redirect_target >= 0 && bind(redirect_target, (struct sockaddr *)&redirect_addr, addr_len) == 0 &&
+          getsockname(redirect_target, (struct sockaddr *)&redirect_addr, &addr_len) == 0 &&
+          listen(redirect_target, 4) == 0, "redirect destination tripwire");
+    g_redirect_port = ntohs(redirect_addr.sin_port);
+    server_start();
+
+    /* A socket tripwire on the forbidden answer, same port as the permitted
+     * server. Even a failed TLS connection to it would leave it readable. */
+    int forbidden = socket(AF_INET6, SOCK_STREAM, 0), one = 1;
+    const struct sockaddr_in6 addr = { .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT,
+                                      .sin6_port = htons((uint16_t)g_port) };
+    CHECK(forbidden >= 0 && setsockopt(forbidden, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) == 0 &&
+          bind(forbidden, (const struct sockaddr *)&addr, sizeof addr) == 0 &&
+          listen(forbidden, 4) == 0, "forbidden destination tripwire");
+
+    char proxy[64], url[128], wrong_url[128];
+    snprintf(proxy, sizeof proxy, "127.0.0.1:%d", g_port);
+    CHECK(setenv("http_proxy", proxy, 1) == 0 && setenv("socks_proxy", proxy, 1) == 0,
+          "policy dials must ignore configured proxies");
+    snprintf(url, sizeof url, "wss://" PINNED_NAME ":%d/", g_port);
+    snprintf(wrong_url, sizeof wrong_url, "wss://wrong.test.invalid:%d/", g_port);
+
+    FakeDns dns = { .host = PINNED_NAME, .port = (unsigned)g_port, .rebind = true };
+    NostrDialPolicy policy = { fake_resolve, allow_loopback_v4, &dns };
+    CHECK(!nostr_connection_new_with_dial_policy(url, NULL, &policy),
+          "mixed answer must reject the entire initial dial");
+    CHECK(atomic_load(&dns.calls) == 1, "one lookup per attempt");
+    struct pollfd events[2] = {{ .fd = g_dial_events[0], .events = POLLIN },
+                              { .fd = forbidden, .events = POLLIN }};
+    CHECK(poll(events, 2, 0) == 0, "rejected initial attempt must not dial either address");
+
+    NostrSimplePool *pool = nostr_simple_pool_new_with_dial_policy(&policy);
+    CHECK(pool, "policy pool");
+    NostrRelay *legacy = nostr_relay_new(NULL, url, NULL);
+    CHECK(legacy, "legacy relay");
+    nostr_simple_pool_add_relay(pool, legacy);
+    CHECK(pool->relay_count == 0, "policy pool must reject externally constructed relays");
+    nostr_relay_free(legacy);
+    nostr_simple_pool_ensure_relay(pool, url);
+    int first = dial_event();
+    CHECK(first >= 0 && atomic_load(&dns.calls) == 2, "approved initial pool dial");
+    CHECK(pool->relay_count == 1 && pipe(dns.state_events) == 0, "relay state fixture");
+    NostrRelay *relay = pool->relays[0];
+    NostrRelayReconnectPolicy recovery = {60000, 60000, 0, 10, 25};
+    CHECK(nostr_relay_set_reconnect_policy(relay, &recovery), "set reconnect policy alongside dial policy");
+    nostr_relay_set_state_callback(relay, dial_state_changed, &dns);
+    CHECK(shutdown(first, SHUT_RDWR) == 0, "induce a real connection loss");
+    CHECK(read_dial_event(dns.state_events[0]) == NOSTR_RELAY_STATE_BACKOFF &&
+          nostr_relay_get_next_reconnect_ms(relay) > 20000, "initial backoff awaits a recovery wake");
+
+    /* Bound future retries without shortening the active wait. Only this
+     * explicit wake can make the first reconnect beat the original deadline. */
+    recovery.initial_delay_ms = recovery.max_delay_ms = 1500;
+    CHECK(nostr_relay_set_reconnect_policy(relay, &recovery), "configure the next backoff");
+    nostr_relay_reconnect_now(relay);
+    CHECK(read_dial_event(dns.state_events[0]) == NOSTR_RELAY_STATE_BACKOFF,
+          "rejected wake-triggered dial must return to backoff");
+    int next = dial_event();
+    CHECK(next >= 0 && next != first && atomic_load(&dns.calls) == 4,
+          "only a newly approved reconnect may upgrade");
+    CHECK(poll(&events[1], 1, 0) == 0, "rejected reconnect reached the forbidden address");
+    CHECK(read_dial_event(dns.state_events[0]) == NOSTR_RELAY_STATE_CONNECTED,
+          "approved reconnect must be installed");
+    nsync_mu_lock(&relay->priv->mutex);
+    CHECK(relay->connection &&
+          relay->connection->priv->idle_policy.secs_since_valid_ping == recovery.ws_ping_seconds &&
+          relay->connection->priv->idle_policy.secs_since_valid_hangup == recovery.ws_hangup_seconds,
+          "pinned socket must retain configured keepalive");
+    nsync_mu_unlock(&relay->priv->mutex);
+    nostr_simple_pool_free(pool);
+    close(dns.state_events[0]);
+    close(dns.state_events[1]);
+
+    snprintf(url, sizeof url, "wss://" PINNED_NAME ":%d/redirect", g_port);
+    NostrConnection *redirect = nostr_connection_new_with_dial_policy(url, NULL, &policy);
+    CHECK(redirect, "dial the approved server for redirect test");
+    CHECK(nostr_connection_wait_handshake(redirect, 10000) == -1, "redirected upgrade must fail");
+    CHECK(dial_event() == -2, "approved server must actually issue a redirect");
+    struct pollfd redirect_probe = { .fd = redirect_target, .events = POLLIN };
+    CHECK(poll(&redirect_probe, 1, 0) == 0, "redirect URL must not be dialed");
+    nostr_connection_release(redirect);
+    nostr_connection_shutdown();
+    snprintf(url, sizeof url, "wss://" PINNED_NAME ":%d/", g_port);
+
+    run_client_child(exe, "--dial-negative", "untrusted", url);
+    CHECK(dial_event() == -1, "pinned connection must refuse untrusted certificate");
+    run_client_child(exe, "--dial-negative", "hostname", wrong_url);
+    CHECK(dial_event() == -1, "pinned connection must verify the original hostname");
+
+    server_stop();
+    close(forbidden);
+    close(redirect_target);
+    close(g_dial_events[0]);
+    close(g_dial_events[1]);
+    unlink(ca_path);
+    X509_free(g_cert);
+    EVP_PKEY_free(g_key);
+    free(g_cert_pem);
+    printf("PASS: libwebsockets %s policy pinning, reconnect, SNI/Host and strict TLS\n",
+           lws_get_library_version());
+    return 0;
+}
+
 /* ---- the checks ------------------------------------------------------------------- */
 
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
+    unsetenv("NOSTR_TEST_MODE");
+    if (argc == 2 && !strcmp(argv[1], "--dial-policy")) return run_dial_policy_test(argv[0]);
+    if (argc == 4 && !strcmp(argv[1], "--dial-negative")) {
+        bool untrusted = !strcmp(argv[2], "untrusted");
+        if (untrusted) setenv("SSL_CERT_FILE", "/dev/null", 1);
+        FakeDns dns = { .host = untrusted ? PINNED_NAME : "wrong.test.invalid" };
+        NostrDialPolicy policy = { fake_resolve, allow_loopback_v4, &dns };
+        NostrConnection *conn = nostr_connection_new_with_dial_policy(argv[3], NULL, &policy);
+        CHECK(!conn || nostr_connection_wait_handshake(conn, 10000) != 1,
+              "pinned TLS accepted an invalid peer");
+        if (conn) nostr_connection_release(conn);
+        return 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "--negative")) {
-        unsetenv("NOSTR_TEST_MODE");
         if (!strcmp(argv[2], "untrusted")) setenv("SSL_CERT_FILE", "/dev/null", 1);
         NostrConnection *connection = nostr_connection_new(argv[3]);
         CHECK(!connection || nostr_connection_wait_handshake(connection, 10000) != 1,
@@ -420,9 +663,8 @@ int main(int argc, char **argv) {
         if (connection) nostr_connection_release(connection);
         return 0;
     }
-    unsetenv("NOSTR_TEST_MODE"); /* the real network path */
     lws_set_log_level(LLL_ERR, NULL);
-    make_certificate();
+    make_certificate("IP:127.0.0.1");
 
     /* libnostr's context loads OpenSSL's default verify paths: trust the
      * certificate through SSL_CERT_FILE (read when the context is made). */
@@ -562,5 +804,6 @@ int main(int argc, char **argv) {
     EVP_PKEY_free(g_key);
     free(g_cert_pem);
     printf("PASS: no libnostr TLS connection offered or resumed a session\n");
+    run_client_child(argv[0], "--dial-policy", NULL, NULL);
     return 0;
 }
