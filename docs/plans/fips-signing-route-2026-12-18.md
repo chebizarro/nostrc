@@ -578,7 +578,7 @@ Against a real `signetd` with persistent custody:
 - Enabled-but-broken configuration (bad port, missing YAML, bad key file permissions, symlinked key file) exits nonzero. A build without the option rejects `[fips] enabled=true`.
 - SIGHUP with a changed `[fips]` value warns restart-only and keeps the running snapshot.
 - A stream request concurrent with a relay request, and concurrent with SIGHUP, completes without deadlock.
-- With two pending-pairing connections open, a bound client still signs over FIPS.
+- A revoked or unbound client's request on a FIPS connection receives Signet's normal encrypted error reply, and that connection is still closed at the prove deadline. (Replaces an earlier pending-pairing check: Signet decides pairing synchronously, so it never has a pending-pairing connection.)
 - `signetctl provision` returns a link with `fips` and `fips_port` when the listener is running and without them when it is not.
 - Shutdown with a live stream and with a request in flight drains cleanly.
 - CMake and Meson, each enabled and disabled; `signet/tests/check_test_parity.sh` passes.
