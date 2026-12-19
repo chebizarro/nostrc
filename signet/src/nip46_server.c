@@ -347,15 +347,15 @@ static int signet_nip46_lookup_binding(SignetKeyStore *keys,
                                        int64_t now,
                                        char **out_agent_id,
                                        char **out_bound_secret_hash,
-                                       uint64_t *out_generation) {
+                                       uint64_t *out_generation, char **out_peer) {
   if (out_generation) *out_generation = 0;
   SignetStore *st = signet_key_store_get_store(keys);
   if (st)
-    return signet_store_lookup_client_binding(st, client_pubkey_hex, now,
-                                              out_agent_id, out_bound_secret_hash);
-  return signet_key_store_ephemeral_lookup_client(keys, client_pubkey_hex,
+    return signet_store_lookup_routed_binding(st, client_pubkey_hex, now,
+                                              out_agent_id, out_bound_secret_hash, out_peer);
+  return signet_key_store_ephemeral_lookup_route(keys, client_pubkey_hex,
                                                   out_agent_id, out_bound_secret_hash,
-                                                  out_generation);
+                                                  out_generation, out_peer);
 }
 
 /* NIP-46 logout: end @client_pubkey_hex's session on whichever backend
@@ -402,6 +402,7 @@ struct SignetNip46Server {
   char *identity;
   /* Decision -> key store -> SQLite. No relay or sink handoff under this lock. */
   GMutex decision;
+  gint64 pin_log_after;
   GCond logout_done;
   bool logout_in_progress;
 #ifdef SIGNET_ENABLE_TEST_HOOKS
@@ -556,7 +557,7 @@ typedef struct {
   bool *policy_ok;
   const char **code;
   char **error;
-  SignetReplayCache *durable_budget;
+  SignetReplayCache *pairing_budget;
   const char *event_id;
   int64_t created_at;
   SignetReplayResult *replay_result;
@@ -584,9 +585,12 @@ static bool signet_nip46_admit_connect(const char *agent_id,
     *w->error = g_strdup(w->policy->reason_code ? w->policy->reason_code : "denied");
     return false;
   }
-  if (w->durable_budget) {
-    *w->replay_result = signet_replay_mark_in_connect_tx(w->durable_budget,
-        w->client, w->event_id, w->created_at, w->now);
+  if (w->pairing_budget) {
+    *w->replay_result = signet_replay_is_durable(w->pairing_budget)
+        ? signet_replay_mark_in_connect_tx(w->pairing_budget,
+            w->client, w->event_id, w->created_at, w->now)
+        : signet_replay_check_and_mark_scoped(w->pairing_budget,
+            w->client, w->event_id, w->created_at, w->now);
     if (*w->replay_result != SIGNET_REPLAY_OK) return false;
   }
   return true;
@@ -658,9 +662,21 @@ static bool signet_nip46_handle_request(SignetNip46Server *s,
   /* Classify by active binding (a cheap store/cache read, no crypto);
    * senders without one charge the separate unpaired budget, never the
    * bound-client cache. Lookup errors charge the smaller unpaired budget. */
+  g_autofree char *bound_agent = NULL;
+  g_autofree char *pinned_peer = NULL;
+  char *binding_secret_hash = NULL;
+  uint64_t binding_generation = 0;
   int bound = s->keys
-    ? signet_nip46_lookup_binding(s->keys, client_pubkey_hex, now, NULL, NULL, NULL)
+    ? signet_nip46_lookup_binding(s->keys, client_pubkey_hex, now, &bound_agent,
+                                 &binding_secret_hash, &binding_generation,
+                                 peer_npub ? &pinned_peer : NULL)
     : 1;
+  if (peer_npub && bound < 0) {
+    signet_secret_gfree(binding_secret_hash);
+    g_mutex_unlock(&s->decision);
+    return false;
+  }
+  bool pin_mismatch = peer_npub && bound == 0 && g_strcmp0(peer_npub, pinned_peer);
   SignetReplayCache *budget = (bound == 0)
     ? s->replay
     : (s->replay_unpaired ? s->replay_unpaired : s->replay);
@@ -669,6 +685,7 @@ static bool signet_nip46_handle_request(SignetNip46Server *s,
   bool durable = signet_replay_is_durable(budget);
   SignetReplayResult rr = durable
     ? signet_replay_check(budget, event_id_hex, created_at, now)
+    : pin_mismatch ? SIGNET_REPLAY_OK
     : signet_replay_check_and_mark_scoped(budget, client_pubkey_hex,
                                           event_id_hex, created_at, now);
 
@@ -713,6 +730,19 @@ static bool signet_nip46_handle_request(SignetNip46Server *s,
   const char *method = parse_ok ? req.method : NULL;
   const char *req_id = parse_ok ? req.id : NULL;
 
+  if (pin_mismatch && (!method || strcmp(method, "connect"))) {
+    if (g_get_monotonic_time() >= s->pin_log_after) {
+      s->pin_log_after = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+      g_message("[signetd] NIP-46 pin mismatch route=fips peer=%s", peer_npub);
+    }
+    if (plain) { signet_memzero(plain, plain_len); free(plain); }
+    free(dec_err);
+    nostr_nip46_request_free(&req);
+    signet_secret_gfree(binding_secret_hash);
+    g_mutex_unlock(&s->decision);
+    return false;
+  }
+
   /* Determine event_kind for policy checks (only meaningful for sign_event) */
   int event_kind = -1;
   bool event_kind_ok = true;
@@ -727,8 +757,6 @@ static bool signet_nip46_handle_request(SignetNip46Server *s,
   bool pairing_admitted = false;
 
   char *session_agent_id = NULL;
-  char *binding_secret_hash = NULL;
-  uint64_t binding_generation = 0;
   const char *policy_identity = s->identity;
   const char *pre_code = NULL;
   char *pre_err = NULL;
@@ -753,12 +781,12 @@ static bool signet_nip46_handle_request(SignetNip46Server *s,
           SignetConnectAdmission admission = {
             .server = s, .client = client_pubkey_hex, .now = now,
             .policy = &pres, .policy_ok = &policy_ok, .code = &pre_code, .error = &pre_err,
-            .durable_budget = durable ? budget : NULL, .event_id = event_id_hex,
+            .pairing_budget = (durable || pin_mismatch) ? budget : NULL, .event_id = event_id_hex,
             .created_at = created_at, .replay_result = &rr,
           };
-          int rc = signet_key_store_admit_connect_client(s->keys, provided_secret,
+          int rc = signet_key_store_admit_routed_connect(s->keys, provided_secret,
               client_pubkey_hex, now, signet_nip46_admit_connect, &admission,
-              &session_agent_id);
+              peer_npub, &session_agent_id);
           pairing_admitted = rc == 0;
           if (rc < 0) {
             pre_code = "auth_failed";
@@ -775,29 +803,20 @@ static bool signet_nip46_handle_request(SignetNip46Server *s,
          * the stale value a restarted client re-sends. An arbitrary wrong
          * secret stays auth_failed so misconfiguration/probing is surfaced
          * rather than silently ignored. */
-        if (!session_agent_id && !pre_err && rr == SIGNET_REPLAY_OK) {
-          char *bound = NULL;
-          char *bound_hash = NULL;
-          if (signet_nip46_lookup_binding(s->keys, client_pubkey_hex, now,
-                                          &bound, &bound_hash, NULL) == 0 && bound) {
+        if (!pin_mismatch && !session_agent_id && !pre_err && rr == SIGNET_REPLAY_OK) {
+          if (bound == 0 && bound_agent) {
             bool stale_ok = true;
             if (secret_provided) {
               char *provided_hash =
                   g_compute_checksum_for_string(G_CHECKSUM_SHA256, provided_secret, -1);
-              stale_ok = (bound_hash && provided_hash &&
-                          strlen(bound_hash) == 64 && strlen(provided_hash) == 64 &&
-                          sodium_memcmp(bound_hash, provided_hash, 64) == 0);
+              stale_ok = (binding_secret_hash && provided_hash &&
+                          strlen(binding_secret_hash) == 64 && strlen(provided_hash) == 64 &&
+                          sodium_memcmp(binding_secret_hash, provided_hash, 64) == 0);
               if (provided_hash) signet_memzero(provided_hash, strlen(provided_hash));
               g_free(provided_hash);
             }
-            if (stale_ok) {
-              session_agent_id = bound;
-              bound = NULL;
-            }
+            if (stale_ok) session_agent_id = g_steal_pointer(&bound_agent);
           }
-          g_free(bound);
-          if (bound_hash) signet_memzero(bound_hash, strlen(bound_hash));
-          g_free(bound_hash);
 
           if (!session_agent_id) {
             /* Cache-only bindings live only as long as this process; say so,
@@ -814,17 +833,11 @@ static bool signet_nip46_handle_request(SignetNip46Server *s,
         if (session_agent_id) policy_identity = session_agent_id;
       }
     } else {
-      /* Resolve the requesting client to its agent through the same binding
-       * a connect would use: the persistent table when a store is present
-       * (it survives daemon restarts and honors revocation immediately),
-       * otherwise the key store's in-process cache-only bindings. */
-      char *bound = NULL;
-      if (signet_nip46_lookup_binding(s->keys, client_pubkey_hex, now,
-              &bound, &binding_secret_hash, &binding_generation) == 0 &&
-          bound) {
-        session_agent_id = bound;
+      /* Use the same binding whose peer we checked; custody revalidates
+       * that binding's secret hash (or in-process key generation). */
+      if (bound == 0 && bound_agent) {
+        session_agent_id = g_steal_pointer(&bound_agent);
       } else {
-        g_free(bound);
         pre_code = "not_connected";
         pre_err = g_strdup("client has no active NIP-46 session");
       }
@@ -890,6 +903,19 @@ static bool signet_nip46_handle_request(SignetNip46Server *s,
 
   /* Pairing committed its marker atomically with consumption/binding. For
    * other operations, commit before dispatch (including logout). */
+  if (pin_mismatch && !pairing_admitted) {
+    if (g_get_monotonic_time() >= s->pin_log_after) {
+      s->pin_log_after = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+      g_message("[signetd] NIP-46 pin mismatch route=fips peer=%s", peer_npub);
+    }
+    if (plain) { signet_memzero(plain, plain_len); free(plain); }
+    free(dec_err);
+    g_free(pre_err);
+    nostr_nip46_request_free(&req);
+    signet_secret_gfree(binding_secret_hash);
+    g_mutex_unlock(&s->decision);
+    return false;
+  }
   if (durable && rr == SIGNET_REPLAY_OK && !pairing_admitted && !pre_err &&
       parse_ok && method && policy_ok && pres.decision == SIGNET_POLICY_DECISION_ALLOW) {
     pre_code = nip46_admission_error(method, req.n_params);

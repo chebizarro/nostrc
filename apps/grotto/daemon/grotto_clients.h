@@ -32,6 +32,11 @@ gboolean grotto_clients_set_pairing(GrottoClients *clients, const gchar *princip
  * finish it. A restart preserves this explicit incomplete state. */
 gboolean grotto_clients_begin_pairing(GrottoClients *, const gchar *principal,
     const gchar *const *relays, gint tier, const gchar *label, const gchar *attempt, GError **error);
+/* TRUE for a paired or pending client; a NULL stored peer denotes relay. */
+gboolean grotto_clients_pairing_route(GrottoClients *, const gchar *principal, gchar **peer);
+gboolean grotto_clients_begin_routed_pairing(GrottoClients *, const gchar *principal,
+    const gchar *const *relays, gint tier, const gchar *label, const gchar *attempt,
+    const gchar *peer, GError **);
 gboolean grotto_clients_ack_pairing(GrottoClients *, const gchar *principal,
     const gchar *identity, const gchar *attempt, GError **error);
 gboolean grotto_clients_remove(GrottoClients *clients, const gchar *principal, GError **error);

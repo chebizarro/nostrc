@@ -284,6 +284,7 @@ static NostrNip46FipsAdmission ingress(const char *json, size_t len, const char 
 {
     Host *h = data;
     assert(!strcmp(peer, client_npub));
+    assert(!strcmp(peer, nostr_nip46_fips_reply_peer(sink)));
     NostrEvent *ev = NULL;
     assert(nostr_nip46_event_verify(json, len, &ev) == NOSTR_NIP46_EVENT_VERIFIED);
     bool ours = nostr_nip46_event_matches_recipient(ev, signer);
@@ -556,7 +557,7 @@ static void host_run(fips_node *node, int control, int ack, int notify_fd)
             if (verb == 'b') OK(nostr_nip46_reply_sink_deliver(sink, raw_reply(), NULL, ordered_notify, &h.receipts[idx]));
             else OK(nostr_nip46_reply_sink_deliver(sink, raw_reply(), NULL, notify, &h));
             if (verb == 'x') nostr_nip46_reply_sink_cancel(sink);
-        } else if (strchr("PURKVF", verb)) {
+        } else if (strchr("PURKVFN", verb)) {
             unsigned idx = (unsigned char)take(control);
             OK(pthread_mutex_lock(&h.mu));
             assert(idx < h.ndeferred);
@@ -571,7 +572,8 @@ static void host_run(fips_node *node, int control, int ack, int notify_fd)
                 assert(rc == (verb == 'V' ? 0 : -1));
             } else {
                 nostr_nip46_fips_classify(sink, verb == 'P' ? NOSTR_NIP46_FIPS_ADMITTED_PAIRED :
-                    verb == 'U' ? NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED : NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY);
+                    verb == 'U' ? NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED :
+                    verb == 'N' ? NOSTR_NIP46_FIPS_NOT_FOR_US : NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY);
             }
         } else if (verb == 'm') {
             atomic_fetch_add(&h.clock, limits.reserve_prove_ms);
@@ -1036,8 +1038,10 @@ static void deferred_admission(fips_node *node, uint16_t port, int control, int 
     req(&a, "reply-only-fence", other);
     b = dial(node, port);
     deferred_event(&b, "deferred:unclassified", notifications); /* 7 */
-    deferred_reply(&b, control, ack, notifications, 7);
-    deferred_action(control, ack, 'P', 7); /* Already terminal. */
+    deferred_action(control, ack, 'V', 7); /* Staged, not deliverable yet. */
+    deferred_action(control, ack, 'N', 7);
+    expect_byte(notifications, 'N');
+    deferred_action(control, ack, 'P', 7); /* Cannot overwrite refusal. */
     command(control, ack, 'd');
     remote_close(&a);
     remote_close(&b);
@@ -1066,6 +1070,33 @@ static void deferred_admission(fips_node *node, uint16_t port, int control, int 
     remote_close(&b);
     remote_close(&c);
     close_nicely(&reserved);
+
+    /* Hold an admitted reply with no subscription. Refusing a deferred event
+     * by the same author must neither target that reply nor prove this stream. */
+    a = dial(node, port);
+    deferred_event(&a, "deferred:held-source", notifications); /* 11 */
+    deferred_action(control, ack, 'P', 11);
+    send_text(&a, "[\"CLOSE\",\"deferred\"]");
+    req(&a, "fence", other);
+    deferred_action(control, ack, 'V', 11);
+    close_nicely(&a);
+    b = dial(node, port);
+    deferred_event(&b, "deferred:pin-refused", notifications); /* 12 */
+    deferred_action(control, ack, 'N', 12);
+    req(&b, "refusal-fence", other);
+    command(control, ack, 'd');
+    remote_close(&b);
+    a = dial(node, port);
+    req(&a, "legitimate", author);
+    signed_command(&a, client_sk, "proof:held-after-refusal", NULL);
+    char *body = read_text(&a);
+    json_t *msg = door_parse(body, strlen(body));
+    assert(!strcmp(door_string(json_array_get(msg, 1)), "legitimate"));
+    assert(!strcmp(door_string(json_object_get(json_array_get(msg, 2), "content")), "held-reply"));
+    json_decref(msg);
+    free(body);
+    expect_byte(notifications, 'Y');
+    close_nicely(&a);
 }
 
 static NostrNip46Session *client_session_ex(fips_node *node, uint16_t port, DoorDial dial_fn, void *data)
@@ -1317,12 +1348,19 @@ int main(void)
         fips_node *node = start_node(client_udp, server_udp, server_npub, client_dir, client_sk);
         wait_route(node, server_npub);
         transcript(node, port);
+        who = "held";
         held(node, port, c[1], a[0], e[0]);
+        who = "ping policy";
         ping_policy(node, port, c[1], a[0]);
+        who = "pairing handoff";
         pairing_handoff(node, port, c[1], a[0], e[0]);
+        who = "limits";
         limits(node, port, c[1], a[0], e[0]);
+        who = "reply only";
         reply_only(node, port, c[1], a[0], e[0]);
+        who = "deferred admission";
         deferred_admission(node, port, c[1], a[0], e[0]);
+        who = "client";
         peer_quota(node, real_port);
         real_client(node, real_port, c[1], a[0], e[0]);
         client_validation(node, c[1], a[0]);

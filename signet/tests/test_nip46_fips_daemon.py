@@ -333,6 +333,17 @@ def exercise(daemon, ctl, bridge, root, crypto, env):
             assert client.cmd('close') == 'ok'
             assert client.cmd('open') == 'ok'  # Fresh dial to the original port after reload.
             client.subscribe(crypto.ready['operator_pubkey'])
+            refused = nip46(crypto, other, 'relay-pinned', 'ping')
+            client.request(refused)
+            log.until(lambda line: 'pin mismatch route=fips' in line and mesh in line)
+            send(refused)
+            assert receive(other, 24133).get('result') == 'pong'
+            fresh = endpoint(provision_response(crypto, send, receive, 'writer', attempt=3), node)
+            client.request(nip46(crypto, other, 'pair-other-fips', 'connect', [bunker, fresh]))
+            assert client.response(crypto, other) == {'id': 'pair-other-fips', 'result': 'ack'}
+            assert client.cmd('close') == 'ok'
+            assert client.cmd('open') == 'ok'
+            client.subscribe(crypto.ready['operator_pubkey'])
             client.request(nip46(crypto, other, 'wrong-writer', 'sign_event', [signed_input]))
             assert 'denied' in client.response(crypto, other).get('error', '')
             # A denial must not retain a fresh stream even though the client

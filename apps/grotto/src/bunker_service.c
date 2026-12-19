@@ -33,7 +33,7 @@
 
 typedef struct {
   BunkerService *service;
-  gchar *key, *client, *digest, *method, *identity, *offer_id;
+  gchar *key, *client, *digest, *method, *identity, *offer_id, *fips_peer;
   GPtrArray *requests;
   SignerGateHandle *handle;
   NostrNip46CancelHandle *delivery_cancel;
@@ -87,6 +87,7 @@ struct _BunkerService {
   GNostrNip46Bunker *bunker;
 #ifdef GROTTO_HAVE_FIPS
   GrottoBunkerFips *fips;
+  gint64 pin_log_after;
 #endif
   gchar **relays, **configured_relays, **allowed_methods, **allowed_pubkeys;
   GHashTable *connections, *rpcs, *relay_states, *offers;
@@ -113,7 +114,7 @@ static void rpc_free(gpointer data) {
   nostr_nip46_cancel_handle_cancel(r->delivery_cancel); nostr_nip46_cancel_handle_unref(r->delivery_cancel);
   signer_gate_handle_unref(r->handle); g_ptr_array_unref(r->requests);
   g_free(r->key); g_free(r->client); g_free(r->digest); g_free(r->method); g_free(r->identity);
-  g_free(r->offer_id); wipe(r->result); g_free(r->error); g_free(r);
+  g_free(r->offer_id); g_free(r->fips_peer); wipe(r->result); g_free(r->error); g_free(r);
 }
 static void set_state(BunkerService *s, BunkerState state, const gchar *error) {
   if (s->state == state && !g_strcmp0(s->error_message, error)) return;
@@ -165,7 +166,7 @@ static gchar *relay_map(const gchar *list) {
 }
 static gboolean paired(BunkerService *s, const gchar *client, gchar **identity) {
   if (identity) *identity = NULL;
-  return s->lookup && s->lookup(client, identity, s->lookup_ud);
+  return s->lookup && s->lookup(client, identity, NULL, NULL, s->lookup_ud);
 }
 static void request_received(GNostrNip46Bunker *, NostrNip46BunkerRequest *, gpointer);
 typedef struct { NostrNip46BunkerRequest *request; gchar *identity; } PairingWaiter;
@@ -228,7 +229,7 @@ static gboolean ack_on_owner(gpointer data) {
   gboolean already_paired = paired(s, d->client, &pinned);
   gboolean active = d->outbound || (r && r->awaiting_ack) || already_paired;
   gboolean confirmed = live && active && d->accepted && ((already_paired && !g_strcmp0(pinned, d->identity)) ||
-      (!already_paired && s->commit && s->commit(d->client, d->identity, NULL, NULL, -1, TRUE, d->attempt, s->commit_ud)));
+      (!already_paired && s->commit && s->commit(d->client, d->identity, NULL, NULL, -1, TRUE, d->attempt, NULL, s->commit_ud)));
   if (d->outbound) {
     finish_pairing_waiters(s, d->client, d->identity, confirmed);
     g_hash_table_remove(s->offers, d->key);
@@ -289,7 +290,7 @@ static gboolean connect_delivered(gpointer data) {
   else if (!paired(s, r->client, &identity) &&
       (!s->commit || !s->commit(r->client, r->identity,
           r->offer_id ? ((PairOffer *)g_hash_table_lookup(s->offers, r->offer_id))->label : NULL, NULL,
-          r->offer_id ? ((PairOffer *)g_hash_table_lookup(s->offers, r->offer_id))->tier : r->pairing_tier, FALSE, attempt, s->commit_ud)))
+          r->offer_id ? ((PairOffer *)g_hash_table_lookup(s->offers, r->offer_id))->tier : r->pairing_tier, FALSE, attempt, r->fips_peer, s->commit_ud)))
     complete(r, NULL, "pairing_persistence_failed");
   else {
     r->awaiting_ack = !identity;
@@ -391,6 +392,17 @@ static const struct { const gchar *method; SignerGateOp op; guint min, max; } me
   {"nip44_decrypt", SIGNER_GATE_NIP44_DECRYPT, 2, 2}, {"ping", SIGNER_GATE_PING, 0, 0},
   {"get_relays", SIGNER_GATE_GET_RELAYS, 0, 0}
 };
+#ifdef GROTTO_HAVE_FIPS
+static void refuse_fips_pin(BunkerService *s, NostrNip46ReplySink *sink, const gchar *peer) {
+  gint64 now = g_get_monotonic_time();
+  if (now >= s->pin_log_after) {
+    s->pin_log_after = now + 30 * G_USEC_PER_SEC;
+    g_message("NIP-46 pin mismatch route=fips peer=%s", peer);
+  }
+  nostr_nip46_fips_classify(sink, NOSTR_NIP46_FIPS_NOT_FOR_US);
+}
+#endif
+
 static void request_received(GNostrNip46Bunker *bunker, NostrNip46BunkerRequest *request, gpointer data) {
   (void)bunker;
   BunkerService *s = data;
@@ -401,12 +413,47 @@ static void request_received(GNostrNip46Bunker *bunker, NostrNip46BunkerRequest 
 #ifdef GROTTO_HAVE_FIPS
   NostrNip46ReplySink *sink = nostr_nip46_bunker_request_reply_sink(request);
   gboolean stream = sink != NULL;
+  const gchar *peer = nostr_nip46_fips_reply_peer(sink);
 #define CLASSIFY(kind) nostr_nip46_fips_classify(sink, NOSTR_NIP46_FIPS_ADMITTED_##kind)
 #else
   gboolean stream = FALSE;
+  const gchar *peer = NULL;
 #define CLASSIFY(kind) ((void)0)
 #endif
 #define REJECT(code) do { CLASSIFY(REPLY_ONLY); nostr_nip46_bunker_request_complete(request, NULL, code); return; } while (0)
+  g_autofree gchar *identity = NULL, *claimed_name = NULL;
+  gboolean is_paired;
+#ifdef GROTTO_HAVE_FIPS
+  if (stream) {
+    gboolean has_route = FALSE;
+    g_autofree gchar *pinned_peer = NULL;
+    if (!peer || !s->lookup) {
+      nostr_nip46_fips_classify(sink, NOSTR_NIP46_FIPS_NOT_FOR_US);
+      return;
+    }
+    is_paired = s->lookup(client, &identity, &has_route, &pinned_peer, s->lookup_ud);
+    if (has_route && g_strcmp0(peer, pinned_peer)) {
+      refuse_fips_pin(s, sink, peer);
+      return;
+    }
+    /* Reserve the source peer during approval, before a durable pending
+     * record exists. A different RPC id must not evade this check. */
+    if (!has_route && !strcmp(rpc->method, "connect")) {
+      GHashTableIter it;
+      gpointer value;
+      g_hash_table_iter_init(&it, s->rpcs);
+      while (g_hash_table_iter_next(&it, NULL, &value)) {
+        Rpc *pending = value;
+        if (!pending->completed && !strcmp(pending->method, "connect") &&
+            !strcmp(pending->client, client) && g_strcmp0(peer, pending->fips_peer)) {
+          refuse_fips_pin(s, sink, peer);
+          return;
+        }
+      }
+    }
+  } else
+#endif
+    is_paired = paired(s, client, &identity);
   if (s->closing || !s->bunker) REJECT("cancelled");
   if (created < now - FRESHNESS || created > now + FRESHNESS) REJECT("stale_request");
   guint index;
@@ -414,7 +461,6 @@ static void request_received(GNostrNip46Bunker *bunker, NostrNip46BunkerRequest 
   if (index == G_N_ELEMENTS(methods)) REJECT("unsupported_method");
   if (rpc->n_params < methods[index].min || rpc->n_params > methods[index].max) REJECT("invalid_params");
   if (strcmp(rpc->method, "connect") && !contains(s->allowed_methods, rpc->method)) REJECT("unsupported_method");
-  g_autofree gchar *identity = NULL, *claimed_name = NULL;
   if (!strcmp(rpc->method, "connect") && rpc->n_params > 3 && rpc->params[3] && *rpc->params[3]) {
     g_autoptr(JsonParser) metadata = json_parser_new();
     if (strlen(rpc->params[3]) > 4096 || !json_parser_load_from_data(metadata, rpc->params[3], -1, NULL) ||
@@ -438,7 +484,6 @@ static void request_received(GNostrNip46Bunker *bunker, NostrNip46BunkerRequest 
     g_checksum_update(hash, (const guchar *)rpc->params[i], strlen(rpc->params[i]) + 1);
   }
   g_autofree gchar *digest = g_strdup(g_checksum_get_string(hash)); g_checksum_free(hash);
-  gboolean is_paired = paired(s, client, &identity);
   if (!strcmp(rpc->method, "connect")) {
     if (!rpc->params || g_strcmp0(rpc->params[0], s->transport_pubkey)) REJECT("invalid_transport");
     /* Token admission is checked below after deduplication; possession never
@@ -497,6 +542,12 @@ static void request_received(GNostrNip46Bunker *bunker, NostrNip46BunkerRequest 
       stream != g_key_file_get_boolean(s->seen, event_id, "fips", NULL)) REJECT("replayed_request");
   Rpc *r = g_hash_table_lookup(s->rpcs, key);
   if (r) {
+#ifdef GROTTO_HAVE_FIPS
+    if (stream && !is_paired && !strcmp(r->method, "connect") && g_strcmp0(peer, r->fips_peer)) {
+      refuse_fips_pin(s, sink, peer);
+      return;
+    }
+#endif
     if (strcmp(r->digest, digest)) REJECT("duplicate_rpc_changed_params");
     if (r->completed) {
       /* A result is not a continuing grant. Re-evaluate the exact pinned
@@ -554,6 +605,7 @@ static void request_received(GNostrNip46Bunker *bunker, NostrNip46BunkerRequest 
   }
   if (!remember_seen(s, event_id, key, digest, created, stream)) REJECT("replay_store_unavailable");
   r = g_new0(Rpc, 1); r->pairing_tier = -1; r->service = s; r->key = g_strdup(key); r->client = g_strdup(client);
+  r->fips_peer = g_strdup(peer);
   r->digest = g_strdup(digest); r->method = g_strdup(rpc->method); r->identity = g_strdup(pinned_identity);
   r->generation = generation; r->revision = revision;
   r->delivery_cancel = nostr_nip46_cancel_handle_new();
@@ -1097,7 +1149,7 @@ static gboolean outbound_delivered(gpointer data) {
   g_autofree gchar *id = g_strdup(o->id);
   g_autofree gchar *attempt = g_compute_checksum_for_string(G_CHECKSUM_SHA256, o->id, -1);
   gboolean committed = s->commit && s->commit(o->client, o->identity, o->label,
-      (const gchar *const *)o->relays, o->tier, FALSE, attempt, s->commit_ud);
+      (const gchar *const *)o->relays, o->tier, FALSE, attempt, NULL, s->commit_ud);
   /* A failed live diff stops the service and may have destroyed this offer. */
   o = g_hash_table_lookup(s->offers, id);
   if (!o) return G_SOURCE_REMOVE;

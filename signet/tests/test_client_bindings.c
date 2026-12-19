@@ -36,6 +36,8 @@
 #include "signet/key_store.h"
 #include "key_store_private.h"
 #include "nip46_server_test_hooks.h"
+#include "nip46_server_private.h"
+#include "replay_cache_private.h"
 #include "signet/nip46_server.h"
 #include "signet/policy_engine.h"
 #include "signet/policy_store.h"
@@ -49,9 +51,11 @@
 #include "signet/cascadia.h"
 #include "signet/relay_pool.h"
 #include <json-glib/json-glib.h>
-#include <nostr-event.h>
 #endif
 #include <nostr-keys.h>
+#include <nostr-event.h>
+#include <nostr-tag.h>
+#include <nostr/nip46/nip46_envelope.h>
 #include <nostr/nip44/nip44.h>
 
 #include "test_connect_admission.h"
@@ -153,6 +157,24 @@ static void test_store_binding_lifecycle(void) {
   g_free(hash);
   agent = NULL;
   hash = NULL;
+
+  /* Reconstruct the previous schema and reopen with a live legacy row. */
+  CHECK(sqlite3_exec(signet_store_get_db(st),
+      "ALTER TABLE agent_clients RENAME TO newer_clients;"
+      "CREATE TABLE agent_clients (client_pubkey TEXT PRIMARY KEY NOT NULL,"
+      "agent_id TEXT NOT NULL,agent_pubkey TEXT,bound_secret_hash TEXT,"
+      "bound_at INTEGER NOT NULL,last_used INTEGER NOT NULL DEFAULT 0,revoked_at INTEGER);"
+      "INSERT INTO agent_clients SELECT client_pubkey,agent_id,agent_pubkey,bound_secret_hash,"
+      "bound_at,last_used,revoked_at FROM newer_clients; DROP TABLE newer_clients;",
+      NULL, NULL, NULL) == SQLITE_OK);
+  signet_store_close(st);
+  st = signet_store_open(&scfg);
+  CHECK(st != NULL);
+  char *peer = NULL;
+  CHECK(signet_store_lookup_routed_binding(st, c1_pk, 1001, &agent, &hash, &peer) == 0);
+  CHECK(g_strcmp0(agent, "stew") == 0 && hash && !peer);
+  g_clear_pointer(&agent, g_free);
+  g_clear_pointer(&hash, g_free);
 
   /* Uppercase input canonicalizes: bind uppercase, lookup lowercase. */
   char upper[65];
@@ -418,6 +440,92 @@ static void n46_expect_binding(N46Fixture *f, const char *client_pk,
     CHECK(bound == NULL);
   }
   g_free(bound);
+}
+
+static int capture_fips_reply(void *data, NostrNip46ReplySink *sink, char *json,
+                              size_t len, NostrNip46CancelHandle *cancel) {
+  (void)sink; (void)len; (void)cancel;
+  char **reply = data;
+  CHECK(!*reply);
+  *reply = json;
+  return 0;
+}
+
+static void end_capture(void *data) { (void)data; }
+
+static void check_route_request(N46Fixture *f, const char *peer, const char *request,
+                                int64_t now, bool admitted, bool follow_over_relay) {
+  uint8_t sk[32], pk[32];
+  CHECK(hex_to_bytes(f->client_sk_hex, sk, 32) == 0);
+  CHECK(hex_to_bytes(f->bunker_pk_hex, pk, 32) == 0);
+  char *cipher = NULL;
+  CHECK(nostr_nip44_encrypt_v2(sk, pk, (const uint8_t *)request, strlen(request), &cipher) == 0);
+  sodium_memzero(sk, sizeof sk);
+  NostrEvent *ev = nostr_event_new();
+  CHECK(ev);
+  nostr_event_set_content(ev, cipher);
+  nostr_event_set_kind(ev, 24133);
+  nostr_event_set_created_at(ev, now);
+  nostr_event_set_tags(ev, nostr_tags_new(1, nostr_tag_new("p", f->bunker_pk_hex, NULL)));
+  CHECK(nostr_event_sign(ev, f->client_sk_hex) == 0);
+  char *json = nostr_event_serialize_compact(ev);
+  CHECK(json);
+  char *reply = NULL;
+  const NostrNip46ReplySinkOps ops = {
+      .enqueue = capture_fips_reply, .cancel = end_capture, .destroy = end_capture,
+  };
+  NostrNip46ReplySink *sink = nostr_nip46_reply_sink_new(&ops, &reply);
+  CHECK(sink);
+  CHECK(signet_nip46_server_ingest_event(f->srv, f->bunker_pk_hex, f->bunker_sk_hex,
+      json, strlen(json), peer, sink, now) == (admitted ? SIGNET_NIP46_PAIRED : SIGNET_NIP46_REJECTED));
+  CHECK((reply != NULL) == admitted);
+  if (reply) nostr_nip46_reply_sink_finish(sink, 1);
+  nostr_nip46_reply_sink_unref(sink);
+  if (follow_over_relay) {
+    char *id = nostr_event_get_id(ev);
+    gint before = g_atomic_int_get(&g_signet_metrics.auth_ok);
+    for (int i = 0; i < 2; ++i) {
+      (void)signet_nip46_server_handle_event(f->srv, f->bunker_pk_hex, f->bunker_sk_hex,
+          f->client_pk_hex, cipher, now, id, now);
+      CHECK(g_atomic_int_get(&g_signet_metrics.auth_ok) == before + 1);
+    }
+    free(id);
+  }
+  free(reply);
+  free(json);
+  free(cipher);
+  nostr_event_free(ev);
+}
+
+static void test_fips_binding_route(void) {
+  N46Fixture f;
+  n46_setup(&f);
+  SignetStore *store = signet_key_store_get_store(f.ks);
+  signet_nip46_server_free(f.srv);
+  SignetReplayCacheConfig cfg = {.max_entries = 128, .ttl_seconds = 600, .skew_seconds = 120};
+  f.replay = signet_replay_cache_new(&cfg);
+  CHECK(f.replay);
+  signet_replay_cache_attach(f.replay, store, SIGNET_REPLAY_NIP46_BOUND);
+  n46_new_server(&f);
+  int64_t now = time(NULL);
+  const char *a = "npub1fixture-peer-a", *b = "npub1fixture-peer-b";
+  const char *ping = "{\"id\":\"p\",\"method\":\"ping\",\"params\":[]}";
+  CHECK(n46_connect(&f, f.client_sk_hex, f.client_pk_hex, "one-time-secret", "relay-pair", now));
+  check_route_request(&f, a, ping, now, false, true);
+  CHECK(signet_store_reissue_connect_secret(store, "stew", "fresh-a", now) == 0);
+  g_autofree char *pair_a = g_strdup_printf("{\"id\":\"pair-a\",\"method\":\"connect\",\"params\":[\"%s\",\"fresh-a\"]}", f.bunker_pk_hex);
+  check_route_request(&f, a, pair_a, now, true, false);
+  g_autofree char *reconnect = g_strdup_printf("{\"id\":\"reconnect\",\"method\":\"connect\",\"params\":[\"%s\"]}", f.bunker_pk_hex);
+  check_route_request(&f, b, reconnect, now, false, false);
+  check_route_request(&f, b, pair_a, now, false, false); /* Spent secret: no move. */
+  check_route_request(&f, b, ping, now, false, true);
+  check_route_request(&f, a, ping, now, true, false);
+  CHECK(signet_store_reissue_connect_secret(store, "stew", "fresh-b", now) == 0);
+  g_autofree char *pair_b = g_strdup_printf("{\"id\":\"pair-b\",\"method\":\"connect\",\"params\":[\"%s\",\"fresh-b\"]}", f.bunker_pk_hex);
+  check_route_request(&f, b, pair_b, now, true, false);
+  check_route_request(&f, a, ping, now, false, false);
+  check_route_request(&f, b, ping, now, true, false);
+  n46_teardown(&f);
 }
 
 static void n46_expect_last_audit(N46Fixture *f, const char *method,
@@ -1703,6 +1811,7 @@ int main(int argc, char **argv) {
   }
 
   test_store_binding_lifecycle();
+  test_fips_binding_route();
   for (int cache_only = 0; cache_only <= 1; cache_only++)
     test_spent_secret_reuse_rejected(cache_only != 0);
   test_pair_once_reconnect_freely();

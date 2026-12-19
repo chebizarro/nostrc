@@ -206,10 +206,10 @@ static char *npub(const char *sk) {
     return encoded;
 }
 
-static fips_node *client_node(const char *config, const char *state) {
+static fips_node *client_node(const char *config, const char *state, const char *secret) {
     fips_node_config *cfg = NULL;
     uint8_t key[32];
-    g_assert_true(nostr_hex2bin(key, HEX_KEY("4"), 32));
+    g_assert_true(nostr_hex2bin(key, secret, 32));
     g_assert_cmpint(fips_node_config_new(&cfg), ==, 0);
     g_assert_cmpint(fips_node_config_set_yaml(cfg, config, strlen(config)), ==, 0);
     g_assert_cmpint(fips_node_config_set_secret_key(cfg, key), ==, 0);
@@ -400,6 +400,102 @@ static void restart(NostrcTestBus *test_bus, fips_node *node, const char *peer,
     nostr_nip46_uri_fips_link_clear(&restarted);
 }
 
+static void expect_unproved_close(Door *door) {
+    Nip46WsEvent op;
+    const uint8_t *payload;
+    size_t len;
+    struct timespec until = deadline();
+    until.tv_sec += 6; /* Watchdog; completion is the door's prove deadline. */
+    int rc = nip46_ws_recv(door->ws, &op, &payload, &len, until);
+    g_assert_true(rc == ECONNRESET || (rc == 0 && op == NIP46_WS_CLOSE));
+}
+
+static void fresh_fips_pair(Door *door, const char *peer, const char *id) {
+    NostrNip46FipsLink link = fips_offer(peer);
+    connect_event(door, &link, id);
+    g_autofree char *review = take_approval(door, "connect");
+    decide(review, TRUE);
+    NostrNip46Response ack = reply(door, link.signer_hex, id);
+    g_assert_cmpstr(ack.result, ==, "ack");
+    nostr_nip46_response_free(&ack);
+    g_variant_unref(await_status(NULL, 0, 8));
+    assert_client(door->pk, TRUE, FALSE);
+    nostr_nip46_uri_fips_link_clear(&link);
+}
+
+static fips_node *switch_client_node(fips_node *current, const char *config,
+                                     const char *state, const char *secret, const char *peer) {
+    g_assert_cmpint(fips_node_stop(current, FIPS_NODE_STOP_IMMEDIATE), ==, 0);
+    fips_node_destroy(current);
+    fips_node *next = client_node(config, state, secret);
+    wait_route(next, peer);
+    return next;
+}
+
+static fips_node *check_mesh_pin(fips_node *a, const char *b_yaml, const char *b_state, const char *b_key,
+                                 const char *peer, BunkerTestRelay *relay) {
+    Door first = dial(a, peer, HEX_KEY("8"));
+    NostrNip46FipsLink link = fips_offer(peer);
+    const char *pair_params[] = {link.signer_hex, link.secret};
+    g_autofree char *pair = event(&first, link.signer_hex, "relay-pair", "connect", pair_params, 2);
+    g_autofree char *received = NULL;
+    bunker_test_relay_set_event_callback(relay, capture, &received);
+    bunker_test_relay_inject(relay, pair);
+    g_autofree char *review = take_approval(&first, "connect");
+    decide(review, TRUE);
+    WAIT_UNTIL(received != NULL, 8);
+    NostrNip46Response response = parse_response(received, first.sk, link.signer_hex);
+    g_assert_cmpstr(response.result, ==, "ack");
+    nostr_nip46_response_free(&response);
+    g_clear_pointer(&received, g_free);
+    g_variant_unref(await_status(NULL, 0, 8));
+    assert_client(first.pk, TRUE, FALSE);
+
+    const char *sign_params[] = {"{\"kind\":1,\"tags\":[],\"content\":\"pin fixture\"}"};
+    g_autofree char *sign = event(&first, link.signer_hex, "relay-after-fips", "sign_event", sign_params, 1);
+    send_event(&first, sign);
+    expect_unproved_close(&first);
+    bunker_test_relay_inject(relay, sign);
+    g_clear_pointer(&review, g_free);
+    review = take_approval(&first, "event");
+    decide(review, TRUE);
+    WAIT_UNTIL(received != NULL, 8);
+    response = parse_response(received, first.sk, link.signer_hex);
+    g_assert_cmpstr(response.id, ==, "relay-after-fips");
+    g_assert_nonnull(response.result);
+    nostr_nip46_response_free(&response);
+    bunker_test_relay_set_event_callback(relay, NULL, NULL);
+    g_autofree char *principal = g_strconcat("nip46:", first.pk, NULL);
+    close_door(&first);
+
+    g_variant_unref(call(CONTROL_PATH, CONTROL, "RevokeClient", g_variant_new("(s)", principal)));
+    first = dial(a, peer, HEX_KEY("8"));
+    fresh_fips_pair(&first, peer, "pair-a");
+    const char *reconnect_params[] = {link.signer_hex};
+    g_autofree char *legitimate = event(&first, link.signer_hex, "still-a", "connect", reconnect_params, 1);
+    send_event(&first, legitimate);
+    response = reply(&first, link.signer_hex, "still-a");
+    g_assert_cmpstr(response.result, ==, "ack");
+    nostr_nip46_response_free(&response);
+    close_door(&first);
+
+    /* libfips permits only one node per process. Change the fixture mesh
+     * identity without changing the daemon or the NIP-46 client key. */
+    fips_node *b = switch_client_node(a, b_yaml, b_state, b_key, peer);
+    Door second = dial(b, peer, HEX_KEY("8"));
+    g_autofree char *reconnect = event(&second, link.signer_hex, "plain-b", "connect", reconnect_params, 1);
+    send_event(&second, reconnect);
+    expect_unproved_close(&second);
+    close_door(&second);
+
+    g_variant_unref(call(CONTROL_PATH, CONTROL, "RevokeClient", g_variant_new("(s)", principal)));
+    second = dial(b, peer, HEX_KEY("8"));
+    fresh_fips_pair(&second, peer, "pair-b");
+    close_door(&second);
+    nostr_nip46_uri_fips_link_clear(&link);
+    return b;
+}
+
 static void exercise(NostrcTestBus *test_bus, fips_node *node, const char *peer,
                      BunkerTestRelay *relay, BunkerTestRelay *extra, gboolean restart_only) {
     NostrNip46FipsLink link = fips_offer(peer);
@@ -561,14 +657,23 @@ int main(int argc, char **argv) {
 #ifdef GROTTO_TEST_FIPS
     nostr_json_init();
     g_autofree char *peer = npub(HEX_KEY("3")), *client = npub(HEX_KEY("4"));
-    guint16 server_port, client_port;
+    guint16 server_port, client_port, other_port;
     int server_reservation = reserve_udp(&server_port), client_reservation = reserve_udp(&client_port);
+    int other_reservation = reserve_udp(&other_port);
+    const char *other_key = HEX_KEY("9");
+    g_autofree char *other = npub(other_key);
     const char *dir = nostrc_test_bus_get_dir(test_bus);
     g_autofree char *profile = g_build_filename(dir, "mesh.yaml", NULL);
     g_autofree char *keyfile = g_build_filename(dir, "mesh.key", NULL);
     g_autofree char *server_state = g_build_filename(dir, "server-state", NULL);
     g_autofree char *client_state = g_build_filename(dir, "client-state", NULL);
-    g_autofree char *server_yaml = yaml(server_port, client_port, client);
+    g_autofree char *other_state = g_build_filename(dir, "other-client-state", NULL);
+    g_autofree char *server_yaml = g_strdup_printf(
+        "transports: {udp: {bind_addr: '127.0.0.1:%u'}}\n"
+        "peers: [{npub: '%s', addresses: [{transport: udp, addr: '127.0.0.1:%u'}]},"
+        "{npub: '%s', addresses: [{transport: udp, addr: '127.0.0.1:%u'}]}]\n",
+        server_port, client, client_port, other, other_port);
+    g_autofree char *other_yaml = yaml(other_port, server_port, peer);
     g_autofree char *client_yaml = yaml(client_port, server_port, peer);
     const gchar *key_contents = HEX_KEY("3") "\r\n";
     g_autofree gchar *oversize = NULL;
@@ -584,6 +689,7 @@ int main(int argc, char **argv) {
     g_assert_true(g_file_set_contents(profile, server_yaml, -1, NULL));
     g_assert_cmpint(g_mkdir(server_state, 0700), ==, 0);
     g_assert_cmpint(g_mkdir(client_state, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir(other_state, 0700), ==, 0);
     g_setenv("GROTTO_FIPS_NODE_YAML", profile, TRUE);
     g_autofree char *keylink = g_build_filename(dir, "mesh-link.key", NULL);
     gboolean symlinked = !strcmp(mode, "--bad-key-symlink");
@@ -645,6 +751,7 @@ int main(int argc, char **argv) {
     configure(TRUE, relay, NULL);
     g_variant_unref(await_status(relay_failure ? "ERROR" : "LISTENING", 0, 8));
     close(client_reservation);
+    close(other_reservation);
     if (relay_failure) {
         g_assert_true(has_log(log, "W4 fixture: relay listen failed"));
         assert_local_signer();
@@ -665,7 +772,7 @@ int main(int argc, char **argv) {
 #endif
     } else if (!bad_key && !disabled) {
         WAIT_UNTIL(has_log(log, "Grotto FIPS listener started"), 8);
-        fips_node *node = client_node(client_yaml, client_state);
+        fips_node *node = client_node(client_yaml, client_state, HEX_KEY("4"));
         wait_route(node, peer);
         if (pending_stop || name_loss) {
             NostrNip46FipsLink link = fips_offer(peer);
@@ -698,6 +805,8 @@ int main(int argc, char **argv) {
             close_door(&pending);
             nostr_nip46_uri_fips_link_clear(&link);
         } else {
+            if (!restart_only)
+                node = check_mesh_pin(node, other_yaml, other_state, other_key, peer, relay);
             exercise(test_bus, node, peer, relay, extra, restart_only);
         }
         assert_node_creates(log, 1);

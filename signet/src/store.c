@@ -909,6 +909,11 @@ writer_schema_done:
   (void)sqlite3_exec(store->db,
                      "CREATE INDEX IF NOT EXISTS idx_agent_clients_agent ON agent_clients(agent_id);",
                      NULL, NULL, NULL);
+  /* NULL denotes a relay pairing, including every pre-existing row. */
+  if (!signet_store_add_column(store->db, "agent_clients", "fips_peer_npub", "TEXT")) {
+    signet_store_close(store);
+    return NULL;
+  }
   /* Older agent_clients tables gain bound_secret_hash above; create its index
    * only after that migration, not in SIGNET_SCHEMA_SQL. */
   if (sqlite3_exec(store->db,
@@ -2017,7 +2022,7 @@ static int signet_store_bind_client_stmt(SignetStore *store,
                                          const char *agent_pubkey,
                                          const char *client_pubkey_canonical,
                                          const char *secret_hash,
-                                         int64_t now) {
+                                         int64_t now, const char *fips_peer_npub) {
   /* Upsert without SQLite 3.24+ ON CONFLICT ... DO UPDATE syntax: SQLCipher
    * deployments can link older SQLite parsers. Re-pairing (authorized by a
    * fresh one-time secret) rebinds the client key and clears prior revocation
@@ -2029,6 +2034,7 @@ static int signet_store_bind_client_stmt(SignetStore *store,
       "  bound_secret_hash = ?, "
       "  bound_at = ?, "
       "  last_used = ?, "
+      "  fips_peer_npub = ?, "
       "  revoked_at = NULL "
       "WHERE client_pubkey = ?;";
   sqlite3_stmt *stmt = NULL;
@@ -2046,7 +2052,8 @@ static int signet_store_bind_client_stmt(SignetStore *store,
   }
   sqlite3_bind_int64(stmt, 4, now);
   sqlite3_bind_int64(stmt, 5, now);
-  sqlite3_bind_text(stmt, 6, client_pubkey_canonical, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 6, fips_peer_npub, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 7, client_pubkey_canonical, -1, SQLITE_TRANSIENT);
   int rc = sqlite3_step(stmt);
   int changes = sqlite3_changes(store->db);
   sqlite3_finalize(stmt);
@@ -2055,8 +2062,8 @@ static int signet_store_bind_client_stmt(SignetStore *store,
 
   const char *insert_sql =
       "INSERT INTO agent_clients "
-      "(client_pubkey, agent_id, agent_pubkey, bound_secret_hash, bound_at, last_used, revoked_at) "
-      "VALUES (?, ?, ?, ?, ?, ?, NULL);";
+      "(client_pubkey, agent_id, agent_pubkey, bound_secret_hash, bound_at, last_used, revoked_at, fips_peer_npub) "
+      "VALUES (?, ?, ?, ?, ?, ?, NULL, ?);";
   stmt = NULL;
   if (sqlite3_prepare_v2(store->db, insert_sql, -1, &stmt, NULL) != SQLITE_OK) return -1;
   sqlite3_bind_text(stmt, 1, client_pubkey_canonical, -1, SQLITE_TRANSIENT);
@@ -2073,16 +2080,19 @@ static int signet_store_bind_client_stmt(SignetStore *store,
   }
   sqlite3_bind_int64(stmt, 5, now);
   sqlite3_bind_int64(stmt, 6, now);
+  sqlite3_bind_text(stmt, 7, fips_peer_npub, -1, SQLITE_TRANSIENT);
   rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
   return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
-int signet_store_lookup_client_binding(SignetStore *store,
+int signet_store_lookup_routed_binding(SignetStore *store,
                                        const char *client_pubkey,
                                        int64_t now,
                                        char **out_agent_id,
-                                       char **out_bound_secret_hash) {
+                                       char **out_bound_secret_hash,
+                                       char **out_fips_peer_npub) {
+  if (out_fips_peer_npub) *out_fips_peer_npub = NULL;
   if (out_agent_id) *out_agent_id = NULL;
   if (out_bound_secret_hash) *out_bound_secret_hash = NULL;
   if (!store || !store->open || !out_agent_id) return -1;
@@ -2094,7 +2104,7 @@ int signet_store_lookup_client_binding(SignetStore *store,
    * different key, the pin no longer matches and the old binding conveys
    * NOTHING toward the new identity. */
   const char *sql =
-      "SELECT c.agent_id, c.last_used, c.bound_secret_hash "
+      "SELECT c.agent_id, c.last_used, c.bound_secret_hash, c.fips_peer_npub "
       "FROM agent_clients c JOIN agents a ON a.agent_id = c.agent_id "
       "WHERE c.client_pubkey = ? AND c.revoked_at IS NULL "
       "  AND c.agent_pubkey IS NOT NULL AND a.pubkey IS NOT NULL "
@@ -2117,8 +2127,10 @@ int signet_store_lookup_client_binding(SignetStore *store,
   const char *bsh = (const char *)sqlite3_column_text(stmt, 2);
   char *copy = aid ? g_strdup(aid) : NULL;
   char *hash_copy = (out_bound_secret_hash && bsh) ? g_strdup(bsh) : NULL;
+  char *peer_copy = out_fips_peer_npub ? g_strdup((const char *)sqlite3_column_text(stmt, 3)) : NULL;
   sqlite3_finalize(stmt);
   if (!copy) {
+    g_free(peer_copy);
     if (hash_copy) sodium_memzero(hash_copy, strlen(hash_copy));
     g_free(hash_copy);
     return -1;
@@ -2140,9 +2152,15 @@ int signet_store_lookup_client_binding(SignetStore *store,
   }
 
   *out_agent_id = copy;
+  if (out_fips_peer_npub) *out_fips_peer_npub = peer_copy;
   if (out_bound_secret_hash) *out_bound_secret_hash = hash_copy;
   else { if (hash_copy) sodium_memzero(hash_copy, strlen(hash_copy)); g_free(hash_copy); }
   return 0;
+}
+
+int signet_store_lookup_client_binding(SignetStore *store, const char *client,
+                                       int64_t now, char **agent, char **hash) {
+  return signet_store_lookup_routed_binding(store, client, now, agent, hash, NULL);
 }
 
 int signet_store_revoke_client(SignetStore *store,
@@ -2153,7 +2171,7 @@ int signet_store_revoke_client(SignetStore *store,
   if (!signet_store_canonical_pubkey(client_pubkey, canonical)) return -1;
 
   const char *sql =
-      "UPDATE agent_clients SET revoked_at = ? "
+      "UPDATE agent_clients SET revoked_at = ?, fips_peer_npub = NULL "
       "WHERE client_pubkey = ? AND revoked_at IS NULL;";
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(store->db, sql, -1, &stmt, NULL) != SQLITE_OK) return -1;
@@ -2172,7 +2190,7 @@ int signet_store_revoke_agent_clients(SignetStore *store,
   if (!store || !store->open || !agent_id || !agent_id[0]) return -1;
 
   const char *sql =
-      "UPDATE agent_clients SET revoked_at = ? "
+      "UPDATE agent_clients SET revoked_at = ?, fips_peer_npub = NULL "
       "WHERE agent_id = ? AND revoked_at IS NULL;";
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(store->db, sql, -1, &stmt, NULL) != SQLITE_OK) return -1;
@@ -2812,7 +2830,7 @@ static int signet_store_consume_connect_secret_value_unlocked(
     int64_t now,
     const char *bind_client_pubkey,
     SignetConnectAdmissionFn admit, void *admit_data,
-    char **out_agent_id) {
+    const char *fips_peer_npub, char **out_agent_id) {
   if (out_agent_id) *out_agent_id = NULL;
   if (!store || !store->open || !connect_secret || !connect_secret[0] || !out_agent_id) {
     return -1;
@@ -2954,7 +2972,7 @@ static int signet_store_consume_connect_secret_value_unlocked(
     char *hash = signet_store_secret_hash(connect_secret);
     int brc = signet_store_bind_client_stmt(store, agent_copy,
                                             (agent_pk_copy && agent_pk_copy[0]) ? agent_pk_copy : NULL,
-                                            client_canonical, hash, now);
+                                            client_canonical, hash, now, fips_peer_npub);
     if (brc == 0 && hash) {
       sqlite3_stmt *spent = NULL;
       if (sqlite3_prepare_v2(store->db,
@@ -2993,25 +3011,32 @@ static int signet_store_consume_connect_secret_value_unlocked(
 /* FULLMUTEX serializes statements, not a transaction's entire lifetime. */
 static int signet_store_consume_connect_secret_value_internal(
     SignetStore *store, const char *secret, int64_t now, const char *client,
-    SignetConnectAdmissionFn admit, void *data, char **out_agent_id) {
+    SignetConnectAdmissionFn admit, void *data, const char *fips_peer_npub, char **out_agent_id) {
   if (out_agent_id) *out_agent_id = NULL;
   if (!store || !store->open) return -1;
   sqlite3_mutex *mutex = sqlite3_db_mutex(store->db);
   sqlite3_mutex_enter(mutex);
   int rc = signet_store_consume_connect_secret_value_unlocked(
-      store, secret, now, client, admit, data, out_agent_id);
+      store, secret, now, client, admit, data, fips_peer_npub, out_agent_id);
   sqlite3_mutex_leave(mutex);
   return rc;
+}
+
+int signet_store_admit_routed_connect(SignetStore *store, const char *secret,
+                                      const char *client, int64_t now,
+                                      SignetConnectAdmissionFn admit, void *data,
+                                      const char *fips_peer_npub, char **out_agent_id) {
+  if (out_agent_id) *out_agent_id = NULL;
+  if (!client || !client[0] || !admit) return -1;
+  return signet_store_consume_connect_secret_value_internal(
+      store, secret, now, client, admit, data, fips_peer_npub, out_agent_id);
 }
 
 int signet_store_admit_connect_client(SignetStore *store, const char *secret,
                                       const char *client, int64_t now,
                                       SignetConnectAdmissionFn admit, void *data,
                                       char **out_agent_id) {
-  if (out_agent_id) *out_agent_id = NULL;
-  if (!client || !client[0] || !admit) return -1;
-  return signet_store_consume_connect_secret_value_internal(
-      store, secret, now, client, admit, data, out_agent_id);
+  return signet_store_admit_routed_connect(store, secret, client, now, admit, data, NULL, out_agent_id);
 }
 
 int signet_store_consume_connect_secret_value(SignetStore *store,
@@ -3019,7 +3044,7 @@ int signet_store_consume_connect_secret_value(SignetStore *store,
                                               int64_t now,
                                               char **out_agent_id) {
   return signet_store_consume_connect_secret_value_internal(
-      store, connect_secret, now, NULL, NULL, NULL, out_agent_id);
+      store, connect_secret, now, NULL, NULL, NULL, NULL, out_agent_id);
 }
 
 int signet_store_consume_connect_secret_and_bind(SignetStore *store,
@@ -3029,7 +3054,7 @@ int signet_store_consume_connect_secret_and_bind(SignetStore *store,
                                                  char **out_agent_id) {
   if (!client_pubkey || !client_pubkey[0]) return -1;
   return signet_store_consume_connect_secret_value_internal(
-      store, connect_secret, now, client_pubkey, NULL, NULL, out_agent_id);
+      store, connect_secret, now, client_pubkey, NULL, NULL, NULL, out_agent_id);
 }
 
 sqlite3 *signet_store_get_db(SignetStore *store) {

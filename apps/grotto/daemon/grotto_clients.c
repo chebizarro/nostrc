@@ -223,8 +223,16 @@ gchar *grotto_clients_paired_identity(GrottoClients *c, const gchar *principal) 
   if (identity && *identity) return identity;
   g_free(identity); return NULL;
 }
+gboolean grotto_clients_pairing_route(GrottoClients *c, const gchar *p, gchar **peer) {
+  *peer = NULL;
+  g_autofree gchar *id = record_id(p);
+  if (!g_key_file_get_boolean(c->records, id, "paired", NULL) &&
+      !g_key_file_get_boolean(c->records, id, "pairing-pending-ack", NULL)) return FALSE;
+  *peer = g_key_file_get_string(c->records, id, "fips-peer-npub", NULL);
+  return TRUE;
+}
 static gboolean pairing_update(GrottoClients *c, const gchar *p, gboolean paired,
-    const gchar *const *relays, gint tier, const gchar *label, gboolean pending, const gchar *attempt, GError **error) {
+    const gchar *const *relays, gint tier, const gchar *label, gboolean pending, const gchar *attempt, const gchar *peer, GError **error) {
   g_autofree gchar *id = NULL;
   if (!existing(c, p, &id, error)) return FALSE;
   if (!g_str_has_prefix(p, "nip46:") || !g_key_file_get_uint64(c->records, id, "first-consented-at", NULL))
@@ -236,6 +244,8 @@ static gboolean pairing_update(GrottoClients *c, const gchar *p, gboolean paired
   g_autoptr(GKeyFile) next = copy_records(c);
   g_key_file_set_boolean(next, id, "paired", paired);
   g_key_file_set_boolean(next, id, "pairing-pending-ack", pending);
+  if (peer) g_key_file_set_string(next, id, "fips-peer-npub", peer);
+  else if (pending || !paired) g_key_file_remove_key(next, id, "fips-peer-npub", NULL);
   if (pending) g_key_file_set_string(next, id, "pairing-pending-id", attempt);
   else g_key_file_remove_key(next, id, "pairing-pending-id", NULL);
   g_key_file_set_string_list(next, id, "relays", relays, n);
@@ -248,11 +258,16 @@ static gboolean pairing_update(GrottoClients *c, const gchar *p, gboolean paired
 }
 gboolean grotto_clients_set_pairing(GrottoClients *c, const gchar *p, gboolean paired,
     const gchar *const *relays, GError **error) {
-  return pairing_update(c, p, paired, relays, -1, NULL, FALSE, NULL, error);
+  return pairing_update(c, p, paired, relays, -1, NULL, FALSE, NULL, NULL, error);
 }
 gboolean grotto_clients_begin_pairing(GrottoClients *c, const gchar *p,
     const gchar *const *relays, gint tier, const gchar *label, const gchar *attempt, GError **error) {
-  return pairing_update(c, p, FALSE, relays, tier, label, TRUE, attempt, error);
+  return grotto_clients_begin_routed_pairing(c, p, relays, tier, label, attempt, NULL, error);
+}
+gboolean grotto_clients_begin_routed_pairing(GrottoClients *c, const gchar *p,
+    const gchar *const *relays, gint tier, const gchar *label, const gchar *attempt,
+    const gchar *peer, GError **error) {
+  return pairing_update(c, p, FALSE, relays, tier, label, TRUE, attempt, peer, error);
 }
 gboolean grotto_clients_ack_pairing(GrottoClients *c, const gchar *p, const gchar *identity, const gchar *attempt, GError **error) {
   g_autofree gchar *id = NULL;

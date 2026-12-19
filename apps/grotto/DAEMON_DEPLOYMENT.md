@@ -159,8 +159,8 @@ or enable discovery. A listener-started message does not prove reachability.
 **Relay startup is required.** A valid configured relay list and a successful
 relay listener start are prerequisites for opening the FIPS listener. Offers
 still require the existing relay readiness; while both routes are available
-they include `fips` and `fips_port` as well as `relay`. Existing paired clients
-can use a running FIPS listener through a transient relay outage. An unavailable
+they include `fips` and `fips_port` as well as `relay`. A client connecting from
+its paired mesh node can use a running FIPS listener through a transient relay outage. An unavailable
 build or invalid FIPS profile leaves the local signer and relay bunker alone.
 
 FIPS uses NIP-44 v2 outer envelopes and the same pairing and approval policy as
@@ -168,6 +168,13 @@ the relay route. A completed reply write on a connection that proved the NIP-46
 client key confirms a pending pairing. A lost reply can leave a consumed token
 and an unconfirmed pairing; it is not proof the request never executed. Stopping
 the bunker drains its FIPS listener; a later run reuses the same process node.
+
+A FIPS pairing pins the client key to the mesh node that paired. Relay pairings,
+including existing entries without a route, are not admitted on the FIPS door.
+To move from relay to FIPS or to a different FIPS node, revoke the client in
+Grotto and approve a new pairing on the intended node. An ordinary reconnect
+never moves the pin. A FIPS-paired client can still use the relay without changing
+its pin.
 
 ## Upgrade, migration and rollback
 

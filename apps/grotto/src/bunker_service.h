@@ -56,16 +56,18 @@ typedef void (*BunkerConnectionCb)(const BunkerConnection *conn, gpointer user_d
 /* Owner-thread lookup: TRUE only for persisted paired admission; returns an
  * allocated pinned account identity when identity is non-NULL. NULL asks only
  * for admission. G06 supplies new-pairing/token hooks. */
-typedef gboolean (*BunkerClientLookupCb)(const gchar *client_hex, gchar **identity, gpointer data);
+typedef gboolean (*BunkerClientLookupCb)(const gchar *client_hex, gchar **identity,
+    gboolean *has_route, gchar **fips_peer, gpointer data);
 void bunker_service_set_client_lookup(BunkerService *, BunkerClientLookupCb, gpointer);
 void bunker_service_set_no_approval_ui(BunkerService *, gboolean);
 const gchar *bunker_service_get_error(BunkerService *);
 const gchar *bunker_service_get_transport_pubkey(BunkerService *);
 
 /* Owner-thread persistence: pending metadata before the ack, paired only
- * after a scoped relay accepts the acknowledgement. */
+ * after the acknowledgement is delivered on the pairing route. NULL peer denotes relay. */
 typedef gboolean (*BunkerPairingCommitCb)(const gchar *client_hex, const gchar *identity,
-    const gchar *label, const gchar *const *relays, gint tier, gboolean acknowledged, const gchar *attempt, gpointer data);
+    const gchar *label, const gchar *const *relays, gint tier, gboolean acknowledged, const gchar *attempt,
+    const gchar *fips_peer, gpointer data);
 void bunker_service_set_pairing_commit(BunkerService *, BunkerPairingCommitCb, gpointer);
 GVariant *bunker_service_create_pairing(BunkerService *, const gchar *identity, const gchar *label, GError **);
 /* Reuse the unconsumed panel/sheet offer; regenerate after use or expiry. */

@@ -68,14 +68,15 @@ struct Request {
     Request *next;
     Conn *source;
     NostrNip46ReplySink *sink;
-    char author[65];
+    char author[65], peer[FIPS_NPUB_MAX];
     char *reply;
     size_t len;
     int64_t expires, hold_until, created;
     uint64_t sequence;
     uint32_t targets[CONNECTIONS];
     bool linked, cancelled, accepted, held, pairing, dispatching, deferred;
-    NostrNip46FipsAdmission classification; /* NOT_FOR_US means not yet supplied. */
+    NostrNip46FipsAdmission classification;
+    bool classified;
 };
 
 struct NostrNip46FipsListener {
@@ -128,7 +129,7 @@ static uint32_t matching(const Conn *c, const Request *q, int allowance)
 {
     uint32_t mask = 0;
     if (!c->used || !c->ready || c->closing || (c->reserved && !c->paired) ||
-        !proved(c, q->author)) return 0;
+        strcmp(c->peer, q->peer) || !proved(c, q->author)) return 0;
     for (unsigned i = 0; i < c->server->limits.subs; ++i) {
         const Sub *sub = &c->subs[i];
         if (sub->id[0] && !strcmp(sub->author, q->author) &&
@@ -212,7 +213,7 @@ static int64_t reap(Server *s, Request **retired)
             retire(s, p, retired);
             continue;
         }
-        if (q->reply && !q->dispatching && !q->accepted && !targets && !q->held) {
+        if (q->reply && !q->dispatching && !q->deferred && !q->accepted && !targets && !q->held) {
             q->held = true;
             for (unsigned i = 0; i < CONNECTIONS; ++i) {
                 q->targets[i] = matching(&s->conns[i], q, 60);
@@ -269,7 +270,7 @@ static int enqueue(void *arg, NostrNip46ReplySink *sink, char *json, size_t len,
     q->created = created;
     q->hold_until = now(s) + s->limits.hold_ms;
     q->sequence = ++s->sequence;
-    if (!q->dispatching) target_reply(s, q);
+    if (!q->dispatching && !q->deferred) target_reply(s, q);
     (void)reap(s, &retired);
     door_wake_signal(&s->wake);
     pthread_mutex_unlock(&g->mu);
@@ -324,6 +325,7 @@ static Request *new_request(Conn *c, const char *author)
     q->sink = nip46_reply_sink_new(&ops, q, finish_request);
     if (!q->sink) { destroy_request(q); return NULL; }
     memcpy(q->author, author, sizeof q->author);
+    memcpy(q->peer, c->peer, sizeof q->peer);
     q->source = c;
     q->expires = now(s) + s->limits.request_ms;
     q->next = s->requests;
@@ -540,10 +542,17 @@ static int message(Conn *c, Nip46Ws *ws, Output *out, const void *data, size_t l
 
 static bool alive(Conn *c);
 
-/* Under the guard. This is connection quota classification, not authorization. */
+/* Apply the host's final decision under the guard. */
 static bool apply_admission(Conn *c, Request *q, NostrNip46FipsAdmission admission)
 {
     Server *s = c->server;
+    q->deferred = false;
+    if (admission == NOSTR_NIP46_FIPS_NOT_FOR_US) {
+        q->cancelled = true;
+        return c->reserved && !c->paired;
+    }
+    bool new_proof = !proved(c, q->author);
+    if (new_proof && c->nproof == SUBSCRIPTIONS) return true;
     if (admission == NOSTR_NIP46_FIPS_ADMITTED_PAIRED) {
         if (!c->paired && c->pairing) --s->pending;
         c->paired = true;
@@ -553,7 +562,10 @@ static bool apply_admission(Conn *c, Request *q, NostrNip46FipsAdmission admissi
         q->pairing = true;
         if (!c->pairing++) ++s->pending;
     }
-    return c->reserved && !c->paired;
+    if (c->reserved && !c->paired) return true;
+    if (new_proof) memcpy(c->proof[c->nproof++], q->author, sizeof q->author);
+    if (q->reply) target_reply(s, q);
+    return false;
 }
 
 static bool classification_live(Request *q)
@@ -562,16 +574,24 @@ static bool classification_live(Request *q)
         now(q->source->server) < q->expires && nip46_reply_sink_live_context(q->sink, enqueue);
 }
 
+const char *nostr_nip46_fips_reply_peer(NostrNip46ReplySink *sink)
+{
+    Request *q = nip46_reply_sink_live_context(sink, enqueue);
+    return q ? q->peer : NULL;
+}
+
 void nostr_nip46_fips_classify(NostrNip46ReplySink *sink, NostrNip46FipsAdmission admission)
 {
-    if (admission != NOSTR_NIP46_FIPS_ADMITTED_PAIRED &&
+    if (admission != NOSTR_NIP46_FIPS_NOT_FOR_US &&
+        admission != NOSTR_NIP46_FIPS_ADMITTED_PAIRED &&
         admission != NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED &&
         admission != NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY) return;
     Request *q = nip46_reply_sink_live_context(sink, enqueue);
     if (!q) return;
     Guard *g = q->guard;
     pthread_mutex_lock(&g->mu);
-    if ((q->dispatching || q->deferred) && !q->classification && classification_live(q)) {
+    if ((q->dispatching || q->deferred) && !q->classified && classification_live(q)) {
+        q->classified = true;
         q->classification = admission;
         if (q->deferred) {
             Conn *c = q->source;
@@ -579,7 +599,8 @@ void nostr_nip46_fips_classify(NostrNip46ReplySink *sink, NostrNip46FipsAdmissio
             if (apply_admission(c, q, admission)) {
                 c->closing = true;
                 door_wake_signal(&c->wake);
-            } else replay(c);
+            } else if (!q->cancelled) replay(c);
+            door_wake_signal(&c->server->wake);
         }
     }
     pthread_mutex_unlock(&g->mu);
@@ -609,7 +630,7 @@ static void dispatch(Conn *c, Output *out)
         switch (result) {
         case NOSTR_NIP46_FIPS_ADMITTED_DEFERRED:
             q->deferred = true;
-            if (q->classification && classification_live(q)) {
+            if (q->classified && classification_live(q)) {
                 out->close_after = apply_admission(c, q, q->classification);
             } else if (out->close_after && c->reserved) {
                 c->reserved_waiting = true;
@@ -619,18 +640,12 @@ static void dispatch(Conn *c, Output *out)
         case NOSTR_NIP46_FIPS_ADMITTED_PAIRED:
             out->close_after = apply_admission(c, q, result);
             break;
-        case NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED:
-        case NOSTR_NIP46_FIPS_ADMITTED_REPLY_ONLY:
+        default:
             if (apply_admission(c, q, result)) out->close_after = true;
             break;
-        default:
-            fail = q->cancelled = true;
-            break;
         }
-        if (!fail && !out->close_after && !proved(c, q->author))
-            memcpy(c->proof[c->nproof++], q->author, sizeof q->author);
+        fail = q->cancelled;
         if (out->close_after) c->closing = true;
-        if (!fail && q->reply) target_reply(s, q);
         door_wake_signal(&s->wake);
     }
     if (!out->close_after) replay(c);

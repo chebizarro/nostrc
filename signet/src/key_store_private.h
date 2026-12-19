@@ -43,6 +43,14 @@ int signet_key_store_admit_connect_client(SignetKeyStore *ks, const char *secret
                                           SignetConnectAdmissionFn admit, void *data,
                                           char **out_agent_id);
 
+int signet_key_store_admit_routed_connect(SignetKeyStore *ks, const char *secret,
+                                          const char *client, int64_t now,
+                                          SignetConnectAdmissionFn admit, void *data,
+                                          const char *peer, char **out_agent_id);
+int signet_key_store_ephemeral_lookup_route(SignetKeyStore *ks, const char *client,
+                                             char **agent, char **hash, uint64_t *generation,
+                                             char **out_peer);
+
 /* Cache-only pairing: consumes the pending one-time @connect_secret of the
  * agent that holds it and binds @client_pubkey_hex (64 hex, any case) to
  * that agent, replacing any earlier binding of the same client key.

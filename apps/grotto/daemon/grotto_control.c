@@ -561,7 +561,8 @@ static gboolean save_bunker_config(GrottoControl *c, gboolean enabled, gchar **r
       g_file_set_contents_full(c->bunker_path, text, length, G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE, 0600, error);
 }
 static gboolean pairing_commit(const gchar *client, const gchar *identity, const gchar *label,
-    const gchar *const *relays, gint tier, gboolean acknowledged, const gchar *attempt, gpointer data) {
+    const gchar *const *relays, gint tier, gboolean acknowledged, const gchar *attempt,
+    const gchar *fips_peer, gpointer data) {
   GrottoControl *c = data;
   if (c->closing || !c->desired_bunker || !c->config_healthy) return FALSE;
   g_autofree gchar *p = g_strdup_printf("nip46:%s", client);
@@ -578,11 +579,16 @@ static gboolean pairing_commit(const gchar *client, const gchar *identity, const
         !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND)) { c->client_healthy = FALSE; status_changed(c); }
     return ok;
   }
+  /* An asynchronous approval must not replace another route that already
+   * reached durable pending state. Revoke first to start on another route. */
+  g_autofree gchar *existing_peer = NULL;
+  if (grotto_clients_pairing_route(c->clients, p, &existing_peer) &&
+      g_strcmp0(fips_peer, existing_peer)) return FALSE;
   if (relays) {
     g_auto(GStrv) candidate = effective_relays(c, c->bunker_relays, p, relays);
     if (!grotto_relays_validate((const gchar *const *)candidate, g_strv_length(candidate), NULL)) return FALSE;
   }
-  c->client_healthy = grotto_clients_begin_pairing(c->clients, p, relays, tier, label, attempt, NULL);
+  c->client_healthy = grotto_clients_begin_routed_pairing(c->clients, p, relays, tier, label, attempt, fips_peer, NULL);
   if (!c->client_healthy) return FALSE;
   signer_permissions_policy_changed(permissions(c)); refresh(c);
   return !relays || apply_bunker(c);
@@ -1109,9 +1115,11 @@ GrottoControl *grotto_control_new(GDBusConnection *connection, SignerApprovalSer
   g_signal_connect(c->session_lock, "changed", G_CALLBACK(session_lock_changed), c);
   return c;
 }
-static gboolean bunker_lookup(const gchar *client, gchar **identity, gpointer data) {
+static gboolean bunker_lookup(const gchar *client, gchar **identity,
+                              gboolean *has_route, gchar **fips_peer, gpointer data) {
   GrottoControl *c = data;
   g_autofree gchar *principal = g_strdup_printf("nip46:%s", client);
+  if (has_route) *has_route = grotto_clients_pairing_route(c->clients, principal, fips_peer);
   gchar *selected = grotto_clients_paired_identity(c->clients, principal);
   gboolean found = selected != NULL;
   if (identity) *identity = selected; else g_free(selected);

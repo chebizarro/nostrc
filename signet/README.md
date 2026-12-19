@@ -405,9 +405,14 @@ relay or local signing. A started listener does not prove remote reachability.
 
 While listening, provisioning and token reissue links carry `fips` and
 `fips_port` alongside the existing relay hints. Treat the full link as a secret.
-FIPS signs under the ordinary NIP-46 client binding and writer fence; the mesh
-peer is audit context only (`route=fips`, `fips_peer_npub`). Pairing commits before
-reply delivery, so a timeout or disconnect does not mean a request did not run.
+FIPS signs under the ordinary NIP-46 client binding and writer fence. For a
+paired key, the door admits requests only from the mesh node that paired over
+FIPS. Existing bindings without a route are relay pairings. A client moving to
+a different FIPS node or moving from relay to FIPS must pair again with a freshly
+issued single-use secret; reconnecting does not move the pin. FIPS-paired clients
+can still use the relay without re-pairing. A successful new pairing on the
+relay makes the binding relay-only again. Pairing commits before reply delivery,
+so a timeout or disconnect does not mean a request did not run.
 
 ## CLI (signetctl)
 

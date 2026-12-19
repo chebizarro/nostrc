@@ -159,7 +159,9 @@ It still carries ordinary signed, NIP-44-encrypted NIP-46 events, so the authori
 
 Replies are delivered as `["EVENT", <sub>, <response event>]`.
 
-**Reply routing: the proof rule.** A response for client key C goes only to connections that have "proved" C, meaning that connection sent a fresh, signature-verified kind 24133 event authored by C and the host ingress callback did not return `NOT_FOR_US`. A REQ alone gets nothing. Responses with no proved connection are held for 120 seconds (at most 64) and replayed only to a connection that proves C, so a client that reconnects mid-request still gets its answer. A REQ's `since` is honoured with a 60-second allowance for held answers.
+**Reply routing: the proof rule.** A fresh, signature-verified kind 24133 event earns connection proof only after final host admission. Deferred ingress is not proof; a final `NOT_FOR_US` does not change quotas, claim held replies, or route a reply. The wire `OK` decision is unchanged. For an already-paired author, the host ordinarily admits FIPS requests only when the pairing records `fips` and its authenticated mesh npub matches. An authorized new pairing may replace the pin. Older unmarked bindings count as `relay`; FIPS refusals do not spend shared replay admission, and the relay remains usable for FIPS-paired clients.
+
+A REQ alone gets nothing. Replies route only to proved connections from the same mesh peer as the admitted request. Replies without a match are held for 120 seconds (at most 64); on reconnect, the subscription's `since` has a 60-second allowance for held replies. This does not authenticate the first pairing to an intended mesh node: an observer that can deliver the very first `connect` may still get its own node pinned, visibly locking out the intended node.
 
 **Event rules**
 
@@ -276,7 +278,7 @@ Division of checks between adapter and host: the adapter verifies the outer even
 - Existing direct relay calls keep their contracts.
 - The initial supported app integration is the C session API. No existing app route picker or GObject API changes. `GNostrNip46Client` does not gain FIPS URI auto-selection.
 - An app holding a `GNostrNip46Client` has an attach window: the wrapper creates the core session at construction (`nostr-gobject/src/nostr_nip46_client.c:246`) and only calls `nostr_nip46_client_connect()` inside `gnostr_nip46_client_connect_to_bunker()` (`:268`). Attach through `gnostr_nip46_client_get_session()` between `gnostr_nip46_client_new()` and that call. This depends on the two W0 checks in section 3.6 (core copy binding, and relay-less `bunker://` acceptance); if either fails, the supported integration is raw C sessions only.
-- To keep an existing pairing across route changes or restarts, the app reuses the same NIP-46 client key.
+- Reuse the NIP-46 client key across restarts. To start using FIPS after pairing over a relay, or after changing the client's mesh node, pair again; changing the client route does not itself move a pin.
 
 ### 4.4 Server seam in the NIP-46 core
 
@@ -570,7 +572,7 @@ The manifest has precedent for folding MINOR-class additions into a still-unrele
 
 Against a real `signetd` with persistent custody:
 
-- Pair through FIPS, then reuse the binding on both the FIPS and relay routes.
+- Pair through FIPS, then reuse the binding on the same FIPS mesh node and over the relay. A different FIPS node gets no proof or reply until an authorized new pairing moves the pin.
 - A fenced identity signs through FIPS for its valid writer and is refused for an invalid writer or a revoked binding.
 - The same signed event submitted on both routes executes custody once.
 - Losing the connection after commit does not roll back the consumed token or the binding, and the reply is replayed if the client reconnects and proves itself within the hold.

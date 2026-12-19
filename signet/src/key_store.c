@@ -55,6 +55,7 @@ typedef struct {
   char *agent_id;
   uint64_t generation;      /* SignetCacheEntry.generation at pairing time */
   char secret_hash[65];     /* SHA-256 hex of the consumed pairing secret */
+  char *fips_peer_npub;
 } SignetEphemeralBinding;
 
 static void signet_ephemeral_binding_free(gpointer p) {
@@ -64,6 +65,7 @@ static void signet_ephemeral_binding_free(gpointer p) {
     sodium_memzero(b->agent_id, strlen(b->agent_id));
     g_free(b->agent_id);
   }
+  g_free(b->fips_peer_npub);
   sodium_memzero(b, sizeof(*b));
   g_free(b);
 }
@@ -540,6 +542,11 @@ int signet_key_store_crypt_legacy(SignetKeyStore *ks, const char *agent_id,
 }
 
 /* Caller holds ks->mu, including across a create-or-get decision. */
+int signet_key_store_ephemeral_lookup_client(SignetKeyStore *ks, const char *client,
+                                             char **agent, char **hash, uint64_t *generation) {
+  return signet_key_store_ephemeral_lookup_route(ks, client, agent, hash, generation, NULL);
+}
+
 static int signet_key_store_reissue_connect_secret_locked(
     SignetKeyStore *ks, const char *agent_id, const char *expected_user_pubkey,
     const char *bunker_pubkey_hex, const char *const *relay_urls,
@@ -965,7 +972,9 @@ int signet_key_store_with_bound_session(SignetKeyStore *ks, const char *agent_id
     const SignetEphemeralBinding *b = g_hash_table_lookup(ks->ephemeral_bindings, client);
     const SignetCacheEntry *e = g_hash_table_lookup(ks->cache, agent_id);
     if (b && e && generation != 0 && b->generation == generation &&
-        e->generation == generation && g_strcmp0(b->agent_id, agent_id) == 0)
+        e->generation == generation && g_strcmp0(b->agent_id, agent_id) == 0 &&
+        bound_secret_hash && strlen(bound_secret_hash) == 64 &&
+        sodium_memcmp(b->secret_hash, bound_secret_hash, 64) == 0)
       rc = fn(data);
   }
   g_mutex_unlock(&ks->mu);
@@ -995,7 +1004,9 @@ static int signet_key_store_with_bound_key_impl(SignetKeyStore *ks, const char *
     const SignetEphemeralBinding *b = g_hash_table_lookup(ks->ephemeral_bindings, client);
     const SignetCacheEntry *e = g_hash_table_lookup(ks->cache, agent_id);
     if (b && e && generation != 0 && b->generation == generation &&
-        e->generation == generation && g_strcmp0(b->agent_id, agent_id) == 0)
+        e->generation == generation && g_strcmp0(b->agent_id, agent_id) == 0 &&
+        bound_secret_hash && strlen(bound_secret_hash) == 64 &&
+        sodium_memcmp(b->secret_hash, bound_secret_hash, 64) == 0)
       rc = fn(e->secret_key, user_data);
   }
   g_mutex_unlock(&ks->mu);
@@ -1070,7 +1081,7 @@ static int signet_key_store_pair_client(SignetKeyStore *ks,
                                            const char *client_pubkey_hex,
                                            int64_t now,
                                            SignetConnectAdmissionFn admit, void *data,
-                                           char **out_agent_id) {
+                                           const char *peer, char **out_agent_id) {
   if (out_agent_id) *out_agent_id = NULL;
   if (!ks || !connect_secret || !connect_secret[0] || !out_agent_id) return -1;
 
@@ -1081,8 +1092,8 @@ static int signet_key_store_pair_client(SignetKeyStore *ks,
 
   g_mutex_lock(&ks->mu);
   if (ks->store) {
-    int rc = admit ? signet_store_admit_connect_client(ks->store, connect_secret,
-                          client, now, admit, data, out_agent_id) : -1;
+    int rc = admit ? signet_store_admit_routed_connect(ks->store, connect_secret,
+                          client, now, admit, data, peer, out_agent_id) : -1;
     g_mutex_unlock(&ks->mu);
     sodium_memzero(hash, sizeof(hash));
     return rc;
@@ -1119,6 +1130,7 @@ static int signet_key_store_pair_client(SignetKeyStore *ks,
   SignetEphemeralBinding *b = g_new0(SignetEphemeralBinding, 1);
   b->agent_id = g_strdup(match_id);
   b->generation = match->generation;
+  b->fips_peer_npub = g_strdup(peer);
   memcpy(b->secret_hash, hash, 65);
   char *agent_copy = g_strdup(match_id);
 
@@ -1134,18 +1146,25 @@ static int signet_key_store_pair_client(SignetKeyStore *ks,
   return 0;
 }
 
+int signet_key_store_admit_routed_connect(SignetKeyStore *ks, const char *secret,
+                                          const char *client, int64_t now,
+                                          SignetConnectAdmissionFn admit, void *data,
+                                          const char *peer, char **out_agent_id) {
+  if (out_agent_id) *out_agent_id = NULL;
+  if (!admit) return -1;
+  return signet_key_store_pair_client(ks, secret, client, now, admit, data, peer, out_agent_id);
+}
+
 int signet_key_store_admit_connect_client(SignetKeyStore *ks, const char *secret,
                                           const char *client, int64_t now,
                                           SignetConnectAdmissionFn admit, void *data,
                                           char **out_agent_id) {
-  if (out_agent_id) *out_agent_id = NULL;
-  if (!admit) return -1;
-  return signet_key_store_pair_client(ks, secret, client, now, admit, data, out_agent_id);
+  return signet_key_store_admit_routed_connect(ks, secret, client, now, admit, data, NULL, out_agent_id);
 }
 
 int signet_key_store_ephemeral_pair_client(SignetKeyStore *ks, const char *secret,
                                            const char *client, char **out_agent_id) {
-  return signet_key_store_pair_client(ks, secret, client, 0, NULL, NULL, out_agent_id);
+  return signet_key_store_pair_client(ks, secret, client, 0, NULL, NULL, NULL, out_agent_id);
 }
 
 unsigned int signet_key_store_ephemeral_binding_count(SignetKeyStore *ks) {
@@ -1171,11 +1190,13 @@ int signet_key_store_ephemeral_unbind_client(SignetKeyStore *ks,
   return removed ? 0 : 1;
 }
 
-int signet_key_store_ephemeral_lookup_client(SignetKeyStore *ks,
+int signet_key_store_ephemeral_lookup_route(SignetKeyStore *ks,
                                              const char *client_pubkey_hex,
                                              char **out_agent_id,
                                              char **out_bound_secret_hash,
-                                             uint64_t *out_generation) {
+                                             uint64_t *out_generation,
+                                             char **out_peer) {
+  if (out_peer) *out_peer = NULL;
   if (out_agent_id) *out_agent_id = NULL;
   if (out_bound_secret_hash) *out_bound_secret_hash = NULL;
   if (out_generation) *out_generation = 0;
@@ -1209,6 +1230,7 @@ int signet_key_store_ephemeral_lookup_client(SignetKeyStore *ks,
   *out_agent_id = g_strdup(b->agent_id);
   if (out_bound_secret_hash) *out_bound_secret_hash = g_strdup(b->secret_hash);
   if (out_generation) *out_generation = b->generation;
+  if (out_peer) *out_peer = g_strdup(b->fips_peer_npub);
   g_mutex_unlock(&ks->mu);
   return 0;
 }
