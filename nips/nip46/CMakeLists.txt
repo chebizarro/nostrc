@@ -273,7 +273,7 @@ endif()
 
 # Install headers
 install(DIRECTORY ${NIP46_INC}/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-  FILES_MATCHING PATTERN "*.h" PATTERN "*_g.h" EXCLUDE)
+  FILES_MATCHING PATTERN "*.h" PATTERN "*_g.h" EXCLUDE PATTERN "nip46_fips.h" EXCLUDE)
 
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/NostrcNipPackage.cmake")
 nostrc_install_nip(nostr_nip46_core nip46 "nostr >= 2.5.2" "nip04 >= 0.1.1 nip44 >= 0.1.1 libnostr-json >= 2.0.2")

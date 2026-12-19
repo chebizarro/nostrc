@@ -1,4 +1,5 @@
 #include "ws_parse.h"
+#include "door_json.h"
 
 #include <string.h>
 
@@ -33,6 +34,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         Nip46WsFrame frame;
         if (nip46_ws_rx_commit(&rx, n, &frame) || frame.opcode == NIP46_WS_CLOSE)
             break;
+        if (frame.opcode == NIP46_WS_TEXT) {
+            json_t *msg = door_parse(frame.data, frame.len);
+            const char *verb = door_string(json_array_get(msg, 0));
+            const char *sub, *author;
+            int64_t since;
+            if (verb && (!strcmp(verb, "REQ") || !strcmp(verb, "CLOSE"))) {
+                int remove = !strcmp(verb, "CLOSE");
+                if (door_subscription(msg, remove, &sub, &author, &since) && !remove &&
+                    (!sub || !author || since < 0)) __builtin_trap();
+            }
+            json_decref(msg);
+        }
         data += n;
         size -= n;
     }

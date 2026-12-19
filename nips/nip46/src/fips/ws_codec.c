@@ -252,10 +252,10 @@ int nip46_ws_upgrade(Nip46Ws *ws, const char *host, struct timespec deadline)
     return rc;
 }
 
-static int write_frame(Nip46Ws *ws, uint8_t opcode, const void *data, size_t len,
-                       struct timespec deadline)
+static size_t frame_header(uint8_t h[14], uint8_t opcode, size_t len)
 {
-    uint8_t h[14] = {0x80 | opcode, 0}, mask[4];
+    h[0] = 0x80 | opcode;
+    h[1] = 0;
     size_t n = 2;
     if (len < 126) {
         h[1] = (uint8_t)len;
@@ -265,6 +265,14 @@ static int write_frame(Nip46Ws *ws, uint8_t opcode, const void *data, size_t len
         for (size_t i = ext; i > 0; --i)
             h[n++] = (uint8_t)((uint64_t)len >> ((i - 1) * 8));
     }
+    return n;
+}
+
+static int write_frame(Nip46Ws *ws, uint8_t opcode, const void *data, size_t len,
+                       struct timespec deadline)
+{
+    uint8_t h[14], mask[4];
+    size_t n = frame_header(h, opcode, len);
     bool masked = ws->role == NIP46_WS_CLIENT;
     int rc = 0;
     if (masked) {
@@ -346,6 +354,77 @@ int nip46_ws_send_close(Nip46Ws *ws, uint16_t code, const void *reason, size_t l
     if (rc)
         return rc;
     return write_frame(ws, NIP46_WS_CLOSE, body, n, deadline);
+}
+
+int nip46_ws_encode(Nip46Ws *ws, Nip46WsEvent opcode, const void *data, size_t len,
+                    uint8_t **out, size_t *out_len)
+{
+    if ((!data && len) || !out || !out_len || ws->state != WS_OPEN)
+        return EINVAL;
+    if (opcode == NIP46_WS_TEXT) {
+        int rc = nip46_ws_check_send_size(ws->role, len);
+        if (rc) return rc;
+        if (!nip46_ws_valid_utf8(data, len)) return EILSEQ;
+    } else if (opcode != NIP46_WS_PING && opcode != NIP46_WS_PONG && opcode != NIP46_WS_CLOSE) {
+        return EINVAL;
+    } else if (len > 125) {
+        return EMSGSIZE;
+    } else if (opcode == NIP46_WS_CLOSE && nip46_ws_validate_close(data, len)) {
+        return EPROTO;
+    }
+    uint8_t h[14];
+    size_t n = frame_header(h, opcode, len);
+    bool masked = ws->role == NIP46_WS_CLIENT;
+    if (masked) {
+        if (RAND_bytes(h + n, 4) != 1) return EIO;
+        n += 4;
+        h[1] |= 0x80;
+    }
+    uint8_t *frame = malloc(n + len);
+    if (!frame) return ENOMEM;
+    memcpy(frame, h, n);
+    const uint8_t *in = data;
+    for (size_t i = 0; i < len; ++i)
+        frame[n + i] = in[i] ^ (masked ? h[n - 4 + i % 4] : 0);
+    *out = frame;
+    *out_len = n + len;
+    return 0;
+}
+
+int nip46_ws_try_send(Nip46Ws *ws, const uint8_t *frame, size_t len, size_t *off)
+{
+    if (*off == len) return 0;
+    ssize_t n = send(ws->fd, frame + *off, len - *off, WS_SEND_FLAGS);
+    if (n > 0) {
+        *off += (size_t)n;
+        return *off == len ? 0 : EAGAIN;
+    }
+    if (n == 0) return EPIPE;
+    return errno == EINTR || errno == EWOULDBLOCK ? EAGAIN : errno;
+}
+
+int nip46_ws_try_recv(Nip46Ws *ws, Nip46WsEvent *event, const uint8_t **data, size_t *len)
+{
+    if (ws->state != WS_OPEN || ws->oversized) return ENOTCONN;
+    /* Yield to writes and deadlines even with continuous fragmented input. */
+    for (unsigned i = 0; i < 32; ++i) {
+        size_t want;
+        uint8_t *span = nip46_ws_rx_span(&ws->rx, &want);
+        ssize_t n = recv(ws->fd, span, want > 16384 ? 16384 : want, 0);
+        if (n == 0) return ECONNRESET;
+        if (n < 0) return errno == EINTR || errno == EWOULDBLOCK ? EAGAIN : errno;
+        Nip46WsFrame frame;
+        int rc = nip46_ws_rx_commit(&ws->rx, (size_t)n, &frame);
+        if (rc == EMSGSIZE) ws->oversized = true;
+        if (rc) return rc;
+        if (frame.opcode) {
+            *event = (Nip46WsEvent)frame.opcode;
+            *data = frame.data;
+            *len = frame.len;
+            return 0;
+        }
+    }
+    return EAGAIN;
 }
 
 int nip46_ws_recv(Nip46Ws *ws, Nip46WsEvent *event, const uint8_t **data,

@@ -1,0 +1,883 @@
+#include "door.h"
+
+#include <nostr-event.h>
+#include <errno.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define CONNECTIONS 36
+#define SUBSCRIPTIONS 20
+#define RECENT 4096 /* 240 seconds at 16/s plus burst. */
+#define SKEW 120
+#define RATE "rate-limited: too many requests in flight"
+#define BAD_SIGNATURE "invalid: bad signature"
+#define WRONG_KIND "blocked: this is a NIP-46 signer, not a relay"
+#define PING_MS 60000
+#define PONG_MS 30000
+
+const DoorLimits door_default_limits = {
+    .connections = 32, .reserved = 4, .per_peer = 4, .pairing = 2,
+    .subs = SUBSCRIPTIONS, .inflight = 8, .held = 64,
+    .prove_ms = 10000, .grace_ms = 3000, .hold_ms = 120000, .request_ms = 300000
+};
+
+typedef NostrNip46FipsListener Server;
+typedef struct Request Request;
+typedef struct Conn Conn;
+/* Sinks may outlive the server. They hold only this small guard after stop. */
+typedef struct {
+    pthread_mutex_t mu;
+    atomic_uint refs;
+    Server *server;
+} Guard;
+
+typedef struct {
+    char id[DOOR_SUB_MAX + 1], author[65];
+    int64_t since;
+    uint64_t generation;
+} Sub;
+
+struct Conn {
+    Server *server;
+    DoorWake wake;
+    unsigned slot, inflight, nproof, pairing;
+    bool used, closing, ready, reserved, paired;
+    int fd;
+    int64_t born;
+    char peer[FIPS_NPUB_MAX];
+    char proof[SUBSCRIPTIONS][65];
+    Sub subs[SUBSCRIPTIONS];
+};
+
+struct Request {
+    Guard *guard;
+    Request *next;
+    Conn *source;
+    NostrNip46ReplySink *sink;
+    char author[65];
+    char *reply;
+    size_t len;
+    int64_t expires, hold_until, created;
+    uint64_t sequence;
+    uint32_t targets[CONNECTIONS];
+    bool linked, cancelled, accepted, held, pairing;
+};
+
+struct NostrNip46FipsListener {
+    Guard *guard;
+    pthread_cond_t detached;
+    pthread_t accept_worker;
+    pthread_attr_t connection_attr;
+    DoorWake wake;
+    fips_listener *listener;
+    int listen_fd, replacement_fd;
+    int64_t replacement_until;
+    char replacement_peer[FIPS_NPUB_MAX];
+    bool stopping;
+    NostrNip46FipsIngress ingress;
+    void *data;
+    DoorLimits limits;
+    Conn conns[CONNECTIONS];
+    unsigned workers, pending, cursor, outstanding;
+    struct { char id[65]; int64_t until; } recent[RECENT];
+    int64_t tokens, token_time;
+    uint64_t sequence;
+    Request *requests;
+};
+
+static int64_t now(Server *s)
+{
+    return s->limits.now ? s->limits.now(s->limits.clock_data) : door_now();
+}
+
+static time_t wall(Server *s)
+{
+    return s->limits.wall ? s->limits.wall(s->limits.clock_data) : time(NULL);
+}
+
+static void guard_unref(Guard *g)
+{
+    if (atomic_fetch_sub_explicit(&g->refs, 1, memory_order_acq_rel) != 1) return;
+    pthread_mutex_destroy(&g->mu);
+    free(g);
+}
+
+static bool proved(const Conn *c, const char *author)
+{
+    for (unsigned i = 0; i < c->nproof; ++i)
+        if (!strcmp(c->proof[i], author)) return true;
+    return false;
+}
+
+static uint32_t matching(const Conn *c, const Request *q, int allowance)
+{
+    uint32_t mask = 0;
+    if (!c->used || !c->ready || c->closing || !proved(c, q->author)) return 0;
+    for (unsigned i = 0; i < c->server->limits.subs; ++i) {
+        const Sub *sub = &c->subs[i];
+        if (sub->id[0] && !strcmp(sub->author, q->author) &&
+            (q->created >= sub->since || (allowance && q->created >= sub->since - allowance)))
+            mask |= UINT32_C(1) << i;
+    }
+    return mask;
+}
+
+static bool has_targets(const Request *q)
+{
+    for (unsigned i = 0; i < CONNECTIONS; ++i) if (q->targets[i]) return true;
+    return false;
+}
+
+static void replay(Conn *c)
+{
+    Server *s = c->server;
+    for (Request *q = s->requests; q; q = q->next)
+        if (q->reply && q->held && !q->cancelled && !q->accepted && now(s) < q->hold_until)
+            q->targets[c->slot] |= matching(c, q, 60);
+    door_wake_signal(&c->wake);
+}
+
+/* The list owns a sink ref. Transfer that ref to the retirement list under
+ * the guard and settle it outside the guard. An in-progress write holds its
+ * own ref and will discard a cancelled frame (or close on a partial write). */
+static void retire(Server *s, Request **link, Request **retired)
+{
+    Request *q = *link;
+    *link = q->next;
+    q->next = *retired;
+    *retired = q;
+    q->linked = false;
+    for (unsigned i = 0; i < CONNECTIONS; ++i)
+        if (q->targets[i]) door_wake_signal(&s->conns[i].wake);
+    free(q->reply);
+    q->reply = NULL; /* An outstanding frame owns its encoded bytes. */
+    --s->outstanding;
+    if (q->source) {
+        --q->source->inflight;
+        if (q->pairing && --q->source->pairing == 0 && !q->source->paired) {
+            --s->pending;
+            door_wake_signal(&q->source->wake);
+        }
+        q->source = NULL;
+    }
+}
+
+static void settle(Request *retired)
+{
+    while (retired) {
+        Request *q = retired;
+        retired = q->next;
+        if (q->accepted) nostr_nip46_reply_sink_finish(q->sink, 1);
+        else nostr_nip46_reply_sink_cancel(q->sink);
+        nostr_nip46_reply_sink_unref(q->sink);
+    }
+}
+
+/* Reap deadlines, returns earliest remaining deadline for the accept poll.
+ * A reply becomes held when all of its original targets disappear without a
+ * completed write. Held age is measured from response production, not retry. */
+static int64_t reap(Server *s, Request **retired)
+{
+    int64_t t = now(s), next = INT64_MAX;
+    unsigned held = 0;
+    for (Request **p = &s->requests; *p;) {
+        Request *q = *p;
+        bool targets = has_targets(q);
+        if (q->cancelled || (q->accepted && !targets) ||
+            (q->reply ? q->hold_until <= t : q->expires <= t)) {
+            retire(s, p, retired);
+            continue;
+        }
+        if (q->reply && !q->accepted && !targets && !q->held) {
+            q->held = true;
+            for (unsigned i = 0; i < CONNECTIONS; ++i) {
+                q->targets[i] = matching(&s->conns[i], q, 60);
+                if (q->targets[i]) door_wake_signal(&s->conns[i].wake);
+            }
+        }
+        if (q->held && !q->accepted) ++held;
+        int64_t deadline = q->reply ? q->hold_until : q->expires;
+        if (deadline < next) next = deadline;
+        p = &q->next;
+    }
+    while (held > s->limits.held) {
+        Request **old = NULL;
+        for (Request **p = &s->requests; *p; p = &(*p)->next)
+            if ((*p)->held && !(*p)->accepted && (!old || (*p)->sequence < (*old)->sequence)) old = p;
+        retire(s, old, retired);
+        --held;
+    }
+    return next;
+}
+
+static int enqueue(void *arg, NostrNip46ReplySink *sink, char *json, size_t len,
+    NostrNip46CancelHandle *cancel)
+{
+    (void)sink;
+    Request *q = arg;
+    json_t *ev = door_parse(json, len);
+    json_t *stamp = json_object_get(ev, "created_at");
+    bool valid = json_is_integer(stamp) && json_integer_value(stamp) >= 0;
+    int64_t created = json_integer_value(stamp);
+    json_decref(ev);
+    if (!valid) return -1;
+    Guard *g = q->guard;
+    Request *retired = NULL;
+    pthread_mutex_lock(&g->mu);
+    Server *s = g->server;
+    if (!s || s->stopping || !q->linked || q->cancelled || now(s) >= q->expires ||
+        nostr_nip46_cancel_handle_is_cancelled(cancel)) {
+        pthread_mutex_unlock(&g->mu);
+        return -1;
+    }
+    q->reply = json;
+    q->len = len;
+    q->created = created;
+    q->hold_until = now(s) + s->limits.hold_ms;
+    q->sequence = ++s->sequence;
+    for (unsigned i = 0; i < CONNECTIONS; ++i) {
+        q->targets[i] = matching(&s->conns[i], q, 0);
+        if (q->targets[i]) door_wake_signal(&s->conns[i].wake);
+    }
+    (void)reap(s, &retired);
+    door_wake_signal(&s->wake);
+    pthread_mutex_unlock(&g->mu);
+    settle(retired);
+    return 0;
+}
+
+static void cancel_request(void *arg)
+{
+    Request *q = arg;
+    Guard *g = q->guard;
+    pthread_mutex_lock(&g->mu);
+    q->cancelled = true;
+    Server *s = g->server;
+    if (s && q->linked) {
+        door_wake_signal(&s->wake);
+        for (unsigned i = 0; i < CONNECTIONS; ++i)
+            if (q->targets[i]) door_wake_signal(&s->conns[i].wake);
+    }
+    pthread_mutex_unlock(&g->mu);
+}
+
+static void destroy_request(void *arg)
+{
+    Request *q = arg;
+    free(q->reply);
+    guard_unref(q->guard);
+    free(q);
+}
+
+static Request *new_request(Conn *c, const char *author)
+{
+    static const NostrNip46ReplySinkOps ops = {
+        .enqueue = enqueue, .cancel = cancel_request, .destroy = destroy_request,
+        .max_event_bytes = DOOR_EVENT_MAX
+    };
+    Server *s = c->server;
+    Request *q = calloc(1, sizeof *q);
+    if (!q) return NULL;
+    q->guard = s->guard;
+    atomic_fetch_add_explicit(&q->guard->refs, 1, memory_order_relaxed);
+    q->sink = nostr_nip46_reply_sink_new(&ops, q);
+    if (!q->sink) { destroy_request(q); return NULL; }
+    memcpy(q->author, author, sizeof q->author);
+    q->source = c;
+    q->expires = now(s) + s->limits.request_ms;
+    q->next = s->requests;
+    q->linked = true;
+    s->requests = q;
+    ++c->inflight;
+    ++s->outstanding;
+    nostr_nip46_reply_sink_ref(q->sink); /* ingress worker */
+    door_wake_signal(&s->wake);
+    return q;
+}
+
+typedef struct {
+    DoorFrame frame;
+    Request *reply;
+    uint32_t sub_bit;
+    unsigned sub_index;
+    uint64_t sub_generation;
+    Request *ingress;
+    char *event;
+    size_t event_len;
+    bool event_message, close_after;
+} Output;
+
+static void clear_output(Output *out)
+{
+    door_frame_clear(&out->frame);
+    if (out->reply) nostr_nip46_reply_sink_unref(out->reply->sink);
+    if (out->ingress) nostr_nip46_reply_sink_unref(out->ingress->sink);
+    free(out->event);
+    *out = (Output){0};
+}
+
+static int text(Output *out, Nip46Ws *ws, json_t *msg)
+{
+    return door_text(&out->frame, ws, msg, door_now() + DOOR_WRITE_MS);
+}
+
+static int notice(Output *out, Nip46Ws *ws, const char *reason)
+{
+    return text(out, ws, json_pack("[s,s]", "NOTICE", reason));
+}
+
+static int ok(Output *out, Nip46Ws *ws, const char *id, const char *reason)
+{
+    return text(out, ws, json_pack("[s,s,b,s]", "OK", id, !reason, reason ? reason : ""));
+}
+
+static void clear_sub(Conn *c, unsigned i)
+{
+    c->subs[i].id[0] = 0;
+    ++c->subs[i].generation;
+    for (Request *q = c->server->requests; q; q = q->next)
+        q->targets[c->slot] &= ~(UINT32_C(1) << i);
+    door_wake_signal(&c->server->wake);
+}
+
+static int subscription(Conn *c, Nip46Ws *ws, Output *out, json_t *msg, bool remove)
+{
+    const char *id, *author = NULL;
+    int64_t since = 0;
+    if (!door_subscription(msg, remove, &id, &author, &since))
+        return notice(out, ws, remove ? "invalid: not a NIP-01 message" : "invalid: REQ");
+    Server *s = c->server;
+    pthread_mutex_lock(&s->guard->mu);
+    unsigned i = 0, free_slot = s->limits.subs;
+    for (; i < s->limits.subs; ++i) {
+        if (!strcmp(c->subs[i].id, id)) break;
+        if (!c->subs[i].id[0] && free_slot == s->limits.subs) free_slot = i;
+    }
+    if (i < s->limits.subs) clear_sub(c, i);
+    else i = free_slot;
+    if (!remove && i < s->limits.subs) {
+        strcpy(c->subs[i].id, id);
+        memcpy(c->subs[i].author, author, 65);
+        c->subs[i].since = since;
+        replay(c);
+    }
+    pthread_mutex_unlock(&s->guard->mu);
+    if (remove) return 0;
+    return text(out, ws, i < s->limits.subs ? json_pack("[s,s]", "EOSE", id) :
+        json_pack("[s,s,s]", "CLOSED", id, "error: too many subscriptions"));
+}
+
+static bool take_token(Conn *c)
+{
+    Server *s = c->server;
+    int64_t t = now(s), elapsed = t - s->token_time;
+    if (elapsed > 0) {
+        s->tokens += (elapsed > 2000 ? 2000 : elapsed) * 16;
+        if (s->tokens > 32000) s->tokens = 32000;
+        s->token_time = t;
+    }
+    if (s->tokens < 1000 || c->inflight >= s->limits.inflight ||
+        s->outstanding >= CONNECTIONS * 8u + 64u) return false;
+    s->tokens -= 1000;
+    return true;
+}
+
+static bool duplicate(Server *s, const char *id)
+{
+    int64_t t = now(s);
+    for (unsigned i = 0; i < RECENT; ++i)
+        if (s->recent[i].until > t && !strcmp(s->recent[i].id, id)) return true;
+    unsigned i = s->cursor++ % RECENT;
+    memcpy(s->recent[i].id, id, 65);
+    s->recent[i].until = t + 2 * SKEW * 1000;
+    return false;
+}
+
+static int request(Conn *c, Nip46Ws *ws, Output *out, json_t *obj)
+{
+    Server *s = c->server;
+    const char *id = door_string(json_object_get(obj, "id"));
+    out->event_message = true;
+    out->close_after = c->reserved && !c->paired; /* A first EVENT must establish paired state. */
+    if (!door_hex(id, 64)) return notice(out, ws, "invalid: not a NIP-01 message");
+    if (json_integer_value(json_object_get(obj, "kind")) != 24133)
+        return ok(out, ws, id, WRONG_KIND);
+    json_t *stamp = json_object_get(obj, "created_at");
+    int64_t created = json_integer_value(stamp), t = wall(s);
+    if (!json_is_integer(stamp) || created < t - SKEW || created > t + SKEW)
+        return ok(out, ws, id, "invalid: created_at too far from now");
+    pthread_mutex_lock(&s->guard->mu);
+    bool allowed = !s->stopping && !c->closing && take_token(c);
+    pthread_mutex_unlock(&s->guard->mu);
+    if (!allowed) return ok(out, ws, id, RATE);
+    char *event = json_dumps(obj, JSON_COMPACT);
+    if (!event) return ENOMEM;
+    size_t len = strlen(event);
+    NostrEvent *ev = NULL;
+    if (nostr_nip46_event_verify(event, len, &ev) != NOSTR_NIP46_EVENT_VERIFIED) {
+        free(event);
+        return ok(out, ws, id, BAD_SIGNATURE);
+    }
+    pthread_mutex_lock(&s->guard->mu);
+    const char *reason = NULL;
+    if (s->stopping || c->closing) reason = RATE;
+    else if (duplicate(s, id)) reason = "duplicate: already taken";
+    else {
+        const char *author = nostr_event_get_pubkey(ev);
+        const char *cipher = nostr_event_get_content(ev);
+        if (!proved(c, author)) {
+            if (c->nproof == SUBSCRIPTIONS) out->close_after = true;
+            else memcpy(c->proof[c->nproof++], author, 65);
+        }
+        if (!out->close_after || c->reserved) {
+            if (cipher && !strstr(cipher, "?iv=")) {
+                out->ingress = new_request(c, author);
+                if (!out->ingress) reason = RATE;
+            }
+        }
+    }
+    pthread_mutex_unlock(&s->guard->mu);
+    nostr_event_free(ev);
+    if (out->ingress) { out->event = event; out->event_len = len; }
+    else free(event);
+    return ok(out, ws, id, reason);
+}
+
+static int message(Conn *c, Nip46Ws *ws, Output *out, const void *data, size_t len)
+{
+    json_t *msg = door_parse(data, len);
+    const char *verb = door_string(json_array_get(msg, 0));
+    int rc;
+    if (!verb) rc = notice(out, ws, "invalid: not a NIP-01 message");
+    else if (!strcmp(verb, "REQ") || !strcmp(verb, "CLOSE"))
+        rc = subscription(c, ws, out, msg, !strcmp(verb, "CLOSE"));
+    else if (!strcmp(verb, "EVENT") && json_array_size(msg) == 2)
+        rc = request(c, ws, out, json_array_get(msg, 1));
+    else if (!strcmp(verb, "AUTH") && json_array_size(msg) == 2) {
+        const char *id = door_string(json_object_get(json_array_get(msg, 1), "id"));
+        rc = door_hex(id, 64) ? ok(out, ws, id, NULL) : notice(out, ws, "invalid: not a NIP-01 message");
+    } else if (!strcmp(verb, "EVENT") || !strcmp(verb, "AUTH")) {
+        rc = notice(out, ws, "invalid: not a NIP-01 message");
+    } else {
+        char reason[80];
+        snprintf(reason, sizeof reason, "unsupported: %s", strlen(verb) <= 64 ? verb : "message type");
+        rc = notice(out, ws, reason);
+    }
+    json_decref(msg);
+    return rc;
+}
+
+/* After OK has been fully written. Pairing state is only a connection quota
+ * classification, never authorization. No callbacks run under the guard. */
+static void dispatch(Conn *c, Output *out)
+{
+    Server *s = c->server;
+    Request *q = out->ingress;
+    if (!out->event_message) return;
+    pthread_mutex_lock(&s->guard->mu);
+    bool live = q && q->linked && !q->cancelled && !s->stopping && !c->closing;
+    pthread_mutex_unlock(&s->guard->mu);
+    NostrNip46FipsAdmission result = live ? s->ingress(out->event, out->event_len,
+        c->peer, q->sink, s->data) : NOSTR_NIP46_FIPS_NOT_FOR_US;
+    bool fail = false;
+    pthread_mutex_lock(&s->guard->mu);
+    if (result == NOSTR_NIP46_FIPS_ADMITTED_PAIRED) {
+        if (!c->paired && c->pairing) --s->pending;
+        c->paired = true;
+        out->close_after = false;
+    } else if (result == NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED && q && q->linked && !c->paired) {
+        if (c->reserved || (!c->pairing && s->pending >= s->limits.pairing)) {
+            out->close_after = true;
+        } else {
+            q->pairing = true;
+            if (!c->pairing++) ++s->pending;
+        }
+    } else if (q && result != NOSTR_NIP46_FIPS_ADMITTED_UNPAIRED) {
+        fail = true;
+    }
+    if (!out->close_after) replay(c);
+    pthread_mutex_unlock(&s->guard->mu);
+    if (fail) nostr_nip46_reply_sink_cancel(q->sink);
+}
+
+/* Matching and queue ownership are guarded; frame encoding uses the worker's
+ * codec only. At most one copy of a queued reply is active on this worker. */
+static int prepare_reply(Conn *c, Nip46Ws *ws, Output *out)
+{
+    Server *s = c->server;
+    Request *best = NULL;
+    unsigned slot = c->slot;
+    for (Request *q = s->requests; q; q = q->next)
+        if (q->targets[slot] && !q->cancelled && now(s) < q->hold_until &&
+            (!best || q->sequence < best->sequence)) best = q;
+    if (!best) return 0;
+    unsigned sub = (unsigned)__builtin_ctz(best->targets[slot]);
+    json_t *value = json_string(c->subs[sub].id);
+    char *id = value ? json_dumps(value, JSON_ENCODE_ANY | JSON_COMPACT) : NULL;
+    json_decref(value);
+    if (!id) return ENOMEM;
+    size_t n = strlen(id) + best->len + 11;
+    char *buffer = malloc(n);
+    if (!buffer) { free(id); return ENOMEM; }
+    int used = snprintf(buffer, n, "[\"EVENT\",%s,", id);
+    free(id);
+    memcpy(buffer + used, best->reply, best->len);
+    buffer[used + best->len] = ']';
+    int rc = door_frame(&out->frame, ws, NIP46_WS_TEXT, buffer, (size_t)used + best->len + 1,
+        door_now() + DOOR_WRITE_MS);
+    free(buffer);
+    if (!rc) {
+        out->reply = best;
+        out->sub_bit = UINT32_C(1) << sub;
+        out->sub_index = sub;
+        out->sub_generation = c->subs[sub].generation;
+        nostr_nip46_reply_sink_ref(best->sink);
+    }
+    return rc;
+}
+
+static bool alive(Conn *c)
+{
+    Server *s = c->server;
+    return !s->stopping && !c->closing && (c->paired || c->pairing || now(s) < c->born + s->limits.prove_ms);
+}
+
+static bool stale_reply(Conn *c, const Output *out)
+{
+    Request *q = out->reply;
+    return q && (!q->linked || q->cancelled || now(c->server) >= q->hold_until ||
+        !(q->targets[c->slot] & out->sub_bit) ||
+        out->sub_generation != c->subs[out->sub_index].generation ||
+        nostr_nip46_reply_sink_is_cancelled(q->sink));
+}
+
+static void *connection(void *arg)
+{
+    Conn *c = arg;
+    Server *s = c->server;
+    Guard *g = s->guard;
+    Nip46Ws *ws = NULL;
+    Output tx = {0}, control = {0};
+    bool finishing = false, oversized = false;
+    int64_t quiet = now(s) + PING_MS, pong_deadline = INT64_MAX;
+    if (door_set_nonblocking(c->fd) || nip46_ws_new(&ws, c->fd, c->wake.rd, NIP46_WS_SERVER, DOOR_INBOUND) ||
+        nip46_ws_upgrade(ws, NULL, door_until(door_now() + 5000))) goto done;
+    pthread_mutex_lock(&g->mu);
+    c->ready = true;
+    pthread_mutex_unlock(&g->mu);
+    for (;;) {
+        pthread_mutex_lock(&g->mu);
+        door_wake_drain(&c->wake);
+        if (!alive(c)) { pthread_mutex_unlock(&g->mu); break; }
+        if (stale_reply(c, &tx)) {
+            pthread_mutex_unlock(&g->mu);
+            if (tx.frame.off) break;
+            clear_output(&tx);
+            continue;
+        }
+        int64_t t = now(s), next = c->paired || c->pairing ? INT64_MAX : c->born + s->limits.prove_ms;
+        if (pong_deadline != INT64_MAX && t >= pong_deadline) { pthread_mutex_unlock(&g->mu); break; }
+        if (!tx.frame.bytes && control.frame.bytes) {
+            tx = control;
+            control = (Output){0};
+        }
+        if (!tx.frame.bytes && !finishing && t >= quiet && pong_deadline == INT64_MAX) {
+            if (door_frame(&tx.frame, ws, NIP46_WS_PING, NULL, 0, door_now() + DOOR_WRITE_MS)) {
+                pthread_mutex_unlock(&g->mu); break;
+            }
+            pong_deadline = t + PONG_MS;
+        }
+        int64_t ping_at = pong_deadline != INT64_MAX ? pong_deadline : quiet;
+        if (ping_at < next && (ping_at > t || !tx.frame.bytes)) next = ping_at;
+        if (!tx.frame.bytes && !finishing && prepare_reply(c, ws, &tx)) {
+            pthread_mutex_unlock(&g->mu); break;
+        }
+        pthread_mutex_unlock(&g->mu);
+        if (!tx.frame.bytes && finishing) {
+            if (oversized) {
+                const uint8_t close_size[] = {0x03, 0xf1}; /* 1009 */
+                oversized = false;
+                if (door_frame(&tx.frame, ws, NIP46_WS_CLOSE, close_size, sizeof close_size,
+                    door_now() + DOOR_WRITE_MS)) break;
+            } else break;
+        }
+        int ms = door_wait_ms(t, next);
+        if (tx.frame.bytes) {
+            int out_ms = door_wait_ms(door_now(), tx.frame.deadline);
+            if (!out_ms) break;
+            if (ms < 0 || out_ms < ms) ms = out_ms;
+        }
+        bool reading = !finishing && !control.frame.bytes && !tx.event_message;
+        struct pollfd p[] = {{c->fd, (reading ? POLLIN : 0) |
+                                  (tx.frame.bytes ? POLLOUT : 0), 0}, {c->wake.rd, POLLIN, 0}};
+        int ready = poll(p, 2, ms);
+        if (!ready || (ready < 0 && errno == EINTR) || p[1].revents) continue;
+        if (ready < 0) break;
+        if (p[0].revents & POLLOUT) {
+            pthread_mutex_lock(&g->mu);
+            Request *q = tx.reply;
+            bool live = alive(c), invalid = stale_reply(c, &tx);
+            int rc = !live || door_now() >= tx.frame.deadline ? EPIPE :
+                invalid ? ECANCELED : nip46_ws_try_send(ws, tx.frame.bytes, tx.frame.len, &tx.frame.off);
+            bool notify = false;
+            if (q && !rc) {
+                q->targets[c->slot] &= ~tx.sub_bit;
+                notify = !q->accepted;
+                q->accepted = true;
+                door_wake_signal(&s->wake);
+            }
+            pthread_mutex_unlock(&g->mu);
+            if (!rc) {
+                if (notify) nostr_nip46_reply_sink_finish(q->sink, 1);
+                dispatch(c, &tx);
+                bool close_after = tx.close_after;
+                clear_output(&tx);
+                if (close_after) break;
+            } else if (rc == ECANCELED && !tx.frame.off) {
+                clear_output(&tx);
+            } else if (rc != EAGAIN) break;
+        }
+        if (!(p[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) continue;
+        if (!reading || finishing || control.frame.bytes) break;
+        Nip46WsEvent event;
+        const uint8_t *bytes;
+        size_t len;
+        int rc = nip46_ws_try_recv(ws, &event, &bytes, &len);
+        if (rc == EAGAIN) continue;
+        if (rc == EMSGSIZE) {
+            oversized = finishing = true;
+            if (notice(&control, ws, "invalid: message too large")) break;
+            continue;
+        }
+        if (rc == EPROTO || rc == EILSEQ) {
+            const uint8_t close_bad[] = {0x03, rc == EPROTO ? 0xea : 0xef};
+            finishing = true;
+            if (door_frame(&control.frame, ws, NIP46_WS_CLOSE, close_bad, sizeof close_bad,
+                    door_now() + DOOR_WRITE_MS)) break;
+            continue;
+        }
+        if (rc) break;
+        quiet = now(s) + PING_MS;
+        if (event == NIP46_WS_PONG) pong_deadline = INT64_MAX;
+        else if (event == NIP46_WS_PING || event == NIP46_WS_CLOSE) {
+            finishing = event == NIP46_WS_CLOSE;
+            if (door_frame(&control.frame, ws, finishing ? NIP46_WS_CLOSE : NIP46_WS_PONG,
+                    bytes, len, door_now() + DOOR_WRITE_MS)) break;
+        } else if (event == NIP46_WS_TEXT && message(c, ws, &control, bytes, len)) break;
+    }
+done:
+    if (tx.ingress) nostr_nip46_reply_sink_cancel(tx.ingress->sink);
+    if (control.ingress) nostr_nip46_reply_sink_cancel(control.ingress->sink);
+    clear_output(&tx);
+    clear_output(&control);
+    nip46_ws_free(ws);
+    pthread_mutex_lock(&g->mu);
+    close(c->fd);
+    if (c->pairing && !c->paired) --s->pending;
+    for (Request *q = s->requests; q; q = q->next) {
+        q->targets[c->slot] = 0;
+        if (q->source == c) q->source = NULL;
+    }
+    door_wake_close(&c->wake);
+    c->used = false;
+    --s->workers;
+    door_wake_signal(&s->wake);
+    pthread_cond_broadcast(&s->detached);
+    pthread_mutex_unlock(&g->mu);
+    return NULL;
+}
+
+void door_admit_fd(Server *s, int fd, const char *peer)
+{
+    pthread_mutex_lock(&s->guard->mu);
+    do {
+        if (s->stopping || !peer || !*peer) break;
+        unsigned regular = 0, reserved = 0;
+        unsigned same_peer = s->replacement_fd >= 0 && !strcmp(s->replacement_peer, peer);
+        Conn *free_slot = NULL;
+        int64_t t = now(s);
+        Conn *victim = NULL;
+        for (unsigned i = 0; i < CONNECTIONS; ++i) {
+            Conn *c = &s->conns[i];
+            if (!c->used) { if (!free_slot) free_slot = c; continue; }
+            if (c->reserved) ++reserved;
+            else ++regular;
+            if (!strcmp(c->peer, peer)) ++same_peer;
+            if (!c->reserved && !c->closing && !c->paired && !c->pairing && t - c->born >= s->limits.grace_ms &&
+                (!victim || c->born < victim->born)) victim = c;
+        }
+        if (same_peer >= s->limits.per_peer) break;
+        bool reserve = regular >= s->limits.connections;
+        if (reserve && victim && s->replacement_fd < 0) {
+            /* Keep one accepted replacement while the victim relinquishes
+             * its slot. Never block the accept worker in host ingress. */
+            victim->closing = true;
+            door_wake_signal(&victim->wake);
+            s->replacement_fd = fd;
+            s->replacement_until = door_now() + 5000;
+            snprintf(s->replacement_peer, sizeof s->replacement_peer, "%s", peer);
+            fd = -1;
+            door_wake_signal(&s->wake);
+            break;
+        }
+        if (!free_slot || (reserve && reserved >= s->limits.reserved)) break;
+        Conn *c = free_slot;
+        *c = (Conn){.server = s, .slot = (unsigned)(c - s->conns), .fd = fd, .born = t, .reserved = reserve};
+        if (door_wake_open(&c->wake)) break;
+        snprintf(c->peer, sizeof c->peer, "%s", peer);
+        c->used = true;
+        pthread_t thread;
+        int rc = pthread_create(&thread, &s->connection_attr, connection, c);
+        if (rc) { c->used = false; door_wake_close(&c->wake); break; }
+        ++s->workers;
+        fd = -1;
+    } while (0);
+    pthread_mutex_unlock(&s->guard->mu);
+    if (fd >= 0) close(fd);
+}
+
+static void *accept_connections(void *arg)
+{
+    Server *s = arg;
+    bool listen = true;
+    for (;;) {
+        Request *retired = NULL;
+        pthread_mutex_lock(&s->guard->mu);
+        door_wake_drain(&s->wake);
+        bool stopping = s->stopping;
+        int64_t next = reap(s, &retired);
+        int ms = door_wait_ms(now(s), next), replacement = -1;
+        bool replace = false;
+        char peer_name[FIPS_NPUB_MAX];
+        if (s->replacement_fd >= 0) {
+            unsigned regular = 0;
+            for (unsigned i = 0; i < CONNECTIONS; ++i)
+                if (s->conns[i].used && !s->conns[i].reserved) ++regular;
+            int remaining = door_wait_ms(door_now(), s->replacement_until);
+            if (stopping || !remaining || regular < s->limits.connections) {
+                replacement = s->replacement_fd;
+                s->replacement_fd = -1;
+                replace = !stopping && remaining;
+                memcpy(peer_name, s->replacement_peer, sizeof peer_name);
+            } else if (ms < 0 || remaining < ms) ms = remaining;
+        }
+        pthread_mutex_unlock(&s->guard->mu);
+        settle(retired);
+        if (replacement >= 0) {
+            if (replace) door_admit_fd(s, replacement, peer_name);
+            else close(replacement);
+        }
+        if (stopping) break;
+        struct pollfd p[] = {{listen ? s->listen_fd : -1, POLLIN, 0}, {s->wake.rd, POLLIN, 0}};
+        int rc = poll(p, 2, ms);
+        if (rc < 0 && errno != EINTR) break;
+        if (rc <= 0 || p[1].revents || !p[0].revents) continue;
+        int fd;
+        char peer[FIPS_NPUB_MAX] = {0};
+        rc = fips_stream_accept(s->listener, 50, &fd, peer, NULL);
+        if (!rc) door_admit_fd(s, fd, peer);
+        else if (rc != ETIMEDOUT) listen = false;
+    }
+    return NULL;
+}
+
+int door_listener_start(fips_node *node, uint16_t port, NostrNip46FipsIngress ingress, void *data,
+    const DoorLimits *limits, Server **out, uint16_t *actual_port)
+{
+    if (!out) return EINVAL;
+    *out = NULL;
+    if (!node || !ingress || !limits || limits->connections > 32 || limits->reserved > 4 ||
+        limits->subs > SUBSCRIPTIONS) return EINVAL;
+    if (fips_node_abi_version() < 6) return ENOTSUP;
+    Server *s = calloc(1, sizeof *s);
+    Guard *g = calloc(1, sizeof *g);
+    if (!s || !g) { free(s); free(g); return ENOMEM; }
+    s->guard = g;
+    s->limits = *limits;
+    s->wake = (DoorWake){-1, -1};
+    s->replacement_fd = -1;
+    s->ingress = ingress;
+    s->data = data;
+    s->token_time = now(s);
+    s->tokens = 32000;
+    g->server = s;
+    atomic_init(&g->refs, 1);
+    int rc = pthread_mutex_init(&g->mu, NULL);
+    if (rc) { free(s); free(g); return rc; }
+    rc = pthread_cond_init(&s->detached, NULL);
+    if (rc) { guard_unref(g); free(s); return rc; }
+    rc = pthread_attr_init(&s->connection_attr);
+    bool have_attr = !rc;
+    if (!rc) rc = pthread_attr_setdetachstate(&s->connection_attr, PTHREAD_CREATE_DETACHED);
+    if (!rc) rc = door_wake_open(&s->wake);
+    if (!rc) rc = fips_stream_listen(node, port, &s->listener);
+    if (!rc) rc = fips_listener_fd(s->listener, &s->listen_fd);
+    if (!rc) rc = pthread_create(&s->accept_worker, NULL, accept_connections, s);
+    if (rc) {
+        if (have_attr) pthread_attr_destroy(&s->connection_attr);
+        fips_listener_close(s->listener);
+        door_wake_close(&s->wake);
+        pthread_cond_destroy(&s->detached);
+        guard_unref(g);
+        free(s);
+        return rc;
+    }
+    if (actual_port) *actual_port = fips_listener_port(s->listener);
+    *out = s;
+    return 0;
+}
+
+int nostr_nip46_fips_listener_start(fips_node *node, uint16_t port, NostrNip46FipsIngress ingress,
+    void *data, Server **out)
+{
+    return door_listener_start(node, port, ingress, data, &door_default_limits, out, NULL);
+}
+
+void door_listener_wake(Server *s)
+{
+    pthread_mutex_lock(&s->guard->mu);
+    door_wake_signal(&s->wake);
+    for (unsigned i = 0; i < CONNECTIONS; ++i)
+        if (s->conns[i].used) door_wake_signal(&s->conns[i].wake);
+    pthread_mutex_unlock(&s->guard->mu);
+}
+
+void nostr_nip46_fips_listener_stop(Server *s)
+{
+    if (!s || !s->listener) return;
+    pthread_mutex_lock(&s->guard->mu);
+    s->stopping = true;
+    pthread_cond_broadcast(&s->detached);
+    pthread_mutex_unlock(&s->guard->mu);
+    door_listener_wake(s);
+    pthread_join(s->accept_worker, NULL);
+    if (s->replacement_fd >= 0) {
+        close(s->replacement_fd);
+        s->replacement_fd = -1;
+    }
+    Request *retired = NULL;
+    pthread_mutex_lock(&s->guard->mu);
+    while (s->workers) pthread_cond_wait(&s->detached, &s->guard->mu);
+    while (s->requests) retire(s, &s->requests, &retired);
+    s->guard->server = NULL;
+    pthread_mutex_unlock(&s->guard->mu);
+    settle(retired);
+    fips_listener_close(s->listener);
+    s->listener = NULL;
+}
+
+void nostr_nip46_fips_listener_free(Server *s)
+{
+    if (!s) return;
+    nostr_nip46_fips_listener_stop(s);
+    door_wake_close(&s->wake);
+    pthread_attr_destroy(&s->connection_attr);
+    pthread_cond_destroy(&s->detached);
+    guard_unref(s->guard);
+    free(s);
+}

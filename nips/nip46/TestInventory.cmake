@@ -3,7 +3,7 @@ if(NOT COMMAND nostrc_add_test_owners)
   return()
 endif()
 
-foreach(test IN ITEMS test_nip46_exchange test_nip46_fips_links)
+foreach(test IN ITEMS test_nip46_exchange test_nip46_fips_links test_nip46_fips test_nip46_fips_ws)
   if(TEST "${test}")
     nostrc_add_test_owners("${test}" OWNER nip46.test_inputs)
   endif()

@@ -295,8 +295,11 @@ if (BUILD_RELAYD AND EXISTS ${CMAKE_SOURCE_DIR}/apps/relayd/CMakeLists.txt)
 endif()
 
 # FIPS keeps pure protocol code separate from its runtime/I/O host.
-option(BUILD_NIP46_FIPS "Build the optional NIP-46 FIPS transport codec" OFF)
+option(BUILD_NIP46_FIPS "Build the optional NIP-46 FIPS transport" OFF)
 option(BUILD_FIPS "Build the FIPS protocol core and host daemon skeletons" ON)
+if(BUILD_NIP46_FIPS AND (NOT BUILD_FIPS OR NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$"))
+  message(FATAL_ERROR "BUILD_NIP46_FIPS requires BUILD_FIPS and Linux or macOS")
+endif()
 if(BUILD_FIPS)
   add_subdirectory(libfips-core)
   if(TARGET go_fiber)
@@ -364,6 +367,9 @@ endif()
 option(BUILD_APPS "Build application binaries under apps/" ON)
 
 include(${CMAKE_SOURCE_DIR}/NipOptions.cmake)
+if(BUILD_NIP46_FIPS AND NOT TARGET nostr_nip46_fips)
+  message(FATAL_ERROR "BUILD_NIP46_FIPS requires the NIP-46 core")
+endif()
 
 option(ENABLE_BUD02 "Build BUD-02 Blossom authorization codec" ON)
 if(ENABLE_BUD02)

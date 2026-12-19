@@ -11,7 +11,7 @@ bool nip46_ws_valid_host(const char *host, size_t len);
 bool nip46_ws_valid_utf8(const uint8_t *data, size_t len);
 int nip46_ws_validate_close(const uint8_t *data, size_t len);
 
-enum { NIP46_WS_BINARY = 2, NIP46_WS_PING = 9 };
+enum { NIP46_WS_BINARY = 2 };
 typedef struct {
     uint8_t *message;
     size_t cap, total;

@@ -11,7 +11,7 @@
 
 typedef struct Nip46Ws Nip46Ws;
 typedef enum { NIP46_WS_SERVER, NIP46_WS_CLIENT } Nip46WsRole;
-typedef enum { NIP46_WS_TEXT = 1, NIP46_WS_CLOSE = 8, NIP46_WS_PONG = 10 } Nip46WsEvent;
+typedef enum { NIP46_WS_TEXT = 1, NIP46_WS_CLOSE = 8, NIP46_WS_PING = 9, NIP46_WS_PONG = 10 } Nip46WsEvent;
 
 /* Private, single-owner codec. No concurrent or reentrant calls on one object.
  * Borrow an already-connected O_NONBLOCK SOCK_STREAM and an optional pollable
@@ -66,5 +66,12 @@ int nip46_ws_send_close(Nip46Ws *ws, uint16_t code, const void *reason, size_t l
  * send a final bounded notice and CLOSE (e.g. 1009) before closing the fd. */
 int nip46_ws_recv(Nip46Ws *ws, Nip46WsEvent *event, const uint8_t **data,
                   size_t *len, struct timespec deadline);
+
+/* Readiness-driven alternative for full-duplex owners. EAGAIN preserves
+ * receive state and write offset. The owner handles PING/CLOSE and deadlines.
+ * Encode allocates a complete frame, freed by the caller. Do not mix modes. */
+int nip46_ws_try_recv(Nip46Ws *, Nip46WsEvent *, const uint8_t **, size_t *);
+int nip46_ws_encode(Nip46Ws *, Nip46WsEvent, const void *, size_t, uint8_t **, size_t *);
+int nip46_ws_try_send(Nip46Ws *, const uint8_t *, size_t, size_t *offset);
 
 #endif
