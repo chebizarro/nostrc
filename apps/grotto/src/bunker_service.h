@@ -89,6 +89,8 @@ void bunker_service_free(BunkerService *bs);
 /* Only the daemon's empty remote-client/grant inventory may authorize first
  * creation. A persisted endpoint marker always forbids automatic replacement. */
 void bunker_service_allow_transport_creation(BunkerService *bs, gboolean allowed);
+/* Owner context, stopped state, once, by the daemon after acquiring its name. */
+void bunker_service_configure_daemon_fips(BunkerService *bs);
 /* Includes cancelled starts whose credential worker has not finished yet. */
 gboolean bunker_service_transport_busy(BunkerService *bs);
 

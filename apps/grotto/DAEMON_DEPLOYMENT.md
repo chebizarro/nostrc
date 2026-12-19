@@ -122,6 +122,53 @@ succeeds; new consent or pairing fails promptly with typed NoApprovalAgent rathe
 than silently allowing or starting a GUI. There is no unattended token-admission
 or allow-all mode. Arbitrary `gdbus` calls cannot administer a PID-attested daemon.
 
+## Optional NIP-46 over FIPS
+
+Build with `-DBUILD_FIPS=ON -DBUILD_NIP46_FIPS=ON` (Linux or macOS). Only the
+D-Bus name-owning `grotto-daemon` starts a FIPS node; the GUI never does. Set
+these variables in the **daemon** environment and restart to apply changes:
+
+| Variable | Contract |
+|---|---|
+| `GROTTO_FIPS_ENABLED` | `1` enables; unset or `0` disables. |
+| `GROTTO_FIPS_PORT` | Mesh TCP listener port, `1..65535`, default `4846`. |
+| `GROTTO_FIPS_NODE_YAML` | Required absolute path to the mesh YAML, at most 256 KiB. Do not put secrets in it. |
+| `GROTTO_FIPS_STATE_DIR` | Optional absolute path to the node state directory (including peer ACLs, if used). |
+| `GROTTO_FIPS_NSEC_FILE` | Required absolute path to the separate node identity file. |
+
+The key file must be a regular file owned by the daemon's effective UID, with
+no group/world permissions (e.g. `0600`), not a symlink, and at most 4 KiB. It
+must contain one `nsec` or a 64-character hex secret, optionally followed by LF
+or CRLF. The key overrides any YAML identity; a missing or invalid key is not
+replaced. This is a mesh credential, not an account or bunker transport key.
+
+Start with an explicit UDP transport and static peers. For example, use a
+reachable local bind address and replace `<peer-npub>` and `<peer-udp-address>`:
+
+```yaml
+transports: {udp: {bind_addr: '0.0.0.0:45888'}}
+peers:
+  - npub: '<peer-npub>'
+    addresses: [{transport: udp, addr: '<peer-udp-address>:45888'}]
+```
+
+The UDP bind/exposure is separate from the mesh stream port `4846`. Use mesh
+peer ACLs where peer identities are known. Pairing links do not configure peers
+or enable discovery. A listener-started message does not prove reachability.
+
+**Relay startup is required.** A valid configured relay list and a successful
+relay listener start are prerequisites for opening the FIPS listener. Offers
+still require the existing relay readiness; while both routes are available
+they include `fips` and `fips_port` as well as `relay`. Existing paired clients
+can use a running FIPS listener through a transient relay outage. An unavailable
+build or invalid FIPS profile leaves the local signer and relay bunker alone.
+
+FIPS uses NIP-44 v2 outer envelopes and the same pairing and approval policy as
+the relay route. A completed reply write on a connection that proved the NIP-46
+client key confirms a pending pairing. A lost reply can leave a consumed token
+and an unconfirmed pairing; it is not proof the request never executed. Stopping
+the bunker drains its FIPS listener; a later run reuses the same process node.
+
 ## Upgrade, migration and rollback
 
 Stop the daemon before backing up or provisioning its files; store copies

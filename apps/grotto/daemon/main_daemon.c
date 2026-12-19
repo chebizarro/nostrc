@@ -115,6 +115,7 @@ static void on_name_acquired(GDBusConnection *connection, const gchar *name, gpo
    * service in ERROR until shutdown, rather than resetting it to STOPPED. */
   if (!g_bunker_started) {
     g_bunker_started = TRUE;
+    if (g_bunker) bunker_service_configure_daemon_fips(g_bunker);
     grotto_control_start_bunker(g_control);
   }
 }
@@ -140,6 +141,8 @@ static void on_name_lost(GDBusConnection *connection, const gchar *name, gpointe
                ORG_NOSTR_SIGNER_BUS);
   }
   
+  /* Drain the door before unexporting control or cancelling signer work. */
+  bunker_service_stop(g_bunker);
   if (connection && obj_reg_id) {
     g_message("grotto: unexporting D-Bus interface");
     signer_unexport(connection, obj_reg_id);
@@ -178,6 +181,7 @@ static void do_shutdown(int sig) {
   g_mutex_unlock(&g_shutdown_mutex);
 
   g_message("grotto: received %s, initiating graceful shutdown", sig_name);
+  bunker_service_stop(g_bunker);
 
   // Stop IPC early to unblock accept loop
   if (ipc_srv) {
@@ -361,6 +365,8 @@ int main(int argc, char **argv) {
 
   g_message("main loop exited, cleaning up");
 
+  /* Also fence ingress on upgrade retirement and main-loop startup errors. */
+  bunker_service_stop(g_bunker);
   /* Finish outstanding work while Control1 still records terminal outcomes. */
   if (obj_reg_id && g_dbus_conn) {
     signer_unexport(g_dbus_conn, obj_reg_id);

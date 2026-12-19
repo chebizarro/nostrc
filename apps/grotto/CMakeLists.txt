@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 project(grotto VERSION 0.1.4 LANGUAGES C)
 
+# The optional daemon FIPS route ships in the unreleased 0.1.4 development wave.
 # The pre-release label shown by About, --version and the daemon; empty for final.
 # Keep meson.build, data/org.nostr.Grotto.metainfo.xml, flake.nix (Grotto),
 # packaging/debian/changelog, packaging/rpm/grotto.spec (upstream_version,
@@ -390,6 +391,13 @@ if (TARGET nostr_nip46_core)
 endif()
 if (TARGET nip19)
   target_link_libraries(grotto_bunker_core PUBLIC nip19)
+endif()
+if (BUILD_NIP46_FIPS)
+  target_sources(grotto_bunker_core PRIVATE src/bunker_fips.c)
+  target_compile_definitions(grotto_bunker_core PRIVATE GROTTO_HAVE_FIPS=1)
+  # Keep nostr_gobject before the static NIP-46 core (including the adapter's
+  # transitive reference) so Darwin resolves wrapper-owned sessions there.
+  target_link_libraries(grotto_bunker_core PRIVATE nostr_nip46_fips)
 endif()
 # Same secret-backend selection as the GUI build above (no
 # GNOSTR_HAVE_LIBSECRET; see the note there).

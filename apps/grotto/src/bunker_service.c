@@ -1,6 +1,9 @@
 /* NIP-46 transport adapter. All policy and account cryptography belong to the
  * daemon gate, never the relay core ACL or a GUI-owned client session. */
 #include "bunker_service.h"
+#ifdef GROTTO_HAVE_FIPS
+#include "bunker_fips.h"
+#endif
 #include "accounts_store.h"
 #include "pairing_uri.h"
 #include <openssl/rand.h>
@@ -82,6 +85,9 @@ struct _BunkerService {
   BunkerState state;
   gchar *error_message, *identity_npub, *transport_pubkey, *seen_path;
   GNostrNip46Bunker *bunker;
+#ifdef GROTTO_HAVE_FIPS
+  GrottoBunkerFips *fips;
+#endif
   gchar **relays, **configured_relays, **allowed_methods, **allowed_pubkeys;
   GHashTable *connections, *rpcs, *relay_states, *offers;
   BunkerPairingCommitCb commit; gpointer commit_ud;
@@ -368,11 +374,12 @@ static gboolean persist_seen(BunkerService *s) {
   }
   return TRUE;
 }
-static gboolean remember_seen(BunkerService *s, const gchar *event_id, const gchar *rpc_key, const gchar *digest, gint64 created) {
+static gboolean remember_seen(BunkerService *s, const gchar *event_id, const gchar *rpc_key, const gchar *digest, gint64 created, gboolean stream) {
   if (!s->seen_healthy || !event_id || !hex64(event_id)) return FALSE;
   gsize count; g_auto(GStrv) groups = g_key_file_get_groups(s->seen, &count);
   if (count + 2 > SEEN_MAX) return FALSE; /* never evict a still-fresh replay guard */
   g_key_file_set_int64(s->seen, event_id, "expires", created + FRESHNESS);
+  if (stream) g_key_file_set_boolean(s->seen, event_id, "fips", TRUE);
   g_key_file_set_int64(s->seen, rpc_key, "expires", created + FRESHNESS);
   g_key_file_set_string(s->seen, rpc_key, "digest", digest);
   return persist_seen(s);
@@ -391,7 +398,15 @@ static void request_received(GNostrNip46Bunker *bunker, NostrNip46BunkerRequest 
   const gchar *client = nostr_nip46_bunker_request_client(request);
   const gchar *event_id = nostr_nip46_bunker_request_event_id(request);
   gint64 created = nostr_nip46_bunker_request_created_at(request), now = time(NULL);
-#define REJECT(code) do { nostr_nip46_bunker_request_complete(request, NULL, code); return; } while (0)
+#ifdef GROTTO_HAVE_FIPS
+  NostrNip46ReplySink *sink = nostr_nip46_bunker_request_reply_sink(request);
+  gboolean stream = sink != NULL;
+#define CLASSIFY(kind) nostr_nip46_fips_classify(sink, NOSTR_NIP46_FIPS_ADMITTED_##kind)
+#else
+  gboolean stream = FALSE;
+#define CLASSIFY(kind) ((void)0)
+#endif
+#define REJECT(code) do { CLASSIFY(REPLY_ONLY); nostr_nip46_bunker_request_complete(request, NULL, code); return; } while (0)
   if (s->closing || !s->bunker) REJECT("cancelled");
   if (created < now - FRESHNESS || created > now + FRESHNESS) REJECT("stale_request");
   guint index;
@@ -440,11 +455,12 @@ static void request_received(GNostrNip46Bunker *bunker, NostrNip46BunkerRequest 
       if (caller_waiters >= 32) REJECT("rate_limited");
       PairingWaiter *w = g_new0(PairingWaiter, 1);
       w->request = nostr_nip46_bunker_request_ref(request); w->identity = g_strdup(pending_identity);
+      CLASSIFY(REPLY_ONLY);
       g_ptr_array_add(s->pairing_waiters, w); pairing_status_changed(s); return;
     }
     /* Pairing later must not turn rejected historical requests into key use. */
     if (!g_key_file_has_group(s->seen, key) &&
-        !remember_seen(s, event_id, key, digest, created)) REJECT("replay_store_unavailable");
+        !remember_seen(s, event_id, key, digest, created, stream)) REJECT("replay_store_unavailable");
     REJECT("not_paired");
   }
   if (!identity || !*identity) { g_free(identity); identity = g_strdup(s->identity_npub); }
@@ -475,6 +491,10 @@ static void request_received(GNostrNip46Bunker *bunker, NostrNip46BunkerRequest 
   guint64 generation = signer_approval_service_generation(approval);
   guint64 revision = signer_permissions_revision(signer_approval_service_permissions(approval));
   const gchar *pinned_identity = methods[index].op == SIGNER_GATE_PING || methods[index].op == SIGNER_GATE_GET_RELAYS ? NULL : identity;
+  /* Keep same-route RPC coalescing, but never replay a signed event across
+   * routes. Old event records without a route marker were relay-only. */
+  if (event_id && g_key_file_has_group(s->seen, event_id) &&
+      stream != g_key_file_get_boolean(s->seen, event_id, "fips", NULL)) REJECT("replayed_request");
   Rpc *r = g_hash_table_lookup(s->rpcs, key);
   if (r) {
     if (strcmp(r->digest, digest)) REJECT("duplicate_rpc_changed_params");
@@ -504,10 +524,20 @@ static void request_received(GNostrNip46Bunker *bunker, NostrNip46BunkerRequest 
       if (r->generation != generation || g_strcmp0(r->identity, pinned_identity) ||
           (strcmp(r->method, "connect") && (r->revision != revision ||
            !signer_permissions_revision_is_current(signer_approval_service_permissions(approval), r->revision)))) REJECT("replay_policy_changed");
+#ifdef GROTTO_HAVE_FIPS
+      NostrNip46FipsEndpoint endpoint;
+      if ((stream || grotto_bunker_fips_endpoint(s->fips, &endpoint)) &&
+          (!event_id || !g_key_file_has_group(s->seen, event_id)) &&
+          !remember_seen(s, event_id, key, digest, created, stream)) REJECT("replay_store_unavailable");
+#endif
+      if (r->error || !is_paired) CLASSIFY(REPLY_ONLY);
+      else CLASSIFY(PAIRED);
       nostr_nip46_bunker_request_complete(request, r->result, r->error); return;
     }
     if (r->requests->len >= 32) REJECT("rate_limited");
-    if (!remember_seen(s, event_id, key, digest, created)) REJECT("replay_store_unavailable");
+    if (!remember_seen(s, event_id, key, digest, created, stream)) REJECT("replay_store_unavailable");
+    if (is_paired) CLASSIFY(PAIRED);
+    else CLASSIFY(UNPAIRED);
     g_ptr_array_add(r->requests, nostr_nip46_bunker_request_ref(request)); return;
   }
   if (g_key_file_has_group(s->seen, key)) {
@@ -522,7 +552,7 @@ static void request_received(GNostrNip46Bunker *bunker, NostrNip46BunkerRequest 
     if (!oldest) REJECT("rate_limited");
     g_hash_table_remove(s->rpcs, oldest->key);
   }
-  if (!remember_seen(s, event_id, key, digest, created)) REJECT("replay_store_unavailable");
+  if (!remember_seen(s, event_id, key, digest, created, stream)) REJECT("replay_store_unavailable");
   r = g_new0(Rpc, 1); r->pairing_tier = -1; r->service = s; r->key = g_strdup(key); r->client = g_strdup(client);
   r->digest = g_strdup(digest); r->method = g_strdup(rpc->method); r->identity = g_strdup(pinned_identity);
   r->generation = generation; r->revision = revision;
@@ -537,7 +567,9 @@ static void request_received(GNostrNip46Bunker *bunker, NostrNip46BunkerRequest 
   /* Only this callback from the core verified/decrypted envelope may create a
    * NIP-46 principal. Connect permissions are display hints, never authority. */
   g_autoptr(SignerCaller) who = signer_caller_for_nip46(client);
-  if (!who) { complete(r, NULL, "invalid_client"); return; }
+  if (!who) { CLASSIFY(REPLY_ONLY); complete(r, NULL, "invalid_client"); return; }
+  if (is_paired) CLASSIFY(PAIRED);
+  else CLASSIFY(UNPAIRED);
   SignerGateContext context = {.transport = SIGNER_TRANSPORT_NIP46, .no_approval_ui = s->no_ui,
       .existing_pairing = is_paired && !strcmp(rpc->method, "connect"),
       .pairing_relays = (const gchar *const *)(s->configured_relays ? s->configured_relays : s->relays), .claimed_name = claimed_name,
@@ -550,6 +582,7 @@ static void request_received(GNostrNip46Bunker *bunker, NostrNip46BunkerRequest 
   else if (!strcmp(rpc->method, "connect") && rpc->n_params > 2) a = rpc->params[2];
   r->handle = signer_gate_submit_full(who, who->principal, methods[index].op, a, b, identity, &context, gate_reply, r);
 #undef REJECT
+#undef CLASSIFY
 }
 static void relay_state(GNostrNip46Bunker *bunker, const gchar *relay, const gchar *state, gpointer data) {
   (void)bunker; BunkerService *s = data;
@@ -612,7 +645,11 @@ BunkerService *bunker_service_new(void) {
 void bunker_service_free(BunkerService *s) {
   if (s) {
     g_mutex_lock(&s->ack_mutex); s->closing = TRUE; g_mutex_unlock(&s->ack_mutex);
-    bunker_service_stop(s); service_unref(s);
+    bunker_service_stop(s);
+#ifdef GROTTO_HAVE_FIPS
+    g_clear_pointer(&s->fips, grotto_bunker_fips_free);
+#endif
+    service_unref(s);
   }
 }
 typedef struct { BunkerService *service; guint generation; nostr_secure_buf key; gint result; gboolean initialize; } Start;
@@ -670,7 +707,22 @@ static void transport_ready(GObject *source, GAsyncResult *result, gpointer data
   if (!gnostr_nip46_bunker_listen(s->bunker, (const gchar *const *)s->relays, g_strv_length(s->relays), NULL)) {
     gnostr_nip46_bunker_stop(s->bunker); g_clear_object(&s->bunker);
     set_state(s, BUNKER_STATE_ERROR, "Failed to start bunker listener");
+    return;
   }
+#ifdef GROTTO_HAVE_FIPS
+  grotto_bunker_fips_start(s->fips, gnostr_nip46_bunker_get_session(s->bunker));
+#endif
+}
+void bunker_service_configure_daemon_fips(BunkerService *s) {
+  g_return_if_fail(s && !s->closing && !s->starting && !s->bunker);
+#ifdef GROTTO_HAVE_FIPS
+  g_return_if_fail(!s->fips);
+  s->fips = grotto_bunker_fips_new(s->context);
+#else
+  const gchar *enabled = g_getenv("GROTTO_FIPS_ENABLED");
+  if (enabled && strcmp(enabled, "0"))
+    g_warning("Grotto FIPS route unavailable in this build; relay bunker unchanged");
+#endif
 }
 gboolean bunker_service_transport_busy(BunkerService *s) {
   return s && g_atomic_int_get(&s->transport_jobs) > 0;
@@ -735,6 +787,9 @@ void bunker_service_stop(BunkerService *s) {
   if (!s) return;
   if (s->bunker) set_state(s, BUNKER_STATE_STOPPING, NULL);
   s->generation++;
+#ifdef GROTTO_HAVE_FIPS
+  grotto_bunker_fips_stop(s->fips);
+#endif
   finish_pairing_waiters(s, NULL, NULL, FALSE);
   GHashTableIter offers; gpointer value_offer; g_hash_table_iter_init(&offers, s->offers);
   while (g_hash_table_iter_next(&offers, NULL, &value_offer)) signer_gate_cancel(((PairOffer *)value_offer)->handle);
@@ -783,6 +838,18 @@ gchar *bunker_service_get_bunker_uri(BunkerService *s, const gchar *secret) {
   gchar **relays = s->configured_relays ? s->configured_relays : s->relays;
   if (!relays || !relays[0]) return NULL;
   gchar *uri = NULL;
+#ifdef GROTTO_HAVE_FIPS
+  NostrNip46FipsEndpoint endpoint;
+  if (grotto_bunker_fips_endpoint(s->fips, &endpoint)) {
+    char *built = NULL;
+    if (nostr_nip46_bunker_issue_bunker_uri_with_fips(gnostr_nip46_bunker_get_session(s->bunker),
+          s->transport_pubkey, (const gchar *const *)relays, g_strv_length(relays), secret, &endpoint, &built))
+      return NULL;
+    uri = g_strdup(built);
+    secure_wipe(built, strlen(built)); free(built);
+    return uri;
+  }
+#endif
   gnostr_nip46_bunker_issue_uri(s->bunker, s->transport_pubkey, (const gchar *const *)relays, g_strv_length(relays), secret, &uri, NULL);
   return uri;
 }

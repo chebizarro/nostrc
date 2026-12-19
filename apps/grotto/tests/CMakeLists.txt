@@ -396,6 +396,50 @@ endif()
 if (TARGET nostr_nip55l_service)
   get_target_property(_nip55l_definitions nostr_nip55l_service COMPILE_DEFINITIONS)
 endif()
+
+# W4: same real daemon and private relay in both build modes. Unlike older
+# fixtures, this uses the real libsecret backend and a disposable Secret Service.
+if(UNIX AND TARGET grotto-daemon AND TARGET PkgConfig::LIBSECRET AND
+    NIP55L_SECRET_BACKEND STREQUAL "libsecret" AND "NIP55L_TEST_TRUST_ENV=1" IN_LIST _nip55l_definitions)
+  add_executable(test-bunker-fips test-bunker-fips.c bunker_test_relay.c)
+  target_include_directories(test-bunker-fips PRIVATE ${CMAKE_SOURCE_DIR}/libnostr/include
+      ${CMAKE_SOURCE_DIR}/tests/common)
+  target_compile_features(test-bunker-fips PRIVATE c_std_11)
+  target_link_libraries(test-bunker-fips PRIVATE PkgConfig::LIBSECRET PkgConfig::G00_SOUP
+      PkgConfig::JSON_GLIB nostrc-test-bus libnostr)
+  if(APPLE)
+    target_link_libraries(test-bunker-fips PRIVATE ${SECURITY_FRAMEWORK} ${COREFOUNDATION_FRAMEWORK})
+  endif()
+  if(BUILD_NIP46_FIPS)
+    target_compile_definitions(test-bunker-fips PRIVATE GROTTO_TEST_FIPS=1)
+    target_include_directories(test-bunker-fips PRIVATE ${CMAKE_SOURCE_DIR}/nips/nip46/src/fips)
+    target_link_libraries(test-bunker-fips PRIVATE nostr_nip46_fips nip19)
+  endif()
+  add_dependencies(test-bunker-fips grotto-daemon grotto-schemas)
+  add_dependencies(signer-tests test-bunker-fips)
+  add_test(NAME signer/bunker-fips COMMAND test-bunker-fips
+      $<TARGET_FILE:grotto-daemon> ${CMAKE_BINARY_DIR}/apps/grotto)
+  set_tests_properties(signer/bunker-fips PROPERTIES TIMEOUT 225 SKIP_RETURN_CODE 77
+      LABELS "signer;bunker;nip46;integration")
+  if(BUILD_NIP46_FIPS)
+    foreach(case bad-key disabled restart)
+      add_test(NAME signer/bunker-fips-${case} COMMAND test-bunker-fips
+          $<TARGET_FILE:grotto-daemon> ${CMAKE_BINARY_DIR}/apps/grotto --${case})
+      set_tests_properties(signer/bunker-fips-${case} PROPERTIES TIMEOUT 40 SKIP_RETURN_CODE 77
+          LABELS "signer;bunker;nip46;integration")
+    endforeach()
+  endif()
+  if(COMMAND nostrc_describe_test)
+    foreach(name signer/bunker-fips signer/bunker-fips-bad-key signer/bunker-fips-disabled signer/bunker-fips-restart)
+      if(TEST ${name})
+        nostrc_describe_test(${name} OWNER grotto.daemon
+            INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/test-bunker-fips.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bunker_test_relay.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bunker_test_relay.h")
+      endif()
+    endforeach()
+  endif()
+endif()
 if (TARGET grotto_control_core AND "NIP55L_TEST_TRUST_ENV=1" IN_LIST _nip55l_definitions)
   add_executable(test-control-untrusted test-control-untrusted.c)
   target_link_libraries(test-control-untrusted PRIVATE PkgConfig::GLIB)
