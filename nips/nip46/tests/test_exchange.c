@@ -115,7 +115,8 @@ struct Route {
     NostrNip46Session *bunker;
     char *signer;
     const char *id, *reply;
-    const char *client, *event_id;
+    const char *client;
+    char *event_id; /* Owned copy for the current exchange. */
     int64_t created_at;
     struct Delivery *delivery;
     NostrNip46ReplySink *sink;
@@ -286,6 +287,8 @@ static NostrNip46RpcError exchange(void *ctx, const char *address, uint16_t port
     pthread_cond_destroy(&d.cond);
     pthread_mutex_destroy(&d.mutex);
     nostr_nip46_request_free(&rpc);
+    free(r->event_id);
+    r->event_id = NULL;
     nostr_event_free(event);
     return consumed ? NOSTR_NIP46_RPC_OK : NOSTR_NIP46_RPC_ERR_TRANSPORT;
 }
@@ -308,6 +311,7 @@ static void async_failed(NostrNip46Session *s, const char *result, const char *e
     struct Route *r = ctx;
     assert(!result && error);
     if (r->block == 1) assert(!strcmp(error, "cancelled"));
+    free((void *)error); /* Async callbacks own the delivered strings. */
     pthread_mutex_lock(&r->mutex);
     r->completed = 1;
     pthread_cond_broadcast(&r->cond);
