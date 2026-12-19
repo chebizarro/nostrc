@@ -168,7 +168,9 @@ endif()
 # Main GTK4 application (UI shell)
 file(GLOB APP_SRC CONFIGURE_DEPENDS src/*.c)
 # Only the daemon hosts the shared approval gate; the GUI uses Control1.
-list(REMOVE_ITEM APP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/bunker_service.c")
+list(REMOVE_ITEM APP_SRC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/bunker_service.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/bunker_fips.c")
 # Explicit production UI inventory: dormant pages/sheets cannot re-enter via a glob.
 set(APP_UI_SRC
   src/ui/approval_dialog.c src/ui/lock-screen.c src/ui/onboarding-assistant.c

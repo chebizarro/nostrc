@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <nostr-event.h>
 #include <nostr-tag.h>
@@ -61,6 +62,12 @@ static void name_ready(GDBusConnection *connection, const char *name, const char
     (void)connection; (void)name; (void)owner;
     *(gboolean *)data = TRUE;
 }
+
+#ifdef GROTTO_TEST_FIPS
+static void name_replaced(GDBusConnection *connection, const char *name, gpointer data) {
+    name_ready(connection, name, NULL, data);
+}
+#endif
 
 static void signal_received(GDBusConnection *connection, const char *sender, const char *path,
                             const char *interface, const char *name, GVariant *args, gpointer data) {
@@ -148,6 +155,24 @@ static void store_transport(void) {
 static gboolean has_log(GFile *log, const char *message) {
     g_autofree char *contents = NULL;
     return g_file_load_contents(log, NULL, &contents, NULL, NULL, NULL) && strstr(contents, message);
+}
+
+static void assert_node_creates(GFile *log, guint expected) {
+    if (!g_getenv("GROTTO_W4_FAULTS")) return;
+    g_autofree char *contents = NULL;
+    g_assert_true(g_file_load_contents(log, NULL, &contents, NULL, NULL, NULL));
+    g_auto(GStrv) starts = g_strsplit(contents, "W4 fixture: node create\n", -1);
+    g_assert_cmpuint(g_strv_length(starts) - 1, ==, expected);
+}
+
+static char *npub(const char *sk);
+
+static void assert_local_signer(void) {
+    g_autoptr(GVariant) identities = call(SIGNER_PATH, SIGNER, "ListIdentities", NULL);
+    g_autofree gchar *identity = npub(HEX_KEY("1"));
+    g_auto(GStrv) ids = NULL;
+    g_variant_get(identities, "(^as)", &ids);
+    g_assert_true(g_strv_contains((const gchar *const *)ids, identity));
 }
 
 static void log_changed(GFileMonitor *monitor, GFile *file, GFile *other,
@@ -496,10 +521,19 @@ static void exercise(NostrcTestBus *test_bus, fips_node *node, const char *peer,
 int main(int argc, char **argv) {
     g_assert_true(argc == 3 || argc == 4);
 #ifdef GROTTO_TEST_FIPS
-    gboolean bad_key = argc == 4 && !strcmp(argv[3], "--bad-key");
-    gboolean disabled = argc == 4 && !strcmp(argv[3], "--disabled");
-    gboolean restart_only = argc == 4 && !strcmp(argv[3], "--restart");
-    g_assert_true(argc == 3 || bad_key || disabled || restart_only);
+    const char *mode = argc == 4 ? argv[3] : "";
+    gboolean bad_key = g_str_has_prefix(mode, "--bad-key-");
+    gboolean disabled = !strcmp(mode, "--disabled");
+    gboolean restart_only = !strcmp(mode, "--restart");
+    gboolean pending_stop = !strcmp(mode, "--pending-stop");
+    gboolean startup_stop = !strcmp(mode, "--startup-stop");
+    gboolean name_loss = !strcmp(mode, "--name-loss");
+    gboolean relay_failure = !strcmp(mode, "--relay-failure");
+    g_assert_true(argc == 3 || bad_key || disabled || restart_only || pending_stop || startup_stop || name_loss || relay_failure);
+    if (!strcmp(mode, "--bad-key-owner") && geteuid() != 0) {
+        g_print("Wrong-owner fixture needs root in a disposable namespace to create a readable 0600 file owned by another UID\n");
+        return 77;
+    }
 #endif
     g_assert_cmpstr(g_getenv("NOSTRC_TEST_ISOLATION"), ==, "1");
     g_autofree char *keyring = g_find_program_in_path("gnome-keyring-daemon");
@@ -522,7 +556,7 @@ int main(int argc, char **argv) {
 #ifdef GROTTO_TEST_FIPS
     if (disabled) g_unsetenv("GROTTO_FIPS_ENABLED");
 #endif
-    NostrcTestBus *test_bus = nostrc_test_bus_new(NOSTRC_TEST_BUS_FLAGS_NONE);
+    NostrcTestBus *test_bus = nostrc_test_bus_new(NOSTRC_TEST_BUS_FLAGS_PRIVATE_RUNTIME);
     nostrc_test_bus_up(test_bus);
 #ifdef GROTTO_TEST_FIPS
     nostr_json_init();
@@ -536,14 +570,25 @@ int main(int argc, char **argv) {
     g_autofree char *client_state = g_build_filename(dir, "client-state", NULL);
     g_autofree char *server_yaml = yaml(server_port, client_port, client);
     g_autofree char *client_yaml = yaml(client_port, server_port, peer);
-    g_assert_true(g_file_set_contents_full(keyfile, HEX_KEY("3") "\r\n", -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL));
+    const gchar *key_contents = HEX_KEY("3") "\r\n";
+    g_autofree gchar *oversize = NULL;
+    if (!strcmp(mode, "--bad-key-size")) {
+        oversize = g_strnfill(4097, '3');
+        key_contents = oversize;
+    }
+    if (!strcmp(mode, "--bad-key-format")) key_contents = HEX_KEY("3") "\n" HEX_KEY("4") "\n";
+    g_assert_true(g_file_set_contents_full(keyfile, key_contents, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL));
+    if (!strcmp(mode, "--bad-key-group")) g_assert_cmpint(g_chmod(keyfile, 0640), ==, 0);
+    if (!strcmp(mode, "--bad-key-world")) g_assert_cmpint(g_chmod(keyfile, 0604), ==, 0);
+    if (!strcmp(mode, "--bad-key-owner")) g_assert_cmpint(chown(keyfile, 65534, (gid_t)-1), ==, 0);
     g_assert_true(g_file_set_contents(profile, server_yaml, -1, NULL));
     g_assert_cmpint(g_mkdir(server_state, 0700), ==, 0);
     g_assert_cmpint(g_mkdir(client_state, 0700), ==, 0);
     g_setenv("GROTTO_FIPS_NODE_YAML", profile, TRUE);
     g_autofree char *keylink = g_build_filename(dir, "mesh-link.key", NULL);
-    if (bad_key) g_assert_cmpint(symlink(keyfile, keylink), ==, 0);
-    g_setenv("GROTTO_FIPS_NSEC_FILE", bad_key ? keylink : keyfile, TRUE);
+    gboolean symlinked = !strcmp(mode, "--bad-key-symlink");
+    if (symlinked) g_assert_cmpint(symlink(keyfile, keylink), ==, 0);
+    g_setenv("GROTTO_FIPS_NSEC_FILE", symlinked ? keylink : keyfile, TRUE);
     g_setenv("GROTTO_FIPS_STATE_DIR", server_state, TRUE);
 #endif
     bus = nostrc_test_bus_connect(test_bus);
@@ -569,35 +614,101 @@ int main(int argc, char **argv) {
     g_assert_nonnull(monitor);
     g_signal_connect(monitor, "changed", G_CALLBACK(log_changed), NULL);
 #endif
-    const char *cmd[] = {argv[1],
-#ifdef GROTTO_TEST_FIPS
-        bad_key ? "--bunker" : NULL,
+    g_autoptr(GPtrArray) cmd = g_ptr_array_new();
+#ifdef GROTTO_TEST_FIPS_FAULTS
+    const gchar *faults = g_getenv("GROTTO_W4_FAULTS");
+    g_assert_nonnull(faults);
+    g_autofree gchar *preload = g_strconcat("LD_PRELOAD=", faults, NULL);
+    g_ptr_array_add(cmd, (gpointer)"env");
+    g_ptr_array_add(cmd, preload);
+    if (name_loss) g_ptr_array_add(cmd, (gpointer)"W4_REPLACE_NAME=1");
+    if (relay_failure) g_ptr_array_add(cmd, (gpointer)"W4_FAIL_RELAY_LISTEN=1");
+    g_autofree gchar *barrier = g_build_filename(dir, "start-barrier", NULL);
+    g_autofree gchar *gate = g_strconcat("W4_START_BARRIER=", barrier, NULL);
+    int release = -1;
+    if (startup_stop) {
+        g_assert_cmpint(mkfifo(barrier, 0600), ==, 0);
+        release = open(barrier, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+        g_assert_cmpint(release, >=, 0);
+        g_ptr_array_add(cmd, gate);
+    }
 #endif
-        NULL};
-    daemon_child = nostrc_test_bus_spawn_supervised(test_bus, "daemon.log", NULL, cmd);
+    g_ptr_array_add(cmd, argv[1]);
+    g_ptr_array_add(cmd, NULL);
+    daemon_child = nostrc_test_bus_spawn_supervised(test_bus, "daemon.log", NULL, (const char *const *)cmd->pdata);
     g_assert_nonnull(daemon_child);
     WAIT_UNTIL(daemon_ready, 8);
 #ifdef GROTTO_TEST_FIPS
-    if (bad_key) {
-        g_variant_unref(await_status("ERROR", 0, 8)); /* --bunker, no configured relays */
-        g_assert_false(has_log(log, "Grotto FIPS profile or node startup failed"));
-        g_assert_false(has_log(log, "Grotto FIPS listener started"));
-    } else {
-        g_variant_unref(await_status("DISABLED", 0, 8));
-    }
+    g_variant_unref(await_status("DISABLED", 0, 8));
+    assert_node_creates(log, 0);
     close(server_reservation);
     configure(TRUE, relay, NULL);
-    g_variant_unref(await_status("LISTENING", 0, 8));
+    g_variant_unref(await_status(relay_failure ? "ERROR" : "LISTENING", 0, 8));
     close(client_reservation);
-    if (!bad_key && !disabled) {
+    if (relay_failure) {
+        g_assert_true(has_log(log, "W4 fixture: relay listen failed"));
+        assert_local_signer();
+        g_subprocess_send_signal(daemon_child, SIGTERM);
+        g_assert_true(g_subprocess_wait_check(daemon_child, NULL, NULL));
+        assert_node_creates(log, 0);
+        g_assert_false(has_log(log, "Grotto FIPS listener started"));
+#ifdef GROTTO_TEST_FIPS_FAULTS
+    } else if (startup_stop) {
+        WAIT_UNTIL(has_log(log, "W4 fixture: node start blocked"), 8);
+        g_subprocess_send_signal(daemon_child, SIGTERM);
+        WAIT_UNTIL(has_log(log, "BUNKER_STATE state=STOPPING"), 8);
+        g_assert_cmpint(write(release, "!", 1), ==, 1);
+        close(release);
+        g_assert_true(g_subprocess_wait_check(daemon_child, NULL, NULL));
+        assert_node_creates(log, 1);
+        g_assert_false(has_log(log, "Grotto FIPS listener started"));
+#endif
+    } else if (!bad_key && !disabled) {
         WAIT_UNTIL(has_log(log, "Grotto FIPS listener started"), 8);
         fips_node *node = client_node(client_yaml, client_state);
         wait_route(node, peer);
-        exercise(test_bus, node, peer, relay, extra, restart_only);
+        if (pending_stop || name_loss) {
+            NostrNip46FipsLink link = fips_offer(peer);
+            Door pending = dial(node, peer, HEX_KEY("5"));
+            connect_event(&pending, &link, "pending-stop");
+            g_autofree gchar *review = take_approval(&pending, "connect");
+            if (name_loss) {
+                gboolean replaced = FALSE;
+                guint owner = g_bus_own_name_on_connection(bus, SIGNER, G_BUS_NAME_OWNER_FLAGS_REPLACE,
+                    name_replaced, NULL, &replaced, NULL);
+                WAIT_UNTIL(replaced, 8);
+                /* The bus supervisor stays alive after its child exits until
+                 * its lifeline closes or it is signalled. Observe the daemon's
+                 * own shutdown status before reaping the supervisor. */
+                WAIT_UNTIL(has_log(log, "grotto-daemon shutdown complete (status 1)"), 8);
+                g_assert_true(has_log(log, "NAME_TAKEN"));
+                g_subprocess_send_signal(daemon_child, SIGTERM);
+                g_assert_true(g_subprocess_wait_check(daemon_child, NULL, NULL));
+                g_bus_unown_name(owner);
+            } else {
+                g_subprocess_send_signal(daemon_child, SIGTERM);
+                g_assert_true(g_subprocess_wait_check(daemon_child, NULL, NULL));
+            }
+            /* No ACK or other success may escape after fencing ingress. */
+            Nip46WsEvent op;
+            const uint8_t *payload;
+            size_t len;
+            int rc = nip46_ws_recv(pending.ws, &op, &payload, &len, deadline());
+            g_assert_true(rc == ECONNRESET || (rc == 0 && op == NIP46_WS_CLOSE));
+            close_door(&pending);
+            nostr_nip46_uri_fips_link_clear(&link);
+        } else {
+            exercise(test_bus, node, peer, relay, extra, restart_only);
+        }
+        assert_node_creates(log, 1);
         g_assert_cmpint(fips_node_stop(node, FIPS_NODE_STOP_IMMEDIATE), ==, 0);
         fips_node_destroy(node);
     } else {
-        if (bad_key) WAIT_UNTIL(has_log(log, "Grotto FIPS profile or node startup failed"), 8);
+        if (bad_key) {
+            WAIT_UNTIL(has_log(log, "Grotto FIPS profile or node startup failed"), 8);
+            assert_local_signer();
+        }
+        assert_node_creates(log, 0);
         g_autofree char *uri = offer();
         g_assert_null(strstr(uri, "fips="));
         g_subprocess_send_signal(daemon_child, SIGTERM);
