@@ -149,7 +149,7 @@ Confirmed by the user on 2026-12-20, with STUN left open. STUN default: off, wit
 
 What in-tree `fipsd` does today (read 2026-12-20): with Nostr rendezvous on and a UDP transport, the node sends STUN queries every time the transport binds, whether or not it advertises (`fipsd/src/nostr/traversal_io.c:536-558`). STUN is also how a node that starts a hole punch learns the public address it puts in its offer (`traversal_io.c:213-270`). A no-STUN client must therefore set `node.rendezvous.nostr.stun_servers: []` and `advertise: false`; validation allows this because it only requires STUN for publishing NAT adverts (`fipsd/src/config/validate.c:105-108`). The cost is that the client's punch offers carry only its LAN addresses.
 
-Not yet checked (C0): whether a direct punched path to a signer behind NAT still forms when the client offers no public address, whether in-tree `libfipsnode` can read adverts without publishing one, whether it can pick public bootstrap peers the way `meet/1` does, and whether two dial-out-only nodes are routed to each other through a public node.
+Checked in C0 (6.1): the node reads adverts without publishing; it can dial unconfigured public nodes only with `policy: open` and has no `meet/1` ranking; mesh routing reaches a non-adjacent signer through public nodes; without STUN, no direct punched path forms to a signer behind NAT. The default stays STUN off.
 
 Grotto and Signet keep their own node code in this plan. Moving them onto the helper is a possible follow-up, not a prerequisite.
 
@@ -166,7 +166,7 @@ Each app applies the same rule when it receives a pairing link, using `nostr_nip
 
 Each app stores, with the existing credential: the route, the signer's node npub and the port. Relays from a dual link are stored too, for a possible later explicit "use relays" action, but are not used automatically.
 
-Restore needs care: an attached core session requires a valid FIPS bunker link at `client_connect`, and Gnostr restores today with no link at all. The app must rebuild a link from the stored signer key, node npub and port. Whether the strict parser accepts such a link without a `secret` is not yet checked (work item C0).
+Restore needs care: an attached core session requires a valid FIPS bunker link at `client_connect`, and Gnostr restores today with no link at all. The app must rebuild a link from the stored signer key, node npub and port. C0 (6.1): the strict parser accepts it without a `secret`; the minimal form is `bunker://<signer hex>?fips=<npub>&fips_port=<port>`.
 
 ### 4.5 Gnostr
 
@@ -195,7 +195,7 @@ Restore needs care: an attached core session requires a valid FIPS bunker link a
 
 ### 4.8 nostr-homed
 
-In scope, conditional on C0 establishing that the provider runs in a long-lived daemon. If so, the same pattern as Gnostr's restore path applies, with the helper's key and state under the daemon's state directory. If the provider is loaded into arbitrary processes, homed is dropped from this plan.
+In scope: C0 (6.1) found that the provider runs in the long-lived `nostr-authd` daemon. If so, the same pattern as Gnostr's restore path applies, with the helper's key and state under the daemon's state directory. If the provider is loaded into arbitrary processes, homed is dropped from this plan.
 
 ### 4.9 Failure behaviour
 
@@ -236,13 +236,35 @@ In scope, conditional on C0 establishing that the provider runs in a long-lived 
 
 C3, C4 and C5 can run in parallel. C6 can start once C1 lands.
 
+### 6.1 C0 findings (2026-12-20)
+
+Source reading at `ff044db60`, by four read-only probes, with key claims re-checked. Nothing was run against live relays or real NATs; C2 and C8 must confirm the network behaviour.
+
+**Discovery without publishing.** Works. Rendezvous starts on `node.rendezvous.nostr.enabled`, not on `advertise`. The node subscribes to kind 37195 `d=fips-overlay-v1` adverts on `advert_relays` either way, and `publish_local` returns at once when `advertise` is false (`fipsd/src/assembly.c:114-137`, `fipsd/src/nostr/runtime.c:585-587`). A peer configured as npub only with `via_nostr: true` is resolved from its advert and dialled (`fipsd/src/config/validate.c:96-103`, `fipsd/src/nostr/driver.c:160-220`). Not publishing still leaves some outbound Nostr traffic: relay AUTH and NAT-traversal signalling (`runtime.c:1117`, `1508-1514`).
+
+**Choosing public nodes.** `node.rendezvous.nostr.policy` is `disabled`, `configured_only` (default) or `open` (`fipsd/src/config/node.c:70`). Only `open` dials advertised nodes the client was not configured with, bounded by `open_discovery_max_pending` and `advert_cache_max_entries`, in arrival or cache order (`runtime.c:326-411`). There is no `meet/1`-style shared ranking in-tree. Clients and signers need not meet at the same public node, because the mesh routes between them (next point). The helper (C2) must choose between `open` with a low cap and a shipped list of `configured_only` bootstrap peers.
+
+**Routing through a public node.** Supported. `fips_stream_connect(npub, port)` needs neither a configured nor an adjacent destination. The session handler looks up the destination's coordinates, and forwarding uses a direct peer, then a Bloom-filter candidate, then a tree neighbour; intermediate nodes forward traffic not addressed to them (`fipsd/include/fips/node.h:476-482`, `fipsd/src/node/handlers/session.c:505-516`, `fipsd/src/node/dataplane/forwarding.c:23-58`). The helper's "bring the signer into reach" step should wait for a route, not call `fips_node_peer_add` on the signer.
+
+**STUN.** An empty `stun_servers` list is valid for a client that does not advertise. The path is marked observed with LAN addresses only (`traversal_io.c:525-559`, `validate.c:87-108`). Without STUN, a direct punched path from a client behind NAT to a signer behind NAT does not form. The signer punches only toward addresses in the client's offer, and drops packets from an unlisted public IP before the state machine sees them (`traversal_io.c:190-219`, `567-585`). Consequence: without STUN, traffic to a NAT'd signer always goes through public nodes. **Decision under 4.3.1: the default stays STUN off.** Routing through public nodes is supported, so the C0 criterion for switching is not met. C2 adds an integration test for the routed path, and C8 checks it on real networks. If either fails, the default becomes STUN on.
+
+**Restore link without a secret.** Accepted. The strict parser requires a 64-hex signer key, exactly one `fips=` npub, and either `fips_port=` (1-65535) or at least one `fips_addr=` (up to four, private or ULA, port 80 if only hints are given). `secret=` is optional (`nips/nip46/src/core/nip46_uri.c:147-277`). Minimal form: `bunker://<64 hex>?fips=<npub>&fips_port=<port>`. For an attached client, `client_connect` only configures the endpoint and sends no RPC (`nip46_session.c:870-895`). Gnostr restore therefore stores the node npub and port and rebuilds this link. No `connect` RPC is needed while the signer still has the pairing.
+
+**Signer admission.** Open by default. The inbound handshake checks `accept_connections` and the peer ACL, not the YAML `peers` list. Unmatched peers are allowed unless a deny-all rule exists (`fipsd/src/node/handlers/handshake.c:894-921`, `fipsd/src/node/acl.c:248-255`). Pairing checks then run in the signer (`apps/grotto/src/bunker_service.c:513-535`, `signet/src/nip46_server.c:765-830`). Grotto and Signet ship no default node profile; the operator supplies it (`GROTTO_FIPS_NODE_YAML`, Signet `[fips] node_yaml`). For dial-out-only clients to reach a signer, that signer's node must itself be on the public mesh, either advertising or connected to public nodes. New risk: Signet running without a store keeps bindings in memory only, so after a Signet restart a FIPS client gets timeouts until it pairs again (`signet/src/nip46_server.c:345-358`).
+
+**nostr-homed host process.** The long-lived daemon `nostr-authd` (`nostr-authd.service`) hosts both NIP-46 providers through the auth broker (`gnome/nostr-homed/src/auth/auth_broker.c:844-847`, `gnome/nostr-homed/CMakeLists.txt:385-406`, `956-970`). `pam_nostr` is a socket client of the broker, not a provider host. C5 is in scope: the node lives in `nostr-authd`, with state under its state directory.
+
+**Groundhog seam.** Clean, but not drop-in synchronous. Requests leave in `pump_requests()` through `send_on_scope()` / `gh_relay_scope_send_event()` (fallback `gh_relay_publish_start()`). Replies enter at `scope_update_inner()` on `GH_RELAY_NOTICE_EVENT`, which validates, decrypts and matches `pending` (`gnome/groundhog/src/identity/gh-nip46-session.c:508-623`, `961-1035`). Groundhog runs on its GLib main context, so C4 must call `exchange()` from a worker and marshal replies back to that context. `auth_url` replies are intermediate, not terminal.
+
+**Two-node fixtures.** `nips/nip46/tests/test_nip46_fips.c` forks two children (no exec). Each starts one node, and the listener port goes over a pipe (`:95-113`, `1324-1368`). A new client case can sit beside `real_client()`. Grotto's `test-bunker-fips.c` spawns `grotto-daemon` on a private bus and creates its own client node (`apps/grotto/tests/test-bunker-fips.c:704-776`). App tests can reuse either.
+
 ## 7. Risks and versioning
 
 ### Risks
 
 - **The baseline is not on `master`.** All of this builds on an unmerged, unpushed feature branch whose Meshign interop has never been run. P0 makes its test gate green first. Metadesk pins nostrc by commit, so it cannot start until the branch is at least pushed.
 - **Mesh-level compatibility with Meshign's FIPS Node is still untested** (`nostrc-bjeh5`). If it fails, these clients still work against Grotto and Signet but not against Meshign.
-- **Signer-side admission is unknown.** Whether a Grotto or Signet node accepts a link from a client node it has never seen depends on the profile it was given. If it does not, pairing cannot begin. C0 answers this.
+- **Signer-side admission is unknown.** Whether a Grotto or Signet node accepts a link from a client node it has never seen depends on the profile it was given. If it does not, pairing cannot begin. C0 (6.1): admission is open unless a deny-all ACL is set, but the signer's own node must be on the public mesh; operators supply that profile.
 - **Rendezvous exposes metadata.** A client node that finds peers through relays announces its node identity to those relays. The node key is separate from the user's key, but the user should know mesh signing is not relay-free at the discovery layer.
 - **Cold-start latency.** First contact needs discovery before the first request. The UI must show progress and the deadline must be generous enough to avoid false failures.
 - **Pinning lockout.** A lost node key means pairing again, with only a timeout as the symptom.
