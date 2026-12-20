@@ -209,6 +209,14 @@ option(ENABLE_NOSTR_HOMED "Configure opt-in nostr-homed components" OFF)
 # Feature toggles
 option(WITH_NOSTRDB "Build nostrdb storage component" ON)
 
+# Declared before the first subproject: components/nostrdb registers its tests
+# under BUILD_TESTING and links instrumented libraries, so it needs both the
+# option and the GO_ENABLE_* sanitizer flags. With a system nsync nothing
+# defined BUILD_TESTING earlier, and test_nostrdb_supersession was silently
+# dropped (nostrc-zh0uu, nostrc-ga48s).
+option(BUILD_TESTING "Build the testing tree" ON)
+include(NostrcSanitizers)
+
 # Subprojects
 if (WITH_NOSTRDB)
   if (EXISTS ${CMAKE_SOURCE_DIR}/components/nostrdb/CMakeLists.txt)
@@ -223,7 +231,6 @@ endif()
 
 # Define testing before application subdirectories so their local security tests
 # can register with CTest.
-option(BUILD_TESTING "Build the testing tree" ON)
 option(SIGNET_ENABLE "Build Signet NIP-46 bunker service (signetd + signetctl)" ON)
 enable_testing()
 if(BUILD_TESTING)
@@ -277,8 +284,6 @@ endif()
 option(ENABLE_NSON "Enable NSON compilation" OFF)
 
 # (enable_testing already called at the top)
-
-include(NostrcSanitizers)
 
 # Resolve this option before libjson tests inspect it on the first configure.
 option(NOSTR_WITH_GLIB "Enable GLib integration layer in libnostr (fails if requested but unavailable)" ON)
