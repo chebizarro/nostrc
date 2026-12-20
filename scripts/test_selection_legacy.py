@@ -94,6 +94,36 @@ def _legacy_macos_tcp_exclusion(policy, profile_id, source, names, closure):
               "validation": "nonvalidation", "tracking": records[0]["tracking"]}])
 
 
+UNPROVISIONED = "scripts/legacy-broad-unprovisioned.tsv"
+
+
+def unprovisioned_registry(path, profile_id):
+    """Authored broad-run registrations whose resource this profile never provisions.
+
+    Each line binds an exact profile, CTest name, state (skip or disabled), the
+    exact marker the test prints before exiting 77, and its owning bead.
+    """
+    records = {}
+    if not path.is_file():
+        return records
+    for line in path.read_text().splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if len(fields) != 5:
+            raise ValueError(f"invalid unprovisioned registration entry: {line}")
+        profile, name, kind, marker, bead = fields
+        if (kind not in {"skip", "disabled"} or not name or not re.fullmatch(r"nostrc-[a-z0-9.]+", bead)
+                or (kind == "skip" and not marker.startswith("SKIP: ")) or (kind == "disabled" and marker != "-")):
+            raise ValueError(f"invalid unprovisioned registration entry: {line}")
+        if profile != profile_id:
+            continue
+        if name in records:
+            raise ValueError(f"duplicate unprovisioned registration entry: {line}")
+        records[name] = {"kind": kind, "marker": marker, "bead": bead}
+    return records
+
+
 def ctest_regex(names):
     # CTest uses POSIX extended regular expressions, not Python's full dialect.
     def escape(name):
@@ -101,7 +131,7 @@ def ctest_regex(names):
     return "^(" + "|".join(escape(n) for n in sorted(names)) + ")$"
 
 
-def check_junit(path, expected, allowed_skips=(), *, quarantine_names=None):
+def check_junit(path, expected, allowed_skips=(), *, quarantine_names=None, unprovisioned=None):
     root = ET.parse(path).getroot()
     entries = list(root.iter("testcase"))
     cases = {case.attrib["name"]: case for case in entries}
@@ -123,6 +153,17 @@ def check_junit(path, expected, allowed_skips=(), *, quarantine_names=None):
                 outcomes[name] = "quarantined_failure"
                 continue
             raise RuntimeError("CTest failed: " + name)
+        record = (unprovisioned or {}).get(name)
+        if record and record["kind"] == "skip" and skipped is not None:
+            # Exact authored state only: the test ran, printed its own refusal
+            # and exited 77. Never a pass; any other skip still fails below.
+            if skipped.get("message") != "SKIP_RETURN_CODE=77" or record["marker"] not in output:
+                raise RuntimeError("unprovisioned registration skipped without its authored marker: " + name)
+            outcomes[name] = "not_executed"
+            continue
+        if record and record["kind"] == "disabled" and skipped is None and case.get("status") == "disabled":
+            outcomes[name] = "not_executed"
+            continue
         if skipped is not None:
             # The original probe emits this only after its precise refusal
             # assertions, then exits 77. Missing peers/disabled tests are not it.
@@ -138,16 +179,23 @@ def check_junit(path, expected, allowed_skips=(), *, quarantine_names=None):
     return outcomes
 
 
-def ctest_result(junit, closure, exit_code, allowed_skips=(), *, quarantine_names=None):
+def ctest_result(junit, closure, exit_code, allowed_skips=(), *, quarantine_names=None, unprovisioned=None):
     # CTest's test-failure exit code is 8. Never accept a wrapper/infrastructure
     # error or an exit that disagrees with the fresh result's exact membership.
     if exit_code not in {0, 8}:
         raise RuntimeError(f"unexpected CTest exit: {exit_code}")
-    outcomes = check_junit(junit, closure, allowed_skips, quarantine_names=quarantine_names)
+    outcomes = check_junit(junit, closure, allowed_skips, quarantine_names=quarantine_names,
+                           unprovisioned=unprovisioned)
     failed = sorted(name for name, outcome in outcomes.items() if outcome == "quarantined_failure")
     if bool(failed) != (exit_code == 8):
         raise RuntimeError("CTest exit disagrees with JUnit failures")
     result = {"test_outcomes": outcomes}
+    held = sorted(name for name, outcome in outcomes.items() if outcome == "not_executed")
+    if held:
+        result["unprovisioned_registrations"] = [{"name": name, "status": "not_executed", "validation": "nonvalidation",
+                                                  "tracking": unprovisioned[name]["bead"]} for name in held]
+        for name in held:
+            print(f"!! NOT EXECUTED (unprovisioned, {unprovisioned[name]['bead']}): {name}", flush=True)
     if failed:
         result.update(outcome="quarantined_failure", failed_executions=failed,
                       quarantine_beads=sorted({quarantine_names[name] for name in failed}), sanitizer_reports=[])
@@ -355,11 +403,17 @@ def run(policy, plan, source, directory, record, *, command, materialize, profil
                 # A conservative broad fallback executes the whole configured
                 # universe, including new registrations absent from inventory.
                 closure = fixture_closure(export, names)
+                unprovisioned = {}
                 if plan["effective_mode"] == "broad" or profile_id in plan.get("metadata_broad_profiles", []):
                     closure = sorted(test["name"] for test in export["tests"])
                     closure, excluded = _legacy_macos_tcp_exclusion(policy, profile_id, source, names, closure)
                     if excluded:
                         state["excluded_registrations"] = excluded
+                    unprovisioned = {name: entry for name, entry in
+                                     unprovisioned_registry(source / UNPROVISIONED, profile_id).items() if name in closure}
+                    if set(unprovisioned) & set(names):
+                        raise RuntimeError("unprovisioned record names a registration a selected check claims: "
+                                           + ", ".join(sorted(set(unprovisioned) & set(names))))
                 fixture_caps = fixture_capabilities(build, configuration, closure)
                 extra = fixture_caps - caps - {"private_bus", "display"}
                 if extra:
@@ -389,7 +443,8 @@ def run(policy, plan, source, directory, record, *, command, materialize, profil
                 allowed = {name for check in checks if isinstance(check.get("expected_outcome"), dict)
                            and check["expected_outcome"].get("case") == "mdk09_incompatibility"
                            for name in check["ctest_tests"][profile_id]}
-                ctest_evidence = ctest_result(junit, closure, exit_code, allowed, quarantine_names=quarantine_names)
+                ctest_evidence = ctest_result(junit, closure, exit_code, allowed, quarantine_names=quarantine_names,
+                                              unprovisioned=unprovisioned)
                 state["test_outcomes"] = ctest_evidence.pop("test_outcomes")
             for ident in lane["checks"]:
                 check = policy["checks"][ident]

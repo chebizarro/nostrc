@@ -1,0 +1,16 @@
+# profile<TAB>exact CTest name<TAB>skip|disabled<TAB>exact marker in the test output<TAB>owning bead
+# Broad local runs only. These registrations are claimed by no inventory check and
+# need a resource the profile never provisions. Tests still execute. Only the exact
+# SKIP_RETURN_CODE=77 with its marker (or the build-disabled state) is accounted
+# not_executed; it is never a pass. A failure, sanitizer report, other skip or a
+# registration claimed by a check still blocks. Remove a line when its test gains a
+# provisioned lane.
+core.macos.asan	FipsdTunPrivilegedSmokeTest	skip	SKIP: real TUN creation/address/MTU/ping requires root	nostrc-4wp3u
+core.macos.asan	FipsdIpv6PrivilegedSmokeTest	skip	SKIP: a real TUN and ping across it require root	nostrc-4wp3u
+core.macos.asan	FipsdEthernetBpfSmokeTest	skip	SKIP: cannot open/bind BPF on	nostrc-4wp3u
+core.macos.asan	FipsdEthernetPrivilegedSmokeTest	skip	SKIP: set FIPSD_ETHERNET_PRIVILEGED_SMOKE=1 and run as root on Linux	nostrc-4wp3u
+core.macos.asan	FipsdUdpSndbufPrivilegedTest	skip	SKIP: --kernel is Linux only	nostrc-4wp3u
+core.macos.asan	FipsdNymInteropTest	skip	SKIP: provide FIPSD_NYM_BINARY, FIPSD_UDP_INTEROP_RUST_BINARY and FIPSD_NYM_SOCKS5_ADDR	nostrc-4wp3u
+core.macos.asan	FipsdTorInteropTest	skip	SKIP: set FIPSD_TOR_BINARY to a tor daemon and FIPSD_UDP_INTEROP_RUST_BINARY	nostrc-4wp3u
+core.macos.asan	FipsdAdvertTorInteropTest	skip	SKIP: set FIPSD_TOR_BINARY to a tor daemon and FIPSD_UDP_INTEROP_RUST_BINARY	nostrc-4wp3u
+core.macos.asan	FipsdInteropSoakTest	disabled	-	nostrc-4wp3u

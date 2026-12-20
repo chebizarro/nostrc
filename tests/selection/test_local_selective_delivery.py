@@ -142,6 +142,53 @@ class AffectedDeliveryTests(unittest.TestCase):
             write("SKIP_RETURN_CODE=77", marker)
             self.assertEqual(legacy.check_junit(path, ["probe"], ["probe"]), {"probe": "expected_incompatibility"})
 
+    def test_unprovisioned_registration_needs_exact_marker_and_is_never_a_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "result.xml"
+            held = {"probe": {"kind": "skip", "marker": "SKIP: requires root", "bead": "nostrc-test"}}
+            def write(body):
+                path.write_text(f'<testsuite><testcase name="probe" {body}</testcase></testsuite>')
+            write('status="notrun"><skipped message="SKIP_RETURN_CODE=77"/><system-out>SKIP: requires root (euid)</system-out>')
+            self.assertEqual(legacy.check_junit(path, ["probe"], unprovisioned=held), {"probe": "not_executed"})
+            with self.assertRaisesRegex(RuntimeError, "skipped"):
+                legacy.check_junit(path, ["probe"])
+            for body in ('status="notrun"><skipped message="SKIP_RETURN_CODE=77"/><system-out>something else</system-out>',
+                         'status="notrun"><skipped message="Disabled"/><system-out>SKIP: requires root</system-out>'):
+                write(body)
+                with self.assertRaisesRegex(RuntimeError, "authored marker"):
+                    legacy.check_junit(path, ["probe"], unprovisioned=held)
+            write('status="fail"><failure message="Failed"/><system-out>SKIP: requires root</system-out>')
+            with self.assertRaisesRegex(RuntimeError, "CTest failed"):
+                legacy.check_junit(path, ["probe"], unprovisioned=held)
+            write('status="run">')
+            self.assertEqual(legacy.check_junit(path, ["probe"], unprovisioned=held), {"probe": "passed"})
+            write('status="disabled">')
+            with self.assertRaisesRegex(RuntimeError, "not run"):
+                legacy.check_junit(path, ["probe"], unprovisioned=held)
+            off = {"probe": {"kind": "disabled", "marker": "-", "bead": "nostrc-test"}}
+            self.assertEqual(legacy.check_junit(path, ["probe"], unprovisioned=off), {"probe": "not_executed"})
+            result = legacy.ctest_result(path, ["probe"], 0, unprovisioned=off)
+            self.assertEqual(result["unprovisioned_registrations"][0]["validation"], "nonvalidation")
+
+    def test_unprovisioned_registry_is_exact_and_claims_no_inventory_registration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "registry.tsv"
+            for bad in ("p\tname\tskip\tno marker\tnostrc-x", "p\tname\tmaybe\tSKIP: x\tnostrc-x",
+                        "p\tname\tskip\tSKIP: x\tbead", "p\tname\tdisabled\tSKIP: x\tnostrc-x", "p\tname\tskip"):
+                path.write_text(bad + "\n")
+                with self.assertRaises(ValueError):
+                    legacy.unprovisioned_registry(path, "p")
+            path.write_text("# c\np\ta\tskip\tSKIP: x\tnostrc-x\nq\tb\tdisabled\t-\tnostrc-y\n")
+            self.assertEqual(set(legacy.unprovisioned_registry(path, "p")), {"a"})
+            path.write_text("p\ta\tskip\tSKIP: x\tnostrc-x\np\ta\tskip\tSKIP: x\tnostrc-x\n")
+            with self.assertRaises(ValueError):
+                legacy.unprovisioned_registry(path, "p")
+        p = s.load_inventory(ROOT / "tests/selection/inventory.json")
+        claimed = {name for check in p["checks"].values() for names in (check.get("ctest_tests") or {}).values() for name in names}
+        for profile in p["profiles"]:
+            self.assertFalse(set(legacy.unprovisioned_registry(ROOT / legacy.UNPROVISIONED, profile)) & claimed)
+        self.assertEqual(len(legacy.unprovisioned_registry(ROOT / legacy.UNPROVISIONED, "core.macos.asan")), 9)
+
     def test_unknown_explicit_profile_and_capability_refuse(self):
         p = policy()
         plan = s.make_plan(p, [change("app/source.c")], head="a" * 40)
