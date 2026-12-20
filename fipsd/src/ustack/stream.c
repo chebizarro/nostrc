@@ -87,7 +87,7 @@ static int loopback_pair(gof_socket_t sv[2], uint16_t ports[2])
             s = GOF_INVALID_SOCKET;
         }
     }
-    if (s == GOF_INVALID_SOCKET) { errno = ECONNREFUSED; goto fail; }
+    if (s == GOF_INVALID_SOCKET) { fipsd_io_set_errno(ECONNREFUSED); goto fail; }
     fipsd_socket_close(l);
     quiet(s);
     int one = 1;
@@ -97,7 +97,7 @@ static int loopback_pair(gof_socket_t sv[2], uint16_t ports[2])
     ports[0] = mine.sin_port; ports[1] = at.sin_port;   /* the application end's, the stack end's (the listener's) */
     return 0;
 fail:
-    { int e = sock_errno(); fipsd_socket_close(l); close_both(c, s); errno = e ? e : EIO; }
+    { int e = sock_errno(); fipsd_socket_close(l); close_both(c, s); fipsd_io_set_errno(e ? e : EIO); }
     return -1;
 }
 #if !defined(_WIN32)
@@ -123,7 +123,7 @@ int ustack_stream_pair(gof_socket_t *stack_end, gof_socket_t *app_end, bool *pro
     bool local = !atomic_load(&force_loopback) && local_pair(sv) == 0;
     if (!local && loopback_pair(sv, tcp_ports) != 0) return -1;
     *probe = local;
-    if (gof_io_register_owned_fd(sv[0]) != 0) { int e = fipsd_io_errno(); close_both(sv[0], sv[1]); errno = e; return -1; }
+    if (gof_io_register_owned_fd(sv[0]) != 0) { int e = fipsd_io_errno(); close_both(sv[0], sv[1]); fipsd_io_set_errno(e); return -1; }
 #endif
     *stack_end = sv[0]; *app_end = sv[1];
     return 0;
@@ -263,7 +263,10 @@ bool ustack_stream_app_gone(gof_socket_t fd)
 #ifdef MSG_NOSIGNAL
     flags |= MSG_NOSIGNAL;   /* elsewhere SO_NOSIGPIPE (quiet) */
 #endif
-    return send(fd, "", 0, flags) < 0 && (errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN);
+    if (send(fd, "", 0, flags) >= 0) return false;
+    /* Runs on the stack fiber; other fibers on this worker write errno. */
+    int error = fipsd_io_errno();
+    return error == EPIPE || error == ECONNRESET || error == ENOTCONN;
 #endif
 }
 /* The down pump's writes: never SIGPIPE (the application may have closed). */
@@ -371,7 +374,7 @@ void ustack_req_reply(ustack_req *r, int error, gof_socket_t fd)
 static ustack_req *req_new(void)
 {
     ustack_req *r = calloc(1, sizeof *r);
-    if (!r || !(r->reply = go_channel_create(1))) { free(r); errno = ENOMEM; return NULL; }
+    if (!r || !(r->reply = go_channel_create(1))) { free(r); fipsd_io_set_errno(ENOMEM); return NULL; }
     atomic_init(&r->refs, 2);
     atomic_init(&r->abandoned, false);
     r->fd = GOF_INVALID_SOCKET;
@@ -391,7 +394,7 @@ static int request(fipsd_ustack *st, ustack_msg_kind kind, ustack_req *r, unsign
     if (error) {
         free(m);
         go_channel_unref(r->reply); free(r);   /* never posted: the requester's alone */
-        errno = error;
+        fipsd_io_set_errno(error);
         return -1;
     }
     void *v = NULL, *d = NULL;
@@ -401,7 +404,7 @@ static int request(fipsd_ustack *st, ustack_msg_kind kind, ustack_req *r, unsign
     if (go_channel_try_receive(r->reply, &v) == 0 && v) return 0;   /* answered as the wait ended */
     atomic_store(&r->abandoned, true);
     req_unref(r);
-    errno = i == 1 ? ECANCELED : ETIMEDOUT;
+    fipsd_io_set_errno(i == 1 ? ECANCELED : ETIMEDOUT);
     return -1;
 }
 static void req_done(ustack_req *r) { r->taken = true; req_unref(r); }
@@ -409,7 +412,7 @@ static void req_done(ustack_req *r) { r->taken = true; req_unref(r); }
 gof_socket_t fipsd_ustack_connect(fipsd_ustack *st, const fips_ipv6_address *local,
                                   const fips_ipv6_address *remote, uint16_t port, unsigned timeout_ms)
 {
-    if (!st || !remote || !port) { errno = EINVAL; return GOF_INVALID_SOCKET; }
+    if (!st || !remote || !port) { fipsd_io_set_errno(EINVAL); return GOF_INVALID_SOCKET; }
     ustack_req *r = req_new();
     if (!r) return GOF_INVALID_SOCKET;
     if (local) { r->has_local = true; r->local = *local; }
@@ -418,12 +421,12 @@ gof_socket_t fipsd_ustack_connect(fipsd_ustack *st, const fips_ipv6_address *loc
     gof_socket_t fd = r->fd;
     int error = r->error;
     req_done(r);
-    if (fd == GOF_INVALID_SOCKET) errno = error ? error : ECONNREFUSED;
+    if (fd == GOF_INVALID_SOCKET) fipsd_io_set_errno(error ? error : ECONNREFUSED);
     return fd;
 }
 fipsd_ustack_listener *fipsd_ustack_listen(fipsd_ustack *st, const fips_ipv6_address *local, uint16_t port)
 {
-    if (!st) { errno = EINVAL; return NULL; }
+    if (!st) { fipsd_io_set_errno(EINVAL); return NULL; }
     ustack_req *r = req_new();
     if (!r) return NULL;
     if (local) { r->has_local = true; r->local = *local; }
@@ -432,7 +435,7 @@ fipsd_ustack_listener *fipsd_ustack_listen(fipsd_ustack *st, const fips_ipv6_add
     fipsd_ustack_listener *l = r->listener;
     int error = r->error;
     req_done(r);
-    if (!l) errno = error ? error : EADDRINUSE;
+    if (!l) fipsd_io_set_errno(error ? error : EADDRINUSE);
     return l;
 }
 uint16_t fipsd_ustack_listener_port(const fipsd_ustack_listener *l) { return l ? l->port : 0; }
@@ -441,14 +444,14 @@ gof_socket_t fipsd_ustack_accept(fipsd_ustack_listener *l, fips_ipv6_address *re
 gof_socket_t fipsd_ustack_accept_until(fipsd_ustack_listener *l, fips_ipv6_address *remote, unsigned timeout_ms,
                                        GoChannel *cancel)
 {
-    if (!l) { errno = EINVAL; return GOF_INVALID_SOCKET; }
+    if (!l) { fipsd_io_set_errno(EINVAL); return GOF_INVALID_SOCKET; }
     void *v = NULL, *d = NULL, *c = NULL;
     if (go_channel_try_receive(l->accepted, &v) != 0 || !v) {
         GoSelectCase cases[] = {{GO_SELECT_RECEIVE, l->accepted, NULL, &v}, {GO_SELECT_RECEIVE, l->st->done, NULL, &d},
                                 {GO_SELECT_RECEIVE, cancel, NULL, &c}};
         size_t n = cancel ? 3 : 2;
         int i = timeout_ms ? go_select_timeout(cases, n, timeout_ms).selected_case : go_select(cases, n);
-        if (i != 0 || !v) { errno = i < 0 ? ETIMEDOUT : ECANCELED; return GOF_INVALID_SOCKET; }
+        if (i != 0 || !v) { fipsd_io_set_errno(i < 0 ? ETIMEDOUT : ECANCELED); return GOF_INVALID_SOCKET; }
     }
     ustack_accepted *a = v;
     gof_socket_t fd = a->fd;
@@ -466,13 +469,13 @@ void fipsd_ustack_listener_close(fipsd_ustack_listener *l)
 }
 int fipsd_ustack_quiesce(fipsd_ustack *st, unsigned timeout_ms)
 {
-    if (!st) { errno = EINVAL; return -1; }
+    if (!st) { fipsd_io_set_errno(EINVAL); return -1; }
     ustack_req *r = req_new();
     if (!r) return -1;
     if (request(st, USTACK_MSG_QUIESCE, r, timeout_ms) != 0) return -1;
     int error = r->error;
     req_done(r);
-    if (error) { errno = error; return -1; }
+    if (error) { fipsd_io_set_errno(error); return -1; }
     return 0;
 }
 fipsd_ustack_counters fipsd_ustack_counters_read(const fipsd_ustack *st)
