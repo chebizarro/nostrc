@@ -159,11 +159,16 @@ class FipsdPackagingVersionTests(unittest.TestCase):
         self.assertEqual(self.declared, ".".join(match.groups()))
 
     def test_manifest_declares_the_same_fipsd_version(self):
-        rows = [line for line in (ROOT / "VERSION_MANIFEST.md").read_text().splitlines()
-                if line.startswith("| fipsd |")]
+        # The declaration row is the one scripts/tag_release.py rewrites: a
+        # table row of at least six cells whose first cell is the component.
+        # History tables further down also start with "| fipsd |" but have
+        # other columns, and must not count as a second declaration.
+        rows = [[cell.strip() for cell in line.strip().strip("|").split("|")]
+                for line in (ROOT / "VERSION_MANIFEST.md").read_text().splitlines()
+                if line.startswith("|")]
+        rows = [cells for cells in rows if len(cells) >= 6 and cells[0] == "fipsd"]
         self.assertEqual(len(rows), 1)
-        cells = [cell.strip() for cell in rows[0].strip("|").split("|")]
-        self.assertEqual(cells[2], self.declared)
+        self.assertEqual(rows[0][2], self.declared)
 
     def test_debian_changelog_release_entry_matches(self):
         first = (self.packaging / "debian/changelog").read_text().splitlines()[0]
