@@ -226,6 +226,8 @@ func main() {
 	method := flag.String("soak-method", "sign_event", "soak method: sign_event, nip44_encrypt, nip44_decrypt, get_public_key or connect (reconnect with the pairing secret)")
 	payload := flag.Int("payload-bytes", 64, "soak plaintext size for the nip44 methods")
 	cutEvery := flag.Int("soak-cut-every", 0, "cut signetd's relay TCP connections every N soak replies, then wait for readiness")
+	idle := flag.Duration("idle", 0, "idle gate: skip pairing and requests; sample the relay-connected daemon for this long")
+	maxPerMin := flag.Float64("max-kib-per-min", 16, "idle gate: fail when RSS grows faster than this after warm-up")
 	identities := flag.Int("identities", 1, "provisioned identities (production edge-01 runs 52)")
 	replayTTL := flag.Int("replay-ttl", 0, "[replay] ttl_seconds for the daemon (0 = daemon default); skew is half of it")
 	flag.Parse()
@@ -402,6 +404,19 @@ func main() {
 		case <-time.After(*replyWait):
 			return false
 		}
+	}
+
+	if *idle > 0 {
+		daemon, done := start(true)
+		ready(done)
+		pid := daemonPID(daemon.Process.Pid, *signetd, *wrap != "")
+		ok := idleSoak(pid, *idle, *every, *maxPerMin, done)
+		must(syscall.Kill(pid, syscall.SIGTERM))
+		<-done
+		if !ok {
+			os.Exit(1)
+		}
+		return
 	}
 
 	// Setup run: provision and pair, then stop. Not the measured daemon.

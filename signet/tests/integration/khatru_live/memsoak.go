@@ -221,3 +221,39 @@ func memorySoak(pid, total, warmup, every int, maxSlope float64, interval time.D
 	}
 	return true
 }
+
+// idleSoak samples a relay-connected daemon that receives no requests. Pool
+// workers, timers and relay keepalives run on their own; growth here is
+// time-driven, not request-driven. The first quarter is warm-up.
+func idleSoak(pid int, length time.Duration, everySec int, maxPerMin float64, done chan error) bool {
+	if everySec < 1 {
+		everySec = 1
+	}
+	step := time.Duration(everySec) * time.Second
+	t0 := time.Now()
+	var fit []memSample
+	for at := time.Duration(0); at <= length; at += step {
+		select {
+		case err := <-done:
+			log.Fatalf("signetd exited mid-idle: %v", err)
+		case <-time.After(time.Until(t0.Add(at))):
+		}
+		s := sampleProc(pid, int(at/time.Second))
+		log.Printf("IDLE t=%ds rss_kib=%d hwm_kib=%d threads=%d fds=%d", s.replies, s.rssKiB, s.hwmKiB, s.threads, s.fds)
+		if at >= length/4 {
+			fit = append(fit, s)
+		}
+	}
+	if len(fit) < 2 {
+		log.Printf("FAIL idle: %d post-warm-up samples; lower -sample-every", len(fit))
+		return false
+	}
+	perMin := slope(fit, func(s memSample) int64 { return s.rssKiB }) * 60
+	log.Printf("IDLE-SOAK length=%v rss_slope_kib_per_min=%.2f threads_slope_per_min=%.3f bound=%.2f",
+		length, perMin, slope(fit, func(s memSample) int64 { return s.threads })*60, maxPerMin)
+	if perMin > maxPerMin {
+		log.Printf("FAIL idle: RSS grows %.2f KiB/min with no requests (bound %.2f)", perMin, maxPerMin)
+		return false
+	}
+	return true
+}
