@@ -13,7 +13,7 @@ x-hardened: &hardened
     core: 0
     # Required daemon locking needs an unlimited soft limit; no IPC_LOCK cap.
     memlock: {soft: -1, hard: -1}
-  mem_limit: 512m
+  mem_limit: 1g
   cpus: 1.0
   restart: "no"
   logging:
