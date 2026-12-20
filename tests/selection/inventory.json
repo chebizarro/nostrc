@@ -23418,8 +23418,8 @@
         "source_sha256": "0686a0c8b1e424f146b08f1a5d5a0588156098067571bd4bd3e545198515242e",
         "registration_sha256": "8369f312e8c5bc1741e97f9cce3887329c051f2f0190d1a7999878420151e0d4",
         "selection_metadata_sha256": "8a54cc3454613a5450717c1c193f99dbb98ba0b6ce10154d74c160805236b0af",
-        "legacy_job_source_sha256": "6e87f66cb2998ef3ed24234a42560252f4a9cda8c7ea198ff9e78a7e4f67a15d",
-        "legacy_workflow_sha256": "bbb3eed4ff6e47769ffb9510ae0fdf1e926a6b716777f2e7cf3bd8f74616fe1e"
+        "legacy_job_source_sha256": "573d787306b1960dff9ae6ec584e1d49ff87f0bb8047420341324814a8d166d4",
+        "legacy_workflow_sha256": "1aa10a57fe0f517998c5d7722585910980fc340bbe93af212f353e1c688ab4e2"
       }
     }
   ],
