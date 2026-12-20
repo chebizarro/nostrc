@@ -39,7 +39,7 @@ Everything stays opt-in at build time and default off.
 | nostr-homed | In scope, still subject to the process check in C0. |
 | Flatpak | Gnostr and Groundhog Flatpak builds enable FIPS. |
 | Prerequisite | `feat/fips-signing-route` stays a feature branch for now. Its test gate must be fully green before client work starts; client work then stacks on the branch. |
-| Discovery | STUN is not used by client apps (4.3.1). |
+| Discovery (confirmed 2026-12-20) | Dial-out only: client apps read adverts, dial out, publish nothing and accept no inbound connections. The user accepts this with or without STUN. Default without STUN (`stun_servers: []`); a user setting turns STUN on. C0 decides the final default (4.3.1). |
 
 ### Recommended by this plan
 
@@ -144,6 +144,8 @@ What the reference apps do (read from `btcforplebs/meshign` at `7953c5c` and `fi
 - Armada (`https://soapbox.pub/armada`, confirmed by the user): Soapbox's community chat app. It talks to ordinary Nostr relays (its page lists `nos.lol`, `relay.primal.net`, `relay.ditto.pub` and others) and offers Tor for self-hosting. It has no mesh, peer-to-peer or STUN code, so it gives no data point for mesh discovery.
 
 Recommendation: the client profile follows the phone pattern. It reads adverts and dials out; it publishes no advert and so needs no STUN server. Default advert relays are the union of the in-tree defaults and the `meet/1` list, overridable by the user. This keeps a client reachable from Meshign-style signers, which also only dial out, and avoids announcing a desktop app's node to relays.
+
+Confirmed by the user on 2026-12-20, with STUN left open. STUN default: off, with a user setting to turn it on (the client still publishes nothing). If C0 finds that a client without STUN cannot reliably reach a signer behind NAT, through a direct path or a public node, the default becomes STUN on, using the in-tree server list.
 
 What in-tree `fipsd` does today (read 2026-12-20): with Nostr rendezvous on and a UDP transport, the node sends STUN queries every time the transport binds, whether or not it advertises (`fipsd/src/nostr/traversal_io.c:536-558`). STUN is also how a node that starts a hole punch learns the public address it puts in its offer (`traversal_io.c:213-270`). A no-STUN client must therefore set `node.rendezvous.nostr.stun_servers: []` and `advertise: false`; validation allows this because it only requires STUN for publishing NAT adverts (`fipsd/src/config/validate.c:105-108`). The cost is that the client's punch offers carry only its LAN addresses.
 
@@ -272,7 +274,7 @@ Whether each folds into an already-unreleased version is decided per bead agains
 
 ## 9. Open questions
 
-1. **Discovery defaults.** Is the recommendation in 4.3.1 (read adverts, dial out, publish nothing, no STUN) acceptable? "Armada" is resolved: it is Soapbox's relay-based chat app and has no mesh discovery to copy.
+None. Discovery defaults were confirmed on 2026-12-20 (4.3.1). Armada is Soapbox's relay-based chat app and has no mesh discovery to copy.
 
 ## 10. References
 
