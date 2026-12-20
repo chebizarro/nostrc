@@ -6,6 +6,11 @@
 #   scripts/ci/configure-release.sh BUILD_DIR [CMAKE_ARGS...]
 #
 # Needs the third_party submodules (checkout with submodules: recursive).
+#
+# BUILD_FIPS=OFF: the app packages ship no FIPS daemon (fips-packaging.yml
+# builds and packages fipsd on its own). Left on, a staged
+# `cmake --install --prefix stage/usr` writes fipsd's conffiles to the
+# absolute /etc/fips, and snaps need libyaml only fipsd uses.
 set -eu
 
 build=${1:?usage: configure-release.sh BUILD_DIR [CMAKE_ARGS...]}
@@ -38,6 +43,7 @@ cmake -S "$root" -B "$root/$build" -G Ninja \
   -DSIGNET_ENABLE=OFF \
   -DBUILD_RELAYD=OFF \
   -DBUILD_LIBHANAMI=OFF \
+  -DBUILD_FIPS=OFF \
   -DBUILD_TESTING=OFF \
   -DBUILD_SIGNER_TESTS=OFF \
   -DBUILD_TESTING_FRAMEWORK=OFF \

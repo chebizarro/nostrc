@@ -544,7 +544,19 @@ APPLESCRIPT
 # Finalize DMG
 log "  Finalizing DMG..."
 sync
-hdiutil detach "${MOUNT_DIR}"
+# Finder can still hold the volume briefly after the appearance script
+# ("Resource busy"). Retry, then force only the last attempt.
+for attempt in 1 2 3 4 5; do
+    if hdiutil detach "${MOUNT_DIR}"; then
+        break
+    fi
+    if [ "${attempt}" -eq 5 ]; then
+        hdiutil detach -force "${MOUNT_DIR}"
+        break
+    fi
+    log "  Volume busy; retrying detach (${attempt}/5)..."
+    sleep $((attempt * 2))
+done
 
 # Convert to compressed read-only DMG
 log "  Compressing DMG..."

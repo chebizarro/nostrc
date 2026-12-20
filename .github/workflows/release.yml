@@ -332,12 +332,15 @@ jobs:
 
       - name: Configure (TCP enabled)
         run: scripts/ci/configure-release.sh build -DENABLE_TCP_IPC=ON
-      - name: Build (daemon only)
-        run: cmake --build build -j --target grotto-daemon
+      - name: Build
+        run: cmake --build build -j
+      # Stage like the main Linux package job: the daemon's private runtime
+      # (libnostr-json, libnostr-publish) lands in usr/lib/grotto beside its
+      # RUNPATH, which fpm-packages.sh copies into the daemon package.
       - name: Stage daemon
         run: |
           set -e
-          install -D build/apps/grotto/grotto-daemon stage/usr/bin/grotto-daemon
+          cmake --install build --prefix "$PWD/stage/usr"
           install -D -m644 apps/grotto/daemon/packaging/systemd/user/grotto-daemon.service \
             stage/usr/share/systemd/user/grotto-daemon.service
       - name: Build DEB and RPM
