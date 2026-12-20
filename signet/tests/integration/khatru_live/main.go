@@ -215,6 +215,19 @@ func main() {
 	closeAt := flag.String("close-before", "", "comma-separated live requests (1-based) before which signetd's TCP connection is cut")
 	skew := flag.Duration("backlog-skew", 0, "clock offset of the client that wrote the backlog")
 	freezeAt := flag.Int("freeze-before", 0, "black-hole signetd's connection just before this live request (1-based)")
+	signs := flag.Int("sign-requests", 0, "memory soak: successful sign_event requests after the live phase")
+	warmup := flag.Int("sign-warmup", 200, "soak replies excluded from the retention fit")
+	every := flag.Int("sample-every", 50, "soak replies between /proc samples")
+	maxSlope := flag.Float64("max-kib-per-reply", 1.0, "fail when the post-warm-up RSS slope exceeds this")
+	wrap := flag.String("wrap", "", "space-separated command prefix for the measured daemon only (e.g. heaptrack)")
+	interval := flag.Duration("sign-interval", 0, "minimum spacing between soak requests (stay inside the per-client replay quota)")
+	probe := flag.String("soak-probe", "", "health server path also requested once per soak iteration (e.g. /health)")
+	dual := flag.Bool("dual-relay", false, "configure a second relay URL fronting the same Khatru (production names two aliases)")
+	method := flag.String("soak-method", "sign_event", "soak method: sign_event, nip44_encrypt, nip44_decrypt, get_public_key or connect (reconnect with the pairing secret)")
+	payload := flag.Int("payload-bytes", 64, "soak plaintext size for the nip44 methods")
+	cutEvery := flag.Int("soak-cut-every", 0, "cut signetd's relay TCP connections every N soak replies, then wait for readiness")
+	identities := flag.Int("identities", 1, "provisioned identities (production edge-01 runs 52)")
+	replayTTL := flag.Int("replay-ttl", 0, "[replay] ttl_seconds for the daemon (0 = daemon default); skew is half of it")
 	flag.Parse()
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 
@@ -272,6 +285,9 @@ func main() {
 		rl.ServiceURL = strings.Replace(scheme, "ws", "http", 1) + pln.Addr().String()
 	}
 	daemonURL := scheme + pln.Addr().String()
+	if *dual {
+		daemonURL += "," + scheme + target
+	}
 
 	dir, err := os.MkdirTemp("", "signet-khatru-")
 	must(err)
@@ -285,7 +301,11 @@ func main() {
 	must(err)
 	healthPort := hl.Addr().(*net.TCPAddr).Port
 	hl.Close()
-	cfg := write("signet.conf", fmt.Sprintf("[server]\nhealth_port=%d\n[store]\ndb_path=%s/signet.db\n"+
+	replayCfg := ""
+	if *replayTTL > 0 {
+		replayCfg = fmt.Sprintf("[replay]\nttl_seconds=%d\nskew_seconds=%d\n", *replayTTL, *replayTTL/2)
+	}
+	cfg := write("signet.conf", replayCfg+fmt.Sprintf("[server]\nhealth_port=%d\n[store]\ndb_path=%s/signet.db\n"+
 		"[nostr]\nrelays=%s\nbunker_pubkey=%s\nprovisioner_pubkeys=%s\n[policy_defaults]\ndefault_decision=deny\npolicy_file=%s\n"+
 		"[bootstrap]\nport=0\n[dbus]\nunix_enabled=false\n[nip5l]\nenabled=false\n[ssh_agent]\nenabled=false\n[audit]\nstdout=false\n",
 		healthPort, dir, daemonURL, bunkerPK, provPK, write("policy.ini", "", 0600)), 0600)
@@ -306,8 +326,12 @@ func main() {
 	must(err)
 	log.Printf("daemon log: %s", daemonLog.Name())
 
-	start := func() (*exec.Cmd, chan error) {
-		c := exec.Command(*signetd, "-c", cfg)
+	start := func(wrapped bool) (*exec.Cmd, chan error) {
+		argv := []string{*signetd, "-c", cfg}
+		if wrapped && *wrap != "" {
+			argv = append(strings.Fields(*wrap), argv...)
+		}
+		c := exec.Command(argv[0], argv[1:]...)
 		c.Env, c.Stdout, c.Stderr = env, daemonLog, daemonLog
 		must(c.Start())
 		done := make(chan error, 1)
@@ -381,10 +405,13 @@ func main() {
 	}
 
 	// Setup run: provision and pair, then stop. Not the measured daemon.
-	setup, setupDone := start()
+	setup, setupDone := start(false)
 	ready(setupDone)
 	ctl("provision", "agent1")
-	ctl("set-policy", "agent1", `{"default":"deny","allow_methods":["connect","ping","sign_event"],"allow_kinds":[1]}`)
+	for i := 2; i <= *identities; i++ {
+		ctl("provision", fmt.Sprintf("agent%d", i))
+	}
+	ctl("set-policy", "agent1", `{"default":"deny","allow_methods":["connect","ping","sign_event","get_public_key","nip44_encrypt","nip44_decrypt"],"allow_kinds":[1]}`)
 	secretFile := filepath.Join(dir, "connect-secret")
 	ctl("reissue-connect", "agent1", "--out", secretFile)
 	secret, err := os.ReadFile(secretFile)
@@ -396,6 +423,7 @@ func main() {
 	if track.result[id] != "ack|" {
 		log.Fatalf("setup connect refused: %q", track.result[id])
 	}
+	soakConnect = []string{bunkerPK, strings.TrimSpace(string(secret))}
 	must(setup.Process.Signal(syscall.SIGTERM))
 	must(<-setupDone)
 	db.clear()
@@ -412,10 +440,10 @@ func main() {
 		all = append(all, item{id, ch})
 	}
 	offset = 0
-	daemon, done := start()
-	pid := daemon.Process.Pid
+	daemon, done := start(true)
 	t0 := time.Now()
 	ready(done)
+	pid := daemonPID(daemon.Process.Pid, *signetd, *wrap != "")
 	log.Printf("measured signetd pid=%d ready after %v", pid, time.Since(t0))
 	failed := 0
 	for _, it := range all {
@@ -457,6 +485,19 @@ func main() {
 			failed++
 		}
 	}
+	if *signs > 0 && !memorySoak(pid, *signs, *warmup, *every, *maxSlope, *interval, *method, *payload, publish, await, track, done,
+		func(n int) {
+			if *cutEvery > 0 && n > 1 && (n-1)%*cutEvery == 0 {
+				px.cut()
+				time.Sleep(time.Second) // let the loss register before polling readiness
+				ready(done)
+			}
+			if *probe != "" && status(*probe) != 200 {
+				log.Printf("soak probe %s not 200", *probe)
+			}
+		}) {
+		failed++
+	}
 	for _, it := range all {
 		track.Lock()
 		n, res := track.replies[it.id], track.result[it.id]
@@ -473,7 +514,7 @@ func main() {
 	}
 	log.Printf("SUMMARY requests=%d failed=%d pid=%d same_pid=%v live=%v opens=%d reqs=%d", len(all), failed, pid,
 		daemon.Process.Signal(syscall.Signal(0)) == nil, time.Since(live0).Round(time.Second), opens.Load(), reqs.Load())
-	must(daemon.Process.Signal(syscall.SIGTERM))
+	must(syscall.Kill(pid, syscall.SIGTERM))
 	<-done
 	if failed > 0 {
 		os.Exit(1)
