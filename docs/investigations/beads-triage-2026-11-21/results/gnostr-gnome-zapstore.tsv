@@ -1,0 +1,69 @@
+nostrc-72ox	high_effort	high	-	-	nostrc-mi3g open child; AppImage release and smoke gate still outstanding
+nostrc-14d	stale_superseded	high	-	-	commit b171bda1; notes record implementation and targeted tests passed
+nostrc-cx5sd	high_effort	med	-	-	nostrc-qp24.2 partial implementation; 130 private symbol refs and installed-consumer issues remain
+nostrc-arqyo	duplicate	high	nostrc-cx5sd	-	nostrc-cx5sd covers the same shared nostr-gtk unresolved-host-symbol failure
+nostrc-0r8dc	stale_superseded	low	-	-	Issue notes explicitly say keep open; failure cause unresolved and required acceptance not met
+nostrc-ql5j0	quick_fix	high	-	-	nostr-gtk/meson.build:61-76 writes generated UI into tracked source paths
+nostrc-3m5pd	quick_fix	high	-	-	apps/gnostr/CMakeLists.txt:120-174 omits generated UI files from resource dependencies
+nostrc-8t1v	quick_fix	med	-	-	Tests/common/nostrc-test-gdk-frame.h is the named narrow existing tolerance; validate warning still affects test
+nostrc-sq3j	high_effort	med	-	-	Notes say allocator consolidation remains follow-up; provenance/ownership hazards still unresolved
+nostrc-kgzj	quick_fix	med	-	-	nostr_pool.c raw pool pointer is the reported UAF site; verify current code before fix
+nostrc-7h0e	duplicate	high	nostrc-jwj0	-	nostrc-jwj0 tracks the same GNostrSubscription filter leak among broader leaks
+nostrc-taue	stale_superseded	high	-	-	nostrc-0cfsg.36.23 closed; test-loader failures repaired
+nostrc-kop7	quick_fix	med	-	-	Reported duplicate metric definitions in libgo/libnostr; no fix evidence supplied
+nostrc-doif	high_effort	high	-	-	Partial bus fix commit 07f7b445; remaining tests and hook-level reaper tracked by nostrc-1zsi
+nostrc-qp24.2	high_effort	high	-	-	Partial commit 849d90e0; remaining private refs and installed-consumer issues
+nostrc-ecrx	quick_fix	med	-	-	Reported signer symbols in nostr-gobject shared target; verify current target/source linkage
+nostrc-dgnxe	high_effort	high	-	-	PKCS#11 has null function table, bad install path, missing dependency and no tests
+nostrc-j0fc	duplicate	med	nostrc-i3wq	-	Closed nostrc-i3wq describes the same parallel-load timing-test failures
+nostrc-csbr	duplicate	med	nostrc-gzdn	-	nostrc-gzdn is the same event-item transaction budget flake
+nostrc-qgsn	stale_superseded	high	-	-	nostrc-prqu.2 closed; dormant libsecret keyring writers were routed/deleted
+nostrc-lx6b	duplicate	high	nostrc-gzdn	-	Same parallel CTest event-item transaction-budget abort as nostrc-gzdn
+nostrc-gzdn	duplicate	high	nostrc-lx6b	-	Same parallel CTest event-item transaction-budget abort as nostrc-lx6b
+nostrc-tjrn	high_effort	high	-	-	Description requires per-subscription flow control across libnostr and websocket receive path
+nostrc-7i3l	quick_fix	med	-	-	nostr-gtk/CMakeLists.txt gates tests on BUILD_APPS set later; move/gate registration
+nostrc-jwj0	high_effort	high	-	-	Multiple leak sites; nostrc-7h0e duplicates only its filters subset
+nostrc-kbfe	quick_fix	med	-	-	nostr-gobject/src/nostr_relay.c named for mixed atomic/plain state and caller-thread emission
+nostrc-io0m	duplicate	high	nostrc-cmmu	-	nostrc-cmmu covers same missing guards/include/link dependencies in BUILD_APPS=OFF tests
+nostrc-kyvy	high_effort	high	-	-	Requires kind:10009 fetch/merge/sign/publish and safe failure on incomplete fetch
+nostrc-fdg3	quick_fix	med	-	-	apps/gnostr-signer/daemon/ipc.c increments active_connections; close callback absent
+nostrc-uaba	quick_fix	med	-	-	nostr-dispatcher owner is named; verify bus-credential check remains absent
+nostrc-cmmu	duplicate	high	nostrc-io0m	-	nostrc-io0m covers same nostr-gtk BUILD_APPS=OFF missing test dependencies
+nostrc-mi3g	high_effort	high	-	-	AppImage follow-up includes compatibility baseline, arm64, pinned tools and metadata
+nostrc-5595	quick_fix	med	-	-	nostr_subscription.c queue_closed_for_main() identified as replacing relay CLOSED reason
+nostrc-hg1n	stale_superseded	high	-	-	Commits 52599f4e and 930bedc2 supersede the stale timeout/workaround comment
+nostrc-41wr	stale_superseded	high	-	-	Windows daemon build is disabled; reported handler is unreachable dead code
+nostrc-jy0b	high_effort	med	-	-	nostrc-46h7 is closed but this distinct tooltip-reason API follow-up remains
+nostrc-prjb	high_effort	high	-	-	Commit a5469daf partially landed; banner image, relay-wide subgroup tree and UI tests remain
+nostrc-prqu	high_effort	high	-	-	Many children still open, including qp24, 1v91, hoth and prqu.17
+nostrc-qp24.63	high_effort	med	-	-	Four distinct onboarding follow-ups cross app services, store charter and translations
+nostrc-qp24.48	high_effort	med	-	-	Several independent G11 follow-ups remain; one banner action is noted complete
+nostrc-qp24.46	quick_fix	med	-	-	Specific Secret Service session-collection loss case and explicit fail-closed behavior described
+nostrc-qp24.45	high_effort	med	-	-	Requires Flatpak backend or documented weaker isolation and preserved key semantics
+nostrc-qp24.16	stale_superseded	med	-	-	Typed timeout already implemented; remaining native/shared-consumer blockers are separately identified
+nostrc-qp24.14	high_effort	high	-	ceremony	Multi-component notification ownership, privacy, packaging and acceptance programme
+nostrc-qp24.3	high_effort	high	-	-	Two children closed, but parent notes later partial adapter and unresolved host paths/transport/UI
+nostrc-hd8u	unknown	low	-	-	Needs current Firefox/portal pipe evidence or upstream comparison to establish cause/valid path
+nostrc-qp24.79	high_effort	med	-	-	Requires store admission policy plus user-facing unblock management coordinated with G19
+nostrc-qp24.57	duplicate	high	nostrc-qp24.23.1	-	Same seven-day settled signed-wrap pruning requirement
+nostrc-qp24.50	unknown	med	-	-	Cache is explicitly conditional on G05 measuring admission throughput; measurement absent here
+nostrc-qp24.49	unknown	med	-	-	Requires representative large-store measurement before choosing whether to change quick_check
+nostrc-qp24.47	high_effort	med	-	ceremony	Needs scripted real Secret Service prompter integration and three interactive-path tests
+nostrc-qp24.44	quick_fix	med	-	-	Add CSS-variable rule and mutation fixture to tests/check_privacy.py
+nostrc-1v91	empty_epic	high	-	-	Epic has zero children
+nostrc-hoth	empty_epic	high	-	-	Epic has zero children
+nostrc-k4p14.17	high_effort	high	-	ceremony	Roster authority, signed mapping, denylist distribution and revocation policy
+nostrc-k4p14.16	high_effort	high	-	ceremony	Privileged apt trust boundary and atomic publication require security architecture
+nostrc-k4p14.13	high_effort	high	-	-	Full GTK store app across catalog, installers, sources, trust and packaging
+nostrc-k4p14.8	high_effort	high	-	-	Distro-specific GNOME Software plugin with lifecycle operations and packaging
+nostrc-k4p14.7	high_effort	high	-	-	System service, signed apt repository, metadata, trust admin and update integration
+nostrc-k4p14.5	quick_fix	med	-	ceremony	Time-boxed 2–3 day Fedora VM compatibility spike
+nostrc-k4p14.4	quick_fix	med	-	ceremony	Time-boxed Ubuntu App Center go/no-go spike
+nostrc-k4p14.3	high_effort	high	-	-	Core catalog, trust, fetch, installers and CLI across multiple components
+nostrc-k4p14.2	high_effort	high	-	-	New NIP-82 module with event validation, builders, fixtures and public API
+nostrc-k4p14.1	quick_fix	high	-	-	libnostr/include/nostr-kinds.h is the concrete target for three constants
+nostrc-k4p14	high_effort	high	-	-	Parent has numerous open implementation and security-design children
+nostrc-k4p14.14	high_effort	high	-	-	Optional signer/wallet integration and trust-hint features span multiple components
+nostrc-k4p14.11	high_effort	med	-	ceremony	Upstream spec/deployment divergence report spans NIP-82 and Zapstore
+nostrc-k4p14.9	high_effort	high	-	-	Release signing, maintainer roster and multi-format publishing require release/security workflow
+nostrc-k4p14.6	quick_fix	med	-	ceremony	Half-day relay behavior spike with concrete filters and protocol checks

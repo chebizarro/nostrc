@@ -1,0 +1,72 @@
+nostrc-fi7v8	quick_fix	high	-	-	packaging/debian-desktop/control is named as the collision site; Ubuntu package/version conflict is described.
+nostrc-er14x	high_effort	high	-	-	Description spans async/store ownership, ingest, history paging, ordering, and signature verification.
+nostrc-mqrgk.6	high_effort	high	-	ceremony	Notes require an owner-run cross-client matrix on Android and browser; implementation is elsewhere.
+nostrc-0cfsg.36.22	unknown	high	-	ceremony	Nonblocking follow-up with unresolved evidence; no completion or replacement identified.
+nostrc-pf4gd	unknown	med	-	-	No source change named; requires reproducing count mismatch and distinguishing publication from test isolation.
+nostrc-q1974	unknown	med	-	-	No source change named; Linux history-resume failure lacks an established cause.
+nostrc-8xfib	high_effort	high	-	-	Several children remain open (.13, .11, .9, .8, .7); scope spans a multi-component port.
+nostrc-p15n5.5	unknown	low	-	-	Empty description; cannot verify target UI or whether the requested visual change remains valid.
+nostrc-p15n5	high_effort	high	-	-	Several children closed but .5 remains open; not an empty epic.
+nostrc-6w6z	unknown	low	-	-	Candidate 9ik4 concerns invalid/oversized store-admission retries, not emoji serialization; no same-work evidence.
+nostrc-hn8y	duplicate	high	nostrc-2zcw9	-	Same GTK object_ref failure under GUI load; 2zcw9 has the hosted stack attribution to GTK icon cache.
+nostrc-ruwy	unknown	med	-	-	Related two-instance bus/startup failures, but candidate ji2j concerns unrelated MLS agent-text display.
+nostrc-w1m0	high_effort	high	-	-	Notes say major convergence subset landed, but explicitly list unresolved lifecycle and reporting work.
+nostrc-bzd	stale_superseded	med	-	-	Notes say fix is committed on branch marmot-track-b, not merged; whether still relevant requires branch status/history.
+nostrc-44vhc	high_effort	med	-	-	Explicit deliberate workflow change adding nine call suites; not a selection-only repair.
+nostrc-2hpem	quick_fix	high	-	-	scripts/groundhog-linux-ci.sh:41 is identified as the bad flag; narrow invocation correction.
+nostrc-fdkrw	quick_fix	med	-	-	gnome/groundhog/src/app/gh-message.c:529 contains the restrictive lowercase-only group-ID validation.
+nostrc-mqrgk	high_effort	high	-	-	Several children remain open, including .6; implementation complete but live interop remains owner work.
+nostrc-9q794	quick_fix	med	-	-	Issue names specific vendored header warning sites and consumer configurations; bounded include-boundary fix.
+nostrc-85bq2	high_effort	med	-	-	Intermittent hosted abort has no captured failure output or stack; reproduction/diagnosis needed.
+nostrc-2zcw9	high_effort	high	-	-	Hosted diagnosis attributes failure to GTK icon cache; owner decision needed on upstream report or test mitigation.
+nostrc-yyom3	unknown	med	-	-	No source cause established for the post-TAP teardown segfault; only historical receipt supplied.
+nostrc-0cfsg.36.32	high_effort	high	-	ceremony	Explicitly unresolved audit of 26 remaining accessibility call sites; retained as nonblocking work.
+nostrc-umfuh	quick_fix	high	-	-	nostrc-7qnod's fix is specifically a GdkSurface group-files crash; this invalid-surface issue may be related but not same work.
+nostrc-rt6s2	unknown	med	-	-	Parallel-only assertion failure is described, but no proof it is the same root cause as qp24.88's broader test fixes.
+nostrc-8xfib.13	quick_fix	med	-	ceremony	Specific Meson/POTFILES verification task; completion evidence not provided.
+nostrc-8xfib.11	quick_fix	med	-	-	apps/gnostr/src/widgets/nostr-note-card-row.c:5839 implements set_repost_info; requested replacement behavior remains outstanding.
+nostrc-8xfib.9	quick_fix	med	-	-	apps/gnostr/src/ui/gnostr-reference-resolver-ndb.c:68-71 currently allows fetch; description identifies missing local naddr lookup.
+nostrc-8xfib.8	quick_fix	med	-	-	Description identifies a specific condition excluding verified embedded originals; no fix evidence.
+nostrc-8xfib.7	quick_fix	high	-	-	gnome/groundhog/src/ui/gh-public-note-ui.c:429-434 checks writable store only; offline state is not checked.
+nostrc-v22od	unknown	low	-	-	Conflict between charter and implementation; user-visible policy must be decided before code-vs-charter classification.
+nostrc-2be6z	high_effort	med	-	-	Issue states ELF fix does not apply to Apple dylib embedding; remaining macOS linkage problem.
+nostrc-p73qa	high_effort	high	-	-	Related to virtualization, but asks additional GTK cache/windowing work while c90wh reduced redundant range.
+nostrc-prqj4	duplicate	high	nostrc-r27qo	-	Same checkpoint assertion flake; r27qo is the named closed stabilization fix.
+nostrc-lz0w	unknown	low	-	-	Historical fixture failure was superseded by a successful ASCII snapshot run; no confirmation production UTF-8 behavior is affected.
+nostrc-wruj	unknown	med	-	-	Candidate abepi covers a similar two-instance timeout, but this report says its failure was not reproduced in the author worktree.
+nostrc-5ezz	duplicate	high	nostrc-qp24.10.11	-	Same repeated signer prompt for previously rejected DM inbox wraps; closed bead records durable rejected-wrap handling.
+nostrc-zm7a	unknown	med	-	-	Parallel-load timeout lacks source cause; description suggests checking relay wait ordering rather than assuming slowness.
+nostrc-sq85	high_effort	high	-	ceremony	Explicit upstream spec/threat-model concern; requires protocol review and upstream change.
+nostrc-su0v	quick_fix	med	-	-	Specific convergence regression: processed markers persist when a losing branch is later selected again.
+nostrc-3ajb	unknown	med	-	ceremony	Candidate tba2 concerns standalone proposal/GCE acceptance, not MDK upgrade_group_capabilities compatibility.
+nostrc-0b99	high_effort	med	-	ceremony	Explicit upstream MDK discrepancy report; local behavior is intentionally spec-aligned.
+nostrc-5plt	quick_fix	med	-	-	Specific missing confirm/sweep API calls in marmot-gobject and Gnostr KeyPackage manager.
+nostrc-ji2j	high_effort	med	-	-	Scope combines stream anchor interpretation, placeholder lifecycle, and deduplication in Groundhog.
+nostrc-lyup	high_effort	high	-	ceremony	Requires upstream standard clarification plus differential corpus and implementation follow-up.
+nostrc-d1oq	high_effort	high	-	-	Backend is skipped with directory input and crashes with file input; test and production backend both need repair.
+nostrc-6c9t	duplicate	high	nostrc-3hzu	-	Same missing per-leaf Welcome LeafNode signature validation; 3hzu is the open keeper.
+nostrc-f8ao	high_effort	high	-	-	Scope spans marmot-gobject API, KeyPackage verification, Gnostr UI, preferences, and versioning.
+nostrc-i7d1	high_effort	med	-	-	Candidate 1bp5s is the retired legacy API issue; this requests a full encrypted-media-v2 port.
+nostrc-6njv	high_effort	high	-	-	Removal finality is a protocol-state design issue with multiple proposed approaches and pinning tests.
+nostrc-0wyu	quick_fix	med	-	-	Issue isolates likely missing wait for conversation model population in test harness.
+nostrc-f8a5	quick_fix	med	-	-	q74l completed visible KeyPackage state; notes say identity/account-proof state with retry remains open.
+nostrc-kzun	quick_fix	med	-	-	Specific >200-event catch-up regression test, conditional on dha5 queue fix.
+nostrc-vmcd	duplicate	high	nostrc-9c06	-	Same retry behavior and exact pending KeyPackage requirement.
+nostrc-t6g7	duplicate	high	nostrc-vlb4	-	Same PT-4 signer-count race under load; vlb4 addresses settling inbox/self-copy before snapshot.
+nostrc-o09m	high_effort	med	-	-	Needs timed backfill profiling under load before deciding whether wait or event processing is defective.
+nostrc-mjn1	quick_fix	med	-	-	Specific missing resulting-group admin check for Welcome author; legacy no-admin behavior is constrained.
+nostrc-rgb5	high_effort	med	-	-	Depends on public self-update API and account signing, then recipient proof transition.
+nostrc-ap1j	high_effort	med	-	-	Candidate xrya covers removal finality/convergence; this combines detection, self-remove API, non-chat kinds, and held-event durability.
+nostrc-9xf5	high_effort	high	-	-	Notes document broad UI implementation done, but feature flag remains off pending multiple blockers and acceptance.
+nostrc-rbfc	duplicate	high	nostrc-2zcw9	-	Same conversation-menu GUI object_ref critical; 2zcw9 has hosted GTK icon-cache root cause.
+nostrc-ow0c	high_effort	med	-	-	Public storage snapshot rollback contract may need API or ratchet lifecycle redesign; issue notes hazard.
+nostrc-wf71	high_effort	high	-	-	Three storage backends need transactional hooks plus crash-injection contract coverage.
+nostrc-e35r	quick_fix	med	-	-	Description identifies mode_changed flag as discriminator for user-facing network error text.
+nostrc-nzek	quick_fix	med	-	-	Specific bounded-thumbnail conversion while retaining pre-decode guard; target path identifiable.
+nostrc-c9wt	high_effort	high	-	-	Applies address filtering to multiple untrusted relay URL sources with direct-mode/test exceptions.
+nostrc-v0nf	high_effort	high	-	-	Requires host interface-prefix and discovered WAN address policy, beyond current public-address check.
+nostrc-ba81	quick_fix	med	-	-	Specific Welcome publish API change to recipient inbox relays and relay-OK confirmation.
+nostrc-5ptm	quick_fix	med	-	-	Specific missing relay-table update from GroupData during commit persistence.
+nostrc-yo95	high_effort	med	-	-	Removal authentication without new path secret plus distinct evicted state and zeroization needs protocol/API work.
+nostrc-9a2b	duplicate	high	nostrc-qp24.89	-	Same e2e-DM assertion assumes self-copy already reached inbox immediately after SENT; closed bead fixes by waiting.
+nostrc-92fp	quick_fix	med	-	-	Specific group-relay state banner and retry action in conversation view.

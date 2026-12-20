@@ -1,0 +1,63 @@
+nostrc-4j37h	high_effort	high	-	-	signet/docs/WRITER_EPOCH_CUTOVER.md; deployment and multi-client cutover remains open per issue notes
+nostrc-ir3r9	quick_fix	high	-	-	signet/src/relay_pool.c:135-168 callback frees JSON and ID but not incoming event
+nostrc-l7o7u	duplicate	high	nostrc-y01id	-	signet/deploy/vulnerability-exceptions.json:121; same image vulnerability gate
+nostrc-l652g	unknown	low	-	-	Needs focused reproduction on baseline and source-level investigation; issue notes only report intermittent test failure
+nostrc-fnnyh	unknown	low	-	-	Needs focused macOS reconnect reproduction; failure reported only in one CMake profile
+nostrc-zacrr	quick_fix	high	-	-	signet/src/relay_pool.c:1029-1056 filter is added without freeing moved filter shell
+nostrc-k2d0c	high_effort	med	-	-	signet/src/fido_ctaphid.c; caller authorization/policy and supported-profile decisions span daemon and deployment
+nostrc-nmefa	high_effort	med	-	-	signet/src/bootstrap_server.c:156-309; challenge proof and one-time secret handoff required before enabling disabled profile
+nostrc-d1g76	high_effort	high	-	-	signet/src/nostr_auth.c:236; cleanup exists but bounded issuance and production cleanup wiring remain
+nostrc-hbj7a	quick_fix	high	-	-	signet/src/mgmt_protocol.c:1872; dedup targets outer wrap ID, not inner rumor identity
+nostrc-17ggo	high_effort	high	-	-	signet/deploy/ops.py:155-185; durable replay marker is explicit post-rc promotion condition
+nostrc-1cx	stale_superseded	med	-	ceremony	docs/reviews/signet-rc1-droplet-drill-2026-11-07.md; replaces obsolete relay.sharegap.net live-verification request
+nostrc-8fyx9	quick_fix	high	-	-	signet/tests/run_fido_interop_external_check.sh; shared phase0/_build/venv has no synchronization
+nostrc-50xx0	quick_fix	high	-	-	signet/src/relay_pool.c:389 uses hand-built AUTH via nostr_relay_write; no session API adoption
+nostrc-4np3z	quick_fix	med	-	-	signet/src/relay_pool.c; CONNECTED resubscribe path remains alongside libnostr refire
+nostrc-udqwi	unknown	med	-	-	Needs follow-up against live deployment unit/Compose stop sequencing; issue provides one disposable-host race
+nostrc-24y5k	quick_fix	high	-	-	signet/deploy/README.md; correct the documented Spaces DeleteObject/retention assumptions
+nostrc-mu8zv	high_effort	med	-	-	signet/src/nip46_server.c:910-964; budget unauthenticated replies/audit across separate NIP-46 and management paths
+nostrc-qe8yy	quick_fix	high	-	-	signet/deploy/ops.py:255-285; upload success recorded without remote verification
+nostrc-95xkd	high_effort	med	-	-	signet/deploy/check-release.py:34; action SHA pinning, image/package pins, and context narrowing cross release inputs
+nostrc-zx913	quick_fix	high	-	-	signet/src/relay_pool.c:1309-1339 helper lacks allocation-failure rejection and zeroed view fields
+nostrc-mnr6a	quick_fix	med	-	-	signet/src/mgmt_protocol.c and nips/nip46/src/core/nip46_msg.c; secret-bearing JSON/params freed without wipe
+nostrc-0nv36	quick_fix	high	-	-	signet/src/audit_logger.c:78-79 open omits O_NOFOLLOW and existing-file mode validation
+nostrc-5efwz	quick_fix	high	-	-	signet/src/signetctl_main.c:1321-1341 missing stored pubkey leaves verify status ok
+nostrc-jw15k	quick_fix	high	-	-	signet/src/store.c:139-143 creates plaintext migration backup without forced private mode/removal
+nostrc-h8svi	quick_fix	high	-	-	signet/src/nostr_auth.c:209-219 accepts unknown-agent lease; bootstrap JSON interpolation remains
+nostrc-65goc	quick_fix	high	-	-	signet/src/health_server.c:372-379 and bootstrap_server.c:566-574 lack connection bounds
+nostrc-pr0jv	quick_fix	high	-	-	signet/docker-compose.yml:31-35 mounts daemon-writable config containing root-consumed files
+nostrc-505og	quick_fix	high	-	-	signet/src/signetd_main.c:823-852 warns and continues when configured passkey/CTAP service is unavailable
+nostrc-00zw1	quick_fix	high	-	-	signet/src/signet_config.c:207-210 reads PSK with g_file_get_contents; no protected-file validation
+nostrc-6dx4o	quick_fix	high	-	-	signet/src/nip46_server.c:566-591 consumes/binds before deny-list check
+nostrc-p9nyr	quick_fix	high	-	-	libnostr/src/connection.c:1074-1080 accepts ws://; Signet production validation does not require wss
+nostrc-2h11s	quick_fix	high	-	-	signet/src/nip46_server.c:491-495 and replay_cache.c:233-241 mark before auth and evict at capacity
+nostrc-qtpj9.6	quick_fix	high	-	-	fipsd/src/config/node.c and src/node/metrics.c; port observable defaults/counters and update goldens
+nostrc-f12v2.8	high_effort	high	-	ceremony	libfips-core/tests/SETTLE.md; remaining explorer/comparison qualification explicitly unported
+nostrc-qtpj9.5	high_effort	high	-	-	fipsd/src/peer/machine.c still retained; remove only after callers migrate to core
+nostrc-qtpj9.4	high_effort	high	-	-	libfips-core/src/proto/settle; node lifecycle decisions/removal still need integration
+nostrc-qtpj9.3	high_effort	high	-	-	libfips-core/src/proto/settle; redial staging and authenticated adoption require node/dataplane cutover
+nostrc-qtpj9.2	high_effort	high	-	-	fipsd/src/node/handlers/handshake.c still owns handshake admission; integrate settlement plans
+nostrc-qtpj9.1	high_effort	high	-	-	libfips-core/src/proto/settle/table.c exists; fipsd node table/connection ownership remains unwired
+nostrc-qtpj9	high_effort	high	-	-	Children .1-.6 are open; upstream settlement core exists but node integration remains
+nostrc-3ski6	unknown	med	-	-	Issue reports one TSan failure and multiple passes; needs live session/counter capture to distinguish crossing from dataplane loss
+nostrc-esa0j	quick_fix	high	-	-	tests/selection/inventory.json fingerprints disagree with fips-packaging workflow per issue
+nostrc-iv0r9	quick_fix	high	-	-	signet/Dockerfile and Signet CI omit libyaml-dev; issue reports configure failure on unchanged build
+nostrc-u19cz.18	high_effort	high	-	-	libgo/src/netpoll.c; worker-poller ownership redesign needs fairness and cross-platform validation
+nostrc-u19cz	high_effort	high	-	-	Several children remain open, including .10, .12, .13, .18 and .20
+nostrc-gfi8h	high_effort	high	-	-	Children .6 open; B2 transport scope spans multiple backends
+nostrc-f12v2	high_effort	high	-	-	Child .8 remains open for substantial explorer/comparison qualification
+nostrc-f66sr.12	unknown	low	-	-	Reported upstream example gate mismatch; needs upstream ownership/source confirmation to classify actionability
+nostrc-61e1w	duplicate	high	nostrc-dn6i4	-	.beads/issues.jsonl:1670; explicit discovered-from dependency; hypothesis concerns same bloom convergence failure
+nostrc-u19cz.20	high_effort	med	-	-	.beads/issues.jsonl:1681-1684; attempted batching approaches rejected, no safe fix established
+nostrc-u19cz.13	high_effort	high	-	-	.beads/issues.jsonl:1683; reproduced on baseline and candidate, cause unresolved and source-backed profiling needed
+nostrc-u19cz.12	high_effort	med	-	-	.beads/issues.jsonl:1684; prior receive batching attempt rejected; future fix needs new evidence/design
+nostrc-1uyih	high_effort	med	-	-	libgo/src/select.c wall-clock deadline semantics plus dataplane clock batching require cross-component changes
+nostrc-xw26a	quick_fix	high	-	-	fipsd/src/node/handlers/path.c; mutation check identified missing single-path roam wake-fold test
+nostrc-u19cz.10	high_effort	high	-	-	libgo/src/sched.c; scheduler placement policy requires caller ownership plus TSan validation
+nostrc-ov6k4	high_effort	high	-	-	Related but distinct outbound fusion; u19cz.3 only fused inbound and Linux/macOS constraints remain
+nostrc-akn6b	high_effort	high	-	-	Windows worker-side UDP send is disabled; safe IOCP-compatible send and native Windows ARM64 validation needed
+nostrc-gz960	high_effort	high	-	ceremony	No Linux host with real BLE adapter available; four live Mac/Linux and Rust pairings remain
+nostrc-iq1n9	empty_epic	high	-	-	Epic has zero children per slice
+nostrc-gfi8h.6	duplicate	high	nostrc-gz960	-	.beads/issues.jsonl slice shows .6 children closed; gz960 holds the remaining real-hardware BLE acceptance
+nostrc-u19cz.21	stale_superseded	high	-	-	fipsd/docs/perf.md; Darwin condvar experiment removed after measured regression; baseline fallback retained
+nostrc-iq1n9.7	high_effort	med	-	-	FreeBSD/pfSense packaging requires platform integration and installation/startup verification

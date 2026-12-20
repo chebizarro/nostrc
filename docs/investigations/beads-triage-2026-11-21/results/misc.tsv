@@ -1,0 +1,83 @@
+nostrc-etlh8	quick_fix	high	-	-	`test_migration` passes stack-local `&local` to async controller; `gnome/groundhog/tests/app/test_account_backends.c:192-210`
+nostrc-1gqwr	unknown	low	-	-	No current source or commit comparison for the bunker E2E failure; issue identifies branch-specific evidence only.
+nostrc-0cfsg.36.16	high_effort	high	-	ceremony	Nonblocking follow-up remains explicitly unresolved; no delivery acceptance: bead description/notes
+nostrc-0cfsg.36.13	high_effort	high	-	ceremony	MDK producer/runtime parity explicitly remains open; .8.1 remains in progress per bead description/notes
+nostrc-0cfsg.9.1	high_effort	high	-	ceremony	Ordinary Go registration and full evidence still awaiting parent integration; bead notes
+nostrc-rsbu	stale_superseded	high	-	-	Notes report all five findings fixed and final-tip gates passed; `git log`/notes cite `b627150c`
+nostrc-yvh	unknown	med	-	-	Implemented on `marmot-track-b`, but notes require merge and NOSTRDB=ON verification; no current-main proof.
+nostrc-3bt	unknown	low	-	-	No current code or commit evidence in bead description/notes.
+nostrc-4cp	unknown	med	-	-	Scoped code/tests reported complete; targeted configure blocked by stale external pkg-config paths; current target status unverified.
+nostrc-ke20w	quick_fix	high	-	-	`tests/selection/test_signer_credential_scope.py:184` is the reported `read_bytes()` site; traversal must skip directories, not weaken scan.
+nostrc-mt80b	quick_fix	high	-	-	Specific ownership defects documented in `tests/test_subscription_backpressure_long.c:21` and `make_min_filters`; do not duplicate core LSan scope.
+nostrc-25g8a	unknown	med	-	-	Ordinary profile passes; sanitizer-only import mismatch is unresolved and compiler-lowering cause not established.
+nostrc-ccg7l	high_effort	high	-	-	Underlying libadwaita/Pango cleanup is explicitly external and unresolved; bead notes say narrow suppressions only.
+nostrc-oq0x0	unknown	low	-	-	Single emulated signer denial; no native or unchanged-master reproduction is recorded.
+nostrc-azsb3	quick_fix	high	-	-	Concrete callback copy leak stack and test named in description: `test_profile_service_batching.c:51`
+nostrc-q8d07	quick_fix	high	-	-	Concrete scratch allocation leak stack: `storage_ndb.c:1235` / `nostr_ndb_store.c:418`
+nostrc-1own1	quick_fix	high	-	-	Concrete metadata-copy leak stack: `nostr_profile_provider.c:256`; fixture ownership is the stated target.
+nostrc-p21ry	unknown	med	-	-	Native caller identity contract is unresolved; issue itself says reproduce on master before fixing.
+nostrc-cc6ja	unknown	low	-	-	Failure was observed on historical commit `5086a5270`; no current-master check is cited.
+nostrc-rmea8	unknown	med	-	-	Failed trap retained, but subsequent executions pass; owning teardown caller/stack is still missing.
+nostrc-uq44f	duplicate	high	nostrc-mk0ua	-	Same 63 tracked HIG evidence paths left unclassified by selection inventory; candidate bead names that exact guard failure.
+nostrc-299r0	duplicate	high	nostrc-u6v55.31	-	Same affected adapter cannot provision signer_endpoint after broad fixture closure; candidate describes the identical root-profile refusal.
+nostrc-4hv51	duplicate	high	nostrc-klrq8	-	Same signer_endpoint capability refusal on broad macOS core route; candidate is the same legacy broad-gate failure.
+nostrc-x7xgw	quick_fix	high	-	-	`gnome/nostr-homed/src/porthome/nh_porthome_sandbox.c:27` unconditionally includes Linux-only `sys/prctl.h`.
+nostrc-x0p07	duplicate	high	nostrc-tmy84	-	Same three baseline headless LSan leaks; keeper `nostrc-tmy84` also includes core fixture/metrics leak scope.
+nostrc-vezmp	unknown	med	-	-	TSan report is in vendored LMDB; genuine race versus instrumentation visibility remains undetermined.
+nostrc-9aza7	unknown	med	-	-	TSan reports have unresolved distinction between actual lifecycle races and uninstrumented nsync visibility.
+nostrc-tmy84	quick_fix	high	-	-	`tests/test_subscription_backpressure_long.c:21` leaks caller-created parent; `metrics_collector.c:214` snapshot strings leak.
+nostrc-i74zo	quick_fix	med	-	-	Cache-order issue pinpointed at `libjson/CMakeLists.txt:141`; fresh configure cache restores registration.
+nostrc-pbt0n	duplicate	high	nostrc-t1vai	-	Same absent `git2/sys/errors.h`/libgit2 floor issue; candidate states the precise version-contract scope.
+nostrc-88lpp	unknown	low	-	-	Single parallel-load timeout with serial rerun; current fixture/order cause not established.
+nostrc-7ckmr	duplicate	high	nostrc-3hvsw	-	Same disabled-publish `-Werror` failure in `gnome/nostr-seal/src/nseal-publish.c:272-278`; keeper is the concrete original issue.
+nostrc-klrq8	duplicate	high	nostrc-4hv51	-	Same unprovisioned signer_endpoint broad macOS failure; candidate records same adapter refusal.
+nostrc-gyogu	high_effort	high	-	ceremony	Requires real native Linux provisioned-signer execution and cleanup evidence; no product change asserted.
+nostrc-0cfsg.36	high_effort	high	-	ceremony	Nonblocking follow-up parent has multiple open/in-progress children; explicitly unresolved in bead description.
+nostrc-0cfsg.23	high_effort	high	-	ceremony	Unified safe descendant custody remains unresolved; parent records wrapper-only refusal, not full custody.
+nostrc-0cfsg.8	high_effort	high	-	ceremony	Shared sanitizer config and safe MDK lifecycle remain open follow-up; no acceptance claimed in notes.
+nostrc-28b7a	unknown	med	-	-	Closed child `.36.30` addresses a different keyring-unavailable race; it does not establish this SecretService watch mismatch fixed.
+nostrc-wls0w	high_effort	med	-	-	External pinned GLib issue remains open pending upstream/runtime resolution; narrow suppression is only interim.
+nostrc-5jif2	duplicate	high	nostrc-pcgu5	-	Same conversation-view owner-remembered-consent missing-row flake; closed candidate tracks that exact failure.
+nostrc-4k8o0	unknown	med	-	-	One GTK macOS display-link assertion; serial rerun passes, but no current reproduction/root cause.
+nostrc-kgjba	duplicate	med	nostrc-4k8o0	-	Same macOS GTK `gdk_display_link_source_pause` assertion family; likely shared frame lifecycle, though distinct test.
+nostrc-ojtu3	high_effort	med	-	-	Upstream GTK 4.14 has multiple separate cleanup paths; waiting for fixed stock GTK.
+nostrc-3hvsw	quick_fix	high	-	-	Disabled feature stubs at `gnome/nostr-seal/src/nseal-publish.c:272-278` trigger unused-parameter errors.
+nostrc-re6q	duplicate	high	nostrc-1zsi	-	Same remaining GTestDBus migrations and static check; `nostrc-1zsi` is the more complete keeper scope.
+nostrc-hiav	quick_fix	med	-	-	`gh-app-services.c` removes local reaction before backend availability/send result; exact dispatch path described in issue.
+nostrc-ach4	high_effort	high	-	ceremony	Requires manual native microphone permission QA on macOS and Linux sandbox; hardware/host evidence cannot be replaced by unit tests.
+nostrc-h5o3	duplicate	med	nostrc-9xf5	-	Review I3 is a focused requirement within the open W20b UI parent; retain parent as keeper, not a separate duplicate implementation.
+nostrc-l6uf	unknown	med	-	-	Mixes distinct follow-ups (expiry UI, schema copy, notification withdrawal, charter wording); candidate `.59` only matches schema wording.
+nostrc-1zsi	duplicate	high	nostrc-re6q	-	Same migration set; `nostrc-re6q` contains remaining file inventory, static-check scope, and acceptance criteria.
+nostrc-mugt	stale_superseded	high	-	-	Closed issue `nostrc-8o95q` resolved the Windows `gio-unix-2.0` configure failure.
+nostrc-nfwk	quick_fix	high	-	-	Portable executable lookup and macOS E2E path are already implemented; remaining Linux regression test is the small open gap in notes.
+nostrc-ixra	stale_superseded	high	-	-	`fd9aeb7bc` streams rescan hashing; remaining push-path limitation is separate from the stated additive rescan issue.
+nostrc-tlp2	high_effort	med	-	-	REQ resume correctness needs EOSE/cursor boundary design and is explicitly blocked on real WebSocket support.
+nostrc-e4v6	unknown	low	-	-	Closed `nostrc-t44z` is a measurement/probe, not the requested server config change; current server/config state unverified.
+nostrc-fuun	quick_fix	med	-	-	Concrete UID collision and cleanup scope; verify allocator and acceptance-script behavior before fixing.
+nostrc-6r6g	high_effort	high	-	-	Concurrent broker event loop plus transaction/worker limits spans runtime and tests.
+nostrc-vr1u	high_effort	high	-	ceremony	Open-ended telemetry, crash attribution, and long-scroll stress programme.
+nostrc-xmc	stale_superseded	med	-	-	Implementation is committed on `marmot-track-b`; merge and NOSTRDB=ON verification remain, so stale only if merged code is confirmed.
+nostrc-acn	stale_superseded	med	-	-	Implementation is committed on `marmot-track-b`; merge and NOSTRDB=ON verification remain, so stale only if merged code is confirmed.
+nostrc-dn6i4	duplicate	low	nostrc-61e1w	-	`nostrc-61e1w` is a production hypothesis, not the same as this severe-CPU fixture convergence failure; related only.
+nostrc-ykw7q	quick_fix	med	-	-	Test isolation can replace host-global `pgrep` and fixed-tag waiter detection with run-owned receipts.
+nostrc-t4u81	quick_fix	high	-	-	`libnostr/src/simplepool.c:1724` worker selection omits EOSE/CLOSED boundary wakeups.
+nostrc-t1vai	duplicate	high	nostrc-pbt0n	-	Same libgit2 1.7 accepted/1.9 header requirement; `nostrc-pbt0n` is the original blocker.
+nostrc-18uxi	stale_superseded	high	-	-	Root AGENTS now instruct supported tracker workflow; `bd sync` mandate is absent in current `AGENTS.md`.
+nostrc-x6arp	duplicate	med	nostrc-4k8o0	-	Same macOS GTK display-link pause assertion under churn; related test but shared upstream frame-lifecycle failure.
+nostrc-9twl	quick_fix	high	-	-	`tests/test_connection_idle_writable.c:48,123` binds fixed port 48731, confirmed current.
+nostrc-jlri	unknown	low	-	-	Closed candidate addresses a different KeyPackage test; it does not establish this companion-upgrade flake fixed.
+nostrc-y7c5	quick_fix	med	-	-	Media-policy setter exists per description; wire it into Group Info UI and add consent/server copy.
+nostrc-8ave	high_effort	med	-	-	Requires MDK/Blossom interop driver and bidirectional image/clear operations.
+nostrc-b55p	quick_fix	high	-	-	Notes narrow remaining issue to 0x8005 retention only; known component is refused when required.
+nostrc-vbwt	high_effort	med	-	ceremony	Upstream GLib report and eventual exception removal are process work; remaining watcher behavior spans upstream/runtime.
+nostrc-ctks	unknown	low	-	-	Only review reference and two terse low findings; exact affected code/required behavior is missing.
+nostrc-nbtu	unknown	med	-	-	Production warning identified, but issue leaves three incompatible resolution approaches without an owner decision.
+nostrc-1xbk	quick_fix	high	-	-	`tests/integration/nh_syncd_spawn.h` already provides HOME/XDG sandboxing; use it in the named test.
+nostrc-e4wf	high_effort	med	-	-	BUD-02 deletion flow touches UI, CLI guidance, signer authorization, and honest mirror-retention warning.
+nostrc-5loj	quick_fix	high	-	-	`gnome/nostr-homed/src/porthome-fuse/nostr-home-fuse.c:999` uses `fuse_main`; clean signal handling is a bounded lifecycle correction.
+nostrc-bys1	unknown	med	-	-	Closed `nostrc-9yrr` fixes invalid names, not valid-name enrollment mismatch; exact stale state-machine contract unverified.
+nostrc-cr0s	high_effort	high	-	ceremony	Fedora VM/packaging acceptance matrix is unavailable and spans build, install, SELinux, and purge.
+nostrc-tg1	stale_superseded	med	-	-	Implemented on `marmot-track-b`; merge and NOSTRDB=ON verification remain, so current-main fix not confirmed.
+nostrc-laxu	high_effort	med	-	ceremony	Upstream MDK issue report needs minimal repro and upstream filing; local workaround already exists.
+nostrc-0c69	quick_fix	high	-	-	`gnome/nostr-settings/src/ui/nss-page-files.c:227` current stale text; `nostr-share/README.md` documents cleaned formats.
+nostrc-7kaa	high_effort	med	-	-	GTK UI requires publish/upload flow, target reporting, and reuse of `nseal_publish_file`; existing CLI path is in `gnome/nostr-seal/src/main.c:238-258`.

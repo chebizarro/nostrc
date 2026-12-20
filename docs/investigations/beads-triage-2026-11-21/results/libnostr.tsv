@@ -1,0 +1,85 @@
+nostrc-0cfsg.36.28	high_effort	high	-	ceremony	Brief says unresolved nonblocking qualification-contract follow-up; original evidence retained in issue notes
+nostrc-0cfsg.36.5	quick_fix	med	-	-	`tests/runtime/test_provisioned_nip5f.py` bus path failure documented; fixture start needs bounded socket path
+nostrc-kvjq	quick_fix	med	-	-	`libnostr/src/relay.c` per-relay writer lease concern; concrete deadlock interleaving documented
+nostrc-nzvi	high_effort	med	-	-	Multi-surface signer contract, consumers, service activation, tests, fuzzing, and version work
+nostrc-3c7n	stale_superseded	high	-	-	Issue notes say fix landed on `rp-agent-922f5522-fix-greeter-artifact-secret-conf-f823b519`; test green
+nostrc-gaz	unknown	high	-	-	Issue notes say committed on `marmot-track-b`, but NOSTRDB=ON build and merge remain unverified
+nostrc-qxmv5	unknown	high	-	-	Issue notes report same LSan leak on origin/master; source is external libwebsockets/SystemConfiguration
+nostrc-8zr0d	unknown	med	-	-	No source/build evidence here to determine if secp256k1 link-line issue persists
+nostrc-b1am3	unknown	med	-	-	Emulated amd64 timeouts documented; issue itself says product-vs-emulator cause unestablished
+nostrc-29ztk	unknown	med	-	-	TSan races reported in `relay.c:30` and fixture; no current source verification
+nostrc-kts7j	quick_fix	high	-	-	Issue identifies conflicting declarations in `nips/nip01/include/nostr/nip01/nip01.h` and `libnostr/include/nostr-filter.h:352`
+nostrc-y6tyj	quick_fix	high	-	-	`third_party/nostrdb/src/nostrdb.c:643` NULL/0 memcpy path is explicitly reproducible
+nostrc-z6ps9	high_effort	high	-	ceremony	Needs supported relay URL/credential contract before product behavior can be selected
+nostrc-gyxf4	high_effort	med	-	-	Generic pool CLOSED retry policy requires state-aware reconciliation and protocol regression tests
+nostrc-58bop	quick_fix	med	-	-	Two concrete cleanup sites in `signer_ops.c` and `nip49.c`; replace plain wipes with secure wipe
+nostrc-2oxs	duplicate	high	nostrc-hja5	-	Same arbitrary WebSocket subprotocol offer/upgrade behavior and relayd outcome
+nostrc-v1r8	quick_fix	high	-	-	`relay_auth_impl` constructs AUTH event and has `nostr_event_free(event)` cleanup at `relay.c:2216`; inspect send/error paths
+nostrc-5djt	unknown	med	-	-	Failure is specific to linux/amd64 emulation; real x86_64 reproduction is missing
+nostrc-5w2i	stale_superseded	high	-	-	Replaced-connection cleanup described as fixed by closed bead `nostrc-xfjg`
+nostrc-ivo2	duplicate	high	nostrc-e9ou3	-	Same libgo fiber deadline clock-domain mismatch
+nostrc-qp24.77	high_effort	med	-	-	Adds consent-gated NIP-50 relay search, strict admission, and transport tests
+nostrc-qp24.61	high_effort	high	-	-	Four separate preferences/status/storage/identity follow-ups with cross-feature dependencies
+nostrc-qp24.23.1	duplicate	med	nostrc-qp24.57	-	Shared signed-wrap retention-after-settle requirement; 7-day retention is the same work
+nostrc-qp24.10.17	quick_fix	med	-	-	Typed decrypt-failure handling is a scoped signer/inbox error path change with regression
+nostrc-qp24.10.16	high_effort	med	-	-	Requires relay NIP-11 capability retrieval and per-relay backfill limits
+nostrc-qp24.4.10	high_effort	med	-	-	Combines wire reconnect test, state-serial ordering fix, and barrier contract documentation
+nostrc-qp24.43	duplicate	med	nostrc-qp24.10.14	-	Same decision whether recipient-10050 lookup includes account NIP-65 read/write relays
+nostrc-3914	quick_fix	high	-	-	`relay_fail_pending_ok` swaps callback map then iterates old waiters unlocked (`relay.c:301-313`)
+nostrc-qp24.10.8	high_effort	high	-	-	Durable outbox, AUTH-required retry, relay policy, and overlap scheduling are multi-component
+nostrc-gf4j	high_effort	med	-	-	Subscription cancellation/filter ownership contract crosses reconnect, async free, and header API
+nostrc-s9nk	unknown	med	-	-	Issue describes disabled-nostrdb build failures; current option guards/fallback not inspected
+nostrc-zny5	quick_fix	high	-	-	`libnostr/src/utils.c:35-86` still lowercases URL and overwrites only scheme prefix
+nostrc-7xnt	duplicate	high	nostrc-dm6d	-	Same macOS relayd WebSocket tests receive no replies on Homebrew libwebsockets 4.5.8
+nostrc-qp24.4	high_effort	high	-	-	Parent has open children `.10` and `.11`; partial foundations landed, core scope remains
+nostrc-k1ym	duplicate	high	nostrc-ig0z	-	Same `testing/` versus `Testing/` case-sensitive directory omission
+nostrc-9z5w	high_effort	med	-	-	Packaging must choose and deliver an approval UI/CLI plus user-facing grant instructions
+nostrc-lq12	quick_fix	med	-	-	Transport AUTH signing landed; remaining behavior is auth-required publish retry and tests
+nostrc-lyvz	high_effort	med	-	-	NIP-65/NIP-51 discovery and per-kind routing require account cache and publisher integration
+nostrc-h10m	high_effort	high	-	-	Epic retains open `.8` child and three explicitly undelivered milestones in notes
+nostrc-2k5ih	unknown	med	-	-	ASan timeout reproduces on baseline but shared-host contention remains unexcluded
+nostrc-l06o5	quick_fix	high	-	-	`nips/nip5f/src/core/sock_client.c` needs fd>=0 close and overlong-path rejection
+nostrc-2qt68	unknown	med	-	-	Issue gives metrics-enabled TSan report, but current TLS counter cache implementation not checked
+nostrc-igncy	unknown	med	-	-	Issue notes TSan failure implicated GLib test-D-Bus; library hang cause is unconfirmed
+nostrc-0wotw	quick_fix	med	-	-	`Testing/tests/mock_relay_server.c:264,546` has unsynchronized stop flag / polling loop
+nostrc-19sgf	high_effort	med	-	-	Multiple libgo test leaks plus LongAdder alignment UB and CI lane changes
+nostrc-h10m.8	high_effort	high	-	ceremony	Only remaining acceptance is an owner-run 604800-second GNOME session soak
+nostrc-n198x	high_effort	med	-	-	SOCKS5 remote DNS and stream isolation require libnostr transport/proxy architecture change
+nostrc-jvhff	high_effort	med	-	ceremony	Concurrency-audit follow-up spans five residual findings, including policy/review items
+nostrc-jyi3	duplicate	high	nostrc-an3m	-	Same probabilistic NIP-04 CBC tamper test and valid-padding failure mode
+nostrc-7rdm	high_effort	med	-	-	Optional tee federation backend needs async composite commit semantics and stalled-writer test
+nostrc-m3ci	unknown	low	-	-	Flaky sanitizer failure lacks a diagnosed cause or reproduction evidence
+nostrc-l8re	quick_fix	high	-	-	`relay.c:2289` query-events path remains; issue also identifies COUNT send-failure cleanup
+nostrc-b4g8	quick_fix	med	-	-	Reconnect/message-loop handoff race has a narrow hook-driven fix/test proposal
+nostrc-4zyo	quick_fix	med	-	-	`libgo/src/context.c:244` parent pointer lacks reference; direct lifetime fix described
+nostrc-an3m	duplicate	high	nostrc-jyi3	-	Same probabilistic NIP-04 CBC tamper test and valid-padding failure mode
+nostrc-wdlz	duplicate	high	nostrc-qp24.4.11	-	Same same-connection follow-up REQ feature for paging scopes
+nostrc-au80	quick_fix	med	-	-	Issue points to a focused CMake default and committed generated CTest data cleanup
+nostrc-vd2s	high_effort	med	-	-	Four relay-lifetime concerns plus test-hook exposure; requires review and coordinated fixes
+nostrc-f1av	quick_fix	high	-	-	`libnostr/src/event.c:706-805` keeps decoded private key/keypair stack copies without wiping
+nostrc-4v2n	quick_fix	med	-	-	COUNT serializer always emits count object; envelope request/response distinction and tests needed
+nostrc-v624	quick_fix	med	-	-	Feature-flag-dependent MPMC waiter wakeup bug; bounded occupancy/signal fix proposed
+nostrc-ue8f	quick_fix	med	-	-	Closed-reason delivery and EOSE ordering are localized API/dispatch/test changes
+nostrc-7xp1	quick_fix	med	-	-	Jansson `json_object_iter_next` symbol collides with json-glib in mock relay REQ path
+nostrc-qp24.69	high_effort	med	-	-	Adds contact 10002 caching and bounded write-relay lookup sources/background refresh
+nostrc-qp24.10.18	high_effort	med	-	-	Checkpoint policy requires product decision for failed/declined relays plus status exposure
+nostrc-qp24.4.11	duplicate	high	nostrc-wdlz	-	Same same-connection follow-up REQ feature for inbox paging
+nostrc-qp24.10.15	quick_fix	med	-	-	Expose inbox error cause and update status mapping in a narrow API/UI change
+nostrc-jmfq	quick_fix	high	-	-	`libnostr/libnostr.pc.in` omits libnostrgo and static dependency closure
+nostrc-s6tf	quick_fix	high	-	-	`nips/nip44/CMakeLists.txt` does not install core library or pkg-config metadata
+nostrc-dcqz	quick_fix	med	-	-	Issue reports fd 0 close in libwebsockets test plugins; can be fixed/reserved in test harnesses
+nostrc-pw0d	high_effort	high	-	-	Elgy's author pre-check is only partial; per-connection cache/no-federate marker spans relayd and clients
+nostrc-z1my	quick_fix	med	-	-	Outbox supersede/cancel paths need per-event status notification
+nostrc-nfnw	high_effort	med	-	-	ASan baseline has 31 failures; 28 not yet diagnosed and acceptance spans unrelated components
+nostrc-dm6d	duplicate	high	nostrc-7xnt	-	Same macOS relayd WebSocket contract failure on Homebrew libwebsockets 4.5.8
+nostrc-btzb	unknown	med	-	-	Issue says old addressable versions may remain served; end-to-end query assertion not yet run
+nostrc-2v57	high_effort	med	-	-	Four separate dispatcher privacy, invalidation, fallback and UX follow-ups
+nostrc-prqu.17	high_effort	high	-	-	Config now truthfully reports unsupported; enforcement depends on missing nostrdb delete API
+nostrc-tumh	duplicate	high	nostrc-hd8u	-	Remaining Firefox portal failure is tracked by `nostrc-hd8u`; native browsers already verified
+nostrc-037i	high_effort	med	-	-	Requires a new opt-in enrollment policy, account mapping, and security constraints
+nostrc-8rxk	high_effort	med	-	-	Retention/eviction policy needs a delete primitive and design/implementation
+nostrc-mlsw	quick_fix	med	-	-	Issue identifies missing context/error frees in two libgo tests
+nostrc-1b4j	high_effort	med	-	-	Requires NIP-51 list parse/build API plus relay URL normalization and tests
+nostrc-iheg	quick_fix	high	-	-	README statement is outdated; signer-grants.ini replaces signer-acl.ini
+nostrc-tfgp	high_effort	med	-	-	Extract shared parsers while preserving distinct caller policy across two components
+nostrc-a5fr	stale_superseded	high	-	-	Issue says unsupported Epiphany behavior is documented in browser-extension/nip07/README.md

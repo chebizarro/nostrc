@@ -1,0 +1,55 @@
+nostrc-bzm4m	duplicate	high	nostrc-tyful	-	bd show: same CI repair scope and shared hosted receipts
+nostrc-tyful	duplicate	high	nostrc-bzm4m	-	bd show: same CI repair scope and shared root-cause notes
+nostrc-c50rn	quick_fix	med	-	-	apps/grotto/packaging/debian/control:49,51 has Replaces/Breaks, but package/version boundary needs checking
+nostrc-lyyxc	unknown	low	-	-	Needs release-artifact verification; description cites alpha1 package behavior, no current artifact evidence
+nostrc-u6v55.76	quick_fix	med	-	-	packaging/debian-desktop/control:67 ships grotto; RPM/Arch Groundhog packaging also names grotto
+nostrc-u6v55.23	high_effort	high	-	ceremony	Design doc, owner sign-off and smoke-host proof required; children W1–W6 closed
+nostrc-0cfsg.36.24	high_effort	high	-	ceremony	Explicitly unresolved nonblocking sanitizer follow-up; 58 recorded failures
+nostrc-0cfsg.36.21	high_effort	high	-	ceremony	Explicitly unresolved Xvfb displayfd/custody follow-up; prior run failed before room-flow
+nostrc-0cfsg.36.20	high_effort	high	-	ceremony	Explicitly unresolved freshness/audit follow-up; retained as nonblocking work
+nostrc-u6v55.14.1	high_effort	high	-	ceremony	Installed multi-platform GNOME/accessibility acceptance remains NOT RUN
+nostrc-9n2n9	high_effort	high	-	ceremony	Code workaround and tests landed; authenticated Launchpad/SRU filing is still outstanding
+nostrc-u6v55	high_effort	high	-	-	Open epic with numerous open children, including .76 and .82
+nostrc-boq9.4	quick_fix	low	-	-	Concrete UI issue, but current reaction rendering/affordance not verified
+nostrc-boq9	high_effort	high	-	-	Epic has open children .4, .8, .3 and .2
+nostrc-mevv	high_effort	high	-	-	Caller identity/trust model spans sandbox, relocation, D-Bus and packaging
+nostrc-h3kh	high_effort	high	-	-	AppImage is explicitly on hold pending nostrc-mevv; future bundling still required
+nostrc-ymq9s	unknown	med	-	-	Failure is documented, but no master baseline or established cause
+nostrc-hmrgk	unknown	med	-	-	Several diagnostic assertions; no master baseline or established attribution
+nostrc-94uuo	unknown	med	-	-	One TSan failure and one pass; persistence lifecycle cause remains unestablished
+nostrc-lnp34	duplicate	high	nostrc-4nas9	-	Same GLib get_tmp_file race in load_transport; 4nas9 is cited as the matching closed issue
+nostrc-u6v55.82	high_effort	high	-	ceremony	Snap Store account, owner decisions/listings and publishing credentials
+nostrc-u6v55.77	quick_fix	high	-	-	apps/grotto/packaging/debian/control:43 depends on panels; release workflow must attach panels packages
+nostrc-59b45	duplicate	high	nostrc-4nas9	-	Same GLib get_tmp_file race and call stack as cited closed issue
+nostrc-u6v55.44	quick_fix	med	-	-	Specific dialog sizing/layout adjustment in approval-dialog.blp and approval_dialog.c
+nostrc-u6v55.42	quick_fix	med	-	-	Specific no-password no-op; lock-screen.c:136 identifies condition and UI entrypoints
+nostrc-u6v55.38	quick_fix	med	-	-	Specific label change in apps/grotto/src/ui/approval_dialog.c
+nostrc-qdgge	duplicate	high	nostrc-u6v55.32	-	bd show: related issue and both describe same arm64 profile smoke-host failure
+nostrc-u6v55.32	duplicate	high	nostrc-qdgge	-	bd show: reciprocal relation and same profile smoke-host failure on clean master
+nostrc-u6v55.31	unknown	med	-	-	Adapter refuses fixture closure; cause/model fix needs investigation
+nostrc-rjp1z	unknown	med	-	-	Native Quartz crash reproduced; lifetime/layout cause not established
+nostrc-lu34t	quick_fix	med	-	-	scripts/test_selection.py release_plan parser is identified; three publication tests named
+nostrc-u6v55.28	high_effort	high	-	-	Package build identity and strict runtime dependency span Debian/RPM and CI
+nostrc-u6v55.25	quick_fix	med	-	-	Affected selector omits extension CTests; standalone results show checks to enroll
+nostrc-7pp6g	high_effort	med	-	ceremony	Remaining LSan cases need ownership triage; cited .14.3 is not the same repair
+nostrc-u6v55.21	unknown	med	-	-	CLI bus warning is observed, but cause and current behavior need reproducing
+nostrc-2ig3s	high_effort	high	-	-	Windows requires an in-process signer host, caller model and fail-closed lifecycle
+nostrc-ydtdf	high_effort	med	-	ceremony	Third-party cache attribution documented; narrow exception/revisit work remains
+nostrc-u6v55.15	high_effort	high	-	ceremony	Requires owner policy, upgrade-path design and distro install testing
+nostrc-u6v55.7.1	high_effort	high	-	ceremony	Physical camera and installed native-unit acceptance explicitly NOT RUN
+nostrc-u6v55.13.1	high_effort	high	-	ceremony	Live GNOME Shell 46/50 acceptance remains NOT RUN; deployment bead is not equivalent
+nostrc-u6v55.9.1	high_effort	high	-	ceremony	Stock GNOME 24.04 first-request acceptance NOT RUN; .14.1 is broader, not identical
+nostrc-ew9qv	high_effort	high	-	ceremony	Review coverage spans real transports, identity switching, export races and crypto logging
+nostrc-boq9.8	stale_superseded	high	-	-	Commit ca9ae1b82 explicitly fixes keyring prompt timeout; icon issue is separately described
+nostrc-boq9.3	unknown	low	-	-	Candidate .6 concerns outer padding; this bead describes spacing between message groups
+nostrc-boq9.2	quick_fix	low	-	-	Concrete button styling request; current widget not verified
+nostrc-1ll3e	quick_fix	high	-	-	scripts/grotto-tsan-runtime.sh and exact clang failure are specified for correction
+nostrc-u6v55.83	high_effort	high	-	ceremony	Submission/hosting choice, ownership verification and store quality process
+nostrc-u6v55.78	quick_fix	high	-	-	apps/grotto/packaging/macos/create-dmg.sh:56 still sets DMG_NAME=GnostrSigner
+nostrc-u6v55.68	unknown	med	-	-	Fixture evidence identifies modal focus symptom, but producer/teardown cause remains unknown
+nostrc-u6v55.45	quick_fix	med	-	-	Specific row subtitle change in apps/grotto/src/ui/page-settings.c
+nostrc-u6v55.43	quick_fix	med	-	-	Specific onboarding action labels in onboarding-assistant.c and .blp
+nostrc-u6v55.41	quick_fix	high	-	-	Target is apps/grotto/src/ui/page-settings.c:195
+nostrc-u6v55.40	quick_fix	med	-	-	Specific caption relocation in gnome/grotto-panels/src/grotto-identity-panel.c
+nostrc-u6v55.39	quick_fix	med	-	-	Specific redundant row removal in apps/grotto/data/ui/page-settings.blp
+nostrc-xbdqf	unknown	med	-	-	Observed width warning is version-specific; needs reproduction/strategy without private-widget workaround

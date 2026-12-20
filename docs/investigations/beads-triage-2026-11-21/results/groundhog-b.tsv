@@ -1,0 +1,72 @@
+nostrc-hexf	stale_superseded	high	-	-	notes cite 5b184066: staged-clone producer fix and regression test
+nostrc-wafb	unknown	med	-	-	Related to nostrc-zbmb, but add/group capability checks differ; same-work evidence unavailable
+nostrc-3hzu	quick_fix	med	-	-	src/mls/mls_group.c leaf_node_validate and src/mls/mls_tree.c mls_leaf_node_verify_signature exist
+nostrc-11r1	quick_fix	med	-	-	Description identifies missing mismatch rejection in process_commit_impl; verify exact current branch before implementation
+nostrc-x055	high_effort	high	-	-	nostrc-cpwf/e4514f10 covers relay-cap backfill; incomplete-history UI and on-demand paging remain
+nostrc-73su	unknown	low	-	-	Need inspect .github/workflows/groundhog-ci.yml build targets
+nostrc-jh6r	unknown	low	-	-	Need verify current contact-directory cache API and conversation-view wiring
+nostrc-5qkm	quick_fix	med	-	-	Description identifies manual retry ordering bug in gh_outbox_retry/msg_eval; no current-code check
+nostrc-98se	unknown	med	-	-	nostrc-qp24.74 concerns conversation actions; notification withdrawal is a distinct behavior
+nostrc-it0y	quick_fix	med	-	-	Need inspect onboarding background-delivery choice and preference setter
+nostrc-qp24.58	quick_fix	med	-	-	Three bounded UI/string changes named: main.c, gh-account-controller, G12 view
+nostrc-qp24.54	duplicate	high	nostrc-dk75	-	Same MLS plaintext-retention/privacy purge concern; dk75 is the prior N2 fix
+nostrc-qp24.53	unknown	low	-	-	Need inspect test bus harness and macOS crash-lifecycle ownership
+nostrc-qp24.10.13	quick_fix	med	-	-	Shared-bus fix succeeded for test_dm_send; account-controller current fixture setup unverified
+nostrc-qp24.10.7	unknown	low	-	-	Need inspect discovery completion/error behavior and expected bound semantics
+nostrc-qp24.12.2	high_effort	med	-	ceremony	Multiple unresolved NIP-29 model, timeline, policy, and build integration decisions
+nostrc-qp24.8.2	high_effort	high	-	ceremony	a39f470f fixed resource crash; macOS GUI smoke and installed GNOME acceptance remain distinct
+nostrc-qp24.13	high_effort	high	-	ceremony	W20 commits cover service implementation; two-device and third-party interop acceptance remains open
+nostrc-qp24.12	high_effort	high	-	ceremony	Child .12.1 closed, .12.2 in_progress; NIP-29 transport/admin remains incomplete
+nostrc-qp24.11	high_effort	high	-	ceremony	Acceptance requires attachment security tests, hosted CI, peer interop, and review
+nostrc-qp24.10	high_effort	high	-	ceremony	Several children remain open; broad NIP-17 transport/conversation lifecycle scope
+nostrc-qp24.9	high_effort	high	-	ceremony	Notes identify Handler2/URI, background service, signer execution, relay lists and GUI proof as open
+nostrc-qp24.8	high_effort	high	-	ceremony	Notes identify GNOME accessibility/RTL/high-contrast and side-by-side acceptance as open
+nostrc-qp24.7	high_effort	high	-	ceremony	W19 branch implementation noted; review/follow-ups and landing evidence remain
+nostrc-qp24.6	high_effort	high	-	-	Additive GObject APIs and two-client flows remain a multi-component implementation
+nostrc-qp24.5	high_effort	med	-	-	Children closed, but notes explicitly say producer remains OFF and commit path/interop incomplete
+nostrc-qp24.1	high_effort	high	-	ceremony	Compatibility contract and evidence matrix remain unresolved process work
+nostrc-qp24	high_effort	high	-	ceremony	Many children still open/in_progress; active Groundhog implementation epic
+nostrc-e5jar	unknown	low	-	-	Needs reproduction/root-cause evidence for waveform race versus audio-service isolation
+nostrc-etx6n	unknown	low	-	-	One omnibus timeout and isolated pass; cause remains unclassified
+nostrc-fgfrt	duplicate	high	nostrc-88o80	-	Same private accessibility-bus isolation issue; 88o80 is the prior hosted GUI sanitizer issue
+nostrc-ipvlh	quick_fix	med	-	-	Description reproduces same About nprofile-DM assertion on branch and master
+nostrc-090as	high_effort	med	-	-	Requires transport-neutral session or libsoup-backed NostrRelay integration
+nostrc-xlcfc	duplicate	high	nostrc-i93e	-	Same skipped-frame warning in groundhog-about-gui under parallel macOS CTest
+nostrc-gsj76	quick_fix	med	-	-	Concrete RPM metadata mismatch: spec Version 0.12.0 vs upstream_version 0.12.1-alpha8
+nostrc-6mr7y	quick_fix	med	-	-	Concrete setting transition behavior described; current fetch retry path not verified
+nostrc-k4p14.10	high_effort	med	-	-	NIP-82 install/update handoff spans dispatcher and Groundhog; design reference §4.4
+nostrc-27hpk	high_effort	med	-	ceremony	Two-instance poll acceptance across three transports remains an integration/acceptance flow
+nostrc-fxcx	unknown	low	-	-	Repeat evidence conflicts (one reproduced, 10 reruns passed); cause/current status unknown
+nostrc-mmko	quick_fix	med	-	-	Specific replay-speed completion race; current test barrier implementation unverified
+nostrc-i93e	quick_fix	high	-	-	Same issue remains in xlcfc; related issue is duplicate, not keeper evidence
+nostrc-1sxx	duplicate	high	nostrc-wruj	-	Same two-instance startup timeout/readiness problem under load
+nostrc-ne1e	duplicate	high	nostrc-xry58.12	-	Same cross-transport NIP-88 poll rendering/support scope
+nostrc-69r0	unknown	low	-	-	Retrying refused NIP-09 deletions is an optional policy; current retry/retirement behavior needs verification
+nostrc-as6q	unknown	med	-	-	Related to dk75 but metadata-retention requirement differs from plaintext purge; no duplicate
+nostrc-3wme	unknown	low	-	-	Needs verify current conflict notification behavior and persistence model
+nostrc-qeyg	high_effort	med	-	-	Requires MDK parser/validator dependency or parity implementation and received-tag validation
+nostrc-bw6z	unknown	low	-	-	Load-only timeout; source wait and reproducibility evidence needed before sizing fix
+nostrc-7e0k	high_effort	med	-	-	Optimization requires measurement and changes to retained-state decoding/caching
+nostrc-sqb2	quick_fix	high	-	-	test_adopted_commits.c:1822 uses wall-clock ratio; replace with non-flaky work/absolute bound
+nostrc-8gbp	unknown	med	-	-	Needs verify whether libmarmot exposes deferred-commit committer attribution after clear
+nostrc-2vxb	unknown	med	-	-	Requires MLS ordering/refusal API behavior check; proposed public-result comparison unverified
+nostrc-k6oh	duplicate	high	nostrc-0b99	-	Same 0x8006 required_member_roles invariant discrepancy with MDK
+nostrc-tba2	duplicate	med	nostrc-qp24.5.1.3	-	Related adopted-Commit handling, but this bead lists additional proposal/GCE/disband cases; candidate may not cover all
+nostrc-izss	quick_fix	med	-	-	Specific duplicate-Welcome lifecycle path; producer currently only uses last-resort key packages
+nostrc-9c06	duplicate	high	nostrc-vmcd	-	Same exact pending KeyPackage republish-on-retry behavior
+nostrc-s9fi	quick_fix	med	-	-	src/mls/mls_crypto.c:85-118 identified as leaving HKDF blocks on stack
+nostrc-puw1	quick_fix	high	-	-	gh_attachment_ui_offer_file at src/app/gh-attachment-ui.c:522; mls-media has the stated guard pattern
+nostrc-rh29	unknown	med	-	-	Needs confirm supported Commit wire forms and whether digest can use authenticated-content bytes
+nostrc-2ymd	quick_fix	med	-	-	Concrete missing mls_group_removed entry in MLS_STATE_SCOPE and test known-label list
+nostrc-b25u	high_effort	med	-	-	Notes confirm departure toast exists; durable timeline row requires general local-event storage
+nostrc-1z8n	quick_fix	med	-	-	Two-step admin step-down then SelfRemove flow is concrete; service path and test remain
+nostrc-jcxn	unknown	low	-	-	One ASAN parallel timeout, isolated pass; delayed relay/state dependency not identified
+nostrc-o208	unknown	med	-	-	Conditional support only if peers still emit v1; demand/interop evidence is missing
+nostrc-qfer	duplicate	high	nostrc-2lrz	-	Upstream MDK non-retry behavior is the same issue already addressed/reported in 2lrz
+nostrc-x215	unknown	med	-	-	Related to g5zw but different layer: MarmotGroup drops legacy image-key version; verify current group data API
+nostrc-lkn7	unknown	low	-	-	Review-nit bundle requires check against current W23 harness/source before calling stale
+nostrc-ho1z	quick_fix	med	-	-	Welcome preview omits ratchet-tree validation; accept path currently detects failure later
+nostrc-yaa1	stale_superseded	high	-	-	Description states multi-device is non-normative/out of scope; revisit only if spec becomes normative
+nostrc-lvdp	high_effort	med	-	-	Removal witness/remaining-member signal requires protocol design and broader convergence semantics
+nostrc-jjyz	quick_fix	med	-	-	Concrete duplicate-storage gap after seen-set eviction; needs stored-ID dedupe across relays
+nostrc-f7s7	high_effort	med	-	-	Holding silent subscribed relays delays flush; requires latency/ordering policy decision

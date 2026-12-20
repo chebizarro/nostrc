@@ -1,0 +1,22 @@
+nostrc-nsgkv	unknown	med	-	-	Notes report Arch and Ubuntu fuzz unfinished; Dependency gate still waits on sibling jobs.
+nostrc-ca2xy	stale_superseded	high	-	-	Notes report Windows configure/build/bundle/NSIS and artifact uploads passed; final regression commit db09919ac pushed.
+nostrc-v04jd.7	high_effort	high	-	-	nostrc-v04jd.7: shared-vault vectors span sealing, CBOR, event, grant, fold and padding fixtures.
+nostrc-v04jd.1	high_effort	high	-	ceremony	docs/designs/shared-vault-interop-alignment.md §2 A1: release gate requires upstream declaration/outreach; code change alone insufficient.
+nostrc-v04jd	high_effort	high	-	-	nostrc-v04jd: children .7 and .1 remain open; epic is not empty.
+nostrc-0cfsg.36.29	high_effort	high	-	ceremony	Issue explicitly retains unresolved qualification mismatch as nonblocking follow-up; acceptance requires future separately scoped repair.
+nostrc-0cfsg.8.1	duplicate	med	nostrc-0cfsg.36.13	-	nostrc-0cfsg.36.13: same original-MDK producer/runtime parity work; .8.1 preserves narrower selector/input ownership details.
+nostrc-mk0ua	duplicate	high	nostrc-uq44f	-	nostrc-uq44f: same HIG walkthrough evidence remains unclassified in selection inventory.
+nostrc-yao6d	stale_superseded	med	-	-	nostrc-0cfsg.41 closed; notes label this historical accounting gap a nonblocking follow-up, not a delivery blocker.
+nostrc-0cfsg.11.1	high_effort	high	-	ceremony	Issue says hosted H1/H2/H3 are untested; bounded local probe does not establish hosted cause.
+nostrc-0cfsg.11	high_effort	high	-	ceremony	nostrc-0cfsg.11.1 remains in progress; notes say hosted proof is pending and guard must remain unchanged.
+nostrc-jjqw	quick_fix	med	-	-	Issue identifies concrete EOSE/event drain race in nostr-gobject/src/nostr_pool.c and simple_pool consumers; no same-work evidence for closed candidate.
+nostrc-qp24.52	high_effort	high	-	-	Issue requires packaging/runtime SQLCipher linkage proof across Flatpak and distro packages.
+nostrc-qp24.15	empty_epic	high	-	ceremony	nostrc-qp24.15.1 and .2 are both closed; no open child remains.
+nostrc-ix3n	high_effort	high	-	-	gnome/nostr-homed/src/porthome-syncd/nh_syncd_ignore.c:34-51 static policy lacks the listed cache/runtime exclusions.
+nostrc-p4bcf	quick_fix	high	-	-	tests/selection/test_release_plan.py stale 24-count assertion is a focused test-only correction.
+nostrc-xjy9p	duplicate	high	nostrc-3szdg	-	scripts/pre-push:20-23 rejects empty ref input; 3szdg describes same no-op push refusal.
+nostrc-3szdg	duplicate	high	nostrc-xjy9p	-	scripts/pre-push:20-23 rejects empty ref input; xjy9p describes same no-op push refusal.
+nostrc-i4tq	high_effort	med	-	-	Description lists four separate low-severity hook/runtime findings; source evidence and acceptance are not supplied.
+nostrc-qp24.51	unknown	med	-	-	Deferred search design; no shipped message-search surface or schema migration target established by this issue.
+nostrc-v04jd.6	unknown	low	-	-	Issue marks import optional/deferred; no current user commitment or implementation target supplied.
+nostrc-9ymkz	high_effort	med	-	-	Description labels future backup/mirror workflow and requires GRASP capability checks, publication handling and fixtures.

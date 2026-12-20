@@ -1,0 +1,73 @@
+nostrc-l3n7	quick_fix	med	-	-	Concrete backfill ordering/ratchet gap; source and current behavior need verification.
+nostrc-0kav	duplicate	high	nostrc-nzof	-	bd nostrc-nzof is the same work and blocks this bead.
+nostrc-c7tk	stale_superseded	high	-	-	`gh_mls_group_dup_ordered_admins()` remains defined in `gh-mls-invitee.c:219`; closed keeper nostrc-z3dl claims the accessor was added.
+nostrc-g3xt	quick_fix	med	-	-	Specific asynchronous dialog lookup race in `tests/ui/test_requests.c:734`.
+nostrc-z226	duplicate	med	nostrc-xdg9	-	nostrc-xdg9 includes the same relay-wire port-reuse failure plus a second onboarding race.
+nostrc-13q5	quick_fix	med	-	-	Specific network-flap error/cancellation handling in GhMlsService; verify against current implementation.
+nostrc-8i0b	quick_fix	med	-	-	Specific inner-event timestamp bound requested; verify existing constructor.
+nostrc-374t	quick_fix	med	-	-	Specific missing account/running guard in `welcome_sink` (`gh-mls-service.c:6563`).
+nostrc-ljtd	quick_fix	med	-	-	Specific pending-waiter completion gap in Commit round; verify current `round_start()`.
+nostrc-8syq	quick_fix	med	-	-	Specific KeyPackage republish behavior on own relay-list changes.
+nostrc-pdn5	stale_superseded	high	-	-	Non-blocking libmarmot W20 review note; review final pass `4f63161c`.
+nostrc-4cg9	high_effort	med	-	-	Multiple NIP-29 wait/quit/comment fixes across service and tests.
+nostrc-lsb4	quick_fix	med	-	-	Test race has a concrete event-driven remedy in `tests/net/test_relay_soup.c:929`.
+nostrc-dqhq	quick_fix	med	-	-	Test asserts server hit count before server increments it; concrete race described at `tests/net/test_tls_resumption.c:591`.
+nostrc-v7cp	high_effort	med	-	-	Exporter-secret retention requires transactional cleanup and regression coverage in libmarmot.
+nostrc-r0hs	quick_fix	med	-	-	False-positive checks a 4-byte marker in ciphertext; narrow test fix at `tests/media/test_blossom.c:394`.
+nostrc-d13t	high_effort	med	-	-	Global dedupe issue remains distinct from Groundhog's group-keyed seen set; affects libmarmot and conversation store.
+nostrc-dxb9	high_effort	med	-	-	Public config semantics plus fixed-size MLS ratchet cache; issue notes possible API behavior/version implications.
+nostrc-q3tj	unknown	low	-	ceremony	Spec question whether receivers should reject account-key-signed kind:445; policy decision needed.
+nostrc-qc4s	unknown	low	-	ceremony	Review note only (“W18 non-blocking #3”); missing finding details and target.
+nostrc-fttx	quick_fix	med	-	-	Specific misleading upload-server/account-signing copy; verify current attachment sheet strings.
+nostrc-f3vx	high_effort	med	-	ceremony	Real dialog/portal CI and Orca qualification require broader test environment and manual accessibility evidence.
+nostrc-f83m	high_effort	med	-	-	Byte progress spans network, media transfer model and two UI surfaces.
+nostrc-0vvc	high_effort	med	-	-	IPv6 special-purpose classification and IANA range policy need broader networking review.
+nostrc-jly7	quick_fix	med	-	-	Specific missing destroy notify on queued signal idle; target remains a libmarmot GObject lifecycle fix.
+nostrc-4nur	quick_fix	med	-	-	Specific onboarding copy/build-capability mismatch; related `nostrc-6v0i` did not change onboarding.
+nostrc-xgko	quick_fix	med	-	-	Specific Commit authorization classification by proposal type; verify current `marmot_commit_authorize()`.
+nostrc-qp24.90	duplicate	high	nostrc-pphoc	-	Closed nostrc-pphoc covers the same Adw 1.5 early-close behavior.
+nostrc-532h	high_effort	med	-	-	Independent-client fixtures and two-way interop involve external client evidence.
+nostrc-3y2j	quick_fix	med	-	-	Static privacy check is a bounded script/test addition; runtime download gating already exists.
+nostrc-1db0	duplicate	med	nostrc-2um6	-	Related standalone proposals, but the keeper title includes SelfRemove; verify whether it covers the proposal store and result behavior.
+nostrc-k3pb	unknown	low	-	-	Several W16 review nits bundled together; need current-state checks for each to decide whether any remain.
+nostrc-jpwe	quick_fix	med	-	-	Specific onboarding Tor-unreachable explanation; the note says the adjacent privacy copy fix did not cover it.
+nostrc-81ad	quick_fix	med	-	-	Specific reconnect-backoff reset on WebSocket upgrade; verify current `on_ws_connected`.
+nostrc-avj7	quick_fix	med	-	-	Join reference parser/dialog exist; missing URI activation routing is a bounded UI wiring change.
+nostrc-i1sk	high_effort	med	-	-	Requires a relay role-policy source/spec and NIP-11 capability mapping.
+nostrc-2lpm	quick_fix	med	-	-	Concrete store/load draft behavior change for NIP-29 conversations.
+nostrc-ficd	quick_fix	med	-	-	Concrete missing message context-menu action; existing service delete and group gate are described.
+nostrc-7a5x	high_effort	med	-	-	Stable purpose-based isolation labels span multiple relay scopes and tests.
+nostrc-hk4s	quick_fix	med	-	-	Specific missing visible refusal state in relay lists; dispatcher already rejects the connections.
+nostrc-253z	high_effort	med	-	-	System-proxy relay transport changes networking backend and preference/schema copy.
+nostrc-y3iy	quick_fix	med	-	-	Specific UpdatePath leaf extension/capability preservation; verify current `generate_update_path`.
+nostrc-nh0r	high_effort	med	-	-	Several independent RFC 9420 validity rules require staged-state rejection and tests.
+nostrc-uosv	quick_fix	med	-	-	Related to block behavior but not the same feature: this is group-request unblock copy, not per-contact block semantics.
+nostrc-lf9d	high_effort	med	-	ceremony	GUI-driven privacy test and per-connection protocol assertions require broader test wiring.
+nostrc-xdg9	duplicate	high	nostrc-z226	-	Contains same relay-wire port-reuse race; both cite `tests/relay/wire-relay.h:561`.
+nostrc-qp24.73	high_effort	med	-	-	Per-contact blocking changes admission and notification behavior across multi-party rooms.
+nostrc-bhmu	high_effort	med	-	-	Contains two residual items: forget ordering test and quit-during-forget lifecycle behavior.
+nostrc-xn4b	quick_fix	med	-	-	Distinct from nostrc-87vq’s paging/focus fixes: reply-implies-read may mark unloaded history read.
+nostrc-nas8	duplicate	high	nostrc-qp24.92	-	Closed keeper covers the same asynchronous signer-status assertion race.
+nostrc-m5hs	quick_fix	med	-	-	Specific notification escaping/backend rendering question; bounded copy/render behavior change.
+nostrc-sei9	stale_superseded	med	-	-	Local image is explicitly described as stale; derived `local/groundhog-ci:24.04-g15` was used instead.
+nostrc-9ik4	unknown	low	-	-	Requires reproducer confirming invalid UTF-8 can pass libnostr parsing; otherwise premise is unresolved.
+nostrc-5ztr	unknown	low	-	-	Related parallel-test flake, but candidate nostrc-qp24.8.5 describes different tests and a different failure.
+nostrc-hwaz	unknown	low	-	-	Candidate nostrc-qp24.10.13 is a different GTestDBus/fd failure; this bead reports a specific libsecret test timeout.
+nostrc-d6tg	high_effort	med	-	-	Reusable storage-contract suite spans libmarmot and Groundhog backend tests.
+nostrc-post	duplicate	high	nostrc-ic36	-	Closed keeper covers orphaned GTestDBus daemons after assertion abort.
+nostrc-ugrz	stale_superseded	high	-	-	The cited staged-clone leak was fixed by commit `7f99ca5f`; current remaining leaks are not established here.
+nostrc-idll	high_effort	med	-	-	Serializer and committer API work spans by-reference proposal support; parent `nostrc-qp24.5`.
+nostrc-xdji	quick_fix	med	-	-	Specific CMake pkg-config metadata mismatch; Meson template already has the relevant dependency declarations.
+nostrc-odyg	high_effort	med	-	-	Spec changes affect shared NIP-29 merge helpers and public `nostr_group_t` layout.
+nostrc-qp24.8.1	stale_superseded	high	-	-	Notes state absorbed by `nostrc-qp24.31`; focus guard and tests are already described as implemented.
+nostrc-i7kv	high_effort	med	-	-	Multiple independent adopted-profile follow-ups, including engine support and external MDK interop.
+nostrc-z1dq	quick_fix	med	-	-	Specific held-message witness accounting inefficiency in `marmot_commit_branch_decrypt`.
+nostrc-sya1	quick_fix	med	-	-	Specific missing `messages_in_epochs` implementation in nostrdb storage backend.
+nostrc-yrdm	high_effort	med	-	-	Best-effort blob cleanup spans resealed sends, group image failures, and picture removal.
+nostrc-ish9	high_effort	med	-	-	Several-file/caption sending changes composer, attachment sheet and MLS send API.
+nostrc-g5zw	duplicate	med	nostrc-x215	-	Related but different: keeper tracks image-key version metadata; this bead asks for legacy image decrypt/display support.
+nostrc-d19g	unknown	low	-	-	Issue says cleanup only when permanent group-removal path exists; current removal path is not established.
+nostrc-xyi1	quick_fix	med	-	ceremony	Documentation-only choice on KeyPackage delivery to the own 10050 inbox.
+nostrc-b0hm	high_effort	med	-	ceremony	Charter correction is separate from stable purpose-based isolation labels; not a duplicate of nostrc-7a5x.
+nostrc-ei4y	unknown	low	-	-	Requires a product decision balancing local cache display against “decode only on tap” charter.
+nostrc-idz0	high_effort	med	-	-	Bundles shortcut, icon, and Tor-status behavior across UI, accessibility and networking.

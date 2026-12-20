@@ -1,0 +1,202 @@
+# Quick-win lanes (2026-11-21)
+
+Each lane implements the beads listed for it. Triage evidence is a starting hint, not proof; read the bead with `bd --readonly show <id>` (or retry if the tracker is busy) and verify against the current code.
+
+
+## Lane `groundhog` (46 beads)
+
+- `nostrc-etlh8` P1 [high] Account backend migration fixture outlives stack-backed list source — _triage:_ `test_migration` passes stack-local `&local` to async controller; `gnome/groundhog/tests/app/test_account_backends.c:192-210`
+- `nostrc-fi7v8` P1 [high] Groundhog .deb shares its package name with Ubuntu's groundhog game — _triage:_ packaging/debian-desktop/control is named as the collision site; Ubuntu package/version conflict is described.
+- `nostrc-u6v55.76` P1 [med] Groundhog's desktop packaging ships a 'grotto' package at Groundhog's version, shadowing real Grotto releases — _triage:_ packaging/debian-desktop/control:67 ships grotto; RPM/Arch Groundhog packaging also names grotto
+- `nostrc-boq9.4` P1 [low] Groundhog: reactions are hard to discover, always flush left, and the chips have too much horizontal padding — _triage:_ Concrete UI issue, but current reaction rendering/affordance not verified
+- `nostrc-2hpem` P2 [high] Groundhog Linux CI helper still disables required nostr-gtk — _triage:_ scripts/groundhog-linux-ci.sh:41 is identified as the bad flag; narrow invocation correction.
+- `nostrc-fdkrw` P2 [med] Groundhog drops NIP-29 groups with mixed-case IDs — _triage:_ gnome/groundhog/src/app/gh-message.c:529 contains the restrictive lowercase-only group-ID validation.
+- `nostrc-8xfib.8` P2 [med] Groundhog: Repost/Quote buttons missing for reposts resolved from embedded original — _triage:_ Description identifies a specific condition excluding verified embedded originals; no fix evidence.
+- `nostrc-8xfib.7` P2 [high] Groundhog reference card: can_fetch ignores offline mode — _triage:_ gnome/groundhog/src/ui/gh-public-note-ui.c:429-434 checks writable store only; offline state is not checked.
+- `nostrc-boq9.2` P2 [low] Groundhog: 'go to end' button in the message view is too wide with a left-aligned chevron — _triage:_ Concrete button styling request; current widget not verified
+- `nostrc-hiav` P2 [med] Do not remove local reaction until deletion is durably queued — _triage:_ `gh-app-services.c` removes local reaction before backend availability/send result; exact dispatch path described in issue.
+- `nostrc-0wyu` P2 [med] groundhog-e2e-dm flakes: send_stack_select finds no conversation (about 10-15%) — _triage:_ Issue isolates likely missing wait for conversation model population in test harness.
+- `nostrc-e35r` P2 [med] Groundhog GhNetHttp: a connection reset or broken pipe is reported as 'The network setting changed before the server answered' — _triage:_ Description identifies mode_changed flag as discriminator for user-facing network error text.
+- `nostrc-nzek` P2 [med] Groundhog attachment card: decode photos to a bounded thumbnail — _triage:_ Specific bounded-thumbnail conversion while retaining pre-decode guard; target path identifiable.
+- `nostrc-92fp` P2 [med] Groundhog NIP-29: conversation-view banner for group relay states (charter §7.15 #18) — _triage:_ Specific group-relay state banner and retry action in conversation view.
+- `nostrc-5qkm` P2 [med] Groundhog outbox: manual Retry never re-reads the recipient 10050 when every recipient target was finally refused — _triage:_ Description identifies manual retry ordering bug in gh_outbox_retry/msg_eval; no current-code check
+- `nostrc-it0y` P2 [med] Groundhog onboarding: turn notifications-enabled on with background delivery (PD-9) — _triage:_ Need inspect onboarding background-delivery choice and preference setter
+- `nostrc-qp24.58` P2 [med] Groundhog gettext domain, translate account-limit strings, selectable message text — _triage:_ Three bounded UI/string changes named: main.c, gh-account-controller, G12 view
+- `nostrc-qp24.10.17` P2 [med] Signer: typed NIP-44 decrypt failure so undecryptable wraps are final, not transient — _triage:_ Typed decrypt-failure handling is a scoped signer/inbox error path change with regression
+- `nostrc-qp24.10.13` P2 [med] groundhog-account flakes: fatal 'poll(2) failed due to: Bad file descriptor' around GTestDBus up/down — _triage:_ Shared-bus fix succeeded for test_dm_send; account-controller current fixture setup unverified
+- `nostrc-ipvlh` P3 [med] Groundhog About nprofile DM flow opens the wrong dialog type (also on master) — _triage:_ Description reproduces same About nprofile-DM assertion on branch and master
+- `nostrc-gsj76` P3 [med] Groundhog RPM Version lags its upstream base version — _triage:_ Concrete RPM metadata mismatch: spec Version 0.12.0 vs upstream_version 0.12.1-alpha8
+- `nostrc-u6v55.43` P3 [med] Add Identity window: drop Back on the first page and label the secondary action Cancel — _triage:_ Specific onboarding action labels in onboarding-assistant.c and .blp
+- `nostrc-6mr7y` P3 [med] Groundhog: pictures refused by the local-network guard should reload when Allow local network is switched on — _triage:_ Concrete setting transition behavior described; current fetch retry path not verified
+- `nostrc-mmko` P3 [med] groundhog-voice replay-speed test misses STOPPED state under parallel macOS CTest — _triage:_ Specific replay-speed completion race; current test barrier implementation unverified
+- `nostrc-i93e` P3 [high] groundhog-about-gui traps on skipped GDK frame under parallel macOS CTest — _triage:_ Same issue remains in xlcfc; related issue is duplicate, not keeper evidence
+- `nostrc-1z8n` P3 [med] groundhog: let an admin step down and then leave for everyone — _triage:_ Two-step admin step-down then SelfRemove flow is concrete; service path and test remain
+- `nostrc-g3xt` P3 [med] groundhog-requests-gui flakes under ctest -j6: confirmation dialog not yet visible — _triage:_ Specific asynchronous dialog lookup race in `tests/ui/test_requests.c:734`.
+- `nostrc-lsb4` P3 [med] groundhog-net tor-fail-closed asserts tor state UNREACHABLE while a failed dial's re-probe can hold it at CHECKING — _triage:_ Test race has a concrete event-driven remedy in `tests/net/test_relay_soup.c:929`.
+- `nostrc-dqhq` P3 [med] groundhog-tls-resumption: asserts server.hits == 5 after waiting only for handshakes; the server bumps hits after writing the reply (race under load) — _triage:_ Test asserts server hit count before server increments it; concrete race described at `tests/net/test_tls_resumption.c:591`.
+- `nostrc-r0hs` P3 [med] groundhog-blossom at1-round-trip: the 4-byte "JFIF" plaintext check false-positives on random ciphertext (~1 in 1400 runs) — _triage:_ False-positive checks a 4-byte marker in ciphertext; narrow test fix at `tests/media/test_blossom.c:394`.
+- `nostrc-fttx` P3 [med] Groundhog attachment send sheet names only the first Blossom server though upload can fall back; after consent it doesn't say the upload is signed as the account — _triage:_ Specific misleading upload-server/account-signing copy; verify current attachment sheet strings.
+- `nostrc-4nur` P3 [med] Groundhog onboarding: guard build still says 'through Tor' (W17 review #5) — _triage:_ Specific onboarding copy/build-capability mismatch; related `nostrc-6v0i` did not change onboarding.
+- `nostrc-3y2j` P3 [med] Groundhog check_privacy: attachment downloads only from a user action — _triage:_ Static privacy check is a bounded script/test addition; runtime download gating already exists.
+- `nostrc-jpwe` P3 [med] Groundhog onboarding: in Tor mode with Tor unreachable, relay checks fail with no Tor explanation — _triage:_ Specific onboarding Tor-unreachable explanation; the note says the adjacent privacy copy fix did not cover it.
+- `nostrc-81ad` P3 [med] Groundhog soup relay transport: reconnect backoff resets on every WebSocket upgrade — _triage:_ Specific reconnect-backoff reset on WebSocket upgrade; verify current `on_ws_connected`.
+- `nostrc-avj7` P3 [med] Groundhog NIP-29: open nostr: group links (naddr / host'id?invite=) in Join Group — _triage:_ Join reference parser/dialog exist; missing URI activation routing is a bounded UI wiring change.
+- `nostrc-2lpm` P3 [med] Groundhog NIP-29: drafts for relay-group conversations — _triage:_ Concrete store/load draft behavior change for NIP-29 conversations.
+- `nostrc-ficd` P3 [med] Groundhog NIP-29: 'Remove Message' (9005) in the message context menu for group admins — _triage:_ Concrete missing message context-menu action; existing service delete and group gate are described.
+- `nostrc-hk4s` P3 [med] Groundhog: show 'insecure relay skipped' in relay lists (PT-5 UI half) — _triage:_ Specific missing visible refusal state in relay lists; dispatcher already rejects the connections.
+- `nostrc-uosv` P3 [med] Groundhog Requests Block copy: a group request only unblocks by writing to the same people — _triage:_ Related to block behavior but not the same feature: this is group-request unblock copy, not per-contact block semantics.
+- `nostrc-xn4b` P3 [med] Groundhog: replying in a room with unloaded unread history marks that history read — _triage:_ Distinct from nostrc-87vq’s paging/focus fixes: reply-implies-read may mark unloaded history read.
+- `nostrc-m5hs` P3 [med] Groundhog notifications: freedesktop backend body markup at preview level — _triage:_ Specific notification escaping/backend rendering question; bounded copy/render behavior change.
+- `nostrc-qp24.10.15` P3 [med] GhDmInbox: expose why it is in ERROR (local failure vs every relay failed) — _triage:_ Expose inbox error cause and update status mapping in a narrow API/UI change
+- `nostrc-z1my` P3 [med] session relay: superseded / cancelled outbox events emit no UpstreamStatusChanged — _triage:_ Outbox supersede/cancel paths need per-event status notification
+- `nostrc-ljtd` P3 [med] GhMlsService: a Commit round that cannot start is neither completed nor retried (review L3) — _triage:_ Specific pending-waiter completion gap in Commit round; verify current `round_start()`.
+- `nostrc-13q5` P3 [med] GhMlsService: network flap reported as an account change; caller cancellables ignored (review L6) — _triage:_ Specific network-flap error/cancellation handling in GhMlsService; verify against current implementation.
+
+## Lane `apps` (43 beads)
+
+- `nostrc-c50rn` P1 [med] Grotto .deb cannot upgrade over the old grotto-daemon package — _triage:_ apps/grotto/packaging/debian/control:49,51 has Replaces/Breaks, but package/version boundary needs checking
+- `nostrc-azsb3` P2 [high] Profile batching fixture leaks callback public-key copies under LSan — _triage:_ Concrete callback copy leak stack and test named in description: `test_profile_service_batching.c:51`
+- `nostrc-1own1` P2 [high] GObject profile LRU fixture leaks copied metadata under LSan — _triage:_ Concrete metadata-copy leak stack: `nostr_profile_provider.c:256`; fixture ownership is the stated target.
+- `nostrc-u6v55.77` P2 [high] Grotto release lacks grotto-panels packages its packages depend on — _triage:_ apps/grotto/packaging/debian/control:43 depends on panels; release workflow must attach panels packages
+- `nostrc-u6v55.44` P2 [med] Review Request dialog: fit the four rows plus Details expander at 560 px content height — _triage:_ Specific dialog sizing/layout adjustment in approval-dialog.blp and approval_dialog.c
+- `nostrc-u6v55.42` P2 [med] Lock Management is a silent no-op when no management password is set — _triage:_ Specific no-password no-op; lock-screen.c:136 identifies condition and UI entrypoints
+- `nostrc-u6v55.38` P2 [med] Approval dialog: permission option labels use the identity local name, not the bare npub — _triage:_ Specific label change in apps/grotto/src/ui/approval_dialog.c
+- `nostrc-lu34t` P2 [med] Release dry-run scanner mistakes W7 version-impact table for a duplicate grotto-panels manifest row — _triage:_ scripts/test_selection.py release_plan parser is identified; three publication tests named
+- `nostrc-u6v55.25` P2 [med] Affected selector omits GNOME Shell extension CTest checks — _triage:_ Affected selector omits extension CTests; standalone results show checks to enroll
+- `nostrc-x7xgw` P2 [high] nostr-homed portable-home sandbox does not compile on macOS — _triage:_ `gnome/nostr-homed/src/porthome/nh_porthome_sandbox.c:27` unconditionally includes Linux-only `sys/prctl.h`.
+- `nostrc-ql5j0` P2 [high] nostr-gtk Meson Blueprint targets write generated UI into tracked source tree — _triage:_ nostr-gtk/meson.build:61-76 writes generated UI into tracked source paths
+- `nostrc-58bop` P2 [med] Secret wipes in nip55l resolver hex and NIP-49 password/KDF cleanup use plain memset — _triage:_ Two concrete cleanup sites in `signer_ops.c` and `nip49.c`; replace plain wipes with secure wipe
+- `nostrc-3hvsw` P2 [high] nostr-seal standalone build fails in disabled-publish stubs — _triage:_ Disabled feature stubs at `gnome/nostr-seal/src/nseal-publish.c:272-278` trigger unused-parameter errors.
+- `nostrc-k4p14.5` P2 [med] Spike S2: GNOME Software plugin ownership of flatpak bundles — _triage:_ Time-boxed 2–3 day Fedora VM compatibility spike
+- `nostrc-k4p14.4` P2 [med] Spike S1: does Ubuntu 26.04 App Center list third-party apt/DEP-11 apps? — _triage:_ Time-boxed Ubuntu App Center go/no-go spike
+- `nostrc-8xfib.13` P2 [med] Build nostr-gtk card/resolver port under meson — _triage:_ Specific Meson/POTFILES verification task; completion evidence not provided.
+- `nostrc-8xfib.11` P2 [med] nostr-gtk card: equivalent for 'Reposted by' line, then deprecate set_repost_info — _triage:_ apps/gnostr/src/widgets/nostr-note-card-row.c:5839 implements set_repost_info; requested replacement behavior remains outstanding.
+- `nostrc-8xfib.9` P2 [med] gnostr NDB resolver: local lookup for naddr references — _triage:_ apps/gnostr/src/ui/gnostr-reference-resolver-ndb.c:68-71 currently allows fetch; description identifies missing local naddr lookup.
+- `nostrc-8t1v` P2 [med] Tolerate GTK skipped-frame warning in gnostr real-bind latency test — _triage:_ Tests/common/nostrc-test-gdk-frame.h is the named narrow existing tolerance; validate warning still affects test
+- `nostrc-qp24.46` P2 [med] GhStoreKey: refuse a non-persistent default keyring (session collection) — _triage:_ Specific Secret Service session-collection loss case and explicit fail-closed behavior described
+- `nostrc-nfwk` P2 [high] macOS clean CTest: webext host e2e assumes /proc/self/exe — _triage:_ Portable executable lookup and macOS E2E path are already implemented; remaining Linux regression test is the small open gap in notes.
+- `nostrc-lq12` P2 [med] nostr-dav: NIP-42 AUTH handshake for restricted upstream relays — _triage:_ Transport AUTH signing landed; remaining behavior is auth-required publish retry and tests
+- `nostrc-fuun` P2 [med] [identity] seeder/authority must skip uids already present in /etc/passwd; acceptance scripts must userdel throwaway users — _triage:_ Concrete UID collision and cleanup scope; verify allocator and acceptance-script behavior before fixing.
+- `nostrc-1ll3e` P3 [high] scripts/grotto-tsan-runtime.sh does not work with clang (instrumented GLib build) — _triage:_ scripts/grotto-tsan-runtime.sh and exact clang failure are specified for correction
+- `nostrc-ykw7q` P3 [med] Selection diagnostics interfere across concurrent worktree suite runs — _triage:_ Test isolation can replace host-global `pgrep` and fixed-tag waiter detection with run-owned receipts.
+- `nostrc-u6v55.78` P3 [high] Grotto macOS DMG still named GnostrSigner — _triage:_ apps/grotto/packaging/macos/create-dmg.sh:56 still sets DMG_NAME=GnostrSigner
+- `nostrc-u6v55.45` P3 [med] Ask-by-Default Event Types: distinguish rows that share a name (kind number subtitle) — _triage:_ Specific row subtitle change in apps/grotto/src/ui/page-settings.c
+- `nostrc-u6v55.41` P3 [high] Preferences: rename group Privacy / Network to Privacy and Network — _triage:_ Target is apps/grotto/src/ui/page-settings.c:195
+- `nostrc-u6v55.40` P3 [med] Identity panel: move the N identities on this device caption into the Other Identities group — _triage:_ Specific caption relocation in gnome/grotto-panels/src/grotto-identity-panel.c
+- `nostrc-u6v55.39` P3 [med] Preferences: remove the Remote Signing row that duplicates sidebar navigation — _triage:_ Specific redundant row removal in apps/grotto/data/ui/page-settings.blp
+- `nostrc-t1vai` P3 [high] libhanami accepts libgit2 1.7 but requires 1.9 backend headers — _triage:_ Same libgit2 1.7 accepted/1.9 header requirement; `nostrc-pbt0n` is the original blocker.
+- `nostrc-3szdg` P3 [high] Reconcile no-op push refusal with landing-plane verification — _triage:_ scripts/pre-push:20-23 rejects empty ref input; xjy9p describes same no-op push refusal.
+- `nostrc-k4p14.6` P3 [med] Spike S3: relay.zapstore.dev behaviour for nip82 filters — _triage:_ Half-day relay behavior spike with concrete filters and protocol checks
+- `nostrc-an3m` P3 [high] test_nip04_error_uniformity flakes ~1/256: a tampered last CBC byte can still unpad validly — _triage:_ Same probabilistic NIP-04 CBC tamper test and valid-padding failure mode
+- `nostrc-7xp1` P3 [med] nostr_testing mock relay REQ path crashes in binaries that load json-glib (json_object_iter_next clash) — _triage:_ Jansson `json_object_iter_next` symbol collides with json-glib in mock relay REQ path
+- `nostrc-qp24.44` P3 [med] check_privacy: extend §7.2 enforcement (CSS variables, denylist refresh) — _triage:_ Add CSS-variable rule and mutation fixture to tests/check_privacy.py
+- `nostrc-1xbk` P3 [high] test_syncd_broker_seed_drop writes porthome-status.json into the real user's ~/.local/state — _triage:_ `tests/integration/nh_syncd_spawn.h` already provides HOME/XDG sandboxing; use it in the named test.
+- `nostrc-fdg3` P3 [med] gnostr-signer-daemon: TCP IPC lane never decrements active_connections (lockout after max_connections) — _triage:_ apps/gnostr-signer/daemon/ipc.c increments active_connections; close callback absent
+- `nostrc-uaba` P3 [med] nostr-dispatcher: check org.gnostr.gnostr and org.gnostr.Client share a pid before Handler1 handoff — _triage:_ nostr-dispatcher owner is named; verify bus-credential check remains absent
+- `nostrc-5loj` P3 [high] nostr-home-fuse: clean SIGTERM stop exits 6 (unit ends failed) — _triage:_ `gnome/nostr-homed/src/porthome-fuse/nostr-home-fuse.c:999` uses `fuse_main`; clean signal handling is a bounded lifecycle correction.
+- `nostrc-ijtf` P3 [high] pam-configs profile: pam-auth-update parser warns on comment lines with ':' — _triage:_ Profile exists; comment block around lines 38–42 is identified as parser warning source (gnome/nostr-homed/packaging/pam/nostr).
+- `nostrc-0c69` P4 [high] nostr-settings: Files page keep_metadata subtitle is stale after nostr-share ISO-BMFF stripping — _triage:_ `gnome/nostr-settings/src/ui/nss-page-files.c:227` current stale text; `nostr-share/README.md` documents cleaned formats.
+- `nostrc-iheg` P4 [high] browser-extension/nip07 README still says remembered decisions live in signer-acl.ini — _triage:_ README statement is outdated; signer-grants.ini replaces signer-acl.ini
+
+## Lane `signet-fips` (25 beads)
+
+- `nostrc-ir3r9` P1 [high] Signet relay bridge does not release delivered event ownership — _triage:_ signet/src/relay_pool.c:135-168 callback frees JSON and ID but not incoming event
+- `nostrc-qtpj9.6` P2 [high] fipsd: align observable host defaults and metrics after wave26 pin bump — _triage:_ fipsd/src/config/node.c and src/node/metrics.c; port observable defaults/counters and update goldens
+- `nostrc-esa0j` P2 [high] Refresh pre-existing fips-packaging workflow inventory fingerprints — _triage:_ tests/selection/inventory.json fingerprints disagree with fips-packaging workflow per issue
+- `nostrc-iv0r9` P2 [high] Signet CI and Docker build omit libyaml required by root fipsd configure — _triage:_ signet/Dockerfile and Signet CI omit libyaml-dev; issue reports configure failure on unchanged build
+- `nostrc-zacrr` P2 [high] Signet relay filter builder leaks moved filter shells — _triage:_ signet/src/relay_pool.c:1029-1056 filter is added without freeing moved filter shell
+- `nostrc-hbj7a` P2 [high] Signet mgmt: gift-wrap replay dedup keyed by outer wrap id; re-wrapped rumor re-executes — _triage:_ signet/src/mgmt_protocol.c:1872; dedup targets outer wrap ID, not inner rumor identity
+- `nostrc-8fyx9` P3 [high] Signet parallel build-system FIDO tests race shared source-tree venv — _triage:_ signet/tests/run_fido_interop_external_check.sh; shared phase0/_build/venv has no synchronization
+- `nostrc-50xx0` P3 [high] Adopt the libnostr NIP-42 session in signet relay_pool and nostr-homed syncd (hand-rolled AUTH frames) — _triage:_ signet/src/relay_pool.c:389 uses hand-built AUTH via nostr_relay_write; no session API adoption
+- `nostrc-xw26a` P3 [high] fipsd: test coverage for the hs_path_account deadline fold (roam arms the path capability wake) — _triage:_ fipsd/src/node/handlers/path.c; mutation check identified missing single-path roam wake-fold test
+- `nostrc-4np3z` P3 [med] Signet relay pool accumulates duplicate REQs per relay (startup CONNECTED re-subscribe, reconnect re-fire + re-subscribe) — _triage:_ signet/src/relay_pool.c; CONNECTED resubscribe path remains alongside libnostr refire
+- `nostrc-24y5k` P3 [high] Correct Signet Spaces retention assumptions: scoped write includes delete — _triage:_ signet/deploy/README.md; correct the documented Spaces DeleteObject/retention assumptions
+- `nostrc-qe8yy` P3 [high] Signet backup: off-host upload recorded without read-back verification — _triage:_ signet/deploy/ops.py:255-285; upload success recorded without remote verification
+- `nostrc-zx913` P3 [high] Signet relay_pool: handle_event_json fails open on allocation failure and leaves view fields uninitialised — _triage:_ signet/src/relay_pool.c:1309-1339 helper lacks allocation-failure rejection and zeroed view fields
+- `nostrc-mnr6a` P3 [med] Signet: secret-bearing JSON parse trees and NIP-46 params freed without wiping — _triage:_ signet/src/mgmt_protocol.c and nips/nip46/src/core/nip46_msg.c; secret-bearing JSON/params freed without wipe
+- `nostrc-0nv36` P3 [high] Signet audit logger: open lacks O_NOFOLLOW and does not tighten an existing file mode — _triage:_ signet/src/audit_logger.c:78-79 open omits O_NOFOLLOW and existing-file mode validation
+- `nostrc-5efwz` P3 [high] signetctl list-agents --verify reports ok when stored pubkey is NULL — _triage:_ signet/src/signetctl_main.c:1321-1341 missing stored pubkey leaves verify status ok
+- `nostrc-jw15k` P3 [high] Signet store: .plaintext-backup from legacy migration not forced 0600 and never removed — _triage:_ signet/src/store.c:139-143 creates plaintext migration backup without forced private mode/removal
+- `nostrc-h8svi` P3 [high] Signet bootstrap /auth: lease issued for unknown agent_id; JSON responses not escaped — _triage:_ signet/src/nostr_auth.c:209-219 accepts unknown-agent lease; bootstrap JSON interpolation remains
+- `nostrc-65goc` P3 [high] Signet HTTP: MHD daemons run without connection timeout or limit — _triage:_ signet/src/health_server.c:372-379 and bootstrap_server.c:566-574 lack connection bounds
+- `nostrc-pr0jv` P3 [high] Signet deploy: daemon-writable /opt/signet/config holds root-consumed deploy.env and Caddyfile — _triage:_ signet/docker-compose.yml:31-35 mounts daemon-writable config containing root-consumed files
+- `nostrc-505og` P3 [high] Signet passkeys: enabled-but-unavailable passkeys/CTAP warn and continue — _triage:_ signet/src/signetd_main.c:823-852 warns and continues when configured passkey/CTAP service is unavailable
+- `nostrc-00zw1` P3 [high] Signet passkeys: fleet PSK file read without protected-file checks — _triage:_ signet/src/signet_config.c:207-210 reads PSK with g_file_get_contents; no protected-file validation
+- `nostrc-6dx4o` P3 [high] Signet NIP-46: connect consumes secret and binds before deny-list refusal — _triage:_ signet/src/nip46_server.c:566-591 consumes/binds before deny-list check
+- `nostrc-p9nyr` P3 [high] Signet: plaintext ws:// relays accepted in encrypted-production mode — _triage:_ libnostr/src/connection.c:1074-1080 accepts ws://; Signet production validation does not require wss
+- `nostrc-2h11s` P3 [high] Signet NIP-46: replay cache evicts oldest at capacity and marks before authentication — _triage:_ signet/src/nip46_server.c:491-495 and replay_cache.c:233-241 mark before auth and evict at capacity
+
+## Lane `core` (37 beads)
+
+- `nostrc-0cfsg.36.5` P1 [med] Bound private NIP5F fixture bus address under deep public custody evidence roots — _triage:_ `tests/runtime/test_provisioned_nip5f.py` bus path failure documented; fixture start needs bounded socket path
+- `nostrc-kvjq` P1 [med] libnostr: per-connection writer lease count (removes relay-wide lease-wait deadlock class) — _triage:_ `libnostr/src/relay.c` per-relay writer lease concern; concrete deadlock interleaving documented
+- `nostrc-ke20w` P2 [high] Signer credential evidence scan treats CMake LastTestRun directory as a file — _triage:_ `tests/selection/test_signer_credential_scope.py:184` is the reported `read_bytes()` site; traversal must skip directories, not weaken scan.
+- `nostrc-mt80b` P2 [high] Consumer context tests leak owned parents and filters under LSan — _triage:_ Specific ownership defects documented in `tests/test_subscription_backpressure_long.c:21` and `make_min_filters`; do not duplicate core LSan scope.
+- `nostrc-q8d07` P2 [high] NDB note-count write scratch allocation leaks under LSan — _triage:_ Concrete scratch allocation leak stack: `storage_ndb.c:1235` / `nostr_ndb_store.c:418`
+- `nostrc-tmy84` P2 [high] Core audit fixtures and metrics snapshots leak under Linux LSan — _triage:_ `tests/test_subscription_backpressure_long.c:21` leaks caller-created parent; `metrics_collector.c:214` snapshot strings leak.
+- `nostrc-i74zo` P2 [med] libjson GLib-off closure test selection depends on configure-cache history — _triage:_ Cache-order issue pinpointed at `libjson/CMakeLists.txt:141`; fresh configure cache restores registration.
+- `nostrc-kts7j` P2 [high] NIP-01 fails to compile against the current core NostrFilterBuilder declaration — _triage:_ Issue identifies conflicting declarations in `nips/nip01/include/nostr/nip01/nip01.h` and `libnostr/include/nostr-filter.h:352`
+- `nostrc-y6tyj` P2 [high] nostrdb empty filter clone invokes memcpy with NULL/0 — _triage:_ `third_party/nostrdb/src/nostrdb.c:643` NULL/0 memcpy path is explicitly reproducible
+- `nostrc-3m5pd` P2 [high] GNOSTR clean Ninja build races Blueprint UI generation and resources.c — _triage:_ apps/gnostr/CMakeLists.txt:120-174 omits generated UI files from resource dependencies
+- `nostrc-k4p14.1` P2 [high] libnostr: add NIP-82 kind constants (32267, 30063, 3063) — _triage:_ libnostr/include/nostr-kinds.h is the concrete target for three constants
+- `nostrc-kgzj` P2 [med] GNostrPoolMultiSub keeps a bare pool pointer: closing it after the pool is finalized is a use-after-free — _triage:_ nostr_pool.c raw pool pointer is the reported UAF site; verify current code before fix
+- `nostrc-v1r8` P2 [high] nostr_relay_auth leaks the AUTH event's content, id/pubkey/sig and, on a signing error, its tags — _triage:_ `relay_auth_impl` constructs AUTH event and has `nostr_event_free(event)` cleanup at `relay.c:2216`; inspect send/error paths
+- `nostrc-kop7` P2 [med] Linux (GNU ld): gnostr-live-log fails to link: nostr_metric_* defined in both libgo metrics_stub.c and libnostr metrics.c — _triage:_ Reported duplicate metric definitions in libgo/libnostr; no fix evidence supplied
+- `nostrc-jjqw` P2 [med] Pool/one-shot consumers of core sub channels can lose stored EVENTs racing EOSE — _triage:_ Issue identifies concrete EOSE/event drain race in nostr-gobject/src/nostr_pool.c and simple_pool consumers; no same-work evidence for closed candidate.
+- `nostrc-3914` P2 [high] libnostr publish_and_wait timeout races relay_fail_pending_ok (waiter use-after-free) — _triage:_ `relay_fail_pending_ok` swaps callback map then iterates old waiters unlocked (`relay.c:301-313`)
+- `nostrc-zny5` P2 [high] libnostr: nostr_normalize_url corrupts http(s) schemes (https://x -> wssps://x) — _triage:_ `libnostr/src/utils.c:35-86` still lowercases URL and overwrites only scheme prefix
+- `nostrc-ecrx` P2 [med] Shared build: nostr-gobject dylib references gnostr_signer_* from apps/gnostr — _triage:_ Reported signer symbols in nostr-gobject shared target; verify current target/source linkage
+- `nostrc-l06o5` P3 [high] nip5f client: close() skips fd 0; connect() silently truncates long socket paths — _triage:_ `nips/nip5f/src/core/sock_client.c` needs fd>=0 close and overlong-path rejection
+- `nostrc-0wotw` P3 [med] Testing mock relay fixture: TSan data races in nostr_mock_server_stop / nostr_mock_relay_stop — _triage:_ `Testing/tests/mock_relay_server.c:264,546` has unsynchronized stop flag / polling loop
+- `nostrc-p4bcf` P3 [high] Release plan test has stale component count (24 expected, 25 declared) — _triage:_ tests/selection/test_release_plan.py stale 24-count assertion is a focused test-only correction.
+- `nostrc-t4u81` P3 [high] SimplePool boundary-only wakeups rely on the worker safety timeout — _triage:_ `libnostr/src/simplepool.c:1724` worker selection omits EOSE/CLOSED boundary wakeups.
+- `nostrc-9twl` P3 [high] test_connection_idle_writable uses fixed port 48731 and collides across test runs — _triage:_ `tests/test_connection_idle_writable.c:48,123` binds fixed port 48731, confirmed current.
+- `nostrc-l8re` P3 [high] libnostr: nostr_relay_query_events() loses a CLOSED reason; COUNT producer leaks on failed send — _triage:_ `relay.c:2289` query-events path remains; issue also identifies COUNT send-failure cleanup
+- `nostrc-4zyo` P3 [med] libgo: child contexts do not reference their parent (use-after-free if a background parent is freed first) — _triage:_ `libgo/src/context.c:244` parent pointer lacks reference; direct lifetime fix described
+- `nostrc-au80` P3 [med] BUILD_TESTING_FRAMEWORK should default to BUILD_TESTING (packagers compile mock-relay needlessly); remove committed Testing/Temporary/CTestCostData.txt files — _triage:_ Issue points to a focused CMake default and committed generated CTest data cleanup
+- `nostrc-f1av` P3 [high] libnostr: nostr_event_sign leaves the private key and keypair on the stack — _triage:_ `libnostr/src/event.c:706-805` keeps decoded private key/keypair stack copies without wiping
+- `nostrc-4v2n` P3 [med] libnostr: COUNT serializer conflates NIP-45 request and response — _triage:_ COUNT serializer always emits count object; envelope request/response distinction and tests needed
+- `nostrc-v624` P3 [med] libgo: blocking channel waiters can miss wakeups with GO_CHANNEL_REFINED_SIGNALING=OFF (stale was_empty/was_full snapshots) — _triage:_ Feature-flag-dependent MPMC waiter wakeup bug; bounded occupancy/signal fix proposed
+- `nostrc-ue8f` P3 [med] nostr-gobject: keep the relay's CLOSED reason when a consumer closes with CLOSED still queued; document ordered EVENT/EOSE/CLOSED delivery in the header; build or explicitly skip the EOSE-order test without libsoup — _triage:_ Closed-reason delivery and EOSE ordering are localized API/dispatch/test changes
+- `nostrc-7i3l` P3 [med] nostr-gtk Gnostr-coupled widget tests only appear after a second CMake configure — _triage:_ nostr-gtk/CMakeLists.txt gates tests on BUILD_APPS set later; move/gate registration
+- `nostrc-kbfe` P3 [med] GNostrRelay: plain reads of atomic state; disconnect() emits on the calling thread — _triage:_ nostr-gobject/src/nostr_relay.c named for mixed atomic/plain state and caller-thread emission
+- `nostrc-jmfq` P3 [high] libnostr nostr.pc omits libnostrgo and static link dependencies — _triage:_ `libnostr/libnostr.pc.in` omits libnostrgo and static dependency closure
+- `nostrc-s6tf` P3 [high] nips/nip44 installs headers only: no nostr_nip44_core library or pkg-config file — _triage:_ `nips/nip44/CMakeLists.txt` does not install core library or pkg-config metadata
+- `nostrc-dcqz` P3 [med] lws_context_destroy closes fd 0 with plugin-enabled libwebsockets: testing/ mock relay, relayd, grelay, test fixtures — _triage:_ Issue reports fd 0 close in libwebsockets test plugins; can be fixed/reserved in test harnesses
+- `nostrc-mlsw` P4 [med] libgo tests GoSelectCancelTest/GoContextCancelTest leak under detect_leaks=1 — _triage:_ Issue identifies missing context/error frees in two libgo tests
+- `nostrc-5595` P4 [med] GNostrSubscription: keep a relay's CLOSED reason when the backlog ceiling trips while draining ahead of it — _triage:_ nostr_subscription.c queue_closed_for_main() identified as replacing relay CLOSED reason
+
+## Lane `libmarmot` (32 beads)
+
+- `nostrc-9q794` P2 [med] libmarmot nostrdb includes fail plain -Werror consumer builds — _triage:_ Issue names specific vendored header warning sites and consumer configurations; bounded include-boundary fix.
+- `nostrc-umfuh` P2 [high] Groundhog MLS group-files GUI hits invalid GdkSurface in parallel Linux gate — _triage:_ nostrc-7qnod's fix is specifically a GdkSurface group-files crash; this invalid-surface issue may be related but not same work.
+- `nostrc-su0v` P2 [med] libmarmot: a withdrawn message's processed marker stays; if its branch wins again it is never re-delivered — _triage:_ Specific convergence regression: processed markers persist when a losing branch is later selected again.
+- `nostrc-5plt` P2 [med] marmot-gobject/Gnostr: confirm KeyPackage publications and sweep expired ones (libmarmot 0.12 lifecycle API) — _triage:_ Specific missing confirm/sweep API calls in marmot-gobject and Gnostr KeyPackage manager.
+- `nostrc-f8a5` P2 [med] Groundhog: KeyPackage state in Preferences / Relay status (GhMlsService key-package-state) — _triage:_ q74l completed visible KeyPackage state; notes say identity/account-proof state with retry remains open.
+- `nostrc-kzun` P2 [med] MLS test: a group backlog over 200 events arrives complete (after nostrc-dha5) — _triage:_ Specific >200-event catch-up regression test, conditional on dha5 queue fix.
+- `nostrc-mjn1` P2 [med] libmarmot: reject a Welcome whose author is not an admin of the resulting group — _triage:_ Specific missing resulting-group admin check for Welcome author; legacy no-admin behavior is constrained.
+- `nostrc-ba81` P2 [med] gnostr: publish MLS Welcome gift wraps with relay OK confirmation to the invitee's inbox relays — _triage:_ Specific Welcome publish API change to recipient inbox relays and relay-OK confirmation.
+- `nostrc-5ptm` P2 [med] libmarmot: GroupData relay changes are not mirrored into stored group relays — _triage:_ Specific missing relay-table update from GroupData during commit persistence.
+- `nostrc-3hzu` P2 [med] libmarmot Welcome join does not validate the ratchet tree's LeafNodes (RFC 9420 §12.4.3.1) — _triage:_ src/mls/mls_group.c leaf_node_validate and src/mls/mls_tree.c mls_leaf_node_verify_signature exist
+- `nostrc-11r1` P2 [med] libmarmot does not reject UpdatePaths whose node keys disagree with the decrypted path secrets — _triage:_ Description identifies missing mismatch rejection in process_commit_impl; verify exact current branch before implementation
+- `nostrc-y7c5` P3 [med] Group Info: consent copy for media policy servers and admin change of 0x800b — _triage:_ Media-policy setter exists per description; wire it into Group Info UI and add consent/server copy.
+- `nostrc-sqb2` P3 [high] libmarmot test_large_commit_refused_quickly is flaky under load (wall-clock ratio) — _triage:_ test_adopted_commits.c:1822 uses wall-clock ratio; replace with non-flaky work/absolute bound
+- `nostrc-izss` P3 [med] libmarmot: duplicate Welcome (already a member) opened with a single-use KeyPackage leaves its init key — _triage:_ Specific duplicate-Welcome lifecycle path; producer currently only uses last-resort key packages
+- `nostrc-s9fi` P3 [med] libmarmot: mls_crypto_hkdf_expand leaves the last block (the derived key) on the stack — _triage:_ src/mls/mls_crypto.c:85-118 identified as leaving HKDF blocks on stack
+- `nostrc-puw1` P3 [high] Groundhog NIP-17 attachments: size before read and refuse GVfs FUSE paths (as gh-mls-media) — _triage:_ gh_attachment_ui_offer_file at src/app/gh-attachment-ui.c:522; mls-media has the stated guard pattern
+- `nostrc-b55p` P3 [high] Adopted groups: message retention 0x8005 is validated and kept but not honoured (required -> refused) — _triage:_ Notes narrow remaining issue to 0x8005 retention only; known component is refused when required.
+- `nostrc-2ymd` P3 [med] GhStoreMarmot: classify mls_group_removed as group state — _triage:_ Concrete missing mls_group_removed entry in MLS_STATE_SCOPE and test known-label list
+- `nostrc-b4g8` P3 [med] libnostr: nostr_relay_connect() landing as the message loop exits leaves a connection with no reader — _triage:_ Reconnect/message-loop handoff race has a narrow hook-driven fix/test proposal
+- `nostrc-ho1z` P3 [med] Groundhog: an invitation is listed although accepting it is certain to fail (Welcome tree with an unproven leaf) — _triage:_ Welcome preview omits ratchet-tree validation; accept path currently detects failure later
+- `nostrc-jjyz` P3 [med] Groundhog MLS backfill store: deduplicate by id (scope seen-set eviction double-counts toward the bound) — _triage:_ Concrete duplicate-storage gap after seen-set eviction; needs stored-ID dedupe across relays
+- `nostrc-l3n7` P3 [med] Groundhog MLS: more than 32 messages per second from one sender can stay unreadable — _triage:_ Concrete backfill ordering/ratchet gap; source and current behavior need verification.
+- `nostrc-8i0b` P3 [med] Groundhog: bound MLS inner-event created_at like NIP-29 (review L5) — _triage:_ Specific inner-event timestamp bound requested; verify existing constructor.
+- `nostrc-374t` P3 [med] GhMlsService: welcome_sink should check the Welcome's account and running() (review L4) — _triage:_ Specific missing account/running guard in `welcome_sink` (`gh-mls-service.c:6563`).
+- `nostrc-8syq` P3 [med] GhMlsService: republish the KeyPackage when the own relay lists change (review L2) — _triage:_ Specific KeyPackage republish behavior on own relay-list changes.
+- `nostrc-jly7` P3 [med] marmot-gobject: queued signal idles hold client refs with no destroy notify; if the captured context never runs again, the client never finalizes — _triage:_ Specific missing destroy notify on queued signal idle; target remains a libmarmot GObject lifecycle fix.
+- `nostrc-xgko` P3 [med] libmarmot: classify Commits as privileged by proposal set, not by state difference — _triage:_ Specific Commit authorization classification by proposal type; verify current `marmot_commit_authorize()`.
+- `nostrc-y3iy` P3 [med] libmarmot generate_update_path drops the committer leaf's extensions and resets its capabilities — _triage:_ Specific UpdatePath leaf extension/capability preservation; verify current `generate_update_path`.
+- `nostrc-xdji` P3 [med] libmarmot CMake marmot.pc Requires is incomplete — _triage:_ Specific CMake pkg-config metadata mismatch; Meson template already has the relevant dependency declarations.
+- `nostrc-z1dq` P4 [med] libmarmot: held branch message of an account's second leaf is decrypted again each time — _triage:_ Specific held-message witness accounting inefficiency in `marmot_commit_branch_decrypt`.
+- `nostrc-sya1` P4 [med] libmarmot: messages_in_epochs for the nostrdb storage backend — _triage:_ Specific missing `messages_in_epochs` implementation in nostrdb storage backend.
+- `nostrc-xyi1` P4 [med] Note: MLS KeyPackages also go to the own 10050 inbox (review I2) — _triage:_ Documentation-only choice on KeyPackage delivery to the own 10050 inbox.

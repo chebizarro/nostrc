@@ -1,0 +1,53 @@
+nostrc-1r5d.5	high_effort	high	-	ceremony	Combined independent release go/no-go review; requires A–D reviews and integrated installed evidence.
+nostrc-1r5d.4	high_effort	high	-	ceremony	Independent D review; requires implementation and real Samba/domain acceptance evidence.
+nostrc-1r5d.3	high_effort	high	-	ceremony	Independent C review; note says the cited signet review did not cover the external pre-login provider.
+nostrc-1r5d.2	high_effort	high	-	ceremony	Independent B review; requires real GDM provider, lock/unlock, and recovery evidence.
+nostrc-1r5d.1	high_effort	high	-	ceremony	Independent A review; requires current-code audit and Linux lab evidence.
+nostrc-rb0e.11	high_effort	high	-	ceremony	Integrated installed-system rollout and rollback gate; explicitly depends on multiple acceptance children.
+nostrc-rb0e.10	high_effort	high	-	-	Remaining D9 packaging/version/activation work is broad; note records Meson parity and rollback gaps.
+nostrc-rb0e.5	high_effort	high	-	ceremony	Winbind feasibility requires a joined desktop and real AD/GDM lab.
+nostrc-rb0e.4	high_effort	high	-	ceremony	Samba adapter, HTTPS boundary, and revocation feasibility are multi-part lab work.
+nostrc-rb0e.3	high_effort	high	-	-	Related to closed nostrc-svyg but not the same work: this is the integrated acceptance/package/version contract.
+nostrc-rb0e.2	high_effort	high	-	ceremony	Blocked pending explicit human approval/rejection of the SMB contract.
+nostrc-ot2c.7	stale_superseded	high	-	-	Notes report real pre-login signer acceptance in 2026-09; check current remainder/status before closing. (nostrc-ot2c.6)
+nostrc-ot2c.6	high_effort	high	-	-	Provider integration is reported merged, but still has distinct protocol hardening dependencies; not wholly superseded. (8c545938)
+nostrc-ot2c.5	high_effort	high	-	-	Response-admission core merged, but note leaves auth_url intermediate/terminal handling as a separate residual. (27bbe574)
+nostrc-ot2c.4	high_effort	high	-	-	Event-driven relay lifecycle implementation remains substantial and distinct.
+nostrc-ot2c.3	high_effort	high	-	-	Request ownership, deadline/cancel and GLib lifetime work spans library APIs and consumers.
+nostrc-zcll.7	high_effort	high	-	ceremony	Real GDM login is evidenced, but fresh unlock and fault matrix remain.
+nostrc-zcll.6	high_effort	high	-	-	GDM UX, fresh unlock proof, and protected SMB prompt are distinct remaining implementation work.
+nostrc-zcll.5	high_effort	high	-	-	Broker-backed PAM is reported integrated; remaining contract includes account/session lifecycle and route policy.
+nostrc-zcll.4	high_effort	high	-	-	Vault and provider worker remain multi-component security implementation.
+nostrc-zcll.3	high_effort	high	-	-	Strict challenge construction and single-use verification are security-critical implementation.
+nostrc-zcll.2	high_effort	high	-	-	Rate limiting merged, but worker supervision/cancellation/reaping remain.
+nostrc-nxpb.6	high_effort	high	-	ceremony	A5 lab acceptance has some NSS evidence, but its broader migration/home/crash matrix remains.
+nostrc-nxpb.5	high_effort	high	-	-	Home provisioning is partly verified; enrollment wiring, recovery, labels, and negative matrix remain.
+nostrc-nxpb.4	high_effort	high	-	-	NSS implementation/install exists; supplementary groups and negative/concurrency cases remain.
+nostrc-nxpb.3	high_effort	high	-	-	Collision-safe migration/import is a substantial identity and data-integrity change.
+nostrc-nxpb.2	high_effort	high	-	-	Authority lifecycle implementation and concurrency/crash guarantees remain broad.
+nostrc-ot2c.1	high_effort	high	-	-	Caller inventory and compatibility contract are not the same as independent review; notes still show lifecycle work incomplete.
+nostrc-zcll.1	high_effort	high	-	-	Protocol and worker contracts are partly documented; peer enforcement and exhaustive fixtures remain.
+nostrc-rb0e.1	high_effort	high	-	ceremony	Lab provisioning remains a broad infrastructure prerequisite; notes describe architecture and runtime gaps.
+nostrc-nxpb.1	high_effort	high	-	-	Identity API foundations exist, but cross-bucket contract/review, migration/admin dispatch, and Linux evidence remain.
+nostrc-1r5d	high_effort	high	-	-	Epic has several active review children; not empty and not superseded merely because implementation has progressed.
+nostrc-rb0e	high_effort	high	-	-	Epic has many open/in-progress children, including blocked prerequisites and acceptance work.
+nostrc-ot2c	high_effort	high	-	-	Epic has active lifecycle/provider work; child notes show incomplete protocol hardening.
+nostrc-zcll	high_effort	high	-	-	Epic has multiple active broker/PAM/provider tasks; not empty.
+nostrc-nxpb	high_effort	high	-	-	Epic retains open identity/migration/NSS/home work despite partial implementation.
+nostrc-0xd3	high_effort	high	-	ceremony	Live smoke gate remains blocked by four listed enrollment/package issues; closed ctest bead nostrc-m4y1 covered only a deferred test step.
+nostrc-z1fb	stale_superseded	high	-	-	QR greeter login is reported successful on a real phone; remaining layout polish is not this implementation scope.
+nostrc-rb0e.14	stale_superseded	high	-	-	Architecture decision was resolved by amd64 parity evidence on 2026-09-22.
+nostrc-rb0e.13	high_effort	high	-	ceremony	Real joined-host domain GDM acceptance remains a distinct installed-lab gate.
+nostrc-rb0e.12	high_effort	high	-	ceremony	Explorer/GNOME Files interoperability leg is reported green, but revocation/durable-handle acceptance remains.
+nostrc-rb0e.9	high_effort	high	-	-	Winbind profile implementation remains separate from real joined-host acceptance.
+nostrc-rb0e.8	high_effort	high	-	-	SMB acquisition has a working CLI path; GVFS/keyring integration and real mount remain.
+nostrc-rb0e.7	high_effort	high	-	-	Passdb adapter is verified, but authority-to-adapter service wiring and SID/revocation work remain.
+nostrc-rb0e.6	high_effort	high	-	-	Credential authority core exists; broker wiring, API/TLS and crash/restart acceptance remain.
+nostrc-svsj	unknown	low	-	-	Notes identify a UAF fix, not whether the reported publish failure is resolved; need current repro or user confirmation.
+nostrc-5clfn	unknown	low	-	-	Single observed exit-time crash; need repro/current shutdown ownership evidence to judge validity and effort.
+nostrc-m4jh	high_effort	med	-	-	Profile fetching crosses relay/network, SSRF-safe image handling, privilege boundary and AccountsService integration.
+nostrc-x1u8j	high_effort	med	-	ceremony	CI matrix plus Windows ARM64 and backend validation is broader than a quick fix; performance crossover adds measurement work.
+nostrc-6oaq	high_effort	med	-	-	Reducing retained state for large snapshots requires a data-structure/storage design while preserving schema v1.
+nostrc-b6h1	high_effort	med	-	-	VFS plugin proposal spans Samba ABI support and fault isolation; parent v1 dependency is unclear/currently may be landed.
+nostrc-ijtf	quick_fix	high	-	-	Profile exists; comment block around lines 38–42 is identified as parser warning source (gnome/nostr-homed/packaging/pam/nostr).
+nostrc-6quj	stale_superseded	high	-	-	SMB-off warning fix already present at lines 307–311 (gnome/nostr-homed/src/auth/nostr-authd.c); CI request itself may still be open.
