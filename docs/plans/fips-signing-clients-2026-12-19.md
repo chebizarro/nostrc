@@ -141,11 +141,13 @@ What the reference apps do (read from `btcforplebs/meshign` at `7953c5c` and `fi
 - Meshign embeds no node. It relies on the FIPS Node app. The kit's `meet/1` rule (`docs/MEET.md`) has a phone read public node adverts (kind 37195, `d=fips-overlay-v1`) from `wss://relay.damus.io`, `wss://nos.lol`, `wss://temp.iris.to` and `wss://relay.btcforplebs.com`, read-only. The phone never publishes an advert and uses no STUN; it dials out to a public node chosen by a shared ranking, and two phones meet there.
 - FIPS Node's status example lists `wss://offchain.pub` and `wss://relay.damus.io` as discovery relays, and two "recommended" public bootstrap peers.
 - In-tree `fipsd` already has schema defaults: advert and DM relays `wss://nos.lol` and `wss://offchain.pub`; STUN `stun.l.google.com:19302`, `stun.cloudflare.com:3478`, `global.stun.twilio.com:3478` (`fipsd/src/config/node.c:77-79`).
-- Armada: the only project found by that name (Soapbox's chat app) contains no FIPS mesh code, so it gave no data point.
+- Armada (`https://soapbox.pub/armada`, confirmed by the user): Soapbox's community chat app. It talks to ordinary Nostr relays (its page lists `nos.lol`, `relay.primal.net`, `relay.ditto.pub` and others) and offers Tor for self-hosting. It has no mesh, peer-to-peer or STUN code, so it gives no data point for mesh discovery.
 
 Recommendation: the client profile follows the phone pattern. It reads adverts and dials out; it publishes no advert and so needs no STUN server. Default advert relays are the union of the in-tree defaults and the `meet/1` list, overridable by the user. This keeps a client reachable from Meshign-style signers, which also only dial out, and avoids announcing a desktop app's node to relays.
 
-Not yet checked (C0): whether in-tree `libfipsnode` can read adverts without publishing one, whether it can pick public bootstrap peers the way `meet/1` does, and whether two dial-out-only nodes are routed to each other through a public node.
+What in-tree `fipsd` does today (read 2026-12-20): with Nostr rendezvous on and a UDP transport, the node sends STUN queries every time the transport binds, whether or not it advertises (`fipsd/src/nostr/traversal_io.c:536-558`). STUN is also how a node that starts a hole punch learns the public address it puts in its offer (`traversal_io.c:213-270`). A no-STUN client must therefore set `node.rendezvous.nostr.stun_servers: []` and `advertise: false`; validation allows this because it only requires STUN for publishing NAT adverts (`fipsd/src/config/validate.c:105-108`). The cost is that the client's punch offers carry only its LAN addresses.
+
+Not yet checked (C0): whether a direct punched path to a signer behind NAT still forms when the client offers no public address, whether in-tree `libfipsnode` can read adverts without publishing one, whether it can pick public bootstrap peers the way `meet/1` does, and whether two dial-out-only nodes are routed to each other through a public node.
 
 Grotto and Signet keep their own node code in this plan. Moving them onto the helper is a possible follow-up, not a prerequisite.
 
@@ -270,7 +272,7 @@ Whether each folds into an already-unreleased version is decided per bead agains
 
 ## 9. Open questions
 
-1. **Discovery defaults.** Is the recommendation in 4.3.1 (read adverts, dial out, publish nothing, no STUN) acceptable, and which project did "armada" refer to?
+1. **Discovery defaults.** Is the recommendation in 4.3.1 (read adverts, dial out, publish nothing, no STUN) acceptable? "Armada" is resolved: it is Soapbox's relay-based chat app and has no mesh discovery to copy.
 
 ## 10. References
 
