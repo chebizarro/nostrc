@@ -353,6 +353,8 @@ jobs:
           set -e
           d=tar/grotto-daemon-tcp
           install -D stage/usr/bin/grotto-daemon "$d/bin/grotto-daemon"
+          mkdir -p "$d/lib/grotto"
+          cp -a stage/usr/lib/grotto/. "$d/lib/grotto/"
           install -D -m644 stage/usr/share/systemd/user/grotto-daemon.service "$d/share/systemd/user/grotto-daemon.service"
           install -D apps/grotto/daemon/packaging/tar/install.sh "$d/scripts/install.sh"
           tar -C tar -czf "dist/grotto-daemon-tcp-${RELEASE_VERSION}-linux-${ARCH}.tar.gz" grotto-daemon-tcp
@@ -360,6 +362,9 @@ jobs:
         run: |
           set -e
           install -D stage/usr/bin/grotto-daemon AppDir/usr/bin/grotto-daemon
+          # The installed binary's RUNPATH is $ORIGIN/../lib/grotto.
+          mkdir -p AppDir/usr/lib/grotto
+          cp -a stage/usr/lib/grotto/. AppDir/usr/lib/grotto/
           mkdir -p AppDir/usr/share/applications
           printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Grotto Daemon (TCP)' \
             'Exec=grotto-daemon' 'Icon=grotto-daemon' 'Terminal=true' 'Categories=Utility;' \
