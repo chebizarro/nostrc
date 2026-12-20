@@ -233,7 +233,7 @@ static void rig_stop(rig *r)
 }
 static uint16_t port_of(fipsd_transport *t)
 {
-    fips_transport_addr a; const char *text; size_t len; char buf[96];
+    fips_transport_addr a; const char *text = NULL; size_t len = 0; char buf[96];
     assert(fipsd_udp_address(t, &a) && fips_transport_addr_as_str(&a, &text, &len) == FIPS_OK && len < sizeof buf);
     memcpy(buf, text, len); buf[len] = 0;
     const char *colon = strrchr(buf, ':'); assert(colon);

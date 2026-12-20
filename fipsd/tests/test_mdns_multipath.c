@@ -362,7 +362,7 @@ int main(void)
         fipsd_mdns_event started;
         assert(await_started(i, &started)->addr.port);
         lan_port[i] = started.addr.port; /* the lowest-id UDP transport's: lan */
-        fips_transport_addr a; const char *text; size_t len; char buf[64]; unsigned port = 0;
+        fips_transport_addr a; const char *text = NULL; size_t len = 0; char buf[64]; unsigned port = 0;
         assert(fipsd_udp_address(lan[i], &a) && fips_transport_addr_as_str(&a, &text, &len) == FIPS_OK && len < sizeof buf);
         memcpy(buf, text, len); buf[len] = 0;
         assert(strrchr(buf, ':') && sscanf(strrchr(buf, ':') + 1, "%u", &port) == 1 && port == lan_port[i]);

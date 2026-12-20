@@ -198,6 +198,12 @@ target_link_libraries(nostr PUBLIC ${LWS_LIBRARIES} libgo OpenSSL::SSL OpenSSL::
 if(NOSTR_WITH_GLIB)
   target_link_libraries(nostr PUBLIC PkgConfig::GLIB)
 endif()
+# connection.c pins relay destinations with inet_pton/inet_ntop (Winsock). A
+# static libnostr must carry that to every consumer, not only the tests that
+# happened to add ws2_32 themselves (relay_smoke failed to link on MinGW).
+if(WIN32)
+  target_link_libraries(nostr PUBLIC ws2_32)
+endif()
 
 # (Previous external vendor toggles fully removed.)
 
@@ -654,6 +660,9 @@ if(LIBNOSTR_WITH_NOSTRDB AND TARGET nostrdb)
   endif()
 endif()
 string(APPEND NOSTR_PKG_LIBS_PRIVATE " ${_core_LIBS}")
+if(WIN32)
+  string(APPEND NOSTR_PKG_LIBS_PRIVATE " -lws2_32")
+endif()
 # Derive the prefix from the installed .pc, including multiarch lib directories.
 # This also honors cmake --install --prefix instead of baking the build prefix.
 file(RELATIVE_PATH LIBNOSTR_PC_PREFIX_RELATIVE
