@@ -20,6 +20,7 @@ import xml.etree.ElementTree as ET
 
 import ctest_quarantine as quarantine
 import test_selection as selection
+import test_selection_macos_nip5f_tcp as macos_tcp
 
 
 DEFAULT_PROFILES = {
@@ -65,6 +66,32 @@ def fixture_capabilities(build, configuration, names):
         return set()  # Older standalone projects rely on the check contract.
     descriptors = selection.read_json(path)["tests"]
     return {cap for item in descriptors if item["name"] in names for cap in item.get("requires", [])}
+
+
+def _legacy_macos_tcp_exclusion(policy, profile_id, source, names, closure):
+    """Apply the one authored legacy macOS NIP-5F TCP record to a broad closure.
+
+    A broad run executes the whole configured universe. On core.macos.asan that
+    universe holds test_nip5f_tcp, which no check claims there and whose
+    signer_endpoint the profile never provisions (nostrc-0cfsg.36.9). The
+    attested route already excludes it under the authored coverage_gaps record;
+    this is the same record, validated the same way. The registration is
+    accounted not_executed/nonvalidation, never passed. Any drift, a missing
+    record, a claiming check or a signer in the environment refuses.
+    """
+    if profile_id != macos_tcp.PROFILE or macos_tcp.REGISTRATION not in closure or macos_tcp.REGISTRATION in names:
+        return closure, []
+    try:
+        records = macos_tcp.records(policy)
+        if not records:
+            return closure, []
+        macos_tcp.validate_policy(policy, records[0], source)
+        macos_tcp.require_unconfigured_environment(os.environ)
+    except macos_tcp.ApplicabilityError as exc:
+        raise RuntimeError(str(exc)) from exc
+    return ([name for name in closure if name != macos_tcp.REGISTRATION],
+            [{"id": records[0]["id"], "registrations": [macos_tcp.REGISTRATION], "status": "not_executed",
+              "validation": "nonvalidation", "tracking": records[0]["tracking"]}])
 
 
 def ctest_regex(names):
@@ -330,6 +357,9 @@ def run(policy, plan, source, directory, record, *, command, materialize, profil
                 closure = fixture_closure(export, names)
                 if plan["effective_mode"] == "broad" or profile_id in plan.get("metadata_broad_profiles", []):
                     closure = sorted(test["name"] for test in export["tests"])
+                    closure, excluded = _legacy_macos_tcp_exclusion(policy, profile_id, source, names, closure)
+                    if excluded:
+                        state["excluded_registrations"] = excluded
                 fixture_caps = fixture_capabilities(build, configuration, closure)
                 extra = fixture_caps - caps - {"private_bus", "display"}
                 if extra:
