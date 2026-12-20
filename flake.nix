@@ -7,7 +7,8 @@
   };
 
   outputs = { self, nixpkgs, flake-utils }:
-    flake-utils.lib.eachDefaultSystem (system:
+    # All packages (including the desktop apps) currently support Linux only.
+    flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
       let
         pkgs = import nixpkgs { inherit system; };
         # The desktop apps (W30, nostrc-csrz). Both link the in-tree
@@ -99,8 +100,77 @@
               platforms = platforms.linux;
             };
           };
+          nostrc-relay = pkgs.stdenv.mkDerivation {
+            pname = "nostrc-relay";
+            version = "2.6.0";
+            src = ./.;
+            nativeBuildInputs = with pkgs; [ cmake ninja pkg-config python3 ];
+            propagatedBuildInputs = with pkgs; [
+              curl glib jansson libsodium libsysprof-capture libwebsockets openssl secp256k1
+            ];
+            cmakeBuildType = "Release";
+            cmakeFlags = [
+              "-DCMAKE_INSTALL_LIBDIR=lib"
+              "-DCMAKE_INSTALL_INCLUDEDIR=include"
+              "-DCMAKE_POLICY_VERSION_MINIMUM=3.10"
+              "-DBUILD_SHARED_LIBS=OFF"
+              "-DNOSTR_USE_SYSTEM_NSYNC=OFF"
+            ] ++ map (option: "-D${option}=OFF") [
+              "BUILD_TESTING" "BUILD_NOSTR_GTK" "BUILD_NOSTR_GOBJECT"
+              "BUILD_APPS" "BUILD_RELAYD" "SIGNET_ENABLE" "WITH_NOSTRDB"
+              "BUILD_FIPS" "BUILD_LIBHANAMI" "BUILD_LIBMARMOT"
+              "BUILD_MARMOT_GOBJECT" "BUILD_LIBBLOSSOM" "BUILD_LIBVAULT"
+              "BUILD_LIBPORTHOME"
+            ];
+            postInstall = ''
+              install -Dm644 "$src/LICENSE" "$out/share/doc/nostrc-relay/LICENSE"
+              install -Dm644 "$src/third_party/nsync/LICENSE" "$out/share/doc/nostrc-relay/nsync-LICENSE"
+            '';
+            meta = with pkgs.lib; {
+              description = "Static nostrc libraries for metiq relay chat";
+              license = with licenses; [ mit asl20 ];
+              platforms = platforms.linux;
+            };
+          };
           # The native signer is one GUI+daemon output, also for headless use.
           grotto-daemon = self.packages.${system}.grotto;
+        };
+        checks = {
+          nostrc-relay = pkgs.stdenv.mkDerivation {
+            name = "nostrc-relay-pkg-config-check";
+            dontUnpack = true;
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ self.packages.${system}.nostrc-relay ];
+            buildPhase = ''
+              runHook preBuild
+              pkg-config --atleast-version=2.5.2 nostr
+              cat > smoke.c <<'EOF'
+              #include <stdlib.h>
+              #include <nostr-event.h>
+              #include <nostr/nip19/nip19.h>
+              #include <nostr/nip44/nip44.h>
+              #include <nostr/nip59/nip59.h>
+
+              int main(void) {
+                  NostrEvent *event = nostr_event_new();
+                  if (!event) return 1;
+                  nostr_event_free(event);
+                  uint8_t key[32] = {0}, peer[32] = {0}, conversation[32];
+                  char *npub = NULL;
+                  int64_t timestamp;
+                  if (nostr_nip19_encode_npub(peer, &npub) != 0) return 1;
+                  free(npub);
+                  (void)nostr_nip44_convkey(key, peer, conversation);
+                  return nostr_nip59_randomize_timestamp(100, 1, &timestamp) != 0;
+              }
+              EOF
+              $CC smoke.c -o smoke -L"$(pkg-config --variable=libdir nostr)" -lnip19 \
+                $(pkg-config --static --cflags --libs nip59 nip44 nostr)
+              ./smoke
+              runHook postBuild
+            '';
+            installPhase = "touch $out";
+          };
         };
         defaultPackage = self.packages.${system}.grotto-daemon;
 
@@ -110,6 +180,7 @@
         };
       }) // {
         overlays.default = final: prev: {
+          nostrc-relay = self.packages.${final.system}.nostrc-relay;
           groundhog = self.packages.${final.system}.groundhog;
           grotto = self.packages.${final.system}.grotto;
           grotto-daemon = self.packages.${final.system}.grotto-daemon;
