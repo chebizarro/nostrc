@@ -529,7 +529,7 @@ Child agents work on their own branches in separate worktrees, and the coordinat
 
 - [x] **A. DM core:** §12 items 0–2. Fixtures, shared types, DM parser/reducer, v17 ledger. Branch `agent-activity-dm-core`. Merged `5a4e64941` (nostrc-7al59.1).
 - [x] **B. Advertisement:** §12 item 4. Preference, mode plumbing, kind-14 tag. Branch `agent-activity-advertise`. Merged `30659ab1d` (the integration branch does not ship before A2).
-- [ ] **A2. DM UI:** §12 item 3. Inbox routing, model, timeline merge, rows, version bump. Branch `agent-activity-dm-ui`.
+- [x] **A2. DM UI:** §12 item 3. Inbox routing, model, timeline merge, rows, version bump. Branch `agent-activity-dm-ui`. Merged `671ab1300` (nostrc-7al59.3).
 - [ ] **C. Live reasoning:** §12 item 5. Branch `agent-activity-live`.
 - [ ] **D. Marmot upgrade:** §12 item 6. Branch `agent-activity-marmot`.
 - [ ] Protocol review (`nostr-protocol-smells`) and affected `scripts/test-gate.sh` run on the integrated branch.
