@@ -248,6 +248,7 @@ GSETTINGS = {
     # §7.11 Network / Connection (§4.2).
     "allow-local-network": Key("b", "false"),
     # §7.11 Privacy / Calls: service gate, no UI in the signalling change.
+    "private-agent-activity": Key("b", "false"),
     "allow-calls-from-unaccepted": Key("b", "false"),
     "network-mode": Key("s", "'system'", ("system", "none", "tor")),
     "tor-socks-address": Key("s", "'127.0.0.1:9050'"),

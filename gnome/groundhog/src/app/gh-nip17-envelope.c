@@ -396,7 +396,8 @@ dm_kind(gint kind)
  * now, expires_at 0 never. */
 static gchar *
 rumor_new_kind(const gchar *sender, const gchar *const *recipients, gint kind,
-               const gchar *content, GPtrArray *extra, gint64 created_at, gint64 expires_at,
+               const gchar *content, GPtrArray *extra, GPtrArray *emoji,
+               GhAgentActivityMode mode, gint64 created_at, gint64 expires_at,
                gchar **out_id, GError **error)
 {
   NostrEvent *rumor = nostr_nip17_create_rumor(sender, recipients[0], content, created_at);
@@ -413,6 +414,13 @@ rumor_new_kind(const gchar *sender, const gchar *const *recipients, gint kind,
   }
   if (expires_at)
     nostr_tags_append(nostr_event_get_tags(rumor), expiration_tag_new(expires_at));
+  if (!gh_emoji_append(rumor, emoji, error)) {
+    nostr_event_free(rumor);
+    return NULL;
+  }
+  if (kind == 14 && (mode == GH_AGENT_ACTIVITY_SUMMARY || mode == GH_AGENT_ACTIVITY_SUMMARY_LIVE))
+    nostr_tags_append(nostr_event_get_tags(rumor), nostr_tag_new("agent_activity", "1",
+        mode == GH_AGENT_ACTIVITY_SUMMARY_LIVE ? "summary+live" : "summary", NULL));
   rumor->id = nostr_event_get_id(rumor);
   if (!rumor->id || nostr_event_validate_id(rumor, NULL) != NOSTR_EVENT_VALIDATION_OK ||
       rumor->sig != NULL) {
@@ -439,7 +447,8 @@ static gchar *
 rumor_new(const gchar *sender, const gchar *const *recipients, const gchar *content,
           gint64 created_at, gint64 expires_at, gchar **out_id, GError **error)
 {
-  return rumor_new_kind(sender, recipients, 14, content, NULL, created_at, expires_at, out_id,
+  return rumor_new_kind(sender, recipients, 14, content, NULL, NULL, GH_AGENT_ACTIVITY_NONE,
+                        created_at, expires_at, out_id,
                         error);
 }
 
@@ -518,7 +527,7 @@ gh_nip17_rumor_new_poll_room(const gchar *sender_pubkey_hex,
     NostrTag *source = nostr_tags_get(poll_tags, i);
     const gchar *key = source ? nostr_tag_get_key(source) : NULL;
     if (!key || g_strcmp0(key, "h") == 0 || g_strcmp0(key, "p") == 0 ||
-        g_strcmp0(key, "expiration") == 0)
+        g_strcmp0(key, "expiration") == 0 || g_strcmp0(key, "agent_activity") == 0)
       continue;
     NostrTag *copy = nostr_tag_new(key, NULL);
     for (gsize j = 1; j < nostr_tag_size(source); j++)
@@ -616,9 +625,22 @@ gh_nip17_rumor_new_room_with_tags(const gchar *sender, const gchar *const *recip
                                    gint64 created_at, gint64 expires_at,
                                    gchar **out_id, GError **error)
 {
-  g_autofree gchar *json = gh_nip17_rumor_new_room(sender, recipients, content,
-                                                  created_at, expires_at, NULL, error);
-  return json ? gh_emoji_tag_event(json, tags, out_id, error) : NULL;
+  return gh_nip17_rumor_new_room_with_activity(sender, recipients, content, tags,
+      GH_AGENT_ACTIVITY_NONE, created_at, expires_at, out_id, error);
+}
+
+gchar *
+gh_nip17_rumor_new_room_with_activity(const gchar *sender_pubkey_hex, const gchar *const *recipients,
+    const gchar *content, GPtrArray *tags, GhAgentActivityMode mode,
+    gint64 created_at, gint64 expires_at, gchar **out_id, GError **error)
+{
+  g_autofree gchar *sender = NULL;
+  g_auto(GStrv) room = room_rumor_check(sender_pubkey_hex, recipients, content, created_at,
+                                       expires_at, &sender, error);
+  if (!room)
+    return NULL;
+  return rumor_new_kind(sender, (const gchar *const *)room, 14, content, NULL, tags, mode,
+                        created_at, expires_at, out_id, error);
 }
 
 gchar *
@@ -639,6 +661,7 @@ gh_nip17_rumor_new_file_room(const gchar *sender_pubkey_hex, const gchar *const 
   if (!room)
     return NULL;
   return rumor_new_kind(sender, (const gchar *const *)room, GH_NIP17_FILE_KIND, file->url, tags,
+                        NULL, GH_AGENT_ACTIVITY_NONE,
                         created_at, expires_at, out_rumor_id, error);
 }
 
@@ -678,6 +701,7 @@ gh_nip17_rumor_new_reaction_room(const gchar *sender_pubkey_hex,
    * otherwise identical off/on reactions in that second need distinct ids. */
   g_ptr_array_add(extra, (gpointer)nonce_pair);
   return rumor_new_kind(sender, (const gchar *const *)room, 7, emoji, extra,
+                        NULL, GH_AGENT_ACTIVITY_NONE,
                         created_at, 0, out_rumor_id, error);
 }
 
@@ -704,6 +728,7 @@ gh_nip17_rumor_new_deletion_room(const gchar *sender_pubkey_hex,
   const gchar *e_pair[] = { "e", target_event_id, NULL };
   g_ptr_array_add(extra, (gpointer)e_pair);
   return rumor_new_kind(sender, (const gchar *const *)room, 5, "", extra,
+                        NULL, GH_AGENT_ACTIVITY_NONE,
                         created_at, 0, out_rumor_id, error);
 }
 
