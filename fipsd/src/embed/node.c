@@ -468,7 +468,9 @@ int fips_node_create(const fips_node_config *c, fips_node **out, char *error, si
             node_free(node);
             return EIO;
         }
-        node->rendezvous_seen = fipsd_assembly_rendezvous(node->assembly) ? FIPS_RENDEZVOUS_CONNECTING : FIPS_RENDEZVOUS_NONE;
+        fipsd_nostr_runtime *rendezvous = fipsd_assembly_rendezvous(node->assembly);
+        fipsd_nostr_runtime_defer_early_offers(rendezvous);
+        node->rendezvous_seen = rendezvous ? FIPS_RENDEZVOUS_CONNECTING : FIPS_RENDEZVOUS_NONE;
         node->events_subsystem = (fipsd_subsystem){.name = "fipsnode-events", .start = events_start,
                                                    .stop = events_stop, .user = node};
         node->lan = fipsd_assembly_mdns(node->assembly);

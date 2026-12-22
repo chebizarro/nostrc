@@ -73,6 +73,12 @@ typedef struct {
     uint64_t created, expires;
     fipsd_nostr_advert *advert;
 } peer_slot;
+enum { EARLY_OFFER_SLOTS = 16, EARLY_OFFER_MS = 10000 };
+typedef struct {
+    NostrEvent *event;
+    uint8_t sender[32];
+    uint64_t until;
+} early_offer;
 typedef struct {
     char sender[64], session[FIPSD_NOSTR_SESSION_MAX + 1];
     uint64_t expires;
@@ -137,6 +143,8 @@ struct fipsd_nostr_runtime {
     bool admit_ready;
     uint8_t (*admitted)[32];
     size_t admitted_count, admitted_cap;
+    bool defer_early_offers;
+    early_offer early[EARLY_OFFER_SLOTS]; /* actor-owned, not admission slots */
     /* Host-visible health (nostrc-edu77): recomputed by the actor after each
      * event it handles; the published copy is read under health_mu. */
     GoContext *host_context;  /* the host runtime's: its shutdown cancels it before stop() */
@@ -785,10 +793,10 @@ static size_t admitted_index(const fipsd_nostr_runtime *r, const uint8_t key[32]
     while (i < r->admitted_count && memcmp(r->admitted[i], key, 32)) ++i;
     return i;
 }
-static bool runtime_admitted(fipsd_nostr_runtime *r, const fips_peer_identity *sender)
+bool fipsd_nostr_runtime_peer_admitted(fipsd_nostr_runtime *r, const uint8_t key[32])
 {
     pthread_mutex_lock(&r->admit_mu);
-    bool admitted = admitted_index(r, sender->pubkey.bytes) < r->admitted_count;
+    bool admitted = admitted_index(r, key) < r->admitted_count;
     pthread_mutex_unlock(&r->admit_mu);
     return admitted;
 }
@@ -797,7 +805,7 @@ static bool runtime_admitted(fipsd_nostr_runtime *r, const fips_peer_identity *s
  * published configuration's and the host's runtime peers. */
 static bool traversal_allowed(fipsd_nostr_runtime *r, const fips_peer_identity *sender)
 {
-    if (runtime_admitted(r, sender)) return true;
+    if (fipsd_nostr_runtime_peer_admitted(r, sender->pubkey.bytes)) return true;
     if (!r->node) {
         /* Standalone runtime has no reload source; use the validated startup set. */
         char hex[65]; sodium_bin2hex(hex, sizeof hex, sender->pubkey.bytes, 32);
@@ -823,7 +831,36 @@ static bool traversal_allowed(fipsd_nostr_runtime *r, const fips_peer_identity *
     return allowed;
 }
 
-static void receive_signal(fipsd_nostr_runtime *r, NostrEvent *e)
+static void clear_early(early_offer *slot)
+{
+    nostr_event_free(slot->event);
+    *slot = (early_offer){0};
+}
+
+static void expire_early(fipsd_nostr_runtime *r, uint64_t now)
+{
+    for (size_t i = 0; i < EARLY_OFFER_SLOTS; ++i)
+        if (r->early[i].event && r->early[i].until <= now) clear_early(&r->early[i]);
+}
+
+/* The enclosing, already-verified event is revalidated when admitted:
+ * both NIP-40 and the inner offer have their own expiry. Do not answer,
+ * reserve a session, or share candidates for an unadmitted sender. */
+static bool hold_early(fipsd_nostr_runtime *r, const uint8_t key[32], NostrEvent *event, uint64_t now)
+{
+    expire_early(r, now);
+    early_offer *empty = NULL;
+    for (size_t i = 0; i < EARLY_OFFER_SLOTS; ++i) {
+        early_offer *slot = &r->early[i];
+        if (!slot->event && !empty) empty = slot;
+        if (slot->event && !memcmp(slot->sender, key, 32)) return false;
+    }
+    if (!empty) return false;
+    *empty = (early_offer){.event = event, .until = fn_add(now, EARLY_OFFER_MS)};
+    memcpy(empty->sender, key, 32);
+    return true;
+}
+static void receive_signal(fipsd_nostr_runtime *r, NostrEvent *e, bool may_defer)
 {
     fipsd_nostr_traversal p; fipsd_nostr_freshness fresh;
     fipsd_nostr_status status = fipsd_nostr_traversal_open(r->identity, e, wall(), fn_mul1000(r->signal_ttl), &p, &fresh);
@@ -855,8 +892,9 @@ static void receive_signal(fipsd_nostr_runtime *r, NostrEvent *e)
         }
     } else {
         fips_peer_identity sender;
-        bool allowed = r->open || (fips_peer_identity_from_npub(r->secp, p.sender_npub,
-            strlen(p.sender_npub), &sender) == FIPS_IDENTITY_OK && traversal_allowed(r, &sender));
+        bool valid_sender = fips_peer_identity_from_npub(r->secp, p.sender_npub,
+            strlen(p.sender_npub), &sender) == FIPS_IDENTITY_OK;
+        bool allowed = r->open || (valid_sender && traversal_allowed(r, &sender));
         if (!allowed) {
             uint64_t now = mono();
             ++r->offer_refused;
@@ -865,6 +903,12 @@ static void receive_signal(fipsd_nostr_runtime *r, NostrEvent *e)
                 FIPSD_WARN("nostr", "traversal offers from non-traversal peers refused sender=%s count=%llu",
                     p.sender_npub, (unsigned long long)r->offer_refused);
                 r->offer_warn_at = fn_add(now, 60000); r->offer_refused = 0;
+            }
+            if (may_defer && r->defer_early_offers && !r->disabled && valid_sender &&
+                hold_early(r, sender.pubkey.bytes, e, now)) {
+                FIPSD_DEBUG("nostr", "traversal offer held pending runtime admission");
+                if (r->driver.signal_admission) r->driver.signal_admission(r->driver.user, p.session_id, false);
+                return;
             }
         }
         session_slot *s = allowed ? reserve_session(r, &p, false) : NULL;
@@ -875,6 +919,25 @@ static void receive_signal(fipsd_nostr_runtime *r, NostrEvent *e)
         }
     }
     awaiting(r); nostr_event_free(e);
+}
+static void take_early(fipsd_nostr_runtime *r, const char *hex, bool apply)
+{
+    if (!r->defer_early_offers) return;
+    expire_early(r, mono());
+    uint8_t key[32];
+    if (sodium_hex2bin(key, sizeof key, hex, 64, NULL, NULL, NULL)) return;
+    for (size_t i = 0; i < EARLY_OFFER_SLOTS; ++i) {
+        early_offer *slot = &r->early[i];
+        if (!slot->event || memcmp(slot->sender, key, 32)) continue;
+        if (apply && !fipsd_nostr_runtime_peer_admitted(r, key)) return;
+        NostrEvent *event = slot->event;
+        *slot = (early_offer){0};
+        if (apply) {
+            FIPSD_DEBUG("nostr", "replaying deferred traversal offer after runtime admission");
+            receive_signal(r, event, false);
+        } else nostr_event_free(event);
+        break;
+    }
 }
 /* A refetch waiting out a relay's rate limit fails with its connection or
  * the actor: SKIPPED, as any refetch that could not complete. */
@@ -1116,6 +1179,7 @@ static void process(fipsd_nostr_runtime *r, message *m)
         break;
     case AUTH: if (s && s->usable) authenticate(r, s); break;
     case TRACK: {
+        take_early(r, m->peer, true);
         /* Held authors never exceed the cache (add_peer's bound), so an
          * open-discovery entry, the one nearest expiry, makes room. */
         peer_slot *p = peer(r, m->peer, true);
@@ -1130,6 +1194,7 @@ static void process(fipsd_nostr_runtime *r, message *m)
         break;
     }
     case UNTRACK: {
+        take_early(r, m->peer, false);
         peer_slot *p = peer(r, m->peer, false);
         if (p && p->configured && !p->listed) {
             free(p->advert); *p = (peer_slot){0};
@@ -1258,6 +1323,9 @@ static void *run(void *user)
             if (r->sessions[i].expires && r->sessions[i].expires < deadline) deadline = r->sessions[i].expires;
         for (size_t i = 0; i < r->outgoing_cap; ++i)
             if (r->outgoing[i].expires && r->outgoing[i].expires < deadline) deadline = r->outgoing[i].expires;
+        if (r->defer_early_offers)
+            for (size_t i = 0; i < EARLY_OFFER_SLOTS; ++i)
+                if (r->early[i].event && r->early[i].until < deadline) deadline = r->early[i].until;
         void *payload = NULL;
         GoSelectCase cases[] = {
             {.op = GO_SELECT_RECEIVE, .chan = go_context_done(r->cancel.context)},
@@ -1273,7 +1341,7 @@ static void *run(void *user)
             go_select_timeout(cases, count, deadline > now ? deadline - now : 0);
         if (selected.selected_case == 0) break;
         if (selected.selected_case == 1 || selected.selected_case == 2) { process(r, payload); discard(payload); }
-        else if (selected.selected_case == 3) receive_signal(r, payload);
+        else if (selected.selected_case == 3) receive_signal(r, payload, true);
         else if (selected.selected_case == 4) publish_local(r, NULL, true);
         /* Coalesce a burst of TRACK/UNTRACKs (host peer_add/_remove) into one
          * advert REQ replacement: take the commands already queued, in order. */
@@ -1287,6 +1355,7 @@ static void *run(void *user)
             if (!resubscribe_adverts(r)) r->cancel.cancel(r->cancel.context);
         }
         now = mono();
+        if (r->defer_early_offers) expire_early(r, now);
         if (fn_sweep_take(&r->startup_sweep, now)) {
             stop_sweep_timer(r);
             if (!canceled(r)) catchup(r, true, SIZE_MAX);
@@ -1462,6 +1531,10 @@ fail:
     fipsd_nostr_runtime_destroy(r); return NULL;
 }
 fipsd_subsystem *fipsd_nostr_runtime_subsystem(fipsd_nostr_runtime *r) { return r ? &r->subsystem : NULL; }
+void fipsd_nostr_runtime_defer_early_offers(fipsd_nostr_runtime *r)
+{
+    if (r) r->defer_early_offers = !r->open && !r->disabled;
+}
 void fipsd_nostr_runtime_destroy(fipsd_nostr_runtime *r)
 {
     if (!r) return;
@@ -1469,6 +1542,7 @@ void fipsd_nostr_runtime_destroy(fipsd_nostr_runtime *r)
     if (r->driver.destroy) r->driver.destroy(r->driver.user);
     if (r->cancel.context) { r->cancel.cancel(r->cancel.context); go_context_unref(r->cancel.context); }
     if (r->router_ready) fipsd_signal_router_clear(&r->router);
+    for (size_t i = 0; i < EARLY_OFFER_SLOTS; ++i) clear_early(&r->early[i]);
     if (r->peers) for (size_t i = 0; i < r->peer_cap; ++i) free(r->peers[i].advert);
     if (r->sessions) for (size_t i = 0; i < r->session_cap; ++i) free(r->sessions[i].offer);
     if (r->outgoing) for (size_t i = 0; i < r->outgoing_cap; ++i) free(r->outgoing[i].offer);
