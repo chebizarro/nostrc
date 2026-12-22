@@ -47,7 +47,10 @@ typedef struct {
   const gchar *wrap_id;
   GhStoreDisposition disposition;
   GhStoreAgentActivityResult result;
+  gboolean inserted;
 } Admission;
+
+static gboolean insert_event(GhStore *store, Admission *a, GError **error);
 
 static gboolean
 admit(GhStore *store, gpointer data, GError **error)
@@ -68,6 +71,13 @@ admit(GhStore *store, gpointer data, GError **error)
   if (!gh_store_seen_add(store, GH_STORE_SEEN_RUMOR, e->event_id, error))
     return FALSE;
 
+  return insert_event(store, a, error);
+}
+
+static gboolean
+insert_event(GhStore *store, Admission *a, GError **error)
+{
+  const GhAgentActivityEvent *e = a->event;
   gint64 now = gh_clock_get_unix(gh_store_get_clock(store));
   a->result = GH_STORE_AGENT_ACTIVITY_HIDDEN;
   if (a->disposition == GH_STORE_DISPOSITION_DROP || (e->expires_at.present && e->expires_at.value <= now))
@@ -87,7 +97,8 @@ admit(GhStore *store, gpointer data, GError **error)
   int rc = sqlite3_step(stmt);
   if (rc != SQLITE_DONE)
     return gh_store_set_sqlite_error(store, rc, "Admitting durable activity", error);
-  if (sqlite3_changes(gh_store_get_db(store)) && a->disposition == GH_STORE_DISPOSITION_VISIBLE)
+  a->inserted = sqlite3_changes(gh_store_get_db(store)) > 0;
+  if (a->inserted && a->disposition == GH_STORE_DISPOSITION_VISIBLE)
     a->result = GH_STORE_AGENT_ACTIVITY_NEW;
   return TRUE;
 }
@@ -97,8 +108,7 @@ gh_store_agent_activity_admit(GhStore *store, const GhAgentActivityEvent *event,
     const gchar *wrap_id, GhStoreDisposition disposition,
     GhStoreAgentActivityResult *out_result, GError **error)
 {
-  /* Only the durable DM parser produces admissible events today. MLS will
-   * need its own ratchet/visibility transaction and replay policy. */
+  /* DM owns wrap/rumor seen IDs; MLS owns its enclosing ratchet transaction. */
   if (!store || !event || event->backend != GH_AGENT_ACTIVITY_NIP17 || !wrap_id ||
       event->type < GH_AGENT_ACTIVITY_TURN || event->type > GH_AGENT_ACTIVITY_PLAN ||
       event->live_until.present || event->mls_epoch.present || !event->room_key ||
@@ -117,6 +127,29 @@ gh_store_agent_activity_admit(GhStore *store, const GhAgentActivityEvent *event,
     return FALSE;
   if (out_result)
     *out_result = args.result;
+  return TRUE;
+}
+
+gboolean
+gh_store_agent_activity_insert_mls(GhStore *store, const GhAgentActivityEvent *event,
+    GhStoreDisposition disposition, gboolean *changed, GError **error)
+{
+  *changed = FALSE;
+  if (!gh_store_get_transaction_depth(store) || event->backend != GH_AGENT_ACTIVITY_MLS ||
+      !event->mls_epoch.present || event->request_id || event->live_until.present ||
+      !g_strcmp0(event->wire_type, "reasoning")) {
+    g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_INVALID, "Invalid MLS activity admission");
+    return FALSE;
+  }
+  gboolean withdrawn;
+  if (!gh_store_mls_is_withdrawn(store, event->room_key, event->event_id, &withdrawn, error))
+    return FALSE;
+  if (withdrawn)
+    return TRUE;
+  Admission args = { .event = event, .disposition = disposition };
+  if (!insert_event(store, &args, error))
+    return FALSE;
+  *changed = args.inserted;
   return TRUE;
 }
 

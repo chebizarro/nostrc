@@ -38,6 +38,7 @@ gh_agent_activity_event_free(GhAgentActivityEvent *event)
   g_free(event->title);
   g_free(event->harness);
   g_free(event->item_id);
+  g_free(event->session_id);
   g_free(event->turn_id);
   g_free(event->request_id);
   g_free(event->content);
@@ -54,6 +55,7 @@ gh_agent_activity_presentation_free(GhAgentActivityPresentation *p)
   g_free(p->fallback);
   g_free(p->request_id);
   g_free(p->turn_id);
+  g_free(p->session_scope);
   g_free(p->anchor_id);
   fields_clear(&p->fields);
   g_free(p);
@@ -121,11 +123,15 @@ gh_agent_activity_presentation_new(const GhAgentActivityEvent *anchor,
   p->state = winner->state;
   p->title = gh_agent_activity_compact_text(winner->title, 140);
   p->turn_id = g_strdup(anchor->turn_id);
+  if (anchor->backend == GH_AGENT_ACTIVITY_MLS && anchor->session_id && *anchor->session_id)
+    p->session_scope = g_strdup_printf("%zu:%s:%s", strlen(anchor->harness),
+                                       anchor->harness, anchor->session_id);
   p->request_id = g_strdup(anchor->request_id);
   p->anchor_id = g_strdup(anchor->event_id);
   p->created_at = anchor->created_at;
   p->wire_seq = anchor->wire_seq;
   p->provisional = g_strcmp0(anchor->event_id, anchor->root_id) != 0;
+  p->peer_shortened = winner->peer_shortened;
   for (guint i = 0; i < GH_AGENT_ACTIVITY_N_CUTS; i++)
     p->peer_shortened |= winner->cuts[i].present;
 
@@ -161,6 +167,7 @@ gh_agent_activity_presentation_new(const GhAgentActivityEvent *anchor,
       p->fallback = gh_agent_activity_compact_text(winner->content, 160);
     break;
   case GH_AGENT_ACTIVITY_GENERIC:
+    p->fallback = gh_agent_activity_compact_text(winner->content, 160);
     break; /* Never render an unknown body's raw JSON. */
   }
   return p;
@@ -187,6 +194,17 @@ fields_equal(const GhAgentActivityFields *a, const GhAgentActivityFields *b)
   return TRUE;
 }
 
+gchar *
+gh_agent_activity_item_dup_sequence_scope(const GhAgentActivityItem *item)
+{
+  const GhAgentActivityPresentation *p = gh_agent_activity_item_get_presentation(item);
+  GhAgentActivityBackend backend = gh_agent_activity_item_get_backend(item);
+  const gchar *author = gh_agent_activity_item_get_author(item);
+  if (backend == GH_AGENT_ACTIVITY_MLS)
+    return p->session_scope ? g_strdup_printf("%d:%s:%s", backend, author, p->session_scope) : NULL;
+  return g_strdup_printf("%d:%s:%s:%s", backend, author, p->request_id, p->turn_id);
+}
+
 static gboolean
 presentation_equal(const GhAgentActivityPresentation *a, const GhAgentActivityPresentation *b)
 {
@@ -196,6 +214,7 @@ presentation_equal(const GhAgentActivityPresentation *a, const GhAgentActivityPr
     a->peer_shortened == b->peer_shortened && !g_strcmp0(a->title, b->title) &&
     !g_strcmp0(a->fallback, b->fallback) && !g_strcmp0(a->anchor_id, b->anchor_id) &&
     !g_strcmp0(a->request_id, b->request_id) && !g_strcmp0(a->turn_id, b->turn_id) &&
+    !g_strcmp0(a->session_scope, b->session_scope) &&
     fields_equal(&a->fields, &b->fields));
 }
 

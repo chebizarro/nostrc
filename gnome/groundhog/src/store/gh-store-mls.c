@@ -1,5 +1,7 @@
 #include "gh-store-mls.h"
 #include "gh-agent-event.h"
+#include "gh-agent-activity-marmot.h"
+#include "gh-store-agent-activity.h"
 
 #include "gh-conversation-private.h"
 #include "gh-mls-imeta.h"
@@ -95,6 +97,34 @@ invalid(GError **error, const gchar *message)
 {
   g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_INVALID, message);
   return FALSE;
+}
+
+gboolean
+gh_store_mls_withdraw_message(GhStore *store, const gchar *group, const gchar *id, GError **error)
+{
+  g_return_val_if_fail(gh_store_get_transaction_depth(store) > 0, FALSE);
+  if (!gh_store_mls_mark_withdrawn(store, group, id, error))
+    return FALSE;
+  sqlite3_stmt *stmt = prepare(store,
+    "DELETE FROM agent_activity_events WHERE backend=3 AND room_key=?1 AND event_id=?2", error);
+  if (!stmt)
+    return FALSE;
+  BIND(bind_text(stmt, 1, group));
+  BIND(bind_text(stmt, 2, id));
+  gboolean ok = step_done(store, stmt, "Withdrawing encrypted group activity", error);
+  sqlite3_finalize(stmt);
+  return ok;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
+static gboolean
+legacy_visible(GhMessage *message)
+{
+  GhMarmotActivityRoute route = gh_agent_activity_marmot_decode(message, 0, NULL);
+  return (route == GH_MARMOT_ACTIVITY_LEGACY || route == GH_MARMOT_ACTIVITY_OTHER) &&
+    gh_agent_event_is_visible(gh_message_get_kind(message), gh_message_get_content(message));
 }
 
 /* ---- Rooms ----------------------------------------------------------------- */
@@ -228,7 +258,7 @@ delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
   GhStoreMls *self = data;
   if (!check_open(self, error))
     return FALSE;
-  if (!gh_message_is_mls(message) ||
+  if (!gh_message_is_mls(message) || gh_message_get_kind(message) == 1009 ||
       g_strcmp0(gh_message_get_account(message), self->account) != 0)
     return invalid(error, "Not an encrypted-group message of this account");
   GhStore *store = self->store;
@@ -270,7 +300,7 @@ delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
       !message_row(store, conversation_id, m.backend_msg_id, &row, error))
     goto fail;
   if (found && row > 0) {
-    if (!gh_agent_event_is_visible(m.kind, m.body))
+    if (!legacy_visible(message))
       commit->hidden = TRUE;
     GhStoreReadMove move = !own ? GH_STORE_READ_RECOUNT
                            : !wrap_id ? GH_STORE_READ_LISTED
@@ -336,7 +366,50 @@ delegate_reload(gpointer data, GhConversationStore *model, GError **error)
   return gh_store_mls_attach(data, model, 0, error);
 }
 
+static GPtrArray *
+activity_window(gpointer data, const gchar *room, gint64 first, gint64 last,
+                gint64 now, GError **error)
+{
+  GhStoreMls *self = data;
+  if (!check_open(self, error))
+    return NULL;
+  g_autoptr(GPtrArray) events = g_ptr_array_new_with_free_func((GDestroyNotify)gh_agent_activity_event_free);
+  g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
+  g_autofree gchar *group = NULL;
+  if (!model || !gh_message_mls_room_split(room, &group))
+    return g_steal_pointer(&events);
+  now = gh_clock_get_unix(gh_store_get_clock(self->store));
+  g_autoptr(GPtrArray) rows = gh_store_agent_activity_query_window(self->store,
+    GH_STORE_BACKEND_MLS, group, first, last, now, error);
+  if (!rows)
+    return NULL;
+  for (guint i = 0; i < rows->len; i++) {
+    const GhStoreAgentActivityRow *row = rows->pdata[i];
+    if (!row->has_mls_epoch || row->mls_epoch < 0)
+      continue;
+    g_autoptr(GhMessage) message = gh_message_new_from_mls(self->account, group, row->raw_json, NULL);
+    if (!message || g_strcmp0(row->author, gh_message_get_sender(message)) ||
+        g_strcmp0(row->event_id, gh_message_get_rumor_id(message)))
+      continue;
+    g_autoptr(GhAgentActivityEvent) event = NULL;
+    if (gh_agent_activity_marmot_decode(message, row->mls_epoch, &event) != GH_MARMOT_ACTIVITY_LEDGER ||
+        g_strcmp0(row->root_id, event->root_id))
+      continue;
+    gboolean withdrawn;
+    GhMessageDisposition disposition;
+    if (!gh_store_mls_is_withdrawn(self->store, group, row->event_id, &withdrawn, error) ||
+        !gh_conversation_store_classify(model, message, &disposition, error))
+      return NULL;
+    if (!withdrawn && disposition == GH_MESSAGE_INCLUDE)
+      g_ptr_array_add(events, g_steal_pointer(&event));
+  }
+  return g_steal_pointer(&events);
+}
+
+static const GhAgentActivityStorage activity_storage = { .window = activity_window };
+
 static const GhConversationDelegate mls_delegate = {
+  .activity = &activity_storage,
   .has_wrap = delegate_has_wrap,
   .has_rumor = delegate_has_rumor,
   .admit = delegate_admit,
@@ -425,8 +498,7 @@ restore_room(GhStoreMls *self, GhConversationStore *model, gint64 conversation_i
                   "verification: %s", bad->message);
         continue;
       }
-      if (!gh_agent_event_is_visible(gh_message_get_kind(message),
-                                     gh_message_get_content(message))) {
+      if (!legacy_visible(message)) {
         g_object_unref(message);
         continue;
       }
@@ -526,6 +598,7 @@ gh_store_mls_attach(GhStoreMls *self, GhConversationStore *model, guint page_siz
     return FALSE;
   }
   g_weak_ref_set(&self->model, model);
+  gh_agent_activity_model_invalidate(gh_conversation_store_get_activity(model), NULL);
   g_autoptr(GArray) ids = g_array_new(FALSE, FALSE, sizeof(gint64));
   g_autoptr(GPtrArray) groups = g_ptr_array_new_with_free_func(g_free);
   sqlite3_stmt *stmt = prepare(store,
@@ -663,8 +736,7 @@ gh_store_mls_load_newer(GhStoreMls *self, GhConversation *conversation, guint li
                 bad ? bad->message : "invalid message");
       continue;
     }
-    if (!gh_agent_event_is_visible(gh_message_get_kind(message),
-                                   gh_message_get_content(message))) {
+  if (!legacy_visible(message)) {
       g_object_unref(message);
       continue;
     }

@@ -7,6 +7,11 @@
 
 G_BEGIN_DECLS
 
+/* Marks the inner ID withdrawn and removes its activity candidate, together
+ * with the enclosing convergence transaction. */
+gboolean gh_store_mls_withdraw_message(GhStore *store, const gchar *group, const gchar *id,
+                                       GError **error);
+
 /*
  * GhStoreMls: the encrypted store's MLS (Marmot) conversation layer
  * (nostrc-qp24.13; privacy charter §3.3 backend 3, §3.5 T-admit). GTK-free;

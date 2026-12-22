@@ -142,7 +142,8 @@ render_activity(GhAgentEventRow *self, GParamSpec *prop)
   }
 
   gtk_image_set_from_icon_name(self->icon, activity_icon(p));
-  gtk_label_set_text(self->primary, p->title);
+  const gchar *title = p->title ? p->title : p->fallback;
+  gtk_label_set_text(self->primary, title ? title : "");
   const gchar *status = status_text(p);
   g_autofree gchar *duration = p->fields.duration_ms.present && p->state == GH_AGENT_ACTIVITY_DONE ?
     g_strdup_printf(_("%s · %" G_GINT64_FORMAT " ms"), status, p->fields.duration_ms.value) :
@@ -157,6 +158,9 @@ render_activity(GhAgentEventRow *self, GParamSpec *prop)
   }
   gtk_box_append(GTK_BOX(status_row), plain_label(duration));
   gtk_box_append(self->body, status_row);
+  if (p->type == GH_AGENT_ACTIVITY_GENERIC && p->title && p->fallback &&
+      g_strcmp0(p->title, p->fallback))
+    gtk_box_append(self->body, plain_label(p->fallback));
   const gchar *detail = p->fields.command ? p->fields.command :
                         p->fields.path ? p->fields.path : p->fields.query;
   if (detail && *detail) {
@@ -192,7 +196,7 @@ render_activity(GhAgentEventRow *self, GParamSpec *prop)
     gtk_box_append(self->body, label);
   }
 
-  gchar *summary = g_strdup_printf(_("%s. %s"), p->title, duration);
+  gchar *summary = title ? g_strdup_printf(_("%s. %s"), title, duration) : g_strdup(duration);
   gboolean changed = g_strcmp0(self->summary, summary) != 0;
   set_summary(self, summary);
   if (prop && changed && gtk_widget_get_mapped(GTK_WIDGET(self)))

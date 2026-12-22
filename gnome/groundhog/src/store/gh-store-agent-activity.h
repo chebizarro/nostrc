@@ -40,6 +40,10 @@ typedef struct {
  * Window seconds are inclusive; returns complete chains for the anchors in
  * range, including revisions outside the window. Known-purged roots cannot
  * create provisional DM rows. @now is the caller's replay cutoff for expiry. */
+/* Requires the enclosing MLS receive transaction. No model publication. */
+gboolean gh_store_agent_activity_insert_mls(GhStore *store, const GhAgentActivityEvent *event,
+    GhStoreDisposition disposition, gboolean *changed, GError **error);
+
 GPtrArray *gh_store_agent_activity_query_chain(GhStore *store, GhStoreBackend backend,
     const gchar *room_key, const gchar *author, const gchar *root_id, gint64 now, GError **error);
 GPtrArray *gh_store_agent_activity_query_window(GhStore *store, GhStoreBackend backend,

@@ -10,6 +10,10 @@
  * them. */
 #include "mls-world.h"
 #include <sqlite3.h>
+#include <json-glib/json-glib.h>
+#include "gh-agent-activity-marmot.h"
+#include "gh-store-agent-activity.h"
+#include "gh-timeline-merge.h"
 #include "gh-store-mls-identity.h"
 #include "gh-mls-poll.h"
 #include "gh-store-reactions.h"
@@ -1280,6 +1284,173 @@ on_conflict(GhMlsGroup *group, guint withdrawn, guint undone, gpointer data)
   seen->undone |= undone;
 }
 
+/* Build an ordinary unsigned app payload and publish it with the established
+ * Marmot sender. The supplied tags are JSON from our test or pinned fixture. */
+static gchar *
+activity_inner(const gchar *author, gint kind, gint64 when, const gchar *tags, const gchar *content)
+{
+  g_autoptr(JsonParser) parser = json_parser_new();
+  g_assert_true(json_parser_load_from_data(parser, tags, -1, NULL));
+  g_autoptr(JsonBuilder) builder = json_builder_new();
+  json_builder_begin_object(builder);
+  json_builder_set_member_name(builder, "pubkey");
+  json_builder_add_string_value(builder, author);
+  json_builder_set_member_name(builder, "kind");
+  json_builder_add_int_value(builder, kind);
+  json_builder_set_member_name(builder, "created_at");
+  json_builder_add_int_value(builder, when);
+  json_builder_set_member_name(builder, "tags");
+  json_builder_add_value(builder, json_node_copy(json_parser_get_root(parser)));
+  json_builder_set_member_name(builder, "content");
+  json_builder_add_string_value(builder, content);
+  json_builder_end_object(builder);
+  g_autoptr(JsonNode) node = json_builder_get_root(builder);
+  return json_to_string(node, FALSE);
+}
+
+static gchar *
+activity_envelope(App *app, GhMlsGroup *group, const gchar *inner)
+{
+  const gchar *group_hex = gh_mls_group_get_group_id(group);
+  g_autofree guint8 *bytes = g_malloc(strlen(group_hex) / 2);
+  g_assert_true(nostr_hex2bin(bytes, group_hex, strlen(group_hex) / 2));
+  MarmotGroupId gid = { .data = bytes, .len = strlen(group_hex) / 2 };
+  MarmotOutgoingMessage sent = { 0 };
+  g_assert_cmpint(marmot_create_message(gh_mls_service_get_marmot(app->service), &gid,
+                                       inner, &sent), ==, MARMOT_OK);
+  gchar *json = g_strdup(sent.event_json);
+  marmot_outgoing_message_free(&sent);
+  return json;
+}
+
+static GListModel *
+watch_activity(App *app, const gchar *room)
+{
+  GhConversation *conversation = gh_conversation_store_lookup(app->model, room);
+  g_assert_nonnull(conversation);
+  return gh_agent_activity_model_watch(gh_conversation_store_get_activity(app->model),
+                                       conversation);
+}
+
+#define TURN_TAGS "[[\"v\",\"7\"],[\"state\",\"running\"],[\"title\",\"Working\"]," \
+                  "[\"harness\",\"openclaw\"],[\"item_id\",\"turn-1\"],[\"seq\",\"8\"]," \
+                  "[\"session\",\"session-a\"],[\"fields\",\"{\\\"type\\\":\\\"turn\\\",\\\"body\\\":{\\\"started_by\\\":\\\"user\\\"}}\"]]"
+
+static void
+test_activity_codec(void)
+{
+  g_autoptr(JsonParser) parser = json_parser_new();
+  g_autoptr(GError) error = NULL;
+  g_assert_true(json_parser_load_from_file(parser, GH_MARMOT_ACTIVITY_FIXTURES "/agents-in-chats-examples.json", &error));
+  g_assert_no_error(error);
+  JsonObject *fixture = json_node_get_object(json_parser_get_root(parser));
+  JsonObject *keys = json_object_get_object_member(fixture, "placeholders");
+  JsonArray *examples = json_object_get_array_member(fixture, "examples");
+  guint accepted = 0;
+  for (guint i = 0; i < json_array_get_length(examples); i++) {
+    JsonObject *example = json_array_get_object_element(examples, i);
+    const gchar *name = json_object_get_string_member(example, "name");
+    const gchar *role = json_object_get_string_member(example, "author");
+    const gchar *author = json_object_get_string_member(keys, !strcmp(role, "person") ? "owner" : role);
+    gint kind = json_object_get_int_member(example, "kind");
+    g_autofree gchar *tags = json_to_string(json_object_get_member(example, "tags"), FALSE);
+    g_autofree gchar *inner = activity_inner(author, kind, 1700000000, tags,
+                                            json_object_get_string_member(example, "content"));
+    g_autoptr(GhMessage) message = gh_message_new_from_mls(hex[ALICE], "abcd", inner, NULL);
+    if (kind == 1111) {
+      g_assert_null(message);
+      continue;
+    }
+    g_assert_nonnull(message);
+    g_autoptr(GhAgentActivityEvent) event = NULL;
+    GhMarmotActivityRoute route = gh_agent_activity_marmot_decode(message, 42, &event);
+    if (kind == 1202 || !strcmp(name, "old-shape-1201"))
+      g_assert_cmpint(route, ==, GH_MARMOT_ACTIVITY_LEGACY); /* never an actionable event */
+    else if (kind == 9)
+      g_assert_cmpint(route, ==, GH_MARMOT_ACTIVITY_OTHER);
+    else if (!strcmp(name, "reasoning") || !json_object_get_boolean_member(example, "readable"))
+      g_assert_cmpint(route, ==, GH_MARMOT_ACTIVITY_IGNORE);
+    else {
+      g_assert_cmpint(route, ==, GH_MARMOT_ACTIVITY_LEDGER);
+      g_assert_cmpint(event->mls_epoch.value, ==, 42);
+      if (!strcmp(name, "tool-edit-cut"))
+        g_assert_true(event->peer_shortened);
+      if (!strcmp(name, "item-unknown-type")) {
+        g_autoptr(GhAgentActivityPresentation) p = gh_agent_activity_presentation_new(event, event);
+        g_assert_cmpint(p->type, ==, GH_AGENT_ACTIVITY_GENERIC);
+        g_assert_cmpstr(p->fallback, ==, event->content);
+      }
+      accepted++;
+    }
+  }
+  g_assert_cmpuint(accepted, ==, 27);
+
+  g_assert_true(json_parser_load_from_file(parser, GH_MARMOT_ACTIVITY_FIXTURES "/application-kind-1210.json", &error));
+  g_assert_no_error(error);
+  g_autofree gchar *system = json_to_string(json_parser_get_root(parser), FALSE);
+  g_assert_null(gh_message_new_from_mls(hex[ALICE], "abcd", system, NULL));
+}
+
+static void
+test_activity_reducer(void)
+{
+  GhAgentActivityEvent root = { .backend = GH_AGENT_ACTIVITY_MLS, .kind = 1201,
+    .room_key = "abcd", .author = "agent", .root_id = "root", .event_id = "root",
+    .type = GH_AGENT_ACTIVITY_TOOL, .state = GH_AGENT_ACTIVITY_DONE, .title = "original",
+    .session_id = "session-a", .harness = "openclaw", .turn_id = "turn-a", .wire_seq = 8,
+    .created_at = 100, .version = 7, .expires_at = { TRUE, 200 } };
+  GhAgentActivityEvent edit = root;
+  edit.kind = 1009;
+  edit.event_id = "edit-a";
+  edit.version = 8;
+  edit.state = GH_AGENT_ACTIVITY_RUNNING;
+  edit.title = "running again";
+  edit.created_at = 101;
+  edit.expires_at.value = 150;
+  GhAgentActivityEvent tie = edit;
+  tie.event_id = "edit-b";
+  tie.title = "tie winner";
+  g_autoptr(GPtrArray) chain = g_ptr_array_new();
+  g_ptr_array_add(chain, &tie);
+  g_ptr_array_add(chain, &edit);
+  g_autoptr(GhAgentActivityItem) item = gh_agent_activity_item_new(root.backend, root.room_key,
+                                                                  root.author, root.event_id);
+  g_assert_null(gh_agent_activity_marmot_reduce(item, chain, 110));
+  g_ptr_array_add(chain, &root);
+  g_autoptr(GhAgentActivityPresentation) p = gh_agent_activity_marmot_reduce(item, chain, 110);
+  g_assert_cmpint(p->state, ==, GH_AGENT_ACTIVITY_RUNNING);
+  g_assert_cmpstr(p->title, ==, "tie winner");
+  g_assert_cmpint(p->created_at, ==, 100);
+  g_assert_cmpint(p->wire_seq, ==, 8);
+  g_clear_pointer(&p, gh_agent_activity_presentation_free);
+  p = gh_agent_activity_marmot_reduce(item, chain, 150);
+  g_assert_cmpstr(p->title, ==, "original");
+  tie.expires_at.value = 300;
+  g_assert_null(gh_agent_activity_marmot_reduce(item, chain, 200));
+
+  GhAgentActivityEvent next = root;
+  next.event_id = next.root_id = "second";
+  next.turn_id = "turn-b";
+  next.version = 9;
+  next.wire_seq = 2;
+  g_autoptr(GhAgentActivityItem) second = gh_agent_activity_item_new(next.backend, next.room_key,
+                                                                    next.author, next.event_id);
+  g_ptr_array_add(chain, &next);
+  gh_agent_activity_item_replace_presentation(second, gh_agent_activity_marmot_reduce(second, chain, 110));
+  gh_agent_activity_item_replace_presentation(item, g_steal_pointer(&p));
+  g_autofree gchar *scope1 = gh_agent_activity_item_dup_sequence_scope(item);
+  g_autofree gchar *scope2 = gh_agent_activity_item_dup_sequence_scope(second);
+  g_assert_nonnull(scope1);
+  g_assert_cmpstr(scope1, ==, scope2);
+  GhTimelinePlacement placements[] = { { .item = item, .at = 100, .id = "a", .scope = scope1, .seq = 8 },
+    { .item = second, .at = 100, .id = "b", .scope = scope2, .seq = 2 } };
+  g_autoptr(GArray) input = g_array_new(FALSE, FALSE, sizeof(GhTimelinePlacement));
+  g_array_append_vals(input, placements, G_N_ELEMENTS(placements));
+  g_autoptr(GPtrArray) sorted = gh_timeline_merge(input);
+  g_assert_true(sorted->pdata[0] == second);
+  g_assert_true(sorted->pdata[1] == item);
+}
+
 static gboolean
 message_withdrawn(gpointer data)
 {
@@ -1329,6 +1500,13 @@ test_conflict_withdraws_messages(void)
   g_assert_false(gh_message_get_withdrawn(at_carol_msg));
   g_assert_cmpuint(at_carol.fired, ==, 0);
 
+  g_autoptr(GListModel) activity = watch_activity(carol, room);
+  g_autofree gchar *inner = activity_inner(hex[BOB], 1201, g_get_real_time() / G_USEC_PER_SEC,
+                                           TURN_TAGS, "Bob's activity on his branch");
+  g_autofree gchar *envelope = activity_envelope(bob, gb, inner);
+  g_assert_true(gh_mls_service_test_receive_event(gc, envelope));
+  g_assert_cmpuint(g_list_model_get_n_items(activity), ==, 1);
+
   wire_relay_release(&w.g, alice_rename);
   wire_relay_release(&w.g, alice_message);
   NameWait carol_alice = { gc, "Alice's" }, bob_alice = { gb, "Alice's" };
@@ -1343,7 +1521,8 @@ test_conflict_withdraws_messages(void)
   g_assert_false(gh_message_get_withdrawn(find_message(carol, room, "alice on her branch")));
   g_assert_null(find_message(alice, room, "bob on his branch"));   /* never hers to see */
   g_assert_cmpuint(at_carol.fired, ==, 1);
-  g_assert_cmpuint(at_carol.withdrawn, ==, 1);
+  g_assert_cmpuint(at_carol.withdrawn, ==, 2);
+  g_assert_cmpuint(g_list_model_get_n_items(activity), ==, 0);
   g_assert_true(at_carol.undone & GH_MLS_UNDONE_NAME);
   g_assert_cmpuint(at_bob.fired, ==, 1);
   g_assert_cmpuint(at_bob.withdrawn, ==, 1);
@@ -1362,6 +1541,8 @@ test_conflict_withdraws_messages(void)
   wait_message(alice, room, "after the conflict");
   wait_message(bob, room, "after the conflict");
   app_restart(carol);
+  g_autoptr(GListModel) after_restart = watch_activity(carol, room);
+  g_assert_cmpuint(g_list_model_get_n_items(after_restart), ==, 0);
   GhMessage *restored = find_message(carol, room, "bob on his branch");
   g_assert_nonnull(restored);
   g_assert_true(gh_message_get_withdrawn(restored));
@@ -5263,6 +5444,97 @@ test_hide_preserves_ratchet_and_commits(void)
   world_down(&w);
 }
 
+typedef struct { GListModel *activity; guint calls; } ActivityCommit;
+
+static int
+veto_activity_commit(void *data)
+{
+  ActivityCommit *commit = data;
+  commit->calls++;
+  g_assert_cmpuint(g_list_model_get_n_items(commit->activity), ==, 0);
+  return 1;
+}
+
+static void
+test_activity_receive(void)
+{
+  World w;
+  world_up(&w, TRIO, G_N_ELEMENTS(TRIO));
+  App *alice = &w.apps[ALICE], *bob = &w.apps[BOB];
+  GhMlsGroup *ga, *gb, *gc;
+  g_autofree gchar *room = NULL;
+  trio_two_admins(&w, &ga, &gb, &gc, &room);
+  const gchar *group = gh_mls_group_get_group_id(gb);
+  gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+  g_autoptr(GListModel) model = watch_activity(bob, room);
+  g_autofree gchar *inner = activity_inner(hex[ALICE], 1201, now, TURN_TAGS, "Turn root");
+  g_autofree gchar *envelope = activity_envelope(alice, ga, inner);
+  gint64 processed = social_scalar(bob, "SELECT count(*) FROM mls_processed_messages");
+  ActivityCommit commit = { .activity = model };
+  sqlite3 *db = gh_store_get_db(bob->store);
+  sqlite3_commit_hook(db, veto_activity_commit, &commit);
+  g_test_expect_message(NULL, G_LOG_LEVEL_MESSAGE, "*could not store an encrypted group event*");
+  g_assert_false(gh_mls_service_test_receive_event(gb, envelope));
+  g_test_assert_expected_messages();
+  sqlite3_commit_hook(db, NULL, NULL);
+  g_assert_cmpuint(commit.calls, ==, 1);
+  g_assert_cmpuint(g_list_model_get_n_items(model), ==, 0);
+  g_assert_cmpint(social_scalar(bob, "SELECT count(*) FROM agent_activity_events"), ==, 0);
+  g_assert_cmpint(social_scalar(bob, "SELECT count(*) FROM mls_processed_messages"), ==, processed);
+
+  /* The same event must still decrypt and commit: neither the generation
+   * nor the processed-envelope mark escaped the rolled-back transaction. */
+  g_assert_true(gh_mls_service_test_receive_event(gb, envelope));
+  g_assert_cmpuint(g_list_model_get_n_items(model), ==, 1);
+  g_autoptr(GhAgentActivityItem) item = g_list_model_get_item(model, 0);
+  const gchar *root = gh_agent_activity_item_get_root_id(item);
+  g_assert_cmpstr(gh_agent_activity_item_get_presentation(item)->title, ==, "Working");
+  g_autoptr(GPtrArray) rows = gh_store_agent_activity_query_chain(bob->store, GH_STORE_BACKEND_MLS,
+    group, hex[ALICE], root, now, NULL);
+  g_assert_nonnull(rows);
+  g_assert_cmpuint(rows->len, ==, 1);
+  GhStoreAgentActivityRow *row = rows->pdata[0];
+  g_assert_true(row->has_mls_epoch);
+  g_assert_cmpuint(row->mls_epoch, ==, gh_mls_group_get_epoch(gb));
+
+  g_autofree gchar *edit_tags = g_strdup_printf(
+    "[[\"e\",\"%s\"],[\"v\",\"8\"],[\"state\",\"done\"],[\"title\",\"Done\"],[\"harness\",\"openclaw\"],"
+    "[\"seq\",\"9\"],[\"item_id\",\"turn-1\"],[\"fields\",\"{\\\"type\\\":\\\"turn\\\",\\\"body\\\":{\\\"started_by\\\":\\\"user\\\"}}\"]]", root);
+  g_autofree gchar *edit = activity_inner(hex[ALICE], 1009, now, edit_tags, "Turn revision");
+  g_autofree gchar *edit_envelope = activity_envelope(alice, ga, edit);
+  g_assert_true(gh_mls_service_test_receive_event(gb, edit_envelope));
+  g_autoptr(GhAgentActivityItem) edited = g_list_model_get_item(model, 0);
+  g_assert_true(edited == item);
+  g_assert_cmpstr(gh_agent_activity_item_get_presentation(item)->title, ==, "Done");
+  g_assert_cmpint(social_scalar(bob, "SELECT count(*) FROM messages WHERE kind IN (1201,1009)"), ==, 0);
+
+  const struct { gint kind; const gchar *tags, *content; } examples[] = {
+    { 1201, "[[\"v\",\"bad\"]]", "{\"text\":\"must not fall back\"}" },
+    { 1201, "[[\"status\",\"working\"]]", "{\"text\":\"legacy status\"}" },
+    { 1202, "[[\"operation\",\"tool\"]]", "{\"text\":\"legacy operation\"}" },
+    { 1200, "[]", "hidden stream" },
+    { 9, "[[\"turn\",\"turn-1\"],[\"phase\",\"commentary\"]]", "ordinary commentary" },
+  };
+  for (guint i = 0; i < G_N_ELEMENTS(examples); i++) {
+    g_autofree gchar *payload = activity_inner(hex[ALICE], examples[i].kind, now,
+      examples[i].tags, examples[i].content);
+    g_autofree gchar *event = activity_envelope(alice, ga, payload);
+    g_assert_true(gh_mls_service_test_receive_event(gb, event));
+  }
+  g_assert_cmpuint(g_list_model_get_n_items(model), ==, 1);
+  g_assert_cmpint(social_scalar(bob, "SELECT count(*) FROM messages WHERE kind=1201"), ==, 1);
+  g_assert_cmpint(social_scalar(bob, "SELECT count(*) FROM messages WHERE kind=1202"), ==, 1);
+  g_assert_nonnull(find_message(bob, room, "ordinary commentary"));
+  app_restart(bob);
+  g_autoptr(GListModel) restored = watch_activity(bob, room);
+  g_assert_cmpuint(g_list_model_get_n_items(restored), ==, 1);
+  g_autoptr(GhAgentActivityItem) replay = g_list_model_get_item(restored, 0);
+  g_assert_cmpstr(gh_agent_activity_item_get_presentation(replay)->title, ==, "Done");
+  GhConversation *conversation = gh_conversation_store_lookup(bob->model, room);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 3);
+  world_down(&w);
+}
+
 static void
 test_stale_welcome(void)
 {
@@ -5330,8 +5602,10 @@ main(int argc, char **argv)
                   test_branch_event_outlives_commits);
   g_test_add_func("/groundhog/mls-service/capacity-refusal-held-not-junk",
                   test_capacity_refusal_held_not_junk);
-  g_test_add_func("/groundhog/mls-service/conflict-withdraws-messages",
-                  test_conflict_withdraws_messages);
+  g_test_add_func("/groundhog/mls-agent-activity/withdrawal", test_conflict_withdraws_messages);
+  g_test_add_func("/groundhog/mls-agent-activity/codec", test_activity_codec);
+  g_test_add_func("/groundhog/mls-agent-activity/reducer", test_activity_reducer);
+  g_test_add_func("/groundhog/mls-agent-activity/receive", test_activity_receive);
   g_test_add_func("/groundhog/mls-service/losing-removal-reactivates",
                   test_losing_removal_reactivates);
   g_test_add_func("/groundhog/mls-service/removal-from-held-queue", test_removal_from_held_queue);

@@ -574,8 +574,7 @@ timeline_rebuild(GhTimeline *self)
         item->activity_turn = g_strdup(p->turn_id);
         item->activity_request = g_strdup(p->request_id);
       }
-      gchar *scope = g_strdup_printf("%d:%s:%s:%s", gh_agent_activity_item_get_backend(activity),
-        gh_agent_activity_item_get_author(activity), p->request_id, p->turn_id);
+      gchar *scope = gh_agent_activity_item_dup_sequence_scope(activity);
       g_ptr_array_add(scopes, scope);
       GhTimelinePlacement placement = { .item = item, .at = p->created_at,
         .id = p->anchor_id, .scope = scope, .seq = p->wire_seq };

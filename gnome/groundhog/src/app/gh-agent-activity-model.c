@@ -1,5 +1,6 @@
 #include "gh-agent-activity-model.h"
 #include "gh-agent-activity-dm.h"
+#include "gh-agent-activity-marmot.h"
 #include "gh-conversation.h"
 #include "gh-timeline-merge.h"
 
@@ -15,6 +16,8 @@ typedef struct {
 struct _GhAgentActivityModel {
   const GhAgentActivityStorage *storage;
   gpointer data;
+  const GhAgentActivityStorage *mls_storage;
+  gpointer mls_data;
   guint64 generation;
   gboolean updating;
   GHashTable *post_eose_ids; /* winner id -> current subscription URL */
@@ -170,7 +173,10 @@ reload(Watch *watch, gboolean force, const GhAgentActivityEvent *change)
   GListStore *items = watch->items;
   guint count = g_list_model_get_n_items(G_LIST_MODEL(watch->room));
   guint old_count = g_list_model_get_n_items(G_LIST_MODEL(items));
-  if (!self || !self->storage || self->updating) {
+  const gchar *room = gh_conversation_get_room_id(watch->room);
+  gboolean mls = gh_message_mls_room_split(room, NULL);
+  const GhAgentActivityStorage *storage = self ? (mls ? self->mls_storage : self->storage) : NULL;
+  if (!storage || self->updating) {
     watch->loaded = FALSE;
     g_list_store_remove_all(items);
     return;
@@ -193,11 +199,10 @@ reload(Watch *watch, gboolean force, const GhAgentActivityEvent *change)
   watch->first_id = g_steal_pointer(&first_id);
   watch->last_id = g_steal_pointer(&last_id);
 
-  gboolean targeted = change && self->storage->chain && !moved && watch->loaded;
+  gboolean targeted = !mls && change && storage->chain && !moved && watch->loaded;
   gint64 now = g_get_real_time() / G_USEC_PER_SEC;
   g_autoptr(GPtrArray) events = targeted ? load_changed(self, change, items, now) :
-    self->storage->window(self->data,
-    gh_conversation_get_room_id(watch->room), first, last, now, NULL);
+    storage->window(mls ? self->mls_data : self->data, room, first, last, now, NULL);
   g_autoptr(GHashTable) chains = events ? collect_chains(events) : NULL;
   g_autoptr(GHashTable) turns = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
   g_autoptr(GPtrArray) next = g_ptr_array_new_with_free_func(g_object_unref);
@@ -222,8 +227,10 @@ reload(Watch *watch, gboolean force, const GhAgentActivityEvent *change)
   while (g_hash_table_iter_next(&iter, NULL, &value)) {
     Chain *chain = value;
     GhAgentActivityDmContext context = { .post_eose_ids = self->post_eose_ids };
-    chain->next = gh_agent_activity_dm_reduce(chain->item, chain->events, &context);
-    if (chain->next && inside(watch, chain->next) && !fold_turn(self, chain, turns, now))
+    /* MLS replay already applied the store's clock and visibility. */
+    chain->next = mls ? gh_agent_activity_marmot_reduce(chain->item, chain->events, 0) :
+                        gh_agent_activity_dm_reduce(chain->item, chain->events, &context);
+    if (!mls && chain->next && inside(watch, chain->next) && !fold_turn(self, chain, turns, now))
       goto failed;
   }
 
@@ -266,7 +273,8 @@ reload(Watch *watch, gboolean force, const GhAgentActivityEvent *change)
 
 failed:
   watch->loaded = FALSE;
-  if (moved)
+  /* A failed MLS read must not leave a possibly withdrawn version visible. */
+  if (moved || mls)
     g_list_store_remove_all(items);
   g_debug("Groundhog could not reload private agent activity");
 }
@@ -371,6 +379,17 @@ void
 gh_agent_activity_model_invalidate(GhAgentActivityModel *self, const gchar *room)
 {
   invalidate(self, room, NULL);
+}
+
+void
+gh_agent_activity_model_bind_mls(GhAgentActivityModel *self,
+                                 const GhAgentActivityStorage *storage, gpointer data)
+{
+  if (self->mls_storage == storage && self->mls_data == data)
+    return;
+  self->mls_storage = storage;
+  self->mls_data = data;
+  gh_agent_activity_model_invalidate(self, NULL);
 }
 
 void

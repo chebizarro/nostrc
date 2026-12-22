@@ -475,7 +475,7 @@ if (TARGET nostr AND TARGET nip19)
   pkg_check_modules(GROUNDHOG_GIO REQUIRED IMPORTED_TARGET gio-2.0>=2.72)
   pkg_check_modules(GROUNDHOG_AGENT_JSON REQUIRED IMPORTED_TARGET json-glib-1.0>=1.6)
   add_library(groundhog-conversations STATIC
-    src/app/gh-agent-activity.c src/app/gh-agent-activity-dm.c
+    src/app/gh-agent-activity.c src/app/gh-agent-activity-dm.c src/app/gh-agent-activity-marmot.c
     src/app/gh-agent-activity-model.c src/app/gh-timeline-merge.c
     src/app/gh-agent-event.c src/app/gh-message.c src/app/gh-conversation.c src/app/gh-conversation-store.c
     src/app/gh-message-status.c src/app/gh-reaction.c src/app/gh-reaction-store.c
@@ -2490,11 +2490,14 @@ if (TARGET groundhog-store-marmot AND TARGET groundhog-dm-inbox AND
       PkgConfig::GROUNDHOG_RELAY_WIRE_TEST)
     target_compile_options(test-groundhog-mls-service PRIVATE -Wall -Wextra -Werror)
     target_compile_definitions(test-groundhog-mls-service PRIVATE GH_MLS_TEST_HOOKS=1 GH_RELAY_TEST_HOOKS=1
+      GH_MARMOT_ACTIVITY_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/marmot"
       ${GROUNDHOG_MLS_SERVICE_DEFS})
     groundhog_store_link_sqlcipher_first(test-groundhog-mls-service)
     add_dependencies(test-groundhog-mls-service groundhog-test-schemas)
     add_test(NAME groundhog-mls-service COMMAND test-groundhog-mls-service)
-    set_tests_properties(groundhog-mls-service PROPERTIES TIMEOUT 300
+    add_test(NAME groundhog-mls-agent-activity COMMAND test-groundhog-mls-service
+      -p /groundhog/mls-agent-activity)
+    set_tests_properties(groundhog-mls-service groundhog-mls-agent-activity PROPERTIES TIMEOUT 300
       ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals")
     add_executable(test-groundhog-mls-remote tests/mls/test_mls_remote.c
       ${GROUNDHOG_MLS_SERVICE_SOURCES} src/store/gh-store-marmot.c

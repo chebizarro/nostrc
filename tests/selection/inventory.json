@@ -7293,7 +7293,8 @@
       "cost": "ordinary",
       "ctest_tests": {
         "groundhog.linux": [
-          "groundhog-mls-service"
+          "groundhog-mls-service",
+          "groundhog-mls-agent-activity"
         ]
       },
       "expected_outcome": "pass",
@@ -28376,6 +28377,24 @@
       "nodes": ["groundhog.conversations"],
       "exact": "gnome/groundhog/src/app/gh-agent-activity-dm.h",
       "reason": "Authenticated durable DM parser and reducer interface."
+    },
+    {
+      "effect": "impact",
+      "nodes": ["groundhog.conversations"],
+      "exact": "gnome/groundhog/src/app/gh-agent-activity-marmot.c",
+      "reason": "GTK-free authenticated Marmot activity codec and reducer."
+    },
+    {
+      "effect": "impact",
+      "nodes": ["groundhog.conversations"],
+      "exact": "gnome/groundhog/src/app/gh-agent-activity-marmot.h",
+      "reason": "Marmot activity codec and reducer interface."
+    },
+    {
+      "effect": "impact",
+      "nodes": ["groundhog.mls_service"],
+      "prefix": "gnome/groundhog/tests/app/fixtures/agent-activity/marmot",
+      "reason": "Pinned Marmot activity vectors consumed by the MLS-service test executable."
     },
     {
       "effect": "impact",

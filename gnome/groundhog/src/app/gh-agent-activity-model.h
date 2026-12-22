@@ -19,6 +19,9 @@ typedef struct {
 } GhAgentActivityStorage;
 
 GhAgentActivityModel *gh_agent_activity_model_new(void);
+/* Borrowed from the attached MLS conversation delegate. */
+void gh_agent_activity_model_bind_mls(GhAgentActivityModel *self,
+                                     const GhAgentActivityStorage *storage, gpointer data);
 void gh_agent_activity_model_free(GhAgentActivityModel *self);
 void gh_agent_activity_model_bind(GhAgentActivityModel *self,
                                   const GhAgentActivityStorage *storage, gpointer data);

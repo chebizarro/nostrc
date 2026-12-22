@@ -1050,6 +1050,7 @@ gh_message_new_from_mls(const gchar *account_pubkey, const gchar *group_id_hex,
            nostr_event_get_kind(event) != GH_MESSAGE_MLS_KIND &&
            nostr_event_get_kind(event) != GH_MESSAGE_MLS_POLL_KIND &&
            nostr_event_get_kind(event) != GH_MESSAGE_MLS_POLL_VOTE_KIND &&
+           nostr_event_get_kind(event) != 1009 && /* classified by the MLS receive path */
            !gh_agent_event_is_kind(nostr_event_get_kind(event)))
     reason = "unsupported inner event kind";
   else if (!reason && nostr_event_get_created_at(event) <= 0)
