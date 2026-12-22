@@ -475,6 +475,7 @@ if (TARGET nostr AND TARGET nip19)
   pkg_check_modules(GROUNDHOG_GIO REQUIRED IMPORTED_TARGET gio-2.0>=2.72)
   pkg_check_modules(GROUNDHOG_AGENT_JSON REQUIRED IMPORTED_TARGET json-glib-1.0>=1.6)
   add_library(groundhog-conversations STATIC
+    src/app/gh-agent-activity.c src/app/gh-agent-activity-dm.c
     src/app/gh-agent-event.c src/app/gh-message.c src/app/gh-conversation.c src/app/gh-conversation-store.c
     src/app/gh-message-status.c src/app/gh-reaction.c src/app/gh-reaction-store.c
     src/app/gh-display-name.c)
@@ -499,6 +500,15 @@ if (TARGET nostr AND TARGET nip19)
     target_compile_options(test-groundhog-message-reply PRIVATE -Wall -Wextra -Werror)
     add_test(NAME groundhog-message-reply COMMAND test-groundhog-message-reply)
     set_tests_properties(groundhog-message-reply PROPERTIES TIMEOUT 20
+      ENVIRONMENT "G_DEBUG=fatal-criticals,fatal-warnings")
+
+    add_executable(test-groundhog-agent-activity-dm tests/app/test_agent_activity_dm.c)
+    target_link_libraries(test-groundhog-agent-activity-dm PRIVATE groundhog-conversations)
+    target_compile_options(test-groundhog-agent-activity-dm PRIVATE -Wall -Wextra -Werror)
+    target_compile_definitions(test-groundhog-agent-activity-dm PRIVATE
+      "GH_AGENT_ACTIVITY_FIXTURE=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json\"")
+    add_test(NAME groundhog-agent-activity-dm COMMAND test-groundhog-agent-activity-dm)
+    set_tests_properties(groundhog-agent-activity-dm PROPERTIES TIMEOUT 20
       ENVIRONMENT "G_DEBUG=fatal-criticals,fatal-warnings")
 
     add_executable(test-groundhog-agent-events tests/app/test_agent_events.c)
@@ -1214,7 +1224,7 @@ if (TARGET PkgConfig::GROUNDHOG_SQLCIPHER AND TARGET PkgConfig::GROUNDHOG_STORE_
                  "${GROUNDHOG_SQLCIPHER_VERSION})")
   set(GROUNDHOG_STORE_SOURCES
     src/store/gh-store.c src/store/gh-store-schema.c src/store/gh-store-drafts.c src/store/gh-store-buzz.c
-    src/store/gh-clock.c)
+    src/store/gh-store-agent-activity.c src/store/gh-clock.c)
 
   # ST-4: one SQLite implementation, SQLCipher, per process. The linked
   # target records libsqlcipher as its first DT_NEEDED entry (kept even under
@@ -1241,7 +1251,8 @@ if (TARGET PkgConfig::GROUNDHOG_SQLCIPHER AND TARGET PkgConfig::GROUNDHOG_STORE_
   endif()
   function(groundhog_store_library name)
     add_library(${name} STATIC ${GROUNDHOG_STORE_SOURCES})
-    target_include_directories(${name} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/store)
+    target_include_directories(${name} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/store
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/app)
     # sqlite3_key_v2 is declared by SQLCipher's sqlite3.h only with this set.
     target_compile_definitions(${name} PUBLIC SQLITE_HAS_CODEC=1)
     target_link_libraries(${name} PUBLIC PkgConfig::GROUNDHOG_SQLCIPHER
@@ -1267,6 +1278,18 @@ if (TARGET PkgConfig::GROUNDHOG_SQLCIPHER AND TARGET PkgConfig::GROUNDHOG_STORE_
     add_test(NAME groundhog-store COMMAND test-groundhog-store)
     set_tests_properties(groundhog-store PROPERTIES TIMEOUT 120
       ENVIRONMENT "G_DEBUG=fatal-criticals")
+
+    if (TARGET groundhog-conversations)
+      add_executable(test-groundhog-store-agent-activity tests/store/test_store_agent_activity.c)
+      target_link_libraries(test-groundhog-store-agent-activity PRIVATE groundhog-store groundhog-conversations)
+      target_compile_options(test-groundhog-store-agent-activity PRIVATE -Wall -Wextra -Werror)
+      target_compile_definitions(test-groundhog-store-agent-activity PRIVATE
+        "GH_AGENT_ACTIVITY_FIXTURE=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json\"")
+      groundhog_store_link_sqlcipher_first(test-groundhog-store-agent-activity)
+      add_test(NAME groundhog-store-agent-activity COMMAND test-groundhog-store-agent-activity)
+      set_tests_properties(groundhog-store-agent-activity PROPERTIES TIMEOUT 20
+        ENVIRONMENT "G_DEBUG=fatal-criticals,fatal-warnings")
+    endif()
 
     # ST-4 against what ships: the production library linked the way the
     # groundhog executable is, plus the real groundhog binary's loader scope

@@ -4309,7 +4309,14 @@ gh_store_purge_full(GhStore *store, gint64 retention_cutoff, GPtrArray **out_pur
       !store_delete_count(store, "DELETE FROM buzz_event_tombstones WHERE pending_received_at<=?1",
                           buzz_cutoff, &expired_tombstones, error))
     goto fail;
-  gboolean removed_content = expired_edits || expired_tombstones;
+  guint activity_expired = 0, activity_retention = 0;
+  if (!store_delete_count(store, "DELETE FROM agent_activity_events WHERE expires_at <= ?1",
+                          now, &activity_expired, error) ||
+      (retention_cutoff > 0 &&
+       !store_delete_count(store, "DELETE FROM agent_activity_events WHERE received_at < ?1",
+                           retention_cutoff, &activity_retention, error)))
+    goto fail;
+  gboolean removed_content = expired_edits || expired_tombstones || activity_expired || activity_retention;
   /* A downloaded file's plaintext goes with its message (nostrc-5x5b). */
   if (!purge_exec(store, MEDIA_FORGET(PURGE_DOOMED("d"), "NOT " PURGE_DOOMED("k")), now,
                   retention_cutoff, error))
@@ -4348,7 +4355,8 @@ gh_store_purge_full(GhStore *store, gint64 retention_cutoff, GPtrArray **out_pur
     goto fail;
   STORE_CUT("purge", "conversations");
   if (!store_query_int64(store,
-        "SELECT min(expires_at) FROM messages WHERE expires_at IS NOT NULL",
+        "SELECT min(expiry) FROM (SELECT min(expires_at) AS expiry FROM messages WHERE expires_at IS NOT NULL"
+        " UNION ALL SELECT min(expires_at) FROM agent_activity_events WHERE expires_at IS NOT NULL)",
         &stats.next_expires_at, error))
     goto fail;
   if (!store_commit(store, error))
@@ -4442,6 +4450,10 @@ gh_store_forget_conversation(GhStore *store, gint64 conversation_id, GError **er
                      conversation_id, 0, error) ||
       /* An encrypted group's decrypted picture (W25). */
       !store_exec_id(store, "DELETE FROM group_images WHERE conversation_id = ?1",
+                     conversation_id, 0, error))
+    goto fail;
+  if (!store_exec_id(store, "DELETE FROM agent_activity_events WHERE (backend,room_key) IN"
+                     " (SELECT backend,backend_key FROM conversations WHERE id=?1)",
                      conversation_id, 0, error))
     goto fail;
   /* Forget keeps the conversation shell, so these FKs do not cascade here. */

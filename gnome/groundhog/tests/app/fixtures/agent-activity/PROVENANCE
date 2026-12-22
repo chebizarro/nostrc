@@ -1,0 +1,12 @@
+Frozen fixtures copied unchanged from openclaw-nostr
+(https://git.sharegap.net/cascadia/openclaw-nostr), commit
+4637383a57dbff64a2cc331aacfcbc8583016ec4, src/__fixtures__/agent-activity/.
+
+dm-wire.json is locally authored MIT fixture data from that repository:
+unsigned public test rumors, not keys, signed wraps or delivery evidence.
+
+marmot/agents-in-chats-examples.json and marmot/application-kind-1210.json
+come from marmot-protocol/marmot at 2f213a42850c67d60b731e7b6a6c2161bdc13956
+(features/agents-in-chats-examples.json and the example in
+foundation/application-messages.md respectively). See marmot/LICENSE.
+The former uses synthetic IDs; neither file is a DM acceptance fixture.

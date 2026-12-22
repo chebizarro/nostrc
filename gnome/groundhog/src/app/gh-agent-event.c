@@ -1,4 +1,5 @@
 #include "gh-agent-event.h"
+#include "gh-agent-activity.h"
 #include "gh-message.h"
 
 #include <json-glib/json-glib.h>
@@ -7,50 +8,13 @@
 #include <string.h>
 
 static gchar *
-compact_text(const gchar *raw, guint max_chars)
-{
-  if (!raw || !g_utf8_validate(raw, -1, NULL))
-    return NULL;
-  GString *out = g_string_sized_new(MIN(strlen(raw), max_chars * 4));
-  gboolean space = FALSE;
-  guint chars = 0;
-  for (const gchar *p = raw; *p && chars < max_chars; p = g_utf8_next_char(p)) {
-    gunichar c = g_utf8_get_char(p);
-    GUnicodeType type = g_unichar_type(c);
-    if (g_unichar_isspace(c)) {
-      space = out->len > 0;
-      continue;
-    }
-    /* No control, bidi override/isolate, or zero-width formatting codepoint
-     * from peer content may change the direction or apparent text of a row. */
-    if (type == G_UNICODE_FORMAT || type == G_UNICODE_CONTROL ||
-        type == G_UNICODE_SURROGATE || type == G_UNICODE_UNASSIGNED)
-      continue;
-    if (space) {
-      g_string_append_c(out, ' ');
-      chars++;
-      space = FALSE;
-      if (chars == max_chars)
-        break;
-    }
-    g_string_append_unichar(out, c);
-    chars++;
-  }
-  if (!out->len) {
-    g_string_free(out, TRUE);
-    return NULL;
-  }
-  return g_string_free(out, FALSE);
-}
-
-static gchar *
 field(JsonObject *object, const gchar *key, guint max_chars)
 {
   if (!json_object_has_member(object, key) ||
       !JSON_NODE_HOLDS_VALUE(json_object_get_member(object, key)) ||
       json_node_get_value_type(json_object_get_member(object, key)) != G_TYPE_STRING)
     return NULL;
-  return compact_text(json_object_get_string_member(object, key), max_chars);
+  return gh_agent_activity_compact_text(json_object_get_string_member(object, key), max_chars);
 }
 
 static const gchar *
@@ -145,14 +109,14 @@ gh_agent_event_parse_message(GhMessage *message)
   }
   NostrTags *tags = (NostrTags *)nostr_event_get_tags(inner);
   if (!display->type) {
-    display->type = compact_text(tag_value(tags,
+    display->type = gh_agent_activity_compact_text(tag_value(tags,
       kind == GH_AGENT_ACTIVITY_KIND ? "status" : "operation"), 64);
     display->icon_name = icon_for(kind, display->type);
     if (!display->detail)
       display->detail = g_strdup(display->type);
   }
   if (kind == GH_AGENT_OPERATION_KIND) {
-    g_autofree gchar *name = compact_text(tag_value(tags, "operation-name"), 64);
+    g_autofree gchar *name = gh_agent_activity_compact_text(tag_value(tags, "operation-name"), 64);
     if (name && (!display->detail || g_strcmp0(display->detail, display->type) == 0)) {
       g_free(display->detail);
       display->detail = g_steal_pointer(&name);

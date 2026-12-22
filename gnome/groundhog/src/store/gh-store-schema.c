@@ -547,6 +547,21 @@ static const gchar schema_v16[] =
   " DELETE FROM buzz_votes WHERE conversation_id=OLD.conversation_id AND target_id=OLD.backend_msg_id;"
   "END;";
 
+/* Authenticated sidecar evidence; no conversation row is needed. */
+static const gchar schema_v17[] =
+  "CREATE TABLE agent_activity_events ("
+  " backend INTEGER NOT NULL CHECK(backend IN (1,3)), room_key TEXT NOT NULL, event_id TEXT NOT NULL,"
+  " root_id TEXT NOT NULL, author TEXT NOT NULL, turn_id TEXT NOT NULL, item_id TEXT NOT NULL,"
+  " item_type TEXT NOT NULL CHECK(item_type <> 'reasoning'), request_id TEXT,"
+  " version INTEGER NOT NULL CHECK(version > 0), wire_seq INTEGER NOT NULL CHECK(wire_seq >= 0),"
+  " created_at INTEGER NOT NULL CHECK(created_at > 0), expires_at INTEGER, mls_epoch INTEGER,"
+  " raw_json TEXT NOT NULL, received_at INTEGER NOT NULL,"
+  " PRIMARY KEY (backend, room_key, event_id)) WITHOUT ROWID;"
+  "CREATE INDEX agent_activity_chain ON agent_activity_events(backend,room_key,author,root_id);"
+  "CREATE INDEX agent_activity_window ON agent_activity_events(backend,room_key,created_at,event_id);"
+  "CREATE INDEX agent_activity_turn ON agent_activity_events(backend,room_key,author,request_id,turn_id);"
+  "CREATE INDEX agent_activity_expiry ON agent_activity_events(expires_at) WHERE expires_at IS NOT NULL;";
+
 static const GhStoreMigration migrations[] = {
   { 1, "Groundhog store schema v1 (privacy charter §3.3)", schema_v1 },
   { 2, "MLS state for libmarmot's MarmotStorage (charter §3.9, G23)", schema_v2 },
@@ -564,6 +579,7 @@ static const GhStoreMigration migrations[] = {
   { 14, "Explicit public reports and social event cache", schema_v14 },
   { 15, "Preserve MIP-01 image-key version in groups and snapshots (nostrc-x215)", schema_v15 },
   { 16, "Buzz Workspace state and thread relations (nostrc-dsdu3.3)", schema_v16 },
+  { 17, "Durable agent activity sidecar", schema_v17 },
 };
 
 G_STATIC_ASSERT(G_N_ELEMENTS(migrations) == GH_STORE_SCHEMA_VERSION);
