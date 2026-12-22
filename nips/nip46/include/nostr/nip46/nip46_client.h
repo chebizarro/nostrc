@@ -272,6 +272,41 @@ typedef struct {
     NostrNip46CancelHandle *cancel_handle;
 } NostrNip46RequestOptions;
 
+/* Evidence for one call; not mutable "last error" session state.
+ * ACCEPTED means a positive OK, not a queued WebSocket write. */
+typedef enum {
+    NOSTR_NIP46_RELAY_NOT_REACHED, NOSTR_NIP46_RELAY_ACCEPTED,
+    NOSTR_NIP46_RELAY_REJECTED, NOSTR_NIP46_RELAY_NO_OK
+} NostrNip46RelayOutcome;
+
+typedef enum {
+    NOSTR_NIP46_IDENTITY_INVALID, NOSTR_NIP46_IDENTITY_OK,
+    NOSTR_NIP46_IDENTITY_TRANSPORT, NOSTR_NIP46_IDENTITY_REJECTED,
+    NOSTR_NIP46_IDENTITY_NO_OK, NOSTR_NIP46_IDENTITY_UNANSWERED,
+    NOSTR_NIP46_IDENTITY_SIGNER_ERROR, NOSTR_NIP46_IDENTITY_CANCELLED
+} NostrNip46IdentityOutcome;
+
+#define NOSTR_NIP46_DIAGNOSTIC_RELAYS 16
+typedef struct {
+    NostrNip46RelayOutcome outcome;
+    char origin[256];  /* scheme and authority only (no userinfo, path or query) */
+    char reason[192];  /* bounded printable ASCII; untrusted text */
+} NostrNip46RelayDiagnostic;
+
+typedef struct {
+    NostrNip46IdentityOutcome outcome;
+    size_t relay_count; /* entries stored; remaining relays still affect outcome */
+    int relays_truncated;
+    NostrNip46RelayDiagnostic relays[NOSTR_NIP46_DIAGNOSTIC_RELAYS];
+    char signer_error[192]; /* bounded printable ASCII; untrusted text */
+} NostrNip46IdentityDiagnostic;
+
+/* Same ownership and identity verification as get_public_key_rpc_opts.
+ * Initializes diagnostic on every call; no allocations for the diagnostic. */
+NOSTR_NIP46_API int nostr_nip46_client_get_public_key_rpc_diagnostic(
+    NostrNip46Session *, const NostrNip46RequestOptions *, char **out_user_pubkey_hex,
+    NostrNip46IdentityDiagnostic *);
+
 /* Sync _opts variants. On success, *out_signed_event_json / *out_result /
  * *out_user_pubkey_hex is a fresh heap allocation the caller frees with
  * free(). Old signatures above remain wrappers around these. */

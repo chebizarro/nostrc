@@ -13,6 +13,7 @@
 #include "nostr-subscription.h"
 #include "select.h"
 #include "error.h"
+#include "error_codes.h"
 #include "secure_buf.h"
 #include "json.h"
 #include <jansson.h>
@@ -1054,8 +1055,56 @@ NostrNip46State nostr_nip46_client_get_state_public(const NostrNip46Session *s) 
     return (NostrNip46State)nip46_get_state(s);
 }
 
+static void diagnostic_text(char *out, size_t cap, const char *text, size_t length) {
+    size_t i = 0;
+    for (; text && i < length && i < cap - 1 && text[i]; ++i) {
+        unsigned char c = (unsigned char)text[i];
+        out[i] = c >= 32 && c < 127 ? (char)c : '?';
+    }
+    out[i] = 0;
+}
+
+static void diagnostic_relays(NostrNip46IdentityDiagnostic *d, NostrSimplePool *pool) {
+    if (!d || !pool) return;
+    d->relay_count = pool->relay_count;
+    if (d->relay_count > NOSTR_NIP46_DIAGNOSTIC_RELAYS) {
+        d->relay_count = NOSTR_NIP46_DIAGNOSTIC_RELAYS;
+        d->relays_truncated = 1;
+    }
+    for (size_t i = 0; i < d->relay_count; i++) {
+        const char *url = nostr_relay_get_url_const(pool->relays[i]);
+        const char *scheme = url ? strstr(url, "://") : NULL;
+        if (!scheme) continue;
+        const char *authority = scheme + 3;
+        size_t n = strcspn(authority, "/?#");
+        if (memchr(authority, '@', n)) continue;
+        diagnostic_text(d->relays[i].origin, sizeof(d->relays[i].origin),
+                        url, (size_t)(authority - url) + n);
+    }
+}
+
+static void diagnostic_relay_failure(NostrNip46IdentityDiagnostic *d, size_t i,
+                                     NostrRelay *relay) {
+    if (!d || i >= d->relay_count) return;
+    NostrNip46RelayDiagnostic *r = &d->relays[i];
+    char reason[192];
+    if (r->outcome == NOSTR_NIP46_RELAY_NO_OK) {
+        char *challenge = nostr_relay_get_auth_challenge(relay, NULL);
+        if (challenge) {
+            snprintf(r->reason, sizeof(r->reason), "relay requested NIP-42 AUTH; no OK observed");
+            free(challenge);
+        }
+        return;
+    }
+    if (r->outcome != NOSTR_NIP46_RELAY_NOT_REACHED) return;
+    if (nostr_relay_copy_handshake_error(relay, reason, sizeof(reason)))
+        diagnostic_text(r->reason, sizeof(r->reason), reason, strlen(reason));
+    else if (!r->reason[0])
+        snprintf(r->reason, sizeof(r->reason), "WebSocket not established before publish");
+}
+
 /* nostrc-j2yu: Start the persistent relay connection for efficient RPC calls. */
-int nostr_nip46_client_start(NostrNip46Session *s) {
+static int client_start(NostrNip46Session *s, NostrNip46IdentityDiagnostic *diagnostic) {
     if (!s) return -1;
 
     if (s->client_pool_started) {
@@ -1168,6 +1217,11 @@ int nostr_nip46_client_start(NostrNip46Session *s) {
     go_channel_unref(connect_chan); /* a relay may still hold its reference */
 
     if (!connected) {
+        diagnostic_relays(diagnostic, s->client_pool);
+        if (diagnostic) {
+            for (size_t i = 0; i < diagnostic->relay_count; i++)
+                diagnostic_relay_failure(diagnostic, i, s->client_pool->relays[i]);
+        }
         fprintf(stderr, "[nip46] client_start: ERROR: relay connection timeout\n");
         s->state = NIP46_STATE_DISCONNECTED;
         nostr_simple_pool_stop(s->client_pool);
@@ -1202,6 +1256,11 @@ int nostr_nip46_client_start(NostrNip46Session *s) {
             s->n_relays);
     return 0;
 }
+
+int nostr_nip46_client_start(NostrNip46Session *s) {
+    return client_start(s, NULL);
+}
+
 
 /* nostrc-j2yu: Stop the persistent relay connection */
 void nostr_nip46_client_stop(NostrNip46Session *s) {
@@ -1262,7 +1321,7 @@ static char *nip46_rpc_call_opts_ex(NostrNip46Session *s, const char *method,
                                     const char **params, size_t n_params,
                                     const NostrNip46RequestOptions *opts,
                                     char **out_response_pubkey,
-                                    NostrNip46RpcError *out_err);
+                                    NostrNip46RpcError *out_err, NostrNip46IdentityDiagnostic *diagnostic);
 
 int nostr_nip46_client_sign_event_opts(NostrNip46Session *s,
                                        const char *event_json,
@@ -1405,7 +1464,7 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
                                  const char **params, size_t n_params,
                                  const NostrNip46RequestOptions *opts,
                                  char **out_response_pubkey,
-                                 NostrNip46RpcError *out_err);
+                                 NostrNip46RpcError *out_err, NostrNip46IdentityDiagnostic *diagnostic);
 
 /* nostrc-8hc9: classify a NIP-46 response's `error` string.
  *
@@ -1427,26 +1486,36 @@ static NostrNip46RpcError nip46_classify_error_string(const char *err) {
  * — without OK feedback the request just vanished and the caller burned the
  * full response timeout.
  *
- * Returns: 1 = relay accepted; 0 = no OK within the window (assume
- * best-effort delivery and keep waiting); -1 = relay explicitly rejected
- * with a permanent policy reason (retrying is futile); -2 = relay answered
- * 'rate-limited:' — transient per NIP-01, the caller should back off and
- * retry the SAME relay. On rejection, *out_reason (if non-NULL) is replaced
- * with the relay's reason string. */
+ * A matching response can still complete the call when a relay stays
+ * silent. Missing OK never counts as confirmed delivery. Only an explicit
+ * rate-limited NACK schedules publication retry. */
+enum { RPC_IO_FAILED = -3, RPC_RATE_LIMIT = -2, RPC_REJECTED = -1,
+       RPC_NO_OK = 0, RPC_ACCEPTED = 1 };
+
 static int nip46_publish_rpc_event(NostrRelay *relay, NostrEvent *ev,
                                    const char *method, const char *req_id,
-                                   char **out_reason) {
+                                   char **out_reason, NostrNip46IdentityDiagnostic *d, size_t index) {
     Error *perr = NULL;
     bool accepted = nostr_relay_publish_and_wait(relay, ev, 2000, &perr);
     const char *url = nostr_relay_get_url_const(relay);
+    NostrNip46RelayDiagnostic *entry = d && index < d->relay_count ? &d->relays[index] : NULL;
     if (accepted) {
+        if (entry) {
+            entry->outcome = NOSTR_NIP46_RELAY_ACCEPTED;
+            entry->reason[0] = 0;
+        }
         fprintf(stderr, "[nip46] %s: req=%s accepted by %s\n", method, req_id, url);
         if (perr) free_error(perr);
         return 1;
     }
     const char *msg = (perr && perr->message) ? perr->message : "";
     int rc;
-    if (strstr(msg, "rate-limited")) {
+    const char *rejection = "relay rejected event ";
+    bool relay_result = strncmp(msg, rejection, strlen(rejection)) == 0;
+    bool rejected = relay_result && perr && perr->code != ERR_WEBSOCKET_CLOSED;
+    const char *reason = relay_result ? strstr(msg, ": ") : NULL;
+    reason = reason ? reason + 2 : msg;
+    if (rejected && strncmp(reason, "rate-limited:", 13) == 0) {
         /* nostrc-rl46: transient — NIP-01 machine-readable prefix asking us
          * to slow down and retry, NOT a permanent rejection. */
         fprintf(stderr, "[nip46] %s: req=%s rate-limited by %s (will back off and retry): %s\n",
@@ -1456,17 +1525,27 @@ static int nip46_publish_rpc_event(NostrRelay *relay, NostrEvent *ev,
             *out_reason = strdup(msg);
         }
         rc = -2;
-    } else if (strstr(msg, "rejected")) {
+    } else if (rejected) {
         fprintf(stderr, "[nip46] %s: req=%s REJECTED by %s: %s\n", method, req_id, url, msg);
         if (out_reason) {
             free(*out_reason);
             *out_reason = strdup(msg);
         }
         rc = -1;
-    } else {
+    } else if (!strcmp(msg, "timed out waiting for relay OK") ||
+               !strcmp(msg, "EVENT write timed out")) {
         fprintf(stderr, "[nip46] %s: req=%s no OK from %s within 2s (continuing): %s\n",
                 method, req_id, url, *msg ? msg : "(timeout)");
-        rc = 0;
+        rc = RPC_NO_OK;
+    } else {
+        fprintf(stderr, "[nip46] %s: req=%s transport failure on %s: %s\n",
+                method, req_id, url, msg);
+        rc = RPC_IO_FAILED;
+    }
+    if (entry) {
+        entry->outcome = rc == RPC_NO_OK ? NOSTR_NIP46_RELAY_NO_OK :
+            rc == RPC_IO_FAILED ? NOSTR_NIP46_RELAY_NOT_REACHED : NOSTR_NIP46_RELAY_REJECTED;
+        diagnostic_text(entry->reason, sizeof(entry->reason), reason, strlen(reason));
     }
     if (perr) free_error(perr);
     return rc;
@@ -1500,21 +1579,21 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
                                  const char **params, size_t n_params,
                                  const NostrNip46RequestOptions *opts,
                                  char **out_response_pubkey,
-                                 NostrNip46RpcError *out_err);
+                                 NostrNip46RpcError *out_err, NostrNip46IdentityDiagnostic *diagnostic);
 
 static char *nip46_rpc_call_opts(NostrNip46Session *s, const char *method,
                                  const char **params, size_t n_params,
                                  const NostrNip46RequestOptions *opts,
                                  char **out_response_pubkey) {
     return nip46_rpc_call_opts_ex(s, method, params, n_params, opts,
-                                  out_response_pubkey, NULL);
+                                  out_response_pubkey, NULL, NULL);
 }
 
 static char *nip46_rpc_call_opts_ex(NostrNip46Session *s, const char *method,
                                     const char **params, size_t n_params,
                                     const NostrNip46RequestOptions *opts,
                                     char **out_response_pubkey,
-                                    NostrNip46RpcError *out_err) {
+                                    NostrNip46RpcError *out_err, NostrNip46IdentityDiagnostic *diagnostic) {
     if (out_response_pubkey) *out_response_pubkey = NULL;
     if (out_err) *out_err = NOSTR_NIP46_RPC_OK;
     if (!s || !method) {
@@ -1546,7 +1625,7 @@ static char *nip46_rpc_call_opts_ex(NostrNip46Session *s, const char *method,
         return NULL;
     }
     char *result = nip46_rpc_call_impl(s, method, params, n_params, opts,
-                                       out_response_pubkey, out_err);
+                                       out_response_pubkey, out_err, diagnostic);
     nip46_rpc_gate_release(s);
     return result;
 }
@@ -1555,7 +1634,7 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
                                  const char **params, size_t n_params,
                                  const NostrNip46RequestOptions *opts,
                                  char **out_response_pubkey,
-                                 NostrNip46RpcError *out_err) {
+                                 NostrNip46RpcError *out_err, NostrNip46IdentityDiagnostic *diagnostic) {
     if (out_response_pubkey) *out_response_pubkey = NULL;
     if (out_err) *out_err = NOSTR_NIP46_RPC_OK;
     if (!s || !method) {
@@ -1597,11 +1676,12 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
         pthread_mutex_lock(&s->pending_mutex);
         if (!s->client_pool_started) {
             fprintf(stderr, "[nip46] %s: starting persistent pool\n", method);
-            int rc = nostr_nip46_client_start(s);
+            int rc = client_start(s, diagnostic);
             pthread_mutex_unlock(&s->pending_mutex);
             if (rc != 0) {
                 fprintf(stderr, "[nip46] %s: ERROR: failed to start persistent pool\n", method);
                 if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_TRANSPORT;
+                if (diagnostic) diagnostic->outcome = NOSTR_NIP46_IDENTITY_TRANSPORT;
                 return NULL;
             }
         } else {
@@ -1744,13 +1824,15 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
         (int64_t *)calloc(pool_relay_count ? pool_relay_count : 1, sizeof(int64_t));
     unsigned char *rl_attempts =
         (unsigned char *)calloc(pool_relay_count ? pool_relay_count : 1, 1);
-    int published = 0;   /* accepted or OK-silent (assumed best-effort) */
+    diagnostic_relays(diagnostic, s->client_pool);
+    int acknowledged = 0;
+    int unconfirmed = 0;
     int nacked = 0;      /* permanently rejected by the relay */
     char *reject_reason = NULL;
-    for (size_t i = 0; i < pool_relay_count; i++) {
+    for (size_t i = 0; i < pool_relay_count && nip46_now_ms() < deadline_us / 1000; i++) {
         NostrRelay *relay = s->client_pool->relays[i];
-        if (relay && nostr_relay_is_connected(relay)) {
-            int prc = nip46_publish_rpc_event(relay, req_ev, method, req_id, &reject_reason);
+        if (relay && nostr_relay_is_established(relay)) {
+            int prc = nip46_publish_rpc_event(relay, req_ev, method, req_id, &reject_reason, diagnostic, i);
             if (prc == -2 && retry_at_ms && rl_attempts) {
                 /* transient: leave unattempted, schedule a backoff retry */
                 rl_attempts[i] = 1;
@@ -1758,8 +1840,9 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
                 nip46_rpc_note_rate_limited(s);
             } else {
                 if (published_to) published_to[i] = 1; /* final — never re-publish */
-                if (prc >= 0) published++;
-                else nacked++;
+                if (prc == RPC_ACCEPTED) acknowledged++;
+                else if (prc == RPC_NO_OK) unconfirmed++;
+                else if (prc != RPC_IO_FAILED) nacked++;
             }
         }
     }
@@ -1806,19 +1889,20 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
         for (size_t i = 0; i < pool_relay_count && published_to; i++) {
             NostrRelay *relay = s->client_pool->relays[i];
             int due = (!retry_at_ms || retry_at_ms[i] == 0 || now_ms >= retry_at_ms[i]);
-            if (!published_to[i] && relay && nostr_relay_is_connected(relay) && due) {
+            if (!published_to[i] && relay && nostr_relay_is_established(relay) && due && nip46_now_ms() < deadline_ms) {
                 fprintf(stderr, "[nip46] %s: %s to %s\n", method,
                         (rl_attempts && rl_attempts[i]) ? "rate-limit retry" : "late publish",
                         nostr_relay_get_url_const(relay));
-                int prc = nip46_publish_rpc_event(relay, req_ev, method, req_id, &reject_reason);
+                int prc = nip46_publish_rpc_event(relay, req_ev, method, req_id, &reject_reason, diagnostic, i);
                 if (prc == -2 && retry_at_ms && rl_attempts && rl_attempts[i] < 3) {
                     rl_attempts[i]++;
                     retry_at_ms[i] = nip46_now_ms() + 2000 * (int64_t)rl_attempts[i];
                     nip46_rpc_note_rate_limited(s);
                 } else {
                     published_to[i] = 1;
-                    if (prc >= 0) published++;
-                    else {
+                    if (prc == RPC_ACCEPTED) acknowledged++;
+                    else if (prc == RPC_NO_OK) unconfirmed++;
+                    else if (prc != RPC_IO_FAILED) {
                         nacked++;
                         if (prc == -2) nip46_rpc_note_rate_limited(s);
                     }
@@ -1828,7 +1912,7 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
         }
         /* nostrc-qpow: every relay we will ever reach has explicitly rejected
          * the request — waiting out the full timeout is pointless. */
-        if (published == 0 && nacked > 0 && unattempted == 0) {
+        if (acknowledged == 0 && unconfirmed == 0 && nacked > 0 && unattempted == 0) {
             fprintf(stderr, "[nip46] %s: aborting wait - every relay rejected the request\n",
                     method);
             break;
@@ -1840,14 +1924,22 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
     nostr_event_free(req_ev);
 
     if (response_sel.selected_case < 0) {
+        if (diagnostic) {
+            for (size_t i = 0; i < diagnostic->relay_count; i++)
+                diagnostic_relay_failure(diagnostic, i, s->client_pool->relays[i]);
+            diagnostic->outcome = cancelled_by_handle ? NOSTR_NIP46_IDENTITY_CANCELLED :
+                acknowledged ? NOSTR_NIP46_IDENTITY_UNANSWERED :
+                unconfirmed ? NOSTR_NIP46_IDENTITY_NO_OK :
+                nacked ? NOSTR_NIP46_IDENTITY_REJECTED : NOSTR_NIP46_IDENTITY_TRANSPORT;
+        }
         if (cancelled_by_handle) {
             fprintf(stderr, "[nip46] %s: cancelled by caller handle\n", method);
             if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_TIMEOUT;
-        } else if (published == 0 && nacked > 0) {
+        } else if (acknowledged == 0 && unconfirmed == 0 && nacked > 0) {
             fprintf(stderr, "[nip46] %s: ERROR: all relays rejected the request: %s\n",
                     method, reject_reason ? reject_reason : "(unknown reason)");
             if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_TRANSPORT;
-        } else if (published == 0) {
+        } else if (acknowledged == 0 && unconfirmed == 0) {
             fprintf(stderr, "[nip46] %s: ERROR: no relay ever connected to publish to\n", method);
             if (out_err) *out_err = NOSTR_NIP46_RPC_ERR_TRANSPORT;
         } else {
@@ -1896,7 +1988,13 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
     if (nostr_json_has_key(response_json, "error") &&
         nostr_json_get_type(response_json, "error") == NOSTR_JSON_STRING &&
         nostr_json_get_string(response_json, "error", &err_msg) == 0 && err_msg && *err_msg) {
-        fprintf(stderr, "[nip46] %s: received error response: %s\n", method, err_msg);
+        char safe_error[192];
+        diagnostic_text(safe_error, sizeof(safe_error), err_msg, strlen(err_msg));
+        fprintf(stderr, "[nip46] %s: received error response: %s\n", method, safe_error);
+        if (diagnostic) {
+            diagnostic->outcome = NOSTR_NIP46_IDENTITY_SIGNER_ERROR;
+            memcpy(diagnostic->signer_error, safe_error, strlen(safe_error) + 1);
+        }
         if (out_err) *out_err = nip46_classify_error_string(err_msg);
         free(err_msg);
         free(response_json);
@@ -2332,12 +2430,16 @@ int nostr_nip46_client_connect_rpc(NostrNip46Session *s,
 /* nostrc-nip46-rpc: Send get_public_key RPC to remote signer.
  * Returns the user's actual pubkey (may differ from remote_signer_pubkey).
  * On success, returns hex pubkey. Caller must free. */
-int nostr_nip46_client_get_public_key_rpc_opts(NostrNip46Session *s,
-                                               const NostrNip46RequestOptions *opts,
-                                               char **out_user_pubkey_hex) {
+int nostr_nip46_client_get_public_key_rpc_diagnostic(NostrNip46Session *s,
+        const NostrNip46RequestOptions *opts, char **out_user_pubkey_hex,
+        NostrNip46IdentityDiagnostic *diagnostic) {
+    if (diagnostic) memset(diagnostic, 0, sizeof(*diagnostic));
+    if (out_user_pubkey_hex) *out_user_pubkey_hex = NULL;
     if (!s || !out_user_pubkey_hex) return -1;
-    *out_user_pubkey_hex = NULL;
-    char *result = nip46_rpc_call_opts(s, "get_public_key", NULL, 0, opts, NULL);
+    char *result = nip46_rpc_call_opts_ex(s, "get_public_key", NULL, 0, opts, NULL, NULL, diagnostic);
+    if (!result && diagnostic && opts &&
+        nostr_nip46_cancel_handle_is_cancelled(opts->cancel_handle))
+        diagnostic->outcome = NOSTR_NIP46_IDENTITY_CANCELLED;
     if (!result) return -1;
     if (strlen(result) != 64) {
         fprintf(stderr, "[nip46] get_public_key_rpc: ERROR: invalid pubkey length %zu\n",
@@ -2346,7 +2448,13 @@ int nostr_nip46_client_get_public_key_rpc_opts(NostrNip46Session *s,
         return -1;
     }
     *out_user_pubkey_hex = result;
+    if (diagnostic) diagnostic->outcome = NOSTR_NIP46_IDENTITY_OK;
     return 0;
+}
+
+int nostr_nip46_client_get_public_key_rpc_opts(NostrNip46Session *s,
+        const NostrNip46RequestOptions *opts, char **out_user_pubkey_hex) {
+    return nostr_nip46_client_get_public_key_rpc_diagnostic(s, opts, out_user_pubkey_hex, NULL);
 }
 
 int nostr_nip46_client_get_public_key_rpc(NostrNip46Session *s, char **out_user_pubkey_hex) {
@@ -2568,7 +2676,7 @@ int nostr_nip46_client_nip44_encrypt_rpc_ex(NostrNip46Session *s,
     }
     const char *params[2] = { peer_pubkey_hex, plaintext };
     char *result = nip46_rpc_call_opts_ex(s, "nip44_encrypt", params, 2,
-                                          NULL, NULL, out_err);
+                                          NULL, NULL, out_err, NULL);
     if (!result) return -1;
     *out_ciphertext = result;
     return 0;
@@ -2594,7 +2702,7 @@ int nostr_nip46_client_nip44_decrypt_rpc_ex(NostrNip46Session *s,
     }
     const char *params[2] = { peer_pubkey_hex, ciphertext };
     char *result = nip46_rpc_call_opts_ex(s, "nip44_decrypt", params, 2,
-                                          NULL, NULL, out_err);
+                                          NULL, NULL, out_err, NULL);
     if (!result) return -1;
     *out_plaintext = result;
     return 0;

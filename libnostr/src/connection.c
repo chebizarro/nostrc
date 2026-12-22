@@ -188,7 +188,7 @@ void nostr_connection_release(NostrConnection *conn) {
  * @wsi itself: lws cancels a wsi's timers when it frees it. (This used to
  * call lws_set_timer_usecs(wsi, 0) meaning "cancel"; 0 schedules a timer due
  * now, on a wsi being destroyed. Cancel is LWS_SET_TIMER_USEC_CANCEL.) */
-static void conn_wsi_gone(NostrConnection *conn, struct lws *wsi) {
+static void conn_wsi_gone(NostrConnection *conn, struct lws *wsi, const char *reason) {
     /* A close request can race a peer close before the service loop drains
      * it. The owner keeps priv alive until then; clear the WSI so the
      * queued request never acts on a destroyed socket. */
@@ -216,6 +216,8 @@ static void conn_wsi_gone(NostrConnection *conn, struct lws *wsi) {
     if (priv->handshake == 0) {
         /* nostrc-oz77: refused / failed before ESTABLISHED. */
         priv->handshake = -1;
+        snprintf(priv->handshake_error, sizeof(priv->handshake_error), "%s",
+                 reason && *reason ? reason : "WebSocket closed before upgrade");
         nsync_cv_broadcast(&priv->handshake_cv);
         go_channel_close(priv->handshake_done);
     }
@@ -415,7 +417,7 @@ queue_message:;
          * LWS reports this for HTTP 503 as well as for the HTTP 101 preceding
          * CLIENT_ESTABLISHED. Never publish handshake success here. */
         if (lws_http_client_http_response(wsi) != 101) {
-            conn_wsi_gone(conn, wsi);
+            conn_wsi_gone(conn, wsi, "server did not upgrade to WebSocket");
             return -1;
         }
         break;
@@ -600,9 +602,15 @@ queue_message:;
      * thread). WSI_DESTROY is the one callback lws always delivers when it
      * frees a wsi; whichever of these comes first does the work. */
     case LWS_CALLBACK_CLOSED_CLIENT_HTTP:
-    case LWS_CALLBACK_WSI_DESTROY:
-        conn_wsi_gone(conn, wsi);
+    case LWS_CALLBACK_WSI_DESTROY: {
+        char message[192] = {0};
+        if (reason == LWS_CALLBACK_CLIENT_CONNECTION_ERROR && in) {
+            size_t count = len < sizeof(message) - 1 ? len : sizeof(message) - 1;
+            memcpy(message, in, count);
+        }
+        conn_wsi_gone(conn, wsi, message);
         break;
+    }
     case LWS_CALLBACK_TIMER: {
         NostrConnectionPrivate *priv = priv_try_ref(conn->priv);
         if (!priv) break;

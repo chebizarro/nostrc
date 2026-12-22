@@ -7,7 +7,7 @@ if(NOT COMMAND declare_component_version)
   include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/VersionHelpers.cmake")
 endif()
 # One version for the NIP-46 core and optional GLib client/bunker layer.
-declare_component_version(nip46 0 2 2)
+declare_component_version(nip46 0 3 0)
 
 set(NIP46_INC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
@@ -273,3 +273,16 @@ if(TARGET nostr_nip46_glib)
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/NostrcCTestJsonDll.cmake")
+
+if(BUILD_TESTING AND UNIX)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_executable(test_nip46_identity_diagnostic tests/test_identity_diagnostic.c)
+  target_link_libraries(test_nip46_identity_diagnostic PRIVATE nostr_nip46_core)
+  add_test(NAME test_nip46_identity_diagnostic
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/../../libnostr/tests/relay_handshake_fixture.py"
+            $<TARGET_FILE:test_nip46_identity_diagnostic> --nip46)
+  set_tests_properties(test_nip46_identity_diagnostic PROPERTIES TIMEOUT 40 LABELS "nip46;integration")
+  if(COMMAND nostrc_describe_test)
+    nostrc_describe_test(test_nip46_identity_diagnostic OWNER nip46 TARGETS test_nip46_identity_diagnostic)
+  endif()
+endif()
