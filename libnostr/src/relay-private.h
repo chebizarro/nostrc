@@ -36,6 +36,7 @@ struct _NostrRelayPrivate {
 
     /* Reconnection with exponential backoff (nostrc-4du) */
     NostrRelayConnectionState connection_state;
+    char handshake_error[192];
     NostrRelayReconnectPolicy reconnect_policy; /* zero initial delay selects legacy */
     uint64_t next_reconnect_wake_ms;
     int reconnect_attempt;           /* Number of failed reconnection attempts */

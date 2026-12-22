@@ -397,6 +397,10 @@ NOSTR_API bool nostr_relay_get_auto_reconnect(NostrRelay *relay);
  * Returns: Current connection state
  */
 NOSTR_API NostrRelayConnectionState nostr_relay_get_connection_state(NostrRelay *relay);
+/* Copy the last observed WebSocket handshake failure, if available, into
+ * a caller-owned buffer. On no evidence returns false and clears the buffer.
+ * This is untrusted diagnostic text, not a status predicate. */
+NOSTR_API bool nostr_relay_copy_handshake_error(NostrRelay *, char *out, size_t size);
 
 /* Count local receive/delivery queue overflows for this relay's lifetime.
  * The value advances before the DISCONNECTED state callback. Auto-reconnect

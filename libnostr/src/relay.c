@@ -597,6 +597,31 @@ bool nostr_relay_is_established(NostrRelay *relay) {
     return established;
 }
 
+/* Relay mutex held; the current connection is pinned by its installation. */
+static const char *relay_handshake_error_locked(NostrRelay *r) {
+    NostrConnection *conn = r->connection;
+    if (conn && conn->priv) {
+        nsync_mu_lock(&conn->priv->mutex);
+        if (conn->priv->handshake == 1)
+            r->priv->handshake_error[0] = 0;
+        else if (conn->priv->handshake_error[0])
+            memcpy(r->priv->handshake_error, conn->priv->handshake_error,
+                   sizeof(r->priv->handshake_error));
+        nsync_mu_unlock(&conn->priv->mutex);
+    }
+    return r->priv->handshake_error;
+}
+
+bool nostr_relay_copy_handshake_error(NostrRelay *r, char *out, size_t size) {
+    if (!out || !size) return false;
+    *out = 0;
+    if (!r || !r->priv) return false;
+    nsync_mu_lock(&r->priv->mutex);
+    snprintf(out, size, "%s", relay_handshake_error_locked(r));
+    nsync_mu_unlock(&r->priv->mutex);
+    return *out != 0;
+}
+
 /* GLib-style accessors (header: nostr-relay.h) */
 bool nostr_relay_wait_established(NostrRelay *relay, uint32_t timeout_ms, Error **err) {
     return nostr_relay_wait_established_with_context(relay, timeout_ms, NULL, err);
@@ -1366,6 +1391,7 @@ static bool relay_attempt_reconnect(NostrRelay *r) {
         (void)go_channel_try_receive(r->priv->reconnect_now, &ignored);
     }
     NostrConnection *old_conn = r->connection;
+    relay_handshake_error_locked(r);
     r->connection = NULL;
     nsync_mu_unlock(&r->priv->mutex);
     NostrRelayDialHook retire_hook = atomic_load(&g_retire_hook);
@@ -1433,6 +1459,7 @@ static bool relay_attempt_reconnect(NostrRelay *r) {
         r->priv->reconnect_attempt = 0;
         r->priv->backoff_ms = 0;
     } else if (current) {
+        relay_handshake_error_locked(r);
         r->connection = NULL;
     }
     /* Publish the outcome only for this candidate, in the same critical

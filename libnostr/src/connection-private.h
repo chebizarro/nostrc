@@ -57,6 +57,7 @@ struct _NostrConnectionPrivate {
      * by the LWS callback and nostr_connection_close(); handshake_cv is
      * broadcast on every change. */
     int handshake;
+    char handshake_error[192];
     nsync_cv handshake_cv;
     GoChannel *handshake_done; /* closed on outcome; allows cancellable select */
     /* WebSocket message reassembly buffer for fragmented frames (nostrc-8zpc) */
