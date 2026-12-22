@@ -527,7 +527,7 @@ The planning defaults in §2 are applied throughout. Changing any of them alters
 
 Child agents work on their own branches in separate worktrees, and the coordinator merges each one into `agent-activity`.
 
-- [ ] **A. DM core:** §12 items 0–2. Fixtures, shared types, DM parser/reducer, v17 ledger. Branch `agent-activity-dm-core`.
+- [x] **A. DM core:** §12 items 0–2. Fixtures, shared types, DM parser/reducer, v17 ledger. Branch `agent-activity-dm-core`. Merged `5a4e64941` (nostrc-7al59.1).
 - [x] **B. Advertisement:** §12 item 4. Preference, mode plumbing, kind-14 tag. Branch `agent-activity-advertise`. Merged `30659ab1d` (the integration branch does not ship before A2).
 - [ ] **A2. DM UI:** §12 item 3. Inbox routing, model, timeline merge, rows, version bump. Branch `agent-activity-dm-ui`.
 - [ ] **C. Live reasoning:** §12 item 5. Branch `agent-activity-live`.
