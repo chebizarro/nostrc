@@ -28,6 +28,12 @@ function(_gh_describe name target owner)
   endif()
 endfunction()
 
+_gh_describe(groundhog-agent-activity-dm test-groundhog-agent-activity-dm groundhog.conversations
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json")
+_gh_describe(groundhog-store-agent-activity test-groundhog-store-agent-activity groundhog.store
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json"
+         "${CMAKE_CURRENT_SOURCE_DIR}/src/store/gh-store-schema.c")
+
 _gh_describe(groundhog-buzz-wire test-groundhog-buzz-wire groundhog.unclassified)
 
 _gh_describe(groundhog-calls test-groundhog-calls groundhog.unclassified REQUIRES private_bus

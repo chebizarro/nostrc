@@ -1,0 +1,755 @@
+{
+  "profileVersion": 1,
+  "attempts": [
+    {
+      "toolDetail": "label",
+      "request": {
+        "id": "e955fb3db5b9a330f5a0362eeae927a0b132efb6abda0fc7ee718310230a2fd8",
+        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "created_at": 1797782400,
+        "kind": 14,
+        "tags": [
+          [
+            "p",
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+          ],
+          [
+            "agent_activity",
+            "1",
+            "summary"
+          ]
+        ],
+        "content": "Build the sample project."
+      },
+      "vectors": [
+        {
+          "name": "turn-root",
+          "outerKind": 1059,
+          "wrapTo": [
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+          ],
+          "rumor": {
+            "id": "6d78871ddb49e3ff9770e1fcd4ac32ea354918255ebefb17962bb972c01215e7",
+            "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "created_at": 1797782401,
+            "kind": 1201,
+            "tags": [
+              [
+                "p",
+                "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+              ],
+              [
+                "v",
+                "1"
+              ],
+              [
+                "state",
+                "running"
+              ],
+              [
+                "title",
+                "Turn"
+              ],
+              [
+                "harness",
+                "openclaw"
+              ],
+              [
+                "item_id",
+                "61fb8bc1-eb6e-41ea-80ef-000000000002"
+              ],
+              [
+                "seq",
+                "1"
+              ],
+              [
+                "turn",
+                "61fb8bc1-eb6e-41ea-80ef-000000000001"
+              ],
+              [
+                "fields",
+                "{\"type\":\"turn\",\"body\":{\"started_by\":\"user\"}}"
+              ],
+              [
+                "activity_request",
+                "e955fb3db5b9a330f5a0362eeae927a0b132efb6abda0fc7ee718310230a2fd8"
+              ]
+            ],
+            "content": "Working…"
+          }
+        },
+        {
+          "name": "tool-root",
+          "outerKind": 1059,
+          "wrapTo": [
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+          ],
+          "rumor": {
+            "id": "5c4740b3c1194cb604125330acc78e335889f557438c5ab98acfcba51ac884c8",
+            "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "created_at": 1797782402,
+            "kind": 1201,
+            "tags": [
+              [
+                "p",
+                "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+              ],
+              [
+                "v",
+                "1"
+              ],
+              [
+                "state",
+                "running"
+              ],
+              [
+                "title",
+                "Exec"
+              ],
+              [
+                "harness",
+                "openclaw"
+              ],
+              [
+                "item_id",
+                "61fb8bc1-eb6e-41ea-80ef-000000000003"
+              ],
+              [
+                "seq",
+                "2"
+              ],
+              [
+                "turn",
+                "61fb8bc1-eb6e-41ea-80ef-000000000001"
+              ],
+              [
+                "fields",
+                "{\"type\":\"tool\",\"body\":{\"kind\":\"command\",\"name\":\"Exec\"}}"
+              ],
+              [
+                "activity_request",
+                "e955fb3db5b9a330f5a0362eeae927a0b132efb6abda0fc7ee718310230a2fd8"
+              ]
+            ],
+            "content": "Exec — running"
+          }
+        },
+        {
+          "name": "tool-revision",
+          "outerKind": 1059,
+          "wrapTo": [
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+          ],
+          "rumor": {
+            "id": "8b55191e3656038bec3a8e8ce3d027c789749d6ebe10bedf97db16c885760293",
+            "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "created_at": 1797782405,
+            "kind": 1009,
+            "tags": [
+              [
+                "p",
+                "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+              ],
+              [
+                "e",
+                "5c4740b3c1194cb604125330acc78e335889f557438c5ab98acfcba51ac884c8"
+              ],
+              [
+                "v",
+                "2"
+              ],
+              [
+                "state",
+                "done"
+              ],
+              [
+                "title",
+                "Exec"
+              ],
+              [
+                "harness",
+                "openclaw"
+              ],
+              [
+                "item_id",
+                "61fb8bc1-eb6e-41ea-80ef-000000000003"
+              ],
+              [
+                "seq",
+                "3"
+              ],
+              [
+                "turn",
+                "61fb8bc1-eb6e-41ea-80ef-000000000001"
+              ],
+              [
+                "fields",
+                "{\"type\":\"tool\",\"body\":{\"kind\":\"command\",\"name\":\"Exec\"}}"
+              ],
+              [
+                "activity_request",
+                "e955fb3db5b9a330f5a0362eeae927a0b132efb6abda0fc7ee718310230a2fd8"
+              ]
+            ],
+            "content": "Exec — done"
+          }
+        },
+        {
+          "name": "turn-terminal",
+          "outerKind": 1059,
+          "wrapTo": [
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+          ],
+          "rumor": {
+            "id": "adc09a8753dd5200b78d65aeae87255382c9013238151da8c53b0ddeccccf312",
+            "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "created_at": 1797782409,
+            "kind": 1009,
+            "tags": [
+              [
+                "p",
+                "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+              ],
+              [
+                "e",
+                "6d78871ddb49e3ff9770e1fcd4ac32ea354918255ebefb17962bb972c01215e7"
+              ],
+              [
+                "v",
+                "2"
+              ],
+              [
+                "state",
+                "done"
+              ],
+              [
+                "title",
+                "Turn"
+              ],
+              [
+                "harness",
+                "openclaw"
+              ],
+              [
+                "item_id",
+                "61fb8bc1-eb6e-41ea-80ef-000000000002"
+              ],
+              [
+                "seq",
+                "4"
+              ],
+              [
+                "turn",
+                "61fb8bc1-eb6e-41ea-80ef-000000000001"
+              ],
+              [
+                "fields",
+                "{\"type\":\"turn\",\"body\":{\"started_by\":\"user\",\"duration_ms\":8000}}"
+              ],
+              [
+                "activity_request",
+                "e955fb3db5b9a330f5a0362eeae927a0b132efb6abda0fc7ee718310230a2fd8"
+              ]
+            ],
+            "content": "Done"
+          }
+        }
+      ],
+      "words": {
+        "id": "3529b3eda6df66760c211ae53a614a79524fc79946fbdb883e6db930c4832ff9",
+        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "created_at": 1797782409,
+        "kind": 14,
+        "tags": [
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+          ],
+          [
+            "e",
+            "e955fb3db5b9a330f5a0362eeae927a0b132efb6abda0fc7ee718310230a2fd8",
+            "",
+            "reply"
+          ],
+          [
+            "turn",
+            "61fb8bc1-eb6e-41ea-80ef-000000000001"
+          ]
+        ],
+        "content": "The sample build finished."
+      }
+    },
+    {
+      "toolDetail": "summary",
+      "request": {
+        "id": "d0d4c9190514aa3a7a9137c36e266dbc8b860535d189f6cb261a21a62bc29186",
+        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "created_at": 1797782420,
+        "kind": 14,
+        "tags": [
+          [
+            "p",
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+          ],
+          [
+            "agent_activity",
+            "1",
+            "summary+live"
+          ]
+        ],
+        "content": "Build the sample project."
+      },
+      "vectors": [
+        {
+          "name": "turn-root",
+          "outerKind": 1059,
+          "wrapTo": [
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+          ],
+          "rumor": {
+            "id": "6cff31e91d35b9ca7d02d3255ffbe0dfa73446ca02db9efe23c4e3a6d0b0ff47",
+            "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "created_at": 1797782421,
+            "kind": 1201,
+            "tags": [
+              [
+                "p",
+                "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+              ],
+              [
+                "v",
+                "1"
+              ],
+              [
+                "state",
+                "running"
+              ],
+              [
+                "title",
+                "Turn"
+              ],
+              [
+                "harness",
+                "openclaw"
+              ],
+              [
+                "item_id",
+                "61fb8bc1-eb6e-41ea-80ef-000000000022"
+              ],
+              [
+                "seq",
+                "1"
+              ],
+              [
+                "turn",
+                "61fb8bc1-eb6e-41ea-80ef-000000000021"
+              ],
+              [
+                "fields",
+                "{\"type\":\"turn\",\"body\":{\"started_by\":\"user\"}}"
+              ],
+              [
+                "activity_request",
+                "d0d4c9190514aa3a7a9137c36e266dbc8b860535d189f6cb261a21a62bc29186"
+              ]
+            ],
+            "content": "Working…"
+          }
+        },
+        {
+          "name": "tool-root",
+          "outerKind": 1059,
+          "wrapTo": [
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+          ],
+          "rumor": {
+            "id": "045762e5ed153e3d0eb11e4ecb723c83900885423144999a4bf3ad1ee9b4f804",
+            "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "created_at": 1797782422,
+            "kind": 1201,
+            "tags": [
+              [
+                "p",
+                "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+              ],
+              [
+                "v",
+                "1"
+              ],
+              [
+                "state",
+                "running"
+              ],
+              [
+                "title",
+                "Exec"
+              ],
+              [
+                "harness",
+                "openclaw"
+              ],
+              [
+                "item_id",
+                "61fb8bc1-eb6e-41ea-80ef-000000000023"
+              ],
+              [
+                "seq",
+                "2"
+              ],
+              [
+                "turn",
+                "61fb8bc1-eb6e-41ea-80ef-000000000021"
+              ],
+              [
+                "fields",
+                "{\"type\":\"tool\",\"body\":{\"kind\":\"command\",\"name\":\"Exec\",\"command\":\"npm run build\"}}"
+              ],
+              [
+                "activity_request",
+                "d0d4c9190514aa3a7a9137c36e266dbc8b860535d189f6cb261a21a62bc29186"
+              ]
+            ],
+            "content": "Exec: npm run build — running"
+          }
+        },
+        {
+          "name": "reasoning-root",
+          "outerKind": 21059,
+          "wrapTo": [
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+          ],
+          "rumor": {
+            "id": "1c74eb789e7a781ccb87c6dee195933f775c52554ce3587f653675acbff2ad47",
+            "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "created_at": 1797782423,
+            "kind": 1201,
+            "tags": [
+              [
+                "p",
+                "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+              ],
+              [
+                "v",
+                "1"
+              ],
+              [
+                "state",
+                "running"
+              ],
+              [
+                "title",
+                "Reasoning"
+              ],
+              [
+                "harness",
+                "openclaw"
+              ],
+              [
+                "item_id",
+                "61fb8bc1-eb6e-41ea-80ef-000000000024"
+              ],
+              [
+                "seq",
+                "3"
+              ],
+              [
+                "turn",
+                "61fb8bc1-eb6e-41ea-80ef-000000000021"
+              ],
+              [
+                "fields",
+                "{\"type\":\"reasoning\",\"body\":{}}"
+              ],
+              [
+                "activity_request",
+                "d0d4c9190514aa3a7a9137c36e266dbc8b860535d189f6cb261a21a62bc29186"
+              ],
+              [
+                "live_until",
+                "1797782438"
+              ]
+            ],
+            "content": "Checking build inputs."
+          }
+        },
+        {
+          "name": "tool-revision",
+          "outerKind": 1059,
+          "wrapTo": [
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+          ],
+          "rumor": {
+            "id": "744bc42ea76f0d946505be4d7f0ed8d66396526539a84cb15d04f0c092916b77",
+            "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "created_at": 1797782425,
+            "kind": 1009,
+            "tags": [
+              [
+                "p",
+                "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+              ],
+              [
+                "e",
+                "045762e5ed153e3d0eb11e4ecb723c83900885423144999a4bf3ad1ee9b4f804"
+              ],
+              [
+                "v",
+                "2"
+              ],
+              [
+                "state",
+                "done"
+              ],
+              [
+                "title",
+                "Exec"
+              ],
+              [
+                "harness",
+                "openclaw"
+              ],
+              [
+                "item_id",
+                "61fb8bc1-eb6e-41ea-80ef-000000000023"
+              ],
+              [
+                "seq",
+                "4"
+              ],
+              [
+                "turn",
+                "61fb8bc1-eb6e-41ea-80ef-000000000021"
+              ],
+              [
+                "fields",
+                "{\"type\":\"tool\",\"body\":{\"kind\":\"command\",\"name\":\"Exec\",\"command\":\"npm run build\",\"duration_ms\":3000}}"
+              ],
+              [
+                "activity_request",
+                "d0d4c9190514aa3a7a9137c36e266dbc8b860535d189f6cb261a21a62bc29186"
+              ]
+            ],
+            "content": "Exec: npm run build — done"
+          }
+        },
+        {
+          "name": "plan-root",
+          "outerKind": 1059,
+          "wrapTo": [
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+          ],
+          "rumor": {
+            "id": "585ccdf742627a90ac7a279ac8036127aa473ec3658f0bb70df1e40258c32cdb",
+            "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "created_at": 1797782426,
+            "kind": 1201,
+            "tags": [
+              [
+                "p",
+                "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+              ],
+              [
+                "v",
+                "1"
+              ],
+              [
+                "state",
+                "running"
+              ],
+              [
+                "title",
+                "Plan"
+              ],
+              [
+                "harness",
+                "openclaw"
+              ],
+              [
+                "item_id",
+                "61fb8bc1-eb6e-41ea-80ef-000000000025"
+              ],
+              [
+                "seq",
+                "5"
+              ],
+              [
+                "turn",
+                "61fb8bc1-eb6e-41ea-80ef-000000000021"
+              ],
+              [
+                "fields",
+                "{\"type\":\"plan\",\"body\":{\"entries\":[{\"text\":\"Build\",\"state\":\"done\"},{\"text\":\"Check\",\"state\":\"running\"},{\"text\":\"RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR…\",\"state\":\"pending\"}]}}"
+              ],
+              [
+                "activity_request",
+                "d0d4c9190514aa3a7a9137c36e266dbc8b860535d189f6cb261a21a62bc29186"
+              ],
+              [
+                "cut",
+                "plan",
+                "161"
+              ]
+            ],
+            "content": "📋 Plan · 1/3 done\n✅ Build\n▶️ Check\n⬜ RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR…\n… text shortened"
+          }
+        },
+        {
+          "name": "reasoning-end",
+          "outerKind": 21059,
+          "wrapTo": [
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+          ],
+          "rumor": {
+            "id": "074019479f67b385b34aa687ec945fa6a93bfa13f2bf0e5315606b9c03107045",
+            "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "created_at": 1797782427,
+            "kind": 1009,
+            "tags": [
+              [
+                "p",
+                "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+              ],
+              [
+                "e",
+                "1c74eb789e7a781ccb87c6dee195933f775c52554ce3587f653675acbff2ad47"
+              ],
+              [
+                "v",
+                "2"
+              ],
+              [
+                "state",
+                "done"
+              ],
+              [
+                "title",
+                "Reasoning"
+              ],
+              [
+                "harness",
+                "openclaw"
+              ],
+              [
+                "item_id",
+                "61fb8bc1-eb6e-41ea-80ef-000000000024"
+              ],
+              [
+                "seq",
+                "6"
+              ],
+              [
+                "turn",
+                "61fb8bc1-eb6e-41ea-80ef-000000000021"
+              ],
+              [
+                "fields",
+                "{\"type\":\"reasoning\",\"body\":{}}"
+              ],
+              [
+                "activity_request",
+                "d0d4c9190514aa3a7a9137c36e266dbc8b860535d189f6cb261a21a62bc29186"
+              ],
+              [
+                "live_until",
+                "1797782442"
+              ]
+            ],
+            "content": ""
+          }
+        },
+        {
+          "name": "turn-terminal",
+          "outerKind": 1059,
+          "wrapTo": [
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+          ],
+          "rumor": {
+            "id": "82ac5b8729b8d1231ced20c480e45ad63470083fb1f23e668373f67944d65c9b",
+            "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "created_at": 1797782429,
+            "kind": 1009,
+            "tags": [
+              [
+                "p",
+                "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+              ],
+              [
+                "e",
+                "6cff31e91d35b9ca7d02d3255ffbe0dfa73446ca02db9efe23c4e3a6d0b0ff47"
+              ],
+              [
+                "v",
+                "2"
+              ],
+              [
+                "state",
+                "done"
+              ],
+              [
+                "title",
+                "Turn"
+              ],
+              [
+                "harness",
+                "openclaw"
+              ],
+              [
+                "item_id",
+                "61fb8bc1-eb6e-41ea-80ef-000000000022"
+              ],
+              [
+                "seq",
+                "7"
+              ],
+              [
+                "turn",
+                "61fb8bc1-eb6e-41ea-80ef-000000000021"
+              ],
+              [
+                "fields",
+                "{\"type\":\"turn\",\"body\":{\"started_by\":\"user\",\"duration_ms\":8000}}"
+              ],
+              [
+                "activity_request",
+                "d0d4c9190514aa3a7a9137c36e266dbc8b860535d189f6cb261a21a62bc29186"
+              ]
+            ],
+            "content": "Done"
+          }
+        }
+      ],
+      "words": {
+        "id": "3f909b4122988f837e8c6cf6b435e8199bafaf2f60ac924d5c0efa9e9e711c5d",
+        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "created_at": 1797782429,
+        "kind": 14,
+        "tags": [
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+          ],
+          [
+            "e",
+            "d0d4c9190514aa3a7a9137c36e266dbc8b860535d189f6cb261a21a62bc29186",
+            "",
+            "reply"
+          ],
+          [
+            "turn",
+            "61fb8bc1-eb6e-41ea-80ef-000000000021"
+          ]
+        ],
+        "content": "The sample build finished."
+      }
+    }
+  ]
+}

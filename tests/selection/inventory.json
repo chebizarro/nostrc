@@ -9482,6 +9482,22 @@
       ],
       "build_dependency_reason": "Shared compile/link prerequisites only. Runtime uses abstract GhSigner/GhAuthPolicy (or no signer); NIP55L behavior is exercised by the enrolled signer adapter/auth checks, not MLS/NIP29/voice or generic GTK suites."
     },
+    "supported.groundhog.agent.activity.dm": {
+      "nodes": ["execution.grotto", "execution.groundhog", "groundhog.conversations", "groundhog.agent_activity_fixtures"],
+      "profiles": ["grotto.linux", "groundhog.linux", "groundhog.mdk011", "groundhog.mdk08"],
+      "kind": "ctest",
+      "cost": "ordinary",
+      "requirement": "blocking",
+      "expected_outcome": "pass",
+      "ctest_tests": {
+        "grotto.linux": ["groundhog-agent-activity-dm"],
+        "groundhog.linux": ["groundhog-agent-activity-dm"],
+        "groundhog.mdk011": ["groundhog-agent-activity-dm"],
+        "groundhog.mdk08": ["groundhog-agent-activity-dm"]
+      },
+      "build_targets": ["test-groundhog-agent-activity-dm"],
+      "runtime_inputs": ["gnome/groundhog/tests/app/fixtures/agent-activity/dm-wire.json"]
+    },
     "supported.groundhog.agent.events": {
       "nodes": [
         "execution.grotto",
@@ -19468,6 +19484,22 @@
       ],
       "runtime_inputs": []
     },
+    "supported.groundhog.store.agent.activity": {
+      "nodes": ["execution.grotto", "execution.groundhog", "groundhog.conversations", "groundhog.store", "groundhog.agent_activity_fixtures"],
+      "profiles": ["grotto.linux", "groundhog.linux", "groundhog.mdk011", "groundhog.mdk08"],
+      "kind": "ctest",
+      "cost": "ordinary",
+      "requirement": "blocking",
+      "expected_outcome": "pass",
+      "ctest_tests": {
+        "grotto.linux": ["groundhog-store-agent-activity"],
+        "groundhog.linux": ["groundhog-store-agent-activity"],
+        "groundhog.mdk011": ["groundhog-store-agent-activity"],
+        "groundhog.mdk08": ["groundhog-store-agent-activity"]
+      },
+      "build_targets": ["test-groundhog-store-agent-activity"],
+      "runtime_inputs": ["gnome/groundhog/tests/app/fixtures/agent-activity/dm-wire.json"]
+    },
     "supported.groundhog.store": {
       "nodes": [
         "execution.grotto",
@@ -23764,6 +23796,15 @@
         "groundhog.identity_auth"
       ],
       "build_dependency_reason": "Consumes the stable identity/auth interfaces; signer implementations are validated by adapter/auth tests plus the bounded MLS link compatibility profile. Interface changes still select full downstream consumers."
+    },
+    "groundhog.agent_activity_fixtures": {
+      "depends_on": [],
+      "id": "groundhog.agent_activity_fixtures",
+      "owner_paths": [
+        "gnome/groundhog/tests/app/fixtures/agent-activity/dm-wire.json",
+        "gnome/groundhog/tests/app/agent-activity-fixture.h"
+      ],
+      "rationale": "Frozen durable DM test vectors and loader; no production consumers."
     },
     "groundhog.conversations": {
       "depends_on": [
@@ -28294,6 +28335,42 @@
       ],
       "prefix": "gnome/groundhog",
       "reason": "Component-owned inputs; reverse impact selects consumers, not prerequisite tests."
+    },
+    {
+      "effect": "impact",
+      "nodes": ["groundhog.conversations"],
+      "exact": "gnome/groundhog/src/app/gh-agent-activity.c",
+      "reason": "GTK-free activity value and presentation implementation."
+    },
+    {
+      "effect": "impact",
+      "nodes": ["groundhog.conversations"],
+      "exact": "gnome/groundhog/src/app/gh-agent-activity.h",
+      "reason": "Shared conversation and durable ledger activity types."
+    },
+    {
+      "effect": "impact",
+      "nodes": ["groundhog.conversations"],
+      "exact": "gnome/groundhog/src/app/gh-agent-activity-dm.c",
+      "reason": "GTK-free durable DM profile parser and reducer."
+    },
+    {
+      "effect": "impact",
+      "nodes": ["groundhog.conversations"],
+      "exact": "gnome/groundhog/src/app/gh-agent-activity-dm.h",
+      "reason": "Authenticated durable DM parser and reducer interface."
+    },
+    {
+      "effect": "impact",
+      "nodes": ["groundhog.agent_activity_fixtures"],
+      "exact": "gnome/groundhog/tests/app/fixtures/agent-activity/dm-wire.json",
+      "reason": "Only the durable DM parser/reducer and ledger use these runtime vectors."
+    },
+    {
+      "effect": "impact",
+      "nodes": ["groundhog.agent_activity_fixtures"],
+      "exact": "gnome/groundhog/tests/app/agent-activity-fixture.h",
+      "reason": "Shared fixture loader for the durable DM and ledger tests."
     },
     {
       "effect": "impact",
