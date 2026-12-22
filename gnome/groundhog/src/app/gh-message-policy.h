@@ -23,6 +23,9 @@ void gh_message_policy_close(GhMessagePolicy *self);
 gboolean gh_message_policy_refresh(GhMessagePolicy *self, GError **error);
 gboolean gh_message_policy_classify(GhMessagePolicy *self, GhMessage *message,
                                     GhMessageDisposition *out, GError **error);
+gboolean gh_message_policy_classify_event(GhMessagePolicy *self, const gchar *account,
+    const gchar *author, const gchar *room, const gchar *id, const gchar *json,
+    const gchar *edit_wire, GhMessageDisposition *out, GError **error);
 gboolean gh_message_policy_hides_author(GhMessagePolicy *self, const gchar *pubkey);
 gboolean gh_message_policy_is_loaded(GhMessagePolicy *self);
 gboolean gh_message_policy_is_updating(GhMessagePolicy *self);

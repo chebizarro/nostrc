@@ -1,3 +1,4 @@
+#include "gh-agent-activity-dm.h"
 #include "gh-dm-inbox.h"
 #include "gh-nip17-envelope.h"
 #include "gh-auth-policy.h"
@@ -28,6 +29,8 @@ typedef struct {
    * is this relay's alone (a shared scope dedups across relays). */
   GhRelayScope *live;
   guint status;           /* ENDPOINT_* of the live REQ */
+  gboolean eose_ready;
+  guint64 eose_epoch;     /* incremented for each live catch-up boundary */
   gboolean answered;      /* sent EOSE or a backfill event */
   gchar *detail;          /* the relay's reason once FAILED */
   gboolean auth_required; /* FAILED with "auth-required:" */
@@ -56,11 +59,13 @@ typedef struct {
   gchar *wrap_json;
   gchar *wrap_id;
   gchar *relay_url;
+  guint64 eose_epoch;     /* 0 for backfill and carried jobs */
 } Job;
 
 typedef struct {
   GWeakRef inbox;
   guint64 session;
+  guint64 store_generation;
   Job *job;
 } UnwrapCall;
 
@@ -314,9 +319,10 @@ pump(GhDmInbox *self)
     UnwrapCall *call = g_new0(UnwrapCall, 1);
     g_weak_ref_init(&call->inbox, self);
     call->session = self->session;
+    call->store_generation = gh_agent_activity_model_generation(gh_conversation_store_get_activity(self->store));
     call->job = job;
     self->counters.in_flight++;
-    GhNip17UnwrapFlags flags = GH_NIP17_UNWRAP_DEFAULT;
+    GhNip17UnwrapFlags flags = GH_NIP17_UNWRAP_AGENT_DURABLE;
     if (self->welcome_func)
       flags |= GH_NIP17_UNWRAP_WELCOMES;
     if (self->reaction_func)
@@ -500,6 +506,33 @@ gh_dm_inbox_set_reaction_sink(GhDmInbox *self, GhDmInboxReactionFunc func, gpoin
 }
 
 static void
+admit_activity(GhDmInbox *self, const GhNip17Message *message, UnwrapCall *call)
+{
+  GhAgentActivityModel *activity = gh_conversation_store_get_activity(self->store);
+  g_autoptr(GhAgentActivityEvent) event = gh_agent_activity_dm_parse(message->rumor_json,
+    message->sender_pubkey, message->account_pubkey, NULL);
+  if (!event) {
+    /* An invalid activity payload is not a rejected wrap. In particular,
+     * it must never leave a plaintext rejected-wrap receipt. */
+    self->counters.skipped++;
+    return;
+  }
+  if (message->expires_at > 0)
+    event->expires_at = (GhAgentActivityOptionalInt){ TRUE, message->expires_at };
+  Endpoint *endpoint = g_hash_table_lookup(self->endpoints, call->job->relay_url);
+  const gchar *post_eose = endpoint && endpoint->eose_ready &&
+    call->job->eose_epoch && call->job->eose_epoch == endpoint->eose_epoch ? endpoint->url : NULL;
+  if (gh_agent_activity_model_admit(activity, event, message->wrap_id, post_eose, NULL)) {
+    self->counters.admitted++;
+  } else {
+    self->counters.deferred++;
+    self->hold_checkpoint = TRUE;
+    Job *job = g_steal_pointer(&call->job);
+    g_hash_table_replace(self->deferred_ids, g_strdup(job->wrap_id), job);
+  }
+}
+
+static void
 unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
 {
   UnwrapCall *call = data;
@@ -516,7 +549,9 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
     return;
   }
   self->counters.in_flight--;
-  if (!message && g_error_matches(error, GH_SIGNER_ERROR, GH_SIGNER_ERROR_UNAVAILABLE) &&
+  gboolean store_current = call->store_generation ==
+    gh_agent_activity_model_generation(gh_conversation_store_get_activity(self->store));
+  if (store_current && !message && g_error_matches(error, GH_SIGNER_ERROR, GH_SIGNER_ERROR_UNAVAILABLE) &&
       !gh_account_controller_can_call_signer(self->accounts)) {
     /* The signer went away (or was never ready) before this call: the wrap
      * stays pending, first in line, for when it can take calls again. */
@@ -528,7 +563,11 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
   }
   self->counters.pending--;
   g_hash_table_remove(self->pending_ids, call->job->wrap_id);
-  if (message && message->kind == GH_NIP17_WELCOME_KIND) {
+  if (!store_current) {
+    self->hold_checkpoint = TRUE;
+  } else if (message && (message->kind == 1201 || message->kind == 1009)) {
+    admit_activity(self, message, call);
+  } else if (message && message->kind == GH_NIP17_WELCOME_KIND) {
     welcome(self, message, g_steal_pointer(&call->job));
   } else if (message && (message->kind == 7 || message->kind == 5) && self->reaction_func) {
     /* W26 slice B: NIP-25 reaction or deletion. */
@@ -543,6 +582,8 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
     }
   } else if (message) {
     admit(self, message, call->job->relay_url);
+  } else if (error->domain == GH_NIP17_INBOX_ERROR && gh_nip17_unwrap_is_agent_durable(result)) {
+    self->counters.skipped++;
   } else if (error->domain == GH_NIP17_INBOX_ERROR) {
     self->counters.rejected++;
     /* Rejected before any signer call, it costs nothing to reject again; a
@@ -554,7 +595,7 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
     /* Signer denial or failure: not recorded, so a later session offers it
      * again from a checkpoint held before it. Not asked again this session,
      * whichever relay or page delivers it next. */
-    g_debug("Groundhog deferred a NIP-17 wrap: %s", error->message);
+    g_debug("Groundhog deferred a NIP-17 wrap after signer failure");
     self->counters.deferred++;
     self->hold_checkpoint = TRUE;
     Job *job = g_steal_pointer(&call->job);
@@ -569,7 +610,7 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
 }
 
 static void
-handle_wrap(GhDmInbox *self, const GhRelayUpdate *update)
+handle_wrap(GhDmInbox *self, const GhRelayUpdate *update, guint64 eose_epoch)
 {
   self->counters.received++;
   /* The id is the scope's verified one. Skip before any signer call. */
@@ -589,6 +630,7 @@ handle_wrap(GhDmInbox *self, const GhRelayUpdate *update)
   job->wrap_json = g_strdup(update->event_json);
   job->wrap_id = g_strdup(update->event_id);
   job->relay_url = g_strdup(update->url);
+  job->eose_epoch = eose_epoch;
   g_hash_table_add(self->pending_ids, g_strdup(job->wrap_id));
   g_queue_push_tail(&self->queue, job);
   self->counters.pending++;
@@ -839,6 +881,16 @@ settle_now(gpointer data)
 }
 
 static void
+end_eose(Endpoint *endpoint)
+{
+  if (!endpoint->eose_ready)
+    return;
+  endpoint->eose_ready = FALSE;
+  gh_agent_activity_model_end_eose(
+    gh_conversation_store_get_activity(endpoint->inbox->store), endpoint->url);
+}
+
+static void
 on_live_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
 {
   Endpoint *endpoint = data;
@@ -851,14 +903,19 @@ on_live_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
   case GH_RELAY_NOTICE_EVENT:
     endpoint->live_events++;
     if (update->backfill) {
+      end_eose(endpoint);
       endpoint->answered = TRUE;
       endpoint->round_events++;
       endpoint->round_oldest = MIN(endpoint->round_oldest, event_created_at(update->event_json));
     }
-    handle_wrap(self, update);
+    handle_wrap(self, update, endpoint->eose_ready && !update->backfill &&
+      !update->stored ? endpoint->eose_epoch : 0);
     break;
   case GH_RELAY_NOTICE_EOSE:
     endpoint->status = ENDPOINT_EOSE;
+    end_eose(endpoint);
+    endpoint->eose_epoch++;
+    endpoint->eose_ready = TRUE;
     endpoint->answered = TRUE;
     g_clear_pointer(&endpoint->detail, g_free);
     endpoint->auth_required = FALSE;
@@ -866,16 +923,22 @@ on_live_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
     schedule_settle(endpoint);
     break;
   case GH_RELAY_NOTICE_ERROR:
+    end_eose(endpoint);
     /* A relay that already answered stays answered while it redials. */
     if (endpoint->status == ENDPOINT_PENDING)
       set_failed(endpoint, update->detail, FALSE);
     break;
   case GH_RELAY_NOTICE_CLOSED:
+    end_eose(endpoint);
     /* With AUTH, the scope reports an "auth-required:" CLOSED only once
      * signing in was refused, failed, or the relay refused the retry. */
     set_failed(endpoint, update->detail, gh_relay_auth_is_required(update->detail));
     break;
+  case GH_RELAY_NOTICE_AUTH_REFUSED:
+    end_eose(endpoint);
+    break;
   case GH_RELAY_NOTICE_DISCONNECTED:
+    end_eose(endpoint);
     /* The REQ is re-issued on reconnect and must reach EOSE again. */
     endpoint->status = ENDPOINT_PENDING;
     endpoint->answered = FALSE;
@@ -903,7 +966,7 @@ on_page_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
     /* Counted even after EOSE: the idle has not settled the page yet. */
     endpoint->page_events++;
     endpoint->page_oldest = MIN(endpoint->page_oldest, event_created_at(update->event_json));
-    handle_wrap(self, update);
+    handle_wrap(self, update, 0);
     break;
   case GH_RELAY_NOTICE_EOSE:
     endpoint->page_ended = TRUE;
@@ -1019,6 +1082,7 @@ requeue_carry(GhDmInbox *self)
       continue;
     }
     g_hash_table_add(self->pending_ids, g_strdup(job->wrap_id));
+    job->eose_epoch = 0;
     g_queue_push_tail(&self->queue, job);
     self->counters.pending++;
   }
@@ -1033,6 +1097,7 @@ static void
 teardown_session(GhDmInbox *self)
 {
   self->session++;
+  gh_agent_activity_model_end_eose(gh_conversation_store_get_activity(self->store), NULL);
   g_hash_table_remove_all(self->endpoints);
   if (self->cancellable) {
     g_cancellable_cancel(self->cancellable);

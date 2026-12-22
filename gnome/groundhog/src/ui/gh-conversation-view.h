@@ -3,6 +3,7 @@
 
 #include <adwaita.h>
 #include "gh-conversation.h"
+#include "gh-agent-activity.h"
 #include "gh-delivery-indicator.h"
 
 #include "gh-web-content.h"
@@ -24,6 +25,7 @@ typedef struct _GhMessageRow GhMessageRow;
 #define GH_TYPE_TIMELINE_ITEM (gh_timeline_item_get_type())
 G_DECLARE_FINAL_TYPE(GhTimelineItem, gh_timeline_item, GH, TIMELINE_ITEM, GObject)
 
+GhAgentActivityItem *gh_timeline_item_get_activity(GhTimelineItem *self);
 GhMessage *gh_timeline_item_get_message(GhTimelineItem *self);
 gboolean gh_timeline_item_get_run_start(GhTimelineItem *self);
 gboolean gh_timeline_item_get_run_end(GhTimelineItem *self);

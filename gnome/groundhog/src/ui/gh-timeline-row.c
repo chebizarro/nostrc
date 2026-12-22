@@ -74,8 +74,12 @@ gh_timeline_row_set_item(GhTimelineRow *self, GhTimelineItem *item)
     item && !agent ? gh_timeline_item_get_message(item) : NULL);
   gh_message_row_set_reaction_summary(self->message_row,
     item && !agent ? gh_timeline_item_get_reaction_summary(item) : NULL);
-  gh_agent_event_row_set_message(self->agent_row,
-    agent ? gh_timeline_item_get_message(item) : NULL);
+  GhAgentActivityItem *activity = item ? gh_timeline_item_get_activity(item) : NULL;
+  if (activity)
+    gh_agent_event_row_set_activity(self->agent_row, activity);
+  else
+    gh_agent_event_row_set_message(self->agent_row,
+      agent ? gh_timeline_item_get_message(item) : NULL);
   update_summary(self);
 }
 
@@ -176,6 +180,7 @@ gh_timeline_row_init(GhTimelineRow *self)
   self->agent_row = GH_AGENT_EVENT_ROW(gh_agent_event_row_new());
   gtk_widget_set_parent(GTK_WIDGET(self->agent_row), GTK_WIDGET(self));
   self->summary = g_strdup("");
+  g_signal_connect_swapped(self->agent_row, "notify::summary", G_CALLBACK(update_summary), self);
   g_signal_connect_swapped(self->message_row, "notify::summary", G_CALLBACK(update_summary),
                            self);
 }

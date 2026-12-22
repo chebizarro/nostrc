@@ -579,6 +579,7 @@ typedef struct {
   guint deny_call;
   guint bad_sign_call;
   guint wrong_key_call;
+  gboolean oversized_decrypt;
   gboolean real_crypto;
   GPtrArray *encrypt_plaintexts;
   GPtrArray *encrypt_peers;
@@ -657,6 +658,11 @@ mock_signer_call(GDBusConnection *connection, const gchar *sender, const gchar *
     g_dbus_method_invocation_return_value(invocation, g_variant_new("(s)", ciphertext));
   } else {
 #ifdef GROUNDHOG_TEST_NIP17
+    if (mock->oversized_decrypt) {
+      g_autofree gchar *text = g_strnfill(GH_NIP17_MAX_PLAINTEXT + 1, 'x');
+      g_dbus_method_invocation_return_value(invocation, g_variant_new("(s)", text));
+      return;
+    }
     if (mock->real_crypto) {
       const gchar *secret = g_str_equal(npub, npub_one) ?
         "0000000000000000000000000000000000000000000000000000000000000001" :
@@ -1599,6 +1605,22 @@ test_nip17_unwrap_rejects(void)
 }
 
 static void
+test_nip17_unwrap_oversized_seal(void)
+{
+  EnvelopeFixture fixture = { 0 };
+  envelope_fixture_up(&fixture);
+  g_assert_true(gh_account_controller_select(fixture.accounts, npub_two, NULL));
+  fixture.mock.oversized_decrypt = TRUE;
+  const Craft craft = { .sender = 3, .recipient = 2, .rumor_kind = 1201 };
+  g_autofree gchar *wrap = craft_wrap(&craft);
+  g_autoptr(GError) error = NULL;
+  g_assert_null(unwrap_now(fixture.accounts, wrap, &error));
+  g_assert_error(error, GH_NIP17_INBOX_ERROR, GH_NIP17_INBOX_ERROR_TOO_LARGE);
+  g_assert_cmpuint(last_signer_calls, ==, 1);
+  envelope_fixture_down(&fixture);
+}
+
+static void
 test_nip17_unwrap_no_account(void)
 {
   EnvelopeFixture fixture = { 0 };
@@ -2205,6 +2227,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/nip17/unwrap-roundtrip", test_nip17_unwrap_roundtrip);
   g_test_add_func("/groundhog/nip17/unwrap-poll-kinds", test_nip17_unwrap_poll_kinds);
   g_test_add_func("/groundhog/nip17/unwrap-rejects", test_nip17_unwrap_rejects);
+  g_test_add_func("/groundhog/nip17/unwrap-oversized-seal", test_nip17_unwrap_oversized_seal);
   g_test_add_func("/groundhog/nip17/unwrap-no-account", test_nip17_unwrap_no_account);
   g_test_add_func("/groundhog/nip17/unwrap-signer-denied", test_nip17_unwrap_signer_denied);
   g_test_add_func("/groundhog/nip17/unwrap-cancel-switch", test_nip17_unwrap_cancel_and_switch);

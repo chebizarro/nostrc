@@ -1,3 +1,4 @@
+#include "gh-timeline-merge.h"
 #include "gh-conversation-view.h"
 #include "gh-emoji.h"
 #include "gh-conversation-private.h"
@@ -40,8 +41,12 @@
 
 struct _GhTimelineItem {
   GObject parent_instance;
-  GhMessage *message;  /* NULL for a local event */
-  gboolean agent;      /* durable MLS activity, not a chat bubble */
+  GhMessage *message;  /* NULL for an activity or local event */
+  GhAgentActivityItem *activity;
+  gchar *activity_anchor, *activity_turn, *activity_request;
+  gint64 activity_seq;
+  gboolean agent;      /* activity, not a chat bubble */
+  gboolean arriving;   /* newly added chat in the current projection signal */
   gchar *event_text;   /* a local event (nostrc-qp24.83), else NULL */
   gint64 event_at;
   gint day;        /* local calendar day of created_at, as yyyymmdd */
@@ -201,6 +206,12 @@ gh_timeline_item_get_message(GhTimelineItem *self)
   return self->message;
 }
 
+GhAgentActivityItem *
+gh_timeline_item_get_activity(GhTimelineItem *self)
+{
+  return self->activity;
+}
+
 gboolean
 gh_timeline_item_get_run_start(GhTimelineItem *self)
 {
@@ -316,6 +327,10 @@ gh_timeline_item_finalize(GObject *object)
 {
   GhTimelineItem *self = GH_TIMELINE_ITEM(object);
   g_clear_object(&self->message);
+  g_clear_object(&self->activity);
+  g_free(self->activity_anchor);
+  g_free(self->activity_turn);
+  g_free(self->activity_request);
   g_clear_object(&self->reaction_summary);
   g_free(self->event_text);
   g_free(self->day_label);
@@ -364,14 +379,10 @@ struct _GhTimeline {
   GObject parent_instance;
   GListModel *source; /* GhMessage in conversation order (the GhConversation) */
   GPtrArray *items;   /* visible GhTimelineItem; kind-1018 responses stay in source */
-  GArray *visible;     /* gboolean for each source message */
+  GListModel *activity; /* current room's durable sidecar */
   gboolean multi_party;
   GhReactionStore *reactions; /* W26 slice B: look up summaries on creation */
-  /* The conversation's timer change (nostrc-qp24.83), an item after every
-   * message written at or before it: at items[event_index], with
-   * event_index messages before it. NULL when there is none. */
-  GhTimelineItem *event;
-  guint event_index;
+  GhTimelineItem *event; /* owned local timer-change row */
 };
 
 static void gh_timeline_list_model_init(GListModelInterface *iface);
@@ -473,125 +484,142 @@ timeline_refresh_runs(GhTimeline *self, guint from, guint to)
   }
 }
 
-static guint
-visible_before(GhTimeline *self, guint position)
-{
-  guint count = 0;
-  for (guint i = 0; i < MIN(position, self->visible->len); i++)
-    count += g_array_index(self->visible, gboolean, i);
-  return count;
-}
+static void timeline_rebuild(GhTimeline *self);
 
-/* Replace visible items corresponding to a source splice. Poll responses
- * remain in the source for tally aggregation, but never become list rows. */
 static void
-timeline_splice(GhTimeline *self, guint at, guint position, guint removed, guint added,
-                GDateTime *now)
+on_activity_changed(GhTimeline *self, GParamSpec *prop, GhAgentActivityItem *activity)
 {
-  g_ptr_array_remove_range(self->items, at, removed);
-  guint inserted = 0;
-  for (guint i = 0; i < added; i++) {
-    if (!g_array_index(self->visible, gboolean, position + i))
+  (void)prop;
+  const GhAgentActivityPresentation *p = gh_agent_activity_item_get_presentation(activity);
+  for (guint i = 0; i < self->items->len; i++) {
+    GhTimelineItem *item = self->items->pdata[i];
+    if (item->activity != activity)
       continue;
-    g_autoptr(GhMessage) message = g_list_model_get_item(self->source, position + i);
-    GhTimelineItem *item = timeline_item_new(message, now);
-    if (self->reactions && message && !item->agent) {
-      const gchar *rumor_id = gh_message_get_rumor_id(message);
-      if (rumor_id)
+    if (!p || item->event_at != p->created_at || item->activity_seq != p->wire_seq ||
+        g_strcmp0(item->activity_anchor, p->anchor_id) || g_strcmp0(item->activity_turn, p->turn_id) ||
+        g_strcmp0(item->activity_request, p->request_id))
+      timeline_rebuild(self);
+    break;
+  }
+}
+
+static void
+timeline_rebuild(GhTimeline *self)
+{
+  g_autoptr(GHashTable) old_by_object = g_hash_table_new(g_direct_hash, g_direct_equal);
+  g_autoptr(GPtrArray) refs = g_ptr_array_new_with_free_func(g_object_unref);
+  g_autoptr(GArray) placements = g_array_new(FALSE, FALSE, sizeof(GhTimelinePlacement));
+  g_autoptr(GPtrArray) scopes = g_ptr_array_new_with_free_func(g_free);
+  gboolean sections_changed = FALSE;
+  for (guint i = 0; i < self->items->len; i++) {
+    GhTimelineItem *item = self->items->pdata[i];
+    if (item->message || item->activity)
+      g_hash_table_insert(old_by_object, item->message ? (gpointer)item->message : item->activity, item);
+  }
+
+  for (guint i = 0, count = g_list_model_get_n_items(self->source); i < count; i++) {
+    g_autoptr(GhMessage) message = g_list_model_get_item(self->source, i);
+    GhTimelineItem *item = g_hash_table_lookup(old_by_object, message);
+    if (!item) {
+      if (!gh_message_is_buzz_top_level(message) ||
+          gh_message_get_kind(message) == GH_MESSAGE_MLS_POLL_VOTE_KIND ||
+          !gh_agent_event_is_visible(gh_message_get_kind(message), gh_message_get_content(message)))
+        continue;
+      item = timeline_item_new(message, NULL);
+      item->arriving = !item->agent;
+      g_ptr_array_add(refs, item);
+      if (self->reactions && !item->agent && gh_message_get_rumor_id(message))
         timeline_item_set_reaction_summary(item,
-          gh_reaction_store_lookup(self->reactions, rumor_id));
+          gh_reaction_store_lookup(self->reactions, gh_message_get_rumor_id(message)));
     }
-    g_ptr_array_insert(self->items, at + inserted++, item);
+    GhTimelinePlacement placement = { .item = item, .at = item_time(item),
+      .id = gh_message_get_rumor_id(message) };
+    g_array_append_val(placements, placement);
   }
-  timeline_refresh_runs(self, at > 0 ? at - 1 : 0, at + inserted + 1);
-  if (removed || inserted)
-    g_list_model_items_changed(G_LIST_MODEL(self), at, removed, inserted);
-}
 
-/* Messages written at or before `at`: the event comes after them. */
-static guint
-event_place(GhTimeline *self, gint64 at)
-{
-  guint low = 0, high = g_list_model_get_n_items(self->source);
-  while (low < high) {
-    guint mid = low + (high - low) / 2;
-    g_autoptr(GhMessage) message = g_list_model_get_item(self->source, mid);
-    if (gh_message_get_created_at(message) <= at)
-      low = mid + 1;
-    else
-      high = mid;
+  if (self->activity)
+    for (guint i = 0, count = g_list_model_get_n_items(self->activity); i < count; i++) {
+      g_autoptr(GhAgentActivityItem) activity = g_list_model_get_item(self->activity, i);
+      const GhAgentActivityPresentation *p = gh_agent_activity_item_get_presentation(activity);
+      if (!p)
+        continue;
+      GhTimelineItem *item = g_hash_table_lookup(old_by_object, activity);
+      if (!item) {
+        item = g_object_new(GH_TYPE_TIMELINE_ITEM, NULL);
+        g_ptr_array_add(refs, item);
+        item->activity = g_object_ref(activity);
+        item->agent = TRUE;
+        item->event_at = p->created_at;
+        timeline_item_init_time(item, NULL);
+        g_signal_connect_object(activity, "notify::presentation", G_CALLBACK(on_activity_changed),
+                                self, G_CONNECT_SWAPPED);
+      } else if (item->event_at != p->created_at) {
+        item->event_at = p->created_at;
+        g_autoptr(GDateTime) when = g_date_time_new_from_unix_local(p->created_at);
+        gint day = when ? day_key(when) : 0;
+        sections_changed |= item->day != day;
+        item->day = day;
+        if (item->day_label) {
+          g_autoptr(GDateTime) now = g_date_time_new_now_local();
+          item_refresh_day(item, now);
+        }
+      }
+      item->activity_seq = p->wire_seq;
+      if (g_strcmp0(item->activity_anchor, p->anchor_id) || g_strcmp0(item->activity_turn, p->turn_id) ||
+          g_strcmp0(item->activity_request, p->request_id)) {
+        g_free(item->activity_anchor);
+        g_free(item->activity_turn);
+        g_free(item->activity_request);
+        item->activity_anchor = g_strdup(p->anchor_id);
+        item->activity_turn = g_strdup(p->turn_id);
+        item->activity_request = g_strdup(p->request_id);
+      }
+      gchar *scope = g_strdup_printf("%d:%s:%s:%s", gh_agent_activity_item_get_backend(activity),
+        gh_agent_activity_item_get_author(activity), p->request_id, p->turn_id);
+      g_ptr_array_add(scopes, scope);
+      GhTimelinePlacement placement = { .item = item, .at = p->created_at,
+        .id = p->anchor_id, .scope = scope, .seq = p->wire_seq };
+      g_array_append_val(placements, placement);
+    }
+
+  if (self->event) {
+    GhTimelinePlacement placement = { .item = self->event, .at = self->event->event_at, .timer = TRUE };
+    g_array_append_val(placements, placement);
   }
-  return visible_before(self, low);
-}
 
-static GhTimelineItem *
-timeline_take_event(GhTimeline *self)
-{
-  GhTimelineItem *event = g_steal_pointer(&self->event);
-  if (!event)
-    return NULL;
-  guint at = self->event_index;
-  g_ptr_array_steal_index(self->items, at);
-  timeline_refresh_runs(self, at > 0 ? at - 1 : 0, at + 1);
-  g_list_model_items_changed(G_LIST_MODEL(self), at, 1, 0);
-  return event;
-}
-
-static void
-timeline_put_event(GhTimeline *self, GhTimelineItem *event)
-{
-  guint at = event_place(self, event->event_at);
-  self->event = event;
-  self->event_index = at;
-  g_ptr_array_insert(self->items, at, event);
-  timeline_refresh_runs(self, at > 0 ? at - 1 : 0, at + 2);
-  g_list_model_items_changed(G_LIST_MODEL(self), at, 0, 1);
-}
-
-static void
-on_source_changed(GhTimeline *self, guint position, guint removed, guint added,
-                  GListModel *source)
-{
-  (void)source;
-  g_autoptr(GDateTime) now = g_date_time_new_now_local();
-  /* The source has already changed, so retain old visibility before updating
-   * the parallel flags. This also handles a response arriving before its poll. */
-  guint at = visible_before(self, position);
-  guint removed_visible = visible_before(self, position + removed) - at;
-  if (removed)
-    g_array_remove_range(self->visible, position, removed);
-  for (guint i = 0; i < added; i++) {
-    g_autoptr(GhMessage) message = g_list_model_get_item(self->source, position + i);
-    gboolean visible = !message ||
-      (gh_message_is_buzz_top_level(message) &&
-       gh_message_get_kind(message) != GH_MESSAGE_MLS_POLL_VOTE_KIND &&
-       gh_agent_event_is_visible(gh_message_get_kind(message),
-                                 gh_message_get_content(message)));
-    g_array_insert_vals(self->visible, position + i, &visible, 1);
+  g_autoptr(GPtrArray) next = gh_timeline_merge(placements);
+  GhTimelineSplice splice = gh_timeline_merge_splice(self->items, next);
+  if (splice.removed || splice.added) {
+    /* Ref before removing: repositioned rows can occur on both sides. */
+    for (guint i = 0; i < splice.added; i++)
+      g_object_ref(next->pdata[splice.position + i]);
+    for (guint i = 0; i < splice.removed; i++) {
+      GhTimelineItem *item = self->items->pdata[splice.position + i];
+      if (item->activity && !g_ptr_array_find(next, item, NULL))
+        g_signal_handlers_disconnect_by_data(item->activity, self);
+    }
+    g_ptr_array_remove_range(self->items, splice.position, splice.removed);
+    for (guint i = 0; i < splice.added; i++)
+      g_ptr_array_insert(self->items, splice.position + i, next->pdata[splice.position + i]);
+    timeline_refresh_runs(self, splice.position ? splice.position - 1 : 0,
+                          splice.position + splice.added + 1);
+    g_list_model_items_changed(G_LIST_MODEL(self), splice.position, splice.removed, splice.added);
   }
-  if (!self->event) {
-    timeline_splice(self, at, position, removed_visible, added, now);
-    return;
-  }
-  /* Timer-change rows are rare; remove and replace one around the splice so
-   * its position is computed in visible, not raw source, coordinates. */
-  GhTimelineItem *event = timeline_take_event(self);
-  timeline_splice(self, at, position, removed_visible, added, now);
-  timeline_put_event(self, event);
+  for (guint i = 0; i < refs->len; i++)
+    GH_TIMELINE_ITEM(refs->pdata[i])->arriving = FALSE;
+  if (sections_changed && self->items->len)
+    gtk_section_model_sections_changed(GTK_SECTION_MODEL(self), 0, self->items->len);
 }
 
-/* The conversation's timer changed (or was restored): its row follows. */
 static void
 timeline_sync_event(GhTimeline *self)
 {
   gint64 seconds = 0;
-  gint64 at = GH_IS_CONVERSATION(self->source)
-                ? gh_conversation_get_timer_change(GH_CONVERSATION(self->source), &seconds) : 0;
-  g_autoptr(GhTimelineItem) old = timeline_take_event(self);
-  if (at <= 0)
-    return;
-  g_autoptr(GDateTime) now = g_date_time_new_now_local();
-  timeline_put_event(self, timeline_item_new_event(timer_event_text(seconds), at, now));
+  gint64 at = gh_conversation_get_timer_change(GH_CONVERSATION(self->source), &seconds);
+  g_clear_object(&self->event);
+  if (at > 0)
+    self->event = timeline_item_new_event(timer_event_text(seconds), at, NULL);
+  timeline_rebuild(self);
 }
 
 static GhTimeline *
@@ -600,24 +628,35 @@ timeline_new(GListModel *source, gboolean multi_party, GhReactionStore *reaction
   GhTimeline *self = g_object_new(GH_TYPE_TIMELINE, NULL);
   self->source = g_object_ref(source);
   self->multi_party = multi_party;
-  self->reactions = reactions; /* borrowed from the view */
-  g_signal_connect_object(source, "items-changed", G_CALLBACK(on_source_changed), self,
-                          G_CONNECT_SWAPPED);
-  on_source_changed(self, 0, 0, g_list_model_get_n_items(source), source);
+  self->reactions = reactions;
   if (GH_IS_CONVERSATION(source)) {
+    self->activity = gh_conversation_watch_agent_activity(GH_CONVERSATION(source));
+    if (self->activity)
+      g_signal_connect_object(self->activity, "items-changed", G_CALLBACK(timeline_rebuild),
+                              self, G_CONNECT_SWAPPED);
     g_signal_connect_object(source, "notify::timer-changed-at", G_CALLBACK(timeline_sync_event),
                             self, G_CONNECT_SWAPPED);
     timeline_sync_event(self);
+  } else {
+    timeline_rebuild(self);
   }
+  g_signal_connect_object(source, "items-changed", G_CALLBACK(timeline_rebuild), self,
+                          G_CONNECT_SWAPPED);
   return self;
 }
 
-/* The timeline index of the conversation's message at position. */
+/* Find the first visible chat row at or after the raw source position.
+ * Activity never serves as an unread anchor. */
 static guint
 timeline_index_of(GhTimeline *self, guint position)
 {
-  guint index = visible_before(self, position);
-  return index + (self->event && index >= self->event_index ? 1 : 0);
+  for (guint i = position; i < g_list_model_get_n_items(self->source); i++) {
+    g_autoptr(GhMessage) message = g_list_model_get_item(self->source, i);
+    for (guint j = 0; j < self->items->len; j++)
+      if (timeline_at(self, j)->message == message && !timeline_at(self, j)->agent)
+        return j;
+  }
+  return self->items->len;
 }
 
 static void
@@ -634,6 +673,15 @@ gh_timeline_dispose(GObject *object)
   GhTimeline *self = GH_TIMELINE(object);
   if (self->source)
     g_signal_handlers_disconnect_by_data(self->source, self);
+  if (self->activity)
+    g_signal_handlers_disconnect_by_data(self->activity, self);
+  for (guint i = 0; i < self->items->len; i++) {
+    GhTimelineItem *item = self->items->pdata[i];
+    if (item->activity)
+      g_signal_handlers_disconnect_by_data(item->activity, self);
+  }
+  g_clear_object(&self->activity);
+  g_clear_object(&self->event);
   g_clear_object(&self->source);
   G_OBJECT_CLASS(gh_timeline_parent_class)->dispose(object);
 }
@@ -642,7 +690,6 @@ static void
 gh_timeline_finalize(GObject *object)
 {
   g_ptr_array_unref(GH_TIMELINE(object)->items);
-  g_array_unref(GH_TIMELINE(object)->visible);
   G_OBJECT_CLASS(gh_timeline_parent_class)->finalize(object);
 }
 
@@ -657,7 +704,6 @@ static void
 gh_timeline_init(GhTimeline *self)
 {
   self->items = g_ptr_array_new_with_free_func(g_object_unref);
-  self->visible = g_array_new(FALSE, FALSE, sizeof(gboolean));
 }
 
 /* ---- GhConversationView ------------------------------------------------------------- */
@@ -1716,8 +1762,8 @@ on_timeline_changed(GhConversationView *self, guint position, guint removed, gui
   g_autoptr(GhTimelineItem) last_incoming = NULL;
   for (guint i = position; i < position + added; i++) {
     g_autoptr(GhTimelineItem) item = g_list_model_get_item(timeline, i);
-    if (!item->message || gh_message_is_buzz_history(item->message))
-      continue; /* local chrome and explicit thread history do not announce */
+    if (!item->arriving || gh_message_is_buzz_history(item->message))
+      continue; /* repositions, activity and explicit thread history do not announce */
     messages++;
     if (!gh_message_is_self(item->message)) {
       incoming++;
@@ -1923,7 +1969,7 @@ gh_conversation_view_set_conversation(GhConversationView *self, GhConversation *
     /* A vote is unread in the source but has no timeline row. If it is the
      * last source item, its mapped position is one past the visible model. */
     self->open_target = unread && visible
-      ? MIN(timeline_index_of(self->timeline, first), visible - 1) : visible;
+      ? timeline_index_of(self->timeline, first) : visible;
 
     /* GTK initially keeps a 200-item range at position zero. Establish the
      * opening anchor without building those message rows, then populate only
@@ -1935,9 +1981,9 @@ gh_conversation_view_set_conversation(GhConversationView *self, GhConversation *
     g_autoptr(GtkNoSelection) selection =
       gtk_no_selection_new(g_object_ref(G_LIST_MODEL(self->timeline)));
     gtk_list_view_set_model(self->message_list, GTK_SELECTION_MODEL(selection));
-    if (n_visible(self) > 0)
+    if (visible && (!unread || self->open_target < visible))
       gtk_list_view_scroll_to(self->message_list,
-                              unread ? self->open_target : n_visible(self) - 1,
+                              unread ? self->open_target : visible - 1,
                               GTK_LIST_SCROLL_NONE, NULL);
     gtk_list_view_set_factory(self->message_list, factory);
 #ifdef GROUNDHOG_CONVERSATION_OPEN_PROBE

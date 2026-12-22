@@ -671,6 +671,137 @@ show(Fixture *f, GhConversation *conversation, int width, int height)
   drain_idle();
 }
 
+typedef struct {
+  gint64 at;
+  guint revision;
+  guint committed;
+  guint splices;
+} ActivityUi;
+
+static GPtrArray *
+activity_window(gpointer data, const gchar *room, gint64 first, gint64 last,
+                gint64 now, GError **error)
+{
+  (void)first; (void)last; (void)now; (void)error;
+  ActivityUi *fixture = data;
+  GPtrArray *events = g_ptr_array_new_with_free_func((GDestroyNotify)gh_agent_activity_event_free);
+  for (guint i = 0; i <= fixture->revision; i++) {
+    GhAgentActivityEvent *event = g_new0(GhAgentActivityEvent, 1);
+    event->backend = GH_AGENT_ACTIVITY_NIP17;
+    event->kind = i ? 1009 : 1201;
+    event->created_at = fixture->at + i;
+    event->wire_seq = i + 1;
+    event->version = i + 1;
+    event->event_id = g_strdup_printf("%064x", i + 1);
+    event->root_id = g_strdup_printf("%064x", 1);
+    event->author = g_strdup(hex[2]);
+    event->room_key = g_strdup(room);
+    event->turn_id = g_strdup("turn");
+    event->request_id = g_strdup("request");
+    event->item_id = g_strdup("item");
+    event->type = GH_AGENT_ACTIVITY_PLAN;
+    event->title = g_strdup(i == 1 ? "Updated plan" : "Plan");
+    event->content = g_strdup("Plan cleared");
+    event->state = i == 2 ? GH_AGENT_ACTIVITY_CANCELLED : GH_AGENT_ACTIVITY_RUNNING;
+    event->fields.entries = g_ptr_array_new_with_free_func((GDestroyNotify)gh_agent_activity_step_free);
+    if (i < 2) {
+      GhAgentActivityStep *step = g_new0(GhAgentActivityStep, 1);
+      step->text = g_strdup(i ? "Second step" : "First step");
+      step->state = i ? GH_AGENT_ACTIVITY_STEP_RUNNING : GH_AGENT_ACTIVITY_STEP_PENDING;
+      g_ptr_array_add(event->fields.entries, step);
+    }
+    g_ptr_array_add(events, event);
+  }
+  return events;
+}
+
+static void
+activity_splice(GListModel *model, guint position, guint removed, guint added, ActivityUi *fixture)
+{
+  (void)model; (void)position; (void)removed; (void)added;
+  fixture->splices++;
+}
+
+static void
+activity_message_committed(GhConversationStore *store, GhMessage *message, ActivityUi *fixture)
+{
+  (void)store; (void)message;
+  fixture->committed++;
+}
+
+static GhTimelineRow *
+bound_activity_row(GhConversationView *view, GhTimelineItem *item)
+{
+  GtkWidget *list = GTK_WIDGET(gh_conversation_view_get_message_list(view));
+  for (GtkWidget *row = gtk_widget_get_first_child(list); row; row = gtk_widget_get_next_sibling(row)) {
+    GtkWidget *child = gtk_widget_get_first_child(row);
+    if (GH_IS_TIMELINE_ROW(child) && gh_timeline_row_get_item(GH_TIMELINE_ROW(child)) == item)
+      return GH_TIMELINE_ROW(child);
+  }
+  return NULL;
+}
+
+static void
+test_agent_activity_rows(Fixture *f, gconstpointer data)
+{
+  (void)data;
+  const gint64 at = noon_today();
+  GhMessage *before = add_dm(f->store, 1, 2, at, "Before");
+  add_dm(f->store, 1, 2, at + 10, "After");
+  GhConversation *room = room_of(f->store, before);
+  gh_conversation_mark_read(room);
+  ActivityUi activity = { .at = at + 5 };
+  static const GhAgentActivityStorage storage = { .window = activity_window };
+  GhAgentActivityModel *model = gh_conversation_store_get_activity(f->store);
+  gh_agent_activity_model_bind(model, &storage, &activity);
+  gh_conversation_view_set_conversation(f->view, room);
+  gtk_window_set_default_size(f->window, 680, 680);
+  gtk_window_present(f->window);
+  spin_until(is_mapped, f);
+  drain_idle();
+  g_assert_cmpuint(timeline_length(f->view), ==, 3);
+  GhTimelineItem *item = timeline_item(f->view, 1);
+  g_assert_null(gh_timeline_item_get_message(item));
+  g_assert_nonnull(gh_timeline_item_get_activity(item));
+  g_assert_true(gh_timeline_item_get_run_start(timeline_item(f->view, 2)));
+  GhTimelineRow *row = bound_activity_row(f->view, item);
+  g_assert_nonnull(row);
+  g_assert_nonnull(strstr(gh_timeline_row_get_summary(row), "Plan. "));
+  GListModel *timeline = gh_conversation_view_get_timeline(f->view);
+  g_signal_connect(timeline, "items-changed", G_CALLBACK(activity_splice), &activity);
+  g_signal_connect(f->store, "message-committed", G_CALLBACK(activity_message_committed), &activity);
+
+  activity.revision = 1;
+  gh_agent_activity_model_invalidate(model, gh_conversation_get_room_id(room));
+  g_assert_true(timeline_item(f->view, 1) == item);
+  g_assert_true(bound_activity_row(f->view, item) == row);
+  g_assert_nonnull(strstr(gh_timeline_row_get_summary(row), "Updated plan"));
+  g_assert_null(strstr(gh_timeline_row_get_summary(row), "edited"));
+
+  activity.revision = 2;
+  gh_agent_activity_model_invalidate(model, gh_conversation_get_room_id(room));
+  g_assert_cmpstr(gh_timeline_row_get_summary(row), ==, "Plan cleared");
+  g_assert_cmpuint(activity.splices, ==, 0);
+  g_assert_cmpuint(activity.committed, ==, 0);
+  g_assert_cmpuint(gh_conversation_get_unread_count(room), ==, 0);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(room)), ==, 2);
+
+  /* Recycle a bound row as chat, then change the old activity. No handler
+   * from the old bind may overwrite the chat summary. */
+  g_autoptr(GhTimelineRow) recycled = g_object_ref_sink(GH_TIMELINE_ROW(gh_timeline_row_new()));
+  gh_timeline_row_set_item(recycled, item);
+  g_assert_cmpstr(gh_timeline_row_get_summary(recycled), ==, "Plan cleared");
+  gh_timeline_row_set_item(recycled, timeline_item(f->view, 0));
+  g_autofree gchar *chat_summary = g_strdup(gh_timeline_row_get_summary(recycled));
+  activity.revision = 1;
+  gh_agent_activity_model_invalidate(model, gh_conversation_get_room_id(room));
+  g_assert_cmpstr(gh_timeline_row_get_summary(recycled), ==, chat_summary);
+
+  g_signal_handlers_disconnect_by_data(timeline, &activity);
+  g_signal_handlers_disconnect_by_data(f->store, &activity);
+  gh_agent_activity_model_bind(model, NULL, NULL);
+}
+
 /* ---- bubbles, runs and day separators ------------------------------------------------ */
 
 static gboolean
@@ -6184,6 +6315,7 @@ main(int argc, char **argv)
 #define ADD(path, func) \
   g_test_add("/groundhog/conversation-view/" path, Fixture, NULL, fixture_setup, func, \
              fixture_teardown)
+  ADD("agent-activity-rows", test_agent_activity_rows);
   ADD("bubbles-runs-and-days", test_bubbles_runs_and_days);
   ADD("multi-party-senders", test_multi_party_senders);
   ADD("delivery-indicator", test_delivery_indicator);
