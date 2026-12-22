@@ -11,6 +11,10 @@ fipsd_nostr_runtime *fipsd_nostr_runtime_create(const fipsd_config *, const fips
     const fipsd_node_context *, fipsd_rendezvous_driver);
 fipsd_subsystem *fipsd_nostr_runtime_subsystem(fipsd_nostr_runtime *);
 void fipsd_nostr_runtime_destroy(fipsd_nostr_runtime *); /* after runtime join */
+/* Embedded host only, before start: retain a short, bounded window of
+ * authenticated offers while the application's separate admission is in flight. */
+void fipsd_nostr_runtime_defer_early_offers(fipsd_nostr_runtime *);
+bool fipsd_nostr_runtime_peer_admitted(fipsd_nostr_runtime *, const uint8_t pubkey[32]);
 /* Nonblocking owned-command entrypoints; false means refused/full. */
 bool fipsd_nostr_runtime_track_peer(fipsd_nostr_runtime *, const char *pubkey_hex);
 bool fipsd_nostr_runtime_refetch(fipsd_nostr_runtime *, const char *pubkey_hex);

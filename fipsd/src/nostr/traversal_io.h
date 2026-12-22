@@ -2,6 +2,13 @@
 #define FIPSD_NOSTR_TRAVERSAL_IO_H
 #include "nostr/driver.h"
 typedef struct fipsd_traversal_io fipsd_traversal_io;
+#define FIPSD_TRAVERSAL_TARGET_MAX 8u
+typedef struct { int family; uint8_t ip[16], mask[16]; } fipsd_traversal_prefix;
+/* Plan the bounded target set from this UDP path and the verified signal. */
+size_t fipsd_traversal_targets(const fips_transport_addr *bound, bool loopback,
+    const fipsd_traversal_prefix *prefixes, size_t prefix_count,
+    const fipsd_nostr_traversal *local, const fipsd_nostr_traversal *remote,
+    bool admitted, fips_transport_addr out[FIPSD_TRAVERSAL_TARGET_MAX]);
 struct fipsd_nostr_runtime;
 /* Owned by the rendezvous subsystem. Register classifiers before node start;
  * destroy only after the host runtime and all UDP drains have joined. */

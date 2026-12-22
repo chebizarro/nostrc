@@ -459,6 +459,50 @@ static void offer_during_peer_change(fips_identity *me, fips_identity *them, fip
     puts("peer add/remove: advert REQ replaced make-before-break; an offer sent as it is re-REQd is admitted: OK");
 }
 
+/* Deliver an offer before external admission (as when the traversal gift
+ * wrap overtakes the application acceptance). No resend or advert can help. */
+static void early_offer(fips_identity *me, fips_identity *them, fips_secp *secp)
+{
+    fixture *f = fixture_start();
+    char yaml[1024];
+    snprintf(yaml, sizeof yaml, "node: {rendezvous: {nostr: {enabled: true, policy: configured_only, "
+        "advertise: false, advert_relays: ['%s'], dm_relays: ['%s']}}}\n", fixture_url(f, 0), fixture_url(f, 0));
+    fipsd_config *config = fipsd_config_parse(yaml, strlen(yaml), NULL); CHECK(config);
+    observer o = {.notices = go_channel_create(256)};
+    fipsd_rendezvous_driver driver = {.user = &o, .traversal_offer = offer, .signal_admission = admission, .boundary = boundary};
+    fipsd_nostr_runtime *r = fipsd_nostr_runtime_create(config, me, NULL, driver); CHECK(r); fipsd_config_free(config);
+    fipsd_nostr_runtime_defer_early_offers(r);
+    fipsd_runtime_config rc; fipsd_runtime_config_default(&rc); rc.handle_signals = false; rc.workers = 2;
+    fipsd_runtime *host = fipsd_runtime_create(&rc); CHECK(host);
+    CHECK(fipsd_runtime_register(host, fipsd_nostr_runtime_subsystem(r)) == 0 && fipsd_runtime_start(host) == 0);
+    CHECK(wait_notice(&o, BOUNDARY, -1).ok);
+
+    fips_identity *other;
+    CHECK(fips_identity_generate(secp, fipsd_host_os_entropy(), &other) == FIPS_IDENTITY_OK);
+    char *json = offer_json(them, me, "before-admission");
+    fixture_call(f, INJECT, 0, json); free(json);
+    CHECK(!wait_text(&o, ADMISSION, -1, "before-admission").ok);
+    json = offer_json(other, me, "stranger");
+    fixture_call(f, INJECT, 0, json); free(json);
+    CHECK(!wait_text(&o, ADMISSION, -1, "stranger").ok);
+    CHECK(atomic_load(&o.offers) == 0);
+    fips_xonly_pubkey key = fips_identity_pubkey(them);
+    CHECK(fipsd_nostr_runtime_add_peer(r, key.bytes) == 0);
+    CHECK(wait_text(&o, ADMISSION, -1, "before-admission").ok);
+    CHECK(wait_text(&o, OFFERED, -1, "before-admission").ok);
+    /* A valid new envelope of the consumed session cannot bypass replay
+     * protection; the still-unadmitted other sender never gets an offer slot. */
+    json = offer_json(them, me, "before-admission");
+    fixture_call(f, INJECT, 0, json); free(json);
+    CHECK(!wait_text(&o, ADMISSION, -1, "before-admission").ok);
+    CHECK(atomic_load(&o.offers) == 1);
+
+    fipsd_runtime_shutdown(host); CHECK(fipsd_runtime_run(host) == FIPSD_RUN_OK);
+    fipsd_runtime_destroy(host); fipsd_nostr_runtime_destroy(r); fixture_destroy(f);
+    fips_identity_destroy(other);
+    void *n; while (go_channel_try_receive(o.notices, &n) == 0) free(n); go_channel_unref(o.notices);
+}
+
 /* nostrc-q9vyo: a relay may send any event on any REQ. A traversal offer it
  * sends on the advert REQ is not a signal: taken there, it would be routed
  * ahead of an earlier offer still queued on the traversal REQ, because the
@@ -879,6 +923,7 @@ int main(void)
     offer_policy(me, them, "configured_only", "addresses: [{transport: udp, addr: nat}]", true);
     offer_policy(me, them, "disabled", "via_nostr: true", true);
     offer_during_peer_change(me, them, secp);
+    early_offer(me, them, secp);
     stray_signal(me, them);
     presence_not_traversal(me, them, secp);
     replacement_refused(me, secp);

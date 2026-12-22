@@ -78,6 +78,35 @@ static void codecs(void)
     assert(fipsd_stun_tick(&s, 2100) == FIPSD_STUN_FAILED);
     puts("STUN IPv4/IPv6 MAPPED/XOR, truncation/txn/length/padding; NPTC/NPTA and FMP vectors: OK");
 }
+static void same_nat_targets(void)
+{
+    const fips_transport_addr bound = addr("0.0.0.0:33100"), routed = addr("10.7.2.4:33200");
+    const fips_transport_addr reflexive = addr("192.0.2.11:43200");
+    const fipsd_traversal_prefix prefix = {.family = AF_INET, .ip = {10,7,1,4}, .mask = {255,255,255,0}};
+    fipsd_nostr_traversal local = {.has_reflexive = true, .reflexive = {"udp", "192.0.2.11", 43100},
+        .local_count = 1, .local = {{"udp", "10.7.1.4", 33100}}};
+    fipsd_nostr_traversal remote = {.has_reflexive = true, .reflexive = {"udp", "192.0.2.11", 43200},
+        .local_count = 4, .local = {{"udp", "10.7.2.4", 33200}, {"udp", "169.254.1.2", 33200},
+            {"udp", "127.0.0.1", 33200}, {"udp", "10.7.2.4", 33200}}};
+    fips_transport_addr out[FIPSD_TRAVERSAL_TARGET_MAX];
+    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, true, out) == 2);
+    assert(fips_transport_addr_equal(&out[0], &routed) && fips_transport_addr_equal(&out[1], &reflexive));
+    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, false, out) == 1);
+    assert(fips_transport_addr_equal(&out[0], &reflexive));
+    local.local_count = 0; /* no opt-in local candidates */
+    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, true, out) == 1);
+    local.local_count = 1;
+    strcpy(local.reflexive.ip, "192.0.2.12");
+    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, true, out) == 1);
+    local.has_reflexive = false;
+    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, true, out) == 1);
+    local.has_reflexive = true;
+    strcpy(local.reflexive.ip, "10.7.2.4");
+    strcpy(remote.reflexive.ip, "10.7.2.4");
+    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, true, out) == 0);
+    puts("shared public IPv4: exact admitted peer's routed private candidate, no unplanned targets: OK");
+}
+
 static void states(void)
 {
     fipsd_tr_config c; fipsd_tr_config_default(&c);
@@ -276,20 +305,40 @@ static bool stun_round(stun_rounds *r, const stun_request *q, bool record)
     if (!record) return false;
     assert(r->n < 4); memcpy(r->id[r->n++], q->request + 8, 12); return true;
 }
-static void traverse(void)
+static void traverse(bool shared_nat)
 {
-    fixture *f=fixture_start();stun_fixture server;stun_fixture_start(&server,1,false);
+    fixture *f=fixture_start();stun_fixture server;
+    if (shared_nat) stun_fixture_start_shared_nat(&server);
+    else stun_fixture_start(&server,1,false);
     fipsd_runtime *rt=runtime();node nodes[2];
     for(unsigned i=0;i<2;++i){char yaml[2048];
-        snprintf(yaml,sizeof yaml,"node:\n  identity: {nsec: '%s', persistent: true}\n  control: {enabled: false}\n  rendezvous:\n    nostr:\n      enabled: true\n      policy: open\n      advertise: true\n      advert_relays: ['%s']\n      dm_relays: ['%s']\n      stun_servers: ['%s']\n      share_local_candidates: false\ntransports: {udp: {bind_addr: '127.0.0.1:0', advertise_on_nostr: true}}\n",
-            i?"2222222222222222222222222222222222222222222222222222222222222222":"1111111111111111111111111111111111111111111111111111111111111111",fixture_url(f,0),fixture_url(f,0),server.url);
+        snprintf(yaml,sizeof yaml,"node:\n  identity: {nsec: '%s', persistent: true}\n  control: {enabled: false}\n  rendezvous:\n    nostr:\n      enabled: true\n      policy: %s\n      advertise: true\n      advert_relays: ['%s']\n      dm_relays: ['%s']\n      stun_servers: ['%s']\n      share_local_candidates: %s\ntransports: {udp: {bind_addr: '127.0.0.1:0', advertise_on_nostr: true}}\n",
+            i?"2222222222222222222222222222222222222222222222222222222222222222":"1111111111111111111111111111111111111111111111111111111111111111",
+            shared_nat ? "configured_only" : "open", fixture_url(f,0),fixture_url(f,0),server.url,
+            shared_nat ? "true" : "false");
         init_node(&nodes[i],rt,yaml,true,0);
     }
     assert(!fipsd_runtime_start(rt));
     (void)receive(nodes[0].live);(void)receive(nodes[1].live);
+    if (shared_nat) {
+        for (unsigned i = 0; i < 2; ++i) (void)receive(nodes[i].advertised);
+        for (unsigned i = 0; i < 2; ++i) {
+            const fips_identity *other = fipsd_node_identity(fipsd_node_get_context(nodes[1-i].node));
+            fips_xonly_pubkey key = fips_identity_pubkey(other);
+            assert(!fipsd_nostr_runtime_add_peer(nodes[i].relay, key.bytes));
+        }
+    }
     /* Both nodes discover udp:nat from real signed relay adverts. No direct
      * connect(), fake driver offer callback or injected traversal packet. */
     link_up(&nodes[0]);link_up(&nodes[1]);
+    if (shared_nat) {
+        assert(receive(server.hairpin) == &server);
+        fipsd_runtime_shutdown(rt); assert(fipsd_runtime_run(rt) == FIPSD_RUN_OK); fipsd_runtime_destroy(rt);
+        for (unsigned i = 0; i < 2; ++i) destroy_node(&nodes[i]);
+        stun_fixture_stop(&server); fixture_destroy(f);
+        puts("shared STUN mapping blackholed: two configured-only nodes link on real loopback candidates");
+        return;
+    }
     (void)receive(nodes[0].published);(void)receive(nodes[1].published);
     /* Windows keeps traversal and established peers on the shared UDP socket:
      * unlike POSIX it does not install a connected per-peer socket. */
@@ -661,7 +710,9 @@ int main(int argc,char **argv)
 {
     (void)fipsd_test_tmpdir(NULL);assert(sodium_init()>=0);assert(argc==2);
     if(!strcmp(argv[1],"codecs"))codecs();else if(!strcmp(argv[1],"states"))states();
-    else if(!strcmp(argv[1],"stun"))stun_io();else if(!strcmp(argv[1],"traverse"))traverse();
+    else if(!strcmp(argv[1],"stun"))stun_io();else if(!strcmp(argv[1],"traverse"))traverse(false);
+    else if(!strcmp(argv[1],"shared_nat"))traverse(true);
+    else if(!strcmp(argv[1],"same_nat_targets"))same_nat_targets();
     else if(!strcmp(argv[1],"guards"))guards();else if(!strcmp(argv[1],"handoff"))handoff(true);
     else if(!strcmp(argv[1],"handoff_failed"))handoff(false);
 #ifdef FIPSD_TEST_HOOKS

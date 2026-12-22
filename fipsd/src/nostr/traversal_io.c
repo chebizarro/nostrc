@@ -25,9 +25,7 @@
 #include <stdio.h>
 #include <time.h>
 
-#define TARGET_MAX 8u
 #define PREFIX_MAX 32u
-typedef struct { int family; uint8_t ip[16], mask[16]; } prefix;
 typedef struct udp_path {
     struct fipsd_traversal_io *owner;
     fipsd_transport *transport;
@@ -35,7 +33,7 @@ typedef struct udp_path {
     fipsd_stun stun;
     size_t server;
     bool observed, loopback, snapshot_ready;
-    prefix prefixes[PREFIX_MAX]; size_t prefix_count;
+    fipsd_traversal_prefix prefixes[PREFIX_MAX]; size_t prefix_count;
     fipsd_nostr_traversal addresses; /* worker owned */
     fipsd_nostr_traversal snapshot; /* snapshot_mu; actor reads */
 } udp_path;
@@ -48,7 +46,7 @@ typedef struct {
     udp_path *path;
     fipsd_tr_machine machine;
     fipsd_nostr_traversal local;
-    fips_transport_addr targets[TARGET_MAX], selected;
+    fips_transport_addr targets[FIPSD_TRAVERSAL_TARGET_MAX], selected;
     size_t target_count;
     uint8_t hash[16];
 } session;
@@ -134,7 +132,7 @@ static void add_local_address(udp_path *p, int family, const uint8_t *own,
     size_t bytes = family == AF_INET ? 4 : 16;
     if ((!unspecified(family, own) && memcmp(own, ip, bytes)) || forbidden(family, ip, p->loopback)) return;
     if (p->prefix_count < PREFIX_MAX) {
-        prefix *net = &p->prefixes[p->prefix_count++]; net->family = family;
+        fipsd_traversal_prefix *net = &p->prefixes[p->prefix_count++]; net->family = family;
         memcpy(net->ip, ip, bytes); memcpy(net->mask, mask, bytes);
     }
     if (p->owner->share_local && p->addresses.local_count < FIPSD_NOSTR_CANDIDATES_MAX) {
@@ -187,36 +185,66 @@ static void *local_addresses(void *arg)
     if (address(&p->bound, &base)) enumerate_local_addresses(p, family, own, &base);
     return NULL;
 }
-static bool target(udp_path *p, const fipsd_nostr_address *a, fips_transport_addr *out)
+/* Use our own STUN observation, not a peer's STUN hint. The peer's
+ * matching claim is a routing hint, not proof of shared LAN membership. */
+static bool same_public_ipv4(const fipsd_nostr_traversal *local, const fipsd_nostr_traversal *remote)
+{
+    struct in_addr ours, theirs;
+    if (!local->has_reflexive || !remote->has_reflexive ||
+        strcmp(local->reflexive.protocol, "udp") || strcmp(remote->reflexive.protocol, "udp") ||
+        !local->reflexive.port || !remote->reflexive.port ||
+        inet_pton(AF_INET, local->reflexive.ip, &ours) != 1 ||
+        inet_pton(AF_INET, remote->reflexive.ip, &theirs) != 1 ||
+        ours.s_addr != theirs.s_addr) return false;
+    const uint8_t *ip = (const uint8_t *)&ours;
+    return ip[0] && !forbidden(AF_INET, ip, false) && !private_ip(AF_INET, ip);
+}
+static bool target(const fips_transport_addr *bound, bool loopback,
+    const fipsd_traversal_prefix *prefixes, size_t prefix_count,
+    const fipsd_nostr_address *a, bool routed_private, fips_transport_addr *out)
 {
     if (strcmp(a->protocol, "udp") || !a->port) return false;
     char text[96]; snprintf(text, sizeof text, strchr(a->ip, ':') ? "[%s]:%u" : "%s:%u", a->ip, a->port);
     fipsd_udp_endpoint ep, local;
-    if (!fipsd_udp_endpoint_numeric(text, &ep) || !endpoint(&p->bound, &local) || ep.address.ss_family != local.address.ss_family) return false;
+    if (!fipsd_udp_endpoint_numeric(text, &ep) || !endpoint(bound, &local) || ep.address.ss_family != local.address.ss_family) return false;
     int family = ep.address.ss_family; const uint8_t *ip = ip_bytes((struct sockaddr *)&ep.address);
-    if (forbidden(family, ip, p->loopback)) return false;
+    if (forbidden(family, ip, loopback)) return false;
     if (private_ip(family, ip) || is_loopback(family, ip)) {
         bool onlink = false;
-        for (size_t i = 0; i < p->prefix_count; ++i) {
-            const prefix *net = &p->prefixes[i]; bool match = family == net->family;
+        for (size_t i = 0; i < prefix_count; ++i) {
+            const fipsd_traversal_prefix *net = &prefixes[i]; bool match = family == net->family;
             for (size_t j = 0; match && j < (family == AF_INET ? 4u : 16u); ++j)
                 if ((ip[j] & net->mask[j]) != (net->ip[j] & net->mask[j])) match = false;
             onlink |= match;
         }
-        if (!onlink) return false;
+        if (!onlink && !(routed_private && family == AF_INET && private_ip(family, ip))) return false;
     }
     return fipsd_udp_endpoint_addr(&ep, out);
 }
+size_t fipsd_traversal_targets(const fips_transport_addr *bound, bool loopback,
+    const fipsd_traversal_prefix *prefixes, size_t prefix_count,
+    const fipsd_nostr_traversal *local, const fipsd_nostr_traversal *remote,
+    bool admitted, fips_transport_addr out[FIPSD_TRAVERSAL_TARGET_MAX])
+{
+    /* An open-discovery peer cannot opt us into probing another subnet.
+     * Also require our own opt-in local candidates in this exchange. */
+    bool routed_private = admitted && local->local_count && same_public_ipv4(local, remote);
+    size_t count = 0;
+    for (size_t i = 0; i < remote->local_count + (remote->has_reflexive ? 1u : 0u) && count < FIPSD_TRAVERSAL_TARGET_MAX; ++i) {
+        const fipsd_nostr_address *a = i < remote->local_count ? &remote->local[i] : &remote->reflexive;
+        fips_transport_addr to;
+        if (!target(bound, loopback, prefixes, prefix_count, a, routed_private && i < remote->local_count, &to)) continue;
+        bool duplicate = false;
+        for (size_t j = 0; j < count; ++j) if (fips_transport_addr_equal(&out[j], &to)) duplicate = true;
+        if (!duplicate) out[count++] = to;
+    }
+    return count;
+}
 static void plan(session *s, const fipsd_nostr_traversal *remote)
 {
-    s->target_count = 0;
-    for (size_t i = 0; i < remote->local_count + (remote->has_reflexive ? 1u : 0u) && s->target_count < TARGET_MAX; ++i) {
-        const fipsd_nostr_address *a = i < remote->local_count ? &remote->local[i] : &remote->reflexive;
-        fips_transport_addr to; if (!target(s->path, a, &to)) continue;
-        bool duplicate = false;
-        for (size_t j = 0; j < s->target_count; ++j) if (fips_transport_addr_equal(&s->targets[j], &to)) duplicate = true;
-        if (!duplicate) s->targets[s->target_count++] = to;
-    }
+    udp_path *p = s->path;
+    s->target_count = fipsd_traversal_targets(&p->bound, p->loopback, p->prefixes, p->prefix_count,
+        &s->local, remote, fipsd_nostr_runtime_peer_admitted(p->owner->relay, s->peer.pubkey.bytes), s->targets);
 }
 static fipsd_udp_class classify(void *arg, const uint8_t *bytes, size_t n, const fips_transport_addr *from)
 {
