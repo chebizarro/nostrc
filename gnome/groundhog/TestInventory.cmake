@@ -28,6 +28,9 @@ function(_gh_describe name target owner)
   endif()
 endfunction()
 
+_gh_describe(groundhog-account-store test-groundhog-account-store groundhog.legacy_harness_inputs
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json")
+_gh_describe(groundhog-timeline-merge test-groundhog-timeline-merge groundhog.conversations)
 _gh_describe(groundhog-agent-activity-dm test-groundhog-agent-activity-dm groundhog.conversations
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json")
 _gh_describe(groundhog-store-agent-activity test-groundhog-store-agent-activity groundhog.store
@@ -300,7 +303,6 @@ set(_gh_remaining_targets
     "groundhog-account-backends|test-groundhog-account-backends"
     "groundhog-account-relays|test-groundhog-account-relays"
     "groundhog-account-remote-switch|test-groundhog-account-remote-switch"
-    "groundhog-account-store|test-groundhog-account-store"
     "groundhog-account-store-gui|test-groundhog-account-store"
     "groundhog-account-ui|test-groundhog-account-ui"
     "groundhog-attachment-ui|test-groundhog-attachment-ui"

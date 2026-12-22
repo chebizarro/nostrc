@@ -3,6 +3,7 @@
 #include "gh-signer.h"
 #include "nostr-event.h"
 #include "nostr-tag.h"
+#include "json.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -24,6 +25,7 @@ typedef struct {
   gint64 wrap_expiration;
   gint64 seal_expiration;
   guint signer_calls;
+  gboolean agent_durable;
   GhNip17UnwrapFlags flags;
 } Unwrap;
 
@@ -385,8 +387,15 @@ seal_decrypted(GObject *source, GAsyncResult *result, gpointer data)
     return;
   }
   NostrEvent *rumor = nostr_event_new();
-  if (!rumor ||
-      nostr_event_deserialize_unsigned(rumor, rumor_json, NULL) != NOSTR_EVENT_VALIDATION_OK ||
+  gboolean parsed = rumor &&
+    nostr_event_deserialize_unsigned(rumor, rumor_json, NULL) == NOSTR_EVENT_VALIDATION_OK;
+  gint64 kind = parsed ? nostr_event_get_kind(rumor) : 0;
+  /* This discriminator only controls rejected-wrap bookkeeping. It never
+   * grants admission when unsigned deserialization or authentication fails. */
+  if (!parsed && (unwrap->flags & GH_NIP17_UNWRAP_AGENT_DURABLE))
+    nostr_json_get_int64(rumor_json, "kind", &kind);
+  unwrap->agent_durable = kind == 1201 || kind == 1009;
+  if (!parsed ||
       rumor->sig != NULL || nostr_event_get_created_at(rumor) <= 0 ||
       !nostr_event_get_content(rumor)) {
     if (rumor) nostr_event_free(rumor);
@@ -401,11 +410,11 @@ seal_decrypted(GObject *source, GAsyncResult *result, gpointer data)
    * Accepted when GH_NIP17_UNWRAP_REACTIONS is set; the caller routes it. */
   gboolean is_reaction = (nostr_event_get_kind(rumor) == 7 || nostr_event_get_kind(rumor) == 5) &&
                           (unwrap->flags & GH_NIP17_UNWRAP_REACTIONS);
-  gint kind = nostr_event_get_kind(rumor);
+  gboolean is_activity = unwrap->agent_durable && (unwrap->flags & GH_NIP17_UNWRAP_AGENT_DURABLE);
   /* NIP-88 polls and responses retain their kinds inside the encrypted
    * NIP-17 rumor. The same seal/recipient checks below apply to them. */
   if (kind != 14 && kind != GH_NIP17_FILE_KIND && kind != 1068 && kind != 1018 &&
-      !is_reaction) {
+      !is_reaction && !is_activity) {
     nostr_event_free(rumor);
     reject(task, GH_NIP17_INBOX_ERROR_UNSUPPORTED_KIND,
            "Unsupported NIP-17 rumor kind");
@@ -503,6 +512,14 @@ gh_nip17_unwrap_finish(GAsyncResult *result, GError **error)
     return NULL;
   }
   return message;
+}
+
+gboolean
+gh_nip17_unwrap_is_agent_durable(GAsyncResult *result)
+{
+  g_return_val_if_fail(g_async_result_is_tagged(result, gh_nip17_unwrap_async), FALSE);
+  Unwrap *unwrap = g_task_get_task_data(G_TASK(result));
+  return unwrap && unwrap->agent_durable;
 }
 
 guint

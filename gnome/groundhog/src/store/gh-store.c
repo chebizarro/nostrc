@@ -2499,8 +2499,8 @@ gh_store_set_expiry_notify(GhStore *store, GhStoreExpiryFunc func, gpointer user
 }
 
 /* A message that expires at expires_at (0: never) was just stored. */
-static void
-store_notify_expiry(GhStore *store, gint64 expires_at)
+void
+gh_store_note_committed_expiry(GhStore *store, gint64 expires_at)
 {
   if (expires_at > 0 && store->expiry_func)
     store->expiry_func(expires_at, store->expiry_data);
@@ -3363,7 +3363,7 @@ gh_store_admit(GhStore *store, const GhStoreMessage *message,
   if (!store_commit(store, error))
     return FALSE;
   if (result == GH_STORE_ADMIT_STORED)
-    store_notify_expiry(store, message->expires_at);
+    gh_store_note_committed_expiry(store, message->expires_at);
   if (out_result)
     *out_result = result;
   if (out_message_id)
@@ -3569,7 +3569,7 @@ gh_store_enqueue(GhStore *store, const GhStoreOutgoing *outgoing, gint64 *out_ou
   }
   if (!store_commit(store, error))
     return FALSE;
-  store_notify_expiry(store, outgoing->expires_at);
+  gh_store_note_committed_expiry(store, outgoing->expires_at);
   if (out_outbox_id)
     *out_outbox_id = outbox_id;
   if (out_message_id)

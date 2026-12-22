@@ -4147,7 +4147,7 @@
         "groundhog.linux.sanitizers"
       ],
       "requirement": "blocking",
-      "runtime_inputs": [],
+      "runtime_inputs": ["gnome/groundhog/tests/app/fixtures/agent-activity/dm-wire.json"],
       "build_only_nodes": [
         "groundhog.identity_auth",
         "nip55l",
@@ -9306,6 +9306,7 @@
     },
     "supported.groundhog.account.store": {
       "nodes": [
+        "groundhog.agent_activity_fixtures",
         "execution.grotto",
         "execution.groundhog",
         "gnostr.schema_inputs",
@@ -9350,7 +9351,7 @@
         "groundhog-test-schemas",
         "test-groundhog-account-store"
       ],
-      "runtime_inputs": [],
+      "runtime_inputs": ["gnome/groundhog/tests/app/fixtures/agent-activity/dm-wire.json"],
       "build_only_nodes": [
         "nip55l.dbus_contract"
       ],
@@ -9497,6 +9498,22 @@
       },
       "build_targets": ["test-groundhog-agent-activity-dm"],
       "runtime_inputs": ["gnome/groundhog/tests/app/fixtures/agent-activity/dm-wire.json"]
+    },
+    "supported.groundhog.timeline.merge": {
+      "nodes": ["execution.grotto", "execution.groundhog", "groundhog.conversations"],
+      "profiles": ["grotto.linux", "groundhog.linux", "groundhog.mdk011", "groundhog.mdk08"],
+      "kind": "ctest",
+      "cost": "ordinary",
+      "requirement": "blocking",
+      "expected_outcome": "pass",
+      "ctest_tests": {
+        "grotto.linux": ["groundhog-timeline-merge"],
+        "groundhog.linux": ["groundhog-timeline-merge"],
+        "groundhog.mdk011": ["groundhog-timeline-merge"],
+        "groundhog.mdk08": ["groundhog-timeline-merge"]
+      },
+      "build_targets": ["test-groundhog-timeline-merge"],
+      "runtime_inputs": []
     },
     "supported.groundhog.agent.events": {
       "nodes": [
@@ -28362,9 +28379,39 @@
     },
     {
       "effect": "impact",
+      "nodes": ["groundhog.conversations"],
+      "exact": "gnome/groundhog/src/app/gh-timeline-merge.h",
+      "reason": "GTK-free durable activity projection and timeline ordering."
+    },
+    {
+      "effect": "impact",
+      "nodes": ["groundhog.conversations"],
+      "exact": "gnome/groundhog/tests/app/test_timeline_merge.c",
+      "reason": "Headless timeline placement and splice tests."
+    },
+    {
+      "effect": "impact",
+      "nodes": ["groundhog.conversations"],
+      "exact": "gnome/groundhog/src/app/gh-timeline-merge.c",
+      "reason": "GTK-free durable activity projection and timeline ordering."
+    },
+    {
+      "effect": "impact",
+      "nodes": ["groundhog.conversations"],
+      "exact": "gnome/groundhog/src/app/gh-agent-activity-model.h",
+      "reason": "GTK-free durable activity projection and timeline ordering."
+    },
+    {
+      "effect": "impact",
+      "nodes": ["groundhog.conversations"],
+      "exact": "gnome/groundhog/src/app/gh-agent-activity-model.c",
+      "reason": "GTK-free durable activity projection and timeline ordering."
+    },
+    {
+      "effect": "impact",
       "nodes": ["groundhog.agent_activity_fixtures"],
       "exact": "gnome/groundhog/tests/app/fixtures/agent-activity/dm-wire.json",
-      "reason": "Only the durable DM parser/reducer and ledger use these runtime vectors."
+      "reason": "Runtime vectors for the durable DM parser, ledger, and inbox round trip."
     },
     {
       "effect": "impact",

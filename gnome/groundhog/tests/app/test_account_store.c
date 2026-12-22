@@ -11,7 +11,9 @@
  * the executable's wiring, with one bus for the process brought up before
  * GTK (which keeps its session connection); it exits 77 without a display. */
 #include "account-store-outbox.h"
+#include "agent-activity-fixture.h"
 #include "gh-account-store.h"
+#include "gh-store-agent-activity.h"
 #include "gh-notifier.h"
 #include "gh-social-lists.h"
 #include <nostr-kinds.h>
@@ -576,8 +578,39 @@ legacy_incoming_req(Fixture *f)
   return NULL;
 }
 
-/* A NIP-17 message from key `from` to key `to`, gift-wrapped (NIP-59);
- * *rumor_id (nullable) is its rumor's id. */
+/* Real NIP-59 layers, using the test keys only. */
+static gchar *
+wrap_rumor(guint from, guint to, gint64 created_at, const gchar *rumor_json)
+{
+  guint8 sk[32], pk[32];
+  g_assert_true(nostr_hex2bin(sk, gh_test_secret[from], sizeof sk));
+  g_assert_true(nostr_hex2bin(pk, hex[to], sizeof pk));
+  char *ciphertext = NULL;
+  if (nostr_nip44_encrypt_v2(sk, pk, (const guint8 *)rumor_json,
+                            strlen(rumor_json), &ciphertext) != 0)
+    return NULL;
+  NostrEvent *seal = nostr_event_new();
+  nostr_event_set_kind(seal, 13);
+  nostr_event_set_pubkey(seal, hex[from]);
+  nostr_event_set_content(seal, ciphertext);
+  nostr_event_set_created_at(seal, created_at);
+  nostr_event_set_tags(seal, nostr_tags_new(0));
+  free(ciphertext);
+  g_assert_cmpint(nostr_event_sign(seal, gh_test_secret[from]), ==, 0);
+
+  guint8 ephemeral[32];
+  g_assert_true(nostr_hex2bin(ephemeral, gh_test_secret[4], sizeof ephemeral));
+  NostrEvent *wrap = nostr_nip59_wrap_with_key(seal, hex[to], ephemeral);
+  nostr_event_free(seal);
+  if (!wrap)
+    return NULL;
+  char *json = nostr_event_serialize_compact(wrap);
+  nostr_event_free(wrap);
+  gchar *out = g_strdup(json);
+  free(json);
+  return out;
+}
+
 static gchar *
 craft_wrap(guint from, guint to, gint64 created_at, const gchar *content, gchar **rumor_id)
 {
@@ -592,33 +625,10 @@ craft_wrap(guint from, guint to, gint64 created_at, const gchar *content, gchar 
     *rumor_id = g_strdup(rumor->id);
   char *rumor_json = nostr_event_serialize_compact(rumor);
   nostr_event_free(rumor);
-
-  guint8 sk[32], pk[32];
-  g_assert_true(nostr_hex2bin(sk, gh_test_secret[from], sizeof sk));
-  g_assert_true(nostr_hex2bin(pk, hex[to], sizeof pk));
-  char *ciphertext = NULL;
-  g_assert_cmpint(nostr_nip44_encrypt_v2(sk, pk, (const guint8 *)rumor_json,
-                                          strlen(rumor_json), &ciphertext), ==, 0);
+  gchar *wrap = wrap_rumor(from, to, created_at, rumor_json);
   free(rumor_json);
-  NostrEvent *seal = nostr_event_new();
-  nostr_event_set_kind(seal, 13);
-  nostr_event_set_pubkey(seal, hex[from]);
-  nostr_event_set_content(seal, ciphertext);
-  nostr_event_set_created_at(seal, created_at);
-  nostr_event_set_tags(seal, nostr_tags_new(0));
-  free(ciphertext);
-  g_assert_cmpint(nostr_event_sign(seal, gh_test_secret[from]), ==, 0);
-
-  guint8 ephemeral[32];
-  g_assert_true(nostr_hex2bin(ephemeral, gh_test_secret[4], sizeof ephemeral));
-  NostrEvent *wrap = nostr_nip59_wrap_with_key(seal, hex[to], ephemeral);
-  nostr_event_free(seal);
   g_assert_nonnull(wrap);
-  char *json = nostr_event_serialize_compact(wrap);
-  nostr_event_free(wrap);
-  gchar *out = g_strdup(json);
-  free(json);
-  return out;
+  return wrap;
 }
 
 static gchar *
@@ -848,13 +858,253 @@ reply_remote_decrypt(Fixture *f, guint count)
     plaintext = g_strdup(plain);
     free(plain);
   }
-  g_autofree gchar *escaped = g_strescape(plaintext, NULL);
-  g_autofree gchar *result_json = g_strdup_printf("\"%s\"", escaped);
+  g_autoptr(JsonNode) value = json_node_new(JSON_NODE_VALUE);
+  json_node_set_string(value, plaintext);
+  g_autofree gchar *result_json = json_to_string(value, FALSE);
   char *response = nostr_nip46_response_build_ok(request.id, result_json);
   g_assert_nonnull(response);
   bunker_reply(&f->bunker, response);
   free(response);
   nostr_nip46_request_free(&request);
+}
+
+static gchar *
+activity_wire(guint vector, gint64 at, const gchar *root, gsize size, gboolean malformed,
+              gchar **out_id)
+{
+  g_autoptr(JsonParser) parser = activity_fixture();
+  JsonObject *rumor = activity_rumor(json_array_get_object_element(activity_vectors(parser, 0), vector));
+  json_object_set_string_member(rumor, "pubkey", hex[1]);
+  json_object_set_int_member(rumor, "created_at", at);
+  JsonArray *tags = json_object_get_array_member(rumor, "tags");
+  JsonArray *next = json_array_new();
+  for (guint i = 0; i < json_array_get_length(tags); i++) {
+    JsonArray *tag = json_array_get_array_element(tags, i);
+    const gchar *name = json_array_get_string_element(tag, 0);
+    const gchar *replacement = !strcmp(name, "p") ? hex[2] :
+      !strcmp(name, "e") ? root : malformed && !strcmp(name, "harness") ? "invalid" : NULL;
+    if (replacement) {
+      JsonArray *copy = json_array_new();
+      json_array_add_string_element(copy, name);
+      json_array_add_string_element(copy, replacement);
+      json_array_add_array_element(next, copy);
+    } else {
+      json_array_add_element(next, json_node_copy(json_array_get_element(tags, i)));
+    }
+  }
+  json_object_set_array_member(rumor, "tags", next);
+  if (size)
+    json_object_set_string_member(rumor, "content", "");
+  g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+  json_node_set_object(node, rumor);
+  g_autofree gchar *wire = json_to_string(node, FALSE);
+  NostrEvent *event = nostr_event_new();
+  g_assert_cmpint(nostr_event_deserialize_unsigned(event, wire, NULL), ==, NOSTR_EVENT_VALIDATION_OK);
+  if (size) {
+    char *empty = nostr_event_serialize_compact(event);
+    g_assert_cmpuint(size, >, strlen(empty));
+    g_autofree gchar *padding = g_strnfill(size - strlen(empty), 'x');
+    free(empty);
+    nostr_event_set_content(event, padding);
+  }
+  free(event->id);
+  event->id = NULL;
+  event->id = nostr_event_get_id(event);
+  if (out_id)
+    *out_id = g_strdup(event->id);
+  char *json = nostr_event_serialize_compact(event);
+  nostr_event_free(event);
+  if (size)
+    g_assert_cmpuint(strlen(json), ==, size);
+  gchar *result = g_strdup(json);
+  free(json);
+  return result;
+}
+
+static gboolean inbox_live_and_settled(gpointer data);
+
+static gboolean
+inbox_idle(gpointer data)
+{
+  GhDmInboxCounters counters;
+  gh_dm_inbox_get_counters(data, &counters);
+  return counters.pending == 0;
+}
+
+static void
+test_agent_activity_roundtrip(gconstpointer data)
+{
+  gboolean remote = GPOINTER_TO_INT(data);
+  Fixture f = { .remote = remote };
+  fixture_up(&f, 2);
+  stack_up(&f);
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  if (remote)
+    bunker_eose(&f.bunker);
+  publish_inbox_list(&f, 2);
+  Req *req = open_req(&f.rec, INBOX_A);
+  g_assert_nonnull(req);
+  gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+
+  /* Pre-EOSE even if the signer result arrives after EOSE. No room is made. */
+  g_autofree gchar *root = NULL;
+  gsize boundary = remote ? 28672 : 40960;
+  g_autofree gchar *wire = activity_wire(1, now - 35, NULL, boundary, FALSE, &root);
+  g_autofree gchar *wrap = wrap_rumor(1, 2, now - 35, wire);
+  g_assert_nonnull(wrap);
+  gh_relay_scope_event(req->scope, INBOX_A, wrap);
+  gh_relay_scope_eose(req->scope, INBOX_A);
+  if (remote) {
+    reply_remote_decrypt(&f, 1);
+    reply_remote_decrypt(&f, 2);
+  }
+  gh_test_spin_until(inbox_live_and_settled, f.inbox);
+  GhStore *store = gh_account_store_get_store(f.store);
+  g_autoptr(GError) error = NULL;
+  gboolean seen = FALSE;
+  g_assert_true(gh_store_seen_contains(store, GH_STORE_SEEN_RUMOR, root, &seen, &error));
+  g_assert_no_error(error);
+  g_assert_true(seen);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(f.model)), ==, 0);
+  g_autofree gchar *room_key = room_of(1, 2);
+
+  g_autofree gchar *chat_id = NULL;
+  g_autofree gchar *chat = craft_wrap(1, 2, now - 50, "ordinary chat", &chat_id);
+  gh_relay_scope_event(req->scope, INBOX_A, chat);
+  if (remote) {
+    reply_remote_decrypt(&f, 3);
+    reply_remote_decrypt(&f, 4);
+  }
+  RoomWait listed = { f.model, room_key };
+  gh_test_spin_until(room_listed, &listed);
+  GhConversation *room = gh_conversation_store_lookup(f.model, room_key);
+  g_autoptr(GListModel) activity = gh_conversation_watch_agent_activity(room);
+  g_assert_cmpuint(g_list_model_get_n_items(activity), ==, 1);
+  g_autoptr(GhAgentActivityItem) item = g_list_model_get_item(activity, 0);
+  g_assert_true(gh_agent_activity_item_get_presentation(item)->outcome_unknown);
+  guint unread = gh_conversation_get_unread_count(room);
+
+  /* An independent wrap of the same rumor consumes only the wrap ID. It
+   * cannot activate a historical winner's spinner. */
+  g_autofree gchar *rewrap = wrap_rumor(1, 2, now - 35, wire);
+  g_assert_cmpstr(rewrap, !=, wrap);
+  gh_relay_scope_event(req->scope, INBOX_A, rewrap);
+  if (remote) {
+    reply_remote_decrypt(&f, 5);
+    reply_remote_decrypt(&f, 6);
+  }
+  gh_test_spin_until(inbox_idle, f.inbox);
+  g_assert_cmpuint(g_list_model_get_n_items(activity), ==, 1);
+  g_assert_true(gh_agent_activity_item_get_presentation(item)->outcome_unknown);
+
+  g_autofree gchar *running = activity_wire(0, now - 27, NULL, 0, FALSE, NULL);
+  g_autofree gchar *running_wrap = wrap_rumor(1, 2, now - 27, running);
+  gh_relay_scope_event(req->scope, INBOX_A, running_wrap);
+  if (remote) {
+    reply_remote_decrypt(&f, 7);
+    reply_remote_decrypt(&f, 8);
+  }
+  gh_test_spin_until(inbox_idle, f.inbox);
+  g_assert_cmpuint(g_list_model_get_n_items(activity), ==, 2);
+  g_autoptr(GhAgentActivityItem) turn = g_list_model_get_item(activity, 1);
+  g_assert_false(gh_agent_activity_item_get_presentation(turn)->outcome_unknown);
+
+  g_autofree gchar *revision = activity_wire(2, now - 25, root, 0, FALSE, NULL);
+  g_autofree gchar *revision_wrap = wrap_rumor(1, 2, now - 25, revision);
+  gh_relay_scope_event(req->scope, INBOX_A, revision_wrap);
+  if (remote) {
+    reply_remote_decrypt(&f, 9);
+    reply_remote_decrypt(&f, 10);
+  }
+  gh_test_spin_until(inbox_idle, f.inbox);
+  g_assert_cmpuint(g_list_model_get_n_items(activity), ==, 2);
+  g_assert_cmpint(gh_agent_activity_item_get_presentation(item)->state, ==, GH_AGENT_ACTIVITY_DONE);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(room)), ==, 1);
+  g_assert_cmpuint(gh_conversation_get_unread_count(room), ==, unread);
+
+  g_autofree gchar *invalid = activity_wire(0, now - 23, NULL, 0, TRUE, NULL);
+  g_autofree gchar *invalid_wrap = wrap_rumor(1, 2, now - 23, invalid);
+  gh_relay_scope_event(req->scope, INBOX_A, invalid_wrap);
+  if (remote) {
+    reply_remote_decrypt(&f, 11);
+    reply_remote_decrypt(&f, 12);
+  }
+  gh_test_spin_until(inbox_idle, f.inbox);
+  GhDmInboxCounters counters;
+  gh_dm_inbox_get_counters(f.inbox, &counters);
+  g_assert_cmpuint(counters.rejected, ==, 0);
+  g_assert_cmpuint(counters.skipped, ==, 1);
+  g_autoptr(GPtrArray) rows = gh_store_agent_activity_query_window(store, GH_STORE_BACKEND_NIP17,
+    room_key, 0, G_MAXINT64, now, &error);
+  g_assert_no_error(error);
+  g_assert_cmpuint(rows->len, ==, 3);
+  /* Includes the invalid activity; none went into the rejected namespace. */
+  sqlite3_stmt *stmt = NULL;
+  g_assert_cmpint(sqlite3_prepare_v2(gh_store_get_db(store), "SELECT count(*) FROM seen WHERE ns=5",
+    -1, &stmt, NULL), ==, SQLITE_OK);
+  g_assert_cmpint(sqlite3_step(stmt), ==, SQLITE_ROW);
+  g_assert_cmpint(sqlite3_column_int(stmt, 0), ==, 0);
+  sqlite3_finalize(stmt);
+
+  if (remote) {
+    g_autofree gchar *stale_id = NULL;
+    g_autofree gchar *stale = activity_wire(0, now - 20, NULL, 0, FALSE, &stale_id);
+    g_autofree gchar *stale_wrap = wrap_rumor(1, 2, now - 20, stale);
+    gh_relay_scope_event(req->scope, INBOX_A, stale_wrap);
+    reply_remote_decrypt(&f, 13);
+    BunkerPublishWait wait = { &f.bunker, 14 };
+    gh_test_spin_until(bunker_published, &wait);
+    /* Rebind the conversation persistence grant for the same account while
+     * its second signer reply is outstanding. The relay session is unchanged. */
+    gh_conversation_store_set_account(f.model, NULL, NULL, NULL, NULL);
+    GhStoreConversations *delegate = gh_account_store_get_conversations(f.store);
+    g_assert_true(gh_store_conversations_attach(delegate, f.model, 0, &error));
+    g_assert_no_error(error);
+    reply_remote_decrypt(&f, 14);
+    gh_test_spin_until(inbox_idle, f.inbox);
+    g_assert_true(gh_store_seen_contains(store, GH_STORE_SEEN_RUMOR, stale_id, &seen, &error));
+    g_assert_no_error(error);
+    g_assert_false(seen);
+    NostrEvent *outer = nostr_event_new();
+    g_assert_cmpint(nostr_event_deserialize_compact(outer, stale_wrap, NULL), ==, 1);
+    g_assert_true(gh_store_seen_contains(store, GH_STORE_SEEN_WRAP, outer->id, &seen, &error));
+    g_assert_no_error(error);
+    g_assert_false(seen);
+    nostr_event_free(outer);
+
+    /* The next padding bucket still wraps locally but cannot be carried
+     * in one NIP-46 decrypt request. No request was published or consumed. */
+    g_autofree gchar *over_id = NULL;
+    g_autofree gchar *over = activity_wire(0, now - 19, NULL, boundary + 1, FALSE, &over_id);
+    g_autofree gchar *over_wrap = wrap_rumor(1, 2, now - 19, over);
+    g_assert_nonnull(over_wrap);
+    gh_relay_scope_event(req->scope, INBOX_A, over_wrap);
+    gh_test_spin_until(inbox_idle, f.inbox);
+    g_assert_cmpuint(f.bunker.publishes->len, ==, 14);
+    g_assert_true(gh_store_seen_contains(store, GH_STORE_SEEN_RUMOR, over_id, &seen, &error));
+    g_assert_no_error(error);
+    g_assert_false(seen);
+  } else {
+    g_autofree gchar *over = activity_wire(0, now - 20, NULL, boundary + 1, FALSE, NULL);
+    g_assert_null(wrap_rumor(1, 2, now - 20, over));
+    gh_relay_scope_notice(req->scope, INBOX_A, GH_RELAY_NOTICE_DISCONNECTED, NULL, FALSE, NULL);
+    g_assert_true(gh_agent_activity_item_get_presentation(turn)->outcome_unknown);
+  }
+
+  stack_down(&f);
+  g_assert_cmpuint(g_list_model_get_n_items(activity), ==, 0);
+  stack_up(&f);
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  room = gh_conversation_store_lookup(f.model, room_key);
+  g_autoptr(GListModel) replay = gh_conversation_watch_agent_activity(room);
+  g_assert_cmpuint(g_list_model_get_n_items(replay), ==, 2);
+  for (guint i = 0; i < 2; i++) {
+    g_autoptr(GhAgentActivityItem) restored = g_list_model_get_item(replay, i);
+    const GhAgentActivityPresentation *p = gh_agent_activity_item_get_presentation(restored);
+    if (p->type == GH_AGENT_ACTIVITY_TURN)
+      g_assert_true(p->outcome_unknown);
+  }
+  fixture_down(&f);
 }
 
 static void
@@ -2778,6 +3028,10 @@ main(int argc, char **argv)
   g_test_add_func("/privacy/social/account-teardown", test_social_account_teardown);
   g_test_add_func("/groundhog/account-store/status-mapping", test_status_mapping);
   g_test_add_func("/groundhog/account-store/open-receive-restore", test_open_receive_restore);
+  g_test_add_data_func("/groundhog/account-store/agent-activity-local", GINT_TO_POINTER(FALSE),
+                       test_agent_activity_roundtrip);
+  g_test_add_data_func("/groundhog/account-store/agent-activity-nip46", GINT_TO_POINTER(TRUE),
+                       test_agent_activity_roundtrip);
   g_test_add_func("/groundhog/account-store/remote-cache-gate-offline-restart",
                   test_remote_cache_gate_and_offline_restart);
   g_test_add_func("/groundhog/account-store/switch-grotto-to-remote-same-npub",

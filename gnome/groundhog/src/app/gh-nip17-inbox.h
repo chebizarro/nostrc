@@ -115,7 +115,9 @@ typedef enum {
    * deletion rumors. A GhNip17Message with kind 7 or 5, same validation
    * as kind 14 (unsigned, sender authenticated by seal). The caller
    * routes the result to the reaction store. */
-  GH_NIP17_UNWRAP_REACTIONS = 1 << 1
+  GH_NIP17_UNWRAP_REACTIONS = 1 << 1,
+  /* Durable private activity, delivered only by the DM inbox. */
+  GH_NIP17_UNWRAP_AGENT_DURABLE = 1 << 2
 } GhNip17UnwrapFlags;
 
 /* gh_nip17_unwrap_async() with flags; finish with gh_nip17_unwrap_finish(). */
@@ -130,6 +132,8 @@ void gh_nip17_unwrap_full_async(GhAccountController *accounts,
  * from the callback, before or after _finish. A final rejection with a
  * nonzero count cost the user a signer approval; record it with
  * gh_nip17_seen_record_rejected() so no later session asks again. */
+/* A recognized activity rumor must not enter the rejected-wrap cache. */
+gboolean gh_nip17_unwrap_is_agent_durable(GAsyncResult *result);
 guint gh_nip17_unwrap_get_signer_calls(GAsyncResult *result);
 
 /* Restart-safe seen-set for one account. Keys:

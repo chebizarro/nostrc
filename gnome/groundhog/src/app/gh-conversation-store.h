@@ -2,6 +2,7 @@
 #define GH_CONVERSATION_STORE_H
 
 #include "gh-conversation.h"
+#include "gh-agent-activity-model.h"
 #include "gh-message-policy.h"
 
 G_BEGIN_DECLS
@@ -91,6 +92,7 @@ typedef struct {
    * An account-bound, unloaded policy fails admission before any seen mutation. */
   GhMessagePolicy *policy;
   gboolean (*reload)(gpointer data, GhConversationStore *model, GError **error);
+  const GhAgentActivityStorage *activity;
 } GhConversationDelegate;
 
 #define GH_TYPE_CONVERSATION_STORE (gh_conversation_store_get_type())
@@ -118,6 +120,7 @@ void gh_conversation_store_set_account(GhConversationStore *self,
 /* The bound account; the read-only "account" property notifies each change,
  * after the previous account's rooms were removed. */
 const gchar *gh_conversation_store_get_account(GhConversationStore *self);
+GhAgentActivityModel *gh_conversation_store_get_activity(GhConversationStore *self);
 GhMessagePolicy *gh_conversation_store_get_policy(GhConversationStore *self);
 gboolean gh_conversation_store_classify(GhConversationStore *, GhMessage *, GhMessageDisposition *, GError **);
 gboolean gh_conversation_store_get_visibility_updating(GhConversationStore *self);

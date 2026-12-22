@@ -91,6 +91,7 @@ gboolean gh_conversation_get_pinned(GhConversation *self);
 gint64 gh_conversation_get_timer_change(GhConversation *self, gint64 *out_seconds);
 /* A durable store holds older messages than those listed, or a NIP-29 relay
  * may have history beyond the stored edge. The backend loads it on request. */
+GListModel *gh_conversation_watch_agent_activity(GhConversation *self);
 gboolean gh_conversation_get_has_older(GhConversation *self);
 /* TRUE while messages newer than the visible window remain in the store. */
 gboolean gh_conversation_get_has_newer(GhConversation *self);

@@ -414,41 +414,49 @@ thread_matches(GhMessagePolicy *self, const gchar *room, const gchar *id, json_t
 }
 
 gboolean
-gh_message_policy_classify(GhMessagePolicy *self, GhMessage *message, GhMessageDisposition *out,
-                           GError **error)
+gh_message_policy_classify_event(GhMessagePolicy *self, const gchar *account,
+    const gchar *author, const gchar *room, const gchar *id, const gchar *json,
+    const gchar *edit_wire, GhMessageDisposition *out, GError **error)
 {
   *out = GH_MESSAGE_INCLUDE;
   if (self->closed) {
     g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_STATE, "Account message storage is closed");
     return FALSE;
   }
-  if (!self->loaded || g_strcmp0(self->account, gh_message_get_account(message))) {
+  if (!self->loaded || g_strcmp0(self->account, account)) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED,
                         "Account hide policy is not loaded");
     return FALSE;
   }
-  if (gh_message_is_self(message))
+  if (!g_strcmp0(author, account))
     return TRUE;
-  if (gh_message_policy_hides_author(self, gh_message_get_sender(message))) {
+  if (gh_message_policy_hides_author(self, author)) {
     *out = GH_MESSAGE_DROP;
     return TRUE;
   }
-  json_t *event = json_loads(gh_message_get_rumor_json(message), JSON_REJECT_DUPLICATES, NULL);
+  json_t *event = json_loads(json, JSON_REJECT_DUPLICATES, NULL);
   if (!event) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
                         "Cannot classify application content");
     return FALSE;
   }
-  const gchar *edit_wire = gh_message_get_buzz_edit_json(message);
   json_t *edit = edit_wire ? json_loads(edit_wire, JSON_REJECT_DUPLICATES, NULL) : NULL;
   if (content_matches(self, edit ? edit : event)
-      || thread_matches(self, gh_message_get_room_id(message), gh_message_get_rumor_id(message),
-                        event))
+      || thread_matches(self, room, id, event))
     *out = GH_MESSAGE_HIDE_RETAIN;
   json_decref(edit);
   json_decref(event);
   return TRUE;
 }
+gboolean
+gh_message_policy_classify(GhMessagePolicy *self, GhMessage *message, GhMessageDisposition *out,
+                           GError **error)
+{
+  return gh_message_policy_classify_event(self, gh_message_get_account(message),
+    gh_message_get_sender(message), gh_message_get_room_id(message), gh_message_get_rumor_id(message),
+    gh_message_get_rumor_json(message), gh_message_get_buzz_edit_json(message), out, error);
+}
+
 gboolean
 gh_message_policy_hides_author(GhMessagePolicy *self, const gchar *pubkey)
 {

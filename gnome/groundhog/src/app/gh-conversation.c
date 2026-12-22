@@ -595,10 +595,19 @@ gh_conversation_insert(GhConversation *self, GhMessage *message, gboolean delive
   return TRUE;
 }
 
+GListModel *
+gh_conversation_watch_agent_activity(GhConversation *self)
+{
+  return self->store && gh_conversation_get_backend(self) == GH_CONVERSATION_BACKEND_NIP17
+    ? gh_agent_activity_model_watch(gh_conversation_store_get_activity(self->store), self) : NULL;
+}
+
 void
 gh_conversation_set_store(GhConversation *self, GhConversationStore *store)
 {
   g_return_if_fail(GH_IS_CONVERSATION(self));
+  if (self->store && self->store != store)
+    gh_agent_activity_model_detach_room(gh_conversation_store_get_activity(self->store), self);
   self->store = store;
 }
 
