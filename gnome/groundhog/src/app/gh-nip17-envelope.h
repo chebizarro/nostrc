@@ -2,6 +2,7 @@
 #define GH_NIP17_ENVELOPE_H
 
 #include "gh-account-controller.h"
+#include "gh-agent-activity-mode.h"
 #include "gh-nip17-file.h"
 
 G_BEGIN_DECLS
@@ -224,5 +225,9 @@ void gh_nip17_envelope_free(GhNip17Envelope *envelope);
 gchar *gh_nip17_rumor_new_room_with_tags(const gchar *sender, const gchar *const *recipients,
     const gchar *content, GPtrArray *tags, gint64 created_at, gint64 expires_at,
     gchar **out_id, GError **error);
+/* Advertises only on the unsigned kind-14 rumor, never its envelopes. */
+gchar *gh_nip17_rumor_new_room_with_activity(const gchar *sender, const gchar *const *recipients,
+    const gchar *content, GPtrArray *tags, GhAgentActivityMode mode,
+    gint64 created_at, gint64 expires_at, gchar **out_id, GError **error);
 G_END_DECLS
 #endif

@@ -854,6 +854,39 @@ show_relay_room_info(GhWindow *window, GhConversation *conversation, gpointer da
 #endif
 #endif
 
+#if GROUNDHOG_HAVE_OUTBOX
+static void
+apply_agent_activity_mode(GhAppServices *self, GObject *outbox, guint64 generation)
+{
+  if (!outbox)
+    return;
+  GhAgentActivityMode mode = GH_AGENT_ACTIVITY_NONE;
+  if (generation && g_settings_get_boolean(self->settings, "private-agent-activity"))
+    mode = GH_AGENT_ACTIVITY_SUMMARY; /* Upgrade here when this generation's live inbox is ready. */
+  gh_outbox_set_agent_activity_mode(GH_OUTBOX(outbox), generation, mode);
+}
+
+static GObject *
+create_account_outbox(GhStore *store, gpointer data, GError **error)
+{
+  GhAppServices *self = data;
+  guint64 generation = gh_account_controller_get_generation(self->accounts);
+  GObject *outbox = gh_app_outbox_create(store, self->outbox, error);
+  apply_agent_activity_mode(self, outbox, generation);
+  return outbox;
+}
+
+static void
+on_agent_activity_changed(GSettings *settings, gchar *key, gpointer data)
+{
+  (void)settings;
+  (void)key;
+  GhAppServices *self = data;
+  apply_agent_activity_mode(self, gh_account_store_get_outbox(self->account_store),
+                            gh_account_store_get_generation(self->account_store));
+}
+#endif
+
 static gboolean
 account_store_init(GhAppServices *self, GError **error)
 {
@@ -865,8 +898,8 @@ account_store_init(GhAppServices *self, GError **error)
     .inbox = self->inbox,
     .settings = self->settings,
 #if GROUNDHOG_HAVE_OUTBOX
-    .create_outbox = gh_app_outbox_create,
-    .outbox_data = self->outbox,
+    .create_outbox = create_account_outbox,
+    .outbox_data = self,
 #endif
   };
 #if GROUNDHOG_HAVE_SOCIAL_LISTS
@@ -892,6 +925,10 @@ account_store_init(GhAppServices *self, GError **error)
 #endif
 #endif
   self->account_store = gh_account_store_new(&config);
+#if GROUNDHOG_HAVE_OUTBOX
+  g_signal_connect(self->settings, "changed::private-agent-activity",
+                   G_CALLBACK(on_agent_activity_changed), self);
+#endif
 #if GROUNDHOG_HAVE_GROUP_UI
   g_signal_connect_swapped(self->account_store, "changed", G_CALLBACK(workspaces_changed), self);
   g_signal_connect_swapped(self->account_store, "store-closing", G_CALLBACK(workspaces_closing), self);
@@ -924,6 +961,9 @@ account_store_init(GhAppServices *self, GError **error)
 static void
 account_store_teardown(GhAppServices *self)
 {
+#if GROUNDHOG_HAVE_OUTBOX
+  g_signal_handlers_disconnect_by_func(self->settings, on_agent_activity_changed, self);
+#endif
 #if GROUNDHOG_HAVE_GROUP_UI
   workspaces_closing(self);
   g_signal_handlers_disconnect_by_func(self->account_store, workspaces_changed, self);

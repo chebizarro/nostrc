@@ -117,6 +117,7 @@ struct _GhOutbox {
   guint publish_deadline;
   GMainContext *context;
   guint64 generation;        /* the account generation it runs in; 0: paused */
+  GhAgentActivityMode agent_activity_mode;
   gboolean online;
   gulong accounts_handler;
   gulong network_handler;
@@ -1754,6 +1755,7 @@ update_activity(GhOutbox *self)
     if (self->generation)
       pause_all(self);
     self->generation = generation;
+    self->agent_activity_mode = GH_AGENT_ACTIVITY_NONE;
   }
   self->online = self->network && g_network_monitor_get_network_available(self->network);
   g_autoptr(GList) messages = g_hash_table_get_values(self->messages);
@@ -2005,13 +2007,22 @@ gh_outbox_send(GhOutbox *self, const gchar *recipient_pubkey_hex, const gchar *c
   return gh_outbox_send_room(self, recipient_pubkey_hex ? recipients : NULL, content, error);
 }
 
+void
+gh_outbox_set_agent_activity_mode(GhOutbox *self, guint64 generation, GhAgentActivityMode mode)
+{
+  g_return_if_fail(GH_IS_OUTBOX(self));
+  if (generation && generation == self->generation && self->accounts &&
+      gh_account_controller_get_generation(self->accounts) == generation)
+    self->agent_activity_mode = mode;
+}
+
 /* The rumor of a room message: a kind-14 text (content) or, for G21, a
  * kind-15 file (file). The same room rule, "p" tags and expiration either
  * way (gh-nip17-envelope.h). */
 static gchar *
 room_rumor_new(GhOutbox *self, const gchar *const *recipients, const gchar *content,
                const GhNip17File *file, const gchar *poll_event_json, GPtrArray *emoji_tags,
-               gint64 created_at, gint64 expires_at,
+               GhAgentActivityMode mode, gint64 created_at, gint64 expires_at,
                gchar **out_rumor_id, GError **error)
 {
   if (poll_event_json)
@@ -2019,8 +2030,8 @@ room_rumor_new(GhOutbox *self, const gchar *const *recipients, const gchar *cont
                                         created_at, expires_at, out_rumor_id, error);
   return file ? gh_nip17_rumor_new_file_room(self->account, recipients, file, created_at,
                                              expires_at, out_rumor_id, error)
-              : gh_nip17_rumor_new_room_with_tags(self->account, recipients, content, emoji_tags, created_at,
-                                        expires_at, out_rumor_id, error);
+              : gh_nip17_rumor_new_room_with_activity(self->account, recipients, content, emoji_tags,
+                                                    mode, created_at, expires_at, out_rumor_id, error);
 }
 
 /* T-enqueue of one room message, text or file (see room_rumor_new()); the
@@ -2060,8 +2071,9 @@ send_room_message(GhOutbox *self, const gchar *const *recipients, const gchar *c
    * recipients. */
   g_autofree gchar *rumor_id = NULL;
   const gint64 created_at = now_unix(self);
+  const GhAgentActivityMode mode = self->agent_activity_mode;
   g_autofree gchar *rumor = room_rumor_new(self, recipients, content, file, poll_event_json, emoji_tags,
-                                           created_at, 0, &rumor_id, error);
+                                           mode, created_at, 0, &rumor_id, error);
   if (!rumor)
     return NULL;
   if (strlen(rumor) > MAX_RUMOR_JSON) {
@@ -2088,7 +2100,7 @@ send_room_message(GhOutbox *self, const gchar *const *recipients, const gchar *c
     g_clear_pointer(&rumor_id, g_free);
     g_free(rumor);
     rumor = room_rumor_new(self, recipients, content, file, poll_event_json, emoji_tags,
-                           created_at, expires_at, &rumor_id, error);
+                           mode, created_at, expires_at, &rumor_id, error);
     if (rumor && strlen(rumor) > MAX_RUMOR_JSON) {
       g_clear_pointer(&rumor, g_free);
       g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
@@ -2384,8 +2396,8 @@ gh_outbox_text_fits_room(GhOutbox *self, const gchar *const *recipients, const g
     return TRUE;
   if (length > MAX_RUMOR_JSON)
     return FALSE;
-  g_autofree gchar *rumor = gh_nip17_rumor_new_room(self->account, recipients, content,
-                                                    now_unix(self), 0, NULL, NULL);
+  g_autofree gchar *rumor = gh_nip17_rumor_new_room_with_activity(self->account, recipients, content, NULL,
+      self->agent_activity_mode, now_unix(self), 0, NULL, NULL);
   return !rumor || strlen(rumor) <= MAX_RUMOR_JSON;
 }
 

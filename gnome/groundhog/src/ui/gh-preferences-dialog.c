@@ -97,6 +97,7 @@ struct _GhPreferencesDialog {
   GtkLabel *notifications_note;
   AdwSwitchRow *remote_images_row;
   AdwSwitchRow *link_previews_row;
+  AdwSwitchRow *private_agent_activity_row;
   AdwSwitchRow *profile_pictures_row;
   GtkLabel *web_note;
   AdwSwitchRow *filter_unknown_senders_row;
@@ -223,6 +224,7 @@ static const struct {
   { "load-profile-pictures", GH_PREFERENCES_FEATURE_PROFILE_PICTURES },
   { "filter-unknown-senders", GH_PREFERENCES_FEATURE_REQUEST_FILTER },
   { "enter-sends", GH_PREFERENCES_FEATURE_COMPOSER },
+  { "private-agent-activity", GH_PREFERENCES_FEATURE_COMPOSER },
   { "default-disappearing-seconds",
     GH_PREFERENCES_FEATURE_COMPOSER | GH_PREFERENCES_FEATURE_EXPIRY },
   { "retention-days", GH_PREFERENCES_FEATURE_EXPIRY },
@@ -274,6 +276,7 @@ static const struct {
   { "sound-enabled", G_STRUCT_OFFSET(GhPreferencesDialog, sound_row) },
   { "load-remote-images", G_STRUCT_OFFSET(GhPreferencesDialog, remote_images_row) },
   { "link-previews", G_STRUCT_OFFSET(GhPreferencesDialog, link_previews_row) },
+  { "private-agent-activity", G_STRUCT_OFFSET(GhPreferencesDialog, private_agent_activity_row) },
   { "load-profile-pictures", G_STRUCT_OFFSET(GhPreferencesDialog, profile_pictures_row) },
   { "filter-unknown-senders",
     G_STRUCT_OFFSET(GhPreferencesDialog, filter_unknown_senders_row) },
@@ -2659,6 +2662,7 @@ gh_preferences_dialog_class_init(GhPreferencesDialogClass *klass)
   BIND(notifications_note);
   BIND(remote_images_row);
   BIND(link_previews_row);
+  BIND(private_agent_activity_row);
   BIND(profile_pictures_row);
   BIND(web_note);
   BIND(filter_unknown_senders_row);

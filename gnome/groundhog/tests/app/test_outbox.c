@@ -942,9 +942,9 @@ advance_seconds(Fixture *f, gint64 seconds)
   drain();
 }
 
-/* The rumor id inside a wrap, unwrapped with the receiver's key. */
+/* The rumor inside a wrap, unwrapped with the receiver's key. */
 static gchar *
-wrapped_rumor_id(const gchar *wrap_json, guint receiver_key)
+wrapped_rumor_json(const gchar *wrap_json, guint receiver_key)
 {
   NostrEvent *wrap = nostr_event_new();
   g_assert_cmpint(nostr_event_deserialize_compact(wrap, wrap_json, NULL), ==, 1);
@@ -957,14 +957,27 @@ wrapped_rumor_id(const gchar *wrap_json, guint receiver_key)
   size_t length = 0;
   g_assert_cmpint(nostr_nip44_decrypt_v2(sk, pk, nostr_event_get_content(seal), &plaintext,
                                          &length), ==, 0);
-  g_autofree gchar *rumor_json = g_strndup((const gchar *) plaintext, length);
+  gchar *rumor_json = g_strndup((const gchar *) plaintext, length);
   free(plaintext);
+  NostrEvent *layers[] = { wrap, seal };
+  for (guint i = 0; i < G_N_ELEMENTS(layers); i++) {
+    NostrTags *tags = nostr_event_get_tags(layers[i]);
+    for (gsize j = 0; j < nostr_tags_size(tags); j++)
+      g_assert_cmpstr(nostr_tag_get_key(nostr_tags_get(tags, j)), !=, "agent_activity");
+  }
+  nostr_event_free(seal);
+  nostr_event_free(wrap);
+  return rumor_json;
+}
+
+static gchar *
+wrapped_rumor_id(const gchar *wrap_json, guint receiver_key)
+{
+  g_autofree gchar *rumor_json = wrapped_rumor_json(wrap_json, receiver_key);
   NostrEvent *rumor = nostr_event_new();
   g_assert_cmpint(nostr_event_deserialize_compact(rumor, rumor_json, NULL), ==, 1);
   gchar *id = g_strdup(rumor->id);
   nostr_event_free(rumor);
-  nostr_event_free(seal);
-  nostr_event_free(wrap);
   return id;
 }
 
@@ -2417,6 +2430,8 @@ test_no_inbox_and_retry(void)
   settle_own(&f, ALICE_INBOX, NULL);
   fake_resolver_set(f.resolver, hex_bob, GH_INBOX_NOT_FOUND);
   fixture_outbox(&f);
+  guint64 generation = gh_account_controller_get_generation(f.accounts);
+  gh_outbox_set_agent_activity_mode(f.outbox, generation, GH_AGENT_ACTIVITY_SUMMARY);
   g_autoptr(GhOutboxItem) item = send_text(&f, hex_bob, "no inbox yet");
   wait_status(item, GH_MESSAGE_STATUS_CANNOT_SEND_NO_INBOX);
   g_assert_cmpuint(f.mock.calls, ==, 0); /* nothing sealed (PT-4b) */
@@ -2424,12 +2439,17 @@ test_no_inbox_and_retry(void)
   g_assert_true(gh_outbox_item_get_can_retry(item));
   g_assert_nonnull(strstr(gh_outbox_item_get_detail(item), "hasn't set up private messaging"));
 
-  /* Bob sets up his inbox; the user taps Retry. */
+  /* Bob sets up his inbox; Retry must preserve the originally queued mode. */
+  g_autoptr(GhStoreOutboxEntry) queued = load_entry(&f, gh_outbox_item_get_outbox_id(item));
+  g_assert_nonnull(strstr(queued->rumor_json, "[\"agent_activity\",\"1\",\"summary\"]"));
+  gh_outbox_set_agent_activity_mode(f.outbox, generation, GH_AGENT_ACTIVITY_NONE);
   fake_resolver_set(f.resolver, hex_bob, GH_INBOX_FOUND, BOB_A, NULL);
   g_autoptr(GError) error = NULL;
   g_assert_true(gh_outbox_retry(f.outbox, gh_outbox_item_get_outbox_id(item), &error));
   g_assert_no_error(error);
   wait_opens(&f, 2);
+  g_autofree gchar *inner = wrapped_rumor_json(last_open(&f.transport, hex_bob, BOB_A)->event_json, KEY_BOB);
+  g_assert_cmpstr(inner, ==, queued->rumor_json);
   relay_ok(&f.transport, hex_bob, BOB_A, TRUE, "");
   wait_status(item, GH_MESSAGE_STATUS_SENT);
   g_assert_false(gh_outbox_item_get_can_retry(item));
@@ -2655,6 +2675,142 @@ test_cancel_and_delete(void)
   g_autoptr(GhOutboxItem) again = gh_outbox_lookup_message(f.outbox,
                                                            gh_outbox_item_get_message_id(first));
   g_assert_true(again == first);
+  fixture_down(&f);
+}
+
+/* Bytes of attempts[].request's advertisement tags in OpenClaw's dm-wire.json
+ * (openclaw-nostr 178f9d291ee7833db1fc2ad0c64a3a501a19d38b). */
+static const gchar summary_tag[] = "[\"agent_activity\",\"1\",\"summary\"]";
+static const gchar live_tag[] = "[\"agent_activity\",\"1\",\"summary+live\"]";
+
+static void
+assert_activity_tag(const gchar *json, gint kind, const gchar *expected)
+{
+  g_assert_nonnull(json);
+  NostrEvent *event = nostr_event_new();
+  g_assert_cmpint(nostr_event_deserialize_compact(event, json, NULL), ==, 1);
+  g_assert_cmpint(nostr_event_validate_id(event, NULL), ==, NOSTR_EVENT_VALIDATION_OK);
+  g_assert_cmpint(nostr_event_get_kind(event), ==, kind);
+  guint count = 0;
+  NostrTags *tags = nostr_event_get_tags(event);
+  for (gsize i = 0; i < nostr_tags_size(tags); i++) {
+    NostrTag *tag = nostr_tags_get(tags, i);
+    if (g_strcmp0(nostr_tag_get_key(tag), "agent_activity") == 0) {
+      g_assert_cmpuint(nostr_tag_size(tag), ==, 3);
+      count++;
+    }
+  }
+  g_assert_cmpuint(count, ==, expected ? 1 : 0);
+  if (expected)
+    g_assert_nonnull(strstr(json, expected));
+  nostr_event_free(event);
+}
+
+static void
+test_agent_activity_advertisement(void)
+{
+  Fixture f;
+  fixture_up(&f, NULL, NULL);
+  g_autofree gchar *third = gh_test_pub(3);
+  const gchar *room[] = { hex_bob, third, NULL };
+  fake_resolver_set(f.resolver, hex_bob, GH_INBOX_FOUND, BOB_A, NULL);
+  fake_resolver_set(f.resolver, third, GH_INBOX_FOUND, BOB_B, NULL);
+  settle_own(&f, ALICE_INBOX, NULL);
+  fixture_outbox(&f);
+  fake_monitor_set_available(f.network, FALSE);
+  g_autoptr(GError) error = NULL;
+  guint64 generation = gh_account_controller_get_generation(f.accounts);
+  gh_outbox_set_agent_activity_mode(f.outbox, generation + 1, GH_AGENT_ACTIVITY_SUMMARY);
+  g_autoptr(GhOutboxItem) off = gh_outbox_send_room(f.outbox, room, "off", &error);
+  g_assert_no_error(error);
+  gint64 off_id = gh_outbox_item_get_outbox_id(off);
+  g_autoptr(GhStoreOutboxEntry) plain = load_entry(&f, off_id);
+  assert_activity_tag(plain->rumor_json, 14, NULL);
+  g_assert_true(gh_outbox_delete(f.outbox, off_id, &error));
+  g_assert_no_error(error);
+  g_assert_true(gh_store_set_disappearing(f.store, plain->conversation_id, 3600, &error));
+  g_assert_no_error(error);
+
+  gh_outbox_set_agent_activity_mode(f.outbox, generation, GH_AGENT_ACTIVITY_SUMMARY);
+  g_autoptr(GPtrArray) emoji = gh_emoji_tags_new();
+  const gchar *tag[] = { "emoji", "face", "https://example.com/face.png", NULL };
+  g_ptr_array_add(emoji, g_strdupv((gchar **)tag));
+  g_autoptr(GhOutboxItem) on = gh_outbox_send_room_with_tags(f.outbox, room, "hello :face:", emoji, &error);
+  g_assert_no_error(error);
+  gint64 on_id = gh_outbox_item_get_outbox_id(on);
+  g_autoptr(GhStoreOutboxEntry) queued = load_entry(&f, on_id);
+  assert_activity_tag(queued->rumor_json, 14, summary_tag);
+  g_assert_nonnull(strstr(queued->rumor_json, "[\"expiration\",\"1900003600\"]"));
+  g_autoptr(GPtrArray) actual = gh_emoji_parse(queued->rumor_json);
+  g_assert_cmpuint(actual->len, ==, 1);
+
+  gh_outbox_set_agent_activity_mode(f.outbox, generation, GH_AGENT_ACTIVITY_NONE);
+  fake_monitor_set_available(f.network, TRUE);
+  /* The first publish opens only after T-seal has committed all copies.
+   * Room publishing deliberately staggers the later legs on the fake clock. */
+  wait_opens(&f, 1);
+  g_autoptr(GhStoreOutboxEntry) sealed = load_entry(&f, on_id);
+  g_assert_cmpuint(sealed->events->len, ==, 3);
+  const gchar *pubkeys[] = { NULL, hex_alice, hex_bob, third };
+  for (guint i = 1; i < G_N_ELEMENTS(pubkeys); i++) {
+    GhStoreOutboxEvent *copy = NULL;
+    for (guint j = 0; j < sealed->events->len; j++) {
+      GhStoreOutboxEvent *event = g_ptr_array_index(sealed->events, j);
+      if (g_strcmp0(event->target_pubkey, pubkeys[i]) == 0)
+        copy = event;
+    }
+    g_assert_nonnull(copy);
+    g_autofree gchar *inner = wrapped_rumor_json(copy->event_json, i);
+    g_assert_cmpstr(inner, ==, queued->rumor_json);
+  }
+  g_autofree gchar *live = gh_nip17_rumor_new_room_with_activity(hex_alice, room, "live", NULL,
+    GH_AGENT_ACTIVITY_SUMMARY_LIVE, T0, 0, NULL, &error);
+  g_assert_no_error(error);
+  assert_activity_tag(live, 14, live_tag);
+  fixture_down(&f);
+}
+
+static void
+test_agent_activity_other_kinds(void)
+{
+  Fixture f;
+  fixture_up(&f, NULL, NULL);
+  fixture_outbox(&f);
+  fake_monitor_set_available(f.network, FALSE);
+  gh_outbox_set_agent_activity_mode(f.outbox, gh_account_controller_get_generation(f.accounts),
+                                   GH_AGENT_ACTIVITY_SUMMARY);
+  const gchar *room[] = { hex_bob, NULL };
+  g_autoptr(GError) error = NULL;
+  GhNip17File file = { .url = "https://example.com/file", .file_type = "image/png", .nonce_size = 12 };
+  memset(file.x, 'a', 64);
+  g_autoptr(GhOutboxItem) attachment = gh_outbox_send_file_room(f.outbox, room, &file, &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(attachment);
+  const gint poll_kinds[] = { 1068, 1018 };
+  for (guint i = 0; i < G_N_ELEMENTS(poll_kinds); i++) {
+    g_autofree gchar *event = g_strdup_printf(
+      "{\"pubkey\":\"%s\",\"kind\":%d,\"created_at\":1900000000,\"content\":\"poll\",\"tags\":[%s]}",
+      hex_alice, poll_kinds[i], summary_tag);
+    g_autoptr(GhOutboxItem) poll = gh_outbox_send_poll_event_room(f.outbox, room, event, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(poll);
+  }
+  g_autofree gchar *reaction = gh_outbox_send_reaction_room(f.outbox, room, "+",
+    gh_outbox_item_get_rumor_id(attachment), "15", &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(reaction);
+  g_autofree gchar *deletion = gh_outbox_send_deletion_room(f.outbox, room, reaction, &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(deletion);
+
+  g_autoptr(GArray) ids = gh_store_outbox_list_unfinished(f.store, GH_STORE_BACKEND_NIP17, &error);
+  g_assert_no_error(error);
+  const gint kinds[] = { 15, 1068, 1018, 7, 5 };
+  g_assert_cmpuint(ids->len, ==, G_N_ELEMENTS(kinds));
+  for (guint i = 0; i < ids->len; i++) {
+    g_autoptr(GhStoreOutboxEntry) entry = load_entry(&f, g_array_index(ids, gint64, i));
+    assert_activity_tag(entry->rumor_json, kinds[i], NULL);
+  }
   fixture_down(&f);
 }
 
@@ -3261,6 +3417,8 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/outbox/restore-skips-reaction-rows",
                   test_restore_skips_reaction_rows);
   g_test_add_func("/groundhog/outbox/note-to-self", test_note_to_self);
+  g_test_add_func("/groundhog/outbox/agent-activity", test_agent_activity_advertisement);
+  g_test_add_func("/groundhog/outbox/agent-activity-other-kinds", test_agent_activity_other_kinds);
   g_test_add_func("/groundhog/outbox/other-backends", test_other_backends_untouched);
   g_test_add_func("/groundhog/outbox/relays-refused", test_relays_refused);
   g_test_add_func("/groundhog/outbox/final-refusal-new-inbox", test_final_refusal_new_inbox);
