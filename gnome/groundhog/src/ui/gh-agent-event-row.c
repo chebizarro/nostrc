@@ -106,16 +106,16 @@ activity_icon(const GhAgentActivityPresentation *p)
 {
   if (p->type == GH_AGENT_ACTIVITY_TOOL) {
     const gchar *kind = p->fields.tool_kind;
-    if (!g_strcmp0(kind, "command")) return "utilities-terminal-symbolic";
-    if (!g_strcmp0(kind, "edit")) return "document-edit-symbolic";
+    if (!g_strcmp0(kind, "command")) return "computer-symbolic";
+    if (!g_strcmp0(kind, "edit")) return "text-x-generic-symbolic";
     if (!g_strcmp0(kind, "read")) return "document-open-symbolic";
     if (!g_strcmp0(kind, "search")) return "system-search-symbolic";
     if (!g_strcmp0(kind, "fetch")) return "folder-download-symbolic";
-    if (!g_strcmp0(kind, "mcp")) return "application-x-addon-symbolic";
+    if (!g_strcmp0(kind, "mcp")) return "package-x-generic-symbolic";
     if (!g_strcmp0(kind, "subagent")) return "system-users-symbolic";
-    return "preferences-system-symbolic";
+    return "open-menu-symbolic";
   }
-  return p->type == GH_AGENT_ACTIVITY_PLAN ? "view-list-symbolic" : "system-run-symbolic";
+  return p->type == GH_AGENT_ACTIVITY_PLAN ? "view-list-bullet-symbolic" : "media-playback-start-symbolic";
 }
 
 static void
