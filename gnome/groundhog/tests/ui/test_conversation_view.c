@@ -3738,6 +3738,77 @@ find_type(GtkWidget *root, GType type)
   return NULL;
 }
 
+static GListModel *
+fixture_live_feed(GObject *source, const gchar *room)
+{
+  return g_strcmp0(g_object_get_data(source, "fixture-room"), room) == 0 ?
+    G_LIST_MODEL(g_object_ref(source)) : NULL;
+}
+
+static GhAgentActivityPresentation *
+live_presentation(gint64 at, const gchar *text)
+{
+  GhAgentActivityPresentation *p = g_new0(GhAgentActivityPresentation, 1);
+  p->type = GH_AGENT_ACTIVITY_REASONING;
+  p->created_at = at;
+  p->anchor_id = g_strdup("reasoning-root");
+  p->turn_id = g_strdup("test-turn");
+  p->request_id = g_strdup("test-request");
+  p->wire_seq = 1;
+  p->live_deadline = g_get_real_time() + 60 * G_USEC_PER_SEC;
+  p->fallback = g_strdup(text);
+  return p;
+}
+
+static void
+test_live_activity_row(Fixture *f, gconstpointer data)
+{
+  (void)data;
+  gint64 at = noon_today();
+  GhMessage *message = add_dm(f->store, 1, 2, at, "Hello");
+  GhConversation *room = room_of(f->store, message);
+  const gchar *room_id = gh_conversation_get_room_id(room);
+  gh_conversation_mark_read(room);
+  g_autoptr(GListStore) feed = g_list_store_new(GH_TYPE_AGENT_ACTIVITY_ITEM);
+  g_object_set_data_full(G_OBJECT(feed), "fixture-room", g_strdup(room_id), g_free);
+  g_autoptr(GhAgentActivityItem) item = gh_agent_activity_item_new(GH_AGENT_ACTIVITY_NIP17,
+    room_id, gh_message_get_sender(message), "reasoning-root");
+  gh_agent_activity_item_replace_presentation(item, live_presentation(at - 5, "https://example.invalid/"));
+  g_list_store_append(feed, item);
+  gh_conversation_view_set_live_feed_source(f->view, G_OBJECT(feed), fixture_live_feed);
+  gh_conversation_view_set_conversation(f->view, room);
+  gtk_window_set_default_size(f->window, 680, 680);
+  gtk_window_present(f->window);
+  spin_until(is_mapped, f);
+  drain_idle();
+  g_assert_cmpuint(timeline_length(f->view), ==, 2);
+  GhTimelineItem *live = timeline_item(f->view, 1); /* no durable anchor: last slot */
+  g_assert_true(gh_timeline_item_get_activity(live) == item);
+  g_assert_null(gh_timeline_item_get_message(live));
+  GhTimelineRow *row = bound_activity_row(f->view, live);
+  g_assert_nonnull(row);
+  g_assert_cmpstr(gh_timeline_row_get_summary(row), ==, "Thinking…");
+  GtkExpander *expander = GTK_EXPANDER(find_type(GTK_WIDGET(row), GTK_TYPE_EXPANDER));
+  g_assert_nonnull(expander);
+  GtkLabel *label = GTK_LABEL(gtk_expander_get_child(expander));
+  g_assert_false(gtk_expander_get_expanded(expander));
+  g_assert_cmpstr(gtk_label_get_text(label), ==, "");
+  gtk_expander_set_expanded(expander, TRUE);
+  g_assert_cmpstr(gtk_label_get_text(label), ==, "https://example.invalid/");
+  g_assert_false(gtk_label_get_selectable(label));
+  g_assert_false(gtk_label_get_use_markup(label));
+  gh_agent_activity_item_replace_presentation(item, live_presentation(at - 5, "New snapshot"));
+  g_assert_true(timeline_item(f->view, 1) == live);
+  g_assert_cmpstr(gtk_label_get_text(label), ==, "New snapshot");
+  gtk_expander_set_expanded(expander, FALSE);
+  g_assert_cmpstr(gtk_label_get_text(label), ==, "");
+  g_assert_cmpuint(gh_conversation_get_unread_count(room), ==, 0);
+  gh_agent_activity_item_replace_presentation(item, NULL);
+  g_list_store_remove_all(feed);
+  g_assert_cmpuint(timeline_length(f->view), ==, 1);
+  gh_conversation_view_set_live_feed_source(f->view, NULL, NULL);
+}
+
 /* The row's table grid once rendered (the body is parsed off the bind path). */
 static GtkGrid *
 row_table(GhMessageRow *row)
@@ -6316,6 +6387,7 @@ main(int argc, char **argv)
   g_test_add("/groundhog/conversation-view/" path, Fixture, NULL, fixture_setup, func, \
              fixture_teardown)
   ADD("agent-activity-rows", test_agent_activity_rows);
+  ADD("live-activity-row", test_live_activity_row);
   ADD("bubbles-runs-and-days", test_bubbles_runs_and_days);
   ADD("multi-party-senders", test_multi_party_senders);
   ADD("delivery-indicator", test_delivery_indicator);

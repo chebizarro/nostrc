@@ -37,6 +37,7 @@ typedef struct {
   gboolean address_trusted; /* explicitly account-owned destination */
   gpointer handle;
   gboolean eose;
+  gboolean req_closed;       /* live-only: a new REQ must precede another EOSE */
   gboolean opened;
   GhRelayAuthMode auth_mode;   /* caller's identity choice; NONE default */
   /* NIP-42 state of the current connection. */
@@ -65,6 +66,7 @@ typedef struct {
 } GhEndpoint;
 
 struct _GhRelayScope {
+  gboolean live_only;
   gboolean require_authenticated;
   gint refs;
   guint64 generation;
@@ -586,11 +588,19 @@ gh_relay_scope_require_authenticated_events(GhRelayScope *scope)
 }
 
 void
+gh_relay_scope_set_live_only(GhRelayScope *scope)
+{
+  g_return_if_fail(!scope->started);
+  scope->live_only = TRUE;
+}
+
+void
 gh_relay_scope_event(GhRelayScope *scope, const gchar *url,
                      const gchar *event_json)
 {
   GhEndpoint *endpoint = active_endpoint(scope, url);
-  if (!endpoint || !event_json || (scope->require_authenticated && !endpoint->authenticated))
+  if (!endpoint || !event_json || (scope->require_authenticated && !endpoint->authenticated) ||
+      (scope->live_only && (!endpoint->eose || endpoint->req_closed)))
     return;
   NostrEvent *event = nostr_event_new();
   if (!event)
@@ -847,7 +857,7 @@ void
 gh_relay_scope_eose(GhRelayScope *scope, const gchar *url)
 {
   GhEndpoint *endpoint = active_endpoint(scope, url);
-  if (!endpoint || endpoint->eose)
+  if (!endpoint || endpoint->eose || endpoint->req_closed)
     return;
   if (scope->pageable) {
     /* Paging: the URL's EOSE waits until its backfill has been paged. */
@@ -976,6 +986,7 @@ auth_notice(GhRelayScope *scope, GhEndpoint *endpoint, GhRelayNotice notice,
     endpoint->auth_needed = FALSE;
     g_clear_pointer(&endpoint->held_closed, g_free);
     endpoint->eose = FALSE;
+    endpoint->req_closed = FALSE;
     reset_paging(endpoint);
     scope->auth_transport.resubscribe(endpoint->handle, scope->transport_data);
     return TRUE;
@@ -1029,6 +1040,7 @@ recover_now(gpointer data)
   if (!scope->cancelled && endpoint->opened && scope->auth_transport.resubscribe) {
     g_debug("relay scope: re-issuing the REQ to %s after an overflow", endpoint->url);
     endpoint->eose = FALSE;
+    endpoint->req_closed = FALSE;
     reset_paging(endpoint);
     scope->auth_transport.resubscribe(endpoint->handle, scope->transport_data);
   }
@@ -1055,14 +1067,18 @@ gh_relay_scope_notice(GhRelayScope *scope, const gchar *url,
   if (!endpoint || notice == GH_RELAY_NOTICE_EVENT ||
       notice == GH_RELAY_NOTICE_EOSE || notice == GH_RELAY_NOTICE_AUTH_REFUSED)
     return;
+  if (scope->live_only && notice == GH_RELAY_NOTICE_CLOSED)
+    endpoint->req_closed = TRUE;
   if (notice == GH_RELAY_NOTICE_DISCONNECTED) {
     endpoint->eose = FALSE;
+    endpoint->req_closed = FALSE;
     endpoint->overflow_retries = 0;   /* the next connection's REQ is new anyway */
     stop_recovery(endpoint);
     reset_paging(endpoint);           /* the next REQ's answer starts a new round */
   }
   gh_relay_scope_ref(scope);
-  if (!auth_notice(scope, endpoint, notice, event_id, accepted, detail) &&
+  gboolean consumed = auth_notice(scope, endpoint, notice, event_id, accepted, detail);
+  if ((!consumed || (scope->live_only && notice == GH_RELAY_NOTICE_CLOSED)) &&
       !scope->cancelled) {
     GhRelayUpdate update = { .notice = notice, .url = url,
                              .event_id = event_id, .detail = detail,

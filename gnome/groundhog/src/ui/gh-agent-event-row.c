@@ -12,6 +12,7 @@ struct _GhAgentEventRow {
   GtkWidget *spinner;
   GtkBox *body;
   GtkExpander *expander;
+  GtkLabel *reasoning;
   GhAgentActivityItem *activity;
   gulong presentation_handler;
   gchar *summary;
@@ -55,6 +56,9 @@ static void
 clear_body(GhAgentEventRow *self)
 {
   GtkWidget *child;
+  if (self->reasoning)
+    gtk_label_set_text(self->reasoning, "");
+  self->reasoning = NULL;
   self->expander = NULL;
   while ((child = gtk_widget_get_first_child(GTK_WIDGET(self->body))))
     gtk_box_remove(self->body, child);
@@ -115,10 +119,28 @@ activity_icon(const GhAgentActivityPresentation *p)
 }
 
 static void
+refresh_reasoning(GhAgentEventRow *self)
+{
+  if (!self->reasoning)
+    return;
+  const GhAgentActivityPresentation *p = self->activity ?
+    gh_agent_activity_item_get_presentation(self->activity) : NULL;
+  gboolean show = p && p->type == GH_AGENT_ACTIVITY_REASONING &&
+    p->live_deadline > g_get_real_time();
+  gtk_label_set_text(self->reasoning, show && p->fallback &&
+    gtk_expander_get_expanded(self->expander) ? p->fallback : "");
+  gtk_widget_set_visible(GTK_WIDGET(self), show);
+}
+
+static void
 render_activity(GhAgentEventRow *self, GParamSpec *prop)
 {
   const GhAgentActivityPresentation *p = self->activity ?
     gh_agent_activity_item_get_presentation(self->activity) : NULL;
+  if (self->reasoning && p && p->type == GH_AGENT_ACTIVITY_REASONING) {
+    refresh_reasoning(self);
+    return;
+  }
   gboolean expanded = self->expander && gtk_expander_get_expanded(self->expander);
   clear_body(self);
   gtk_widget_set_visible(GTK_WIDGET(self), p != NULL);
@@ -131,6 +153,17 @@ render_activity(GhAgentEventRow *self, GParamSpec *prop)
   gtk_label_set_text(self->primary, "");
   if (!p) {
     set_summary(self, g_strdup(""));
+    return;
+  }
+  if (p->type == GH_AGENT_ACTIVITY_REASONING) {
+    self->expander = GTK_EXPANDER(gtk_expander_new(_("Thinking…")));
+    self->reasoning = GTK_LABEL(plain_label(""));
+    gtk_expander_set_child(self->expander, GTK_WIDGET(self->reasoning));
+    g_signal_connect_swapped(self->expander, "notify::expanded", G_CALLBACK(refresh_reasoning), self);
+    g_signal_connect_swapped(self->expander, "map", G_CALLBACK(refresh_reasoning), self);
+    gtk_box_append(self->body, GTK_WIDGET(self->expander));
+    set_summary(self, g_strdup(_("Thinking…")));
+    refresh_reasoning(self);
     return;
   }
   if (p->type == GH_AGENT_ACTIVITY_PLAN && p->state == GH_AGENT_ACTIVITY_CANCELLED &&

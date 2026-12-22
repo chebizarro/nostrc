@@ -4,6 +4,9 @@
 #include "nostr-event.h"
 #include "nostr-tag.h"
 #include "json.h"
+#ifdef GH_NIP17_LIVE_UNWRAP
+#include "gh-agent-activity-dm.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -16,6 +19,13 @@
 
 G_DEFINE_QUARK(gh-nip17-inbox-error-quark, gh_nip17_inbox_error)
 
+static void
+wipe_plaintext(gchar *text)
+{
+  for (volatile gchar *p = text; p && *p; p++)
+    *p = 0;
+}
+
 typedef struct {
   guint64 generation;
   gchar *account_npub;
@@ -25,6 +35,7 @@ typedef struct {
   gint64 wrap_expiration;
   gint64 seal_expiration;
   guint signer_calls;
+  gint outer_kind;
   gboolean agent_durable;
   GhNip17UnwrapFlags flags;
 } Unwrap;
@@ -195,14 +206,14 @@ gh_nip17_unwrap_async(GhAccountController *accounts, const gchar *wrap_json,
                              callback, user_data);
 }
 
-void
-gh_nip17_unwrap_full_async(GhAccountController *accounts, const gchar *wrap_json,
-                           GhNip17UnwrapFlags flags, GCancellable *cancellable,
-                           GAsyncReadyCallback callback, gpointer user_data)
+static void
+unwrap_async(GhAccountController *accounts, const gchar *wrap_json, gint outer_kind,
+             GhNip17UnwrapFlags flags, GCancellable *cancellable,
+             GAsyncReadyCallback callback, gpointer user_data, gpointer source_tag)
 {
   g_return_if_fail(GH_IS_ACCOUNT_CONTROLLER(accounts));
   GTask *task = g_task_new(accounts, cancellable, callback, user_data);
-  g_task_set_source_tag(task, gh_nip17_unwrap_async);
+  g_task_set_source_tag(task, source_tag);
   if (g_task_return_error_if_cancelled(task)) { g_object_unref(task); return; }
   const gchar *npub = gh_account_controller_get_active_npub(accounts);
   gchar *account = npub ? gh_identity_pubkey_hex(npub) : NULL;
@@ -217,6 +228,7 @@ gh_nip17_unwrap_full_async(GhAccountController *accounts, const gchar *wrap_json
   unwrap->account_npub = g_strdup(npub);
   unwrap->account = g_ascii_strdown(account, -1);
   unwrap->flags = flags;
+  unwrap->outer_kind = outer_kind;
   g_free(account);
   g_task_set_task_data(task, unwrap, unwrap_free);
 
@@ -225,7 +237,13 @@ gh_nip17_unwrap_full_async(GhAccountController *accounts, const gchar *wrap_json
     return;
   }
   gchar wrap_id[65] = { 0 };
-  NostrEvent *wrap = parse_signed(wrap_json, 1059, wrap_id);
+  if (outer_kind == 21059 &&
+      (gh_account_controller_get_active_backend(accounts) != GH_SIGNER_BACKEND_GROTTO ||
+       !gh_account_controller_can_call_signer(accounts))) {
+    reject(task, GH_NIP17_INBOX_ERROR_UNSUPPORTED_KIND, "Live activity requires a local signer");
+    return;
+  }
+  NostrEvent *wrap = parse_signed(wrap_json, outer_kind, wrap_id);
   if (!wrap) {
     reject(task, GH_NIP17_INBOX_ERROR_INVALID_WRAP,
            "NIP-17 gift wrap is malformed or its id or signature is invalid");
@@ -251,6 +269,39 @@ gh_nip17_unwrap_full_async(GhAccountController *accounts, const gchar *wrap_json
     cancellable, wrap_decrypted, task);
   nostr_event_free(wrap);
 }
+
+void
+gh_nip17_unwrap_full_async(GhAccountController *accounts, const gchar *wrap_json,
+                          GhNip17UnwrapFlags flags, GCancellable *cancellable,
+                          GAsyncReadyCallback callback, gpointer user_data)
+{
+  unwrap_async(accounts, wrap_json, 1059, flags, cancellable, callback, user_data,
+               gh_nip17_unwrap_async);
+}
+
+#ifdef GH_NIP17_LIVE_UNWRAP
+void
+gh_nip17_unwrap_live_async(GhAccountController *accounts, const gchar *wrap_json,
+                          GCancellable *cancellable, GAsyncReadyCallback callback,
+                          gpointer user_data)
+{
+  unwrap_async(accounts, wrap_json, 21059, GH_NIP17_UNWRAP_DEFAULT, cancellable,
+               callback, user_data, gh_nip17_unwrap_live_async);
+}
+
+GhAgentActivityEvent *
+gh_nip17_unwrap_live_finish(GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_async_result_is_tagged(result, gh_nip17_unwrap_live_async), NULL);
+  GhAgentActivityEvent *event = g_task_propagate_pointer(G_TASK(result), error);
+  if (event && !current(G_TASK(result))) {
+    gh_agent_activity_event_free(event);
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Live activity cancelled");
+    return NULL;
+  }
+  return event;
+}
+#endif
 
 static void
 wrap_decrypted(GObject *source, GAsyncResult *result, gpointer data)
@@ -377,18 +428,25 @@ seal_decrypted(GObject *source, GAsyncResult *result, gpointer data)
 {
   GTask *task = data;
   Unwrap *unwrap = g_task_get_task_data(task);
+  gboolean live = unwrap->outer_kind == 21059;
   GError *error = NULL;
   g_autofree gchar *rumor_json = gh_account_controller_nip44_finish(result, &error);
   (void)source;
   if (error) { fail(task, error); return; }
-  if (!current(task)) { fail_cancelled(task); return; }
+  if (!current(task)) {
+    if (live) wipe_plaintext(rumor_json);
+    fail_cancelled(task);
+    return;
+  }
   if (!bounded(rumor_json, GH_NIP17_MAX_PLAINTEXT)) {
+    if (live) wipe_plaintext(rumor_json);
     reject(task, GH_NIP17_INBOX_ERROR_TOO_LARGE, "NIP-17 rumor is missing or too large");
     return;
   }
   NostrEvent *rumor = nostr_event_new();
   gboolean parsed = rumor &&
     nostr_event_deserialize_unsigned(rumor, rumor_json, NULL) == NOSTR_EVENT_VALIDATION_OK;
+  if (live) wipe_plaintext(rumor_json);
   gint64 kind = parsed ? nostr_event_get_kind(rumor) : 0;
   /* This discriminator only controls rejected-wrap bookkeeping. It never
    * grants admission when unsigned deserialization or authentication fails. */
@@ -413,8 +471,9 @@ seal_decrypted(GObject *source, GAsyncResult *result, gpointer data)
   gboolean is_activity = unwrap->agent_durable && (unwrap->flags & GH_NIP17_UNWRAP_AGENT_DURABLE);
   /* NIP-88 polls and responses retain their kinds inside the encrypted
    * NIP-17 rumor. The same seal/recipient checks below apply to them. */
-  if (kind != 14 && kind != GH_NIP17_FILE_KIND && kind != 1068 && kind != 1018 &&
-      !is_reaction && !is_activity) {
+  if (live ? !unwrap->agent_durable :
+      (kind != 14 && kind != GH_NIP17_FILE_KIND && kind != 1068 && kind != 1018 &&
+       !is_reaction && !is_activity)) {
     nostr_event_free(rumor);
     reject(task, GH_NIP17_INBOX_ERROR_UNSUPPORTED_KIND,
            "Unsupported NIP-17 rumor kind");
@@ -455,7 +514,8 @@ seal_decrypted(GObject *source, GAsyncResult *result, gpointer data)
     return;
   }
   gboolean self_copy = g_str_equal(unwrap->seal_pubkey, unwrap->account);
-  if (!self_copy && !g_strv_contains((const gchar *const *)recipients, unwrap->account)) {
+  if ((live && self_copy) ||
+      (!self_copy && !g_strv_contains((const gchar *const *)recipients, unwrap->account))) {
     g_strfreev(recipients);
     nostr_event_free(rumor);
     reject(task, GH_NIP17_INBOX_ERROR_WRONG_RECIPIENT,
@@ -467,6 +527,22 @@ seal_decrypted(GObject *source, GAsyncResult *result, gpointer data)
   char *canonical = rumor->id ? nostr_event_serialize_compact(rumor) : NULL;
   gint64 created_at = nostr_event_get_created_at(rumor);
   nostr_event_free(rumor);
+#ifdef GH_NIP17_LIVE_UNWRAP
+  if (live) {
+    g_strfreev(recipients);
+    GhAgentActivityEvent *event = gh_agent_activity_dm_parse_live(canonical,
+      unwrap->seal_pubkey, unwrap->account, NULL);
+    wipe_plaintext(canonical);
+    free(canonical);
+    if (!event) {
+      reject(task, GH_NIP17_INBOX_ERROR_INVALID_RUMOR, "Invalid live activity rumor");
+      return;
+    }
+    g_task_return_pointer(task, event, (GDestroyNotify)gh_agent_activity_event_free);
+    g_object_unref(task);
+    return;
+  }
+#endif
   if (!canonical) {
     g_strfreev(recipients);
     reject(task, GH_NIP17_INBOX_ERROR_INVALID_RUMOR, "Could not serialize NIP-17 rumor");

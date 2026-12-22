@@ -14,6 +14,7 @@ typedef enum {
   GH_AGENT_ACTIVITY_TOOL,
   GH_AGENT_ACTIVITY_PLAN,
   GH_AGENT_ACTIVITY_GENERIC,
+  GH_AGENT_ACTIVITY_REASONING,
 } GhAgentActivityType;
 
 typedef enum {
@@ -86,6 +87,7 @@ typedef struct {
   GhAgentActivityState state;
   gchar *title, *fallback, *request_id, *turn_id, *anchor_id;
   gint64 created_at, wire_seq;
+  gint64 live_deadline; /* wall-clock microseconds; only for transient reasoning */
   gboolean provisional, outcome_unknown, peer_shortened;
   GhAgentActivityFields fields;
 } GhAgentActivityPresentation;

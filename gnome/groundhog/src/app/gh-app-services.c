@@ -56,6 +56,7 @@
 #endif
 #if GROUNDHOG_HAVE_OUTBOX
 #include "gh-app-outbox.h"
+#include "gh-agent-live-inbox.h"
 #include "gh-contact-titles.h"
 #include "gh-outbox.h"
 #include "gh-reaction.h"
@@ -198,6 +199,9 @@ struct _GhAppServices {
 #if GROUNDHOG_HAVE_ACCOUNT_STORE
   GhStoreKey *store_key;
   GhAccountStore *account_store;
+#if GROUNDHOG_HAVE_OUTBOX
+  GhAgentLiveInbox *agent_live;
+#endif
 #if GROUNDHOG_HAVE_SOCIAL_LISTS
   GhSocialLists *social_lists;
 #if GROUNDHOG_HAVE_DRAFT_SYNC
@@ -860,9 +864,8 @@ apply_agent_activity_mode(GhAppServices *self, GObject *outbox, guint64 generati
 {
   if (!outbox)
     return;
-  GhAgentActivityMode mode = GH_AGENT_ACTIVITY_NONE;
-  if (generation && g_settings_get_boolean(self->settings, "private-agent-activity"))
-    mode = GH_AGENT_ACTIVITY_SUMMARY; /* Upgrade here when this generation's live inbox is ready. */
+  GhAgentActivityMode mode = gh_agent_live_inbox_get_mode(self->agent_live, generation,
+    g_settings_get_boolean(self->settings, "private-agent-activity"));
   gh_outbox_set_agent_activity_mode(GH_OUTBOX(outbox), generation, mode);
 }
 
@@ -877,13 +880,48 @@ create_account_outbox(GhStore *store, gpointer data, GError **error)
 }
 
 static void
+sync_agent_activity_mode(GhAppServices *self)
+{
+  apply_agent_activity_mode(self, gh_account_store_get_outbox(self->account_store),
+                            gh_account_store_get_generation(self->account_store));
+}
+
+static void
+sync_agent_live(GhAppServices *self)
+{
+  gh_agent_live_inbox_bind(self->agent_live,
+    gh_account_store_get_outbox(self->account_store) ?
+      gh_account_store_get_generation(self->account_store) : 0,
+    g_settings_get_boolean(self->settings, "private-agent-activity"));
+  sync_agent_activity_mode(self);
+}
+
+static void
 on_agent_activity_changed(GSettings *settings, gchar *key, gpointer data)
 {
   (void)settings;
   (void)key;
-  GhAppServices *self = data;
-  apply_agent_activity_mode(self, gh_account_store_get_outbox(self->account_store),
-                            gh_account_store_get_generation(self->account_store));
+  sync_agent_live(data);
+}
+
+static void
+agent_live_store_closing(GhAppServices *self)
+{
+  gh_agent_live_inbox_bind(self->agent_live, 0, FALSE);
+}
+
+#if (GROUNDHOG_HAVE_ACCOUNTS && GROUNDHOG_HAVE_TOR) || GH_APP_RELAY_GUARD
+static void
+agent_live_network_changed(GhAppServices *self)
+{
+  gh_agent_live_inbox_network_changed(self->agent_live);
+}
+#endif
+
+static GListModel *
+agent_live_feed(GObject *source, const gchar *room)
+{
+  return gh_agent_live_inbox_get_room_feed(GH_AGENT_LIVE_INBOX(source), room);
 }
 #endif
 
@@ -926,8 +964,23 @@ account_store_init(GhAppServices *self, GError **error)
 #endif
   self->account_store = gh_account_store_new(&config);
 #if GROUNDHOG_HAVE_OUTBOX
+  self->agent_live = gh_agent_live_inbox_new(self->accounts, self->relays, NULL);
+  g_signal_connect_swapped(self->agent_live, "notify::healthy",
+                           G_CALLBACK(sync_agent_activity_mode), self);
+  g_signal_connect_swapped(self->account_store, "changed", G_CALLBACK(sync_agent_live), self);
+  g_signal_connect_swapped(self->account_store, "store-closing",
+                           G_CALLBACK(agent_live_store_closing), self);
   g_signal_connect(self->settings, "changed::private-agent-activity",
                    G_CALLBACK(on_agent_activity_changed), self);
+#if GROUNDHOG_HAVE_ACCOUNTS && GROUNDHOG_HAVE_TOR
+  g_signal_connect_swapped(self->network, "changed", G_CALLBACK(agent_live_network_changed), self);
+  g_signal_connect_swapped(self->network, "local-network-changed",
+                           G_CALLBACK(agent_live_network_changed), self);
+#elif GH_APP_RELAY_GUARD
+  g_signal_connect_swapped(self->settings, "changed::network-mode",
+                           G_CALLBACK(agent_live_network_changed), self);
+#endif
+  sync_agent_live(self);
 #endif
 #if GROUNDHOG_HAVE_GROUP_UI
   g_signal_connect_swapped(self->account_store, "changed", G_CALLBACK(workspaces_changed), self);
@@ -963,6 +1016,16 @@ account_store_teardown(GhAppServices *self)
 {
 #if GROUNDHOG_HAVE_OUTBOX
   g_signal_handlers_disconnect_by_func(self->settings, on_agent_activity_changed, self);
+#if GROUNDHOG_HAVE_ACCOUNTS && GROUNDHOG_HAVE_TOR
+  g_signal_handlers_disconnect_by_func(self->network, agent_live_network_changed, self);
+#elif GH_APP_RELAY_GUARD
+  g_signal_handlers_disconnect_by_func(self->settings, agent_live_network_changed, self);
+#endif
+  g_signal_handlers_disconnect_by_func(self->account_store, sync_agent_live, self);
+  g_signal_handlers_disconnect_by_func(self->account_store, agent_live_store_closing, self);
+  agent_live_store_closing(self);
+  g_signal_handlers_disconnect_by_data(self->agent_live, self);
+  g_clear_object(&self->agent_live);
 #endif
 #if GROUNDHOG_HAVE_GROUP_UI
   workspaces_closing(self);
@@ -2879,6 +2942,11 @@ gh_app_services_attach_window(GhAppServices *self, GhWindow *window)
   rosters_sync(self);
 #endif
   gh_inbox_status_attach(gh_window_get_status(window), self->inbox, self->relays);
+#if GROUNDHOG_HAVE_OUTBOX && GROUNDHOG_HAVE_ACCOUNT_STORE
+  gh_conversation_view_set_live_feed_source(
+    GH_CONVERSATION_VIEW(gh_content_page_get_view(gh_window_get_content(window))),
+    G_OBJECT(self->agent_live), agent_live_feed);
+#endif
 #endif
 #if GROUNDHOG_HAVE_ACCOUNTS && GROUNDHOG_HAVE_TOR
   GhStatus *status = gh_window_get_status(window);

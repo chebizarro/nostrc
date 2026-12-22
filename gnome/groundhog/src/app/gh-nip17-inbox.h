@@ -97,6 +97,13 @@ void gh_nip17_unwrap_async(GhAccountController *accounts,
                            GCancellable *cancellable,
                            GAsyncReadyCallback callback,
                            gpointer user_data);
+typedef struct _GhAgentActivityEvent GhAgentActivityEvent;
+/* Live-only GTK-free inbox target: 21059 -> seal -> authenticated reasoning.
+ * Unlike the durable result, this never returns canonical rumor JSON. */
+void gh_nip17_unwrap_live_async(GhAccountController *accounts, const gchar *wrap_json,
+    GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data);
+GhAgentActivityEvent *gh_nip17_unwrap_live_finish(GAsyncResult *result, GError **error);
+
 GhNip17Message *gh_nip17_unwrap_finish(GAsyncResult *result, GError **error);
 
 /* nostrc-qp24.13: which rumors besides kind 14/15 an unwrap admits. */

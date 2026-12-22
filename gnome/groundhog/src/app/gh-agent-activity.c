@@ -2,6 +2,13 @@
 
 #include <string.h>
 
+static void
+wipe_text(gchar *text)
+{
+  for (volatile gchar *p = text; p && *p; p++)
+    *p = 0;
+}
+
 void
 gh_agent_activity_step_free(GhAgentActivityStep *step)
 {
@@ -40,6 +47,8 @@ gh_agent_activity_event_free(GhAgentActivityEvent *event)
   g_free(event->item_id);
   g_free(event->turn_id);
   g_free(event->request_id);
+  if (event->type == GH_AGENT_ACTIVITY_REASONING)
+    wipe_text(event->content);
   g_free(event->content);
   fields_clear(&event->fields);
   g_free(event);
@@ -51,6 +60,8 @@ gh_agent_activity_presentation_free(GhAgentActivityPresentation *p)
   if (!p)
     return;
   g_free(p->title);
+  if (p->type == GH_AGENT_ACTIVITY_REASONING)
+    wipe_text(p->fallback);
   g_free(p->fallback);
   g_free(p->request_id);
   g_free(p->turn_id);
@@ -160,6 +171,9 @@ gh_agent_activity_presentation_new(const GhAgentActivityEvent *anchor,
     if (src->entries && !src->entries->len && p->state == GH_AGENT_ACTIVITY_CANCELLED)
       p->fallback = gh_agent_activity_compact_text(winner->content, 160);
     break;
+  case GH_AGENT_ACTIVITY_REASONING:
+    p->fallback = gh_agent_activity_compact_text(winner->content, 2048);
+    break;
   case GH_AGENT_ACTIVITY_GENERIC:
     break; /* Never render an unknown body's raw JSON. */
   }
@@ -192,6 +206,7 @@ presentation_equal(const GhAgentActivityPresentation *a, const GhAgentActivityPr
 {
   return a == b || (a && b && a->type == b->type && a->state == b->state &&
     a->created_at == b->created_at && a->wire_seq == b->wire_seq &&
+    a->live_deadline == b->live_deadline &&
     a->provisional == b->provisional && a->outcome_unknown == b->outcome_unknown &&
     a->peer_shortened == b->peer_shortened && !g_strcmp0(a->title, b->title) &&
     !g_strcmp0(a->fallback, b->fallback) && !g_strcmp0(a->anchor_id, b->anchor_id) &&

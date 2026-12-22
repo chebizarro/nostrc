@@ -380,6 +380,7 @@ struct _GhTimeline {
   GListModel *source; /* GhMessage in conversation order (the GhConversation) */
   GPtrArray *items;   /* visible GhTimelineItem; kind-1018 responses stay in source */
   GListModel *activity; /* current room's durable sidecar */
+  GListModel *live;
   gboolean multi_party;
   GhReactionStore *reactions; /* W26 slice B: look up summaries on creation */
   GhTimelineItem *event; /* owned local timer-change row */
@@ -537,11 +538,15 @@ timeline_rebuild(GhTimeline *self)
     g_array_append_val(placements, placement);
   }
 
-  if (self->activity)
-    for (guint i = 0, count = g_list_model_get_n_items(self->activity); i < count; i++) {
-      g_autoptr(GhAgentActivityItem) activity = g_list_model_get_item(self->activity, i);
+  GListModel *feeds[] = { self->activity, self->live };
+  for (guint f = 0; f < G_N_ELEMENTS(feeds); f++) {
+    GListModel *feed = feeds[f];
+    if (!feed)
+      continue;
+    for (guint i = 0, count = g_list_model_get_n_items(feed); i < count; i++) {
+      g_autoptr(GhAgentActivityItem) activity = g_list_model_get_item(feed, i);
       const GhAgentActivityPresentation *p = gh_agent_activity_item_get_presentation(activity);
-      if (!p)
+      if (!p || (p->live_deadline && p->live_deadline <= g_get_real_time()))
         continue;
       GhTimelineItem *item = g_hash_table_lookup(old_by_object, activity);
       if (!item) {
@@ -578,9 +583,10 @@ timeline_rebuild(GhTimeline *self)
         gh_agent_activity_item_get_author(activity), p->request_id, p->turn_id);
       g_ptr_array_add(scopes, scope);
       GhTimelinePlacement placement = { .item = item, .at = p->created_at,
-        .id = p->anchor_id, .scope = scope, .seq = p->wire_seq };
+        .id = p->anchor_id, .scope = scope, .seq = p->wire_seq, .live = feed == self->live };
       g_array_append_val(placements, placement);
     }
+  }
 
   if (self->event) {
     GhTimelinePlacement placement = { .item = self->event, .at = self->event->event_at, .timer = TRUE };
@@ -619,6 +625,20 @@ timeline_sync_event(GhTimeline *self)
   g_clear_object(&self->event);
   if (at > 0)
     self->event = timeline_item_new_event(timer_event_text(seconds), at, NULL);
+  timeline_rebuild(self);
+}
+
+static void
+timeline_set_live(GhTimeline *self, GListModel *live)
+{
+  if (self->live == live)
+    return;
+  if (self->live)
+    g_signal_handlers_disconnect_by_data(self->live, self);
+  g_set_object(&self->live, live);
+  if (self->live)
+    g_signal_connect_object(self->live, "items-changed", G_CALLBACK(timeline_rebuild),
+                            self, G_CONNECT_SWAPPED);
   timeline_rebuild(self);
 }
 
@@ -681,6 +701,9 @@ gh_timeline_dispose(GObject *object)
       g_signal_handlers_disconnect_by_data(item->activity, self);
   }
   g_clear_object(&self->activity);
+  if (self->live)
+    g_signal_handlers_disconnect_by_data(self->live, self);
+  g_clear_object(&self->live);
   g_clear_object(&self->event);
   g_clear_object(&self->source);
   G_OBJECT_CLASS(gh_timeline_parent_class)->dispose(object);
@@ -807,6 +830,8 @@ struct _GhConversationView {
   AdwAlertDialog *delete_dialog;
 
   GhConversation *conversation;
+  GObject *live_feed_source;
+  GhConversationLiveFeedFunc live_feed;
   TextureBudget textures;      /* nostrc-bgjcp */
   GhTimeline *timeline;
   GSettings *settings;
@@ -1865,6 +1890,27 @@ sync_visibility(GhConversationView *self)
     self->conversation && gh_conversation_get_visibility_updating(self->conversation));
 }
 
+static void
+sync_live_feed(GhConversationView *self)
+{
+  if (!self->timeline)
+    return;
+  g_autoptr(GListModel) feed = NULL;
+  if (self->live_feed && self->conversation &&
+      gh_conversation_get_backend(self->conversation) == GH_CONVERSATION_BACKEND_NIP17)
+    feed = self->live_feed(self->live_feed_source, gh_conversation_get_room_id(self->conversation));
+  timeline_set_live(self->timeline, feed);
+}
+
+void
+gh_conversation_view_set_live_feed_source(GhConversationView *self, GObject *source,
+                                          GhConversationLiveFeedFunc get_feed)
+{
+  g_set_object(&self->live_feed_source, source);
+  self->live_feed = source ? get_feed : NULL;
+  sync_live_feed(self);
+}
+
 void
 gh_conversation_view_set_conversation(GhConversationView *self, GhConversation *conversation)
 {
@@ -1937,6 +1983,7 @@ gh_conversation_view_set_conversation(GhConversationView *self, GhConversation *
                             self, G_CONNECT_SWAPPED);
     self->timeline = timeline_new(G_LIST_MODEL(conversation), is_multi_party(conversation),
                                   self->reactions);
+    sync_live_feed(self);
 #ifdef GROUNDHOG_CONVERSATION_OPEN_PROBE
     if (open_probe_view == self && open_probe.entry_us && open_probe.trace) {
       open_probe.timeline_end_us = g_get_monotonic_time();
@@ -3671,6 +3718,8 @@ gh_conversation_view_dispose(GObject *object)
   gh_conversation_view_set_picture_cache(self, NULL);
   if (self->message_list)
     gh_conversation_view_set_conversation(self, NULL);
+  g_clear_object(&self->live_feed_source);
+  self->live_feed = NULL;
   if (self->cancellable)
     g_cancellable_cancel(self->cancellable);
   g_clear_object(&self->cancellable);

@@ -23,6 +23,10 @@ GQuark gh_agent_activity_dm_error_quark(void);
 GhAgentActivityEvent *gh_agent_activity_dm_parse(const gchar *rumor_json,
     const gchar *author, const gchar *account, GError **error);
 
+/* Authenticated 21059 delivery only. Returns reasoning, never canonical JSON. */
+GhAgentActivityEvent *gh_agent_activity_dm_parse_live(const gchar *rumor_json,
+    const gchar *author, const gchar *account, GError **error);
+
 typedef struct {
   /* Optional set of event IDs first admitted post-EOSE in the current
    * process/subscription. NULL denotes historical replay. */
