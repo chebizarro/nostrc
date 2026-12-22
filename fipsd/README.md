@@ -2267,6 +2267,11 @@ local interface prefix, except for RFC1918 local candidates from an explicitly
 added runtime peer when local candidate sharing is on and both reflexive IPv4
 addresses match a public address observed by this node over STUN (ports may
 differ). This is a routing hint from a trusted peer, not proof of a common LAN.
+At most one off-link fallback per attempt can be used, on UDP port 1024 or
+higher. It requires the exact source IP and port; unlike regular targets it
+does not accept a remapped source port. Its probes and ACKs share one
+per-node transmission budget of one packet per 200 ms, across all attempts.
+This budget does not affect existing on-link and reflexive targets.
 The private addresses in an encrypted offer or answer are visible to its
 recipient. The exception does not apply to an off-subnet reflexive candidate,
 open discovery alone, or an unplanned punch source. Loopback is allowed only on an explicitly loopback-bound

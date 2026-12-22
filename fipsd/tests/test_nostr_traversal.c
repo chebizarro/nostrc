@@ -86,24 +86,36 @@ static void same_nat_targets(void)
     fipsd_nostr_traversal local = {.has_reflexive = true, .reflexive = {"udp", "192.0.2.11", 43100},
         .local_count = 1, .local = {{"udp", "10.7.1.4", 33100}}};
     fipsd_nostr_traversal remote = {.has_reflexive = true, .reflexive = {"udp", "192.0.2.11", 43200},
-        .local_count = 4, .local = {{"udp", "10.7.2.4", 33200}, {"udp", "169.254.1.2", 33200},
+        .local_count = 6, .local = {{"udp", "10.7.2.2", 1023}, {"udp", "10.7.2.4", 33200},
+            {"udp", "10.7.2.5", 33201}, {"udp", "169.254.1.2", 33200},
             {"udp", "127.0.0.1", 33200}, {"udp", "10.7.2.4", 33200}}};
     fips_transport_addr out[FIPSD_TRAVERSAL_TARGET_MAX];
-    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, true, out) == 2);
+    size_t routed_index;
+    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, true, out, &routed_index) == 2);
+    assert(routed_index == 0);
     assert(fips_transport_addr_equal(&out[0], &routed) && fips_transport_addr_equal(&out[1], &reflexive));
-    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, false, out) == 1);
+    const fips_transport_addr moved_private = addr("10.7.2.4:33201"), moved_reflexive = addr("192.0.2.11:43201");
+    assert(fipsd_traversal_source_rank(out, 2, routed_index, &routed) == 2);
+    assert(fipsd_traversal_source_rank(out, 2, routed_index, &moved_private) == 0);
+    assert(fipsd_traversal_source_rank(out, 2, routed_index, &moved_reflexive) == 1);
+    uint64_t next = 0;
+    assert(fipsd_traversal_routed_send_due(&next, 0));
+    assert(!fipsd_traversal_routed_send_due(&next, 0));
+    assert(!fipsd_traversal_routed_send_due(&next, 199));
+    assert(fipsd_traversal_routed_send_due(&next, 200));
+    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, false, out, &routed_index) == 1);
     assert(fips_transport_addr_equal(&out[0], &reflexive));
     local.local_count = 0; /* no opt-in local candidates */
-    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, true, out) == 1);
+    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, true, out, &routed_index) == 1);
     local.local_count = 1;
     strcpy(local.reflexive.ip, "192.0.2.12");
-    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, true, out) == 1);
+    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, true, out, &routed_index) == 1);
     local.has_reflexive = false;
-    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, true, out) == 1);
+    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, true, out, &routed_index) == 1);
     local.has_reflexive = true;
     strcpy(local.reflexive.ip, "10.7.2.4");
     strcpy(remote.reflexive.ip, "10.7.2.4");
-    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, true, out) == 0);
+    assert(fipsd_traversal_targets(&bound, false, &prefix, 1, &local, &remote, true, out, &routed_index) == 0);
     puts("shared public IPv4: exact admitted peer's routed private candidate, no unplanned targets: OK");
 }
 

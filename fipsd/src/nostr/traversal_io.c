@@ -47,7 +47,7 @@ typedef struct {
     fipsd_tr_machine machine;
     fipsd_nostr_traversal local;
     fips_transport_addr targets[FIPSD_TRAVERSAL_TARGET_MAX], selected;
-    size_t target_count;
+    size_t target_count, routed_index;
     uint8_t hash[16];
 } session;
 enum { COMMAND_DEPTH = 64, IDLE_DEPTH = 64, HANDOFF_RESERVE = 16 };
@@ -71,6 +71,7 @@ struct fipsd_traversal_io {
     atomic_uint commands_queued; /* ordinary producers cannot take reserved reply slots */
     command *idle_pending; unsigned idle_count; /* actor-owned; each reply is its own correlation token */
     uint64_t connect_order;
+    uint64_t routed_send_at; /* actor-owned, shared by off-link probes and ACKs */
     bool started, share_local;
     nsync_mu snapshot_mu;
     udp_path paths[FIPSD_TRANSPORT_MAX]; size_t path_count;
@@ -201,7 +202,7 @@ static bool same_public_ipv4(const fipsd_nostr_traversal *local, const fipsd_nos
 }
 static bool target(const fips_transport_addr *bound, bool loopback,
     const fipsd_traversal_prefix *prefixes, size_t prefix_count,
-    const fipsd_nostr_address *a, bool routed_private, fips_transport_addr *out)
+    const fipsd_nostr_address *a, bool allow_routed, fips_transport_addr *out, bool *routed)
 {
     if (strcmp(a->protocol, "udp") || !a->port) return false;
     char text[96]; snprintf(text, sizeof text, strchr(a->ip, ':') ? "[%s]:%u" : "%s:%u", a->ip, a->port);
@@ -217,34 +218,60 @@ static bool target(const fips_transport_addr *bound, bool loopback,
                 if ((ip[j] & net->mask[j]) != (net->ip[j] & net->mask[j])) match = false;
             onlink |= match;
         }
-        if (!onlink && !(routed_private && family == AF_INET && private_ip(family, ip))) return false;
+        if (!onlink) {
+            if (!allow_routed || family != AF_INET || !private_ip(family, ip) || a->port < 1024) return false;
+            *routed = true;
+        }
     }
     return fipsd_udp_endpoint_addr(&ep, out);
 }
 size_t fipsd_traversal_targets(const fips_transport_addr *bound, bool loopback,
     const fipsd_traversal_prefix *prefixes, size_t prefix_count,
     const fipsd_nostr_traversal *local, const fipsd_nostr_traversal *remote,
-    bool admitted, fips_transport_addr out[FIPSD_TRAVERSAL_TARGET_MAX])
+    bool admitted, fips_transport_addr out[FIPSD_TRAVERSAL_TARGET_MAX], size_t *routed_index)
 {
     /* An open-discovery peer cannot opt us into probing another subnet.
      * Also require our own opt-in local candidates in this exchange. */
     bool routed_private = admitted && local->local_count && same_public_ipv4(local, remote);
+    *routed_index = SIZE_MAX;
     size_t count = 0;
     for (size_t i = 0; i < remote->local_count + (remote->has_reflexive ? 1u : 0u) && count < FIPSD_TRAVERSAL_TARGET_MAX; ++i) {
         const fipsd_nostr_address *a = i < remote->local_count ? &remote->local[i] : &remote->reflexive;
         fips_transport_addr to;
-        if (!target(bound, loopback, prefixes, prefix_count, a, routed_private && i < remote->local_count, &to)) continue;
+        bool routed = false;
+        if (!target(bound, loopback, prefixes, prefix_count, a,
+            routed_private && *routed_index == SIZE_MAX && i < remote->local_count, &to, &routed)) continue;
         bool duplicate = false;
         for (size_t j = 0; j < count; ++j) if (fips_transport_addr_equal(&out[j], &to)) duplicate = true;
-        if (!duplicate) out[count++] = to;
+        if (!duplicate) {
+            if (routed) *routed_index = count;
+            out[count++] = to;
+        }
     }
     return count;
+}
+unsigned fipsd_traversal_source_rank(const fips_transport_addr *targets, size_t count,
+    size_t routed_index, const fips_transport_addr *source)
+{
+    unsigned rank = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (fips_transport_addr_equal(&targets[i], source)) return 2;
+        /* Do not widen the off-link exception to another destination port. */
+        if (i != routed_index && same_ip(&targets[i], source)) rank = 1;
+    }
+    return rank;
+}
+bool fipsd_traversal_routed_send_due(uint64_t *next, uint64_t now)
+{
+    if (now < *next) return false;
+    *next = fn_add(now, 200);
+    return true;
 }
 static void plan(session *s, const fipsd_nostr_traversal *remote)
 {
     udp_path *p = s->path;
     s->target_count = fipsd_traversal_targets(&p->bound, p->loopback, p->prefixes, p->prefix_count,
-        &s->local, remote, fipsd_nostr_runtime_peer_admitted(p->owner->relay, s->peer.pubkey.bytes), s->targets);
+        &s->local, remote, fipsd_nostr_runtime_peer_admitted(p->owner->relay, s->peer.pubkey.bytes), s->targets, &s->routed_index);
 }
 static fipsd_udp_class classify(void *arg, const uint8_t *bytes, size_t n, const fips_transport_addr *from)
 {
@@ -273,7 +300,10 @@ static void effects(fipsd_traversal_io *io, session *s, unsigned actions)
     }
     if (actions & FIPSD_TR_SEND_PUNCH) {
         uint8_t bytes[FIPSD_PUNCH_SIZE]; fipsd_punch_build(false, s->machine.sequence - 1, s->local.session_id, bytes);
-        for (size_t i = 0; i < s->target_count; ++i) (void)s->path->transport->ops->send(s->path->transport, &s->targets[i], bytes, sizeof bytes);
+        for (size_t i = 0; i < s->target_count; ++i) {
+            if (i == s->routed_index && !fipsd_traversal_routed_send_due(&io->routed_send_at, mono())) continue;
+            (void)s->path->transport->ops->send(s->path->transport, &s->targets[i], bytes, sizeof bytes);
+        }
     }
     if (actions & FIPSD_TR_HANDOFF) {
         /* A punch proves reachability, not identity. IK authenticates before
@@ -597,16 +627,15 @@ static void packet(fipsd_traversal_io *io, datagram *d)
         session *s = &io->sessions[i];
         if (!s->used || s->path != p || memcmp(s->hash, punch.hash, 16)) continue;
         if (stop_open_attempt(io, s)) return;
-        unsigned rank = 0;
-        for (size_t j = 0; j < s->target_count; ++j) {
-            if (fips_transport_addr_equal(&s->targets[j], &d->from)) { rank = 2; break; }
-            if (same_ip(&s->targets[j], &d->from)) rank = 1;
-        }
+        unsigned rank = fipsd_traversal_source_rank(s->targets, s->target_count, s->routed_index, &d->from);
         if (s->machine.state == FIPSD_TR_ESTABLISHED) rank = fips_transport_addr_equal(&s->selected, &d->from) ? 2 : 0;
         if (!rank) return;
         unsigned actions = fipsd_tr_step(&s->machine, (fipsd_tr_input){.event = FIPSD_TR_PUNCH, .rank = rank, .probe = !punch.ack}, mono());
         if (s->machine.state != FIPSD_TR_ESTABLISHED || (actions & FIPSD_TR_HANDOFF)) s->selected = d->from;
-        if (actions & FIPSD_TR_SEND_ACK) {
+        bool routed = s->routed_index < s->target_count &&
+            fips_transport_addr_equal(&s->targets[s->routed_index], &d->from);
+        if ((actions & FIPSD_TR_SEND_ACK) &&
+            (!routed || fipsd_traversal_routed_send_due(&io->routed_send_at, mono()))) {
             uint8_t bytes[FIPSD_PUNCH_SIZE]; fipsd_punch_build(true, punch.sequence, s->local.session_id, bytes);
             (void)p->transport->ops->send(p->transport, &d->from, bytes, sizeof bytes);
         }
