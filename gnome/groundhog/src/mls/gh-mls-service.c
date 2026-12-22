@@ -3,6 +3,8 @@
 #include <sqlite3.h>
 
 #include "gh-agent-event.h"
+#include "gh-agent-activity-marmot.h"
+#include "gh-store-agent-activity.h"
 #include "gh-auth-policy.h"
 #include "gh-conversation-private.h"
 #include "gh-identity.h"
@@ -2610,10 +2612,10 @@ current_relays_settled(GhMlsGroup *group)
  * their kind 445s; GhStoreMarmot keeps the inner event's id for each
  * (gh-store-marmot.h, "Messages keep no plaintext"). */
 static GPtrArray *
-withdrawn_messages(GhMlsGroup *group, const MarmotMessageResult *result)
+withdrawn_messages(GhMlsGroup *group, const MarmotMessageResult *result, GError **error)
 {
   GhMlsService *self = group->service;
-  GPtrArray *ids = g_ptr_array_new_with_free_func(g_free);
+  g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
   MarmotStorage *st = self->storage;
   for (size_t i = 0; st && st->find_message_by_id && i < result->convergence.invalidated_count;
        i++) {
@@ -2628,10 +2630,15 @@ withdrawn_messages(GhMlsGroup *group, const MarmotMessageResult *result)
       id[b] = (uint8_t)((hi << 4) | lo);
     }
     MarmotMessage *stored = NULL;
-    if (!ok || st->find_message_by_id(st->ctx, id, &stored) != MARMOT_OK || !stored) {
-      drop_stale_error(self);
+    if (!ok)
       continue;
+    MarmotError err = st->find_message_by_id(st->ctx, id, &stored);
+    if (err != MARMOT_OK) {
+      marmot_fail(self, err, "Reading withdrawn group messages", error);
+      return NULL;
     }
+    if (!stored)
+      continue; /* no locally retained mapping */
     const gchar *inner = stored->content;
     gboolean is_id = inner && strlen(inner) == 64;
     for (guint b = 0; is_id && b < 64; b++)
@@ -2640,7 +2647,7 @@ withdrawn_messages(GhMlsGroup *group, const MarmotMessageResult *result)
       g_ptr_array_add(ids, g_strdup(inner));
     marmot_message_free(stored);
   }
-  return ids;
+  return g_steal_pointer(&ids);
 }
 
 /* Ignore the epoch and last-message bookkeeping: an empty Commit advances
@@ -2798,6 +2805,8 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
   GhMlsService *self = group->service;
   g_autoptr(GError) error = NULL;
   drop_stale_error(self);
+  /* Receive owns the outer transaction, not a nested savepoint. */
+  g_return_val_if_fail(gh_store_get_transaction_depth(self->store) == 0, EVENT_OTHER);
   if (!gh_store_begin(self->store, &error)) {
     g_message("Groundhog could not read an encrypted group message: %s", error->message);
     return EVENT_OTHER;
@@ -2825,6 +2834,8 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
   GhMlsRefusal refusal = GH_MLS_REFUSAL_BROKEN_PROOF;   /* or UNPROVEN: set_refused() */
   gboolean proposal = FALSE, awaits_proposal = FALSE;
   gboolean retained = FALSE;
+  gboolean activity_changed = FALSE;
+  gint64 activity_expiry = 0;
   /* Messages a member's NIP-09 request deleted here (groundhog/deletion). */
   g_autoptr(GPtrArray) deleted = g_ptr_array_new_with_free_func(g_free);
 
@@ -2838,12 +2849,33 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
     if (message && g_strcmp0(gh_message_get_sender(message),
                              result.app_msg.sender_pubkey_hex) != 0)
       g_clear_object(&message);
-    /* A malformed experimental activity body is not a timeline item. Keep
-     * the authenticated MLS ratchet step, but do not admit that payload. */
-    if (message && gh_message_get_kind(message) != GH_AGENT_STREAM_START_KIND &&
-        !gh_agent_event_is_visible(gh_message_get_kind(message),
-                                    gh_message_get_content(message)))
-      g_clear_object(&message);
+    if (message) {
+      g_autoptr(GhAgentActivityEvent) activity = NULL;
+      GhMarmotActivityRoute route = gh_agent_activity_marmot_decode(message, result.app_msg.epoch, &activity);
+      if (route == GH_MARMOT_ACTIVITY_LEDGER && account_matches_model(self)) {
+        GhMessageDisposition policy;
+        if (!gh_conversation_store_classify(self->conversations, message, &policy, &error) ||
+            !gh_store_agent_activity_insert_mls(self->store, activity,
+              policy == GH_MESSAGE_DROP ? GH_STORE_DISPOSITION_DROP :
+              policy == GH_MESSAGE_HIDE_RETAIN ? GH_STORE_DISPOSITION_RETAIN_HIDDEN :
+                                                GH_STORE_DISPOSITION_VISIBLE,
+              &activity_changed, &error)) {
+          g_message("Groundhog could not store encrypted group activity");
+          gh_store_rollback(self->store);
+          marmot_message_result_free(&result);
+          return EVENT_OTHER;
+        }
+        if (activity_changed && activity->expires_at.present)
+          activity_expiry = activity->expires_at.value;
+      }
+      /* Invalid activity never falls back to chat or loses the ratchet step.
+       * Legacy 1200 retains its hidden storage behavior. */
+      if (route == GH_MARMOT_ACTIVITY_LEDGER ||
+          (route == GH_MARMOT_ACTIVITY_IGNORE && gh_message_get_kind(message) != GH_AGENT_STREAM_START_KIND) ||
+          (route == GH_MARMOT_ACTIVITY_LEGACY &&
+           !gh_agent_event_is_visible(gh_message_get_kind(message), gh_message_get_content(message))))
+        g_clear_object(&message);
+    }
     /* Kind 9 (including complete stream finals and incomplete stream-ish
      * tags) is an ordinary chat message. The 1200–1202 agent inner kinds
      * are stored by the same authenticated path; only kind 9 has files. */
@@ -3074,9 +3106,15 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
     /* nostrc-xrza: its messages that the group withdrew are marked, in
      * the same transaction (convergence.md: a change that lost branch
      * selection must not stay visible as completed). */
-    withdrawn = withdrawn_messages(group, &result);
+    withdrawn = withdrawn_messages(group, &result, &error);
+    if (!withdrawn) {
+      g_message("Groundhog could not read withdrawn group messages: %s", error->message);
+      gh_store_rollback(self->store);
+      marmot_message_result_free(&result);
+      return EVENT_OTHER;
+    }
     for (guint i = 0; i < withdrawn->len; i++)
-      if (!gh_store_mls_mark_withdrawn(self->store, group->gid_hex, withdrawn->pdata[i],
+      if (!gh_store_mls_withdraw_message(self->store, group->gid_hex, withdrawn->pdata[i],
                                        &error)) {
         g_message("Groundhog could not mark a withdrawn group message: %s", error->message);
         gh_store_rollback(self->store);
@@ -3090,6 +3128,12 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
   if (!gh_store_commit(self->store, &error)) {
     g_message("Groundhog could not store an encrypted group event: %s", error->message);
     return EVENT_OTHER;
+  }
+  if (activity_expiry)
+    gh_store_note_committed_expiry(self->store, activity_expiry);
+  if ((activity_changed || (withdrawn && withdrawn->len)) && account_matches_model(self)) {
+    g_autofree gchar *room = gh_message_mls_room_id(group->gid_hex);
+    gh_agent_activity_model_invalidate(gh_conversation_store_get_activity(self->conversations), room);
   }
   /* The deleted text leaves the WAL now, as after Delete for Me. */
   if (deleted->len > 0 && gh_store_get_transaction_depth(self->store) == 0)
@@ -3192,6 +3236,14 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
   }
   return EVENT_ACCEPTED;
 }
+
+#ifdef GH_MLS_TEST_HOOKS
+gboolean
+gh_mls_service_test_receive_event(GhMlsGroup *group, const gchar *json)
+{
+  return process_event(group, json, NULL, FALSE, NULL) == EVENT_ACCEPTED;
+}
+#endif
 
 static gint
 stored_older_first(gconstpointer a, gconstpointer b)

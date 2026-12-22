@@ -186,7 +186,14 @@ if(TEST groundhog-privacy-static)
 endif()
 
 _gh_describe(groundhog-store-marmot test-groundhog-store-marmot groundhog.mls_store)
-_gh_describe(groundhog-mls-service test-groundhog-mls-service groundhog.mls_service)
+set(_gh_marmot_activity_fixtures
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/marmot/agents-in-chats-examples.json"
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/marmot/application-kind-1210.json")
+_gh_describe(groundhog-mls-service test-groundhog-mls-service groundhog.mls_service
+  INPUTS ${_gh_marmot_activity_fixtures})
+_gh_describe(groundhog-mls-agent-activity test-groundhog-mls-service groundhog.mls_service
+  INPUTS ${_gh_marmot_activity_fixtures})
+unset(_gh_marmot_activity_fixtures)
 _gh_describe(groundhog-mls-remote test-groundhog-mls-remote groundhog.mls_service)
 _gh_describe(groundhog-mls-poll test-groundhog-mls-poll groundhog.mls_service)
 _gh_describe(groundhog-privacy-mls test-groundhog-privacy-mls groundhog.mls_service)

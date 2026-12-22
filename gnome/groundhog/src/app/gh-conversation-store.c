@@ -140,7 +140,10 @@ clear_group_delegate(GhConversationStore *self, guint group)
   GroupDelegate *slot = &self->groups[group];
   gpointer data = slot->data;
   GDestroyNotify destroy = slot->destroy;
+  gboolean activity = group == GROUP_MLS && slot->set && slot->delegate.activity;
   memset(slot, 0, sizeof *slot);
+  if (activity)
+    gh_agent_activity_model_bind_mls(self->activity, NULL, NULL);
   if (destroy)
     destroy(data);
 }
@@ -805,12 +808,14 @@ gh_conversation_store_set_backend_delegate(GhConversationStore *self,
       destroy(delegate_data);
     return FALSE;
   }
-  clear_group_delegate(self, (guint)group);
   GroupDelegate *slot = &self->groups[group];
-  slot->delegate = *delegate;
-  slot->data = delegate_data;
-  slot->destroy = destroy;
-  slot->set = TRUE;
+  GroupDelegate old = *slot;
+  *slot = (GroupDelegate){ .delegate = *delegate, .data = delegate_data, .destroy = destroy, .set = TRUE };
+  if (group == GROUP_MLS)
+    gh_agent_activity_model_bind_mls(self->activity, delegate->activity,
+                                     delegate->activity ? delegate_data : NULL);
+  if (old.destroy)
+    old.destroy(old.data);
   return TRUE;
 }
 

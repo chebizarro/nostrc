@@ -72,11 +72,12 @@ typedef struct _GhAgentActivityEvent {
   GhAgentActivityType type;
   gchar *wire_type;
   GhAgentActivityState state;
-  gchar *title, *harness, *item_id, *turn_id, *request_id, *content;
+  gchar *title, *harness, *item_id, *session_id, *turn_id, *request_id, *content;
   gint64 version, wire_seq, created_at;
   GhAgentActivityOptionalInt expires_at, mls_epoch, live_until;
   GhAgentActivityFields fields;
   GhAgentActivityOptionalInt cuts[GH_AGENT_ACTIVITY_N_CUTS];
+  gboolean peer_shortened; /* Marmot also defines cuts for fields not shown here */
 } GhAgentActivityEvent;
 
 /* Owned, sanitized plain-text snapshot. The placement scope for DM is the
@@ -84,7 +85,7 @@ typedef struct _GhAgentActivityEvent {
 typedef struct {
   GhAgentActivityType type;
   GhAgentActivityState state;
-  gchar *title, *fallback, *request_id, *turn_id, *anchor_id;
+  gchar *title, *fallback, *request_id, *turn_id, *anchor_id, *session_scope;
   gint64 created_at, wire_seq;
   gboolean provisional, outcome_unknown, peer_shortened;
   GhAgentActivityFields fields;
@@ -113,6 +114,8 @@ const gchar *gh_agent_activity_item_get_room_key(const GhAgentActivityItem *self
 const gchar *gh_agent_activity_item_get_author(const GhAgentActivityItem *self);
 const gchar *gh_agent_activity_item_get_root_id(const GhAgentActivityItem *self);
 const GhAgentActivityPresentation *gh_agent_activity_item_get_presentation(const GhAgentActivityItem *self);
+/* Owned same-second placement partition key, or NULL for unscoped items. */
+gchar *gh_agent_activity_item_dup_sequence_scope(const GhAgentActivityItem *self);
 /* Consumes @next (nullable). Emits notify::presentation only on semantic change. */
 void gh_agent_activity_item_replace_presentation(GhAgentActivityItem *self,
                                                   GhAgentActivityPresentation *next);
