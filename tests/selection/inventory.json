@@ -9500,6 +9500,23 @@
       "build_targets": ["test-groundhog-agent-activity-dm"],
       "runtime_inputs": ["gnome/groundhog/tests/app/fixtures/agent-activity/dm-wire.json"]
     },
+    "supported.groundhog.agent.activity.live": {
+      "nodes": ["execution.grotto", "execution.groundhog", "groundhog.dm", "groundhog.agent_activity_fixtures"],
+      "profiles": ["grotto.linux", "groundhog.linux", "groundhog.mdk011", "groundhog.mdk08"],
+      "kind": "ctest",
+      "cost": "ordinary",
+      "requirement": "blocking",
+      "expected_outcome": "pass",
+      "ctest_tests": {
+        "grotto.linux": ["groundhog-agent-activity-live"],
+        "groundhog.linux": ["groundhog-agent-activity-live"],
+        "groundhog.mdk011": ["groundhog-agent-activity-live"],
+        "groundhog.mdk08": ["groundhog-agent-activity-live"]
+      },
+      "build_targets": ["groundhog-test-schemas", "test-groundhog-agent-activity-live"],
+      "runtime_inputs": ["gnome/groundhog/tests/app/fixtures/agent-activity/dm-wire.json"],
+      "requires": ["private_bus"]
+    },
     "supported.groundhog.timeline.merge": {
       "nodes": ["execution.grotto", "execution.groundhog", "groundhog.conversations"],
       "profiles": ["grotto.linux", "groundhog.linux", "groundhog.mdk011", "groundhog.mdk08"],
@@ -23822,7 +23839,7 @@
         "gnome/groundhog/tests/app/fixtures/agent-activity/dm-wire.json",
         "gnome/groundhog/tests/app/agent-activity-fixture.h"
       ],
-      "rationale": "Frozen durable DM test vectors and loader; no production consumers."
+      "rationale": "Frozen durable and live DM test vectors and loader; no production consumers."
     },
     "groundhog.conversations": {
       "depends_on": [
@@ -28377,6 +28394,24 @@
       "nodes": ["groundhog.conversations"],
       "exact": "gnome/groundhog/src/app/gh-agent-activity-dm.h",
       "reason": "Authenticated durable DM parser and reducer interface."
+    },
+    {
+      "effect": "impact",
+      "nodes": ["groundhog.dm"],
+      "exact": "gnome/groundhog/src/app/gh-agent-live-inbox.c",
+      "reason": "Account-bound ephemeral reasoning subscription and presentation feed."
+    },
+    {
+      "effect": "impact",
+      "nodes": ["groundhog.dm"],
+      "exact": "gnome/groundhog/src/app/gh-agent-live-inbox.h",
+      "reason": "Live activity readiness and room feed interface."
+    },
+    {
+      "effect": "impact",
+      "nodes": ["groundhog.dm"],
+      "exact": "gnome/groundhog/tests/app/test_agent_activity_live.c",
+      "reason": "Live DM fixture, lifecycle and persistence contract."
     },
     {
       "effect": "impact",

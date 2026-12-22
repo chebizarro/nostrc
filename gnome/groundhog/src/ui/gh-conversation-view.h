@@ -287,6 +287,11 @@ void gh_conversation_view_set_picture_cache(GhConversationView *self, GObject *c
 /* The picture URL for a contact as the picture source gives it (checked by
  * the link policy), or NULL. Transfer full. */
 gchar *gh_conversation_view_dup_picture_uri_for(GhConversationView *self, const gchar *pubkey);
+/* The provider returns a full reference for the current NIP-17 room. */
+typedef GListModel *(*GhConversationLiveFeedFunc)(GObject *source, const gchar *room);
+void gh_conversation_view_set_live_feed_source(GhConversationView *self, GObject *source,
+                                               GhConversationLiveFeedFunc get_feed);
+
 void gh_conversation_view_set_picture_source(GhConversationView *self, GhPictureUriFunc func,
                                               GObject *source);
 gboolean gh_conversation_view_has_web_content(GhConversationView *self);

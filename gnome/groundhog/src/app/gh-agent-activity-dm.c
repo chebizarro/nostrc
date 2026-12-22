@@ -149,9 +149,9 @@ read_body(GhAgentActivityEvent *event, JsonObject *body)
   }
 }
 
-GhAgentActivityEvent *
-gh_agent_activity_dm_parse(const gchar *rumor_json, const gchar *author,
-                           const gchar *account, GError **error)
+static GhAgentActivityEvent *
+parse_dm(const gchar *rumor_json, const gchar *author,
+         const gchar *account, gboolean live, GError **error)
 {
   enum { V, STATE, TITLE, HARNESS, ITEM, SEQ, TURN, FIELDS, REQUEST, N_REQUIRED };
   static const gchar *const required[] = {
@@ -165,6 +165,8 @@ gh_agent_activity_dm_parse(const gchar *rumor_json, const gchar *author,
   g_autoptr(JsonParser) parser = json_parser_new();
   g_autoptr(JsonParser) fields_parser = json_parser_new();
   g_autoptr(GhAgentActivityEvent) event = g_new0(GhAgentActivityEvent, 1);
+  if (live)
+    event->type = GH_AGENT_ACTIVITY_REASONING; /* wipe even on parser failure */
   g_autoptr(GPtrArray) recipients = g_ptr_array_new();
   g_autoptr(GHashTable) seen_p = g_hash_table_new(g_str_hash, g_str_equal);
   GhAgentActivityDmError category = GH_AGENT_ACTIVITY_DM_ERROR_RUMOR;
@@ -184,7 +186,8 @@ gh_agent_activity_dm_parse(const gchar *rumor_json, const gchar *author,
     goto invalid;
   if (kind != ROOT_KIND && kind != REVISION_KIND)
     goto carrier;
-  if (!hex_id(author) || !hex_id(account) || g_strcmp0(author, sender))
+  if (!hex_id(author) || !hex_id(account) || g_strcmp0(author, sender) ||
+      (live && g_str_equal(author, account)))
     goto scope;
 
   JsonArray *tags = json_node_get_array(tags_node);
@@ -226,7 +229,13 @@ gh_agent_activity_dm_parse(const gchar *rumor_json, const gchar *author,
         goto invalid;
       event->cuts[field].present = TRUE;
     } else if (g_str_equal(name, "live_until")) {
-      goto carrier;
+      if (!live)
+        goto carrier;
+      if (n != 2 || event->live_until.present ||
+          !gh_agent_activity_decimal(value, &event->live_until.value) ||
+          event->live_until.value <= 0)
+        goto invalid;
+      event->live_until.present = TRUE;
     }
   }
   if (!recipients->len || (!g_str_equal(account, author) && !g_hash_table_contains(seen_p, account)))
@@ -243,31 +252,43 @@ gh_agent_activity_dm_parse(const gchar *rumor_json, const gchar *author,
     goto invalid;
 
   category = GH_AGENT_ACTIVITY_DM_ERROR_FIELDS;
-  reason = "Invalid durable activity fields";
+  reason = "Invalid DM activity fields";
   JsonObject *fields = parse_object(fields_parser, values[FIELDS]);
   if (!fields)
     goto invalid;
   const gchar *type = string_node(json_object_get_member(fields, "type"));
-  if (!g_strcmp0(type, "reasoning"))
+  gboolean reasoning = !g_strcmp0(type, "reasoning");
+  if (reasoning != live)
     goto carrier;
-  gint display_type = choice(type, types, G_N_ELEMENTS(types));
   JsonNode *body = json_object_get_member(fields, "body");
-  if (display_type < 0 || !body || !JSON_NODE_HOLDS_OBJECT(body) || !has_no_null(body))
+  if (!body || !JSON_NODE_HOLDS_OBJECT(body) || !has_no_null(body))
     goto invalid;
-  event->type = display_type;
-  if (!read_body(event, json_node_get_object(body)))
-    goto invalid;
+  if (live) {
+    if (!event->live_until.present || json_object_get_size(json_node_get_object(body)) ||
+        strlen(event->content) > 2048 ||
+        (state == GH_AGENT_ACTIVITY_DONE && (kind != REVISION_KIND || *event->content)))
+      goto invalid;
+  } else {
+    gint display_type = choice(type, types, G_N_ELEMENTS(types));
+    if (display_type < 0)
+      goto invalid;
+    event->type = display_type;
+    if (!read_body(event, json_node_get_object(body)))
+      goto invalid;
+  }
 
   event->backend = GH_AGENT_ACTIVITY_NIP17;
   event->event_id = g_strdup(id);
   event->root_id = g_strdup(root_id ? root_id : id);
   event->author = g_strdup(author);
   event->room_key = gh_message_room_key_for_roster(author, recipients, NULL);
-  event->raw_json = g_strdup(rumor_json);
+  if (!live)
+    event->raw_json = g_strdup(rumor_json);
   event->kind = kind;
   event->wire_type = g_strdup(type);
   event->state = state;
-  event->title = g_strdup(values[TITLE]);
+  if (!live)
+    event->title = g_strdup(values[TITLE]);
   event->harness = g_strdup(values[HARNESS]);
   event->item_id = g_strdup(values[ITEM]);
   event->turn_id = g_strdup(values[TURN]);
@@ -280,10 +301,24 @@ scope:
   goto invalid;
 carrier:
   category = GH_AGENT_ACTIVITY_DM_ERROR_CARRIER;
-  reason = "Not durable DM activity";
+  reason = "Activity type does not match the DM carrier";
 invalid:
   g_set_error_literal(error, GH_AGENT_ACTIVITY_DM_ERROR, category, reason);
   return NULL;
+}
+
+GhAgentActivityEvent *
+gh_agent_activity_dm_parse(const gchar *rumor_json, const gchar *author,
+                           const gchar *account, GError **error)
+{
+  return parse_dm(rumor_json, author, account, FALSE, error);
+}
+
+GhAgentActivityEvent *
+gh_agent_activity_dm_parse_live(const gchar *rumor_json, const gchar *author,
+                                const gchar *account, GError **error)
+{
+  return parse_dm(rumor_json, author, account, TRUE, error);
 }
 
 static gboolean

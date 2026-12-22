@@ -603,7 +603,8 @@ endif()
 # the executable links it through groundhog-conversation-ui (G11 block below).
 if (TARGET groundhog-account-relays AND TARGET groundhog-conversations)
   add_library(groundhog-dm-inbox STATIC src/app/gh-dm-inbox.c src/app/gh-nip17-inbox.c
-    src/app/gh-nip04-inbox.c)
+    src/app/gh-nip04-inbox.c src/app/gh-agent-live-inbox.c)
+  target_compile_definitions(groundhog-dm-inbox PRIVATE GH_NIP17_LIVE_UNWRAP=1)
   target_link_libraries(groundhog-dm-inbox PUBLIC groundhog-auth-policy groundhog-account-relays
                         groundhog-conversations)
   target_compile_options(groundhog-dm-inbox PRIVATE -Wall -Wextra -Werror)
@@ -4311,6 +4312,25 @@ if(TARGET groundhog-calls AND TARGET groundhog-conversation-ui)
   endif()
 endif()
 # --- end Calls UI ---
+
+if (BUILD_TESTING AND TARGET groundhog-dm-inbox AND TARGET groundhog-notifier)
+  add_executable(test-groundhog-agent-activity-live tests/app/test_agent_activity_live.c
+    tests/app/fake-gtk-notifications.c)
+  target_link_libraries(test-groundhog-agent-activity-live PRIVATE groundhog-dm-inbox
+    groundhog-store-conversations groundhog-notifier nostr_nip59_core nostrc-test-bus)
+  if (TARGET groundhog-calls)
+    target_link_libraries(test-groundhog-agent-activity-live PRIVATE groundhog-calls)
+    target_compile_definitions(test-groundhog-agent-activity-live PRIVATE GH_LIVE_TEST_CALLS=1)
+  endif()
+  target_compile_options(test-groundhog-agent-activity-live PRIVATE -Wall -Wextra -Werror)
+  target_compile_definitions(test-groundhog-agent-activity-live PRIVATE
+    GH_AGENT_ACTIVITY_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json")
+  groundhog_store_link_sqlcipher_first(test-groundhog-agent-activity-live)
+  add_dependencies(test-groundhog-agent-activity-live groundhog-test-schemas)
+  add_test(NAME groundhog-agent-activity-live COMMAND test-groundhog-agent-activity-live)
+  set_tests_properties(groundhog-agent-activity-live PROPERTIES TIMEOUT 60
+    ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals,fatal-warnings")
+endif()
 
 # --- test isolation (nostrc-ttvxv) ---
 # A test-key account once got a store under the developer's real

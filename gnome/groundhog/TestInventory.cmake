@@ -33,6 +33,9 @@ _gh_describe(groundhog-account-store test-groundhog-account-store groundhog.lega
 _gh_describe(groundhog-timeline-merge test-groundhog-timeline-merge groundhog.conversations)
 _gh_describe(groundhog-agent-activity-dm test-groundhog-agent-activity-dm groundhog.conversations
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json")
+_gh_describe(groundhog-agent-activity-live test-groundhog-agent-activity-live groundhog.dm
+  REQUIRES private_bus
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json")
 _gh_describe(groundhog-store-agent-activity test-groundhog-store-agent-activity groundhog.store
   INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json"
          "${CMAKE_CURRENT_SOURCE_DIR}/src/store/gh-store-schema.c")
