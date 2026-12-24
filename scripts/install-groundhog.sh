@@ -194,11 +194,21 @@ if [ "$use_flatpak" = 1 ]; then
 	files=$(pick "^org\.nostr\.Groundhog-.*-$rpm_arch\.flatpak\$")
 	want=1
 else
+	want=3
 	case $distro in
 	ubuntu24.04 | ubuntu26.04 | debian13)
 		kind=deb
 		# The package was named groundhog up to 0.14.0-alpha1.
 		files=$(pick "^(libgrotto-panels-0-0|grotto|groundhog|groundhog-messenger)_[^_]+[.~]${distro}_${deb_arch}\.deb\$")
+		# Keep an installed -dev package in lockstep with its runtime.
+		if [ "$(dpkg-query -W -f='${db:Status-Status}' libgrotto-panels-0-dev 2>/dev/null)" = installed ]; then
+			runtime=$(printf '%s\n' "$files" | grep '^libgrotto-panels-0-0_' || true)
+			dev=libgrotto-panels-0-dev_${runtime#libgrotto-panels-0-0_}
+			printf '%s\n' "$names" | grep -Fxq -- "$dev" ||
+				die "release $tag is missing the matching $dev; refusing to remove the installed development package"
+			files=$(printf '%s\n' "$files" "$dev")
+			want=4
+		fi
 		;;
 	fedora)
 		kind=rpm
@@ -210,7 +220,6 @@ else
 		;;
 	*) die "unknown --distro $distro (ubuntu24.04, ubuntu26.04, debian13, fedora or arch)" ;;
 	esac
-	want=3
 fi
 count=$(printf '%s\n' "$files" | grep -c . || true)
 [ "$count" = "$want" ] || die "release $tag has $count matching package(s) for ${distro:-flatpak} $rpm_arch, expected $want"

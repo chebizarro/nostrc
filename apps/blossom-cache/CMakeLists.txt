@@ -136,4 +136,14 @@ if(BUILD_TESTING)
   set_tests_properties(test-bc-blob-store PROPERTIES
     TIMEOUT 30
     LABELS "blossom-cache;blob-store;unit")
+
+  add_executable(test-bc-author-hints tests/test_author_hints.c src/bc-author-hints.c)
+  target_compile_features(test-bc-author-hints PRIVATE c_std_11)
+  target_include_directories(test-bc-author-hints PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test-bc-author-hints PRIVATE
+    PkgConfig::GLIB PkgConfig::SOUP3 PkgConfig::JSON_GLIB)
+  add_test(NAME test-bc-author-hints COMMAND test-bc-author-hints)
+  set_tests_properties(test-bc-author-hints PROPERTIES
+    TIMEOUT 15
+    LABELS "blossom-cache;author-hints")
 endif()
