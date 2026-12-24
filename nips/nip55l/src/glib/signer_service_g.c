@@ -162,9 +162,24 @@ static void gated_call(NostrSigner *o, GDBusMethodInvocation *inv, SignerOp op,
   gated_call_full(o, inv, op, a, b, selector, claimed, NULL, FALSE);
 }
 SignerApprovalService *signer_get_approval_service(void) { return approval_service; }
+/* Broadcast a Signer signal on every connection the skeleton is exported on,
+ * exactly as the generated class handlers behind nostr_signer_emit_*() do.
+ * Emitting directly avoids gdbus-codegen's signal marshaller, which calls its
+ * own typed class handler through a void * function type: undefined
+ * behaviour that clang -fsanitize=function aborts on (nostrc-axn12). */
+static void signer_broadcast(const gchar *signal, GVariant *params) {
+  GDBusInterfaceSkeleton *skeleton = G_DBUS_INTERFACE_SKELETON(signer_skel);
+  GList *connections = g_dbus_interface_skeleton_get_connections(skeleton);
+  g_variant_ref_sink(params);
+  for (GList *l = connections; l; l = l->next)
+    g_dbus_connection_emit_signal(l->data, NULL, g_dbus_interface_skeleton_get_object_path(skeleton),
+                                  "org.nostr.Signer", signal, params, NULL);
+  g_variant_unref(params);
+  g_list_free_full(connections, g_object_unref);
+}
 void signer_notify_identities_changed(void) {
   static guint64 revision = 0;
-  if (signer_skel) nostr_signer_emit_identities_changed(signer_skel, ++revision);
+  if (signer_skel) signer_broadcast("IdentitiesChanged", g_variant_new("(t)", ++revision));
 }
 SignerGateHandle *signer_gate_submit_full(const SignerCaller *who, const gchar *key, SignerGateOp op,
     const gchar *a, const gchar *b, const gchar *selector, const SignerGateContext *context,
@@ -206,14 +221,20 @@ static void on_approval_change(gpointer data, GVariant *info) {
   } else {
     gboolean announced = FALSE;
     g_variant_lookup(info, "approval_requested", "b", &announced);
-    if (announced) nostr_signer_emit_approval_completed(signer_skel, id, !strcmp(state, "SUCCEEDED"));
+    if (announced) signer_broadcast("ApprovalCompleted", g_variant_new("(sb)", id, !strcmp(state, "SUCCEEDED")));
   }
 }
 
+/* gdbus-codegen marshals every handle-* signal by calling its handler as
+ *   gboolean (*)(void *object, GDBusMethodInvocation *, <in args>..., void *user_data).
+ * Each handler below has exactly that type (gpointer object, trailing
+ * user_data): a call through a pointer to a different function type is
+ * undefined behaviour, which clang -fsanitize=function aborts on
+ * (nostrc-axn12). */
 /* Only gated client methods. Arguments are decoded once and sent
  * through gated_call_full, exactly as the generated direct handlers below. */
-static gboolean handle_call_with_context(NostrSigner *o, GDBusMethodInvocation *inv,
-    const gchar *method, GVariant *arguments, GVariant *context) {
+static gboolean handle_call_with_context(gpointer o, GDBusMethodInvocation *inv,
+    const gchar *method, GVariant *arguments, GVariant *context, gpointer user_data G_GNUC_UNUSED) {
   static const struct { const gchar *name, *signature; SignerOp op; } methods[] = {
     /* D-Bus cannot carry () inside v: no-input methods remain direct-only. */
     {"SignEvent", "(sss)", OP_SIGN_EVENT},
@@ -270,8 +291,8 @@ invalid:
  * only)}; context a{sv} may carry identity:s (selector; empty = default),
  * app_id:s (same meaning as the ForApp argument) and reason:s. The daemon
  * evaluates the set against existing grants and raises at most ONE review. */
-static gboolean handle_request_permissions(NostrSigner *o, GDBusMethodInvocation *inv,
-    GVariant *permissions, GVariant *context) {
+static gboolean handle_request_permissions(gpointer o, GDBusMethodInvocation *inv,
+    GVariant *permissions, GVariant *context, gpointer user_data G_GNUC_UNUSED) {
   const gchar *identity = "", *app_id = "", *reason = NULL;
   g_autofree gchar *canonical = NULL;
   g_autoptr(GString) csv = g_string_new(NULL);
@@ -359,16 +380,16 @@ static gboolean connection_alive(const gchar *key, gpointer data) {
       G_DBUS_CALL_FLAGS_NONE, 5000, NULL, NULL);
   gboolean alive = FALSE; if (reply) g_variant_get(reply, "(b)", &alive); return alive;
 }
-static gboolean handle_approve_flow_request(NostrSigner *o, GDBusMethodInvocation *inv,
-    const gchar *id, gboolean encrypt, gboolean seals, guint64 ttl) {
+static gboolean handle_approve_flow_request(gpointer o, GDBusMethodInvocation *inv,
+    const gchar *id, gboolean encrypt, gboolean seals, guint64 ttl, gpointer user_data G_GNUC_UNUSED) {
   (void)o;
   if (!require_approver(inv)) return TRUE;
   signer_approval_service_decide_flow(approval_service, id, encrypt, seals, ttl,
                                      approval_decided, g_object_ref(inv));
   return TRUE;
 }
-static gboolean handle_approve_request(NostrSigner *o, GDBusMethodInvocation *inv,
-    const gchar *id, gboolean decision, gboolean remember, guint64 ttl) {
+static gboolean handle_approve_request(gpointer o, GDBusMethodInvocation *inv,
+    const gchar *id, gboolean decision, gboolean remember, guint64 ttl, gpointer user_data G_GNUC_UNUSED) {
   (void)o;
   if (!require_approver(inv)) return TRUE;
   g_autoptr(GVariant) before = signer_approval_service_info(approval_service, id);
@@ -383,27 +404,27 @@ static gboolean handle_approve_request(NostrSigner *o, GDBusMethodInvocation *in
   signer_approval_service_decide(approval_service, id, decision, remember, ttl, approval_decided, g_object_ref(inv));
   return TRUE;
 }
-static gboolean handle_get_approval_info(NostrSigner *o, GDBusMethodInvocation *inv, const gchar *id) {
+static gboolean handle_get_approval_info(gpointer o, GDBusMethodInvocation *inv, const gchar *id, gpointer user_data G_GNUC_UNUSED) {
   if (!require_approver(inv)) return TRUE;
   g_autoptr(GVariant) info = signer_approval_service_info(approval_service, id);
   if (!info) g_dbus_method_invocation_return_dbus_error(inv, ORG_NOSTR_SIGNER_ERR_NOT_FOUND, "no such pending request");
   else nostr_signer_complete_get_approval_info(o, inv, info);
   return TRUE;
 }
-static gboolean handle_list_pending_requests(NostrSigner *o, GDBusMethodInvocation *inv) {
+static gboolean handle_list_pending_requests(gpointer o, GDBusMethodInvocation *inv, gpointer user_data G_GNUC_UNUSED) {
   if (!require_approver(inv)) return TRUE;
   g_autoptr(GVariant) pending = signer_approval_service_list_pending(approval_service);
   nostr_signer_complete_list_pending_requests(o, inv, pending); return TRUE;
 }
-static gboolean handle_list_grants(NostrSigner *o, GDBusMethodInvocation *inv) {
+static gboolean handle_list_grants(gpointer o, GDBusMethodInvocation *inv, gpointer user_data G_GNUC_UNUSED) {
   if (!require_approver(inv)) return TRUE;
   g_autoptr(GVariant) grants = signer_approval_service_list_grants(approval_service);
   if (!grants) g_dbus_method_invocation_return_dbus_error(inv, ORG_NOSTR_SIGNER_ERR_INTERNAL, "cannot load permissions");
   else nostr_signer_complete_list_grants(o, inv, grants);
   return TRUE;
 }
-static gboolean handle_revoke_grant(NostrSigner *o, GDBusMethodInvocation *inv,
-    const gchar *kind, const gchar *principal, const gchar *identity) {
+static gboolean handle_revoke_grant(gpointer o, GDBusMethodInvocation *inv,
+    const gchar *kind, const gchar *principal, const gchar *identity, gpointer user_data G_GNUC_UNUSED) {
   if (!require_approver(inv)) return TRUE;
     if (!kind || !*kind || !principal || !*principal || !identity || !*identity) {
     g_dbus_method_invocation_return_dbus_error(inv, ORG_NOSTR_SIGNER_ERR_INVALID_INPUT, "kind, principal and identity are required"); return TRUE;
@@ -436,7 +457,7 @@ static void on_name_owner_changed(GDBusConnection *conn, const gchar *sender_nam
 
 /* Opt the calling connection in to typed approval errors. Ungated: it
  * changes only which error name this caller's own failures carry. */
-static gboolean handle_enable_typed_approval_errors(NostrSigner *object, GDBusMethodInvocation *invocation)
+static gboolean handle_enable_typed_approval_errors(gpointer object, GDBusMethodInvocation *invocation, gpointer user_data G_GNUC_UNUSED)
 {
   const char *sender = g_dbus_method_invocation_get_sender(invocation);
   if (sender) {
@@ -449,27 +470,29 @@ static gboolean handle_enable_typed_approval_errors(NostrSigner *object, GDBusMe
 
 /* ========== Generated handler glue ========== */
 
-static gboolean handle_get_public_key(NostrSigner *o, GDBusMethodInvocation *inv)
+static gboolean handle_get_public_key(gpointer o, GDBusMethodInvocation *inv, gpointer user_data G_GNUC_UNUSED)
 { gated_call(o, inv, OP_GET_PUBLIC_KEY, NULL, NULL, "", ""); return TRUE; }
-static gboolean handle_get_public_key_for_app(NostrSigner *o, GDBusMethodInvocation *inv, const gchar *app_id)
+static gboolean handle_get_public_key_for_app(gpointer o, GDBusMethodInvocation *inv, const gchar *app_id, gpointer user_data G_GNUC_UNUSED)
 { gated_call(o, inv, OP_GET_PUBLIC_KEY, NULL, NULL, "", app_id); return TRUE; }
 
-static gboolean handle_get_relays(NostrSigner *o, GDBusMethodInvocation *inv)
+static gboolean handle_get_relays(gpointer o, GDBusMethodInvocation *inv, gpointer user_data G_GNUC_UNUSED)
 { gated_call(o, inv, OP_GET_RELAYS, NULL, NULL, "", ""); return TRUE; }
-static gboolean handle_get_relays_for_app(NostrSigner *o, GDBusMethodInvocation *inv, const gchar *app_id)
+static gboolean handle_get_relays_for_app(gpointer o, GDBusMethodInvocation *inv, const gchar *app_id, gpointer user_data G_GNUC_UNUSED)
 { gated_call(o, inv, OP_GET_RELAYS, NULL, NULL, "", app_id); return TRUE; }
 
-static gboolean handle_sign_event(NostrSigner *o, GDBusMethodInvocation *inv,
-                                  const gchar *eventJson, const gchar *identity, const gchar *app_id)
+static gboolean handle_sign_event(gpointer o, GDBusMethodInvocation *inv,
+                                  const gchar *eventJson, const gchar *identity, const gchar *app_id, gpointer user_data G_GNUC_UNUSED)
 { gated_call(o, inv, OP_SIGN_EVENT, eventJson, NULL, identity, app_id); return TRUE; }
 
 #define CRYPT_HANDLERS(name, OP)                                                            \
-  static gboolean handle_##name(NostrSigner *o, GDBusMethodInvocation *inv,                 \
-                                const gchar *text, const gchar *pubKey, const gchar *identity) \
+  static gboolean handle_##name(gpointer o, GDBusMethodInvocation *inv,                     \
+                                const gchar *text, const gchar *pubKey, const gchar *identity, \
+                                gpointer user_data G_GNUC_UNUSED)                           \
   { gated_call(o, inv, OP, text, pubKey, identity, ""); return TRUE; }                      \
-  static gboolean handle_##name##_for_app(NostrSigner *o, GDBusMethodInvocation *inv,       \
+  static gboolean handle_##name##_for_app(gpointer o, GDBusMethodInvocation *inv,           \
                                           const gchar *text, const gchar *pubKey,           \
-                                          const gchar *identity, const gchar *app_id)       \
+                                          const gchar *identity, const gchar *app_id,       \
+                                          gpointer user_data G_GNUC_UNUSED)                 \
   { gated_call(o, inv, OP, text, pubKey, identity, app_id); return TRUE; }
 CRYPT_HANDLERS(nip04_encrypt, OP_NIP04_ENCRYPT)
 CRYPT_HANDLERS(nip04_decrypt, OP_NIP04_DECRYPT)
@@ -479,16 +502,16 @@ CRYPT_HANDLERS(nip44_encrypt_b64, OP_NIP44_ENCRYPT_B64)
 CRYPT_HANDLERS(nip44_decrypt_b64, OP_NIP44_DECRYPT_B64)
 #undef CRYPT_HANDLERS
 
-static gboolean handle_decrypt_zap_event(NostrSigner *o, GDBusMethodInvocation *inv,
-                                         const gchar *eventJson, const gchar *identity)
+static gboolean handle_decrypt_zap_event(gpointer o, GDBusMethodInvocation *inv,
+                                         const gchar *eventJson, const gchar *identity, gpointer user_data G_GNUC_UNUSED)
 { gated_call(o, inv, OP_DECRYPT_ZAP, eventJson, NULL, identity, ""); return TRUE; }
-static gboolean handle_decrypt_zap_event_for_app(NostrSigner *o, GDBusMethodInvocation *inv,
+static gboolean handle_decrypt_zap_event_for_app(gpointer o, GDBusMethodInvocation *inv,
                                                  const gchar *eventJson, const gchar *identity,
-                                                 const gchar *app_id)
+                                                 const gchar *app_id, gpointer user_data G_GNUC_UNUSED)
 { gated_call(o, inv, OP_DECRYPT_ZAP, eventJson, NULL, identity, app_id); return TRUE; }
 
-static gboolean handle_store_key(NostrSigner *object, GDBusMethodInvocation *invocation,
-                                  const gchar *key, const gchar *identity)
+static gboolean handle_store_key(gpointer object, GDBusMethodInvocation *invocation,
+                                  const gchar *key, const gchar *identity, gpointer user_data G_GNUC_UNUSED)
 {
   (void)object;
   const gchar *sender = g_dbus_method_invocation_get_sender(invocation);
@@ -570,8 +593,8 @@ static gboolean handle_store_key(NostrSigner *object, GDBusMethodInvocation *inv
   return TRUE;
 }
 
-static gboolean handle_clear_key(NostrSigner *object, GDBusMethodInvocation *invocation,
-                                 const gchar *identity)
+static gboolean handle_clear_key(gpointer object, GDBusMethodInvocation *invocation,
+                                 const gchar *identity, gpointer user_data G_GNUC_UNUSED)
 {
   (void)object;
   const gchar *sender = g_dbus_method_invocation_get_sender(invocation);
@@ -629,10 +652,10 @@ static void start_keyring_migration(void) {
  *   out: ok, npub
  * passphrase, recovery_hint, label and use_hardware_key are reserved.
  * ------------------------------------------------------------------------- */
-static gboolean handle_create_profile(NostrSigner *object, GDBusMethodInvocation *invocation,
+static gboolean handle_create_profile(gpointer object, GDBusMethodInvocation *invocation,
                                        const gchar *display_name, const gchar *passphrase,
                                        const gchar *recovery_hint, const gchar *label,
-                                       gboolean use_hardware_key)
+                                       gboolean use_hardware_key, gpointer user_data G_GNUC_UNUSED)
 {
   (void)passphrase; (void)recovery_hint; (void)label; (void)use_hardware_key;
   const gchar *sender = g_dbus_method_invocation_get_sender(invocation);
@@ -660,7 +683,7 @@ static gboolean handle_create_profile(NostrSigner *object, GDBusMethodInvocation
  * Signature: () -> (as). Error.Internal when they cannot be listed: an empty
  * array would claim the signer holds none (nostrc-sjyl3).
  * ------------------------------------------------------------------------- */
-static gboolean handle_list_identities(NostrSigner *object, GDBusMethodInvocation *invocation)
+static gboolean handle_list_identities(gpointer object, GDBusMethodInvocation *invocation, gpointer user_data G_GNUC_UNUSED)
 {
   char **npubs = NULL;
   int count = 0;

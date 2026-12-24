@@ -2958,6 +2958,13 @@ static void nip46_event_middleware(NostrIncomingEvent *incoming) {
     if (incoming) { nostr_event_free(incoming->event); incoming->event = NULL; }
 }
 
+/* NostrRelayDestroyNotify for the session reference each relay callback
+ * holds. libnostr calls it as void (*)(void *); calling the typed unref
+ * through that pointer is undefined (clang -fsanitize=function, nostrc-axn12). */
+static void nip46_session_unref_notify(void *session) {
+    nostr_nip46_session_unref((NostrNip46Session *)session);
+}
+
 static void bunker_relay_notify(NostrRelay *relay, const char *state, const char *reason, void *data) {
     NostrNip46Session *s = data;
     if (reason && !strncmp(reason, "auth-required:", 14)) state = "AUTH";
@@ -3049,9 +3056,9 @@ int nostr_nip46_bunker_listen(NostrNip46Session *s, const char *const *relays, s
         if (!nostr_simple_pool_set_recovery_window(s->pool, 600)) return -1;
         for (size_t i = 0; i < s->pool->relay_count; i++) {
             nostr_relay_set_state_callback_full(s->pool->relays[i], bunker_relay_state,
-                nostr_nip46_session_ref(s), (NostrRelayDestroyNotify)nostr_nip46_session_unref);
+                nostr_nip46_session_ref(s), nip46_session_unref_notify);
             nostr_relay_set_auth_callback_full(s->pool->relays[i], bunker_relay_auth,
-                nostr_nip46_session_ref(s), (NostrRelayDestroyNotify)nostr_nip46_session_unref);
+                nostr_nip46_session_ref(s), nip46_session_unref_notify);
         }
     }
 
@@ -3144,9 +3151,9 @@ int nostr_nip46_bunker_reconfigure_relays(NostrNip46Session *s, const char *cons
             NostrRelay *r = s->pool->relays[j];
             if (strcmp(nostr_relay_get_url_const(r), copy[i])) continue;
             nostr_relay_set_state_callback_full(r, bunker_relay_state,
-                nostr_nip46_session_ref(s), (NostrRelayDestroyNotify)nostr_nip46_session_unref);
+                nostr_nip46_session_ref(s), nip46_session_unref_notify);
             nostr_relay_set_auth_callback_full(r, bunker_relay_auth,
-                nostr_nip46_session_ref(s), (NostrRelayDestroyNotify)nostr_nip46_session_unref);
+                nostr_nip46_session_ref(s), nip46_session_unref_notify);
         }
         pthread_mutex_unlock(&s->pool->pool_mutex);
     }
