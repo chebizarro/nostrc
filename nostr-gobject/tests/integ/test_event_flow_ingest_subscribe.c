@@ -198,7 +198,14 @@ test_unsubscribe_stops_delivery(void)
     teardown();
 }
 
-/* ── Test: Note counts API works (metadata) ───────────────────────── */
+/* ── Test: Note counts written through the store read back intact ─── */
+/* storage_ndb_write_note_counts hands its heap meta buffer to the nostrdb
+ * writer thread, which writes it and frees it once (nostrc-tqltb,
+ * nostrc-364y9: a stale vendor patch freed it twice on every write).
+ * Shutting the NDB down joins the writer after it drains its FIFO inbox, so
+ * the write is committed and its buffer released before the reopen, with no
+ * timing guess. A double free aborts at the shutdown; a buffer released
+ * before the writer used it fails the read-back. */
 static void
 test_note_counts_read_write(void)
 {
@@ -207,7 +214,6 @@ test_note_counts_read_write(void)
     g_autoptr(GNostrNdbStore) store = gnostr_ndb_store_new();
     const char *test_id = "abcd000000000000000000000000000000000000000000000000000000000001";
 
-    /* Write counts */
     GNostrNoteCounts counts = {
         .total_reactions = 42,
         .direct_replies = 5,
@@ -216,12 +222,22 @@ test_note_counts_read_write(void)
         .quotes = 1,
     };
 
-    gboolean wrote = gnostr_store_write_note_counts(GNOSTR_STORE(store), test_id, &counts);
-    
-    /* Note counts read path has a bug - write succeeds but read fails.
-     * Mark incomplete until the read implementation is fixed. */
-    g_test_incomplete("Note counts read path needs fix — see audit F15");
-    (void)wrote;
+    g_assert_true(gnostr_store_write_note_counts(GNOSTR_STORE(store), test_id, &counts));
+
+    storage_ndb_shutdown();
+    g_autoptr(GError) error = NULL;
+    g_assert_cmpint(storage_ndb_init(gn_test_ndb_get_dir(test_ndb),
+                                     "{\"mapsize\": 67108864, \"ingester_threads\": 1}",
+                                     &error), ==, 1);
+    g_assert_no_error(error);
+
+    GNostrNoteCounts read = { 0 };
+    g_assert_true(gnostr_store_get_note_counts(GNOSTR_STORE(store), test_id, &read));
+    g_assert_cmpuint(read.total_reactions, ==, counts.total_reactions);
+    g_assert_cmpuint(read.direct_replies, ==, counts.direct_replies);
+    g_assert_cmpuint(read.thread_replies, ==, counts.thread_replies);
+    g_assert_cmpuint(read.reposts, ==, counts.reposts);
+    g_assert_cmpuint(read.quotes, ==, counts.quotes);
 
     teardown();
 }
