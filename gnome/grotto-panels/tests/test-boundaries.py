@@ -238,6 +238,8 @@ imports.update('''g_app_info_monitor_get g_find_program_in_path g_list_sort g_on
  g_str_has_prefix g_str_has_suffix g_strndup g_themed_icon_new strchr strcspn memcmp
  adw_entry_row_add_prefix gtk_image_get_type gtk_image_new gtk_image_new_from_gicon
  gtk_image_set_from_gicon gtk_widget_set_hexpand'''.split())
+# Clang lowers memcmp() equality tests to bcmp(); same comparison, no new capability.
+imports.add('bcmp')
 
 # Host-provided shareable connection URI display: scoped clipboard ownership and
 # optional host signal discovery only. No IPC, key-store or policy imports.
