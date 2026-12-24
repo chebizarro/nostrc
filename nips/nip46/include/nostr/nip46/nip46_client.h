@@ -341,7 +341,8 @@ typedef struct {
 } NostrNip46IdentityDiagnostic;
 
 /* Same ownership and identity verification as get_public_key_rpc_opts.
- * Initializes diagnostic on every call; no allocations for the diagnostic. */
+ * Initializes diagnostic on every call; no allocations for the diagnostic.
+ * Relay entries and signer_error are populated only for relay transport. */
 NOSTR_NIP46_API int nostr_nip46_client_get_public_key_rpc_diagnostic(
     NostrNip46Session *, const NostrNip46RequestOptions *, char **out_user_pubkey_hex,
     NostrNip46IdentityDiagnostic *);

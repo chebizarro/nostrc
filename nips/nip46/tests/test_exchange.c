@@ -361,6 +361,19 @@ int main(void) {
     assert(!nostr_nip46_client_connect_rpc(client, NULL, "ignored", &result) && !strcmp(result, "pair+token"));
     free(result);
 
+    /* The diagnostic API still uses the attached exchange, without
+     * manufacturing relay outcomes for the unrelayed identity request. */
+    NostrNip46IdentityDiagnostic diagnostic;
+    char identity_reply[67];
+    snprintf(identity_reply, sizeof(identity_reply), "\"%s\"", r.signer);
+    r.reply = identity_reply;
+    assert(!nostr_nip46_client_get_public_key_rpc_diagnostic(client, NULL, &result, &diagnostic));
+    assert(!strcmp(result, r.signer));
+    assert(diagnostic.outcome == NOSTR_NIP46_IDENTITY_OK && !diagnostic.relay_count &&
+           !diagnostic.relays_truncated && !diagnostic.signer_error[0]);
+    free(result);
+    r.reply = "\"pair+token\"";
+
     int calls = r.calls;
     char *huge = malloc(65537);
     assert(huge);

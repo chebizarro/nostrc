@@ -2269,6 +2269,11 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
         return exchange_event(s, req_ev, req_id, opts, method,
                               n_params >= 2 ? params[1] : NULL, out_err);
 
+    /* Use the pending request's absolute deadline for publish and reply. */
+    const int64_t deadline_ms = pr->deadline_us
+        ? pr->deadline_us / 1000
+        : pr->submit_time_us / 1000 + pr->timeout_ms;
+
     /* nostrc-3l6f: Publish request via persistent pool to all connected relays.
      * nostrc-koso: track per-relay publish state and keep the event alive —
      * relays still connecting get a late publish during the response wait
@@ -2292,7 +2297,7 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
     int unconfirmed = 0;
     int nacked = 0;      /* permanently rejected by the relay */
     char *reject_reason = NULL;
-    for (size_t i = 0; i < pool_relay_count && nip46_now_ms() < deadline_us / 1000; i++) {
+    for (size_t i = 0; i < pool_relay_count && nip46_now_ms() < deadline_ms; i++) {
         NostrRelay *relay = s->client_pool->relays[i];
         if (relay && nostr_relay_is_established(relay)) {
             int prc = nip46_publish_rpc_event(relay, req_ev, method, req_id, &reject_reason, diagnostic, i);
@@ -2326,11 +2331,6 @@ static char *nip46_rpc_call_impl(NostrNip46Session *s, const char *method,
     response_cases[0].recv_buf = &recv_buf;
 
     GoSelectResult response_sel = { .selected_case = -1, .ok = false };
-    /* C2: absolute deadline covers the whole wait phase; deadline_us is
-     * either supplied via opts or the session default. */
-    int64_t deadline_ms = pr->deadline_us
-        ? pr->deadline_us / 1000
-        : pr->submit_time_us / 1000 + pr->timeout_ms;
     int cancelled_by_handle = 0;
     while (nip46_now_ms() < deadline_ms) {
         /* C2: interrupt the wait as soon as the caller cancels. */
