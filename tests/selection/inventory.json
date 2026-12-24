@@ -18050,28 +18050,36 @@
       "expected_outcome": "pass",
       "ctest_tests": {
         "grotto.linux": [
+          "test-bc-author-hints",
           "test-bc-blob-store"
         ],
         "core.linux": [
+          "test-bc-author-hints",
           "test-bc-blob-store"
         ],
         "core.linux.asan": [
+          "test-bc-author-hints",
           "test-bc-blob-store"
         ],
         "grotto.linux.asan_ubsan": [
+          "test-bc-author-hints",
           "test-bc-blob-store"
         ],
         "groundhog.linux": [
+          "test-bc-author-hints",
           "test-bc-blob-store"
         ],
         "groundhog.mdk08": [
+          "test-bc-author-hints",
           "test-bc-blob-store"
         ],
         "groundhog.mdk011": [
+          "test-bc-author-hints",
           "test-bc-blob-store"
         ]
       },
       "build_targets": [
+        "test-bc-author-hints",
         "test-bc-blob-store"
       ],
       "runtime_inputs": []
@@ -35846,6 +35854,7 @@
         "signer/ui",
         "signer/ui-accessibility",
         "signer/ui-layout",
+        "test-bc-author-hints",
         "test-bc-blob-store",
         "test-bud02-auth",
         "test-hanami-blossom-batch",
@@ -36307,6 +36316,7 @@
         "signer/ui",
         "signer/ui-accessibility",
         "signer/ui-layout",
+        "test-bc-author-hints",
         "test-bc-blob-store",
         "test-bud02-auth",
         "test-hanami-blossom-batch",
@@ -36769,6 +36779,7 @@
         "signer/ui",
         "signer/ui-accessibility",
         "signer/ui-layout",
+        "test-bc-author-hints",
         "test-bc-blob-store",
         "test-bud02-auth",
         "test-hanami-blossom-batch",

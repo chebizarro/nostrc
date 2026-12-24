@@ -187,8 +187,17 @@ query_relay_for_blossom_servers(const gchar *relay_url, const gchar *pubkey_hex)
     return NULL;
   }
 
+  /* libsoup 3.4 can send an empty request target for a pathless URL. */
+  const gchar *path = g_uri_get_path(uri);
+  g_autoptr(GUri) target = path && *path ? g_uri_ref(uri)
+    : soup_uri_copy(uri, SOUP_URI_PATH, "/", SOUP_URI_NONE);
+
   /* Open WebSocket connection asynchronously, then block until done */
-  g_autoptr(SoupMessage) ws_msg = soup_message_new_from_uri("GET", uri);
+  g_autoptr(SoupMessage) ws_msg = target ? soup_message_new_from_uri("GET", target) : NULL;
+  if (ws_msg == NULL) {
+    g_main_context_pop_thread_default(ctx);
+    return NULL;
+  }
 
   WsConnectCtx conn_ctx = { .ws = NULL, .loop = NULL, .error = NULL };
   conn_ctx.loop = g_main_loop_new(ctx, FALSE);
