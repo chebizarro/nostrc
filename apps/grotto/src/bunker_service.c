@@ -554,6 +554,9 @@ static void request_received(GNostrNip46Bunker *bunker, NostrNip46BunkerRequest 
 static void relay_state(GNostrNip46Bunker *bunker, const gchar *relay, const gchar *state, gpointer data) {
   (void)bunker; BunkerService *s = data;
   if (!contains(s->relays, relay)) return;
+  /* A reply can be rejected even while the inbound subscription is healthy.
+   * The publication completion still reports failure to any pairing waiter. */
+  if (!g_strcmp0(state, "REJECTED")) return;
   const gchar *public_states[] = {"EOSE", "CLOSED", "AUTH", "OFFLINE", "STARTING", NULL};
   if (!state || !g_strv_contains(public_states, state)) state = "OFFLINE";
   g_hash_table_replace(s->relay_states, g_strdup(relay), g_strdup(state));

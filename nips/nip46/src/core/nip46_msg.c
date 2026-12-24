@@ -1,4 +1,4 @@
-#include "nostr/nip46/nip46_msg.h"
+#include "nip46_msg_internal.h"
 #include <jansson.h>
 #include <secure_buf.h>
 #include <openssl/rand.h>
@@ -116,7 +116,7 @@ fail:
     return NULL;
 }
 
-int nostr_nip46_request_parse(const char *text, NostrNip46Request *out) {
+static int request_parse(const char *text, NostrNip46Request *out, int deferred) {
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
     json_t *root = load_object(text);
@@ -124,31 +124,57 @@ int nostr_nip46_request_parse(const char *text, NostrNip46Request *out) {
     json_t *id = json_object_get(root, "id");
     json_t *method = json_object_get(root, "method");
     json_t *params = json_object_get(root, "params");
-    if (!c_string_safe(id, ID_MAX, 1) ||
-        !c_string_safe(method, METHOD_MAX, 1) || !json_is_array(params) ||
-        json_array_size(params) > PARAM_MAX) goto fail;
+    if (!c_string_safe(id, deferred ? 128 : ID_MAX, 1)) goto fail;
+    /* A response is not a malformed request. Do not answer it with another response. */
+    if (deferred && !c_string_safe(method, 64, 1) &&
+        (json_object_get(root, "result") || json_object_get(root, "error"))) goto fail;
     out->id = strdup(json_string_value(id));
-    out->method = strdup(json_string_value(method));
+    if (!out->id) goto fail;
+    if (!c_string_safe(method, deferred ? 64 : METHOD_MAX, 1)) goto malformed;
+    const char *name = json_string_value(method);
+    /* Some clients send explicit null for these parameterless methods. */
+    int empty = deferred && json_is_null(params) &&
+        (!strcmp(name, "get_public_key") || !strcmp(name, "get_relays") || !strcmp(name, "ping"));
+    if ((!empty && !json_is_array(params)) ||
+        json_array_size(params) > (deferred ? 16 : PARAM_MAX)) goto malformed;
+    out->method = strdup(name);
     out->n_params = json_array_size(params);
-    if (!out->id || !out->method) goto fail;
+    if (!out->method) goto fail;
     if (out->n_params) {
         out->params = calloc(out->n_params, sizeof(*out->params));
         if (!out->params) goto fail;
     }
     for (size_t i = 0; i < out->n_params; i++) {
         json_t *item = json_array_get(params, i);
-        if (json_is_string(item) && !c_string_safe(item, MESSAGE_MAX, 0))
-            goto fail;
+        if ((deferred || json_is_string(item)) && !c_string_safe(item, MESSAGE_MAX, 0))
+            goto malformed;
         out->params[i] = json_is_string(item)
             ? strdup(json_string_value(item)) : dump_compact(item);
         if (!out->params[i]) goto fail;
     }
     secure_json_decref(root);
     return 0;
+malformed:
+    if (deferred) {
+        char *reply_id = out->id;
+        out->id = NULL;
+        nostr_nip46_request_free(out);
+        out->id = reply_id;
+        secure_json_decref(root);
+        return 1;
+    }
 fail:
     secure_json_decref(root);
     nostr_nip46_request_free(out);
     return -1;
+}
+
+int nostr_nip46_request_parse(const char *text, NostrNip46Request *out) {
+    return request_parse(text, out, 0);
+}
+
+int nip46_request_parse_deferred(const char *text, NostrNip46Request *out) {
+    return request_parse(text, out, 1);
 }
 
 void nostr_nip46_request_free(NostrNip46Request *req) {

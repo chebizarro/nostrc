@@ -73,7 +73,7 @@
           };
           grotto = pkgs.stdenv.mkDerivation {
             pname = "grotto";
-            version = "0.1.3-alpha1";
+            version = "0.1.4-alpha1";
             src = ./.;
             nativeBuildInputs = desktopNativeBuildInputs;
             buildInputs = desktopBuildInputs;

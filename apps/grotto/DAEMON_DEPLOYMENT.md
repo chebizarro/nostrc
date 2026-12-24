@@ -89,8 +89,8 @@ Tor/onion routing is not supported. Direct connections expose IP/timing and
 transport-key linkage to the selected relays. Runtime states are DISABLED,
 STARTING, LISTENING (EOSE on every configured relay), DEGRADED (some usable),
 OFFLINE, STOPPING or ERROR. Desired enabled state and websocket-send success are
-not readiness. CLOSED, AUTH and rejected response publication remove readiness;
-AUTH is not automatically signed. A client-URI pairing stays pending-ack until
+not readiness. CLOSED, AUTH and transport loss remove readiness; an `OK false`
+for a reply does not invalidate a healthy subscription. AUTH is not automatically signed. A client-URI pairing stays pending-ack until
 its encrypted acknowledgement receives `OK true`; failed delivery is not admission.
 
 ### Explicit network drop-in

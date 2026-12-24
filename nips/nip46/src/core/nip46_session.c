@@ -1,7 +1,7 @@
 #include "nostr/nip46/nip46_types.h"
 #include "nostr/nip46/nip46_client.h"
 #include "nostr/nip46/nip46_bunker.h"
-#include "nostr/nip46/nip46_msg.h"
+#include "nip46_msg_internal.h"
 #include "nostr/nip04.h"
 #include "nostr/nip44/nip44.h"
 #include "nostr-keys.h"
@@ -3476,27 +3476,22 @@ static int bunker_dispatch_deferred(NostrNip46Session *s, const char *client, co
     NostrNip46BunkerRequest *r = calloc(1, sizeof(*r));
     if (!r) { secure_wipe(plain, strlen(plain)); free(plain); return -1; }
     r->refs = 1;
-    int rc = nostr_nip46_request_parse(plain, &r->rpc);
-    /* The legacy parser accepts object parameters for older consumers. The
-     * request-aware wire boundary accepts only NIP-46 string parameters. */
-    json_t *root = rc ? NULL : json_loads(plain, JSON_REJECT_DUPLICATES, NULL);
-    json_t *params = root ? json_object_get(root, "params") : NULL;
-    bool valid_params = json_is_array(params);
-    for (size_t i = 0; valid_params && i < json_array_size(params); i++)
-        valid_params = json_is_string(json_array_get(params, i));
-    json_decref(root);
+    int rc = nip46_request_parse_deferred(plain, &r->rpc);
     secure_wipe(plain, strlen(plain)); free(plain);
-    if (rc || !r->rpc.id || !r->rpc.method || strlen(r->rpc.id) > 128 || strlen(r->rpc.method) > 64 || r->rpc.n_params > 16) {
+    if (rc < 0) {
         nostr_nip46_request_free(&r->rpc); free(r); return -1;
     }
     r->session = nostr_nip46_session_ref(s); r->generation = s->bunker_generation;
     r->client = strdup(client); r->event_id = event_id ? strdup(event_id) : NULL;
     r->created_at = created_at; r->relay = relay ? strdup(relay) : NULL;
-    if (!r->client || (event_id && !r->event_id)) { nostr_nip46_bunker_request_unref(r); return -1; }
-    if (valid_params) s->request_handler(r, s->request_handler_data);
-    else nostr_nip46_bunker_request_complete(r, NULL, "invalid_params");
+    if (!r->client || (event_id && !r->event_id) || (relay && !r->relay)) {
+        nostr_nip46_bunker_request_unref(r);
+        return -1;
+    }
+    if (!rc) s->request_handler(r, s->request_handler_data);
+    else rc = nostr_nip46_bunker_request_complete(r, NULL, "invalid_params");
     nostr_nip46_bunker_request_unref(r);
-    return 1; /* deferred; never enter the legacy ACL/crypto dispatcher */
+    return rc < 0 ? -1 : 1; /* never enter the legacy ACL/crypto dispatcher */
 }
 
 int nostr_nip46_bunker_reply(NostrNip46Session *s, const NostrNip46Request *req, const char *result_or_json, const char *error_or_null) {
