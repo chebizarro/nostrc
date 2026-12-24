@@ -1443,7 +1443,9 @@ int main(int argc, char **argv)
     secure_wipe(f.client_sk, strlen(f.client_sk)); free(f.client_sk); free(f.client_pk);
     secure_wipe(f.second_sk, strlen(f.second_sk)); free(f.second_sk); free(f.second_pk);
     secure_wipe(f.peer_sk, strlen(f.peer_sk)); free(f.peer_sk); free(f.peer_pk);
-    secure_wipe(f.transport_sk, strlen(f.transport_sk)); free(f.transport_sk); free(f.transport_pk);
+    /* Captured only once the daemon reports ready; absent when startup failed. */
+    if (f.transport_sk) secure_wipe(f.transport_sk, strlen(f.transport_sk));
+    g_free(f.transport_sk); free(f.transport_pk);
     g_unsetenv("NOSTR_SIGNER_TEST_TRANSPORT_BACKEND");
     g_unsetenv("NOSTR_SIGNER_TEST_APPROVERS"); g_unsetenv("GROTTO_TEST_PAIRING_TTL_MS");
     g_unsetenv("NOSTR_SIGNER_SECKEY_HEX");

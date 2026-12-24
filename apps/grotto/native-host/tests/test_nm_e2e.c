@@ -145,10 +145,13 @@ static const gchar *reply_id(JsonNode *n) {
 static JsonNode *result_of(JsonNode *n) {
   JsonObject *o = json_node_get_object(n);
   if (!json_object_has_member(o, "result")) {
-    g_autoptr(JsonGenerator) g = json_generator_new();
+    /* exit() skips g_auto cleanup: release before leaving (LSan). */
+    JsonGenerator *g = json_generator_new();
     json_generator_set_root(g, n);
-    g_autofree gchar *s = json_generator_to_data(g, NULL);
+    gchar *s = json_generator_to_data(g, NULL);
     g_printerr("expected result, got %s\n", s);
+    g_free(s);
+    g_object_unref(g);
     exit(1);
   }
   return json_object_get_member(o, "result");
