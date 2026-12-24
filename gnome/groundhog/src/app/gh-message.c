@@ -136,6 +136,29 @@ invalid(GError **error, const gchar *reason)
   return FALSE;
 }
 
+gchar *
+gh_message_room_key_for_roster(const gchar *author, const GPtrArray *recipients,
+                               GStrv *out_participants)
+{
+  g_autoptr(GPtrArray) members = g_ptr_array_new();
+  g_ptr_array_add(members, (gpointer)author);
+  for (guint i = 0; i < recipients->len; i++)
+    if (!g_str_equal(g_ptr_array_index(recipients, i), author))
+      g_ptr_array_add(members, g_ptr_array_index(recipients, i));
+  g_ptr_array_sort(members, compare_strings);
+  g_auto(GStrv) participants = g_new0(gchar *, members->len + 1);
+  guint n = 0;
+  for (guint i = 0; i < members->len; i++) {
+    const gchar *member = g_ptr_array_index(members, i);
+    if (!n || !g_str_equal(participants[n - 1], member))
+      participants[n++] = g_strdup(member);
+  }
+  gchar *key = g_strjoinv(",", participants);
+  if (out_participants)
+    *out_participants = g_steal_pointer(&participants);
+  return key;
+}
+
 /* Collects p recipients (unique, tag order) and the first subject tag. */
 static gboolean
 read_tags(GhMessage *self, const NostrEvent *rumor, GError **error)
@@ -180,17 +203,7 @@ read_tags(GhMessage *self, const NostrEvent *rumor, GError **error)
   if (recipients->len == 0)
     return invalid(error, "no recipient");
 
-  /* Room members: author plus recipients, sorted and unique. */
-  g_autoptr(GPtrArray) members = g_ptr_array_new();
-  g_ptr_array_add(members, self->sender);
-  for (guint i = 0; i < recipients->len; i++)
-    if (!g_str_equal(g_ptr_array_index(recipients, i), self->sender))
-      g_ptr_array_add(members, g_ptr_array_index(recipients, i));
-  g_ptr_array_sort(members, compare_strings);
-  self->participants = g_new0(gchar *, members->len + 1);
-  for (guint i = 0; i < members->len; i++)
-    self->participants[i] = g_strdup(g_ptr_array_index(members, i));
-  self->room_id = g_strjoinv(",", self->participants);
+  self->room_id = gh_message_room_key_for_roster(self->sender, recipients, &self->participants);
   g_ptr_array_add(recipients, NULL);
   self->recipients = (GStrv)g_ptr_array_free(g_steal_pointer(&recipients), FALSE);
   return TRUE;
@@ -1037,6 +1050,7 @@ gh_message_new_from_mls(const gchar *account_pubkey, const gchar *group_id_hex,
            nostr_event_get_kind(event) != GH_MESSAGE_MLS_KIND &&
            nostr_event_get_kind(event) != GH_MESSAGE_MLS_POLL_KIND &&
            nostr_event_get_kind(event) != GH_MESSAGE_MLS_POLL_VOTE_KIND &&
+           nostr_event_get_kind(event) != 1009 && /* classified by the MLS receive path */
            !gh_agent_event_is_kind(nostr_event_get_kind(event)))
     reason = "unsupported inner event kind";
   else if (!reason && nostr_event_get_created_at(event) <= 0)

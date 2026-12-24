@@ -3,6 +3,7 @@
 
 #include <adwaita.h>
 #include "gh-conversation.h"
+#include "gh-agent-activity.h"
 #include "gh-delivery-indicator.h"
 
 #include "gh-web-content.h"
@@ -24,6 +25,7 @@ typedef struct _GhMessageRow GhMessageRow;
 #define GH_TYPE_TIMELINE_ITEM (gh_timeline_item_get_type())
 G_DECLARE_FINAL_TYPE(GhTimelineItem, gh_timeline_item, GH, TIMELINE_ITEM, GObject)
 
+GhAgentActivityItem *gh_timeline_item_get_activity(GhTimelineItem *self);
 GhMessage *gh_timeline_item_get_message(GhTimelineItem *self);
 gboolean gh_timeline_item_get_run_start(GhTimelineItem *self);
 gboolean gh_timeline_item_get_run_end(GhTimelineItem *self);
@@ -285,6 +287,11 @@ void gh_conversation_view_set_picture_cache(GhConversationView *self, GObject *c
 /* The picture URL for a contact as the picture source gives it (checked by
  * the link policy), or NULL. Transfer full. */
 gchar *gh_conversation_view_dup_picture_uri_for(GhConversationView *self, const gchar *pubkey);
+/* The provider returns a full reference for the current NIP-17 room. */
+typedef GListModel *(*GhConversationLiveFeedFunc)(GObject *source, const gchar *room);
+void gh_conversation_view_set_live_feed_source(GhConversationView *self, GObject *source,
+                                               GhConversationLiveFeedFunc get_feed);
+
 void gh_conversation_view_set_picture_source(GhConversationView *self, GhPictureUriFunc func,
                                               GObject *source);
 gboolean gh_conversation_view_has_web_content(GhConversationView *self);

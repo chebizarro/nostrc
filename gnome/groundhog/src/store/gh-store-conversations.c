@@ -1,5 +1,7 @@
 #include "gh-store-conversations.h"
 #include "gh-store-drafts.h"
+#include "gh-store-agent-activity.h"
+#include "gh-agent-activity-dm.h"
 
 #include "gh-conversation-private.h"
 
@@ -575,7 +577,111 @@ delegate_reload(gpointer data, GhConversationStore *model, GError **error)
   return gh_store_conversations_attach(data, model, 0, error);
 }
 
+static gboolean
+activity_admit(gpointer data, const GhAgentActivityEvent *event, const gchar *wrap,
+               gboolean *changed, gboolean *inserted, GError **error)
+{
+  GhStoreConversations *self = data;
+  gboolean blocked;
+  GhMessageDisposition policy;
+  if (!gh_store_conversations_is_blocked(self, event->room_key, &blocked, error) ||
+      !gh_message_policy_classify_event(self->policy, self->account, event->author,
+        event->room_key, event->event_id, event->raw_json, NULL, &policy, error))
+    return FALSE;
+  GhStoreDisposition disposition = blocked || policy == GH_MESSAGE_DROP ? GH_STORE_DISPOSITION_DROP :
+    policy == GH_MESSAGE_HIDE_RETAIN ? GH_STORE_DISPOSITION_RETAIN_HIDDEN : GH_STORE_DISPOSITION_VISIBLE;
+  GhStoreAgentActivityResult result;
+  if (!gh_store_agent_activity_admit(self->store, event, wrap, disposition, &result, error))
+    return FALSE;
+  *changed = result != GH_STORE_AGENT_ACTIVITY_DUPLICATE;
+  *inserted = result == GH_STORE_AGENT_ACTIVITY_NEW;
+  if (*changed && event->expires_at.present && disposition != GH_STORE_DISPOSITION_DROP)
+    gh_store_note_committed_expiry(self->store, event->expires_at.value);
+  return TRUE;
+}
+
+static GPtrArray *
+activity_load(GhStoreConversations *self, const gchar *room, const gchar *author,
+              const gchar *request, const gchar *turn, const gchar *root, gint64 first, gint64 last,
+              gint64 now, GError **error)
+{
+  gboolean blocked;
+  if (!gh_store_conversations_is_blocked(self, room, &blocked, error))
+    return NULL;
+  g_autoptr(GPtrArray) events = g_ptr_array_new_with_free_func((GDestroyNotify)gh_agent_activity_event_free);
+  if (blocked)
+    return g_steal_pointer(&events);
+  now = gh_clock_get_unix(gh_store_get_clock(self->store));
+  g_autoptr(GPtrArray) rows = root ?
+    gh_store_agent_activity_query_chain(self->store, GH_STORE_BACKEND_NIP17, room, author, root, now, error) :
+    turn ? gh_store_agent_activity_query_dm_turn(self->store, room, author, request, turn, now, error) :
+    gh_store_agent_activity_query_window(self->store, GH_STORE_BACKEND_NIP17, room, first, last, now, error);
+  if (!rows)
+    return NULL;
+  g_autoptr(GHashTable) hidden_roots = g_hash_table_new(g_str_hash, g_str_equal);
+  guint invalid = 0;
+  for (guint i = 0; i < rows->len; i++) {
+    const GhStoreAgentActivityRow *row = rows->pdata[i];
+    g_autoptr(GhAgentActivityEvent) event =
+      gh_agent_activity_dm_parse(row->raw_json, row->author, self->account, NULL);
+    GhMessageDisposition disposition = GH_MESSAGE_DROP;
+    if (event && !g_strcmp0(event->room_key, room) &&
+        !g_strcmp0(event->event_id, row->event_id) && !g_strcmp0(event->root_id, row->root_id)) {
+      if (!gh_message_policy_classify_event(self->policy, self->account, row->author, room,
+          row->event_id, row->raw_json, NULL, &disposition, error))
+        return NULL;
+    } else {
+      invalid++;
+    }
+    if (disposition != GH_MESSAGE_INCLUDE) {
+      if (!g_strcmp0(row->event_id, row->root_id))
+        g_hash_table_add(hidden_roots, row->root_id);
+      continue;
+    }
+    g_ptr_array_add(events, g_steal_pointer(&event));
+  }
+  for (guint i = events->len; i > 0; i--)
+    if (g_hash_table_contains(hidden_roots, ((GhAgentActivityEvent *)events->pdata[i - 1])->root_id))
+      g_ptr_array_remove_index_fast(events, i - 1);
+  if (invalid)
+    g_debug("Groundhog skipped %u invalid stored private activity events", invalid);
+  return g_steal_pointer(&events);
+}
+
+static GPtrArray *
+activity_window(gpointer data, const gchar *room, gint64 first, gint64 last, gint64 now, GError **error)
+{
+  return activity_load(data, room, NULL, NULL, NULL, NULL, first, last, now, error);
+}
+
+static GPtrArray *
+activity_turn(gpointer data, const gchar *room, const gchar *author, const gchar *request,
+              const gchar *turn, gint64 now, GError **error)
+{
+  return activity_load(data, room, author, request, turn, NULL, 0, 0, now, error);
+}
+
+static GPtrArray *
+activity_chain(gpointer data, const gchar *room, const gchar *author, const gchar *root,
+               gint64 now, GError **error)
+{
+  return activity_load(data, room, author, NULL, NULL, root, 0, 0, now, error);
+}
+
+static const GhAgentActivityStorage activity_storage = {
+  .window = activity_window, .chain = activity_chain, .turn = activity_turn, .admit = activity_admit,
+};
+
+static void
+activity_invalidate(GhStoreConversations *self)
+{
+  g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
+  if (model && !g_strcmp0(gh_conversation_store_get_account(model), self->account))
+    gh_agent_activity_model_invalidate(gh_conversation_store_get_activity(model), NULL);
+}
+
 static const GhConversationDelegate store_delegate = {
+  .activity = &activity_storage,
   .has_wrap = delegate_has_wrap,
   .has_rumor = delegate_has_rumor,
   .admit = delegate_admit,
@@ -801,6 +907,7 @@ gh_store_conversations_attach(GhStoreConversations *self, GhConversationStore *m
   }
   if (!gh_message_policy_is_loaded(self->policy) && !gh_message_policy_load(self->policy, store, error)) {
     GhConversationDelegate failed = store_delegate;
+    failed.activity = NULL;
     failed.policy = self->policy;
     gh_conversation_store_set_account(model, self->account, &failed,
                                       g_object_ref(self), g_object_unref);
@@ -1286,7 +1393,8 @@ hide_expired(GhStoreConversations *self, GhStorePurgeStats *stats, GStrvBuilder 
     }
   }
   sqlite3_stmt *stmt = prepare(store,
-    "SELECT min(expires_at) FROM messages WHERE expires_at > ?1", error);
+    "SELECT min(next) FROM (SELECT min(expires_at) AS next FROM messages WHERE expires_at > ?1"
+    " UNION ALL SELECT min(expires_at) FROM agent_activity_events WHERE expires_at > ?1)", error);
   if (!stmt)
     return FALSE;
   BIND(sqlite3_bind_int64(stmt, 1, now));
@@ -1318,6 +1426,7 @@ gh_store_conversations_purge(GhStoreConversations *self, gint64 retention_cutoff
     g_autoptr(GStrvBuilder) hidden = g_strv_builder_new();
     if (!hide_expired(self, &stats, hidden, error))
       return FALSE;
+    activity_invalidate(self);
     if (out_stats)
       *out_stats = stats;
     if (out_purged)
@@ -1327,6 +1436,7 @@ gh_store_conversations_purge(GhStoreConversations *self, gint64 retention_cutoff
   g_autoptr(GPtrArray) purged = NULL;
   if (!gh_store_purge_full(store, retention_cutoff, &purged, &stats, error))
     return FALSE;
+  activity_invalidate(self);
   if (out_stats)
     *out_stats = stats;
 

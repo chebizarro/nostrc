@@ -13,6 +13,11 @@ G_BEGIN_DECLS
 #define GH_MESSAGE_MAX_RUMOR_JSON 65535
 #define GH_MESSAGE_MAX_RECIPIENTS 128
 
+/* Normalize an authenticated author and validated recipients. Returns an
+ * owned room key and, optionally, the owned sorted participant vector. */
+gchar *gh_message_room_key_for_roster(const gchar *author, const GPtrArray *recipients,
+                                      GStrv *out_participants);
+
 /* An own message's honest send status is a GhMessageStatus
  * (gh-message-status.h, privacy/UX charter §3.6): there is deliberately no
  * "delivered" or "read" value, since relay acceptance is all a sender can

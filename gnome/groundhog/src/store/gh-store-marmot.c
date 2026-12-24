@@ -923,6 +923,8 @@ ghm_delete_group(void *ctx, const MarmotGroupId *mls_group_id)
                  mls_group_id->data, mls_group_id->len, "Deleting an MLS group's relays"));
   TRY(exec_keyed(self, "DELETE FROM mls_group_info WHERE mls_group_id = ?1",
                  mls_group_id->data, mls_group_id->len, "Deleting an MLS group"));
+  TRY(exec_keyed(self, "DELETE FROM agent_activity_events WHERE backend=3 AND room_key=lower(hex(?1))",
+                 mls_group_id->data, mls_group_id->len, "Deleting an MLS group's activity"));
 out:
   return txn_end(self, err);
 }

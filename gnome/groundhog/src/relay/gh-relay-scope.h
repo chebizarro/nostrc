@@ -208,6 +208,10 @@ void gh_relay_scope_start(GhRelayScope *scope);
 /* Drop EVENT before the in-connection dedupe/paging state unless a matched
  * AUTH OK was received. EOSE still reports whether it was authenticated. */
 void gh_relay_scope_require_authenticated_events(GhRelayScope *scope);
+/* For non-paging live-only subscriptions, before start: ignore pre-EOSE
+ * events and report every CLOSED, including one held during AUTH retry.
+ * A CLOSED REQ cannot produce another eligible EOSE until it is replaced. */
+void gh_relay_scope_set_live_only(GhRelayScope *scope);
 /* Before start: page each URL's backfill (see "Backfill paging" above) with
  * REQ limit @limit (>= 1) and at most @max_pages older pages per URL and
  * round (>= 1). Filters without a limit of their own get @limit on the live

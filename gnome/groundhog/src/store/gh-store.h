@@ -413,6 +413,8 @@ void gh_store_set_default_disappearing(GhStore *store, gint64 seconds);
 typedef void (*GhStoreExpiryFunc)(gint64 expires_at, gpointer user_data);
 /* Replaces the callback (NULL removes it); @destroy releases @user_data when
  * it is replaced or the store closes. */
+/* Notify the account scheduler after committing an expiring row. */
+void gh_store_note_committed_expiry(GhStore *store, gint64 expires_at);
 void gh_store_set_expiry_notify(GhStore *store, GhStoreExpiryFunc func,
                                 gpointer user_data, GDestroyNotify destroy);
 
@@ -827,7 +829,7 @@ gboolean gh_store_checkpoint(GhStore *store, GError **error);
  * Ordered, append-only migrations; each runs in one transaction that also
  * records it in schema_migrations and sets PRAGMA user_version. A store with
  * a higher user_version is refused (NEWER_SCHEMA). */
-#define GH_STORE_SCHEMA_VERSION 16
+#define GH_STORE_SCHEMA_VERSION 17
 
 typedef struct {
   gint version;

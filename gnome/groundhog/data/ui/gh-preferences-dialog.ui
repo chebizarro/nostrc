@@ -144,6 +144,12 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
               </object>
             </child>
             <child>
+              <object class="AdwSwitchRow" id="private_agent_activity_row">
+                <property name="title" translatable="yes">Request agent activity</property>
+                <property name="subtitle" translatable="yes">Ask recipients of encrypted NIP-17 text messages to send activity updates. Live reasoning, when available, is never saved.</property>
+              </object>
+            </child>
+            <child>
               <object class="AdwSwitchRow" id="verified_mls_groups_row">
                 <property name="title" translatable="yes">Only join groups where every member's app proves their account</property>
                 <property name="subtitle" translatable="yes">Refuses people whose app can't prove their account, like older White Noise or Amethyst, even if Groundhog verified them another way. If an admin adds one to a group you're in, you can't read its new messages.</property>

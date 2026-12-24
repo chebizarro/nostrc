@@ -23,6 +23,7 @@ struct _GhConversationStore {
   GDestroyNotify delegate_destroy;
   gboolean has_delegate;
   GhMessagePolicy *policy;
+  GhAgentActivityModel *activity;
   gboolean visibility_updating;
   gboolean restoring_visibility;
   GHashTable *explicit_rooms;
@@ -139,7 +140,10 @@ clear_group_delegate(GhConversationStore *self, guint group)
   GroupDelegate *slot = &self->groups[group];
   gpointer data = slot->data;
   GDestroyNotify destroy = slot->destroy;
+  gboolean activity = group == GROUP_MLS && slot->set && slot->delegate.activity;
   memset(slot, 0, sizeof *slot);
+  if (activity)
+    gh_agent_activity_model_bind_mls(self->activity, NULL, NULL);
   if (destroy)
     destroy(data);
 }
@@ -194,6 +198,7 @@ static void
 policy_changed(GhMessagePolicy *policy, GhConversationStore *self)
 {
   (void)policy;
+  gh_agent_activity_model_invalidate(self->activity, NULL);
   g_signal_emit(self, signals[SIGNAL_POLICY_CHANGED], 0);
 }
 #endif
@@ -210,6 +215,10 @@ gh_conversation_store_set_account(GhConversationStore *self, const gchar *accoun
   g_return_if_fail(!delegate || !delegate->policy);
 #endif
   g_autoptr(GhMessagePolicy) policy = delegate && delegate->policy ? g_object_ref(delegate->policy) : NULL;
+  const GhAgentActivityStorage *activity = delegate ? delegate->activity : NULL;
+  if (activity != self->delegate.activity || delegate_data != self->delegate_data ||
+      g_strcmp0(self->account, account_pubkey))
+    gh_agent_activity_model_bind(self->activity, activity, delegate_data);
   clear_delegate(self);
   self->policy = g_steal_pointer(&policy);
 #if GROUNDHOG_HAVE_MESSAGE_POLICY
@@ -799,12 +808,14 @@ gh_conversation_store_set_backend_delegate(GhConversationStore *self,
       destroy(delegate_data);
     return FALSE;
   }
-  clear_group_delegate(self, (guint)group);
   GroupDelegate *slot = &self->groups[group];
-  slot->delegate = *delegate;
-  slot->data = delegate_data;
-  slot->destroy = destroy;
-  slot->set = TRUE;
+  GroupDelegate old = *slot;
+  *slot = (GroupDelegate){ .delegate = *delegate, .data = delegate_data, .destroy = destroy, .set = TRUE };
+  if (group == GROUP_MLS)
+    gh_agent_activity_model_bind_mls(self->activity, delegate->activity,
+                                     delegate->activity ? delegate_data : NULL);
+  if (old.destroy)
+    old.destroy(old.data);
   return TRUE;
 }
 
@@ -849,6 +860,12 @@ gh_conversation_store_is_restoring_visibility(GhConversationStore *self)
   return self->restoring_visibility;
 }
 
+GhAgentActivityModel *
+gh_conversation_store_get_activity(GhConversationStore *self)
+{
+  return self->activity;
+}
+
 GhMessagePolicy *
 gh_conversation_store_get_policy(GhConversationStore *self)
 {
@@ -867,6 +884,7 @@ gh_conversation_store_set_visibility_updating(GhConversationStore *self, gboolea
   if (self->visibility_updating == !!updating)
     return;
   self->visibility_updating = !!updating;
+  gh_agent_activity_model_set_visibility_updating(self->activity, updating);
   g_hash_table_remove_all(self->messages);
   for (guint i = 0; i < self->conversations->len; i++) {
     GhConversation *conversation = self->conversations->pdata[i];
@@ -926,8 +944,10 @@ gh_conversation_store_finalize(GObject *object)
 {
   GhConversationStore *self = GH_CONVERSATION_STORE(object);
   clear_group_delegates(self);
+  gh_agent_activity_model_bind(self->activity, NULL, NULL);
   clear_delegate(self);
   detach_conversations(self->conversations);
+  gh_agent_activity_model_free(self->activity);
   g_hash_table_unref(self->messages);
   g_hash_table_unref(self->rooms);
   g_hash_table_unref(self->explicit_rooms);
@@ -980,6 +1000,7 @@ gh_conversation_store_class_init(GhConversationStoreClass *klass)
 static void
 gh_conversation_store_init(GhConversationStore *self)
 {
+  self->activity = gh_agent_activity_model_new();
   self->conversations = g_ptr_array_new_with_free_func(g_object_unref);
   self->rooms = g_hash_table_new(g_str_hash, g_str_equal);
   self->explicit_rooms = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);

@@ -28,6 +28,18 @@ function(_gh_describe name target owner)
   endif()
 endfunction()
 
+_gh_describe(groundhog-account-store test-groundhog-account-store groundhog.legacy_harness_inputs
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json")
+_gh_describe(groundhog-timeline-merge test-groundhog-timeline-merge groundhog.conversations)
+_gh_describe(groundhog-agent-activity-dm test-groundhog-agent-activity-dm groundhog.conversations
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json")
+_gh_describe(groundhog-agent-activity-live test-groundhog-agent-activity-live groundhog.dm
+  REQUIRES private_bus
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json")
+_gh_describe(groundhog-store-agent-activity test-groundhog-store-agent-activity groundhog.store
+  INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json"
+         "${CMAKE_CURRENT_SOURCE_DIR}/src/store/gh-store-schema.c")
+
 _gh_describe(groundhog-buzz-wire test-groundhog-buzz-wire groundhog.unclassified)
 
 _gh_describe(groundhog-calls test-groundhog-calls groundhog.unclassified REQUIRES private_bus
@@ -177,7 +189,14 @@ if(TEST groundhog-privacy-static)
 endif()
 
 _gh_describe(groundhog-store-marmot test-groundhog-store-marmot groundhog.mls_store)
-_gh_describe(groundhog-mls-service test-groundhog-mls-service groundhog.mls_service)
+set(_gh_marmot_activity_fixtures
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/marmot/agents-in-chats-examples.json"
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/marmot/application-kind-1210.json")
+_gh_describe(groundhog-mls-service test-groundhog-mls-service groundhog.mls_service
+  INPUTS ${_gh_marmot_activity_fixtures})
+_gh_describe(groundhog-mls-agent-activity test-groundhog-mls-service groundhog.mls_service
+  INPUTS ${_gh_marmot_activity_fixtures})
+unset(_gh_marmot_activity_fixtures)
 _gh_describe(groundhog-mls-remote test-groundhog-mls-remote groundhog.mls_service)
 _gh_describe(groundhog-mls-poll test-groundhog-mls-poll groundhog.mls_service)
 _gh_describe(groundhog-privacy-mls test-groundhog-privacy-mls groundhog.mls_service)
@@ -294,7 +313,6 @@ set(_gh_remaining_targets
     "groundhog-account-backends|test-groundhog-account-backends"
     "groundhog-account-relays|test-groundhog-account-relays"
     "groundhog-account-remote-switch|test-groundhog-account-remote-switch"
-    "groundhog-account-store|test-groundhog-account-store"
     "groundhog-account-store-gui|test-groundhog-account-store"
     "groundhog-account-ui|test-groundhog-account-ui"
     "groundhog-attachment-ui|test-groundhog-attachment-ui"

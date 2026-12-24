@@ -2,6 +2,7 @@
 #define GH_OUTBOX_H
 
 #include "gh-account-relays.h"
+#include "gh-agent-activity-mode.h"
 #include "gh-dm-send.h"
 #include "gh-inbox-resolver.h"
 #include "gh-message-status.h"
@@ -274,5 +275,8 @@ GhOutboxItem *gh_outbox_send_room_with_tags(GhOutbox *self, const gchar *const *
 gchar *gh_outbox_send_reaction_room_with_tags(GhOutbox *self, const gchar *const *recipients,
     const gchar *emoji, const gchar *target_rumor_id, const gchar *target_kind_str,
     GPtrArray *tags, GError **error);
+/* Changes only future rumors; stale account generations are ignored. */
+void gh_outbox_set_agent_activity_mode(GhOutbox *self, guint64 generation, GhAgentActivityMode mode);
+
 G_END_DECLS
 #endif

@@ -1,14 +1,14 @@
 cmake_minimum_required(VERSION 3.16)
-project(groundhog VERSION 0.14.0 LANGUAGES C)
+project(groundhog VERSION 0.15.0 LANGUAGES C)
 
 # The optional pre-release label testers see (About, --version), appended to
-# the numeric base; empty gives GROUNDHOG_VERSION_FULL "0.14.0". Bump it
+# the numeric base; empty gives GROUNDHOG_VERSION_FULL "0.15.0". Bump it
 # with flake.nix (desktopVersion), packaging/archlinux/groundhog/PKGBUILD
 # (_version), packaging/rpm/groundhog.spec (upstream_version, Release) and
 # packaging/debian-desktop/changelog: the groundhog-packaging-version test
 # checks they agree, and the release workflow refuses a groundhog-v* tag that
 # does not equal GROUNDHOG_VERSION_FULL.
-set(GROUNDHOG_PRERELEASE "alpha2")
+set(GROUNDHOG_PRERELEASE "alpha1")
 set(GROUNDHOG_VERSION_FULL "${PROJECT_VERSION}")
 if (GROUNDHOG_PRERELEASE)
   string(APPEND GROUNDHOG_VERSION_FULL "-${GROUNDHOG_PRERELEASE}")
@@ -475,6 +475,8 @@ if (TARGET nostr AND TARGET nip19)
   pkg_check_modules(GROUNDHOG_GIO REQUIRED IMPORTED_TARGET gio-2.0>=2.72)
   pkg_check_modules(GROUNDHOG_AGENT_JSON REQUIRED IMPORTED_TARGET json-glib-1.0>=1.6)
   add_library(groundhog-conversations STATIC
+    src/app/gh-agent-activity.c src/app/gh-agent-activity-dm.c src/app/gh-agent-activity-marmot.c
+    src/app/gh-agent-activity-model.c src/app/gh-timeline-merge.c
     src/app/gh-agent-event.c src/app/gh-message.c src/app/gh-conversation.c src/app/gh-conversation-store.c
     src/app/gh-message-status.c src/app/gh-reaction.c src/app/gh-reaction-store.c
     src/app/gh-display-name.c)
@@ -499,6 +501,22 @@ if (TARGET nostr AND TARGET nip19)
     target_compile_options(test-groundhog-message-reply PRIVATE -Wall -Wextra -Werror)
     add_test(NAME groundhog-message-reply COMMAND test-groundhog-message-reply)
     set_tests_properties(groundhog-message-reply PROPERTIES TIMEOUT 20
+      ENVIRONMENT "G_DEBUG=fatal-criticals,fatal-warnings")
+
+    add_executable(test-groundhog-timeline-merge tests/app/test_timeline_merge.c)
+    target_link_libraries(test-groundhog-timeline-merge PRIVATE groundhog-conversations)
+    target_compile_options(test-groundhog-timeline-merge PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME groundhog-timeline-merge COMMAND test-groundhog-timeline-merge)
+    set_tests_properties(groundhog-timeline-merge PROPERTIES TIMEOUT 20
+      ENVIRONMENT "G_DEBUG=fatal-criticals,fatal-warnings")
+
+    add_executable(test-groundhog-agent-activity-dm tests/app/test_agent_activity_dm.c)
+    target_link_libraries(test-groundhog-agent-activity-dm PRIVATE groundhog-conversations)
+    target_compile_options(test-groundhog-agent-activity-dm PRIVATE -Wall -Wextra -Werror)
+    target_compile_definitions(test-groundhog-agent-activity-dm PRIVATE
+      "GH_AGENT_ACTIVITY_FIXTURE=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json\"")
+    add_test(NAME groundhog-agent-activity-dm COMMAND test-groundhog-agent-activity-dm)
+    set_tests_properties(groundhog-agent-activity-dm PROPERTIES TIMEOUT 20
       ENVIRONMENT "G_DEBUG=fatal-criticals,fatal-warnings")
 
     add_executable(test-groundhog-agent-events tests/app/test_agent_events.c)
@@ -585,7 +603,8 @@ endif()
 # the executable links it through groundhog-conversation-ui (G11 block below).
 if (TARGET groundhog-account-relays AND TARGET groundhog-conversations)
   add_library(groundhog-dm-inbox STATIC src/app/gh-dm-inbox.c src/app/gh-nip17-inbox.c
-    src/app/gh-nip04-inbox.c)
+    src/app/gh-nip04-inbox.c src/app/gh-agent-live-inbox.c)
+  target_compile_definitions(groundhog-dm-inbox PRIVATE GH_NIP17_LIVE_UNWRAP=1)
   target_link_libraries(groundhog-dm-inbox PUBLIC groundhog-auth-policy groundhog-account-relays
                         groundhog-conversations)
   target_compile_options(groundhog-dm-inbox PRIVATE -Wall -Wextra -Werror)
@@ -1214,7 +1233,7 @@ if (TARGET PkgConfig::GROUNDHOG_SQLCIPHER AND TARGET PkgConfig::GROUNDHOG_STORE_
                  "${GROUNDHOG_SQLCIPHER_VERSION})")
   set(GROUNDHOG_STORE_SOURCES
     src/store/gh-store.c src/store/gh-store-schema.c src/store/gh-store-drafts.c src/store/gh-store-buzz.c
-    src/store/gh-clock.c)
+    src/store/gh-store-agent-activity.c src/store/gh-clock.c)
 
   # ST-4: one SQLite implementation, SQLCipher, per process. The linked
   # target records libsqlcipher as its first DT_NEEDED entry (kept even under
@@ -1241,7 +1260,8 @@ if (TARGET PkgConfig::GROUNDHOG_SQLCIPHER AND TARGET PkgConfig::GROUNDHOG_STORE_
   endif()
   function(groundhog_store_library name)
     add_library(${name} STATIC ${GROUNDHOG_STORE_SOURCES})
-    target_include_directories(${name} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/store)
+    target_include_directories(${name} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/store
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/app)
     # sqlite3_key_v2 is declared by SQLCipher's sqlite3.h only with this set.
     target_compile_definitions(${name} PUBLIC SQLITE_HAS_CODEC=1)
     target_link_libraries(${name} PUBLIC PkgConfig::GROUNDHOG_SQLCIPHER
@@ -1267,6 +1287,18 @@ if (TARGET PkgConfig::GROUNDHOG_SQLCIPHER AND TARGET PkgConfig::GROUNDHOG_STORE_
     add_test(NAME groundhog-store COMMAND test-groundhog-store)
     set_tests_properties(groundhog-store PROPERTIES TIMEOUT 120
       ENVIRONMENT "G_DEBUG=fatal-criticals")
+
+    if (TARGET groundhog-conversations)
+      add_executable(test-groundhog-store-agent-activity tests/store/test_store_agent_activity.c)
+      target_link_libraries(test-groundhog-store-agent-activity PRIVATE groundhog-store groundhog-conversations)
+      target_compile_options(test-groundhog-store-agent-activity PRIVATE -Wall -Wextra -Werror)
+      target_compile_definitions(test-groundhog-store-agent-activity PRIVATE
+        "GH_AGENT_ACTIVITY_FIXTURE=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json\"")
+      groundhog_store_link_sqlcipher_first(test-groundhog-store-agent-activity)
+      add_test(NAME groundhog-store-agent-activity COMMAND test-groundhog-store-agent-activity)
+      set_tests_properties(groundhog-store-agent-activity PROPERTIES TIMEOUT 20
+        ENVIRONMENT "G_DEBUG=fatal-criticals,fatal-warnings")
+    endif()
 
     # ST-4 against what ships: the production library linked the way the
     # groundhog executable is, plus the real groundhog binary's loader scope
@@ -1494,6 +1526,8 @@ if (TARGET groundhog-store AND TARGET groundhog-store-key AND
     target_link_libraries(test-groundhog-account-store PRIVATE groundhog-account-store
       groundhog-conversation-ui groundhog-ui nostr_nip17_core nostr_nip59_core nostrc-test-bus)
     target_compile_options(test-groundhog-account-store PRIVATE -Wall -Wextra -Werror)
+    target_compile_definitions(test-groundhog-account-store PRIVATE
+      "GH_AGENT_ACTIVITY_FIXTURE=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json\"")
     groundhog_store_link_sqlcipher_first(test-groundhog-account-store)
     add_dependencies(test-groundhog-account-store groundhog-test-schemas)
     add_test(NAME groundhog-account-store COMMAND test-groundhog-account-store)
@@ -2457,11 +2491,14 @@ if (TARGET groundhog-store-marmot AND TARGET groundhog-dm-inbox AND
       PkgConfig::GROUNDHOG_RELAY_WIRE_TEST)
     target_compile_options(test-groundhog-mls-service PRIVATE -Wall -Wextra -Werror)
     target_compile_definitions(test-groundhog-mls-service PRIVATE GH_MLS_TEST_HOOKS=1 GH_RELAY_TEST_HOOKS=1
+      GH_MARMOT_ACTIVITY_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/marmot"
       ${GROUNDHOG_MLS_SERVICE_DEFS})
     groundhog_store_link_sqlcipher_first(test-groundhog-mls-service)
     add_dependencies(test-groundhog-mls-service groundhog-test-schemas)
     add_test(NAME groundhog-mls-service COMMAND test-groundhog-mls-service)
-    set_tests_properties(groundhog-mls-service PROPERTIES TIMEOUT 300
+    add_test(NAME groundhog-mls-agent-activity COMMAND test-groundhog-mls-service
+      -p /groundhog/mls-agent-activity)
+    set_tests_properties(groundhog-mls-service groundhog-mls-agent-activity PROPERTIES TIMEOUT 300
       ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals")
     add_executable(test-groundhog-mls-remote tests/mls/test_mls_remote.c
       ${GROUNDHOG_MLS_SERVICE_SOURCES} src/store/gh-store-marmot.c
@@ -4275,6 +4312,25 @@ if(TARGET groundhog-calls AND TARGET groundhog-conversation-ui)
   endif()
 endif()
 # --- end Calls UI ---
+
+if (BUILD_TESTING AND TARGET groundhog-dm-inbox AND TARGET groundhog-notifier)
+  add_executable(test-groundhog-agent-activity-live tests/app/test_agent_activity_live.c
+    tests/app/fake-gtk-notifications.c)
+  target_link_libraries(test-groundhog-agent-activity-live PRIVATE groundhog-dm-inbox
+    groundhog-store-conversations groundhog-notifier nostr_nip59_core nostrc-test-bus)
+  if (TARGET groundhog-calls)
+    target_link_libraries(test-groundhog-agent-activity-live PRIVATE groundhog-calls)
+    target_compile_definitions(test-groundhog-agent-activity-live PRIVATE GH_LIVE_TEST_CALLS=1)
+  endif()
+  target_compile_options(test-groundhog-agent-activity-live PRIVATE -Wall -Wextra -Werror)
+  target_compile_definitions(test-groundhog-agent-activity-live PRIVATE
+    GH_AGENT_ACTIVITY_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/app/fixtures/agent-activity/dm-wire.json")
+  groundhog_store_link_sqlcipher_first(test-groundhog-agent-activity-live)
+  add_dependencies(test-groundhog-agent-activity-live groundhog-test-schemas)
+  add_test(NAME groundhog-agent-activity-live COMMAND test-groundhog-agent-activity-live)
+  set_tests_properties(groundhog-agent-activity-live PROPERTIES TIMEOUT 60
+    ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals,fatal-warnings")
+endif()
 
 # --- test isolation (nostrc-ttvxv) ---
 # A test-key account once got a store under the developer's real

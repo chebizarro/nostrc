@@ -693,6 +693,9 @@ void gh_mls_service_test_report_cleared(GhMlsGroup *group, MarmotMessageResult *
 /* One launch attempt: 1 invalid event, 2 invalid URLs, 3 lost start precondition. */
 void gh_mls_service_test_fail_round_once(guint boundary);
 /* Deliver an already-unwrapped Welcome through the inbox callback. */
+/* Drive the same synchronous receive transaction as a relay EVENT. */
+gboolean gh_mls_service_test_receive_event(GhMlsGroup *group, const gchar *json);
+
 gboolean gh_mls_service_test_receive_welcome(GhMlsService *self,
   const GhNip17Message *welcome, GError **error);
 /* Test hook (nostrc-0bdg re-review A3): the received-invitation list cannot

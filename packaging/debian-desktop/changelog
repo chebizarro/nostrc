@@ -1,3 +1,10 @@
+groundhog-messenger (0.15.0~alpha1-1) unstable; urgency=medium
+
+  * Show durable private agent activity in direct conversations.
+  * Store schema v17 requires a pre-upgrade backup to roll back to v16.
+
+ -- Biz <chebizarro@protonmail.com>  Tue, 22 Dec 2026 12:00:00 -0800
+
 groundhog-messenger (0.14.0~alpha2-1) unstable; urgency=medium
 
   * Rename the package from groundhog to groundhog-messenger. Debian and

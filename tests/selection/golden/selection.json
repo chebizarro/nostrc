@@ -311,6 +311,12 @@
     ]
   },
   {
+    "name": "groundhog_agent_activity_fixture_only",
+    "paths": ["gnome/groundhog/tests/app/fixtures/agent-activity/dm-wire.json"],
+    "mode": "affected",
+    "checks": ["supported.groundhog.account.store", "supported.groundhog.agent.activity.dm", "supported.groundhog.agent.activity.live", "supported.groundhog.store.agent.activity"]
+  },
+  {
     "name": "grotto_workflow_only",
     "paths": [
       ".github/workflows/grotto-ci.yml"
@@ -359,6 +365,8 @@
       "supported.groundhog.account.store",
       "supported.groundhog.account.store.display",
       "supported.groundhog.account.ui.display",
+      "supported.groundhog.agent.activity.dm",
+      "supported.groundhog.agent.activity.live",
       "supported.groundhog.agent.events",
       "supported.groundhog.agents.page",
       "supported.groundhog.attachment.ui.display",
@@ -460,11 +468,13 @@
       "supported.groundhog.signer.nip46",
       "supported.groundhog.status.notifier",
       "supported.groundhog.store",
+      "supported.groundhog.store.agent.activity",
       "supported.groundhog.store.conversations",
       "supported.groundhog.store.key",
       "supported.groundhog.store.key.keyring.gnome_keyring",
       "supported.groundhog.store.marmot",
       "supported.groundhog.store.sqlite",
+      "supported.groundhog.timeline.merge",
       "supported.groundhog.tls.resumption",
       "supported.groundhog.two.instance.private_bus",
       "supported.groundhog.update.handoff",

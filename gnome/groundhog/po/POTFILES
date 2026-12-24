@@ -96,6 +96,7 @@ src/net/gh-issue-uploader.c
 src/mls/gh-mls-attachments.c
 src/ui/gh-about-dialog.c
 src/ui/gh-add-contact-page.c
+src/ui/gh-agent-event-row.c
 src/ui/gh-agents-page.c
 src/ui/gh-attachment-card.c
 src/ui/gh-attachment-sheet.c

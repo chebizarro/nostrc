@@ -2499,8 +2499,8 @@ gh_store_set_expiry_notify(GhStore *store, GhStoreExpiryFunc func, gpointer user
 }
 
 /* A message that expires at expires_at (0: never) was just stored. */
-static void
-store_notify_expiry(GhStore *store, gint64 expires_at)
+void
+gh_store_note_committed_expiry(GhStore *store, gint64 expires_at)
 {
   if (expires_at > 0 && store->expiry_func)
     store->expiry_func(expires_at, store->expiry_data);
@@ -3363,7 +3363,7 @@ gh_store_admit(GhStore *store, const GhStoreMessage *message,
   if (!store_commit(store, error))
     return FALSE;
   if (result == GH_STORE_ADMIT_STORED)
-    store_notify_expiry(store, message->expires_at);
+    gh_store_note_committed_expiry(store, message->expires_at);
   if (out_result)
     *out_result = result;
   if (out_message_id)
@@ -3569,7 +3569,7 @@ gh_store_enqueue(GhStore *store, const GhStoreOutgoing *outgoing, gint64 *out_ou
   }
   if (!store_commit(store, error))
     return FALSE;
-  store_notify_expiry(store, outgoing->expires_at);
+  gh_store_note_committed_expiry(store, outgoing->expires_at);
   if (out_outbox_id)
     *out_outbox_id = outbox_id;
   if (out_message_id)
@@ -4309,7 +4309,14 @@ gh_store_purge_full(GhStore *store, gint64 retention_cutoff, GPtrArray **out_pur
       !store_delete_count(store, "DELETE FROM buzz_event_tombstones WHERE pending_received_at<=?1",
                           buzz_cutoff, &expired_tombstones, error))
     goto fail;
-  gboolean removed_content = expired_edits || expired_tombstones;
+  guint activity_expired = 0, activity_retention = 0;
+  if (!store_delete_count(store, "DELETE FROM agent_activity_events WHERE expires_at <= ?1",
+                          now, &activity_expired, error) ||
+      (retention_cutoff > 0 &&
+       !store_delete_count(store, "DELETE FROM agent_activity_events WHERE received_at < ?1",
+                           retention_cutoff, &activity_retention, error)))
+    goto fail;
+  gboolean removed_content = expired_edits || expired_tombstones || activity_expired || activity_retention;
   /* A downloaded file's plaintext goes with its message (nostrc-5x5b). */
   if (!purge_exec(store, MEDIA_FORGET(PURGE_DOOMED("d"), "NOT " PURGE_DOOMED("k")), now,
                   retention_cutoff, error))
@@ -4348,7 +4355,8 @@ gh_store_purge_full(GhStore *store, gint64 retention_cutoff, GPtrArray **out_pur
     goto fail;
   STORE_CUT("purge", "conversations");
   if (!store_query_int64(store,
-        "SELECT min(expires_at) FROM messages WHERE expires_at IS NOT NULL",
+        "SELECT min(expiry) FROM (SELECT min(expires_at) AS expiry FROM messages WHERE expires_at IS NOT NULL"
+        " UNION ALL SELECT min(expires_at) FROM agent_activity_events WHERE expires_at IS NOT NULL)",
         &stats.next_expires_at, error))
     goto fail;
   if (!store_commit(store, error))
@@ -4442,6 +4450,10 @@ gh_store_forget_conversation(GhStore *store, gint64 conversation_id, GError **er
                      conversation_id, 0, error) ||
       /* An encrypted group's decrypted picture (W25). */
       !store_exec_id(store, "DELETE FROM group_images WHERE conversation_id = ?1",
+                     conversation_id, 0, error))
+    goto fail;
+  if (!store_exec_id(store, "DELETE FROM agent_activity_events WHERE (backend,room_key) IN"
+                     " (SELECT backend,backend_key FROM conversations WHERE id=?1)",
                      conversation_id, 0, error))
     goto fail;
   /* Forget keeps the conversation shell, so these FKs do not cascade here. */

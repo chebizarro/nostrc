@@ -85,7 +85,7 @@ static const char *const preference_keys[] = {
   "link-previews", "load-profile-pictures", "filter-unknown-senders", "show-message-previews",
   "network-mode", "allow-local-network", "tor-socks-address", "discovery-relays",
   "run-in-background", "launch-on-login", "diagnostics-enabled", "retention-days",
-  "default-disappearing-seconds", "enter-sends",
+  "default-disappearing-seconds", "enter-sends", "private-agent-activity",
   "blossom-servers", "only-join-verified-mls-groups", "mls-legacy-key-packages",
   "default-dm-protocol",
   /* Calls (nostrc-mqrgk.5); the page itself is tests/ui/test_call_preferences.c. */
@@ -98,7 +98,7 @@ static const char *const switch_keys[] = {
   "notifications-enabled", "sound-enabled", "load-remote-images", "link-previews",
   "load-profile-pictures", "filter-unknown-senders", "show-message-previews", "enter-sends",
   "run-in-background", "launch-on-login", "diagnostics-enabled", "allow-local-network",
-  "only-join-verified-mls-groups", "mls-legacy-key-packages",
+  "only-join-verified-mls-groups", "mls-legacy-key-packages", "private-agent-activity",
   "allow-calls-from-unaccepted", "call-relay-only",
 };
 
@@ -1516,6 +1516,7 @@ test_gated_rows_this_build(Fixture *f, gconstpointer data)
     { "retention-days", GH_FEATURE_EXPIRY },
     { "default-disappearing-seconds", GH_FEATURE_COMPOSER && GH_FEATURE_EXPIRY },
     { "enter-sends", GH_FEATURE_COMPOSER },
+    { "private-agent-activity", GH_FEATURE_COMPOSER },
     { "blossom-servers", GH_FEATURE_ATTACHMENTS },
     { "only-join-verified-mls-groups", GH_FEATURE_ENCRYPTED_GROUPS },
     { "mls-legacy-key-packages", GH_FEATURE_ENCRYPTED_GROUPS && GH_FEATURE_ADOPTED_KEY_PACKAGES },
@@ -1560,6 +1561,7 @@ test_gated_rows_none(Fixture *f, gconstpointer data)
     "notifications-enabled", "notification-privacy", "sound-enabled", "load-remote-images",
     "link-previews", "load-profile-pictures", "filter-unknown-senders", "tor-socks-address",
     "retention-days", "default-disappearing-seconds", "enter-sends", "blossom-servers",
+    "private-agent-activity",
     "only-join-verified-mls-groups", "mls-legacy-key-packages",
     "allow-calls-from-unaccepted", "call-stun-servers", "call-turn-url", "call-turn-username",
     "call-relay-only",
