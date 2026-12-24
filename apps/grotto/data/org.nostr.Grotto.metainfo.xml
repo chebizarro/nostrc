@@ -66,6 +66,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.1.4-alpha1" type="development" date="2026-12-24">
+      <description>
+        <p>Keep remote signing ready after rejected replies and correct request and prompt handling.</p>
+      </description>
+    </release>
     <release version="0.1.3-alpha1" type="development" date="2026-11-21">
       <description>
         <p>Correct package upgrades and refresh software kind display labels.</p>

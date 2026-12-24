@@ -70,6 +70,39 @@ static SignerGateHandle *submit(SignerApprovalService *s, SignerCaller *who, con
   return signer_approval_service_submit(s, who, connection, op, a, b, "", &context, reply, r);
 }
 #ifdef NIP55L_TEST_TRUST_ENV
+static gint64 fixed_prompt_time(void) { return G_USEC_PER_SEC; }
+static void test_nip46_prompt_throttle(void) {
+  Watch w = {0}; SignerApprovalService *s = start(&w);
+  signer_approval_service_test_prompt_clock(s, fixed_prompt_time);
+  g_autoptr(SignerCaller) first = signer_caller_for_nip46(PEER);
+  g_autoptr(SignerCaller) second = signer_caller_for_nip46(
+      "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5");
+  const gchar *shared = "bunker-connection";
+  const gchar *event = "{\"kind\":1,\"tags\":[],\"content\":\"review\"}";
+  Reply connect = {0}, sign = {0}, other = {0}, spam = {0}, allowed = {0};
+  Decision paired = {0}, signed_once = {0};
+  g_autoptr(SignerGateHandle) hc = submit(s, first, shared, SIGNER_GATE_CONNECT, "", NULL, &connect);
+  wait_prompts(&w, 1);
+  signer_approval_service_decide(s, request_id(&w, 0), TRUE, FALSE, 0, decided, &paired);
+  wait_count(&connect.count, 1); g_assert_null(connect.error);
+  g_autoptr(SignerGateHandle) hs = submit(s, first, shared, SIGNER_GATE_SIGN_EVENT, event, NULL, &sign);
+  wait_prompts(&w, 2);
+  signer_approval_service_decide(s, request_id(&w, 1), TRUE, FALSE, 0, decided, &signed_once);
+  wait_count(&sign.count, 1); g_assert_null(sign.error);
+  g_autoptr(SignerGateHandle) ho = submit(s, second, shared, SIGNER_GATE_SIGN_EVENT, event, NULL, &other);
+  wait_prompts(&w, 3);
+  g_autoptr(SignerGateHandle) hp = submit(s, first, shared, SIGNER_GATE_SIGN_EVENT, event, NULL, &spam);
+  wait_count(&spam.count, 1); g_assert_cmpstr(spam.error, ==, ORG_NOSTR_SIGNER_ERR_RATELIMIT);
+  const gchar *identity = NULL;
+  g_assert_true(g_variant_lookup(w.pending->pdata[1], "identity", "&s", &identity));
+  g_assert_true(signer_permissions_remember(signer_approval_service_permissions(s), first->principal, identity, "event", 1, TRUE, 600, NULL));
+  g_autoptr(SignerGateHandle) ha = submit(s, first, shared, SIGNER_GATE_SIGN_EVENT, event, NULL, &allowed);
+  wait_count(&allowed.count, 1); g_assert_null(allowed.error); g_assert_nonnull(allowed.result);
+  g_assert_cmpuint(w.pending->len, ==, 3);
+  stop(s, &w);
+  reply_clear(&connect); reply_clear(&sign); reply_clear(&other); reply_clear(&spam); reply_clear(&allowed);
+  g_free(paired.error); g_free(signed_once.error);
+}
 static gint64 flow_snapshot_clock(gpointer data) { return *(gint64 *)data; }
 static void test_flow_snapshot_anchor(void) {
   Watch w = {0}; SignerApprovalService *s = start(&w); SignerCaller who = local_caller();
@@ -1154,6 +1187,7 @@ int main(int argc, char **argv) {
   g_test_add_func("/approval/canonical-event-scope", test_canonical_event_and_scope);
   g_test_add_func("/approval/pause-generation-no-identity", test_pause_generation_and_no_identity);
 #ifdef NIP55L_TEST_TRUST_ENV
+  g_test_add_func("/approval/nip46-prompt-throttle", test_nip46_prompt_throttle);
   g_test_add_func("/approval/pause-after-backend", test_pause_after_backend);
   g_test_add_func("/approval/deny-queued-execution", test_deny_queued_execution);
   g_test_add_func("/approval/two-queued-remembers", test_two_queued_remembers);

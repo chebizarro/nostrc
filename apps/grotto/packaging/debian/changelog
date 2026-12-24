@@ -1,3 +1,9 @@
+grotto (0.1.4~alpha1-1) UNRELEASED; urgency=medium
+
+  * Correct bunker reply, readiness and prompt handling.
+
+ -- Biz <chebizarro@protonmail.com>  Thu, 24 Dec 2026 00:00:00 +0000
+
 grotto (0.1.3~alpha1-1) UNRELEASED; urgency=medium
 
   * Correct package upgrades and refresh the software kind catalogue.

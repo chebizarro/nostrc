@@ -152,7 +152,7 @@ static void message(SoupWebsocketConnection *socket, SoupWebsocketDataType type,
         json_array_add_string_element(ok, json_object_get_string_member(json_node_get_object(event), "id"));
         gboolean accepted = valid && !relay->reject_publishes;
         json_array_add_boolean_element(ok, accepted);
-        json_array_add_string_element(ok, !valid ? "invalid: bad signature" : !accepted ? "blocked: test fixture" : "");
+        json_array_add_string_element(ok, !valid ? "invalid: bad signature" : !accepted ? "mute: no one was listening for this" : "");
         if (relay->hold_acks) {
             HeldAck *ack = g_new0(HeldAck, 1); ack->client = client; ack->frame = ok;
             g_ptr_array_add(relay->held_acks, ack);

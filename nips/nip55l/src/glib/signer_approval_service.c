@@ -59,7 +59,7 @@ struct _SignerApprovalService {
  GMainContext *context;
  GThread *owner;
  GHashTable *requests;
- GHashTable *prompt_rates;
+ GHashTable *prompt_rates, *remote_prompt_rates;
  GPtrArray *subscribers;
  guint next_subscriber;
  GThreadPool *backend;
@@ -73,6 +73,7 @@ struct _SignerApprovalService {
 #ifdef NIP55L_TEST_TRUST_ENV
  void (*after_backend)(gpointer);
  gpointer after_backend_data;
+ gint64 (*prompt_clock)(void);
 #endif
 };
 struct _Request {
@@ -166,6 +167,7 @@ SignerApprovalService *signer_approval_service_new(GMainContext *context) {
   s->context = g_main_context_ref(context ? context : g_main_context_default());
   s->requests = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, request_unref);
   s->prompt_rates = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+  s->remote_prompt_rates = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
   s->subscribers = g_ptr_array_new_with_free_func(g_free);
   s->backend = g_thread_pool_new(backend_worker, NULL, 1, FALSE, NULL);
   s->permissions = signer_permissions_new(NULL);
@@ -180,7 +182,8 @@ void signer_approval_service_unref(SignerApprovalService *s) {
   if (!s || !g_atomic_int_dec_and_test(&s->refs)) return;
   g_assert(g_hash_table_size(s->requests) == 0);
   g_thread_pool_free(s->backend, FALSE, FALSE);
-  g_hash_table_unref(s->requests); g_hash_table_unref(s->prompt_rates); g_ptr_array_unref(s->subscribers);
+  g_hash_table_unref(s->requests); g_hash_table_unref(s->prompt_rates);
+  g_hash_table_unref(s->remote_prompt_rates); g_ptr_array_unref(s->subscribers);
   signer_permissions_free(s->permissions);
   g_main_context_unref(s->context); g_free(s);
 }
@@ -1166,12 +1169,29 @@ static void resolved(Request *r) {
       "too many of this application's requests are awaiting approval" : "too many requests awaiting approval"); return;
   }
   gint64 now = g_get_monotonic_time();
-  gint64 *last = g_hash_table_lookup(s->prompt_rates, r->who->sender);
-  if (last && now - *last < 100 * 1000) {
+#ifdef NIP55L_TEST_TRUST_ENV
+  if (s->prompt_clock) now = s->prompt_clock();
+#endif
+  /* This limits new prompts, not automatic decisions or joined requests.
+   * Remote clients share a transport but have verified principals. Pairing
+   * consent must not suppress the first account-operation prompt. */
+  gboolean remote = r->transport == SIGNER_TRANSPORT_NIP46 && r->who->kind == SIGNER_CALLER_NIP46;
+  g_autofree gchar *pairing_key = remote && r->op == SIGNER_GATE_CONNECT ?
+      g_strconcat("pairing:", r->who->principal, NULL) : NULL;
+  const gchar *rate_key = pairing_key ? pairing_key : remote ? r->who->principal : r->who->sender;
+  GHashTable *rates = remote ? s->remote_prompt_rates : s->prompt_rates;
+  if (remote) {
+    g_hash_table_iter_init(&it, rates);
+    while (g_hash_table_iter_next(&it, NULL, &value))
+      if (now - *(gint64 *)value >= 100 * 1000) g_hash_table_iter_remove(&it);
+  }
+  gint64 *last = g_hash_table_lookup(rates, rate_key);
+  if ((last && now - *last < 100 * 1000) ||
+      (remote && g_hash_table_size(rates) >= PENDING_CALLS_MAX)) {
     finish(r, SIGNER_REQUEST_FAILED, ORG_NOSTR_SIGNER_ERR_RATELIMIT, "rate limited"); return;
   }
   gint64 *stamp = g_new(gint64, 1); *stamp = now;
-  g_hash_table_replace(s->prompt_rates, g_strdup(r->who->sender), stamp);
+  g_hash_table_replace(rates, g_strdup(rate_key), stamp);
   r->preview = build_preview(r->op, r->a, r->b);
   r->announced = TRUE;
   notify_request(r);
@@ -1685,6 +1705,12 @@ void signer_approval_service_connection_closed(SignerApprovalService *s, const g
 }
 void signer_approval_service_cancel_principal(SignerApprovalService *s, const gchar *principal) {
   g_return_if_fail(owner_ok(s));
+  /* A privileged revocation ends the old pairing lifecycle. A subsequently
+   * issued offer should not inherit its pairing-review cooldown. */
+  if (principal && g_str_has_prefix(principal, "nip46:")) {
+    g_autofree gchar *pairing_key = g_strconcat("pairing:", principal, NULL);
+    g_hash_table_remove(s->remote_prompt_rates, pairing_key);
+  }
   signer_permissions_invalidate_flows(s->permissions, principal, NULL, NULL);
   g_autoptr(GPtrArray) requests = requests_copy(s);
   for (guint i = 0; i < requests->len; i++) {
@@ -1717,6 +1743,10 @@ SignerPermissions *signer_approval_service_permissions(SignerApprovalService *s)
   g_return_val_if_fail(owner_ok(s), NULL); return s->permissions;
 }
 #ifdef NIP55L_TEST_TRUST_ENV
+void signer_approval_service_test_prompt_clock(SignerApprovalService *s, gint64 (*clock)(void)) {
+  g_return_if_fail(owner_ok(s) && !g_hash_table_size(s->prompt_rates) && !g_hash_table_size(s->remote_prompt_rates));
+  s->prompt_clock = clock;
+}
 void signer_approval_service_test_after_backend(SignerApprovalService *s, void (*hook)(gpointer), gpointer data) {
   g_return_if_fail(owner_ok(s) && g_hash_table_size(s->requests) == 0);
   s->after_backend = hook; s->after_backend_data = data;

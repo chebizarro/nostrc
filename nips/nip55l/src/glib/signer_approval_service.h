@@ -77,6 +77,7 @@ SignerApprovalService *signer_get_approval_service(void);
 /* Owner-context coarse inventory signal after a successful custody mutation. */
 void signer_notify_identities_changed(void);
 #ifdef NIP55L_TEST_TRUST_ENV
+void signer_approval_service_test_prompt_clock(SignerApprovalService *service, gint64 (*clock)(void));
 /* Test-only external-I/O seam: blocks a worker after backend return, before
  * owner delivery. Never built into distribution builds (BUILD_TESTING=OFF). */
 void signer_approval_service_test_after_backend(SignerApprovalService *service,

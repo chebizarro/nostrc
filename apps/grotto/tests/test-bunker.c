@@ -162,7 +162,8 @@ typedef struct {
     BunkerTestRelay *relay;
     NostrNip46Session *sender;
     gchar *secret, *client, *transport, *response;
-    guint dispatched;
+    guint dispatched, responses;
+    gint rejected_ack;
     GThread *owner;
     NostrNip46BunkerRequest *pending;
 } Wire;
@@ -173,6 +174,7 @@ static void wire_capture(const gchar *json, gpointer data) {
     g_assert_cmpstr(nostr_event_get_pubkey(event), ==, w->transport);
     gchar *plain = NULL;
     g_assert_cmpint(nostr_nip46_client_nip44_decrypt(w->sender, w->transport, nostr_event_get_content(event), &plain), ==, 0);
+    w->responses++;
     g_free(w->response); w->response = plain; nostr_event_free(event);
 }
 static void wire_init(Wire *w, BunkerTestRelay *relay, const gchar *transport) {
@@ -182,9 +184,8 @@ static void wire_init(Wire *w, BunkerTestRelay *relay, const gchar *transport) {
     g_assert_cmpint(nostr_nip46_client_set_secret(w->sender, w->secret), ==, 0);
     bunker_test_relay_set_event_callback(relay, wire_capture, w);
 }
-static void wire_inject_at(Wire *w, const gchar *method, gint64 created) {
+static void wire_inject_json(Wire *w, const gchar *plain, gint64 created) {
     g_clear_pointer(&w->response, g_free);
-    g_autofree gchar *plain = nostr_nip46_request_build(method, method, NULL, 0);
     gchar *cipher = NULL;
     g_assert_cmpint(nostr_nip46_client_nip44_encrypt(w->sender, w->transport, plain, &cipher), ==, 0);
     NostrEvent *event = nostr_event_new(); nostr_event_set_kind(event, NOSTR_EVENT_KIND_NIP46);
@@ -194,6 +195,10 @@ static void wire_inject_at(Wire *w, const gchar *method, gint64 created) {
     g_assert_cmpint(nostr_event_sign(event, w->secret), ==, 0);
     g_autofree gchar *json = nostr_event_serialize(event); nostr_event_free(event);
     bunker_test_relay_inject(w->relay, json);
+}
+static void wire_inject_at(Wire *w, const gchar *method, gint64 created) {
+    g_autofree gchar *plain = nostr_nip46_request_build(method, method, NULL, 0);
+    wire_inject_json(w, plain, created);
 }
 static void wire_inject(Wire *w, const gchar *method) { wire_inject_at(w, method, time(NULL)); }
 static void wire_expect(Wire *w, const gchar *error) {
@@ -212,6 +217,10 @@ static void wire_clear(Wire *w) {
     secure_wipe(w->secret, strlen(w->secret)); free(w->secret); free(w->client);
     g_free(w->transport); g_free(w->response);
 }
+static void record_rejected_ack(int accepted, void *data) {
+    Wire *w = data;
+    g_atomic_int_set(&w->rejected_ack, accepted ? 2 : 1);
+}
 static void deferred_request(GNostrNip46Bunker *bunker, NostrNip46BunkerRequest *request, gpointer data) {
     (void)bunker; Wire *w = data;
     g_assert_true(g_thread_self() == w->owner);
@@ -221,7 +230,9 @@ static void deferred_request(GNostrNip46Bunker *bunker, NostrNip46BunkerRequest 
     if (!strcmp(nostr_nip46_bunker_request_rpc(request)->method, "pending")) {
         w->pending = nostr_nip46_bunker_request_ref(request); return;
     }
-    g_assert_cmpint(nostr_nip46_bunker_request_complete(request, "\"handled\"", NULL), ==, 0);
+    gboolean reject = !strcmp(nostr_nip46_bunker_request_rpc(request)->method, "rejected");
+    g_assert_cmpint(nostr_nip46_bunker_request_complete_full(request, "\"handled\"", NULL,
+        NULL, reject ? record_rejected_ack : NULL, w), ==, 0);
     g_assert_cmpint(nostr_nip46_bunker_request_complete(request, "\"twice\"", NULL), ==, -1);
 }
 static void test_request_boundary(void) {
@@ -252,7 +263,31 @@ static void test_request_boundary(void) {
     nostr_nip46_bunker_request_unref(w.pending); w.pending = NULL; wire_expect(&w, NULL);
     const gchar *methods[] = {"connect", "get_public_key", "sign_event", "nip04_encrypt", "nip04_decrypt", "nip44_encrypt", "nip44_decrypt", "ping", "get_relays", "unknown"};
     for (guint i = 0; i < G_N_ELEMENTS(methods); i++) { wire_inject(&w, methods[i]); wire_expect(&w, NULL); }
-    g_assert_cmpuint(w.dispatched, ==, G_N_ELEMENTS(methods) + 2);
+    const struct { const gchar *body, *error; } malformed[] = {
+        {"\"method\":\"get_public_key\",\"params\":null", NULL},
+        {"\"method\":\"sign_event\",\"params\":null", "invalid_params"},
+        {"\"method\":\"get_public_key\"", "invalid_params"},
+        {"\"method\":\"get_public_key\",\"params\":[{}]", "invalid_params"},
+        {"\"params\":[]", "invalid_params"},
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(malformed); i++) {
+        g_autofree gchar *id = g_strdup_printf("raw-%u", i);
+        g_autofree gchar *json = g_strdup_printf("{\"id\":\"%s\",%s}", id, malformed[i].body);
+        wire_inject_json(&w, json, time(NULL)); wire_expect(&w, malformed[i].error);
+        NostrNip46Response response = {0};
+        g_assert_cmpint(nostr_nip46_response_parse(w.response, &response), ==, 0);
+        g_assert_cmpstr(response.id, ==, id);
+        nostr_nip46_response_free(&response);
+    }
+    g_assert_cmpuint(w.dispatched, ==, G_N_ELEMENTS(methods) + 3);
+    guint before = w.responses;
+    wire_inject_json(&w, "{\"id\":\"not-a-request\",\"method\":null,\"result\":\"pong\"}", time(NULL));
+    bunker_test_relay_reject_publishes(relay, TRUE);
+    wire_inject(&w, "rejected"); wire_expect(&w, NULL);
+    g_assert_cmpuint(w.responses, ==, before + 1);
+    bunker_test_relay_reject_publishes(relay, FALSE);
+    wire_inject(&w, "after-rejection"); wire_expect(&w, NULL);
+    g_assert_cmpint(g_atomic_int_get(&w.rejected_ack), ==, 1);
     wire_inject(&w, "pending"); bound = g_timeout_add_seconds(10, failure_bound, NULL);
     while (!w.pending) g_main_context_iteration(NULL, TRUE);
     g_source_remove(bound); gnostr_nip46_bunker_stop(bunker);
@@ -336,11 +371,13 @@ static void test_method_ceiling(void) {
     g_source_remove(bound); Wire w = {0}; wire_init(&w, relay, bunker_service_get_transport_pubkey(service));
     const gchar *methods[] = {"get_public_key", "ping", "get_relays", "switch_relays", "auth_url", "disconnect"};
     for (guint i = 0; i < G_N_ELEMENTS(methods); i++) { wire_inject(&w, methods[i]); wire_expect(&w, "unsupported_method"); }
-    /* A rejected OK is not a successful publish or a usable subscription. */
     bunker_test_relay_reject_publishes(relay, TRUE); wire_inject(&w, "unknown"); wire_expect(&w, "unsupported_method");
-    bound = g_timeout_add_seconds(10, failure_bound, NULL);
-    while (bunker_service_get_state(service) != BUNKER_STATE_OFFLINE) g_main_context_iteration(NULL, TRUE);
-    g_source_remove(bound);
+    /* The single reply worker must process OK false before publishing this
+     * next response. No new subscription/EOSE is needed to remain ready. */
+    bunker_test_relay_reject_publishes(relay, FALSE);
+    wire_inject(&w, "another-request"); wire_expect(&w, "unsupported_method");
+    while (g_main_context_iteration(NULL, FALSE)) {}
+    g_assert_cmpint(bunker_service_get_state(service), ==, BUNKER_STATE_RUNNING);
     wire_clear(&w); bunker_service_free(service); bunker_test_relay_free(relay);
 }
 static void test_relay_rejections(void) {
