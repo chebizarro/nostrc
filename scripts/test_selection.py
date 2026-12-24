@@ -392,7 +392,10 @@ def classify(policy, path, executable=False):
         # Analysis probe scripts are retained documentation evidence, not gate inputs.
         probe_evidence = (any(r.get("prefix") == "docs/analysis" for r in rules)
                           and re.fullmatch(r"docs/analysis/[^/]+-probe-\d{4}-\d{2}-\d{2}/.+", path) is not None)
-        allowed = (path == "LICENSE" or path.startswith(".beads/")
+        triage_archive = (not executable and re.fullmatch(
+            r"docs/investigations/beads-triage-2026-11-21/(?:final-buckets\.csv|results/[\w-]+\.tsv|slices/[\w-]+\.jsonl)",
+            path) is not None)
+        allowed = (path == "LICENSE" or path.startswith(".beads/") or triage_archive
                    or (path.startswith("docs/") and not executable
                        and PurePosixPath(path).suffix in {
                            ".md", ".rst", ".txt", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"})

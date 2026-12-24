@@ -28733,6 +28733,17 @@
     },
     {
       "effect": "impact",
+      "exact": "flake.lock",
+      "nodes": [
+        "packaging.groundhog",
+        "packaging.grotto",
+        "packaging.shared",
+        "version.contract"
+      ],
+      "reason": "Pins the dependencies of the shared desktop Nix packaging."
+    },
+    {
+      "effect": "impact",
       "nodes": [
         "packaging.shared"
       ],

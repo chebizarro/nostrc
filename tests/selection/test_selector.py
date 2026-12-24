@@ -241,6 +241,24 @@ class PolicyTests(unittest.TestCase):
         for unrelated in ("docs/investigations/unknown.patch", "docs/investigations/run.sh"):
             self.assertTrue(s.classify(p, unrelated)["unclassified"])
 
+    def test_archived_triage_data_is_not_an_execution_input(self):
+        p = s.load_inventory(ROOT / "tests/selection/inventory.json")
+        archive = "docs/investigations/beads-triage-2026-11-21/"
+        for entry in ("final-buckets.csv", "results/grotto.tsv", "slices/grotto.jsonl"):
+            with self.subTest(entry=entry):
+                self.assertEqual(s.classify(p, archive + entry)["effect"], "non_execution")
+                self.assertTrue(s.classify(p, archive + entry, executable=True)["unclassified"])
+        for path in (archive + "results/run.sh", "docs/investigations/other.csv"):
+            self.assertTrue(s.classify(p, path)["unclassified"])
+
+    def test_nix_lock_selects_the_same_consumers_as_the_flake(self):
+        p = s.load_inventory(ROOT / "tests/selection/inventory.json")
+        lock = s.classify(p, "flake.lock")
+        self.assertEqual(lock["effect"], "impact")
+        self.assertEqual(lock["nodes"], s.classify(p, "flake.nix")["nodes"])
+        self.assertEqual(plan(p, paths=("flake.lock",))["selected_checks"],
+                         plan(p, paths=("flake.nix",))["selected_checks"])
+
     def test_inventory_covers_all_tracked_paths_or_explicit_broadening(self):
         p = s.load_inventory(ROOT / "tests/selection/inventory.json")
         import os
