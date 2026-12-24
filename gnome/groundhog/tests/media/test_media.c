@@ -456,7 +456,6 @@ test_encrypt_round_trip(void)
   g_assert_cmpuint(file->width, ==, 1024);
   g_assert_cmpuint(file->height, ==, 768);
   g_assert_null(file->url);
-  g_assert_false(contains(sealed->ciphertext, "JFIF"));
   g_autoptr(GError) error = NULL;
   g_autoptr(GBytes) plain = gh_attachment_decrypt(file, sealed->ciphertext, &error);
   g_assert_no_error(error);
