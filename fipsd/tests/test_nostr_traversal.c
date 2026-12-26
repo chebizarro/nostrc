@@ -696,7 +696,8 @@ static void dispatcher_slow(void)
         assert(fixture_poll(&p, 1, 3000) > 0);
         ssize_t nread = recv(fd, (char *)wire, sizeof wire, 0);
         fipsd_punch_packet packet;
-        assert(nread == sizeof wire && fipsd_punch_parse(wire, sizeof wire, &packet));
+        assert(nread == sizeof wire);
+        assert(fipsd_punch_parse(wire, sizeof wire, &packet));
         if (packet.ack && packet.sequence == sequence) break;
     }
     for (;;) {

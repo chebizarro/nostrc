@@ -195,6 +195,9 @@ find_path(SECP256K1_INCLUDE_DIR NAMES secp256k1.h REQUIRED)
 target_include_directories(nostr SYSTEM PUBLIC ${SECP256K1_INCLUDE_DIR})
 # libnostr uses SSL_CTX APIs (TLS policy), so link both SSL and Crypto
 target_link_libraries(nostr PUBLIC ${LWS_LIBRARIES} libgo OpenSSL::SSL OpenSSL::Crypto ${SECP256K1_LIB})
+if(WIN32)
+  target_link_libraries(nostr PUBLIC ws2_32)
+endif()
 if(NOSTR_WITH_GLIB)
   target_link_libraries(nostr PUBLIC PkgConfig::GLIB)
 endif()
@@ -654,6 +657,9 @@ if(LIBNOSTR_WITH_NOSTRDB AND TARGET nostrdb)
   endif()
 endif()
 string(APPEND NOSTR_PKG_LIBS_PRIVATE " ${_core_LIBS}")
+if(WIN32)
+  string(APPEND NOSTR_PKG_LIBS_PRIVATE " -lws2_32")
+endif()
 # Derive the prefix from the installed .pc, including multiarch lib directories.
 # This also honors cmake --install --prefix instead of baking the build prefix.
 file(RELATIVE_PATH LIBNOSTR_PC_PREFIX_RELATIVE

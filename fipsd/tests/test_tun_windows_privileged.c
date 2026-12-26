@@ -101,7 +101,8 @@ static int device_round(fips_identity *id, unsigned round)
     uint64_t luid = fipsd_tun_wintun_luid(t);
     fipsd_winnet_address a; fipsd_winnet_route r; bool present = false; uint32_t mtu = 0;
     fips_ipv6_address our = fipsd_tun_address(t);
-    assert(fipsd_winnet_node_address(luid, our.bytes, &a) && fipsd_winnet_mesh_route(luid, &r));
+    assert(fipsd_winnet_node_address(luid, our.bytes, &a));
+    assert(fipsd_winnet_mesh_route(luid, &r));
     if (fipsd_winnet_has_address(&a, &present) || !present) { fputs("IP Helper: no /128 on the adapter\n", stderr); ++failures; }
     if (fipsd_winnet_has_route(&r, &present) || !present) { fputs("IP Helper: no fd00::/8 route\n", stderr); ++failures; }
     if (fipsd_winnet_get_mtu(luid, &mtu) || mtu != 1280) { fprintf(stderr, "IP Helper: MTU %u\n", mtu); ++failures; }

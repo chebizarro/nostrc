@@ -35,7 +35,8 @@ int main(void)
     ip_addr_t local, remote;
     lwip_init();
     tcp_slowtmr(); /* a nonzero tick gives rttest a distinguishable sample */
-    assert(ipaddr_aton("fd00::1", &local) && ipaddr_aton("fd00::2", &remote));
+    assert(ipaddr_aton("fd00::1", &local));
+    assert(ipaddr_aton("fd00::2", &remote));
     assert(netif_add_noaddr(&n, NULL, init, NULL));
     netif_ip6_addr_set(&n, 0, ip_2_ip6(&local));
     netif_ip6_addr_set_state(&n, 0, IP6_ADDR_PREFERRED);

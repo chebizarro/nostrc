@@ -673,7 +673,8 @@ static void adopt_inbound(void *arg)
     for (unsigned via_dial = 0; via_dial < 2; ++via_dial) {
         int raw = raw_connect(f);
         tcp_endpoint local = {.len = sizeof local.address}; fips_transport_addr peer;
-        assert(getsockname(raw, (struct sockaddr *)&local.address, &local.len) == 0 && tcp_endpoint_addr(&local, &peer));
+        assert(getsockname(raw, (struct sockaddr *)&local.address, &local.len) == 0);
+        assert(tcp_endpoint_addr(&local, &peer));
         assert(receive(inbound_held) == b->user);
         if (via_dial) assert(b->ops->connect_async(b, &peer) == 0);
         else assert(b->ops->connection_state(b, &peer) == FIPSD_TRANSPORT_CONN_CONNECTING);

@@ -199,7 +199,9 @@ static void inject_advert(size_t to, const char *service, const char *npub, cons
     fipsd_mdns_advert_label(npub, label, sizeof label);
     snprintf(host, sizeof host, "%s.local.", label);
     fipsd_mdns_name svc, inst, h;
-    assert(fipsd_mdns_name_from_text(service, &svc) && fipsd_mdns_name_prepend(label, &svc, &inst) && fipsd_mdns_name_from_text(host, &h));
+    assert(fipsd_mdns_name_from_text(service, &svc));
+    assert(fipsd_mdns_name_prepend(label, &svc, &inst));
+    assert(fipsd_mdns_name_from_text(host, &h));
     fipsd_mdns_writer w; fipsd_mdns_writer_init(&w, buf, sizeof buf, 0, FIPSD_MDNS_FLAG_QR | FIPSD_MDNS_FLAG_AA);
     fipsd_mdns_rr_ptr(&rr, &svc, &inst, 4500); assert(fipsd_mdns_put_rr(&w, FIPSD_MDNS_ANSWER, &rr, 0, false));
     fipsd_mdns_rr_srv(&rr, &inst, 9, &h, 120, true); assert(fipsd_mdns_put_rr(&w, FIPSD_MDNS_ANSWER, &rr, 0, false));
