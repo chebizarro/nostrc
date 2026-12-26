@@ -352,7 +352,8 @@ static void expect_marked(fixture *f, uint32_t id, size_t n, uint8_t mark)
 static udp_socket *sender_socket(fipsd_transport *t, const fips_transport_addr *to)
 {
     udp_instance *u = t->user; fips_transport_addr numeric; fipsd_udp_endpoint e;
-    assert(fipsd_udp_resolve(&u->dns, to, AF_INET, &e) && fipsd_udp_endpoint_addr(&e, &numeric));
+    assert(fipsd_udp_resolve(&u->dns, to, AF_INET, &e));
+    assert(fipsd_udp_endpoint_addr(&e, &numeric));
     nsync_mu_lock(&u->mu);
     udp_socket *s = u->listener;
     for (size_t i = 0; i < u->config.peer_capacity; ++i)

@@ -914,7 +914,8 @@ static void dial_backoff_body(void)
     raw *x = raw_new(31, NULL, 31); raw_serve(x, FIPSD_BLE_DEFAULT_PSM, 0);
     tnode_start(a); await_free(a, FIPSD_TRANSPORT_BECAME_PRESENT, NULL);
     fips_transport_addr ra, xa;
-    assert(fipsd_ble_peer_to_addr(&r->peer, &ra) && fipsd_ble_peer_to_addr(&x->peer, &xa));
+    assert(fipsd_ble_peer_to_addr(&r->peer, &ra));
+    assert(fipsd_ble_peer_to_addr(&x->peer, &xa));
     fipsd_ble_radio_set_refuse(r->radio, true);
     assert(a->t->ops->connect_async(a->t, &ra) == 0); await_free(a, FIPSD_TRANSPORT_DISCONNECTED, &ra);
     uint64_t connects = fipsd_ble_radio_stats_read(a->radio).connects;
@@ -1076,7 +1077,9 @@ static void psm_body(void)
     raw *r3 = raw_new(12, &r3c, 12); raw_serve(r3, FIPSD_BLE_DEFAULT_PSM, 0);
     tnode_start(a);
     fips_transport_addr ra_addr, r2_addr, r3_addr;
-    assert(fipsd_ble_peer_to_addr(&r->peer, &ra_addr) && fipsd_ble_peer_to_addr(&r2->peer, &r2_addr) && fipsd_ble_peer_to_addr(&r3->peer, &r3_addr));
+    assert(fipsd_ble_peer_to_addr(&r->peer, &ra_addr));
+    assert(fipsd_ble_peer_to_addr(&r2->peer, &r2_addr));
+    assert(fipsd_ble_peer_to_addr(&r3->peer, &r3_addr));
     await_free(a, FIPSD_TRANSPORT_DISCOVERED, &ra_addr); await_free(a, FIPSD_TRANSPORT_DISCOVERED, &r2_addr);
     await_free(a, FIPSD_TRANSPORT_DISCOVERED, &r3_addr);
     /* the advertised PSM is dialled; a refusal forgets it, and the fallback then reaches the listener */
@@ -1194,8 +1197,10 @@ static void claims_body(void)
     tnode *a = tnode_new(1, NULL, &c, true); tnode_start(a); await_free(a, FIPSD_TRANSPORT_BECAME_PRESENT, NULL);
     raw *r1 = raw_new(20, NULL, 70), *r2 = raw_new(21, NULL, 70), *r3 = raw_new(22, NULL, 70), *r4 = raw_new(23, NULL, 71);
     fips_transport_addr a1, a2, a3, a4;
-    assert(fipsd_ble_peer_to_addr(&r1->peer, &a1) && fipsd_ble_peer_to_addr(&r2->peer, &a2) &&
-        fipsd_ble_peer_to_addr(&r3->peer, &a3) && fipsd_ble_peer_to_addr(&r4->peer, &a4));
+    assert(fipsd_ble_peer_to_addr(&r1->peer, &a1));
+    assert(fipsd_ble_peer_to_addr(&r2->peer, &a2));
+    assert(fipsd_ble_peer_to_addr(&r3->peer, &a3));
+    assert(fipsd_ble_peer_to_addr(&r4->peer, &a4));
     fipsd_ble_stream *s1 = raw_connect(r1, a, 0); raw_hello(r1, s1, 0); await_free(a, FIPSD_TRANSPORT_DISCOVERED, &a1);
     /* an unverified claim declines nothing: the claimed node's next link is admitted beside it */
     fipsd_ble_stream *s2 = raw_connect(r2, a, 0); raw_hello(r2, s2, 0); await_free(a, FIPSD_TRANSPORT_DISCOVERED, &a2);

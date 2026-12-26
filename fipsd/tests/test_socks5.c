@@ -137,7 +137,9 @@ static s5_request *request(fixture *f)
 static fipsd_socks5_target target(const fips_transport_addr *a)
 {
     const char *text; size_t n; fipsd_socks5_target t;
-    assert(fips_transport_addr_as_str(a, &text, &n) == FIPS_OK && fipsd_socks5_target_parse(text, n, true, &t)); return t;
+    assert(fips_transport_addr_as_str(a, &text, &n) == FIPS_OK);
+    assert(fipsd_socks5_target_parse(text, n, true, &t));
+    return t;
 }
 /* The relay works both ways: the CONNECT reached the target listener. */
 static void relayed(int client, int listen_fd)
