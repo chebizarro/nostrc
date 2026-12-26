@@ -1364,6 +1364,23 @@ answer_held_signer(GhTestSigner *signer, guint index, gboolean deny)
   g_object_unref(invocation);
 }
 
+static gboolean kept_on(WireRelay *relay, const gchar *id);
+
+typedef struct {
+  App *app;
+  const gchar *previous_id;
+} LegacyOnBothWait;
+
+static gboolean
+legacy_on_both(gpointer data)
+{
+  LegacyOnBothWait *wait = data;
+  const gchar *id = gh_mls_service_get_key_package_id_for_format(
+    wait->app->service, GH_MLS_KEY_PACKAGE_FORMAT_LEGACY);
+  return id && g_strcmp0(id, wait->previous_id) != 0 &&
+         kept_on(&wait->app->world->w, id) && kept_on(&wait->app->world->h, id);
+}
+
 static void
 check_companion_signer_failure(gboolean adopted_first)
 {
@@ -1374,6 +1391,11 @@ check_companion_signer_failure(gboolean adopted_first)
   world_up(&w, keys, G_N_ELEMENTS(keys));
   App *bob = &w.apps[BOB];
   wait_published(bob);
+  /* Restart cancels outstanding publishes; W alone does not establish H's baseline. */
+  LegacyOnBothWait legacy = { bob, NULL };
+  spin_until(legacy_on_both, &legacy, "initial legacy KeyPackage on W and H");
+  g_autofree gchar *initial_id = g_strdup(gh_mls_service_get_key_package_id_for_format(
+    bob->service, GH_MLS_KEY_PACKAGE_FORMAT_LEGACY));
 
   w.signer.hold_key_packages = TRUE;
   world_legacy_only = FALSE;
@@ -1395,10 +1417,8 @@ check_companion_signer_failure(gboolean adopted_first)
                        FALSE);
   }
   w.signer.hold_key_packages = FALSE;
-  FormatCountWait repaired_w = { &w.w, BOB, GH_MLS_KEY_PACKAGE_FORMAT_LEGACY, 2 };
-  FormatCountWait repaired_h = { &w.h, BOB, GH_MLS_KEY_PACKAGE_FORMAT_LEGACY, 2 };
-  spin_until(format_count_reached, &repaired_w, "legacy repair on W after signer denial");
-  spin_until(format_count_reached, &repaired_h, "legacy repair on H after signer denial");
+  legacy.previous_id = initial_id;
+  spin_until(legacy_on_both, &legacy, "legacy repair on W and H after signer denial");
   wait_published(bob);
   g_assert_cmpint(newest_key_package_format(&w.w, BOB), ==, GH_MLS_KEY_PACKAGE_FORMAT_LEGACY);
   g_assert_cmpint(newest_key_package_format(&w.h, BOB), ==, GH_MLS_KEY_PACKAGE_FORMAT_LEGACY);
