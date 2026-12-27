@@ -1247,6 +1247,50 @@ test_message_store_size(Fixture *f, gconstpointer data)
 }
 
 static void
+count_notify(GObject *object, GParamSpec *pspec, gpointer data)
+{
+  (void)object;
+  (void)pspec;
+  (*(guint *)data)++;
+}
+
+static gboolean
+is_cleared(gpointer data)
+{
+  return *(gpointer *)data == NULL;
+}
+
+/* nostrc-jpldq: the size completion is dispatched on the main context, which
+ * this case does not iterate until the dialog is gone, so it always arrives
+ * after dispose. It must be dropped, not write into the dead dialog's row,
+ * and it must release the row. */
+static void
+test_message_store_size_outlives_dialog(Fixture *f, gconstpointer data)
+{
+  (void)data;
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *dir = g_dir_make_tmp("groundhog-prefs-size-XXXXXX", &error);
+  g_assert_no_error(error);
+  g_autofree gchar *path = g_build_filename(dir, "store.db", NULL);
+  g_assert_true(g_file_set_contents(path, "12345", -1, &error));
+  g_assert_no_error(error);
+
+  gpointer row = child(f, "storage_used_row");
+  guint subtitle_changes = 0;
+  g_object_add_weak_pointer(row, &row);
+  gh_preferences_dialog_set_message_store(f->dialog, path, FALSE);
+  g_signal_connect(row, "notify::subtitle", G_CALLBACK(count_notify), &subtitle_changes);
+  g_clear_object(&f->dialog);
+  /* Only the pending size task keeps the row alive now. */
+  g_assert_nonnull(row);
+  g_assert_true(g_str_has_prefix(adw_action_row_get_subtitle(row), "Checking"));
+  spin_until(is_cleared, &row);
+  g_assert_cmpuint(subtitle_changes, ==, 0);
+  g_assert_cmpint(g_unlink(path), ==, 0);
+  g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void
 test_verify_key_and_signer(Fixture *f, gconstpointer data)
 {
   (void)data;
@@ -2291,6 +2335,7 @@ main(int argc, char **argv)
   ADD("account-rows", test_account_rows, build);
   ADD("private-relays", test_private_relays, build);
   ADD("message-store-size", test_message_store_size, build);
+  ADD("message-store-size-outlives-dialog", test_message_store_size_outlives_dialog, build);
   ADD("verify-key-and-signer", test_verify_key_and_signer, build);
   ADD("key-package-row", test_key_package_row, all);
   ADD("key-package-row-no-feature", test_key_package_row,
