@@ -227,6 +227,22 @@ GhStore *gh_store_open_ephemeral(const gchar *account_pubkey, GhClock *clock,
                                  GError **error);
 /* Rolls back an open transaction (a bug; logged), truncates the WAL, closes. */
 void gh_store_close(GhStore *store);
+
+/* Staged migration: the account opener keys a second connection while it
+ * still has the key. The worker alone uses that connection; synchronous
+ * callers keep the original one and never join the worker's transactions. */
+gboolean gh_store_enable_worker(GhStore *store, GBytes *key, GError **error);
+gboolean gh_store_has_worker(GhStore *store);
+typedef gboolean (*GhStoreWorkFunc)(GhStore *connection, gpointer data, GError **error);
+typedef void (*GhStoreWorkDone)(gpointer data, const GError *error);
+/* Requires an enabled worker. Submit on the store's owner context, which
+ * also receives done. run executes inside a worker-owned transaction and
+ * must leave any savepoints it opens balanced. The next job waits until
+ * completion returns. Retiring the store cancels unstarted jobs. */
+void gh_store_submit(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
+                     gpointer data, GDestroyNotify destroy);
+/* Retire snapshots queued before a change to the main-context write policy. */
+void gh_store_invalidate_work(GhStore *store);
 /* Forget account at the store level (§3.8 steps 2-3): closes @store, destroys
  * the key item through the provider, then unlinks the account directory (never
  * following symlinks). The unlink runs even if key destruction fails, and that

@@ -525,6 +525,70 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
                          error);
 }
 
+void
+gh_conversation_admission_free(gpointer data)
+{
+  GhConversationAdmission *admission = data;
+  g_weak_ref_clear(&admission->model);
+  g_object_unref(admission->message);
+  g_free(admission->wrap_id);
+  if (admission->destroy)
+    admission->destroy(admission->data);
+  g_free(admission);
+}
+
+void
+gh_conversation_admission_done(gpointer data, const GError *error)
+{
+  GhConversationAdmission *admission = data;
+  g_autoptr(GhConversationStore) self = g_weak_ref_get(&admission->model);
+  g_autoptr(GError) local_error = NULL;
+  GhConversationAddResult result = GH_CONVERSATION_ADD_FAILED;
+  if (!error && self)
+    result = apply_admission(self, admission->generation, admission->message,
+                             admission->wrap_id, admission->disposition, FALSE,
+                             admission->commit, &local_error);
+  admission->done(admission->message, admission->wrap_id, result,
+                  error ? error : local_error, admission->data);
+}
+
+void
+gh_conversation_store_admit_inbound(GhConversationStore *self, GhMessage *message,
+                                    const gchar *wrap_id, GhConversationAdmissionDone done,
+                                    gpointer data, GDestroyNotify destroy)
+{
+  g_autoptr(GError) error = NULL;
+  gpointer delegate_data = NULL;
+  const GhConversationDelegate *delegate =
+    delegate_for(self, backend_of_message(message), &delegate_data);
+  GhConversationAddResult result = GH_CONVERSATION_ADD_FAILED;
+  if (delegate && delegate->submit_admission && self->account &&
+      g_strcmp0(gh_message_get_account(message), self->account) == 0) {
+    GhMessageDisposition disposition;
+    if (!gh_conversation_store_classify(self, message, &disposition, &error))
+      goto finished;
+    GhConversationAdmission *admission = g_new0(GhConversationAdmission, 1);
+    g_weak_ref_init(&admission->model, self);
+    admission->generation = self->binding_generation;
+    admission->message = g_object_ref(message);
+    admission->wrap_id = g_strdup(wrap_id);
+    admission->disposition = disposition;
+    admission->commit = (GhConversationCommit){ .unread = -1, .seq = -1 };
+    admission->done = done;
+    admission->data = data;
+    admission->destroy = destroy;
+    if (delegate->submit_admission(delegate_data, admission))
+      return;
+    admission->destroy = NULL;
+    gh_conversation_admission_free(admission);
+  }
+  result = gh_conversation_store_admit(self, message, wrap_id, &error);
+finished:
+  done(message, wrap_id, result, error, data);
+  if (destroy)
+    destroy(data);
+}
+
 GhConversationAddResult
 gh_conversation_store_add_message(GhConversationStore *self, GhMessage *message,
                                   GError **error)

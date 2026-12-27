@@ -405,7 +405,9 @@ open_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancellab
                                         GH_STORE_OPEN_ALLOW_CORRUPT, &error);
     job->corrupt = job->store != NULL;
   }
-  /* The key leaves memory as soon as the store is keyed. */
+  if (job->store && !job->corrupt && !gh_store_enable_worker(job->store, job->key, &error))
+    g_clear_pointer(&job->store, gh_store_close);
+  /* The key leaves memory as soon as both connections are keyed. */
   g_clear_pointer(&job->key, g_bytes_unref);
   if (job->store && !job->corrupt) {
     /* Exclusive ownership from open through migration, then a single handoff

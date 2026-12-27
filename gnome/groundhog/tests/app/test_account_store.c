@@ -1448,6 +1448,116 @@ deliver_and_settle(Fixture *f, const gchar *wrap, const gchar *rumor_id)
   gh_test_spin_until(message_listed, &wait);
 }
 
+typedef struct {
+  GThread *owner;
+  GMutex mutex;
+  GCond cond;
+  gint entered;
+  gboolean release;
+  gboolean completed;
+} AdmissionBarrier;
+
+static gboolean
+hold_admission_worker(GhStore *store, gpointer data, GError **error)
+{
+  (void)error;
+  AdmissionBarrier *barrier = data;
+  g_assert_true(g_thread_self() != barrier->owner);
+  g_assert_cmpuint(gh_store_get_transaction_depth(store), ==, 1);
+  g_mutex_lock(&barrier->mutex);
+  g_atomic_int_set(&barrier->entered, TRUE);
+  g_main_context_wakeup(NULL);
+  while (!barrier->release)
+    g_cond_wait(&barrier->cond, &barrier->mutex);
+  g_mutex_unlock(&barrier->mutex);
+  return TRUE;
+}
+
+static void
+admission_barrier_done(gpointer data, const GError *error)
+{
+  AdmissionBarrier *barrier = data;
+  g_assert_no_error(error);
+  g_assert_true(g_thread_self() == barrier->owner);
+  barrier->completed = TRUE;
+}
+
+static gboolean
+admission_barrier_entered(gpointer data)
+{
+  return g_atomic_int_get(&((AdmissionBarrier *)data)->entered);
+}
+
+static gboolean
+inbox_waiting_for_commit(gpointer data)
+{
+  Fixture *f = data;
+  GhDmInboxCounters counters;
+  gh_dm_inbox_get_counters(f->inbox, &counters);
+  return f->signer.calls == 2 && counters.pending == 1 && counters.in_flight == 0 &&
+    gh_dm_inbox_get_state(f->inbox) == GH_DM_INBOX_LIVE;
+}
+
+enum { INBOX_COMMIT, INBOX_FAIL_WRITE, INBOX_REBIND_MODEL };
+
+static void
+test_inbox_worker_checkpoint(gconstpointer data)
+{
+  gint scenario = GPOINTER_TO_INT(data);
+  gboolean fail_write = scenario == INBOX_FAIL_WRITE;
+  gboolean rebind = scenario == INBOX_REBIND_MODEL;
+  Fixture f = { 0 };
+  fixture_up(&f, 2);
+  stack_up(&f);
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  publish_inbox_list(&f, 2);
+  GhStore *store = gh_account_store_get_store(f.store);
+  g_assert_true(gh_store_has_worker(store));
+  if (fail_write)
+    g_assert_true(gh_store_exec(store, "CREATE TRIGGER fail_inbox_insert BEFORE INSERT ON messages "
+      "BEGIN SELECT RAISE(ABORT, 'test admission failure'); END", NULL));
+  AdmissionBarrier barrier = { .owner = g_thread_self() };
+  g_mutex_init(&barrier.mutex);
+  g_cond_init(&barrier.cond);
+  gh_store_submit(store, hold_admission_worker, admission_barrier_done,
+                  &barrier, NULL);
+  gh_test_spin_until(admission_barrier_entered, &barrier);
+  g_assert_cmpuint(gh_store_get_transaction_depth(store), ==, 0);
+
+  Req *req = open_req(&f.rec, INBOX_A);
+  g_assert_nonnull(req);
+  g_autofree gchar *rumor_id = NULL;
+  g_autofree gchar *wrap = craft_wrap(1, 2, g_get_real_time() / G_USEC_PER_SEC - 60,
+                                      "worker admission", &rumor_id);
+  g_autofree gchar *wrap_id = wrap_id_of(wrap);
+  gh_relay_scope_event(req->scope, INBOX_A, wrap);
+  gh_relay_scope_eose(req->scope, INBOX_A);
+  gh_test_spin_until(inbox_waiting_for_commit, &f);
+  g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox), ==, 0);
+  gint64 persisted = -1;
+  g_assert_true(gh_store_get_cursor(store, GH_ACCOUNT_STORE_INBOX_CURSOR, "", &persisted, NULL));
+  g_assert_cmpint(persisted, ==, 0);
+  g_assert_false(gh_conversation_store_has_message(f.model, rumor_id));
+  g_assert_false(store_seen(&f, GH_STORE_SEEN_WRAP, wrap_id));
+  if (rebind)
+    gh_conversation_store_set_account(f.model, hex[1], NULL, NULL, NULL);
+  g_mutex_lock(&barrier.mutex);
+  barrier.release = TRUE;
+  g_cond_signal(&barrier.cond);
+  g_mutex_unlock(&barrier.mutex);
+
+  gh_test_spin_until(inbox_live_and_settled, f.inbox);
+  g_assert_true(barrier.completed);
+  g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox) > 0, ==, !fail_write && !rebind);
+  g_assert_true(gh_store_get_cursor(store, GH_ACCOUNT_STORE_INBOX_CURSOR, "", &persisted, NULL));
+  g_assert_cmpint(persisted, ==, gh_dm_inbox_get_checkpoint(f.inbox));
+  g_assert_cmpint(gh_conversation_store_has_message(f.model, rumor_id), ==, !fail_write && !rebind);
+  g_assert_cmpint(store_seen(&f, GH_STORE_SEEN_WRAP, wrap_id), ==, !fail_write);
+  g_cond_clear(&barrier.cond);
+  g_mutex_clear(&barrier.mutex);
+  fixture_down(&f);
+}
+
 /* The memory-only inbox names its file like the store's directory (§3.2). */
 static void
 test_pseudonymous_names(void)
@@ -3065,6 +3175,12 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/account-store/pseudonymous-names", test_pseudonymous_names);
   g_test_add_func("/groundhog/account-store/legacy-import", test_legacy_import);
   g_test_add_func("/groundhog/account-store/restart-relists", test_restart_relists);
+  g_test_add_data_func("/groundhog/account-store/worker-checkpoint",
+                       GINT_TO_POINTER(INBOX_COMMIT), test_inbox_worker_checkpoint);
+  g_test_add_data_func("/groundhog/account-store/worker-rollback",
+                       GINT_TO_POINTER(INBOX_FAIL_WRITE), test_inbox_worker_checkpoint);
+  g_test_add_data_func("/groundhog/account-store/worker-rebind",
+                       GINT_TO_POINTER(INBOX_REBIND_MODEL), test_inbox_worker_checkpoint);
   g_test_add_func("/groundhog/account-store/ephemeral-restart-refetches",
                   test_ephemeral_restart_refetches);
   g_test_add_func("/groundhog/account-store/kc2-locked", test_kc2_locked);

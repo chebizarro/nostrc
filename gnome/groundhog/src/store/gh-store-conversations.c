@@ -403,20 +403,14 @@ admit_blocked(GhStore *store, GhMessage *message, const gchar *wrap_id, GError *
 /* T-admit (see the header): one transaction for the message, its room, its
  * seen keys and the room's read state. */
 static gboolean
-delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
-               GhMessageDisposition disposition, const GhMessagePolicyClassifier *classifier,
-               GhConversationCommit *commit, GError **error)
+persist_admission(GhStore *store, GhMessage *message, const gchar *wrap_id,
+                  GhMessageDisposition disposition, GhConversationCommit *commit, GError **error)
 {
-  (void)classifier;
-  GhStoreConversations *self = data;
-  if (!check_open(self, error))
-    return FALSE;
-  if (g_strcmp0(gh_message_get_account(message), self->account) != 0) {
+  if (g_strcmp0(gh_message_get_account(message), gh_store_get_account_pubkey(store)) != 0) {
     g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_INVALID,
                         "The message belongs to another account");
     return FALSE;
   }
-  GhStore *store = self->store;
   const gboolean own = gh_message_is_self(message);
   const gchar *room_id = gh_message_get_room_id(message);
   g_autofree gchar *title = bounded_title(gh_message_get_subject(message));
@@ -487,6 +481,94 @@ delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
 fail:
   gh_store_rollback(store);
   return FALSE;
+}
+
+static gboolean
+delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
+               GhMessageDisposition disposition, const GhMessagePolicyClassifier *classifier,
+               GhConversationCommit *commit, GError **error)
+{
+  (void)classifier;
+  GhStoreConversations *self = data;
+  return check_open(self, error) &&
+    persist_admission(self->store, message, wrap_id, disposition, commit, error);
+}
+
+typedef struct {
+  GhConversationAdmission *admission;
+  GhStoreConversations *delegate; /* owner context only; close clears its store */
+  sqlite3_int64 changes;
+} InboxAdmission;
+
+static gboolean
+run_admission(GhStore *store, gpointer data, GError **error)
+{
+  GhConversationAdmission *admission = ((InboxAdmission *)data)->admission;
+  return persist_admission(store, admission->message, admission->wrap_id,
+                           admission->disposition, &admission->commit, error);
+}
+
+/* A synchronous writer can still overtake publication during the migration
+ * (e.g. forget, block, mark read). Only in that case recheck this row before
+ * exposing a stale message or overwriting a more recent unread count. */
+static gboolean
+revalidate_admission(GhStore *store, GhConversationAdmission *admission, GError **error)
+{
+  sqlite3_stmt *stmt = prepare(store,
+    "SELECT c.request_state, c.unread_count, m.social_hidden, m.seq FROM messages m "
+    "JOIN conversations c ON c.id=m.conversation_id WHERE c.backend=1 AND c.backend_key=?1 "
+    "AND m.backend_msg_id=?2", error);
+  if (!stmt)
+    return FALSE;
+  BIND(bind_text(stmt, 1, gh_message_get_room_id(admission->message)));
+  BIND(bind_text(stmt, 2, gh_message_get_rumor_id(admission->message)));
+  gboolean found = FALSE;
+  if (!step_row(store, stmt, &found, "Checking the committed message", error))
+    goto fail;
+  GhConversationCommit *commit = &admission->commit;
+  commit->hidden = !found || sqlite3_column_int(stmt, 0) == GH_STORE_REQUEST_BLOCKED ||
+    sqlite3_column_int(stmt, 2) != 0 || sqlite3_column_int64(stmt, 3) != commit->seq;
+  commit->unread = commit->hidden ? -1 : sqlite3_column_int64(stmt, 1);
+  sqlite3_finalize(stmt);
+  return TRUE;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
+static void
+finish_admission(gpointer data, const GError *error)
+{
+  InboxAdmission *job = data;
+  GhConversationAdmission *admission = job->admission;
+  GhStore *store = job->delegate->store;
+  g_autoptr(GError) validation = NULL;
+  if (!error && check_open(job->delegate, &validation) && !admission->commit.hidden &&
+      job->changes != sqlite3_total_changes64(gh_store_get_db(store)))
+    revalidate_admission(store, admission, &validation);
+  gh_conversation_admission_done(admission, error ? error : validation);
+}
+
+static void
+inbox_admission_free(gpointer data)
+{
+  InboxAdmission *job = data;
+  gh_conversation_admission_free(job->admission);
+  g_object_unref(job->delegate);
+  g_free(job);
+}
+
+static gboolean
+submit_admission(gpointer data, GhConversationAdmission *admission)
+{
+  GhStoreConversations *self = data;
+  if (!gh_store_has_worker(self->store))
+    return FALSE;
+  InboxAdmission *job = g_new(InboxAdmission, 1);
+  *job = (InboxAdmission){ admission, g_object_ref(self),
+    sqlite3_total_changes64(gh_store_get_db(self->store)) };
+  gh_store_submit(self->store, run_admission, finish_admission, job, inbox_admission_free);
+  return TRUE;
 }
 
 /* The stored row of @message in the room, or with @newest and none, the
@@ -739,6 +821,7 @@ static const GhConversationDelegate store_delegate = {
   .has_wrap = delegate_has_wrap,
   .has_rumor = delegate_has_rumor,
   .admit = delegate_admit,
+  .submit_admission = submit_admission,
   .has_rejected = delegate_has_rejected,
   .add_rejected = delegate_add_rejected,
   .mark_read = delegate_mark_read,

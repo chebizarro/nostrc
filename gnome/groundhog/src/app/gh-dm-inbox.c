@@ -437,21 +437,19 @@ record_rejected(GhDmInbox *self, const gchar *wrap_id)
               error ? error->message : "unknown error");
 }
 
-/* One admission call: the store commits through its delegate (message and
- * seen keys together) before its model changes. */
+/* Keep the wrap pending until durability is known. An EOSE or another
+ * unwrap completing in the meantime cannot advance past it. */
 static void
-admit(GhDmInbox *self, const GhNip17Message *message, const gchar *relay_url)
+admitted(GhMessage *message, const gchar *wrap_id, GhConversationAddResult result,
+         const GError *error, gpointer data)
 {
-  g_autoptr(GError) error = NULL;
-  g_autoptr(GhMessage) parsed =
-    gh_message_new_from_rumor(self->pubkey_hex, message->rumor_json, &error);
-  GhConversationAddResult result = GH_CONVERSATION_ADD_REJECTED;
-  if (parsed) {
-    gh_message_add_relay(parsed, relay_url);
-    /* The seal's or the wrap's expiration when the rumor has none (§3.7). */
-    gh_message_set_expires_at(parsed, message->expires_at);
-    result = gh_conversation_store_admit(self->store, parsed, message->wrap_id, &error);
-  }
+  (void)message;
+  UnwrapCall *call = data;
+  g_autoptr(GhDmInbox) self = g_weak_ref_get(&call->inbox);
+  if (!self || !self->accounts || self->session != call->session)
+    return;
+  self->counters.pending--;
+  g_hash_table_remove(self->pending_ids, call->job->wrap_id);
   switch (result) {
   case GH_CONVERSATION_ADD_NEW:
     self->counters.admitted++;
@@ -463,10 +461,13 @@ admit(GhDmInbox *self, const GhNip17Message *message, const gchar *relay_url)
     self->counters.duplicates++;
     break;
   case GH_CONVERSATION_ADD_FAILED:
-    /* Not committed, so not seen: a later session retries it. */
-    g_message("Groundhog could not store a NIP-17 message: %s", error->message);
+    /* Do not checkpoint without a current admission verdict. Replay retries
+     * an uncommitted wrap and skips an already durable one. */
+    g_message("Groundhog could not store a NIP-17 message: %s",
+              error ? error->message : "the account binding changed");
     self->counters.deferred++;
     self->hold_checkpoint = TRUE;
+    g_hash_table_replace(self->deferred_ids, g_strdup(wrap_id), g_steal_pointer(&call->job));
     break;
   case GH_CONVERSATION_ADD_REJECTED:
   default:
@@ -475,9 +476,30 @@ admit(GhDmInbox *self, const GhNip17Message *message, const gchar *relay_url)
     g_warning("Groundhog refused a NIP-17 message: %s",
               error ? error->message : "unknown error");
     self->counters.rejected++;
-    record_rejected(self, message->wrap_id);
+    record_rejected(self, wrap_id);
     break;
   }
+  pump(self);
+  maybe_advance_checkpoint(self);
+  emit_changed(self);
+}
+
+static void
+admit(GhDmInbox *self, const GhNip17Message *message, UnwrapCall *call)
+{
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhMessage) parsed =
+    gh_message_new_from_rumor(self->pubkey_hex, message->rumor_json, &error);
+  if (!parsed) {
+    admitted(NULL, message->wrap_id, GH_CONVERSATION_ADD_REJECTED, error, call);
+    unwrap_call_free(call);
+    return;
+  }
+  gh_message_add_relay(parsed, call->job->relay_url);
+  /* The seal's or the wrap's expiration when the rumor has none (§3.7). */
+  gh_message_set_expires_at(parsed, message->expires_at);
+  gh_conversation_store_admit_inbound(self->store, parsed, message->wrap_id, admitted, call,
+                                      (GDestroyNotify)unwrap_call_free);
 }
 
 /* A verified Marmot Welcome: the sink stores it with its wrap id seen. */
@@ -571,6 +593,15 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
     g_object_unref(self);
     return;
   }
+  if (store_current && message && message->kind != 1201 && message->kind != 1009 &&
+      message->kind != GH_NIP17_WELCOME_KIND &&
+      !((message->kind == 7 || message->kind == 5) && self->reaction_func)) {
+    admit(self, message, call);
+    gh_nip17_message_free(message);
+    pump(self);
+    g_object_unref(self);
+    return;
+  }
   self->counters.pending--;
   g_hash_table_remove(self->pending_ids, call->job->wrap_id);
   if (!store_current) {
@@ -590,8 +621,6 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
       self->counters.deferred++;
       self->hold_checkpoint = TRUE;
     }
-  } else if (message) {
-    admit(self, message, call->job->relay_url);
   } else if (error->domain == GH_NIP17_INBOX_ERROR && gh_nip17_unwrap_is_agent_durable(result)) {
     self->counters.skipped++;
   } else if (error->domain == GH_NIP17_INBOX_ERROR ||

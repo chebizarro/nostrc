@@ -57,8 +57,20 @@ typedef enum {
   ST_COUNT
 } StoreStatementId;
 
+typedef struct {
+  gatomicrefcount refs;
+  GMutex lock;              /* separates execution from retirement */
+  GhStore *connection;     /* never used by a synchronous caller */
+  gint revision;            /* atomic; owner invalidates queued policy snapshots */
+  gint default_timer;       /* atomic; bounded to GH_STORE_MAX_DISAPPEARING */
+  GhStore *owner;          /* owner-context only; NULL after retirement */
+  GQueue queue;            /* owner-context FIFO of GTasks */
+  gboolean active;
+} StoreWorker;
+
 struct _GhStore {
   struct sqlite3 *db;
+  StoreWorker *worker;
   sqlite3_stmt *statements[ST_COUNT]; /* idle statements owned by this connection */
   gchar *account_pubkey;
   gchar *store_id;
@@ -633,7 +645,8 @@ static const SqliteEntry sqlite_entries[] = {
   SQLITE_ENTRY(sqlite3_bind_null), SQLITE_ENTRY(sqlite3_bind_parameter_count),
   SQLITE_ENTRY(sqlite3_column_int64),
   SQLITE_ENTRY(sqlite3_column_text), SQLITE_ENTRY(sqlite3_column_type),
-  SQLITE_ENTRY(sqlite3_changes), SQLITE_ENTRY(sqlite3_last_insert_rowid),
+  SQLITE_ENTRY(sqlite3_changes), SQLITE_ENTRY(sqlite3_total_changes64),
+  SQLITE_ENTRY(sqlite3_last_insert_rowid),
   SQLITE_ENTRY(sqlite3_errmsg), SQLITE_ENTRY(sqlite3_errstr),
   SQLITE_ENTRY(sqlite3_extended_errcode), SQLITE_ENTRY(sqlite3_extended_result_codes),
   SQLITE_ENTRY(sqlite3_busy_timeout), SQLITE_ENTRY(sqlite3_limit),
@@ -1939,11 +1952,200 @@ gh_store_thread_release_crypto(void)
   OPENSSL_thread_stop();
 }
 
+typedef struct {
+  StoreWorker *worker;
+  gint revision;
+  GhStoreWorkFunc run;
+  GhStoreWorkDone done;
+  gpointer data;
+  GDestroyNotify destroy;
+  gint64 expiry;
+} StoreWork;
+
+static void
+worker_unref(StoreWorker *worker)
+{
+  if (!g_atomic_ref_count_dec(&worker->refs))
+    return;
+  g_assert(g_queue_is_empty(&worker->queue));
+  g_mutex_clear(&worker->lock);
+  g_free(worker);
+}
+
+static void
+work_free(gpointer data)
+{
+  StoreWork *work = data;
+  if (work->destroy)
+    work->destroy(work->data);
+  worker_unref(work->worker);
+  g_free(work);
+}
+
+static void
+work_expiry(gint64 expires_at, gpointer data)
+{
+  StoreWork *work = data;
+  if (!work->expiry || expires_at < work->expiry)
+    work->expiry = expires_at;
+}
+
+static void
+run_work(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
+{
+  (void)source;
+  (void)cancel;
+  StoreWork *work = data;
+  StoreWorker *worker = work->worker;
+  GError *error = NULL;
+  g_mutex_lock(&worker->lock);
+  GhStore *store = worker->connection;
+  if (!store) {
+    g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                        "The store worker was retired");
+  } else if (gh_store_begin(store, &error)) {
+    /* Check after acquiring the writer lock. A policy projection which
+     * overtook this job must not be followed by writes using the old policy. */
+    if (work->revision != g_atomic_int_get(&worker->revision)) {
+      g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                          "The store policy changed before admission");
+      gh_store_rollback(store);
+    } else {
+      store->default_disappearing = g_atomic_int_get(&worker->default_timer);
+      gh_store_set_expiry_notify(store, work_expiry, work, NULL);
+      gboolean ok = work->run(store, work->data, &error);
+      gh_store_set_expiry_notify(store, NULL, NULL, NULL);
+      g_assert_cmpuint(store->depth, ==, 1);
+      if (ok)
+        gh_store_commit(store, &error);
+      else {
+        gh_store_rollback(store);
+        if (!error)
+          g_set_error_literal(&error, GH_STORE_ERROR, GH_STORE_ERROR_FAILED,
+                              "The store operation failed");
+      }
+    }
+  }
+  g_mutex_unlock(&worker->lock);
+  gh_store_thread_release_crypto();
+  if (error)
+    g_task_return_error(task, error);
+  else
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+start_work(StoreWorker *worker)
+{
+  if (!worker->owner || worker->active || g_queue_is_empty(&worker->queue))
+    return;
+  worker->active = TRUE;
+  g_autoptr(GTask) task = g_queue_pop_head(&worker->queue);
+  g_task_run_in_thread(task, run_work);
+}
+
+static void
+work_done(GObject *source, GAsyncResult *result, gpointer unused)
+{
+  (void)source;
+  (void)unused;
+  StoreWork *work = g_task_get_task_data(G_TASK(result));
+  StoreWorker *worker = work->worker;
+  g_autoptr(GError) error = NULL;
+  g_task_propagate_boolean(G_TASK(result), &error);
+  if (!error && worker->owner)
+    gh_store_note_committed_expiry(worker->owner, work->expiry);
+  if (!error && (!worker->owner || work->revision != g_atomic_int_get(&worker->revision)))
+    g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                        "The store worker binding changed before publication");
+  work->done(work->data, error);
+  if (worker->owner) {
+    worker->active = FALSE;
+    start_work(worker);
+  }
+}
+
+gboolean
+gh_store_enable_worker(GhStore *store, GBytes *key, GError **error)
+{
+  g_return_val_if_fail(store && !store->worker && !store->ephemeral && !store->read_only, FALSE);
+  gsize size = 0;
+  const guint8 *raw = g_bytes_get_data(key, &size);
+  g_return_val_if_fail(size == GH_STORE_KEY_SIZE, FALSE);
+  GhStore *connection = store_new(store->account_pubkey, store->clock);
+  connection->store_id = g_strdup(store->store_id);
+  connection->db_path = g_strdup(store->db_path);
+  if (!store_open_keyed(connection, raw, FALSE, error) ||
+      !store_verify_identity(connection, GH_STORE_SCHEMA_VERSION, error)) {
+    store_free(connection);
+    return FALSE;
+  }
+  StoreWorker *worker = g_new0(StoreWorker, 1);
+  g_atomic_ref_count_init(&worker->refs);
+  g_mutex_init(&worker->lock);
+  worker->connection = connection;
+  worker->default_timer = (gint)store->default_disappearing;
+  worker->owner = store;
+  store->worker = worker;
+  return TRUE;
+}
+
+gboolean
+gh_store_has_worker(GhStore *store)
+{
+  return store && store->worker;
+}
+
+void
+gh_store_submit(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
+                gpointer data, GDestroyNotify destroy)
+{
+  g_return_if_fail(gh_store_has_worker(store));
+  StoreWorker *worker = store->worker;
+  StoreWork *work = g_new0(StoreWork, 1);
+  g_atomic_ref_count_inc(&worker->refs);
+  *work = (StoreWork){ worker, g_atomic_int_get(&worker->revision), run, done, data, destroy, 0 };
+  GTask *task = g_task_new(NULL, NULL, work_done, NULL);
+  g_task_set_task_data(task, work, work_free);
+  g_queue_push_tail(&worker->queue, task);
+  start_work(worker);
+}
+
+void
+gh_store_invalidate_work(GhStore *store)
+{
+  if (!gh_store_has_worker(store))
+    return;
+  g_atomic_int_inc(&store->worker->revision);
+}
+
+static void
+retire_worker(StoreWorker *worker)
+{
+  worker->owner = NULL;
+  g_mutex_lock(&worker->lock);
+  /* Wait only for an operation which already acquired the connection. The
+   * owner keeps the directory registry claim until both handles close. */
+  store_free(g_steal_pointer(&worker->connection));
+  g_mutex_unlock(&worker->lock);
+  /* Break the queue's ownership cycle even if the owner context is never
+   * iterated again. None of these jobs acquired the connection or committed. */
+  GTask *task;
+  while ((task = g_queue_pop_head(&worker->queue))) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                            "The store worker was retired");
+    g_object_unref(task);
+  }
+  worker_unref(worker);
+}
+
 void
 gh_store_close(GhStore *store)
 {
   if (!store)
     return;
+  if (store->worker)
+    retire_worker(g_steal_pointer(&store->worker));
   if (store->depth > 0) {
     g_critical("GhStore closed inside a transaction; rolling it back");
     if (!sqlite3_get_autocommit(store->db))
@@ -2573,6 +2775,8 @@ gh_store_set_default_disappearing(GhStore *store, gint64 seconds)
   g_return_if_fail(store != NULL);
   g_return_if_fail(seconds >= 0 && seconds <= GH_STORE_MAX_DISAPPEARING);
   store->default_disappearing = seconds;
+  if (store->worker)
+    g_atomic_int_set(&store->worker->default_timer, (gint)seconds);
 }
 
 gboolean
