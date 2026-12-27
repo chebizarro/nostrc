@@ -51,6 +51,9 @@ const gchar *gh_buzz_workspace_get_member_role(GhBuzzWorkspace *, const gchar *p
 GListModel *gh_buzz_workspace_get_channels(GhBuzzWorkspace *);
 GListModel *gh_buzz_workspace_get_dms(GhBuzzWorkspace *);
 GListModel *gh_buzz_workspace_get_roster(GhBuzzWorkspace *);
+const gchar *gh_buzz_workspace_member_name(GhBuzzWorkspace *, const gchar *pubkey);
+void gh_buzz_workspace_request_member_name(GhBuzzWorkspace *, const gchar *pubkey);
+void gh_buzz_workspace_request_dm_names(GhBuzzWorkspace *, GhNip29Room *);
 void gh_buzz_workspace_retry(GhBuzzWorkspace *);
 
 typedef enum {

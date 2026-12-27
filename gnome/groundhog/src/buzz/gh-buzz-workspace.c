@@ -13,7 +13,11 @@
 #include "gh-relay-deny-policy.h"
 #include <nostr-filter.h>
 #include <nostr-kinds.h>
+#include <json-glib/json-glib.h>
 
+#define PROFILE_BATCH 8
+#define PROFILE_EPOCH_LIMIT 256
+#define PROFILE_BYTES 4096
 #define CATALOG_CAP (GH_NIP29_SERVICE_PAGE_LIMIT * GH_NIP29_SERVICE_MAX_PAGES)
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(NostrEvent, nostr_event_free)
@@ -84,6 +88,8 @@ static void
 snapshot_free(gpointer data)
 {
   Snapshot *s = data;
+  if (!s)
+    return;
   g_free(s->id);
   g_free(s->wire);
   g_free(s);
@@ -140,6 +146,10 @@ struct _GhBuzzWorkspace {
   Snapshot *named_members;
   GListStore *channels, *dms, *roster;
   GHashTable *roster_roles;
+  GHashTable *profile_cache, *profile_batch, *profile_queue;
+  GhRelayScope *profile_scope;
+  guint profile_idle;
+  guint64 profile_epoch;
   GTask *refresh, *lookup;
   GSource *refresh_cancel, *lookup_cancel;
   gchar *lookup_id;
@@ -162,6 +172,9 @@ static void begin_round(GhBuzzWorkspace *, gboolean dm_only);
 static void begin_named(GhBuzzWorkspace *);
 static void rebuild_channels(GhBuzzWorkspace *);
 static void sync_ephemeral(GhBuzzWorkspace *);
+static void stop_profiles(GhBuzzWorkspace *);
+static void sync_profile_titles(GhBuzzWorkspace *);
+static void prune_profiles(GhBuzzWorkspace *);
 
 static void
 stop_media(GhBuzzWorkspace *self)
@@ -178,10 +191,12 @@ state_set(GhBuzzWorkspace *self, GhBuzzWorkspaceState state, const gchar *detail
   g_object_freeze_notify(G_OBJECT(self));
   if (state != self->state) {
     self->state = state;
-    if (state != GH_BUZZ_READY)
+    if (state != GH_BUZZ_READY) {
       stop_media(self);
-    if (state != GH_BUZZ_READY)
+      stop_profiles(self);
+      sync_profile_titles(self);
       gh_buzz_read_state_stop(self->read_state);
+    }
     sync_ephemeral(self);
     g_object_notify_by_pspec(G_OBJECT(self), props[PROP_STATE]);
   }
@@ -313,6 +328,8 @@ gh_buzz_workspace_suspend(GhBuzzWorkspace *self)
   if (!self->store)
     return;
   self->epoch++;
+  stop_profiles(self);
+  sync_profile_titles(self);
   stop_media(self);
   gh_buzz_read_state_stop(self->read_state);
   gh_buzz_presence_stop(self->presence);
@@ -707,6 +724,7 @@ roster_event(GhBuzzWorkspace *self, const NostrEvent *event, const GhRelayUpdate
   }
   g_clear_pointer(&self->roster_roles, g_hash_table_unref);
   self->roster_roles = g_steal_pointer(&roster);
+  prune_profiles(self);
   g_list_store_splice(self->roster, 0, g_list_model_get_n_items(G_LIST_MODEL(self->roster)),
                       items->pdata, items->len);
   gh_buzz_presence_roster_changed(self->presence);
@@ -1153,6 +1171,225 @@ gh_buzz_workspace_configure_scope(GhBuzzWorkspace *self, GhRelayScope *scope)
     return FALSE;
   gh_relay_scope_require_authenticated_events(scope);
   return TRUE;
+}
+
+
+static void
+sync_profile_titles(GhBuzzWorkspace *self)
+{
+  GListModel *dms = G_LIST_MODEL(self->dms);
+  for (guint i = 0; i < g_list_model_get_n_items(dms); ++i) {
+    g_autoptr(GhBuzzChannelItem) item = g_list_model_get_item(dms, i);
+    if (item->room)
+      gh_nip29_room_set_buzz_dm_names(item->room, self->profile_cache);
+  }
+}
+
+static void
+close_profile_scope(GhBuzzWorkspace *self)
+{
+  g_autoptr(GhRelayScope) scope = g_steal_pointer(&self->profile_scope);
+  if (scope)
+    gh_relay_scope_cancel(scope);
+}
+
+static void
+stop_profiles(GhBuzzWorkspace *self)
+{
+  g_clear_handle_id(&self->profile_idle, g_source_remove);
+  close_profile_scope(self);
+  g_hash_table_remove_all(self->profile_batch);
+  g_hash_table_remove_all(self->profile_queue);
+  g_hash_table_remove_all(self->profile_cache);
+}
+
+static gboolean
+unlisted_profile(gpointer key, gpointer value, gpointer data)
+{
+  (void)value;
+  return !gh_buzz_workspace_get_member_role(data, key);
+}
+
+static void
+prune_profiles(GhBuzzWorkspace *self)
+{
+  g_hash_table_foreach_remove(self->profile_queue, unlisted_profile, self);
+  if (g_hash_table_foreach_remove(self->profile_cache, unlisted_profile, self)) {
+    sync_profile_titles(self);
+    g_signal_emit_by_name(self, "member-names-changed");
+  }
+}
+
+static gchar *
+profile_name(const gchar *json)
+{
+  g_autoptr(JsonParser) parser = json_parser_new();
+  if (!json || strlen(json) > PROFILE_BYTES || !json_parser_load_from_data(parser, json, -1, NULL))
+    return NULL;
+  JsonNode *root = json_parser_get_root(parser);
+  if (!root || !JSON_NODE_HOLDS_OBJECT(root))
+    return NULL;
+  JsonObject *obj = json_node_get_object(root);
+  const gchar *fields[] = { "display_name", "name" };
+  for (guint i = 0; i < G_N_ELEMENTS(fields); ++i) {
+    JsonNode *node = json_object_get_member(obj, fields[i]);
+    if (!node || !JSON_NODE_HOLDS_VALUE(node) || json_node_get_value_type(node) != G_TYPE_STRING)
+      continue;
+    const gchar *value = json_node_get_string(node);
+    if (!value)
+      continue;
+    g_autoptr(GString) name = g_string_new(NULL);
+    for (guint n = 0; *value && n < 48; ++n, value = g_utf8_next_char(value)) {
+      gunichar ch = g_utf8_get_char(value);
+      if (g_unichar_isspace(ch))
+        g_string_append_c(name, ' ');
+      else if (!g_unichar_iscntrl(ch) && g_unichar_type(ch) != G_UNICODE_FORMAT)
+        g_string_append_unichar(name, ch);
+    }
+    g_strstrip(name->str);
+    if (*name->str)
+      return g_string_free(g_steal_pointer(&name), FALSE);
+  }
+  return NULL;
+}
+
+static gboolean start_profile_read(gpointer data);
+
+static void
+queue_profile_read(GhBuzzWorkspace *self)
+{
+  if (!self->profile_idle && !self->profile_scope && g_hash_table_size(self->profile_queue))
+    self->profile_idle = g_idle_add(start_profile_read, self);
+}
+
+static void
+profile_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
+{
+  GhBuzzWorkspace *self = data;
+  if (scope != self->profile_scope || !current(self, self->profile_epoch) ||
+      self->state != GH_BUZZ_READY || g_strcmp0(update->url, self->record.relay_url))
+    return;
+
+  if (update->notice == GH_RELAY_NOTICE_EVENT && update->stored && update->authenticated &&
+      update->event_json && update->event_id && strlen(update->event_json) <= PROFILE_BYTES * 2) {
+    g_autoptr(NostrEvent) event = nostr_event_new();
+    if (nostr_event_deserialize_signed(event, update->event_json, NULL) != NOSTR_EVENT_VALIDATION_OK ||
+        nostr_event_get_kind(event) != 0)
+      return;
+    const gchar *author = nostr_event_get_pubkey(event);
+    Snapshot *previous = author ? g_hash_table_lookup(self->profile_batch, author) : NULL;
+    if (author && g_hash_table_contains(self->profile_batch, author) &&
+        gh_buzz_workspace_get_member_role(self, author) && newer(previous, event, update->event_id)) {
+      Snapshot *profile = snapshot_new(event, update);
+      g_free(profile->wire);
+      profile->wire = profile_name(nostr_event_get_content(event));
+      g_hash_table_replace(self->profile_batch, g_strdup(author), profile);
+    }
+    return;
+  }
+
+  if (update->notice != GH_RELAY_NOTICE_EOSE && update->notice != GH_RELAY_NOTICE_DISCONNECTED &&
+      update->notice != GH_RELAY_NOTICE_ERROR && update->notice != GH_RELAY_NOTICE_AUTH_REFUSED &&
+      !(update->notice == GH_RELAY_NOTICE_CLOSED && !update->auth_retry_pending))
+    return;
+
+  gboolean names_changed = FALSE;
+  GHashTableIter iter;
+  gpointer author, value;
+  g_hash_table_iter_init(&iter, self->profile_batch);
+  while (g_hash_table_iter_next(&iter, &author, &value)) {
+    Snapshot *profile = value;
+    if (!gh_buzz_workspace_get_member_role(self, author))
+      continue;
+    const gchar *name = update->notice == GH_RELAY_NOTICE_EOSE && update->authenticated &&
+      !update->incomplete && profile ? profile->wire : NULL;
+    g_hash_table_replace(self->profile_cache, g_strdup(author), g_strdup(name ? name : ""));
+    names_changed |= name != NULL;
+  }
+  close_profile_scope(self);
+  g_hash_table_remove_all(self->profile_batch);
+  queue_profile_read(self);
+  if (names_changed) {
+    sync_profile_titles(self);
+    g_signal_emit_by_name(self, "member-names-changed");
+  }
+}
+
+static gboolean
+start_profile_read(gpointer data)
+{
+  GhBuzzWorkspace *self = data;
+  self->profile_idle = 0;
+  if (!current(self, self->epoch) || self->state != GH_BUZZ_READY)
+    return G_SOURCE_REMOVE;
+  const int kind = 0;
+  NostrFilters *filters = nostr_filters_new();
+  GHashTableIter iter;
+  gpointer key;
+  g_hash_table_iter_init(&iter, self->profile_queue);
+  while (g_hash_table_size(self->profile_batch) < PROFILE_BATCH &&
+         g_hash_table_iter_next(&iter, &key, NULL)) {
+    if (gh_buzz_workspace_get_member_role(self, key)) {
+      const gchar *author = key;
+      NostrFilter *filter = nostr_filter_new();
+      nostr_filter_set_kinds(filter, &kind, 1);
+      nostr_filter_set_authors(filter, &author, 1);
+      nostr_filter_set_limit(filter, 1);
+      nostr_filters_add(filters, filter);
+      nostr_filter_free(filter);
+      g_hash_table_insert(self->profile_batch, g_strdup(key), NULL);
+    }
+    g_hash_table_iter_remove(&iter);
+  }
+  if (!g_hash_table_size(self->profile_batch)) {
+    nostr_filters_free(filters);
+    return G_SOURCE_REMOVE;
+  }
+  g_autoptr(GhRelayScope) scope = gh_relay_scope_new(self->generation, filters, profile_update, self);
+  if (gh_buzz_workspace_configure_scope(self, scope)) {
+    self->profile_epoch = self->epoch;
+    self->profile_scope = gh_relay_scope_ref(scope);
+    gh_relay_scope_start(scope);
+  } else {
+    g_hash_table_remove_all(self->profile_batch);
+  }
+  return G_SOURCE_REMOVE;
+}
+
+const gchar *
+gh_buzz_workspace_member_name(GhBuzzWorkspace *self, const gchar *pubkey)
+{
+  const gchar *name = gh_buzz_workspace_get_member_role(self, pubkey)
+    ? g_hash_table_lookup(self->profile_cache, pubkey) : NULL;
+  return name && *name ? name : NULL;
+}
+
+void
+gh_buzz_workspace_request_member_name(GhBuzzWorkspace *self, const gchar *pubkey)
+{
+  if (!current(self, self->epoch) || self->state != GH_BUZZ_READY ||
+      !gh_buzz_workspace_get_member_role(self, pubkey) ||
+      g_hash_table_contains(self->profile_cache, pubkey) ||
+      g_hash_table_contains(self->profile_batch, pubkey) ||
+      g_hash_table_size(self->profile_cache) + g_hash_table_size(self->profile_batch) +
+      g_hash_table_size(self->profile_queue) >= PROFILE_EPOCH_LIMIT)
+    return;
+  g_hash_table_add(self->profile_queue, g_strdup(pubkey));
+  queue_profile_read(self);
+}
+
+void
+gh_buzz_workspace_request_dm_names(GhBuzzWorkspace *self, GhNip29Room *room)
+{
+  if (!current(self, self->epoch) || self->state != GH_BUZZ_READY ||
+      g_strcmp0(self->record.relay_url, gh_nip29_room_get_relay_url(room)))
+    return;
+  g_auto(GStrv) peers = gh_nip29_room_dup_buzz_dm_peers(room);
+  if (!peers)
+    return;
+  gh_nip29_room_set_buzz_dm_names(room, self->profile_cache);
+  for (guint i = 0; peers[i]; ++i)
+    gh_buzz_workspace_request_member_name(self, peers[i]);
 }
 
 static gboolean
@@ -1866,6 +2103,10 @@ static void
 gh_buzz_workspace_finalize(GObject *object)
 {
   GhBuzzWorkspace *self = GH_BUZZ_WORKSPACE(object);
+  stop_profiles(self);
+  g_hash_table_unref(self->profile_batch);
+  g_hash_table_unref(self->profile_queue);
+  g_hash_table_unref(self->profile_cache);
   g_free((gpointer)self->record.relay_url);
   g_free((gpointer)self->record.display_name);
   g_free((gpointer)self->record.relay_pubkey);
@@ -1903,6 +2144,8 @@ gh_buzz_workspace_class_init(GhBuzzWorkspaceClass *klass)
   GObjectClass *object = G_OBJECT_CLASS(klass);
   object->get_property = get_property;
   object->finalize = gh_buzz_workspace_finalize;
+  g_signal_new("member-names-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
+               0, NULL, NULL, NULL, G_TYPE_NONE, 0);
   g_signal_new("ephemeral-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
                0, NULL, NULL, NULL, G_TYPE_NONE, 0);
   g_signal_new("read-state-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
@@ -1935,6 +2178,9 @@ gh_buzz_workspace_init(GhBuzzWorkspace *self)
   self->community_targets = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
   self->dm_commands = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
   self->roster = g_list_store_new(GH_TYPE_BUZZ_MEMBER);
+  self->profile_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+  self->profile_batch = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, snapshot_free);
+  self->profile_queue = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
   self->directory = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, snapshot_free);
   self->members = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, snapshot_free);
   self->round_members = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, snapshot_free);
