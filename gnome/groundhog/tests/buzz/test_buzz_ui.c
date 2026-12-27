@@ -817,11 +817,24 @@ test_buzz_ui(void)
   g_assert_true(gh_buzz_workspace_set_sharing(workspace, FALSE, TRUE, &error));
   g_assert_no_error(error);
   gh_buzz_workspace_select_ephemeral(workspace, TRUE, TRUE, BUZZ_CHAN, TRUE);
-  gh_buzz_workspace_user_activity(workspace);
+  const gchar *thread_root = gh_message_get_rumor_id(first);
+  g_autoptr(NostrEvent) peer_typing = buzz_pulse(&f, GH_BUZZ_KIND_TYPING, "",
+    nostr_tags_new(2, nostr_tag_new("h", BUZZ_CHAN, NULL),
+                     nostr_tag_new("e", thread_root, "", "root", NULL)),
+    gh_test_secret[KEY_BOB], 0);
+  nip29_broadcast(&f.relay, peer_typing);
+  GtkWidget *thread_typing = buzz_widget(GTK_WIDGET(thread), "thread_typing");
+  UI_WAIT(gtk_widget_get_visible(thread_typing));
+  g_assert_false(gtk_widget_get_visible(typing_label));
+  gtk_editable_set_text(GTK_EDITABLE(thread_draft), "Typing in this thread");
   UI_WAIT(f.relay.buzz_typing_writes == 1);
-  gh_clock_fake_advance(f.core.clock, 3 * G_USEC_PER_SEC);
+  g_autoptr(NostrEvent) sent_typing = nip29_last_received(&f.relay, GH_BUZZ_KIND_TYPING);
+  g_assert_cmpstr(nip29_tag_value(sent_typing, "h"), ==, BUZZ_CHAN);
+  g_assert_cmpstr(nip29_tag_value(sent_typing, "e"), ==, thread_root);
+  gh_clock_fake_advance(f.core.clock, 6 * G_USEC_PER_SEC);
+  g_assert_false(gtk_widget_get_visible(thread_typing));
   f.core.mock.hold = TRUE;
-  gh_buzz_workspace_user_activity(workspace);
+  gtk_editable_set_text(GTK_EDITABLE(thread_draft), "Still typing in this thread");
   HeldWait held_typing = { &f.core.mock, 1 };
   gh_test_spin_until(signer_held, &held_typing);
   buzz_admin_extra(chat, "archived", "true");
@@ -1074,12 +1087,16 @@ test_buzz_ui(void)
   GtkWidget *sidebar_disclosure = buzz_widget(GTK_WIDGET(workspace_page), "buzz-dm-disclosure");
   g_assert_true(gtk_widget_get_visible(sidebar_disclosure));
   g_assert_true(gtk_label_get_wrap(GTK_LABEL(sidebar_disclosure)));
+  g_assert_null(gh_buzz_workspace_member_name(workspace, hex_bob));
+  nip29_store(&f.relay, buzz_pulse(&f, 0, "{\"display_name\":\"Workspace Bob\"}", NULL,
+                                  gh_test_secret[KEY_BOB], 0));
   g_signal_emit_by_name(new_dm, "clicked");
   GtkWidget *picker_disclosure = buzz_widget(GTK_WIDGET(buzz_dialog(window)), "buzz-dm-disclosure");
   g_assert_true(gtk_widget_get_visible(picker_disclosure));
   g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(picker_disclosure)), ==,
                   gtk_label_get_text(GTK_LABEL(sidebar_disclosure)));
   GtkListView *picker = GTK_LIST_VIEW(buzz_widget(GTK_WIDGET(buzz_dialog(window)), "buzz-dm-roster"));
+  UI_WAIT(has_label(GTK_WIDGET(picker), "Workspace Bob"));
   GtkSelectionModel *picks = gtk_list_view_get_model(picker);
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(picks)), ==, 2);
   for (guint i = 0; i < 2; i++) {
@@ -1093,6 +1110,8 @@ test_buzz_ui(void)
   GhConversation *selected_dm = gh_sidebar_page_get_selected(sidebar);
   g_assert_nonnull(strstr(gh_conversation_get_room_id(selected_dm), BUZZ_DM));
   g_autoptr(GhNip29Room) dm_room = gh_nip29_service_lookup(f.core.service, f.relay.url, BUZZ_DM);
+  g_assert_cmpstr(gh_nip29_room_get_name(dm_room), ==, "Workspace Bob");
+  g_assert_cmpstr(gh_conversation_get_title(selected_dm), ==, "Workspace Bob");
   g_autofree gchar *dm_badge = g_strdup_printf("%s · Unread · 7 mentions", gh_nip29_room_get_name(dm_room));
   UI_WAIT(has_label(GTK_WIDGET(workspace_page), dm_badge));
   g_assert_false(gtk_widget_get_visible(search_button));

@@ -122,6 +122,7 @@ struct _GhNip29Room {
   GhNip29Service *service;     /* borrowed; NULL once the service is disposed */
   GhNip29GroupKey *key;
   gchar *room_id;
+  GHashTable *buzz_dm_names; /* Workspace-local, epoch-scoped names */
   gint64 conversation_id;
   gchar *relay_pubkey;         /* pinned relay key; "" while unknown */
   GhNip29Group *group;         /* relay-verified state; NULL while the key is unknown */
@@ -439,7 +440,12 @@ room_sync_metadata(GhNip29Room *room)
         continue;
       if (title->len)
         g_string_append(title, ", ");
-      g_string_append_printf(title, "%.8s…", members[i]);
+      const gchar *profile = room->buzz_dm_names
+        ? g_hash_table_lookup(room->buzz_dm_names, members[i]) : NULL;
+      if (profile && *profile)
+        g_string_append(title, profile);
+      else
+        g_string_append_printf(title, "%.8s…", members[i]);
       if (title->len >= 96)
         break;
     }
@@ -486,6 +492,34 @@ room_sync_metadata(GhNip29Room *room)
     if (conversation)
       gh_conversation_set_name(conversation, name);
   }
+}
+
+GStrv
+gh_nip29_room_dup_buzz_dm_peers(GhNip29Room *room)
+{
+  if (!room->buzz_dm || !room->group || !room->service ||
+      !gh_nip29_room_get_buzz_access(room))
+    return NULL;
+  g_auto(GStrv) members = NULL;
+  gh_nip29_group_dup_members(room->group, &members);
+  g_autoptr(GPtrArray) peers = g_ptr_array_new_with_free_func(g_free);
+  for (guint i = 0; members && members[i]; ++i)
+    if (!g_str_equal(members[i], room->service->account))
+      g_ptr_array_add(peers, g_strdup(members[i]));
+  g_ptr_array_add(peers, NULL);
+  return (GStrv)g_ptr_array_steal(peers, NULL);
+}
+
+void
+gh_nip29_room_set_buzz_dm_names(GhNip29Room *room, GHashTable *names)
+{
+  if (!room->service || !room->buzz_dm)
+    return;
+  if (names != room->buzz_dm_names) {
+    g_clear_pointer(&room->buzz_dm_names, g_hash_table_unref);
+    room->buzz_dm_names = names ? g_hash_table_ref(names) : NULL;
+  }
+  room_sync_metadata(room);
 }
 
 /* ---- Persistence ------------------------------------------------------------------ */
@@ -4975,6 +5009,7 @@ gh_nip29_room_finalize(GObject *object)
   g_free(self->name);
   g_free(self->create_meta);
   g_clear_pointer(&self->buzz_roles, g_hash_table_unref);
+  g_clear_pointer(&self->buzz_dm_names, g_hash_table_unref);
   G_OBJECT_CLASS(gh_nip29_room_parent_class)->finalize(object);
 }
 

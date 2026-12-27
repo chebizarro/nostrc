@@ -2780,6 +2780,76 @@ test_backfill_store_bounded(void)
   world_down(&w);
 }
 
+/* Release the late relay only after the fast relay has applied its round.
+ * The fast relay advances to generation 30. The late relay has generations
+ * 0..29 and 31..39, still recoverable if processed in MLS order. Reading
+ * 39 first (its older envelope date) would erase the first skipped keys. */
+static void
+test_late_relay_retained_generations(void)
+{
+  World w;
+  const guint keys[] = { ALICE, BOB };
+  world_up(&w, keys, G_N_ELEMENTS(keys));
+  App *alice = &w.apps[ALICE], *bob = &w.apps[BOB];
+  wait_key_packages(&w, keys, G_N_ELEMENTS(keys));
+  accept_contact(alice, BOB);
+  const gchar *relays[] = { w.g.url, w.h.url, NULL };
+  GhMlsGroup *ga = create_group_on(alice, "Late", relays, (const guint[]){ BOB }, 1);
+  g_autofree gchar *room = g_strdup(gh_mls_group_get_room_id(ga));
+  join(bob, ALICE);
+  GhMlsGroup *gb = gh_mls_service_lookup(bob->service, room);
+  wait_live(gb);
+  WireStored *first = last_stored_445(&w.g);
+  g_assert_nonnull(first);
+  g_autofree gchar *h = g_strdup(h_of(first));
+
+  set_online(bob, FALSE);
+  w.g.withhold_new = w.h.withhold_new = TRUE;
+  Backlog backlog;
+  make_backlog(&w, alice, ga, h, 40, 0, 0, &backlog);
+  w.g.withhold_new = w.h.withhold_new = FALSE;
+  const gint64 at = real_now() + 4;
+  for (guint i = 0; i < backlog.ids->len; ++i) {
+    const gchar *original = stored_by_id(&w.g, backlog.ids->pdata[i])->json;
+    g_autofree gchar *copy = resigned(original, i == 39 ? at - 1 : at + i / 10);
+    wire_relay_inject(i == 30 ? &w.g : &w.h, copy);
+    if (i == 30)
+      wire_relay_inject(&w.h, copy); /* exact duplicate across both relays */
+  }
+  w.h.late_kind = MARMOT_KIND_GROUP_MESSAGE;
+  set_online(bob, TRUE);
+  wait_stored_text(bob, room, "backlog 30");
+  StoredTextWait older = { bob, room, "backlog 0" };
+  g_assert_false(text_stored(&older));
+
+  w.h.late_kind = 0;
+  for (guint i = 0; i < w.h.connections->len; ++i) {
+    SoupWebsocketConnection *connection = w.h.connections->pdata[i];
+    if (soup_websocket_connection_get_state(connection) != SOUP_WEBSOCKET_STATE_OPEN)
+      continue;
+    GHashTableIter it;
+    gpointer id, filters;
+    g_hash_table_iter_init(&it, wire_subs(connection));
+    while (g_hash_table_iter_next(&it, &id, &filters))
+      if (wire_filters_want_kind(filters, MARMOT_KIND_GROUP_MESSAGE))
+        wire_answer_req(&w.h, connection, id, filters);
+  }
+  TextsWait all = { bob, room, backlog.texts, 0 };
+  spin_until(texts_listed, &all, "the fast and late relay messages persisted");
+  wait_live(gb);
+  sqlite3_stmt *duplicate = NULL;
+  g_assert_cmpint(sqlite3_prepare_v2(gh_store_get_db(bob->store),
+    "SELECT count(*) FROM messages m JOIN conversations c ON c.id = m.conversation_id "
+    "WHERE c.backend = 3 AND c.backend_key = ? AND m.body = 'backlog 30'",
+    -1, &duplicate, NULL), ==, SQLITE_OK);
+  sqlite3_bind_text(duplicate, 1, room + strlen(GH_MESSAGE_MLS_ROOM_PREFIX), -1, SQLITE_STATIC);
+  g_assert_cmpint(sqlite3_step(duplicate), ==, SQLITE_ROW);
+  g_assert_cmpint(sqlite3_column_int(duplicate, 0), ==, 1);
+  sqlite3_finalize(duplicate);
+  backlog_clear(&backlog);
+  world_down(&w);
+}
+
 /* Final review N1 (probe P4): a group on relays g and h; Bob misses 60
  * messages. h serves all but the newest; g, capped at 50, is the only one
  * serving the newest, and then never answers its until page. (Re-signed
@@ -5717,6 +5787,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/mls-service/catch-up-two-relays-partial",
                   test_catch_up_two_relays_partial);
   g_test_add_func("/groundhog/mls-service/backfill-store-bounded", test_backfill_store_bounded);
+  g_test_add_func("/groundhog/mls-service/late-relay-retained-generations", test_late_relay_retained_generations);
   g_test_add_func("/groundhog/mls-service/stalled-relay-given-up", test_stalled_relay_given_up);
   g_test_add_func("/groundhog/mls-service/busy-group-stalled-relay",
                   test_busy_group_stalled_relay);

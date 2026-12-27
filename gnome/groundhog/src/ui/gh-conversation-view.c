@@ -21,10 +21,13 @@
 #include "gh-agent-event.h"
 
 #include <glib/gi18n.h>
+#include <nostr-event.h>
+#include <nostr-tag.h>
 #include <stdlib.h>
 
 /* Consecutive messages from one sender this close together form a run. */
 #define RUN_GAP_SECONDS (5 * 60)
+#define STREAM_PENDING_SECONDS 60
 /* Within this many pixels of the bottom counts as at the bottom. Small, so
  * a slight touchpad scroll up is not undone when rows get measured. */
 #define EDGE_SLACK 4.0
@@ -45,6 +48,7 @@ struct _GhTimelineItem {
   GObject parent_instance;
   GhMessage *message;  /* NULL for an activity or local event */
   GhAgentActivityItem *activity;
+  GhMessage *stream_start; /* event row, never an unread chat anchor */
   gchar *activity_anchor, *activity_turn, *activity_request;
   gint64 activity_seq;
   gboolean agent;      /* activity, not a chat bubble */
@@ -329,6 +333,7 @@ gh_timeline_item_finalize(GObject *object)
 {
   GhTimelineItem *self = GH_TIMELINE_ITEM(object);
   g_clear_object(&self->message);
+  g_clear_object(&self->stream_start);
   g_clear_object(&self->activity);
   g_free(self->activity_anchor);
   g_free(self->activity_turn);
@@ -386,6 +391,7 @@ struct _GhTimeline {
   gboolean multi_party;
   GhReactionStore *reactions; /* W26 slice B: look up summaries on creation */
   GhTimelineItem *event; /* owned local timer-change row */
+  guint stream_expiry;
 };
 
 static void gh_timeline_list_model_init(GListModelInterface *iface);
@@ -506,6 +512,119 @@ on_activity_changed(GhTimeline *self, GParamSpec *prop, GhAgentActivityItem *act
   }
 }
 
+static gboolean
+stream_id_valid(const gchar *id)
+{
+  return id && strlen(id) == 64 && strspn(id, "0123456789abcdef") == 64;
+}
+
+/* Return a room-local correlation key. Both anchors were authenticated as
+ * MLS application messages before entering the conversation. Endpoint tags
+ * are deliberately ignored; the only output of a start is a local row. */
+static gchar *
+stream_anchor_key(GhMessage *message, gboolean start)
+{
+  const gchar *raw = gh_message_get_rumor_json(message);
+  NostrEvent *event = raw ? nostr_event_new() : NULL;
+  gchar *key = NULL;
+  if (event && nostr_event_deserialize_unsigned(event, raw, NULL) == NOSTR_EVENT_VALIDATION_OK) {
+    const gchar *name[] = { "stream", "stream-start", "stream-type", "final-kind", "route" };
+    const gchar *values[G_N_ELEMENTS(name)] = { 0 };
+    gboolean seen[G_N_ELEMENTS(name)] = { 0 };
+    gboolean valid = TRUE;
+    NostrTags *tags = nostr_event_get_tags(event);
+    for (gsize i = 0; valid && tags && i < nostr_tags_size(tags); ++i) {
+      NostrTag *tag = nostr_tags_get(tags, i);
+      for (guint j = 0; j < G_N_ELEMENTS(name); ++j) {
+        if (g_strcmp0(nostr_tag_get(tag, 0), name[j]) != 0)
+          continue;
+        valid = !seen[j] && nostr_tag_size(tag) == 2;
+        seen[j] = TRUE;
+        values[j] = nostr_tag_get(tag, 1);
+        break;
+      }
+    }
+    const gchar *start_id = start ? gh_message_get_rumor_id(message) : values[1];
+    if (valid && stream_id_valid(values[0]) && stream_id_valid(start_id) &&
+        (!start || (!g_strcmp0(values[2], "text") && !g_strcmp0(values[3], "9") &&
+                    !g_strcmp0(values[4], "quic"))))
+      key = g_strconcat(gh_message_get_sender(message), "/", start_id, "/", values[0], NULL);
+  }
+  if (event)
+    nostr_event_free(event);
+  return key;
+}
+
+static gboolean
+stream_expired(gpointer data)
+{
+  GhTimeline *self = data;
+  self->stream_expiry = 0;
+  timeline_rebuild(self);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+timeline_add_pending_streams(GhTimeline *self, GHashTable *old, GPtrArray *refs,
+                             GArray *placements)
+{
+  if (self->stream_expiry)
+    g_clear_handle_id(&self->stream_expiry, g_source_remove);
+  if (!GH_IS_CONVERSATION(self->source) ||
+      !gh_message_mls_room_split(gh_conversation_get_room_id(GH_CONVERSATION(self->source)), NULL))
+    return;
+
+  gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+  gint64 next = G_MAXINT64;
+  g_autoptr(GHashTable) pending = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+  guint count = g_list_model_get_n_items(self->source);
+  for (guint i = 0; i < count; ++i) {
+    g_autoptr(GhMessage) message = g_list_model_get_item(self->source, i);
+    gint64 at = gh_message_get_created_at(message);
+    gint64 expiration = gh_message_get_expires_at(message);
+    if (gh_message_get_kind(message) != GH_AGENT_STREAM_START_KIND ||
+        !gh_message_is_mls(message) || at <= now - STREAM_PENDING_SECONDS ||
+        at > now || (expiration > 0 && expiration <= now))
+      continue;
+    g_autofree gchar *key = stream_anchor_key(message, TRUE);
+    if (key)
+      g_hash_table_insert(pending, g_steal_pointer(&key), g_object_ref(message));
+  }
+  if (!g_hash_table_size(pending))
+    return;
+
+  /* A matching final can already be present when a historical start arrives. */
+  for (guint i = 0; i < count && g_hash_table_size(pending); ++i) {
+    g_autoptr(GhMessage) message = g_list_model_get_item(self->source, i);
+    if (!gh_message_is_mls(message) || gh_message_get_kind(message) != GH_MESSAGE_MLS_KIND)
+      continue;
+    g_autofree gchar *key = stream_anchor_key(message, FALSE);
+    if (key)
+      g_hash_table_remove(pending, key);
+  }
+  GHashTableIter iter;
+  gpointer value;
+  g_hash_table_iter_init(&iter, pending);
+  while (g_hash_table_iter_next(&iter, NULL, &value)) {
+    GhMessage *message = value;
+    gint64 at = gh_message_get_created_at(message);
+    gint64 expiration = gh_message_get_expires_at(message);
+    next = MIN(next, expiration > 0 ? MIN(expiration, at + STREAM_PENDING_SECONDS)
+                                    : at + STREAM_PENDING_SECONDS);
+    GhTimelineItem *item = g_hash_table_lookup(old, message);
+    if (!item) {
+      item = timeline_item_new_event(g_strdup(_("Agent is writing…")), at, NULL);
+      item->stream_start = g_object_ref(message);
+      g_ptr_array_add(refs, item);
+    }
+    GhTimelinePlacement placement = { .item = item, .at = at,
+      .id = gh_message_get_rumor_id(message) };
+    g_array_append_val(placements, placement);
+  }
+  if (next != G_MAXINT64)
+    self->stream_expiry = g_timeout_add_seconds((guint)(next - now), stream_expired, self);
+}
+
 static void
 timeline_rebuild(GhTimeline *self)
 {
@@ -518,11 +637,15 @@ timeline_rebuild(GhTimeline *self)
     GhTimelineItem *item = self->items->pdata[i];
     if (item->message || item->activity)
       g_hash_table_insert(old_by_object, item->message ? (gpointer)item->message : item->activity, item);
+    else if (item->stream_start)
+      g_hash_table_insert(old_by_object, item->stream_start, item);
   }
 
   for (guint i = 0, count = g_list_model_get_n_items(self->source); i < count; i++) {
     g_autoptr(GhMessage) message = g_list_model_get_item(self->source, i);
     GhTimelineItem *item = g_hash_table_lookup(old_by_object, message);
+    if (item && item->stream_start)
+      continue; /* projected alongside other starts, not as a chat */
     if (!item) {
       if (!gh_message_is_buzz_top_level(message) ||
           gh_message_get_kind(message) == GH_MESSAGE_MLS_POLL_VOTE_KIND ||
@@ -539,6 +662,8 @@ timeline_rebuild(GhTimeline *self)
       .id = gh_message_get_rumor_id(message) };
     g_array_append_val(placements, placement);
   }
+
+  timeline_add_pending_streams(self, old_by_object, refs, placements);
 
   GListModel *feeds[] = { self->activity, self->live };
   for (guint f = 0; f < G_N_ELEMENTS(feeds); f++) {
@@ -692,6 +817,8 @@ static void
 gh_timeline_dispose(GObject *object)
 {
   GhTimeline *self = GH_TIMELINE(object);
+  if (self->stream_expiry)
+    g_clear_handle_id(&self->stream_expiry, g_source_remove);
   if (self->source)
     g_signal_handlers_disconnect_by_data(self->source, self);
   if (self->activity)

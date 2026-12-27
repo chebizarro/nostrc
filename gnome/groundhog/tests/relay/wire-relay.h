@@ -99,7 +99,7 @@ struct _WireRelay {
   gboolean withhold_new;     /* every event kept from now on is withheld */
   guint max_limit;           /* serve: a REQ's stored answer per filter, at most; 0: none */
   gint late_kind;            /* serve: a REQ asking for this kind (0: none) is answered */
-  guint late_ms;             /*   late_ms later: a connected relay that is slow to answer */
+  guint late_ms;             /*   late_ms later; zero holds the answer for explicit release */
   gboolean stall_pages;      /* serve: a REQ with an until is never answered (no EOSE) */
   guint stalled_reqs;
   gint64 max_future_seconds; /* serve: an EVENT dated further ahead of the clock is
@@ -622,11 +622,13 @@ wire_serve_message(WireRelay *relay, SoupWebsocketConnection *connection, const 
       NostrFilters *filters = g_steal_pointer(&req->filters);
       g_hash_table_replace(wire_subs(connection), g_strdup(sub_id), filters);
       if (relay->late_kind && wire_filters_want_kind(filters, relay->late_kind)) {
-        WireLate *late = g_new0(WireLate, 1);
-        late->relay = relay;
-        late->connection = g_object_ref(connection);
-        late->sub_id = g_strdup(sub_id);
-        g_timeout_add(relay->late_ms, wire_late_fire, late);
+        if (relay->late_ms) {
+          WireLate *late = g_new0(WireLate, 1);
+          late->relay = relay;
+          late->connection = g_object_ref(connection);
+          late->sub_id = g_strdup(sub_id);
+          g_timeout_add(relay->late_ms, wire_late_fire, late);
+        }
       } else {
         wire_answer_req(relay, connection, sub_id, filters);
       }

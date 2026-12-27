@@ -562,6 +562,7 @@ test_rotation_ack_tied(void)
 {
   World w;
   world_split_lists = TRUE;
+  world_fake_clock = TRUE;
   const guint keys[] = { ALICE };
   world_up(&w, keys, G_N_ELEMENTS(keys));
   App *alice = &w.apps[ALICE];
@@ -579,12 +580,24 @@ test_rotation_ack_tied(void)
   g_assert_cmpuint(n_key_packages(&w.w, ALICE), ==, 1);
   g_assert_true(has_init_key(alice, ref1));
 
-  /* Accepted now: the old init key goes with the first OK. */
+  g_autoptr(GPtrArray) attempts = published(&w.w, 30443);
+  gchar *pending = NULL;
+  for (guint i = 0; i < attempts->len; i++) {
+    NostrEvent *event = g_ptr_array_index(attempts, i);
+    if (key_package_format(event) == kp_format) {
+      free(pending);
+      pending = nostr_event_serialize_compact(event);
+    }
+  }
+  g_assert_nonnull(pending);
+  /* Backoff retries the exact signed event, not a newly dated replacement. */
   w.w.refuse_events = w.h.refuse_events = FALSE;
-  rotate(alice);
+  gh_clock_fake_advance(alice->clock, 23 * G_USEC_PER_SEC);
   wait_settled(alice, id1);
   g_autofree gchar *ref2 = NULL, *d2 = NULL, *json = NULL;
   newest_key_package(&w.w, ALICE, &ref2, &d2, &json);
+  g_assert_cmpstr(pending, ==, json);
+  free(pending);
   g_assert_cmpstr(d1, ==, d2);
   g_assert_cmpstr(ref1, !=, ref2);
   g_assert_false(has_init_key(alice, ref1));
@@ -2165,6 +2178,7 @@ test_legacy_switched_off(void)
 {
   World w;
   world_split_lists = TRUE;
+  world_fake_clock = TRUE;
   const guint keys[] = { ALICE };
   world_up(&w, keys, G_N_ELEMENTS(keys));
   w.w.nip09 = w.h.nip09 = TRUE;
@@ -2221,15 +2235,29 @@ test_legacy_switched_off(void)
   g_assert_true(has_init_key(alice, l_ref));
   g_assert_cmpuint(w.w.deleted + w.h.deleted, ==, 0);
 
-  /* Accepted: applied by the relays, and only then the MDK 0.8 keys go;
-   * the adopted ones stay. */
-  w.w.refuse_events = w.h.refuse_events = FALSE;
-  g_settings_set_boolean(alice->settings, LEGACY_KEY_PACKAGES, TRUE);
-  g_settings_set_boolean(alice->settings, LEGACY_KEY_PACKAGES, FALSE);
+  /* Only W accepts the first retry. H still has the legacy slot, but the
+   * first OK is enough to retire the private key. */
+  w.w.refuse_events = FALSE;
+  gh_clock_fake_advance(alice->clock, 23 * G_USEC_PER_SEC);
   KeyGoneOnDeletion gone = { alice, l_ref, { &w.w, &w.h } };
   spin_until(init_key_gone_after_deletion, &gone, "the MDK 0.8 keys retired");
+  asked_h.count = 2;
+  spin_until(deletions_reached, &asked_h, "the withdrawal refused again by H");
+  g_assert_cmpuint(w.h.deleted, ==, 0);
+  drain();
+
+  /* H alone is retried, with exactly the same signed deletion. */
+  w.h.refuse_events = FALSE;
+  gh_clock_fake_advance(alice->clock, 46 * G_USEC_PER_SEC);
   NoLegacyWait none = { { &w.w, &w.h }, ALICE };
   spin_until(no_legacy_left, &none, "no MDK 0.8 KeyPackage left on the relays");
+  g_autoptr(GPtrArray) w_attempts = deletions_on(&w.w, ALICE);
+  g_autoptr(GPtrArray) h_attempts = deletions_on(&w.h, ALICE);
+  g_assert_cmpuint(w_attempts->len, ==, 2);
+  g_assert_cmpuint(h_attempts->len, ==, 3);
+  g_autofree gchar *request_id = event_id_dup(request);
+  g_autofree gchar *retry_id = event_id_dup(g_ptr_array_index(h_attempts, 2));
+  g_assert_cmpstr(retry_id, ==, request_id);
   g_assert_true(has_init_key(alice, a_ref));
   g_assert_null(gh_mls_service_get_key_package_id_for_format(alice->service, L));
   wait_state(alice, GH_MLS_KEY_PACKAGE_PUBLISHED);

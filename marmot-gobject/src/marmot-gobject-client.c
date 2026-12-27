@@ -1362,6 +1362,184 @@ marmot_gobject_client_update_group_metadata_finish(MarmotGobjectClient *self,
     return g_task_propagate_pointer(G_TASK(result), error);
 }
 
+
+typedef enum {
+    GROUP_MUTATION_ADD, GROUP_MUTATION_REMOVE, GROUP_MUTATION_ADMINS, GROUP_MUTATION_SAVE
+} GroupMutation;
+
+static const char group_mutation_tags[] = "aras";
+
+typedef struct {
+    GroupMutation operation;
+    gchar *gid;
+    gchar **inputs;
+} GroupMutationData;
+
+static void
+group_mutation_free(gpointer data)
+{
+    GroupMutationData *d = data;
+    g_free(d->gid);
+    g_strfreev(d->inputs);
+    g_free(d);
+}
+
+static void
+group_mutation_thread(GTask *task, gpointer source, gpointer data, GCancellable *cancellable)
+{
+    MarmotGobjectClient *self = source;
+    GroupMutationData *d = data;
+    (void)cancellable;
+    g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&self->lock);
+    if (g_task_return_error_if_cancelled(task))
+        return;
+    /* Do not hide a staged Commit or a successful storage mutation if
+     * cancellation races with an operation that has already started. */
+    g_task_set_check_cancellable(task, FALSE);
+    uint8_t bytes[128];
+    gsize n = strlen(d->gid);
+    if (!n || n % 2 || n / 2 > sizeof(bytes) || !hex_to_bytes(d->gid, bytes, n / 2)) {
+        g_task_return_new_error(task, MARMOT_GOBJECT_ERROR, MARMOT_GOBJECT_ERROR_INVALID_HEX,
+                                "Invalid MLS group ID hex");
+        return;
+    }
+    MarmotGroupId gid = marmot_group_id_new(bytes, n / 2);
+    size_t count = d->inputs ? g_strv_length(d->inputs) : 0;
+    MarmotError err = MARMOT_ERR_INVALID_ARG;
+    char *commit = NULL;
+    if (d->operation == GROUP_MUTATION_SAVE) {
+        err = marmot_save_created_message(self->marmot, &gid, d->inputs[0], d->inputs[1]);
+    } else if (count && d->operation == GROUP_MUTATION_ADD) {
+        char **welcomes = NULL;
+        size_t n_welcomes = 0;
+        err = marmot_add_members(self->marmot, &gid, (const char **)d->inputs, count,
+                                 &welcomes, &n_welcomes, &commit);
+        /* The engine stages these in the durable Welcome outbox. The caller
+         * reads them after merging, not while this Commit is still pending. */
+        for (size_t i = 0; i < n_welcomes; ++i)
+            free(welcomes[i]);
+        free(welcomes);
+    } else if (count) {
+        uint8_t (*keys)[32] = g_malloc_n(count, sizeof *keys);
+        gboolean valid = TRUE;
+        for (size_t i = 0; valid && i < count; i++)
+            valid = strlen(d->inputs[i]) == 64 && hex_to_bytes(d->inputs[i], keys[i], 32);
+        if (!valid)
+            err = MARMOT_ERR_INVALID_ARG;
+        else if (d->operation == GROUP_MUTATION_REMOVE)
+            err = marmot_remove_members(self->marmot, &gid, (const uint8_t (*)[32])keys,
+                                        count, &commit);
+        else {
+            const MarmotGroupConfig config = {
+                .admin_pubkeys = keys,
+                .admin_count = count,
+            };
+            err = marmot_update_group_metadata(self->marmot, &gid, &config, &commit);
+        }
+        g_free(keys);
+    }
+    marmot_group_id_free(&gid);
+    if (err != MARMOT_OK)
+        g_task_return_new_error(task, MARMOT_GOBJECT_ERROR, err, "%s", marmot_error_string(err));
+    else if (d->operation == GROUP_MUTATION_SAVE)
+        g_task_return_boolean(task, TRUE);
+    else
+        g_task_return_pointer(task, g_strdup(commit), g_free);
+    free(commit);
+}
+
+static void
+group_mutation_async(MarmotGobjectClient *self, GroupMutation op, const gchar *gid,
+                     const gchar *const *inputs, GCancellable *cancellable,
+                     GAsyncReadyCallback callback, gpointer user_data)
+{
+    g_return_if_fail(MARMOT_GOBJECT_IS_CLIENT(self));
+    g_return_if_fail(gid != NULL);
+    g_autoptr(GTask) task = g_task_new(self, cancellable, callback, user_data);
+    GroupMutationData *d = g_new0(GroupMutationData, 1);
+    d->operation = op;
+    d->gid = g_strdup(gid);
+    d->inputs = g_strdupv((gchar **)inputs);
+    g_task_set_task_data(task, d, group_mutation_free);
+    g_task_set_source_tag(task, (gpointer)&group_mutation_tags[op]);
+    g_task_run_in_thread(task, group_mutation_thread);
+}
+
+void
+marmot_gobject_client_add_members_async(
+    MarmotGobjectClient *self, const gchar *mls_group_id_hex, const gchar *const *key_package_event_jsons,
+    GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+{
+    group_mutation_async(self, GROUP_MUTATION_ADD, mls_group_id_hex, key_package_event_jsons,
+                         cancellable, callback, user_data);
+}
+
+gchar *
+marmot_gobject_client_add_members_finish(
+    MarmotGobjectClient *self, GAsyncResult *result, GError **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+    g_return_val_if_fail(g_async_result_is_tagged(result, (gpointer)&group_mutation_tags[GROUP_MUTATION_ADD]), NULL);
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+void
+marmot_gobject_client_remove_members_async(
+    MarmotGobjectClient *self, const gchar *mls_group_id_hex, const gchar *const *member_pubkeys,
+    GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+{
+    group_mutation_async(self, GROUP_MUTATION_REMOVE, mls_group_id_hex, member_pubkeys,
+                         cancellable, callback, user_data);
+}
+
+gchar *
+marmot_gobject_client_remove_members_finish(
+    MarmotGobjectClient *self, GAsyncResult *result, GError **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+    g_return_val_if_fail(g_async_result_is_tagged(result, (gpointer)&group_mutation_tags[GROUP_MUTATION_REMOVE]), NULL);
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+void
+marmot_gobject_client_set_admins_async(
+    MarmotGobjectClient *self, const gchar *mls_group_id_hex, const gchar *const *admin_pubkeys,
+    GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+{
+    group_mutation_async(self, GROUP_MUTATION_ADMINS, mls_group_id_hex, admin_pubkeys,
+                         cancellable, callback, user_data);
+}
+
+gchar *
+marmot_gobject_client_set_admins_finish(
+    MarmotGobjectClient *self, GAsyncResult *result, GError **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+    g_return_val_if_fail(g_async_result_is_tagged(result, (gpointer)&group_mutation_tags[GROUP_MUTATION_ADMINS]), NULL);
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+void
+marmot_gobject_client_save_created_message_async(
+    MarmotGobjectClient *self, const gchar *mls_group_id_hex,
+    const gchar *signed_group_event_json, const gchar *inner_event_json,
+    GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+{
+    g_return_if_fail(signed_group_event_json && inner_event_json);
+    const gchar *inputs[] = { signed_group_event_json, inner_event_json, NULL };
+    group_mutation_async(self, GROUP_MUTATION_SAVE, mls_group_id_hex, inputs,
+                         cancellable, callback, user_data);
+}
+
+gboolean
+marmot_gobject_client_save_created_message_finish(
+    MarmotGobjectClient *self, GAsyncResult *result, GError **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+    g_return_val_if_fail(g_async_result_is_tagged(result, (gpointer)&group_mutation_tags[GROUP_MUTATION_SAVE]), FALSE);
+    return g_task_propagate_boolean(G_TASK(result), error);
+}
+
 /* ── Pending Commit: merge / clear ──────────────────────────────── */
 
 /* Task source tags (addresses, not function pointers: ISO C). */

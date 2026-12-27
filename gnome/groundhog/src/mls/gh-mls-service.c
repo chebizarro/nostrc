@@ -249,6 +249,8 @@ typedef struct {
   gboolean rotate;                   /* a replacement was asked for */
   gboolean held;                     /* its due replacement waits for invitations */
   gboolean withdrawing;              /* publishing a deletion request for the slot (L1) */
+  gchar *withdraw_json;              /* fixed NIP-09 request, including its date */
+  GPtrArray *withdraw_remaining;    /* original destinations without an OK */
   GhRelayPublish *withdrawal;        /* that request's publish (borrowed: slot->publish) */
   GhRelayPublish *publish;
   guint8 ref[32];                    /* KeyPackageRef of the one in flight */
@@ -264,6 +266,7 @@ typedef struct {
   gboolean repair_loaded;
   gboolean migrating;               /* rewrap of the same MLS keys for a new relay set */
   gboolean all_acked;                /* every relay accepted this run's ordinary publish */
+  gchar *pending_json;               /* signed ordinary publish awaiting its first OK */
   GStrv published_urls;             /* target of that ordinary publish */
 } KeyPackageSlot;
 
@@ -3305,6 +3308,49 @@ stored_older_first(gconstpointer a, gconstpointer b)
   return x->seq > y->seq ? -1 : x->seq < y->seq;
 }
 
+static gint
+stored_sender_order(gconstpointer a, gconstpointer b)
+{
+  const Stored *x = a, *y = b;
+  return compare_event_order(&x->order, &y->order);
+}
+
+static GList *
+sort_backfill(GList *events)
+{
+  events = g_list_sort(events, stored_older_first);
+  /* Dates on a late relay's envelopes are not sender order. Reorder
+   * inspectable application segments, but keep each unknown (possibly a
+   * Commit) as a temporal barrier. In particular a post-refusal message
+   * must not move before the refused Commit replay it can clear. */
+  for (GList *l = events; l;) {
+    if (!((Stored *)l->data)->order.known) {
+      l = l->next;
+      continue;
+    }
+    GList *end = l;
+    while (end->next && ((Stored *)end->next->data)->order.known)
+      end = end->next;
+    GList *before = l->prev, *after = end->next;
+    if (end != l) {
+      l->prev = NULL;
+      end->next = NULL;
+      GList *sorted = g_list_sort(l, stored_sender_order);
+      if (before)
+        before->next = sorted;
+      else
+        events = sorted;
+      sorted->prev = before;
+      GList *tail = g_list_last(sorted);
+      tail->next = after;
+      if (after)
+        after->prev = tail;
+    }
+    l = after;
+  }
+  return events;
+}
+
 /* A Commit can open an epoch split between held events already attempted and
  * backfill not attempted yet. Neither queue may run ahead of the other: move
  * held records (keeping their retry/proposal metadata) into the same sorted set. */
@@ -3368,7 +3414,7 @@ flush_backfill(GhMlsGroup *group)
     Stored *stored = l->data;
     inspect_event_order(group, stored->json, &stored->order);
   }
-  mine = g_list_sort(mine, stored_older_first);
+  mine = sort_backfill(mine);
   g_object_ref(group);   /* a Commit may change the subscription meanwhile */
   while (mine) {
     Stored *stored = mine->data;
@@ -3390,7 +3436,7 @@ flush_backfill(GhMlsGroup *group)
         Stored *next = l->data;
         inspect_event_order(group, next->json, &next->order);
       }
-      mine = g_list_sort(mine, stored_older_first);
+      mine = sort_backfill(mine);
     }
   }
   group->backfill_draining--;
@@ -8557,8 +8603,12 @@ key_package_update(GhRelayPublish *publish, const GhRelayPublishResult *result, 
   GhMlsService *self = slot->service;
   if (result->outcome != GH_RELAY_PUBLISH_ACCEPTED)
     return;
-  /* A withdrawal: its first OK retires the keys, the others say nothing. */
+  /* Every OK removes a retry destination; the first retires the keys. */
   if (publish == slot->withdrawal) {
+    guint index;
+    if (g_ptr_array_find_with_equal_func(slot->withdraw_remaining, result->url,
+                                         g_str_equal, &index))
+      g_ptr_array_remove_index(slot->withdraw_remaining, index);
     if (slot->withdrawing)
       key_package_withdrawn(slot);
     return;
@@ -8570,6 +8620,7 @@ key_package_update(GhRelayPublish *publish, const GhRelayPublishResult *result, 
   /* The first relay OK (transports/nostr.md "Publish targets and
    * acknowledgements"): the replacement is confirmed. */
   key_package_confirm(slot);
+  g_clear_pointer(&slot->pending_json, g_free);
   slot->held = FALSE;
   gboolean other_held = FALSE;
   for (guint f = 0; f < GH_MLS_KEY_PACKAGE_N_FORMATS; f++)
@@ -8610,13 +8661,25 @@ key_package_done(GhRelayPublish *publish, const GhRelayPublishSummary *summary, 
   GhMlsService *self = slot->service;
   if (slot->publish == publish)
     slot->publish = NULL;
-  if (slot->withdrawal == publish)
-    slot->withdrawal = NULL;
   slot->busy = FALSE;
-  /* No relay accepted it: the older KeyPackages keep their keys (it may
-   * still have reached a relay; the next confirmed one retires it). A
-   * withdrawal no relay accepted keeps them too, and is asked again. */
   slot->in_flight = FALSE;
+  if (slot->withdrawal == publish) {
+    slot->withdrawal = NULL;
+    gboolean retire_pending = slot->withdrawing;
+    slot->withdrawing = FALSE;
+    g_idle_add(key_package_publish_free_idle, publish);
+    if (slot->withdraw_remaining->len && !key_package_produced(self, slot->format)) {
+      schedule_retry(self);
+    } else {
+      g_clear_pointer(&slot->withdraw_json, g_free);
+      g_clear_pointer(&slot->withdraw_remaining, g_ptr_array_unref);
+      if (retire_pending)
+        schedule_retry(self);
+      else
+        key_package_maybe_publish(self);
+    }
+    return;
+  }
   if (slot->migrating) {
     slot->migrating = FALSE;
     gboolean all = summary->total > 0 && summary->accepted == summary->total;
@@ -8638,21 +8701,19 @@ key_package_done(GhRelayPublish *publish, const GhRelayPublishSummary *summary, 
     key_package_migration_published(self);
     return;
   }
-  gboolean withdrawal = slot->withdrawing;
-  slot->withdrawing = FALSE;
   if (!summary->any_accepted) {
     slot->keep_old_keys = FALSE;
-    if (!withdrawal)
-      key_package_slot_set_state(slot, GH_MLS_KEY_PACKAGE_FAILED);
+    key_package_slot_set_state(slot, GH_MLS_KEY_PACKAGE_FAILED);
     schedule_retry(self);
   }
-  slot->all_acked = !withdrawal && summary->total > 0 &&
+  slot->all_acked = summary->total > 0 &&
                     summary->accepted == summary->total;
-  if (!withdrawal && slot->format == GH_MLS_KEY_PACKAGE_FORMAT_LEGACY &&
+  if (slot->format == GH_MLS_KEY_PACKAGE_FORMAT_LEGACY &&
       key_package_produced(self, GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED)) {
     if (summary->accepted < summary->total) {
       key_package_repair_set(self, TRUE);
-      slot->rotate = TRUE;
+      if (summary->any_accepted)
+        slot->rotate = TRUE;
       g_autoptr(GError) error = NULL;
       if (!gh_store_set_cursor(self->store, KEY_PACKAGE_CURSOR,
                                key_package_cursor_key(slot->format), 0, &error))
@@ -8663,7 +8724,7 @@ key_package_done(GhRelayPublish *publish, const GhRelayPublishSummary *summary, 
     }
   }
   g_idle_add(key_package_publish_free_idle, publish);
-  if (!withdrawal && !self->kp_write_relays && !key_package_any_busy(self)) {
+  if (!self->kp_write_relays && !key_package_any_busy(self)) {
     const gchar *const *published_urls = NULL;
     gboolean all = TRUE;
     for (guint f = 0; f < GH_MLS_KEY_PACKAGE_N_FORMATS; f++) {
@@ -8695,6 +8756,57 @@ key_package_done(GhRelayPublish *publish, const GhRelayPublishSummary *summary, 
   if (summary->any_accepted && (rotate || relay_set_pending) &&
       !key_package_any_busy(self) && !self->retry)
     key_package_maybe_publish(self);
+}
+
+static void
+key_package_send(KeyPackageSlot *slot, const gchar *const *urls,
+                 const gchar *signed_json, gboolean migration, const GError *sign_error)
+{
+  GhMlsService *self = slot->service;
+  g_autoptr(GError) error = sign_error ? g_error_copy(sign_error) : NULL;
+  GhRelayPublish *publish = signed_json ? gh_relay_publish_new(self->generation, signed_json,
+                                                      key_package_update, key_package_done,
+                                                      slot, &error)
+                               : NULL;
+  guint added = 0;
+  for (guint i = 0; publish && urls[i]; i++) {
+    if (!gh_relay_publish_add_url(publish, urls[i], NULL))
+      continue;
+    /* §4.3 own list publish: the account signs in only on challenge. */
+    gh_auth_policy_apply_publish(self->policy, publish, GH_AUTH_PURPOSE_OWN_LIST_PUBLISH,
+                                 urls[i], NULL);
+    added++;
+  }
+  if (publish && self->publish_deadline)
+    gh_relay_publish_set_deadline(publish, self->publish_deadline);
+  if (publish && added) {
+    slot->publish = publish;
+    slot->in_flight = TRUE;
+    slot->migrating = migration;
+    if (gh_relay_publish_start(publish, &error))
+      return;
+  }
+  g_message("Groundhog could not publish its KeyPackage: %s",
+            error ? error->message : "the signer or relay targets were unavailable");
+  slot->publish = NULL;
+  slot->in_flight = FALSE;
+  if (publish)
+    gh_relay_publish_unref(publish);
+  slot->busy = FALSE;
+  slot->migrating = FALSE;
+  slot->keep_old_keys = FALSE;
+  if (!migration && slot->format == GH_MLS_KEY_PACKAGE_FORMAT_LEGACY &&
+      key_package_produced(self, GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED)) {
+    key_package_repair_set(self, TRUE);
+    if (!slot->pending_json)
+      slot->rotate = TRUE;
+    gh_store_set_cursor(self->store, KEY_PACKAGE_CURSOR, key_package_cursor_key(slot->format),
+                        0, NULL);
+  }
+  key_package_slot_set_state(slot, GH_MLS_KEY_PACKAGE_FAILED);
+  schedule_retry(self);
+  if (migration)
+    key_package_migration_published(self);
 }
 
 static void
@@ -8732,67 +8844,25 @@ key_package_signed(GObject *source, GAsyncResult *result, gpointer data)
                 key_package_event_has_ref(event, job->ref);
   if (event)
     nostr_event_free(event);
-  GhRelayPublish *publish = ok ? gh_relay_publish_new(self->generation, signed_json,
-                                                      key_package_update, key_package_done,
-                                                      slot, &error)
-                               : NULL;
-  guint added = 0;
-  for (guint i = 0; publish && job->urls[i]; i++) {
-    if (!gh_relay_publish_add_url(publish, job->urls[i], NULL))
-      continue;
-    /* §4.3 own list publish: the account signs in only on challenge. */
-    gh_auth_policy_apply_publish(self->policy, publish, GH_AUTH_PURPOSE_OWN_LIST_PUBLISH,
-                                 job->urls[i], NULL);
-    added++;
-  }
-  if (publish && self->publish_deadline)
-    gh_relay_publish_set_deadline(publish, self->publish_deadline);
-  if (!publish || !added) {
-    g_message("Groundhog could not publish its KeyPackage: %s",
-              error ? error->message : "the signer returned something else");
-    if (publish)
-      gh_relay_publish_unref(publish);
-    slot->busy = FALSE;
-    slot->migrating = FALSE;
-    slot->keep_old_keys = FALSE;
-    if (!job->migration && slot->format == GH_MLS_KEY_PACKAGE_FORMAT_LEGACY &&
-        key_package_produced(self, GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED)) {
-      key_package_repair_set(self, TRUE);
-      slot->rotate = TRUE;
-      gh_store_set_cursor(self->store, KEY_PACKAGE_CURSOR, key_package_cursor_key(slot->format),
-                          0, NULL);
-    }
-    key_package_slot_set_state(slot, GH_MLS_KEY_PACKAGE_FAILED);
-    schedule_retry(self);
-    if (job->migration)
-      key_package_migration_published(self);
-    key_package_job_free(job);
-    return;
-  }
-  slot->publish = publish;
   memcpy(slot->ref, job->ref, sizeof slot->ref);
-  slot->in_flight = TRUE;
-  slot->migrating = job->migration;
-  if (!gh_relay_publish_start(publish, &error)) {
-    slot->publish = NULL;
-    slot->in_flight = FALSE;
-    gh_relay_publish_unref(publish);
-    slot->busy = FALSE;
-    slot->migrating = FALSE;
-    slot->keep_old_keys = FALSE;
-    if (!job->migration && slot->format == GH_MLS_KEY_PACKAGE_FORMAT_LEGACY &&
-        key_package_produced(self, GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED)) {
-      key_package_repair_set(self, TRUE);
-      slot->rotate = TRUE;
-      gh_store_set_cursor(self->store, KEY_PACKAGE_CURSOR, key_package_cursor_key(slot->format),
-                          0, NULL);
-    }
-    key_package_slot_set_state(slot, GH_MLS_KEY_PACKAGE_FAILED);
-    schedule_retry(self);
-    if (job->migration)
-      key_package_migration_published(self);
-  }
+  if (ok && !job->migration)
+    slot->pending_json = g_strdup(signed_json);
+  key_package_send(slot, (const gchar *const *)job->urls, ok ? signed_json : NULL,
+                   job->migration, error);
   key_package_job_free(job);
+}
+
+/* A cached signature still describes the same live key and relay tags.
+ * An explicit newer rotation, an expired key or changed relay tags needs
+ * a new envelope instead. */
+static gboolean
+key_package_can_retry(KeyPackageSlot *slot, const gchar *const *urls)
+{
+  bool present = false;
+  return slot->pending_json && !slot->rotate && slot->published_urls &&
+    g_strv_equal((const gchar *const *)slot->published_urls, urls) &&
+    marmot_key_package_has_private_key(slot->service->marmot, slot->ref, &present) == MARMOT_OK &&
+    present;
 }
 
 /* Makes the format's KeyPackage (its private init key stored, encrypted,
@@ -8801,6 +8871,13 @@ static void
 key_package_publish(GhMlsService *self, GhMlsKeyPackageFormat format, const gchar *const *urls)
 {
   KeyPackageSlot *slot = &self->kp[format];
+  if (key_package_can_retry(slot, urls)) {
+    slot->busy = TRUE;
+    key_package_slot_set_state(slot, GH_MLS_KEY_PACKAGE_PUBLISHING);
+    key_package_send(slot, urls, slot->pending_json, FALSE, NULL);
+    return;
+  }
+  g_clear_pointer(&slot->pending_json, g_free);
   MarmotKeyPackageResult made;
   memset(&made, 0, sizeof made);
   g_autoptr(GError) error = NULL;
@@ -9112,7 +9189,6 @@ static void
 key_package_withdrawn(KeyPackageSlot *slot)
 {
   GhMlsService *self = slot->service;
-  slot->withdrawing = FALSE;
   g_autoptr(GError) error = NULL;
   size_t retired = 0;
   drop_stale_error(self);
@@ -9136,6 +9212,7 @@ key_package_withdrawn(KeyPackageSlot *slot)
     g_message("Groundhog could not retire its older-format KeyPackage: %s", error->message);
     return;
   }
+  slot->withdrawing = FALSE;
   g_debug("Groundhog withdrew its older-format KeyPackage (%" G_GSIZE_FORMAT " key(s))",
           retired);
   g_clear_pointer(&slot->id, g_free);
@@ -9149,6 +9226,42 @@ key_package_withdrawn(KeyPackageSlot *slot)
     key_package_hold_stop(self, TRUE);
   key_package_slot_set_state(slot, GH_MLS_KEY_PACKAGE_NONE);
   key_package_sweep_schedule(self);
+}
+
+/* Retry only unresolved destinations with the original signed request.
+ * Re-dating it could delete a newer KeyPackage after re-enabling the slot. */
+static void
+key_package_withdraw_send(KeyPackageSlot *slot, gboolean retire_on_ack)
+{
+  GhMlsService *self = slot->service;
+  g_autoptr(GError) error = NULL;
+  GhRelayPublish *publish = gh_relay_publish_new(self->generation, slot->withdraw_json,
+                                                 key_package_update, key_package_done,
+                                                 slot, &error);
+  guint added = 0;
+  for (guint i = 0; publish && i < slot->withdraw_remaining->len; i++) {
+    const gchar *url = g_ptr_array_index(slot->withdraw_remaining, i);
+    if (!gh_relay_publish_add_url(publish, url, &error))
+      break;
+    gh_auth_policy_apply_publish(self->policy, publish, GH_AUTH_PURPOSE_OWN_LIST_PUBLISH,
+                                 url, NULL);
+    added++;
+  }
+  if (publish && self->publish_deadline)
+    gh_relay_publish_set_deadline(publish, self->publish_deadline);
+  slot->busy = TRUE;
+  slot->withdrawing = retire_on_ack;
+  slot->publish = slot->withdrawal = publish;
+  if (publish && added && !error && gh_relay_publish_start(publish, &error))
+    return;
+  g_message("Groundhog could not withdraw its older-format KeyPackage: %s",
+            error ? error->message : "no write relays to retry");
+  slot->publish = slot->withdrawal = NULL;
+  if (publish)
+    gh_relay_publish_unref(publish);
+  slot->busy = FALSE;
+  slot->withdrawing = FALSE;
+  schedule_retry(self);
 }
 
 /* The deletion request (NIP-09: `a` = the slot's address, `k` = 30443)
@@ -9173,34 +9286,18 @@ key_package_withdraw_signed(GObject *source, GAsyncResult *result, gpointer data
                 g_strcmp0(nostr_event_get_pubkey(event), self->account) == 0;
   if (event)
     nostr_event_free(event);
-  GhRelayPublish *publish = ok ? gh_relay_publish_new(self->generation, signed_json,
-                                                      key_package_update, key_package_done,
-                                                      slot, &error)
-                               : NULL;
-  guint added = 0;
-  for (guint i = 0; publish && job->urls[i]; i++) {
-    if (!gh_relay_publish_add_url(publish, job->urls[i], NULL))
-      continue;
-    gh_auth_policy_apply_publish(self->policy, publish, GH_AUTH_PURPOSE_OWN_LIST_PUBLISH,
-                                 job->urls[i], NULL);
-    added++;
-  }
-  if (publish && self->publish_deadline)
-    gh_relay_publish_set_deadline(publish, self->publish_deadline);
-  /* Recorded first: a publish's callbacks may run before it starts. */
-  slot->publish = publish;
-  slot->withdrawal = publish;
-  if (!publish || !added || !gh_relay_publish_start(publish, &error)) {
-    g_message("Groundhog could not withdraw its older-format KeyPackage: %s",
-              error ? error->message : "the signer returned something else");
-    slot->publish = NULL;
-    slot->withdrawal = NULL;
-    if (publish)
-      gh_relay_publish_unref(publish);
+  if (ok) {
+    slot->withdraw_json = g_steal_pointer(&signed_json);
+    slot->withdraw_remaining = g_ptr_array_new_with_free_func(g_free);
+    for (guint i = 0; job->urls[i]; i++)
+      g_ptr_array_add(slot->withdraw_remaining, g_strdup(job->urls[i]));
+    key_package_withdraw_send(slot, TRUE);
+  } else {
     slot->busy = FALSE;
     slot->withdrawing = FALSE;
-    key_package_job_free(job);
-    return;
+    g_message("Groundhog could not sign its older-format KeyPackage withdrawal: %s",
+              error ? error->message : "the signer returned something else");
+    schedule_retry(self);
   }
   key_package_job_free(job);
 }
@@ -9350,8 +9447,10 @@ key_package_maybe_publish(GhMlsService *self)
   gboolean due[GH_MLS_KEY_PACKAGE_N_FORMATS] = { FALSE };
   gboolean any_due = FALSE;
   for (guint f = 0; f < GH_MLS_KEY_PACKAGE_N_FORMATS; f++) {
-    if (!key_package_produced(self, f))
+    if (!key_package_produced(self, f)) {
+      g_clear_pointer(&self->kp[f].pending_json, g_free);
       continue;
+    }
     gint64 last = 0;
     g_autoptr(GError) error = NULL;
     if (!gh_store_get_cursor(self->store, KEY_PACKAGE_CURSOR, key_package_cursor_key(f), &last,
@@ -9359,13 +9458,18 @@ key_package_maybe_publish(GhMlsService *self)
       g_message("Groundhog could not read the KeyPackage state: %s", error->message);
       return;
     }
-    due[f] = self->kp[f].rotate || last <= 0 || now_s(self) - last >= self->key_package_lifetime;
+    due[f] = self->kp[f].pending_json || self->kp[f].rotate ||
+             last <= 0 || now_s(self) - last >= self->key_package_lifetime;
     any_due |= due[f];
   }
   /* The MDK 0.8 format switched off (L1) while its keys are still kept: its
    * KeyPackage is withdrawn (a deletion request), then they are retired. */
   gboolean withdraw = FALSE;
-  if (!key_package_produced(self, GH_MLS_KEY_PACKAGE_FORMAT_LEGACY)) {
+  KeyPackageSlot *legacy_slot = &self->kp[GH_MLS_KEY_PACKAGE_FORMAT_LEGACY];
+  if (key_package_produced(self, GH_MLS_KEY_PACKAGE_FORMAT_LEGACY)) {
+    g_clear_pointer(&legacy_slot->withdraw_json, g_free);
+    g_clear_pointer(&legacy_slot->withdraw_remaining, g_ptr_array_unref);
+  } else {
     int64_t legacy_expires = 0;
     drop_stale_error(self);
     if (marmot_key_package_next_expiry_for_profile(self->marmot, self->account_key,
@@ -9423,6 +9527,8 @@ key_package_maybe_publish(GhMlsService *self)
       self->kp[f].held = FALSE;
     key_package_hold_apply(self, FALSE, deferred_deadline);
     key_package_set_state(self, GH_MLS_KEY_PACKAGE_PUBLISHED);
+    if (legacy_slot->withdraw_json && !self->retry)
+      key_package_withdraw_send(legacy_slot, FALSE);
     return;
   }
   /* Due. Pending invitations hold a replacement back (review H1); the
@@ -9494,6 +9600,10 @@ key_package_maybe_publish(GhMlsService *self)
     self->kp[GH_MLS_KEY_PACKAGE_FORMAT_LEGACY].keep_old_keys = TRUE;
     go[GH_MLS_KEY_PACKAGE_FORMAT_LEGACY] = TRUE;
   }
+  if (go[GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED] && go[GH_MLS_KEY_PACKAGE_FORMAT_LEGACY] &&
+      !withdraw && !key_package_can_retry(&self->kp[GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED],
+                                           (const gchar *const *)urls))
+    g_clear_pointer(&self->kp[GH_MLS_KEY_PACKAGE_FORMAT_LEGACY].pending_json, g_free);
   key_package_hold_apply(self, ended, wake);
   for (guint f = 0; f < GH_MLS_KEY_PACKAGE_N_FORMATS; f++)
     if (key_package_produced(self, f) && !go[f])
@@ -9505,9 +9615,14 @@ key_package_maybe_publish(GhMlsService *self)
     }
     if (!go[order[i]])
       continue;
-    if (order[i] == GH_MLS_KEY_PACKAGE_FORMAT_LEGACY && withdraw)
-      key_package_withdraw(self, (const gchar *const *)urls);
-    else
+    if (order[i] == GH_MLS_KEY_PACKAGE_FORMAT_LEGACY && withdraw) {
+      if (legacy_slot->withdraw_json) {
+        if (!self->retry)
+          key_package_withdraw_send(legacy_slot, TRUE);
+      } else {
+        key_package_withdraw(self, (const gchar *const *)urls);
+      }
+    } else
       key_package_publish(self, order[i], (const gchar *const *)urls);
   }
   key_package_sweep_schedule(self);
@@ -10031,8 +10146,11 @@ stop_activity(GhMlsService *self, gboolean account_changed)
     slot->withdrawing = FALSE;
     slot->migrating = FALSE;
     slot->all_acked = FALSE;
+    g_clear_pointer(&slot->pending_json, g_free);
     g_clear_pointer(&slot->published_urls, g_strfreev);
     slot->withdrawal = NULL;
+    g_clear_pointer(&slot->withdraw_json, g_free);
+    g_clear_pointer(&slot->withdraw_remaining, g_ptr_array_unref);
   }
   key_package_hold_stop(self, FALSE);
   if (self->key_package_sweep_timer) {

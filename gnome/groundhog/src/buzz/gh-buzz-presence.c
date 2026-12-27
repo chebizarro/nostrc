@@ -45,7 +45,8 @@ struct _GhBuzzPresence {
   GCancellable *query;
 };
 
-static void send_pulse(GhBuzzPresence *, gboolean typing, const gchar *status);
+static void send_pulse(GhBuzzPresence *, gboolean typing, const gchar *status,
+                       const gchar *root, const gchar *parent, GCancellable *scope);
 static void schedule_expiry(GhBuzzPresence *);
 static void arm_expiry(GhBuzzPresence *, gint64 deadline);
 static void snapshot_batch(GhBuzzPresence *);
@@ -365,7 +366,7 @@ heartbeat(gpointer data)
 {
   GhBuzzPresence *p = data;
   p->heartbeat = 0;
-  send_pulse(p, FALSE, "online");
+  send_pulse(p, FALSE, "online", NULL, NULL, NULL);
   return G_SOURCE_REMOVE;
 }
 
@@ -396,7 +397,7 @@ scope_update(GhRelayScope *scope, const GhRelayUpdate *u, gpointer data)
         p->next_batch = 0;
         snapshot_batch(p);
       }
-      send_pulse(p, FALSE, "online");
+      send_pulse(p, FALSE, "online", NULL, NULL, NULL);
     }
     break;
   case GH_RELAY_NOTICE_EVENT:
@@ -464,7 +465,7 @@ open_stream(GhBuzzPresence *p, gboolean typing)
 typedef struct {
   GhBuzzWorkspace *owner;
   GhBuzzPresence *p;
-  GCancellable *token;
+  GCancellable *token, *scope;
   gboolean typing, offline;
   gint64 deadline;
   gchar id[65];
@@ -489,7 +490,8 @@ signed_pulse(GObject *source, GAsyncResult *result, gpointer data)
     gboolean written = FALSE;
     g_clear_object(&s->sign);
     g_autoptr(NostrEvent) event = nostr_event_new();
-    if (wire && can_send(p, send->typing, send->offline) &&
+    if (wire && (!send->scope || !g_cancellable_is_cancelled(send->scope)) &&
+        can_send(p, send->typing, send->offline) &&
         gh_clock_get_monotonic_time(p->clock) < send->deadline &&
         nostr_event_deserialize_signed(event, wire, NULL) == NOSTR_EVENT_VALIDATION_OK &&
         g_str_equal(nostr_event_get_id(event), send->id) &&
@@ -507,16 +509,18 @@ signed_pulse(GObject *source, GAsyncResult *result, gpointer data)
     if (p->leaving && !written)
       gh_buzz_presence_stop(p);
   }
+  g_clear_object(&send->scope);
   g_object_unref(send->token);
   g_object_unref(send->owner);
   g_free(send);
 }
 
 static void
-send_pulse(GhBuzzPresence *p, gboolean typing, const gchar *status)
+send_pulse(GhBuzzPresence *p, gboolean typing, const gchar *status,
+           const gchar *root, const gchar *parent, GCancellable *scope)
 {
   gboolean offline = g_strcmp0(status, "offline") == 0;
-  if (!can_send(p, typing, offline))
+  if (!can_send(p, typing, offline) || (scope && g_cancellable_is_cancelled(scope)))
     return;
   Stream *s = &p->streams[typing];
   const gint64 now = gh_clock_get_monotonic_time(p->clock);
@@ -532,7 +536,7 @@ send_pulse(GhBuzzPresence *p, gboolean typing, const gchar *status)
     return;
   *last = now;
   stop_send(s);
-  g_autoptr(NostrEvent) event = typing ? gh_buzz_wire_typing(p->channel, NULL, NULL) : nostr_event_new();
+  g_autoptr(NostrEvent) event = typing ? gh_buzz_wire_typing(p->channel, root, parent) : nostr_event_new();
   if (!event)
     return;
   if (!typing) {
@@ -558,6 +562,7 @@ send_pulse(GhBuzzPresence *p, gboolean typing, const gchar *status)
   send->deadline = now + (typing ? TYPING_TTL : offline ? OFFLINE_FRESHNESS : PRESENCE_TTL) * G_USEC_PER_SEC;
   s->sign = g_cancellable_new();
   send->token = g_object_ref(s->sign);
+  send->scope = scope ? g_object_ref(scope) : NULL;
   gh_account_controller_sign_with_cancellable_async(p->accounts, wire, s->sign, signed_pulse, send);
   free(wire);
 }
@@ -628,7 +633,7 @@ gh_buzz_presence_leave(GhBuzzPresence *p, gboolean share_presence)
   remove_timer(p, &p->expiry);
   g_hash_table_remove_all(p->statuses);
   g_hash_table_remove_all(p->typing);
-  send_pulse(p, FALSE, "offline");
+  send_pulse(p, FALSE, "offline", NULL, NULL, NULL);
   if (!p->streams[0].sign) {
     gh_buzz_presence_stop(p);
     return;
@@ -704,17 +709,18 @@ gh_buzz_presence_sharing(GhBuzzPresence *p, gboolean presence, gboolean typing,
     if (!presence)
       p->online_maybe_sent = FALSE;
     else if (was_foreground && was_sharing && p->online_maybe_sent)
-      send_pulse(p, FALSE, "offline");
+      send_pulse(p, FALSE, "offline", NULL, NULL, NULL);
   } else if (!was_foreground || !was_sharing) {
     stop_send(&p->streams[0]);
-    send_pulse(p, FALSE, "online");
+    send_pulse(p, FALSE, "online", NULL, NULL, NULL);
   }
 }
 
 void
-gh_buzz_presence_activity(GhBuzzPresence *p)
+gh_buzz_presence_activity(GhBuzzPresence *p, const gchar *root, const gchar *parent,
+                         GCancellable *scope)
 {
-  send_pulse(p, TRUE, NULL);
+  send_pulse(p, TRUE, NULL, root, parent, scope);
 }
 
 GhBuzzMemberPresence

@@ -34,29 +34,40 @@ row_setup(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer data)
 }
 
 static void
-row_bind(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer data)
+update_profile_row(GhBuzzWorkspace *workspace, GtkListItem *item)
 {
-  (void)factory;
-  GhBuzzWorkspace *workspace = data;
   gpointer object = gtk_list_item_get_item(item);
   if (GH_IS_BUZZ_MEMBER(object)) {
     const gchar *key = gh_buzz_member_get_pubkey(object);
     g_autofree gchar *name = g_strdup_printf("%.12s…%.6s", key, key + 58);
-    gtk_label_set_text(GTK_LABEL(gtk_list_item_get_child(item)), name);
+    const gchar *resolved = gh_buzz_workspace_member_name(workspace, key);
+    gtk_label_set_text(GTK_LABEL(gtk_list_item_get_child(item)), resolved ? resolved : name);
+    gh_buzz_workspace_request_member_name(workspace, key);
     gtk_widget_set_tooltip_text(gtk_list_item_get_child(item), key);
   } else {
     g_autoptr(GhNip29Room) room = gh_buzz_channel_item_dup_room(object);
-    if (room && workspace)
+    if (room) {
+      gh_buzz_workspace_request_dm_names(workspace, room);
       gh_buzz_read_state_ui_bind(item, workspace, room, gh_nip29_room_get_name(room));
-    else
+    } else
       gtk_label_set_text(GTK_LABEL(gtk_list_item_get_child(item)), _("Direct Message"));
   }
 }
 
 static void
-row_unbind(GtkSignalListItemFactory *factory, GtkListItem *item)
+row_bind(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer data)
 {
   (void)factory;
+  GhBuzzWorkspace *workspace = data;
+  g_signal_connect_object(workspace, "member-names-changed", G_CALLBACK(update_profile_row), item, 0);
+  update_profile_row(workspace, item);
+}
+
+static void
+row_unbind(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer data)
+{
+  (void)factory;
+  g_signal_handlers_disconnect_by_func(data, update_profile_row, item);
   gh_buzz_read_state_ui_unbind(item);
 }
 
@@ -66,11 +77,8 @@ new_list(GtkSelectionModel *model, GtkListView **view, const gchar *accessible_n
 {
   GtkListItemFactory *factory = gtk_signal_list_item_factory_new();
   g_signal_connect(factory, "setup", G_CALLBACK(row_setup), NULL);
-  if (workspace)
-    g_signal_connect_object(factory, "bind", G_CALLBACK(row_bind), workspace, 0);
-  else
-    g_signal_connect(factory, "bind", G_CALLBACK(row_bind), NULL);
-  g_signal_connect(factory, "unbind", G_CALLBACK(row_unbind), NULL);
+  g_signal_connect_object(factory, "bind", G_CALLBACK(row_bind), workspace, 0);
+  g_signal_connect_object(factory, "unbind", G_CALLBACK(row_unbind), workspace, 0);
   *view = GTK_LIST_VIEW(gtk_list_view_new(model, factory));
   gtk_accessible_update_property(GTK_ACCESSIBLE(*view), GTK_ACCESSIBLE_PROPERTY_LABEL,
                                  accessible_name, -1);
@@ -317,7 +325,7 @@ show_picker(GhWindow *window, GhBuzzWorkspace *workspace, GhBuzzChannelItem *ite
     } else {
       gtk_box_append(GTK_BOX(box), label(_("Select up to eight workspace members.")));
     }
-    GtkWidget *scrolled = new_list(g_object_ref(p->selection), &p->view, _("Workspace Members"), 300, NULL);
+    GtkWidget *scrolled = new_list(g_object_ref(p->selection), &p->view, _("Workspace Members"), 300, p->workspace);
     gtk_widget_set_name(GTK_WIDGET(p->view), "buzz-dm-roster");
     gtk_widget_add_css_class(GTK_WIDGET(p->view), "rich-list");
     gtk_widget_set_vexpand(scrolled, TRUE);

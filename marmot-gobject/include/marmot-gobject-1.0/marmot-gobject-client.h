@@ -543,6 +543,139 @@ MARMOT_GOBJECT_API gchar *marmot_gobject_client_update_group_metadata_finish(Mar
                                                            GAsyncResult *result,
                                                            GError **error);
 
+
+/**
+ * marmot_gobject_client_add_members_async:
+ * @self: a #MarmotGobjectClient
+ * @mls_group_id_hex: hex-encoded MLS group ID
+ * @key_package_event_jsons: (array zero-terminated=1): Signed KeyPackages of the invitees. Send the Welcomes from the durable outbox only after merging.
+ * @cancellable: (nullable): cancel before the operation begins
+ * @callback: callback
+ * @user_data: data for @callback
+ *
+ * Stages a signed Commit without applying it. Once started, the
+ * result reflects the actual outcome even if @cancellable is cancelled.
+ *
+ * Since: 1.6
+ */
+MARMOT_GOBJECT_API void marmot_gobject_client_add_members_async(
+    MarmotGobjectClient *self, const gchar *mls_group_id_hex,
+    const gchar *const *key_package_event_jsons, GCancellable *cancellable,
+    GAsyncReadyCallback callback, gpointer user_data);
+
+/**
+ * marmot_gobject_client_add_members_finish:
+ * @self: a #MarmotGobjectClient
+ * @result: a #GAsyncResult
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): signed Commit JSON to publish before
+ *   merging, or %NULL on failure
+ *
+ * Since: 1.6
+ */
+MARMOT_GOBJECT_API gchar *marmot_gobject_client_add_members_finish(
+    MarmotGobjectClient *self, GAsyncResult *result, GError **error);
+
+/**
+ * marmot_gobject_client_remove_members_async:
+ * @self: a #MarmotGobjectClient
+ * @mls_group_id_hex: hex-encoded MLS group ID
+ * @member_pubkeys: (array zero-terminated=1): Hex public keys of the members to remove.
+ * @cancellable: (nullable): cancel before the operation begins
+ * @callback: callback
+ * @user_data: data for @callback
+ *
+ * Stages a signed Commit without applying it. Once started, the
+ * result reflects the actual outcome even if @cancellable is cancelled.
+ *
+ * Since: 1.6
+ */
+MARMOT_GOBJECT_API void marmot_gobject_client_remove_members_async(
+    MarmotGobjectClient *self, const gchar *mls_group_id_hex,
+    const gchar *const *member_pubkeys, GCancellable *cancellable,
+    GAsyncReadyCallback callback, gpointer user_data);
+
+/**
+ * marmot_gobject_client_remove_members_finish:
+ * @self: a #MarmotGobjectClient
+ * @result: a #GAsyncResult
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): signed Commit JSON to publish before
+ *   merging, or %NULL on failure
+ *
+ * Since: 1.6
+ */
+MARMOT_GOBJECT_API gchar *marmot_gobject_client_remove_members_finish(
+    MarmotGobjectClient *self, GAsyncResult *result, GError **error);
+
+/**
+ * marmot_gobject_client_set_admins_async:
+ * @self: a #MarmotGobjectClient
+ * @mls_group_id_hex: hex-encoded MLS group ID
+ * @admin_pubkeys: (array zero-terminated=1): Hex public keys replacing the current administrator set.
+ * @cancellable: (nullable): cancel before the operation begins
+ * @callback: callback
+ * @user_data: data for @callback
+ *
+ * Stages a signed Commit without applying it. Once started, the
+ * result reflects the actual outcome even if @cancellable is cancelled.
+ *
+ * Since: 1.6
+ */
+MARMOT_GOBJECT_API void marmot_gobject_client_set_admins_async(
+    MarmotGobjectClient *self, const gchar *mls_group_id_hex,
+    const gchar *const *admin_pubkeys, GCancellable *cancellable,
+    GAsyncReadyCallback callback, gpointer user_data);
+
+/**
+ * marmot_gobject_client_set_admins_finish:
+ * @self: a #MarmotGobjectClient
+ * @result: a #GAsyncResult
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): signed Commit JSON to publish before
+ *   merging, or %NULL on failure
+ *
+ * Since: 1.6
+ */
+MARMOT_GOBJECT_API gchar *marmot_gobject_client_set_admins_finish(
+    MarmotGobjectClient *self, GAsyncResult *result, GError **error);
+
+/**
+ * marmot_gobject_client_save_created_message_async:
+ * @self: a #MarmotGobjectClient
+ * @mls_group_id_hex: hex-encoded MLS group ID
+ * @signed_group_event_json: signed kind-445 event from the send API
+ * @inner_event_json: the plaintext event to save
+ * @cancellable: (nullable): cancel before the operation begins
+ * @callback: callback
+ * @user_data: data for @callback
+ *
+ * Saves a created application message after publication. Does not stage
+ * or merge a Commit. Once started, reports the actual storage outcome.
+ *
+ * Since: 1.6
+ */
+MARMOT_GOBJECT_API void marmot_gobject_client_save_created_message_async(
+    MarmotGobjectClient *self, const gchar *mls_group_id_hex,
+    const gchar *signed_group_event_json, const gchar *inner_event_json,
+    GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data);
+
+/**
+ * marmot_gobject_client_save_created_message_finish:
+ * @self: a #MarmotGobjectClient
+ * @result: a #GAsyncResult
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns: whether the application message was saved
+ *
+ * Since: 1.6
+ */
+MARMOT_GOBJECT_API gboolean marmot_gobject_client_save_created_message_finish(
+    MarmotGobjectClient *self, GAsyncResult *result, GError **error);
+
 /**
  * marmot_gobject_client_merge_pending_commit_async:
  * @self: a #MarmotGobjectClient

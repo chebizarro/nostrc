@@ -1498,6 +1498,161 @@ process_sync(MarmotGobjectClient *client, const gchar *event_json)
     async_fixture_free(f);
 }
 
+static void
+test_client_group_mutation_flow(void)
+{
+    g_autoptr(MarmotGobjectClient) alice = new_memory_client(NULL);
+    g_autoptr(MarmotGobjectClient) bob = new_memory_client(NULL);
+    g_autofree gchar *bob_key = NULL;
+    const gchar *relays[] = { "wss://relay1.example", NULL };
+    g_autofree gchar *kp = create_signed_key_package_sync(bob, TEST_MEMBER_SK_HEX,
+                                                          relays, &bob_key);
+    const gchar *empty[] = { NULL };
+    const gchar *kps[] = { kp, NULL };
+    const gchar *only_alice[] = { TEST_HEX_32, NULL };
+    g_auto(GStrv) initial = NULL;
+    g_autoptr(MarmotGobjectGroup) created = create_group_sync(alice, TEST_HEX_32, empty,
+        "New group", NULL, only_alice, relays, &initial);
+    const gchar *gid = marmot_gobject_group_get_mls_group_id(created);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GCancellable) cancel = g_cancellable_new();
+    g_cancellable_cancel(cancel);
+    AsyncFixture *f = async_fixture_new();
+    marmot_gobject_client_add_members_async(alice, gid, kps, cancel, async_callback, f);
+    g_main_loop_run(f->loop);
+    g_assert_null(marmot_gobject_client_add_members_finish(alice, f->result, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    g_clear_error(&error);
+    async_fixture_free(f);
+    g_assert_null(marmot_gobject_client_get_pending_commit(alice, gid, NULL, &error));
+    g_assert_no_error(error);
+
+    f = async_fixture_new();
+    marmot_gobject_client_add_members_async(alice, gid, kps, NULL, async_callback, f);
+    g_main_loop_run(f->loop);
+    g_autofree gchar *add = marmot_gobject_client_add_members_finish(alice, f->result, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(add);
+    async_fixture_free(f);
+    g_autofree gchar *pending = marmot_gobject_client_get_pending_commit(alice, gid, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(pending, ==, add);
+    merge_sync(alice, gid);
+    g_auto(GStrv) ids = NULL, welcomes = NULL, recipients = NULL;
+    g_assert_true(marmot_gobject_client_get_unsent_welcomes(alice, gid, &ids, &welcomes,
+                                                            &recipients, &error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(g_strv_length(welcomes), ==, 1);
+    g_assert_cmpstr(recipients[0], ==, bob_key);
+    g_autoptr(MarmotGobjectWelcome) welcome = process_welcome_sync(bob,
+        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", welcomes[0]);
+    g_assert_true(accept_welcome_sync(bob, welcome));
+
+    const gchar *admins[] = { TEST_HEX_32, bob_key, NULL };
+    f = async_fixture_new();
+    marmot_gobject_client_set_admins_async(bob, gid, admins, NULL, async_callback, f);
+    g_main_loop_run(f->loop);
+    g_assert_null(marmot_gobject_client_set_admins_finish(bob, f->result, &error));
+    g_assert_nonnull(error);
+    g_assert_cmpint(error->code, ==, MARMOT_ERR_ADMIN_ONLY);
+    g_clear_error(&error);
+    async_fixture_free(f);
+    f = async_fixture_new();
+    marmot_gobject_client_set_admins_async(alice, gid, admins, NULL, async_callback, f);
+    g_main_loop_run(f->loop);
+    g_autofree gchar *promote = marmot_gobject_client_set_admins_finish(alice, f->result, &error);
+    g_assert_no_error(error);
+    async_fixture_free(f);
+    merge_sync(alice, gid);
+    MarmotGobjectMessageResultType type = MARMOT_GOBJECT_MESSAGE_RESULT_UNPROCESSABLE;
+    g_assert_null(process_message_sync(bob, promote, &type));
+    g_assert_cmpint(type, ==, MARMOT_GOBJECT_MESSAGE_RESULT_COMMIT);
+    g_autoptr(MarmotGobjectGroup) updated = marmot_gobject_client_get_group(bob, gid, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(marmot_gobject_group_get_admin_count(updated), ==, 2);
+    g_autofree gchar *rename = rename_sync(bob, gid, "Renamed by Bob");
+    merge_sync(bob, gid);
+    g_assert_null(process_message_sync(alice, rename, &type));
+    g_assert_cmpint(type, ==, MARMOT_GOBJECT_MESSAGE_RESULT_COMMIT);
+    g_clear_object(&updated);
+    updated = marmot_gobject_client_get_group(alice, gid, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(marmot_gobject_group_get_name(updated), ==, "Renamed by Bob");
+
+    f = async_fixture_new();
+    marmot_gobject_client_set_admins_async(alice, gid, only_alice, NULL, async_callback, f);
+    g_main_loop_run(f->loop);
+    g_autofree gchar *demote = marmot_gobject_client_set_admins_finish(alice, f->result, &error);
+    g_assert_no_error(error);
+    async_fixture_free(f);
+    merge_sync(alice, gid);
+    g_assert_null(process_message_sync(bob, demote, &type));
+    g_assert_cmpint(type, ==, MARMOT_GOBJECT_MESSAGE_RESULT_COMMIT);
+
+    const gchar *members[] = { bob_key, NULL };
+    f = async_fixture_new();
+    marmot_gobject_client_remove_members_async(alice, gid, members, NULL, async_callback, f);
+    g_main_loop_run(f->loop);
+    g_autofree gchar *remove = marmot_gobject_client_remove_members_finish(alice, f->result, &error);
+    g_assert_no_error(error);
+    async_fixture_free(f);
+    merge_sync(alice, gid);
+    g_assert_null(process_message_sync(bob, remove, &type));
+    g_assert_cmpint(type, ==, MARMOT_GOBJECT_MESSAGE_RESULT_COMMIT);
+    g_clear_object(&updated);
+    updated = marmot_gobject_client_get_group(bob, gid, &error);
+    g_assert_no_error(error);
+    g_assert_cmpint(marmot_gobject_group_get_state(updated), !=, MARMOT_GOBJECT_GROUP_STATE_ACTIVE);
+}
+
+static void
+test_client_save_created_message(void)
+{
+    g_autoptr(MarmotGobjectClient) client = new_memory_client(NULL);
+    const gchar *empty[] = { NULL };
+    g_auto(GStrv) welcomes = NULL;
+    g_autoptr(MarmotGobjectGroup) group = create_group_sync(client, TEST_HEX_32, empty,
+        "Outgoing", NULL, NULL, NULL, &welcomes);
+    const gchar *gid = marmot_gobject_group_get_mls_group_id(group);
+    const gchar *inner = "{\"kind\":9,\"content\":\"message\",\"created_at\":1700000000,\"tags\":[]}";
+    g_autofree gchar *wire = send_message_sync(client, gid, inner);
+    g_autofree gchar *unsigned_wire = strip_signature(wire);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GCancellable) cancelled = g_cancellable_new();
+    g_cancellable_cancel(cancelled);
+    const gchar *attempts[] = { unsigned_wire, "{}", wire, wire };
+    for (guint i = 0; i < G_N_ELEMENTS(attempts); i++) {
+        g_autoptr(GPtrArray) before = marmot_gobject_client_get_messages(client, gid, 10, 0, &error);
+        g_assert_no_error(error);
+        g_assert_cmpuint(before->len, ==, 0);
+        AsyncFixture *f = async_fixture_new();
+        marmot_gobject_client_save_created_message_async(client, gid, attempts[i], inner,
+            i == 2 ? cancelled : NULL, async_callback, f);
+        g_main_loop_run(f->loop);
+        gboolean saved = marmot_gobject_client_save_created_message_finish(client, f->result, &error);
+        async_fixture_free(f);
+        g_assert_cmpint(saved, ==, i == 3);
+        if (i == 0) {
+            g_assert_nonnull(error);
+            g_assert_cmpint(error->code, ==, MARMOT_ERR_SIGNATURE);
+        } else if (i == 1)
+            g_assert_nonnull(error);
+        else if (i == 2)
+            g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+        else
+            g_assert_no_error(error);
+        g_clear_error(&error);
+    }
+    g_autoptr(GPtrArray) messages = marmot_gobject_client_get_messages(client, gid, 10, 0, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(messages->len, ==, 1);
+    MarmotGobjectMessage *saved = g_ptr_array_index(messages, 0);
+    g_assert_cmpint(marmot_gobject_message_get_state(saved), ==, MARMOT_GOBJECT_MESSAGE_STATE_CREATED);
+    g_assert_cmpstr(marmot_gobject_message_get_event_json(saved), ==, wire);
+    g_assert_null(marmot_gobject_client_get_pending_commit(client, gid, NULL, &error));
+    g_assert_no_error(error);
+}
+
 /* The inviter's merge of its pending rename and its processing of the
  * member's competing rename run at the same time on the thread pool: the
  * client must run them one after the other (run under TSAN in CI), and both
@@ -2644,6 +2799,8 @@ main(int argc, char *argv[])
     g_test_add_func("/marmot-gobject/client/sends-distinct-generations-replays-refused",
                     test_client_sends_distinct_generations_replays_refused);
     g_test_add_func("/marmot-gobject/client/signal-welcome-received", test_client_signal_welcome_received);
+    g_test_add_func("/marmot-gobject/client/group-mutation-flow", test_client_group_mutation_flow);
+    g_test_add_func("/marmot-gobject/client/save-created-message", test_client_save_created_message);
     g_test_add_func("/marmot-gobject/client/update-metadata-commit-reaches-member",
                     test_client_update_metadata_commit_reaches_member);
     g_test_add_func("/marmot-gobject/client/serializes-merge-and-process",
