@@ -1,6 +1,6 @@
 # Maintainer: Biz <chebizarro@protonmail.com>
 #
-# Groundhog and its signer, Grotto, from the nostrc monorepo.
+# Groundhog from the nostrc monorepo.
 # The source is the release archive written by
 # scripts/make-desktop-source-archive.sh (it includes the nostrdb submodule,
 # which GitHub's tag archives leave out). To build from a checkout, write the
@@ -10,7 +10,7 @@
 #   (cd packaging/archlinux/groundhog && makepkg -s)
 
 pkgbase=groundhog
-pkgname=('groundhog' 'grotto')
+pkgname=groundhog
 _version=0.15.0-alpha1
 pkgver=${_version//-/}
 pkgrel=1
@@ -18,7 +18,7 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/chebizarro/nostrc"
 license=('MIT')
 makedepends=(
-  'cmake' 'ninja' 'pkgconf' 'python' 'gettext' 'grotto-panels>=0.1.0'
+  'cmake' 'ninja' 'pkgconf' 'python' 'gettext'
   'glib2' 'glib2-devel' 'gtk4' 'libadwaita' 'json-glib' 'libsoup3' 'libsecret'
   'sqlcipher' 'libxml2' 'gstreamer' 'gst-plugins-base-libs' 'gst-plugins-bad-libs' 'libnice'
   'openssl' 'libsecp256k1' 'libsodium' 'jansson' 'libwebsockets'
@@ -39,21 +39,17 @@ build() {
     -DGROUNDHOG_PACKAGE_CHANNEL=arch \
     -DGROUNDHOG_ENABLE_CALLS=ON \
     -DGROUNDHOG_REQUIRE_CALLS=ON \
-    -DBUILD_APPS=ON \
-    -DBUILD_GNOSTR_APP=OFF \
-    -DBUILD_NATIVE_HOST=OFF \
-    -DBUILD_SIGNER_TESTS=OFF \
-    -DGROTTO_USE_SYSTEM_PANELS=ON \
+    -DBUILD_APPS=OFF \
     -DBUILD_RELAYD=OFF \
     -DBUILD_LIBHANAMI=OFF \
     -DSIGNET_ENABLE=OFF \
     -DBUILD_FIPS=OFF \
     -DBUILD_TESTING=OFF \
     -DBUILD_TESTING_FRAMEWORK=OFF
-  cmake --build build --target gnome/groundhog/all apps/grotto/all
+  cmake --build build --target gnome/groundhog/all
 }
 
-package_groundhog() {
+package() {
   pkgdesc="Private Nostr messaging with local Grotto or NIP-46 remote signers (alpha)"
   depends=(
     'glib2' 'gtk4' 'libadwaita' 'json-glib' 'libsoup3' 'libsecret'
@@ -62,7 +58,7 @@ package_groundhog() {
     'libwebsockets' 'curl' 'qrencode' 'hicolor-icon-theme'
   )
   optdepends=(
-    'grotto: local Grotto-backed accounts (not needed for remote signers)'
+    'grotto>=0.1.1alpha1: local Grotto-backed accounts (not needed for remote signers)'
     'gnome-keyring: keeps the database key (any Secret Service provider works)'
     'gst-libav: voice messages recorded by other apps (AAC)'
     'tor: connect to relays through Tor'
@@ -75,22 +71,4 @@ package_groundhog() {
   install -Dm644 "groundhog-${_version}/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "groundhog-${_version}/gnome/groundhog/data/icons/COPYING" \
     "$pkgdir/usr/share/licenses/$pkgname/COPYING.icons"
-}
-
-package_grotto() {
-  # Split packages share the bundle pkgver. Independently versioned Grotto
-  # builds use apps/grotto/packaging/archlinux/PKGBUILD instead.
-  pkgdesc="Nostr identity management and signing service"
-  depends=(
-    'glib2>=2.80' 'gtk4>=4.14' 'libadwaita>=1.5' 'json-glib' 'libsecret' 'openssl'
-    'libsecp256k1' 'libsodium' 'jansson' 'libwebsockets' 'qrencode'
-    'grotto-panels>=0.1.0' 'gdk-pixbuf2' 'gstreamer' 'gst-plugins-base-libs' 'gst-plugins-base'
-    'gst-plugins-good' 'zbar' 'hicolor-icon-theme'
-  )
-  optdepends=(
-    'gnome-keyring: keeps your keys (any Secret Service provider works)'
-    'gnome-shell-extension-nostr: optional signer panel indicator'
-  )
-  DESTDIR="$pkgdir" cmake --install build/apps/grotto
-  install -Dm644 "groundhog-${_version}/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

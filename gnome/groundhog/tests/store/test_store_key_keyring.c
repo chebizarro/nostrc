@@ -252,19 +252,9 @@ test_round_trip(void)
   g_object_unref(store_key);
 }
 
-/* KC-2 against the real service: once the default keyring is locked, the
- * background calls report LOCKED without prompting (there is no prompter
- * here, so a prompt would fail or hang), create nothing and delete nothing.
- * Runs last: nothing unlocks the keyring again. */
 static void
-test_locked_background(void)
+lock_default_collection(void)
 {
-  ensure_keyring();
-  GhStoreKey *store_key = new_libsecret_store_key();
-  gchar *c = random_account(), *d = random_account();
-  GhTestKeyResult created = gh_test_lookup_or_create(store_key, c, GH_STORE_KEY_FLAGS_NONE, NULL);
-  g_assert_no_error(created.error);
-
   GError *error = NULL;
   SecretService *service = secret_service_get_sync(SECRET_SERVICE_NONE, NULL, &error);
   g_assert_no_error(error);
@@ -281,6 +271,24 @@ test_locked_background(void)
   g_list_free(objects);
   g_object_unref(collection);
   g_object_unref(service);
+
+}
+
+/* KC-2 against the real service: once the default keyring is locked, the
+ * background calls report LOCKED without prompting (there is no prompter
+ * here, so a prompt would fail or hang), create nothing and delete nothing.
+ * Runs last: nothing unlocks the keyring again. */
+static void
+test_locked_background(void)
+{
+  ensure_keyring();
+  GhStoreKey *store_key = new_libsecret_store_key();
+  gchar *c = random_account(), *d = random_account();
+  GhTestKeyResult created = gh_test_lookup_or_create(store_key, c, GH_STORE_KEY_FLAGS_NONE, NULL);
+  g_assert_no_error(created.error);
+
+  lock_default_collection();
+  GError *error = NULL;
 
   GList *items = raw_items(c, FALSE);
   g_assert_cmpuint(g_list_length(items), ==, 1);
@@ -328,10 +336,10 @@ on_deadline(gpointer user_data)
 
 /* Wait (bounded) for org.freedesktop.secrets to be owned on the session bus. */
 static gboolean
-wait_for_secret_service(guint seconds)
+wait_for_name(const gchar *name, guint seconds)
 {
   gboolean appeared = FALSE, expired = FALSE;
-  guint watch = g_bus_watch_name_on_connection(session_bus, "org.freedesktop.secrets",
+  guint watch = g_bus_watch_name_on_connection(session_bus, name,
                                                G_BUS_NAME_WATCHER_FLAGS_NONE, on_name_appeared,
                                                NULL, &appeared, NULL);
   guint deadline = g_timeout_add_seconds(seconds, on_deadline, &expired);
@@ -386,10 +394,67 @@ ensure_keyring(void)
   nostrc_test_bus_spawn_supervised(private_bus, "gnome-keyring.log", password, argv);
   keyring_started = TRUE;
   g_free(password);
-  if (!wait_for_secret_service(30)) {
+  if (!wait_for_name("org.freedesktop.secrets", 30)) {
     nostrc_test_bus_dump_log(private_bus, "gnome-keyring.log");
     g_error("org.freedesktop.secrets did not appear on the private session bus");
   }
+}
+
+/* Run each interactive case in its own process and fresh private HOME.
+ * The prompter leaves a receipt only after a password prompt was received. */
+static void
+test_interactive(gconstpointer data)
+{
+  const gchar *mode = data;
+  gboolean create = g_str_equal(mode, "create");
+  g_autofree gchar *receipt = g_build_filename(tmp_root, "prompt-answer", NULL);
+  const gchar *prompter[] = { g_getenv("GH_KC6_PROMPTER"), mode,
+    nostrc_test_bus_get_address(private_bus), tmp_root, receipt, NULL };
+  nostrc_test_bus_spawn_supervised(private_bus, "prompter.log", NULL, prompter);
+  if (!wait_for_name("org.gnome.keyring.SystemPrompter", 5)) {
+    nostrc_test_bus_dump_log(private_bus, "prompter.log");
+    g_error("KC-6 prompter did not register on the private bus");
+  }
+
+  GhStoreKey *store_key = new_libsecret_store_key();
+  g_autofree gchar *account = random_account();
+  GhTestKeyResult seed = { 0 }, opened;
+  if (create) {
+    const gchar *keyring[] = { keyring_program, "--foreground", "--components=secrets", NULL };
+    nostrc_test_bus_spawn_supervised(private_bus, "gnome-keyring.log", NULL, keyring);
+    g_assert_true(wait_for_name("org.freedesktop.secrets", 30));
+    g_autoptr(GError) error = NULL;
+    g_autoptr(SecretService) service = secret_service_get_sync(SECRET_SERVICE_NONE, NULL, &error);
+    g_assert_no_error(error);
+    g_autoptr(SecretCollection) before = secret_collection_for_alias_sync(
+      service, SECRET_COLLECTION_DEFAULT, SECRET_COLLECTION_NONE, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_null(before);
+    opened = gh_test_lookup_or_create(store_key, account, GH_STORE_KEY_FLAGS_INTERACTIVE, NULL);
+    g_assert_no_error(opened.error);
+    g_autoptr(SecretCollection) after = secret_collection_for_alias_sync(
+      service, SECRET_COLLECTION_DEFAULT, SECRET_COLLECTION_NONE, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(after);
+    assert_item(account, &opened);
+  } else {
+    ensure_keyring();
+    seed = gh_test_lookup_or_create(store_key, account, GH_STORE_KEY_FLAGS_NONE, NULL);
+    g_assert_no_error(seed.error);
+    lock_default_collection();
+    opened = gh_test_lookup(store_key, account, GH_STORE_KEY_FLAGS_INTERACTIVE, NULL);
+    if (g_str_equal(mode, "dismiss"))
+      assert_error(&opened, GH_STORE_KEY_ERROR_LOCKED);
+    else {
+      g_assert_no_error(opened.error);
+      g_assert_true(g_bytes_equal(seed.key, opened.key));
+      g_assert_cmpstr(seed.store_id, ==, opened.store_id);
+    }
+  }
+  g_assert_true(g_file_test(receipt, G_FILE_TEST_IS_REGULAR));
+  gh_test_key_result_clear(&seed);
+  gh_test_key_result_clear(&opened);
+  g_object_unref(store_key);
 }
 
 static void
@@ -434,7 +499,16 @@ int
 main(int argc, char **argv)
 {
   g_test_init(&argc, &argv, NULL);
-  gboolean session = g_strcmp0(g_getenv("GH_STORE_KEY_TEST_SESSION_KEYRING"), "1") == 0;
+  const gchar *interactive = g_getenv("GH_KC6_PROMPT_CASE");
+  if (interactive &&
+      (!g_getenv("GH_KC6_PROMPTER") || !g_path_is_absolute(g_getenv("GH_KC6_PROMPTER")) ||
+       (!g_str_equal(interactive, "unlock") && !g_str_equal(interactive, "dismiss") &&
+        !g_str_equal(interactive, "create")))) {
+    g_printerr("KC-6 needs an absolute GH_KC6_PROMPTER and an unlock, dismiss or create case\n");
+    return 2;
+  }
+  gboolean session = !interactive &&
+    g_strcmp0(g_getenv("GH_STORE_KEY_TEST_SESSION_KEYRING"), "1") == 0;
 #ifdef __APPLE__
   /* Never connect this test to an ambient service on a developer's Mac. */
   session = FALSE;
@@ -458,17 +532,20 @@ main(int argc, char **argv)
   session_bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
   g_assert_no_error(error);
   g_dbus_connection_set_exit_on_close(session_bus, FALSE);
-  if (session && !wait_for_secret_service(30)) {
+  if (session && !wait_for_name("org.freedesktop.secrets", 30)) {
     g_printerr("FAIL: org.freedesktop.secrets did not appear on the ambient session bus\n");
     return 1;
   }
 
   gboolean kc6 = session || keyring_program != NULL;
-  if (!session)
+  if (interactive && kc6) {
+    g_test_add_data_func("/store-key/kc6/interactive", interactive, test_interactive);
+  } else if (!interactive && !session) {
     g_test_add_func("/store-key/kc4/bus-without-secret-service", test_bus_without_secret_service);
-  if (kc6 && !session)
+  }
+  if (!interactive && kc6 && !session)
     g_test_add_func("/store-key/kc6/session-default", test_session_default);
-  if (kc6) {
+  if (!interactive && kc6) {
     g_test_add_func("/store-key/kc6/round-trip", test_round_trip);
     g_test_add_func("/store-key/kc6/locked-background", test_locked_background);
   }

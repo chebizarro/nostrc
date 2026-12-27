@@ -1631,6 +1631,7 @@ test_losing_removal_reactivates(void)
  * open -- and then Carol stops listening: no subscription, and none after
  * a restart, so nothing since the removal is fetched again. */
 static GArray *req_sinces(WireRelay *relay);
+static gint64 social_scalar(App *app, const gchar *sql);
 
 static gboolean
 group_not_read(gpointer data)
@@ -1659,6 +1660,9 @@ test_contested_removal_stops_listening(void)
   GroupWait carol_epoch = { gc, (gint)gh_mls_group_get_epoch(ga) };
   spin_until(epoch_is, &carol_epoch, "Carol in Alice's epoch");
   wait_live(gc);
+  send_text(alice, ga, "before removal");
+  wait_message(carol, room, "before removal");
+  g_assert_cmpint(social_scalar(carol, "SELECT count(*) FROM mls_messages"), >, 0);
 
   const gchar *carol_only[] = { hex[CAROL], NULL };
   OpWait removed = { 0 };
@@ -1668,6 +1672,7 @@ test_contested_removal_stops_listening(void)
   spin_until(group_end_is, &ended, "Carol removed");
   wait_members(ga, 2);
   g_assert_cmpint(gh_mls_group_get_read_state(gc), !=, GH_MLS_READ_IDLE);   /* contested */
+  g_assert_cmpint(social_scalar(carol, "SELECT count(*) FROM mls_messages"), >, 0);
 
   for (guint i = 0; i < MARMOT_REMOVAL_FINAL_AFTER; i++) {
     g_autofree gchar *text = g_strdup_printf("moving on %u", i);
@@ -1676,6 +1681,9 @@ test_contested_removal_stops_listening(void)
     spin_until(message_listed, &listed, "Bob reading Alice");
   }
   spin_until(group_not_read, gc, "Carol no longer listening");
+  g_assert_cmpint(social_scalar(carol, "SELECT count(*) FROM mls_messages"), ==, 0);
+  g_assert_cmpint(social_scalar(carol, "SELECT count(*) FROM mls_processed_messages"), >, 0);
+  g_assert_cmpint(social_scalar(bob, "SELECT count(*) FROM mls_messages"), >, 0);
   g_assert_cmpint(gh_mls_group_get_end(gc), ==, GH_MLS_GROUP_END_REMOVED);
   g_assert_cmpstr(gh_mls_group_get_removed_by(gc), ==, hex[BOB]);
   g_assert_cmpuint(gh_mls_group_get_unreadable(gc), ==, 0);

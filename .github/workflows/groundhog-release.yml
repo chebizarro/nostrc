@@ -156,17 +156,6 @@ jobs:
           apt-get update -qq
           apt-get install -y -qq devscripts equivs git ca-certificates xvfb dbus >/dev/null
           tar -xzf src/groundhog-*.tar.gz
-          # Build the public panels provider from the exact same source artifact.
-          mkdir panels-build
-          tar -xzf src/groundhog-*.tar.gz -C panels-build --strip-components=1
-          (
-            cd panels-build
-            rm -rf debian && cp -r gnome/grotto-panels/packaging/debian debian
-            sed -i "1s/(\([^)]*\))/(\1~${{ matrix.distro.tag }})/" debian/changelog
-            mk-build-deps -i -r -t 'apt-get -y -qq' debian/control
-            dpkg-buildpackage -b -us -uc
-          )
-          apt-get install -y -qq ./libgrotto-panels-0-*.deb
           cd groundhog-*/
           # The archive carries the headless stack's debian/; the desktop
           # recipe replaces it (scripts/build-desktop-deb.sh does the same).
@@ -215,14 +204,6 @@ jobs:
           dnf install -y -q rpm-build rpmdevtools dnf-plugins-core xorg-x11-server-Xvfb dbus-daemon patch
           tar -xzf src/groundhog-*.tar.gz
           rpmdev-setuptree
-          panels_spec=$(echo groundhog-*/gnome/grotto-panels/packaging/rpm/grotto-panels.spec)
-          dnf builddep -y -q "$panels_spec"
-          panels_version=$(sed -n 's/^Version:[[:space:]]*//p' "$panels_spec")
-          test -n "$panels_version"
-          tar -czf ~/rpmbuild/SOURCES/grotto-panels-${panels_version}.tar.gz \
-            --transform="s/^groundhog-${UPSTREAM_VERSION}/grotto-panels-${panels_version}/" groundhog-*/
-          rpmbuild -ba "$panels_spec"
-          dnf install -y -q ~/rpmbuild/RPMS/*/grotto-panels-*.rpm
           dnf builddep -y -q groundhog-*/packaging/rpm/groundhog.spec
           cp src/groundhog-*.tar.gz ~/rpmbuild/SOURCES/
           # The spec names the archive by its pinned release; a branch build
@@ -375,7 +356,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$REQUESTED_SHA"
       - uses: cachix/install-nix-action@v31
       # A git checkout is a flake without its submodules unless asked.
-      - run: nix build '.?submodules=1#groundhog' '.?submodules=1#grotto' --print-out-paths -L
+      - run: nix build '.?submodules=1#groundhog' --print-out-paths -L
       - name: Launch the packaged Groundhog
         run: |
           sudo apt-get update
@@ -478,7 +459,7 @@ jobs:
           prerelease: true
           generate_release_notes: false
           body: |
-            Groundhog ${{ needs.source.outputs.version }} (alpha) with Grotto, its signer.
+            Groundhog ${{ needs.source.outputs.version }} (alpha). Install Grotto separately for local-signer accounts.
             Packages are built for x86_64 and aarch64 (amd64/arm64); all applicable package jobs passed. Dependency validation rollout: ${{ vars.NOSTRC_DEPENDENCY_RELEASE_MODE || 'disabled' }} (no complete validation attestation in disabled/shadow mode).
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

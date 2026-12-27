@@ -1,6 +1,6 @@
 #!/bin/sh
-# Install the latest Groundhog release with Grotto (its signer) and
-# grotto-panels from GitHub, using the system package manager.
+# Install the latest Groundhog release from GitHub using the system package
+# manager. For local-signer accounts install Grotto separately.
 #
 #   curl -fsSL https://raw.githubusercontent.com/chebizarro/nostrc/master/scripts/install-groundhog.sh | sh
 #   sh install-groundhog.sh --version 0.13.1-alpha1 --yes
@@ -22,7 +22,7 @@ usage() {
 	cat <<'USAGE'
 Usage: install-groundhog.sh [options]
 
-Install Groundhog, Grotto and grotto-panels from the newest Groundhog release.
+Install Groundhog from its newest release. Install Grotto separately if needed.
 
 Options:
   --version VERSION  install this release (e.g. 0.13.1-alpha1 or groundhog-v0.13.1-alpha1)
@@ -194,29 +194,20 @@ if [ "$use_flatpak" = 1 ]; then
 	files=$(pick "^org\.nostr\.Groundhog-.*-$rpm_arch\.flatpak\$")
 	want=1
 else
-	want=3
+	want=1
 	case $distro in
 	ubuntu24.04 | ubuntu26.04 | debian13)
 		kind=deb
 		# The package was named groundhog up to 0.14.0-alpha1.
-		files=$(pick "^(libgrotto-panels-0-0|grotto|groundhog|groundhog-messenger)_[^_]+[.~]${distro}_${deb_arch}\.deb\$")
-		# Keep an installed -dev package in lockstep with its runtime.
-		if [ "$(dpkg-query -W -f='${db:Status-Status}' libgrotto-panels-0-dev 2>/dev/null)" = installed ]; then
-			runtime=$(printf '%s\n' "$files" | grep '^libgrotto-panels-0-0_' || true)
-			dev=libgrotto-panels-0-dev_${runtime#libgrotto-panels-0-0_}
-			printf '%s\n' "$names" | grep -Fxq -- "$dev" ||
-				die "release $tag is missing the matching $dev; refusing to remove the installed development package"
-			files=$(printf '%s\n' "$files" "$dev")
-			want=4
-		fi
+		files=$(pick "^(groundhog|groundhog-messenger)_[^_]+[.~]${distro}_${deb_arch}\.deb\$")
 		;;
 	fedora)
 		kind=rpm
-		files=$(pick "^(grotto-panels|grotto|groundhog)-[0-9][^-]*-[^-]+\.fc[0-9]+\.${rpm_arch}\.rpm\$")
+		files=$(pick "^groundhog-[0-9][^-]*-[^-]+\.fc[0-9]+\.${rpm_arch}\.rpm\$")
 		;;
 	arch)
 		kind=arch
-		files=$(pick "^(grotto-panels|grotto|groundhog)-[0-9][^-]*-[0-9]+-${rpm_arch}\.pkg\.tar\.zst\$")
+		files=$(pick "^groundhog-[0-9][^-]*-[0-9]+-${rpm_arch}\.pkg\.tar\.zst\$")
 		;;
 	*) die "unknown --distro $distro (ubuntu24.04, ubuntu26.04, debian13, fedora or arch)" ;;
 	esac

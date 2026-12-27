@@ -238,13 +238,40 @@ gh_store_mls_member_forget_group(GhStore *store, const gchar *group_hex, GError 
   end[strlen(end) - 1] = '0';
   g_autofree gchar *refused = refused_key(group_hex, error);
   g_autofree gchar *routing = refused ? routing_key(group_hex, error) : NULL;
-  return refused && routing &&
-         run(store, "DELETE FROM meta WHERE key >= ?1 AND key < ?2", prefix, end,
-             "Forgetting an encrypted group's members", error) &&
-         run(store, "DELETE FROM meta WHERE key = ?1", refused, NULL,
-             "Forgetting an encrypted group's refused change", error) &&
-         run(store, "DELETE FROM meta WHERE key = ?1", routing, NULL,
-             "Forgetting an encrypted group's earlier addresses", error);
+  if (!refused || !routing || !gh_store_begin(store, error))
+    return FALSE;
+  if (!run(store, "DELETE FROM meta WHERE key >= ?1 AND key < ?2", prefix, end,
+           "Forgetting an encrypted group's members", error) ||
+      !run(store, "DELETE FROM meta WHERE key = ?1", refused, NULL,
+           "Forgetting an encrypted group's refused change", error) ||
+      !run(store, "DELETE FROM meta WHERE key = ?1", routing, NULL,
+           "Forgetting an encrypted group's earlier addresses", error)) {
+    gh_store_rollback(store);
+    return FALSE;
+  }
+
+  /* Final group end only. Keep processed-message idempotency and the
+   * user's conversation history; these are Marmot's convergence rows. */
+  guint8 gid[256]; /* group_prefix() validated 2..512 hex characters. */
+  gsize gid_len = strlen(group_hex) / 2;
+  for (gsize i = 0; i < gid_len; i++)
+    gid[i] = (g_ascii_xdigit_value(group_hex[2 * i]) << 4) |
+             g_ascii_xdigit_value(group_hex[2 * i + 1]);
+  sqlite3_stmt *stmt = prepare(store, "DELETE FROM mls_messages WHERE mls_group_id = ?1", error);
+  if (!stmt) {
+    gh_store_rollback(store);
+    return FALSE;
+  }
+  int rc = sqlite3_bind_blob(stmt, 1, gid, (int)gid_len, SQLITE_STATIC);
+  if (rc == SQLITE_OK)
+    rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  if (rc != SQLITE_DONE) {
+    gh_store_set_sqlite_error(store, rc, "Forgetting an ended group's message metadata", error);
+    gh_store_rollback(store);
+    return FALSE;
+  }
+  return gh_store_commit(store, error);
 }
 
 gboolean

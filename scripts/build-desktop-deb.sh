@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the desktop .deb packages (groundhog-messenger, grotto) from this checkout.
+# Build the desktop .deb package (groundhog-messenger) from this checkout.
 #
 #   scripts/build-desktop-deb.sh [OUTPUT_DIR]
 #

@@ -7,8 +7,7 @@ calls (NIP-AC).
 
 ## Installing
 
-To install the newest Groundhog release together with Grotto and
-grotto-panels, run:
+To install the newest Groundhog release, run:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/chebizarro/nostrc/master/scripts/install-groundhog.sh | sh
@@ -22,7 +21,12 @@ download against the release's `SHA256SUMS`, and installs them with apt, dnf
 or pacman. On other systems it installs the Groundhog Flatpak, which does not
 include Grotto. Use `--version` to install a specific release such as
 `0.13.1-alpha1`, and `--help` for the other options. Every release is an alpha.
-Grotto is needed only for Grotto-backed accounts (see below).
+Install [Grotto from its own release](../../apps/grotto/README.md) only for
+Grotto-backed accounts. Groundhog no longer distributes Grotto or
+grotto-panels in its native packages. If an older Groundhog release installed
+Grotto at Groundhog’s version, the package manager may consider the standalone
+Grotto a downgrade. Select the standalone release explicitly; the Groundhog
+installer does not replace or remove an existing Grotto.
 
 On Ubuntu and Debian the package is `groundhog-messenger`; the command is still
 `groundhog`. Up to 0.14.0-alpha1 the package was named `groundhog`, like an

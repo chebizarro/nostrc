@@ -8,6 +8,7 @@
 #include "gh-nip17-inbox.h"
 #include "gh-nip04-inbox.h"
 #if GROUNDHOG_HAVE_MESSAGE_POLICY
+#include "gh-account-store.h"
 #include "gh-store-conversations.h"
 #include <sqlite3.h>
 #endif
@@ -466,10 +467,11 @@ typedef struct {
   gint64 wrap_created_at; /* 0: as NIP-59 randomized it */
 } Craft;
 
+static gchar *wrap_rumor_json(const Craft *c, const gchar *rumor_json);
+
 static gchar *
 craft_wrap(const Craft *c, gchar **rumor_id)
 {
-  guint signer = c->seal_signer ? c->seal_signer : c->author;
   NostrEvent *rumor = nostr_event_new();
   nostr_event_set_kind(rumor, c->kind ? c->kind : 14);
   nostr_event_set_pubkey(rumor, hex[c->author]);
@@ -486,14 +488,21 @@ craft_wrap(const Craft *c, gchar **rumor_id)
     *rumor_id = g_strdup(rumor->id);
   char *rumor_json = nostr_event_serialize_compact(rumor);
   nostr_event_free(rumor);
+  gchar *wrapped = wrap_rumor_json(c, rumor_json);
+  free(rumor_json);
+  return wrapped;
+}
 
+static gchar *
+wrap_rumor_json(const Craft *c, const gchar *rumor_json)
+{
+  guint signer = c->seal_signer ? c->seal_signer : c->author;
   guint8 sk[32], pk[32];
   g_assert_true(nostr_hex2bin(sk, gh_test_secret[signer], sizeof sk));
   g_assert_true(nostr_hex2bin(pk, hex[c->to], sizeof pk));
   char *ciphertext = NULL;
   g_assert_cmpint(nostr_nip44_encrypt_v2(sk, pk, (const guint8 *)rumor_json,
                                           strlen(rumor_json), &ciphertext), ==, 0);
-  free(rumor_json);
   NostrEvent *seal = nostr_event_new();
   nostr_event_set_kind(seal, 13);
   nostr_event_set_pubkey(seal, hex[signer]);
@@ -2034,6 +2043,136 @@ test_nip04_hide_policy(void)
   gh_store_conversations_close(messages);
   gh_store_close(store);
 }
+static gint64
+bounds_load_checkpoint(gpointer data)
+{
+  gint64 since = 0;
+  g_assert_true(gh_store_get_cursor(data, GH_ACCOUNT_STORE_INBOX_CURSOR, "", &since, NULL));
+  return since;
+}
+
+static gboolean
+bounds_save_checkpoint(gpointer data, gint64 since, GError **error)
+{
+  return gh_store_set_cursor(data, GH_ACCOUNT_STORE_INBOX_CURSOR, "", since, error);
+}
+
+static void
+test_store_rumor_bounds_replay(void)
+{
+  Fixture f = { 0 };
+  fixture_up(&f);
+  gh_test_release(f.inbox);
+  f.inbox = NULL;
+  GhStoreConfig config = { .data_dir = f.state_dir, .account_pubkey = hex[2] };
+  const guint8 raw_key[GH_STORE_KEY_SIZE] = { 1 };
+  g_autoptr(GBytes) key = g_bytes_new_static(raw_key, sizeof raw_key);
+  g_autofree gchar *store_id = g_uuid_string_random();
+  g_autoptr(GError) error = NULL;
+  const GhDmInboxStorage storage = { bounds_load_checkpoint, bounds_save_checkpoint };
+  Craft layers = { .author = 1, .to = 2, .created_at = 1000 };
+  g_autofree gchar *prefix = g_strdup_printf("{\"kind\":14,\"created_at\":1000,\"pubkey\":\"%s\","
+                                             "\"content\":", hex[1]);
+  g_autofree gchar *suffix = g_strdup_printf(",\"tags\":[[\"p\",\"%s\"]]}", hex[2]);
+  g_autofree gchar *raw_invalid = g_strconcat(prefix, "\"\xff\"", suffix, NULL);
+  g_assert_false(g_utf8_validate(raw_invalid, -1, NULL)); /* cannot cross signer D-Bus */
+  g_autoptr(GhMessage) direct = gh_message_new_from_rumor(hex[2], raw_invalid, NULL);
+  g_test_message("raw invalid UTF-8 parsed: %s; decoded content UTF-8: %s",
+    direct ? "yes" : "no",
+    direct && g_utf8_validate(gh_message_get_content(direct), -1, NULL) ? "yes" : "no");
+  g_autofree gchar *surrogate = g_strconcat(prefix, "\"\\uD800\"", suffix, NULL);
+  g_autofree gchar *nul = g_strconcat(prefix, "\"before\\u0000after\"", suffix, NULL);
+  g_autofree gchar *bad_wrap = wrap_rumor_json(&layers, surrogate);
+  g_autofree gchar *nul_wrap = wrap_rumor_json(&layers, nul);
+
+  /* Try the model's maximum roster and a subject beyond the store title cap.
+   * Also send a small, well-formed control through the same route. */
+  g_autoptr(GString) wide = g_string_new(prefix);
+  g_autofree gchar *subject = g_strnfill(GH_STORE_MAX_TITLE + 1, 's');
+  g_string_append_printf(wide, "\"valid roster\",\"tags\":[[\"subject\",\"%s\"],[\"p\",\"%s\"]",
+                         subject, hex[2]);
+  for (guint i = 1; i < GH_MESSAGE_MAX_RECIPIENTS; i++)
+    g_string_append_printf(wide, ",[\"p\",\"%064x\"]", i);
+  g_string_append(wide, "]}");
+  g_autofree gchar *wide_wrap = wrap_rumor_json(&layers, wide->str);
+  Craft control = { .author = 1, .to = 2, .p = { 2 }, .created_at = 1001,
+                    .content = "valid control" };
+  g_autofree gchar *valid_wrap = craft_wrap(&control, NULL);
+
+  for (guint session = 0; session < 2; session++) {
+    g_clear_object(&f.store);
+    f.store = gh_conversation_store_new();
+    GhStore *store = gh_store_open_with_key(&config, key, store_id,
+      session ? GH_STORE_OPEN_NONE : GH_STORE_OPEN_CREATE, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(store);
+    g_autoptr(GhStoreConversations) messages = gh_store_conversations_new(store);
+    g_assert_true(gh_store_conversations_attach(messages, f.store, 0, &error));
+    if (direct && !g_utf8_validate(gh_message_get_content(direct), -1, NULL)) {
+      /* The conversation classifier refuses these bytes before the delegate.
+       * The same parsed rumor is also refused at the SQL store boundary. */
+      g_assert_cmpint(gh_conversation_store_admit(f.store, direct, hex[1], &error),
+                      ==, GH_CONVERSATION_ADD_FAILED);
+      g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+      g_clear_error(&error);
+      const GhStoreMessage m = {
+        .backend = GH_STORE_BACKEND_NIP17,
+        .backend_key = gh_message_get_room_id(direct),
+        .backend_msg_id = gh_message_get_rumor_id(direct),
+        .wrap_id = hex[1],
+        .sender_pubkey = gh_message_get_sender(direct),
+        .kind = gh_message_get_kind(direct),
+        .created_at = gh_message_get_created_at(direct),
+        .direction = GH_STORE_DIRECTION_IN,
+        .body = gh_message_get_content(direct),
+        .raw_json = gh_message_get_rumor_json(direct),
+      };
+      g_assert_false(gh_store_admit(store, &m, NULL, NULL, &error));
+      g_assert_error(error, GH_STORE_ERROR, GH_STORE_ERROR_INVALID);
+      g_clear_error(&error);
+      g_assert_false(gh_conversation_store_has_wrap(f.store, hex[1]));
+    }
+    f.inbox = gh_dm_inbox_new_with_storage(f.accounts, f.relays, f.store,
+      &recorder_transport, &recorder_auth, &f.rec);
+    g_assert_true(gh_dm_inbox_set_storage(f.inbox,
+      gh_account_controller_get_generation(f.accounts), &storage, store));
+    if (!session)
+      go_live(&f);
+    else {
+      eose(&f, INBOX_A);
+      eose(&f, INBOX_B);
+      gh_test_spin_until(is_live, f.inbox);
+    }
+    guint calls = f.signer.calls;
+    deliver(&f, INBOX_A, bad_wrap);
+    deliver(&f, INBOX_A, nul_wrap);
+    deliver(&f, INBOX_A, wide_wrap);
+    deliver(&f, INBOX_A, valid_wrap);
+    gh_test_spin_until(settled, f.inbox);
+    GhDmInboxCounters c = counters(f.inbox);
+    g_test_message("session %u: signer=%u admitted=%u rejected=%u deferred=%u skipped=%u",
+      session + 1, f.signer.calls - calls, c.admitted, c.rejected, c.deferred, c.skipped);
+    g_assert_cmpuint(c.deferred, ==, 0);
+    g_assert_cmpuint(c.admitted, ==, session ? 0 : 1);
+    g_assert_cmpuint(c.rejected, ==, session ? 0 : 3);
+    g_assert_cmpuint(f.signer.calls - calls, ==, session ? 0 : 8);
+    g_assert_cmpuint(c.skipped, ==, session ? 4 : 0);
+    gh_dm_inbox_clear_storage(f.inbox);
+    gh_test_release(f.inbox);
+    f.inbox = NULL;
+    gh_store_conversations_close(messages);
+    if (session)
+      g_assert_true(gh_store_forget(store, NULL, &error));
+    else
+      gh_store_close(store);
+  }
+  g_assert_no_error(error);
+  g_autofree gchar *root_dir = g_build_filename(f.state_dir, "groundhog", NULL);
+  g_autofree gchar *accounts_dir = g_build_filename(root_dir, "accounts", NULL);
+  g_assert_cmpint(g_rmdir(accounts_dir), ==, 0);
+  g_assert_cmpint(g_rmdir(root_dir), ==, 0);
+  fixture_down(&f);
+}
 #endif
 
 int
@@ -2069,6 +2208,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/dm-inbox/nip04-read-only", test_nip04_read_only);
 #if GROUNDHOG_HAVE_MESSAGE_POLICY
   g_test_add_func("/groundhog/dm-inbox/nip04-hide-policy", test_nip04_hide_policy);
+  g_test_add_func("/groundhog/dm-inbox/store-rumor-bounds-replay", test_store_rumor_bounds_replay);
 #endif
   g_test_add_func("/groundhog/dm-inbox/auth-one-prompt-per-relay",
                   test_auth_one_prompt_per_relay);

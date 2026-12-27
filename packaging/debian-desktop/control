@@ -11,7 +11,6 @@ Build-Depends: debhelper-compat (= 13),
                libglib2.0-dev (>= 2.80),
                libgtk-4-dev (>= 4.14),
                libadwaita-1-dev (>= 1.5),
-               libgrotto-panels-0-dev (>= 0.1.0),
                libjson-glib-dev,
                libsoup-3.0-dev,
                libsecret-1-dev,
@@ -56,7 +55,7 @@ Depends: ${shlibs:Depends},
 Recommends: gnome-keyring | org.freedesktop.secrets,
             gstreamer1.0-libav,
             webp-pixbuf-loader
-Suggests: grotto (= ${binary:Version}),
+Suggests: grotto (>= 0.1.1~alpha1),
           tor
 Description: Private messaging on Nostr for GNOME
  Groundhog is a GTK4 and libadwaita messenger for Nostr: private messages
@@ -70,29 +69,3 @@ Description: Private messaging on Nostr for GNOME
  or online status, and nothing loads from the web unless you ask.
  .
  This is an alpha release.
-
-Package: grotto
-Architecture: any
-Depends: libgrotto-panels-0-0 (>= 0.1.0),
-         ${shlibs:Depends},
-         ${misc:Depends},
-         dbus-user-session,
-         gstreamer1.0-plugins-base,
-         gstreamer1.0-plugins-good
-Recommends: gnome-keyring | org.freedesktop.secrets,
-            gnome-shell-extension-nostr
-Provides: grotto-daemon
-Description: Keeps your Nostr keys and signs for your apps
- Grotto holds your Nostr identities in the system keyring and signs,
- encrypts and decrypts for every Nostr app that speaks NIP-55L (local apps
- over the session bus, org.nostr.Signer) or NIP-46 (Nostr Connect, remote
- apps over relays). One Grotto serves them all, Groundhog included. Each
- app's verified authority and scoped permissions govern what it may do.
- Client apps do not receive private keys; explicit Grotto key-management UI
- may transiently handle them. Signing is not publication and this is not
- a boundary against same-user malware.
- .
- This package contains the Grotto app (approvals, identities, settings) and
- its background service, which starts on demand when an app asks.
- .
- Installed-desktop release acceptance remains pending for Grotto.

@@ -217,6 +217,11 @@ modules:
         rtpvp8pay rtpvp8depay vp8enc vp8dec audioconvert audioresample
         videoconvert queue; do gst-inspect-1.0 "$element" >/dev/null; done
       - cmake --install gnome/groundhog
+      # ST-4: check the installed ELF, not the link command or an SDK helper.
+      - >-
+        readelf -d /app/bin/groundhog |
+        awk '/NEEDED/ && !seen++ { cipher = ($NF ~ /^\[libsqlcipher[.]so[.]/) }
+        END { exit !cipher }'
       # Catalogs land in /app/share/locale; flatpak-builder moves them into
       # the org.nostr.Groundhog.Locale extension (nostrc-gofet.10).
       - test -f /app/share/locale/en@pseudo/LC_MESSAGES/groundhog.mo
