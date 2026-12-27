@@ -1659,7 +1659,8 @@ stored_group_cursor(GhStore *store)
 static void
 test_live_worker(gconstpointer data)
 {
-  gboolean fail_write = GPOINTER_TO_INT(data);
+  gboolean fail_write = (GPOINTER_TO_INT(data) & 1) != 0;
+  gboolean catchup = (GPOINTER_TO_INT(data) & 2) != 0;
   Fixture f;
   fixture_up(&f);
   Nip29Relay relay;
@@ -1681,8 +1682,10 @@ test_live_worker(gconstpointer data)
   room = gh_nip29_service_lookup(f.service, relay.url, "pizza");
   g_assert_nonnull(room);
   g_assert_nonnull(tap.scope);
-  gh_relay_scope_eose(tap.scope, relay.url);
-  wait_read(room, GH_NIP29_READ_LIVE);
+  if (!catchup) {
+    gh_relay_scope_eose(tap.scope, relay.url);
+    wait_read(room, GH_NIP29_READ_LIVE);
+  }
   drain();
   gint64 baseline = stored_group_cursor(f.store);
   guint published = 0;
@@ -1708,13 +1711,17 @@ test_live_worker(gconstpointer data)
   g_assert_true(gh_store_begin(f.store, NULL));
   gh_relay_scope_event(tap.scope, relay.url, post_json);
   gh_relay_scope_event(tap.scope, relay.url, remove_json);
-  gh_relay_scope_notice(tap.scope, relay.url, GH_RELAY_NOTICE_DISCONNECTED, NULL, FALSE, NULL);
+  if (catchup)
+    gh_relay_scope_eose(tap.scope, relay.url);
+  else
+    gh_relay_scope_notice(tap.scope, relay.url, GH_RELAY_NOTICE_DISCONNECTED, NULL, FALSE, NULL);
   g_assert_cmpuint(published, ==, 0);
   g_assert_cmpint(stored_group_cursor(f.store), ==, baseline);
-  g_assert_cmpint(gh_nip29_room_get_read_state(room), ==, GH_NIP29_READ_LIVE);
+  g_assert_cmpint(gh_nip29_room_get_read_state(room), ==,
+                  catchup ? GH_NIP29_READ_SYNCING : GH_NIP29_READ_LIVE);
   gh_store_rollback(f.store);
 
-  wait_read(room, GH_NIP29_READ_DISCONNECTED);
+  wait_read(room, catchup ? GH_NIP29_READ_LIVE : GH_NIP29_READ_DISCONNECTED);
   if (fail_write)
     g_test_assert_expected_messages();
   g_assert_cmpuint(published, ==, fail_write ? 0 : 1);
@@ -1937,10 +1944,14 @@ test_outbox_resumes_after_restart(void)
 /* A newly joined group must page its first read, not just cursor-based
  * reconnects. The relay answers newest first and caps each REQ at 25. */
 static void
-test_first_read_history_paged_and_persisted(void)
+test_first_read_history_paged_and_persisted(gconstpointer worker)
 {
   Fixture f;
   fixture_up(&f);
+  if (worker) {
+    g_autoptr(GBytes) key = fixture_key();
+    g_assert_true(gh_store_enable_worker(f.store, key, NULL));
+  }
   Nip29Relay relay;
   nip29_relay_init(&relay);
   Nip29TestGroup *group = nip29_add_group(&relay, "first-read", "History");
@@ -2900,10 +2911,16 @@ main(int argc, char **argv)
                        test_history_worker);
   g_test_add_data_func("/groundhog/nip29-service/worker-history-catchup-overlap", GINT_TO_POINTER(2),
                        test_history_worker);
+  g_test_add_data_func("/groundhog/nip29-service/worker-catchup-moderation-order", GINT_TO_POINTER(2),
+                       test_live_worker);
+  g_test_add_data_func("/groundhog/nip29-service/worker-catchup-cursor-rollback", GINT_TO_POINTER(3),
+                       test_live_worker);
   g_test_add_data_func("/groundhog/nip29-service/worker-cursor-rollback", GINT_TO_POINTER(TRUE),
                        test_live_worker);
-  g_test_add_func("/groundhog/nip29-service/first-read-history-paged-and-persisted",
-                   test_first_read_history_paged_and_persisted);
+  g_test_add_data_func("/groundhog/nip29-service/first-read-history-paged-and-persisted", NULL,
+                       test_first_read_history_paged_and_persisted);
+  g_test_add_data_func("/groundhog/nip29-service/worker-first-read-history-paged-and-persisted",
+                       GINT_TO_POINTER(TRUE), test_first_read_history_paged_and_persisted);
   g_test_add_func("/groundhog/nip29-service/history-past-live-page-budget",
                   test_history_past_live_page_budget);
   g_test_add_func("/groundhog/nip29-service/history-resumes-after-restart",

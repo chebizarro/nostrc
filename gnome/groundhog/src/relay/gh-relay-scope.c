@@ -109,6 +109,7 @@ struct _GhRelayScope {
   /* Backfill paging (nostrc-cpwf); page_limit 0: off. */
   guint page_limit;
   guint max_pages;
+  gboolean backfill_paused;
   gboolean *pageable;          /* per filter: no limit of its own */
   guint next_sub;              /* the last older page's sub serial */
 };
@@ -783,8 +784,27 @@ static gboolean settle_now(gpointer data);
 static void
 schedule_settle(GhEndpoint *endpoint)
 {
-  if (!endpoint->settle_source)
+  if (!endpoint->settle_source && !endpoint->scope->backfill_paused)
     endpoint->settle_source = g_idle_add(settle_now, endpoint);
+}
+
+void
+gh_relay_scope_pause_backfill(GhRelayScope *scope, gboolean paused)
+{
+  if (scope->cancelled || scope->backfill_paused == paused)
+    return;
+  scope->backfill_paused = paused;
+  if (paused)
+    return;
+  GHashTableIter iter;
+  gpointer value;
+  g_hash_table_iter_init(&iter, scope->endpoints);
+  while (g_hash_table_iter_next(&iter, NULL, &value)) {
+    GhEndpoint *endpoint = value;
+    if (endpoint->opened && endpoint->live_eose && !endpoint->eose &&
+        (!endpoint->page || endpoint->page_ended))
+      schedule_settle(endpoint);
+  }
 }
 
 /* The answer for scope filter @i has ended: may older events remain? */
@@ -893,7 +913,8 @@ settle_now(gpointer data)
   GhEndpoint *endpoint = data;
   GhRelayScope *scope = endpoint->scope;
   endpoint->settle_source = 0;
-  if (scope->cancelled || !endpoint->opened || endpoint->eose || !endpoint->live_eose)
+  if (scope->cancelled || scope->backfill_paused || !endpoint->opened ||
+      endpoint->eose || !endpoint->live_eose)
     return G_SOURCE_REMOVE;
   gh_relay_scope_ref(scope);
   if (endpoint->page) {

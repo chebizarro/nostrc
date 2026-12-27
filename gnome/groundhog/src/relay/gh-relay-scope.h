@@ -242,6 +242,9 @@ void gh_relay_scope_set_live_only(GhRelayScope *scope);
  * round (>= 1). Filters without a limit of their own get @limit on the live
  * REQ too. */
 void gh_relay_scope_set_backfill_paging(GhRelayScope *scope, guint limit, guint max_pages);
+/* Delay settlement of an answered backfill page while the consumer drains it.
+ * Does not pause an in-flight page, live EVENTs, AUTH or failure notices. */
+void gh_relay_scope_pause_backfill(GhRelayScope *scope, gboolean paused);
 /* A paging scope's caller gives up on url's backfill round (e.g. it keeps
  * no more, review B4): the page in flight is cancelled, no EOSE is reported
  * for this round (the caller treats it as incomplete itself), and later

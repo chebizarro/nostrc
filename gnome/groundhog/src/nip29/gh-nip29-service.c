@@ -116,7 +116,7 @@ typedef struct {
   GCancellable *cancellable;   /* reject writes not begun when it retires */
   GQueue queued;
   gsize bytes;
-  gboolean pending, delivering, overflowed;
+  gboolean pending, delivering, overflowed, reached_eose;
 } LiveDelivery;
 
 typedef struct {
@@ -1653,11 +1653,12 @@ room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json,
     gh_message_mark_buzz_history(message);
   gh_message_add_relay(message, room_relay(room));
   /* The event is its own carrier: a delivered event, deduplicated on its id. */
-  if (!backfill && delivery && delivery->relay) {
+  if (delivery && delivery->relay) {
     RoomAdmission *admission = g_new0(RoomAdmission, 1);
     *admission = (RoomAdmission){ g_object_ref(room), live_delivery_ref(delivery),
-      room->joined_at, room->left_at, room_managed_epoch(room), room->admission_generation, FALSE };
+      room->joined_at, room->left_at, room_managed_epoch(room), room->admission_generation, backfill };
     delivery->pending = TRUE;
+    gh_relay_scope_pause_backfill(delivery->relay->scope, TRUE);
     gh_conversation_store_admit_inbound(self->conversations, message, id, delivery->cancellable,
       room_admission_current, room_live_admission_done, admission, room_admission_free);
     return;
@@ -2418,12 +2419,33 @@ drain_live_delivery(LiveDelivery *delivery)
     queued_update_free(queued);
   }
   delivery->delivering = FALSE;
-  if (delivery->relay && delivery->overflowed && !delivery->pending) {
+  if (delivery->relay && !delivery->pending) {
     Relay *relay = delivery->relay;
-    if (relay->parent)
-      batch_schedule(relay);
-    else
-      relay_resubscribe(relay);
+    if (!delivery->overflowed) {
+      gh_relay_scope_pause_backfill(relay->scope, FALSE);
+    } else if (delivery->reached_eose) {
+      if (relay->parent)
+        batch_schedule(relay);
+      else
+        relay_resubscribe(relay);
+    } else {
+      /* Reopening the same incomplete catch-up would deliver the same
+       * oversized answer again. Keep the old cursor and report a gap. */
+      g_autoptr(GPtrArray) rooms = relay_rooms(relay);
+      for (guint i = 0; i < rooms->len; i++)
+        g_object_ref(rooms->pdata[i]);
+      g_ptr_array_set_free_func(rooms, g_object_unref);
+      relay_close(relay);
+      if (relay->parent && !relay->parent->batch_idle && relay->parent->epoch)
+        relay->parent->batch_idle = g_idle_add(start_batches, relay->parent);
+      for (guint i = 0; i < rooms->len; i++) {
+        GhNip29Room *room = rooms->pdata[i];
+        room->catchup_partial = TRUE;
+        room_save(room);
+        room_set_read(room, GH_NIP29_READ_DISCONNECTED, NULL);
+        history_refresh_availability(room);
+      }
+    }
   }
   live_delivery_unref(delivery);
 }
@@ -2447,6 +2469,11 @@ on_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
   LiveDelivery *delivery = relay->delivery;
   if (delivery->overflowed)
     return;
+  if (update->notice == GH_RELAY_NOTICE_EOSE)
+    delivery->reached_eose = TRUE;
+  else if (update->notice == GH_RELAY_NOTICE_CLOSED ||
+           update->notice == GH_RELAY_NOTICE_DISCONNECTED)
+    delivery->reached_eose = FALSE;
   if (!delivery->delivering && !delivery->pending && g_queue_is_empty(&delivery->queued)) {
     live_delivery_ref(delivery);
     delivery->delivering = TRUE;
@@ -2459,8 +2486,7 @@ on_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
   gsize bytes = sizeof(QueuedUpdate) +
     (update->url ? strlen(update->url) : 0) + (update->event_json ? strlen(update->event_json) : 0) +
     (update->event_id ? strlen(update->event_id) : 0) + (update->detail ? strlen(update->detail) : 0);
-  /* On overflow freeze both cursors, then rebuild this REQ when its active
-   * admission settles. No terminal notice needs to fit in the queue. */
+  /* Freeze both cursors on overflow. No terminal notice needs to fit. */
   const gsize limit = 4u * 1024 * 1024;
   if (bytes > limit || delivery->bytes > limit - bytes) {
     delivery->overflowed = TRUE;
@@ -2472,7 +2498,7 @@ on_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
       room->sync_failed = TRUE;
       room->reaction_sync_failed = TRUE;
     }
-    g_message("Groundhog could not keep up with a group relay; replaying from the saved cursor");
+    g_message("Groundhog could not keep up with a group relay; history may be incomplete");
     return;
   }
   QueuedUpdate *queued = g_new(QueuedUpdate, 1);
