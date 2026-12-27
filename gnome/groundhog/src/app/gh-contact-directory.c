@@ -1232,6 +1232,12 @@ fetch_new(GhContactDirectory *self, GPtrArray *authors, Lookup kinds, gboolean b
   if (!urls->len || !authors->len || !self->generation)
     return NULL;
   gboolean asks_relay_list = background && kinds == LOOKUP_BOTH;
+  /* A followed-only contact with a cached inbox can also use LOOKUP_BOTH.
+   * Never disclose that contact in a relay-list filter. */
+  for (guint i = 0; asks_relay_list && i < authors->len; i++) {
+    Contact *contact = g_hash_table_lookup(self->contacts, g_ptr_array_index(authors, i));
+    asks_relay_list = contact && contact->accepted;
+  }
   return fetch_start(self, authors, kinds, asks_relay_list, urls, NULL, NULL);
 }
 

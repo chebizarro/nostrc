@@ -117,6 +117,7 @@ typedef struct {
   GPtrArray *authors;
   gboolean profiles; /* kind 0 asked for */
   gboolean inbox;    /* kind 10050 asked for */
+  gboolean relay_list; /* kind 10002 asked for */
   gboolean closed;
   GPtrArray *auth;
   guint resubscribes;
@@ -160,6 +161,7 @@ rec_open(GhRelayScope *scope, const gchar *url, const NostrFilters *filters, gpo
     g_assert_true(kind == 0 || kind == 10050 || kind == 10002);
     req->profiles |= kind == 0;
     req->inbox |= kind == 10050;
+    req->relay_list |= kind == 10002;
   }
   g_assert_true(req->inbox || req->profiles);
   /* Only the explicit route fixture may dial a contact-advertised relay. */
@@ -1129,6 +1131,37 @@ test_forged_and_stale(void)
   fixture_down(&f);
 }
 
+static void
+test_followed_inbox_does_not_grant_write_lookup(void)
+{
+  Fixture f;
+  fixture_up(&f, TRUE);
+  const Person *xavier = &people[0];
+  g_settings_set_boolean(f.settings, "load-profile-pictures", FALSE);
+  room_with(&f, xavier, FALSE, T0 - 100);
+  const gchar *follows[] = { xavier->pk, NULL };
+  gh_contact_directory_set_follows(f.dir, follows);
+  Resolved r = { 0 };
+  resolve_start(&f, xavier->pk, &r, NULL);
+  drain();
+  g_autofree gchar *list = inbox_list(xavier, T0 - 50, R1, NULL);
+  answer(req_at(&f, 0), list, NULL);
+  answer(req_at(&f, 1), NULL);
+  gh_test_spin_until(is_done, &r);
+  resolved_clear(&r);
+  g_settings_set_boolean(f.settings, "load-profile-pictures", TRUE);
+  advance_to_next(&f);
+  g_assert_cmpuint(f.rec.reqs->len, ==, 4);
+  for (guint i = 2; i < 4; i++) {
+    Req *req = req_at(&f, i);
+    g_assert_true(req->profiles);
+    g_assert_true(req->inbox);
+    g_assert_false(req->relay_list);
+    g_assert_true(req_asks(req, xavier->pk));
+  }
+  fixture_down(&f);
+}
+
 /* ---- restore across a restart ------------------------------------------------------ */
 
 static void
@@ -1345,6 +1378,8 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/contact-directory/forged-and-stale", test_forged_and_stale);
   g_test_add_func("/groundhog/contact-directory/restore", test_restore);
   g_test_add_func("/groundhog/contact-directory/contact-write-routes", test_contact_write_routes);
+  g_test_add_func("/groundhog/contact-directory/followed-inbox-not-write-source",
+                  test_followed_inbox_does_not_grant_write_lookup);
   g_test_add_func("/groundhog/contact-directory/search-completion-teardown", test_search_completion_teardown);
   g_test_add_func("/groundhog/contact-directory/account-switch", test_account_switch_and_sources);
   g_test_add_func("/groundhog/contact-directory/own-profile", test_own_profile);
