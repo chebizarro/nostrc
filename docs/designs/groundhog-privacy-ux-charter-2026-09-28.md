@@ -1134,7 +1134,7 @@ Each page is reachable again from Preferences. The window stays usable at 360×2
   - Relay name search is an explicit row, "Search relays for "alice"".
   - The confirm page shows the avatar (initials), the name and the npub in 4-character groups (monospace), plus the inbox status (checking / ready / "hasn't set up private messaging"). Button: [Start Conversation].
   - Multi-recipient uses `GtkFlowBox` chips, up to 10 (NIP-17). Beyond 10: "For larger groups, create an encrypted group."
-- **Requests.** Each request shows the identity, message count and first message. Only a followed sender under the picture master switch gets cached kind-0 name/avatar and “You follow this account” (PD-8); all other quarantine restrictions remain. Actions: Accept, Delete (forget plus tombstone), Block (room-local block-and-forget), Hide Account, and separately confirmed Report Account…; none silently accepts or publishes a report.
+- **Requests.** Each request shows the identity, message count and first message. Only a followed sender under the picture master switch gets cached kind-0 name/avatar and “You follow this account” (PD-8); all other quarantine restrictions remain. Actions: Accept, Delete (forget plus tombstone), Block (block and forget; one-to-one blocks also apply to the sender in other NIP-17 conversations), Hide Account, and separately confirmed Report Account…; none silently accepts or publishes a report.
 - **Hiding, muting and blocking are separate.** Hide Account is offered alongside, never instead of, Block; Request Block still blocks and forgets. Neither hiding nor blocking accepts a request. Hidden Accounts and Content is a separate Privacy page; Blocked Conversations remains npub-only.
 
   | Action | Effect |
@@ -1713,7 +1713,7 @@ flowchart LR
   - `hidden`: title "New message", id `messages`, and no name, npub, title or content in the payload.
   - `sender`: the title is the name and the body is generic.
   - `preview`: the body is ≤ 120 graphemes.
-- **NO-2 Forced hidden.** Requests are hidden at every level. Blocked senders and decrypt failures get no notification.
+- **NO-2 Forced hidden.** Requests are hidden at every level. Blocked senders and decrypt failures get no notification. Changing the participant set does not bypass a one-to-one sender block.
 - **NO-3 Suppression.** Nothing when the conversation is visible and active, muted, or a self-copy.
 - **NO-4 Coalescing.** A burst of 100 messages across 5 conversations in 10 s updates each id at most once per 2 s, and plays sound at most once per 10 s.
 - **NO-5 Withdrawal.** Withdraw on open, on account switch (all ids), and on purge.
