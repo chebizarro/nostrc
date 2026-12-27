@@ -4,6 +4,7 @@
 
 #include <nostr-event.h>
 #include <nostr-gobject-1.0/gnostr-relays.h>
+#include <string.h>
 
 #define KIND_RELAY_LIST 10002 /* NIP-65 */
 #define KIND_DM_INBOX   10050 /* NIP-17 */
@@ -379,6 +380,37 @@ gh_account_relays_get_inbox_relays(GhAccountRelays *self)
 {
   g_return_val_if_fail(GH_IS_ACCOUNT_RELAYS(self), NULL);
   return (const gchar *const *)self->inbox_urls;
+}
+
+static gboolean
+host_in_list(const gchar *host, gsize n, const gchar *const *list)
+{
+  for (guint i = 0; list && list[i]; i++) {
+    g_autoptr(GUri) own = g_uri_parse(list[i], G_URI_FLAGS_NONE, NULL);
+    const gchar *other = own ? g_uri_get_host(own) : NULL;
+    gsize m = other ? strlen(other) : 0;
+    if (m && other[m - 1] == '.')
+      m--;
+    if (n == m && m && g_ascii_strncasecmp(host, other, n) == 0)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+gboolean
+gh_account_relays_shares_host(GhAccountRelays *self, const gchar *url)
+{
+  g_return_val_if_fail(GH_IS_ACCOUNT_RELAYS(self), TRUE);
+  g_autoptr(GUri) target = url ? g_uri_parse(url, G_URI_FLAGS_NONE, NULL) : NULL;
+  const gchar *host = target ? g_uri_get_host(target) : NULL;
+  if (!host || !*host)
+    return TRUE; /* never treat an ambiguous endpoint as someone else's relay */
+  gsize n = strlen(host);
+  if (host[n - 1] == '.')
+    n--;
+  return host_in_list(host, n, (const gchar *const *)self->read) ||
+         host_in_list(host, n, (const gchar *const *)self->write) ||
+         host_in_list(host, n, (const gchar *const *)self->inbox_urls);
 }
 
 const gchar *

@@ -41,6 +41,12 @@ guint64 gh_account_relays_get_generation(GhAccountRelays *self);
 const gchar *const *gh_account_relays_get_read_relays(GhAccountRelays *self);
 const gchar *const *gh_account_relays_get_write_relays(GhAccountRelays *self);
 const gchar *const *gh_account_relays_get_inbox_relays(GhAccountRelays *self);
+/* Whether @url names the host of any of the account's read, write or inbox
+ * relays (case-insensitive, ignoring a trailing dot), or has no host at all.
+ * An exclusion test only: recipient lookup code uses it to keep the account's
+ * own relays out of its sources without ever holding their URLs (§4.3,
+ * PD-12). */
+gboolean gh_account_relays_shares_host(GhAccountRelays *self, const gchar *url);
 /* Whether a kind 10002 by the account was admitted (in any form, even one
  * without a usable write relay): Groundhog never publishes over it
  * (nostrc-0bdg). */

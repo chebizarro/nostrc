@@ -1181,28 +1181,6 @@ lookup_filters(GPtrArray *authors, Lookup kinds, gboolean asks_relay_list, const
   return filters;
 }
 
-static gboolean
-same_relay_host(const gchar *url, const gchar *const *list)
-{
-  g_autoptr(GUri) target = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
-  const gchar *host = target ? g_uri_get_host(target) : NULL;
-  if (!host)
-    return TRUE; /* never dial an ambiguous endpoint as a contact route */
-  gsize n = strlen(host);
-  if (n && host[n - 1] == '.')
-    n--;
-  for (guint i = 0; list && list[i]; i++) {
-    g_autoptr(GUri) own = g_uri_parse(list[i], G_URI_FLAGS_NONE, NULL);
-    const gchar *other = own ? g_uri_get_host(own) : NULL;
-    gsize m = other ? strlen(other) : 0;
-    if (m && other[m - 1] == '.')
-      m--;
-    if (n == m && m && g_ascii_strncasecmp(host, other, n) == 0)
-      return TRUE;
-  }
-  return FALSE;
-}
-
 static Fetch *fetch_start(GhContactDirectory *self, GPtrArray *authors, Lookup kinds,
                           gboolean asks_relay_list, GPtrArray *urls, const gchar *query, GTask *task);
 
@@ -1222,9 +1200,9 @@ fetch_new(GhContactDirectory *self, GPtrArray *authors, Lookup kinds, gboolean b
   if (contact_has_write_routes(self, sole)) {
     for (guint i = 0; sole->write_relays[i] && urls->len < MAX_SOURCES; i++) {
       const gchar *url = sole->write_relays[i];
-      if (!same_relay_host(url, gh_account_relays_get_read_relays(self->account_relays)) &&
-          !same_relay_host(url, gh_account_relays_get_write_relays(self->account_relays)) &&
-          !same_relay_host(url, gh_account_relays_get_inbox_relays(self->account_relays)) &&
+      /* Exclusion only: the account's own relays never become a lookup
+       * source, and this file never holds their URLs (§4.3, PD-12). */
+      if (!gh_account_relays_shares_host(self->account_relays, url) &&
           !g_ptr_array_find_with_equal_func(urls, url, g_str_equal, NULL))
         g_ptr_array_add(urls, g_strdup(url));
     }
