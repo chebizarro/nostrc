@@ -72,6 +72,9 @@ typedef struct {
 
 struct _GhStore {
   struct sqlite3 *db;
+#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS)
+  GThread *guard_gtk_thread;
+#endif
   StoreWorker *worker;
   gboolean worker_connection;
   gboolean worker_checkpoint;
@@ -101,6 +104,80 @@ struct _GhStore {
   gpointer expiry_data;
   GDestroyNotify expiry_destroy;
 };
+
+#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS)
+static GPrivate gtk_phase = G_PRIVATE_INIT(NULL);
+static GPrivate gtk_allowed_store = G_PRIVATE_INIT(NULL);
+
+/* Explicit allowlist. Keep phase names stable in test diagnostics and remove
+ * allowances as their production call sites move to the worker. */
+static const gchar *const gtk_phase_name[] = {
+  [GH_STORE_GTK_ACCOUNT_LIFECYCLE] = "account-lifecycle",
+  [GH_STORE_GTK_HISTORY_PAGING] = "history-admission/paging",
+  [GH_STORE_GTK_CONVERSATION_READS] = "conversation-open/scroll-reads",
+  [GH_STORE_GTK_MLS_ADMISSION] = "mls-admission",
+  [GH_STORE_GTK_OUTBOX_MAINTENANCE] = "outbox-reconciliation",
+};
+
+static gboolean
+allowed_gtk_phase(gint phase)
+{
+  return phase > 0 && (guint)phase < G_N_ELEMENTS(gtk_phase_name) && gtk_phase_name[phase];
+}
+
+static inline void
+guard_sql_thread(GhStore *store, const gchar *operation)
+{
+  if (store->guard_gtk_thread == g_thread_self() &&
+      (g_private_get(&gtk_allowed_store) != store ||
+       !allowed_gtk_phase(GPOINTER_TO_INT(g_private_get(&gtk_phase)))))
+    g_error("GhStore GTK-thread access outside a pending-phase allowance: %s", operation);
+}
+#else
+static inline void
+guard_sql_thread(GhStore *store, const gchar *operation)
+{
+  (void)store;
+  (void)operation;
+}
+#endif
+
+void
+gh_store_debug_guard_gtk_thread(GhStore *store)
+{
+  g_return_if_fail(store != NULL);
+#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS)
+  store->guard_gtk_thread = g_thread_self();
+#endif
+}
+
+GhStoreGtkAllowance
+gh_store_gtk_allow(GhStore *store, GhStoreGtkPhase phase)
+{
+#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS)
+  g_assert(allowed_gtk_phase(phase));
+  GhStoreGtkAllowance allowance = { g_private_get(&gtk_allowed_store),
+    GPOINTER_TO_INT(g_private_get(&gtk_phase)) };
+  g_private_set(&gtk_allowed_store, store);
+  g_private_set(&gtk_phase, GINT_TO_POINTER(phase));
+  return allowance;
+#else
+  (void)store;
+  (void)phase;
+  return (GhStoreGtkAllowance){ 0 };
+#endif
+}
+
+void
+gh_store_gtk_allowance_clear(GhStoreGtkAllowance *allowance)
+{
+#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS)
+  g_private_set(&gtk_allowed_store, allowance->previous_store);
+  g_private_set(&gtk_phase, GINT_TO_POINTER(allowance->previous_phase));
+#else
+  (void)allowance;
+#endif
+}
 
 /* ---- Test hooks (charter H8) ------------------------------------------------ */
 
@@ -861,6 +938,7 @@ gh_store_set_sqlite_error(GhStore *store, gint rc, const gchar *what, GError **e
 static gboolean
 store_txn_alive(GhStore *store, GError **error)
 {
+  guard_sql_thread(store, G_STRFUNC);
   if (store->depth == 0 || !sqlite3_get_autocommit(store->db))
     return TRUE;
   g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_FAILED,
@@ -882,6 +960,7 @@ store_writable(GhStore *store, GError **error)
 static gboolean
 store_exec_control(GhStore *store, const char *sql, GError **error)
 {
+  guard_sql_thread(store, G_STRFUNC);
   int rc = sqlite3_exec(store->db, sql, NULL, NULL, NULL);
   if (rc == SQLITE_OK)
     return TRUE;
@@ -1013,6 +1092,7 @@ gh_store_revalidate_admission(GhStore *store, GhStoreBackend backend, const gcha
                               const gchar *id, gint64 seq, gboolean *hidden,
                               gint64 *unread, GError **error)
 {
+  g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(store, GH_STORE_GTK_CONVERSATION_READS);
   sqlite3_stmt *stmt = store_prepare(store,
     "SELECT c.request_state, c.unread_count, m.social_hidden, m.seq FROM messages m "
     "JOIN conversations c ON c.id=m.conversation_id WHERE c.backend=?1 AND c.backend_key=?2 "
@@ -1091,6 +1171,7 @@ store_rollback(GhStore *store)
 {
   if (store->depth == 0)
     return;
+  guard_sql_thread(store, G_STRFUNC);
   gboolean alive = !sqlite3_get_autocommit(store->db);
   if (store->depth == 1) {
     if (alive)
@@ -2239,6 +2320,7 @@ gh_store_close(GhStore *store)
 {
   if (!store)
     return;
+  guard_sql_thread(store, G_STRFUNC);
   if (store->worker)
     retire_worker(g_steal_pointer(&store->worker));
   if (store->depth > 0) {
@@ -2536,7 +2618,15 @@ struct sqlite3 *
 gh_store_get_db(GhStore *store)
 {
   g_return_val_if_fail(store != NULL, NULL);
+  guard_sql_thread(store, G_STRFUNC);
   return store->db;
+}
+
+gint64
+gh_store_get_change_count(GhStore *store)
+{
+  g_return_val_if_fail(store != NULL, 0);
+  return sqlite3_total_changes64(store->db);
 }
 
 gboolean
@@ -2550,6 +2640,7 @@ gh_store_checkpoint(GhStore *store, GError **error)
                         "Cannot checkpoint inside a transaction");
     return FALSE;
   }
+  guard_sql_thread(store, G_STRFUNC);
   int rc = sqlite3_wal_checkpoint_v2(store->db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
   if (rc == SQLITE_OK)
     return TRUE;

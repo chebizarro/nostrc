@@ -788,7 +788,7 @@ finish_admission(gpointer data, const GError *error)
   GhStore *store = job->delegate->store;
   g_autoptr(GError) validation = NULL;
   if (!error && check_open(job->delegate, &validation) && !a->commit.hidden &&
-      job->changes != sqlite3_total_changes64(gh_store_get_db(store)))
+      job->changes != gh_store_get_change_count(store))
     gh_store_revalidate_admission(store, GH_STORE_BACKEND_NIP29,
       gh_message_get_room_id(a->message), gh_message_get_rumor_id(a->message),
       a->commit.seq, &a->commit.hidden, &a->commit.unread, &validation);
@@ -812,7 +812,7 @@ submit_admission(gpointer data, GhConversationAdmission *admission)
     return FALSE;
   GroupAdmission *job = g_new(GroupAdmission, 1);
   *job = (GroupAdmission){ admission, g_object_ref(self),
-    sqlite3_total_changes64(gh_store_get_db(self->store)) };
+    gh_store_get_change_count(self->store) };
   gh_store_submit(self->store, run_admission, finish_admission, job, free_admission);
   return TRUE;
 }

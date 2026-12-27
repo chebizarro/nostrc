@@ -26,7 +26,7 @@
 #include "gh-store-conversations.h"
 #include <nostr-event.h>
 #include <nostr-tag.h>
-#include <sqlite3.h>
+#include <string.h>
 
 struct _GhAppOutbox {
   GObject *buzz;
@@ -399,7 +399,7 @@ typedef struct {
   gboolean (*can_publish)(gpointer);
   GhDmInboxWriteDone done;
   gpointer data;
-  sqlite3_int64 changes;
+  gint64 changes;
   gboolean publish;
 } ReactionWrite;
 
@@ -419,7 +419,7 @@ reaction_write_done(gpointer data, const GError *error)
   g_autoptr(GhReactionStore) model = g_weak_ref_get(&write->model);
   g_autoptr(GError) validation = NULL;
   if (!error && model && write->publish && write->can_publish(write->data) &&
-      (write->changes == sqlite3_total_changes64(gh_store_get_db(write->owner)) ||
+      (write->changes == gh_store_get_change_count(write->owner) ||
        gh_store_reactions_publishable(write->owner, write->reaction, &validation)))
     gh_reaction_store_publish_committed(model, write->reaction);
   write->done(error ? error : validation, write->data);
@@ -562,7 +562,7 @@ nip17_reaction_submit(gpointer data, const GhNip17Message *message,
   write->can_publish = can_publish;
   write->done = done;
   write->data = done_data;
-  write->changes = sqlite3_total_changes64(gh_store_get_db(write->owner));
+  write->changes = gh_store_get_change_count(write->owner);
   gh_store_submit(self->reaction_store, write_reaction, reaction_write_done, write, reaction_write_free);
   return TRUE;
 }

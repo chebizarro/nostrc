@@ -228,6 +228,25 @@ GhStore *gh_store_open_ephemeral(const gchar *account_pubkey, GhClock *clock,
 /* Rolls back an open transaction (a bug; logged), truncates the WAL, closes. */
 void gh_store_close(GhStore *store);
 
+/* Debug/test strict mode. Enroll the connection on its GTK owner thread;
+ * SQLite entry on that thread then requires a named transitional allowance.
+ * Release builds leave the guard off. No allowance is implicit. */
+void gh_store_debug_guard_gtk_thread(GhStore *store);
+typedef enum {
+  GH_STORE_GTK_ACCOUNT_LIFECYCLE = 1, /* startup/retirement, outside admission */
+  GH_STORE_GTK_HISTORY_PAGING,       /* pending history admission/paging */
+  GH_STORE_GTK_CONVERSATION_READS,   /* pending open/scroll and projection reads */
+  GH_STORE_GTK_MLS_ADMISSION,        /* pending MLS timeline admission */
+  GH_STORE_GTK_OUTBOX_MAINTENANCE,   /* legacy sender reconciliation */
+} GhStoreGtkPhase;
+typedef struct { GhStore *previous_store; GhStoreGtkPhase previous_phase; } GhStoreGtkAllowance;
+GhStoreGtkAllowance gh_store_gtk_allow(GhStore *store, GhStoreGtkPhase phase);
+void gh_store_gtk_allowance_clear(GhStoreGtkAllowance *allowance);
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(GhStoreGtkAllowance, gh_store_gtk_allowance_clear)
+
+/* Connection-local counter; executes no SQL and does not expose a handle. */
+gint64 gh_store_get_change_count(GhStore *store);
+
 /* Staged migration: the account opener keys a second connection while it
  * still has the key. The worker alone uses that connection; synchronous
  * callers keep the original one and never join the worker's transactions. */

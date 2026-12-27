@@ -516,7 +516,7 @@ finish_admission(gpointer data, const GError *error)
   GhStore *store = job->delegate->store;
   g_autoptr(GError) validation = NULL;
   if (!error && check_open(job->delegate, &validation) && !admission->commit.hidden &&
-      job->changes != sqlite3_total_changes64(gh_store_get_db(store)))
+      job->changes != gh_store_get_change_count(store))
     gh_store_revalidate_admission(store, GH_STORE_BACKEND_NIP17,
       gh_message_get_room_id(admission->message), gh_message_get_rumor_id(admission->message),
       admission->commit.seq, &admission->commit.hidden, &admission->commit.unread, &validation);
@@ -540,7 +540,7 @@ submit_admission(gpointer data, GhConversationAdmission *admission)
     return FALSE;
   InboxAdmission *job = g_new(InboxAdmission, 1);
   *job = (InboxAdmission){ admission, g_object_ref(self),
-    sqlite3_total_changes64(gh_store_get_db(self->store)) };
+    gh_store_get_change_count(self->store) };
   gh_store_submit(self->store, run_admission, finish_admission, job, inbox_admission_free);
   return TRUE;
 }
@@ -781,6 +781,7 @@ activity_load(GhStoreConversations *self, const gchar *room, const gchar *author
               const gchar *request, const gchar *turn, const gchar *root, gint64 first, gint64 last,
               gint64 now, GError **error)
 {
+  g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_CONVERSATION_READS);
   gboolean blocked;
   if (!gh_store_conversations_is_blocked(self, room, &blocked, error))
     return NULL;
@@ -962,6 +963,7 @@ restore_room(GhStoreConversations *self, GhConversationStore *model, gint64 conv
              const gchar *room_id, GhConversation *conversation, guint limit,
              gboolean reset, guint *out_listed, GError **error)
 {
+  g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_HISTORY_PAGING);
   GhStore *store = self->store;
   const gint64 now = gh_clock_get_unix(gh_store_get_clock(store));
   Place cursor = { 0 };
@@ -1525,6 +1527,7 @@ static gboolean
 refresh_room(GhStoreConversations *self, GhConversationStore *model, const gchar *room_id,
              GError **error)
 {
+  g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_CONVERSATION_READS);
   GhStore *store = self->store;
   GhConversation *conversation = gh_conversation_store_lookup(model, room_id);
   if (!conversation)

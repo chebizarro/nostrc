@@ -2270,6 +2270,32 @@ cursor_of(GhStore *store, const gchar *scope, const gchar *url)
 }
 
 static void
+test_gtk_thread_guard(gconstpointer data)
+{
+  if (g_test_subprocess()) {
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GhStore) store = gh_store_open_ephemeral(ACCOUNT_A, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(store);
+    gh_store_debug_guard_gtk_thread(store);
+    gint64 cursor = 0;
+    {
+      g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(store, GH_STORE_GTK_HISTORY_PAGING);
+      g_assert_true(gh_store_get_cursor(store, "history", "", &cursor, &error));
+      g_assert_no_error(error);
+    }
+    if (GPOINTER_TO_INT(data))
+      (void)gh_store_get_db(store);
+    else
+      (void)gh_store_get_cursor(store, "history", "", &cursor, NULL);
+    g_assert_not_reached();
+  }
+  g_test_trap_subprocess(NULL, 5 * G_USEC_PER_SEC, G_TEST_SUBPROCESS_DEFAULT);
+  g_test_trap_assert_failed();
+  g_test_trap_assert_stderr("*GhStore GTK-thread access outside a pending-phase allowance:*");
+}
+
+static void
 test_cursors(void)
 {
   g_autoptr(FakeKeys) keys = fake_keys_new();
@@ -2881,6 +2907,10 @@ register_full_suite(void)
   g_test_add_func("/groundhog/store/no-temp-files", test_no_temp_files);
   g_test_add_func("/groundhog/store/ephemeral", test_ephemeral_store);
   g_test_add_func("/groundhog/store/cursors", test_cursors);
+  g_test_add_data_func("/groundhog/store/gtk-guard/query", GINT_TO_POINTER(FALSE),
+                       test_gtk_thread_guard);
+  g_test_add_data_func("/groundhog/store/gtk-guard/raw-handle", GINT_TO_POINTER(TRUE),
+                       test_gtk_thread_guard);
   g_test_add_func("/groundhog/store/transactions", test_transactions);
   g_test_add_func("/groundhog/store/title-follows-newest", test_title_follows_newest);
   g_test_add_func("/groundhog/store/corrupt-read-only", test_corrupt_read_only);

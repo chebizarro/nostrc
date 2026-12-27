@@ -2500,6 +2500,7 @@ void
 gh_outbox_prune(GhOutbox *self)
 {
   g_return_if_fail(GH_IS_OUTBOX(self));
+  g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_OUTBOX_MAINTENANCE);
   g_autoptr(GList) messages = g_hash_table_get_values(self->messages);
   for (GList *l = messages; l; l = l->next)
     msg_ref(l->data);

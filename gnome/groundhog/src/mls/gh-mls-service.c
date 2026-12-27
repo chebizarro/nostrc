@@ -7323,6 +7323,7 @@ welcome_write_done(gpointer data, const GError *error)
   g_autoptr(GhMlsService) self = g_weak_ref_get(&admission->service);
   if (!error && self && !self->disposed && self->generation == admission->generation &&
       admission->can_publish(admission->data) && !result->hidden) {
+    g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_MLS_ADMISSION);
     const gchar *id = admission->message.wrap_id;
     if (result->joined) {
       GhMlsGroup *group = ensure_group(self, &result->joined->mls_group_id);
