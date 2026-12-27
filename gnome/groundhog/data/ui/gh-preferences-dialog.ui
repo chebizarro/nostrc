@@ -434,7 +434,7 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
       <object class="AdwPreferencesPage" id="network_page">
         <property name="name">network</property>
         <property name="title" translatable="yes">Network</property>
-        <property name="icon-name">network-wired-symbolic</property>
+        <property name="icon-name">network-transmit-receive-symbolic</property>
         <child>
           <object class="AdwPreferencesGroup">
             <property name="title" translatable="yes">Connection</property>
