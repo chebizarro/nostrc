@@ -65,6 +65,8 @@ typedef struct {
   gint default_timer;       /* atomic; bounded to GH_STORE_MAX_DISAPPEARING */
   GhStore *owner;          /* owner-context only; NULL after retirement */
   GQueue queue;            /* owner-context FIFO of GTasks */
+  gchar *retirement_scope;   /* staged by the owner before closing */
+  gint64 retirement_since;
   gboolean active;
 } StoreWorker;
 
@@ -1982,7 +1984,7 @@ gh_store_thread_release_crypto(void)
 typedef struct {
   StoreWorker *worker;
   gint revision;
-  gboolean write;
+  enum { WORK_READ, WORK_ADMISSION, WORK_METADATA } kind;
   GhStoreWorkFunc run;
   GhStoreWorkDone done;
   gpointer data;
@@ -1997,6 +1999,7 @@ worker_unref(StoreWorker *worker)
     return;
   g_assert(g_queue_is_empty(&worker->queue));
   g_mutex_clear(&worker->lock);
+  g_free(worker->retirement_scope);
   g_free(worker);
 }
 
@@ -2031,7 +2034,7 @@ run_work(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
   if (!store) {
     g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
                         "The store worker was retired");
-  } else if (!work->write) {
+  } else if (work->kind == WORK_READ) {
     if (!work->run(store, work->data, &error) && !error)
       g_set_error_literal(&error, GH_STORE_ERROR, GH_STORE_ERROR_FAILED,
                           "The store read failed");
@@ -2039,7 +2042,7 @@ run_work(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
   } else if (gh_store_begin(store, &error)) {
     /* Check after acquiring the writer lock. A policy projection which
      * overtook this job must not be followed by writes using the old policy. */
-    if (work->revision != g_atomic_int_get(&worker->revision)) {
+    if (work->kind == WORK_ADMISSION && work->revision != g_atomic_int_get(&worker->revision)) {
       g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
                           "The store policy changed before admission");
       gh_store_rollback(store);
@@ -2089,7 +2092,8 @@ work_done(GObject *source, GAsyncResult *result, gpointer unused)
   if (!error && worker->owner)
     gh_store_note_committed_expiry(worker->owner, work->expiry);
   if (!error && (!worker->owner ||
-                 (work->write && work->revision != g_atomic_int_get(&worker->revision))))
+                 (work->kind == WORK_ADMISSION &&
+                  work->revision != g_atomic_int_get(&worker->revision))))
     g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
                         "The store worker binding changed before publication");
   work->done(work->data, error);
@@ -2131,14 +2135,14 @@ gh_store_has_worker(GhStore *store)
 }
 
 static void
-submit_work(GhStore *store, gboolean write, GhStoreWorkFunc run, GhStoreWorkDone done,
+submit_work(GhStore *store, gint kind, GhStoreWorkFunc run, GhStoreWorkDone done,
             gpointer data, GDestroyNotify destroy)
 {
   g_return_if_fail(gh_store_has_worker(store));
   StoreWorker *worker = store->worker;
   StoreWork *work = g_new0(StoreWork, 1);
   g_atomic_ref_count_inc(&worker->refs);
-  *work = (StoreWork){ worker, g_atomic_int_get(&worker->revision), write,
+  *work = (StoreWork){ worker, g_atomic_int_get(&worker->revision), kind,
     run, done, data, destroy, 0 };
   GTask *task = g_task_new(NULL, NULL, work_done, NULL);
   g_task_set_task_data(task, work, work_free);
@@ -2150,14 +2154,32 @@ void
 gh_store_submit(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
                 gpointer data, GDestroyNotify destroy)
 {
-  submit_work(store, TRUE, run, done, data, destroy);
+  submit_work(store, WORK_ADMISSION, run, done, data, destroy);
 }
 
 void
 gh_store_submit_read(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
                      gpointer data, GDestroyNotify destroy)
 {
-  submit_work(store, FALSE, run, done, data, destroy);
+  submit_work(store, WORK_READ, run, done, data, destroy);
+}
+
+void
+gh_store_submit_metadata(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
+                         gpointer data, GDestroyNotify destroy)
+{
+  submit_work(store, WORK_METADATA, run, done, data, destroy);
+}
+
+void
+gh_store_stage_retirement_cursor(GhStore *store, const gchar *scope, gint64 since)
+{
+  g_return_if_fail(gh_store_has_worker(store));
+  StoreWorker *worker = store->worker;
+  if (!worker->retirement_scope)
+    worker->retirement_scope = g_strdup(scope);
+  g_assert_cmpstr(worker->retirement_scope, ==, scope);
+  worker->retirement_since = MAX(worker->retirement_since, since);
 }
 
 void
@@ -2168,15 +2190,34 @@ gh_store_invalidate_work(GhStore *store)
   g_atomic_int_inc(&store->worker->revision);
 }
 
+static gpointer
+close_worker_connection(gpointer data)
+{
+  StoreWorker *worker = data;
+  g_mutex_lock(&worker->lock);
+  GhStore *store = g_steal_pointer(&worker->connection);
+  if (worker->retirement_scope) {
+    g_autoptr(GError) error = NULL;
+    gint64 saved = 0;
+    if (!gh_store_get_cursor(store, worker->retirement_scope, "", &saved, &error) ||
+        (saved < worker->retirement_since &&
+         !gh_store_set_cursor(store, worker->retirement_scope, "", worker->retirement_since, &error)))
+      g_message("Groundhog could not save the final inbox checkpoint: %s", error->message);
+  }
+  store_free(store);
+  g_mutex_unlock(&worker->lock);
+  gh_store_thread_release_crypto();
+  return NULL;
+}
+
 static void
 retire_worker(StoreWorker *worker)
 {
   worker->owner = NULL;
-  g_mutex_lock(&worker->lock);
-  /* Wait only for an operation which already acquired the connection. The
-   * owner keeps the directory registry claim until both handles close. */
-  store_free(g_steal_pointer(&worker->connection));
-  g_mutex_unlock(&worker->lock);
+  /* Keep the directory claim until the old writer has settled and its final
+   * watermark is saved. Ordinary admission and checkpoint writes never join. */
+  GThread *closer = g_thread_new("gh-store-retire", close_worker_connection, worker);
+  g_thread_join(closer);
   /* Break the queue's ownership cycle even if the owner context is never
    * iterated again. None of these jobs acquired the connection or committed. */
   GTask *task;

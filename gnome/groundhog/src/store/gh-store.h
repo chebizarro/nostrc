@@ -245,6 +245,12 @@ void gh_store_submit(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
  * nor depend on a captured write-policy revision. */
 void gh_store_submit_read(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
                           gpointer data, GDestroyNotify destroy);
+/* A transactional write independent of captured message policy (seen/cursor metadata). */
+void gh_store_submit_metadata(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
+                              gpointer data, GDestroyNotify destroy);
+/* Preserve the latest settled watermark through worker retirement, even if
+ * its normal async save did not run. One cursor scope per account worker. */
+void gh_store_stage_retirement_cursor(GhStore *store, const gchar *scope, gint64 since);
 /* Retire snapshots queued before a change to the main-context write policy. */
 void gh_store_invalidate_work(GhStore *store);
 /* Forget account at the store level (§3.8 steps 2-3): closes @store, destroys

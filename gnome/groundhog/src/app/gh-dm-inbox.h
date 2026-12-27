@@ -185,6 +185,7 @@ GhDmInbox *gh_dm_inbox_new(GhAccountController *accounts,
  * detach and close the store right after it returns. An account switch
  * withdraws the grant the same way. The storage data is borrowed until then. */
 typedef void (*GhDmInboxSeenDone)(gboolean seen, const GError *error, gpointer data);
+typedef void (*GhDmInboxWriteDone)(const GError *error, gpointer data);
 
 typedef struct {
   /* The checkpoint saved for the account (unix seconds), or 0 for none. */
@@ -194,6 +195,10 @@ typedef struct {
    * exactly once on the inbox context, including on cancellation or failure. */
   void (*check_seen)(gpointer data, const gchar *id, GCancellable *cancellable,
                      GhDmInboxSeenDone done, gpointer done_data);
+  /* Optional worker-backed writes. With no done callback, preserve the
+   * final settled watermark through closing rather than enqueue a save. */
+  void (*save_async)(gpointer data, gint64 checkpoint, GhDmInboxWriteDone done, gpointer done_data);
+  void (*reject_async)(gpointer data, const gchar *id, GhDmInboxWriteDone done, gpointer done_data);
 } GhDmInboxStorage;
 
 GhDmInbox *gh_dm_inbox_new_with_storage(GhAccountController *accounts,

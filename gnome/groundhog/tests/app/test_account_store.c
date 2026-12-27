@@ -1461,6 +1461,7 @@ typedef struct {
   gint entered;
   gboolean release;
   gboolean completed;
+  gboolean retired;
 } AdmissionBarrier;
 
 static gboolean
@@ -1483,7 +1484,10 @@ static void
 admission_barrier_done(gpointer data, const GError *error)
 {
   AdmissionBarrier *barrier = data;
-  g_assert_no_error(error);
+  if (barrier->retired)
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  else
+    g_assert_no_error(error);
   g_assert_true(g_thread_self() == barrier->owner);
   barrier->completed = TRUE;
 }
@@ -1508,6 +1512,14 @@ inbox_waiting_for_commit(gpointer data)
   gh_dm_inbox_get_counters(f->inbox, &counters);
   return f->signer.calls == 2 && counters.pending == 1 && counters.in_flight == 0 &&
     gh_dm_inbox_get_state(f->inbox) == GH_DM_INBOX_LIVE;
+}
+
+static gboolean
+inbox_checkpoint_committed(gpointer data)
+{
+  Fixture *f = data;
+  gint64 checkpoint = gh_dm_inbox_get_checkpoint(f->inbox);
+  return checkpoint > 0 && gh_account_store_notifier_last_seen(f->store, hex[2]) == checkpoint;
 }
 
 enum { INBOX_COMMIT, INBOX_FAIL_WRITE, INBOX_REBIND_MODEL };
@@ -1566,6 +1578,8 @@ test_inbox_worker_checkpoint(gconstpointer data)
   gh_test_spin_until(inbox_live_and_settled, f.inbox);
   g_assert_true(barrier.completed);
   g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox) > 0, ==, !fail_write && !rebind);
+  if (!fail_write && !rebind)
+    gh_test_spin_until(inbox_checkpoint_committed, &f);
   g_assert_true(gh_store_get_cursor(store, GH_ACCOUNT_STORE_INBOX_CURSOR, "", &persisted, NULL));
   g_assert_cmpint(persisted, ==, gh_dm_inbox_get_checkpoint(f.inbox));
   g_assert_cmpint(gh_conversation_store_has_message(f.model, rumor_id), ==, !fail_write && !rebind);
@@ -1668,6 +1682,106 @@ test_inbox_worker_seen_carry(void)
   g_assert_true(barrier.completed);
   g_assert_true(gh_conversation_store_has_message(f.model, rumor_id));
   g_assert_cmpuint(f.signer.calls, ==, 2);
+  g_cond_clear(&barrier.cond);
+  g_mutex_clear(&barrier.mutex);
+  fixture_down(&f);
+}
+
+static gboolean
+barrier_completed(gpointer data)
+{
+  return ((AdmissionBarrier *)data)->completed;
+}
+
+static void
+release_on_store_close(GhAccountStore *store, gpointer data)
+{
+  (void)store;
+  AdmissionBarrier *barrier = data;
+  g_mutex_lock(&barrier->mutex);
+  barrier->release = TRUE;
+  g_cond_signal(&barrier->cond);
+  g_mutex_unlock(&barrier->mutex);
+}
+
+static void
+test_inbox_worker_final_checkpoint(void)
+{
+  Fixture f = { 0 };
+  fixture_up(&f, 2);
+  stack_up(&f);
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  publish_inbox_list(&f, 2);
+  GhStore *store = gh_account_store_get_store(f.store);
+  AdmissionBarrier barrier = { .owner = g_thread_self() };
+  g_mutex_init(&barrier.mutex);
+  g_cond_init(&barrier.cond);
+  gh_store_submit(store, hold_admission_worker, admission_barrier_done, &barrier, NULL);
+  gh_test_spin_until(admission_barrier_entered, &barrier);
+  Req *req = open_req(&f.rec, INBOX_A);
+  g_assert_nonnull(req);
+  gh_relay_scope_eose(req->scope, INBOX_A);
+  gh_test_spin_until(inbox_live_and_settled, f.inbox);
+  gint64 checkpoint = gh_dm_inbox_get_checkpoint(f.inbox);
+  g_assert_cmpint(checkpoint, >, 0);
+  g_assert_cmpint(gh_account_store_notifier_last_seen(f.store, hex[2]), ==, 0);
+  /* Shutdown does not iterate the async-save callback. Instead the closer
+   * must persist the staged watermark before releasing the directory claim. */
+  barrier.retired = TRUE;
+  g_signal_connect(f.store, "store-closing", G_CALLBACK(release_on_store_close), &barrier);
+  stack_down(&f);
+  gh_test_spin_until(barrier_completed, &barrier);
+  stack_up(&f);
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  g_assert_cmpint(gh_account_store_notifier_last_seen(f.store, hex[2]), ==, checkpoint);
+  g_cond_clear(&barrier.cond);
+  g_mutex_clear(&barrier.mutex);
+  fixture_down(&f);
+}
+
+static gboolean
+inbox_waiting_for_reject_write(gpointer data)
+{
+  GhDmInboxCounters counters;
+  gh_dm_inbox_get_counters(data, &counters);
+  return counters.pending == 1 && counters.rejected == 1 && counters.in_flight == 0;
+}
+
+static void
+test_inbox_worker_rejection(void)
+{
+  Fixture f = { 0 };
+  fixture_up(&f, 2);
+  stack_up(&f);
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  publish_inbox_list(&f, 2);
+  Req *req = open_req(&f.rec, INBOX_A);
+  g_assert_nonnull(req);
+  f.signer.hold = TRUE;
+  f.signer.decrypt_failed = TRUE;
+  g_autofree gchar *wrap = craft_wrap(1, 2, g_get_real_time() / G_USEC_PER_SEC - 60,
+                                      "rejection worker", NULL);
+  g_autofree gchar *id = wrap_id_of(wrap);
+  gh_relay_scope_event(req->scope, INBOX_A, wrap);
+  gh_relay_scope_eose(req->scope, INBOX_A);
+  gh_test_spin_until(inbox_waiting_on_signer, &f);
+  AdmissionBarrier barrier = { .owner = g_thread_self() };
+  g_mutex_init(&barrier.mutex);
+  g_cond_init(&barrier.cond);
+  gh_store_submit(gh_account_store_get_store(f.store), hold_admission_worker,
+                  admission_barrier_done, &barrier, NULL);
+  gh_test_spin_until(admission_barrier_entered, &barrier);
+  f.signer.hold = FALSE;
+  gh_test_signer_release_all(&f.signer);
+  gh_test_spin_until(inbox_waiting_for_reject_write, f.inbox);
+  g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox), ==, 0);
+  g_assert_false(store_seen(&f, GH_STORE_SEEN_REJECTED_WRAP, id));
+  release_on_store_close(NULL, &barrier);
+  gh_test_spin_until(inbox_live_and_settled, f.inbox);
+  g_assert_true(barrier.completed);
+  g_assert_true(store_seen(&f, GH_STORE_SEEN_REJECTED_WRAP, id));
+  g_assert_false(store_seen(&f, GH_STORE_SEEN_WRAP, id));
+  gh_test_spin_until(inbox_checkpoint_committed, &f);
   g_cond_clear(&barrier.cond);
   g_mutex_clear(&barrier.mutex);
   fixture_down(&f);
@@ -3301,6 +3415,8 @@ main(int argc, char **argv)
   g_test_add_data_func("/groundhog/account-store/worker-seen-failure", GINT_TO_POINTER(TRUE),
                        test_inbox_worker_seen);
   g_test_add_func("/groundhog/account-store/worker-seen-carry", test_inbox_worker_seen_carry);
+  g_test_add_func("/groundhog/account-store/worker-final-checkpoint", test_inbox_worker_final_checkpoint);
+  g_test_add_func("/groundhog/account-store/worker-rejection", test_inbox_worker_rejection);
   g_test_add_func("/groundhog/account-store/ephemeral-restart-refetches",
                   test_ephemeral_restart_refetches);
   g_test_add_func("/groundhog/account-store/kc2-locked", test_kc2_locked);

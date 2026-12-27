@@ -96,6 +96,8 @@ struct _GhDmInbox {
    * only with a grant for the current generation. */
   gboolean storage_mode;
   gboolean storage_granted;
+  guint64 storage_epoch;
+  gboolean checkpoint_saving;
   GhDmInboxStorage storage;
   gpointer storage_data;
 
@@ -249,11 +251,33 @@ update_state(GhDmInbox *self)
 
 /* ---- checkpoint ------------------------------------------------------------ */
 
+typedef struct {
+  GWeakRef inbox;
+  guint64 storage_epoch;
+  gint64 since;
+} CheckpointSave;
+
+static void
+checkpoint_saved(const GError *error, gpointer data)
+{
+  CheckpointSave *save = data;
+  g_autoptr(GhDmInbox) self = g_weak_ref_get(&save->inbox);
+  if (self && self->storage_granted && self->storage_epoch == save->storage_epoch) {
+    self->checkpoint_saving = FALSE;
+    if (!error)
+      self->checkpoint_written = save->since;
+    else if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      g_message("Groundhog could not record the DM inbox checkpoint: %s", error->message);
+  }
+  g_weak_ref_clear(&save->inbox);
+  g_free(save);
+}
+
 /* Saves the checkpoint through the storage grant. Memory-only, it is never
  * saved: the messages it covers are gone after a restart, so the next
  * process must fetch them again (W13 review B1). */
 static void
-checkpoint_write(GhDmInbox *self)
+checkpoint_write(GhDmInbox *self, gboolean withdrawing)
 {
   if (!self->storage_mode) {
     self->checkpoint_written = self->checkpoint;
@@ -262,6 +286,19 @@ checkpoint_write(GhDmInbox *self)
   g_autoptr(GError) error = NULL;
   if (!self->storage_granted)
     return;
+  if (self->storage.save_async) {
+    if (withdrawing) {
+      self->storage.save_async(self->storage_data, self->checkpoint, NULL, NULL);
+    } else if (!self->checkpoint_saving) {
+      CheckpointSave *save = g_new0(CheckpointSave, 1);
+      g_weak_ref_init(&save->inbox, self);
+      save->storage_epoch = self->storage_epoch;
+      save->since = self->checkpoint;
+      self->checkpoint_saving = TRUE;
+      self->storage.save_async(self->storage_data, save->since, checkpoint_saved, save);
+    }
+    return;
+  }
   if (!self->storage.save_checkpoint(self->storage_data, self->checkpoint, &error)) {
     g_message("Groundhog could not record the DM inbox checkpoint: %s", error->message);
     return;
@@ -292,7 +329,7 @@ maybe_advance_checkpoint(GhDmInbox *self)
     return;
   self->checkpoint = now;
   if (self->checkpoint - self->checkpoint_written >= CHECKPOINT_WRITE_INTERVAL)
-    checkpoint_write(self);
+    checkpoint_write(self, FALSE);
 }
 
 static void
@@ -486,8 +523,40 @@ static const GhConversationDelegate memory_delegate = {
  * signer about this wrap again (the delegate's rejected namespace). Failure
  * logs carry no wrap or rumor id (PD-10). */
 static void
-record_rejected(GhDmInbox *self, const gchar *wrap_id)
+rejected_saved(const GError *error, gpointer data)
 {
+  UnwrapCall *call = data;
+  g_autoptr(GhDmInbox) self = g_weak_ref_get(&call->inbox);
+  if (self && self->accounts && self->session == call->session) {
+    self->counters.pending--;
+    g_hash_table_remove(self->pending_ids, call->job->wrap_id);
+    if (error) {
+      g_message("Groundhog could not record a rejected NIP-17 wrap: %s", error->message);
+      self->hold_checkpoint = TRUE;
+      self->counters.deferred++;
+      Job *job = g_steal_pointer(&call->job);
+      g_hash_table_replace(self->deferred_ids, g_strdup(job->wrap_id), job);
+    }
+    maybe_advance_checkpoint(self);
+    emit_changed(self);
+  }
+  unwrap_call_free(call);
+}
+
+static void
+record_rejected(GhDmInbox *self, UnwrapCall *call)
+{
+  const gchar *wrap_id = call->job->wrap_id;
+  if (self->storage.reject_async) {
+    UnwrapCall *pending = g_new0(UnwrapCall, 1);
+    g_weak_ref_init(&pending->inbox, self);
+    pending->session = call->session;
+    pending->job = g_steal_pointer(&call->job);
+    self->counters.pending++;
+    g_hash_table_add(self->pending_ids, g_strdup(wrap_id));
+    self->storage.reject_async(self->storage_data, wrap_id, rejected_saved, pending);
+    return;
+  }
   g_autoptr(GError) error = NULL;
   if (!gh_conversation_store_record_rejected(self->store, wrap_id, &error))
     g_warning("Groundhog could not record a rejected NIP-17 wrap: %s",
@@ -533,7 +602,7 @@ admitted(GhMessage *message, const gchar *wrap_id, GhConversationAddResult resul
     g_warning("Groundhog refused a NIP-17 message: %s",
               error ? error->message : "unknown error");
     self->counters.rejected++;
-    record_rejected(self, wrap_id);
+    record_rejected(self, call);
     break;
   }
   pump(self);
@@ -688,7 +757,7 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
      * verdict that cost an approval is recorded (the id is the verified
      * hash of the wrap the unwrap checked). */
     if (gh_nip17_unwrap_get_signer_calls(result) > 0)
-      record_rejected(self, call->job->wrap_id);
+      record_rejected(self, call);
   } else {
     /* Signer denial or failure: not recorded, so a later session offers it
      * again from a checkpoint held before it. Not asked again this session,
@@ -1374,9 +1443,11 @@ withdraw_storage(GhDmInbox *self)
   if (!self->storage_granted)
     return;
   if (self->checkpoint > self->checkpoint_written)
-    checkpoint_write(self);
+    checkpoint_write(self, TRUE);
   teardown_session(self);
   self->storage_granted = FALSE;
+  self->storage_epoch++;
+  self->checkpoint_saving = FALSE;
   self->storage = (GhDmInboxStorage){0};
   self->storage_data = NULL;
   self->checkpoint = 0;

@@ -262,6 +262,75 @@ inbox_check_seen(gpointer data, const gchar *id, GCancellable *cancellable,
   gh_store_submit_read(self->store, lookup_seen, seen_looked_up, lookup, seen_lookup_free);
 }
 
+typedef struct {
+  GWeakRef account_store;
+  GhStore *binding;
+  guint64 generation;
+  gchar *rejected_id;
+  gint64 checkpoint;
+  GhDmInboxWriteDone done;
+  gpointer data;
+} InboxWrite;
+
+static gboolean
+write_inbox_metadata(GhStore *store, gpointer data, GError **error)
+{
+  InboxWrite *write = data;
+  if (write->rejected_id)
+    return gh_store_seen_add(store, GH_STORE_SEEN_REJECTED_WRAP, write->rejected_id, error);
+  return gh_store_set_cursor(store, GH_ACCOUNT_STORE_INBOX_CURSOR, "", write->checkpoint, error);
+}
+
+static void
+inbox_write_done(gpointer data, const GError *error)
+{
+  InboxWrite *write = data;
+  g_autoptr(GhAccountStore) self = g_weak_ref_get(&write->account_store);
+  if (!error && !write->rejected_id && self && self->store == write->binding &&
+      self->generation == write->generation)
+    self->inbox_checkpoint = write->checkpoint;
+  write->done(error, write->data);
+}
+
+static void
+inbox_write_free(gpointer data)
+{
+  InboxWrite *write = data;
+  g_weak_ref_clear(&write->account_store);
+  g_free(write->rejected_id);
+  g_free(write);
+}
+
+static void
+submit_inbox_write(GhAccountStore *self, const gchar *rejected_id, gint64 checkpoint,
+                   GhDmInboxWriteDone done, gpointer data)
+{
+  InboxWrite *write = g_new0(InboxWrite, 1);
+  g_weak_ref_init(&write->account_store, self);
+  write->binding = self->store;
+  write->generation = self->generation;
+  write->rejected_id = g_strdup(rejected_id);
+  write->checkpoint = checkpoint;
+  write->done = done;
+  write->data = data;
+  gh_store_submit_metadata(self->store, write_inbox_metadata, inbox_write_done, write, inbox_write_free);
+}
+
+static void
+inbox_save_async(gpointer data, gint64 checkpoint, GhDmInboxWriteDone done, gpointer done_data)
+{
+  GhAccountStore *self = data;
+  gh_store_stage_retirement_cursor(self->store, GH_ACCOUNT_STORE_INBOX_CURSOR, checkpoint);
+  if (done)
+    submit_inbox_write(self, NULL, checkpoint, done, done_data);
+}
+
+static void
+inbox_reject_async(gpointer data, const gchar *id, GhDmInboxWriteDone done, gpointer done_data)
+{
+  submit_inbox_write(data, id, 0, done, done_data);
+}
+
 static const GhDmInboxStorage inbox_storage = {
   .load_checkpoint = inbox_load_checkpoint,
   .save_checkpoint = inbox_save_checkpoint,
@@ -271,6 +340,8 @@ static const GhDmInboxStorage inbox_worker_storage = {
   .load_checkpoint = inbox_load_checkpoint,
   .save_checkpoint = inbox_save_checkpoint,
   .check_seen = inbox_check_seen,
+  .save_async = inbox_save_async,
+  .reject_async = inbox_reject_async,
 };
 
 /* ---- close ---------------------------------------------------------------- */
