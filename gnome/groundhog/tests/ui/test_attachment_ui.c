@@ -1474,12 +1474,33 @@ save_dialog_visible(gpointer data)
   return FALSE;
 }
 
+/* GTK 4.14 to main: a path bar update that is cancelled (by another folder
+ * change, or by destroying the dialog) runs gtk_box_remove() on buttons it
+ * never added, a critical. The new buttons appear only when the update
+ * succeeds, so the folder is shown once the path bar has its button. */
+static gboolean
+path_bar_has(GtkWidget *widget, const gchar *name, gboolean in_path_bar)
+{
+  in_path_bar = in_path_bar || g_str_equal(G_OBJECT_TYPE_NAME(widget), "GtkPathBar");
+  if (in_path_bar && GTK_IS_LABEL(widget) &&
+      g_strcmp0(gtk_label_get_text(GTK_LABEL(widget)), name) == 0)
+    return TRUE;
+  for (GtkWidget *child = gtk_widget_get_first_child(widget); child;
+       child = gtk_widget_get_next_sibling(child))
+    if (path_bar_has(child, name, in_path_bar))
+      return TRUE;
+  return FALSE;
+}
+
 static gboolean
 save_folder_loaded(gpointer data)
 {
   SaveDialog *save = data;
   g_autoptr(GFile) folder = gtk_file_chooser_get_current_folder(GTK_FILE_CHOOSER(save->chooser));
-  return folder && g_file_equal(folder, save->folder);
+  if (!folder || !g_file_equal(folder, save->folder))
+    return FALSE;
+  g_autofree gchar *name = g_file_get_basename(save->folder);
+  return path_bar_has(GTK_WIDGET(save->chooser), name, FALSE);
 }
 
 static void
@@ -1494,10 +1515,9 @@ accept_save_dialog(Fixture *f)
   g_assert_cmpstr(suggested, !=, "");
   g_assert_false(g_file_test(f->saved, G_FILE_TEST_EXISTS));
 
+  /* The dialog opens in the working directory (the test root, see below):
+   * no folder change races its first path bar update. */
   save.folder = g_file_new_for_path(f->s.root);
-  g_autoptr(GError) error = NULL;
-  g_assert_true(gtk_file_chooser_set_current_folder(chooser, save.folder, &error));
-  g_assert_no_error(error);
   gh_test_spin_until(save_folder_loaded, &save);
   /* Enter an absolute destination, independent of the asynchronous folder
    * load or focus moving to the Save button. */
@@ -1576,7 +1596,13 @@ card_download_and_save(gboolean real_dialog)
 
 #ifdef __linux__
   g_autoptr(GFileMonitor) monitor = NULL;
+  g_autofree gchar *cwd = g_get_current_dir();
   if (real_dialog) {
+    /* GTK's chooser opens in the working directory with its "cwd" startup
+     * mode (the default "recent" shows no folder). Memory settings backend. */
+    g_autoptr(GSettings) chooser_settings = g_settings_new("org.gtk.gtk4.Settings.FileChooser");
+    g_assert_true(g_settings_set_string(chooser_settings, "startup-mode", "cwd"));
+    g_assert_cmpint(g_chdir(f.s.root), ==, 0);
     gh_attachment_ui_set_save_target(f.s.window, NULL, NULL);
     g_autoptr(GFile) folder = g_file_new_for_path(f.s.root);
     g_autoptr(GError) error = NULL;
@@ -1587,8 +1613,10 @@ card_download_and_save(gboolean real_dialog)
 #endif
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(card), "attachment.save", NULL));
 #ifdef __linux__
-  if (real_dialog)
+  if (real_dialog) {
     accept_save_dialog(&f);
+    g_assert_cmpint(g_chdir(cwd), ==, 0);
+  }
 #endif
   gh_test_spin_until(toast_shown, f.s.window);
   g_assert_cmpuint(f.save_asked, ==, real_dialog ? 0 : 1);
