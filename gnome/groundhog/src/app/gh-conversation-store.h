@@ -156,8 +156,10 @@ typedef void (*GhConversationAdmissionDone)(GhMessage *message, const gchar *wra
                                              GhConversationAddResult result,
                                              const GError *error, gpointer data);
 void gh_conversation_store_admit_inbound(GhConversationStore *self, GhMessage *message,
-                                         const gchar *wrap_id, GhConversationAdmissionDone done,
-                                         gpointer data, GDestroyNotify destroy);
+                                         const gchar *wrap_id, GCancellable *cancellable,
+                                         gboolean (*can_publish)(gpointer data),
+                                         GhConversationAdmissionDone done, gpointer data,
+                                         GDestroyNotify destroy);
 /* Store-layer: pins @conversation (listed here) with @rank (> 0; lower
  * ranks are listed first) or unpins it (0), and moves it to its place in the
  * store order. The durable delegate owns the ranks

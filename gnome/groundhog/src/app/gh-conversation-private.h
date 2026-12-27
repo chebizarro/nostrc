@@ -160,7 +160,10 @@ struct _GhConversationAdmission {
   GhMessage *message;
   gchar *wrap_id;
   GhMessageDisposition disposition;
+  GhMessagePolicyClassifier *classifier;
+  GCancellable *cancellable;
   GhConversationCommit commit;
+  gboolean (*can_publish)(gpointer data);
   GhConversationAdmissionDone done;
   gpointer data;
   GDestroyNotify destroy;

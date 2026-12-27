@@ -508,34 +508,6 @@ run_admission(GhStore *store, gpointer data, GError **error)
                            admission->disposition, &admission->commit, error);
 }
 
-/* A synchronous writer can still overtake publication during the migration
- * (e.g. forget, block, mark read). Only in that case recheck this row before
- * exposing a stale message or overwriting a more recent unread count. */
-static gboolean
-revalidate_admission(GhStore *store, GhConversationAdmission *admission, GError **error)
-{
-  sqlite3_stmt *stmt = prepare(store,
-    "SELECT c.request_state, c.unread_count, m.social_hidden, m.seq FROM messages m "
-    "JOIN conversations c ON c.id=m.conversation_id WHERE c.backend=1 AND c.backend_key=?1 "
-    "AND m.backend_msg_id=?2", error);
-  if (!stmt)
-    return FALSE;
-  BIND(bind_text(stmt, 1, gh_message_get_room_id(admission->message)));
-  BIND(bind_text(stmt, 2, gh_message_get_rumor_id(admission->message)));
-  gboolean found = FALSE;
-  if (!step_row(store, stmt, &found, "Checking the committed message", error))
-    goto fail;
-  GhConversationCommit *commit = &admission->commit;
-  commit->hidden = !found || sqlite3_column_int(stmt, 0) == GH_STORE_REQUEST_BLOCKED ||
-    sqlite3_column_int(stmt, 2) != 0 || sqlite3_column_int64(stmt, 3) != commit->seq;
-  commit->unread = commit->hidden ? -1 : sqlite3_column_int64(stmt, 1);
-  sqlite3_finalize(stmt);
-  return TRUE;
-fail:
-  sqlite3_finalize(stmt);
-  return FALSE;
-}
-
 static void
 finish_admission(gpointer data, const GError *error)
 {
@@ -545,7 +517,9 @@ finish_admission(gpointer data, const GError *error)
   g_autoptr(GError) validation = NULL;
   if (!error && check_open(job->delegate, &validation) && !admission->commit.hidden &&
       job->changes != sqlite3_total_changes64(gh_store_get_db(store)))
-    revalidate_admission(store, admission, &validation);
+    gh_store_revalidate_admission(store, GH_STORE_BACKEND_NIP17,
+      gh_message_get_room_id(admission->message), gh_message_get_rumor_id(admission->message),
+      admission->commit.seq, &admission->commit.hidden, &admission->commit.unread, &validation);
   gh_conversation_admission_done(admission, error ? error : validation);
 }
 

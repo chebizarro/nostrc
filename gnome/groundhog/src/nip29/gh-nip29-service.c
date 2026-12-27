@@ -111,6 +111,24 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC(NostrEvent, nostr_event_free)
 typedef struct _Relay Relay;
 
 typedef struct {
+  guint refs;
+  Relay *relay;                /* NULL when this REQ retires */
+  GCancellable *cancellable;   /* reject writes not begun when it retires */
+  GQueue queued;
+  gsize bytes;
+  gboolean pending, delivering, overflowed;
+} LiveDelivery;
+
+typedef struct {
+  GhRelayUpdate update;
+  gsize bytes;
+} QueuedUpdate;
+
+static LiveDelivery *live_delivery_ref(LiveDelivery *delivery);
+static void live_delivery_unref(LiveDelivery *delivery);
+static void drain_live_delivery(LiveDelivery *delivery);
+
+typedef struct {
   gchar channel[37], id[65];
   gint64 received;
   gboolean history;
@@ -151,6 +169,7 @@ struct _GhNip29Room {
                                 * back incomplete: the cursor stays */
   gboolean catchup_partial;    /* a gap at or after the pinned live cursor */
   gboolean backfilled;         /* the group's first EOSE ever came */
+  guint64 admission_generation; /* invalidate publication across room-access changes */
   gint64 joined_at;            /* local time of the last join request: older is history */
   gint64 left_at;              /* local time of the last leave request */
   GhNip29JoinState join;
@@ -186,6 +205,7 @@ struct _Relay {
   GhNip29Service *service;
   gchar *url;
   GhRelayScope *scope;         /* the live REQ, while subscribed */
+  LiveDelivery *delivery;
   gchar *key;                  /* the NIP-11 key fetched or pinned; NULL unknown */
   GhNip29RelayKeyState key_state;
   GCancellable *key_fetch;
@@ -267,6 +287,7 @@ G_DEFINE_FINAL_TYPE_WITH_CODE(GhNip29Service, gh_nip29_service, G_TYPE_OBJECT,
   G_IMPLEMENT_INTERFACE(G_TYPE_LIST_MODEL, gh_nip29_service_list_model_init))
 
 static void relay_resubscribe(Relay *relay);
+static void relay_close(Relay *relay);
 static void batch_schedule(Relay *batch);
 static void relay_ensure_key(Relay *relay, gboolean force);
 static void room_save(GhNip29Room *room);
@@ -382,6 +403,8 @@ room_set_join(GhNip29Room *room, GhNip29JoinState join, gint64 at, const gchar *
     room->evidence_at = at;
   room_set_detail(room, detail);
   if (room->join != join) {
+    if (was_subscribed != join_subscribed(join))
+      room->admission_generation++;
     room->join = join;
     room_notify(room, ROOM_PROP_JOIN_STATE);
   }
@@ -946,10 +969,7 @@ static void
 relay_free(gpointer data)
 {
   Relay *relay = data;
-  if (relay->scope) {
-    gh_relay_scope_cancel(relay->scope);
-    g_clear_pointer(&relay->scope, gh_relay_scope_unref);
-  }
+  relay_close(relay);
   if (relay->key_fetch) {
     g_cancellable_cancel(relay->key_fetch);
     g_clear_object(&relay->key_fetch);
@@ -1126,10 +1146,16 @@ static void
 relay_close(Relay *relay)
 {
   relay->batch_syncing = FALSE;
-  if (!relay->scope)
-    return;
-  gh_relay_scope_cancel(relay->scope);
-  g_clear_pointer(&relay->scope, gh_relay_scope_unref);
+  if (relay->delivery) {
+    relay->delivery->relay = NULL;
+    g_cancellable_cancel(relay->delivery->cancellable);
+    g_clear_pointer(&relay->delivery, live_delivery_unref);
+  }
+  GhRelayScope *scope = g_steal_pointer(&relay->scope);
+  if (scope) {
+    gh_relay_scope_cancel(scope);
+    gh_relay_scope_unref(scope);
+  }
 }
 
 /* One live REQ for the relay's subscribed groups, on a fresh connection;
@@ -1523,26 +1549,91 @@ forum_hold(GhNip29Room *room, const gchar *id, const gchar *json, gboolean histo
 }
 
 static void forum_drain(GhNip29Room *room);
+static void forum_drain_delivery(GhNip29Room *room, LiveDelivery *delivery);
+
+typedef struct {
+  GhNip29Room *room;
+  LiveDelivery *delivery;
+  gint64 joined_at, left_at;
+  guint64 managed_epoch, generation;
+  gboolean backfill;
+} RoomAdmission;
+
+static guint64
+room_managed_epoch(GhNip29Room *room)
+{
+  Relay *relay = forum_relay(room);
+  return relay ? relay->epoch : 0;
+}
+
+static gboolean
+room_admission_current(gpointer data)
+{
+  RoomAdmission *admission = data;
+  GhNip29Room *room = admission->room;
+  GhNip29Service *self = room->service;
+  /* A replacement REQ need not revoke this room. A commit which won the race
+   * with REQ cancellation may still publish into the same room binding;
+   * otherwise a replay is a durable duplicate with no model entry. */
+  return self && g_hash_table_lookup(self->by_room_id, room->room_id) == room &&
+    room->admission_generation == admission->generation &&
+    join_subscribed(room->join) && room->joined_at == admission->joined_at &&
+    room->left_at == admission->left_at && (!room->buzz_managed ||
+      (room->buzz_access && room_managed_epoch(room) == admission->managed_epoch));
+}
+
+static void
+room_admission_free(gpointer data)
+{
+  RoomAdmission *admission = data;
+  live_delivery_unref(admission->delivery);
+  g_object_unref(admission->room);
+  g_free(admission);
+}
+
+static void room_finish_admission(GhMessage *, const gchar *, GhConversationAddResult,
+                                   const GError *, gpointer);
+
+static void
+room_live_admission_done(GhMessage *message, const gchar *id, GhConversationAddResult result,
+                         const GError *error, gpointer data)
+{
+  RoomAdmission *admission = data;
+  LiveDelivery *delivery = admission->delivery;
+  gboolean delivering = delivery->delivering;
+  delivery->delivering = TRUE;
+  delivery->pending = FALSE;
+  if (delivery->relay && room_admission_current(admission)) {
+    room_finish_admission(message, id, result, error, admission);
+    if ((result == GH_CONVERSATION_ADD_FAILED || result == GH_CONVERSATION_ADD_REJECTED) &&
+        admission->room->buzz_forum)
+      forum_drain_delivery(admission->room, delivery);
+  }
+  delivery->delivering = delivering;
+  drain_live_delivery(delivery);
+}
 
 static void
 room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json,
-                   const gchar *verified_id, gboolean backfill)
+                   const gchar *verified_id, gboolean backfill, LiveDelivery *delivery)
 {
   GhNip29Service *self = room->service;
+  if (delivery && !delivery->relay)
+    return;
   gint64 created_at = nostr_event_get_created_at(event);
   gchar id[65] = { 0 };
   if (nostr_event_compute_id(event, id) != NOSTR_EVENT_VALIDATION_OK)
     return;
-  if (!room->buzz_managed &&
-      gh_nip29_timeline_add(room->timeline, id, nostr_event_get_pubkey(event), created_at))
-    room_save(room);
   g_autoptr(GError) error = NULL;
   g_autoptr(GhMessage) message = room_new_message_with_id(room, json, verified_id, &error);
   if (!message) {
     /* Never storable: asking for it again would not help. */
     g_debug("Groundhog ignored a group message: %s", error->message);
-    if (!room->buzz_managed)
+    if (!room->buzz_managed) {
+      if (gh_nip29_timeline_add(room->timeline, id, nostr_event_get_pubkey(event), created_at))
+        room_save(room);
       room_advance_cursor(room, created_at, backfill);
+    }
     return;
   }
   GhBuzzForumBinding binding = forum_comment_binding(room, message, &error);
@@ -1557,16 +1648,39 @@ room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json,
     gh_message_mark_buzz_history(message);
   gh_message_add_relay(message, room_relay(room));
   /* The event is its own carrier: a delivered event, deduplicated on its id. */
+  if (!backfill && delivery && delivery->relay) {
+    RoomAdmission *admission = g_new0(RoomAdmission, 1);
+    *admission = (RoomAdmission){ g_object_ref(room), live_delivery_ref(delivery),
+      room->joined_at, room->left_at, room_managed_epoch(room), room->admission_generation, FALSE };
+    delivery->pending = TRUE;
+    gh_conversation_store_admit_inbound(self->conversations, message, id, delivery->cancellable,
+      room_admission_current, room_live_admission_done, admission, room_admission_free);
+    return;
+  }
   GhConversationAddResult added = gh_conversation_store_admit(self->conversations, message, id,
                                                               &error);
-  if (added == GH_CONVERSATION_ADD_FAILED) {
-    g_warning("Groundhog could not store a group message: %s", error->message);
+  RoomAdmission admission = { .room = room, .backfill = backfill };
+  room_finish_admission(message, id, added, error, &admission);
+}
+
+static void
+room_finish_admission(GhMessage *message, const gchar *id, GhConversationAddResult added,
+                      const GError *admit_error, gpointer data)
+{
+  RoomAdmission *admission = data;
+  GhNip29Room *room = admission->room;
+  g_autoptr(GhNip29Service) self = g_object_ref(room->service);
+  gboolean backfill = admission->backfill;
+  gint64 created_at = gh_message_get_created_at(message);
+  g_autoptr(GError) error = NULL;
+  if (added == GH_CONVERSATION_ADD_FAILED || added == GH_CONVERSATION_ADD_REJECTED) {
+    if (!g_error_matches(admit_error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      g_warning("Groundhog could not store a group message: %s",
+                admit_error ? admit_error->message : "admission was refused");
     room->sync_failed = TRUE;
     return;
   }
   if (room->buzz_managed) {
-    if (added == GH_CONVERSATION_ADD_REJECTED)
-      return;
     if (added == GH_CONVERSATION_ADD_HIDDEN) {
       gboolean deleted = FALSE;
       if (!gh_store_buzz_has_tombstone(self->store, room->conversation_id, id, &deleted, &error)) {
@@ -1585,9 +1699,9 @@ room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json,
     if ((added == GH_CONVERSATION_ADD_NEW && room->buzz_edit_incomplete) ||
         gh_message_get_buzz_edit_unavailable(message))
       room_recover_edit(room, id);
-    if (gh_nip29_timeline_add(room->timeline, id, nostr_event_get_pubkey(event), created_at))
-      room_save(room);
   }
+  if (gh_nip29_timeline_add(room->timeline, id, gh_message_get_sender(message), created_at))
+    room_save(room);
   room_advance_cursor(room, created_at, backfill);
   /* The history a join brings in is not "unread": everything dated before
    * the join request is read while nothing newer is listed. (Not at EOSE:
@@ -1597,7 +1711,7 @@ room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json,
   guint n = conversation ? g_list_model_get_n_items(G_LIST_MODEL(conversation)) : 0;
   if (room->buzz_managed && !backfill && added == GH_CONVERSATION_ADD_NEW)
     g_signal_emit(self, managed_live_message, 0, room_relay(room), room_group_id(room),
-                  (guint)nostr_event_get_kind(event));
+                  gh_message_get_kind(message));
   if (n > 0 && created_at <= room->joined_at) {
     g_autoptr(GhMessage) newest = g_list_model_get_item(G_LIST_MODEL(conversation), n - 1);
     if (gh_message_get_created_at(newest) <= room->joined_at)
@@ -1605,7 +1719,7 @@ room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json,
   }
   if (room->buzz_forum && (gh_message_get_kind(message) == GH_BUZZ_KIND_FORUM_POST ||
                            gh_message_get_kind(message) == GH_BUZZ_KIND_FORUM_COMMENT))
-    forum_drain(room);
+    forum_drain_delivery(room, admission->delivery);
 }
 
 static GhBuzzForumBinding
@@ -1632,8 +1746,10 @@ forum_admit_vote(GhNip29Room *room, NostrEvent *event, GError **error)
 }
 
 static void
-forum_drain(GhNip29Room *room)
+forum_drain_delivery(GhNip29Room *room, LiveDelivery *delivery)
 {
+  if (!room->service || (delivery && (!delivery->relay || delivery->overflowed)))
+    return;
   Relay *relay = forum_relay(room);
   if (!relay || relay->forum_draining)
     return;
@@ -1662,7 +1778,9 @@ forum_drain(GhNip29Room *room)
         g_autoptr(GhMessage) comment = room_new_message(room, pending->json, NULL);
         binding = comment ? forum_comment_binding(room, comment, &error) : FORUM_INVALID;
         if (binding == FORUM_BOUND) {
-          room_admit_message(room, event, pending->json, NULL, pending->history);
+          room_admit_message(room, event, pending->json, NULL, pending->history, delivery);
+          if (delivery && delivery->pending)
+            goto paused;
           progressed = TRUE;
         }
       }
@@ -1670,7 +1788,14 @@ forum_drain(GhNip29Room *room)
         g_queue_push_tail(&relay->forum_pending, g_steal_pointer(&pending));
     }
   } while (progressed && room->buzz_access);
+paused:
   relay->forum_draining = FALSE;
+}
+
+static void
+forum_drain(GhNip29Room *room)
+{
+  forum_drain_delivery(room, NULL);
 }
 
 static gboolean
@@ -2023,7 +2148,7 @@ relay_event(Relay *relay, const gchar *json, const gchar *verified_id, gboolean 
            ((room->buzz_forum || room->buzz_stream) && kind == GH_BUZZ_KIND_FORUM_POST) ||
            (room->buzz_forum && kind == GH_BUZZ_KIND_FORUM_COMMENT))
         : (kind >= NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE && kind <= NOSTR_KIND_SIMPLE_GROUP_REPLY))) {
-      room_admit_message(room, event, json, verified_id, backfill);
+      room_admit_message(room, event, json, verified_id, backfill, relay->delivery);
     } else if (room && relay->managed && room->buzz_forum && kind == GH_BUZZ_KIND_FORUM_VOTE) {
       g_autoptr(GError) error = NULL;
       GhBuzzForumBinding binding = forum_admit_vote(room, event, &error);
@@ -2153,11 +2278,8 @@ relay_event(Relay *relay, const gchar *json, const gchar *verified_id, gboolean 
 }
 
 static void
-on_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
+deliver_scope_update(Relay *relay, const GhRelayUpdate *update)
 {
-  Relay *relay = data;
-  if (relay->scope != scope)
-    return;
   g_autoptr(GhNip29Service) self = g_object_ref(relay->service);
   switch (update->notice) {
   case GH_RELAY_NOTICE_EVENT:
@@ -2246,6 +2368,117 @@ on_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
   }
   if (settled)
     relay_resubscribe(relay);
+}
+
+static void
+queued_update_free(gpointer data)
+{
+  QueuedUpdate *queued = data;
+  g_free((gchar *)queued->update.url);
+  g_free((gchar *)queued->update.event_json);
+  g_free((gchar *)queued->update.event_id);
+  g_free((gchar *)queued->update.detail);
+  g_free(queued);
+}
+
+static LiveDelivery *
+live_delivery_ref(LiveDelivery *delivery)
+{
+  delivery->refs++;
+  return delivery;
+}
+
+static void
+live_delivery_unref(LiveDelivery *delivery)
+{
+  if (--delivery->refs == 0) {
+    g_queue_clear_full(&delivery->queued, queued_update_free);
+    g_object_unref(delivery->cancellable);
+    g_free(delivery);
+  }
+}
+
+static void
+drain_live_delivery(LiveDelivery *delivery)
+{
+  if (delivery->delivering)
+    return;
+  live_delivery_ref(delivery);
+  delivery->delivering = TRUE;
+  while (delivery->relay && !delivery->pending && !delivery->overflowed &&
+         !g_queue_is_empty(&delivery->queued)) {
+    QueuedUpdate *queued = g_queue_pop_head(&delivery->queued);
+    delivery->bytes -= queued->bytes;
+    deliver_scope_update(delivery->relay, &queued->update);
+    queued_update_free(queued);
+  }
+  delivery->delivering = FALSE;
+  if (delivery->relay && delivery->overflowed && !delivery->pending) {
+    Relay *relay = delivery->relay;
+    if (relay->parent)
+      batch_schedule(relay);
+    else
+      relay_resubscribe(relay);
+  }
+  live_delivery_unref(delivery);
+}
+
+static void
+on_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
+{
+  Relay *relay = data;
+  if (relay->scope != scope)
+    return;
+  if (!gh_store_has_worker(relay->service->store)) {
+    deliver_scope_update(relay, update);
+    return;
+  }
+  if (!relay->delivery) {
+    relay->delivery = g_new0(LiveDelivery, 1);
+    relay->delivery->refs = 1;
+    relay->delivery->relay = relay;
+    relay->delivery->cancellable = g_cancellable_new();
+  }
+  LiveDelivery *delivery = relay->delivery;
+  if (delivery->overflowed)
+    return;
+  if (!delivery->delivering && !delivery->pending && g_queue_is_empty(&delivery->queued)) {
+    live_delivery_ref(delivery);
+    delivery->delivering = TRUE;
+    deliver_scope_update(relay, update);
+    delivery->delivering = FALSE;
+    drain_live_delivery(delivery);
+    live_delivery_unref(delivery);
+    return;
+  }
+  gsize bytes = sizeof(QueuedUpdate) +
+    (update->url ? strlen(update->url) : 0) + (update->event_json ? strlen(update->event_json) : 0) +
+    (update->event_id ? strlen(update->event_id) : 0) + (update->detail ? strlen(update->detail) : 0);
+  /* On overflow freeze both cursors, then rebuild this REQ when its active
+   * admission settles. No terminal notice needs to fit in the queue. */
+  const gsize limit = 4u * 1024 * 1024;
+  if (bytes > limit || delivery->bytes > limit - bytes) {
+    delivery->overflowed = TRUE;
+    g_queue_clear_full(&delivery->queued, queued_update_free);
+    delivery->bytes = 0;
+    g_autoptr(GPtrArray) rooms = relay_rooms(relay);
+    for (guint i = 0; i < rooms->len; i++) {
+      GhNip29Room *room = g_ptr_array_index(rooms, i);
+      room->sync_failed = TRUE;
+      room->reaction_sync_failed = TRUE;
+    }
+    g_message("Groundhog could not keep up with a group relay; replaying from the saved cursor");
+    return;
+  }
+  QueuedUpdate *queued = g_new(QueuedUpdate, 1);
+  *queued = (QueuedUpdate){ *update, bytes };
+  queued->update.url = g_strdup(update->url);
+  queued->update.event_json = g_strdup(update->event_json);
+  queued->update.event_id = g_strdup(update->event_id);
+  queued->update.detail = g_strdup(update->detail);
+  delivery->bytes += bytes;
+  g_queue_push_tail(&delivery->queued, queued);
+  drain_live_delivery(delivery);
 }
 
 /* ---- Operations -------------------------------------------------------------------------- */
@@ -4503,6 +4736,8 @@ managed_hide(GhNip29Service *self, GhNip29Room *room)
   room->buzz_managed = TRUE;
   room->buzz_join_id[0] = 0;
   gboolean had_access = room->buzz_access;
+  if (had_access)
+    room->admission_generation++;
   room->buzz_access = FALSE;
   Relay *relay = forum_relay(room);
   for (GList *link = relay ? relay->forum_pending.head : NULL; link;) {

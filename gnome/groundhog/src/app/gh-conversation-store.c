@@ -532,6 +532,10 @@ gh_conversation_admission_free(gpointer data)
   g_weak_ref_clear(&admission->model);
   g_object_unref(admission->message);
   g_free(admission->wrap_id);
+  g_clear_object(&admission->cancellable);
+#if GROUNDHOG_HAVE_MESSAGE_POLICY
+  g_clear_pointer(&admission->classifier, gh_message_policy_classifier_free);
+#endif
   if (admission->destroy)
     admission->destroy(admission->data);
   g_free(admission);
@@ -544,7 +548,10 @@ gh_conversation_admission_done(gpointer data, const GError *error)
   g_autoptr(GhConversationStore) self = g_weak_ref_get(&admission->model);
   g_autoptr(GError) local_error = NULL;
   GhConversationAddResult result = GH_CONVERSATION_ADD_FAILED;
-  if (!error && self)
+  if (!error && admission->can_publish && !admission->can_publish(admission->data))
+    g_set_error_literal(&local_error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                        "The room binding changed during admission");
+  if (!error && !local_error && self)
     result = apply_admission(self, admission->generation, admission->message,
                              admission->wrap_id, admission->disposition, FALSE,
                              admission->commit, &local_error);
@@ -554,8 +561,10 @@ gh_conversation_admission_done(gpointer data, const GError *error)
 
 void
 gh_conversation_store_admit_inbound(GhConversationStore *self, GhMessage *message,
-                                    const gchar *wrap_id, GhConversationAdmissionDone done,
-                                    gpointer data, GDestroyNotify destroy)
+                                    const gchar *wrap_id, GCancellable *cancellable,
+                                    gboolean (*can_publish)(gpointer data),
+                                    GhConversationAdmissionDone done, gpointer data,
+                                    GDestroyNotify destroy)
 {
   g_autoptr(GError) error = NULL;
   gpointer delegate_data = NULL;
@@ -574,9 +583,15 @@ gh_conversation_store_admit_inbound(GhConversationStore *self, GhMessage *messag
     admission->wrap_id = g_strdup(wrap_id);
     admission->disposition = disposition;
     admission->commit = (GhConversationCommit){ .unread = -1, .seq = -1 };
+    admission->cancellable = cancellable ? g_object_ref(cancellable) : NULL;
+    admission->can_publish = can_publish;
     admission->done = done;
     admission->data = data;
     admission->destroy = destroy;
+#if GROUNDHOG_HAVE_MESSAGE_POLICY
+    if (self->policy && gh_message_is_buzz(message) && gh_message_is_signed(message))
+      admission->classifier = gh_message_policy_capture_classifier(self->policy);
+#endif
     if (delegate->submit_admission(delegate_data, admission))
       return;
     admission->destroy = NULL;

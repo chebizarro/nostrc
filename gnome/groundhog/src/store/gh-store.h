@@ -313,6 +313,12 @@ typedef enum {
   GH_STORE_BACKEND_MLS = 3
 } GhStoreBackend;
 
+/* Owner-context reconciliation only if a legacy writer ran while an admission
+ * was in flight. A missing/hidden/replaced message must not be published. */
+gboolean gh_store_revalidate_admission(GhStore *store, GhStoreBackend backend,
+                                        const gchar *room, const gchar *id, gint64 seq,
+                                        gboolean *hidden, gint64 *unread, GError **error);
+
 typedef enum {
   GH_STORE_SEEN_WRAP = 1,         /* NIP-17 gift-wrap id */
   GH_STORE_SEEN_RUMOR = 2,        /* NIP-17 rumor id */

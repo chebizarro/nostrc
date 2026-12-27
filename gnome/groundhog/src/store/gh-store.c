@@ -1004,6 +1004,33 @@ bind_int64_or_null(sqlite3_stmt *stmt, int index, gint64 value)
   return sqlite3_bind_int64(stmt, index, value);
 }
 
+gboolean
+gh_store_revalidate_admission(GhStore *store, GhStoreBackend backend, const gchar *room,
+                              const gchar *id, gint64 seq, gboolean *hidden,
+                              gint64 *unread, GError **error)
+{
+  sqlite3_stmt *stmt = store_prepare(store,
+    "SELECT c.request_state, c.unread_count, m.social_hidden, m.seq FROM messages m "
+    "JOIN conversations c ON c.id=m.conversation_id WHERE c.backend=?1 AND c.backend_key=?2 "
+    "AND m.backend_msg_id=?3", error);
+  if (!stmt)
+    return FALSE;
+  BIND(sqlite3_bind_int64(stmt, 1, backend));
+  BIND(bind_text(stmt, 2, room));
+  BIND(bind_text(stmt, 3, id));
+  gboolean found = FALSE;
+  if (!store_step_row(store, stmt, &found, "Checking the committed message", error))
+    goto fail;
+  *hidden = !found || sqlite3_column_int64(stmt, 0) == GH_STORE_REQUEST_BLOCKED ||
+    sqlite3_column_int64(stmt, 2) != 0 || sqlite3_column_int64(stmt, 3) != seq;
+  *unread = *hidden ? -1 : sqlite3_column_int64(stmt, 1);
+  sqlite3_finalize(stmt);
+  return TRUE;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
 static gboolean
 store_query_int64(GhStore *store, const char *sql, gint64 *out, GError **error)
 {

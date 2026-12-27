@@ -498,7 +498,7 @@ admit(GhDmInbox *self, const GhNip17Message *message, UnwrapCall *call)
   gh_message_add_relay(parsed, call->job->relay_url);
   /* The seal's or the wrap's expiration when the rumor has none (§3.7). */
   gh_message_set_expires_at(parsed, message->expires_at);
-  gh_conversation_store_admit_inbound(self->store, parsed, message->wrap_id, admitted, call,
+  gh_conversation_store_admit_inbound(self->store, parsed, message->wrap_id, NULL, NULL, admitted, call,
                                       (GDestroyNotify)unwrap_call_free);
 }
 
