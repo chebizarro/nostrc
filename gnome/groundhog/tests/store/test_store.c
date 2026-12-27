@@ -433,7 +433,9 @@ static void
 test_st4_groundhog_loader_scope(void)
 {
 #if defined(__GLIBC__)
-  const gchar *argv[] = { GROUNDHOG_EXECUTABLE, "--version", NULL };
+  /* Release qualification can point the same check at an installed binary. */
+  const gchar *installed = g_getenv("GH_ST4_INSTALLED_GROUNDHOG");
+  const gchar *argv[] = { installed ? installed : GROUNDHOG_EXECUTABLE, "--version", NULL };
   const gchar *env[] = { "LD_DEBUG", "scopes,bindings", "LD_BIND_NOW", "1", NULL };
   gint status = -1;
   g_autoptr(GBytes) err = run_with_env(argv, env, &status);
@@ -459,6 +461,7 @@ test_st4_groundhog_loader_scope(void)
               symbol + strlen(": normal symbol `"), target);
     n_bindings++;
   }
+  g_assert_cmpuint(n_bindings, >, 0);
   gint position = 0;
   gint sqlcipher = scope_position(err, "libsqlcipher.so", &position);
   gint sqlite = scope_position(err, "libsqlite3.so", NULL);
