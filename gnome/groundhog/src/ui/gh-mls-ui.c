@@ -12,6 +12,8 @@
 #include "gh-conversation-view.h"
 #include "gh-features.h"
 #include "gh-mls-copy.h"
+#include "gh-message-status.h"
+#include "gh-notifier.h"
 #include "gh-mls-group-info-dialog.h"
 #include "gh-mls-invites-page.h"
 #include "gh-mls-new-group-page.h"
@@ -235,15 +237,45 @@ sync_invitations(MlsUi *ui)
   gh_sidebar_page_set_invitations(gh_window_get_sidebar(ui->window), ui->invitations);
 }
 
-static void
-on_invite_received(MlsUi *ui)
+static GhNotifier *
+invite_notifier(MlsUi *ui)
 {
-  sync_invitations(ui);
-  /* PD-8: no name, whoever sent it; the list shows only a stranger's npub. */
-  AdwToast *toast = adw_toast_new(_("New invitation to an encrypted group"));
-  adw_toast_set_button_label(toast, _("_View"));
-  adw_toast_set_action_name(toast, "win.group-invitations");
-  adw_toast_overlay_add_toast(gh_window_get_toasts(ui->window), toast);
+  GtkApplication *app = gtk_window_get_application(GTK_WINDOW(ui->window));
+  return app ? gh_notifier_get_for_application(G_APPLICATION(app)) : NULL;
+}
+
+static void
+on_invite_notification(GhMlsService *service, const gchar *wrapper_id, GhNotifier *notifier)
+{
+  g_autoptr(GPtrArray) invites = gh_mls_service_list_invites(service, NULL);
+  for (guint i = 0; invites && i < invites->len; i++) {
+    const GhMlsInvite *invite = g_ptr_array_index(invites, i);
+    if (g_strcmp0(invite->wrapper_id, wrapper_id) == 0) {
+      gh_notifier_notify_group_invitation(notifier, gh_mls_service_get_account(service),
+                                           invite->inviter);
+      break;
+    }
+  }
+}
+
+static void
+on_invites_changed_notification(GhMlsService *service, GhNotifier *notifier)
+{
+  g_autoptr(GPtrArray) invites = gh_mls_service_list_invites(service, NULL);
+  if (invites && !invites->len)
+    gh_notifier_withdraw_group_invitation(notifier);
+}
+
+void
+gh_mls_ui_bind_notifications(GhMlsService *service, GhNotifier *notifier)
+{
+  if (g_signal_handler_find(service, G_SIGNAL_MATCH_FUNC | G_SIGNAL_MATCH_DATA, 0, 0,
+                            NULL, G_CALLBACK(on_invite_notification), notifier))
+    return;
+  g_signal_connect_object(service, "invite-received", G_CALLBACK(on_invite_notification),
+                          notifier, 0);
+  g_signal_connect_object(service, "invites-changed", G_CALLBACK(on_invites_changed_notification),
+                          notifier, 0);
 }
 
 static void
@@ -268,7 +300,7 @@ on_joined(GhWindow *window, GhMlsGroup *group)
   adw_toast_overlay_add_toast(gh_window_get_toasts(window), adw_toast_new(title));
 }
 
-/* win.group-invitations (the sidebar entry, a new invitation's toast): the Group Invitations panel, over the list. */
+/* win.group-invitations: the Group Invitations panel, over the list. */
 static void
 on_invites(GSimpleAction *action, GVariant *parameter, gpointer data)
 {
@@ -279,6 +311,9 @@ on_invites(GSimpleAction *action, GVariant *parameter, gpointer data)
   context_of(ui, &context);
   if (!context.service)
     return;
+  GhNotifier *notifier = invite_notifier(ui);
+  if (notifier)
+    gh_notifier_withdraw_group_invitation(notifier);
   AdwNavigationPage *open = gh_sidebar_page_get_panel(gh_window_get_sidebar(ui->window));
   if (GH_IS_MLS_INVITES_PAGE(open)) {
     /* Already showing: only bring the sidebar back (collapsed). */
@@ -326,7 +361,7 @@ sync_service(MlsUi *ui)
     ui->watched = service;
     if (service) {
       g_object_weak_ref(G_OBJECT(service), on_watched_gone, ui);
-      g_signal_connect_swapped(service, "invite-received", G_CALLBACK(on_invite_received), ui);
+      g_signal_connect_swapped(service, "invite-received", G_CALLBACK(sync_invitations), ui);
       g_signal_connect_swapped(service, "invite-refused", G_CALLBACK(on_invite_refused), ui);
       g_signal_connect_swapped(service, "invites-changed", G_CALLBACK(sync_invitations), ui);
       g_signal_connect_swapped(service, "items-changed", G_CALLBACK(on_groups_changed), ui);
@@ -425,13 +460,33 @@ delegate_send(GhConversation *conversation, const gchar *text, GPtrArray *emoji_
   return FALSE;
 }
 
+static GhDeliveryReport *
+delegate_report(GhMessage *message, gpointer data)
+{
+  GhMlsService *service = current(data);
+  g_autoptr(GPtrArray) targets = service ? gh_mls_service_dup_message_targets(service, message) : NULL;
+  if (!targets || targets->len == 0)
+    return NULL;
+
+  GhDeliveryReport *report = gh_delivery_report_new();
+  for (guint i = 0; i < targets->len; i++) {
+    const GhStoreOutboxTarget *target = g_ptr_array_index(targets, i);
+    GhRelayPublishOutcome outcome = target->outcome;
+    GhRelayOkPrefix prefix = target->ok_prefix < 0 ? GH_RELAY_OK_PREFIX_NONE : target->ok_prefix;
+    gh_delivery_report_add(report, NULL, target->relay_url,
+                           outcome == GH_RELAY_PUBLISH_ACCEPTED,
+                           gh_message_status_describe_target(outcome, prefix));
+  }
+  return report;
+}
+
 static const GhSendUiDelegate mls_delegate = {
   .handles = delegate_handles,
   .reason = delegate_reason,
   .send = delegate_send,
   /* A sent message is republished by the service until a relay takes it. */
   .retry = NULL,
-  .report = NULL,
+  .report = delegate_report,
 };
 
 

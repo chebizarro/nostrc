@@ -73,6 +73,7 @@ struct _GhNotifier {
   GhConversation *visible;
   gint64 last_sound;        /* monotonic µs, NEVER */
   gboolean store_locked;
+  gboolean group_invitation_shown;
   gboolean notice_shown;
   GhWindow *window;         /* weak */
   GhSidebarPage *sidebar;   /* weak: the window's, which it clears before "destroy" */
@@ -425,6 +426,7 @@ clear_shown(GhNotifier *self)
     withdraw_slot(self, slot);
   g_hash_table_remove_all(self->slots);
   g_hash_table_remove_all(self->rooms);
+  gh_notifier_withdraw_group_invitation(self);
   if (self->missed_ids) {
     for (guint i = 0; self->app && i < self->missed_ids->len; i++)
       g_application_withdraw_notification(self->app, self->missed_ids->pdata[i]);
@@ -569,6 +571,50 @@ maybe_sound(GhNotifier *self)
     return;
   self->last_sound = now;
   g_signal_emit(self, signals[SIGNAL_PLAY_SOUND], 0);
+}
+
+void
+gh_notifier_notify_group_invitation(GhNotifier *self, const gchar *account,
+                                    const gchar *inviter)
+{
+  g_return_if_fail(GH_IS_NOTIFIER(self));
+  if (!self->app || self->store_locked || !enabled(self) || !account || !inviter ||
+      g_strcmp0(account, gh_conversation_store_get_account(self->model)) != 0)
+    return;
+#if GROUNDHOG_HAVE_MESSAGE_POLICY
+  GhMessagePolicy *policy = gh_conversation_store_get_policy(self->model);
+  if (policy && (!gh_message_policy_is_loaded(policy) ||
+                 gh_message_policy_hides_author(policy, inviter)))
+    return;
+#endif
+  if (self->room_state) {
+    g_autoptr(GPtrArray) peer = g_ptr_array_new();
+    g_ptr_array_add(peer, (gpointer)account);
+    g_autofree gchar *dm_room = gh_message_room_key_for_roster(inviter, peer, NULL);
+    GhNotifierRoomState dm = { 0 };
+    if (!dm_room || !self->room_state(self->room_state_data, dm_room, &dm) ||
+        dm.blocked || dm.muted_until > now_unix(self))
+      return;
+  }
+
+  /* A request carries no title, author, preview, or identifier from the invite. */
+  g_autoptr(GNotification) notification = g_notification_new(_("New group invitation"));
+  g_notification_set_category(notification, GH_NOTIFIER_CATEGORY);
+  g_notification_set_priority(notification, G_NOTIFICATION_PRIORITY_NORMAL);
+  g_application_send_notification(self->app, GH_NOTIFIER_ID_GROUP_INVITATION, notification);
+  self->group_invitation_shown = TRUE;
+  maybe_sound(self);
+}
+
+void
+gh_notifier_withdraw_group_invitation(GhNotifier *self)
+{
+  g_return_if_fail(GH_IS_NOTIFIER(self));
+  if (!self->group_invitation_shown)
+    return;
+  self->group_invitation_shown = FALSE;
+  if (self->app)
+    g_application_withdraw_notification(self->app, GH_NOTIFIER_ID_GROUP_INVITATION);
 }
 
 static void
@@ -1322,6 +1368,8 @@ gh_notifier_set_store_locked(GhNotifier *self, gboolean locked)
 {
   g_return_if_fail(GH_IS_NOTIFIER(self));
   self->store_locked = !!locked;
+  if (locked)
+    gh_notifier_withdraw_group_invitation(self);
   update_notice(self);
 }
 

@@ -190,6 +190,13 @@ GhNotifier *gh_notifier_new(GApplication *app, const GhNotifierConfig *config);
 /* Borrowed; NULL when the process has none. */
 GhNotifier *gh_notifier_get_for_application(GApplication *app);
 
+#define GH_NOTIFIER_ID_GROUP_INVITATION "group-invitation"
+/* A request-level alert for an admitted encrypted-group invitation. The
+ * account and inviter are used only to check the inviter's local policy. */
+void gh_notifier_notify_group_invitation(GhNotifier *self, const gchar *account,
+                                         const gchar *inviter);
+void gh_notifier_withdraw_group_invitation(GhNotifier *self);
+
 /* The conversation on screen in the active window, or NULL. Setting it
  * withdraws its notification, and nothing is notified for it meanwhile. */
 void gh_notifier_set_visible_conversation(GhNotifier *self, GhConversation *conversation);

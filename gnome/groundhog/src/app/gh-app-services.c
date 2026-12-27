@@ -1609,6 +1609,11 @@ sync_notifier_locked(GhAppServices *self)
 {
   gh_notifier_set_store_locked(self->notifier, gh_account_store_get_state(self->account_store) ==
                                                  GH_ACCOUNT_STORE_LOCKED);
+#if GROUNDHOG_HAVE_MLS_UI
+  GObject *service = gh_app_outbox_get_mls_service(self->outbox);
+  if (GH_IS_MLS_SERVICE(service))
+    gh_mls_ui_bind_notifications(GH_MLS_SERVICE(service), self->notifier);
+#endif
 }
 
 #if GH_APP_CALL_UI
