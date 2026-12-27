@@ -138,15 +138,35 @@ buzz_test_ephemeral_sharing(void)
   gh_buzz_workspace_user_activity(workspace);
   gh_clock_fake_advance(f.core.clock, 3 * G_USEC_PER_SEC);
   f.relay.buzz_refuse_typing = TRUE;
-  gh_buzz_workspace_user_activity(workspace);
+  const gchar *thread_root = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const gchar *thread_parent = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  gh_buzz_workspace_thread_activity(workspace, BUZZ_DM, thread_root, thread_parent, NULL);
+  gh_buzz_workspace_thread_activity(workspace, BUZZ_CHAN, thread_root, thread_parent, NULL);
   wait_count(&f.relay.buzz_typing_writes, 2);
+  g_autoptr(NostrEvent) thread_typing = nip29_last_received(&f.relay, GH_BUZZ_KIND_TYPING);
+  g_assert_cmpstr(nip29_tag_value(thread_typing, "h"), ==, BUZZ_CHAN);
+  g_assert_cmpstr(nip29_tag_value(thread_typing, "e"), ==, thread_root);
+  NostrTags *thread_tags = nostr_event_get_tags(thread_typing);
+  g_assert_cmpuint(nostr_tags_size(thread_tags), ==, 3);
+  NostrTag *parent = nostr_tags_get(thread_tags, 2);
+  g_assert_cmpstr(nostr_tag_get(parent, 1), ==, thread_parent);
+  g_assert_cmpstr(nostr_tag_get(parent, 3), ==, "reply");
   gh_clock_fake_advance(f.core.clock, 87 * G_USEC_PER_SEC);
   wait_count(&f.relay.buzz_presence_writes, 2);
   g_assert_cmpuint(f.relay.buzz_typing_writes, ==, 2);
 
   f.core.mock.hold = TRUE;
-  gh_buzz_workspace_user_activity(workspace);
+  g_autoptr(GCancellable) thread_scope = g_cancellable_new();
+  gh_buzz_workspace_thread_activity(workspace, BUZZ_CHAN, thread_root, thread_parent, thread_scope);
   HeldWait held = {&f.core.mock, 1};
+  gh_test_spin_until(signer_held, &held);
+  g_cancellable_cancel(thread_scope);
+  gh_test_signer_release_all(&f.core.mock);
+  drain();
+  g_assert_cmpuint(f.relay.buzz_typing_writes, ==, 2);
+
+  gh_clock_fake_advance(f.core.clock, 3 * G_USEC_PER_SEC);
+  gh_buzz_workspace_user_activity(workspace);
   gh_test_spin_until(signer_held, &held);
   g_assert_true(gh_buzz_workspace_set_sharing(workspace, FALSE, FALSE, NULL));
   f.core.mock.hold = FALSE;

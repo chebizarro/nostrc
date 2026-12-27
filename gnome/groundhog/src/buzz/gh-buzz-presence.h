@@ -14,7 +14,8 @@ void gh_buzz_presence_roster_changed(GhBuzzPresence *);
 void gh_buzz_presence_channel(GhBuzzPresence *, const gchar *channel, gboolean writable);
 void gh_buzz_presence_sharing(GhBuzzPresence *, gboolean presence, gboolean typing,
                               gboolean foreground);
-void gh_buzz_presence_activity(GhBuzzPresence *);
+void gh_buzz_presence_activity(GhBuzzPresence *, const gchar *root, const gchar *parent,
+                              GCancellable *scope);
 GhBuzzMemberPresence gh_buzz_presence_get(GhBuzzPresence *, const gchar *pubkey);
 gboolean gh_buzz_presence_available(GhBuzzPresence *);
 guint gh_buzz_presence_typing_count(GhBuzzPresence *, const gchar *root);

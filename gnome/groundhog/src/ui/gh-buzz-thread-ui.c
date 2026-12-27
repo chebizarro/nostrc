@@ -22,9 +22,9 @@ typedef struct {
   GtkCheckButton *broadcast;
   GtkWidget *send, *attach;
   GtkButton *load;
-  GtkLabel *target, *status, *send_status;
+  GtkLabel *target, *status, *send_status, *typing;
   GPtrArray *shown;
-  GCancellable *read, *media_scope;
+  GCancellable *read, *pane_scope;
   guint refresh;
   gboolean closed, root_available, partial, remote_partial;
 } ThreadPane;
@@ -44,8 +44,8 @@ thread_pane_free(gpointer data)
   if (pane->read)
     g_cancellable_cancel(pane->read);
   g_clear_object(&pane->read);
-  g_cancellable_cancel(pane->media_scope);
-  g_clear_object(&pane->media_scope);
+  g_cancellable_cancel(pane->pane_scope);
+  g_clear_object(&pane->pane_scope);
   g_clear_object(&pane->room);
   g_clear_object(&pane->conversation);
   g_clear_object(&pane->workspace);
@@ -81,6 +81,34 @@ sync_composer(ThreadPane *pane)
   gtk_widget_set_sensitive(pane->send, allowed && *gtk_editable_get_text(GTK_EDITABLE(pane->draft)));
   gtk_widget_set_visible(pane->attach, allowed);
   gtk_widget_set_sensitive(pane->attach, allowed);
+}
+
+static void
+draft_changed(GtkEditable *draft, AdwDialog *dialog)
+{
+  ThreadPane *pane = thread_pane(dialog);
+  sync_composer(pane);
+  if (!pane->closed && gtk_widget_get_mapped(GTK_WIDGET(draft)) &&
+      gtk_widget_is_sensitive(GTK_WIDGET(draft)) && *gtk_editable_get_text(draft) &&
+      !gh_nip29_room_get_buzz_dm(pane->room))
+    gh_buzz_workspace_thread_activity(pane->workspace, gh_nip29_room_get_group_id(pane->room),
+                                     pane->root, pane->parent, pane->pane_scope);
+}
+
+static void
+sync_typing(AdwDialog *dialog)
+{
+  ThreadPane *pane = thread_pane(dialog);
+  guint count = !pane->closed && gh_nip29_room_get_buzz_access(pane->room) &&
+    !gh_nip29_room_get_buzz_dm(pane->room)
+    ? gh_buzz_workspace_thread_typing_count(pane->workspace,
+                                            gh_nip29_room_get_group_id(pane->room), pane->root)
+    : 0;
+  g_autofree gchar *text = count == 1 ? g_strdup(_("Someone is typing…")) :
+    count > 1 ? g_strdup_printf(ngettext("%u person is typing…", "%u people are typing…",
+                                         count), count) : NULL;
+  gtk_label_set_text(pane->typing, text ? text : "");
+  gtk_widget_set_visible(GTK_WIDGET(pane->typing), count > 0);
 }
 
 static void
@@ -208,6 +236,7 @@ refresh(AdwDialog *dialog)
   pane->shown = g_steal_pointer(&rows);
   sync_thread_read(dialog);
   sync_composer(pane);
+  sync_typing(dialog);
   gtk_label_set_text(pane->status, pane->read ? _("Loading thread history…") :
     error ? _("Could not read this thread") :
     pane->partial || pane->remote_partial ? _("Some thread history is unavailable") : "");
@@ -322,7 +351,7 @@ attach_clicked(GtkButton *button, AdwDialog *dialog)
   if (!pane->closed && gtk_widget_get_sensitive(GTK_WIDGET(button)))
     gh_buzz_media_ui_attach(GTK_WIDGET(pane->draft), NULL, pane->workspace, pane->room, pane->root, pane->parent,
       !gh_nip29_room_get_buzz_forum(pane->room) && g_str_equal(pane->root, pane->parent) &&
-      gtk_check_button_get_active(pane->broadcast), pane->media_scope);
+      gtk_check_button_get_active(pane->broadcast), pane->pane_scope);
 }
 
 static void
@@ -335,7 +364,7 @@ save_attachment(GSimpleAction *action, GVariant *parameter, gpointer data)
   guint index;
   g_variant_get(parameter, "(&s&su)", &room, &id, &index);
   if (!pane->closed && !g_strcmp0(room, gh_nip29_room_get_room_id(pane->room)))
-    gh_buzz_media_ui_save(GTK_WIDGET(dialog), pane->workspace, pane->room, id, index, pane->media_scope);
+    gh_buzz_media_ui_save(GTK_WIDGET(dialog), pane->workspace, pane->room, id, index, pane->pane_scope);
 }
 
 static void
@@ -366,7 +395,7 @@ gh_buzz_thread_ui_cancel(AdwDialog *dialog)
   if (!pane)
     return;
   pane->closed = TRUE;
-  g_cancellable_cancel(pane->media_scope);
+  g_cancellable_cancel(pane->pane_scope);
   if (pane->read)
     g_cancellable_cancel(pane->read);
 }
@@ -384,7 +413,7 @@ gh_buzz_thread_ui_new(GhNip29Room *room, GhConversation *conversation, const gch
   pane->room = g_object_ref(room);
   pane->conversation = g_object_ref(conversation);
   pane->workspace = g_object_ref(workspace);
-  pane->media_scope = g_cancellable_new();
+  pane->pane_scope = g_cancellable_new();
   g_weak_ref_init(&pane->window, window);
   pane->root = g_strdup(root);
   pane->parent = g_strdup(root);
@@ -432,6 +461,12 @@ gh_buzz_thread_ui_new(GhNip29Room *room, GhConversation *conversation, const gch
   gtk_widget_set_margin_start(composer, 12);
   gtk_widget_set_margin_end(composer, 12);
   gtk_widget_set_margin_bottom(composer, 8);
+  pane->typing = plain_label(NULL);
+  gtk_widget_set_name(GTK_WIDGET(pane->typing), "thread_typing");
+  gtk_widget_add_css_class(GTK_WIDGET(pane->typing), "dim-label");
+  gtk_box_append(GTK_BOX(composer), GTK_WIDGET(pane->typing));
+  g_signal_connect_object(workspace, "ephemeral-changed", G_CALLBACK(sync_typing),
+                          dialog, G_CONNECT_SWAPPED);
   pane->target = plain_label("");
   gtk_box_append(GTK_BOX(composer), GTK_WIDGET(pane->target));
   GtkWidget *input = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
@@ -462,7 +497,7 @@ gh_buzz_thread_ui_new(GhNip29Room *room, GhConversation *conversation, const gch
   g_signal_connect_object(pane->load, "clicked", G_CALLBACK(load_clicked), dialog, 0);
   g_signal_connect_object(pane->send, "clicked", G_CALLBACK(send_clicked), dialog, 0);
   g_signal_connect_object(pane->draft, "activate", G_CALLBACK(send_clicked), dialog, 0);
-  g_signal_connect_swapped(pane->draft, "changed", G_CALLBACK(sync_composer), pane);
+  g_signal_connect_object(pane->draft, "changed", G_CALLBACK(draft_changed), dialog, 0);
   g_signal_connect_object(conversation, "items-changed", G_CALLBACK(messages_changed), dialog, 0);
   g_signal_connect_object(room, "notify::buzz-read-only", G_CALLBACK(refresh), dialog, G_CONNECT_SWAPPED);
   g_signal_connect_object(room, "buzz-projection-changed", G_CALLBACK(refresh), dialog, G_CONNECT_SWAPPED);

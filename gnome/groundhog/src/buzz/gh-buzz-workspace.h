@@ -65,6 +65,10 @@ gboolean gh_buzz_workspace_set_sharing(GhBuzzWorkspace *, gboolean presence, gbo
 void gh_buzz_workspace_select_ephemeral(GhBuzzWorkspace *, gboolean selected, gboolean foreground,
                                        const gchar *channel, gboolean writable);
 void gh_buzz_workspace_user_activity(GhBuzzWorkspace *);
+void gh_buzz_workspace_thread_activity(GhBuzzWorkspace *, const gchar *channel,
+                                       const gchar *root, const gchar *parent, GCancellable *scope);
+guint gh_buzz_workspace_thread_typing_count(GhBuzzWorkspace *, const gchar *channel,
+                                            const gchar *root);
 /* Observe ephemeral-changed for snapshot, live updates and local expiry. */
 gboolean gh_buzz_workspace_presence_available(GhBuzzWorkspace *);
 GhBuzzMemberPresence gh_buzz_workspace_member_presence(GhBuzzWorkspace *, const gchar *pubkey);

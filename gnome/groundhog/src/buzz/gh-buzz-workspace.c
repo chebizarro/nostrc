@@ -2150,7 +2150,23 @@ gh_buzz_workspace_select_ephemeral(GhBuzzWorkspace *self, gboolean selected, gbo
 
 void gh_buzz_workspace_user_activity(GhBuzzWorkspace *self)
 {
-  gh_buzz_presence_activity(self->presence);
+  gh_buzz_presence_activity(self->presence, NULL, NULL, NULL);
+}
+
+void
+gh_buzz_workspace_thread_activity(GhBuzzWorkspace *self, const gchar *channel,
+                                  const gchar *root, const gchar *parent, GCancellable *scope)
+{
+  if (root && *root && channel && !g_strcmp0(channel, self->ephemeral_channel))
+    gh_buzz_presence_activity(self->presence, root, parent, scope);
+}
+
+guint
+gh_buzz_workspace_thread_typing_count(GhBuzzWorkspace *self, const gchar *channel,
+                                     const gchar *root)
+{
+  return root && *root && channel && !g_strcmp0(channel, self->ephemeral_channel)
+    ? gh_buzz_presence_typing_count(self->presence, root) : 0;
 }
 
 gboolean gh_buzz_workspace_presence_available(GhBuzzWorkspace *self)
