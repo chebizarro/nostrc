@@ -931,7 +931,7 @@ struct _GhConversationView {
 enum { PROP_0, PROP_CONVERSATION, PROP_COMPACT, PROP_SETTINGS, PROP_RECIPIENT_WITHOUT_INBOX, N_PROPS };
 static GParamSpec *props[N_PROPS];
 
-enum { SIGNAL_RETRY_REQUESTED, SIGNAL_UNLOCK_REQUESTED, SIGNAL_OPEN_URI, SIGNAL_COPY_TEXT,
+enum { SIGNAL_RETRY_REQUESTED, SIGNAL_UNLOCK_REQUESTED, SIGNAL_OPEN_URI, SIGNAL_OPEN_NOSTR_LINK, SIGNAL_COPY_TEXT,
        SIGNAL_PREVIEW_CHANGED, SIGNAL_RENDER_CHANGED, SIGNAL_ACTIONS_CHANGED,
        SIGNAL_PUBLIC_REFERENCE_ACTION, N_SIGNALS };
 static guint signals[N_SIGNALS];
@@ -2262,6 +2262,12 @@ confirmation_body(GhLinkConfirmReasons reasons, gboolean tor, const gchar *open_
 static void
 open_link(GhConversationView *self, const gchar *uri)
 {
+  if (uri && g_str_has_prefix(uri, "nostr:")) {
+    gboolean handled = FALSE;
+    g_signal_emit(self, signals[SIGNAL_OPEN_NOSTR_LINK], 0, uri, &handled);
+    if (handled)
+      return;
+  }
   GhLinkConfirmReasons reasons = GH_LINK_CONFIRM_NONE;
   g_autofree gchar *open_uri = NULL;
   GhLinkAction action = gh_link_policy_classify(uri, &reasons, &open_uri);
@@ -3806,6 +3812,9 @@ gh_conversation_view_class_init(GhConversationViewClass *klass)
     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, GH_TYPE_MESSAGE);
   signals[SIGNAL_UNLOCK_REQUESTED] = g_signal_new("unlock-requested", G_TYPE_FROM_CLASS(klass),
     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
+  signals[SIGNAL_OPEN_NOSTR_LINK] = g_signal_new("open-nostr-link", G_TYPE_FROM_CLASS(klass),
+    G_SIGNAL_RUN_LAST, 0, g_signal_accumulator_true_handled, NULL, NULL,
+    G_TYPE_BOOLEAN, 1, G_TYPE_STRING);
   signals[SIGNAL_OPEN_URI] = g_signal_new_class_handler("open-uri", G_TYPE_FROM_CLASS(klass),
     G_SIGNAL_RUN_LAST, G_CALLBACK(gh_conversation_view_real_open_uri), NULL, NULL, NULL,
     G_TYPE_NONE, 1, G_TYPE_STRING);

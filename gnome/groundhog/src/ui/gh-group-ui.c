@@ -434,18 +434,39 @@ on_joined_open(GhWindow *window, GhNip29Room *room)
 }
 
 static void
+push_join_page(GroupUi *ui, GhNip29Service *service, const gchar *address)
+{
+  GhGroupJoinPage *page = gh_group_join_page_new(service);
+  if (address)
+    gh_group_join_page_set_address(page, address);
+  g_signal_connect_object(page, "open-group", G_CALLBACK(on_joined_open), ui->window,
+                          G_CONNECT_SWAPPED);
+  gh_window_push_flow(ui->window, ADW_NAVIGATION_PAGE(page));
+}
+
+static void
 on_join(GSimpleAction *action, GVariant *parameter, gpointer data)
 {
   GroupUi *ui = data;
   (void)action;
   (void)parameter;
   GhNip29Service *service = current(ui);
-  if (!service)
-    return;
-  GhGroupJoinPage *page = gh_group_join_page_new(service);
-  g_signal_connect_object(page, "open-group", G_CALLBACK(on_joined_open), ui->window,
-                          G_CONNECT_SWAPPED);
-  gh_window_push_flow(ui->window, ADW_NAVIGATION_PAGE(page));
+  if (service)
+    push_join_page(ui, service, NULL);
+}
+
+static gboolean
+on_open_nostr_link(GhConversationView *view, const gchar *uri, GhWindow *window)
+{
+  (void)view;
+  GroupUi *ui = ui_of(window);
+  GhNip29Service *service = ui ? current(ui) : NULL;
+  g_autofree gchar *relay = NULL;
+  g_autofree gchar *group = NULL;
+  if (!service || !gh_group_parse_reference(uri, &relay, &group, NULL, NULL))
+    return FALSE;
+  push_join_page(ui, service, uri);
+  return TRUE;
 }
 
 static void
@@ -560,8 +581,10 @@ gh_group_ui_attach(GhWindow *window, const GhGroupUiConfig *config)
   gh_send_ui_set_delegate(window, &group_delegate, ui);
   GhContentPage *content = gh_window_get_content(window);
   GtkWidget *view = content ? gh_content_page_get_view(content) : NULL;
-  if (GH_IS_CONVERSATION_VIEW(view))
+  if (GH_IS_CONVERSATION_VIEW(view)) {
     g_signal_connect_object(view, "notify::conversation", G_CALLBACK(sync_mention_members),
                             window, G_CONNECT_SWAPPED);
+    g_signal_connect_object(view, "open-nostr-link", G_CALLBACK(on_open_nostr_link), window, 0);
+  }
   sync_service(ui);
 }

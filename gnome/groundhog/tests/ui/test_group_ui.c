@@ -2183,7 +2183,7 @@ test_gui_panels(void)
   g_assert_true(gh_sidebar_page_get_selected(gh_window_get_sidebar(ghw)) == club);
   g_assert_true(focus_in(window, content));
 
-  /* Collapsed, from an open conversation: win.join-group (any entry point)
+  /* Collapsed, from an open conversation: a group link
    * brings the sidebar back with Join Group over New Message; Back returns
    * to New Message, Escape there to the list. */
   gtk_window_set_default_size(window, 360, 600);
@@ -2192,7 +2192,9 @@ test_gui_panels(void)
   g_assert_true(gh_window_open_item(ghw, club));
   drain();
   g_assert_true(adw_navigation_split_view_get_show_content(split));
-  g_action_group_activate_action(G_ACTION_GROUP(window), "join-group", NULL);
+  GtkWidget *view = gh_content_page_get_view(gh_window_get_content(ghw));
+  const gchar *link = "nostr:groups.example.com'pizza?invite=test%2Fcode";
+  g_assert_true(gtk_widget_activate_action(view, "conversation.open-link", "s", link));
   drain();
   g_assert_false(adw_navigation_split_view_get_show_content(split));
   flow = visible_panel(window);
@@ -2201,6 +2203,8 @@ test_gui_panels(void)
   g_assert_true(GH_IS_NEW_MESSAGE_PAGE(adw_navigation_view_get_previous_page(sidebar_nav, flow)));
   gh_test_spin_until(is_mapped, flow);
   g_assert_true(focus_in(window, child_of(flow, GH_TYPE_GROUP_JOIN_PAGE, "address_row")));
+  g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(
+    child_of(flow, GH_TYPE_GROUP_JOIN_PAGE, "address_row"))), ==, link);
   save_png_as(GTK_WIDGET(window), shots, "groundhog-group-contact-panels", "join-narrow");
   g_signal_emit_by_name(child_of(flow, GH_TYPE_GROUP_JOIN_PAGE, "back_button"), "clicked");
   drain();

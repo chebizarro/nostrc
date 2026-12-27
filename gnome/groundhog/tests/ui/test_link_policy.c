@@ -192,6 +192,9 @@ test_confirmation(void)
 static void
 test_nostr_uris(void)
 {
+  assert_links("Join (nostr:groups.example.com'pizza?invite=a%2Fb).",
+               "nostr:groups.example.com'pizza?invite=a%2Fb");
+
   const gchar *npub = "nostr:npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6";
   g_autofree gchar *text = g_strdup_printf("say hi to %s!", npub);
   assert_links(text, npub);
