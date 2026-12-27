@@ -479,6 +479,36 @@ nip29_member_event(const gchar *sk, gint kind, gint64 created_at, const gchar *g
   return event;
 }
 
+/* A member's reply to an earlier event: kind 9 with q and e tags (NIP-29/NIP-C7),
+ * and optionally a previous tag citing an earlier event of the group. */
+static G_GNUC_UNUSED NostrEvent *
+nip29_member_reply(const gchar *sk, gint64 created_at, const gchar *group_id,
+                   const gchar *content, const gchar *reply_to_id,
+                   const gchar *reply_to_pubkey, const gchar *previous_id)
+{
+  NostrEvent *event = nostr_event_new();
+  nostr_event_set_kind(event, 9);
+  nostr_event_set_created_at(event, created_at);
+  nostr_event_set_content(event, content);
+  NostrTags *tags = nostr_tags_new(0);
+  nostr_tags_append(tags, nostr_tag_new("h", group_id, NULL));
+  /* q: the root event being replied to (NIP-C7, used by NIP-29 clients). */
+  if (reply_to_id)
+    nostr_tags_append(tags, nostr_tag_new("q", reply_to_id, NULL));
+  /* e: the event being replied to (NIP-10 marker convention). */
+  if (reply_to_id)
+    nostr_tags_append(tags, nostr_tag_new("e", reply_to_id, "", "reply", NULL));
+  /* p: the author of the replied-to event, for notifications. */
+  if (reply_to_pubkey)
+    nostr_tags_append(tags, nostr_tag_new("p", reply_to_pubkey, NULL));
+  /* previous: the last events the author saw, so the relay can order them. */
+  if (previous_id)
+    nostr_tags_append(tags, nostr_tag_new("previous", previous_id, NULL));
+  nostr_event_set_tags(event, tags);
+  g_assert_cmpint(nostr_event_sign(event, sk), ==, 0);
+  return event;
+}
+
 /* An admin's decision on a pending join: a relay-signed 9000 and 39002. */
 static G_GNUC_UNUSED void
 nip29_admit(Nip29Relay *relay, Nip29TestGroup *group, const gchar *pubkey)

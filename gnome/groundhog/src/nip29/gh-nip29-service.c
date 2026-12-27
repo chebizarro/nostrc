@@ -224,6 +224,7 @@ struct _GhNip29Service {
   gboolean online;
   gulong accounts_handler;
   gulong network_handler;
+  gulong policy_handler;
   GPtrArray *visible;          /* borrowed subset of rooms */
   GPtrArray *rooms;            /* GhNip29Room, oldest first: the GListModel */
   GHashTable *by_key;          /* GhNip29GroupKey (the room's) -> room */
@@ -2768,6 +2769,30 @@ managed_publish_refused(const gchar *url, const gchar *detail, gpointer data)
   g_signal_emit(data, managed_auth_refused, 0, url, detail);
 }
 
+/* §4.3/§4.4: when the account's AUTH state for a relay URL changes (e.g. the
+ * signer becomes available after a prior failure, or the user approves a sign-in
+ * prompt), rebuild the subscription so rooms stuck in AUTH_REQUIRED can recover.
+ * Without this, the user sees only their own messages (local echo) while the
+ * relay subscription stays dead (nostrc-qole). */
+static void
+on_auth_state_changed(GhNip29Service *self, const gchar *url)
+{
+  if (!running(self))
+    return;
+  Relay *relay = g_hash_table_lookup(self->relays, url);
+  if (!relay || relay->managed || !relay->scope)
+    return;
+  /* Only rebuild when at least one room on this relay is stuck. */
+  g_autoptr(GPtrArray) rooms = relay_rooms(relay);
+  for (guint i = 0; i < rooms->len; i++) {
+    GhNip29Room *room = g_ptr_array_index(rooms, i);
+    if (room->read == GH_NIP29_READ_AUTH_REQUIRED) {
+      relay_resubscribe(relay);
+      return;
+    }
+  }
+}
+
 GhNip29Service *
 gh_nip29_service_new(const GhNip29ServiceConfig *config, GError **error)
 {
@@ -2837,6 +2862,8 @@ gh_nip29_service_new(const GhNip29ServiceConfig *config, GError **error)
                                             G_CALLBACK(on_accounts_changed), self);
   self->network_handler = g_signal_connect(self->network, "network-changed",
                                            G_CALLBACK(on_network_changed), self);
+  self->policy_handler = g_signal_connect_swapped(self->policy, "account-state-changed",
+                                                  G_CALLBACK(on_auth_state_changed), self);
   update_activity(self);
   return g_steal_pointer(&self);
 }
@@ -5009,6 +5036,8 @@ gh_nip29_service_dispose(GObject *object)
     g_clear_signal_handler(&self->accounts_handler, self->accounts);
   if (self->network_handler)
     g_clear_signal_handler(&self->network_handler, self->network);
+  if (self->policy_handler)
+    g_clear_signal_handler(&self->policy_handler, self->policy);
   if (self->relays)
     g_hash_table_remove_all(self->relays); /* cancels every REQ and key fetch */
   for (guint i = 0; self->rooms && i < self->rooms->len; i++) {
