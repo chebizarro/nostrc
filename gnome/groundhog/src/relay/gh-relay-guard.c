@@ -302,6 +302,7 @@ gh_relay_guard_install(GSettings *settings)
   gh_relay_scope_set_default_transport(settings ? &gh_relay_guard_transport : NULL,
                                        settings ? &gh_relay_guard_auth_transport : NULL, NULL);
   gh_relay_scope_set_default_write_transport(settings ? &gh_relay_guard_write_transport : NULL);
+  gh_relay_scope_set_default_sub_transport(settings ? &gh_relay_guard_sub_transport : NULL);
   gh_relay_publish_set_default_transport(settings ? &gh_relay_guard_publish_transport : NULL,
                                          settings ? &gh_relay_guard_publish_auth_transport : NULL,
                                          NULL);
@@ -388,6 +389,30 @@ guard_scope_send_event(gpointer data, const gchar *json, gpointer transport_data
   return gh_relay_gnostr_write_transport.send_event(handle->inner, json, NULL, error);
 }
 
+/* Older pages on the direct connection; only the GNostrRelay one has them. */
+static gboolean
+guard_scope_open_sub(gpointer data, guint sub, const NostrFilters *filters,
+                     gpointer transport_data, GError **error)
+{
+  (void)transport_data;
+  GuardHandle *handle = data;
+  if (!policy_allowed(handle, error)) return FALSE;
+  if (!handle->inner || handle->direct != &gh_relay_gnostr_transport) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED, "relay not connected");
+    return FALSE;
+  }
+  return gh_relay_gnostr_sub_transport.open_sub(handle->inner, sub, filters, NULL, error);
+}
+
+static void
+guard_scope_close_sub(gpointer data, guint sub, gpointer transport_data)
+{
+  (void)transport_data;
+  GuardHandle *handle = data;
+  if (handle->inner && handle->direct == &gh_relay_gnostr_transport)
+    gh_relay_gnostr_sub_transport.close_sub(handle->inner, sub, NULL);
+}
+
 static void
 guard_scope_resubscribe(gpointer data, gpointer transport_data)
 {
@@ -467,3 +492,5 @@ const GhRelayPublishAuthTransport gh_relay_guard_publish_auth_transport = {
   guard_publish_send_auth, guard_publish_resend
 };
 const GhRelayWriteTransport gh_relay_guard_write_transport = { guard_scope_send_event };
+const GhRelaySubTransport gh_relay_guard_sub_transport = { guard_scope_open_sub,
+                                                           guard_scope_close_sub };

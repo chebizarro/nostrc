@@ -10,6 +10,8 @@
 #define GH_SEEN_LIMIT 4096
 /* The session key of an endpoint's live REQ (one per connection). */
 #define GH_SCOPE_REQ_KEY "req"
+/* The session key prefix of an older page's REQ: "page:<sub>". */
+#define GH_SCOPE_PAGE_KEY "page:"
 #ifdef GH_RELAY_TEST_HOOKS
 static guint test_seen_limit = GH_SEEN_LIMIT;
 
@@ -62,7 +64,26 @@ typedef struct {
   gboolean page_failed;
   gboolean incomplete;         /* older events of this round could not be fetched */
   guint settle_source;         /* idle judging an answer */
+  /* Callers' older pages on this connection (nostrc-qp24.4.11): sub ->
+   * GhRelayPage, borrowed; a page removes itself when it ends. */
+  GHashTable *page_subs;
 } GhEndpoint;
+
+/* An older page's REQ on an endpoint's connection (gh_relay_scope_open_page()). */
+struct _GhRelayPage {
+  gint refs;
+  GhRelayScope *scope;         /* strong: a page keeps its scope alive */
+  GhEndpoint *endpoint;        /* NULL once ended or closed */
+  guint sub;                   /* the scope's serial; never reused */
+  guint64 connection;          /* the session's connection generation it was sent on */
+  NostrFilters *filters;
+  GhRelayPageFunc callback;
+  gpointer user_data;
+  GHashTable *seen;            /* event ids this page delivered */
+  gboolean eose;
+  gboolean ended;              /* CLOSED, ERROR or DISCONNECTED: no more frames */
+  gboolean closed;             /* gh_relay_page_close(): no more callbacks */
+};
 
 struct _GhRelayScope {
   gboolean live_only;
@@ -73,6 +94,7 @@ struct _GhRelayScope {
   GhRelayTransport transport;
   GhRelayAuthTransport auth_transport;
   GhRelayWriteTransport write_transport;
+  GhRelaySubTransport sub_transport;
   gpointer transport_data;
   GhRelayScopeFunc callback;
   gpointer user_data;
@@ -88,6 +110,7 @@ struct _GhRelayScope {
   guint page_limit;
   guint max_pages;
   gboolean *pageable;          /* per filter: no limit of its own */
+  guint next_sub;              /* the last older page's sub serial */
 };
 
 /* gh_relay_scope_new()'s transport (gh_relay_scope_set_default_transport()). */
@@ -99,6 +122,8 @@ static gboolean default_set;
 static GhRelayWriteTransport default_write;
 static GhEndpoint *active_endpoint(GhRelayScope *scope, const gchar *url);
 static gboolean default_write_set;
+static GhRelaySubTransport default_sub;
+static gboolean default_sub_set;
 
 /* Forgets the connection's NIP-42 state and drops a pending AUTH; a held
  * CLOSED is superseded by whatever ended the connection. */
@@ -155,10 +180,52 @@ reset_paging(GhEndpoint *endpoint)
   }
 }
 
+/* Takes @page off its endpoint: frames for its sub are dropped from now on.
+ * @close_sub: also end its REQ in the transport (not for a connection that
+ * is gone, nor a handle about to close). */
+static void
+page_detach(GhRelayPage *page, gboolean close_sub)
+{
+  GhEndpoint *endpoint = page->endpoint;
+  if (!endpoint)
+    return;
+  page->endpoint = NULL;
+  g_hash_table_remove(endpoint->page_subs, GUINT_TO_POINTER(page->sub));
+  GhRelayScope *scope = endpoint->scope;
+  if (close_sub && endpoint->opened && !scope->cancelled)
+    scope->sub_transport.close_sub(endpoint->handle, page->sub, scope->transport_data);
+}
+
+static void
+end_page(GhRelayPage *page, gboolean close_sub)
+{
+  page->ended = TRUE;
+  page_detach(page, close_sub);
+}
+
+/* Ends every page of @endpoint without a callback (cancel, teardown). */
+static void
+drop_pages(GhEndpoint *endpoint)
+{
+  if (!endpoint->page_subs)
+    return;
+  GHashTableIter iter;
+  gpointer value;
+  g_hash_table_iter_init(&iter, endpoint->page_subs);
+  while (g_hash_table_iter_next(&iter, NULL, &value)) {
+    GhRelayPage *page = value;
+    page->endpoint = NULL;
+    page->ended = TRUE;
+    g_hash_table_iter_remove(&iter);
+  }
+}
+
 static void
 endpoint_free(gpointer data)
 {
   GhEndpoint *endpoint = data;
+  drop_pages(endpoint);
+  g_clear_pointer(&endpoint->page_subs, g_hash_table_unref);
   stop_recovery(endpoint);
   reset_paging(endpoint);
   g_clear_pointer(&endpoint->attempt, gh_relay_auth_attempt_drop);
@@ -186,6 +253,7 @@ gh_relay_scope_new_with_transport(guint64 generation, NostrFilters *filters,
 {
   g_return_val_if_fail(filters != NULL, NULL);
   g_return_val_if_fail(transport && transport->open && transport->close, NULL);
+
   GhRelayScope *scope = g_new0(GhRelayScope, 1);
   scope->refs = 1;
   scope->generation = generation;
@@ -215,6 +283,8 @@ gh_relay_scope_set_default_transport(const GhRelayTransport *transport,
   memset(&default_auth, 0, sizeof default_auth);
   memset(&default_write, 0, sizeof default_write);
   default_write_set = FALSE;
+  memset(&default_sub, 0, sizeof default_sub);
+  default_sub_set = FALSE;
   default_data = NULL;
   if (transport) {
     default_transport = *transport;
@@ -232,6 +302,7 @@ gh_relay_scope_new(guint64 generation, NostrFilters *filters,
   GhRelayTransport transport = gh_relay_gnostr_transport;
   GhRelayAuthTransport auth = gh_relay_gnostr_auth_transport;
   GhRelayWriteTransport write = gh_relay_gnostr_write_transport;
+  GhRelaySubTransport sub = gh_relay_gnostr_sub_transport;
   gpointer data = NULL;
   g_mutex_lock(&default_lock);
   if (default_set) {
@@ -242,15 +313,43 @@ gh_relay_scope_new(guint64 generation, NostrFilters *filters,
       write = default_write;
     else
       memset(&write, 0, sizeof write);
+    if (default_sub_set)
+      sub = default_sub;
+    else
+      memset(&sub, 0, sizeof sub);
   }
   g_mutex_unlock(&default_lock);
   GhRelayScope *scope = gh_relay_scope_new_with_transport(generation, filters, &transport,
                                                           data, callback, user_data);
   if (scope && auth.send_auth)
     scope->auth_transport = auth;
-  if (scope)
+  if (scope) {
     scope->write_transport = write;
+    scope->sub_transport = sub;
+  }
   return scope;
+}
+
+void
+gh_relay_scope_set_default_sub_transport(const GhRelaySubTransport *sub)
+{
+  g_return_if_fail(!sub || (sub->open_sub && sub->close_sub));
+  g_mutex_lock(&default_lock);
+  memset(&default_sub, 0, sizeof default_sub);
+  default_sub_set = sub != NULL;
+  if (sub)
+    default_sub = *sub;
+  g_mutex_unlock(&default_lock);
+}
+
+void
+gh_relay_scope_set_sub_transport(GhRelayScope *scope, const GhRelaySubTransport *sub)
+{
+  g_return_if_fail(scope != NULL);
+  g_return_if_fail(!sub || (sub->open_sub && sub->close_sub));
+  memset(&scope->sub_transport, 0, sizeof scope->sub_transport);
+  if (sub)
+    scope->sub_transport = *sub;
 }
 
 void
@@ -361,6 +460,7 @@ gh_relay_scope_cancel(GhRelayScope *scope)
     GhEndpoint *endpoint = value;
     stop_recovery(endpoint);
     reset_paging(endpoint);
+    drop_pages(endpoint);
     reset_auth(endpoint); /* the revoked generation signs nothing more */
     if (endpoint->opened) {
       endpoint->opened = FALSE;
@@ -614,6 +714,22 @@ gh_relay_scope_set_live_only(GhRelayScope *scope)
   scope->live_only = TRUE;
 }
 
+/* The signed NIP-01 event of @event_json with its id in @id, or NULL. A
+ * GNostr subscription's events had their signature checked by libnostr. */
+static NostrEvent *
+verified_event(const gchar *event_json, gboolean signature_verified, char id[65])
+{
+  NostrEvent *event = event_json ? nostr_event_new() : NULL;
+  if (!event)
+    return NULL;
+  if (nostr_event_deserialize_signed(event, event_json, NULL) == NOSTR_EVENT_VALIDATION_OK &&
+      (signature_verified ? nostr_event_validate_id(event, id)
+                          : nostr_event_validate(event, id)) == NOSTR_EVENT_VALIDATION_OK)
+    return event;
+  nostr_event_free(event);
+  return NULL;
+}
+
 static void
 scope_event(GhRelayScope *scope, const gchar *url, const gchar *event_json,
             gboolean signature_verified)
@@ -622,24 +738,18 @@ scope_event(GhRelayScope *scope, const gchar *url, const gchar *event_json,
   if (!endpoint || !event_json || (scope->require_authenticated && !endpoint_authenticated(endpoint)) ||
       (scope->live_only && (!endpoint->eose || endpoint->req_closed)))
     return;
-  NostrEvent *event = nostr_event_new();
+  char id[65];
+  NostrEvent *event = verified_event(event_json, signature_verified, id);
   if (!event)
     return;
-  char id[65];
-  gboolean valid = nostr_event_deserialize_signed(event, event_json, NULL) ==
-                     NOSTR_EVENT_VALIDATION_OK &&
-                   (signature_verified ? nostr_event_validate_id(event, id)
-                                       : nostr_event_validate(event, id)) ==
-                     NOSTR_EVENT_VALIDATION_OK;
   /* The live REQ's stored answer, counted before deduplication: another
    * relay's copy does not make this relay's answer shorter. */
-  if (valid && scope->pageable && !endpoint->live_eose)
+  if (scope->pageable && !endpoint->live_eose)
     count_answer(scope, endpoint, event, scope->filters, NULL);
   nostr_event_free(event);
   /* Stored: the live REQ's answer before its own EOSE; after it, live
    * traffic, even while the URL's older pages are still coming (iihf). */
-  if (valid)
-    deliver_event(scope, endpoint, event_json, id, !endpoint->live_eose && !endpoint->eose);
+  deliver_event(scope, endpoint, event_json, id, !endpoint->live_eose && !endpoint->eose);
 }
 
 void
@@ -907,6 +1017,264 @@ gh_relay_scope_eose(GhRelayScope *scope, const gchar *url)
   emit_update(scope, &update);
 }
 
+/* ---- older pages on the live connection (nostrc-qp24.4.11) ---------------- */
+
+static GhRelayPage *
+page_ref(GhRelayPage *page)
+{
+  g_atomic_int_inc(&page->refs);
+  return page;
+}
+
+static void
+page_unref(GhRelayPage *page)
+{
+  if (!g_atomic_int_dec_and_test(&page->refs))
+    return;
+  page_detach(page, FALSE);
+  nostr_filters_free(page->filters);
+  g_hash_table_unref(page->seen);
+  gh_relay_scope_unref(page->scope);
+  g_free(page);
+}
+
+static void
+emit_page(GhRelayPage *page, const GhRelayUpdate *update)
+{
+  if (page->closed || page->scope->cancelled)
+    return;
+  page_ref(page);
+  page->callback(page, update, page->user_data);
+  page_unref(page);
+}
+
+static gchar *
+page_key(guint sub)
+{
+  return g_strdup_printf(GH_SCOPE_PAGE_KEY "%u", sub);
+}
+
+static guint
+page_key_sub(const gchar *key)
+{
+  if (!key || !g_str_has_prefix(key, GH_SCOPE_PAGE_KEY))
+    return 0;
+  guint64 sub = 0;
+  if (!g_ascii_string_to_unsigned(key + strlen(GH_SCOPE_PAGE_KEY), 10, 1, G_MAXUINT, &sub, NULL))
+    return 0;
+  return (guint)sub;
+}
+
+/* The page @sub of url's current connection that still takes frames. A frame
+ * of an earlier connection, or of a page that has ended, never reaches one:
+ * subs are never reused, and a page belongs to the connection it was sent on. */
+static GhRelayPage *
+active_page(GhRelayScope *scope, const gchar *url, guint sub, GhEndpoint **endpoint_out)
+{
+  GhEndpoint *endpoint = active_endpoint(scope, url);
+  GhRelayPage *page = endpoint && endpoint->page_subs
+    ? g_hash_table_lookup(endpoint->page_subs, GUINT_TO_POINTER(sub)) : NULL;
+  if (!page || page->ended || page->closed ||
+      page->connection != nostr_auth_session_get_connection_generation(endpoint->session))
+    return NULL;
+  *endpoint_out = endpoint;
+  return page;
+}
+
+GhRelayPage *
+gh_relay_scope_open_page(GhRelayScope *scope, const gchar *url, NostrFilters *filters,
+                         GhRelayPageFunc callback, gpointer user_data, GError **error)
+{
+  g_return_val_if_fail(scope != NULL && filters != NULL && callback != NULL, NULL);
+  GhEndpoint *endpoint = active_endpoint(scope, url);
+  if (!scope->sub_transport.open_sub || !scope->sub_transport.close_sub) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                        "this relay transport cannot add a REQ to a connection");
+  } else if (!endpoint) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                        "relay URL is not open in this scope");
+  } else if (endpoint->page_subs && g_hash_table_size(endpoint->page_subs) >= GH_RELAY_PAGES_PER_URL) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_BUSY,
+                        "too many older pages open on this relay");
+  } else {
+    GhRelayPage *page = g_new0(GhRelayPage, 1);
+    page->refs = 1;
+    page->scope = gh_relay_scope_ref(scope);
+    if (++scope->next_sub == 0)
+      ++scope->next_sub;
+    page->sub = scope->next_sub;
+    page->connection = nostr_auth_session_get_connection_generation(endpoint->session);
+    page->filters = filters;
+    page->callback = callback;
+    page->user_data = user_data;
+    page->seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    if (!endpoint->page_subs)
+      endpoint->page_subs = g_hash_table_new(g_direct_hash, g_direct_equal);
+    g_hash_table_insert(endpoint->page_subs, GUINT_TO_POINTER(page->sub), page);
+    page->endpoint = endpoint;
+    if (scope->sub_transport.open_sub(endpoint->handle, page->sub, filters,
+                                  scope->transport_data, error))
+      return page;
+    page->ended = TRUE;
+    page->closed = TRUE;
+    page_unref(page);   /* detaches without a CLOSE: nothing was sent */
+    return NULL;
+  }
+  nostr_filters_free(filters);
+  return NULL;
+}
+
+void
+gh_relay_page_close(GhRelayPage *page)
+{
+  if (!page)
+    return;
+  g_return_if_fail(!page->closed);
+  page->closed = TRUE;
+  page_detach(page, TRUE);
+  page_unref(page);
+}
+
+/* The connection is gone: every page on it is over (never re-issued). */
+static void
+end_pages(GhEndpoint *endpoint)
+{
+  if (!endpoint->page_subs || g_hash_table_size(endpoint->page_subs) == 0)
+    return;
+  GPtrArray *pages = g_ptr_array_new_with_free_func((GDestroyNotify)page_unref);
+  GHashTableIter iter;
+  gpointer value;
+  g_hash_table_iter_init(&iter, endpoint->page_subs);
+  while (g_hash_table_iter_next(&iter, NULL, &value))
+    g_ptr_array_add(pages, page_ref(value));
+  for (guint i = 0; i < pages->len; i++) {
+    GhRelayPage *page = g_ptr_array_index(pages, i);
+    if (page->endpoint != endpoint)
+      continue;   /* closed by an earlier page's callback */
+    end_page(page, FALSE);
+    GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_DISCONNECTED, .url = endpoint->url };
+    emit_page(page, &update);
+  }
+  g_ptr_array_unref(pages);
+}
+
+static void
+sub_event(GhRelayScope *scope, const gchar *url, guint sub, const gchar *event_json,
+          gboolean signature_verified)
+{
+  GhEndpoint *endpoint = NULL;
+  GhRelayPage *page = active_page(scope, url, sub, &endpoint);
+  if (!page || (scope->require_authenticated && !endpoint_authenticated(endpoint)))
+    return;
+  char id[65];
+  NostrEvent *event = verified_event(event_json, signature_verified, id);
+  if (!event)
+    return;
+  nostr_event_free(event);
+  /* Once per page: the page's own answer, whatever the live REQ had. */
+  if (g_hash_table_contains(page->seen, id))
+    return;
+  if (g_hash_table_size(page->seen) < SCOPE_SEEN_LIMIT)
+    g_hash_table_add(page->seen, g_strdup(id));
+  GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_EVENT, .url = endpoint->url,
+                           .event_json = event_json, .event_id = id,
+                           .backfill = TRUE, .stored = TRUE,
+                           .authenticated = endpoint_authenticated(endpoint) };
+  emit_page(page, &update);
+}
+
+void
+gh_relay_scope_sub_event(GhRelayScope *scope, const gchar *url, guint sub,
+                         const gchar *event_json)
+{
+  sub_event(scope, url, sub, event_json, FALSE);
+}
+
+void
+gh_relay_scope_sub_event_from_gnostr(GhRelayScope *scope, const gchar *url, guint sub,
+                                     const gchar *event_json)
+{
+  sub_event(scope, url, sub, event_json, TRUE);
+}
+
+void
+gh_relay_scope_sub_eose(GhRelayScope *scope, const gchar *url, guint sub)
+{
+  GhEndpoint *endpoint = NULL;
+  GhRelayPage *page = active_page(scope, url, sub, &endpoint);
+  if (!page || page->eose)
+    return;
+  page->eose = TRUE;
+  GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_EOSE, .url = endpoint->url,
+                           .authenticated = endpoint_authenticated(endpoint) };
+  emit_page(page, &update);
+}
+
+static void start_auth(GhRelayScope *scope, GhEndpoint *endpoint, guint64 attempt);
+
+void
+gh_relay_scope_sub_closed(GhRelayScope *scope, const gchar *url, guint sub,
+                          const gchar *reason)
+{
+  GhEndpoint *endpoint = NULL;
+  GhRelayPage *page = active_page(scope, url, sub, &endpoint);
+  if (!page)
+    return;
+  gh_relay_scope_ref(scope);
+  page_ref(page);
+  /* An auth-required CLOSED is held by the URL's session like the live
+   * REQ's, keyed by the page: one AUTH answers both. */
+  g_autofree gchar *key = page_key(sub);
+  guint64 attempt = 0;
+  NostrAuthRefusal refusal = nostr_auth_session_refused(endpoint->session, 0, key, reason,
+                                                        &attempt);
+  if (refusal == NOSTR_AUTH_REFUSAL_HELD) {
+    start_auth(scope, endpoint, attempt);
+  } else {
+    gboolean pending = refusal == NOSTR_AUTH_REFUSAL_REPORT_RETRY_PENDING;
+    GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_CLOSED, .url = endpoint->url,
+                             .detail = reason, .auth_retry_pending = pending };
+    if (!pending)
+      end_page(page, TRUE);
+    emit_page(page, &update);
+  }
+  page_unref(page);
+  gh_relay_scope_unref(scope);
+}
+
+/* The session resolved a page's held CLOSED: re-issue it once on this
+ * connection after an accepted AUTH, otherwise report the refusal. */
+static void
+page_resolved(GhRelayScope *scope, GhEndpoint *endpoint, const NostrAuthResolution *resolution)
+{
+  guint sub = page_key_sub(resolution->key);
+  GhRelayPage *page = sub && endpoint->page_subs
+    ? g_hash_table_lookup(endpoint->page_subs, GUINT_TO_POINTER(sub)) : NULL;
+  if (!page || page->ended || page->closed)
+    return;   /* closed by its caller meanwhile */
+  page_ref(page);
+  if (resolution->action == NOSTR_AUTH_HOLD_RETRY) {
+    g_autoptr(GError) error = NULL;
+    page->eose = FALSE;
+    if (!endpoint->opened ||
+        !scope->sub_transport.open_sub(endpoint->handle, sub, page->filters,
+                                   scope->transport_data, &error)) {
+      end_page(page, FALSE);
+      GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_ERROR, .url = endpoint->url,
+                               .detail = error ? error->message : "older page not re-issued" };
+      emit_page(page, &update);
+    }
+  } else {
+    end_page(page, TRUE);
+    if (resolution->reason) {   /* NULL: reported already, before the challenge */
+      GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_CLOSED, .url = endpoint->url,
+                               .detail = resolution->reason };
+      emit_page(page, &update);
+    }
+  }
+  page_unref(page);
+}
+
 static gboolean
 auth_enabled(const GhRelayScope *scope, const GhEndpoint *endpoint)
 {
@@ -947,7 +1315,9 @@ drain_auth(GhRelayScope *scope, GhEndpoint *endpoint)
   gh_relay_scope_ref(scope); /* keeps the endpoint alive across callbacks */
   NostrAuthResolution resolution;
   while (!scope->cancelled && nostr_auth_session_pop_resolution(endpoint->session, &resolution)) {
-    if (resolution.action == NOSTR_AUTH_HOLD_RETRY) {
+    if (g_strcmp0(resolution.key, GH_SCOPE_REQ_KEY) != 0) {
+      page_resolved(scope, endpoint, &resolution);
+    } else if (resolution.action == NOSTR_AUTH_HOLD_RETRY) {
       endpoint->eose = FALSE;
       endpoint->req_closed = FALSE;
       reset_paging(endpoint);
@@ -1117,7 +1487,10 @@ gh_relay_scope_notice(GhRelayScope *scope, const gchar *url,
     reset_paging(endpoint);           /* the next REQ's answer starts a new round */
   }
   gh_relay_scope_ref(scope);
-  gboolean consumed = auth_notice(scope, endpoint, notice, event_id, accepted, detail);
+  if (notice == GH_RELAY_NOTICE_DISCONNECTED)
+    end_pages(endpoint);              /* before the session forgets the connection */
+  gboolean consumed = !scope->cancelled &&
+                      auth_notice(scope, endpoint, notice, event_id, accepted, detail);
   if ((!consumed || (scope->live_only && notice == GH_RELAY_NOTICE_CLOSED)) &&
       !scope->cancelled) {
     GhRelayUpdate update = { .notice = notice, .url = url,

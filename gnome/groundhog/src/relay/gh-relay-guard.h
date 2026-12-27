@@ -54,6 +54,7 @@ void gh_relay_guard_install(GSettings *settings);
 extern const GhRelayTransport gh_relay_guard_transport;
 extern const GhRelayAuthTransport gh_relay_guard_auth_transport;
 extern const GhRelayWriteTransport gh_relay_guard_write_transport;
+extern const GhRelaySubTransport gh_relay_guard_sub_transport;
 extern const GhRelayPublishTransport gh_relay_guard_publish_transport;
 extern const GhRelayPublishAuthTransport gh_relay_guard_publish_auth_transport;
 
