@@ -102,6 +102,15 @@ G_DECLARE_FINAL_TYPE(GhContactDirectory, gh_contact_directory, GH, CONTACT_DIREC
 
 GhContactDirectory *gh_contact_directory_new(const GhContactDirectoryConfig *config);
 
+#define GH_DIRECTORY_SEARCH_MAX_BYTES 128
+#define GH_DIRECTORY_SEARCH_MAX_RELAYS 16
+/* Explicitly chosen NIP-50 lookup. Only the supplied, still configured
+ * destinations are used. Result: GHashTable of pubkey -> nullable display
+ * name, transfer full via g_task_propagate_pointer(); never stored. */
+void gh_contact_directory_search_async(GhContactDirectory *self, const gchar *query,
+                                      const gchar *const *destinations, GCancellable *cancel,
+                                      GAsyncReadyCallback callback, gpointer data);
+
 /* The conversation model whose accepted NIP-17 rooms define the accepted
  * contacts (NULL: none). Borrowed with a reference. */
 void gh_contact_directory_set_conversations(GhContactDirectory *self,

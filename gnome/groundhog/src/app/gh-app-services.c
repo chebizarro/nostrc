@@ -2518,6 +2518,15 @@ directory_picture_uri(const gchar *pubkey, gpointer data)
   return gh_contact_directory_dup_picture_uri(GH_CONTACT_DIRECTORY(data), pubkey);
 }
 
+static void
+directory_search_relays(GhInboxResolver *inboxes, const gchar *query,
+                        const gchar *const *destinations, GCancellable *cancel,
+                        GAsyncReadyCallback callback, gpointer data)
+{
+  gh_contact_directory_search_async(GH_CONTACT_DIRECTORY(inboxes), query, destinations, cancel,
+                                    callback, data);
+}
+
 static const gchar *
 directory_display_name(gpointer data, const gchar *pubkey)
 {
@@ -3017,6 +3026,7 @@ gh_app_services_attach_window(GhAppServices *self, GhWindow *window)
     gh_picture_cache_set_uri_source(gh_conversation_list_get_picture_cache(window),
                                    directory_picture_uri, G_OBJECT(directory));
     new_message.inboxes = GH_INBOX_RESOLVER(directory);
+    new_message.search_relays = directory_search_relays;
     new_message.display_name = directory_display_name;
     new_message.claimed_nip05 = directory_claimed_nip05;
     new_message.names_data = directory;

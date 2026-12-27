@@ -12,6 +12,8 @@
 #define KIND_PROFILE        0
 #define KIND_RELAY_LIST     10002   /* NIP-65 */
 #define MAX_CONTACT_WRITES  4
+#define SEARCH_LIMIT        20
+#define SEARCH_EVENT_BUDGET 320
 #define KIND_DM_INBOX       10050   /* NIP-17 */
 #define FRESH_S             (24 * 3600)             /* S2 */
 #define RUN_MIN_S           (2 * 60)                /* S1: first run, next runs */
@@ -76,6 +78,9 @@ struct _Fetch {
   GPtrArray *authors;          /* lowercase hex */
   Lookup kinds;                /* what the REQ asks for */
   gboolean asks_relay_list;
+  GTask *search_task;          /* explicit NIP-50 search, never persisted */
+  GHashTable *search_profiles; /* pubkey -> temporary Contact */
+  GSource *search_cancel;
   GhRelayScope *scope;
   GHashTable *sources;         /* url -> SOURCE_* */
   guint deadline;              /* GhClock id */
@@ -859,6 +864,7 @@ fetch_free(Fetch *fetch)
 {
   GhContactDirectory *self = fetch->owner;
   destroy_source(&fetch->completion);
+  destroy_source(&fetch->search_cancel);
   if (fetch->deadline)
     gh_clock_source_remove(self->clock, fetch->deadline);
   if (fetch->scope) {
@@ -877,6 +883,8 @@ fetch_free(Fetch *fetch)
   g_hash_table_unref(fetch->admitted);
   g_hash_table_unref(fetch->inbox_changed);
   g_hash_table_unref(fetch->profile_changed);
+  g_clear_pointer(&fetch->search_profiles, g_hash_table_unref);
+  g_clear_object(&fetch->search_task);
   g_free(fetch);
 }
 
@@ -884,6 +892,9 @@ fetch_free(Fetch *fetch)
 static void
 fetch_abort(Fetch *fetch)
 {
+  if (fetch->search_task)
+    g_task_return_new_error(fetch->search_task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                            "Relay search cancelled or the account changed");
   while (fetch->waiters->len) {
     Waiter *waiter = g_ptr_array_steal_index(fetch->waiters, 0);
     waiter_finish(waiter, NULL);
@@ -935,6 +946,25 @@ fetch_complete(gpointer data)
   }
   guint sources, answered, failed;
   fetch_counts(fetch, &sources, &answered, &failed);
+  if (fetch->search_task) {
+    GHashTable *names = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    GHashTableIter iter;
+    gpointer value;
+    g_hash_table_iter_init(&iter, fetch->search_profiles);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+      Contact *contact = value;
+      g_hash_table_insert(names, g_strdup(contact->pubkey), g_strdup(contact->name));
+    }
+    if (answered || g_hash_table_size(names))
+      g_task_return_pointer(fetch->search_task, names, (GDestroyNotify)g_hash_table_unref);
+    else {
+      g_hash_table_unref(names);
+      g_task_return_new_error(fetch->search_task, G_IO_ERROR, G_IO_ERROR_HOST_UNREACHABLE,
+                              "No discovery relay answered the search");
+    }
+    fetch_free(fetch);
+    return G_SOURCE_REMOVE;
+  }
   gint64 now = now_s(self);
   for (guint i = 0; answered && i < fetch->authors->len; i++) {
     Contact *contact = g_hash_table_lookup(self->contacts, g_ptr_array_index(fetch->authors, i));
@@ -1021,7 +1051,12 @@ fetch_has_author(Fetch *fetch, const gchar *pubkey)
 static void
 fetch_admit(Fetch *fetch, const GhRelayUpdate *update)
 {
-  if (++fetch->events > MAX_EVENTS_PER_AUTHOR * fetch->authors->len)
+  guint budget = fetch->search_task ? SEARCH_EVENT_BUDGET : MAX_EVENTS_PER_AUTHOR * fetch->authors->len;
+  if (fetch->events >= budget)
+    return;
+  fetch->events++;
+  if (fetch->search_task && g_task_get_cancellable(fetch->search_task) &&
+      g_cancellable_is_cancelled(g_task_get_cancellable(fetch->search_task)))
     return;
   gchar id[65] = { 0 };
   NostrEvent *event = verified_event(update->event_json, id);
@@ -1030,6 +1065,22 @@ fetch_admit(Fetch *fetch, const GhRelayUpdate *update)
   g_autofree gchar *pubkey = g_ascii_strdown(nostr_event_get_pubkey(event) ?
                                              nostr_event_get_pubkey(event) : "", -1);
   int kind = nostr_event_get_kind(event);
+  if (fetch->search_task) {
+    Contact *profile = g_hash_table_lookup(fetch->search_profiles, pubkey);
+    if (kind == KIND_PROFILE && hex64(pubkey) &&
+        nostr_event_get_created_at(event) <= now_s(fetch->owner) + FUTURE_SKEW_S &&
+        g_strcmp0(pubkey, fetch->owner->account) != 0 &&
+        (profile || g_hash_table_size(fetch->search_profiles) < SEARCH_LIMIT)) {
+      if (!profile) {
+        profile = g_new0(Contact, 1);
+        profile->pubkey = g_strdup(pubkey);
+        g_hash_table_insert(fetch->search_profiles, profile->pubkey, profile);
+      }
+      contact_offer(fetch->owner, profile, event, update->event_json, id, NULL);
+    }
+    nostr_event_free(event);
+    return;
+  }
   Contact *contact = fetch_has_author(fetch, pubkey)
     ? g_hash_table_lookup(fetch->owner->contacts, pubkey) : NULL;
   /* Someone else's event, another kind, or a kind 0 nobody may ask for. */
@@ -1053,7 +1104,8 @@ on_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
   guint status = GPOINTER_TO_UINT(g_hash_table_lookup(fetch->sources, update->url));
   switch (update->notice) {
   case GH_RELAY_NOTICE_EVENT:
-    fetch_admit(fetch, update);
+    if (!fetch->search_task || status == SOURCE_PENDING)
+      fetch_admit(fetch, update);
     return;
   case GH_RELAY_NOTICE_EOSE:
     if (status == SOURCE_PENDING)
@@ -1089,7 +1141,7 @@ on_deadline(gpointer data)
 }
 
 static NostrFilters *
-lookup_filters(GPtrArray *authors, Lookup kinds, gboolean asks_relay_list)
+lookup_filters(GPtrArray *authors, Lookup kinds, gboolean asks_relay_list, const gchar *search)
 {
   NostrFilters *filters = nostr_filters_new();
   NostrFilter *filter = nostr_filter_new();
@@ -1109,7 +1161,11 @@ lookup_filters(GPtrArray *authors, Lookup kinds, gboolean asks_relay_list)
     nostr_filter_set_kinds(filter, profile_only, G_N_ELEMENTS(profile_only));
   else
     nostr_filter_set_kinds(filter, inbox_only, G_N_ELEMENTS(inbox_only));
-  nostr_filter_set_authors(filter, (const char *const *)authors->pdata, authors->len);
+  if (search) {
+    nostr_filter_set_search(filter, search);
+    nostr_filter_set_limit(filter, SEARCH_LIMIT);
+  } else
+    nostr_filter_set_authors(filter, (const char *const *)authors->pdata, authors->len);
   gboolean added = nostr_filters_add(filters, filter);
   nostr_filter_free(filter); /* contents moved into the vector */
   if (!added) {
@@ -1141,6 +1197,9 @@ same_relay_host(const gchar *url, const gchar *const *list)
   return FALSE;
 }
 
+static Fetch *fetch_start(GhContactDirectory *self, GPtrArray *authors, Lookup kinds,
+                          gboolean asks_relay_list, GPtrArray *urls, const gchar *query, GTask *task);
+
 /* Discovery is always permitted by configuration. Extra destinations are
  * allowed only for a single accepted contact's background refresh. */
 static Fetch *
@@ -1167,7 +1226,22 @@ fetch_new(GhContactDirectory *self, GPtrArray *authors, Lookup kinds, gboolean b
   if (!urls->len || !authors->len || !self->generation)
     return NULL;
   gboolean asks_relay_list = background && kinds == LOOKUP_BOTH;
-  NostrFilters *filters = lookup_filters(authors, kinds, asks_relay_list);
+  return fetch_start(self, authors, kinds, asks_relay_list, urls, NULL, NULL);
+}
+
+static gboolean
+search_cancelled(GCancellable *cancellable, gpointer data)
+{
+  (void)cancellable;
+  fetch_abort(data);
+  return G_SOURCE_REMOVE;
+}
+
+static Fetch *
+fetch_start(GhContactDirectory *self, GPtrArray *authors, Lookup kinds,
+            gboolean asks_relay_list, GPtrArray *urls, const gchar *query, GTask *task)
+{
+  NostrFilters *filters = lookup_filters(authors, kinds, asks_relay_list, query);
   if (!filters)
     return NULL;
   Fetch *fetch = g_new0(Fetch, 1);
@@ -1175,6 +1249,15 @@ fetch_new(GhContactDirectory *self, GPtrArray *authors, Lookup kinds, gboolean b
   fetch->generation = self->generation;
   fetch->kinds = kinds;
   fetch->asks_relay_list = asks_relay_list;
+  if (task) {
+    fetch->search_task = g_object_ref(task);
+    fetch->search_profiles = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, contact_free);
+    if (g_task_get_cancellable(task)) {
+      fetch->search_cancel = g_cancellable_source_new(g_task_get_cancellable(task));
+      g_source_set_callback(fetch->search_cancel, G_SOURCE_FUNC(search_cancelled), fetch, NULL);
+      g_source_attach(fetch->search_cancel, g_task_get_context(task));
+    }
+  }
   fetch->authors = g_ptr_array_new_with_free_func(g_free);
   for (guint i = 0; i < authors->len; i++)
     g_ptr_array_add(fetch->authors, g_strdup(g_ptr_array_index(authors, i)));
@@ -1215,6 +1298,42 @@ fetch_new(GhContactDirectory *self, GPtrArray *authors, Lookup kinds, gboolean b
   if (all_settled(fetch))
     schedule_completion(fetch);
   return fetch;
+}
+
+void
+gh_contact_directory_search_async(GhContactDirectory *self, const gchar *query,
+                                  const gchar *const *destinations, GCancellable *cancel,
+                                  GAsyncReadyCallback callback, gpointer data)
+{
+  g_return_if_fail(GH_IS_CONTACT_DIRECTORY(self));
+  g_autoptr(GTask) task = g_task_new(self, cancel, callback, data);
+  if (g_task_return_error_if_cancelled(task))
+    return;
+  if (!self->generation) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "No active account");
+    return;
+  }
+  g_auto(GStrv) configured = g_settings_get_strv(self->settings, "discovery-relays");
+  g_autoptr(GPtrArray) urls = g_ptr_array_new();
+  for (guint i = 0; destinations && destinations[i]; i++) {
+    const gchar *url = destinations[i];
+    if (i == GH_DIRECTORY_SEARCH_MAX_RELAYS || !gh_relay_url_validate(url, NULL) ||
+        !g_strv_contains((const gchar *const *)configured, url)) {
+      g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                              "Discovery relays changed; choose the search again");
+      return;
+    }
+    if (!g_ptr_array_find_with_equal_func(urls, url, g_str_equal, NULL))
+      g_ptr_array_add(urls, (gpointer)url);
+  }
+  if (!urls->len || !query || !*query || strlen(query) > GH_DIRECTORY_SEARCH_MAX_BYTES ||
+      !g_utf8_validate(query, -1, NULL)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid relay search");
+    return;
+  }
+  g_autoptr(GPtrArray) authors = g_ptr_array_new();
+  if (!fetch_start(self, authors, LOOKUP_PROFILE, FALSE, urls, query, task))
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "Could not start relay search");
 }
 
 /* ---- account, model and store binding ---------------------------------------------- */
