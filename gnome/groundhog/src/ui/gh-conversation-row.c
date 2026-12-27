@@ -23,6 +23,7 @@ struct _GhConversationRow {
   gpointer picture_data;
   gchar *summary;
   gboolean show_preview;
+  guint day_refresh_id;
 };
 
 enum { PROP_0, PROP_CONVERSATION, PROP_SHOW_PREVIEW, PROP_SUMMARY, N_PROPS };
@@ -366,6 +367,55 @@ update(GhConversationRow *self)
   set_summary(self, g_strjoinv(". ", (gchar **)parts->pdata));
 }
 
+static void schedule_day_refresh(GhConversationRow *self);
+
+static gboolean
+on_day_refresh(gpointer data)
+{
+  g_autoptr(GhConversationRow) self = g_object_ref(data);
+  self->day_refresh_id = 0;
+  update(self);
+  schedule_day_refresh(self);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+schedule_day_refresh(GhConversationRow *self)
+{
+  if (!gtk_widget_get_mapped(GTK_WIDGET(self)) || self->day_refresh_id)
+    return;
+  g_autoptr(GDateTime) now = g_date_time_new_now_local();
+  g_autoptr(GDateTime) tomorrow = g_date_time_add_days(now, 1);
+  g_autoptr(GDateTime) boundary = g_date_time_new_local(
+    g_date_time_get_year(tomorrow), g_date_time_get_month(tomorrow),
+    g_date_time_get_day_of_month(tomorrow), 0, 0, 0);
+  if (!boundary)
+    return;
+  /* Use a local calendar boundary (not 24 hours), and round up so a
+   * callback just before midnight cannot redraw yesterday's text. */
+  GTimeSpan delay = g_date_time_difference(boundary, now);
+  self->day_refresh_id = g_timeout_add(
+    (guint)MAX(1, (delay + G_TIME_SPAN_MILLISECOND - 1) / G_TIME_SPAN_MILLISECOND),
+    on_day_refresh, self);
+}
+
+static void
+gh_conversation_row_map(GtkWidget *widget)
+{
+  GTK_WIDGET_CLASS(gh_conversation_row_parent_class)->map(widget);
+  GhConversationRow *self = GH_CONVERSATION_ROW(widget);
+  if (self->conversation)
+    update(self);
+  schedule_day_refresh(self);
+}
+
+static void
+gh_conversation_row_unmap(GtkWidget *widget)
+{
+  g_clear_handle_id(&GH_CONVERSATION_ROW(widget)->day_refresh_id, g_source_remove);
+  GTK_WIDGET_CLASS(gh_conversation_row_parent_class)->unmap(widget);
+}
+
 static void
 on_conversation_notify(GhConversationRow *self)
 {
@@ -516,6 +566,7 @@ static void
 gh_conversation_row_dispose(GObject *object)
 {
   GhConversationRow *self = GH_CONVERSATION_ROW(object);
+  g_clear_handle_id(&self->day_refresh_id, g_source_remove);
   if (self->conversation)
     g_signal_handlers_disconnect_by_data(self->conversation, self);
   g_clear_object(&self->conversation);
@@ -544,6 +595,8 @@ gh_conversation_row_class_init(GhConversationRowClass *klass)
   GObjectClass *object_class = G_OBJECT_CLASS(klass);
   GtkWidgetClass *widget_class = GTK_WIDGET_CLASS(klass);
 
+  widget_class->map = gh_conversation_row_map;
+  widget_class->unmap = gh_conversation_row_unmap;
   object_class->get_property = gh_conversation_row_get_property;
   object_class->set_property = gh_conversation_row_set_property;
   object_class->dispose = gh_conversation_row_dispose;
