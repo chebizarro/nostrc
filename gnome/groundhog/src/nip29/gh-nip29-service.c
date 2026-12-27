@@ -154,7 +154,9 @@ struct _GhNip29Room {
   gint64 sync_cursor;          /* newest stored by this REQ's backfill; committed at EOSE */
   gint64 reaction_cursor;      /* independent kind-5/7 backfill checkpoint */
   gint64 reaction_sync_cursor;
-  gint64 history_oldest;       /* inclusive until of the next historical REQ */
+  gint64 history_oldest;       /* durable inclusive until of the next historical REQ */
+  gint64 history_scan_oldest;  /* provisional while looking for missing forum ancestors */
+  GPtrArray *history_dependencies;
   HistoryState history_state;
   GCancellable *history_commit;
   GhRelayScope *history_scope; /* one per-group, one-page historical REQ */
@@ -690,6 +692,8 @@ history_close(GhNip29Room *room)
     g_clear_pointer(&room->history_scope, gh_relay_scope_unref);
   }
   g_clear_pointer(&room->history_events, g_ptr_array_unref);
+  g_clear_pointer(&room->history_dependencies, g_ptr_array_unref);
+  room->history_scan_oldest = 0;
   if (room->history_commit) {
     g_cancellable_cancel(room->history_commit);
     g_clear_object(&room->history_commit);
@@ -4224,8 +4228,9 @@ history_page_done(GhNip29Room *room, gboolean committed)
 typedef struct {
   RoomAdmission binding;
   GCancellable *cancel;
-  GPtrArray *events;
+  GPtrArray *events, *missing;
   guint index;
+  gboolean retrying;
   gint64 conversation_id, next_oldest;
   HistoryState next_state;
 } HistoryPage;
@@ -4237,6 +4242,7 @@ history_page_clear(gpointer data)
   g_object_unref(page->binding.room);
   g_object_unref(page->cancel);
   g_ptr_array_unref(page->events);
+  g_ptr_array_unref(page->missing);
 }
 
 static void
@@ -4299,8 +4305,13 @@ history_page_admitted(GhMessage *message, const gchar *id, GhConversationAddResu
                       const GError *error, gpointer data)
 {
   HistoryPage *page = data;
+  (void)id;
   if (history_page_current(page) && g_error_matches(error, GH_BUZZ_FORUM_ERROR, FORUM_MISSING)) {
-    forum_hold(page->binding.room, id, gh_message_get_rumor_json(message), TRUE, 0);
+    if (page->missing->len >= 512) {
+      history_page_done(page->binding.room, FALSE);
+      return;
+    }
+    g_ptr_array_add(page->missing, g_object_ref(message));
     history_page_admit_next(page);
     return;
   }
@@ -4338,6 +4349,37 @@ history_page_admit_next(HistoryPage *page)
       g_rc_box_acquire(page), history_page_unref);
     return;
   }
+  if (page->missing->len && (!page->retrying || page->missing->len < page->events->len)) {
+    /* Parent events may follow their children in an EOSE batch. Retry
+     * until the remaining dependency set stops shrinking. */
+    g_ptr_array_unref(page->events);
+    page->events = page->missing;
+    page->missing = g_ptr_array_new_with_free_func(g_object_unref);
+    page->retrying = TRUE;
+    page->index = 0;
+    history_page_admit_next(page);
+    return;
+  }
+  if (page->missing->len) {
+    /* Search older pages for ancestors without committing past a comment
+     * that exists only in memory. A restart starts at the durable edge. */
+    gboolean can_continue = room->history_state == HISTORY_INCOMPLETE &&
+      page->next_state == HISTORY_INCOMPLETE && room->history_pages < GH_NIP29_SERVICE_MAX_PAGES;
+    history_close(room);
+    if (can_continue) {
+      room->history_scan_oldest = page->next_oldest;
+      room->history_dependencies = g_ptr_array_ref(page->missing);
+      room->history_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, history_next_page,
+                                           g_object_ref(room), g_object_unref);
+    } else {
+      room->catchup_partial = TRUE;
+    }
+    history_refresh_availability(room);
+    /* The caller must not mistake provisional paging for a saved edge. */
+    if (!can_continue)
+      g_signal_emit(room, room_signals[ROOM_SIGNAL_HISTORY_PAGE], 0, FALSE);
+    return;
+  }
   if (room->buzz_forum)
     forum_drain(room);
   if (!history_page_current(page)) {
@@ -4359,6 +4401,11 @@ history_submit_page(GhNip29Room *room, HistoryState next_state, gint64 next_olde
     .joined_at = room->joined_at, .left_at = room->left_at,
     .managed_epoch = room_managed_epoch(room), .generation = room->admission_generation };
   page->events = g_steal_pointer(&room->history_events);
+  page->missing = g_ptr_array_new_with_free_func(g_object_unref);
+  if (room->history_dependencies) {
+    for (guint i = 0; i < room->history_dependencies->len; i++)
+      g_ptr_array_add(page->events, g_object_ref(room->history_dependencies->pdata[i]));
+  }
   page->cancel = g_cancellable_new();
   page->conversation_id = room->conversation_id;
   page->next_oldest = next_oldest;
@@ -4415,7 +4462,7 @@ on_history_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpoint
   gint64 oldest = room->history_page_oldest;
   guint count = room->history_page_count;
   HistoryState next_state = HISTORY_INCOMPLETE;
-  gint64 next_oldest = room->history_oldest;
+  gint64 next_oldest = room->history_scan_oldest ? room->history_scan_oldest : room->history_oldest;
   guint limit = room_history_limit(room, GH_NIP29_SERVICE_PAGE_LIMIT);
   if (count == 0 || (oldest >= requested && count < gh_relay_page_threshold(limit))) {
     next_state = HISTORY_COMPLETE;
@@ -4830,7 +4877,7 @@ history_start_page(GhNip29Room *room)
   GhNip29Service *self = room->service;
   if (!self || !running(self) || !room_reads(room) || !join_subscribed(room->join) || room->history_scope)
     return FALSE;
-  gint64 until = room->history_oldest;
+  gint64 until = room->history_scan_oldest ? room->history_scan_oldest : room->history_oldest;
   if (until <= 0) {
     GhConversation *conversation =
       gh_conversation_store_lookup(self->conversations, room->room_id);
