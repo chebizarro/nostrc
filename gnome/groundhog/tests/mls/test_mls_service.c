@@ -292,6 +292,21 @@ mls_receive_probe_ready(gpointer data)
 }
 
 static void
+enable_mls_receive_probe(App *app)
+{
+  guint8 key[GH_STORE_KEY_SIZE];
+  app_store_key(app, key);
+  g_autoptr(GBytes) bytes = g_bytes_new(key, sizeof key);
+  g_assert_true(gh_store_enable_worker(app->store, bytes, NULL));
+  gboolean installed = FALSE;
+  gh_store_submit_metadata(app->store, install_mls_receive_probe, mls_receive_probe_installed,
+                           &installed, NULL);
+  spin_until(mls_receive_probe_ready, &installed, "the worker SQL probe");
+}
+
+static void rename_group(App *alice, GhMlsGroup *ga, const gchar *name);
+
+static void
 test_receive_worker(gconstpointer data)
 {
   gboolean backfill = GPOINTER_TO_INT(data);
@@ -306,14 +321,7 @@ test_receive_worker(gconstpointer data)
   GhMlsGroup *gb = join(bob, ALICE);
   wait_live(gb);
 
-  guint8 key[GH_STORE_KEY_SIZE];
-  app_store_key(bob, key);
-  g_autoptr(GBytes) bytes = g_bytes_new(key, sizeof key);
-  g_assert_true(gh_store_enable_worker(bob->store, bytes, NULL));
-  gboolean installed = FALSE;
-  gh_store_submit_metadata(bob->store, install_mls_receive_probe, mls_receive_probe_installed,
-                           &installed, NULL);
-  spin_until(mls_receive_probe_ready, &installed, "the worker SQL probe");
+  enable_mls_receive_probe(bob);
   /* No SQL connection other than the worker can insert this message. */
   g_assert_true(gh_store_exec(bob->store, "CREATE TRIGGER worker_receive BEFORE INSERT ON messages "
     "WHEN NEW.body='worker MLS chat' BEGIN SELECT test_mls_receive_on_worker(); END", NULL));
@@ -328,6 +336,20 @@ test_receive_worker(gconstpointer data)
   }
   wait_message(bob, room, "worker MLS chat");
   g_assert_cmpstr(gh_message_get_sender(find_message(bob, room, "worker MLS chat")), ==, hex[ALICE]);
+
+  wait_live(gb);
+  g_assert_true(gh_store_exec(bob->store, "CREATE TRIGGER worker_commit BEFORE UPDATE "
+    "ON mls_group_info WHEN NEW.epoch>OLD.epoch "
+    "BEGIN SELECT test_mls_receive_on_worker(); END", NULL));
+  guint64 epoch = gh_mls_group_get_epoch(gb);
+  if (backfill)
+    set_online(bob, FALSE);
+  rename_group(alice, ga, "Worker Commit");
+  if (backfill)
+    set_online(bob, TRUE);
+  wait_epoch(gb, epoch + 1);
+  g_assert_cmpstr(gh_mls_group_get_name(gb), ==, "Worker Commit");
+  g_assert_true(gh_store_exec(bob->store, "DROP TRIGGER worker_commit", NULL));
 
   wait_live(gb);
   g_assert_true(gh_store_exec(bob->store, "CREATE TRIGGER fail_receive BEFORE INSERT ON messages "
@@ -2192,6 +2214,20 @@ test_poll_vote_retried(gconstpointer data)
   world_down(&w);
 }
 
+typedef struct {
+  App *app;
+  const gchar *group_id;
+  const gchar *poll_id;
+} WorkerPollWait;
+
+static gboolean
+worker_poll_counted(gpointer data)
+{
+  WorkerPollWait *wait = data;
+  GhMlsPoll *poll = gh_mls_service_lookup_poll(wait->app->service, wait->group_id, wait->poll_id);
+  return poll && gh_mls_poll_get_option(poll, 0)->votes == 1;
+}
+
 /* Polls and votes use inner kinds 1068 and 1018, not the kind-9 text path.
  * Restart through the service's real store/model wiring, not a hand-filled
  * in-memory conversation as the card tests do. */
@@ -2207,7 +2243,11 @@ test_poll_restored_after_restart(void)
   GhMlsGroup *group = create_group(alice, "Poll restore", (const guint[]){ BOB }, 1);
   g_autofree gchar *room = g_strdup(gh_mls_group_get_room_id(group));
   g_autofree gchar *group_id = g_strdup(gh_mls_group_get_group_id(group));
-  join(bob, ALICE);
+  GhMlsGroup *gb = join(bob, ALICE);
+  wait_live(gb);
+  enable_mls_receive_probe(bob);
+  g_assert_true(gh_store_exec(bob->store, "CREATE TRIGGER worker_poll BEFORE INSERT ON messages "
+    "WHEN NEW.kind IN (1068,1018) BEGIN SELECT test_mls_receive_on_worker(); END", NULL));
 
   const gchar *labels[] = { "Coffee", "Tea" };
   g_autoptr(GError) error = NULL;
@@ -2224,6 +2264,10 @@ test_poll_restored_after_restart(void)
     alice->service, group, gh_message_get_rumor_id(poll), choices, 1, &error);
   g_assert_no_error(error);
   g_assert_nonnull(vote);
+
+  WorkerPollWait received = { bob, group_id, gh_message_get_rumor_id(poll) };
+  spin_until(worker_poll_counted, &received, "the committed poll and vote on Bob's worker");
+  g_assert_nonnull(find_message(bob, room, "What to drink?"));
 
   app_restart(alice);
   GhConversation *restored = gh_conversation_store_lookup(alice->model, room);
@@ -5924,6 +5968,25 @@ veto_activity_commit(void *data)
   return 1;
 }
 
+static gboolean
+worker_activity_listed(gpointer data)
+{
+  return g_list_model_get_n_items(data) == 1;
+}
+
+typedef struct {
+  GListModel *model;
+  const gchar *title;
+} ActivityTitleWait;
+
+static gboolean
+activity_title_is(gpointer data)
+{
+  ActivityTitleWait *wait = data;
+  g_autoptr(GhAgentActivityItem) item = g_list_model_get_item(wait->model, 0);
+  return item && g_strcmp0(gh_agent_activity_item_get_presentation(item)->title, wait->title) == 0;
+}
+
 static void
 test_activity_receive(void)
 {
@@ -5953,8 +6016,12 @@ test_activity_receive(void)
 
   /* The same event must still decrypt and commit: neither the generation
    * nor the processed-envelope mark escaped the rolled-back transaction. */
-  g_assert_true(gh_mls_service_test_receive_event(gb, envelope));
-  g_assert_cmpuint(g_list_model_get_n_items(model), ==, 1);
+  wait_live(gb);
+  enable_mls_receive_probe(bob);
+  g_assert_true(gh_store_exec(bob->store, "CREATE TRIGGER worker_activity BEFORE INSERT "
+    "ON agent_activity_events BEGIN SELECT test_mls_receive_on_worker(); END", NULL));
+  wire_relay_inject(&w.g, envelope);
+  spin_until(worker_activity_listed, model, "the committed activity on Bob's worker");
   g_autoptr(GhAgentActivityItem) item = g_list_model_get_item(model, 0);
   const gchar *root = gh_agent_activity_item_get_root_id(item);
   g_assert_cmpstr(gh_agent_activity_item_get_presentation(item)->title, ==, "Working");
@@ -5971,7 +6038,9 @@ test_activity_receive(void)
     "[\"seq\",\"9\"],[\"item_id\",\"turn-1\"],[\"fields\",\"{\\\"type\\\":\\\"turn\\\",\\\"body\\\":{\\\"started_by\\\":\\\"user\\\"}}\"]]", root);
   g_autofree gchar *edit = activity_inner(hex[ALICE], 1009, now, edit_tags, "Turn revision");
   g_autofree gchar *edit_envelope = activity_envelope(alice, ga, edit);
-  g_assert_true(gh_mls_service_test_receive_event(gb, edit_envelope));
+  wire_relay_inject(&w.g, edit_envelope);
+  ActivityTitleWait edited_title = { model, "Done" };
+  spin_until(activity_title_is, &edited_title, "the committed activity revision on Bob's worker");
   g_autoptr(GhAgentActivityItem) edited = g_list_model_get_item(model, 0);
   g_assert_true(edited == item);
   g_assert_cmpstr(gh_agent_activity_item_get_presentation(item)->title, ==, "Done");
