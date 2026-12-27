@@ -182,6 +182,7 @@ struct _GhMlsGroup {
   /* Others leaving: members who asked to (hex), and the delayed Commit. */
   GHashTable *leavers;
   guint departures_source;
+  gboolean departures_after_held;
   /* nostrc-8ndz: our admin Commit requiring SelfRemove, delayed; tried once
    * per epoch (upgrade_epoch is the epoch tried, plus one; 0: none). */
   guint upgrade_source;
@@ -2526,6 +2527,7 @@ typedef struct {
 } HeldPass;
 
 static gboolean submit_held_read(GhMlsGroup *group, HeldPass *pass, Held *held);
+static void departures_schedule(GhMlsGroup *group);
 
 static void
 held_pass_requeue(GhMlsGroup *group, Held *held)
@@ -2589,6 +2591,10 @@ finish_held_pass(GhMlsGroup *group, HeldPass *pass)
   if (touched)
     g_object_notify_by_pspec(G_OBJECT(group), group_props[GROUP_PROP_UNREADABLE]);
   sync_decrypt_pending(group);
+  if (group->departures_after_held) {
+    group->departures_after_held = FALSE;
+    departures_schedule(group);
+  }
 }
 
 static void
@@ -2681,7 +2687,6 @@ retry_held_retained(GhMlsGroup *group, gboolean fresh)
 
 static void after_commit(GhMlsGroup *group);
 static void queued_flush(GhMlsGroup *group);
-static void departures_schedule(GhMlsGroup *group);
 static gchar *event_id_of(const gchar *json);
 
 /* Whether @envelope_id is the account's own Commit that libmarmot holds
@@ -4733,6 +4738,7 @@ op_return_if_stopped(GTask *task)
 }
 
 struct _Round {
+  gatomicrefcount refs;
   GhMlsGroup *group;
   GhMlsCommitPublish *publish;
   GhRelayPublish *relay;
@@ -4740,19 +4746,30 @@ struct _Round {
   MarmotMessageResult *applied;
   size_t n_applied;
   gboolean reported;
-  gboolean any_answer;
+  gboolean transport_done;
+  guint answers_pending;
+  GCancellable *cancel;
 };
+
+static void
+round_unref(Round *round)
+{
+  if (!g_atomic_ref_count_dec(&round->refs))
+    return;
+  g_clear_pointer(&round->relay, gh_relay_publish_unref);
+  g_object_unref(round->cancel);
+  marmot_message_results_free(round->applied, round->n_applied);
+  gh_mls_commit_publish_free(round->publish);
+  g_free(round);
+}
 
 static void
 round_free(Round *round)
 {
-  if (round->relay) {
+  g_cancellable_cancel(round->cancel);
+  if (round->relay)
     gh_relay_publish_cancel(round->relay);
-    gh_relay_publish_unref(round->relay);
-  }
-  marmot_message_results_free(round->applied, round->n_applied);
-  gh_mls_commit_publish_free(round->publish);
-  g_free(round);
+  round_unref(round);
 }
 
 static gboolean
@@ -4860,6 +4877,107 @@ gh_mls_service_test_report_cleared(GhMlsGroup *group, MarmotMessageResult *appli
 #endif
 
 static void
+round_finish(Round *round)
+{
+  GhMlsGroup *group = round->group;
+  if (group->round != round || !round->transport_done || round->answers_pending)
+    return;
+  group->round = NULL;
+  if (!round->reported) {
+    group_refresh(group);
+    schedule_retry(group->service);
+  } else if (!group->pending_commit) {
+    group->auto_change = FALSE;
+    queued_flush(group);
+  }
+  g_idle_add(round_free_idle, round);
+}
+
+static void
+round_accept_result(Round *round, GhMlsCommitState state, MarmotMessageResult *applied,
+                    size_t n_applied)
+{
+  marmot_message_results_free(round->applied, round->n_applied);
+  round->applied = applied;
+  round->n_applied = n_applied;
+  round->state = state;
+  if (state != GH_MLS_COMMIT_PENDING && !round->reported)
+    round_report(round);
+}
+
+typedef struct {
+  GWeakRef service;
+  Round *round;
+  GhMlsGroup *group;
+  guint64 generation;
+  gchar *url, *detail;
+  gboolean accepted;
+  MarmotConfig config;
+  GhMlsCommitState state;
+  MarmotMessageResult *applied;
+  size_t n_applied;
+} RoundAnswer;
+
+static void
+round_answer_free(gpointer data)
+{
+  RoundAnswer *answer = data;
+  g_weak_ref_clear(&answer->service);
+  round_unref(answer->round);
+  g_object_unref(answer->group);
+  g_free(answer->url);
+  g_free(answer->detail);
+  marmot_message_results_free(answer->applied, answer->n_applied);
+  g_free(answer);
+}
+
+static gboolean
+write_round_answer(GhStore *store, gpointer data, GError **error)
+{
+  RoundAnswer *answer = data;
+  Round *round = answer->round;
+  if (g_cancellable_set_error_if_cancelled(round->cancel, error))
+    return FALSE;
+  MarmotStorage *storage = gh_store_marmot_new(store, error);
+  if (!storage)
+    return FALSE;
+  MarmotError (*prune)(void *, uint64_t, size_t *) = storage->prune_expired_snapshots;
+  storage->prune_expired_snapshots = NULL;
+  Marmot *engine = marmot_new_with_config(storage, &answer->config);
+  storage->prune_expired_snapshots = prune;
+  if (!engine) {
+    marmot_storage_free(storage);
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Could not open MLS Commit storage");
+    return FALSE;
+  }
+  gboolean ok = gh_mls_commit_record_answer_with_results(store, engine, storage, round->publish,
+    answer->url, answer->accepted, answer->detail, &answer->state, &answer->applied,
+    &answer->n_applied, error) && !g_cancellable_set_error_if_cancelled(round->cancel, error);
+  marmot_free(engine);
+  return ok;
+}
+
+static void
+round_answer_done(gpointer data, const GError *error)
+{
+  RoundAnswer *answer = data;
+  Round *round = answer->round;
+  round->answers_pending--;
+  g_autoptr(GhMlsService) self = g_weak_ref_get(&answer->service);
+  if (!self || self->disposed || self->generation != answer->generation ||
+      answer->group->round != round)
+    return;
+  if (error) {
+    g_message("Groundhog could not record a group relay's answer: %s", error->message);
+  } else {
+    size_t count = answer->n_applied;
+    answer->n_applied = 0;
+    round_accept_result(round, answer->state, g_steal_pointer(&answer->applied), count);
+  }
+  round_finish(round);
+}
+
+static void
 round_update(GhRelayPublish *publish, const GhRelayPublishResult *result, gpointer data)
 {
   Round *round = data;
@@ -4870,18 +4988,35 @@ round_update(GhRelayPublish *publish, const GhRelayPublishResult *result, gpoint
                      result->outcome == GH_RELAY_PUBLISH_AUTH_REQUIRED;
   if (!accepted && !refused)
     return; /* no answer: the relay may still have it; the Commit stays pending */
-  round->any_answer = TRUE;
+  if (gh_store_has_worker(self->store)) {
+    RoundAnswer *answer = g_new0(RoundAnswer, 1);
+    g_weak_ref_init(&answer->service, self);
+    g_atomic_ref_count_inc(&round->refs);
+    answer->round = round;
+    answer->group = g_object_ref(round->group);
+    answer->generation = self->generation;
+    answer->url = g_strdup(result->url);
+    answer->detail = g_strdup(result->message);
+    answer->accepted = accepted;
+    answer->config = marmot_config_default();
+    answer->config.allow_unproven_members = self->allow_unproven;
+    answer->config.keep_first_add_permissive = upgrade_permissive();
+    round->answers_pending++;
+    gh_store_submit_metadata(self->store, write_round_answer, round_answer_done,
+                             answer, round_answer_free);
+    return;
+  }
   g_autoptr(GError) error = NULL;
   GhMlsCommitState state = GH_MLS_COMMIT_PENDING;
+  MarmotMessageResult *applied = NULL;
+  size_t n_applied = 0;
   if (!gh_mls_commit_record_answer_with_results(self->store, self->marmot, self->storage,
-        round->publish, result->url, accepted, result->message, &state, &round->applied,
-        &round->n_applied, &error)) {
+        round->publish, result->url, accepted, result->message, &state, &applied,
+        &n_applied, &error)) {
     g_message("Groundhog could not record a group relay's answer: %s", error->message);
     return;
   }
-  round->state = state;
-  if (state != GH_MLS_COMMIT_PENDING && !round->reported)
-    round_report(round);
+  round_accept_result(round, state, applied, n_applied);
 }
 
 static void
@@ -4890,19 +5025,8 @@ round_done(GhRelayPublish *publish, const GhRelayPublishSummary *summary, gpoint
   Round *round = data;
   (void)publish;
   (void)summary;
-  GhMlsGroup *group = round->group;
-  if (group->round == round)
-    group->round = NULL;
-  if (!round->reported) {
-    /* Unanswered: republished later, byte for byte (the waiters wait, and
-     * so do changes queued behind it). */
-    group_refresh(group);
-    schedule_retry(group->service);
-  } else if (!group->pending_commit) {
-    group->auto_change = FALSE;
-    queued_flush(group);
-  }
-  g_idle_add(round_free_idle, round);
+  round->transport_done = TRUE;
+  round_finish(round);
 }
 
 #ifdef GH_MLS_TEST_HOOKS
@@ -4933,6 +5057,8 @@ round_start(GhMlsGroup *group, GhMlsCommitPublish *publish)
   test_round_failure = 0;
 #endif
   Round *round = g_new0(Round, 1);
+  g_atomic_ref_count_init(&round->refs);
+  round->cancel = g_cancellable_new();
   round->group = group;
   round->publish = publish;
   g_autoptr(GError) error = NULL;
@@ -5302,8 +5428,13 @@ departures_fired(gpointer data)
   group->departures_source = 0;
   /* Re-checked now: another member's Commit may have consumed it, or a
    * change of ours is still out (after_commit() schedules again). */
-  if (!running(self) || !group->active || group->leaving ||
-      departures_blocked(group) || !departures_committable(group))
+  if (!running(self) || !group->active || group->leaving)
+    return G_SOURCE_REMOVE;
+  if (group->retrying || group->retry_again) {
+    group->departures_after_held = TRUE;
+    return G_SOURCE_REMOVE;
+  }
+  if (departures_blocked(group) || !departures_committable(group))
     return G_SOURCE_REMOVE;
   GTask *task = op_task(self, OP_DEPARTURES, group, NULL, departures_done, NULL,
                         gh_mls_service_change_finish);
@@ -5359,7 +5490,10 @@ held_awaits_proposal(GhMlsGroup *group)
 static gboolean
 departures_blocked(GhMlsGroup *group)
 {
-  return group->round || group->pending_commit || held_awaits_proposal(group);
+  /* A receive completion may have deferred the pass; some held proposals
+   * are detached from the visible queue until that pass settles. */
+  return group->round || group->pending_commit || group->retrying ||
+    group->retry_again || held_awaits_proposal(group);
 }
 
 /* The jitter window grows with the group (review L5): with N members
@@ -5378,8 +5512,13 @@ static void
 departures_schedule(GhMlsGroup *group)
 {
   GhMlsService *self = group->service;
-  if (group->departures_source || !running(self) || !group->active || group->leaving ||
-      group->retrying || departures_blocked(group) || !departures_committable(group))
+  if (group->departures_source || !running(self) || !group->active || group->leaving)
+    return;
+  if (group->retrying || group->retry_again) {
+    group->departures_after_held = TRUE;
+    return;
+  }
+  if (departures_blocked(group) || !departures_committable(group))
     return;
   gint64 ms = gh_clock_random_range(self->clock, GH_MLS_SERVICE_DEPARTURE_JITTER_MIN_MS,
                                     departures_window_ms(group));

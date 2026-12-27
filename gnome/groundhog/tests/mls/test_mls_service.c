@@ -349,6 +349,20 @@ test_receive_worker(gconstpointer data)
     set_online(bob, TRUE);
   wait_epoch(gb, epoch + 1);
   g_assert_cmpstr(gh_mls_group_get_name(gb), ==, "Worker Commit");
+  /* Withhold the relay echo so only its OK can merge Alice's local Commit.
+   * The test SQL function is available only on her worker connection. */
+  enable_mls_receive_probe(alice);
+  g_assert_true(gh_store_exec(alice->store, "CREATE TRIGGER worker_ack BEFORE UPDATE "
+    "ON mls_group_info WHEN NEW.epoch>OLD.epoch "
+    "BEGIN SELECT test_mls_receive_on_worker(); END", NULL));
+  w.g.withhold_new = TRUE;
+  rename_group(alice, ga, "Worker ACK");
+  w.g.withhold_new = FALSE;
+  g_assert_cmpuint(gh_mls_group_get_epoch(ga), ==, epoch + 2);
+  g_assert_cmpstr(gh_mls_group_get_name(ga), ==, "Worker ACK");
+  g_assert_true(gh_store_exec(alice->store, "DROP TRIGGER worker_ack", NULL));
+  wire_relay_release(&w.g, last_stored_445(&w.g)->id);
+  wait_epoch(gb, epoch + 2);
   g_assert_true(gh_store_exec(bob->store, "DROP TRIGGER worker_commit", NULL));
 
   wait_live(gb);
