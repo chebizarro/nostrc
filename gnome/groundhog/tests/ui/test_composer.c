@@ -15,6 +15,7 @@
  * sending, failed, sent; light and dark; narrow). */
 #include "gh-test-signer.h"
 #include "send-stack.h"
+#include "gh-contact-directory.h"
 
 #include "gh-conversation-private.h"
 #include "gh-delivery-indicator.h"
@@ -1322,6 +1323,73 @@ banner_hidden(gpointer data)
 /* A NIP-17 room sends (W17): no reason in its composer; a recipient without
  * a message inbox (§7.15 state 11) gets the banner and the composer's reason
  * with Check Again, which tries the message again. */
+static void
+cached_lookup_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GError) error = NULL;
+  GhInboxResult **reply = data;
+  *reply = gh_inbox_resolver_resolve_finish(GH_INBOX_RESOLVER(source), result, &error);
+  g_assert_no_error(error);
+}
+
+static gboolean
+cached_lookup_finished(gpointer data)
+{
+  return *(GhInboxResult **)data != NULL;
+}
+
+static void
+test_cached_no_inbox_before_send(void)
+{
+  Fixture f = { 0 };
+  fixture_init(&f, bus.client);
+  send_stack_up(&f.s);
+  own_inbox_list(&f);
+  GhContactDirectoryConfig config = { .accounts = f.s.accounts, .settings = f.s.settings,
+                                     .transport = &rec_transport };
+  g_autoptr(GhContactDirectory) directory = gh_contact_directory_new(&config);
+  gh_contact_directory_set_conversations(directory, f.s.model);
+  f.s.cached_directory = directory;
+  send_stack_window(&f.s, 960, 680);
+  GhComposer *composer = send_stack_composer(&f.s);
+  GhConversationView *view = send_stack_view(&f.s);
+  GtkWidget *banner = template_child(view, GH_TYPE_CONVERSATION_VIEW, "banner");
+  GhConversation *room = receive(&f, 3, NULL, "Hello");
+  g_autoptr(GhInboxResult) reply = NULL;
+  guint before = reqs->len;
+  gh_inbox_resolver_resolve_async(GH_INBOX_RESOLVER(directory), stack_hex[3], NULL,
+                                  cached_lookup_done, &reply);
+  g_assert_cmpuint(reqs->len, ==, before + 1);
+  Req *req = g_ptr_array_index(reqs, before);
+  gh_relay_scope_eose(req->scope, req->url);
+  gh_test_spin_until(cached_lookup_finished, &reply);
+  g_assert_cmpint(reply->status, ==, GH_INBOX_NOT_FOUND);
+
+  before = reqs->len;
+  send_stack_select(&f.s, room);
+  wait_reason(composer, "hasn't set up private messaging");
+  gh_test_spin_until(banner_revealed, banner);
+  g_assert_cmpuint(reqs->len, ==, before);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(room)), ==, 1);
+
+  g_clear_pointer(&reply, gh_inbox_result_free);
+  gh_inbox_resolver_resolve_async(GH_INBOX_RESOLVER(directory), stack_hex[3], NULL,
+                                  cached_lookup_done, &reply);
+  g_assert_cmpuint(reqs->len, ==, before + 1);
+  req = g_ptr_array_index(reqs, before);
+  const gchar *urls[] = { "wss://inbox-c.test.invalid", NULL };
+  g_autofree gchar *list = stack_inbox_list(3, g_get_real_time() / G_USEC_PER_SEC, urls);
+  gh_relay_scope_event(req->scope, req->url, list);
+  gh_relay_scope_eose(req->scope, req->url);
+  gh_test_spin_until(cached_lookup_finished, &reply);
+  g_assert_cmpint(reply->status, ==, GH_INBOX_FOUND);
+  wait_reason(composer, NULL);
+  gh_test_spin_until(banner_hidden, banner);
+  g_assert_cmpuint(pubs.opens->len, ==, 0);
+  gh_contact_directory_set_conversations(directory, NULL);
+  fixture_clear(&f);
+}
+
 static void
 test_reasons_group_and_no_inbox(void)
 {
@@ -2650,6 +2718,7 @@ main(int argc, char **argv)
   ADD("reasons-account-signer-store", test_reasons_account_signer_store);
   ADD("reason-no-signer-bus", test_reason_no_signer_bus);
   ADD("reasons-group-and-no-inbox", test_reasons_group_and_no_inbox);
+  g_test_add_func("/groundhog/composer/cached-no-inbox-before-send", test_cached_no_inbox_before_send);
   ADD("delegates", test_delegates);
   ADD("room-send", test_room_send);
   ADD("room-nobody-has-inbox", test_room_nobody_has_inbox);

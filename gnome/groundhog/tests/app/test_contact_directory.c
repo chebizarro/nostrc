@@ -490,6 +490,52 @@ assert_relays(const GhInboxResult *result, ...)
  * is refreshed U(5, 60) s later off the send path; a changed list is
  * announced ("changed") and answered from then on. */
 static void
+test_cached_inbox_status(void)
+{
+  Fixture f;
+  fixture_up(&f, TRUE);
+  const Person *carol = &people[0];
+  room_with(&f, carol, TRUE, T0 - 500);
+  GhInboxStatus status;
+  g_assert_false(gh_contact_directory_peek_inbox(f.dir, carol->pk, &status));
+  g_assert_cmpuint(f.rec.reqs->len, ==, 0);
+
+  Resolved r = { 0 };
+  resolve_start(&f, carol->pk, &r, NULL);
+  drain();
+  answer(req_at(&f, 0), NULL);
+  answer(req_at(&f, 1), NULL);
+  gh_test_spin_until(is_done, &r);
+  g_assert_no_error(r.error);
+  g_assert_cmpint(r.result->status, ==, GH_INBOX_NOT_FOUND);
+  g_assert_true(gh_contact_directory_peek_inbox(f.dir, carol->pk, &status));
+  g_assert_cmpint(status, ==, GH_INBOX_NOT_FOUND);
+
+  resolve_start(&f, carol->pk, &r, NULL);
+  drain();
+  g_autofree gchar *empty = inbox_list(carol, T0 - 100, NULL);
+  answer(req_at(&f, 2), empty, NULL);
+  answer(req_at(&f, 3), NULL);
+  gh_test_spin_until(is_done, &r);
+  g_assert_true(gh_contact_directory_peek_inbox(f.dir, carol->pk, &status));
+  g_assert_cmpint(status, ==, GH_INBOX_EMPTY);
+  g_assert_cmpuint(f.rec.reqs->len, ==, 4);
+
+  advance(&f, 24 * 3600 + 1);
+  resolve(&f, carol->pk, &r);
+  advance_to_next(&f);
+  g_autofree gchar *list = inbox_list(carol, T0 + 10, R1, NULL);
+  answer(req_at(&f, 4), list, NULL);
+  answer(req_at(&f, 5), NULL);
+  drain();
+  g_assert_cmpuint(f.changed->len, ==, 1);
+  g_assert_true(gh_contact_directory_peek_inbox(f.dir, carol->pk, &status));
+  g_assert_cmpint(status, ==, GH_INBOX_FOUND);
+  resolved_clear(&r);
+  fixture_down(&f);
+}
+
+static void
 test_nt11_cache(void)
 {
   Fixture f;
@@ -1193,6 +1239,7 @@ main(int argc, char **argv)
     free(pk);
   }
   gh_test_bus_up(&shared_bus);
+  g_test_add_func("/groundhog/directory/cached-inbox-status", test_cached_inbox_status);
   g_test_add_func("/groundhog/contact-directory/nt11-cache", test_nt11_cache);
   g_test_add_func("/groundhog/contact-directory/nt12-startup", test_nt12_startup);
   g_test_add_func("/groundhog/contact-directory/pt8-requests", test_pt8_requests);

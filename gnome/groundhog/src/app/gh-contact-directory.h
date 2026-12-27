@@ -109,6 +109,10 @@ void gh_contact_directory_set_conversations(GhContactDirectory *self,
  * store or without an active account. */
 gboolean gh_contact_directory_set_store(GhContactDirectory *self, GhStore *store,
                                         GError **error);
+/* Read the cached answer for a lowercase hex pubkey. FALSE means unknown.
+ * Does not fetch or schedule network work. */
+gboolean gh_contact_directory_peek_inbox(GhContactDirectory *self, const gchar *pubkey,
+                                          GhInboxStatus *status);
 /* Failure bound for a silent source, in seconds (default 15, 1..120). */
 void gh_contact_directory_set_deadline(GhContactDirectory *self, guint seconds);
 

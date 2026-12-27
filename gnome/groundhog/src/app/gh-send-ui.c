@@ -1,4 +1,5 @@
 #include "gh-send-ui.h"
+#include "gh-contact-directory.h"
 
 #include "gh-composer.h"
 #include "gh-conversation-view.h"
@@ -40,6 +41,7 @@ typedef struct {
   gchar *draft_saved;         /* the stored draft, as far as this knows */
   gchar *no_inbox_rumor;      /* the shown room's newest own message if "Can't send" */
   GSimpleAction *check_inbox;
+  GhContactDirectory *directory;
   GSimpleAction *retry_sync;  /* the draft status's Retry (nostrc-9lwl7.8) */
   gboolean updating;          /* in update_reason() (a lookup can re-enter it) */
   /* Other sending engines: G20b relay groups, qp24.13 encrypted groups. */
@@ -86,6 +88,7 @@ send_ui_free(gpointer data)
   g_clear_object(&ui->inbox);
   g_clear_object(&ui->settings);
   g_clear_object(&ui->check_inbox);
+  g_clear_object(&ui->directory);
   g_clear_object(&ui->retry_sync);
   g_free(ui->draft_room);
   g_free(ui->draft_saved);
@@ -542,6 +545,7 @@ update_reason(GhSendUi *ui)
   if (!reason)
     reason = store_reason(ui);
   GhMessage *no_inbox = NULL;
+  gboolean missing_inbox = FALSE;
   gboolean room = is_room(ui->shown);
   if (!reason && ui->shown) {
     g_auto(GStrv) recipients = delegated(ui, ui->shown) ? NULL : recipients_of(ui, ui->shown);
@@ -558,7 +562,23 @@ update_reason(GhSendUi *ui)
     else if (!recipients)
       reason = g_strdup(_("Messages can't be sent in private conversations with more than "
                           "10 people."));
-    else if ((no_inbox = newest_without_inbox(ui)))
+    else {
+      gboolean cached_missing = ui->directory != NULL && recipients[0] != NULL;
+      gboolean cached_found = FALSE;
+      for (guint i = 0; ui->directory && recipients[i]; i++) {
+        GhInboxStatus status;
+        if (!gh_contact_directory_peek_inbox(ui->directory, recipients[i], &status))
+          cached_missing = FALSE;
+        else if (status == GH_INBOX_FOUND) {
+          cached_found = TRUE;
+          cached_missing = FALSE;
+        }
+      }
+      if (!cached_found)
+        no_inbox = newest_without_inbox(ui);
+      missing_inbox = cached_missing || no_inbox != NULL;
+    }
+    if (missing_inbox)
       reason = room
         ? g_strdup(_("No one in this conversation has set up private messaging yet, so "
                      "messages can't be sent."))
@@ -576,11 +596,17 @@ update_reason(GhSendUi *ui)
                                   "send.check-inbox");
   /* The banner names the one person, or says nobody in a room has one
    * (nostrc-lff5); the composer gives the reason too. */
-  gh_conversation_view_set_recipient_without_inbox(ui->view, no_inbox && !room
+  gh_conversation_view_set_recipient_without_inbox(ui->view, missing_inbox && !room
                                                      ? gh_conversation_get_title(ui->shown)
                                                      : NULL);
-  gh_conversation_view_set_room_without_inbox(ui->view, no_inbox && room);
+  gh_conversation_view_set_room_without_inbox(ui->view, missing_inbox && room);
   ui->updating = FALSE;
+}
+
+static void
+on_directory_changed(GhComposer *composer)
+{
+  update_reason(ui_of(composer));
 }
 
 static void
@@ -863,6 +889,10 @@ gh_send_ui_attach(GhWindow *window, const GhSendUiConfig *config)
   ui->accounts = g_object_ref(config->accounts);
   ui->model = g_object_ref(config->conversations);
   ui->store = g_object_ref(config->account_store);
+  ui->directory = config->directory ? g_object_ref(config->directory) : NULL;
+  if (ui->directory)
+    g_signal_connect_object(ui->directory, "changed", G_CALLBACK(on_directory_changed),
+                            ui->composer, G_CONNECT_SWAPPED);
   ui->inbox = config->inbox ? g_object_ref(config->inbox) : NULL;
   ui->settings = config->settings ? g_object_ref(config->settings) : NULL;
   ui->items = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
