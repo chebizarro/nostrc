@@ -85,6 +85,7 @@ typedef struct {
   const GhRelayPublishTransport *publish_transport; /* NULL: gnostr relays */
   gpointer publish_data;
   GhInboxResolver *resolver;   /* recipient 10050s; NULL: a GhInboxLookup */
+  struct _GhContactDirectory *cached_directory; /* optional real cache for the UI */
   GhClock *clock;              /* the store's (and outbox's); NULL: the system clock */
   /* One run. */
   GhAccountController *accounts;
@@ -198,6 +199,7 @@ send_stack_window(SendStack *s, gint width, gint height)
     .account_store = s->store,
     .inbox = s->inbox,
     .settings = s->settings,
+    .directory = s->cached_directory,
   };
   gh_send_ui_attach(s->window, &send);
   gtk_window_set_default_size(GTK_WINDOW(s->window), width, height);

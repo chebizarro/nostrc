@@ -11,6 +11,7 @@
 G_BEGIN_DECLS
 
 struct _GhExpiry;
+struct _GhContactDirectory;
 
 typedef struct {
   GhAccountController *accounts;       /* required */
@@ -19,6 +20,7 @@ typedef struct {
   GhDmInbox *inbox;                    /* nullable: messages waiting for the signer */
   GSettings *settings;                 /* nullable: enter-sends */
   struct _GhExpiry *expiry;            /* nullable: the open store's timers (G07) */
+  struct _GhContactDirectory *directory; /* nullable: cached inbox status */
 } GhSendUiConfig;
 
 /*

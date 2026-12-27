@@ -280,6 +280,8 @@ void gh_relay_scope_set_default_transport(const GhRelayTransport *transport,
  * default is a random label made with the scope; a caller may set a stable
  * one (e.g. "inbox") before start. Never a URL or key: it only needs to be
  * distinct. */
+/* A purpose label for the same account and group relay, without raw identifiers. */
+gchar *gh_relay_group_isolation(const gchar *account, const gchar *url);
 void gh_relay_scope_set_isolation(GhRelayScope *scope, const gchar *isolation);
 const gchar *gh_relay_scope_get_isolation(const GhRelayScope *scope);
 

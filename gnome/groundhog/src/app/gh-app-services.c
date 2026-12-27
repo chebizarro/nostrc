@@ -3084,6 +3084,7 @@ gh_app_services_attach_window(GhAppServices *self, GhWindow *window)
     .account_store = self->account_store,
     .inbox = self->inbox,
     .settings = self->settings,
+    .directory = gh_app_outbox_get_directory(self->outbox),
 #if GROUNDHOG_HAVE_EXPIRY
     .expiry = self->expiry,
 #endif

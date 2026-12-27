@@ -249,6 +249,15 @@ gh_relay_publish_new(guint64 generation, const gchar *event_json,
   return publish;
 }
 
+void
+gh_relay_publish_set_isolation(GhRelayPublish *publish, const gchar *isolation)
+{
+  g_return_if_fail(publish != NULL && !publish->started);
+  g_return_if_fail(isolation != NULL && *isolation);
+  g_free(publish->isolation);
+  publish->isolation = g_strdup(isolation);
+}
+
 const gchar *
 gh_relay_publish_get_isolation(const GhRelayPublish *publish)
 {

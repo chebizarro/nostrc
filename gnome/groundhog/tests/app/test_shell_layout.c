@@ -445,7 +445,7 @@ test_window_structure(void)
 static void
 collect_shortcuts(GtkWidget *widget, GPtrArray *accels)
 {
-  if (GTK_IS_SHORTCUTS_SHORTCUT(widget)) {
+  if (GTK_IS_SHORTCUTS_SHORTCUT(widget) && gtk_widget_get_visible(widget)) {
     g_autofree char *accelerator = NULL;
     g_object_get(widget, "accelerator", &accelerator, NULL);
     g_auto(GStrv) parts = g_strsplit(accelerator ? accelerator : "", " ", -1);
@@ -492,6 +492,9 @@ test_shortcuts_bound_and_listed(void)
     { "win.previous-conversation", { "<Alt>Up", "<Control>Page_Up", NULL } },
     { "win.next-conversation", { "<Alt>Down", "<Control>Page_Down", NULL } },
     { "win.new-message", { "<Control>n", NULL } },
+#ifdef GROUNDHOG_HAVE_GROUP_SHORTCUT
+    { "win.new-group", { "<Control><Shift>n", NULL } },
+#endif
     { "win.conversation-info", { "<Control>i", NULL } },
     { "win.show-help-overlay", { "<Control>question", NULL } },
     { "win.call-toggle-mute", { "<Control><Shift>m", NULL } },

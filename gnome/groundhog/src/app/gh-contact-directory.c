@@ -374,8 +374,10 @@ contact_offer(GhContactDirectory *self, Contact *contact, NostrEvent *event, con
       return FALSE;
     gboolean truncated = FALSE;
     GStrv relays = inbox_relays(event, &truncated);
-    if (fetch && contact->inbox_id &&
-        !strv_equal0((const gchar *const *)relays, (const gchar *const *)contact->inbox_relays))
+    if (fetch && ((contact->inbox_id &&
+                   !strv_equal0((const gchar *const *)relays,
+                                 (const gchar *const *)contact->inbox_relays)) ||
+                  (!contact->inbox_id && contact->inbox_checked && relays && relays[0])))
       g_hash_table_add(fetch->inbox_changed, g_strdup(contact->pubkey));
     g_free(contact->inbox_id);
     g_free(contact->inbox_json);
@@ -878,8 +880,11 @@ fetch_complete(gpointer data)
     Contact *contact = g_hash_table_lookup(self->contacts, g_ptr_array_index(fetch->authors, i));
     if (!contact)
       continue;
-    if (LOOKUP_ASKS_INBOX(fetch->kinds))
+    if (LOOKUP_ASKS_INBOX(fetch->kinds)) {
+      if (!contact->inbox_id && stale(self, contact->inbox_checked) && !fetch->waiters->len)
+        g_hash_table_add(fetch->inbox_changed, g_strdup(contact->pubkey));
       contact->inbox_checked = now;
+    }
     if (LOOKUP_ASKS_PROFILE(fetch->kinds))
       contact->profile_checked = now;
   }
@@ -1543,6 +1548,28 @@ gh_contact_directory_dup_conversation_title(GhContactDirectory *self,
     g_string_append(title, name);
   }
   return g_string_free(title, FALSE);
+}
+
+gboolean
+gh_contact_directory_peek_inbox(GhContactDirectory *self, const gchar *pubkey,
+                                GhInboxStatus *status)
+{
+  g_return_val_if_fail(GH_IS_CONTACT_DIRECTORY(self) && status, FALSE);
+  if (!pubkey || !self->generation ||
+      !gh_account_controller_is_current(self->accounts, self->generation))
+    return FALSE;
+  Contact *contact = g_hash_table_lookup(self->contacts, pubkey);
+  if (!contact)
+    return FALSE;
+  if (contact->inbox_relays && contact->inbox_relays[0])
+    *status = GH_INBOX_FOUND;
+  else if (contact->inbox_id)
+    *status = GH_INBOX_EMPTY;
+  else if (!stale(self, contact->inbox_checked))
+    *status = GH_INBOX_NOT_FOUND;
+  else
+    return FALSE;
+  return TRUE;
 }
 
 /* ---- GhInboxResolver --------------------------------------------------------------- */

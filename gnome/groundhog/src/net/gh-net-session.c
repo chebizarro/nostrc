@@ -4,6 +4,7 @@
 #include <sys/random.h>
 
 #define PROBE_TIMEOUT_S 10
+#define PASSIVE_PROBE_COOLDOWN (10 * G_TIME_SPAN_SECOND)
 
 G_DEFINE_ENUM_TYPE(GhNetMode, gh_net_mode,
   G_DEFINE_ENUM_VALUE(GH_NET_MODE_SYSTEM, "system"),
@@ -176,6 +177,7 @@ struct _GhNetSession {
   guint64 serial;
   GhNetTorState tor_state;   /* owning context */
   GCancellable *probe;       /* the SOCKS check in flight */
+  gint64 next_passive_probe; /* monotonic time, owning context */
 };
 
 G_DEFINE_FINAL_TYPE(GhNetSession, gh_net_session, G_TYPE_OBJECT)
@@ -290,8 +292,8 @@ on_probe_connected(GObject *source, GAsyncResult *result, gpointer data)
                                   probe->cancellable, on_probe_written, probe);
 }
 
-void
-gh_net_session_check_tor(GhNetSession *self)
+static void
+check_tor(GhNetSession *self, gboolean show_checking)
 {
   g_return_if_fail(GH_IS_NET_SESSION(self));
   g_mutex_lock(&self->lock);
@@ -299,8 +301,11 @@ gh_net_session_check_tor(GhNetSession *self)
   g_autofree gchar *address = g_strdup(self->tor_address);
   guint64 serial = self->serial;
   g_mutex_unlock(&self->lock);
-  if (!tor || self->probe)
+  gint64 now = g_get_monotonic_time();
+  if (!tor || self->probe || (!show_checking && now < self->next_passive_probe))
     return;
+  if (!show_checking)
+    self->next_passive_probe = now + PASSIVE_PROBE_COOLDOWN;
   g_autofree gchar *normalized = normalized_proxy_address(address);
   g_autoptr(GSocketConnectable) connectable =
     normalized ? g_network_address_parse(normalized, GH_NET_TOR_DEFAULT_PORT, NULL) : NULL;
@@ -308,7 +313,8 @@ gh_net_session_check_tor(GhNetSession *self)
     set_tor_state(self, GH_NET_TOR_UNREACHABLE);
     return;
   }
-  set_tor_state(self, GH_NET_TOR_CHECKING);
+  if (show_checking)
+    set_tor_state(self, GH_NET_TOR_CHECKING);
   Probe *probe = g_new0(Probe, 1);
   probe->session = g_object_ref(self);
   probe->serial = serial;
@@ -320,6 +326,12 @@ gh_net_session_check_tor(GhNetSession *self)
   g_socket_client_set_timeout(client, PROBE_TIMEOUT_S);
   g_socket_client_connect_async(client, connectable, probe->cancellable, on_probe_connected,
                                 probe);
+}
+
+void
+gh_net_session_check_tor(GhNetSession *self)
+{
+  check_tor(self, TRUE);
 }
 
 static void
@@ -345,6 +357,7 @@ apply(GhNetSession *self, GhNetMode mode, const gchar *tor_address)
   g_mutex_unlock(&self->lock);
   if (same)
     return;
+  self->next_passive_probe = 0;
   cancel_probe(self);
   if (mode == GH_NET_MODE_TOR)
     gh_net_session_check_tor(self);
@@ -479,7 +492,9 @@ deliver_report(gpointer data)
       cancel_probe(self);
       set_tor_state(self, GH_NET_TOR_READY);
     } else {
-      gh_net_session_check_tor(self);
+      /* A relay failure does not mean the proxy failed. Keep the current
+       * status until the coalesced SOCKS probe gives a definitive answer. */
+      check_tor(self, FALSE);
     }
   }
   return G_SOURCE_REMOVE;

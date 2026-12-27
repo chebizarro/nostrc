@@ -234,6 +234,10 @@ start_discovery(GhAccountRelays *self, const gchar *npub)
     ? gh_relay_scope_new_with_transport(self->generation, filters, &self->transport,
                                         self->transport_data, on_scope_update, self)
     : gh_relay_scope_new(self->generation, filters, on_scope_update, self);
+  g_autofree gchar *account_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256,
+                                                                  self->pubkey_hex, -1);
+  g_autofree gchar *isolation = g_strconcat(account_hash, "/self-discovery", NULL);
+  gh_relay_scope_set_isolation(self->scope, isolation);
   GhAuthPolicy *policy = gh_auth_policy_get_for_accounts(self->accounts);
   for (guint i = 0; urls[i]; i++) {
     g_autoptr(GError) error = NULL;

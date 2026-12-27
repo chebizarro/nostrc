@@ -657,7 +657,8 @@ test_expiry_ex1_outbox(void)
   g_autofree gchar *stays_id = event_id_of(stays_entry->rumor_json);
   assert_layers(stored_wrap(stays_entry, GH_STORE_OUTBOX_ROLE_RECIPIENT_WRAP), KEY_BOB, 0, 0,
                 stays_id, 0);
-  g_assert_cmpint(gh_expiry_get_next_run(expiry), ==, 0);
+  /* With no message expiry, the daily settled-wrap purge is still due. */
+  g_assert_cmpint(gh_expiry_get_next_run(expiry), ==, T0 + DAY);
 
   /* One day: the timer is kept in the store; the next message expires at
    * send + 1 day inside, and each seal and wrap later (fixed draws). */

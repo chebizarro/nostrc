@@ -301,6 +301,14 @@ gh_relay_scope_set_signer_control(GhRelayScope *scope)
 }
 gboolean gh_relay_scope_is_signer_control(const GhRelayScope *scope) { return scope->signer_control; }
 
+gchar *
+gh_relay_group_isolation(const gchar *account, const gchar *url)
+{
+  g_autofree gchar *acct = g_compute_checksum_for_string(G_CHECKSUM_SHA256, account, -1);
+  g_autofree gchar *relay = g_compute_checksum_for_string(G_CHECKSUM_SHA256, url, -1);
+  return g_strconcat(acct, "/group/", relay, NULL);
+}
+
 void
 gh_relay_scope_set_isolation(GhRelayScope *scope, const gchar *isolation)
 {

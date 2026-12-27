@@ -1128,6 +1128,8 @@ relay_resubscribe(Relay *relay)
     ? gh_relay_scope_new_with_transport(self->generation, filters, &self->scope_transport,
                                         self->scope_data, on_scope_update, relay)
     : gh_relay_scope_new(self->generation, filters, on_scope_update, relay);
+  g_autofree gchar *isolation = gh_relay_group_isolation(self->account, relay->url);
+  gh_relay_scope_set_isolation(scope, isolation);
   if (self->custom_scope && self->has_scope_auth)
     gh_relay_scope_set_auth_transport(scope, &self->scope_auth);
   /* Past the relay's result cap (nostrc-cpwf, nostrc-x055). */
@@ -4174,6 +4176,8 @@ thread_next(GhNip29Room *room)
     ? gh_relay_scope_new_with_transport(self->generation, filters, &self->scope_transport,
                                         self->scope_data, thread_scope_update, room)
     : gh_relay_scope_new(self->generation, filters, thread_scope_update, room);
+  g_autofree gchar *isolation = gh_relay_group_isolation(self->account, room_relay(room));
+  gh_relay_scope_set_isolation(scope, isolation);
   read->scope = scope;
   if (self->custom_scope && self->has_scope_auth)
     gh_relay_scope_set_auth_transport(scope, &self->scope_auth);
@@ -4263,6 +4267,8 @@ history_start_page(GhNip29Room *room)
     ? gh_relay_scope_new_with_transport(self->generation, filters, &self->scope_transport,
                                         self->scope_data, on_history_scope_update, room)
     : gh_relay_scope_new(self->generation, filters, on_history_scope_update, room);
+  g_autofree gchar *isolation = gh_relay_group_isolation(self->account, room_relay(room));
+  gh_relay_scope_set_isolation(scope, isolation);
   if (self->custom_scope && self->has_scope_auth)
     gh_relay_scope_set_auth_transport(scope, &self->scope_auth);
   g_autoptr(GError) error = NULL;

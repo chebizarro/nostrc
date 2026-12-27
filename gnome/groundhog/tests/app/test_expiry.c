@@ -639,7 +639,7 @@ test_ex3_purge_on_time(void)
   g_assert_cmpstr(order_after, ==, expected_after);
   g_assert_cmpuint(gh_conversation_get_unread_count(room), ==, 1);
   g_assert_cmpint(wal_size(f.store), ==, 0);
-  g_assert_cmpint(gh_expiry_get_next_run(f.expiry), ==, 0);
+  g_assert_cmpint(gh_expiry_get_next_run(f.expiry), ==, now(&f) + DAY);
   assert_read_state_consistent(f.store);
 
   /* A room whose last message expires is unlisted, as a restart would. */
@@ -688,7 +688,7 @@ test_ex3_at_open(void)
   g_assert_true(is_seen(f.store, goes_id));
   g_assert_cmpuint(f.purges, ==, 1);
   g_assert_cmpstr(g_ptr_array_index(f.purged, 0), ==, goes_id);
-  g_assert_cmpint(gh_expiry_get_next_run(f.expiry), ==, 0);
+  g_assert_cmpint(gh_expiry_get_next_run(f.expiry), ==, now(&f) + DAY);
   g_assert_cmpuint(n_items(gh_conversation_store_lookup(f.model, ab)), ==, 1);
   assert_read_state_consistent(f.store);
 
@@ -795,7 +795,7 @@ test_ex4_arrival(void)
   Fixture f;
   fixture_init(&f, TRUE);
   g_assert_true(gh_expiry_purge(f.expiry, NULL));
-  g_assert_cmpint(gh_expiry_get_next_run(f.expiry), ==, 0);
+  g_assert_cmpint(gh_expiry_get_next_run(f.expiry), ==, now(&f) + DAY);
   /* Expired by its rumor tag, exactly now, or by the seal's or wrap's. */
   Rumor gone = { hex_bob, hex_alice, T0 - 10, "gone", NULL, T0 - 1 };
   Rumor edge = { hex_bob, hex_alice, T0 - 9, "edge", NULL, T0 };
@@ -807,7 +807,7 @@ test_ex4_arrival(void)
   g_assert_cmpint(deliver(&f, &edge, "w/edge", 0), ==, GH_CONVERSATION_ADD_HIDDEN);
   g_assert_cmpint(deliver(&f, &outer, "w/outer", T0 - 5), ==, GH_CONVERSATION_ADD_HIDDEN);
   /* EX-4: recorded as seen only: not stored, never listed or announced
-   * (nothing to notify), and nothing scheduled. */
+   * (nothing to notify), and no message expiry scheduled. */
   const gchar *ids[] = { gone_id, edge_id, outer_id };
   for (guint i = 0; i < G_N_ELEMENTS(ids); i++) {
     g_assert_true(is_seen(f.store, ids[i]));
@@ -817,7 +817,7 @@ test_ex4_arrival(void)
   g_assert_cmpint(sql_int(f.store, "SELECT count(*) FROM conversations"), ==, 0);
   g_assert_cmpuint(n_items(f.model), ==, 0);
   g_assert_cmpuint(f.added, ==, 0);
-  g_assert_cmpint(gh_expiry_get_next_run(f.expiry), ==, 0);
+  g_assert_cmpint(gh_expiry_get_next_run(f.expiry), ==, now(&f) + DAY);
   /* Another wrap of it (backfill) does not bring it back. */
   g_assert_cmpint(deliver(&f, &gone, "w/gone-again", 0), ==, GH_CONVERSATION_ADD_DUPLICATE);
   g_assert_cmpuint(n_items(f.model), ==, 0);
@@ -899,10 +899,10 @@ test_ex5_retention(void)
   assert_read_state_consistent(f.store);
   g_assert_cmpint(gh_expiry_get_next_run(f.expiry), ==, now(&f) + DAY);
 
-  /* Keep forever: no more daily runs. A year: runs now, keeps "fresh". */
+  /* Keep forever: the daily run still prunes aged wraps. A year: runs now, keeps "fresh". */
   gh_expiry_set_retention_days(f.expiry, 0);
   g_assert_cmpint(gh_expiry_get_retention_days(f.expiry), ==, 0);
-  g_assert_cmpint(gh_expiry_get_next_run(f.expiry), ==, 0);
+  g_assert_cmpint(gh_expiry_get_next_run(f.expiry), ==, now(&f) + DAY);
   gh_expiry_set_retention_days(f.expiry, 365);
   g_assert_cmpint(gh_expiry_get_next_run(f.expiry), ==, now(&f));
   run_due(&f);

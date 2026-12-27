@@ -589,7 +589,10 @@ A self-copy failure never changes the status. It adds the secondary note "Not sa
   3. Delete the Secret Service item, then unlink the account directory. Deleting the key first crypto-shreds anything the unlink misses.
   4. Clear `current-npub` only if it equals this account.
 
-  The signer's identity and Gnostr are untouched (ST-8).
+  The signer's identity and Gnostr are untouched (ST-8). Keep Groundhog open until deletion
+  finishes. Quitting after the storage key is deleted can leave unreadable files
+  behind. On the next launch, **Start Fresh on This Device…** can remove the
+  remaining files and create a new store.
 - **Export (D7).** None in v1. Onboarding and Preferences state: "Groundhog keeps your messages on this device only. Private messages can be downloaded again from your relays with your key; encrypted group history can't." A future export excludes MLS secret state: restoring stale MLS state forks epochs and reuses secrets.
 
 ### 3.9 MLS state (D5)

@@ -32,6 +32,9 @@ static const struct {
   { "win.previous-conversation", { "<Alt>Up", "<Control>Page_Up", NULL } },
   { "win.next-conversation", { "<Alt>Down", "<Control>Page_Down", NULL } },
   { "win.new-message", { "<Control>n", NULL } },
+#ifdef GROUNDHOG_HAVE_GROUP_SHORTCUT
+  { "win.new-group", { "<Control><Shift>n", NULL } },
+#endif
   /* Installed by gh_conversation_info_attach() (G19), enabled while a
    * private conversation is shown. */
   { "win.conversation-info", { "<Control>i", NULL } },
@@ -251,6 +254,9 @@ gh_window_init(GhWindow *self)
 
   g_autoptr(GtkBuilder) builder =
     gtk_builder_new_from_resource("/org/nostr/Groundhog/ui/gh-shortcuts-window.ui");
+#ifdef GROUNDHOG_HAVE_GROUP_SHORTCUT
+  gtk_widget_set_visible(GTK_WIDGET(gtk_builder_get_object(builder, "new_group_shortcut")), TRUE);
+#endif
   gtk_application_window_set_help_overlay(
     GTK_APPLICATION_WINDOW(self),
     GTK_SHORTCUTS_WINDOW(gtk_builder_get_object(builder, "help_overlay")));

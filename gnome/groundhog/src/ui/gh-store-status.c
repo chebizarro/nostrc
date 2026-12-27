@@ -197,7 +197,8 @@ gh_store_status_confirm_start_fresh(GtkWidget *parent, GhAccountStore *store)
                 "Private messages can be downloaded again from your relays with your key; "
                 "encrypted group history can't.")
             : _("The key to your saved messages is missing from the keyring, so they can't be "
-                "opened. Starting fresh deletes them from this device and saves new messages "
+                "opened. This can happen if Groundhog quit while deleting local messages. "
+                "Starting fresh deletes the remaining files from this device and saves new messages "
                 "from now on.\n\n"
                 "Private messages can be downloaded again from your relays with your key; "
                 "encrypted group history can't. If you can bring back the keyring that held "
