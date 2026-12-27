@@ -562,6 +562,17 @@ static const gchar schema_v17[] =
   "CREATE INDEX agent_activity_turn ON agent_activity_events(backend,room_key,author,request_id,turn_id);"
   "CREATE INDEX agent_activity_expiry ON agent_activity_events(expires_at) WHERE expires_at IS NOT NULL;";
 
+/* Local MLS events are separate from messages and from libmarmot's
+ * disposable message and group-secret rows. */
+static const gchar schema_v18[] =
+  "CREATE TABLE mls_departures ("
+  " conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,"
+  " epoch INTEGER NOT NULL,"
+  " pubkey TEXT NOT NULL,"
+  " created_at INTEGER NOT NULL,"
+  " PRIMARY KEY (conversation_id, epoch, pubkey)"
+  ") WITHOUT ROWID;";
+
 static const GhStoreMigration migrations[] = {
   { 1, "Groundhog store schema v1 (privacy charter §3.3)", schema_v1 },
   { 2, "MLS state for libmarmot's MarmotStorage (charter §3.9, G23)", schema_v2 },
@@ -580,6 +591,7 @@ static const GhStoreMigration migrations[] = {
   { 15, "Preserve MIP-01 image-key version in groups and snapshots (nostrc-x215)", schema_v15 },
   { 16, "Buzz Workspace state and thread relations (nostrc-dsdu3.3)", schema_v16 },
   { 17, "Durable agent activity sidecar", schema_v17 },
+  { 18, "Local MLS departure history", schema_v18 },
 };
 
 G_STATIC_ASSERT(G_N_ELEMENTS(migrations) == GH_STORE_SCHEMA_VERSION);

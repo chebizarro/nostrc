@@ -3173,6 +3173,13 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
         return EVENT_OTHER;
       }
   }
+  if (commit && !gh_mls_commit_store_departures(self->store, self->marmot, self->storage,
+                                               group->gid_hex, &result, created_at, &error)) {
+    g_message("Groundhog could not store an encrypted-group departure: %s", error->message);
+    gh_store_rollback(self->store);
+    marmot_message_result_free(&result);
+    return EVENT_OTHER;
+  }
   marmot_message_result_free(&result);
   /* libmarmot rolled a failed operation back itself; its deliberate
    * outcomes (a deferred competing Commit) are kept. */
@@ -4094,6 +4101,12 @@ after_commit(GhMlsGroup *group)
   if (group->refused_json)
     set_refused(group, NULL, GH_MLS_REFUSAL_NONE);
   group_refresh(group);
+  if (account_matches_model(group->service)) {
+    GhConversation *room = gh_conversation_store_lookup(group->service->conversations,
+                                                        group->room_id);
+    if (room)
+      gh_conversation_departures_changed(room);
+  }
   retry_held(group);
   welcomes_pump(group);
   /* nostrc-2um6: a new epoch makes a leave proposal stale (ours is made

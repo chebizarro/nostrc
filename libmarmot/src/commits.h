@@ -332,6 +332,8 @@ MARMOT_TEST_API MarmotError marmot_commit_has_pending(Marmot *m, MarmotGroup *gr
  *   a storage error keeps it (merge again, or clear).
  */
 MARMOT_TEST_API MarmotError marmot_commit_merge_pending(Marmot *m, MarmotGroup *group);
+MarmotError marmot_commit_merge_pending_with_result(Marmot *m, MarmotGroup *group,
+                                                   MarmotMessageResult *result);
 
 /**
  * Discard the pending Commit (no relay accepted it) and re-process the

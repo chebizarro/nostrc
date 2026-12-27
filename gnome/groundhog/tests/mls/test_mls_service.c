@@ -5233,6 +5233,33 @@ is_leaving(gpointer data)
   return gh_mls_group_get_leaving(data);
 }
 
+typedef struct {
+  WireRelay *relay;
+  guint n;
+} StoredAtLeast;
+
+static gboolean
+stored_at_least(gpointer data)
+{
+  StoredAtLeast *count = data;
+  return count->relay->stored->len >= count->n;
+}
+
+static void
+assert_one_departure(App *app, const gchar *room_id, const gchar *who)
+{
+  GhConversation *room = gh_conversation_store_lookup(app->model, room_id);
+  g_assert_nonnull(room);
+  g_autoptr(GVariant) departures = gh_conversation_load_departures(room);
+  g_assert_nonnull(departures);
+  g_assert_cmpuint(g_variant_n_children(departures), ==, 1);
+  const gchar *pubkey;
+  gint64 at;
+  g_variant_get_child(departures, 0, "(&sx)", &pubkey, &at);
+  g_assert_cmpstr(pubkey, ==, who);
+  g_assert_cmpint(at, >, 0);
+}
+
 /* Carol (not an admin) leaves for everyone while Alice and Bob are offline:
  * her leave request survives a restart and is published again; when they
  * come back an admin commits it after the jitter, both report "member-left",
@@ -5276,6 +5303,7 @@ member_leaves(gboolean legacy)
 
   set_online(alice, FALSE);
   set_online(bob, FALSE);
+  StoredAtLeast proposal_kept = { &w.g, w.g.stored->len + 1 };
   g_autoptr(GError) error = NULL;
   g_assert_true(gh_mls_service_leave(carol->service, gc, &error));
   g_assert_no_error(error);
@@ -5288,15 +5316,25 @@ member_leaves(gboolean legacy)
   g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
   g_clear_error(&error);
 
+  spin_until(stored_at_least, &proposal_kept, "the relay keeping Carol's proposal");
+
   /* The leave request is durable: after a restart it is still Leaving. */
   app_restart(carol);
   gc = gh_mls_service_lookup(carol->service, room);
   g_assert_nonnull(gc);
   spin_until(is_leaving, gc, "Carol still leaving after a restart");
 
+  /* Stop the Commit echo on both relays. Alice can update only from OK;
+   * peers must wait for the actual Commit. */
+  w.g.withhold_new = w.h.withhold_new = TRUE;
   set_online(alice, TRUE);
-  set_online(bob, TRUE);
   wait_members(ga, 2);
+  assert_one_departure(alice, room, hex[CAROL]);
+  w.g.withhold_new = w.h.withhold_new = FALSE;
+  WireStored *departure = last_stored_445(&w.g);
+  wire_relay_release(&w.g, departure->id);
+  wire_relay_release(&w.h, departure->id);
+  set_online(bob, TRUE);
   wait_members(gb, 2);
   spin_until(group_ended, gc, "Carol's leave confirmed");
   g_assert_cmpint(gh_mls_group_get_end(gc), ==, GH_MLS_GROUP_END_LEFT);
@@ -5308,18 +5346,27 @@ member_leaves(gboolean legacy)
   g_assert_cmpstr(g_ptr_array_index(bob_log.left, 0), ==, hex[CAROL]);
   g_assert_cmpuint(gh_mls_group_get_epoch(ga), ==, gh_mls_group_get_epoch(gb));
 
+  assert_one_departure(alice, room, hex[CAROL]);
+  assert_one_departure(bob, room, hex[CAROL]);
+  assert_one_departure(carol, room, hex[CAROL]);
+  /* Deliver the same Commit again, then a chat message on that relay as a
+   * barrier. Neither an own relay echo nor a received duplicate adds a row. */
+  wire_broadcast(&w.g, last_stored_445(&w.g));
   send_text(alice, ga, "after carol left");
   wait_message(bob, room, "after carol left");
+  assert_one_departure(bob, room, hex[CAROL]);
   send_text(bob, gb, "bob after carol left");
   wait_message(alice, room, "bob after carol left");
   drain();
   g_assert_null(find_message(carol, room, "after carol left"));
 
-  /* Carol's end survives a restart. */
+  /* The leaver's history survives the final end and a restart. */
   app_restart(carol);
   gc = gh_mls_service_lookup(carol->service, room);
   g_assert_cmpint(gh_mls_group_get_end(gc), ==, GH_MLS_GROUP_END_LEFT);
   g_assert_false(gh_mls_group_get_active(gc));
+
+  assert_one_departure(carol, room, hex[CAROL]);
 
   /* An admin's Leave is on this device only, and says so. */
   g_assert_true(gh_mls_service_leave(alice->service, ga, &error));
@@ -5368,6 +5415,13 @@ admin_leaves(gboolean transfer)
   g_assert_cmpuint(gh_mls_group_get_epoch(gb), ==, epoch + 2);
   g_auto(GStrv) members = gh_mls_group_dup_members(gb);
   g_assert_cmpstr(members[0], ==, hex[BOB]);
+  g_autofree gchar *room = g_strdup(gh_mls_group_get_room_id(gb));
+  assert_one_departure(bob, room, hex[ALICE]);
+  app_restart(bob);
+  gb = gh_mls_service_lookup(bob->service, room);
+  g_assert_nonnull(gb);
+  wait_live(gb);   /* relay backfill has completed */
+  assert_one_departure(bob, room, hex[ALICE]);
   world_down(&w);
 }
 
@@ -5385,18 +5439,6 @@ static void
 test_member_leaves_legacy(void)
 {
   member_leaves(TRUE);
-}
-
-typedef struct {
-  WireRelay *relay;
-  guint n;
-} StoredAtLeast;
-
-static gboolean
-stored_at_least(gpointer data)
-{
-  StoredAtLeast *count = data;
-  return count->relay->stored->len >= count->n;
 }
 
 static gboolean
