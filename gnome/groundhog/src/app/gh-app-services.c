@@ -1731,6 +1731,14 @@ static gboolean
 background_init(GhAppServices *self, GError **error)
 {
   (void)error;
+#if GROUNDHOG_HAVE_ONBOARDING
+  /* Do not start holding a first-run process in the background before
+   * Privacy gets a chance to ask. Preserve earlier explicit choices. */
+  g_autofree gchar *account = g_settings_get_string(self->settings, "current-npub");
+  g_autoptr(GVariant) choice = g_settings_get_user_value(self->settings, "run-in-background");
+  if (!*account && !choice)
+    g_settings_set_boolean(self->settings, "run-in-background", FALSE);
+#endif
   GhBackgroundConfig config = {
     .settings = self->settings,
 #if GROUNDHOG_HAVE_ACCOUNT_STORE

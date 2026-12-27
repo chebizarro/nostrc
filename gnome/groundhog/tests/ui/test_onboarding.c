@@ -1430,6 +1430,8 @@ test_signer_denied(Fixture *f, gconstpointer data)
   act(f, "onboarding.publish");
   gh_test_spin_until(setup_finished, f);
   act(f, "onboarding.later");
+  g_assert_cmpstr(gh_onboarding_view_get_page(f->view), ==, "privacy");
+  act(f, "onboarding.privacy-continue");
   g_assert_cmpstr(root_page(f), ==, "main");
   assert_setup_banner(f);
   g_assert_cmpuint(connections(f), ==, 0);
