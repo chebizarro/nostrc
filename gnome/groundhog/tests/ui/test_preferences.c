@@ -1179,7 +1179,7 @@ test_published_relays(Fixture *f, gconstpointer data)
   /* Setting both relay lists shows the section and populates each list. */
   const gchar *const inbox_urls[] = { "wss://inbox.example.com", "wss://inbox2.example.com", NULL };
   const gchar *const write_urls[] = { "wss://relay.example.com", NULL };
-  gh_preferences_dialog_set_published_relays(f->dialog, inbox_urls, write_urls);
+  gh_preferences_dialog_set_published_relays(f->dialog, inbox_urls, write_urls, write_urls);
   g_assert_true(gtk_widget_get_visible(group));
   g_assert_true(gtk_widget_get_visible(GTK_WIDGET(inbox)));
   g_assert_true(gtk_widget_get_visible(GTK_WIDGET(write)));
@@ -1196,19 +1196,19 @@ test_published_relays(Fixture *f, gconstpointer data)
   g_assert_cmpstr(row_title(write, 0), ==, "wss://relay.example.com");
 
   /* Only inbox relays, no write relays: section shown, write list hidden. */
-  gh_preferences_dialog_set_published_relays(f->dialog, inbox_urls, NULL);
+  gh_preferences_dialog_set_published_relays(f->dialog, inbox_urls, NULL, NULL);
   g_assert_true(gtk_widget_get_visible(group));
   g_assert_true(gtk_widget_get_visible(GTK_WIDGET(inbox)));
   g_assert_false(gtk_widget_get_visible(GTK_WIDGET(write_group)));
 
   /* Clearing both hides the section. */
-  gh_preferences_dialog_set_published_relays(f->dialog, NULL, NULL);
+  gh_preferences_dialog_set_published_relays(f->dialog, NULL, NULL, NULL);
   g_assert_false(gtk_widget_get_visible(group));
 
   /* "Change Relays…" emits the change-relays signal. */
   guint changed = 0;
   g_signal_connect(f->dialog, "change-relays", G_CALLBACK(change_relays_handler), &changed);
-  gh_preferences_dialog_set_published_relays(f->dialog, inbox_urls, write_urls);
+  gh_preferences_dialog_set_published_relays(f->dialog, inbox_urls, write_urls, write_urls);
   present(f, 800, 700);
   g_signal_emit_by_name(change, "clicked");
   drain_idle();
@@ -1222,13 +1222,13 @@ test_relay_layout(Fixture *f, gconstpointer data)
 {
   (void)data;
   const gchar *urls[] = { "wss://relay.example.com", NULL };
-  gh_preferences_dialog_set_published_relays(f->dialog, urls, urls);
+  gh_preferences_dialog_set_published_relays(f->dialog, urls, urls, urls);
   present(f, 800, 700);
   adw_preferences_dialog_set_visible_page_name(ADW_PREFERENCES_DIALOG(f->dialog), "network");
   drain_idle();
   gtk_test_widget_wait_for_draw(GTK_WIDGET(f->window));
-  const gchar *lists[] = { "inbox_relays_list", "write_relays_list" };
-  const gchar *groups[] = { "inbox_relays_group", "write_relays_group" };
+  const gchar *lists[] = { "inbox_relays_list", "write_relays_list", "read_relays_list" };
+  const gchar *groups[] = { "inbox_relays_group", "write_relays_group", "read_relays_group" };
   for (guint i = 0; i < G_N_ELEMENTS(lists); i++) {
     GtkWidget *group = child(f, groups[i]);
     GtkListBox *list = child(f, lists[i]);
@@ -1254,17 +1254,17 @@ test_relay_layout(Fixture *f, gconstpointer data)
   }
 }
 
-typedef struct { guint adds, removes; gint kind; gchar *url; } RelayEdits;
-static void relay_added(GhPreferencesDialog *dialog, gint kind, const gchar *url, RelayEdits *edits)
+typedef struct { guint adds, removes; gint kind; gboolean read_role; gchar *url; } RelayEdits;
+static void relay_added(GhPreferencesDialog *dialog, gint kind, const gchar *url, gboolean read_role, RelayEdits *edits)
 {
   (void)dialog;
-  edits->adds++; edits->kind = kind;
+  edits->adds++; edits->kind = kind; edits->read_role = read_role;
   g_free(edits->url); edits->url = g_strdup(url);
 }
-static void relay_removed(GhPreferencesDialog *dialog, gint kind, const gchar *url, RelayEdits *edits)
+static void relay_removed(GhPreferencesDialog *dialog, gint kind, const gchar *url, gboolean read_role, RelayEdits *edits)
 {
   (void)dialog;
-  edits->removes++; edits->kind = kind;
+  edits->removes++; edits->kind = kind; edits->read_role = read_role;
   g_free(edits->url); edits->url = g_strdup(url);
 }
 static GtkWidget *icon_button(GtkWidget *widget, const gchar *icon)
@@ -1280,21 +1280,21 @@ static void test_relay_controls(Fixture *f, gconstpointer data)
 {
   (void)data;
   const gchar *urls[] = { "wss://relay.example.com", NULL };
-  gh_preferences_dialog_set_published_relays(f->dialog, urls, urls);
+  gh_preferences_dialog_set_published_relays(f->dialog, urls, urls, urls);
   present(f, 800, 700);
   adw_preferences_dialog_set_visible_page_name(ADW_PREFERENCES_DIALOG(f->dialog), "network");
   RelayEdits edits = { 0 };
   g_signal_connect(f->dialog, "add-relay", G_CALLBACK(relay_added), &edits);
   g_signal_connect(f->dialog, "remove-relay", G_CALLBACK(relay_removed), &edits);
-  const gchar *lists[] = { "inbox_relays_list", "write_relays_list" };
-  for (guint i = 0; i < 2; i++) {
+  const gchar *lists[] = { "inbox_relays_list", "write_relays_list", "read_relays_list" };
+  for (guint i = 0; i < G_N_ELEMENTS(lists); i++) {
     GtkListBox *list = child(f, lists[i]);
     GtkWidget *entry = GTK_WIDGET(gtk_list_box_get_row_at_index(list, 1));
     g_assert_true(ADW_IS_ENTRY_ROW(entry));
     GtkWidget *add = icon_button(entry, "list-add-symbolic");
     g_assert_nonnull(add);
     g_assert_true(gtk_widget_get_focusable(add));
-    const gchar *label = i == 0 ? "Add Message Relay" : "Add Publish Relay";
+    const gchar *label = i == 0 ? "Add Message Relay" : i == 1 ? "Add Publish Relay" : "Add Read Relay";
     gtk_test_accessible_assert_property(add, GTK_ACCESSIBLE_PROPERTY_LABEL, label);
     gtk_widget_grab_focus(entry);
     gtk_widget_child_focus(entry, GTK_DIR_TAB_FORWARD);
@@ -1311,6 +1311,7 @@ static void test_relay_controls(Fixture *f, gconstpointer data)
     g_signal_emit_by_name(add, "clicked");
     g_assert_cmpuint(edits.adds, ==, i + 1);
     g_assert_cmpint(edits.kind, ==, i == 0 ? 10050 : 10002);
+    g_assert_cmpint(edits.read_role, ==, i == 2);
     g_assert_cmpstr(edits.url, ==, "wss://new.example.com");
     g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(entry)), ==, "");
     /* No optimistic replacement: the service owns the signed full-list update. */
@@ -1320,11 +1321,12 @@ static void test_relay_controls(Fixture *f, gconstpointer data)
     g_signal_emit_by_name(remove, "clicked");
     g_assert_cmpuint(edits.removes, ==, i + 1);
     g_assert_cmpint(edits.kind, ==, i == 0 ? 10050 : 10002);
+    g_assert_cmpint(edits.read_role, ==, i == 2);
     g_assert_cmpstr(edits.url, ==, urls[0]);
     g_assert_cmpuint(n_rows(list), ==, 2);
   }
   const gchar *empty[] = { NULL };
-  gh_preferences_dialog_set_published_relays(f->dialog, empty, empty);
+  gh_preferences_dialog_set_published_relays(f->dialog, empty, empty, empty);
   g_assert_true(gtk_widget_get_visible(child(f, "published_relays_group")));
   g_assert_cmpuint(n_rows(child(f, "inbox_relays_list")), ==, 1);
   g_signal_handlers_disconnect_by_data(f->dialog, &edits);
@@ -1742,7 +1744,7 @@ take_shot(GSettings *settings, const char *dir, const char *page, gboolean confi
   GObject *target = g_object_new(G_TYPE_OBJECT, NULL);
   gh_preferences_dialog_set_account(dialog, NPUB, "Alice");
   const gchar *published[] = { "wss://relay.example.com", NULL };
-  gh_preferences_dialog_set_published_relays(dialog, published, published);
+  gh_preferences_dialog_set_published_relays(dialog, published, published, published);
   gh_preferences_dialog_set_forget_func(dialog, fake_forget_async, fake_forget_finish, target);
   present_window(GTK_WINDOW(window), width, height);
   adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(window));

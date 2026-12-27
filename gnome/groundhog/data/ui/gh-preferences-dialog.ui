@@ -569,6 +569,22 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
                   </object>
                 </child>
                 <child>
+                  <object class="AdwPreferencesGroup" id="read_relays_group">
+                    <property name="title" translatable="yes">Read Relays</property>
+                    <child>
+                      <object class="GtkListBox" id="read_relays_list">
+                        <property name="selection-mode">0</property>
+                        <style>
+                          <class name="boxed-list"/>
+                        </style>
+                        <accessibility>
+                          <property name="label" translatable="yes">Read relays</property>
+                        </accessibility>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+                <child>
                   <object class="GtkButton" id="published_relays_change">
                     <property name="label" translatable="yes">_Change Relays…</property>
                     <property name="use-underline">true</property>

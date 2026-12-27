@@ -528,6 +528,16 @@ template $GhPreferencesDialog: Adw.PreferencesDialog {
           }
         }
 
+        Adw.PreferencesGroup read_relays_group {
+          title: _("Read Relays");
+
+          ListBox read_relays_list {
+            selection-mode: none;
+            styles ["boxed-list"]
+            accessibility { label: _("Read relays"); }
+          }
+        }
+
         Button published_relays_change {
           label: _("_Change Relays…");
           use-underline: true;

@@ -284,10 +284,11 @@ void gh_preferences_dialog_refresh_attachments(GhPreferencesDialog *self);
  * step. */
 void gh_preferences_dialog_set_published_relays(GhPreferencesDialog *self,
                                                 const gchar *const *inbox_relays,
-                                                const gchar *const *write_relays);
+                                                const gchar *const *write_relays,
+                                              const gchar *const *read_relays);
 
 /* Inline relay editing (nostrc-mi1z phase 2): "add-relay" and
- * "remove-relay" carry the kind (10050 or 10002) and the relay URL. The
+ * "remove-relay" carry the kind (10050 or 10002), the relay URL, and a read-role flag. The
  * application handles the check-sign-publish flow and refreshes the
  * section from GhAccountRelays when it settles. */
 
