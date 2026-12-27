@@ -588,6 +588,37 @@ test_mdk_group_unproven_member_default(void)
   gh_mls_member_copy_clear(&carol_copy);
   g_assert_false(gh_mls_group_member_verified_by_welcome(ga, hex[DAVE]));
 
+  /* Bob creates a different group, but Carol adds Alice. Being the
+   * creator alone is not evidence that Bob sent Alice's Welcome. */
+  mdk_peer("bob", BOB);
+  g_autofree gchar *carol_published = mdk_publish_key_package(&w, "carol");
+  g_assert_nonnull(carol_published);
+  g_autoptr(JsonObject) carol_view = NULL;
+  g_autofree gchar *carol_kp = mdk_fetch_key_package(&w, "bob", CAROL, &carol_view);
+  g_assert_true(json_object_get_boolean_member(carol_view, "parsed"));
+  g_autoptr(JsonObject) bob_made = mdk_call(&driver,
+    "\"cmd\":\"create_group\",\"peer\":\"bob\",\"name\":\"Bob and Carol\","
+    "\"description\":\"interop\",\"relays\":[\"%s\"],\"admins\":[\"%s\",\"%s\"],"
+    "\"key_packages\":[%s],\"welcome_relays\":[\"%s\"]",
+    w.g.url, hex[BOB], hex[CAROL], carol_kp, w.x.url);
+  g_autofree gchar *bob_group = NULL;
+  g_autoptr(JsonObject) carol_state = mdk_join(&w, "carol", hex[BOB], &bob_group);
+  g_assert_cmpstr(bob_group, ==, json_object_get_string_member(bob_made, "group"));
+  g_autofree gchar *alice_kp = NULL;
+  check_mdk_reads_key_package(&w, "carol", ALICE, &alice_kp);
+  g_autoptr(JsonObject) carol_added = mdk_call(&driver,
+    "\"cmd\":\"add_members\",\"peer\":\"carol\",\"group\":\"%s\",\"key_packages\":[%s],"
+    "\"welcome_relays\":[\"%s\"]", bob_group, alice_kp, w.x.url);
+  GhMlsGroup *second = join(alice, CAROL);
+  assert_converged(second, carol_added);
+  GhMlsMemberIdentity bob_identity = gh_mls_group_get_member_identity(second, hex[BOB], NULL);
+  g_assert_cmpint(bob_identity, ==, GH_MLS_MEMBER_UNVERIFIED);
+  GhMlsMemberCopy bob_copy = gh_mls_member_copy(bob_identity, NULL, FALSE,
+    gh_mls_group_member_verified_by_welcome(second, hex[BOB]));
+  g_assert_cmpstr(bob_copy.badge, ==, "Identity not verified");
+  gh_mls_member_copy_clear(&bob_copy);
+  g_assert_true(gh_mls_group_member_verified_by_welcome(second, hex[CAROL]));
+
   world_down(&w);
   mdk_driver_stop(&driver);
 }
