@@ -1247,10 +1247,8 @@ bind_row_common(NostrGtkTimelineView *self,
         if (reposted_id) {
           /* Mark this as a repost and set reposter info */
           nostr_gtk_note_card_row_set_is_repost(NOSTR_GTK_NOTE_CARD_ROW(row), TRUE);
-          nostr_gtk_note_card_row_set_repost_info(NOSTR_GTK_NOTE_CARD_ROW(row),
-                                                pubkey,   /* reposter pubkey */
-                                                display ? display : (handle ? handle : NULL), /* reposter name */
-                                                created_at); /* repost timestamp */
+          nostr_gtk_note_card_row_set_repost_attribution(NOSTR_GTK_NOTE_CARD_ROW(row),
+                                                       display ? display : handle);
 
           if (is_snapshot_row) {
             if (snapshot_vm)

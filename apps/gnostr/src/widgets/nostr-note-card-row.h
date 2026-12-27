@@ -359,6 +359,9 @@ void nostr_gtk_note_card_row_set_reply_count(NostrGtkNoteCardRow *self, guint co
 void nostr_gtk_note_card_row_set_is_own_note(NostrGtkNoteCardRow *self, gboolean is_own);
 void nostr_gtk_note_card_row_set_logged_in(NostrGtkNoteCardRow *self, gboolean logged_in);
 
+void nostr_gtk_note_card_row_set_repost_attribution(NostrGtkNoteCardRow *self,
+                                                    const char *reposter_display_name);
+G_DEPRECATED_FOR(nostr_gtk_note_card_row_set_repost_attribution)
 void nostr_gtk_note_card_row_set_repost_info(NostrGtkNoteCardRow *self,
                                           const char *reposter_pubkey_hex,
                                           const char *reposter_display_name,

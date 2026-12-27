@@ -50,6 +50,15 @@ NOSTR_GTK_PORTABLE_API void gn_nostr_reference_card_set_reference(GnNostrReferen
 /* set_reference() from a parsed repost/quote descriptor. */
 NOSTR_GTK_PORTABLE_API void gn_nostr_reference_card_set_descriptor(GnNostrReferenceCard *self,
                                             const GnNostrRepostDescriptor *descriptor);
+/* Optional attribution for a bound REPOST reference. Set after binding.
+ * NULL hides it; an empty name uses the translated "Someone". A new binding
+ * clears attribution. This never changes the referenced author or fetches. */
+NOSTR_GTK_PORTABLE_API void gn_nostr_reference_card_set_reposter(GnNostrReferenceCard *self,
+                                                               const gchar *display_name);
+/* (transfer full): localized attribution for hosts rendering the referenced
+ * note themselves. The result is plain text, not markup. */
+NOSTR_GTK_PORTABLE_API gchar *gn_nostr_reference_format_repost_attribution(const gchar *display_name);
+
 /* An application-side cached preview (e.g. gnostr's timeline view model):
  * shows @author_name/@content as RESOLVED without a lookup. */
 NOSTR_GTK_PORTABLE_API void gn_nostr_reference_card_set_preview(GnNostrReferenceCard *self,
