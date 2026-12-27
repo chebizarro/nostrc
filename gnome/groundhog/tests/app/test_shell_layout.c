@@ -581,6 +581,12 @@ assert_banner(GhWindow *window, GhStatusBanner banner, const char *title)
                     "app.network-settings");
     return;
   }
+  if (banner == GH_STATUS_BANNER_INBOX_UNREACHABLE) {
+    g_assert_cmpstr(button, ==, "Details");
+    g_assert_cmpstr(gh_status_banner_get_action(banner), ==, GH_STATUS_ACTION_INBOX_DETAILS);
+    g_assert_cmpstr(gtk_actionable_get_action_name(GTK_ACTIONABLE(widget)), ==, "app.inbox-details");
+    return;
+  }
   if (banner == GH_STATUS_BANNER_INBOX_MISSING || banner == GH_STATUS_BANNER_NO_RELAYS) {
     g_assert_cmpstr(button, ==, "Set Up");
     g_assert_cmpstr(gh_status_banner_get_action(banner), ==, GH_STATUS_ACTION_SETUP_INBOX);
@@ -620,7 +626,7 @@ test_status_banners(void)
   /* #3: messages are unlocked through the signer, so without it nothing new
    * can be read either (the charter's "you can read" would overclaim). */
   assert_banner(window, GH_STATUS_BANNER_SIGNER_UNAVAILABLE,
-                "Grotto isn't running — messages can't be unlocked or sent");
+                "Signer unavailable — new messages can’t be unlocked or sent");
   gh_status_set_signer(status, GH_STATUS_SIGNER_NO_BUS);
   assert_banner(window, GH_STATUS_BANNER_SIGNER_NO_BUS,
                 "Grotto and notifications are unavailable: no session bus is available");

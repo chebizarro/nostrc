@@ -103,10 +103,7 @@ DEFINE_ENUM_TYPE(gh_status_banner_get_type, "GhStatusBanner",
   { GH_STATUS_BANNER_CONNECTING, "GH_STATUS_BANNER_CONNECTING", "connecting" },
   { GH_STATUS_BANNER_BACKFILLING, "GH_STATUS_BANNER_BACKFILLING", "backfilling" })
 
-/* Copy for each banner (charter §7.15 where it names one). The signer copy
- * differs from the charter's "you can read, but not send": messages are
- * unlocked through the signer and not yet stored (G05), so without it
- * nothing new can be read either. */
+/* Copy for each banner (charter §7.15 where it names one). */
 static const struct {
   GhStatusBanner banner;
   const gchar *title;
@@ -147,7 +144,7 @@ static const struct {
     N_("Can't reach Tor — Groundhog won't connect without it"), TRUE,
     N_("Network Settings"), GH_STATUS_ACTION_NETWORK_SETTINGS },
   { GH_STATUS_BANNER_SIGNER_UNAVAILABLE,
-    N_("Grotto isn't running — messages can't be unlocked or sent"), TRUE, NULL, NULL },
+    N_("Signer unavailable — new messages can’t be unlocked or sent"), TRUE, NULL, NULL },
   { GH_STATUS_BANNER_SIGNER_NO_BUS,
     N_("Grotto and notifications are unavailable: no session bus is available"), TRUE, NULL, NULL },
   { GH_STATUS_BANNER_INBOX_ERROR,
@@ -163,7 +160,7 @@ static const struct {
     N_("Set up private messaging so people can reach you"), TRUE,
     N_("Set Up"), GH_STATUS_ACTION_SETUP_INBOX },
   { GH_STATUS_BANNER_INBOX_UNREACHABLE,
-    N_("Can't reach your message relays"), TRUE, NULL, NULL },
+    N_("Can't reach your message relays"), TRUE, N_("Details"), GH_STATUS_ACTION_INBOX_DETAILS },
   { GH_STATUS_BANNER_STORE_EPHEMERAL,
     N_("Messages aren't saved on this device — they're gone when Groundhog closes"), FALSE,
     NULL, NULL },

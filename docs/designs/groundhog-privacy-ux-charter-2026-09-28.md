@@ -1270,7 +1270,7 @@ UX-1 and UX-2 (§9) test these layouts.
 |---|---|---|---|---|
 | 1 | First run | root `onboarding` | §7.8 | — |
 | 2 | Read-only (no account) | existing `account_unselected` page + composer reason | "Choose an Account" | account menu |
-| 3 | Signer not reachable | sidebar banner | "Nostr Signer isn't running — you can read, but not send" | [Start Signer] (D-Bus activation) |
+| 3 | Signer not reachable | sidebar banner | "Signer unavailable — new messages can’t be unlocked or sent" | — (the bus starts an activatable signer automatically) |
 | 4 | Signer denied or timed out | message status | "Not sent: approval was declined" | Retry |
 | 5 | Offline | banner | "Offline — messages will send when you're back online" | — |
 | 6 | Tor unreachable | banner | "Can't reach Tor — Groundhog won't connect without it" | [Network Settings] |
