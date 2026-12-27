@@ -1,3 +1,4 @@
 usr/lib/*/libnostr.so
+usr/lib/*/libnip82.so
 usr/lib/*/pkgconfig/nostr.pc
 usr/include/nostr/*
