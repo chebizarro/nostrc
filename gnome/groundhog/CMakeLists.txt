@@ -909,9 +909,9 @@ if (BUILD_TESTING)
 endif()
 
 # The package builder selects the update handoff channel; a local build is source.
-set(GROUNDHOG_PACKAGE_CHANNEL "source" CACHE STRING "Groundhog package channel (flatpak, deb, rpm, arch, nix, source)")
-set_property(CACHE GROUNDHOG_PACKAGE_CHANNEL PROPERTY STRINGS flatpak deb rpm arch nix source)
-if (NOT GROUNDHOG_PACKAGE_CHANNEL MATCHES "^(flatpak|deb|rpm|arch|nix|source)$")
+set(GROUNDHOG_PACKAGE_CHANNEL "source" CACHE STRING "Groundhog package channel (flatpak, deb, rpm, arch, nix, nostr, source)")
+set_property(CACHE GROUNDHOG_PACKAGE_CHANNEL PROPERTY STRINGS flatpak deb rpm arch nix nostr source)
+if (NOT GROUNDHOG_PACKAGE_CHANNEL MATCHES "^(flatpak|deb|rpm|arch|nix|nostr|source)$")
   message(FATAL_ERROR "Unsupported GROUNDHOG_PACKAGE_CHANNEL: ${GROUNDHOG_PACKAGE_CHANNEL}")
 endif()
 target_compile_definitions(groundhog PRIVATE GH_PACKAGE_CHANNEL="${GROUNDHOG_PACKAGE_CHANNEL}")
@@ -972,6 +972,8 @@ if (BUILD_TESTING)
                  src/app/gh-update-handoff.c)
   target_include_directories(test-groundhog-update-handoff PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/app)
   target_link_libraries(test-groundhog-update-handoff PRIVATE PkgConfig::GROUNDHOG_DEPS)
+  target_compile_definitions(test-groundhog-update-handoff PRIVATE
+    GH_PACKAGE_CHANNEL="${GROUNDHOG_PACKAGE_CHANNEL}")
   target_compile_options(test-groundhog-update-handoff PRIVATE -Wall -Wextra -Werror)
   add_test(NAME groundhog-update-handoff COMMAND test-groundhog-update-handoff)
 

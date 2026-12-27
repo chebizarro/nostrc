@@ -23,6 +23,8 @@ const gchar *gh_update_handoff_instructions(const gchar *channel)
     return _("Groundhog is updated by your Arch package manager. Use your software center or pacman to install updates.");
   if (g_str_equal(channel, "nix"))
     return _("Groundhog is updated by your Nix configuration or profile. Update it through the same source that installed it.");
+  if (g_str_equal(channel, "nostr"))
+    return _("Groundhog was installed from Nostr. Check for updates in the app that installed it.");
   return _("This build does not identify an update channel. Obtain a newer build from your original distributor.");
 }
 
@@ -80,11 +82,16 @@ void gh_update_handoff_present(GtkWindow *parent)
   g_object_set_data(G_OBJECT(dialog), "update-error-label", error);
   GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
   gtk_widget_set_halign(buttons, GTK_ALIGN_END);
-  g_autoptr(GAppInfo) handler = g_app_info_get_default_for_uri_scheme("appstream");
-  if (handler && !g_str_equal(channel, "source") && !g_str_equal(channel, "unknown")) {
-    GtkWidget *open = gtk_button_new_with_mnemonic(_("_Open Software"));
-    g_signal_connect(open, "clicked", G_CALLBACK(on_open_clicked), dialog);
-    gtk_box_append(GTK_BOX(buttons), open);
+  /* AppStream lookup can lead to a distro package instead of the app's
+   * original Nostr source. Until that source has a URI handoff, use directions. */
+  if (!g_str_equal(channel, "nostr") && !g_str_equal(channel, "source") &&
+      !g_str_equal(channel, "unknown")) {
+    g_autoptr(GAppInfo) handler = g_app_info_get_default_for_uri_scheme("appstream");
+    if (handler) {
+      GtkWidget *open = gtk_button_new_with_mnemonic(_("_Open Software"));
+      g_signal_connect(open, "clicked", G_CALLBACK(on_open_clicked), dialog);
+      gtk_box_append(GTK_BOX(buttons), open);
+    }
   }
   GtkWidget *close = gtk_button_new_with_mnemonic(_("_Close"));
   g_signal_connect(close, "clicked", G_CALLBACK(on_close_clicked), dialog);
