@@ -1848,6 +1848,9 @@ test_card_cancel_and_errors(void)
  * flow, sheet and cards hand an MLS conversation's files to it. */
 typedef struct {
   guint sends;
+  guint sent_count;
+  gchar *caption;
+  gchar *second_name;
   GBytes *file;
   gchar *name;
   gchar *mime;
@@ -1903,12 +1906,23 @@ stub_uploaded(GObject *source, GAsyncResult *result, gpointer data)
 }
 
 static void
-stub_send_async(GhConversation *conversation, GBytes *file, const gchar *name, const gchar *mime,
-                const gchar *const *servers, GCancellable *cancellable,
+stub_send_async(GhConversation *conversation, const GhAttachmentInput *files, guint n_files,
+                const gchar *caption, const gchar *const *servers, GCancellable *cancellable,
                 GAsyncReadyCallback callback, gpointer user_data, gpointer data)
 {
   (void)conversation;
   StubGroups *stub = data;
+  g_assert_cmpuint(n_files, >=, 1);
+  const gchar *name = files[0].name;
+  const gchar *mime = files[0].mime;
+  GBytes *file = files[0].bytes;
+  stub->sent_count = n_files;
+  if (n_files > 1) {
+    g_free(stub->caption);
+    stub->caption = g_strdup(caption);
+    g_free(stub->second_name);
+    stub->second_name = g_strdup(files[1].name);
+  }
   stub->sends++;
   g_clear_pointer(&stub->file, g_bytes_unref);
   stub->file = g_bytes_ref(file);
@@ -2713,6 +2727,82 @@ test_group_policy_changes_while_sheet_open(void)
 }
 
 #if GROUNDHOG_TEST_MLS_FILES
+static guint
+count_message_cards(GtkWidget *widget, GhMessage *message)
+{
+  guint n = GH_IS_ATTACHMENT_CARD(widget) &&
+    gh_attachment_card_get_message(GH_ATTACHMENT_CARD(widget)) == message;
+  for (GtkWidget *c = gtk_widget_get_first_child(widget); c; c = gtk_widget_get_next_sibling(c))
+    n += count_message_cards(c, message);
+  return n;
+}
+
+static void
+test_group_file_batch(void)
+{
+  Fixture f;
+  fixture_init(&f);
+  fixture_up(&f, TRUE);
+  StubGroups stub = { 0 };
+  gh_attachment_ui_set_groups(f.s.window, &stub_groups, &stub, NULL);
+  const gchar *caption = "Files for the meeting";
+  g_autoptr(GhMessage) message = group_file_message_with_content(&f, caption);
+  g_autoptr(GPtrArray) attachments =
+    g_ptr_array_new_with_free_func((GDestroyNotify)gh_message_attachment_free);
+  for (guint i = 0; i < 2; i++) {
+    GhMessageAttachment *a = g_new0(GhMessageAttachment, 1);
+    a->media_type = g_strdup("text/plain");
+    a->filename = g_strdup(i ? "second.txt" : "first.txt");
+    g_ptr_array_add(attachments, a);
+  }
+  gh_message_set_attachments(message, attachments, 0);
+  g_autoptr(GError) error = NULL;
+  gh_conversation_store_add_message(f.s.model, message, &error);
+  g_assert_no_error(error);
+  GhConversation *group = gh_conversation_store_lookup(f.s.model, gh_message_get_room_id(message));
+  send_stack_select(&f.s, group);
+  g_assert_nonnull(card_of(&f, message));
+  GtkWidget *window = GTK_WIDGET(f.s.window);
+  g_assert_cmpuint(count_message_cards(window, message), ==, 2);
+  g_assert_true(label_with(window, caption));
+  g_assert_cmpuint(blossom_fixture_count(f.blossom, "GET"), ==, 0);
+
+  g_autofree gchar *dir = g_dir_make_tmp("groundhog-batch-XXXXXX", &error);
+  g_assert_no_error(error);
+  g_autoptr(GListStore) selection = g_list_store_new(G_TYPE_FILE);
+  for (guint i = 0; i < 2; i++) {
+    g_autofree gchar *path = g_build_filename(dir, i ? "second.txt" : "first.txt", NULL);
+    g_assert_true(g_file_set_contents(path, i ? "second" : "first", -1, &error));
+    g_assert_no_error(error);
+    g_autoptr(GFile) file = g_file_new_for_path(path);
+    g_list_store_append(selection, file);
+  }
+  gh_attachment_ui_offer_group_files(f.s.window, G_LIST_MODEL(selection));
+  GhAttachmentSheet *sheet = wait_page(&f, "preview");
+  g_assert_true(label_with(GTK_WIDGET(sheet), "first.txt"));
+  g_assert_true(label_with(GTK_WIDGET(sheet), "second.txt"));
+  GtkEditable *entry = GTK_EDITABLE(gh_attachment_sheet_get_caption_entry(sheet));
+  gtk_editable_set_text(entry, caption);
+  g_assert_cmpuint(stub.sends, ==, 0);
+  gtk_widget_activate_action(GTK_WIDGET(sheet), "sheet.send", NULL);
+  gh_test_spin_until(sheet_closed, &f);
+  g_assert_cmpuint(stub.sends, ==, 1);
+  g_assert_cmpuint(stub.sent_count, ==, 2);
+  g_assert_cmpstr(stub.name, ==, "first.txt");
+  g_assert_cmpstr(stub.second_name, ==, "second.txt");
+  g_assert_cmpstr(stub.caption, ==, caption);
+  g_assert_cmpuint(blossom_fixture_count(f.blossom, NULL), ==, 0);
+
+  fixture_clear(&f);
+  gh_test_remove_tree(dir);
+  g_free(stub.caption);
+  g_free(stub.second_name);
+  g_clear_pointer(&stub.file, g_bytes_unref);
+  g_free(stub.name);
+  g_free(stub.mime);
+  g_strfreev(stub.servers);
+}
+
 /* The application's own delegate (gh-mls-attachment-ui.c) on a real window,
  * under fatal-criticals: it installs and follows without a CRITICAL (W25
  * re-review R2: its follower was once connected with a non-GObject, so it
@@ -2839,6 +2929,7 @@ main(int argc, char **argv)
   ADD("group-policy-changes-while-sheet-open", test_group_policy_changes_while_sheet_open);
 #if GROUNDHOG_TEST_MLS_FILES
   ADD("mls-delegate-attach", test_mls_delegate_attach);
+  ADD("group-file-batch", test_group_file_batch);
 #endif
 #undef ADD
   g_test_add_func("/groundhog/attachment-ui/unusable-destinations-chooser", test_unusable_destinations_choose_server);

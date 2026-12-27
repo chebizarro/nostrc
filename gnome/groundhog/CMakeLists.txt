@@ -3802,7 +3802,7 @@ if (TARGET groundhog-media AND TARGET groundhog-account-store AND GROUNDHOG_OUTB
         src/ui/gh-mls-copy.c)
       target_link_libraries(test-groundhog-attachment-ui PRIVATE groundhog-mls-files)
       target_compile_definitions(test-groundhog-attachment-ui PRIVATE
-        GROUNDHOG_TEST_MLS_FILES=1)
+        GROUNDHOG_TEST_MLS_FILES=1 GROUNDHOG_HAVE_MLS_UI=1)
     endif()
     add_test(NAME groundhog-attachment-ui COMMAND test-groundhog-attachment-ui)
     set_tests_properties(groundhog-attachment-ui PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180

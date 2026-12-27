@@ -172,8 +172,11 @@ typedef void (*GhBlossomProgressFunc)(GObject *target, gdouble fraction);
 void gh_blossom_client_observe_progress(GCancellable *operation, GObject *target,
                                         GhBlossomProgressFunc callback);
 
+/* Report aggregate progress to an operation's observer (e.g. a batch). */
+void gh_blossom_client_report_progress(GCancellable *operation, gdouble fraction);
+
 /* MLS orphan cleanup: capture a short-lived, hash- and server-bound DELETE
- * authorization only when the upload uses a throwaway signer. */
+ * authorization using the same signer as the upload. */
 void gh_blossom_client_upload_with_cleanup_async(GhBlossomClient *self,
                                                const gchar *const *servers,
                                                GBytes *ciphertext, const gchar *sha256_hex,

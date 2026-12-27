@@ -19,7 +19,9 @@ struct _GhAttachmentSheet {
   GtkButton *suggestion_third;
   gchar *suggestion_urls[N_SUGGESTIONS];
   GtkPicture *thumbnail;
-  AdwActionRow *file_row;
+  GtkListBox *file_list;
+  AdwEntryRow *caption_entry;
+  guint n_files;
   AdwActionRow *metadata_row;
   GtkImage *metadata_icon;
   GtkLabel *server_note;
@@ -67,16 +69,21 @@ show_page(GhAttachmentSheet *self, const gchar *page, const gchar *title, GtkWid
 }
 
 void
-gh_attachment_sheet_set_file(GhAttachmentSheet *self, const gchar *name, guint64 size,
+gh_attachment_sheet_add_file(GhAttachmentSheet *self, const gchar *name, guint64 size,
                              const gchar *kind, GdkPaintable *thumbnail)
 {
   g_return_if_fail(GH_IS_ATTACHMENT_SHEET(self));
   g_autofree gchar *size_text = g_format_size(size);
-  adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->file_row),
+  AdwActionRow *row = ADW_ACTION_ROW(adw_action_row_new());
+  adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
+  adw_preferences_row_set_title_selectable(ADW_PREFERENCES_ROW(row), TRUE);
+  adw_action_row_set_title_lines(row, 2);
+  adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
                                 name && *name ? name : _("Unnamed file"));
   /* TRANSLATORS: a file's size and kind, e.g. "2.1 MB · Photo". */
   g_autofree gchar *subtitle = g_strdup_printf(_("%s · %s"), size_text, kind ? kind : "");
-  adw_action_row_set_subtitle(self->file_row, subtitle);
+  adw_action_row_set_subtitle(row, subtitle);
+  gtk_list_box_insert(self->file_list, GTK_WIDGET(row), self->n_files++);
   gtk_picture_set_paintable(self->thumbnail, thumbnail);
   gtk_widget_set_visible(GTK_WIDGET(self->thumbnail), thumbnail != NULL);
   if (thumbnail) {
@@ -90,6 +97,18 @@ gh_attachment_sheet_set_file(GhAttachmentSheet *self, const gchar *name, guint64
 }
 
 void
+gh_attachment_sheet_enable_caption(GhAttachmentSheet *self)
+{
+  gtk_widget_set_visible(gtk_widget_get_parent(GTK_WIDGET(self->caption_entry)), TRUE);
+}
+
+AdwEntryRow *
+gh_attachment_sheet_get_caption_entry(GhAttachmentSheet *self)
+{
+  return self->caption_entry;
+}
+
+void
 gh_attachment_sheet_set_metadata_removed(GhAttachmentSheet *self, gboolean removed)
 {
   g_return_if_fail(GH_IS_ATTACHMENT_SHEET(self));
@@ -100,8 +119,11 @@ gh_attachment_sheet_set_metadata_removed(GhAttachmentSheet *self, gboolean remov
                                             "location"));
   adw_action_row_set_subtitle(self->metadata_row,
                               removed ? NULL
-                                      : _("Groundhog can remove them only from JPEG and PNG "
-                                          "images. This file is sent as it is."));
+                                      : self->n_files > 1
+                                        ? _("Groundhog can remove them only from JPEG and PNG "
+                                            "images. Other files are sent as they are.")
+                                        : _("Groundhog can remove them only from JPEG and PNG "
+                                            "images. This file is sent as it is."));
   gtk_image_set_from_icon_name(self->metadata_icon,
                                removed ? "emblem-ok-symbolic" : "dialog-warning-symbolic");
 }
@@ -134,8 +156,11 @@ gh_attachment_sheet_show_preview(GhAttachmentSheet *self, const gchar *error)
 {
   g_return_if_fail(GH_IS_ATTACHMENT_SHEET(self));
   gtk_button_set_label(self->send_button, error ? _("_Try Again") : _("_Send"));
-  show_page(self, "preview", _("Send File"), GTK_WIDGET(self->send_button),
-            GTK_WIDGET(self->send_button));
+  GtkWidget *caption = GTK_WIDGET(self->caption_entry);
+  GtkWidget *focus = gtk_widget_get_visible(gtk_widget_get_parent(caption)) && !error
+    ? caption : GTK_WIDGET(self->send_button);
+  show_page(self, "preview", self->n_files > 1 ? _("Send Files") : _("Send File"),
+            GTK_WIDGET(self->send_button), focus);
   set_error(self, self->error_label, error);
 }
 
@@ -144,7 +169,8 @@ gh_attachment_sheet_show_sending(GhAttachmentSheet *self, const gchar *text)
 {
   g_return_if_fail(GH_IS_ATTACHMENT_SHEET(self));
   gtk_label_set_text(self->sending_label, text ? text : "");
-  show_page(self, "sending", _("Sending File"), NULL, GTK_WIDGET(self->sending_cancel));
+  show_page(self, "sending", self->n_files > 1 ? _("Sending Files") : _("Sending File"),
+            NULL, GTK_WIDGET(self->sending_cancel));
   gh_attachment_sheet_set_progress(self, 0);
   g_clear_pointer(&self->error, g_free);
   if (text)
@@ -173,8 +199,8 @@ gh_attachment_sheet_show_consent(GhAttachmentSheet *self, const gchar *host)
                                             host);
   g_autofree gchar *body = g_strdup_printf(
     _("To upload there, Grotto signs the upload with your account. %s then learns that "
-      "the file is yours, when you sent it and its size. It still gets only the encrypted file, "
-      "not what it contains or whom it's for."), host);
+      "which files are yours, when you sent them and their sizes. It gets only encrypted files, "
+      "not what they contain or whom they're for."), host);
   gtk_label_set_text(self->consent_title, title);
   gtk_label_set_text(self->consent_body, body);
   /* The choice that tells the server nothing is the one under the keyboard. */
@@ -353,7 +379,8 @@ gh_attachment_sheet_class_init(GhAttachmentSheetClass *klass)
   BIND(suggestion_second);
   BIND(suggestion_third);
   BIND(thumbnail);
-  BIND(file_row);
+  BIND(file_list);
+  BIND(caption_entry);
   BIND(metadata_row);
   BIND(metadata_icon);
   BIND(server_note);

@@ -166,18 +166,11 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
                           </object>
                         </child>
                         <child>
-                          <object class="GtkListBox">
+                          <object class="GtkListBox" id="file_list">
                             <property name="selection-mode">0</property>
                             <style>
                               <class name="boxed-list"/>
                             </style>
-                            <child>
-                              <object class="AdwActionRow" id="file_row">
-                                <property name="use-markup">false</property>
-                                <property name="title-lines">2</property>
-                                <property name="title-selectable">true</property>
-                              </object>
-                            </child>
                             <child>
                               <object class="AdwActionRow" id="metadata_row">
                                 <property name="use-markup">false</property>
@@ -187,6 +180,20 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
                                     <property name="accessible-role">43</property>
                                   </object>
                                 </child>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkListBox">
+                            <property name="visible">false</property>
+                            <property name="selection-mode">0</property>
+                            <style>
+                              <class name="boxed-list"/>
+                            </style>
+                            <child>
+                              <object class="AdwEntryRow" id="caption_entry">
+                                <property name="title" translatable="yes">Caption (Optional)</property>
                               </object>
                             </child>
                           </object>

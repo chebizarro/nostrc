@@ -437,9 +437,33 @@ cleanup_received(gpointer data)
   return blossom_fixture_count(data, "DELETE") > 0;
 }
 
-/* A Commit lands while the file is uploading: the file was sealed for the
- * old epoch, so it is sealed and uploaded again and sent in the new one;
- * Bob opens it. */
+static gboolean
+second_put_received(gpointer data)
+{
+  return blossom_fixture_count(data, "PUT") == 2;
+}
+
+static gboolean
+two_blobs_deleted(gpointer data)
+{
+  return blossom_fixture_count(data, "DELETE") == 2;
+}
+
+typedef struct {
+  App *app;
+  const gchar *room;
+  const gchar *caption;
+} CaptionWait;
+
+static gboolean
+caption_listed(gpointer data)
+{
+  CaptionWait *wait = data;
+  return find_message(wait->app, wait->room, wait->caption) != NULL;
+}
+
+/* A Commit lands during the second upload. Both old files are deleted;
+ * the retried files arrive in order in the same captioned message. */
 static void
 test_epoch_change_reseals(void)
 {
@@ -461,10 +485,19 @@ test_epoch_change_reseals(void)
   blossom_fixture_set_hold(blossom, TRUE);
   static const gchar text[] = "a document sealed twice";
   g_autoptr(GBytes) doc = g_bytes_new_static(text, sizeof text - 1);
+  g_autoptr(GBytes) photo = make_png();
+  const GhAttachmentInput inputs[] = {
+    { doc, "minutes.txt", "text/plain" }, { photo, "IMG_1234.png", "image/png" }
+  };
+  const gchar *caption = "Minutes and a photo";
   SendWait sent = { 0 };
-  gh_mls_attachments_send_async(fa.files, ga, doc, "minutes.txt", "text/plain", NULL, NULL,
-                                on_sent, &sent);
+  gh_mls_attachments_send_batch_async(fa.files, ga, inputs, G_N_ELEMENTS(inputs), caption,
+                                      NULL, NULL, on_sent, &sent);
   spin_until(upload_held, blossom, "the first upload held");
+  blossom_fixture_release_held(blossom);
+  spin_until(second_put_received, blossom, "the second upload held");
+  g_assert_false(sent.done);
+  g_assert_null(find_message(alice, room, caption));
   OpWait renamed = { 0 };
   gh_mls_service_update_metadata_async(alice->service, ga, "Reseal 2", NULL, NULL, on_changed,
                                        &renamed);
@@ -473,34 +506,151 @@ test_epoch_change_reseals(void)
   g_assert_cmpuint(gh_mls_group_get_epoch(ga), ==, before + 1);
   blossom_fixture_set_hold(blossom, FALSE);
   blossom_fixture_release_held(blossom);
-  spin_until(send_done, &sent, "the file sent");
+  spin_until(send_done, &sent, "the batch sent");
   g_assert_no_error(sent.error);
-  g_assert_cmpuint(blossom_fixture_count(blossom, "PUT"), ==, 2);
-  spin_until(cleanup_received, blossom, "the old-epoch blob deleted");
-  const BlossomRequest *first = request_n(blossom, "PUT", 0);
-  const BlossomRequest *removed = request_n(blossom, "DELETE", 0);
-  g_assert_true(removed->auth_valid);
-  g_assert_cmpstr(removed->auth_pubkey, ==, first->auth_pubkey);
-  g_assert_cmpstr(removed->auth_x, ==, first->auth_x);
-  g_assert_null(blossom_fixture_get_blob(blossom, removed->auth_x));
+  g_assert_cmpuint(blossom_fixture_count(blossom, "PUT"), ==, 4);
+  spin_until(two_blobs_deleted, blossom, "both old-epoch blobs deleted");
+  for (guint i = 0; i < 2; i++) {
+    const BlossomRequest *first = request_n(blossom, "PUT", i);
+    const BlossomRequest *removed = request_n(blossom, "DELETE", 0);
+    if (g_strcmp0(removed->auth_x, first->auth_x) != 0)
+      removed = request_n(blossom, "DELETE", 1);
+    g_assert_true(removed->auth_valid);
+    g_assert_cmpstr(removed->auth_pubkey, ==, first->auth_pubkey);
+    g_assert_cmpstr(removed->auth_x, ==, first->auth_x);
+    g_assert_null(blossom_fixture_get_blob(blossom, removed->auth_x));
+  }
   guint64 epoch = 0;
   g_assert_true(gh_message_get_mls_epoch(sent.message, &epoch));
   g_assert_cmpuint(epoch, ==, before + 1);
-  g_assert_cmpstr(gh_message_get_attachment(sent.message, 0)->filename, ==, "file.txt");
 
   wait_epoch(gb, (gint)before + 1);
-  FileWait listed = { bob, room };
-  spin_until(file_listed, &listed, "Bob's file message");
-  GhMessage *received = file_message(bob, room);
-  GhAttachmentTransfer *transfer = gh_mls_attachments_lookup(fb.files, received, 0);
-  gh_mls_attachments_download(fb.files, transfer);
-  spin_until(transfer_settled, transfer, "Bob's download");
-  g_assert_cmpint(gh_attachment_transfer_get_state(transfer), ==, GH_ATTACHMENT_STATE_READY);
-  g_assert_true(g_bytes_equal(gh_attachment_transfer_get_plaintext(transfer), doc));
+  CaptionWait listed = { bob, room, caption };
+  spin_until(caption_listed, &listed, "Bob's captioned message");
+  GhMessage *received = find_message(bob, room, caption);
+  g_assert_cmpuint(gh_message_get_n_attachments(received), ==, 2);
+  g_assert_cmpuint(gh_message_get_rejected_attachments(received), ==, 0);
+  g_assert_cmpstr(gh_message_get_attachment(received, 0)->filename, ==, "file.txt");
+  g_assert_cmpstr(gh_message_get_attachment(received, 1)->filename, ==, "photo.png");
+  g_assert_cmpuint(blossom_fixture_count(blossom, "GET"), ==, 0);
+  for (guint i = 0; i < 2; i++) {
+    GhAttachmentTransfer *own = gh_mls_attachments_lookup(fa.files, sent.message, i);
+    g_assert_cmpint(gh_attachment_transfer_get_state(own), ==, GH_ATTACHMENT_STATE_READY);
+    g_assert_true(gh_attachment_transfer_get_from_cache(own));
+    GhAttachmentTransfer *transfer = gh_mls_attachments_lookup(fb.files, received, i);
+    g_assert_cmpint(gh_attachment_transfer_get_state(transfer), ==, GH_ATTACHMENT_STATE_IDLE);
+    gh_mls_attachments_download(fb.files, transfer);
+    spin_until(transfer_settled, transfer, "Bob's download");
+    g_assert_cmpint(gh_attachment_transfer_get_state(transfer), ==, GH_ATTACHMENT_STATE_READY);
+    g_assert_true(g_bytes_equal(gh_attachment_transfer_get_plaintext(transfer),
+                                gh_attachment_transfer_get_plaintext(own)));
+    if (i == 0)
+      g_assert_true(g_bytes_equal(gh_attachment_transfer_get_plaintext(transfer), doc));
+    else
+      g_assert_false(has_secret(gh_attachment_transfer_get_plaintext(transfer)));
+  }
 
   send_wait_clear(&sent);
   files_down(&fa);
   files_down(&fb);
+  blossom_fixture_free(blossom);
+  world_down(&w);
+}
+
+static void
+batch_sign_async(gpointer data, const gchar *json, GCancellable *cancellable,
+                 GAsyncReadyCallback callback, gpointer user_data)
+{
+  GTask *task = g_task_new(NULL, cancellable, callback, user_data);
+  NostrEvent *event = nostr_event_new();
+  g_assert_cmpint(nostr_event_deserialize_compact(event, json, NULL), ==, 1);
+  g_assert_cmpint(nostr_event_sign(event, data), ==, 0);
+  char *signed_json = nostr_event_serialize_compact(event);
+  nostr_event_free(event);
+  g_task_return_pointer(task, g_strdup(signed_json), g_free);
+  free(signed_json);
+  g_object_unref(task);
+}
+
+static gchar *
+batch_sign_finish(GAsyncResult *result, GError **error)
+{
+  return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+static void
+test_partial_batch_cleanup(gconstpointer mode)
+{
+  gboolean account = GPOINTER_TO_INT(mode) == 1;
+  gboolean cancelled = GPOINTER_TO_INT(mode) == 2;
+  World w;
+  const guint keys[] = { ALICE, BOB };
+  world_up(&w, keys, G_N_ELEMENTS(keys));
+  App *alice = &w.apps[ALICE], *bob = &w.apps[BOB];
+  wait_key_packages(&w, keys, G_N_ELEMENTS(keys));
+  accept_contact(alice, BOB);
+  GhMlsGroup *ga = create_group(alice, "Partial batch", (const guint[]){ BOB }, 1);
+  join(bob, ALICE);
+  BlossomFixture *blossom = blossom_fixture_new();
+  Files fa;
+  files_up(&fa, alice, blossom_fixture_url(blossom), NULL);
+  if (account) {
+    GhBlossomClient *client = gh_attachments_get_client(fa.attachments);
+    gh_blossom_client_set_account_signer(client, hex[ALICE], batch_sign_async, batch_sign_finish,
+                                         (gpointer)gh_test_secret[ALICE], NULL);
+    gh_blossom_client_set_account_consent(client, blossom_fixture_url(blossom), TRUE);
+    blossom_fixture_require_pubkey(blossom, hex[ALICE]);
+  }
+  g_autoptr(GBytes) one = g_bytes_new_static("one", 3);
+  g_autoptr(GBytes) two = g_bytes_new_static("two", 3);
+  const GhAttachmentInput inputs[] = {
+    { one, "one.txt", "text/plain" }, { two, "two.txt", "text/plain" }
+  };
+  const gchar *caption = "Never queued";
+  blossom_fixture_set_hold(blossom, TRUE);
+  SendWait sent = { 0 };
+  g_autoptr(GCancellable) cancel = g_cancellable_new();
+  gh_mls_attachments_send_batch_async(fa.files, ga, inputs, G_N_ELEMENTS(inputs), caption,
+                                      NULL, cancel, on_sent, &sent);
+  spin_until(upload_held, blossom, "the first upload held");
+  const BlossomRequest *first = request_n(blossom, "PUT", 0);
+  if (account)
+    g_assert_cmpstr(first->auth_pubkey, ==, hex[ALICE]);
+  else
+    g_assert_cmpstr(first->auth_pubkey, !=, hex[ALICE]);
+  g_assert_nonnull(blossom_fixture_get_blob(blossom, first->auth_x));
+  if (cancelled) {
+    blossom_fixture_release_held(blossom);
+    spin_until(second_put_received, blossom, "the second upload stored, response held");
+    g_assert_false(sent.done);
+    blossom_fixture_set_hold(blossom, FALSE);
+    g_cancellable_cancel(cancel);
+    spin_until(send_done, &sent, "the second upload cancelled");
+    g_assert_error(sent.error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    spin_until(two_blobs_deleted, blossom, "the two stored blobs deleted");
+    const BlossomRequest *second = request_n(blossom, "PUT", 1);
+    g_assert_null(blossom_fixture_get_blob(blossom, second->auth_x));
+  } else {
+    blossom_fixture_require_pubkey(blossom, hex[BOB]);
+    blossom_fixture_set_hold(blossom, FALSE);
+    blossom_fixture_release_held(blossom);
+    spin_until(send_done, &sent, "the second upload refused");
+    g_assert_error(sent.error, GH_BLOSSOM_ERROR, GH_BLOSSOM_ERROR_AUTH_REQUIRED);
+    g_assert_cmpstr(sent.server, ==, blossom_fixture_url(blossom));
+  }
+  g_assert_null(sent.message);
+  g_assert_null(find_message(alice, gh_mls_group_get_room_id(ga), caption));
+  g_assert_cmpuint(blossom_fixture_count(blossom, "PUT"), ==, 2);
+  spin_until(cleanup_received, blossom, "the first blob deleted");
+  const BlossomRequest *deleted = request_n(blossom, "DELETE", 0);
+  if (cancelled && g_strcmp0(deleted->auth_x, first->auth_x) != 0)
+    deleted = request_n(blossom, "DELETE", 1);
+  g_assert_cmpstr(deleted->auth_x, ==, first->auth_x);
+  g_assert_cmpstr(deleted->auth_pubkey, ==, first->auth_pubkey);
+  g_assert_null(blossom_fixture_get_blob(blossom, first->auth_x));
+
+  send_wait_clear(&sent);
+  files_down(&fa);
   blossom_fixture_free(blossom);
   world_down(&w);
 }
@@ -1262,6 +1412,12 @@ main(int argc, char **argv)
                   test_send_uses_policy_servers);
   g_test_add_func("/groundhog/mls-files/unstaged-picture-cleanup", test_unstaged_picture_cleanup);
   g_test_add_func("/groundhog/mls-files/epoch-change-reseals", test_epoch_change_reseals);
+  g_test_add_data_func("/groundhog/mls-files/partial-batch-cleanup/anonymous",
+                       GINT_TO_POINTER(FALSE), test_partial_batch_cleanup);
+  g_test_add_data_func("/groundhog/mls-files/partial-batch-cleanup/account",
+                       GINT_TO_POINTER(1), test_partial_batch_cleanup);
+  g_test_add_data_func("/groundhog/mls-files/partial-batch-cleanup/cancelled",
+                       GINT_TO_POINTER(2), test_partial_batch_cleanup);
   g_test_add_func("/groundhog/mls-files/policy-change-stops-epoch-retry",
                   test_policy_change_stops_epoch_retry);
   g_test_add_func("/groundhog/mls-files/stale-epoch-refused", test_stale_epoch_refused);

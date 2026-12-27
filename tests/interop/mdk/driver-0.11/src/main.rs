@@ -1894,11 +1894,11 @@ impl Driver {
     /// test data, never a secret; the media secret and file key never leave.
     async fn send_media(&mut self, req: &Value) -> Res<Value> {
         let group_id = group_id_arg(req)?;
-        let file = base64::engine::general_purpose::STANDARD
-            .decode(str_arg(req, "file")?)
-            .map_err(as_fail(INTERNAL, "file"))?;
-        let media_type = str_arg(req, "mime")?.to_string();
-        let file_name = str_arg(req, "filename")?.to_string();
+        let inputs: Vec<&Value> = match req.get("files") {
+            None => vec![req],
+            Some(Value::Array(files)) if !files.is_empty() => files.iter().collect(),
+            Some(_) => return Err(fail(INTERNAL, "files must be a non-empty array")),
+        };
         let blossom = str_arg(req, "blossom")?.trim_end_matches('/').to_string();
         let caption = req.get("caption").and_then(Value::as_str).map(str::to_string);
         let peer = self.peer(req)?;
@@ -1906,39 +1906,51 @@ impl Driver {
             .session
             .exporter_secret_with_epoch(&group_id, GROUP_ENCRYPTED_MEDIA_EXPORTER_CACHE_KEY, 32)
             .map_err(engine_fail("media exporter"))?;
-        let plaintext_hash: [u8; 32] = Sha256::digest(&file).into();
-        let mut nonce = [0u8; 12];
-        nonce.copy_from_slice(&Keys::generate().secret_key().to_secret_bytes()[..12]);
-        let version = EncryptedMediaVersion::V2;
-        let hkdf = hkdf::Hkdf::<Sha256>::from_prk(secret.as_ref())
-            .map_err(|_| fail(INTERNAL, "media secret is not a PRK"))?;
-        let mut key = [0u8; 32];
-        hkdf.expand(&media_key_info(version, &plaintext_hash, &media_type, &file_name), &mut key)
-            .map_err(|_| fail(INTERNAL, "media key derivation"))?;
-        let aad = media_aad(version, &plaintext_hash, &media_type, &file_name);
-        let mut encrypted = file;
-        ChaCha20Poly1305::new_from_slice(&key)
-            .map_err(|_| fail(INTERNAL, "media key length"))?
-            .encrypt_in_place(Nonce::from_slice(&nonce), &aad, &mut encrypted)
-            .map_err(|_| fail(INTERNAL, "media encryption"))?;
-        key.iter_mut().for_each(|b| *b = 0);
-        let ciphertext_sha256 = hex::encode(Sha256::digest(&encrypted));
-        let url = blossom_upload(&blossom, &encrypted, &ciphertext_sha256, &peer.keys).await?;
-        let reference = MediaAttachmentReference {
-            locators: vec![MediaLocator { kind: "blossom-v1".to_string(), value: url.clone() }],
-            ciphertext_sha256: ciphertext_sha256.clone(),
-            plaintext_sha256: hex::encode(plaintext_hash),
-            nonce_hex: hex::encode(nonce),
-            file_name,
-            media_type,
-            version: version.as_str().to_string(),
-            dim: req.get("dim").and_then(Value::as_str).map(str::to_string),
-            thumbhash: None,
-        };
-        let imeta = reference.imeta_tag();
+        let mut tags = Vec::with_capacity(inputs.len());
+        let mut uploaded = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let file = base64::engine::general_purpose::STANDARD
+                .decode(str_arg(input, "file")?)
+                .map_err(as_fail(INTERNAL, "file"))?;
+            let media_type = str_arg(input, "mime")?.to_string();
+            let file_name = str_arg(input, "filename")?.to_string();
+            let plaintext_hash: [u8; 32] = Sha256::digest(&file).into();
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&Keys::generate().secret_key().to_secret_bytes()[..12]);
+            let version = EncryptedMediaVersion::V2;
+            let hkdf = hkdf::Hkdf::<Sha256>::from_prk(secret.as_ref())
+                .map_err(|_| fail(INTERNAL, "media secret is not a PRK"))?;
+            let mut key = [0u8; 32];
+            hkdf.expand(&media_key_info(version, &plaintext_hash, &media_type, &file_name), &mut key)
+                .map_err(|_| fail(INTERNAL, "media key derivation"))?;
+            let aad = media_aad(version, &plaintext_hash, &media_type, &file_name);
+            let mut encrypted = file;
+            ChaCha20Poly1305::new_from_slice(&key)
+                .map_err(|_| fail(INTERNAL, "media key length"))?
+                .encrypt_in_place(Nonce::from_slice(&nonce), &aad, &mut encrypted)
+                .map_err(|_| fail(INTERNAL, "media encryption"))?;
+            key.iter_mut().for_each(|b| *b = 0);
+            let ciphertext_sha256 = hex::encode(Sha256::digest(&encrypted));
+            let url = blossom_upload(&blossom, &encrypted, &ciphertext_sha256, &peer.keys).await?;
+            let reference = MediaAttachmentReference {
+                locators: vec![MediaLocator { kind: "blossom-v1".to_string(), value: url.clone() }],
+                ciphertext_sha256: ciphertext_sha256.clone(),
+                plaintext_sha256: hex::encode(plaintext_hash),
+                nonce_hex: hex::encode(nonce),
+                file_name,
+                media_type,
+                version: version.as_str().to_string(),
+                dim: input.get("dim").and_then(Value::as_str).map(str::to_string),
+                thumbhash: None,
+            };
+            let imeta = reference.imeta_tag();
+            uploaded.push(json!({ "imeta": imeta, "url": url,
+                                  "ciphertext_sha256": ciphertext_sha256 }));
+            tags.push(imeta);
+        }
         let now = Timestamp::now().as_secs();
         let payload = MarmotAppEvent::new(peer.keys.public_key().to_hex(), now,
-                                          MARMOT_APP_EVENT_KIND_CHAT, vec![imeta.clone()],
+                                          MARMOT_APP_EVENT_KIND_CHAT, tags,
                                           caption.unwrap_or_default())
             .encode()
             .map_err(as_fail(INTERNAL, "app event"))?;
@@ -1965,8 +1977,9 @@ impl Driver {
             return Err(fail(TRANSPORT, format!("no group relay accepted the message: {answers}")));
         }
         self.vectors.record("kind445_application", &name, json!({ "event": event }));
-        Ok(json!({ "event_id": event.id.to_hex(), "epoch": epoch.0, "imeta": imeta,
-                   "url": url, "ciphertext_sha256": ciphertext_sha256 }))
+        Ok(json!({ "event_id": event.id.to_hex(), "epoch": epoch.0,
+                   "imeta": &uploaded[0]["imeta"], "url": &uploaded[0]["url"],
+                   "ciphertext_sha256": &uploaded[0]["ciphertext_sha256"] }))
     }
 
     /// Opens a received v2 attachment as marmot-app's download path does
