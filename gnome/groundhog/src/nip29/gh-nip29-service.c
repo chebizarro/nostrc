@@ -114,8 +114,9 @@ typedef struct {
   guint refs;
   Relay *relay;                /* NULL when this REQ retires */
   GCancellable *cancellable;   /* reject writes not begun when it retires */
-  GQueue queued;
+  GQueue queued, forum_retries;
   gsize bytes;
+  gint64 retry_received;
   gboolean pending, delivering, overflowed, reached_eose;
 } LiveDelivery;
 
@@ -1532,7 +1533,8 @@ forum_relay(GhNip29Room *room)
 }
 
 static void
-forum_hold(GhNip29Room *room, const gchar *id, const gchar *json, gboolean history)
+forum_hold(GhNip29Room *room, const gchar *id, const gchar *json, gboolean history,
+           gint64 received)
 {
   Relay *relay = forum_relay(room);
   if (!relay || strlen(json) > 128 * 1024)
@@ -1547,7 +1549,7 @@ forum_hold(GhNip29Room *room, const gchar *id, const gchar *json, gboolean histo
   ForumPending *pending = g_malloc(sizeof *pending + strlen(json) + 1);
   g_strlcpy(pending->id, id, sizeof pending->id);
   g_strlcpy(pending->channel, room_group_id(room), sizeof pending->channel);
-  pending->received = now_unix(room->service);
+  pending->received = received ? received : now_unix(room->service);
   pending->history = history;
   memcpy(pending->json, json, strlen(json) + 1);
   g_queue_push_tail(&relay->forum_pending, pending);
@@ -1561,6 +1563,7 @@ typedef struct {
   LiveDelivery *delivery;
   gint64 joined_at, left_at;
   guint64 managed_epoch, generation;
+  gint64 retry_received;
   gboolean backfill;
 } RoomAdmission;
 
@@ -1609,10 +1612,14 @@ room_live_admission_done(GhMessage *message, const gchar *id, GhConversationAddR
   delivery->delivering = TRUE;
   delivery->pending = FALSE;
   if (delivery->relay && room_admission_current(admission)) {
-    room_finish_admission(message, id, result, error, admission);
-    if ((result == GH_CONVERSATION_ADD_FAILED || result == GH_CONVERSATION_ADD_REJECTED) &&
-        admission->room->buzz_forum)
-      forum_drain_delivery(admission->room, delivery);
+    GhNip29Room *room = admission->room;
+    if (g_error_matches(error, GH_BUZZ_FORUM_ERROR, FORUM_MISSING)) {
+      forum_hold(room, id, gh_message_get_rumor_json(message), admission->backfill,
+                 admission->retry_received);
+      room->sync_failed = TRUE;
+    } else if (!g_error_matches(error, GH_BUZZ_FORUM_ERROR, FORUM_INVALID)) {
+      room_finish_admission(message, id, result, error, admission);
+    }
   }
   delivery->delivering = delivering;
   drain_live_delivery(delivery);
@@ -1641,14 +1648,6 @@ room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json,
     }
     return;
   }
-  GhBuzzForumBinding binding = forum_comment_binding(room, message, &error);
-  if (binding != FORUM_BOUND) {
-    if (binding == FORUM_MISSING)
-      forum_hold(room, id, json, backfill);
-    if (binding != FORUM_INVALID)
-      room->sync_failed = TRUE;
-    return;
-  }
   if (room->buzz_forum && backfill)
     gh_message_mark_buzz_history(message);
   gh_message_add_relay(message, room_relay(room));
@@ -1656,11 +1655,20 @@ room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json,
   if (delivery && delivery->relay) {
     RoomAdmission *admission = g_new0(RoomAdmission, 1);
     *admission = (RoomAdmission){ g_object_ref(room), live_delivery_ref(delivery),
-      room->joined_at, room->left_at, room_managed_epoch(room), room->admission_generation, backfill };
+      room->joined_at, room->left_at, room_managed_epoch(room), room->admission_generation,
+      delivery->retry_received, backfill };
     delivery->pending = TRUE;
     gh_relay_scope_pause_backfill(delivery->relay->scope, TRUE);
     gh_conversation_store_admit_inbound(self->conversations, message, id, delivery->cancellable,
       room_admission_current, room_live_admission_done, admission, room_admission_free);
+    return;
+  }
+  GhBuzzForumBinding binding = forum_comment_binding(room, message, &error);
+  if (binding != FORUM_BOUND) {
+    if (binding == FORUM_MISSING)
+      forum_hold(room, id, json, backfill, 0);
+    if (binding != FORUM_INVALID)
+      room->sync_failed = TRUE;
     return;
   }
   GhConversationAddResult added = gh_conversation_store_admit(self->conversations, message, id,
@@ -1728,17 +1736,24 @@ room_finish_admission(GhMessage *message, const gchar *id, GhConversationAddResu
     forum_drain_delivery(room, admission->delivery);
 }
 
+static gboolean
+forum_vote_proof(GhNip29Room *room, NostrEvent *event, gchar target[65], gchar id[65], gint *direction)
+{
+  gint64 at = nostr_event_get_created_at(event);
+  return room->buzz_forum && room->buzz_access && at > 0 &&
+    at <= now_unix(room->service) + GH_NIP29_MAX_FUTURE_SKEW_SECONDS &&
+    gh_buzz_wire_vote(event, target, direction) &&
+    g_strcmp0(first_tag_value(event, "h"), room_group_id(room)) == 0 &&
+    nostr_event_validate(event, id) == NOSTR_EVENT_VALIDATION_OK;
+}
+
 static GhBuzzForumBinding
 forum_admit_vote(GhNip29Room *room, NostrEvent *event, GError **error)
 {
   gchar target[65], id[65];
   gint direction;
   gint64 at = nostr_event_get_created_at(event);
-  if (!room->buzz_forum || !room->buzz_access || at <= 0 ||
-      at > now_unix(room->service) + GH_NIP29_MAX_FUTURE_SKEW_SECONDS ||
-      !gh_buzz_wire_vote(event, target, &direction) ||
-      g_strcmp0(first_tag_value(event, "h"), room_group_id(room)) != 0 ||
-      nostr_event_validate(event, id) != NOSTR_EVENT_VALIDATION_OK)
+  if (!forum_vote_proof(room, event, target, id, &direction))
     return FORUM_INVALID;
   GhBuzzForumBinding binding = forum_target(room, target, NULL, error);
   if (binding != FORUM_BOUND)
@@ -1751,6 +1766,95 @@ forum_admit_vote(GhNip29Room *room, NostrEvent *event, GError **error)
   return FORUM_BOUND;
 }
 
+typedef struct {
+  RoomAdmission *binding;
+  GhStoreBuzzVote vote;
+  GhBuzzForumBinding result;
+  gint64 conversation_id, now;
+  gchar *channel, *relay, *account, *json;
+  gchar id[65], target[65], voter[65];
+} ForumVoteWork;
+
+static void
+forum_vote_free(gpointer data)
+{
+  ForumVoteWork *work = data;
+  room_admission_free(work->binding);
+  g_free(work->channel);
+  g_free(work->relay);
+  g_free(work->account);
+  g_free(work->json);
+  g_free(work);
+}
+
+static gboolean
+write_forum_vote(GhStore *store, gpointer data, GError **error)
+{
+  ForumVoteWork *work = data;
+  if (g_cancellable_set_error_if_cancelled(work->binding->delivery->cancellable, error))
+    return FALSE;
+  GhBuzzForumScope scope = { store, work->conversation_id, work->channel, work->relay,
+    work->account, work->now };
+  work->result = gh_buzz_forum_target(&scope, work->target, NULL, error);
+  if (work->result == FORUM_BOUND)
+    return gh_store_buzz_put_vote(store, work->conversation_id, &work->vote, error);
+  return work->result != FORUM_STORE_ERROR;
+}
+
+static void
+forum_vote_done(gpointer data, const GError *error)
+{
+  ForumVoteWork *work = data;
+  RoomAdmission *binding = work->binding;
+  LiveDelivery *delivery = binding->delivery;
+  GhNip29Room *room = binding->room;
+  gboolean delivering = delivery->delivering;
+  delivery->delivering = TRUE;
+  delivery->pending = FALSE;
+  if (delivery->relay && room_admission_current(binding)) {
+    if (!error && work->result == FORUM_BOUND) {
+      if (!binding->retry_received)
+        room_advance_reaction_cursor(room, work->vote.created_at, binding->backfill);
+      g_signal_emit_by_name(room, "buzz-vote-changed", work->target);
+    } else if (error || work->result == FORUM_MISSING) {
+      if (!error)
+        forum_hold(room, work->id, work->json, binding->backfill, binding->retry_received);
+      room->reaction_sync_failed = TRUE;
+    }
+  }
+  delivery->delivering = delivering;
+  drain_live_delivery(delivery);
+}
+
+static void
+forum_submit_vote(GhNip29Room *room, NostrEvent *event, const gchar *json,
+                  gboolean backfill, LiveDelivery *delivery)
+{
+  gchar target[65], id[65];
+  gint direction;
+  if (!forum_vote_proof(room, event, target, id, &direction))
+    return;
+  ForumVoteWork *work = g_new0(ForumVoteWork, 1);
+  work->binding = g_new(RoomAdmission, 1);
+  *work->binding = (RoomAdmission){ g_object_ref(room), live_delivery_ref(delivery),
+    room->joined_at, room->left_at, room_managed_epoch(room), room->admission_generation,
+    delivery->retry_received, backfill };
+  work->conversation_id = room->conversation_id;
+  work->now = now_unix(room->service);
+  work->channel = g_strdup(room_group_id(room));
+  work->relay = g_strdup(room_relay(room));
+  work->account = g_strdup(room->service->account);
+  work->json = g_strdup(json);
+  g_strlcpy(work->id, id, sizeof work->id);
+  g_strlcpy(work->target, target, sizeof work->target);
+  g_strlcpy(work->voter, nostr_event_get_pubkey(event), sizeof work->voter);
+  work->vote = (GhStoreBuzzVote){ .target_id = work->target, .voter_pubkey = work->voter,
+    .vote_id = work->id, .direction = direction, .created_at = nostr_event_get_created_at(event) };
+  delivery->pending = TRUE;
+  gh_relay_scope_pause_backfill(delivery->relay->scope, TRUE);
+  gh_store_submit(room->service->store, write_forum_vote, forum_vote_done, work, forum_vote_free);
+}
+
 static void
 forum_drain_delivery(GhNip29Room *room, LiveDelivery *delivery)
 {
@@ -1759,6 +1863,22 @@ forum_drain_delivery(GhNip29Room *room, LiveDelivery *delivery)
   Relay *relay = forum_relay(room);
   if (!relay || relay->forum_draining)
     return;
+  if (delivery) {
+    /* Transfer the held evidence, don't copy or re-date it. Retries go
+     * before the next relay notice, but each missing dependency stops
+     * until another durable post or comment becomes available. */
+    for (GList *link = relay->forum_pending.head, *next; link; link = next) {
+      next = link->next;
+      ForumPending *pending = link->data;
+      if (delivery->forum_retries.length < 512 &&
+          g_str_equal(pending->channel, room_group_id(room))) {
+        g_queue_unlink(&relay->forum_pending, link);
+        g_queue_push_tail_link(&delivery->forum_retries, link);
+      }
+    }
+    drain_live_delivery(delivery);
+    return;
+  }
   relay->forum_draining = TRUE;
   gboolean progressed;
   do {
@@ -1784,9 +1904,7 @@ forum_drain_delivery(GhNip29Room *room, LiveDelivery *delivery)
         g_autoptr(GhMessage) comment = room_new_message(room, pending->json, NULL);
         binding = comment ? forum_comment_binding(room, comment, &error) : FORUM_INVALID;
         if (binding == FORUM_BOUND) {
-          room_admit_message(room, event, pending->json, NULL, pending->history, delivery);
-          if (delivery && delivery->pending)
-            goto paused;
+          room_admit_message(room, event, pending->json, NULL, pending->history, NULL);
           progressed = TRUE;
         }
       }
@@ -1794,13 +1912,18 @@ forum_drain_delivery(GhNip29Room *room, LiveDelivery *delivery)
         g_queue_push_tail(&relay->forum_pending, g_steal_pointer(&pending));
     }
   } while (progressed && room->buzz_access);
-paused:
   relay->forum_draining = FALSE;
 }
 
 static void
 forum_drain(GhNip29Room *room)
 {
+  if (room->service && gh_store_has_worker(room->service->store)) {
+    Relay *relay = room->batch ? room->batch : forum_relay(room);
+    if (relay && relay->delivery)
+      forum_drain_delivery(room, relay->delivery);
+    return;
+  }
   forum_drain_delivery(room, NULL);
 }
 
@@ -2155,6 +2278,9 @@ relay_event(Relay *relay, const gchar *json, const gchar *verified_id, gboolean 
            (room->buzz_forum && kind == GH_BUZZ_KIND_FORUM_COMMENT))
         : (kind >= NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE && kind <= NOSTR_KIND_SIMPLE_GROUP_REPLY))) {
       room_admit_message(room, event, json, verified_id, backfill, relay->delivery);
+    } else if (room && relay->managed && room->buzz_forum && kind == GH_BUZZ_KIND_FORUM_VOTE &&
+               relay->delivery) {
+      forum_submit_vote(room, event, json, backfill, relay->delivery);
     } else if (room && relay->managed && room->buzz_forum && kind == GH_BUZZ_KIND_FORUM_VOTE) {
       g_autoptr(GError) error = NULL;
       GhBuzzForumBinding binding = forum_admit_vote(room, event, &error);
@@ -2163,7 +2289,7 @@ relay_event(Relay *relay, const gchar *json, const gchar *verified_id, gboolean 
       else if (binding != FORUM_INVALID) {
         gchar id[65];
         if (binding == FORUM_MISSING && nostr_event_compute_id(event, id) == NOSTR_EVENT_VALIDATION_OK)
-          forum_hold(room, id, json, backfill);
+          forum_hold(room, id, json, backfill, 0);
         room->reaction_sync_failed = TRUE;
       }
     } else if (room && relay->managed && kind == GH_BUZZ_KIND_SYSTEM) {
@@ -2398,6 +2524,7 @@ static void
 live_delivery_unref(LiveDelivery *delivery)
 {
   if (--delivery->refs == 0) {
+    g_queue_clear_full(&delivery->forum_retries, g_free);
     g_queue_clear_full(&delivery->queued, queued_update_free);
     g_object_unref(delivery->cancellable);
     g_free(delivery);
@@ -2411,9 +2538,19 @@ drain_live_delivery(LiveDelivery *delivery)
     return;
   live_delivery_ref(delivery);
   delivery->delivering = TRUE;
-  while (delivery->relay && !delivery->pending && !delivery->overflowed &&
-         !g_queue_is_empty(&delivery->queued)) {
+  while (delivery->relay && !delivery->pending && !delivery->overflowed) {
+    g_autofree ForumPending *retry = g_queue_pop_head(&delivery->forum_retries);
+    if (retry) {
+      if (now_unix(delivery->relay->service) - retry->received < 24 * 60 * 60) {
+        delivery->retry_received = retry->received;
+        relay_event(delivery->relay, retry->json, retry->id, retry->history);
+        delivery->retry_received = 0;
+      }
+      continue;
+    }
     QueuedUpdate *queued = g_queue_pop_head(&delivery->queued);
+    if (!queued)
+      break;
     delivery->bytes -= queued->bytes;
     deliver_scope_update(delivery->relay, &queued->update);
     queued_update_free(queued);
@@ -4045,7 +4182,7 @@ history_commit_page(GhNip29Room *room, HistoryState next_state, gint64 next_olde
     if (binding == FORUM_STORE_ERROR)
       goto fail;
     if (binding == FORUM_MISSING)
-      forum_hold(room, gh_message_get_rumor_id(message), gh_message_get_rumor_json(message), TRUE);
+      forum_hold(room, gh_message_get_rumor_id(message), gh_message_get_rumor_json(message), TRUE, 0);
     if (binding != FORUM_BOUND)
       continue;
     GhConversationAddResult added = gh_conversation_store_admit(
@@ -4161,8 +4298,16 @@ static void
 history_page_admitted(GhMessage *message, const gchar *id, GhConversationAddResult result,
                       const GError *error, gpointer data)
 {
-  (void)message;
-  (void)id;
+  HistoryPage *page = data;
+  if (history_page_current(page) && g_error_matches(error, GH_BUZZ_FORUM_ERROR, FORUM_MISSING)) {
+    forum_hold(page->binding.room, id, gh_message_get_rumor_json(message), TRUE, 0);
+    history_page_admit_next(page);
+    return;
+  }
+  if (g_error_matches(error, GH_BUZZ_FORUM_ERROR, FORUM_INVALID)) {
+    history_page_admit_next(page);
+    return;
+  }
   if (result == GH_CONVERSATION_ADD_FAILED || result == GH_CONVERSATION_ADD_REJECTED) {
     g_autoptr(GError) rejected = NULL;
     if (!error)
@@ -4186,20 +4331,12 @@ history_page_admit_next(HistoryPage *page)
   while (page->index < page->events->len) {
     GhMessage *message = g_ptr_array_index(page->events, page->index++);
     const gchar *id = gh_message_get_rumor_id(message);
-    g_autoptr(GError) error = NULL;
-    GhBuzzForumBinding binding = forum_comment_binding(room, message, &error);
-    if (binding == FORUM_STORE_ERROR) {
-      history_page_write_done(page, error);
-      return;
-    }
-    if (binding == FORUM_MISSING)
-      forum_hold(room, id, gh_message_get_rumor_json(message), TRUE);
-    if (binding == FORUM_BOUND) {
-      gh_conversation_store_admit_inbound(room->service->conversations, message, id,
-        page->cancel, history_page_current, history_page_admitted,
-        g_rc_box_acquire(page), history_page_unref);
-      return;
-    }
+    if (gh_message_get_kind(message) == GH_BUZZ_KIND_FORUM_COMMENT && !room->buzz_forum)
+      continue;
+    gh_conversation_store_admit_inbound(room->service->conversations, message, id,
+      page->cancel, history_page_current, history_page_admitted,
+      g_rc_box_acquire(page), history_page_unref);
+    return;
   }
   if (room->buzz_forum)
     forum_drain(room);
@@ -4551,7 +4688,7 @@ thread_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer d
       return;
     }
     if (binding == FORUM_MISSING)
-      forum_hold(room, id, gh_message_get_rumor_json(m), TRUE);
+      forum_hold(room, id, gh_message_get_rumor_json(m), TRUE, 0);
     if (binding != FORUM_BOUND)
       continue;
     GhConversationAddResult added = gh_conversation_store_admit(self->conversations, m, id, &error);

@@ -128,10 +128,14 @@ forum_edit(GhBuzzWorkspace *workspace, GhNip29Room *room, GhConversation *model,
 }
 
 static void
-buzz_test_forum(void)
+buzz_test_forum(gconstpointer worker)
 {
   BuzzFixture f = {0};
   buzz_up(&f);
+  if (worker) {
+    g_autoptr(GBytes) key = fixture_key();
+    g_assert_true(gh_store_enable_worker(f.core.store, key, NULL));
+  }
   f.relay.buzz_member = f.relay.buzz_forum = f.relay.buzz_search = f.relay.buzz_edits = TRUE;
   f.relay.buzz_forum_hold = TRUE;
   g_object_set_data(G_OBJECT(f.relay.server), BUZZ_CHAN, "forum");

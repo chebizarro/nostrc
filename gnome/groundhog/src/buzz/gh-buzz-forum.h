@@ -14,6 +14,10 @@ typedef struct {
 
 typedef enum { FORUM_INVALID, FORUM_MISSING, FORUM_BOUND, FORUM_STORE_ERROR } GhBuzzForumBinding;
 
+/* Worker admission aborts the transaction for an unbound comment. The
+ * owner uses these verdicts to hold missing dependencies or discard invalid ones. */
+#define GH_BUZZ_FORUM_ERROR (g_quark_from_static_string("gh-buzz-forum-error"))
+
 GhBuzzForumBinding gh_buzz_forum_target(const GhBuzzForumScope *, const gchar *id, GhMessage **, GError **);
 GhBuzzForumBinding gh_buzz_forum_comment_binding(const GhBuzzForumScope *, GhMessage *, GError **);
 

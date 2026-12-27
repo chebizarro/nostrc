@@ -2961,7 +2961,9 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/buzz-read-state/live-stale-ack", read_test_live_and_stale_ack);
   g_test_add_func("/groundhog/buzz-read-state/retry-switch", read_test_retry_and_switch);
   g_test_add_func("/groundhog/buzz-service/search", buzz_test_search);
-  g_test_add_func("/groundhog/buzz-forum/round-trip", buzz_test_forum);
+  g_test_add_data_func("/groundhog/buzz-forum/round-trip", NULL, buzz_test_forum);
+  g_test_add_data_func("/groundhog/buzz-forum/worker-round-trip", GINT_TO_POINTER(TRUE),
+                       buzz_test_forum);
   g_test_add_func("/groundhog/buzz-workflow/output", buzz_test_workflow_output);
   g_test_add_func("/groundhog/buzz-service/unsupported", buzz_test_unsupported);
   g_test_add_func("/groundhog/buzz-service/startup-resume", buzz_test_startup_and_resume);

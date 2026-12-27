@@ -1,5 +1,7 @@
 #include "gh-store-nip29.h"
 #include "gh-buzz-edit.h"
+#include "gh-buzz-forum.h"
+#include "gh-buzz-wire.h"
 
 #include "gh-conversation-private.h"
 
@@ -829,6 +831,23 @@ run_admission(GhStore *store, gpointer data, GError **error)
   GhConversationAdmission *a = ((GroupAdmission *)data)->admission;
   if (g_cancellable_set_error_if_cancelled(a->cancellable, error))
     return FALSE;
+  if (gh_message_is_buzz(a->message) &&
+      gh_message_get_kind(a->message) == GH_BUZZ_KIND_FORUM_COMMENT) {
+    gboolean found = FALSE;
+    gint64 conversation_id = 0;
+    if (!lookup_room(store, gh_message_get_room_id(a->message), &found, &conversation_id, error))
+      return FALSE;
+    GhBuzzForumScope scope = { store, conversation_id, gh_message_get_group_id(a->message),
+      gh_message_get_group_relay(a->message), gh_message_get_account(a->message),
+      gh_clock_get_unix(gh_store_get_clock(store)) };
+    GhBuzzForumBinding binding = found ? gh_buzz_forum_comment_binding(&scope, a->message, error)
+                                      : FORUM_INVALID;
+    if (binding != FORUM_BOUND) {
+      if (binding != FORUM_STORE_ERROR)
+        g_set_error_literal(error, GH_BUZZ_FORUM_ERROR, binding, "Unbound Workspace forum comment");
+      return FALSE;
+    }
+  }
   return persist_admission(store, a->message, a->wrap_id, a->disposition, a->classifier,
                            &a->commit, error);
 }
