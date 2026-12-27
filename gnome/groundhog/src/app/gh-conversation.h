@@ -85,6 +85,10 @@ gboolean gh_conversation_mark_unread(GhConversation *self);
  * first, in the order they were pinned. Local only; kept in the encrypted
  * store's conversations.pinned_rank, never in GSettings (PD-11). */
 gboolean gh_conversation_get_pinned(GhConversation *self);
+/* Local departure timeline rows (owned a(sx): pubkey and timestamp). */
+GVariant *gh_conversation_load_departures(GhConversation *self);
+void gh_conversation_departures_changed(GhConversation *self);
+
 /* When the disappearing timer last changed (unix seconds; 0: never) and in
  * *out_seconds (nullable) the timer it was set to: the local timeline row
  * "You set messages to disappear after 1 day" (charter §3.7). */

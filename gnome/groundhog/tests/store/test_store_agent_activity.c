@@ -105,13 +105,13 @@ test_migrate_restart_and_forget_account(void)
   g_autofree gchar *path = g_strdup(gh_store_get_path(store));
   g_autofree gchar *rejected = wrap(9);
   g_assert_true(gh_store_seen_add(store, GH_STORE_SEEN_REJECTED_WRAP, rejected, &error));
-  /* Reconstruct v16: v17 only adds this table (its indexes drop with it). */
-  exec_sql(store, "DROP TABLE agent_activity_events; DELETE FROM schema_migrations WHERE version=17;"
+  /* Reconstruct v16: drop the two tables added since (and their indexes). */
+  exec_sql(store, "DROP TABLE mls_departures; DROP TABLE agent_activity_events; DELETE FROM schema_migrations WHERE version>16;"
                   " PRAGMA user_version=16;");
   gh_store_close(store);
 
   store = open_disk(&config, GH_STORE_OPEN_NONE);
-  g_assert_cmpint(sql_int(store, "PRAGMA user_version"), ==, 17);
+  g_assert_cmpint(sql_int(store, "PRAGMA user_version"), ==, GH_STORE_SCHEMA_VERSION);
   g_assert_cmpint(sql_int(store, "SELECT count(*) FROM schema_migrations WHERE version=17"), ==, 1);
   g_assert_cmpint(sql_int(store, "SELECT count(*) FROM seen WHERE ns=5"), ==, 1);
   g_assert_cmpint(sql_int(store, "SELECT count(*) FROM sqlite_master WHERE name='agent_activity_upgrade'"), ==, 0);
@@ -122,7 +122,7 @@ test_migrate_restart_and_forget_account(void)
   gh_store_close(store);
 
   store = open_disk(&config, GH_STORE_OPEN_NONE);
-  g_assert_cmpint(sql_int(store, "SELECT count(*) FROM schema_migrations"), ==, 17);
+  g_assert_cmpint(sql_int(store, "SELECT count(*) FROM schema_migrations"), ==, GH_STORE_SCHEMA_VERSION);
   g_assert_cmpint(sql_int(store, "SELECT count(*) FROM conversations"), ==, 0);
   g_assert_cmpint(sql_int(store, "SELECT count(*) FROM messages"), ==, 0);
   g_autoptr(GPtrArray) revision_page = window(store, root->room_key, revision->created_at, revision->created_at);

@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include <nostr-event.h>
+#include <nostr-utils.h>
 
 G_DEFINE_QUARK(gh-mls-commit-error-quark, gh_mls_commit_error)
 
@@ -345,6 +346,69 @@ finished_state(const GhStoreOutboxEntry *entry)
   return GH_MLS_COMMIT_MERGED;
 }
 
+gboolean
+gh_mls_commit_store_departures(GhStore *store, Marmot *marmot, MarmotStorage *storage,
+                                const gchar *group_id, const MarmotMessageResult *result,
+                                gint64 at, GError **error)
+{
+  if (result->convergence.branch_recovered &&
+      !gh_store_mls_rewind_departures(store, group_id, result->convergence.fork_epoch, error))
+    return FALSE;
+  if (result->type != MARMOT_RESULT_COMMIT || !result->commit.updated_group)
+    return TRUE;
+
+  const MarmotGroup *group = result->commit.updated_group;
+  at = MIN(at, gh_clock_get_unix(gh_store_get_clock(store)));
+  if (group->state != MARMOT_GROUP_STATE_ACTIVE) {
+    /* The removed leaf cannot read the post-Commit roster. libmarmot
+     * distinguishes a confirmed leave of this account from a kick. */
+    bool left = false;
+    MarmotError err = marmot_get_group_left(marmot, &group->mls_group_id, &left);
+    if (err != MARMOT_OK)
+      return marmot_fail(storage, err, "Reading the confirmed leave", error);
+    if (!left)
+      return TRUE;
+    bool removed = false;
+    uint64_t source_epoch = 0;
+    err = marmot_get_group_removal(marmot, &group->mls_group_id, &removed, NULL,
+                                    &source_epoch, NULL);
+    if (err != MARMOT_OK)
+      return marmot_fail(storage, err, "Reading the departure epoch", error);
+    return !removed || gh_store_mls_record_departure(store, group_id, source_epoch + 1,
+      gh_store_get_account_pubkey(store), at, error);
+  }
+  if (!result->commit.departed_count)
+    return TRUE;
+
+  g_autofree uint8_t *current = NULL;
+  size_t n = 0;
+  if (!result->commit_roster.present) {
+    uint8_t (*keys)[32] = NULL;
+    MarmotError err = marmot_get_group_members(marmot, &group->mls_group_id, &keys, &n);
+    current = (uint8_t *)keys;
+    if (err != MARMOT_OK)
+      return marmot_fail(storage, err, "Reading remaining members", error);
+  } else {
+    n = result->commit_roster.count;
+  }
+  for (size_t i = 0; i < result->commit.departed_count; i++) {
+    const gchar *who = result->commit.departed_pubkey_hexes[i];
+    uint8_t key[32];
+    if (!nostr_hex2bin(key, who, sizeof key))
+      continue;
+    gboolean still_present = FALSE;
+    for (size_t j = 0; j < n && !still_present; j++) {
+      const uint8_t *member = result->commit_roster.present
+        ? result->commit_roster.members[j].account_pubkey : current + j * sizeof key;
+      still_present = memcmp(key, member, sizeof key) == 0;
+    }
+    if (!still_present &&
+        !gh_store_mls_record_departure(store, group_id, group->epoch, who, at, error))
+      return FALSE;
+  }
+  return TRUE;
+}
+
 static gboolean
 record_answer_locked(GhStore *store, Marmot *marmot, MarmotStorage *storage,
                      const GhMlsCommitPublish *publish, const MarmotGroupId *gid,
@@ -388,7 +452,14 @@ record_answer_locked(GhStore *store, Marmot *marmot, MarmotStorage *storage,
      * dropped: only the answer is new. */
     state = finished_state(entry);
   } else if (accepted) {
-    err = marmot_merge_pending_commit(marmot, gid);
+    MarmotMessageResult merged = {0};
+    err = marmot_merge_pending_commit_with_result(marmot, gid, &merged);
+    gboolean stored = err != MARMOT_OK ||
+      gh_mls_commit_store_departures(store, marmot, storage, publish->group_id_hex,
+                                     &merged, entry->created_at, error);
+    marmot_message_result_free(&merged);
+    if (!stored)
+      return FALSE;
     if (err == MARMOT_ERR_WRONG_EPOCH) {
       state = GH_MLS_COMMIT_SUPERSEDED;
     } else if (err == MARMOT_OK) {
@@ -412,6 +483,11 @@ record_answer_locked(GhStore *store, Marmot *marmot, MarmotStorage *storage,
     err = marmot_clear_pending_commit_with_results(marmot, gid, out_results, out_count);
     if (err != MARMOT_OK)
       return marmot_fail(storage, err, "Clearing the Commit", error);
+    gint64 at = gh_clock_get_unix(gh_store_get_clock(store));
+    for (size_t i = 0; i < *out_count; i++)
+      if (!gh_mls_commit_store_departures(store, marmot, storage, publish->group_id_hex,
+                                          &(*out_results)[i], at, error))
+        return FALSE;
     state = GH_MLS_COMMIT_CLEARED;
   } else {
     state = GH_MLS_COMMIT_PENDING;

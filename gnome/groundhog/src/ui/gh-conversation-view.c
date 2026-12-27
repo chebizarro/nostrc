@@ -392,6 +392,8 @@ struct _GhTimeline {
   gboolean multi_party;
   GhReactionStore *reactions; /* W26 slice B: look up summaries on creation */
   GhTimelineItem *event; /* owned local timer-change row */
+  GVariant *departure_state;
+  GPtrArray *departures; /* owned local departure rows */
   guint stream_expiry;
 };
 
@@ -720,6 +722,13 @@ timeline_rebuild(GhTimeline *self)
     g_array_append_val(placements, placement);
   }
 
+  for (guint i = 0; self->departures && i < self->departures->len; i++) {
+    GhTimelineItem *item = self->departures->pdata[i];
+    GhTimelinePlacement placement = { .item = item, .at = item->event_at,
+                                      .id = item->event_text, .timer = TRUE };
+    g_array_append_val(placements, placement);
+  }
+
   g_autoptr(GPtrArray) next = gh_timeline_merge(placements);
   GhTimelineSplice splice = gh_timeline_merge_splice(self->items, next);
   if (splice.removed || splice.added) {
@@ -742,6 +751,29 @@ timeline_rebuild(GhTimeline *self)
     GH_TIMELINE_ITEM(refs->pdata[i])->arriving = FALSE;
   if (sections_changed && self->items->len)
     gtk_section_model_sections_changed(GTK_SECTION_MODEL(self), 0, self->items->len);
+}
+
+static void
+timeline_sync_departures(GhTimeline *self)
+{
+  g_autoptr(GVariant) rows = gh_conversation_load_departures(GH_CONVERSATION(self->source));
+  if (!rows || (self->departure_state && g_variant_equal(rows, self->departure_state)))
+    return;
+  g_clear_pointer(&self->departure_state, g_variant_unref);
+  self->departure_state = g_variant_ref(rows);
+  g_clear_pointer(&self->departures, g_ptr_array_unref);
+  self->departures = g_ptr_array_new_with_free_func(g_object_unref);
+  GVariantIter iter;
+  const gchar *pubkey;
+  gint64 at;
+  g_variant_iter_init(&iter, rows);
+  while (g_variant_iter_next(&iter, "(&sx)", &pubkey, &at)) {
+    g_autofree gchar *name = gh_display_name_for(pubkey);
+    /* TRANSLATORS: %s is the member's name or short npub. */
+    gchar *text = g_strdup_printf(_("%s left the group"), name);
+    g_ptr_array_add(self->departures, timeline_item_new_event(text, at, NULL));
+  }
+  timeline_rebuild(self);
 }
 
 static void
@@ -783,6 +815,9 @@ timeline_new(GListModel *source, gboolean multi_party, GhReactionStore *reaction
                               self, G_CONNECT_SWAPPED);
     g_signal_connect_object(source, "notify::timer-changed-at", G_CALLBACK(timeline_sync_event),
                             self, G_CONNECT_SWAPPED);
+    g_signal_connect_object(source, "departures-changed", G_CALLBACK(timeline_sync_departures),
+                            self, G_CONNECT_SWAPPED);
+    timeline_sync_departures(self);
     timeline_sync_event(self);
   } else {
     timeline_rebuild(self);
@@ -833,6 +868,8 @@ gh_timeline_dispose(GObject *object)
   if (self->live)
     g_signal_handlers_disconnect_by_data(self->live, self);
   g_clear_object(&self->live);
+  g_clear_pointer(&self->departure_state, g_variant_unref);
+  g_clear_pointer(&self->departures, g_ptr_array_unref);
   g_clear_object(&self->event);
   g_clear_object(&self->source);
   G_OBJECT_CLASS(gh_timeline_parent_class)->dispose(object);

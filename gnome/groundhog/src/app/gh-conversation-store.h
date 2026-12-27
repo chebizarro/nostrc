@@ -94,11 +94,15 @@ typedef struct {
   GhMessagePolicy *policy;
   gboolean (*reload)(gpointer data, GhConversationStore *model, GError **error);
   const GhAgentActivityStorage *activity;
+  GVariant *(*load_departures)(gpointer data, const gchar *room_id, GError **error);
 } GhConversationDelegate;
 
 #define GH_TYPE_CONVERSATION_STORE (gh_conversation_store_get_type())
 G_DECLARE_FINAL_TYPE(GhConversationStore, gh_conversation_store, GH,
                      CONVERSATION_STORE, GObject)
+
+GVariant *gh_conversation_store_load_departures(GhConversationStore *self,
+                                                 GhConversation *conversation);
 
 /* The NIP-17 conversations of exactly one account: a GListModel of
  * GhConversation, pinned ones first in the order they were pinned

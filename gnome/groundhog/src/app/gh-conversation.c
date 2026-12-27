@@ -104,6 +104,8 @@ static GParamSpec *props[N_PROPS];
 
 static void gh_conversation_list_model_init(GListModelInterface *iface);
 
+static guint departures_changed_signal;
+
 G_DEFINE_FINAL_TYPE_WITH_CODE(GhConversation, gh_conversation, G_TYPE_OBJECT,
   G_IMPLEMENT_INTERFACE(G_TYPE_LIST_MODEL, gh_conversation_list_model_init))
 
@@ -593,6 +595,18 @@ gh_conversation_insert(GhConversation *self, GhMessage *message, gboolean delive
   update_unread(self);
   g_object_thaw_notify(G_OBJECT(self));
   return TRUE;
+}
+
+GVariant *
+gh_conversation_load_departures(GhConversation *self)
+{
+  return self->store ? gh_conversation_store_load_departures(self->store, self) : NULL;
+}
+
+void
+gh_conversation_departures_changed(GhConversation *self)
+{
+  g_signal_emit(self, departures_changed_signal, 0);
 }
 
 GListModel *
@@ -1505,6 +1519,9 @@ gh_conversation_finalize(GObject *object)
 static void
 gh_conversation_class_init(GhConversationClass *klass)
 {
+  departures_changed_signal = g_signal_new("departures-changed", G_TYPE_FROM_CLASS(klass),
+    G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
+
   GObjectClass *object_class = G_OBJECT_CLASS(klass);
   object_class->get_property = gh_conversation_get_property;
   object_class->finalize = gh_conversation_finalize;

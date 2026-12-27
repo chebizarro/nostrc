@@ -123,6 +123,11 @@ gboolean gh_mls_commit_record_answer(GhStore *store, Marmot *marmot,
 GPtrArray *gh_mls_commit_resume(GhStore *store, Marmot *marmot, MarmotStorage *storage,
                                 const gchar *account_pubkey, GError **error);
 
+/* Record local history from an applied result, in the caller's transaction. */
+gboolean gh_mls_commit_store_departures(GhStore *store, Marmot *marmot, MarmotStorage *storage,
+                                        const gchar *group_id, const MarmotMessageResult *result,
+                                        gint64 at, GError **error);
+
 /* As above, returning the deferred Commits applied by clearing ours, only
  * after the outcome transaction commits. Free with marmot_message_results_free().
  * On failure the outputs are empty: rolled-back results must never reach UI. */

@@ -840,6 +840,13 @@ MARMOT_API MarmotError marmot_get_group_profile(Marmot *m,
 MARMOT_API MarmotError marmot_merge_pending_commit(Marmot *m,
                                          const MarmotGroupId *mls_group_id);
 
+/* As marmot_merge_pending_commit(), also returning the applied Commit and
+ * its departures. On success without an applied Commit the result is empty.
+ * Release the result with marmot_message_result_free(). */
+MARMOT_API MarmotError marmot_merge_pending_commit_with_result(
+    Marmot *m, const MarmotGroupId *mls_group_id, MarmotMessageResult *out_result);
+
+
 /**
  * marmot_clear_pending_commit:
  * @m: Marmot instance

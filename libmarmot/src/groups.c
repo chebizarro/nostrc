@@ -1255,7 +1255,8 @@ load_group_for_commit_ex(Marmot *m, const MarmotGroupId *mls_group_id,
  * ──────────────────────────────────────────────────────────────────────── */
 
 static MarmotError
-merge_pending_commit_impl(Marmot *m, const MarmotGroupId *mls_group_id)
+merge_pending_commit_impl(Marmot *m, const MarmotGroupId *mls_group_id,
+                          MarmotMessageResult *result)
 {
     if (!m || !mls_group_id)
         return MARMOT_ERR_INVALID_ARG;
@@ -1268,7 +1269,7 @@ merge_pending_commit_impl(Marmot *m, const MarmotGroupId *mls_group_id)
     if (err != MARMOT_OK || !group) return MARMOT_ERR_GROUP_NOT_FOUND;
 
     err = marmot_group_reconcile(m, group);
-    if (err == MARMOT_OK) err = marmot_commit_merge_pending(m, group);
+    if (err == MARMOT_OK) err = marmot_commit_merge_pending_with_result(m, group, result);
     if (err == MARMOT_ERR_STORAGE_NOT_FOUND) {
         /* Nothing pending (e.g. after marmot_create_group(), whose Commit
          * only joiners see): just note the confirmation. */
@@ -2887,7 +2888,23 @@ marmot_merge_pending_commit(Marmot *m, const MarmotGroupId *mls_group_id)
 {
     MarmotError err = marmot_txn_begin(m);
     if (err != MARMOT_OK) return err;
-    return marmot_txn_end(m, merge_pending_commit_impl(m, mls_group_id));
+    return marmot_txn_end(m, merge_pending_commit_impl(m, mls_group_id, NULL));
+}
+
+MarmotError
+marmot_merge_pending_commit_with_result(Marmot *m, const MarmotGroupId *mls_group_id,
+                                        MarmotMessageResult *out_result)
+{
+    if (!out_result) return MARMOT_ERR_INVALID_ARG;
+    memset(out_result, 0, sizeof(*out_result));
+    MarmotError err = marmot_txn_begin(m);
+    if (err != MARMOT_OK) return err;
+    err = marmot_txn_end(m, merge_pending_commit_impl(m, mls_group_id, out_result));
+    if (err != MARMOT_OK) {
+        marmot_message_result_free(out_result);
+        memset(out_result, 0, sizeof(*out_result));
+    }
+    return err;
 }
 
 MarmotError
