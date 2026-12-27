@@ -69,6 +69,7 @@ src/media/gh-buzz-media.c
 src/ui/gh-buzz-edit-ui.c
 src/ui/gh-buzz-read-state-ui.c
 src/ui/gh-buzz-search-ui.c
+src/nip29/gh-nip29-outbox.c
 src/nip29/gh-nip29-service.c
 data/ui/gh-voice-bubble.blp
 src/app/gh-account-controller.c
