@@ -432,11 +432,8 @@ parse_text(const gchar *text, GError **error)
 static void
 test_shipped_suggestions(void)
 {
-  g_autofree gchar *text = NULL;
   g_autoptr(GError) error = NULL;
-  g_assert_true(g_file_get_contents(GROUNDHOG_RELAY_SUGGESTIONS, &text, NULL, &error));
-  g_assert_no_error(error);
-  g_autoptr(GPtrArray) suggestions = parse_text(text, &error);
+  g_autoptr(GPtrArray) suggestions = gh_inbox_setup_load_suggestions(&error);
   g_assert_no_error(error);
   g_assert_cmpuint(suggestions->len, >=, 1);
   g_assert_cmpuint(suggestions->len, <=, GH_INBOX_SETUP_MAX_SUGGESTIONS);

@@ -359,6 +359,8 @@ config_of(Fixture *f)
     .publish_transport_data = &f->rec,
     .offer_relay_list = TRUE,   /* as with GH_FEATURE_ENCRYPTED_GROUPS (nostrc-0bdg) */
     .tor_available = TRUE,
+    .offer_background = TRUE,
+    .offer_notifications = TRUE,
   };
 }
 
@@ -873,6 +875,21 @@ test_first_run_publishes(Fixture *f, gconstpointer data)
   guint new_message = 0;
   gh_window_set_new_message_handler(f->window, count_new_message, &new_message, NULL);
   act(f, "onboarding.publish-continue");
+  g_assert_cmpstr(gh_onboarding_view_get_page(f->view), ==, "privacy");
+  AdwSwitchRow *background = ADW_SWITCH_ROW(child(f, "privacy_background_row"));
+  g_assert_false(adw_switch_row_get_active(background));
+  g_assert_false(g_settings_get_boolean(f->settings, "notifications-enabled"));
+  adw_switch_row_set_active(background, TRUE);
+  adw_combo_row_set_selected(ADW_COMBO_ROW(child(f, "privacy_notification_row")), 1);
+  adw_combo_row_set_selected(ADW_COMBO_ROW(child(f, "privacy_network_row")), 1);
+  g_assert_false(g_settings_get_boolean(f->settings, "notifications-enabled"));
+  act(f, "onboarding.privacy-continue");
+  g_assert_true(g_settings_get_boolean(f->settings, "run-in-background"));
+  g_assert_true(g_settings_get_boolean(f->settings, "notifications-enabled"));
+  g_autofree gchar *level = g_settings_get_string(f->settings, "notification-privacy");
+  g_assert_cmpstr(level, ==, "sender");
+  g_autofree gchar *mode = g_settings_get_string(f->settings, "network-mode");
+  g_assert_cmpstr(mode, ==, "none");
   g_assert_cmpstr(gh_onboarding_view_get_page(f->view), ==, "done");
   GtkWidget *start = child(f, "start_conversation_button");
   g_assert_true(gtk_widget_get_visible(start));
@@ -1002,6 +1019,10 @@ test_set_up_later(Fixture *f, gconstpointer data)
   choose_account(f);
   act(f, "onboarding.signer-continue");
   act(f, "onboarding.later");
+  g_assert_cmpstr(gh_onboarding_view_get_page(f->view), ==, "privacy");
+  act(f, "onboarding.privacy-continue");
+  g_assert_false(g_settings_get_boolean(f->settings, "run-in-background"));
+  g_assert_false(g_settings_get_boolean(f->settings, "notifications-enabled"));
   g_assert_cmpstr(root_page(f), ==, "main");
   assert_setup_banner(f);
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(f->window), GH_STATUS_ACTION_SETUP_INBOX,
@@ -1534,7 +1555,9 @@ shoot_flow(Fixture *f, const gchar *dir, int width, int height, const gchar *var
   answer_publish(f, chosen, FALSE);
   shoot(f, dir, 6, "publish", variant);
   act(f, "onboarding.publish-continue");
-  shoot(f, dir, 7, "done", variant);
+  shoot(f, dir, 7, "privacy", variant);
+  act(f, "onboarding.privacy-continue");
+  shoot(f, dir, 8, "done", variant);
   act(f, "onboarding.finish");
   window_down(f);
 }

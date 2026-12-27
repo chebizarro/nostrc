@@ -867,6 +867,51 @@ template $GhOnboardingView: Adw.Bin {
       };
     }
 
+    Adw.NavigationPage privacy_page {
+      tag: "privacy";
+      title: _("Privacy");
+
+      child: Adw.ToolbarView {
+        [top]
+        Adw.HeaderBar {}
+
+        content: Adw.PreferencesPage {
+          Adw.PreferencesGroup {
+            description: _("Your message history is kept on this device. Other devices only see messages they receive themselves.");
+
+            Adw.ComboRow privacy_notification_row {
+              title: _("Notification Content");
+              model: StringList {
+                strings [_("Hidden"), _("Sender Name"), _("Sender and Message")]
+              };
+            }
+
+            Adw.SwitchRow privacy_background_row {
+              title: _("Receive Messages When Groundhog Is Closed");
+              subtitle: _("Groundhog stays connected in the background. Change this anytime in Preferences.");
+            }
+
+            Adw.ComboRow privacy_network_row {
+              title: _("Connection");
+              model: StringList {
+                strings [_("System Settings"), _("No Proxy"), _("Tor")]
+              };
+            }
+          }
+
+          Adw.PreferencesGroup {
+            Button privacy_continue {
+              label: _("_Continue");
+              action-name: "onboarding.privacy-continue";
+              halign: end;
+              use-underline: true;
+              styles ["suggested-action"]
+            }
+          }
+        };
+      };
+    }
+
     Adw.NavigationPage done_page {
       tag: "done";
       title: _("All Set");

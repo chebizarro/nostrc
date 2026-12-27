@@ -3104,6 +3104,10 @@ gh_app_services_attach_window(GhAppServices *self, GhWindow *window)
      * offered, with consent, only when they run and the account has none. */
     .offer_relay_list = GH_FEATURE_ENCRYPTED_GROUPS,
     .tor_available = GH_FEATURE_TOR,
+    .offer_notifications = GH_FEATURE_NOTIFICATIONS,
+#if GROUNDHOG_HAVE_BACKGROUND
+    .offer_background = TRUE,
+#endif
   };
 #if GROUNDHOG_HAVE_MLS_UI
   GhOnboardingView *onboarding_view = gh_onboarding_attach(window, &onboarding);
