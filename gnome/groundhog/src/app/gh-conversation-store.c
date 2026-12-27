@@ -33,6 +33,7 @@ struct _GhConversationStore {
   GroupDelegate groups[N_GROUP_BACKENDS];
   /* Arrival numbers for messages no delegate numbers (nostrc-qp24.75). */
   guint64 next_seq;
+  guint64 binding_generation;
 };
 
 enum { SIGNAL_MESSAGE_ADDED, SIGNAL_MESSAGE_COMMITTED, SIGNAL_POLICY_CHANGED, SIGNAL_VISIBILITY_CHANGED, N_SIGNALS };
@@ -119,6 +120,7 @@ clear_delegate(GhConversationStore *self)
 {
   gpointer data = self->delegate_data;
   GDestroyNotify destroy = self->delegate_destroy;
+  self->binding_generation++;
   memset(&self->delegate, 0, sizeof self->delegate);
   self->delegate_data = NULL;
   self->delegate_destroy = NULL;
@@ -141,6 +143,7 @@ clear_group_delegate(GhConversationStore *self, guint group)
   gpointer data = slot->data;
   GDestroyNotify destroy = slot->destroy;
   gboolean activity = group == GROUP_MLS && slot->set && slot->delegate.activity;
+  self->binding_generation++;
   memset(slot, 0, sizeof *slot);
   if (activity)
     gh_agent_activity_model_bind_mls(self->activity, NULL, NULL);
@@ -348,20 +351,34 @@ gh_conversation_store_classify(GhConversationStore *self, GhMessage *message,
   return TRUE;
 }
 
-GhConversationAddResult
-gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
-                            const gchar *wrap_id, GError **error)
+static gboolean
+binding_is_current(GhConversationStore *self, guint64 generation, GError **error)
 {
-  g_return_val_if_fail(GH_IS_CONVERSATION_STORE(self), GH_CONVERSATION_ADD_REJECTED);
-  g_return_val_if_fail(GH_IS_MESSAGE(message), GH_CONVERSATION_ADD_REJECTED);
-  if (!self->account || g_strcmp0(gh_message_get_account(message), self->account) != 0) {
-    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
-                        "Message belongs to another account");
-    return GH_CONVERSATION_ADD_REJECTED;
-  }
-  GhMessageDisposition disposition = GH_MESSAGE_INCLUDE;
-  if (!gh_conversation_store_classify(self, message, &disposition, error))
+  if (generation == self->binding_generation)
+    return TRUE;
+  g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                      "The conversation store binding changed during admission");
+  return FALSE;
+}
+
+/* Publish a successful commit into the current model. No delegate admission
+ * or seen-set lookup belongs here. Room and message pointers are looked up
+ * after the binding fence, not carried over from before persistence. */
+static GhConversationAddResult
+apply_admission(GhConversationStore *self, guint64 generation, GhMessage *message,
+                const gchar *wrap_id, GhMessageDisposition disposition,
+                gboolean previously_seen, GhConversationCommit commit, GError **error)
+{
+  if (!binding_is_current(self, generation, error))
     return GH_CONVERSATION_ADD_FAILED;
+#if GROUNDHOG_HAVE_MESSAGE_POLICY
+  if (self->policy && disposition != GH_MESSAGE_DROP) {
+    g_autoptr(GhMessagePolicy) policy = g_object_ref(self->policy);
+    gh_message_policy_committed(policy, message);
+    if (!binding_is_current(self, generation, error))
+      return GH_CONVERSATION_ADD_FAILED;
+  }
+#endif
   const gchar *rumor_id = gh_message_get_rumor_id(message);
   GhConversation *conversation = g_hash_table_lookup(self->rooms, gh_message_get_room_id(message));
   gboolean buzz = gh_message_is_buzz(message);
@@ -372,22 +389,6 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
   gpointer delegate_data = NULL;
   const GhConversationDelegate *delegate =
     delegate_for(self, backend_of_message(message), &delegate_data);
-  /* A delivered rumor the delegate committed but the model does not list (a
-   * restart without restore, or unloaded history) is not shown again. A
-   * local echo of a stored rumor is listed unless the delegate hides it. */
-  gboolean known = existing ||
-    (!buzz && wrap_id && delegate && delegate->has_rumor(delegate_data, rumor_id));
-  /* One commit per admission, before the model changes: a duplicate still
-   * records the wrap id that carried it. */
-  GhConversationCommit commit = { .unread = -1, .seq = -1 };
-  if (delegate && !delegate->admit(delegate_data, message, wrap_id, disposition, &commit, error))
-    return GH_CONVERSATION_ADD_FAILED;
-  if (!delegate && disposition != GH_MESSAGE_INCLUDE)
-    commit.hidden = TRUE;
-#if GROUNDHOG_HAVE_MESSAGE_POLICY
-  if (self->policy && disposition != GH_MESSAGE_DROP)
-    gh_message_policy_committed(self->policy, message);
-#endif
   /* A verified pending Workspace deletion or a reclassified body can hide
    * an already-listed local echo. Remove it only in the scoped room. */
   if (buzz && existing && commit.hidden) {
@@ -398,7 +399,7 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
   /* A hidden duplicate must not merge provenance or revive a loaded item. */
   if (disposition != GH_MESSAGE_INCLUDE && commit.hidden)
     return GH_CONVERSATION_ADD_HIDDEN;
-  if (existing || known || (wrap_id && commit.duplicate)) {
+  if (existing || previously_seen || (wrap_id && commit.duplicate)) {
     if (existing && buzz && !commit.hidden)
       gh_message_confirm_buzz_echo(existing, message);
     if (existing)
@@ -481,6 +482,38 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
     g_signal_emit(self, signals[SIGNAL_MESSAGE_COMMITTED], 0, message);
   }
   return GH_CONVERSATION_ADD_NEW;
+}
+
+GhConversationAddResult
+gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
+                            const gchar *wrap_id, GError **error)
+{
+  g_return_val_if_fail(GH_IS_CONVERSATION_STORE(self), GH_CONVERSATION_ADD_REJECTED);
+  g_return_val_if_fail(GH_IS_MESSAGE(message), GH_CONVERSATION_ADD_REJECTED);
+  if (!self->account || g_strcmp0(gh_message_get_account(message), self->account) != 0) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                        "Message belongs to another account");
+    return GH_CONVERSATION_ADD_REJECTED;
+  }
+  GhMessageDisposition disposition = GH_MESSAGE_INCLUDE;
+  if (!gh_conversation_store_classify(self, message, &disposition, error))
+    return GH_CONVERSATION_ADD_FAILED;
+  guint64 generation = self->binding_generation;
+  gpointer delegate_data = NULL;
+  const GhConversationDelegate *delegate =
+    delegate_for(self, backend_of_message(message), &delegate_data);
+  /* A relay can redeliver a committed rumor outside the loaded model.
+   * Check prior persistence before recording this delivery's wrap. */
+  gboolean previously_seen = !gh_message_is_buzz(message) && wrap_id && delegate &&
+    !gh_conversation_store_lookup_message(self, gh_message_get_rumor_id(message)) &&
+    delegate->has_rumor(delegate_data, gh_message_get_rumor_id(message));
+  GhConversationCommit commit = { .unread = -1, .seq = -1 };
+  if (delegate && !delegate->admit(delegate_data, message, wrap_id, disposition, &commit, error))
+    return GH_CONVERSATION_ADD_FAILED;
+  if (!delegate && disposition != GH_MESSAGE_INCLUDE)
+    commit.hidden = TRUE;
+  return apply_admission(self, generation, message, wrap_id, disposition, previously_seen, commit,
+                         error);
 }
 
 GhConversationAddResult
@@ -810,6 +843,7 @@ gh_conversation_store_set_backend_delegate(GhConversationStore *self,
   }
   GroupDelegate *slot = &self->groups[group];
   GroupDelegate old = *slot;
+  self->binding_generation++;
   *slot = (GroupDelegate){ .delegate = *delegate, .data = delegate_data, .destroy = destroy, .set = TRUE };
   if (group == GROUP_MLS)
     gh_agent_activity_model_bind_mls(self->activity, delegate->activity,

@@ -646,6 +646,7 @@ typedef struct {
   gboolean fail;
   gboolean hide;     /* commit as seen only */
   guint destroyed;
+  GhConversationStore *rebind_after_commit;
   GHashTable *rejected;
   guint reads;
   guint accepts;
@@ -680,6 +681,10 @@ fake_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
   if (wrap_id)
     g_hash_table_add(fake->wraps, g_strdup(wrap_id));
   g_hash_table_add(fake->rumors, g_strdup(gh_message_get_rumor_id(message)));
+  if (fake->rebind_after_commit) {
+    gh_conversation_store_set_account(fake->rebind_after_commit, hex[2], NULL, NULL, NULL);
+    gh_conversation_store_set_account(fake->rebind_after_commit, hex[1], NULL, NULL, NULL);
+  }
   return TRUE;
 }
 
@@ -831,6 +836,31 @@ test_persistence_delegate(void)
   g_assert_cmpuint(next.destroyed, ==, 1);
   fake_clear(&fake);
   fake_clear(&next);
+}
+
+/* A successful commit for a retired binding must not enter a new model,
+ * even if that model has already returned to the same account. */
+static void
+test_stale_admission(void)
+{
+  g_autoptr(GhConversationStore) store = gh_conversation_store_new();
+  FakeDelegate fake = { .rebind_after_commit = store };
+  fake_init(&fake);
+  gh_conversation_store_set_account(store, hex[1], &fake_delegate, &fake, fake_destroy);
+  AddedProbe probe = { 0 };
+  g_signal_connect(store, "message-added", G_CALLBACK(on_message_added), &probe);
+  Rumor r = { .author = 2, .p = { 1 }, .created_at = 10 };
+  const gchar *wrap = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  g_autoptr(GhMessage) message = message_for(1, &r, NULL);
+  g_autoptr(GError) error = NULL;
+  g_assert_cmpint(gh_conversation_store_admit(store, message, wrap, &error), ==,
+                  GH_CONVERSATION_ADD_FAILED);
+  g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_assert_true(fake_has_wrap(&fake, wrap));
+  g_assert_cmpuint(fake.destroyed, ==, 1);
+  g_assert_cmpuint(probe.count, ==, 0);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(store)), ==, 0);
+  fake_clear(&fake);
 }
 
 /* HIDDEN commits, the rejected namespace, and the read/accept writes of a
@@ -1352,6 +1382,7 @@ main(int argc, char **argv)
                   test_store_order_and_account);
   g_test_add_func("/groundhog/conversations/message-added", test_message_added_signal);
   g_test_add_func("/groundhog/conversations/persistence-delegate", test_persistence_delegate);
+  g_test_add_func("/groundhog/conversations/stale-admission", test_stale_admission);
   g_test_add_func("/groundhog/conversations/delegate-hooks", test_delegate_hooks);
   g_test_add_func("/groundhog/conversations/mark-read-keeps-unloaded-unread",
                   test_mark_read_keeps_unloaded_unread);
