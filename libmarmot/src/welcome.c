@@ -683,8 +683,9 @@ process_welcome_impl(Marmot *m,
      * cannot join -- not for our KeyPackages, unsupported (every White Noise
      * group, for now), invalid -- is refused here with its reason, instead
      * of becoming an invitation that can only fail; one it can join shows
-     * its signed group profile. */
-    if (adopted_rumor) {
+     * its signed group profile. In strict mode, also check the legacy
+     * tree's account proofs before offering an invitation (nostrc-ho1z). */
+    if (adopted_rumor || !m->config.allow_unproven_members) {
         MlsGroup opened;
         const char *why = NULL;
         MarmotError oerr = welcome_open(m, welcome, welcome_data, welcome_len, &opened, NULL,
@@ -693,8 +694,13 @@ process_welcome_impl(Marmot *m,
          * the Welcome for good: it is stored as a pending invitation like
          * any other, and accepting it runs the whole check again (W24
          * review L3). */
-        if (oerr != MARMOT_OK && !why) oerr = MARMOT_OK;
-        else if (oerr == MARMOT_OK) {
+        if (oerr == MARMOT_OK && !adopted_rumor) {
+            mls_group_free(&opened);
+        } else if (oerr != MARMOT_OK &&
+                   (!why || (!adopted_rumor && oerr != MARMOT_ERR_KEY_PACKAGE_IDENTITY))) {
+            /* Legacy preview only adds the strict identity refusal. */
+            oerr = MARMOT_OK;
+        } else if (oerr == MARMOT_OK) {
             if (opened.profile == MARMOT_GROUP_PROFILE_ADOPTED)
                 oerr = adopted_preview(welcome, &opened);
             /* nostrc-scki: the address is signed here, so a Welcome that

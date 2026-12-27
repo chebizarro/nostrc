@@ -1407,6 +1407,9 @@ MARMOT_API MarmotError marmot_require_self_remove(Marmot *m, const MarmotGroupId
  *
  * Process a received welcome message. Validates structure per MIP-02,
  * extracts group info, and stores the welcome as pending.
+ * With allow_unproven_members disabled, a legacy Welcome tree that fails
+ * the member proof check is recorded as failed and returns
+ * MARMOT_ERR_KEY_PACKAGE_IDENTITY here rather than on accept.
  *
  * @rumor_event_json must come from a NIP-59 gift wrap whose seal signature
  * the caller verified, with the rumor's `pubkey` equal to the seal's (as
