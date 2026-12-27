@@ -3,12 +3,13 @@
  * relay query of gnostr-timeline-embed.c. Fetching stays gnostr policy:
  * the factory asks for it; the shared card never does on bind. */
 #include "gnostr-reference-resolver-ndb.h"
-#include "gnostr-timeline-embed-private.h"
 #include <nostr-gobject-1.0/storage_ndb.h>
 #include <nostr-gobject-1.0/nostr_json.h>
 #include <nostr-gobject-1.0/nostr_pool.h>
 #include <nostr-gobject-1.0/gnostr-relays.h>
 #include "nostr-filter.h"
+#include "nostr-utils.h"
+#include <nostrdb.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -22,8 +23,72 @@ G_DEFINE_FINAL_TYPE_WITH_CODE(GnostrReferenceResolverNdb, gnostr_reference_resol
   G_TYPE_OBJECT,
   G_IMPLEMENT_INTERFACE(GN_TYPE_NOSTR_REFERENCE_RESOLVER, resolver_iface_init))
 
+typedef struct {
+  const GnNostrReference *reference;
+  void *txn;
+  GnNostrEventInfo *best;
+  gchar *json;
+} AddressLookup;
+
+static enum ndb_visitor_action visit_address(void *data, struct ndb_query_result *result) {
+  AddressLookup *lookup = data;
+  /* The single author/kind index walks newest first. Inspect ties too. */
+  if (lookup->best && ndb_note_created_at(result->note) < (uint64_t)lookup->best->created_at)
+    return NDB_VISITOR_STOP;
+
+  g_autofree char *json = NULL;
+  if (storage_ndb_get_note_by_id(lookup->txn, ndb_note_id(result->note), &json, NULL, NULL) != 0)
+    return NDB_VISITOR_CONT;
+  g_autoptr(GnNostrEventInfo) info = gn_nostr_event_parse(json, NULL);
+  /* A secondary d tag can match the filter without being the identifier. */
+  if (info && gn_nostr_reference_matches_event_info(lookup->reference, info) &&
+      (!lookup->best || strcmp(info->id, lookup->best->id) < 0)) {
+    gn_nostr_event_info_free(lookup->best);
+    g_free(lookup->json);
+    lookup->best = g_steal_pointer(&info);
+    lookup->json = g_steal_pointer(&json);
+  }
+  return NDB_VISITOR_CONT;
+}
+
+static gchar *lookup_address(const GnNostrReference *reference) {
+  unsigned char author[32], id[32];
+  if (!reference->id || reference->kind < 0 ||
+      !nostr_hex2bin(author, reference->author, sizeof author))
+    return NULL;
+
+  /* The NDB JSON filter parser does not unescape tag strings. Build the
+   * filter directly so quoted identifiers match the stored tag value. */
+  struct ndb_filter filter;
+  if (!ndb_filter_init(&filter)) return NULL;
+  AddressLookup lookup = { .reference = reference };
+  if (ndb_filter_start_field(&filter, NDB_FILTER_AUTHORS) &&
+      ndb_filter_add_id_element(&filter, author)) {
+    ndb_filter_end_field(&filter);
+    if (ndb_filter_start_field(&filter, NDB_FILTER_KINDS) &&
+        ndb_filter_add_int_element(&filter, reference->kind)) {
+      ndb_filter_end_field(&filter);
+      if (ndb_filter_start_tag_field(&filter, 'd') &&
+          (nostr_hex2bin(id, reference->id, sizeof id)
+             ? ndb_filter_add_id_element(&filter, id)
+             : ndb_filter_add_str_element(&filter, reference->id))) {
+        ndb_filter_end_field(&filter);
+        if (ndb_filter_end(&filter) && storage_ndb_begin_query(&lookup.txn, NULL) == 0) {
+          ndb_query_visit(lookup.txn, &filter, 1, visit_address, &lookup);
+          storage_ndb_end_query(lookup.txn);
+        }
+      }
+    }
+  }
+  ndb_filter_destroy(&filter);
+  gn_nostr_event_info_free(lookup.best);
+  return lookup.json;
+}
+
 static gchar *lookup_local(GnNostrReferenceResolver *resolver, const GnNostrReference *reference) {
   (void)resolver;
+  if (reference->type == GN_NOSTR_REFERENCE_ADDRESS)
+    return lookup_address(reference);
   if (reference->type != GN_NOSTR_REFERENCE_EVENT || !reference->id ||
       strlen(reference->id) != 64) return NULL;
   char *json = NULL;
@@ -37,7 +102,7 @@ static gchar *lookup_local(GnNostrReferenceResolver *resolver, const GnNostrRefe
 
 gchar *gnostr_reference_resolver_ndb_profile_field(const gchar *pubkey_hex, const gchar *field) {
   unsigned char pk[32];
-  if (!pubkey_hex || !gnostr_timeline_embed_hex32_from_string(pubkey_hex, pk)) return NULL;
+  if (!nostr_hex2bin(pk, pubkey_hex, sizeof pk)) return NULL;
   void *txn = NULL;
   if (storage_ndb_begin_query(&txn, NULL) != 0 || !txn) return NULL;
   gchar *value = NULL;
