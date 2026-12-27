@@ -2162,6 +2162,37 @@ test_write_relay_migration_cleanup_batches(void)
   world_down(&w);
 }
 
+typedef struct {
+  GhClock *clock;
+  gint64 previous_deadline;
+} RetryWait;
+
+static gint64
+next_deadline_or_max(GhClock *clock)
+{
+  gint64 deadline = gh_clock_fake_get_next_deadline(clock);
+  return deadline < 0 ? G_MAXINT64 : deadline;
+}
+
+/* In this group-free fixture the withdrawal retry is due before any
+ * existing timer (the KeyPackage expiry sweep). A relay logging an EVENT
+ * does not imply the client has processed its OK false. */
+static gboolean
+retry_armed(gpointer data)
+{
+  RetryWait *wait = data;
+  return next_deadline_or_max(wait->clock) < wait->previous_deadline;
+}
+
+static void
+advance_to_retry(RetryWait *wait)
+{
+  gint64 deadline = gh_clock_fake_get_next_deadline(wait->clock);
+  g_assert_cmpint(deadline, <, wait->previous_deadline);
+  gh_clock_fake_advance(wait->clock, deadline - gh_clock_get_monotonic_time(wait->clock));
+  wait->previous_deadline = next_deadline_or_max(wait->clock);
+}
+
 /* Review L1 and M4: "Let people using older Marmot apps invite me" switched
  * off. The MDK 0.8 KeyPackage is withdrawn -- a NIP-09 deletion request to
  * the write relays naming its slot's address, dated no earlier than its
@@ -2186,11 +2217,9 @@ test_legacy_switched_off(void)
   wait_published(alice);
   const GhMlsKeyPackageFormat A = GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED;
   const GhMlsKeyPackageFormat L = GH_MLS_KEY_PACKAGE_FORMAT_LEGACY;
-  /* Quick rotations: the newest KeyPackages are dated ahead of the clock
-   * (each makes two, one second apart at least; a loaded machine may need
-   * more than three to get ahead). */
-  for (guint i = 0; i < 3 || (i < 10 && newest_sent_created_at(&w.w, ALICE, L) <= real_now());
-       i++) {
+  /* Three rotations without advancing the producer's clock: each pair
+   * advances created_at, making the newest KeyPackage future-dated. */
+  for (guint i = 0; i < 3; i++) {
     g_autofree gchar *before = g_strdup(kp_id(alice));
     rotate(alice);
     wait_settled(alice, before);
@@ -2203,10 +2232,11 @@ test_legacy_switched_off(void)
   newest_key_package_of(&w.w, ALICE, A, &a_ref, NULL, NULL);
   g_autofree gchar *l_id = event_id_of_json(l_json);
   gint64 newest_legacy = newest_sent_created_at(&w.w, ALICE, L);
-  g_assert_cmpint(newest_legacy, >, real_now());   /* ahead of the clock */
+  g_assert_cmpint(newest_legacy, >, gh_clock_get_unix(alice->clock));   /* ahead of the clock */
 
   /* No relay accepts the request: nothing is retired. */
   w.w.refuse_events = w.h.refuse_events = TRUE;
+  RetryWait retry = { alice->clock, next_deadline_or_max(alice->clock) };
   g_settings_set_boolean(alice->settings, LEGACY_KEY_PACKAGES, FALSE);
   DeletionWait asked = { &w.w, ALICE, 1 };
   spin_until(deletions_reached, &asked, "the withdrawal sent");
@@ -2231,24 +2261,24 @@ test_legacy_switched_off(void)
                     g_strcmp0(nostr_tag_get(tag, 1), l_id) == 0;
   }
   g_assert_true(names_newest);
-  drain();
+  spin_until(retry_armed, &retry, "the retry armed after both refusals");
   g_assert_true(has_init_key(alice, l_ref));
   g_assert_cmpuint(w.w.deleted + w.h.deleted, ==, 0);
 
   /* Only W accepts the first retry. H still has the legacy slot, but the
    * first OK is enough to retire the private key. */
   w.w.refuse_events = FALSE;
-  gh_clock_fake_advance(alice->clock, 23 * G_USEC_PER_SEC);
+  advance_to_retry(&retry);
   KeyGoneOnDeletion gone = { alice, l_ref, { &w.w, &w.h } };
   spin_until(init_key_gone_after_deletion, &gone, "the MDK 0.8 keys retired");
   asked_h.count = 2;
   spin_until(deletions_reached, &asked_h, "the withdrawal refused again by H");
   g_assert_cmpuint(w.h.deleted, ==, 0);
-  drain();
+  spin_until(retry_armed, &retry, "the retry armed for H alone");
 
   /* H alone is retried, with exactly the same signed deletion. */
   w.h.refuse_events = FALSE;
-  gh_clock_fake_advance(alice->clock, 46 * G_USEC_PER_SEC);
+  advance_to_retry(&retry);
   NoLegacyWait none = { { &w.w, &w.h }, ALICE };
   spin_until(no_legacy_left, &none, "no MDK 0.8 KeyPackage left on the relays");
   g_autoptr(GPtrArray) w_attempts = deletions_on(&w.w, ALICE);
