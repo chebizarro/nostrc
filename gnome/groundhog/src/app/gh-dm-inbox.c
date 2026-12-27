@@ -47,8 +47,9 @@ typedef struct {
   guint backfill;         /* BACKFILL_* */
   gboolean rerun;         /* judged again while paging: page again after */
   gint64 rerun_until;
-  /* The older-page REQ {since, until, limit} in flight, on a fresh scope. */
-  GhRelayScope *page;
+  /* The older-page REQ {since, until, limit} in flight, a second REQ on the
+   * live REQ's connection (nostrc-qp24.4.11): no new connection or AUTH. */
+  GhRelayPage *page;
   gint64 page_until;
   guint page_events;
   gint64 page_oldest;
@@ -84,9 +85,11 @@ struct _GhDmInbox {
   gchar *state_dir;
   GhRelayTransport transport;
   GhRelayAuthTransport auth_transport;
+  GhRelaySubTransport sub_transport;
   gpointer transport_data;
   gboolean custom_transport;
   gboolean custom_auth;
+  gboolean custom_sub;
   guint max_in_flight;
   guint req_limit;
 #ifdef GH_DM_INBOX_NIP11
@@ -958,9 +961,9 @@ inbox_filters(const gchar *pubkey_hex, gint64 since, gint64 until, guint limit)
  * challenge, with the identity GhAuthPolicy gives an own inbox read (the
  * account, charter §4.3) and only on that URL. */
 static GhRelayScope *
-new_scope(GhDmInbox *self, Endpoint *endpoint, gint64 until, GhRelayScopeFunc callback)
+new_scope(GhDmInbox *self, Endpoint *endpoint, GhRelayScopeFunc callback)
 {
-  NostrFilters *filters = inbox_filters(self->pubkey_hex, self->since, until, endpoint->limit);
+  NostrFilters *filters = inbox_filters(self->pubkey_hex, self->since, 0, endpoint->limit);
   if (!filters)
     return NULL;
   GhRelayScope *scope = self->custom_transport
@@ -973,6 +976,8 @@ new_scope(GhDmInbox *self, Endpoint *endpoint, gint64 until, GhRelayScopeFunc ca
   gh_relay_scope_set_isolation(scope, isolation);
   if (self->custom_transport && self->custom_auth)
     gh_relay_scope_set_auth_transport(scope, &self->auth_transport);
+  if (self->custom_transport)
+    gh_relay_scope_set_sub_transport(scope, self->custom_sub ? &self->sub_transport : NULL);
   g_autoptr(GError) error = NULL;
   if (!gh_relay_scope_add_url(scope, endpoint->url, &error)) {
     g_message("Groundhog ignores DM inbox relay \"%s\": %s", endpoint->url, error->message);
@@ -1064,29 +1069,37 @@ end_run(GhDmInbox *self, Endpoint *endpoint, gboolean complete)
   }
 }
 
-static void on_page_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data);
+static void on_page_update(GhRelayPage *page, const GhRelayUpdate *update, gpointer data);
 
+/* The next older page, on the connection that just answered the live REQ.
+ * If it cannot be sent there (the connection dropped meanwhile), the run is
+ * incomplete; the next connection's EOSE judges and pages again. */
 static void
 start_page(GhDmInbox *self, Endpoint *endpoint, gint64 until)
 {
-  if (endpoint->run_pages >= self->max_pages) {
+  if (endpoint->run_pages >= self->max_pages || !endpoint->live) {
     end_run(self, endpoint, FALSE);
     return;
   }
-  GhRelayScope *scope = new_scope(self, endpoint, until, on_page_update);
-  if (!scope) {
-    end_run(self, endpoint, FALSE);
-    return;
-  }
-  endpoint->run_pages++;
-  self->counters.pages++;
+  NostrFilters *filters = inbox_filters(self->pubkey_hex, self->since, until, endpoint->limit);
+  g_autoptr(GError) error = NULL;
   endpoint->page_until = until;
   endpoint->page_events = 0;
   endpoint->page_oldest = G_MAXINT64;
   endpoint->page_ended = FALSE;
   endpoint->page_failed = FALSE;
-  endpoint->page = scope;
-  gh_relay_scope_start(scope);
+  endpoint->page = filters
+    ? gh_relay_scope_open_page(endpoint->live, endpoint->url, filters, on_page_update,
+                               endpoint, &error)
+    : NULL;
+  if (!endpoint->page) {
+    g_message("Groundhog could not ask %s for older DMs: %s", endpoint->url,
+              error ? error->message : "no filter");
+    end_run(self, endpoint, FALSE);
+    return;
+  }
+  endpoint->run_pages++;
+  self->counters.pages++;
 }
 
 static void
@@ -1096,7 +1109,7 @@ finish_page(GhDmInbox *self, Endpoint *endpoint)
   guint events = endpoint->page_events;
   gint64 oldest = endpoint->page_oldest;
   gint64 until = endpoint->page_until;
-  scope_close(&endpoint->page);
+  g_clear_pointer(&endpoint->page, gh_relay_page_close);
   if (failed) {
     end_run(self, endpoint, FALSE);
     return;
@@ -1256,11 +1269,11 @@ on_live_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
 }
 
 static void
-on_page_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
+on_page_update(GhRelayPage *page, const GhRelayUpdate *update, gpointer data)
 {
   Endpoint *endpoint = data;
   GhDmInbox *self = endpoint->inbox;
-  if (scope != endpoint->page || endpoint->page_failed || !current(self))
+  if (page != endpoint->page || endpoint->page_failed || !current(self))
     return;
   switch (update->notice) {
   case GH_RELAY_NOTICE_EVENT:
@@ -1309,7 +1322,7 @@ endpoint_free(gpointer data)
     g_source_destroy(endpoint->settle);
     g_clear_pointer(&endpoint->settle, g_source_unref);
   }
-  scope_close(&endpoint->page);
+  g_clear_pointer(&endpoint->page, gh_relay_page_close);
   scope_close(&endpoint->live);
   g_free(endpoint->detail);
   g_free(endpoint->url);
@@ -1433,7 +1446,7 @@ teardown_session(GhDmInbox *self)
 static void
 start_live(GhDmInbox *self, Endpoint *endpoint)
 {
-  endpoint->live = new_scope(self, endpoint, 0, on_live_update);
+  endpoint->live = new_scope(self, endpoint, on_live_update);
   if (endpoint->live)
     gh_relay_scope_start(endpoint->live);
   else
@@ -1852,6 +1865,17 @@ gh_dm_inbox_set_max_in_flight(GhDmInbox *self, guint max_in_flight)
   self->max_in_flight = CLAMP(max_in_flight, 1, GH_DM_INBOX_MAX_IN_FLIGHT);
   if (self->accounts)
     pump(self);
+}
+
+void
+gh_dm_inbox_set_page_transport(GhDmInbox *self, const GhRelaySubTransport *sub)
+{
+  g_return_if_fail(GH_IS_DM_INBOX(self));
+  g_return_if_fail(self->custom_transport);
+  g_return_if_fail(!sub || (sub->open_sub && sub->close_sub));
+  self->custom_sub = sub != NULL;
+  if (sub)
+    self->sub_transport = *sub;
 }
 
 void

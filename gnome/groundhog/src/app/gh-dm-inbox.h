@@ -63,10 +63,14 @@ typedef enum {
  * EOSE may hold older ones. It is paged backwards with one-shot REQs
  * {since, until = the oldest created_at seen, limit} (until is inclusive;
  * repeats are skipped by id) until a page returns fewer than that threshold
- * (nostrc-cpwf: "fewer than REQ_LIMIT" missed every relay capped below it). A
+ * (nostrc-cpwf: "fewer than REQ_LIMIT" missed every relay capped below it).
+ * Each page is a second REQ on the connection that answered the live REQ
+ * (gh_relay_scope_open_page(), nostrc-qp24.4.11): no new connection, and no
+ * new AUTH once that connection is authenticated. A
  * page that cannot get older (more than a page of wraps in one second) steps
  * over that second and leaves the relay INCOMPLETE; so does a failed page or
- * a run of MAX_PAGES pages. An INCOMPLETE relay holds the checkpoint for the
+ * a run of MAX_PAGES pages; so does a lost connection, whose page's late
+ * answer is discarded. An INCOMPLETE relay holds the checkpoint for the
  * session, and its next EOSE (after a reconnect) pages it again. Only fully
  * paged relays let the checkpoint advance. Replayed wraps cost no signer
  * call: the seen-set skips them first. */
@@ -257,6 +261,12 @@ void gh_dm_inbox_set_max_in_flight(GhDmInbox *self, guint max_in_flight);
  * paging run (1 to GH_DM_INBOX_MAX_PAGES, the default), from the next page
  * on. */
 void gh_dm_inbox_set_backfill_limits(GhDmInbox *self, guint req_limit, guint max_pages);
+/* A custom transport's older-page half (GhRelaySubTransport, on its handles
+ * and transport_data), from the next session on: older pages are sent on the
+ * live REQ's connection (nostrc-qp24.4.11). Without it a custom transport
+ * cannot page, and a relay that may hold more stays incomplete. The default
+ * transport has its own. */
+void gh_dm_inbox_set_page_transport(GhDmInbox *self, const GhRelaySubTransport *sub);
 
 GhDmInboxState gh_dm_inbox_get_state(GhDmInbox *self);
 /* Why the state is ERROR; NULL otherwise. */

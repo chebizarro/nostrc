@@ -159,6 +159,27 @@ typedef struct {
   void (*close)(gpointer handle, gpointer user_data);
 } GhRelayTransport;
 
+/* Optional older-page half of the transport seam (nostrc-qp24.4.11), on the
+ * same handles and user_data: open_sub and close_sub carry the REQs of
+ * gh_relay_scope_open_page() on the handle's current
+ * connection. open_sub writes ["REQ",<id>,<filters>...] there with a wire
+ * subscription id of its own for the scope's @sub (a non-zero serial never
+ * reused by the scope), replacing a REQ the handle still has for @sub, and
+ * fails with G_IO_ERROR_NOT_CONNECTED while there is no connection: it never
+ * dials, and it never re-issues the REQ on a later connection. The REQ's
+ * frames come back through gh_relay_scope_sub_event(), _sub_eose() and
+ * _sub_closed() with @sub, routed by the wire id, and never through the live
+ * REQ's delivery. A lost connection ends every sub silently (the scope ends
+ * them at GH_RELAY_NOTICE_DISCONNECTED); a frame for a sub that has ended
+ * is dropped. close_sub writes ["CLOSE",<id>] if the connection is still
+ * open and stops that sub's callbacks before returning; an unknown @sub is
+ * ignored. */
+typedef struct {
+  gboolean (*open_sub)(gpointer handle, guint sub, const NostrFilters *filters,
+                       gpointer user_data, GError **error);
+  void (*close_sub)(gpointer handle, guint sub, gpointer user_data);
+} GhRelaySubTransport;
+
 /* Optional NIP-42 half of the transport seam, on the same handles and
  * user_data. send_auth writes ["AUTH",signed_event_json] on the handle's
  * current connection and reports a later write failure as
@@ -227,6 +248,49 @@ void gh_relay_scope_set_backfill_paging(GhRelayScope *scope, guint limit, guint 
  * events of the connection are live (backfill FALSE). The next connection's
  * REQ starts a new round. Safe from inside the scope's callback. */
 void gh_relay_scope_end_backfill(GhRelayScope *scope, const gchar *url);
+/*
+ * Older pages on the live connection (nostrc-qp24.4.11). A caller that pages
+ * a URL's backfill itself (GhDmInbox) sends each older page as a second REQ
+ * on the connection that already carries the scope's live REQ to that URL,
+ * with a subscription id of its own: no new connection, TLS handshake or Tor
+ * circuit, and no new NIP-42 AUTH once that connection is authenticated, so
+ * an account signer that asks per signature is asked once, not per page.
+ * The live REQ stays open and its delivery is unchanged.
+ *
+ * gh_relay_scope_open_page() takes @filters and issues them to @url, which
+ * must be open in a started scope; G_IO_ERROR_NOT_SUPPORTED without the
+ * transport's open_sub, G_IO_ERROR_NOT_FOUND for a URL not open, and
+ * G_IO_ERROR_NOT_CONNECTED while it has no connection (the caller retries
+ * after the next EOSE, never on a timer); at most GH_RELAY_PAGES_PER_URL at
+ * once (G_IO_ERROR_BUSY). The page's frames reach only @callback:
+ *  - EVENT: each verified event once per page (not deduplicated against the
+ *    live REQ or other pages, so a page's count is its own answer), with
+ *    backfill and stored TRUE; dropped before AUTH under
+ *    gh_relay_scope_require_authenticated_events();
+ *  - EOSE: the page's answer is complete (EVENTs may still follow);
+ *  - CLOSED: the relay ended it. An "auth-required:" CLOSED is held while
+ *    the URL's NIP-42 session authenticates the connection (the same single
+ *    AUTH as the live REQ), then the REQ is re-issued once on the same
+ *    connection; it is reported only when that fails, as for the live REQ
+ *    (auth_retry_pending when it came before any challenge);
+ *  - ERROR: the re-issue could not be written;
+ *  - DISCONNECTED: the connection carrying it was lost. The page is over: it
+ *    is not re-issued on the next connection, and a late frame of it (or of
+ *    any page of an earlier connection) is discarded, never handed to a
+ *    later page.
+ * gh_relay_page_close() stops the callbacks before it returns (also from
+ * inside one) and sends CLOSE; NULL is ignored. Cancelling the scope ends
+ * its pages without a callback; a page keeps the scope alive until closed.
+ */
+#define GH_RELAY_PAGES_PER_URL 4
+typedef struct _GhRelayPage GhRelayPage;
+typedef void (*GhRelayPageFunc)(GhRelayPage *page, const GhRelayUpdate *update,
+                                gpointer user_data);
+GhRelayPage *gh_relay_scope_open_page(GhRelayScope *scope, const gchar *url,
+                                      NostrFilters *filters, GhRelayPageFunc callback,
+                                      gpointer user_data, GError **error);
+void gh_relay_page_close(GhRelayPage *page);
+
 /* Revoke generation before closing transports; no later callback is admitted. */
 void gh_relay_scope_cancel(GhRelayScope *scope);
 guint64 gh_relay_scope_get_generation(const GhRelayScope *scope);
@@ -261,6 +325,14 @@ gboolean gh_relay_scope_send_event(GhRelayScope *scope, const gchar *url,
  * installer sets it after the transport. NULL: scopes get none. */
 void gh_relay_scope_set_default_write_transport(const GhRelayWriteTransport *write);
 extern const GhRelayWriteTransport gh_relay_gnostr_write_transport;
+
+/* Before any page is open: the older-page half (NULL: none; both functions).
+ * gh_relay_scope_new() installs the default one, which
+ * gh_relay_scope_set_default_transport() resets to the GNostrRelay one like
+ * the write half, so an installer sets it after the transport. */
+void gh_relay_scope_set_sub_transport(GhRelayScope *scope, const GhRelaySubTransport *sub);
+void gh_relay_scope_set_default_sub_transport(const GhRelaySubTransport *sub);
+extern const GhRelaySubTransport gh_relay_gnostr_sub_transport;
 
 /* The GNostrRelay (libnostr/libwebsockets) transport: direct connections
  * only, with local DNS. */
@@ -302,6 +374,16 @@ void gh_relay_scope_eose(GhRelayScope *scope, const gchar *url);
 void gh_relay_scope_notice(GhRelayScope *scope, const gchar *url,
                            GhRelayNotice notice, const gchar *event_id,
                            gboolean accepted, const gchar *detail);
+/* Frames of the transport's open_sub REQ @sub on url's current connection
+ * (see GhRelayTransport). Unknown or ended subs are discarded. */
+void gh_relay_scope_sub_event(GhRelayScope *scope, const gchar *url, guint sub,
+                              const gchar *event_json);
+/* Only for GNostr subscriptions, as gh_relay_scope_event_from_gnostr(). */
+void gh_relay_scope_sub_event_from_gnostr(GhRelayScope *scope, const gchar *url, guint sub,
+                                          const gchar *event_json);
+void gh_relay_scope_sub_eose(GhRelayScope *scope, const gchar *url, guint sub);
+void gh_relay_scope_sub_closed(GhRelayScope *scope, const gchar *url, guint sub,
+                               const gchar *reason);
 /* A NIP-42 challenge on url's current connection: reported as
  * GH_RELAY_NOTICE_AUTH and remembered for a later auth-required CLOSED. A
  * DISCONNECTED notice forgets it. */

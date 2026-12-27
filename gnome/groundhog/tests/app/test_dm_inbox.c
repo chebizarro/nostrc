@@ -40,8 +40,10 @@ static gchar *hex[GH_TEST_KEYS];
 
 /* ---- recording transport --------------------------------------------------- */
 
-/* One REQ connection: the live REQ (until 0) or an older page (until > 0). */
-typedef struct {
+/* One REQ: the live REQ (until 0) on its own connection, or an older page
+ * (until > 0), a second REQ on a live REQ's connection (nostrc-qp24.4.11). */
+typedef struct _Req Req;
+struct _Req {
   GhRelayScope *scope;
   gchar *url;
   gchar *p;
@@ -51,7 +53,9 @@ typedef struct {
   gboolean closed;
   GPtrArray *auth;    /* signed AUTH events sent on this connection */
   guint resubscribes; /* REQs re-issued after an accepted AUTH */
-} Req;
+  Req *conn;          /* an older page's connection (the live Req); NULL: live */
+  guint sub;          /* an older page's scope sub id */
+};
 
 typedef struct {
   GPtrArray *reqs;      /* Req: every DM inbox REQ ever opened */
@@ -74,6 +78,38 @@ req_free(gpointer data)
 
 /* Asserts the exact DM inbox filter: kinds [1059], one #p, since, limit, an
  * until only on older pages, and nothing else. */
+static Req *
+record_inbox_req(Recorder *rec, GhRelayScope *scope, const gchar *url,
+                 const NostrFilters *filters)
+{
+  g_assert_cmpuint(filters->count, ==, 1);
+  const NostrFilter *filter = &filters->filters[0];
+  g_assert_cmpuint(nostr_filter_kinds_len(filter), ==, 1);
+  g_assert_cmpint(nostr_filter_kinds_get(filter, 0), ==, 1059);
+  g_assert_cmpuint(nostr_filter_authors_len(filter), ==, 0);
+  g_assert_cmpuint(nostr_filter_ids_len(filter), ==, 0);
+  g_assert_cmpuint(nostr_filter_tags_len(filter), ==, 1);
+  g_assert_cmpuint(nostr_filter_tag_len(filter, 0), ==, 2);
+  g_assert_cmpstr(nostr_filter_tag_get(filter, 0, 0), ==, "p");
+  g_assert_null(nostr_filter_get_search(filter));
+  char *json = nostr_filter_serialize_compact(filter);
+  g_autofree gchar *wire_p = g_strdup_printf("\"#p\":[\"%s\"]",
+                                             nostr_filter_tag_get(filter, 0, 1));
+  g_assert_nonnull(strstr(json, wire_p));
+  g_assert_null(strstr(json, "\"authors\""));
+  free(json);
+  Req *req = g_new0(Req, 1);
+  req->scope = gh_relay_scope_ref(scope);
+  req->url = g_strdup(url);
+  req->p = g_strdup(nostr_filter_tag_get(filter, 0, 1));
+  req->since = nostr_filter_get_since_i64(filter);
+  req->until = nostr_filter_get_until_i64(filter);
+  req->limit = nostr_filter_get_limit(filter);
+  req->auth = g_ptr_array_new_with_free_func(g_free);
+  g_ptr_array_add(rec->reqs, req);
+  return req;
+}
+
 static gpointer
 recorder_open(GhRelayScope *scope, const gchar *url, const NostrFilters *filters,
               gpointer data, GError **error)
@@ -102,28 +138,8 @@ recorder_open(GhRelayScope *scope, const gchar *url, const NostrFilters *filters
     g_ptr_array_add(rec->legacy, req);
     return req;
   }
-  g_assert_cmpint(nostr_filter_kinds_get(filter, 0), ==, 1059);
-  g_assert_cmpuint(nostr_filter_authors_len(filter), ==, 0);
-  g_assert_cmpuint(nostr_filter_ids_len(filter), ==, 0);
-  g_assert_cmpuint(nostr_filter_tags_len(filter), ==, 1);
-  g_assert_cmpuint(nostr_filter_tag_len(filter, 0), ==, 2);
-  g_assert_cmpstr(nostr_filter_tag_get(filter, 0, 0), ==, "p");
-  g_assert_null(nostr_filter_get_search(filter));
-  char *json = nostr_filter_serialize_compact(filter);
-  g_autofree gchar *wire_p = g_strdup_printf("\"#p\":[\"%s\"]",
-                                             nostr_filter_tag_get(filter, 0, 1));
-  g_assert_nonnull(strstr(json, wire_p));
-  g_assert_null(strstr(json, "\"authors\""));
-  free(json);
-  Req *req = g_new0(Req, 1);
-  req->scope = gh_relay_scope_ref(scope);
-  req->url = g_strdup(url);
-  req->p = g_strdup(nostr_filter_tag_get(filter, 0, 1));
-  req->since = nostr_filter_get_since_i64(filter);
-  req->until = nostr_filter_get_until_i64(filter);
-  req->limit = nostr_filter_get_limit(filter);
-  req->auth = g_ptr_array_new_with_free_func(g_free);
-  g_ptr_array_add(rec->reqs, req);
+  Req *req = record_inbox_req(rec, scope, url, filters);
+  g_assert_cmpint(req->until, ==, 0);   /* older pages never get a connection */
   return req;
 }
 
@@ -161,6 +177,38 @@ recorder_resubscribe(gpointer handle, gpointer data)
 
 static const GhRelayAuthTransport recorder_auth = { recorder_send_auth,
                                                     recorder_resubscribe };
+
+/* The older-page half: a page is a second REQ on the live REQ's connection. */
+static void
+recorder_close_sub(gpointer handle, guint sub, gpointer data)
+{
+  Recorder *rec = data;
+  for (guint i = 0; i < rec->reqs->len; i++) {
+    Req *req = g_ptr_array_index(rec->reqs, i);
+    if (!req->closed && req->conn == handle && req->sub == sub)
+      req->closed = TRUE;
+  }
+}
+
+static gboolean
+recorder_open_sub(gpointer handle, guint sub, const NostrFilters *filters, gpointer data,
+                  GError **error)
+{
+  Recorder *rec = data;
+  (void)error;
+  g_assert_true(handle != &discovery_handle);
+  Req *conn = handle;
+  g_assert_false(conn->closed);
+  g_assert_null(conn->conn);
+  recorder_close_sub(handle, sub, data);   /* a re-issue replaces it */
+  Req *page = record_inbox_req(rec, conn->scope, conn->url, filters);
+  g_assert_cmpint(page->until, >, 0);
+  page->conn = conn;
+  page->sub = sub;
+  return TRUE;
+}
+
+static const GhRelaySubTransport recorder_sub = { recorder_open_sub, recorder_close_sub };
 
 /* Open inbox REQs, sorted by URL. */
 static GPtrArray *
@@ -259,6 +307,7 @@ new_inbox(Fixture *f)
   GhDmInbox *inbox = gh_dm_inbox_new(f->accounts, f->relays, f->store, f->state_dir,
                                      &recorder_transport, &recorder_auth, &f->rec);
   g_assert_nonnull(inbox);
+  gh_dm_inbox_set_page_transport(inbox, &recorder_sub);
   return inbox;
 }
 
@@ -1255,11 +1304,23 @@ test_signer_decrypt_failed_rejects(void)
 
 /* ---- backfill paging (nostrc-qp24.10.10) ------------------------------------- */
 
+/* Frames of an older page: its own sub on its connection. */
+static void
+page_event(Req *page, const gchar *wrap)
+{
+  gh_relay_scope_sub_event(page->scope, page->url, page->sub, wrap);
+}
+
+static void
+page_eose(Req *page)
+{
+  gh_relay_scope_sub_eose(page->scope, page->url, page->sub);
+}
+
 static void
 deliver_page(Fixture *f, const gchar *url, const gchar *wrap)
 {
-  Req *req = open_page(&f->rec, url);
-  gh_relay_scope_event(req->scope, url, wrap);
+  page_event(open_page(&f->rec, url), wrap);
 }
 
 #ifdef GH_DM_INBOX_NIP11
@@ -1321,8 +1382,8 @@ test_backfill_advertised_cap(void)
   g_assert_cmpint(page->until, ==, now - 2 * HOUR);
   g_assert_null(find_req(&f.rec, b, TRUE));
   g_assert_false(has_checkpoint(&f));
-  gh_relay_scope_event(page->scope, a, older);
-  gh_relay_scope_eose(page->scope, a);
+  page_event(page, older);
+  page_eose(page);
   drain();
   g_assert_true(has_checkpoint(&f));
   g_assert_cmpuint(count_pages(&f.rec, a), ==, 1);
@@ -1372,7 +1433,7 @@ test_backfill_paging(void)
   deliver_page(&f, INBOX_A, wraps[2]);
   deliver_page(&f, INBOX_A, wraps[3]);
   deliver_page(&f, INBOX_A, wraps[4]);
-  gh_relay_scope_eose(page->scope, INBOX_A);
+  page_eose(page);
   Req *next = wait_page(&f.rec, INBOX_A, 2);
   g_assert_true(page->closed);
   g_assert_cmpint(next->until, ==, now - 50 * HOUR);
@@ -1383,7 +1444,7 @@ test_backfill_paging(void)
   /* A short page: the relay is fully fetched and the checkpoint moves. */
   deliver_page(&f, INBOX_A, wraps[4]);
   deliver_page(&f, INBOX_A, wraps[5]);
-  gh_relay_scope_eose(next->scope, INBOX_A);
+  page_eose(next);
   gh_test_spin_until(live_and_settled, f.inbox);
   g_assert_true(next->closed);
   g_assert_cmpuint(count_pages(&f.rec, INBOX_A), ==, 2);
@@ -1422,9 +1483,9 @@ test_backfill_page_bound(void)
     g_assert_cmpint(page->until, ==, now - (gint64)(2 * n) * HOUR);
     for (guint i = 1; i <= 2; i++) {
       g_autofree gchar *junk = junk_wrap(now - (gint64)(2 * n + i) * HOUR, salt++);
-      gh_relay_scope_event(page->scope, INBOX_A, junk);
+      page_event(page, junk);
     }
-    gh_relay_scope_eose(page->scope, INBOX_A);
+    page_eose(page);
   }
   gh_test_spin_until(live_and_settled, f.inbox);
   const gchar *detail = NULL;
@@ -1448,8 +1509,7 @@ test_backfill_page_bound(void)
   gh_relay_scope_eose(live->scope, INBOX_A);
   Req *page = wait_page(&f.rec, INBOX_A, 3);
   g_assert_cmpint(page->until, >=, before);
-  gh_relay_scope_notice(page->scope, INBOX_A, GH_RELAY_NOTICE_CLOSED, NULL, FALSE,
-                        "error: shutting down");
+  gh_relay_scope_sub_closed(page->scope, INBOX_A, page->sub, "error: shutting down");
   RelayWait incomplete = { f.inbox, INBOX_A, GH_DM_INBOX_RELAY_INCOMPLETE };
   gh_test_spin_until(relay_reached, &incomplete);
   g_assert_cmpuint(counters(f.inbox).backfill_incomplete, ==, 2);
@@ -1459,7 +1519,7 @@ test_backfill_page_bound(void)
   gh_relay_scope_notice(live->scope, INBOX_A, GH_RELAY_NOTICE_DISCONNECTED, NULL, FALSE, NULL);
   gh_relay_scope_eose(live->scope, INBOX_A);
   page = wait_page(&f.rec, INBOX_A, 4);
-  gh_relay_scope_eose(page->scope, INBOX_A);
+  page_eose(page);
   RelayWait live_again = { f.inbox, INBOX_A, GH_DM_INBOX_RELAY_LIVE };
   gh_test_spin_until(relay_reached, &live_again);
   g_assert_true(has_checkpoint(&f));
@@ -1483,13 +1543,13 @@ test_backfill_tied_second(void)
   eose(&f, INBOX_A);
   Req *page = wait_page(&f.rec, INBOX_A, 1);
   g_assert_cmpint(page->until, ==, tied);
-  gh_relay_scope_event(page->scope, INBOX_A, one);
-  gh_relay_scope_event(page->scope, INBOX_A, two);
-  gh_relay_scope_eose(page->scope, INBOX_A);
+  page_event(page, one);
+  page_event(page, two);
+  page_eose(page);
   Req *next = wait_page(&f.rec, INBOX_A, 2);
   g_assert_true(page->closed);
   g_assert_cmpint(next->until, ==, tied - 1);
-  gh_relay_scope_eose(next->scope, INBOX_A);
+  page_eose(next);
   RelayWait incomplete = { f.inbox, INBOX_A, GH_DM_INBOX_RELAY_INCOMPLETE };
   gh_test_spin_until(relay_reached, &incomplete);
   g_assert_cmpint(gh_dm_inbox_get_state(f.inbox), ==, GH_DM_INBOX_LIVE);
@@ -1532,9 +1592,9 @@ test_backfill_relay_cap_below_limit(void)
   g_assert_false(has_checkpoint(&f));
   for (guint i = 1; i <= 3; i++) {
     g_autofree gchar *junk = junk_wrap(now - (gint64)(cap + i) * HOUR, salt++);
-    gh_relay_scope_event(page->scope, INBOX_A, junk);
+    page_event(page, junk);
   }
-  gh_relay_scope_eose(page->scope, INBOX_A);
+  page_eose(page);
   gh_test_spin_until(live_and_settled, f.inbox);
   g_assert_cmpint(relay_state(f.inbox, INBOX_A, NULL), ==, GH_DM_INBOX_RELAY_LIVE);
   g_assert_cmpuint(count_pages(&f.rec, INBOX_A), ==, 1);
@@ -1569,8 +1629,8 @@ test_backfill_honest_tied_second(void)
   Req *page = wait_page(&f.rec, INBOX_A, 1);
   g_assert_cmpint(page->until, ==, tied);
   for (guint i = 0; i < wraps->len; i++)
-    gh_relay_scope_event(page->scope, INBOX_A, g_ptr_array_index(wraps, i));
-  gh_relay_scope_eose(page->scope, INBOX_A);
+    page_event(page, g_ptr_array_index(wraps, i));
+  page_eose(page);
   gh_test_spin_until(live_and_settled, f.inbox);
   g_assert_cmpint(relay_state(f.inbox, INBOX_A, NULL), ==, GH_DM_INBOX_RELAY_LIVE);
   g_assert_cmpuint(count_pages(&f.rec, INBOX_A), ==, 1);
@@ -1600,18 +1660,145 @@ test_backfill_inflated_live_answer(void)
   Req *page = wait_page(&f.rec, INBOX_A, 1);
   for (guint i = 25; i <= 45; i++) {                /* older, but only 21 */
     g_autofree gchar *junk = junk_wrap(now - i * HOUR, salt++);
-    gh_relay_scope_event(page->scope, INBOX_A, junk);
+    page_event(page, junk);
   }
-  gh_relay_scope_eose(page->scope, INBOX_A);
+  page_eose(page);
   Req *next = wait_page(&f.rec, INBOX_A, 2);        /* not "complete" */
   g_assert_cmpint(next->until, ==, now - 45 * HOUR);
   g_assert_false(has_checkpoint(&f));
   g_autofree gchar *last = junk_wrap(now - 46 * HOUR, salt++);
-  gh_relay_scope_event(next->scope, INBOX_A, last);
-  gh_relay_scope_eose(next->scope, INBOX_A);
+  page_event(next, last);
+  page_eose(next);
   gh_test_spin_until(live_and_settled, f.inbox);
   g_assert_cmpint(relay_state(f.inbox, INBOX_A, NULL), ==, GH_DM_INBOX_RELAY_LIVE);
   g_assert_cmpuint(counters(f.inbox).backfill_incomplete, ==, 0);
+  g_assert_true(has_checkpoint(&f));
+  fixture_down(&f);
+}
+
+static void require_auth(Req *req, const gchar *challenge);
+static gchar *verified_auth_id(Req *req, guint index, const gchar *url, const gchar *challenge);
+
+static guint
+connections_to(Recorder *rec, const gchar *url)
+{
+  guint count = 0;
+  for (guint i = 0; i < rec->reqs->len; i++) {
+    Req *req = g_ptr_array_index(rec->reqs, i);
+    count += !req->conn && g_str_equal(req->url, url);
+  }
+  return count;
+}
+
+/* nostrc-qp24.4.11: an AUTH-gated own inbox relay is paged on the connection
+ * its live REQ authenticated: every older page is a second REQ there, with a
+ * sub of its own, and the account signs one AUTH for the whole run. */
+static void
+test_backfill_pages_share_connection(void)
+{
+  Fixture f = { 0 };
+  fixture_up(&f);
+  gh_dm_inbox_set_backfill_limits(f.inbox, 2, GH_DM_INBOX_MAX_PAGES);
+  publish_list(&f, 2, 10050, INBOX_A, NULL);
+  Req *live = open_req(&f.rec, INBOX_A);
+  require_auth(live, "challenge-pages");
+  gh_test_spin_until(auth_sent, live);
+  g_autofree gchar *id = verified_auth_id(live, 0, INBOX_A, "challenge-pages");
+  gh_relay_scope_notice(live->scope, INBOX_A, GH_RELAY_NOTICE_OK, id, TRUE, "");
+  g_assert_cmpuint(live->resubscribes, ==, 1);
+  g_assert_cmpuint(f.signer.calls, ==, 1);
+
+  gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+  guint salt = 0;
+  for (guint i = 1; i <= 2; i++) {
+    g_autofree gchar *junk = junk_wrap(now - i * HOUR, salt++);
+    deliver(&f, INBOX_A, junk);
+  }
+  eose(&f, INBOX_A);
+  guint subs[3] = { 0 };
+  for (guint n = 1; n <= 3; n++) {
+    Req *page = wait_page(&f.rec, INBOX_A, n);
+    g_assert_true(page->conn == live);              /* the authenticated connection */
+    g_assert_false(live->closed);                   /* the live REQ stays open */
+    for (guint i = 0; i + 1 < n; i++)
+      g_assert_cmpuint(page->sub, !=, subs[i]);      /* a sub of its own */
+    subs[n - 1] = page->sub;
+    g_assert_cmpint(page->until, ==, now - (gint64)(2 * n) * HOUR);
+    guint answer = n < 3 ? 2 : 1;                   /* the third page is short */
+    for (guint i = 1; i <= answer; i++) {
+      g_autofree gchar *junk = junk_wrap(now - (gint64)(2 * n + i) * HOUR, salt++);
+      page_event(page, junk);
+    }
+    page_eose(page);
+  }
+  gh_test_spin_until(live_and_settled, f.inbox);
+  g_assert_cmpint(relay_state(f.inbox, INBOX_A, NULL), ==, GH_DM_INBOX_RELAY_LIVE);
+  g_assert_true(gh_dm_inbox_relay_is_authenticated(f.inbox, INBOX_A));
+  g_assert_null(find_req(&f.rec, INBOX_A, TRUE));
+  g_assert_cmpuint(count_pages(&f.rec, INBOX_A), ==, 3);
+  g_assert_cmpuint(connections_to(&f.rec, INBOX_A), ==, 1);
+  g_assert_cmpuint(live->auth->len, ==, 1);
+  g_assert_cmpuint(f.signer.calls, ==, 1);          /* one approval for every page */
+  g_assert_cmpuint(counters(f.inbox).backfill_incomplete, ==, 0);
+  g_assert_true(has_checkpoint(&f));
+  fixture_down(&f);
+}
+
+/* The connection carrying an older page is lost: that page fails (the run is
+ * incomplete), and after the reconnect a late answer to it -- its EVENTs and
+ * EOSE under its old sub -- is discarded: it cannot complete the new page
+ * and so cannot move the checkpoint. Only the new page's own answer does. */
+static void
+test_backfill_stale_page_after_reconnect(void)
+{
+  Fixture f = { 0 };
+  fixture_up(&f);
+  gh_dm_inbox_set_backfill_limits(f.inbox, 2, GH_DM_INBOX_MAX_PAGES);
+  publish_list(&f, 2, 10050, INBOX_A, NULL);
+  Req *live = open_req(&f.rec, INBOX_A);
+  gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+  guint salt = 0;
+  for (guint i = 1; i <= 2; i++) {
+    g_autofree gchar *junk = junk_wrap(now - i * HOUR, salt++);
+    deliver(&f, INBOX_A, junk);
+  }
+  eose(&f, INBOX_A);
+  Req *stale = wait_page(&f.rec, INBOX_A, 1);
+  guint stale_sub = stale->sub;
+
+  /* The connection drops: the transport forgets its REQs, the page fails. */
+  stale->closed = TRUE;
+  gh_relay_scope_notice(live->scope, INBOX_A, GH_RELAY_NOTICE_DISCONNECTED, NULL, FALSE, NULL);
+  g_assert_cmpint(relay_state(f.inbox, INBOX_A, NULL), ==, GH_DM_INBOX_RELAY_CONNECTING);
+  drain();   /* the failed page is settled from an idle */
+  g_assert_cmpuint(counters(f.inbox).backfill_incomplete, ==, 1);
+
+  /* The next connection answers the live REQ and is paged again. */
+  gh_relay_scope_eose(live->scope, INBOX_A);
+  Req *page = wait_page(&f.rec, INBOX_A, 2);
+  g_assert_cmpuint(page->sub, !=, stale_sub);
+  gh_test_spin_until(settled, f.inbox);
+  guint received = counters(f.inbox).received;
+
+  /* A late answer to the first page: short, then EOSE. Discarded. */
+  g_autofree gchar *late = junk_wrap(now - 3 * HOUR, salt++);
+  gh_relay_scope_sub_event(live->scope, INBOX_A, stale_sub, late);
+  gh_relay_scope_sub_eose(live->scope, INBOX_A, stale_sub);
+  gh_relay_scope_sub_closed(live->scope, INBOX_A, stale_sub, "error: late");
+  drain();
+  g_assert_cmpuint(counters(f.inbox).received, ==, received);
+  g_assert_false(page->closed);
+  g_assert_cmpint(relay_state(f.inbox, INBOX_A, NULL), ==, GH_DM_INBOX_RELAY_BACKFILLING);
+  g_assert_false(has_checkpoint(&f));
+
+  /* The new page's own short answer completes the relay. */
+  g_autofree gchar *older = junk_wrap(now - 4 * HOUR, salt++);
+  page_event(page, older);
+  page_eose(page);
+  gh_test_spin_until(live_and_settled, f.inbox);
+  g_assert_true(page->closed);
+  g_assert_cmpint(relay_state(f.inbox, INBOX_A, NULL), ==, GH_DM_INBOX_RELAY_LIVE);
+  g_assert_cmpuint(counters(f.inbox).received, ==, received + 1);
   g_assert_true(has_checkpoint(&f));
   fixture_down(&f);
 }
@@ -2311,6 +2498,10 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/dm-inbox/unusable-seen-set", test_unusable_seen_set);
   g_test_add_func("/groundhog/dm-inbox/backfill-paging", test_backfill_paging);
   g_test_add_func("/groundhog/dm-inbox/backfill-page-bound", test_backfill_page_bound);
+  g_test_add_func("/groundhog/dm-inbox/backfill-pages-share-connection",
+                  test_backfill_pages_share_connection);
+  g_test_add_func("/groundhog/dm-inbox/backfill-stale-page-after-reconnect",
+                  test_backfill_stale_page_after_reconnect);
 #ifdef GH_DM_INBOX_NIP11
   g_test_add_func("/groundhog/dm-inbox/backfill-advertised-cap", test_backfill_advertised_cap);
 #endif

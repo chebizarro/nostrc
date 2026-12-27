@@ -13,6 +13,11 @@ All notable changes to this project will be documented in this file.
   relay accepts the AUTH. Groundhog's relay scopes and publishes now use it,
   so its libsoup/Tor and libwebsockets connections authenticate the same way;
   their AUTH events gain a per-attempt `nonce` tag (nostrc-090as).
+- Groundhog 0.15.0: the DM inbox fetches older messages from a relay over the
+  connection it already has open. Before, each older page opened a new
+  connection, with its own TLS or Tor handshake, and could ask for another
+  sign-in on a relay that requires one. Now one sign-in covers the whole
+  fetch (nostrc-qp24.4.11).
 
 ### Groundhog 0.14.0
 

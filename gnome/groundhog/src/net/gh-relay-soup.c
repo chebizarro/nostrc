@@ -37,11 +37,27 @@ typedef struct {
   guint sub_serial;
   gint64 req_started_at;       /* wall-clock seconds, like EVENT created_at */
   gboolean caught_up;          /* matching EOSE for this REQ, not an older connection */
+  GPtrArray *pages;            /* SoupPage: older pages on this connection
+                                * (nostrc-qp24.4.11); cleared when it closes */
   GSource *retry;
   guint retry_seconds;
   /* publish */
   gchar *event_frame;          /* ["EVENT",<event>] */
 } SoupHandle;
+
+/* An older page's REQ: the scope's sub and its wire id on this connection. */
+typedef struct {
+  guint sub;
+  gchar *wire_id;
+} SoupPage;
+
+static void
+soup_page_free(gpointer data)
+{
+  SoupPage *page = data;
+  g_free(page->wire_id);
+  g_free(page);
+}
 
 guint
 gh_relay_soup_scope_get_retry_seconds(gpointer data)
@@ -102,6 +118,7 @@ handle_unref(gpointer data)
   g_clear_object(&handle->resolver);
   if (handle->filters)
     nostr_filters_free(handle->filters);
+  g_clear_pointer(&handle->pages, g_ptr_array_unref);
   g_free(handle->sub_id);
   g_free(handle->event_frame);
   g_free(handle->url);
@@ -188,6 +205,31 @@ send_req(SoupHandle *handle)
   free(frame);
 }
 
+/* The older page with wire id @sub_id (index in *index_out), or NULL. */
+static SoupPage *
+find_page(SoupHandle *handle, const gchar *sub_id, guint *index_out)
+{
+  for (guint i = 0; sub_id && handle->pages && i < handle->pages->len; i++) {
+    SoupPage *page = g_ptr_array_index(handle->pages, i);
+    if (g_str_equal(page->wire_id, sub_id)) {
+      if (index_out)
+        *index_out = i;
+      return page;
+    }
+  }
+  return NULL;
+}
+
+static gint
+find_page_sub(SoupHandle *handle, guint sub)
+{
+  for (guint i = 0; handle->pages && i < handle->pages->len; i++) {
+    if (((SoupPage *)g_ptr_array_index(handle->pages, i))->sub == sub)
+      return (gint)i;
+  }
+  return -1;
+}
+
 static void dial(SoupHandle *handle);
 
 static gboolean
@@ -220,8 +262,16 @@ scope_message(SoupHandle *handle, NostrEnvelope *envelope)
   switch (nostr_envelope_get_type(envelope)) {
   case NOSTR_ENVELOPE_EVENT: {
     NostrEventEnvelope *event = (NostrEventEnvelope *)envelope;
-    if (!event->event || g_strcmp0(event->subscription_id, handle->sub_id) != 0)
+    if (!event->event)
       return;
+    if (g_strcmp0(event->subscription_id, handle->sub_id) != 0) {
+      SoupPage *page = find_page(handle, event->subscription_id, NULL);
+      char *json = page ? nostr_event_serialize_compact(event->event) : NULL;
+      if (json)
+        gh_relay_scope_sub_event(handle->scope, handle->url, page->sub, json);
+      free(json);
+      return;
+    }
     char *json = nostr_event_serialize_compact(event->event);
     if (json) {
       /* Before EOSE (which some relays omit), only an event newer than
@@ -239,11 +289,23 @@ scope_message(SoupHandle *handle, NostrEnvelope *envelope)
     if (handle->sub_id && g_strcmp0(sub_id, handle->sub_id) == 0) {
       handle->caught_up = TRUE;
       gh_relay_scope_eose(handle->scope, handle->url);
+    } else {
+      SoupPage *page = find_page(handle, sub_id, NULL);
+      if (page)
+        gh_relay_scope_sub_eose(handle->scope, handle->url, page->sub);
     }
     return;
   }
   case NOSTR_ENVELOPE_CLOSED: {
     NostrClosedEnvelope *closed = (NostrClosedEnvelope *)envelope;
+    guint index = 0;
+    SoupPage *page = find_page(handle, closed->subscription_id, &index);
+    if (page) {
+      guint sub = page->sub;
+      g_ptr_array_remove_index_fast(handle->pages, index); /* the relay ended it */
+      gh_relay_scope_sub_closed(handle->scope, handle->url, sub, closed->reason);
+      return;
+    }
     if (!handle->sub_id || g_strcmp0(closed->subscription_id, handle->sub_id) != 0)
       return;
     g_clear_pointer(&handle->sub_id, g_free); /* the relay ended this REQ */
@@ -331,6 +393,8 @@ on_ws_closed(SoupWebsocketConnection *ws, gpointer data)
   g_signal_handlers_disconnect_by_data(handle->ws, handle);
   g_clear_object(&handle->ws);
   g_clear_pointer(&handle->sub_id, g_free);
+  if (handle->pages)
+    g_ptr_array_set_size(handle->pages, 0); /* never re-issued on the next connection */
   if (handle->publish_side) {
     /* No OK will come: report it now, not at the publish deadline. */
     gh_relay_publish_failed(handle->publish, handle->url, "relay connection lost before OK");
@@ -549,6 +613,59 @@ gh_relay_soup_scope_resubscribe(gpointer data)
     send_req(handle);
 }
 
+static void
+send_close(SoupHandle *handle, const gchar *wire_id)
+{
+  g_autofree gchar *frame = g_strdup_printf("[\"CLOSE\",\"%s\"]", wire_id);
+  send_text(handle, frame);
+}
+
+gboolean
+gh_relay_soup_scope_open_sub(gpointer data, guint sub, const NostrFilters *filters,
+                             GError **error)
+{
+  SoupHandle *handle = data;
+  if (handle->closed || handle->publish_side || !ws_open(handle)) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED,
+                        "relay connection not established");
+    return FALSE;
+  }
+  gchar *wire_id = g_strdup_printf("gp%08x%u", g_random_int(), ++handle->sub_serial);
+  NostrReqEnvelope req = {
+    .base = { NOSTR_ENVELOPE_REQ },
+    .subscription_id = wire_id,
+    .filters = (NostrFilters *)filters,
+  };
+  char *frame = nostr_envelope_serialize_compact(&req.base);
+  if (!frame) {
+    g_free(wire_id);
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "REQ serialization failed");
+    return FALSE;
+  }
+  gh_relay_soup_scope_close_sub(handle, sub);
+  if (!handle->pages)
+    handle->pages = g_ptr_array_new_with_free_func(soup_page_free);
+  SoupPage *page = g_new0(SoupPage, 1);
+  page->sub = sub;
+  page->wire_id = wire_id;
+  g_ptr_array_add(handle->pages, page);
+  send_text(handle, frame);
+  free(frame);
+  return TRUE;
+}
+
+void
+gh_relay_soup_scope_close_sub(gpointer data, guint sub)
+{
+  SoupHandle *handle = data;
+  gint index = find_page_sub(handle, sub);
+  if (index < 0)
+    return;
+  SoupPage *page = g_ptr_array_index(handle->pages, index);
+  send_close(handle, page->wire_id);
+  g_ptr_array_remove_index_fast(handle->pages, (guint)index);
+}
+
 gpointer
 gh_relay_soup_publish_open(GhRelayPublish *publish, const gchar *url, const gchar *event_json,
                            GProxyResolver *resolver, GhRelaySoupStatusFunc status,
@@ -626,6 +743,21 @@ vt_scope_resubscribe(gpointer handle, gpointer data)
 }
 
 static gboolean
+vt_scope_open_sub(gpointer handle, guint sub, const NostrFilters *filters, gpointer data,
+                  GError **error)
+{
+  (void)data;
+  return gh_relay_soup_scope_open_sub(handle, sub, filters, error);
+}
+
+static void
+vt_scope_close_sub(gpointer handle, guint sub, gpointer data)
+{
+  (void)data;
+  gh_relay_soup_scope_close_sub(handle, sub);
+}
+
+static gboolean
 vt_scope_send_event(gpointer handle, const gchar *json, gpointer data, GError **error)
 {
   (void)data;
@@ -661,6 +793,8 @@ vt_publish_resend(gpointer handle, gpointer data, GError **error)
 }
 
 const GhRelayTransport gh_relay_soup_transport = { vt_scope_open, vt_scope_close };
+const GhRelaySubTransport gh_relay_soup_sub_transport = { vt_scope_open_sub,
+                                                          vt_scope_close_sub };
 const GhRelayAuthTransport gh_relay_soup_auth_transport = { vt_scope_send_auth,
                                                             vt_scope_resubscribe };
 const GhRelayPublishTransport gh_relay_soup_publish_transport = { vt_publish_open,

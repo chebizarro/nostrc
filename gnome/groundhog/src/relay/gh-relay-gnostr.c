@@ -12,6 +12,8 @@ typedef struct {
   gchar *url;
   GNostrRelay *relay;
   GNostrSubscription *subscription;
+  GHashTable *pages;           /* scope sub -> GhGnostrPage: older pages on this
+                                * connection (nostrc-qp24.4.11) */
   NostrFilters *filters;
   GCancellable *cancellable;
   guint retry_source;
@@ -29,11 +31,30 @@ private_relay(const gchar *url)
   return g_object_new(GNOSTR_TYPE_RELAY, "url", url, NULL);
 }
 
+/* One older page's GNostrSubscription: its own REQ id on the handle's relay,
+ * so the core relay routes its EVENT/EOSE/CLOSED to it alone. */
+typedef struct {
+  GhGnostrHandle *handle;      /* borrowed: the handle owns its pages */
+  guint sub;
+  GNostrSubscription *subscription;
+} GhGnostrPage;
+
+static void
+page_free(gpointer data)
+{
+  GhGnostrPage *page = data;
+  g_signal_handlers_disconnect_by_data(page->subscription, page);
+  gnostr_subscription_close(page->subscription);
+  g_object_unref(page->subscription);
+  g_free(page);
+}
+
 static void
 handle_unref(GhGnostrHandle *handle)
 {
   if (!g_atomic_int_dec_and_test(&handle->refs))
     return;
+  g_clear_pointer(&handle->pages, g_hash_table_unref);
   g_clear_object(&handle->subscription);
   g_clear_object(&handle->relay);
   g_clear_object(&handle->cancellable);
@@ -103,6 +124,9 @@ on_auth(GNostrRelay *relay, const gchar *challenge, gpointer data)
 static void
 reset_subscription(GhGnostrHandle *handle)
 {
+  /* Older pages belong to the connection: a new REQ is never sent for them. */
+  if (handle->pages)
+    g_hash_table_remove_all(handle->pages);
   if (!handle->subscription)
     return;
   g_signal_handlers_disconnect_by_data(handle->subscription, handle);
@@ -404,14 +428,100 @@ send_event(gpointer data, const gchar *signed_event_json, gpointer user_data,
   return TRUE;
 }
 
-/* The relay CLOSED the REQ; issue a fresh one on the same connection. */
+/* The relay CLOSED the REQ; issue a fresh one on the same connection. Older
+ * pages on it are independent REQs and stay. */
 static void
 resubscribe(gpointer data, gpointer user_data)
 {
   (void)user_data;
   GhGnostrHandle *handle = data;
-  reset_subscription(handle);
+  if (handle->subscription) {
+    g_signal_handlers_disconnect_by_data(handle->subscription, handle);
+    gnostr_subscription_close(handle->subscription);
+    g_clear_object(&handle->subscription);
+  }
   ensure_subscription(handle);
+}
+
+static void
+on_page_event(GNostrSubscription *subscription, const gchar *json, gpointer data)
+{
+  (void)subscription;
+  GhGnostrPage *page = data;
+  if (!page->handle->closed)
+    gh_relay_scope_sub_event_from_gnostr(page->handle->scope, page->handle->url, page->sub, json);
+}
+
+static void
+on_page_eose(GNostrSubscription *subscription, gpointer data)
+{
+  (void)subscription;
+  GhGnostrPage *page = data;
+  if (!page->handle->closed)
+    gh_relay_scope_sub_eose(page->handle->scope, page->handle->url, page->sub);
+}
+
+static void
+on_page_closed(GNostrSubscription *subscription, const gchar *reason, gpointer data)
+{
+  GhGnostrPage *page = data;
+  if (page->handle->closed)
+    return;
+  if (gnostr_subscription_get_overflowed(subscription))
+    reason = GH_RELAY_CLOSED_OVERFLOW_PREFIX " too many events waiting to be read";
+  gh_relay_scope_sub_closed(page->handle->scope, page->handle->url, page->sub, reason);
+}
+
+/* An older page's REQ on the current connection, never a new one. */
+static gboolean
+open_sub(gpointer data, guint sub, const NostrFilters *filters, gpointer user_data,
+         GError **error)
+{
+  (void)user_data;
+  GhGnostrHandle *handle = data;
+  NostrRelay *core = handle->relay ? gnostr_relay_get_core_relay(handle->relay) : NULL;
+  if (handle->closed || handle->connect_pending || !core || !nostr_relay_is_established(core)) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED,
+                        "relay connection not established");
+    return FALSE;
+  }
+  NostrFilters *copy = subscription_filters(filters);
+  if (!copy) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "filter copy failed");
+    return FALSE;
+  }
+  GNostrSubscription *subscription = gnostr_subscription_new(handle->relay, copy);
+  if (!subscription) {
+    nostr_filters_free(copy); /* constructor only takes ownership on success */
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "subscription creation failed");
+    return FALSE;
+  }
+  if (!handle->pages)
+    handle->pages = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, page_free);
+  g_hash_table_remove(handle->pages, GUINT_TO_POINTER(sub));
+  GhGnostrPage *page = g_new0(GhGnostrPage, 1);
+  page->handle = handle;
+  page->sub = sub;
+  page->subscription = subscription;
+  gnostr_subscription_set_lossless(subscription, TRUE);
+  g_signal_connect(subscription, "event", G_CALLBACK(on_page_event), page);
+  g_signal_connect(subscription, "eose", G_CALLBACK(on_page_eose), page);
+  g_signal_connect(subscription, "closed", G_CALLBACK(on_page_closed), page);
+  g_hash_table_insert(handle->pages, GUINT_TO_POINTER(sub), page);
+  if (!gnostr_subscription_fire(subscription, error)) {
+    g_hash_table_remove(handle->pages, GUINT_TO_POINTER(sub));
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static void
+close_sub(gpointer data, guint sub, gpointer user_data)
+{
+  (void)user_data;
+  GhGnostrHandle *handle = data;
+  if (handle->pages)
+    g_hash_table_remove(handle->pages, GUINT_TO_POINTER(sub));
 }
 
 static void
@@ -437,6 +547,11 @@ close_relay(gpointer data, gpointer user_data)
 const GhRelayTransport gh_relay_gnostr_transport = {
   .open = open_relay,
   .close = close_relay,
+};
+
+const GhRelaySubTransport gh_relay_gnostr_sub_transport = {
+  .open_sub = open_sub,
+  .close_sub = close_sub,
 };
 
 const GhRelayAuthTransport gh_relay_gnostr_auth_transport = {

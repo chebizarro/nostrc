@@ -51,6 +51,11 @@ guint gh_relay_soup_scope_get_retry_seconds(gpointer handle);
 gboolean gh_relay_soup_scope_send_auth(gpointer handle, const gchar *signed_event_json,
                                        GError **error);
 void gh_relay_soup_scope_resubscribe(gpointer handle);
+/* An older page's REQ on the live WebSocket and its CLOSE (GhRelayTransport
+ * open_sub/close_sub; nostrc-qp24.4.11). */
+gboolean gh_relay_soup_scope_open_sub(gpointer handle, guint sub, const NostrFilters *filters,
+                                      GError **error);
+void gh_relay_soup_scope_close_sub(gpointer handle, guint sub);
 /* ["EVENT",...] on the scope handle's live WebSocket (GhRelayWriteTransport). */
 gboolean gh_relay_soup_scope_send_event(gpointer handle, const gchar *signed_event_json,
                                         GError **error);
@@ -70,6 +75,7 @@ gboolean gh_relay_soup_publish_resend(gpointer handle, GError **error);
 extern const GhRelayTransport gh_relay_soup_transport;
 extern const GhRelayAuthTransport gh_relay_soup_auth_transport;
 extern const GhRelayWriteTransport gh_relay_soup_write_transport;
+extern const GhRelaySubTransport gh_relay_soup_sub_transport;
 extern const GhRelayPublishTransport gh_relay_soup_publish_transport;
 extern const GhRelayPublishAuthTransport gh_relay_soup_publish_auth_transport;
 

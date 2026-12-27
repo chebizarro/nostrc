@@ -748,6 +748,173 @@ test_paging_off_or_exhausted(void)
   g_hash_table_unref(short_updates.ids);
 }
 
+/* ---- older pages on the live connection (nostrc-qp24.4.11) ---- */
+
+typedef struct {
+  GHashTable *ids;     /* borrowed: every distinct id, live and paged */
+  guint events;        /* this page's EVENTs */
+  guint eoses;
+  guint ends;          /* CLOSED, ERROR or DISCONNECTED */
+  gint64 oldest;
+} WirePage;
+
+static void
+on_wire_page(GhRelayPage *page, const GhRelayUpdate *update, gpointer data)
+{
+  (void)page;
+  WirePage *wire = data;
+  switch (update->notice) {
+  case GH_RELAY_NOTICE_EVENT: {
+    g_assert_true(update->authenticated);
+    g_assert_true(update->stored);
+    wire->events++;
+    g_hash_table_add(wire->ids, g_strdup(update->event_id));
+    NostrEvent *event = nostr_event_new();
+    g_assert_cmpint(nostr_event_deserialize_compact(event, update->event_json, NULL), ==, 1);
+    wire->oldest = MIN(wire->oldest, nostr_event_get_created_at(event));
+    nostr_event_free(event);
+    break;
+  }
+  case GH_RELAY_NOTICE_EOSE: wire->eoses++; break;
+  default: wire->ends++; break;
+  }
+}
+
+static void
+on_ids_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
+{
+  PagedUpdates *updates = data;
+  if (update->notice == GH_RELAY_NOTICE_CLOSED)
+    g_assert_not_reached();   /* the refused live REQ is held, then served */
+  on_paged_update(scope, update, updates);
+}
+
+static NostrFilters *
+kind1_filters(gint64 since, gint64 until, guint limit)
+{
+  NostrFilters *filters = nostr_filters_new();
+  NostrFilter *filter = nostr_filter_new();
+  const int kinds[] = { 1 };
+  nostr_filter_set_kinds(filter, kinds, G_N_ELEMENTS(kinds));
+  nostr_filter_set_since_i64(filter, since);
+  if (until)
+    nostr_filter_set_until_i64(filter, until);
+  nostr_filter_set_limit(filter, (int)limit);
+  g_assert_true(nostr_filters_add(filters, filter));
+  nostr_filter_free(filter);
+  return filters;
+}
+
+/* The page REQs (those with an until) still without a CLOSE; asserts there
+ * were @pages of them, each with a distinct sub id. */
+static guint
+unclosed_pages(WireRelay *relay, guint pages)
+{
+  g_autoptr(GHashTable) open = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  guint seen = 0;
+  for (guint i = 0; i < relay->frames->len; i++) {
+    WireFrame *frame = g_ptr_array_index(relay->frames, i);
+    if (!frame->inbound)
+      continue;
+    NostrEnvelope *envelope = nostr_envelope_parse(frame->text);
+    if (!envelope)
+      continue;
+    if (nostr_envelope_get_type(envelope) == NOSTR_ENVELOPE_REQ &&
+        strstr(frame->text, "\"until\":")) {
+      seen++;
+      g_assert_true(g_hash_table_add(open,
+        g_strdup(((NostrReqEnvelope *)envelope)->subscription_id)));
+    } else if (nostr_envelope_get_type(envelope) == NOSTR_ENVELOPE_CLOSE) {
+      g_hash_table_remove(open, nostr_close_envelope_get_message((NostrCloseEnvelope *)envelope));
+    }
+    nostr_envelope_free(envelope);
+  }
+  g_assert_cmpuint(seen, ==, pages);
+  return g_hash_table_size(open);
+}
+
+/* A relay that serves REQs only to an authenticated connection and caps each
+ * answer at 50: the account authenticates the live REQ's connection once,
+ * and the whole backlog is then read with older pages on that same
+ * connection, one sub each, each ended with CLOSE; no second connection,
+ * AUTH or signature. The live REQ stays open throughout. */
+static void
+test_wire_pages_share_connection(void)
+{
+  WireRelay relay = { .require_auth = TRUE, .serve = TRUE, .record = TRUE,
+                      .max_limit = PAGED_CAP };
+  relay_init(&relay);
+  char *key = nostr_key_generate_private();
+  gint64 base = g_get_real_time() / G_USEC_PER_SEC - 3600;
+  for (guint i = 0; i < PAGED_BACKLOG; i++) {
+    g_autofree gchar *json = backlog_event(key, i, base);
+    wire_relay_inject(&relay, json);
+  }
+  free(key);
+  PagedUpdates updates = { .ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL) };
+  FakeSigner fake = { .mode = FAKE_SIGN_OK };
+  GhRelayScope *scope = gh_relay_scope_new(11, kind1_filters(base - 60, 0, PAGED_CAP),
+                                           on_ids_update, &updates);
+  g_autoptr(GhRelayAuthSigner) signer = fake_signer_new(&fake, 11, NULL);
+  g_autoptr(GError) error = NULL;
+  g_assert_true(gh_relay_scope_set_account_signer(scope, signer, &error));
+  g_assert_true(gh_relay_scope_add_url(scope, relay.url, NULL));
+  g_assert_true(gh_relay_scope_set_url_auth(scope, relay.url, GH_RELAY_AUTH_ACCOUNT, &error));
+  gh_relay_scope_start(scope);
+  wait_for_count(&updates.eoses, 1);
+  g_assert_cmpuint(g_hash_table_size(updates.ids), ==, PAGED_CAP);
+
+  /* Newest first, three to a second: the live answer's oldest second. */
+  gint64 until = base + (PAGED_BACKLOG - PAGED_CAP) / 3;
+  guint pages = 0;
+  for (;;) {
+    WirePage wire = { .ids = updates.ids, .oldest = G_MAXINT64 };
+    GhRelayPage *page = gh_relay_scope_open_page(scope, relay.url,
+                                                 kind1_filters(base - 60, until, PAGED_CAP),
+                                                 on_wire_page, &wire, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(page);
+    pages++;
+    wait_for_count(&wire.eoses, 1);
+    g_assert_cmpuint(wire.ends, ==, 0);
+    gh_relay_page_close(page);
+    if (wire.events < PAGED_CAP)
+      break;
+    g_assert_cmpint(wire.oldest, <, until);      /* every full page gets older */
+    until = wire.oldest;
+    g_assert_cmpuint(pages, <, PAGED_BACKLOG / 3);
+  }
+  g_assert_cmpuint(g_hash_table_size(updates.ids), ==, PAGED_BACKLOG);
+  g_assert_cmpuint(pages, >=, (PAGED_BACKLOG - PAGED_CAP) / PAGED_CAP);
+  g_assert_cmpuint(relay.connections->len, ==, 1);
+  g_assert_cmpuint(relay.auth_frames, ==, 1);
+  g_assert_cmpuint(relay.auth_ok, ==, 1);
+  g_assert_cmpuint(fake.calls, ==, 1);
+  g_assert_cmpuint(relay.closed_reqs, ==, 1);    /* only the live REQ, before AUTH */
+  g_assert_cmpuint(relay.reqs, ==, 2 + pages);
+  /* Each page's sub was ended with CLOSE (written asynchronously). */
+  WaitState wait = { 0 };
+  guint timeout_source = g_timeout_add_seconds(18, expire, &wait);
+  guint unclosed;
+  while ((unclosed = unclosed_pages(&relay, pages)) > 0 && !wait.timed_out)
+    g_main_context_iteration(NULL, TRUE);
+  if (!wait.timed_out)
+    g_source_remove(timeout_source);
+  g_assert_cmpuint(unclosed, ==, 0);
+
+  /* The live REQ is still open on that connection. */
+  key = nostr_key_generate_private();
+  g_autofree gchar *json = backlog_event(key, 0, g_get_real_time() / G_USEC_PER_SEC);
+  free(key);
+  wire_relay_inject(&relay, json);
+  wait_for_count(&updates.live, 1);
+  gh_relay_scope_cancel(scope);
+  gh_relay_scope_unref(scope);
+  relay_clear(&relay);
+  fake_signer_clear(&fake);
+  g_hash_table_unref(updates.ids);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -764,6 +931,7 @@ main(int argc, char **argv)
     { "/groundhog/relay/cancel-closes-subscription", test_cancel_closes_relay_subscription, FALSE },
     { "/groundhog/relay/paging/past-relay-cap", test_paging_past_relay_cap, FALSE },
     { "/groundhog/relay/paging/off-or-exhausted", test_paging_off_or_exhausted, FALSE },
+    { "/groundhog/relay/page/share-connection", test_wire_pages_share_connection, FALSE },
   };
   wire_add_tests(cases, G_N_ELEMENTS(cases));
   g_test_add_func("/groundhog/relay/buzz-entrypoints", test_buzz_entrypoints);

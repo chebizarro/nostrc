@@ -300,6 +300,7 @@ gh_relay_net_install(GhNetSession *session)
   gh_relay_scope_set_default_transport(session ? &gh_relay_net_transport : NULL,
                                        session ? &gh_relay_net_auth_transport : NULL, NULL);
   gh_relay_scope_set_default_write_transport(session ? &gh_relay_net_write_transport : NULL);
+  gh_relay_scope_set_default_sub_transport(session ? &gh_relay_net_sub_transport : NULL);
   gh_relay_publish_set_default_transport(session ? &gh_relay_net_publish_transport : NULL,
                                          session ? &gh_relay_net_publish_auth_transport : NULL,
                                          NULL);
@@ -424,6 +425,35 @@ net_scope_resubscribe(gpointer data, gpointer transport_data)
     gh_relay_gnostr_auth_transport.resubscribe(handle->inner, NULL);
 }
 
+static gboolean
+net_scope_open_sub(gpointer data, guint sub, const NostrFilters *filters,
+                   gpointer transport_data, GError **error)
+{
+  (void)transport_data;
+  NetHandle *handle = data;
+  if (!policy_allowed(handle, error)) return FALSE;
+  if (!handle->inner) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED, "relay not connected");
+    return FALSE;
+  }
+  return handle->inner_soup
+    ? gh_relay_soup_scope_open_sub(handle->inner, sub, filters, error)
+    : gh_relay_gnostr_sub_transport.open_sub(handle->inner, sub, filters, NULL, error);
+}
+
+static void
+net_scope_close_sub(gpointer data, guint sub, gpointer transport_data)
+{
+  (void)transport_data;
+  NetHandle *handle = data;
+  if (!handle->inner)
+    return;   /* the connection it was on is gone */
+  if (handle->inner_soup)
+    gh_relay_soup_scope_close_sub(handle->inner, sub);
+  else
+    gh_relay_gnostr_sub_transport.close_sub(handle->inner, sub, NULL);
+}
+
 /* ---- publishes ------------------------------------------------------------------- */
 
 static gpointer
@@ -472,6 +502,8 @@ net_publish_resend(gpointer data, gpointer transport_data, GError **error)
 }
 
 const GhRelayTransport gh_relay_net_transport = { net_scope_open, net_close };
+const GhRelaySubTransport gh_relay_net_sub_transport = { net_scope_open_sub,
+                                                         net_scope_close_sub };
 const GhRelayAuthTransport gh_relay_net_auth_transport = { net_scope_send_auth,
                                                            net_scope_resubscribe };
 const GhRelayPublishTransport gh_relay_net_publish_transport = { net_publish_open, net_close };

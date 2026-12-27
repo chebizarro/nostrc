@@ -690,6 +690,188 @@ test_auth_rechallenge_while_signing(void)
 
 /* A signer of another generation is refused up front; one revoked with its
  * generation afterwards signs nothing, and the CLOSED is reported. */
+/* ---- older pages on the live connection (nostrc-qp24.4.11) ---- */
+
+static GArray *page_opens;   /* the sub of every open_sub, in order */
+static GArray *page_closes;  /* the sub of every close_sub, in order */
+
+static gboolean
+record_open_sub(gpointer handle, guint sub, const NostrFilters *filters, gpointer data,
+                GError **error)
+{
+  (void)handle;
+  (void)filters;
+  (void)data;
+  (void)error;
+  g_assert_cmpuint(sub, !=, 0);
+  g_array_append_val(page_opens, sub);
+  return TRUE;
+}
+
+static void
+record_close_sub(gpointer handle, guint sub, gpointer data)
+{
+  (void)handle;
+  (void)data;
+  g_array_append_val(page_closes, sub);
+}
+
+static const GhRelaySubTransport record_sub_transport = {
+  .open_sub = record_open_sub,
+  .close_sub = record_close_sub,
+};
+
+typedef struct {
+  guint events;
+  guint eose;
+  guint closed;
+  guint disconnected;
+  gboolean last_authenticated;
+} PageLog;
+
+static void
+on_page(GhRelayPage *page, const GhRelayUpdate *update, gpointer data)
+{
+  (void)page;
+  PageLog *log = data;
+  switch (update->notice) {
+  case GH_RELAY_NOTICE_EVENT:
+    log->events++;
+    g_assert_true(update->backfill);
+    g_assert_true(update->stored);
+    log->last_authenticated = update->authenticated;
+    break;
+  case GH_RELAY_NOTICE_EOSE: log->eose++; break;
+  case GH_RELAY_NOTICE_CLOSED: log->closed++; break;
+  case GH_RELAY_NOTICE_DISCONNECTED: log->disconnected++; break;
+  default: g_assert_not_reached();
+  }
+}
+
+static guint
+last_sub(GArray *subs)
+{
+  g_assert_cmpuint(subs->len, >, 0);
+  return g_array_index(subs, guint, subs->len - 1);
+}
+
+/* A page is a second REQ on the URL's connection with a sub of its own: its
+ * answer is its own (not the live REQ's delivery), it needs no AUTH of its
+ * own on an authenticated connection, a refusal before AUTH is held for the
+ * connection's single AUTH and only that page is re-issued, and it ends
+ * with the connection: its late frames reach nobody. */
+static void
+test_page_on_live_connection(void)
+{
+  page_opens = g_array_new(FALSE, FALSE, sizeof(guint));
+  page_closes = g_array_new(FALSE, FALSE, sizeof(guint));
+  g_autoptr(GError) error = NULL;
+  PageLog log = { 0 };
+
+  AuthFixture plain;
+  GhRelayScope *scope = auth_scope_new(&plain, FAKE_SIGN_OK, GH_RELAY_AUTH_ACCOUNT, TRUE);
+  g_assert_null(gh_relay_scope_open_page(scope, AUTH_URL, nostr_filters_new(), on_page, &log,
+                                         &error));
+  g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED);
+  g_clear_error(&error);
+  gh_relay_scope_unref(scope);
+  auth_fixture_clear(&plain);
+
+  AuthFixture fixture;
+  scope = auth_scope_new(&fixture, FAKE_SIGN_OK, GH_RELAY_AUTH_ACCOUNT, TRUE);
+  gh_relay_scope_set_sub_transport(scope, &record_sub_transport);
+  g_assert_null(gh_relay_scope_open_page(scope, OTHER_URL, nostr_filters_new(), on_page, &log,
+                                         &error));
+  g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
+  g_clear_error(&error);
+
+  /* The live REQ authenticates the connection, once. */
+  gh_relay_scope_auth_challenge(scope, AUTH_URL, "challenge-1");
+  closed_auth_required(scope);
+  iterate_until(&fixture.sent_auth->len, 1);
+  g_autofree gchar *id = last_auth_id(&fixture, "challenge-1");
+  gh_relay_scope_notice(scope, AUTH_URL, GH_RELAY_NOTICE_OK, id, TRUE, "");
+  g_assert_cmpuint(fixture.resubscribes, ==, 1);
+  g_autofree gchar *shared = signed_json_at("shared", 1700000000);
+  g_autofree gchar *older = signed_json_at("older", 1699990000);
+  gh_relay_scope_event(scope, AUTH_URL, shared);
+  gh_relay_scope_eose(scope, AUTH_URL);
+  g_assert_cmpuint(fixture.base.events, ==, 1);
+
+  GhRelayPage *page = gh_relay_scope_open_page(scope, AUTH_URL, nostr_filters_new(), on_page,
+                                               &log, &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(page);
+  guint first = last_sub(page_opens);
+  gh_relay_scope_sub_event(scope, AUTH_URL, first, shared);     /* the live REQ had it too */
+  gh_relay_scope_sub_event(scope, AUTH_URL, first, shared);     /* once per page */
+  gh_relay_scope_sub_event(scope, AUTH_URL, first + 1, older);  /* no such page */
+  gh_relay_scope_sub_eose(scope, AUTH_URL, first);
+  g_assert_cmpuint(log.events, ==, 1);
+  g_assert_true(log.last_authenticated);
+  g_assert_cmpuint(log.eose, ==, 1);
+  g_assert_cmpuint(fixture.base.events, ==, 1);
+  g_assert_cmpuint(fixture.base.eose, ==, 1);
+  /* Refused on the authenticated connection: reported, never a second AUTH. */
+  gh_relay_scope_sub_closed(scope, AUTH_URL, first, "auth-required: members only");
+  g_assert_cmpuint(log.closed, ==, 1);
+  g_assert_cmpuint(fixture.base.closed_notices, ==, 0);
+  drain_pending();
+  g_assert_cmpuint(fixture.sent_auth->len, ==, 1);
+  g_assert_cmpuint(fixture.signer.calls, ==, 1);
+  gh_relay_page_close(page);
+  g_assert_cmpuint(page_closes->len, ==, 1);
+
+  /* A new connection: a page refused before AUTH is held for the one AUTH,
+   * then that page alone is re-issued under its own sub. */
+  gh_relay_scope_notice(scope, AUTH_URL, GH_RELAY_NOTICE_DISCONNECTED, NULL, FALSE, NULL);
+  PageLog held = { 0 };
+  page = gh_relay_scope_open_page(scope, AUTH_URL, nostr_filters_new(), on_page, &held, &error);
+  g_assert_no_error(error);
+  guint second = last_sub(page_opens);
+  g_assert_cmpuint(second, >, first);
+  gh_relay_scope_auth_challenge(scope, AUTH_URL, "challenge-2");
+  gh_relay_scope_sub_closed(scope, AUTH_URL, second, "auth-required: members only");
+  g_assert_cmpuint(held.closed, ==, 0);
+  iterate_until(&fixture.sent_auth->len, 2);
+  g_autofree gchar *id2 = last_auth_id(&fixture, "challenge-2");
+  guint opens = page_opens->len;
+  gh_relay_scope_notice(scope, AUTH_URL, GH_RELAY_NOTICE_OK, id2, TRUE, "");
+  g_assert_cmpuint(page_opens->len, ==, opens + 1);
+  g_assert_cmpuint(last_sub(page_opens), ==, second);
+  g_assert_cmpuint(fixture.resubscribes, ==, 1);   /* the live REQ was not refused */
+  g_assert_cmpuint(held.closed, ==, 0);
+  gh_relay_scope_sub_eose(scope, AUTH_URL, second);
+  g_assert_cmpuint(held.eose, ==, 1);
+
+  /* The connection drops: the page is over and its late frames are dropped. */
+  gh_relay_scope_notice(scope, AUTH_URL, GH_RELAY_NOTICE_DISCONNECTED, NULL, FALSE, NULL);
+  g_assert_cmpuint(held.disconnected, ==, 1);
+  gh_relay_scope_sub_event(scope, AUTH_URL, second, older);
+  gh_relay_scope_sub_eose(scope, AUTH_URL, second);
+  gh_relay_scope_sub_closed(scope, AUTH_URL, second, "error: late");
+  g_assert_cmpuint(held.events, ==, 0);
+  g_assert_cmpuint(held.eose, ==, 1);
+  g_assert_cmpuint(held.closed, ==, 0);
+  guint closes = page_closes->len;
+  gh_relay_page_close(page);
+  g_assert_cmpuint(page_closes->len, ==, closes);   /* no CLOSE on a gone connection */
+
+  /* Cancelling the scope ends a page without a callback; the page keeps the
+   * scope alive until it is closed. */
+  PageLog last = { 0 };
+  page = gh_relay_scope_open_page(scope, AUTH_URL, nostr_filters_new(), on_page, &last, &error);
+  g_assert_no_error(error);
+  gh_relay_scope_cancel(scope);
+  gh_relay_scope_sub_event(scope, AUTH_URL, last_sub(page_opens), older);
+  gh_relay_scope_unref(scope);
+  gh_relay_page_close(page);
+  g_assert_cmpuint(last.events + last.disconnected + last.closed + last.eose, ==, 0);
+  auth_fixture_clear(&fixture);
+  g_array_unref(page_opens);
+  g_array_unref(page_closes);
+}
+
 static void
 test_auth_generation_bound(void)
 {
@@ -1131,6 +1313,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/relay/auth/rechallenge-while-signing",
                   test_auth_rechallenge_while_signing);
   g_test_add_func("/groundhog/relay/auth/generation-bound", test_auth_generation_bound);
+  g_test_add_func("/groundhog/relay/page/on-live-connection", test_page_on_live_connection);
   g_test_add_func("/groundhog/relay/paging/failure-and-disconnect",
                   test_paging_failure_and_disconnect);
   g_test_add_func("/groundhog/relay/paging/same-second", test_paging_same_second);
