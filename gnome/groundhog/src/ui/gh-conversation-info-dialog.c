@@ -1064,6 +1064,15 @@ gh_conversation_info_attach(GhWindow *window, GhConversationInfoServicesFunc ser
   sync_action(attach);
 }
 
+gboolean
+gh_conversation_info_show_relay_group(GhWindow *window, GhConversation *conversation)
+{
+  InfoAttach *attach = g_object_get_data(G_OBJECT(window), ATTACH_DATA);
+  return attach && attach->group_func &&
+    gh_conversation_get_backend(conversation) == GH_CONVERSATION_BACKEND_NIP29 &&
+    attach->group_func(window, conversation, attach->group_data);
+}
+
 void
 gh_conversation_info_set_group_handler(GhWindow *window, GhConversationInfoGroupFunc func,
                                        gpointer user_data)

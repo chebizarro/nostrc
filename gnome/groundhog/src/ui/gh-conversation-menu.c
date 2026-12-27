@@ -60,17 +60,18 @@ attach_free(gpointer data)
   g_free(attach);
 }
 
-/* Fresh services, and room_id's conversation when it is a listed private
- * conversation; else NULL. */
+/* Resolve the current model, allowing relay groups only for group-safe actions. */
 static GhConversation *
-lookup(MenuAttach *attach, const gchar *room_id, GhConversationInfoServices *services)
+lookup(MenuAttach *attach, const gchar *room_id, GhConversationInfoServices *services,
+       gboolean allow_group)
 {
   *services = (GhConversationInfoServices){ 0 };
   if (!room_id || !attach->services_func(services, attach->user_data) || !services->model)
     return NULL;
   GhConversation *conversation = gh_conversation_store_lookup(services->model, room_id);
   return conversation &&
-         gh_conversation_get_backend(conversation) == GH_CONVERSATION_BACKEND_NIP17
+         (gh_conversation_get_backend(conversation) == GH_CONVERSATION_BACKEND_NIP17 ||
+          (allow_group && gh_conversation_get_backend(conversation) == GH_CONVERSATION_BACKEND_NIP29))
     ? conversation : NULL;
 }
 
@@ -144,11 +145,12 @@ pending_free(gpointer data, GClosure *closure)
 /* The attach and fresh services for an answered confirmation; NULL when the
  * window or the conversation went meanwhile. */
 static GhConversation *
-pending_lookup(Pending *pending, MenuAttach **out_attach, GhConversationInfoServices *services)
+pending_lookup(Pending *pending, MenuAttach **out_attach, GhConversationInfoServices *services,
+               gboolean allow_group)
 {
   g_autoptr(GObject) window = g_weak_ref_get(&pending->window);
   *out_attach = window ? g_object_get_data(window, ATTACH_DATA) : NULL;
-  return *out_attach ? lookup(*out_attach, pending->room_id, services) : NULL;
+  return *out_attach ? lookup(*out_attach, pending->room_id, services, allow_group) : NULL;
 }
 
 /* A new confirmation (a reference) whose response runs on_response. */
@@ -205,7 +207,7 @@ on_mute_response(AdwAlertDialog *dialog, const gchar *response, Pending *pending
     return;
   MenuAttach *attach = NULL;
   GhConversationInfoServices services;
-  if (!pending_lookup(pending, &attach, &services))
+  if (!pending_lookup(pending, &attach, &services, TRUE))
     return;
   gint64 seconds = choices[i].seconds;
   gint64 until = seconds < 0 ? GH_STORE_CONVERSATIONS_MUTED_ALWAYS
@@ -228,7 +230,7 @@ on_mute(GSimpleAction *action, GVariant *parameter, gpointer data)
   (void)action;
   const gchar *room_id = g_variant_get_string(parameter, NULL);
   GhConversationInfoServices services;
-  GhConversation *conversation = lookup(attach, room_id, &services);
+  GhConversation *conversation = lookup(attach, room_id, &services, TRUE);
   if (!conversation)
     return;
   if (!services.conversations) {
@@ -273,7 +275,7 @@ on_delete_response(AdwAlertDialog *dialog, const gchar *response, Pending *pendi
     return;
   MenuAttach *attach = NULL;
   GhConversationInfoServices services;
-  if (!pending_lookup(pending, &attach, &services))
+  if (!pending_lookup(pending, &attach, &services, FALSE))
     return;
   g_autoptr(GError) error = NULL;
   /* ST-9: the rows go, the tombstone refuses older backfill, and the model
@@ -294,7 +296,7 @@ on_delete(GSimpleAction *action, GVariant *parameter, gpointer data)
   (void)action;
   const gchar *room_id = g_variant_get_string(parameter, NULL);
   GhConversationInfoServices services;
-  GhConversation *conversation = lookup(attach, room_id, &services);
+  GhConversation *conversation = lookup(attach, room_id, &services, FALSE);
   if (!conversation)
     return;
   if (!services.conversations) {
@@ -326,9 +328,13 @@ static void
 show_info(MenuAttach *attach, const gchar *room_id, gboolean timer)
 {
   GhConversationInfoServices services;
-  GhConversation *conversation = lookup(attach, room_id, &services);
+  GhConversation *conversation = lookup(attach, room_id, &services, !timer);
   if (!conversation)
     return;
+  if (gh_conversation_get_backend(conversation) == GH_CONVERSATION_BACKEND_NIP29) {
+    gh_conversation_info_show_relay_group(attach->window, conversation);
+    return;
+  }
   GhConversationInfoDialog *dialog = gh_conversation_info_dialog_new(conversation, &services);
   adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(attach->window));
   if (timer)
@@ -357,7 +363,7 @@ static void
 set_pinned(MenuAttach *attach, const gchar *room_id, gboolean pinned)
 {
   GhConversationInfoServices services;
-  if (!lookup(attach, room_id, &services))
+  if (!lookup(attach, room_id, &services, FALSE))
     return;
   if (!services.conversations) {
     toast(attach, _("Unavailable while Groundhog isn’t saving messages on this device"));
@@ -388,7 +394,7 @@ on_mark_read(GSimpleAction *action, GVariant *parameter, gpointer data)
 {
   (void)action;
   GhConversationInfoServices services;
-  GhConversation *conversation = lookup(data, g_variant_get_string(parameter, NULL), &services);
+  GhConversation *conversation = lookup(data, g_variant_get_string(parameter, NULL), &services, FALSE);
   if (conversation && !gh_conversation_get_is_request(conversation))
     gh_conversation_mark_read(conversation);
 }
@@ -398,7 +404,7 @@ on_mark_unread(GSimpleAction *action, GVariant *parameter, gpointer data)
 {
   (void)action;
   GhConversationInfoServices services;
-  GhConversation *conversation = lookup(data, g_variant_get_string(parameter, NULL), &services);
+  GhConversation *conversation = lookup(data, g_variant_get_string(parameter, NULL), &services, FALSE);
   if (conversation && !gh_conversation_get_is_request(conversation))
     gh_conversation_mark_unread(conversation);
 }

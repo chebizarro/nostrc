@@ -114,6 +114,7 @@ void gh_conversation_info_attach(GhWindow *window, GhConversationInfoServicesFun
  * clears. user_data is borrowed until replaced or the window goes. */
 typedef gboolean (*GhConversationInfoGroupFunc)(GhWindow *window, GhConversation *conversation,
                                                 gpointer user_data);
+gboolean gh_conversation_info_show_relay_group(GhWindow *window, GhConversation *conversation);
 void gh_conversation_info_set_group_handler(GhWindow *window, GhConversationInfoGroupFunc func,
                                             gpointer user_data);
 /* The same for an encrypted group (MLS, GhMlsGroupInfoDialog; qp24.13 part
