@@ -1,5 +1,5 @@
 #!/usr/bin/make -f
-# Desktop apps from the nostrc monorepo: Groundhog and its signer, Grotto.
+# Groundhog from the nostrc monorepo.
 #
 # This recipe is separate from the top-level debian/ (the headless login
 # stack, built with NOSTR_WITH_GLIB=OFF): the desktop apps need the GLib
@@ -15,13 +15,10 @@ BUILDDIR = obj-desktop
 
 override_dh_auto_configure:
 	dh_auto_configure -- \
-		-DCMAKE_BUILD_TYPE=RelWithDebInfo -DGROTTO_USE_SYSTEM_PANELS=ON \
+		-DCMAKE_BUILD_TYPE=RelWithDebInfo \
 		-DBUILD_GROUNDHOG=ON \
 		-DGROUNDHOG_PACKAGE_CHANNEL=deb \
-		-DBUILD_APPS=ON \
-		-DBUILD_GNOSTR_APP=OFF \
-		-DBUILD_NATIVE_HOST=OFF \
-		-DBUILD_SIGNER_TESTS=OFF \
+		-DBUILD_APPS=OFF \
 		-DBUILD_RELAYD=OFF \
 		-DBUILD_LIBHANAMI=OFF \
 		-DSIGNET_ENABLE=OFF \
@@ -30,15 +27,14 @@ override_dh_auto_configure:
 		-DBUILD_TESTING=OFF \
 		-DBUILD_TESTING_FRAMEWORK=OFF
 
-# Only the two apps: the rest of the monorepo is not part of these packages.
+# Only Groundhog and the libraries that it needs.
 override_dh_auto_build:
-	dh_auto_build -- groundhog groundhog-schema gnome/groundhog/all apps/grotto/all
+	dh_auto_build -- groundhog groundhog-schema gnome/groundhog/all
 
 override_dh_auto_install:
 	DESTDIR=$(CURDIR)/debian/groundhog-messenger cmake --install $(BUILDDIR)/gnome/groundhog
-	DESTDIR=$(CURDIR)/debian/grotto cmake --install $(BUILDDIR)/apps/grotto
 	# CMake fills in the activation files; an unconfigured @VAR@ must never ship.
-	! grep -rq '@[A-Z_]*@' debian/groundhog-messenger/usr/share/dbus-1 debian/grotto/usr/share/dbus-1
+	! grep -rq '@[A-Z_]*@' debian/groundhog-messenger/usr/share/dbus-1
 	# Locale catalogs ship with the app (nostrc-gofet.10).
 	test -f debian/groundhog-messenger/usr/share/locale/en@pseudo/LC_MESSAGES/groundhog.mo
 	test -f debian/groundhog-messenger/usr/share/icons/hicolor/symbolic/apps/org.nostr.Groundhog-symbolic.svg
@@ -48,16 +44,6 @@ override_dh_auto_install:
 # shlibs entry, no ldconfig trigger.
 override_dh_makeshlibs:
 	dh_makeshlibs -Xlibnostr-json
-
-# No automatic -dbgsym packages: groundhog and grotto each ship a private
-# copy of the same libnostr-json.so.1, and two dbgsym packages carrying one
-# build-id cannot be installed together.
-override_dh_strip:
-	dh_strip --no-automatic-dbgsym
-
-# The daemon starts on demand over D-Bus; nothing is enabled for the user.
-override_dh_installsystemduser:
-	dh_installsystemduser --no-enable
 
 # The test suites need a session bus and a display; CI runs them separately.
 override_dh_auto_test:

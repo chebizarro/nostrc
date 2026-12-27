@@ -1,4 +1,4 @@
-# groundhog.spec: Groundhog and its signer, Grotto, from the nostrc monorepo
+# groundhog.spec: Groundhog from the nostrc monorepo
 # (W30, nostrc-bgq8). Fedora 40+.
 #
 # Source0 is the archive written by scripts/make-desktop-source-archive.sh:
@@ -24,7 +24,6 @@ URL:            https://github.com/chebizarro/nostrc
 Source0:        %{url}/releases/download/groundhog-v%{upstream_version}/groundhog-%{upstream_version}.tar.gz
 
 BuildRequires:  cmake >= 3.22
-BuildRequires:  pkgconfig(grotto-panels-0) >= 0.1.0
 BuildRequires:  ninja-build
 BuildRequires:  gcc
 BuildRequires:  gcc-c++
@@ -41,7 +40,6 @@ BuildRequires:  pkgconfig(sqlcipher)
 BuildRequires:  pkgconfig(libxml-2.0)
 BuildRequires:  pkgconfig(gstreamer-1.0) >= 1.20
 BuildRequires:  pkgconfig(gstreamer-app-1.0)
-# Grotto camera pairing (apps/grotto/CMakeLists.txt, Linux only)
 BuildRequires:  pkgconfig(gstreamer-video-1.0)
 BuildRequires:  pkgconfig(gstreamer-webrtc-1.0) >= 1.20
 BuildRequires:  pkgconfig(gstreamer-sdp-1.0) >= 1.20
@@ -57,7 +55,6 @@ BuildRequires:  pkgconfig(libqrencode)
 BuildRequires:  pkgconfig(gdk-pixbuf-2.0)
 BuildRequires:  desktop-file-utils
 BuildRequires:  libappstream-glib
-BuildRequires:  systemd-rpm-macros
 %if %{with system_nsync}
 BuildRequires:  nsync-devel
 %else
@@ -72,7 +69,7 @@ Requires:       gstreamer1-plugins-bad-free
 Requires:       libnice-gstreamer1
 Recommends:     gnome-keyring
 Recommends:     webp-pixbuf-loader
-Suggests:       grotto = %{version}-%{release}
+Suggests:       grotto >= 0.1.1
 Suggests:       tor
 
 %description
@@ -88,28 +85,6 @@ or online status, and nothing loads from the web unless you ask.
 
 This is an alpha release.
 
-%package -n grotto
-Summary:        Keeps your Nostr keys and signs for your apps
-Requires:       grotto-panels >= 0.1.0
-Requires:       hicolor-icon-theme
-Recommends:     gnome-keyring
-%if %{without system_nsync}
-Provides:       bundled(nsync) = 1.29.2
-%endif
-
-%description -n grotto
-Grotto holds your Nostr identities in the system keyring and signs,
-encrypts and decrypts for every Nostr app that speaks NIP-55L (local apps
-over the session bus, org.nostr.Signer) or NIP-46 (Nostr Connect, remote
-apps over relays). One Grotto serves them all, Groundhog included. Each
-app is identified, and you approve what it may do; private keys never
-leave Grotto.
-
-This package contains the Grotto app (approvals, identities, settings) and
-its background service, which starts on demand when an app asks.
-
-Grotto is an alpha release; its interface may change.
-
 %prep
 %autosetup -n groundhog-%{upstream_version}
 
@@ -117,17 +92,13 @@ Grotto is an alpha release; its interface may change.
 # BUILD_TESTING must stay OFF: a testing build carries a test-only D-Bus
 # interface and refuses to install.
 # Fedora's cmake macro sets BUILD_SHARED_LIBS=ON; the apps link the in-tree
-# core libraries statically (libnostr-json is private); grotto-panels is the
-# separately packaged public runtime resolved with GROTTO_USE_SYSTEM_PANELS.
+# core libraries statically (libnostr-json is private).
 %cmake -G Ninja \
-    -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGROTTO_USE_SYSTEM_PANELS=ON \
+    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DBUILD_SHARED_LIBS=OFF \
     -DBUILD_GROUNDHOG=ON \
     -DGROUNDHOG_PACKAGE_CHANNEL=rpm \
-    -DBUILD_APPS=ON \
-    -DBUILD_GNOSTR_APP=OFF \
-    -DBUILD_NATIVE_HOST=OFF \
-    -DBUILD_SIGNER_TESTS=OFF \
+    -DBUILD_APPS=OFF \
     -DBUILD_RELAYD=OFF \
     -DBUILD_LIBHANAMI=OFF \
     -DSIGNET_ENABLE=OFF \
@@ -140,24 +111,17 @@ Grotto is an alpha release; its interface may change.
 %else
     -DNOSTR_USE_SYSTEM_NSYNC=OFF
 %endif
-%cmake_build --target gnome/groundhog/all apps/grotto/all
+%cmake_build --target gnome/groundhog/all
 
 %install
 DESTDIR=%{buildroot} cmake --install %{__cmake_builddir}/gnome/groundhog
-DESTDIR=%{buildroot} cmake --install %{__cmake_builddir}/apps/grotto
-# The build tree installs the user unit under %%{_datadir}/systemd/user
-# (where systemd also looks); Fedora keeps units in %%{_userunitdir}.
-install -d %{buildroot}%{_userunitdir}
-mv %{buildroot}%{_datadir}/systemd/user/grotto-daemon.service %{buildroot}%{_userunitdir}/
 # Locale catalogs: Groundhog's and the bundled portable widgets' domains.
 %find_lang groundhog
 %find_lang nostr-gtk
-%find_lang grotto
 cat nostr-gtk.lang >> groundhog.lang
 
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/org.nostr.Groundhog.desktop
-desktop-file-validate %{buildroot}%{_datadir}/applications/org.nostr.Grotto.desktop
 appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/org.nostr.Groundhog.metainfo.xml
 
 %files -f groundhog.lang
@@ -173,28 +137,6 @@ appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/org.nostr.Grou
 %{_datadir}/icons/hicolor/*/apps/org.nostr.Groundhog.png
 %{_datadir}/icons/hicolor/symbolic/apps/org.nostr.Groundhog-symbolic.svg
 %{_metainfodir}/org.nostr.Groundhog.metainfo.xml
-
-%files -n grotto -f grotto.lang
-%license LICENSE
-%{_bindir}/grotto
-%{_bindir}/grotto-daemon
-%dir %{_libdir}/grotto
-%{_libdir}/grotto/libnostr-json.so.2
-%{_libdir}/grotto/libnostr-gobject-1.0.so.3*
-%{_libdir}/grotto/libnostr-publish.so.0*
-%{_datadir}/applications/org.nostr.Grotto.desktop
-%{_datadir}/dbus-1/services/org.nostr.Grotto.service
-%{_datadir}/dbus-1/services/org.nostr.Signer.service
-%{_datadir}/glib-2.0/schemas/org.nostr.Grotto.gschema.xml
-%{_datadir}/icons/hicolor/*/apps/org.nostr.Grotto.png
-%{_metainfodir}/org.nostr.Grotto.metainfo.xml
-%{_userunitdir}/grotto-daemon.service
-%dir %{_datadir}/grotto
-%{_datadir}/grotto/org.nostr.Grotto-autostart.desktop
-%{_datadir}/icons/hicolor/scalable/apps/org.nostr.Grotto-symbolic.svg
-%dir %{_datadir}/doc/grotto
-%dir %{_datadir}/doc/grotto/examples
-%doc %{_datadir}/doc/grotto/examples/*.conf.example
 
 %changelog
 * Thu Dec 17 2026 Biz <chebizarro@protonmail.com> - 0.14.0-0.2.alpha2

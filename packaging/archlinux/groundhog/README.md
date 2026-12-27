@@ -1,17 +1,9 @@
-# Groundhog and Grotto for Arch Linux (x86_64 and aarch64)
+# Groundhog for Arch Linux (x86_64 and aarch64)
 
-`PKGBUILD` here builds two packages, `groundhog` and `grotto`, from the
-release source archive. Each Groundhog release (`groundhog-v*` tag,
-`.github/workflows/groundhog-release.yml`) ships them for both
-architectures:
-
-| Architecture | Built on | Files |
-|---|---|---|
-| x86_64 | `archlinux:latest` | `groundhog-<ver>-1-x86_64.pkg.tar.zst`, `grotto-<ver>-1-x86_64.pkg.tar.zst`, `grotto-panels-<panels-ver>-1-x86_64.pkg.tar.zst` |
-| aarch64 | Arch Linux ARM (`menci/archlinuxarm`, pinned by digest) on an arm64 runner | `groundhog-<ver>-1-aarch64.pkg.tar.zst`, `grotto-<ver>-1-aarch64.pkg.tar.zst`, `grotto-panels-<panels-ver>-1-aarch64.pkg.tar.zst` |
-
-`grotto` depends on `grotto-panels`, which the same job builds from
-`gnome/grotto-panels`.
+This PKGBUILD produces only the `groundhog` package. Groundhog releases
+publish `groundhog-<ver>-1-<arch>.pkg.tar.zst` for x86_64 (Arch Linux)
+and aarch64 (Arch Linux ARM). Install Grotto from its own release if
+you use a local signer.
 
 Both jobs run `scripts/ci/build-arch-package.sh`, which you can run by hand
 in either kind of container:
@@ -22,9 +14,7 @@ docker run --rm --platform linux/arm64 -v /tmp/gh:/w -v "$PWD/scripts/ci:/ci:ro"
   menci/archlinuxarm:base-devel sh /ci/build-arch-package.sh src/groundhog-0.0.0-local.tar.gz dist
 ```
 
-Install with `pacman -U groundhog-*.pkg.tar.zst grotto-*.pkg.tar.zst grotto-panels-*.pkg.tar.zst`
-(`grotto` and `grotto-panels` are only needed for local, Grotto-backed
-accounts), or let `scripts/install-groundhog.sh` download, verify and install
+Install with `pacman -U groundhog-*.pkg.tar.zst`, or let `scripts/install-groundhog.sh` download, verify and install
 the newest release (see [Installing](../../../gnome/groundhog/README.md#installing)).
 Run `pacman -Syu` first: the packages are built against current Arch
 (Linux ARM) libraries, and a partially upgraded root (new `gtk4`, old
@@ -33,10 +23,7 @@ Run `pacman -Syu` first: the packages are built against current Arch
 ## Arch Linux ARM on Android (Termux proot-distro, chroot)
 
 The aarch64 packages install and run in an Arch Linux ARM root on Android,
-e.g. `proot-distro install archlinux` in Termux, or a rooted chroot. Nothing
-in either package needs systemd: there are no install scriptlets, and the
-systemd user unit for `grotto-daemon` is shipped but optional. What such a
-root lacks, and what to do instead:
+e.g. `proot-distro install archlinux`. No systemd services are needed for Groundhog.
 
 - **No systemd user session, no session bus.** Start one yourself and run
   everything inside it:

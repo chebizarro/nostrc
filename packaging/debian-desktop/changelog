@@ -1,5 +1,6 @@
 groundhog-messenger (0.15.0~alpha1-1) unstable; urgency=medium
 
+  * Install Grotto separately for local-signer accounts.
   * Show durable private agent activity in direct conversations.
   * Store schema v17 requires a pre-upgrade backup to roll back to v16.
 
