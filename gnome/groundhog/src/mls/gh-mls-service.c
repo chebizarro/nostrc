@@ -137,6 +137,10 @@ struct _GhMlsGroup {
                               * subscribed / 4 eose, older events missing) */
   gint64 cursor;             /* everything before it was processed */
   gint64 newest;             /* newest accepted created_at this session (bounded) */
+  GCancellable *live_read;   /* current serialized receive, if any */
+  GQueue live_updates;       /* relay updates ordered after that receive */
+  gsize live_update_bytes;
+  gboolean live_overflow;
   GQueue backfill;           /* Stored: backfill of every relay, applied oldest first */
   GHashTable *backfill_ids;   /* ids retained by this buffer, beyond the scope seen window */
   guint backfill_seq;
@@ -2347,9 +2351,32 @@ ensure_group(GhMlsService *self, const MarmotGroupId *gid)
 
 /* ---- Reading kind 445 ---------------------------------------------------------------- */
 
+typedef struct {
+  GhRelayScope *scope;
+  GhRelayUpdate update;
+  gsize bytes;
+} MlsQueuedUpdate;
+
+static void
+mls_queued_update_free(gpointer data)
+{
+  MlsQueuedUpdate *queued = data;
+  gh_relay_scope_unref(queued->scope);
+  g_free((gchar *)queued->update.url);
+  g_free((gchar *)queued->update.event_json);
+  g_free((gchar *)queued->update.event_id);
+  g_free((gchar *)queued->update.detail);
+  g_free(queued);
+}
+
 static void
 group_unsubscribe(GhMlsGroup *group)
 {
+  if (group->live_read)
+    g_cancellable_cancel(group->live_read);
+  g_queue_clear_full(&group->live_updates, mls_queued_update_free);
+  group->live_update_bytes = 0;
+  group->live_overflow = FALSE;
   for (guint i = 0; i < group->scopes->len; i++)
     gh_relay_scope_cancel(g_ptr_array_index(group->scopes, i));
   g_ptr_array_set_size(group->scopes, 0);
@@ -3649,12 +3676,224 @@ earlier_relay_failed(GhMlsGroup *group, const gchar *url)
   g_idle_add(resubscribe_idle, g_object_ref(group));
 }
 
+static void on_group_update(GhRelayScope *, const GhRelayUpdate *, gpointer);
+static gboolean upgrade_permissive(void);
+
+typedef struct {
+  GWeakRef service;
+  GhMlsGroup *group;          /* owner context only */
+  GhRelayScope *scope;       /* owner context only */
+  GhConversationAdmission *admission;
+  gchar *id, *json, *url;
+  MarmotConfig config;
+  guint64 generation, epoch;
+  sqlite3_int64 changes;
+  gint64 created_at;
+  gboolean persisted;
+} MlsLiveRead;
+
+static void
+mls_live_read_free(gpointer data)
+{
+  MlsLiveRead *read = data;
+  g_weak_ref_clear(&read->service);
+  g_object_unref(read->group);
+  gh_relay_scope_unref(read->scope);
+  gh_conversation_admission_free(read->admission);
+  g_free(read->id);
+  g_free(read->json);
+  g_free(read->url);
+  g_free(read);
+}
+
+static gboolean
+write_live_mls_message(GhStore *store, gpointer data, GError **error)
+{
+  MlsLiveRead *read = data;
+  GhConversationAdmission *a = read->admission;
+  if (g_cancellable_set_error_if_cancelled(a->cancellable, error))
+    return FALSE;
+  MarmotStorage *storage = gh_store_marmot_new(store, error);
+  if (!storage)
+    return FALSE;
+  MarmotError (*prune)(void *, uint64_t, size_t *) = storage->prune_expired_snapshots;
+  storage->prune_expired_snapshots = NULL;
+  Marmot *engine = marmot_new_with_config(storage, &read->config);
+  storage->prune_expired_snapshots = prune;
+  if (!engine) {
+    marmot_storage_free(storage);
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Could not open MLS receive storage");
+    return FALSE;
+  }
+  MarmotGroupId gid = { 0 };
+  MarmotMessageOrder order = { 0 };
+  gboolean ok = TRUE;
+  /* Only a live application of the current epoch takes this path. Other
+   * outcomes still belong to the service's ordering/recovery machinery. */
+  MarmotError inspection = gid_from_hex(read->id, &gid)
+    ? marmot_inspect_message_order(engine, &gid, read->json, &order) : MARMOT_ERR_INVALID_ARG;
+  if (inspection == MARMOT_OK && order.epoch == read->epoch) {
+    if (!gh_store_begin(store, error)) {
+      ok = FALSE;
+    } else {
+      MarmotMessageResult result = { 0 };
+      MarmotError rc = marmot_process_message(engine, read->json, &result);
+      g_autoptr(GError) cause = rc == MARMOT_OK ? NULL : gh_store_marmot_take_error(storage);
+      if (rc == MARMOT_OK && result.type == MARMOT_RESULT_APPLICATION_MESSAGE &&
+          result.app_msg.epoch == read->epoch && !result.convergence.branch_recovered)
+        a->message = gh_message_new_from_mls(gh_store_get_account_pubkey(store), read->id,
+                                             result.app_msg.inner_event_json, NULL);
+      if (a->message && gh_message_get_kind(a->message) == GH_MESSAGE_MLS_KIND &&
+          g_strcmp0(gh_message_get_sender(a->message), result.app_msg.sender_pubkey_hex) == 0) {
+        read->persisted = TRUE;
+        gh_mls_imeta_describe(a->message, read->id, TRUE, result.app_msg.epoch);
+        gh_message_add_relay(a->message, read->url);
+        ok = gh_conversation_admission_classify(a, error) &&
+          gh_store_mls_admit_message(store, a->message, a->wrap_id, a->disposition, &a->commit, error) &&
+          !g_cancellable_set_error_if_cancelled(a->cancellable, error);
+      }
+      marmot_message_result_free(&result);
+      if (read->persisted && ok)
+        ok = gh_store_commit(store, error);
+      else
+        gh_store_rollback(store);
+      if (cause) {
+        g_propagate_error(error, g_steal_pointer(&cause));
+        ok = FALSE;
+      }
+    }
+  }
+  marmot_group_id_free(&gid);
+  marmot_free(engine);
+  return ok;
+}
+
+static void
+live_mls_published(GhMessage *message, const gchar *wrap, GhConversationAddResult added,
+                   const GError *error, gpointer data)
+{
+  (void)message;
+  (void)wrap;
+  MlsLiveRead *read = data;
+  GhMlsGroup *group = read->group;
+  g_autoptr(GhMlsService) self = g_weak_ref_get(&read->service);
+  if (error || added == GH_CONVERSATION_ADD_FAILED || added == GH_CONVERSATION_ADD_REJECTED ||
+      !self || self->disposed || self->generation != read->generation || group->live_overflow ||
+      !g_ptr_array_find(group->scopes, read->scope, NULL))
+    return;
+  gint64 bounded = MIN(read->created_at, now_s(self));
+  group->newest = MAX(group->newest, bounded);
+  if (group->read == GH_MLS_READ_LIVE && all_relays_answered(group))
+    save_cursor(group, bounded);
+}
+
+static void
+live_mls_read_done(gpointer data, const GError *error)
+{
+  MlsLiveRead *read = data;
+  GhMlsGroup *group = read->group;
+  g_autoptr(GhMlsService) self = g_weak_ref_get(&read->service);
+  gboolean current = self && !self->disposed && self->generation == read->generation &&
+    account_matches_model(self);
+  gboolean replay = FALSE;
+  if (current && !error && read->persisted && group->active && !group->leaving) {
+    GhConversationAdmission *a = read->admission;
+    g_autoptr(GError) validation = NULL;
+    if (!a->commit.hidden && read->changes != gh_store_get_change_count(self->store))
+      gh_store_revalidate_admission(self->store, GH_STORE_BACKEND_MLS, read->id,
+        gh_message_get_rumor_id(a->message), a->commit.seq, &a->commit.hidden,
+        &a->commit.unread, &validation);
+    gh_conversation_admission_done(a, validation);
+  } else if (current && g_ptr_array_find(group->scopes, read->scope, NULL)) {
+    if (!error && !read->persisted && !group->live_overflow)
+      process_event(group, read->json, read->url, FALSE, NULL);
+    else if (error) {
+      replay = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+      if (!replay)
+        g_message("Groundhog could not store an encrypted group message: %s", error->message);
+      group->live_overflow = TRUE; /* don't advance the ratchet past this failed receive */
+    }
+  }
+  g_clear_object(&group->live_read);
+  if (self && !self->disposed && group->live_overflow) {
+    if (replay)
+      group_subscribe(group); /* a policy revision invalidated this live transaction */
+    else {
+      group_unsubscribe(group);
+      group_set_read(group, GH_MLS_READ_DISCONNECTED);
+    }
+  }
+  while (self && !self->disposed && !group->live_read && !g_queue_is_empty(&group->live_updates)) {
+    MlsQueuedUpdate *queued = g_queue_pop_head(&group->live_updates);
+    group->live_update_bytes -= queued->bytes;
+    on_group_update(queued->scope, &queued->update, group);
+    mls_queued_update_free(queued);
+  }
+}
+
+static gboolean
+submit_live_mls_read(GhMlsGroup *group, GhRelayScope *scope, const GhRelayUpdate *update)
+{
+  GhMlsService *self = group->service;
+  if (!gh_store_has_worker(self->store) || !account_matches_model(self) || !group->active ||
+      group->leaving || group->refused_json || group->read != GH_MLS_READ_LIVE ||
+      update->backfill || update->stored || !update->event_id)
+    return FALSE;
+  NostrEvent *envelope = nostr_event_new();
+  if (!envelope || nostr_event_deserialize_compact(envelope, update->event_json, NULL) != 1) {
+    nostr_event_free(envelope);
+    return FALSE;
+  }
+  MlsLiveRead *read = g_new0(MlsLiveRead, 1);
+  read->created_at = nostr_event_get_created_at(envelope);
+  nostr_event_free(envelope);
+  g_weak_ref_init(&read->service, self);
+  read->group = g_object_ref(group);
+  read->scope = gh_relay_scope_ref(scope);
+  read->id = g_strdup(group->gid_hex);
+  read->json = g_strdup(update->event_json);
+  read->url = g_strdup(update->url);
+  read->generation = self->generation;
+  read->epoch = group->epoch;
+  read->changes = gh_store_get_change_count(self->store);
+  read->config = marmot_config_default();
+  read->config.allow_unproven_members = self->allow_unproven;
+  read->config.keep_first_add_permissive = upgrade_permissive();
+  read->admission = gh_conversation_admission_capture(self->conversations, TRUE);
+  read->admission->wrap_id = g_strdup(update->event_id);
+  read->admission->done = live_mls_published;
+  read->admission->data = read;
+  group->live_read = g_cancellable_new();
+  read->admission->cancellable = g_object_ref(group->live_read);
+  gh_store_submit(self->store, write_live_mls_message, live_mls_read_done, read, mls_live_read_free);
+  return TRUE;
+}
+
 static void
 on_group_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
 {
   GhMlsGroup *group = data;
-  if (!g_ptr_array_find(group->scopes, scope, NULL))
+  if (!g_ptr_array_find(group->scopes, scope, NULL) || group->live_overflow)
     return;
+  if (group->live_read) {
+    gsize bytes = sizeof(MlsQueuedUpdate) + (update->event_json ? strlen(update->event_json) : 0) +
+      (update->url ? strlen(update->url) : 0) + (update->event_id ? strlen(update->event_id) : 0) +
+      (update->detail ? strlen(update->detail) : 0);
+    gsize limit = group->service->max_backfill_bytes;
+    if (bytes > limit || group->live_update_bytes > limit - bytes) {
+      group->live_overflow = TRUE;
+      return;
+    }
+    MlsQueuedUpdate *queued = g_new(MlsQueuedUpdate, 1);
+    *queued = (MlsQueuedUpdate){ gh_relay_scope_ref(scope), *update, bytes };
+    queued->update.event_json = g_strdup(update->event_json);
+    queued->update.event_id = g_strdup(update->event_id);
+    queued->update.url = g_strdup(update->url);
+    queued->update.detail = g_strdup(update->detail);
+    group->live_update_bytes += bytes;
+    g_queue_push_tail(&group->live_updates, queued);
+    return;
+  }
   switch (update->notice) {
   case GH_RELAY_NOTICE_EVENT:
     /* A live event waits too while a backfill is pending: applied first it
@@ -3667,7 +3906,7 @@ on_group_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
       touch_backfilling(group, update->url);
     if (g_hash_table_size(group->backfilling) > 0 || !g_queue_is_empty(&group->backfill))
       keep_backfill(group, update);
-    else
+    else if (!submit_live_mls_read(group, scope, update))
       process_event(group, update->event_json, update->url, update->stored, NULL);
     break;
   case GH_RELAY_NOTICE_EOSE: {

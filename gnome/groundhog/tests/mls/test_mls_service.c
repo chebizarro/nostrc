@@ -259,6 +259,80 @@ change(App *app, OpWait *wait)
   (void)app;
 }
 
+static void
+mls_receive_worker_probe(sqlite3_context *ctx, int argc, sqlite3_value **argv)
+{
+  (void)argc;
+  (void)argv;
+  sqlite3_result_int(ctx, 1);
+}
+
+static gboolean
+install_mls_receive_probe(GhStore *store, gpointer data, GError **error)
+{
+  (void)data;
+  (void)error;
+  return sqlite3_create_function(gh_store_get_db(store), "test_mls_receive_on_worker", 0,
+                                  SQLITE_UTF8 | SQLITE_INNOCUOUS, NULL, mls_receive_worker_probe,
+                                  NULL, NULL) == SQLITE_OK;
+}
+
+static void
+mls_receive_probe_installed(gpointer data, const GError *error)
+{
+  g_assert_no_error(error);
+  *(gboolean *)data = TRUE;
+}
+
+static gboolean
+mls_receive_probe_ready(gpointer data)
+{
+  return *(gboolean *)data;
+}
+
+static void
+test_live_receive_worker(void)
+{
+  World w;
+  const guint keys[] = { ALICE, BOB };
+  world_up(&w, keys, G_N_ELEMENTS(keys));
+  App *alice = &w.apps[ALICE], *bob = &w.apps[BOB];
+  wait_key_packages(&w, keys, G_N_ELEMENTS(keys));
+  accept_contact(alice, BOB);
+  GhMlsGroup *ga = create_group(alice, "Worker receive", (const guint[]){ BOB }, 1);
+  g_autofree gchar *room = g_strdup(gh_mls_group_get_room_id(ga));
+  GhMlsGroup *gb = join(bob, ALICE);
+  wait_live(gb);
+
+  guint8 key[GH_STORE_KEY_SIZE];
+  app_store_key(bob, key);
+  g_autoptr(GBytes) bytes = g_bytes_new(key, sizeof key);
+  g_assert_true(gh_store_enable_worker(bob->store, bytes, NULL));
+  gboolean installed = FALSE;
+  gh_store_submit_metadata(bob->store, install_mls_receive_probe, mls_receive_probe_installed,
+                           &installed, NULL);
+  spin_until(mls_receive_probe_ready, &installed, "the worker SQL probe");
+  /* No SQL connection other than the worker can insert this message. */
+  g_assert_true(gh_store_exec(bob->store, "CREATE TRIGGER worker_receive BEFORE INSERT ON messages "
+    "WHEN NEW.body='worker MLS chat' BEGIN SELECT test_mls_receive_on_worker(); END", NULL));
+  send_text(alice, ga, "worker MLS chat");
+  wait_message(bob, room, "worker MLS chat");
+  g_assert_cmpstr(gh_message_get_sender(find_message(bob, room, "worker MLS chat")), ==, hex[ALICE]);
+
+  g_assert_true(gh_store_exec(bob->store, "CREATE TRIGGER fail_receive BEFORE INSERT ON messages "
+    "WHEN NEW.body='retry MLS chat' BEGIN SELECT RAISE(ABORT, 'test receive rollback'); END", NULL));
+  send_text(alice, ga, "retry MLS chat");
+  GroupWait failed = { gb, GH_MLS_READ_DISCONNECTED };
+  spin_until(read_is, &failed, "the failed MLS receive");
+  g_assert_null(find_message(bob, room, "retry MLS chat"));
+  g_assert_true(gh_store_exec(bob->store, "DROP TRIGGER fail_receive; DROP TRIGGER worker_receive", NULL));
+  app_restart(bob);
+  /* The old subscription did not consume this message's ratchet key or
+   * advance the cursor beyond it. The real relay can replay it after restart. */
+  wait_message(bob, room, "retry MLS chat");
+  world_down(&w);
+}
+
 /* The whole life of a group among three Groundhog accounts: invite, chat,
  * add, rename, remove, leave, restart. With the shipped producers they make
  * an adopted-profile group (nostrc-lf62: each has an adopted KeyPackage);
@@ -5878,6 +5952,7 @@ main(int argc, char **argv)
 #if GH_MLS_ADOPTED_KEY_PACKAGES
   g_test_add_func("/groundhog/mls-service/create-in-format", test_create_in_format);
 #endif
+  g_test_add_func("/groundhog/mls-service/worker-live-receive", test_live_receive_worker);
   g_test_add_func("/groundhog/mls-service/group-lifecycle", test_group_lifecycle);
   g_test_add_func("/groundhog/mls-service/group-lifecycle-legacy", test_group_lifecycle_legacy);
   g_test_add_func("/groundhog/mls-service/member-leaves", test_member_leaves);

@@ -7,6 +7,11 @@
 
 G_BEGIN_DECLS
 
+/* Durable admission on the caller's SQL connection, without model callbacks. */
+gboolean gh_store_mls_admit_message(GhStore *store, GhMessage *message, const gchar *wrap_id,
+                                    GhMessageDisposition disposition, GhConversationCommit *commit,
+                                    GError **error);
+
 /* Marks the inner ID withdrawn and removes its activity candidate, together
  * with the enclosing convergence transaction. */
 gboolean gh_store_mls_withdraw_message(GhStore *store, const gchar *group, const gchar *id,

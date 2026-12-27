@@ -251,19 +251,14 @@ delegate_has_rumor(gpointer data, const gchar *message_id)
 }
 
 /* T-admit of one decrypted group message (see the header). */
-static gboolean
-delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
-               GhMessageDisposition disposition, const GhMessagePolicyClassifier *classifier,
-               GhConversationCommit *commit, GError **error)
+gboolean
+gh_store_mls_admit_message(GhStore *store, GhMessage *message, const gchar *wrap_id,
+                           GhMessageDisposition disposition, GhConversationCommit *commit,
+                           GError **error)
 {
-  (void)classifier;
-  GhStoreMls *self = data;
-  if (!check_open(self, error))
-    return FALSE;
   if (!gh_message_is_mls(message) || gh_message_get_kind(message) == 1009 ||
-      g_strcmp0(gh_message_get_account(message), self->account) != 0)
+      g_strcmp0(gh_message_get_account(message), gh_store_get_account_pubkey(store)) != 0)
     return invalid(error, "Not an encrypted-group message of this account");
-  GhStore *store = self->store;
   const gboolean own = gh_message_is_self(message);
   const gchar *room_id = gh_message_get_room_id(message);
   guint64 epoch = 0;
@@ -323,6 +318,17 @@ delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
 fail:
   gh_store_rollback(store);
   return FALSE;
+}
+
+static gboolean
+delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
+               GhMessageDisposition disposition, const GhMessagePolicyClassifier *classifier,
+               GhConversationCommit *commit, GError **error)
+{
+  (void)classifier;
+  GhStoreMls *self = data;
+  return check_open(self, error) && gh_store_mls_admit_message(self->store, message, wrap_id,
+                                                             disposition, commit, error);
 }
 
 static gboolean

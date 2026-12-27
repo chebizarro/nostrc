@@ -542,12 +542,43 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
                          error);
 }
 
+GhConversationAdmission *
+gh_conversation_admission_capture(GhConversationStore *self, gboolean capture_policy)
+{
+  GhConversationAdmission *admission = g_new0(GhConversationAdmission, 1);
+  g_weak_ref_init(&admission->model, self);
+  admission->generation = self->binding_generation;
+  admission->disposition = GH_MESSAGE_INCLUDE;
+  admission->commit = (GhConversationCommit){ .unread = -1, .seq = -1 };
+#if GROUNDHOG_HAVE_MESSAGE_POLICY
+  if (self->policy && capture_policy)
+    admission->classifier = gh_message_policy_capture_classifier(self->policy);
+#else
+  (void)capture_policy;
+#endif
+  return admission;
+}
+
+gboolean
+gh_conversation_admission_classify(GhConversationAdmission *admission, GError **error)
+{
+#if GROUNDHOG_HAVE_MESSAGE_POLICY
+  if (admission->classifier)
+    return gh_message_policy_classifier_classify(admission->classifier, admission->message,
+                                                 &admission->disposition, error);
+#else
+  (void)admission;
+  (void)error;
+#endif
+  return TRUE;
+}
+
 void
 gh_conversation_admission_free(gpointer data)
 {
   GhConversationAdmission *admission = data;
   g_weak_ref_clear(&admission->model);
-  g_object_unref(admission->message);
+  g_clear_object(&admission->message);
   g_free(admission->wrap_id);
   g_clear_object(&admission->cancellable);
 #if GROUNDHOG_HAVE_MESSAGE_POLICY
@@ -593,22 +624,16 @@ gh_conversation_store_admit_inbound(GhConversationStore *self, GhMessage *messag
     GhMessageDisposition disposition;
     if (!gh_conversation_store_classify(self, message, &disposition, &error))
       goto finished;
-    GhConversationAdmission *admission = g_new0(GhConversationAdmission, 1);
-    g_weak_ref_init(&admission->model, self);
-    admission->generation = self->binding_generation;
+    GhConversationAdmission *admission = gh_conversation_admission_capture(self,
+      gh_message_is_buzz(message) && gh_message_is_signed(message));
     admission->message = g_object_ref(message);
     admission->wrap_id = g_strdup(wrap_id);
     admission->disposition = disposition;
-    admission->commit = (GhConversationCommit){ .unread = -1, .seq = -1 };
     admission->cancellable = cancellable ? g_object_ref(cancellable) : NULL;
     admission->can_publish = can_publish;
     admission->done = done;
     admission->data = data;
     admission->destroy = destroy;
-#if GROUNDHOG_HAVE_MESSAGE_POLICY
-    if (self->policy && gh_message_is_buzz(message) && gh_message_is_signed(message))
-      admission->classifier = gh_message_policy_capture_classifier(self->policy);
-#endif
     if (delegate->submit_admission(delegate_data, admission))
       return;
     admission->destroy = NULL;

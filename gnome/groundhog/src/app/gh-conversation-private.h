@@ -168,6 +168,11 @@ struct _GhConversationAdmission {
   gpointer data;
   GDestroyNotify destroy;
 };
+/* Capture on the model context; plaintext may not exist until a worker opens
+ * its envelope. Set message before classifying on the worker or publishing. */
+GhConversationAdmission *gh_conversation_admission_capture(GhConversationStore *self,
+                                                            gboolean capture_policy);
+gboolean gh_conversation_admission_classify(GhConversationAdmission *admission, GError **error);
 void gh_conversation_admission_done(gpointer data, const GError *error);
 void gh_conversation_admission_free(gpointer data);
 
