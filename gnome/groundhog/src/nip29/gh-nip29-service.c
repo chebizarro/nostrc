@@ -232,7 +232,8 @@ struct _GhNip29Service {
   GHashTable *by_key;          /* GhNip29GroupKey (the room's) -> room */
   GHashTable *by_room_id;      /* room id -> room */
   GHashTable *relays;          /* url -> Relay */
-  GHashTable *role_policies;   /* url -> GhNip29RolePolicy */
+  GHashTable *role_policies;   /* url -> GhNip29RolePolicy, set by the caller */
+  GHashTable *learned_policies; /* url -> GhNip29RolePolicy, from NIP-11 software */
 };
 
 enum {
@@ -1261,7 +1262,8 @@ on_relay_key(GObject *source, GAsyncResult *result, gpointer data)
   (void)source;
   g_autoptr(GError) error = NULL;
   GhNip29Service *self = call->service;
-  g_autofree gchar *key = gh_nip11_fetch_relay_key_finish(result, &error);
+  g_autoptr(GhNip11Document) document = gh_nip11_fetch_relay_key_document_finish(result, &error);
+  const gchar *key = document ? gh_nip11_document_get_self(document) : NULL;
   Relay *relay = g_cancellable_is_cancelled(call->cancellable)
                    ? NULL : g_hash_table_lookup(self->relays, call->url);
   if (relay && relay->key_fetch == call->cancellable) {
@@ -1274,6 +1276,14 @@ on_relay_key(GObject *source, GAsyncResult *result, gpointer data)
         g_ptr_array_add(rooms, g_object_ref(room));
     }
     if (lower && gh_nip29_is_hex64(lower)) {
+      /* Role capabilities from the same relay-served document, in place
+       * before the held group state (and the admins) reach the rooms. */
+      GhNip29RolePolicy *learned =
+        gh_nip29_role_policy_new_for_software(gh_nip11_document_get_software(document));
+      if (learned)
+        g_hash_table_replace(self->learned_policies, g_strdup(relay->url), learned);
+      else
+        g_hash_table_remove(self->learned_policies, relay->url);
       g_free(relay->key);
       relay->key = g_steal_pointer(&lower);
       relay->key_state = GH_NIP29_RELAY_KEY_PINNED;
@@ -4933,8 +4943,11 @@ gh_nip29_room_check_permission(GhNip29Room *self, nostr_permission_t permission)
   g_return_val_if_fail(GH_IS_NIP29_ROOM(self), GH_NIP29_AUTHZ_DENIED_INVALID);
   if (!self->group || !self->service)
     return GH_NIP29_AUTHZ_UNKNOWN_NO_ADMINS;
+  /* A caller's policy for the relay wins over one learnt from its NIP-11. */
   const GhNip29RolePolicy *policy = g_hash_table_lookup(self->service->role_policies,
                                                         room_relay(self));
+  if (!policy)
+    policy = g_hash_table_lookup(self->service->learned_policies, room_relay(self));
   return gh_nip29_group_check_permission(self->group, policy, self->service->account,
                                          permission);
 }
@@ -5144,6 +5157,7 @@ gh_nip29_service_finalize(GObject *object)
   g_hash_table_unref(self->by_key);
   g_hash_table_unref(self->by_room_id);
   g_hash_table_unref(self->role_policies);
+  g_hash_table_unref(self->learned_policies);
   g_ptr_array_unref(self->visible);
   g_ptr_array_unref(self->rooms);
   g_clear_pointer(&self->clock, gh_clock_unref);
@@ -5177,4 +5191,6 @@ gh_nip29_service_init(GhNip29Service *self)
   self->relays = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, relay_free);
   self->role_policies = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                               (GDestroyNotify)gh_nip29_role_policy_free);
+  self->learned_policies = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                                 (GDestroyNotify)gh_nip29_role_policy_free);
 }

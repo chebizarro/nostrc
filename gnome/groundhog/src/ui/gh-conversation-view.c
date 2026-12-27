@@ -1,4 +1,5 @@
 #include "gh-dialog-close.h"
+#include "gh-announce.h"
 #include "gh-timeline-merge.h"
 #include "gh-conversation-view.h"
 #include "gh-emoji.h"
@@ -1153,7 +1154,7 @@ announce(GhConversationView *self, const gchar *text, GtkAccessibleAnnouncementP
   if (!GTK_IS_WINDOW(root) || !gtk_window_is_active(GTK_WINDOW(root)) ||
       !gtk_widget_get_mapped(GTK_WIDGET(self)))
     return;
-  gtk_accessible_announce(GTK_ACCESSIBLE(self), text, priority);
+  gh_accessible_announce(GTK_ACCESSIBLE(self), text, priority);
   if ((guint)priority < G_N_ELEMENTS(self->announcements))
     self->announcements[priority]++;
   g_free(self->last_announcement);

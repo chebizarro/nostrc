@@ -1,4 +1,5 @@
 #include "gh-dialog-close.h"
+#include "gh-announce.h"
 #include "gh-group-info-dialog.h"
 #include "gh-picture-cache.h"
 
@@ -494,7 +495,7 @@ on_op_changed(GhNip29Outbox *outbox, GhNip29Op *op, gpointer data)
   }
   g_hash_table_remove(self->pending, op);
   toast(self, text);
-  gtk_accessible_announce(GTK_ACCESSIBLE(self), text, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+  gh_accessible_announce(GTK_ACCESSIBLE(self), text, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
   sync_admin(self);
 }
 
@@ -582,8 +583,8 @@ action_save_member(GtkWidget *widget, const gchar *name, GVariant *parameter)
       : _("That isn’t an npub. Paste the npub of the person to add.");
     gtk_label_set_text(self->add_error_label, message);
     gtk_widget_set_visible(GTK_WIDGET(self->add_error_label), TRUE);
-    gtk_accessible_announce(GTK_ACCESSIBLE(self), message,
-                            GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH);
+    gh_accessible_announce(GTK_ACCESSIBLE(self), message,
+                           GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH);
     return;
   }
   g_autoptr(GError) error = NULL;

@@ -4,7 +4,8 @@
  *  - NIP-11: a plain GET of the relay URL (no Upgrade) returns
  *    {"self": <relay key>, ...}; nip11_no_key leaves the key out,
  *    nip11_pubkey_only gives only "pubkey" (an administrator's key, here a
- *    member's), nip11_redirect answers 302 to another host instead.
+ *    member's), nip11_redirect answers 302 to another host instead;
+ *    nip11_software adds "software" (the relay implementation).
  *  - Groups: it signs 39000-39003 for each group with the relay key and
  *    replaces them (and pushes them to live subscriptions) on every change.
  *    partial_members makes the 39002 list the admins only (a subset).
@@ -142,6 +143,7 @@ typedef struct {
   const gchar *nip11_pubkey_only_key; /* that "pubkey" */
   gboolean nip11_redirect;
   gboolean nip11_huge;
+  const gchar *nip11_software; /* NIP-11 "software", if set (default documents only) */
   gboolean allow_create;    /* 9007 creates groups (G20b) */
   gboolean accept_lists;    /* replaceable lists 10000-19999 (nostrc-90jof) */
   gboolean hold_reqs;       /* REQs wait for nip29_release_reqs() */
@@ -1088,7 +1090,10 @@ nip29_nip11_answer(Nip29Relay *relay, SoupServerMessage *message)
     ? g_strdup_printf("{\"name\":\"nip29 test relay\",\"pubkey\":\"%s\","
                       "\"supported_nips\":[1,11,29,42]}", relay->nip11_pubkey_only_key)
     : g_strdup_printf("{\"name\":\"nip29 test relay\",\"self\":\"%s\",\"pubkey\":\"%s\","
-                      "\"supported_nips\":[1,11,29,42]}", relay->pk, relay->pk);
+                      "%s%s%s\"supported_nips\":[1,11,29,42]}", relay->pk, relay->pk,
+                      relay->nip11_software ? "\"software\":\"" : "",
+                      relay->nip11_software ? relay->nip11_software : "",
+                      relay->nip11_software ? "\"," : "");
   soup_server_message_set_status(message, SOUP_STATUS_OK, NULL);
   soup_server_message_set_response(message, "application/nostr+json", SOUP_MEMORY_COPY, body,
                                    strlen(body));

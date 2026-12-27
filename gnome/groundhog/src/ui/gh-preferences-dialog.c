@@ -1,4 +1,5 @@
 #include "gh-dialog-close.h"
+#include "gh-announce.h"
 #include "gh-preferences-dialog.h"
 #if GROUNDHOG_HAVE_NET_SESSION
 #include "gh-net-session.h"
@@ -407,8 +408,8 @@ entry_show_error(AdwEntryRow *entry, GtkLabel *error, const gchar *message)
   gtk_widget_add_css_class(GTK_WIDGET(entry), "error");
   gtk_accessible_update_property(GTK_ACCESSIBLE(entry), GTK_ACCESSIBLE_PROPERTY_DESCRIPTION,
                                  message, -1);
-  gtk_accessible_announce(GTK_ACCESSIBLE(entry), message,
-                          GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+  gh_accessible_announce(GTK_ACCESSIBLE(entry), message,
+                         GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
 }
 
 static void
@@ -1831,7 +1832,7 @@ diagnostics_status_changed(GhDiagnostics *diagnostics, gpointer data)
     g_free(self->last_toast);
     self->last_toast = g_strdup(message);
     adw_preferences_dialog_add_toast(ADW_PREFERENCES_DIALOG(self), adw_toast_new(message));
-    gtk_accessible_announce(GTK_ACCESSIBLE(self), message, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH);
+    gh_accessible_announce(GTK_ACCESSIBLE(self), message, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH);
   }
 }
 
@@ -1849,7 +1850,7 @@ on_clear_diagnostics_response(AdwAlertDialog *dialog, const gchar *response,
   g_free(self->last_toast);
   self->last_toast = g_strdup(message);
   adw_preferences_dialog_add_toast(ADW_PREFERENCES_DIALOG(self), adw_toast_new(message));
-  gtk_accessible_announce(GTK_ACCESSIBLE(self), message,
+  gh_accessible_announce(GTK_ACCESSIBLE(self), message,
       cleared ? GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM :
                 GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH);
 }
@@ -1918,8 +1919,8 @@ forget_done(GObject *source, GAsyncResult *result, gpointer data)
   g_free(self->last_toast);
   self->last_toast = g_strdup(message);
   adw_preferences_dialog_add_toast(ADW_PREFERENCES_DIALOG(self), adw_toast_new(message));
-  gtk_accessible_announce(GTK_ACCESSIBLE(self), message,
-                          done == GH_PREFERENCES_FORGET_FAILED
+  gh_accessible_announce(GTK_ACCESSIBLE(self), message,
+                         done == GH_PREFERENCES_FORGET_FAILED
                             ? GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH
                             : GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
 out:

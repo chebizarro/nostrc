@@ -39,11 +39,8 @@ static gchar *stack_npub[GH_TEST_KEYS];
 static G_GNUC_UNUSED gboolean
 stack_gtk_and_bus_up(GhTestBus *bus)
 {
-#ifdef __APPLE__
-  /* GTK 4.22's macOS accessibility backend has no announce: announcing to an
-   * active window calls a NULL function. Linux (AT-SPI) is unaffected. */
-  g_setenv("GTK_A11Y", "none", FALSE);
-#endif
+  /* No GTK_A11Y=none: on macOS GTK's fallback test AT context is in use,
+   * and gh-announce.h keeps Groundhog's announcements off it (.36.32). */
   if (!gtk_init_check())
     return FALSE;
   adw_init();

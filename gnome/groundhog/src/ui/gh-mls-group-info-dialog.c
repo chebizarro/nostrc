@@ -1,4 +1,5 @@
 #include "gh-dialog-close.h"
+#include "gh-announce.h"
 #include "gh-mls-group-info-dialog.h"
 #include "gh-picture-cache.h"
 #include "../app/gh-test-async-control.h"
@@ -968,8 +969,8 @@ on_picture_fetched(GObject *source, GAsyncResult *result, gpointer data)
   /* W25 review N4: said, not only shown. */
   if (picture && !self->disposing && !gtk_widget_in_destruction(GTK_WIDGET(self)) &&
       gtk_widget_get_mapped(GTK_WIDGET(self)))
-    gtk_accessible_announce(GTK_ACCESSIBLE(self), _("The group’s picture is shown"),
-                            GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+    gh_accessible_announce(GTK_ACCESSIBLE(self), _("The group’s picture is shown"),
+                           GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
   g_object_unref(self);
 }
 

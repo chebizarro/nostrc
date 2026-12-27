@@ -70,6 +70,8 @@ gboolean canary_scan_check_clean(CanaryScan *scan, const gchar *what);
 /* ---- log capture (PT-10) ------------------------------------------------------- */
 
 void canary_log_capture_install(void);
+/* Structured warnings are captured first, then passed to this writer. */
+void canary_log_capture_install_with_warning_writer(GLogWriterFunc warning_writer);
 /* Restores stdout and stderr (call before exit, so that a sanitizer's final
  * report reaches the real stderr). GLib messages are still kept. */
 void canary_log_capture_uninstall(void);

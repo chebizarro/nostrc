@@ -8,6 +8,8 @@
  * Groundhog process (account controller, relay lists, the cached contact
  * directory with the durable outbox, the conversation model, the NIP-17
  * inbox, store key custody, the encrypted account store and the notifier).
+ * Run with --gui on a graphical session for PT-1 with the real window,
+ * composer and Conversation Info dialog; the default remains display-free.
  * Only the edges are stand-ins:
  *  - relays are local libsoup NIP-01/NIP-42 relays (H2: wire-relay.h in
  *    store-and-serve mode) reached through the real gnostr transports, so
@@ -45,6 +47,19 @@
  * accepted and the reply received, so anything the script had caused to be
  * published would already be on the wire. */
 #define G_SETTINGS_ENABLE_BACKEND
+#ifdef GH_PRIVACY_GUI
+#include "gh-composer.h"
+#include "gh-conversation-info-dialog.h"
+#include "gh-conversation-list.h"
+#include "gh-conversation-view.h"
+#include "gh-expiry.h"
+#include "gh-send-ui.h"
+#include "nostrc-test-gdk-frame.h"
+void groundhog_register_resource(void);
+#endif
+
+static gboolean run_gui;
+
 #include <gio/gsettingsbackend.h>
 
 #include "canary-scan.h"
@@ -1596,6 +1611,86 @@ test_h7_scanner(void)
 
 /* ---- PT-1 no receipts, typing or presence ------------------------------------------- */
 
+#ifdef GH_PRIVACY_GUI
+static gboolean
+pt1_info_services(GhConversationInfoServices *out, gpointer data)
+{
+  *out = *(const GhConversationInfoServices *)data;
+  return TRUE;
+}
+
+static gboolean
+pt1_info_visible(gpointer data)
+{
+  return GH_IS_CONVERSATION_INFO_DIALOG(adw_application_window_get_visible_dialog(data));
+}
+
+static void
+pt1_interact_gui(App *app, GhConversation *with_alice, GhConversation *with_carol,
+                 const gchar *typed)
+{
+  GhStore *store = gh_account_store_get_store(app->store);
+  GhExpiryConfig expiry_config = { .store = store, .conversations = app_conversations(app) };
+  g_autoptr(GhExpiry) expiry = gh_expiry_new(&expiry_config);
+  GhWindow *window = gh_window_new(NULL);
+  GhSendUiConfig send = {
+    .accounts = app->accounts,
+    .conversations = app->model,
+    .account_store = app->store,
+    .inbox = app->inbox,
+    .settings = app->settings,
+  };
+  GhConversationInfoServices info = {
+    .model = app->model,
+    .conversations = app_conversations(app),
+    .store = store,
+    .expiry = expiry,
+    .notifier = app->notifier,
+  };
+  gh_conversation_list_attach(window, app->model, app->settings);
+  gh_send_ui_attach(window, &send);
+  gh_conversation_info_attach(window, pt1_info_services, &info, NULL);
+  gtk_window_set_default_size(GTK_WINDOW(window), 850, 460);
+  gtk_window_present(GTK_WINDOW(window));
+  gh_test_run_until_idle();
+
+  g_assert_true(gh_window_open_item(window, with_alice));
+  GhContentPage *content = gh_window_get_content(window);
+  GhConversationView *view = GH_CONVERSATION_VIEW(gh_content_page_get_view(content));
+  g_assert_true(gh_conversation_view_get_conversation(view) == with_alice);
+  g_autoptr(GhMessage) first = g_list_model_get_item(G_LIST_MODEL(with_alice), 0);
+  g_assert_nonnull(first);
+  g_assert_true(gh_conversation_view_scroll_to_message(view, gh_message_get_rumor_id(first)));
+  gh_conversation_view_scroll_to_latest(view);
+  GtkTextView *editor = gh_composer_get_text_view(gh_content_page_get_composer(content));
+  g_assert_true(gtk_text_view_get_editable(editor));
+  GtkTextBuffer *buffer = gtk_text_view_get_buffer(editor);
+  for (const gchar *c = typed; *c; c++) {
+    gtk_text_buffer_insert_at_cursor(buffer, c, 1);
+    gh_test_run_until_idle();
+  }
+  /* Navigation flushes the draft via the real composer wiring. */
+  g_assert_true(gh_window_open_item(window, with_carol));
+  g_assert_true(gh_window_open_item(window, with_alice));
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(window), "win.conversation-info", NULL));
+  gh_test_spin_until(pt1_info_visible, ADW_APPLICATION_WINDOW(window));
+  AdwDialog *dialog = adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window));
+  g_assert_true(gh_conversation_info_dialog_get_conversation(GH_CONVERSATION_INFO_DIALOG(dialog)) ==
+                with_alice);
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(dialog), "info.mute", "s", "always"));
+  AdwComboRow *timer = ADW_COMBO_ROW(gtk_widget_get_template_child(GTK_WIDGET(dialog),
+    GH_TYPE_CONVERSATION_INFO_DIALOG, "timer_row"));
+  g_assert_true(gtk_widget_get_sensitive(GTK_WIDGET(timer)));
+  adw_combo_row_set_selected(timer, 2);
+  gint64 seconds = -1;
+  g_assert_true(gh_expiry_get_timer(expiry, gh_conversation_get_room_id(with_alice),
+                                   &seconds, NULL));
+  g_assert_cmpint(seconds, ==, GH_EXPIRY_TIMER_WEEK);
+  adw_dialog_force_close(dialog);
+  gtk_window_destroy(GTK_WINDOW(window));
+}
+#endif
+
 /* Charter PT-1: receive 3 DMs, open the conversation, type 200 characters
  * without sending, switch conversations, read, mute; no EVENT on any
  * connection, only REQ/CLOSE (+AUTH on the account's own inbox). Pinning
@@ -1622,6 +1717,20 @@ run_pt1(World *w)
   spin_until(inbox_idle, &w->bob, "Bob's inbox going idle");
   gh_test_run_until_idle();
 
+  GhConversation *with_alice = gh_conversation_store_lookup(w->bob.model, alice_room);
+  GhConversation *with_carol = gh_conversation_store_lookup(w->bob.model, carol_room);
+  g_assert_nonnull(with_alice);
+  g_assert_nonnull(with_carol);
+  g_assert_cmpuint(gh_conversation_get_unread_count(with_alice), ==, unread_before + 3);
+  GhStoreConversations *store = app_conversations(&w->bob);
+
+  /* The sidebar is for accepted conversations. Keep the headless branch's
+   * request scenario; accept both conversations only for GUI setup. */
+  if (run_gui) {
+    gh_conversation_accept(with_alice);
+    gh_conversation_accept(with_carol);
+  }
+
   WireRelay *relays[N_WIRE];
   net_relays(net, relays);
   guint frames[N_WIRE], connections[N_WIRE];
@@ -1631,46 +1740,46 @@ run_pt1(World *w)
   }
   guint signer_calls = signer.calls;
 
-  GhConversation *with_alice = gh_conversation_store_lookup(w->bob.model, alice_room);
-  GhConversation *with_carol = gh_conversation_store_lookup(w->bob.model, carol_room);
-  g_assert_nonnull(with_alice);
-  g_assert_nonnull(with_carol);
-  g_assert_cmpuint(gh_conversation_get_unread_count(with_alice), ==, unread_before + 3);
-  GhStoreConversations *store = app_conversations(&w->bob);
-
-  /* Open the conversation (what the window glue does). */
-  gh_notifier_set_visible_conversation(w->bob.notifier, with_alice);
-  gh_conversation_mark_read(with_alice);
-  /* Type 200 characters without sending; every keystroke's draft is saved. */
   const gchar *draft_canary = world_canary(w, "pt1-draft", FALSE);
   g_autoptr(GString) source = g_string_new(draft_canary);
   while (source->len < 200)
     g_string_append(source, " and more words");
-  g_autoptr(GString) typed = g_string_new(NULL);
-  for (guint i = 0; i < 200; i++) {
-    g_string_append_c(typed, source->str[i]);
-    g_assert_true(gh_store_conversations_set_draft(store, alice_room, typed->str, &error));
+  g_autofree gchar *typed = g_strndup(source->str, 200);
+#ifdef GH_PRIVACY_GUI
+  if (run_gui)
+    pt1_interact_gui(&w->bob, with_alice, with_carol, typed);
+  else
+#endif
+  {
+    /* Open the conversation (what the window glue does). */
+    gh_notifier_set_visible_conversation(w->bob.notifier, with_alice);
+    gh_conversation_mark_read(with_alice);
+    for (guint i = 0; i < 200; i++) {
+      g_autofree gchar *prefix = g_strndup(typed, i + 1);
+      g_assert_true(gh_store_conversations_set_draft(store, alice_room, prefix, &error));
+      g_assert_no_error(error);
+      g_main_context_iteration(NULL, FALSE);
+    }
+    /* Switch conversations and back; read each. */
+    gh_notifier_set_visible_conversation(w->bob.notifier, with_carol);
+    gh_conversation_mark_read(with_carol);
+    gh_notifier_set_visible_conversation(w->bob.notifier, with_alice);
+    gh_conversation_mark_read(with_alice);
+    /* Mute (the conversation's mute action). */
+    g_assert_true(gh_store_conversations_set_muted_until(store, alice_room,
+                                                         GH_STORE_CONVERSATIONS_MUTED_ALWAYS,
+                                                         &error));
     g_assert_no_error(error);
-    g_main_context_iteration(NULL, FALSE);
+    gh_notifier_withdraw_conversation(w->bob.notifier, alice_room);
+    gh_notifier_set_visible_conversation(w->bob.notifier, NULL);
+    gh_test_run_until_idle();
   }
-  /* Switch conversations and back; read each. */
-  gh_notifier_set_visible_conversation(w->bob.notifier, with_carol);
-  gh_conversation_mark_read(with_carol);
-  gh_notifier_set_visible_conversation(w->bob.notifier, with_alice);
-  gh_conversation_mark_read(with_alice);
-  /* Mute (the conversation's mute action). */
-  g_assert_true(gh_store_conversations_set_muted_until(store, alice_room,
-                                                       GH_STORE_CONVERSATIONS_MUTED_ALWAYS,
-                                                       &error));
-  g_assert_no_error(error);
-  gh_notifier_withdraw_conversation(w->bob.notifier, alice_room);
-  gh_notifier_set_visible_conversation(w->bob.notifier, NULL);
   gh_test_run_until_idle();
 
   /* All of it stayed local: in Bob's encrypted store, nothing signed. */
   g_autofree gchar *draft = NULL;
   g_assert_true(gh_store_conversations_get_draft(store, alice_room, &draft, &error));
-  g_assert_cmpstr(draft, ==, typed->str);
+  g_assert_cmpstr(draft, ==, typed);
   GhStoreNotifyState state = { 0 };
   g_assert_true(gh_store_conversations_get_notify_state(store, alice_room, &state, &error));
   g_assert_cmpint(state.muted_until, ==, GH_STORE_CONVERSATIONS_MUTED_ALWAYS);
@@ -2276,6 +2385,13 @@ test_at5_attachments(void)
 int
 main(int argc, char **argv)
 {
+  if (argc > 1 && g_str_equal(argv[1], "--gui")) {
+    run_gui = TRUE;
+    for (int i = 1; i < argc; i++)
+      argv[i] = argv[i + 1];
+    argc--;
+  }
+
   /* Private XDG directories and TMPDIR before anything asks GLib for them
    * (GLib caches them), all below one root: what H7 scans. */
   const gchar *base = g_getenv("TMPDIR");
@@ -2299,7 +2415,12 @@ main(int argc, char **argv)
   g_setenv("GIO_USE_VFS", "local", TRUE);
   g_setenv("GIO_USE_NETWORK_MONITOR", "base", TRUE); /* online: the outbox runs */
   g_test_init(&argc, &argv, NULL);
-  canary_log_capture_install();
+#ifdef GH_PRIVACY_GUI
+  if (run_gui)
+    canary_log_capture_install_with_warning_writer(nostrc_test_gdk_frame_warning_writer());
+  else
+#endif
+    canary_log_capture_install();
 
   g_autofree gchar *uuid = g_uuid_string_random();
   run_id = g_strndup(uuid, 8);
@@ -2312,22 +2433,43 @@ main(int argc, char **argv)
     g_printerr("Groundhog privacy harness skipped: no dbus-daemon\n");
     goto out;
   }
-  gh_test_bus_up(&test_bus);
+  if (run_gui) {
+#ifdef GH_PRIVACY_GUI
+    if (!gtk_init_check()) {
+      g_printerr("Groundhog PT-1 GUI skipped: no graphical display\n");
+      goto out;
+    }
+    adw_init();
+    groundhog_register_resource();
+    g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
+    gh_test_bus_up_beside_gtk(&test_bus);
+#else
+    g_printerr("Groundhog PT-1 GUI unavailable in this build\n");
+    status = 1;
+    goto out;
+#endif
+  } else {
+    gh_test_bus_up(&test_bus);
+  }
   gh_test_signer_up(&test_bus, &signer);
   notifications = fake_gtk_notifications_new(nostrc_test_bus_connect(test_bus.bus));
-  nostrc_test_bus_add_func("/groundhog/privacy/h7-scanner", test_h7_scanner);
-  nostrc_test_bus_add_func("/groundhog/privacy/pt4-relay-minimization",
-                           test_pt4_relay_minimization);
-  nostrc_test_bus_add_func("/groundhog/privacy/pt4-room", test_pt4_room);
-  nostrc_test_bus_add_func("/groundhog/privacy/pt1-no-receipts", test_pt1_no_receipts);
-  nostrc_test_bus_add_func("/groundhog/privacy/pt2-no-remote-fetch", test_pt2_no_remote_fetch);
-  nostrc_test_bus_add_func("/groundhog/privacy/pt8-request-no-lookup",
-                           test_pt8_request_no_lookup);
-  nostrc_test_bus_add_func("/groundhog/privacy/no1-levels", test_no1_levels);
-  nostrc_test_bus_add_func("/groundhog/privacy/pt10-logs", test_pt10_logs);
-  nostrc_test_bus_add_func("/groundhog/privacy/at5-text-no-plaintext-on-disk",
-                           test_at5_no_plaintext_on_disk);
-  nostrc_test_bus_add_func("/groundhog/privacy/at5-attachments", test_at5_attachments);
+  if (run_gui) {
+    nostrc_test_bus_add_func("/groundhog/privacy/pt1-no-receipts-gui", test_pt1_no_receipts);
+  } else {
+    nostrc_test_bus_add_func("/groundhog/privacy/h7-scanner", test_h7_scanner);
+    nostrc_test_bus_add_func("/groundhog/privacy/pt4-relay-minimization",
+                             test_pt4_relay_minimization);
+    nostrc_test_bus_add_func("/groundhog/privacy/pt4-room", test_pt4_room);
+    nostrc_test_bus_add_func("/groundhog/privacy/pt1-no-receipts", test_pt1_no_receipts);
+    nostrc_test_bus_add_func("/groundhog/privacy/pt2-no-remote-fetch", test_pt2_no_remote_fetch);
+    nostrc_test_bus_add_func("/groundhog/privacy/pt8-request-no-lookup",
+                             test_pt8_request_no_lookup);
+    nostrc_test_bus_add_func("/groundhog/privacy/no1-levels", test_no1_levels);
+    nostrc_test_bus_add_func("/groundhog/privacy/pt10-logs", test_pt10_logs);
+    nostrc_test_bus_add_func("/groundhog/privacy/at5-text-no-plaintext-on-disk",
+                             test_at5_no_plaintext_on_disk);
+    nostrc_test_bus_add_func("/groundhog/privacy/at5-attachments", test_at5_attachments);
+  }
   status = g_test_run();
   fake_gtk_notifications_free(notifications);
   gh_test_signer_down(&test_bus, &signer);

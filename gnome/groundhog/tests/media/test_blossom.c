@@ -8,6 +8,7 @@
 #include "gh-message.h"
 #include "gh-store-media.h"
 #include "blossom-fixture.h"
+#include "nostr-share-kind15-fixture.h"
 #include "gh-attachments.h"
 #include "gh-social-lists.h"
 #include "canary-scan.h"
@@ -592,6 +593,53 @@ test_at1_round_trip(void)
   result_clear(&r);
   gh_store_checkpoint(f.store, NULL);
   assert_no_plaintext("AT-1/AT-5");
+  fixture_down(&f);
+}
+
+static GBytes *
+fixture_bytes(const gchar *b64)
+{
+  gsize n;
+  guchar *bytes = g_base64_decode(b64, &n);
+  return g_bytes_new_take(bytes, n);
+}
+
+/* Receive a real nostr-share upload: parse the original rumor, download its
+ * ciphertext over HTTP, verify the advertised hashes, and open the file. */
+static void
+test_nostr_share_kind15(void)
+{
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNip17File) file = gh_nip17_file_from_rumor(nostr_share_rumor, &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(file);
+  g_autoptr(GBytes) ciphertext = fixture_bytes(nostr_share_cipher_b64);
+  g_autoptr(GBytes) expected = fixture_bytes(nostr_share_plain_b64);
+  g_autofree gchar *cipher_hash = sha256_hex(ciphertext);
+  g_autofree gchar *plain_hash = sha256_hex(expected);
+  g_assert_cmpstr(file->x, ==, cipher_hash);
+  g_assert_cmpstr(file->ox, ==, plain_hash);
+  g_assert_cmpuint(file->size, ==, g_bytes_get_size(ciphertext));
+  g_assert_cmpstr(file->file_type, ==, "image/jpeg");
+  g_assert_cmpuint(file->nonce_size, ==, 12);
+
+  Fixture f;
+  fixture_up(&f, "none");
+  blossom_fixture_put_blob(f.blossom, file->x, ciphertext);
+  /* Retain everything from the rumor except the expired loopback port. */
+  g_free(file->url);
+  file->url = g_strdup_printf("%s/%s", blossom_fixture_url(f.blossom), file->x);
+  for (guint i = 0; i < 2; i++) {
+    Result r = { 0 };
+    download(&f, NULL, file, &r, NULL);
+    g_assert_no_error(r.error);
+    g_assert_nonnull(r.bytes);
+    g_assert_true(g_bytes_equal(r.bytes, expected));
+    result_clear(&r);
+    /* Also accept clients whose advertised size excludes the GCM tag. */
+    file->size = g_bytes_get_size(expected);
+  }
+  g_assert_cmpuint(blossom_fixture_count(f.blossom, "GET"), ==, 2);
   fixture_down(&f);
 }
 
@@ -1370,6 +1418,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/blossom/strict-encrypted-upload", test_strict_encrypted_upload);
   g_test_add_func("/groundhog/blossom/media-only-sniffs-body", test_media_only_sniffs_body);
   g_test_add_func("/groundhog/blossom/at1-round-trip", test_at1_round_trip);
+  g_test_add_func("/groundhog/blossom/nostr-share-kind15", test_nostr_share_kind15);
   g_test_add_func("/groundhog/blossom/at2-tampered-download", test_at2_tampered_download);
   g_test_add_func("/groundhog/blossom/at3-size-cap", test_at3_size_cap);
   g_test_add_func("/groundhog/blossom/at6-upload-auth-key", test_at6_upload_auth_key);

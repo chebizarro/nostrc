@@ -87,6 +87,15 @@ nostrc_test_gdk_frame_writer(GLogLevelFlags level, const GLogField *fields, gsiz
   return g_log_writer_default(level, fields, n_fields, data);
 }
 
+/* For harnesses with their own structured log capture: use this returned
+ * writer for warnings rather than installing a second GLib writer. */
+static GLogWriterFunc
+nostrc_test_gdk_frame_warning_writer(void)
+{
+  g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+  return nostrc_test_gdk_frame_writer;
+}
+
 /* Call once after g_test_init(). Safe to call more than once (idempotent). */
 static G_GNUC_UNUSED void
 nostrc_test_tolerate_gdk_frame_warning(void)
@@ -95,8 +104,7 @@ nostrc_test_tolerate_gdk_frame_warning(void)
   if (g_once_init_enter(&installed)) {
     /* Remove WARNING from always-fatal; keep CRITICAL and ERROR. The writer
      * above re-enforces fatal-warnings for every warning except the one. */
-    g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
-    g_log_set_writer_func(nostrc_test_gdk_frame_writer, NULL, NULL);
+    g_log_set_writer_func(nostrc_test_gdk_frame_warning_writer(), NULL, NULL);
     g_once_init_leave(&installed, 1);
   }
 }

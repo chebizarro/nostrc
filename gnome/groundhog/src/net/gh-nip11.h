@@ -104,6 +104,10 @@ void gh_nip11_fetch_document_async(GhNetHttp *http, const gchar *relay_url,
                                   GCancellable *cancellable, GAsyncReadyCallback callback,
                                   gpointer user_data);
 GhNip11Document *gh_nip11_fetch_document_finish(GAsyncResult *result, GError **error);
+/* gh_nip11_fetch_relay_key_async()'s result as the whole document, whose
+ * "self" is the key (the same errors, including GH_NIP11_ERROR_NO_KEY). */
+GhNip11Document *gh_nip11_fetch_relay_key_document_finish(GAsyncResult *result,
+                                                          GError **error);
 
 G_END_DECLS
 #endif

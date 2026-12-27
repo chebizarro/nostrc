@@ -268,9 +268,15 @@ on_document(GObject *source, GAsyncResult *result, gpointer data)
     if (doc)
       g_task_return_pointer(task, doc, (GDestroyNotify)gh_nip11_document_free);
   } else {
-    gchar *key = gh_nip11_parse_relay_key(length ? document : "", length, &error);
-    if (key)
-      g_task_return_pointer(task, key, g_free);
+    /* The key fetch keeps the whole document; only one with a key succeeds. */
+    GhNip11Document *doc = gh_nip11_parse_document(length ? document : "", length, &error);
+    if (doc && !doc->self) {
+      gh_nip11_document_free(g_steal_pointer(&doc));
+      g_set_error_literal(&error, GH_NIP11_ERROR, GH_NIP11_ERROR_NO_KEY,
+                          "The relay does not publish its key (NIP-11 self)");
+    }
+    if (doc)
+      g_task_return_pointer(task, doc, (GDestroyNotify)gh_nip11_document_free);
   }
   if (error)
     g_task_return_error(task, error);
@@ -321,10 +327,17 @@ gh_nip11_fetch_document_finish(GAsyncResult *result, GError **error)
   return g_task_propagate_pointer(G_TASK(result), error);
 }
 
-gchar *
-gh_nip11_fetch_relay_key_finish(GAsyncResult *result, GError **error)
+GhNip11Document *
+gh_nip11_fetch_relay_key_document_finish(GAsyncResult *result, GError **error)
 {
   g_return_val_if_fail(g_task_is_valid(result, NULL), NULL);
   g_return_val_if_fail(g_async_result_is_tagged(result, gh_nip11_fetch_relay_key_async), NULL);
   return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+gchar *
+gh_nip11_fetch_relay_key_finish(GAsyncResult *result, GError **error)
+{
+  g_autoptr(GhNip11Document) doc = gh_nip11_fetch_relay_key_document_finish(result, error);
+  return doc ? g_steal_pointer(&doc->self) : NULL;
 }

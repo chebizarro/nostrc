@@ -449,6 +449,7 @@
       "supported.groundhog.preferences.display",
       "supported.groundhog.privacy.e2e",
       "supported.groundhog.privacy.mls",
+      "supported.groundhog.privacy.pt1.display",
       "supported.groundhog.privacy.summary",
       "supported.groundhog.profile.guard",
       "supported.groundhog.public.note.post",

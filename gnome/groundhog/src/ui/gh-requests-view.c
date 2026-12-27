@@ -1,4 +1,5 @@
 #include "gh-dialog-close.h"
+#include "gh-announce.h"
 #include "gh-requests-view.h"
 
 #include "gh-display-name.h"
@@ -51,7 +52,7 @@ static void confirmation_dismiss(GhRequestsView *self);
 static void
 tell(GhRequestsView *self, const gchar *text, GtkAccessibleAnnouncementPriority priority)
 {
-  gtk_accessible_announce(GTK_ACCESSIBLE(self), text, priority);
+  gh_accessible_announce(GTK_ACCESSIBLE(self), text, priority);
   GtkWidget *overlay = gtk_widget_get_ancestor(GTK_WIDGET(self), ADW_TYPE_TOAST_OVERLAY);
   if (overlay)
     adw_toast_overlay_add_toast(ADW_TOAST_OVERLAY(overlay), adw_toast_new(text));

@@ -49,18 +49,39 @@ pair_done(GObject *source, GAsyncResult *result, gpointer data)
   out->done = TRUE;
 }
 
-static void
-spin_until(gboolean (*predicate)(gpointer), gpointer data, guint seconds, const gchar *what)
+static gboolean
+wait_until(gboolean (*predicate)(gpointer), gpointer data, guint seconds)
 {
-  gint64 deadline = g_get_monotonic_time() + (gint64)seconds * G_USEC_PER_SEC;
-  while (!predicate(data) && g_get_monotonic_time() < deadline)
-    g_main_context_iteration(NULL, FALSE);
-  if (!predicate(data))
-    g_error("timed out waiting for %s", what);
+  WaitState wait = {0};
+  guint deadline = g_timeout_add(seconds * 1000, expire, &wait);
+  while (!predicate(data) && !wait.timed_out)
+    g_main_context_iteration(NULL, TRUE);
+  if (!wait.timed_out)
+    g_source_remove(deadline);
+  return predicate(data);
+}
+
+static void
+stop_signer(GSubprocess *signer)
+{
+  g_subprocess_force_exit(signer);
+  g_subprocess_wait(signer, NULL, NULL);
+}
+
+static void
+await(gboolean (*predicate)(gpointer), gpointer data, guint seconds,
+      const gchar *what, GSubprocess *signer)
+{
+  if (wait_until(predicate, data, seconds))
+    return;
+  stop_signer(signer);
+  g_error("timed out waiting for %s", what);
 }
 
 static gboolean result_done(gpointer data) { return ((Result *)data)->done; }
 static gboolean relay_has_req(gpointer data) { return ((WireRelay *)data)->reqs > 0; }
+static gboolean relay_closed_fallback(gpointer data) { return ((WireRelay *)data)->closed_sockets == 1; }
+static gboolean session_ready(gpointer data) { return gh_nip46_session_is_ready(data); }
 
 static void
 remove_tree(const gchar *path)
@@ -189,23 +210,34 @@ test_bulk_decrypt(gconstpointer nak)
   g_subprocess_launcher_setenv(launcher, "HO" "ME", home, TRUE);
   g_subprocess_launcher_unsetenv(launcher, "XDG_CONFIG_" "HO" "ME");
   g_autoptr(GError) error = NULL;
-  GSubprocess *signer = g_subprocess_launcher_spawn(launcher, &error, nak, "bunker",
+  g_autoptr(GSubprocess) signer = g_subprocess_launcher_spawn(launcher, &error, nak, "bunker",
     "--sec", ACCOUNT_SECRET, "--authorized-secrets", "groundhogpairing",
     signer_relay.url, NULL);
   g_assert_no_error(error);
-  spin_until(relay_has_req, &signer_relay, 10, "nak bunker REQ");
+  await(relay_has_req, &signer_relay, 10, "nak bunker REQ", signer);
   g_autofree gchar *escaped = g_uri_escape_string(signer_relay.url, NULL, FALSE);
   g_autofree gchar *uri = g_strdup_printf("bunker://%s?relay=%s&secret=groundhogpairing",
                                           account_pub, escaped);
   g_autoptr(GhNip46Session) session = gh_nip46_session_new_bunker(uri, NULL, NULL,
     NULL, NULL, NULL, &error);
   g_assert_no_error(error);
+  gh_nip46_session_start(session);
+  await(session_ready, session, 10, "signer response subscription EOSE", signer);
+  /* The first pairing request may use a short-lived publish fallback.
+   * Force that path with an explicit OK false, not a race against EOSE. */
+  signer_relay.nack_events = 1;
+  signer_relay.nack_message = "error: use a separate publish connection";
   Result paired = { 0 };
   gh_nip46_session_pair_async(session, NULL, pair_done, &paired);
-  spin_until(result_done, &paired, 20, "pairing");
+  await(result_done, &paired, 20, "pairing", signer);
+  if (paired.error)
+    stop_signer(signer);
   g_assert_no_error(paired.error);
   g_assert_cmpstr(paired.text, ==, account_pub);
   g_free(paired.text);
+  await(relay_closed_fallback, &signer_relay, 10, "pairing publish socket closing", signer);
+  guint nacked = signer_relay.nacked;
+  guint live_before = signer_relay.connections->len - signer_relay.closed_sockets;
 
   /* The app's account stack. */
   g_autoptr(GSettings) settings = g_settings_new("org.nostr.Groundhog");
@@ -216,7 +248,7 @@ test_bulk_decrypt(gconstpointer nak)
   g_settings_set_int(settings, "backend-migration-version", 1);
   GhAccountController *accounts = gh_account_controller_new_full(settings, NULL,
                                                                  no_identities, NULL);
-  spin_until(listed, accounts, 10, "account listing");
+  await(listed, accounts, 10, "account listing", signer);
   guint8 raw[32];
   g_assert_true(nostr_hex2bin(raw, account_pub, sizeof raw));
   gchar *npub = NULL;
@@ -235,7 +267,10 @@ test_bulk_decrypt(gconstpointer nak)
   gchar *state_dir = g_dir_make_tmp("groundhog-nip46-inbox-XXXXXX", NULL);
   GhDmInbox *inbox = gh_dm_inbox_new(accounts, relays, store, state_dir, NULL, NULL, NULL);
   Admitted want = { inbox, wraps };
-  spin_until(all_admitted, &want, 600, "every wrap unwrapped");
+  /* REQ/EOSE drives backfill, but EOSE only ends delivery, not the async
+   * signer calls. Wake for their completions and require all verdicts.
+   * Keep the failure bound inside the 300 s CTest watchdog so we can reap nak. */
+  gboolean finished = wait_until(all_admitted, &want, 240);
   gdouble seconds = (g_get_monotonic_time() - started) / (gdouble)G_USEC_PER_SEC;
   GhDmInboxCounters counters;
   gh_dm_inbox_get_counters(inbox, &counters);
@@ -244,12 +279,6 @@ test_bulk_decrypt(gconstpointer nak)
              "signer relay connections opened: %u; admitted %u rejected %u deferred %u\n",
              wraps, 2 * wraps, seconds, wraps / seconds, connections,
              counters.admitted, counters.rejected, counters.deferred);
-  g_assert_cmpuint(counters.admitted, ==, wraps);
-  /* The session's one connection carried every request: nothing new was
-   * dialled for them (the adopted session was already connected). */
-  g_assert_cmpuint(connections, ==, 0);
-  g_assert_cmpuint(signer_relay.connections->len, ==, 2); /* nak's and the session's */
-
   g_object_run_dispose(G_OBJECT(inbox));
   g_object_unref(inbox);
   g_object_run_dispose(G_OBJECT(relays));
@@ -259,15 +288,21 @@ test_bulk_decrypt(gconstpointer nak)
   g_object_unref(accounts);
   gh_nip46_session_cancel(session);
   free(npub);
-  g_subprocess_force_exit(signer);
-  g_subprocess_wait(signer, NULL, NULL);
-  g_object_unref(signer);
+  stop_signer(signer);
   remove_tree(home);
   g_free(home);
   remove_tree(state_dir);
   g_free(state_dir);
   relay_clear(&inbox_relay);
   relay_clear(&signer_relay);
+
+  g_assert_true(finished);
+  g_assert_cmpuint(counters.admitted, ==, wraps);
+  g_assert_cmpuint(nacked, ==, 1);
+  g_assert_cmpuint(live_before, ==, 2); /* nak and the response subscription */
+  /* No new connections for the bulk requests; the historical pairing
+   * fallback was already closed before the inbox was started. */
+  g_assert_cmpuint(connections, ==, 0);
 }
 
 int

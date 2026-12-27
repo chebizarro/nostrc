@@ -12,6 +12,7 @@
 #include "ns-share.h"
 
 #include "np-fake-session-relay.h"
+#include "groundhog-kind15-fixture.h"
 
 #include <nostr/nip44/nip44.h>
 #include <nostr/nip59/nip59.h>
@@ -1591,6 +1592,72 @@ test_config_text_defaults(void)
     g_unsetenv("NOSTR_SHARE_CONFIG");
 }
 
+static gboolean
+hex_to_bytes(const gchar *hex, guint8 *out, gsize len)
+{
+  if (!hex || strlen(hex) != len * 2)
+    return FALSE;
+  for (gsize i = 0; i < len; i++) {
+    gint hi = g_ascii_xdigit_value(hex[2 * i]), lo = g_ascii_xdigit_value(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0)
+      return FALSE;
+    out[i] = (guint8)(hi << 4 | lo);
+  }
+  return TRUE;
+}
+
+static const gchar *
+rumor_tag(JsonArray *tags, const gchar *name)
+{
+  for (guint i = 0; i < json_array_get_length(tags); i++) {
+    JsonArray *tag = json_array_get_array_element(tags, i);
+    if (json_array_get_length(tag) >= 2 &&
+        g_strcmp0(json_array_get_string_element(tag, 0), name) == 0)
+      return json_array_get_string_element(tag, 1);
+  }
+  return NULL;
+}
+
+/* nostrc-532h, the reverse of Groundhog's nostr-share fixture: a real
+ * Groundhog kind-15 upload opens with nostr-share's own tag reading and
+ * AES-256-GCM, with x, ox and the ciphertext size as advertised. */
+static void
+test_private_open_groundhog_upload(void)
+{
+  g_autoptr(JsonParser) parser = json_parser_new();
+  g_autoptr(GError) err = NULL;
+  g_assert_true(json_parser_load_from_data(parser, groundhog_rumor, -1, &err));
+  g_assert_no_error(err);
+  JsonObject *rumor = json_node_get_object(json_parser_get_root(parser));
+  g_assert_cmpint(json_object_get_int_member(rumor, "kind"), ==, NS_KIND_PRIVATE_FILE);
+  JsonArray *tags = json_object_get_array_member(rumor, "tags");
+  g_assert_cmpstr(rumor_tag(tags, "encryption-algorithm"), ==, "aes-gcm");
+  g_assert_cmpstr(rumor_tag(tags, "file-type"), ==, "image/jpeg");
+
+  gsize n = 0;
+  g_autofree guchar *cipher = g_base64_decode(groundhog_cipher_b64, &n);
+  g_autoptr(GBytes) sealed = g_bytes_new(cipher, n);
+  gsize plain_len = 0;
+  g_autofree guchar *plain = g_base64_decode(groundhog_plain_b64, &plain_len);
+  /* The blob the rumor names is the one served (x), and `size` is its length. */
+  g_autofree gchar *x = ns_sha256_hex(cipher, n);
+  g_assert_cmpstr(rumor_tag(tags, "x"), ==, x);
+  g_autofree gchar *size = g_strdup_printf("%" G_GSIZE_FORMAT, n);
+  g_assert_cmpstr(rumor_tag(tags, "size"), ==, size);
+  g_assert_true(g_str_has_suffix(json_object_get_string_member(rumor, "content"), x));
+
+  NsFileKey key;
+  g_assert_true(hex_to_bytes(rumor_tag(tags, "decryption-key"), key.key, sizeof key.key));
+  g_assert_true(hex_to_bytes(rumor_tag(tags, "decryption-nonce"), key.nonce, sizeof key.nonce));
+  g_autoptr(GBytes) opened = ns_private_decrypt_file(sealed, &key, &err);
+  ns_file_key_clear(&key);
+  g_assert_no_error(err);
+  g_assert_nonnull(opened);
+  g_assert_cmpmem(g_bytes_get_data(opened, NULL), g_bytes_get_size(opened), plain, plain_len);
+  g_autofree gchar *ox = ns_sha256_hex(g_bytes_get_data(opened, NULL), g_bytes_get_size(opened));
+  g_assert_cmpstr(rumor_tag(tags, "ox"), ==, ox);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1652,6 +1719,8 @@ main(int argc, char **argv)
   g_test_add_func("/nostr-share/private/file", test_private_file);
   g_test_add_func("/nostr-share/private/via-session-relay", test_private_via_session_relay);
   g_test_add_func("/nostr-share/private/upload-unlinked", test_private_upload_unlinked);
+  g_test_add_func("/nostr-share/private/open-groundhog-upload",
+                  test_private_open_groundhog_upload);
   g_test_add_func("/nostr-share/private/relay-policy", test_private_relay_policy);
   g_test_add_func("/nostr-share/private/after-public-upload", test_private_after_public_upload);
   int rc = g_test_run();

@@ -383,6 +383,24 @@ test_newest_wins_and_tie_break(void)
 
 /* ---- Queries ------------------------------------------------------------- */
 
+/* nostrc-i1sk: only software whose roles are fixed in code has a policy. */
+static void
+test_role_policy_for_software(void)
+{
+  const gchar *known[] = { "groups_relay", "https://github.com/verse-pbc/groups_relay",
+                           " https://github.com/verse-pbc/groups_relay.git/ " };
+  for (gsize i = 0; i < G_N_ELEMENTS(known); i++) {
+    g_autoptr(GhNip29RolePolicy) policy = gh_nip29_role_policy_new_for_software(known[i]);
+    g_assert_nonnull(policy);
+  }
+  const gchar *unknown[] = { "https://github.com/fiatjaf/khatru", "relay29",
+                             "https://github.com/fiatjaf/relay29", "groups_relay_fork", "",
+                             "/", "https://example.com/not/groups_relay/x" };
+  for (gsize i = 0; i < G_N_ELEMENTS(unknown); i++)
+    g_assert_null(gh_nip29_role_policy_new_for_software(unknown[i]));
+  g_assert_null(gh_nip29_role_policy_new_for_software(NULL));
+}
+
 static void
 test_admin_authorization(void)
 {
@@ -956,6 +974,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/nip29/admission-rejections", test_rejects_unverified_snapshots);
   g_test_add_func("/groundhog/nip29/newest-wins-tie-break", test_newest_wins_and_tie_break);
   g_test_add_func("/groundhog/nip29/authorization", test_admin_authorization);
+  g_test_add_func("/groundhog/nip29/role-policy-for-software", test_role_policy_for_software);
   g_test_add_func("/groundhog/nip29/members-partial", test_member_snapshot_is_partial);
   g_test_add_func("/groundhog/nip29/metadata-flags", test_metadata_flags);
   g_test_add_func("/groundhog/nip29/previous", test_previous_selection);

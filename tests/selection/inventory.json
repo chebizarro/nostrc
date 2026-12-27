@@ -12769,6 +12769,68 @@
       ],
       "build_dependency_reason": "Shared compile/link prerequisites only. Runtime uses abstract GhSigner/GhAuthPolicy (or no signer); NIP55L behavior is exercised by the enrolled signer adapter/auth checks, not MLS/NIP29/voice or generic GTK suites."
     },
+    "supported.groundhog.privacy.pt1.display": {
+      "nodes": [
+        "execution.grotto",
+        "execution.groundhog",
+        "gnostr",
+        "gnostr.schema_inputs",
+        "groundhog.account_relays",
+        "groundhog.gresource_inputs",
+        "groundhog.group_ui",
+        "groundhog.media",
+        "groundhog.resources",
+        "groundhog.schema_inputs",
+        "groundhog.unclassified",
+        "libmarmot",
+        "nip17",
+        "nip55l",
+        "nip55l.dbus_contract",
+        "nip59",
+        "relayd",
+        "relayd.async_storage_api",
+        "shared.tests",
+        "testing.common_inputs",
+        "testing.framework"
+      ],
+      "profiles": [
+        "grotto.linux",
+        "groundhog.linux",
+        "groundhog.mdk011",
+        "groundhog.mdk08"
+      ],
+      "kind": "ctest",
+      "cost": "ordinary",
+      "requirement": "blocking",
+      "expected_outcome": "pass",
+      "ctest_tests": {
+        "groundhog.linux": [
+          "groundhog-privacy-pt1-gui"
+        ],
+        "grotto.linux": [
+          "groundhog-privacy-pt1-gui"
+        ],
+        "groundhog.mdk08": [
+          "groundhog-privacy-pt1-gui"
+        ],
+        "groundhog.mdk011": [
+          "groundhog-privacy-pt1-gui"
+        ]
+      },
+      "build_targets": [
+        "groundhog-test-schemas",
+        "test-groundhog-privacy-e2e"
+      ],
+      "runtime_inputs": [],
+      "requires": [
+        "display"
+      ],
+      "build_only_nodes": [
+        "nip55l",
+        "nip55l.dbus_contract"
+      ],
+      "build_dependency_reason": "Shared compile/link prerequisites only. Runtime uses abstract GhSigner/GhAuthPolicy (or no signer); NIP55L behavior is exercised by the enrolled signer adapter/auth checks, not MLS/NIP29/voice or generic GTK suites."
+    },
     "supported.groundhog.privacy.mls": {
       "nodes": [
         "execution.grotto",

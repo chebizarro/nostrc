@@ -909,9 +909,9 @@ if (BUILD_TESTING)
 endif()
 
 # The package builder selects the update handoff channel; a local build is source.
-set(GROUNDHOG_PACKAGE_CHANNEL "source" CACHE STRING "Groundhog package channel (flatpak, deb, rpm, arch, nix, source)")
-set_property(CACHE GROUNDHOG_PACKAGE_CHANNEL PROPERTY STRINGS flatpak deb rpm arch nix source)
-if (NOT GROUNDHOG_PACKAGE_CHANNEL MATCHES "^(flatpak|deb|rpm|arch|nix|source)$")
+set(GROUNDHOG_PACKAGE_CHANNEL "source" CACHE STRING "Groundhog package channel (flatpak, deb, rpm, arch, nix, nostr, source)")
+set_property(CACHE GROUNDHOG_PACKAGE_CHANNEL PROPERTY STRINGS flatpak deb rpm arch nix nostr source)
+if (NOT GROUNDHOG_PACKAGE_CHANNEL MATCHES "^(flatpak|deb|rpm|arch|nix|nostr|source)$")
   message(FATAL_ERROR "Unsupported GROUNDHOG_PACKAGE_CHANNEL: ${GROUNDHOG_PACKAGE_CHANNEL}")
 endif()
 target_compile_definitions(groundhog PRIVATE GH_PACKAGE_CHANNEL="${GROUNDHOG_PACKAGE_CHANNEL}")
@@ -972,6 +972,8 @@ if (BUILD_TESTING)
                  src/app/gh-update-handoff.c)
   target_include_directories(test-groundhog-update-handoff PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/app)
   target_link_libraries(test-groundhog-update-handoff PRIVATE PkgConfig::GROUNDHOG_DEPS)
+  target_compile_definitions(test-groundhog-update-handoff PRIVATE
+    GH_PACKAGE_CHANNEL="${GROUNDHOG_PACKAGE_CHANNEL}")
   target_compile_options(test-groundhog-update-handoff PRIVATE -Wall -Wextra -Werror)
   add_test(NAME groundhog-update-handoff COMMAND test-groundhog-update-handoff)
 
@@ -2260,6 +2262,17 @@ set(GROUNDHOG_CONVERSATION_INFO_SOURCES src/ui/gh-conversation-info-dialog.c
 if (TARGET groundhog-account-store AND TARGET groundhog-notifier AND GROUNDHOG_EXPIRY_SOURCES AND
     GROUNDHOG_OUTBOX_SOURCES)
   message(STATUS "Groundhog conversation info: enabled")
+  if (TARGET test-groundhog-privacy-e2e AND TARGET groundhog-conversation-ui)
+    target_sources(test-groundhog-privacy-e2e PRIVATE src/app/gh-send-ui.c
+      ${GROUNDHOG_CONVERSATION_INFO_SOURCES})
+    target_link_libraries(test-groundhog-privacy-e2e PRIVATE groundhog-conversation-ui)
+    target_compile_definitions(test-groundhog-privacy-e2e PRIVATE GH_PRIVACY_GUI=1)
+    # PT-1 through the real window, composer and Conversation Info dialog;
+    # it self-skips (77) without a display.
+    add_test(NAME groundhog-privacy-pt1-gui COMMAND test-groundhog-privacy-e2e --gui)
+    set_tests_properties(groundhog-privacy-pt1-gui PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
+      ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals;G_MESSAGES_DEBUG=all")
+  endif()
   target_sources(groundhog PRIVATE ${GROUNDHOG_CONVERSATION_INFO_SOURCES})
   target_compile_definitions(groundhog PRIVATE GROUNDHOG_HAVE_CONVERSATION_INFO=1)
   if (BUILD_TESTING AND TARGET groundhog-test-schemas)
