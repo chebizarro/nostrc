@@ -30,6 +30,7 @@
 #include "gh-qr-code.h"
 #include "gh-window.h"
 
+#include <glib/gstdio.h>
 #include <string.h>
 
 #include "nostrc-test-gdk-frame.h"
@@ -1157,6 +1158,123 @@ test_key_package_row(Fixture *f, gconstpointer data)
   g_assert_false(gtk_widget_get_mapped(GTK_WIDGET(f->dialog)));
 }
 
+static void
+test_private_relays(Fixture *f, gconstpointer data)
+{
+  (void)data;
+  GtkWidget *row = child(f, "private_relays_row");
+  GtkButton *button = child(f, "private_relays_button");
+  GtkListBox *list = child(f, "relay_status_list");
+  const gchar *urls[] = { "wss://inbox.example.org", "wss://other.example.org", NULL };
+  const gchar *states[] = { "Connected", "Connected" };
+  const gboolean signed_in[] = { TRUE, FALSE };
+  const gchar *live[] = { "Connected" };
+  const gchar *one[] = { urls[0], NULL };
+  g_assert_false(gtk_widget_get_visible(row));
+  gh_preferences_dialog_set_inbox_editor_available(f->dialog, TRUE);
+  g_assert_false(gtk_widget_get_visible(row));
+  gh_preferences_dialog_set_account(f->dialog, NPUB, "Alice");
+  g_assert_true(gtk_widget_get_visible(row));
+  gh_preferences_dialog_set_relay_status(f->dialog, urls, states, signed_in);
+  g_assert_cmpuint(n_rows(list), ==, 2);
+  g_assert_cmpstr(row_title(list, 1), ==, urls[1]);
+  GtkListBoxRow *first = gtk_list_box_get_row_at_index(list, 0);
+  g_assert_cmpstr(adw_action_row_get_subtitle(ADW_ACTION_ROW(first)), ==,
+                  "Connected · Signed in as you");
+  AdwActionRow *second = ADW_ACTION_ROW(gtk_list_box_get_row_at_index(list, 1));
+  g_assert_cmpstr(adw_action_row_get_subtitle(second), ==, states[1]);
+  gh_preferences_dialog_set_relay_status(f->dialog, one, live, NULL);
+  g_assert_true(first == gtk_list_box_get_row_at_index(list, 0));
+  g_assert_cmpstr(adw_action_row_get_subtitle(ADW_ACTION_ROW(first)), ==, live[0]);
+  g_assert_cmpuint(n_rows(list), ==, 1);
+  gh_preferences_dialog_set_relay_status(f->dialog, NULL, NULL, NULL);
+  g_assert_cmpuint(n_rows(list), ==, 0);
+
+  present(f, 360, 294);
+  AdwPreferencesDialog *dialog = ADW_PREFERENCES_DIALOG(f->dialog);
+  adw_preferences_dialog_set_visible_page_name(dialog, "network");
+  g_assert_true(gtk_widget_is_ancestor(row,
+    GTK_WIDGET(adw_preferences_dialog_get_visible_page(dialog))));
+  g_signal_emit_by_name(button, "clicked");
+  g_assert_true(gtk_widget_get_mapped(GTK_WIDGET(dialog))); /* no window action */
+
+  guint opened = 0;
+  g_autoptr(GSimpleActionGroup) win = g_simple_action_group_new();
+  g_autoptr(GSimpleAction) action = g_simple_action_new("setup-inbox", NULL);
+  g_signal_connect(action, "activate", G_CALLBACK(setup_inbox_activated), &opened);
+  g_action_map_add_action(G_ACTION_MAP(win), G_ACTION(action));
+  gtk_widget_insert_action_group(GTK_WIDGET(f->window), "win", G_ACTION_GROUP(win));
+  g_signal_emit_by_name(button, "clicked");
+  drain_idle();
+  g_assert_cmpuint(opened, ==, 1);
+  g_assert_false(gtk_widget_get_mapped(GTK_WIDGET(dialog)));
+}
+
+static gboolean
+store_size_ready(gpointer data)
+{
+  return !g_str_has_prefix(adw_action_row_get_subtitle(data), "Checking");
+}
+
+static void
+test_message_store_size(Fixture *f, gconstpointer data)
+{
+  (void)data;
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *dir = g_dir_make_tmp("groundhog-prefs-size-XXXXXX", &error);
+  g_assert_no_error(error);
+  g_autofree gchar *path = g_build_filename(dir, "store.db", NULL);
+  g_autofree gchar *wal = g_strconcat(path, "-wal", NULL);
+  g_assert_true(g_file_set_contents(path, "12345", -1, &error));
+  g_assert_no_error(error);
+  g_assert_true(g_file_set_contents(wal, "6789", -1, &error));
+  g_assert_no_error(error);
+
+  AdwActionRow *row = child(f, "storage_used_row");
+  gh_preferences_dialog_set_message_store(f->dialog, path, FALSE);
+  g_assert_false(store_size_ready(row));
+  spin_until(store_size_ready, row);
+  g_autofree gchar *formatted = g_format_size(9);
+  g_assert_true(g_str_has_prefix(adw_action_row_get_subtitle(row), formatted));
+
+  gh_preferences_dialog_set_message_store(f->dialog, path, FALSE);
+  gh_preferences_dialog_set_message_store(f->dialog, NULL, TRUE);
+  drain_idle();
+  g_assert_cmpstr(adw_action_row_get_subtitle(row), ==, "Messages are not stored on disk");
+  g_assert_cmpint(g_unlink(wal), ==, 0);
+  g_assert_cmpint(g_unlink(path), ==, 0);
+  g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void
+test_verify_key_and_signer(Fixture *f, gconstpointer data)
+{
+  (void)data;
+  GtkWidget *row = child(f, "identity_verify_row");
+  AdwActionRow *selected = child(f, "signer_selected_row");
+  AdwActionRow *resolved = child(f, "signer_resolved_row");
+  g_assert_false(gtk_widget_get_visible(row));
+  gh_preferences_dialog_set_account(f->dialog, NPUB, "Alice");
+  gh_preferences_dialog_set_signer(f->dialog, "Grotto", "Unavailable");
+  g_assert_true(gtk_widget_get_visible(row));
+  g_assert_cmpstr(adw_action_row_get_subtitle(selected), ==, "Grotto");
+  g_assert_cmpstr(adw_action_row_get_subtitle(resolved), ==, "Unavailable");
+  present(f, 360, 294);
+  adw_preferences_dialog_set_visible_page_name(ADW_PREFERENCES_DIALOG(f->dialog), "account");
+  g_signal_emit_by_name(child(f, "identity_verify_button"), "clicked");
+  AdwDialog *dialog = adw_window_get_visible_dialog(ADW_WINDOW(f->window));
+  g_assert_true(ADW_IS_ALERT_DIALOG(dialog));
+  GtkWidget *key = adw_alert_dialog_get_extra_child(ADW_ALERT_DIALOG(dialog));
+  g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(key)), ==, NPUB);
+
+  gh_preferences_dialog_set_account(f->dialog, NULL, NULL);
+  gh_preferences_dialog_set_signer(f->dialog, NULL, NULL);
+  drain_idle();
+  g_assert_true(adw_window_get_visible_dialog(ADW_WINDOW(f->window)) == ADW_DIALOG(f->dialog));
+  g_assert_false(gtk_widget_get_visible(row));
+  g_assert_false(gtk_widget_get_visible(GTK_WIDGET(resolved)));
+}
+
 /* Network › Where People Reach You (nostrc-mi1z): the published relay lists
  * and the "Change Relays…" button. */
 static void
@@ -1712,6 +1830,12 @@ test_minimum_size_layout(Fixture *f, gconstpointer data)
   (void)data;
   static const char *const pages[] = { "privacy", "messages", "network", "calls", "account" };
   gh_preferences_dialog_set_account(f->dialog, NPUB, "Alice");
+  gh_preferences_dialog_set_inbox_editor_available(f->dialog, TRUE);
+  const gchar *urls[] = { "wss://long-message-relay.example.org", NULL };
+  const gchar *states[] = { "Some earlier messages are unavailable" };
+  const gboolean signed_in[] = { TRUE };
+  gh_preferences_dialog_set_relay_status(f->dialog, urls, states, signed_in);
+  gh_preferences_dialog_set_signer(f->dialog, "Remote Signer (NIP-46)", "Connecting to remote signer…");
   present(f, 360, 294);
   for (guint i = 0; i < G_N_ELEMENTS(pages); i++) {
     if (!GH_FEATURE_CALLS && g_str_equal(pages[i], "calls"))
@@ -2165,6 +2289,9 @@ main(int argc, char **argv)
   ADD("account-relay-denial-and-servers", test_account_url_policy, no_tor);
 #endif
   ADD("account-rows", test_account_rows, build);
+  ADD("private-relays", test_private_relays, build);
+  ADD("message-store-size", test_message_store_size, build);
+  ADD("verify-key-and-signer", test_verify_key_and_signer, build);
   ADD("key-package-row", test_key_package_row, all);
   ADD("key-package-row-no-feature", test_key_package_row,
       all & ~GH_PREFERENCES_FEATURE_ENCRYPTED_GROUPS);

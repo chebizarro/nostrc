@@ -10,7 +10,7 @@ G_BEGIN_DECLS
  * files (a reference is kept) as the attachment UI's group delegate
  * (gh_attachment_ui_set_groups()), so an MLS conversation gets the attach
  * button, the sheet and the cards with the NIP-17 rules, and its files go
- * through gh_mls_attachments_send_async(). Files go where the composer's
+ * through gh_mls_attachments_send_batch_async(). Files go where the composer's
  * text can (gh_mls_send_reason()), and the attach button follows the shown
  * group as it changes (GhAttachmentUiGroups.watch: the attachment UI
  * connects to the group for the window). After gh_attachment_ui_attach()

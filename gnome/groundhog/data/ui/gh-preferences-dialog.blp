@@ -267,6 +267,12 @@ template $GhPreferencesDialog: Adw.PreferencesDialog {
     Adw.PreferencesGroup {
       title: _("History");
 
+      Adw.ActionRow storage_used_row {
+        title: _("Storage Used");
+        subtitle: _("Message database size is unavailable");
+        use-markup: false;
+      }
+
       Adw.ComboRow retention_row {
         title: _("Keep Messages");
         subtitle: _("Messages received longer ago are deleted from this device only; relays may still hold encrypted copies");
@@ -398,6 +404,42 @@ template $GhPreferencesDialog: Adw.PreferencesDialog {
     name: "network";
     title: _("Network");
     icon-name: "network-transmit-receive-symbolic";
+
+    Adw.PreferencesGroup {
+      title: _("Relay Status");
+      description: _("Connections used to receive private messages");
+
+      ListBox relay_status_list {
+        selection-mode: none;
+        styles ["boxed-list"]
+        accessibility { label: _("Relay Status"); }
+
+        [placeholder]
+        Label {
+          label: _("No active message relays");
+          wrap: true;
+          margin-top: 12;
+          margin-bottom: 12;
+          styles ["dim-label"]
+        }
+      }
+
+      Adw.ActionRow private_relays_row {
+        title: _("Private Message Relays…");
+        subtitle: _("Choose where people can deliver encrypted messages to you");
+        visible: false;
+        activatable-widget: private_relays_button;
+
+        [suffix]
+        Button private_relays_button {
+          label: _("_Edit");
+          use-underline: true;
+          valign: center;
+          action-name: "prefs.setup-relays";
+          accessibility { label: _("Edit private message relays"); }
+        }
+      }
+    }
 
     Adw.PreferencesGroup {
       title: _("Connection");
@@ -893,6 +935,33 @@ template $GhPreferencesDialog: Adw.PreferencesDialog {
             "flat",
           ]
         }
+      }
+
+      Adw.ActionRow identity_verify_row {
+        visible: false;
+        title: _("Public Key");
+        subtitle: _("Compare the key with another device or with someone you trust");
+        activatable-widget: identity_verify_button;
+
+        [suffix]
+        Button identity_verify_button {
+          label: _("_Verify…");
+          use-underline: true;
+          valign: center;
+          action-name: "prefs.verify-key";
+          accessibility { label: _("Verify your public key"); }
+        }
+      }
+
+      Adw.ActionRow signer_selected_row {
+        visible: false;
+        title: _("Selected Signer");
+      }
+
+      Adw.ActionRow signer_resolved_row {
+        visible: false;
+        title: _("Current Signer");
+        use-markup: false;
       }
 
       Label {

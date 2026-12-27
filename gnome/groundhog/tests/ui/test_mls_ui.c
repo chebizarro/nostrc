@@ -2746,6 +2746,19 @@ test_gui_group_info(void)
   g_auto(GStrv) members = gh_mls_group_dup_members(ga);
   g_assert_false(strv_has((const gchar *const *)members, hex[BOB]));   /* gone for everyone */
   spin_until(toast_says_left, alice_info, "Alice's toast that Bob left");
+  GListModel *timeline = gh_conversation_view_get_timeline(view_of(window));
+  g_assert_nonnull(timeline);
+  guint departures = 0;
+  for (guint i = 0; i < g_list_model_get_n_items(timeline); i++) {
+    g_autoptr(GhTimelineItem) item = g_list_model_get_item(timeline, i);
+    const gchar *event = gh_timeline_item_get_event_text(item);
+    if (event && g_str_has_suffix(event, " left the group")) {
+      g_assert_true(gh_timeline_item_get_event_at(item) > 0);
+      g_assert_null(gh_timeline_item_get_message(item));
+      departures++;
+    }
+  }
+  g_assert_cmpuint(departures, ==, 1);
   adw_dialog_force_close(ADW_DIALOG(alice_info));
   adw_dialog_force_close(ADW_DIALOG(bob_info));
   drain();

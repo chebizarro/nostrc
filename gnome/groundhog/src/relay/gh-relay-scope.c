@@ -2,11 +2,14 @@
 #include "gh-relay-auth-refusal.h"
 
 #include <gio/gio.h>
+#include <nostr-auth-session.h>
 #include <nostr-event.h>
 #include <string.h>
 
 #define GH_MAX_RELAYS 16
 #define GH_SEEN_LIMIT 4096
+/* The session key of an endpoint's live REQ (one per connection). */
+#define GH_SCOPE_REQ_KEY "req"
 #ifdef GH_RELAY_TEST_HOOKS
 static guint test_seen_limit = GH_SEEN_LIMIT;
 
@@ -40,15 +43,11 @@ typedef struct {
   gboolean req_closed;       /* live-only: a new REQ must precede another EOSE */
   gboolean opened;
   GhRelayAuthMode auth_mode;   /* caller's identity choice; NONE default */
-  /* NIP-42 state of the current connection. */
-  gchar *challenge;            /* latest challenge */
-  gchar *auth_challenge;       /* challenge an AUTH was attempted for */
-  GhRelayAuthAttempt *attempt; /* signing in flight */
-  gchar auth_event_id[65];     /* AUTH sent, its OK pending; "" otherwise */
-  gchar *held_closed;          /* auth-required CLOSED held during AUTH */
-  gboolean auth_refusal_seen; /* reset only with the connection */
-  gboolean authenticated;
-  gboolean auth_needed;        /* the REQ awaits an authenticated retry */
+  /* NIP-42 of the current connection (nostrc-090as): libnostr's session holds
+   * the REQ's auth-required CLOSED (GH_SCOPE_REQ_KEY) until the AUTH ends. */
+  NostrAuthSession *session;
+  GhRelayAuthAttempt *attempt; /* the session's attempt being signed */
+  guint64 attempt_token;
   /* Overflow recovery (nostrc-5rfp), per connection. */
   guint overflow_retries;
   guint recover_source;        /* idle re-issuing the REQ */
@@ -107,12 +106,13 @@ static void
 reset_auth(GhEndpoint *endpoint)
 {
   g_clear_pointer(&endpoint->attempt, gh_relay_auth_attempt_drop);
-  g_clear_pointer(&endpoint->challenge, g_free);
-  g_clear_pointer(&endpoint->auth_challenge, g_free);
-  g_clear_pointer(&endpoint->held_closed, g_free);
-  endpoint->auth_event_id[0] = '\0';
-  endpoint->authenticated = FALSE;
-  endpoint->auth_needed = FALSE;
+  nostr_auth_session_new_connection(endpoint->session);
+}
+
+static gboolean
+endpoint_authenticated(const GhEndpoint *endpoint)
+{
+  return nostr_auth_session_is_authenticated(endpoint->session);
 }
 
 static void
@@ -161,7 +161,8 @@ endpoint_free(gpointer data)
   GhEndpoint *endpoint = data;
   stop_recovery(endpoint);
   reset_paging(endpoint);
-  reset_auth(endpoint);
+  g_clear_pointer(&endpoint->attempt, gh_relay_auth_attempt_drop);
+  nostr_auth_session_free(endpoint->session);
   g_free(endpoint->pf);
   g_free(endpoint->url);
   g_free(endpoint);
@@ -449,6 +450,8 @@ gh_relay_scope_set_account_signer(GhRelayScope *scope, GhRelayAuthSigner *signer
   return TRUE;
 }
 
+static guint64 sync_identity(GhRelayScope *scope, GhEndpoint *endpoint);
+
 static void
 open_endpoint(GhRelayScope *scope, GhEndpoint *endpoint)
 {
@@ -462,6 +465,7 @@ open_endpoint(GhRelayScope *scope, GhEndpoint *endpoint)
   } else if (handle) {
     endpoint->handle = handle;
     endpoint->opened = TRUE;
+    sync_identity(scope, endpoint); /* nothing is held yet: never signs */
   } else {
     GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_ERROR,
                              .url = endpoint->url,
@@ -505,9 +509,17 @@ gh_relay_scope_add_url(GhRelayScope *scope, const gchar *url, GError **error)
                         "relay scope exceeds 16 URLs");
     return FALSE;
   }
+  NostrAuthSession *session = nostr_auth_session_new(url, NOSTR_RELAY_AUTH_ON_DEMAND,
+                                                     NOSTR_AUTH_SESSION_REPORT_UNCHALLENGED);
+  if (!session) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                        "could not allocate the relay's AUTH session");
+    return FALSE;
+  }
   GhEndpoint *endpoint = g_new0(GhEndpoint, 1);
   endpoint->scope = scope;
   endpoint->url = g_strdup(url);
+  endpoint->session = session;
   g_hash_table_insert(scope->endpoints, endpoint->url, endpoint);
   if (scope->started)
     open_endpoint(scope, endpoint);
@@ -584,7 +596,7 @@ deliver_event(GhRelayScope *scope, GhEndpoint *endpoint, const gchar *event_json
   GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_EVENT, .url = endpoint->url,
                            .event_json = event_json, .event_id = id,
                            .backfill = !endpoint->eose, .stored = stored,
-                           .authenticated = endpoint->authenticated };
+                           .authenticated = endpoint_authenticated(endpoint) };
   emit_update(scope, &update);
 }
 
@@ -607,7 +619,7 @@ scope_event(GhRelayScope *scope, const gchar *url, const gchar *event_json,
             gboolean signature_verified)
 {
   GhEndpoint *endpoint = active_endpoint(scope, url);
-  if (!endpoint || !event_json || (scope->require_authenticated && !endpoint->authenticated) ||
+  if (!endpoint || !event_json || (scope->require_authenticated && !endpoint_authenticated(endpoint)) ||
       (scope->live_only && (!endpoint->eose || endpoint->req_closed)))
     return;
   NostrEvent *event = nostr_event_new();
@@ -650,7 +662,7 @@ finish_backfill(GhRelayScope *scope, GhEndpoint *endpoint)
     g_debug("relay scope: %s's backfill is incomplete after %u older pages",
             endpoint->url, endpoint->pages);
   GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_EOSE, .url = endpoint->url,
-                           .incomplete = endpoint->incomplete, .authenticated = endpoint->authenticated };
+                           .incomplete = endpoint->incomplete, .authenticated = endpoint_authenticated(endpoint) };
   emit_update(scope, &update);
 }
 
@@ -891,7 +903,7 @@ gh_relay_scope_eose(GhRelayScope *scope, const gchar *url)
   }
   endpoint->eose = TRUE;
   GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_EOSE, .url = url,
-                           .authenticated = endpoint->authenticated };
+                           .authenticated = endpoint_authenticated(endpoint) };
   emit_update(scope, &update);
 }
 
@@ -911,66 +923,95 @@ auth_enabled(const GhRelayScope *scope, const GhEndpoint *endpoint)
 static gboolean
 auth_in_flight(const GhEndpoint *endpoint)
 {
-  return endpoint->attempt || endpoint->auth_event_id[0];
+  return nostr_auth_session_in_flight(endpoint->session);
+}
+
+/* The identity this URL authenticates with, for its session: none, a fresh
+ * key (no expected pubkey), or the generation's account signer. */
+static guint64
+sync_identity(GhRelayScope *scope, GhEndpoint *endpoint)
+{
+  gboolean account = endpoint->auth_mode == GH_RELAY_AUTH_ACCOUNT;
+  return nostr_auth_session_set_identity(endpoint->session, auth_enabled(scope, endpoint),
+                                         scope->generation,
+                                         account ? gh_relay_auth_signer_get_expected_pubkey(scope->signer)
+                                                 : NULL);
+}
+
+/* Acts on what the session resolved: after an accepted AUTH the REQ is
+ * re-issued once on the same connection (a fresh EOSE boundary follows);
+ * otherwise the held CLOSED is reported with the relay's reason. */
+static void
+drain_auth(GhRelayScope *scope, GhEndpoint *endpoint)
+{
+  gh_relay_scope_ref(scope); /* keeps the endpoint alive across callbacks */
+  NostrAuthResolution resolution;
+  while (!scope->cancelled && nostr_auth_session_pop_resolution(endpoint->session, &resolution)) {
+    if (resolution.action == NOSTR_AUTH_HOLD_RETRY) {
+      endpoint->eose = FALSE;
+      endpoint->req_closed = FALSE;
+      reset_paging(endpoint);
+      if (endpoint->opened)
+        scope->auth_transport.resubscribe(endpoint->handle, scope->transport_data);
+    } else if (resolution.reason) {
+      g_debug("relay scope: AUTH for %s not completed: %s", endpoint->url,
+              resolution.detail ? resolution.detail : "unknown");
+      GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_CLOSED,
+                               .url = endpoint->url, .detail = resolution.reason };
+      emit_update(scope, &update);
+    }
+    nostr_auth_resolution_clear(&resolution);
+  }
+  gh_relay_scope_unref(scope);
 }
 
 /* The authenticated retry will not happen: report the held CLOSED. */
 static void
 fail_auth(GhRelayScope *scope, GhEndpoint *endpoint, const gchar *why)
 {
-  g_debug("relay scope: AUTH for %s not completed: %s", endpoint->url,
-          why ? why : "unknown");
   g_clear_pointer(&endpoint->attempt, gh_relay_auth_attempt_drop);
-  endpoint->auth_event_id[0] = '\0';
-  endpoint->auth_needed = FALSE;
-  g_autofree gchar *reason = g_steal_pointer(&endpoint->held_closed);
-  if (reason) {
-    GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_CLOSED,
-                             .url = endpoint->url, .detail = reason };
-    emit_update(scope, &update);
-  }
+  nostr_auth_session_fail(endpoint->session, why);
+  drain_auth(scope, endpoint);
 }
 
 static void
-on_auth_signed(gpointer owner, const gchar *signed_json, const gchar *event_id,
-               const GError *error)
+on_auth_signed(gpointer owner, const gchar *signed_json, const GError *error)
 {
   GhEndpoint *endpoint = owner;
   GhRelayScope *scope = endpoint->scope;
   endpoint->attempt = NULL; /* the attempt released itself */
   if (scope->cancelled || !endpoint->opened)
     return;
-  if (error) {
-    fail_auth(scope, endpoint, error->message);
+  /* The session verifies the signed event; only a verified one is sent. */
+  if (!nostr_auth_session_signed(endpoint->session, endpoint->attempt_token, signed_json,
+                                 error ? error->message : NULL, NULL)) {
+    drain_auth(scope, endpoint);
     return;
   }
   g_autoptr(GError) send_error = NULL;
-  g_strlcpy(endpoint->auth_event_id, event_id, sizeof endpoint->auth_event_id);
   if (!scope->auth_transport.send_auth(endpoint->handle, signed_json,
                                        scope->transport_data, &send_error))
     fail_auth(scope, endpoint, send_error ? send_error->message : "AUTH not sent");
 }
 
-/* One AUTH per challenge, only once the relay has asked for it. */
+/* Signs the session's @attempt (0: none) with the URL's identity. */
 static void
-maybe_auth(GhRelayScope *scope, GhEndpoint *endpoint)
+start_auth(GhRelayScope *scope, GhEndpoint *endpoint, guint64 attempt)
 {
-  if (!auth_enabled(scope, endpoint) || !endpoint->auth_needed ||
-      !endpoint->challenge || auth_in_flight(endpoint))
-    return;
-  if (g_strcmp0(endpoint->auth_challenge, endpoint->challenge) == 0) {
-    fail_auth(scope, endpoint, "AUTH already attempted for this challenge");
-    return;
+  if (attempt) {
+    g_autofree gchar *template_json = nostr_auth_session_attempt_template(endpoint->session, attempt);
+    g_autoptr(GError) error = NULL;
+    g_clear_pointer(&endpoint->attempt, gh_relay_auth_attempt_drop);
+    endpoint->attempt_token = attempt;
+    if (template_json)
+      endpoint->attempt = gh_relay_auth_attempt_start(endpoint->auth_mode, scope->signer,
+                                                      scope->generation, template_json,
+                                                      on_auth_signed, endpoint, &error);
+    if (!endpoint->attempt)
+      nostr_auth_session_signed(endpoint->session, attempt, NULL,
+                                error ? error->message : "AUTH not started", NULL);
   }
-  g_free(endpoint->auth_challenge);
-  endpoint->auth_challenge = g_strdup(endpoint->challenge);
-  g_autoptr(GError) error = NULL;
-  endpoint->attempt = gh_relay_auth_attempt_start(endpoint->auth_mode, scope->signer,
-                                                  scope->generation, endpoint->url,
-                                                  endpoint->challenge, on_auth_signed,
-                                                  endpoint, &error);
-  if (!endpoint->attempt)
-    fail_auth(scope, endpoint, error ? error->message : "AUTH not started");
+  drain_auth(scope, endpoint);
 }
 
 /* TRUE when the notice was consumed by NIP-42 handling. */
@@ -979,60 +1020,37 @@ auth_notice(GhRelayScope *scope, GhEndpoint *endpoint, GhRelayNotice notice,
             const gchar *event_id, gboolean accepted, const gchar *detail)
 {
   switch (notice) {
-  case GH_RELAY_NOTICE_OK:
-    if (!endpoint->auth_event_id[0] ||
-        g_strcmp0(event_id, endpoint->auth_event_id) != 0)
+  case GH_RELAY_NOTICE_OK: {
+    NostrAuthOkMatch match = nostr_auth_session_ok(endpoint->session, 0, event_id, accepted, detail);
+    if (match == NOSTR_AUTH_OK_NOT_OURS)
       return FALSE;
-    endpoint->auth_event_id[0] = '\0';
-    if (!accepted) {
-      gboolean evidence = !endpoint->auth_refusal_seen &&
-                          !gh_relay_auth_reason_is_prior_state(detail);
-      endpoint->auth_refusal_seen = TRUE;
-      g_autofree gchar *reason = g_steal_pointer(&endpoint->held_closed);
-      fail_auth(scope, endpoint, detail ? detail : "relay refused AUTH");
-      if (evidence) {
-        GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_AUTH_REFUSED,
-                                 .url = endpoint->url, .event_id = event_id, .detail = detail };
-        emit_update(scope, &update);
-      }
-      /* gh_relay_scope_notice() holds the scope (and endpoint) across
-       * callbacks. A reentrant cancel/disconnect supersedes the held CLOSED. */
-      if (reason && !scope->cancelled && endpoint->auth_refusal_seen) {
-        GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_CLOSED,
-                                 .url = endpoint->url, .detail = reason };
-        emit_update(scope, &update);
-      }
-      return TRUE;
+    if (match == NOSTR_AUTH_OK_SUPERSEDED)
+      return TRUE; /* our own dropped AUTH: never reported */
+    if (match == NOSTR_AUTH_OK_REJECTED &&
+        nostr_auth_session_get_rejections(endpoint->session) == 1 &&
+        !gh_relay_auth_reason_is_prior_state(detail)) {
+      GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_AUTH_REFUSED,
+                               .url = endpoint->url, .event_id = event_id, .detail = detail };
+      emit_update(scope, &update);
     }
-    endpoint->authenticated = TRUE;
-    endpoint->auth_needed = FALSE;
-    g_clear_pointer(&endpoint->held_closed, g_free);
-    endpoint->eose = FALSE;
-    endpoint->req_closed = FALSE;
-    reset_paging(endpoint);
-    scope->auth_transport.resubscribe(endpoint->handle, scope->transport_data);
+    /* gh_relay_scope_notice() holds the scope (and endpoint) across
+     * callbacks. A reentrant cancel/disconnect supersedes the held CLOSED. */
+    drain_auth(scope, endpoint);
     return TRUE;
-  case GH_RELAY_NOTICE_CLOSED:
-    if (!auth_enabled(scope, endpoint) || !gh_relay_auth_is_required(detail))
-      return FALSE;
-    /* The retry after this challenge's AUTH was refused again: report. */
-    if (endpoint->challenge &&
-        g_strcmp0(endpoint->auth_challenge, endpoint->challenge) == 0 &&
-        !auth_in_flight(endpoint))
-      return FALSE;
-    endpoint->auth_needed = TRUE;
-    if (!endpoint->challenge)
-      return FALSE; /* report now; a later challenge still retries once */
-    g_free(endpoint->held_closed);
-    endpoint->held_closed = g_strdup(detail);
-    maybe_auth(scope, endpoint);
+  }
+  case GH_RELAY_NOTICE_CLOSED: {
+    guint64 attempt = 0;
+    if (nostr_auth_session_refused(endpoint->session, 0, GH_SCOPE_REQ_KEY, detail, &attempt) !=
+        NOSTR_AUTH_REFUSAL_HELD)
+      return FALSE; /* report now; before a challenge it still retries once */
+    start_auth(scope, endpoint, attempt);
     return TRUE;
+  }
   case GH_RELAY_NOTICE_ERROR:
     if (auth_in_flight(endpoint))
       fail_auth(scope, endpoint, detail);
     return FALSE;
   case GH_RELAY_NOTICE_DISCONNECTED:
-    endpoint->auth_refusal_seen = FALSE;
     reset_auth(endpoint);
     return FALSE;
   case GH_RELAY_NOTICE_EVENT:
@@ -1106,7 +1124,8 @@ gh_relay_scope_notice(GhRelayScope *scope, const gchar *url,
                              .event_id = event_id, .detail = detail,
                              .accepted = accepted,
                              .auth_retry_pending = notice == GH_RELAY_NOTICE_CLOSED &&
-                                                   endpoint->auth_needed };
+                                                   nostr_auth_session_is_held(endpoint->session,
+                                                                              GH_SCOPE_REQ_KEY) };
     if (notice == GH_RELAY_NOTICE_CLOSED && !endpoint->eose)
       reset_paging(endpoint);         /* no EOSE follows for this REQ */
     emit_update(scope, &update);
@@ -1191,12 +1210,13 @@ gh_relay_scope_set_url_auth(GhRelayScope *scope, const gchar *url,
   if (endpoint->auth_mode == mode)
     return TRUE;
   endpoint->auth_mode = mode;
+  gh_relay_scope_ref(scope);
   /* An AUTH under the previous identity choice must not complete. */
-  if (auth_in_flight(endpoint)) {
-    gh_relay_scope_ref(scope);
+  if (auth_in_flight(endpoint))
     fail_auth(scope, endpoint, "AUTH identity changed");
-    gh_relay_scope_unref(scope);
-  }
+  if (!scope->cancelled)
+    start_auth(scope, endpoint, sync_identity(scope, endpoint));
+  gh_relay_scope_unref(scope);
   return TRUE;
 }
 
@@ -1207,13 +1227,11 @@ gh_relay_scope_auth_challenge(GhRelayScope *scope, const gchar *url,
   GhEndpoint *endpoint = active_endpoint(scope, url);
   if (!endpoint || !challenge || !*challenge)
     return;
-  g_free(endpoint->challenge);
-  endpoint->challenge = g_strdup(challenge);
   gh_relay_scope_ref(scope);
   GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_AUTH, .url = url,
                            .detail = "relay authentication requested" };
   emit_update(scope, &update);
   if (!scope->cancelled && endpoint->opened)
-    maybe_auth(scope, endpoint);
+    start_auth(scope, endpoint, nostr_auth_session_challenge(endpoint->session, 0, challenge));
   gh_relay_scope_unref(scope);
 }

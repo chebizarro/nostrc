@@ -8,6 +8,7 @@
 #include "gh-nip17-envelope.h"
 #if GROUNDHOG_HAVE_MLS_UI
 #include "gh-mls-service.h"
+#include "gh-mls-imeta.h"
 #endif
 #include "gh-outbox.h"
 #include "gh-preferences-dialog.h"
@@ -23,13 +24,26 @@
 
 #define ATTACHMENT_UI_DATA "groundhog-attachment-ui"
 
-/* The file being offered in the sheet. */
+typedef struct {
+  GhAttachmentPrepared *prepared;
+  gchar *name;
+} OfferedFile;
+
+static void
+offered_file_free(gpointer data)
+{
+  OfferedFile *file = data;
+  gh_attachment_prepared_free(file->prepared);
+  g_free(file->name);
+  g_free(file);
+}
+
+/* The selection being offered in the sheet. */
 typedef struct {
   GhAttachmentSheet *sheet;       /* a reference */
-  GhAttachmentPrepared *prepared; /* what is encrypted: metadata removed */
+  GPtrArray *files;               /* OfferedFile, in selection order */
   GStrv recipients;               /* the shown conversation's, at the offer */
   GhConversation *group;          /* or an encrypted group (W25): a reference */
-  gchar *name;                    /* as chosen (the group delegate makes it neutral) */
   GStrv chosen_servers;           /* this sheet's first-use choice, independent of settings */
   GStrv policy_servers;           /* non-NULL: the group's read-only 0x800b endpoints */
   GCancellable *upload;           /* while uploading */
@@ -83,10 +97,9 @@ offer_free(Offer *offer)
     g_cancellable_cancel(offer->upload);
   g_clear_object(&offer->upload);
   g_clear_object(&offer->sheet);
-  g_clear_pointer(&offer->prepared, gh_attachment_prepared_free);
+  g_ptr_array_unref(offer->files);
   g_strfreev(offer->recipients);
   g_clear_object(&offer->group);
-  g_free(offer->name);
   g_strfreev(offer->chosen_servers);
   g_strfreev(offer->policy_servers);
   g_free(offer->consent_server);
@@ -277,6 +290,7 @@ update_notes(GhAttachmentUi *ui)
   g_autofree gchar *destinations = g_strjoinv(", ", list);
   gboolean tor = gh_attachments_get_tor(ui->attachments);
   g_autofree gchar *server_note = NULL;
+  gboolean batch = ui->offer->files->len > 1;
   if (ui->offer->policy_servers && !list[0])
     server_note = g_strdup(_("This group's media policy names no verified Blossom server. "
                              "Ask an admin to update it in Group Info."));
@@ -303,10 +317,31 @@ update_notes(GhAttachmentUi *ui)
       _("The file is encrypted on this device, then tried on these servers in order: %s. The accepting server keeps the "
         "encrypted file and can see its size, when it's uploaded and your IP address, but not "
         "what the file contains."), destinations);
+  if (batch && host) {
+    g_free(server_note);
+    if (ui->offer->policy_servers)
+      server_note = g_strdup_printf(
+        tor ? _("This group's media policy selects these attachment servers: %s. Each accepting "
+                "server keeps the encrypted files and sees their sizes and upload times, but not "
+                "your IP address or what the files contain. Only an admin can change the servers "
+                "in Group Info.")
+            : _("This group's media policy selects these attachment servers: %s. Each accepting "
+                "server keeps the encrypted files and sees their sizes, upload times and your IP "
+                "address, but not what the files contain. Only an admin can change the servers "
+                "in Group Info."), destinations);
+    else
+      server_note = g_strdup_printf(
+        tor ? _("Files are encrypted on this device, then tried on these servers in order through "
+                "Tor: %s. Each accepting server keeps the encrypted files and sees their sizes "
+                "and upload times, but not your IP address or what the files contain.")
+            : _("Files are encrypted on this device, then tried on these servers in order: %s. "
+                "Each accepting server keeps the encrypted files and sees their sizes, upload times "
+                "and your IP address, but not what the files contain."), destinations);
+  }
   for (guint i = 0; list[i]; i++) {
     if (gh_attachments_get_consent(ui->attachments, list[i])) {
       gchar *with_signing = g_strconcat(server_note, "\n\n",
-        _("Uploads to servers you have approved are signed by your account, so those servers learn the file is yours."), NULL);
+        _("Uploads to servers you have approved are signed by your account, so those servers learn which files are yours."), NULL);
       g_free(server_note);
       server_note = with_signing;
       break;
@@ -315,8 +350,10 @@ update_notes(GhAttachmentUi *ui)
   gint64 timer = gh_composer_get_disappearing_timer(ui->composer);
   g_autofree gchar *duration = timer > 0 ? describe_timer(timer) : NULL;
   g_autofree gchar *timer_note =
-    duration ? g_strdup_printf(_("The message disappears after %s, but the server keeps the "
-                                 "encrypted file until it deletes it."), duration)
+    duration ? g_strdup_printf(batch ? _("The message disappears after %s, but attachment servers "
+                                         "keep the encrypted files until they delete them.")
+                                    : _("The message disappears after %s, but the server keeps the "
+                                        "encrypted file until it deletes it."), duration)
              : NULL;
   gh_attachment_sheet_set_notes(ui->offer->sheet, server_note, timer_note);
 }
@@ -422,8 +459,9 @@ upload_done(GhAttachmentUi *ui, Offer *offer, const GhNip17File *file, gboolean 
   }
   /* T-enqueue committed: the send UI shows the message; its card shows the
    * file from the encrypted cache. */
+  OfferedFile *chosen = g_ptr_array_index(offer->files, 0);
   gh_attachments_remember_sent(ui->attachments, gh_outbox_item_get_rumor_id(item), file,
-                               offer->prepared->plaintext);
+                               chosen->prepared->plaintext);
   close_offer(ui);
 }
 
@@ -519,16 +557,24 @@ start_upload(GhAttachmentUi *ui)
                                        _("Files can't be sent in this conversation"));
       return;
     }
-    ui->groups.send_async(offer->group, offer->prepared->plaintext, offer->name,
-                          offer->prepared->mime, (const gchar *const *)list,
-                          offer->upload, on_group_sent, op,
+    g_autofree GhAttachmentInput *inputs = g_new(GhAttachmentInput, offer->files->len);
+    for (guint i = 0; i < offer->files->len; i++) {
+      OfferedFile *chosen = g_ptr_array_index(offer->files, i);
+      inputs[i] = (GhAttachmentInput){ chosen->prepared->plaintext, chosen->name,
+                                       chosen->prepared->mime };
+    }
+    const gchar *caption = gtk_editable_get_text(
+      GTK_EDITABLE(gh_attachment_sheet_get_caption_entry(offer->sheet)));
+    ui->groups.send_async(offer->group, inputs, offer->files->len, caption,
+                          (const gchar *const *)list, offer->upload, on_group_sent, op,
                           ui->groups_data);
     return;
   }
   /* Bind the choice displayed by this sheet to this send, rather than
    * mutating the shared client while another transfer might be in flight. */
+  OfferedFile *chosen = g_ptr_array_index(offer->files, 0);
   gh_attachments_upload_on_servers_async(ui->attachments, (const gchar *const *)list,
-                                          offer->prepared->plaintext, offer->prepared->mime,
+                                          chosen->prepared->plaintext, chosen->prepared->mime,
                                           offer->upload, on_uploaded, op);
 }
 
@@ -636,28 +682,34 @@ close_offer(GhAttachmentUi *ui)
 /* ---- offering a file ---------------------------------------------------------------- */
 
 static void
-offer_prepared(GhAttachmentUi *ui, GhAttachmentPrepared *prepared, const gchar *name,
-               GStrv recipients, GhConversation *group)
+offer_prepared(GhAttachmentUi *ui, GPtrArray *files, GStrv recipients, GhConversation *group)
 {
   close_offer(ui);
   Offer *offer = g_new0(Offer, 1);
-  offer->prepared = prepared;
+  offer->files = files;
   offer->recipients = recipients;
   offer->group = group ? g_object_ref(group) : NULL;
   if (group && ui->groups.dup_policy_servers)
     offer->policy_servers = ui->groups.dup_policy_servers(group, ui->groups_data);
-  offer->name = g_strdup(name);
   offer->sheet = g_object_ref_sink(gh_attachment_sheet_new());
   ui->offer = offer;
 
-  /* The photo only after the decode guard (AT-4), with GTK's own loaders. */
-  g_autoptr(GdkTexture) thumbnail = NULL;
-  if (gh_attachment_check_preview(prepared->plaintext, NULL, NULL, NULL, NULL))
-    thumbnail = gdk_texture_new_from_bytes(prepared->plaintext, NULL);
-  g_autofree gchar *kind = gh_attachment_card_describe_type(prepared->mime);
-  gh_attachment_sheet_set_file(offer->sheet, name, g_bytes_get_size(prepared->plaintext), kind,
-                               thumbnail ? GDK_PAINTABLE(thumbnail) : NULL);
-  gh_attachment_sheet_set_metadata_removed(offer->sheet, !prepared->may_have_metadata);
+  gboolean removed = TRUE;
+  for (guint i = 0; i < files->len; i++) {
+    OfferedFile *chosen = g_ptr_array_index(files, i);
+    GhAttachmentPrepared *prepared = chosen->prepared;
+    /* Keep the single-file photo preview. A batch uses a compact list. */
+    g_autoptr(GdkTexture) thumbnail = NULL;
+    if (files->len == 1 && gh_attachment_check_preview(prepared->plaintext, NULL, NULL, NULL, NULL))
+      thumbnail = gdk_texture_new_from_bytes(prepared->plaintext, NULL);
+    g_autofree gchar *kind = gh_attachment_card_describe_type(prepared->mime);
+    gh_attachment_sheet_add_file(offer->sheet, chosen->name, g_bytes_get_size(prepared->plaintext),
+                                  kind, thumbnail ? GDK_PAINTABLE(thumbnail) : NULL);
+    removed &= !prepared->may_have_metadata;
+  }
+  if (group)
+    gh_attachment_sheet_enable_caption(offer->sheet);
+  gh_attachment_sheet_set_metadata_removed(offer->sheet, removed);
   update_notes(ui);
   g_signal_connect_object(offer->sheet, "send", G_CALLBACK(on_sheet_send), ui->window, 0);
   g_signal_connect_object(offer->sheet, "server-chosen", G_CALLBACK(on_sheet_server), ui->window,
@@ -706,21 +758,74 @@ gh_attachment_ui_offer_bytes(GhWindow *window, GBytes *bytes, const gchar *name,
     toast(ui, text);
     return;
   }
-  offer_prepared(ui, prepared, name, g_steal_pointer(&recipients), group);
+  if (ui->loading)
+    g_cancellable_cancel(ui->loading);
+  OfferedFile *chosen = g_new0(OfferedFile, 1);
+  chosen->prepared = prepared;
+  chosen->name = g_strdup(name);
+  GPtrArray *files = g_ptr_array_new_with_free_func(offered_file_free);
+  g_ptr_array_add(files, chosen);
+  offer_prepared(ui, files, g_steal_pointer(&recipients), group);
 }
 
 typedef struct {
   GtkWidget *window;         /* a reference */
   GCancellable *cancellable; /* this load's (a newer offer cancels it) */
+  GhConversation *group;      /* pinned when the group picker opens */
+  GPtrArray *selection;       /* GFiles */
+  GPtrArray *files;           /* prepared OfferedFiles */
+  gsize bytes_read;
   gchar *name;
   gchar *mime;
 } LoadOp;
+
+static LoadOp *
+load_op_new(GhAttachmentUi *ui, GhConversation *group)
+{
+  if (ui->loading)
+    g_cancellable_cancel(ui->loading);
+  g_clear_object(&ui->loading);
+  ui->loading = g_cancellable_new();
+  LoadOp *op = g_new0(LoadOp, 1);
+  op->window = g_object_ref(ui->window);
+  op->cancellable = g_object_ref(ui->loading);
+  op->group = group ? g_object_ref(group) : NULL;
+  op->selection = g_ptr_array_new_with_free_func(g_object_unref);
+  op->files = g_ptr_array_new_with_free_func(offered_file_free);
+  return op;
+}
+
+static GhAttachmentUi *
+load_ui(LoadOp *op)
+{
+  GhAttachmentUi *ui = ui_of(op->window);
+  if (!ui || g_cancellable_is_cancelled(op->cancellable))
+    return NULL;
+  if (op->group && group_of(ui, gh_conversation_view_get_conversation(ui->view)) != op->group)
+    return NULL;
+  return ui;
+}
+
+static void load_next(LoadOp *op);
+
+static void
+toast_size(GhAttachmentUi *ui, gboolean batch)
+{
+  g_autofree gchar *text =
+    g_strdup_printf(batch ? _("Choose files totaling at most %lu MB")
+                          : _("This file is too large: files can be at most %lu MB"),
+                    (gulong)(GH_BLOSSOM_MAX_FILE_SIZE / (1024 * 1024)));
+  toast(ui, text);
+}
 
 static void
 load_op_free(LoadOp *op)
 {
   g_object_unref(op->window);
   g_object_unref(op->cancellable);
+  g_clear_object(&op->group);
+  g_ptr_array_unref(op->selection);
+  g_clear_pointer(&op->files, g_ptr_array_unref);
   g_free(op->name);
   g_free(op->mime);
   g_free(op);
@@ -735,12 +840,40 @@ on_loaded(GObject *source, GAsyncResult *result, gpointer data)
   LoadOp *op = data;
   g_autoptr(GError) error = NULL;
   g_autoptr(GBytes) bytes = g_file_load_bytes_finish(G_FILE(source), result, NULL, &error);
-  GhAttachmentUi *ui = ui_of(op->window);
-  if (ui && bytes)
+  GhAttachmentUi *ui = load_ui(op);
+  if (!ui || !bytes) {
+    if (ui && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      toast(ui, _("The file couldn't be read"));
+    load_op_free(op);
+    return;
+  }
+  if (!op->group) {
     gh_attachment_ui_offer_bytes(GH_WINDOW(op->window), bytes, op->name, op->mime);
-  else if (ui && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-    toast(ui, _("The file couldn't be read"));
-  load_op_free(op);
+    load_op_free(op);
+    return;
+  }
+  gsize size = g_bytes_get_size(bytes);
+  if (size > GH_BLOSSOM_MAX_FILE_SIZE - op->bytes_read) {
+    toast_size(ui, op->selection->len > 1);
+    load_op_free(op);
+    return;
+  }
+  op->bytes_read += size;
+  GhAttachmentPrepared *prepared =
+    gh_attachment_prepare(bytes, op->mime, GH_BLOSSOM_MAX_FILE_SIZE, &error);
+  if (!prepared) {
+    g_autofree gchar *text = gh_attachments_describe(ui->attachments, error,
+                                                     GH_ATTACHMENTS_UPLOAD, NULL, NULL);
+    toast(ui, text);
+    load_op_free(op);
+    return;
+  }
+  OfferedFile *chosen = g_new0(OfferedFile, 1);
+  chosen->prepared = prepared;
+  chosen->name = g_steal_pointer(&op->name);
+  g_clear_pointer(&op->mime, g_free);
+  g_ptr_array_add(op->files, chosen);
+  load_next(op);
 }
 
 /* A gvfs filesystem is a remote location under a native path: refused
@@ -757,8 +890,8 @@ on_filesystem_info(GObject *source, GAsyncResult *result, gpointer data)
   g_autoptr(GFileInfo) fs = g_file_query_filesystem_info_finish(G_FILE(source), result, NULL);
   const gchar *type = fs ? g_file_info_get_attribute_string(fs, G_FILE_ATTRIBUTE_FILESYSTEM_TYPE)
                          : NULL;
-  GhAttachmentUi *ui = ui_of(op->window);
-  if (!ui || g_cancellable_is_cancelled(op->cancellable)) {
+  GhAttachmentUi *ui = load_ui(op);
+  if (!ui) {
     load_op_free(op);
     return;
   }
@@ -779,7 +912,7 @@ on_file_info(GObject *source, GAsyncResult *result, gpointer data)
   LoadOp *op = data;
   g_autoptr(GError) error = NULL;
   g_autoptr(GFileInfo) info = g_file_query_info_finish(G_FILE(source), result, &error);
-  GhAttachmentUi *ui = ui_of(op->window);
+  GhAttachmentUi *ui = load_ui(op);
   if (!ui || !info) {
     if (ui && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
       toast(ui, _("The file couldn't be read"));
@@ -792,11 +925,8 @@ on_file_info(GObject *source, GAsyncResult *result, gpointer data)
     load_op_free(op);
     return;
   }
-  if (g_file_info_get_size(info) > GH_BLOSSOM_MAX_FILE_SIZE) {
-    g_autofree gchar *text =
-      g_strdup_printf(_("This file is too large: files can be at most %lu MB"),
-                      (gulong)(GH_BLOSSOM_MAX_FILE_SIZE / (1024 * 1024)));
-    toast(ui, text);
+  if (g_file_info_get_size(info) > (goffset)(GH_BLOSSOM_MAX_FILE_SIZE - op->bytes_read)) {
+    toast_size(ui, op->selection->len > 1);
     load_op_free(op);
     return;
   }
@@ -808,36 +938,20 @@ on_file_info(GObject *source, GAsyncResult *result, gpointer data)
                                      op);
 }
 
-void
-gh_attachment_ui_offer_file(GhWindow *window, GFile *file)
+static void
+load_next(LoadOp *op)
 {
-  g_return_if_fail(GH_IS_WINDOW(window));
-  g_return_if_fail(G_IS_FILE(file));
-  GhAttachmentUi *ui = ui_of(GTK_WIDGET(window));
+  GhAttachmentUi *ui = load_ui(op);
   if (!ui) {
-    g_debug("groundhog-attachment-ui: refused file, attachment UI unavailable");
+    load_op_free(op);
     return;
   }
-  /* Only a file on this device (charter §4.2): a dropped or pasted web
-   * address arrives as an https:// GFile, and GVfs would fetch it directly
-   * from the user's IP address, outside GhNetHttp and Tor, before the send
-   * sheet even opens (W18 review B1). Remote GVfs locations (smb://, sftp://)
-   * are refused the same way; nothing is queried or read. */
-  g_autofree gchar *path = g_file_is_native(file) ? g_file_get_path(file) : NULL;
-  if (!g_file_is_native(file) || gh_attachment_path_on_remote_mount(path)) {
-    /* A GVfs FUSE path (W25, as gh-mls-media.h): the same remote location. */
-    g_debug("groundhog-attachment-ui: refused non-local file");
-    toast(ui, _("Only files on this device can be sent"));
+  if (op->files->len == op->selection->len) {
+    offer_prepared(ui, g_steal_pointer(&op->files), NULL, op->group);
+    load_op_free(op);
     return;
   }
-  if (ui->loading)
-    g_cancellable_cancel(ui->loading);
-  g_clear_object(&ui->loading);
-  ui->loading = g_cancellable_new();
-  LoadOp *op = g_new0(LoadOp, 1);
-  op->window = g_object_ref(GTK_WIDGET(window));
-  op->cancellable = g_object_ref(ui->loading);
-  g_debug("groundhog-attachment-ui: querying offered file");
+  GFile *file = g_ptr_array_index(op->selection, op->files->len);
   g_file_query_info_async(file,
                           G_FILE_ATTRIBUTE_STANDARD_TYPE "," G_FILE_ATTRIBUTE_STANDARD_SIZE ","
                           G_FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME ","
@@ -845,6 +959,81 @@ gh_attachment_ui_offer_file(GhWindow *window, GFile *file)
                           G_FILE_QUERY_INFO_NONE, G_PRIORITY_DEFAULT, op->cancellable,
                           on_file_info, op);
 }
+
+/* Refuse remote paths, including GVfs FUSE, before querying any of them. */
+static gboolean
+file_is_local(GFile *file)
+{
+  g_autofree gchar *path = g_file_is_native(file) ? g_file_get_path(file) : NULL;
+  return path && !gh_attachment_path_on_remote_mount(path);
+}
+
+void
+gh_attachment_ui_offer_file(GhWindow *window, GFile *file)
+{
+  g_return_if_fail(GH_IS_WINDOW(window));
+  g_return_if_fail(G_IS_FILE(file));
+  GhAttachmentUi *ui = ui_of(GTK_WIDGET(window));
+  if (!ui)
+    return;
+  if (!file_is_local(file)) {
+    toast(ui, _("Only files on this device can be sent"));
+    return;
+  }
+  GhConversation *group = group_of(ui, gh_conversation_view_get_conversation(ui->view));
+  LoadOp *op = load_op_new(ui, group);
+  g_ptr_array_add(op->selection, g_object_ref(file));
+  load_next(op);
+}
+
+#if GROUNDHOG_HAVE_MLS_UI
+static void
+load_group_selection(LoadOp *op, GListModel *files)
+{
+  GhAttachmentUi *ui = load_ui(op);
+  guint count = files ? g_list_model_get_n_items(files) : 0;
+  if (!ui || !count) {
+    load_op_free(op);
+    return;
+  }
+  if (count > GH_MLS_IMETA_MAX_ATTACHMENTS) {
+    g_autofree gchar *text =
+      g_strdup_printf(_("Choose up to %u files"), GH_MLS_IMETA_MAX_ATTACHMENTS);
+    toast(ui, text);
+    load_op_free(op);
+    return;
+  }
+  for (guint i = 0; i < count; i++) {
+    g_autoptr(GFile) file = g_list_model_get_item(files, i);
+    if (!file_is_local(file)) {
+      toast(ui, _("Only files on this device can be sent"));
+      load_op_free(op);
+      return;
+    }
+    g_ptr_array_add(op->selection, g_steal_pointer(&file));
+  }
+  load_next(op);
+}
+
+void
+gh_attachment_ui_offer_group_files(GhWindow *window, GListModel *files)
+{
+  GhAttachmentUi *ui = ui_of(GTK_WIDGET(window));
+  GhConversation *group = ui
+    ? group_of(ui, gh_conversation_view_get_conversation(ui->view)) : NULL;
+  if (group)
+    load_group_selection(load_op_new(ui, group), files);
+}
+
+static void
+on_group_files_chosen(GObject *source, GAsyncResult *result, gpointer data)
+{
+  LoadOp *op = data;
+  g_autoptr(GListModel) files =
+    gtk_file_dialog_open_multiple_finish(GTK_FILE_DIALOG(source), result, NULL);
+  load_group_selection(op, files);
+}
+#endif
 
 static void
 on_file_chosen(GObject *source, GAsyncResult *result, gpointer data)
@@ -969,12 +1158,23 @@ static void
 on_attach_requested(GhComposer *composer, GtkWidget *window)
 {
   (void)composer;
-  if (!ui_of(window))
+  GhAttachmentUi *ui = ui_of(window);
+  if (!ui)
     return;
   g_autoptr(GtkFileDialog) dialog = gtk_file_dialog_new();
-  gtk_file_dialog_set_title(dialog, _("Attach File"));
   gtk_file_dialog_set_accept_label(dialog, _("_Attach"));
   gtk_file_dialog_set_modal(dialog, TRUE);
+#if GROUNDHOG_HAVE_MLS_UI
+  GhConversation *group = group_of(ui, gh_conversation_view_get_conversation(ui->view));
+  if (group) {
+    LoadOp *op = load_op_new(ui, group);
+    gtk_file_dialog_set_title(dialog, _("Attach Files"));
+    gtk_file_dialog_open_multiple(dialog, GTK_WINDOW(window), op->cancellable,
+                                  on_group_files_chosen, op);
+    return;
+  }
+#endif
+  gtk_file_dialog_set_title(dialog, _("Attach File"));
   gtk_file_dialog_open(dialog, GTK_WINDOW(window), NULL, on_file_chosen, g_object_ref(window));
 }
 
@@ -1335,6 +1535,8 @@ on_attachments_reset(GtkWidget *window)
   GhAttachmentUi *ui = ui_of(window);
   if (!ui)
     return;
+  if (ui->loading)
+    g_cancellable_cancel(ui->loading);
   close_offer(ui);
   update_can_attach(ui);
 }

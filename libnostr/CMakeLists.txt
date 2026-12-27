@@ -57,6 +57,7 @@ set(LIBNOSTR_SOURCES
   src/connection.c
   src/relay.c
   src/relay_auth.c
+  src/auth_session.c
   src/subscription.c
   src/keys.c
   src/json.c
@@ -485,6 +486,16 @@ if(LIBNOSTR_BUILD_TESTS)
       nostrc_describe_test(libnostr_relay_auth_${_case} OWNER libnostr TARGETS test_relay_auth)
     endif()
   endforeach()
+
+  # nostrc-090as: the transport-neutral NIP-42 session (no sockets).
+  add_executable(test_auth_session tests/test_auth_session.c)
+  target_link_libraries(test_auth_session PRIVATE nostr)
+  target_include_directories(test_auth_session PRIVATE include)
+  add_test(NAME libnostr_auth_session COMMAND test_auth_session)
+  set_tests_properties(libnostr_auth_session PROPERTIES TIMEOUT 30 LABELS "libnostr;auth")
+  if(COMMAND nostrc_describe_test)
+    nostrc_describe_test(libnostr_auth_session OWNER libnostr TARGETS test_auth_session)
+  endif()
 
   add_executable(test_publish_cancel tests/test_publish_cancel.c)
   target_link_libraries(test_publish_cancel PRIVATE ${_nostr_internal_test_lib} Threads::Threads)

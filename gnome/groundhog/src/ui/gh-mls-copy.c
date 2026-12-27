@@ -119,6 +119,9 @@ gh_mls_error_copy(const GError *error)
                         "it’s done."));
     case GH_MLS_SERVICE_ERROR_REFUSED:
       return g_strdup(_("The group’s relays refused the change. Nothing was changed."));
+    case GH_MLS_SERVICE_ERROR_LEAVE_AFTER_STEP_DOWN:
+      return g_strdup(_("The admin change was sent, but the request to leave couldn’t start. "
+                        "Review the group and try leaving again."));
     case GH_MLS_SERVICE_ERROR_SUPERSEDED:
       return g_strdup(_("Another member changed the group at the same time. Try again."));
     case GH_MLS_SERVICE_ERROR_NO_RELAYS:

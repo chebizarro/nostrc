@@ -410,8 +410,19 @@ activity_window(gpointer data, const gchar *room, gint64 first, gint64 last,
 
 static const GhAgentActivityStorage activity_storage = { .window = activity_window };
 
+static GVariant *
+delegate_load_departures(gpointer data, const gchar *room, GError **error)
+{
+  GhStoreMls *self = data;
+  g_autofree gchar *group = NULL;
+  if (!check_open(self, error) || !gh_message_mls_room_split(room, &group))
+    return NULL;
+  return gh_store_mls_load_departures(self->store, group, error);
+}
+
 static const GhConversationDelegate mls_delegate = {
   .activity = &activity_storage,
+  .load_departures = delegate_load_departures,
   .has_wrap = delegate_has_wrap,
   .has_rumor = delegate_has_rumor,
   .admit = delegate_admit,
@@ -604,9 +615,10 @@ gh_store_mls_attach(GhStoreMls *self, GhConversationStore *model, guint page_siz
   g_autoptr(GArray) ids = g_array_new(FALSE, FALSE, sizeof(gint64));
   g_autoptr(GPtrArray) groups = g_ptr_array_new_with_free_func(g_free);
   sqlite3_stmt *stmt = prepare(store,
-    "SELECT id, backend_key FROM conversations c WHERE backend = 3 AND "
+    "SELECT id, backend_key FROM conversations c WHERE backend = 3 AND ("
     "EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id "
-      "AND m.kind IN (?1, ?2, ?3, 1201, 1202)) "
+      "AND m.kind IN (?1, ?2, ?3, 1201, 1202)) OR "
+    "EXISTS (SELECT 1 FROM mls_departures d WHERE d.conversation_id = c.id)) "
     "ORDER BY last_activity DESC, backend_key", error);
   if (!stmt)
     return FALSE;

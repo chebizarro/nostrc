@@ -299,6 +299,13 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
           <object class="AdwPreferencesGroup">
             <property name="title" translatable="yes">History</property>
             <child>
+              <object class="AdwActionRow" id="storage_used_row">
+                <property name="title" translatable="yes">Storage Used</property>
+                <property name="subtitle" translatable="yes">Message database size is unavailable</property>
+                <property name="use-markup">false</property>
+              </object>
+            </child>
+            <child>
               <object class="AdwComboRow" id="retention_row">
                 <property name="title" translatable="yes">Keep Messages</property>
                 <property name="subtitle" translatable="yes">Messages received longer ago are deleted from this device only; relays may still hold encrypted copies</property>
@@ -435,6 +442,53 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
         <property name="name">network</property>
         <property name="title" translatable="yes">Network</property>
         <property name="icon-name">network-transmit-receive-symbolic</property>
+        <child>
+          <object class="AdwPreferencesGroup">
+            <property name="title" translatable="yes">Relay Status</property>
+            <property name="description" translatable="yes">Connections used to receive private messages</property>
+            <child>
+              <object class="GtkListBox" id="relay_status_list">
+                <property name="selection-mode">0</property>
+                <style>
+                  <class name="boxed-list"/>
+                </style>
+                <accessibility>
+                  <property name="label" translatable="yes">Relay Status</property>
+                </accessibility>
+                <child type="placeholder">
+                  <object class="GtkLabel">
+                    <property name="label" translatable="yes">No active message relays</property>
+                    <property name="wrap">true</property>
+                    <property name="margin-top">12</property>
+                    <property name="margin-bottom">12</property>
+                    <style>
+                      <class name="dim-label"/>
+                    </style>
+                  </object>
+                </child>
+              </object>
+            </child>
+            <child>
+              <object class="AdwActionRow" id="private_relays_row">
+                <property name="title" translatable="yes">Private Message Relays…</property>
+                <property name="subtitle" translatable="yes">Choose where people can deliver encrypted messages to you</property>
+                <property name="visible">false</property>
+                <property name="activatable-widget">private_relays_button</property>
+                <child type="suffix">
+                  <object class="GtkButton" id="private_relays_button">
+                    <property name="label" translatable="yes">_Edit</property>
+                    <property name="use-underline">true</property>
+                    <property name="valign">3</property>
+                    <property name="action-name">prefs.setup-relays</property>
+                    <accessibility>
+                      <property name="label" translatable="yes">Edit private message relays</property>
+                    </accessibility>
+                  </object>
+                </child>
+              </object>
+            </child>
+          </object>
+        </child>
         <child>
           <object class="AdwPreferencesGroup">
             <property name="title" translatable="yes">Connection</property>
@@ -962,6 +1016,38 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
                     </style>
                   </object>
                 </child>
+              </object>
+            </child>
+            <child>
+              <object class="AdwActionRow" id="identity_verify_row">
+                <property name="visible">false</property>
+                <property name="title" translatable="yes">Public Key</property>
+                <property name="subtitle" translatable="yes">Compare the key with another device or with someone you trust</property>
+                <property name="activatable-widget">identity_verify_button</property>
+                <child type="suffix">
+                  <object class="GtkButton" id="identity_verify_button">
+                    <property name="label" translatable="yes">_Verify…</property>
+                    <property name="use-underline">true</property>
+                    <property name="valign">3</property>
+                    <property name="action-name">prefs.verify-key</property>
+                    <accessibility>
+                      <property name="label" translatable="yes">Verify your public key</property>
+                    </accessibility>
+                  </object>
+                </child>
+              </object>
+            </child>
+            <child>
+              <object class="AdwActionRow" id="signer_selected_row">
+                <property name="visible">false</property>
+                <property name="title" translatable="yes">Selected Signer</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwActionRow" id="signer_resolved_row">
+                <property name="visible">false</property>
+                <property name="title" translatable="yes">Current Signer</property>
+                <property name="use-markup">false</property>
               </object>
             </child>
             <child>

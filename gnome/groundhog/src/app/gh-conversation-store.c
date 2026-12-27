@@ -189,6 +189,23 @@ delegate_for(GhConversationStore *self, GhConversationBackend backend, gpointer 
   return self->has_delegate ? &self->delegate : NULL;
 }
 
+GVariant *
+gh_conversation_store_load_departures(GhConversationStore *self, GhConversation *conversation)
+{
+  gpointer data = NULL;
+  const GhConversationDelegate *delegate =
+    delegate_for(self, gh_conversation_get_backend(conversation), &data);
+  if (!delegate || !delegate->load_departures)
+    return NULL;
+  g_autoptr(GError) error = NULL;
+  GVariant *rows = delegate->load_departures(data, gh_conversation_get_room_id(conversation),
+                                              &error);
+  if (error)
+    g_message("Groundhog could not read group departures: %s", error->message);
+  return rows;
+}
+
+
 static void
 detach_conversations(GPtrArray *conversations)
 {

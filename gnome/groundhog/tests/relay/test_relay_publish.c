@@ -611,6 +611,7 @@ auth_id_at(AuthFixture *fixture, guint index, const gchar *challenge)
                                             g_get_real_time() / G_USEC_PER_SEC,
                                             id, &error));
   g_assert_no_error(error);
+  assert_auth_from_session_template(g_ptr_array_index(fixture->sent_auth, index));
   return g_strdup(id);
 }
 

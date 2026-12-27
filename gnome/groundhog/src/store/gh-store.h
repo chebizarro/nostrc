@@ -413,6 +413,15 @@ gboolean gh_store_get_draft(GhStore *store, gint64 conversation_id,
 gboolean gh_store_forget_conversation(GhStore *store, gint64 conversation_id,
                                       GError **error);
 
+/* Local MLS history. Rows never count as messages or unread items. */
+gboolean gh_store_mls_record_departure(GhStore *store, const gchar *group_id,
+                                       gint64 epoch, const gchar *pubkey, gint64 at,
+                                       GError **error);
+gboolean gh_store_mls_rewind_departures(GhStore *store, const gchar *group_id,
+                                        gint64 fork_epoch, GError **error);
+/* Owned a(sx): (pubkey, unix seconds) in timeline order. */
+GVariant *gh_store_mls_load_departures(GhStore *store, const gchar *group_id, GError **error);
+
 /* Disappearing messages (charter §3.7, G07): conversations.disappearing_s,
  * the timer (seconds, 0 = off) given to the account's own messages in the
  * conversation. Bounded by GH_STORE_MAX_DISAPPEARING; which values a user
@@ -861,7 +870,7 @@ gboolean gh_store_checkpoint(GhStore *store, GError **error);
  * Ordered, append-only migrations; each runs in one transaction that also
  * records it in schema_migrations and sets PRAGMA user_version. A store with
  * a higher user_version is refused (NEWER_SCHEMA). */
-#define GH_STORE_SCHEMA_VERSION 17
+#define GH_STORE_SCHEMA_VERSION 18
 
 typedef struct {
   gint version;

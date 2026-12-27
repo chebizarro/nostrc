@@ -2947,6 +2947,78 @@ gh_store_note_committed_expiry(GhStore *store, gint64 expires_at)
 }
 
 gboolean
+gh_store_mls_record_departure(GhStore *store, const gchar *group_id, gint64 epoch,
+                              const gchar *pubkey, gint64 at, GError **error)
+{
+  sqlite3_stmt *stmt = store_prepare(store,
+    "INSERT INTO mls_departures (conversation_id, epoch, pubkey, created_at)"
+    " SELECT id, ?3, ?4, ?5 FROM conversations"
+    " WHERE backend = ?1 AND backend_key = ?2 AND forgotten_before < ?5"
+    " ON CONFLICT(conversation_id, epoch, pubkey) DO NOTHING", error);
+  if (!stmt)
+    return FALSE;
+  BIND(sqlite3_bind_int(stmt, 1, GH_STORE_BACKEND_MLS));
+  BIND(bind_text(stmt, 2, group_id));
+  BIND(sqlite3_bind_int64(stmt, 3, epoch));
+  BIND(bind_text(stmt, 4, pubkey));
+  BIND(sqlite3_bind_int64(stmt, 5, at));
+  gboolean ok = store_step_done(store, stmt, "Recording an MLS departure", error);
+  sqlite3_finalize(stmt);
+  return ok;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
+gboolean
+gh_store_mls_rewind_departures(GhStore *store, const gchar *group_id, gint64 fork_epoch,
+                               GError **error)
+{
+  sqlite3_stmt *stmt = store_prepare(store,
+    "DELETE FROM mls_departures WHERE epoch > ?3 AND conversation_id IN"
+    " (SELECT id FROM conversations WHERE backend = ?1 AND backend_key = ?2)", error);
+  if (!stmt)
+    return FALSE;
+  BIND(sqlite3_bind_int(stmt, 1, GH_STORE_BACKEND_MLS));
+  BIND(bind_text(stmt, 2, group_id));
+  BIND(sqlite3_bind_int64(stmt, 3, fork_epoch));
+  gboolean ok = store_step_done(store, stmt, "Withdrawing replaced MLS departures", error);
+  sqlite3_finalize(stmt);
+  return ok;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
+GVariant *
+gh_store_mls_load_departures(GhStore *store, const gchar *group_id, GError **error)
+{
+  sqlite3_stmt *stmt = store_prepare(store,
+    "SELECT d.pubkey, d.created_at FROM mls_departures d"
+    " JOIN conversations c ON c.id = d.conversation_id"
+    " WHERE c.backend = ?1 AND c.backend_key = ?2 ORDER BY d.created_at, d.epoch, d.pubkey", error);
+  if (!stmt)
+    return NULL;
+  g_auto(GVariantBuilder) rows = G_VARIANT_BUILDER_INIT(G_VARIANT_TYPE("a(sx)"));
+  BIND(sqlite3_bind_int(stmt, 1, GH_STORE_BACKEND_MLS));
+  BIND(bind_text(stmt, 2, group_id));
+  for (;;) {
+    gboolean row = FALSE;
+    if (!store_step_row(store, stmt, &row, "Reading MLS departures", error))
+      goto fail;
+    if (!row)
+      break;
+    g_variant_builder_add(&rows, "(sx)", sqlite3_column_text(stmt, 0),
+                          (gint64)sqlite3_column_int64(stmt, 1));
+  }
+  sqlite3_finalize(stmt);
+  return g_variant_ref_sink(g_variant_builder_end(&rows));
+fail:
+  sqlite3_finalize(stmt);
+  return NULL;
+}
+
+gboolean
 gh_store_get_timer_change(GhStore *store, gint64 conversation_id, gint64 *out_seconds,
                           gint64 *out_changed_at, GError **error)
 {
@@ -4912,6 +4984,8 @@ gh_store_forget_conversation(GhStore *store, gint64 conversation_id, GError **er
   if (!store_exec_id(store, MEDIA_FORGET("d.conversation_id = ?1", "k.conversation_id <> ?1"),
                      conversation_id, 0, error) ||
       !store_exec_id(store, "DELETE FROM messages WHERE conversation_id = ?1",
+                     conversation_id, 0, error) ||
+      !store_exec_id(store, "DELETE FROM mls_departures WHERE conversation_id = ?1",
                      conversation_id, 0, error) ||
       !store_exec_id(store, "DELETE FROM participants WHERE conversation_id = ?1",
                      conversation_id, 0, error) ||

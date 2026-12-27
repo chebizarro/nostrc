@@ -46,7 +46,8 @@ G_BEGIN_DECLS
  *    Private-sync callers guarantee current account kind-10013 destinations,
  *    on separate sockets; no write-relay or discovery fallback. Everything else is EPHEMERAL: a
  *    fresh key per connection from the relay layer
- *    (gh_relay_auth_sign_ephemeral(); R2, never reused, wiped once signed).
+ *    (gh_relay_auth_attempt_start() EPHEMERAL; R2, never reused, wiped once
+ *    signed).
  *    AUTH is lazy either way (gh-relay-auth.h): nothing is signed unless the
  *    relay sent a challenge and then refused the REQ/EVENT as
  *    "auth-required:", so a relay that does not demand AUTH sees the same

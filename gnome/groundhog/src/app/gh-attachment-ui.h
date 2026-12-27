@@ -22,8 +22,9 @@ typedef struct {
  * Attachments in the window (privacy charter §6, D6, §7.7, §7.14, G22):
  *
  *  - Sending. The composer's attach button opens GtkFileDialog (the portal);
- *    a dropped file or a pasted image takes the same path. A file over the
- *    size limit (GH_BLOSSOM_MAX_FILE_SIZE, D6) is refused before it is read.
+ *    MLS groups can select several files and add a caption; DMs select one
+ *    file. A dropped file or a pasted image takes the same preparation path.
+ *    The byte budget (GH_BLOSSOM_MAX_FILE_SIZE, D6) applies to the selection.
  *    The file is prepared in memory (JPEG/PNG metadata removed; a damaged
  *    JPEG or PNG is refused rather than sent with it) and shown in the
  *    GhAttachmentSheet: name, size, the photo (after the decode guard),
@@ -73,10 +74,10 @@ typedef struct {
   /* Verified 0x800b Blossom endpoints (transfer full). NULL: no media policy;
    * an empty vector: the policy names no usable Blossom endpoint. */
   GStrv (*dup_policy_servers)(GhConversation *conversation, gpointer data);
-  /* Seal, upload and send file (metadata already removed) named name, using
+  /* Seal and upload each file, then send one message with caption, using
    * this sheet's server list rather than a later client/settings snapshot. */
-  void (*send_async)(GhConversation *conversation, GBytes *file, const gchar *name,
-                     const gchar *mime, const gchar *const *servers,
+  void (*send_async)(GhConversation *conversation, const GhAttachmentInput *files,
+                     guint n_files, const gchar *caption, const gchar *const *servers,
                      GCancellable *cancellable, GAsyncReadyCallback callback,
                      gpointer user_data, gpointer data);
   /* out_server: as gh_attachments_upload_finish(). */
@@ -109,6 +110,10 @@ void gh_attachment_ui_groups_changed(GhWindow *window);
 void gh_attachment_ui_offer_bytes(GhWindow *window, GBytes *bytes, const gchar *name,
                                   const gchar *mime);
 void gh_attachment_ui_offer_file(GhWindow *window, GFile *file);
+#if GROUNDHOG_HAVE_MLS_UI
+/* Offer a native group selection through the same loader as the file picker. */
+void gh_attachment_ui_offer_group_files(GhWindow *window, GListModel *files);
+#endif
 /* The sheet of the file being offered, or NULL. */
 GhAttachmentSheet *gh_attachment_ui_get_sheet(GhWindow *window);
 

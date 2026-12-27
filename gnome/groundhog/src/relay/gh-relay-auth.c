@@ -26,8 +26,6 @@ struct _GhRelayAuthAttempt {
   gint refs;
   GhRelayAuthSigner *signer;        /* ACCOUNT only; NULL for EPHEMERAL */
   GCancellable *cancellable;
-  gchar *url;
-  gchar *challenge;
   gchar *unsigned_json;
   GhRelayAuthAttemptFunc callback;
   gpointer owner;                   /* NULL once dropped or completed */
@@ -127,38 +125,16 @@ gh_relay_auth_signer_get_generation(const GhRelayAuthSigner *signer)
   return signer ? signer->generation : 0;
 }
 
+const gchar *
+gh_relay_auth_signer_get_expected_pubkey(const GhRelayAuthSigner *signer)
+{
+  return signer ? signer->expected_pubkey : NULL;
+}
+
 gboolean
 gh_relay_auth_is_required(const gchar *message)
 {
   return message && g_str_has_prefix(message, "auth-required:");
-}
-
-gchar *
-gh_relay_auth_build_unsigned(const gchar *relay_url, const gchar *challenge,
-                             const gchar *pubkey, gint64 created_at)
-{
-  g_return_val_if_fail(relay_url != NULL && challenge != NULL, NULL);
-  NostrEvent *event = nostr_event_new();
-  NostrTags *tags = nostr_tags_new(2, nostr_tag_new("relay", relay_url, NULL),
-                                   nostr_tag_new("challenge", challenge, NULL));
-  if (!event || !tags) {
-    if (tags)
-      nostr_tags_free(tags);
-    if (event)
-      nostr_event_free(event);
-    return NULL;
-  }
-  nostr_event_set_kind(event, GH_RELAY_AUTH_KIND);
-  nostr_event_set_created_at(event, created_at);
-  nostr_event_set_content(event, "");
-  if (pubkey)
-    nostr_event_set_pubkey(event, pubkey);
-  nostr_event_set_tags(event, tags);
-  char *raw = nostr_event_serialize_compact(event);
-  nostr_event_free(event);
-  gchar *json = raw ? g_strdup(raw) : NULL;
-  free(raw);
-  return json;
 }
 
 /* Hex secret -> 32 bytes in locked, wiped-on-free memory. */
@@ -183,14 +159,13 @@ secret_from_hex(const gchar *hex, nostr_secure_buf *out)
   return TRUE;
 }
 
-gchar *
-gh_relay_auth_sign_ephemeral(const gchar *relay_url, const gchar *challenge,
-                             gint64 created_at, GError **error)
+/* @unsigned_json signed with a freshly generated keypair whose secret is
+ * wiped before this returns. Every call uses a new key. */
+static gchar *
+sign_ephemeral(const gchar *unsigned_json, GError **error)
 {
-  g_return_val_if_fail(relay_url != NULL && challenge != NULL, NULL);
   gchar *signed_json = NULL;
   NostrEvent *event = NULL;
-  NostrTags *tags = NULL;
   nostr_secure_buf secret = {0};
   char *secret_hex = nostr_key_generate_private();
   char *pubkey = secret_hex ? nostr_key_get_public(secret_hex) : NULL;
@@ -202,15 +177,9 @@ gh_relay_auth_sign_ephemeral(const gchar *relay_url, const gchar *challenge,
   if (!pubkey || !have_secret)
     goto out;
   event = nostr_event_new();
-  tags = nostr_tags_new(2, nostr_tag_new("relay", relay_url, NULL),
-                        nostr_tag_new("challenge", challenge, NULL));
-  if (!event || !tags)
+  if (!event || nostr_event_deserialize_compact(event, unsigned_json, NULL) != 1)
     goto out;
-  nostr_event_set_kind(event, GH_RELAY_AUTH_KIND);
-  nostr_event_set_created_at(event, created_at);
-  nostr_event_set_content(event, "");
   nostr_event_set_pubkey(event, pubkey);
-  nostr_event_set_tags(event, g_steal_pointer(&tags));
   if (nostr_event_sign_secure(event, &secret) == 0) {
     char *raw = nostr_event_serialize_compact(event);
     signed_json = raw ? g_strdup(raw) : NULL;
@@ -219,8 +188,6 @@ gh_relay_auth_sign_ephemeral(const gchar *relay_url, const gchar *challenge,
 out:
   if (have_secret)
     secure_free(&secret);
-  if (tags)
-    nostr_tags_free(tags);
   if (event)
     nostr_event_free(event);
   free(pubkey);
@@ -305,34 +272,27 @@ attempt_unref(GhRelayAuthAttempt *attempt)
     gh_relay_auth_signer_unref(signer);
   }
   g_clear_object(&attempt->cancellable);
-  g_free(attempt->url);
-  g_free(attempt->challenge);
   g_free(attempt->unsigned_json);
   g_free(attempt);
 }
 
-/* Verifies and hands the result to a still-attached owner, then drops the
- * operation's reference. */
+/* Hands the result to a still-attached owner (whose session verifies it),
+ * then drops the operation's reference. */
 static void
 complete(GhRelayAuthAttempt *attempt, const gchar *signed_json, GError *error)
 {
   GhRelayAuthSigner *signer = attempt->signer;
   if (attempt->owner) {
-    gchar id[65] = {0};
     if (!error && signer && gh_relay_auth_signer_is_revoked(signer))
       g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
                           "AUTH signer revoked with its account generation");
     if (!error && !signed_json)
       g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_FAILED,
                           "AUTH signer returned no event");
-    if (!error)
-      gh_relay_auth_verify_signed(signed_json, attempt->url, attempt->challenge,
-                                  signer ? signer->expected_pubkey : NULL,
-                                  g_get_real_time() / G_USEC_PER_SEC, id, &error);
     gpointer owner = attempt->owner;
     attempt->owner = NULL;
     attempt_unref(attempt); /* the owner's reference */
-    attempt->callback(owner, error ? NULL : signed_json, error ? NULL : id, error);
+    attempt->callback(owner, error ? NULL : signed_json, error);
   }
   g_clear_error(&error);
   attempt_unref(attempt);   /* the operation's reference */
@@ -359,8 +319,7 @@ begin_sign(gpointer data)
   if (!attempt->signer) {
     /* EPHEMERAL: a new key for this attempt only, wiped once signed. */
     GError *error = NULL;
-    g_autofree gchar *signed_json = gh_relay_auth_sign_ephemeral(
-      attempt->url, attempt->challenge, g_get_real_time() / G_USEC_PER_SEC, &error);
+    g_autofree gchar *signed_json = sign_ephemeral(attempt->unsigned_json, &error);
     complete(attempt, signed_json, error);
     return G_SOURCE_REMOVE;
   }
@@ -371,29 +330,21 @@ begin_sign(gpointer data)
 
 GhRelayAuthAttempt *
 gh_relay_auth_attempt_start(GhRelayAuthMode mode, GhRelayAuthSigner *signer,
-                            guint64 generation, const gchar *relay_url,
-                            const gchar *challenge, GhRelayAuthAttemptFunc callback,
+                            guint64 generation, const gchar *unsigned_json,
+                            GhRelayAuthAttemptFunc callback,
                             gpointer owner, GError **error)
 {
-  g_return_val_if_fail(relay_url && challenge && callback && owner, NULL);
+  g_return_val_if_fail(unsigned_json && callback && owner, NULL);
   if (mode == GH_RELAY_AUTH_NONE) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
                         "AUTH is not enabled for this relay");
     return NULL;
   }
-  gchar *unsigned_json = NULL;
   if (mode == GH_RELAY_AUTH_ACCOUNT) {
     if (!signer || gh_relay_auth_signer_is_revoked(signer) ||
         signer->generation != generation) {
       g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
                           "AUTH signer does not belong to this account generation");
-      return NULL;
-    }
-    unsigned_json = gh_relay_auth_build_unsigned(relay_url, challenge,
-      signer->expected_pubkey, g_get_real_time() / G_USEC_PER_SEC);
-    if (!unsigned_json) {
-      g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                          "could not build the AUTH event");
       return NULL;
     }
   } else {
@@ -403,9 +354,7 @@ gh_relay_auth_attempt_start(GhRelayAuthMode mode, GhRelayAuthSigner *signer,
   attempt->refs = 2; /* the owner, and the pending idle/sign operation */
   attempt->signer = signer ? gh_relay_auth_signer_ref(signer) : NULL;
   attempt->cancellable = g_cancellable_new();
-  attempt->url = g_strdup(relay_url);
-  attempt->challenge = g_strdup(challenge);
-  attempt->unsigned_json = unsigned_json;
+  attempt->unsigned_json = g_strdup(unsigned_json);
   attempt->callback = callback;
   attempt->owner = owner;
   if (signer) {

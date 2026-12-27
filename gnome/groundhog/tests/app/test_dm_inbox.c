@@ -6,6 +6,7 @@
  * a mock signer on a private bus. Every relay frame is injected through the
  * scopes the inbox opened; nothing sleeps. */
 #include "gh-account-auth.h"
+#include "gh-test-auth-template.h"
 #include "gh-dm-inbox.h"
 #include "gh-inbox-status.h"
 #include "gh-status.h"
@@ -1733,6 +1734,7 @@ test_auth_own_inbox(void)
   gh_test_spin_until(auth_sent, a);
   g_autofree gchar *id = verified_auth_id(a, 0, INBOX_A, "challenge-a");
   g_assert_cmpuint(a->resubscribes, ==, 0);
+  g_assert_false(gh_dm_inbox_relay_is_authenticated(f.inbox, INBOX_A));
   gh_relay_scope_notice(a->scope, INBOX_A, GH_RELAY_NOTICE_OK, id, TRUE, "");
   g_assert_cmpuint(a->resubscribes, ==, 1);
 
@@ -1745,6 +1747,9 @@ test_auth_own_inbox(void)
   gh_test_spin_until(live_and_settled, f.inbox);
   g_assert_cmpuint(counters(f.inbox).admitted, ==, 1);
   g_assert_cmpint(relay_state(f.inbox, INBOX_A, NULL), ==, GH_DM_INBOX_RELAY_LIVE);
+  g_assert_cmpint(relay_state(f.inbox, INBOX_B, NULL), ==, GH_DM_INBOX_RELAY_LIVE);
+  g_assert_true(gh_dm_inbox_relay_is_authenticated(f.inbox, INBOX_A));
+  g_assert_false(gh_dm_inbox_relay_is_authenticated(f.inbox, INBOX_B));
   g_assert_cmpuint(f.signer.calls, ==, 3); /* one AUTH, two decrypts */
 
   /* B, after a reconnect, wants AUTH too; the user declines. */
@@ -1772,6 +1777,7 @@ test_auth_own_inbox(void)
 
   /* A, approved before, may sign again after its reconnect. */
   gh_relay_scope_notice(a->scope, INBOX_A, GH_RELAY_NOTICE_DISCONNECTED, NULL, FALSE, NULL);
+  g_assert_false(gh_dm_inbox_relay_is_authenticated(f.inbox, INBOX_A));
   require_auth(a, "challenge-a2");
   AuthWait second = { a, 2 };
   gh_test_spin_until(auths_sent, &second);
@@ -1794,11 +1800,9 @@ typedef struct {
 } AttemptResult;
 
 static void
-on_attempt(gpointer owner, const gchar *signed_json, const gchar *event_id,
-           const GError *error)
+on_attempt(gpointer owner, const gchar *signed_json, const GError *error)
 {
   AttemptResult *result = owner;
-  (void)event_id;
   result->done = TRUE;
   result->signed_json = g_strdup(signed_json);
   result->error = error ? g_error_copy(error) : NULL;
@@ -1844,9 +1848,11 @@ start_attempt(GhAccountAuth *auth, const gchar *url, const gchar *challenge,
               AttemptResult *result)
 {
   g_autoptr(GError) error = NULL;
+  g_autofree gchar *template_json = gh_test_auth_template(url, challenge,
+    gh_relay_auth_signer_get_expected_pubkey(gh_account_auth_get_signer(auth)));
   GhRelayAuthAttempt *attempt = gh_relay_auth_attempt_start(
     GH_RELAY_AUTH_ACCOUNT, gh_account_auth_get_signer(auth), gh_account_auth_get_generation(auth),
-    url, challenge, on_attempt, result, &error);
+    template_json, on_attempt, result, &error);
   g_assert_no_error(error);
   g_assert_nonnull(attempt);
   return attempt;
@@ -1930,8 +1936,9 @@ test_auth_one_prompt_per_relay(void)
   g_assert_null(d1.signed_json);
   g_assert_true(gh_relay_auth_signer_is_revoked(gh_account_auth_get_signer(auth)));
   g_autoptr(GError) error = NULL;
+  g_autofree gchar *late = gh_test_auth_template(INBOX_A, "late", NULL);
   g_assert_null(gh_relay_auth_attempt_start(GH_RELAY_AUTH_ACCOUNT,
-    gh_account_auth_get_signer(auth), gh_account_auth_get_generation(auth), INBOX_A, "late",
+    gh_account_auth_get_signer(auth), gh_account_auth_get_generation(auth), late,
     on_attempt, &d1, &error));
   g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
   f.signer.hold = FALSE;

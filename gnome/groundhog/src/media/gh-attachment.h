@@ -78,6 +78,13 @@ typedef struct {
   gboolean may_have_metadata; /* another type: show the one-time notice */
 } GhAttachmentPrepared;
 
+/* Borrowed input to a group send; the async sender snapshots it. */
+typedef struct {
+  GBytes *bytes;
+  const gchar *name;
+  const gchar *mime;
+} GhAttachmentInput;
+
 void gh_attachment_prepared_free(GhAttachmentPrepared *prepared);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(GhAttachmentPrepared, gh_attachment_prepared_free)
 

@@ -162,18 +162,12 @@ template $GhAttachmentSheet: Adw.Dialog {
               ]
             }
 
-            ListBox {
+            ListBox file_list {
               selection-mode: none;
 
               styles [
                 "boxed-list",
               ]
-
-              Adw.ActionRow file_row {
-                use-markup: false;
-                title-lines: 2;
-                title-selectable: true;
-              }
 
               Adw.ActionRow metadata_row {
                 use-markup: false;
@@ -183,6 +177,19 @@ template $GhAttachmentSheet: Adw.Dialog {
                   icon-name: "emblem-ok-symbolic";
                   accessible-role: presentation;
                 }
+              }
+            }
+
+            ListBox {
+              visible: false;
+              selection-mode: none;
+
+              styles [
+                "boxed-list",
+              ]
+
+              Adw.EntryRow caption_entry {
+                title: _("Caption (Optional)");
               }
             }
 

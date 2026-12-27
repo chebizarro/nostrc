@@ -41,8 +41,8 @@ dup_policy_servers(GhConversation *conversation, gpointer data)
 }
 
 static void
-send_async(GhConversation *conversation, GBytes *file, const gchar *name, const gchar *mime,
-           const gchar *const *servers, GCancellable *cancellable,
+send_async(GhConversation *conversation, const GhAttachmentInput *inputs, guint n_files,
+           const gchar *caption, const gchar *const *servers, GCancellable *cancellable,
            GAsyncReadyCallback callback, gpointer user_data, gpointer data)
 {
   GhMlsAttachments *files = data;
@@ -54,8 +54,8 @@ send_async(GhConversation *conversation, GBytes *file, const gchar *name, const 
     g_object_unref(task);
     return;
   }
-  gh_mls_attachments_send_on_servers_async(files, group, file, name, mime, NULL, servers,
-                                           cancellable, callback, user_data);
+  gh_mls_attachments_send_batch_async(files, group, inputs, n_files, caption, servers,
+                                      cancellable, callback, user_data);
 }
 
 static gboolean

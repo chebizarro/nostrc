@@ -2202,8 +2202,16 @@ pending_apply(Marmot *m, MarmotGroup *group, const MlsGroup *cur, const PendingC
     return err;
 }
 
+static void fill_commit_result(Marmot *m, MarmotGroup *group, MarmotMessageResult *result);
+
 MarmotError
 marmot_commit_merge_pending(Marmot *m, MarmotGroup *group)
+{
+    return marmot_commit_merge_pending_with_result(m, group, NULL);
+}
+
+MarmotError
+marmot_commit_merge_pending_with_result(Marmot *m, MarmotGroup *group, MarmotMessageResult *result)
 {
     const MarmotGroupId *gid = &group->mls_group_id;
     PendingCommit p;
@@ -2214,7 +2222,13 @@ marmot_commit_merge_pending(Marmot *m, MarmotGroup *group)
     if (err == MARMOT_OK) {
         switch (pending_status_in(m, &p, &cur)) {
         case PENDING_LIVE:
-            err = pending_apply(m, group, &cur, &p, NULL);
+            err = pending_apply(m, group, &cur, &p, result);
+            if (err == MARMOT_OK && result && result->type != MARMOT_RESULT_COMMIT) {
+                fill_commit_result(m, group, result);
+                if (p.has_departures)
+                    departed_hexes(&cur, &p.departures, &result->commit.departed_pubkey_hexes,
+                                   &result->commit.departed_count);
+            }
             break;
         case PENDING_MERGED:
             /* Persisted before a crash (or by our relay echo). */

@@ -456,24 +456,30 @@ gh_blossom_client_observe_progress(GCancellable *operation, GObject *target,
   g_object_set_data_full(G_OBJECT(operation), "groundhog-blossom-progress", observer, observer_free);
 }
 
+void
+gh_blossom_client_report_progress(GCancellable *operation, gdouble fraction)
+{
+  if (!operation || g_cancellable_is_cancelled(operation))
+    return;
+  ProgressObserver *observer =
+    g_object_get_data(G_OBJECT(operation), "groundhog-blossom-progress");
+  if (!observer || fraction <= observer->fraction)
+    return;
+  g_autoptr(GObject) target = g_weak_ref_get(&observer->target);
+  if (target) {
+    observer->fraction = fraction;
+    observer->update(target, fraction);
+  }
+}
+
 static void
 on_transfer_progress(GnBlossomClient *client, guint64 transferred, guint64 total, gpointer data)
 {
   (void)client;
   Transfer *transfer = data;
-  if (g_cancellable_is_cancelled(transfer->cancel))
-    return;
-  ProgressObserver *observer =
-    g_object_get_data(G_OBJECT(transfer->caller), "groundhog-blossom-progress");
   guint64 expected = transfer->expected_bytes ? transfer->expected_bytes : total;
-  if (!observer || !expected)
-    return;
-  gdouble fraction = MIN(0.99, (gdouble)transferred / expected);
-  g_autoptr(GObject) target = g_weak_ref_get(&observer->target);
-  if (target && fraction > observer->fraction) {
-    observer->fraction = fraction;
-    observer->update(target, fraction);
-  }
+  if (!g_cancellable_is_cancelled(transfer->cancel) && expected)
+    gh_blossom_client_report_progress(transfer->caller, MIN(0.99, (gdouble)transferred / expected));
 }
 
 static GnBlossomClient *
@@ -531,11 +537,21 @@ on_uploaded(GObject *source, GAsyncResult *result, gpointer data)
 {
   GTask *task = data;
   Upload *upload = g_task_get_task_data(task);
+  GhBlossomClient *self = g_task_get_source_object(task);
   GError *error = NULL;
   g_autofree gchar *body = gn_blossom_client_upload_finish(GN_BLOSSOM_CLIENT(source), result, &error);
   if (transfer_revoked(GN_BLOSSOM_CLIENT(source), &error))
     g_clear_pointer(&body, g_free);
   if (!body) {
+    /* A PUT that lost its response may already have stored the blob. Try
+     * the DELETE without reusing the canceled transfer, even on fallback.
+     * This is best effort: a remote PUT can also finish after the DELETE. */
+    if (upload->prepare_cleanup &&
+        (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED) ||
+         g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) ||
+         g_error_matches(error, GN_BLOSSOM_ERROR, GN_BLOSSOM_ERROR_BAD_RESPONSE) ||
+         g_error_matches(error, GH_NET_HTTP_ERROR, GH_NET_HTTP_ERROR_MODE_CHANGED)))
+      gh_blossom_client_cleanup(self, upload->server, upload->sha256, upload->cleanup_auth, NULL);
     if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
       g_task_return_error(task, error);
       g_object_unref(task);
@@ -596,19 +612,16 @@ upload_put(GTask *task, const gchar *auth_json)
       transfer->cancel, on_uploaded, task);
 }
 
-static void
-on_account_signed(GObject *source, GAsyncResult *result, gpointer data)
+static gchar *
+finish_account_auth(GTask *task, GAsyncResult *result, nostr_bud02_action_t action)
 {
-  (void)source;
-  GTask *task = data;
   GhBlossomClient *self = g_task_get_source_object(task);
   Upload *upload = g_task_get_task_data(task);
-  GError *error = NULL;
-  g_autofree gchar *signed_json = self->sign_finish ? self->sign_finish(result, &error) : NULL;
+  g_autoptr(GError) error = NULL;
+  gchar *signed_json = self->sign_finish ? self->sign_finish(result, &error) : NULL;
   if (g_task_return_error_if_cancelled(task)) {
-    g_clear_error(&error);
-    g_object_unref(task);
-    return;
+    g_free(signed_json);
+    return NULL;
   }
   NostrEvent *event = nostr_event_new();
   nostr_bud02_validate_options_t options = {
@@ -619,17 +632,67 @@ on_account_signed(GObject *source, GAsyncResult *result, gpointer data)
     nostr_event_deserialize_signed(event, signed_json, NULL) == NOSTR_EVENT_VALIDATION_OK;
   g_autofree gchar *signed_id = valid ? nostr_event_get_id(event) : NULL;
   valid = valid && signed_id && g_strcmp0(signed_id, upload->auth_id) == 0 &&
-    nostr_bud02_validate_auth_event(event, NOSTR_BUD02_ACTION_UPLOAD, &options) == NOSTR_BUD02_OK;
+    nostr_bud02_validate_auth_event(event, action, &options) == NOSTR_BUD02_OK;
   nostr_event_free(event);
-  if (!valid) {
+  if (valid)
+    return signed_json;
+  g_free(signed_json);
+  g_task_return_new_error(task, GH_BLOSSOM_ERROR, GH_BLOSSOM_ERROR_SIGNER,
+                          "Your signer did not sign the attachment authorization%s%s",
+                          error ? ": " : "", error ? error->message : "");
+  return NULL;
+}
+
+/* Consumes event; retains task only when the signing request is started. */
+static void
+request_account_auth(GTask *task, NostrEvent *event, GAsyncReadyCallback callback)
+{
+  GhBlossomClient *self = g_task_get_source_object(task);
+  Upload *upload = g_task_get_task_data(task);
+  gboolean valid = FALSE;
+  if (event) {
+    nostr_event_set_pubkey(event, self->account_pubkey);
+    valid = nostr_event_compute_id(event, upload->auth_id) == NOSTR_EVENT_VALIDATION_OK;
+  }
+  char *raw = valid ? nostr_event_serialize_compact(event) : NULL;
+  nostr_event_free(event);
+  g_autofree gchar *unsigned_json = raw ? g_strdup(raw) : NULL;
+  free(raw);
+  if (!unsigned_json) {
     g_task_return_new_error(task, GH_BLOSSOM_ERROR, GH_BLOSSOM_ERROR_SIGNER,
-                            "Your signer did not sign the upload%s%s", error ? ": " : "",
-                            error ? error->message : "");
-    g_clear_error(&error);
+                            "Could not prepare attachment authorization");
     g_object_unref(task);
     return;
   }
-  upload_put(task, signed_json);
+  self->sign_async(self->sign_data, unsigned_json, g_task_get_cancellable(task),
+                   callback, task);
+}
+
+static void
+on_account_signed(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  GTask *task = data;
+  g_autofree gchar *signed_json = finish_account_auth(task, result, NOSTR_BUD02_ACTION_UPLOAD);
+  if (signed_json)
+    upload_put(task, signed_json);
+  else
+    g_object_unref(task);
+}
+
+static void
+on_account_cleanup_signed(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  GTask *task = data;
+  Upload *upload = g_task_get_task_data(task);
+  upload->cleanup_auth = finish_account_auth(task, result, NOSTR_BUD02_ACTION_DELETE);
+  if (!upload->cleanup_auth) {
+    g_object_unref(task);
+    return;
+  }
+  request_account_auth(task, nostr_bud02_create_auth_event(NOSTR_BUD02_ACTION_UPLOAD,
+                       upload->sha256, 0, upload->server), on_account_signed);
 }
 
 static void
@@ -664,20 +727,15 @@ upload_next(GTask *task)
   upload->as_account = !upload->upload_key.ptr && self->sign_async &&
                        g_hash_table_contains(self->consent, upload->server);
   if (upload->as_account) {
-    nostr_event_set_pubkey(event, self->account_pubkey);
-    gboolean valid = nostr_event_compute_id(event, upload->auth_id) == NOSTR_EVENT_VALIDATION_OK;
-    char *raw = valid ? nostr_event_serialize_compact(event) : NULL;
-    nostr_event_free(event);
-    g_autofree gchar *unsigned_json = raw ? g_strdup(raw) : NULL;
-    free(raw);
-    if (!unsigned_json) {
-      g_task_return_new_error(task, GH_BLOSSOM_ERROR, GH_BLOSSOM_ERROR_SIGNER,
-                              "Could not prepare upload authorization");
-      g_object_unref(task);
-      return;
+    if (upload->prepare_cleanup) {
+      /* Only sent if the blob is orphaned; signed by the same owner as PUT.
+       * Obtain it before the upload, while this account and consent are live. */
+      nostr_event_free(event);
+      request_account_auth(task, nostr_bud02_create_auth_event(NOSTR_BUD02_ACTION_DELETE,
+                           upload->sha256, 0, upload->server), on_account_cleanup_signed);
+    } else {
+      request_account_auth(task, event, on_account_signed);
     }
-    self->sign_async(self->sign_data, unsigned_json, g_task_get_cancellable(task),
-                     on_account_signed, task);
     return;
   }
   NostrEvent *cleanup = upload->prepare_cleanup
@@ -737,6 +795,8 @@ gh_blossom_client_upload_with_cleanup_async(GhBlossomClient *self, const gchar *
   if (task) {
     Upload *upload = g_task_get_task_data(task);
     upload->prepare_cleanup = TRUE;
+    /* Preserve a known successful PUT across a cancellation race. */
+    g_task_set_check_cancellable(task, FALSE);
   }
   upload_begin(task);
 }
