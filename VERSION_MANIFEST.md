@@ -401,8 +401,15 @@ Windows NIP-51 linking (`nostrc-mp0p3`): the PATCH-class static annotation
 correction folds into unreleased nostr-gobject 3.1.0. NIP-51 remains Unversioned;
 other components and all version/release/tag values are unchanged.
 
+Desktop qualification (swarmstr-0wtru / bmcaj / baael): PATCH-class fixes
+fold into the unreleased nip46 0.3.0 (terminal response-subscription CLOSED),
+nip17 0.1.1 (strict decryption rejects rumors that do not name the unwrapping
+key), and libnostr 2.7.0 (Windows target link closure). The optional nip42
+target has no separate declared version. No release/tag changed.
+
 | Component | Path | Declared version | Latest release | Release tag | Authoritative version source(s) |
 | --- | --- | --- | --- | --- | --- |
+| nostr-facade | `libnostr-facade/` | 1.0.0 | Unreleased | — | `libnostr-facade/CMakeLists.txt` (initial shared library); `include/nostr/facade.h` (ABI generation 1) |
 | libnostr | `libnostr/` | 2.7.0 | Unreleased | — | `libnostr/CMakeLists.txt`; nostrc-09y76, nostrc-x7fpk, nostrc-4kfpm: MINOR, opt-in dial admission, reconnect/idle policy and scoped recovery filters; no default, layout or wire change; nostrc-0cfsg.36.24: no bump, PATCH-class fold into 2.6.0: the libjson backend replaces (frees) the default empty tags when deserializing tags; no API/ABI change |
 | libjson (libnostr-json) | `libjson/` | 2.0.2 | Unreleased | — | `libjson/CMakeLists.txt` (`declare_component_version`) |
 | libgo | `libgo/` | 0.3.1 | Unreleased | — | `libgo/CMakeLists.txt` |

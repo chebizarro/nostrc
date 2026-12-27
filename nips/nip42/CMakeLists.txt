@@ -13,7 +13,8 @@ file(GLOB SOURCES "src/*.c")
 add_library(nip42 ${SOURCES})
 nostrc_library_visibility(nip42 NOSTR_NIP42_API
   nostr/nip42/export.h "${CMAKE_INSTALL_INCLUDEDIR}/nostr/nip42")
-target_link_libraries(nip42 nostr)
+find_package(CURL REQUIRED)
+target_link_libraries(nip42 PUBLIC nostr PRIVATE CURL::libcurl)
 
 # Add tests if available
 file(GLOB TEST_SOURCES "tests/*.c")

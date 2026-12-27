@@ -364,6 +364,11 @@ option(BUILD_APPS "Build application binaries under apps/" ON)
 
 include(${CMAKE_SOURCE_DIR}/NipOptions.cmake)
 
+option(BUILD_NOSTR_FACADE "Build the versioned native interop DLL" OFF)
+if(BUILD_NOSTR_FACADE)
+  add_subdirectory(libnostr-facade)
+endif()
+
 option(ENABLE_BUD02 "Build BUD-02 Blossom authorization codec" ON)
 if(ENABLE_BUD02)
   add_subdirectory(nips/bud02)
