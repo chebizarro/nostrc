@@ -1,4 +1,5 @@
 #include "gh-agent-event-row.h"
+#include "gh-announce.h"
 #include "gh-agent-event.h"
 
 #include <adwaita.h>
@@ -233,7 +234,7 @@ render_activity(GhAgentEventRow *self, GParamSpec *prop)
   gboolean changed = g_strcmp0(self->summary, summary) != 0;
   set_summary(self, summary);
   if (prop && changed && gtk_widget_get_mapped(GTK_WIDGET(self)))
-    gtk_accessible_announce(GTK_ACCESSIBLE(self), self->summary, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_LOW);
+    gh_accessible_announce(GTK_ACCESSIBLE(self), self->summary, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_LOW);
 }
 
 void

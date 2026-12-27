@@ -1,4 +1,5 @@
 #include "gh-mls-new-group-page.h"
+#include "gh-announce.h"
 #include "../app/gh-test-async-control.h"
 
 #include "gh-mls-copy.h"
@@ -133,8 +134,8 @@ entry_text(AdwEntryRow *row)
 static void
 announce(GhMlsNewGroupPage *self, const gchar *text, gboolean urgent)
 {
-  gtk_accessible_announce(GTK_ACCESSIBLE(self), text,
-                          urgent ? GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH
+  gh_accessible_announce(GTK_ACCESSIBLE(self), text,
+                         urgent ? GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH
                                  : GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
 }
 

@@ -1,4 +1,5 @@
 #include "gh-new-group-page.h"
+#include "gh-announce.h"
 
 #include "gh-group-copy.h"
 #include "gh-net-session.h"
@@ -43,8 +44,8 @@ show_error(GhNewGroupPage *self, const gchar *message)
   gtk_label_set_text(self->error_label, message ? message : "");
   gtk_widget_set_visible(GTK_WIDGET(self->error_label), message != NULL);
   if (message)
-    gtk_accessible_announce(GTK_ACCESSIBLE(self), message,
-                            GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH);
+    gh_accessible_announce(GTK_ACCESSIBLE(self), message,
+                           GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH);
 }
 
 static void
@@ -76,8 +77,8 @@ sync_status(GhNewGroupPage *self)
     g_free(self->announced);
     self->announced = g_strdup(copy->title);
     g_autofree gchar *spoken = g_strdup_printf(_("%s. %s"), copy->title, copy->description);
-    gtk_accessible_announce(GTK_ACCESSIBLE(self), spoken,
-                            copy->tone == GH_GROUP_TONE_ERROR
+    gh_accessible_announce(GTK_ACCESSIBLE(self), spoken,
+                           copy->tone == GH_GROUP_TONE_ERROR
                               ? GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH
                               : GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
   }

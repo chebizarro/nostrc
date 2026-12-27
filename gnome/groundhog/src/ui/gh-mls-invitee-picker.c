@@ -1,4 +1,5 @@
 #include "gh-mls-invitee-picker.h"
+#include "gh-announce.h"
 #include "gh-picture-cache.h"
 
 #include "gh-mls-copy.h"
@@ -189,8 +190,8 @@ check_done(GObject *source, GAsyncResult *result, gpointer data)
     g_autofree gchar *spoken = g_strdup_printf(
       _("%s: %s"), adw_preferences_row_get_title(ADW_PREFERENCES_ROW(row)),
       gh_mls_invitee_copy(state));
-    gtk_accessible_announce(GTK_ACCESSIBLE(row), spoken,
-                            GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+    gh_accessible_announce(GTK_ACCESSIBLE(row), spoken,
+                           GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
     changed(self);
   }
   check_free(check);

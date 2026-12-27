@@ -700,8 +700,8 @@ fixture_held(gpointer data)
   return blossom_fixture_held(data) >= 1;
 }
 
-/* Accessible properties exist only with an accessibility backend: send-stack
- * turns it off on macOS (GTK 4.22 has no announce there); Linux checks. */
+/* Accessible properties exist only with an accessibility backend (not with
+ * GTK_A11Y=none). */
 static void
 assert_accessible_label(GtkWidget *widget, const gchar *label)
 {

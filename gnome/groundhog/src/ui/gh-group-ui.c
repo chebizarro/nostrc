@@ -1,4 +1,5 @@
 #include "gh-dialog-close.h"
+#include "gh-announce.h"
 #include "gh-group-ui.h"
 
 #include "gh-composer.h"
@@ -110,7 +111,7 @@ removal_toast(GhWindow *window, const gchar *text)
   AdwToast *toast = adw_toast_new(text);
   adw_toast_set_use_markup(toast, FALSE);
   adw_toast_overlay_add_toast(gh_window_get_toasts(window), toast);
-  gtk_accessible_announce(GTK_ACCESSIBLE(window), text, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+  gh_accessible_announce(GTK_ACCESSIBLE(window), text, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
 }
 
 static void

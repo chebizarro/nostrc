@@ -1,4 +1,5 @@
 #include "gh-attachment-sheet.h"
+#include "gh-announce.h"
 
 #include <glib/gi18n.h>
 
@@ -49,8 +50,8 @@ set_error(GhAttachmentSheet *self, GtkLabel *label, const gchar *error)
   gtk_label_set_text(label, self->error ? self->error : "");
   gtk_widget_set_visible(GTK_WIDGET(label), self->error != NULL);
   if (self->error)
-    gtk_accessible_announce(GTK_ACCESSIBLE(self), self->error,
-                            GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH);
+    gh_accessible_announce(GTK_ACCESSIBLE(self), self->error,
+                           GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH);
 }
 
 static void
@@ -145,8 +146,8 @@ gh_attachment_sheet_show_sending(GhAttachmentSheet *self, const gchar *text)
   show_page(self, "sending", _("Sending File"), NULL, GTK_WIDGET(self->sending_cancel));
   g_clear_pointer(&self->error, g_free);
   if (text)
-    gtk_accessible_announce(GTK_ACCESSIBLE(self), text,
-                            GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+    gh_accessible_announce(GTK_ACCESSIBLE(self), text,
+                           GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
 }
 
 void

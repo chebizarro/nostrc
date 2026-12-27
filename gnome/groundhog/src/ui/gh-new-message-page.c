@@ -1,4 +1,5 @@
 #include "gh-new-message-page.h"
+#include "gh-announce.h"
 #include "gh-conversation-list.h"
 #include "gh-net-session.h"
 
@@ -572,8 +573,8 @@ show_error(GhNewMessagePage *self, const gchar *message)
   gtk_label_set_text(self->input_error, message ? message : "");
   gtk_widget_set_visible(GTK_WIDGET(self->input_error), message != NULL);
   if (message)
-    gtk_accessible_announce(GTK_ACCESSIBLE(self), message,
-                            GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+    gh_accessible_announce(GTK_ACCESSIBLE(self), message,
+                           GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
 }
 
 /* A person row: their cached name if any, else the short npub; the avatar
@@ -802,16 +803,16 @@ add_recipient(GhNewMessagePage *self, const gchar *pubkey, const gchar *label)
     return FALSE;
   if (recipients_full(self)) {
     gtk_widget_set_visible(GTK_WIDGET(self->limit_label), TRUE);
-    gtk_accessible_announce(GTK_ACCESSIBLE(self), gtk_label_get_text(self->limit_label),
-                            GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+    gh_accessible_announce(GTK_ACCESSIBLE(self), gtk_label_get_text(self->limit_label),
+                           GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
     return FALSE;
   }
   g_autoptr(GhNewMessageItem) item = person_item(self, GH_NEW_MESSAGE_ITEM_RECIPIENT, pubkey,
                                                   label);
   g_list_store_append(self->recipients, item);
   g_autofree gchar *added = g_strdup_printf(_("Added %s"), item->title);
-  gtk_accessible_announce(GTK_ACCESSIBLE(self), added,
-                          GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+  gh_accessible_announce(GTK_ACCESSIBLE(self), added,
+                         GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
   gtk_editable_set_text(GTK_EDITABLE(self->entry), "");
   update_recipients(self);
   return TRUE;
@@ -992,7 +993,7 @@ on_looked_up(GObject *source, GAsyncResult *result, gpointer data)
   if (!pubkey) {
     g_autofree gchar *why = lookup_failure(item, error);
     item_set_subtitle(item, why);
-    gtk_accessible_announce(GTK_ACCESSIBLE(self), why, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+    gh_accessible_announce(GTK_ACCESSIBLE(self), why, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
   } else if (g_strcmp0(pubkey, account_of(self)) == 0) {
     item_set_subtitle(item, _("That's your own address"));
   } else if (!pick_recipient(self, pubkey, item->address)) {
@@ -1075,8 +1076,8 @@ on_checked(GObject *source, GAsyncResult *result, gpointer data)
     item_set_status(item, inbox ? inbox_status_text(inbox) : _("Couldn't check"));
     if (!self->checks_pending) {
       update_check_row(self, TRUE);
-      gtk_accessible_announce(GTK_ACCESSIBLE(self), _("Check finished"),
-                              GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+      gh_accessible_announce(GTK_ACCESSIBLE(self), _("Check finished"),
+                             GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
     }
   }
   pending_free(pending);
@@ -1198,8 +1199,8 @@ on_remove(GtkWidget *widget, const gchar *action, GVariant *parameter)
       continue;
     g_autofree gchar *removed = g_strdup_printf(_("Removed %s"), item->title);
     g_list_store_remove(self->recipients, i);
-    gtk_accessible_announce(GTK_ACCESSIBLE(self), removed,
-                            GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+    gh_accessible_announce(GTK_ACCESSIBLE(self), removed,
+                           GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
     update_recipients(self);
     gtk_widget_grab_focus(GTK_WIDGET(self->entry));
     return;

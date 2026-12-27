@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "gh-call-ui.h"
+#include "gh-announce.h"
 
 #include "gh-call-view.h"
 #include "gh-conversation-view.h"
@@ -514,7 +515,7 @@ sync_call(CallUi *ui)
   gboolean reconnecting = gh_call_get_reconnecting(call);
   if (state != ui->last_state || reconnecting != ui->last_reconnecting) {
     g_autofree gchar *status = gh_call_ui_describe(call, g_get_monotonic_time());
-    gtk_accessible_announce(GTK_ACCESSIBLE(ui->view), status, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+    gh_accessible_announce(GTK_ACCESSIBLE(ui->view), status, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
     if (state == GH_CALL_ENDED && ui->last_state != GH_CALL_IDLE && !on_page(ui) && !ui->placing)
       toast(ui, status);
     ui->last_state = state;

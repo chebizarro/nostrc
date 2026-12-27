@@ -1,4 +1,5 @@
 #include "gh-shell.h"
+#include "gh-announce.h"
 
 #include <glib/gi18n.h>
 
@@ -140,8 +141,8 @@ update_banner(GhSidebarPage *self)
    * mid-animation. */
   adw_banner_set_revealed(self->status_banner, banner != GH_STATUS_BANNER_NONE);
   if (banner != self->banner && gh_status_banner_is_problem(banner))
-    gtk_accessible_announce(GTK_ACCESSIBLE(self), title,
-                            GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+    gh_accessible_announce(GTK_ACCESSIBLE(self), title,
+                           GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
   self->banner = banner;
 }
 

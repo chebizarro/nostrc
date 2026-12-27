@@ -1,4 +1,5 @@
 #include "gh-attachment-card.h"
+#include "gh-announce.h"
 #include "gh-message-row.h"
 #ifdef GROUNDHOG_HAVE_INLINE_AUDIO
 #include "gh-voice-bubble.h"
@@ -665,8 +666,8 @@ static void
 announce(GhAttachmentCard *self, const gchar *text)
 {
   if (gtk_widget_get_mapped(GTK_WIDGET(self)))
-    gtk_accessible_announce(GTK_ACCESSIBLE(self), text,
-                            GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+    gh_accessible_announce(GTK_ACCESSIBLE(self), text,
+                           GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
 }
 
 static void

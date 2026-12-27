@@ -1,4 +1,5 @@
 #include "gh-onboarding-view.h"
+#include "gh-announce.h"
 #include "gh-relay-list-setup.h"
 #include "gh-identity.h"
 #include "gh-signer.h"
@@ -437,7 +438,7 @@ static void
 announce(GhOnboardingView *self, const gchar *text)
 {
   if (text && *text)
-    gtk_accessible_announce(GTK_ACCESSIBLE(self), text, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+    gh_accessible_announce(GTK_ACCESSIBLE(self), text, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
 }
 
 static void
