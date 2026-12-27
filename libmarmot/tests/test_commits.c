@@ -3537,6 +3537,29 @@ expect_join(Member *x, const char *rumor, MarmotError want, const char *what)
     expect_join_ex(x, rumor, want, what, false);
 }
 
+static void
+expect_identity_refused_at_preview(Member *x, const char *rumor, const char *what)
+{
+    uint8_t wrapper[32];
+    randombytes_buf(wrapper, sizeof(wrapper));
+    MarmotWelcome *w = NULL;
+    CHECK(marmot_process_welcome(x->m, wrapper, rumor, &w) ==
+              MARMOT_ERR_KEY_PACKAGE_IDENTITY && !w, "%s: refused at preview", what);
+    bool found = false;
+    int state = 0;
+    char *reason = NULL;
+    OK(x->m->storage->find_processed_welcome(x->m->storage->ctx, wrapper,
+                                             &found, &state, &reason));
+    CHECK(found && state == MARMOT_WELCOME_STATE_FAILED && reason,
+          "%s: preview refusal recorded", what);
+    free(reason);
+    MarmotWelcome **pending = NULL;
+    size_t count = 0;
+    OK(marmot_get_pending_welcomes(x->m, NULL, &pending, &count));
+    CHECK(count == 0, "%s: no pending Welcome", what);
+    free(pending);
+}
+
 /* A Welcome whose tree holds a leaf claiming another account is rejected by
  * the joiner, which stores nothing of the group (joining.md steps 5-6).  The
  * Welcome's own author may lack a proof: the seal binds it. */
@@ -3563,7 +3586,7 @@ test_welcome_with_forged_member_rejected(void)
     for (size_t i = 0; i < 3; i++) {
         leaf_key_package(alice.pk, alice.sk, &mallory, forged[i].mode, &other, &other_priv);
         char *rumor = mallory_welcome(mallory.pk, &other, &bob_kp, mallory.pk);
-        expect_join(&bob, rumor, MARMOT_ERR_KEY_PACKAGE_IDENTITY, forged[i].what);
+        expect_identity_refused_at_preview(&bob, rumor, forged[i].what);
         free(rumor);
         mls_key_package_clear(&other);
         mls_key_package_private_clear(&other_priv);
@@ -3573,7 +3596,7 @@ test_welcome_with_forged_member_rejected(void)
      * unproven leaf naming the sender's own account is not. */
     leaf_key_package(mallory.pk, NULL, &mallory, LEAF_NO_PROOF, &other, &other_priv);
     char *second_device = mallory_welcome(mallory.pk, &other, &bob_kp, mallory.pk);
-    expect_join(&bob, second_device, MARMOT_ERR_KEY_PACKAGE_IDENTITY,
+    expect_identity_refused_at_preview(&bob, second_device,
                 "a second unproven leaf of the sender");
     free(second_device);
     mls_key_package_clear(&other);
@@ -3582,10 +3605,10 @@ test_welcome_with_forged_member_rejected(void)
     /* The GroupInfo signer is unproven, so it must be the Welcome's sender. */
     leaf_key_package(alice.pk, alice.sk, &mallory, LEAF_GENUINE, &other, &other_priv);
     char *claims_alice = mallory_welcome(alice.pk, &other, &bob_kp, mallory.pk);
-    expect_join(&bob, claims_alice, MARMOT_ERR_KEY_PACKAGE_IDENTITY,
+    expect_identity_refused_at_preview(&bob, claims_alice,
                 "Mallory's leaf claims Alice");
     char *sent_as_alice = mallory_welcome(mallory.pk, &other, &bob_kp, alice.pk);
-    expect_join(&bob, sent_as_alice, MARMOT_ERR_KEY_PACKAGE_IDENTITY,
+    expect_identity_refused_at_preview(&bob, sent_as_alice,
                 "Welcome says Alice sent it; Mallory signed the GroupInfo");
 
     /* Genuine: Alice's own proof, Mallory the sender -- also when the
@@ -3715,7 +3738,7 @@ test_welcome_sender_from_seal(void)
     char *bare2 = mallory_welcome(mallory.pk, &other, &bob_kp, mallory.pk);
     at = strstr(bare2, "\"pubkey\":\"");
     memmove(at, at + 76, strlen(at + 76) + 1);
-    expect_join(&bob, bare2, MARMOT_ERR_KEY_PACKAGE_IDENTITY, "no sender at all");
+    expect_identity_refused_at_preview(&bob, bare2, "no sender at all");
 
     free(bare2);
     free(bare);

@@ -165,10 +165,11 @@ on_shown_member_left(GhMlsGroup *group, const gchar *pubkey, gpointer data)
 
 /* nostrc-xrza: the shown group followed another branch. */
 static void
-on_shown_conflict(GhMlsGroup *group, guint withdrawn, guint undone, gpointer data)
+show_pending_conflict(MlsUi *ui)
 {
-  (void)group;
-  MlsUi *ui = data;
+  guint withdrawn, undone;
+  if (!ui->shown || !gh_mls_group_take_conflict(ui->shown, &withdrawn, &undone))
+    return;
   g_autofree gchar *words = gh_mls_conflict_copy(withdrawn, undone);
   AdwToast *toast = adw_toast_new(words);
   adw_toast_set_timeout(toast, 0);   /* read it: it says what changed */
@@ -193,7 +194,7 @@ set_shown(MlsUi *ui, GhMlsGroup *group)
     g_signal_connect_swapped(group, "notify::read-state", G_CALLBACK(on_shown_state), ui);
     g_signal_connect_swapped(group, "notify::leaving", G_CALLBACK(on_shown_state), ui);
     g_signal_connect(group, "member-left", G_CALLBACK(on_shown_member_left), ui);
-    g_signal_connect(group, "conflict-resolved", G_CALLBACK(on_shown_conflict), ui);
+    g_signal_connect_swapped(group, "conflict-resolved", G_CALLBACK(show_pending_conflict), ui);
     g_signal_connect_swapped(group, "notify::name", G_CALLBACK(on_shown_members), ui);
   }
   sync_unreadable(ui);
@@ -203,6 +204,7 @@ set_shown(MlsUi *ui, GhMlsGroup *group)
   sync_poll_button(ui);
   if (group)
     on_shown_members(ui);
+  show_pending_conflict(ui);
 }
 
 static void

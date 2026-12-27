@@ -19,8 +19,8 @@
  *  1b. An MDK group holding a second MDK member: by default Groundhog joins
  *     and talks with both; Dave is confirmed by Verify from his KeyPackage
  *     and stays confirmed across his own key-rotating self-update; strict, the
- *     invitation is listed and accepting it fails with NEEDS_UPDATE (the
- *     unproven leaf is not the sender's; listing it at all is nostrc-ho1z).
+ *     invitation is refused before listing (the unproven leaf is not the
+ *     sender's; nostrc-ho1z).
  *  1c. An MDK admin adds a second MDK member to a group Groundhog is in: by
  *     default Groundhog follows the Commit and reads what comes after;
  *     strict, it refuses the Commit and says so ("change-refused"), never
@@ -470,6 +470,21 @@ mdk_group_with_dave(World *w, gchar **out_alice_wrap)
 }
 
 static void
+record_invite_signal(GhMlsService *service, const gchar *wrapper, gpointer data)
+{
+  (void)service;
+  gchar **record = data;
+  g_free(*record);
+  *record = g_strdup(wrapper);
+}
+
+static gboolean
+invite_signal_seen(gpointer data)
+{
+  return *(gchar **)data != NULL;
+}
+
+static void
 test_mdk_group_unproven_member_strict(void)
 {
   if (!mdk_up())
@@ -481,34 +496,37 @@ test_mdk_group_unproven_member_strict(void)
   g_settings_set_boolean(alice->settings, VERIFIED_ONLY, TRUE);
   spin_until(key_package_published, alice, "Alice's KeyPackage");
   accept_contact(alice, CAROL);
+  g_autofree gchar *received = NULL;
+  g_autofree gchar *refused = NULL;
+  gulong received_handler = g_signal_connect(alice->service, "invite-received",
+                                              G_CALLBACK(record_invite_signal), &received);
+  gulong refused_handler = g_signal_connect(alice->service, "invite-refused",
+                                             G_CALLBACK(record_invite_signal), &refused);
   g_autofree gchar *wrap = NULL;
   g_autoptr(JsonObject) made = mdk_group_with_dave(&w, &wrap);
 
-  /* Groundhog lists the invitation (libmarmot's preview does not open the
-   * tree), and accepting it fails: the tree holds Dave's leaf, which has no
-   * account proof and is not the Welcome's sender (joining.md step 5 with
-   * the 0.10.0 proof rule). The Welcome is recorded as failed, nothing is
-   * joined, and the UI says why. */
-  spin_until(has_invite, alice, "the invitation from Carol");
-  g_autofree gchar *listed = the_invite(alice, CAROL);
-  g_assert_cmpstr(listed, ==, wrap);
-  g_autoptr(GError) error = NULL;
-  GhMlsGroup *refused = gh_mls_service_accept_invite(alice->service, wrap, &error);
-  g_assert_null(refused);
-  g_autofree gchar *copy = gh_mls_error_copy(error);
+  /* Dave's leaf lacks an account proof and did not sign the Welcome.
+   * Refuse it at preview instead of offering a non-working Accept. */
+  spin_until(invite_signal_seen, &refused, "Carol's invitation refused at preview");
+  g_signal_handler_disconnect(alice->service, received_handler);
+  g_signal_handler_disconnect(alice->service, refused_handler);
+  g_assert_cmpstr(refused, ==, wrap);
+  g_assert_null(received);
   g_autofree gchar *reason = NULL;
-  gint state = welcome_record(alice, wrap, &reason);
-  g_test_message("Groundhog (strict) accepting an MDK Welcome with a second MDK member: %s %d "
-                 "\"%s\"; the UI says \"%s\"; Welcome state %d, \"%s\"",
-                 g_quark_to_string(error->domain), error->code, error->message, copy, state,
-                 reason ? reason : "");
-  g_assert_error(error, GH_MLS_SERVICE_ERROR, GH_MLS_SERVICE_ERROR_NEEDS_UPDATE);
-  g_assert_cmpint(state, ==, MARMOT_WELCOME_STATE_FAILED);
+  g_assert_cmpint(welcome_record(alice, wrap, &reason), ==, MARMOT_WELCOME_STATE_FAILED);
+  g_assert_cmpstr(reason, ==, "member leaf without a valid account-identity proof");
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(alice->service)), ==, 0);
   g_autoptr(GError) list_error = NULL;
   g_autoptr(GPtrArray) invites = gh_mls_service_list_invites(alice->service, &list_error);
   g_assert_no_error(list_error);
-  g_assert_cmpuint(invites->len, ==, 0);   /* a final refusal is not an invitation */
+  g_assert_cmpuint(invites->len, ==, 0);
+  g_autoptr(GPtrArray) refusals = gh_mls_service_list_refused_invites(alice->service, &list_error);
+  g_assert_no_error(list_error);
+  g_assert_cmpuint(refusals->len, ==, 1);
+  GhMlsRefusedInvite *entry = g_ptr_array_index(refusals, 0);
+  g_assert_cmpstr(entry->wrapper_id, ==, wrap);
+  g_assert_cmpstr(entry->inviter, ==, hex[CAROL]);
+  g_assert_false(entry->key_missing);
 
   /* Dave, on MDK, joins the same group without trouble. */
   g_autofree gchar *dave_group = NULL;

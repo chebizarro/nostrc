@@ -1028,6 +1028,72 @@ close_window(GhWindow *window)
   drain();
 }
 
+typedef struct {
+  GtkWidget *overlay;
+  const gchar *text;
+} ConflictToast;
+
+static gboolean
+has_label(GtkWidget *widget, const gchar *text)
+{
+  if (!gtk_widget_get_mapped(widget))
+    return FALSE;
+  if (GTK_IS_LABEL(widget) && g_str_equal(gtk_label_get_text(GTK_LABEL(widget)), text))
+    return TRUE;
+  for (GtkWidget *child = gtk_widget_get_first_child(widget); child;
+       child = gtk_widget_get_next_sibling(child))
+    if (has_label(child, text))
+      return TRUE;
+  return FALSE;
+}
+
+static gboolean
+conflict_toast_shown(gpointer data)
+{
+  ConflictToast *toast = data;
+  return has_label(toast->overlay, toast->text);
+}
+
+static void
+test_gui_background_conflict(void)
+{
+  World w;
+  const guint keys[] = { ALICE, BOB };
+  world_up(&w, keys, G_N_ELEMENTS(keys));
+  wait_published(&w, keys, G_N_ELEMENTS(keys));
+  App *alice = &w.apps[ALICE];
+  accept_contact(alice, BOB);
+  const guint invitees[] = { BOB };
+  GhMlsGroup *a = create_group(alice, "First group", invitees, G_N_ELEMENTS(invitees));
+  GhMlsGroup *b = create_group(alice, "Second group", invitees, G_N_ELEMENTS(invitees));
+  GhConversation *ca = gh_conversation_store_lookup(alice->model, gh_mls_group_get_room_id(a));
+  GhConversation *cb = gh_conversation_store_lookup(alice->model, gh_mls_group_get_room_id(b));
+  GhWindow *window = app_window(alice, NULL);
+  AdwToastOverlay *overlay = gh_window_get_toasts(window);
+  g_autofree gchar *copy = gh_mls_conflict_copy(2, GH_MLS_UNDONE_NAME);
+  ConflictToast toast = { GTK_WIDGET(overlay), copy };
+
+  g_assert_true(gh_window_open_item(window, ca));
+  /* Inject the same domain notification as branch recovery. */
+  g_signal_emit_by_name(b, "conflict-resolved", 1u, (guint) GH_MLS_UNDONE_MEMBERS);
+  g_signal_emit_by_name(b, "conflict-resolved", 2u, (guint) GH_MLS_UNDONE_NAME);
+  drain();
+  g_assert_false(conflict_toast_shown(&toast));
+  g_assert_true(gh_window_open_item(window, cb));
+  spin_until(conflict_toast_shown, &toast, "the latest conflict notice in the second room");
+
+  close_window(window);
+  window = app_window(alice, NULL);
+  toast.overlay = GTK_WIDGET(gh_window_get_toasts(window));
+  g_assert_true(gh_window_open_item(window, ca));
+  g_assert_true(gh_window_open_item(window, cb));
+  drain();
+  g_assert_false(conflict_toast_shown(&toast));
+
+  close_window(window);
+  world_down(&w);
+}
+
 static AdwDialog *
 visible_dialog(GhWindow *window)
 {
@@ -3662,6 +3728,7 @@ main(int argc, char **argv)
     g_test_add_func("/groundhog/mls-ui-gui/refused-invitation", test_gui_refused_invitation);
     g_test_add_func("/groundhog/mls-ui-gui/remove-old-keys", test_gui_remove_old_keys);
     g_test_add_func("/groundhog/mls-ui-gui/group-info", test_gui_group_info);
+    g_test_add_func("/groundhog/mls-ui-gui/background-conflict", test_gui_background_conflict);
     g_test_add_func("/groundhog/mls-ui-gui/group-admin-and-relays", test_gui_group_admin_and_relays);
     g_test_add_func("/groundhog/mls-ui-gui/contact-pictures", test_gui_contact_pictures);
     g_test_add_func("/groundhog/mls-ui-gui/left-group-delete", test_gui_left_group_delete);
