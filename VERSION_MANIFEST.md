@@ -438,7 +438,7 @@ other components and all version/release/tag values are unchanged.
 
 | vaultctl | `tools/vaultctl/` | 0.3.1 | Unreleased | — | `tools/vaultctl/CMakeLists.txt` (`declare_component_version`), `tools/vaultctl/main.c` (`--version`) |
 | libvault | `libvault/` | 0.7.0 | Unreleased | — | `libvault/CMakeLists.txt` (`declare_component_version`) |
-| libblossom | `libblossom/` | 0.3.2 | Unreleased | — | `libblossom/CMakeLists.txt` (`declare_component_version`) |
+| libblossom | `libblossom/` | 0.3.3 | Unreleased | — | `libblossom/CMakeLists.txt` (`declare_component_version`); nostrc-v0nf PATCH: public-only transfers reject local interface addresses and on-link networks on POSIX |
 | nip04 | `nips/nip04/` | 0.1.1 | Unreleased | — | `nips/nip04/CMakeLists.txt` (`declare_component_version`; initial installed packaging contract) |
 | nip11 | `nips/nip11/` | 0.1.1 | Unreleased | — | `nips/nip11/CMakeLists.txt` (`declare_component_version`; initial installed packaging contract) |
 | nip17 | `nips/nip17/` | 0.1.1 | Unreleased | — | `nips/nip17/CMakeLists.txt` (`declare_component_version`; initial installed packaging contract) |

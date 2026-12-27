@@ -31,6 +31,8 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #endif
@@ -68,13 +70,58 @@ static bool valid_hex(const char *s) {
     return true;
 }
 
+#ifndef _WIN32
+static const uint8_t *address_bytes(const struct sockaddr *address, int family) {
+    if (!address || address->sa_family != family) return NULL;
+    if (family == AF_INET) return (const uint8_t *)&((const struct sockaddr_in *)address)->sin_addr;
+    return ((const struct sockaddr_in6 *)address)->sin6_addr.s6_addr;
+}
+
+static bool public_on_interfaces(int family, const uint8_t *bytes) {
+    struct ifaddrs *interfaces = NULL;
+    if (getifaddrs(&interfaces) != 0) return false;
+    const size_t length = family == AF_INET ? 4 : 16;
+    bool local = false;
+    for (const struct ifaddrs *it = interfaces; it && !local; it = it->ifa_next) {
+        const uint8_t *own = address_bytes(it->ifa_addr, family);
+        if (!own) continue;
+        if (memcmp(bytes, own, length) == 0) {
+            local = true;
+            break;
+        }
+        if (!(it->ifa_flags & IFF_UP)) continue;
+        if (it->ifa_flags & IFF_POINTOPOINT) {
+            const uint8_t *peer = address_bytes(it->ifa_dstaddr, family);
+            local = peer && memcmp(bytes, peer, length) == 0;
+            continue;
+        }
+        const uint8_t *mask = address_bytes(it->ifa_netmask, family);
+        if (!mask) continue;
+        uint8_t different = 0, mask_bits = 0;
+        for (size_t i = 0; i < length; i++) {
+            different |= (bytes[i] ^ own[i]) & mask[i];
+            mask_bits |= mask[i];
+        }
+        local = different == 0 && mask_bits != 0;
+    }
+    freeifaddrs(interfaces);
+    return !local;
+}
+#endif
+
 static bool public_ipv4(const uint8_t *b) {
+#ifndef _WIN32
+    if (!public_on_interfaces(AF_INET, b)) return false;
+#endif
     return !(b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224 ||
         (b[0] == 169 && b[1] == 254) || (b[0] == 172 && (b[1] & 0xf0) == 16) ||
         (b[0] == 192 && b[1] == 168) || (b[0] == 100 && (b[1] & 0xc0) == 64) ||
         (b[0] == 192 && b[1] == 0 && b[2] == 0) || (b[0] == 198 && (b[1] & 0xfe) == 18));
 }
 static bool public_ipv6(const uint8_t *b) {
+#ifndef _WIN32
+    if (!public_on_interfaces(AF_INET6, b)) return false;
+#endif
     static const uint8_t zero[12] = {0};
     if (!memcmp(b, zero, 10) && ((!b[10] && !b[11]) || (b[10] == 255 && b[11] == 255)))
         return public_ipv4(b + 12);

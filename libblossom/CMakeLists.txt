@@ -33,7 +33,7 @@ if(WIN32)
 endif()
 nostrc_generate_export_header(blossom BLOSSOM_API blossom/export.h)
 set_target_properties(blossom PROPERTIES C_VISIBILITY_PRESET hidden)
-declare_component_version(blossom 0 3 2)
+declare_component_version(blossom 0 3 3)
 set_target_properties(blossom PROPERTIES
   COMPONENT_VERSION_HEADER_INSTALL_DIR "${CMAKE_INSTALL_INCLUDEDIR}/blossom")
 apply_versioning(blossom)
