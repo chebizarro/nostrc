@@ -71,6 +71,9 @@ for size in (48, 64, 128, 256, 512):
     png = (data / "icons" / f"{size}x{size}" / "apps" / f"{app_id}.png").read_bytes()
     assert png[:8] == b"\x89PNG\r\n\x1a\n", size
     assert struct.unpack(">II", png[16:24]) == (size, size), size
+symbolic = ET.parse(data / "icons" / "symbolic" / "apps" / f"{app_id}-symbolic.svg").getroot()
+assert symbolic.tag == "{http://www.w3.org/2000/svg}svg"
+assert (symbolic.get("width"), symbolic.get("height"), symbolic.get("viewBox")) == ("16", "16", "0 0 16 16")
 # The launcher and the software centre must not describe an earlier preview.
 assert "not yet available" not in entry["Comment"]
 assert "InstantMessaging" in entry["Categories"].split(";")

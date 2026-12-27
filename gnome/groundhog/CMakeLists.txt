@@ -939,6 +939,8 @@ foreach(size 48 64 128 256 512)
   install(FILES ${GROUNDHOG_DATA}/icons/${size}x${size}/apps/org.nostr.Groundhog.png
           DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/${size}x${size}/apps)
 endforeach()
+install(FILES ${GROUNDHOG_DATA}/icons/symbolic/apps/org.nostr.Groundhog-symbolic.svg
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/symbolic/apps)
 
 if (BUILD_TESTING)
   add_test(NAME groundhog-version COMMAND groundhog --version)

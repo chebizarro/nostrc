@@ -171,6 +171,7 @@ appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/org.nostr.Grou
 %{_datadir}/dbus-1/services/org.nostr.Groundhog.service
 %{_datadir}/glib-2.0/schemas/org.nostr.Groundhog.gschema.xml
 %{_datadir}/icons/hicolor/*/apps/org.nostr.Groundhog.png
+%{_datadir}/icons/hicolor/symbolic/apps/org.nostr.Groundhog-symbolic.svg
 %{_metainfodir}/org.nostr.Groundhog.metainfo.xml
 
 %files -n grotto -f grotto.lang
