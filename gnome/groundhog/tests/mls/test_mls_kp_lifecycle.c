@@ -26,9 +26,9 @@
  *  - rotation-held-for-pending-invitation, lifetime-rotation-held (review
  *    H1): the user's rotate and the lifetime rotation are held the same way.
  *  - hold-cap-expires (review H1/M1): the hold ends at its cap, by its timer.
- *  - failed-welcome-preserves (an MDK 0.8 group): a Welcome that fails keeps
- *    the key and rotates nothing; the inviter's next Welcome to the same
- *    KeyPackage joins.
+ *  - failed-welcome-preserves (an MDK 0.8 group): a Welcome refused at strict
+ *    preview keeps the key and rotates nothing; the inviter's next Welcome
+ *    to the same KeyPackage joins.
  *  - fresh-accounts-invite-each-other, relay-list-never-replaced (review H2):
  *    two accounts with no lists at all set them up as onboarding does (the
  *    consented kind 10002 included) and invite each other; an existing 10002
@@ -1024,7 +1024,14 @@ inject_unproven_key_package(World *w, guint key)
   marmot_free(legacy);
 }
 
-/* A Welcome whose processing fails keeps the key and rotates nothing; the
+static gboolean
+invite_verdict_seen(gpointer data)
+{
+  App *app = data;
+  return refused_signals > 0 || app->invites > 0;
+}
+
+/* A Welcome refused at strict preview keeps the key and rotates nothing; the
  * inviter's next Welcome to the same KeyPackage joins. Carol's older app has
  * only an MDK 0.8 KeyPackage, so Alice's groups with her are MDK 0.8 groups
  * and Bob's MDK 0.8 KeyPackage is the one at stake (as shipped, his adopted
@@ -1056,20 +1063,34 @@ test_failed_welcome_preserves(void)
   accept_contact(alice, CAROL);
 
   /* Bob only joins groups whose members all prove their account: Alice's
-   * group with Carol's older app fails to join. */
+   * group with Carol's older app is refused before it can be accepted. */
   g_settings_set_boolean(bob->settings, VERIFIED_ONLY, TRUE);
+  refused_signals = 0;
+  g_signal_connect(bob->service, "invite-refused", G_CALLBACK(on_refused), NULL);
   g_autoptr(GError) error = NULL;
   GhMlsGroup *mixed_group = create_attempt(alice, "Mixed", (const guint[]){ BOB, CAROL }, 2,
                                            &error);
   g_assert_no_error(error);
   g_assert_nonnull(mixed_group);
   g_assert_false(gh_mls_group_get_adopted(mixed_group));
-  InvitesWait one = { bob, 1 };
-  spin_until(invites_at_least, &one, "the first invitation");
-  g_autofree gchar *mixed = invite_from(bob, ALICE);
-  g_assert_null(gh_mls_service_accept_invite(bob->service, mixed, &error));
-  g_assert_nonnull(error);
-  g_clear_error(&error);
+  spin_until(invite_verdict_seen, bob, "Bob's verdict on the first Welcome");
+  g_assert_cmpuint(refused_signals, ==, 1);
+  g_assert_cmpuint(bob->invites, ==, 0);
+  g_autoptr(GPtrArray) invites = gh_mls_service_list_invites(bob->service, &error);
+  g_assert_no_error(error);
+  g_assert_cmpuint(invites->len, ==, 0);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(bob->service)), ==, 0);
+  g_autoptr(GPtrArray) refused = gh_mls_service_list_refused_invites(bob->service, &error);
+  g_assert_no_error(error);
+  g_assert_cmpuint(refused->len, ==, 1);
+  GhMlsRefusedInvite *mixed = g_ptr_array_index(refused, 0);
+  g_assert_cmpstr(mixed->inviter, ==, hex[ALICE]);
+  g_assert_false(mixed->key_missing);
+  gint state = -1;
+  g_autofree gchar *reason = NULL;
+  g_assert_true(processed_welcome(bob, mixed->wrapper_id, &state, &reason));
+  g_assert_cmpint(state, ==, MARMOT_WELCOME_STATE_FAILED);
+  g_assert_cmpstr(reason, ==, "member leaf without a valid account-identity proof");
   g_assert_true(has_init_key(bob, ref1));
   g_assert_cmpint(gh_mls_service_get_key_package_state(bob->service), ==,
                   GH_MLS_KEY_PACKAGE_PUBLISHED);
@@ -1081,9 +1102,9 @@ test_failed_welcome_preserves(void)
   /* Alice retries with the same KeyPackage (Bob no longer requires proofs):
    * Bob joins. */
   g_settings_set_boolean(bob->settings, VERIFIED_ONLY, FALSE);
-  bob->invites = 0;
   g_assert_nonnull(create_attempt(alice, "Again", (const guint[]){ BOB, CAROL }, 2, &error));
   g_assert_no_error(error);
+  InvitesWait one = { bob, 1 };
   spin_until(invites_at_least, &one, "the second invitation");
   g_autofree gchar *again = invite_from(bob, ALICE);
   GhMlsGroup *joined = gh_mls_service_accept_invite(bob->service, again, &error);
