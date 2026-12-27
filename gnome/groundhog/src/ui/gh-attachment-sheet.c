@@ -26,6 +26,7 @@ struct _GhAttachmentSheet {
   GtkLabel *error_label;
   GtkButton *send_button;
   GtkSpinner *sending_spinner;
+  GtkProgressBar *sending_progress;
   GtkLabel *sending_label;
   GtkButton *sending_cancel;
   GtkLabel *consent_title;
@@ -143,10 +144,23 @@ gh_attachment_sheet_show_sending(GhAttachmentSheet *self, const gchar *text)
   g_return_if_fail(GH_IS_ATTACHMENT_SHEET(self));
   gtk_label_set_text(self->sending_label, text ? text : "");
   show_page(self, "sending", _("Sending File"), NULL, GTK_WIDGET(self->sending_cancel));
+  gh_attachment_sheet_set_progress(self, 0);
   g_clear_pointer(&self->error, g_free);
   if (text)
     gtk_accessible_announce(GTK_ACCESSIBLE(self), text,
                             GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+}
+
+void
+gh_attachment_sheet_set_progress(GhAttachmentSheet *self, gdouble fraction)
+{
+  g_return_if_fail(GH_IS_ATTACHMENT_SHEET(self));
+  if (!g_str_equal(gtk_stack_get_visible_child_name(self->stack), "sending"))
+    return;
+  gtk_progress_bar_set_fraction(self->sending_progress, fraction);
+  gtk_widget_set_visible(GTK_WIDGET(self->sending_progress), fraction > 0);
+  gtk_widget_set_visible(GTK_WIDGET(self->sending_spinner), fraction == 0);
+  gtk_spinner_set_spinning(self->sending_spinner, fraction == 0);
 }
 
 void
@@ -346,6 +360,7 @@ gh_attachment_sheet_class_init(GhAttachmentSheetClass *klass)
   BIND(error_label);
   BIND(send_button);
   BIND(sending_spinner);
+  BIND(sending_progress);
   BIND(sending_label);
   BIND(sending_cancel);
   BIND(consent_title);

@@ -508,6 +508,8 @@ gh_mls_attachments_download(GhMlsAttachments *self, GhAttachmentTransfer *transf
     }
   }
   entry->cancellable = g_cancellable_new();
+  gh_blossom_client_observe_progress(entry->cancellable, G_OBJECT(transfer),
+                                     gh_attachment_transfer_report_fraction);
   DownloadOp *op = g_new0(DownloadOp, 1);
   op->self = g_object_ref(self);
   op->transfer = g_object_ref(transfer);

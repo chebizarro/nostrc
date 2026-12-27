@@ -36,6 +36,7 @@ struct _GhAttachmentCard {
   GtkBox *audio_slot;
   GtkBox *status_box;
   GtkSpinner *spinner;
+  GtkProgressBar *download_progress;
   GtkImage *status_icon;
   GtkLabel *status_label;
   GtkBox *actions;
@@ -66,7 +67,7 @@ static void show_status(GhAttachmentCard *self, const gchar *text,
 G_DEFINE_FINAL_TYPE(GhAttachmentCard, gh_attachment_card, GTK_TYPE_WIDGET)
 
 static void update(GhAttachmentCard *self);
-static void on_transfer_notify(GhAttachmentCard *self);
+static void on_transfer_notify(GhAttachmentCard *self, GParamSpec *property);
 
 /* ---- the provider -------------------------------------------------------------------- */
 
@@ -666,8 +667,12 @@ show_status(GhAttachmentCard *self, const gchar *text, gboolean spinning, gboole
 {
   gtk_widget_set_visible(GTK_WIDGET(self->status_box), text != NULL);
   gtk_label_set_text(self->status_label, text ? text : "");
-  gtk_widget_set_visible(GTK_WIDGET(self->spinner), spinning);
-  gtk_spinner_set_spinning(self->spinner, spinning);
+  gdouble fraction = spinning && self->transfer
+    ? gh_attachment_transfer_get_fraction(self->transfer) : 0;
+  gtk_progress_bar_set_fraction(self->download_progress, fraction);
+  gtk_widget_set_visible(GTK_WIDGET(self->download_progress), spinning && fraction > 0);
+  gtk_widget_set_visible(GTK_WIDGET(self->spinner), spinning && fraction == 0);
+  gtk_spinner_set_spinning(self->spinner, spinning && fraction == 0);
   gtk_widget_set_visible(GTK_WIDGET(self->status_icon), warning);
 }
 
@@ -831,9 +836,13 @@ update_download_note(GhAttachmentCard *self)
 }
 
 static void
-on_transfer_notify(GhAttachmentCard *self)
+on_transfer_notify(GhAttachmentCard *self, GParamSpec *property)
 {
-  update(self);
+  if (g_str_equal(property->name, "fraction") &&
+      gh_attachment_transfer_get_state(self->transfer) == GH_ATTACHMENT_STATE_DOWNLOADING)
+    show_status(self, _("Downloading…"), TRUE, FALSE);
+  else
+    update(self);
 }
 
 static void
@@ -1112,6 +1121,7 @@ gh_attachment_card_class_init(GhAttachmentCardClass *klass)
   BIND(audio_slot);
   BIND(status_box);
   BIND(spinner);
+  BIND(download_progress);
   BIND(status_icon);
   BIND(status_label);
   BIND(actions);

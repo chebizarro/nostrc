@@ -89,6 +89,9 @@ GObject *gh_attachment_transfer_get_preview(GhAttachmentTransfer *self);
 /* ---- for the attachment service only ------------------------------------------ */
 
 /* IDLE or FAILED -> DOWNLOADING. */
+/* Zero before the first measured bytes, one on successful verification. */
+gdouble gh_attachment_transfer_get_fraction(GhAttachmentTransfer *self);
+void gh_attachment_transfer_report_fraction(GObject *target, gdouble fraction);
 void gh_attachment_transfer_start(GhAttachmentTransfer *self);
 /* -> READY with plaintext (a reference is kept). */
 void gh_attachment_transfer_succeed(GhAttachmentTransfer *self, GBytes *plaintext,

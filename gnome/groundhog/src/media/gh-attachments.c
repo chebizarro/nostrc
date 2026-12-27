@@ -424,6 +424,8 @@ gh_attachments_download(GhAttachments *self, GhAttachmentTransfer *transfer)
       (state != GH_ATTACHMENT_STATE_IDLE && state != GH_ATTACHMENT_STATE_FAILED))
     return;
   entry->cancellable = g_cancellable_new();
+  gh_blossom_client_observe_progress(entry->cancellable, G_OBJECT(transfer),
+                                     gh_attachment_transfer_report_fraction);
   gh_attachment_transfer_start(transfer);
   self->downloads_started++;
   DownloadOp *op = g_new0(DownloadOp, 1);

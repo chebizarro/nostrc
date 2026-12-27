@@ -165,6 +165,13 @@ gchar *gh_blossom_client_upload_finish(GhBlossomClient *self, GAsyncResult *resu
  * connection itself is public-only (GhNetHttpRequest.public_only). With no
  * server left: GH_BLOSSOM_ERROR_NO_SERVER, before any request. Finishes with
  * gh_blossom_client_upload_finish(). */
+/* Observe an attachment operation through its existing operation
+ * cancellable (the same object across seal, server retries and transfer).
+ * Calls on the main context with a live weak target and 0 < fraction < 1. */
+typedef void (*GhBlossomProgressFunc)(GObject *target, gdouble fraction);
+void gh_blossom_client_observe_progress(GCancellable *operation, GObject *target,
+                                        GhBlossomProgressFunc callback);
+
 /* MLS orphan cleanup: capture a short-lived, hash- and server-bound DELETE
  * authorization only when the upload uses a throwaway signer. */
 void gh_blossom_client_upload_with_cleanup_async(GhBlossomClient *self,

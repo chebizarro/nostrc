@@ -250,6 +250,12 @@ template $GhAttachmentSheet: Adw.Dialog {
             height-request: 32;
           }
 
+          ProgressBar sending_progress {
+            visible: false;
+            hexpand: true;
+            accessibility { label: _("Upload Progress"); }
+          }
+
           Label sending_label {
             wrap: true;
             justify: center;

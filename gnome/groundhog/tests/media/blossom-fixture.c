@@ -222,7 +222,11 @@ on_get(BlossomFixture *f, SoupServerMessage *message, const gchar *path)
     g_autoptr(GBytes) part = g_bytes_new_from_bytes(blob, offset, MIN(chunk, size - offset));
     soup_message_body_append_bytes(body, part);
     if (f->stall) {
-      /* The rest never comes (until released): mid-transfer. */
+      /* Keep the rest only for a test that explicitly resumes such a GET. */
+      if (size > chunk)
+        g_object_set_data_full(G_OBJECT(message), "blossom-stalled-remainder",
+                               g_bytes_new_from_bytes(blob, chunk, size - chunk),
+                               (GDestroyNotify)g_bytes_unref);
       g_ptr_array_add(f->held, g_object_ref(message));
       return;
     }
@@ -276,6 +280,18 @@ blossom_fixture_new(void)
   g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
   f->url = g_strdup_printf("http://127.0.0.1:%u", f->port);
   return f;
+}
+
+void
+blossom_fixture_resume_downloads(BlossomFixture *f)
+{
+  for (guint i = 0; i < f->held->len; i++) {
+    SoupServerMessage *message = g_ptr_array_index(f->held, i);
+    GBytes *rest = g_object_get_data(G_OBJECT(message), "blossom-stalled-remainder");
+    if (rest)
+      soup_message_body_append_bytes(soup_server_message_get_response_body(message), rest);
+  }
+  blossom_fixture_release_held(f);
 }
 
 void

@@ -1038,6 +1038,13 @@ test_first_use_suggested_send(void)
   socks5_fixture_free(socks);
 }
 
+static gboolean
+progress_bar_measured(gpointer data)
+{
+  GtkProgressBar *bar = data;
+  return gtk_widget_get_visible(GTK_WIDGET(bar)) && gtk_progress_bar_get_fraction(bar) > 0;
+}
+
 /* The server shown by a live sheet wins over an old client server snapshot. */
 static void
 test_live_server_choice(void)
@@ -1057,7 +1064,16 @@ test_live_server_choice(void)
   const gchar *stale[] = { NULL };
   gh_blossom_client_set_servers(gh_attachments_get_client(f.attachments), stale);
   gh_attachment_sheet_show_preview(sheet, NULL);
+  blossom_fixture_set_hold(f.blossom, TRUE);
   gtk_widget_activate_action(GTK_WIDGET(sheet), "sheet.send", NULL);
+  GtkProgressBar *bar = GTK_PROGRESS_BAR(gtk_widget_get_template_child(
+    GTK_WIDGET(sheet), GH_TYPE_ATTACHMENT_SHEET, "sending_progress"));
+  g_assert_nonnull(bar);
+  gh_test_spin_until(progress_bar_measured, bar);
+  g_assert_cmpfloat(gtk_progress_bar_get_fraction(bar), <, 1.0);
+  gh_test_spin_until(fixture_held, f.blossom);
+  blossom_fixture_set_hold(f.blossom, FALSE);
+  blossom_fixture_release_held(f.blossom);
   gh_test_spin_until(sheet_closed, &f);
   g_assert_cmpuint(blossom_fixture_count(f.blossom, "PUT"), ==, 1);
   gh_test_spin_until(has_own_file, bob);
@@ -1565,6 +1581,51 @@ test_auto_download_image_preference(void)
 }
 
 static void
+observe_download_fraction(GhAttachmentTransfer *transfer, GParamSpec *property, gpointer data)
+{
+  (void)property;
+  gdouble *previous = data;
+  gdouble fraction = gh_attachment_transfer_get_fraction(transfer);
+  g_assert_cmpfloat(fraction, >, *previous);
+  *previous = fraction;
+}
+
+static void
+test_card_byte_progress(void)
+{
+  Fixture f;
+  fixture_init(&f);
+  fixture_up(&f, TRUE);
+  GhConversation *bob = receive_text(&f, "A file is coming");
+  g_autoptr(GBytes) jpeg = make_jpeg(256 * 1024, 99);
+  g_autoptr(GhNip17File) file = upload_file(&f, jpeg);
+  GhMessage *message = receive_file(&f, bob, file);
+  send_stack_select(&f.s, bob);
+  GhAttachmentCard *card = card_of(&f, message);
+  GhAttachmentTransfer *transfer = gh_attachment_card_get_transfer(card);
+  gdouble fraction = 0;
+  gulong watch = g_signal_connect(transfer, "notify::fraction",
+                                   G_CALLBACK(observe_download_fraction), &fraction);
+  GtkProgressBar *bar = GTK_PROGRESS_BAR(gtk_widget_get_template_child(
+    GTK_WIDGET(card), GH_TYPE_ATTACHMENT_CARD, "download_progress"));
+  g_assert_nonnull(bar);
+
+  blossom_fixture_set_stall(f.blossom, TRUE);
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(card), "attachment.download", NULL));
+  gh_test_spin_until(progress_bar_measured, bar);
+  g_assert_cmpint(gh_attachment_transfer_get_state(transfer), ==, GH_ATTACHMENT_STATE_DOWNLOADING);
+  g_assert_cmpfloat(fraction, >, 0);
+  g_assert_cmpfloat(fraction, <, 1);
+  g_assert_cmpfloat(gtk_progress_bar_get_fraction(bar), ==, fraction);
+  blossom_fixture_resume_downloads(f.blossom);
+  gh_test_spin_until(transfer_not_downloading, transfer);
+  g_assert_cmpint(gh_attachment_transfer_get_state(transfer), ==, GH_ATTACHMENT_STATE_READY);
+  g_assert_cmpfloat(fraction, ==, 1.0);
+  g_signal_handler_disconnect(transfer, watch);
+  fixture_clear(&f);
+}
+
+static void
 test_card_cancel_and_errors(void)
 {
   Fixture f;
@@ -1580,7 +1641,9 @@ test_card_cancel_and_errors(void)
   blossom_fixture_set_stall(f.blossom, TRUE);
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(card), "attachment.download", NULL));
   gh_test_spin_until(fixture_held, f.blossom);
-  gh_test_run_until_idle();
+  GtkProgressBar *bar = GTK_PROGRESS_BAR(gtk_widget_get_template_child(
+    GTK_WIDGET(card), GH_TYPE_ATTACHMENT_CARD, "download_progress"));
+  gh_test_spin_until(progress_bar_measured, bar);
   GhAttachmentTransfer *transfer = gh_attachment_card_get_transfer(card);
   g_assert_cmpint(gh_attachment_transfer_get_state(transfer), ==,
                   GH_ATTACHMENT_STATE_DOWNLOADING);
@@ -1589,6 +1652,7 @@ test_card_cancel_and_errors(void)
   g_assert_nonnull(strstr(gh_attachment_card_get_summary(card), "Downloading"));
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(card), "attachment.cancel", NULL));
   g_assert_cmpint(gh_attachment_transfer_get_state(transfer), ==, GH_ATTACHMENT_STATE_IDLE);
+  g_assert_cmpfloat(gh_attachment_transfer_get_fraction(transfer), ==, 0.0);
   g_assert_nonnull(card_button(GTK_WIDGET(card), "_Download"));
   blossom_fixture_release_held(f.blossom);
   blossom_fixture_set_stall(f.blossom, FALSE);
@@ -2606,6 +2670,7 @@ main(int argc, char **argv)
   ADD("paste-after-close", test_paste_after_close);
   ADD("card-download-and-save", test_card_download_and_save);
   ADD("auto-download-image-preference", test_auto_download_image_preference);
+  ADD("card-byte-progress", test_card_byte_progress);
   ADD("card-cancel-and-errors", test_card_cancel_and_errors);
   ADD("preferences", test_preferences);
   ADD("group-inline-image", test_group_inline_image);

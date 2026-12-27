@@ -51,6 +51,7 @@ void gh_attachment_sheet_set_notes(GhAttachmentSheet *self, const gchar *server_
 
 void gh_attachment_sheet_show_servers(GhAttachmentSheet *self, const gchar *error);
 void gh_attachment_sheet_show_preview(GhAttachmentSheet *self, const gchar *error);
+void gh_attachment_sheet_set_progress(GhAttachmentSheet *self, gdouble fraction);
 void gh_attachment_sheet_show_sending(GhAttachmentSheet *self, const gchar *text);
 /* host: the server that asked for a known account. */
 void gh_attachment_sheet_show_consent(GhAttachmentSheet *self, const gchar *host);

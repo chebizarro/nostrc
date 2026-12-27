@@ -58,6 +58,8 @@ void blossom_fixture_release_held(BlossomFixture *fixture);
 void blossom_fixture_set_chunked(BlossomFixture *fixture, gboolean chunked);
 /* GETs stall after the first chunk until released (implies chunked). */
 void blossom_fixture_set_stall(BlossomFixture *fixture, gboolean stall);
+/* Complete a stalled GET with the remaining bytes, rather than truncating. */
+void blossom_fixture_resume_downloads(BlossomFixture *fixture);
 
 /* Stores bytes under sha256 as if uploaded (e.g. a tampered copy). */
 void blossom_fixture_put_blob(BlossomFixture *fixture, const gchar *sha256, GBytes *bytes);

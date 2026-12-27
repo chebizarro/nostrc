@@ -106,6 +106,12 @@ template $GhAttachmentCard: Widget {
     }
   }
 
+  ProgressBar download_progress {
+    visible: false;
+    hexpand: true;
+    accessibility { label: _("Download Progress"); }
+  }
+
   Box actions {
     spacing: 6;
     halign: start;

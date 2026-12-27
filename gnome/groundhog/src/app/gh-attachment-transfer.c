@@ -9,6 +9,7 @@ struct _GhAttachmentTransfer {
   gchar *media_type;       /* the declared type */
   gchar *suggested_name;   /* Save As: a safe base name, or NULL */
   GhAttachmentState state;
+  gdouble fraction;
   gchar *error;
   gboolean can_retry;
   GBytes *plaintext;
@@ -25,6 +26,7 @@ enum {
   PROP_PREVIEWABLE,
   PROP_PREVIEW,
   PROP_FROM_CACHE,
+  PROP_FRACTION,
   N_PROPS
 };
 static GParamSpec *props[N_PROPS];
@@ -47,6 +49,30 @@ gh_attachment_state_get_type(void)
                                                     values));
   }
   return type;
+}
+
+static void
+set_fraction(GhAttachmentTransfer *self, gdouble fraction)
+{
+  if (self->fraction != fraction) {
+    self->fraction = fraction;
+    g_object_notify_by_pspec(G_OBJECT(self), props[PROP_FRACTION]);
+  }
+}
+
+gdouble
+gh_attachment_transfer_get_fraction(GhAttachmentTransfer *self)
+{
+  g_return_val_if_fail(GH_IS_ATTACHMENT_TRANSFER(self), 0);
+  return self->fraction;
+}
+
+void
+gh_attachment_transfer_report_fraction(GObject *target, gdouble fraction)
+{
+  GhAttachmentTransfer *self = GH_ATTACHMENT_TRANSFER(target);
+  if (self->state == GH_ATTACHMENT_STATE_DOWNLOADING && fraction > self->fraction)
+    set_fraction(self, MIN(fraction, 0.99));
 }
 
 /* Every change of state notifies what it changed, together. */
@@ -84,6 +110,7 @@ set_all(GhAttachmentTransfer *self, GhAttachmentState state, const gchar *error,
     g_clear_object(&self->preview);
     g_object_notify_by_pspec(G_OBJECT(self), props[PROP_PREVIEW]);
   }
+  set_fraction(self, state == GH_ATTACHMENT_STATE_READY ? 1.0 : 0.0);
   g_object_thaw_notify(G_OBJECT(self));
 }
 
@@ -294,6 +321,7 @@ gh_attachment_transfer_get_property(GObject *object, guint prop_id, GValue *valu
   case PROP_CAN_RETRY:   g_value_set_boolean(value, self->can_retry); break;
   case PROP_PREVIEWABLE: g_value_set_boolean(value, self->previewable); break;
   case PROP_PREVIEW:     g_value_set_object(value, self->preview); break;
+  case PROP_FRACTION:    g_value_set_double(value, self->fraction); break;
   case PROP_FROM_CACHE:  g_value_set_boolean(value, self->from_cache); break;
   default:
     G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
@@ -345,6 +373,7 @@ gh_attachment_transfer_class_init(GhAttachmentTransferClass *klass)
   props[PROP_PREVIEW] = g_param_spec_object("preview", NULL, NULL, G_TYPE_OBJECT,
                                             G_PARAM_READWRITE | G_PARAM_EXPLICIT_NOTIFY |
                                               G_PARAM_STATIC_STRINGS);
+  props[PROP_FRACTION] = g_param_spec_double("fraction", NULL, NULL, 0.0, 1.0, 0.0, ro);
   props[PROP_FROM_CACHE] = g_param_spec_boolean("from-cache", NULL, NULL, FALSE, ro);
   g_object_class_install_properties(object_class, N_PROPS, props);
 }

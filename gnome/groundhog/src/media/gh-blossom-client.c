@@ -378,6 +378,7 @@ typedef struct {
   GhNetMode mode;
   gchar *tor_address;
   gboolean public_only, allowed_local, revoked;
+  guint64 expected_bytes;
 } Transfer;
 
 static gchar *
@@ -430,6 +431,51 @@ transfer_caller_cancelled(GCancellable *caller, gpointer data)
   g_cancellable_cancel(G_CANCELLABLE(data));
 }
 
+typedef struct {
+  GWeakRef target;
+  GhBlossomProgressFunc update;
+  gdouble fraction;
+} ProgressObserver;
+
+static void
+observer_free(gpointer data)
+{
+  ProgressObserver *observer = data;
+  g_weak_ref_clear(&observer->target);
+  g_free(observer);
+}
+
+void
+gh_blossom_client_observe_progress(GCancellable *operation, GObject *target,
+                                   GhBlossomProgressFunc callback)
+{
+  g_return_if_fail(G_IS_CANCELLABLE(operation) && G_IS_OBJECT(target) && callback);
+  ProgressObserver *observer = g_new0(ProgressObserver, 1);
+  g_weak_ref_init(&observer->target, target);
+  observer->update = callback;
+  g_object_set_data_full(G_OBJECT(operation), "groundhog-blossom-progress", observer, observer_free);
+}
+
+static void
+on_transfer_progress(GnBlossomClient *client, guint64 transferred, guint64 total, gpointer data)
+{
+  (void)client;
+  Transfer *transfer = data;
+  if (g_cancellable_is_cancelled(transfer->cancel))
+    return;
+  ProgressObserver *observer =
+    g_object_get_data(G_OBJECT(transfer->caller), "groundhog-blossom-progress");
+  guint64 expected = transfer->expected_bytes ? transfer->expected_bytes : total;
+  if (!observer || !expected)
+    return;
+  gdouble fraction = MIN(0.99, (gdouble)transferred / expected);
+  g_autoptr(GObject) target = g_weak_ref_get(&observer->target);
+  if (target && fraction > observer->fraction) {
+    observer->fraction = fraction;
+    observer->update(target, fraction);
+  }
+}
+
 static GnBlossomClient *
 transfer_new(GhBlossomClient *self, const gchar *endpoint, gsize limit, gboolean public_only,
              GCancellable *caller, GError **error)
@@ -460,6 +506,8 @@ transfer_new(GhBlossomClient *self, const gchar *endpoint, gsize limit, gboolean
   if (t->settings)
     t->settings_id = g_signal_connect(t->settings, "changed", G_CALLBACK(transfer_policy_changed), t);
   g_object_set_data_full(G_OBJECT(client), "groundhog-route", t, transfer_free);
+  if (caller && g_object_get_data(G_OBJECT(caller), "groundhog-blossom-progress"))
+    g_signal_connect(client, "progress", G_CALLBACK(on_transfer_progress), t);
   return client;
 }
 
@@ -1025,6 +1073,7 @@ gh_blossom_client_download_async(GhBlossomClient *self, const gchar *url,
   g_autoptr(GnBlossomClient) client = transfer_new(self, base, limit, TRUE, cancellable, &refused);
   if (!client) { g_task_return_error(task, refused); g_object_unref(task); return; }
   Transfer *transfer = g_object_get_data(G_OBJECT(client), "groundhog-route");
+  transfer->expected_bytes = size;
   gn_blossom_client_download_async(client, url, sha256_hex, transfer->cancel, on_downloaded, task);
 }
 
