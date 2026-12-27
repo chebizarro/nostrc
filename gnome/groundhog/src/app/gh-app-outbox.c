@@ -83,6 +83,7 @@ gh_app_outbox_new(const GhAppOutboxConfig *config)
      * send-time REQ for a known contact (charter §4.5 S2). */
     GhContactDirectoryConfig directory = {
       .accounts = config->accounts,
+      .account_relays = config->account_relays,
       .settings = config->settings,
       .own_profile = TRUE, /* own names/pictures for sidebar and account switcher */
     };

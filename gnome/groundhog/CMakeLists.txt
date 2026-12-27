@@ -1997,7 +1997,7 @@ if (BUILD_TESTING AND TARGET groundhog-store-testhooks AND TARGET groundhog-auth
     ${GROUNDHOG_DIRECTORY_SOURCES} src/app/gh-inbox-resolver.c)
   target_include_directories(test-groundhog-contact-directory PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/store)
-  target_link_libraries(test-groundhog-contact-directory PRIVATE groundhog-auth-policy
+  target_link_libraries(test-groundhog-contact-directory PRIVATE groundhog-auth-policy groundhog-account-relays
     groundhog-conversations groundhog-store-testhooks nostrc-test-bus)
   target_compile_options(test-groundhog-contact-directory PRIVATE -Wall -Wextra -Werror)
   groundhog_store_link_sqlcipher_first(test-groundhog-contact-directory)
@@ -2196,7 +2196,7 @@ if (BUILD_TESTING AND TARGET groundhog-new-message AND TARGET groundhog-store-co
   target_include_directories(test-groundhog-requests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/store ${CMAKE_CURRENT_SOURCE_DIR}/tests/app)
   target_link_libraries(test-groundhog-requests PRIVATE groundhog-new-message
-    groundhog-store-conversations groundhog-auth-policy nostrc-test-bus)
+    groundhog-store-conversations groundhog-auth-policy groundhog-account-relays nostrc-test-bus)
   target_compile_options(test-groundhog-requests PRIVATE -Wall -Wextra -Werror)
   groundhog_store_link_sqlcipher_first(test-groundhog-requests)
   add_dependencies(test-groundhog-requests groundhog-test-schemas)

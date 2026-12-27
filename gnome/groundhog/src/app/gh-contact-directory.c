@@ -10,6 +10,8 @@
 #include <string.h>
 
 #define KIND_PROFILE        0
+#define KIND_RELAY_LIST     10002   /* NIP-65 */
+#define MAX_CONTACT_WRITES  4
 #define KIND_DM_INBOX       10050   /* NIP-17 */
 #define FRESH_S             (24 * 3600)             /* S2 */
 #define RUN_MIN_S           (2 * 60)                /* S1: first run, next runs */
@@ -49,6 +51,10 @@ typedef struct {
   gint64 inbox_created;
   GStrv inbox_relays;       /* its usable ws(s) relays (may be empty) */
   gboolean inbox_truncated;
+  gchar *relay_list_id;
+  gchar *relay_list_json;
+  gint64 relay_list_created;
+  GStrv write_relays;
   gchar *profile_id;        /* the admitted kind 0, or NULL */
   gchar *profile_json;
   gint64 profile_created;
@@ -69,6 +75,7 @@ struct _Fetch {
   guint64 generation;
   GPtrArray *authors;          /* lowercase hex */
   Lookup kinds;                /* what the REQ asks for */
+  gboolean asks_relay_list;
   GhRelayScope *scope;
   GHashTable *sources;         /* url -> SOURCE_* */
   guint deadline;              /* GhClock id */
@@ -91,6 +98,7 @@ struct _GhContactDirectory {
   GObject parent_instance;
   GhAccountController *accounts; /* NULL once disposed */
   GSettings *settings;
+  GhAccountRelays *account_relays;
   GhClock *clock;
   GhRelayTransport transport;
   GhRelayAuthTransport auth_transport;
@@ -137,7 +145,8 @@ G_DEFINE_FINAL_TYPE_WITH_CODE(GhContactDirectory, gh_contact_directory, G_TYPE_O
                                                     gh_contact_directory_resolver_init))
 
 static void fetch_abort(Fetch *fetch);
-static Fetch *fetch_new(GhContactDirectory *self, GPtrArray *authors, Lookup kinds);
+static Fetch *fetch_new(GhContactDirectory *self, GPtrArray *authors, Lookup kinds,
+                        gboolean background);
 static void rescan(GhContactDirectory *self, gboolean initial, gboolean accept_transition);
 
 /* Profile eligibility (plan §3.6): accepted, or followed and surfaced while
@@ -302,6 +311,10 @@ contact_clear_events(Contact *contact)
   g_clear_pointer(&contact->inbox_id, g_free);
   g_clear_pointer(&contact->inbox_json, g_free);
   g_clear_pointer(&contact->inbox_relays, g_strfreev);
+  g_clear_pointer(&contact->relay_list_id, g_free);
+  g_clear_pointer(&contact->relay_list_json, g_free);
+  g_clear_pointer(&contact->write_relays, g_strfreev);
+  contact->relay_list_created = 0;
   g_clear_pointer(&contact->profile_id, g_free);
   g_clear_pointer(&contact->profile_json, g_free);
   g_clear_pointer(&contact->name, g_free);
@@ -389,6 +402,34 @@ contact_offer(GhContactDirectory *self, Contact *contact, NostrEvent *event, con
     contact->inbox_truncated = truncated;
     return TRUE;
   }
+  if (kind == KIND_RELAY_LIST) {
+    if (contact->relay_list_id &&
+        (created < contact->relay_list_created ||
+         (created == contact->relay_list_created && g_strcmp0(id, contact->relay_list_id) >= 0)))
+      return FALSE;
+    GPtrArray *writes = g_ptr_array_new_with_free_func(g_free);
+    NostrTags *tags = nostr_event_get_tags(event);
+    for (gsize i = 0; tags && i < nostr_tags_size(tags) && writes->len < MAX_CONTACT_WRITES; i++) {
+      NostrTag *tag = nostr_tags_get(tags, i);
+      gsize n = tag ? nostr_tag_size(tag) : 0;
+      if (n < 2 || n > 3 || g_strcmp0(nostr_tag_get_key(tag), "r") != 0 ||
+          (n == 3 && g_strcmp0(nostr_tag_get(tag, 2), "write") != 0))
+        continue;
+      const gchar *url = nostr_tag_get(tag, 1);
+      if (gh_relay_url_validate(url, NULL) &&
+          !g_ptr_array_find_with_equal_func(writes, url, g_str_equal, NULL))
+        g_ptr_array_add(writes, g_strdup(url));
+    }
+    g_ptr_array_add(writes, NULL);
+    g_free(contact->relay_list_id);
+    g_free(contact->relay_list_json);
+    g_strfreev(contact->write_relays);
+    contact->relay_list_id = g_strdup(id);
+    contact->relay_list_json = g_strdup(json);
+    contact->relay_list_created = created;
+    contact->write_relays = (GStrv)g_ptr_array_free(writes, FALSE);
+    return TRUE;
+  }
   if (kind != KIND_PROFILE)
     return FALSE;
   if (contact->profile_id &&
@@ -461,16 +502,18 @@ restore(GhContactDirectory *self)
     gboolean ok = event && hex64(entry->pubkey) &&
                   g_ascii_strcasecmp(nostr_event_get_pubkey(event), entry->pubkey) == 0 &&
                   nostr_event_get_kind(event) == entry->kind &&
-                  (entry->kind == KIND_DM_INBOX || entry->kind == KIND_PROFILE) &&
+                  (entry->kind == KIND_DM_INBOX || entry->kind == KIND_PROFILE ||
+                   entry->kind == KIND_RELAY_LIST) &&
                   g_strcmp0(id, entry->event_id) == 0;
     if (ok) {
       Contact *contact = contact_ensure(self, entry->pubkey);
       ok = contact_offer(self, contact, event, entry->event_json, id, NULL) ||
-           g_strcmp0(entry->kind == KIND_DM_INBOX ? contact->inbox_id : contact->profile_id,
+           g_strcmp0(entry->kind == KIND_DM_INBOX ? contact->inbox_id :
+                     entry->kind == KIND_RELAY_LIST ? contact->relay_list_id : contact->profile_id,
                      id) == 0;
       if (ok && entry->kind == KIND_DM_INBOX)
         contact->inbox_checked = entry->fetched_at;
-      else if (ok)
+      else if (ok && entry->kind == KIND_PROFILE)
         contact->profile_checked = entry->fetched_at;
     }
     if (event)
@@ -500,13 +543,14 @@ persist(GhContactDirectory *self, Fetch *fetch, gboolean answered, gint64 now)
     if (!contact)
       continue;
     gboolean inbox = g_str_equal(parts[1], "10050");
+    gboolean relay_list = g_str_equal(parts[1], "10002");
     GhStoreDirectoryEntry entry = {
       .pubkey = contact->pubkey,
-      .kind = inbox ? KIND_DM_INBOX : KIND_PROFILE,
-      .event_id = inbox ? contact->inbox_id : contact->profile_id,
-      .created_at = inbox ? contact->inbox_created : contact->profile_created,
-      .event_json = inbox ? contact->inbox_json : contact->profile_json,
-      .fetched_at = inbox ? contact->inbox_checked : contact->profile_checked,
+      .kind = inbox ? KIND_DM_INBOX : relay_list ? KIND_RELAY_LIST : KIND_PROFILE,
+      .event_id = inbox ? contact->inbox_id : relay_list ? contact->relay_list_id : contact->profile_id,
+      .created_at = inbox ? contact->inbox_created : relay_list ? contact->relay_list_created : contact->profile_created,
+      .event_json = inbox ? contact->inbox_json : relay_list ? contact->relay_list_json : contact->profile_json,
+      .fetched_at = inbox ? contact->inbox_checked : relay_list ? now : contact->profile_checked,
     };
     if (entry.event_id && !gh_store_directory_put(store, &entry, &error))
       goto rollback;
@@ -610,7 +654,7 @@ next_batch(GhContactDirectory *self)
     }
     Lookup kinds = batch->kinds;
     batch_free(batch);
-    if (authors->len && fetch_new(self, authors, kinds))
+    if (authors->len && fetch_new(self, authors, kinds, TRUE))
       break;
   }
   if (!g_queue_is_empty(&self->batches)) {
@@ -631,6 +675,16 @@ on_batch(gpointer data)
   return G_SOURCE_REMOVE;
 }
 
+/* A contact-advertised destination is never a multi-author destination. */
+static gboolean
+contact_has_write_routes(GhContactDirectory *self, Contact *contact)
+{
+  return contact && contact->accepted && contact->write_relays && contact->write_relays[0] &&
+         g_strcmp0(contact->pubkey, self->account) != 0 && self->account_relays &&
+         gh_account_relays_get_generation(self->account_relays) == self->generation &&
+         gh_account_relays_get_state(self->account_relays) == GH_ACCOUNT_RELAYS_COMPLETE;
+}
+
 /* Shuffles due (Fisher-Yates from the GhClock) into batches of <= 10 for kinds. */
 static void
 queue_batches(GhContactDirectory *self, GPtrArray *due, Lookup kinds)
@@ -641,13 +695,19 @@ queue_batches(GhContactDirectory *self, GPtrArray *due, Lookup kinds)
     due->pdata[i - 1] = due->pdata[j];
     due->pdata[j] = tmp;
   }
-  for (guint i = 0; i < due->len; i += BATCH_MAX) {
-    Batch *batch = g_new0(Batch, 1);
-    batch->kinds = kinds;
-    batch->pubkeys = g_ptr_array_new_with_free_func(g_free);
-    for (guint j = i; j < MIN(due->len, i + BATCH_MAX); j++)
-      g_ptr_array_add(batch->pubkeys, g_strdup(g_ptr_array_index(due, j)));
-    g_queue_push_tail(&self->batches, batch);
+  Batch *batch = NULL;
+  for (guint i = 0; i < due->len; i++) {
+    const gchar *pubkey = g_ptr_array_index(due, i);
+    gboolean alone = contact_has_write_routes(self, g_hash_table_lookup(self->contacts, pubkey));
+    if (!batch || alone || batch->pubkeys->len == BATCH_MAX) {
+      batch = g_new0(Batch, 1);
+      batch->kinds = kinds;
+      batch->pubkeys = g_ptr_array_new_with_free_func(g_free);
+      g_queue_push_tail(&self->batches, batch);
+    }
+    g_ptr_array_add(batch->pubkeys, g_strdup(pubkey));
+    if (alone)
+      batch = NULL;
   }
 }
 
@@ -708,7 +768,7 @@ on_soon(gpointer data)
     Lookup kinds = contact->accepted ? LOOKUP_BOTH
                  : !eligible(self, contact) ? LOOKUP_INBOX
                  : contact->inbox_id ? LOOKUP_BOTH : LOOKUP_PROFILE;
-    fetch_new(self, authors, kinds);
+    fetch_new(self, authors, kinds, TRUE);
   }
   return G_SOURCE_REMOVE;
 }
@@ -973,7 +1033,9 @@ fetch_admit(Fetch *fetch, const GhRelayUpdate *update)
   Contact *contact = fetch_has_author(fetch, pubkey)
     ? g_hash_table_lookup(fetch->owner->contacts, pubkey) : NULL;
   /* Someone else's event, another kind, or a kind 0 nobody may ask for. */
-  if (contact && ((kind == KIND_DM_INBOX && LOOKUP_ASKS_INBOX(fetch->kinds)) ||
+  if (contact && ((kind == KIND_RELAY_LIST && fetch->asks_relay_list &&
+                   contact->accepted && g_strcmp0(pubkey, fetch->owner->account) != 0) ||
+                  (kind == KIND_DM_INBOX && LOOKUP_ASKS_INBOX(fetch->kinds)) ||
                   (kind == KIND_PROFILE && LOOKUP_ASKS_PROFILE(fetch->kinds) &&
                    eligible(fetch->owner, contact))) &&
       contact_offer(fetch->owner, contact, event, update->event_json, id, fetch))
@@ -998,6 +1060,7 @@ on_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
       status = SOURCE_EOSE;
     break;
   case GH_RELAY_NOTICE_ERROR:
+  case GH_RELAY_NOTICE_AUTH_REFUSED:
   case GH_RELAY_NOTICE_CLOSED:
     if (status == SOURCE_PENDING)
       status = SOURCE_FAILED;
@@ -1026,7 +1089,7 @@ on_deadline(gpointer data)
 }
 
 static NostrFilters *
-lookup_filters(GPtrArray *authors, Lookup kinds)
+lookup_filters(GPtrArray *authors, Lookup kinds, gboolean asks_relay_list)
 {
   NostrFilters *filters = nostr_filters_new();
   NostrFilter *filter = nostr_filter_new();
@@ -1037,11 +1100,11 @@ lookup_filters(GPtrArray *authors, Lookup kinds)
       nostr_filter_free(filter);
     return NULL;
   }
-  const int both[] = { KIND_PROFILE, KIND_DM_INBOX };
+  const int both[] = { KIND_PROFILE, KIND_DM_INBOX, KIND_RELAY_LIST };
   const int inbox_only[] = { KIND_DM_INBOX };
   const int profile_only[] = { KIND_PROFILE };
   if (kinds == LOOKUP_BOTH)
-    nostr_filter_set_kinds(filter, both, G_N_ELEMENTS(both));
+    nostr_filter_set_kinds(filter, both, asks_relay_list ? G_N_ELEMENTS(both) : 2);
   else if (kinds == LOOKUP_PROFILE)
     nostr_filter_set_kinds(filter, profile_only, G_N_ELEMENTS(profile_only));
   else
@@ -1056,12 +1119,32 @@ lookup_filters(GPtrArray *authors, Lookup kinds)
   return filters;
 }
 
-/* One REQ for authors on a fresh scope to the discovery relays only, not the
- * account's own relay lists (they would learn whom it talks to, §4.3) unless
- * the user adopted them as discovery relays in onboarding, with that
- * disclosed. NULL when there is no usable source. */
+static gboolean
+same_relay_host(const gchar *url, const gchar *const *list)
+{
+  g_autoptr(GUri) target = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+  const gchar *host = target ? g_uri_get_host(target) : NULL;
+  if (!host)
+    return TRUE; /* never dial an ambiguous endpoint as a contact route */
+  gsize n = strlen(host);
+  if (n && host[n - 1] == '.')
+    n--;
+  for (guint i = 0; list && list[i]; i++) {
+    g_autoptr(GUri) own = g_uri_parse(list[i], G_URI_FLAGS_NONE, NULL);
+    const gchar *other = own ? g_uri_get_host(own) : NULL;
+    gsize m = other ? strlen(other) : 0;
+    if (m && other[m - 1] == '.')
+      m--;
+    if (n == m && m && g_ascii_strncasecmp(host, other, n) == 0)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+/* Discovery is always permitted by configuration. Extra destinations are
+ * allowed only for a single accepted contact's background refresh. */
 static Fetch *
-fetch_new(GhContactDirectory *self, GPtrArray *authors, Lookup kinds)
+fetch_new(GhContactDirectory *self, GPtrArray *authors, Lookup kinds, gboolean background)
 {
   g_autoptr(GPtrArray) urls = g_ptr_array_new_with_free_func(g_free);
   g_auto(GStrv) discovery = g_settings_get_strv(self->settings, "discovery-relays");
@@ -1069,15 +1152,29 @@ fetch_new(GhContactDirectory *self, GPtrArray *authors, Lookup kinds)
     if (gh_relay_url_validate(discovery[i], NULL) &&
         !g_ptr_array_find_with_equal_func(urls, discovery[i], g_str_equal, NULL))
       g_ptr_array_add(urls, g_strdup(discovery[i]));
+  Contact *sole = background && authors->len == 1
+    ? g_hash_table_lookup(self->contacts, g_ptr_array_index(authors, 0)) : NULL;
+  if (contact_has_write_routes(self, sole)) {
+    for (guint i = 0; sole->write_relays[i] && urls->len < MAX_SOURCES; i++) {
+      const gchar *url = sole->write_relays[i];
+      if (!same_relay_host(url, gh_account_relays_get_read_relays(self->account_relays)) &&
+          !same_relay_host(url, gh_account_relays_get_write_relays(self->account_relays)) &&
+          !same_relay_host(url, gh_account_relays_get_inbox_relays(self->account_relays)) &&
+          !g_ptr_array_find_with_equal_func(urls, url, g_str_equal, NULL))
+        g_ptr_array_add(urls, g_strdup(url));
+    }
+  }
   if (!urls->len || !authors->len || !self->generation)
     return NULL;
-  NostrFilters *filters = lookup_filters(authors, kinds);
+  gboolean asks_relay_list = background && kinds == LOOKUP_BOTH;
+  NostrFilters *filters = lookup_filters(authors, kinds, asks_relay_list);
   if (!filters)
     return NULL;
   Fetch *fetch = g_new0(Fetch, 1);
   fetch->owner = self;
   fetch->generation = self->generation;
   fetch->kinds = kinds;
+  fetch->asks_relay_list = asks_relay_list;
   fetch->authors = g_ptr_array_new_with_free_func(g_free);
   for (guint i = 0; i < authors->len; i++)
     g_ptr_array_add(fetch->authors, g_strdup(g_ptr_array_index(authors, i)));
@@ -1620,7 +1717,8 @@ directory_resolve_async(GhInboxResolver *resolver, const gchar *pubkey_hex,
   if (!fetch) {
     g_autoptr(GPtrArray) authors = g_ptr_array_new_with_free_func(g_free);
     g_ptr_array_add(authors, g_strdup(key));
-    fetch = fetch_new(self, authors, contact && contact->accepted ? LOOKUP_BOTH : LOOKUP_INBOX);
+    fetch = fetch_new(self, authors, contact && contact->accepted ? LOOKUP_BOTH : LOOKUP_INBOX,
+                      FALSE);
   }
   if (!fetch) {
     GhInboxResult *result = g_new0(GhInboxResult, 1);
@@ -1701,6 +1799,8 @@ gh_contact_directory_new(const GhContactDirectoryConfig *config)
   GhContactDirectory *self = g_object_new(GH_TYPE_CONTACT_DIRECTORY, NULL);
   self->accounts = g_object_ref(config->accounts);
   self->settings = g_object_ref(config->settings);
+  if (config->account_relays)
+    self->account_relays = g_object_ref(config->account_relays);
   self->clock = config->clock ? gh_clock_ref(config->clock) : gh_clock_new_system();
   self->own_profile = config->own_profile;
   if (config->transport) {
@@ -1744,6 +1844,7 @@ gh_contact_directory_dispose(GObject *object)
   if (self->settings)
     g_signal_handlers_disconnect_by_data(self->settings, self);
   g_clear_object(&self->settings);
+  g_clear_object(&self->account_relays);
   g_hash_table_remove_all(self->contacts);
   G_OBJECT_CLASS(gh_contact_directory_parent_class)->dispose(object);
 }
