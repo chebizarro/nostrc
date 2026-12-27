@@ -4205,7 +4205,7 @@ produce_remove(Marmot *marmot, const MarmotGroupId *gid, gpointer data, char **o
                                op->keys->len, out);
 }
 
-/* The Op's name, description or admins (whichever it sets). */
+/* The Op's name, description, admins or relays (whichever it sets). */
 static MarmotError
 produce_metadata(Marmot *marmot, const MarmotGroupId *gid, gpointer data, char **out)
 {
@@ -4215,6 +4215,8 @@ produce_metadata(Marmot *marmot, const MarmotGroupId *gid, gpointer data, char *
     .description = op->description,
     .admin_pubkeys = op->keys ? (uint8_t (*)[32])op->keys->data : NULL,
     .admin_count = op->keys ? op->keys->len : 0,
+    .relay_urls = op->relays,
+    .relay_count = op->relays ? g_strv_length(op->relays) : 0,
   };
   return marmot_update_group_metadata(marmot, gid, &config, out);
 }
@@ -5503,6 +5505,46 @@ gh_mls_service_set_admins_async(GhMlsService *self, GhMlsGroup *group,
   op->keys = g_array_sized_new(FALSE, FALSE, 32, n);
   g_array_append_vals(op->keys, key_bytes, n);
   stage_change(task, group, produce_metadata, op);
+}
+
+void
+gh_mls_service_set_relays_async(GhMlsService *self, GhMlsGroup *group,
+                                const gchar *const *relays, GCancellable *cancellable,
+                                GAsyncReadyCallback callback, gpointer user_data)
+{
+  g_return_if_fail(GH_IS_MLS_SERVICE(self));
+  GTask *task = op_task(self, OP_METADATA, group, cancellable, callback, user_data,
+                        gh_mls_service_change_finish);
+  Op *op = g_task_get_task_data(task);
+  GError *error = NULL;
+  if (!check_change(self, group, &error) || !relays_valid(relays, &error)) {
+    g_task_return_error(task, error);
+    g_object_unref(task);
+    return;
+  }
+  op->relays = g_strdupv((gchar **)relays);
+  stage_change(task, group, produce_metadata, op);
+}
+
+GPtrArray *
+gh_mls_service_dup_message_targets(GhMlsService *self, GhMessage *message)
+{
+  g_return_val_if_fail(GH_IS_MLS_SERVICE(self), NULL);
+  g_return_val_if_fail(GH_IS_MESSAGE(message), NULL);
+  const gchar *gid = gh_message_get_group_id(message);
+  const gchar *rumor = gh_message_get_rumor_id(message);
+  gint64 conversation_id = 0, outbox_id = 0;
+  if (!running(self) || !gid || !rumor ||
+      !gh_store_find_conversation(self->store, GH_STORE_BACKEND_MLS, gid, &conversation_id, NULL) ||
+      !gh_store_outbox_find_by_rumor(self->store, conversation_id, rumor, &outbox_id, NULL))
+    return NULL;
+  g_autoptr(GhStoreOutboxEntry) entry = gh_store_outbox_load(self->store, outbox_id, NULL);
+  for (guint i = 0; entry && i < entry->events->len; i++) {
+    GhStoreOutboxEvent *event = g_ptr_array_index(entry->events, i);
+    if (event->role == GH_STORE_OUTBOX_ROLE_MLS_MESSAGE)
+      return g_ptr_array_ref(event->targets);
+  }
+  return NULL;
 }
 
 gboolean

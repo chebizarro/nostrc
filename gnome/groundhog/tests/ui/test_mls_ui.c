@@ -2186,6 +2186,72 @@ test_gui_contact_pictures(void)
 }
 
 static void
+test_gui_group_admin_and_relays(void)
+{
+  World w;
+  const guint keys[] = { ALICE, BOB };
+  world_up(&w, keys, G_N_ELEMENTS(keys));
+  wait_published(&w, keys, G_N_ELEMENTS(keys));
+  App *alice = &w.apps[ALICE], *bob = &w.apps[BOB];
+  accept_contact(alice, BOB);
+  GhMlsGroup *ga = create_group(alice, "Group settings", (const guint[]){ BOB }, 1);
+  GhMlsGroup *gb = join(bob, ALICE);
+  UpgradeWait upgraded = { bob, ga, gb };
+  spin_until(self_remove_settled, &upgraded, "the group requiring SelfRemove");
+  const gchar *room = gh_mls_group_get_room_id(ga);
+  GhWindow *wa = app_window(alice, NULL);
+  GhWindow *wb = app_window(bob, NULL);
+  GhConversation *ca = gh_conversation_store_lookup(alice->model, room);
+  GhConversation *cb = gh_conversation_store_lookup(bob->model, room);
+  g_assert_true(gh_window_open_item(wa, ca));
+  g_assert_true(gh_window_open_item(wb, cb));
+  GhMlsGroupInfoDialog *info = show_info(wb, cb);
+  g_assert_null(action_button(GTK_WIDGET(info), "mls-group.set-member-admin"));
+  g_assert_null(find_type(GTK_WIDGET(info), ADW_TYPE_ENTRY_ROW, "Relay URLs (space-separated)"));
+  gtk_widget_activate_action(GTK_WIDGET(info), "mls-group.set-relays", "s", w.w.url);
+  g_assert_cmpuint(gh_mls_group_info_dialog_get_pending(info), ==, 0);
+  adw_dialog_force_close(ADW_DIALOG(info));
+  drain();
+
+  info = show_info(wa, ca);
+  GtkWidget *admin = action_button(GTK_WIDGET(info), "mls-group.set-member-admin");
+  g_assert_nonnull(admin);
+  g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(admin)), ==, "Make Admin");
+  g_signal_emit_by_name(admin, "clicked");
+  spin_until(nothing_pending, info, "promotion published");
+  wait_epoch(gb, (gint)gh_mls_group_get_epoch(ga));
+  g_assert_true(gh_mls_group_get_is_admin(gb));
+  admin = action_button(GTK_WIDGET(info), "mls-group.set-member-admin");
+  g_assert_nonnull(admin);
+  g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(admin)), ==, "Remove Admin Role");
+  g_signal_emit_by_name(admin, "clicked");
+  spin_until(nothing_pending, info, "demotion published");
+  wait_epoch(gb, (gint)gh_mls_group_get_epoch(ga));
+  g_assert_false(gh_mls_group_get_is_admin(gb));
+
+  GtkWidget *editor = find_type(GTK_WIDGET(info), ADW_TYPE_ENTRY_ROW,
+                                 "Relay URLs (space-separated)");
+  g_assert_nonnull(editor);
+  gtk_editable_set_text(GTK_EDITABLE(editor), w.w.url);
+  g_signal_emit_by_name(editor, "apply");
+  spin_until(nothing_pending, info, "relay change published");
+  wait_epoch(gb, (gint)gh_mls_group_get_epoch(ga));
+  g_auto(GStrv) ra = gh_mls_group_dup_relays(ga);
+  g_auto(GStrv) rb = gh_mls_group_dup_relays(gb);
+  g_assert_cmpuint(g_strv_length(ra), ==, 1);
+  g_assert_cmpuint(g_strv_length(rb), ==, 1);
+  g_assert_cmpstr(ra[0], ==, w.w.url);
+  g_assert_cmpstr(rb[0], ==, w.w.url);
+  wait_live(gb);
+  send_text(alice, ga, "on the new relay");
+  wait_message(bob, room, "on the new relay");
+  adw_dialog_force_close(ADW_DIALOG(info));
+  close_window(wb);
+  close_window(wa);
+  world_down(&w);
+}
+
+static void
 test_gui_group_info(void)
 {
   World w;
@@ -3359,6 +3425,7 @@ main(int argc, char **argv)
     g_test_add_func("/groundhog/mls-ui-gui/refused-invitation", test_gui_refused_invitation);
     g_test_add_func("/groundhog/mls-ui-gui/remove-old-keys", test_gui_remove_old_keys);
     g_test_add_func("/groundhog/mls-ui-gui/group-info", test_gui_group_info);
+    g_test_add_func("/groundhog/mls-ui-gui/group-admin-and-relays", test_gui_group_admin_and_relays);
     g_test_add_func("/groundhog/mls-ui-gui/contact-pictures", test_gui_contact_pictures);
     g_test_add_func("/groundhog/mls-ui-gui/left-group-delete", test_gui_left_group_delete);
     g_test_add_func("/groundhog/mls-ui-gui/group-files", test_gui_group_files);

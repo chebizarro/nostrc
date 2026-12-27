@@ -424,6 +424,8 @@ sync_status(GhMlsGroupInfoDialog *self)
   gboolean manage = can_manage(self);
   gtk_widget_set_visible(self->add_member_button, manage);
   gtk_widget_set_visible(GTK_WIDGET(self->admin_group), manage);
+  gtk_widget_action_set_enabled(GTK_WIDGET(self), "mls-group.set-member-admin", manage);
+  gtk_widget_action_set_enabled(GTK_WIDGET(self), "mls-group.set-relays", manage);
   gtk_widget_action_set_enabled(GTK_WIDGET(self), "mls-group.add-members", manage);
   gtk_widget_action_set_enabled(GTK_WIDGET(self), "mls-group.rename", manage);
   gtk_widget_action_set_enabled(GTK_WIDGET(self), "mls-group.save-rename", manage);
@@ -456,6 +458,7 @@ sync_members(GhMlsGroupInfoDialog *self)
   g_auto(GStrv) admins = gh_mls_group_dup_ordered_admins(self->context.service, self->group);
   const gchar *account = gh_mls_service_get_account(self->context.service);
   gboolean manage = can_manage(self);
+  gboolean adopted = manage && gh_mls_service_get_adopted(self->context.service, self->group);
   for (gint rank = 0; rank < 3; rank++) {
     for (guint i = 0; members && members[i]; i++) {
       GhMlsRole role = gh_mls_role_of((const gchar *const *)admins, members[i]);
@@ -473,6 +476,16 @@ sync_members(GhMlsGroupInfoDialog *self)
                                            adder_name && *adder_name ? adder_name : adder_npub,
                                            self_added,
                                            !you && gh_mls_group_get_active(self->group));
+      if (manage && !you && (adopted || role != GH_MLS_ROLE_OWNER)) {
+        gboolean promote = role == GH_MLS_ROLE_MEMBER;
+        GtkWidget *button = gtk_button_new_with_label(promote ? _("Make Admin")
+                                                             : _("Remove Admin Role"));
+        gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
+        gtk_actionable_set_action_target_value(GTK_ACTIONABLE(button),
+                                               g_variant_new("(sb)", members[i], promote));
+        gtk_actionable_set_action_name(GTK_ACTIONABLE(button), "mls-group.set-member-admin");
+        adw_action_row_add_suffix(ADW_ACTION_ROW(row), button);
+      }
       if (self->context.pictures)
         gh_picture_cache_bind_avatar(self->context.pictures, row->avatar, row->pubkey);
       adw_preferences_group_add(self->members_group, GTK_WIDGET(row));
@@ -480,6 +493,13 @@ sync_members(GhMlsGroupInfoDialog *self)
     }
   }
   sync_header(self);
+}
+
+static void
+apply_relays(AdwEntryRow *row)
+{
+  gtk_widget_activate_action(GTK_WIDGET(row), "mls-group.set-relays", "s",
+                             gtk_editable_get_text(GTK_EDITABLE(row)));
 }
 
 static void
@@ -491,6 +511,16 @@ sync_relays(GhMlsGroupInfoDialog *self)
     GhMlsRelayRow *row = gh_mls_relay_row_new(relays[i], FALSE);
     adw_preferences_group_add(self->relays_group, GTK_WIDGET(row));
     g_ptr_array_add(self->relay_rows, row);
+  }
+  if (can_manage(self)) {
+    GtkWidget *editor = adw_entry_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(editor), _("Relay URLs (space-separated)"));
+    adw_entry_row_set_show_apply_button(ADW_ENTRY_ROW(editor), TRUE);
+    g_autofree gchar *text = g_strjoinv(" ", relays);
+    gtk_editable_set_text(GTK_EDITABLE(editor), text);
+    g_signal_connect(editor, "apply", G_CALLBACK(apply_relays), NULL);
+    adw_preferences_group_add(self->relays_group, editor);
+    g_ptr_array_add(self->relay_rows, editor);
   }
 }
 
@@ -626,6 +656,57 @@ change_new(GhMlsGroupInfoDialog *self, const gchar *done)
   change->done = g_strdup(done);
   self->pending++;
   return change;
+}
+
+static void
+action_set_member_admin(GtkWidget *widget, const gchar *action, GVariant *parameter)
+{
+  (void)action;
+  GhMlsGroupInfoDialog *self = GH_MLS_GROUP_INFO_DIALOG(widget);
+  if (!can_manage(self) || self->pending)
+    return;
+  const gchar *member;
+  gboolean promote;
+  g_variant_get(parameter, "(&sb)", &member, &promote);
+  const gchar *account = gh_mls_service_get_account(self->context.service);
+  g_auto(GStrv) members = gh_mls_group_dup_members(self->group);
+  if (g_str_equal(account, member) || !g_strv_contains((const gchar *const *)members, member))
+    return;
+  g_auto(GStrv) ordered = gh_mls_group_dup_ordered_admins(self->context.service, self->group);
+  GhMlsRole role = gh_mls_role_of((const gchar *const *)ordered, member);
+  if ((role == GH_MLS_ROLE_OWNER &&
+       !gh_mls_service_get_adopted(self->context.service, self->group)) ||
+      promote != (role == GH_MLS_ROLE_MEMBER))
+    return;
+  g_autoptr(GStrvBuilder) next = g_strv_builder_new();
+  for (guint i = 0; ordered[i]; i++)
+    if (!g_str_equal(ordered[i], member))
+      g_strv_builder_add(next, ordered[i]);
+  if (!ordered[0])
+    g_strv_builder_add(next, account);
+  if (promote)
+    g_strv_builder_add(next, member);
+  g_auto(GStrv) keys = g_strv_builder_end(next);
+  gh_mls_service_set_admins_async(self->context.service, self->group, (const gchar *const *)keys,
+                                  NULL, change_done, change_new(self, _("Admin roles updated")));
+}
+
+static void
+action_set_relays(GtkWidget *widget, const gchar *action, GVariant *parameter)
+{
+  (void)action;
+  GhMlsGroupInfoDialog *self = GH_MLS_GROUP_INFO_DIALOG(widget);
+  if (!can_manage(self) || self->pending)
+    return;
+  g_auto(GStrv) tokens = g_strsplit_set(g_variant_get_string(parameter, NULL), " \t\r\n", -1);
+  g_autoptr(GPtrArray) urls = g_ptr_array_new();
+  for (guint i = 0; tokens[i]; i++)
+    if (*tokens[i] && !g_ptr_array_find_with_equal_func(urls, tokens[i], g_str_equal, NULL))
+      g_ptr_array_add(urls, tokens[i]);
+  g_ptr_array_add(urls, NULL);
+  gh_mls_service_set_relays_async(self->context.service, self->group,
+                                  (const gchar *const *)urls->pdata, NULL, change_done,
+                                  change_new(self, _("Group relays updated")));
 }
 
 static void
@@ -1225,6 +1306,8 @@ gh_mls_group_info_dialog_new(GhMlsGroup *group, const GhMlsUiContext *context)
   /* Every Commit may change the picture's components. */
   g_signal_connect_object(group, "notify::epoch", G_CALLBACK(sync_picture), self,
                           G_CONNECT_SWAPPED);
+  g_signal_connect_object(group, "notify::epoch", G_CALLBACK(sync_relays), self,
+                          G_CONNECT_SWAPPED);
   fill_privacy(self);
   sync_all(self);
   return self;
@@ -1461,6 +1544,9 @@ gh_mls_group_info_dialog_class_init(GhMlsGroupInfoDialogClass *klass)
                                   action_add_members);
   gtk_widget_class_install_action(widget_class, "mls-group.save-add", NULL, action_save_add);
   gtk_widget_class_install_action(widget_class, "mls-group.remove", "s", action_remove);
+  gtk_widget_class_install_action(widget_class, "mls-group.set-member-admin", "(sb)",
+                                  action_set_member_admin);
+  gtk_widget_class_install_action(widget_class, "mls-group.set-relays", "s", action_set_relays);
   gtk_widget_class_install_action(widget_class, "mls-group.hide-account", "s", action_hide_account);
   gtk_widget_class_install_action(widget_class, "mls-group.report-account", "s", action_hide_account);
   gtk_widget_class_install_action(widget_class, "mls-group.verify", "s", action_verify);
