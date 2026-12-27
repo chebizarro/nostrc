@@ -1247,6 +1247,35 @@ test_contact_write_routes(void)
   fixture_down(&f);
 }
 
+static void
+search_done_dispose(GObject *source, GAsyncResult *result, gpointer data)
+{
+  gboolean *done = data;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GHashTable) profiles = g_task_propagate_pointer(G_TASK(result), &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(profiles);
+  g_object_run_dispose(source);
+  *done = TRUE;
+}
+
+static void
+test_search_completion_teardown(void)
+{
+  Fixture f;
+  fixture_up(&f, FALSE);
+  gboolean done = FALSE;
+  const gchar *destinations[] = { DISC_A, NULL };
+  gh_contact_directory_search_async(f.dir, "remote", destinations, NULL,
+                                    search_done_dispose, &done);
+  g_assert_cmpuint(f.rec.reqs->len, ==, 1);
+  answer(req_at(&f, 0), NULL);
+  drain();
+  g_assert_true(done);
+  g_assert_true(req_at(&f, 0)->closed);
+  fixture_down(&f);
+}
+
 /* ---- generation, sources ---------------------------------------------------------- */
 
 static void
@@ -1316,6 +1345,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/contact-directory/forged-and-stale", test_forged_and_stale);
   g_test_add_func("/groundhog/contact-directory/restore", test_restore);
   g_test_add_func("/groundhog/contact-directory/contact-write-routes", test_contact_write_routes);
+  g_test_add_func("/groundhog/contact-directory/search-completion-teardown", test_search_completion_teardown);
   g_test_add_func("/groundhog/contact-directory/account-switch", test_account_switch_and_sources);
   g_test_add_func("/groundhog/contact-directory/own-profile", test_own_profile);
   int result = g_test_run();

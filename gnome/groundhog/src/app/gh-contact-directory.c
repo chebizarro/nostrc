@@ -892,9 +892,13 @@ fetch_free(Fetch *fetch)
 static void
 fetch_abort(Fetch *fetch)
 {
-  if (fetch->search_task)
-    g_task_return_new_error(fetch->search_task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+  if (fetch->search_task) {
+    g_autoptr(GTask) task = g_steal_pointer(&fetch->search_task);
+    fetch_free(fetch);
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
                             "Relay search cancelled or the account changed");
+    return;
+  }
   while (fetch->waiters->len) {
     Waiter *waiter = g_ptr_array_steal_index(fetch->waiters, 0);
     waiter_finish(waiter, NULL);
@@ -955,14 +959,16 @@ fetch_complete(gpointer data)
       Contact *contact = value;
       g_hash_table_insert(names, g_strdup(contact->pubkey), g_strdup(contact->name));
     }
+    /* A completion callback may switch accounts or close the directory. */
+    g_autoptr(GTask) task = g_steal_pointer(&fetch->search_task);
+    fetch_free(fetch);
     if (answered || g_hash_table_size(names))
-      g_task_return_pointer(fetch->search_task, names, (GDestroyNotify)g_hash_table_unref);
+      g_task_return_pointer(task, names, (GDestroyNotify)g_hash_table_unref);
     else {
       g_hash_table_unref(names);
-      g_task_return_new_error(fetch->search_task, G_IO_ERROR, G_IO_ERROR_HOST_UNREACHABLE,
+      g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_HOST_UNREACHABLE,
                               "No discovery relay answered the search");
     }
-    fetch_free(fetch);
     return G_SOURCE_REMOVE;
   }
   gint64 now = now_s(self);
