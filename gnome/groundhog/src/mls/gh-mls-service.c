@@ -7068,22 +7068,32 @@ gh_mls_service_dismiss_refused_invite(GhMlsService *self, const gchar *wrapper_i
                                       GError **error)
 {
   g_return_val_if_fail(GH_IS_MLS_SERVICE(self), FALSE);
-  g_autoptr(GPtrArray) invites = refused_load(self->storage, self->account_key, error);
-  if (!invites)
+  /* A worker may append a newly refused Welcome. Do not replace the blob
+   * with a snapshot taken outside the writer transaction. */
+  if (!gh_store_begin(self->store, error))
     return FALSE;
+  g_autoptr(GPtrArray) invites = refused_load(self->storage, self->account_key, error);
+  if (!invites) {
+    gh_store_rollback(self->store);
+    return FALSE;
+  }
   for (guint i = 0; i < invites->len; i++) {
     GhMlsRefusedInvite *invite = g_ptr_array_index(invites, i);
     if (g_strcmp0(invite->wrapper_id, wrapper_id) != 0)
       continue;
     g_ptr_array_remove_index(invites, i);
     if (!refused_save(self->storage, self->account_key, invites)) {
+      gh_store_rollback(self->store);
       g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
                           "Could not forget the invitation");
       return FALSE;
     }
+    if (!gh_store_commit(self->store, error))
+      return FALSE;
     g_signal_emit(self, signals[SIGNAL_INVITES_CHANGED], 0);
     return TRUE;
   }
+  gh_store_rollback(self->store);
   g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "No such invitation");
   return FALSE;
 }
@@ -7323,28 +7333,36 @@ welcome_write_done(gpointer data, const GError *error)
   g_autoptr(GhMlsService) self = g_weak_ref_get(&admission->service);
   if (!error && self && !self->disposed && self->generation == admission->generation &&
       admission->can_publish(admission->data) && !result->hidden) {
-    g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_MLS_ADMISSION);
     const gchar *id = admission->message.wrap_id;
     if (result->joined) {
-      GhMlsGroup *group = ensure_group(self, &result->joined->mls_group_id);
-      if (admission->can_publish(admission->data) && !self->disposed) {
-        if (group->cursor == 0)
-          group->cursor = result->join_cursor;
-        if (group->floor == 0)
-          group->floor = result->join_floor;
-        group_refresh(group);
-        if (group->active)
-          group_list_room(group);
-        group_subscribe(group);
-        key_package_rotate(self, result->rotate_adopted ? GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED
-                                                        : GH_MLS_KEY_PACKAGE_FORMAT_LEGACY);
-        g_signal_emit(self, signals[SIGNAL_INVITES_CHANGED], 0);
+      gboolean publish;
+      {
+        g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_MLS_ADMISSION);
+        GhMlsGroup *group = ensure_group(self, &result->joined->mls_group_id);
+        publish = admission->can_publish(admission->data) && !self->disposed;
+        if (publish) {
+          if (group->cursor == 0)
+            group->cursor = result->join_cursor;
+          if (group->floor == 0)
+            group->floor = result->join_floor;
+          group_refresh(group);
+          if (group->active)
+            group_list_room(group);
+          group_subscribe(group);
+          key_package_rotate(self, result->rotate_adopted ? GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED
+                                                          : GH_MLS_KEY_PACKAGE_FORMAT_LEGACY);
+        }
       }
+      if (publish && admission->can_publish(admission->data) && !self->disposed)
+        g_signal_emit(self, signals[SIGNAL_INVITES_CHANGED], 0);
     } else if (result->verdict == MARMOT_OK) {
       if (result->join_error)
         g_message("Groundhog could not open a Marmot message request: %s", result->join_error);
       if (result->accept_verdict) {
-        key_package_maybe_publish(self);
+        {
+          g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_MLS_ADMISSION);
+          key_package_maybe_publish(self);
+        }
         g_signal_emit(self, signals[SIGNAL_INVITES_CHANGED], 0);
       }
       g_signal_emit(self, signals[SIGNAL_INVITE_RECEIVED], 0, id);

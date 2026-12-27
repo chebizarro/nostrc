@@ -60,6 +60,7 @@ typedef enum {
 typedef struct {
   gatomicrefcount refs;
   GMutex lock;              /* separates execution from retirement */
+  GMutex policy_commit;     /* orders a policy change against the final commit */
   GhStore *connection;     /* never used by a synchronous caller */
   gint revision;            /* atomic; owner invalidates queued policy snapshots */
   gint default_timer;       /* atomic; bounded to GH_STORE_MAX_DISAPPEARING */
@@ -2082,6 +2083,7 @@ worker_unref(StoreWorker *worker)
     return;
   g_assert(g_queue_is_empty(&worker->queue));
   g_mutex_clear(&worker->lock);
+  g_mutex_clear(&worker->policy_commit);
   g_free(worker->retirement_scope);
   g_free(worker);
 }
@@ -2136,7 +2138,21 @@ run_work(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
       gh_store_set_expiry_notify(store, NULL, NULL, NULL);
       g_assert_cmpuint(store->depth, ==, 1);
       if (ok) {
-        if (gh_store_commit(store, &error) && store->worker_checkpoint)
+        gboolean committed = FALSE;
+        if (work->kind == WORK_ADMISSION) {
+          g_mutex_lock(&worker->policy_commit);
+          if (work->revision == g_atomic_int_get(&worker->revision))
+            committed = gh_store_commit(store, &error);
+          else {
+            gh_store_rollback(store);
+            g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                "The store policy changed during admission");
+          }
+          g_mutex_unlock(&worker->policy_commit);
+        } else {
+          committed = gh_store_commit(store, &error);
+        }
+        if (committed && store->worker_checkpoint)
           (void)gh_store_checkpoint(store, NULL);
       } else {
         gh_store_rollback(store);
@@ -2206,6 +2222,7 @@ gh_store_enable_worker(GhStore *store, GBytes *key, GError **error)
   StoreWorker *worker = g_new0(StoreWorker, 1);
   g_atomic_ref_count_init(&worker->refs);
   g_mutex_init(&worker->lock);
+  g_mutex_init(&worker->policy_commit);
   connection->worker_connection = TRUE;
   worker->connection = connection;
   worker->default_timer = (gint)store->default_disappearing;
@@ -2273,7 +2290,12 @@ gh_store_invalidate_work(GhStore *store)
 {
   if (!gh_store_has_worker(store))
     return;
-  g_atomic_int_inc(&store->worker->revision);
+  StoreWorker *worker = store->worker;
+  /* A setting change never waits for admission processing, only a commit
+   * that already crossed the policy boundary. */
+  g_mutex_lock(&worker->policy_commit);
+  g_atomic_int_inc(&worker->revision);
+  g_mutex_unlock(&worker->policy_commit);
 }
 
 static gpointer

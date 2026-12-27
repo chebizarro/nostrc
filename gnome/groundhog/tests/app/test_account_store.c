@@ -1465,7 +1465,7 @@ typedef struct {
   gint entered;
   gboolean release;
   gboolean completed;
-  gboolean retired;
+  gboolean retired, invalidated;
 } AdmissionBarrier;
 
 static gboolean
@@ -1488,7 +1488,7 @@ static void
 admission_barrier_done(gpointer data, const GError *error)
 {
   AdmissionBarrier *barrier = data;
-  if (barrier->retired)
+  if (barrier->retired || barrier->invalidated)
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
   else
     g_assert_no_error(error);
@@ -1940,8 +1940,9 @@ craft_deletion(guint actor, const gchar *target)
 }
 
 static void
-test_inbox_worker_deletion(void)
+test_inbox_worker_deletion(gconstpointer data)
 {
+  gboolean fail_seen = GPOINTER_TO_INT(data);
   Fixture f = { .with_outbox = TRUE };
   fixture_up(&f, 2);
   stack_up(&f);
@@ -1964,6 +1965,11 @@ test_inbox_worker_deletion(void)
 
   g_autofree gchar *wrap = craft_deletion(1, target);
   g_autofree gchar *id = wrap_id_of(wrap);
+  if (fail_seen) {
+    g_autofree gchar *trigger = g_strdup_printf("CREATE TRIGGER fail_delete_seen BEFORE INSERT ON seen "
+      "WHEN NEW.id='%s' BEGIN SELECT RAISE(ABORT, 'test deletion rollback'); END", id);
+    g_assert_true(gh_store_exec(gh_account_store_get_store(f.store), trigger, NULL));
+  }
   f.signer.hold = TRUE;
   ReactionWriteWait wait = { &f, f.signer.calls + 2 };
   gh_relay_scope_event(req->scope, INBOX_A, wrap);
@@ -1984,9 +1990,48 @@ test_inbox_worker_deletion(void)
   release_on_store_close(NULL, &barrier);
   gh_test_spin_until(inbox_live_and_settled, f.inbox);
   g_assert_true(barrier.completed);
-  g_assert_true(store_seen(&f, GH_STORE_SEEN_WRAP, id));
-  g_assert_false(gh_conversation_store_has_message(f.model, target));
-  gh_test_spin_until(inbox_checkpoint_committed, &f);
+  g_assert_cmpint(store_seen(&f, GH_STORE_SEEN_WRAP, id), ==, !fail_seen);
+  g_assert_cmpint(gh_conversation_store_has_message(f.model, target), ==, fail_seen);
+  if (fail_seen) {
+    g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox), ==, 0);
+    stack_down(&f);
+    stack_up(&f);
+    g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+    g_assert_true(gh_conversation_store_has_message(f.model, target));
+  } else {
+    gh_test_spin_until(inbox_checkpoint_committed, &f);
+  }
+  g_cond_clear(&barrier.cond);
+  g_mutex_clear(&barrier.mutex);
+  fixture_down(&f);
+}
+
+static gboolean
+write_then_hold(GhStore *store, gpointer data, GError **error)
+{
+  return gh_store_set_cursor(store, "test-admission", "", 123, error) &&
+    hold_admission_worker(store, data, error);
+}
+
+static void
+test_worker_policy_change_rolls_back(void)
+{
+  Fixture f = { 0 };
+  fixture_up(&f, 2);
+  stack_up(&f);
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  GhStore *store = gh_account_store_get_store(f.store);
+  AdmissionBarrier barrier = { .owner = g_thread_self(), .invalidated = TRUE };
+  g_mutex_init(&barrier.mutex);
+  g_cond_init(&barrier.cond);
+  gh_store_submit(store, write_then_hold, admission_barrier_done, &barrier, NULL);
+  gh_test_spin_until(admission_barrier_entered, &barrier);
+  gh_store_invalidate_work(store);
+  release_on_store_close(NULL, &barrier);
+  gh_test_spin_until(barrier_completed, &barrier);
+  gint64 saved = -1;
+  g_assert_true(gh_store_get_cursor(store, "test-admission", "", &saved, NULL));
+  g_assert_cmpint(saved, ==, 0);
   g_cond_clear(&barrier.cond);
   g_mutex_clear(&barrier.mutex);
   fixture_down(&f);
@@ -3627,7 +3672,11 @@ main(int argc, char **argv)
                        test_inbox_worker_reaction);
   g_test_add_data_func("/groundhog/account-store/worker-reaction-rebind", GINT_TO_POINTER(TRUE),
                        test_inbox_worker_reaction);
-  g_test_add_func("/groundhog/account-store/worker-deletion", test_inbox_worker_deletion);
+  g_test_add_data_func("/groundhog/account-store/worker-deletion", GINT_TO_POINTER(FALSE),
+                       test_inbox_worker_deletion);
+  g_test_add_data_func("/groundhog/account-store/worker-deletion-rollback", GINT_TO_POINTER(TRUE),
+                       test_inbox_worker_deletion);
+  g_test_add_func("/groundhog/account-store/worker-policy-rollback", test_worker_policy_change_rolls_back);
   g_test_add_func("/groundhog/account-store/ephemeral-restart-refetches",
                   test_ephemeral_restart_refetches);
   g_test_add_func("/groundhog/account-store/kc2-locked", test_kc2_locked);
