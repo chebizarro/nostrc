@@ -2462,6 +2462,10 @@ static void test_selector_not_key_material(Ctx *ctx) {
   CHECK(r == NULL); expect_remote_error(err, "org.nostr.Signer.Error.NoKeyConfigured"); g_clear_error(&err);
   r = call(ctx->bus, "NIP44Decrypt", g_variant_new("(sss)", "AgAA", opk, onpub), "(s)", &err);
   CHECK(r == NULL); expect_remote_error(err, "org.nostr.Signer.Error.NoKeyConfigured"); g_clear_error(&err);
+  r = call(ctx->bus, "NIP44Decrypt", g_variant_new("(sss)", "AgAA", opk, ctx->pk_hex), "(s)", &err);
+  CHECK(r == NULL); expect_remote_error(err, "org.nostr.Signer.Error.DecryptFailed"); g_clear_error(&err);
+  r = call(ctx->bus, "NIP44DecryptB64", g_variant_new("(sss)", "AgAA", opk, ctx->pk_hex), "(s)", &err);
+  CHECK(r == NULL); expect_remote_error(err, "org.nostr.Signer.Error.DecryptFailed"); g_clear_error(&err);
   free(onpub); free(onsec); free(osk); free(opk);
 }
 

@@ -1214,6 +1214,31 @@ test_signer_denied_defers(void)
   fixture_down(&f);
 }
 
+static void
+test_signer_decrypt_failed_rejects(void)
+{
+  Fixture f = { 0 };
+  fixture_up(&f);
+  go_live(&f);
+  f.signer.decrypt_failed = TRUE;
+  Craft craft = { .author = 1, .to = 2, .p = { 2 }, .created_at = 1000, .content = "bad" };
+  g_autofree gchar *wrap = craft_wrap(&craft, NULL);
+  deliver(&f, INBOX_A, wrap);
+  gh_test_spin_until(settled, f.inbox);
+  g_assert_cmpuint(counters(f.inbox).deferred, ==, 0);
+  g_assert_cmpuint(counters(f.inbox).rejected, ==, 1);
+  g_assert_cmpuint(seen_lines(&f, 2, "x "), ==, 1);
+  g_assert_cmpuint(f.signer.calls, ==, 1);
+
+  gh_test_release(f.inbox);
+  f.inbox = new_inbox(&f);
+  deliver(&f, INBOX_B, wrap);
+  gh_test_spin_until(settled, f.inbox);
+  g_assert_cmpuint(counters(f.inbox).skipped, ==, 1);
+  g_assert_cmpuint(f.signer.calls, ==, 1);
+  fixture_down(&f);
+}
+
 /* ---- backfill paging (nostrc-qp24.10.10) ------------------------------------- */
 
 static void
@@ -2060,6 +2085,8 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/dm-inbox/switch-mid-unwrap", test_switch_mid_unwrap);
   g_test_add_func("/groundhog/dm-inbox/relay-change-reopens", test_relay_change_reopens);
   g_test_add_func("/groundhog/dm-inbox/signer-denied-defers", test_signer_denied_defers);
+  g_test_add_func("/groundhog/dm-inbox/signer-decrypt-failed-rejects",
+                  test_signer_decrypt_failed_rejects);
   g_test_add_func("/groundhog/dm-inbox/unusable-seen-set", test_unusable_seen_set);
   g_test_add_func("/groundhog/dm-inbox/backfill-paging", test_backfill_paging);
   g_test_add_func("/groundhog/dm-inbox/backfill-page-bound", test_backfill_page_bound);

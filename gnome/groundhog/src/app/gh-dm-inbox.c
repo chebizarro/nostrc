@@ -586,7 +586,8 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
     admit(self, message, call->job->relay_url);
   } else if (error->domain == GH_NIP17_INBOX_ERROR && gh_nip17_unwrap_is_agent_durable(result)) {
     self->counters.skipped++;
-  } else if (error->domain == GH_NIP17_INBOX_ERROR) {
+  } else if (error->domain == GH_NIP17_INBOX_ERROR ||
+             g_error_matches(error, GH_SIGNER_ERROR, GH_SIGNER_ERROR_DECRYPT_FAILED)) {
     self->counters.rejected++;
     /* Rejected before any signer call, it costs nothing to reject again; a
      * verdict that cost an approval is recorded (the id is the verified

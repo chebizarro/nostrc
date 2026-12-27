@@ -757,7 +757,10 @@ static int perform(const Call *c, const char *claimed_app_id){
   }
   if (rc != 0 || !out) {
     free(out);
-    reply_error(inv, ORG_NOSTR_SIGNER_ERR_INTERNAL, emsg);
+    const gboolean bad_ciphertext = rc == NOSTR_SIGNER_ERROR_CRYPTO_FAILED &&
+      (c->op == OP_NIP44_DECRYPT || c->op == OP_NIP44_DECRYPT_B64);
+    reply_error(inv, bad_ciphertext && c->transport == SIGNER_TRANSPORT_DBUS
+      ? ORG_NOSTR_SIGNER_ERR_DECRYPT_FAILED : ORG_NOSTR_SIGNER_ERR_INTERNAL, emsg);
     return rc ? rc : NOSTR_SIGNER_ERROR_BACKEND;
   }
   gboolean plaintext = c->op == OP_NIP04_DECRYPT || c->op == OP_NIP44_DECRYPT ||

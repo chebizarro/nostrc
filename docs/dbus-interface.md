@@ -606,7 +606,8 @@ user's messages without a prompt. `NIP44DecryptForApp` /
 **Errors**:
 - `org.nostr.Signer.Error.InvalidInput`: Invalid public key (checked before prompting)
 - `org.nostr.Signer.Error.ApprovalDenied`: denied, timed out, or no approval UI running
-- `org.nostr.Signer.Error.Internal`: Decryption failed (wrong key or corrupted)
+- `org.nostr.Signer.Error.DecryptFailed`: NIP-44 decryption failed after resolving the selected key (also applies to B64 and ForApp variants)
+- `org.nostr.Signer.Error.Internal`: Other backend failure
 
 ---
 
