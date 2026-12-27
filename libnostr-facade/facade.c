@@ -10,6 +10,8 @@
 
 #include "json.h"
 #include "nostr-event.h"
+#include "nostr-tag.h"
+#include "nip17-private.h"
 #include "nostr-keys.h"
 #include "nostr-utils.h"
 #include "secure_buf.h"
@@ -106,6 +108,7 @@ struct NfSigner {
     NostrNip46Session *session;
     uint32_t mode;
     bool paired;
+    char *invite_uri;
 };
 
 static NfSigner *new_signer(uint32_t mode) {
@@ -120,6 +123,8 @@ static NfSigner *new_signer(uint32_t mode) {
 void NOSTR_FACADE_CALL nf_signer_free(NfSigner *s) {
     if (!s) return;
     nostr_nip46_session_free(s->session);
+    if (s->invite_uri) secure_wipe(s->invite_uri, strlen(s->invite_uri));
+    free(s->invite_uri);
     free(s);
 }
 
@@ -158,6 +163,14 @@ int32_t NOSTR_FACADE_CALL nf_signer_invite(const char *const *relays, uint32_t c
     if (nostr_nip46_client_new_qr_session(s->session, relays, count, perms, name, uri)) {
         nf_signer_free(s);
         return nf_status(NF_FAILED, "Could not create signer invite");
+    }
+    s->invite_uri = strdup(*uri);
+    if (!s->invite_uri) {
+        secure_wipe(*uri, strlen(*uri));
+        free(*uri);
+        *uri = NULL;
+        nf_signer_free(s);
+        return nf_status(NF_NO_MEMORY, "Allocation failed");
     }
     *out = s;
     return nf_status(NF_OK, NULL);
@@ -274,6 +287,109 @@ NostrEvent *nf_parse_event(const char *json, bool require_signed) {
     return event;
 }
 
+void NOSTR_FACADE_CALL nf_secret_free(void *p, uint32_t len) {
+    if (p) secure_wipe(p, len);
+    free(p);
+}
+
+/* Encoding v1: magic/version, client secret hex, remote signer hex (all
+ * NUL bytes for an unpaired invite), then NUL-terminated nostrconnect URI. */
+static const uint8_t invite_magic[] = {'N', 'F', 'I', 1};
+enum { INVITE_KEY = sizeof(invite_magic), INVITE_REMOTE = INVITE_KEY + 64,
+       INVITE_URI = INVITE_REMOTE + 64 };
+
+int32_t NOSTR_FACADE_CALL nf_signer_invite_export(const NfSigner *s, uint8_t **out, uint32_t *len) {
+    if (out) *out = NULL;
+    if (len) *len = 0;
+    if (!s || s->mode != NF_URI_NOSTRCONNECT || !out || !len)
+        return nf_status(NF_INVALID, "Expected invite session and outputs");
+
+    /* ABI 1 invite creation could emit a URI the native parser rejects
+     * (e.g. duplicate relays). Do not emit an unrestorable blob for it. */
+    const char *uri = s->invite_uri;
+    NfUri *parsed = NULL;
+    if (nf_uri_parse(uri, &parsed) != NF_OK)
+        return nf_status(NF_INVALID, "Invite URI cannot be restored");
+    nf_uri_free(parsed);
+
+    char *sk = NULL, *remote = NULL;
+    int32_t rc = NF_FAILED;
+    if (nostr_nip46_session_get_secret(s->session, &sk) || !sk || strlen(sk) != 64 ||
+        (s->paired && (nostr_nip46_session_get_remote_pubkey(s->session, &remote) ||
+                       !remote || strlen(remote) != 64)))
+        goto done;
+
+    size_t uri_len = strlen(uri);
+    if (uri_len >= UINT32_MAX - INVITE_URI) goto done;
+    uint32_t size = INVITE_URI + (uint32_t)uri_len + 1;
+    uint8_t *blob = calloc(1, size);
+    if (!blob) { rc = NF_NO_MEMORY; goto done; }
+    memcpy(blob, invite_magic, sizeof(invite_magic));
+    memcpy(blob + INVITE_KEY, sk, 64);
+    if (remote) memcpy(blob + INVITE_REMOTE, remote, 64);
+    memcpy(blob + INVITE_URI, uri, uri_len + 1);
+    *out = blob;
+    *len = size;
+    rc = NF_OK;
+
+done:
+    if (sk) secure_wipe(sk, strlen(sk));
+    free(sk);
+    free(remote);
+    return nf_status(rc, rc == NF_OK ? NULL : "Could not export signer invite");
+}
+
+int32_t NOSTR_FACADE_CALL nf_signer_invite_import(const uint8_t *blob, uint32_t len,
+                                                 NfSigner **out, char **out_uri) {
+    if (out) *out = NULL;
+    if (out_uri) *out_uri = NULL;
+    if (!out || !out_uri || !blob || len <= INVITE_URI ||
+        memcmp(blob, invite_magic, sizeof(invite_magic)) ||
+        memchr(blob + INVITE_URI, 0, len - INVITE_URI) != blob + len - 1)
+        return nf_status(NF_INVALID, "Invalid signer invite blob");
+
+    const char *uri = (const char *)blob + INVITE_URI;
+    char sk[65] = {0}, remote[65] = {0};
+    memcpy(sk, blob + INVITE_KEY, 64);
+    memcpy(remote, blob + INVITE_REMOTE, 64);
+    bool paired = memcmp(remote, (char[64]){0}, 64) != 0;
+    char *pk = strspn(sk, "0123456789abcdef") == 64 ? nostr_key_get_public(sk) : NULL;
+    NfUri *parsed = NULL;
+    NfSigner *s = NULL;
+    int32_t rc = NF_INVALID;
+    if (!pk || (paired && strspn(remote, "0123456789abcdef") != 64) ||
+        nf_uri_parse(uri, &parsed) || parsed->kind != NF_URI_NOSTRCONNECT)
+        goto done;
+    const NostrNip46ConnectURI *u = &parsed->value.connect;
+    if (!u->client_pubkey_hex || strcmp(pk, u->client_pubkey_hex) ||
+        !u->secret || strspn(u->secret, "0123456789abcdef") != 32 ||
+        strlen(u->secret) != 32 || !u->n_relays)
+        goto done;
+    for (size_t i = 0; i < u->n_relays; i++)
+        if (!nf_relay_url(u->relays[i])) goto done;
+
+    s = new_signer(NF_URI_NOSTRCONNECT);
+    if (!s) { rc = NF_NO_MEMORY; goto done; }
+    rc = NF_FAILED;
+    if (nostr_nip46_client_set_secret(s->session, sk) ||
+        nostr_nip46_client_connect(s->session, uri, NULL) ||
+        (paired && nostr_nip46_client_set_signer_pubkey(s->session, remote)))
+        goto done;
+    s->invite_uri = strdup(uri);
+    if (!s->invite_uri || !(*out_uri = strdup(uri))) { rc = NF_NO_MEMORY; goto done; }
+    s->paired = paired;
+    *out = s;
+    s = NULL;
+    rc = NF_OK;
+
+done:
+    secure_wipe(sk, sizeof(sk));
+    free(pk);
+    nf_uri_free(parsed);
+    nf_signer_free(s);
+    return nf_status(rc, rc == NF_OK ? NULL : "Could not import signer invite");
+}
+
 static int32_t serialize_owned_event(NostrEvent *event, char **out) {
     if (!event) return nf_status(NF_FAILED, "Could not process gift wrap");
     *out = nostr_event_serialize_compact(event);
@@ -317,6 +433,54 @@ int32_t NOSTR_FACADE_CALL nf_nip17_unwrap(const char *json, const char *sk, char
     int rc = nostr_nip17_decrypt_dm(wrap, sk, text, sender);
     nostr_event_free(wrap);
     return rc ? nf_status(NF_FAILED, "NIP-17 unwrap failed") : nf_status(NF_OK, NULL);
+}
+
+static NostrEvent *parse_remote_seal(const char *json) {
+    NostrEvent *seal = nostr_nip17_parse_seal_plaintext(json);
+    if (seal && nostr_tags_size(nostr_event_get_tags(seal)) != 0) {
+        nostr_event_free(seal);
+        return NULL;
+    }
+    return seal;
+}
+
+static bool recipient_key(const char *key) {
+    return key && strspn(key, "0123456789abcdef") == 64 && key[64] == '\0';
+}
+
+int32_t NOSTR_FACADE_CALL nf_nip59_verify_seal(const char *wrap_json, const char *recipient,
+                                              const char *seal_json, char **out) {
+    if (out) *out = NULL;
+    if (!wrap_json || !recipient_key(recipient) || !seal_json || !out)
+        return nf_status(NF_INVALID, "Expected gift wrap, recipient, seal and output");
+    NostrEvent *wrap = nostr_event_new();
+    if (!wrap) return nf_status(NF_NO_MEMORY, "Allocation failed");
+    bool valid = nostr_event_deserialize_signed(wrap, wrap_json, NULL) == NOSTR_EVENT_VALIDATION_OK &&
+        nostr_nip17_validate_gift_wrap(wrap) && nostr_nip17_names_recipient(wrap, recipient);
+    nostr_event_free(wrap);
+    if (!valid) return nf_status(NF_INVALID, "Invalid gift wrap for recipient");
+    NostrEvent *seal = parse_remote_seal(seal_json);
+    if (!seal) return nf_status(NF_INVALID, "Invalid decrypted seal");
+    return serialize_owned_event(seal, out);
+}
+
+int32_t NOSTR_FACADE_CALL nf_nip59_verify_rumor(const char *seal_json, const char *recipient,
+                                               uint32_t expected_kind, const char *rumor_json,
+                                               char **out) {
+    if (out) *out = NULL;
+    if (!seal_json || !recipient_key(recipient) || expected_kind > UINT16_MAX || !rumor_json || !out)
+        return nf_status(NF_INVALID, "Expected seal, recipient, rumor kind, rumor and output");
+    NostrEvent *seal = parse_remote_seal(seal_json);
+    if (!seal) return nf_status(NF_INVALID, "Invalid decrypted seal");
+    NostrEvent *rumor = nostr_nip17_parse_rumor_plaintext(rumor_json);
+    bool valid = rumor && (uint32_t)nostr_event_get_kind(rumor) == expected_kind &&
+        nostr_nip17_rumor_matches(rumor, seal, recipient);
+    nostr_event_free(seal);
+    if (!valid) {
+        nostr_event_free(rumor);
+        return nf_status(NF_INVALID, "Invalid decrypted rumor for recipient and seal");
+    }
+    return serialize_owned_event(rumor, out);
 }
 
 int32_t NOSTR_FACADE_CALL nf_nip11_fetch(const char *url, char **out) {

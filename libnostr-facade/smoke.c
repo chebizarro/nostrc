@@ -20,7 +20,7 @@ static void NOSTR_FACADE_CALL on_frame(void *ctx, uint32_t frame, const char *id
 }
 
 int main(void) {
-    CHECK(nf_abi_version() == 1);
+    CHECK(nf_abi_version() == 2);
     NfUri *uri = NULL;
     char *field = NULL;
     CHECK(nf_uri_parse("invalid", &uri) == NF_INVALID && !uri && *nf_last_error());
@@ -46,7 +46,32 @@ int main(void) {
     CHECK(nf_uri_get(uri, NF_URI_NAME, 0, &field) == NF_OK && !strcmp(field, "Fixture"));
     nf_free(field);
     nf_uri_free(uri);
-    nf_free(invite);
+
+    uint8_t *blob = NULL, *again = NULL;
+    uint32_t blob_len = 0, again_len = 0;
+    CHECK(nf_signer_invite_export(signer, &blob, &blob_len) == NF_OK && blob_len > 1);
+    nf_signer_free(signer);
+    char *restored = NULL;
+    CHECK(nf_signer_invite_import(blob, blob_len - 1, &signer, &restored) == NF_INVALID &&
+          !signer && !restored);
+    blob[3] ^= 0x80; /* Unknown format version. */
+    CHECK(nf_signer_invite_import(blob, blob_len, &signer, &restored) == NF_INVALID &&
+          !signer && !restored);
+    blob[3] ^= 0x80;
+    CHECK(nf_signer_invite_import(blob, blob_len, &signer, &restored) == NF_OK && signer && restored);
+    CHECK(!strcmp(invite, restored)); /* Includes requested permissions and name. */
+    CHECK(nf_signer_invite_export(signer, &again, &again_len) == NF_OK &&
+          again_len == blob_len && !memcmp(again, blob, blob_len));
+    nf_secret_free(blob, blob_len);
+    nf_secret_free(again, again_len);
+    nf_secret_free(invite, (uint32_t)strlen(invite));
+    nf_secret_free(restored, (uint32_t)strlen(restored));
+    nf_signer_free(signer);
+
+    const char *duplicates[] = {relays[0], relays[0]};
+    CHECK(nf_signer_invite(duplicates, 2, NULL, NULL, &signer, &invite) == NF_OK);
+    CHECK(nf_signer_invite_export(signer, &blob, &blob_len) == NF_INVALID && !blob && !blob_len);
+    nf_secret_free(invite, (uint32_t)strlen(invite));
     nf_signer_free(signer);
 
     const uint8_t bytes[] = {1, 0, 255};
@@ -77,6 +102,6 @@ int main(void) {
     CHECK(nf_relay_new("wss://relay.example", on_frame, NULL, &relay) == NF_OK);
     CHECK(nf_relay_subscribe(relay, "{}") == NF_INVALID);
     nf_relay_free(relay);
-    puts("nostr-facade ABI 1 smoke: PASS");
+    puts("nostr-facade ABI 2 and ABI 1 entrypoints smoke: PASS");
     return EXIT_SUCCESS;
 }

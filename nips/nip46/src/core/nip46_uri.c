@@ -1,5 +1,6 @@
 /** Strict, bounded URI parsing for NIP-46 tokens. */
 #include "nostr/nip46/nip46_uri.h"
+#include "secure_buf.h"
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,7 +42,7 @@ static int decode(const char *src, size_t max, char **out) {
     *out = dst;
     return 0;
 fail:
-    memset(dst, 0, j);
+    secure_wipe(dst, j);
     free(dst);
     return -1;
 }
@@ -64,7 +65,7 @@ static void free_array(char **items, size_t n) {
 static void wipe_free(char **value) {
     if (!value || !*value) return;
     size_t n = strlen(*value);
-    memset(*value, 0, n);
+    secure_wipe(*value, n);
     free(*value);
     *value = NULL;
 }
@@ -156,6 +157,7 @@ int nostr_nip46_uri_parse_bunker(const char *uri, NostrNip46BunkerURI *out) {
         int rc = 0;
         if (!strcmp(key, "relay")) rc = add_relay(&out->relays, &out->n_relays, value);
         else if (!strcmp(key, "secret")) rc = singleton(&out->secret, &secret_seen, value);
+        if (!strcmp(key, "secret")) wipe_free(&value);
         free(key); free(value);
         if (rc) goto fail;
         if (!amp) break;
@@ -187,6 +189,7 @@ int nostr_nip46_uri_parse_connect(const char *uri, NostrNip46ConnectURI *out) {
         else if (!strcmp(key, "name")) rc = singleton(&out->name, &name, value);
         else if (!strcmp(key, "url")) rc = singleton(&out->url, &url, value);
         else if (!strcmp(key, "image")) rc = singleton(&out->image, &image, value);
+        if (!strcmp(key, "secret")) wipe_free(&value);
         free(key); free(value);
         if (rc) goto fail;
         if (!amp) break;

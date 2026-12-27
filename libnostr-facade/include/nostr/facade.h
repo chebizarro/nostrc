@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define NF_ABI_VERSION UINT32_C(1)
+#define NF_ABI_VERSION UINT32_C(2)
 #define NF_OK           0
 #define NF_INVALID     -1
 #define NF_FAILED      -2
@@ -88,6 +88,35 @@ NF_API int32_t NOSTR_FACADE_CALL nf_nip17_wrap(const char *sk, const char *recip
 NF_API int32_t NOSTR_FACADE_CALL nf_nip17_unwrap(const char *wrap_json, const char *sk,
                                                 char **out_text, char **out_sender);
 NF_API int32_t NOSTR_FACADE_CALL nf_nip11_fetch(const char *relay_url, char **out_json);
+
+/* ABI 2: invite state is secret, unencrypted and unauthenticated. Store it
+ * only with authenticated protection (e.g. per-user DPAPI); never log it or
+ * import it from a peer. Release exported blobs with nf_secret_free and wipe
+ * caller copies after use. Pass the original byte length to nf_secret_free.
+ * Import does not access relays. For pending invites, await as usual;
+ * completed pairings can issue RPCs without another await. Import returns the
+ * original invite URI and does not replay a missed connect reply.
+ * The URI is also secret; wipe and free it with nf_secret_free(uri, strlen(uri)). */
+NF_API int32_t NOSTR_FACADE_CALL nf_signer_invite_export(const NfSigner *, uint8_t **out_blob,
+                                                        uint32_t *out_len);
+NF_API int32_t NOSTR_FACADE_CALL nf_signer_invite_import(const uint8_t *blob, uint32_t len,
+                                                        NfSigner **out, char **out_uri);
+NF_API void NOSTR_FACADE_CALL nf_secret_free(void *, uint32_t len);
+
+/* ABI 2: validate plaintext from a trusted external NIP-44 decryptor.
+ * Check the signed kind-1059 wrap and its recipient, then the signed kind-13
+ * seal with empty tags. Use the canonical seal output for the second decrypt
+ * and pass that seal back when verifying the resulting unsigned rumor. The
+ * rumor must declare its canonical ID, have the selected kind, match the seal
+ * author and include a p tag for recipient. These functions do not decrypt or
+ * prove that plaintext came from a particular ciphertext; callers must feed
+ * the matching decrypt results and enforce their application author, tag,
+ * timestamp and payload policy. Output is compact event JSON, freed by nf_free. */
+NF_API int32_t NOSTR_FACADE_CALL nf_nip59_verify_seal(const char *wrap_json, const char *recipient,
+                                                     const char *seal_json, char **out);
+NF_API int32_t NOSTR_FACADE_CALL nf_nip59_verify_rumor(const char *seal_json, const char *recipient,
+                                                      uint32_t expected_kind, const char *rumor_json,
+                                                      char **out);
 
 #define NF_EVENT  1 /* text = verified event JSON */
 #define NF_EOSE   2 /* text and id = NULL */

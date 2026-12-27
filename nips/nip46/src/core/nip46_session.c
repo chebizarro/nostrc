@@ -648,8 +648,8 @@ static void session_destroy(NostrNip46Session *s) {
     if (s->note) { memset(s->note, 0, strlen(s->note)); free(s->note); }
     if (s->remote_pubkey_hex) { free(s->remote_pubkey_hex); }
     if (s->client_pubkey_hex) { free(s->client_pubkey_hex); }
-    if (s->secret) { memset(s->secret, 0, strlen(s->secret)); free(s->secret); }
-    if (s->connect_token) { memset(s->connect_token, 0, strlen(s->connect_token)); free(s->connect_token); }
+    if (s->secret) { secure_wipe(s->secret, strlen(s->secret)); free(s->secret); }
+    if (s->connect_token) { secure_wipe(s->connect_token, strlen(s->connect_token)); free(s->connect_token); }
     if (s->relays) { for (size_t i=0;i<s->n_relays;++i) free(s->relays[i]); free(s->relays); }
     if (s->last_reply_json) free(s->last_reply_json);
     /* free ACL */
@@ -797,7 +797,7 @@ int nostr_nip46_client_connect(NostrNip46Session *s,
     /* Reset stored fields */
     if (s->remote_pubkey_hex) { free(s->remote_pubkey_hex); s->remote_pubkey_hex=NULL; }
     if (s->client_pubkey_hex) { free(s->client_pubkey_hex); s->client_pubkey_hex=NULL; }
-    if (s->connect_token) { memset(s->connect_token,0,strlen(s->connect_token)); free(s->connect_token); s->connect_token=NULL; }
+    if (s->connect_token) { secure_wipe(s->connect_token, strlen(s->connect_token)); free(s->connect_token); s->connect_token=NULL; }
     if (s->relays) { for(size_t i=0;i<s->n_relays;++i) free(s->relays[i]); free(s->relays); s->relays=NULL; s->n_relays=0; }
 
     if (strncmp(bunker_uri, "bunker://", 9) == 0) {
@@ -4280,11 +4280,11 @@ int nostr_nip46_client_new_qr_session(NostrNip46Session *s,
     }
 
     /* 5) Adopt into the session (replace anything previously set). */
-    if (s->secret) { memset(s->secret, 0, strlen(s->secret)); free(s->secret); }
+    if (s->secret) { secure_wipe(s->secret, strlen(s->secret)); free(s->secret); }
     s->secret = priv_hex;
     if (s->client_pubkey_hex) free(s->client_pubkey_hex);
     s->client_pubkey_hex = pub_hex;
-    if (s->connect_token) { memset(s->connect_token, 0, strlen(s->connect_token)); free(s->connect_token); }
+    if (s->connect_token) { secure_wipe(s->connect_token, strlen(s->connect_token)); free(s->connect_token); }
     s->connect_token = strdup(sec_hex);
     memset(sec_hex, 0, sizeof(sec_hex));
     if (s->relays) {

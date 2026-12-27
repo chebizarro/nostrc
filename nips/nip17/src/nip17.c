@@ -5,6 +5,7 @@
  */
 
 #include "nostr/nip17/nip17.h"
+#include "nip17-private.h"
 #include "nostr/nip44/nip44.h"
 #include "nostr-event.h"
 #include "nostr-tag.h"
@@ -367,30 +368,25 @@ NostrEvent *nostr_nip17_unwrap_gift_wrap(NostrEvent *gift_wrap,
         return NULL;
     }
 
-    /* Parse seal event from JSON */
-    NostrEvent *seal = nostr_event_new();
-    if (!seal) {
-        free(decrypted);
-        return NULL;
-    }
-
     /* Null-terminate the decrypted content */
     char *json = malloc(decrypted_len + 1);
     if (!json) {
         free(decrypted);
-        nostr_event_free(seal);
         return NULL;
     }
     memcpy(json, decrypted, decrypted_len);
     json[decrypted_len] = '\0';
     free(decrypted);
-
-    NostrEventValidationStatus status =
-        nostr_event_deserialize_signed(seal, json, NULL);
+    NostrEvent *seal = nostr_nip17_parse_seal_plaintext(json);
     free(json);
-    if (status != NOSTR_EVENT_VALIDATION_OK ||
-        nostr_event_get_kind(seal) != NOSTR_KIND_SEAL ||
-        nostr_event_validate(seal, NULL) != NOSTR_EVENT_VALIDATION_OK) {
+    return seal;
+}
+
+NostrEvent *nostr_nip17_parse_seal_plaintext(const char *json) {
+    NostrEvent *seal = nostr_event_new();
+    if (!seal) return NULL;
+    if (nostr_event_deserialize_signed(seal, json, NULL) != NOSTR_EVENT_VALIDATION_OK ||
+        !nostr_nip17_validate_seal(seal, NULL)) {
         nostr_event_free(seal);
         return NULL;
     }
@@ -442,36 +438,30 @@ NostrEvent *nostr_nip17_unwrap_seal(NostrEvent *seal,
         return NULL;
     }
 
-    /* Parse rumor event from JSON */
-    NostrEvent *rumor = nostr_event_new();
-    if (!rumor) {
-        secure_wipe(decrypted, decrypted_len); /* LN-10: plaintext DM */
-        free(decrypted);
-        return NULL;
-    }
-
     /* Null-terminate the decrypted content */
     char *json = malloc(decrypted_len + 1);
     if (!json) {
         secure_wipe(decrypted, decrypted_len);
         free(decrypted);
-        nostr_event_free(rumor);
         return NULL;
     }
     memcpy(json, decrypted, decrypted_len);
     json[decrypted_len] = '\0';
     secure_wipe(decrypted, decrypted_len);
     free(decrypted);
+    NostrEvent *rumor = nostr_nip17_parse_rumor_plaintext(json);
+    secure_wipe(json, decrypted_len);
+    free(json);
+    return rumor;
+}
 
-    if (nostr_event_deserialize_unsigned(rumor, json, NULL) !=
-        NOSTR_EVENT_VALIDATION_OK) {
-        secure_wipe(json, decrypted_len);
-        free(json);
+NostrEvent *nostr_nip17_parse_rumor_plaintext(const char *json) {
+    NostrEvent *rumor = nostr_event_new();
+    if (!rumor) return NULL;
+    if (nostr_event_deserialize_unsigned(rumor, json, NULL) != NOSTR_EVENT_VALIDATION_OK) {
         nostr_event_free(rumor);
         return NULL;
     }
-    secure_wipe(json, decrypted_len);
-    free(json);
 
     /* A wire rumor must declare its canonical identity. Computing an absent
      * id locally would hide malformed output from independent peers. */
@@ -484,24 +474,26 @@ NostrEvent *nostr_nip17_unwrap_seal(NostrEvent *seal,
     return rumor;
 }
 
-/* A group rumor may name several recipients. The key opening the envelope
- * must be one of them; successful decryption alone does not bind the tag. */
-static bool rumor_names_recipient(NostrEvent *rumor, const char *recipient_sk_hex) {
-    char *pubkey = nostr_key_get_public(recipient_sk_hex);
+/* Successful decryption alone does not bind the recipient tag. */
+bool nostr_nip17_names_recipient(NostrEvent *event, const char *pubkey) {
     if (!pubkey) return false;
-    NostrTags *tags = nostr_event_get_tags(rumor);
-    bool found = false;
+    NostrTags *tags = nostr_event_get_tags(event);
     for (size_t i = 0; tags && i < nostr_tags_size(tags); i++) {
         NostrTag *tag = nostr_tags_get(tags, i);
         const char *key = nostr_tag_get(tag, 0);
         const char *value = nostr_tag_get(tag, 1);
         if (key && value && !strcmp(key, "p") && !strcmp(value, pubkey)) {
-            found = true;
-            break;
+            return true;
         }
     }
-    free(pubkey);
-    return found;
+    return false;
+}
+
+bool nostr_nip17_rumor_matches(NostrEvent *rumor, NostrEvent *seal, const char *recipient) {
+    const char *seal_pk = nostr_event_get_pubkey(seal);
+    const char *rumor_pk = nostr_event_get_pubkey(rumor);
+    return seal_pk && rumor_pk && !strcmp(seal_pk, rumor_pk) &&
+        nostr_nip17_names_recipient(rumor, recipient);
 }
 
 int nostr_nip17_decrypt_dm(NostrEvent *gift_wrap,
@@ -545,11 +537,11 @@ int nostr_nip17_decrypt_dm_ex(NostrEvent *gift_wrap,
     }
 
     /* Validate: seal pubkey must match rumor pubkey (prevents sender spoofing) */
-    const char *seal_pk = nostr_event_get_pubkey(seal);
     const char *rumor_pk = nostr_event_get_pubkey(rumor);
-
-    if (!seal_pk || !rumor_pk || strcmp(seal_pk, rumor_pk) != 0 ||
-        !rumor_names_recipient(rumor, recipient_sk_hex)) {
+    char *recipient = nostr_key_get_public(recipient_sk_hex);
+    bool matches = nostr_nip17_rumor_matches(rumor, seal, recipient);
+    free(recipient);
+    if (!matches) {
         nostr_event_free(seal);
         nostr_event_free(rumor);
         return -EINVAL;

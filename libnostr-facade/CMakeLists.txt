@@ -14,7 +14,7 @@ endif()
 
 find_package(Threads REQUIRED)
 add_library(nostr-facade SHARED facade.c relay.c)
-declare_component_version(nostr-facade 1 0 0)
+declare_component_version(nostr-facade 1 1 0)
 set_target_properties(nostr-facade PROPERTIES SOVERSION 1)
 nostrc_library_visibility(nostr-facade NOSTR_FACADE_API
   nostr/facade/export.h "${CMAKE_INSTALL_INCLUDEDIR}/nostr/facade")
@@ -33,7 +33,8 @@ endif()
 target_compile_features(nostr-facade PRIVATE c_std_11)
 target_include_directories(nostr-facade PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE "${PROJECT_SOURCE_DIR}/nips/nip17/src")
 target_link_libraries(nostr-facade PRIVATE nostr nostr_json nip11 nostr_nip44_core
   nostr_nip46_core nostr_nip59_core nostr_nip17_core Threads::Threads)
 install(TARGETS nostr-facade)
@@ -43,10 +44,13 @@ if(BUILD_TESTING)
   add_executable(test_nostr_facade smoke.c)
   target_link_libraries(test_nostr_facade PRIVATE nostr-facade)
   add_test(NAME test_nostr_facade COMMAND test_nostr_facade)
-  set_tests_properties(test_nostr_facade PROPERTIES TIMEOUT 30)
+  add_executable(test_nostr_facade_remote_plaintext test_remote_plaintext.c)
+  target_link_libraries(test_nostr_facade_remote_plaintext PRIVATE nostr-facade nostr_nip17_core)
+  add_test(NAME test_nostr_facade_remote_plaintext COMMAND test_nostr_facade_remote_plaintext)
+  set_tests_properties(test_nostr_facade test_nostr_facade_remote_plaintext PROPERTIES TIMEOUT 30)
   if(WIN32)
     foreach(dep IN ITEMS nostr nostr_json libgo nip11)
-      set_property(TEST test_nostr_facade APPEND PROPERTY ENVIRONMENT_MODIFICATION
+      set_property(TEST test_nostr_facade test_nostr_facade_remote_plaintext APPEND PROPERTY ENVIRONMENT_MODIFICATION
         "PATH=path_list_prepend:$<TARGET_FILE_DIR:${dep}>")
     endforeach()
     find_program(NOSTR_FACADE_LLVM_READOBJ llvm-readobj)

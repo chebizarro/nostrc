@@ -8,12 +8,16 @@ pack, from a disposable copy of this directory:
 
 ```powershell
 $env:DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
-dotnet run --project Smoke.csproj --configuration Release -p:UseSharedCompilation=false -- "C:\path\to\libnostr-facade.dll"
+dotnet run --project Smoke.csproj --configuration Release -p:UseSharedCompilation=false -- "C:\path\to\libnostr-facade.dll" "C:\path\to\private_message.json"
 ```
 
 To use another installed targeting pack, pass `-p:SmokeFramework=net9.0`
 (or the corresponding framework). The project uses no NuGet packages or
 feeds. The probe checks the process architecture, ABI generation, explicit
 cdecl imports, and allocator-paired release of a binary NIP-44 round trip,
-including NUL and non-ASCII bytes. It does not exercise signing or relay I/O,
-or qualify trimming, signed packaging, or production DLL loading policy.
+including NUL and non-ASCII bytes. It also round-trips a native invite without
+relay I/O and runs the nine shared Swarmstr `docs/protocols/schema/gateway-v4/vectors/private_message.json`
+cases. Local decryption with the fixture key simulates the remote signer; the
+new verification APIs receive only the decrypted JSON and the public inputs.
+This does not qualify live signing or pairing, DPAPI, trimming, signed packaging,
+or production DLL loading policy.
