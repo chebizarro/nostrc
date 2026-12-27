@@ -46,6 +46,40 @@ nip29_json_with_tags(NostrTags *tags)
 }
 
 static void
+test_nip29_verified_delivery(void)
+{
+  const gchar *relay = "wss://nos.lol";
+  g_autofree gchar *json = nip29_json_with_tags(NULL);
+  NostrEvent *event = nostr_event_new();
+  gchar id[65];
+  g_assert_cmpint(nostr_event_deserialize_signed(event, json, NULL),
+                  ==, NOSTR_EVENT_VALIDATION_OK);
+  g_assert_cmpint(nostr_event_validate(event, id), ==, NOSTR_EVENT_VALIDATION_OK);
+  nostr_event_free(event);
+
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhMessage) delivered = gh_message_new_from_verified_group_event(
+    ACCOUNT, relay, json, id, FALSE, NULL, &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(delivered);
+  g_assert_true(gh_message_is_signed(delivered));
+  g_assert_cmpstr(gh_message_get_rumor_id(delivered), ==, id);
+  g_assert_cmpstr(gh_message_get_group_id(delivered), ==, "test-group");
+
+  g_assert_null(gh_message_new_from_verified_group_event(
+    ACCOUNT, relay, json, FAKE_EVENT_ID3, FALSE, NULL, &error));
+  g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+  g_clear_error(&error);
+
+  gchar *sig = strstr(json, "\"sig\":\"");
+  g_assert_nonnull(sig);
+  sig += strlen("\"sig\":\"");
+  *sig = *sig == '0' ? '1' : '0';
+  g_assert_null(gh_message_new_from_nip29_event(ACCOUNT, relay, json, &error));
+  g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+}
+
+static void
 test_nip29_opaque_group_ids(void)
 {
   const gchar *ids[] = { "Tnq7x2ZTgrPZWFrC", "Mixed Case/Group: café'東京" };
@@ -307,6 +341,7 @@ main(int argc, char **argv)
   ACCOUNT = g_strdup(pub);
   free(pub);
   g_test_init(&argc, &argv, NULL);
+  g_test_add_func("/message/nip29/verified-delivery", test_nip29_verified_delivery);
   g_test_add_func("/message/nip29/opaque-group-ids", test_nip29_opaque_group_ids);
   g_test_add_func("/message/nip29/invalid-group-ids", test_nip29_invalid_group_ids);
   g_test_add_func("/message/reply/nip29-no-reply", test_nip29_no_reply);

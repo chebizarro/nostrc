@@ -760,7 +760,7 @@ read_reply_id(const NostrEvent *event)
 static GhMessage *
 new_group_message(const gchar *account_pubkey, const gchar *relay_url,
                   const gchar *event_json, gboolean buzz, const gchar *workflow_pin,
-                  GError **error)
+                  const gchar *verified_id, GError **error)
 {
   if (!lower_hex64(account_pubkey) || !nip29_relay_valid(relay_url)) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
@@ -779,8 +779,15 @@ new_group_message(const gchar *account_pubkey, const gchar *relay_url,
   if (!reason) {
     if (nostr_event_deserialize_signed(event, event_json, NULL) == NOSTR_EVENT_VALIDATION_OK) {
       is_signed = TRUE;
-      if (nostr_event_validate(event, id) != NOSTR_EVENT_VALIDATION_OK)
+      if (verified_id) {
+        if (nostr_event_validate_id(event, id) != NOSTR_EVENT_VALIDATION_OK ||
+            g_strcmp0(id, verified_id) != 0)
+          reason = "the event does not match its verified id";
+      } else if (nostr_event_validate(event, id) != NOSTR_EVENT_VALIDATION_OK) {
         reason = "the id or signature does not verify";
+      }
+    } else if (verified_id) {
+      reason = "verified relay delivery must be signed";
     } else {
       /* Only the account's own event may be unsigned: its local echo. */
       nostr_event_free(event);
@@ -884,14 +891,14 @@ GhMessage *
 gh_message_new_from_nip29_event(const gchar *account, const gchar *relay,
                                 const gchar *json, GError **error)
 {
-  return new_group_message(account, relay, json, FALSE, NULL, error);
+  return new_group_message(account, relay, json, FALSE, NULL, NULL, error);
 }
 
 GhMessage *
 gh_message_new_from_buzz_event(const gchar *account, const gchar *relay,
                                const gchar *json, GError **error)
 {
-  return new_group_message(account, relay, json, TRUE, NULL, error);
+  return new_group_message(account, relay, json, TRUE, NULL, NULL, error);
 }
 
 GhMessage *
@@ -899,7 +906,17 @@ gh_message_new_from_managed_buzz_event(const gchar *account, const gchar *relay,
                                        const gchar *json, const gchar *workflow_pin,
                                        GError **error)
 {
-  return new_group_message(account, relay, json, TRUE, workflow_pin, error);
+  return new_group_message(account, relay, json, TRUE, workflow_pin, NULL, error);
+}
+
+GhMessage *
+gh_message_new_from_verified_group_event(const gchar *account, const gchar *relay,
+                                         const gchar *json, const gchar *verified_id,
+                                         gboolean managed, const gchar *workflow_pin,
+                                         GError **error)
+{
+  g_return_val_if_fail(verified_id != NULL, NULL);
+  return new_group_message(account, relay, json, managed, workflow_pin, verified_id, error);
 }
 
 const gchar *
