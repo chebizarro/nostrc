@@ -505,14 +505,14 @@ test_tor_with_g09(Fixture *f, gconstpointer data)
   g_assert_cmpstr(gtk_string_list_get_string(items, 2), ==, "Tor");
   g_assert_false(gtk_widget_get_visible(tor_widget));
   /* Outside Tor mode the page says who sees the IP address, honestly for
-   * the mode: relays are reached directly even with system proxy settings. */
+   * the mode: relay connections use the desktop proxy settings in System mode. */
   GtkLabel *proxy_note = GTK_LABEL(child(f, "proxy_note"));
   GtkWidget *tor_note = child(f, "tor_note");
   GtkWidget *status = child(f, "tor_status_row");
   g_assert_true(gtk_widget_get_visible(GTK_WIDGET(proxy_note)));
   g_assert_false(gtk_widget_get_visible(tor_note));
   g_assert_false(gtk_widget_get_visible(child(f, "tor_unavailable_note")));
-  g_assert_nonnull(strstr(gtk_label_get_text(proxy_note), "relays directly"));
+  g_assert_nonnull(strstr(gtk_label_get_text(proxy_note), "Relay connections and web requests"));
   g_assert_nonnull(strstr(gtk_label_get_text(proxy_note), "system's proxy settings"));
   adw_combo_row_set_selected(mode, 1);
   drain_idle();

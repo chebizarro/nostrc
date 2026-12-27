@@ -949,8 +949,8 @@ bind_address(GhPreferencesDialog *self, const gchar *key, AdwEntryRow *entry, Gt
 /* ---- network, account, delete ----------------------------------------------------- */
 
 /* Tor rows exist only with G09 (charter §7.11: no fake support). With it the
- * page says, for the chosen mode, who can see the IP address (§4.2): relay
- * connections honour no proxy outside Tor mode (libwebsockets has none).
+ * page says, for the chosen mode, who can see the IP address (§4.2): System mode uses
+ * the desktop proxy settings for relays and web requests.
  * Without it a stored "tor", or a mode this build does not know, connects
  * to nothing (gh-relay-guard.h), and the page says so instead. */
 static void
@@ -977,10 +977,9 @@ sync_network(GhPreferencesDialog *self)
   if (tor_available && !tor)
     gtk_label_set_text(self->proxy_note,
                        g_str_equal(mode, "system")
-                         ? _("Groundhog connects to relays directly, so relays and your "
-                             "network can see your IP address. Only web lookups, such as "
-                             "checking an address, use the system's proxy settings. Choose Tor "
-                             "to hide your IP address.")
+                         ? _("Relay connections and web requests use the system's proxy "
+                             "settings. Without a proxy, relays, websites and your network can "
+                             "see your IP address. Choose Tor to hide it.")
                          : _("Groundhog connects directly, so relays, websites and your "
                              "network can see your IP address. Choose Tor to hide it."));
   gboolean status = tor && self->tor_status != GH_PREFERENCES_TOR_STATUS_UNKNOWN;
