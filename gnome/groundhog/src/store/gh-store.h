@@ -227,6 +227,32 @@ GhStore *gh_store_open_ephemeral(const gchar *account_pubkey, GhClock *clock,
                                  GError **error);
 /* Rolls back an open transaction (a bug; logged), truncates the WAL, closes. */
 void gh_store_close(GhStore *store);
+
+/* Staged migration: the account opener keys a second connection while it
+ * still has the key. The worker alone uses that connection; synchronous
+ * callers keep the original one and never join the worker's transactions. */
+gboolean gh_store_enable_worker(GhStore *store, GBytes *key, GError **error);
+gboolean gh_store_has_worker(GhStore *store);
+typedef gboolean (*GhStoreWorkFunc)(GhStore *connection, gpointer data, GError **error);
+typedef void (*GhStoreWorkDone)(gpointer data, const GError *error);
+/* Requires an enabled worker. Submit on the store's owner context, which
+ * also receives done. run executes inside a worker-owned transaction and
+ * must leave any savepoints it opens balanced. The next job waits until
+ * completion returns. Retiring the store cancels unstarted jobs. */
+void gh_store_submit(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
+                     gpointer data, GDestroyNotify destroy);
+/* Same FIFO, but for read-only jobs that neither acquire the writer lock
+ * nor depend on a captured write-policy revision. */
+void gh_store_submit_read(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
+                          gpointer data, GDestroyNotify destroy);
+/* A transactional write independent of captured message policy (seen/cursor metadata). */
+void gh_store_submit_metadata(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
+                              gpointer data, GDestroyNotify destroy);
+/* Preserve the latest settled watermark through worker retirement, even if
+ * its normal async save did not run. One cursor scope per account worker. */
+void gh_store_stage_retirement_cursor(GhStore *store, const gchar *scope, gint64 since);
+/* Retire snapshots queued before a change to the main-context write policy. */
+void gh_store_invalidate_work(GhStore *store);
 /* Forget account at the store level (§3.8 steps 2-3): closes @store, destroys
  * the key item through the provider, then unlinks the account directory (never
  * following symlinks). The unlink runs even if key destruction fails, and that
@@ -296,6 +322,12 @@ typedef enum {
   GH_STORE_BACKEND_NIP29 = 2,
   GH_STORE_BACKEND_MLS = 3
 } GhStoreBackend;
+
+/* Owner-context reconciliation only if a legacy writer ran while an admission
+ * was in flight. A missing/hidden/replaced message must not be published. */
+gboolean gh_store_revalidate_admission(GhStore *store, GhStoreBackend backend,
+                                        const gchar *room, const gchar *id, gint64 seq,
+                                        gboolean *hidden, gint64 *unread, GError **error);
 
 typedef enum {
   GH_STORE_SEEN_WRAP = 1,         /* NIP-17 gift-wrap id */

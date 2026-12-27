@@ -188,10 +188,21 @@ GhDmInbox *gh_dm_inbox_new(GhAccountController *accounts,
  * pending unwraps and their signer approvals cancelled), so the caller may
  * detach and close the store right after it returns. An account switch
  * withdraws the grant the same way. The storage data is borrowed until then. */
+typedef void (*GhDmInboxSeenDone)(gboolean seen, const GError *error, gpointer data);
+typedef void (*GhDmInboxWriteDone)(const GError *error, gpointer data);
+
 typedef struct {
   /* The checkpoint saved for the account (unix seconds), or 0 for none. */
   gint64 (*load_checkpoint)(gpointer data);
   gboolean (*save_checkpoint)(gpointer data, gint64 checkpoint, GError **error);
+  /* Optional durable lookup before requesting a signer approval. Calls done
+   * exactly once on the inbox context, including on cancellation or failure. */
+  void (*check_seen)(gpointer data, const gchar *id, GCancellable *cancellable,
+                     GhDmInboxSeenDone done, gpointer done_data);
+  /* Optional worker-backed writes. With no done callback, preserve the
+   * final settled watermark through closing rather than enqueue a save. */
+  void (*save_async)(gpointer data, gint64 checkpoint, GhDmInboxWriteDone done, gpointer done_data);
+  void (*reject_async)(gpointer data, const gchar *id, GhDmInboxWriteDone done, gpointer done_data);
 } GhDmInboxStorage;
 
 GhDmInbox *gh_dm_inbox_new_with_storage(GhAccountController *accounts,
@@ -234,6 +245,12 @@ void gh_dm_inbox_set_welcome_sink(GhDmInbox *self, GhDmInboxWelcomeFunc func, gp
 typedef gboolean (*GhDmInboxReactionFunc)(gpointer data, const GhNip17Message *message,
                                          const gchar *relay_url, GError **error);
 void gh_dm_inbox_set_reaction_sink(GhDmInbox *self, GhDmInboxReactionFunc func, gpointer data);
+/* Optional worker path on the same binding. FALSE selects the legacy sink;
+ * TRUE takes done and must consume or copy message before returning. */
+typedef gboolean (*GhDmInboxReactionSubmit)(gpointer data, const GhNip17Message *message,
+                                           gboolean (*can_publish)(gpointer),
+                                           GhDmInboxWriteDone done, gpointer done_data);
+void gh_dm_inbox_set_reaction_submit(GhDmInbox *self, GhDmInboxReactionSubmit submit);
 
 /* 1 (the default) to GH_DM_INBOX_MAX_IN_FLIGHT; applies to the next unwrap. */
 void gh_dm_inbox_set_max_in_flight(GhDmInbox *self, guint max_in_flight);

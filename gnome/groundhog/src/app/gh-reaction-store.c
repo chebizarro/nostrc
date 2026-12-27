@@ -202,7 +202,6 @@ gh_reaction_store_admit(GhReactionStore *self, GhReaction *reaction, GError **er
   g_return_val_if_fail(GH_IS_REACTION(reaction), FALSE);
 
   const gchar *rid = gh_reaction_get_reaction_rumor_id(reaction);
-  const gchar *tid = gh_reaction_get_target_rumor_id(reaction);
 
   /* Already known? */
   if (g_hash_table_contains(self->reaction_to_target, rid))
@@ -213,7 +212,16 @@ gh_reaction_store_admit(GhReactionStore *self, GhReaction *reaction, GError **er
     if (!self->delegate->admit(self->delegate_data, reaction, error))
       return FALSE;
   }
+  return gh_reaction_store_publish_committed(self, reaction);
+}
 
+gboolean
+gh_reaction_store_publish_committed(GhReactionStore *self, GhReaction *reaction)
+{
+  const gchar *rid = gh_reaction_get_reaction_rumor_id(reaction);
+  const gchar *tid = gh_reaction_get_target_rumor_id(reaction);
+  if (g_hash_table_contains(self->reaction_to_target, rid))
+    return FALSE;
 #if GROUNDHOG_HAVE_MESSAGE_POLICY
   if (self->policy && (!gh_message_policy_is_loaded(self->policy) ||
       gh_message_policy_is_updating(self->policy) ||

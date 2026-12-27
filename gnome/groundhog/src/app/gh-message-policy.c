@@ -825,6 +825,7 @@ gh_message_policy_refresh(GhMessagePolicy *self, GError **error)
     self->source = 0;
   }
   gboolean was_updating = self->updating;
+  gh_store_invalidate_work(self->store);
   self->snapshot = next;
   self->loaded = TRUE;
   self->epoch++;
@@ -945,6 +946,8 @@ gh_message_policy_committed(GhMessagePolicy *self, GhMessage *message)
   thread_closure(self);
   /* A late parent can hide already-retained descendants. Reuse the normal
    * bounded epoch, not recursion or a timer-based catch-up heuristic. */
+  if (g_hash_table_size(self->threads) > before && self->store)
+    gh_store_invalidate_work(self->store);
   if (g_hash_table_size(self->threads) > before && !self->updating && self->store) {
     self->updating = TRUE;
     self->cursor = 0;

@@ -403,20 +403,14 @@ admit_blocked(GhStore *store, GhMessage *message, const gchar *wrap_id, GError *
 /* T-admit (see the header): one transaction for the message, its room, its
  * seen keys and the room's read state. */
 static gboolean
-delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
-               GhMessageDisposition disposition, const GhMessagePolicyClassifier *classifier,
-               GhConversationCommit *commit, GError **error)
+persist_admission(GhStore *store, GhMessage *message, const gchar *wrap_id,
+                  GhMessageDisposition disposition, GhConversationCommit *commit, GError **error)
 {
-  (void)classifier;
-  GhStoreConversations *self = data;
-  if (!check_open(self, error))
-    return FALSE;
-  if (g_strcmp0(gh_message_get_account(message), self->account) != 0) {
+  if (g_strcmp0(gh_message_get_account(message), gh_store_get_account_pubkey(store)) != 0) {
     g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_INVALID,
                         "The message belongs to another account");
     return FALSE;
   }
-  GhStore *store = self->store;
   const gboolean own = gh_message_is_self(message);
   const gchar *room_id = gh_message_get_room_id(message);
   g_autofree gchar *title = bounded_title(gh_message_get_subject(message));
@@ -487,6 +481,68 @@ delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
 fail:
   gh_store_rollback(store);
   return FALSE;
+}
+
+static gboolean
+delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
+               GhMessageDisposition disposition, const GhMessagePolicyClassifier *classifier,
+               GhConversationCommit *commit, GError **error)
+{
+  (void)classifier;
+  GhStoreConversations *self = data;
+  return check_open(self, error) &&
+    persist_admission(self->store, message, wrap_id, disposition, commit, error);
+}
+
+typedef struct {
+  GhConversationAdmission *admission;
+  GhStoreConversations *delegate; /* owner context only; close clears its store */
+  sqlite3_int64 changes;
+} InboxAdmission;
+
+static gboolean
+run_admission(GhStore *store, gpointer data, GError **error)
+{
+  GhConversationAdmission *admission = ((InboxAdmission *)data)->admission;
+  return persist_admission(store, admission->message, admission->wrap_id,
+                           admission->disposition, &admission->commit, error);
+}
+
+static void
+finish_admission(gpointer data, const GError *error)
+{
+  InboxAdmission *job = data;
+  GhConversationAdmission *admission = job->admission;
+  GhStore *store = job->delegate->store;
+  g_autoptr(GError) validation = NULL;
+  if (!error && check_open(job->delegate, &validation) && !admission->commit.hidden &&
+      job->changes != sqlite3_total_changes64(gh_store_get_db(store)))
+    gh_store_revalidate_admission(store, GH_STORE_BACKEND_NIP17,
+      gh_message_get_room_id(admission->message), gh_message_get_rumor_id(admission->message),
+      admission->commit.seq, &admission->commit.hidden, &admission->commit.unread, &validation);
+  gh_conversation_admission_done(admission, error ? error : validation);
+}
+
+static void
+inbox_admission_free(gpointer data)
+{
+  InboxAdmission *job = data;
+  gh_conversation_admission_free(job->admission);
+  g_object_unref(job->delegate);
+  g_free(job);
+}
+
+static gboolean
+submit_admission(gpointer data, GhConversationAdmission *admission)
+{
+  GhStoreConversations *self = data;
+  if (!gh_store_has_worker(self->store))
+    return FALSE;
+  InboxAdmission *job = g_new(InboxAdmission, 1);
+  *job = (InboxAdmission){ admission, g_object_ref(self),
+    sqlite3_total_changes64(gh_store_get_db(self->store)) };
+  gh_store_submit(self->store, run_admission, finish_admission, job, inbox_admission_free);
+  return TRUE;
 }
 
 /* The stored row of @message in the room, or with @newest and none, the
@@ -632,25 +688,91 @@ delegate_reload(gpointer data, GhConversationStore *model, GError **error)
 }
 
 static gboolean
-activity_admit(gpointer data, const GhAgentActivityEvent *event, const gchar *wrap,
-               gboolean *changed, gboolean *inserted, GError **error)
+activity_policy(GhStoreConversations *self, const GhAgentActivityEvent *event,
+                GhMessageDisposition *policy, GError **error)
 {
-  GhStoreConversations *self = data;
+  return check_open(self, error) && check_room(self, event->room_key, error) &&
+    gh_message_policy_classify_event(self->policy, self->account, event->author,
+      event->room_key, event->event_id, event->raw_json, NULL, policy, error);
+}
+
+static gboolean
+persist_activity(GhStore *store, const GhAgentActivityEvent *event, const gchar *wrap,
+                 GhMessageDisposition policy, gboolean *changed, gboolean *inserted, GError **error)
+{
   gboolean blocked;
-  GhMessageDisposition policy;
-  if (!gh_store_conversations_is_blocked(self, event->room_key, &blocked, error) ||
-      !gh_message_policy_classify_event(self->policy, self->account, event->author,
-        event->room_key, event->event_id, event->raw_json, NULL, &policy, error))
+  if (!room_blocked(store, event->room_key, &blocked, error))
     return FALSE;
   GhStoreDisposition disposition = blocked || policy == GH_MESSAGE_DROP ? GH_STORE_DISPOSITION_DROP :
     policy == GH_MESSAGE_HIDE_RETAIN ? GH_STORE_DISPOSITION_RETAIN_HIDDEN : GH_STORE_DISPOSITION_VISIBLE;
   GhStoreAgentActivityResult result;
-  if (!gh_store_agent_activity_admit(self->store, event, wrap, disposition, &result, error))
+  if (!gh_store_agent_activity_admit(store, event, wrap, disposition, &result, error))
     return FALSE;
   *changed = result != GH_STORE_AGENT_ACTIVITY_DUPLICATE;
   *inserted = result == GH_STORE_AGENT_ACTIVITY_NEW;
   if (*changed && event->expires_at.present && disposition != GH_STORE_DISPOSITION_DROP)
-    gh_store_note_committed_expiry(self->store, event->expires_at.value);
+    gh_store_note_committed_expiry(store, event->expires_at.value);
+  return TRUE;
+}
+
+static gboolean
+activity_admit(gpointer data, const GhAgentActivityEvent *event, const gchar *wrap,
+               gboolean *changed, gboolean *inserted, GError **error)
+{
+  GhStoreConversations *self = data;
+  GhMessageDisposition policy;
+  return activity_policy(self, event, &policy, error) &&
+    persist_activity(self->store, event, wrap, policy, changed, inserted, error);
+}
+
+typedef struct {
+  const GhAgentActivityEvent *event;
+  gchar *wrap;
+  GhMessageDisposition policy;
+  gboolean changed, inserted;
+  GhAgentActivityWriteDone done;
+  gpointer data;
+} ActivityWrite;
+
+static gboolean
+run_activity_write(GhStore *store, gpointer data, GError **error)
+{
+  ActivityWrite *write = data;
+  return persist_activity(store, write->event, write->wrap, write->policy,
+                           &write->changed, &write->inserted, error);
+}
+
+static void
+activity_write_done(gpointer data, const GError *error)
+{
+  ActivityWrite *write = data;
+  write->done(write->changed, write->inserted, error, write->data);
+}
+
+static void
+activity_write_free(gpointer data)
+{
+  ActivityWrite *write = data;
+  g_free(write->wrap);
+  g_free(write);
+}
+
+static gboolean
+activity_submit(gpointer data, const GhAgentActivityEvent *event, const gchar *wrap,
+                GhAgentActivityWriteDone done, gpointer done_data)
+{
+  GhStoreConversations *self = data;
+  if (!gh_store_has_worker(self->store))
+    return FALSE;
+  GhMessageDisposition policy;
+  g_autoptr(GError) error = NULL;
+  if (!activity_policy(self, event, &policy, &error)) {
+    done(FALSE, FALSE, error, done_data);
+    return TRUE;
+  }
+  ActivityWrite *write = g_new0(ActivityWrite, 1);
+  *write = (ActivityWrite){ event, g_strdup(wrap), policy, FALSE, FALSE, done, done_data };
+  gh_store_submit(self->store, run_activity_write, activity_write_done, write, activity_write_free);
   return TRUE;
 }
 
@@ -724,6 +846,7 @@ activity_chain(gpointer data, const gchar *room, const gchar *author, const gcha
 
 static const GhAgentActivityStorage activity_storage = {
   .window = activity_window, .chain = activity_chain, .turn = activity_turn, .admit = activity_admit,
+  .submit = activity_submit,
 };
 
 static void
@@ -739,6 +862,7 @@ static const GhConversationDelegate store_delegate = {
   .has_wrap = delegate_has_wrap,
   .has_rumor = delegate_has_rumor,
   .admit = delegate_admit,
+  .submit_admission = submit_admission,
   .has_rejected = delegate_has_rejected,
   .add_rejected = delegate_add_rejected,
   .mark_read = delegate_mark_read,

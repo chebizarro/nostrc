@@ -8,6 +8,7 @@
 G_BEGIN_DECLS
 
 typedef struct _GhConversationStore GhConversationStore;
+typedef struct _GhConversationAdmission GhConversationAdmission;
 
 typedef enum {
   GH_CONVERSATION_ADD_REJECTED,  /* another account's message, or no account */
@@ -94,6 +95,8 @@ typedef struct {
   GhMessagePolicy *policy;
   gboolean (*reload)(gpointer data, GhConversationStore *model, GError **error);
   const GhAgentActivityStorage *activity;
+  /* Takes admission when TRUE; FALSE keeps the synchronous fallback. */
+  gboolean (*submit_admission)(gpointer data, GhConversationAdmission *admission);
   GVariant *(*load_departures)(gpointer data, const gchar *room_id, GError **error);
 } GhConversationDelegate;
 
@@ -151,6 +154,16 @@ GhConversationAddResult gh_conversation_store_admit(GhConversationStore *self,
                                                     GhMessage *message,
                                                     const gchar *wrap_id,
                                                     GError **error);
+/* Relay delivery. Completion runs on the model's context (inline for a
+ * memory delegate). The message is private to admission until completion. */
+typedef void (*GhConversationAdmissionDone)(GhMessage *message, const gchar *wrap_id,
+                                             GhConversationAddResult result,
+                                             const GError *error, gpointer data);
+void gh_conversation_store_admit_inbound(GhConversationStore *self, GhMessage *message,
+                                         const gchar *wrap_id, GCancellable *cancellable,
+                                         gboolean (*can_publish)(gpointer data),
+                                         GhConversationAdmissionDone done, gpointer data,
+                                         GDestroyNotify destroy);
 /* Store-layer: pins @conversation (listed here) with @rank (> 0; lower
  * ranks are listed first) or unpins it (0), and moves it to its place in the
  * store order. The durable delegate owns the ranks

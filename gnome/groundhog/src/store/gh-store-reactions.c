@@ -89,16 +89,10 @@ gh_store_reactions_new(GhStore *store)
 /* ---- Delegate callbacks ---------------------------------------------------- */
 
 static gboolean
-delegate_admit_inner(gpointer data, GhReaction *reaction, GError **error)
+persist_reaction(GhStore *store, GhReaction *reaction, GError **error)
 {
-  GhStoreReactions *self = data;
-  if (self->closed) {
-    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CLOSED, "Reaction store closed");
-    return FALSE;
-  }
-
-  /* delegate_admit() opened a transaction, nested when the caller owns one. */
-  sqlite3 *db = gh_store_get_db(self->store);
+  /* The caller owns the transaction. */
+  sqlite3 *db = gh_store_get_db(store);
   if (!db) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CLOSED, "Store unavailable");
     return FALSE;
@@ -114,7 +108,7 @@ delegate_admit_inner(gpointer data, GhReaction *reaction, GError **error)
     return FALSE;
   if (!known)
     return FALSE;
-  if (!gh_store_prune_deferred(self->store, error))
+  if (!gh_store_prune_deferred(store, error))
     return FALSE;
   sqlite3_stmt *tombstone = NULL;
   int rc = sqlite3_prepare_v2(db,
@@ -170,7 +164,7 @@ delegate_admit_inner(gpointer data, GhReaction *reaction, GError **error)
     rc = sqlite3_step(pending);
     sqlite3_finalize(pending);
     if (!sql_error(db, rc, "insert pending reaction", error) ||
-        !gh_store_prune_deferred(self->store, error))
+        !gh_store_prune_deferred(store, error))
       return FALSE;
     return FALSE;
   }
@@ -259,22 +253,25 @@ delegate_delete_event_inner(gpointer data, const gchar *rid, const gchar *sender
          gh_store_prune_deferred(self->store, error);
 }
 
-static gboolean
-reaction_visible(GhStoreReactions *self, GhReaction *reaction, GError **error)
+gboolean
+gh_store_reactions_publishable(GhStore *store, GhReaction *reaction, GError **error)
 {
-  sqlite3 *db = gh_store_get_db(self->store);
+  sqlite3 *db = gh_store_get_db(store);
   sqlite3_stmt *stmt = NULL;
   int rc = sqlite3_prepare_v2(db,
     "SELECT 1 FROM messages m JOIN conversations c ON c.id=m.conversation_id "
     "WHERE " CONVERSATION_ROOM_SQL "=?1 AND m.backend_msg_id=?2 AND m.social_hidden=0 "
-    "AND (?3=?4 OR NOT EXISTS (SELECT 1 FROM social_mutes s WHERE s.tag_name='p' AND s.value=?3))",
+    "AND (?3=?4 OR NOT EXISTS (SELECT 1 FROM social_mutes s WHERE s.tag_name='p' AND s.value=?3)) "
+    "AND EXISTS (SELECT 1 FROM reactions r WHERE r.conversation_id=c.id "
+      "AND r.target_msg_id=?2 AND r.reaction_msg_id=?5 AND r.sender_pubkey=?3)",
     -1, &stmt, NULL);
   if (!sql_error(db, rc, "prepare reaction visibility", error))
     return FALSE;
   sqlite3_bind_text(stmt, 1, gh_reaction_get_room_id(reaction), -1, SQLITE_STATIC);
   sqlite3_bind_text(stmt, 2, gh_reaction_get_target_rumor_id(reaction), -1, SQLITE_STATIC);
   sqlite3_bind_text(stmt, 3, gh_reaction_get_sender(reaction), -1, SQLITE_STATIC);
-  sqlite3_bind_text(stmt, 4, gh_store_get_account_pubkey(self->store), -1, SQLITE_STATIC);
+  sqlite3_bind_text(stmt, 4, gh_store_get_account_pubkey(store), -1, SQLITE_STATIC);
+  sqlite3_bind_text(stmt, 5, gh_reaction_get_reaction_rumor_id(reaction), -1, SQLITE_STATIC);
   rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
   if (rc == SQLITE_ROW)
@@ -283,14 +280,32 @@ reaction_visible(GhStoreReactions *self, GhReaction *reaction, GError **error)
   return FALSE;
 }
 
+gboolean
+gh_store_reactions_write_wrap(GhStore *store, GhReaction *reaction, const gchar *wrap_id,
+                              gboolean *publish, GError **error)
+{
+  g_autoptr(GError) local = NULL;
+  *publish = persist_reaction(store, reaction, &local) &&
+    gh_store_reactions_publishable(store, reaction, &local);
+  if (local) {
+    g_propagate_error(error, g_steal_pointer(&local));
+    return FALSE;
+  }
+  return gh_store_seen_add(store, GH_STORE_SEEN_WRAP, wrap_id, error);
+}
+
 static gboolean
 delegate_admit(gpointer data, GhReaction *reaction, GError **error)
 {
   GhStoreReactions *self = data;
+  if (self->closed) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CLOSED, "Reaction store closed");
+    return FALSE;
+  }
   if (!gh_store_begin(self->store, error))
     return FALSE;
   g_autoptr(GError) local_error = NULL;
-  gboolean admitted = delegate_admit_inner(data, reaction, &local_error);
+  gboolean admitted = persist_reaction(self->store, reaction, &local_error);
   if (local_error) {
     gh_store_rollback(self->store);
     g_propagate_error(error, g_steal_pointer(&local_error));
@@ -298,7 +313,7 @@ delegate_admit(gpointer data, GhReaction *reaction, GError **error)
   }
   if (!gh_store_commit(self->store, error))
     return FALSE;
-  return admitted && reaction_visible(self, reaction, error);
+  return admitted && gh_store_reactions_publishable(self->store, reaction, error);
 }
 
 static gboolean

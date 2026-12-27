@@ -67,6 +67,7 @@ typedef struct {
   gchar *wrap_id;
   gchar *relay_url;
   guint64 eose_epoch;     /* 0 for backfill and carried jobs */
+  guint64 checked_generation;
 } Job;
 
 typedef struct {
@@ -99,6 +100,8 @@ struct _GhDmInbox {
    * only with a grant for the current generation. */
   gboolean storage_mode;
   gboolean storage_granted;
+  guint64 storage_epoch;
+  gboolean checkpoint_saving;
   GhDmInboxStorage storage;
   gpointer storage_data;
 
@@ -121,6 +124,8 @@ struct _GhDmInbox {
   GHashTable *endpoints;     /* url -> Endpoint */
   GCancellable *cancellable;
   GQueue queue;              /* Job, oldest first */
+  GQueue checked;            /* unseen durable wraps waiting for the signer */
+  GQueue checking;           /* borrowed UnwrapCall: seen lookups in flight */
   GHashTable *pending_ids;   /* wrap ids queued or in flight */
   GHashTable *deferred_ids;  /* wrap id -> Job a signer error deferred this session */
   /* Wraps addressed to carry_pubkey that a session ended with still queued
@@ -140,6 +145,7 @@ struct _GhDmInbox {
 
   /* NIP-25 reactions go here instead of the store (W26 slice B); borrowed. */
   GhDmInboxReactionFunc reaction_func;
+  GhDmInboxReactionSubmit reaction_submit;
   gpointer reaction_data;
 };
 
@@ -250,11 +256,38 @@ update_state(GhDmInbox *self)
 
 /* ---- checkpoint ------------------------------------------------------------ */
 
+typedef struct {
+  GWeakRef inbox;
+  guint64 storage_epoch;
+  gint64 since;
+} CheckpointSave;
+
+static void checkpoint_write(GhDmInbox *self, gboolean withdrawing);
+
+static void
+checkpoint_saved(const GError *error, gpointer data)
+{
+  CheckpointSave *save = data;
+  g_autoptr(GhDmInbox) self = g_weak_ref_get(&save->inbox);
+  if (self && self->storage_granted && self->storage_epoch == save->storage_epoch) {
+    self->checkpoint_saving = FALSE;
+    if (!error) {
+      self->checkpoint_written = save->since;
+      if (self->checkpoint - self->checkpoint_written >= CHECKPOINT_WRITE_INTERVAL)
+        checkpoint_write(self, FALSE);
+    } else if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+      g_message("Groundhog could not record the DM inbox checkpoint: %s", error->message);
+    }
+  }
+  g_weak_ref_clear(&save->inbox);
+  g_free(save);
+}
+
 /* Saves the checkpoint through the storage grant. Memory-only, it is never
  * saved: the messages it covers are gone after a restart, so the next
  * process must fetch them again (W13 review B1). */
 static void
-checkpoint_write(GhDmInbox *self)
+checkpoint_write(GhDmInbox *self, gboolean withdrawing)
 {
   if (!self->storage_mode) {
     self->checkpoint_written = self->checkpoint;
@@ -263,6 +296,19 @@ checkpoint_write(GhDmInbox *self)
   g_autoptr(GError) error = NULL;
   if (!self->storage_granted)
     return;
+  if (self->storage.save_async) {
+    if (withdrawing) {
+      self->storage.save_async(self->storage_data, self->checkpoint, NULL, NULL);
+    } else if (!self->checkpoint_saving) {
+      CheckpointSave *save = g_new0(CheckpointSave, 1);
+      g_weak_ref_init(&save->inbox, self);
+      save->storage_epoch = self->storage_epoch;
+      save->since = self->checkpoint;
+      self->checkpoint_saving = TRUE;
+      self->storage.save_async(self->storage_data, save->since, checkpoint_saved, save);
+    }
+    return;
+  }
   if (!self->storage.save_checkpoint(self->storage_data, self->checkpoint, &error)) {
     g_message("Groundhog could not record the DM inbox checkpoint: %s", error->message);
     return;
@@ -293,7 +339,7 @@ maybe_advance_checkpoint(GhDmInbox *self)
     return;
   self->checkpoint = now;
   if (self->checkpoint - self->checkpoint_written >= CHECKPOINT_WRITE_INTERVAL)
-    checkpoint_write(self);
+    checkpoint_write(self, FALSE);
 }
 
 static void
@@ -307,6 +353,56 @@ refresh(GhDmInbox *self)
 /* ---- unwrap queue ---------------------------------------------------------- */
 
 static void unwrap_done(GObject *source, GAsyncResult *result, gpointer data);
+static void pump(GhDmInbox *self);
+
+static void
+start_unwrap(GhDmInbox *self, UnwrapCall *call)
+{
+  self->counters.in_flight++;
+  GhNip17UnwrapFlags flags = GH_NIP17_UNWRAP_AGENT_DURABLE;
+  if (self->welcome_func)
+    flags |= GH_NIP17_UNWRAP_WELCOMES;
+  if (self->reaction_func)
+    flags |= GH_NIP17_UNWRAP_REACTIONS;
+  gh_nip17_unwrap_full_async(self->accounts, call->job->wrap_json, flags,
+                             self->cancellable, unwrap_done, call);
+}
+
+static void
+seen_checked(gboolean seen, const GError *error, gpointer data)
+{
+  UnwrapCall *call = data;
+  g_autoptr(GhDmInbox) self = g_weak_ref_get(&call->inbox);
+  if (!self || !self->accounts || call->session != self->session) {
+    unwrap_call_free(call);
+    return;
+  }
+  g_queue_remove(&self->checking, call);
+  if (error || call->store_generation !=
+      gh_agent_activity_model_generation(gh_conversation_store_get_activity(self->store))) {
+    self->counters.pending--;
+    g_hash_table_remove(self->pending_ids, call->job->wrap_id);
+    self->counters.deferred++;
+    self->hold_checkpoint = TRUE;
+    if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      g_message("Groundhog could not check whether a NIP-17 wrap was seen: %s", error->message);
+    Job *job = g_steal_pointer(&call->job);
+    g_hash_table_replace(self->deferred_ids, g_strdup(job->wrap_id), job);
+    unwrap_call_free(call);
+  } else if (seen) {
+    self->counters.pending--;
+    g_hash_table_remove(self->pending_ids, call->job->wrap_id);
+    self->counters.skipped++;
+    unwrap_call_free(call);
+  } else {
+    call->job->checked_generation = call->store_generation;
+    g_queue_push_tail(&self->checked, g_steal_pointer(&call->job));
+    unwrap_call_free(call);
+  }
+  pump(self);
+  maybe_advance_checkpoint(self);
+  emit_changed(self);
+}
 
 static guint
 effective_in_flight(GhDmInbox *self)
@@ -320,27 +416,31 @@ effective_in_flight(GhDmInbox *self)
 static void
 pump(GhDmInbox *self)
 {
-  /* A signer that cannot take a call now (a remote signer still loading its
-   * credential or connecting) would fail every wrap at once; they wait in
-   * the queue and the accounts' "changed" pumps again (sync_binding). */
-  if (!self->accounts || !gh_account_controller_can_call_signer(self->accounts))
+  if (!self->accounts)
     return;
+  gboolean signer_ready = gh_account_controller_can_call_signer(self->accounts);
   guint limit = effective_in_flight(self);
-  while (self->counters.in_flight < limit && !g_queue_is_empty(&self->queue)) {
-    Job *job = g_queue_pop_head(&self->queue);
+  /* Check durable duplicates even while the signer is unavailable. Only
+   * unseen wraps wait for the accounts' changed signal to start unwrap. */
+  while (self->counters.in_flight + self->checking.length < limit) {
+    gboolean checked = signer_ready && !g_queue_is_empty(&self->checked);
+    if (!checked && !signer_ready && !self->storage.check_seen)
+      break;
+    Job *job = g_queue_pop_head(checked ? &self->checked : &self->queue);
+    if (!job)
+      break;
     UnwrapCall *call = g_new0(UnwrapCall, 1);
     g_weak_ref_init(&call->inbox, self);
     call->session = self->session;
     call->store_generation = gh_agent_activity_model_generation(gh_conversation_store_get_activity(self->store));
     call->job = job;
-    self->counters.in_flight++;
-    GhNip17UnwrapFlags flags = GH_NIP17_UNWRAP_AGENT_DURABLE;
-    if (self->welcome_func)
-      flags |= GH_NIP17_UNWRAP_WELCOMES;
-    if (self->reaction_func)
-      flags |= GH_NIP17_UNWRAP_REACTIONS;
-    gh_nip17_unwrap_full_async(self->accounts, job->wrap_json, flags,
-                               self->cancellable, unwrap_done, call);
+    if (self->storage.check_seen && (!checked || job->checked_generation != call->store_generation)) {
+      g_queue_push_tail(&self->checking, call);
+      self->storage.check_seen(self->storage_data, job->wrap_id, self->cancellable,
+                               seen_checked, call);
+    } else {
+      start_unwrap(self, call);
+    }
   }
 }
 
@@ -433,29 +533,59 @@ static const GhConversationDelegate memory_delegate = {
  * signer about this wrap again (the delegate's rejected namespace). Failure
  * logs carry no wrap or rumor id (PD-10). */
 static void
-record_rejected(GhDmInbox *self, const gchar *wrap_id)
+rejected_saved(const GError *error, gpointer data)
 {
+  UnwrapCall *call = data;
+  g_autoptr(GhDmInbox) self = g_weak_ref_get(&call->inbox);
+  if (self && self->accounts && self->session == call->session) {
+    self->counters.pending--;
+    g_hash_table_remove(self->pending_ids, call->job->wrap_id);
+    if (error) {
+      g_message("Groundhog could not record a rejected NIP-17 wrap: %s", error->message);
+      self->hold_checkpoint = TRUE;
+      self->counters.deferred++;
+      Job *job = g_steal_pointer(&call->job);
+      g_hash_table_replace(self->deferred_ids, g_strdup(job->wrap_id), job);
+    }
+    maybe_advance_checkpoint(self);
+    emit_changed(self);
+  }
+  unwrap_call_free(call);
+}
+
+static void
+record_rejected(GhDmInbox *self, UnwrapCall *call)
+{
+  const gchar *wrap_id = call->job->wrap_id;
+  if (self->storage.reject_async) {
+    UnwrapCall *pending = g_new0(UnwrapCall, 1);
+    g_weak_ref_init(&pending->inbox, self);
+    pending->session = call->session;
+    pending->job = g_steal_pointer(&call->job);
+    self->counters.pending++;
+    g_hash_table_add(self->pending_ids, g_strdup(wrap_id));
+    self->storage.reject_async(self->storage_data, wrap_id, rejected_saved, pending);
+    return;
+  }
   g_autoptr(GError) error = NULL;
   if (!gh_conversation_store_record_rejected(self->store, wrap_id, &error))
     g_warning("Groundhog could not record a rejected NIP-17 wrap: %s",
               error ? error->message : "unknown error");
 }
 
-/* One admission call: the store commits through its delegate (message and
- * seen keys together) before its model changes. */
+/* Keep the wrap pending until durability is known. An EOSE or another
+ * unwrap completing in the meantime cannot advance past it. */
 static void
-admit(GhDmInbox *self, const GhNip17Message *message, const gchar *relay_url)
+admitted(GhMessage *message, const gchar *wrap_id, GhConversationAddResult result,
+         const GError *error, gpointer data)
 {
-  g_autoptr(GError) error = NULL;
-  g_autoptr(GhMessage) parsed =
-    gh_message_new_from_rumor(self->pubkey_hex, message->rumor_json, &error);
-  GhConversationAddResult result = GH_CONVERSATION_ADD_REJECTED;
-  if (parsed) {
-    gh_message_add_relay(parsed, relay_url);
-    /* The seal's or the wrap's expiration when the rumor has none (§3.7). */
-    gh_message_set_expires_at(parsed, message->expires_at);
-    result = gh_conversation_store_admit(self->store, parsed, message->wrap_id, &error);
-  }
+  (void)message;
+  UnwrapCall *call = data;
+  g_autoptr(GhDmInbox) self = g_weak_ref_get(&call->inbox);
+  if (!self || !self->accounts || self->session != call->session)
+    return;
+  self->counters.pending--;
+  g_hash_table_remove(self->pending_ids, call->job->wrap_id);
   switch (result) {
   case GH_CONVERSATION_ADD_NEW:
     self->counters.admitted++;
@@ -467,10 +597,13 @@ admit(GhDmInbox *self, const GhNip17Message *message, const gchar *relay_url)
     self->counters.duplicates++;
     break;
   case GH_CONVERSATION_ADD_FAILED:
-    /* Not committed, so not seen: a later session retries it. */
-    g_message("Groundhog could not store a NIP-17 message: %s", error->message);
+    /* Do not checkpoint without a current admission verdict. Replay retries
+     * an uncommitted wrap and skips an already durable one. */
+    g_message("Groundhog could not store a NIP-17 message: %s",
+              error ? error->message : "the account binding changed");
     self->counters.deferred++;
     self->hold_checkpoint = TRUE;
+    g_hash_table_replace(self->deferred_ids, g_strdup(wrap_id), g_steal_pointer(&call->job));
     break;
   case GH_CONVERSATION_ADD_REJECTED:
   default:
@@ -479,9 +612,30 @@ admit(GhDmInbox *self, const GhNip17Message *message, const gchar *relay_url)
     g_warning("Groundhog refused a NIP-17 message: %s",
               error ? error->message : "unknown error");
     self->counters.rejected++;
-    record_rejected(self, message->wrap_id);
+    record_rejected(self, call);
     break;
   }
+  pump(self);
+  maybe_advance_checkpoint(self);
+  emit_changed(self);
+}
+
+static void
+admit(GhDmInbox *self, const GhNip17Message *message, UnwrapCall *call)
+{
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhMessage) parsed =
+    gh_message_new_from_rumor(self->pubkey_hex, message->rumor_json, &error);
+  if (!parsed) {
+    admitted(NULL, message->wrap_id, GH_CONVERSATION_ADD_REJECTED, error, call);
+    unwrap_call_free(call);
+    return;
+  }
+  gh_message_add_relay(parsed, call->job->relay_url);
+  /* The seal's or the wrap's expiration when the rumor has none (§3.7). */
+  gh_message_set_expires_at(parsed, message->expires_at);
+  gh_conversation_store_admit_inbound(self->store, parsed, message->wrap_id, NULL, NULL, admitted, call,
+                                      (GDestroyNotify)unwrap_call_free);
 }
 
 /* A verified Marmot Welcome: the sink stores it with its wrap id seen. */
@@ -517,33 +671,113 @@ gh_dm_inbox_set_reaction_sink(GhDmInbox *self, GhDmInboxReactionFunc func, gpoin
   g_return_if_fail(GH_IS_DM_INBOX(self));
   self->reaction_func = func;
   self->reaction_data = func ? data : NULL;
+  self->reaction_submit = NULL;
+}
+
+void
+gh_dm_inbox_set_reaction_submit(GhDmInbox *self, GhDmInboxReactionSubmit submit)
+{
+  g_return_if_fail(GH_IS_DM_INBOX(self));
+  g_return_if_fail(!submit || self->reaction_func);
+  self->reaction_submit = submit;
+}
+
+static gboolean
+reaction_can_publish(gpointer data)
+{
+  UnwrapCall *call = data;
+  g_autoptr(GhDmInbox) self = g_weak_ref_get(&call->inbox);
+  /* A relay-set replacement alone does not revoke a committed reaction.
+   * A model rebind does, even if the old worker is still open. */
+  return self && self->accounts && call->store_generation == gh_agent_activity_model_generation(
+    gh_conversation_store_get_activity(self->store));
+}
+
+static void
+reaction_written(const GError *error, gpointer data)
+{
+  UnwrapCall *call = data;
+  g_autoptr(GhDmInbox) self = g_weak_ref_get(&call->inbox);
+  if (self && self->accounts && call->session == self->session) {
+    self->counters.pending--;
+    g_hash_table_remove(self->pending_ids, call->job->wrap_id);
+    if (!error && call->store_generation == gh_agent_activity_model_generation(
+        gh_conversation_store_get_activity(self->store))) {
+      self->counters.admitted++;
+    } else {
+      if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        g_message("Groundhog could not store a NIP-17 reaction: %s", error->message);
+      self->counters.deferred++;
+      self->hold_checkpoint = TRUE;
+      Job *job = g_steal_pointer(&call->job);
+      g_hash_table_replace(self->deferred_ids, g_strdup(job->wrap_id), job);
+    }
+    maybe_advance_checkpoint(self);
+    emit_changed(self);
+  }
+  unwrap_call_free(call);
+}
+
+typedef struct {
+  UnwrapCall *call;
+  GhAgentActivityEvent *event;
+} ActivityAdmission;
+
+static void
+activity_written(gboolean changed, gboolean inserted, const GError *error, gpointer data)
+{
+  ActivityAdmission *admission = data;
+  UnwrapCall *call = admission->call;
+  g_autoptr(GhDmInbox) self = g_weak_ref_get(&call->inbox);
+  if (self && self->accounts && self->session != call->session && !error && admission->event) {
+    /* A same-account relay change retires live provenance, not a commit
+     * already in this model's durable binding. Replay will deduplicate it. */
+    GhAgentActivityModel *activity = gh_conversation_store_get_activity(self->store);
+    if (call->store_generation == gh_agent_activity_model_generation(activity))
+      gh_agent_activity_model_committed(activity, admission->event, NULL, changed, inserted);
+  } else if (self && self->accounts && self->session == call->session) {
+    self->counters.pending--;
+    g_hash_table_remove(self->pending_ids, call->job->wrap_id);
+    GhAgentActivityModel *activity = gh_conversation_store_get_activity(self->store);
+    if (!admission->event) {
+      /* An invalid private activity is not a rejected-wrap verdict. */
+      self->counters.skipped++;
+    } else if (!error && call->store_generation == gh_agent_activity_model_generation(activity)) {
+      Endpoint *endpoint = g_hash_table_lookup(self->endpoints, call->job->relay_url);
+      const gchar *post_eose = endpoint && endpoint->eose_ready && call->job->eose_epoch &&
+        call->job->eose_epoch == endpoint->eose_epoch ? endpoint->url : NULL;
+      self->counters.admitted++;
+      gh_agent_activity_model_committed(activity, admission->event, post_eose, changed, inserted);
+    } else {
+      self->counters.deferred++;
+      self->hold_checkpoint = TRUE;
+      Job *job = g_steal_pointer(&call->job);
+      g_hash_table_replace(self->deferred_ids, g_strdup(job->wrap_id), job);
+    }
+    pump(self);
+    maybe_advance_checkpoint(self);
+    emit_changed(self);
+  }
+  gh_agent_activity_event_free(admission->event);
+  unwrap_call_free(call);
+  g_free(admission);
 }
 
 static void
 admit_activity(GhDmInbox *self, const GhNip17Message *message, UnwrapCall *call)
 {
-  GhAgentActivityModel *activity = gh_conversation_store_get_activity(self->store);
-  g_autoptr(GhAgentActivityEvent) event = gh_agent_activity_dm_parse(message->rumor_json,
-    message->sender_pubkey, message->account_pubkey, NULL);
-  if (!event) {
-    /* An invalid activity payload is not a rejected wrap. In particular,
-     * it must never leave a plaintext rejected-wrap receipt. */
-    self->counters.skipped++;
+  ActivityAdmission *admission = g_new0(ActivityAdmission, 1);
+  admission->call = call;
+  admission->event = gh_agent_activity_dm_parse(message->rumor_json, message->sender_pubkey,
+                                                message->account_pubkey, NULL);
+  if (!admission->event) {
+    activity_written(FALSE, FALSE, NULL, admission);
     return;
   }
   if (message->expires_at > 0)
-    event->expires_at = (GhAgentActivityOptionalInt){ TRUE, message->expires_at };
-  Endpoint *endpoint = g_hash_table_lookup(self->endpoints, call->job->relay_url);
-  const gchar *post_eose = endpoint && endpoint->eose_ready &&
-    call->job->eose_epoch && call->job->eose_epoch == endpoint->eose_epoch ? endpoint->url : NULL;
-  if (gh_agent_activity_model_admit(activity, event, message->wrap_id, post_eose, NULL)) {
-    self->counters.admitted++;
-  } else {
-    self->counters.deferred++;
-    self->hold_checkpoint = TRUE;
-    Job *job = g_steal_pointer(&call->job);
-    g_hash_table_replace(self->deferred_ids, g_strdup(job->wrap_id), job);
-  }
+    admission->event->expires_at = (GhAgentActivityOptionalInt){ TRUE, message->expires_at };
+  gh_agent_activity_model_write(gh_conversation_store_get_activity(self->store), admission->event,
+                                 message->wrap_id, activity_written, admission);
 }
 
 static void
@@ -569,9 +803,34 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
       !gh_account_controller_can_call_signer(self->accounts)) {
     /* The signer went away (or was never ready) before this call: the wrap
      * stays pending, first in line, for when it can take calls again. */
-    g_queue_push_head(&self->queue, g_steal_pointer(&call->job));
+    GQueue *waiting = self->storage.check_seen ? &self->checked : &self->queue;
+    g_queue_push_head(waiting, g_steal_pointer(&call->job));
     unwrap_call_free(call);
     emit_changed(self);
+    g_object_unref(self);
+    return;
+  }
+  if (store_current && message && (message->kind == 1201 || message->kind == 1009)) {
+    admit_activity(self, message, call);
+    gh_nip17_message_free(message);
+    pump(self);
+    g_object_unref(self);
+    return;
+  }
+  if (store_current && message &&
+      message->kind != GH_NIP17_WELCOME_KIND &&
+      !((message->kind == 7 || message->kind == 5) && self->reaction_func)) {
+    admit(self, message, call);
+    gh_nip17_message_free(message);
+    pump(self);
+    g_object_unref(self);
+    return;
+  }
+  if (store_current && message && (message->kind == 7 || message->kind == 5) &&
+      self->reaction_submit &&
+      self->reaction_submit(self->reaction_data, message, reaction_can_publish, reaction_written, call)) {
+    gh_nip17_message_free(message);
+    pump(self);
     g_object_unref(self);
     return;
   }
@@ -579,8 +838,6 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
   g_hash_table_remove(self->pending_ids, call->job->wrap_id);
   if (!store_current) {
     self->hold_checkpoint = TRUE;
-  } else if (message && (message->kind == 1201 || message->kind == 1009)) {
-    admit_activity(self, message, call);
   } else if (message && message->kind == GH_NIP17_WELCOME_KIND) {
     welcome(self, message, g_steal_pointer(&call->job));
   } else if (message && (message->kind == 7 || message->kind == 5) && self->reaction_func) {
@@ -594,8 +851,6 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
       self->counters.deferred++;
       self->hold_checkpoint = TRUE;
     }
-  } else if (message) {
-    admit(self, message, call->job->relay_url);
   } else if (error->domain == GH_NIP17_INBOX_ERROR && gh_nip17_unwrap_is_agent_durable(result)) {
     self->counters.skipped++;
   } else if (error->domain == GH_NIP17_INBOX_ERROR ||
@@ -605,7 +860,7 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
      * verdict that cost an approval is recorded (the id is the verified
      * hash of the wrap the unwrap checked). */
     if (gh_nip17_unwrap_get_signer_calls(result) > 0)
-      record_rejected(self, call->job->wrap_id);
+      record_rejected(self, call);
   } else {
     /* Signer denial or failure: not recorded, so a later session offers it
      * again from a checkpoint held before it. Not asked again this session,
@@ -629,8 +884,9 @@ handle_wrap(GhDmInbox *self, const GhRelayUpdate *update, guint64 eose_epoch)
 {
   self->counters.received++;
   /* The id is the scope's verified one. Skip before any signer call. */
-  if (gh_conversation_store_has_wrap(self->store, update->event_id) ||
-      gh_conversation_store_has_rejected(self->store, update->event_id) ||
+  if ((!self->storage.check_seen &&
+       (gh_conversation_store_has_wrap(self->store, update->event_id) ||
+        gh_conversation_store_has_rejected(self->store, update->event_id))) ||
       g_hash_table_contains(self->pending_ids, update->event_id) ||
       g_hash_table_contains(self->deferred_ids, update->event_id)) {
     self->counters.skipped++;
@@ -1070,9 +1326,18 @@ drop_carry(GhDmInbox *self)
   g_clear_pointer(&self->carry_pubkey, g_free);
 }
 
-/* Keeps what the ending session still owed its account: queued wraps and
- * deferred ones (in flight ones die with the session; their relays deliver
- * them again). */
+static void
+carry_job(GhDmInbox *self, Job *job)
+{
+  if (self->carry.length < GH_DM_INBOX_QUEUE_LIMIT)
+    g_queue_push_tail(&self->carry, job);
+  else
+    job_free(job);
+}
+
+/* Preserve pre-signer work on a same-account session change, including
+ * outstanding storage lookups. Unwraps already sent to the signer are
+ * cancelled by teardown and can be replayed by their relays. */
 static void
 carry_jobs(GhDmInbox *self)
 {
@@ -1083,12 +1348,14 @@ carry_jobs(GhDmInbox *self)
     self->carry_pubkey = g_strdup(self->pubkey_hex);
   }
   Job *job;
-  while ((job = g_queue_pop_head(&self->queue))) {
-    if (self->carry.length < GH_DM_INBOX_QUEUE_LIMIT)
-      g_queue_push_tail(&self->carry, job);
-    else
-      job_free(job);
+  while ((job = g_queue_pop_head(&self->checked)))
+    carry_job(self, job);
+  for (GList *link = self->checking.head; link; link = link->next) {
+    UnwrapCall *call = link->data;
+    carry_job(self, g_steal_pointer(&call->job));
   }
+  while ((job = g_queue_pop_head(&self->queue)))
+    carry_job(self, job);
   GHashTableIter iter;
   gpointer key, value;
   g_hash_table_iter_init(&iter, self->deferred_ids);
@@ -1115,8 +1382,9 @@ requeue_carry(GhDmInbox *self)
   Job *job;
   while ((job = g_queue_pop_head(&self->carry))) {
     if (g_hash_table_contains(self->pending_ids, job->wrap_id) ||
-        gh_conversation_store_has_wrap(self->store, job->wrap_id) ||
-        gh_conversation_store_has_rejected(self->store, job->wrap_id) ||
+        (!self->storage.check_seen &&
+         (gh_conversation_store_has_wrap(self->store, job->wrap_id) ||
+          gh_conversation_store_has_rejected(self->store, job->wrap_id))) ||
         self->counters.pending >= GH_DM_INBOX_QUEUE_LIMIT) {
       job_free(job);
       continue;
@@ -1137,14 +1405,16 @@ static void
 teardown_session(GhDmInbox *self)
 {
   self->session++;
+  carry_jobs(self);
+  g_queue_clear(&self->checking);
   gh_agent_activity_model_end_eose(gh_conversation_store_get_activity(self->store), NULL);
   g_hash_table_remove_all(self->endpoints);
   if (self->cancellable) {
     g_cancellable_cancel(self->cancellable);
     g_clear_object(&self->cancellable);
   }
-  carry_jobs(self);
   g_queue_clear_full(&self->queue, job_free);
+  g_queue_clear_full(&self->checked, job_free);
   g_hash_table_remove_all(self->pending_ids);
   g_hash_table_remove_all(self->deferred_ids);
   self->counters.pending = 0;
@@ -1292,9 +1562,12 @@ withdraw_storage(GhDmInbox *self)
   if (!self->storage_granted)
     return;
   if (self->checkpoint > self->checkpoint_written)
-    checkpoint_write(self);
+    checkpoint_write(self, TRUE);
   teardown_session(self);
   self->storage_granted = FALSE;
+  self->storage_epoch++;
+  self->checkpoint_saving = FALSE;
+  self->storage = (GhDmInboxStorage){0};
   self->storage_data = NULL;
   self->checkpoint = 0;
   self->checkpoint_written = 0;
@@ -1823,5 +2096,7 @@ gh_dm_inbox_init(GhDmInbox *self)
   self->pending_ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
   self->deferred_ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, job_free);
   g_queue_init(&self->queue);
+  g_queue_init(&self->checked);
+  g_queue_init(&self->checking);
   g_queue_init(&self->carry);
 }

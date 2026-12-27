@@ -35,6 +35,7 @@ typedef struct {
   GPtrArray *legacy_paths;  /* captured on owner context; worker never dereferences self */
   GThread *owner_thread;
   GhStore *store;           /* the result until handed over */
+  gint64 inbox_checkpoint;
   gboolean corrupt;
 } OpenJob;
 
@@ -59,6 +60,7 @@ struct _GhAccountStore {
   GhAccountStoreState state;
   gchar *error;
   GhStore *store;
+  gint64 inbox_checkpoint;      /* last durable value, loaded before binding */
   GhStoreConversations *conversations;
   GObject *outbox;
 
@@ -196,15 +198,7 @@ static gint64
 inbox_load_checkpoint(gpointer data)
 {
   GhAccountStore *self = data;
-  g_autoptr(GError) error = NULL;
-  gint64 since = 0;
-  if (!self->store ||
-      !gh_store_get_cursor(self->store, GH_ACCOUNT_STORE_INBOX_CURSOR, "", &since, &error)) {
-    if (error)
-      g_message("Groundhog could not read the DM inbox checkpoint: %s", error->message);
-    return 0;
-  }
-  return since;
+  return self->inbox_checkpoint;
 }
 
 static gboolean
@@ -215,10 +209,140 @@ inbox_save_checkpoint(gpointer data, gint64 checkpoint, GError **error)
     g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_STATE, "The store is closed");
     return FALSE;
   }
-  return gh_store_set_cursor(self->store, GH_ACCOUNT_STORE_INBOX_CURSOR, "", checkpoint, error);
+  if (!gh_store_set_cursor(self->store, GH_ACCOUNT_STORE_INBOX_CURSOR, "", checkpoint, error))
+    return FALSE;
+  self->inbox_checkpoint = checkpoint;
+  return TRUE;
 }
 
-static const GhDmInboxStorage inbox_storage = { inbox_load_checkpoint, inbox_save_checkpoint };
+typedef struct {
+  gchar *id;
+  GCancellable *cancellable;
+  GhDmInboxSeenDone done;
+  gpointer data;
+  gboolean seen;
+} SeenLookup;
+
+static gboolean
+lookup_seen(GhStore *store, gpointer data, GError **error)
+{
+  SeenLookup *lookup = data;
+  return !g_cancellable_set_error_if_cancelled(lookup->cancellable, error) &&
+    gh_store_seen_contains(store, GH_STORE_SEEN_WRAP, lookup->id, &lookup->seen, error) &&
+    (lookup->seen || gh_store_seen_contains(store, GH_STORE_SEEN_REJECTED_WRAP,
+                                           lookup->id, &lookup->seen, error));
+}
+
+static void
+seen_looked_up(gpointer data, const GError *error)
+{
+  SeenLookup *lookup = data;
+  lookup->done(lookup->seen, error, lookup->data);
+}
+
+static void
+seen_lookup_free(gpointer data)
+{
+  SeenLookup *lookup = data;
+  g_free(lookup->id);
+  g_clear_object(&lookup->cancellable);
+  g_free(lookup);
+}
+
+static void
+inbox_check_seen(gpointer data, const gchar *id, GCancellable *cancellable,
+                 GhDmInboxSeenDone done, gpointer done_data)
+{
+  GhAccountStore *self = data;
+  SeenLookup *lookup = g_new0(SeenLookup, 1);
+  lookup->id = g_strdup(id);
+  lookup->cancellable = cancellable ? g_object_ref(cancellable) : NULL;
+  lookup->done = done;
+  lookup->data = done_data;
+  gh_store_submit_read(self->store, lookup_seen, seen_looked_up, lookup, seen_lookup_free);
+}
+
+typedef struct {
+  GWeakRef account_store;
+  GhStore *binding;
+  guint64 generation;
+  gchar *rejected_id;
+  gint64 checkpoint;
+  GhDmInboxWriteDone done;
+  gpointer data;
+} InboxWrite;
+
+static gboolean
+write_inbox_metadata(GhStore *store, gpointer data, GError **error)
+{
+  InboxWrite *write = data;
+  if (write->rejected_id)
+    return gh_store_seen_add(store, GH_STORE_SEEN_REJECTED_WRAP, write->rejected_id, error);
+  return gh_store_set_cursor(store, GH_ACCOUNT_STORE_INBOX_CURSOR, "", write->checkpoint, error);
+}
+
+static void
+inbox_write_done(gpointer data, const GError *error)
+{
+  InboxWrite *write = data;
+  g_autoptr(GhAccountStore) self = g_weak_ref_get(&write->account_store);
+  if (!error && !write->rejected_id && self && self->store == write->binding &&
+      self->generation == write->generation)
+    self->inbox_checkpoint = write->checkpoint;
+  write->done(error, write->data);
+}
+
+static void
+inbox_write_free(gpointer data)
+{
+  InboxWrite *write = data;
+  g_weak_ref_clear(&write->account_store);
+  g_free(write->rejected_id);
+  g_free(write);
+}
+
+static void
+submit_inbox_write(GhAccountStore *self, const gchar *rejected_id, gint64 checkpoint,
+                   GhDmInboxWriteDone done, gpointer data)
+{
+  InboxWrite *write = g_new0(InboxWrite, 1);
+  g_weak_ref_init(&write->account_store, self);
+  write->binding = self->store;
+  write->generation = self->generation;
+  write->rejected_id = g_strdup(rejected_id);
+  write->checkpoint = checkpoint;
+  write->done = done;
+  write->data = data;
+  gh_store_submit_metadata(self->store, write_inbox_metadata, inbox_write_done, write, inbox_write_free);
+}
+
+static void
+inbox_save_async(gpointer data, gint64 checkpoint, GhDmInboxWriteDone done, gpointer done_data)
+{
+  GhAccountStore *self = data;
+  gh_store_stage_retirement_cursor(self->store, GH_ACCOUNT_STORE_INBOX_CURSOR, checkpoint);
+  if (done)
+    submit_inbox_write(self, NULL, checkpoint, done, done_data);
+}
+
+static void
+inbox_reject_async(gpointer data, const gchar *id, GhDmInboxWriteDone done, gpointer done_data)
+{
+  submit_inbox_write(data, id, 0, done, done_data);
+}
+
+static const GhDmInboxStorage inbox_storage = {
+  .load_checkpoint = inbox_load_checkpoint,
+  .save_checkpoint = inbox_save_checkpoint,
+};
+
+static const GhDmInboxStorage inbox_worker_storage = {
+  .load_checkpoint = inbox_load_checkpoint,
+  .save_checkpoint = inbox_save_checkpoint,
+  .check_seen = inbox_check_seen,
+  .save_async = inbox_save_async,
+  .reject_async = inbox_reject_async,
+};
 
 /* ---- close ---------------------------------------------------------------- */
 
@@ -313,11 +437,12 @@ import_legacy(GhStoreConversations *conversations, GPtrArray *paths)
 /* ---- bind ------------------------------------------------------------------ */
 
 static void
-bind_store(GhAccountStore *self, GhStore *store, gboolean corrupt)
+bind_store(GhAccountStore *self, GhStore *store, gboolean corrupt, gint64 inbox_checkpoint)
 {
   g_autoptr(GError) error = NULL;
   gboolean ephemeral = gh_store_is_ephemeral(store);
   self->store = store;
+  self->inbox_checkpoint = inbox_checkpoint;
   self->conversations = gh_store_conversations_new(store);
   /* Social state binds before restoration/network startup, sharing the exact
    * policy which attach() installs with the persistence delegate. */
@@ -349,7 +474,8 @@ bind_store(GhAccountStore *self, GhStore *store, gboolean corrupt)
     }
   }
   if (!corrupt && self->inbox &&
-      !gh_dm_inbox_set_storage(self->inbox, self->generation, &inbox_storage, self))
+      !gh_dm_inbox_set_storage(self->inbox, self->generation,
+        gh_store_has_worker(store) ? &inbox_worker_storage : &inbox_storage, self))
     g_message("Groundhog did not start the DM inbox: the account changed meanwhile");
   if (corrupt)
     set_state(self, GH_ACCOUNT_STORE_CORRUPT,
@@ -405,7 +531,9 @@ open_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancellab
                                         GH_STORE_OPEN_ALLOW_CORRUPT, &error);
     job->corrupt = job->store != NULL;
   }
-  /* The key leaves memory as soon as the store is keyed. */
+  if (job->store && !job->corrupt && !gh_store_enable_worker(job->store, job->key, &error))
+    g_clear_pointer(&job->store, gh_store_close);
+  /* The key leaves memory as soon as both connections are keyed. */
   g_clear_pointer(&job->key, g_bytes_unref);
   if (job->store && !job->corrupt) {
     /* Exclusive ownership from open through migration, then a single handoff
@@ -415,6 +543,12 @@ open_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancellab
     g_autoptr(GhStoreConversations) conversations = gh_store_conversations_new(job->store);
     import_legacy(conversations, job->legacy_paths);
     gh_store_conversations_close(conversations);
+    g_autoptr(GError) cursor_error = NULL;
+    if (!gh_store_get_cursor(job->store, GH_ACCOUNT_STORE_INBOX_CURSOR, "",
+                             &job->inbox_checkpoint, &cursor_error)) {
+      job->inbox_checkpoint = 0;
+      g_message("Groundhog could not read the DM inbox checkpoint: %s", cursor_error->message);
+    }
   }
   /* Before the result reaches the owner, who may then exit (nostrc-vpha). */
   gh_store_thread_release_crypto();
@@ -444,7 +578,7 @@ on_opened(GObject *source, GAsyncResult *result, gpointer data)
   if (!ok)
     open_failed(self, error);
   else
-    bind_store(self, store, job->corrupt);
+    bind_store(self, store, job->corrupt, job->inbox_checkpoint);
   finish_op(self);
 }
 
@@ -758,15 +892,8 @@ gh_account_store_notifier_last_seen(gpointer data, const gchar *account)
 {
   GhAccountStore *account_store = GH_ACCOUNT_STORE(data);
   GhStore *store = gh_account_store_get_store(account_store);
-  gint64 since = 0;
-  g_autoptr(GError) error = NULL;
-  if (!store || g_strcmp0(gh_store_get_account_pubkey(store), account) != 0)
-    return 0;
-  if (!gh_store_get_cursor(store, GH_ACCOUNT_STORE_INBOX_CURSOR, "", &since, &error)) {
-    g_message("Groundhog could not read when messages were last received: %s", error->message);
-    return 0;
-  }
-  return since;
+  return store && g_strcmp0(gh_store_get_account_pubkey(store), account) == 0
+    ? account_store->inbox_checkpoint : 0;
 }
 
 GhStoreConversations *
@@ -883,7 +1010,7 @@ gh_account_store_continue_without_saving(GhAccountStore *self, GError **error)
   GhStore *store = gh_store_open_ephemeral(self->account, self->clock, error);
   if (!store)
     return FALSE;
-  bind_store(self, store, FALSE);
+  bind_store(self, store, FALSE, 0);
   return TRUE;
 }
 

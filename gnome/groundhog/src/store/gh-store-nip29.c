@@ -654,19 +654,15 @@ fail:
 
 /* T-admit of one group event (see the header). */
 static gboolean
-delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
-               GhMessageDisposition disposition, const GhMessagePolicyClassifier *classifier,
-               GhConversationCommit *commit, GError **error)
+persist_admission(GhStore *store, GhMessage *message, const gchar *wrap_id,
+                  GhMessageDisposition disposition, const GhMessagePolicyClassifier *classifier,
+                  GhConversationCommit *commit, GError **error)
 {
-  GhStoreNip29 *self = data;
   /* The event is its own carrier: wrap_id only tells a relay's delivery
    * from the local echo. */
-  if (!check_open(self, error))
-    return FALSE;
   if (!gh_message_is_nip29(message) ||
-      g_strcmp0(gh_message_get_account(message), self->account) != 0)
+      g_strcmp0(gh_message_get_account(message), gh_store_get_account_pubkey(store)) != 0)
     return invalid(error, "Not a group message of this account");
-  GhStore *store = self->store;
   const gboolean own = gh_message_is_self(message);
   const gchar *room_id = gh_message_get_room_id(message);
   GhStoreAdmitResult result = GH_STORE_ADMIT_DUPLICATE;
@@ -759,6 +755,69 @@ fail:
 }
 
 static gboolean
+delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
+               GhMessageDisposition disposition, const GhMessagePolicyClassifier *classifier,
+               GhConversationCommit *commit, GError **error)
+{
+  GhStoreNip29 *self = data;
+  return check_open(self, error) &&
+    persist_admission(self->store, message, wrap_id, disposition, classifier, commit, error);
+}
+
+typedef struct {
+  GhConversationAdmission *admission;
+  GhStoreNip29 *delegate; /* owner context only */
+  sqlite3_int64 changes;
+} GroupAdmission;
+
+static gboolean
+run_admission(GhStore *store, gpointer data, GError **error)
+{
+  GhConversationAdmission *a = ((GroupAdmission *)data)->admission;
+  if (g_cancellable_set_error_if_cancelled(a->cancellable, error))
+    return FALSE;
+  return persist_admission(store, a->message, a->wrap_id, a->disposition, a->classifier,
+                           &a->commit, error);
+}
+
+static void
+finish_admission(gpointer data, const GError *error)
+{
+  GroupAdmission *job = data;
+  GhConversationAdmission *a = job->admission;
+  GhStore *store = job->delegate->store;
+  g_autoptr(GError) validation = NULL;
+  if (!error && check_open(job->delegate, &validation) && !a->commit.hidden &&
+      job->changes != sqlite3_total_changes64(gh_store_get_db(store)))
+    gh_store_revalidate_admission(store, GH_STORE_BACKEND_NIP29,
+      gh_message_get_room_id(a->message), gh_message_get_rumor_id(a->message),
+      a->commit.seq, &a->commit.hidden, &a->commit.unread, &validation);
+  gh_conversation_admission_done(a, error ? error : validation);
+}
+
+static void
+free_admission(gpointer data)
+{
+  GroupAdmission *job = data;
+  gh_conversation_admission_free(job->admission);
+  g_object_unref(job->delegate);
+  g_free(job);
+}
+
+static gboolean
+submit_admission(gpointer data, GhConversationAdmission *admission)
+{
+  GhStoreNip29 *self = data;
+  if (!gh_store_has_worker(self->store))
+    return FALSE;
+  GroupAdmission *job = g_new(GroupAdmission, 1);
+  *job = (GroupAdmission){ admission, g_object_ref(self),
+    sqlite3_total_changes64(gh_store_get_db(self->store)) };
+  gh_store_submit(self->store, run_admission, finish_admission, job, free_admission);
+  return TRUE;
+}
+
+static gboolean
 delegate_mark_read(gpointer data, GhConversation *conversation, GhMessage *last_read,
                    GError **error)
 {
@@ -805,6 +864,7 @@ static const GhConversationDelegate group_delegate = {
   .has_wrap = delegate_has_wrap,
   .has_rumor = delegate_has_rumor,
   .admit = delegate_admit,
+  .submit_admission = submit_admission,
   .mark_read = delegate_mark_read,
   .reset_latest = delegate_reset_latest,
   .reload = delegate_reload,

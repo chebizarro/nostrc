@@ -150,6 +150,8 @@ typedef struct {
   FakeMonitor *network;
   GhNip29Service *service;
   GhReactionStore *reaction_store; /* optional test-bound reaction sink */
+  const GhRelayTransport *scope_transport;
+  gpointer scope_data;
 } Fixture;
 
 static GPtrArray *
@@ -173,13 +175,19 @@ listed(gpointer data)
   return gh_account_controller_get_state(data) != GH_ACCOUNT_STATE_DISCOVERING;
 }
 
-static GhStore *
-store_open(const gchar *data_dir, GhClock *clock)
+static GBytes *
+fixture_key(void)
 {
   guint8 key[GH_STORE_KEY_SIZE];
   for (guint i = 0; i < sizeof key; i++)
     key[i] = (guint8)(0x29 ^ i);
-  g_autoptr(GBytes) bytes = g_bytes_new(key, sizeof key);
+  return g_bytes_new(key, sizeof key);
+}
+
+static GhStore *
+store_open(const gchar *data_dir, GhClock *clock)
+{
+  g_autoptr(GBytes) bytes = fixture_key();
   GhStoreConfig config = { data_dir, hex_alice, NULL, NULL, clock };
   g_autoptr(GError) error = NULL;
   GhStore *store = gh_store_open_with_key(&config, bytes, STORE_ID, GH_STORE_OPEN_CREATE, &error);
@@ -196,6 +204,8 @@ service_up(Fixture *f)
     .accounts = f->accounts,
     .conversations = f->model,
     .network = G_NETWORK_MONITOR(f->network),
+    .scope_transport = f->scope_transport,
+    .scope_transport_data = f->scope_data,
     .publish_deadline = 10,
     .settings = f->settings,
     .reactions = f->reaction_store,
@@ -1593,6 +1603,134 @@ test_cursor_waits_for_eose(void)
   nip29_relay_clear(&relay);
 }
 
+typedef struct {
+  GhRelayScope *scope;
+  gint64 since;
+} WorkerScope;
+
+static gpointer
+worker_scope_open(GhRelayScope *scope, const gchar *url, const NostrFilters *filters,
+                  gpointer data, GError **error)
+{
+  (void)url;
+  (void)error;
+  WorkerScope *tap = data;
+  g_clear_pointer(&tap->scope, gh_relay_scope_unref);
+  tap->scope = gh_relay_scope_ref(scope);
+  tap->since = 0;
+  for (size_t i = 0; i < filters->count; i++)
+    tap->since = MAX(tap->since, nostr_filter_get_since_i64(&filters->filters[i]));
+  return tap;
+}
+
+static void
+worker_scope_close(gpointer handle, gpointer data)
+{
+  g_assert_true(handle == data);
+}
+
+static void
+count_worker_message(GhConversationStore *model, GhConversation *room, GhMessage *message,
+                     gpointer data)
+{
+  (void)model;
+  (void)room;
+  (void)message;
+  (*(guint *)data)++;
+}
+
+static gint64
+stored_group_cursor(GhStore *store)
+{
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GPtrArray) groups = gh_store_nip29_list_groups(store, &error);
+  g_assert_no_error(error);
+  g_assert_cmpuint(groups->len, ==, 1);
+  GhStoreNip29Group *group = g_ptr_array_index(groups, 0);
+  json_t *record = json_loads(group->state_json, 0, NULL);
+  g_assert_nonnull(record);
+  json_t *cursor = json_object_get(record, "cursor");
+  g_assert_true(json_is_integer(cursor));
+  gint64 result = json_integer_value(cursor);
+  json_decref(record);
+  return result;
+}
+
+static void
+test_live_worker(gconstpointer data)
+{
+  gboolean fail_write = GPOINTER_TO_INT(data);
+  Fixture f;
+  fixture_up(&f);
+  Nip29Relay relay;
+  nip29_relay_init(&relay);
+  Nip29TestGroup *group = nip29_add_group(&relay, "pizza", "Pizza Lovers");
+  nip29_set_member(&relay, group, hex_bob, NULL);
+  g_autoptr(GhNip29Room) room = join(&f, &relay, "pizza", NULL);
+  wait_join(room, GH_NIP29_JOIN_MEMBER);
+  wait_read(room, GH_NIP29_READ_LIVE);
+  g_clear_object(&room);
+  service_down(&f);
+  g_autoptr(GBytes) key = fixture_key();
+  g_assert_true(gh_store_enable_worker(f.store, key, NULL));
+  static const GhRelayTransport transport = { worker_scope_open, worker_scope_close };
+  WorkerScope tap = { 0 };
+  f.scope_transport = &transport;
+  f.scope_data = &tap;
+  service_up(&f);
+  room = gh_nip29_service_lookup(f.service, relay.url, "pizza");
+  g_assert_nonnull(room);
+  g_assert_nonnull(tap.scope);
+  gh_relay_scope_eose(tap.scope, relay.url);
+  wait_read(room, GH_NIP29_READ_LIVE);
+  drain();
+  gint64 baseline = stored_group_cursor(f.store);
+  guint published = 0;
+  g_signal_connect(f.model, "message-added", G_CALLBACK(count_worker_message), &published);
+
+  if (fail_write) {
+    g_assert_true(gh_store_exec(f.store, "CREATE TRIGGER fail_live_insert BEFORE INSERT ON messages "
+      "BEGIN SELECT RAISE(ABORT, 'test live admission failure'); END", NULL));
+    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*could not store a group message*");
+  }
+  gint64 at = nip29_now(&relay);
+  NostrEvent *post = nip29_member_event(gh_test_secret[KEY_BOB], 9, at, "pizza", "worker message");
+  g_autofree gchar *id = g_strdup(nip29_event_id(post));
+  NostrEvent *remove = nip29_relay_sign(&relay, NOSTR_KIND_SIMPLE_GROUP_DELETE_EVENT,
+    nostr_tags_new(2, nostr_tag_new("h", "pizza", NULL), nostr_tag_new("e", id, NULL)), NULL);
+  g_autofree gchar *post_json = nostr_event_serialize_compact(post);
+  g_autofree gchar *remove_json = nostr_event_serialize_compact(remove);
+  nostr_event_free(post);
+  nostr_event_free(remove);
+
+  /* Hold the SQLite writer while dispatching the ordered frames directly
+   * through the scope. Neither publication nor the later notices can settle. */
+  g_assert_true(gh_store_begin(f.store, NULL));
+  gh_relay_scope_event(tap.scope, relay.url, post_json);
+  gh_relay_scope_event(tap.scope, relay.url, remove_json);
+  gh_relay_scope_notice(tap.scope, relay.url, GH_RELAY_NOTICE_DISCONNECTED, NULL, FALSE, NULL);
+  g_assert_cmpuint(published, ==, 0);
+  g_assert_cmpint(stored_group_cursor(f.store), ==, baseline);
+  g_assert_cmpint(gh_nip29_room_get_read_state(room), ==, GH_NIP29_READ_LIVE);
+  gh_store_rollback(f.store);
+
+  wait_read(room, GH_NIP29_READ_DISCONNECTED);
+  if (fail_write)
+    g_test_assert_expected_messages();
+  g_assert_cmpuint(published, ==, fail_write ? 0 : 1);
+  g_assert_null(gh_conversation_store_lookup_message(f.model, id));
+  drain();
+  gint64 settled = fail_write ? baseline : at;
+  g_assert_cmpint(stored_group_cursor(f.store), ==, settled);
+  g_clear_object(&room);
+  service_down(&f);
+  service_up(&f);
+  g_assert_cmpint(tap.since, ==, settled ? settled - GH_NIP29_SERVICE_CURSOR_OVERLAP : 0);
+  fixture_down(&f);
+  gh_relay_scope_unref(tap.scope);
+  nip29_relay_clear(&relay);
+}
+
 /* A join queued while the signer waits survives a restart: the signer is
  * asked again (it was never signed) and the request then goes out. */
 static void
@@ -2619,6 +2757,10 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/nip29-service/onion-in-system-mode", test_onion_operation_in_system_mode);
   g_test_add_func("/groundhog/nip29-service/outbox-resumes", test_outbox_resumes_after_restart);
   g_test_add_func("/groundhog/nip29-service/cursor-waits-for-eose", test_cursor_waits_for_eose);
+  g_test_add_data_func("/groundhog/nip29-service/worker-moderation-order", GINT_TO_POINTER(FALSE),
+                       test_live_worker);
+  g_test_add_data_func("/groundhog/nip29-service/worker-cursor-rollback", GINT_TO_POINTER(TRUE),
+                       test_live_worker);
   g_test_add_func("/groundhog/nip29-service/first-read-history-paged-and-persisted",
                    test_first_read_history_paged_and_persisted);
   g_test_add_func("/groundhog/nip29-service/history-past-live-page-budget",

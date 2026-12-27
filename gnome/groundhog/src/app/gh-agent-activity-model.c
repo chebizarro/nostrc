@@ -431,6 +431,37 @@ gh_agent_activity_model_end_eose(GhAgentActivityModel *self, const gchar *relay)
     gh_agent_activity_model_invalidate(self, NULL);
 }
 
+void
+gh_agent_activity_model_write(GhAgentActivityModel *self, const GhAgentActivityEvent *event,
+                              const gchar *wrap_id, GhAgentActivityWriteDone done, gpointer data)
+{
+  g_autoptr(GError) error = NULL;
+  gboolean changed = FALSE, inserted = FALSE;
+  if (!self->storage || self->updating) {
+    g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED,
+                        "Private agent activity storage is not ready");
+  } else if (self->storage->submit && self->storage->submit(self->data, event, wrap_id, done, data)) {
+    return;
+  } else if (!self->storage->admit(self->data, event, wrap_id, &changed, &inserted, &error) &&
+             !error) {
+    g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                        "Private agent activity could not be stored");
+  }
+  done(changed, inserted, error, data);
+}
+
+void
+gh_agent_activity_model_committed(GhAgentActivityModel *self, const GhAgentActivityEvent *event,
+                                  const gchar *post_eose_relay, gboolean changed, gboolean inserted)
+{
+  if (inserted && post_eose_relay &&
+      (event->type == GH_AGENT_ACTIVITY_TURN || event->type == GH_AGENT_ACTIVITY_TOOL) &&
+      !gh_agent_activity_state_is_terminal(event->state))
+    g_hash_table_insert(self->post_eose_ids, g_strdup(event->event_id), g_strdup(post_eose_relay));
+  if (changed)
+    invalidate(self, event->room_key, event);
+}
+
 gboolean
 gh_agent_activity_model_admit(GhAgentActivityModel *self, const GhAgentActivityEvent *event,
                               const gchar *wrap_id, const gchar *post_eose_relay, GError **error)
@@ -443,11 +474,6 @@ gh_agent_activity_model_admit(GhAgentActivityModel *self, const GhAgentActivityE
   }
   if (!self->storage->admit(self->data, event, wrap_id, &changed, &inserted, error))
     return FALSE;
-  if (inserted && post_eose_relay &&
-      (event->type == GH_AGENT_ACTIVITY_TURN || event->type == GH_AGENT_ACTIVITY_TOOL) &&
-      !gh_agent_activity_state_is_terminal(event->state))
-    g_hash_table_insert(self->post_eose_ids, g_strdup(event->event_id), g_strdup(post_eose_relay));
-  if (changed)
-    invalidate(self, event->room_key, event);
+  gh_agent_activity_model_committed(self, event, post_eose_relay, changed, inserted);
   return TRUE;
 }

@@ -153,6 +153,24 @@ GhConversation *gh_conversation_store_restore(GhConversationStore *self,
 gboolean gh_conversation_store_remove(GhConversationStore *self, const gchar *room_id);
 void gh_conversation_store_restore_empty(GhConversationStore *self, GhConversation *conversation);
 
+/* A detached admission payload; the worker never accesses the model. */
+struct _GhConversationAdmission {
+  GWeakRef model;
+  guint64 generation;
+  GhMessage *message;
+  gchar *wrap_id;
+  GhMessageDisposition disposition;
+  GhMessagePolicyClassifier *classifier;
+  GCancellable *cancellable;
+  GhConversationCommit commit;
+  gboolean (*can_publish)(gpointer data);
+  GhConversationAdmissionDone done;
+  gpointer data;
+  GDestroyNotify destroy;
+};
+void gh_conversation_admission_done(gpointer data, const GError *error);
+void gh_conversation_admission_free(gpointer data);
+
 /* ---- Group rooms: NIP-29 (G20a) and MLS (nostrc-qp24.13) ---------------------
  * The main delegate (gh_conversation_store_set_account()) persists NIP-17
  * rooms. Group messages (gh_message_is_nip29(), gh_message_is_mls()) never
