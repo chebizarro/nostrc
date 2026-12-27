@@ -61,7 +61,7 @@ root_dir(const gchar *name)
 /* A JPEG of about size bytes (APP0, an APP1 with a GPS text, a 4x3 frame and
  * entropy data without markers): one Groundhog strips and may preview. */
 static GBytes *
-make_jpeg(gsize size, guint32 seed)
+make_jpeg_with_size(gsize size, guint32 seed, guint width, guint height)
 {
   GByteArray *out = g_byte_array_new();
   static const guint8 head[] = { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x07, 'J', 'F', 'I', 'F', 0x00 };
@@ -70,8 +70,8 @@ make_jpeg(gsize size, guint32 seed)
   guint8 app1[4] = { 0xFF, 0xE1, 0x00, (guint8)(sizeof exif - 1 + 2) };
   g_byte_array_append(out, app1, 4);
   g_byte_array_append(out, (const guint8 *)exif, sizeof exif - 1);
-  static const guint8 sof[] = { 0xFF, 0xC0, 0x00, 0x0B, 8, 0x00, 0x03, 0x00, 0x04, 1, 1, 0x11,
-                                0 };
+  const guint8 sof[] = { 0xFF, 0xC0, 0x00, 0x0B, 8, height >> 8, height & 255,
+                         width >> 8, width & 255, 1, 1, 0x11, 0 };
   g_byte_array_append(out, sof, sizeof sof);
   static const guint8 sos[] = { 0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 63, 0 };
   g_byte_array_append(out, sos, sizeof sos);
@@ -85,6 +85,12 @@ make_jpeg(gsize size, guint32 seed)
   static const guint8 eoi[] = { 0xFF, 0xD9 };
   g_byte_array_append(out, eoi, 2);
   return g_byte_array_free_to_bytes(out);
+}
+
+static GBytes *
+make_jpeg(gsize size, guint32 seed)
+{
+  return make_jpeg_with_size(size, seed, 4, 3);
 }
 
 /* ---- the account signer (AT-6) ----------------------------------------------------- */
@@ -856,11 +862,11 @@ test_held_bound(void)
   Account bob = { .account = g_strdup(bob_pubkey) };
   GhStore *store = account_open(&bob);
   gh_attachments_set_store(f.attachments, store);
-  gh_attachments_set_held_max(f.attachments, 100 * 1024);
+  gh_attachments_set_held_max(f.attachments, 750 * 1024);
   GhAttachmentTransfer *transfers[3];
   GhMessage *messages[3];
   for (guint i = 0; i < 3; i++) {
-    g_autoptr(GBytes) jpeg = make_jpeg(40 * 1024, 10 + i);
+    g_autoptr(GBytes) jpeg = make_jpeg_with_size(40 * 1024, 10 + i, 4096, 4096);
     Upload u = { 0 };
     upload(&f, jpeg, &u);
     g_assert_no_error(u.error);
@@ -872,7 +878,8 @@ test_held_bound(void)
                     GH_ATTACHMENT_STATE_READY);
     upload_clear(&u);
   }
-  /* 3 x 40 KiB > 100 KiB: the first went, the two newer stay. */
+  /* Each reservation is ~346 KiB (40 KiB + a 280x280 thumbnail):
+   * two fit; three do not. Charging full decoded pixels would keep only one. */
   g_assert_cmpint(gh_attachment_transfer_get_state(transfers[0]), ==, GH_ATTACHMENT_STATE_IDLE);
   g_assert_cmpint(gh_attachment_transfer_get_state(transfers[1]), ==, GH_ATTACHMENT_STATE_READY);
   g_assert_cmpint(gh_attachment_transfer_get_state(transfers[2]), ==, GH_ATTACHMENT_STATE_READY);

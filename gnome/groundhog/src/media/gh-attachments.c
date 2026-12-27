@@ -363,6 +363,8 @@ ready(GhAttachments *self, Entry *entry, GBytes *plaintext, gboolean from_cache)
 {
   guint width = 0, height = 0;
   gboolean previewable = gh_attachment_check_preview(plaintext, NULL, &width, &height, NULL);
+  if (previewable)
+    gh_attachment_thumbnail_size(&width, &height);
   entry->cost = g_bytes_get_size(plaintext) + (previewable ? (guint64)width * height * 4 : 0);
   entry->ready_seq = ++self->ready_seq;
   gh_attachment_transfer_succeed(entry->transfer, plaintext, previewable, from_cache);

@@ -31,7 +31,7 @@ G_BEGIN_DECLS
  * plain words (gh_attachments_describe_error()): damaged, too large, not on
  * a public server, no longer there, the server unreachable, Tor unreachable.
  * Decrypted files held in memory for the cards are bounded: beyond
- * GH_ATTACHMENTS_HELD_MAX bytes (the plaintext, and for a photo the 4 bytes
+ * GH_ATTACHMENTS_HELD_MAX bytes (the plaintext, and for a photo thumbnail the 4 bytes
  * per pixel a card decodes it to) the least recently finished READY
  * transfers are let go (IDLE again, their decoded photo with them; Download
  * then finds them in the encrypted cache). The newest is always kept.

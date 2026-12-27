@@ -42,6 +42,18 @@ G_BEGIN_DECLS
  */
 
 #define GH_ATTACHMENT_PREVIEW_MAX_DIMENSION 8192
+#define GH_ATTACHMENT_THUMBNAIL_MAX_DIMENSION 280
+
+/* The inline texture and its retention budget use the same aspect-fit size. */
+static inline void
+gh_attachment_thumbnail_size(guint *width, guint *height)
+{
+  guint longest = MAX(*width, *height);
+  if (longest > GH_ATTACHMENT_THUMBNAIL_MAX_DIMENSION) {
+    *width = MAX(1u, *width * GH_ATTACHMENT_THUMBNAIL_MAX_DIMENSION / longest);
+    *height = MAX(1u, *height * GH_ATTACHMENT_THUMBNAIL_MAX_DIMENSION / longest);
+  }
+}
 
 typedef enum {
   GH_ATTACHMENT_ERROR_EMPTY = 1,          /* nothing to send */

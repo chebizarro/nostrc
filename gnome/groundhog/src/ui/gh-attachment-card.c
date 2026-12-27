@@ -1,4 +1,5 @@
 #include "gh-attachment-card.h"
+#include "gh-attachment.h"
 #include "gh-message-row.h"
 #ifdef GROUNDHOG_HAVE_INLINE_AUDIO
 #include "gh-voice-bubble.h"
@@ -14,7 +15,6 @@
 #define UNDECODABLE_DATA "groundhog-attachment-undecodable"
 
 /* The inline photo's largest size (charter §7.6: bubbles are capped). */
-#define PREVIEW_MAX 280
 #define PREVIEW_MAX_COMPACT 200
 /* GH_ATTACHMENT_PREVIEW_MAX_DIMENSION (gh-attachment.h, AT-4), for GIFs. */
 #define ANIMATION_MAX_DIMENSION 8192
@@ -359,7 +359,32 @@ animated_preview(GhAttachmentTransfer *transfer)
   return animation; /* the transfer holds it */
 }
 
-/* The photo, decoded once per transfer, and only after the decode guard. */
+/* The decode guard has already approved these bytes. The full texture is
+ * temporary; the CPU renderer gives the transfer an independent thumbnail. */
+static GdkTexture *
+photo_thumbnail(GBytes *bytes, GError **error)
+{
+  g_autoptr(GdkTexture) full = gdk_texture_new_from_bytes(bytes, error);
+  if (!full)
+    return NULL;
+  guint width = gdk_texture_get_width(full);
+  guint height = gdk_texture_get_height(full);
+  gh_attachment_thumbnail_size(&width, &height);
+  if (width == (guint)gdk_texture_get_width(full) &&
+      height == (guint)gdk_texture_get_height(full))
+    return g_steal_pointer(&full);
+
+  g_autoptr(GskRenderer) renderer = gsk_cairo_renderer_new();
+  if (!gsk_renderer_realize(renderer, NULL, error))
+    return NULL;
+  graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, width, height);
+  g_autoptr(GskRenderNode) node = gsk_texture_node_new(full, &bounds);
+  GdkTexture *thumbnail = gsk_renderer_render_texture(renderer, node, &bounds);
+  gsk_renderer_unrealize(renderer);
+  return thumbnail;
+}
+
+/* The thumbnail, made once per transfer and only after the decode guard. */
 static gboolean
 update_preview(GhAttachmentCard *self)
 {
@@ -381,7 +406,7 @@ update_preview(GhAttachmentCard *self)
     g_autoptr(GError) error = NULL;
     g_autoptr(GdkTexture) texture =
       g_object_get_data(G_OBJECT(transfer), UNDECODABLE_DATA) != plaintext
-        ? gdk_texture_new_from_bytes(plaintext, &error)
+        ? photo_thumbnail(plaintext, &error)
         : NULL;
     if (!texture) {
       if (error) {
@@ -400,7 +425,7 @@ update_preview(GhAttachmentCard *self)
   GdkPaintable *paintable = GDK_PAINTABLE(preview);
   gint width = MAX(gdk_paintable_get_intrinsic_width(paintable), 1);
   gint height = MAX(gdk_paintable_get_intrinsic_height(paintable), 1);
-  gint max = self->compact ? PREVIEW_MAX_COMPACT : PREVIEW_MAX;
+  gint max = self->compact ? PREVIEW_MAX_COMPACT : GH_ATTACHMENT_THUMBNAIL_MAX_DIMENSION;
   gdouble scale = MIN(1.0, MIN((gdouble)max / width, (gdouble)max / height));
   gtk_widget_set_size_request(GTK_WIDGET(self->preview), MAX((gint)(width * scale), 1),
                               MAX((gint)(height * scale), 1));
@@ -423,14 +448,36 @@ is_video(const gchar *mime)
 
 /* What the viewer shows for transfer: its decoded photo or animation, or a
  * video played from the decrypted bytes in memory (new reference), or NULL. */
+/* Opening a gallery must not expand all bounded thumbnails without limit.
+ * The selected image is always full size; other images share this budget. */
+#define GALLERY_EXTRA_PIXEL_BUDGET (64u * 1024 * 1024)
+
 static GdkPaintable *
-viewer_paintable(GhAttachmentTransfer *transfer, const gchar *mime)
+viewer_paintable(GhAttachmentTransfer *transfer, const gchar *mime, guint64 *budget)
 {
   if (!transfer || gh_attachment_transfer_get_state(transfer) != GH_ATTACHMENT_STATE_READY)
     return NULL;
   GObject *preview = gh_attachment_transfer_get_preview(transfer);
-  if (GDK_IS_PAINTABLE(preview))
+  if (GDK_IS_TEXTURE(preview)) {
+    GBytes *bytes = gh_attachment_transfer_get_plaintext(transfer);
+    guint width = 0, height = 0;
+    /* Only the explicitly opened viewer owns original-resolution pixels. */
+    if (bytes && gh_attachment_check_preview(bytes, NULL, &width, &height, NULL) &&
+        (width > GH_ATTACHMENT_THUMBNAIL_MAX_DIMENSION ||
+         height > GH_ATTACHMENT_THUMBNAIL_MAX_DIMENSION)) {
+      /* Allow for 16-bit RGBA (PNG). */
+      guint64 cost = (guint64)width * height * 8;
+      if (!budget || cost <= *budget) {
+        GdkTexture *full = gdk_texture_new_from_bytes(bytes, NULL);
+        if (full) {
+          if (budget)
+            *budget -= cost;
+          return GDK_PAINTABLE(full);
+        }
+      }
+    }
     return GDK_PAINTABLE(g_object_ref(preview));
+  }
   GnAnimatedImage *animation = animated_preview(transfer);
   if (animation)
     return GDK_PAINTABLE(g_object_ref(animation));
@@ -480,7 +527,7 @@ GtkWindow *
 gh_attachment_card_open_viewer(GhAttachmentCard *self)
 {
   g_return_val_if_fail(GH_IS_ATTACHMENT_CARD(self), NULL);
-  g_autoptr(GdkPaintable) shown = viewer_paintable(self->transfer, self->mime);
+  g_autoptr(GdkPaintable) shown = viewer_paintable(self->transfer, self->mime, NULL);
   if (!shown) {
     if (is_video(self->mime) && self->transfer &&
         gh_attachment_transfer_get_state(self->transfer) == GH_ATTACHMENT_STATE_READY)
@@ -494,6 +541,7 @@ gh_attachment_card_open_viewer(GhAttachmentCard *self)
   g_autoptr(GPtrArray) paintables = g_ptr_array_new_with_free_func(g_object_unref);
   GPtrArray *transfers = g_ptr_array_new_with_free_func(g_object_unref);
   guint current = 0;
+  guint64 extra_pixels = GALLERY_EXTRA_PIXEL_BUDGET;
   guint n = gh_message_get_n_attachments(self->message);
   g_autoptr(GhNip17File) file = gh_message_dup_file(self->message);
   if (file || n == 0)
@@ -510,7 +558,7 @@ gh_attachment_card_open_viewer(GhAttachmentCard *self)
       transfer = provider->vtable.lookup_at
         ? provider->vtable.lookup_at(self->message, i, provider->data)
         : NULL;
-      paintable = viewer_paintable(transfer, file_mime(self->message, i, file));
+      paintable = viewer_paintable(transfer, file_mime(self->message, i, file), &extra_pixels);
     }
     if (!paintable)
       continue;
