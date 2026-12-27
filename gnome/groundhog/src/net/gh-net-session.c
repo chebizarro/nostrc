@@ -78,8 +78,10 @@ relay_url_refusal(GhNetMode mode, const gchar *url, GIOErrorEnum *code)
 }
 
 const gchar *
-gh_net_relay_skip_reason(GhNetMode mode, const gchar *url)
+gh_net_relay_skip_reason(GhNetMode mode, gboolean tor_available, const gchar *url)
 {
+  if (mode == GH_NET_MODE_TOR && !tor_available)
+    return _("Relay skipped: Tor isn't available in this version");
   GIOErrorEnum code;
   return relay_url_refusal(mode, url, &code);
 }

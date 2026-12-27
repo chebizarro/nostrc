@@ -68,6 +68,7 @@ typedef struct {
   /* Whether this build creates encrypted groups (GH_FEATURE_ENCRYPTED_GROUPS),
    * so the 10-recipient limit may point to them. */
   gboolean encrypted_groups;
+  gboolean tor_available; /* the app has a Tor-capable relay transport */
   /* Nullable: creates a Marmot DM (2-member MLS group with empty name) for
    * pubkey (hex). On success, the result is a GhConversation (transfer full).
    * When NULL, the panel always creates NIP-17 rooms. When the async call

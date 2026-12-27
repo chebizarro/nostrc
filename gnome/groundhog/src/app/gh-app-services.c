@@ -3012,6 +3012,7 @@ gh_app_services_attach_window(GhAppServices *self, GhWindow *window)
     .conversations = self->conversations,
     .nip05 = self->nip05,
     .settings = self->settings,
+    .tor_available = GH_FEATURE_TOR,
     .encrypted_groups = GH_FEATURE_ENCRYPTED_GROUPS,
   };
 #if GROUNDHOG_HAVE_OUTBOX

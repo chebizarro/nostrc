@@ -72,7 +72,7 @@ gboolean gh_net_host_is_loopback(const gchar *host);
  * with a plain-language reason otherwise. */
 gboolean gh_net_relay_url_allowed(GhNetMode mode, const gchar *url, GError **error);
 /* Localized refusal for relay lists, or NULL when the URL is allowed. */
-const gchar *gh_net_relay_skip_reason(GhNetMode mode, const gchar *url);
+const gchar *gh_net_relay_skip_reason(GhNetMode mode, gboolean tor_available, const gchar *url);
 /* Effective mode for UI lists; settings fallback when no session is installed. */
 GhNetMode gh_net_relay_list_mode(GSettings *settings);
 

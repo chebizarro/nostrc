@@ -2,6 +2,8 @@
 #include "gh-preferences-dialog.h"
 #if GROUNDHOG_HAVE_NET_SESSION
 #include "gh-net-session.h"
+#else
+#include "gh-relay-guard.h"
 #endif
 #include "gh-hidden-page.h"
 #include "gh-qr-code.h"
@@ -776,13 +778,16 @@ static void
 relay_skip_note(GhPreferencesDialog *self, AdwActionRow *row, const gchar *url)
 {
 #if GROUNDHOG_HAVE_NET_SESSION
-  const gchar *reason = gh_net_relay_skip_reason(gh_net_relay_list_mode(self->settings), url);
-  adw_action_row_set_subtitle(row, reason ? reason : "");
+  const gchar *reason = gh_net_relay_skip_reason(gh_net_relay_list_mode(self->settings),
+    (self->features & GH_PREFERENCES_FEATURE_TOR) != 0, url);
 #else
-  (void)self;
-  (void)row;
-  (void)url;
+  g_autofree gchar *mode = self->settings ? g_settings_get_string(self->settings, "network-mode") : NULL;
+  const gchar *reason = gh_relay_guard_url_allowed(mode ? mode : "system", url, NULL) ? NULL
+    : !gh_relay_guard_mode_allowed(mode ? mode : "system")
+      ? _("Relay skipped: this network mode isn't available in this version")
+      : _("Relay skipped: .onion relays can only be reached through Tor");
 #endif
+  adw_action_row_set_subtitle(row, reason ? reason : "");
 }
 
 static GtkWidget *

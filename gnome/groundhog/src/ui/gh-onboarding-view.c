@@ -9,6 +9,8 @@
 #endif
 #if GROUNDHOG_HAVE_NET_SESSION
 #include "gh-net-session.h"
+#else
+#include "gh-relay-guard.h"
 #endif
 #include <glib/gi18n.h>
 #include <nostr-event.h>
@@ -850,11 +852,13 @@ relay_skip_reason(GhOnboardingView *self, const gchar *url)
 #if GROUNDHOG_HAVE_NET_SESSION
   GhNetMode mode = self->network ? gh_net_session_get_mode(self->network)
                                 : gh_net_relay_list_mode(self->config.settings);
-  return gh_net_relay_skip_reason(mode, url);
+  return gh_net_relay_skip_reason(mode, self->config.tor_available, url);
 #else
-  (void)self;
-  (void)url;
-  return NULL;
+  g_autofree gchar *mode = g_settings_get_string(self->config.settings, "network-mode");
+  return gh_relay_guard_url_allowed(mode, url, NULL) ? NULL
+    : !gh_relay_guard_mode_allowed(mode)
+      ? _("Relay skipped: this network mode isn't available in this version")
+      : _("Relay skipped: .onion relays can only be reached through Tor");
 #endif
 }
 

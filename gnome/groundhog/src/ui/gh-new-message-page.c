@@ -1162,7 +1162,8 @@ inbox_status_with_skipped(GhNewMessagePage *self, const GhInboxResult *inbox)
   guint allowed = 0;
   g_autoptr(GString) notes = g_string_new(NULL);
   for (guint i = 0; inbox->relays && inbox->relays[i]; i++) {
-    const gchar *reason = gh_net_relay_skip_reason(mode, inbox->relays[i]);
+    const gchar *reason = gh_net_relay_skip_reason(mode, self->config.tor_available,
+                                                  inbox->relays[i]);
     if (!reason) {
       allowed++;
       continue;
