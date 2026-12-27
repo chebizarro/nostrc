@@ -811,6 +811,7 @@ struct _GhConversationView {
   AdwBreakpointBin parent_instance;
   AdwBanner *banner;
   AdwBanner *visibility_banner;
+  AdwBanner *history_banner;
   GtkScrolledWindow *scroller;
   GtkListView *message_list;
   GtkWidget *loading_box;
@@ -1883,6 +1884,13 @@ leave_conversation_previews(GhConversationView *self)
 }
 
 static void
+sync_history_partial(GhConversationView *self)
+{
+  adw_banner_set_revealed(self->history_banner,
+    self->conversation && gh_conversation_get_history_partial(self->conversation));
+}
+
+static void
 sync_visibility(GhConversationView *self)
 {
   adw_banner_set_revealed(self->visibility_banner,
@@ -1963,6 +1971,7 @@ gh_conversation_view_set_conversation(GhConversationView *self, GhConversation *
   self->open_scroll = OPEN_NONE;
   g_set_object(&self->conversation, conversation);
   sync_visibility(self);
+  sync_history_partial(self);
   const gchar *account = conversation ? gh_conversation_get_account(conversation) : NULL;
   if (g_strcmp0(self->render_account, account) != 0) {
     render_cache_reset(self);
@@ -1979,6 +1988,8 @@ gh_conversation_view_set_conversation(GhConversationView *self, GhConversation *
   if (conversation) {
     gh_conversation_window_set_active(conversation, TRUE);
     g_signal_connect_object(conversation, "notify::visibility-updating", G_CALLBACK(sync_visibility),
+                            self, G_CONNECT_SWAPPED);
+    g_signal_connect_object(conversation, "notify::history-partial", G_CALLBACK(sync_history_partial),
                             self, G_CONNECT_SWAPPED);
     self->timeline = timeline_new(G_LIST_MODEL(conversation), is_multi_party(conversation),
                                   self->reactions);
@@ -3821,6 +3832,7 @@ gh_conversation_view_class_init(GhConversationViewClass *klass)
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, message_list);
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, loading_box);
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, visibility_banner);
+  gtk_widget_class_bind_template_child(widget_class, GhConversationView, history_banner);
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, jump_button);
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, jump_count);
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, locked_row);

@@ -148,6 +148,7 @@ struct _GhNip29Room {
   gboolean reaction_sync_failed;
   gboolean sync_failed;        /* an admission of this REQ failed, or its backfill came
                                 * back incomplete: the cursor stays */
+  gboolean catchup_partial;    /* a gap at or after the pinned live cursor */
   gboolean backfilled;         /* the group's first EOSE ever came */
   gint64 joined_at;            /* local time of the last join request: older is history */
   gint64 left_at;              /* local time of the last leave request */
@@ -532,6 +533,8 @@ room_record(GhNip29Room *room)
   json_builder_add_string_value(builder, room->history_state == HISTORY_COMPLETE ? "complete"
                                        : room->history_state == HISTORY_PARTIAL ? "partial"
                                                                                 : "incomplete");
+  json_builder_set_member_name(builder, "catchup_partial");
+  json_builder_add_boolean_value(builder, room->catchup_partial);
   json_builder_set_member_name(builder, "backfilled");
   json_builder_add_boolean_value(builder, room->backfilled);
   json_builder_set_member_name(builder, "joined_at");
@@ -612,7 +615,8 @@ history_refresh_availability(GhNip29Room *room)
       join_subscribed(room->join) && room->history_state == HISTORY_INCOMPLETE &&
       !room->history_scope && !room->history_idle);
     gh_conversation_set_history_partial(conversation,
-      join_subscribed(room->join) && room->history_state == HISTORY_PARTIAL);
+      join_subscribed(room->join) &&
+      (room->catchup_partial || room->history_state == HISTORY_PARTIAL));
   }
 }
 
@@ -2143,6 +2147,8 @@ on_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
        * cursor for as long as this REQ lives -- live messages included, or
        * the first one would move it past the unfetched stretch (review B1)
        * -- so the next REQ asks for that stretch again. */
+      if (!room->sync_failed || update->incomplete)
+        room->catchup_partial = update->incomplete;
       if (update->incomplete) {
         gh_diagnostics_record_default(GH_DIAGNOSTIC_COMPONENT_NIP29,
                                       GH_DIAGNOSTIC_EVENT_HISTORY_PARTIAL,
@@ -2609,6 +2615,7 @@ room_restore(GhNip29Service *self, const GhStoreNip29Group *stored)
     room->history_state = g_strcmp0(history_state, "complete") == 0 ? HISTORY_COMPLETE
                           : g_strcmp0(history_state, "partial") == 0 ? HISTORY_PARTIAL
                                                                     : HISTORY_INCOMPLETE;
+    room->catchup_partial = json_object_get_boolean_member_with_default(record, "catchup_partial", FALSE);
     room->backfilled = json_object_get_boolean_member_with_default(record, "backfilled", FALSE);
     room->joined_at = json_object_get_int_member_with_default(record, "joined_at", 0);
     JsonArray *timeline = json_object_has_member(record, "timeline")

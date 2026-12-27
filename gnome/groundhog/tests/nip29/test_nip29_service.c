@@ -1961,6 +1961,7 @@ test_incomplete_backfill_holds_cursor(void)
   wait_messages(f.model, room_id, 1 + 25);
   GhConversation *conversation = gh_conversation_store_lookup(f.model, room_id);
   guint stored = g_list_model_get_n_items(G_LIST_MODEL(conversation));
+  g_assert_true(gh_conversation_get_history_partial(conversation));
   g_assert_cmpuint(stored, <, 1 + 30);                 /* genuinely incomplete */
   live_post(&relay, KEY_BOB, "pizza", "live after the gap");
   wait_messages(f.model, room_id, stored + 1);

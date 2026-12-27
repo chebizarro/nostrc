@@ -37,6 +37,13 @@ template $GhConversationView: Adw.BreakpointBin {
       use-markup: false;
     }
 
+    [top]
+    Adw.Banner history_banner {
+      title: _("History may be incomplete");
+      revealed: false;
+      use-markup: false;
+    }
+
     content: Overlay {
       child: ScrolledWindow scroller {
         hscrollbar-policy: never;
