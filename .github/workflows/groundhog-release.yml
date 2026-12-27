@@ -376,7 +376,16 @@ jobs:
       - uses: cachix/install-nix-action@v31
       # A git checkout is a flake without its submodules unless asked.
       - run: nix build '.?submodules=1#groundhog' '.?submodules=1#grotto' --print-out-paths -L
-      - run: nix run '.?submodules=1#groundhog' -- --version
+      - name: Launch the packaged Groundhog
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth dbus-x11
+          groundhog="$(nix path-info '.?submodules=1#groundhog')/bin/groundhog"
+          state=$(mktemp -d)
+          trap 'rm -rf "$state"' EXIT
+          export XDG_CONFIG_HOME="$state/config" XDG_DATA_HOME="$state/data"
+          export XDG_CACHE_HOME="$state/cache" XDG_STATE_HOME="$state/state"
+          timeout --kill-after=5s 60s xvfb-run -a dbus-run-session -- "$groundhog" --smoke
 
   release-aggregate:
     name: Require validation and every Groundhog package
