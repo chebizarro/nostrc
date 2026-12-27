@@ -34,6 +34,7 @@ typedef struct {
    * is this relay's alone (a shared scope dedups across relays). */
   GhRelayScope *live;
   guint status;           /* ENDPOINT_* of the live REQ */
+  gboolean authenticated;  /* confirmed AUTH on the live connection only */
   gboolean eose_ready;
   guint64 eose_epoch;     /* incremented for each live catch-up boundary */
   gboolean answered;      /* sent EOSE or a backfill event */
@@ -920,6 +921,7 @@ on_live_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
     return;
   switch (update->notice) {
   case GH_RELAY_NOTICE_EVENT:
+    endpoint->authenticated = update->authenticated;
     endpoint->live_events++;
     if (update->backfill) {
       end_eose(endpoint);
@@ -931,6 +933,7 @@ on_live_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
       !update->stored ? endpoint->eose_epoch : 0);
     break;
   case GH_RELAY_NOTICE_EOSE:
+    endpoint->authenticated = update->authenticated;
     endpoint->status = ENDPOINT_EOSE;
     end_eose(endpoint);
     endpoint->eose_epoch++;
@@ -942,21 +945,25 @@ on_live_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
     schedule_settle(endpoint);
     break;
   case GH_RELAY_NOTICE_ERROR:
+    endpoint->authenticated = FALSE;
     end_eose(endpoint);
     /* A relay that already answered stays answered while it redials. */
     if (endpoint->status == ENDPOINT_PENDING)
       set_failed(endpoint, update->detail, FALSE);
     break;
   case GH_RELAY_NOTICE_CLOSED:
+    endpoint->authenticated = FALSE;
     end_eose(endpoint);
     /* With AUTH, the scope reports an "auth-required:" CLOSED only once
      * signing in was refused, failed, or the relay refused the retry. */
     set_failed(endpoint, update->detail, gh_relay_auth_is_required(update->detail));
     break;
   case GH_RELAY_NOTICE_AUTH_REFUSED:
+    endpoint->authenticated = FALSE;
     end_eose(endpoint);
     break;
   case GH_RELAY_NOTICE_DISCONNECTED:
+    endpoint->authenticated = FALSE;
     end_eose(endpoint);
     /* The REQ is re-issued on reconnect and must reach EOSE again. */
     endpoint->status = ENDPOINT_PENDING;
@@ -1607,6 +1614,14 @@ gh_dm_inbox_get_relays(GhDmInbox *self)
 {
   g_return_val_if_fail(GH_IS_DM_INBOX(self), NULL);
   return (const gchar *const *)self->urls;
+}
+
+gboolean
+gh_dm_inbox_relay_is_authenticated(GhDmInbox *self, const gchar *url)
+{
+  g_return_val_if_fail(GH_IS_DM_INBOX(self), FALSE);
+  Endpoint *endpoint = url && current(self) ? g_hash_table_lookup(self->endpoints, url) : NULL;
+  return endpoint && endpoint->authenticated;
 }
 
 GhDmInboxRelayState

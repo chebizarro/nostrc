@@ -1734,6 +1734,7 @@ test_auth_own_inbox(void)
   gh_test_spin_until(auth_sent, a);
   g_autofree gchar *id = verified_auth_id(a, 0, INBOX_A, "challenge-a");
   g_assert_cmpuint(a->resubscribes, ==, 0);
+  g_assert_false(gh_dm_inbox_relay_is_authenticated(f.inbox, INBOX_A));
   gh_relay_scope_notice(a->scope, INBOX_A, GH_RELAY_NOTICE_OK, id, TRUE, "");
   g_assert_cmpuint(a->resubscribes, ==, 1);
 
@@ -1746,6 +1747,9 @@ test_auth_own_inbox(void)
   gh_test_spin_until(live_and_settled, f.inbox);
   g_assert_cmpuint(counters(f.inbox).admitted, ==, 1);
   g_assert_cmpint(relay_state(f.inbox, INBOX_A, NULL), ==, GH_DM_INBOX_RELAY_LIVE);
+  g_assert_cmpint(relay_state(f.inbox, INBOX_B, NULL), ==, GH_DM_INBOX_RELAY_LIVE);
+  g_assert_true(gh_dm_inbox_relay_is_authenticated(f.inbox, INBOX_A));
+  g_assert_false(gh_dm_inbox_relay_is_authenticated(f.inbox, INBOX_B));
   g_assert_cmpuint(f.signer.calls, ==, 3); /* one AUTH, two decrypts */
 
   /* B, after a reconnect, wants AUTH too; the user declines. */
@@ -1773,6 +1777,7 @@ test_auth_own_inbox(void)
 
   /* A, approved before, may sign again after its reconnect. */
   gh_relay_scope_notice(a->scope, INBOX_A, GH_RELAY_NOTICE_DISCONNECTED, NULL, FALSE, NULL);
+  g_assert_false(gh_dm_inbox_relay_is_authenticated(f.inbox, INBOX_A));
   require_auth(a, "challenge-a2");
   AuthWait second = { a, 2 };
   gh_test_spin_until(auths_sent, &second);
