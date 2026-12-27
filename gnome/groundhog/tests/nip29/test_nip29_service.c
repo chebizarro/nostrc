@@ -738,7 +738,15 @@ test_join_open_group_and_chat(void)
   /* A chat message: listed at once, carries h and `previous`, and is
    * accepted by the group relay. */
   g_autoptr(GError) error = NULL;
+  g_autoptr(GPtrArray) stored = gh_store_nip29_list_groups(f.store, &error);
+  g_assert_no_error(error);
+  g_assert_cmpuint(stored->len, ==, 1);
+  gint64 stored_id = ((GhStoreNip29Group *)g_ptr_array_index(stored, 0))->conversation_id;
+  g_assert_true(gh_store_set_draft(f.store, stored_id, "hi all", &error));
   g_autoptr(GhNip29Op) op = gh_nip29_service_send(f.service, room, "hi all", &error);
+  g_autofree gchar *draft = NULL;
+  g_assert_true(gh_store_get_draft(f.store, stored_id, &draft, &error));
+  g_assert_null(draft); /* cleared at enqueue, not at relay acknowledgement */
   g_assert_no_error(error);
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
   wait_relay_ok(&f, op);

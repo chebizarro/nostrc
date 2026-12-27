@@ -5,6 +5,7 @@
 #include "gh-store-conversations.h"
 #include "gh-conversation-private.h"
 #include "gh-store-reactions.h"
+#include "gh-store-drafts.h"
 
 #include "crash-harness.h"
 
@@ -2354,6 +2355,32 @@ test_reaction_account_cap(void)
   fixture_clear(&f);
 }
 
+static void
+test_group_draft(void)
+{
+  Fixture f;
+  fixture_init(&f, ACCOUNT_A, 0);
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *room = gh_message_nip29_room_id("wss://groups.example.com", "pizza");
+  gint64 id = 0;
+  g_assert_true(gh_store_ensure_conversation(f.store, GH_STORE_BACKEND_NIP29, room,
+                                            GH_STORE_REQUEST_ACCEPTED, &id, &error));
+  g_assert_true(gh_store_conversations_set_draft(f.conversations, room, "group draft", &error));
+  fixture_restart(&f);
+  g_autofree gchar *draft = NULL;
+  g_assert_true(gh_store_conversations_get_draft(f.conversations, room, &draft, &error));
+  g_assert_cmpstr(draft, ==, "group draft");
+  g_assert_null(gh_store_drafts_get(f.store, room, &error));
+  g_assert_no_error(error);
+  g_assert_true(gh_store_conversations_set_draft(f.conversations, room, NULL, &error));
+  g_clear_pointer(&draft, g_free);
+  g_assert_true(gh_store_conversations_get_draft(f.conversations, room, &draft, &error));
+  g_assert_null(draft);
+  g_assert_null(gh_store_drafts_get(f.store, room, &error));
+  g_assert_no_error(error);
+  fixture_clear(&f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2390,6 +2417,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/store-conversations/st12/legacy-seen", test_st12_legacy_seen);
   g_test_add_func("/groundhog/store-conversations/rejected-namespace", test_rejected_namespace);
   g_test_add_func("/groundhog/store-conversations/account-isolation", test_account_isolation);
+  g_test_add_func("/groundhog/store-conversations/group-draft", test_group_draft);
   g_test_add_func("/groundhog/store-conversations/local-echo", test_local_echo_after_enqueue);
   g_test_add_func("/groundhog/store-conversations/closed", test_closed);
   g_test_add_func("/groundhog/store-conversations/canary-scan", test_canary_scan);

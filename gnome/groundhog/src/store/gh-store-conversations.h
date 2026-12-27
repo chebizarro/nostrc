@@ -92,9 +92,9 @@ gboolean gh_store_conversations_load_newer(GhStoreConversations *self,
 gboolean gh_store_conversations_reset_latest(GhStoreConversations *self,
                                              GhConversation *conversation, GError **error);
 
-/* The composer draft of a room (NULL: none). @room_id is a canonical NIP-17
- * room id of the account (gh_message_get_room_id()). Setting a draft for a
- * room that is not stored yet creates it, as accepted; NULL or "" clears. */
+/* The composer draft of an account-local NIP-17 or NIP-29 room (NULL: none).
+ * Setting a nonempty draft can create an accepted NIP-17 room; a relay group
+ * must already exist and its draft never syncs. NULL or "" clears. */
 gboolean gh_store_conversations_get_draft(GhStoreConversations *self, const gchar *room_id,
                                           gchar **out_draft, GError **error);
 gboolean gh_store_conversations_set_draft(GhStoreConversations *self, const gchar *room_id,

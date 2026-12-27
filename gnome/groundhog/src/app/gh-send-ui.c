@@ -407,14 +407,23 @@ on_draft_changed(GhComposer *composer, const gchar *text, gpointer data)
 }
 
 /* The shown conversation's draft, from the account's store. */
+static const gchar *
+sync_draft_room(GhSendUi *ui)
+{
+  return ui->shown && gh_conversation_get_backend(ui->shown) == GH_CONVERSATION_BACKEND_NIP17
+    ? ui->draft_room : NULL;
+}
+
 static void
 load_draft(GhSendUi *ui)
 {
   g_clear_object(&ui->drafts);
   g_clear_pointer(&ui->draft_room, g_free);
   g_clear_pointer(&ui->draft_saved, g_free);
-  GhStoreConversations *drafts = ui->shown && !delegated(ui, ui->shown)
-                                   ? gh_account_store_get_conversations(ui->store) : NULL;
+  GhConversationBackend backend = ui->shown ? gh_conversation_get_backend(ui->shown) : 0;
+  GhStoreConversations *drafts = (backend == GH_CONVERSATION_BACKEND_NIP17 ||
+                                  backend == GH_CONVERSATION_BACKEND_NIP29)
+    ? gh_account_store_get_conversations(ui->store) : NULL;
   if (drafts) {
     g_autoptr(GError) error = NULL;
     ui->drafts = g_object_ref(drafts);
@@ -484,7 +493,7 @@ on_view_conversation(GhComposer *composer)
   update_reason(ui);
   gh_composer_revalidate(ui->composer);
   if (ui->draft_hooks.shown)
-    ui->draft_hooks.shown(ui->draft_room, ui->draft_hooks_data);
+    ui->draft_hooks.shown(sync_draft_room(ui), ui->draft_hooks_data);
 }
 
 /* ---- why sending is unavailable ---------------------------------------------------- */
@@ -618,6 +627,7 @@ on_send(GhComposer *composer, const gchar *text, gpointer data)
                                                 "kept here."));
       return FALSE;
     }
+    g_clear_pointer(&ui->draft_saved, g_free);
     return TRUE;
   }
   g_auto(GStrv) recipients = recipients_of(ui, ui->shown);
@@ -980,7 +990,7 @@ gh_send_ui_set_draft_hooks(GhWindow *window, const GhSendUiDraftHooks *hooks, gp
   ui->draft_hooks = hooks ? *hooks : (GhSendUiDraftHooks) { 0 };
   ui->draft_hooks_data = hooks ? data : NULL;
   if (ui->draft_hooks.shown)
-    ui->draft_hooks.shown(ui->draft_room, ui->draft_hooks_data);
+    ui->draft_hooks.shown(sync_draft_room(ui), ui->draft_hooks_data);
 }
 
 void

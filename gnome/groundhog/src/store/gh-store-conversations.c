@@ -1103,6 +1103,26 @@ gh_store_conversations_reset_latest(GhStoreConversations *self, GhConversation *
 
 /* ---- Drafts and forget ---------------------------------------------------------------- */
 
+static gboolean
+lookup_group_draft_room(GhStore *store, const gchar *room_id, gboolean *found, gint64 *id,
+                       GError **error)
+{
+  sqlite3_stmt *stmt = prepare(store,
+    "SELECT id FROM conversations WHERE backend = ?2 AND backend_key = ?1", error);
+  if (!stmt)
+    return FALSE;
+  BIND(bind_text(stmt, 1, room_id));
+  BIND(sqlite3_bind_int(stmt, 2, GH_STORE_BACKEND_NIP29));
+  gboolean ok = step_row(store, stmt, found, "Looking up a group draft", error);
+  if (ok && *found)
+    *id = sqlite3_column_int64(stmt, 0);
+  sqlite3_finalize(stmt);
+  return ok;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
 gboolean
 gh_store_conversations_get_draft(GhStoreConversations *self, const gchar *room_id,
                                  gchar **out_draft, GError **error)
@@ -1110,11 +1130,12 @@ gh_store_conversations_get_draft(GhStoreConversations *self, const gchar *room_i
   g_return_val_if_fail(GH_IS_STORE_CONVERSATIONS(self), FALSE);
   g_return_val_if_fail(out_draft != NULL, FALSE);
   *out_draft = NULL;
-  if (!check_open(self, error) || !check_room(self, room_id, error))
+  gboolean group = gh_message_nip29_room_split(room_id, NULL, NULL);
+  if (!check_open(self, error) || (!group && !check_room(self, room_id, error)))
     return FALSE;
   gboolean found = FALSE;
   gint64 id = 0;
-  if (!lookup_room(self->store, room_id, &found, &id, error))
+  if (!(group ? lookup_group_draft_room : lookup_room)(self->store, room_id, &found, &id, error))
     return FALSE;
   return !found || gh_store_get_draft(self->store, id, out_draft, error);
 }
@@ -1124,13 +1145,25 @@ gh_store_conversations_set_draft(GhStoreConversations *self, const gchar *room_i
                                  const gchar *draft, GError **error)
 {
   g_return_val_if_fail(GH_IS_STORE_CONVERSATIONS(self), FALSE);
-  if (!check_open(self, error) || !check_room(self, room_id, error))
+  gboolean group = gh_message_nip29_room_split(room_id, NULL, NULL);
+  if (!check_open(self, error) || (!group && !check_room(self, room_id, error)))
     return FALSE;
   GhStore *store = self->store;
   if (draft && !*draft)
     draft = NULL;
   gboolean found = FALSE;
   gint64 id = 0;
+  /* Relay groups already have an account-local row. Never create a DM
+   * room, advance a NIP-37 revision, or wake the sync scheduler for it. */
+  if (group) {
+    if (!lookup_group_draft_room(store, room_id, &found, &id, error))
+      return FALSE;
+    if (!found && draft) {
+      g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_NOT_FOUND, "No such relay group");
+      return FALSE;
+    }
+    return !found || gh_store_set_draft(store, id, draft, error);
+  }
   if (!gh_store_begin(store, error))
     return FALSE;
   if (!lookup_room(store, room_id, &found, &id, error))
