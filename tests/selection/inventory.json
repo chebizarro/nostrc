@@ -33627,7 +33627,7 @@
       "matrix_source": "matrix:\n        # One deb per release: library names differ (libsecp256k1-1 on\n        # 24.04, -2 on Debian 13, newer on 26.04), so a 24.04 build does\n        # not install elsewhere. The version carries the distribution;\n        # dpkg names the file _amd64 or _arm64.\n        distro:\n          - { image: 'ubuntu:24.04', name: 'Ubuntu 24.04', tag: ubuntu24.04 }\n          - { image: 'ubuntu:26.04', name: 'Ubuntu 26.04', tag: ubuntu26.04 }\n          - { image: 'debian:13',    name: 'Debian 13',    tag: debian13 }\n        arch: [x86_64, aarch64]\n        include:\n          - { arch: x86_64,  runner: ubuntu-24.04 }\n          - { arch: aarch64, runner: ubuntu-24.04-arm }",
       "profiles": [],
       "coverage_gap": "workflow_profile_union",
-      "source_sha256": "a29bd82ca3bf1dd07c9b246a8719cfeca5f94acaf787554f687d8e6efc83bbf1",
+      "source_sha256": "f2d995462254873c0e28cc45ebdbc3ca3e8df813390177621f32b2c2e2a0b684",
       "unsupported_reason": "groundhog-release:deb identity/validation/build/publication and applicable artifact gating remain legacy contracts; no selective enforcement or release replacement acceptance.",
       "workflow_sha256": "6a5b3907c472cd7d60cfd0be76b949fb1cfe9dbfe37ad3d8ef68bf43cb601c32"
     },
@@ -33635,7 +33635,7 @@
       "matrix_source": "matrix:\n        include:\n          - { arch: x86_64,  runner: ubuntu-24.04 }\n          - { arch: aarch64, runner: ubuntu-24.04-arm }",
       "profiles": [],
       "coverage_gap": "workflow_profile_union",
-      "source_sha256": "25cec89282c90fcb82c601e2b26411e8f2867274c063e6aefed70e90792c0e5d",
+      "source_sha256": "20bb45029c8675be222bb5b8fb9c5be00857ff945bb9cb77f356c52185025303",
       "unsupported_reason": "groundhog-release:rpm identity/validation/build/publication and applicable artifact gating remain legacy contracts; no selective enforcement or release replacement acceptance.",
       "workflow_sha256": "6a5b3907c472cd7d60cfd0be76b949fb1cfe9dbfe37ad3d8ef68bf43cb601c32"
     },
@@ -33659,7 +33659,7 @@
       "matrix_source": "matrix:\n        include:\n          - { system: x86_64-linux,  runner: ubuntu-24.04 }\n          - { system: aarch64-linux, runner: ubuntu-24.04-arm }",
       "profiles": [],
       "coverage_gap": "workflow_profile_union",
-      "source_sha256": "38649f00bf567e098eace0fa089472a0bd40d30c60a96837808feb60a506f7a4",
+      "source_sha256": "b46bd24ceaf8a6fef31666ab4a01889dfd9df73e7e7079338bc084c7b6660bab",
       "unsupported_reason": "groundhog-release:nix identity/validation/build/publication and applicable artifact gating remain legacy contracts; no selective enforcement or release replacement acceptance.",
       "workflow_sha256": "6a5b3907c472cd7d60cfd0be76b949fb1cfe9dbfe37ad3d8ef68bf43cb601c32"
     },
@@ -33675,7 +33675,7 @@
       "matrix_source": "",
       "profiles": [],
       "coverage_gap": "workflow_profile_union",
-      "source_sha256": "ce19fb360b511be5492e8cb201bf951a0f06b5c384a507137d0dff3d27344962",
+      "source_sha256": "9bdf5410afd0205677ac9a819fe875b029cd9ce8872533ae15df76aef98468da",
       "unsupported_reason": "groundhog-release:release identity/validation/build/publication and applicable artifact gating remain legacy contracts; no selective enforcement or release replacement acceptance.",
       "workflow_sha256": "6a5b3907c472cd7d60cfd0be76b949fb1cfe9dbfe37ad3d8ef68bf43cb601c32"
     },
