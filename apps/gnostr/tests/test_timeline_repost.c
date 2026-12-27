@@ -179,7 +179,7 @@ bind_repost(Fixture *f, const char *raw_content)
   nostr_gtk_note_card_row_set_author_name_only(f->row, "Bob", "bob");
   nostr_gtk_note_card_row_set_content(f->row, raw_content);
   nostr_gtk_note_card_row_set_is_repost(f->row, TRUE);
-  nostr_gtk_note_card_row_set_repost_info(f->row, NULL, "Bob", 1700000100);
+  nostr_gtk_note_card_row_set_repost_attribution(f->row, "Bob");
 }
 
 static void

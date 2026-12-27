@@ -110,8 +110,9 @@ gboolean gh_store_conversations_forget(GhStoreConversations *self, const gchar *
 
 /* Block a message request and forget it (charter §7.9 Message Requests,
  * PD-8, G18): in one transaction the room's request_state becomes BLOCKED
- * and the room is forgotten as above (its tombstone keeps the block), then
- * it is unlisted from the attached model. Unlike
+ * and the room is forgotten as above (its tombstone keeps the block).
+ * A one-to-one block also sets contacts.blocked for the peer. Then the room
+ * is unlisted from the attached model. Unlike
  * gh_store_conversations_set_blocked() no history is kept: unblocking it
  * (New Message to them) starts it empty. Local only:
  * nothing is published and the other people are not told. The block itself
@@ -197,17 +198,17 @@ gboolean gh_store_conversations_set_muted_until(GhStoreConversations *self,
  * later restore; its history is kept so the block can be undone. From then
  * on a message from someone else in the room is recorded as seen only and
  * reported hidden: never listed, stored or notified (backfill included), so
- * it does not come back on unblocking. Writing to them again from this
- * device lifts the block: New Message to the same people unblocks the room
- * (the delegate's unblock(), through gh_conversation_store_open_room(), which
- * accepts it and lists its kept history), and sending in it does too
- * (T-enqueue, gh_store_enqueue()). A self-copy a relay delivers never does,
+ * it does not come back on unblocking. A one-to-one block also suppresses
+ * incoming NIP-17 messages from this sender in other rooms. Preferences
+ * Unblock and a confirmed New Message into the blocked room lift both
+ * blocks. Sending in it (T-enqueue) lifts the room block only. A self-copy
+ * a relay delivers never does,
  * whether replayed, older than the read marker or written on another device:
  * a block belongs to this device (P8). Unblocking (FALSE) lists its newest
  * page again, as a message request unless the account has written in it:
  * unblocking is not accepting (PT-8). Nothing is published: the other side
  * is not told (P8). Mute, timer and draft are kept. NOT_FOUND when the room
- * is not stored. */
+ * is not stored, except when explicitly lifting a sender-only block. */
 gboolean gh_store_conversations_set_blocked(GhStoreConversations *self,
                                             const gchar *room_id, gboolean blocked,
                                             GError **error);
@@ -220,12 +221,13 @@ typedef struct {
                           * no messages) */
   gboolean has_messages; /* its history is kept (Block); FALSE after Block on a
                           * message request, which forgot it */
+  gboolean sender_blocked; /* a 1:1 sender block, also enforced in other rooms */
 } GhStoreBlockedRoom;
 
 void gh_store_blocked_room_free(GhStoreBlockedRoom *room);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(GhStoreBlockedRoom, gh_store_blocked_room_free)
 
-/* The account's blocked NIP-17 rooms (request_state BLOCKED), latest
+/* The account's blocked NIP-17 rooms and one-to-one sender blocks, latest
  * last_activity first, for Preferences' Blocked Conversations (nostrc-qp24.72);
  * unblock one with gh_store_conversations_set_blocked(). Blocks live only in
  * this store. Array of GhStoreBlockedRoom. */

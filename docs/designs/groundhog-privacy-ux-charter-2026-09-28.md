@@ -1134,7 +1134,7 @@ Each page is reachable again from Preferences. The window stays usable at 360×2
   - Relay name search is an explicit row, "Search relays for "alice"".
   - The confirm page shows the avatar (initials), the name and the npub in 4-character groups (monospace), plus the inbox status (checking / ready / "hasn't set up private messaging"). Button: [Start Conversation].
   - Multi-recipient uses `GtkFlowBox` chips, up to 10 (NIP-17). Beyond 10: "For larger groups, create an encrypted group."
-- **Requests.** Each request shows the identity, message count and first message. Only a followed sender under the picture master switch gets cached kind-0 name/avatar and “You follow this account” (PD-8); all other quarantine restrictions remain. Actions: Accept, Delete (forget plus tombstone), Block (room-local block-and-forget), Hide Account, and separately confirmed Report Account…; none silently accepts or publishes a report.
+- **Requests.** Each request shows the identity, message count and first message. Only a followed sender under the picture master switch gets cached kind-0 name/avatar and “You follow this account” (PD-8); all other quarantine restrictions remain. Actions: Accept, Delete (forget plus tombstone), Block (block and forget; one-to-one blocks also apply to the sender in other NIP-17 conversations), Hide Account, and separately confirmed Report Account…; none silently accepts or publishes a report.
 - **Hiding, muting and blocking are separate.** Hide Account is offered alongside, never instead of, Block; Request Block still blocks and forgets. Neither hiding nor blocking accepts a request. Hidden Accounts and Content is a separate Privacy page; Blocked Conversations remains npub-only.
 
   | Action | Effect |
@@ -1177,6 +1177,7 @@ Each page is reachable again from Preferences. The window stays usable at 360×2
 
 | Page / group | Rows | GSettings key (type, default) |
 |---|---|---|
+| Onboarding (local app state, no Preferences row) | Skip Welcome after explicitly choosing read-only without an account | `onboarding-read-only-chosen` (b, false); holds no identity or credentials |
 | Privacy / Notifications | Enable; Content (Hidden / Sender Name / Sender and Message); Sound; lock-screen footer | `notifications-enabled` (b, true once onboarding chooses background, else false), `notification-privacy` (s, `hidden`), `sound-enabled` (b, false) |
 | Privacy / Web Content | Load Images in Messages; Link Previews; Load Profile Pictures; footer "Loading anything from the web shows your IP address to that website unless you use Tor." | `load-remote-images` (b, false), `link-previews` (b, false), `load-profile-pictures` (b, false) |
 | Privacy / Local Diagnostics | Enable Local Diagnostics; Clear Diagnostics; disclosure that records contain only daily counts of reviewed operational events, stay on this device, are readable by other same-user processes, and never enter an issue without explicit preview and Publish | `diagnostics-enabled` (b, false) |
@@ -1269,7 +1270,7 @@ UX-1 and UX-2 (§9) test these layouts.
 |---|---|---|---|---|
 | 1 | First run | root `onboarding` | §7.8 | — |
 | 2 | Read-only (no account) | existing `account_unselected` page + composer reason | "Choose an Account" | account menu |
-| 3 | Signer not reachable | sidebar banner | "Nostr Signer isn't running — you can read, but not send" | [Start Signer] (D-Bus activation) |
+| 3 | Signer not reachable | sidebar banner | "Signer unavailable — new messages can’t be unlocked or sent" | — (the bus starts an activatable signer automatically) |
 | 4 | Signer denied or timed out | message status | "Not sent: approval was declined" | Retry |
 | 5 | Offline | banner | "Offline — messages will send when you're back online" | — |
 | 6 | Tor unreachable | banner | "Can't reach Tor — Groundhog won't connect without it" | [Network Settings] |
@@ -1712,7 +1713,7 @@ flowchart LR
   - `hidden`: title "New message", id `messages`, and no name, npub, title or content in the payload.
   - `sender`: the title is the name and the body is generic.
   - `preview`: the body is ≤ 120 graphemes.
-- **NO-2 Forced hidden.** Requests are hidden at every level. Blocked senders and decrypt failures get no notification.
+- **NO-2 Forced hidden.** Requests are hidden at every level. Blocked senders and decrypt failures get no notification. Changing the participant set does not bypass a one-to-one sender block.
 - **NO-3 Suppression.** Nothing when the conversation is visible and active, muted, or a self-copy.
 - **NO-4 Coalescing.** A burst of 100 messages across 5 conversations in 10 s updates each id at most once per 2 s, and plays sound at most once per 10 s.
 - **NO-5 Withdrawal.** Withdraw on open, on account switch (all ids), and on purge.

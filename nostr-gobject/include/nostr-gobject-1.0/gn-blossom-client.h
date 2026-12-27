@@ -6,6 +6,10 @@
 G_BEGIN_DECLS
 
 #define GN_TYPE_BLOSSOM_CLIENT (gn_blossom_client_get_type())
+/* "progress" (guint64 transferred, guint64 total): upload or download
+ * bytes on the caller's main context. Zero total means unknown. Updates
+ * are sampled and best effort; only the async result signals completion.
+ * Use a client per operation to distinguish concurrent requests. */
 NOSTR_GOBJECT_API G_DECLARE_FINAL_TYPE(GnBlossomClient, gn_blossom_client, GN, BLOSSOM_CLIENT, GObject)
 
 typedef enum {

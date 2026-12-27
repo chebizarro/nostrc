@@ -4521,6 +4521,7 @@ stage_change(GTask *task, GhMlsGroup *group, GhMlsCommitProducer producer, gpoin
     g_object_unref(task);
     return;
   }
+  g_object_set_data(G_OBJECT(task), "gh-mls-change-staged", GINT_TO_POINTER(TRUE));
   g_ptr_array_add(group->waiters, task);   /* takes the reference */
   group_refresh(group);
   round_start(group, publish);
@@ -5778,6 +5779,13 @@ gh_mls_service_change_finish(GhMlsService *self, GAsyncResult *result, GError **
 {
   g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
   return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+gboolean
+gh_mls_service_change_was_staged(GAsyncResult *result)
+{
+  g_return_val_if_fail(G_IS_TASK(result), FALSE);
+  return g_object_get_data(G_OBJECT(result), "gh-mls-change-staged") != NULL;
 }
 
 /* ---- Deliveries: sends and Welcome wraps ----------------------------------------------- */

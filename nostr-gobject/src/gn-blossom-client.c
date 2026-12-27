@@ -16,6 +16,8 @@ struct _GnBlossomClient {
 G_DEFINE_FINAL_TYPE(GnBlossomClient, gn_blossom_client, G_TYPE_OBJECT)
 G_DEFINE_QUARK(gn-blossom-error-quark, gn_blossom_error)
 
+static guint progress_signal;
+
 typedef struct {
   gchar *endpoint, *agent, *hash, *type, *auth, *url;
   GBytes *bytes;
@@ -26,6 +28,7 @@ typedef struct {
   guint timeout;
   enum { REQUEST_UPLOAD, REQUEST_DOWNLOAD, REQUEST_LIST, REQUEST_DELETE } operation;
   GError *route_error;
+  gboolean report_progress;
 } Request;
 
 static void request_free(gpointer data)
@@ -130,6 +133,53 @@ static GError *operation_error(Request *r, blossom_error_t code, blossom_client_
         *blossom_client_http_reason(client) ? ":" : "", blossom_client_http_reason(client));
   return g_error_new_literal(GN_BLOSSOM_ERROR, error, message);
 }
+typedef struct {
+  GTask *task;
+  guint64 transferred, total;
+} ProgressEvent;
+
+static gboolean deliver_progress(gpointer data)
+{
+  ProgressEvent *event = data;
+  GCancellable *cancel = g_task_get_cancellable(event->task);
+  if (!g_task_get_completed(event->task) && !(cancel && g_cancellable_is_cancelled(cancel)))
+    g_signal_emit(g_task_get_source_object(event->task), progress_signal, 0,
+                  event->transferred, event->total);
+  return G_SOURCE_REMOVE;
+}
+
+static void progress_event_free(gpointer data)
+{
+  ProgressEvent *event = data;
+  g_object_unref(event->task);
+  g_free(event);
+}
+
+typedef struct {
+  GTask *task; /* borrowed until the synchronous curl call returns */
+  guint64 reported;
+} ProgressReporter;
+
+static void report_progress(uint64_t received, uint64_t receive_total,
+                           uint64_t sent, uint64_t send_total, void *data)
+{
+  ProgressReporter *reporter = data;
+  Request *r = g_task_get_task_data(reporter->task);
+  guint64 transferred = r->operation == REQUEST_UPLOAD ? sent : received;
+  guint64 total = r->operation == REQUEST_UPLOAD ? send_total : receive_total;
+  /* Bound queued work without delaying the first bytes or a known end. */
+  if (transferred <= reporter->reported ||
+      (reporter->reported && transferred - reporter->reported < 64 * 1024 && transferred != total))
+    return;
+  reporter->reported = transferred;
+  ProgressEvent *event = g_new(ProgressEvent, 1);
+  *event = (ProgressEvent){ g_object_ref(reporter->task), transferred, total };
+  g_autoptr(GSource) source = g_idle_source_new();
+  g_source_set_priority(source, G_PRIORITY_DEFAULT);
+  g_source_set_callback(source, deliver_progress, event, progress_event_free);
+  g_source_attach(source, g_task_get_context(reporter->task));
+}
+
 static void worker(GTask *task, gpointer source, gpointer data, GCancellable *cancellable)
 {
   (void)source; (void)cancellable;
@@ -148,6 +198,10 @@ static void worker(GTask *task, gpointer source, gpointer data, GCancellable *ca
   };
   blossom_client_t *client = NULL;
   blossom_error_t rc = blossom_client_new(&opts, NULL, &client);
+  ProgressReporter reporter = { .task = task };
+  if (rc == BLOSSOM_OK && r->report_progress &&
+      (r->operation == REQUEST_UPLOAD || r->operation == REQUEST_DOWNLOAD))
+    blossom_client_set_progress(client, report_progress, &reporter);
   gpointer answer = NULL;
   if (rc == BLOSSOM_OK && r->bytes) {
     rc = blossom_client_set_upload_content_type(client, r->type);
@@ -186,6 +240,7 @@ static GTask *request_new(GnBlossomClient *self, GCancellable *cancel,
   r->resolver = self->resolver ? g_object_ref(self->resolver) : NULL;
   r->cancellable = cancel ? g_object_ref(cancel) : NULL;
   r->flags = self->flags; r->max_bytes = self->max_bytes; r->timeout = self->timeout;
+  r->report_progress = g_signal_has_handler_pending(self, progress_signal, 0, TRUE);
   g_task_set_task_data(task, r, request_free);
   return task;
 }
@@ -284,6 +339,8 @@ static void gn_blossom_client_finalize(GObject *object)
 }
 static void gn_blossom_client_class_init(GnBlossomClientClass *klass)
 {
+  progress_signal = g_signal_new("progress", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
+                                 0, NULL, NULL, NULL, G_TYPE_NONE, 2, G_TYPE_UINT64, G_TYPE_UINT64);
   G_OBJECT_CLASS(klass)->finalize = gn_blossom_client_finalize;
 }
 static void gn_blossom_client_init(GnBlossomClient *self) { (void)self; }

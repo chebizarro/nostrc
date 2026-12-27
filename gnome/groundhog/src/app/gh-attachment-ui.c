@@ -442,6 +442,8 @@ on_uploaded(GObject *source, GAsyncResult *result, gpointer data)
   Offer *offer = ui ? ui->offer : NULL;
   /* Not when cancelled, closed or offered again meanwhile. */
   if (offer && offer->upload == op->upload) {
+    if (file)
+      gh_attachment_sheet_set_progress(offer->sheet, 1.0);
     g_clear_object(&offer->upload);
     upload_done(ui, offer, file, FALSE, server, error);
   }
@@ -464,12 +466,20 @@ on_group_sent(GObject *source, GAsyncResult *result, gpointer data)
   Offer *offer = ui ? ui->offer : NULL;
   if (offer && offer->upload == op->upload && ui->groups.send_finish) {
     gboolean sent = ui->groups.send_finish(result, &server, &error, ui->groups_data);
+    if (sent)
+      gh_attachment_sheet_set_progress(offer->sheet, 1.0);
     g_clear_object(&offer->upload);
     upload_done(ui, offer, NULL, sent, server, error);
   }
   g_object_unref(op->upload);
   g_object_unref(op->window);
   g_free(op);
+}
+
+static void
+on_upload_progress(GObject *target, gdouble fraction)
+{
+  gh_attachment_sheet_set_progress(GH_ATTACHMENT_SHEET(target), fraction);
 }
 
 static void
@@ -495,6 +505,7 @@ start_upload(GhAttachmentUi *ui)
                                            host ? host : list[0]);
   gh_attachment_sheet_show_sending(offer->sheet, text);
   offer->upload = g_cancellable_new();
+  gh_blossom_client_observe_progress(offer->upload, G_OBJECT(offer->sheet), on_upload_progress);
   UploadOp *op = g_new0(UploadOp, 1);
   op->window = g_object_ref(ui->window);
   op->upload = g_object_ref(offer->upload);

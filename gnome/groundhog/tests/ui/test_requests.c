@@ -896,10 +896,8 @@ test_gui_requests_view(void)
   g_autofree gchar *y_short = gh_recipient_npub_short(y->pk);
   g_autofree gchar *heading = g_strdup_printf("Block %s?", y_short);
   g_assert_cmpstr(adw_alert_dialog_get_heading(confirm), ==, heading);
-  /* Honest about what Block does: this conversation, undone by writing. */
-  g_assert_nonnull(strstr(adw_alert_dialog_get_body(confirm), "in this conversation"));
-  g_assert_nonnull(strstr(adw_alert_dialog_get_body(confirm),
-                          "start a new message with exactly the same people. That unblocks this conversation"));
+  g_assert_nonnull(strstr(adw_alert_dialog_get_body(confirm), "any private conversation"));
+  g_assert_nonnull(strstr(adw_alert_dialog_get_body(confirm), "unblock them in Preferences"));
   respond(confirm, "block-confirm");
   g_assert_null(room_of(&f, y));
   g_assert_true(blocked(&f, y));

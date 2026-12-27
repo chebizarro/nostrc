@@ -200,9 +200,6 @@ struct _NostrGtkNoteCardRow {
   gboolean is_logged_in;
   /* NIP-18 Repost state */
   gboolean is_repost;
-  gchar *reposter_pubkey;
-  gchar *reposter_display_name;
-  gint64 repost_created_at;
   guint repost_count;
   GtkWidget *repost_indicator_box;  /* "Reposted by X" header */
   GtkWidget *repost_indicator_label;
@@ -605,8 +602,6 @@ nostr_gtk_note_card_row_quiesce(NostrGtkNoteCardRow *self,
     self->is_zap_receipt = FALSE;
     self->is_sensitive = FALSE;
     self->sensitive_content_revealed = FALSE;
-    g_clear_pointer(&self->reposter_pubkey, g_free);
-    g_clear_pointer(&self->reposter_display_name, g_free);
     g_clear_pointer(&self->zap_sender_pubkey, g_free);
     g_clear_pointer(&self->zap_recipient_pubkey, g_free);
     g_clear_pointer(&self->zap_target_event_id, g_free);
@@ -788,9 +783,6 @@ static void nostr_gtk_note_card_row_finalize(GObject *obj) {
   g_clear_pointer(&self->nip05, g_free);
   g_clear_pointer(&self->author_lud16, g_free);
   g_clear_pointer(&self->content_text, g_free);
-  /* NIP-18 repost state cleanup */
-  g_clear_pointer(&self->reposter_pubkey, g_free);
-  g_clear_pointer(&self->reposter_display_name, g_free);
   /* NIP-57 zap receipt state cleanup */
   g_clear_pointer(&self->zap_sender_pubkey, g_free);
   g_clear_pointer(&self->zap_recipient_pubkey, g_free);
@@ -5836,20 +5828,11 @@ void nostr_gtk_note_card_row_set_logged_in(NostrGtkNoteCardRow *self, gboolean l
 }
 
 /* NIP-18: Set repost information to display "reposted by X" attribution */
-void nostr_gtk_note_card_row_set_repost_info(NostrGtkNoteCardRow *self,
-                                           const char *reposter_pubkey_hex,
-                                           const char *reposter_display_name,
-                                           gint64 repost_created_at) {
+void nostr_gtk_note_card_row_set_repost_attribution(NostrGtkNoteCardRow *self,
+                                                    const char *reposter_display_name) {
   if (!NOSTR_GTK_IS_NOTE_CARD_ROW(self)) return;
   if (self->disposed) return;  /* nostrc-8456 */
   if (self->binding_id == 0) return;  /* nostrc-534d */
-
-  g_clear_pointer(&self->reposter_pubkey, g_free);
-  g_clear_pointer(&self->reposter_display_name, g_free);
-
-  self->reposter_pubkey = g_strdup(reposter_pubkey_hex);
-  self->reposter_display_name = g_strdup(reposter_display_name);
-  self->repost_created_at = repost_created_at;
 
   /* Create repost indicator box if it doesn't exist */
   if (!self->repost_indicator_box && self->root && GTK_IS_WIDGET(self->root)) {
@@ -5878,9 +5861,7 @@ void nostr_gtk_note_card_row_set_repost_info(NostrGtkNoteCardRow *self,
 
   /* Update the label text */
   if (GTK_IS_LABEL(self->repost_indicator_label)) {
-    const char *display = reposter_display_name && *reposter_display_name
-                          ? reposter_display_name : "Someone";
-    g_autofree gchar *text = g_strdup_printf("Reposted by %s", display);
+    g_autofree gchar *text = gn_nostr_reference_format_repost_attribution(reposter_display_name);
     gtk_label_set_text(GTK_LABEL(self->repost_indicator_label), text);
   }
 
@@ -5888,6 +5869,15 @@ void nostr_gtk_note_card_row_set_repost_info(NostrGtkNoteCardRow *self,
   if (GTK_IS_WIDGET(self->repost_indicator_box)) {
     gtk_widget_set_visible(self->repost_indicator_box, TRUE);
   }
+}
+
+void nostr_gtk_note_card_row_set_repost_info(NostrGtkNoteCardRow *self,
+                                           const char *reposter_pubkey_hex,
+                                           const char *reposter_display_name,
+                                           gint64 repost_created_at) {
+  (void)reposter_pubkey_hex;
+  (void)repost_created_at;
+  nostr_gtk_note_card_row_set_repost_attribution(self, reposter_display_name);
 }
 
 /* NIP-18: Set whether this card represents a repost (kind 6/16) */

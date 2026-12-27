@@ -419,6 +419,24 @@ upload_held(gpointer data)
   return blossom_fixture_held(data) > 0;
 }
 
+static const BlossomRequest *
+request_n(BlossomFixture *fixture, const gchar *method, guint index)
+{
+  GPtrArray *requests = blossom_fixture_requests(fixture);
+  for (guint i = 0; i < requests->len; i++) {
+    const BlossomRequest *request = g_ptr_array_index(requests, i);
+    if (g_str_equal(request->method, method) && index-- == 0)
+      return request;
+  }
+  g_assert_not_reached();
+}
+
+static gboolean
+cleanup_received(gpointer data)
+{
+  return blossom_fixture_count(data, "DELETE") > 0;
+}
+
 /* A Commit lands while the file is uploading: the file was sealed for the
  * old epoch, so it is sealed and uploaded again and sent in the new one;
  * Bob opens it. */
@@ -458,6 +476,13 @@ test_epoch_change_reseals(void)
   spin_until(send_done, &sent, "the file sent");
   g_assert_no_error(sent.error);
   g_assert_cmpuint(blossom_fixture_count(blossom, "PUT"), ==, 2);
+  spin_until(cleanup_received, blossom, "the old-epoch blob deleted");
+  const BlossomRequest *first = request_n(blossom, "PUT", 0);
+  const BlossomRequest *removed = request_n(blossom, "DELETE", 0);
+  g_assert_true(removed->auth_valid);
+  g_assert_cmpstr(removed->auth_pubkey, ==, first->auth_pubkey);
+  g_assert_cmpstr(removed->auth_x, ==, first->auth_x);
+  g_assert_null(blossom_fixture_get_blob(blossom, removed->auth_x));
   guint64 epoch = 0;
   g_assert_true(gh_message_get_mls_epoch(sent.message, &epoch));
   g_assert_cmpuint(epoch, ==, before + 1);
@@ -1045,10 +1070,17 @@ test_adopted_picture(void)
   g_autofree gchar *second_id = current_picture_id(bob, gb);
 
   /* Removed: nothing to show, and the copy is gone. */
-  gh_mls_attachments_set_picture_async(fa.files, ga, NULL, NULL, NULL, NULL, on_picture_set,
-                                       &set);
+  const BlossomRequest *picture_upload = request_n(blossom, "PUT", 1);
+  gh_mls_attachments_set_picture_async(fa.files, ga, NULL, NULL, (const gchar *const *)hosts,
+                                       NULL, on_picture_set, &set);
   spin_until(picture_done, &set, "the picture removed");
   g_assert_no_error(set.error);
+  spin_until(cleanup_received, blossom, "the old picture blob deleted");
+  const BlossomRequest *deleted = request_n(blossom, "DELETE", 0);
+  g_assert_true(deleted->auth_valid);
+  g_assert_cmpstr(deleted->auth_pubkey, ==, picture_upload->auth_pubkey);
+  g_assert_cmpstr(deleted->auth_x, ==, picture_upload->auth_x);
+  g_assert_null(blossom_fixture_get_blob(blossom, deleted->auth_x));
   picture_wait_clear(&set);
   wait_epoch(gb, (gint)gh_mls_group_get_epoch(ga));
   g_assert_cmpint(gh_mls_attachments_get_picture(fb.files, gb, NULL, NULL), ==,
@@ -1059,6 +1091,68 @@ test_adopted_picture(void)
 
   files_down(&fa);
   files_down(&fb);
+  blossom_fixture_free(blossom);
+  world_down(&w);
+}
+
+static gboolean
+commit_ack_held(gpointer data)
+{
+  WireRelay *relay = data;
+  return relay->held_oks->len > 0;
+}
+
+/* The server accepts the picture, but another pending Commit makes the image
+ * change fail before it can be staged. Only the orphan should be deleted. */
+static void
+test_unstaged_picture_cleanup(void)
+{
+  World w;
+  const guint keys[] = { ALICE, BOB };
+  world_up(&w, keys, G_N_ELEMENTS(keys));
+  App *alice = &w.apps[ALICE], *bob = &w.apps[BOB];
+  wait_key_packages(&w, keys, G_N_ELEMENTS(keys));
+  accept_contact(alice, BOB);
+  GhMlsGroup *group = create_group(alice, "Unstaged picture", (const guint[]){ BOB }, 1);
+  g_assert_nonnull(join(bob, ALICE));
+  BlossomFixture *blossom = blossom_fixture_new();
+  Files files;
+  files_up(&files, alice, blossom_fixture_url(blossom), NULL);
+  const gchar *endpoints[] = { blossom_fixture_url(blossom), NULL };
+  OpWait policy = { 0 };
+  gh_mls_service_set_media_policy_async(alice->service, group, endpoints, NULL, on_changed, &policy);
+  spin_until(op_done, &policy, "the media policy Commit");
+  g_assert_no_error(policy.error);
+
+  g_auto(GStrv) hosts = gh_mls_attachments_dup_picture_upload_hosts(files.files, group);
+  g_autoptr(GBytes) photo = make_png();
+  PictureWait picture = { 0 };
+  blossom_fixture_set_hold(blossom, TRUE);
+  gh_mls_attachments_set_picture_async(files.files, group, photo, "image/png",
+                                       (const gchar *const *)hosts, NULL, on_picture_set, &picture);
+  spin_until(upload_held, blossom, "the picture upload held");
+
+  w.g.hold_oks = TRUE;
+  OpWait rename = { 0 };
+  gh_mls_service_update_metadata_async(alice->service, group, "Changed", NULL, NULL, on_changed,
+                                       &rename);
+  spin_until(commit_ack_held, &w.g, "the pending Commit acknowledgement held");
+  blossom_fixture_set_hold(blossom, FALSE);
+  blossom_fixture_release_held(blossom);
+  spin_until(picture_done, &picture, "the unstaged image change refused");
+  g_assert_error(picture.error, GH_MLS_SERVICE_ERROR, GH_MLS_SERVICE_ERROR_BUSY);
+  picture_wait_clear(&picture);
+  spin_until(cleanup_received, blossom, "the orphan picture deleted");
+  const BlossomRequest *upload = request_n(blossom, "PUT", 0);
+  const BlossomRequest *deletion = request_n(blossom, "DELETE", 0);
+  g_assert_true(deletion->auth_valid);
+  g_assert_cmpstr(deletion->auth_pubkey, ==, upload->auth_pubkey);
+  g_assert_cmpstr(deletion->auth_x, ==, upload->auth_x);
+  g_assert_null(blossom_fixture_get_blob(blossom, upload->auth_x));
+  wire_relay_release_oks(&w.g);
+  spin_until(op_done, &rename, "the unrelated Commit completes");
+  g_assert_no_error(rename.error);
+  files_down(&files);
   blossom_fixture_free(blossom);
   world_down(&w);
 }
@@ -1166,6 +1260,7 @@ main(int argc, char **argv)
                   test_send_on_first_use_servers);
   g_test_add_func("/groundhog/mls-files/send-uses-policy-servers",
                   test_send_uses_policy_servers);
+  g_test_add_func("/groundhog/mls-files/unstaged-picture-cleanup", test_unstaged_picture_cleanup);
   g_test_add_func("/groundhog/mls-files/epoch-change-reseals", test_epoch_change_reseals);
   g_test_add_func("/groundhog/mls-files/policy-change-stops-epoch-retry",
                   test_policy_change_stops_epoch_retry);

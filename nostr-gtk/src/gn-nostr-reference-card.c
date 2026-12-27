@@ -9,7 +9,7 @@
 
 struct _GnNostrReferenceCard {
   GtkBox parent_instance;
-  GtkWidget *title, *content, *address, *status, *find;
+  GtkWidget *attribution, *title, *content, *address, *status, *find;
   GnNostrReferenceResolver *resolver;
   GnNostrReference *reference;
   GnNostrReferenceCardRole role;
@@ -84,6 +84,22 @@ static void set_text(GtkWidget *label, const gchar *text) {
   g_autofree gchar *valid = text ? g_utf8_make_valid(text, -1) : NULL;
   gtk_label_set_text(GTK_LABEL(label), valid ? valid : "");
   gtk_widget_set_visible(label, valid && *valid);
+}
+
+gchar *gn_nostr_reference_format_repost_attribution(const gchar *display_name) {
+  g_autofree gchar *name = display_name && *display_name
+    ? g_utf8_make_valid(display_name, -1) : g_strdup(_("Someone"));
+  /* TRANSLATORS: %s is the name of the person who reposted the note. */
+  return g_strdup_printf(_("Reposted by %s"), name);
+}
+
+void gn_nostr_reference_card_set_reposter(GnNostrReferenceCard *self,
+                                          const gchar *display_name) {
+  g_return_if_fail(GN_IS_NOSTR_REFERENCE_CARD(self));
+  g_autofree gchar *attribution = display_name && self->reference &&
+    self->role == GN_NOSTR_REFERENCE_CARD_ROLE_REPOST
+    ? gn_nostr_reference_format_repost_attribution(display_name) : NULL;
+  set_text(self->attribution, attribution);
 }
 
 static gchar *resolved_title(GnNostrReferenceCard *self, const gchar *author) {
@@ -202,6 +218,7 @@ void gn_nostr_reference_card_set_reference(GnNostrReferenceCard *self,
   g_return_if_fail(GN_IS_NOSTR_REFERENCE_CARD(self));
   gboolean same = target && self->reference && self->role == role &&
                   g_strcmp0(target->uri, self->reference->uri) == 0;
+  gn_nostr_reference_card_set_reposter(self, NULL);
   /* Rebinding the same reference keeps an in-flight explicit fetch. */
   if (same && self->state == GN_NOSTR_REFERENCE_CARD_FETCHING) return;
   GnNostrReferenceCardState previous = same ? self->state : GN_NOSTR_REFERENCE_CARD_EMPTY;
@@ -367,6 +384,9 @@ static void gn_nostr_reference_card_class_init(GnNostrReferenceCardClass *klass)
 static void gn_nostr_reference_card_init(GnNostrReferenceCard *self) {
   gtk_orientable_set_orientation(GTK_ORIENTABLE(self), GTK_ORIENTATION_VERTICAL);
   gtk_box_set_spacing(GTK_BOX(self), 4);
+  self->attribution = new_label("reference-reposter", 1);
+  gtk_widget_add_css_class(self->attribution, "caption");
+  gtk_widget_add_css_class(self->attribution, "dim-label");
   self->title = new_label("reference-title", 0);
   gtk_widget_add_css_class(self->title, "caption");
   gtk_widget_add_css_class(self->title, "dim-label");
@@ -390,6 +410,7 @@ static void gn_nostr_reference_card_init(GnNostrReferenceCard *self) {
     _("Asks before any relay is contacted"), -1);
   gtk_widget_set_visible(self->find, FALSE);
   g_signal_connect(self->find, "clicked", G_CALLBACK(on_find_clicked), self);
+  gtk_box_append(GTK_BOX(self), self->attribution);
   gtk_box_append(GTK_BOX(self), self->title);
   gtk_box_append(GTK_BOX(self), self->content);
   gtk_box_append(GTK_BOX(self), self->address);

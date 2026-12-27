@@ -89,6 +89,7 @@ typedef enum {
  * available in this build": Preferences on its
  * Network page (gh-app-services.c installs it on the application, G09). */
 #define GH_STATUS_ACTION_NETWORK_SETTINGS "app.network-settings"
+#define GH_STATUS_ACTION_INBOX_DETAILS "app.inbox-details"
 
 GType gh_status_signer_get_type(void);
 GType gh_status_inbox_get_type(void);
@@ -145,8 +146,8 @@ const gchar *gh_status_banner_get_title(GhStatusBanner banner);
  * state has none yet. [Set Up] (§7.15 #7, and "no relay is set up yet")
  * opens the onboarding inbox step (GH_STATUS_ACTION_SETUP_INBOX), and
  * [Network Settings] (#6) the Network page of Preferences
- * (GH_STATUS_ACTION_NETWORK_SETTINGS). Charter §7.15 also lists [Details]
- * (#8); that surface does not exist, so no button pretends to open it.
+ * (GH_STATUS_ACTION_NETWORK_SETTINGS). [Details] (#8) shows the inbox
+ * relay states for the active account (GH_STATUS_ACTION_INBOX_DETAILS).
  * The store banners' actions (GH_STATUS_ACTION_STORE_*) are application
  * actions. */
 const gchar *gh_status_banner_get_button_label(GhStatusBanner banner);

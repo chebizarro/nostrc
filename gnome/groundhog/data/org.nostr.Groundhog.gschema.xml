@@ -24,6 +24,11 @@
       <summary>Groundhog's selected identity</summary>
       <description>The selected public identity; independent of Gnostr's active identity.</description>
     </key>
+    <key name="onboarding-read-only-chosen" type="b">
+      <default>false</default>
+      <summary>Read-only mode was chosen during onboarding</summary>
+      <description>Skip Welcome when no account is selected and read-only mode was explicitly chosen.</description>
+    </key>
     <key name="current-backend" type="s">
       <choices>
         <choice value="grotto"/>

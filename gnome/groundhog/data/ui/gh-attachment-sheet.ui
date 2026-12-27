@@ -260,6 +260,15 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
                       </object>
                     </child>
                     <child>
+                      <object class="GtkProgressBar" id="sending_progress">
+                        <property name="visible">false</property>
+                        <property name="hexpand">true</property>
+                        <accessibility>
+                          <property name="label" translatable="yes">Upload Progress</property>
+                        </accessibility>
+                      </object>
+                    </child>
+                    <child>
                       <object class="GtkLabel" id="sending_label">
                         <property name="wrap">true</property>
                         <property name="justify">2</property>

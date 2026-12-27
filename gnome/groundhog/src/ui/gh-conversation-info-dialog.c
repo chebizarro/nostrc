@@ -780,7 +780,12 @@ fill(GhConversationInfoDialog *self, const GhConversationInfoServices *services)
     _("The conversation leaves your list and Groundhog stops notifying you about it. "
       "Messages sent to it while it is blocked are not saved on this device.\n\nNobody is told. "
       "Relays can still deliver their messages to your message relays."), "\n\n", unblock, NULL);
-  adw_alert_dialog_set_body(self->block_dialog, block_body);
+  adw_alert_dialog_set_body(self->block_dialog, only
+    ? _("Messages from this person won’t be saved or shown in any private conversation on this "
+        "device. The conversation leaves your list, but existing messages are kept. Nobody is "
+        "told.\n\nTo hear from them again, choose Undo, unblock them in Preferences, or start "
+        "a new message to them.")
+    : block_body);
   g_autofree gchar *forget_body = only
     ? g_strdup_printf(_("Its messages and draft are deleted from this device, and older messages "
                         "won't come back from relays. A new message starts it again.\n\n%s still "

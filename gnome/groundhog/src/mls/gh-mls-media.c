@@ -443,6 +443,7 @@ gh_mls_media_seal(Marmot *marmot, const gchar *group_id_hex, GBytes *file,
 typedef struct {
   GhMlsAttachment *attachment;
   gchar *server;   /* used, or the one that asked for a known account */
+  gchar *cleanup_auth;
 } UploadOp;
 
 static void
@@ -451,6 +452,7 @@ upload_op_free(gpointer data)
   UploadOp *op = data;
   gh_mls_attachment_free(op->attachment);
   g_free(op->server);
+  g_free(op->cleanup_auth);
   g_free(op);
 }
 
@@ -467,6 +469,7 @@ on_uploaded(GObject *source, GAsyncResult *result, gpointer data)
     g_object_unref(task);
     return;
   }
+  op->cleanup_auth = gh_blossom_client_dup_cleanup_auth(result);
   GhMlsAttachment *a = gh_mls_attachment_copy(op->attachment);
   if (marmot_media_reference_add_locator(&a->ref, MARMOT_MEDIA_LOCATOR_BLOSSOM_V1, url) !=
       MARMOT_OK)
@@ -503,28 +506,26 @@ gh_mls_media_upload_on_servers_async(GhBlossomClient *client, const GhMlsMediaSe
   op->attachment = gh_mls_attachment_copy(sealed->attachment);
   g_task_set_task_data(task, op, upload_op_free);
   g_autofree gchar *sha = gh_mls_attachment_dup_ciphertext_sha256(sealed->attachment);
-  if (servers)
-    gh_blossom_client_upload_on_servers_async(client, servers, sealed->ciphertext, sha,
-                                               cancellable, on_uploaded, task);
-  else
-    gh_blossom_client_upload_async(client, sealed->ciphertext, sha, cancellable, on_uploaded,
-                                   task);
+  gh_blossom_client_upload_with_cleanup_async(client, servers, sealed->ciphertext, sha,
+                                              cancellable, on_uploaded, task);
 }
 
 GhMlsAttachment *
 gh_mls_media_upload_finish(GAsyncResult *result, GError **error)
 {
-  return gh_mls_media_upload_finish_full(result, NULL, error);
+  return gh_mls_media_upload_finish_full(result, NULL, NULL, error);
 }
 
 GhMlsAttachment *
-gh_mls_media_upload_finish_full(GAsyncResult *result, gchar **out_server, GError **error)
+gh_mls_media_upload_finish_full(GAsyncResult *result, gchar **out_server,
+                                gchar **out_cleanup_auth, GError **error)
 {
   g_return_val_if_fail(g_task_is_valid(result, NULL), NULL);
-  if (out_server) {
-    UploadOp *op = g_task_get_task_data(G_TASK(result));
+  UploadOp *op = g_task_get_task_data(G_TASK(result));
+  if (out_server)
     *out_server = op ? g_strdup(op->server) : NULL;
-  }
+  if (out_cleanup_auth)
+    *out_cleanup_auth = op ? g_strdup(op->cleanup_auth) : NULL;
   return g_task_propagate_pointer(G_TASK(result), error);
 }
 

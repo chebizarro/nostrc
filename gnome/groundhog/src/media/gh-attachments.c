@@ -363,6 +363,8 @@ ready(GhAttachments *self, Entry *entry, GBytes *plaintext, gboolean from_cache)
 {
   guint width = 0, height = 0;
   gboolean previewable = gh_attachment_check_preview(plaintext, NULL, &width, &height, NULL);
+  if (previewable)
+    gh_attachment_thumbnail_size(&width, &height);
   entry->cost = g_bytes_get_size(plaintext) + (previewable ? (guint64)width * height * 4 : 0);
   entry->ready_seq = ++self->ready_seq;
   gh_attachment_transfer_succeed(entry->transfer, plaintext, previewable, from_cache);
@@ -422,6 +424,8 @@ gh_attachments_download(GhAttachments *self, GhAttachmentTransfer *transfer)
       (state != GH_ATTACHMENT_STATE_IDLE && state != GH_ATTACHMENT_STATE_FAILED))
     return;
   entry->cancellable = g_cancellable_new();
+  gh_blossom_client_observe_progress(entry->cancellable, G_OBJECT(transfer),
+                                     gh_attachment_transfer_report_fraction);
   gh_attachment_transfer_start(transfer);
   self->downloads_started++;
   DownloadOp *op = g_new0(DownloadOp, 1);

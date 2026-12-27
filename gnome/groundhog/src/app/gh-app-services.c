@@ -240,6 +240,7 @@ struct _GhAppServices {
   GSimpleAction *preferences_action;
   GSimpleAction *about_action;
   GSimpleAction *network_settings_action;
+  GSimpleAction *inbox_details_action;
   GhPreferencesDialog *preferences_dialog; /* weak: the one that is open */
 #if GROUNDHOG_HAVE_NEW_MESSAGE && GROUNDHOG_HAVE_MLS_UI
   GCancellable *agent_chat_cancel; /* one agent DM creation at a time */
@@ -1734,6 +1735,14 @@ static gboolean
 background_init(GhAppServices *self, GError **error)
 {
   (void)error;
+#if GROUNDHOG_HAVE_ONBOARDING
+  /* Do not start holding a first-run process in the background before
+   * Privacy gets a chance to ask. Preserve earlier explicit choices. */
+  g_autofree gchar *account = g_settings_get_string(self->settings, "current-npub");
+  g_autoptr(GVariant) choice = g_settings_get_user_value(self->settings, "run-in-background");
+  if (!*account && !choice)
+    g_settings_set_boolean(self->settings, "run-in-background", FALSE);
+#endif
   GhBackgroundConfig config = {
     .settings = self->settings,
 #if GROUNDHOG_HAVE_ACCOUNT_STORE
@@ -2398,6 +2407,44 @@ on_network_settings(GSimpleAction *action, GVariant *parameter, gpointer data)
   present_preferences(data, "network");
 }
 
+static void
+on_inbox_details(GSimpleAction *action, GVariant *parameter, gpointer data)
+{
+  (void)action;
+  (void)parameter;
+  GhAppServices *self = data;
+  GtkWindow *window = gtk_application_get_active_window(self->app);
+  if (!window)
+    return;
+  g_autoptr(GString) body = g_string_new(NULL);
+#if GROUNDHOG_HAVE_INBOX
+  const gchar *const *urls = self->inbox ? gh_dm_inbox_get_relays(self->inbox) : NULL;
+  for (guint i = 0; urls && urls[i]; i++) {
+    const gchar *label;
+    switch (gh_dm_inbox_get_relay_state(self->inbox, urls[i], NULL)) {
+    case GH_DM_INBOX_RELAY_CONNECTING: label = _("Connecting"); break;
+    case GH_DM_INBOX_RELAY_WAITING_FOR_APPROVAL: label = _("Waiting for signer approval"); break;
+    case GH_DM_INBOX_RELAY_BACKFILLING: label = _("Receiving earlier messages"); break;
+    case GH_DM_INBOX_RELAY_LIVE: label = _("Connected"); break;
+    case GH_DM_INBOX_RELAY_INCOMPLETE: label = _("Some earlier messages are unavailable"); break;
+    case GH_DM_INBOX_RELAY_AUTH_REQUIRED: label = _("Sign-in required"); break;
+    case GH_DM_INBOX_RELAY_FAILED: label = _("Connection or subscription failed"); break;
+    default: label = _("Not connected"); break;
+    }
+    if (i)
+      g_string_append_c(body, '\n');
+    /* TRANSLATORS: a relay URL followed by its current connection state. */
+    g_string_append_printf(body, _("%s — %s"), urls[i], label);
+  }
+#endif
+  AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(
+    _("Message Relay Details"), body->len ? body->str : _("No message relays are connected")));
+  adw_alert_dialog_add_response(dialog, "close", _("_Close"));
+  adw_alert_dialog_set_close_response(dialog, "close");
+  adw_alert_dialog_set_default_response(dialog, "close");
+  adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(window));
+}
+
 static gboolean
 preferences_init(GhAppServices *self, GError **error)
 {
@@ -2409,6 +2456,9 @@ preferences_init(GhAppServices *self, GError **error)
   g_signal_connect(self->network_settings_action, "activate", G_CALLBACK(on_network_settings),
                    self);
   g_action_map_add_action(G_ACTION_MAP(self->app), G_ACTION(self->network_settings_action));
+  self->inbox_details_action = g_simple_action_new("inbox-details", NULL);
+  g_signal_connect(self->inbox_details_action, "activate", G_CALLBACK(on_inbox_details), self);
+  g_action_map_add_action(G_ACTION_MAP(self->app), G_ACTION(self->inbox_details_action));
   return TRUE;
 }
 
@@ -2417,6 +2467,8 @@ preferences_teardown(GhAppServices *self)
 {
   g_action_map_remove_action(G_ACTION_MAP(self->app), "network-settings");
   g_clear_object(&self->network_settings_action);
+  g_action_map_remove_action(G_ACTION_MAP(self->app), "inbox-details");
+  g_clear_object(&self->inbox_details_action);
   g_action_map_remove_action(G_ACTION_MAP(self->app), "preferences");
   g_clear_object(&self->preferences_action);
   g_clear_weak_pointer(&self->preferences_dialog);
@@ -3075,6 +3127,10 @@ gh_app_services_attach_window(GhAppServices *self, GhWindow *window)
      * offered, with consent, only when they run and the account has none. */
     .offer_relay_list = GH_FEATURE_ENCRYPTED_GROUPS,
     .tor_available = GH_FEATURE_TOR,
+    .offer_notifications = GH_FEATURE_NOTIFICATIONS,
+#if GROUNDHOG_HAVE_BACKGROUND
+    .offer_background = TRUE,
+#endif
   };
 #if GROUNDHOG_HAVE_MLS_UI
   GhOnboardingView *onboarding_view = gh_onboarding_attach(window, &onboarding);

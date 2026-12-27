@@ -23,8 +23,9 @@ G_BEGIN_DECLS
  * is said in the transfer's words, with Try Again when that can help. Once
  * downloaded, a photo whose plaintext passed the decode guard
  * (GhAttachmentTransfer:previewable, gh_attachment_check_preview()) is shown
- * inline, decoded here with gdk_texture_new_from_bytes() (GTK's own PNG and
- * JPEG loaders, never gdk-pixbuf) and kept on the transfer. Downloaded audio
+ * inline as a bounded thumbnail kept on the transfer. GTK's PNG and JPEG
+ * loaders are used only after the guard; opening the viewer keeps the full
+ * photo for the viewer's lifetime only. Downloaded audio
  * gets in-memory GtkMediaFile controls when GTK has a media backend; other
  * files stay cards. "Save As…" exports the plaintext only through the
  * provider's save, the Save dialog (the portal), with the note that saved

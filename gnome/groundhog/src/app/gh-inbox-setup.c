@@ -214,6 +214,25 @@ gh_inbox_setup_parse_suggestions(GBytes *json, GError **error)
   return g_steal_pointer(&out);
 }
 
+/* xgettext cannot read the reviewed JSON registry. Keep its six display
+ * strings marked here; loading the bundled list verifies they stay aligned. */
+static const gchar *
+translate_suggestion(const gchar *text)
+{
+  static const gchar *const messages[] = {
+    N_("nostr.net"),
+    N_("A general public relay run by nostr.net. It can also hold your published settings."),
+    N_("nostr1 inbox"),
+    N_("A free relay made for private messages. Its operator describes it as test (alpha) software."),
+    N_("NIP-17 relay"),
+    N_("Stores only private messages, so it can't hold your published settings. Choose it together with another relay."),
+  };
+  for (guint i = 0; i < G_N_ELEMENTS(messages); i++)
+    if (g_str_equal(messages[i], text))
+      return _(messages[i]);
+  return NULL;
+}
+
 GPtrArray *
 gh_inbox_setup_load_suggestions(GError **error)
 {
@@ -236,7 +255,23 @@ gh_inbox_setup_load_suggestions(GError **error)
                         "relay suggestions not found");
     return NULL;
   }
-  return gh_inbox_setup_parse_suggestions(bytes, error);
+  g_autoptr(GPtrArray) suggestions = gh_inbox_setup_parse_suggestions(bytes, error);
+  for (guint i = 0; suggestions && i < suggestions->len; i++) {
+    GhInboxSuggestion *suggestion = g_ptr_array_index(suggestions, i);
+    const gchar *name = translate_suggestion(suggestion->name);
+    const gchar *description = translate_suggestion(suggestion->description);
+    if (!name || !description) {
+      bad_data(error, "entry %u has display copy missing from the translation markers", i);
+      return NULL;
+    }
+    gchar *localized_name = g_strdup(name);
+    gchar *localized_description = g_strdup(description);
+    g_free(suggestion->name);
+    g_free(suggestion->description);
+    suggestion->name = localized_name;
+    suggestion->description = localized_description;
+  }
+  return g_steal_pointer(&suggestions);
 }
 
 /* ---- the kind-10050 list ---------------------------------------------------- */

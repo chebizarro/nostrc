@@ -356,6 +356,13 @@ struct _GhOnboardingView {
   AdwNavigationPage *confirm_page;
   AdwNavigationPage *publish_page;
   AdwNavigationPage *done_page;
+  AdwNavigationPage *privacy_page;
+  AdwComboRow *privacy_notification_row;
+  AdwSwitchRow *privacy_background_row;
+  AdwComboRow *privacy_network_row;
+  GtkWidget *privacy_continue;
+  gboolean needs_privacy, privacy_then_finish;
+  guint64 privacy_generation;
   GtkWidget *start_button;
   GtkStack *account_stack;
   GtkListBox *identity_list;
@@ -1506,9 +1513,62 @@ sync_start_conversation(GhOnboardingView *self)
   gtk_widget_set_visible(self->start_conversation_button, available);
 }
 
+static const gchar *const notification_levels[] = { "hidden", "sender", "preview", NULL };
+static const gchar *const connection_modes[] = { "system", "none", "tor", NULL };
+
+static void
+select_setting(GhOnboardingView *self, AdwComboRow *row, const gchar *key,
+               const gchar *const *values)
+{
+  g_autofree gchar *current = g_settings_get_string(self->config.settings, key);
+  guint n = g_list_model_get_n_items(adw_combo_row_get_model(row));
+  guint selected = GTK_INVALID_LIST_POSITION;
+  for (guint i = 0; i < n; i++)
+    if (g_str_equal(current, values[i]))
+      selected = i;
+  adw_combo_row_set_selected(row, selected);
+}
+
+static void
+show_privacy(GhOnboardingView *self, gboolean then_finish)
+{
+  GSettings *settings = self->config.settings;
+  self->privacy_then_finish = then_finish;
+  self->privacy_generation = gh_account_controller_get_generation(self->config.accounts);
+  select_setting(self, self->privacy_notification_row, "notification-privacy", notification_levels);
+  select_setting(self, self->privacy_network_row, "network-mode", connection_modes);
+  g_autoptr(GVariant) background = g_settings_get_user_value(settings, "run-in-background");
+  adw_switch_row_set_active(self->privacy_background_row,
+                            background && g_variant_get_boolean(background));
+  push(self, "privacy");
+}
+
+static void
+save_privacy(GhOnboardingView *self)
+{
+  GSettings *settings = self->config.settings;
+  guint notification = adw_combo_row_get_selected(self->privacy_notification_row);
+  guint network = adw_combo_row_get_selected(self->privacy_network_row);
+  if (self->config.offer_notifications && notification < G_N_ELEMENTS(notification_levels) - 1)
+    g_settings_set_string(settings, "notification-privacy", notification_levels[notification]);
+  if (self->config.offer_background) {
+    gboolean enabled = adw_switch_row_get_active(self->privacy_background_row);
+    g_settings_set_boolean(settings, "run-in-background", enabled);
+    g_autoptr(GVariant) notifications = g_settings_get_user_value(settings, "notifications-enabled");
+    if (enabled && self->config.offer_notifications && !notifications)
+      g_settings_set_boolean(settings, "notifications-enabled", TRUE);
+  }
+  if (network < (self->config.tor_available ? 3u : 2u))
+    g_settings_set_string(settings, "network-mode", connection_modes[network]);
+}
+
 static void
 show_done(GhOnboardingView *self)
 {
+  if (self->needs_privacy) {
+    show_privacy(self, FALSE);
+    return;
+  }
   const gchar *description =
     self->kept_current ? _("Your message relays stay as they were. People can reach you privately.")
                        : _("People can now reach you privately.");
@@ -1534,10 +1594,12 @@ nav_action(GtkWidget *widget, const char *name, GVariant *parameter)
     adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(self));
   } else if (g_str_equal(name, "onboarding.read-only")) {
     g_autoptr(GError) error = NULL;
-    if (gh_account_controller_select(self->config.accounts, "", &error))
+    if (gh_account_controller_select(self->config.accounts, "", &error)) {
+      g_settings_set_boolean(self->config.settings, "onboarding-read-only-chosen", TRUE);
       finish(self);
-    else
+    } else {
       toast(self, error->message);
+    }
   } else if (g_str_equal(name, "onboarding.account-continue")) {
     update_signer_status(self);
     push(self, "signer");
@@ -1555,7 +1617,25 @@ nav_action(GtkWidget *widget, const char *name, GVariant *parameter)
     prepare_confirm(self);
   } else if (g_str_equal(name, "onboarding.publish-continue")) {
     show_done(self);
-  } else if (g_str_equal(name, "onboarding.later") || g_str_equal(name, "onboarding.finish")) {
+  } else if (g_str_equal(name, "onboarding.privacy-continue")) {
+    if (!self->needs_privacy || g_strcmp0(gh_onboarding_view_get_page(self), "privacy") != 0)
+      return;
+    if (self->privacy_generation != gh_account_controller_get_generation(self->config.accounts)) {
+      gh_onboarding_view_show_welcome(self);
+      return;
+    }
+    save_privacy(self);
+    self->needs_privacy = FALSE;
+    if (self->privacy_then_finish)
+      finish(self);
+    else
+      show_done(self);
+  } else if (g_str_equal(name, "onboarding.later")) {
+    if (self->needs_privacy)
+      show_privacy(self, TRUE);
+    else
+      finish(self);
+  } else if (g_str_equal(name, "onboarding.finish")) {
     finish(self);
   } else if (g_str_equal(name, "onboarding.start-conversation")) {
     /* Back to the conversations first, so New Message opens over them. */
@@ -1582,6 +1662,8 @@ on_page_shown(AdwNavigationPage *page, gpointer data)
     target = GTK_WIDGET(self->relay_list);
   else if (page == self->confirm_page)
     target = self->publish_button;
+  else if (page == self->privacy_page)
+    target = self->privacy_continue;
   else if (page == self->done_page)
     target = gtk_widget_get_visible(self->start_conversation_button)
                ? self->start_conversation_button : self->done_button;
@@ -1643,6 +1725,7 @@ void
 gh_onboarding_view_show_welcome(GhOnboardingView *self)
 {
   g_return_if_fail(GH_IS_ONBOARDING_VIEW(self));
+  self->needs_privacy = TRUE;
   const gchar *tags[] = { "welcome" };
   adw_navigation_view_replace_with_tags(self->navigation, tags, G_N_ELEMENTS(tags));
   update_identities(self);
@@ -1656,6 +1739,7 @@ gh_onboarding_view_show_inbox(GhOnboardingView *self)
     gh_onboarding_view_show_welcome(self);
     return;
   }
+  self->needs_privacy = FALSE;
   prepare_inbox(self);
   const gchar *tags[] = { "inbox" };
   adw_navigation_view_replace_with_tags(self->navigation, tags, G_N_ELEMENTS(tags));
@@ -1754,6 +1838,10 @@ gh_onboarding_view_new(const GhInboxSetupConfig *config)
                        NULL);
   GhOnboardingView *self = g_object_new(GH_TYPE_ONBOARDING_VIEW, NULL);
   self->config = *config;
+  gtk_widget_set_visible(GTK_WIDGET(self->privacy_notification_row), config->offer_notifications);
+  gtk_widget_set_visible(GTK_WIDGET(self->privacy_background_row), config->offer_background);
+  if (!config->tor_available)
+    gtk_string_list_remove(GTK_STRING_LIST(adw_combo_row_get_model(self->privacy_network_row)), 2);
   g_object_ref(self->config.accounts);
   g_object_ref(self->config.settings);
   if (self->config.account_relays)
@@ -1918,6 +2006,11 @@ gh_onboarding_view_class_init(GhOnboardingViewClass *klass)
   BIND(publish_continue);
   BIND(publish_retry);
   BIND(publish_later);
+  BIND(privacy_page);
+  BIND(privacy_notification_row);
+  BIND(privacy_background_row);
+  BIND(privacy_network_row);
+  BIND(privacy_continue);
   BIND(done_status);
   BIND(start_conversation_button);
   BIND(done_button);
@@ -1936,7 +2029,8 @@ gh_onboarding_view_class_init(GhOnboardingViewClass *klass)
     "onboarding.read-only",
     "onboarding.account-continue", "onboarding.signer-continue", "onboarding.inbox-continue",
     "onboarding.keep-current", "onboarding.retry", "onboarding.publish-continue",
-    "onboarding.later", "onboarding.finish", "onboarding.start-conversation",
+    "onboarding.later", "onboarding.privacy-continue", "onboarding.finish",
+    "onboarding.start-conversation",
   };
   for (guint i = 0; i < G_N_ELEMENTS(navigation_actions); i++)
     gtk_widget_class_install_action(widget_class, navigation_actions[i], NULL, nav_action);
@@ -1973,7 +2067,8 @@ gh_onboarding_view_init(GhOnboardingView *self)
   g_signal_connect_swapped(self->custom_entry, "apply", G_CALLBACK(on_custom_apply), self);
   g_signal_connect_swapped(self->custom_entry, "changed", G_CALLBACK(on_custom_changed), self);
   AdwNavigationPage *pages[] = { self->welcome_page, self->account_page, self->signer_page,
-                                 self->inbox_page, self->confirm_page, self->done_page };
+                                 self->inbox_page, self->confirm_page, self->privacy_page,
+                                 self->done_page };
   for (guint i = 0; i < G_N_ELEMENTS(pages); i++)
     g_signal_connect(pages[i], "shown", G_CALLBACK(on_page_shown), self);
   gtk_widget_action_set_enabled(GTK_WIDGET(self), "onboarding.account-continue", FALSE);
@@ -2024,9 +2119,9 @@ gh_onboarding_attach(GhWindow *window, const GhInboxSetupConfig *config)
   g_autoptr(GSimpleAction) setup = g_simple_action_new("setup-inbox", NULL);
   g_signal_connect_object(setup, "activate", G_CALLBACK(on_setup_inbox), view, 0);
   g_action_map_add_action(G_ACTION_MAP(window), G_ACTION(setup));
-  /* First run: no Groundhog account has been chosen yet. */
+  /* An empty identity alone cannot distinguish first run from Read-Only. */
   g_autofree gchar *current = g_settings_get_string(config->settings, "current-npub");
-  if (!*current) {
+  if (!*current && !g_settings_get_boolean(config->settings, "onboarding-read-only-chosen")) {
     gh_onboarding_view_show_welcome(view);
     show_onboarding(view);
   }

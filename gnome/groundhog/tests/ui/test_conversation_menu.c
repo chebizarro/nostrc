@@ -992,7 +992,8 @@ test_gui_blocked_page(void)
   g_assert_cmpstr(adw_preferences_row_get_title(ADW_PREFERENCES_ROW(first)), ==, short1);
   g_assert_true(g_str_has_prefix(adw_action_row_get_subtitle(first), npub1));
   g_assert_nonnull(strstr(adw_action_row_get_subtitle(first), "messages were deleted"));
-  g_assert_cmpstr(adw_action_row_get_subtitle(second), ==, npub0);
+  g_assert_true(g_str_has_prefix(adw_action_row_get_subtitle(second), npub0));
+  g_assert_nonnull(strstr(adw_action_row_get_subtitle(second), "Blocked in all private conversations"));
   g_assert_false(adw_preferences_row_get_use_markup(ADW_PREFERENCES_ROW(first)));
   GtkWidget *unblock = find_button(GTK_WIDGET(second), "_Unblock");
   g_assert_nonnull(unblock);

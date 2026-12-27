@@ -246,7 +246,8 @@ secret_from_hex(const gchar *hex, nostr_secure_buf *out)
  * is wiped before this returns (never the account's, never reused); or, with
  * upload_key, by that key (a group picture's 0x8002 upload key, W25). */
 static gchar *
-auth_sign_ephemeral(NostrEvent *event, const guint8 *upload_key)
+auth_sign_ephemeral(NostrEvent *event, const guint8 *upload_key, NostrEvent *cleanup,
+                    gchar **cleanup_auth)
 {
   gchar *signed_json = NULL;
   nostr_secure_buf secret = { 0 };
@@ -270,6 +271,14 @@ auth_sign_ephemeral(NostrEvent *event, const guint8 *upload_key)
       char *raw = nostr_event_serialize_compact(event);
       signed_json = raw ? g_strdup(raw) : NULL;
       free(raw);
+      if (signed_json && cleanup) {
+        nostr_event_set_pubkey(cleanup, pubkey);
+        if (nostr_event_sign_secure(cleanup, &secret) == 0) {
+          raw = nostr_event_serialize_compact(cleanup);
+          *cleanup_auth = g_strdup(raw);
+          free(raw);
+        }
+      }
     }
   }
   if (have_secret)
@@ -292,6 +301,8 @@ typedef struct {
   GError *last_error; /* the latest server's failure */
   nostr_secure_buf upload_key; /* keyed upload: its 32 secret bytes (locked, wiped), else empty */
   gboolean public_only; /* servers someone else named: public addresses only */
+  gboolean prepare_cleanup;
+  gchar *cleanup_auth; /* scoped, short-lived authorization; no private key */
   gboolean public_file; /* a public issue file: its type is sent and named */
   gchar *content_type;  /* public file: the sniffed type (else octet-stream) */
   gchar *extension;     /* public file: the type's extension, or NULL */
@@ -301,6 +312,7 @@ static void
 upload_free(gpointer data)
 {
   Upload *upload = data;
+  g_free(upload->cleanup_auth);
   if (upload->upload_key.ptr)
     secure_free(&upload->upload_key);
   g_bytes_unref(upload->ciphertext);
@@ -366,6 +378,7 @@ typedef struct {
   GhNetMode mode;
   gchar *tor_address;
   gboolean public_only, allowed_local, revoked;
+  guint64 expected_bytes;
 } Transfer;
 
 static gchar *
@@ -418,6 +431,51 @@ transfer_caller_cancelled(GCancellable *caller, gpointer data)
   g_cancellable_cancel(G_CANCELLABLE(data));
 }
 
+typedef struct {
+  GWeakRef target;
+  GhBlossomProgressFunc update;
+  gdouble fraction;
+} ProgressObserver;
+
+static void
+observer_free(gpointer data)
+{
+  ProgressObserver *observer = data;
+  g_weak_ref_clear(&observer->target);
+  g_free(observer);
+}
+
+void
+gh_blossom_client_observe_progress(GCancellable *operation, GObject *target,
+                                   GhBlossomProgressFunc callback)
+{
+  g_return_if_fail(G_IS_CANCELLABLE(operation) && G_IS_OBJECT(target) && callback);
+  ProgressObserver *observer = g_new0(ProgressObserver, 1);
+  g_weak_ref_init(&observer->target, target);
+  observer->update = callback;
+  g_object_set_data_full(G_OBJECT(operation), "groundhog-blossom-progress", observer, observer_free);
+}
+
+static void
+on_transfer_progress(GnBlossomClient *client, guint64 transferred, guint64 total, gpointer data)
+{
+  (void)client;
+  Transfer *transfer = data;
+  if (g_cancellable_is_cancelled(transfer->cancel))
+    return;
+  ProgressObserver *observer =
+    g_object_get_data(G_OBJECT(transfer->caller), "groundhog-blossom-progress");
+  guint64 expected = transfer->expected_bytes ? transfer->expected_bytes : total;
+  if (!observer || !expected)
+    return;
+  gdouble fraction = MIN(0.99, (gdouble)transferred / expected);
+  g_autoptr(GObject) target = g_weak_ref_get(&observer->target);
+  if (target && fraction > observer->fraction) {
+    observer->fraction = fraction;
+    observer->update(target, fraction);
+  }
+}
+
 static GnBlossomClient *
 transfer_new(GhBlossomClient *self, const gchar *endpoint, gsize limit, gboolean public_only,
              GCancellable *caller, GError **error)
@@ -448,6 +506,8 @@ transfer_new(GhBlossomClient *self, const gchar *endpoint, gsize limit, gboolean
   if (t->settings)
     t->settings_id = g_signal_connect(t->settings, "changed", G_CALLBACK(transfer_policy_changed), t);
   g_object_set_data_full(G_OBJECT(client), "groundhog-route", t, transfer_free);
+  if (caller && g_object_get_data(G_OBJECT(caller), "groundhog-blossom-progress"))
+    g_signal_connect(client, "progress", G_CALLBACK(on_transfer_progress), t);
   return client;
 }
 
@@ -580,6 +640,7 @@ upload_next(GTask *task)
   if (g_task_return_error_if_cancelled(task)) { g_object_unref(task); return; }
   g_clear_pointer(&upload->server, g_free);
   g_clear_pointer(&upload->host, g_free);
+  g_clear_pointer(&upload->cleanup_auth, g_free);
   while (upload->servers[upload->next] && !upload->server)
     upload->server = normalize_server(upload->servers[upload->next++], &upload->host);
   if (!upload->server) {
@@ -619,7 +680,13 @@ upload_next(GTask *task)
                      on_account_signed, task);
     return;
   }
-  g_autofree gchar *auth = auth_sign_ephemeral(event, upload->upload_key.ptr);
+  NostrEvent *cleanup = upload->prepare_cleanup
+    ? nostr_bud02_create_auth_event(NOSTR_BUD02_ACTION_DELETE, upload->sha256, 0, upload->server)
+    : NULL;
+  g_autofree gchar *auth = auth_sign_ephemeral(event, upload->upload_key.ptr, cleanup,
+                                               &upload->cleanup_auth);
+  if (cleanup)
+    nostr_event_free(cleanup);
   nostr_event_free(event);
   if (!auth) {
     g_task_return_new_error(task, GH_BLOSSOM_ERROR, GH_BLOSSOM_ERROR_SIGNER,
@@ -657,6 +724,21 @@ gh_blossom_client_upload_on_servers_async(GhBlossomClient *self, const gchar *co
   g_return_if_fail(servers != NULL && ciphertext != NULL && sha256_hex != NULL);
   upload_begin(upload_start(self, ciphertext, sha256_hex, servers, NULL, FALSE, cancellable,
                             callback, user_data));
+}
+
+void
+gh_blossom_client_upload_with_cleanup_async(GhBlossomClient *self, const gchar *const *servers,
+                                           GBytes *ciphertext, const gchar *sha256_hex,
+                                           GCancellable *cancellable,
+                                           GAsyncReadyCallback callback, gpointer user_data)
+{
+  GTask *task = upload_start(self, ciphertext, sha256_hex, servers, NULL, FALSE, cancellable,
+                            callback, user_data);
+  if (task) {
+    Upload *upload = g_task_get_task_data(task);
+    upload->prepare_cleanup = TRUE;
+  }
+  upload_begin(task);
 }
 
 void
@@ -776,6 +858,16 @@ gh_blossom_client_upload_finish(GhBlossomClient *self, GAsyncResult *result, gch
   return url;
 }
 
+gchar *
+gh_blossom_client_dup_cleanup_auth(GAsyncResult *result)
+{
+  g_return_val_if_fail(G_IS_TASK(result) &&
+                       g_task_get_source_tag(G_TASK(result)) == gh_blossom_client_upload_async,
+                       NULL);
+  Upload *upload = g_task_get_task_data(G_TASK(result));
+  return upload ? g_strdup(upload->cleanup_auth) : NULL;
+}
+
 /* ---- download -------------------------------------------------------------------- */
 
 void
@@ -841,6 +933,48 @@ gh_blossom_client_dup_public_servers(GhBlossomClient *self, const gchar *const *
 
 /* The path names the blob: its last segment is sha256 (any case), maybe
  * with an extension (BUD-01 GET /<sha256>[.ext]). */
+static void
+on_cleanup_deleted(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)data;
+  g_autoptr(GError) error = NULL;
+  if (!gn_blossom_client_delete_finish(GN_BLOSSOM_CLIENT(source), result, &error))
+    g_debug("Blossom orphan cleanup did not complete");
+}
+
+void
+gh_blossom_client_cleanup(GhBlossomClient *self, const gchar *server, const gchar *hash,
+                          const gchar *signed_auth, const guint8 *key)
+{
+  if (!self || !server || !hash || (!signed_auth && !key))
+    return;
+  g_autofree gchar *endpoint = normalize_server(server, NULL);
+  if (!endpoint)
+    return;
+  const gchar *candidates[] = { endpoint, NULL };
+  g_auto(GStrv) usable = gh_blossom_client_dup_public_servers(self, candidates);
+  if (!usable[0])
+    return;
+
+  g_autofree gchar *key_auth = NULL;
+  if (!signed_auth) {
+    NostrEvent *event = nostr_bud02_create_auth_event(NOSTR_BUD02_ACTION_DELETE, hash, 0, endpoint);
+    if (!event)
+      return;
+    key_auth = auth_sign_ephemeral(event, key, NULL, NULL);
+    nostr_event_free(event);
+    signed_auth = key_auth;
+  }
+  if (!signed_auth)
+    return;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GnBlossomClient) client = transfer_new(self, endpoint, 1024, TRUE, NULL, &error);
+  if (!client)
+    return;
+  Transfer *route = g_object_get_data(G_OBJECT(client), "groundhog-route");
+  gn_blossom_client_delete_async(client, hash, signed_auth, route->cancel, on_cleanup_deleted, NULL);
+}
+
 static gboolean
 path_names_blob(const gchar *path, const gchar *sha256)
 {
@@ -939,6 +1073,7 @@ gh_blossom_client_download_async(GhBlossomClient *self, const gchar *url,
   g_autoptr(GnBlossomClient) client = transfer_new(self, base, limit, TRUE, cancellable, &refused);
   if (!client) { g_task_return_error(task, refused); g_object_unref(task); return; }
   Transfer *transfer = g_object_get_data(G_OBJECT(client), "groundhog-route");
+  transfer->expected_bytes = size;
   gn_blossom_client_download_async(client, url, sha256_hex, transfer->cancel, on_downloaded, task);
 }
 

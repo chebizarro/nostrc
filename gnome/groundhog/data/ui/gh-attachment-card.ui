@@ -111,6 +111,15 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
       </object>
     </child>
     <child>
+      <object class="GtkProgressBar" id="download_progress">
+        <property name="visible">false</property>
+        <property name="hexpand">true</property>
+        <accessibility>
+          <property name="label" translatable="yes">Download Progress</property>
+        </accessibility>
+      </object>
+    </child>
+    <child>
       <object class="GtkBox" id="actions">
         <property name="spacing">6</property>
         <property name="halign">1</property>

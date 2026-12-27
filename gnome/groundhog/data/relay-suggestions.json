@@ -1,7 +1,7 @@
 {
   "version": 1,
   "reviewed": "2026-09-28",
-  "review": "Privacy charter decision D4. Shown unchecked in onboarding's inbox step; none is contacted until the user picks it and confirms. Each relay was checked on the review date with an unauthenticated REQ for kind 1059 addressed to a random pubkey (the same probe Groundhog runs after confirmation) and its NIP-11 document. private_reads is 'yes' only when that REQ was refused as auth-required, 'no' when it was answered, and 'unknown' when it was not checked; Groundhog re-checks after the user confirms and shows the live result. Relays that answered such reads without sign-in, charge for use, or could not be reached on the review date are left out. Keep this list short, and re-review every entry before changing it.",
+  "review": "Privacy charter decision D4. Shown unchecked in onboarding's inbox step; none is contacted until the user picks it and confirms. Each relay was checked on the review date with an unauthenticated REQ for kind 1059 addressed to a random pubkey (the same probe Groundhog runs after confirmation) and its NIP-11 document. private_reads is 'yes' only when that REQ was refused as auth-required, 'no' when it was answered, and 'unknown' when it was not checked; Groundhog re-checks after the user confirms and shows the live result. Relays that answered such reads without sign-in, charge for use, or could not be reached on the review date are left out. Keep this list short. Re-review every entry before a release that changes the list, and at least annually while it ships; do not advance the review date without new evidence.",
   "relays": [
     {
       "url": "wss://relay.nostr.net",

@@ -118,8 +118,15 @@ void gh_net_http_get_accept_prefix_async(GhNetHttp *self, const gchar *uri, cons
  * ::ffff:a.b.c.d, SIIT ::ffff:0:a.b.c.d and NAT64 64:ff9b::/96;
  * local-use NAT64 64:ff9b:1::/48 is refused outright, as are non-global
  * IANA special-purpose ranges. Embedded public IPv4 is required for
- * 6to4 2002::/16, and Teredo 2001::/32 (server and client). */
+ * 6to4 2002::/16, and Teredo 2001::/32 (server and client). Configured local
+ * addresses and directly attached interface prefixes are also refused. */
 gboolean gh_net_address_is_public(GInetAddress *address);
+#ifdef G_OS_UNIX
+/* Same policy over an already-captured interface snapshot (test fixtures). */
+struct ifaddrs;
+gboolean gh_net_address_is_public_on_interfaces(GInetAddress *address,
+                                                const struct ifaddrs *interfaces);
+#endif
 /* Reject literal non-public addresses and local names without resolving DNS. */
 gboolean gh_net_host_is_local(const gchar *host);
 

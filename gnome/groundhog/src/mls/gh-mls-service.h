@@ -755,6 +755,10 @@ void gh_mls_service_set_media_policy_async(GhMlsService *self, GhMlsGroup *group
                                            GCancellable *cancellable,
                                            GAsyncReadyCallback callback,
                                            gpointer user_data);
+/* Once staged, another member may already have received the Commit even
+ * when our application did not see an acknowledgement. */
+gboolean gh_mls_service_change_was_staged(GAsyncResult *result);
+
 const gchar *gh_mls_service_get_account(GhMlsService *self);
 /* libmarmot, for tests and diagnostics (borrowed; one thread). */
 Marmot *gh_mls_service_get_marmot(GhMlsService *self);

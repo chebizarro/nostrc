@@ -913,6 +913,77 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
           </object>
         </child>
         <child>
+          <object class="AdwNavigationPage" id="privacy_page">
+            <property name="tag">privacy</property>
+            <property name="title" translatable="yes">Privacy</property>
+            <property name="child">
+              <object class="AdwToolbarView">
+                <child type="top">
+                  <object class="AdwHeaderBar"></object>
+                </child>
+                <property name="content">
+                  <object class="AdwPreferencesPage">
+                    <child>
+                      <object class="AdwPreferencesGroup">
+                        <property name="description" translatable="yes">Your message history is kept on this device. Other devices only see messages they receive themselves.</property>
+                        <child>
+                          <object class="AdwComboRow" id="privacy_notification_row">
+                            <property name="title" translatable="yes">Notification Content</property>
+                            <property name="model">
+                              <object class="GtkStringList">
+                                <items>
+                                  <item translatable="yes">Hidden</item>
+                                  <item translatable="yes">Sender Name</item>
+                                  <item translatable="yes">Sender and Message</item>
+                                </items>
+                              </object>
+                            </property>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwSwitchRow" id="privacy_background_row">
+                            <property name="title" translatable="yes">Receive Messages When Groundhog Is Closed</property>
+                            <property name="subtitle" translatable="yes">Groundhog stays connected in the background. Change this anytime in Preferences.</property>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwComboRow" id="privacy_network_row">
+                            <property name="title" translatable="yes">Connection</property>
+                            <property name="model">
+                              <object class="GtkStringList">
+                                <items>
+                                  <item translatable="yes">System Settings</item>
+                                  <item translatable="yes">No Proxy</item>
+                                  <item translatable="yes">Tor</item>
+                                </items>
+                              </object>
+                            </property>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="AdwPreferencesGroup">
+                        <child>
+                          <object class="GtkButton" id="privacy_continue">
+                            <property name="label" translatable="yes">_Continue</property>
+                            <property name="action-name">onboarding.privacy-continue</property>
+                            <property name="halign">2</property>
+                            <property name="use-underline">true</property>
+                            <style>
+                              <class name="suggested-action"/>
+                            </style>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                  </object>
+                </property>
+              </object>
+            </property>
+          </object>
+        </child>
+        <child>
           <object class="AdwNavigationPage" id="done_page">
             <property name="tag">done</property>
             <property name="title" translatable="yes">All Set</property>

@@ -227,9 +227,6 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
     </responses>
   </object>
   <object class="AdwAlertDialog" id="block_dialog">
-    <property name="body" translatable="yes">Their messages in this conversation won't be shown or notified on this device, and this request is deleted. They aren't told.
-
-To hear from this person or group here again, start a new message with exactly the same people. That unblocks this conversation.</property>
     <property name="default-response">block-cancel</property>
     <property name="close-response">block-cancel</property>
     <responses>

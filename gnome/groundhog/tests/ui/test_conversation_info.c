@@ -1134,7 +1134,7 @@ test_gui_block(void)
   g_assert_nonnull(strstr(adw_alert_dialog_get_body(alert), "Nobody is told"));
   /* It says how the block is lifted, and that is what lifts it (G18). */
   g_assert_nonnull(strstr(adw_alert_dialog_get_body(alert),
-                          "To unblock it, choose Undo, or later start a new message to Alice."));
+                          "choose Undo, unblock them in Preferences, or start a new message to them."));
   g_assert_cmpstr(adw_alert_dialog_get_close_response(alert), ==, "block-cancel");
 
   confirm(&g, "info.block", "block_dialog", "_Block");

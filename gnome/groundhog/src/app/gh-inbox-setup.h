@@ -191,6 +191,8 @@ typedef struct {
   gboolean offer_relay_list;
   /* The executable's transport capability, not the selected network mode. */
   gboolean tor_available;
+  gboolean offer_notifications; /* onboarding: available in this build */
+  gboolean offer_background;
 } GhInboxSetupConfig;
 
 /* Where the optional kind-10002 relay list stands. */

@@ -295,6 +295,32 @@ static void card_local_and_embedded(void) {
   g_object_unref(rc);
 }
 
+static void card_repost_attribution(void) {
+  if (!gtk_init_check()) { g_test_skip("GTK display unavailable"); return; }
+  g_autofree char *note = signed_event(1, "original text", NULL);
+  g_autoptr(GnNostrReference) ref = reference_for(note);
+  g_autoptr(GtkWidget) widget = g_object_ref_sink(gn_nostr_reference_card_new());
+  GnNostrReferenceCard *card = GN_NOSTR_REFERENCE_CARD(widget);
+  GtkWidget *attribution = child_named(widget, "reference-reposter");
+  GtkWidget *title = child_named(widget, "reference-title");
+
+  gn_nostr_reference_card_set_reference(card, ref, GN_NOSTR_REFERENCE_CARD_ROLE_REPOST, NULL);
+  gn_nostr_reference_card_set_reposter(card, "<Bob>");
+  g_assert_true(gtk_widget_get_visible(attribution));
+  g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(attribution)), ==, "Reposted by <Bob>");
+  g_assert_cmpint(gn_nostr_reference_card_get_state(card), ==, GN_NOSTR_REFERENCE_CARD_INERT);
+  gn_nostr_reference_card_set_preview(card, "Alice", "original text");
+  g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(title)), ==, "Reposted from Alice");
+  g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(attribution)), ==, "Reposted by <Bob>");
+
+  gn_nostr_reference_card_set_reposter(card, "");
+  g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(attribution)), ==, "Reposted by Someone");
+  gn_nostr_reference_card_set_reference(card, ref, GN_NOSTR_REFERENCE_CARD_ROLE_QUOTE, NULL);
+  gn_nostr_reference_card_set_reposter(card, "Bob");
+  g_assert_false(gtk_widget_get_visible(attribution));
+  g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(attribution)), ==, "");
+}
+
 int main(int argc, char **argv) {
   g_setenv("LANGUAGE", "C", TRUE);
   g_test_init(&argc, &argv, NULL);
@@ -302,5 +328,6 @@ int main(int argc, char **argv) {
   g_test_add_func("/reference/resolver-contract", resolver_contract);
   g_test_add_func("/reference/card-inert-and-explicit-fetch", card_inert_and_explicit_fetch);
   g_test_add_func("/reference/card-local-and-embedded", card_local_and_embedded);
+  g_test_add_func("/reference/card-repost-attribution", card_repost_attribution);
   return g_test_run();
 }

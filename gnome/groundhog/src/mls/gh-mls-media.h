@@ -136,6 +136,7 @@ GhMlsAttachment *gh_mls_media_upload_finish(GAsyncResult *result, GError **error
  * the one that asked for an account it knows (nullable; the consent is per
  * server, as for NIP-17). */
 GhMlsAttachment *gh_mls_media_upload_finish_full(GAsyncResult *result, gchar **out_server,
+                                                gchar **out_cleanup_auth,
                                                  GError **error);
 
 /* Step 4: TRUE when a message sent now is in the attachment's epoch

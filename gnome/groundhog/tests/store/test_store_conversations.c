@@ -1419,6 +1419,48 @@ test_list_blocked(void)
   fixture_clear(&f);
 }
 
+/* NO-2: changing participants cannot bypass a one-to-one sender block. */
+static void
+test_sender_block(void)
+{
+  Fixture f;
+  fixture_init(&f, ACCOUNT_A, 0);
+  g_autofree gchar *ap = room_of(ACCOUNT_A, PEER_P, NULL);
+  g_autofree gchar *group = room_of(ACCOUNT_A, PEER_P, PEER_Q);
+  Rumor initial = { .author = PEER_P, .to = { ACCOUNT_A }, .created_at = T0 - 30,
+                    .content = "request" };
+  g_assert_cmpint(deliver(f.model, &initial, "sender-block/initial"), ==, GH_CONVERSATION_ADD_NEW);
+  g_autoptr(GError) error = NULL;
+  g_assert_true(gh_store_conversations_block_and_forget(f.conversations, ap, &error));
+  g_assert_no_error(error);
+  fixture_restart(&f);
+
+  Rumor bypass = { .author = PEER_P, .to = { ACCOUNT_A, PEER_Q }, .created_at = T0 + 1,
+                   .content = "changed participant set" };
+  g_assert_cmpint(deliver(f.model, &bypass, "sender-block/bypass"), ==, GH_CONVERSATION_ADD_HIDDEN);
+  g_assert_null(room(&f, group));
+  g_autofree gchar *rumor = rumor_id(ACCOUNT_A, &bypass);
+  g_assert_true(is_seen(f.store, GH_STORE_SEEN_RUMOR, rumor));
+
+  Rumor other = { .author = PEER_Q, .to = { ACCOUNT_A, PEER_P }, .created_at = T0 + 2,
+                  .content = "other sender in the same room" };
+  g_assert_cmpint(deliver(f.model, &other, "sender-block/other"), ==, GH_CONVERSATION_ADD_NEW);
+  g_assert_nonnull(room(&f, group));
+
+  g_autoptr(GPtrArray) rooms = list_blocked(&f);
+  g_assert_cmpuint(rooms->len, ==, 1);
+  GhStoreBlockedRoom *block = g_ptr_array_index(rooms, 0);
+  g_assert_cmpstr(block->room_id, ==, ap);
+  g_assert_true(block->sender_blocked);
+  g_assert_true(gh_store_conversations_set_blocked(f.conversations, ap, FALSE, &error));
+  g_assert_no_error(error);
+  g_assert_cmpint(deliver(f.model, &bypass, "sender-block/replay"), ==,
+                  GH_CONVERSATION_ADD_DUPLICATE);
+  bypass.created_at = T0 + 3;
+  g_assert_cmpint(deliver(f.model, &bypass, "sender-block/later"), ==, GH_CONVERSATION_ADD_NEW);
+  fixture_clear(&f);
+}
+
 /* ---- EX-4 / EX-6: expiry at admission, no resurrection ------------------------------------------- */
 
 static void
@@ -2413,6 +2455,7 @@ main(int argc, char **argv)
                   test_delete_before_message);
   g_test_add_func("/groundhog/store-conversations/notify-state", test_notify_state);
   g_test_add_func("/groundhog/store-conversations/list-blocked", test_list_blocked);
+  g_test_add_func("/groundhog/store-conversations/sender-block", test_sender_block);
   g_test_add_func("/groundhog/store-conversations/ex4-ex6/expiry", test_expiry);
   g_test_add_func("/groundhog/store-conversations/st12/legacy-seen", test_st12_legacy_seen);
   g_test_add_func("/groundhog/store-conversations/rejected-namespace", test_rejected_namespace);
