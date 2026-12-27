@@ -130,4 +130,70 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
       <attribute name="action">account.open</attribute>
     </item>
   </menu>
+  <object class="GtkBox" id="account_box">
+    <property name="orientation">1</property>
+    <property name="spacing">6</property>
+    <property name="width-request">270</property>
+    <property name="margin-top">8</property>
+    <property name="margin-bottom">8</property>
+    <child>
+      <object class="GtkLabel">
+        <property name="label" translatable="yes">Account</property>
+        <property name="halign">1</property>
+        <property name="margin-start">12</property>
+        <style>
+          <class name="heading"/>
+        </style>
+      </object>
+    </child>
+    <child>
+      <object class="GtkScrolledWindow">
+        <property name="hscrollbar-policy">2</property>
+        <property name="vscrollbar-policy">1</property>
+        <property name="max-content-height">330</property>
+        <property name="propagate-natural-height">true</property>
+        <child>
+          <object class="GtkListBox" id="accounts_list">
+            <property name="selection-mode">1</property>
+            <style>
+              <class name="boxed-list"/>
+            </style>
+          </object>
+        </child>
+      </object>
+    </child>
+    <child>
+      <object class="GtkSeparator"></object>
+    </child>
+    <child>
+      <object class="GtkButton" id="add_remote">
+        <property name="label" translatable="yes">Add Remote Signer…</property>
+        <property name="use-underline">true</property>
+        <property name="action-name">account.add-remote</property>
+        <style>
+          <class name="flat"/>
+        </style>
+      </object>
+    </child>
+    <child>
+      <object class="GtkButton" id="remove_remote">
+        <property name="label" translatable="yes">Remove Remote Signer…</property>
+        <property name="use-underline">true</property>
+        <property name="action-name">account.remove-remote</property>
+        <style>
+          <class name="flat"/>
+        </style>
+      </object>
+    </child>
+    <child>
+      <object class="GtkButton" id="refresh_accounts">
+        <property name="label" translatable="yes">_Refresh Accounts</property>
+        <property name="use-underline">true</property>
+        <property name="action-name">account.refresh</property>
+        <style>
+          <class name="flat"/>
+        </style>
+      </object>
+    </child>
+  </object>
 </interface>
