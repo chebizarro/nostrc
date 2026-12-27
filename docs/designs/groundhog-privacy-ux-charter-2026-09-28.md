@@ -1114,7 +1114,7 @@ If blueprint-compiler 0.12 (the CI version) rejects a `template ListHeader` insi
    - Show the discovered list with each relay's result: reachable, requires sign-in to read (good), or open.
    - If there is none, show the suggestions from D4 as unchecked check rows, plus an `Adw.EntryRow` for adding a relay (`wss://` validated).
    - [Publish]: sign the 10050 via the signer and publish through `GhRelayPublish` to own write and inbox relays, reporting per relay honestly.
-   - [Set Up Later] leaves a persistent banner, "Set up private messaging so people can reach you".
+   - [Set Up Later] leaves a persistent banner, "People can’t reach you yet".
    - Copy follows §2.2.
 5. **privacy.**
    - `Adw.ComboRow` for notification content (Hidden, Sender Name, Sender and Message).
@@ -1274,8 +1274,8 @@ UX-1 and UX-2 (§9) test these layouts.
 | 4 | Signer denied or timed out | message status | "Not sent: approval was declined" | Retry |
 | 5 | Offline | banner | "Offline — messages will send when you're back online" | — |
 | 6 | Tor unreachable | banner | "Can't reach Tor — Groundhog won't connect without it" | [Network Settings] |
-| 7 | Own 10050 missing | banner | "Set up private messaging so people can reach you" | [Set Up] |
-| 8 | All inbox relays unreachable | banner | "Can't reach your message relays" | [Details] |
+| 7 | Own 10050 missing | banner | "People can’t reach you yet" | [Set Up] |
+| 8 | All inbox relays unreachable | banner | "Can’t reach message relays" | [Details] |
 | 9 | No conversations | sidebar `empty` | "No Conversations — Start a private conversation or join a group" | [New Message] |
 | 10 | No search results | sidebar `no_results` | "No Results" | — |
 | 11 | Recipient has no inbox | conversation banner + composer | "Alice hasn't set up private messaging yet" | — |

@@ -1008,7 +1008,7 @@ assert_setup_banner(Fixture *f)
   gh_test_spin_until(banner_is_no_relays, f);
   AdwBanner *banner = gh_sidebar_page_get_banner(gh_window_get_sidebar(f->window));
   g_assert_cmpstr(banner_title(f), ==,
-                  "No relay is set up yet, so Groundhog can't receive messages");
+                  "No relays set up yet");
   g_assert_cmpstr(adw_banner_get_button_label(banner), ==, "Set Up");
   g_assert_cmpstr(gtk_actionable_get_action_name(GTK_ACTIONABLE(banner)), ==,
                   GH_STATUS_ACTION_SETUP_INBOX);

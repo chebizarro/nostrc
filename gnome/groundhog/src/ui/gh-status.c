@@ -152,15 +152,15 @@ static const struct {
   /* [Set Up]: the onboarding inbox step chooses message relays and, with
    * none set up, the relays Groundhog finds them on. */
   { GH_STATUS_BANNER_NO_RELAYS,
-    N_("No relay is set up yet, so Groundhog can't receive messages"), TRUE,
+    N_("No relays set up yet"), TRUE,
     N_("Set Up"), GH_STATUS_ACTION_SETUP_INBOX },
   { GH_STATUS_BANNER_LOOKUP_FAILED,
     N_("Can't reach your relays to find where your messages arrive"), TRUE, NULL, NULL },
   { GH_STATUS_BANNER_INBOX_MISSING,
-    N_("Set up private messaging so people can reach you"), TRUE,
+    N_("People can’t reach you yet"), TRUE,
     N_("Set Up"), GH_STATUS_ACTION_SETUP_INBOX },
   { GH_STATUS_BANNER_INBOX_UNREACHABLE,
-    N_("Can't reach your message relays"), TRUE, N_("Details"), GH_STATUS_ACTION_INBOX_DETAILS },
+    N_("Can’t reach message relays"), TRUE, N_("Details"), GH_STATUS_ACTION_INBOX_DETAILS },
   { GH_STATUS_BANNER_STORE_EPHEMERAL,
     N_("Messages aren't saved on this device — they're gone when Groundhog closes"), FALSE,
     NULL, NULL },

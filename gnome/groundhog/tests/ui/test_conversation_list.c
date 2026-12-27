@@ -1033,7 +1033,7 @@ test_empty_and_banner(Fixture *f, gconstpointer data)
   gh_status_set_inbox(status, GH_STATUS_INBOX_MISSING, NULL);
   g_assert_true(adw_banner_get_revealed(banner));
   g_assert_cmpstr(adw_banner_get_title(banner), ==,
-                  "Set up private messaging so people can reach you");
+                  "People can’t reach you yet");
   gh_status_set_inbox(status, GH_STATUS_INBOX_ERROR, "The DM seen-set is unusable: disk");
   g_assert_cmpstr(gtk_stack_get_visible_child_name(stack), ==, "error");
   g_assert_cmpstr(adw_status_page_get_description(
@@ -1377,7 +1377,7 @@ test_inbox_status_wiring(void)
   AdwBanner *banner = gh_sidebar_page_get_banner(gh_window_get_sidebar(window));
   g_assert_true(adw_banner_get_revealed(banner));
   g_assert_cmpstr(adw_banner_get_title(banner), ==,
-                  "No relay is set up yet, so Groundhog can't receive messages");
+                  "No relays set up yet");
   /* Previews follow the show-message-previews key (charter §7.11, G01). */
   g_assert_cmpint(gh_sidebar_page_get_show_previews(gh_window_get_sidebar(window)), ==,
                   g_settings_get_boolean(settings, "show-message-previews"));

@@ -651,14 +651,14 @@ test_status_banners(void)
     const char *title;
   } inbox[] = {
     { GH_STATUS_INBOX_NO_SOURCES, GH_STATUS_BANNER_NO_RELAYS,
-      "No relay is set up yet, so Groundhog can't receive messages" },
+      "No relays set up yet" },
     { GH_STATUS_INBOX_LOOKING, GH_STATUS_BANNER_LOOKING,
       "Looking for your message relays…" },
     { GH_STATUS_INBOX_LOOKUP_FAILED, GH_STATUS_BANNER_LOOKUP_FAILED,
       "Can't reach your relays to find where your messages arrive" },
     /* #7 */
     { GH_STATUS_INBOX_MISSING, GH_STATUS_BANNER_INBOX_MISSING,
-      "Set up private messaging so people can reach you" },
+      "People can’t reach you yet" },
     { GH_STATUS_INBOX_CONNECTING, GH_STATUS_BANNER_CONNECTING,
       "Connecting to your message relays…" },
     { GH_STATUS_INBOX_BACKFILLING, GH_STATUS_BANNER_BACKFILLING,
@@ -666,7 +666,7 @@ test_status_banners(void)
     { GH_STATUS_INBOX_LIVE, GH_STATUS_BANNER_NONE, NULL },
     /* #8 */
     { GH_STATUS_INBOX_UNREACHABLE, GH_STATUS_BANNER_INBOX_UNREACHABLE,
-      "Can't reach your message relays" },
+      "Can’t reach message relays" },
     { GH_STATUS_INBOX_ERROR, GH_STATUS_BANNER_INBOX_ERROR,
       "Can't receive messages on this device" },
     { GH_STATUS_INBOX_INACTIVE, GH_STATUS_BANNER_NONE, NULL },
