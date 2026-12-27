@@ -941,6 +941,8 @@ foreach(size 48 64 128 256 512)
   install(FILES ${GROUNDHOG_DATA}/icons/${size}x${size}/apps/org.nostr.Groundhog.png
           DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/${size}x${size}/apps)
 endforeach()
+install(FILES ${GROUNDHOG_DATA}/icons/symbolic/apps/org.nostr.Groundhog-symbolic.svg
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/symbolic/apps)
 
 if (BUILD_TESTING)
   add_test(NAME groundhog-version COMMAND groundhog --version)
@@ -1018,9 +1020,9 @@ if (BUILD_TESTING)
   find_program(APPSTREAMCLI appstreamcli)
   if (APPSTREAMCLI)
     add_test(NAME groundhog-metainfo
-      COMMAND ${APPSTREAMCLI} validate --no-net ${GROUNDHOG_DATA}/org.nostr.Groundhog.metainfo.xml)
+      COMMAND ${APPSTREAMCLI} validate --strict --no-net ${GROUNDHOG_DATA}/org.nostr.Groundhog.metainfo.xml)
     add_test(NAME groundhog-metainfo-merged
-      COMMAND ${APPSTREAMCLI} validate --no-net ${CMAKE_CURRENT_BINARY_DIR}/org.nostr.Groundhog.metainfo.xml)
+      COMMAND ${APPSTREAMCLI} validate --strict --no-net ${CMAKE_CURRENT_BINARY_DIR}/org.nostr.Groundhog.metainfo.xml)
   endif()
   # nostrc-gofet.10: every C/Blueprint source with _()/N_()/C_()/ngettext
   # strings must be listed in po/POTFILES, or extraction is silently partial.

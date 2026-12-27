@@ -41,6 +41,7 @@ override_dh_auto_install:
 	! grep -rq '@[A-Z_]*@' debian/groundhog-messenger/usr/share/dbus-1 debian/grotto/usr/share/dbus-1
 	# Locale catalogs ship with the app (nostrc-gofet.10).
 	test -f debian/groundhog-messenger/usr/share/locale/en@pseudo/LC_MESSAGES/groundhog.mo
+	test -f debian/groundhog-messenger/usr/share/icons/hicolor/symbolic/apps/org.nostr.Groundhog-symbolic.svg
 	test -f debian/groundhog-messenger/usr/share/locale/en@pseudo/LC_MESSAGES/nostr-gtk.mo
 
 # The JSON backend in /usr/lib/<triplet>/<app>/ is private to each app: no

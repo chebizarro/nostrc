@@ -71,6 +71,7 @@ package_groundhog() {
   DESTDIR="$pkgdir" cmake --install build/gnome/groundhog
   # Locale catalogs ship with the app (nostrc-gofet.10).
   test -f "$pkgdir/usr/share/locale/en@pseudo/LC_MESSAGES/groundhog.mo"
+  test -f "$pkgdir/usr/share/icons/hicolor/symbolic/apps/org.nostr.Groundhog-symbolic.svg"
   install -Dm644 "groundhog-${_version}/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "groundhog-${_version}/gnome/groundhog/data/icons/COPYING" \
     "$pkgdir/usr/share/licenses/$pkgname/COPYING.icons"
