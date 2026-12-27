@@ -46,8 +46,9 @@ gboolean gh_store_mls_member_save(GhStore *store, const gchar *group_hex, const 
 /* Forgets one device (it left the group). */
 gboolean gh_store_mls_member_delete(GhStore *store, const gchar *group_hex, const gchar *account,
                                     const gchar *signature_key, GError **error);
-/* Forgets every device record, the refused Commit and the routing record of
- * a group. */
+/* Final group end only: forgets device records, the refused Commit, routing
+ * records and convergence message metadata. Keeps processed ids and the
+ * conversation history. */
 gboolean gh_store_mls_member_forget_group(GhStore *store, const gchar *group_hex,
                                           GError **error);
 

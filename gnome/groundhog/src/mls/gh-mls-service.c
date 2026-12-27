@@ -1771,10 +1771,11 @@ forget_group_records(GhMlsGroup *group)
 {
   if (group->records_forgotten)
     return;
-  group->records_forgotten = TRUE;
   g_autoptr(GError) error = NULL;
-  if (!gh_store_mls_member_forget_group(group->service->store, group->gid_hex, &error))
-    g_message("Groundhog could not forget an ended group's members: %s", error->message);
+  if (gh_store_mls_member_forget_group(group->service->store, group->gid_hex, &error))
+    group->records_forgotten = TRUE;
+  else
+    g_message("Groundhog could not forget an ended group's records: %s", error->message);
   if (group->refused_json) {
     g_clear_pointer(&group->refused_json, g_free);
     group->refusal = GH_MLS_REFUSAL_NONE;
@@ -2136,6 +2137,8 @@ group_refresh(GhMlsGroup *group)
   group->removal_final = removal_final;
   gboolean ended_now = group->active && !active;
   if (group->active != active) {
+    if (active)
+      group->records_forgotten = FALSE; /* A new membership can end again. */
     group->active = active;
     g_object_notify_by_pspec(object, group_props[GROUP_PROP_ACTIVE]);
   }
