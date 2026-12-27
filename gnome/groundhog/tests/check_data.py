@@ -2,6 +2,7 @@
 """Check the installed Groundhog identity contract without a graphical session."""
 
 import configparser
+import re
 from pathlib import Path
 import sys
 import xml.etree.ElementTree as ET
@@ -86,4 +87,12 @@ assert blueprints, "no Blueprint sources in data/ui"
 assert blueprints == compiled, f"data/ui .blp/.ui mismatch: {sorted(blueprints ^ compiled)}"
 assert {f"ui/{name}.ui" for name in blueprints} <= files
 assert {name for name in files if name.startswith("ui/")} == {f"ui/{n}.ui" for n in blueprints}
+window_blp = (data / "ui" / "gh-window.blp").read_text(encoding="utf-8")
+assert re.findall(r'^\s*icon-name:\s*"([^"\n]+)"\s*;', window_blp, re.MULTILINE) == [app_id], (
+    "gh-window.blp icon-name must match the app ID"
+)
+window_ui = ET.parse(data / "ui" / "gh-window.ui")
+assert window_ui.findtext("./template[@class='GhWindow']/property[@name='icon-name']") == app_id, (
+    "gh-window.ui icon-name must match the app ID"
+)
 print("Groundhog app ID, desktop, service, metadata, schema, resources and UI agree")
