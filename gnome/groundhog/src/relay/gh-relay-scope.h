@@ -287,6 +287,11 @@ const gchar *gh_relay_scope_get_isolation(const GhRelayScope *scope);
  * discarded. EVENT validates signed NIP-01 JSON and deduplicates 4096 IDs. */
 void gh_relay_scope_event(GhRelayScope *scope, const gchar *url,
                           const gchar *event_json);
+/* Only for the private GNostr subscription's event callback: libnostr
+ * verifies network EVENTs before GNostr queues them for main-thread delivery.
+ * Other transports must use gh_relay_scope_event(). */
+void gh_relay_scope_event_from_gnostr(GhRelayScope *scope, const gchar *url,
+                                      const gchar *event_json);
 void gh_relay_scope_eose(GhRelayScope *scope, const gchar *url);
 void gh_relay_scope_notice(GhRelayScope *scope, const gchar *url,
                            GhRelayNotice notice, const gchar *event_id,

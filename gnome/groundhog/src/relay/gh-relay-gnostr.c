@@ -49,7 +49,7 @@ on_event(GNostrSubscription *subscription, const gchar *json, gpointer data)
   (void)subscription;
   GhGnostrHandle *handle = data;
   if (!handle->closed)
-    gh_relay_scope_event(handle->scope, handle->url, json);
+    gh_relay_scope_event_from_gnostr(handle->scope, handle->url, json);
 }
 
 static void
