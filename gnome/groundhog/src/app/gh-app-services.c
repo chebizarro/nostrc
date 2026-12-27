@@ -1826,9 +1826,7 @@ preferences_unblock(gpointer data, const gchar *room_id, GError **error)
 static void
 sync_preferences_account(GhAccountController *accounts, gpointer dialog)
 {
-#if GROUNDHOG_HAVE_INBOX
   GhAppServices *self = g_object_get_data(G_OBJECT(dialog), "gh-app-services");
-#endif
   const gchar *npub = gh_account_controller_get_active_npub(accounts);
 #if GROUNDHOG_HAVE_INBOX
   g_autofree gchar *pubkey = npub ? gh_identity_pubkey_hex(npub) : NULL;
@@ -1837,7 +1835,8 @@ sync_preferences_account(GhAccountController *accounts, gpointer dialog)
   const gchar *label = NULL;
   for (guint i = 0; npub && identities && i < identities->len; i++) {
     GhIdentityInfo *info = g_ptr_array_index(identities, i);
-    if (g_strcmp0(info->npub, npub) == 0)
+    if (g_strcmp0(info->npub, npub) == 0 &&
+        info->backend == gh_account_controller_get_active_backend(accounts))
       label = info->label;
   }
 #if GROUNDHOG_HAVE_INBOX && GROUNDHOG_HAVE_OUTBOX
@@ -1846,6 +1845,34 @@ sync_preferences_account(GhAccountController *accounts, gpointer dialog)
     label = name;
 #endif
   gh_preferences_dialog_set_account(GH_PREFERENCES_DIALOG(dialog), npub, label);
+
+  /* signer-method is migration/rollback state, not the account’s request. */
+  g_autofree gchar *requested_npub = g_settings_get_string(self->settings, "current-npub");
+  g_autofree gchar *requested_backend = g_settings_get_string(self->settings, "current-backend");
+  const gchar *selected = !*requested_npub ? NULL :
+    g_str_equal(requested_backend, "nip46") ? _("Remote Signer (NIP-46)") : _("Grotto");
+  const gchar *resolved = _("Unavailable");
+  if (npub && gh_account_controller_get_active_backend(accounts) == GH_SIGNER_BACKEND_NIP46) {
+    switch (gh_account_controller_get_remote_state(accounts)) {
+    case GH_REMOTE_SIGNER_READY:
+      if (gh_account_controller_can_call_signer(accounts))
+        resolved = _("Remote Signer (NIP-46)");
+      break;
+    case GH_REMOTE_SIGNER_CONNECTING:
+    case GH_REMOTE_SIGNER_LOADING_CREDENTIAL: resolved = _("Connecting to remote signer…"); break;
+    case GH_REMOTE_SIGNER_OFFLINE: resolved = _("Remote signer is offline"); break;
+    case GH_REMOTE_SIGNER_LOCKED: resolved = _("Remote signer is locked"); break;
+    default: break;
+    }
+  } else if (npub) {
+    switch (gh_account_controller_get_signer_availability(accounts)) {
+    case GH_SIGNER_AVAILABILITY_RUNNING: resolved = _("Grotto"); break;
+    case GH_SIGNER_AVAILABILITY_ACTIVATABLE: resolved = _("Grotto starts when needed"); break;
+    case GH_SIGNER_AVAILABILITY_UNKNOWN: resolved = _("Checking for Grotto…"); break;
+    default: break;
+    }
+  }
+  gh_preferences_dialog_set_signer(GH_PREFERENCES_DIALOG(dialog), selected, resolved);
 #if GROUNDHOG_HAVE_INBOX
   /* The account's own picture is eligible by the cache's policy (the
    * switcher feeds it the identities), never by a consent written here. */
@@ -2308,6 +2335,43 @@ start_agent_chat(const gchar *raw, GtkWidget *from, gpointer data)
 }
 #endif
 
+#if GROUNDHOG_HAVE_INBOX
+static void
+sync_preferences_inbox_status(GhDmInbox *inbox, GhPreferencesDialog *dialog)
+{
+  const gchar *const *urls = gh_dm_inbox_get_relays(inbox);
+  g_autoptr(GPtrArray) states = g_ptr_array_new();
+  for (guint i = 0; urls && urls[i]; i++) {
+    const gchar *label;
+    switch (gh_dm_inbox_get_relay_state(inbox, urls[i], NULL)) {
+    case GH_DM_INBOX_RELAY_CONNECTING: label = _("Connecting"); break;
+    case GH_DM_INBOX_RELAY_WAITING_FOR_APPROVAL: label = _("Waiting for signer approval"); break;
+    case GH_DM_INBOX_RELAY_BACKFILLING: label = _("Receiving earlier messages"); break;
+    case GH_DM_INBOX_RELAY_LIVE: label = _("Connected"); break;
+    case GH_DM_INBOX_RELAY_INCOMPLETE: label = _("Some earlier messages are unavailable"); break;
+    case GH_DM_INBOX_RELAY_AUTH_REQUIRED: label = _("Sign-in required"); break;
+    case GH_DM_INBOX_RELAY_FAILED: label = _("Connection or subscription failed"); break;
+    default: label = _("Not connected"); break;
+    }
+    g_ptr_array_add(states, (gpointer)label);
+  }
+  gh_preferences_dialog_set_relay_status(dialog, urls,
+                                         (const gchar *const *)states->pdata);
+}
+#endif
+
+#if GROUNDHOG_HAVE_ACCOUNT_STORE
+static void
+sync_preferences_storage(GhAccountStore *account_store, GhPreferencesDialog *dialog)
+{
+  GhAccountStoreState state = gh_account_store_get_state(account_store);
+  GhStore *store = state == GH_ACCOUNT_STORE_OPEN ?
+                   gh_account_store_get_store(account_store) : NULL;
+  gh_preferences_dialog_set_message_store(dialog, store ? gh_store_get_path(store) : NULL,
+                                           state == GH_ACCOUNT_STORE_EPHEMERAL);
+}
+#endif
+
 /* page: the page to show (NULL: the dialog's first). */
 static void
 present_preferences(GhAppServices *self, const gchar *page)
@@ -2329,6 +2393,15 @@ present_preferences(GhAppServices *self, const gchar *page)
   g_set_weak_pointer(&self->preferences_dialog, dialog);
   g_object_set_data(G_OBJECT(dialog), "gh-app-services", self);
   g_object_set_data(G_OBJECT(dialog), "gh-accounts", self->accounts);
+  gh_preferences_dialog_set_inbox_editor_available(dialog, G_IS_ACTION_GROUP(window) &&
+    g_action_group_has_action(G_ACTION_GROUP(window), "setup-inbox"));
+#if GROUNDHOG_HAVE_INBOX
+  if (self->inbox) {
+    sync_preferences_inbox_status(self->inbox, dialog);
+    g_signal_connect_object(self->inbox, "changed", G_CALLBACK(sync_preferences_inbox_status),
+                            dialog, 0);
+  }
+#endif
 #if GROUNDHOG_HAVE_NEW_MESSAGE && GROUNDHOG_HAVE_MLS_UI
   gh_preferences_dialog_set_agent_start_func(dialog, start_agent_chat, self);
 #endif
@@ -2363,6 +2436,9 @@ present_preferences(GhAppServices *self, const gchar *page)
     gh_preferences_dialog_set_badges_backend(dialog, &self->badges_backend);
 #endif
 #endif
+  sync_preferences_storage(self->account_store, dialog);
+  g_signal_connect_object(self->account_store, "changed", G_CALLBACK(sync_preferences_storage),
+                          dialog, 0);
   gh_preferences_dialog_set_forget_func(dialog, preferences_forget_async,
                                         preferences_forget_finish,
                                         G_OBJECT(self->account_store));
@@ -2412,37 +2488,7 @@ on_inbox_details(GSimpleAction *action, GVariant *parameter, gpointer data)
 {
   (void)action;
   (void)parameter;
-  GhAppServices *self = data;
-  GtkWindow *window = gtk_application_get_active_window(self->app);
-  if (!window)
-    return;
-  g_autoptr(GString) body = g_string_new(NULL);
-#if GROUNDHOG_HAVE_INBOX
-  const gchar *const *urls = self->inbox ? gh_dm_inbox_get_relays(self->inbox) : NULL;
-  for (guint i = 0; urls && urls[i]; i++) {
-    const gchar *label;
-    switch (gh_dm_inbox_get_relay_state(self->inbox, urls[i], NULL)) {
-    case GH_DM_INBOX_RELAY_CONNECTING: label = _("Connecting"); break;
-    case GH_DM_INBOX_RELAY_WAITING_FOR_APPROVAL: label = _("Waiting for signer approval"); break;
-    case GH_DM_INBOX_RELAY_BACKFILLING: label = _("Receiving earlier messages"); break;
-    case GH_DM_INBOX_RELAY_LIVE: label = _("Connected"); break;
-    case GH_DM_INBOX_RELAY_INCOMPLETE: label = _("Some earlier messages are unavailable"); break;
-    case GH_DM_INBOX_RELAY_AUTH_REQUIRED: label = _("Sign-in required"); break;
-    case GH_DM_INBOX_RELAY_FAILED: label = _("Connection or subscription failed"); break;
-    default: label = _("Not connected"); break;
-    }
-    if (i)
-      g_string_append_c(body, '\n');
-    /* TRANSLATORS: a relay URL followed by its current connection state. */
-    g_string_append_printf(body, _("%s — %s"), urls[i], label);
-  }
-#endif
-  AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(
-    _("Message Relay Details"), body->len ? body->str : _("No message relays are connected")));
-  adw_alert_dialog_add_response(dialog, "close", _("_Close"));
-  adw_alert_dialog_set_close_response(dialog, "close");
-  adw_alert_dialog_set_default_response(dialog, "close");
-  adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(window));
+  present_preferences(data, "network");
 }
 
 static gboolean

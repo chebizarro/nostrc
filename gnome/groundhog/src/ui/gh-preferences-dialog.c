@@ -195,6 +195,15 @@ struct _GhPreferencesDialog {
   GDestroyNotify attachments_destroy;
   Binding *blossom_binding;
   /* nostrc-mi1z: Where People Reach You. */
+  AdwActionRow *storage_used_row;
+  GCancellable *storage_size_cancel;
+  AdwActionRow *identity_verify_row;
+  AdwAlertDialog *identity_verify_dialog;
+  AdwActionRow *signer_selected_row;
+  AdwActionRow *signer_resolved_row;
+  GtkWidget *private_relays_row;
+  gboolean inbox_editor_available;
+  GtkListBox *relay_status_list;
   GtkWidget *published_relays_group;
   AdwPreferencesGroup *inbox_relays_group;
   GtkListBox *inbox_relays_list;
@@ -1570,6 +1579,36 @@ change_relays_activated(GtkWidget *widget, const gchar *action, GVariant *parame
 }
 
 void
+gh_preferences_dialog_set_inbox_editor_available(GhPreferencesDialog *self, gboolean available)
+{
+  g_return_if_fail(GH_IS_PREFERENCES_DIALOG(self));
+  self->inbox_editor_available = available;
+  gtk_widget_set_visible(self->private_relays_row, available && self->account_npub);
+}
+
+void
+gh_preferences_dialog_set_relay_status(GhPreferencesDialog *self,
+                                       const gchar *const *urls,
+                                       const gchar *const *states)
+{
+  g_return_if_fail(GH_IS_PREFERENCES_DIALOG(self));
+  guint i = 0;
+  for (; urls && urls[i]; i++) {
+    GtkListBoxRow *existing = gtk_list_box_get_row_at_index(self->relay_status_list, i);
+    AdwActionRow *row = existing ? ADW_ACTION_ROW(existing) :
+                                  ADW_ACTION_ROW(adw_action_row_new());
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), urls[i]);
+    adw_action_row_set_subtitle(row, states[i]);
+    if (!existing)
+      gtk_list_box_append(self->relay_status_list, GTK_WIDGET(row));
+  }
+  GtkListBoxRow *extra;
+  while ((extra = gtk_list_box_get_row_at_index(self->relay_status_list, i)))
+    gtk_list_box_remove(self->relay_status_list, GTK_WIDGET(extra));
+}
+
+void
 gh_preferences_dialog_set_published_relays(GhPreferencesDialog *self,
                                            const gchar *const *inbox_relays,
                                            const gchar *const *write_relays,
@@ -1596,9 +1635,8 @@ setup_relays_activated(GtkWidget *widget, const char *name, GVariant *parameter)
   (void)name;
   (void)parameter;
   GtkRoot *root = gtk_widget_get_root(widget);
-  if (root)
-    gtk_widget_activate_action(GTK_WIDGET(root), "win.setup-inbox", NULL);
-  adw_dialog_close(ADW_DIALOG(widget));
+  if (root && gtk_widget_activate_action(GTK_WIDGET(root), "win.setup-inbox", NULL))
+    adw_dialog_close(ADW_DIALOG(widget));
 }
 
 void
@@ -1986,6 +2024,113 @@ short_npub(const gchar *npub)
   return len > 16 ? g_strdup_printf("%.10s…%s", npub, npub + len - 6) : g_strdup(npub);
 }
 
+static void
+verify_key_activated(GtkWidget *widget, const gchar *action, GVariant *parameter)
+{
+  (void)action;
+  (void)parameter;
+  GhPreferencesDialog *self = GH_PREFERENCES_DIALOG(widget);
+  if (!self->account_npub || self->identity_verify_dialog)
+    return;
+
+  AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(
+    _("Verify Public Key"),
+    _("Compare this entire public key with the one on your other device, "
+      "or read it aloud to someone you trust. Groundhog doesn’t send it anywhere.")));
+  GtkWidget *key = gtk_label_new(self->account_npub);
+  gtk_label_set_selectable(GTK_LABEL(key), TRUE);
+  gtk_label_set_wrap(GTK_LABEL(key), TRUE);
+  gtk_label_set_wrap_mode(GTK_LABEL(key), PANGO_WRAP_WORD_CHAR);
+  adw_alert_dialog_set_extra_child(dialog, key);
+  adw_alert_dialog_add_response(dialog, "close", _("_Close"));
+  adw_alert_dialog_set_default_response(dialog, "close");
+  g_set_weak_pointer(&self->identity_verify_dialog, dialog);
+  adw_dialog_present(ADW_DIALOG(dialog), widget);
+}
+
+static void
+message_store_size_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
+{
+  (void)source;
+  const gchar *path = data;
+  const gchar *suffixes[] = { "", "-wal", "-shm" };
+  guint64 total = 0;
+  for (guint i = 0; i < G_N_ELEMENTS(suffixes); i++) {
+    g_autofree gchar *name = g_strconcat(path, suffixes[i], NULL);
+    g_autoptr(GFile) file = g_file_new_for_path(name);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GFileInfo) info = g_file_query_info(file,
+      G_FILE_ATTRIBUTE_STANDARD_TYPE "," G_FILE_ATTRIBUTE_STANDARD_SIZE,
+      G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, cancel, &error);
+    if (!info) {
+      if (i > 0 && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
+        continue;  /* Sidecars may not exist. */
+      g_task_return_error(task, g_steal_pointer(&error));
+      return;
+    }
+    goffset size = g_file_info_get_size(info);
+    if (g_file_info_get_file_type(info) != G_FILE_TYPE_REGULAR ||
+        size < 0 || G_MAXUINT64 - total < (guint64)size) {
+      g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "Invalid store file");
+      return;
+    }
+    total += (guint64)size;
+  }
+  guint64 *result = g_new(guint64, 1);
+  *result = total;
+  g_task_return_pointer(task, result, g_free);
+}
+
+static void
+message_store_size_done(GObject *row, GAsyncResult *result, gpointer data)
+{
+  (void)data;
+  g_autoptr(GError) error = NULL;
+  g_autofree guint64 *size = g_task_propagate_pointer(G_TASK(result), &error);
+  if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    return;  /* The dialog closed or now shows a different store. */
+  g_autofree gchar *formatted = size ? g_format_size(*size) : NULL;
+  /* TRANSLATORS: disk usage of the local encrypted message database. */
+  g_autofree gchar *subtitle = size ? g_strdup_printf(_("%s · Message database"), formatted) : NULL;
+  adw_action_row_set_subtitle(ADW_ACTION_ROW(row),
+                             subtitle ? subtitle : _("Message database size is unavailable"));
+}
+
+void
+gh_preferences_dialog_set_message_store(GhPreferencesDialog *self, const gchar *path,
+                                         gboolean memory_only)
+{
+  g_return_if_fail(GH_IS_PREFERENCES_DIALOG(self));
+  if (self->disposed)
+    return;
+  if (self->storage_size_cancel)
+    g_cancellable_cancel(self->storage_size_cancel);
+  g_clear_object(&self->storage_size_cancel);
+
+  adw_action_row_set_subtitle(self->storage_used_row,
+    path ? _("Checking message database size…") :
+    memory_only ? _("Messages are not stored on disk") :
+                  _("Message database size is unavailable"));
+  if (!path)
+    return;
+  self->storage_size_cancel = g_cancellable_new();
+  g_autoptr(GTask) task = g_task_new(self->storage_used_row, self->storage_size_cancel,
+                                     message_store_size_done, NULL);
+  g_task_set_task_data(task, g_strdup(path), g_free);
+  g_task_run_in_thread(task, message_store_size_worker);
+}
+
+void
+gh_preferences_dialog_set_signer(GhPreferencesDialog *self, const gchar *selected,
+                                  const gchar *resolved)
+{
+  g_return_if_fail(GH_IS_PREFERENCES_DIALOG(self));
+  adw_action_row_set_subtitle(self->signer_selected_row, selected);
+  gtk_widget_set_visible(GTK_WIDGET(self->signer_selected_row), selected != NULL);
+  adw_action_row_set_subtitle(self->signer_resolved_row, resolved);
+  gtk_widget_set_visible(GTK_WIDGET(self->signer_resolved_row), selected != NULL);
+}
+
 /* ---- public ----------------------------------------------------------------------- */
 
 void
@@ -1995,11 +2140,17 @@ gh_preferences_dialog_set_account(GhPreferencesDialog *self, const gchar *npub,
   g_return_if_fail(GH_IS_PREFERENCES_DIALOG(self));
   if (self->disposed)
     return;
+  if (self->identity_verify_dialog && g_strcmp0(self->account_npub, npub) != 0) {
+    gh_dialog_force_close(ADW_DIALOG(self->identity_verify_dialog));
+    g_clear_weak_pointer(&self->identity_verify_dialog);
+  }
   g_free(self->account_npub);
   self->account_npub = npub && *npub ? g_strdup(npub) : NULL;
   gboolean active = self->account_npub != NULL;
   gtk_widget_set_visible(GTK_WIDGET(self->no_account_row), !active);
   gtk_widget_set_visible(GTK_WIDGET(self->account_row), active);
+  gtk_widget_set_visible(GTK_WIDGET(self->identity_verify_row), active);
+  gtk_widget_set_visible(self->private_relays_row, active && self->inbox_editor_available);
   if (active) {
     g_autofree gchar *title = label && *label ? g_strdup(label) : short_npub(npub);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->account_row), title);
@@ -2576,6 +2727,12 @@ gh_preferences_dialog_dispose(GObject *object)
 {
   GhPreferencesDialog *self = GH_PREFERENCES_DIALOG(object);
   self->disposed = TRUE;
+  if (self->storage_size_cancel)
+    g_cancellable_cancel(self->storage_size_cancel);
+  g_clear_object(&self->storage_size_cancel);
+  if (self->identity_verify_dialog)
+    gh_dialog_force_close(ADW_DIALOG(self->identity_verify_dialog));
+  g_clear_weak_pointer(&self->identity_verify_dialog);
   if (self->server_publication) g_cancellable_cancel(self->server_publication);
   g_clear_object(&self->server_publication);
   if (self->server_publish_dialog) gh_dialog_force_close(ADW_DIALOG(self->server_publish_dialog));
@@ -2692,6 +2849,7 @@ gh_preferences_dialog_class_init(GhPreferencesDialogClass *klass)
                                    clear_attachments_activated);
   gtk_widget_class_install_action(widget_class, "prefs.clear-diagnostics", NULL,
                                    clear_diagnostics_activated);
+  gtk_widget_class_install_action(widget_class, "prefs.verify-key", NULL, verify_key_activated);
   gtk_widget_class_install_action(widget_class, "prefs.change-relays", NULL,
                                   change_relays_activated);
   gtk_widget_class_install_action(widget_class, "prefs.show-npub-qr", NULL,
@@ -2785,6 +2943,14 @@ gh_preferences_dialog_class_init(GhPreferencesDialogClass *klass)
   BIND(relay_only_row);
   BIND(turn_error);
   BIND(agents_page);
+  BIND(storage_used_row);
+  BIND(identity_verify_row);
+  BIND(signer_selected_row);
+  BIND(signer_resolved_row);
+  BIND(private_relays_row);
+  BIND(relay_status_list);
+  gtk_widget_class_bind_template_child_full(widget_class, "private_relays_button", FALSE, 0);
+  gtk_widget_class_bind_template_child_full(widget_class, "identity_verify_button", FALSE, 0);
   BIND(published_relays_group);
   BIND(inbox_relays_group);
   BIND(inbox_relays_list);
