@@ -19819,6 +19819,7 @@
           "gnostr-test-nwc-wallet-agent",
           "gnostr-test-plugin-publish-ack",
           "gnostr-test-plugin-raw-relay-api",
+          "gnostr-test-reference-resolver-ndb",
           "gnostr-test-profile-cache-privacy",
           "gnostr-test-profile-event-validation",
           "gnostr-test-profile-guard",
@@ -19871,6 +19872,7 @@
           "gnostr-test-nwc-wallet-agent",
           "gnostr-test-plugin-publish-ack",
           "gnostr-test-plugin-raw-relay-api",
+          "gnostr-test-reference-resolver-ndb",
           "gnostr-test-profile-cache-privacy",
           "gnostr-test-profile-event-validation",
           "gnostr-test-profile-guard",
@@ -19923,6 +19925,7 @@
         "gnostr-test-nwc-wallet-agent",
         "gnostr-test-plugin-publish-ack",
         "gnostr-test-plugin-raw-relay-api",
+        "gnostr-test-reference-resolver-ndb",
         "gnostr-test-profile-cache-privacy",
         "gnostr-test-profile-event-validation",
         "gnostr-test-profile-guard",
@@ -33582,9 +33585,9 @@
         "groundhog.mdk011"
       ],
       "coverage_gap": "workflow_profile_union",
-      "source_sha256": "5c8c7fa63a05995be94b3b49055c96f61e453addbcd69f396525561571d33fe6",
+      "source_sha256": "89174d1bcab63efff0d93fd1fde6e86deb81ad035aad78cc907b82d848d88e5a",
       "unsupported_reason": "Ordinary and live MDK011 registrations are separate diagnostic profiles. Ordinary selection does not claim live Docker lifecycle coverage; the dedicated live lane preserves docker/display/private_bus and visibly refuses without guarded custody. Full legacy job union, runtime/header audits and original image custody remain unaccepted.",
-      "workflow_sha256": "51744d1934c87686d0168706a2a632dd8d19e2db11a7dc2495c6cd7e3dc28f04"
+      "workflow_sha256": "aa08abd852a0e34316469719d53c2596e0dea42f9c8e3639063de23b79c64271"
     },
     ".github/workflows/groundhog-ci.yml:groundhog-sanitizers": {
       "matrix_source": "",
@@ -33594,7 +33597,7 @@
       "coverage_gap": "groundhog_sanitizer_execution_contract",
       "source_sha256": "af8993505e0996f4726c1da46ea57825a7dddb813c5cd4ec11c6fcfd26025058",
       "unsupported_reason": "Ordinary Groundhog suite/MDK011 application configuration is authored but full registration/runtime/header closure and Docker image custody remain unaccepted.",
-      "workflow_sha256": "51744d1934c87686d0168706a2a632dd8d19e2db11a7dc2495c6cd7e3dc28f04"
+      "workflow_sha256": "aa08abd852a0e34316469719d53c2596e0dea42f9c8e3639063de23b79c64271"
     },
     ".github/workflows/groundhog-release.yml:identity": {
       "matrix_source": "",
@@ -34176,7 +34179,7 @@
       "unsupported_reason": "The selected sanitizer runner executes affected checks; it is not unrestricted legacy sanitizer union or native attested profile acceptance.",
       "matrix_source": "",
       "source_sha256": "f9e165a7c1fadbef3ee719d0ba594d2f5b16df079f45ac2f9858f53a976ba552",
-      "workflow_sha256": "51744d1934c87686d0168706a2a632dd8d19e2db11a7dc2495c6cd7e3dc28f04"
+      "workflow_sha256": "aa08abd852a0e34316469719d53c2596e0dea42f9c8e3639063de23b79c64271"
     },
     ".github/workflows/groundhog-release.yml:ci": {
       "profiles": [],

@@ -1379,6 +1379,19 @@ if (BUILD_TESTING)
     TIMEOUT 30
     LABELS "storage;unit;gnostr")
 
+  add_executable(gnostr-test-reference-resolver-ndb
+    tests/test_reference_resolver_ndb.c
+    src/ui/gnostr-reference-resolver-ndb.c)
+  target_compile_features(gnostr-test-reference-resolver-ndb PRIVATE c_std_11)
+  target_include_directories(gnostr-test-reference-resolver-ndb PRIVATE
+    src/ui ${PROJECT_ROOT}/nostr-gobject/include
+    ${_NDB_VENDOR_DIR}/src ${_NDB_VENDOR_DIR}/ccan)
+  target_link_libraries(gnostr-test-reference-resolver-ndb PRIVATE
+    nostr_gtk_portable nostr_gobject libnostr nip19 nostrdb_storage)
+  add_test(NAME gnostr-test-reference-resolver-ndb COMMAND gnostr-test-reference-resolver-ndb)
+  set_tests_properties(gnostr-test-reference-resolver-ndb PROPERTIES
+    TIMEOUT 30 LABELS "storage;unit;gnostr")
+
   # Timeline query unit tests (nostrc-whu3)
   add_executable(gnostr-test-timeline-query tests/test_timeline_query.c)
   target_compile_features(gnostr-test-timeline-query PRIVATE c_std_11)
