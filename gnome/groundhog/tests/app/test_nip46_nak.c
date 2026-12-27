@@ -35,13 +35,32 @@ call_done(GObject *source, GAsyncResult *result, gpointer data)
   out->done = TRUE;
 }
 
+/* The timer only bounds failures. The main context wakes for relay, file
+ * monitor and async-result events rather than spinning while idle. */
+static gboolean
+mark_done(gpointer data)
+{
+  *(gboolean *)data = TRUE;
+  return G_SOURCE_REMOVE;
+}
+
+static void
+await_flag(const gboolean *flag, guint seconds, const gchar *description)
+{
+  gboolean expired = FALSE;
+  guint timer = g_timeout_add(seconds * 1000, mark_done, &expired);
+  while (!*flag && !expired)
+    g_main_context_iteration(NULL, TRUE);
+  if (!expired)
+    g_source_remove(timer);
+  if (!*flag)
+    g_error("Timed out waiting for %s", description);
+}
+
 static void
 wait_result(Result *result)
 {
-  gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
-  while (!result->done && g_get_monotonic_time() < deadline)
-    g_main_context_iteration(NULL, FALSE);
-  g_assert_true(result->done);
+  await_flag(&result->done, 20, "NIP-46 result");
 }
 
 static gchar *
@@ -58,11 +77,14 @@ rpc(GhNip46Session *session, const gchar *method, const gchar *const *params, gs
 /* nak keeps its bunker state, and the control socket that nak bunker
  * connect talks to, under the home config dir: one home per run. */
 static GSubprocess *
-launch_signer(const gchar *home, const gchar *const *args)
+launch_signer(const gchar *home, const gchar *const *args, gboolean quiet)
 {
   g_autoptr(GError) error = NULL;
   g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new(
-    G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+    G_SUBPROCESS_FLAGS_STDOUT_SILENCE | (quiet ? G_SUBPROCESS_FLAGS_STDERR_SILENCE : 0));
+  /* nak uses the relative --config-path below for both ends of its Unix
+   * control socket. An absolute HOME under macOS TMPDIR can exceed sun_path. */
+  g_subprocess_launcher_set_cwd(launcher, home);
   g_subprocess_launcher_setenv(launcher, "HO" "ME", home, TRUE);
   g_subprocess_launcher_unsetenv(launcher, "XDG_CONFIG_" "HO" "ME");
   GSubprocess *signer = g_subprocess_launcher_spawnv(launcher, args, &error);
@@ -90,17 +112,10 @@ await_reqs(WireRelay *relay, guint count)
 static GSubprocess *
 start_bunker(const gchar *nak, const gchar *home, WireRelay *relay)
 {
-  const gchar *args[8];
-  args[0] = nak;
-  args[1] = "bunker";
-  args[2] = "--sec";
-  args[3] = SIGNER_SECRET;
-  args[4] = "--authorized-secrets";
-  args[5] = "groundhogpairing";
-  args[6] = relay->url;
-  args[7] = NULL;
+  const gchar *args[] = { nak, "--config-path", ".", "bunker", "--sec", SIGNER_SECRET,
+                         "--authorized-secrets", "groundhogpairing", relay->url, NULL };
   guint before = relay->reqs;
-  GSubprocess *signer = launch_signer(home, args);
+  GSubprocess *signer = launch_signer(home, args, TRUE);
   await_reqs(relay, before + 1);
   return signer;
 }
@@ -185,6 +200,26 @@ test_bunker_uri(gconstpointer nak)
 }
 
 static void
+socket_changed(GFileMonitor *monitor, GFile *file, GFile *other_file,
+               GFileMonitorEvent event, gpointer data)
+{
+  (void)monitor;
+  (void)other_file;
+  if (event != G_FILE_MONITOR_EVENT_CREATED)
+    return;
+  g_autofree gchar *name = g_file_get_basename(file);
+  if (g_strcmp0(name, "default") == 0)
+    *(gboolean *)data = TRUE;
+}
+
+static void
+session_ready(GhNip46Session *session, gpointer data)
+{
+  (void)session;
+  *(gboolean *)data = TRUE;
+}
+
+static void
 nostrconnect(const gchar *nak, gboolean other_relay)
 {
   WireRelay relay = { .serve = TRUE };
@@ -194,35 +229,46 @@ nostrconnect(const gchar *nak, gboolean other_relay)
   gchar *home = g_dir_make_tmp("groundhog-nak-XXXXXX", NULL);
   g_assert_nonnull(home);
   char *signer_pubkey = nostr_key_get_public(SIGNER_SECRET);
-  GSubprocess *signer = start_bunker(nak, home, &relay);
-  const gchar *relays[2];
-  relays[0] = other_relay ? pairing.url : relay.url;
-  relays[1] = NULL;
-  g_autofree gchar *uri = NULL;
+  /* Monitor before starting the signer: its REQ and listening on the
+   * independent control socket are separate readiness events. */
+  g_autofree gchar *socket_dir = g_build_filename(home, "bunkerconn", NULL);
+  g_assert_cmpint(g_mkdir(socket_dir, 0700), ==, 0);
+  g_autoptr(GFile) directory = g_file_new_for_path(socket_dir);
   g_autoptr(GError) error = NULL;
+  g_autoptr(GFileMonitor) monitor = g_file_monitor_directory(directory, 0, NULL, &error);
+  g_assert_no_error(error);
+  gboolean socket_ready = FALSE;
+  g_signal_connect(monitor, "changed", G_CALLBACK(socket_changed), &socket_ready);
+  GSubprocess *signer = start_bunker(nak, home, &relay);
+  await_flag(&socket_ready, 10, "nak control socket");
+  g_file_monitor_cancel(monitor);
+
+  const gchar *relays[] = { other_relay ? pairing.url : relay.url, NULL };
+  g_autofree gchar *uri = NULL;
   g_autoptr(GhNip46Session) session = gh_nip46_session_new_qr(relays, NULL, NULL,
     NULL, NULL, NULL, &uri, &error);
   g_assert_no_error(error);
   Result paired = { 0 };
+  gboolean ready = gh_nip46_session_is_ready(session);
+  gulong ready_id = g_signal_connect(session, "ready", G_CALLBACK(session_ready), &ready);
   gh_nip46_session_pair_async(session, NULL, pair_done, &paired);
-  gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
-  while (!gh_nip46_session_is_ready(session) && g_get_monotonic_time() < deadline)
-    g_main_context_iteration(NULL, FALSE);
-  g_assert_true(gh_nip46_session_is_ready(session));
-  const gchar *args[5];
-  args[0] = nak;
-  args[1] = "bunker";
-  args[2] = "connect";
-  args[3] = uri;
-  args[4] = NULL;
-  GSubprocess *connect = launch_signer(home, args);
+  await_flag(&ready, 5, "NIP-46 response subscription");
+  g_signal_handler_disconnect(session, ready_id);
+
+  const gchar *args[] = { nak, "--config-path", ".", "bunker", "connect", uri, NULL };
+  g_autoptr(GSubprocess) connect = launch_signer(home, args, FALSE);
+  /* The command only writes the URI to the already-listening Unix socket.
+   * The signer publishes its reply independently via the relay. */
+  if (!g_subprocess_wait_check(connect, NULL, &error)) {
+    stop_signer(signer);
+    g_assert_no_error(error);
+  }
   wait_result(&paired);
   g_assert_no_error(paired.error);
   g_assert_cmpstr(paired.text, ==, signer_pubkey);
   exercise(session, signer_pubkey);
   gh_nip46_session_cancel(session);
   g_free(paired.text);
-  stop_signer(connect);
   stop_signer(signer);
   free(signer_pubkey);
   remove_tree(home);
