@@ -23,7 +23,7 @@ G_BEGIN_DECLS
 G_DECLARE_FINAL_TYPE(GhStoreReactions, gh_store_reactions, GH, STORE_REACTIONS, GObject)
 
 GhStoreReactions *gh_store_reactions_new(GhStore *store);
-/* Write a reaction verdict and its wrap inside the caller's transaction. */
+/* Write a reaction verdict and its optional wrap in the caller's transaction. */
 gboolean gh_store_reactions_write_wrap(GhStore *store, GhReaction *reaction, const gchar *wrap_id,
                                         gboolean *publish, GError **error);
 /* Record an authorized tombstone and remove the sender's matching reaction

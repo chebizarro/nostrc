@@ -2477,7 +2477,9 @@ if (TARGET groundhog-store-marmot AND TARGET groundhog-dm-inbox AND
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mls ${CMAKE_CURRENT_SOURCE_DIR}/src/store)
   target_link_libraries(groundhog-mls-service PUBLIC groundhog-store-marmot groundhog-dm-inbox
     groundhog-auth-policy groundhog-conversations groundhog-account-relays
-    nostr_nip17_core nostr_nip59_core)
+    nostr_nip17_core nostr_nip59_core groundhog-store-conversations)
+  set(GROUNDHOG_MLS_TEST_SERVICE_SOURCES
+    ${GROUNDHOG_MLS_SERVICE_SOURCES} src/store/gh-store-reactions.c)
   target_compile_options(groundhog-mls-service PRIVATE -Wall -Wextra -Werror)
   # The adopted-profile KeyPackage producer (nostrc-0bdg) follows libmarmot's
   # own build gate: one switch, MARMOT_ADOPTED_KEY_PACKAGE_PRODUCER,
@@ -2513,9 +2515,9 @@ if (TARGET groundhog-store-marmot AND TARGET groundhog-dm-inbox AND
     # Commit is republished byte for byte), PT-8 consent, Welcome only as a
     # gift wrap to the invitee's inbox, and a canary scan of the store files.
     add_executable(test-groundhog-mls-service tests/mls/test_mls_service.c
-      tests/privacy/canary-scan.c ${GROUNDHOG_MLS_SERVICE_SOURCES}
+      tests/privacy/canary-scan.c ${GROUNDHOG_MLS_TEST_SERVICE_SOURCES}
       src/store/gh-store-marmot.c src/store/gh-mls-commits.c
-      src/store/gh-store-conversations.c src/store/gh-store-reactions.c
+      src/store/gh-store-conversations.c
       src/app/gh-nip17-envelope.c ${GROUNDHOG_DM_SEND_SOURCES})
     # libmarmot's own src/ too: tests/mls/mls-forge.h builds what only a
     # modified client sends (a forged account proof, nostrc-6ukh).
@@ -2541,7 +2543,7 @@ if (TARGET groundhog-store-marmot AND TARGET groundhog-dm-inbox AND
     set_tests_properties(groundhog-mls-service groundhog-mls-agent-activity PROPERTIES TIMEOUT 300
       ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals")
     add_executable(test-groundhog-mls-remote tests/mls/test_mls_remote.c
-      ${GROUNDHOG_MLS_SERVICE_SOURCES} src/store/gh-store-marmot.c
+      ${GROUNDHOG_MLS_TEST_SERVICE_SOURCES} src/store/gh-store-marmot.c
       src/store/gh-mls-commits.c src/store/gh-store-conversations.c
       src/app/gh-nip17-envelope.c ${GROUNDHOG_DM_SEND_SOURCES})
     target_include_directories(test-groundhog-mls-remote PRIVATE
@@ -2574,7 +2576,7 @@ if (TARGET groundhog-store-marmot AND TARGET groundhog-dm-inbox AND
     # coverage. The acceptance test below launches two real app processes and
     # drives their production services through the test-only D-Bus interface.
     add_executable(groundhog-test-harness tests/app/gh-test-harness.c
-      ${GROUNDHOG_MLS_SERVICE_SOURCES}
+      ${GROUNDHOG_MLS_TEST_SERVICE_SOURCES}
       src/store/gh-store-marmot.c src/store/gh-mls-commits.c
       src/store/gh-store-conversations.c src/app/gh-nip17-envelope.c
       ${GROUNDHOG_DM_SEND_SOURCES})
@@ -2666,7 +2668,7 @@ if (TARGET groundhog-store-marmot AND TARGET groundhog-dm-inbox AND
         set(groundhog_kp_name groundhog-mls-kp-lifecycle-adopted)
       endif()
       add_executable(test-${groundhog_kp_name} tests/mls/test_mls_kp_lifecycle.c
-        ${GROUNDHOG_MLS_SERVICE_SOURCES}
+        ${GROUNDHOG_MLS_TEST_SERVICE_SOURCES}
         src/store/gh-store-marmot.c src/store/gh-mls-commits.c
         src/store/gh-store-conversations.c src/app/gh-nip17-envelope.c
         ${GROUNDHOG_DM_SEND_SOURCES})
@@ -2709,7 +2711,7 @@ if (TARGET groundhog-store-marmot AND TARGET groundhog-dm-inbox AND
     # fresh keys and ephemeral AUTH; no canary outside the encrypted store or
     # in the logs (G_MESSAGES_DEBUG=all).
     add_executable(test-groundhog-privacy-mls tests/privacy/test_privacy_mls.c
-      tests/privacy/canary-scan.c ${GROUNDHOG_MLS_SERVICE_SOURCES}
+      tests/privacy/canary-scan.c ${GROUNDHOG_MLS_TEST_SERVICE_SOURCES}
       src/store/gh-store-marmot.c src/store/gh-mls-commits.c
       src/store/gh-store-conversations.c src/app/gh-nip17-envelope.c
       ${GROUNDHOG_DM_SEND_SOURCES})
@@ -2749,7 +2751,7 @@ if (TARGET groundhog-store-marmot AND TARGET groundhog-dm-inbox AND
       message(FATAL_ERROR "BUILD_MDK_INTEROP needs BUILD_TESTING, libsoup-3.0 and json-glib-1.0")
     endif()
     add_executable(test-groundhog-mdk-interop tests/mls/test_mdk_interop.c
-      ${GROUNDHOG_MLS_SERVICE_SOURCES} src/mls/gh-mls-invitee.c src/ui/gh-mls-copy.c
+      ${GROUNDHOG_MLS_TEST_SERVICE_SOURCES} src/mls/gh-mls-invitee.c src/ui/gh-mls-copy.c
       src/store/gh-store-marmot.c src/store/gh-mls-commits.c
       src/store/gh-store-conversations.c src/app/gh-nip17-envelope.c
       ${GROUNDHOG_DM_SEND_SOURCES})
@@ -3529,7 +3531,7 @@ if (TARGET groundhog-net AND TARGET groundhog-store AND TARGET groundhog-convers
       # group, the picture policy and Save As names. The test-hooks store,
       # so the media sources are compiled in (as test-groundhog-multi-send).
       add_executable(test-groundhog-mls-files tests/mls/test_mls_files.c
-        ${GROUNDHOG_MLS_SERVICE_SOURCES} src/store/gh-store-marmot.c src/store/gh-mls-commits.c
+        ${GROUNDHOG_MLS_TEST_SERVICE_SOURCES} src/store/gh-store-marmot.c src/store/gh-mls-commits.c
         src/store/gh-store-conversations.c src/app/gh-nip17-envelope.c
         ${GROUNDHOG_DM_SEND_SOURCES} src/mls/gh-mls-media.c src/mls/gh-mls-attachments.c
         src/media/gh-attachment.c src/media/gh-attachments.c src/media/gh-blossom-client.c

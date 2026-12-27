@@ -1052,6 +1052,10 @@ test_held_until_commit(void)
   wait_live(gb);
   wait_unreadable(gb, base + 1);                   /* the cursor stayed behind them */
   g_assert_null(find_message(bob, room, "next epoch"));
+  enable_mls_receive_probe(bob);
+  g_assert_true(gh_store_exec(bob->store,
+    "CREATE TRIGGER worker_held BEFORE INSERT ON messages WHEN NEW.body='next epoch' "
+    "BEGIN SELECT test_mls_receive_on_worker(); END", NULL));
   wire_relay_release(&w.g, commit);
   wait_message(bob, room, "next epoch");
   g_assert_cmpstr(gh_mls_group_get_name(gb), ==, "Next");
@@ -5212,6 +5216,20 @@ test_delete_messages(void)
   spin_until(marker_kept, &forged, "Bob's request reached Alice");
   g_assert_nonnull(find_message(alice, room_id, "keep this"));
 
+  wait_live(gb);
+  enable_mls_receive_probe(bob);
+  SwitchReactions reactions = { 0 };
+  switch_reactions_open(bob, &reactions);
+  g_assert_true(gh_store_exec(bob->store,
+    "CREATE TRIGGER worker_reaction BEFORE INSERT ON reactions "
+    "BEGIN SELECT test_mls_receive_on_worker(); END; "
+    "CREATE TRIGGER worker_deletion BEFORE DELETE ON messages WHEN OLD.body='a typo' "
+    "BEGIN SELECT test_mls_receive_on_worker(); END", NULL));
+  g_assert_true(gh_mls_service_send_reaction(alice->service, ga, keep_id, hex[ALICE], "9", "+", &error));
+  g_assert_no_error(error);
+  ReactionWait reaction = { reactions.model, keep_id, 1 };
+  spin_until(reaction_count_reached, &reaction, "the reaction committed on Bob's worker");
+
   /* Alice deletes hers for everyone: gone here at once, then at Bob's. */
   g_autofree gchar *typo_id = g_strdup(gh_message_get_rumor_id(
     find_message(alice, room_id, "a typo")));
@@ -5221,6 +5239,9 @@ test_delete_messages(void)
   MessageWait gone_at_bob = { bob, room_id, "a typo" };
   spin_until(message_unlisted, &gone_at_bob, "Alice's deletion reached Bob");
 
+  /* SQLite resolves the trigger function even when its WHEN is false.
+   * Remove the probe before this separate, synchronous local deletion. */
+  g_assert_true(gh_store_exec(bob->store, "DROP TRIGGER worker_deletion", NULL));
   /* Bob deletes his copy of one of hers, for himself: Alice keeps it. */
   g_assert_true(gh_mls_service_delete_message(bob->service, gb, keep_id, FALSE, &error));
   g_assert_no_error(error);
@@ -5231,6 +5252,8 @@ test_delete_messages(void)
   g_assert_nonnull(find_message(alice, room_id, "bob's aside"));
 
   /* Restarted, both read the group again: nothing comes back. */
+  switch_reactions_close(bob, &reactions);
+  g_assert_true(gh_store_exec(bob->store, "DROP TRIGGER worker_reaction", NULL));
   app_restart(alice);
   app_restart(bob);
   ga = gh_mls_service_lookup(alice->service, room_id);

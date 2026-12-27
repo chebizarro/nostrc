@@ -19,6 +19,7 @@
 #include "gh-store-marmot.h"
 #include "gh-store-mls.h"
 #include "gh-store-mls-identity.h"
+#include "gh-store-reactions.h"
 #include "gh-reaction.h"
 #include "gh-reaction-store.h"
 #include "gh-signer.h"
@@ -2518,60 +2519,49 @@ held_older_first(gconstpointer a, gconstpointer b)
  * fetched again, it is held again (remember_junk()). A Commit refused for
  * capacity (MARMOT_ERR_RESOURCE_REFUSED) is held the same way: it is
  * offered again with every retry until it is retained or stale. */
+typedef struct {
+  GList *pending;
+  gint64 ends;
+  gboolean touched;
+} HeldPass;
+
+static gboolean submit_held_read(GhMlsGroup *group, HeldPass *pass, Held *held);
+
 static void
-retry_held(GhMlsGroup *group)
+held_pass_requeue(GhMlsGroup *group, Held *held)
 {
-  if (group->retrying || group->backfill_draining) {
-    group->retry_again = TRUE;
+  if (!group->active || g_hash_table_contains(group->held_ids, held->id)) {
+    held_free(held);
     return;
   }
-  group->retrying = TRUE;
-  gboolean touched = FALSE;
-  do {
-    group->retry_again = FALSE;
-    if (g_queue_is_empty(&group->held) || !group->active)
-      break;
-    touched = TRUE;
-    GList *pass = group->held.head;
-    g_queue_init(&group->held);
-    g_hash_table_remove_all(group->held_ids);
-    for (GList *l = pass; l; l = l->next) {
-      Held *held = l->data;
-      inspect_event_order(group, held->json, &held->order);
+  g_queue_push_tail(&group->held, held);
+  g_hash_table_add(group->held_ids, held->id);
+}
+
+static void
+held_pass_result(GhMlsGroup *group, HeldPass *pass, Held *held,
+                 EventOutcome result, guint64 revision, gboolean retry_before)
+{
+  if (result == EVENT_HELD) {
+    held_pass_requeue(group, held);
+    return;
+  }
+  if (!retry_before && group->retry_again)
+    pass->ends = held->created_at;
+  if (revision != group->order_revision) {
+    for (GList *l = pass->pending; l; l = l->next) {
+      Held *next = l->data;
+      inspect_event_order(group, next->json, &next->order);
     }
-    pass = g_list_sort(pass, held_older_first);
-    gint64 pass_ends = G_MAXINT64;                /* the second of a Commit applied */
-    while (pass) {
-      Held *held = pass->data;
-      pass = g_list_delete_link(pass, pass);
-      gint64 at = held->created_at;
-      if (!group->active) {
-        /* Ended mid-pass (a removal applied): nothing of it is held (N5). */
-        held_free(held);
-        continue;
-      }
-      if (at <= pass_ends) {
-        guint64 revision = group->order_revision;
-        gboolean before = group->retry_again;
-        if (process_event(group, held->json, NULL, FALSE, held) != EVENT_HELD) {
-          if (!before && group->retry_again)
-            pass_ends = at;
-          if (revision != group->order_revision) {
-            for (GList *l = pass; l; l = l->next) {
-              Held *next = l->data;
-              inspect_event_order(group, next->json, &next->order);
-            }
-            pass = g_list_sort(pass, held_older_first);
-          }
-          held_free(held);
-          continue;
-        }
-      }
-      /* Still held, or left for the next pass. */
-      g_queue_push_tail(&group->held, held);
-      g_hash_table_add(group->held_ids, held->id);
-    }
-  } while (group->retry_again);
+    pass->pending = g_list_sort(pass->pending, held_older_first);
+  }
+  held_free(held);
+}
+
+static void
+finish_held_pass(GhMlsGroup *group, HeldPass *pass)
+{
+  gboolean touched = pass->touched;
   gint64 now_us = g_get_monotonic_time();
   for (GList *l = group->held.head; l;) {
     GList *next = l->next;
@@ -2595,9 +2585,61 @@ retry_held(GhMlsGroup *group)
     l = next;
   }
   group->retrying = FALSE;
+  g_free(pass);
   if (touched)
     g_object_notify_by_pspec(G_OBJECT(group), group_props[GROUP_PROP_UNREADABLE]);
   sync_decrypt_pending(group);
+}
+
+static void
+continue_held_pass(GhMlsGroup *group, HeldPass *pass)
+{
+  do {
+    while (pass->pending) {
+      Held *held = pass->pending->data;
+      pass->pending = g_list_delete_link(pass->pending, pass->pending);
+      if (!group->active) {
+        held_free(held);
+      } else if (held->created_at > pass->ends) {
+        held_pass_requeue(group, held);
+      } else {
+        if (submit_held_read(group, pass, held))
+          return;
+        guint64 revision = group->order_revision;
+        gboolean before = group->retry_again;
+        EventOutcome outcome = process_event(group, held->json, NULL, FALSE, held);
+        held_pass_result(group, pass, held, outcome, revision, before);
+      }
+    }
+    if (!group->retry_again)
+      break;
+    group->retry_again = FALSE;
+    if (g_queue_is_empty(&group->held) || !group->active)
+      break;
+    pass->touched = TRUE;
+    pass->ends = G_MAXINT64;
+    pass->pending = group->held.head;
+    g_queue_init(&group->held);
+    g_hash_table_remove_all(group->held_ids);
+    for (GList *l = pass->pending; l; l = l->next) {
+      Held *held = l->data;
+      inspect_event_order(group, held->json, &held->order);
+    }
+    pass->pending = g_list_sort(pass->pending, held_older_first);
+  } while (TRUE);
+  finish_held_pass(group, pass);
+}
+
+static void
+retry_held(GhMlsGroup *group)
+{
+  if (group->retrying || group->backfill_draining || group->live_read) {
+    group->retry_again = TRUE;
+    return;
+  }
+  group->retrying = TRUE;
+  group->retry_again = TRUE; /* start the first (or an empty aging) pass */
+  continue_held_pass(group, g_new0(HeldPass, 1));
 }
 
 static gboolean
@@ -2960,6 +3002,29 @@ project_received_commit(GhMlsGroup *group, const MarmotMessageResult *result,
     routing_retire(group, result);
 }
 
+static GhReaction *
+parse_group_reaction(NostrEvent *inner, const gchar *sender, const gchar *room)
+{
+  NostrTags *tags = nostr_event_get_tags(inner);
+  const gchar *target = NULL;
+  for (size_t i = 0; tags && i < nostr_tags_size(tags); i++) {
+    NostrTag *tag = nostr_tags_get(tags, i);
+    if (tag && g_strcmp0(nostr_tag_get_key(tag), "e") == 0 &&
+        nostr_tag_get_value(tag)) {
+      target = nostr_tag_get_value(tag);
+      break;
+    }
+  }
+  gchar id[65] = { 0 };
+  if (!target || !sender ||
+      (inner->id ? nostr_event_validate_id(inner, id) : nostr_event_compute_id(inner, id)) !=
+        NOSTR_EVENT_VALIDATION_OK)
+    return NULL;
+  const gchar *emoji = nostr_event_get_content(inner);
+  return gh_reaction_new(target, id, sender, emoji && *emoji ? emoji : "+",
+                         nostr_event_get_created_at(inner), room);
+}
+
 /* One kind-445 envelope from a group relay: libmarmot's relay path (id and
  * signature first) and, for a chat message, its admission, in one
  * transaction. @retry: the held record when this is a retry (it is not held
@@ -3073,36 +3138,10 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
                                                      NULL) == NOSTR_EVENT_VALIDATION_OK) {
         int inner_kind = nostr_event_get_kind(inner);
         if (inner_kind == 7 && self->reactions) {
-          /* NIP-25 reaction: e-tag is the target message, content is emoji. */
-          NostrTags *tags = (NostrTags *)nostr_event_get_tags(inner);
-          const gchar *target_id = NULL;
-          if (tags) {
-            for (size_t ti = 0; ti < nostr_tags_size(tags); ti++) {
-              NostrTag *tag = nostr_tags_get(tags, ti);
-              if (tag && g_strcmp0(nostr_tag_get_key(tag), "e") == 0 &&
-                  nostr_tag_get_value(tag)) {
-                target_id = nostr_tag_get_value(tag);
-                break;   /* MDK v0.11: one e-tag */
-              }
-            }
-          }
-          if (target_id && result.app_msg.sender_pubkey_hex) {
-            const gchar *emoji = nostr_event_get_content(inner);
-            if (!emoji || !*emoji)
-              emoji = "+";
-            gchar rumor_id[65] = { 0 };
-            if ((inner->id ? nostr_event_validate_id(inner, rumor_id)
-                           : nostr_event_compute_id(inner, rumor_id)) ==
-                              NOSTR_EVENT_VALIDATION_OK) {
-              g_autoptr(GhReaction) reaction =
-                gh_reaction_new(target_id, rumor_id,
-                                result.app_msg.sender_pubkey_hex,
-                                emoji, nostr_event_get_created_at(inner),
-                                group->room_id);
-              if (reaction)
-                gh_reaction_store_admit(self->reactions, reaction, NULL);
-            }
-          }
+          g_autoptr(GhReaction) reaction =
+            parse_group_reaction(inner, result.app_msg.sender_pubkey_hex, group->room_id);
+          if (reaction)
+            gh_reaction_store_admit(self->reactions, reaction, NULL);
         } else if (inner_kind == 5 && result.app_msg.sender_pubkey_hex) {
           /* NIP-09 deletion: each e-tag names a reaction or a message.
            * W26 slice B review fix (F3): only its author may delete it,
@@ -3742,8 +3781,17 @@ typedef struct {
   MarmotMessageResult commit;
   gboolean activity_changed;
   gint64 activity_expiry;
+  GhReactionStore *reactions; /* owner context only; captures the original projection */
+  gchar *room_id;
+  GhReaction *reaction;
+  GStrv deletion_targets;
+  GPtrArray *deleted_messages;
+  gchar *deletion_sender;
   Stored *backfill;
   GList *remaining;
+  Held *held;
+  HeldPass *held_pass;
+  gboolean retry_before;
   guint64 order_revision;
 } MlsLiveRead;
 
@@ -3761,8 +3809,20 @@ mls_live_read_free(gpointer data)
   if (read->backfill)
     stored_free(read->backfill);
   g_list_free_full(read->remaining, stored_free);
+  if (read->held)
+    held_free(read->held);
+  if (read->held_pass) {
+    g_list_free_full(read->held_pass->pending, held_free);
+    g_free(read->held_pass);
+  }
   if (read->committed_epoch)
     marmot_message_result_free(&read->commit);
+  g_clear_object(&read->reactions);
+  g_clear_object(&read->reaction);
+  g_clear_pointer(&read->deleted_messages, g_ptr_array_unref);
+  g_strfreev(read->deletion_targets);
+  g_free(read->deletion_sender);
+  g_free(read->room_id);
   g_free(read);
 }
 
@@ -3798,6 +3858,61 @@ write_current_application(GhStore *store, MlsLiveRead *read, guint64 epoch, GErr
       return FALSE;
   }
   return !g_cancellable_set_error_if_cancelled(a->cancellable, error);
+}
+
+/* Control rumors aren't GhMessages. A valid kind 5 or 7 still advances
+ * the ratchet even if it has no actionable tags. Storage failure rolls
+ * back both the edit and the envelope receipt, allowing relay replay. */
+static gboolean
+write_application_edit(GhStore *store, MlsLiveRead *read, const gchar *json,
+                       const gchar *sender, GError **error)
+{
+  if (!json || !sender)
+    return TRUE;
+  NostrEvent *inner = nostr_event_new();
+  if (!inner)
+    return TRUE;
+  gboolean ok = TRUE;
+  if (nostr_event_deserialize_unsigned(inner, json, NULL) != NOSTR_EVENT_VALIDATION_OK)
+    goto out;
+  gint kind = nostr_event_get_kind(inner);
+  if (kind != 5 && kind != 7)
+    goto out;
+  read->persisted = TRUE;
+  if (kind == 7 && read->reactions) {
+    g_autoptr(GhReaction) reaction = parse_group_reaction(inner, sender, read->room_id);
+    gboolean publish = FALSE;
+    if (reaction)
+      ok = gh_store_reactions_write_wrap(store, reaction, NULL, &publish, error);
+    if (ok && publish)
+      read->reaction = g_steal_pointer(&reaction);
+  } else if (kind == 5) {
+    g_autoptr(GStrvBuilder) targets = g_strv_builder_new();
+    read->deleted_messages = g_ptr_array_new_with_free_func(g_free);
+    read->deletion_sender = g_strdup(sender);
+    NostrTags *tags = nostr_event_get_tags(inner);
+    for (size_t i = 0; ok && tags && i < nostr_tags_size(tags); i++) {
+      NostrTag *tag = nostr_tags_get(tags, i);
+      const gchar *id = tag && g_strcmp0(nostr_tag_get_key(tag), "e") == 0
+        ? nostr_tag_get_value(tag) : NULL;
+      /* Invalid event references must not prevent later valid traffic. */
+      if (!id || strlen(id) != 64 || strspn(id, "0123456789abcdef") != 64)
+        continue;
+      gboolean gone = FALSE;
+      ok = (!read->reactions ||
+            gh_store_reactions_persist_deletion(store, id, sender, read->room_id, error)) &&
+        gh_store_delete_message(store, GH_STORE_BACKEND_MLS, read->id, id, sender, &gone, error);
+      if (ok)
+        g_strv_builder_add(targets, id);
+      if (gone)
+        g_ptr_array_add(read->deleted_messages, g_strdup(id));
+    }
+    read->deletion_targets = g_strv_builder_end(targets);
+  }
+  ok = ok && !g_cancellable_set_error_if_cancelled(read->admission->cancellable, error);
+out:
+  nostr_event_free(inner);
+  return ok;
 }
 
 /* A normal incoming Commit keeps this account active and does not change
@@ -3859,13 +3974,17 @@ write_live_mls_message(GhStore *store, gpointer data, GError **error)
       MarmotError rc = marmot_process_message(engine, read->json, &result);
       g_autoptr(GError) cause = rc == MARMOT_OK ? NULL : gh_store_marmot_take_error(storage);
       if (application && rc == MARMOT_OK && result.type == MARMOT_RESULT_APPLICATION_MESSAGE &&
-          result.app_msg.epoch == read->epoch && !result.convergence.branch_recovered)
+          result.app_msg.epoch == read->epoch && !result.convergence.branch_recovered) {
         a->message = gh_message_new_from_mls(gh_store_get_account_pubkey(store), read->id,
                                              result.app_msg.inner_event_json, NULL);
-      if (a->message &&
-          g_strcmp0(gh_message_get_sender(a->message), result.app_msg.sender_pubkey_hex) == 0) {
-        read->persisted = TRUE;
-        ok = write_current_application(store, read, result.app_msg.epoch, error);
+        if (a->message &&
+            g_strcmp0(gh_message_get_sender(a->message), result.app_msg.sender_pubkey_hex) == 0) {
+          read->persisted = TRUE;
+          ok = write_current_application(store, read, result.app_msg.epoch, error);
+        } else if (!a->message) {
+          ok = write_application_edit(store, read, result.app_msg.inner_event_json,
+                                      result.app_msg.sender_pubkey_hex, error);
+        }
       } else if (incoming_commit && rc == MARMOT_OK && worker_can_apply_commit(read, &result)) {
         read->committed_epoch = read->persisted = TRUE;
         read->commit = result;
@@ -3900,7 +4019,8 @@ record_worker_receive(MlsLiveRead *read, GhMlsService *self)
     return;
   gint64 bounded = MIN(read->created_at, now_s(self));
   group->newest = MAX(group->newest, bounded);
-  if (!read->backfill && group->read == GH_MLS_READ_LIVE && all_relays_answered(group))
+  if (!read->backfill && !read->held && group->read == GH_MLS_READ_LIVE &&
+      all_relays_answered(group))
     save_cursor(group, bounded);
 }
 
@@ -3964,6 +4084,7 @@ live_mls_read_done(gpointer data, const GError *error)
     account_matches_model(self);
   gboolean same_subscription = current && g_ptr_array_find(group->scopes, read->scope, NULL);
   gboolean replay = FALSE;
+  EventOutcome held_outcome = EVENT_ACCEPTED;
   if (current && !error && read->persisted &&
       (read->committed_epoch || (group->active && !group->leaving))) {
     GhConversationAdmission *a = read->admission;
@@ -3978,6 +4099,19 @@ live_mls_read_done(gpointer data, const GError *error)
           &a->commit.unread, &validation);
       gh_conversation_admission_done(a, validation);
     } else {
+      if (read->reactions && read->reactions == self->reactions) {
+        if (read->reaction)
+          gh_reaction_store_publish_committed(self->reactions, read->reaction);
+        for (guint i = 0; read->deletion_targets && read->deletion_targets[i] &&
+             !self->disposed && read->reactions == self->reactions &&
+             account_matches_model(self); i++)
+          gh_reaction_store_publish_deletion(self->reactions, read->deletion_targets[i],
+                                             read->deletion_sender, read->room_id);
+      }
+      for (guint i = 0; read->deleted_messages && i < read->deleted_messages->len &&
+           !self->disposed && account_matches_model(self); i++)
+        gh_conversation_store_remove_room_message(self->conversations, read->room_id,
+                                                  read->deleted_messages->pdata[i]);
       if (read->activity_expiry)
         gh_store_note_committed_expiry(self->store, read->activity_expiry);
       if (read->activity_changed && !self->disposed && account_matches_model(self))
@@ -3989,6 +4123,8 @@ live_mls_read_done(gpointer data, const GError *error)
     if (!error && !read->persisted && !group->live_overflow) {
       if (read->backfill)
         backfill_apply_legacy(group, read->backfill);
+      else if (read->held)
+        held_outcome = process_event(group, read->held->json, NULL, FALSE, read->held);
       else
         process_event(group, read->json, read->url, FALSE, NULL);
     } else if (error) {
@@ -4019,6 +4155,32 @@ live_mls_read_done(gpointer data, const GError *error)
       group->backfill_draining--;
     }
   }
+  if (read->held_pass) {
+    HeldPass *pass = g_steal_pointer(&read->held_pass);
+    if (same_subscription && !error && !group->live_overflow) {
+      held_pass_result(group, pass, g_steal_pointer(&read->held), held_outcome,
+                       read->order_revision, read->retry_before);
+      continue_held_pass(group, pass);
+      if (group->live_read)
+        return;
+      if (!self->disposed && group->active && group->read == GH_MLS_READ_LIVE &&
+          all_relays_answered(group))
+        save_cursor(group, group->newest);
+    } else {
+      /* These records may have arrived on a relay we no longer read. */
+      if (current && group->active && (!read->persisted || error))
+        held_pass_requeue(group, g_steal_pointer(&read->held));
+      for (GList *l = pass->pending; l; l = l->next) {
+        if (current && group->active)
+          held_pass_requeue(group, l->data);
+        else
+          held_free(l->data);
+      }
+      g_list_free(pass->pending);
+      g_free(pass);
+      group->retrying = FALSE;
+    }
+  }
   if (self && !self->disposed && group->live_overflow) {
     if (replay)
       group_subscribe(group); /* a policy revision invalidated this live transaction */
@@ -4027,6 +4189,9 @@ live_mls_read_done(gpointer data, const GError *error)
       group_set_read(group, GH_MLS_READ_DISCONNECTED);
     }
   }
+  if (self && !self->disposed && !error && group->scopes->len &&
+      !group->live_overflow && group->retry_again)
+    retry_held(group);
   while (self && !self->disposed && !group->live_read && !g_queue_is_empty(&group->live_updates)) {
     MlsQueuedUpdate *queued = g_queue_pop_head(&group->live_updates);
     group->live_update_bytes -= queued->bytes;
@@ -4046,7 +4211,7 @@ can_submit_mls_read(GhMlsGroup *group)
 static void
 submit_mls_read(GhMlsGroup *group, GhRelayScope *scope, const gchar *json,
                 const gchar *event_id, const gchar *url, gint64 created_at,
-                Stored *backfill, GList *remaining)
+                Stored *backfill, GList *remaining, HeldPass *held_pass, Held *held)
 {
   GhMlsService *self = group->service;
   MlsLiveRead *read = g_new0(MlsLiveRead, 1);
@@ -4055,12 +4220,18 @@ submit_mls_read(GhMlsGroup *group, GhRelayScope *scope, const gchar *json,
   read->group = g_object_ref(group);
   read->scope = gh_relay_scope_ref(scope);
   read->id = g_strdup(group->gid_hex);
+  read->room_id = g_strdup(group->room_id);
+  if (self->reactions)
+    read->reactions = g_object_ref(self->reactions);
   read->json = g_strdup(json);
   read->url = g_strdup(url);
   read->generation = self->generation;
   read->epoch = group->epoch;
   read->backfill = backfill;
   read->remaining = remaining;
+  read->held_pass = held_pass;
+  read->held = held;
+  read->retry_before = group->retry_again;
   read->order_revision = group->order_revision;
   read->try_commit = !group->pending_commit && !group->round;
   read->changes = gh_store_get_change_count(self->store);
@@ -4090,7 +4261,7 @@ submit_live_mls_read(GhMlsGroup *group, GhRelayScope *scope, const GhRelayUpdate
   gint64 created_at = nostr_event_get_created_at(envelope);
   nostr_event_free(envelope);
   submit_mls_read(group, scope, update->event_json, update->event_id, update->url,
-                  created_at, NULL, NULL);
+                  created_at, NULL, NULL, NULL, NULL);
   return TRUE;
 }
 
@@ -4103,7 +4274,18 @@ submit_backfill_read(GhMlsGroup *group, Stored *stored, GList *remaining)
     return FALSE;
   GhRelayScope *scope = g_ptr_array_index(group->scopes, 0);
   submit_mls_read(group, scope, stored->json, stored->id, stored->url,
-                  stored->created_at, stored, remaining);
+                  stored->created_at, stored, remaining, NULL, NULL);
+  return TRUE;
+}
+
+static gboolean
+submit_held_read(GhMlsGroup *group, HeldPass *pass, Held *held)
+{
+  if (!can_submit_mls_read(group) || !group->scopes->len || !held->id ||
+      !held->order.known || held->order.key.epoch != group->epoch)
+    return FALSE;
+  submit_mls_read(group, g_ptr_array_index(group->scopes, 0), held->json, held->id,
+                  NULL, held->created_at, NULL, NULL, pass, held);
   return TRUE;
 }
 

@@ -287,7 +287,7 @@ gh_store_reactions_write_wrap(GhStore *store, GhReaction *reaction, const gchar 
     g_propagate_error(error, g_steal_pointer(&local));
     return FALSE;
   }
-  return gh_store_seen_add(store, GH_STORE_SEEN_WRAP, wrap_id, error);
+  return !wrap_id || gh_store_seen_add(store, GH_STORE_SEEN_WRAP, wrap_id, error);
 }
 
 static gboolean
