@@ -382,6 +382,7 @@ struct _GhOnboardingView {
   GtkImage *publish_icon;
   GtkLabel *publish_title;
   GtkLabel *publish_description;
+  GtkLabel *invitation_key_status;
   GtkListBox *result_list;
   GtkWidget *publish_cancel;
   GtkWidget *publish_continue;
@@ -1235,7 +1236,7 @@ update_later_offer(GhOnboardingView *self)
       subtitle = _("Publishing your relay list…");
       break;
     case GH_RELAY_LIST_SETUP_DONE:
-      subtitle = _("People can now invite you to encrypted groups.");
+      subtitle = _("Your relay list was published.");
       break;
     case GH_RELAY_LIST_SETUP_SKIPPED:
       subtitle = _("You already have a relay list, so it was left as it is.");
@@ -1333,7 +1334,7 @@ relay_list_text(GhInboxSetup *setup)
 {
   switch (gh_inbox_setup_get_relay_list_state(setup)) {
   case GH_INBOX_SETUP_RELAY_LIST_DONE:
-    return _("People can now invite you to encrypted groups.");
+    return _("Your relay list was published.");
   case GH_INBOX_SETUP_RELAY_LIST_FAILED:
     return _("Your relay list wasn't published, so people can't invite you to encrypted "
              "groups yet. You can try again from Preferences.");
@@ -1347,6 +1348,15 @@ relay_list_text(GhInboxSetup *setup)
   default:
     return "";
   }
+}
+
+void
+gh_onboarding_view_set_invitation_key_status(GhOnboardingView *self, const gchar *text)
+{
+  g_return_if_fail(GH_IS_ONBOARDING_VIEW(self));
+  gtk_label_set_text(self->invitation_key_status, text ? text : "");
+  gtk_widget_set_visible(GTK_WIDGET(self->invitation_key_status),
+                         self->config.offer_relay_list && text && *text);
 }
 
 static void
@@ -1562,15 +1572,17 @@ on_accounts_changed(GhOnboardingView *self)
   if (self->signer_test_cancellable &&
       gh_account_controller_get_state(self->config.accounts) != GH_ACCOUNT_STATE_ACTIVE)
     signer_test_cancel(self);
-  /* Signer vanished while its approval is pending (nostrc-a4po): cancel the
-   * publish so the user isn't stuck on "Waiting for Grotto" forever. */
-  if (self->setup &&
-      gh_inbox_setup_get_state(self->setup) == GH_INBOX_SETUP_SIGNING &&
-      gh_account_controller_get_signer_availability(self->config.accounts) ==
-        GH_SIGNER_AVAILABILITY_ABSENT)
-    gh_inbox_setup_cancel(self->setup);
   update_identities(self);
   update_signer_status(self);
+}
+
+static void
+on_signer_owner_lost(GhOnboardingView *self)
+{
+  if (self->setup &&
+      gh_account_controller_get_active_backend(self->config.accounts) == GH_SIGNER_BACKEND_GROTTO &&
+      gh_inbox_setup_get_state(self->setup) == GH_INBOX_SETUP_SIGNING)
+    gh_inbox_setup_cancel(self->setup);
 }
 
 static void
@@ -1749,6 +1761,8 @@ gh_onboarding_view_new(const GhInboxSetupConfig *config)
 
   g_signal_connect_object(self->config.accounts, "changed", G_CALLBACK(on_accounts_changed), self,
                           G_CONNECT_SWAPPED);
+  g_signal_connect_object(self->config.accounts, "signer-owner-lost",
+                          G_CALLBACK(on_signer_owner_lost), self, G_CONNECT_SWAPPED);
   if (self->config.account_relays)
     g_signal_connect_object(self->config.account_relays, "changed",
                             G_CALLBACK(on_account_relays_changed), self, G_CONNECT_SWAPPED);
@@ -1857,6 +1871,7 @@ gh_onboarding_view_class_init(GhOnboardingViewClass *klass)
   BIND(publish_icon);
   BIND(publish_title);
   BIND(publish_description);
+  BIND(invitation_key_status);
   BIND(result_list);
   BIND(publish_cancel);
   BIND(publish_continue);

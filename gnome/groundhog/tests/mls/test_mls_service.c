@@ -3058,24 +3058,29 @@ count_notify(guint *count)
   (*count)++;
 }
 
-/* Proof requests (the kind:450 template) the signer holds unanswered. */
+/* Proof requests (the kind:450 template) can be interleaved with relay AUTH. */
+static gboolean
+is_proof_request(GDBusMethodInvocation *call)
+{
+  if (!g_str_equal(g_dbus_method_invocation_get_method_name(call), "SignEvent"))
+    return FALSE;
+  const gchar *input = NULL, *account = NULL, *app = NULL;
+  g_variant_get(g_dbus_method_invocation_get_parameters(call), "(&s&s&s)", &input, &account,
+                &app);
+  NostrEvent *event = nostr_event_new();
+  gboolean proof = nostr_event_deserialize_compact(event, input, NULL) == 1 &&
+                   nostr_event_get_kind(event) == 450;
+  nostr_event_free(event);
+  return proof;
+}
+
 static guint
 held_proofs(GhTestSigner *signer)
 {
   guint n = 0;
-  for (guint i = 0; i < signer->held->len; i++) {
-    GDBusMethodInvocation *call = g_ptr_array_index(signer->held, i);
-    const gchar *input = NULL, *account = NULL, *app = NULL;
-    if (!g_str_equal(g_dbus_method_invocation_get_method_name(call), "SignEvent"))
-      continue;
-    g_variant_get(g_dbus_method_invocation_get_parameters(call), "(&s&s&s)", &input, &account,
-                  &app);
-    NostrEvent *event = nostr_event_new();
-    if (nostr_event_deserialize_compact(event, input, NULL) == 1 &&
-        nostr_event_get_kind(event) == 450)
+  for (guint i = 0; i < signer->held->len; i++)
+    if (is_proof_request(g_ptr_array_index(signer->held, i)))
       n++;
-    nostr_event_free(event);
-  }
   return n;
 }
 
@@ -3162,12 +3167,22 @@ test_account_proof_enrollment(void)
   g_assert_cmpuint(held_proofs(&w.signer), ==, 0);
   g_assert_cmpint(gh_mls_service_get_identity_state(alice->service), ==,
                   GH_MLS_IDENTITY_DECLINED);
-  /* An explicit retry asks again, once: declined once more, then allowed. */
+  /* An explicit retry asks again, once. Expiry is distinct from a decline
+   * and still permits a fresh request. */
   g_assert_true(gh_mls_service_retry_identity(alice->service, NULL));
   wait_identity(alice->service, GH_MLS_IDENTITY_WAITING);
   wait_proofs(&w.signer, 1);
-  gh_test_signer_release_all(&w.signer);
-  wait_identity(alice->service, GH_MLS_IDENTITY_DECLINED);
+  guint proof_index = 0;
+  while (proof_index < w.signer.held->len &&
+         !is_proof_request(g_ptr_array_index(w.signer.held, proof_index)))
+    proof_index++;
+  g_assert_cmpuint(proof_index, <, w.signer.held->len);
+  g_autoptr(GDBusMethodInvocation) approval = g_ptr_array_steal_index(w.signer.held, proof_index);
+  g_dbus_method_invocation_return_dbus_error(approval,
+    "org.nostr.Signer.Error.ApprovalTimedOut", "test expiry");
+  wait_identity(alice->service, GH_MLS_IDENTITY_EXPIRED);
+  g_assert_cmpint(gh_mls_service_get_key_package_state(alice->service), ==,
+                  GH_MLS_KEY_PACKAGE_NONE);
   w.signer.deny = FALSE;
   g_assert_true(gh_mls_service_retry_identity(alice->service, NULL));
   wait_identity(alice->service, GH_MLS_IDENTITY_WAITING);

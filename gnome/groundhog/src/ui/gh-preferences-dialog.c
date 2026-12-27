@@ -196,6 +196,9 @@ struct _GhPreferencesDialog {
   GtkWidget *published_relays_change;
   GtkWidget *inbox_add_entry;       /* nostrc-mi1z: inline add */
   GtkWidget *write_add_entry;
+  AdwPreferencesGroup *read_relays_group;
+  GtkListBox *read_relays_list;
+  GtkWidget *read_add_entry;
 };
 
 G_DEFINE_FINAL_TYPE(GhPreferencesDialog, gh_preferences_dialog, ADW_TYPE_PREFERENCES_DIALOG)
@@ -1314,6 +1317,12 @@ sync_key_package(GhPreferencesDialog *self)
     subtitle = _("You declined the account proof. Without it, people can't invite you to "
                  "encrypted groups. Try again when you're ready.");
     break;
+  case GH_PREFERENCES_KEY_PACKAGE_NONE:
+    subtitle = _("Your invitation key hasn't been published yet.");
+    break;
+  case GH_PREFERENCES_KEY_PACKAGE_IDENTITY_EXPIRED:
+    subtitle = _("Your account proof request expired. Try again to ask your signer.");
+    break;
   case GH_PREFERENCES_KEY_PACKAGE_IDENTITY_FAILED:
     subtitle = _("The account proof couldn't be completed. People can't invite you to "
                  "encrypted groups until it succeeds. Try again to ask your signer.");
@@ -1326,11 +1335,15 @@ sync_key_package(GhPreferencesDialog *self)
     adw_action_row_set_subtitle(self->key_package_row, subtitle);
   gboolean fix = self->key_package == GH_PREFERENCES_KEY_PACKAGE_NO_RELAYS ||
                  self->key_package == GH_PREFERENCES_KEY_PACKAGE_NO_WRITE_RELAYS;
-  gboolean retry = self->key_package == GH_PREFERENCES_KEY_PACKAGE_IDENTITY_DECLINED ||
+  gboolean retry = self->key_package == GH_PREFERENCES_KEY_PACKAGE_NONE ||
+                   self->key_package == GH_PREFERENCES_KEY_PACKAGE_IDENTITY_EXPIRED ||
+                   self->key_package == GH_PREFERENCES_KEY_PACKAGE_IDENTITY_DECLINED ||
                    self->key_package == GH_PREFERENCES_KEY_PACKAGE_IDENTITY_FAILED;
   const gchar *label;
   if (self->key_package == GH_PREFERENCES_KEY_PACKAGE_NO_WRITE_RELAYS)
     label = _("_Add Relays");
+  else if (self->key_package == GH_PREFERENCES_KEY_PACKAGE_NONE)
+    label = _("_Request Approval");
   else if (retry)
     label = _("_Try Again");
   else
@@ -1380,13 +1393,14 @@ on_remove_relay(GtkButton *button, gpointer data)
   if (!self)
     return;
   gint kind = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "relay-kind"));
+  gboolean read_role = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "read-role"));
   const gchar *url = g_object_get_data(G_OBJECT(button), "relay-url");
   if (url)
-    g_signal_emit(self, signals[SIGNAL_REMOVE_RELAY], 0, kind, url);
+    g_signal_emit(self, signals[SIGNAL_REMOVE_RELAY], 0, kind, url, read_role);
 }
 
 static GtkWidget *
-relay_row_new(const gchar *url, gint kind)
+relay_row_new(const gchar *url, gint kind, gboolean read_role)
 {
   AdwActionRow *row = ADW_ACTION_ROW(adw_action_row_new());
   adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), url);
@@ -1400,6 +1414,7 @@ relay_row_new(const gchar *url, gint kind)
   gtk_widget_set_tooltip_text(button, label);
   gtk_accessible_update_property(GTK_ACCESSIBLE(button), GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
   g_object_set_data(G_OBJECT(button), "relay-kind", GINT_TO_POINTER(kind));
+  g_object_set_data(G_OBJECT(button), "read-role", GINT_TO_POINTER(read_role));
   g_object_set_data_full(G_OBJECT(button), "relay-url", g_strdup(url), g_free);
   g_signal_connect(button, "clicked", G_CALLBACK(on_remove_relay), NULL);
   adw_action_row_add_suffix(row, button);
@@ -1426,6 +1441,7 @@ on_add_relay_activate(AdwEntryRow *entry, gpointer data)
     GTK_WIDGET(entry), GH_TYPE_PREFERENCES_DIALOG));
   if (!self) return;
   gint kind = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(entry), "relay-kind"));
+  gboolean read_role = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(entry), "read-role"));
   const gchar *text = gtk_editable_get_text(GTK_EDITABLE(entry));
   g_autoptr(GError) error = NULL;
   g_autofree gchar *mode = self->settings ? g_settings_get_string(self->settings, "network-mode") : NULL;
@@ -1450,7 +1466,7 @@ on_add_relay_activate(AdwEntryRow *entry, gpointer data)
   /* A synchronous signal handler may rebuild the list. Do not touch the
    * old entry after emitting; publication still belongs to GhRelayListSetup. */
   gtk_editable_set_text(GTK_EDITABLE(entry), "");
-  g_signal_emit(self, signals[SIGNAL_ADD_RELAY], 0, kind, url);
+  g_signal_emit(self, signals[SIGNAL_ADD_RELAY], 0, kind, url, read_role);
 }
 
 static void
@@ -1468,13 +1484,15 @@ on_relay_entry_changed(GtkEditable *entry, gpointer data)
 }
 
 static GtkWidget *
-relay_add_entry_new(gint kind)
+relay_add_entry_new(gint kind, gboolean read_role)
 {
   AdwEntryRow *row = ADW_ENTRY_ROW(adw_entry_row_new());
-  const gchar *label = kind == 10050 ? _("Add Message Relay") : _("Add Publish Relay");
+  const gchar *label = kind == 10050 ? _("Add Message Relay") :
+    read_role ? _("Add Read Relay") : _("Add Publish Relay");
   adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), label);
   adw_entry_row_set_input_purpose(row, GTK_INPUT_PURPOSE_URL);
   g_object_set_data(G_OBJECT(row), "relay-kind", GINT_TO_POINTER(kind));
+  g_object_set_data(G_OBJECT(row), "read-role", GINT_TO_POINTER(read_role));
   g_signal_connect(row, "entry-activated", G_CALLBACK(on_add_relay_activate), NULL);
   GtkWidget *button = gtk_button_new_from_icon_name("list-add-symbolic");
   gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
@@ -1487,16 +1505,16 @@ relay_add_entry_new(gint kind)
 }
 
 static void
-append_relay_entry(GtkListBox *list, gint kind, GtkWidget **out)
+append_relay_entry(GtkListBox *list, gint kind, gboolean read_role, GtkWidget **out)
 {
-  *out = relay_add_entry_new(kind);
+  *out = relay_add_entry_new(kind, read_role);
   gtk_list_box_append(list, *out);
   g_signal_connect(*out, "changed", G_CALLBACK(on_relay_entry_changed), NULL);
 }
 
 static void
 fill_relay_list(AdwPreferencesGroup *group, GtkListBox *list, const gchar *const *relays,
-                gint kind, GtkWidget **add_entry_out)
+                gint kind, gboolean read_role, GtkWidget **add_entry_out)
 {
   if (add_entry_out) *add_entry_out = NULL;
   /* Clear the existing rows (leave the placeholder). */
@@ -1512,9 +1530,9 @@ fill_relay_list(AdwPreferencesGroup *group, GtkListBox *list, const gchar *const
   gtk_widget_set_visible(GTK_WIDGET(group), relays != NULL);
   if (!relays) return;
   for (guint i = 0; relays[i]; i++)
-    gtk_list_box_append(list, relay_row_new(relays[i], kind));
+    gtk_list_box_append(list, relay_row_new(relays[i], kind, read_role));
   if (add_entry_out)
-    append_relay_entry(list, kind, add_entry_out);
+    append_relay_entry(list, kind, read_role, add_entry_out);
 }
 
 static void
@@ -1528,17 +1546,20 @@ change_relays_activated(GtkWidget *widget, const gchar *action, GVariant *parame
 void
 gh_preferences_dialog_set_published_relays(GhPreferencesDialog *self,
                                            const gchar *const *inbox_relays,
-                                           const gchar *const *write_relays)
+                                           const gchar *const *write_relays,
+                                           const gchar *const *read_relays)
 {
   g_return_if_fail(GH_IS_PREFERENCES_DIALOG(self));
   if (self->disposed)
     return;
-  gboolean has_any = inbox_relays != NULL || write_relays != NULL;
+  gboolean has_any = inbox_relays != NULL || write_relays != NULL || read_relays != NULL;
   gtk_widget_set_visible(self->published_relays_group, has_any);
   fill_relay_list(self->inbox_relays_group, self->inbox_relays_list, inbox_relays,
-                  10050, &self->inbox_add_entry);
+                  10050, FALSE, &self->inbox_add_entry);
   fill_relay_list(self->write_relays_group, self->write_relays_list, write_relays,
-                  10002, &self->write_add_entry);
+                  10002, FALSE, &self->write_add_entry);
+  fill_relay_list(self->read_relays_group, self->read_relays_list, read_relays,
+                  10002, TRUE, &self->read_add_entry);
 }
 
 /* [Set Up]: the onboarding relay step (GH_STATUS_ACTION_SETUP_INBOX on the
@@ -2615,13 +2636,13 @@ gh_preferences_dialog_class_init(GhPreferencesDialogClass *klass)
     g_signal_new("change-relays", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
                  0, NULL, NULL, NULL, G_TYPE_NONE, 0);
 
-  /* nostrc-mi1z phase 2: inline add/remove relay. kind (gint) and url (gchararray). */
+  /* Inline add/remove: event kind, normalized URL, and whether it is a read role. */
   signals[SIGNAL_ADD_RELAY] =
     g_signal_new("add-relay", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
-                 0, NULL, NULL, NULL, G_TYPE_NONE, 2, G_TYPE_INT, G_TYPE_STRING);
+                 0, NULL, NULL, NULL, G_TYPE_NONE, 3, G_TYPE_INT, G_TYPE_STRING, G_TYPE_BOOLEAN);
   signals[SIGNAL_REMOVE_RELAY] =
     g_signal_new("remove-relay", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
-                 0, NULL, NULL, NULL, G_TYPE_NONE, 2, G_TYPE_INT, G_TYPE_STRING);
+                 0, NULL, NULL, NULL, G_TYPE_NONE, 3, G_TYPE_INT, G_TYPE_STRING, G_TYPE_BOOLEAN);
 
   gtk_widget_class_install_action(widget_class, "prefs.delete-all", NULL, delete_all_activated);
   gtk_widget_class_install_action(widget_class, "prefs.setup-relays", NULL,
@@ -2730,6 +2751,8 @@ gh_preferences_dialog_class_init(GhPreferencesDialogClass *klass)
   BIND(inbox_relays_list);
   BIND(write_relays_group);
   BIND(write_relays_list);
+  BIND(read_relays_group);
+  BIND(read_relays_list);
   BIND(published_relays_change);
 #undef BIND
   /* Privacy › Blocked Conversations, shown by gh_blocked_page_attach(). */

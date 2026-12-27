@@ -1378,11 +1378,9 @@ test_edit_same_timestamp_skipped(Fixture *f, gconstpointer data)
     discovered_json = base_json;
   }
 
-  /* Build an unsigned edit (content doesn't matter for the clobber check). */
-  const gchar *new_relays[] = { WRITE_W, INBOX_A, NULL };
-  g_autofree gchar *unsigned_json =
-    gh_inbox_setup_build_relay_list_unsigned(hex[1], new_relays,
-                                             g_get_real_time() / G_USEC_PER_SEC);
+  /* A read-role edit is subject to the same newer-list check. */
+  g_autofree gchar *unsigned_json = gh_inbox_setup_build_relay_list_edit_unsigned(
+    base_json, hex[1], INBOX_A, TRUE, TRUE, g_get_real_time() / G_USEC_PER_SEC);
   g_assert_nonnull(unsigned_json);
 
   const gchar *targets[] = { DISC_D, NULL };
@@ -1410,33 +1408,120 @@ test_edit_same_timestamp_skipped(Fixture *f, gconstpointer data)
 }
 
 static void
-test_edit_write_preserves_read(void)
+assert_edited_relay(const gchar *json, const gchar *url, gboolean present, const gchar *marker)
+{
+  NostrEvent *event = nostr_event_new();
+  g_assert_nonnull(json);
+  g_assert_cmpint(nostr_event_deserialize_compact(event, json, NULL), ==, 1);
+  g_assert_cmpint(nostr_event_get_kind(event), ==, 10002);
+  g_assert_cmpint(nostr_event_get_created_at(event), ==, 123456789);
+  NostrTags *tags = nostr_event_get_tags(event);
+  guint matches = 0;
+  gboolean client_preserved = FALSE;
+  for (guint i = 0; i < nostr_tags_size(tags); i++) {
+    NostrTag *tag = nostr_tags_get(tags, i);
+    if (g_strcmp0(nostr_tag_get(tag, 0), "client") == 0)
+      client_preserved = g_strcmp0(nostr_tag_get(tag, 1), "Groundhog") == 0;
+    if (g_strcmp0(nostr_tag_get(tag, 0), "r") == 0 &&
+        g_strcmp0(nostr_tag_get(tag, 1), url) == 0) {
+      matches++;
+      g_assert_cmpstr(nostr_tag_size(tag) > 2 ? nostr_tag_get(tag, 2) : NULL, ==, marker);
+    }
+  }
+  g_assert_true(client_preserved);
+  g_assert_cmpuint(matches, ==, present ? 1 : 0);
+  nostr_event_free(event);
+}
+
+static void
+test_edit_relay_roles(void)
 {
   g_autofree gchar *base = signed_event(1, 10002, nostr_tags_new(4,
     nostr_tag_new("r", WRITE_W, "write", NULL),
     nostr_tag_new("r", READ_R, "read", NULL),
     nostr_tag_new("r", INBOX_A, NULL),
     nostr_tag_new("client", "Groundhog", NULL)));
-  const gchar *write[] = { READ_R, INBOX_B, NULL };
-  g_autofree gchar *json = gh_inbox_setup_build_relay_list_edit_unsigned(
-    base, hex[1], write, 123456789);
-  g_assert_nonnull(json);
+  g_autofree gchar *read_only = gh_inbox_setup_build_relay_list_edit_unsigned(
+    base, hex[1], INBOX_A, FALSE, FALSE, 123456789);
+  assert_edited_relay(read_only, INBOX_A, TRUE, "read");
+  assert_edited_relay(read_only, WRITE_W, TRUE, "write");
+
+  g_autofree gchar *removed = gh_inbox_setup_build_relay_list_edit_unsigned(
+    read_only, hex[1], INBOX_A, TRUE, FALSE, 123456789);
+  assert_edited_relay(removed, INBOX_A, FALSE, NULL);
+  assert_edited_relay(removed, READ_R, TRUE, "read");
+
+  g_autofree gchar *write_only = gh_inbox_setup_build_relay_list_edit_unsigned(
+    base, hex[1], INBOX_A, TRUE, FALSE, 123456789);
+  assert_edited_relay(write_only, INBOX_A, TRUE, "write");
+
+  g_autofree gchar *both = gh_inbox_setup_build_relay_list_edit_unsigned(
+    write_only, hex[1], INBOX_A, TRUE, TRUE, 123456789);
+  assert_edited_relay(both, INBOX_A, TRUE, NULL);
+
+  g_autofree gchar *read_added = gh_inbox_setup_build_relay_list_edit_unsigned(
+    both, hex[1], INBOX_B, TRUE, TRUE, 123456789);
+  assert_edited_relay(read_added, INBOX_B, TRUE, "read");
+  assert_edited_relay(read_added, INBOX_A, TRUE, NULL);
+}
+
+static void
+test_edit_read_role_publish(Fixture *f, gconstpointer data)
+{
+  (void)data;
+  discover_own_lists_and_inbox(f);
+  GhInboxSetupConfig config = config_of(f);
+  config.offer_relay_list = TRUE;
+  g_autofree gchar *base = g_strdup(gh_account_relays_get_relay_list_json(f->relays));
   NostrEvent *event = nostr_event_new();
-  g_assert_cmpint(nostr_event_deserialize_compact(event, json, NULL), ==, 1);
-  g_assert_cmpint(nostr_event_get_created_at(event), ==, 123456789);
-  NostrTags *tags = nostr_event_get_tags(event);
-  g_assert_cmpuint(nostr_tags_size(tags), ==, 4);
-  NostrTag *read_write = nostr_tags_get(tags, 0);
-  g_assert_cmpstr(nostr_tag_get(read_write, 1), ==, READ_R);
-  g_assert_cmpuint(nostr_tag_size(read_write), ==, 2);
-  NostrTag *read_only = nostr_tags_get(tags, 1);
-  g_assert_cmpstr(nostr_tag_get(read_only, 1), ==, INBOX_A);
-  g_assert_cmpstr(nostr_tag_get(read_only, 2), ==, "read");
-  g_assert_cmpstr(nostr_tag_get(nostr_tags_get(tags, 2), 0), ==, "client");
-  NostrTag *added = nostr_tags_get(tags, 3);
-  g_assert_cmpstr(nostr_tag_get(added, 1), ==, INBOX_B);
-  g_assert_cmpstr(nostr_tag_get(added, 2), ==, "write");
+  g_assert_cmpint(nostr_event_deserialize_compact(event, base, NULL), ==, 1);
+  char *base_id = nostr_event_get_id(event);
+  gint64 base_created_at = nostr_event_get_created_at(event);
+  g_autofree gchar *edit = gh_inbox_setup_build_relay_list_edit_unsigned(
+    base, hex[1], WRITE_W, TRUE, TRUE, base_created_at + 1);
+  g_autoptr(GhRelayListSetup) setup = gh_relay_list_setup_new(&config);
+  const gchar *targets[] = { DISC_D, NULL };
+  guint before = f->rec.scopes->len;
+  g_assert_true(gh_relay_list_setup_start_edit(setup, edit, base_id, base_created_at,
+                                               10002, targets, NULL));
+  free(base_id);
   nostr_event_free(event);
+
+  /* The same base is safe both before and after signer approval. */
+  for (guint pass = 0; pass < 2; pass++) {
+    if (pass == 1)
+      gh_test_spin_until(not_signing, setup);
+    g_assert_cmpint(gh_relay_list_setup_get_state(setup), ==, GH_RELAY_LIST_SETUP_CHECKING);
+    ScopeOpen *check = NULL;
+    for (guint i = before; i < f->rec.scopes->len; i++) {
+      ScopeOpen *open = g_ptr_array_index(f->rec.scopes, i);
+      if (!open->probe && g_str_equal(open->url, DISC_D))
+        check = open;
+    }
+    g_assert_nonnull(check);
+    before = f->rec.scopes->len;
+    gh_relay_scope_event(check->scope, DISC_D, base);
+    gh_relay_scope_eose(check->scope, DISC_D);
+  }
+
+  g_assert_cmpint(gh_relay_list_setup_get_state(setup), ==, GH_RELAY_LIST_SETUP_PUBLISHING);
+  PubOpen *pub = pub_find(f, DISC_D);
+  g_assert_nonnull(pub);
+  event = nostr_event_new();
+  g_assert_cmpint(nostr_event_deserialize_compact(event, pub->event_json, NULL), ==, 1);
+  g_assert_true(nostr_event_check_signature(event));
+  NostrTags *tags = nostr_event_get_tags(event);
+  g_assert_cmpuint(nostr_tags_size(tags), ==, 2);
+  g_assert_cmpstr(nostr_tag_get(nostr_tags_get(tags, 0), 1), ==, READ_R);
+  g_assert_cmpstr(nostr_tag_get(nostr_tags_get(tags, 0), 2), ==, "read");
+  g_assert_cmpstr(nostr_tag_get(nostr_tags_get(tags, 1), 1), ==, WRITE_W);
+  g_assert_cmpuint(nostr_tag_size(nostr_tags_get(tags, 1)), ==, 2); /* read + write */
+  char *id = nostr_event_get_id(event);
+  gh_relay_publish_ok(pub->publish, DISC_D, id, TRUE, "");
+  free(id);
+  nostr_event_free(event);
+  gh_test_spin_until(list_setup_finished, setup);
+  g_assert_cmpint(gh_relay_list_setup_get_state(setup), ==, GH_RELAY_LIST_SETUP_DONE);
 }
 
 int
@@ -1452,8 +1537,8 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/inbox-setup/parse-suggestions-refuses",
                   test_parse_suggestions_refuses);
   g_test_add_func("/groundhog/inbox-setup/build-unsigned", test_build_unsigned);
-  g_test_add_func("/groundhog/inbox-setup/edit-write-preserves-read",
-                  test_edit_write_preserves_read);
+  g_test_add_func("/groundhog/inbox-setup/edit-relay-roles",
+                  test_edit_relay_roles);
   g_test_add_func("/groundhog/inbox-setup/classify-closed", test_classify_closed);
 #define ADD(path, func) \
   g_test_add("/groundhog/inbox-setup/" path, Fixture, NULL, fixture_setup, func, fixture_teardown)
@@ -1467,6 +1552,7 @@ main(int argc, char **argv)
   ADD("auth-shared-with-policy", test_auth_shared_with_policy);
   ADD("onboarding-targets-include-suggestions", test_onboarding_targets_include_suggestions);
   ADD("edit-never-clobbers-newer", test_edit_never_clobbers_newer);
+  ADD("edit-read-role-publish", test_edit_read_role_publish);
   ADD("edit-inbox-add", test_edit_inbox_add);
   ADD("edit-inbox-remove", test_edit_inbox_remove);
   ADD("edit-same-timestamp-skipped", test_edit_same_timestamp_skipped);

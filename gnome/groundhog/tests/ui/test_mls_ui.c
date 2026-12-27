@@ -422,6 +422,11 @@ test_copy(void)
   g_assert_true(declined.can_retry);
   g_assert_false(declined.busy);
   g_assert_true(gh_mls_identity_copy(GH_MLS_IDENTITY_FAILED).can_retry);
+  g_assert_true(gh_mls_identity_copy(GH_MLS_IDENTITY_EXPIRED).can_retry);
+  g_assert_nonnull(strstr(gh_mls_device_key_copy(GH_MLS_KEY_PACKAGE_NONE, FALSE,
+                                                GH_MLS_IDENTITY_EXPIRED), "proof request expired"));
+  g_assert_nonnull(strstr(gh_mls_device_key_copy(GH_MLS_KEY_PACKAGE_NONE, FALSE,
+                                                GH_MLS_IDENTITY_NONE), "hasn’t been published"));
   GhMlsIdentityCopy none = gh_mls_identity_copy(GH_MLS_IDENTITY_NONE);
   g_assert_false(none.ready);
   g_assert_false(none.can_retry);

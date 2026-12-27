@@ -73,6 +73,9 @@
 #endif
 #if GROUNDHOG_HAVE_ONBOARDING
 #include "gh-onboarding-view.h"
+#if GROUNDHOG_HAVE_MLS_UI
+#include "gh-mls-copy.h"
+#endif
 #endif
 #if GROUNDHOG_HAVE_RELAYS
 #include "gh-relay-list-setup.h"
@@ -1884,12 +1887,16 @@ preferences_key_package(GhMlsService *service, GhAccountRelays *relays)
     /* When the key package is NONE, the identity state says why: waiting
      * for the account proof, declined or failed (nostrc-q74l). */
     if (service) {
+      state = GH_PREFERENCES_KEY_PACKAGE_NONE;
       switch (gh_mls_service_get_identity_state(service)) {
       case GH_MLS_IDENTITY_WAITING:
         state = GH_PREFERENCES_KEY_PACKAGE_IDENTITY_WAITING;
         break;
       case GH_MLS_IDENTITY_DECLINED:
         state = GH_PREFERENCES_KEY_PACKAGE_IDENTITY_DECLINED;
+        break;
+      case GH_MLS_IDENTITY_EXPIRED:
+        state = GH_PREFERENCES_KEY_PACKAGE_IDENTITY_EXPIRED;
         break;
       case GH_MLS_IDENTITY_FAILED:
         state = GH_PREFERENCES_KEY_PACKAGE_IDENTITY_FAILED;
@@ -1927,7 +1934,8 @@ sync_preferences_relays(GhAccountRelays *relays, gpointer dialog)
     gh_preferences_dialog_set_published_relays(
       GH_PREFERENCES_DIALOG(dialog),
       gh_account_relays_get_inbox_relays(relays),
-      gh_account_relays_get_write_relays(relays));
+      gh_account_relays_get_write_relays(relays),
+      gh_account_relays_get_read_relays(relays));
 }
 
 /* nostrc-q74l: the preferences dialog asked to retry the account-proof
@@ -2003,38 +2011,17 @@ build_modified_inbox(GhAccountRelays *relays, GhAccountController *accounts,
     (const gchar *const *)urls->pdata, created_at) : NULL;
 }
 
-/* Build a modified 10002 event: current relays ± url (as write). */
-static gchar *
-build_modified_relay_list(GhAccountRelays *relays, GhAccountController *accounts,
-                          const gchar *url, gboolean add, gint64 created_at)
-{
-  const gchar *const *current = gh_account_relays_get_write_relays(relays);
-  g_autoptr(GPtrArray) urls = g_ptr_array_new();
-  for (guint i = 0; current && current[i]; i++) {
-    if (!add && g_str_equal(current[i], url))
-      continue;
-    g_ptr_array_add(urls, (gchar *)current[i]);
-  }
-  if (add)
-    g_ptr_array_add(urls, (gchar *)url);
-  g_ptr_array_add(urls, NULL);
-  g_autofree gchar *pubkey = gh_identity_pubkey_hex(
-    gh_account_controller_get_active_npub(accounts));
-  return pubkey ? gh_inbox_setup_build_relay_list_edit_unsigned(
-    gh_account_relays_get_relay_list_json(relays), pubkey,
-    (const gchar *const *)urls->pdata, created_at) : NULL;
-}
-
 /* Publish to the updated list and the discovery relays where it is found.
- * A relay removed from this role must not block its own removal if offline. */
+ * A relay removed from a publishing role is not added as a target for that role. */
 static GStrv
-relay_edit_targets(GhAppServices *self, gint kind, const gchar *url, gboolean add)
+relay_edit_targets(GhAppServices *self, gint kind, const gchar *url, gboolean read_role,
+                   gboolean add)
 {
   g_autoptr(GPtrArray) targets = g_ptr_array_new_with_free_func(g_free);
   if (self->relays) {
     const gchar *const *write = gh_account_relays_get_write_relays(self->relays);
     for (guint i = 0; write && write[i]; i++)
-      if (add || kind != 10002 || !g_str_equal(write[i], url))
+      if (add || read_role || kind != 10002 || !g_str_equal(write[i], url))
         g_ptr_array_add(targets, g_strdup(write[i]));
     const gchar *const *inbox = gh_account_relays_get_inbox_relays(self->relays);
     for (guint i = 0; inbox && inbox[i]; i++) {
@@ -2047,7 +2034,7 @@ relay_edit_targets(GhAppServices *self, gint kind, const gchar *url, gboolean ad
         g_ptr_array_add(targets, g_strdup(inbox[i]));
     }
   }
-  if (add) {
+  if (add && !read_role) {
     gboolean dup = FALSE;
     for (guint j = 0; !dup && j < targets->len; j++)
       dup = g_str_equal(g_ptr_array_index(targets, j), url);
@@ -2088,7 +2075,8 @@ base_event_info(const gchar *json, gchar **out_id, gint64 *out_created_at)
 }
 
 static void
-on_edit_relay(GhPreferencesDialog *dialog, gint kind, const gchar *url, gboolean add,
+on_edit_relay(GhPreferencesDialog *dialog, gint kind, const gchar *url, gboolean read_role,
+              gboolean add,
               GhAppServices *self)
 {
   if (!self->relays || !self->accounts)
@@ -2105,15 +2093,19 @@ on_edit_relay(GhPreferencesDialog *dialog, gint kind, const gchar *url, gboolean
   } else
     return;
   gint64 created_at = MAX(g_get_real_time() / G_USEC_PER_SEC, base_created_at + 1);
+  g_autofree gchar *pubkey = gh_identity_pubkey_hex(
+    gh_account_controller_get_active_npub(self->accounts));
   g_autofree gchar *unsigned_json = kind == 10050
     ? build_modified_inbox(self->relays, self->accounts, url, add, created_at)
-    : build_modified_relay_list(self->relays, self->accounts, url, add, created_at);
+    : pubkey ? gh_inbox_setup_build_relay_list_edit_unsigned(
+        gh_account_relays_get_relay_list_json(self->relays), pubkey, url, read_role, add,
+        created_at) : NULL;
   if (!unsigned_json) {
     adw_preferences_dialog_add_toast(ADW_PREFERENCES_DIALOG(dialog),
       adw_toast_new(_("Could not build the relay list")));
     return;
   }
-  g_auto(GStrv) targets = relay_edit_targets(self, kind, url, add);
+  g_auto(GStrv) targets = relay_edit_targets(self, kind, url, read_role, add);
   GhInboxSetupConfig config = {
     .accounts = self->accounts,
     .account_relays = self->relays,
@@ -2136,15 +2128,17 @@ on_edit_relay(GhPreferencesDialog *dialog, gint kind, const gchar *url, gboolean
 }
 
 static void
-on_add_relay(GhPreferencesDialog *dialog, gint kind, const gchar *url, GhAppServices *self)
+on_add_relay(GhPreferencesDialog *dialog, gint kind, const gchar *url, gboolean read_role,
+             GhAppServices *self)
 {
-  on_edit_relay(dialog, kind, url, TRUE, self);
+  on_edit_relay(dialog, kind, url, read_role, TRUE, self);
 }
 
 static void
-on_remove_relay(GhPreferencesDialog *dialog, gint kind, const gchar *url, GhAppServices *self)
+on_remove_relay(GhPreferencesDialog *dialog, gint kind, const gchar *url, gboolean read_role,
+                GhAppServices *self)
 {
-  on_edit_relay(dialog, kind, url, FALSE, self);
+  on_edit_relay(dialog, kind, url, read_role, FALSE, self);
 }
 
 static void
@@ -2700,6 +2694,34 @@ mls_ui_service(gpointer data)
   GObject *service = gh_app_outbox_get_mls_service(self->outbox);
   return GH_IS_MLS_SERVICE(service) ? GH_MLS_SERVICE(service) : NULL;
 }
+#if GROUNDHOG_HAVE_ONBOARDING
+static void
+sync_onboarding_invitation_key(GhMlsService *mls, GParamSpec *pspec, GhOnboardingView *view)
+{
+  (void)pspec;
+  gh_onboarding_view_set_invitation_key_status(view, mls ? gh_mls_device_key_copy(
+    gh_mls_service_get_key_package_state(mls), gh_mls_service_get_key_package_held(mls),
+    gh_mls_service_get_identity_state(mls)) : NULL);
+}
+
+static void
+onboarding_store_changed(GhAccountStore *store, GhOnboardingView *view)
+{
+  (void)store;
+  GhAppServices *self = g_object_get_data(G_OBJECT(view), "gh-app-services");
+  GhMlsService *mls = mls_ui_service(self);
+  if (mls) {
+    g_signal_handlers_disconnect_by_func(mls, sync_onboarding_invitation_key, view);
+    g_signal_connect_object(mls, "notify::identity-state",
+                            G_CALLBACK(sync_onboarding_invitation_key), view, 0);
+    g_signal_connect_object(mls, "notify::key-package-state",
+                            G_CALLBACK(sync_onboarding_invitation_key), view, 0);
+    g_signal_connect_object(mls, "notify::key-package-held",
+                            G_CALLBACK(sync_onboarding_invitation_key), view, 0);
+  }
+  sync_onboarding_invitation_key(mls, NULL, view);
+}
+#endif
 #endif
 
 /* Store-backed pages for private and encrypted-group rooms. Relay groups
@@ -3034,7 +3056,17 @@ gh_app_services_attach_window(GhAppServices *self, GhWindow *window)
     .offer_relay_list = GH_FEATURE_ENCRYPTED_GROUPS,
     .tor_available = GH_FEATURE_TOR,
   };
+#if GROUNDHOG_HAVE_MLS_UI
+  GhOnboardingView *onboarding_view = gh_onboarding_attach(window, &onboarding);
+  if (onboarding.offer_relay_list && self->account_store) {
+    g_object_set_data(G_OBJECT(onboarding_view), "gh-app-services", self);
+    g_signal_connect_object(self->account_store, "changed",
+                            G_CALLBACK(onboarding_store_changed), onboarding_view, 0);
+    onboarding_store_changed(self->account_store, onboarding_view);
+  }
+#else
   gh_onboarding_attach(window, &onboarding);
+#endif
 #endif
 #if GROUNDHOG_HAVE_NOTIFIER
   gh_notifier_attach_window(self->notifier, window);

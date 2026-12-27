@@ -1154,7 +1154,15 @@ test_relay_list_offered(Fixture *f, gconstpointer data)
   g_assert_cmpint(gh_inbox_setup_get_relay_list_state(setup), ==,
                   GH_INBOX_SETUP_RELAY_LIST_DONE);
   g_assert_nonnull(strstr(gtk_label_get_text(child(f, "publish_description")),
-                          "People can now invite you to encrypted groups."));
+                          "Your relay list was published."));
+  GtkLabel *status = child(f, "invitation_key_status");
+  g_assert_false(gtk_widget_get_visible(GTK_WIDGET(status)));
+  gh_onboarding_view_set_invitation_key_status(f->view, "Invitation key not published yet.");
+  g_assert_true(gtk_widget_get_visible(GTK_WIDGET(status)));
+  g_assert_cmpstr(gtk_label_get_text(status), ==, "Invitation key not published yet.");
+  gh_onboarding_view_set_invitation_key_status(f->view, "Your account proof request expired.");
+  g_assert_true(gtk_widget_get_visible(GTK_WIDGET(status)));
+  g_assert_cmpstr(gtk_label_get_text(status), ==, "Your account proof request expired.");
 }
 
 static gboolean
@@ -1228,7 +1236,7 @@ later_done(gpointer data)
 {
   Fixture *f = data;
   const gchar *text = adw_action_row_get_subtitle(child(f, "relay_list_later_row"));
-  return text && strstr(text, "People can now invite you to encrypted groups.");
+  return text && strstr(text, "Your relay list was published.");
 }
 
 /* nostrc-0bdg re-review R2: a real first run (discovery-relays empty, the
@@ -1294,10 +1302,23 @@ signing(gpointer data)
   return setup && gh_inbox_setup_get_state(setup) == GH_INBOX_SETUP_SIGNING;
 }
 
+static gboolean
+signer_call_held(gpointer data)
+{
+  return ((Fixture *)data)->mock.held->len > 0;
+}
+
+static gboolean
+signer_activatable(gpointer data)
+{
+  return gh_account_controller_get_signer_availability(((Fixture *)data)->accounts) ==
+         GH_SIGNER_AVAILABILITY_ACTIVATABLE;
+}
+
 static void
 test_cancel_while_signing(Fixture *f, gconstpointer data)
 {
-  (void)data;
+  gboolean lose_owner = data != NULL;
   choose_account(f);
   act(f, "onboarding.signer-continue");
   activate_row(f, "relay_list", 0);
@@ -1314,7 +1335,23 @@ test_cancel_while_signing(Fixture *f, gconstpointer data)
   g_assert_false(gtk_widget_get_visible(child(f, "publish_retry")));
 
   /* Pressing Cancel finishes with FAILED and the right result. */
-  act(f, "onboarding.cancel-publish");
+  if (lose_owner) {
+    gh_test_spin_until(signer_call_held, f);
+    g_assert_cmpint(gh_account_controller_get_signer_availability(f->accounts), ==,
+                    GH_SIGNER_AVAILABILITY_RUNNING);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GVariant) reply = g_dbus_connection_call_sync(bus.owner,
+      "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+      "ReleaseName", g_variant_new("(s)", "org.nostr.Signer"), G_VARIANT_TYPE("(u)"),
+      G_DBUS_CALL_FLAGS_NONE, -1, NULL, &error);
+    g_assert_no_error(error);
+    guint result;
+    g_variant_get(reply, "(u)", &result);
+    g_assert_cmpuint(result, ==, 1);
+    gh_test_spin_until(signer_activatable, f);
+  } else {
+    act(f, "onboarding.cancel-publish");
+  }
   gh_test_spin_until(setup_finished, f);
   GhInboxSetup *setup = gh_onboarding_view_get_setup(f->view);
   g_assert_cmpint(gh_inbox_setup_get_state(setup), ==, GH_INBOX_SETUP_FAILED);
@@ -1331,6 +1368,13 @@ test_cancel_while_signing(Fixture *f, gconstpointer data)
   /* Release the held signer call so the fixture cleanup doesn't wait. */
   f->mock.hold = FALSE;
   gh_test_signer_release_all(&f->mock);
+}
+
+static void
+test_signer_owner_lost(Fixture *f, gconstpointer data)
+{
+  (void)data;
+  test_cancel_while_signing(f, "lose-owner");
 }
 
 /* A declined signature: the signer test says so, and Publish sends
@@ -1556,6 +1600,9 @@ main(int argc, char **argv)
   g_assert_true(g_file_get_contents(a11y_service, &service_text, NULL, NULL));
   g_assert_true(g_file_set_contents(copy, service_text, -1, NULL));
   bus.bus = nostrc_test_bus_new(NOSTRC_TEST_BUS_FLAGS_NONE);
+  g_autofree gchar *signer_service = g_build_filename(a11y_services, "org.nostr.Signer.service", NULL);
+  g_assert_true(g_file_set_contents(signer_service,
+    "[D-BUS Service]\nName=org.nostr.Signer\nExec=/usr/bin/false\n", -1, NULL));
   nostrc_test_bus_add_service_dir(bus.bus, a11y_services);
   nostrc_test_bus_up(bus.bus);
   bus.client = nostrc_test_bus_connect(bus.bus);
@@ -1592,6 +1639,7 @@ main(int argc, char **argv)
   ADD("no-identity-pages-offer-remote-signer", test_no_identity_pages_offer_remote_signer, NULL);
   ADD("set-up-later", test_set_up_later, NULL);
   ADD("cancel-while-signing", test_cancel_while_signing, NULL);
+  ADD("activatable-signer-owner-lost", test_signer_owner_lost, NULL);
   ADD("signer-denied", test_signer_denied, NULL);
   ADD("minimum-size", test_minimum_size, NULL);
   ADD("returning-user", test_returning_user, npub[1]);
@@ -1616,6 +1664,7 @@ main(int argc, char **argv)
    * however it exits. */
   g_autofree gchar *copied = g_build_filename(a11y_services, "org.a11y.Bus.service", NULL);
   g_remove(copied);
+  g_unlink(signer_service);
   g_rmdir(a11y_services);
   g_free(a11y_services);
   return status;

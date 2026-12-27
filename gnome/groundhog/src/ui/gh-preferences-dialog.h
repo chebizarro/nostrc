@@ -195,9 +195,10 @@ typedef enum {
   GH_PREFERENCES_KEY_PACKAGE_IDENTITY_WAITING,
   /* The user declined the account-proof request (nostrc-q74l). */
   GH_PREFERENCES_KEY_PACKAGE_IDENTITY_DECLINED,
-  /* The signer failed or returned something else for the account proof
-   * (e.g. the daemon's 300 s TTL expired; nostrc-q74l). */
+  /* The signer failed or returned something else for the account proof. */
   GH_PREFERENCES_KEY_PACKAGE_IDENTITY_FAILED,
+  GH_PREFERENCES_KEY_PACKAGE_NONE,
+  GH_PREFERENCES_KEY_PACKAGE_IDENTITY_EXPIRED,
 } GhPreferencesKeyPackage;
 
 /* Network › Encrypted Groups, shown with the ENCRYPTED_GROUPS feature unless
@@ -283,10 +284,11 @@ void gh_preferences_dialog_refresh_attachments(GhPreferencesDialog *self);
  * step. */
 void gh_preferences_dialog_set_published_relays(GhPreferencesDialog *self,
                                                 const gchar *const *inbox_relays,
-                                                const gchar *const *write_relays);
+                                                const gchar *const *write_relays,
+                                              const gchar *const *read_relays);
 
 /* Inline relay editing (nostrc-mi1z phase 2): "add-relay" and
- * "remove-relay" carry the kind (10050 or 10002) and the relay URL. The
+ * "remove-relay" carry the kind (10050 or 10002), the relay URL, and a read-role flag. The
  * application handles the check-sign-publish flow and refreshes the
  * section from GhAccountRelays when it settles. */
 
