@@ -273,10 +273,10 @@ check_group(const gchar *relay_url, const gchar *group_id, const gchar *relay_pu
   return TRUE;
 }
 
-gboolean
-gh_store_nip29_save_group(GhStore *store, const gchar *relay_url, const gchar *group_id,
-                          const gchar *relay_pubkey, const gchar *state_json,
-                          const gchar *title, gint64 *out_conversation_id, GError **error)
+static gboolean
+save_group(GhStore *store, const gchar *relay_url, const gchar *group_id,
+           const gchar *relay_pubkey, const gchar *state_json, const gchar *title,
+           gboolean preserve_history, gint64 *out_conversation_id, GError **error)
 {
   g_return_val_if_fail(store != NULL, FALSE);
   if (!check_group(relay_url, group_id, relay_pubkey, state_json, title, error))
@@ -303,7 +303,12 @@ gh_store_nip29_save_group(GhStore *store, const gchar *relay_url, const gchar *g
     "INSERT INTO nip29_groups (conversation_id, relay_url, group_id, relay_pubkey, "
     "snapshot_json) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (conversation_id) DO UPDATE SET "
     "relay_url = excluded.relay_url, group_id = excluded.group_id, "
-    "relay_pubkey = excluded.relay_pubkey, snapshot_json = excluded.snapshot_json", error);
+    "relay_pubkey = excluded.relay_pubkey, snapshot_json = CASE "
+    "WHEN ?6 AND json_valid(nip29_groups.snapshot_json) THEN json_set(excluded.snapshot_json, "
+    "'$.oldest_until', COALESCE(json_extract(nip29_groups.snapshot_json, '$.oldest_until'), 0), "
+    "'$.history_state', CASE WHEN json_extract(excluded.snapshot_json, '$.history_state') = 'complete' "
+    "THEN 'complete' ELSE COALESCE(json_extract(nip29_groups.snapshot_json, '$.history_state'), "
+    "'incomplete') END) ELSE excluded.snapshot_json END", error);
   if (!stmt)
     goto fail;
   BIND(sqlite3_bind_int64(stmt, 1, id));
@@ -311,6 +316,7 @@ gh_store_nip29_save_group(GhStore *store, const gchar *relay_url, const gchar *g
   BIND(bind_text(stmt, 3, group_id));
   BIND(bind_text(stmt, 4, relay_pubkey));
   BIND(bind_text(stmt, 5, state_json));
+  BIND(sqlite3_bind_int(stmt, 6, preserve_history));
   if (!step_done(store, stmt, "Saving a group", error))
     goto fail;
   g_clear_pointer(&stmt, sqlite3_finalize);
@@ -326,13 +332,35 @@ fail:
 }
 
 gboolean
+gh_store_nip29_save_group(GhStore *store, const gchar *relay_url, const gchar *group_id,
+                          const gchar *relay_pubkey, const gchar *state_json,
+                          const gchar *title, gint64 *out_conversation_id, GError **error)
+{
+  return save_group(store, relay_url, group_id, relay_pubkey, state_json, title, FALSE,
+                    out_conversation_id, error);
+}
+
+gboolean
+gh_store_nip29_save_room_snapshot(GhStore *store, const gchar *relay_url, const gchar *group_id,
+                                  const gchar *relay_pubkey, const gchar *state_json,
+                                  const gchar *title, gint64 *out_conversation_id, GError **error)
+{
+  return save_group(store, relay_url, group_id, relay_pubkey, state_json, title, TRUE,
+                    out_conversation_id, error);
+}
+
+gboolean
 gh_store_nip29_save_history_position(GhStore *store, gint64 conversation_id,
                                      gint64 until, const gchar *state, GError **error)
 {
   /* A page owns only its position, not the room's concurrently changing snapshot. */
   sqlite3_stmt *stmt = prepare(store,
     "UPDATE nip29_groups SET snapshot_json = json_set(snapshot_json, "
-    "'$.oldest_until', ?2, '$.history_state', ?3) WHERE conversation_id = ?1", error);
+    "'$.oldest_until', CASE WHEN ?2 <= 0 THEN COALESCE(json_extract(snapshot_json, '$.oldest_until'), 0) "
+    "WHEN COALESCE(json_extract(snapshot_json, '$.oldest_until'), 0) = 0 THEN ?2 "
+    "ELSE min(?2, json_extract(snapshot_json, '$.oldest_until')) END, "
+    "'$.history_state', CASE WHEN json_extract(snapshot_json, '$.history_state') = 'complete' "
+    "THEN 'complete' ELSE ?3 END) WHERE conversation_id = ?1", error);
   if (!stmt)
     return FALSE;
   BIND(sqlite3_bind_int64(stmt, 1, conversation_id));

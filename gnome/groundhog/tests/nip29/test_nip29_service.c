@@ -1731,17 +1731,45 @@ test_live_worker(gconstpointer data)
   nip29_relay_clear(&relay);
 }
 
+typedef struct {
+  GhStore *store;
+  guint settled;
+  gboolean complete;
+} WorkerHistoryResult;
+
+static void
+hold_history_writer(GhConversationStore *model, GhConversation *room, GhMessage *message,
+                    gpointer data)
+{
+  (void)model;
+  (void)room;
+  (void)message;
+  g_assert_true(gh_store_begin(data, NULL));
+}
+
 static void
 on_worker_history_page(GhNip29Room *room, gboolean committed, gpointer data)
 {
   (void)room;
-  *(guint *)data = committed ? 1 : 2;
+  WorkerHistoryResult *result = data;
+  result->settled = committed ? 1 : 2;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GPtrArray) records = gh_store_nip29_list_groups(result->store, &error);
+  g_assert_no_error(error);
+  g_assert_cmpuint(records->len, ==, 1);
+  GhStoreNip29Group *record = g_ptr_array_index(records, 0);
+  json_t *snapshot = json_loads(record->state_json, 0, NULL);
+  g_assert_nonnull(snapshot);
+  result->complete = g_strcmp0(json_string_value(json_object_get(snapshot, "history_state")),
+                               "complete") == 0;
+  json_decref(snapshot);
 }
 
 static void
 test_history_worker(gconstpointer data)
 {
-  gboolean fail_checkpoint = GPOINTER_TO_INT(data);
+  gboolean fail_checkpoint = GPOINTER_TO_INT(data) == 1;
+  gboolean overlap = GPOINTER_TO_INT(data) == 2;
   Fixture f;
   fixture_up(&f);
   Nip29Relay relay;
@@ -1759,8 +1787,15 @@ test_history_worker(gconstpointer data)
   g_assert_cmpuint(records->len, ==, 1);
   GhStoreNip29Group *record = g_ptr_array_index(records, 0);
   gint64 at = nip29_now(&relay);
-  g_assert_true(gh_store_nip29_save_history_position(f.store, record->conversation_id,
-                                                   at + 1, "incomplete", &error));
+  json_t *seed = json_loads(record->state_json, 0, NULL);
+  g_assert_nonnull(seed);
+  json_object_set_new(seed, "oldest_until", json_integer(at + 1));
+  json_object_set_new(seed, "history_state", json_string("incomplete"));
+  char *seed_record = json_dumps(seed, JSON_COMPACT);
+  json_decref(seed);
+  g_assert_true(gh_store_nip29_save_group(f.store, record->relay_url, record->group_id,
+    record->relay_pubkey, seed_record, record->title, NULL, &error));
+  free(seed_record);
   g_assert_no_error(error);
   g_autoptr(GBytes) key = fixture_key();
   g_assert_true(gh_store_enable_worker(f.store, key, NULL));
@@ -1772,9 +1807,14 @@ test_history_worker(gconstpointer data)
   room = gh_nip29_service_lookup(f.service, relay.url, "pizza");
   GhConversation *conversation = room_conversation(&f, room);
   g_assert_nonnull(conversation);
-  guint settled = 0, published = 0;
-  g_signal_connect(room, "history-page", G_CALLBACK(on_worker_history_page), &settled);
+  g_assert_nonnull(tap.scope);
+  GhRelayScope *live_scope = gh_relay_scope_ref(tap.scope);
+  WorkerHistoryResult result = { .store = f.store };
+  guint published = 0;
+  g_signal_connect(room, "history-page", G_CALLBACK(on_worker_history_page), &result);
   g_signal_connect(f.model, "message-added", G_CALLBACK(count_worker_message), &published);
+  if (overlap)
+    g_signal_connect(f.model, "message-added", G_CALLBACK(hold_history_writer), f.store);
   g_assert_true(gh_nip29_service_load_older(f.service, conversation, 1, NULL, &error));
   g_assert_no_error(error);
   g_assert_true(gh_nip29_room_history_pending(room));
@@ -1793,14 +1833,23 @@ test_history_worker(gconstpointer data)
   gh_relay_scope_event(tap.scope, relay.url, json);
   gh_relay_scope_eose(tap.scope, relay.url);
   g_assert_cmpuint(published, ==, 0);
-  g_assert_cmpuint(settled, ==, 0);
+  g_assert_cmpuint(result.settled, ==, 0);
   g_assert_true(gh_nip29_room_history_pending(room));
   gh_store_rollback(f.store);
 
-  wait_count(&settled, 1);
+  if (overlap) {
+    wait_count(&published, 1);
+    /* Admission has committed and its completion has submitted the page's
+     * position. The signal handler is holding the writer for that job. */
+    g_assert_cmpuint(result.settled, ==, 0);
+    gh_relay_scope_eose(live_scope, relay.url);
+    gh_store_rollback(f.store);
+  }
+  wait_count(&result.settled, 1);
   if (fail_checkpoint)
     g_test_assert_expected_messages();
-  g_assert_cmpuint(settled, ==, fail_checkpoint ? 2 : 1);
+  g_assert_cmpuint(result.settled, ==, fail_checkpoint ? 2 : 1);
+  g_assert_cmpint(result.complete, ==, overlap);
   g_assert_cmpuint(published, ==, 1);
   g_clear_pointer(&records, g_ptr_array_unref);
   records = gh_store_nip29_list_groups(f.store, &error);
@@ -1811,6 +1860,7 @@ test_history_worker(gconstpointer data)
   g_assert_cmpint(json_integer_value(json_object_get(snapshot, "oldest_until")), ==,
                   fail_checkpoint ? at + 1 : at);
   json_decref(snapshot);
+  gh_relay_scope_unref(live_scope);
   fixture_down(&f);
   gh_relay_scope_unref(tap.scope);
   nip29_relay_clear(&relay);
@@ -2846,7 +2896,9 @@ main(int argc, char **argv)
                        test_live_worker);
   g_test_add_data_func("/groundhog/nip29-service/worker-history-page", GINT_TO_POINTER(FALSE),
                        test_history_worker);
-  g_test_add_data_func("/groundhog/nip29-service/worker-history-checkpoint-rollback", GINT_TO_POINTER(TRUE),
+  g_test_add_data_func("/groundhog/nip29-service/worker-history-checkpoint-rollback", GINT_TO_POINTER(1),
+                       test_history_worker);
+  g_test_add_data_func("/groundhog/nip29-service/worker-history-catchup-overlap", GINT_TO_POINTER(2),
                        test_history_worker);
   g_test_add_data_func("/groundhog/nip29-service/worker-cursor-rollback", GINT_TO_POINTER(TRUE),
                        test_live_worker);

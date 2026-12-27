@@ -156,7 +156,6 @@ struct _GhNip29Room {
   gint64 history_oldest;       /* inclusive until of the next historical REQ */
   HistoryState history_state;
   GCancellable *history_commit;
-  gboolean history_position_writing, history_save_deferred;
   GhRelayScope *history_scope; /* one per-group, one-page historical REQ */
   GTask *thread_read; /* one explicit thread fetch per room */
   GPtrArray *history_events;   /* signed JSON buffered until EOSE */
@@ -627,17 +626,13 @@ room_save_now(gpointer data)
 {
   GhNip29Room *room = data;
   room->save_idle = 0;
-  if (room->history_position_writing) {
-    room->history_save_deferred = TRUE;
-    return G_SOURCE_REMOVE;
-  }
   GhNip29Service *self = room->service;
   if (!self || !self->store)
     return G_SOURCE_REMOVE;
   g_autofree gchar *record = room_record(room);
   g_autoptr(GError) error = NULL;
   gint64 conversation_id = 0;
-  if (!gh_store_nip29_save_group(self->store, room_relay(room), room_group_id(room),
+  if (!gh_store_nip29_save_room_snapshot(self->store, room_relay(room), room_group_id(room),
                                  room->relay_pubkey, record, room->name, &conversation_id,
                                  &error))
     g_warning("Groundhog could not save a group: %s", error->message);
@@ -697,11 +692,6 @@ history_close(GhNip29Room *room)
   if (room->history_commit) {
     g_cancellable_cancel(room->history_commit);
     g_clear_object(&room->history_commit);
-  }
-  room->history_position_writing = FALSE;
-  if (room->history_save_deferred) {
-    room->history_save_deferred = FALSE;
-    room_save(room);
   }
 }
 
@@ -3021,7 +3011,9 @@ update_activity(GhNip29Service *self)
     for (guint i = 0; i < self->rooms->len; i++) {
       GhNip29Room *room = g_ptr_array_index(self->rooms, i);
       thread_cancel(room);
-      history_close(room);
+      /* Once EOSE has arrived, the page no longer depends on the relay. */
+      if (!room->history_commit)
+        history_close(room);
     }
   }
   self->generation = generation;
@@ -3252,7 +3244,7 @@ gh_nip29_service_join(GhNip29Service *self, const gchar *relay_url, const gchar 
   /* The group and its conversation are stored before anything is sent. */
   g_autofree gchar *record = room_record(room);
   gint64 conversation_id = 0;
-  if (!gh_store_nip29_save_group(self->store, room_relay(room), room_group_id(room),
+  if (!gh_store_nip29_save_room_snapshot(self->store, room_relay(room), room_group_id(room),
                                  room->relay_pubkey, record, room->name, &conversation_id,
                                  error)) {
     if (created) {
@@ -3289,7 +3281,7 @@ room_create_stored(GhNip29Service *self, const GhNip29GroupKey *key, GError **er
   GhNip29Room *room = room_new(self, key);
   g_autofree gchar *record = room_record(room);
   gint64 conversation_id = 0;
-  if (!gh_store_nip29_save_group(self->store, room_relay(room), room_group_id(room),
+  if (!gh_store_nip29_save_room_snapshot(self->store, room_relay(room), room_group_id(room),
                                  room->relay_pubkey, record, room->name, &conversation_id,
                                  error)) {
     guint position = self->rooms->len - 1;
@@ -4021,11 +4013,6 @@ history_commit_page(GhNip29Room *room, HistoryState next_state, gint64 next_olde
 {
   GhNip29Service *self = room->service;
   g_autoptr(GError) error = NULL;
-  g_autofree gchar *record = NULL;
-  gint64 conversation_id = 0;
-  gint64 old_oldest = room->history_oldest;
-  HistoryState old_state = room->history_state;
-  room_save_flush(room);
   for (guint i = 0; i < room->history_events->len; i++) {
     GhMessage *message = g_ptr_array_index(room->history_events, i);
     GhBuzzForumBinding binding = forum_comment_binding(room, message, &error);
@@ -4046,17 +4033,12 @@ history_commit_page(GhNip29Room *room, HistoryState next_state, gint64 next_olde
   }
   if (room->buzz_forum)
     forum_drain(room);
+  if (!gh_store_nip29_save_history_position(self->store, room->conversation_id, next_oldest,
+      next_state == HISTORY_COMPLETE ? "complete" :
+      next_state == HISTORY_PARTIAL ? "partial" : "incomplete", &error))
+    goto fail;
   room->history_oldest = next_oldest;
   room->history_state = next_state;
-  record = room_record(room);
-  if (!gh_store_nip29_save_group(self->store, room_relay(room), room_group_id(room),
-                                 room->relay_pubkey, record, room->name, &conversation_id,
-                                 &error)) {
-    room->history_oldest = old_oldest;
-    room->history_state = old_state;
-    goto fail;
-  }
-  room->conversation_id = conversation_id;
   return TRUE;
 fail:
   g_warning("Groundhog could not commit a group history page: %s",
@@ -4068,8 +4050,8 @@ static void
 history_page_done(GhNip29Room *room, gboolean committed)
 {
   history_close(room);
-  if (committed && room->history_state == HISTORY_INCOMPLETE &&
-      room->history_pages < GH_NIP29_SERVICE_MAX_PAGES)
+  if (committed && room->service && running(room->service) &&
+      room->history_state == HISTORY_INCOMPLETE && room->history_pages < GH_NIP29_SERVICE_MAX_PAGES)
     room->history_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, history_next_page,
                                          g_object_ref(room), g_object_unref);
   history_refresh_availability(room);
@@ -4108,6 +4090,8 @@ history_page_current(gpointer data)
     room_admission_current(&page->binding);
 }
 
+static gboolean write_history_position(GhStore *, gpointer, GError **);
+
 static void
 history_page_write_done(gpointer data, const GError *error)
 {
@@ -4116,7 +4100,16 @@ history_page_write_done(gpointer data, const GError *error)
   if (room->history_commit != page->cancel)
     return;
   gboolean committed = !error && history_page_current(page);
-  if (committed && room->history_state == HISTORY_INCOMPLETE) {
+  if (committed && room->history_state == HISTORY_COMPLETE &&
+      page->next_state != HISTORY_COMPLETE) {
+    /* Catch-up completed while this page was in flight. Confirm its stronger
+     * result durably before reporting completion to the model. */
+    page->next_state = HISTORY_COMPLETE;
+    gh_store_submit(room->service->store, write_history_position, history_page_write_done,
+                    g_rc_box_acquire(page), history_page_unref);
+    return;
+  }
+  if (committed) {
     room->history_oldest = page->next_oldest;
     room->history_state = page->next_state;
   }
@@ -4132,7 +4125,8 @@ write_history_position(GhStore *store, gpointer data, GError **error)
   return !g_cancellable_set_error_if_cancelled(page->cancel, error) &&
     gh_store_nip29_save_history_position(store, page->conversation_id, page->next_oldest,
       page->next_state == HISTORY_COMPLETE ? "complete" :
-      page->next_state == HISTORY_PARTIAL ? "partial" : "incomplete", error);
+      page->next_state == HISTORY_PARTIAL ? "partial" : "incomplete", error) &&
+    !g_cancellable_set_error_if_cancelled(page->cancel, error);
 }
 
 static void history_page_admit_next(HistoryPage *page);
@@ -4188,12 +4182,8 @@ history_page_admit_next(HistoryPage *page)
       history_page_done(room, FALSE);
     return;
   }
-  /* The live/catch-up path may already have established a stronger result. */
-  if (room->history_state != HISTORY_INCOMPLETE) {
-    history_page_done(room, TRUE);
-    return;
-  }
-  room->history_position_writing = TRUE;
+  if (room->history_state == HISTORY_COMPLETE)
+    page->next_state = HISTORY_COMPLETE;
   gh_store_submit(room->service->store, write_history_position, history_page_write_done,
                   g_rc_box_acquire(page), history_page_unref);
 }
