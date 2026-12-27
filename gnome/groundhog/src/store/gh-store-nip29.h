@@ -59,6 +59,8 @@ gboolean gh_store_nip29_save_group(GhStore *store, const gchar *relay_url,
                                    const gchar *state_json, const gchar *title,
                                    gint64 *out_conversation_id, GError **error);
 /* Every stored group, oldest first; an empty array when none. */
+gboolean gh_store_nip29_save_history_position(GhStore *store, gint64 conversation_id,
+                                              gint64 until, const gchar *state, GError **error);
 GPtrArray *gh_store_nip29_list_groups(GhStore *store, GError **error);
 /* Deletes a group's nip29_groups row; its conversation and messages stay.
  * NOT_FOUND when absent. */

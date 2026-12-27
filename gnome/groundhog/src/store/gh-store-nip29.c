@@ -325,6 +325,31 @@ fail:
   return FALSE;
 }
 
+gboolean
+gh_store_nip29_save_history_position(GhStore *store, gint64 conversation_id,
+                                     gint64 until, const gchar *state, GError **error)
+{
+  /* A page owns only its position, not the room's concurrently changing snapshot. */
+  sqlite3_stmt *stmt = prepare(store,
+    "UPDATE nip29_groups SET snapshot_json = json_set(snapshot_json, "
+    "'$.oldest_until', ?2, '$.history_state', ?3) WHERE conversation_id = ?1", error);
+  if (!stmt)
+    return FALSE;
+  BIND(sqlite3_bind_int64(stmt, 1, conversation_id));
+  BIND(sqlite3_bind_int64(stmt, 2, until));
+  BIND(bind_text(stmt, 3, state));
+  if (!step_done(store, stmt, "Saving a group history position", error))
+    goto fail;
+  sqlite3_finalize(stmt);
+  if (sqlite3_changes(gh_store_get_db(store)) > 0)
+    return TRUE;
+  g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_NOT_FOUND, "No such group");
+  return FALSE;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
 GPtrArray *
 gh_store_nip29_list_groups(GhStore *store, GError **error)
 {

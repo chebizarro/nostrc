@@ -155,6 +155,8 @@ struct _GhNip29Room {
   gint64 reaction_sync_cursor;
   gint64 history_oldest;       /* inclusive until of the next historical REQ */
   HistoryState history_state;
+  GCancellable *history_commit;
+  gboolean history_position_writing, history_save_deferred;
   GhRelayScope *history_scope; /* one per-group, one-page historical REQ */
   GTask *thread_read; /* one explicit thread fetch per room */
   GPtrArray *history_events;   /* signed JSON buffered until EOSE */
@@ -625,6 +627,10 @@ room_save_now(gpointer data)
 {
   GhNip29Room *room = data;
   room->save_idle = 0;
+  if (room->history_position_writing) {
+    room->history_save_deferred = TRUE;
+    return G_SOURCE_REMOVE;
+  }
   GhNip29Service *self = room->service;
   if (!self || !self->store)
     return G_SOURCE_REMOVE;
@@ -671,7 +677,7 @@ history_refresh_availability(GhNip29Room *room)
   {
     gh_conversation_set_remote_older(conversation,
       join_subscribed(room->join) && room->history_state == HISTORY_INCOMPLETE &&
-      !room->history_scope && !room->history_idle);
+      !gh_nip29_room_history_pending(room));
     gh_conversation_set_history_partial(conversation,
       join_subscribed(room->join) &&
       (room->catchup_partial || room->history_state == HISTORY_PARTIAL));
@@ -688,6 +694,15 @@ history_close(GhNip29Room *room)
     g_clear_pointer(&room->history_scope, gh_relay_scope_unref);
   }
   g_clear_pointer(&room->history_events, g_ptr_array_unref);
+  if (room->history_commit) {
+    g_cancellable_cancel(room->history_commit);
+    g_clear_object(&room->history_commit);
+  }
+  room->history_position_writing = FALSE;
+  if (room->history_save_deferred) {
+    room->history_save_deferred = FALSE;
+    room_save(room);
+  }
 }
 
 /* ---- Snapshots -------------------------------------------------------------------- */
@@ -4049,6 +4064,158 @@ fail:
   return FALSE;
 }
 
+static void
+history_page_done(GhNip29Room *room, gboolean committed)
+{
+  history_close(room);
+  if (committed && room->history_state == HISTORY_INCOMPLETE &&
+      room->history_pages < GH_NIP29_SERVICE_MAX_PAGES)
+    room->history_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, history_next_page,
+                                         g_object_ref(room), g_object_unref);
+  history_refresh_availability(room);
+  g_signal_emit(room, room_signals[ROOM_SIGNAL_HISTORY_PAGE], 0, committed);
+}
+
+typedef struct {
+  RoomAdmission binding;
+  GCancellable *cancel;
+  GPtrArray *events;
+  guint index;
+  gint64 conversation_id, next_oldest;
+  HistoryState next_state;
+} HistoryPage;
+
+static void
+history_page_clear(gpointer data)
+{
+  HistoryPage *page = data;
+  g_object_unref(page->binding.room);
+  g_object_unref(page->cancel);
+  g_ptr_array_unref(page->events);
+}
+
+static void
+history_page_unref(gpointer data)
+{
+  g_rc_box_release_full(data, history_page_clear);
+}
+
+static gboolean
+history_page_current(gpointer data)
+{
+  HistoryPage *page = data;
+  return page->binding.room->history_commit == page->cancel &&
+    room_admission_current(&page->binding);
+}
+
+static void
+history_page_write_done(gpointer data, const GError *error)
+{
+  HistoryPage *page = data;
+  GhNip29Room *room = page->binding.room;
+  if (room->history_commit != page->cancel)
+    return;
+  gboolean committed = !error && history_page_current(page);
+  if (committed && room->history_state == HISTORY_INCOMPLETE) {
+    room->history_oldest = page->next_oldest;
+    room->history_state = page->next_state;
+  }
+  if (!committed && error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    g_warning("Groundhog could not commit a group history page: %s", error->message);
+  history_page_done(room, committed);
+}
+
+static gboolean
+write_history_position(GhStore *store, gpointer data, GError **error)
+{
+  HistoryPage *page = data;
+  return !g_cancellable_set_error_if_cancelled(page->cancel, error) &&
+    gh_store_nip29_save_history_position(store, page->conversation_id, page->next_oldest,
+      page->next_state == HISTORY_COMPLETE ? "complete" :
+      page->next_state == HISTORY_PARTIAL ? "partial" : "incomplete", error);
+}
+
+static void history_page_admit_next(HistoryPage *page);
+
+static void
+history_page_admitted(GhMessage *message, const gchar *id, GhConversationAddResult result,
+                      const GError *error, gpointer data)
+{
+  (void)message;
+  (void)id;
+  if (result == GH_CONVERSATION_ADD_FAILED || result == GH_CONVERSATION_ADD_REJECTED) {
+    g_autoptr(GError) rejected = NULL;
+    if (!error)
+      rejected = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                                     "Group history message was rejected");
+    history_page_write_done(data, error ? error : rejected);
+    return;
+  }
+  history_page_admit_next(data);
+}
+
+static void
+history_page_admit_next(HistoryPage *page)
+{
+  GhNip29Room *room = page->binding.room;
+  if (!history_page_current(page)) {
+    if (room->history_commit == page->cancel)
+      history_page_done(room, FALSE);
+    return;
+  }
+  while (page->index < page->events->len) {
+    GhMessage *message = g_ptr_array_index(page->events, page->index++);
+    const gchar *id = gh_message_get_rumor_id(message);
+    g_autoptr(GError) error = NULL;
+    GhBuzzForumBinding binding = forum_comment_binding(room, message, &error);
+    if (binding == FORUM_STORE_ERROR) {
+      history_page_write_done(page, error);
+      return;
+    }
+    if (binding == FORUM_MISSING)
+      forum_hold(room, id, gh_message_get_rumor_json(message), TRUE);
+    if (binding == FORUM_BOUND) {
+      gh_conversation_store_admit_inbound(room->service->conversations, message, id,
+        page->cancel, history_page_current, history_page_admitted,
+        g_rc_box_acquire(page), history_page_unref);
+      return;
+    }
+  }
+  if (room->buzz_forum)
+    forum_drain(room);
+  if (!history_page_current(page)) {
+    if (room->history_commit == page->cancel)
+      history_page_done(room, FALSE);
+    return;
+  }
+  /* The live/catch-up path may already have established a stronger result. */
+  if (room->history_state != HISTORY_INCOMPLETE) {
+    history_page_done(room, TRUE);
+    return;
+  }
+  room->history_position_writing = TRUE;
+  gh_store_submit(room->service->store, write_history_position, history_page_write_done,
+                  g_rc_box_acquire(page), history_page_unref);
+}
+
+static void
+history_submit_page(GhNip29Room *room, HistoryState next_state, gint64 next_oldest)
+{
+  HistoryPage *page = g_rc_box_new0(HistoryPage);
+  page->binding = (RoomAdmission){ .room = g_object_ref(room),
+    .joined_at = room->joined_at, .left_at = room->left_at,
+    .managed_epoch = room_managed_epoch(room), .generation = room->admission_generation };
+  page->events = g_steal_pointer(&room->history_events);
+  page->cancel = g_cancellable_new();
+  page->conversation_id = room->conversation_id;
+  page->next_oldest = next_oldest;
+  page->next_state = next_state;
+  history_close(room);
+  room->history_commit = g_object_ref(page->cancel);
+  history_page_admit_next(page);
+  history_page_unref(page);
+}
+
 static guint
 room_history_limit(GhNip29Room *room, guint fallback)
 {
@@ -4105,14 +4272,11 @@ on_history_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpoint
   } else {
     next_oldest = oldest;
   }
-  gboolean committed = history_commit_page(room, next_state, next_oldest);
-  history_close(room);
-  if (committed && room->history_state == HISTORY_INCOMPLETE &&
-      room->history_pages < GH_NIP29_SERVICE_MAX_PAGES)
-    room->history_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, history_next_page,
-                                         g_object_ref(room), g_object_unref);
-  history_refresh_availability(room);
-  g_signal_emit(room, room_signals[ROOM_SIGNAL_HISTORY_PAGE], 0, committed);
+  if (gh_store_has_worker(room->service->store)) {
+    history_submit_page(room, next_state, next_oldest);
+    return;
+  }
+  history_page_done(room, history_commit_page(room, next_state, next_oldest));
 }
 
 enum { THREAD_PAGE = 32, THREAD_BATCH = 16, THREAD_MAX_ROWS = 256, THREAD_MAX_REQS = 64 };
@@ -4610,7 +4774,7 @@ gh_nip29_service_load_older(GhNip29Service *self, GhConversation *conversation, 
                                           gh_conversation_get_room_id(conversation));
   if (!room || room->history_state != HISTORY_INCOMPLETE)
     return TRUE;
-  if (room->history_scope || room->history_idle)
+  if (gh_nip29_room_history_pending(room))
     return TRUE;
   if (!running(self)) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED,
@@ -4654,7 +4818,7 @@ gh_nip29_room_admit_history_lookup(GhNip29Room *room, GhMessage *message, GError
 gboolean
 gh_nip29_room_history_pending(GhNip29Room *room)
 {
-  return room->history_scope || room->history_idle;
+  return room->history_scope || room->history_idle || room->history_commit;
 }
 
 gboolean

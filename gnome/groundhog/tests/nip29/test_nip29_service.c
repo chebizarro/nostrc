@@ -1731,6 +1731,91 @@ test_live_worker(gconstpointer data)
   nip29_relay_clear(&relay);
 }
 
+static void
+on_worker_history_page(GhNip29Room *room, gboolean committed, gpointer data)
+{
+  (void)room;
+  *(guint *)data = committed ? 1 : 2;
+}
+
+static void
+test_history_worker(gconstpointer data)
+{
+  gboolean fail_checkpoint = GPOINTER_TO_INT(data);
+  Fixture f;
+  fixture_up(&f);
+  Nip29Relay relay;
+  nip29_relay_init(&relay);
+  Nip29TestGroup *group = nip29_add_group(&relay, "pizza", "Pizza Lovers");
+  nip29_set_member(&relay, group, hex_bob, NULL);
+  g_autoptr(GhNip29Room) room = join(&f, &relay, "pizza", NULL);
+  wait_join(room, GH_NIP29_JOIN_MEMBER);
+  wait_read(room, GH_NIP29_READ_LIVE);
+  g_clear_object(&room);
+  service_down(&f);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GPtrArray) records = gh_store_nip29_list_groups(f.store, &error);
+  g_assert_no_error(error);
+  g_assert_cmpuint(records->len, ==, 1);
+  GhStoreNip29Group *record = g_ptr_array_index(records, 0);
+  gint64 at = nip29_now(&relay);
+  g_assert_true(gh_store_nip29_save_history_position(f.store, record->conversation_id,
+                                                   at + 1, "incomplete", &error));
+  g_assert_no_error(error);
+  g_autoptr(GBytes) key = fixture_key();
+  g_assert_true(gh_store_enable_worker(f.store, key, NULL));
+  static const GhRelayTransport transport = { worker_scope_open, worker_scope_close };
+  WorkerScope tap = { 0 };
+  f.scope_transport = &transport;
+  f.scope_data = &tap;
+  service_up(&f);
+  room = gh_nip29_service_lookup(f.service, relay.url, "pizza");
+  GhConversation *conversation = room_conversation(&f, room);
+  g_assert_nonnull(conversation);
+  guint settled = 0, published = 0;
+  g_signal_connect(room, "history-page", G_CALLBACK(on_worker_history_page), &settled);
+  g_signal_connect(f.model, "message-added", G_CALLBACK(count_worker_message), &published);
+  g_assert_true(gh_nip29_service_load_older(f.service, conversation, 1, NULL, &error));
+  g_assert_no_error(error);
+  g_assert_true(gh_nip29_room_history_pending(room));
+  if (fail_checkpoint) {
+    g_assert_true(gh_store_exec(f.store, "CREATE TRIGGER fail_history_edge BEFORE UPDATE ON nip29_groups "
+      "WHEN json_extract(OLD.snapshot_json, '$.oldest_until') != "
+      "json_extract(NEW.snapshot_json, '$.oldest_until') "
+      "BEGIN SELECT RAISE(ABORT, 'test history checkpoint failure'); END", NULL));
+    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*could not commit a group history page*");
+  }
+  NostrEvent *post = nip29_member_event(gh_test_secret[KEY_BOB], 9, at, "pizza", "worker history");
+  g_autofree gchar *json = nostr_event_serialize_compact(post);
+  nostr_event_free(post);
+
+  g_assert_true(gh_store_begin(f.store, NULL));
+  gh_relay_scope_event(tap.scope, relay.url, json);
+  gh_relay_scope_eose(tap.scope, relay.url);
+  g_assert_cmpuint(published, ==, 0);
+  g_assert_cmpuint(settled, ==, 0);
+  g_assert_true(gh_nip29_room_history_pending(room));
+  gh_store_rollback(f.store);
+
+  wait_count(&settled, 1);
+  if (fail_checkpoint)
+    g_test_assert_expected_messages();
+  g_assert_cmpuint(settled, ==, fail_checkpoint ? 2 : 1);
+  g_assert_cmpuint(published, ==, 1);
+  g_clear_pointer(&records, g_ptr_array_unref);
+  records = gh_store_nip29_list_groups(f.store, &error);
+  g_assert_no_error(error);
+  record = g_ptr_array_index(records, 0);
+  json_t *snapshot = json_loads(record->state_json, 0, NULL);
+  g_assert_nonnull(snapshot);
+  g_assert_cmpint(json_integer_value(json_object_get(snapshot, "oldest_until")), ==,
+                  fail_checkpoint ? at + 1 : at);
+  json_decref(snapshot);
+  fixture_down(&f);
+  gh_relay_scope_unref(tap.scope);
+  nip29_relay_clear(&relay);
+}
+
 /* A join queued while the signer waits survives a restart: the signer is
  * asked again (it was never signed) and the request then goes out. */
 static void
@@ -2759,6 +2844,10 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/nip29-service/cursor-waits-for-eose", test_cursor_waits_for_eose);
   g_test_add_data_func("/groundhog/nip29-service/worker-moderation-order", GINT_TO_POINTER(FALSE),
                        test_live_worker);
+  g_test_add_data_func("/groundhog/nip29-service/worker-history-page", GINT_TO_POINTER(FALSE),
+                       test_history_worker);
+  g_test_add_data_func("/groundhog/nip29-service/worker-history-checkpoint-rollback", GINT_TO_POINTER(TRUE),
+                       test_history_worker);
   g_test_add_data_func("/groundhog/nip29-service/worker-cursor-rollback", GINT_TO_POINTER(TRUE),
                        test_live_worker);
   g_test_add_func("/groundhog/nip29-service/first-read-history-paged-and-persisted",
