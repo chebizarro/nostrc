@@ -354,6 +354,36 @@ static void test_wrong_recipient_fails(void) {
     printf("  OK: wrong recipient cannot decrypt\n");
 }
 
+static void test_rumor_recipient_binding(void) {
+    for (int matches = 0; matches <= 1; matches++) {
+        NostrEvent *rumor = nostr_nip17_create_rumor(ALICE_PK, ALICE_PK, "Group DM", 0);
+        assert(rumor);
+        if (matches) {
+            NostrTags *tags = nostr_tags_new(2, nostr_tag_new("p", ALICE_PK, NULL),
+                                               nostr_tag_new("p", BOB_PK, NULL));
+            assert(tags);
+            nostr_event_set_tags(rumor, tags);
+        }
+        /* Both envelopes really are encrypted to Bob, even when his tag is absent. */
+        NostrEvent *seal = nostr_nip17_create_seal(rumor, ALICE_SK, BOB_PK);
+        assert(seal);
+        NostrEvent *wrap = nostr_nip17_create_gift_wrap(seal, BOB_PK);
+        assert(wrap);
+        char *content = NULL, *author = NULL;
+        int rc = nostr_nip17_decrypt_dm(wrap, BOB_SK, &content, &author);
+        if (matches) {
+            assert(rc == 0 && !strcmp(content, "Group DM") && !strcmp(author, ALICE_PK));
+        } else {
+            assert(rc != 0 && !content && !author);
+        }
+        free(content);
+        free(author);
+        nostr_event_free(wrap);
+        nostr_event_free(seal);
+        nostr_event_free(rumor);
+    }
+}
+
 static void test_validate_gift_wrap(void) {
     printf("Testing gift wrap validation...\n");
 
@@ -605,6 +635,7 @@ int main(void) {
     test_decrypt_dm_roundtrip();
     test_decrypt_dm_ex_rumor_time();
     test_wrong_recipient_fails();
+    test_rumor_recipient_binding();
     test_validate_gift_wrap();
     test_validate_seal();
     test_timestamps_randomized();

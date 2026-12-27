@@ -484,6 +484,26 @@ NostrEvent *nostr_nip17_unwrap_seal(NostrEvent *seal,
     return rumor;
 }
 
+/* A group rumor may name several recipients. The key opening the envelope
+ * must be one of them; successful decryption alone does not bind the tag. */
+static bool rumor_names_recipient(NostrEvent *rumor, const char *recipient_sk_hex) {
+    char *pubkey = nostr_key_get_public(recipient_sk_hex);
+    if (!pubkey) return false;
+    NostrTags *tags = nostr_event_get_tags(rumor);
+    bool found = false;
+    for (size_t i = 0; tags && i < nostr_tags_size(tags); i++) {
+        NostrTag *tag = nostr_tags_get(tags, i);
+        const char *key = nostr_tag_get(tag, 0);
+        const char *value = nostr_tag_get(tag, 1);
+        if (key && value && !strcmp(key, "p") && !strcmp(value, pubkey)) {
+            found = true;
+            break;
+        }
+    }
+    free(pubkey);
+    return found;
+}
+
 int nostr_nip17_decrypt_dm(NostrEvent *gift_wrap,
                             const char *recipient_sk_hex,
                             char **content_out,
@@ -528,7 +548,8 @@ int nostr_nip17_decrypt_dm_ex(NostrEvent *gift_wrap,
     const char *seal_pk = nostr_event_get_pubkey(seal);
     const char *rumor_pk = nostr_event_get_pubkey(rumor);
 
-    if (!seal_pk || !rumor_pk || strcmp(seal_pk, rumor_pk) != 0) {
+    if (!seal_pk || !rumor_pk || strcmp(seal_pk, rumor_pk) != 0 ||
+        !rumor_names_recipient(rumor, recipient_sk_hex)) {
         nostr_event_free(seal);
         nostr_event_free(rumor);
         return -EINVAL;

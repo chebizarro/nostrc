@@ -115,7 +115,8 @@ NOSTR_NIP17_API NostrEvent *nostr_nip17_unwrap_seal(NostrEvent *seal,
  * @sender_pubkey_out: (out) (transfer full) (nullable): sender's pubkey
  *
  * Convenience function to fully unwrap a DM and extract content.
- * Validates that the seal pubkey matches the rumor pubkey.
+ * Validates that the seal pubkey matches the rumor pubkey and the unwrapping
+ * key is among the rumor's recipient p-tags.
  *
  * Returns: 0 on success, negative errno on error
  */
