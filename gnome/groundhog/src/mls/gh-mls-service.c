@@ -3305,6 +3305,49 @@ stored_older_first(gconstpointer a, gconstpointer b)
   return x->seq > y->seq ? -1 : x->seq < y->seq;
 }
 
+static gint
+stored_sender_order(gconstpointer a, gconstpointer b)
+{
+  const Stored *x = a, *y = b;
+  return compare_event_order(&x->order, &y->order);
+}
+
+static GList *
+sort_backfill(GList *events)
+{
+  events = g_list_sort(events, stored_older_first);
+  /* Dates on a late relay's envelopes are not sender order. Reorder
+   * inspectable application segments, but keep each unknown (possibly a
+   * Commit) as a temporal barrier. In particular a post-refusal message
+   * must not move before the refused Commit replay it can clear. */
+  for (GList *l = events; l;) {
+    if (!((Stored *)l->data)->order.known) {
+      l = l->next;
+      continue;
+    }
+    GList *end = l;
+    while (end->next && ((Stored *)end->next->data)->order.known)
+      end = end->next;
+    GList *before = l->prev, *after = end->next;
+    if (end != l) {
+      l->prev = NULL;
+      end->next = NULL;
+      GList *sorted = g_list_sort(l, stored_sender_order);
+      if (before)
+        before->next = sorted;
+      else
+        events = sorted;
+      sorted->prev = before;
+      GList *tail = g_list_last(sorted);
+      tail->next = after;
+      if (after)
+        after->prev = tail;
+    }
+    l = after;
+  }
+  return events;
+}
+
 /* A Commit can open an epoch split between held events already attempted and
  * backfill not attempted yet. Neither queue may run ahead of the other: move
  * held records (keeping their retry/proposal metadata) into the same sorted set. */
@@ -3368,7 +3411,7 @@ flush_backfill(GhMlsGroup *group)
     Stored *stored = l->data;
     inspect_event_order(group, stored->json, &stored->order);
   }
-  mine = g_list_sort(mine, stored_older_first);
+  mine = sort_backfill(mine);
   g_object_ref(group);   /* a Commit may change the subscription meanwhile */
   while (mine) {
     Stored *stored = mine->data;
@@ -3390,7 +3433,7 @@ flush_backfill(GhMlsGroup *group)
         Stored *next = l->data;
         inspect_event_order(group, next->json, &next->order);
       }
-      mine = g_list_sort(mine, stored_older_first);
+      mine = sort_backfill(mine);
     }
   }
   group->backfill_draining--;
