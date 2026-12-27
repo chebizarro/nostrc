@@ -163,6 +163,7 @@ struct _GhMlsGroupInfoDialog {
   AdwPreferencesGroup *members_group;
   GtkWidget *add_member_button;
   AdwPreferencesGroup *admin_group;
+  AdwActionRow *rename_row;
   AdwPreferencesGroup *media_group;        /* nostrc-46k7: file storage */
   AdwActionRow *media_policy_row;
   GtkWidget *update_media_button;
@@ -424,9 +425,10 @@ sync_status(GhMlsGroupInfoDialog *self)
   adw_action_row_set_subtitle(self->pending_row, words ? words : "");
   gboolean manage = can_manage(self);
   gtk_widget_set_visible(self->add_member_button, manage);
-  gtk_widget_set_visible(GTK_WIDGET(self->admin_group), manage);
+  gboolean admin = gh_mls_group_get_is_admin(self->group);
+  gtk_widget_set_visible(GTK_WIDGET(self->admin_group), active);
+  adw_action_row_set_subtitle(self->rename_row, admin ? "" : _("Only admins can rename this group"));
   gtk_widget_action_set_enabled(GTK_WIDGET(self), "mls-group.add-members", manage);
-  gtk_widget_action_set_enabled(GTK_WIDGET(self), "mls-group.rename", manage);
   gtk_widget_action_set_enabled(GTK_WIDGET(self), "mls-group.save-rename", manage);
   sync_media_policy(self);
   gtk_widget_set_visible(self->leave_button, active);
@@ -808,8 +810,12 @@ action_rename(GtkWidget *widget, const gchar *action, GVariant *parameter)
   (void)action;
   (void)parameter;
   GhMlsGroupInfoDialog *self = GH_MLS_GROUP_INFO_DIALOG(widget);
-  if (!can_manage(self))
+  if (!can_manage(self)) {
+    toast(self, gh_mls_group_get_is_admin(self->group)
+                  ? _("You can’t rename this group right now")
+                  : _("Only admins can rename this group"));
     return;
+  }
   const gchar *name = gh_mls_group_get_name(self->group);
   const gchar *about = gh_mls_group_get_description(self->group);
   gtk_editable_set_text(GTK_EDITABLE(self->name_row), name ? name : "");
@@ -1439,6 +1445,7 @@ gh_mls_group_info_dialog_class_init(GhMlsGroupInfoDialogClass *klass)
   BIND(members_group);
   BIND(add_member_button);
   BIND(admin_group);
+  BIND(rename_row);
   BIND(media_group);
   BIND(media_policy_row);
   BIND(update_media_button);

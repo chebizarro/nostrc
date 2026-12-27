@@ -31,6 +31,7 @@
  *
  * Waits iterate the main context; their deadlines are failure bounds only. */
 #include "gh-conversation-list.h"
+#include "gh-conversation-menu.h"
 #include "gh-conversation-row.h"
 #include "gh-conversation-view.h"
 #include "gh-features.h"
@@ -862,6 +863,36 @@ app_service(gpointer data)
 
 /* The window glue as gh-app-services.c attaches it. nip29: New Group needs
  * the relay-group service (the dialog's relay part), or NULL. */
+#ifdef GH_TEST_HEADER_MENU
+static gboolean
+no_info_services(GhConversationInfoServices *services, gpointer data)
+{
+  (void)services;
+  (void)data;
+  return FALSE;
+}
+
+static AdwDialog *
+rename_from_header(GhWindow *window)
+{
+  gh_conversation_menu_attach(window, no_info_services, NULL, NULL);
+  g_assert_true(g_action_group_get_action_enabled(G_ACTION_GROUP(window), "rename-shown-group"));
+  g_action_group_activate_action(G_ACTION_GROUP(window), "rename-shown-group", NULL);
+  AdwDialog *dialog = adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window));
+  g_assert_true(GH_IS_MLS_GROUP_INFO_DIALOG(dialog));
+  return dialog;
+}
+
+static void
+assert_info_page(AdwDialog *dialog, const gchar *tag)
+{
+  AdwNavigationView *nav = ADW_NAVIGATION_VIEW(gtk_widget_get_template_child(
+    GTK_WIDGET(dialog), GH_TYPE_MLS_GROUP_INFO_DIALOG, "navigation"));
+  g_assert_cmpstr(adw_navigation_page_get_tag(adw_navigation_view_get_visible_page(nav)), ==, tag);
+}
+
+#endif
+
 /* The next app_window()'s group files (W25), or NULL. */
 static GhMlsAttachments *window_files;
 
@@ -2265,8 +2296,16 @@ test_gui_group_info(void)
   g_assert_cmpstr(gh_mls_group_info_dialog_get_member(info, hex[CAROL], &removable), ==, "");
   GhMlsGroup *gc = join(carol, ALICE);
 
-  /* Rename. */
-  gtk_widget_activate_action(GTK_WIDGET(info), "mls-group.rename", NULL);
+  /* Rename opens straight from the conversation header. */
+#ifdef GH_TEST_HEADER_MENU
+  adw_dialog_force_close(ADW_DIALOG(info));
+  drain();
+  AdwDialog *rename = rename_from_header(window);
+  assert_info_page(rename, "rename");
+  info = GH_MLS_GROUP_INFO_DIALOG(rename);
+#else
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(info), "mls-group.rename", NULL));
+#endif
   gh_mls_group_info_dialog_set_rename(info, "Renamed Club", "Books, mostly");
   gtk_widget_activate_action(GTK_WIDGET(info), "mls-group.save-rename", NULL);
   spin_until(nothing_pending, info, "the rename merged");
@@ -2344,7 +2383,15 @@ test_gui_group_info(void)
   GhWindow *bob_window = app_window(bob, NULL);
   GhConversation *bob_conversation = gh_conversation_store_lookup(bob->model, room);
   g_assert_true(gh_window_open_item(bob_window, bob_conversation));
+#ifdef GH_TEST_HEADER_MENU
+  AdwDialog *denied = rename_from_header(bob_window);
+  assert_info_page(denied, "main");
+  GhMlsGroupInfoDialog *bob_info = GH_MLS_GROUP_INFO_DIALOG(denied);
+#else
   GhMlsGroupInfoDialog *bob_info = show_info(bob_window, bob_conversation);
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(bob_info), "mls-group.rename", NULL));
+#endif
+  g_assert_cmpstr(last_info_toast(bob_info), ==, "Only admins can rename this group");
   g_assert_cmpstr(gh_mls_group_info_dialog_get_member(bob_info, hex[ALICE], &removable), ==,
                   "Owner");
   g_assert_false(removable);

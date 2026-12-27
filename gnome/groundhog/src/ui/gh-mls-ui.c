@@ -589,21 +589,40 @@ gh_mls_ui_extend_new_group(GhWindow *window, GhNewGroupPage *new_group, gpointer
   gh_new_group_page_add_encrypted_page(new_group, ADW_NAVIGATION_PAGE(page));
 }
 
-gboolean
-gh_mls_ui_show_info(GhWindow *window, GhConversation *conversation, gpointer user_data)
+static gboolean
+present_group_info(MlsUi *ui, GhConversation *conversation, gboolean rename)
 {
-  (void)user_data;
-  g_return_val_if_fail(GH_IS_WINDOW(window), FALSE);
-  g_return_val_if_fail(GH_IS_CONVERSATION(conversation), FALSE);
-  MlsUi *ui = ui_of(window);
   GhMlsGroup *group = ui ? group_of(ui, conversation) : NULL;
   if (!group)
     return FALSE;
   GhMlsUiContext context;
   context_of(ui, &context);
   GhMlsGroupInfoDialog *dialog = gh_mls_group_info_dialog_new(group, &context);
-  adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(window));
+  adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(ui->window));
+  if (rename)
+    gtk_widget_activate_action(GTK_WIDGET(dialog), "mls-group.rename", NULL);
   return TRUE;
+}
+
+gboolean
+gh_mls_ui_show_info(GhWindow *window, GhConversation *conversation, gpointer user_data)
+{
+  (void)user_data;
+  g_return_val_if_fail(GH_IS_WINDOW(window), FALSE);
+  g_return_val_if_fail(GH_IS_CONVERSATION(conversation), FALSE);
+  return present_group_info(ui_of(window), conversation, FALSE);
+}
+
+static void
+on_rename_group(GSimpleAction *action, GVariant *parameter, GhWindow *window)
+{
+  (void)action;
+  MlsUi *ui = ui_of(window);
+  if (ui) {
+    GhConversation *conversation = gh_conversation_store_lookup(
+      ui->model, g_variant_get_string(parameter, NULL));
+    present_group_info(ui, conversation, TRUE);
+  }
 }
 
 GhMlsService *
@@ -706,6 +725,10 @@ gh_mls_ui_attach(GhWindow *window, const GhMlsUiConfig *config)
   ui->invites_action = g_simple_action_new("group-invitations", NULL);
   g_signal_connect(ui->invites_action, "activate", G_CALLBACK(on_invites), ui);
   g_action_map_add_action(G_ACTION_MAP(window), G_ACTION(ui->invites_action));
+
+  g_autoptr(GSimpleAction) rename = g_simple_action_new("mls-rename-group", G_VARIANT_TYPE_STRING);
+  g_signal_connect_object(rename, "activate", G_CALLBACK(on_rename_group), window, 0);
+  g_action_map_add_action(G_ACTION_MAP(window), G_ACTION(rename));
 
   if (config->state_source)
     g_signal_connect_object(config->state_source, "changed", G_CALLBACK(on_state_changed),

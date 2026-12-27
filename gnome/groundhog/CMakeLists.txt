@@ -3262,6 +3262,12 @@ endif()
 # Conversation (qp24.80) are edits of the G11/G14 files.
 target_sources(groundhog-preferences PRIVATE src/ui/gh-blocked-page.c)
 set(GROUNDHOG_W16_MENU_SOURCES src/ui/gh-conversation-menu.c src/app/gh-blocked-conversations.c)
+if (TARGET test-groundhog-mls-ui AND TARGET groundhog-notifier AND GROUNDHOG_EXPIRY_SOURCES)
+  target_sources(test-groundhog-mls-ui PRIVATE src/ui/gh-conversation-menu.c
+    ${GROUNDHOG_CONVERSATION_INFO_SOURCES} ${GROUNDHOG_EXPIRY_SOURCES})
+  target_link_libraries(test-groundhog-mls-ui PRIVATE groundhog-notifier)
+  target_compile_definitions(test-groundhog-mls-ui PRIVATE GH_TEST_HEADER_MENU=1)
+endif()
 if (TARGET groundhog-account-store AND GROUNDHOG_OUTBOX_SOURCES)
   target_sources(groundhog PRIVATE src/app/gh-contact-titles.c)
 endif()

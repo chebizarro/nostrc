@@ -421,20 +421,22 @@ shown_group(MenuAttach *attach)
            ? conversation : NULL;
 }
 
-/* "Rename Group…": opens the group's own info dialog, which already has the
- * rename page and admin checks (nostrc-0srb). */
+/* MLS opens its rename editor directly. Relay groups keep their info route. */
 static void
 on_rename_group(GSimpleAction *action, GVariant *parameter, gpointer data)
 {
   (void)action;
   (void)parameter;
   MenuAttach *attach = data;
-  if (!shown_group(attach))
+  GhConversation *group = shown_group(attach);
+  if (!group)
     return;
-  /* Activate win.conversation-info, which dispatches to the MLS or NIP-29
-   * group info dialog. The dialog's rename page handles admin checks. */
-  g_action_group_activate_action(G_ACTION_GROUP(attach->window),
-                                 "conversation-info", NULL);
+  GActionGroup *window = G_ACTION_GROUP(attach->window);
+  if (gh_conversation_get_backend(group) == GH_CONVERSATION_BACKEND_MLS)
+    g_action_group_activate_action(window, "mls-rename-group",
+                                   g_variant_new_string(gh_conversation_get_room_id(group)));
+  else
+    g_action_group_activate_action(window, "conversation-info", NULL);
 }
 
 /* ---- the conversation header menu (charter §7.4 conversation_menu) ------------------ */
