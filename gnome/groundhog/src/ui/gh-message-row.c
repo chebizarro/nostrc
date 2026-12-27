@@ -229,14 +229,14 @@ is_voice_message(GhMessage *message)
 static gchar *
 file_text(GhMessage *message)
 {
+  const gchar *content = gh_message_get_content(message);
 #ifdef GROUNDHOG_HAVE_VOICE
-  if (is_voice_message(message))
+  if (is_voice_message(message) && (!gh_message_is_mls(message) || !content || !*content))
     return g_strdup(_("Voice message"));
 #endif
   if (gh_message_get_kind(message) == GH_NIP17_FILE_KIND)
     return gh_message_dup_display_text(message);
   /* An encrypted group's files without a caption: "Photo", "3 files". */
-  const gchar *content = gh_message_get_content(message);
   if (gh_message_get_n_attachments(message) > 0 && (!content || !*content))
     return gh_message_dup_display_text(message);
   return NULL;
@@ -1428,7 +1428,7 @@ update_all(GhMessageRow *self)
   const gchar *caption = message ? gh_message_get_content(message) : NULL;
 #ifdef GROUNDHOG_HAVE_VOICE
   gboolean show_body = withdrawn || (!file_message && !voice) ||
-                       (gh_message_get_kind(message) != GH_NIP17_FILE_KIND && !voice &&
+                       (gh_message_get_kind(message) != GH_NIP17_FILE_KIND &&
                         caption && *caption);
 #else
   gboolean show_body = withdrawn || !file_message ||

@@ -34,19 +34,15 @@ G_BEGIN_DECLS
  *    its epoch was kept, says it can't be opened, and never invalidates the
  *    message. A plaintext that passes the decode guard is "previewable";
  *    held plaintext is bounded like GhAttachments' (GH_ATTACHMENTS_HELD_MAX).
- *  - Sent files. gh_mls_attachments_send_async(): a file read on this device
- *    only (the caller: gh_mls_media_read_file_async() or the sheet's
- *    bytes), JPEG/PNG metadata removed, encrypted for the group's current
- *    epoch, uploaded with GhAttachments' client (its servers and consents),
- *    then sent as one kind-9 inner event with its ordered v2 imeta. A group's
- *    verified 0x800b Blossom endpoints, when present, override the account's
- *    server choice; no policy keeps the account or sheet choice. If a
- *    Commit moved the group during the upload, it is sealed and uploaded
- *    again (at most GH_MLS_ATTACHMENTS_SEND_TRIES times). The name sent is
- *    neutral ("photo.jpg", "file.pdf"): a camera's IMG_20260930_142233.jpg
- *    or a document's own name would tell every member, and the server
- *    nothing, more than the file. The sender's card shows the file from the
- *    cache at once.
+ *  - Sent files. gh_mls_attachments_send_batch_async(): native files (the
+ *    caller reads them), JPEG/PNG metadata removed, encrypted for one
+ *    group epoch, uploaded with GhAttachments' client (its servers and
+ *    consents), then sent as one kind-9 inner event with one ordered v2
+ *    imeta per file and the caption as content. A group's verified 0x800b
+ *    Blossom endpoints override the account's server choice. On failure,
+ *    delete orphan blobs where possible; on epoch change, reseal and retry
+ *    the whole batch, up to GH_MLS_ATTACHMENTS_SEND_TRIES. Neutral filenames
+ *    and the sender's encrypted cache behave as for a single file.
  *  - The group picture (0x8002, adopted groups). Its state is read from the
  *    group's components; a URL avatar (0x8007) wins and is never fetched
  *    (GH_FEATURE_REMOTE_IMAGES is 0; an unverified one never at all): a
@@ -119,6 +115,13 @@ void gh_mls_attachments_send_on_servers_async(GhMlsAttachments *self, GhMlsGroup
                                               const gchar *const *servers,
                                               GCancellable *cancellable,
                                               GAsyncReadyCallback callback, gpointer user_data);
+/* One kind-9 message, one ordered imeta per file. The whole batch shares
+ * the single-file byte budget and is retried as a unit on epoch change. */
+void gh_mls_attachments_send_batch_async(GhMlsAttachments *self, GhMlsGroup *group,
+                                         const GhAttachmentInput *files, guint n_files,
+                                         const gchar *caption, const gchar *const *servers,
+                                         GCancellable *cancellable, GAsyncReadyCallback callback,
+                                         gpointer user_data);
 GhMessage *gh_mls_attachments_send_finish(GhMlsAttachments *self, GAsyncResult *result,
                                           gchar **out_server, GError **error);
 

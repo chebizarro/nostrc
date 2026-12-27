@@ -1,6 +1,7 @@
 #include "gh-mls-attachments.h"
 
 #include "gh-attachment.h"
+#include "gh-mls-imeta.h"
 #include "gh-store-media.h"
 
 #include <glib/gi18n.h>
@@ -585,37 +586,71 @@ gh_mls_attachments_neutral_name(const gchar *mime, const gchar *name)
 }
 
 typedef struct {
+  GBytes *bytes;
+  gchar *name;
+  gchar *mime;
+  gsize size;
+  GStrv imeta;
+  gchar *hash;
+  gchar *server;
+  gchar *cleanup_auth;
+} SendFile;
+
+typedef struct {
   guint64 generation;
   GhMlsGroup *group;
-  GBytes *file;
-  gchar *name;      /* neutral */
-  gchar *mime;
+  GhBlossomClient *client;
+  SendFile *files;
+  guint n_files;
+  guint next;
+  guint64 epoch;
+  gsize total_bytes;
+  gsize completed_bytes;
   gchar *caption;
   GStrv selected_servers;
   GStrv servers;
   gboolean had_policy;
   guint tries;
   GhMlsMediaSealed *sealed;
-  gchar *server;
+  gchar *server; /* most recent result (including consent) */
+  GCancellable *upload;
+  gulong cancel_id;
 } SendOp;
+
+static void
+clear_uploaded(SendFile *file)
+{
+  g_clear_pointer(&file->imeta, g_strfreev);
+  g_clear_pointer(&file->hash, g_free);
+  g_clear_pointer(&file->server, g_free);
+  g_clear_pointer(&file->cleanup_auth, g_free);
+}
 
 static void
 send_op_free(gpointer data)
 {
   SendOp *op = data;
   g_clear_object(&op->group);
-  g_bytes_unref(op->file);
-  g_free(op->name);
-  g_free(op->mime);
+  g_clear_object(&op->client);
+  for (guint i = 0; i < op->n_files; i++) {
+    SendFile *file = &op->files[i];
+    g_clear_pointer(&file->bytes, g_bytes_unref);
+    g_free(file->name);
+    g_free(file->mime);
+    clear_uploaded(file);
+  }
+  g_free(op->files);
   g_free(op->caption);
   g_strfreev(op->selected_servers);
   g_strfreev(op->servers);
   g_clear_pointer(&op->sealed, gh_mls_media_sealed_free);
+  g_clear_object(&op->upload);
   g_free(op->server);
   g_free(op);
 }
 
 static void send_try(GTask *task);
+static void send_next(GTask *task);
 
 /* A group's verified 0x800b endpoints override the sheet/account choice.
  * A retry must not contact newly introduced endpoints that the sheet did not
@@ -674,23 +709,26 @@ refresh_send_servers(GhMlsAttachments *self, SendOp *op, GError **error)
 }
 
 static gboolean
-send_stale(GTask *task)
+send_is_current(GTask *task, GError **error)
 {
   GhMlsAttachments *self = g_task_get_source_object(task);
   SendOp *op = g_task_get_task_data(task);
-  if (op->generation == self->generation && service_of(self))
+  GCancellable *cancel = g_task_get_cancellable(task);
+  if (cancel && g_cancellable_set_error_if_cancelled(cancel, error))
     return FALSE;
-  g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
-                          "The account changed before the file was sent");
-  g_object_unref(task);
-  return TRUE;
+  /* Resolving the service can itself advance the account generation. */
+  if (service_of(self) && op->generation == self->generation)
+    return TRUE;
+  g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                      "The account changed before the files were sent");
+  return FALSE;
 }
 
-/* The sender's own card shows the file from the cache at once. */
+/* The sender's own cards show all files from the cache at once. */
 static void
-remember_sent(GhMlsAttachments *self, GhMessage *message, GBytes *plaintext)
+remember_sent(GhMlsAttachments *self, GhMessage *message, guint index, GBytes *plaintext)
 {
-  const GhMessageAttachment *a = gh_message_get_attachment(message, 0);
+  const GhMessageAttachment *a = gh_message_get_attachment(message, index);
   GhStore *store = store_of(self);
   if (!a || !a->file_id || !store)
     return;
@@ -698,60 +736,144 @@ remember_sent(GhMlsAttachments *self, GhMessage *message, GBytes *plaintext)
   if (!gh_store_media_put_id(store, a->file_id, a->media_type, plaintext, &error))
     g_debug("Attachment: the sent group file was not kept in the encrypted cache: %s",
             error->message);
-  GhAttachmentTransfer *transfer = gh_mls_attachments_lookup(self, message, 0);
+  GhAttachmentTransfer *transfer = gh_mls_attachments_lookup(self, message, index);
   Entry *entry = transfer ? entry_of(self, transfer) : NULL;
   if (entry && gh_attachment_transfer_get_state(transfer) != GH_ATTACHMENT_STATE_DOWNLOADING)
     ready(self, entry, plaintext, TRUE);
 }
 
 static void
+send_failed(GTask *task, GError *error)
+{
+  SendOp *op = g_task_get_task_data(task);
+  /* Use the original client and actual upload endpoints, never the current
+   * account/policy, and do not use the cancelled upload's cancellable. */
+  for (guint i = 0; i < op->n_files; i++) {
+    SendFile *file = &op->files[i];
+    gh_blossom_client_cleanup(op->client, file->server, file->hash, file->cleanup_auth, NULL);
+    clear_uploaded(file);
+  }
+  if (g_error_matches(error, GH_MLS_SERVICE_ERROR, GH_MLS_SERVICE_ERROR_EPOCH_CHANGED) &&
+      op->tries < GH_MLS_ATTACHMENTS_SEND_TRIES) {
+    g_error_free(error);
+    send_try(task);
+    return;
+  }
+  if (!error)
+    error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_FAILED, "The files could not be queued");
+  g_task_return_error(task, error);
+  g_object_unref(task);
+}
+
+static void
+on_file_progress(GObject *target, gdouble fraction)
+{
+  GTask *task = G_TASK(target);
+  SendOp *op = g_task_get_task_data(task);
+  if (op->next >= op->n_files)
+    return;
+  gdouble bytes = op->completed_bytes + fraction * op->files[op->next].size;
+  gh_blossom_client_report_progress(g_task_get_cancellable(task), MIN(0.99, bytes / op->total_bytes));
+}
+
+static void
+on_upload_cancelled(GCancellable *caller, gpointer data)
+{
+  (void)caller;
+  g_cancellable_cancel(data);
+}
+
+static void
 on_send_uploaded(GObject *source, GAsyncResult *result, gpointer data)
 {
-  GTask *task = data;
-  GhMlsAttachments *self = g_task_get_source_object(task);
-  SendOp *op = g_task_get_task_data(task);
   (void)source;
+  GTask *task = data;
+  SendOp *op = g_task_get_task_data(task);
+  SendFile *file = &op->files[op->next];
+  if (op->cancel_id) {
+    g_cancellable_disconnect(g_task_get_cancellable(task), op->cancel_id);
+    op->cancel_id = 0;
+  }
+  g_clear_object(&op->upload);
   GError *error = NULL;
   g_clear_pointer(&op->server, g_free);
-  g_autofree gchar *cleanup_auth = NULL;
-  g_autoptr(GhMlsAttachment) uploaded = gh_mls_media_upload_finish_full(result, &op->server,
-                                                                        &cleanup_auth, &error);
-  if (send_stale(task)) {
-    g_clear_error(&error);
+  g_autoptr(GhMlsAttachment) uploaded =
+    gh_mls_media_upload_finish_full(result, &op->server, &file->cleanup_auth, &error);
+  if (uploaded) {
+    g_bytes_unref(file->bytes);
+    file->bytes = g_bytes_ref(op->sealed->plaintext);
+    file->server = g_strdup(op->server);
+    file->hash = gh_mls_attachment_dup_ciphertext_sha256(uploaded);
+    file->imeta = gh_mls_attachment_dup_imeta(uploaded, &error);
+  }
+  g_clear_pointer(&op->sealed, gh_mls_media_sealed_free);
+  if (!file->imeta) {
+    send_failed(task, error);
     return;
   }
-  if (!uploaded) {
-    g_task_return_error(task, error);
-    g_object_unref(task);
+  op->completed_bytes += file->size;
+  op->next++;
+  send_next(task);
+}
+
+static void
+send_next(GTask *task)
+{
+  GhMlsAttachments *self = g_task_get_source_object(task);
+  SendOp *op = g_task_get_task_data(task);
+  GError *error = NULL;
+  if (!send_is_current(task, &error)) {
+    send_failed(task, error);
     return;
   }
-  g_auto(GStrv) imeta = gh_mls_attachment_dup_imeta(uploaded, &error);
-  g_autoptr(GPtrArray) tags = g_ptr_array_new();
-  if (imeta)
-    g_ptr_array_add(tags, imeta);
-  GhMessage *message = imeta ? gh_mls_service_send_with_imeta(
-                                 self->service, op->group, op->caption, tags,
-                                 gh_mls_attachment_get_source_epoch(uploaded), &error)
-                             : NULL;
-  if (!message && g_error_matches(error, GH_MLS_SERVICE_ERROR,
-                                  GH_MLS_SERVICE_ERROR_EPOCH_CHANGED)) {
-    /* The old-epoch blob is unreferenced even when the retry budget is spent. */
-    g_autofree gchar *sha = gh_mls_attachment_dup_ciphertext_sha256(uploaded);
-    gh_blossom_client_cleanup(client_of(self), op->server, sha, cleanup_auth, NULL);
-    if (op->tries < GH_MLS_ATTACHMENTS_SEND_TRIES) {
-      g_clear_error(&error);
-      send_try(task);
+  if (op->next == op->n_files) {
+    g_autoptr(GPtrArray) tags = g_ptr_array_sized_new(op->n_files);
+    for (guint i = 0; i < op->n_files; i++)
+      g_ptr_array_add(tags, op->files[i].imeta);
+    GhMessage *message = gh_mls_service_send_with_imeta(self->service, op->group, op->caption,
+                                                        tags, op->epoch, &error);
+    if (!message) {
+      send_failed(task, error);
       return;
     }
-  }
-  if (!message) {
-    g_task_return_error(task, error);
+    /* Already durable: cancellation must not hide or undo this result. */
+    if (op->generation == self->generation) {
+      for (guint i = 0; i < op->n_files; i++)
+        remember_sent(self, message, i, op->files[i].bytes);
+    }
+    g_task_return_pointer(task, message, g_object_unref);
     g_object_unref(task);
     return;
   }
-  remember_sent(self, message, op->sealed->plaintext);
-  g_task_return_pointer(task, message, g_object_unref);
-  g_object_unref(task);
+  SendFile *file = &op->files[op->next];
+  const gchar *id = gh_mls_group_get_group_id(op->group);
+  Marmot *marmot = gh_mls_service_get_marmot(self->service);
+  op->sealed = gh_mls_media_seal(marmot, id, file->bytes, file->mime, file->name,
+                                 GH_BLOSSOM_MAX_FILE_SIZE, &error);
+  if (!op->sealed) {
+    send_failed(task, error);
+    return;
+  }
+  guint64 epoch = gh_mls_attachment_get_source_epoch(op->sealed->attachment);
+  if (op->next && epoch != op->epoch) {
+    send_failed(task, g_error_new_literal(GH_MLS_SERVICE_ERROR, GH_MLS_SERVICE_ERROR_EPOCH_CHANGED,
+                                          "The group changed while the files were uploading"));
+    return;
+  }
+  op->epoch = epoch;
+  /* Each upload gets its own byte counter, with cancellation inherited from
+   * the batch. Progress shown in the sheet is weighted by file size. */
+  gh_blossom_client_report_progress(g_task_get_cancellable(task),
+                                    MIN(0.99, (gdouble)op->completed_bytes / op->total_bytes));
+  g_clear_pointer(&op->server, g_free);
+  op->upload = g_cancellable_new();
+  GCancellable *cancel = g_task_get_cancellable(task);
+  if (cancel)
+    op->cancel_id = g_cancellable_connect(cancel, G_CALLBACK(on_upload_cancelled),
+                                           g_object_ref(op->upload), g_object_unref);
+  gh_blossom_client_observe_progress(op->upload, G_OBJECT(task), on_file_progress);
+  gh_mls_media_upload_on_servers_async(op->client, op->sealed, (const gchar *const *)op->servers,
+                                       op->upload, on_send_uploaded, task);
 }
 
 static void
@@ -759,27 +881,16 @@ send_try(GTask *task)
 {
   GhMlsAttachments *self = g_task_get_source_object(task);
   SendOp *op = g_task_get_task_data(task);
-  if (send_stale(task))
-    return;
   GError *error = NULL;
-  if (!refresh_send_servers(self, op, &error)) {
-    g_task_return_error(task, error);
-    g_object_unref(task);
+  g_clear_pointer(&op->sealed, gh_mls_media_sealed_free);
+  op->next = 0;
+  op->completed_bytes = 0;
+  if (!send_is_current(task, &error) || !refresh_send_servers(self, op, &error)) {
+    send_failed(task, error);
     return;
   }
   op->tries++;
-  g_clear_pointer(&op->sealed, gh_mls_media_sealed_free);
-  op->sealed = gh_mls_media_seal(gh_mls_service_get_marmot(self->service),
-                                 gh_mls_group_get_group_id(op->group), op->file, op->mime,
-                                 op->name, GH_BLOSSOM_MAX_FILE_SIZE, &error);
-  if (!op->sealed) {
-    g_task_return_error(task, error);
-    g_object_unref(task);
-    return;
-  }
-  gh_mls_media_upload_on_servers_async(client_of(self), op->sealed,
-                                       (const gchar *const *)op->servers,
-                                       g_task_get_cancellable(task), on_send_uploaded, task);
+  send_next(task);
 }
 
 void
@@ -800,29 +911,71 @@ gh_mls_attachments_send_on_servers_async(GhMlsAttachments *self, GhMlsGroup *gro
                                           GCancellable *cancellable,
                                           GAsyncReadyCallback callback, gpointer user_data)
 {
+  GhAttachmentInput input = { file, name, mime_hint };
+  gh_mls_attachments_send_batch_async(self, group, &input, 1, caption, servers,
+                                      cancellable, callback, user_data);
+}
+
+void
+gh_mls_attachments_send_batch_async(GhMlsAttachments *self, GhMlsGroup *group,
+                                    const GhAttachmentInput *files, guint n_files,
+                                    const gchar *caption, const gchar *const *servers,
+                                    GCancellable *cancellable, GAsyncReadyCallback callback,
+                                    gpointer user_data)
+{
   g_return_if_fail(GH_IS_MLS_ATTACHMENTS(self));
-  g_return_if_fail(GH_IS_MLS_GROUP(group) && file != NULL);
-  GTask *task = g_task_new(self, cancellable, callback, user_data);
-  g_task_set_source_tag(task, gh_mls_attachments_send_async);
+  g_return_if_fail(GH_IS_MLS_GROUP(group));
+  g_autoptr(GTask) task = g_task_new(self, cancellable, callback, user_data);
+  g_task_set_source_tag(task, gh_mls_attachments_send_batch_async);
+  g_task_set_check_cancellable(task, FALSE);
+  GhBlossomClient *client = client_of(self);
+  if (!service_of(self) || !client) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED,
+                            "Files need the account's message storage, which isn't open");
+    return;
+  }
+  if (!files || !n_files || n_files > GH_MLS_IMETA_MAX_ATTACHMENTS) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                            "Choose between one and %u files", GH_MLS_IMETA_MAX_ATTACHMENTS);
+    return;
+  }
   SendOp *op = g_new0(SendOp, 1);
   op->generation = self->generation;
   op->group = g_object_ref(group);
-  op->file = g_bytes_ref(file);
-  op->mime = g_strdup(mime_hint);
+  op->client = g_object_ref(client);
+  op->files = g_new0(SendFile, n_files);
+  op->n_files = n_files;
   op->caption = g_strdup(caption ? caption : "");
   op->selected_servers = servers ? g_strdupv((gchar **)servers) : NULL;
   g_task_set_task_data(task, op, send_op_free);
-  if (!service_of(self) || !client_of(self)) {
-    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED,
-                            "Files need the account's message storage, which isn't open");
-    g_object_unref(task);
-    return;
+  for (guint i = 0; i < n_files; i++) {
+    gsize size = files[i].bytes ? g_bytes_get_size(files[i].bytes) : 0;
+    if (!size) {
+      g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                              "Empty files cannot be sent");
+      return;
+    }
+    if (size > GH_BLOSSOM_MAX_FILE_SIZE - op->total_bytes) {
+      g_task_return_new_error(task, GH_BLOSSOM_ERROR, GH_BLOSSOM_ERROR_TOO_LARGE,
+                              "Choose files totaling at most %u MB",
+                              GH_BLOSSOM_MAX_FILE_SIZE / (1024 * 1024));
+      return;
+    }
+    op->total_bytes += size;
+    /* Prepare before networking so a bad file can't leave a partial upload. */
+    GError *error = NULL;
+    g_autoptr(GhAttachmentPrepared) prepared =
+      gh_attachment_prepare(files[i].bytes, files[i].mime, GH_BLOSSOM_MAX_FILE_SIZE, &error);
+    if (!prepared) {
+      g_task_return_error(task, error);
+      return;
+    }
+    op->files[i].size = size;
+    op->files[i].bytes = g_bytes_ref(prepared->plaintext);
+    op->files[i].mime = g_strdup(prepared->mime);
+    op->files[i].name = gh_mls_attachments_neutral_name(prepared->mime, files[i].name);
   }
-  /* The name every member and the server sees says no more than the type. */
-  g_autoptr(GhAttachmentPrepared) probe = gh_attachment_prepare(file, mime_hint,
-                                                                GH_BLOSSOM_MAX_FILE_SIZE, NULL);
-  op->name = gh_mls_attachments_neutral_name(probe ? probe->mime : mime_hint, name);
-  send_try(task);
+  send_try(g_steal_pointer(&task));
 }
 
 GhMessage *

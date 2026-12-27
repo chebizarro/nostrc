@@ -477,6 +477,8 @@ on_uploaded(GObject *source, GAsyncResult *result, gpointer data)
   /* The server's answer is the locator only if it is a valid one. */
   g_auto(GStrv) check = gh_mls_attachment_dup_imeta(a, &error);
   if (!check) {
+    g_autofree gchar *sha = gh_mls_attachment_dup_ciphertext_sha256(a);
+    gh_blossom_client_cleanup(GH_BLOSSOM_CLIENT(source), op->server, sha, op->cleanup_auth, NULL);
     gh_mls_attachment_free(a);
     g_task_return_error(task, error);
   } else {
@@ -502,6 +504,9 @@ gh_mls_media_upload_on_servers_async(GhBlossomClient *client, const GhMlsMediaSe
   g_return_if_fail(sealed != NULL && sealed->ciphertext && sealed->attachment);
   GTask *task = g_task_new(NULL, cancellable, callback, user_data);
   g_task_set_source_tag(task, gh_mls_media_upload_async);
+  /* Let a successful PUT reach the caller even if cancellation raced the
+   * reply, so a send that is no longer current can delete the confirmed blob. */
+  g_task_set_check_cancellable(task, FALSE);
   UploadOp *op = g_new0(UploadOp, 1);
   op->attachment = gh_mls_attachment_copy(sealed->attachment);
   g_task_set_task_data(task, op, upload_op_free);

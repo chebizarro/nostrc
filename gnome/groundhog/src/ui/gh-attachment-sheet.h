@@ -39,8 +39,11 @@ void gh_attachment_sheet_set_suggestion_for_test(GhAttachmentSheet *self, guint 
 
 /* What will be sent: name (as chosen; shown, never sent), size in bytes, its
  * kind ("Photo", "File (PDF)") and the photo (nullable). */
-void gh_attachment_sheet_set_file(GhAttachmentSheet *self, const gchar *name, guint64 size,
+void gh_attachment_sheet_add_file(GhAttachmentSheet *self, const gchar *name, guint64 size,
                                   const gchar *kind, GdkPaintable *thumbnail);
+/* Appends file rows in display order; only the caller supplies thumbnails. */
+void gh_attachment_sheet_enable_caption(GhAttachmentSheet *self);
+AdwEntryRow *gh_attachment_sheet_get_caption_entry(GhAttachmentSheet *self);
 /* TRUE: JPEG/PNG metadata was removed; FALSE: the kind of file whose hidden
  * details Groundhog can't remove. */
 void gh_attachment_sheet_set_metadata_removed(GhAttachmentSheet *self, gboolean removed);
