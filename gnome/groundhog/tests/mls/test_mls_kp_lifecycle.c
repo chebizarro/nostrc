@@ -562,6 +562,7 @@ test_rotation_ack_tied(void)
 {
   World w;
   world_split_lists = TRUE;
+  world_fake_clock = TRUE;
   const guint keys[] = { ALICE };
   world_up(&w, keys, G_N_ELEMENTS(keys));
   App *alice = &w.apps[ALICE];
@@ -579,12 +580,24 @@ test_rotation_ack_tied(void)
   g_assert_cmpuint(n_key_packages(&w.w, ALICE), ==, 1);
   g_assert_true(has_init_key(alice, ref1));
 
-  /* Accepted now: the old init key goes with the first OK. */
+  g_autoptr(GPtrArray) attempts = published(&w.w, 30443);
+  gchar *pending = NULL;
+  for (guint i = 0; i < attempts->len; i++) {
+    NostrEvent *event = g_ptr_array_index(attempts, i);
+    if (key_package_format(event) == kp_format) {
+      free(pending);
+      pending = nostr_event_serialize_compact(event);
+    }
+  }
+  g_assert_nonnull(pending);
+  /* Backoff retries the exact signed event, not a newly dated replacement. */
   w.w.refuse_events = w.h.refuse_events = FALSE;
-  rotate(alice);
+  gh_clock_fake_advance(alice->clock, 23 * G_USEC_PER_SEC);
   wait_settled(alice, id1);
   g_autofree gchar *ref2 = NULL, *d2 = NULL, *json = NULL;
   newest_key_package(&w.w, ALICE, &ref2, &d2, &json);
+  g_assert_cmpstr(pending, ==, json);
+  free(pending);
   g_assert_cmpstr(d1, ==, d2);
   g_assert_cmpstr(ref1, !=, ref2);
   g_assert_false(has_init_key(alice, ref1));

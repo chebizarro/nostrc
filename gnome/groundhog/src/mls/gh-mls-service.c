@@ -264,6 +264,7 @@ typedef struct {
   gboolean repair_loaded;
   gboolean migrating;               /* rewrap of the same MLS keys for a new relay set */
   gboolean all_acked;                /* every relay accepted this run's ordinary publish */
+  gchar *pending_json;               /* signed ordinary publish awaiting its first OK */
   GStrv published_urls;             /* target of that ordinary publish */
 } KeyPackageSlot;
 
@@ -8567,6 +8568,7 @@ key_package_update(GhRelayPublish *publish, const GhRelayPublishResult *result, 
   /* The first relay OK (transports/nostr.md "Publish targets and
    * acknowledgements"): the replacement is confirmed. */
   key_package_confirm(slot);
+  g_clear_pointer(&slot->pending_json, g_free);
   slot->held = FALSE;
   gboolean other_held = FALSE;
   for (guint f = 0; f < GH_MLS_KEY_PACKAGE_N_FORMATS; f++)
@@ -8649,7 +8651,8 @@ key_package_done(GhRelayPublish *publish, const GhRelayPublishSummary *summary, 
       key_package_produced(self, GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED)) {
     if (summary->accepted < summary->total) {
       key_package_repair_set(self, TRUE);
-      slot->rotate = TRUE;
+      if (summary->any_accepted)
+        slot->rotate = TRUE;
       g_autoptr(GError) error = NULL;
       if (!gh_store_set_cursor(self->store, KEY_PACKAGE_CURSOR,
                                key_package_cursor_key(slot->format), 0, &error))
@@ -8695,6 +8698,57 @@ key_package_done(GhRelayPublish *publish, const GhRelayPublishSummary *summary, 
 }
 
 static void
+key_package_send(KeyPackageSlot *slot, const gchar *const *urls,
+                 const gchar *signed_json, gboolean migration, const GError *sign_error)
+{
+  GhMlsService *self = slot->service;
+  g_autoptr(GError) error = sign_error ? g_error_copy(sign_error) : NULL;
+  GhRelayPublish *publish = signed_json ? gh_relay_publish_new(self->generation, signed_json,
+                                                      key_package_update, key_package_done,
+                                                      slot, &error)
+                               : NULL;
+  guint added = 0;
+  for (guint i = 0; publish && urls[i]; i++) {
+    if (!gh_relay_publish_add_url(publish, urls[i], NULL))
+      continue;
+    /* §4.3 own list publish: the account signs in only on challenge. */
+    gh_auth_policy_apply_publish(self->policy, publish, GH_AUTH_PURPOSE_OWN_LIST_PUBLISH,
+                                 urls[i], NULL);
+    added++;
+  }
+  if (publish && self->publish_deadline)
+    gh_relay_publish_set_deadline(publish, self->publish_deadline);
+  if (publish && added) {
+    slot->publish = publish;
+    slot->in_flight = TRUE;
+    slot->migrating = migration;
+    if (gh_relay_publish_start(publish, &error))
+      return;
+  }
+  g_message("Groundhog could not publish its KeyPackage: %s",
+            error ? error->message : "the signer or relay targets were unavailable");
+  slot->publish = NULL;
+  slot->in_flight = FALSE;
+  if (publish)
+    gh_relay_publish_unref(publish);
+  slot->busy = FALSE;
+  slot->migrating = FALSE;
+  slot->keep_old_keys = FALSE;
+  if (!migration && slot->format == GH_MLS_KEY_PACKAGE_FORMAT_LEGACY &&
+      key_package_produced(self, GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED)) {
+    key_package_repair_set(self, TRUE);
+    if (!slot->pending_json)
+      slot->rotate = TRUE;
+    gh_store_set_cursor(self->store, KEY_PACKAGE_CURSOR, key_package_cursor_key(slot->format),
+                        0, NULL);
+  }
+  key_package_slot_set_state(slot, GH_MLS_KEY_PACKAGE_FAILED);
+  schedule_retry(self);
+  if (migration)
+    key_package_migration_published(self);
+}
+
+static void
 key_package_signed(GObject *source, GAsyncResult *result, gpointer data)
 {
   (void)source;
@@ -8729,67 +8783,25 @@ key_package_signed(GObject *source, GAsyncResult *result, gpointer data)
                 key_package_event_has_ref(event, job->ref);
   if (event)
     nostr_event_free(event);
-  GhRelayPublish *publish = ok ? gh_relay_publish_new(self->generation, signed_json,
-                                                      key_package_update, key_package_done,
-                                                      slot, &error)
-                               : NULL;
-  guint added = 0;
-  for (guint i = 0; publish && job->urls[i]; i++) {
-    if (!gh_relay_publish_add_url(publish, job->urls[i], NULL))
-      continue;
-    /* §4.3 own list publish: the account signs in only on challenge. */
-    gh_auth_policy_apply_publish(self->policy, publish, GH_AUTH_PURPOSE_OWN_LIST_PUBLISH,
-                                 job->urls[i], NULL);
-    added++;
-  }
-  if (publish && self->publish_deadline)
-    gh_relay_publish_set_deadline(publish, self->publish_deadline);
-  if (!publish || !added) {
-    g_message("Groundhog could not publish its KeyPackage: %s",
-              error ? error->message : "the signer returned something else");
-    if (publish)
-      gh_relay_publish_unref(publish);
-    slot->busy = FALSE;
-    slot->migrating = FALSE;
-    slot->keep_old_keys = FALSE;
-    if (!job->migration && slot->format == GH_MLS_KEY_PACKAGE_FORMAT_LEGACY &&
-        key_package_produced(self, GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED)) {
-      key_package_repair_set(self, TRUE);
-      slot->rotate = TRUE;
-      gh_store_set_cursor(self->store, KEY_PACKAGE_CURSOR, key_package_cursor_key(slot->format),
-                          0, NULL);
-    }
-    key_package_slot_set_state(slot, GH_MLS_KEY_PACKAGE_FAILED);
-    schedule_retry(self);
-    if (job->migration)
-      key_package_migration_published(self);
-    key_package_job_free(job);
-    return;
-  }
-  slot->publish = publish;
   memcpy(slot->ref, job->ref, sizeof slot->ref);
-  slot->in_flight = TRUE;
-  slot->migrating = job->migration;
-  if (!gh_relay_publish_start(publish, &error)) {
-    slot->publish = NULL;
-    slot->in_flight = FALSE;
-    gh_relay_publish_unref(publish);
-    slot->busy = FALSE;
-    slot->migrating = FALSE;
-    slot->keep_old_keys = FALSE;
-    if (!job->migration && slot->format == GH_MLS_KEY_PACKAGE_FORMAT_LEGACY &&
-        key_package_produced(self, GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED)) {
-      key_package_repair_set(self, TRUE);
-      slot->rotate = TRUE;
-      gh_store_set_cursor(self->store, KEY_PACKAGE_CURSOR, key_package_cursor_key(slot->format),
-                          0, NULL);
-    }
-    key_package_slot_set_state(slot, GH_MLS_KEY_PACKAGE_FAILED);
-    schedule_retry(self);
-    if (job->migration)
-      key_package_migration_published(self);
-  }
+  if (ok && !job->migration)
+    slot->pending_json = g_strdup(signed_json);
+  key_package_send(slot, (const gchar *const *)job->urls, ok ? signed_json : NULL,
+                   job->migration, error);
   key_package_job_free(job);
+}
+
+/* A cached signature still describes the same live key and relay tags.
+ * An explicit newer rotation, an expired key or changed relay tags needs
+ * a new envelope instead. */
+static gboolean
+key_package_can_retry(KeyPackageSlot *slot, const gchar *const *urls)
+{
+  bool present = false;
+  return slot->pending_json && !slot->rotate && slot->published_urls &&
+    g_strv_equal((const gchar *const *)slot->published_urls, urls) &&
+    marmot_key_package_has_private_key(slot->service->marmot, slot->ref, &present) == MARMOT_OK &&
+    present;
 }
 
 /* Makes the format's KeyPackage (its private init key stored, encrypted,
@@ -8798,6 +8810,13 @@ static void
 key_package_publish(GhMlsService *self, GhMlsKeyPackageFormat format, const gchar *const *urls)
 {
   KeyPackageSlot *slot = &self->kp[format];
+  if (key_package_can_retry(slot, urls)) {
+    slot->busy = TRUE;
+    key_package_slot_set_state(slot, GH_MLS_KEY_PACKAGE_PUBLISHING);
+    key_package_send(slot, urls, slot->pending_json, FALSE, NULL);
+    return;
+  }
+  g_clear_pointer(&slot->pending_json, g_free);
   MarmotKeyPackageResult made;
   memset(&made, 0, sizeof made);
   g_autoptr(GError) error = NULL;
@@ -9347,8 +9366,10 @@ key_package_maybe_publish(GhMlsService *self)
   gboolean due[GH_MLS_KEY_PACKAGE_N_FORMATS] = { FALSE };
   gboolean any_due = FALSE;
   for (guint f = 0; f < GH_MLS_KEY_PACKAGE_N_FORMATS; f++) {
-    if (!key_package_produced(self, f))
+    if (!key_package_produced(self, f)) {
+      g_clear_pointer(&self->kp[f].pending_json, g_free);
       continue;
+    }
     gint64 last = 0;
     g_autoptr(GError) error = NULL;
     if (!gh_store_get_cursor(self->store, KEY_PACKAGE_CURSOR, key_package_cursor_key(f), &last,
@@ -9356,7 +9377,8 @@ key_package_maybe_publish(GhMlsService *self)
       g_message("Groundhog could not read the KeyPackage state: %s", error->message);
       return;
     }
-    due[f] = self->kp[f].rotate || last <= 0 || now_s(self) - last >= self->key_package_lifetime;
+    due[f] = self->kp[f].pending_json || self->kp[f].rotate ||
+             last <= 0 || now_s(self) - last >= self->key_package_lifetime;
     any_due |= due[f];
   }
   /* The MDK 0.8 format switched off (L1) while its keys are still kept: its
@@ -9491,6 +9513,10 @@ key_package_maybe_publish(GhMlsService *self)
     self->kp[GH_MLS_KEY_PACKAGE_FORMAT_LEGACY].keep_old_keys = TRUE;
     go[GH_MLS_KEY_PACKAGE_FORMAT_LEGACY] = TRUE;
   }
+  if (go[GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED] && go[GH_MLS_KEY_PACKAGE_FORMAT_LEGACY] &&
+      !withdraw && !key_package_can_retry(&self->kp[GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED],
+                                           (const gchar *const *)urls))
+    g_clear_pointer(&self->kp[GH_MLS_KEY_PACKAGE_FORMAT_LEGACY].pending_json, g_free);
   key_package_hold_apply(self, ended, wake);
   for (guint f = 0; f < GH_MLS_KEY_PACKAGE_N_FORMATS; f++)
     if (key_package_produced(self, f) && !go[f])
@@ -10028,6 +10054,7 @@ stop_activity(GhMlsService *self, gboolean account_changed)
     slot->withdrawing = FALSE;
     slot->migrating = FALSE;
     slot->all_acked = FALSE;
+    g_clear_pointer(&slot->pending_json, g_free);
     g_clear_pointer(&slot->published_urls, g_strfreev);
     slot->withdrawal = NULL;
   }
