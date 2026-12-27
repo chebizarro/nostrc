@@ -4,6 +4,7 @@
 #include "gh-emoji.h"
 #include "gh-conversation-private.h"
 #include "gh-link-policy.h"
+#include "gh-net-session.h"
 #include "gh-display-name.h"
 #include "gh-shell.h"
 #include "gh-window.h"
@@ -2263,7 +2264,7 @@ confirmation_body(GhLinkConfirmReasons reasons, gboolean tor, const gchar *open_
   GString *body = g_string_new(NULL);
   if (tor)
     g_string_append(body, _("Your browser doesn't use Groundhog's Tor connection, so the "
-                            "website will see your IP address. "));
+                            "website may see your IP address. "));
   if (reasons & GH_LINK_CONFIRM_IDN)
     g_string_append(body, _("This address uses letters that can look like other letters, "
                             "so it may not be the website it seems to be. "));
@@ -2536,6 +2537,10 @@ previews_allowed(GhConversationView *self, Preview *preview)
 static gboolean
 tor_mode(GhConversationView *self)
 {
+  g_autoptr(GhNetSession) session = gh_net_session_dup_default();
+  if (session)
+    return gh_net_session_get_mode(session) == GH_NET_MODE_TOR;
+
   g_autofree gchar *mode = self->settings && settings_has_key(self->settings, NETWORK_MODE_KEY)
                              ? g_settings_get_string(self->settings, NETWORK_MODE_KEY)
                              : NULL;
