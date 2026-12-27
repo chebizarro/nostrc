@@ -371,6 +371,8 @@ if (TARGET nostr_gobject AND TARGET nostr)
       set_tests_properties(groundhog-relay-wire PROPERTIES TIMEOUT 20)
       add_executable(test-groundhog-relay-publish-wire
         tests/relay/test_relay_publish_wire.c)
+      target_include_directories(test-groundhog-relay-publish-wire PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../libnostr/src)
       target_link_libraries(test-groundhog-relay-publish-wire PRIVATE
         groundhog-relay PkgConfig::GROUNDHOG_RELAY_WIRE_TEST)
       target_compile_options(test-groundhog-relay-publish-wire PRIVATE

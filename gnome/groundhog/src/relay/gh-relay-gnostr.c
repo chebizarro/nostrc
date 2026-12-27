@@ -200,7 +200,9 @@ retry_connect(gpointer data)
      * waits on the same failed handshake again. */
     reset_subscription(handle);
     g_signal_handlers_disconnect_by_data(handle->relay, handle);
-    gnostr_relay_disconnect(handle->relay);
+    /* Stop I/O now; final wrapper disposal hands the join to the relay
+     * runtime. In-flight writes keep the wrapper (and its core) alive. */
+    nostr_relay_request_close(gnostr_relay_get_core_relay(handle->relay));
     g_clear_object(&handle->relay);
     handle->relay = private_relay(handle->url);
     if (handle->relay) {
