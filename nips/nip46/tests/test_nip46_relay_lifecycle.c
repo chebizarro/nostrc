@@ -27,6 +27,7 @@
  *     only the first one that meets the admission criteria wins.
  */
 
+#undef NDEBUG
 #include "../src/core/nip46_session.c"
 #include <assert.h>
 
@@ -123,12 +124,72 @@ static void test_request_id_reused_across_retries(void) {
     nostr_nip46_session_free(s);
 }
 
+static void test_response_subscription_terminal_boundary(void) {
+    NostrNip46Session *s = nostr_nip46_client_new();
+    assert(s);
+    /* Mock only the relay identities and frames; drive the production
+     * terminalization and actual waiter channels without dialing. */
+    NostrRelay *relays[] = {
+        nostr_relay_new(NULL, "ws://127.0.0.1:1", NULL),
+        nostr_relay_new(NULL, "ws://127.0.0.1:2", NULL),
+        nostr_relay_new(NULL, "ws://127.0.0.1:3", NULL)
+    };
+    assert(relays[0] && relays[1] && relays[2]);
+    NostrSimplePool pool = {.relays = relays, .relay_count = 3};
+    s->client_pool = &pool;
+    s->response_relay_count = pool.relay_count;
+    s->response_relays = calloc(pool.relay_count, sizeof(*s->response_relays));
+    assert(s->response_relays);
+    NostrRelay *a = s->client_pool->relays[0], *b = s->client_pool->relays[1];
+    NostrPoolCallbackInfo boundary = { .recovery = NOSTR_POOL_RECOVERY_RECONNECT };
+    boundary.frame.connection_generation = nostr_relay_get_connection_generation(a);
+    PendingRequest *received = pending_request_new("received", 5000);
+    PendingRequest *failed = pending_request_new("failed", 5000);
+    assert(received && failed);
+    pending_request_add(s, received);
+    pending_request_add(s, failed);
+
+    nip46_response_boundary(s, b, "EOSE", NULL, &boundary);
+    nip46_response_boundary(s, a, "CLOSED", "restricted: first relay", &boundary);
+    assert(!received->closed_reason[0] && !failed->closed_reason[0]);
+    char *response = strdup("response from the surviving relay");
+    assert(response && pending_request_deliver(s, "received", response));
+
+    boundary.frame.connection_generation = nostr_relay_get_connection_generation(b);
+    boundary.recovery = NOSTR_POOL_RECOVERY_AWAIT_AUTH;
+    nip46_response_boundary(s, b, "CLOSED", "auth-required: authenticate", &boundary);
+    assert(!failed->closed_reason[0]);
+
+    boundary.recovery = NOSTR_POOL_RECOVERY_RECONNECT;
+    nip46_response_boundary(s, b, "CLOSED", "restricted: last relay", &boundary);
+    assert(!received->closed_reason[0]); /* Already delivered wins. */
+    assert(!strcmp(failed->closed_reason, "restricted: last relay"));
+    void *item = NULL;
+    GoSelectCase wait = { .op = GO_SELECT_RECEIVE, .chan = failed->response_chan, .recv_buf = &item };
+    GoSelectResult wake = go_select_timeout(&wait, 1, 1000); /* failure bound only */
+    assert(wake.selected_case == 0 && !wake.ok && !item);
+    PendingRequest *late = pending_request_new("late", 5000);
+    assert(late);
+    pending_request_add(s, late);
+    assert(!strcmp(late->closed_reason, "restricted: last relay"));
+
+    nip46_response_boundary(s, b, "EOSE", NULL, &boundary);
+    PendingRequest *recovered = pending_request_new("recovered", 5000);
+    assert(recovered);
+    pending_request_add(s, recovered);
+    assert(!recovered->closed_reason[0]);
+    s->client_pool = NULL;
+    nostr_nip46_session_free(s);
+    for (size_t i = 0; i < pool.relay_count; i++) nostr_relay_free(relays[i]);
+}
+
 int main(void) {
     test_client_start_rejects_missing_secret();
     test_client_start_rejects_missing_relays();
     test_session_registry_exact_match();
     test_state_callback_symbol_bound();
     test_request_id_reused_across_retries();
+    test_response_subscription_terminal_boundary();
     puts("test_nip46_relay_lifecycle: OK");
     return 0;
 }
