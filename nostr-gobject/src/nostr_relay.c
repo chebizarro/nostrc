@@ -207,7 +207,8 @@ struct _GNostrRelay {
      * against `state`) is what lets every queued transition be emitted. */
     GNostrRelayState state;
     GNostrRelayState emitted_state;
-    guint64 state_serial;        /* atomic: serial of the last queued core transition */
+    GMutex state_queue_lock;    /* serial, state store and idle attachment order */
+    guint64 state_serial;       /* protected by state_queue_lock */
     guint64 state_barrier;       /* atomic: transitions queued at or before this
                                   * serial predate an explicit disconnect */
 #ifdef ENABLE_NIP11
@@ -371,19 +372,16 @@ on_core_state_changed(NostrRelay *relay G_GNUC_UNUSED,
 
     GNostrRelayState g_new_state = core_state_to_gobject(new_state);
 
-    /* Store state directly for immediate access (thread-safe). The emission
-     * compares against emitted_state, so this store no longer hides the
-     * transition from the queued idle (nostrc-qp24.4.5). */
-    __atomic_store_n(&self->state, g_new_state, __ATOMIC_SEQ_CST);
-
     /* Signals are emitted on the main context, never from this thread. */
     StateChangeData *data = g_new0(StateChangeData, 1);
     data->cb_data = relay_callback_data_ref(cb_data);
     data->new_state = g_new_state;
-    data->serial = __atomic_add_fetch(&self->state_serial, 1, __ATOMIC_SEQ_CST);
-    g_object_unref(self);
-
+    g_mutex_lock(&self->state_queue_lock);
+    data->serial = ++self->state_serial;
+    __atomic_store_n(&self->state, g_new_state, __ATOMIC_SEQ_CST);
     g_idle_add_full(G_PRIORITY_DEFAULT, set_state_on_main_thread, data, state_change_data_free);
+    g_mutex_unlock(&self->state_queue_lock);
+    g_object_unref(self);
 }
 
 /* ---- NIP-42 AUTH challenge callback (worker thread → main thread) ---- */
@@ -724,6 +722,7 @@ gnostr_relay_finalize(GObject *object)
     gnostr_relay_worker_unregister(object);
     g_clear_object(&self->shutdown_cancel);
     g_mutex_clear(&self->core_lock);
+    g_mutex_clear(&self->state_queue_lock);
 
     /* Drop the sign handler (a worker still signing holds its own ref). */
     g_clear_pointer(&self->auth_handler, relay_auth_handler_unref);
@@ -989,6 +988,7 @@ gnostr_relay_init(GNostrRelay *self)
 #endif
     self->auth_handler = NULL;
     g_mutex_init(&self->core_lock);
+    g_mutex_init(&self->state_queue_lock);
     self->shutdown_cancel = g_cancellable_new();
     if (!gnostr_relay_worker_register(G_OBJECT(self))) {
         self->disposed = TRUE;
@@ -1110,14 +1110,16 @@ gnostr_relay_disconnect(GNostrRelay *self)
 
     /* Everything the core queued up to now is superseded by this explicit
      * DISCONNECTED; later transitions (a new connect) are still announced. */
-    __atomic_store_n(&self->state, GNOSTR_RELAY_STATE_DISCONNECTED, __ATOMIC_SEQ_CST);
     StateChangeData *data = g_new0(StateChangeData, 1);
     data->cb_data = relay_callback_data_new(self);
     data->keep_alive = g_object_ref(self);
     data->new_state = GNOSTR_RELAY_STATE_DISCONNECTED;
-    data->serial = __atomic_add_fetch(&self->state_serial, 1, __ATOMIC_SEQ_CST);
+    g_mutex_lock(&self->state_queue_lock);
+    data->serial = ++self->state_serial;
+    __atomic_store_n(&self->state, GNOSTR_RELAY_STATE_DISCONNECTED, __ATOMIC_SEQ_CST);
     __atomic_store_n(&self->state_barrier, data->serial - 1, __ATOMIC_SEQ_CST);
     g_idle_add_full(G_PRIORITY_DEFAULT, set_state_on_main_thread, data, state_change_data_free);
+    g_mutex_unlock(&self->state_queue_lock);
 }
 
 /* Async connect implementation */
