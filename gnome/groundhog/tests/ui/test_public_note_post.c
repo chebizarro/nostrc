@@ -10,6 +10,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef GH_HAVE_PUBLIC_POST_DIALOG_TESTS
+#include "gh-public-post-dialog.h"
+#include "gh-test-dialog.h"
+#include "gh-test-signer.h"
+#include "wire-relay.h"
+#include "nostrc-test-gdk-frame.h"
+#include <nostr-kinds.h>
+#include <nostr/nip19/nip19.h>
+#endif
+
 static const gchar author_secret[] =
   "0000000000000000000000000000000000000000000000000000000000000001";
 static const gchar account_secret[] =
@@ -250,9 +260,229 @@ test_no_write_relays(void)
   g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED);
 }
 
+#ifdef GH_HAVE_PUBLIC_POST_DIALOG_TESTS
+typedef enum { CANCEL, SWITCH, DENY, ACCEPT, MIXED } PostOutcome;
+static GhTestBus post_bus;
+
+static GPtrArray *
+post_identities(gpointer data, GError **error)
+{
+  GhTestSigner *signer = data;
+  (void)error;
+  GPtrArray *result = g_ptr_array_new_with_free_func((GDestroyNotify)gh_identity_info_free);
+  for (guint i = 1; i <= 2; i++) {
+    GhIdentityInfo *id = g_new0(GhIdentityInfo, 1);
+    id->npub = g_strdup(signer->npubs[i]);
+    g_ptr_array_add(result, id);
+  }
+  return result;
+}
+
+static gboolean
+post_account_active(gpointer accounts)
+{
+  return gh_account_controller_get_state(accounts) == GH_ACCOUNT_STATE_ACTIVE;
+}
+
+static gboolean
+post_relays_ready(gpointer relays)
+{
+  return gh_account_relays_get_state(relays) == GH_ACCOUNT_RELAYS_COMPLETE;
+}
+
+static gboolean
+post_signer_held(gpointer data)
+{
+  return ((GhTestSigner *)data)->held->len == 1;
+}
+
+typedef struct { GtkLabel *label; const gchar *prefix; } PostStatus;
+
+static gboolean
+post_status_is(gpointer data)
+{
+  PostStatus *status = data;
+  return g_str_has_prefix(gtk_label_get_text(status->label), status->prefix);
+}
+
+static GtkWidget *
+find_post_button(GtkWidget *widget, const gchar *label)
+{
+  if (GTK_IS_BUTTON(widget) && g_strcmp0(gtk_button_get_label(GTK_BUTTON(widget)), label) == 0)
+    return widget;
+  for (GtkWidget *child = gtk_widget_get_first_child(widget); child;
+       child = gtk_widget_get_next_sibling(child)) {
+    GtkWidget *found = find_post_button(child, label);
+    if (found)
+      return found;
+  }
+  return NULL;
+}
+
+static void
+test_public_post_dialog(gconstpointer data)
+{
+  PostOutcome outcome = GPOINTER_TO_INT(data);
+  WireRelay discovery = { .serve = TRUE };
+  WireRelay first = { .serve = TRUE };
+  WireRelay second = { .serve = TRUE, .refuse_events = outcome == MIXED };
+  relay_init(&discovery);
+  relay_init(&first);
+  relay_init(&second);
+
+  GhTestSigner signer = { 0 };
+  gh_test_signer_up(&post_bus, &signer);
+  g_autoptr(GSettings) settings = g_settings_new("org.nostr.Groundhog");
+  g_settings_set_string(settings, "signer-method", "auto");
+  g_settings_set_string(settings, "current-npub", signer.npubs[1]);
+  const gchar *discovery_urls[] = { discovery.url, NULL };
+  g_settings_set_strv(settings, "discovery-relays", discovery_urls);
+
+  NostrEvent *list = nostr_event_new();
+  nostr_event_set_kind(list, NOSTR_KIND_RELAY_LIST_METADATA);
+  nostr_event_set_created_at(list, g_get_real_time() / G_USEC_PER_SEC - 1);
+  nostr_event_set_content(list, "");
+  NostrTags *tags = nostr_tags_new(0);
+  nostr_tags_append(tags, nostr_tag_new("r", first.url, "write", NULL));
+  nostr_tags_append(tags, nostr_tag_new("r", second.url, "write", NULL));
+  nostr_event_set_tags(list, tags);
+  g_assert_cmpint(nostr_event_sign(list, gh_test_secret[1]), ==, 0);
+  char *list_json = nostr_event_serialize_compact(list);
+  wire_relay_inject(&discovery, list_json);
+  free(list_json);
+  nostr_event_free(list);
+
+  GhAccountController *accounts =
+    gh_account_controller_new_full(settings, post_bus.client, post_identities, &signer);
+  gh_test_spin_until(post_account_active, accounts);
+  GhAccountRelays *relays = gh_account_relays_new(accounts, settings, NULL, NULL);
+  gh_test_spin_until(post_relays_ready, relays);
+  const gchar *const *writes = gh_account_relays_get_write_relays(relays);
+  g_assert_nonnull(writes);
+  g_assert_cmpuint(g_strv_length((gchar **)writes), ==, 2);
+
+  g_autofree gchar *json = original_json(1);
+  g_autoptr(GhPublicNote) original = gh_public_note_from_signed_json(json, NULL);
+  g_assert_nonnull(original);
+  uint8_t id[32];
+  g_assert_true(nostr_hex2bin(id, original->id, sizeof id));
+  char *note = NULL;
+  g_assert_cmpint(nostr_nip19_encode_note(id, &note), ==, 0);
+  g_assert_nonnull(note);
+  g_autofree gchar *uri = g_strconcat("nostr:", note, NULL);
+  free(note);
+
+  GtkWindow *window = GTK_WINDOW(adw_window_new());
+  gtk_window_set_default_size(window, 800, 650);
+  gtk_window_present(window);
+  gtk_test_widget_wait_for_draw(GTK_WIDGET(window));
+  AdwDialog *dialog = gh_public_post_dialog_new(accounts, relays, original, uri, FALSE);
+  g_assert_nonnull(dialog);
+  gpointer weak_dialog = dialog;
+  g_object_add_weak_pointer(G_OBJECT(dialog), &weak_dialog);
+  adw_dialog_present(dialog, GTK_WIDGET(window));
+  gh_test_spin_until(gh_test_dialog_shown, dialog);
+  GtkWidget *box = adw_toolbar_view_get_content(ADW_TOOLBAR_VIEW(adw_dialog_get_child(dialog)));
+  GtkWidget *status = gtk_widget_get_last_child(box);
+  GtkWidget *review_button = gtk_widget_get_prev_sibling(status);
+  g_assert_true(GTK_IS_LABEL(status));
+  g_assert_true(GTK_IS_BUTTON(review_button));
+  g_assert_true(gtk_widget_is_sensitive(review_button));
+  g_signal_emit_by_name(review_button, "clicked");
+  AdwDialog *review = adw_window_get_visible_dialog(ADW_WINDOW(window));
+  g_assert_true(ADW_IS_ALERT_DIALOG(review));
+  gh_test_spin_until(gh_test_dialog_shown, review);
+  signer.hold = TRUE;
+  GtkWidget *publish_button = find_post_button(GTK_WIDGET(review), "Publish Publicly");
+  g_assert_nonnull(publish_button);
+  g_assert_true(gtk_widget_get_mapped(publish_button));
+  g_signal_emit_by_name(publish_button, "clicked");
+  gh_test_spin_until(post_signer_held, &signer);
+  GDBusMethodInvocation *pending = g_ptr_array_index(signer.held, 0);
+  g_assert_cmpstr(g_dbus_method_invocation_get_method_name(pending), ==, "SignEvent");
+  g_assert_cmpuint(first.events + second.events, ==, 0);
+
+  if (outcome == CANCEL) {
+    g_assert_true(adw_dialog_close(dialog));
+  } else if (outcome == SWITCH) {
+    g_autoptr(GError) error = NULL;
+    g_assert_true(gh_account_controller_select(accounts, signer.npubs[2], &error));
+    g_assert_no_error(error);
+    g_assert_cmpstr(gh_account_controller_get_active_npub(accounts), ==, signer.npubs[2]);
+    g_assert_true(g_str_has_prefix(gtk_label_get_text(GTK_LABEL(status)), "The account changed."));
+  } else if (outcome == DENY) {
+    signer.deny = TRUE;
+  }
+  signer.hold = FALSE;
+  gh_test_signer_release_one(&signer);
+
+  if (outcome >= DENY) {
+    const gchar *expected = outcome == DENY ? "Signer approval denied"
+      : outcome == ACCEPT ? "Public post accepted by 2 of 2 selected relays."
+      : "Public post accepted by 1 of 2 selected relays; 1 rejected it and 0 did not confirm.";
+    PostStatus wait = { GTK_LABEL(status), expected };
+    gh_test_spin_until(post_status_is, &wait);
+    g_assert_true(adw_dialog_close(dialog));
+  } else if (outcome == SWITCH) {
+    GhTestSenders switched = { &post_bus, &signer };
+    gh_test_spin_until(gh_test_signer_senders_closed, &switched);
+    g_assert_true(g_str_has_prefix(gtk_label_get_text(GTK_LABEL(status)), "The account changed."));
+    g_assert_true(adw_dialog_close(dialog));
+  }
+  /* The dialog's asynchronous signing callback owns a reference. Wait for
+   * that callback and the host to release it before inspecting the fixture. */
+  gh_test_spin_until(gh_test_is_null, &weak_dialog);
+  g_assert_cmpuint(first.events, ==, outcome >= ACCEPT ? 1 : 0);
+  g_assert_cmpuint(second.events, ==, outcome == ACCEPT ? 1 : 0);
+  g_assert_cmpuint(second.refused_events, ==, outcome == MIXED ? 1 : 0);
+  if (outcome < ACCEPT) {
+    g_assert_cmpuint(first.connections->len + second.connections->len +
+                     first.closed_sockets + second.closed_sockets, ==, 0);
+  }
+  gtk_window_destroy(window);
+  gh_test_release(relays);
+  gh_test_release(accounts);
+  GhTestSenders senders = { &post_bus, &signer };
+  gh_test_spin_until(gh_test_signer_senders_closed, &senders);
+  gh_test_signer_down(&post_bus, &signer);
+  relay_clear(&second);
+  relay_clear(&first);
+  relay_clear(&discovery);
+}
+
+static int
+run_dialog_tests(int argc, char **argv)
+{
+  g_setenv("GTK_A11Y", "none", TRUE);
+  if (!gtk_init_check() || !nostrc_test_bus_available()) {
+    g_printerr("Public-post dialog tests require a graphical display and dbus-daemon\n");
+    return 77;
+  }
+  adw_init();
+  g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
+  g_test_init(&argc, &argv, NULL);
+  nostrc_test_tolerate_gdk_frame_warning();
+  gh_test_bus_up_beside_gtk(&post_bus);
+  g_test_add_data_func("/groundhog/public-post-dialog/cancel", GINT_TO_POINTER(CANCEL), test_public_post_dialog);
+  g_test_add_data_func("/groundhog/public-post-dialog/account-switch", GINT_TO_POINTER(SWITCH), test_public_post_dialog);
+  g_test_add_data_func("/groundhog/public-post-dialog/signer-denied", GINT_TO_POINTER(DENY), test_public_post_dialog);
+  g_test_add_data_func("/groundhog/public-post-dialog/all-accepted", GINT_TO_POINTER(ACCEPT), test_public_post_dialog);
+  g_test_add_data_func("/groundhog/public-post-dialog/mixed-ok", GINT_TO_POINTER(MIXED), test_public_post_dialog);
+  int result = g_test_run();
+  gh_test_bus_down(&post_bus);
+  return result;
+}
+#endif
+
 int
 main(int argc, char **argv)
 {
+#ifdef GH_HAVE_PUBLIC_POST_DIALOG_TESTS
+  if (argc > 1 && g_str_equal(argv[1], "--gui")) {
+    argv[1] = argv[0];
+    return run_dialog_tests(argc - 1, argv + 1);
+  }
+#endif
   g_test_init(&argc, &argv, NULL);
   g_test_add_func("/groundhog/public-post/repost-quote-snapshot", test_repost_quote_snapshot);
   g_test_add_func("/groundhog/public-post/no-write-relays", test_no_write_relays);
