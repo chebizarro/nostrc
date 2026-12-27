@@ -138,11 +138,12 @@ struct _GhDmInbox {
 
   /* Marmot Welcomes go here instead of the store (qp24.13); borrowed. */
   GhDmInboxWelcomeFunc welcome_func;
+  GhDmInboxSubmit welcome_submit;
   gpointer welcome_data;
 
   /* NIP-25 reactions go here instead of the store (W26 slice B); borrowed. */
   GhDmInboxReactionFunc reaction_func;
-  GhDmInboxReactionSubmit reaction_submit;
+  GhDmInboxSubmit reaction_submit;
   gpointer reaction_data;
 };
 
@@ -660,6 +661,15 @@ gh_dm_inbox_set_welcome_sink(GhDmInbox *self, GhDmInboxWelcomeFunc func, gpointe
   g_return_if_fail(GH_IS_DM_INBOX(self));
   self->welcome_func = func;
   self->welcome_data = func ? data : NULL;
+  self->welcome_submit = NULL;
+}
+
+void
+gh_dm_inbox_set_welcome_submit(GhDmInbox *self, GhDmInboxSubmit submit)
+{
+  g_return_if_fail(GH_IS_DM_INBOX(self));
+  g_return_if_fail(!submit || self->welcome_func);
+  self->welcome_submit = submit;
 }
 
 void
@@ -672,7 +682,7 @@ gh_dm_inbox_set_reaction_sink(GhDmInbox *self, GhDmInboxReactionFunc func, gpoin
 }
 
 void
-gh_dm_inbox_set_reaction_submit(GhDmInbox *self, GhDmInboxReactionSubmit submit)
+gh_dm_inbox_set_reaction_submit(GhDmInbox *self, GhDmInboxSubmit submit)
 {
   g_return_if_fail(GH_IS_DM_INBOX(self));
   g_return_if_fail(!submit || self->reaction_func);
@@ -680,7 +690,7 @@ gh_dm_inbox_set_reaction_submit(GhDmInbox *self, GhDmInboxReactionSubmit submit)
 }
 
 static gboolean
-reaction_can_publish(gpointer data)
+special_can_publish(gpointer data)
 {
   UnwrapCall *call = data;
   g_autoptr(GhDmInbox) self = g_weak_ref_get(&call->inbox);
@@ -691,7 +701,7 @@ reaction_can_publish(gpointer data)
 }
 
 static void
-reaction_written(const GError *error, gpointer data)
+special_written(const GError *error, gpointer data)
 {
   UnwrapCall *call = data;
   g_autoptr(GhDmInbox) self = g_weak_ref_get(&call->inbox);
@@ -703,7 +713,7 @@ reaction_written(const GError *error, gpointer data)
       self->counters.admitted++;
     } else {
       if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-        g_message("Groundhog could not store a NIP-17 reaction: %s", error->message);
+        g_message("Groundhog could not store a private inbox event: %s", error->message);
       self->counters.deferred++;
       self->hold_checkpoint = TRUE;
       Job *job = g_steal_pointer(&call->job);
@@ -823,9 +833,18 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
     g_object_unref(self);
     return;
   }
-  if (store_current && message && (message->kind == 7 || message->kind == 5) &&
-      self->reaction_submit &&
-      self->reaction_submit(self->reaction_data, message, reaction_can_publish, reaction_written, call)) {
+  GhDmInboxSubmit submit = NULL;
+  gpointer sink = NULL;
+  if (store_current && message) {
+    if (message->kind == GH_NIP17_WELCOME_KIND) {
+      submit = self->welcome_submit;
+      sink = self->welcome_data;
+    } else if (message->kind == 7 || message->kind == 5) {
+      submit = self->reaction_submit;
+      sink = self->reaction_data;
+    }
+  }
+  if (submit && submit(sink, message, special_can_publish, special_written, call)) {
     gh_nip17_message_free(message);
     pump(self);
     g_object_unref(self);

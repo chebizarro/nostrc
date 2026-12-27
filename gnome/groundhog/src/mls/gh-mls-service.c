@@ -1,6 +1,7 @@
 #include "gh-mls-service.h"
 #include "gh-emoji.h"
 #include <sqlite3.h>
+#include <sodium.h>
 
 #include "gh-agent-event.h"
 #include "gh-agent-activity-marmot.h"
@@ -731,13 +732,19 @@ now_s(GhMlsService *self)
 
 /* The group's cursor scope: "mls/" + 32 hex of SHA-256(domain || group id). */
 static gchar *
-cursor_scope(GhMlsGroup *group)
+cursor_scope_for(const MarmotGroupId *gid)
 {
   g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
   static const guchar domain[] = "groundhog/mls-cursor/v1";
   g_checksum_update(sum, domain, sizeof domain);
-  g_checksum_update(sum, group->gid.data, (gssize)group->gid.len);
+  g_checksum_update(sum, gid->data, (gssize)gid->len);
   return g_strdup_printf("mls/%.32s", g_checksum_get_string(sum));
+}
+
+static gchar *
+cursor_scope(GhMlsGroup *group)
+{
+  return cursor_scope_for(&group->gid);
 }
 
 /* The cursor scope that keeps when a pending invitation's Welcome was
@@ -769,13 +776,19 @@ leave_misses_scope(GhMlsGroup *group)
 /* Where the group's join floor is kept: "mls/j/" + 32 hex of
  * SHA-256(domain || group id). */
 static gchar *
-floor_scope(GhMlsGroup *group)
+floor_scope_for(const MarmotGroupId *gid)
 {
   g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
   static const guchar domain[] = "groundhog/mls-join-floor/v1";
   g_checksum_update(sum, domain, sizeof domain);
-  g_checksum_update(sum, group->gid.data, (gssize)group->gid.len);
+  g_checksum_update(sum, gid->data, (gssize)gid->len);
   return g_strdup_printf("mls/j/%.32s", g_checksum_get_string(sum));
+}
+
+static gchar *
+floor_scope(GhMlsGroup *group)
+{
+  return floor_scope_for(&group->gid);
 }
 
 /* The per-group Tor isolation label (charter §4.3 acct/mls/<hash(group)>). */
@@ -4727,13 +4740,19 @@ departures_schedule(GhMlsGroup *group)
 /* Where the group's origin is kept: "mls/o/" + 32 hex of SHA-256(domain ||
  * group id); 1 created on this device, 2 joined by a Welcome. */
 static gchar *
-origin_scope(GhMlsGroup *group)
+origin_scope_for(const MarmotGroupId *gid)
 {
   g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
   static const guchar domain[] = "groundhog/mls-origin/v1";
   g_checksum_update(sum, domain, sizeof domain);
-  g_checksum_update(sum, group->gid.data, (gssize)group->gid.len);
+  g_checksum_update(sum, gid->data, (gssize)gid->len);
   return g_strdup_printf("mls/o/%.32s", g_checksum_get_string(sum));
+}
+
+static gchar *
+origin_scope(GhMlsGroup *group)
+{
+  return origin_scope_for(&group->gid);
 }
 
 static void
@@ -6901,13 +6920,12 @@ welcomes_pump(GhMlsGroup *group)
 
 /* The stored refused invitations; NULL on a storage failure. */
 static GPtrArray *
-refused_load(GhMlsService *self, GError **error)
+refused_load(MarmotStorage *storage, const guint8 account_key[32], GError **error)
 {
   GPtrArray *out = g_ptr_array_new_with_free_func((GDestroyNotify)gh_mls_refused_invite_free);
   guint8 *stored = NULL;
   size_t len = 0;
-  MarmotError err = self->storage->mls_load(self->storage->ctx, REFUSED_WELCOMES,
-                                           self->account_key, 32, &stored, &len);
+  MarmotError err = storage->mls_load(storage->ctx, REFUSED_WELCOMES, account_key, 32, &stored, &len);
   if (err == MARMOT_ERR_STORAGE_NOT_FOUND)
     return out;
   if (err != MARMOT_OK) {
@@ -6937,13 +6955,12 @@ refused_load(GhMlsService *self, GError **error)
 }
 
 static gboolean
-refused_save(GhMlsService *self, GPtrArray *invites)
+refused_save(MarmotStorage *storage, const guint8 account_key[32], GPtrArray *invites)
 {
   while (invites->len > GH_MLS_REFUSED_INVITES_MAX)
     g_ptr_array_remove_index(invites, 0);   /* the oldest go first */
   if (invites->len == 0) {
-    MarmotError err = self->storage->mls_delete(self->storage->ctx, REFUSED_WELCOMES,
-                                               self->account_key, 32);
+    MarmotError err = storage->mls_delete(storage->ctx, REFUSED_WELCOMES, account_key, 32);
     return err == MARMOT_OK || err == MARMOT_ERR_STORAGE_NOT_FOUND;
   }
   g_autoptr(GString) text = g_string_new(NULL);
@@ -6954,17 +6971,18 @@ refused_save(GhMlsService *self, GPtrArray *invites)
                            invite->created_at,
                            invite->key_missing ? 1 : 0);
   }
-  return self->storage->mls_store(self->storage->ctx, REFUSED_WELCOMES, self->account_key, 32,
-                                  (const guint8 *)text->str, text->len) == MARMOT_OK;
+  return storage->mls_store(storage->ctx, REFUSED_WELCOMES, account_key, 32,
+                            (const guint8 *)text->str, text->len) == MARMOT_OK;
 }
 
 /* Inside the Welcome's transaction: the refusal is said, not just logged. */
 static gboolean
-refused_record(GhMlsService *self, const GhNip17Message *welcome, MarmotError err)
+refused_record(MarmotStorage *storage, const guint8 account_key[32],
+               const GhNip17Message *welcome, MarmotError err)
 {
   if (!welcome->sender_pubkey || !lower_hex64(welcome->sender_pubkey))
     return TRUE;
-  g_autoptr(GPtrArray) invites = refused_load(self, NULL);
+  g_autoptr(GPtrArray) invites = refused_load(storage, account_key, NULL);
   if (!invites)
     return FALSE;
   for (guint i = 0; i < invites->len; i++)
@@ -6977,7 +6995,7 @@ refused_record(GhMlsService *self, const GhNip17Message *welcome, MarmotError er
   invite->created_at = welcome->created_at;
   invite->key_missing = err == MARMOT_ERR_KEY_NOT_FOUND;
   g_ptr_array_add(invites, invite);
-  return refused_save(self, invites);
+  return refused_save(storage, account_key, invites);
 }
 
 /* Before REFUSED_WELCOMES existed (2a689c901) a refused Welcome left only
@@ -7006,7 +7024,7 @@ refused_import_earlier(GhMlsService *self, GError **error)
     return FALSE;
   if (!gh_store_begin(self->store, error))
     return FALSE;
-  g_autoptr(GPtrArray) invites = refused_load(self, error);
+  g_autoptr(GPtrArray) invites = refused_load(self->storage, self->account_key, error);
   if (!invites) {
     gh_store_rollback(self->store);
     return FALSE;
@@ -7026,7 +7044,7 @@ refused_import_earlier(GhMlsService *self, GError **error)
     invite->key_missing = welcome->reason && strstr(welcome->reason, "key not found");
     g_ptr_array_add(invites, invite);
   }
-  if (!refused_save(self, invites) ||
+  if (!refused_save(self->storage, self->account_key, invites) ||
       self->storage->mls_store(self->storage->ctx, REFUSED_WELCOMES_IMPORTED,
                                self->account_key, 32, (const guint8 *)"1", 1) != MARMOT_OK) {
     drop_stale_error(self);
@@ -7042,7 +7060,7 @@ GPtrArray *
 gh_mls_service_list_refused_invites(GhMlsService *self, GError **error)
 {
   g_return_val_if_fail(GH_IS_MLS_SERVICE(self), NULL);
-  return refused_load(self, error);
+  return refused_load(self->storage, self->account_key, error);
 }
 
 gboolean
@@ -7050,7 +7068,7 @@ gh_mls_service_dismiss_refused_invite(GhMlsService *self, const gchar *wrapper_i
                                       GError **error)
 {
   g_return_val_if_fail(GH_IS_MLS_SERVICE(self), FALSE);
-  g_autoptr(GPtrArray) invites = refused_load(self, error);
+  g_autoptr(GPtrArray) invites = refused_load(self->storage, self->account_key, error);
   if (!invites)
     return FALSE;
   for (guint i = 0; i < invites->len; i++) {
@@ -7058,7 +7076,7 @@ gh_mls_service_dismiss_refused_invite(GhMlsService *self, const gchar *wrapper_i
     if (g_strcmp0(invite->wrapper_id, wrapper_id) != 0)
       continue;
     g_ptr_array_remove_index(invites, i);
-    if (!refused_save(self, invites)) {
+    if (!refused_save(self->storage, self->account_key, invites)) {
       g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
                           "Could not forget the invitation");
       return FALSE;
@@ -7076,19 +7094,26 @@ welcome_is_dm(const MarmotWelcome *welcome)
   return (!welcome->group_name || !*welcome->group_name) && welcome->member_count == 2;
 }
 
+typedef struct {
+  guint8 wrapper[32];
+  gboolean hidden, dm;
+  MarmotError verdict;
+  MarmotGroup *joined;
+  gint64 join_cursor, join_floor;
+  gboolean rotate_adopted, accept_verdict;
+  gchar *join_error;
+} WelcomeResult;
+
 static gboolean
-welcome_sink(gpointer data, const GhNip17Message *welcome, const gchar *relay_url,
-             GError **error)
+prepare_welcome(GhMlsService *self, const GhNip17Message *welcome, WelcomeResult *result,
+                GError **error)
 {
-  GhMlsService *self = data;
-  (void)relay_url;
   if (!running(self) || g_strcmp0(welcome->account_pubkey, self->account) != 0) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
                         "The invitation belongs to an inactive or different account");
     return FALSE;
   }
-  guint8 wrapper[32];
-  if (!lower_hex64(welcome->wrap_id) || !nostr_hex2bin(wrapper, welcome->wrap_id, 32)) {
+  if (!lower_hex64(welcome->wrap_id) || !nostr_hex2bin(result->wrapper, welcome->wrap_id, 32)) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Bad wrap id");
     return FALSE;
   }
@@ -7098,53 +7123,76 @@ welcome_sink(gpointer data, const GhNip17Message *welcome, const gchar *relay_ur
                         "Account hide policy is not loaded");
     return FALSE;
   }
-  drop_stale_error(self);
-  if (!gh_store_begin(self->store, error))
-    return FALSE;
-  if (policy && gh_message_policy_hides_author(policy, welcome->sender_pubkey)) {
+  result->hidden = policy && gh_message_policy_hides_author(policy, welcome->sender_pubkey);
+  return TRUE;
+}
+
+static gboolean
+persist_welcome(GhStore *store, MarmotStorage *storage, Marmot *marmot,
+                const GhNip17Message *welcome, WelcomeResult *result, GError **error)
+{
+  const gint64 now = gh_clock_get_unix(gh_store_get_clock(store));
+  if (result->hidden) {
     guint8 rumor[32];
-    if (!nostr_hex2bin(rumor, welcome->rumor_id, sizeof rumor) ||
-        !gh_store_marmot_decline_hidden_welcome(self->storage, wrapper, rumor, now_s(self), error) ||
-        !gh_store_seen_add(self->store, GH_STORE_SEEN_WRAP, welcome->wrap_id, error) ||
-        !gh_store_seen_add(self->store, GH_STORE_SEEN_RUMOR, welcome->rumor_id, error) ||
-        !gh_store_commit(self->store, error)) {
-      gh_store_rollback(self->store);
+    if (!lower_hex64(welcome->rumor_id) || !nostr_hex2bin(rumor, welcome->rumor_id, sizeof rumor)) {
+      g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Bad invitation rumor id");
       return FALSE;
     }
-    return TRUE; /* no invitation, group join or notification */
+    return gh_store_marmot_decline_hidden_welcome(storage, result->wrapper, rumor, now, error) &&
+      gh_store_seen_add(store, GH_STORE_SEEN_WRAP, welcome->wrap_id, error) &&
+      gh_store_seen_add(store, GH_STORE_SEEN_RUMOR, welcome->rumor_id, error);
   }
   MarmotWelcome *stored = NULL;
-  MarmotError err = marmot_process_welcome(self->marmot, wrapper, welcome->rumor_json, &stored);
-  gboolean dm = stored && welcome_is_dm(stored);
+  result->verdict = marmot_process_welcome(marmot, result->wrapper, welcome->rumor_json, &stored);
+  result->dm = stored && welcome_is_dm(stored);
   marmot_welcome_free(stored);
   /* A Welcome libmarmot refuses is a verdict too: it is recorded (as failed)
    * and its wrap is seen, so no signer is asked about it again. A storage
    * failure is not: nothing is recorded, a later session retries. */
-  GError *store_error = gh_store_marmot_take_error(self->storage);
+  GError *store_error = gh_store_marmot_take_error(storage);
   if (store_error) {
     g_propagate_error(error, store_error);
-    gh_store_rollback(self->store);
     return FALSE;
   }
   /* When the Welcome was made (its seal-authenticated rumor's created_at,
    * bounded): the joined group is read from then (review M3). */
-  if (err != MARMOT_OK && !refused_record(self, welcome, err)) {
+  guint8 account_key[32];
+  if (!nostr_hex2bin(account_key, gh_store_get_account_pubkey(store), sizeof account_key)) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Bad invitation account");
+    return FALSE;
+  }
+  if (result->verdict != MARMOT_OK && !refused_record(storage, account_key, welcome, result->verdict)) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
                         "Could not record an invitation that could not be opened");
+    return FALSE;
+  }
+  g_autofree gchar *time_scope = welcome_time_scope(result->wrapper);
+  gint64 made = CLAMP(welcome->created_at, 1, now);
+  return (result->verdict != MARMOT_OK || gh_store_set_cursor(store, time_scope, "", made, error)) &&
+    gh_store_seen_add(store, GH_STORE_SEEN_WRAP, welcome->wrap_id, error);
+}
+
+static gboolean
+welcome_sink(gpointer data, const GhNip17Message *welcome, const gchar *relay_url, GError **error)
+{
+  GhMlsService *self = data;
+  (void)relay_url;
+  WelcomeResult result = { 0 };
+  if (!prepare_welcome(self, welcome, &result, error))
+    return FALSE;
+  drop_stale_error(self);
+  if (!gh_store_begin(self->store, error))
+    return FALSE;
+  if (!persist_welcome(self->store, self->storage, self->marmot, welcome, &result, error)) {
     gh_store_rollback(self->store);
     return FALSE;
   }
-  g_autofree gchar *time_scope = welcome_time_scope(wrapper);
-  gint64 made = CLAMP(welcome->created_at, 1, now_s(self));
-  if ((err == MARMOT_OK &&
-       !gh_store_set_cursor(self->store, time_scope, "", made, error)) ||
-      !gh_store_seen_add(self->store, GH_STORE_SEEN_WRAP, welcome->wrap_id, error) ||
-      !gh_store_commit(self->store, error)) {
-    gh_store_rollback(self->store);
+  if (!gh_store_commit(self->store, error))
     return FALSE;
-  }
-  if (err == MARMOT_OK) {
-    if (dm) {
+  if (result.hidden)
+    return TRUE;
+  if (result.verdict == MARMOT_OK) {
+    if (result.dm) {
       /* Open the local room now: group_list_room() files it under Requests
        * unless the peer is already a contact. Joining locally isn't accepting
        * the message request or sending a message to the peer. */
@@ -7156,9 +7204,204 @@ welcome_sink(gpointer data, const GhNip17Message *welcome, const gchar *relay_ur
     g_signal_emit(self, signals[SIGNAL_INVITE_RECEIVED], 0, welcome->wrap_id);
   } else {
     g_message("Groundhog could not open an encrypted-group invitation: %s",
-              marmot_error_string(err));
+              marmot_error_string(result.verdict));
     g_signal_emit(self, signals[SIGNAL_INVITE_REFUSED], 0, welcome->wrap_id);
   }
+  return TRUE;
+}
+
+/* Auto-joining a private DM is a second verdict: keep the invitation if
+ * this savepoint fails, just as if the owner tried to accept after receive. */
+static void
+persist_welcome_dm(GhStore *store, MarmotStorage *storage, Marmot *engine, WelcomeResult *result)
+{
+  g_autoptr(GError) error = NULL;
+  if (!gh_store_begin(store, &error)) {
+    result->join_error = g_strdup(error->message);
+    return;
+  }
+  MarmotGroup *joined = NULL;
+  MarmotError verdict = marmot_accept_welcome_by_wrapper_id(engine, result->wrapper, &joined);
+  if (verdict != MARMOT_OK || !joined) {
+    marmot_group_free(joined);
+    g_autoptr(GError) store_error = gh_store_marmot_take_error(storage);
+    result->join_error = g_strdup(store_error ? store_error->message :
+      marmot_error_string(verdict != MARMOT_OK ? verdict : MARMOT_ERR_WELCOME_NOT_FOUND));
+    result->accept_verdict = TRUE;
+    if (store_error)
+      gh_store_rollback(store);
+    else
+      gh_store_commit(store, NULL); /* keep deliberate libmarmot refusal outcomes */
+    return;
+  }
+  const MarmotGroupId *gid = &joined->mls_group_id;
+  g_autofree gchar *gid_hex = to_hex(gid->data, gid->len);
+  g_autofree gchar *welcome_scope = welcome_time_scope(result->wrapper);
+  g_autofree gchar *cursor = cursor_scope_for(gid);
+  g_autofree gchar *floor = floor_scope_for(gid);
+  g_autofree gchar *origin = origin_scope_for(gid);
+  gint64 made = 0, old_cursor = 0, old_floor = 0;
+  gboolean ready = gh_store_mls_save_room(store, gid_hex, joined->name ? joined->name : "", NULL, &error) &&
+    gh_store_get_cursor(store, welcome_scope, "", &made, &error) &&
+    gh_store_get_cursor(store, cursor, "", &old_cursor, &error) &&
+    gh_store_get_cursor(store, floor, "", &old_floor, &error);
+  if (made <= 0)
+    made = MAX(1, gh_clock_get_unix(gh_store_get_clock(store)) - JOIN_BACKFILL);
+  ready = ready && gh_store_set_cursor(store, welcome_scope, "", 0, &error) &&
+    (old_cursor || gh_store_set_cursor(store, cursor, "", made, &error)) &&
+    (old_floor || gh_store_set_cursor(store, floor, "", made, &error)) &&
+    gh_store_set_cursor(store, origin, "", ORIGIN_JOINED, &error);
+  if (!ready)
+    gh_store_rollback(store);
+  else
+    ready = gh_store_commit(store, &error);
+  if (!ready) {
+    marmot_group_free(joined);
+    result->join_error = g_strdup(error ? error->message : "could not save the local group");
+    return;
+  }
+  result->joined = joined;
+  result->join_cursor = old_cursor ? old_cursor : made;
+  result->join_floor = old_floor ? old_floor : made;
+  MarmotGroupProfile profile = MARMOT_GROUP_PROFILE_LEGACY;
+  (void)marmot_get_group_profile(engine, gid, &profile);
+  MarmotKeyPackageProfile used = profile == MARMOT_GROUP_PROFILE_ADOPTED
+    ? MARMOT_KEY_PACKAGE_PROFILE_ADOPTED : MARMOT_KEY_PACKAGE_PROFILE_MDK_0_8;
+  guint8 account[32];
+  if (nostr_hex2bin(account, gh_store_get_account_pubkey(store), sizeof account))
+    (void)marmot_key_package_last_used_profile(engine, account, &used);
+  result->rotate_adopted = used == MARMOT_KEY_PACKAGE_PROFILE_ADOPTED;
+}
+
+typedef struct {
+  GWeakRef service;
+  GCancellable *cancellable;
+  guint64 generation;
+  GhNip17Message message;
+  MarmotConfig config;
+  WelcomeResult result;
+  gboolean (*can_publish)(gpointer);
+  GhDmInboxWriteDone done;
+  gpointer data;
+} WelcomeAdmission;
+
+static gboolean
+write_welcome(GhStore *store, gpointer data, GError **error)
+{
+  WelcomeAdmission *admission = data;
+  if (g_cancellable_set_error_if_cancelled(admission->cancellable, error))
+    return FALSE;
+  MarmotStorage *storage = gh_store_marmot_new(store, error);
+  if (!storage)
+    return FALSE;
+  /* A transient engine doesn't perform service startup housekeeping. Its
+   * storage, transactions and key-package lookups belong only to this job. */
+  MarmotError (*prune)(void *, uint64_t, size_t *) = storage->prune_expired_snapshots;
+  storage->prune_expired_snapshots = NULL;
+  Marmot *engine = marmot_new_with_config(storage, &admission->config);
+  storage->prune_expired_snapshots = prune;
+  if (!engine) {
+    marmot_storage_free(storage);
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Could not open invitation storage");
+    return FALSE;
+  }
+  gboolean ok = persist_welcome(store, storage, engine, &admission->message, &admission->result, error);
+  if (ok && admission->result.verdict == MARMOT_OK && admission->result.dm)
+    persist_welcome_dm(store, storage, engine, &admission->result);
+  marmot_free(engine);
+  return ok;
+}
+
+static void key_package_rotate(GhMlsService *self, gint format);
+static void key_package_maybe_publish(GhMlsService *self);
+
+static void
+welcome_write_done(gpointer data, const GError *error)
+{
+  WelcomeAdmission *admission = data;
+  WelcomeResult *result = &admission->result;
+  g_autoptr(GhMlsService) self = g_weak_ref_get(&admission->service);
+  if (!error && self && !self->disposed && self->generation == admission->generation &&
+      admission->can_publish(admission->data) && !result->hidden) {
+    const gchar *id = admission->message.wrap_id;
+    if (result->joined) {
+      GhMlsGroup *group = ensure_group(self, &result->joined->mls_group_id);
+      if (admission->can_publish(admission->data) && !self->disposed) {
+        if (group->cursor == 0)
+          group->cursor = result->join_cursor;
+        if (group->floor == 0)
+          group->floor = result->join_floor;
+        group_refresh(group);
+        if (group->active)
+          group_list_room(group);
+        group_subscribe(group);
+        key_package_rotate(self, result->rotate_adopted ? GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED
+                                                        : GH_MLS_KEY_PACKAGE_FORMAT_LEGACY);
+        g_signal_emit(self, signals[SIGNAL_INVITES_CHANGED], 0);
+      }
+    } else if (result->verdict == MARMOT_OK) {
+      if (result->join_error)
+        g_message("Groundhog could not open a Marmot message request: %s", result->join_error);
+      if (result->accept_verdict) {
+        key_package_maybe_publish(self);
+        g_signal_emit(self, signals[SIGNAL_INVITES_CHANGED], 0);
+      }
+      g_signal_emit(self, signals[SIGNAL_INVITE_RECEIVED], 0, id);
+    } else {
+      g_message("Groundhog could not open an encrypted-group invitation: %s",
+                marmot_error_string(result->verdict));
+      g_signal_emit(self, signals[SIGNAL_INVITE_REFUSED], 0, id);
+    }
+  }
+  admission->done(error, admission->data);
+}
+
+static void
+welcome_admission_free(gpointer data)
+{
+  WelcomeAdmission *admission = data;
+  g_weak_ref_clear(&admission->service);
+  g_clear_object(&admission->cancellable);
+  g_free(admission->message.wrap_id);
+  g_free(admission->message.rumor_id);
+  g_free(admission->message.sender_pubkey);
+  if (admission->message.rumor_json) {
+    sodium_memzero(admission->message.rumor_json, strlen(admission->message.rumor_json));
+    g_free(admission->message.rumor_json);
+  }
+  marmot_group_free(admission->result.joined);
+  g_free(admission->result.join_error);
+  g_free(admission);
+}
+
+static gboolean
+welcome_submit(gpointer data, const GhNip17Message *welcome, gboolean (*can_publish)(gpointer),
+               GhDmInboxWriteDone done, gpointer done_data)
+{
+  GhMlsService *self = data;
+  if (!gh_store_has_worker(self->store))
+    return FALSE;
+  g_autoptr(GError) error = NULL;
+  WelcomeResult result = { 0 };
+  if (!prepare_welcome(self, welcome, &result, &error)) {
+    done(error, done_data);
+    return TRUE;
+  }
+  WelcomeAdmission *admission = g_new0(WelcomeAdmission, 1);
+  g_weak_ref_init(&admission->service, self);
+  admission->cancellable = self->cancellable ? g_object_ref(self->cancellable) : NULL;
+  admission->generation = self->generation;
+  admission->message = (GhNip17Message){ .wrap_id = g_strdup(welcome->wrap_id),
+    .rumor_id = g_strdup(welcome->rumor_id), .rumor_json = g_strdup(welcome->rumor_json),
+    .sender_pubkey = g_strdup(welcome->sender_pubkey), .created_at = welcome->created_at };
+  admission->config = marmot_config_default();
+  admission->config.allow_unproven_members = self->allow_unproven;
+  admission->config.keep_first_add_permissive = upgrade_permissive();
+  admission->result = result;
+  admission->can_publish = can_publish;
+  admission->done = done;
+  admission->data = done_data;
+  gh_store_submit(self->store, write_welcome, welcome_write_done, admission, welcome_admission_free);
   return TRUE;
 }
 
@@ -7240,9 +7483,6 @@ pending_welcome(GhMlsService *self, const gchar *wrapper_id, GError **error)
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "No such invitation");
   return found;
 }
-
-static void key_package_rotate(GhMlsService *self, gint format);
-static void key_package_maybe_publish(GhMlsService *self);
 
 typedef enum { INVITES_NONE, INVITES_PENDING, INVITES_UNKNOWN } InvitesPending;
 
@@ -10424,7 +10664,10 @@ on_verified_only_changed(GSettings *settings, gchar *key, gpointer data)
 {
   (void)key;
   GhMlsService *self = data;
-  self->allow_unproven = !gh_mls_requires_proofs(settings);
+  gboolean allow = !gh_mls_requires_proofs(settings);
+  if (self->allow_unproven != allow)
+    gh_store_invalidate_work(self->store);
+  self->allow_unproven = allow;
   marmot_set_allow_unproven_members(self->marmot, self->allow_unproven);
   if (!self->allow_unproven)
     return;
@@ -10568,6 +10811,7 @@ gh_mls_service_new(const GhMlsServiceConfig *config, GError **error)
   if (config->inbox) {
     self->inbox = g_object_ref(config->inbox);
     gh_dm_inbox_set_welcome_sink(self->inbox, welcome_sink, self);
+    gh_dm_inbox_set_welcome_submit(self->inbox, welcome_submit);
   }
   self->accounts_handler = g_signal_connect(self->accounts, "changed",
                                             G_CALLBACK(on_accounts_changed), self);

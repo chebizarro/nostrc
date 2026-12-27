@@ -232,6 +232,13 @@ typedef gboolean (*GhDmInboxWelcomeFunc)(gpointer data, const GhNip17Message *we
                                          const gchar *relay_url, GError **error);
 void gh_dm_inbox_set_welcome_sink(GhDmInbox *self, GhDmInboxWelcomeFunc func, gpointer data);
 
+/* Optional worker path on the same binding. FALSE selects the legacy sink;
+ * TRUE takes done and must consume or copy message before returning. */
+typedef gboolean (*GhDmInboxSubmit)(gpointer data, const GhNip17Message *message,
+                                    gboolean (*can_publish)(gpointer),
+                                    GhDmInboxWriteDone done, gpointer done_data);
+void gh_dm_inbox_set_welcome_submit(GhDmInbox *self, GhDmInboxSubmit submit);
+
 /* W26 slice B (nostrc-191r): NIP-25 reaction sink. When set, unwraps with
  * GH_NIP17_UNWRAP_REACTIONS and hands each verified reaction rumor
  * (message->kind 7 or 5) to the sink instead of the conversation store.
@@ -241,12 +248,7 @@ void gh_dm_inbox_set_welcome_sink(GhDmInbox *self, GhDmInboxWelcomeFunc func, gp
 typedef gboolean (*GhDmInboxReactionFunc)(gpointer data, const GhNip17Message *message,
                                          const gchar *relay_url, GError **error);
 void gh_dm_inbox_set_reaction_sink(GhDmInbox *self, GhDmInboxReactionFunc func, gpointer data);
-/* Optional worker path on the same binding. FALSE selects the legacy sink;
- * TRUE takes done and must consume or copy message before returning. */
-typedef gboolean (*GhDmInboxReactionSubmit)(gpointer data, const GhNip17Message *message,
-                                           gboolean (*can_publish)(gpointer),
-                                           GhDmInboxWriteDone done, gpointer done_data);
-void gh_dm_inbox_set_reaction_submit(GhDmInbox *self, GhDmInboxReactionSubmit submit);
+void gh_dm_inbox_set_reaction_submit(GhDmInbox *self, GhDmInboxSubmit submit);
 
 /* 1 (the default) to GH_DM_INBOX_MAX_IN_FLIGHT; applies to the next unwrap. */
 void gh_dm_inbox_set_max_in_flight(GhDmInbox *self, guint max_in_flight);

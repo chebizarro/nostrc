@@ -346,6 +346,17 @@ app_store_key(const App *app, guint8 key[GH_STORE_KEY_SIZE])
 }
 
 static G_GNUC_UNUSED void
+app_enable_store_worker(App *app)
+{
+  guint8 key[GH_STORE_KEY_SIZE];
+  app_store_key(app, key);
+  g_autoptr(GBytes) bytes = g_bytes_new(key, sizeof key);
+  g_autoptr(GError) error = NULL;
+  g_assert_true(gh_store_enable_worker(app->store, bytes, &error));
+  g_assert_no_error(error);
+}
+
+static G_GNUC_UNUSED void
 on_invite(GhMlsService *service, const gchar *wrapper_id, gpointer data)
 {
   (void)service;

@@ -688,6 +688,7 @@ test_dm_shape(void)
   const guint keys[] = { ALICE, BOB };
   world_up(&w, keys, G_N_ELEMENTS(keys));
   App *alice = &w.apps[ALICE], *bob = &w.apps[BOB];
+  app_enable_store_worker(bob);
   wait_published(&w, keys, G_N_ELEMENTS(keys));
 
   /* ---- DM shape detection ------------------------------------------------

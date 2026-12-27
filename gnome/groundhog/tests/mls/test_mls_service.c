@@ -1775,8 +1775,58 @@ req_sinces(WireRelay *relay)
   return out;
 }
 
+typedef struct {
+  App *app;
+  GThread *owner;
+  GMutex lock;
+  GCond cond;
+  gint entered;
+  gboolean released, complete;
+} WelcomeBarrier;
+
+static gboolean
+hold_welcome_worker(GhStore *store, gpointer data, GError **error)
+{
+  (void)error;
+  WelcomeBarrier *barrier = data;
+  g_assert_true(g_thread_self() != barrier->owner);
+  g_assert_cmpuint(gh_store_get_transaction_depth(store), ==, 0);
+  g_mutex_lock(&barrier->lock);
+  g_atomic_int_set(&barrier->entered, TRUE);
+  g_main_context_wakeup(NULL);
+  while (!barrier->released)
+    g_cond_wait(&barrier->cond, &barrier->lock);
+  g_mutex_unlock(&barrier->lock);
+  return TRUE;
+}
+
+static void
+welcome_barrier_done(gpointer data, const GError *error)
+{
+  WelcomeBarrier *barrier = data;
+  g_assert_no_error(error);
+  g_assert_true(g_thread_self() == barrier->owner);
+  barrier->complete = TRUE;
+}
+
+static gboolean
+welcome_barrier_entered(gpointer data)
+{
+  return g_atomic_int_get(&((WelcomeBarrier *)data)->entered);
+}
+
+static gboolean
+inbox_awaits_welcome_commit(gpointer data)
+{
+  WelcomeBarrier *barrier = data;
+  GhDmInboxCounters counters;
+  gh_dm_inbox_get_counters(barrier->app->inbox, &counters);
+  return counters.pending > 0 && counters.in_flight == 0;
+}
+
 /* M3: a joined group is read from its Welcome's time (not from a fixed
- * window before the accept). */
+ * window before the accept). Hold Bob's writer queue to distinguish pending
+ * delivery from a committed invitation on the real wrapped Welcome path. */
 static void
 test_join_reads_from_welcome(void)
 {
@@ -1786,9 +1836,26 @@ test_join_reads_from_welcome(void)
   App *alice = &w.apps[ALICE], *bob = &w.apps[BOB];
   wait_key_packages(&w, keys, G_N_ELEMENTS(keys));
   accept_contact(alice, BOB);
+  app_enable_store_worker(bob);
+  WelcomeBarrier barrier = { .app = bob, .owner = g_thread_self() };
+  g_mutex_init(&barrier.lock);
+  g_cond_init(&barrier.cond);
+  gh_store_submit_read(bob->store, hold_welcome_worker, welcome_barrier_done, &barrier, NULL);
+  spin_until(welcome_barrier_entered, &barrier, "the Welcome worker barrier");
   gint64 before = g_get_real_time() / G_USEC_PER_SEC;
   create_group(alice, "Since", (const guint[]){ BOB }, 1);
+  spin_until(inbox_awaits_welcome_commit, &barrier, "the queued Welcome");
+  g_assert_cmpuint(bob->invites, ==, 0);
+  g_autoptr(GPtrArray) before_commit = gh_mls_service_list_invites(bob->service, NULL);
+  g_assert_cmpuint(before_commit->len, ==, 0);
+  g_mutex_lock(&barrier.lock);
+  barrier.released = TRUE;
+  g_cond_signal(&barrier.cond);
+  g_mutex_unlock(&barrier.lock);
   join(bob, ALICE);
+  g_assert_true(barrier.complete);
+  g_cond_clear(&barrier.cond);
+  g_mutex_clear(&barrier.lock);
   gint64 after = g_get_real_time() / G_USEC_PER_SEC;
   g_autoptr(GArray) sinces = req_sinces(&w.g);
   g_assert_cmpuint(sinces->len, >=, 2);                        /* Alice's and Bob's */
@@ -5614,6 +5681,7 @@ test_hidden_inviter(void)
   App *alice = &w.apps[ALICE], *bob = &w.apps[BOB];
   accept_contact(alice, BOB);
   social_hide(bob, "p", hex[ALICE]);
+  app_enable_store_worker(bob);
   GhMlsGroup *group = create_group(alice, "No hidden invitation", (const guint[]){ BOB }, 1);
   spin_until(social_welcome_declined, bob, "hidden Welcome processed as declined");
   g_assert_cmpuint(bob->invites, ==, 0);
