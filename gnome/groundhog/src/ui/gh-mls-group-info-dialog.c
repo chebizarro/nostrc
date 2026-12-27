@@ -1261,7 +1261,10 @@ action_leave(GtkWidget *widget, const gchar *action, GVariant *parameter)
     g_auto(GStrv) admins = gh_mls_group_dup_admins(self->group);
     g_auto(GStrv) members = gh_mls_group_dup_members(self->group);
     self->leave_step_down = g_strv_length(members) > 1;
-    if (self->leave_step_down) {
+    if (!self->leave_step_down) {
+      adw_alert_dialog_set_body(dialog,
+        _("There’s no other member to appoint as admin. This group will stop on this device only."));
+    } else {
       adw_alert_dialog_set_response_label(dialog, "leave-confirm", _("_Step Down and Leave"));
       adw_alert_dialog_set_body(dialog,
         _("Your admin role will be removed before the group receives your request to leave."));

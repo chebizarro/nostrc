@@ -462,7 +462,8 @@ typedef enum {
                                         * picture, W25) */
   GH_MLS_SERVICE_ERROR_SERVERS_CHANGED /* the group's media servers are no longer the ones
                                         * the admin confirmed: confirm again (W25 re-review
-                                        * R4) */
+                                        * R4) */,
+  GH_MLS_SERVICE_ERROR_LEAVE_AFTER_STEP_DOWN /* metadata merged, leave request not started */
 } GhMlsServiceError;
 
 /* Whether settings asks for every member's account proof: the key

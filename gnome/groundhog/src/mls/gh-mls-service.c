@@ -3986,7 +3986,7 @@ typedef struct {
   gint expected;              /* create: the format the user was shown (-1: any) */
   MarmotGroupBlossomImage image; /* picture: the new 0x8002 state (present FALSE: clear) */
   gboolean clear_avatar_url;  /* picture: clear 0x8007 instead */
-  guint64 step_down_epoch;    /* do not overwrite a changed admin roster */
+  guint64 step_down_revision; /* do not overwrite a changed admin roster */
   guint rate_retries;         /* stagings libmarmot refused with MARMOT_ERR_EVENT_RATE */
   guint lookups;              /* in flight */
   GError *error;              /* the first lookup failure */
@@ -4470,7 +4470,7 @@ stage_change(GTask *task, GhMlsGroup *group, GhMlsCommitProducer producer, gpoin
     return;
   }
   Op *op = g_task_get_task_data(task);
-  if (op->kind == OP_STEP_DOWN && group->epoch != op->step_down_epoch) {
+  if (op->kind == OP_STEP_DOWN && group->order_revision != op->step_down_revision) {
     g_task_return_new_error(task, GH_MLS_SERVICE_ERROR, GH_MLS_SERVICE_ERROR_SUPERSEDED,
                             "Another member changed the group first");
     g_object_unref(task);
@@ -7642,21 +7642,23 @@ step_down_done(GObject *source, GAsyncResult *result, gpointer data)
     g_task_return_error(task, g_steal_pointer(&error));
     return;
   }
-  if (op_return_if_stopped(task))
+  if (self->disposed || self->generation != op->generation) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "The account changed");
     return;
+  }
 
   /* Never fall back to leaving locally after the admin change. The group
    * may have changed again before this callback runs. */
   GhMlsLeave kind = gh_mls_service_leave_kind(self, op->group);
-  if (kind != GH_MLS_LEAVE_EVERYONE && kind != GH_MLS_LEAVE_ADMINS) {
-    g_task_return_new_error(task, GH_MLS_SERVICE_ERROR, GH_MLS_SERVICE_ERROR_REFUSED,
-                            "The admin role changed, but a group leave is not available");
+  if (self->online && self->run == op->run &&
+      (kind == GH_MLS_LEAVE_EVERYONE || kind == GH_MLS_LEAVE_ADMINS) &&
+      gh_mls_service_leave(self, op->group, &error)) {
+    g_task_return_boolean(task, TRUE);
     return;
   }
-  if (!gh_mls_service_leave(self, op->group, &error))
-    g_task_return_error(task, g_steal_pointer(&error));
-  else
-    g_task_return_boolean(task, TRUE);
+  g_task_return_new_error(task, GH_MLS_SERVICE_ERROR, GH_MLS_SERVICE_ERROR_LEAVE_AFTER_STEP_DOWN,
+                          "Could not request leave after changing admins: %s",
+                          error ? error->message : "the group leave is no longer available");
 }
 
 void
@@ -7712,7 +7714,7 @@ gh_mls_service_step_down_and_leave_async(GhMlsService *self, GhMlsGroup *group,
   GTask *commit = op_task(self, OP_STEP_DOWN, group, NULL, step_down_done, task,
                          gh_mls_service_change_finish);
   Op *op = g_task_get_task_data(commit);
-  op->step_down_epoch = group->epoch;
+  op->step_down_revision = group->order_revision;
   op->keys = g_steal_pointer(&keys);
   stage_change(commit, group, produce_metadata, op);
 }
