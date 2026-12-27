@@ -73,6 +73,8 @@ typedef struct {
 struct _GhStore {
   struct sqlite3 *db;
   StoreWorker *worker;
+  gboolean worker_connection;
+  gboolean worker_checkpoint;
   sqlite3_stmt *statements[ST_COUNT]; /* idle statements owned by this connection */
   gchar *account_pubkey;
   gchar *store_id;
@@ -2052,15 +2054,17 @@ run_work(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
       gboolean ok = work->run(store, work->data, &error);
       gh_store_set_expiry_notify(store, NULL, NULL, NULL);
       g_assert_cmpuint(store->depth, ==, 1);
-      if (ok)
-        gh_store_commit(store, &error);
-      else {
+      if (ok) {
+        if (gh_store_commit(store, &error) && store->worker_checkpoint)
+          (void)gh_store_checkpoint(store, NULL);
+      } else {
         gh_store_rollback(store);
         if (!error)
           g_set_error_literal(&error, GH_STORE_ERROR, GH_STORE_ERROR_FAILED,
                               "The store operation failed");
       }
     }
+    store->worker_checkpoint = FALSE;
   }
   g_mutex_unlock(&worker->lock);
   gh_store_thread_release_crypto();
@@ -2121,6 +2125,7 @@ gh_store_enable_worker(GhStore *store, GBytes *key, GError **error)
   StoreWorker *worker = g_new0(StoreWorker, 1);
   g_atomic_ref_count_init(&worker->refs);
   g_mutex_init(&worker->lock);
+  connection->worker_connection = TRUE;
   worker->connection = connection;
   worker->default_timer = (gint)store->default_disappearing;
   worker->owner = store;
@@ -5103,9 +5108,11 @@ gh_store_delete_message(GhStore *store, GhStoreBackend backend, const gchar *bac
     return FALSE;
   if (out_deleted)
     *out_deleted = TRUE;
-  /* The deleted content leaves the WAL now, not at the next purge. */
+  /* A nested worker deletion checkpoints after the enclosing commit. */
   if (store->depth == 0 && !store->ephemeral)
     (void) sqlite3_wal_checkpoint_v2(store->db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+  else if (store->worker_connection)
+    store->worker_checkpoint = TRUE;
   return TRUE;
 
 fail:

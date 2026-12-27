@@ -242,25 +242,12 @@ gh_reaction_store_publish_committed(GhReactionStore *self, GhReaction *reaction)
   return TRUE;
 }
 
-gboolean
-gh_reaction_store_remove(GhReactionStore *self, const gchar *reaction_rumor_id,
-                         GError **error)
+static gboolean
+remove_published(GhReactionStore *self, const gchar *reaction_rumor_id)
 {
-  g_return_val_if_fail(GH_IS_REACTION_STORE(self), FALSE);
-  g_return_val_if_fail(reaction_rumor_id != NULL, FALSE);
-
-  gchar *target = g_strdup(g_hash_table_lookup(self->reaction_to_target, reaction_rumor_id));
+  g_autofree gchar *target = g_strdup(g_hash_table_lookup(self->reaction_to_target, reaction_rumor_id));
   if (!target)
     return FALSE;
-
-  /* Persist removal. */
-  if (self->delegate && self->delegate->remove) {
-    if (!self->delegate->remove(self->delegate_data, reaction_rumor_id, error)) {
-      g_free(target);
-      return FALSE;
-    }
-  }
-
   GhReactionSummary *summary = g_hash_table_lookup(self->summaries, target);
   if (summary)
     gh_reaction_summary_remove(summary, reaction_rumor_id);
@@ -269,8 +256,28 @@ gh_reaction_store_remove(GhReactionStore *self, const gchar *reaction_rumor_id,
   g_hash_table_remove(self->reaction_to_room, reaction_rumor_id);
 
   g_signal_emit(self, signals[SIGNAL_REACTION_CHANGED], 0, target);
-  g_free(target);
   return TRUE;
+}
+
+gboolean
+gh_reaction_store_remove(GhReactionStore *self, const gchar *rid, GError **error)
+{
+  g_return_val_if_fail(GH_IS_REACTION_STORE(self) && rid, FALSE);
+  if (!g_hash_table_contains(self->reaction_to_target, rid))
+    return FALSE;
+  if (self->delegate && self->delegate->remove &&
+      !self->delegate->remove(self->delegate_data, rid, error))
+    return FALSE;
+  return remove_published(self, rid);
+}
+
+void
+gh_reaction_store_publish_deletion(GhReactionStore *self, const gchar *rid,
+                                   const gchar *sender, const gchar *room)
+{
+  if (g_strcmp0(g_hash_table_lookup(self->reaction_to_sender, rid), sender) == 0 &&
+      g_strcmp0(g_hash_table_lookup(self->reaction_to_room, rid), room) == 0)
+    remove_published(self, rid);
 }
 
 gboolean
@@ -282,13 +289,7 @@ gh_reaction_store_delete_event(GhReactionStore *self, const gchar *rid,
   if (self->delegate && self->delegate->delete_event &&
       !self->delegate->delete_event(self->delegate_data, rid, sender, room, error))
     return FALSE;
-  if (g_strcmp0(g_hash_table_lookup(self->reaction_to_sender, rid), sender) == 0 &&
-      g_strcmp0(g_hash_table_lookup(self->reaction_to_room, rid), room) == 0) {
-    /* The delegate already deleted the durable row. */
-    gh_reaction_store_suspend_delegate(self);
-    gh_reaction_store_remove(self, rid, NULL);
-    gh_reaction_store_resume_delegate(self);
-  }
+  gh_reaction_store_publish_deletion(self, rid, sender, room);
   return TRUE;
 }
 

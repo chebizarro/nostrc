@@ -153,6 +153,13 @@ gboolean gh_store_conversations_delete_message(GhStoreConversations *self,
                                                const gchar *sender_pubkey,
                                                gboolean *out_deleted, GError **error);
 
+/* Worker-side title update in the same transaction as NIP-09 deletions. */
+gboolean gh_store_conversations_retitle_after_deletions(GhStore *store, const gchar *room_id,
+                                                         GError **error);
+/* Reconcile already-committed deletions with the owner-context model. */
+void gh_store_conversations_publish_deletions(GhStoreConversations *self, const gchar *room_id,
+                                              GPtrArray *deleted);
+
 /* ---- Pins and timer changes (charter §7.4, §7.5, §3.7; W18) -------------------
  * Local only: kept in the conversations row (PD-11), never published (P8). */
 

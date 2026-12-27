@@ -86,6 +86,8 @@ GhReactionSummary *gh_reaction_store_lookup(GhReactionStore *self,
  * statements. */
 /* Owner-context publication of an already committed reaction, no delegate call. */
 gboolean gh_reaction_store_publish_committed(GhReactionStore *self, GhReaction *reaction);
+void gh_reaction_store_publish_deletion(GhReactionStore *self, const gchar *id,
+                                        const gchar *sender, const gchar *room);
 void gh_reaction_store_suspend_delegate(GhReactionStore *self);
 void gh_reaction_store_resume_delegate(GhReactionStore *self);
 

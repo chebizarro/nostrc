@@ -26,6 +26,10 @@ GhStoreReactions *gh_store_reactions_new(GhStore *store);
 /* Write a reaction verdict and its wrap inside the caller's transaction. */
 gboolean gh_store_reactions_write_wrap(GhStore *store, GhReaction *reaction, const gchar *wrap_id,
                                         gboolean *publish, GError **error);
+/* Record an authorized tombstone and remove the sender's matching reaction
+ * inside the caller's transaction. */
+gboolean gh_store_reactions_persist_deletion(GhStore *store, const gchar *id, const gchar *sender,
+                                             const gchar *room, GError **error);
 /* FALSE with no error means no visible matching durable reaction. */
 gboolean gh_store_reactions_publishable(GhStore *store, GhReaction *reaction, GError **error);
 

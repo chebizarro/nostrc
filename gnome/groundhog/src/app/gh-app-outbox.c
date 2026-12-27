@@ -56,6 +56,7 @@ struct _GhAppOutbox {
   GhReactionStore *reactions;             /* in-memory model, or NULL */
   GhStoreReactions *store_reactions;      /* persistence delegate, or NULL */
   GhStore *reaction_store;                /* borrowed until unbind_reactions */
+  GhStoreConversations *stored;            /* bound NIP-17 deletion projection */
   GObject *reactions_outbox;              /* the outbox it was made beside (weak) */
   GhAppOutboxDeleteFunc delete_func;      /* received NIP-09 requests for messages */
   gpointer delete_data;
@@ -152,6 +153,7 @@ gh_app_outbox_free(GhAppOutbox *self)
   g_clear_object(&self->account_relays);
   g_clear_object(&self->accounts);
   g_clear_object(&self->settings);
+  g_clear_object(&self->stored);
   g_free(self);
 }
 
@@ -433,19 +435,116 @@ reaction_write_free(gpointer data)
   g_free(write);
 }
 
+typedef struct {
+  GWeakRef outbox, reactions;
+  GhStoreConversations *stored;
+  gchar *room, *sender, *wrap_id;
+  GPtrArray *ids, *deleted;
+  gboolean (*can_publish)(gpointer);
+  GhDmInboxWriteDone done;
+  gpointer data;
+} DeletionWrite;
+
+static gboolean
+write_deletion(GhStore *store, gpointer data, GError **error)
+{
+  DeletionWrite *write = data;
+  for (guint i = 0; i < write->ids->len; i++) {
+    const gchar *id = write->ids->pdata[i];
+    gboolean deleted = FALSE;
+    if (!gh_store_reactions_persist_deletion(store, id, write->sender, write->room, error) ||
+        !gh_store_delete_message(store, GH_STORE_BACKEND_NIP17, write->room, id,
+                                 write->sender, &deleted, error))
+      return FALSE;
+    if (deleted)
+      g_ptr_array_add(write->deleted, (gpointer)id);
+  }
+  return (!write->deleted->len || gh_store_conversations_retitle_after_deletions(store, write->room, error)) &&
+    gh_store_seen_add(store, GH_STORE_SEEN_WRAP, write->wrap_id, error);
+}
+
+static void
+deletion_write_done(gpointer data, const GError *error)
+{
+  DeletionWrite *write = data;
+  if (!error && write->can_publish(write->data)) {
+    g_autoptr(GhReactionStore) reactions = g_weak_ref_get(&write->reactions);
+    for (guint i = 0; reactions && i < write->ids->len && write->can_publish(write->data); i++)
+      gh_reaction_store_publish_deletion(reactions, write->ids->pdata[i], write->sender, write->room);
+    if (write->deleted->len && write->can_publish(write->data)) {
+      gh_store_conversations_publish_deletions(write->stored, write->room, write->deleted);
+      g_autoptr(GObject) outbox = g_weak_ref_get(&write->outbox);
+      if (outbox && write->can_publish(write->data))
+        gh_outbox_prune(GH_OUTBOX(outbox));
+    }
+  }
+  write->done(error, write->data);
+}
+
+static void
+deletion_write_free(gpointer data)
+{
+  DeletionWrite *write = data;
+  g_weak_ref_clear(&write->outbox);
+  g_weak_ref_clear(&write->reactions);
+  g_object_unref(write->stored);
+  g_free(write->room);
+  g_free(write->sender);
+  g_free(write->wrap_id);
+  g_ptr_array_unref(write->ids);
+  g_ptr_array_unref(write->deleted);
+  g_free(write);
+}
+
+static void
+submit_deletion(GhAppOutbox *self, const GhNip17Message *message, NostrEvent *event,
+                gboolean (*can_publish)(gpointer), GhDmInboxWriteDone done, gpointer data)
+{
+  DeletionWrite *write = g_new0(DeletionWrite, 1);
+  g_weak_ref_init(&write->outbox, self->reactions_outbox);
+  g_weak_ref_init(&write->reactions, self->reactions);
+  write->stored = g_object_ref(self->stored);
+  write->room = nip17_reaction_room(message);
+  write->sender = g_strdup(message->sender_pubkey);
+  write->wrap_id = g_strdup(message->wrap_id);
+  write->ids = g_ptr_array_new_with_free_func(g_free);
+  write->deleted = g_ptr_array_new();
+  write->can_publish = can_publish;
+  write->done = done;
+  write->data = data;
+  const NostrTags *tags = nostr_event_get_tags(event);
+  g_autoptr(GHashTable) seen = g_hash_table_new(g_str_hash, g_str_equal);
+  for (size_t i = 0; tags && i < nostr_tags_size(tags); i++) {
+    NostrTag *tag = nostr_tags_get(tags, i);
+    const gchar *id = tag && !g_strcmp0(nostr_tag_get_key(tag), "e") ? nostr_tag_get_value(tag) : NULL;
+    if (id && strlen(id) == 64 && strspn(id, "0123456789abcdef") == 64 &&
+        !g_hash_table_contains(seen, id)) {
+      g_hash_table_add(seen, (gpointer)id);
+      g_ptr_array_add(write->ids, g_strdup(id));
+    }
+  }
+  gh_store_submit_metadata(self->reaction_store, write_deletion, deletion_write_done,
+                           write, deletion_write_free);
+}
+
 static gboolean
 nip17_reaction_submit(gpointer data, const GhNip17Message *message,
                      gboolean (*can_publish)(gpointer),
                      GhDmInboxWriteDone done, gpointer done_data)
 {
   GhAppOutbox *self = data;
-  if (message->kind != 7 || !self->reactions || !gh_store_has_worker(self->reaction_store))
+  if (!self->reactions || !gh_store_has_worker(self->reaction_store) ||
+      (message->kind != 7 && !(message->kind == 5 && self->stored && message->sender_pubkey)))
     return FALSE;
   g_autoptr(GError) error = NULL;
   g_autoptr(GhReaction) reaction = NULL;
   NostrEvent *inner = nostr_event_new();
   if (nostr_event_deserialize_unsigned(inner, message->rumor_json, NULL) != NOSTR_EVENT_VALIDATION_OK) {
     g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Reaction rumor JSON invalid");
+  } else if (message->kind == 5) {
+    submit_deletion(self, message, inner, can_publish, done, done_data);
+    nostr_event_free(inner);
+    return TRUE;
   } else {
     g_autofree gchar *room_id = nip17_reaction_room(message);
     reaction = nip17_new_reaction(inner, message, room_id, &error);
@@ -516,6 +615,7 @@ unbind_reactions(gpointer data, GObject *outbox)
     g_clear_object(&self->store_reactions);
   }
   g_clear_object(&self->reactions);
+  g_clear_object(&self->stored);
   self->reaction_store = NULL;
 }
 
@@ -682,6 +782,13 @@ gh_app_outbox_honour_deletion(GhStoreConversations *stored, GObject *outbox,
   if (out_deleted)
     *out_deleted = deleted;
   return TRUE;
+}
+
+void
+gh_app_outbox_set_stored_conversations(GhAppOutbox *self, GhStoreConversations *stored)
+{
+  g_return_if_fail(self != NULL);
+  g_set_object(&self->stored, stored);
 }
 
 void

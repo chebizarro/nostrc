@@ -883,6 +883,9 @@ create_account_outbox(GhStore *store, gpointer data, GError **error)
   GhAppServices *self = data;
   guint64 generation = gh_account_controller_get_generation(self->accounts);
   GObject *outbox = gh_app_outbox_create(store, self->outbox, error);
+  if (outbox)
+    gh_app_outbox_set_stored_conversations(self->outbox,
+      gh_account_store_get_conversations(self->account_store));
   apply_agent_activity_mode(self, outbox, generation);
   return outbox;
 }

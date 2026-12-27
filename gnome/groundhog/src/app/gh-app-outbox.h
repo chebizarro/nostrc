@@ -95,6 +95,8 @@ void gh_app_outbox_set_delete_func(GhAppOutbox *self, GhAppOutboxDeleteFunc func
  * entry with it, seen keys kept) and the model, and the outbox lets go of
  * an entry it was still sending. */
 typedef struct _GhStoreConversations GhStoreConversations;
+/* Bind the durable NIP-17 deletion projection to this just-created outbox. */
+void gh_app_outbox_set_stored_conversations(GhAppOutbox *self, GhStoreConversations *stored);
 gboolean gh_app_outbox_delete_message(GhStoreConversations *stored, GObject *outbox,
                                       GhConversation *conversation, GhMessage *message,
                                       gboolean for_everyone, GError **error);

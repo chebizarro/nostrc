@@ -374,8 +374,10 @@ make_outbox(GhStore *store, gpointer data, GError **error)
 {
   Fixture *f = data;
   GObject *outbox = gh_app_outbox_create(store, f->sender, error);
-  if (outbox)
+  if (outbox) {
+    gh_app_outbox_set_stored_conversations(f->sender, gh_account_store_get_conversations(f->store));
     g_object_weak_ref(outbox, on_outbox_gone, f);
+  }
   return outbox;
 }
 
@@ -1904,6 +1906,76 @@ test_inbox_worker_reaction(gconstpointer data)
     g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox), ==, baseline);
   else
     gh_test_spin_until(inbox_checkpoint_committed, &f);
+  g_cond_clear(&barrier.cond);
+  g_mutex_clear(&barrier.mutex);
+  fixture_down(&f);
+}
+
+static gchar *
+craft_deletion(guint actor, const gchar *target)
+{
+  gint64 at = g_get_real_time() / G_USEC_PER_SEC - 15;
+  NostrEvent *rumor = nostr_event_new();
+  nostr_event_set_kind(rumor, 5);
+  nostr_event_set_created_at(rumor, at);
+  nostr_event_set_pubkey(rumor, hex[actor]);
+  nostr_event_set_content(rumor, "");
+  nostr_event_set_tags(rumor, nostr_tags_new(2, nostr_tag_new("p", hex[actor == 1 ? 2 : 1], NULL),
+                                             nostr_tag_new("e", target, NULL)));
+  rumor->id = nostr_event_get_id(rumor);
+  g_autofree gchar *wire = nostr_event_serialize_compact(rumor);
+  nostr_event_free(rumor);
+  return wrap_rumor(actor, 2, at, wire);
+}
+
+static void
+test_inbox_worker_deletion(void)
+{
+  Fixture f = { .with_outbox = TRUE };
+  fixture_up(&f, 2);
+  stack_up(&f);
+  gh_app_outbox_set_inbox(f.sender, G_OBJECT(f.inbox));
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  publish_inbox_list(&f, 2);
+  receive_message(&f, "a deletion target");
+  Req *req = open_req(&f.rec, INBOX_A);
+  g_assert_nonnull(req);
+  g_autofree gchar *room_id = room_of(1, 2);
+  GhConversation *room = gh_conversation_store_lookup(f.model, room_id);
+  g_autoptr(GhMessage) message = g_list_model_get_item(G_LIST_MODEL(room), 0);
+  const gchar *target = gh_message_get_rumor_id(message);
+  g_autofree gchar *wrong_sender = craft_deletion(2, target);
+  g_autofree gchar *wrong_id = wrap_id_of(wrong_sender);
+  gh_relay_scope_event(req->scope, INBOX_A, wrong_sender);
+  gh_test_spin_until(inbox_idle, f.inbox);
+  g_assert_true(store_seen(&f, GH_STORE_SEEN_WRAP, wrong_id));
+  g_assert_true(gh_conversation_store_has_message(f.model, target));
+
+  g_autofree gchar *wrap = craft_deletion(1, target);
+  g_autofree gchar *id = wrap_id_of(wrap);
+  f.signer.hold = TRUE;
+  ReactionWriteWait wait = { &f, f.signer.calls + 2 };
+  gh_relay_scope_event(req->scope, INBOX_A, wrap);
+  gh_relay_scope_eose(req->scope, INBOX_A);
+  gh_test_spin_until(inbox_waiting_on_signer, &f);
+  AdmissionBarrier barrier = { .owner = g_thread_self() };
+  g_mutex_init(&barrier.mutex);
+  g_cond_init(&barrier.cond);
+  gh_store_submit(gh_account_store_get_store(f.store), hold_admission_worker,
+                  admission_barrier_done, &barrier, NULL);
+  gh_test_spin_until(admission_barrier_entered, &barrier);
+  f.signer.hold = FALSE;
+  gh_test_signer_release_all(&f.signer);
+  gh_test_spin_until(waiting_for_reaction_write, &wait);
+  g_assert_false(store_seen(&f, GH_STORE_SEEN_WRAP, id));
+  g_assert_true(gh_conversation_store_has_message(f.model, target));
+  g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox), ==, 0);
+  release_on_store_close(NULL, &barrier);
+  gh_test_spin_until(inbox_live_and_settled, f.inbox);
+  g_assert_true(barrier.completed);
+  g_assert_true(store_seen(&f, GH_STORE_SEEN_WRAP, id));
+  g_assert_false(gh_conversation_store_has_message(f.model, target));
+  gh_test_spin_until(inbox_checkpoint_committed, &f);
   g_cond_clear(&barrier.cond);
   g_mutex_clear(&barrier.mutex);
   fixture_down(&f);
@@ -3544,6 +3616,7 @@ main(int argc, char **argv)
                        test_inbox_worker_reaction);
   g_test_add_data_func("/groundhog/account-store/worker-reaction-rebind", GINT_TO_POINTER(TRUE),
                        test_inbox_worker_reaction);
+  g_test_add_func("/groundhog/account-store/worker-deletion", test_inbox_worker_deletion);
   g_test_add_func("/groundhog/account-store/ephemeral-restart-refetches",
                   test_ephemeral_restart_refetches);
   g_test_add_func("/groundhog/account-store/kc2-locked", test_kc2_locked);

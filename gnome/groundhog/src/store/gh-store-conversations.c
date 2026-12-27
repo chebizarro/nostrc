@@ -1455,10 +1455,8 @@ gh_store_conversations_is_blocked(GhStoreConversations *self, const gchar *room_
  * after a purge it is the newest remaining message's subject, or none, so a
  * purged message's subject does not outlive it. */
 static gboolean
-refresh_title(GhStoreConversations *self, gint64 conversation_id, gboolean *out_changed,
-              GError **error)
+refresh_title(GhStore *store, gint64 conversation_id, gboolean *out_changed, GError **error)
 {
-  GhStore *store = self->store;
   g_autofree gchar *title = NULL;
   sqlite3_stmt *stmt = prepare(store,
     "SELECT raw_json FROM messages WHERE conversation_id = ?1 AND social_hidden = 0 AND "
@@ -1472,7 +1470,7 @@ refresh_title(GhStoreConversations *self, gint64 conversation_id, gboolean *out_
       goto fail;
     if (!has_row)
       break;
-    g_autoptr(GhMessage) message = gh_message_new_from_rumor(self->account,
+    g_autoptr(GhMessage) message = gh_message_new_from_rumor(gh_store_get_account_pubkey(store),
       (const gchar *)sqlite3_column_text(stmt, 0), NULL);
     if (message && gh_message_get_subject(message))
       title = bounded_title(gh_message_get_subject(message));
@@ -1676,7 +1674,7 @@ gh_store_conversations_purge(GhStoreConversations *self, gint64 retention_cutoff
       gboolean found = FALSE;
       gint64 id = 0;
       ok = lookup_room(store, g_ptr_array_index(rooms, i), &found, &id, &sync_error) &&
-           (!found || refresh_title(self, id, &renamed, &sync_error));
+           (!found || refresh_title(store, id, &renamed, &sync_error));
     }
     if (!ok)
       gh_store_rollback(store);
@@ -1712,6 +1710,34 @@ gh_store_conversations_purge(GhStoreConversations *self, gint64 retention_cutoff
 /* ---- Delete for Me (groundhog/bubble-menu) ----------------------------------------------- */
 
 gboolean
+gh_store_conversations_retitle_after_deletions(GhStore *store, const gchar *room_id, GError **error)
+{
+  gboolean found = FALSE, renamed = FALSE;
+  gint64 id = 0;
+  return lookup_room(store, room_id, &found, &id, error) &&
+    (!found || refresh_title(store, id, &renamed, error));
+}
+
+void
+gh_store_conversations_publish_deletions(GhStoreConversations *self, const gchar *room_id,
+                                         GPtrArray *deleted)
+{
+  g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
+  if (deleted->len == 0 || !model || !self->store)
+    return;
+  for (guint i = 0; i < deleted->len; i++) {
+    if (!self->store || g_strcmp0(gh_conversation_store_get_account(model), self->account) != 0)
+      return;
+    gh_conversation_store_remove_room_message(model, room_id, deleted->pdata[i]);
+  }
+  g_autoptr(GError) error = NULL;
+  if (self->store && g_strcmp0(gh_conversation_store_get_account(model), self->account) == 0 &&
+      !refresh_room(self, model, room_id, &error))
+    g_warning("Groundhog could not update a conversation after deleting a message: %s",
+              error->message);
+}
+
+gboolean
 gh_store_conversations_delete_message(GhStoreConversations *self, const gchar *room_id,
                                       const gchar *rumor_id, const gchar *sender_pubkey,
                                       gboolean *out_deleted, GError **error)
@@ -1743,7 +1769,7 @@ gh_store_conversations_delete_message(GhStoreConversations *self, const gchar *r
     gboolean found = FALSE;
     gint64 id = 0;
     if (!lookup_room(store, room_id, &found, &id, &sync_error) ||
-        (found && !refresh_title(self, id, &renamed, &sync_error)))
+        (found && !refresh_title(store, id, &renamed, &sync_error)))
       gh_store_rollback(store);
     else if (!gh_store_commit(store, &sync_error))
       renamed = FALSE;

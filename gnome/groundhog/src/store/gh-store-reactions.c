@@ -194,22 +194,17 @@ persist_reaction(GhStore *store, GhReaction *reaction, GError **error)
   return delete_pending(db, gh_reaction_get_reaction_rumor_id(reaction), error);
 }
 
-static gboolean
-delegate_delete_event_inner(gpointer data, const gchar *rid, const gchar *sender,
-                            const gchar *room, GError **error)
+gboolean
+gh_store_reactions_persist_deletion(GhStore *store, const gchar *rid, const gchar *sender,
+                                     const gchar *room, GError **error)
 {
-  GhStoreReactions *self = data;
-  sqlite3 *db = self->closed ? NULL : gh_store_get_db(self->store);
-  if (!db) {
-    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CLOSED, "Reaction store closed");
-    return FALSE;
-  }
+  sqlite3 *db = gh_store_get_db(store);
   gboolean known = FALSE;
   if (!lookup_room(db, room, &known, error))
     return FALSE;
   if (!known)
     return TRUE;
-  if (!gh_store_prune_deferred(self->store, error))
+  if (!gh_store_prune_deferred(store, error))
     return FALSE;
   sqlite3_stmt *stmt = NULL;
   int rc = sqlite3_prepare_v2(db,
@@ -250,7 +245,7 @@ delegate_delete_event_inner(gpointer data, const gchar *rid, const gchar *sender
   rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
   return sql_error(db, rc, "remove reaction", error) &&
-         gh_store_prune_deferred(self->store, error);
+         gh_store_prune_deferred(store, error);
 }
 
 gboolean
@@ -321,9 +316,13 @@ delegate_delete_event(gpointer data, const gchar *rid, const gchar *sender,
                       const gchar *room, GError **error)
 {
   GhStoreReactions *self = data;
+  if (self->closed) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CLOSED, "Reaction store closed");
+    return FALSE;
+  }
   if (!gh_store_begin(self->store, error))
     return FALSE;
-  if (!delegate_delete_event_inner(data, rid, sender, room, error)) {
+  if (!gh_store_reactions_persist_deletion(self->store, rid, sender, room, error)) {
     gh_store_rollback(self->store);
     return FALSE;
   }
