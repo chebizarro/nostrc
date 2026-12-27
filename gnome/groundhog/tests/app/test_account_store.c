@@ -1787,6 +1787,46 @@ test_inbox_worker_rejection(void)
   fixture_down(&f);
 }
 
+static void
+test_inbox_worker_activity(void)
+{
+  Fixture f = { 0 };
+  fixture_up(&f, 2);
+  stack_up(&f);
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  publish_inbox_list(&f, 2);
+  Req *req = open_req(&f.rec, INBOX_A);
+  g_assert_nonnull(req);
+  f.signer.hold = TRUE;
+  gint64 at = g_get_real_time() / G_USEC_PER_SEC - 35;
+  g_autofree gchar *root = NULL;
+  g_autofree gchar *wire = activity_wire(1, at, NULL, 40960, FALSE, &root);
+  g_autofree gchar *wrap = wrap_rumor(1, 2, at, wire);
+  gh_relay_scope_event(req->scope, INBOX_A, wrap);
+  gh_relay_scope_eose(req->scope, INBOX_A);
+  gh_test_spin_until(inbox_waiting_on_signer, &f);
+  AdmissionBarrier barrier = { .owner = g_thread_self() };
+  g_mutex_init(&barrier.mutex);
+  g_cond_init(&barrier.cond);
+  gh_store_submit(gh_account_store_get_store(f.store), hold_admission_worker,
+                  admission_barrier_done, &barrier, NULL);
+  gh_test_spin_until(admission_barrier_entered, &barrier);
+  f.signer.hold = FALSE;
+  gh_test_signer_release_all(&f.signer);
+  gh_test_spin_until(inbox_waiting_for_commit, &f);
+  g_assert_false(store_seen(&f, GH_STORE_SEEN_RUMOR, root));
+  g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox), ==, 0);
+  release_on_store_close(NULL, &barrier);
+  gh_test_spin_until(inbox_live_and_settled, f.inbox);
+  g_assert_true(barrier.completed);
+  g_assert_true(store_seen(&f, GH_STORE_SEEN_RUMOR, root));
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(f.model)), ==, 0);
+  gh_test_spin_until(inbox_checkpoint_committed, &f);
+  g_cond_clear(&barrier.cond);
+  g_mutex_clear(&barrier.mutex);
+  fixture_down(&f);
+}
+
 /* The memory-only inbox names its file like the store's directory (§3.2). */
 static void
 test_pseudonymous_names(void)
@@ -3417,6 +3457,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/account-store/worker-seen-carry", test_inbox_worker_seen_carry);
   g_test_add_func("/groundhog/account-store/worker-final-checkpoint", test_inbox_worker_final_checkpoint);
   g_test_add_func("/groundhog/account-store/worker-rejection", test_inbox_worker_rejection);
+  g_test_add_func("/groundhog/account-store/worker-activity", test_inbox_worker_activity);
   g_test_add_func("/groundhog/account-store/ephemeral-restart-refetches",
                   test_ephemeral_restart_refetches);
   g_test_add_func("/groundhog/account-store/kc2-locked", test_kc2_locked);

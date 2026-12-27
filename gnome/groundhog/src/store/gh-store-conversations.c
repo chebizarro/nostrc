@@ -688,25 +688,91 @@ delegate_reload(gpointer data, GhConversationStore *model, GError **error)
 }
 
 static gboolean
-activity_admit(gpointer data, const GhAgentActivityEvent *event, const gchar *wrap,
-               gboolean *changed, gboolean *inserted, GError **error)
+activity_policy(GhStoreConversations *self, const GhAgentActivityEvent *event,
+                GhMessageDisposition *policy, GError **error)
 {
-  GhStoreConversations *self = data;
+  return check_open(self, error) && check_room(self, event->room_key, error) &&
+    gh_message_policy_classify_event(self->policy, self->account, event->author,
+      event->room_key, event->event_id, event->raw_json, NULL, policy, error);
+}
+
+static gboolean
+persist_activity(GhStore *store, const GhAgentActivityEvent *event, const gchar *wrap,
+                 GhMessageDisposition policy, gboolean *changed, gboolean *inserted, GError **error)
+{
   gboolean blocked;
-  GhMessageDisposition policy;
-  if (!gh_store_conversations_is_blocked(self, event->room_key, &blocked, error) ||
-      !gh_message_policy_classify_event(self->policy, self->account, event->author,
-        event->room_key, event->event_id, event->raw_json, NULL, &policy, error))
+  if (!room_blocked(store, event->room_key, &blocked, error))
     return FALSE;
   GhStoreDisposition disposition = blocked || policy == GH_MESSAGE_DROP ? GH_STORE_DISPOSITION_DROP :
     policy == GH_MESSAGE_HIDE_RETAIN ? GH_STORE_DISPOSITION_RETAIN_HIDDEN : GH_STORE_DISPOSITION_VISIBLE;
   GhStoreAgentActivityResult result;
-  if (!gh_store_agent_activity_admit(self->store, event, wrap, disposition, &result, error))
+  if (!gh_store_agent_activity_admit(store, event, wrap, disposition, &result, error))
     return FALSE;
   *changed = result != GH_STORE_AGENT_ACTIVITY_DUPLICATE;
   *inserted = result == GH_STORE_AGENT_ACTIVITY_NEW;
   if (*changed && event->expires_at.present && disposition != GH_STORE_DISPOSITION_DROP)
-    gh_store_note_committed_expiry(self->store, event->expires_at.value);
+    gh_store_note_committed_expiry(store, event->expires_at.value);
+  return TRUE;
+}
+
+static gboolean
+activity_admit(gpointer data, const GhAgentActivityEvent *event, const gchar *wrap,
+               gboolean *changed, gboolean *inserted, GError **error)
+{
+  GhStoreConversations *self = data;
+  GhMessageDisposition policy;
+  return activity_policy(self, event, &policy, error) &&
+    persist_activity(self->store, event, wrap, policy, changed, inserted, error);
+}
+
+typedef struct {
+  const GhAgentActivityEvent *event;
+  gchar *wrap;
+  GhMessageDisposition policy;
+  gboolean changed, inserted;
+  GhAgentActivityWriteDone done;
+  gpointer data;
+} ActivityWrite;
+
+static gboolean
+run_activity_write(GhStore *store, gpointer data, GError **error)
+{
+  ActivityWrite *write = data;
+  return persist_activity(store, write->event, write->wrap, write->policy,
+                           &write->changed, &write->inserted, error);
+}
+
+static void
+activity_write_done(gpointer data, const GError *error)
+{
+  ActivityWrite *write = data;
+  write->done(write->changed, write->inserted, error, write->data);
+}
+
+static void
+activity_write_free(gpointer data)
+{
+  ActivityWrite *write = data;
+  g_free(write->wrap);
+  g_free(write);
+}
+
+static gboolean
+activity_submit(gpointer data, const GhAgentActivityEvent *event, const gchar *wrap,
+                GhAgentActivityWriteDone done, gpointer done_data)
+{
+  GhStoreConversations *self = data;
+  if (!gh_store_has_worker(self->store))
+    return FALSE;
+  GhMessageDisposition policy;
+  g_autoptr(GError) error = NULL;
+  if (!activity_policy(self, event, &policy, &error)) {
+    done(FALSE, FALSE, error, done_data);
+    return TRUE;
+  }
+  ActivityWrite *write = g_new0(ActivityWrite, 1);
+  *write = (ActivityWrite){ event, g_strdup(wrap), policy, FALSE, FALSE, done, done_data };
+  gh_store_submit(self->store, run_activity_write, activity_write_done, write, activity_write_free);
   return TRUE;
 }
 
@@ -780,6 +846,7 @@ activity_chain(gpointer data, const gchar *room, const gchar *author, const gcha
 
 static const GhAgentActivityStorage activity_storage = {
   .window = activity_window, .chain = activity_chain, .turn = activity_turn, .admit = activity_admit,
+  .submit = activity_submit,
 };
 
 static void

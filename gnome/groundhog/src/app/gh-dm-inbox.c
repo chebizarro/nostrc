@@ -663,31 +663,60 @@ gh_dm_inbox_set_reaction_sink(GhDmInbox *self, GhDmInboxReactionFunc func, gpoin
   self->reaction_data = func ? data : NULL;
 }
 
+typedef struct {
+  UnwrapCall *call;
+  GhAgentActivityEvent *event;
+} ActivityAdmission;
+
+static void
+activity_written(gboolean changed, gboolean inserted, const GError *error, gpointer data)
+{
+  ActivityAdmission *admission = data;
+  UnwrapCall *call = admission->call;
+  g_autoptr(GhDmInbox) self = g_weak_ref_get(&call->inbox);
+  if (self && self->accounts && self->session == call->session) {
+    self->counters.pending--;
+    g_hash_table_remove(self->pending_ids, call->job->wrap_id);
+    GhAgentActivityModel *activity = gh_conversation_store_get_activity(self->store);
+    if (!admission->event) {
+      /* An invalid private activity is not a rejected-wrap verdict. */
+      self->counters.skipped++;
+    } else if (!error && call->store_generation == gh_agent_activity_model_generation(activity)) {
+      Endpoint *endpoint = g_hash_table_lookup(self->endpoints, call->job->relay_url);
+      const gchar *post_eose = endpoint && endpoint->eose_ready && call->job->eose_epoch &&
+        call->job->eose_epoch == endpoint->eose_epoch ? endpoint->url : NULL;
+      self->counters.admitted++;
+      gh_agent_activity_model_committed(activity, admission->event, post_eose, changed, inserted);
+    } else {
+      self->counters.deferred++;
+      self->hold_checkpoint = TRUE;
+      Job *job = g_steal_pointer(&call->job);
+      g_hash_table_replace(self->deferred_ids, g_strdup(job->wrap_id), job);
+    }
+    pump(self);
+    maybe_advance_checkpoint(self);
+    emit_changed(self);
+  }
+  gh_agent_activity_event_free(admission->event);
+  unwrap_call_free(call);
+  g_free(admission);
+}
+
 static void
 admit_activity(GhDmInbox *self, const GhNip17Message *message, UnwrapCall *call)
 {
-  GhAgentActivityModel *activity = gh_conversation_store_get_activity(self->store);
-  g_autoptr(GhAgentActivityEvent) event = gh_agent_activity_dm_parse(message->rumor_json,
-    message->sender_pubkey, message->account_pubkey, NULL);
-  if (!event) {
-    /* An invalid activity payload is not a rejected wrap. In particular,
-     * it must never leave a plaintext rejected-wrap receipt. */
-    self->counters.skipped++;
+  ActivityAdmission *admission = g_new0(ActivityAdmission, 1);
+  admission->call = call;
+  admission->event = gh_agent_activity_dm_parse(message->rumor_json, message->sender_pubkey,
+                                                message->account_pubkey, NULL);
+  if (!admission->event) {
+    activity_written(FALSE, FALSE, NULL, admission);
     return;
   }
   if (message->expires_at > 0)
-    event->expires_at = (GhAgentActivityOptionalInt){ TRUE, message->expires_at };
-  Endpoint *endpoint = g_hash_table_lookup(self->endpoints, call->job->relay_url);
-  const gchar *post_eose = endpoint && endpoint->eose_ready &&
-    call->job->eose_epoch && call->job->eose_epoch == endpoint->eose_epoch ? endpoint->url : NULL;
-  if (gh_agent_activity_model_admit(activity, event, message->wrap_id, post_eose, NULL)) {
-    self->counters.admitted++;
-  } else {
-    self->counters.deferred++;
-    self->hold_checkpoint = TRUE;
-    Job *job = g_steal_pointer(&call->job);
-    g_hash_table_replace(self->deferred_ids, g_strdup(job->wrap_id), job);
-  }
+    admission->event->expires_at = (GhAgentActivityOptionalInt){ TRUE, message->expires_at };
+  gh_agent_activity_model_write(gh_conversation_store_get_activity(self->store), admission->event,
+                                 message->wrap_id, activity_written, admission);
 }
 
 static void
@@ -720,7 +749,14 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
     g_object_unref(self);
     return;
   }
-  if (store_current && message && message->kind != 1201 && message->kind != 1009 &&
+  if (store_current && message && (message->kind == 1201 || message->kind == 1009)) {
+    admit_activity(self, message, call);
+    gh_nip17_message_free(message);
+    pump(self);
+    g_object_unref(self);
+    return;
+  }
+  if (store_current && message &&
       message->kind != GH_NIP17_WELCOME_KIND &&
       !((message->kind == 7 || message->kind == 5) && self->reaction_func)) {
     admit(self, message, call);
@@ -733,8 +769,6 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
   g_hash_table_remove(self->pending_ids, call->job->wrap_id);
   if (!store_current) {
     self->hold_checkpoint = TRUE;
-  } else if (message && (message->kind == 1201 || message->kind == 1009)) {
-    admit_activity(self, message, call);
   } else if (message && message->kind == GH_NIP17_WELCOME_KIND) {
     welcome(self, message, g_steal_pointer(&call->job));
   } else if (message && (message->kind == 7 || message->kind == 5) && self->reaction_func) {
