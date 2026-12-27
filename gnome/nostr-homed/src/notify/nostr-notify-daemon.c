@@ -13,17 +13,15 @@
  *   - Loads home_relays from ~/.config/nostr-notify/nostr-notify.conf.
  *     The signer's `GetRelays` is preferred when available; the config
  *     is the fallback.
- *   - Suppression edge (§3.3 D5 revised, Finding 12): watches session
- *     bus for `org.gnostr.Client` name-owner-changed. Any transition
- *     bumps the generation guard so in-flight callbacks drop silently.
+ *   - Waits for both suppression watches (GNostr and same-account
+ *     Groundhog intent), then acquires the account delivery lease. Stops
+ *     dispatch and withdraws before releasing the lease.
  *
  * Not in v1:
  *   - Actual Unix-socket connection to $XDG_RUNTIME_DIR/nostr/relay.sock
  *     (libnostr's ws client speaks ws://+wss:// only; adding unix:// is
  *     tracked separately). The daemon prints a note and falls back to
  *     direct home_relays. See notify_subs.c for the mode handling.
- *   - Coalescing summary ("N new messages") — v1 replaces the visible
- *     notification per (kind, thread-key) via a stable withdraw_id.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -42,14 +40,12 @@
 
 #include "nostr/nip19/nip19.h"  /* nostr_nip19_decode_npub */
 
+#include "gn-notify-owner.h"
 #include "notify_gnotification.h"
 #include "notify_prefs.h"
 #include "notify_subs.h"
 #include "notify_suppress.h"
 #include "notify_unread.h"
-
-/* Forward decl from notify_subs.c; internal, keeps the main file dumb. */
-void nostr_notify_subs_withdraw_all(void);
 
 /* Daemon-wide singleton state. GApplication runs on the main thread. */
 typedef struct {
@@ -64,12 +60,13 @@ typedef struct {
   NostrNotifyUpstreamMode upstream_mode;
   NostrNotifyPrefs prefs;
 
-  /* Grace timer for resuming subscriptions after GNostr vanishes. */
-  guint resume_grace_source_id;
-
-  /* Session bus watcher for org.gnostr.Client. */
   guint gnostr_name_watch_id;
+  guint intent_watch_id;
+  guint delivery_id;
+  gboolean gnostr_known;
   gboolean gnostr_present;
+  gboolean intent_known;
+  gboolean intent_present;
 
   /* Whether subscription drivers are currently armed. */
   gboolean subs_running;
@@ -249,82 +246,77 @@ static void stop_subs(NostrNotifyDaemon *d) {
   d->subs_running = FALSE;
 }
 
-static gboolean resume_grace_expired(gpointer user_data) {
-  NostrNotifyDaemon *d = user_data;
-  d->resume_grace_source_id = 0;
-  if (!d->gnostr_present) {
-    /* Bump generation as we leave the transition state; any callback that
-     * snapshot the pre-vanish generation stays dropped, but new events
-     * from this point onward are permitted. */
-    (void)nsn_guard_bump(&d->guard);
-    nsn_guard_set_suppressed(&d->guard, false);
-    start_subs(d);
-  }
-  return G_SOURCE_REMOVE;
-}
-
-static void on_gnostr_name_appeared(GDBusConnection *bus, const gchar *name,
-                                    const gchar *name_owner, gpointer u) {
-  (void)bus; (void)name; (void)name_owner;
-  NostrNotifyDaemon *d = u;
-  g_message("nostr-notify: %s appeared; suppressing", name);
-  d->gnostr_present = TRUE;
-
-  /* Close the gate BEFORE invalidating snapshots (§Oracle review Q2). If
-   * the order were reversed, a connector that snapshotted between bump
-   * and set_suppressed(true) would see (new_gen, suppressed==false), pass
-   * its cheap producer-side check, and advance the cursor for an event
-   * that the main-thread final check will then correctly drop — wasted
-   * work at best, a lost notification at worst if the daemon crashes
-   * before the drop is recorded. Setting suppressed first makes every
-   * intermediate observable state fail closed. */
+static void suspend_delivery(NostrNotifyDaemon *d) {
   nsn_guard_set_suppressed(&d->guard, true);
   (void)nsn_guard_bump(&d->guard);
-
-  /* Cancel grace timer if a name-vanish is being un-done. */
-  if (d->resume_grace_source_id) {
-    g_source_remove(d->resume_grace_source_id);
-    d->resume_grace_source_id = 0;
-  }
-
-  /* Withdraw all live notifications; the user is looking at GNostr, which
-   * shows the conversations: nothing is unread any more. */
-  nostr_notify_subs_withdraw_all();
+  stop_subs(d); /* also withdraws before the bus can grant the lease */
   nostr_notify_unread_reset();
-
-  /* Stop the subscriptions so we don't burn upstream credit while
-   * suppressed. New events queued in the connector thread's channel
-   * will be discarded on the main-thread re-check. */
-  stop_subs(d);
 }
 
-static void on_gnostr_name_vanished(GDBusConnection *bus, const gchar *name,
-                                    gpointer u) {
+static void delivery_acquired(GDBusConnection *bus, const gchar *name, gpointer u) {
   (void)bus; (void)name;
   NostrNotifyDaemon *d = u;
-  g_message("nostr-notify: %s vanished; 30s grace before resume", name);
-  d->gnostr_present = FALSE;
+  nsn_guard_set_suppressed(&d->guard, false);
+  start_subs(d);
+}
 
-  /* Bump generation on the vanish edge too. In-flight callbacks that
-   * snapshotted while suppressed drop regardless (suppressed field is
-   * still true until we clear it in resume_grace_expired). */
-  (void)nsn_guard_bump(&d->guard);
+static void delivery_lost(GDBusConnection *bus, const gchar *name, gpointer u) {
+  (void)bus; (void)name;
+  suspend_delivery(u);
+}
 
-  if (d->resume_grace_source_id) g_source_remove(d->resume_grace_source_id);
-  d->resume_grace_source_id =
-      g_timeout_add_seconds(30, resume_grace_expired, d);
+static void reconcile_delivery(NostrNotifyDaemon *d, GDBusConnection *bus) {
+  if (!bus || !d->gnostr_known || !d->intent_known ||
+      d->gnostr_present || d->intent_present) {
+    if (d->delivery_id) {
+      suspend_delivery(d);
+      g_bus_unown_name(d->delivery_id);
+      d->delivery_id = 0;
+    }
+    return;
+  }
+  if (!d->delivery_id) {
+    g_autofree gchar *name = gn_notify_name(GN_NOTIFY_DELIVERY, d->user_pubkey_hex);
+    d->delivery_id = g_bus_own_name_on_connection(bus, name,
+      G_BUS_NAME_OWNER_FLAGS_NONE, delivery_acquired, delivery_lost, d, NULL);
+  }
+}
+
+static void on_presence(GDBusConnection *bus, const gchar *name,
+                        gboolean present, NostrNotifyDaemon *d) {
+  if (g_str_equal(name, "org.gnostr.Client")) {
+    d->gnostr_known = TRUE;
+    d->gnostr_present = present;
+  } else {
+    d->intent_known = TRUE;
+    d->intent_present = present;
+  }
+  reconcile_delivery(d, bus);
+}
+
+static void name_appeared(GDBusConnection *bus, const gchar *name,
+                          const gchar *owner, gpointer u) {
+  (void)owner;
+  on_presence(bus, name, TRUE, u);
+}
+
+static void name_vanished(GDBusConnection *bus, const gchar *name, gpointer u) {
+  on_presence(bus, name, FALSE, u);
 }
 
 /* ------------------------------------------------------------------- */
-/* app.open-in-gnostr action                                           */
+/* app.open-message action                                           */
 /* ------------------------------------------------------------------- */
 
-static void on_open_in_gnostr(GSimpleAction *action, GVariant *param,
+static void on_open_message(GSimpleAction *action, GVariant *param,
                               gpointer user_data) {
   (void)action; (void)user_data;
-  if (!param || !g_variant_is_of_type(param, G_VARIANT_TYPE_STRING)) return;
-  const gchar *uri = g_variant_get_string(param, NULL);
-  if (!uri || !*uri) return;
+  const gchar *uri, *scope;
+  g_variant_get(param, "(&s&s)", &uri, &scope);
+  g_autofree gchar *account = fetch_pubkey_hex_from_signer();
+  g_autofree gchar *current = nostr_notify_action_scope(account, uri);
+  if (!current || !g_str_equal(scope, current))
+    return;
   /* Opening a direct-message notification reads them (the client shows
    * the conversations); a group notification leaves the DM count alone. */
   if (nostr_notify_uri_is_dm(uri)) nostr_notify_unread_reset();
@@ -339,6 +331,7 @@ static void on_startup(GApplication *app, gpointer user_data) {
   NostrNotifyDaemon *d = user_data;
   d->app = app;
   nsn_guard_init(&d->guard);
+  nsn_guard_set_suppressed(&d->guard, true);
 
   /* Load config first so we know upstream_mode + fallback relays. */
   load_config(d);
@@ -353,11 +346,8 @@ static void on_startup(GApplication *app, gpointer user_data) {
   /* Prefer signer's relay list if available. */
   (void)maybe_use_signer_relays(d);
 
-  /* Register the app-level action so a GNotification default action
-   * `app.open-in-gnostr` with a string target can be activated. */
-  GSimpleAction *act = g_simple_action_new("open-in-gnostr",
-                                           G_VARIANT_TYPE_STRING);
-  g_signal_connect(act, "activate", G_CALLBACK(on_open_in_gnostr), d);
+  GSimpleAction *act = g_simple_action_new("open-message", G_VARIANT_TYPE("(ss)"));
+  g_signal_connect(act, "activate", G_CALLBACK(on_open_message), d);
   g_action_map_add_action(G_ACTION_MAP(app), G_ACTION(act));
   g_object_unref(act);
 
@@ -370,14 +360,14 @@ static void on_startup(GApplication *app, gpointer user_data) {
     g_clear_error(&xerr);
   }
 
-  /* Watch GNostr's bus name. `_FLAG_NONE` so we do NOT autostart GNostr;
-   * the notifier's job is background observation. */
-  d->gnostr_name_watch_id = g_bus_watch_name(
-      G_BUS_TYPE_SESSION, "org.gnostr.Client", G_BUS_NAME_WATCHER_FLAGS_NONE,
-      on_gnostr_name_appeared, on_gnostr_name_vanished, d, NULL);
-
-  /* Arm subscriptions if we have both a pubkey and a relay list. */
-  start_subs(d);
+  g_autofree gchar *intent = gn_notify_name(GN_NOTIFY_INTENT, d->user_pubkey_hex);
+  if (own_bus && intent && d->home_relays_count &&
+      (d->prefs.notify_groups || d->prefs.notify_dms)) {
+    d->gnostr_name_watch_id = g_bus_watch_name_on_connection(own_bus, "org.gnostr.Client",
+      G_BUS_NAME_WATCHER_FLAGS_NONE, name_appeared, name_vanished, d, NULL);
+    d->intent_watch_id = g_bus_watch_name_on_connection(own_bus, intent,
+      G_BUS_NAME_WATCHER_FLAGS_NONE, name_appeared, name_vanished, d, NULL);
+  }
 
   /* g_application_hold() keeps the app alive with no windows. */
   g_application_hold(app);
@@ -386,16 +376,16 @@ static void on_startup(GApplication *app, gpointer user_data) {
 static void on_shutdown(GApplication *app, gpointer user_data) {
   (void)app;
   NostrNotifyDaemon *d = user_data;
-  stop_subs(d);
+  suspend_delivery(d);
+  if (d->delivery_id)
+    g_bus_unown_name(d->delivery_id);
   nostr_notify_unread_unexport();
   if (d->gnostr_name_watch_id) {
     g_bus_unwatch_name(d->gnostr_name_watch_id);
     d->gnostr_name_watch_id = 0;
   }
-  if (d->resume_grace_source_id) {
-    g_source_remove(d->resume_grace_source_id);
-    d->resume_grace_source_id = 0;
-  }
+  if (d->intent_watch_id)
+    g_bus_unwatch_name(d->intent_watch_id);
   g_free(d->user_pubkey_hex);
   d->user_pubkey_hex = NULL;
   if (d->home_relays) {

@@ -6,7 +6,7 @@
 void nostr_notify_prefs_defaults(NostrNotifyPrefs *p) {
   p->notify_groups = true;
   p->notify_dms = true;
-  p->group_preview = true;
+  p->group_preview = false;
   p->sound = false;
 }
 

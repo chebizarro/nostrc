@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Nostr Notifications
+Comment=Deliver background notifications for Nostr messages
+Exec=@CMAKE_INSTALL_FULL_LIBEXECDIR@/nostr-notify-daemon
+DBusActivatable=true
+NoDisplay=true
+X-GNOME-UsesNotifications=true

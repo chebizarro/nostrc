@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.nostr.NotifyDaemon
+Exec=@CMAKE_INSTALL_FULL_LIBEXECDIR@/nostr-notify-daemon
+@NOSTR_NOTIFY_DBUS_SYSTEMD_SERVICE@

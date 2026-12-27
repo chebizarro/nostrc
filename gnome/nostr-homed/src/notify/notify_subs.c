@@ -55,37 +55,53 @@
 #include "notify_sound.h"
 #include "notify_unread.h"
 
-/*
- * Coalescing catalog — maps a withdraw-id (thread key) to a coalesce count
- * so the "N new messages" style summary is possible in a follow-up. For v1
- * we simply reuse the withdraw_id so successive events in the same thread
- * replace the visible notification.
- *
- * Lifetime note: allocated on subs_start; never freed. `subs_stop` clears
- * `app` to NULL so any dispatch callbacks still queued on the default
- * GMainContext when the connectors are joined will early-exit on the NULL
- * app check rather than dereference a freed struct (Oracle review Q4 UAF).
- * A restart reuses the same dispatcher, rebinding `app` and clearing
- * `live_ids`.
- */
+/* The main context owns everything except the immutable guard pointer
+ * read by the connector threads. Keep the dispatcher across stops: queued
+ * events still reference it and will see a stale generation. */
 typedef struct {
-  GApplication *app;               /* NULL after subs_stop */
-  NostrNotifySuppressGuard *guard; /* borrowed */
-  NostrNotifyPrefs prefs;          /* copied at start (main thread only) */
+  GApplication *app;
+  gchar account[65];
+  NostrNotifySuppressGuard *guard;
+  NostrNotifyPrefs prefs;
   GHashTable *live_ids;
-  GMutex ids_mu;
+  GHashTable *pending;
+  GHashTable *seen;
+  GQueue seen_order;  /* borrowed keys from seen */
 } NotifyDispatcher;
 
-/*
- * Serialize cursor updates + persisted saves across connector threads
- * (Oracle review Q5). Without this, two connectors racing on
- * `ctx->last_seen_created_at` produce a lost-max data race (UB per C11),
- * and two concurrent `cursor_save_locked` calls share the same
- * `<path>.tmp` file so both truncate + write into the same inode before
- * either renames.
- */
-static GMutex g_cursor_mu;
-static gboolean g_cursor_mu_inited = FALSE;
+typedef struct {
+  NotifyDispatcher *dispatcher;
+  gchar *id;
+  GNotification *notification;
+  guint64 generation;
+  guint timer;
+  guint count;
+} NotifyBatch;
+
+static void batch_free(gpointer data) {
+  NotifyBatch *batch = data;
+  if (batch->timer) g_source_remove(batch->timer);
+  g_clear_object(&batch->notification);
+  g_free(batch->id);
+  g_free(batch);
+}
+
+static gboolean batch_send(gpointer data) {
+  NotifyBatch *batch = data;
+  NotifyDispatcher *disp = batch->dispatcher;
+  batch->timer = 0;
+  if (nsn_guard_check(disp->guard, batch->generation)) {
+    if (batch->count > 1) {
+      g_autofree gchar *summary = g_strdup_printf("%u new messages", batch->count);
+      g_notification_set_body(batch->notification, summary);
+    }
+    g_application_send_notification(disp->app, batch->id, batch->notification);
+    if (disp->prefs.sound) (void)nostr_notify_play_sound();
+    g_hash_table_add(disp->live_ids, g_strdup(batch->id));
+  }
+  g_hash_table_remove(disp->pending, batch->id);
+  return G_SOURCE_REMOVE;
+}
 
 /*
  * Per-connector state.
@@ -94,6 +110,7 @@ typedef struct {
   NostrNotifySubsCtx *ctx;
   char url[512];
   NostrRelay *relay;
+  GMutex relay_mu;  /* publishes the handle to stop; connector owns the ref */
   NostrSubscription *sub_groups;    /* kinds 9-12 */
   NostrSubscription *sub_dms;       /* kind 1059 with #p */
   pthread_t thread;
@@ -126,77 +143,6 @@ static void dispatched_event_free(gpointer p) {
 }
 
 /* ------------------------------------------------------------------- */
-/* Cursor persistence                                                  */
-/* ------------------------------------------------------------------- */
-
-static void cursor_path(char *out, size_t out_sz) {
-  const char *xstate = getenv("XDG_STATE_HOME");
-  const char *home = getenv("HOME");
-  if (xstate && xstate[0] == '/') {
-    snprintf(out, out_sz, "%s/nostr-notify/cursor", xstate);
-  } else if (home && home[0] == '/') {
-    snprintf(out, out_sz, "%s/.local/state/nostr-notify/cursor", home);
-  } else {
-    out[0] = '\0';
-  }
-}
-
-static void cursor_load(NostrNotifySubsCtx *ctx) {
-  char path[512]; cursor_path(path, sizeof path);
-  if (!path[0]) return;
-  FILE *f = fopen(path, "r");
-  if (!f) return;
-  long long v = 0;
-  if (fscanf(f, "%lld", &v) == 1 && v > 0)
-    ctx->last_seen_created_at = (int64_t)v;
-  fclose(f);
-}
-
-/*
- * Persist the cursor. MUST be called with g_cursor_mu held (the name says
- * "locked" and this fn enforces the contract via a debug-only check that
- * expands away in release builds — g_mutex_trylock returns TRUE if the
- * lock is free, i.e. NOT held).
- */
-static void cursor_save_locked(NostrNotifySubsCtx *ctx) {
-  char path[512]; cursor_path(path, sizeof path);
-  if (!path[0]) return;
-  /* Ensure parent dir exists 0700. */
-  char *slash = strrchr(path, '/');
-  if (slash) {
-    *slash = '\0';
-    /* mkdir -p style, minimal */
-    char buf[512]; snprintf(buf, sizeof buf, "%s", path);
-    for (char *p = buf + 1; *p; p++) {
-      if (*p == '/') {
-        *p = '\0';
-        if (mkdir(buf, 0700) != 0 && errno != EEXIST) { /* best-effort */ }
-        *p = '/';
-      }
-    }
-    if (mkdir(buf, 0700) != 0 && errno != EEXIST) { /* best-effort */ }
-    *slash = '/';
-  }
-  char tmp[520]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
-  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  if (fd < 0) return;
-  char line[64];
-  int n = snprintf(line, sizeof line, "%lld\n",
-                   (long long)ctx->last_seen_created_at);
-  if (n > 0) {
-    ssize_t written = 0;
-    while (written < n) {
-      ssize_t w = write(fd, line + written, (size_t)(n - written));
-      if (w <= 0) { close(fd); unlink(tmp); return; }
-      written += w;
-    }
-  }
-  fsync(fd);
-  close(fd);
-  if (rename(tmp, path) != 0) unlink(tmp);
-}
-
-/* ------------------------------------------------------------------- */
 /* Main-thread dispatch                                                */
 /* ------------------------------------------------------------------- */
 
@@ -213,7 +159,7 @@ static gboolean dispatch_on_main(gpointer user_data) {
   GNotification *n = NULL;
 
   if (ev->kind == 1059) {
-    n = nostr_notify_build_dm(ev->event_id_hex, ev->relay_url, &build);
+    n = nostr_notify_build_dm(ev->event_id_hex, ev->relay_url, ev->dispatcher->account, &build);
   } else {
     /* NIP-29 preview. group_display_name is looked up from the daemon's
      * metadata cache — for v1 the cache is trivial and returns NULL, so
@@ -221,8 +167,8 @@ static gboolean dispatch_on_main(gpointer user_data) {
      * be keyed by nostr_notify_group_key(relay_url, h): the same h on two
      * relays is two groups (nostrc-a33z). */
     n = nostr_notify_build_group(NULL, ev->h_tag, ev->event_id_hex, ev->kind,
-                                 ev->dispatcher->prefs.group_preview ? ev->content : NULL,
-                                 ev->relay_url, &build);
+                                 ev->content,
+                                 ev->relay_url, ev->dispatcher->account, &build);
   }
 
   if (!n || !build.withdraw_id) {
@@ -231,22 +177,27 @@ static gboolean dispatch_on_main(gpointer user_data) {
     return G_SOURCE_REMOVE;
   }
 
-  /* One more re-check right before send. On a single-threaded GMainContext
-   * (Type=SERVICE + default context) the name-owner-changed callback
-   * cannot run between check #1 and check #2 unless the builder yields
-   * back to the loop — but a future change adding a sync D-Bus lookup or
-   * nested main-context iteration inside the builders would break that,
-   * so the second check is load-bearing. Keep the builders pure. */
-  if (nsn_guard_check(ev->dispatcher->guard, ev->generation_snapshot)) {
-    g_application_send_notification(ev->dispatcher->app, build.withdraw_id, n);
-    if (ev->dispatcher->prefs.sound) (void)nostr_notify_play_sound();
-    if (ev->kind == 1059) nostr_notify_unread_add((int64_t)time(NULL));
+  NotifyDispatcher *disp = ev->dispatcher;
+  if (!g_hash_table_contains(disp->seen, ev->event_id_hex)) {
+    gchar *id = g_strdup(ev->event_id_hex);
+    g_hash_table_add(disp->seen, id);
+    g_queue_push_tail(&disp->seen_order, id);
+    if (g_queue_get_length(&disp->seen_order) > 8192)
+      g_hash_table_remove(disp->seen, g_queue_pop_head(&disp->seen_order));
 
-    g_mutex_lock(&ev->dispatcher->ids_mu);
-    g_hash_table_replace(ev->dispatcher->live_ids,
-                         g_strdup(build.withdraw_id),
-                         GUINT_TO_POINTER(1));
-    g_mutex_unlock(&ev->dispatcher->ids_mu);
+    NotifyBatch *batch = g_hash_table_lookup(disp->pending, build.withdraw_id);
+    if (!batch) {
+      batch = g_new0(NotifyBatch, 1);
+      batch->dispatcher = disp;
+      batch->id = g_strdup(build.withdraw_id);
+      batch->generation = ev->generation_snapshot;
+      g_hash_table_insert(disp->pending, batch->id, batch);
+      /* Fixed window, not a debounce: steady traffic cannot starve alerts. */
+      batch->timer = g_timeout_add(1000, batch_send, batch);
+    }
+    g_set_object(&batch->notification, n);
+    batch->count++;
+    if (ev->kind == 1059) nostr_notify_unread_add((int64_t)time(NULL));
   }
 
   nostr_notify_build_dispose(&build);
@@ -258,9 +209,9 @@ static gboolean dispatch_on_main(gpointer user_data) {
  * Withdraw every currently-live notification id. Called from the main
  * thread when GNostr claims its bus name (suppression edge).
  */
-void nostr_notify_withdraw_all(GApplication *app, NotifyDispatcher *disp) {
+static void withdraw_all(GApplication *app, NotifyDispatcher *disp) {
   if (!app || !disp) return;
-  g_mutex_lock(&disp->ids_mu);
+  g_hash_table_remove_all(disp->pending);
   GHashTableIter it;
   gpointer key, value;
   (void)value;
@@ -269,7 +220,7 @@ void nostr_notify_withdraw_all(GApplication *app, NotifyDispatcher *disp) {
     g_application_withdraw_notification(app, (const char *)key);
   }
   g_hash_table_remove_all(disp->live_ids);
-  g_mutex_unlock(&disp->ids_mu);
+
 }
 
 /* ------------------------------------------------------------------- */
@@ -322,20 +273,6 @@ static void connector_on_event(void *user_data, size_t idx, void *item) {
   int kind = nostr_event_get_kind(ev);
   char *eid = nostr_event_get_id(ev);
   const char *content = nostr_event_get_content(ev);
-  int64_t created_at = nostr_event_get_created_at(ev);
-
-  /* Catch-up guard: skip events older than the persisted cursor OR
-   * older than daemon_start - 10min, whichever is stricter. Prevents
-   * a notification flood on relay reconnect. */
-  int64_t oldest_ok = ctx->daemon_start_unix - 600;
-  if (ctx->last_seen_created_at > oldest_ok)
-    oldest_ok = ctx->last_seen_created_at;
-  if (created_at < oldest_ok) {
-    free(eid);
-    /* We do not touch ev — libnostr owns it via the channel. */
-    return;
-  }
-
   /* Only forward valid hex event ids. Something rejected here is
    * malformed and should not surface as an obscure notification. */
   if (!hex64_ok(eid)) { free(eid); return; }
@@ -361,26 +298,15 @@ static void connector_on_event(void *user_data, size_t idx, void *item) {
   dev->kind = kind;
   dev->event_id_hex = g_strdup(eid);
   dev->h_tag = h_tag; /* transferred */
-  dev->content = (kind == 1059) ? NULL : g_strdup(content ? content : "");
+  if (kind != 1059 && ctx->prefs.group_preview)
+    dev->content = g_strdup(content ? content : "");
   dev->relay_url = g_strdup(c->url);
   free(eid);
 
-  /* Advance the cursor before dispatching so a crash mid-send
-   * doesn't reflood on restart. Serialized across connectors so the
-   * max-update + persist is atomic (Oracle review Q5); without this
-   * two connectors racing on ctx->last_seen_created_at are UB per
-   * C11 and their cursor.tmp files race on the same inode. */
-  g_mutex_lock(&g_cursor_mu);
-  if (created_at > ctx->last_seen_created_at) {
-    ctx->last_seen_created_at = created_at;
-    cursor_save_locked(ctx);
-  }
-  g_mutex_unlock(&g_cursor_mu);
-
-  /* Post to the main context. */
-  g_main_context_invoke_full(NULL, G_PRIORITY_DEFAULT_IDLE,
-                             dispatch_on_main, dev,
-                             dispatched_event_free);
+  /* Always enqueue, never invoke inline from a connector. The lease,
+   * notification state and withdrawal all belong to the main context. */
+  g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, dispatch_on_main, dev,
+                  dispatched_event_free);
 }
 
 /*
@@ -392,19 +318,25 @@ static void *connector_thread(void *arg) {
   NostrNotifySubsCtx *ctx = c->ctx;
 
   Error *err = NULL;
-  c->relay = nostr_relay_new(NULL, c->url, &err);
-  if (!c->relay) {
+  NostrRelay *relay = nostr_relay_new(NULL, c->url, &err);
+  if (!relay) {
     fprintf(stderr, "nostr-notify: relay_new(%s): %s\n", c->url,
             (err && err->message) ? err->message : "?");
     if (err) free_error(err);
     return NULL;
   }
-  if (!nostr_relay_connect(c->relay, &err)) {
+  if (!nostr_relay_connect(relay, &err)) {
     fprintf(stderr, "nostr-notify: connect(%s): %s\n", c->url,
             (err && err->message) ? err->message : "?");
     if (err) free_error(err);
+    nostr_relay_unref(relay);
     return NULL;
   }
+  g_mutex_lock(&c->relay_mu);
+  c->relay = relay;
+  g_mutex_unlock(&c->relay_mu);
+  if (atomic_load(&c->stop))
+    goto disconnect;
 
   /* Filter 1: NIP-29 kinds 9-12. Server-side h-tag filter would require
    * the daemon's cached group set; v1 subscribes broadly and drops on
@@ -417,6 +349,9 @@ static void *connector_thread(void *arg) {
     NostrFilter *f = nostr_filter_new();
     const int kinds[] = {9, 10, 11, 12};
     nostr_filter_set_kinds(f, kinds, sizeof kinds / sizeof *kinds);
+    /* Groundhog owns catch-up. Replaying stored events after a restart
+     * or lease handoff would alert again for messages it already showed. */
+    nostr_filter_set_limit_zero(f, true);
     nostr_filters_add(f_groups, f);
     c->sub_groups = nostr_subscription_new(c->relay, f_groups);
     if (!nostr_subscription_fire(c->sub_groups, &err)) {
@@ -432,6 +367,7 @@ static void *connector_thread(void *arg) {
     NostrFilter *f = nostr_filter_new();
     int kind = 1059;
     nostr_filter_set_kinds(f, &kind, 1);
+    nostr_filter_set_limit_zero(f, true);
     /* Tag filter: {"#p":[user_pubkey_hex]} */
     NostrTag *ptag = nostr_tag_new("p", ctx->user_pubkey_hex, NULL);
     NostrTags *tags = nostr_tags_new(1, ptag);
@@ -465,11 +401,12 @@ static void *connector_thread(void *arg) {
     nostr_subscription_free(c->sub_dms);
     c->sub_dms = NULL;
   }
-  if (c->relay) {
-    nostr_relay_disconnect(c->relay);
-    nostr_relay_unref(c->relay);
-    c->relay = NULL;
-  }
+disconnect:
+  g_mutex_lock(&c->relay_mu);
+  c->relay = NULL;
+  g_mutex_unlock(&c->relay_mu);
+  nostr_relay_disconnect(relay);
+  nostr_relay_unref(relay);
   return NULL;
 }
 
@@ -516,36 +453,33 @@ bool nostr_notify_subs_start(NostrNotifySubsCtx *ctx) {
     return false;
   }
 
-  cursor_load(ctx);
-  ctx->daemon_start_unix = (int64_t)time(NULL);
-
-  if (!g_cursor_mu_inited) {
-    g_mutex_init(&g_cursor_mu);
-    g_cursor_mu_inited = TRUE;
-  }
-
   /* Reuse an existing dispatcher on restart — freeing it would break any
    * dispatch_on_main callbacks still queued from the previous run. */
   if (!g_dispatcher) {
     g_dispatcher = g_new0(NotifyDispatcher, 1);
     g_dispatcher->live_ids = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                    g_free, NULL);
-    g_mutex_init(&g_dispatcher->ids_mu);
+    g_dispatcher->pending = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                  NULL, batch_free);
+    g_dispatcher->seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
   }
   g_dispatcher->app = ctx->app;
   g_dispatcher->guard = ctx->guard;
   g_dispatcher->prefs = ctx->prefs;
+  g_strlcpy(g_dispatcher->account, ctx->user_pubkey_hex, sizeof g_dispatcher->account);
 
   g_connectors_n = ctx->home_relays_count;
   g_connectors = g_new0(SubsConnector *, g_connectors_n);
   for (size_t i = 0; i < g_connectors_n; i++) {
     SubsConnector *c = g_new0(SubsConnector, 1);
+    g_mutex_init(&c->relay_mu);
     c->ctx = ctx;
     c->dispatcher = g_dispatcher;
     snprintf(c->url, sizeof c->url, "%s", ctx->home_relays[i]);
     if (pthread_create(&c->thread, NULL, connector_thread, c) != 0) {
       fprintf(stderr, "nostr-notify: pthread_create(%s): %s\n", c->url,
               strerror(errno));
+      g_mutex_clear(&c->relay_mu);
       g_free(c);
       continue;
     }
@@ -567,12 +501,17 @@ void nostr_notify_subs_stop(NostrNotifySubsCtx *ctx) {
    * thread deliberately: nostr_relay_disconnect() is documented as
    * thread-safe. */
   for (size_t i = 0; i < g_connectors_n; i++) {
-    if (g_connectors[i] && g_connectors[i]->relay)
-      nostr_relay_disconnect(g_connectors[i]->relay);
+    SubsConnector *c = g_connectors[i];
+    if (!c) continue;
+    g_mutex_lock(&c->relay_mu);
+    if (c->relay)
+      nostr_relay_disconnect(c->relay);
+    g_mutex_unlock(&c->relay_mu);
   }
   for (size_t i = 0; i < g_connectors_n; i++) {
     if (!g_connectors[i]) continue;
     pthread_join(g_connectors[i]->thread, NULL);
+    g_mutex_clear(&g_connectors[i]->relay_mu);
     g_free(g_connectors[i]);
   }
   g_free(g_connectors);
@@ -581,7 +520,7 @@ void nostr_notify_subs_stop(NostrNotifySubsCtx *ctx) {
 
   if (g_dispatcher) {
     /* Withdraw first so the shell state matches the stopped daemon. */
-    nostr_notify_withdraw_all(g_dispatcher->app, g_dispatcher);
+    withdraw_all(g_dispatcher->app, g_dispatcher);
     /* Invalidate — do NOT free. Any dispatch_on_main callbacks still queued
      * on the default GMainContext (posted by the connector threads before
      * they were joined) may still dereference `ev->dispatcher`. Freeing
@@ -591,15 +530,4 @@ void nostr_notify_subs_stop(NostrNotifySubsCtx *ctx) {
      * across the process lifetime — a small, bounded cost. */
     g_dispatcher->app = NULL;
   }
-}
-
-/*
- * Exposed for the daemon's suppression edge handler: withdraw all live
- * notifications when GNostr claims its bus name. Called from the main
- * thread. Safe to call when no dispatcher is set (no-op).
- */
-void nostr_notify_subs_withdraw_all(void);
-void nostr_notify_subs_withdraw_all(void) {
-  if (g_dispatcher && g_dispatcher->app)
-    nostr_notify_withdraw_all(g_dispatcher->app, g_dispatcher);
 }

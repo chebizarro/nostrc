@@ -167,6 +167,7 @@ typedef struct {
    * notification-privacy, sound-enabled). */
   GSettings *settings;
   GhConversationStore *conversations;  /* required: the process's model */
+  gboolean coordinate_delivery;      /* arbitrate message alerts on the session bus */
   GhClock *clock;                      /* NULL = system clock */
   GhNotifierRoomStateFunc room_state;  /* nullable: nothing muted or blocked */
   gpointer room_state_data;

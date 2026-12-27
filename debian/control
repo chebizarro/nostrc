@@ -296,7 +296,7 @@ Architecture: any
 Multi-Arch: foreign
 Pre-Depends: ${misc:Pre-Depends}
 Depends: ${shlibs:Depends}, ${misc:Depends},
-         libnostr2 (= ${binary:Version})
+         libnostr2 (= ${binary:Version}), nostr-dispatcher
 Recommends: nostrc-session-relay (>= ${source:Version}),
             nostr-dav (>= ${source:Version})
 Description: Nostr NIP-29 + NIP-17 background notification daemon (Wave 4)

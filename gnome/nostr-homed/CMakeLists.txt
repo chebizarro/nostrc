@@ -2635,7 +2635,7 @@ endif()
 # Standalone binary — deliberately separate from grotto-daemon
 # (Finding 4: cannot share the signer's key surface; lifecycle mismatch;
 # goa-postmortem "don't fork/overload desktop-service daemons"). Owns
-# GApplication ID `org.nostr.NotifyDaemon` so its `app.open-in-gnostr`
+# GApplication ID `org.nostr.NotifyDaemon` so its `app.open-message`
 # action does not collide with GNostr's `org.gnostr.Client` ID.
 #
 # Dependencies: libnostr (relay+subscription+event), nip19 (npub decode),
@@ -2669,6 +2669,7 @@ if(NOSTR_NOTIFY_GIO_FOUND)
     src/notify/notify_unread.c
   )
   target_include_directories(nostr-notify-daemon PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common
     ${CMAKE_CURRENT_BINARY_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/src/notify
     ${CMAKE_SOURCE_DIR}/libnostr/include
@@ -2687,6 +2688,17 @@ if(NOSTR_NOTIFY_GIO_FOUND)
   if(NOSTR_HOMED_ENABLE_AUTH_INSTALL)
     install(TARGETS nostr-notify-daemon RUNTIME
             DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}")
+    if(NOSTR_HOMED_ENABLE_SESSION_RELAY_UNITS)
+      set(NOSTR_NOTIFY_DBUS_SYSTEMD_SERVICE "SystemdService=nostr-notify.service")
+    endif()
+    configure_file(data/org.nostr.NotifyDaemon.service.in
+                   org.nostr.NotifyDaemon.service @ONLY)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.nostr.NotifyDaemon.service"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/dbus-1/services")
+    configure_file(data/org.nostr.NotifyDaemon.desktop.in
+                   org.nostr.NotifyDaemon.desktop @ONLY)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.nostr.NotifyDaemon.desktop"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
     # nostr-notify.conf.example is a per-user reference; ship under the
     # documentation share so packagers can drop a copy in /etc/xdg/nostr-
     # notify/ or point users at it in a man page.

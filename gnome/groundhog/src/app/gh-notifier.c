@@ -1,5 +1,6 @@
 #include "gh-notifier.h"
 #include "gh-display-name.h"
+#include "gn-notify-owner.h"
 #ifndef GH_NOTIFIER_CALLS
 #define GH_NOTIFIER_CALLS 0
 #endif
@@ -55,6 +56,13 @@ struct _GhNotifier {
   gpointer room_state_data;
   GSimpleAction *action;
 
+  gboolean coordinate_delivery;
+  GDBusConnection *owner_bus;
+  gchar *intent_name;
+  gchar *delivery_name;
+  guint delivery_sub;
+  gboolean delivery_owned;
+
   gchar *account;           /* the model's account, last seen */
   guint64 generation;       /* the targets' t: random base, +1 per account switch */
   GHashTable *stale;        /* guint64 generation -> account hex */
@@ -109,6 +117,13 @@ static gboolean
 enabled(GhNotifier *self)
 {
   return g_settings_get_boolean(self->settings, KEY_ENABLED);
+}
+
+static gboolean
+may_deliver(GhNotifier *self)
+{
+  return !self->coordinate_delivery ||
+         (self->delivery_owned && !g_dbus_connection_is_closed(self->owner_bus));
 }
 
 /* Anything but a known level counts as hidden. */
@@ -623,7 +638,7 @@ flush(GhNotifier *self, Slot *slot)
   if (gh_conversation_store_get_visibility_updating(self->model))
     return; /* defer fresh arrivals until thread/content visibility is complete */
   refresh(self, TRUE);
-  if (!self->app || !enabled(self))
+  if (!self->app || !enabled(self) || !may_deliver(self))
     return;
   Level level = level_of(self);
   g_autoptr(GPtrArray) rooms = slot_rooms(self, slot->id, level);
@@ -738,6 +753,62 @@ sync_since(GhNotifier *self)
     : self->session_start;
 }
 
+static void
+delivery_acquired(GDBusConnection *bus, const gchar *sender, const gchar *path,
+                  const gchar *iface, const gchar *signal, GVariant *parameters,
+                  gpointer data)
+{
+  (void)bus; (void)sender; (void)path; (void)iface; (void)signal; (void)parameters;
+  GhNotifier *self = data;
+  self->delivery_owned = TRUE;
+  /* Do not replay messages from the interval in which the fallback
+   * notifier owned delivery. The shared conversation model still has them. */
+  self->notify_since = MAX(self->notify_since, now_unix(self) + 1);
+}
+
+static void
+release_delivery(GhNotifier *self)
+{
+  self->delivery_owned = FALSE;
+  if (!self->owner_bus)
+    return;
+  if (self->delivery_sub)
+    g_dbus_connection_signal_unsubscribe(self->owner_bus, self->delivery_sub);
+  self->delivery_sub = 0;
+  gn_notify_release(self->owner_bus, self->delivery_name);
+  g_clear_pointer(&self->delivery_name, g_free);
+  gn_notify_release(self->owner_bus, self->intent_name);
+  g_clear_pointer(&self->intent_name, g_free);
+}
+
+static void
+claim_delivery(GhNotifier *self)
+{
+  if (!self->owner_bus)
+    return;
+  g_autofree gchar *intent = gn_notify_name(GN_NOTIFY_INTENT, self->account);
+  if (!intent)
+    return;
+  self->delivery_name = gn_notify_name(GN_NOTIFY_DELIVERY, self->account);
+  self->delivery_sub = g_dbus_connection_signal_subscribe(
+    self->owner_bus, GN_NOTIFY_DBUS, GN_NOTIFY_DBUS, "NameAcquired", GN_NOTIFY_DBUS_PATH,
+    self->delivery_name, G_DBUS_SIGNAL_FLAGS_NONE, delivery_acquired, self, NULL);
+  /* Queue before advertising intent: the fallback must not be able to
+   * release before RequestName reports that this is a takeover. */
+  GnNotifyRequest reply = gn_notify_request(self->owner_bus, self->delivery_name, TRUE);
+  if ((reply != GN_NOTIFY_PRIMARY_OWNER && reply != GN_NOTIFY_QUEUED) ||
+      gn_notify_request(self->owner_bus, intent, FALSE) != GN_NOTIFY_PRIMARY_OWNER) {
+    release_delivery(self);
+    return;
+  }
+  self->intent_name = g_steal_pointer(&intent);
+  if (reply == GN_NOTIFY_PRIMARY_OWNER) {
+    self->delivery_owned = TRUE;
+    g_dbus_connection_signal_unsubscribe(self->owner_bus, self->delivery_sub);
+    self->delivery_sub = 0;
+  }
+}
+
 /* The model switched accounts: withdraw every id, start a new generation. */
 static void
 sync_account(GhNotifier *self)
@@ -746,6 +817,7 @@ sync_account(GhNotifier *self)
   if (g_strcmp0(account, self->account) == 0)
     return;
   clear_shown(self);
+  release_delivery(self);
   g_hash_table_remove_all(self->numbers);
   g_hash_table_remove_all(self->number_rooms);
   self->next_number = 1;
@@ -756,6 +828,7 @@ sync_account(GhNotifier *self)
   self->generation++;
   self->session_start = now_unix(self);
   sync_since(self);
+  claim_delivery(self);
   g_clear_object(&self->visible);
 }
 
@@ -764,7 +837,7 @@ on_message_added(GhNotifier *self, GhConversation *conversation, GhMessage *mess
 {
   sync_account(self);
   if (!self->account || g_strcmp0(gh_message_get_account(message), self->account) != 0 ||
-      !enabled(self) || gh_message_is_self(message) || conversation == self->visible ||
+      !enabled(self) || !may_deliver(self) || gh_message_is_self(message) || conversation == self->visible ||
       gh_message_get_buzz_workflow_owner(message) ||
       !message_allowed(self, message))
     return;
@@ -1188,6 +1261,8 @@ gh_notifier_dispose(GObject *object)
   clear_shown(self);
   self->store_locked = FALSE;
   update_notice(self);
+  release_delivery(self);
+  g_clear_object(&self->owner_bus);
   if (self->app) {
     g_action_map_remove_action(G_ACTION_MAP(self->app), GH_NOTIFIER_ACTION);
     if (g_object_get_data(G_OBJECT(self->app), NOTIFIER_DATA) == self)
@@ -1278,6 +1353,13 @@ gh_notifier_new(GApplication *app, const GhNotifierConfig *config)
   self->do_not_disturb = config->do_not_disturb;
   self->do_not_disturb_data = config->do_not_disturb_data;
   sync_since(self);
+  self->coordinate_delivery = config->coordinate_delivery;
+  if (self->coordinate_delivery && g_application_get_is_registered(app)) {
+    GDBusConnection *bus = g_application_get_dbus_connection(app);
+    if (bus)
+      self->owner_bus = g_object_ref(bus);
+  }
+  claim_delivery(self);
 
   self->action = g_simple_action_new(GH_NOTIFIER_ACTION, G_VARIANT_TYPE("(tx)"));
   g_signal_connect(self->action, "activate", G_CALLBACK(on_open_conversation), self);

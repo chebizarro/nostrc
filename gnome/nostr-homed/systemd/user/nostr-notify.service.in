@@ -9,7 +9,8 @@ Wants=nostr-session-relay.service
 PartOf=graphical-session.target
 
 [Service]
-Type=simple
+Type=dbus
+BusName=org.nostr.NotifyDaemon
 ExecStart=@NOSTR_NOTIFY_DAEMON_EXEC@
 Restart=on-failure
 RestartSec=5
@@ -20,7 +21,6 @@ RestartSec=5
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%h/.local/state/nostr-notify
 PrivateTmp=yes
 ProtectHostname=yes
 # No ProtectClock= / ProtectKernelLogs= / ProtectKernelModules=: these

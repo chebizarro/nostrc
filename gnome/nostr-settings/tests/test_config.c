@@ -164,7 +164,7 @@ test_notify_roundtrip(void)
   g_assert_true(nss_notify_conf_load(p, &c, NULL));
   g_assert_cmpint(c.upstream, ==, NSS_NOTIFY_UPSTREAM_DIRECT);
   g_assert_cmpuint(g_strv_length(c.home_relays), ==, 0);
-  g_assert_true(c.notify_groups && c.notify_dms && c.group_preview && !c.sound);
+  g_assert_true(c.notify_groups && c.notify_dms && !c.group_preview && !c.sound);
   nss_notify_conf_clear(&c);
 
   g_assert_cmpint(g_mkdir_with_parents(path_in("nostr-notify"), 0700), ==, 0);

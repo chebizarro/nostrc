@@ -22,10 +22,10 @@ static void load(const char *text, NostrNotifyPrefs *p) {
 int main(void) {
   NostrNotifyPrefs p;
   nostr_notify_prefs_load(NULL, &p);
-  CHECK(p.notify_groups && p.notify_dms && p.group_preview && !p.sound);
+  CHECK(p.notify_groups && p.notify_dms && !p.group_preview && !p.sound);
 
   load("[notify]\nupstream_mode = direct\nhome_relays = wss://a\n", &p);
-  CHECK(p.notify_groups && p.notify_dms && p.group_preview && !p.sound);
+  CHECK(p.notify_groups && p.notify_dms && !p.group_preview && !p.sound);
 
   load("[notify]\nnotify_groups = false\nnotify_dms = true\ngroup_preview = false\nsound = true\n", &p);
   CHECK(!p.notify_groups && p.notify_dms && !p.group_preview && p.sound);
@@ -41,7 +41,7 @@ int main(void) {
   /* group_preview = false: fixed body, still a routable notification */
   NostrNotifyBuild b; memset(&b, 0, sizeof b);
   GNotification *n = nostr_notify_build_group(NULL, "grp", "cafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe",
-                                              9, NULL, "wss://g.example", &b);
+                                              9, NULL, "wss://g.example", NULL, &b);
   CHECK(n && b.withdraw_id);
   CHECK(strcmp(nostr_notify_group_fixed_body(), "New message in this group.") == 0);
   nostr_notify_build_dispose(&b);

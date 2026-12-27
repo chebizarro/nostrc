@@ -72,11 +72,8 @@ static char *truncate_utf8(const char *s_in, size_t max_chars) {
 
 /*
  * Withdraw-id for coalescing. Format:
- *   "dm:<giftwrap-8hex-prefix>"  — DMs coalesce per-gift-wrap (no thread key
- *                                  known without unwrapping; keep this
- *                                  ID INTERNAL — never rendered in body,
- *                                  never returned to callers as a "thread
- *                                  hint").
+ *   "dm"                        — one slot for encrypted DMs: no thread
+ *                                  is known without unwrapping.
  *   "grp:<relay8>:<h_tag>"       — one coalesced notification per group,
  *                                  where a group is (relay, id): NIP-29
  *                                  lets the same id name different
@@ -84,8 +81,6 @@ static char *truncate_utf8(const char *s_in, size_t max_chars) {
  *                                  (nostrc-a33z). relay8 = first 8 hex of
  *                                  sha256(normalized relay URL), keeping
  *                                  the id bounded.
- * The 8-hex prefix is a purely-internal coalescing key. It never appears
- * in the user-visible body — the DM body is the fixed opacity string.
  */
 const char *nostr_notify_dm_title(void) { return kDmTitle; }
 const char *nostr_notify_dm_opaque_body(void) { return kDmOpaqueBody; }
@@ -145,11 +140,6 @@ char *nostr_notify_group_deep_link_uri(const char *event_id_hex, int kind,
   return nostr_notify_event_deep_link_uri(event_id_hex, kind, relay_url);
 }
 
-static char *dm_withdraw_id(const char *giftwrap_hex) {
-  if (!giftwrap_hex || strlen(giftwrap_hex) < 8) return g_strdup("dm:x");
-  return g_strdup_printf("dm:%.8s", giftwrap_hex);
-}
-
 /* Relay URLs that differ only in scheme/host case or a trailing slash are
  * the same relay. The path is kept as-is (it is case-sensitive). */
 static char *normalize_relay_url(const char *relay_url) {
@@ -190,8 +180,24 @@ static char *group_withdraw_id(const char *relay_url, const char *h_tag) {
   return id ? id : g_strdup("grp:x");
 }
 
+/* Bind a cold action to the signer's account without writing its public
+ * key into the notification. This is a consistency check, not authorization. */
+char *nostr_notify_action_scope(const char *account, const char *uri) {
+  if (!is_hex64(account) || !uri || !g_str_has_prefix(uri, "nostr:nevent1"))
+    return NULL;
+  g_autofree gchar *scoped = g_strconcat(account, ":", uri, NULL);
+  return g_compute_checksum_for_string(G_CHECKSUM_SHA256, scoped, -1);
+}
+
+static void set_open_action(GNotification *n, const char *uri, const char *account) {
+  g_autofree gchar *scope = nostr_notify_action_scope(account, uri);
+  if (scope)
+    g_notification_set_default_action_and_target(n, "app.open-message", "(ss)", uri, scope);
+}
+
 GNotification *nostr_notify_build_dm(const char *giftwrap_event_id,
                                      const char *relay_url,
+                                     const char *account,
                                      NostrNotifyBuild *out) {
   char *uri = nostr_notify_dm_deep_link_uri(giftwrap_event_id, relay_url);
   if (!uri) {
@@ -211,11 +217,10 @@ GNotification *nostr_notify_build_dm(const char *giftwrap_event_id,
 
   /* Deep link: nevent for the gift wrap (opaque handle; kind 1059 routes it
    * to the DM handler). The handler unwraps on click. */
-  g_notification_set_default_action_and_target(n, "app.open-in-gnostr",
-                                               "s", uri);
+  set_open_action(n, uri, account);
   g_free(uri);
 
-  if (out) out->withdraw_id = dm_withdraw_id(giftwrap_event_id);
+  if (out) out->withdraw_id = g_strdup("dm");
   return n;
 }
 
@@ -225,7 +230,8 @@ GNotification *nostr_notify_build_group(const char *group_display_name,
                                         int kind,
                                         const char *content_utf8,
                                         const char *relay_url,
-                                        NostrNotifyBuild *out) {
+                                        const char *account,
+                                     NostrNotifyBuild *out) {
   char *uri = h_tag ? nostr_notify_group_deep_link_uri(event_id_hex, kind, relay_url)
                     : NULL;
   if (!uri) {
@@ -239,7 +245,8 @@ GNotification *nostr_notify_build_group(const char *group_display_name,
       (group_display_name && *group_display_name)
           ? NULL
           : nostr_notify_group_fallback_title(h_tag, relay_url);
-  const char *title = fallback ? fallback : group_display_name;
+  const char *title = content_utf8 ? (fallback ? fallback : group_display_name)
+                                   : "New Group Message";
   g_autofree char *safe_title = g_markup_escape_text(title, -1);
   g_autofree char *body = content_utf8 ? truncate_utf8(content_utf8, 80) : g_strdup(kGroupFixedBody);
 
@@ -248,11 +255,14 @@ GNotification *nostr_notify_build_group(const char *group_display_name,
   g_notification_set_priority(n, G_NOTIFICATION_PRIORITY_NORMAL);
   g_notification_set_category(n, kGroupCategory);
 
-  g_notification_set_default_action_and_target(n, "app.open-in-gnostr",
-                                               "s", uri);
+  set_open_action(n, uri, account);
   g_free(uri);
 
-  if (out) out->withdraw_id = group_withdraw_id(relay_url, h_tag);
+  if (out) {
+    g_autofree gchar *key = group_withdraw_id(relay_url, h_tag);
+    out->withdraw_id = content_utf8 ? g_steal_pointer(&key)
+                                   : g_compute_checksum_for_string(G_CHECKSUM_SHA256, key, -1);
+  }
   return n;
 }
 

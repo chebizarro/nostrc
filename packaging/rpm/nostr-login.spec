@@ -472,6 +472,7 @@ Summary:        Nostr NIP-29 + NIP-17 background notification daemon (Wave 4)
 Requires:       libnostr%{?_isa} = %{version}-%{release}
 Requires:       libnostr-nips%{?_isa} = %{version}-%{release}
 Requires:       glib2
+Requires:       nostr-dispatcher
 Recommends:     nostrc-session-relay%{?_isa} = %{version}-%{release}
 Recommends:     nostr-dav%{?_isa} = %{version}-%{release}
 %{?systemd_requires}
@@ -1331,6 +1332,8 @@ fi
 %dir %{_datadir}/nostr-notify
 %{_datadir}/nostr-notify/nostr-notify.conf.example
 %{_datadir}/dbus-1/interfaces/org.nostr.NotifyDaemon1.xml
+%{_datadir}/applications/org.nostr.NotifyDaemon.desktop
+%{_datadir}/dbus-1/services/org.nostr.NotifyDaemon.service
 
 %files -n libnostr-publish
 %license LICENSE
