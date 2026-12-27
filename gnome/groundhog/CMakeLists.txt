@@ -2265,6 +2265,11 @@ if (TARGET groundhog-account-store AND TARGET groundhog-notifier AND GROUNDHOG_E
       ${GROUNDHOG_CONVERSATION_INFO_SOURCES})
     target_link_libraries(test-groundhog-privacy-e2e PRIVATE groundhog-conversation-ui)
     target_compile_definitions(test-groundhog-privacy-e2e PRIVATE GH_PRIVACY_GUI=1)
+    # PT-1 through the real window, composer and Conversation Info dialog;
+    # it self-skips (77) without a display.
+    add_test(NAME groundhog-privacy-pt1-gui COMMAND test-groundhog-privacy-e2e --gui)
+    set_tests_properties(groundhog-privacy-pt1-gui PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
+      ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals;G_MESSAGES_DEBUG=all")
   endif()
   target_sources(groundhog PRIVATE ${GROUNDHOG_CONVERSATION_INFO_SOURCES})
   target_compile_definitions(groundhog PRIVATE GROUNDHOG_HAVE_CONVERSATION_INFO=1)
