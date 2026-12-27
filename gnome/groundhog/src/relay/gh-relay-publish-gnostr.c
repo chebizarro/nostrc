@@ -321,7 +321,9 @@ close_publish(gpointer data, gpointer transport_data)
   g_atomic_int_set(&handle->closed, TRUE);
   g_cancellable_cancel(handle->cancellable);
   g_signal_handlers_disconnect_by_data(handle->relay, handle);
-  gnostr_relay_disconnect(handle->relay);
+  /* Stop I/O now; final wrapper disposal hands the join to the relay
+   * runtime. In-flight writes keep the wrapper (and its core) alive. */
+  nostr_relay_request_close(gnostr_relay_get_core_relay(handle->relay));
   handle_unref(handle);
 }
 

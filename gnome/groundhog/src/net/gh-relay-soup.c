@@ -35,6 +35,7 @@ typedef struct {
   NostrFilters *filters;
   gchar *sub_id;               /* the live REQ's id, NULL when none */
   guint sub_serial;
+  gint64 req_started_at;       /* wall-clock seconds, like EVENT created_at */
   gboolean caught_up;          /* matching EOSE for this REQ, not an older connection */
   GSource *retry;
   guint retry_seconds;
@@ -182,6 +183,7 @@ send_req(SoupHandle *handle)
                           "REQ serialization failed");
     return;
   }
+  handle->req_started_at = g_get_real_time() / G_USEC_PER_SEC;
   send_text(handle, frame);
   free(frame);
 }
@@ -222,9 +224,10 @@ scope_message(SoupHandle *handle, NostrEnvelope *envelope)
       return;
     char *json = nostr_event_serialize_compact(event->event);
     if (json) {
-      /* Stored replay before EOSE is not evidence of a healthy live
-       * connection: a relay may replay and immediately kick us each time. */
-      if (handle->caught_up)
+      /* Before EOSE (which some relays omit), only an event newer than
+       * this REQ is a liveness signal. Old replay must not defeat backoff. */
+      if (handle->caught_up ||
+          nostr_event_get_created_at(event->event) > handle->req_started_at)
         handle->retry_seconds = 1;
       gh_relay_scope_event(handle->scope, handle->url, json);
     }

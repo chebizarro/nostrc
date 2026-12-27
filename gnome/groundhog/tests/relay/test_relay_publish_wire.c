@@ -5,6 +5,8 @@
 #include "wire-tor.h"
 
 #include <nostr-gobject-1.0/nostr_relay.h>
+
+#include "relay-private.h"
 #include <glib/gstdio.h>
 #include <time.h>
 
@@ -304,7 +306,13 @@ cancel_on_ok_hook(GSignalInvocationHint *hint, guint n_values,
                 gh_relay_publish_get_event_id(state->publish)) != 0)
     return TRUE;
   state->hooked++;
+  NostrRelay *core = gnostr_relay_get_core_relay(g_value_get_object(&values[0]));
+  g_assert_nonnull(core);
+  /* Hold the real worker join open until owner-context cancellation returns.
+   * A synchronous disconnect here would deadlock (bounded by CTest). */
+  go_wait_group_add(&core->priv->workers, 1);
   gh_relay_publish_cancel(state->publish);
+  go_wait_group_done(&core->priv->workers);
   return FALSE; /* removes the hook */
 }
 

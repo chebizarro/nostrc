@@ -219,11 +219,11 @@ closed_address(void)
 }
 
 static gchar *
-signed_json(const gchar *content)
+signed_json_at(const gchar *content, gint64 created_at)
 {
   NostrEvent *event = nostr_event_new();
   nostr_event_set_kind(event, 1);
-  nostr_event_set_created_at(event, 1700000000);
+  nostr_event_set_created_at(event, created_at);
   nostr_event_set_content(event, content);
   g_assert_cmpint(nostr_event_sign(event, SECRET), ==, 0);
   char *json = nostr_event_serialize_compact(event);
@@ -231,6 +231,12 @@ signed_json(const gchar *content)
   gchar *copy = g_strdup(json);
   free(json);
   return copy;
+}
+
+static gchar *
+signed_json(const gchar *content)
+{
+  return signed_json_at(content, 1700000000);
 }
 
 static NostrFilters *
@@ -1394,6 +1400,47 @@ test_replayed_history_preserves_backoff(void)
   relay_clear(&relay);
 }
 
+static gboolean
+live_req_after_two_disconnects(gpointer data)
+{
+  WireRelay *relay = data;
+  return relay->connections->len >= 3 &&
+    g_hash_table_size(wire_subs(g_ptr_array_index(relay->connections, 2))) > 0;
+}
+
+static void
+test_live_event_without_eose_resets_backoff(void)
+{
+  WireRelay relay = { .serve = TRUE, .no_eose = TRUE, .close_on_connect = TRUE };
+  relay_init(&relay);
+  ScopeSeen seen = { 0 };
+  gpointer handle = NULL;
+  const GhRelayTransport transport = { .open = capture_soup_open, .close = capture_soup_close };
+  GhRelayScope *scope = gh_relay_scope_new_with_transport(1, any_filters(), &transport,
+                                                         &handle, on_scope, &seen);
+  g_assert_true(gh_relay_scope_add_url(scope, relay.url, NULL));
+  gh_relay_scope_start(scope);
+  wait_at_least(&seen.disconnected, 2);
+  relay.close_on_connect = FALSE;
+  spin_until(live_req_after_two_disconnects, &relay);
+  g_assert_cmpuint(gh_relay_soup_scope_get_retry_seconds(handle), >=, 4);
+
+  /* One tick past the current whole second is strictly newer than the REQ,
+   * even when the test reaches this barrier in the same second. */
+  g_autofree gchar *live = signed_json_at("new event without EOSE",
+                                        g_get_real_time() / G_USEC_PER_SEC + 1);
+  wire_relay_inject(&relay, live);
+  wait_at_least(&seen.events, 1);
+  g_assert_cmpuint(seen.eoses, ==, 0);
+  g_assert_cmpuint(gh_relay_soup_scope_get_retry_seconds(handle), ==, 1);
+
+  gh_relay_scope_cancel(scope);
+  gh_relay_scope_unref(scope);
+  g_assert_null(handle);
+  g_free(seen.last_error);
+  relay_clear(&relay);
+}
+
 static void
 test_direct_untrusted_socket_filter(void)
 {
@@ -2274,6 +2321,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/net/upgrade-close-recovery", test_upgrade_close_recovery);
   g_test_add_func("/groundhog/net/rootless-url-requests-root", test_rootless_url_requests_root);
   g_test_add_func("/groundhog/net/direct-untrusted-socket-filter", test_direct_untrusted_socket_filter);
+  g_test_add_func("/groundhog/net/live-event-without-eose-resets-backoff", test_live_event_without_eose_resets_backoff);
   g_test_add_func("/groundhog/net/replayed-history-preserves-backoff", test_replayed_history_preserves_backoff);
   g_test_add_func("/groundhog/net/no-session-refuses", test_no_session_refuses);
   g_test_add_func("/groundhog/net/nip11-document", test_nip11_document);
