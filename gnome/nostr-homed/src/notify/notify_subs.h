@@ -67,14 +67,6 @@ typedef struct {
    * The daemon binds this at initialization. */
   GApplication *app;
 
-  /* Cursor bookkeeping — persisted in ~/.local/state/nostr-notify/cursor
-   * (0600, atomic tmp+rename). Read at start; refreshed on every
-   * successful notification send. */
-  int64_t last_seen_created_at;
-
-  /* Daemon start time (Unix seconds) — used as the older bound for
-   * catch-up suppression: skip events with created_at < daemon_start - 600. */
-  int64_t daemon_start_unix;
 } NostrNotifySubsCtx;
 
 /*

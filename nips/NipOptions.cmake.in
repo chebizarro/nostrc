@@ -327,6 +327,11 @@ if(ENABLE_NIP98)
     add_subdirectory(nips/nip98)
 endif()
 
+option(ENABLE_NIP82 "Enable nip82 (Software Applications)" ON)
+if(ENABLE_NIP82)
+    add_subdirectory(nips/nip82)
+endif()
+
 # Blossom (NIP-B0): Blob Storage Protocol
 option(ENABLE_NIPB0 "Enable nipb0 (Blossom Client Protocol)" ON)
 if(ENABLE_NIPB0)

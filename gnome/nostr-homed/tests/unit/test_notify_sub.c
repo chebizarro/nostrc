@@ -127,7 +127,7 @@ static void assert_dm_opacity(void) {
    * does NOT leak the full giftwrap id (only an internal 8-hex prefix
    * used as a coalescing key). */
   NostrNotifyBuild build; memset(&build, 0, sizeof build);
-  GNotification *n = nostr_notify_build_dm(k_giftwrap, "wss://inbox.example.com", &build);
+  GNotification *n = nostr_notify_build_dm(k_giftwrap, "wss://inbox.example.com", NULL, &build);
   if (!n || !build.withdraw_id) {
     fprintf(stderr, "test_notify_sub: build_dm returned NULL\n");
     exit(1);
@@ -144,7 +144,7 @@ static void assert_dm_opacity(void) {
   /* Truncated event id (63 chars) MUST refuse to build — a malformed id
    * cannot advertise a broken deep link. */
   memset(&build, 0, sizeof build);
-  n = nostr_notify_build_dm("deadbeef", NULL, &build);
+  n = nostr_notify_build_dm("deadbeef", NULL, NULL, &build);
   if (n) {
     fprintf(stderr, "test_notify_sub: build_dm accepted short id\n");
     exit(1);
@@ -211,7 +211,7 @@ static void assert_group_preview_truncation(void) {
 
   NostrNotifyBuild build; memset(&build, 0, sizeof build);
   GNotification *n = nostr_notify_build_group("Group", h_tag, event_id, 11, "hi",
-                                              "wss://groups.example.com", &build);
+                                              "wss://groups.example.com", NULL, &build);
   if (!n || !build.withdraw_id) {
     fprintf(stderr, "test_notify_sub: build_group returned NULL\n");
     exit(1);
@@ -219,7 +219,7 @@ static void assert_group_preview_truncation(void) {
   nostr_notify_build_dispose(&build);
   g_object_unref(n);
   memset(&build, 0, sizeof build);
-  if (nostr_notify_build_group(NULL, h_tag, event_id, 1, "hi", NULL, &build)) {
+  if (nostr_notify_build_group(NULL, h_tag, event_id, 1, "hi", NULL, NULL, &build)) {
     fprintf(stderr, "test_notify_sub: build_group accepted kind 1\n");
     exit(1);
   }
@@ -235,9 +235,9 @@ static void assert_group_keyed_by_relay(void) {
   NostrNotifyBuild a, b;
   memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
   GNotification *na = nostr_notify_build_group(NULL, h, eid, 9, "x",
-                                               "wss://relay-a.example", &a);
+                                               "wss://relay-a.example", NULL, &a);
   GNotification *nb = nostr_notify_build_group(NULL, h, eid, 9, "x",
-                                               "wss://relay-b.example", &b);
+                                               "wss://relay-b.example", NULL, &b);
   if (!na || !nb || !a.withdraw_id || !b.withdraw_id ||
       strcmp(a.withdraw_id, b.withdraw_id) == 0) {
     fprintf(stderr, "test_notify_sub: forks share withdraw id %s / %s\n",

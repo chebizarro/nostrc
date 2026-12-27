@@ -1,0 +1,8 @@
+include_guard(DIRECTORY)
+if(COMMAND nostrc_add_test_owners)
+  foreach(test IN ITEMS test_nip82 test_nip82_dpkg)
+    if(TEST "${test}")
+      nostrc_add_test_owners("${test}" OWNER nip82.test_inputs)
+    endif()
+  endforeach()
+endif()

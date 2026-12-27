@@ -355,7 +355,7 @@ nss_notify_conf_init(NssNotifyConf *c)
   c->home_relays = g_new0(gchar *, 1);
   c->notify_groups = TRUE;
   c->notify_dms = TRUE;
-  c->group_preview = TRUE;
+  c->group_preview = FALSE;
   c->sound = FALSE;
 }
 

@@ -1915,6 +1915,7 @@ if (TARGET groundhog-store AND TARGET groundhog-conversations)
   target_include_directories(groundhog-notifier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/app)
   target_link_libraries(groundhog-notifier PUBLIC groundhog-ui groundhog-conversations
     groundhog-store)
+  target_include_directories(groundhog-notifier PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../common)
   target_compile_options(groundhog-notifier PRIVATE -Wall -Wextra -Werror)
   if (TARGET test-groundhog-account-store)
     target_link_libraries(test-groundhog-account-store PRIVATE groundhog-notifier)
@@ -1940,6 +1941,21 @@ if (TARGET groundhog-store AND TARGET groundhog-conversations)
     groundhog_store_link_sqlcipher_first(test-groundhog-notifier)
     add_dependencies(test-groundhog-notifier groundhog-test-schemas)
     add_test(NAME groundhog-notifier COMMAND test-groundhog-notifier)
+    pkg_check_modules(GROUNDHOG_NOTIFY_TEST QUIET IMPORTED_TARGET libsoup-3.0)
+    if(TARGET nostr-notify-daemon AND GROUNDHOG_NOTIFY_TEST_FOUND)
+      set(_notify_test_services "${CMAKE_CURRENT_BINARY_DIR}/notify-test-services/$<CONFIG>")
+      file(GENERATE OUTPUT "${_notify_test_services}/org.nostr.NotifyDaemon.service"
+        CONTENT "[D-BUS Service]
+Name=org.nostr.NotifyDaemon
+Exec=\"$<TARGET_FILE:nostr-notify-daemon>\"
+")
+      target_compile_definitions(test-groundhog-notifier PRIVATE
+        GH_TEST_NOTIFY_DAEMON="$<TARGET_FILE:nostr-notify-daemon>"
+        GH_TEST_NOTIFY_SERVICES="${_notify_test_services}")
+      target_include_directories(test-groundhog-notifier PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../common)
+      target_link_libraries(test-groundhog-notifier PRIVATE PkgConfig::GROUNDHOG_NOTIFY_TEST)
+      add_dependencies(test-groundhog-notifier nostr-notify-daemon)
+    endif()
     set_tests_properties(groundhog-notifier PROPERTIES TIMEOUT 120
       ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals")
     add_test(NAME groundhog-notifier-gui COMMAND test-groundhog-notifier --gui)

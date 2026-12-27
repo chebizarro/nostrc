@@ -18,7 +18,7 @@ upstream_mode = direct
 # Home relays — a semicolon-separated list of wss:// or ws:// URLs.
 # Ignored when the signer's GetRelays returns a non-empty list. This is
 # the only field the daemon reads for its direct upstream mode.
-home_relays = wss://relay.damus.io;wss://nostr.wine
+home_relays = wss://nos.lol;wss://nostr.wine
 
 # ─── Presentation (read by the daemon at start; Nostr Settings'
 # Notifications page writes them — restart the service to apply) ────────
@@ -34,8 +34,8 @@ home_relays = wss://relay.damus.io;wss://nostr.wine
 #                  false = not subscribed. Both false: the daemon idles.
 #notify_dms = true
 # group_preview  — show an 80-char plaintext preview of group messages;
-#                  false = the group name and a fixed body, like DMs.
-#group_preview = true
+#                  false = a generic title and body with no group or sender name.
+#group_preview = false
 # sound          — play the desktop's "message-new-instant" sound with each
 #                  notification (via libcanberra when installed; otherwise
 #                  a no-op, logged once).

@@ -1650,6 +1650,7 @@ notifier_init(GhAppServices *self, GError **error)
 {
   (void)error;
   GhNotifierConfig config = {
+    .coordinate_delivery = TRUE,
     .settings = self->settings,
     .conversations = self->conversations,
     .room_state = notifier_room_state,

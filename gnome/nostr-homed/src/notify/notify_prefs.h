@@ -4,7 +4,7 @@
  *
  *   notify_groups  bool, default true   NIP-29 group messages (kinds 9-12)
  *   notify_dms     bool, default true   NIP-17 gift wraps (kind 1059) to you
- *   group_preview  bool, default true   false = fixed body, like DMs
+ *   group_preview  bool, default false  false = generic title and body
  *   sound          bool, default false  play the desktop's message sound
  *
  * DM bodies stay opaque regardless (§3.3 D3 F14). A malformed value keeps

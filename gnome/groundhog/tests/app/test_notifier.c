@@ -16,6 +16,10 @@
 #include "fake-gtk-notifications.h"
 #include "nostrc-test-bus.h"
 #include "nostrc-test-gdk-frame.h"
+#ifdef GH_TEST_NOTIFY_DAEMON
+#include "gn-notify-owner.h"
+#include "../relay/wire-relay.h"
+#endif
 
 #include "nostr-event.h"
 #include "nostr-keys.h"
@@ -121,6 +125,7 @@ typedef struct {
   GArray *sounds;                    /* gint64 monotonic */
   gint64 last_seen;                  /* the last-seen marker offered (N1); 0 none */
   guint last_seen_asked;
+  gboolean coordinate_delivery;
   gboolean dnd;                      /* the desktop's Do Not Disturb */
   GArray *ringer;                    /* gboolean: each "ringer" emission */
 } Fixture;
@@ -207,6 +212,7 @@ static GhNotifier *
 notifier_new(Fixture *f)
 {
   GhNotifierConfig config = {
+    .coordinate_delivery = f->coordinate_delivery,
     .settings = f->settings,
     .conversations = f->model,
     .clock = f->clock,
@@ -960,6 +966,250 @@ test_no4_one_turn(void)
   g_assert_cmpuint(f.sounds->len, ==, 1);
   fixture_down(&f);
 }
+
+#ifdef GH_TEST_NOTIFY_DAEMON
+static void
+notify_signer(GDBusConnection *connection, const gchar *sender, const gchar *path,
+              const gchar *iface, const gchar *method, GVariant *parameters,
+              GDBusMethodInvocation *invocation, gpointer data)
+{
+  (void)connection; (void)sender; (void)path; (void)iface; (void)parameters;
+  WireRelay *relay = data;
+  if (g_str_equal(method, "GetPublicKey")) {
+    g_autofree gchar *npub = npub_of(ACCOUNT_A, FALSE);
+    g_dbus_method_invocation_return_value(invocation, g_variant_new("(s)", npub));
+  } else {
+    GVariantBuilder relays;
+    g_variant_builder_init(&relays, G_VARIANT_TYPE("a{sa{sb}}"));
+    g_variant_builder_add(&relays, "{s@a{sb}}", relay->url,
+                          g_variant_new_array(G_VARIANT_TYPE("{sb}"), NULL, 0));
+    g_dbus_method_invocation_return_value(invocation, g_variant_new("(a{sa{sb}})", &relays));
+  }
+}
+
+static gchar *
+notify_event(WireRelay *relay, gint64 created, guint serial)
+{
+  g_autofree gchar *key = hex_of("notify fixture author");
+  g_autofree gchar *body = g_strdup_printf(CANARY " %u", serial);
+  NostrEvent *event = nostr_event_new();
+  nostr_event_set_created_at(event, created);
+  nostr_event_set_kind(event, 9);
+  nostr_event_set_tags(event, nostr_tags_new(1, nostr_tag_new("h", "private-title-canary", NULL)));
+  nostr_event_set_content(event, body);
+  g_assert_cmpint(nostr_event_sign(event, key), ==, 0);
+  char *raw = nostr_event_serialize_compact(event);
+  nostr_event_free(event);
+  wire_relay_inject(relay, raw);
+  gchar *json = g_strdup(raw);
+  free(raw);
+  return json;
+}
+
+static void
+notify_admit(Fixture *f, WireRelay *relay, const gchar *json)
+{
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhMessage) message = gh_message_new_from_nip29_event(ACCOUNT_A, relay->url, json, &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(message);
+  g_assert_cmpint(gh_conversation_store_add_message(f->model, message, &error), ==, GH_CONVERSATION_ADD_NEW);
+  g_assert_no_error(error);
+  settle(f);
+}
+
+static void
+wait_notification(gboolean added, const gchar *id, guint count)
+{
+  WaitState wait = {0};
+  guint source = g_timeout_add_seconds(8, expire, &wait);
+  while (fake_gtk_notifications_count(fake, added, id) < count && !wait.timed_out)
+    g_main_context_iteration(NULL, TRUE);
+  if (!wait.timed_out)
+    g_source_remove(source);
+  g_assert_cmpuint(fake_gtk_notifications_count(fake, added, id), ==, count);
+}
+
+static void
+notify_dispatcher(GDBusConnection *connection, const gchar *sender, const gchar *path,
+                  const gchar *iface, const gchar *method, GVariant *parameters,
+                  GDBusMethodInvocation *invocation, gpointer data)
+{
+  (void)connection; (void)sender; (void)path; (void)iface; (void)method;
+  const gchar *uri;
+  g_variant_get_child(parameters, 0, "&s", &uri);
+  gchar **opened = data;
+  g_assert_null(*opened);
+  *opened = g_strdup(uri);
+  g_dbus_method_invocation_return_value(invocation, NULL);
+}
+
+static void
+cold_daemon_action(Fixture *f, GDBusConnection *service, GVariant *target)
+{
+  g_autoptr(GError) error = NULL;
+  g_assert_cmpint(gn_notify_request(service, "org.nostr.Dispatcher1", FALSE), ==,
+                  GN_NOTIFY_PRIMARY_OWNER);
+  g_autoptr(GDBusNodeInfo) node = g_dbus_node_info_new_for_xml(
+    "<node><interface name='org.nostr.Dispatcher1'><method name='Open'>"
+    "<arg type='s' direction='in'/><arg type='a{sv}' direction='in'/>"
+    "</method></interface></node>", &error);
+  g_assert_no_error(error);
+  g_autofree gchar *opened = NULL;
+  const GDBusInterfaceVTable vtable = { notify_dispatcher, NULL, NULL, { 0 } };
+  guint registration = g_dbus_connection_register_object(service, "/org/nostr/Dispatcher1",
+    node->interfaces[0], &vtable, &opened, NULL, &error);
+  g_assert_no_error(error);
+
+  const gchar *isolated = nostrc_test_bus_get_dir(bus);
+  GVariantBuilder env;
+  g_variant_builder_init(&env, G_VARIANT_TYPE("a{ss}"));
+  const gchar *vars[] = { "HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_HOME",
+                          "XDG_DATA_DIRS", "XDG_STATE_HOME", "XDG_CACHE_HOME" };
+  for (guint i = 0; i < G_N_ELEMENTS(vars); i++)
+    g_variant_builder_add(&env, "{ss}", vars[i], isolated);
+  g_autoptr(GVariant) updated = g_dbus_connection_call_sync(client(f), GN_NOTIFY_DBUS,
+    GN_NOTIFY_DBUS_PATH, GN_NOTIFY_DBUS, "UpdateActivationEnvironment",
+    g_variant_new("(a{ss})", &env), NULL, G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &error);
+  g_assert_no_error(error);
+
+  /* Unlike calling the callback directly, this has to start a new service
+   * process and activate the action through GApplication's D-Bus export. */
+  GVariantBuilder args;
+  g_variant_builder_init(&args, G_VARIANT_TYPE("av"));
+  g_variant_builder_add(&args, "v", target);
+  g_dbus_connection_call(client(f), "org.nostr.NotifyDaemon", "/org/nostr/NotifyDaemon",
+    "org.gtk.Actions", "Activate", g_variant_new("(sava{sv})", "open-message", &args, NULL),
+    NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, NULL, NULL);
+  WaitState wait = {0};
+  guint timeout = g_timeout_add_seconds(8, expire, &wait);
+  while (!opened && !wait.timed_out)
+    g_main_context_iteration(NULL, TRUE);
+  if (!wait.timed_out)
+    g_source_remove(timeout);
+  const gchar *uri;
+  g_variant_get_child(target, 0, "&s", &uri);
+  g_assert_cmpstr(opened, ==, uri);
+
+  /* The activated GApplication's session connection exits with this
+   * private bus. macOS dbus-daemon does not expose UNIX PIDs for its peers. */
+  g_dbus_connection_unregister_object(service, registration);
+  gn_notify_release(service, "org.nostr.Dispatcher1");
+}
+
+static void
+notify_lease_acquired(GDBusConnection *connection, const gchar *sender, const gchar *path,
+                      const gchar *iface, const gchar *signal, GVariant *parameters,
+                      gpointer data)
+{
+  (void)connection; (void)sender; (void)path; (void)iface; (void)signal; (void)parameters;
+  guint *count = data;
+  (*count)++;
+}
+
+static void
+test_daemon_handoff(void)
+{
+  Fixture f;
+  fixture_up(&f, "hidden", FALSE);
+  g_clear_object(&f.notifier);
+  f.coordinate_delivery = TRUE;
+  f.notifier = notifier_new(&f);
+  WireRelay relay = { .serve = TRUE };
+  relay_init(&relay);
+
+  GDBusConnection *signer = nostrc_test_bus_connect(bus);
+  g_assert_cmpint(gn_notify_request(signer, "org.nostr.Signer", FALSE), ==, GN_NOTIFY_PRIMARY_OWNER);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GDBusNodeInfo) node = g_dbus_node_info_new_for_xml(
+    "<node><interface name='org.nostr.Signer'>"
+    "<method name='GetPublicKey'><arg type='s' direction='out'/></method>"
+    "<method name='GetRelays'><arg type='a{sa{sb}}' direction='out'/></method>"
+    "</interface></node>", &error);
+  g_assert_no_error(error);
+  const GDBusInterfaceVTable signer_vtable = { notify_signer, NULL, NULL, { 0 } };
+  guint registration = g_dbus_connection_register_object(signer, "/org/nostr/signer",
+    node->interfaces[0], &signer_vtable, &relay, NULL, &error);
+  g_assert_no_error(error);
+  const gchar *dir = nostrc_test_bus_get_dir(bus);
+  g_autofree gchar *home = g_strdup_printf("HOME=%s", dir);
+  g_autofree gchar *config = g_strdup_printf("XDG_CONFIG_HOME=%s", dir);
+  const gchar *argv[] = { "/usr/bin/env", home, config, "GNOTIFICATION_BACKEND=gtk",
+                          GH_TEST_NOTIFY_DAEMON, NULL };
+
+  /* A different account in Groundhog does not suppress the daemon. */
+  gh_conversation_store_set_account(f.model, ACCOUNT_B, NULL, NULL, NULL);
+  GSubprocess *child = nostrc_test_bus_spawn_supervised(bus, "notify-daemon.log", NULL, argv);
+  wait_for_reqs(&relay, 2);
+  g_autofree gchar *first = notify_event(&relay, T0, 0);
+  wait_notification(TRUE, NULL, 1);
+  FakeNotificationCall *initial = g_ptr_array_index(fake_gtk_notifications_get_calls(fake), 0);
+  g_assert_cmpstr(initial->app_id, ==, "org.nostr.NotifyDaemon");
+  g_assert_cmpstr(field(initial->notification, "title"), ==, "New Group Message");
+  g_autofree gchar *serialized = g_variant_print(initial->notification, TRUE);
+  g_assert_null(strstr(serialized, CANARY));
+  g_assert_null(strstr(serialized, "private-title-canary"));
+  g_assert_null(strstr(initial->id, "private-title-canary"));
+
+  /* Taking the same account closes the old REQs and withdraws the alert.
+   * The very same event is admitted in Groundhog but not alerted again. */
+  g_autofree gchar *delivery = gn_notify_name(GN_NOTIFY_DELIVERY, ACCOUNT_A);
+  guint acquired = 0;
+  guint acquire_sub = g_dbus_connection_signal_subscribe(client(&f), GN_NOTIFY_DBUS,
+    GN_NOTIFY_DBUS, "NameAcquired", GN_NOTIFY_DBUS_PATH, delivery,
+    G_DBUS_SIGNAL_FLAGS_NONE, notify_lease_acquired, &acquired, NULL);
+  gh_conversation_store_set_account(f.model, ACCOUNT_A, NULL, NULL, NULL);
+  wait_for_close(&relay, 1);
+  wait_for_count(&acquired, 1);
+  g_dbus_connection_signal_unsubscribe(client(&f), acquire_sub);
+  wait_notification(FALSE, initial->id, 1);
+  sync_calls(&f);
+  notify_admit(&f, &relay, first);
+  g_assert_cmpuint(fake_gtk_notifications_count(fake, TRUE, NULL), ==, 1);
+
+  g_autofree gchar *fresh = notify_event(&relay, T0 + 1, 1);
+  notify_admit(&f, &relay, fresh);
+  wait_notification(TRUE, NULL, 2);
+  g_assert_cmpuint(relay.reqs, ==, 2);
+  g_assert_nonnull(shown(GH_NOTIFIER_ID_MESSAGES));
+
+  /* When Groundhog switches away, the daemon resumes live-only. Neither
+   * the old fallback alert nor the event Groundhog just showed is replayed. */
+  gh_conversation_store_set_account(f.model, ACCOUNT_B, NULL, NULL, NULL);
+  wait_for_reqs(&relay, 4);
+  for (guint i = 0; i < 100; i++)
+    g_free(notify_event(&relay, T0 + 2, i + 2));
+  wait_notification(TRUE, NULL, 3);
+  FakeNotificationCall *last = NULL;
+  GPtrArray *calls = fake_gtk_notifications_get_calls(fake);
+  for (guint i = 0; i < calls->len; i++) {
+    FakeNotificationCall *call = calls->pdata[i];
+    if (call->added)
+      last = call;
+  }
+  g_assert_nonnull(last);
+  g_assert_cmpstr(last->app_id, ==, "org.nostr.NotifyDaemon");
+  g_assert_cmpstr(field(last->notification, "body"), ==, "100 new messages");
+
+  g_subprocess_send_signal(child, SIGTERM);
+  wait_for_close(&relay, 2);
+  wait_notification(FALSE, initial->id, 2);
+  /* The supervisor returns only after the daemon's graceful shutdown. */
+  g_assert_true(g_subprocess_wait(child, NULL, &error));
+  g_assert_no_error(error);
+  sync_calls(&f);
+  g_autoptr(GVariant) target = g_variant_lookup_value(initial->notification, "default-action-target",
+                                                     G_VARIANT_TYPE("(ss)"));
+  g_assert_nonnull(target);
+  gh_conversation_store_set_account(f.model, ACCOUNT_A, NULL, NULL, NULL);
+  cold_daemon_action(&f, signer, target);
+  g_assert_cmpuint(relay.reqs, ==, 4);
+  g_dbus_connection_unregister_object(signer, registration);
+  gn_notify_release(signer, "org.nostr.Signer");
+  relay_clear(&relay);
+  fixture_down(&f);
+}
+#endif
 
 /* ---- NO-5 withdrawal ------------------------------------------------------------------------- */
 
@@ -1867,6 +2117,9 @@ main(int argc, char **argv)
     goto out;
   }
   bus = nostrc_test_bus_new(NOSTRC_TEST_BUS_FLAGS_NONE);
+#ifdef GH_TEST_NOTIFY_DAEMON
+  nostrc_test_bus_add_service_dir(bus, GH_TEST_NOTIFY_SERVICES);
+#endif
   nostrc_test_bus_up(bus);
   fake = fake_gtk_notifications_new(nostrc_test_bus_connect(bus));
   nostrc_test_bus_add_func("/groundhog/notifier/no1-hidden", test_no1_hidden);
@@ -1878,6 +2131,9 @@ main(int argc, char **argv)
   nostrc_test_bus_add_func("/groundhog/notifier/no3-suppression", test_no3_suppression);
   nostrc_test_bus_add_func("/groundhog/notifier/no4-burst", test_no4_burst);
   nostrc_test_bus_add_func("/groundhog/notifier/no4-one-turn", test_no4_one_turn);
+#ifdef GH_TEST_NOTIFY_DAEMON
+  nostrc_test_bus_add_func("/groundhog/notifier/daemon-handoff", test_daemon_handoff);
+#endif
   nostrc_test_bus_add_func("/groundhog/notifier/no5-withdrawal", test_no5_withdrawal);
   nostrc_test_bus_add_func("/groundhog/notifier/no6-stale", test_no6_stale);
   nostrc_test_bus_add_func("/groundhog/notifier/no7-mute-storage", test_no7_mute_storage);

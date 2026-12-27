@@ -6,7 +6,7 @@
  * sending GApplication; sharing the ID would break both suppression and
  * activation routing — per §3.3 D4 Finding 4).
  *
- * The default action is `app.open-in-gnostr` carrying a NIP-21 URI
+ * The default action is `app.open-message` carrying an account scope and a NIP-21 URI
  * `nostr:nevent1…` (event id + kind TLV + the relay the event arrived on):
  *   - DM   : kind 1059 (the gift wrap; its random pubkey is NOT encoded)
  *   - Group: kind 9..12 (the NIP-29 `h` tag is inside the signed event and
@@ -52,6 +52,7 @@ typedef struct {
  */
 GNotification *nostr_notify_build_dm(const char *giftwrap_event_id,
                                      const char *relay_url,
+                                     const char *account,
                                      NostrNotifyBuild *out);
 
 /*
@@ -66,7 +67,7 @@ GNotification *nostr_notify_build_dm(const char *giftwrap_event_id,
  * `content_utf8` — plaintext content; may be markup-safe or not. This
  *   function truncates to 80 chars, escapes GTK markup and normalizes
  *   whitespace (Finding 14 asserts ≤80 chars). NULL = no preview
- *   (group_preview = false): the body is nostr_notify_group_fixed_body().
+ *   (group_preview = false): both title and body are generic.
  * `relay_url` — relay the event arrived on (deep-link relay hint); may be
  *   NULL.
  */
@@ -76,7 +77,8 @@ GNotification *nostr_notify_build_group(const char *group_display_name,
                                         int kind,
                                         const char *content_utf8,
                                         const char *relay_url,
-                                        NostrNotifyBuild *out);
+                                        const char *account,
+                                     NostrNotifyBuild *out);
 
 /*
  * Free the withdraw_id string previously produced by a build_ call.
@@ -88,6 +90,8 @@ void nostr_notify_build_dispose(NostrNotifyBuild *b);
  * failing that, org.nostr.Dispatcher1.Open. Returns TRUE on successful
  * dispatch (fire-and-forget).
  */
+char *nostr_notify_action_scope(const char *account, const char *uri);
+
 bool nostr_notify_activate_deep_link(const char *nostr_uri);
 
 /*

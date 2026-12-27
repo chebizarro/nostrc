@@ -62,6 +62,7 @@ Section: libdevel
 Architecture: any
 Multi-Arch: same
 Depends: libnostr2 (= ${binary:Version}),
+         libnostr-nips0 (= ${binary:Version}),
          libnostr-json-dev (= ${binary:Version}),
          libnostrgo-dev (= ${binary:Version}),
          libssl-dev,
@@ -83,8 +84,9 @@ Description: Nostr NIP helper libraries for C (shared)
  Shared NIP libraries built on libnostr that more than one nostrc
  program links, shipped once in a single aggregate package (packaging
  plan decision D-6): libnip19.so.0 (NIP-19 bech32 entities: npub, nsec,
- note, nprofile, nevent, naddr, nrelay) and libnip34.so.0 (NIP-34 git
- collaboration events).
+ note, nprofile, nevent, naddr, nrelay), libnip34.so.0 (NIP-34 git
+ collaboration events), and libnip82.so.0 (NIP-82 software application,
+ release and asset events).
  .
  Consumers include nostr-notify, nostr-share, nostr-settings and
  libhanami0. Pre-1.0: no ABI stability promise beyond the SONAME.
@@ -296,7 +298,7 @@ Architecture: any
 Multi-Arch: foreign
 Pre-Depends: ${misc:Pre-Depends}
 Depends: ${shlibs:Depends}, ${misc:Depends},
-         libnostr2 (= ${binary:Version})
+         libnostr2 (= ${binary:Version}), nostr-dispatcher
 Recommends: nostrc-session-relay (>= ${source:Version}),
             nostr-dav (>= ${source:Version})
 Description: Nostr NIP-29 + NIP-17 background notification daemon (Wave 4)
