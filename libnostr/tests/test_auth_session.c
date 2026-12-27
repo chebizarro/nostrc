@@ -245,6 +245,20 @@ static void test_generations(void) {
     CHECK(nostr_auth_session_get_state(s) == NOSTR_RELAY_AUTH_STATE_SIGNING);
     char id[65];
     send_auth(s, attempt, id);
+    /* A sent AUTH dropped before its OK: the late OK is recognised, inert. */
+    char dropped[65];
+    memcpy(dropped, id, sizeof(dropped));
+    attempt = nostr_auth_session_challenge(s, 0, "c3");
+    CHECK(attempt);
+    CHECK(nostr_auth_session_ok(s, 0, dropped, true, NULL) == NOSTR_AUTH_OK_SUPERSEDED);
+    CHECK(nostr_auth_session_get_state(s) == NOSTR_RELAY_AUTH_STATE_SIGNING);
+    CHECK(!nostr_auth_session_is_authenticated(s));
+    expect_no_resolution(s);
+    send_auth(s, attempt, id);
+    CHECK(nostr_auth_session_fail(s, "write failed"));
+    expect_resolution(s, NOSTR_AUTH_HOLD_REPORT, "sub", REQUIRED, "write failed");
+    CHECK(nostr_auth_session_ok(s, 0, id, true, NULL) == NOSTR_AUTH_OK_SUPERSEDED);
+    expect_no_resolution(s);
     uint64_t gen = nostr_auth_session_get_connection_generation(s);
     CHECK(nostr_auth_session_new_connection(s) == gen + 1);
     CHECK(nostr_auth_session_get_state(s) == NOSTR_RELAY_AUTH_STATE_NONE);

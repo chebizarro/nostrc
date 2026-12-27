@@ -85,11 +85,15 @@ typedef enum {
  * @NOSTR_AUTH_OK_NOT_OURS: not the answer to this connection's AUTH event
  * @NOSTR_AUTH_OK_ACCEPTED: OK true for our AUTH; holds resolve RETRY
  * @NOSTR_AUTH_OK_REJECTED: OK false for our AUTH; holds resolve REPORT
+ * @NOSTR_AUTH_OK_SUPERSEDED: the late answer to an AUTH this connection sent
+ *   before it was dropped (new challenge, identity change, fail()); it
+ *   changes nothing, and the caller should not report it as another OK
  */
 typedef enum {
     NOSTR_AUTH_OK_NOT_OURS = 0,
     NOSTR_AUTH_OK_ACCEPTED,
-    NOSTR_AUTH_OK_REJECTED
+    NOSTR_AUTH_OK_REJECTED,
+    NOSTR_AUTH_OK_SUPERSEDED
 } NostrAuthOkMatch;
 
 typedef enum {

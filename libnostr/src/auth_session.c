@@ -88,6 +88,10 @@ typedef struct {
     char *reason; /* NULL: reported already, only the retry is pending */
 } AuthHold;
 
+/* AUTH events of this connection dropped before their OK, remembered so a
+ * late OK is recognised as ours (the most recent ones). */
+#define SUPERSEDED_IDS 8
+
 struct NostrAuthSession {
     char *url;
     NostrRelayAuthPolicy policy;
@@ -108,6 +112,8 @@ struct NostrAuthSession {
     char *template_json;    /* SIGNING: the template of attempt */
     char nonce[32];         /* SIGNING: the template's nonce */
     char event_id[65];      /* SENT: the AUTH awaiting its OK; then the last answered */
+    char superseded[SUPERSEDED_IDS][65];
+    unsigned n_superseded;  /* ring: total ever stored on this connection */
     AuthHold *holds;
     size_t n_holds, cap_holds;
     /* resolutions not yet taken: queue[head..len) */
@@ -205,8 +211,11 @@ static bool hold(NostrAuthSession *s, const char *key, const char *reason) {
     return true;
 }
 
-/* Forgets the attempt being signed or sent: its token no longer matches. */
+/* Forgets the attempt being signed or sent: its token no longer matches. A
+ * sent AUTH's id is kept so its late OK is not mistaken for another one. */
 static void drop_attempt(NostrAuthSession *s) {
+    if (s->state == NOSTR_RELAY_AUTH_STATE_SENT && s->event_id[0])
+        memcpy(s->superseded[s->n_superseded++ % SUPERSEDED_IDS], s->event_id, 65);
     s->attempt++;
     free(s->template_json);
     s->template_json = NULL;
@@ -296,7 +305,7 @@ uint64_t nostr_auth_session_set_identity(NostrAuthSession *s, bool enabled,
 
 uint64_t nostr_auth_session_new_connection(NostrAuthSession *s) {
     if (!s) return 0;
-    if (in_flight(s)) drop_attempt(s);
+    s->attempt++; /* any attempt of the old connection is stale */
     free(s->template_json);
     s->template_json = NULL;
     free(s->challenge);
@@ -308,6 +317,7 @@ uint64_t nostr_auth_session_new_connection(NostrAuthSession *s) {
     s->authenticated = false;
     s->rejections = 0;
     s->event_id[0] = '\0';
+    s->n_superseded = 0;
     clear_holds(s);
     clear_queue(s);
     return s->connection_generation;
@@ -411,11 +421,19 @@ bool nostr_auth_session_signed(NostrAuthSession *s, uint64_t attempt,
     return true;
 }
 
+static bool is_superseded(const NostrAuthSession *s, const char *event_id) {
+    unsigned n = s->n_superseded < SUPERSEDED_IDS ? s->n_superseded : SUPERSEDED_IDS;
+    for (unsigned i = 0; i < n; i++)
+        if (strcmp(s->superseded[i], event_id) == 0) return true;
+    return false;
+}
+
 NostrAuthOkMatch nostr_auth_session_ok(NostrAuthSession *s, uint64_t connection_generation,
                                        const char *event_id, bool ok, const char *reason) {
-    if (!s || !is_current(s, connection_generation) || !event_id ||
-        s->state != NOSTR_RELAY_AUTH_STATE_SENT || strcmp(s->event_id, event_id) != 0)
+    if (!s || !is_current(s, connection_generation) || !event_id || !*event_id)
         return NOSTR_AUTH_OK_NOT_OURS;
+    if (s->state != NOSTR_RELAY_AUTH_STATE_SENT || strcmp(s->event_id, event_id) != 0)
+        return is_superseded(s, event_id) ? NOSTR_AUTH_OK_SUPERSEDED : NOSTR_AUTH_OK_NOT_OURS;
     if (ok) {
         s->state = NOSTR_RELAY_AUTH_STATE_ACCEPTED;
         s->authenticated = true;
