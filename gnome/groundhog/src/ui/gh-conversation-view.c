@@ -4,6 +4,7 @@
 #include "gh-emoji.h"
 #include "gh-conversation-private.h"
 #include "gh-link-policy.h"
+#include "gh-net-session.h"
 #include "gh-display-name.h"
 #include "gh-shell.h"
 #include "gh-window.h"
@@ -813,6 +814,7 @@ struct _GhConversationView {
   AdwBanner *banner;
   AdwBanner *visibility_banner;
   AdwBanner *history_banner;
+  AdwBanner *group_banner;
   GtkScrolledWindow *scroller;
   GtkListView *message_list;
   GtkWidget *loading_box;
@@ -931,7 +933,7 @@ struct _GhConversationView {
 enum { PROP_0, PROP_CONVERSATION, PROP_COMPACT, PROP_SETTINGS, PROP_RECIPIENT_WITHOUT_INBOX, N_PROPS };
 static GParamSpec *props[N_PROPS];
 
-enum { SIGNAL_RETRY_REQUESTED, SIGNAL_UNLOCK_REQUESTED, SIGNAL_OPEN_URI, SIGNAL_COPY_TEXT,
+enum { SIGNAL_CAN_REMOVE_GROUP_MESSAGE, SIGNAL_REMOVE_GROUP_MESSAGE, SIGNAL_GROUP_RETRY, SIGNAL_RETRY_REQUESTED, SIGNAL_UNLOCK_REQUESTED, SIGNAL_OPEN_URI, SIGNAL_OPEN_NOSTR_LINK, SIGNAL_COPY_TEXT,
        SIGNAL_PREVIEW_CHANGED, SIGNAL_RENDER_CHANGED, SIGNAL_ACTIONS_CHANGED,
        SIGNAL_PUBLIC_REFERENCE_ACTION, N_SIGNALS };
 static guint signals[N_SIGNALS];
@@ -1884,6 +1886,23 @@ leave_conversation_previews(GhConversationView *self)
   g_clear_pointer(&self->pending_link, g_free);
 }
 
+void
+gh_conversation_view_set_group_banner(GhConversationView *self, const gchar *title,
+                                      gboolean can_retry)
+{
+  g_return_if_fail(GH_IS_CONVERSATION_VIEW(self));
+  adw_banner_set_title(self->group_banner, title ? title : "");
+  adw_banner_set_button_label(self->group_banner, can_retry ? _("Retry") : NULL);
+  adw_banner_set_revealed(self->group_banner, title != NULL);
+}
+
+static void
+on_group_retry(AdwBanner *banner, GhConversationView *self)
+{
+  (void)banner;
+  g_signal_emit(self, signals[SIGNAL_GROUP_RETRY], 0);
+}
+
 static void
 sync_history_partial(GhConversationView *self)
 {
@@ -2245,7 +2264,7 @@ confirmation_body(GhLinkConfirmReasons reasons, gboolean tor, const gchar *open_
   GString *body = g_string_new(NULL);
   if (tor)
     g_string_append(body, _("Your browser doesn't use Groundhog's Tor connection, so the "
-                            "website will see your IP address. "));
+                            "website may see your IP address. "));
   if (reasons & GH_LINK_CONFIRM_IDN)
     g_string_append(body, _("This address uses letters that can look like other letters, "
                             "so it may not be the website it seems to be. "));
@@ -2262,6 +2281,12 @@ confirmation_body(GhLinkConfirmReasons reasons, gboolean tor, const gchar *open_
 static void
 open_link(GhConversationView *self, const gchar *uri)
 {
+  if (uri && g_str_has_prefix(uri, "nostr:")) {
+    gboolean handled = FALSE;
+    g_signal_emit(self, signals[SIGNAL_OPEN_NOSTR_LINK], 0, uri, &handled);
+    if (handled)
+      return;
+  }
   GhLinkConfirmReasons reasons = GH_LINK_CONFIRM_NONE;
   g_autofree gchar *open_uri = NULL;
   GhLinkAction action = gh_link_policy_classify(uri, &reasons, &open_uri);
@@ -2512,6 +2537,10 @@ previews_allowed(GhConversationView *self, Preview *preview)
 static gboolean
 tor_mode(GhConversationView *self)
 {
+  g_autoptr(GhNetSession) session = gh_net_session_dup_default();
+  if (session)
+    return gh_net_session_get_mode(session) == GH_NET_MODE_TOR;
+
   g_autofree gchar *mode = self->settings && settings_has_key(self->settings, NETWORK_MODE_KEY)
                              ? g_settings_get_string(self->settings, NETWORK_MODE_KEY)
                              : NULL;
@@ -3169,6 +3198,26 @@ action_copy_text(GtkWidget *widget, const char *name, GVariant *parameter)
 /* ---- Delete for Me / Delete for Everyone (groundhog/bubble-menu) ------------------------ */
 
 gboolean
+gh_conversation_view_can_remove_group_message(GhConversationView *self, GhMessage *message)
+{
+  gboolean allowed = FALSE;
+  if (!self->read_only && self->conversation && message)
+    g_signal_emit(self, signals[SIGNAL_CAN_REMOVE_GROUP_MESSAGE], 0, message, &allowed);
+  return allowed;
+}
+
+static void
+action_remove_group_message(GtkWidget *widget, const gchar *name, GVariant *parameter)
+{
+  (void)name;
+  GhConversationView *self = GH_CONVERSATION_VIEW(widget);
+  GhMessage *message = self->conversation ? gh_conversation_lookup_message(
+    self->conversation, g_variant_get_string(parameter, NULL)) : NULL;
+  if (gh_conversation_view_can_remove_group_message(self, message))
+    g_signal_emit(self, signals[SIGNAL_REMOVE_GROUP_MESSAGE], 0, message);
+}
+
+gboolean
 gh_conversation_view_can_delete_message(GhConversationView *self, GhMessage *message,
                                         gboolean for_everyone)
 {
@@ -3802,10 +3851,20 @@ gh_conversation_view_class_init(GhConversationViewClass *klass)
     NULL, G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS);
   g_object_class_install_properties(object_class, N_PROPS, props);
 
+  signals[SIGNAL_CAN_REMOVE_GROUP_MESSAGE] = g_signal_new("can-remove-group-message",
+    G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, g_signal_accumulator_true_handled,
+    NULL, NULL, G_TYPE_BOOLEAN, 1, GH_TYPE_MESSAGE);
+  signals[SIGNAL_REMOVE_GROUP_MESSAGE] = g_signal_new("remove-group-message",
+    G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, GH_TYPE_MESSAGE);
+  signals[SIGNAL_GROUP_RETRY] = g_signal_new("group-retry", G_TYPE_FROM_CLASS(klass),
+    G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
   signals[SIGNAL_RETRY_REQUESTED] = g_signal_new("retry-requested", G_TYPE_FROM_CLASS(klass),
     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, GH_TYPE_MESSAGE);
   signals[SIGNAL_UNLOCK_REQUESTED] = g_signal_new("unlock-requested", G_TYPE_FROM_CLASS(klass),
     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
+  signals[SIGNAL_OPEN_NOSTR_LINK] = g_signal_new("open-nostr-link", G_TYPE_FROM_CLASS(klass),
+    G_SIGNAL_RUN_LAST, 0, g_signal_accumulator_true_handled, NULL, NULL,
+    G_TYPE_BOOLEAN, 1, G_TYPE_STRING);
   signals[SIGNAL_OPEN_URI] = g_signal_new_class_handler("open-uri", G_TYPE_FROM_CLASS(klass),
     G_SIGNAL_RUN_LAST, G_CALLBACK(gh_conversation_view_real_open_uri), NULL, NULL, NULL,
     G_TYPE_NONE, 1, G_TYPE_STRING);
@@ -3834,6 +3893,8 @@ gh_conversation_view_class_init(GhConversationViewClass *klass)
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, loading_box);
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, visibility_banner);
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, history_banner);
+  gtk_widget_class_bind_template_child(widget_class, GhConversationView, group_banner);
+  gtk_widget_class_bind_template_callback(widget_class, on_group_retry);
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, jump_button);
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, jump_count);
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, locked_row);
@@ -3855,6 +3916,8 @@ gh_conversation_view_class_init(GhConversationViewClass *klass)
                                   action_copy_message);
   gtk_widget_class_install_action(widget_class, "conversation.copy-text", "s",
                                   action_copy_text);
+  gtk_widget_class_install_action(widget_class, "conversation.remove-group-message", "s",
+                                  action_remove_group_message);
   gtk_widget_class_install_action(widget_class, "conversation.delete-message", "(sb)",
                                   action_delete_message);
   gtk_widget_class_install_action(widget_class, "conversation.share-reference", "s",

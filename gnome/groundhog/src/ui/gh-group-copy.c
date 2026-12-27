@@ -82,13 +82,13 @@ const gchar *
 gh_group_contact_copy(gboolean creating, gboolean tor)
 {
   if (creating)
-    return tor ? _("Groundhog connects through Tor, so it learns your public key but not your "
-                   "IP address, and makes you the group’s admin. Nothing is sent until you "
+    return tor ? _("The relay learns your public key but not your IP address, because Groundhog "
+                   "connects through Tor. The relay makes you the group’s admin. Nothing is sent until you "
                    "choose Create.")
                : _("It learns your public key and your IP address, and makes you the group’s "
                    "admin. Nothing is sent until you choose Create.");
-  return tor ? _("Groundhog connects through Tor, so it learns your public key but not your IP "
-                 "address. Nothing is sent until you choose Join.")
+  return tor ? _("The relay learns your public key but not your IP address, because Groundhog "
+                 "connects through Tor. Nothing is sent until you choose Join.")
              : _("It learns your public key and your IP address. Nothing is sent until you "
                  "choose Join.");
 }

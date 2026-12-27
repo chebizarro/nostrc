@@ -683,7 +683,9 @@ lookup_item(GhNewMessagePage *self, const GhRecipientInput *input)
   item->address = g_strdup(input->nip05);
   item->icon_name = g_strdup("system-search-symbolic");
   g_autofree gchar *mode = settings_string(self->config.settings, "network-mode", "system");
-  gboolean tor = gh_net_mode_from_string(mode) == GH_NET_MODE_TOR;
+  g_autoptr(GhNetSession) session = gh_net_session_dup_default();
+  gboolean tor = (session ? gh_net_session_get_mode(session) : gh_net_mode_from_string(mode)) ==
+    GH_NET_MODE_TOR;
   g_autofree gchar *subtitle = NULL;
   if (!self->config.nip05) {
     subtitle = g_strdup(_("Looking up addresses isn't available in this version"));

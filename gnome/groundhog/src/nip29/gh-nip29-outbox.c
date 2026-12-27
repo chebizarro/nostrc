@@ -5,10 +5,12 @@
 #include "gh-buzz-workspace-private.h"
 #include "gh-buzz-wire.h"
 #include "gh-identity.h"
+#include "gh-net-session.h"
 #include "gh-relay-scope.h"
 #include "gh-message.h"
 #include "gh-store-nip29.h"
 
+#include <glib/gi18n.h>
 #include <nostr-event.h>
 #include <nostr-kinds.h>
 #include <nostr-tag.h>
@@ -23,6 +25,7 @@
 static const guint backoff_seconds[] = { 15, 60, 5 * 60, 30 * 60, 2 * 3600, 6 * 3600 };
 
 /* Reason codes kept in outbox.last_error. */
+#define REASON_NETWORK_MODE "network-mode-refused"
 #define REASON_SIGNER    "signer"
 #define REASON_INVALID   "invalid"
 #define REASON_STORAGE   "storage"
@@ -317,6 +320,8 @@ parse_unsigned(const gchar *json, const gchar *account, gint *kind, gchar id[65]
 static const gchar *
 local_reason(const gchar *code)
 {
+  if (g_strcmp0(code, REASON_NETWORK_MODE) == 0)
+    return _(".onion relays can only be reached through Tor. Choose Tor in Preferences to use this group.");
   if (g_strcmp0(code, REASON_SIGNER) == 0)
     return "Grotto didn't approve it, or couldn't be reached.";
   if (g_strcmp0(code, REASON_STORAGE) == 0)
@@ -335,6 +340,11 @@ op_compute(GhNip29Op *op, const gchar **message)
   *message = NULL;
   if (entry->state == GH_STORE_OUTBOX_CANCELLED)
     return GH_NIP29_OP_CANCELLED;
+  if (entry->state == GH_STORE_OUTBOX_NEEDS_ATTENTION &&
+      g_strcmp0(entry->last_error, REASON_NETWORK_MODE) == 0) {
+    *message = local_reason(entry->last_error);
+    return GH_NIP29_OP_NOT_SENT;
+  }
   if (!op_sealed(op)) {
     *message = local_reason(entry->last_error);
     if (entry->state == GH_STORE_OUTBOX_NEEDS_ATTENTION)
@@ -910,6 +920,20 @@ target_due(GhNip29Op *op, GhStoreOutboxTarget *target)
 
 /* ---- The state machine ---------------------------------------------------------- */
 
+static gboolean
+allow_network_mode(GhNip29Op *op)
+{
+  g_autoptr(GhNetSession) session = gh_net_session_dup_default();
+  g_autoptr(GUri) uri = g_uri_parse(op->relay_url, G_URI_FLAGS_NONE, NULL);
+  if (!uri || !gh_net_host_is_onion(g_uri_get_host(uri)) ||
+      (session && gh_net_session_get_mode(session) == GH_NET_MODE_TOR))
+    return TRUE;
+  /* A change of mode can make a previously allowed relay impossible to
+   * reach. Keep the operation for an explicit Retry, not timed backoff. */
+  give_up(op, REASON_NETWORK_MODE);
+  return FALSE;
+}
+
 static void
 op_eval(GhNip29Op *op)
 {
@@ -932,7 +956,7 @@ op_eval(GhNip29Op *op)
   if (!op_sealed(op)) {
     if (entry->next_attempt_at > now)
       op_schedule(op, entry->next_attempt_at);
-    else
+    else if (allow_network_mode(op))
       start_sign(op);
   } else {
     GhStoreOutboxTarget *target = op_target(op, NULL);
@@ -944,7 +968,7 @@ op_eval(GhNip29Op *op)
       give_up(op, REASON_EDIT_UNCERTAIN);
     else if (entry->attempts > 0 && now >= deadline(entry) && !op->manual)
       give_up(op, REASON_TIMED_OUT);
-    else
+    else if (allow_network_mode(op))
       publish_start(op);
   }
   g_object_unref(op);

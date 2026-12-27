@@ -1677,11 +1677,16 @@ static void
 sync_check_note(GhOnboardingView *self)
 {
   g_autofree gchar *mode = g_settings_get_string(self->config.settings, "network-mode");
+  gboolean tor = g_str_equal(mode, "tor");
+#if GROUNDHOG_HAVE_NET_SESSION
+  if (self->network)
+    tor = gh_net_session_get_mode(self->network) == GH_NET_MODE_TOR;
+#endif
   gtk_label_set_text(self->check_note,
-                     g_str_equal(mode, "tor") && !self->config.tor_available
+                     tor && !self->config.tor_available
                        ? _("Groundhog won’t connect to relays while the network setting is Tor, "
                            "which this version doesn’t support.")
-                       : g_str_equal(mode, "tor")
+                       : tor
                        ? _("Checking connects to the ticked relays through Tor. They see neither "
                            "your IP address nor your account.")
                        : _("Checking connects to the ticked relays. They see your IP address, "
@@ -1722,16 +1727,19 @@ gh_onboarding_view_new(const GhInboxSetupConfig *config)
     g_object_ref(self->config.account_relays);
   g_signal_connect_object(self->config.settings, "changed::network-mode",
                           G_CALLBACK(sync_check_note), self, G_CONNECT_SWAPPED);
-  sync_check_note(self);
   g_signal_connect(self->inbox_tor_banner, "button-clicked", G_CALLBACK(open_network_settings), self);
   g_signal_connect(self->publish_tor_banner, "button-clicked", G_CALLBACK(open_network_settings), self);
 #if GROUNDHOG_HAVE_NET_SESSION
   self->network = gh_net_session_dup_default();
-  if (self->network)
+  if (self->network) {
+    g_signal_connect_object(self->network, "notify::mode", G_CALLBACK(sync_check_note), self,
+                            G_CONNECT_SWAPPED);
     g_signal_connect_object(self->network, "notify::tor-state", G_CALLBACK(sync_tor_state), self,
                             G_CONNECT_SWAPPED);
+  }
   sync_tor_state(self);
 #endif
+  sync_check_note(self);
 
   g_autoptr(GError) error = NULL;
   self->suggestions = gh_inbox_setup_load_suggestions(&error);

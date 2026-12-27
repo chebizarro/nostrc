@@ -14,6 +14,7 @@
  * signs with real timestamps). Waits iterate the main context; their
  * deadlines are failure bounds only. */
 #include "gh-nip11.h"
+#include "gh-net-session.h"
 #include "gh-nip29-service.h"
 #include "gh-relay-deny-policy.h"
 #include "gh-nip29-template.h"
@@ -738,7 +739,15 @@ test_join_open_group_and_chat(void)
   /* A chat message: listed at once, carries h and `previous`, and is
    * accepted by the group relay. */
   g_autoptr(GError) error = NULL;
+  g_autoptr(GPtrArray) stored = gh_store_nip29_list_groups(f.store, &error);
+  g_assert_no_error(error);
+  g_assert_cmpuint(stored->len, ==, 1);
+  gint64 stored_id = ((GhStoreNip29Group *)g_ptr_array_index(stored, 0))->conversation_id;
+  g_assert_true(gh_store_set_draft(f.store, stored_id, "hi all", &error));
   g_autoptr(GhNip29Op) op = gh_nip29_service_send(f.service, room, "hi all", &error);
+  g_autofree gchar *draft = NULL;
+  g_assert_true(gh_store_get_draft(f.store, stored_id, &draft, &error));
+  g_assert_null(draft); /* cleared at enqueue, not at relay acknowledgement */
   g_assert_no_error(error);
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
   wait_relay_ok(&f, op);
@@ -1525,6 +1534,37 @@ test_cursor_waits_for_eose(void)
 
 /* A join queued while the signer waits survives a restart: the signer is
  * asked again (it was never signed) and the request then goes out. */
+static void
+test_onion_operation_in_system_mode(void)
+{
+  Fixture f;
+  fixture_up(&f);
+  g_autoptr(GhNetSession) previous = gh_net_session_dup_default();
+  g_autoptr(GhNetSession) session = gh_net_session_new(NULL);
+  gh_net_session_set_default(session);
+  const gchar *url = "wss://example.onion";
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNip29GroupKey) key = gh_nip29_group_key_new(url, "pizza", &error);
+  g_assert_no_error(error);
+  gint64 id = 0;
+  g_assert_true(gh_store_nip29_save_group(f.store, url, "pizza", "", NULL, NULL, &id, &error));
+  GhNip29TemplateContext context = { .author_pubkey = hex_alice,
+                                    .created_at = gh_clock_get_unix(f.clock) };
+  g_autofree gchar *json = gh_nip29_template_chat(key, &context, "kept locally", &error);
+  g_assert_no_error(error);
+  GhNip29Outbox *outbox = gh_nip29_service_get_outbox(f.service);
+  g_autoptr(GhNip29Op) op = gh_nip29_outbox_enqueue(outbox, id, json, &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(op);
+  wait_op(op, GH_NIP29_OP_NOT_SENT);
+  g_assert_nonnull(strstr(gh_nip29_op_get_relay_message(op), "through Tor"));
+  g_assert_null(gh_nip29_op_get_signed_json(op));
+  g_assert_true(gh_nip29_op_get_can_retry(op));
+  g_assert_cmpint(gh_nip29_op_get_next_attempt_at(op), ==, 0);
+  gh_net_session_set_default(previous);
+  fixture_down(&f);
+}
+
 static void
 test_outbox_resumes_after_restart(void)
 {
@@ -2513,6 +2553,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/nip29-service/restart-restores", test_restart_restores);
   g_test_add_func("/groundhog/nip29-service/reactions-after-account-switch",
                   test_reactions_after_account_switch);
+  g_test_add_func("/groundhog/nip29-service/onion-in-system-mode", test_onion_operation_in_system_mode);
   g_test_add_func("/groundhog/nip29-service/outbox-resumes", test_outbox_resumes_after_restart);
   g_test_add_func("/groundhog/nip29-service/cursor-waits-for-eose", test_cursor_waits_for_eose);
   g_test_add_func("/groundhog/nip29-service/first-read-history-paged-and-persisted",

@@ -1562,9 +1562,10 @@ if (NOT TARGET NostrGtk::Portable)
   message(FATAL_ERROR "Groundhog needs the portable nostr-gtk library: configure with -DBUILD_NOSTR_GTK=ON")
 endif()
 add_library(groundhog-link-policy STATIC src/ui/gh-link-policy.c)
-target_include_directories(groundhog-link-policy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/ui)
+target_include_directories(groundhog-link-policy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/ui
+  PRIVATE ${GROUNDHOG_NIP29_SOURCE_DIR}/include)
 target_link_libraries(groundhog-link-policy PUBLIC PkgConfig::GROUNDHOG_LINK_POLICY_DEPS
-                      groundhog-conversations groundhog-diagnostics NostrGtk::Portable)
+                      groundhog-conversations groundhog-diagnostics NostrGtk::Portable nip29)
 target_compile_options(groundhog-link-policy PRIVATE -Wall -Wextra -Werror)
 if (BUILD_TESTING)
   add_executable(test-groundhog-link-policy tests/ui/test_link_policy.c)

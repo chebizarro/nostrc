@@ -3,6 +3,7 @@
 #include "gh-display-name.h"
 
 #include <nostr/nip19/nip19.h>
+#include <nip29.h>
 #include <string.h>
 
 /* NIP-19 entities a nostr: URI may name (NIP-21). nsec is deliberately not
@@ -244,10 +245,39 @@ web_link_length(const gchar *p)
 
 /* ---- nostr: URIs -------------------------------------------------------------- */
 
+/* Group references also have a host'group-id form, and may carry an
+ * invite query. Recognize the full token so activation does not lose it. */
+static gsize
+nostr_group_link_length(const gchar *p)
+{
+  const gchar *body = p + strlen("nostr:");
+  const gchar *end = body;
+  while (*end && is_url_char(g_utf8_get_char(end)) && !strchr("()[]", *end))
+    end = g_utf8_next_char(end);
+  while (end > body && strchr(trailing_punctuation, end[-1]))
+    end--;
+  gboolean naddr = g_str_has_prefix(body, "naddr1");
+  const gchar *quote = memchr(body, '\'', end - body);
+  if (naddr ? !memchr(body, '?', end - body) :
+      (!quote || (!memchr(body, '.', quote - body) &&
+                  !g_str_has_prefix(body, "wss://") && !g_str_has_prefix(body, "ws://"))))
+    return 0;
+
+  g_autofree gchar *token = g_strndup(body, end - body);
+  nostr_group_address_t address = { 0 };
+  if (!nostr_group_reference_parse(token, &address, NULL))
+    return 0;
+  nostr_group_address_clear(&address);
+  return end - p;
+}
+
 /* The length of the nostr: URI that starts at p, or 0. */
 static gsize
 nostr_link_length(const gchar *p)
 {
+  gsize group_length = nostr_group_link_length(p);
+  if (group_length)
+    return group_length;
   const gchar *q = p + strlen("nostr:");
   for (guint i = 0; i < G_N_ELEMENTS(nostr_entities); i++) {
     gsize hrp = strlen(nostr_entities[i]);
