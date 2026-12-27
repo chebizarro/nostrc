@@ -594,9 +594,9 @@ gh_relay_scope_set_live_only(GhRelayScope *scope)
   scope->live_only = TRUE;
 }
 
-void
-gh_relay_scope_event(GhRelayScope *scope, const gchar *url,
-                     const gchar *event_json)
+static void
+scope_event(GhRelayScope *scope, const gchar *url, const gchar *event_json,
+            gboolean signature_verified)
 {
   GhEndpoint *endpoint = active_endpoint(scope, url);
   if (!endpoint || !event_json || (scope->require_authenticated && !endpoint->authenticated) ||
@@ -608,7 +608,9 @@ gh_relay_scope_event(GhRelayScope *scope, const gchar *url,
   char id[65];
   gboolean valid = nostr_event_deserialize_signed(event, event_json, NULL) ==
                      NOSTR_EVENT_VALIDATION_OK &&
-                   nostr_event_validate(event, id) == NOSTR_EVENT_VALIDATION_OK;
+                   (signature_verified ? nostr_event_validate_id(event, id)
+                                       : nostr_event_validate(event, id)) ==
+                     NOSTR_EVENT_VALIDATION_OK;
   /* The live REQ's stored answer, counted before deduplication: another
    * relay's copy does not make this relay's answer shorter. */
   if (valid && scope->pageable && !endpoint->live_eose)
@@ -618,6 +620,18 @@ gh_relay_scope_event(GhRelayScope *scope, const gchar *url,
    * traffic, even while the URL's older pages are still coming (iihf). */
   if (valid)
     deliver_event(scope, endpoint, event_json, id, !endpoint->live_eose && !endpoint->eose);
+}
+
+void
+gh_relay_scope_event(GhRelayScope *scope, const gchar *url, const gchar *event_json)
+{
+  scope_event(scope, url, event_json, FALSE);
+}
+
+void
+gh_relay_scope_event_from_gnostr(GhRelayScope *scope, const gchar *url, const gchar *event_json)
+{
+  scope_event(scope, url, event_json, TRUE);
 }
 
 static void

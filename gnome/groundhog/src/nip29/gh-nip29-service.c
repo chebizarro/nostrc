@@ -1358,12 +1358,22 @@ workflow_pin_for_room(const gchar *room_id, gpointer data)
 }
 
 static GhMessage *
-room_new_message(GhNip29Room *room, const gchar *json, GError **error)
+room_new_message_with_id(GhNip29Room *room, const gchar *json, const gchar *verified_id,
+                         GError **error)
 {
+  const gchar *pin = room->buzz_managed
+    ? workflow_pin_for_room(room->room_id, room->service) : NULL;
+  GhMessage *message;
+  if (verified_id)
+    message = gh_message_new_from_verified_group_event(room->service->account, room_relay(room),
+      json, verified_id, room->buzz_managed, pin, error);
+  else if (room->buzz_managed)
+    message = gh_message_new_from_managed_buzz_event(room->service->account, room_relay(room),
+      json, pin, error);
+  else
+    message = gh_message_new_from_nip29_event(room->service->account, room_relay(room), json, error);
   if (!room->buzz_managed)
-    return gh_message_new_from_nip29_event(room->service->account, room_relay(room), json, error);
-  GhMessage *message = gh_message_new_from_managed_buzz_event(room->service->account,
-    room_relay(room), json, workflow_pin_for_room(room->room_id, room->service), error);
+    return message;
   gint kind = message ? gh_message_get_kind(message) : 0;
   gboolean forum_message = kind == GH_BUZZ_KIND_FORUM_POST || kind == GH_BUZZ_KIND_FORUM_COMMENT;
   if (message && (g_strcmp0(gh_message_get_room_id(message), room->room_id) != 0 ||
@@ -1374,6 +1384,12 @@ room_new_message(GhNip29Room *room, const gchar *json, GError **error)
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Group message has the wrong scope");
   }
   return message;
+}
+
+static GhMessage *
+room_new_message(GhNip29Room *room, const gchar *json, GError **error)
+{
+  return room_new_message_with_id(room, json, NULL, error);
 }
 
 GhMessage *
@@ -1463,7 +1479,8 @@ forum_hold(GhNip29Room *room, const gchar *id, const gchar *json, gboolean histo
 static void forum_drain(GhNip29Room *room);
 
 static void
-room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json, gboolean backfill)
+room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json,
+                   const gchar *verified_id, gboolean backfill)
 {
   GhNip29Service *self = room->service;
   gint64 created_at = nostr_event_get_created_at(event);
@@ -1474,7 +1491,7 @@ room_admit_message(GhNip29Room *room, NostrEvent *event, const gchar *json, gboo
       gh_nip29_timeline_add(room->timeline, id, nostr_event_get_pubkey(event), created_at))
     room_save(room);
   g_autoptr(GError) error = NULL;
-  g_autoptr(GhMessage) message = room_new_message(room, json, &error);
+  g_autoptr(GhMessage) message = room_new_message_with_id(room, json, verified_id, &error);
   if (!message) {
     /* Never storable: asking for it again would not help. */
     g_debug("Groundhog ignored a group message: %s", error->message);
@@ -1599,7 +1616,7 @@ forum_drain(GhNip29Room *room)
         g_autoptr(GhMessage) comment = room_new_message(room, pending->json, NULL);
         binding = comment ? forum_comment_binding(room, comment, &error) : FORUM_INVALID;
         if (binding == FORUM_BOUND) {
-          room_admit_message(room, event, pending->json, pending->history);
+          room_admit_message(room, event, pending->json, NULL, pending->history);
           progressed = TRUE;
         }
       }
@@ -1911,7 +1928,7 @@ relay_buzz_tagless_deletion(Relay *relay, const NostrEvent *event, const gchar *
 }
 
 static void
-relay_event(Relay *relay, const gchar *json, gboolean backfill)
+relay_event(Relay *relay, const gchar *json, const gchar *verified_id, gboolean backfill)
 {
   NostrEvent *event = nostr_event_new();
   if (nostr_event_deserialize_signed(event, json, NULL) != NOSTR_EVENT_VALIDATION_OK) {
@@ -1960,7 +1977,7 @@ relay_event(Relay *relay, const gchar *json, gboolean backfill)
            ((room->buzz_forum || room->buzz_stream) && kind == GH_BUZZ_KIND_FORUM_POST) ||
            (room->buzz_forum && kind == GH_BUZZ_KIND_FORUM_COMMENT))
         : (kind >= NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE && kind <= NOSTR_KIND_SIMPLE_GROUP_REPLY))) {
-      room_admit_message(room, event, json, backfill);
+      room_admit_message(room, event, json, verified_id, backfill);
     } else if (room && relay->managed && room->buzz_forum && kind == GH_BUZZ_KIND_FORUM_VOTE) {
       g_autoptr(GError) error = NULL;
       GhBuzzForumBinding binding = forum_admit_vote(room, event, &error);
@@ -2099,7 +2116,7 @@ on_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
   switch (update->notice) {
   case GH_RELAY_NOTICE_EVENT:
     if (!relay->managed || update->authenticated)
-      relay_event(relay, update->event_json, update->backfill);
+      relay_event(relay, update->event_json, update->event_id, update->backfill);
     return;
   case GH_RELAY_NOTICE_AUTH_REFUSED:
     if (relay->managed)
@@ -3774,7 +3791,7 @@ on_history_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpoint
   }
   if (update->notice == GH_RELAY_NOTICE_EVENT && update->stored) {
     g_autoptr(GError) error = NULL;
-    g_autoptr(GhMessage) message = room_new_message(room, update->event_json, &error);
+    g_autoptr(GhMessage) message = room_new_message_with_id(room, update->event_json, update->event_id, &error);
     if (message && g_strcmp0(gh_message_get_room_id(message), room->room_id) == 0) {
       gint64 at = gh_message_get_created_at(message);
       room->history_page_oldest = MIN(room->history_page_oldest, at);
@@ -4016,7 +4033,7 @@ thread_scope_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer d
       thread_finish(room, g_error_new_literal(G_IO_ERROR, G_IO_ERROR_PARTIAL_INPUT, "Thread page exceeded its limit"));
       return;
     }
-    g_autoptr(GhMessage) m = room_new_message(room, update->event_json, NULL);
+    g_autoptr(GhMessage) m = room_new_message_with_id(room, update->event_json, update->event_id, NULL);
     if (!m || !gh_message_is_signed(m) || g_strcmp0(gh_message_get_room_id(m), room->room_id) != 0 ||
         (room->buzz_forum && gh_message_get_kind(m) !=
           (read->lookup_root ? GH_BUZZ_KIND_FORUM_POST : GH_BUZZ_KIND_FORUM_COMMENT)))

@@ -253,8 +253,10 @@ delegate_has_rumor(gpointer data, const gchar *message_id)
 /* T-admit of one decrypted group message (see the header). */
 static gboolean
 delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
-               GhMessageDisposition disposition, GhConversationCommit *commit, GError **error)
+               GhMessageDisposition disposition, const GhMessagePolicyClassifier *classifier,
+               GhConversationCommit *commit, GError **error)
 {
+  (void)classifier;
   GhStoreMls *self = data;
   if (!check_open(self, error))
     return FALSE;

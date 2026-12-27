@@ -655,7 +655,8 @@ fail:
 /* T-admit of one group event (see the header). */
 static gboolean
 delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
-               GhMessageDisposition disposition, GhConversationCommit *commit, GError **error)
+               GhMessageDisposition disposition, const GhMessagePolicyClassifier *classifier,
+               GhConversationCommit *commit, GError **error)
 {
   GhStoreNip29 *self = data;
   /* The event is its own carrier: wrap_id only tells a relay's delivery
@@ -684,8 +685,8 @@ delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
       commit->hidden = TRUE;
       return gh_store_commit(store, error);
     }
-    g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
-    if (model && !gh_conversation_store_classify(model, message, &disposition, error))
+    if (classifier && !gh_message_policy_classifier_classify(classifier, message, &disposition,
+                                                              error))
       goto fail;
   }
   GhStoreMessage m = {

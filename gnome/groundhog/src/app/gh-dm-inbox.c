@@ -386,8 +386,10 @@ memory_add_rejected(gpointer data, const gchar *wrap_id, GError **error)
 
 static gboolean
 memory_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
-             GhMessageDisposition disposition, GhConversationCommit *commit, GError **error)
+             GhMessageDisposition disposition, const GhMessagePolicyClassifier *classifier,
+             GhConversationCommit *commit, GError **error)
 {
+  (void)classifier;
   MemorySeen *seen = data;
   (void)error;
   /* Messages live in memory only here: one already expired on arrival is

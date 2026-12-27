@@ -117,6 +117,19 @@ any_filters(void)
   return filters;
 }
 
+static void
+on_buzz_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
+{
+  if (update->notice == GH_RELAY_NOTICE_EVENT) {
+    NostrEvent *event = nostr_event_new();
+    g_assert_cmpint(nostr_event_deserialize_signed(event, update->event_json, NULL),
+                    ==, NOSTR_EVENT_VALIDATION_OK);
+    g_assert_cmpint(nostr_event_validate(event, NULL), ==, NOSTR_EVENT_VALIDATION_OK);
+    nostr_event_free(event);
+  }
+  on_update(scope, update, data);
+}
+
 /* Buzz routes these by the relay's channel association (the signed kind-7
  * event has no h). Exercise the actual websocket dispatcher, not scope ingest
  * called directly. Inspect the actual REQ for the NIP-50 field. */
@@ -138,7 +151,7 @@ test_buzz_entrypoints(void)
     nostr_filter_free(filter);
   }
   WireUpdates updates = { 0 };
-  GhRelayScope *scope = gh_relay_scope_new(1, filters, on_update, &updates);
+  GhRelayScope *scope = gh_relay_scope_new(1, filters, on_buzz_update, &updates);
   g_assert_true(gh_relay_scope_add_url(scope, relay.url, NULL));
   gh_relay_scope_start(scope);
   wait_for_count(&updates.eoses, 1);
@@ -168,6 +181,17 @@ test_buzz_entrypoints(void)
     char *json = nostr_event_serialize_compact(event);
     g_assert_nonnull(json);
     g_autofree gchar *frame = g_strdup_printf("[\"EVENT\",\"%s\",%s]", sub_id, json);
+    /* Send a bad signature before the valid event with the same ID.
+     * The core must reject it before the GNostr callback. */
+    g_autofree gchar *bad_json = g_strdup(json);
+    gchar *sig = strstr(bad_json, "\"sig\":\"");
+    g_assert_nonnull(sig);
+    sig += strlen("\"sig\":\"");
+    *sig = *sig == '0' ? '1' : '0';
+    gh_relay_scope_event(scope, relay.url, bad_json);
+    g_assert_cmpuint(updates.events, ==, i);
+    g_autofree gchar *bad_frame = g_strdup_printf("[\"EVENT\",\"%s\",%s]", sub_id, bad_json);
+    soup_websocket_connection_send_text(connection, bad_frame);
     soup_websocket_connection_send_text(connection, frame);
     free(json);
     nostr_event_free(event);

@@ -17,11 +17,17 @@ typedef struct {
   gboolean match;
 } Node;
 typedef struct {
-  guint refs;
+  gatomicrefcount refs;
   GHashTable *authors, *events, *hashtags;
   GArray *words;
   gchar *revision, *content_revision;
 } Snapshot;
+
+struct _GhMessagePolicyClassifier {
+  gchar *account;
+  Snapshot *snapshot;
+  GHashTable *threads;
+};
 
 struct _GhMessagePolicy {
   GObject parent_instance;
@@ -141,13 +147,13 @@ static Snapshot *
 snapshot_ref(Snapshot *s)
 {
   if (s)
-    s->refs++;
+    g_atomic_ref_count_inc(&s->refs);
   return s;
 }
 static void
 snapshot_free(Snapshot *s)
 {
-  if (!s || --s->refs)
+  if (!s || !g_atomic_ref_count_dec(&s->refs))
     return;
   g_hash_table_unref(s->authors);
   g_hash_table_unref(s->events);
@@ -183,7 +189,7 @@ snapshot_load(GhMessagePolicy *self, GError **error)
   if (!stmt)
     return NULL;
   Snapshot *s = g_new0(Snapshot, 1);
-  s->refs = 1;
+  g_atomic_ref_count_init(&s->refs);
   s->authors = set_new();
   s->events = set_new();
   s->hashtags = set_new();
@@ -298,9 +304,8 @@ application_text(json_t *event)
   return g_string_free(clean, FALSE);
 }
 static gboolean
-content_matches(GhMessagePolicy *self, json_t *event)
+content_matches(Snapshot *s, json_t *event)
 {
-  Snapshot *s = self->snapshot;
   json_t *tags = json_object_get(event, "tags"), *tag;
   size_t i;
   json_array_foreach(tags, i, tag)
@@ -350,7 +355,7 @@ remember_edges(GhMessagePolicy *self, const gchar *room, const gchar *id, json_t
 static void
 thread_closure(GhMessagePolicy *self)
 {
-  g_hash_table_remove_all(self->threads);
+  GHashTable *threads = set_new();
   GHashTable *children
       = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_ptr_array_unref);
   GQueue queue = G_QUEUE_INIT;
@@ -360,7 +365,7 @@ thread_closure(GhMessagePolicy *self)
   while (g_hash_table_iter_next(&it, &key, &value)) {
     const gchar *id = strrchr(key, '\036');
     if (id && g_hash_table_contains(self->snapshot->events, id + 1)) {
-      g_hash_table_add(self->threads, g_strdup(key));
+      g_hash_table_add(threads, g_strdup(key));
       g_queue_push_tail(&queue, key);
     }
     GPtrArray *parents = value;
@@ -374,25 +379,27 @@ thread_closure(GhMessagePolicy *self)
       g_ptr_array_add(list, key);
       const gchar *parent_id = strrchr(parent, '\036');
       if (parent_id && g_hash_table_contains(self->snapshot->events, parent_id + 1)
-          && g_hash_table_add(self->threads, g_strdup(parent)))
+          && g_hash_table_add(threads, g_strdup(parent)))
         g_queue_push_tail(&queue, (gpointer)parent);
     }
   }
   while (!g_queue_is_empty(&queue)) {
     GPtrArray *list = g_hash_table_lookup(children, g_queue_pop_head(&queue));
     for (guint i = 0; list && i < list->len; i++)
-      if (g_hash_table_add(self->threads, g_strdup(list->pdata[i])))
+      if (g_hash_table_add(threads, g_strdup(list->pdata[i])))
         g_queue_push_tail(&queue, list->pdata[i]);
   }
   g_hash_table_unref(children);
+  g_hash_table_unref(self->threads);
+  self->threads = threads;
 }
 static gboolean
-thread_matches(GhMessagePolicy *self, const gchar *room, const gchar *id, json_t *event)
+thread_matches(Snapshot *snapshot, GHashTable *threads, const gchar *room, const gchar *id, json_t *event)
 {
-  if (g_hash_table_contains(self->snapshot->events, id))
+  if (g_hash_table_contains(snapshot->events, id))
     return TRUE;
   g_autofree gchar *key = thread_key(room, id);
-  if (g_hash_table_contains(self->threads, key))
+  if (g_hash_table_contains(threads, key))
     return TRUE;
   json_t *tag, *tags = json_object_get(event, "tags");
   size_t i;
@@ -405,14 +412,41 @@ thread_matches(GhMessagePolicy *self, const gchar *room, const gchar *id, json_t
         && (!strcmp(marker, "root") || !strcmp(marker, "reply"))) {
       g_autofree gchar *lower = g_ascii_strdown(value, -1);
       g_autofree gchar *parent = thread_key(room, lower);
-      if (g_hash_table_contains(self->snapshot->events, lower)
-          || g_hash_table_contains(self->threads, parent))
+      if (g_hash_table_contains(snapshot->events, lower)
+          || g_hash_table_contains(threads, parent))
         return TRUE;
     }
   }
   return FALSE;
 }
 
+static gboolean
+classify_event(Snapshot *snapshot, GHashTable *threads, const gchar *account,
+    const gchar *author, const gchar *room, const gchar *id, const gchar *json,
+    const gchar *edit_wire, GhMessageDisposition *out, GError **error)
+{
+  *out = GH_MESSAGE_INCLUDE;
+  if (!g_strcmp0(author, account))
+    return TRUE;
+  g_autofree gchar *lower = author ? g_ascii_strdown(author, -1) : NULL;
+  if (lower && g_hash_table_contains(snapshot->authors, lower)) {
+    *out = GH_MESSAGE_DROP;
+    return TRUE;
+  }
+  json_t *event = json_loads(json, JSON_REJECT_DUPLICATES, NULL);
+  if (!event) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                        "Cannot classify application content");
+    return FALSE;
+  }
+  json_t *edit = edit_wire ? json_loads(edit_wire, JSON_REJECT_DUPLICATES, NULL) : NULL;
+  if (content_matches(snapshot, edit ? edit : event)
+      || thread_matches(snapshot, threads, room, id, event))
+    *out = GH_MESSAGE_HIDE_RETAIN;
+  json_decref(edit);
+  json_decref(event);
+  return TRUE;
+}
 gboolean
 gh_message_policy_classify_event(GhMessagePolicy *self, const gchar *account,
     const gchar *author, const gchar *room, const gchar *id, const gchar *json,
@@ -428,26 +462,47 @@ gh_message_policy_classify_event(GhMessagePolicy *self, const gchar *account,
                         "Account hide policy is not loaded");
     return FALSE;
   }
-  if (!g_strcmp0(author, account))
-    return TRUE;
-  if (gh_message_policy_hides_author(self, author)) {
-    *out = GH_MESSAGE_DROP;
-    return TRUE;
-  }
-  json_t *event = json_loads(json, JSON_REJECT_DUPLICATES, NULL);
-  if (!event) {
-    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-                        "Cannot classify application content");
+  return classify_event(self->snapshot, self->threads, account, author, room, id, json,
+                        edit_wire, out, error);
+}
+
+GhMessagePolicyClassifier *
+gh_message_policy_capture_classifier(GhMessagePolicy *self)
+{
+  g_return_val_if_fail(self->loaded && !self->closed, NULL);
+  GhMessagePolicyClassifier *classifier = g_new(GhMessagePolicyClassifier, 1);
+  *classifier = (GhMessagePolicyClassifier) {
+    .account = g_strdup(self->account),
+    .snapshot = snapshot_ref(self->snapshot),
+    .threads = g_hash_table_ref(self->threads),
+  };
+  return classifier;
+}
+
+void
+gh_message_policy_classifier_free(GhMessagePolicyClassifier *classifier)
+{
+  snapshot_free(classifier->snapshot);
+  g_hash_table_unref(classifier->threads);
+  g_free(classifier->account);
+  g_free(classifier);
+}
+
+gboolean
+gh_message_policy_classifier_classify(const GhMessagePolicyClassifier *classifier,
+    GhMessage *message, GhMessageDisposition *out, GError **error)
+{
+  const gchar *account = gh_message_get_account(message);
+  if (g_strcmp0(classifier->account, account)) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                        "Message belongs to another account");
     return FALSE;
   }
-  json_t *edit = edit_wire ? json_loads(edit_wire, JSON_REJECT_DUPLICATES, NULL) : NULL;
-  if (content_matches(self, edit ? edit : event)
-      || thread_matches(self, room, id, event))
-    *out = GH_MESSAGE_HIDE_RETAIN;
-  json_decref(edit);
-  json_decref(event);
-  return TRUE;
+  return classify_event(classifier->snapshot, classifier->threads, account,
+    gh_message_get_sender(message), gh_message_get_room_id(message), gh_message_get_rumor_id(message),
+    gh_message_get_rumor_json(message), gh_message_get_buzz_edit_json(message), out, error);
 }
+
 gboolean
 gh_message_policy_classify(GhMessagePolicy *self, GhMessage *message, GhMessageDisposition *out,
                            GError **error)
@@ -698,7 +753,7 @@ projection_batch(GhMessagePolicy *self, GError **error)
     const gchar *edit_wire = (const gchar *)sqlite3_column_text(stmt, 6);
     json_t *edit = edit_wire ? json_loads(edit_wire, 0, NULL) : NULL;
     gboolean hidden = sqlite3_column_int(stmt, 3) == GH_STORE_DIRECTION_IN &&
-                       content_matches(self, edit ? edit : event);
+                       content_matches(self->snapshot, edit ? edit : event);
     json_decref(edit);
     json_decref(event);
     sqlite3_reset(write);
@@ -922,7 +977,8 @@ gh_message_policy_close(GhMessagePolicy *self)
   snapshot_free(self->projected_snapshot);
   self->projected_snapshot = NULL;
   g_hash_table_remove_all(self->parents);
-  g_hash_table_remove_all(self->threads);
+  g_hash_table_unref(self->threads);
+  self->threads = set_new();
   g_weak_ref_set(&self->model, NULL);
 }
 static void

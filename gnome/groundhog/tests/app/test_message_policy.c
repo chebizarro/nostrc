@@ -110,7 +110,7 @@ message(guint backend, const gchar *body, gint64 at, const gchar *extra)
   g_autofree gchar *tags
       = g_strdup_printf("[%s%s%s]",
                         backend == 1   ? "[\"p\",\"" ALICE "\"]"
-                        : backend == 2 ? "[\"h\",\"hide-test\"]"
+                        : (backend == 2 || backend == 4) ? "[\"h\",\"hide-test\"]"
                                        : "",
                         extra && *extra && backend != 3 ? "," : "", extra ? extra : "");
   json_t *event
@@ -129,7 +129,9 @@ message(guint backend, const gchar *body, gint64 at, const gchar *extra)
                     NOSTR_EVENT_VALIDATION_OK);
     g_assert_cmpint(nostr_event_sign(signed_event, BOB_SK), ==, 0);
     gchar *signed_wire = nostr_event_serialize_compact(signed_event);
-    m = gh_message_new_from_nip29_event(ALICE, "wss://nos.lol", signed_wire, &error);
+    m = backend == 4
+          ? gh_message_new_from_buzz_event(ALICE, "wss://nos.lol", signed_wire, &error)
+          : gh_message_new_from_nip29_event(ALICE, "wss://nos.lol", signed_wire, &error);
     free(signed_wire);
     nostr_event_free(signed_event);
   }
@@ -551,8 +553,10 @@ never_seen(gpointer data, const gchar *id)
 }
 static gboolean
 must_not_commit(gpointer data, GhMessage *message, const gchar *wrap,
-                GhMessageDisposition disposition, GhConversationCommit *commit, GError **error)
+                GhMessageDisposition disposition, const GhMessagePolicyClassifier *classifier,
+                GhConversationCommit *commit, GError **error)
 {
+  (void)classifier;
   (void)message;
   (void)wrap;
   (void)disposition;
@@ -585,6 +589,49 @@ test_unloaded(void)
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(model)), ==, 0);
   g_assert_false(gh_conversation_store_has_wrap(model, WRAP));
 }
+typedef struct {
+  GhMessagePolicyClassifier *classifier;
+  GhMessage *message;
+} ClassifierCall;
+
+static gpointer
+classify_captured(gpointer data)
+{
+  ClassifierCall *call = data;
+  g_autoptr(GError) error = NULL;
+  GhMessageDisposition disposition = GH_MESSAGE_INCLUDE;
+  g_assert_true(gh_message_policy_classifier_classify(call->classifier, call->message,
+                                                      &disposition, &error));
+  g_assert_no_error(error);
+  g_assert_cmpint(disposition, ==, GH_MESSAGE_HIDE_RETAIN);
+  gh_message_policy_classifier_free(call->classifier);
+  return NULL;
+}
+
+static void
+test_captured_classifier(Fixture *f, gconstpointer unused)
+{
+  (void)unused;
+  policy(f, "word", "hidden", TRUE);
+  g_autoptr(GhMessage) m = message(4, "ordinary text", 10, NULL);
+  ClassifierCall call = { gh_message_policy_capture_classifier(f->policy), m };
+  /* The resolved (already verified) edit, not the original, is what the
+   * transaction needs to classify before it persists the projection. */
+  gh_message_set_buzz_edit(m, WRAP, "{\"kind\":40003,\"content\":\"hidden text\"}", "hidden text");
+
+  /* The projection can change independently; a captured classifier owns
+   * the rules it saw and does not require the account's live store. */
+  policy(f, NULL, NULL, TRUE);
+  GhMessageDisposition disposition = GH_MESSAGE_DROP;
+  g_autoptr(GError) error = NULL;
+  g_assert_true(gh_message_policy_classify(f->policy, m, &disposition, &error));
+  g_assert_no_error(error);
+  g_assert_cmpint(disposition, ==, GH_MESSAGE_INCLUDE);
+  gh_message_policy_close(f->policy);
+
+  g_thread_join(g_thread_new("policy-classifier", classify_captured, &call));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -609,6 +656,8 @@ main(int argc, char **argv)
              test_projection_retry, teardown);
   g_test_add("/groundhog/message-policy/indexed-author-content-cache", Fixture, NULL, setup,
              test_indexed_author_cache, teardown);
+  g_test_add("/groundhog/message-policy/captured-classifier", Fixture, NULL, setup,
+             test_captured_classifier, teardown);
   g_test_add_func("/groundhog/message-policy/unloaded", test_unloaded);
   return g_test_run();
 }

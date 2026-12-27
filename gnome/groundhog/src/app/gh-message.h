@@ -171,6 +171,12 @@ GhMessage *gh_message_new_from_buzz_event(const gchar *account, const gchar *rel
 GhMessage *gh_message_new_from_managed_buzz_event(const gchar *account, const gchar *relay,
                                                   const gchar *json, const gchar *workflow_pin,
                                                   GError **error);
+/* Only for the JSON/id pair received together in a verified GhRelayUpdate.
+ * Raw, restored and local events must use the constructors above. */
+GhMessage *gh_message_new_from_verified_group_event(const gchar *account, const gchar *relay,
+                                                     const gchar *json, const gchar *verified_id,
+                                                     gboolean managed, const gchar *workflow_pin,
+                                                     GError **error);
 /* Attribution only; gh_message_get_sender() remains the verified signer. */
 const gchar *gh_message_get_buzz_workflow_owner(GhMessage *self);
 gboolean gh_message_is_buzz(GhMessage *self);

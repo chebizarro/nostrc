@@ -76,7 +76,8 @@ typedef struct {
   gboolean (*has_wrap)(gpointer data, const gchar *wrap_id);
   gboolean (*has_rumor)(gpointer data, const gchar *rumor_id);
   gboolean (*admit)(gpointer data, GhMessage *message, const gchar *wrap_id,
-                    GhMessageDisposition disposition, GhConversationCommit *commit, GError **error);
+                    GhMessageDisposition disposition, const GhMessagePolicyClassifier *classifier,
+                    GhConversationCommit *commit, GError **error);
   gboolean (*has_rejected)(gpointer data, const gchar *wrap_id);
   gboolean (*add_rejected)(gpointer data, const gchar *wrap_id, GError **error);
   gboolean (*mark_read)(gpointer data, GhConversation *conversation,
