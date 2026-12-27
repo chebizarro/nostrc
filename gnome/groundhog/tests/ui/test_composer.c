@@ -1,3 +1,6 @@
+#ifdef GH_TEST_NEW_MESSAGE
+#include "gh-new-message-page.h"
+#endif
 /* The composer and send wiring (charter G13: UX-7, OB-1 UI side, UX-1/UX-2
  * for the composer, §7.14 focus incl. nostrc-qp24.8.1, the §7.15 composer
  * states, and every G12 seam wired). First the widget alone (keys, bounds,
@@ -2252,6 +2255,70 @@ toast_visible(gpointer data)
   return find_drop_label(wait->widget, wait->text) != NULL;
 }
 
+#ifdef GH_TEST_NEW_MESSAGE
+static void
+marmot_unavailable(const gchar *peer, GCancellable *cancel, GAsyncReadyCallback callback,
+                   gpointer data, gpointer fixture)
+{
+  (void)fixture;
+  g_assert_cmpstr(peer, ==, stack_hex[2]);
+  g_autoptr(GTask) task = g_task_new(NULL, cancel, callback, data);
+  g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "No usable KeyPackage");
+}
+
+static gboolean
+fallback_suggestion(gpointer data)
+{
+  g_autoptr(GhNewMessageItem) item = g_list_model_get_item(
+    gh_new_message_page_get_suggestions(data), 0);
+  return item && gh_new_message_item_get_kind(item) == GH_NEW_MESSAGE_ITEM_PUBKEY &&
+         g_strcmp0(gh_new_message_item_get_pubkey(item), stack_hex[2]) == 0;
+}
+
+static void
+test_nip17_fallback_send(void)
+{
+  Fixture f = { 0 };
+  fixture_init(&f, bus.client);
+  fixture_up(&f, 960, 680);
+  GhNewMessageConfig config = {
+    .conversations = f.s.model,
+    .settings = f.s.settings,
+    .create_marmot_dm = marmot_unavailable,
+    .encrypted_groups = TRUE,
+  };
+  g_settings_reset(f.s.settings, "default-dm-protocol");
+  gh_new_message_attach(f.s.window, &config);
+  g_action_group_activate_action(G_ACTION_GROUP(f.s.window), "new-message", NULL);
+  GhSidebarPage *sidebar = gh_window_get_sidebar(f.s.window);
+  AdwNavigationPage *page = gh_sidebar_page_get_panel(sidebar);
+  g_assert_true(GH_IS_NEW_MESSAGE_PAGE(page));
+  GtkWidget *entry = GTK_WIDGET(gtk_widget_get_template_child(
+    GTK_WIDGET(page), GH_TYPE_NEW_MESSAGE_PAGE, "entry"));
+  gtk_editable_set_text(GTK_EDITABLE(entry), stack_npub[2]);
+  gh_test_spin_until(fallback_suggestion, page);
+  g_signal_emit_by_name(entry, "activate");
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(page), "new-message.start", NULL));
+
+  g_autofree gchar *copy = g_strdup_printf(
+    "%s’s app doesn’t support encrypted-group messages yet, so this chat uses NIP-17.",
+    stack_hex[2]);
+  ToastWait wait = { GTK_WIDGET(f.s.window), copy };
+  gh_test_spin_until(toast_visible, &wait);
+  GhConversation *room = gh_sidebar_page_get_selected(sidebar);
+  g_assert_nonnull(room);
+  g_assert_cmpint(gh_conversation_get_backend(room), ==, GH_CONVERSATION_BACKEND_NIP17);
+  GhComposer *composer = send_stack_composer(&f.s);
+  stack_type(composer, "NIP-17 fallback message");
+  g_assert_true(gh_composer_send(composer));
+  GhMessage *sent = stack_newest(room);
+  g_assert_cmpstr(gh_message_get_content(sent), ==, "NIP-17 fallback message");
+  wait_status(sent, GH_MESSAGE_STATUS_SENT);
+  g_assert_cmpuint(pubs_to(INBOX_B, stack_hex[2]), ==, 1);
+  fixture_clear(&f);
+}
+#endif
+
 static GhComposer *
 drop_fixture_up(Fixture *f, DropSink *sink)
 {
@@ -2573,6 +2640,9 @@ main(int argc, char **argv)
   ADD("breakpoints", test_breakpoints);
   ADD("minimum-size", test_minimum_size);
   ADD("send-echo-status", test_send_echo_status);
+#ifdef GH_TEST_NEW_MESSAGE
+  ADD("nip17-fallback-send", test_nip17_fallback_send);
+#endif
   ADD("failed-retry", test_failed_retry);
   ADD("drafts", test_drafts);
   ADD("restart-queued", test_restart_queued);

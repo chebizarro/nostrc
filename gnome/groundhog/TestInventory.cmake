@@ -274,7 +274,7 @@ foreach(_case control groundhog-invites-mdk mdk-invites-groundhog
     media-policy white-noise-voice white-noise-dm adopted-commits routing-rotation
     concurrent-commits polls white-noise-reactions)
   set(_requires ${_mdk011_requires})
-  if(_case STREQUAL "mdk-invites-groundhog-gui")
+  if(_case STREQUAL "mdk-invites-groundhog-gui" OR _case STREQUAL "white-noise-dm")
     list(APPEND _requires display)
   endif()
   _gh_describe("groundhog-mdk011-interop-${_case}" test-groundhog-mdk011-interop

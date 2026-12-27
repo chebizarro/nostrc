@@ -3350,7 +3350,30 @@ test_gui_picker_boundaries(void)
   gh_mls_invitee_picker_setup(picker, &context, NULL);
   AdwEntryRow *entry = ADW_ENTRY_ROW(gtk_widget_get_template_child(
     GTK_WIDGET(picker), GH_TYPE_MLS_INVITEE_PICKER, "add_entry"));
-  gtk_editable_set_text(GTK_EDITABLE(entry), hex[BOB]);
+  GtkLabel *error = GTK_LABEL(gtk_widget_get_template_child(
+    GTK_WIDGET(picker), GH_TYPE_MLS_INVITEE_PICKER, "add_error"));
+  gtk_editable_set_text(GTK_EDITABLE(entry), "npub1broken");
+  g_signal_emit_by_name(entry, "apply");
+  g_assert_true(gtk_widget_get_visible(GTK_WIDGET(error)));
+  g_assert_true(g_str_has_prefix(gtk_label_get_text(error), "Paste an npub"));
+  g_assert_cmpuint(gh_mls_invitee_picker_get_n_selected(picker), ==, 0);
+
+  gtk_editable_set_text(GTK_EDITABLE(entry), npub[ALICE]);
+  g_signal_emit_by_name(entry, "apply");
+  g_assert_true(gtk_widget_get_visible(GTK_WIDGET(error)));
+  g_assert_cmpstr(gtk_label_get_text(error), ==, "That is your own public key.");
+  g_assert_null(gh_mls_invitee_picker_get_row(picker, hex[ALICE]));
+  g_assert_cmpuint(gh_mls_invitee_picker_get_n_selected(picker), ==, 0);
+
+  g_assert_null(gh_mls_invitee_picker_get_row(picker, hex[STRANGER]));
+  gtk_editable_set_text(GTK_EDITABLE(entry), npub[STRANGER]);
+  g_signal_emit_by_name(entry, "apply");
+  g_assert_nonnull(gh_mls_invitee_picker_get_row(picker, hex[STRANGER]));
+  g_assert_false(gtk_widget_get_visible(GTK_WIDGET(error)));
+  g_assert_cmpuint(gh_mls_invitee_picker_get_n_selected(picker), ==, 1);
+  gh_mls_invitee_picker_setup(picker, &context, NULL);
+
+  gtk_editable_set_text(GTK_EDITABLE(entry), npub[BOB]);
   g_signal_emit_by_name(entry, "apply");
   g_assert_cmpuint(gh_mls_invitee_picker_get_n_selected(picker), ==, 1);
   g_assert_nonnull(gh_mls_invitee_picker_get_row(picker, hex[BOB]));
