@@ -16,6 +16,7 @@ struct _GhConversationRow {
   GtkLabel *request_label;
   GtkLabel *unread_badge;
   GtkPopover *context_popover;
+  GMenuModel *dm_menu;
   GhConversation *conversation;
   GhPictureCache *pictures;                 /* nullable, ref'd */
   GhConversationRowPictureUri picture_uri;  /* with pictures */
@@ -164,7 +165,8 @@ menu_available(GhConversationRow *self)
 {
   GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(self));
   return self->conversation &&
-         gh_conversation_get_backend(self->conversation) == GH_CONVERSATION_BACKEND_NIP17 &&
+         (gh_conversation_get_backend(self->conversation) == GH_CONVERSATION_BACKEND_NIP17 ||
+          gh_conversation_get_backend(self->conversation) == GH_CONVERSATION_BACKEND_NIP29) &&
          G_IS_ACTION_GROUP(root) &&
          g_action_group_has_action(G_ACTION_GROUP(root), "delete-conversation");
 }
@@ -382,6 +384,19 @@ gh_conversation_row_set_conversation(GhConversationRow *self, GhConversation *co
   /* A recycled row's menu was for the conversation it showed. */
   gtk_popover_popdown(self->context_popover);
   g_set_object(&self->conversation, conversation);
+  g_autoptr(GMenu) group_menu = NULL;
+  if (conversation && gh_conversation_get_backend(conversation) == GH_CONVERSATION_BACKEND_NIP29) {
+    group_menu = g_menu_new();
+    const gchar *room_id = gh_conversation_get_room_id(conversation);
+    g_autoptr(GMenuItem) info = g_menu_item_new(_("Group Info"), NULL);
+    g_menu_item_set_action_and_target(info, "win.show-conversation-info", "s", room_id);
+    g_menu_append_item(group_menu, info);
+    g_autoptr(GMenuItem) mute = g_menu_item_new(_("Mute…"), NULL);
+    g_menu_item_set_action_and_target(mute, "win.mute-conversation", "s", room_id);
+    g_menu_append_item(group_menu, mute);
+  }
+  gtk_popover_menu_set_menu_model(GTK_POPOVER_MENU(self->context_popover),
+                                 group_menu ? G_MENU_MODEL(group_menu) : self->dm_menu);
   if (conversation) {
     static const gchar *const watched[] = {
       "notify::title", "notify::subject", "notify::preview", "notify::last-activity",
@@ -507,6 +522,7 @@ gh_conversation_row_dispose(GObject *object)
   if (self->pictures)
     g_signal_handlers_disconnect_by_data(self->pictures, self);
   g_clear_object(&self->pictures);
+  g_clear_object(&self->dm_menu);
   gtk_widget_dispose_template(GTK_WIDGET(object), GH_TYPE_CONVERSATION_ROW);
   /* A plain GtkWidget owns its template's unnamed children too. */
   GtkWidget *child;
@@ -564,6 +580,8 @@ static void
 gh_conversation_row_init(GhConversationRow *self)
 {
   gtk_widget_init_template(GTK_WIDGET(self));
+  self->dm_menu = g_object_ref(gtk_popover_menu_get_menu_model(
+    GTK_POPOVER_MENU(self->context_popover)));
   self->summary = g_strdup("");
   sync_actions(self);
   /* The context menu: right click, or a long press on a touchscreen. The

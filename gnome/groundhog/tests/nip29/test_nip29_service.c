@@ -1,3 +1,4 @@
+#include "gh-auth-policy.h"
 /* NIP-29 group service (charter §8.2 G20a; qp24.12 acceptance): the same h
  * on two relays isolated, admin vs non-admin, pending join then admission,
  * final denial and closed groups, duplicate, partial member lists,
@@ -1960,6 +1961,7 @@ test_incomplete_backfill_holds_cursor(void)
   wait_messages(f.model, room_id, 1 + 25);
   GhConversation *conversation = gh_conversation_store_lookup(f.model, room_id);
   guint stored = g_list_model_get_n_items(G_LIST_MODEL(conversation));
+  g_assert_true(gh_conversation_get_history_partial(conversation));
   g_assert_cmpuint(stored, <, 1 + 30);                 /* genuinely incomplete */
   live_post(&relay, KEY_BOB, "pizza", "live after the gap");
   wait_messages(f.model, room_id, stored + 1);
@@ -2299,6 +2301,168 @@ test_nip11_local_denial(void)
 #include "../buzz/test_buzz_ui.c"
 #endif
 
+static void
+test_reply_events_and_multi_member(void)
+{
+  Fixture f;
+  fixture_up(&f);
+  Nip29Relay relay;
+  nip29_relay_init(&relay);
+  Nip29TestGroup *group = nip29_add_group(&relay, "dev", "Developers");
+  nip29_set_member(&relay, group, hex_bob, NULL);
+  nip29_set_member(&relay, group, hex_carol, NULL);
+  /* History: Bob posts, Carol replies to Bob with q/e/p/previous tags. */
+  NostrEvent *bob1 = member_post(&relay, KEY_BOB, "dev", "anyone around?");
+  const gchar *bob1_id = nip29_event_id(bob1);
+  NostrEvent *carol_reply = nip29_member_reply(gh_test_secret[KEY_CAROL],
+                                                nip29_past(&relay), "dev",
+                                                "yes, I'm here!",
+                                                bob1_id, hex_bob, bob1_id);
+  nip29_store(&relay, carol_reply);
+  const gchar *carol_reply_id = nip29_event_id(carol_reply);
+
+  /* Alice joins. Both history messages (Bob's and Carol's reply) appear. */
+  g_autoptr(GhNip29Room) room = join(&f, &relay, "dev", NULL);
+  wait_join(room, GH_NIP29_JOIN_MEMBER);
+  wait_name(room, "Developers");
+  wait_read(room, GH_NIP29_READ_LIVE);
+  g_autofree gchar *room_id = g_strdup(gh_nip29_room_get_room_id(room));
+  wait_messages(f.model, room_id, 2);
+  GhConversation *conversation = room_conversation(&f, room);
+  g_assert_nonnull(conversation);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
+  /* Both messages are from other members, not self. */
+  g_autoptr(GhMessage) m0 = g_list_model_get_item(G_LIST_MODEL(conversation), 0);
+  g_autoptr(GhMessage) m1 = g_list_model_get_item(G_LIST_MODEL(conversation), 1);
+  g_assert_false(gh_message_is_self(m0));
+  g_assert_false(gh_message_is_self(m1));
+  /* Verify both are signed (came from the relay, not local echo). */
+  g_assert_true(gh_message_is_signed(m0));
+  g_assert_true(gh_message_is_signed(m1));
+
+  /* A live reply from Bob to Carol's reply, with previous tag. */
+  NostrEvent *bob_live = nip29_member_reply(gh_test_secret[KEY_BOB],
+                                             nip29_now(&relay), "dev",
+                                             "glad you are here!",
+                                             carol_reply_id, hex_carol,
+                                             carol_reply_id);
+  nip29_store(&relay, bob_live);
+  wait_messages(f.model, room_id, 3);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 3);
+  g_assert_cmpuint(gh_conversation_get_unread_count(conversation), ==, 1);
+
+  /* Kinds 10, 11, 12: a threaded reply (10) and a thread (11). */
+  NostrEvent *thread_reply = nip29_member_event(gh_test_secret[KEY_CAROL], 10,
+                                                 nip29_now(&relay), "dev",
+                                                 "threaded reply");
+  nip29_store(&relay, thread_reply);
+  NostrEvent *thread_post = nip29_member_event(gh_test_secret[KEY_BOB], 11,
+                                                nip29_now(&relay), "dev",
+                                                "thread opener");
+  nip29_store(&relay, thread_post);
+  NostrEvent *reply_k12 = nip29_member_event(gh_test_secret[KEY_CAROL], 12,
+                                              nip29_now(&relay), "dev",
+                                              "simple reply kind 12");
+  nip29_store(&relay, reply_k12);
+  wait_messages(f.model, room_id, 6);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 6);
+
+  /* Restart: all messages survive. */
+  g_clear_object(&room);
+  restart(&f);
+  g_autoptr(GhNip29Room) restored = gh_nip29_service_lookup(f.service, relay.url, "dev");
+  g_assert_nonnull(restored);
+  g_assert_cmpint(gh_nip29_room_get_join_state(restored), ==, GH_NIP29_JOIN_MEMBER);
+  GhConversation *restored_conversation = gh_conversation_store_lookup(f.model, room_id);
+  g_assert_nonnull(restored_conversation);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(restored_conversation)), ==, 6);
+  wait_read(restored, GH_NIP29_READ_LIVE);
+
+  /* A live message from Bob after restart (backfill + live). */
+  live_post(&relay, KEY_BOB, "dev", "after restart");
+  wait_messages(f.model, room_id, 7);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(restored_conversation)), ==, 7);
+  fixture_down(&f);
+  nip29_relay_clear(&relay);
+}
+
+/* nostrc-qole: when a relay refuses AUTH after a restart (or the signer was
+ * not ready at subscription time), rooms go AUTH_REQUIRED and the user sees
+ * only their own messages from local echo.  When the account's auth state
+ * changes for that relay URL -- e.g. the signer becomes available, or an
+ * external service triggers AUTH on the same relay -- on_auth_state_changed
+ * rebuilds the subscription and the room recovers to LIVE, receiving other
+ * members' messages that arrived while it was stuck. */
+static void
+test_auth_recovery_on_state_change(void)
+{
+  Fixture f;
+  fixture_up(&f);
+  Nip29Relay relay;
+  nip29_relay_init(&relay);
+  relay.require_auth = TRUE;
+  /* AUTH accepted initially: Alice can join and see Bob's message. */
+  Nip29TestGroup *group = nip29_add_group(&relay, "secret", "Secret Room");
+  group->private_ = TRUE;
+  nip29_set_member(&relay, group, hex_bob, NULL);
+  member_post(&relay, KEY_BOB, "secret", "hello from bob");
+
+  g_autoptr(GhNip29Room) room = join(&f, &relay, "secret", NULL);
+  wait_join(room, GH_NIP29_JOIN_MEMBER);
+  wait_read(room, GH_NIP29_READ_LIVE);
+  g_autofree gchar *room_id = g_strdup(gh_nip29_room_get_room_id(room));
+  wait_messages(f.model, room_id, 1);
+  g_clear_object(&room);
+
+  /* The relay now refuses AUTH (simulates a transient policy change, or the
+   * signer becoming unavailable on the next connection). */
+  relay.refuse_auth = TRUE;
+  /* A message Bob posts while Alice's subscription is about to break. */
+  NostrEvent *missed = nip29_member_event(gh_test_secret[KEY_BOB], 9,
+                                          nip29_now(&relay), "secret",
+                                          "missed while stuck");
+  g_ptr_array_add(relay.events, missed);
+
+  /* Restart: the room is restored (join=MEMBER) but the subscription's AUTH
+   * fails -- the relay refuses -- so the room goes AUTH_REQUIRED. */
+  restart(&f);
+  g_autoptr(GhNip29Room) stuck = gh_nip29_service_lookup(f.service, relay.url, "secret");
+  g_assert_nonnull(stuck);
+  g_assert_cmpint(gh_nip29_room_get_join_state(stuck), ==, GH_NIP29_JOIN_MEMBER);
+  wait_read(stuck, GH_NIP29_READ_AUTH_REQUIRED);
+
+  /* The missed message is NOT visible: the subscription was dead. */
+  GhConversation *conversation = gh_conversation_store_lookup(f.model, room_id);
+  g_assert_nonnull(conversation);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 1);
+
+  /* Fix the relay and trigger recovery: emit account-state-changed for the
+   * relay URL.  In production this fires when the signer becomes available
+   * after a prior failure, or when another service triggers AUTH on the
+   * same relay.  The handler sees AUTH_REQUIRED rooms and resubscribes. */
+  relay.refuse_auth = FALSE;
+  GhAuthPolicy *policy = gh_auth_policy_get_for_accounts(f.accounts);
+  g_signal_emit_by_name(policy, "account-state-changed", relay.url);
+
+  /* Recovery: AUTH succeeds, the room goes LIVE, missed message arrives. */
+  wait_read(stuck, GH_NIP29_READ_LIVE);
+  wait_messages(f.model, room_id, 2);
+  conversation = gh_conversation_store_lookup(f.model, room_id);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
+
+  /* Live messages also work after recovery. */
+  live_post(&relay, KEY_BOB, "secret", "live after recovery");
+  wait_messages(f.model, room_id, 3);
+
+  /* Verify the recovered messages are from Bob (not self, and signed). */
+  g_autoptr(GhMessage) m1 = g_list_model_get_item(G_LIST_MODEL(conversation), 1);
+  g_assert_false(gh_message_is_self(m1));
+  g_assert_true(gh_message_is_signed(m1));
+
+  fixture_down(&f);
+  nip29_relay_clear(&relay);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2412,6 +2576,10 @@ main(int argc, char **argv)
 #ifdef GH_TEST_BUZZ_UI
 run:;
 #endif
+  g_test_add_func("/groundhog/nip29-service/reply-events-and-multi-member",
+                  test_reply_events_and_multi_member);
+  g_test_add_func("/groundhog/nip29-service/auth-recovery-on-state-change",
+                  test_auth_recovery_on_state_change);
   gint rc = g_test_run();
   gh_test_bus_down(&shared_bus);
   g_free(hex_alice);

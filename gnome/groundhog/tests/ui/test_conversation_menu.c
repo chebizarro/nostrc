@@ -790,6 +790,14 @@ test_gui_header_menu_lifetime(void)
 /* Shift+F10 / Menu on the focused row opens its menu; a request has no
  * Mute (it is never notified); a group has no menu here; without an open
  * store mute and delete say so. */
+static gboolean
+record_group_info(GhWindow *window, GhConversation *conversation, gpointer data)
+{
+  (void)window;
+  *(GhConversation **)data = conversation;
+  return TRUE;
+}
+
 static void
 test_gui_menu_states(void)
 {
@@ -832,13 +840,36 @@ test_gui_menu_states(void)
   gtk_popover_popdown(gh_conversation_row_get_menu(request_row));
   gh_sidebar_page_set_show_requests(gh_window_get_sidebar(g.window), FALSE);
 
-  /* A relay group: its actions are the group dialogs', not these. */
+  /* A relay group's actions target its sidebar row, not the open DM. */
+  GhConversation *info_target = NULL;
+  gh_conversation_info_attach(g.window, services_func, &g, NULL);
+  gh_conversation_info_set_group_handler(g.window, record_group_info, &info_target);
+  g_assert_true(gh_window_open_item(g.window, conversation));
   g_autofree gchar *group_room = gh_message_nip29_room_id("wss://groups.test.invalid", "pies");
   GhConversation *group = gh_conversation_store_ensure_group(g.account.model, group_room, "Pies");
   g_assert_nonnull(group);
   GhConversationRow *group_row = row_of(&g, group);
-  g_assert_false(gh_conversation_row_popup_menu(group_row));
-  g_assert_false(gtk_widget_get_visible(GTK_WIDGET(gh_conversation_row_get_menu(group_row))));
+  g_assert_true(gh_conversation_row_popup_menu(group_row));
+  GtkPopover *group_popover = gh_conversation_row_get_menu(group_row);
+  GMenuModel *group_menu = gtk_popover_menu_get_menu_model(GTK_POPOVER_MENU(group_popover));
+  g_assert_cmpint(g_menu_model_get_n_items(group_menu), ==, 2);
+  gtk_popover_popdown(group_popover);
+  const gchar *expected_actions[] = { "win.show-conversation-info", "win.mute-conversation" };
+  for (guint i = 0; i < G_N_ELEMENTS(expected_actions); i++) {
+    g_autofree gchar *action = NULL;
+    g_autoptr(GVariant) target =
+      g_menu_model_get_item_attribute_value(group_menu, i, G_MENU_ATTRIBUTE_TARGET,
+                                            G_VARIANT_TYPE_STRING);
+    g_assert_nonnull(target);
+    g_assert_cmpstr(g_variant_get_string(target, NULL), ==, group_room);
+    g_assert_true(g_menu_model_get_item_attribute(group_menu, i, G_MENU_ATTRIBUTE_ACTION,
+                                                  "s", &action));
+    g_assert_cmpstr(action, ==, expected_actions[i]);
+    g_assert_true(gtk_widget_activate_action_variant(GTK_WIDGET(group_row), action, target));
+  }
+  g_assert_true(info_target == group);
+  spin_until(alert_shown, &g);
+  answer(&g, ADW_ALERT_DIALOG(visible_dialog(&g)), "_Cancel");
   gtk_widget_activate_action(GTK_WIDGET(group_row), "row.delete", NULL);
   drain_idle();
   g_assert_null(visible_dialog(&g));
