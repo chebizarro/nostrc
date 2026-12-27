@@ -656,6 +656,18 @@ test_view_model(void)
  * group co-members in the invitee list, protocol badge strings, and the
  * default-dm-protocol setting. */
 
+typedef struct {
+  App *app;
+  const gchar *room_id;
+} DmArrival;
+
+static gboolean
+dm_arrived(gpointer data)
+{
+  DmArrival *arrival = data;
+  return gh_conversation_store_lookup(arrival->app->model, arrival->room_id) != NULL;
+}
+
 static void
 test_dm_shape(void)
 {
@@ -668,23 +680,31 @@ test_dm_shape(void)
   /* ---- DM shape detection ------------------------------------------------
    * A 2-member group with empty name is a Marmot DM: is_direct=TRUE. */
   accept_contact(alice, BOB);
+  g_autofree gchar *bob_kp = g_strdup(gh_mls_service_get_key_package_id_for_format(
+    bob->service, GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED));
   GhMlsGroup *dm_group = create_group(alice, "", (const guint[]){ BOB }, 1);
   g_assert_null(gh_mls_group_get_name(dm_group));
   const gchar *dm_room_id = gh_mls_group_get_room_id(dm_group);
   GhConversation *dm_conv = gh_conversation_store_lookup(alice->model, dm_room_id);
   g_assert_nonnull(dm_conv);
   g_assert_true(gh_conversation_get_is_direct(dm_conv));
+  const gchar *const *dm_peers = gh_conversation_get_peers(dm_conv);
+  g_assert_nonnull(dm_peers);
+  g_assert_cmpstr(dm_peers[0], ==, hex[BOB]);
+  g_assert_null(dm_peers[1]);
   g_assert_cmpint(gh_conversation_get_backend(dm_conv), ==, GH_CONVERSATION_BACKEND_MLS);
 
   /* Alice created it: never a request. */
   g_assert_false(gh_conversation_get_is_request(dm_conv));
 
   /* ---- Request routing (nostrc-57o8) ------------------------------------
-   * Bob joins the DM. He has no prior accepted DM with Alice, so the
-   * incoming Marmot DM is a message request (stranger). */
-  GhMlsGroup *bob_dm = join(bob, ALICE);
-  GhConversation *bob_dm_conv = gh_conversation_store_lookup(
-    bob->model, gh_mls_group_get_room_id(bob_dm));
+   * Bob has no prior accepted DM with Alice. Arrival alone creates a request. */
+  DmArrival first = { bob, dm_room_id };
+  spin_until(dm_arrived, &first, "the stranger's DM request on arrival");
+  GhConversation *bob_dm_conv = gh_conversation_store_lookup(bob->model, dm_room_id);
+  g_autoptr(GPtrArray) first_invites = gh_mls_service_list_invites(bob->service, NULL);
+  g_assert_nonnull(first_invites);
+  g_assert_cmpuint(first_invites->len, ==, 0);
   g_assert_nonnull(bob_dm_conv);
   g_assert_true(gh_conversation_get_is_direct(bob_dm_conv));
   g_assert_true(gh_conversation_get_is_request(bob_dm_conv));
@@ -692,6 +712,9 @@ test_dm_shape(void)
   /* Accept it: Alice is now a known contact of Bob. */
   gh_conversation_accept(bob_dm_conv);
   g_assert_false(gh_conversation_get_is_request(bob_dm_conv));
+
+  ReplacedWait replaced = { bob, GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED, bob_kp };
+  spin_until(key_package_replaced, &replaced, "Bob’s replacement KeyPackage after the DM");
 
   /* A named group with the same members is not a DM, and never a request. */
   GhMlsGroup *named = create_group(alice, "Chat", (const guint[]){ BOB }, 1);
@@ -712,10 +735,12 @@ test_dm_shape(void)
    * A second DM from Alice: Bob already accepted Alice, so it is
    * auto-accepted (not a request). */
   GhMlsGroup *dm2 = create_group(alice, "", (const guint[]){ BOB }, 1);
-  (void)dm2;
-  GhMlsGroup *bob_dm2 = join(bob, ALICE);
-  GhConversation *bob_dm2_conv = gh_conversation_store_lookup(
-    bob->model, gh_mls_group_get_room_id(bob_dm2));
+  DmArrival second = { bob, gh_mls_group_get_room_id(dm2) };
+  spin_until(dm_arrived, &second, "the contact's accepted DM on arrival");
+  GhConversation *bob_dm2_conv = gh_conversation_store_lookup(bob->model, second.room_id);
+  g_autoptr(GPtrArray) second_invites = gh_mls_service_list_invites(bob->service, NULL);
+  g_assert_nonnull(second_invites);
+  g_assert_cmpuint(second_invites->len, ==, 0);
   g_assert_nonnull(bob_dm2_conv);
   g_assert_true(gh_conversation_get_is_direct(bob_dm2_conv));
   g_assert_false(gh_conversation_get_is_request(bob_dm2_conv));

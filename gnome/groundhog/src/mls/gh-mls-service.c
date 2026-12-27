@@ -6906,6 +6906,12 @@ gh_mls_service_dismiss_refused_invite(GhMlsService *self, const gchar *wrapper_i
 }
 
 static gboolean
+welcome_is_dm(const MarmotWelcome *welcome)
+{
+  return (!welcome->group_name || !*welcome->group_name) && welcome->member_count == 2;
+}
+
+static gboolean
 welcome_sink(gpointer data, const GhNip17Message *welcome, const gchar *relay_url,
              GError **error)
 {
@@ -6944,6 +6950,7 @@ welcome_sink(gpointer data, const GhNip17Message *welcome, const gchar *relay_ur
   }
   MarmotWelcome *stored = NULL;
   MarmotError err = marmot_process_welcome(self->marmot, wrapper, welcome->rumor_json, &stored);
+  gboolean dm = stored && welcome_is_dm(stored);
   marmot_welcome_free(stored);
   /* A Welcome libmarmot refuses is a verdict too: it is recorded (as failed)
    * and its wrap is seen, so no signer is asked about it again. A storage
@@ -6971,9 +6978,18 @@ welcome_sink(gpointer data, const GhNip17Message *welcome, const gchar *relay_ur
     gh_store_rollback(self->store);
     return FALSE;
   }
-  if (err == MARMOT_OK)
+  if (err == MARMOT_OK) {
+    if (dm) {
+      /* Open the local room now: group_list_room() files it under Requests
+       * unless the peer is already a contact. Joining locally isn't accepting
+       * the message request or sending a message to the peer. */
+      g_autoptr(GError) join_error = NULL;
+      if (gh_mls_service_accept_invite(self, welcome->wrap_id, &join_error))
+        return TRUE;
+      g_message("Groundhog could not open a Marmot message request: %s", join_error->message);
+    }
     g_signal_emit(self, signals[SIGNAL_INVITE_RECEIVED], 0, welcome->wrap_id);
-  else {
+  } else {
     g_message("Groundhog could not open an encrypted-group invitation: %s",
               marmot_error_string(err));
     g_signal_emit(self, signals[SIGNAL_INVITE_REFUSED], 0, welcome->wrap_id);
@@ -7005,8 +7021,7 @@ invite_of(const MarmotWelcome *welcome)
   invite->relays = g_strv_builder_end(relays);
   /* The DM shape: no name and exactly two members (the inviter and this
    * account). White Noise creates DMs as 2-member groups with an empty name. */
-  invite->is_dm = (!welcome->group_name || !*welcome->group_name) &&
-                  welcome->member_count == 2;
+  invite->is_dm = welcome_is_dm(welcome);
   return invite;
 }
 
