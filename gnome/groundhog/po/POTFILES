@@ -94,6 +94,7 @@ src/app/gh-update-handoff.c
 src/main.c
 src/media/gh-attachments.c
 src/net/gh-issue-uploader.c
+src/net/gh-net-session.c
 src/mls/gh-mls-attachments.c
 src/ui/gh-about-dialog.c
 src/ui/gh-add-contact-page.c

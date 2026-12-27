@@ -55,6 +55,11 @@ typedef struct {
   GhInboxResolver *inboxes;           /* nullable: no inbox check (the row says so) */
   GhNip05 *nip05;                     /* nullable: addresses can't be looked up (said) */
   GSettings *settings;                /* nullable: discovery-relays, network-mode */
+  /* Optional explicit NIP-50 search; returns a GTask result of pubkey -> name.
+   * Called only on row activation, with the destinations named in that row. */
+  void (*search_relays)(GhInboxResolver *inboxes, const gchar *query,
+                        const gchar *const *destinations, GCancellable *cancel,
+                        GAsyncReadyCallback callback, gpointer data);
   /* Nullable: what is cached about a contact (the directory's kind 0);
    * never a network request. Returned strings are borrowed. */
   const gchar *(*display_name)(gpointer data, const gchar *pubkey);
@@ -63,6 +68,7 @@ typedef struct {
   /* Whether this build creates encrypted groups (GH_FEATURE_ENCRYPTED_GROUPS),
    * so the 10-recipient limit may point to them. */
   gboolean encrypted_groups;
+  gboolean tor_available; /* the app has a Tor-capable relay transport */
   /* Nullable: creates a Marmot DM (2-member MLS group with empty name) for
    * pubkey (hex). On success, the result is a GhConversation (transfer full).
    * When NULL, the panel always creates NIP-17 rooms. When the async call
@@ -84,7 +90,8 @@ typedef enum {
   GH_NEW_MESSAGE_ITEM_PUBKEY,    /* a pasted npub / nprofile / nostr: URI */
   GH_NEW_MESSAGE_ITEM_LOOKUP,    /* consent row: look up name@domain */
   GH_NEW_MESSAGE_ITEM_RECIPIENT, /* a chip */
-  GH_NEW_MESSAGE_ITEM_PERSON     /* a confirm-page row */
+  GH_NEW_MESSAGE_ITEM_PERSON,   /* a confirm-page row */
+  GH_NEW_MESSAGE_ITEM_RELAY_SEARCH /* consent row: submit a name query */
 } GhNewMessageItemKind;
 
 /* One row or chip; readable properties for the templates: "title",

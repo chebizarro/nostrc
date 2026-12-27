@@ -817,6 +817,10 @@ test_first_run_publishes(Fixture *f, gconstpointer data)
   g_signal_emit_by_name(entry, "apply");
   g_assert_true(gtk_widget_get_visible(child(f, "custom_error")));
   g_assert_true(gtk_widget_has_css_class(GTK_WIDGET(entry), "error"));
+#if GROUNDHOG_HAVE_NET_SESSION
+  g_assert_nonnull(strstr(gtk_label_get_text(child(f, "custom_error")), "Insecure relay skipped"));
+  g_assert_cmpuint(g_list_model_get_n_items(relays), ==, shipped->len);
+#endif
   gtk_editable_set_text(GTK_EDITABLE(entry), "Inbox.Example.org/");
   g_assert_false(gtk_widget_get_visible(child(f, "custom_error")));
   g_signal_emit_by_name(entry, "apply");

@@ -133,7 +133,7 @@
       </choices>
       <default>'system'</default>
       <summary>How Groundhog connects</summary>
-      <description>tor sends every relay connection and web request through the Tor SOCKS5 proxy at tor-socks-address, with host names resolved by Tor, and never falls back to a direct connection; .onion addresses are reached only in this mode. none connects directly. system connects to relays directly and uses the desktop proxy settings for web requests only (relay connections cannot use the desktop proxy settings).</description>
+      <description>tor sends every relay connection and web request through the Tor SOCKS5 proxy at tor-socks-address, with host names resolved by Tor, and never falls back to a direct connection; .onion addresses are reached only in this mode. none connects directly. system uses the desktop proxy settings for relay connections and web requests.</description>
     </key>
     <key name="tor-socks-address" type="s">
       <default>'127.0.0.1:9050'</default>

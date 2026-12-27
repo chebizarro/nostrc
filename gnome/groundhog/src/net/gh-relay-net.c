@@ -131,7 +131,7 @@ open_inner(NetHandle *handle, GError **error)
     }
     public_only = mode != GH_NET_MODE_TOR && !allow_local;
   }
-  if (!handle->user_selected && mode != GH_NET_MODE_TOR && !public_only) {
+  if (!handle->user_selected && mode == GH_NET_MODE_NONE && !public_only) {
     handle->inner_soup = FALSE;
     handle->inner = handle->publish_side
       ? gh_relay_publish_gnostr_transport.open(handle->publish, handle->url,

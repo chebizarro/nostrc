@@ -182,6 +182,8 @@ typedef struct {
   gchar *url;
   GPtrArray *authors;
   gboolean profiles; /* kind 0 asked for */
+  gchar *search;
+  gint limit;
   gboolean answered;
 } Req;
 
@@ -195,6 +197,7 @@ req_free(gpointer data)
   Req *req = data;
   gh_relay_scope_unref(req->scope);
   g_free(req->url);
+  g_free(req->search);
   g_ptr_array_unref(req->authors);
   g_free(req);
 }
@@ -211,11 +214,13 @@ rec_open(GhRelayScope *scope, const gchar *url, const NostrFilters *filters, gpo
   req->authors = g_ptr_array_new_with_free_func(g_free);
   g_assert_cmpuint(filters->count, ==, 1);
   const NostrFilter *filter = &filters->filters[0];
+  req->search = g_strdup(nostr_filter_get_search(filter));
+  req->limit = nostr_filter_get_limit(filter);
   for (size_t i = 0; i < nostr_filter_authors_len(filter); i++)
     g_ptr_array_add(req->authors, g_strdup(nostr_filter_authors_get(filter, i)));
   for (size_t i = 0; i < nostr_filter_kinds_len(filter); i++) {
     int kind = nostr_filter_kinds_get(filter, i);
-    g_assert_true(kind == 0 || kind == 10050);
+    g_assert_true(kind == 0 || (!req->search && (kind == 10050 || kind == 10002)));
     req->profiles |= kind == 0;
   }
   /* Discovery relays only (PD-12). */
@@ -748,12 +753,21 @@ dir_nip05(gpointer data, const gchar *pubkey)
   return gh_contact_directory_get_nip05(data, pubkey);
 }
 
+static void
+search_directory(GhInboxResolver *inboxes, const gchar *query, const gchar *const *destinations,
+                 GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)
+{
+  gh_contact_directory_search_async(GH_CONTACT_DIRECTORY(inboxes), query, destinations, cancel,
+                                    callback, data);
+}
+
 static GhNewMessageConfig
 new_message_config(Fixture *f)
 {
   GhNewMessageConfig config = {
     .conversations = f->model,
     .inboxes = f->dir ? GH_INBOX_RESOLVER(f->dir) : NULL,
+    .search_relays = f->dir ? search_directory : NULL,
     .nip05 = f->nip05,
     .settings = f->settings,
     .display_name = f->dir ? dir_name : NULL,
@@ -1215,6 +1229,45 @@ people_checked(gpointer data)
   return TRUE;
 }
 
+static void
+test_gui_relay_search_consent(void)
+{
+  Fixture f;
+  fixture_up(&f, TRUE);
+  attach_window(&f, TRUE);
+  GhNewMessagePage *dialog = open_dialog(&f);
+  type_into(dialog, "someone remote");
+  GhNewMessageItem *row = suggestion(dialog, 0);
+  g_assert_cmpint(gh_new_message_item_get_kind(row), ==, GH_NEW_MESSAGE_ITEM_RELAY_SEARCH);
+  g_assert_nonnull(strstr(gh_new_message_item_get_subtitle(row), DISC_A));
+  g_assert_nonnull(strstr(gh_new_message_item_get_subtitle(row), DISC_B));
+  press_enter(dialog);
+  g_assert_cmpuint(f.rec.reqs->len, ==, 0);
+
+  choose(dialog, 0);
+  g_assert_cmpuint(f.rec.reqs->len, ==, 2);
+  const Person *remote = &people[5];
+  g_autofree gchar *name = signed_by(remote->sk, 0, T0, NULL, "{\"name\":\"Someone Remote\"}");
+  g_autofree gchar *wrong_kind = inbox_list(&people[6], T0, DISC_A);
+  for (guint i = 0; i < f.rec.reqs->len; i++) {
+    Req *req = g_ptr_array_index(f.rec.reqs, i);
+    g_assert_cmpstr(req->search, ==, "someone remote");
+    g_assert_cmpuint(req->authors->len, ==, 0);
+    g_assert_true(req->profiles);
+    g_assert_cmpint(req->limit, ==, 20);
+    gh_relay_scope_event(req->scope, req->url, wrong_kind);
+    gh_relay_scope_event(req->scope, req->url, name);
+    gh_relay_scope_eose(req->scope, req->url);
+  }
+  drain();
+  g_assert_cmpuint(g_list_model_get_n_items(gh_new_message_page_get_suggestions(dialog)), ==, 2);
+  g_assert_cmpstr(gh_new_message_item_get_title(suggestion(dialog, 1)), ==, "Someone Remote");
+  g_assert_cmpstr(gh_new_message_item_get_pubkey(suggestion(dialog, 1)), ==, remote->pk);
+  g_assert_null(gh_contact_directory_get_display_name(f.dir, remote->pk));
+  g_assert_cmpuint(n_recipients(dialog), ==, 0);
+  fixture_down(&f);
+}
+
 /* Consent: typing contacts nothing; only the rows that say what they
  * contact do, and only when chosen. */
 static void
@@ -1270,9 +1323,11 @@ test_gui_new_message_consent(void)
                   GH_NEW_MESSAGE_ITEM_PUBKEY);
   press_enter(dialog);
   g_assert_cmpuint(n_recipients(dialog), ==, 2);
-  /* A name that isn't known here finds nothing and asks nobody. */
+  /* A name that isn't known here offers consent but asks nobody. */
   type_into(dialog, "someone new");
-  g_assert_cmpuint(g_list_model_get_n_items(suggestions), ==, 0);
+  g_assert_cmpuint(g_list_model_get_n_items(suggestions), ==, 1);
+  g_assert_cmpint(gh_new_message_item_get_kind(suggestion(dialog, 0)), ==,
+                  GH_NEW_MESSAGE_ITEM_RELAY_SEARCH);
   g_assert_cmpuint(f.http.urls->len, ==, 1);
   g_assert_cmpuint(f.rec.reqs->len, ==, reqs);
 
@@ -1307,18 +1362,22 @@ test_gui_new_message_consent(void)
     g_assert_true(req_asks(req, bob->pk) || req_asks(req, carol->pk));
   }
   g_autofree gchar *bob_inbox = inbox_list(bob, T0 - 10, R1);
+  g_autofree gchar *carol_inbox = inbox_list(carol, T0 - 10, "ws://insecure.test.invalid");
   for (guint i = reqs; i < f.rec.reqs->len; i++) {
     Req *req = g_ptr_array_index(f.rec.reqs, i);
     req->answered = TRUE;
     if (req_asks(req, bob->pk))
       gh_relay_scope_event(req->scope, req->url, bob_inbox);
+    else if (req_asks(req, carol->pk))
+      gh_relay_scope_event(req->scope, req->url, carol_inbox);
     gh_relay_scope_eose(req->scope, req->url);
   }
   gh_test_spin_until(people_checked, dialog);
   g_assert_cmpstr(gh_new_message_item_get_status(person(dialog, bob->pk)), ==,
                   "Can receive private messages");
-  g_assert_cmpstr(gh_new_message_item_get_status(person(dialog, carol->pk)), ==,
-                  "Hasn't set up private messaging yet");
+  const gchar *carol_status = gh_new_message_item_get_status(person(dialog, carol->pk));
+  g_assert_true(g_str_has_prefix(carol_status, "No message relays can be used"));
+  g_assert_nonnull(strstr(carol_status, "ws://insecure.test.invalid — Insecure relay skipped"));
 
   /* Start: the room opens (empty, accepted) and nothing was sent. */
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(dialog), "new-message.start", NULL));
@@ -1820,13 +1879,15 @@ test_gui_new_chat_panel(void)
   drain();
   g_assert_null(visible_panel(&f));
 
-  /* Search filters the contacts (local only) and hides the actions; Enter
-   * takes the first match. */
+  /* Search filters the contacts locally, offers explicit relay search, and
+   * hides the actions; Enter still takes the first local match. */
   panel = open_dialog(&f);
   guint reqs = f.rec.reqs->len;
   g_autofree gchar *erin_part = g_strndup(erin->npub + 5, 12);
   type_into(panel, erin_part);
-  g_assert_cmpuint(g_list_model_get_n_items(gh_new_message_page_get_suggestions(panel)), ==, 1);
+  g_assert_cmpuint(g_list_model_get_n_items(gh_new_message_page_get_suggestions(panel)), ==, 2);
+  g_assert_cmpint(gh_new_message_item_get_kind(suggestion(panel, 1)), ==,
+                  GH_NEW_MESSAGE_ITEM_RELAY_SEARCH);
   g_assert_cmpstr(gh_new_message_item_get_pubkey(suggestion(panel, 0)), ==, erin->pk);
   g_assert_false(gtk_widget_get_visible(panel_child(panel, "actions")));
   g_assert_false(gtk_widget_get_visible(panel_child(panel, "contacts_heading")));
@@ -2057,6 +2118,7 @@ main(int argc, char **argv)
     g_test_add_func("/groundhog/requests/gui/pt8-accept", test_gui_pt8_accept);
     g_test_add_func("/groundhog/requests/gui/followed-request", test_gui_followed_request);
     g_test_add_func("/groundhog/requests/gui/new-message-consent", test_gui_new_message_consent);
+    g_test_add_func("/groundhog/requests/gui/relay-search-consent", test_gui_relay_search_consent);
     g_test_add_func("/groundhog/requests/gui/new-message-limit", test_gui_new_message_limit);
     g_test_add_func("/groundhog/requests/gui/new-message-refusals-and-note-to-self",
                     test_gui_new_message_refusals_and_note_to_self);

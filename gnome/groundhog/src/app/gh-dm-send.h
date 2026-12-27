@@ -82,6 +82,9 @@ void gh_dm_send_cancel(GhDmSend *self);
 #define GH_TYPE_DM_SENDER (gh_dm_sender_get_type())
 G_DECLARE_FINAL_TYPE(GhDmSender, gh_dm_sender, GH, DM_SENDER, GObject)
 
+/* Operation deadline for future sends waiting on own relay discovery. */
+void gh_dm_sender_set_own_relay_wait_ms(GhDmSender *self, guint milliseconds);
+
 GhDmSender *gh_dm_sender_new(GhAccountController *accounts,
                              GhAccountRelays *account_relays,
                              GhInboxResolver *inboxes);

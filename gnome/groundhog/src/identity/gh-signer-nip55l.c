@@ -399,6 +399,9 @@ map_bus_error(GError *error)
     return g_error_new_literal(GH_SIGNER_ERROR, GH_SIGNER_ERROR_TIMED_OUT,
                                "Signer operation timed out");
   g_autofree gchar *remote = g_dbus_error_get_remote_error(error);
+  if (g_strcmp0(remote, "org.nostr.Signer.Error.DecryptFailed") == 0)
+    return g_error_new_literal(GH_SIGNER_ERROR, GH_SIGNER_ERROR_DECRYPT_FAILED,
+                               "Signer could not decrypt this NIP-44 ciphertext");
   if (g_strcmp0(remote, "org.nostr.Signer.Error.ApprovalDenied") == 0)
     return g_error_new_literal(GH_SIGNER_ERROR, GH_SIGNER_ERROR_DENIED,
                                "Signer approval denied");

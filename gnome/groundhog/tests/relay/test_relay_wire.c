@@ -6,6 +6,7 @@
 typedef struct {
   guint errors;
   guint eoses;
+  guint disconnects;
   guint events;
   guint closed;
   guint auth;
@@ -22,6 +23,8 @@ on_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
   WireUpdates *updates = data;
   if (update->notice == GH_RELAY_NOTICE_ERROR)
     updates->errors++;
+  if (update->notice == GH_RELAY_NOTICE_DISCONNECTED)
+    updates->disconnects++;
   if (update->notice == GH_RELAY_NOTICE_EVENT)
     updates->events++;
   if (update->notice == GH_RELAY_NOTICE_EOSE) {
@@ -115,6 +118,31 @@ any_filters(void)
   g_assert_true(nostr_filters_add(filters, filter));
   nostr_filter_free(filter);
   return filters;
+}
+
+static void
+test_mid_session_reconnect(void)
+{
+  WireRelay relay = { 0 };
+  relay_init(&relay);
+  WireUpdates updates = { 0 };
+  GhRelayScope *scope = gh_relay_scope_new(7, any_filters(), on_update, &updates);
+  g_assert_true(gh_relay_scope_add_url(scope, relay.url, NULL));
+  gh_relay_scope_start(scope);
+  wait_for_count(&updates.eoses, 1);
+  g_assert_cmpuint(relay.reqs, ==, 1);
+
+  soup_websocket_connection_close(g_ptr_array_index(relay.connections, 0),
+                                 SOUP_WEBSOCKET_CLOSE_GOING_AWAY, NULL);
+  wait_for_count(&updates.disconnects, 1);
+  wait_for_count(&updates.eoses, 2);
+  g_assert_cmpuint(relay.reqs, ==, 2);
+  g_assert_cmpuint(relay.connections->len, ==, 2);
+  g_assert_cmpuint(updates.disconnects, ==, 1);
+  gh_relay_scope_cancel(scope);
+  gh_relay_scope_unref(scope);
+  relay_clear(&relay);
+  g_free(updates.eose_url);
 }
 
 static void
@@ -731,6 +759,7 @@ main(int argc, char **argv)
     { "/groundhog/relay/wire-auth/cancel-while-signing", test_wire_auth_cancel_while_signing, FALSE },
     { "/groundhog/relay/wire-destinations", test_wire_destinations, FALSE },
     { "/groundhog/relay/offline-at-start", test_offline_at_start_reconnect, FALSE },
+    { "/groundhog/relay/mid-session-reconnect", test_mid_session_reconnect, FALSE },
     { "/groundhog/relay/same-url-scopes-isolated", test_same_url_scopes_isolated, FALSE },
     { "/groundhog/relay/cancel-closes-subscription", test_cancel_closes_relay_subscription, FALSE },
     { "/groundhog/relay/paging/past-relay-cap", test_paging_past_relay_cap, FALSE },

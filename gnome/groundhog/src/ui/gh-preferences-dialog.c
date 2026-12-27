@@ -1,5 +1,10 @@
 #include "gh-dialog-close.h"
 #include "gh-preferences-dialog.h"
+#if GROUNDHOG_HAVE_NET_SESSION
+#include "gh-net-session.h"
+#else
+#include "gh-relay-guard.h"
+#endif
 #include "gh-hidden-page.h"
 #include "gh-qr-code.h"
 #include "gh-diagnostics.h"
@@ -769,6 +774,22 @@ icon_button(const gchar *icon, const gchar *tooltip, const gchar *label, const g
   return button;
 }
 
+static void
+relay_skip_note(GhPreferencesDialog *self, AdwActionRow *row, const gchar *url)
+{
+#if GROUNDHOG_HAVE_NET_SESSION
+  const gchar *reason = gh_net_relay_skip_reason(gh_net_relay_list_mode(self->settings),
+    (self->features & GH_PREFERENCES_FEATURE_TOR) != 0, url);
+#else
+  g_autofree gchar *mode = self->settings ? g_settings_get_string(self->settings, "network-mode") : NULL;
+  const gchar *reason = gh_relay_guard_url_allowed(mode ? mode : "system", url, NULL) ? NULL
+    : !gh_relay_guard_mode_allowed(mode ? mode : "system")
+      ? _("Relay skipped: this network mode isn't available in this version")
+      : _("Relay skipped: .onion relays can only be reached through Tor");
+#endif
+  adw_action_row_set_subtitle(row, reason ? reason : "");
+}
+
 static GtkWidget *
 create_url_row(gpointer item, gpointer data)
 {
@@ -779,6 +800,8 @@ create_url_row(gpointer item, gpointer data)
   adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
   adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), url);
   adw_preferences_row_set_title_selectable(ADW_PREFERENCES_ROW(row), TRUE);
+  if (g_str_equal(binding->key, "discovery-relays"))
+    relay_skip_note(self, ADW_ACTION_ROW(row), url);
   gboolean editable = binding_editable(binding);
 
   if (binding->ordered && editable) {
@@ -949,8 +972,8 @@ bind_address(GhPreferencesDialog *self, const gchar *key, AdwEntryRow *entry, Gt
 /* ---- network, account, delete ----------------------------------------------------- */
 
 /* Tor rows exist only with G09 (charter §7.11: no fake support). With it the
- * page says, for the chosen mode, who can see the IP address (§4.2): relay
- * connections honour no proxy outside Tor mode (libwebsockets has none).
+ * page says, for the chosen mode, who can see the IP address (§4.2): System mode uses
+ * the desktop proxy settings for relays and web requests.
  * Without it a stored "tor", or a mode this build does not know, connects
  * to nothing (gh-relay-guard.h), and the page says so instead. */
 static void
@@ -977,10 +1000,9 @@ sync_network(GhPreferencesDialog *self)
   if (tor_available && !tor)
     gtk_label_set_text(self->proxy_note,
                        g_str_equal(mode, "system")
-                         ? _("Groundhog connects to relays directly, so relays and your "
-                             "network can see your IP address. Only web lookups, such as "
-                             "checking an address, use the system's proxy settings. Choose Tor "
-                             "to hide your IP address.")
+                         ? _("Relay connections and web requests use the system's proxy "
+                             "settings. Without a proxy, relays, websites and your network can "
+                             "see your IP address. Choose Tor to hide it.")
                          : _("Groundhog connects directly, so relays, websites and your "
                              "network can see your IP address. Choose Tor to hide it."));
   gboolean status = tor && self->tor_status != GH_PREFERENCES_TOR_STATUS_UNKNOWN;
@@ -1401,12 +1423,13 @@ on_remove_relay(GtkButton *button, gpointer data)
 }
 
 static GtkWidget *
-relay_row_new(const gchar *url, gint kind, gboolean read_role)
+relay_row_new(GhPreferencesDialog *self, const gchar *url, gint kind, gboolean read_role)
 {
   AdwActionRow *row = ADW_ACTION_ROW(adw_action_row_new());
   adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), url);
   adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
   g_object_set_data_full(G_OBJECT(row), "published-relay", g_strdup(url), g_free);
+  relay_skip_note(self, row, url);
   adw_action_row_set_title_lines(row, 1);
   GtkWidget *button = gtk_button_new_from_icon_name("edit-delete-symbolic");
   gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
@@ -1514,7 +1537,8 @@ append_relay_entry(GtkListBox *list, gint kind, gboolean read_role, GtkWidget **
 }
 
 static void
-fill_relay_list(AdwPreferencesGroup *group, GtkListBox *list, const gchar *const *relays,
+fill_relay_list(GhPreferencesDialog *self, AdwPreferencesGroup *group,
+                GtkListBox *list, const gchar *const *relays,
                 gint kind, gboolean read_role, GtkWidget **add_entry_out)
 {
   if (add_entry_out) *add_entry_out = NULL;
@@ -1531,7 +1555,7 @@ fill_relay_list(AdwPreferencesGroup *group, GtkListBox *list, const gchar *const
   gtk_widget_set_visible(GTK_WIDGET(group), relays != NULL);
   if (!relays) return;
   for (guint i = 0; relays[i]; i++)
-    gtk_list_box_append(list, relay_row_new(relays[i], kind, read_role));
+    gtk_list_box_append(list, relay_row_new(self, relays[i], kind, read_role));
   if (add_entry_out)
     append_relay_entry(list, kind, read_role, add_entry_out);
 }
@@ -1555,11 +1579,11 @@ gh_preferences_dialog_set_published_relays(GhPreferencesDialog *self,
     return;
   gboolean has_any = inbox_relays != NULL || write_relays != NULL || read_relays != NULL;
   gtk_widget_set_visible(self->published_relays_group, has_any);
-  fill_relay_list(self->inbox_relays_group, self->inbox_relays_list, inbox_relays,
+  fill_relay_list(self, self->inbox_relays_group, self->inbox_relays_list, inbox_relays,
                   10050, FALSE, &self->inbox_add_entry);
-  fill_relay_list(self->write_relays_group, self->write_relays_list, write_relays,
+  fill_relay_list(self, self->write_relays_group, self->write_relays_list, write_relays,
                   10002, FALSE, &self->write_add_entry);
-  fill_relay_list(self->read_relays_group, self->read_relays_list, read_relays,
+  fill_relay_list(self, self->read_relays_group, self->read_relays_list, read_relays,
                   10002, TRUE, &self->read_add_entry);
 }
 
@@ -1773,6 +1797,19 @@ on_settings_changed(GSettings *settings, const gchar *key, GhPreferencesDialog *
   }
   if (g_str_equal(key, "network-mode") || g_str_equal(key, "tor-socks-address"))
     sync_network(self);
+  if (g_str_equal(key, "network-mode")) {
+    GtkListBox *lists[] = { self->discovery_list, self->inbox_relays_list,
+                           self->write_relays_list, self->read_relays_list };
+    for (guint i = 0; i < G_N_ELEMENTS(lists); i++)
+      for (GtkWidget *row = gtk_widget_get_first_child(GTK_WIDGET(lists[i])); row;
+           row = gtk_widget_get_next_sibling(row))
+        if (ADW_IS_ACTION_ROW(row)) {
+          const gchar *url = i == 0 ? adw_preferences_row_get_title(ADW_PREFERENCES_ROW(row))
+            : g_object_get_data(G_OBJECT(row), "published-relay");
+          if (url)
+            relay_skip_note(self, ADW_ACTION_ROW(row), url);
+        }
+  }
   if (g_str_equal(key, "call-turn-url") || g_str_equal(key, "call-turn-username"))
     credential_refresh(self);
   else if (g_str_equal(key, "network-mode") || g_str_equal(key, "allow-local-network") ||

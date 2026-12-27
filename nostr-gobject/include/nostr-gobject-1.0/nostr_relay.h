@@ -130,8 +130,10 @@ NOSTR_GOBJECT_API gboolean gnostr_relay_connect_finish(GNostrRelay *self,
  * gnostr_relay_disconnect:
  * @self: a #GNostrRelay
  *
- * Disconnects from the relay.
- * Emits "state-changed" signal.
+ * Disconnects from the relay. State signals are dispatched on the global
+ * default main context. When called on that context, disconnect also fences
+ * older queued state notifications. From another context a notification
+ * already being dispatched on the default context may still run.
  */
 NOSTR_GOBJECT_API void gnostr_relay_disconnect(GNostrRelay *self);
 

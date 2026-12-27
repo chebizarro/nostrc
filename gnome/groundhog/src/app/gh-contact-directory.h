@@ -2,6 +2,7 @@
 #define GH_CONTACT_DIRECTORY_H
 
 #include "gh-account-controller.h"
+#include "gh-account-relays.h"
 #include "gh-clock.h"
 #include "gh-conversation-store.h"
 #include "gh-inbox-resolver.h"
@@ -39,7 +40,7 @@ G_BEGIN_DECLS
  * `directory` table, re-verified (signature, author, kind, id) when the store
  * is bound again after a restart; a row that fails is deleted. Admission is
  * strict: a valid NIP-01 signature, authored by exactly the contact asked
- * for, kind 10050 or (accepted contacts only) 0, at most 64 KiB, not dated
+ * for, an eligible kind (10050, 0, or accepted contact's 10002), at most 64 KiB, not dated
  * more than 15 minutes ahead, and newer than what is cached (created_at, then
  * the lower id; NIP-01). Kind-0 content is display-only: display_name (else
  * name) and the claimed NIP-05 address, both cleaned of control and
@@ -55,8 +56,10 @@ G_BEGIN_DECLS
  * chose explicitly) gets a one-shot lookup that the send waits for.
  *
  * Connections (§4.3, PD-12). Every lookup is one URL-scoped REQ, on a fresh
- * scope, to the discovery-relays setting only (never the account's own
- * relay lists as such), with GhAuthPolicy's CONTACT_DIRECTORY identity (an
+ * scope, to discovery relays plus bounded writes from an accepted contact's
+ * verified kind 10002 for that contact's single-author background refresh.
+ * Account relay lists aren't lookup sources as such. The identity is
+ * GhAuthPolicy's CONTACT_DIRECTORY (an
  * ephemeral key if a relay demands AUTH, never the account). The user can
  * make their own inbox relays discovery relays in onboarding, whose confirm
  * page says those relays "will see whom you look up"; lookups then reach
@@ -83,6 +86,7 @@ G_BEGIN_DECLS
 typedef struct {
   GhAccountController *accounts;              /* required */
   GSettings *settings;                        /* required: discovery-relays */
+  GhAccountRelays *account_relays;             /* optional: enables contact write-relay routing */
   GhClock *clock;                             /* NULL: the system clock */
   const GhRelayTransport *transport;          /* NULL: gnostr relays (with NIP-42) */
   const GhRelayAuthTransport *auth_transport; /* custom transport only; NULL: no AUTH */
@@ -97,6 +101,15 @@ typedef struct {
 G_DECLARE_FINAL_TYPE(GhContactDirectory, gh_contact_directory, GH, CONTACT_DIRECTORY, GObject)
 
 GhContactDirectory *gh_contact_directory_new(const GhContactDirectoryConfig *config);
+
+#define GH_DIRECTORY_SEARCH_MAX_BYTES 128
+#define GH_DIRECTORY_SEARCH_MAX_RELAYS 16
+/* Explicitly chosen NIP-50 lookup. Only the supplied, still configured
+ * destinations are used. Result: GHashTable of pubkey -> nullable display
+ * name, transfer full via g_task_propagate_pointer(); never stored. */
+void gh_contact_directory_search_async(GhContactDirectory *self, const gchar *query,
+                                      const gchar *const *destinations, GCancellable *cancel,
+                                      GAsyncReadyCallback callback, gpointer data);
 
 /* The conversation model whose accepted NIP-17 rooms define the accepted
  * contacts (NULL: none). Borrowed with a reference. */

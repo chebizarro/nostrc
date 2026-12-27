@@ -1,3 +1,7 @@
+#ifdef GH_DM_INBOX_NIP11
+#include <libsoup/soup.h>
+#endif
+
 /* GhDmInbox against recording relay transports (with their NIP-42 half) and
  * a mock signer on a private bus. Every relay frame is injected through the
  * scopes the inbox opened; nothing sleeps. */
@@ -1223,6 +1227,31 @@ test_signer_denied_defers(void)
   fixture_down(&f);
 }
 
+static void
+test_signer_decrypt_failed_rejects(void)
+{
+  Fixture f = { 0 };
+  fixture_up(&f);
+  go_live(&f);
+  f.signer.decrypt_failed = TRUE;
+  Craft craft = { .author = 1, .to = 2, .p = { 2 }, .created_at = 1000, .content = "bad" };
+  g_autofree gchar *wrap = craft_wrap(&craft, NULL);
+  deliver(&f, INBOX_A, wrap);
+  gh_test_spin_until(settled, f.inbox);
+  g_assert_cmpuint(counters(f.inbox).deferred, ==, 0);
+  g_assert_cmpuint(counters(f.inbox).rejected, ==, 1);
+  g_assert_cmpuint(seen_lines(&f, 2, "x "), ==, 1);
+  g_assert_cmpuint(f.signer.calls, ==, 1);
+
+  gh_test_release(f.inbox);
+  f.inbox = new_inbox(&f);
+  deliver(&f, INBOX_B, wrap);
+  gh_test_spin_until(settled, f.inbox);
+  g_assert_cmpuint(counters(f.inbox).skipped, ==, 1);
+  g_assert_cmpuint(f.signer.calls, ==, 1);
+  fixture_down(&f);
+}
+
 /* ---- backfill paging (nostrc-qp24.10.10) ------------------------------------- */
 
 static void
@@ -1231,6 +1260,74 @@ deliver_page(Fixture *f, const gchar *url, const gchar *wrap)
   Req *req = open_page(&f->rec, url);
   gh_relay_scope_event(req->scope, url, wrap);
 }
+
+#ifdef GH_DM_INBOX_NIP11
+static void
+reply_with_cap(SoupServer *server G_GNUC_UNUSED, SoupServerMessage *message,
+               const char *path, GHashTable *query G_GNUC_UNUSED, gpointer data)
+{
+  guint *probes = data;
+  (*probes)++;
+  g_assert_cmpstr(soup_message_headers_get_one(soup_server_message_get_request_headers(message),
+                                               "Accept"), ==, "application/nostr+json");
+  const gchar *json = g_str_equal(path, "/capped")
+    ? "{\"limitation\":{\"max_limit\":2}}" : "{\"limitation\":{\"max_limit\":4}}";
+  soup_server_message_set_status(message, SOUP_STATUS_OK, NULL);
+  soup_server_message_set_response(message, "application/nostr+json", SOUP_MEMORY_STATIC,
+                                   json, strlen(json));
+}
+
+static gboolean
+both_cap_reqs(gpointer data)
+{
+  return ((Recorder *)data)->reqs->len == 2;
+}
+
+static void
+test_backfill_advertised_cap(void)
+{
+  Fixture f = { 0 };
+  fixture_up(&f);
+  g_settings_set_string(f.settings, "network-mode", "none");
+  g_settings_set_boolean(f.settings, "allow-local-network", TRUE);
+  g_autoptr(GhNetHttp) http = gh_net_http_new(f.settings);
+  gh_dm_inbox_set_nip11_http(f.inbox, http);
+  guint probes = 0;
+  g_autoptr(SoupServer) server = soup_server_new(NULL, NULL);
+  soup_server_add_handler(server, NULL, reply_with_cap, &probes, NULL);
+  g_assert_true(soup_server_listen_local(server, 0, SOUP_SERVER_LISTEN_IPV4_ONLY, NULL));
+  GSList *uris = soup_server_get_uris(server);
+  gint port = g_uri_get_port(uris->data);
+  g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+  g_autofree gchar *a = g_strdup_printf("ws://127.0.0.1:%d/capped", port);
+  g_autofree gchar *b = g_strdup_printf("ws://127.0.0.1:%d/other", port);
+  publish_list(&f, 2, 10050, a, b, NULL);
+  gh_test_spin_until(both_cap_reqs, &f.rec);
+  g_assert_cmpuint(probes, ==, 2);
+  g_assert_cmpint(open_req(&f.rec, a)->limit, ==, 2);
+  g_assert_cmpint(open_req(&f.rec, b)->limit, ==, 4);
+  gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+  g_autofree gchar *newer = junk_wrap(now - HOUR, 1);
+  g_autofree gchar *older = junk_wrap(now - 2 * HOUR, 2);
+  deliver(&f, a, newer);
+  deliver(&f, a, older);
+  deliver(&f, b, newer);
+  deliver(&f, b, older);
+  eose(&f, a);
+  eose(&f, b);
+  Req *page = wait_page(&f.rec, a, 1);
+  g_assert_cmpint(page->limit, ==, 2);
+  g_assert_cmpint(page->until, ==, now - 2 * HOUR);
+  g_assert_null(find_req(&f.rec, b, TRUE));
+  g_assert_false(has_checkpoint(&f));
+  gh_relay_scope_event(page->scope, a, older);
+  gh_relay_scope_eose(page->scope, a);
+  drain();
+  g_assert_true(has_checkpoint(&f));
+  g_assert_cmpuint(count_pages(&f.rec, a), ==, 1);
+  fixture_down(&f);
+}
+#endif
 
 /* A relay that fills the REQ limit is paged backwards with until = the
  * oldest created_at seen, repeats skipped by id, until a page comes back
@@ -2199,9 +2296,14 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/dm-inbox/switch-mid-unwrap", test_switch_mid_unwrap);
   g_test_add_func("/groundhog/dm-inbox/relay-change-reopens", test_relay_change_reopens);
   g_test_add_func("/groundhog/dm-inbox/signer-denied-defers", test_signer_denied_defers);
+  g_test_add_func("/groundhog/dm-inbox/signer-decrypt-failed-rejects",
+                  test_signer_decrypt_failed_rejects);
   g_test_add_func("/groundhog/dm-inbox/unusable-seen-set", test_unusable_seen_set);
   g_test_add_func("/groundhog/dm-inbox/backfill-paging", test_backfill_paging);
   g_test_add_func("/groundhog/dm-inbox/backfill-page-bound", test_backfill_page_bound);
+#ifdef GH_DM_INBOX_NIP11
+  g_test_add_func("/groundhog/dm-inbox/backfill-advertised-cap", test_backfill_advertised_cap);
+#endif
   g_test_add_func("/groundhog/dm-inbox/backfill-tied-second", test_backfill_tied_second);
   g_test_add_func("/groundhog/dm-inbox/rejected-not-reprompted", test_rejected_not_reprompted);
   g_test_add_func("/groundhog/dm-inbox/auth-own-inbox", test_auth_own_inbox);

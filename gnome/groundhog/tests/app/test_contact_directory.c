@@ -117,6 +117,7 @@ typedef struct {
   GPtrArray *authors;
   gboolean profiles; /* kind 0 asked for */
   gboolean inbox;    /* kind 10050 asked for */
+  gboolean relay_list; /* kind 10002 asked for */
   gboolean closed;
   GPtrArray *auth;
   guint resubscribes;
@@ -157,13 +158,14 @@ rec_open(GhRelayScope *scope, const gchar *url, const NostrFilters *filters, gpo
     g_ptr_array_add(req->authors, g_strdup(nostr_filter_authors_get(filter, i)));
   for (size_t i = 0; i < nostr_filter_kinds_len(filter); i++) {
     int kind = nostr_filter_kinds_get(filter, i);
-    g_assert_true(kind == 0 || kind == 10050); /* nothing else is ever asked for */
+    g_assert_true(kind == 0 || kind == 10050 || kind == 10002);
     req->profiles |= kind == 0;
     req->inbox |= kind == 10050;
+    req->relay_list |= kind == 10002;
   }
   g_assert_true(req->inbox || req->profiles);
-  /* Discovery relays only (PD-12). */
-  g_assert_true(g_str_equal(url, DISC_A) || g_str_equal(url, DISC_B));
+  /* Only the explicit route fixture may dial a contact-advertised relay. */
+  g_assert_true(g_str_equal(url, DISC_A) || g_str_equal(url, DISC_B) || g_str_equal(url, R1));
   g_ptr_array_add(rec->reqs, req);
   return req;
 }
@@ -223,6 +225,7 @@ typedef struct {
   GhTestSigner mock;
   GSettings *settings;
   GhAccountController *accounts;
+  GhAccountRelays *relays;
   GhClock *clock;
   GhConversationStore *model;
   gchar *data_dir;
@@ -299,6 +302,7 @@ new_directory(Fixture *f)
 {
   GhContactDirectoryConfig config = {
     .accounts = f->accounts,
+    .account_relays = f->relays,
     .settings = f->settings,
     .clock = f->clock,
     .transport = &rec_transport,
@@ -355,6 +359,8 @@ static void
 fixture_down(Fixture *f)
 {
   gh_test_release(f->dir);
+  if (f->relays)
+    gh_test_release(f->relays);
   drain();
   /* Every lookup's connections closed with it. */
   for (guint i = 0; i < f->rec.reqs->len; i++)
@@ -1125,6 +1131,37 @@ test_forged_and_stale(void)
   fixture_down(&f);
 }
 
+static void
+test_followed_inbox_does_not_grant_write_lookup(void)
+{
+  Fixture f;
+  fixture_up(&f, TRUE);
+  const Person *xavier = &people[0];
+  g_settings_set_boolean(f.settings, "load-profile-pictures", FALSE);
+  room_with(&f, xavier, FALSE, T0 - 100);
+  const gchar *follows[] = { xavier->pk, NULL };
+  gh_contact_directory_set_follows(f.dir, follows);
+  Resolved r = { 0 };
+  resolve_start(&f, xavier->pk, &r, NULL);
+  drain();
+  g_autofree gchar *list = inbox_list(xavier, T0 - 50, R1, NULL);
+  answer(req_at(&f, 0), list, NULL);
+  answer(req_at(&f, 1), NULL);
+  gh_test_spin_until(is_done, &r);
+  resolved_clear(&r);
+  g_settings_set_boolean(f.settings, "load-profile-pictures", TRUE);
+  advance_to_next(&f);
+  g_assert_cmpuint(f.rec.reqs->len, ==, 4);
+  for (guint i = 2; i < 4; i++) {
+    Req *req = req_at(&f, i);
+    g_assert_true(req->profiles);
+    g_assert_true(req->inbox);
+    g_assert_false(req->relay_list);
+    g_assert_true(req_asks(req, xavier->pk));
+  }
+  fixture_down(&f);
+}
+
 /* ---- restore across a restart ------------------------------------------------------ */
 
 static void
@@ -1177,6 +1214,98 @@ test_restore(void)
   advance_to_next(&f); /* the refresh timer, before its deadline */
   g_assert_cmpuint(f.rec.reqs->len, ==, reqs + 2);
   resolved_clear(&r);
+  fixture_down(&f);
+}
+
+static void
+test_contact_write_routes(void)
+{
+  Fixture f;
+  fixture_up(&f, FALSE);
+  gh_test_release(f.dir);
+  f.relays = gh_account_relays_new(f.accounts, f.settings, &rec_transport, &f.rec);
+  const Person *carol = &people[0], *mallory = &people[1];
+  g_assert_cmpuint(f.rec.reqs->len, ==, 2);
+  NostrTags *own_tags = nostr_tags_new(0);
+  nostr_tags_append(own_tags, nostr_tag_new("r", R2, NULL));
+  g_autofree gchar *own_sk = g_strdup_printf("%064x", 1);
+  g_autofree gchar *own = signed_by(own_sk, 10002, T0, own_tags, "");
+  answer(req_at(&f, 0), own, NULL);
+  answer(req_at(&f, 1), NULL);
+  g_assert_cmpint(gh_account_relays_get_state(f.relays), ==, GH_ACCOUNT_RELAYS_COMPLETE);
+  new_directory(&f);
+  room_with(&f, carol, TRUE, T0 - 100);
+  room_with(&f, mallory, TRUE, T0 - 99);
+  bind_store(&f);
+  advance_to_next(&f);
+  g_assert_cmpuint(f.rec.reqs->len, ==, 4);
+  g_assert_cmpuint(req_at(&f, 2)->authors->len, ==, 2);
+  NostrTags *contact_tags = nostr_tags_new(0);
+  nostr_tags_append(contact_tags, nostr_tag_new("r", R1, "write", NULL));
+  nostr_tags_append(contact_tags, nostr_tag_new("r", R2, NULL));
+  nostr_tags_append(contact_tags, nostr_tag_new("r", R7, "read", NULL));
+  g_autofree gchar *list = signed_by(carol->sk, 10002, T0, contact_tags, "");
+  answer(req_at(&f, 2), list, NULL);
+  answer(req_at(&f, 3), NULL);
+  drain();
+  g_autoptr(GPtrArray) rows = gh_store_directory_load(f.store, NULL);
+  g_assert_cmpuint(rows->len, ==, 1);
+  GhStoreDirectoryEntry *row = g_ptr_array_index(rows, 0);
+  g_assert_cmpint(row->kind, ==, 10002);
+  g_assert_cmpstr(row->pubkey, ==, carol->pk);
+
+  g_assert_true(gh_contact_directory_set_store(f.dir, NULL, NULL));
+  gh_test_release(f.dir);
+  gh_store_close(f.store);
+  f.store = NULL;
+  new_directory(&f);
+  bind_store(&f);
+  guint routed = 0;
+  for (guint batch = 0; batch < 2; batch++) {
+    guint before = f.rec.reqs->len;
+    advance_to_next(&f);
+    g_assert_cmpuint(f.rec.reqs->len, >=, before + 2);
+    for (guint i = before; i < f.rec.reqs->len; i++) {
+      Req *req = req_at(&f, i);
+      g_assert_cmpuint(req->authors->len, ==, 1);
+      if (g_str_equal(req->url, R1)) {
+        routed++;
+        g_assert_cmpstr(g_ptr_array_index(req->authors, 0), ==, carol->pk);
+      }
+      answer(req, NULL);
+    }
+    drain();
+  }
+  g_assert_cmpuint(routed, ==, 1);
+  fixture_down(&f);
+}
+
+static void
+search_done_dispose(GObject *source, GAsyncResult *result, gpointer data)
+{
+  gboolean *done = data;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GHashTable) profiles = g_task_propagate_pointer(G_TASK(result), &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(profiles);
+  g_object_run_dispose(source);
+  *done = TRUE;
+}
+
+static void
+test_search_completion_teardown(void)
+{
+  Fixture f;
+  fixture_up(&f, FALSE);
+  gboolean done = FALSE;
+  const gchar *destinations[] = { DISC_A, NULL };
+  gh_contact_directory_search_async(f.dir, "remote", destinations, NULL,
+                                    search_done_dispose, &done);
+  g_assert_cmpuint(f.rec.reqs->len, ==, 1);
+  answer(req_at(&f, 0), NULL);
+  drain();
+  g_assert_true(done);
+  g_assert_true(req_at(&f, 0)->closed);
   fixture_down(&f);
 }
 
@@ -1248,6 +1377,10 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/contact-directory/conversation-titles", test_conversation_titles);
   g_test_add_func("/groundhog/contact-directory/forged-and-stale", test_forged_and_stale);
   g_test_add_func("/groundhog/contact-directory/restore", test_restore);
+  g_test_add_func("/groundhog/contact-directory/contact-write-routes", test_contact_write_routes);
+  g_test_add_func("/groundhog/contact-directory/followed-inbox-not-write-source",
+                  test_followed_inbox_does_not_grant_write_lookup);
+  g_test_add_func("/groundhog/contact-directory/search-completion-teardown", test_search_completion_teardown);
   g_test_add_func("/groundhog/contact-directory/account-switch", test_account_switch_and_sources);
   g_test_add_func("/groundhog/contact-directory/own-profile", test_own_profile);
   int result = g_test_run();

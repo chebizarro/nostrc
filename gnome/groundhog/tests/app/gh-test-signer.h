@@ -193,6 +193,7 @@ typedef struct {
   guint max_held;
   gboolean hold;
   gboolean hold_key_packages; /* park kind 30443 signatures, not enrollment/auth */
+  gboolean decrypt_failed; /* typed permanent failure */
   gboolean deny;      /* answer every call with ApprovalDenied */
   gboolean no_agent;  /* answer every call with NoApprovalAgent (Grotto's agent is
                        * not running, as on a Mac without it) */
@@ -261,9 +262,9 @@ gh_test_signer_answer(GhTestSigner *mock, GDBusMethodInvocation *invocation)
   }
   guint8 *plaintext = NULL;
   size_t length = 0;
-  if (nostr_nip44_decrypt_v2(sk, pk, input, &plaintext, &length) != 0) {
+  if (mock->decrypt_failed || nostr_nip44_decrypt_v2(sk, pk, input, &plaintext, &length) != 0) {
     g_dbus_method_invocation_return_dbus_error(invocation,
-      "org.nostr.Signer.Error.Failed", "test decrypt failure");
+      "org.nostr.Signer.Error.DecryptFailed", "test decrypt failure");
     return;
   }
   g_autofree gchar *text = g_strndup((const gchar *)plaintext, length);

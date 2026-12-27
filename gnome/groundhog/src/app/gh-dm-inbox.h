@@ -5,6 +5,10 @@
 #include "gh-conversation-store.h"
 #include "gh-nip17-inbox.h"
 
+#ifdef GH_DM_INBOX_NIP11
+#include "gh-net-http.h"
+#endif
+
 G_BEGIN_DECLS
 
 typedef enum {
@@ -53,7 +57,8 @@ typedef enum {
  * and without a checkpoint for since = now - INITIAL_BACKFILL.
  *
  * Paging (charter §4.5 S6). A relay answers a REQ with its newest REQ_LIMIT
- * wraps at most, or fewer under its own cap (strfry's 500), so a relay that
+ * wraps at most. An advertised NIP-11 max_limit lowers the REQ limit and
+ * sets the paging threshold for that relay. Without a NIP-11 limit a relay that
  * has delivered gh_relay_page_threshold(REQ_LIMIT) (20) distinct wraps by its
  * EOSE may hold older ones. It is paged backwards with one-shot REQs
  * {since, until = the oldest created_at seen, limit} (until is inclusive;
@@ -271,6 +276,12 @@ gboolean gh_dm_inbox_signer_is_grotto(GhDmInbox *self);
  * nothing is waiting. "changed" is emitted when the count changes. */
 guint gh_dm_inbox_get_locked(GhDmInbox *self);
 gboolean gh_dm_inbox_unlock(GhDmInbox *self);
+
+#ifdef GH_DM_INBOX_NIP11
+/* Set before opening the first inbox session. The client supplies live
+ * network mode, proxy and address policy for a NIP-11 probe per relay. */
+void gh_dm_inbox_set_nip11_http(GhDmInbox *self, GhNetHttp *http);
+#endif
 
 G_END_DECLS
 #endif

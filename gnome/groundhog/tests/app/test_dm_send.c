@@ -866,6 +866,30 @@ test_no_own_inbox(void)
 }
 
 static void
+test_silent_own_relay(void)
+{
+  Fixture f = { 0 };
+  fixture_up(&f);
+  gh_dm_sender_set_own_relay_wait_ms(f.sender, 20);
+  ScopeOpen *open = own_open(&f, hex_alice);
+  gh_relay_scope_eose(open->scope, DISC);
+  /* DISC2 has an open REQ but never answers. */
+  GhDmSend *send = seal_text(f.sender, hex_bob, "hello", NULL);
+  spin_until(send_done, send);
+  g_assert_cmpint(gh_dm_send_get_status(send)->result, ==, GH_DM_SEND_RESULT_INBOX_UNKNOWN);
+  g_assert_nonnull(gh_dm_send_get_status(send)->error_message);
+  g_assert_cmpint(gh_account_relays_get_state(f.relays), ==, GH_ACCOUNT_RELAYS_DISCOVERING);
+  g_assert_false(open->closed);
+  g_assert_cmpuint(lookup_opens(&f), ==, 0);
+  g_assert_cmpuint(f.mock.calls, ==, 0);
+  /* A protocol answer still settles discovery after the send has ended. */
+  gh_relay_scope_eose(open->scope, DISC2);
+  g_assert_cmpint(gh_account_relays_get_state(f.relays), ==, GH_ACCOUNT_RELAYS_COMPLETE);
+  g_object_unref(send);
+  fixture_down(&f);
+}
+
+static void
 test_lookup_unreachable(void)
 {
   Fixture f = { 0 };
@@ -1216,6 +1240,7 @@ main(int argc, char **argv)
   nostrc_test_bus_add_func("/groundhog/dm-send/newest-wins", test_newest_wins);
   nostrc_test_bus_add_func("/groundhog/dm-send/no-own-inbox", test_no_own_inbox);
   nostrc_test_bus_add_func("/groundhog/dm-send/lookup-unreachable", test_lookup_unreachable);
+  nostrc_test_bus_add_func("/groundhog/dm-send/silent-own-relay", test_silent_own_relay);
   nostrc_test_bus_add_func("/groundhog/dm-send/signer-denial", test_signer_denial);
   nostrc_test_bus_add_func("/groundhog/dm-send/invalid-input", test_invalid_input);
   nostrc_test_bus_add_func("/groundhog/dm-send/self-dm", test_self_dm);

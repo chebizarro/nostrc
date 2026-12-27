@@ -552,6 +552,10 @@ inbox_init(GhAppServices *self, GError **error)
   self->inbox = gh_dm_inbox_new(self->accounts, self->relays, self->conversations, NULL, NULL,
                                 NULL, NULL);
 #endif
+#ifdef GH_DM_INBOX_NIP11
+  g_autoptr(GhNetHttp) nip11_http = gh_net_http_new(self->settings);
+  gh_dm_inbox_set_nip11_http(self->inbox, nip11_http);
+#endif
 #if GROUNDHOG_HAVE_OUTBOX
   /* Welcomes arrive in the inbox; the MLS service takes them (qp24.13). */
   gh_app_outbox_set_inbox(self->outbox, G_OBJECT(self->inbox));
@@ -2514,6 +2518,15 @@ directory_picture_uri(const gchar *pubkey, gpointer data)
   return gh_contact_directory_dup_picture_uri(GH_CONTACT_DIRECTORY(data), pubkey);
 }
 
+static void
+directory_search_relays(GhInboxResolver *inboxes, const gchar *query,
+                        const gchar *const *destinations, GCancellable *cancel,
+                        GAsyncReadyCallback callback, gpointer data)
+{
+  gh_contact_directory_search_async(GH_CONTACT_DIRECTORY(inboxes), query, destinations, cancel,
+                                    callback, data);
+}
+
 static const gchar *
 directory_display_name(gpointer data, const gchar *pubkey)
 {
@@ -2999,6 +3012,7 @@ gh_app_services_attach_window(GhAppServices *self, GhWindow *window)
     .conversations = self->conversations,
     .nip05 = self->nip05,
     .settings = self->settings,
+    .tor_available = GH_FEATURE_TOR,
     .encrypted_groups = GH_FEATURE_ENCRYPTED_GROUPS,
   };
 #if GROUNDHOG_HAVE_OUTBOX
@@ -3013,6 +3027,7 @@ gh_app_services_attach_window(GhAppServices *self, GhWindow *window)
     gh_picture_cache_set_uri_source(gh_conversation_list_get_picture_cache(window),
                                    directory_picture_uri, G_OBJECT(directory));
     new_message.inboxes = GH_INBOX_RESOLVER(directory);
+    new_message.search_relays = directory_search_relays;
     new_message.display_name = directory_display_name;
     new_message.claimed_nip05 = directory_claimed_nip05;
     new_message.names_data = directory;

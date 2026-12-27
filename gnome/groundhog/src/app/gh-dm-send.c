@@ -5,12 +5,14 @@
 #include <nostr-event.h>
 #include <string.h>
 
+#define DEFAULT_OWN_RELAY_WAIT_MS 15000
 #define MAX_TARGETS 16 /* the relay publish's own bound */
 struct _GhDmSender {
   GObject parent_instance;
   GhAccountController *accounts; /* NULL once disposed */
   GhAccountRelays *account_relays;
   GhInboxResolver *inboxes;
+  guint own_relay_wait_ms;
   GHashTable *inflight;   /* GhDmSend (owned) until done */
 };
 
@@ -29,6 +31,8 @@ struct _GhDmSend {
   GSource *caller_cancel;
   GSource *generation_cancel;
   gulong relays_handler;
+  GSource *own_relay_deadline;
+  gint64 own_relay_ready_time;
   void (*after_relays)(GhDmSend *self);
 };
 
@@ -158,6 +162,7 @@ finish(GhDmSend *self, GhDmSendResult result, GhDmSendFailure failure,
   destroy_source(&self->start);
   destroy_source(&self->caller_cancel);
   destroy_source(&self->generation_cancel);
+  destroy_source(&self->own_relay_deadline);
   if (self->relays_handler) {
     g_signal_handler_disconnect(self->sender->account_relays, self->relays_handler);
     self->relays_handler = 0;
@@ -270,6 +275,38 @@ own_inbox_status(GhDmSend *self)
 
 static void on_account_relays_changed(GhAccountRelays *relays, gpointer data);
 
+static gboolean
+own_relay_wait_expired(gpointer data)
+{
+  GhDmSend *self = data;
+  if (!is_current(self))
+    finish_cancelled(self);
+  else if (!own_relays_settled(self))
+    /* Retry through the outbox's existing inbox-resolution failure path.
+     * Do not close the account's shared discovery scope or mark it complete. */
+    finish(self, GH_DM_SEND_RESULT_INBOX_UNKNOWN, GH_DM_SEND_FAILURE_NONE,
+           "Own relay discovery did not answer; try again", TRUE);
+  else
+    destroy_source(&self->own_relay_deadline);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+watch_own_relays(GhDmSend *self)
+{
+  self->relays_handler = g_signal_connect(self->sender->account_relays, "changed",
+                                          G_CALLBACK(on_account_relays_changed), self);
+  if (self->own_relay_deadline)
+    return;
+  if (!self->own_relay_ready_time)
+    self->own_relay_ready_time = g_get_monotonic_time() +
+      (gint64)self->sender->own_relay_wait_ms * G_TIME_SPAN_MILLISECOND;
+  self->own_relay_deadline = g_timeout_source_new(self->sender->own_relay_wait_ms);
+  g_source_set_ready_time(self->own_relay_deadline, self->own_relay_ready_time);
+  g_source_set_callback(self->own_relay_deadline, own_relay_wait_expired, self, NULL);
+  g_source_attach(self->own_relay_deadline, self->context);
+}
+
 /* The own lists settle at their EOSE, which the transport delivers after the
  * stored events before it (nostrc-qp24.10.6), so the own 10050 list is in. */
 static gboolean
@@ -284,10 +321,10 @@ own_relays_ready(gpointer data)
     return G_SOURCE_REMOVE;
   }
   if (!own_relays_settled(self)) {
-    self->relays_handler = g_signal_connect(self->sender->account_relays, "changed",
-                                            G_CALLBACK(on_account_relays_changed), self);
+    watch_own_relays(self);
     return G_SOURCE_REMOVE;
   }
+  destroy_source(&self->own_relay_deadline);
   self->after_relays(self);
   return G_SOURCE_REMOVE;
 }
@@ -314,8 +351,7 @@ await_own_relays(GhDmSend *self, void (*next)(GhDmSend *self))
     schedule(self, G_PRIORITY_DEFAULT, own_relays_ready);
     return;
   }
-  self->relays_handler = g_signal_connect(self->sender->account_relays, "changed",
-                                          G_CALLBACK(on_account_relays_changed), self);
+  watch_own_relays(self);
 }
 
 /* ---- sealing ------------------------------------------------------------- */
@@ -692,6 +728,14 @@ gh_dm_sender_new(GhAccountController *accounts, GhAccountRelays *account_relays,
   return self;
 }
 
+void
+gh_dm_sender_set_own_relay_wait_ms(GhDmSender *self, guint milliseconds)
+{
+  g_return_if_fail(GH_IS_DM_SENDER(self));
+  g_return_if_fail(milliseconds > 0);
+  self->own_relay_wait_ms = milliseconds;
+}
+
 static void
 gh_dm_sender_dispose(GObject *object)
 {
@@ -729,5 +773,6 @@ gh_dm_sender_class_init(GhDmSenderClass *klass)
 static void
 gh_dm_sender_init(GhDmSender *self)
 {
+  self->own_relay_wait_ms = DEFAULT_OWN_RELAY_WAIT_MS;
   self->inflight = g_hash_table_new_full(g_direct_hash, g_direct_equal, g_object_unref, NULL);
 }

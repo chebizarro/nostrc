@@ -1,5 +1,6 @@
 #include "gh-new-message-page.h"
 #include "gh-conversation-list.h"
+#include "gh-contact-directory.h"
 #include "gh-net-session.h"
 
 #include "gh-recipient.h"
@@ -24,7 +25,8 @@ struct _GhNewMessageItem {
   gchar *status;
   gboolean enabled;
   gchar *pubkey;        /* CONTACT, PUBKEY, RECIPIENT, PERSON */
-  gchar *address;       /* LOOKUP: the NIP-05 address */
+  gchar *address;       /* NIP-05 address or relay search query */
+  GStrv destinations;   /* relay search: exact URLs disclosed in the subtitle */
 };
 
 enum {
@@ -215,6 +217,7 @@ gh_new_message_item_finalize(GObject *object)
   g_free(self->status);
   g_free(self->pubkey);
   g_free(self->address);
+  g_strfreev(self->destinations);
   G_OBJECT_CLASS(gh_new_message_item_parent_class)->finalize(object);
 }
 
@@ -709,6 +712,34 @@ lookup_item(GhNewMessagePage *self, const GhRecipientInput *input)
   return item;
 }
 
+static GhNewMessageItem *
+relay_search_item(GhNewMessagePage *self, const gchar *query)
+{
+  if (!self->config.search_relays || !self->config.inboxes || !self->config.settings ||
+      !query || !*query || strlen(query) > GH_DIRECTORY_SEARCH_MAX_BYTES)
+    return NULL;
+  g_auto(GStrv) configured = g_settings_get_strv(self->config.settings, "discovery-relays");
+  GPtrArray *urls = g_ptr_array_new_with_free_func(g_free);
+  for (guint i = 0; configured[i] && urls->len < GH_DIRECTORY_SEARCH_MAX_RELAYS; i++)
+    if (gh_relay_url_validate(configured[i], NULL) &&
+        !g_ptr_array_find_with_equal_func(urls, configured[i], g_str_equal, NULL))
+      g_ptr_array_add(urls, g_strdup(configured[i]));
+  if (!urls->len) {
+    g_ptr_array_unref(urls);
+    return NULL;
+  }
+  g_ptr_array_add(urls, NULL);
+  g_autofree gchar *destinations = g_strjoinv(", ", (GStrv)urls->pdata);
+  g_autofree gchar *title = g_strdup_printf(_("Search relays for “%s”"), query);
+  g_autofree gchar *subtitle = g_strdup_printf(_("Shares this search with %s"), destinations);
+  GhNewMessageItem *item = item_new(GH_NEW_MESSAGE_ITEM_RELAY_SEARCH, title, subtitle);
+  item->icon_name = g_strdup("system-search-symbolic");
+  item->address = g_strdup(query);
+  item->destinations = (GStrv)g_ptr_array_free(urls, FALSE);
+  item->enabled = !recipients_full(self);
+  return item;
+}
+
 static void
 rebuild_suggestions(GhNewMessagePage *self)
 {
@@ -757,9 +788,13 @@ rebuild_suggestions(GhNewMessagePage *self)
   case GH_RECIPIENT_INPUT_INVALID:
     error = _("That npub or nostr: address isn't valid. Check that all of it was copied.");
     break;
-  case GH_RECIPIENT_INPUT_TEXT:
+  case GH_RECIPIENT_INPUT_TEXT: {
     add_contact_rows(self, rows, input->text, NULL);
+    GhNewMessageItem *search = relay_search_item(self, input->text);
+    if (search)
+      g_ptr_array_add(rows, search);
     break;
+  }
   }
   /* An emptied entry keeps the message that explains why it was emptied. */
   if (input->kind != GH_RECIPIENT_INPUT_EMPTY || error)
@@ -1016,6 +1051,70 @@ look_up(GhNewMessagePage *self, GhNewMessageItem *item)
                         pending_new(self, item));
 }
 
+static void
+on_relay_search_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  Pending *pending = data;
+  GhNewMessagePage *self = pending->self;
+  GhNewMessageItem *item = pending->item;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GHashTable) names = g_task_propagate_pointer(G_TASK(result), &error);
+  if (pending->round != self->check_round ||
+      !g_list_store_find(self->suggestions, item, NULL) ||
+      g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+    pending_free(pending);
+    return;
+  }
+  item_set_busy(item, FALSE);
+  if (!names) {
+    item_set_status(item, _("Couldn't search these relays"));
+  } else {
+    g_autoptr(GList) keys = g_list_sort(g_hash_table_get_keys(names), (GCompareFunc)g_strcmp0);
+    guint added = 0;
+    for (GList *l = keys; l; l = l->next) {
+      const gchar *pubkey = l->data;
+      if (is_recipient(self, pubkey) || g_strcmp0(pubkey, account_of(self)) == 0)
+        continue;
+      gboolean present = FALSE;
+      for (guint i = 0; !present && i < g_list_model_get_n_items(G_LIST_MODEL(self->suggestions)); i++) {
+        g_autoptr(GhNewMessageItem) row = g_list_model_get_item(G_LIST_MODEL(self->suggestions), i);
+        present = g_strcmp0(row->pubkey, pubkey) == 0;
+      }
+      if (present)
+        continue;
+      g_autofree gchar *npub = gh_recipient_npub_short(pubkey);
+      const gchar *name = g_hash_table_lookup(names, pubkey);
+      GhNewMessageItem *row = item_new(GH_NEW_MESSAGE_ITEM_PUBKEY, name ? name : npub,
+                                       name ? npub : NULL);
+      row->pubkey = g_strdup(pubkey);
+      item_set_enabled(row, !recipients_full(self));
+      g_list_store_append(self->suggestions, row);
+      g_object_unref(row);
+      added++;
+    }
+    item_set_status(item, added ? _("Relay results below") : _("No new people found"));
+  }
+  if (item->status)
+    gtk_accessible_announce(GTK_ACCESSIBLE(self), item->status,
+                            GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+  pending_free(pending);
+}
+
+static void
+search_relays(GhNewMessagePage *self, GhNewMessageItem *item)
+{
+  g_autoptr(GhRecipientInput) input =
+    gh_recipient_input_parse(gtk_editable_get_text(GTK_EDITABLE(self->entry)));
+  if (item->busy || !self->config.search_relays || !self->cancellable ||
+      input->kind != GH_RECIPIENT_INPUT_TEXT || g_strcmp0(input->text, item->address) != 0)
+    return;
+  item_set_busy(item, TRUE);
+  self->config.search_relays(self->config.inboxes, item->address,
+                            (const gchar *const *)item->destinations, self->cancellable,
+                            on_relay_search_done, pending_new(self, item));
+}
+
 /* ---- the confirm page and the inbox check (consent row) ---------------------- */
 
 static void
@@ -1056,6 +1155,26 @@ inbox_status_text(const GhInboxResult *result)
   }
 }
 
+static gchar *
+inbox_status_with_skipped(GhNewMessagePage *self, const GhInboxResult *inbox)
+{
+  GhNetMode mode = gh_net_relay_list_mode(self->config.settings);
+  guint allowed = 0;
+  g_autoptr(GString) notes = g_string_new(NULL);
+  for (guint i = 0; inbox->relays && inbox->relays[i]; i++) {
+    const gchar *reason = gh_net_relay_skip_reason(mode, self->config.tor_available,
+                                                  inbox->relays[i]);
+    if (!reason) {
+      allowed++;
+      continue;
+    }
+    g_string_append_printf(notes, "\n%s — %s", inbox->relays[i], reason);
+  }
+  const gchar *status = notes->len && !allowed ? _("No message relays can be used in this network mode")
+                                              : inbox_status_text(inbox);
+  return g_strconcat(status, notes->str, NULL);
+}
+
 static void
 on_checked(GObject *source, GAsyncResult *result, gpointer data)
 {
@@ -1072,7 +1191,8 @@ on_checked(GObject *source, GAsyncResult *result, gpointer data)
     if (self->checks_pending)
       self->checks_pending--;
     item_set_busy(item, FALSE);
-    item_set_status(item, inbox ? inbox_status_text(inbox) : _("Couldn't check"));
+    g_autofree gchar *status = inbox ? inbox_status_with_skipped(self, inbox) : NULL;
+    item_set_status(item, status ? status : _("Couldn't check"));
     if (!self->checks_pending) {
       update_check_row(self, TRUE);
       gtk_accessible_announce(GTK_ACCESSIBLE(self), _("Check finished"),
@@ -1206,7 +1326,7 @@ on_remove(GtkWidget *widget, const gchar *action, GVariant *parameter)
   }
 }
 
-/* What choosing a row does. Only the LOOKUP row contacts anything. */
+/* Only explicit lookup rows contact anything. Entry activation skips them. */
 static void
 activate_item(GhNewMessagePage *self, GhNewMessageItem *item)
 {
@@ -1224,6 +1344,9 @@ activate_item(GhNewMessagePage *self, GhNewMessageItem *item)
     break;
   case GH_NEW_MESSAGE_ITEM_LOOKUP:
     look_up(self, item);
+    break;
+  case GH_NEW_MESSAGE_ITEM_RELAY_SEARCH:
+    search_relays(self, item);
     break;
   default:
     break;

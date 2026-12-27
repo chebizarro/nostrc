@@ -26,9 +26,9 @@ extern "C" {
  * (nostrc-qp24.16). 0.5.1: refuse to approve a parked D-Bus request whose
  * caller disconnected, even before its NameOwnerChanged cleanup runs. */
 #define NOSTR_NIP55L_VERSION_MAJOR 0
-#define NOSTR_NIP55L_VERSION_MINOR 8
-#define NOSTR_NIP55L_VERSION_PATCH 1
-#define NOSTR_NIP55L_VERSION_STRING "0.8.1"
+#define NOSTR_NIP55L_VERSION_MINOR 9
+#define NOSTR_NIP55L_VERSION_PATCH 0
+#define NOSTR_NIP55L_VERSION_STRING "0.9.0"
 
 NOSTR_NIP55L_API int nostr_nip55l_get_public_key(char **out_npub);
 /* npub of the key that `current_user` selects, i.e. the key sign/encrypt/

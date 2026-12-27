@@ -516,6 +516,11 @@ test_url_policy(void)
                     cases[i].direct);
     g_assert_cmpint(gh_net_relay_url_allowed(GH_NET_MODE_TOR, cases[i].url, NULL), ==,
                     cases[i].tor);
+    g_assert_cmpint(gh_net_relay_skip_reason(GH_NET_MODE_SYSTEM, TRUE, cases[i].url) == NULL,
+                    ==, cases[i].direct);
+    g_assert_cmpint(gh_net_relay_skip_reason(GH_NET_MODE_TOR, TRUE, cases[i].url) == NULL,
+                    ==, cases[i].tor);
+    g_assert_nonnull(gh_net_relay_skip_reason(GH_NET_MODE_TOR, FALSE, cases[i].url));
   }
   g_assert_true(gh_net_host_is_onion("abc.onion"));
   g_assert_true(gh_net_host_is_onion("abc.ONION."));

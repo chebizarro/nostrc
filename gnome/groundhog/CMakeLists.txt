@@ -1997,7 +1997,7 @@ if (BUILD_TESTING AND TARGET groundhog-store-testhooks AND TARGET groundhog-auth
     ${GROUNDHOG_DIRECTORY_SOURCES} src/app/gh-inbox-resolver.c)
   target_include_directories(test-groundhog-contact-directory PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/store)
-  target_link_libraries(test-groundhog-contact-directory PRIVATE groundhog-auth-policy
+  target_link_libraries(test-groundhog-contact-directory PRIVATE groundhog-auth-policy groundhog-account-relays
     groundhog-conversations groundhog-store-testhooks nostrc-test-bus)
   target_compile_options(test-groundhog-contact-directory PRIVATE -Wall -Wextra -Werror)
   groundhog_store_link_sqlcipher_first(test-groundhog-contact-directory)
@@ -2140,6 +2140,8 @@ if (TARGET groundhog-recipient AND TARGET PkgConfig::GROUNDHOG_NET_DEPS)
     src/net/gh-nip11.c)
   target_include_directories(groundhog-net PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/net)
   target_link_libraries(groundhog-net PUBLIC groundhog-recipient PkgConfig::GROUNDHOG_NET_DEPS)
+  target_link_libraries(groundhog-preferences PRIVATE groundhog-net)
+  target_compile_definitions(groundhog-preferences PUBLIC GROUNDHOG_HAVE_NET_SESSION=1)
   target_compile_options(groundhog-net PRIVATE -Wall -Wextra -Werror)
   if (TARGET groundhog-onboarding)
     target_link_libraries(groundhog-onboarding PUBLIC groundhog-net)
@@ -2196,7 +2198,7 @@ if (BUILD_TESTING AND TARGET groundhog-new-message AND TARGET groundhog-store-co
   target_include_directories(test-groundhog-requests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/store ${CMAKE_CURRENT_SOURCE_DIR}/tests/app)
   target_link_libraries(test-groundhog-requests PRIVATE groundhog-new-message
-    groundhog-store-conversations groundhog-auth-policy nostrc-test-bus)
+    groundhog-store-conversations groundhog-auth-policy groundhog-account-relays nostrc-test-bus)
   target_compile_options(test-groundhog-requests PRIVATE -Wall -Wextra -Werror)
   groundhog_store_link_sqlcipher_first(test-groundhog-requests)
   add_dependencies(test-groundhog-requests groundhog-test-schemas)
@@ -2949,6 +2951,10 @@ if (TARGET groundhog-net AND TARGET groundhog-relay AND NOT GROUNDHOG_WITHOUT_TO
   target_compile_options(groundhog-net-relay PRIVATE -Wall -Wextra -Werror)
   target_link_libraries(groundhog PRIVATE groundhog-net-relay)
   target_compile_definitions(groundhog PRIVATE GROUNDHOG_HAVE_TOR=1)
+  if (TARGET groundhog-dm-inbox)
+    target_link_libraries(groundhog-dm-inbox PUBLIC groundhog-net)
+    target_compile_definitions(groundhog-dm-inbox PUBLIC GH_DM_INBOX_NIP11=1)
+  endif()
   if (BUILD_TESTING AND TARGET groundhog-test-schemas)
     # NT-5..NT-9, PT-5 and the mode switch, on the SOCKS5 fixture (H3,
     # tests/net/socks5-fixture.c: records method, ATYP, host and credentials),
