@@ -2355,6 +2355,7 @@ typedef struct {
   GhRelayScope *scope;
   GhRelayUpdate update;
   gsize bytes;
+  gboolean backfill_flushed;
 } MlsQueuedUpdate;
 
 static void
@@ -3448,6 +3449,62 @@ join_held_backfill(GhMlsGroup *group, GList *mine)
  * ratchet past them. A relay that has sent nothing yet holds nothing up,
  * and one that went silent holds it only for the quiet period
  * (backfill_quiet()). */
+static gboolean submit_backfill_read(GhMlsGroup *group, Stored *stored, GList *remaining);
+
+static GList *
+backfill_after_event(GhMlsGroup *group, GList *remaining, guint64 revision)
+{
+  if (revision == group->order_revision)
+    return remaining;
+  remaining = join_held_backfill(group, remaining);
+  for (GList *l = remaining; l; l = l->next) {
+    Stored *next = l->data;
+    inspect_event_order(group, next->json, &next->order);
+  }
+  return sort_backfill(remaining);
+}
+
+static void
+backfill_return_held(GhMlsGroup *group, Stored *stored)
+{
+  if (!stored->retry || g_hash_table_contains(group->held_ids, stored->retry->id))
+    return;
+  Held *held = g_steal_pointer(&stored->retry);
+  g_queue_push_tail(&group->held, held);
+  g_hash_table_add(group->held_ids, held->id);
+}
+
+static void
+backfill_apply_legacy(GhMlsGroup *group, Stored *stored)
+{
+  EventOutcome outcome = process_event(group, stored->json, stored->url, stored->stored,
+                                       stored->retry);
+  if (outcome == EVENT_HELD)
+    backfill_return_held(group, stored);
+}
+
+static void
+drain_backfill(GhMlsGroup *group, GList *mine)
+{
+  while (mine) {
+    Stored *stored = mine->data;
+    mine = g_list_delete_link(mine, mine);
+    guint64 revision = group->order_revision;
+    if (listening(group)) {
+      if (submit_backfill_read(group, stored, mine))
+        return;
+      backfill_apply_legacy(group, stored);
+    }
+    stored_free(stored);
+    mine = backfill_after_event(group, mine, revision);
+  }
+  group->backfill_draining--;
+  if (!group->backfill_draining && group->retry_again)
+    retry_held(group);
+  g_object_notify_by_pspec(G_OBJECT(group), group_props[GROUP_PROP_UNREADABLE]);
+  sync_decrypt_pending(group);
+}
+
 static void
 flush_backfill(GhMlsGroup *group)
 {
@@ -3461,37 +3518,10 @@ flush_backfill(GhMlsGroup *group)
     Stored *stored = l->data;
     inspect_event_order(group, stored->json, &stored->order);
   }
-  mine = sort_backfill(mine);
-  g_object_ref(group);   /* a Commit may change the subscription meanwhile */
-  while (mine) {
-    Stored *stored = mine->data;
-    mine = g_list_delete_link(mine, mine);
-    guint64 revision = group->order_revision;
-    if (listening(group)) {
-      EventOutcome outcome = process_event(group, stored->json, stored->url,
-                                             stored->stored, stored->retry);
-      if (stored->retry && outcome == EVENT_HELD) {
-        Held *held = g_steal_pointer(&stored->retry);
-        g_queue_push_tail(&group->held, held);
-        g_hash_table_add(group->held_ids, held->id);
-      }
-    }
-    stored_free(stored);
-    if (revision != group->order_revision) {
-      mine = join_held_backfill(group, mine);
-      for (GList *l = mine; l; l = l->next) {
-        Stored *next = l->data;
-        inspect_event_order(group, next->json, &next->order);
-      }
-      mine = sort_backfill(mine);
-    }
-  }
-  group->backfill_draining--;
-  if (!group->backfill_draining && group->retry_again)
-    retry_held(group);
-  g_object_notify_by_pspec(G_OBJECT(group), group_props[GROUP_PROP_UNREADABLE]);
-  sync_decrypt_pending(group);
-  g_object_unref(group);
+  /* A Commit may change the subscription meanwhile. An asynchronous
+   * continuation takes its own reference before returning. */
+  g_autoptr(GhMlsGroup) keep = g_object_ref(group);
+  drain_backfill(group, sort_backfill(mine));
 }
 
 /* history-incomplete: some relay of this subscription ended its backfill
@@ -3677,6 +3707,7 @@ earlier_relay_failed(GhMlsGroup *group, const gchar *url)
 }
 
 static void on_group_update(GhRelayScope *, const GhRelayUpdate *, gpointer);
+static void apply_group_update(GhRelayScope *, const GhRelayUpdate *, GhMlsGroup *, gboolean);
 static gboolean upgrade_permissive(void);
 
 typedef struct {
@@ -3690,6 +3721,9 @@ typedef struct {
   sqlite3_int64 changes;
   gint64 created_at;
   gboolean persisted;
+  Stored *backfill;
+  GList *remaining;
+  guint64 order_revision;
 } MlsLiveRead;
 
 static void
@@ -3703,6 +3737,9 @@ mls_live_read_free(gpointer data)
   g_free(read->id);
   g_free(read->json);
   g_free(read->url);
+  if (read->backfill)
+    stored_free(read->backfill);
+  g_list_free_full(read->remaining, stored_free);
   g_free(read);
 }
 
@@ -3747,7 +3784,8 @@ write_live_mls_message(GhStore *store, gpointer data, GError **error)
           g_strcmp0(gh_message_get_sender(a->message), result.app_msg.sender_pubkey_hex) == 0) {
         read->persisted = TRUE;
         gh_mls_imeta_describe(a->message, read->id, TRUE, result.app_msg.epoch);
-        gh_message_add_relay(a->message, read->url);
+        if (read->url)
+          gh_message_add_relay(a->message, read->url);
         ok = gh_conversation_admission_classify(a, error) &&
           gh_store_mls_admit_message(store, a->message, a->wrap_id, a->disposition, &a->commit, error) &&
           !g_cancellable_set_error_if_cancelled(a->cancellable, error);
@@ -3783,7 +3821,7 @@ live_mls_published(GhMessage *message, const gchar *wrap, GhConversationAddResul
     return;
   gint64 bounded = MIN(read->created_at, now_s(self));
   group->newest = MAX(group->newest, bounded);
-  if (group->read == GH_MLS_READ_LIVE && all_relays_answered(group))
+  if (!read->backfill && group->read == GH_MLS_READ_LIVE && all_relays_answered(group))
     save_cursor(group, bounded);
 }
 
@@ -3795,6 +3833,7 @@ live_mls_read_done(gpointer data, const GError *error)
   g_autoptr(GhMlsService) self = g_weak_ref_get(&read->service);
   gboolean current = self && !self->disposed && self->generation == read->generation &&
     account_matches_model(self);
+  gboolean same_subscription = current && g_ptr_array_find(group->scopes, read->scope, NULL);
   gboolean replay = FALSE;
   if (current && !error && read->persisted && group->active && !group->leaving) {
     GhConversationAdmission *a = read->admission;
@@ -3804,10 +3843,13 @@ live_mls_read_done(gpointer data, const GError *error)
         gh_message_get_rumor_id(a->message), a->commit.seq, &a->commit.hidden,
         &a->commit.unread, &validation);
     gh_conversation_admission_done(a, validation);
-  } else if (current && g_ptr_array_find(group->scopes, read->scope, NULL)) {
-    if (!error && !read->persisted && !group->live_overflow)
-      process_event(group, read->json, read->url, FALSE, NULL);
-    else if (error) {
+  } else if (same_subscription) {
+    if (!error && !read->persisted && !group->live_overflow) {
+      if (read->backfill)
+        backfill_apply_legacy(group, read->backfill);
+      else
+        process_event(group, read->json, read->url, FALSE, NULL);
+    } else if (error) {
       replay = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
       if (!replay)
         g_message("Groundhog could not store an encrypted group message: %s", error->message);
@@ -3815,6 +3857,24 @@ live_mls_read_done(gpointer data, const GError *error)
     }
   }
   g_clear_object(&group->live_read);
+  if (read->backfill) {
+    if (same_subscription && !error && !group->live_overflow && listening(group)) {
+      GList *remaining = g_steal_pointer(&read->remaining);
+      drain_backfill(group, backfill_after_event(group, remaining, read->order_revision));
+      if (group->live_read)
+        return;
+    } else {
+      /* Relay history is replayable from the old cursor. Previously held
+       * events may not be on any current relay; keep their retry metadata. */
+      if (current && group->active) {
+        if (!read->persisted || error)
+          backfill_return_held(group, read->backfill);
+        for (GList *l = read->remaining; l; l = l->next)
+          backfill_return_held(group, l->data);
+      }
+      group->backfill_draining--;
+    }
+  }
   if (self && !self->disposed && group->live_overflow) {
     if (replay)
       group_subscribe(group); /* a policy revision invalidated this live transaction */
@@ -3826,17 +3886,55 @@ live_mls_read_done(gpointer data, const GError *error)
   while (self && !self->disposed && !group->live_read && !g_queue_is_empty(&group->live_updates)) {
     MlsQueuedUpdate *queued = g_queue_pop_head(&group->live_updates);
     group->live_update_bytes -= queued->bytes;
-    on_group_update(queued->scope, &queued->update, group);
+    apply_group_update(queued->scope, &queued->update, group, queued->backfill_flushed);
     mls_queued_update_free(queued);
   }
 }
 
 static gboolean
-submit_live_mls_read(GhMlsGroup *group, GhRelayScope *scope, const GhRelayUpdate *update)
+can_submit_mls_read(GhMlsGroup *group)
 {
   GhMlsService *self = group->service;
-  if (!gh_store_has_worker(self->store) || !account_matches_model(self) || !group->active ||
-      group->leaving || group->refused_json || group->read != GH_MLS_READ_LIVE ||
+  return !group->live_read && gh_store_has_worker(self->store) &&
+    account_matches_model(self) && group->active && !group->leaving && !group->refused_json;
+}
+
+static void
+submit_mls_read(GhMlsGroup *group, GhRelayScope *scope, const gchar *json,
+                const gchar *event_id, const gchar *url, gint64 created_at,
+                Stored *backfill, GList *remaining)
+{
+  GhMlsService *self = group->service;
+  MlsLiveRead *read = g_new0(MlsLiveRead, 1);
+  read->created_at = created_at;
+  g_weak_ref_init(&read->service, self);
+  read->group = g_object_ref(group);
+  read->scope = gh_relay_scope_ref(scope);
+  read->id = g_strdup(group->gid_hex);
+  read->json = g_strdup(json);
+  read->url = g_strdup(url);
+  read->generation = self->generation;
+  read->epoch = group->epoch;
+  read->backfill = backfill;
+  read->remaining = remaining;
+  read->order_revision = group->order_revision;
+  read->changes = gh_store_get_change_count(self->store);
+  read->config = marmot_config_default();
+  read->config.allow_unproven_members = self->allow_unproven;
+  read->config.keep_first_add_permissive = upgrade_permissive();
+  read->admission = gh_conversation_admission_capture(self->conversations, TRUE);
+  read->admission->wrap_id = g_strdup(event_id);
+  read->admission->done = live_mls_published;
+  read->admission->data = read;
+  group->live_read = g_cancellable_new();
+  read->admission->cancellable = g_object_ref(group->live_read);
+  gh_store_submit(self->store, write_live_mls_message, live_mls_read_done, read, mls_live_read_free);
+}
+
+static gboolean
+submit_live_mls_read(GhMlsGroup *group, GhRelayScope *scope, const GhRelayUpdate *update)
+{
+  if (!can_submit_mls_read(group) || group->read != GH_MLS_READ_LIVE ||
       update->backfill || update->stored || !update->event_id)
     return FALSE;
   NostrEvent *envelope = nostr_event_new();
@@ -3844,35 +3942,35 @@ submit_live_mls_read(GhMlsGroup *group, GhRelayScope *scope, const GhRelayUpdate
     nostr_event_free(envelope);
     return FALSE;
   }
-  MlsLiveRead *read = g_new0(MlsLiveRead, 1);
-  read->created_at = nostr_event_get_created_at(envelope);
+  gint64 created_at = nostr_event_get_created_at(envelope);
   nostr_event_free(envelope);
-  g_weak_ref_init(&read->service, self);
-  read->group = g_object_ref(group);
-  read->scope = gh_relay_scope_ref(scope);
-  read->id = g_strdup(group->gid_hex);
-  read->json = g_strdup(update->event_json);
-  read->url = g_strdup(update->url);
-  read->generation = self->generation;
-  read->epoch = group->epoch;
-  read->changes = gh_store_get_change_count(self->store);
-  read->config = marmot_config_default();
-  read->config.allow_unproven_members = self->allow_unproven;
-  read->config.keep_first_add_permissive = upgrade_permissive();
-  read->admission = gh_conversation_admission_capture(self->conversations, TRUE);
-  read->admission->wrap_id = g_strdup(update->event_id);
-  read->admission->done = live_mls_published;
-  read->admission->data = read;
-  group->live_read = g_cancellable_new();
-  read->admission->cancellable = g_object_ref(group->live_read);
-  gh_store_submit(self->store, write_live_mls_message, live_mls_read_done, read, mls_live_read_free);
+  submit_mls_read(group, scope, update->event_json, update->event_id, update->url,
+                  created_at, NULL, NULL);
+  return TRUE;
+}
+
+static gboolean
+submit_backfill_read(GhMlsGroup *group, Stored *stored, GList *remaining)
+{
+  if (!can_submit_mls_read(group) || !group->scopes->len || !stored->id ||
+      !stored->order.known || stored->order.key.epoch != group->epoch)
+    return FALSE;
+  GhRelayScope *scope = g_ptr_array_index(group->scopes, 0);
+  submit_mls_read(group, scope, stored->json, stored->id, stored->url,
+                  stored->created_at, stored, remaining);
   return TRUE;
 }
 
 static void
 on_group_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
 {
-  GhMlsGroup *group = data;
+  apply_group_update(scope, update, data, FALSE);
+}
+
+static void
+apply_group_update(GhRelayScope *scope, const GhRelayUpdate *update, GhMlsGroup *group,
+                   gboolean backfill_flushed)
+{
   if (!g_ptr_array_find(group->scopes, scope, NULL) || group->live_overflow)
     return;
   if (group->live_read) {
@@ -3885,7 +3983,7 @@ on_group_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
       return;
     }
     MlsQueuedUpdate *queued = g_new(MlsQueuedUpdate, 1);
-    *queued = (MlsQueuedUpdate){ gh_relay_scope_ref(scope), *update, bytes };
+    *queued = (MlsQueuedUpdate){ gh_relay_scope_ref(scope), *update, bytes, backfill_flushed };
     queued->update.event_json = g_strdup(update->event_json);
     queued->update.event_id = g_strdup(update->event_id);
     queued->update.url = g_strdup(update->url);
@@ -3911,8 +4009,13 @@ on_group_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
     break;
   case GH_RELAY_NOTICE_EOSE: {
     g_hash_table_remove(group->backfilling, update->url);
-    if (g_hash_table_size(group->backfilling) == 0)
+    if (!backfill_flushed && g_hash_table_size(group->backfilling) == 0) {
       flush_backfill(group);
+      if (group->live_read) {
+        apply_group_update(scope, update, group, TRUE);
+        break;
+      }
+    }
     if (!g_ptr_array_find(group->scopes, scope, NULL))
       break;   /* a Commit in it re-subscribed the group */
     /* The scope reports it once the backfill has been paged (nostrc-cpwf). */
@@ -3936,8 +4039,13 @@ on_group_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
     /* What the relay sent before failing is still worth reading (it moves
      * no cursor: the relay has not answered). */
     g_hash_table_remove(group->backfilling, update->url);
-    if (g_hash_table_size(group->backfilling) == 0)
+    if (!backfill_flushed && g_hash_table_size(group->backfilling) == 0) {
       flush_backfill(group);
+      if (group->live_read) {
+        apply_group_update(scope, update, group, TRUE);
+        break;
+      }
+    }
     if (!g_ptr_array_find(group->scopes, scope, NULL))
       break;
     g_hash_table_insert(group->settled, g_strdup(update->url), GINT_TO_POINTER(2));

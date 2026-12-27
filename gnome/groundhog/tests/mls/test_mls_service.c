@@ -292,8 +292,9 @@ mls_receive_probe_ready(gpointer data)
 }
 
 static void
-test_live_receive_worker(void)
+test_receive_worker(gconstpointer data)
 {
+  gboolean backfill = GPOINTER_TO_INT(data);
   World w;
   const guint keys[] = { ALICE, BOB };
   world_up(&w, keys, G_N_ELEMENTS(keys));
@@ -316,13 +317,29 @@ test_live_receive_worker(void)
   /* No SQL connection other than the worker can insert this message. */
   g_assert_true(gh_store_exec(bob->store, "CREATE TRIGGER worker_receive BEFORE INSERT ON messages "
     "WHEN NEW.body='worker MLS chat' BEGIN SELECT test_mls_receive_on_worker(); END", NULL));
+  if (backfill)
+    set_online(bob, FALSE);
   send_text(alice, ga, "worker MLS chat");
+  if (backfill) {
+    StatusWait sent_chat = { alice, room, "worker MLS chat" };
+    spin_until(sent, &sent_chat, "the stored MLS chat");
+    g_assert_null(find_message(bob, room, "worker MLS chat"));
+    set_online(bob, TRUE);
+  }
   wait_message(bob, room, "worker MLS chat");
   g_assert_cmpstr(gh_message_get_sender(find_message(bob, room, "worker MLS chat")), ==, hex[ALICE]);
 
+  wait_live(gb);
   g_assert_true(gh_store_exec(bob->store, "CREATE TRIGGER fail_receive BEFORE INSERT ON messages "
     "WHEN NEW.body='retry MLS chat' BEGIN SELECT RAISE(ABORT, 'test receive rollback'); END", NULL));
+  if (backfill)
+    set_online(bob, FALSE);
   send_text(alice, ga, "retry MLS chat");
+  if (backfill) {
+    StatusWait sent_chat = { alice, room, "retry MLS chat" };
+    spin_until(sent, &sent_chat, "the MLS chat to replay after rollback");
+    set_online(bob, TRUE);
+  }
   GroupWait failed = { gb, GH_MLS_READ_DISCONNECTED };
   spin_until(read_is, &failed, "the failed MLS receive");
   g_assert_null(find_message(bob, room, "retry MLS chat"));
@@ -6028,7 +6045,10 @@ main(int argc, char **argv)
 #if GH_MLS_ADOPTED_KEY_PACKAGES
   g_test_add_func("/groundhog/mls-service/create-in-format", test_create_in_format);
 #endif
-  g_test_add_func("/groundhog/mls-service/worker-live-receive", test_live_receive_worker);
+  g_test_add_data_func("/groundhog/mls-service/worker-live-receive", GINT_TO_POINTER(FALSE),
+                       test_receive_worker);
+  g_test_add_data_func("/groundhog/mls-service/worker-backfill-receive", GINT_TO_POINTER(TRUE),
+                       test_receive_worker);
   g_test_add_func("/groundhog/mls-service/departure-window-worker", test_departure_window_worker);
   g_test_add_func("/groundhog/mls-service/group-lifecycle", test_group_lifecycle);
   g_test_add_func("/groundhog/mls-service/group-lifecycle-legacy", test_group_lifecycle_legacy);
