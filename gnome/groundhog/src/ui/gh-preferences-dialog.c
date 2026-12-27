@@ -1589,7 +1589,8 @@ gh_preferences_dialog_set_inbox_editor_available(GhPreferencesDialog *self, gboo
 void
 gh_preferences_dialog_set_relay_status(GhPreferencesDialog *self,
                                        const gchar *const *urls,
-                                       const gchar *const *states)
+                                       const gchar *const *states,
+                                       const gboolean *signed_in)
 {
   g_return_if_fail(GH_IS_PREFERENCES_DIALOG(self));
   guint i = 0;
@@ -1599,7 +1600,10 @@ gh_preferences_dialog_set_relay_status(GhPreferencesDialog *self,
                                   ADW_ACTION_ROW(adw_action_row_new());
     adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), urls[i]);
-    adw_action_row_set_subtitle(row, states[i]);
+    /* TRANSLATORS: relay connection state and confirmed account sign-in. */
+    g_autofree gchar *subtitle = signed_in && signed_in[i] ?
+      g_strdup_printf(_("%s · Signed in as you"), states[i]) : NULL;
+    adw_action_row_set_subtitle(row, subtitle ? subtitle : states[i]);
     if (!existing)
       gtk_list_box_append(self->relay_status_list, GTK_WIDGET(row));
   }

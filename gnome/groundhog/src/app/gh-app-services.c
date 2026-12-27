@@ -2341,6 +2341,7 @@ sync_preferences_inbox_status(GhDmInbox *inbox, GhPreferencesDialog *dialog)
 {
   const gchar *const *urls = gh_dm_inbox_get_relays(inbox);
   g_autoptr(GPtrArray) states = g_ptr_array_new();
+  g_autoptr(GArray) signed_in = g_array_new(FALSE, FALSE, sizeof(gboolean));
   for (guint i = 0; urls && urls[i]; i++) {
     const gchar *label;
     switch (gh_dm_inbox_get_relay_state(inbox, urls[i], NULL)) {
@@ -2354,9 +2355,11 @@ sync_preferences_inbox_status(GhDmInbox *inbox, GhPreferencesDialog *dialog)
     default: label = _("Not connected"); break;
     }
     g_ptr_array_add(states, (gpointer)label);
+    gboolean authenticated = gh_dm_inbox_relay_is_authenticated(inbox, urls[i]);
+    g_array_append_val(signed_in, authenticated);
   }
-  gh_preferences_dialog_set_relay_status(dialog, urls,
-                                         (const gchar *const *)states->pdata);
+  gh_preferences_dialog_set_relay_status(dialog, urls, (const gchar *const *)states->pdata,
+                                         (const gboolean *)signed_in->data);
 }
 #endif
 

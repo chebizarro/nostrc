@@ -294,10 +294,12 @@ void gh_preferences_dialog_set_published_relays(GhPreferencesDialog *self,
 
 void gh_preferences_dialog_set_inbox_editor_available(GhPreferencesDialog *self,
                                                        gboolean available);
-/* Parallel arrays: one translated state per URL. NULL urls clears the list. */
+/* Parallel arrays: one translated state and optionally one AUTH flag per URL.
+ * NULL urls clears the list. */
 void gh_preferences_dialog_set_relay_status(GhPreferencesDialog *self,
                                             const gchar *const *urls,
-                                            const gchar *const *states);
+                                            const gchar *const *states,
+                                            const gboolean *signed_in);
 
 /* The path is copied; only file metadata is read, on a worker. */
 void gh_preferences_dialog_set_message_store(GhPreferencesDialog *self,

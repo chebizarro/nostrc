@@ -1166,7 +1166,8 @@ test_private_relays(Fixture *f, gconstpointer data)
   GtkButton *button = child(f, "private_relays_button");
   GtkListBox *list = child(f, "relay_status_list");
   const gchar *urls[] = { "wss://inbox.example.org", "wss://other.example.org", NULL };
-  const gchar *states[] = { "Connecting", "Sign-in required" };
+  const gchar *states[] = { "Connected", "Connected" };
+  const gboolean signed_in[] = { TRUE, FALSE };
   const gchar *live[] = { "Connected" };
   const gchar *one[] = { urls[0], NULL };
   g_assert_false(gtk_widget_get_visible(row));
@@ -1174,16 +1175,19 @@ test_private_relays(Fixture *f, gconstpointer data)
   g_assert_false(gtk_widget_get_visible(row));
   gh_preferences_dialog_set_account(f->dialog, NPUB, "Alice");
   g_assert_true(gtk_widget_get_visible(row));
-  gh_preferences_dialog_set_relay_status(f->dialog, urls, states);
+  gh_preferences_dialog_set_relay_status(f->dialog, urls, states, signed_in);
   g_assert_cmpuint(n_rows(list), ==, 2);
   g_assert_cmpstr(row_title(list, 1), ==, urls[1]);
   GtkListBoxRow *first = gtk_list_box_get_row_at_index(list, 0);
-  g_assert_cmpstr(adw_action_row_get_subtitle(ADW_ACTION_ROW(first)), ==, states[0]);
-  gh_preferences_dialog_set_relay_status(f->dialog, one, live);
+  g_assert_cmpstr(adw_action_row_get_subtitle(ADW_ACTION_ROW(first)), ==,
+                  "Connected · Signed in as you");
+  AdwActionRow *second = ADW_ACTION_ROW(gtk_list_box_get_row_at_index(list, 1));
+  g_assert_cmpstr(adw_action_row_get_subtitle(second), ==, states[1]);
+  gh_preferences_dialog_set_relay_status(f->dialog, one, live, NULL);
   g_assert_true(first == gtk_list_box_get_row_at_index(list, 0));
   g_assert_cmpstr(adw_action_row_get_subtitle(ADW_ACTION_ROW(first)), ==, live[0]);
   g_assert_cmpuint(n_rows(list), ==, 1);
-  gh_preferences_dialog_set_relay_status(f->dialog, NULL, NULL);
+  gh_preferences_dialog_set_relay_status(f->dialog, NULL, NULL, NULL);
   g_assert_cmpuint(n_rows(list), ==, 0);
 
   present(f, 360, 294);
@@ -1829,7 +1833,8 @@ test_minimum_size_layout(Fixture *f, gconstpointer data)
   gh_preferences_dialog_set_inbox_editor_available(f->dialog, TRUE);
   const gchar *urls[] = { "wss://long-message-relay.example.org", NULL };
   const gchar *states[] = { "Some earlier messages are unavailable" };
-  gh_preferences_dialog_set_relay_status(f->dialog, urls, states);
+  const gboolean signed_in[] = { TRUE };
+  gh_preferences_dialog_set_relay_status(f->dialog, urls, states, signed_in);
   gh_preferences_dialog_set_signer(f->dialog, "Remote Signer (NIP-46)", "Connecting to remote signer…");
   present(f, 360, 294);
   for (guint i = 0; i < G_N_ELEMENTS(pages); i++) {

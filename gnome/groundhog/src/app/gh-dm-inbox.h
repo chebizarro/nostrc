@@ -252,6 +252,8 @@ const gchar *const *gh_dm_inbox_get_relays(GhDmInbox *self);
  * next change) is the relay's own reason or an explanation, or NULL. */
 GhDmInboxRelayState gh_dm_inbox_get_relay_state(GhDmInbox *self, const gchar *url,
                                                 const gchar **detail);
+/* Whether the relay accepted account AUTH on the current live connection. */
+gboolean gh_dm_inbox_relay_is_authenticated(GhDmInbox *self, const gchar *url);
 /* The since of the current REQs; 0 without them. */
 gint64 gh_dm_inbox_get_since(GhDmInbox *self);
 /* The settled checkpoint of the current account generation (see "Since
