@@ -1018,9 +1018,9 @@ if (BUILD_TESTING)
   find_program(APPSTREAMCLI appstreamcli)
   if (APPSTREAMCLI)
     add_test(NAME groundhog-metainfo
-      COMMAND ${APPSTREAMCLI} validate --no-net ${GROUNDHOG_DATA}/org.nostr.Groundhog.metainfo.xml)
+      COMMAND ${APPSTREAMCLI} validate --strict --no-net ${GROUNDHOG_DATA}/org.nostr.Groundhog.metainfo.xml)
     add_test(NAME groundhog-metainfo-merged
-      COMMAND ${APPSTREAMCLI} validate --no-net ${CMAKE_CURRENT_BINARY_DIR}/org.nostr.Groundhog.metainfo.xml)
+      COMMAND ${APPSTREAMCLI} validate --strict --no-net ${CMAKE_CURRENT_BINARY_DIR}/org.nostr.Groundhog.metainfo.xml)
   endif()
   # nostrc-gofet.10: every C/Blueprint source with _()/N_()/C_()/ngettext
   # strings must be listed in po/POTFILES, or extraction is silently partial.
