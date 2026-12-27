@@ -181,7 +181,9 @@ run_purge(GhExpiry *self, GError **error)
   }
   self->purge_at = 0;
   self->expires_at = stats.next_expires_at;
-  self->retention_at = self->retention_days > 0 ? now + DAY_S : 0;
+  /* Writable stores also prune aged wraps when message retention is off. */
+  self->retention_at = self->retention_days || !gh_store_is_read_only(self->store)
+    ? now + DAY_S : 0;
   if (stats.checkpointed)
     self->checkpoint_at = 0;
   else if (stats.checkpoint_deferred && !self->checkpoint_at)
@@ -300,11 +302,10 @@ gh_expiry_set_retention_days(GhExpiry *self, gint days)
   self->retention_days = days;
   if (!self->store)
     return;
-  if (sooner) {
+  if (sooner)
     self->purge_at = now_unix(self);
-  } else if (days == 0) {
+  else if (days == 0 && gh_store_is_read_only(self->store))
     self->retention_at = 0;
-  }
   schedule(self);
 }
 

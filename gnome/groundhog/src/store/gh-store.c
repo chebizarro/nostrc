@@ -4295,6 +4295,7 @@ gh_store_purge_full(GhStore *store, gint64 retention_cutoff, GPtrArray **out_pur
 
   const gint64 now = gh_clock_get_unix(store->clock);
   guint n_outbox = 0;
+  g_autofree gchar *prune_wraps = NULL;
   g_autoptr(GPtrArray) purged = out_purged
     ? g_ptr_array_new_with_free_func((GDestroyNotify) gh_store_purged_message_free) : NULL;
   if (!store_begin(store, "purge", error))
@@ -4317,6 +4318,16 @@ gh_store_purge_full(GhStore *store, gint64 retention_cutoff, GPtrArray **out_pur
                            retention_cutoff, &activity_retention, error)))
     goto fail;
   gboolean removed_content = expired_edits || expired_tombstones || activity_expired || activity_retention;
+  /* Preserve event IDs and target outcomes. Age all legs from the newest
+   * attempt on the settled entry, not from each leg independently. */
+  prune_wraps = g_strdup_printf(
+        "UPDATE outbox_events SET event_json = NULL WHERE event_json IS NOT NULL "
+        "AND outbox_id IN (SELECT o.id FROM outbox o WHERE o.state = ?2 AND o.backend = %d "
+        "AND (SELECT max(t.last_attempt_at) FROM outbox_events e JOIN outbox_targets t "
+        "ON t.outbox_event_id = e.id WHERE e.outbox_id = o.id) < ?1)", GH_STORE_BACKEND_NIP17);
+  if (!purge_exec(store, prune_wraps, now - 7 * 86400, GH_STORE_OUTBOX_SETTLED, error))
+    goto fail;
+  removed_content = removed_content || sqlite3_changes(store->db) > 0;
   /* A downloaded file's plaintext goes with its message (nostrc-5x5b). */
   if (!purge_exec(store, MEDIA_FORGET(PURGE_DOOMED("d"), "NOT " PURGE_DOOMED("k")), now,
                   retention_cutoff, error))

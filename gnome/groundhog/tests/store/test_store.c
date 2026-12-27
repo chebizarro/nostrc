@@ -2360,6 +2360,52 @@ test_bounds(void)
 /* ---- T-purge: expiry, retention, WAL truncation (store level of EX-3..EX-6) --------------- */
 
 static void
+test_purge_settled_wraps(void)
+{
+  g_autoptr(FakeKeys) keys = fake_keys_new();
+  g_autoptr(GhClock) clock = gh_clock_new_fake(T0 * G_USEC_PER_SEC);
+  g_autoptr(GError) error = NULL;
+  GhStore *store = open_ok(keys, ACCOUNT_A, clock, GH_STORE_OPEN_CREATE);
+  admit_text(store, "c", "incoming", T0, "hello", 0);
+  for (guint i = 0; i < 3; i++) {
+    g_autofree gchar *op = g_strdup_printf("%032u", i);
+    g_autofree gchar *id = hex_of(op);
+    g_autofree gchar *json = g_strdup_printf("{\"id\":\"%s\"}", id);
+    GhStoreOutgoing outgoing = { .conversation_id = find_conversation(store, "c"),
+      .op_id = op, .backend_msg_id = id, .sender_pubkey = ACCOUNT_A, .kind = 14,
+      .created_at = T0, .body = "outgoing", .rumor_json = json };
+    gint64 outbox_id = 0;
+    g_assert_true(gh_store_enqueue(store, &outgoing, &outbox_id, NULL, &error));
+    g_assert_true(seal_three(store, outbox_id, &error));
+    g_autofree gchar *attempts = g_strdup_printf(
+      "UPDATE outbox_targets SET last_attempt_at = %" G_GINT64_FORMAT
+      " WHERE outbox_event_id IN (SELECT id FROM outbox_events WHERE outbox_id = %" G_GINT64_FORMAT ")",
+      (gint64)T0 - 7 * 86400 - 1, outbox_id);
+    g_assert_true(gh_store_exec(store, attempts, &error));
+    if (i < 2) {
+      g_autofree gchar *settle = g_strdup_printf("UPDATE outbox SET state = %d WHERE id = %"
+                                                G_GINT64_FORMAT, GH_STORE_OUTBOX_SETTLED, outbox_id);
+      g_assert_true(gh_store_exec(store, settle, &error));
+    }
+    if (i == 1) {
+      g_autofree gchar *boundary = g_strdup_printf(
+        "UPDATE outbox_targets SET last_attempt_at = last_attempt_at + 1 WHERE outbox_event_id = "
+        "(SELECT max(id) FROM outbox_events WHERE outbox_id = %" G_GINT64_FORMAT ")", outbox_id);
+      g_assert_true(gh_store_exec(store, boundary, &error));
+    }
+  }
+  g_assert_cmpint(sql_int(store, "SELECT count(*) FROM outbox_events WHERE event_json IS NOT NULL"), ==, 9);
+  g_assert_true(gh_store_purge(store, 0, NULL, &error));
+  g_assert_cmpint(sql_int(store, "SELECT count(*) FROM outbox_events WHERE event_json IS NOT NULL"), ==, 6);
+  gh_clock_fake_advance(clock, G_USEC_PER_SEC);
+  g_assert_true(gh_store_purge(store, 0, NULL, &error));
+  g_assert_no_error(error);
+  g_assert_cmpint(sql_int(store, "SELECT count(*) FROM outbox_events WHERE event_json IS NOT NULL"), ==, 3);
+  g_assert_cmpint(sql_int(store, "SELECT count(*) FROM outbox_events"), ==, 9);
+  gh_store_close(store);
+}
+
+static void
 test_purge(void)
 {
   g_autoptr(FakeKeys) keys = fake_keys_new();
@@ -2672,6 +2718,7 @@ register_full_suite(void)
   g_test_add_func("/groundhog/store/corrupt-read-only", test_corrupt_read_only);
   g_test_add_func("/groundhog/store/bounds", test_bounds);
   g_test_add_func("/groundhog/store/purge", test_purge);
+  g_test_add_func("/groundhog/store/purge-settled-wraps", test_purge_settled_wraps);
   g_test_add_func("/groundhog/store/outcome", test_outcome);
   g_test_add_func("/groundhog/clock/fake", test_clock_fake);
   g_test_add_func("/groundhog/clock/system", test_clock_system);
