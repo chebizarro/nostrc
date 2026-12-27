@@ -682,6 +682,10 @@ new_scope(GhDmInbox *self, Endpoint *endpoint, gint64 until, GhRelayScopeFunc ca
     ? gh_relay_scope_new_with_transport(self->generation, filters, &self->transport,
                                         self->transport_data, callback, endpoint)
     : gh_relay_scope_new(self->generation, filters, callback, endpoint);
+  g_autofree gchar *account_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256,
+                                                                  self->pubkey_hex, -1);
+  g_autofree gchar *isolation = g_strconcat(account_hash, "/inbox", NULL);
+  gh_relay_scope_set_isolation(scope, isolation);
   if (self->custom_transport && self->custom_auth)
     gh_relay_scope_set_auth_transport(scope, &self->auth_transport);
   g_autoptr(GError) error = NULL;

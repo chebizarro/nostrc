@@ -5,6 +5,7 @@
 #include "gh-buzz-workspace-private.h"
 #include "gh-buzz-wire.h"
 #include "gh-identity.h"
+#include "gh-relay-scope.h"
 #include "gh-message.h"
 #include "gh-store-nip29.h"
 
@@ -842,6 +843,8 @@ publish_start(GhNip29Op *op)
     round_end(op);
     return;
   }
+  g_autofree gchar *isolation = gh_relay_group_isolation(self->account, target->relay_url);
+  gh_relay_publish_set_isolation(publish, isolation);
   if (self->custom_transport && self->has_auth_transport)
     gh_relay_publish_set_auth_transport(publish, &self->auth_transport);
   if (self->publish_deadline)

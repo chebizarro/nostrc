@@ -219,6 +219,8 @@ void gh_relay_publish_set_default_transport(const GhRelayPublishTransport *trans
 
 /* Tor stream isolation (charter §4.3, NT-6): each publish has its own random
  * label, so each publish gets its own SOCKS credentials and circuit. */
+/* An optional stable purpose label, set before starting. Default: random. */
+void gh_relay_publish_set_isolation(GhRelayPublish *publish, const gchar *isolation);
 const gchar *gh_relay_publish_get_isolation(const GhRelayPublish *publish);
 /* Opens every URL. Fails without any URL. Callbacks may run before this
  * returns (e.g. a transport that cannot open a URL). */

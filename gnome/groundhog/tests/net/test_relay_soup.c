@@ -311,12 +311,21 @@ on_publish_done(GhRelayPublish *publish, const GhRelayPublishSummary *summary, g
 }
 
 static GhRelayScope *
-open_scope(guint64 generation, const gchar *url, ScopeSeen *seen)
+open_labeled_scope(guint64 generation, const gchar *url, ScopeSeen *seen,
+                   const gchar *label)
 {
   GhRelayScope *scope = gh_relay_scope_new(generation, any_filters(), on_scope, seen);
+  if (label)
+    gh_relay_scope_set_isolation(scope, label);
   g_assert_true(gh_relay_scope_add_url(scope, url, NULL));
   gh_relay_scope_start(scope);
   return scope;
+}
+
+static GhRelayScope *
+open_scope(guint64 generation, const gchar *url, ScopeSeen *seen)
+{
+  return open_labeled_scope(generation, url, seen, NULL);
 }
 
 static GhRelayPublish *
@@ -1605,7 +1614,7 @@ test_isolation(void)
 
   /* One scope: its reconnect keeps its username (and so its circuit). */
   ScopeSeen first = { 0 };
-  GhRelayScope *inbox = open_scope(1, url, &first);
+  GhRelayScope *inbox = open_labeled_scope(1, url, &first, "inbox");
   wait_for_count(&first.eoses, 1);
   soup_websocket_connection_close(g_ptr_array_index(relay.connections, 0),
                                   SOUP_WEBSOCKET_CLOSE_GOING_AWAY, NULL);
@@ -1613,12 +1622,18 @@ test_isolation(void)
   g_assert_cmpuint(socks5_fixture_requests(socks)->len, ==, 2);
   g_assert_cmpstr(username_at(socks, 0), ==, username_at(socks, 1));
 
-  /* Another scope of the same account, a scope of the next account, and
-   * two publishes: each its own username. */
+  gh_relay_scope_cancel(inbox);
+  gh_relay_scope_unref(inbox);
+  ScopeSeen reopened = { 0 };
+  inbox = open_labeled_scope(1, url, &reopened, "inbox");
+  wait_for_count(&reopened.eoses, 1);
+  g_assert_cmpstr(username_at(socks, 0), ==, username_at(socks, 2));
+
+  /* Another purpose, another account, and two default publishes are distinct. */
   ScopeSeen second = { 0 }, next = { 0 };
-  GhRelayScope *discovery = open_scope(1, url, &second);
+  GhRelayScope *discovery = open_labeled_scope(1, url, &second, "self-discovery");
   wait_for_count(&second.eoses, 1);
-  GhRelayScope *next_account = open_scope(2, url, &next);
+  GhRelayScope *next_account = open_labeled_scope(2, url, &next, "inbox");
   wait_for_count(&next.eoses, 1);
   PublishSeen p1 = { 0 }, p2 = { 0 };
   GhRelayPublish *publish1 = start_publish(url, "one", &p1);
@@ -1626,9 +1641,9 @@ test_isolation(void)
   wait_for_count(&p1.done, 1);
   wait_for_count(&p2.done, 1);
   GPtrArray *requests = socks5_fixture_requests(socks);
-  g_assert_cmpuint(requests->len, ==, 6);
+  g_assert_cmpuint(requests->len, ==, 7);
   g_autoptr(GHashTable) distinct = g_hash_table_new(g_str_hash, g_str_equal);
-  for (guint i = 1; i < requests->len; i++) {
+  for (guint i = 2; i < requests->len; i++) {
     Socks5Request *request = g_ptr_array_index(requests, i);
     g_assert_true(is_hex(request->username, 16));
     /* No URL or key reaches the Tor daemon. */
@@ -1652,6 +1667,7 @@ test_isolation(void)
   g_free(first.last_error);
   g_free(second.last_error);
   g_free(next.last_error);
+  g_free(reopened.last_error);
   g_free(p1.message);
   g_free(p2.message);
 }
