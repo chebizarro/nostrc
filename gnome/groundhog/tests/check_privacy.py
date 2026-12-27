@@ -99,6 +99,9 @@ static (§8.2 G01, §7.2, §7.11, PT-1, PT-4c, PT-9, PT-11):
                         gate names must be in that list. Landing a consumer
                         and flipping its GH_FEATURE_* is then one change.
                         (charter §7.11: no fake support; W13b review B2)
+  attachment-download   Download APIs stay in src/media/ and the existing
+                        encrypted MLS fallback. DM download dispatch stays in
+                        the card action and its opt-in provider. Not waivable.
   exceptions            Every EXCEPTIONS entry is justified and still matches.
 
 NIP-17 publication sources are the files that build, hold or publish DM wraps
@@ -143,7 +146,7 @@ RULES = (
     "tls-resumption", "css-variables",
     "no-gdk-pixbuf", "no-tmp-cache", "nip17-publish-relays", "nip17-no-10002",
     "lookup-sources", "account-auth-purpose", "auth-policy", "account-auth-setter",
-    "signer-control-class",
+    "signer-control-class", "attachment-download",
     "message-status", "log-ids",
     "relay-suggestions",
     "app-id", "preference-consumers", "diagnostics-allowlist", "issue-services",
@@ -152,7 +155,7 @@ RULES = (
 # Rules whose findings EXCEPTIONS can never waive.
 UNWAIVABLE = {"gsettings-allowlist", "app-id", "message-status", "relay-suggestions",
               "diagnostics-allowlist", "signer-control-class", "private-report-evidence",
-              "social-signer-boundary", "private-sync-destinations", "exceptions"}
+              "social-signer-boundary", "private-sync-destinations", "attachment-download", "exceptions"}
 
 # (rule, path relative to GROUNDHOG_DIR, exact reported match) -> justification.
 EXCEPTIONS = {
@@ -594,11 +597,58 @@ def check_blueprint(tree):
     return found
 
 
+# Check the low-level APIs and the DM card's dispatch chain. The existing
+# MLS fallback uses the same Blossom primitive for encrypted group media.
+ATTACHMENT_DOWNLOAD_SITES = {
+    "src/mls/gh-mls-media.c": {
+        "gh_blossom_client_download_async": "fetch_next",
+    },
+    "src/app/gh-attachment-ui.c": {
+        "gh_attachments_download": "card_download",
+        "card_download": "card_auto_download",
+    },
+    "src/ui/gh-attachment-card.c": {
+        "vtable.download": "action_download",
+        "vtable.auto_download": "gh_attachment_card_maybe_auto_download",
+    },
+}
+ATTACHMENT_DOWNLOAD_RE = re.compile(
+    r"\b(?:gh_attachment_download_async|gh_blossom_client_download_async|"
+    r"gh_attachments_download)\b|"
+    r"\b(?:card_download|vtable\s*\.\s*(?:auto_)?download)(?=\s*\()")
+
+
+def check_attachment_downloads(rel, code):
+    if rel.startswith("src/media/"):
+        return []
+    allowed = {}
+    for symbol, function in ATTACHMENT_DOWNLOAD_SITES.get(rel, {}).items():
+        # Groundhog definitions put the function name and outer braces at
+        # column zero. Only the body (not the whole file) is exempt.
+        body = re.search(rf"^{function}\([^;{{}}]*\)\s*^{{\n.*?^}}",
+                         code, re.M | re.S)
+        if body:
+            allowed[symbol] = body.span()
+    found = []
+    for match in ATTACHMENT_DOWNLOAD_RE.finditer(code):
+        symbol = re.sub(r"\s+", "", match[0])
+        # The provider definition is not a call.
+        if (symbol == "card_download" and rel == "src/app/gh-attachment-ui.c" and
+                re.match(r"card_download\([^;{}]*\)\s*\{", code[match.start():])):
+            continue
+        start, end = allowed.get(symbol, (0, 0))
+        if not start <= match.start() < end:
+            found.append(Violation("attachment-download", rel, line_of(code, match.start()),
+                                   f"{symbol} outside its attachment download boundary", symbol))
+    return found
+
+
 def check_sources(tree):
     """The C-source rules: libsoup, gdk-pixbuf, tmp/cache and the NIP-17 publication rules."""
     found = []
     for rel in tree.files("src", suffixes={".c", ".h"}):
         _, keep, code = tree.views(rel)
+        found += check_attachment_downloads(rel, code)
         soup_allowed = rel.startswith(LIBSOUP_DIRS)
         for path, offset in includes(keep):
             if re.match(r"libsoup(?:-[\d.]+)?/", path) and not soup_allowed:
@@ -1370,6 +1420,16 @@ def clean_tree():
         SCHEMA_FILE: render_schema(),
         # The banned host is named only in the synthetic AGENTS.md, and the
         # host it recommends instead is not banned.
+        "src/media/download.c": "void fetch(void) { gh_attachment_download_async(file); }\n",
+        "src/mls/gh-mls-media.c": (
+            "static void\nfetch_next(void)\n{\n  gh_blossom_client_download_async(client);\n}\n"),
+        "src/app/gh-attachment-ui.c": (
+            "static void\ncard_download(void)\n{\n  gh_attachments_download(transfer);\n}\n"
+            "static void\ncard_auto_download(void)\n{\n  card_download();\n}\n"),
+        "src/ui/gh-attachment-card.c": (
+            "static void\naction_download(void)\n{\n  provider->vtable.download();\n}\n"
+            "void\ngh_attachment_card_maybe_auto_download(void)\n{\n"
+            "  provider->vtable.auto_download();\n}\n"),
         "AGENTS.md": (
             "# Agents\n\n## Banned Relays\n\n"
             "**NEVER add `banned.example.org` (or `wss://banned.example.org`) anywhere.** "
@@ -1436,6 +1496,18 @@ Mutation = namedtuple("Mutation", "name expect edits exceptions", defaults=(None
 URL = "wss://relay.example.org"
 M = Mutation
 MUTATIONS = [
+    M("attachment-download-on-render", {"attachment-download"},
+      [append("src/ui/gh-message-row.c",
+              "void render(void) { gh_attachment_download_async /* comment */ (file); }\n")]),
+    M("blossom-download-on-receive", {"attachment-download"},
+      [append("src/mls/gh-mls-media.c",
+              "void receive(void) { gh_blossom_client_download_async(client); }\n")]),
+    M("attachment-provider-bypass", {"attachment-download"},
+      [append("src/app/gh-attachment-ui.c",
+              "void render(void) { card_download(transfer, ui); }\n")]),
+    M("attachment-card-bypass", {"attachment-download"},
+      [append("src/ui/gh-attachment-card.c",
+              "void render(void) { provider->vtable.download(transfer, data); }\n")]),
     M("css-variable-color", {"css-variables"},
       [append("data/style.css", ".fixture { color: var(--accent-bg-color); }\n")]),
     M("blueprint-adw-110", {"blueprint-denylist"},
