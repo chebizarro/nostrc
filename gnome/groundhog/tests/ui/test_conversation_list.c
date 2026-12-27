@@ -1080,6 +1080,46 @@ assert_fits(Fixture *f)
   g_assert_cmpint(min_height, <=, 294);
 }
 
+typedef struct {
+  Fixture *f;
+  GhConversation *conversation;
+} RowWait;
+
+static gboolean
+row_laid_out(gpointer data)
+{
+  RowWait *wait = data;
+  GtkWidget *row = GTK_WIDGET(row_for(wait->f->sidebar, wait->conversation));
+  return gtk_widget_get_mapped(row) && gtk_widget_get_width(row) > 0;
+}
+
+/* Every row of the list is laid out within the window once scrolled to.
+ * A banner with a button may take two lines at 360 px (AdwBanner stacks the
+ * button under a title that leaves it no room), so not every bound row need
+ * be on screen at once; each must still fit when shown. */
+static void
+assert_rows_fit(Fixture *f)
+{
+  GtkListView *list = gh_sidebar_page_get_list(f->sidebar);
+  GListModel *model = list_model(f->sidebar);
+  guint n = g_list_model_get_n_items(model);
+  g_assert_cmpuint(n, >, 0);
+  for (guint i = 0; i < n; i++) {
+    g_autoptr(GObject) item = g_list_model_get_item(model, i);
+    g_assert_true(GH_IS_CONVERSATION(item));
+    gtk_list_view_scroll_to(list, i, GTK_LIST_SCROLL_NONE, NULL);
+    RowWait wait = { f, GH_CONVERSATION(item) };
+    spin_until(row_laid_out, &wait);
+    GtkWidget *row = GTK_WIDGET(row_for(f->sidebar, GH_CONVERSATION(item)));
+    g_assert_cmpint(gtk_widget_get_width(row), >, 0);
+    g_assert_cmpint(gtk_widget_get_width(row), <=, 360);
+    /* A working list shows at least one whole row. */
+    g_assert_cmpint(gtk_widget_get_height(GTK_WIDGET(list)), >=, gtk_widget_get_height(row));
+  }
+  gtk_list_view_scroll_to(list, 0, GTK_LIST_SCROLL_NONE, NULL);
+  drain_idle();
+}
+
 /* UX-1 at the list level: the smallest window collapses to a working list,
  * a conversation opens on selection, back returns to the list, and the
  * same conversation reopens. */
@@ -1096,12 +1136,7 @@ test_collapsed_360x294(Fixture *f, gconstpointer data)
   drain_idle();
   assert_fits(f);
   g_assert_false(adw_navigation_split_view_get_show_content(split));
-  g_autoptr(GPtrArray) rows = rows_of(f->sidebar);
-  for (guint i = 0; i < rows->len; i++) {
-    int width = gtk_widget_get_width(g_ptr_array_index(rows, i));
-    g_assert_cmpint(width, >, 0);
-    g_assert_cmpint(width, <=, 360);
-  }
+  assert_rows_fit(f);
 
   /* Moving through the collapsed list as the arrow keys do selects without
    * opening, and marks nothing read (nothing is on screen). */
