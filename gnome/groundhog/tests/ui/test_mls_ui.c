@@ -31,6 +31,7 @@
  *
  * Waits iterate the main context; their deadlines are failure bounds only. */
 #include "gh-conversation-list.h"
+#include "gh-conversation-menu.h"
 #include "gh-conversation-row.h"
 #include "gh-conversation-view.h"
 #include "gh-features.h"
@@ -342,29 +343,34 @@ test_copy(void)
   /* nostrc-6ukh: a member whose identity isn't confirmed, with who added
    * them; a proven or verified one shows nothing. */
   for (gint identity = GH_MLS_MEMBER_PROVEN; identity <= GH_MLS_MEMBER_VERIFIED; identity++) {
-    GhMlsMemberCopy plain = gh_mls_member_copy(identity, "Alice", FALSE);
+    GhMlsMemberCopy plain = gh_mls_member_copy(identity, "Alice", FALSE, FALSE);
     g_assert_null(plain.badge);
     g_assert_null(plain.explanation);
     gh_mls_member_copy_clear(&plain);
   }
-  GhMlsMemberCopy unverified = gh_mls_member_copy(GH_MLS_MEMBER_UNVERIFIED, "Alice", FALSE);
+  GhMlsMemberCopy invited = gh_mls_member_copy(GH_MLS_MEMBER_VERIFIED, NULL, FALSE, TRUE);
+  g_assert_cmpstr(invited.badge, ==, "Invited you");
+  g_assert_nonnull(strstr(invited.accessible, "Invited you"));
+  gh_mls_member_copy_clear(&invited);
+
+  GhMlsMemberCopy unverified = gh_mls_member_copy(GH_MLS_MEMBER_UNVERIFIED, "Alice", FALSE, FALSE);
   g_assert_cmpstr(unverified.badge, ==, "Identity not verified");
   g_assert_cmpstr(unverified.explanation, ==,
                   "Added by Alice. Groundhog couldn’t confirm this account owns this device.");
   g_assert_nonnull(strstr(unverified.accessible, "Identity not verified"));
   gh_mls_member_copy_clear(&unverified);
   /* Nobody known (an MDK group's creator, owkh): gentle, no blame. */
-  GhMlsMemberCopy before = gh_mls_member_copy(GH_MLS_MEMBER_UNVERIFIED, NULL, FALSE);
+  GhMlsMemberCopy before = gh_mls_member_copy(GH_MLS_MEMBER_UNVERIFIED, NULL, FALSE, FALSE);
   g_assert_nonnull(strstr(before.explanation, "older apps"));
   g_assert_null(strstr(before.explanation, "Added by"));
   gh_mls_member_copy_clear(&before);
   /* Their own device (W24 review M1): never "Added by <themselves>". */
-  GhMlsMemberCopy own = gh_mls_member_copy(GH_MLS_MEMBER_UNVERIFIED, "Dave", TRUE);
+  GhMlsMemberCopy own = gh_mls_member_copy(GH_MLS_MEMBER_UNVERIFIED, "Dave", TRUE, FALSE);
   g_assert_null(strstr(own.explanation, "Added by"));
   g_assert_nonnull(strstr(own.explanation, "themselves"));
   gh_mls_member_copy_clear(&own);
   /* Checking claims no failure while it runs (W24 review L4). */
-  GhMlsMemberCopy checking = gh_mls_member_copy(GH_MLS_MEMBER_CHECKING, "Alice", FALSE);
+  GhMlsMemberCopy checking = gh_mls_member_copy(GH_MLS_MEMBER_CHECKING, "Alice", FALSE, FALSE);
   g_assert_cmpstr(checking.badge, ==, "Checking identity…");
   g_assert_null(strstr(checking.explanation, "couldn’t"));
   gh_mls_member_copy_clear(&checking);
@@ -661,6 +667,18 @@ test_view_model(void)
  * group co-members in the invitee list, protocol badge strings, and the
  * default-dm-protocol setting. */
 
+typedef struct {
+  App *app;
+  const gchar *room_id;
+} DmArrival;
+
+static gboolean
+dm_arrived(gpointer data)
+{
+  DmArrival *arrival = data;
+  return gh_conversation_store_lookup(arrival->app->model, arrival->room_id) != NULL;
+}
+
 static void
 test_dm_shape(void)
 {
@@ -673,23 +691,31 @@ test_dm_shape(void)
   /* ---- DM shape detection ------------------------------------------------
    * A 2-member group with empty name is a Marmot DM: is_direct=TRUE. */
   accept_contact(alice, BOB);
+  g_autofree gchar *bob_kp = g_strdup(gh_mls_service_get_key_package_id_for_format(
+    bob->service, GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED));
   GhMlsGroup *dm_group = create_group(alice, "", (const guint[]){ BOB }, 1);
   g_assert_null(gh_mls_group_get_name(dm_group));
   const gchar *dm_room_id = gh_mls_group_get_room_id(dm_group);
   GhConversation *dm_conv = gh_conversation_store_lookup(alice->model, dm_room_id);
   g_assert_nonnull(dm_conv);
   g_assert_true(gh_conversation_get_is_direct(dm_conv));
+  const gchar *const *dm_peers = gh_conversation_get_peers(dm_conv);
+  g_assert_nonnull(dm_peers);
+  g_assert_cmpstr(dm_peers[0], ==, hex[BOB]);
+  g_assert_null(dm_peers[1]);
   g_assert_cmpint(gh_conversation_get_backend(dm_conv), ==, GH_CONVERSATION_BACKEND_MLS);
 
   /* Alice created it: never a request. */
   g_assert_false(gh_conversation_get_is_request(dm_conv));
 
   /* ---- Request routing (nostrc-57o8) ------------------------------------
-   * Bob joins the DM. He has no prior accepted DM with Alice, so the
-   * incoming Marmot DM is a message request (stranger). */
-  GhMlsGroup *bob_dm = join(bob, ALICE);
-  GhConversation *bob_dm_conv = gh_conversation_store_lookup(
-    bob->model, gh_mls_group_get_room_id(bob_dm));
+   * Bob has no prior accepted DM with Alice. Arrival alone creates a request. */
+  DmArrival first = { bob, dm_room_id };
+  spin_until(dm_arrived, &first, "the stranger's DM request on arrival");
+  GhConversation *bob_dm_conv = gh_conversation_store_lookup(bob->model, dm_room_id);
+  g_autoptr(GPtrArray) first_invites = gh_mls_service_list_invites(bob->service, NULL);
+  g_assert_nonnull(first_invites);
+  g_assert_cmpuint(first_invites->len, ==, 0);
   g_assert_nonnull(bob_dm_conv);
   g_assert_true(gh_conversation_get_is_direct(bob_dm_conv));
   g_assert_true(gh_conversation_get_is_request(bob_dm_conv));
@@ -697,6 +723,9 @@ test_dm_shape(void)
   /* Accept it: Alice is now a known contact of Bob. */
   gh_conversation_accept(bob_dm_conv);
   g_assert_false(gh_conversation_get_is_request(bob_dm_conv));
+
+  ReplacedWait replaced = { bob, GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED, bob_kp };
+  spin_until(key_package_replaced, &replaced, "Bob’s replacement KeyPackage after the DM");
 
   /* A named group with the same members is not a DM, and never a request. */
   GhMlsGroup *named = create_group(alice, "Chat", (const guint[]){ BOB }, 1);
@@ -717,10 +746,12 @@ test_dm_shape(void)
    * A second DM from Alice: Bob already accepted Alice, so it is
    * auto-accepted (not a request). */
   GhMlsGroup *dm2 = create_group(alice, "", (const guint[]){ BOB }, 1);
-  (void)dm2;
-  GhMlsGroup *bob_dm2 = join(bob, ALICE);
-  GhConversation *bob_dm2_conv = gh_conversation_store_lookup(
-    bob->model, gh_mls_group_get_room_id(bob_dm2));
+  DmArrival second = { bob, gh_mls_group_get_room_id(dm2) };
+  spin_until(dm_arrived, &second, "the contact's accepted DM on arrival");
+  GhConversation *bob_dm2_conv = gh_conversation_store_lookup(bob->model, second.room_id);
+  g_autoptr(GPtrArray) second_invites = gh_mls_service_list_invites(bob->service, NULL);
+  g_assert_nonnull(second_invites);
+  g_assert_cmpuint(second_invites->len, ==, 0);
   g_assert_nonnull(bob_dm2_conv);
   g_assert_true(gh_conversation_get_is_direct(bob_dm2_conv));
   g_assert_false(gh_conversation_get_is_request(bob_dm2_conv));
@@ -837,6 +868,36 @@ app_service(gpointer data)
 
 /* The window glue as gh-app-services.c attaches it. nip29: New Group needs
  * the relay-group service (the dialog's relay part), or NULL. */
+#ifdef GH_TEST_HEADER_MENU
+static gboolean
+no_info_services(GhConversationInfoServices *services, gpointer data)
+{
+  (void)services;
+  (void)data;
+  return FALSE;
+}
+
+static AdwDialog *
+rename_from_header(GhWindow *window)
+{
+  gh_conversation_menu_attach(window, no_info_services, NULL, NULL);
+  g_assert_true(g_action_group_get_action_enabled(G_ACTION_GROUP(window), "rename-shown-group"));
+  g_action_group_activate_action(G_ACTION_GROUP(window), "rename-shown-group", NULL);
+  AdwDialog *dialog = adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window));
+  g_assert_true(GH_IS_MLS_GROUP_INFO_DIALOG(dialog));
+  return dialog;
+}
+
+static void
+assert_info_page(AdwDialog *dialog, const gchar *tag)
+{
+  AdwNavigationView *nav = ADW_NAVIGATION_VIEW(gtk_widget_get_template_child(
+    GTK_WIDGET(dialog), GH_TYPE_MLS_GROUP_INFO_DIALOG, "navigation"));
+  g_assert_cmpstr(adw_navigation_page_get_tag(adw_navigation_view_get_visible_page(nav)), ==, tag);
+}
+
+#endif
+
 /* The next app_window()'s group files (W25), or NULL. */
 static GhMlsAttachments *window_files;
 
@@ -2240,8 +2301,16 @@ test_gui_group_info(void)
   g_assert_cmpstr(gh_mls_group_info_dialog_get_member(info, hex[CAROL], &removable), ==, "");
   GhMlsGroup *gc = join(carol, ALICE);
 
-  /* Rename. */
-  gtk_widget_activate_action(GTK_WIDGET(info), "mls-group.rename", NULL);
+  /* Rename opens straight from the conversation header. */
+#ifdef GH_TEST_HEADER_MENU
+  adw_dialog_force_close(ADW_DIALOG(info));
+  drain();
+  AdwDialog *rename = rename_from_header(window);
+  assert_info_page(rename, "rename");
+  info = GH_MLS_GROUP_INFO_DIALOG(rename);
+#else
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(info), "mls-group.rename", NULL));
+#endif
   gh_mls_group_info_dialog_set_rename(info, "Renamed Club", "Books, mostly");
   gtk_widget_activate_action(GTK_WIDGET(info), "mls-group.save-rename", NULL);
   spin_until(nothing_pending, info, "the rename merged");
@@ -2319,7 +2388,15 @@ test_gui_group_info(void)
   GhWindow *bob_window = app_window(bob, NULL);
   GhConversation *bob_conversation = gh_conversation_store_lookup(bob->model, room);
   g_assert_true(gh_window_open_item(bob_window, bob_conversation));
+#ifdef GH_TEST_HEADER_MENU
+  AdwDialog *denied = rename_from_header(bob_window);
+  assert_info_page(denied, "main");
+  GhMlsGroupInfoDialog *bob_info = GH_MLS_GROUP_INFO_DIALOG(denied);
+#else
   GhMlsGroupInfoDialog *bob_info = show_info(bob_window, bob_conversation);
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(bob_info), "mls-group.rename", NULL));
+#endif
+  g_assert_cmpstr(last_info_toast(bob_info), ==, "Only admins can rename this group");
   g_assert_cmpstr(gh_mls_group_info_dialog_get_member(bob_info, hex[ALICE], &removable), ==,
                   "Owner");
   g_assert_false(removable);
@@ -3278,7 +3355,30 @@ test_gui_picker_boundaries(void)
   gh_mls_invitee_picker_setup(picker, &context, NULL);
   AdwEntryRow *entry = ADW_ENTRY_ROW(gtk_widget_get_template_child(
     GTK_WIDGET(picker), GH_TYPE_MLS_INVITEE_PICKER, "add_entry"));
-  gtk_editable_set_text(GTK_EDITABLE(entry), hex[BOB]);
+  GtkLabel *error = GTK_LABEL(gtk_widget_get_template_child(
+    GTK_WIDGET(picker), GH_TYPE_MLS_INVITEE_PICKER, "add_error"));
+  gtk_editable_set_text(GTK_EDITABLE(entry), "npub1broken");
+  g_signal_emit_by_name(entry, "apply");
+  g_assert_true(gtk_widget_get_visible(GTK_WIDGET(error)));
+  g_assert_true(g_str_has_prefix(gtk_label_get_text(error), "Paste an npub"));
+  g_assert_cmpuint(gh_mls_invitee_picker_get_n_selected(picker), ==, 0);
+
+  gtk_editable_set_text(GTK_EDITABLE(entry), npub[ALICE]);
+  g_signal_emit_by_name(entry, "apply");
+  g_assert_true(gtk_widget_get_visible(GTK_WIDGET(error)));
+  g_assert_cmpstr(gtk_label_get_text(error), ==, "That is your own public key.");
+  g_assert_null(gh_mls_invitee_picker_get_row(picker, hex[ALICE]));
+  g_assert_cmpuint(gh_mls_invitee_picker_get_n_selected(picker), ==, 0);
+
+  g_assert_null(gh_mls_invitee_picker_get_row(picker, hex[STRANGER]));
+  gtk_editable_set_text(GTK_EDITABLE(entry), npub[STRANGER]);
+  g_signal_emit_by_name(entry, "apply");
+  g_assert_nonnull(gh_mls_invitee_picker_get_row(picker, hex[STRANGER]));
+  g_assert_false(gtk_widget_get_visible(GTK_WIDGET(error)));
+  g_assert_cmpuint(gh_mls_invitee_picker_get_n_selected(picker), ==, 1);
+  gh_mls_invitee_picker_setup(picker, &context, NULL);
+
+  gtk_editable_set_text(GTK_EDITABLE(entry), npub[BOB]);
   g_signal_emit_by_name(entry, "apply");
   g_assert_cmpuint(gh_mls_invitee_picker_get_n_selected(picker), ==, 1);
   g_assert_nonnull(gh_mls_invitee_picker_get_row(picker, hex[BOB]));

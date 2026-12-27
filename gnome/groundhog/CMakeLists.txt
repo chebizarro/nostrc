@@ -2159,6 +2159,10 @@ if (TARGET groundhog-conversation-ui AND TARGET groundhog-net AND GROUNDHOG_DM_S
   # executable's GROUNDHOG_DM_SEND_SOURCES.
   target_link_libraries(groundhog PRIVATE groundhog-new-message)
   target_compile_definitions(groundhog PRIVATE GROUNDHOG_HAVE_NEW_MESSAGE=1)
+  if (TARGET test-groundhog-composer)
+    target_link_libraries(test-groundhog-composer PRIVATE groundhog-new-message)
+    target_compile_definitions(test-groundhog-composer PRIVATE GH_TEST_NEW_MESSAGE=1)
+  endif()
 else()
   target_compile_definitions(groundhog PRIVATE GROUNDHOG_HAVE_NEW_MESSAGE=0)
 endif()
@@ -2794,7 +2798,7 @@ if (TARGET groundhog-store-marmot AND TARGET groundhog-dm-inbox AND
       ${CMAKE_CURRENT_SOURCE_DIR}/src/app ${CMAKE_CURRENT_SOURCE_DIR}/src/identity
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/mls ${CMAKE_CURRENT_SOURCE_DIR}/tests/ui
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/media ${CMAKE_CURRENT_SOURCE_DIR}/src/app)
-    target_link_libraries(test-groundhog-mdk011-interop PRIVATE groundhog-mls-ui marmot
+    target_link_libraries(test-groundhog-mdk011-interop PRIVATE groundhog-mls-ui groundhog-new-message marmot
       nostr_nip17_core nostr_nip59_core nostrc-test-bus
       PkgConfig::GROUNDHOG_RELAY_WIRE_TEST PkgConfig::GROUNDHOG_JSON)
     target_compile_options(test-groundhog-mdk011-interop PRIVATE -Wall -Wextra -Werror)
@@ -2884,6 +2888,9 @@ if (TARGET groundhog-store-marmot AND TARGET groundhog-dm-inbox AND
       if (groundhog_mdk011_case STREQUAL "mdk-invites-groundhog-gui")
         set(groundhog_mdk011_command test-groundhog-mdk011-interop --gui
             -p /groundhog/mdk011-interop-gui/mdk-invites-groundhog)
+      elseif (groundhog_mdk011_case STREQUAL "white-noise-dm")
+        set(groundhog_mdk011_command test-groundhog-mdk011-interop --gui
+            -p /groundhog/mdk011-interop-gui/white-noise-dm)
       else()
         set(groundhog_mdk011_command test-groundhog-mdk011-interop
             -p /groundhog/mdk011-interop/${groundhog_mdk011_case})
@@ -3278,6 +3285,12 @@ endif()
 # Conversation (qp24.80) are edits of the G11/G14 files.
 target_sources(groundhog-preferences PRIVATE src/ui/gh-blocked-page.c)
 set(GROUNDHOG_W16_MENU_SOURCES src/ui/gh-conversation-menu.c src/app/gh-blocked-conversations.c)
+if (TARGET test-groundhog-mls-ui AND TARGET groundhog-notifier AND GROUNDHOG_EXPIRY_SOURCES)
+  target_sources(test-groundhog-mls-ui PRIVATE src/ui/gh-conversation-menu.c
+    ${GROUNDHOG_CONVERSATION_INFO_SOURCES} ${GROUNDHOG_EXPIRY_SOURCES})
+  target_link_libraries(test-groundhog-mls-ui PRIVATE groundhog-notifier)
+  target_compile_definitions(test-groundhog-mls-ui PRIVATE GH_TEST_HEADER_MENU=1)
+endif()
 if (TARGET groundhog-account-store AND GROUNDHOG_OUTBOX_SOURCES)
   target_sources(groundhog PRIVATE src/app/gh-contact-titles.c)
 endif()

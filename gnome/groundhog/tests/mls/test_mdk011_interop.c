@@ -58,6 +58,9 @@
 #include "gh-mls-attachments.h"
 
 #include "gh-mls-copy.h"
+#include "gh-conversation-list.h"
+#include "gh-conversation-row.h"
+#include "gh-new-message-page.h"
 #ifdef GROUNDHOG_HAVE_VOICE
 #include "gh-voice-meta.h"
 #include "gh-voice-player.h"
@@ -305,7 +308,8 @@ assert_mdk_converged(JsonObject *a, JsonObject *b)
  * whose `e` names the consumed KeyPackage event and whose `relays` the
  * group's. */
 static JsonObject *
-mdk_join(World *w, const gchar *peer, guint inviter, const gchar *kp_event_id)
+mdk_join_on(World *w, const gchar *peer, guint inviter, const gchar *kp_event_id,
+            const gchar *group_relay)
 {
   g_autoptr(JsonObject) found = mdk_call(&driver,
                                          "\"cmd\":\"fetch_welcomes\",\"peer\":\"%s\","
@@ -331,12 +335,18 @@ mdk_join(World *w, const gchar *peer, guint inviter, const gchar *kp_event_id)
       e_ok = g_strcmp0(json_array_get_string_element(tag, 1), kp_event_id) == 0;
     else if (g_strcmp0(name, "relays") == 0)
       relays_ok = json_array_get_length(tag) == 2 &&
-                  g_strcmp0(json_array_get_string_element(tag, 1), w->g.url) == 0;
+                  g_strcmp0(json_array_get_string_element(tag, 1), group_relay) == 0;
   }
   g_assert_true(e_ok);
   g_assert_true(relays_ok);
   return mdk_call(&driver, "\"cmd\":\"accept_welcome\",\"peer\":\"%s\",\"wrapper_id\":\"%s\"",
                   peer, json_object_get_string_member(welcome, "wrapper_id"));
+}
+
+static JsonObject *
+mdk_join(World *w, const gchar *peer, guint inviter, const gchar *kp_event_id)
+{
+  return mdk_join_on(w, peer, inviter, kp_event_id, w->g.url);
 }
 
 static gchar *
@@ -1922,9 +1932,105 @@ test_white_noise_voice(void)
 
 /* ---- White Noise DM shape: 2-member group with empty name (W26 slice A) ------------- */
 
+/* The fixture supplies account services; New Message chooses the protocol
+ * and opens the resulting conversation through its production action. */
+static void
+dm_created(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GTask) task = data;
+  App *app = g_task_get_task_data(task);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhMlsGroup) group = gh_mls_service_create_group_finish(
+    GH_MLS_SERVICE(source), result, &error);
+  if (!group) {
+    g_test_message("New Message could not create the Marmot DM: %s", error->message);
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  GhConversation *room = gh_conversation_store_lookup(app->model, gh_mls_group_get_room_id(group));
+  g_assert_nonnull(room);
+  g_task_return_pointer(task, g_object_ref(room), g_object_unref);
+}
+
+static void
+create_dm(const gchar *peer, GCancellable *cancel, GAsyncReadyCallback callback,
+          gpointer data, gpointer fixture)
+{
+  App *app = fixture;
+  GTask *task = g_task_new(NULL, cancel, callback, data);
+  g_task_set_task_data(task, app, NULL);
+  const gchar *people[] = { peer, NULL };
+  gh_mls_service_create_group_async(app->service, "", NULL,
+    gh_account_relays_get_write_relays(app->relays), people, cancel, dm_created, task);
+}
+
+static gboolean
+has_suggestion(gpointer data)
+{
+  g_autoptr(GhNewMessageItem) item = g_list_model_get_item(
+    gh_new_message_page_get_suggestions(data), 0);
+  return item && gh_new_message_item_get_kind(item) == GH_NEW_MESSAGE_ITEM_PUBKEY &&
+         g_strcmp0(gh_new_message_item_get_pubkey(item), hex[CAROL]) == 0;
+}
+
+static GtkWidget *
+find_room_row(GtkWidget *widget, GhConversation *room)
+{
+  if (GH_IS_CONVERSATION_ROW(widget) &&
+      gh_conversation_row_get_conversation(GH_CONVERSATION_ROW(widget)) == room &&
+      gtk_widget_get_mapped(widget))
+    return widget;
+  for (GtkWidget *child = gtk_widget_get_first_child(widget); child;
+       child = gtk_widget_get_next_sibling(child)) {
+    GtkWidget *row = find_room_row(child, room);
+    if (row)
+      return row;
+  }
+  return NULL;
+}
+
+typedef struct {
+  GhWindow *window;
+  GhConversation *room;
+  GtkWidget *row;
+} RoomBadge;
+
+static gboolean
+room_row_mapped(gpointer data)
+{
+  RoomBadge *wait = data;
+  wait->row = find_room_row(GTK_WIDGET(wait->window), wait->room);
+  return wait->row != NULL;
+}
+
+static void
+assert_marmot_badge(GhWindow *window, GhConversation *room)
+{
+  RoomBadge wait = { window, room, NULL };
+  spin_until(room_row_mapped, &wait, "the DM row is visible");
+  GtkWidget *badge = GTK_WIDGET(gtk_widget_get_template_child(
+    wait.row, GH_TYPE_CONVERSATION_ROW, "kind_icon"));
+  g_assert_true(gtk_widget_get_mapped(badge));
+  g_assert_cmpstr(gtk_widget_get_tooltip_text(badge), ==, "Marmot private message");
+}
+
+static gboolean
+new_room_selected(gpointer data)
+{
+  RoomBadge *wait = data;
+  GhConversation *selected = gh_sidebar_page_get_selected(gh_window_get_sidebar(wait->window));
+  return selected != NULL && selected != wait->room;
+}
+
+static gboolean
+first_group_arrived(gpointer data)
+{
+  return g_list_model_get_n_items(G_LIST_MODEL(data)) == 1;
+}
+
 /* MDK 0.11 creates a DM (marmot-app's create_group("", &[peer]): empty name,
  * 2 members); Groundhog joins it and sees it as a direct message (is_direct).
- * Then Groundhog creates a Marmot DM (create_group with "" name) and MDK
+ * Then Groundhog creates a Marmot DM through New Message and MDK
  * joins.  Messages flow both ways in each direction. */
 static void
 test_white_noise_dm(void)
@@ -1956,8 +2062,9 @@ test_white_noise_dm(void)
     w.g.url, hex[CAROL], hex[ALICE], alice_kp, w.x.url);
   g_autofree gchar *group1 = g_strdup(json_object_get_string_member(made, "group"));
 
-  /* Groundhog joins the DM. */
-  GhMlsGroup *ga1 = join(alice, CAROL);
+  /* Arrival opens the DM from an accepted contact. */
+  spin_until(first_group_arrived, alice->service, "the incoming Marmot DM");
+  g_autoptr(GhMlsGroup) ga1 = g_list_model_get_item(G_LIST_MODEL(alice->service), 0);
   g_autofree gchar *room1 = g_strdup(gh_mls_group_get_room_id(ga1));
 
   /* The group has no name (empty → NULL) and is detected as a DM. */
@@ -1970,6 +2077,22 @@ test_white_noise_dm(void)
   g_assert_nonnull(conv1);
   g_assert_true(gh_conversation_get_is_direct(conv1));
 
+  GhWindow *window = gh_window_new(NULL);
+  gtk_window_set_default_size(GTK_WINDOW(window), 1000, 720);
+  gh_conversation_list_attach(window, alice->model, NULL);
+  GhNewMessageConfig config = {
+    .conversations = alice->model,
+    .settings = alice->settings,
+    .encrypted_groups = TRUE,
+    .create_marmot_dm = create_dm,
+    .create_dm_data = alice,
+  };
+  g_settings_reset(alice->settings, "default-dm-protocol");
+  gh_new_message_attach(window, &config);
+  gtk_window_present(GTK_WINDOW(window));
+  g_assert_true(gh_window_open_item(window, conv1));
+  assert_marmot_badge(window, conv1);
+
   /* Messages both ways. */
   mdk_send("carol", group1, "dm from white noise");
   wait_message(alice, room1, "dm from white noise");
@@ -1981,21 +2104,37 @@ test_white_noise_dm(void)
 
   /* ---- Direction 2: Groundhog creates a Marmot DM → MDK joins ---- */
 
-  g_autofree gchar *on_w = g_strdup_printf("\"%s\"", w.w.url);
-  g_autofree gchar *carol_kp = mdk_publish_key_package("carol", on_w);
+  /* New Message uses Alice's write relay for the new group. Groundhog
+   * must not look up Carol on that relay, so give her a distinct write
+   * relay and publish her KeyPackage there as a normal peer would. */
+  NostrTags *carol_relays = nostr_tags_new(0);
+  nostr_tags_append(carol_relays, nostr_tag_new("r", w.h.url, "write", NULL));
+  g_autofree gchar *carol_list = sign_event(CAROL, 10002, g_get_real_time() / G_USEC_PER_SEC,
+                                            "", carol_relays);
+  wire_relay_inject(&w.e, carol_list);
+  g_autofree gchar *on_h = g_strdup_printf("\"%s\"", w.h.url);
+  g_autofree gchar *carol_kp = mdk_publish_key_package("carol", on_h);
   g_autofree gchar *carol_kp_id = event_id_of(carol_kp);
 
-  /* Groundhog creates a DM with Carol: "" name (the WN DM shape). */
-  const gchar *relays[] = { w.g.url, NULL };
-  const gchar *people[] = { hex[CAROL], NULL };
-  OpWait created = { 0 };
-  gh_mls_service_create_group_async(alice->service, "", NULL, relays, people,
-                                    NULL, on_created, &created);
-  spin_until(op_done, &created, "the Marmot DM creation");
-  g_assert_no_error(created.error);
-  g_assert_nonnull(created.result);
-  GhMlsGroup *ga2 = created.result;
-  g_object_unref(ga2);   /* the service keeps it */
+  g_action_group_activate_action(G_ACTION_GROUP(window), "new-message", NULL);
+  GhSidebarPage *sidebar = gh_window_get_sidebar(window);
+  AdwNavigationPage *page = gh_sidebar_page_get_panel(sidebar);
+  g_assert_true(GH_IS_NEW_MESSAGE_PAGE(page));
+  GtkWidget *entry = GTK_WIDGET(gtk_widget_get_template_child(
+    GTK_WIDGET(page), GH_TYPE_NEW_MESSAGE_PAGE, "entry"));
+  gtk_editable_set_text(GTK_EDITABLE(entry), npub[CAROL]);
+  spin_until(has_suggestion, page, "Carol's npub suggestion");
+  g_signal_emit_by_name(entry, "activate");
+  g_assert_cmpuint(g_list_model_get_n_items(
+    gh_new_message_page_get_recipients(GH_NEW_MESSAGE_PAGE(page))), ==, 1);
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(page), "new-message.start", NULL));
+  RoomBadge selection = { window, conv1, NULL };
+  spin_until(new_room_selected, &selection, "New Message opened the new room");
+  GhConversation *selected = gh_sidebar_page_get_selected(sidebar);
+  g_assert_cmpint(gh_conversation_get_backend(selected), ==, GH_CONVERSATION_BACKEND_MLS);
+  GhMlsGroup *ga2 = gh_mls_service_lookup(alice->service, gh_conversation_get_room_id(selected));
+  g_assert_nonnull(ga2);
+  assert_marmot_badge(window, selected);
   g_autofree gchar *room2 = g_strdup(gh_mls_group_get_room_id(ga2));
 
   /* Empty name stored as NULL: the DM shape. */
@@ -2010,12 +2149,13 @@ test_white_noise_dm(void)
 
   /* MDK joins from the Welcome. */
   spin_until(welcomes_sent, ga2, "the Welcome accepted by Carol's inbox");
-  g_autoptr(GPtrArray) before_join = group_events_on(&w.g);
-  g_autoptr(JsonObject) joined = mdk_join(&w, "carol", ALICE, carol_kp_id);
+  g_autoptr(GPtrArray) before_join = group_events_on(&w.w);
+  g_autoptr(JsonObject) joined = mdk_join_on(&w, "carol", ALICE, carol_kp_id, w.w.url);
   const gchar *group2 = json_object_get_string_member(joined, "group");
 
   /* MDK sees it as adopted, with the same empty name. */
   g_assert_cmpstr(json_object_get_string_member(joined, "name"), ==, "");
+  g_assert_cmpuint(json_array_get_length(json_object_get_array_member(joined, "members")), ==, 2);
 
   /* Messages both ways on Groundhog's DM. */
   send_accepted(alice, ga2, "groundhog dm hello");
@@ -2026,6 +2166,8 @@ test_white_noise_dm(void)
   mdk_send("carol", group2, "mdk dm hello");
   wait_message(alice, room2, "mdk dm hello");
 
+  gtk_window_destroy(GTK_WINDOW(window));
+  drain();
   world_down(&w);
   mdk_driver_stop(&driver);
 }
@@ -2751,6 +2893,7 @@ main(int argc, char **argv)
     gh_test_bus_up_beside_gtk(&test_bus);
     g_test_add_func("/groundhog/mdk011-interop-gui/mdk-invites-groundhog",
                     test_mdk_invites_groundhog);
+    g_test_add_func("/groundhog/mdk011-interop-gui/white-noise-dm", test_white_noise_dm);
     gint rc = g_test_run();
     mls_world_finish();
     if (cases_run == 0) {
@@ -2773,7 +2916,6 @@ main(int argc, char **argv)
 #ifdef GROUNDHOG_HAVE_VOICE
   g_test_add_func("/groundhog/mdk011-interop/white-noise-voice", test_white_noise_voice);
 #endif
-  g_test_add_func("/groundhog/mdk011-interop/white-noise-dm", test_white_noise_dm);
   g_test_add_func("/groundhog/mdk011-interop/concurrent-commits", test_concurrent_commits);
   g_test_add_func("/groundhog/mdk011-interop/polls", test_polls);
   g_test_add_func("/groundhog/mdk011-interop/white-noise-reactions", test_white_noise_reactions);

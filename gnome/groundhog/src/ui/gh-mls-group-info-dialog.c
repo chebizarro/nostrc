@@ -98,7 +98,7 @@ gh_mls_member_row_init(GhMlsMemberRow *self)
 static GhMlsMemberRow *
 member_row_new(const gchar *pubkey, const gchar *name, gboolean is_you, GhMlsRole role,
                gboolean removable, GhMlsMemberIdentity identity, const gchar *added_by,
-               gboolean added_by_self, gboolean verifiable)
+               gboolean added_by_self, gboolean verified_by_welcome, gboolean verifiable)
 {
   GhMlsMemberRow *self = g_object_new(GH_TYPE_MLS_MEMBER_ROW, NULL);
   self->pubkey = g_strdup(pubkey);
@@ -109,7 +109,8 @@ member_row_new(const gchar *pubkey, const gchar *name, gboolean is_you, GhMlsRol
   const gchar *shown = name && *name ? name : npub;
   g_autofree gchar *title = is_you ? g_strdup_printf(_("%s (You)"), shown) : g_strdup(shown);
   adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self), title);
-  GhMlsMemberCopy copy = gh_mls_member_copy(identity, added_by, added_by_self);
+  GhMlsMemberCopy copy = gh_mls_member_copy(identity, added_by, added_by_self,
+                                            verified_by_welcome);
   if (copy.badge) {
     g_autofree gchar *subtitle = name && *name
       ? g_strdup_printf("%s\n%s", npub, copy.explanation) : g_strdup(copy.explanation);
@@ -163,6 +164,7 @@ struct _GhMlsGroupInfoDialog {
   AdwPreferencesGroup *members_group;
   GtkWidget *add_member_button;
   AdwPreferencesGroup *admin_group;
+  AdwActionRow *rename_row;
   AdwPreferencesGroup *media_group;        /* nostrc-46k7: file storage */
   AdwActionRow *media_policy_row;
   GtkWidget *update_media_button;
@@ -424,9 +426,10 @@ sync_status(GhMlsGroupInfoDialog *self)
   adw_action_row_set_subtitle(self->pending_row, words ? words : "");
   gboolean manage = can_manage(self);
   gtk_widget_set_visible(self->add_member_button, manage);
-  gtk_widget_set_visible(GTK_WIDGET(self->admin_group), manage);
+  gboolean admin = gh_mls_group_get_is_admin(self->group);
+  gtk_widget_set_visible(GTK_WIDGET(self->admin_group), active);
+  adw_action_row_set_subtitle(self->rename_row, admin ? "" : _("Only admins can rename this group"));
   gtk_widget_action_set_enabled(GTK_WIDGET(self), "mls-group.add-members", manage);
-  gtk_widget_action_set_enabled(GTK_WIDGET(self), "mls-group.rename", manage);
   gtk_widget_action_set_enabled(GTK_WIDGET(self), "mls-group.save-rename", manage);
   sync_media_policy(self);
   gtk_widget_set_visible(self->leave_button, active);
@@ -466,13 +469,15 @@ sync_members(GhMlsGroupInfoDialog *self)
       g_autofree gchar *added_by = NULL;
       GhMlsMemberIdentity identity = gh_mls_group_get_member_identity(self->group, members[i],
                                                                       &added_by);
+      gboolean invited_you = identity == GH_MLS_MEMBER_VERIFIED &&
+        gh_mls_group_member_verified_by_welcome(self->group, members[i]);
       gboolean self_added = g_strcmp0(added_by, members[i]) == 0;
       const gchar *adder_name = added_by ? display_name(self, added_by) : NULL;
       g_autofree gchar *adder_npub = added_by ? gh_recipient_npub_short(added_by) : NULL;
       GhMlsMemberRow *row = member_row_new(members[i], display_name(self, members[i]), you,
                                            role, manage && !you, identity,
                                            adder_name && *adder_name ? adder_name : adder_npub,
-                                           self_added,
+                                           self_added, invited_you,
                                            !you && gh_mls_group_get_active(self->group));
       if (self->context.pictures)
         gh_picture_cache_bind_avatar(self->context.pictures, row->avatar, row->pubkey);
@@ -806,8 +811,12 @@ action_rename(GtkWidget *widget, const gchar *action, GVariant *parameter)
   (void)action;
   (void)parameter;
   GhMlsGroupInfoDialog *self = GH_MLS_GROUP_INFO_DIALOG(widget);
-  if (!can_manage(self))
+  if (!can_manage(self)) {
+    toast(self, gh_mls_group_get_is_admin(self->group)
+                  ? _("You can’t rename this group right now")
+                  : _("Only admins can rename this group"));
     return;
+  }
   const gchar *name = gh_mls_group_get_name(self->group);
   const gchar *about = gh_mls_group_get_description(self->group);
   gtk_editable_set_text(GTK_EDITABLE(self->name_row), name ? name : "");
@@ -1437,6 +1446,7 @@ gh_mls_group_info_dialog_class_init(GhMlsGroupInfoDialogClass *klass)
   BIND(members_group);
   BIND(add_member_button);
   BIND(admin_group);
+  BIND(rename_row);
   BIND(media_group);
   BIND(media_policy_row);
   BIND(update_media_button);

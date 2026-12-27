@@ -353,7 +353,8 @@ gh_mls_parse_relay(const gchar *text, GError **error)
 }
 
 GhMlsMemberCopy
-gh_mls_member_copy(GhMlsMemberIdentity identity, const gchar *added_by, gboolean added_by_self)
+gh_mls_member_copy(GhMlsMemberIdentity identity, const gchar *added_by, gboolean added_by_self,
+                   gboolean verified_by_welcome)
 {
   GhMlsMemberCopy copy = { NULL, NULL, NULL };
   switch (identity) {
@@ -375,8 +376,13 @@ gh_mls_member_copy(GhMlsMemberIdentity identity, const gchar *added_by, gboolean
       copy.explanation = g_strdup(_("Their app can’t prove their account, as with many older "
                                     "apps, and Groundhog has no key they published to compare."));
     break;
-  case GH_MLS_MEMBER_PROVEN:
   case GH_MLS_MEMBER_VERIFIED:
+    if (!verified_by_welcome)
+      return copy;
+    copy.badge = _("Invited you");
+    copy.explanation = g_strdup(_("This account sent the invitation signed by this device."));
+    break;
+  case GH_MLS_MEMBER_PROVEN:
   default:
     return copy;
   }
