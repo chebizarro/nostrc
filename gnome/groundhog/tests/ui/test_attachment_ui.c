@@ -1449,11 +1449,92 @@ test_paste_after_close(void)
   g_assert_cmpuint(offered, ==, 0);
 }
 
+#ifdef __linux__
+typedef struct {
+  GtkWindow *parent;
+  GtkWindow *chooser;
+  GFile *folder;
+} SaveDialog;
+
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS /* Drive GtkFileDialog's GTK fallback. */
+static gboolean
+save_dialog_visible(gpointer data)
+{
+  SaveDialog *save = data;
+  GListModel *windows = gtk_window_get_toplevels();
+  for (guint i = 0; i < g_list_model_get_n_items(windows); i++) {
+    g_autoptr(GtkWindow) window = g_list_model_get_item(windows, i);
+    if (GTK_IS_FILE_CHOOSER_DIALOG(window) &&
+        gtk_window_get_transient_for(window) == save->parent &&
+        gtk_widget_get_mapped(GTK_WIDGET(window))) {
+      save->chooser = g_steal_pointer(&window);
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static gboolean
+save_folder_loaded(gpointer data)
+{
+  SaveDialog *save = data;
+  g_autoptr(GFile) folder = gtk_file_chooser_get_current_folder(GTK_FILE_CHOOSER(save->chooser));
+  return folder && g_file_equal(folder, save->folder);
+}
+
+static void
+accept_save_dialog(Fixture *f)
+{
+  SaveDialog save = { .parent = GTK_WINDOW(f->s.window) };
+  gh_test_spin_until(save_dialog_visible, &save);
+  GtkFileChooser *chooser = GTK_FILE_CHOOSER(save.chooser);
+  g_assert_cmpint(gtk_file_chooser_get_action(chooser), ==, GTK_FILE_CHOOSER_ACTION_SAVE);
+  g_autofree gchar *suggested = gtk_file_chooser_get_current_name(chooser);
+  g_assert_nonnull(suggested);
+  g_assert_cmpstr(suggested, !=, "");
+  g_assert_false(g_file_test(f->saved, G_FILE_TEST_EXISTS));
+
+  save.folder = g_file_new_for_path(f->s.root);
+  g_autoptr(GError) error = NULL;
+  g_assert_true(gtk_file_chooser_set_current_folder(chooser, save.folder, &error));
+  g_assert_no_error(error);
+  gh_test_spin_until(save_folder_loaded, &save);
+  /* Enter an absolute destination, independent of the asynchronous folder
+   * load or focus moving to the Save button. */
+  gtk_file_chooser_set_current_name(chooser, f->saved);
+  g_autoptr(GFile) chosen = gtk_file_chooser_get_file(chooser);
+  g_autoptr(GFile) expected = g_file_new_for_path(f->saved);
+  g_assert_true(chosen && g_file_equal(chosen, expected));
+
+  GtkWidget *button = gtk_dialog_get_widget_for_response(GTK_DIALOG(save.chooser),
+                                                        GTK_RESPONSE_ACCEPT);
+  g_assert_true(GTK_IS_BUTTON(button));
+  g_signal_emit_by_name(button, "clicked");
+  g_object_unref(save.chooser);
+  g_object_unref(save.folder);
+}
+G_GNUC_END_IGNORE_DEPRECATIONS
+
+static void
+save_directory_changed(GFileMonitor *monitor, GFile *file, GFile *other_file,
+                       GFileMonitorEvent event, gpointer data)
+{
+  (void)monitor;
+  const gchar *expected = data;
+  if (event == G_FILE_MONITOR_EVENT_RENAMED)
+    file = other_file;
+  else if (event != G_FILE_MONITOR_EVENT_CREATED && event != G_FILE_MONITOR_EVENT_MOVED_IN)
+    return;
+  g_autofree gchar *path = g_file_get_path(file);
+  g_assert_cmpstr(path, ==, expected);
+}
+#endif
+
 /* AT-7 in the UI: a received file's card fetches nothing until Download;
  * then the photo (after the decode guard) and Save As; Save As writes only
  * where the Save dialog chose. */
 static void
-test_card_download_and_save(void)
+card_download_and_save(gboolean real_dialog)
 {
   Fixture f;
   fixture_init(&f);
@@ -1493,15 +1574,38 @@ test_card_download_and_save(void)
   g_assert_false(g_file_test(f.saved, G_FILE_TEST_EXISTS));
   g_assert_cmpuint(f.save_asked, ==, 0);
 
+#ifdef __linux__
+  g_autoptr(GFileMonitor) monitor = NULL;
+  if (real_dialog) {
+    gh_attachment_ui_set_save_target(f.s.window, NULL, NULL);
+    g_autoptr(GFile) folder = g_file_new_for_path(f.s.root);
+    g_autoptr(GError) error = NULL;
+    monitor = g_file_monitor_directory(folder, G_FILE_MONITOR_WATCH_MOVES, NULL, &error);
+    g_assert_no_error(error);
+    g_signal_connect(monitor, "changed", G_CALLBACK(save_directory_changed), f.saved);
+  }
+#endif
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(card), "attachment.save", NULL));
+#ifdef __linux__
+  if (real_dialog)
+    accept_save_dialog(&f);
+#endif
   gh_test_spin_until(toast_shown, f.s.window);
-  g_assert_cmpuint(f.save_asked, ==, 1);
+  g_assert_cmpuint(f.save_asked, ==, real_dialog ? 0 : 1);
   g_autofree gchar *contents = NULL;
   gsize length = 0;
   g_assert_true(g_file_get_contents(f.saved, &contents, &length, NULL));
   g_assert_cmpmem(contents, length, g_bytes_get_data(png, NULL), g_bytes_get_size(png));
   g_assert_nonnull(strstr(gh_attachment_ui_get_last_toast(f.s.window),
                           "aren't protected by Groundhog"));
+#ifdef __linux__
+  if (real_dialog) {
+    gh_test_run_until_idle();
+    g_file_monitor_cancel(monitor);
+    fixture_clear(&f);
+    return;
+  }
+#endif
   /* nostrc-8xfib.4: Save in the media viewer is the same Save As - the
    * plaintext as received, never the viewer default re-encoded copy. */
   g_assert_true(g_unlink(f.saved) == 0);
@@ -1515,6 +1619,20 @@ test_card_download_and_save(void)
   g_assert_cmpmem(again, length, g_bytes_get_data(png, NULL), g_bytes_get_size(png));
   fixture_clear(&f);
 }
+
+static void
+test_card_download_and_save(void)
+{
+  card_download_and_save(FALSE);
+}
+
+#ifdef __linux__
+static void
+test_card_download_and_save_dialog(void)
+{
+  card_download_and_save(TRUE);
+}
+#endif
 
 /* AT-8 in the UI: Cancel stops a download at once, Download is offered
  * again, nothing is kept; failures are said in words. */
@@ -2562,6 +2680,10 @@ main(int argc, char **argv)
    * park this fixture's outbox offline (e.g. a network-isolated container).
    * Select the monitor before GTK can initialize GIO's default singleton. */
   g_setenv("GIO_USE_NETWORK_MONITOR", "base", TRUE);
+  /* The private Linux bus has no portal service; drive GTK's real fallback. */
+#ifdef __linux__
+  g_setenv("GTK_USE_PORTAL", "0", TRUE);
+#endif
   if (!nostrc_test_bus_available()) {
     g_printerr("groundhog-attachment-ui test skipped: dbus-daemon is not installed\n");
     return 77;
@@ -2593,6 +2715,9 @@ main(int argc, char **argv)
   ADD("drop-and-paste", test_drop_and_paste);
   ADD("paste-after-close", test_paste_after_close);
   ADD("card-download-and-save", test_card_download_and_save);
+#ifdef __linux__
+  ADD("card-download-and-save-dialog", test_card_download_and_save_dialog);
+#endif
   ADD("auto-download-image-preference", test_auto_download_image_preference);
   ADD("card-cancel-and-errors", test_card_cancel_and_errors);
   ADD("preferences", test_preferences);
