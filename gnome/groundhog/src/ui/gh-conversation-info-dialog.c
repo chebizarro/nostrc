@@ -1,3 +1,4 @@
+#include "gh-dialog-close.h"
 #include "gh-conversation-info-dialog.h"
 #include "gh-picture-cache.h"
 #include "gh-conversation-list.h"
@@ -315,7 +316,7 @@ on_model_changed(GhConversationInfoDialog *self)
   if (gh_conversation_store_lookup(self->model, self->room_id) == self->conversation)
     return;
   detach(self);
-  adw_dialog_force_close(ADW_DIALOG(self));
+  gh_dialog_force_close(ADW_DIALOG(self));
 }
 
 /* ---- mute ----------------------------------------------------------------------------- */

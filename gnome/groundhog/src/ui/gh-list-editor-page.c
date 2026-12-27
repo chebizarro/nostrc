@@ -1,3 +1,4 @@
+#include "gh-dialog-close.h"
 #include "gh-list-editor-page.h"
 #include <glib/gi18n.h>
 #include <jansson.h>
@@ -556,12 +557,12 @@ backend_changed(GObject *owner, GhListEditorPage *self)
   }
   if (self->publication) g_cancellable_cancel(self->publication);
   if (self->transient)
-    adw_dialog_force_close(self->transient);
+    gh_dialog_force_close(self->transient);
   gtk_widget_set_sensitive(GTK_WIDGET(self), FALSE);
   gtk_label_set_text(self->status, _("Account changed — reopen Lists and Sets"));
   GtkWidget *dialog = gtk_widget_get_ancestor(GTK_WIDGET(self), ADW_TYPE_PREFERENCES_DIALOG);
   if (dialog)
-    adw_dialog_force_close(ADW_DIALOG(dialog));
+    gh_dialog_force_close(ADW_DIALOG(dialog));
 }
 
 static void
@@ -569,7 +570,7 @@ gh_list_editor_page_dispose(GObject *object)
 {
   GhListEditorPage *self = GH_LIST_EDITOR_PAGE(object);
   if (self->transient)
-    adw_dialog_force_close(self->transient);
+    gh_dialog_force_close(self->transient);
   g_clear_weak_pointer(&self->transient);
   if (self->backend.owner)
     g_signal_handlers_disconnect_by_data(self->backend.owner, self);

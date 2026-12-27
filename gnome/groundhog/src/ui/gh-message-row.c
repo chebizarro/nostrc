@@ -1617,6 +1617,40 @@ append_targeted(GMenu *menu, const gchar *label, const gchar *action, GVariant *
   g_menu_append_item(menu, item);
 }
 
+/* GtkPopoverMenu has no description attribute for model items. Keep the
+ * action and target in the model, and render this item in a custom slot. */
+static GMenuItem *
+append_clipboard_item(GMenu *menu, const gchar *label, const gchar *action, GVariant *target)
+{
+  GMenuItem *item = g_menu_item_new(label, NULL);
+  g_menu_item_set_action_and_target_value(item, action, target);
+  g_menu_item_set_attribute(item, "custom", "s", "clipboard_item");
+  g_menu_append_item(menu, item);
+  return item;
+}
+
+static void
+add_clipboard_item(GtkPopoverMenu *menu, GMenuItem *item)
+{
+  g_autofree gchar *label = NULL;
+  g_autofree gchar *action = NULL;
+  g_menu_item_get_attribute(item, G_MENU_ATTRIBUTE_LABEL, "s", &label);
+  g_menu_item_get_attribute(item, G_MENU_ATTRIBUTE_ACTION, "s", &action);
+  g_autoptr(GVariant) target = g_menu_item_get_attribute_value(item, G_MENU_ATTRIBUTE_TARGET, NULL);
+  GtkWidget *button = g_object_new(GTK_TYPE_BUTTON,
+    "accessible-role", GTK_ACCESSIBLE_ROLE_MENU_ITEM,
+    "label", label, "use-underline", TRUE, NULL);
+  gtk_widget_add_css_class(button, "flat");
+  gtk_widget_set_name(button, "clipboard_item");
+  gtk_actionable_set_action_target_value(GTK_ACTIONABLE(button), target);
+  gtk_actionable_set_action_name(GTK_ACTIONABLE(button), action);
+  gtk_accessible_update_property(GTK_ACCESSIBLE(button), GTK_ACCESSIBLE_PROPERTY_DESCRIPTION,
+    _("Other applications may be able to read the clipboard."), -1);
+  g_signal_connect_object(button, "clicked", G_CALLBACK(gtk_popover_popdown),
+                          menu, G_CONNECT_SWAPPED | G_CONNECT_AFTER);
+  gtk_popover_menu_add_child(menu, button, "clipboard_item");
+}
+
 static void
 append_section(GMenu *menu, GMenu *section)
 {
@@ -1629,7 +1663,7 @@ append_section(GMenu *menu, GMenu *section)
  * nothing that edits text (the bubble is read-only); Delete only where the
  * view can do it (gh_conversation_view_can_delete_message()). */
 static GMenuModel *
-build_menu(GhMessageRow *self)
+build_menu(GhMessageRow *self, GMenuItem **clipboard_item)
 {
   GMenu *menu = g_menu_new();
   const gchar *rumor = gh_message_get_rumor_id(self->message);
@@ -1638,7 +1672,8 @@ build_menu(GhMessageRow *self)
     g_menu_append(copy, _("_Copy"), "message.copy-selection");
   const gchar *copy_label = copy_message_label(self);
   if (copy_label && rumor)
-    append_targeted(copy, copy_label, "conversation.copy-message", g_variant_new_string(rumor));
+    *clipboard_item = append_clipboard_item(copy, copy_label, "conversation.copy-message",
+                                             g_variant_new_string(rumor));
   append_section(menu, copy);
   GMenu *react = g_menu_new();
   if (rumor && gtk_widget_get_visible(GTK_WIDGET(self->react_button)) &&
@@ -1687,7 +1722,7 @@ build_menu(GhMessageRow *self)
  * preview, the shared note's card): Copy with a selection there and Copy
  * Link for its address, never GTK's label menu. */
 static GMenuModel *
-build_area_menu(GhMessageRow *self, GtkWidget *area)
+build_area_menu(GhMessageRow *self, GtkWidget *area, GMenuItem **clipboard_item)
 {
   GMenu *menu = g_menu_new();
   GMenu *copy = g_menu_new();
@@ -1701,7 +1736,7 @@ build_area_menu(GhMessageRow *self, GtkWidget *area)
     gh_conversation_view_get_reference(self->view, self->message, &link);
   if (link) {
     self->menu_link = g_strdup(link);
-    g_menu_append(copy, _("Copy _Link"), "message.copy-link");
+    *clipboard_item = append_clipboard_item(copy, _("Copy _Link"), "message.copy-link", NULL);
   }
   append_section(menu, copy);
   return G_MENU_MODEL(menu);
@@ -1738,8 +1773,9 @@ popup_area_menu(GhMessageRow *self, GtkWidget *area, gdouble x, gdouble y)
     return FALSE;
   g_free(self->menu_selection);
   self->menu_selection = selected_text(area);
-  g_autoptr(GMenuModel) model = area == GTK_WIDGET(self->bubble) ? build_menu(self)
-                                                                 : build_area_menu(self, area);
+  g_autoptr(GMenuItem) clipboard_item = NULL;
+  g_autoptr(GMenuModel) model = area == GTK_WIDGET(self->bubble)
+    ? build_menu(self, &clipboard_item) : build_area_menu(self, area, &clipboard_item);
   if (g_menu_model_get_n_items(model) == 0)
     return FALSE;
   /* A new popover each time: the macOS backend cannot present a popup
@@ -1747,6 +1783,8 @@ popup_area_menu(GhMessageRow *self, GtkWidget *area, gdouble x, gdouble y)
   if (self->menu)
     gh_widget_unparent_unfocused(GTK_WIDGET(self->menu));
   self->menu = GTK_POPOVER_MENU(gtk_popover_menu_new_from_model(model));
+  if (clipboard_item)
+    add_clipboard_item(self->menu, clipboard_item);
   gtk_widget_set_name(GTK_WIDGET(self->menu), "message_menu");
   g_signal_connect(self->menu, "closed", G_CALLBACK(on_menu_closed), NULL);
   gtk_widget_set_halign(GTK_WIDGET(self->menu), GTK_ALIGN_START);

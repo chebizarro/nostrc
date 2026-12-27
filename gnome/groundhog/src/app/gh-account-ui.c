@@ -208,16 +208,6 @@ account_row_activated(GtkListBox *list, GtkListBoxRow *row, gpointer data)
   g_action_change_state(G_ACTION(ui->select), g_variant_new_string(target));
 }
 
-static GtkWidget *
-account_action_button(const gchar *label, const gchar *action)
-{
-  GtkWidget *button = gtk_button_new_with_mnemonic(label);
-  gtk_actionable_set_action_name(GTK_ACTIONABLE(button), action);
-  gtk_widget_add_css_class(button, "flat");
-  gtk_widget_set_halign(button, GTK_ALIGN_FILL);
-  return button;
-}
-
 /* A popover is unrealized, its GdkSurface destroyed, when it is unparented.
  * GTK 4.14 (Ubuntu 24.04) leaves the display's tooltip pointing at a popover
  * that the pointer entered and lets go of it only when the popover is
@@ -281,42 +271,18 @@ account_action_clicked(GtkButton *button, gpointer data)
 }
 
 static void
-build_account_box(GhAccountUi *ui)
+bind_account_box(GhAccountUi *ui, GtkBuilder *builder)
 {
-  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-  gtk_widget_set_size_request(box, 270, -1);
-  gtk_widget_set_margin_top(box, 8);
-  gtk_widget_set_margin_bottom(box, 8);
-  GtkWidget *heading = gtk_label_new(_("Account"));
-  gtk_widget_add_css_class(heading, "heading");
-  gtk_widget_set_halign(heading, GTK_ALIGN_START);
-  gtk_widget_set_margin_start(heading, 12);
-  gtk_box_append(GTK_BOX(box), heading);
-  GtkWidget *scroll = gtk_scrolled_window_new();
-  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER,
-                                 GTK_POLICY_AUTOMATIC);
-  gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll), 330);
-  gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll), TRUE);
-  ui->accounts_list = GTK_LIST_BOX(gtk_list_box_new());
-  gtk_list_box_set_selection_mode(ui->accounts_list, GTK_SELECTION_SINGLE);
-  gtk_widget_add_css_class(GTK_WIDGET(ui->accounts_list), "boxed-list");
+  ui->account_box = g_object_ref(GTK_WIDGET(gtk_builder_get_object(builder, "account_box")));
+  ui->accounts_list = GTK_LIST_BOX(gtk_builder_get_object(builder, "accounts_list"));
   g_signal_connect(ui->accounts_list, "row-activated", G_CALLBACK(account_row_activated), ui);
-  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), GTK_WIDGET(ui->accounts_list));
-  gtk_box_append(GTK_BOX(box), scroll);
-  gtk_box_append(GTK_BOX(box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
-  GtkWidget *add = account_action_button(_("Add Remote Signer…"), "account.add-remote");
-  GtkWidget *remove = account_action_button(_("Remove Remote Signer…"), "account.remove-remote");
-  GtkWidget *refresh = account_action_button(_("_Refresh Accounts"), "account.refresh");
-  gtk_box_append(GTK_BOX(box), add);
-  gtk_box_append(GTK_BOX(box), remove);
-  gtk_box_append(GTK_BOX(box), refresh);
   /* GtkButton activates its GtkActionable in the clicked default handler.
    * Closing this popover first unparents it and removes the inherited account
    * action group, so these actions never run. Close only after activation. */
-  g_signal_connect_after(add, "clicked", G_CALLBACK(account_action_clicked), ui);
-  g_signal_connect_after(remove, "clicked", G_CALLBACK(account_action_clicked), ui);
-  g_signal_connect_after(refresh, "clicked", G_CALLBACK(account_action_clicked), ui);
-  ui->account_box = g_object_ref_sink(box);
+  const gchar *actions[] = { "add_remote", "remove_remote", "refresh_accounts" };
+  for (guint i = 0; i < G_N_ELEMENTS(actions); i++)
+    g_signal_connect_after(gtk_builder_get_object(builder, actions[i]), "clicked",
+                           G_CALLBACK(account_action_clicked), ui);
 }
 
 /* The account page for state; NULL when the account is active and the
@@ -727,7 +693,7 @@ gh_account_ui_attach(GhWindow *window, GhAccountController *controller, GSetting
                          G_MENU_MODEL(gtk_builder_get_object(builder, "account_section")));
   ui->choose_button = GTK_WIDGET(gtk_builder_get_object(builder, "account_choose_button"));
   g_signal_connect(ui->choose_button, "clicked", G_CALLBACK(on_choose_account), ui);
-  build_account_box(ui);
+  bind_account_box(ui, builder);
   g_signal_connect(ui->primary, "unmap", G_CALLBACK(account_anchor_unmapped), ui);
   g_signal_connect(ui->primary, "destroy", G_CALLBACK(account_anchor_unmapped), ui);
   g_signal_connect(ui->choose_button, "unmap", G_CALLBACK(account_anchor_unmapped), ui);

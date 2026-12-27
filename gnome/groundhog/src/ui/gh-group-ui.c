@@ -1,3 +1,4 @@
+#include "gh-dialog-close.h"
 #include "gh-group-ui.h"
 
 #include "gh-composer.h"
@@ -204,7 +205,7 @@ sync_list(GroupUi *ui)
     g_object_weak_unref(G_OBJECT(ui->watched_list), on_list_gone, ui);
   }
   if (ui->restore_dialog)
-    adw_dialog_force_close(ADW_DIALOG(ui->restore_dialog));
+    gh_dialog_force_close(ADW_DIALOG(ui->restore_dialog));
   ui->watched_list = list;
   if (list) {
     g_object_weak_ref(G_OBJECT(list), on_list_gone, ui);

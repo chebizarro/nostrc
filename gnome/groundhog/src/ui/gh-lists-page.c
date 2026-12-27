@@ -1,3 +1,4 @@
+#include "gh-dialog-close.h"
 #include "gh-lists-page.h"
 #include "gh-list-editor-page.h"
 #include <glib/gi18n.h>
@@ -134,11 +135,11 @@ backend_changed(GObject *owner, GhListsPage *self)
   if (self->generation == self->backend.generation(self->backend.owner))
     return;
   if (self->transient)
-    adw_dialog_force_close(self->transient);
+    gh_dialog_force_close(self->transient);
   gtk_widget_set_sensitive(GTK_WIDGET(self), FALSE);
   GtkWidget *dialog = gtk_widget_get_ancestor(GTK_WIDGET(self), ADW_TYPE_PREFERENCES_DIALOG);
   if (dialog)
-    adw_dialog_force_close(ADW_DIALOG(dialog));
+    gh_dialog_force_close(ADW_DIALOG(dialog));
 }
 
 static void
@@ -204,7 +205,7 @@ gh_lists_page_dispose(GObject *object)
 {
   GhListsPage *self = GH_LISTS_PAGE(object);
   if (self->transient)
-    adw_dialog_force_close(self->transient);
+    gh_dialog_force_close(self->transient);
   g_clear_weak_pointer(&self->transient);
   if (self->backend.owner)
     g_signal_handlers_disconnect_by_data(self->backend.owner, self);

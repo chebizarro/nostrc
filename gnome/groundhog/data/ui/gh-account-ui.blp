@@ -141,3 +141,53 @@ menu account_section {
     action: "account.open";
   }
 }
+
+Box account_box {
+  orientation: vertical;
+  spacing: 6;
+  width-request: 270;
+  margin-top: 8;
+  margin-bottom: 8;
+
+  Label {
+    label: _("Account");
+    halign: start;
+    margin-start: 12;
+    styles ["heading"]
+  }
+
+  ScrolledWindow {
+    hscrollbar-policy: never;
+    vscrollbar-policy: automatic;
+    max-content-height: 330;
+    propagate-natural-height: true;
+
+    ListBox accounts_list {
+      selection-mode: single;
+      styles ["boxed-list"]
+    }
+  }
+
+  Separator {}
+
+  Button add_remote {
+    label: _("Add Remote Signer…");
+    use-underline: true;
+    action-name: "account.add-remote";
+    styles ["flat"]
+  }
+
+  Button remove_remote {
+    label: _("Remove Remote Signer…");
+    use-underline: true;
+    action-name: "account.remove-remote";
+    styles ["flat"]
+  }
+
+  Button refresh_accounts {
+    label: _("_Refresh Accounts");
+    use-underline: true;
+    action-name: "account.refresh";
+    styles ["flat"]
+  }
+}

@@ -1,3 +1,4 @@
+#include "gh-dialog-close.h"
 #include "gh-hide-account.h"
 #include <glib/gi18n.h>
 #include <string.h>
@@ -17,7 +18,7 @@ clear_dialog(Hide *self)
 {
   if (self->dialog) {
     g_signal_handlers_disconnect_by_data(self->dialog, self);
-    adw_dialog_force_close(ADW_DIALOG(self->dialog));
+    gh_dialog_force_close(ADW_DIALOG(self->dialog));
     g_clear_object(&self->dialog);
   }
   g_clear_pointer(&self->account, g_free);

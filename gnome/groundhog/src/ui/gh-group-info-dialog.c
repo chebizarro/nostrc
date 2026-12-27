@@ -1,3 +1,4 @@
+#include "gh-dialog-close.h"
 #include "gh-group-info-dialog.h"
 #include "gh-picture-cache.h"
 
@@ -849,7 +850,7 @@ close_now(GhGroupInfoDialog *self)
   if (self->closing)
     return;
   self->closing = TRUE;
-  adw_dialog_force_close(ADW_DIALOG(self));
+  gh_dialog_force_close(ADW_DIALOG(self));
 }
 
 /* The room left the service (forgotten; a new store after an account

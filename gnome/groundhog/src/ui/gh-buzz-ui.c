@@ -1,3 +1,4 @@
+#include "gh-dialog-close.h"
 #include "gh-buzz-ui.h"
 #include "gh-buzz-presence-ui.h"
 #include "gh-buzz-dm-ui.h"
@@ -202,7 +203,7 @@ close_edit_dialog(Ui *ui)
   if (edit) {
     g_weak_ref_set(&ui->edit_dialog, NULL);
     gh_buzz_edit_ui_cancel(edit);
-    adw_dialog_force_close(edit);
+    gh_dialog_force_close(edit);
   }
 }
 
@@ -216,7 +217,7 @@ close_dialog(GhWindow *window)
     g_weak_ref_set(&ui->dialog, NULL);
     gh_buzz_thread_ui_cancel(dialog);
     gh_buzz_search_ui_cancel(dialog);
-    adw_dialog_force_close(dialog);
+    gh_dialog_force_close(dialog);
   }
 }
 

@@ -3247,6 +3247,18 @@ if (TARGET groundhog-public-note-post AND TARGET groundhog-conversation-ui AND
   target_compile_options(groundhog-public-note-ui PRIVATE -Wall -Wextra -Werror)
   target_link_libraries(groundhog PRIVATE groundhog-public-note-ui)
   target_compile_definitions(groundhog PRIVATE GROUNDHOG_HAVE_PUBLIC_NOTES=1)
+  if (TARGET test-groundhog-public-note-post AND TARGET groundhog-test-schemas AND
+      TARGET PkgConfig::GROUNDHOG_RELAY_WIRE_TEST)
+    target_compile_definitions(test-groundhog-public-note-post PRIVATE GH_HAVE_PUBLIC_POST_DIALOG_TESTS=1)
+    target_include_directories(test-groundhog-public-note-post PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/app ${CMAKE_CURRENT_SOURCE_DIR}/tests/relay)
+    target_link_libraries(test-groundhog-public-note-post PRIVATE groundhog-public-note-ui
+      nostrc-test-bus PkgConfig::GROUNDHOG_RELAY_WIRE_TEST)
+    add_dependencies(test-groundhog-public-note-post groundhog-test-schemas)
+    add_test(NAME groundhog-public-note-post-gui COMMAND test-groundhog-public-note-post --gui)
+    set_tests_properties(groundhog-public-note-post-gui PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90
+      ENVIRONMENT "GSETTINGS_SCHEMA_DIR=${GROUNDHOG_TEST_SCHEMAS};GSETTINGS_BACKEND=memory;G_DEBUG=fatal-criticals")
+  endif()
 else()
   target_compile_definitions(groundhog PRIVATE GROUNDHOG_HAVE_PUBLIC_NOTES=0)
 endif()

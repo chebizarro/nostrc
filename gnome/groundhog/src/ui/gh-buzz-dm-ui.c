@@ -1,3 +1,4 @@
+#include "gh-dialog-close.h"
 #include "gh-buzz-dm-ui.h"
 #include "gh-buzz-read-state-ui.h"
 
@@ -144,7 +145,7 @@ workspace_changed(GhBuzzWorkspace *workspace, GParamSpec *spec, AdwDialog *dialo
 {
   (void)spec;
   if (gh_buzz_workspace_get_state(workspace) != GH_BUZZ_READY)
-    adw_dialog_force_close(dialog);
+    gh_dialog_force_close(dialog);
 }
 
 static void

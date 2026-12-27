@@ -1,3 +1,4 @@
+#include "gh-dialog-close.h"
 #include "gh-report-dialog.h"
 #include <glib/gi18n.h>
 #include <json-glib/json-glib.h>
@@ -89,7 +90,7 @@ static void retry(GtkButton *button, GhReportDialog *s)
 }
 static void refresh(GhReportService *service, GhReportDialog *s)
 {
-  if (!current(s)) { adw_dialog_force_close(ADW_DIALOG(s)); return; }
+  if (!current(s)) { gh_dialog_force_close(ADW_DIALOG(s)); return; }
   if (!s->id) { preview(NULL, NULL, s); return; }
   g_autoptr(GError) error = NULL;
   g_autoptr(GPtrArray) reports = gh_report_service_list(service, &error);
@@ -131,7 +132,7 @@ static void refresh(GhReportService *service, GhReportDialog *s)
 static void lists_changed(GhSocialLists *lists, GhReportDialog *s)
 {
   (void)lists;
-  if (!current(s)) adw_dialog_force_close(ADW_DIALOG(s));
+  if (!current(s)) gh_dialog_force_close(ADW_DIALOG(s));
   else if (!s->id) preview(NULL, NULL, s);
 }
 static void publish_clicked(GtkButton *button, GhReportDialog *s)
@@ -240,7 +241,7 @@ typedef struct {
 } ReportUI;
 static void clear_dialog(ReportUI *ui)
 {
-  if (ui->dialog) adw_dialog_force_close(ADW_DIALOG(ui->dialog));
+  if (ui->dialog) gh_dialog_force_close(ADW_DIALOG(ui->dialog));
   g_clear_object(&ui->dialog);
 }
 static void activate(GSimpleAction *action, GVariant *parameter, gpointer data)
@@ -318,7 +319,7 @@ static void history(GSimpleAction *action, GVariant *parameter, gpointer data)
   ReportUI *ui = data;
   GtkWindow *window = gtk_application_get_active_window(ui->app);
   if (!window) return;
-  if (ui->history) adw_dialog_force_close(ui->history);
+  if (ui->history) gh_dialog_force_close(ui->history);
   g_clear_object(&ui->history);
   ui->history = g_object_ref_sink(adw_dialog_new());
   ui->generation = gh_social_lists_get_generation(ui->lists);
@@ -350,13 +351,13 @@ static void history(GSimpleAction *action, GVariant *parameter, gpointer data)
 static void ui_changed(GhSocialLists *lists, ReportUI *ui)
 {
   if (ui->history && ui->generation != gh_social_lists_get_generation(lists)) {
-    adw_dialog_force_close(ui->history); g_clear_object(&ui->history);
+    gh_dialog_force_close(ui->history); g_clear_object(&ui->history);
   }
 }
 static void ui_free(gpointer data)
 {
   ReportUI *ui = data; clear_dialog(ui);
-  if (ui->history) adw_dialog_force_close(ui->history);
+  if (ui->history) gh_dialog_force_close(ui->history);
   g_clear_object(&ui->history);
   g_signal_handlers_disconnect_by_data(ui->lists, ui);
   gh_report_service_close(ui->service);

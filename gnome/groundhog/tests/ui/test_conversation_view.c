@@ -398,6 +398,19 @@ menu_labels(GtkPopover *menu)
   return g_strjoinv("|", (gchar **)labels->pdata);
 }
 
+static void
+choose_clipboard_item(GtkPopover *menu, const gchar *label)
+{
+  GtkWidget *button = find_named_widget(GTK_WIDGET(menu), "clipboard_item");
+  g_assert_true(GTK_IS_BUTTON(button));
+  g_assert_true(gtk_widget_get_mapped(button));
+  g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(button)), ==, label);
+  gtk_test_accessible_assert_property(GTK_ACCESSIBLE(button),
+    GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, "Other applications may be able to read the clipboard.");
+  g_signal_emit_by_name(button, "clicked");
+  spin_until(popover_unmapped, menu);
+}
+
 /* Chooses @label in the open menu: its action, with its target, from the
  * menu (where its items look actions up), then the menu closes. */
 static void
@@ -5877,7 +5890,7 @@ test_area_menus(Fixture *f, gconstpointer data)
   GtkPopover *menu = right_click(row, preview_box);
   g_autofree gchar *plain = menu_labels(menu);
   g_assert_cmpstr(plain, ==, "Copy _Link");
-  menu_choose(menu, "Copy _Link");
+  choose_clipboard_item(menu, "Copy _Link");
   take_copied(f, link);
 
   /* A selection there: Copy copies it. */
@@ -5934,7 +5947,7 @@ test_bubble_menu(Fixture *f, gconstpointer data)
   GtkPopover *menu = open_menu(row);
   g_autofree gchar *plain = menu_labels(menu);
   g_assert_cmpstr(plain, ==, "Copy _Message|Add _Reaction…");
-  menu_choose(menu, "Copy _Message");
+  choose_clipboard_item(menu, "Copy _Message");
   take_copied(f, "Hello there, friend");
 
   /* A selection: Copy copies just it; Copy Message still the whole. */

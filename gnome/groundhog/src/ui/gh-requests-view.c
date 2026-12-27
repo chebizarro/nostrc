@@ -1,3 +1,4 @@
+#include "gh-dialog-close.h"
 #include "gh-requests-view.h"
 
 #include "gh-display-name.h"
@@ -331,7 +332,7 @@ confirmation_dismiss(GhRequestsView *self)
   AdwAlertDialog *shown = self->confirmation;
   confirmation_done(self);
   if (shown)
-    adw_dialog_force_close(ADW_DIALOG(shown));
+    gh_dialog_force_close(ADW_DIALOG(shown));
 }
 
 static void

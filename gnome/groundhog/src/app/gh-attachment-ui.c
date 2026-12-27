@@ -1,3 +1,4 @@
+#include "../ui/gh-dialog-close.h"
 #include "gh-attachment-ui.h"
 #include "gh-test-async-control.h"
 
@@ -617,7 +618,7 @@ close_offer(GhAttachmentUi *ui)
   if (!ui->offer)
     return;
   g_autoptr(GhAttachmentSheet) sheet = g_object_ref(ui->offer->sheet);
-  adw_dialog_force_close(ADW_DIALOG(sheet)); /* "closed" frees the offer */
+  gh_dialog_force_close(ADW_DIALOG(sheet)); /* "closed" frees the offer */
   g_clear_pointer(&ui->offer, offer_free);
 }
 
