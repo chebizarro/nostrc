@@ -2070,6 +2070,20 @@ test_pt6_switch_mid_open(void)
   fixture_down(&f);
 }
 
+typedef struct {
+  const gchar *db;
+  guint calls;
+} DeleteOrder;
+
+static void
+assert_db_exists_at_key_delete(gpointer item, gpointer data)
+{
+  (void)item;
+  DeleteOrder *order = data;
+  g_assert_true(g_file_test(order->db, G_FILE_TEST_IS_REGULAR));
+  order->calls++;
+}
+
 /* ST-8 Forget account: the store closes first, the key item and the
  * directory (and legacy files) are gone, current-npub is cleared only when it
  * matched, and Gnostr's settings are unchanged. */
@@ -2098,6 +2112,8 @@ test_st8_forget(void)
   g_autofree gchar *gnostr_before = dump_settings(f.gnostr);
   g_autofree gchar *groundhog_before = dump_settings(f.settings);
 
+  DeleteOrder order = { .db = db1 };
+  fake_secret_set_on_delete(f.secret, assert_db_exists_at_key_delete, &order);
   /* A non-active account first: current-npub (key 2) is kept. */
   g_autoptr(GAsyncResult) result = NULL;
   g_autoptr(GError) error = NULL;
@@ -2110,12 +2126,16 @@ test_st8_forget(void)
   g_autofree gchar *still = dump_settings(f.settings);
   g_assert_cmpstr(still, ==, groundhog_before);
 
+  g_assert_cmpuint(order.calls, ==, 1);
+  order.db = db2;
   /* The active account. */
   g_ptr_array_set_size(f.events, 0);
   g_clear_object(&result);
   gh_account_store_forget_async(f.store, hex[2], NULL, gh_test_store_result, &result);
   g_assert_true(gh_account_store_forget_finish(f.store, gh_test_wait(&result), &error));
   g_assert_no_error(error);
+  g_assert_cmpuint(order.calls, ==, 2);
+  fake_secret_set_on_delete(f.secret, NULL, NULL);
   gh_test_run_until_idle();
   g_autofree gchar *closed2 = g_strdup_printf("closed %s", hex[2]);
   g_assert_cmpuint(f.events->len, ==, 1);

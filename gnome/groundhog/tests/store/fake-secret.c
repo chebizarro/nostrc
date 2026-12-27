@@ -16,6 +16,8 @@ struct _FakeSecret {
   gboolean ignore_query;
   gboolean ignore_cancel;
   gboolean hold;
+  GFunc on_delete;
+  gpointer on_delete_data;
 };
 
 static void fake_backend_init(GhStoreKeyBackendInterface *iface);
@@ -99,6 +101,13 @@ FakeSecret *
 fake_secret_new(void)
 {
   return g_object_new(FAKE_TYPE_SECRET, NULL);
+}
+
+void
+fake_secret_set_on_delete(FakeSecret *self, GFunc callback, gpointer data)
+{
+  self->on_delete = callback;
+  self->on_delete_data = data;
 }
 
 static gboolean
@@ -200,9 +209,14 @@ fake_run(GTask *task)
       return_error(task, GH_STORE_KEY_ERROR_LOCKED, "fake: keyring locked");
       break;
     }
-    for (guint i = self->items->len; i > 0; i--)
-      if (item_matches(self, g_ptr_array_index(self->items, i - 1), request->attributes))
-        g_ptr_array_remove_index(self->items, i - 1);
+    for (guint i = self->items->len; i > 0; i--) {
+      FakeSecretItem *item = g_ptr_array_index(self->items, i - 1);
+      if (!item_matches(self, item, request->attributes))
+        continue;
+      if (self->on_delete)
+        self->on_delete(item, self->on_delete_data);
+      g_ptr_array_remove_index(self->items, i - 1);
+    }
     g_task_return_boolean(task, TRUE);
     break;
   }

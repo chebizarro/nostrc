@@ -34,6 +34,8 @@ typedef struct {
 } FakeSecretItem;
 
 FakeSecret *fake_secret_new(void);
+/* Called with the matching FakeSecretItem immediately before removing it. */
+void fake_secret_set_on_delete(FakeSecret *self, GFunc callback, gpointer data);
 
 /* FALSE: every call fails GH_STORE_KEY_ERROR_UNAVAILABLE. Default TRUE. */
 void fake_secret_set_available(FakeSecret *self, gboolean available);
