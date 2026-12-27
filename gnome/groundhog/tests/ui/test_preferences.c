@@ -1217,6 +1217,27 @@ test_published_relays(Fixture *f, gconstpointer data)
 
 static GtkWidget *icon_button(GtkWidget *widget, const gchar *icon);
 
+#if GROUNDHOG_HAVE_NET_SESSION
+static void
+test_skipped_relays(Fixture *f, gconstpointer data)
+{
+  (void)data;
+  const gchar *urls[] = { "ws://remote.test.invalid", "ws://127.0.0.1:1234",
+                          "wss://example.onion", NULL };
+  gh_preferences_dialog_set_published_relays(f->dialog, urls, NULL, NULL);
+  GtkListBox *list = child(f, "inbox_relays_list");
+  AdwActionRow *remote = ADW_ACTION_ROW(gtk_list_box_get_row_at_index(list, 0));
+  AdwActionRow *loopback = ADW_ACTION_ROW(gtk_list_box_get_row_at_index(list, 1));
+  AdwActionRow *onion = ADW_ACTION_ROW(gtk_list_box_get_row_at_index(list, 2));
+  g_assert_nonnull(strstr(adw_action_row_get_subtitle(remote), "Insecure relay skipped"));
+  g_assert_cmpstr(adw_action_row_get_subtitle(loopback), ==, "");
+  g_assert_nonnull(strstr(adw_action_row_get_subtitle(onion), "Tor"));
+  g_settings_set_string(f->settings, "network-mode", "tor");
+  g_assert_cmpstr(adw_action_row_get_subtitle(onion), ==, "");
+  g_assert_nonnull(strstr(adw_action_row_get_subtitle(remote), "Insecure relay skipped"));
+}
+#endif
+
 static void
 test_relay_layout(Fixture *f, gconstpointer data)
 {
@@ -2149,6 +2170,9 @@ main(int argc, char **argv)
   ADD("older-marmot-switch-no-producer", test_older_marmot_switch,
       all & ~GH_PREFERENCES_FEATURE_ADOPTED_KEY_PACKAGES);
   ADD("published-relays", test_published_relays, all);
+#if GROUNDHOG_HAVE_NET_SESSION
+  ADD("skipped-relays", test_skipped_relays, all);
+#endif
   ADD("relay-layout", test_relay_layout, all);
   ADD("relay-controls", test_relay_controls, all);
   ADD("delete-all-runs-forget", test_delete_all_runs_forget, build);

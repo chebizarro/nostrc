@@ -844,6 +844,20 @@ find_item(GListStore *store, const gchar *key, guint *position)
   return NULL;
 }
 
+static const gchar *
+relay_skip_reason(GhOnboardingView *self, const gchar *url)
+{
+#if GROUNDHOG_HAVE_NET_SESSION
+  GhNetMode mode = self->network ? gh_net_session_get_mode(self->network)
+                                : gh_net_relay_list_mode(self->config.settings);
+  return gh_net_relay_skip_reason(mode, url);
+#else
+  (void)self;
+  (void)url;
+  return NULL;
+#endif
+}
+
 /* The relay's own line, and what a check found (NULL: nothing checked). */
 static void
 relay_describe(GhOnboardingView *self, GhOnboardingItem *item, const gchar *checked)
@@ -854,7 +868,10 @@ relay_describe(GhOnboardingView *self, GhOnboardingItem *item, const gchar *chec
                     : origin == ORIGIN_CUSTOM  ? _("Added by you.")
                     : suggestion               ? suggestion->description
                                                : "";
-  const gchar *reads = checked ? checked
+  const gchar *skipped = relay_skip_reason(self, item->key);
+  if (skipped)
+    item_set_checked(item, FALSE);
+  const gchar *reads = skipped ? skipped : checked ? checked
                      : suggestion ? reviewed_text(suggestion->private_reads)
                                   : reviewed_text(GH_INBOX_PRIVATE_READS_UNKNOWN);
   /* A suggestion's title is its name; its address is always shown too. */
@@ -871,7 +888,7 @@ chosen_relays(GhOnboardingView *self)
   guint n = g_list_model_get_n_items(G_LIST_MODEL(self->relays));
   for (guint i = 0; i < n; i++) {
     g_autoptr(GhOnboardingItem) item = g_list_model_get_item(G_LIST_MODEL(self->relays), i);
-    if (item->checked)
+    if (item->checked && !relay_skip_reason(self, item->key))
       g_strv_builder_add(builder, item->key);
   }
   return g_strv_builder_end(builder);
@@ -894,7 +911,7 @@ add_relay(GhOnboardingView *self, const gchar *url, const gchar *title, Origin o
 {
   GhOnboardingItem *item = find_item(self->relays, url, NULL);
   if (item) {
-    if (checked)
+    if (checked && !relay_skip_reason(self, url))
       item_set_checked(item, TRUE);
     return item;
   }
@@ -922,17 +939,20 @@ static void
 update_current_inbox(GhOnboardingView *self)
 {
   const gchar *const *current = current_inbox(self);
-  gboolean any = FALSE;
+  gboolean any = FALSE, usable = FALSE;
   for (guint i = 0; current && current[i]; i++) {
     g_autofree gchar *url = gh_inbox_setup_normalize_url(current[i], NULL);
+    if (!url && gh_relay_url_validate(current[i], NULL) && relay_skip_reason(self, current[i]))
+      url = g_strdup(current[i]); /* show it as skipped, not as a selectable target */
     if (!url)
       continue;
     any = TRUE;
+    usable |= relay_skip_reason(self, url) == NULL;
     if (!find_item(self->relays, url, NULL))
       add_relay(self, url, NULL, ORIGIN_CURRENT, TRUE);
   }
   gtk_widget_set_visible(GTK_WIDGET(self->current_note), any);
-  gtk_widget_set_visible(self->keep_button, any);
+  gtk_widget_set_visible(self->keep_button, usable);
   update_inbox_actions(self);
 }
 
@@ -955,7 +975,7 @@ on_relay_activate(GhOnboardingView *self, GtkListBoxRow *row)
 {
   g_autoptr(GhOnboardingItem) item = g_list_model_get_item(G_LIST_MODEL(self->relays),
                                                            gtk_list_box_row_get_index(row));
-  if (!item)
+  if (!item || relay_skip_reason(self, item->key))
     return;
   item_set_checked(item, !item->checked);
   update_inbox_actions(self);
@@ -978,10 +998,12 @@ static void
 on_custom_apply(GhOnboardingView *self)
 {
   g_autoptr(GError) error = NULL;
-  g_autofree gchar *url =
-    gh_inbox_setup_normalize_url(gtk_editable_get_text(GTK_EDITABLE(self->custom_entry)), &error);
-  if (!url) {
-    show_custom_error(self, error->message);
+  const gchar *input = gtk_editable_get_text(GTK_EDITABLE(self->custom_entry));
+  g_autofree gchar *url = gh_inbox_setup_normalize_url(input, &error);
+  const gchar *reason = url ? relay_skip_reason(self, url)
+    : gh_relay_url_validate(input, NULL) ? relay_skip_reason(self, input) : NULL;
+  if (!url || reason) {
+    show_custom_error(self, reason ? reason : error->message);
     return;
   }
   show_custom_error(self, NULL);
@@ -1691,6 +1713,13 @@ sync_check_note(GhOnboardingView *self)
                            "your IP address nor your account.")
                        : _("Checking connects to the ticked relays. They see your IP address, "
                            "not your account."));
+  guint n = g_list_model_get_n_items(G_LIST_MODEL(self->relays));
+  for (guint i = 0; i < n; i++) {
+    g_autoptr(GhOnboardingItem) item = g_list_model_get_item(G_LIST_MODEL(self->relays), i);
+    relay_describe(self, item, NULL);
+  }
+  if (n)
+    update_current_inbox(self);
 }
 
 #if GROUNDHOG_HAVE_NET_SESSION

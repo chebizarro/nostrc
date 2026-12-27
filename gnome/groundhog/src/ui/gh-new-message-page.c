@@ -1155,6 +1155,25 @@ inbox_status_text(const GhInboxResult *result)
   }
 }
 
+static gchar *
+inbox_status_with_skipped(GhNewMessagePage *self, const GhInboxResult *inbox)
+{
+  GhNetMode mode = gh_net_relay_list_mode(self->config.settings);
+  guint allowed = 0;
+  g_autoptr(GString) notes = g_string_new(NULL);
+  for (guint i = 0; inbox->relays && inbox->relays[i]; i++) {
+    const gchar *reason = gh_net_relay_skip_reason(mode, inbox->relays[i]);
+    if (!reason) {
+      allowed++;
+      continue;
+    }
+    g_string_append_printf(notes, "\n%s — %s", inbox->relays[i], reason);
+  }
+  const gchar *status = notes->len && !allowed ? _("No message relays can be used in this network mode")
+                                              : inbox_status_text(inbox);
+  return g_strconcat(status, notes->str, NULL);
+}
+
 static void
 on_checked(GObject *source, GAsyncResult *result, gpointer data)
 {
@@ -1171,7 +1190,8 @@ on_checked(GObject *source, GAsyncResult *result, gpointer data)
     if (self->checks_pending)
       self->checks_pending--;
     item_set_busy(item, FALSE);
-    item_set_status(item, inbox ? inbox_status_text(inbox) : _("Couldn't check"));
+    g_autofree gchar *status = inbox ? inbox_status_with_skipped(self, inbox) : NULL;
+    item_set_status(item, status ? status : _("Couldn't check"));
     if (!self->checks_pending) {
       update_check_row(self, TRUE);
       gtk_accessible_announce(GTK_ACCESSIBLE(self), _("Check finished"),

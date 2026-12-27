@@ -1,5 +1,7 @@
 #include "gh-net-session.h"
 
+#include <glib/gi18n.h>
+
 #include <string.h>
 #include <sys/random.h>
 
@@ -51,32 +53,55 @@ gh_net_host_is_loopback(const gchar *host)
   return address && g_inet_address_get_is_loopback(address);
 }
 
-gboolean
-gh_net_relay_url_allowed(GhNetMode mode, const gchar *url, GError **error)
+static const gchar *
+relay_url_refusal(GhNetMode mode, const gchar *url, GIOErrorEnum *code)
 {
   g_autoptr(GUri) uri = url ? g_uri_parse(url, G_URI_FLAGS_NONE, NULL) : NULL;
   const gchar *scheme = uri ? g_uri_get_scheme(uri) : NULL;
   const gchar *host = uri ? g_uri_get_host(uri) : NULL;
   if (!host || !*host ||
       (g_strcmp0(scheme, "ws") != 0 && g_strcmp0(scheme, "wss") != 0)) {
-    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
-                        "Not a relay address");
-    return FALSE;
+    *code = G_IO_ERROR_INVALID_ARGUMENT;
+    return _("Not a relay address");
   }
   gboolean onion = gh_net_host_is_onion(host);
   if (onion && mode != GH_NET_MODE_TOR) {
     /* Never resolved or dialled directly: that would ask the local DNS. */
-    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
-                        ".onion relays can only be reached through Tor");
-    return FALSE;
+    *code = G_IO_ERROR_PERMISSION_DENIED;
+    return _("Relay skipped: .onion relays can only be reached through Tor");
   }
   if (g_str_equal(scheme, "ws") && !gh_net_host_is_loopback(host) && !onion) {
-    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
-                        "Insecure relay skipped: ws:// is only used for this computer "
-                        "and .onion relays");
-    return FALSE;
+    *code = G_IO_ERROR_PERMISSION_DENIED;
+    return _("Insecure relay skipped: ws:// is only used for this computer and .onion relays");
   }
-  return TRUE;
+  return NULL;
+}
+
+const gchar *
+gh_net_relay_skip_reason(GhNetMode mode, const gchar *url)
+{
+  GIOErrorEnum code;
+  return relay_url_refusal(mode, url, &code);
+}
+
+gboolean
+gh_net_relay_url_allowed(GhNetMode mode, const gchar *url, GError **error)
+{
+  GIOErrorEnum code = G_IO_ERROR_INVALID_ARGUMENT;
+  const gchar *reason = relay_url_refusal(mode, url, &code);
+  if (reason)
+    g_set_error_literal(error, G_IO_ERROR, code, reason);
+  return reason == NULL;
+}
+
+GhNetMode
+gh_net_relay_list_mode(GSettings *settings)
+{
+  g_autoptr(GhNetSession) session = gh_net_session_dup_default();
+  if (session)
+    return gh_net_session_get_mode(session);
+  g_autofree gchar *mode = settings ? g_settings_get_string(settings, "network-mode") : NULL;
+  return gh_net_mode_from_string(mode);
 }
 
 static guint8 salt[32];

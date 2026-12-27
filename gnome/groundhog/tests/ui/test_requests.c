@@ -1362,18 +1362,22 @@ test_gui_new_message_consent(void)
     g_assert_true(req_asks(req, bob->pk) || req_asks(req, carol->pk));
   }
   g_autofree gchar *bob_inbox = inbox_list(bob, T0 - 10, R1);
+  g_autofree gchar *carol_inbox = inbox_list(carol, T0 - 10, "ws://insecure.test.invalid");
   for (guint i = reqs; i < f.rec.reqs->len; i++) {
     Req *req = g_ptr_array_index(f.rec.reqs, i);
     req->answered = TRUE;
     if (req_asks(req, bob->pk))
       gh_relay_scope_event(req->scope, req->url, bob_inbox);
+    else if (req_asks(req, carol->pk))
+      gh_relay_scope_event(req->scope, req->url, carol_inbox);
     gh_relay_scope_eose(req->scope, req->url);
   }
   gh_test_spin_until(people_checked, dialog);
   g_assert_cmpstr(gh_new_message_item_get_status(person(dialog, bob->pk)), ==,
                   "Can receive private messages");
-  g_assert_cmpstr(gh_new_message_item_get_status(person(dialog, carol->pk)), ==,
-                  "Hasn't set up private messaging yet");
+  const gchar *carol_status = gh_new_message_item_get_status(person(dialog, carol->pk));
+  g_assert_true(g_str_has_prefix(carol_status, "No message relays can be used"));
+  g_assert_nonnull(strstr(carol_status, "ws://insecure.test.invalid — Insecure relay skipped"));
 
   /* Start: the room opens (empty, accepted) and nothing was sent. */
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(dialog), "new-message.start", NULL));
