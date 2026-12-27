@@ -5,6 +5,7 @@
 #include "gh-relay-deny-policy.h"
 
 #include <gio/gio.h>
+#include <nostr-auth-session.h>
 #include <nostr-event.h>
 #include <string.h>
 
@@ -22,15 +23,14 @@ typedef struct {
   GhRelayPublishOutcome outcome;
   GSource *deadline;
   GhRelayAuthMode auth_mode;   /* caller's identity choice; NONE default */
-  /* NIP-42 state of this URL's connection. */
-  gchar *challenge;            /* latest challenge */
-  gchar *auth_challenge;       /* challenge an AUTH was attempted for */
-  GhRelayAuthAttempt *attempt; /* signing in flight */
-  gchar auth_event_id[65];     /* AUTH sent, its OK pending; "" otherwise */
+  /* NIP-42 of this URL's connection (nostrc-090as): libnostr's session holds
+   * the EVENT refused as auth-required, keyed by its id, until the AUTH ends. */
+  NostrAuthSession *session;
+  GhRelayAuthAttempt *attempt; /* the session's attempt being signed */
+  guint64 attempt_token;
+  gboolean resent;             /* the connection's one authenticated re-send was made:
+                                * a later auth-required is final, whatever the challenge */
   gchar *auth_refusal_detail;
-  gchar *auth_message;         /* the relay's auth-required OK message */
-  gboolean auth_needed;        /* the EVENT awaits an authenticated re-send */
-  gboolean resent;             /* the one re-send has been made */
   guint retries;               /* reopens made (gh_relay_publish_set_retries()) */
   GSource *retry;              /* backoff before the next reopen */
 } GhPublishEndpoint;
@@ -128,13 +128,15 @@ clear_retry(GhPublishEndpoint *endpoint)
   g_clear_pointer(&endpoint->retry, g_source_unref);
 }
 
+/* The connection is gone: its NIP-42 state, pending AUTH and held EVENT. */
 static void
 close_transport(GhRelayPublish *publish, GhPublishEndpoint *endpoint)
 {
   clear_deadline(endpoint);
   clear_retry(endpoint);
   g_clear_pointer(&endpoint->attempt, gh_relay_auth_attempt_drop);
-  endpoint->auth_event_id[0] = '\0';
+  nostr_auth_session_new_connection(endpoint->session);
+  endpoint->resent = FALSE;
   if (!endpoint->opened)
     return;
   gpointer handle = endpoint->handle;
@@ -150,9 +152,7 @@ endpoint_free(gpointer data)
   clear_deadline(endpoint);
   clear_retry(endpoint);
   g_clear_pointer(&endpoint->attempt, gh_relay_auth_attempt_drop);
-  g_free(endpoint->challenge);
-  g_free(endpoint->auth_challenge);
-  g_free(endpoint->auth_message);
+  nostr_auth_session_free(endpoint->session);
   g_free(endpoint->auth_refusal_detail);
   g_free(endpoint->url);
   g_free(endpoint);
@@ -355,7 +355,7 @@ gh_relay_publish_is_signing_in(const GhRelayPublish *publish, const gchar *url)
   GhPublishEndpoint *endpoint =
     publish && url ? g_hash_table_lookup(publish->by_url, url) : NULL;
   return endpoint && !publish->cancelled && endpoint->outcome == GH_RELAY_PUBLISH_PENDING &&
-         endpoint->attempt != NULL;
+         nostr_auth_session_get_state(endpoint->session) == NOSTR_RELAY_AUTH_STATE_SIGNING;
 }
 
 void
@@ -516,9 +516,17 @@ gh_relay_publish_add_url(GhRelayPublish *publish, const gchar *url,
                         "relay publish exceeds 16 URLs");
     return FALSE;
   }
+  NostrAuthSession *session = nostr_auth_session_new(url, NOSTR_RELAY_AUTH_ON_DEMAND,
+                                                     NOSTR_AUTH_SESSION_DEFAULT);
+  if (!session) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                        "could not allocate the relay's AUTH session");
+    return FALSE;
+  }
   GhPublishEndpoint *endpoint = g_new0(GhPublishEndpoint, 1);
   endpoint->publish = publish;
   endpoint->url = g_strdup(url);
+  endpoint->session = session;
   g_ptr_array_add(publish->endpoints, endpoint);
   g_hash_table_insert(publish->by_url, endpoint->url, endpoint);
   return TRUE;
@@ -589,12 +597,13 @@ auth_enabled(const GhRelayPublish *publish, const GhPublishEndpoint *endpoint)
 }
 
 /* The authenticated re-send will not happen: AUTH_REQUIRED, with the
- * relay's auth-required message and the local reason. */
+ * relay's held auth-required message and the reason the AUTH ended. */
 static void
-fail_auth(GhRelayPublish *publish, GhPublishEndpoint *endpoint, const gchar *why)
+fail_auth(GhRelayPublish *publish, GhPublishEndpoint *endpoint, const gchar *relay_message,
+          const gchar *why)
 {
-  const gchar *relay_message = endpoint->auth_message ? endpoint->auth_message
-                                                      : "auth-required:";
+  if (!relay_message)
+    relay_message = "auth-required:";
   g_autofree gchar *message = why ? g_strdup_printf("%s (AUTH not completed: %s)",
                                                     relay_message, why)
                                   : g_strdup(relay_message);
@@ -602,20 +611,55 @@ fail_auth(GhRelayPublish *publish, GhPublishEndpoint *endpoint, const gchar *why
                   GH_RELAY_OK_PREFIX_AUTH_REQUIRED, message);
 }
 
+/* The one re-send of the EVENT on the authenticated connection; its OK is
+ * the outcome. */
+static void
+resend_event(GhRelayPublish *publish, GhPublishEndpoint *endpoint)
+{
+  g_autoptr(GError) error = NULL;
+  if (!publish->auth_transport.resend(endpoint->handle, publish->transport_data, &error))
+    finish_endpoint(publish, endpoint,
+                    g_error_matches(error, GH_RELAY_DENY_ERROR, 1) ?
+                      GH_RELAY_PUBLISH_BLOCKED_BY_LOCAL_POLICY : GH_RELAY_PUBLISH_CONNECTION_FAILED,
+                    GH_RELAY_OK_PREFIX_NONE,
+                    error ? error->message : "EVENT re-send failed");
+}
+
+/* Acts on what the session resolved: the held EVENT is re-sent once after
+ * an accepted AUTH, or ends AUTH_REQUIRED. */
+static void
+drain_auth(GhRelayPublish *publish, GhPublishEndpoint *endpoint)
+{
+  gh_relay_publish_ref(publish); /* keeps the endpoint alive across callbacks */
+  NostrAuthResolution resolution;
+  while (!publish->cancelled && endpoint->outcome == GH_RELAY_PUBLISH_PENDING &&
+         nostr_auth_session_pop_resolution(endpoint->session, &resolution)) {
+    if (resolution.action == NOSTR_AUTH_HOLD_RETRY) {
+      endpoint->resent = TRUE;
+      resend_event(publish, endpoint);
+    } else
+      fail_auth(publish, endpoint, resolution.reason, resolution.detail);
+    nostr_auth_resolution_clear(&resolution);
+  }
+  gh_relay_publish_unref(publish);
+}
+
 static gboolean
 deadline_expired(gpointer data)
 {
   GhPublishEndpoint *endpoint = data;
+  GhRelayPublish *publish = endpoint->publish;
   GSource *source = g_steal_pointer(&endpoint->deadline);
-  if (endpoint->auth_needed) {
+  if (nostr_auth_session_is_held(endpoint->session, NULL)) {
     g_autofree gchar *why = g_strdup_printf("no AUTH completed within %u s",
-                                            endpoint->publish->deadline_seconds);
-    fail_auth(endpoint->publish, endpoint, why);
+                                            publish->deadline_seconds);
+    nostr_auth_session_fail(endpoint->session, why);
+    drain_auth(publish, endpoint);
   } else {
     g_autofree gchar *detail = g_strdup_printf(
       "no relay OK within %u s (failure bound; relay state unknown)",
-      endpoint->publish->deadline_seconds);
-    finish_endpoint(endpoint->publish, endpoint,
+      publish->deadline_seconds);
+    finish_endpoint(publish, endpoint,
                     GH_RELAY_PUBLISH_CONNECTION_FAILED, GH_RELAY_OK_PREFIX_NONE,
                     detail);
   }
@@ -634,8 +678,7 @@ arm_deadline(GhRelayPublish *publish, GhPublishEndpoint *endpoint)
 }
 
 static void
-on_auth_signed(gpointer owner, const gchar *signed_json, const gchar *event_id,
-               const GError *error)
+on_auth_signed(gpointer owner, const gchar *signed_json, const GError *error)
 {
   GhPublishEndpoint *endpoint = owner;
   GhRelayPublish *publish = endpoint->publish;
@@ -643,44 +686,56 @@ on_auth_signed(gpointer owner, const gchar *signed_json, const gchar *event_id,
   if (publish->cancelled || endpoint->outcome != GH_RELAY_PUBLISH_PENDING ||
       !endpoint->opened)
     return;
-  if (error) {
-    fail_auth(publish, endpoint, error->message);
+  /* The session verifies the signed event; only a verified one is sent. */
+  if (!nostr_auth_session_signed(endpoint->session, endpoint->attempt_token, signed_json,
+                                 error ? error->message : NULL, NULL)) {
+    drain_auth(publish, endpoint);
     return;
   }
   g_autoptr(GError) send_error = NULL;
-  g_strlcpy(endpoint->auth_event_id, event_id, sizeof endpoint->auth_event_id);
   if (!publish->auth_transport.send_auth(endpoint->handle, signed_json,
                                          publish->transport_data, &send_error)) {
-    if (g_error_matches(send_error, GH_RELAY_DENY_ERROR, 1))
+    if (g_error_matches(send_error, GH_RELAY_DENY_ERROR, 1)) {
       gh_relay_publish_blocked(publish, endpoint->url);
-    else
-      fail_auth(publish, endpoint, send_error ? send_error->message : "AUTH not sent");
+      return;
+    }
+    nostr_auth_session_fail(endpoint->session,
+                            send_error ? send_error->message : "AUTH not sent");
+    drain_auth(publish, endpoint);
     return;
   }
   /* The relay's turn again: its OK for the AUTH, then for the re-sent EVENT. */
   arm_deadline(publish, endpoint);
 }
 
-/* One AUTH per challenge, only after the relay refused the EVENT. */
+/* The identity this URL authenticates with, for its session: none, a fresh
+ * key (no expected pubkey), or the generation's account signer. */
 static void
-maybe_auth(GhRelayPublish *publish, GhPublishEndpoint *endpoint)
+sync_identity(GhRelayPublish *publish, GhPublishEndpoint *endpoint)
 {
-  if (!auth_enabled(publish, endpoint) || !endpoint->auth_needed ||
-      !endpoint->challenge || endpoint->attempt || endpoint->auth_event_id[0])
-    return;
-  if (g_strcmp0(endpoint->auth_challenge, endpoint->challenge) == 0) {
-    fail_auth(publish, endpoint, "AUTH already attempted for this challenge");
-    return;
-  }
-  g_free(endpoint->auth_challenge);
-  endpoint->auth_challenge = g_strdup(endpoint->challenge);
+  gboolean account = endpoint->auth_mode == GH_RELAY_AUTH_ACCOUNT;
+  nostr_auth_session_set_identity(endpoint->session, auth_enabled(publish, endpoint),
+                                  publish->generation,
+                                  account ? gh_relay_auth_signer_get_expected_pubkey(publish->signer)
+                                          : NULL);
+}
+
+/* Signs the session's @attempt with the URL's identity. */
+static void
+start_auth(GhRelayPublish *publish, GhPublishEndpoint *endpoint, guint64 attempt)
+{
+  g_autofree gchar *template_json = nostr_auth_session_attempt_template(endpoint->session, attempt);
   g_autoptr(GError) error = NULL;
-  endpoint->attempt = gh_relay_auth_attempt_start(endpoint->auth_mode, publish->signer,
-                                                  publish->generation, endpoint->url,
-                                                  endpoint->challenge, on_auth_signed,
-                                                  endpoint, &error);
+  g_clear_pointer(&endpoint->attempt, gh_relay_auth_attempt_drop);
+  endpoint->attempt_token = attempt;
+  if (template_json)
+    endpoint->attempt = gh_relay_auth_attempt_start(endpoint->auth_mode, publish->signer,
+                                                    publish->generation, template_json,
+                                                    on_auth_signed, endpoint, &error);
   if (!endpoint->attempt) {
-    fail_auth(publish, endpoint, error ? error->message : "AUTH not started");
+    nostr_auth_session_signed(endpoint->session, attempt, NULL,
+                              error ? error->message : "AUTH not started", NULL);
+    drain_auth(publish, endpoint);
     return;
   }
   /* The deadline bounds the relay, not the signer: an account AUTH may wait
@@ -714,15 +769,13 @@ static gboolean
 maybe_retry(GhRelayPublish *publish, GhPublishEndpoint *endpoint)
 {
   if (publish->cancelled || endpoint->retries >= publish->max_retries ||
-      endpoint->outcome != GH_RELAY_PUBLISH_PENDING || endpoint->auth_needed ||
-      endpoint->attempt)
+      endpoint->outcome != GH_RELAY_PUBLISH_PENDING ||
+      nostr_auth_session_is_held(endpoint->session, NULL) ||
+      nostr_auth_session_in_flight(endpoint->session))
     return FALSE;
   guint delay = publish->retry_base_ms << endpoint->retries;
   endpoint->retries++;
-  close_transport(publish, endpoint);
-  endpoint->resent = FALSE;
-  g_clear_pointer(&endpoint->challenge, g_free);
-  g_clear_pointer(&endpoint->auth_challenge, g_free);
+  close_transport(publish, endpoint); /* the reopen is a new NIP-42 session */
   endpoint->retry = g_timeout_source_new(delay);
   g_source_set_callback(endpoint->retry, retry_fire, endpoint, NULL);
   g_source_attach(endpoint->retry, publish->context);
@@ -756,6 +809,7 @@ open_endpoint(GhRelayPublish *publish, GhPublishEndpoint *endpoint)
   }
   endpoint->handle = handle;
   endpoint->opened = TRUE;
+  sync_identity(publish, endpoint);
   arm_deadline(publish, endpoint);
 }
 
@@ -807,40 +861,32 @@ gh_relay_publish_ok(GhRelayPublish *publish, const gchar *url,
   GhPublishEndpoint *endpoint = pending_endpoint(publish, url);
   if (!endpoint)
     return;
-  if (endpoint->auth_event_id[0] &&
-      g_strcmp0(event_id, endpoint->auth_event_id) == 0) {
-    endpoint->auth_event_id[0] = '\0';
-    if (!accepted) {
-      if (!gh_relay_auth_reason_is_prior_state(message))
-        endpoint->auth_refusal_detail = g_strdup(message);
-      fail_auth(publish, endpoint, message ? message : "relay refused AUTH");
-      return;
+  /* The OK for our own AUTH event: re-send once, or AUTH_REQUIRED. */
+  NostrAuthOkMatch auth = nostr_auth_session_ok(endpoint->session, 0, event_id, accepted, message);
+  if (auth == NOSTR_AUTH_OK_SUPERSEDED)
+    return; /* the late answer to our own dropped AUTH */
+  if (auth != NOSTR_AUTH_OK_NOT_OURS) {
+    if (auth == NOSTR_AUTH_OK_REJECTED && !gh_relay_auth_reason_is_prior_state(message)) {
+      g_free(endpoint->auth_refusal_detail);
+      endpoint->auth_refusal_detail = g_strdup(message);
     }
-    endpoint->auth_needed = FALSE;
-    endpoint->resent = TRUE;
-    g_autoptr(GError) error = NULL;
-    if (!publish->auth_transport.resend(endpoint->handle, publish->transport_data,
-                                        &error))
-      finish_endpoint(publish, endpoint,
-                      g_error_matches(error, GH_RELAY_DENY_ERROR, 1) ?
-                        GH_RELAY_PUBLISH_BLOCKED_BY_LOCAL_POLICY : GH_RELAY_PUBLISH_CONNECTION_FAILED,
-                      GH_RELAY_OK_PREFIX_NONE,
-                      error ? error->message : "EVENT re-send failed");
+    drain_auth(publish, endpoint);
     return;
   }
   if (g_strcmp0(event_id, publish->event_id) != 0)
     return;
   GhRelayOkPrefix prefix = gh_relay_ok_prefix_classify(message);
-  if (!accepted && prefix == GH_RELAY_OK_PREFIX_AUTH_REQUIRED &&
-      auth_enabled(publish, endpoint) && !endpoint->resent) {
-    /* Not terminal yet: authenticate and re-send once. */
-    if (!endpoint->auth_needed) {
-      endpoint->auth_needed = TRUE;
-      g_free(endpoint->auth_message);
-      endpoint->auth_message = g_strdup(message);
-      maybe_auth(publish, endpoint);
+  if (!accepted && prefix == GH_RELAY_OK_PREFIX_AUTH_REQUIRED && !endpoint->resent) {
+    /* Not terminal while the session holds it: authenticate, re-send once. */
+    guint64 attempt = 0;
+    if (nostr_auth_session_refused(endpoint->session, 0, publish->event_id, message,
+                                   &attempt) == NOSTR_AUTH_REFUSAL_HELD) {
+      if (attempt)
+        start_auth(publish, endpoint, attempt);
+      else
+        drain_auth(publish, endpoint);
+      return;
     }
-    return;
   }
   if (!accepted && prefix == GH_RELAY_OK_PREFIX_RATE_LIMITED &&
       maybe_retry(publish, endpoint))
@@ -888,7 +934,9 @@ gh_relay_publish_auth_challenge(GhRelayPublish *publish, const gchar *url,
   GhPublishEndpoint *endpoint = pending_endpoint(publish, url);
   if (!endpoint || !endpoint->opened || !challenge || !*challenge)
     return;
-  g_free(endpoint->challenge);
-  endpoint->challenge = g_strdup(challenge);
-  maybe_auth(publish, endpoint);
+  guint64 attempt = nostr_auth_session_challenge(endpoint->session, 0, challenge);
+  if (attempt)
+    start_auth(publish, endpoint, attempt);
+  else
+    drain_auth(publish, endpoint);
 }

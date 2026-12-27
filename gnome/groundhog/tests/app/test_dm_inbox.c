@@ -6,6 +6,7 @@
  * a mock signer on a private bus. Every relay frame is injected through the
  * scopes the inbox opened; nothing sleeps. */
 #include "gh-account-auth.h"
+#include "gh-test-auth-template.h"
 #include "gh-dm-inbox.h"
 #include "gh-inbox-status.h"
 #include "gh-status.h"
@@ -1794,11 +1795,9 @@ typedef struct {
 } AttemptResult;
 
 static void
-on_attempt(gpointer owner, const gchar *signed_json, const gchar *event_id,
-           const GError *error)
+on_attempt(gpointer owner, const gchar *signed_json, const GError *error)
 {
   AttemptResult *result = owner;
-  (void)event_id;
   result->done = TRUE;
   result->signed_json = g_strdup(signed_json);
   result->error = error ? g_error_copy(error) : NULL;
@@ -1844,9 +1843,11 @@ start_attempt(GhAccountAuth *auth, const gchar *url, const gchar *challenge,
               AttemptResult *result)
 {
   g_autoptr(GError) error = NULL;
+  g_autofree gchar *template_json = gh_test_auth_template(url, challenge,
+    gh_relay_auth_signer_get_expected_pubkey(gh_account_auth_get_signer(auth)));
   GhRelayAuthAttempt *attempt = gh_relay_auth_attempt_start(
     GH_RELAY_AUTH_ACCOUNT, gh_account_auth_get_signer(auth), gh_account_auth_get_generation(auth),
-    url, challenge, on_attempt, result, &error);
+    template_json, on_attempt, result, &error);
   g_assert_no_error(error);
   g_assert_nonnull(attempt);
   return attempt;
@@ -1930,8 +1931,9 @@ test_auth_one_prompt_per_relay(void)
   g_assert_null(d1.signed_json);
   g_assert_true(gh_relay_auth_signer_is_revoked(gh_account_auth_get_signer(auth)));
   g_autoptr(GError) error = NULL;
+  g_autofree gchar *late = gh_test_auth_template(INBOX_A, "late", NULL);
   g_assert_null(gh_relay_auth_attempt_start(GH_RELAY_AUTH_ACCOUNT,
-    gh_account_auth_get_signer(auth), gh_account_auth_get_generation(auth), INBOX_A, "late",
+    gh_account_auth_get_signer(auth), gh_account_auth_get_generation(auth), late,
     on_attempt, &d1, &error));
   g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
   f.signer.hold = FALSE;

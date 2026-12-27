@@ -333,6 +333,7 @@ auth_id_at(AuthFixture *fixture, guint index, const gchar *challenge)
                                             g_get_real_time() / G_USEC_PER_SEC,
                                             id, &error));
   g_assert_no_error(error);
+  assert_auth_from_session_template(g_ptr_array_index(fixture->sent_auth, index));
   return g_strdup(id);
 }
 
@@ -637,6 +638,54 @@ test_auth_dropped_while_signing(void)
     gh_relay_scope_unref(scope);
     auth_fixture_clear(&fixture);
   }
+}
+
+/* A new challenge while the AUTH is being signed: the attempt for the old
+ * challenge is dropped (its late signature is never sent) and the held REQ
+ * is answered with one AUTH for the new challenge, then re-issued once. */
+static void
+test_auth_rechallenge_while_signing(void)
+{
+  AuthFixture fixture;
+  GhRelayScope *scope = auth_scope_new(&fixture, FAKE_SIGN_HOLD, GH_RELAY_AUTH_ACCOUNT, TRUE);
+  gh_relay_scope_auth_challenge(scope, AUTH_URL, "challenge-1");
+  closed_auth_required(scope);
+  iterate_until(&fixture.signer.calls, 1);
+  gh_relay_scope_auth_challenge(scope, AUTH_URL, "challenge-2");
+  g_assert_true(fake_signer_release(&fixture.signer)); /* cancelled: never sent */
+  iterate_until(&fixture.signer.calls, 2);
+  g_assert_nonnull(strstr(fixture.signer.last_unsigned, "challenge-2"));
+  g_assert_cmpuint(fixture.sent_auth->len, ==, 0);
+  g_assert_false(fake_signer_release(&fixture.signer));
+  iterate_until(&fixture.sent_auth->len, 1);
+  g_autofree gchar *id = last_auth_id(&fixture, "challenge-2");
+  gh_relay_scope_notice(scope, AUTH_URL, GH_RELAY_NOTICE_OK, id, TRUE, "");
+  g_assert_cmpuint(fixture.resubscribes, ==, 1);
+  g_assert_cmpuint(fixture.base.closed_notices, ==, 0);
+  drain_pending();
+  g_assert_cmpuint(fixture.sent_auth->len, ==, 1);
+  gh_relay_scope_unref(scope);
+  auth_fixture_clear(&fixture);
+
+  /* Re-challenged after the AUTH was sent: the relay's late OK for the
+   * superseded AUTH is ours, so it is neither reported nor acted on. */
+  scope = auth_scope_new(&fixture, FAKE_SIGN_OK, GH_RELAY_AUTH_ACCOUNT, TRUE);
+  gh_relay_scope_auth_challenge(scope, AUTH_URL, "challenge-1");
+  closed_auth_required(scope);
+  iterate_until(&fixture.sent_auth->len, 1);
+  g_autofree gchar *superseded = last_auth_id(&fixture, "challenge-1");
+  gh_relay_scope_auth_challenge(scope, AUTH_URL, "challenge-2");
+  iterate_until(&fixture.sent_auth->len, 2);
+  g_autofree gchar *current = last_auth_id(&fixture, "challenge-2");
+  gh_relay_scope_notice(scope, AUTH_URL, GH_RELAY_NOTICE_OK, superseded, TRUE, "");
+  g_assert_cmpuint(fixture.base.ok, ==, 0);
+  g_assert_cmpuint(fixture.resubscribes, ==, 0);
+  gh_relay_scope_notice(scope, AUTH_URL, GH_RELAY_NOTICE_OK, current, TRUE, "");
+  g_assert_cmpuint(fixture.base.ok, ==, 0);
+  g_assert_cmpuint(fixture.resubscribes, ==, 1);
+  g_assert_cmpuint(fixture.base.closed_notices, ==, 0);
+  gh_relay_scope_unref(scope);
+  auth_fixture_clear(&fixture);
 }
 
 /* A signer of another generation is refused up front; one revoked with its
@@ -1079,6 +1128,8 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/relay/auth/identity-per-url", test_auth_identity_per_url);
   g_test_add_func("/groundhog/relay/auth/ephemeral-fresh-per-connection", test_auth_ephemeral_fresh_per_connection);
   g_test_add_func("/groundhog/relay/auth/dropped-while-signing", test_auth_dropped_while_signing);
+  g_test_add_func("/groundhog/relay/auth/rechallenge-while-signing",
+                  test_auth_rechallenge_while_signing);
   g_test_add_func("/groundhog/relay/auth/generation-bound", test_auth_generation_bound);
   g_test_add_func("/groundhog/relay/paging/failure-and-disconnect",
                   test_paging_failure_and_disconnect);
