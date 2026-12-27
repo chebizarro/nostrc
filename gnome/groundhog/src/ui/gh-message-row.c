@@ -1699,6 +1699,10 @@ build_menu(GhMessageRow *self, GMenuItem **clipboard_item)
       gh_conversation_view_can_delete_message(self->view, self->message, TRUE))
     append_targeted(remove, _("Delete for _Everyone…"), "conversation.delete-message",
                     g_variant_new("(sb)", rumor, TRUE));
+  if (rumor && self->view &&
+      gh_conversation_view_can_remove_group_message(self->view, self->message))
+    append_targeted(remove, _("_Remove Message…"), "conversation.remove-group-message",
+                    g_variant_new_string(rumor));
   append_section(menu, remove);
 #if GROUNDHOG_HAVE_SOCIAL_LISTS
   if (!gh_message_is_self(self->message)) {

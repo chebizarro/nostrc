@@ -932,7 +932,7 @@ struct _GhConversationView {
 enum { PROP_0, PROP_CONVERSATION, PROP_COMPACT, PROP_SETTINGS, PROP_RECIPIENT_WITHOUT_INBOX, N_PROPS };
 static GParamSpec *props[N_PROPS];
 
-enum { SIGNAL_GROUP_RETRY, SIGNAL_RETRY_REQUESTED, SIGNAL_UNLOCK_REQUESTED, SIGNAL_OPEN_URI, SIGNAL_OPEN_NOSTR_LINK, SIGNAL_COPY_TEXT,
+enum { SIGNAL_CAN_REMOVE_GROUP_MESSAGE, SIGNAL_REMOVE_GROUP_MESSAGE, SIGNAL_GROUP_RETRY, SIGNAL_RETRY_REQUESTED, SIGNAL_UNLOCK_REQUESTED, SIGNAL_OPEN_URI, SIGNAL_OPEN_NOSTR_LINK, SIGNAL_COPY_TEXT,
        SIGNAL_PREVIEW_CHANGED, SIGNAL_RENDER_CHANGED, SIGNAL_ACTIONS_CHANGED,
        SIGNAL_PUBLIC_REFERENCE_ACTION, N_SIGNALS };
 static guint signals[N_SIGNALS];
@@ -3193,6 +3193,26 @@ action_copy_text(GtkWidget *widget, const char *name, GVariant *parameter)
 /* ---- Delete for Me / Delete for Everyone (groundhog/bubble-menu) ------------------------ */
 
 gboolean
+gh_conversation_view_can_remove_group_message(GhConversationView *self, GhMessage *message)
+{
+  gboolean allowed = FALSE;
+  if (!self->read_only && self->conversation && message)
+    g_signal_emit(self, signals[SIGNAL_CAN_REMOVE_GROUP_MESSAGE], 0, message, &allowed);
+  return allowed;
+}
+
+static void
+action_remove_group_message(GtkWidget *widget, const gchar *name, GVariant *parameter)
+{
+  (void)name;
+  GhConversationView *self = GH_CONVERSATION_VIEW(widget);
+  GhMessage *message = self->conversation ? gh_conversation_lookup_message(
+    self->conversation, g_variant_get_string(parameter, NULL)) : NULL;
+  if (gh_conversation_view_can_remove_group_message(self, message))
+    g_signal_emit(self, signals[SIGNAL_REMOVE_GROUP_MESSAGE], 0, message);
+}
+
+gboolean
 gh_conversation_view_can_delete_message(GhConversationView *self, GhMessage *message,
                                         gboolean for_everyone)
 {
@@ -3826,6 +3846,11 @@ gh_conversation_view_class_init(GhConversationViewClass *klass)
     NULL, G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS);
   g_object_class_install_properties(object_class, N_PROPS, props);
 
+  signals[SIGNAL_CAN_REMOVE_GROUP_MESSAGE] = g_signal_new("can-remove-group-message",
+    G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, g_signal_accumulator_true_handled,
+    NULL, NULL, G_TYPE_BOOLEAN, 1, GH_TYPE_MESSAGE);
+  signals[SIGNAL_REMOVE_GROUP_MESSAGE] = g_signal_new("remove-group-message",
+    G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, GH_TYPE_MESSAGE);
   signals[SIGNAL_GROUP_RETRY] = g_signal_new("group-retry", G_TYPE_FROM_CLASS(klass),
     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
   signals[SIGNAL_RETRY_REQUESTED] = g_signal_new("retry-requested", G_TYPE_FROM_CLASS(klass),
@@ -3886,6 +3911,8 @@ gh_conversation_view_class_init(GhConversationViewClass *klass)
                                   action_copy_message);
   gtk_widget_class_install_action(widget_class, "conversation.copy-text", "s",
                                   action_copy_text);
+  gtk_widget_class_install_action(widget_class, "conversation.remove-group-message", "s",
+                                  action_remove_group_message);
   gtk_widget_class_install_action(widget_class, "conversation.delete-message", "(sb)",
                                   action_delete_message);
   gtk_widget_class_install_action(widget_class, "conversation.share-reference", "s",

@@ -1808,6 +1808,96 @@ test_gui_retry_join_banner(void)
   nip29_relay_clear(&relay);
 }
 
+typedef struct {
+  GhNip29Outbox *outbox;
+  GhNip29OpResult result;
+} RemovalWait;
+
+static gboolean
+removal_answered(gpointer data)
+{
+  RemovalWait *wait = data;
+  g_autoptr(GPtrArray) ops = gh_nip29_outbox_dup_ops(wait->outbox);
+  for (guint i = 0; i < ops->len; i++) {
+    GhNip29Op *op = g_ptr_array_index(ops, i);
+    if (gh_nip29_op_get_kind(op) == 9005 && gh_nip29_op_get_result(op) == wait->result)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static void
+test_gui_remove_message(void)
+{
+  Fixture f;
+  fixture_up(&f);
+  Nip29Relay relay;
+  nip29_relay_init(&relay);
+  Nip29TestGroup *club = nip29_add_group(&relay, "club", "Club");
+  nip29_set_member(&relay, club, hex_alice, "admin");
+  nip29_set_member(&relay, club, hex_bob, NULL);
+  gint64 now = nip29_past(&relay);
+  g_autofree gchar *first = g_strdup(nip29_event_id(post_at(&relay, KEY_BOB, "club", "first", now - 1)));
+  g_autofree gchar *second = g_strdup(nip29_event_id(post_at(&relay, KEY_BOB, "club", "second", now)));
+  g_autofree gchar *address = reference(&relay, "club", NULL);
+  g_autoptr(GhNip29Room) room = join_ref(&f, address, NULL);
+  wait_join(room, GH_NIP29_JOIN_MEMBER);
+  gh_test_spin_until(admins_known, room);
+  const gchar *room_id = gh_nip29_room_get_room_id(room);
+  wait_messages(f.model, room_id, 2);
+
+  GhWindow *window = GH_WINDOW(test_window());
+  GhGroupUiConfig config = { .conversations = f.model, .service = fixture_service,
+                             .service_data = &f };
+  gh_conversation_list_attach(window, f.model, NULL);
+  gh_group_ui_attach(window, &config);
+  GhConversation *conversation = gh_conversation_store_lookup(f.model, room_id);
+  g_assert_true(gh_window_open_item(window, conversation));
+  GhConversationView *view = GH_CONVERSATION_VIEW(gh_content_page_get_view(gh_window_get_content(window)));
+  GhMessage *message = gh_conversation_lookup_message(conversation, first);
+  g_assert_true(gh_conversation_view_can_remove_group_message(view, message));
+
+  /* Confirmation is required; a cancelled action never publishes. */
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(view), "conversation.remove-group-message", "s", first));
+  AdwApplicationWindow *app_window = ADW_APPLICATION_WINDOW(window);
+  AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_application_window_get_visible_dialog(app_window));
+  g_assert_cmpstr(adw_alert_dialog_get_heading(dialog), ==, "Remove Message?");
+  g_assert_nonnull(strstr(adw_alert_dialog_get_body(dialog), "The relay decides"));
+  ButtonWait cancel = { GTK_WIDGET(dialog), "_Cancel", NULL };
+  gh_test_spin_until(button_shown, &cancel);
+  g_signal_emit_by_name(cancel.button, "clicked");
+  drain();
+  g_assert_null(nip29_last_received(&relay, 9005));
+
+  /* A stale admin snapshot may still offer the action, but OK false must
+   * keep the message. Only the relay's acceptance removes it. */
+  g_hash_table_remove(club->admins, hex_alice);
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(view), "conversation.remove-group-message", "s", first));
+  dialog = ADW_ALERT_DIALOG(adw_application_window_get_visible_dialog(app_window));
+  ButtonWait remove = { GTK_WIDGET(dialog), "_Remove", NULL };
+  gh_test_spin_until(button_shown, &remove);
+  g_signal_emit_by_name(remove.button, "clicked");
+  RemovalWait wait = { gh_nip29_service_get_outbox(f.service), GH_NIP29_OP_REJECTED };
+  gh_test_spin_until(removal_answered, &wait);
+  g_assert_nonnull(gh_conversation_lookup_message(conversation, first));
+  drain();
+
+  g_hash_table_insert(club->admins, g_strdup(hex_alice), g_strdup("admin"));
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(view), "conversation.remove-group-message", "s", second));
+  dialog = ADW_ALERT_DIALOG(adw_application_window_get_visible_dialog(app_window));
+  remove = (ButtonWait){ GTK_WIDGET(dialog), "_Remove", NULL };
+  gh_test_spin_until(button_shown, &remove);
+  g_signal_emit_by_name(remove.button, "clicked");
+  wait.result = GH_NIP29_OP_ACCEPTED;
+  gh_test_spin_until(removal_answered, &wait);
+  g_assert_null(gh_conversation_lookup_message(conversation, second));
+  g_assert_cmpstr(nip29_tag_value(nip29_last_received(&relay, 9005), "e"), ==, second);
+  gtk_window_destroy(GTK_WINDOW(window));
+  drain();
+  fixture_down(&f);
+  nip29_relay_clear(&relay);
+}
+
 /* ---- Restore Groups (nostrc-90jof) --------------------------------------------------- */
 
 static void save_png_as(GtkWidget *window, const char *dir, const char *prefix,
@@ -2327,6 +2417,7 @@ main(int argc, char **argv)
     g_test_add_func("/groundhog/group-ui-gui/new-group", test_gui_new_group);
     g_test_add_func("/groundhog/group-ui-gui/window", test_gui_window);
     g_test_add_func("/groundhog/group-ui-gui/retry-join-banner", test_gui_retry_join_banner);
+    g_test_add_func("/groundhog/group-ui-gui/remove-message", test_gui_remove_message);
     g_test_add_func("/groundhog/group-ui-gui/restore", test_gui_restore);
     g_test_add_func("/groundhog/group-ui-gui/screenshots", test_gui_screenshots);
 #if GH_TEST_HAVE_NEW_MESSAGE

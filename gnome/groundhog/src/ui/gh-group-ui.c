@@ -86,6 +86,101 @@ shown_room(GhConversationView *view, GroupUi *ui)
   return gh_nip29_service_lookup_room(service, gh_conversation_get_room_id(conversation));
 }
 
+static GhGroupGate
+removal_gate(GhConversationView *view, GhMessage *message, GhWindow *window)
+{
+  GroupUi *ui = ui_of(window);
+  g_autoptr(GhNip29Room) room = shown_room(view, ui);
+  if (!room || g_strcmp0(gh_message_get_room_id(message), gh_nip29_room_get_room_id(room)) ||
+      g_strcmp0(gh_message_get_account(message), gh_nip29_service_get_account(current(ui))) ||
+      (gh_message_is_self(message) && gh_message_get_status(message) != GH_MESSAGE_STATUS_SENT))
+    return GH_GROUP_GATE_HIDDEN;
+  return gh_group_room_gate(room, NOSTR_PERMISSION_DELETE_EVENT);
+}
+
+static gboolean
+can_remove_group_message(GhConversationView *view, GhMessage *message, GhWindow *window)
+{
+  return removal_gate(view, message, window) != GH_GROUP_GATE_HIDDEN;
+}
+
+static void
+removal_toast(GhWindow *window, const gchar *text)
+{
+  AdwToast *toast = adw_toast_new(text);
+  adw_toast_set_use_markup(toast, FALSE);
+  adw_toast_overlay_add_toast(gh_window_get_toasts(window), toast);
+  gtk_accessible_announce(GTK_ACCESSIBLE(window), text, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+}
+
+static void
+on_removal_result(GhNip29Op *op, GParamSpec *pspec, GhWindow *window)
+{
+  (void)pspec;
+  GhNip29OpResult result = gh_nip29_op_get_result(op);
+  if (!gh_nip29_op_result_is_final(result))
+    return;
+  g_signal_handlers_disconnect_by_func(op, on_removal_result, window);
+  g_autofree gchar *reason = gh_group_relay_reason(gh_nip29_op_get_relay_message(op));
+  g_autofree gchar *text = NULL;
+  if (result == GH_NIP29_OP_ACCEPTED || result == GH_NIP29_OP_DUPLICATE)
+    text = g_strdup(_("The relay accepted the removal"));
+  else if (result == GH_NIP29_OP_REJECTED)
+    text = reason ? g_strdup_printf(_("The relay refused to remove the message: %s"), reason)
+                  : g_strdup(_("The relay refused to remove the message"));
+  else
+    text = reason ? g_strdup_printf(_("Removal request not sent: %s"), reason)
+                  : g_strdup(_("Removal request not sent"));
+  removal_toast(window, text);
+}
+
+static void
+on_confirm_removal(AdwAlertDialog *dialog, const gchar *response, GhWindow *window)
+{
+  if (!g_str_equal(response, "remove"))
+    return;
+  GroupUi *ui = ui_of(window);
+  GhContentPage *content = gh_window_get_content(window);
+  GtkWidget *widget = content ? gh_content_page_get_view(content) : NULL;
+  if (!GH_IS_CONVERSATION_VIEW(widget))
+    return;
+  GhConversationView *view = GH_CONVERSATION_VIEW(widget);
+  GhMessage *message = g_object_get_data(G_OBJECT(dialog), "message");
+  GhConversation *conversation = gh_conversation_view_get_conversation(view);
+  const gchar *event_id = gh_message_get_rumor_id(message);
+  if (!conversation || gh_conversation_lookup_message(conversation, event_id) != message ||
+      !gh_conversation_view_can_remove_group_message(view, message))
+    return;
+  g_autoptr(GhNip29Room) room = shown_room(view, ui);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNip29Op) op = gh_nip29_service_delete_event(current(ui), room, event_id, NULL, &error);
+  if (!op) {
+    removal_toast(window, _("Removal request not sent"));
+    return;
+  }
+  g_signal_connect_object(op, "notify::result", G_CALLBACK(on_removal_result), window, 0);
+  on_removal_result(op, NULL, window);
+}
+
+static void
+on_remove_group_message(GhConversationView *view, GhMessage *message, GhWindow *window)
+{
+  GhGroupGate gate = removal_gate(view, message, window);
+  if (gate == GH_GROUP_GATE_HIDDEN)
+    return;
+  const gchar *body = gate == GH_GROUP_GATE_RELAY_DECIDES
+    ? _("Ask the relay to remove this message from the group. The relay decides whether you’re allowed.")
+    : _("Ask the relay to remove this message from the group. Other people may already have seen it.");
+  AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(_("Remove Message?"), body));
+  adw_alert_dialog_add_responses(dialog, "cancel", _("_Cancel"), "remove", _("_Remove"), NULL);
+  adw_alert_dialog_set_response_appearance(dialog, "remove", ADW_RESPONSE_DESTRUCTIVE);
+  adw_alert_dialog_set_default_response(dialog, "cancel");
+  adw_alert_dialog_set_close_response(dialog, "cancel");
+  g_object_set_data_full(G_OBJECT(dialog), "message", g_object_ref(message), g_object_unref);
+  g_signal_connect_object(dialog, "response", G_CALLBACK(on_confirm_removal), window, 0);
+  adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(view));
+}
+
 static void
 sync_group_banner(GhWindow *window)
 {
@@ -655,6 +750,10 @@ gh_group_ui_attach(GhWindow *window, const GhGroupUiConfig *config)
                             window, G_CONNECT_SWAPPED);
     g_signal_connect_object(view, "notify::conversation", G_CALLBACK(sync_group_banner),
                             window, G_CONNECT_SWAPPED);
+    g_signal_connect_object(view, "can-remove-group-message", G_CALLBACK(can_remove_group_message),
+                            window, 0);
+    g_signal_connect_object(view, "remove-group-message", G_CALLBACK(on_remove_group_message),
+                            window, 0);
     g_signal_connect_object(view, "group-retry", G_CALLBACK(on_group_retry), window, 0);
     g_signal_connect_object(view, "open-nostr-link", G_CALLBACK(on_open_nostr_link), window, 0);
   }
