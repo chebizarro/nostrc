@@ -428,9 +428,14 @@ gboolean gh_store_get_draft(GhStore *store, gint64 conversation_id,
  * older messages cannot resurrect it; a newer message starts it fresh. The
  * row stays as that tombstone and keeps request_state (blocks survive),
  * muted_until and disappearing_s. Seen keys are kept. The WAL is truncated
- * afterwards. Backend state (nip29_groups, mls_groups) is the caller's. */
+ * afterwards. Backend group state is left alone. */
 gboolean gh_store_forget_conversation(GhStore *store, gint64 conversation_id,
                                       GError **error);
+
+/* Explicitly forget an MLS group as well as its conversation history.
+ * The caller must stop group ingress and fence pending projections first.
+ * Neither history clear nor ordinary leave invokes this operation. */
+gboolean gh_store_forget_mls_group(GhStore *store, gint64 conversation_id, GError **error);
 
 /* Local MLS history. Rows never count as messages or unread items. */
 gboolean gh_store_mls_record_departure(GhStore *store, const gchar *group_id,

@@ -3114,6 +3114,175 @@ test_no_plaintext_on_disk(void)
   test_account_clear(&account);
 }
 
+static void
+assert_purge_canary(GhStore *store, const gchar *canary)
+{
+  g_autofree gchar *wal = g_strconcat(gh_store_get_path(store), "-wal", NULL);
+  g_autoptr(GBytes) db_bytes = file_bytes(gh_store_get_path(store));
+  g_autoptr(GBytes) wal_bytes = file_bytes(wal);
+  g_assert_nonnull(db_bytes);
+  g_assert_false(bytes_contain(db_bytes, canary, strlen(canary)));
+  /* The store is still open: prove a truncating checkpoint, not just that
+   * SQLCipher made the old WAL pages unreadable to a plaintext scan. */
+  g_assert_nonnull(wal_bytes);
+  g_assert_cmpuint(g_bytes_get_size(wal_bytes), ==, 0);
+}
+
+static void
+test_purge_legacy_mls_content(void)
+{
+  TestAccount account;
+  test_account_init(&account, ACCOUNT_A);
+  GhClock *clock = gh_clock_new_fake(T0 * G_USEC_PER_SEC);
+  GhStore *store = store_open(&account, clock);
+  MarmotStorage *storage = storage_new(store);
+  MarmotGroupId gid = gid_of("retention-fixture");
+  gchar group_hex[513];
+  sodium_bin2hex(group_hex, sizeof group_hex, gid.data, gid.len);
+  const gchar *canary = "GROUNDHOG-MLS-RETENTION-CANARY";
+  const gchar *rumor_id = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+  g_autofree gchar *sender = g_strnfill(64, 'b');
+  GhStoreMessage projected = {
+    .backend = GH_STORE_BACKEND_MLS, .backend_key = group_hex, .backend_msg_id = rumor_id,
+    .sender_pubkey = sender, .kind = 9, .created_at = T0,
+    .body = canary, .raw_json = "{}", .expires_at = T0 + 1,
+    .request_state = GH_STORE_REQUEST_ACCEPTED,
+  };
+  GhStoreAdmitResult admitted;
+  g_autoptr(GError) admit_error = NULL;
+  gboolean admitted_ok = gh_store_admit(store, &projected, &admitted, NULL, &admit_error);
+  g_assert_no_error(admit_error);
+  g_assert_true(admitted_ok);
+  g_assert_cmpint(admitted, ==, GH_STORE_ADMIT_STORED);
+
+  for (guint i = 1; i <= 4; i++) {
+    /* The third row is newer than the cutoff even with an older sender
+     * date. The fourth has no processing date (fall back to creation). */
+    MarmotMessage *m = message_at(&gid, i, i >= 2 ? T0 - 100 : T0,
+                                   i == 4 ? 0 : i == 2 ? T0 - 100 : T0);
+    assert_marmot_ok(storage->save_message(storage->ctx, m));
+    assert_marmot_ok(storage->save_processed_message(storage->ctx, m->wrapper_event_id,
+      m->id, T0, 2, &gid, 1, NULL));
+    marmot_message_free(m);
+  }
+  /* Simulate rows persisted before the adapter stopped storing plaintext. */
+  gchar *legacy = sqlite3_mprintf(
+    "UPDATE mls_messages SET content=CASE WHEN substr(hex(id),1,2)='01' "
+    "THEN json_object('id','%q','content','%q') ELSE '%q' END, "
+    "event_json='%q', tags_json='%q'", rumor_id, canary, canary, canary, canary);
+  g_assert_true(gh_store_exec(store, legacy, NULL));
+  sqlite3_free(legacy);
+
+  gh_clock_fake_advance(clock, G_USEC_PER_SEC);
+  GhStorePurgeStats stats;
+  g_assert_true(gh_store_purge(store, T0 - 10, &stats, NULL));
+  g_assert_cmpuint(stats.n_expired, ==, 1);
+  g_assert_true(stats.checkpointed);
+  g_assert_cmpint(sql_int(store, "SELECT count(*) FROM mls_messages WHERE "
+    "tags_json IS NOT NULL OR event_json IS NOT NULL"), ==, 1);
+  g_autofree gchar *kept = sql_text(store, "SELECT content FROM mls_messages WHERE "
+    "substr(hex(id),1,2)='01'");
+  g_assert_cmpstr(kept, ==, rumor_id);
+  g_autofree gchar *untouched = sql_text(store, "SELECT content FROM mls_messages WHERE "
+    "substr(hex(id),1,2)='03'");
+  g_assert_cmpstr(untouched, ==, canary);
+  g_assert_cmpint(sql_int(store, "SELECT count(*) FROM mls_processed_messages"), ==, 4);
+  assert_purge_canary(store, canary);
+  marmot_group_id_free(&gid);
+  marmot_storage_free(storage);
+  gh_store_close(store);
+  gh_clock_unref(clock);
+  test_account_clear(&account);
+}
+
+static void
+test_forget_mls_group(void)
+{
+  TestAccount account;
+  test_account_init(&account, ACCOUNT_A);
+  GhStore *store = store_open(&account, NULL);
+  MarmotStorage *storage = storage_new(store);
+  const gchar *canary = "GROUNDHOG-MLS-FORGET-CANARY";
+  MarmotGroupId gid = gid_of(canary);
+  gchar group_hex[513];
+  sodium_bin2hex(group_hex, sizeof group_hex, gid.data, gid.len);
+  MarmotGroup *group = full_group(&gid, canary);
+  group->state = MARMOT_GROUP_STATE_INACTIVE;
+  assert_marmot_ok(storage->save_group(storage->ctx, group));
+
+  gint64 room = 0;
+  g_assert_true(gh_store_ensure_conversation(store, GH_STORE_BACKEND_MLS, group_hex,
+    GH_STORE_REQUEST_ACCEPTED, &room, NULL));
+  const char *relays[] = { canary };
+  assert_marmot_ok(storage->replace_group_relays(storage->ctx, &gid, relays, 1));
+  uint8_t secret[32];
+  randombytes_buf(secret, sizeof secret);
+  assert_marmot_ok(storage->save_exporter_secret(storage->ctx, &gid, 2, secret));
+  assert_marmot_ok(storage->mls_store(storage->ctx, "mls_group", gid.data, gid.len, secret, 32));
+  /* Unrelated account KeyPackage state survives even if its key bytes
+   * happen to match the group id. */
+  assert_marmot_ok(storage->mls_store(storage->ctx, "kp_priv", gid.data, gid.len, secret, 32));
+  uint8_t alias[32];
+  memset(alias, 0xcc, sizeof alias);
+  assert_marmot_ok(storage->mls_store(storage->ctx, "nostr_group_id_alias",
+    alias, sizeof alias, gid.data, gid.len));
+  assert_marmot_ok(storage->mls_store(storage->ctx, "group_event_created_at",
+    alias, sizeof alias, secret, 16));
+
+  assert_marmot_ok(storage->create_snapshot(storage->ctx, &gid, canary));
+  MarmotMessage *m = message_at(&gid, 42, T0, T0);
+  assert_marmot_ok(storage->save_message(storage->ctx, m));
+  assert_marmot_ok(storage->save_processed_message(storage->ctx, m->wrapper_event_id,
+    m->id, T0, 2, &gid, 1, NULL));
+  marmot_message_free(m);
+
+  MarmotWelcome *w = make_test_welcome(&gid, 1);
+  free(w->event_json);
+  w->event_json = strdup(canary);
+  assert_marmot_ok(storage->save_welcome(storage->ctx, w));
+  assert_marmot_ok(storage->save_processed_welcome(storage->ctx, w->wrapper_event_id,
+    w->id, T0, 1, NULL));
+  marmot_welcome_free(w);
+  /* The join can lack a decoded MLS id; its old routing id still identifies it. */
+  w = make_test_welcome(&gid, 2);
+  marmot_group_id_free(&w->mls_group_id);
+  w->mls_group_id = (MarmotGroupId){0};
+  assert_marmot_ok(storage->save_welcome(storage->ctx, w));
+  marmot_welcome_free(w);
+  g_assert_true(gh_store_exec(store, "INSERT INTO mls_groups(conversation_id, mls_group_id, state) "
+    "SELECT id, (SELECT mls_group_id FROM mls_group_info), 1 FROM conversations", NULL));
+  g_assert_true(gh_store_exec(store, "INSERT INTO mls_departures SELECT id, 2, backend_key, 1 "
+    "FROM conversations", NULL));
+
+  g_assert_true(gh_store_exec(store, "CREATE TRIGGER fail_mls_forget BEFORE DELETE ON mls_messages "
+    "BEGIN SELECT RAISE(ABORT,'test rollback'); END", NULL));
+  g_autoptr(GError) error = NULL;
+  g_assert_false(gh_store_forget_mls_group(store, room, &error));
+  g_assert_nonnull(error);
+  g_clear_error(&error);
+  g_assert_cmpint(sql_int(store, "SELECT count(*) FROM mls_welcomes"), ==, 2);
+  g_assert_cmpint(sql_int(store, "SELECT count(*) FROM mls_processed_messages"), ==, 1);
+  g_assert_true(gh_store_exec(store, "DROP TRIGGER fail_mls_forget", NULL));
+  g_assert_true(gh_store_forget_mls_group(store, room, &error));
+  g_assert_no_error(error);
+
+  const gchar *tables[] = { "mls_groups", "mls_group_info", "mls_group_relays",
+    "mls_messages", "mls_processed_messages", "mls_welcomes", "mls_processed_welcomes",
+    "mls_exporter_secrets", "mls_snapshots", "mls_snapshot_rows", "mls_departures" };
+  for (guint i = 0; i < G_N_ELEMENTS(tables); i++) {
+    g_autofree gchar *sql = g_strdup_printf("SELECT count(*) FROM %s", tables[i]);
+    g_assert_cmpint(sql_int(store, sql), ==, 0);
+  }
+  g_assert_cmpint(sql_int(store, "SELECT count(*) FROM mls_kv"), ==, 1);
+  g_assert_cmpint(sql_int(store, "SELECT count(*) FROM mls_kv WHERE label='kp_priv'"), ==, 1);
+  assert_purge_canary(store, canary);
+  marmot_group_free(group);
+  marmot_group_id_free(&gid);
+  marmot_storage_free(storage);
+  gh_store_close(store);
+  test_account_clear(&account);
+}
+
 /* ==== nostrc-qp24.7: the durable MLS Commit lifecycle ===================================== */
 
 /* ---- Stored state, read the way libmarmot writes it -------------------------------------- */
@@ -4536,6 +4705,8 @@ main(int argc, char **argv)
   g_test_add_func("/store-marmot/t-mls/crash-atomicity", test_tmls_crash_atomicity);
   g_test_add_func("/store-marmot/e2e/persistence", test_e2e_persistence);
   g_test_add_func("/store-marmot/privacy/no-plaintext-on-disk", test_no_plaintext_on_disk);
+  g_test_add_func("/store-marmot/privacy/purge-legacy-content", test_purge_legacy_mls_content);
+  g_test_add_func("/store-marmot/privacy/forget-group", test_forget_mls_group);
   g_test_add_func("/store-marmot/lifecycle/crash-every-write", test_lifecycle_crash_every_write);
   g_test_add_func("/store-marmot/lifecycle/send-crash-never-reuses-a-generation",
                   test_send_crash_never_reuses_a_generation);

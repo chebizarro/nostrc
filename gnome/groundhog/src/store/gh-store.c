@@ -4,6 +4,7 @@
 
 #include "gh-store.h"
 #include "gh-store-drafts.h"
+#include "gh-store-mls-identity.h"
 #include "gh-profile-guard.h"
 
 #include <dirent.h>
@@ -4924,6 +4925,37 @@ purge_read_state(GhStore *store, gint64 now, gint64 cutoff, GError **error)
            now, cutoff, error);
 }
 
+/* Current GhStoreMarmot stores only the inner id in content. A store
+ * written by an older build can still have the decrypted rumor there and
+ * copies in the JSON columns. Strip those copies without losing the outer
+ * event receipt or the inner id used to withdraw a message on branch loss. */
+#define MLS_INNER_ID "CASE WHEN length(x.content)=64 AND x.content NOT GLOB '*[^0-9a-f]*' " \
+  "THEN x.content WHEN json_valid(x.content) THEN json_extract(x.content,'$.id') END"
+#define MLS_RECEIPT_ID "length(" MLS_INNER_ID ")=64 AND (" MLS_INNER_ID ") NOT GLOB '*[^0-9a-f]*'"
+
+static gboolean
+purge_mls_content(GhStore *store, gint64 now, gint64 cutoff, GError **error)
+{
+  const char *sql =
+    "UPDATE mls_messages AS x SET "
+    "content=CASE WHEN " MLS_RECEIPT_ID " THEN " MLS_INNER_ID " END, "
+    "tags_json=NULL, event_json=NULL "
+    "WHERE (x.tags_json IS NOT NULL OR x.event_json IS NOT NULL OR "
+    "(x.content IS NOT NULL AND (length(x.content)<>64 OR x.content GLOB '*[^0-9a-f]*'))) "
+    "AND ((?2 > 0 AND coalesce(nullif(x.processed_at,0),x.created_at) < ?2) OR "
+    "EXISTS (SELECT 1 FROM conversations c JOIN messages m ON m.conversation_id=c.id "
+    "WHERE c.backend=3 AND c.backend_key=lower(hex(x.mls_group_id)) "
+    "AND (m.backend_msg_id=(" MLS_INNER_ID ") OR m.raw_json=x.content) "
+    "AND " PURGE_DOOMED("m") ") OR "
+    "EXISTS (SELECT 1 FROM agent_activity_events a WHERE a.backend=3 "
+    "AND a.room_key=lower(hex(x.mls_group_id)) AND a.event_id=(" MLS_INNER_ID ") "
+    "AND " PURGE_DOOMED("a") "))";
+  return purge_exec(store, sql, now, cutoff, error);
+}
+
+#undef MLS_RECEIPT_ID
+#undef MLS_INNER_ID
+
 gboolean
 gh_store_purge(GhStore *store, gint64 retention_cutoff, GhStorePurgeStats *out_stats,
                GError **error)
@@ -4961,6 +4993,10 @@ gh_store_purge_full(GhStore *store, gint64 retention_cutoff, GPtrArray **out_pur
       !store_delete_count(store, "DELETE FROM buzz_event_tombstones WHERE pending_received_at<=?1",
                           buzz_cutoff, &expired_tombstones, error))
     goto fail;
+  /* Match expiry before deleting its display or activity row. */
+  if (!purge_mls_content(store, now, retention_cutoff, error))
+    goto fail;
+  gboolean mls_content_removed = sqlite3_changes(store->db) > 0;
   guint activity_expired = 0, activity_retention = 0;
   if (!store_delete_count(store, "DELETE FROM agent_activity_events WHERE expires_at <= ?1",
                           now, &activity_expired, error) ||
@@ -4968,7 +5004,8 @@ gh_store_purge_full(GhStore *store, gint64 retention_cutoff, GPtrArray **out_pur
        !store_delete_count(store, "DELETE FROM agent_activity_events WHERE received_at < ?1",
                            retention_cutoff, &activity_retention, error)))
     goto fail;
-  gboolean removed_content = expired_edits || expired_tombstones || activity_expired || activity_retention;
+  gboolean removed_content = mls_content_removed || expired_edits || expired_tombstones ||
+                             activity_expired || activity_retention;
   /* Preserve event IDs and target outcomes. Age all legs from the newest
    * attempt on the settled entry, not from each leg independently. */
   prune_wraps = g_strdup_printf(
@@ -5029,8 +5066,11 @@ gh_store_purge_full(GhStore *store, gint64 retention_cutoff, GPtrArray **out_pur
   /* Expired content must leave the WAL too, at most once a minute; inside a
    * caller's transaction that has to wait for its commit. */
   removed_content = removed_content || stats.n_expired || stats.n_retention;
-  if (removed_content && store->depth > 0 && !store->ephemeral)
+  if (removed_content && store->depth > 0 && !store->ephemeral) {
     stats.checkpoint_deferred = TRUE;
+    if (store->worker_connection)
+      store->worker_checkpoint = TRUE;
+  }
   if (removed_content && store->depth == 0 && !store->ephemeral) {
     const gint64 mono = gh_clock_get_monotonic_time(store->clock);
     if (store->checkpointed_once &&
@@ -5076,25 +5116,111 @@ fail:
   return FALSE;
 }
 
-gboolean
-gh_store_forget_conversation(GhStore *store, gint64 conversation_id, GError **error)
+/* Run inside Forget's transaction, before dropping group info or routing
+ * aliases needed to identify Welcome records and route-keyed metadata. */
+static gboolean
+forget_mls_group(GhStore *store, const gchar *hex_id, GError **error)
+{
+  guint8 gid[256];
+  g_autofree gchar *digest = NULL, *members = NULL, *refused = NULL, *routing = NULL;
+  gsize len = hex_id ? strlen(hex_id) : 0;
+  if (!len || len % 2 || len / 2 > sizeof gid)
+    goto invalid;
+  for (gsize i = 0; i < len; i += 2) {
+    int high = g_ascii_xdigit_value(hex_id[i]), low = g_ascii_xdigit_value(hex_id[i + 1]);
+    if (high < 0 || low < 0)
+      goto invalid;
+    gid[i / 2] = (guint8)((high << 4) | low);
+  }
+
+#define FORGET_MLS_ROUTES "SELECT nostr_group_id FROM mls_group_info WHERE mls_group_id=?1 " \
+  "UNION SELECT key FROM mls_kv WHERE label='nostr_group_id_alias' AND value=?1 " \
+  "UNION SELECT c1 FROM mls_snapshot_rows WHERE group_id=?1 AND tbl=1"
+#define FORGET_MLS_WELCOME "mls_group_id=?1 OR (mls_group_id IS NULL " \
+  "AND nostr_group_id IN (" FORGET_MLS_ROUTES "))"
+  static const gchar *const deletes[] = {
+    "DELETE FROM mls_processed_welcomes WHERE wrapper_event_id IN "
+      "(SELECT wrapper_event_id FROM mls_welcomes WHERE " FORGET_MLS_WELCOME ") "
+      "OR welcome_event_id IN (SELECT id FROM mls_welcomes WHERE " FORGET_MLS_WELCOME ")",
+    "DELETE FROM mls_welcomes WHERE " FORGET_MLS_WELCOME,
+    "DELETE FROM mls_kv WHERE label='group_event_created_at' AND key IN (" FORGET_MLS_ROUTES ")",
+    "DELETE FROM mls_kv WHERE label='nostr_group_id_alias' AND value=?1",
+    "DELETE FROM mls_kv WHERE key=?1 AND (label='mls_group' OR label GLOB 'mls_group_*' "
+      "OR label IN ('nostr_group_id_history','welcome_signer','mls_send_hwm'))",
+    "DELETE FROM mls_processed_messages WHERE mls_group_id=?1 OR wrapper_event_id IN "
+      "(SELECT wrapper_event_id FROM mls_messages WHERE mls_group_id=?1)",
+    "DELETE FROM mls_messages WHERE mls_group_id=?1",
+    "DELETE FROM mls_exporter_secrets WHERE mls_group_id=?1",
+    "DELETE FROM mls_group_relays WHERE mls_group_id=?1",
+    "DELETE FROM mls_snapshots WHERE group_id=?1", /* cascades to snapshot rows */
+    "DELETE FROM mls_group_info WHERE mls_group_id=?1",
+    "DELETE FROM mls_groups WHERE mls_group_id=?1",
+  };
+#undef FORGET_MLS_WELCOME
+#undef FORGET_MLS_ROUTES
+
+  for (guint i = 0; i < G_N_ELEMENTS(deletes); i++) {
+    sqlite3_stmt *stmt = store_prepare(store, deletes[i], error);
+    if (!stmt)
+      return FALSE;
+    int rc = sqlite3_bind_blob(stmt, 1, gid, (int)(len / 2), SQLITE_STATIC);
+    if (rc != SQLITE_OK)
+      gh_store_set_sqlite_error(store, rc, "Binding an encrypted group id", error);
+    gboolean ok = rc == SQLITE_OK && store_step_done(store, stmt, "Forgetting an encrypted group", error);
+    sqlite3_finalize(stmt);
+    if (!ok)
+      return FALSE;
+  }
+
+  digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, hex_id, -1);
+  members = g_strconcat(GH_STORE_MLS_MEMBER_PREFIX, digest, "/*", NULL);
+  refused = g_strconcat(GH_STORE_MLS_REFUSED_PREFIX, digest, NULL);
+  routing = g_strconcat(GH_STORE_MLS_ROUTING_PREFIX, digest, NULL);
+  sqlite3_stmt *stmt = store_prepare(store,
+    "DELETE FROM meta WHERE key GLOB ?1 OR key IN (?2,?3)", error);
+  if (!stmt)
+    return FALSE;
+  BIND(bind_text(stmt, 1, members));
+  BIND(bind_text(stmt, 2, refused));
+  BIND(bind_text(stmt, 3, routing));
+  gboolean ok = store_step_done(store, stmt, "Forgetting encrypted group metadata", error);
+  sqlite3_finalize(stmt);
+  return ok;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+invalid:
+  g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_INVALID, "Invalid encrypted group id");
+  return FALSE;
+}
+
+static gboolean
+forget_conversation(GhStore *store, gint64 conversation_id, gboolean erase_group, GError **error)
 {
   g_return_val_if_fail(store != NULL, FALSE);
   sqlite3_stmt *stmt = NULL;
   gboolean has_row = FALSE;
+  g_autofree gchar *group_id = NULL;
   const gint64 now = gh_clock_get_unix(store->clock);
 
   if (!store_begin(store, "forget", error))
     return FALSE;
-  stmt = store_prepare(store, "SELECT 1 FROM conversations WHERE id = ?1", error);
+  stmt = store_prepare(store, "SELECT backend,backend_key FROM conversations WHERE id = ?1", error);
   if (!stmt)
     goto fail;
   BIND(sqlite3_bind_int64(stmt, 1, conversation_id));
   if (!store_step_row(store, stmt, &has_row, "Looking up a conversation", error))
     goto fail;
+  if (has_row && erase_group && sqlite3_column_int(stmt, 0) == GH_STORE_BACKEND_MLS)
+    group_id = g_strdup((const gchar *)sqlite3_column_text(stmt, 1));
   g_clear_pointer(&stmt, sqlite3_finalize);
   if (!has_row) {
     g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_NOT_FOUND, "No such conversation");
+    goto fail;
+  }
+  if (erase_group && !group_id) {
+    g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_INVALID,
+                        "Not an encrypted-group conversation");
     goto fail;
   }
   /* Unsettled sends are cancelled by deleting their rows (cascades to the
@@ -5103,6 +5229,8 @@ gh_store_forget_conversation(GhStore *store, gint64 conversation_id, GError **er
                      conversation_id, 0, error))
     goto fail;
   STORE_CUT("forget", "outbox");
+  if (group_id && !forget_mls_group(store, group_id, error))
+    goto fail;
   /* Its downloaded files' plaintext goes too (nostrc-5x5b). */
   if (!store_exec_id(store, MEDIA_FORGET("d.conversation_id = ?1", "k.conversation_id <> ?1"),
                      conversation_id, 0, error) ||
@@ -5145,6 +5273,8 @@ gh_store_forget_conversation(GhStore *store, gint64 conversation_id, GError **er
   if (!store_commit(store, error))
     return FALSE;
   /* The deleted content leaves the WAL now, not at the next purge. */
+  if (store->worker_connection)
+    store->worker_checkpoint = TRUE;
   if (store->depth == 0 && !store->ephemeral)
     (void) sqlite3_wal_checkpoint_v2(store->db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
   return TRUE;
@@ -5153,6 +5283,18 @@ fail:
   sqlite3_finalize(stmt);
   store_rollback(store);
   return FALSE;
+}
+
+gboolean
+gh_store_forget_conversation(GhStore *store, gint64 conversation_id, GError **error)
+{
+  return forget_conversation(store, conversation_id, FALSE, error);
+}
+
+gboolean
+gh_store_forget_mls_group(GhStore *store, gint64 conversation_id, GError **error)
+{
+  return forget_conversation(store, conversation_id, TRUE, error);
 }
 
 /* ---- Delete one message (Delete for Me, groundhog/bubble-menu) ---------------------------- */
