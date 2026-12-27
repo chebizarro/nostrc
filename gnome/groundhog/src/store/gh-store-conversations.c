@@ -188,6 +188,57 @@ fail:
   return FALSE;
 }
 
+/* A checked one-to-one room names exactly one person to block. */
+static const gchar *
+direct_peer(GhStoreConversations *self, const gchar *room_id, gchar peer[65])
+{
+  if (strlen(room_id) != 129)
+    return NULL;
+  const gchar *other = strncmp(room_id, self->account, 64) == 0 ? room_id + 65 : room_id;
+  memcpy(peer, other, 64);
+  peer[64] = '\0';
+  return peer;
+}
+
+static gboolean
+sender_blocked(GhStore *store, const gchar *sender, gboolean *blocked, GError **error)
+{
+  sqlite3_stmt *stmt = prepare(store,
+    "SELECT 1 FROM contacts WHERE pubkey = ?1 AND blocked != 0", error);
+  if (!stmt)
+    return FALSE;
+  BIND(bind_text(stmt, 1, sender));
+  gboolean ok = step_row(store, stmt, blocked, "Reading a sender's block", error);
+  sqlite3_finalize(stmt);
+  return ok;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
+static gboolean
+set_direct_peer_block(GhStoreConversations *self, const gchar *room_id, gboolean blocked,
+                      GError **error)
+{
+  gchar peer[65];
+  if (!direct_peer(self, room_id, peer))
+    return TRUE;
+  GhStore *store = self->store;
+  sqlite3_stmt *stmt = prepare(store, blocked
+    ? "INSERT INTO contacts (pubkey, blocked) VALUES (?1, 1) "
+      "ON CONFLICT(pubkey) DO UPDATE SET blocked = 1"
+    : "UPDATE contacts SET blocked = 0 WHERE pubkey = ?1", error);
+  if (!stmt)
+    return FALSE;
+  BIND(bind_text(stmt, 1, peer));
+  gboolean ok = step_done(store, stmt, blocked ? "Blocking a sender" : "Unblocking a sender", error);
+  sqlite3_finalize(stmt);
+  return ok;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
 /* A stored message's place in the message order. */
 typedef struct {
   gboolean has;
@@ -394,7 +445,8 @@ delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
     return FALSE;
   if (!own) {
     gboolean blocked = FALSE;
-    if (!room_blocked(store, room_id, &blocked, error))
+    if (!room_blocked(store, room_id, &blocked, error) ||
+        (!blocked && !sender_blocked(store, m.sender_pubkey, &blocked, error)))
       goto fail;
     if (blocked) {
       if (!admit_blocked(store, message, wrap_id, error))
@@ -1248,7 +1300,8 @@ gh_store_conversations_block_and_forget(GhStoreConversations *self, const gchar 
     goto fail;
   g_clear_pointer(&stmt, sqlite3_finalize);
   /* Nested: the forget is part of this transaction. */
-  if (!gh_store_forget_conversation(store, id, error) || !gh_store_commit(store, error))
+  if (!set_direct_peer_block(self, room_id, TRUE, error) ||
+      !gh_store_forget_conversation(store, id, error) || !gh_store_commit(store, error))
     goto fail;
   unlist_blocked(self, room_id);
   return TRUE;
@@ -1784,19 +1837,39 @@ change_block(GhStoreConversations *self, const gchar *room_id, gboolean blocked,
 {
   if (!check_open(self, error) || !check_room(self, room_id, error))
     return FALSE;
-  gboolean found = FALSE;
+  g_autoptr(GhConversationStore) model = NULL;
+  GhStore *store = self->store;
+  gboolean found = FALSE, was_blocked = FALSE;
   gint64 id = 0;
-  if (!lookup_room(self->store, room_id, &found, &id, error))
+  if (!gh_store_begin(store, error))
     return FALSE;
-  if (!found) {
+  if (!lookup_room(store, room_id, &found, &id, error) ||
+      (found && !room_blocked(store, room_id, &was_blocked, error)))
+    goto fail;
+
+  /* An explicit Unblock can also remove a sender block whose room was
+   * reopened or no longer exists. A confirmed New Message into a blocked
+   * one-to-one room lifts both blocks; sending alone only opens the room. */
+  gchar peer[65];
+  gboolean contact_blocked = FALSE;
+  if (!found && !blocked && !accept && direct_peer(self, room_id, peer) &&
+      !sender_blocked(store, peer, &contact_blocked, error))
+    goto fail;
+  if (!found && !contact_blocked) {
     g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_NOT_FOUND,
                         "The conversation is not stored");
-    return FALSE;
+    goto fail;
   }
-  if (!update_block(self->store, id, blocked, accept, error))
+  gboolean update_room = found && (blocked || was_blocked || accept);
+  if ((update_room && !update_block(store, id, blocked, accept, error)) ||
+      ((!accept || was_blocked) && !set_direct_peer_block(self, room_id, blocked, error)))
+    goto fail;
+  if (!gh_store_commit(store, error))
     return FALSE;
+  if (!update_room)
+    return TRUE;
 
-  g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
+  model = g_weak_ref_get(&self->model);
   if (!model || g_strcmp0(gh_conversation_store_get_account(model), self->account) != 0)
     return TRUE;
   if (blocked) {
@@ -1806,6 +1879,9 @@ change_block(GhStoreConversations *self, const gchar *room_id, gboolean blocked,
   guint listed = 0;
   return restore_room(self, model, id, room_id, NULL, GH_STORE_CONVERSATIONS_PAGE_SIZE, FALSE, &listed,
                       error);
+fail:
+  gh_store_rollback(store);
+  return FALSE;
 }
 
 static gboolean
@@ -1839,14 +1915,21 @@ gh_store_conversations_list_blocked(GhStoreConversations *self, GError **error)
     return NULL;
   GhStore *store = self->store;
   sqlite3_stmt *stmt = prepare(store,
-    "SELECT backend_key, MAX(last_activity, forgotten_before) AS activity, "
-    "  EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id) "
-    "FROM conversations c WHERE backend = 1 AND request_state = 2 "
-    "ORDER BY activity DESC, backend_key", error);
+    "WITH people AS (SELECT CASE WHEN pubkey < ?1 THEN pubkey || ',' || ?1 "
+    "                    ELSE ?1 || ',' || pubkey END AS room_key "
+    "                FROM contacts WHERE blocked != 0), "
+    "     keys AS (SELECT room_key FROM people UNION "
+    "              SELECT backend_key FROM conversations WHERE backend = 1 AND request_state = 2) "
+    "SELECT k.room_key, COALESCE(MAX(c.last_activity, c.forgotten_before), 0) AS activity, "
+    "       EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id), "
+    "       EXISTS (SELECT 1 FROM people p WHERE p.room_key = k.room_key) "
+    "FROM keys k LEFT JOIN conversations c ON c.backend = 1 AND c.backend_key = k.room_key "
+    "ORDER BY activity DESC, k.room_key", error);
   if (!stmt)
     return NULL;
   g_autoptr(GPtrArray) rooms =
     g_ptr_array_new_with_free_func((GDestroyNotify)gh_store_blocked_room_free);
+  BIND(bind_text(stmt, 1, self->account));
   gboolean has_row = FALSE;
   while (TRUE) {
     if (!step_row(store, stmt, &has_row, "Listing blocked conversations", error)) {
@@ -1859,10 +1942,14 @@ gh_store_conversations_list_blocked(GhStoreConversations *self, GError **error)
     room->room_id = column_text(stmt, 0);
     room->last_activity = sqlite3_column_int64(stmt, 1);
     room->has_messages = sqlite3_column_int(stmt, 2) != 0;
+    room->sender_blocked = sqlite3_column_int(stmt, 3) != 0;
     g_ptr_array_add(rooms, room);
   }
   sqlite3_finalize(stmt);
   return g_steal_pointer(&rooms);
+fail:
+  sqlite3_finalize(stmt);
+  return NULL;
 }
 
 /* ---- Legacy seen file ------------------------------------------------------------------ */

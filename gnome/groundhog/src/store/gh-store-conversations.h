@@ -220,6 +220,7 @@ typedef struct {
                           * no messages) */
   gboolean has_messages; /* its history is kept (Block); FALSE after Block on a
                           * message request, which forgot it */
+  gboolean sender_blocked; /* a 1:1 sender block, also enforced in other rooms */
 } GhStoreBlockedRoom;
 
 void gh_store_blocked_room_free(GhStoreBlockedRoom *room);

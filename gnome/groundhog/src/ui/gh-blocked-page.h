@@ -21,6 +21,7 @@ G_BEGIN_DECLS
 typedef struct {
   gchar *room_id;
   GStrv npubs;           /* the other people, as npubs */
+  gboolean sender_blocked; /* also blocked in other conversations */
   gboolean has_messages; /* FALSE: its messages were deleted when it was blocked */
 } GhBlockedConversation;
 

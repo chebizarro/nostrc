@@ -345,6 +345,17 @@ confirm(GhRequestsView *self, AdwAlertDialog *dialog)
     g_autofree gchar *heading = g_strdup_printf(_("Block %s?"),
                                                 gh_conversation_get_title(self->request));
     adw_alert_dialog_set_heading(dialog, heading);
+    const gchar *const *peers = gh_conversation_get_peers(self->request);
+    const gboolean direct = peers && peers[0] && !peers[1];
+    adw_alert_dialog_set_body(dialog, direct
+      ? _("Messages from this person won’t be shown in any private conversation on this device, "
+          "and this request is deleted. They aren’t told.\n\n"
+          "To hear from them again, unblock them in Preferences or start a new message to them.")
+      : _("Their messages in this conversation won’t be shown or notified on this device, "
+          "and this request is deleted. They aren’t told.\n\n"
+          "To hear from this group here again, unblock it in Preferences or start a new message "
+          "with exactly the same people."));
+
   }
   self->confirmation = dialog;
   g_set_object(&self->confirm_request, self->request);

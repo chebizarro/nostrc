@@ -43,6 +43,7 @@ gh_blocked_conversations_list(GhStoreConversations *conversations, const gchar *
     conversation->room_id = g_strdup(room->room_id);
     conversation->npubs = g_strv_builder_end(npubs);
     conversation->has_messages = room->has_messages;
+    conversation->sender_blocked = room->sender_blocked;
     g_ptr_array_add(blocked, conversation);
   }
   return blocked;

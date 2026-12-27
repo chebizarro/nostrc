@@ -56,6 +56,11 @@ create_row(GhBlockedConversation *conversation)
       /* TRANSLATORS: the blocked people's npubs, then why nothing comes back. */
       : g_strdup_printf(_("%s\nIts messages were deleted when you blocked it"), full);
   adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
+  if (conversation->sender_blocked) {
+    gchar *note = g_strconcat(subtitle, "\n", _("Blocked in all private conversations"), NULL);
+    g_free(subtitle);
+    subtitle = note;
+  }
   adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle);
   gtk_actionable_set_action_target(GTK_ACTIONABLE(button), "s", conversation->room_id);
   g_object_set_data(G_OBJECT(row), ROW_BUTTON, button);
@@ -148,7 +153,7 @@ unblock_action(GtkWidget *widget, const char *name, GVariant *parameter)
     toast(self, _("Groundhog couldn’t save this change"));
     return;
   }
-  toast(self, _("Conversation unblocked"));
+  toast(self, _("Block removed"));
   gh_blocked_page_refresh(self);
   GtkWidget *next = index >= 0 ? unblock_button_near(self, index) : NULL;
   if (next)
