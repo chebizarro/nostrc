@@ -14,8 +14,8 @@ option(ENABLE_COMPONENT_VERSIONING "Enable generated component version headers" 
 
 # ── Version metadata ─────────────────────────────────────────────────
 set(NOSTR_GOBJECT_MAJOR_VERSION 3)
-set(NOSTR_GOBJECT_MINOR_VERSION 1)
-set(NOSTR_GOBJECT_MICRO_VERSION 1)
+set(NOSTR_GOBJECT_MINOR_VERSION 2)
+set(NOSTR_GOBJECT_MICRO_VERSION 0)
 declare_component_version(NOSTR_GOBJECT
   ${NOSTR_GOBJECT_MAJOR_VERSION}
   ${NOSTR_GOBJECT_MINOR_VERSION}
@@ -603,7 +603,7 @@ includedir=\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}
 Name: nostr-gobject-1.0
 Description: GObject wrapper for libnostr — Nostr protocol library
 Version: ${NOSTR_GOBJECT_VERSION}
-Requires: glib-2.0 gobject-2.0 gio-2.0 blossom >= 0.2.0 vault >= 0.1.0 ${_gobject_installed_public_requires}
+Requires: glib-2.0 gobject-2.0 gio-2.0 blossom >= 0.4.0 vault >= 0.1.0 ${_gobject_installed_public_requires}
 Requires.private: ${_gobject_installed_requires}
 Libs: -L\${libdir} -lnostr-gobject-1.0${_gobject_installed_link}
 Libs.private: ${_gobject_installed_private} -pthread

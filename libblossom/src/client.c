@@ -50,6 +50,8 @@ struct blossom_client {
     size_t max_blob_bytes;
     bool allow_insecure;
     blossom_transport_t transport;
+    blossom_progress_fn progress;
+    void *progress_data;
     bool proxy_connection;
     struct curl_slist *dns_pins;
     blossom_error_t setup_error;
@@ -579,11 +581,23 @@ void blossom_client_free(blossom_client_t *client)
  * Common curl setup
  * ========================================================================= */
 
-static int transfer_progress(void *data, curl_off_t a, curl_off_t b, curl_off_t d, curl_off_t e)
+void blossom_client_set_progress(blossom_client_t *client, blossom_progress_fn callback,
+                                 void *user_data)
 {
-    (void)a; (void)b; (void)d; (void)e;
+    if (!client) return;
+    client->progress = callback;
+    client->progress_data = user_data;
+}
+
+static int transfer_progress(void *data, curl_off_t down_total, curl_off_t down,
+                             curl_off_t up_total, curl_off_t up)
+{
     blossom_client_t *c = data;
-    return c->transport.cancelled && c->transport.cancelled(c->transport.user_data);
+    if (c->transport.cancelled && c->transport.cancelled(c->transport.user_data)) return 1;
+    if (c->progress)
+        c->progress((uint64_t)down, (uint64_t)down_total, (uint64_t)up, (uint64_t)up_total,
+                    c->progress_data);
+    return 0;
 }
 
 static CURLcode private_tls_context(CURL *curl, void *ctx, void *data)

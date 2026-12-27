@@ -48,6 +48,12 @@ typedef struct {
 } blossom_batch_result_t;
 /* Handles are single-thread-owned. Signer pointers remain borrowed. */
 BLOSSOM_API blossom_error_t blossom_client_new(const blossom_client_opts_t *, const blossom_signer_t *, blossom_client_t **);
+/* Optional synchronous observer during the curl operation. A total of
+ * zero means unknown. Do not reenter the client from the callback. */
+typedef void (*blossom_progress_fn)(uint64_t received, uint64_t receive_total,
+                                   uint64_t sent, uint64_t send_total, void *user_data);
+BLOSSOM_API void blossom_client_set_progress(blossom_client_t *, blossom_progress_fn,
+                                             void *user_data);
 BLOSSOM_API void blossom_client_free(blossom_client_t *);
 /* Last response's status and printable, bounded X-Reason (borrowed). */
 BLOSSOM_API long blossom_client_http_status(const blossom_client_t *);

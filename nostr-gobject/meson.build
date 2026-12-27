@@ -1,5 +1,5 @@
 project('nostr-gobject', 'c',
-  version: '3.1.1',
+  version: '3.2.0',
   license: 'MIT',
   meson_version: '>= 0.59.0',
   default_options: [
@@ -313,7 +313,7 @@ nostr_gobject_ndb_inc = include_directories(
 # Collect all dependencies
 # Match CMake's actual archive closure without forcing system crypto/HTTP
 # dependencies to static linkage too.
-blossom_dep = dependency('blossom', version: '>= 0.2.0')
+blossom_dep = dependency('blossom', version: '>= 0.4.0')
 vault_dep = dependency('vault', version: '>= 0.1.0')
 bud02_dep = dependency('bud02')
 curl_dep = dependency('libcurl')
