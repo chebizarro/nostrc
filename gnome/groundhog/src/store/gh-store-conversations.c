@@ -1849,7 +1849,7 @@ change_block(GhStoreConversations *self, const gchar *room_id, gboolean blocked,
 
   /* An explicit Unblock can also remove a sender block whose room was
    * reopened or no longer exists. A confirmed New Message into a blocked
-   * one-to-one room lifts both blocks; sending alone only opens the room. */
+   * one-to-one room lifts both blocks, as sending in it does (T-enqueue). */
   gchar peer[65];
   gboolean contact_blocked = FALSE;
   if (!found && !blocked && !accept && direct_peer(self, room_id, peer) &&

@@ -52,7 +52,7 @@ typedef enum {
   ST_SEEN_INSERT, ST_TAKE_DELETION, ST_ROOM_LOOKUP, ST_ROOM_INSERT,
   ST_ADMIT_MESSAGE, ST_ADMIT_ACTIVITY, ST_ADMIT_PARTICIPANT,
   ST_ENQUEUE_LOOKUP, ST_ENQUEUE_ROOM, ST_ENQUEUE_OUTBOX, ST_ENQUEUE_MESSAGE,
-  ST_ENQUEUE_CHAT, ST_ENQUEUE_OTHER,
+  ST_ENQUEUE_CHAT, ST_ENQUEUE_OTHER, ST_ENQUEUE_PEER,
   ST_SEAL_LOOKUP, ST_SEAL_EVENT, ST_SEAL_TARGET, ST_SEAL_STATE,
   ST_COUNT
 } StoreStatementId;
@@ -3558,6 +3558,7 @@ enqueue_locked(GhStore *store, const GhStoreOutgoing *o, gint64 now,
   sqlite3_stmt *stmt = NULL;
   gboolean has_row = FALSE;
   gint64 backend = 0;
+  gchar peer[65] = { 0 };
   g_autofree gchar *seen_key = NULL;
 
   /* Idempotent on op_id: a repeat after a crash or retry changes nothing. */
@@ -3590,6 +3591,11 @@ enqueue_locked(GhStore *store, const GhStoreOutgoing *o, gint64 now,
   backend = sqlite3_column_int64(stmt, 0);
   const gchar *key = (const gchar *)sqlite3_column_text(stmt, 1);
   seen_key = seen_key_for((GhStoreBackend)backend, key, o->backend_msg_id);
+  /* A one-to-one NIP-17 room ("a,b") names the one person written to. */
+  if (backend == GH_STORE_BACKEND_NIP17 && key && strlen(key) == 129 && key[64] == ',') {
+    memcpy(peer, strncmp(key, o->sender_pubkey, 64) == 0 ? key + 65 : key, 64);
+    peer[64] = '\0';
+  }
   if (backend == GH_STORE_BACKEND_NIP29 &&
       !buzz_seen_key(store, key, o->backend_msg_id, &seen_key, error))
     goto fail;
@@ -3681,6 +3687,19 @@ enqueue_locked(GhStore *store, const GhStoreOutgoing *o, gint64 now,
   if (!store_step_done(store, stmt, "Clearing a draft", error))
     goto fail;
   store_statement_clear(&handle);
+  /* Writing to one person in their one-to-one room also lifts their sender
+   * block (nostrc-qp24.79): otherwise the room would open while every reply
+   * in it was still recorded as seen only. */
+  if (peer[0]) {
+    stmt = store_cached_prepare(store, &handle, ST_ENQUEUE_PEER,
+      "UPDATE contacts SET blocked = 0 WHERE pubkey = ?1 AND blocked != 0", error);
+    if (!stmt)
+      return FALSE;
+    BIND(bind_text(stmt, 1, peer));
+    if (!store_step_done(store, stmt, "Unblocking a sender", error))
+      goto fail;
+    store_statement_clear(&handle);
+  }
   /* The cleared draft's sync tombstone and the blank events its known
    * identifiers are owed (plan §3.7 "Atomic clear at send") commit with the
    * message or not at all. */

@@ -201,8 +201,9 @@ gboolean gh_store_conversations_set_muted_until(GhStoreConversations *self,
  * it does not come back on unblocking. A one-to-one block also suppresses
  * incoming NIP-17 messages from this sender in other rooms. Preferences
  * Unblock and a confirmed New Message into the blocked room lift both
- * blocks. Sending in it (T-enqueue) lifts the room block only. A self-copy
- * a relay delivers never does,
+ * blocks, and so does sending in it (T-enqueue, gh_store_enqueue()): writing
+ * to them again is choosing to hear from them. A self-copy a relay delivers
+ * never does,
  * whether replayed, older than the read marker or written on another device:
  * a block belongs to this device (P8). Unblocking (FALSE) lists its newest
  * page again, as a message request unless the account has written in it:
