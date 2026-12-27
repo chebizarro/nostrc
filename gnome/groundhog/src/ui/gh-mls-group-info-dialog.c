@@ -97,7 +97,7 @@ gh_mls_member_row_init(GhMlsMemberRow *self)
 static GhMlsMemberRow *
 member_row_new(const gchar *pubkey, const gchar *name, gboolean is_you, GhMlsRole role,
                gboolean removable, GhMlsMemberIdentity identity, const gchar *added_by,
-               gboolean added_by_self, gboolean verifiable)
+               gboolean added_by_self, gboolean verified_by_welcome, gboolean verifiable)
 {
   GhMlsMemberRow *self = g_object_new(GH_TYPE_MLS_MEMBER_ROW, NULL);
   self->pubkey = g_strdup(pubkey);
@@ -108,7 +108,8 @@ member_row_new(const gchar *pubkey, const gchar *name, gboolean is_you, GhMlsRol
   const gchar *shown = name && *name ? name : npub;
   g_autofree gchar *title = is_you ? g_strdup_printf(_("%s (You)"), shown) : g_strdup(shown);
   adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self), title);
-  GhMlsMemberCopy copy = gh_mls_member_copy(identity, added_by, added_by_self);
+  GhMlsMemberCopy copy = gh_mls_member_copy(identity, added_by, added_by_self,
+                                            verified_by_welcome);
   if (copy.badge) {
     g_autofree gchar *subtitle = name && *name
       ? g_strdup_printf("%s\n%s", npub, copy.explanation) : g_strdup(copy.explanation);
@@ -465,13 +466,15 @@ sync_members(GhMlsGroupInfoDialog *self)
       g_autofree gchar *added_by = NULL;
       GhMlsMemberIdentity identity = gh_mls_group_get_member_identity(self->group, members[i],
                                                                       &added_by);
+      gboolean invited_you = identity == GH_MLS_MEMBER_VERIFIED &&
+        gh_mls_group_member_verified_by_welcome(self->group, members[i]);
       gboolean self_added = g_strcmp0(added_by, members[i]) == 0;
       const gchar *adder_name = added_by ? display_name(self, added_by) : NULL;
       g_autofree gchar *adder_npub = added_by ? gh_recipient_npub_short(added_by) : NULL;
       GhMlsMemberRow *row = member_row_new(members[i], display_name(self, members[i]), you,
                                            role, manage && !you, identity,
                                            adder_name && *adder_name ? adder_name : adder_npub,
-                                           self_added,
+                                           self_added, invited_you,
                                            !you && gh_mls_group_get_active(self->group));
       if (self->context.pictures)
         gh_picture_cache_bind_avatar(self->context.pictures, row->avatar, row->pubkey);

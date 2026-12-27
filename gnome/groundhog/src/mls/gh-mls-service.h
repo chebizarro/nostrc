@@ -604,6 +604,8 @@ GStrv gh_mls_group_dup_members(GhMlsGroup *self);
  * account joined). */
 GhMlsMemberIdentity gh_mls_group_get_member_identity(GhMlsGroup *self, const gchar *member,
                                                      gchar **out_added_by);
+/* Whether the verified member has a device that signed our Welcome. */
+gboolean gh_mls_group_member_verified_by_welcome(GhMlsGroup *self, const gchar *member);
 guint gh_mls_group_get_unverified_members(GhMlsGroup *self);
 gboolean gh_mls_group_get_change_refused(GhMlsGroup *self);
 GhMlsRefusal gh_mls_group_get_refusal(GhMlsGroup *self);

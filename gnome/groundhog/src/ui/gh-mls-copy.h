@@ -62,7 +62,7 @@ typedef struct {
 } GhMlsMemberCopy;
 
 GhMlsMemberCopy gh_mls_member_copy(GhMlsMemberIdentity identity, const gchar *added_by,
-                                   gboolean added_by_self);
+                                   gboolean added_by_self, gboolean verified_by_welcome);
 void gh_mls_member_copy_clear(GhMlsMemberCopy *copy);
 
 /* An admin's change refused for good ("change-refused", nostrc-prrl): why

@@ -993,6 +993,26 @@ gh_mls_group_get_member_identity(GhMlsGroup *self, const gchar *member, gchar **
   return device->state;
 }
 
+gboolean
+gh_mls_group_member_verified_by_welcome(GhMlsGroup *self, const gchar *member)
+{
+  g_return_val_if_fail(GH_IS_MLS_GROUP(self), FALSE);
+  Device *weakest = member ? weakest_device(self, member) : NULL;
+  if (!weakest || weakest->state != GH_MLS_MEMBER_VERIFIED)
+    return FALSE;
+
+  GHashTableIter iter;
+  gpointer value;
+  g_hash_table_iter_init(&iter, self->devices);
+  while (g_hash_table_iter_next(&iter, NULL, &value)) {
+    Device *device = value;
+    if (g_strcmp0(device->account, member) == 0 &&
+        device->state == GH_MLS_MEMBER_VERIFIED && device->leaf.welcome_signer)
+      return TRUE;
+  }
+  return FALSE;
+}
+
 guint
 gh_mls_group_get_unverified_members(GhMlsGroup *self)
 {

@@ -342,29 +342,34 @@ test_copy(void)
   /* nostrc-6ukh: a member whose identity isn't confirmed, with who added
    * them; a proven or verified one shows nothing. */
   for (gint identity = GH_MLS_MEMBER_PROVEN; identity <= GH_MLS_MEMBER_VERIFIED; identity++) {
-    GhMlsMemberCopy plain = gh_mls_member_copy(identity, "Alice", FALSE);
+    GhMlsMemberCopy plain = gh_mls_member_copy(identity, "Alice", FALSE, FALSE);
     g_assert_null(plain.badge);
     g_assert_null(plain.explanation);
     gh_mls_member_copy_clear(&plain);
   }
-  GhMlsMemberCopy unverified = gh_mls_member_copy(GH_MLS_MEMBER_UNVERIFIED, "Alice", FALSE);
+  GhMlsMemberCopy invited = gh_mls_member_copy(GH_MLS_MEMBER_VERIFIED, NULL, FALSE, TRUE);
+  g_assert_cmpstr(invited.badge, ==, "Invited you");
+  g_assert_nonnull(strstr(invited.accessible, "Invited you"));
+  gh_mls_member_copy_clear(&invited);
+
+  GhMlsMemberCopy unverified = gh_mls_member_copy(GH_MLS_MEMBER_UNVERIFIED, "Alice", FALSE, FALSE);
   g_assert_cmpstr(unverified.badge, ==, "Identity not verified");
   g_assert_cmpstr(unverified.explanation, ==,
                   "Added by Alice. Groundhog couldn’t confirm this account owns this device.");
   g_assert_nonnull(strstr(unverified.accessible, "Identity not verified"));
   gh_mls_member_copy_clear(&unverified);
   /* Nobody known (an MDK group's creator, owkh): gentle, no blame. */
-  GhMlsMemberCopy before = gh_mls_member_copy(GH_MLS_MEMBER_UNVERIFIED, NULL, FALSE);
+  GhMlsMemberCopy before = gh_mls_member_copy(GH_MLS_MEMBER_UNVERIFIED, NULL, FALSE, FALSE);
   g_assert_nonnull(strstr(before.explanation, "older apps"));
   g_assert_null(strstr(before.explanation, "Added by"));
   gh_mls_member_copy_clear(&before);
   /* Their own device (W24 review M1): never "Added by <themselves>". */
-  GhMlsMemberCopy own = gh_mls_member_copy(GH_MLS_MEMBER_UNVERIFIED, "Dave", TRUE);
+  GhMlsMemberCopy own = gh_mls_member_copy(GH_MLS_MEMBER_UNVERIFIED, "Dave", TRUE, FALSE);
   g_assert_null(strstr(own.explanation, "Added by"));
   g_assert_nonnull(strstr(own.explanation, "themselves"));
   gh_mls_member_copy_clear(&own);
   /* Checking claims no failure while it runs (W24 review L4). */
-  GhMlsMemberCopy checking = gh_mls_member_copy(GH_MLS_MEMBER_CHECKING, "Alice", FALSE);
+  GhMlsMemberCopy checking = gh_mls_member_copy(GH_MLS_MEMBER_CHECKING, "Alice", FALSE, FALSE);
   g_assert_cmpstr(checking.badge, ==, "Checking identity…");
   g_assert_null(strstr(checking.explanation, "couldn’t"));
   gh_mls_member_copy_clear(&checking);

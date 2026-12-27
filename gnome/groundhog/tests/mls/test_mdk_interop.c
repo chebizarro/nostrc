@@ -558,6 +558,10 @@ test_mdk_group_unproven_member_default(void)
   g_assert_cmpint(gh_mls_group_get_member_identity(ga, hex[DAVE], &by), ==,
                   GH_MLS_MEMBER_UNVERIFIED);
   g_assert_null(by);
+  g_assert_false(gh_mls_group_member_verified_by_welcome(ga, hex[DAVE]));
+  GhMlsMemberCopy unknown = gh_mls_member_copy(GH_MLS_MEMBER_UNVERIFIED, NULL, FALSE, FALSE);
+  g_assert_cmpstr(unknown.badge, ==, "Identity not verified");
+  gh_mls_member_copy_clear(&unknown);
   g_assert_cmpint(verify_member(alice, ga, DAVE), ==, GH_MLS_MEMBER_VERIFIED);
 
   /* Dave self-updates: MDK rotates his leaf's signature key. The new key
@@ -576,8 +580,13 @@ test_mdk_group_unproven_member_default(void)
   /* Carol's creator leaf is in no KeyPackage she published, but it signed
    * the Welcome she sent Alice (the NIP-59 seal): she vouched for it
    * (W24 review owkh). */
-  g_assert_cmpint(gh_mls_group_get_member_identity(ga, hex[CAROL], NULL), ==,
-                  GH_MLS_MEMBER_VERIFIED);
+  GhMlsMemberIdentity carol_identity = gh_mls_group_get_member_identity(ga, hex[CAROL], NULL);
+  g_assert_cmpint(carol_identity, ==, GH_MLS_MEMBER_VERIFIED);
+  GhMlsMemberCopy carol_copy = gh_mls_member_copy(carol_identity, NULL, FALSE,
+    gh_mls_group_member_verified_by_welcome(ga, hex[CAROL]));
+  g_assert_cmpstr(carol_copy.badge, ==, "Invited you");
+  gh_mls_member_copy_clear(&carol_copy);
+  g_assert_false(gh_mls_group_member_verified_by_welcome(ga, hex[DAVE]));
 
   world_down(&w);
   mdk_driver_stop(&driver);
