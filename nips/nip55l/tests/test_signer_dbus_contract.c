@@ -353,13 +353,17 @@ typedef struct {
   gboolean approver;     /* this process may answer ApproveRequest */
   gboolean bridge;       /* this process may assert web origins */
   gboolean own_ui_name;  /* own org.nostr.Grotto (an approval agent is present) */
+  /* Approval-UI file name next to the daemon's executable (nostrc-mevv);
+   * NULL = none, SIBLING_SELF = this test binary's own name. */
+  const char *sibling;
 } Trust;
-static const Trust TRUST_UI = { TRUE, FALSE, TRUE };
+static const char SIBLING_SELF[] = "<self>";
+static const Trust TRUST_UI = { TRUE, FALSE, TRUE, NULL };
 /* No UI on the bus, but this executable is a trusted approver and (when
  * approval_ui_service_dir is set) activatable as org.nostr.Grotto. */
-static const Trust TRUST_UI_ON_DEMAND = { TRUE, FALSE, FALSE };
+static const Trust TRUST_UI_ON_DEMAND = { TRUE, FALSE, FALSE, NULL };
 /* An ordinary client: no trust at all. */
-static const Trust TRUST_NONE = { FALSE, FALSE, FALSE };
+static const Trust TRUST_NONE = { FALSE, FALSE, FALSE, NULL };
 static const char *approval_ui_service_dir;
 
 /* pre_daemon runs on the private bus before the daemon is spawned (phase 3
@@ -531,6 +535,17 @@ static void ctx_setup_full(Ctx *ctx, gboolean allow_mutations, gboolean write_re
   char *exe = self_exe();
   g_setenv("NOSTR_SIGNER_TEST_APPROVERS", trust && trust->approver ? exe : "/nonexistent", TRUE);
   g_setenv("NOSTR_SIGNER_TEST_ORIGIN_BRIDGES", trust && trust->bridge ? exe : "/nonexistent", TRUE);
+  /* No approval UI next to the daemon unless the fixture names one. */
+  if (trust && trust->sibling == SIBLING_SELF) {
+    /* This binary and the daemon share the build directory. */
+    g_autofree gchar *daemon_real = g_canonicalize_filename(NIP55L_DAEMON_PATH, NULL);
+    g_autofree gchar *daemon_dir = g_path_get_dirname(daemon_real), *exe_dir = g_path_get_dirname(exe);
+    CHECK(g_strcmp0(daemon_dir, exe_dir) == 0);
+    g_autofree gchar *base = g_path_get_basename(exe);
+    g_setenv("NOSTR_SIGNER_TEST_APPROVER_SIBLING", base, TRUE);
+  } else {
+    g_setenv("NOSTR_SIGNER_TEST_APPROVER_SIBLING", trust && trust->sibling ? trust->sibling : "", TRUE);
+  }
   g_free(exe);
 
   if (pre_daemon) pre_daemon(ctx, data);
@@ -2039,6 +2054,22 @@ static void test_untrusted_approver(Ctx *ctx) {
   g_object_unref(cancel);
   watch_stop(ctx, &w);
   free(peer_sk); free(peer_pk);
+}
+
+/* nostrc-mevv: approval-UI trust as the sibling of the daemon's executable,
+ * with the installed-path list pointing elsewhere. */
+static void test_sibling_approver(Ctx *ctx, gboolean expect_trusted) {
+  if (!ctx->attested) {
+    g_print("SKIP sibling-approver check: the bus does not attest caller PIDs here\n");
+    return;
+  }
+  GError *err = NULL;
+  GVariant *r = call(ctx->bus, "GetApprovalInfo", g_variant_new("(s)", "sibling-no-such-request"), "(a{sv})", &err);
+  CHECK(r == NULL); expect_remote_error(err, expect_trusted ? ERR_NOT_FND : ERR_PERM); g_clear_error(&err);
+  r = call(ctx->bus, "ListPendingRequests", NULL, "(a(sssss))", &err);
+  if (expect_trusted) { CHECK(r != NULL); g_variant_unref(r); }
+  else { CHECK(r == NULL); expect_remote_error(err, ERR_PERM); }
+  g_clear_error(&err);
 }
 
 /* This process as the trusted browser bridge: the app_id is the principal
@@ -3900,12 +3931,28 @@ int main(int argc, char **argv) {
   /* An approval agent is present but this process is not a trusted one. */
   {
     Ctx ctx;
-    const Trust untrusted = { FALSE, FALSE, TRUE };
+    const Trust untrusted = { FALSE, FALSE, TRUE, NULL };
     ctx_setup_full(&ctx, FALSE, FALSE, NULL, &untrusted, NULL, NULL);
     test_untrusted_approver(&ctx);
     gboolean ran = ctx.attested;
     ctx_teardown(&ctx);
     if (ran) g_print("PASS untrusted approver refused\n");
+  }
+
+  /* nostrc-mevv: trusted as the approval UI next to the daemon (relocatable
+   * bundles), not by installed path; another name next to it is not. */
+  {
+    Ctx ctx;
+    const Trust sibling = { FALSE, FALSE, TRUE, SIBLING_SELF };
+    ctx_setup_full(&ctx, FALSE, FALSE, NULL, &sibling, NULL, NULL);
+    test_sibling_approver(&ctx, TRUE);
+    gboolean ran = ctx.attested;
+    ctx_teardown(&ctx);
+    const Trust other = { FALSE, FALSE, TRUE, "nostr-signer-cli" };
+    ctx_setup_full(&ctx, FALSE, FALSE, NULL, &other, NULL, NULL);
+    test_sibling_approver(&ctx, FALSE);
+    ctx_teardown(&ctx);
+    if (ran) g_print("PASS approval UI trusted as the daemon's sibling, other sibling refused\n");
   }
 
   /* NIP-5F socket (nostrc-q23h): gated exactly like D-Bus. */
@@ -3928,7 +3975,7 @@ int main(int argc, char **argv) {
   /* This process as the trusted browser bridge. */
   {
     Ctx ctx;
-    const Trust bridge = { TRUE, TRUE, TRUE };
+    const Trust bridge = { TRUE, TRUE, TRUE, NULL };
     ctx_setup_full(&ctx, FALSE, FALSE,
                    "[event]\nhttps://allowed.example|*=allow\nhttps://denied.example|*=deny\n"
                    "[get_public_key]\nhttps://allowed.example|*=allow\n",

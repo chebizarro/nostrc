@@ -33,6 +33,9 @@
 #ifndef NIP55L_APPROVER_FLATPAK_ID
 #define NIP55L_APPROVER_FLATPAK_ID "org.nostr.Grotto"
 #endif
+#ifndef NIP55L_APPROVER_SIBLING
+#define NIP55L_APPROVER_SIBLING ""
+#endif
 
 void
 signer_caller_free(SignerCaller *c)
@@ -353,6 +356,107 @@ exe_in(const SignerCaller *c, GStrv paths)
   return FALSE;
 }
 
+/* ---- the approval UI next to the daemon (relocatable bundles) ---- */
+
+gchar *
+signer_caller_self_exe(void)
+{
+#ifdef __linux__
+  /* The link names the file this process runs; it must still be that file
+   * (not "(deleted)", not replaced under the same name). */
+  g_autofree gchar *exe = g_file_read_link("/proc/self/exe", NULL);
+  GStatBuf running, named;
+  if (!exe || !g_path_is_absolute(exe) || g_stat("/proc/self/exe", &running) != 0 ||
+      g_stat(exe, &named) != 0 || running.st_dev != named.st_dev || running.st_ino != named.st_ino)
+    return NULL;
+  return g_steal_pointer(&exe);
+#elif defined(__APPLE__)
+  char buf[PROC_PIDPATHINFO_MAXSIZE];
+  if (proc_pidpath((int)getpid(), buf, sizeof buf) <= 0 || !g_path_is_absolute(buf)) return NULL;
+  return g_strdup(buf);
+#else
+  return NULL;
+#endif
+}
+
+/* A file or directory only root or this user can have put there. */
+static gboolean
+owned_not_shared(const GStatBuf *st)
+{
+  return (st->st_uid == 0 || st->st_uid == geteuid()) && !(st->st_mode & (S_IWGRP | S_IWOTH));
+}
+
+gboolean
+signer_caller_sibling_resolve(const gchar *self_exe, const gchar *name, SignerCallerSibling *out)
+{
+  g_return_val_if_fail(out != NULL, FALSE);
+  memset(out, 0, sizeof *out);
+  if (!self_exe || !g_path_is_absolute(self_exe) || g_str_has_suffix(self_exe, " (deleted)") ||
+      !name || !*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, ".."))
+    return FALSE;
+  g_autofree gchar *dir = g_path_get_dirname(self_exe);
+  g_autofree gchar *path = g_build_filename(dir, name, NULL);
+  GStatBuf dst, st;
+  /* lstat: a symlink is refused (the caller's exe would name its target). */
+  if (strcmp(path, self_exe) == 0 || g_lstat(dir, &dst) != 0 || !S_ISDIR(dst.st_mode) ||
+      !owned_not_shared(&dst) || g_lstat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
+      !owned_not_shared(&st))
+    return FALSE;
+  out->path = g_steal_pointer(&path);
+  out->dev = (guint64)st.st_dev;
+  out->ino = (guint64)st.st_ino;
+  return TRUE;
+}
+
+void
+signer_caller_sibling_clear(SignerCallerSibling *s)
+{
+  if (!s) return;
+  g_clear_pointer(&s->path, g_free);
+  s->dev = s->ino = 0;
+}
+
+gboolean
+signer_caller_sibling_matches(const SignerCaller *c, const SignerCallerSibling *s)
+{
+  if (!c || !s || !s->path || s->ino == 0 || !c->same_uid || !c->exe || c->exe_ino == 0) return FALSE;
+  /* The caller runs the sibling as pinned at daemon start, at its path... */
+  if (strcmp(c->exe, s->path) != 0 || c->exe_dev != s->dev || c->exe_ino != s->ino) return FALSE;
+  /* ...and that path still names that very file (not replaced or relinked). */
+  GStatBuf st;
+  return g_lstat(s->path, &st) == 0 && S_ISREG(st.st_mode) &&
+         (guint64)st.st_dev == s->dev && (guint64)st.st_ino == s->ino;
+}
+
+static const gchar *
+approver_sibling_name(void)
+{
+#ifdef NIP55L_TEST_TRUST_ENV
+  /* Test builds only: set (even empty) replaces the built-in name. */
+  const gchar *env = g_getenv("NOSTR_SIGNER_TEST_APPROVER_SIBLING");
+  if (env) return env;
+#endif
+  return NIP55L_APPROVER_SIBLING;
+}
+
+const SignerCallerSibling *
+signer_caller_approver_sibling(void)
+{
+  static gsize once;
+  static SignerCallerSibling pinned;
+  if (g_once_init_enter(&once)) {
+    const gchar *name = approver_sibling_name();
+    if (name && *name) {
+      g_autofree gchar *self = signer_caller_self_exe();
+      if (!signer_caller_sibling_resolve(self, name, &pinned))
+        g_debug("nostr-signer: no approval UI \"%s\" next to %s; only installed paths are trusted",
+                name, self ? self : "(unresolved executable)");
+    }
+    g_once_init_leave(&once, 1);
+  }
+  return pinned.path ? &pinned : NULL;
+}
+
 gboolean
 signer_caller_may_assert_origin(const SignerCaller *c)
 {
@@ -391,7 +495,7 @@ signer_caller_is_approver(const SignerCaller *c)
   }
   if (c->kind != SIGNER_CALLER_EXE && c->kind != SIGNER_CALLER_SYSTEMD_SCOPE) return FALSE;
   g_auto(GStrv) approvers = signer_caller_approvers();
-  return exe_in(c, approvers);
+  return exe_in(c, approvers) || signer_caller_sibling_matches(c, signer_caller_approver_sibling());
 }
 
 SignerCaller *

@@ -3,10 +3,13 @@
 #include "signer_approval_service.h"
 #include "nip55l_dbus_errors.h"
 #include <glib/gstdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <nostr-kinds.h>
 #include <sys/resource.h>
 #include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static const gchar KEY[] = "0000000000000000000000000000000000000000000000000000000000000001";
 static const gchar PEER[] = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
@@ -1175,7 +1178,219 @@ static void test_readable_summaries(void) {
   g_string_free(long_text, TRUE);
   stop(s, &w);
 }
+
+/* ---- nostrc-mevv: the approval UI next to the daemon's own executable ---- */
+static gchar *write_exe(const gchar *dir, const gchar *name, const gchar *body) {
+  gchar *path = g_build_filename(dir, name, NULL);
+  /* Atomic replace: every write is a new inode. */
+  g_assert_true(g_file_set_contents(path, body, -1, NULL));
+  g_assert_cmpint(g_chmod(path, 0755), ==, 0);
+  return path;
+}
+/* A fresh directory by its canonical path: /proc/<pid>/exe and proc_pidpath
+ * report resolved paths ($TMPDIR is a symlink on macOS). */
+static gchar *sibling_root(void) {
+  g_autofree gchar *tmp = g_dir_make_tmp("nip55l-sibling-XXXXXX", NULL); g_assert_nonnull(tmp);
+  char *real = realpath(tmp, NULL); g_assert_nonnull(real);
+  gchar *root = g_strdup(real); free(real);
+  return root;
+}
+static gchar *make_dir(const gchar *parent, const gchar *name) {
+  gchar *dir = g_build_filename(parent, name, NULL);
+  g_assert_cmpint(g_mkdir(dir, 0755), ==, 0);
+  return dir;
+}
+/* A same-uid caller whose /proc/<pid>/exe is @path, as resolution records it. */
+static SignerCaller running_exe(const gchar *path) {
+  GStatBuf st; g_assert_cmpint(g_stat(path, &st), ==, 0);
+  SignerCaller c = { .sender = (gchar *)":1.42", .principal = (gchar *)"exe:test", .kind = SIGNER_CALLER_EXE,
+                     .same_uid = TRUE, .pid = 42, .exe = (gchar *)path,
+                     .exe_dev = (guint64)st.st_dev, .exe_ino = (guint64)st.st_ino };
+  return c;
+}
+static void remove_tree(const gchar *path) {
+  GStatBuf st;
+  if (g_lstat(path, &st) != 0) return;
+  if (S_ISDIR(st.st_mode)) {
+    GDir *d = g_dir_open(path, 0, NULL); const gchar *n;
+    while (d && (n = g_dir_read_name(d))) { g_autofree gchar *c = g_build_filename(path, n, NULL); remove_tree(c); }
+    if (d) g_dir_close(d);
+    g_assert_cmpint(g_rmdir(path), ==, 0);
+  } else g_assert_cmpint(g_unlink(path), ==, 0);
+}
+static void test_sibling_trusted(void) {
+  g_autofree gchar *root = sibling_root();
+  /* Two runs of one bundle, mounted at different paths. */
+  g_autofree gchar *run1 = make_dir(root, "mount_run1"), *run2 = make_dir(root, "mount_run2");
+  g_autofree gchar *daemon1 = write_exe(run1, "grotto-daemon", "daemon"), *ui1 = write_exe(run1, "grotto", "ui");
+  g_autofree gchar *daemon2 = write_exe(run2, "grotto-daemon", "daemon"), *ui2 = write_exe(run2, "grotto", "ui");
+  SignerCallerSibling s1, s2;
+  g_assert_true(signer_caller_sibling_resolve(daemon1, "grotto", &s1)); g_assert_cmpstr(s1.path, ==, ui1);
+  g_assert_true(signer_caller_sibling_resolve(daemon2, "grotto", &s2)); g_assert_cmpstr(s2.path, ==, ui2);
+  SignerCaller c1 = running_exe(ui1), c2 = running_exe(ui2);
+  g_assert_true(signer_caller_sibling_matches(&c1, &s1));
+  g_assert_true(signer_caller_sibling_matches(&c2, &s2));
+  /* Each daemon trusts only its own mount's UI. */
+  g_assert_false(signer_caller_sibling_matches(&c2, &s1));
+  g_assert_false(signer_caller_sibling_matches(&c1, &s2));
+  /* Only an unsandboxed same-uid caller with a resolved executable. */
+  c1.same_uid = FALSE; g_assert_false(signer_caller_sibling_matches(&c1, &s1)); c1.same_uid = TRUE;
+  /* The daemon itself is not its approval UI. */
+  SignerCallerSibling self;
+  g_assert_false(signer_caller_sibling_resolve(daemon1, "grotto-daemon", &self)); g_assert_null(self.path);
+  signer_caller_sibling_clear(&s1); signer_caller_sibling_clear(&s2);
+  remove_tree(root);
+}
+static void test_sibling_elsewhere_refused(void) {
+  g_autofree gchar *root = sibling_root();
+  g_autofree gchar *bundle = make_dir(root, "bundle"), *other = make_dir(root, "other");
+  g_autofree gchar *daemon = write_exe(bundle, "grotto-daemon", "daemon"), *ui = write_exe(bundle, "grotto", "ui");
+  g_autofree gchar *impostor = write_exe(other, "grotto", "impostor");
+  SignerCallerSibling s;
+  g_assert_true(signer_caller_sibling_resolve(daemon, "grotto", &s));
+  SignerCaller c = running_exe(impostor);
+  g_assert_false(signer_caller_sibling_matches(&c, &s));
+  /* Even a hard link to the trusted file is refused at another path (its
+   * $ORIGIN-relative libraries would be the attacker's). */
+  g_autofree gchar *linked_dir = make_dir(root, "linked");
+  g_autofree gchar *hard = g_build_filename(linked_dir, "grotto", NULL);
+  if (link(ui, hard) == 0) {
+    c = running_exe(hard);
+    g_assert_cmpuint(c.exe_ino, ==, s.ino);
+    g_assert_false(signer_caller_sibling_matches(&c, &s));
+  }
+  /* A daemon in a directory without the UI trusts nothing. */
+  g_autofree gchar *lonely = write_exe(other, "grotto-daemon", "daemon");
+  g_assert_cmpint(g_unlink(impostor), ==, 0);
+  SignerCallerSibling none;
+  g_assert_false(signer_caller_sibling_resolve(lonely, "grotto", &none)); g_assert_null(none.path);
+  /* A name is a file name, never a path out of the directory. */
+  g_assert_false(signer_caller_sibling_resolve(daemon, "../other/grotto", &none));
+  g_assert_false(signer_caller_sibling_resolve(daemon, "..", &none));
+  g_assert_false(signer_caller_sibling_resolve(daemon, "", &none));
+  g_assert_false(signer_caller_sibling_resolve(daemon, NULL, &none));
+  signer_caller_sibling_clear(&s);
+  remove_tree(root);
+}
+static void test_sibling_replaced_refused(void) {
+  g_autofree gchar *root = sibling_root();
+  g_autofree gchar *bundle = make_dir(root, "bundle"), *elsewhere = make_dir(root, "elsewhere");
+  g_autofree gchar *daemon = write_exe(bundle, "grotto-daemon", "daemon"), *ui = write_exe(bundle, "grotto", "ui");
+  SignerCallerSibling s;
+  g_assert_true(signer_caller_sibling_resolve(daemon, "grotto", &s));
+  SignerCaller old = running_exe(ui);
+  g_assert_true(signer_caller_sibling_matches(&old, &s));
+  /* Replaced after the daemon pinned it: neither the old file (no longer at
+   * the path) nor the new one (not the pinned file) is trusted. */
+  g_free(write_exe(bundle, "grotto", "replacement"));
+  SignerCaller fresh = running_exe(ui);
+  g_assert_cmpuint(fresh.exe_ino, !=, old.exe_ino);
+  g_assert_false(signer_caller_sibling_matches(&old, &s));
+  g_assert_false(signer_caller_sibling_matches(&fresh, &s));
+  /* Relinked as a symlink to a binary elsewhere: refused, and never pinned. */
+  g_autofree gchar *target = write_exe(elsewhere, "grotto", "target");
+  g_assert_cmpint(g_unlink(ui), ==, 0);
+  g_assert_cmpint(symlink(target, ui), ==, 0);
+  SignerCaller via = running_exe(target);
+  g_assert_false(signer_caller_sibling_matches(&via, &s));
+  via.exe = ui; /* even a caller claiming the bundle path with the target's inode */
+  g_assert_false(signer_caller_sibling_matches(&via, &s));
+  SignerCallerSibling relinked;
+  g_assert_false(signer_caller_sibling_resolve(daemon, "grotto", &relinked)); g_assert_null(relinked.path);
+  /* Writable by others: never pinned (file or directory). */
+  g_assert_cmpint(g_unlink(ui), ==, 0);
+  g_free(write_exe(bundle, "grotto", "ui"));
+  g_assert_cmpint(g_chmod(ui, 0777), ==, 0);
+  g_assert_false(signer_caller_sibling_resolve(daemon, "grotto", &relinked));
+  g_assert_cmpint(g_chmod(ui, 0755), ==, 0);
+  g_assert_cmpint(g_chmod(bundle, 0775), ==, 0);
+  g_assert_false(signer_caller_sibling_resolve(daemon, "grotto", &relinked));
+  g_assert_cmpint(g_chmod(bundle, 0755), ==, 0);
+  g_assert_true(signer_caller_sibling_resolve(daemon, "grotto", &relinked));
+  signer_caller_sibling_clear(&relinked); signer_caller_sibling_clear(&s);
+  remove_tree(root);
+}
+static void test_sibling_unresolvable_refused(void) {
+  g_autofree gchar *root = sibling_root();
+  g_autofree gchar *daemon = write_exe(root, "grotto-daemon", "daemon"), *ui = write_exe(root, "grotto", "ui");
+  g_autofree gchar *deleted = g_strconcat(daemon, " (deleted)", NULL);
+  g_autofree gchar *missing = g_build_filename(root, "gone", "grotto-daemon", NULL);
+  SignerCallerSibling s;
+  g_assert_false(signer_caller_sibling_resolve(NULL, "grotto", &s)); g_assert_null(s.path);
+  g_assert_false(signer_caller_sibling_resolve("grotto-daemon", "grotto", &s));
+  g_assert_false(signer_caller_sibling_resolve(deleted, "grotto", &s));
+  g_assert_false(signer_caller_sibling_resolve(missing, "grotto", &s));
+  /* An unresolved caller or no pinned sibling never matches. */
+  g_assert_true(signer_caller_sibling_resolve(daemon, "grotto", &s));
+  SignerCaller c = running_exe(ui);
+  g_assert_false(signer_caller_sibling_matches(&c, NULL));
+  SignerCallerSibling empty = {0};
+  g_assert_false(signer_caller_sibling_matches(&c, &empty));
+  c.exe_ino = 0; g_assert_false(signer_caller_sibling_matches(&c, &s));
+  c = running_exe(ui); c.exe = NULL; g_assert_false(signer_caller_sibling_matches(&c, &s));
+  g_assert_false(signer_caller_sibling_matches(NULL, &s));
+  signer_caller_sibling_clear(&s);
+  /* This process's own executable resolves to the running test binary. */
+  g_autofree gchar *self = signer_caller_self_exe();
+#if defined(__linux__) || defined(__APPLE__)
+  g_assert_nonnull(self); g_assert_true(g_path_is_absolute(self));
+  g_autofree gchar *base = g_path_get_basename(self);
+  g_assert_cmpstr(base, ==, "test_nip55l_approval_service");
+#else
+  g_assert_null(self);
+#endif
+  remove_tree(root);
+}
+#ifdef NIP55L_TEST_TRUST_ENV
+/* Child mode: this binary copied into a bundle directory acts as the daemon.
+ * argv[2] must be trusted as approver, argv[3..] must not. */
+static int sibling_probe(int argc, char **argv) {
+  SignerCaller c = running_exe(argv[2]);
+  if (!signer_caller_is_approver(&c)) return 2;
+  for (int i = 3; i < argc; i++) { c = running_exe(argv[i]); if (signer_caller_is_approver(&c)) return 3; }
+  return 0;
+}
+/* The production wiring: own executable -> sibling -> is_approver, from two
+ * bundle locations (an AppImage mounts somewhere new on every run). */
+static void test_sibling_is_approver(void) {
+  g_autofree gchar *self = signer_caller_self_exe(); g_assert_nonnull(self);
+  gchar *image = NULL; gsize len = 0;
+  g_assert_true(g_file_get_contents(self, &image, &len, NULL));
+  g_autofree gchar *root = sibling_root();
+  g_autofree gchar *other = make_dir(root, "other");
+  g_autofree gchar *impostor = write_exe(other, "grotto", "impostor");
+  g_autofree gchar *previous_ui = NULL;
+  for (int run = 0; run < 2; run++) {
+    g_autofree gchar *name = g_strdup_printf("mount_run%d", run);
+    g_autofree gchar *bundle = make_dir(root, name);
+    g_autofree gchar *daemon = g_build_filename(bundle, "grotto-daemon", NULL);
+    g_assert_true(g_file_set_contents(daemon, image, (gssize)len, NULL));
+    g_assert_cmpint(g_chmod(daemon, 0755), ==, 0);
+    g_autofree gchar *ui = write_exe(bundle, "grotto", "ui");
+    gchar **env = g_get_environ();
+    env = g_environ_setenv(env, "NOSTR_SIGNER_TEST_APPROVERS", "/nonexistent", TRUE);
+    env = g_environ_setenv(env, "NOSTR_SIGNER_TEST_APPROVER_SIBLING", "grotto", TRUE);
+    const gchar *argv[] = { daemon, "--sibling-probe", ui, impostor, previous_ui ? previous_ui : impostor, NULL };
+    gint status = -1; GError *err = NULL;
+    g_assert_true(g_spawn_sync(NULL, (gchar **)argv, env, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL, &status, &err));
+    g_assert_no_error(err);
+    g_assert_true(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    /* Off by name: the same bundle trusts no sibling. */
+    env = g_environ_setenv(env, "NOSTR_SIGNER_TEST_APPROVER_SIBLING", "", TRUE);
+    g_assert_true(g_spawn_sync(NULL, (gchar **)argv, env, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL, &status, &err));
+    g_assert_no_error(err);
+    g_assert_true(WIFEXITED(status) && WEXITSTATUS(status) == 2);
+    g_strfreev(env);
+    g_free(previous_ui); previous_ui = g_strdup(ui);
+  }
+  g_free(image);
+  remove_tree(root);
+}
+#endif
 int main(int argc, char **argv) {
+#ifdef NIP55L_TEST_TRUST_ENV
+  if (argc > 2 && !strcmp(argv[1], "--sibling-probe")) return sibling_probe(argc, argv);
+#endif
   /* Fresh config for repeatable grant assertions; never the owner's store. */
   gchar *config = g_dir_make_tmp("nip55l-approval-XXXXXX", NULL);
   g_assert_nonnull(config); g_setenv("XDG_CONFIG_HOME", config, TRUE);
@@ -1198,6 +1413,13 @@ int main(int argc, char **argv) {
   g_test_add_func("/approval/tier-lowered-queued-revision", test_tier_lowered_queued_revision);
   g_test_add_func("/approval/expiry-before-queue", test_expiry_before_queue);
   g_test_add_func("/approval/expiry-queued-revision", test_expiry_queued_revision);
+#endif
+  g_test_add_func("/caller/approval-ui-sibling/trusted", test_sibling_trusted);
+  g_test_add_func("/caller/approval-ui-sibling/elsewhere-refused", test_sibling_elsewhere_refused);
+  g_test_add_func("/caller/approval-ui-sibling/replaced-refused", test_sibling_replaced_refused);
+  g_test_add_func("/caller/approval-ui-sibling/unresolvable-refused", test_sibling_unresolvable_refused);
+#ifdef NIP55L_TEST_TRUST_ENV
+  g_test_add_func("/caller/approval-ui-sibling/is-approver", test_sibling_is_approver);
 #endif
   g_test_add_func("/approval/scoped-remember-revoke", test_scoped_remember_and_revoke);
   g_test_add_func("/approval/remember-write-failure", test_remember_write_failure);

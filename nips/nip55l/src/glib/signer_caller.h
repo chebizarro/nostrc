@@ -118,8 +118,10 @@ SignerCaller *signer_caller_for_peer(const gchar *label, gboolean have_uid, guin
  * path AND device/inode (see signer_caller_origin_bridges). */
 gboolean      signer_caller_may_assert_origin(const SignerCaller *c);
 /* TRUE iff @c may answer ApproveRequest / read GetApprovalInfo: its
- * executable is an installed approval UI (path AND device/inode), or it is
- * the attested Flatpak app of that UI. */
+ * executable is an installed approval UI (path AND device/inode), or the
+ * approval UI next to the daemon's own executable (see
+ * signer_caller_approver_sibling), or it is the attested Flatpak app of that
+ * UI. */
 gboolean      signer_caller_is_approver(const SignerCaller *c);
 /* Installed Settings host: PID + exact path/device/inode; no UID-only or
  * sandbox app-id fallback. Control1 enforces a closed manager allowlist. */
@@ -142,6 +144,31 @@ gboolean      signer_caller_is_web_origin(const gchar *origin);
  * NOSTR_SIGNER_TEST_APPROVERS instead when set. */
 GStrv         signer_caller_origin_bridges(void);
 GStrv         signer_caller_approvers(void);
+
+/* Relocatable bundles (AppImage, nostrc-mevv): the approval UI is also
+ * trusted as the file named NIP55L_APPROVER_SIBLING (CMake
+ * NIP55L_APPROVAL_UI_SIBLING; empty = off) in the directory of the daemon's
+ * own executable, pinned by path and device/inode on first use (signer_export
+ * pins it at startup). Fails closed: unresolvable own executable, symlinked,
+ * non-regular, or group/other-writable or foreign-owned sibling or directory
+ * gives no sibling. Test builds take NOSTR_SIGNER_TEST_APPROVER_SIBLING
+ * (set, even empty, replaces the name). Borrowed; NULL = none. */
+typedef struct {
+  gchar   *path;
+  guint64  dev;
+  guint64  ino;
+} SignerCallerSibling;
+const SignerCallerSibling *signer_caller_approver_sibling(void);
+/* This process's executable: /proc/self/exe (still naming the running file)
+ * on Linux, proc_pidpath on macOS; NULL if it cannot be resolved. */
+gchar        *signer_caller_self_exe(void);
+/* Pure parts, exposed for tests. resolve pins @name next to @self_exe. */
+gboolean      signer_caller_sibling_resolve(const gchar *self_exe, const gchar *name,
+                                            SignerCallerSibling *out);
+void          signer_caller_sibling_clear(SignerCallerSibling *s);
+/* @c (same uid) runs exactly @s: same path, pinned device/inode, and the
+ * path still names that file now. */
+gboolean      signer_caller_sibling_matches(const SignerCaller *c, const SignerCallerSibling *s);
 
 /* ---- pure helpers (exposed for tests) ---- */
 gchar        *signer_caller_parse_flatpak_info(const gchar *keyfile_data);
