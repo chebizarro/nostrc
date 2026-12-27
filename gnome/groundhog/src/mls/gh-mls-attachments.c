@@ -734,15 +734,15 @@ on_send_uploaded(GObject *source, GAsyncResult *result, gpointer data)
                                  gh_mls_attachment_get_source_epoch(uploaded), &error)
                              : NULL;
   if (!message && g_error_matches(error, GH_MLS_SERVICE_ERROR,
-                                  GH_MLS_SERVICE_ERROR_EPOCH_CHANGED) &&
-      op->tries < GH_MLS_ATTACHMENTS_SEND_TRIES) {
-    /* A Commit came during the upload: the file is bound to the old epoch,
-     * so it is sealed and uploaded again; nothing stale was sent. */
+                                  GH_MLS_SERVICE_ERROR_EPOCH_CHANGED)) {
+    /* The old-epoch blob is unreferenced even when the retry budget is spent. */
     g_autofree gchar *sha = gh_mls_attachment_dup_ciphertext_sha256(uploaded);
     gh_blossom_client_cleanup(client_of(self), op->server, sha, cleanup_auth, NULL);
-    g_clear_error(&error);
-    send_try(task);
-    return;
+    if (op->tries < GH_MLS_ATTACHMENTS_SEND_TRIES) {
+      g_clear_error(&error);
+      send_try(task);
+      return;
+    }
   }
   if (!message) {
     g_task_return_error(task, error);
