@@ -141,6 +141,7 @@ struct _GhDmInbox {
 
   /* NIP-25 reactions go here instead of the store (W26 slice B); borrowed. */
   GhDmInboxReactionFunc reaction_func;
+  GhDmInboxReactionSubmit reaction_submit;
   gpointer reaction_data;
 };
 
@@ -257,6 +258,8 @@ typedef struct {
   gint64 since;
 } CheckpointSave;
 
+static void checkpoint_write(GhDmInbox *self, gboolean withdrawing);
+
 static void
 checkpoint_saved(const GError *error, gpointer data)
 {
@@ -264,10 +267,13 @@ checkpoint_saved(const GError *error, gpointer data)
   g_autoptr(GhDmInbox) self = g_weak_ref_get(&save->inbox);
   if (self && self->storage_granted && self->storage_epoch == save->storage_epoch) {
     self->checkpoint_saving = FALSE;
-    if (!error)
+    if (!error) {
       self->checkpoint_written = save->since;
-    else if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      if (self->checkpoint - self->checkpoint_written >= CHECKPOINT_WRITE_INTERVAL)
+        checkpoint_write(self, FALSE);
+    } else if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
       g_message("Groundhog could not record the DM inbox checkpoint: %s", error->message);
+    }
   }
   g_weak_ref_clear(&save->inbox);
   g_free(save);
@@ -661,6 +667,51 @@ gh_dm_inbox_set_reaction_sink(GhDmInbox *self, GhDmInboxReactionFunc func, gpoin
   g_return_if_fail(GH_IS_DM_INBOX(self));
   self->reaction_func = func;
   self->reaction_data = func ? data : NULL;
+  self->reaction_submit = NULL;
+}
+
+void
+gh_dm_inbox_set_reaction_submit(GhDmInbox *self, GhDmInboxReactionSubmit submit)
+{
+  g_return_if_fail(GH_IS_DM_INBOX(self));
+  g_return_if_fail(!submit || self->reaction_func);
+  self->reaction_submit = submit;
+}
+
+static gboolean
+reaction_can_publish(gpointer data)
+{
+  UnwrapCall *call = data;
+  g_autoptr(GhDmInbox) self = g_weak_ref_get(&call->inbox);
+  /* A relay-set replacement alone does not revoke a committed reaction.
+   * A model rebind does, even if the old worker is still open. */
+  return self && self->accounts && call->store_generation == gh_agent_activity_model_generation(
+    gh_conversation_store_get_activity(self->store));
+}
+
+static void
+reaction_written(const GError *error, gpointer data)
+{
+  UnwrapCall *call = data;
+  g_autoptr(GhDmInbox) self = g_weak_ref_get(&call->inbox);
+  if (self && self->accounts && call->session == self->session) {
+    self->counters.pending--;
+    g_hash_table_remove(self->pending_ids, call->job->wrap_id);
+    if (!error && call->store_generation == gh_agent_activity_model_generation(
+        gh_conversation_store_get_activity(self->store))) {
+      self->counters.admitted++;
+    } else {
+      if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        g_message("Groundhog could not store a NIP-17 reaction: %s", error->message);
+      self->counters.deferred++;
+      self->hold_checkpoint = TRUE;
+      Job *job = g_steal_pointer(&call->job);
+      g_hash_table_replace(self->deferred_ids, g_strdup(job->wrap_id), job);
+    }
+    maybe_advance_checkpoint(self);
+    emit_changed(self);
+  }
+  unwrap_call_free(call);
 }
 
 typedef struct {
@@ -674,7 +725,13 @@ activity_written(gboolean changed, gboolean inserted, const GError *error, gpoin
   ActivityAdmission *admission = data;
   UnwrapCall *call = admission->call;
   g_autoptr(GhDmInbox) self = g_weak_ref_get(&call->inbox);
-  if (self && self->accounts && self->session == call->session) {
+  if (self && self->accounts && self->session != call->session && !error && admission->event) {
+    /* A same-account relay change retires live provenance, not a commit
+     * already in this model's durable binding. Replay will deduplicate it. */
+    GhAgentActivityModel *activity = gh_conversation_store_get_activity(self->store);
+    if (call->store_generation == gh_agent_activity_model_generation(activity))
+      gh_agent_activity_model_committed(activity, admission->event, NULL, changed, inserted);
+  } else if (self && self->accounts && self->session == call->session) {
     self->counters.pending--;
     g_hash_table_remove(self->pending_ids, call->job->wrap_id);
     GhAgentActivityModel *activity = gh_conversation_store_get_activity(self->store);
@@ -760,6 +817,14 @@ unwrap_done(GObject *source, GAsyncResult *result, gpointer data)
       message->kind != GH_NIP17_WELCOME_KIND &&
       !((message->kind == 7 || message->kind == 5) && self->reaction_func)) {
     admit(self, message, call);
+    gh_nip17_message_free(message);
+    pump(self);
+    g_object_unref(self);
+    return;
+  }
+  if (store_current && message && (message->kind == 7 || message->kind == 5) &&
+      self->reaction_submit &&
+      self->reaction_submit(self->reaction_data, message, reaction_can_publish, reaction_written, call)) {
     gh_nip17_message_free(message);
     pump(self);
     g_object_unref(self);

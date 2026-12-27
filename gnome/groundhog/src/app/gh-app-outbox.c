@@ -26,6 +26,7 @@
 #include "gh-store-conversations.h"
 #include <nostr-event.h>
 #include <nostr-tag.h>
+#include <sqlite3.h>
 
 struct _GhAppOutbox {
   GObject *buzz;
@@ -292,25 +293,9 @@ gh_app_outbox_get_mls_service(GhAppOutbox *self)
 /* ---- W26 slice B: reactions (nostrc-191r) -------------------------------- */
 
 /* NIP-17 reaction sink: called by the DM inbox for kind 7/5 rumors. */
-static gboolean
-nip17_reaction_sink(gpointer data, const GhNip17Message *message,
-                    const gchar *relay_url, GError **error)
+static gchar *
+nip17_reaction_room(const GhNip17Message *message)
 {
-  (void)relay_url;
-  GhAppOutbox *self = data;
-  if (!self->reactions)
-    return TRUE;
-
-  /* Parse the rumor JSON to extract tags and content. */
-  NostrEvent *inner = nostr_event_new();
-  if (nostr_event_deserialize_unsigned(inner, message->rumor_json, NULL) !=
-      NOSTR_EVENT_VALIDATION_OK) {
-    nostr_event_free(inner);
-    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-                        "Reaction rumor JSON invalid");
-    return FALSE;
-  }
-
   /* A NIP-17 room contains the rumor author and its p-tag recipients. The
    * recipient account alone misses the author on an incoming reaction. */
   GPtrArray *members = g_ptr_array_new_with_free_func(g_free);
@@ -328,45 +313,52 @@ nip17_reaction_sink(gpointer data, const GhNip17Message *message,
   g_ptr_array_add(members, NULL);
   gchar *room_id = g_strjoinv(",", (gchar **)members->pdata);
   g_ptr_array_unref(members);
+  return room_id;
+}
 
+static GhReaction *
+nip17_new_reaction(NostrEvent *inner, const GhNip17Message *message, const gchar *room_id,
+                   GError **error)
+{
+  const NostrTags *tags = nostr_event_get_tags(inner);
+  for (size_t ti = 0; tags && ti < nostr_tags_size(tags); ti++) {
+    NostrTag *tag = nostr_tags_get(tags, ti);
+    if (tag && g_strcmp0(nostr_tag_get_key(tag), "e") == 0 && nostr_tag_get_value(tag)) {
+      const gchar *emoji = nostr_event_get_content(inner);
+      return gh_reaction_new(nostr_tag_get_value(tag), message->rumor_id, message->sender_pubkey,
+                             emoji && *emoji ? emoji : "+", message->created_at, room_id);
+    }
+  }
+  g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Reaction missing e-tag");
+  return NULL;
+}
+
+static gboolean
+nip17_reaction_sink(gpointer data, const GhNip17Message *message,
+                    const gchar *relay_url, GError **error)
+{
+  (void)relay_url;
+  GhAppOutbox *self = data;
+  if (!self->reactions)
+    return TRUE;
+  NostrEvent *inner = nostr_event_new();
+  if (nostr_event_deserialize_unsigned(inner, message->rumor_json, NULL) !=
+      NOSTR_EVENT_VALIDATION_OK) {
+    nostr_event_free(inner);
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Reaction rumor JSON invalid");
+    return FALSE;
+  }
+  g_autofree gchar *room_id = nip17_reaction_room(message);
   int kind = nostr_event_get_kind(inner);
   if (kind == 7) {
-    /* NIP-25 reaction: e-tag is the target message. */
-    NostrTags *tags = (NostrTags *)nostr_event_get_tags(inner);
-    const gchar *target_id = NULL;
-    if (tags) {
-      for (size_t ti = 0; ti < nostr_tags_size(tags); ti++) {
-        NostrTag *tag = nostr_tags_get(tags, ti);
-        if (tag && g_strcmp0(nostr_tag_get_key(tag), "e") == 0 &&
-            nostr_tag_get_value(tag)) {
-          target_id = nostr_tag_get_value(tag);
-          break;
-        }
-      }
-    }
-    if (!target_id) {
+    g_autoptr(GError) local = NULL;
+    g_autoptr(GhReaction) reaction = nip17_new_reaction(inner, message, room_id, &local);
+    if (reaction)
+      gh_reaction_store_admit(self->reactions, reaction, &local);
+    if (local) {
+      g_propagate_error(error, g_steal_pointer(&local));
       nostr_event_free(inner);
-      g_free(room_id);
-      g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-                          "Reaction missing e-tag");
       return FALSE;
-    }
-    const gchar *emoji = nostr_event_get_content(inner);
-    if (!emoji || !*emoji)
-      emoji = "+";
-    GhReaction *reaction =
-      gh_reaction_new(target_id, message->rumor_id, message->sender_pubkey,
-                      emoji, message->created_at, room_id);
-    if (reaction) {
-      g_autoptr(GError) store_error = NULL;
-      gh_reaction_store_admit(self->reactions, reaction, &store_error);
-      g_object_unref(reaction);
-      if (store_error) {
-        g_propagate_error(error, g_steal_pointer(&store_error));
-        nostr_event_free(inner);
-        g_free(room_id);
-        return FALSE;
-      }
     }
   } else if (kind == 5) {
     /* Deletion: each e-tag names a reaction to remove.
@@ -389,13 +381,91 @@ nip17_reaction_sink(gpointer data, const GhNip17Message *message,
     }
   }
   nostr_event_free(inner);
-  g_free(room_id);
   /* Only after durable admission (including a pending or duplicate reaction).
    * If recording the verdict fails, retrying is safe and must remain possible.
    * Deletion callbacks have no failure result, so they cannot yet acknowledge
    * a wrap this way. */
   return kind != 7 || gh_store_seen_add(self->reaction_store, GH_STORE_SEEN_WRAP,
                                        message->wrap_id, error);
+}
+
+typedef struct {
+  GWeakRef model;
+  GhStore *owner;              /* only accessed on successful owner-context completion */
+  GhReaction *reaction;
+  gchar *wrap_id;
+  gboolean (*can_publish)(gpointer);
+  GhDmInboxWriteDone done;
+  gpointer data;
+  sqlite3_int64 changes;
+  gboolean publish;
+} ReactionWrite;
+
+static gboolean
+write_reaction(GhStore *store, gpointer data, GError **error)
+{
+  ReactionWrite *write = data;
+  if (!write->reaction)
+    return gh_store_seen_add(store, GH_STORE_SEEN_WRAP, write->wrap_id, error);
+  return gh_store_reactions_write_wrap(store, write->reaction, write->wrap_id, &write->publish, error);
+}
+
+static void
+reaction_write_done(gpointer data, const GError *error)
+{
+  ReactionWrite *write = data;
+  g_autoptr(GhReactionStore) model = g_weak_ref_get(&write->model);
+  g_autoptr(GError) validation = NULL;
+  if (!error && model && write->publish && write->can_publish(write->data) &&
+      (write->changes == sqlite3_total_changes64(gh_store_get_db(write->owner)) ||
+       gh_store_reactions_publishable(write->owner, write->reaction, &validation)))
+    gh_reaction_store_publish_committed(model, write->reaction);
+  write->done(error ? error : validation, write->data);
+}
+
+static void
+reaction_write_free(gpointer data)
+{
+  ReactionWrite *write = data;
+  g_weak_ref_clear(&write->model);
+  g_clear_object(&write->reaction);
+  g_free(write->wrap_id);
+  g_free(write);
+}
+
+static gboolean
+nip17_reaction_submit(gpointer data, const GhNip17Message *message,
+                     gboolean (*can_publish)(gpointer),
+                     GhDmInboxWriteDone done, gpointer done_data)
+{
+  GhAppOutbox *self = data;
+  if (message->kind != 7 || !self->reactions || !gh_store_has_worker(self->reaction_store))
+    return FALSE;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhReaction) reaction = NULL;
+  NostrEvent *inner = nostr_event_new();
+  if (nostr_event_deserialize_unsigned(inner, message->rumor_json, NULL) != NOSTR_EVENT_VALIDATION_OK) {
+    g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Reaction rumor JSON invalid");
+  } else {
+    g_autofree gchar *room_id = nip17_reaction_room(message);
+    reaction = nip17_new_reaction(inner, message, room_id, &error);
+  }
+  nostr_event_free(inner);
+  if (error) {
+    done(error, done_data);
+    return TRUE;
+  }
+  ReactionWrite *write = g_new0(ReactionWrite, 1);
+  g_weak_ref_init(&write->model, self->reactions);
+  write->owner = self->reaction_store;
+  write->reaction = g_steal_pointer(&reaction);
+  write->wrap_id = g_strdup(message->wrap_id);
+  write->can_publish = can_publish;
+  write->done = done;
+  write->data = done_data;
+  write->changes = sqlite3_total_changes64(gh_store_get_db(write->owner));
+  gh_store_submit(self->reaction_store, write_reaction, reaction_write_done, write, reaction_write_free);
+  return TRUE;
 }
 
 static void
@@ -422,8 +492,10 @@ bind_reactions(GhAppOutbox *self, GhStore *store, GObject *outbox)
   g_object_weak_ref(outbox, unbind_reactions, self);
 
   /* Wire the NIP-17 reaction sink. */
-  if (self->inbox)
+  if (self->inbox) {
     gh_dm_inbox_set_reaction_sink(GH_DM_INBOX(self->inbox), nip17_reaction_sink, self);
+    gh_dm_inbox_set_reaction_submit(GH_DM_INBOX(self->inbox), nip17_reaction_submit);
+  }
 }
 
 static void

@@ -1827,6 +1827,88 @@ test_inbox_worker_activity(void)
   fixture_down(&f);
 }
 
+typedef struct {
+  Fixture *fixture;
+  guint calls;
+} ReactionWriteWait;
+
+static gboolean
+waiting_for_reaction_write(gpointer data)
+{
+  ReactionWriteWait *wait = data;
+  GhDmInboxCounters counters;
+  gh_dm_inbox_get_counters(wait->fixture->inbox, &counters);
+  return wait->fixture->signer.calls == wait->calls && counters.in_flight == 0 && counters.pending == 1;
+}
+
+static void
+test_inbox_worker_reaction(gconstpointer data)
+{
+  gboolean rebind = GPOINTER_TO_INT(data);
+  Fixture f = { .with_outbox = TRUE };
+  fixture_up(&f, 2);
+  stack_up(&f);
+  gh_app_outbox_set_inbox(f.sender, G_OBJECT(f.inbox));
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  publish_inbox_list(&f, 2);
+  receive_message(&f, "a reaction target");
+  gint64 baseline = gh_dm_inbox_get_checkpoint(f.inbox);
+  Req *req = open_req(&f.rec, INBOX_A);
+  g_assert_nonnull(req);
+  g_autofree gchar *room_id = room_of(1, 2);
+  GhConversation *room = gh_conversation_store_lookup(f.model, room_id);
+  g_autoptr(GhMessage) message = g_list_model_get_item(G_LIST_MODEL(room), 0);
+  const gchar *target = gh_message_get_rumor_id(message);
+  GhReactionStore *model = gh_app_outbox_get_reactions(f.sender);
+  gint64 at = g_get_real_time() / G_USEC_PER_SEC - 30;
+  NostrEvent *rumor = nostr_event_new();
+  nostr_event_set_kind(rumor, 7);
+  nostr_event_set_created_at(rumor, at);
+  nostr_event_set_pubkey(rumor, hex[1]);
+  nostr_event_set_content(rumor, "+");
+  nostr_event_set_tags(rumor, nostr_tags_new(2, nostr_tag_new("p", hex[2], NULL),
+                                             nostr_tag_new("e", target, NULL)));
+  rumor->id = nostr_event_get_id(rumor);
+  g_autofree gchar *wire = nostr_event_serialize_compact(rumor);
+  nostr_event_free(rumor);
+  g_autofree gchar *wrap = wrap_rumor(1, 2, at, wire);
+  g_autofree gchar *id = wrap_id_of(wrap);
+
+  f.signer.hold = TRUE;
+  ReactionWriteWait wait = { &f, f.signer.calls + 2 };
+  gh_relay_scope_event(req->scope, INBOX_A, wrap);
+  gh_relay_scope_eose(req->scope, INBOX_A);
+  gh_test_spin_until(inbox_waiting_on_signer, &f);
+  AdmissionBarrier barrier = { .owner = g_thread_self() };
+  g_mutex_init(&barrier.mutex);
+  g_cond_init(&barrier.cond);
+  gh_store_submit(gh_account_store_get_store(f.store), hold_admission_worker,
+                  admission_barrier_done, &barrier, NULL);
+  gh_test_spin_until(admission_barrier_entered, &barrier);
+  f.signer.hold = FALSE;
+  gh_test_signer_release_all(&f.signer);
+  gh_test_spin_until(waiting_for_reaction_write, &wait);
+  g_assert_false(store_seen(&f, GH_STORE_SEEN_WRAP, id));
+  g_assert_cmpuint(gh_reaction_summary_get_total_count(gh_reaction_store_lookup(model, target)), ==, 0);
+  g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox), ==, baseline);
+  if (rebind)
+    gh_conversation_store_set_account(f.model, hex[1], NULL, NULL, NULL);
+  release_on_store_close(NULL, &barrier);
+  gh_test_spin_until(inbox_live_and_settled, f.inbox);
+  g_assert_true(barrier.completed);
+  g_assert_true(store_seen(&f, GH_STORE_SEEN_WRAP, id));
+  GhReactionSummary *summary = gh_reaction_store_lookup(model, target);
+  g_assert_nonnull(summary);
+  g_assert_cmpuint(gh_reaction_summary_get_total_count(summary), ==, rebind ? 0 : 1);
+  if (rebind)
+    g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox), ==, baseline);
+  else
+    gh_test_spin_until(inbox_checkpoint_committed, &f);
+  g_cond_clear(&barrier.cond);
+  g_mutex_clear(&barrier.mutex);
+  fixture_down(&f);
+}
+
 /* The memory-only inbox names its file like the store's directory (§3.2). */
 static void
 test_pseudonymous_names(void)
@@ -3458,6 +3540,10 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/account-store/worker-final-checkpoint", test_inbox_worker_final_checkpoint);
   g_test_add_func("/groundhog/account-store/worker-rejection", test_inbox_worker_rejection);
   g_test_add_func("/groundhog/account-store/worker-activity", test_inbox_worker_activity);
+  g_test_add_data_func("/groundhog/account-store/worker-reaction", GINT_TO_POINTER(FALSE),
+                       test_inbox_worker_reaction);
+  g_test_add_data_func("/groundhog/account-store/worker-reaction-rebind", GINT_TO_POINTER(TRUE),
+                       test_inbox_worker_reaction);
   g_test_add_func("/groundhog/account-store/ephemeral-restart-refetches",
                   test_ephemeral_restart_refetches);
   g_test_add_func("/groundhog/account-store/kc2-locked", test_kc2_locked);
