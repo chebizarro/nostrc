@@ -74,6 +74,13 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
               </object>
             </child>
             <child>
+              <object class="GtkShortcutsShortcut" id="new_group_shortcut">
+                <property name="visible">false</property>
+                <property name="title" translatable="yes" context="shortcut window">New Group</property>
+                <property name="accelerator">&lt;Control&gt;&lt;Shift&gt;n</property>
+              </object>
+            </child>
+            <child>
               <object class="GtkShortcutsShortcut">
                 <property name="title" translatable="yes" context="shortcut window">Conversation Info</property>
                 <property name="accelerator">&lt;Control&gt;i</property>

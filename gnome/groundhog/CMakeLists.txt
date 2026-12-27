@@ -3102,6 +3102,7 @@ if (TARGET groundhog-nip29-service AND TARGET groundhog-conversation-ui AND
     target_sources(groundhog PRIVATE src/ui/gh-group-ui.c)
     target_link_libraries(groundhog PRIVATE groundhog-group-ui)
     target_compile_definitions(groundhog PRIVATE GROUNDHOG_HAVE_GROUP_UI=1)
+    target_compile_definitions(groundhog-ui PUBLIC GROUNDHOG_HAVE_GROUP_SHORTCUT=1)
   endif()
   if (BUILD_TESTING AND TARGET groundhog-test-schemas AND
       TARGET PkgConfig::GROUNDHOG_RELAY_WIRE_TEST)

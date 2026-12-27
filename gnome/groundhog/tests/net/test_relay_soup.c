@@ -1238,6 +1238,20 @@ test_tor_fail_closed(void)
   g_free(published.message);
 }
 
+static gboolean
+two_socks_greetings(gpointer data)
+{
+  return socks5_fixture_greetings(data) >= 2;
+}
+
+static void
+count_tor_checking(GhNetSession *session, GParamSpec *property, guint *count)
+{
+  (void)property;
+  if (gh_net_session_get_tor_state(session) == GH_NET_TOR_CHECKING)
+    (*count)++;
+}
+
 /* The reachability check itself: a SOCKS5 greeting, never a CONNECT. */
 static void
 test_tor_probe(void)
@@ -1249,10 +1263,13 @@ test_tor_probe(void)
   wait_tor_state(session, GH_NET_TOR_READY);
   g_assert_cmpuint(socks5_fixture_greetings(socks), ==, 1);
   g_assert_cmpuint(socks5_fixture_requests(socks)->len, ==, 0);
-  /* A failed Tor connection re-checks. */
+  /* A failed relay dial re-probes without flashing Checking. */
+  guint checking = 0;
+  g_signal_connect(session, "notify::tor-state", G_CALLBACK(count_tor_checking), &checking);
   gh_net_session_report(session, FALSE);
-  wait_tor_state(session, GH_NET_TOR_CHECKING);
-  wait_tor_state(session, GH_NET_TOR_READY);
+  spin_until(two_socks_greetings, socks);
+  g_assert_cmpint(gh_net_session_get_tor_state(session), ==, GH_NET_TOR_READY);
+  g_assert_cmpuint(checking, ==, 0);
   g_assert_cmpuint(socks5_fixture_greetings(socks), ==, 2);
   /* A report from another mode's serial is ignored. */
   gh_net_session_set_mode(session, GH_NET_MODE_NONE, NULL);
