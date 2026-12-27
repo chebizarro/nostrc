@@ -2710,6 +2710,21 @@ print_open_sample(FILE *csv, const char *session, guint size, const char *phase,
   }
 }
 
+/* GtkListView (GTK 4.24) keeps up to 200 rows bound around its anchor,
+ * whatever the viewport (nostrc-p73qa). The conversation window keeps the
+ * model, and so the rows created, below that: the opening window on open
+ * and at most the window cap while it pages. */
+#define GTK_LIST_ANCHOR_ROWS 200
+G_STATIC_ASSERT(GH_CONVERSATION_WINDOW_MAX < GTK_LIST_ANCHOR_ROWS);
+
+static void
+assert_open_binds_window(const GhConversationOpenProbe *probe)
+{
+  g_assert_cmpuint(probe->bind_count, >, 0);
+  g_assert_cmpuint(probe->bind_count, <=, probe->timeline_items);
+  g_assert_cmpuint(probe->timeline_items, <=, GH_CONVERSATION_WINDOW_OPEN);
+}
+
 static void
 test_open_timing(Fixture *f, gconstpointer data)
 {
@@ -2817,8 +2832,8 @@ test_open_timing(Fixture *f, gconstpointer data)
       g_assert_true(gh_sidebar_page_get_selected(sidebar) == a);
       wait_open_settled(view, probe);
       GhConversationOpenProbe first = *probe;
-      if (trace && size == 1000)
-        g_assert_cmpuint(first.bind_count, <, 300);
+      if (trace)
+        assert_open_binds_window(&first);
       print_open_sample(csv, session, size, "first", sample, warmup,
                         gtk_window_is_active(GTK_WINDOW(window)), &first);
       probe = gh_conversation_open_probe_arm(view, FALSE);
@@ -2830,8 +2845,8 @@ test_open_timing(Fixture *f, gconstpointer data)
       g_assert_true(gh_sidebar_page_get_selected(sidebar) == a);
       wait_open_settled(view, probe);
       GhConversationOpenProbe reopen = *probe;
-      if (trace && size == 1000)
-        g_assert_cmpuint(reopen.bind_count, <, 300);
+      if (trace)
+        assert_open_binds_window(&reopen);
       print_open_sample(csv, session, size, "reopen", sample, warmup,
                         gtk_window_is_active(GTK_WINDOW(window)), &reopen);
       gh_conversation_open_probe_disarm(view);
@@ -3174,6 +3189,16 @@ assert_window_bound(GListModel *model, guint position, guint removed, guint adde
   g_assert_cmpuint(g_list_model_get_n_items(model), <=, GH_CONVERSATION_WINDOW_MAX);
 }
 
+/* Laid out, the list holds rows for the window only, never GTK's anchor range. */
+static void
+assert_rows_bounded(GhConversationView *view)
+{
+  wait_frames(GTK_WIDGET(view));
+  g_autoptr(GPtrArray) items = item_widgets(view);
+  g_assert_cmpuint(items->len, >, 0);
+  g_assert_cmpuint(items->len, <=, GH_CONVERSATION_WINDOW_MAX);
+}
+
 /* Traverse 1,000 stored messages in both directions without retaining the
  * whole history. The fixture array stands in for the encrypted store; the
  * view sees only the GhConversation window. */
@@ -3206,9 +3231,13 @@ test_window_long_scroll(Fixture *f, gconstpointer data)
   GhConversation *conversation = gh_conversation_store_restore(f->store, room_id, page, &state);
   gh_conversation_window_enable(conversation);
   g_signal_connect(conversation, "items-changed", G_CALLBACK(assert_window_bound), NULL);
+  GhConversationOpenProbe *probe = gh_conversation_open_probe_arm(f->view, TRUE);
   show(f, conversation, 480, 300);
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==,
                    GH_CONVERSATION_WINDOW_OPEN);
+  /* Opening a 1,000-message history creates rows for the opening window only. */
+  assert_open_binds_window(probe);
+  gh_conversation_open_probe_disarm(f->view);
   GtkAdjustment *adj = vadjustment(f->view);
   gtk_adjustment_set_value(adj, gtk_adjustment_get_page_size(adj) / 4);
   wait_frames(GTK_WIDGET(f->view));
@@ -3244,6 +3273,7 @@ test_window_long_scroll(Fixture *f, gconstpointer data)
   for (guint i = 0; i < 1000; i++)
     g_assert_true(seen_older[i]);
   g_assert_true(gh_conversation_get_has_newer(conversation));
+  assert_rows_bounded(f->view);
   /* The oldest window is contiguous. Every adjacent newer page advances
    * exactly once, including across each far-end trim. */
   guint cursor = 0;
@@ -3295,6 +3325,8 @@ test_window_long_scroll(Fixture *f, gconstpointer data)
     }
     guint n = g_list_model_get_n_items(G_LIST_MODEL(conversation));
     g_assert_cmpuint(n, <=, GH_CONVERSATION_WINDOW_MAX);
+    if (append_anchor)
+      assert_rows_bounded(f->view);
     for (guint i = 1; i < n; i++) {
       g_autoptr(GhMessage) left = g_list_model_get_item(G_LIST_MODEL(conversation), i - 1);
       g_autoptr(GhMessage) right = g_list_model_get_item(G_LIST_MODEL(conversation), i);
@@ -3306,6 +3338,7 @@ test_window_long_scroll(Fixture *f, gconstpointer data)
     g_assert_true(seen_newer[i]);
   g_assert_false(gh_conversation_get_has_newer(conversation));
   g_assert_true(checked_append_anchor);
+  assert_rows_bounded(f->view);
 }
 
 /* Older history is listed only as the reader reaches the top of what is
