@@ -74,6 +74,9 @@ struct _GhStore {
   gboolean read_only;     /* failed quick_check, opened with ALLOW_CORRUPT */
   gboolean ephemeral;
   gboolean visibility_updating; /* mask search until the active epoch is published */
+  gboolean search_index_tried;
+  gboolean search_index_ready;
+  gint64 search_index_data_version;
   gboolean registered;    /* holds the in-process registry entry for dir */
   gboolean checkpointed_once;
   gint64 last_checkpoint; /* monotonic us of the last purge checkpoint */
@@ -114,6 +117,13 @@ static guint armed_nth;
 static guint armed_hits;
 static gint64 test_uid = -1;
 static gboolean test_uncached;
+static gboolean test_search_scan;
+
+void
+gh_store_test_set_search_scan(gboolean scan)
+{
+  test_search_scan = scan;
+}
 
 void
 gh_store_test_set_uncached(gboolean uncached)
@@ -2368,6 +2378,64 @@ gh_store_set_visibility_updating(GhStore *store, gboolean updating)
   store->visibility_updating = !!updating;
 }
 
+/* Migrate the search index lazily, once per connection. Keep it in the
+ * in-memory TEMP schema: persistent FTS triggers would prevent a build
+ * without FTS5 from writing (including forgetting messages), and its shadow
+ * tables could retain indexed text that the other build cannot purge. */
+static gboolean
+store_search_index_current(GhStore *store)
+{
+  // TEMP triggers do not see another connection's commits.
+  gint64 version = 0;
+  return store_query_int64(store, "PRAGMA main.data_version", &version, NULL) &&
+    version == store->search_index_data_version;
+}
+
+static gboolean
+store_search_index(GhStore *store)
+{
+#ifdef GH_STORE_TEST_HOOKS
+  if (test_search_scan)
+    return FALSE;
+#endif
+  if (store->read_only || !sqlite3_get_autocommit(store->db))
+    return FALSE;
+  if (store->search_index_tried)
+    return store->search_index_ready && store_search_index_current(store);
+  store->search_index_tried = TRUE;
+  if (!store_query_int64(store, "PRAGMA main.data_version", &store->search_index_data_version, NULL) ||
+      sqlite3_exec(store->db, "SAVEPOINT init_search_index", NULL, NULL, NULL) != SQLITE_OK)
+    return FALSE;
+  /* DDL itself probes the tokenizer and the deletion support, not just the
+   * presence of an FTS5 compile flag. TEMP triggers run with trusted_schema
+   * disabled and the index changes roll back with the corresponding writes. */
+  const char *sql =
+    "CREATE VIRTUAL TABLE temp.messages_fts USING fts5(body, "
+      "tokenize='trigram case_sensitive 1', content='', contentless_delete=1);"
+    "INSERT INTO temp.messages_fts(messages_fts, rank) VALUES('secure-delete', 1);"
+    "INSERT INTO temp.messages_fts(rowid, body) SELECT id, lower(body) FROM main.messages "
+      "WHERE social_hidden = 0 AND body IS NOT NULL;"
+    "CREATE TEMP TRIGGER messages_fts_insert AFTER INSERT ON main.messages "
+      "WHEN new.social_hidden = 0 AND new.body IS NOT NULL BEGIN "
+      "INSERT OR REPLACE INTO messages_fts(rowid, body) VALUES(new.id, lower(new.body)); END;"
+    "CREATE TEMP TRIGGER messages_fts_delete AFTER DELETE ON main.messages "
+      "WHEN old.social_hidden = 0 AND old.body IS NOT NULL BEGIN "
+      "DELETE FROM messages_fts WHERE rowid = old.id; END;"
+    "CREATE TEMP TRIGGER messages_fts_update AFTER UPDATE OF id, body, social_hidden "
+      "ON main.messages WHEN old.id != new.id OR old.body IS NOT new.body "
+      "OR old.social_hidden != new.social_hidden BEGIN "
+      "DELETE FROM messages_fts WHERE rowid = old.id "
+        "AND old.social_hidden = 0 AND old.body IS NOT NULL;"
+      "INSERT OR REPLACE INTO messages_fts(rowid, body) SELECT new.id, lower(new.body) "
+        "WHERE new.social_hidden = 0 AND new.body IS NOT NULL; END;"
+    "RELEASE init_search_index;";
+  store->search_index_ready = sqlite3_exec(store->db, sql, NULL, NULL, NULL) == SQLITE_OK;
+  if (!store->search_index_ready && !sqlite3_get_autocommit(store->db))
+    sqlite3_exec(store->db, "ROLLBACK TO init_search_index; RELEASE init_search_index",
+                 NULL, NULL, NULL);
+  return store->search_index_ready && store_search_index_current(store);
+}
+
 gboolean
 gh_store_search_message_rooms(GhStore *store, const gchar *query,
                               GHashTable **out_rooms, GError **error)
@@ -2385,15 +2453,27 @@ gh_store_search_message_rooms(GhStore *store, const gchar *query,
     *out_rooms = rooms;
     return TRUE;
   }
-  sqlite3_stmt *stmt = store_prepare(store,
+  /* MATCH is only a candidate filter. Folding is the same SQLite lower()
+   * used by the scan; quote the phrase, including literal double quotes. */
+  /* Avoid feeding unbounded programmatic queries to the FTS parser. */
+  gboolean indexed = strlen(query) <= 4096 && g_utf8_strlen(query, -1) >= 3 &&
+    store_search_index(store);
+  const gint64 now = gh_clock_get_unix(store->clock);
+  static const char select_rooms[] =
     "SELECT DISTINCT c.backend, c.backend_key FROM messages m "
     "JOIN conversations c ON c.id = m.conversation_id "
     "WHERE m.social_hidden = 0 AND m.body IS NOT NULL AND instr(lower(m.body), lower(?1)) > 0 "
-    "AND (m.expires_at IS NULL OR m.expires_at = 0 OR m.expires_at > ?2)", error);
+    "AND (m.expires_at IS NULL OR m.expires_at = 0 OR m.expires_at > ?2)";
+  g_autofree gchar *sql = indexed ? g_strconcat(select_rooms,
+    " AND m.id IN (SELECT rowid FROM temp.messages_fts WHERE body MATCH "
+    "char(34) || replace(lower(?1), char(34), char(34, 34)) || char(34))", NULL) : NULL;
+  sqlite3_stmt *stmt;
+search:
+  stmt = store_prepare(store, indexed ? sql : select_rooms, error);
   if (!stmt)
     goto fail;
   BIND(bind_text(stmt, 1, query));
-  BIND(sqlite3_bind_int64(stmt, 2, gh_clock_get_unix(store->clock)));
+  BIND(sqlite3_bind_int64(stmt, 2, now));
   while (TRUE) {
     gboolean has_row = FALSE;
     if (!store_step_row(store, stmt, &has_row, "Searching stored messages", error))
@@ -2405,6 +2485,13 @@ gh_store_search_message_rooms(GhStore *store, const gchar *query,
     g_hash_table_add(rooms, g_strdup_printf("%d:%s", backend, key));
   }
   sqlite3_finalize(stmt);
+  /* A different connection could commit between the first check and the
+   * indexed read. Discard candidates and scan if the snapshot may differ. */
+  if (indexed && !store_search_index_current(store)) {
+    g_hash_table_remove_all(rooms);
+    indexed = FALSE;
+    goto search;
+  }
   *out_rooms = rooms;
   return TRUE;
 fail:

@@ -1509,6 +1509,115 @@ test_st7_idempotent_admission(void)
 
 #ifdef GH_STORE_TEST_HOOKS
 static void
+assert_search(GhStore *store, const char *query, const char *room)
+{
+  GHashTable *indexed = NULL;
+  GHashTable *scan = NULL;
+  g_autoptr(GError) error = NULL;
+  g_assert_true(gh_store_search_message_rooms(store, query, &indexed, &error));
+  gh_store_test_set_search_scan(TRUE);
+  g_assert_true(gh_store_search_message_rooms(store, query, &scan, &error));
+  gh_store_test_set_search_scan(FALSE);
+  g_assert_no_error(error);
+  g_assert_cmpuint(g_hash_table_size(indexed), ==, g_hash_table_size(scan));
+  GHashTableIter iter;
+  gpointer key;
+  g_hash_table_iter_init(&iter, indexed);
+  while (g_hash_table_iter_next(&iter, &key, NULL))
+    g_assert_true(g_hash_table_contains(scan, key));
+  g_assert_cmpuint(g_hash_table_size(indexed), ==, room ? 1 : 0);
+  if (room) {
+    g_autofree char *id = g_strdup_printf("%d:%s", GH_STORE_BACKEND_NIP17, room);
+    g_assert_true(g_hash_table_contains(indexed, id));
+  }
+  g_hash_table_unref(indexed);
+  g_hash_table_unref(scan);
+}
+
+static void
+test_message_search_index(void)
+{
+  g_autoptr(FakeKeys) keys = fake_keys_new();
+  g_autoptr(GhClock) clock = gh_clock_new_fake(T0 * G_USEC_PER_SEC);
+  g_autoptr(GError) error = NULL;
+  GhStore *store = open_ok(keys, ACCOUNT_A, clock, GH_STORE_OPEN_CREATE);
+  const gboolean have_trigram = sqlite3_exec(gh_store_get_db(store),
+    "CREATE VIRTUAL TABLE temp.fts_probe USING fts5(body, "
+    "tokenize='trigram case_sensitive 1', content='', contentless_delete=1);"
+    "DROP TABLE temp.fts_probe", NULL, NULL, NULL) == SQLITE_OK;
+
+  g_assert_cmpint(admit_text(store, "visible", "v", T0, "Mixed %_\" ÄBC 雪道鳥", 0),
+                  ==, GH_STORE_ADMIT_STORED);
+  g_assert_cmpint(admit_text(store, "hidden", "h", T0, "Mixed", 0), ==, GH_STORE_ADMIT_STORED);
+  g_assert_cmpint(admit_text(store, "expiring", "e", T0, "Mixed fleeting", T0 + 10),
+                  ==, GH_STORE_ADMIT_STORED);
+  g_assert_true(gh_store_exec(store, "UPDATE messages SET social_hidden=1 WHERE body='Mixed'", &error));
+  assert_search(store, "IXED %_\"", "visible");
+  g_assert_cmpint(sql_int(store,
+    "SELECT count(*) FROM temp.sqlite_schema WHERE name='messages_fts'"), ==, have_trigram);
+  g_test_message("Search index capability: %s", have_trigram ? "FTS5 trigram" : "scan only");
+  assert_search(store, "%_", "visible");
+  assert_search(store, "Äbc", "visible");
+  assert_search(store, "äbc", NULL); /* SQLite lower() is ASCII-only here. */
+  assert_search(store, "雪道鳥", "visible");
+  assert_search(store, "ix*", NULL);
+  assert_search(store, "fleeting", "expiring");
+  gh_clock_fake_advance(clock, 11 * G_USEC_PER_SEC);
+  assert_search(store, "fleeting", NULL);
+  assert_search(store, "mixed", "visible");
+  g_assert_true(gh_store_purge(store, 0, NULL, &error));
+  if (have_trigram)
+    g_assert_cmpint(sql_int(store,
+      "SELECT count(*) FROM temp.messages_fts WHERE body MATCH 'fleeting'"), ==, 0);
+
+  g_assert_true(gh_store_begin(store, &error));
+  g_assert_true(gh_store_exec(store, "UPDATE messages SET body='Replacement' WHERE social_hidden=0", &error));
+  assert_search(store, "placement", "visible");
+  gh_store_rollback(store);
+  assert_search(store, "placement", NULL);
+  assert_search(store, "mixed", "visible");
+  g_assert_true(gh_store_forget_conversation(store, find_conversation(store, "visible"), &error));
+  assert_search(store, "mixed", NULL);
+  if (have_trigram)
+    g_assert_cmpint(sql_int(store, "SELECT count(*) FROM temp.messages_fts WHERE body MATCH 'mixed'"), ==, 0);
+  g_assert_cmpint(admit_text(store, "new", "n", T0 + 12, "Mixed again", 0), ==, GH_STORE_ADMIT_STORED);
+  assert_search(store, "mixed", "new");
+  gh_store_close(store);
+
+  store = open_ok(keys, ACCOUNT_A, clock, GH_STORE_OPEN_NONE);
+  assert_search(store, "mixed", "new");
+  assert_search(store, "mixed", "new");
+  g_assert_cmpint(sql_int(store, "SELECT count(*) FROM main.sqlite_schema WHERE name='messages_fts'"), ==, 0);
+  /* A separate writer cannot fire this connection's TEMP triggers. The
+   * next search must not omit a body changed through that connection. */
+  FakeItem *item = g_hash_table_lookup(keys->items, ACCOUNT_A);
+  sqlite3 *other = NULL;
+  g_assert_cmpint(sqlite3_open_v2(gh_store_get_path(store), &other, SQLITE_OPEN_READWRITE, NULL), ==, SQLITE_OK);
+  gchar raw_key[2 * GH_STORE_KEY_SIZE + 4] = "x'";
+  for (guint i = 0; i < GH_STORE_KEY_SIZE; i++)
+    g_snprintf(raw_key + 2 + 2 * i, 3, "%02x", item->key[i]);
+  raw_key[sizeof raw_key - 2] = '\'';
+  g_assert_cmpint(sqlite3_key(other, raw_key, strlen(raw_key)), ==, SQLITE_OK);
+  g_assert_cmpint(sqlite3_exec(other, "UPDATE messages SET body='external candidate' WHERE body='Mixed again'",
+                               NULL, NULL, NULL), ==, SQLITE_OK);
+  g_assert_cmpint(sqlite3_close(other), ==, SQLITE_OK);
+  assert_search(store, "external", "new");
+  assert_search(store, "mixed", NULL);
+  gh_store_close(store);
+
+  /* Exercise the actual failed capability probe on the same database, not
+   * just the forced scan above. This connection starts without FTS5. */
+  store = open_ok(keys, ACCOUNT_A, clock, GH_STORE_OPEN_NONE);
+  g_assert_cmpint(sqlite3_drop_modules(gh_store_get_db(store), NULL), ==, SQLITE_OK);
+  assert_search(store, "external", "new");
+  g_assert_cmpint(sql_int(store, "SELECT count(*) FROM temp.sqlite_schema WHERE name='messages_fts'"), ==, 0);
+  g_assert_true(gh_store_forget_conversation(store, find_conversation(store, "new"), &error));
+  assert_search(store, "external", NULL);
+  g_assert_no_error(error);
+  gh_store_close(store);
+}
+
+static void
 test_admission_throughput(void)
 {
   enum { N_MESSAGES = 4000, N_ROOMS = 32 };
@@ -2754,6 +2863,7 @@ register_full_suite(void)
   g_test_add_func("/groundhog/store/st6/crash-forget", test_st6_crash_forget);
   g_test_add_func("/groundhog/store/st7/idempotent-admission", test_st7_idempotent_admission);
 #ifdef GH_STORE_TEST_HOOKS
+  g_test_add_func("/groundhog/store/search-index", test_message_search_index);
   if (g_test_perf())
     g_test_add_func("/groundhog/store/perf/admission", test_admission_throughput);
 #endif
