@@ -173,6 +173,7 @@ nostr-login stack with no GLib/GTK/GNOME dependency.
 %package -n libnostr-devel
 Summary:        Development files for libnostr
 Requires:       libnostr%{?_isa}         = %{version}-%{release}
+Requires:       libnostr-nips%{?_isa}    = %{version}-%{release}
 Requires:       libnostr-json-devel%{?_isa} = %{version}-%{release}
 Requires:       libnostrgo-devel%{?_isa} = %{version}-%{release}
 Requires:       openssl-devel
@@ -186,7 +187,7 @@ Requires:       nsync-devel
 Headers under %{_includedir}/nostr/ and the nostr.pc pkg-config metadata
 for the GLib-free (headless) libnostr ABI.
 
-# --- Sub-package: libnostr-nips (libnip19.so.0 + libnip34.so.0) -------------
+# --- Sub-package: libnostr-nips (shared NIP libraries) ---------------------
 %package -n libnostr-nips
 Summary:        Nostr NIP helper libraries for C (shared)
 Requires:       libnostr%{?_isa} = %{version}-%{release}
@@ -194,8 +195,9 @@ Requires:       libnostr%{?_isa} = %{version}-%{release}
 %description -n libnostr-nips
 Shared NIP libraries built on libnostr that more than one nostrc program
 links, shipped once in a single aggregate package (packaging plan decision
-D-6, nostrc-4c0o): libnip19.so.0 (NIP-19 bech32 entities) and
-libnip34.so.0 (NIP-34 git collaboration events).  Consumers include
+D-6, nostrc-4c0o): libnip19.so.0 (NIP-19 bech32 entities),
+libnip34.so.0 (NIP-34 git collaboration events), and libnip82.so.0
+(NIP-82 software application, release and asset events). Consumers include
 nostr-notify, nostr-share, nostr-settings and libhanami.  Pre-1.0: no ABI
 stability promise beyond the SONAME.
 
@@ -953,10 +955,10 @@ rmdir --ignore-fail-on-non-empty %{buildroot}%{_datadir}/dbus-1/services 2>/dev/
 rmdir --ignore-fail-on-non-empty %{buildroot}%{_datadir}/dbus-1          2>/dev/null || :
 #
 #    b) NIP libraries (D-6): the shared ones a shipped binary links
-#       (libnip19, libnip34) carry SONAMEs and ship once in libnostr-nips
+#       (libnip19, libnip34, libnip82) carry SONAMEs and ship once in libnostr-nips
 #       (nostrc-4c0o / prqu.6 -- previously this deleted libnip19.so while
-#       nostr-notify-daemon linked it).  Only their unversioned link-time
-#       symlinks are dropped (no -devel yet).  Everything else here is
+#       nostr-notify-daemon linked it). Drop the nip19/nip34 development
+#       symlinks only; nip82.so ships in libnostr-devel. Everything else here is
 #       unused by shipped binaries or needed only by the unpackaged signer
 #       daemon (nip55l).  Some NIP CMakeLists use GNUInstallDirs
 #       (%{_libdir}=/usr/lib64) and some hardcode `lib` (/usr/lib on
@@ -1166,6 +1168,7 @@ fi
 
 %files -n libnostr-devel
 %{_libdir}/libnostr.so
+%{_libdir}/libnip82.so
 %{_libdir}/pkgconfig/nostr.pc
 %{_includedir}/nostr/
 
@@ -1175,6 +1178,8 @@ fi
 %{_libdir}/libnip19.so.0.*
 %{_libdir}/libnip34.so.0
 %{_libdir}/libnip34.so.0.*
+%{_libdir}/libnip82.so.0
+%{_libdir}/libnip82.so.0.*
 
 %files -n libnostrgo
 %license LICENSE
