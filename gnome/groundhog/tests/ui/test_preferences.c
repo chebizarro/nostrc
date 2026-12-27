@@ -76,6 +76,8 @@ drain_idle(void)
 static const char *const not_preferences[] = {
   "current-npub", "current-backend", "backend-migration-version", "signer-method",
   "window-width", "window-height", "window-maximized",
+  /* Onboarding's read-only choice (nostrc-qp24.63): state, not a setting. */
+  "onboarding-read-only-chosen",
 };
 
 /* Charter §7.11, one row each. */
