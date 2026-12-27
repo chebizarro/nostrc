@@ -559,6 +559,9 @@ G_DECLARE_FINAL_TYPE(GhMlsGroup, gh_mls_group, GH, MLS_GROUP, GObject)
  * longer its state, and withdrawn messages of that branch -- which other
  * members never saw -- are marked (gh_message_get_withdrawn()), for good. */
 const gchar *gh_mls_group_get_group_id(GhMlsGroup *self);
+/* Consume this group's latest session-local conflict notice, if any. */
+gboolean gh_mls_group_take_conflict(GhMlsGroup *self, guint *withdrawn, guint *undone);
+
 const gchar *gh_mls_group_get_room_id(GhMlsGroup *self);
 const gchar *gh_mls_group_get_name(GhMlsGroup *self);
 const gchar *gh_mls_group_get_description(GhMlsGroup *self);

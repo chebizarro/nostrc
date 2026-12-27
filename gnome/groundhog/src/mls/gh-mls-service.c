@@ -109,6 +109,9 @@ struct _GhMlsGroup {
   gchar *name;
   gchar *description;
   guint64 epoch;
+  gboolean conflict_pending;
+  guint conflict_withdrawn;
+  guint conflict_undone;
   gboolean active;
   GhMlsGroupEnd end;
   gchar *removed_by;         /* hex, or NULL */
@@ -785,6 +788,26 @@ isolation_label(GhMlsGroup *group)
 
 /* ---- GhMlsGroup --------------------------------------------------------------------- */
 
+static void
+remember_conflict(GhMlsGroup *self, guint withdrawn, guint undone)
+{
+  self->conflict_withdrawn = withdrawn;
+  self->conflict_undone = undone;
+  self->conflict_pending = TRUE;
+}
+
+gboolean
+gh_mls_group_take_conflict(GhMlsGroup *self, guint *withdrawn, guint *undone)
+{
+  g_return_val_if_fail(GH_IS_MLS_GROUP(self), FALSE);
+  if (!self->conflict_pending)
+    return FALSE;
+  *withdrawn = self->conflict_withdrawn;
+  *undone = self->conflict_undone;
+  self->conflict_pending = FALSE;
+  return TRUE;
+}
+
 const gchar *
 gh_mls_group_get_group_id(GhMlsGroup *self)
 {
@@ -1190,8 +1213,9 @@ gh_mls_group_class_init(GhMlsGroupClass *klass)
     g_signal_new("member-left", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL,
                  NULL, G_TYPE_NONE, 1, G_TYPE_STRING);
   group_signals[GROUP_SIGNAL_CONFLICT_RESOLVED] =
-    g_signal_new("conflict-resolved", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL,
-                 NULL, NULL, G_TYPE_NONE, 2, G_TYPE_UINT, G_TYPE_UINT);
+    g_signal_new_class_handler("conflict-resolved", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_FIRST,
+                               G_CALLBACK(remember_conflict), NULL, NULL, NULL,
+                               G_TYPE_NONE, 2, G_TYPE_UINT, G_TYPE_UINT);
 }
 
 static void
