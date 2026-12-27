@@ -1474,6 +1474,15 @@ test_st7_idempotent_admission(void)
   g_assert_cmpint(sql_int(store, "SELECT count(*) FROM seen WHERE ns = 1"), ==, 2);
   g_assert_true(is_seen(store, GH_STORE_SEEN_WRAP, second.wrap));
 
+  /* Reuse the cached INSERT with different bindings and a NULL body. */
+  TestMessage another;
+  test_message_init(&another, "another room", "other rumor", NULL, T0 + 1, NULL);
+  g_assert_cmpint(admit_ok(store, &another.message), ==, GH_STORE_ADMIT_STORED);
+  g_assert_cmpint(sql_int(store, "SELECT count(*) FROM messages WHERE backend_msg_id = '%s'"
+                          " AND body IS NULL", another.rumor), ==, 1);
+  g_assert_true(is_seen(store, GH_STORE_SEEN_WRAP, another.wrap));
+  test_message_clear(&another);
+
   /* Our own message coming back from our inbox as a self-copy. */
   gint64 conversation = find_conversation(store, "conversation");
   gint64 outbox = enqueue_text(store, conversation, "mine", "sent by me", &error);
@@ -1497,6 +1506,48 @@ test_st7_idempotent_admission(void)
   test_message_clear(&self);
   gh_store_close(store);
 }
+
+#ifdef GH_STORE_TEST_HOOKS
+static void
+test_admission_throughput(void)
+{
+  enum { N_MESSAGES = 4000, N_ROOMS = 32 };
+  TestMessage *messages = g_new0(TestMessage, N_MESSAGES);
+  gchar *rooms[N_ROOMS] = { 0 };
+  for (guint i = 0; i < N_ROOMS; i++)
+    rooms[i] = g_strdup_printf("room-%u", i);
+  for (guint i = 0; i < N_MESSAGES; i++) {
+    g_autofree gchar *seed = g_strdup_printf("message-%u", i);
+    test_message_init(&messages[i], rooms[i % N_ROOMS], seed, NULL, T0 + i, "backfill payload");
+  }
+  for (guint run = 0; run < 6; run++) {
+    const gboolean cached = run % 2 == 1;
+    g_autoptr(FakeKeys) keys = fake_keys_new();
+    GhStore *store = open_ok(keys, ACCOUNT_A, NULL, GH_STORE_OPEN_CREATE);
+    gh_store_test_set_uncached(!cached);
+    gint64 start = g_get_monotonic_time();
+    for (guint i = 0; i < N_MESSAGES; i++)
+      g_assert_cmpint(admit_ok(store, &messages[i].message), ==, GH_STORE_ADMIT_STORED);
+    g_test_message("%s: %u admissions in %.1f ms", cached ? "cached" : "per-call prepare",
+                   N_MESSAGES, (g_get_monotonic_time() - start) / 1000.0);
+    gh_store_test_set_uncached(FALSE);
+    gh_store_close(store);
+    store = open_ok(keys, ACCOUNT_A, NULL, GH_STORE_OPEN_NONE);
+    g_assert_cmpint(sql_int(store, "SELECT count(*) FROM messages"), ==, N_MESSAGES);
+    g_assert_cmpint(admit_ok(store, &messages[0].message), ==, GH_STORE_ADMIT_DUPLICATE);
+    gh_store_close(store);
+    GhStoreConfig config = config_for(keys, ACCOUNT_A, NULL);
+    g_autoptr(GError) error = NULL;
+    g_assert_true(gh_store_forget_account(&config, NULL, &error));
+    g_assert_no_error(error);
+  }
+  for (guint i = 0; i < N_MESSAGES; i++)
+    test_message_clear(&messages[i]);
+  g_free(messages);
+  for (guint i = 0; i < N_ROOMS; i++)
+    g_free(rooms[i]);
+}
+#endif
 
 /* ---- ST-9 forget conversation ----------------------------------------------------------------- */
 
@@ -2702,6 +2753,10 @@ register_full_suite(void)
   g_test_add_func("/groundhog/store/st6/crash-purge", test_st6_crash_purge);
   g_test_add_func("/groundhog/store/st6/crash-forget", test_st6_crash_forget);
   g_test_add_func("/groundhog/store/st7/idempotent-admission", test_st7_idempotent_admission);
+#ifdef GH_STORE_TEST_HOOKS
+  if (g_test_perf())
+    g_test_add_func("/groundhog/store/perf/admission", test_admission_throughput);
+#endif
   g_test_add_func("/groundhog/store/st9/forget-conversation", test_st9_forget_conversation);
   g_test_add_func("/groundhog/store/st10/disk-full-admission", test_st10_disk_full_admission);
   g_test_add_func("/groundhog/store/st10/disk-full-enqueue", test_st10_disk_full_enqueue);

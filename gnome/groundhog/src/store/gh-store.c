@@ -47,8 +47,19 @@ G_DEFINE_QUARK(gh-store-error-quark, gh_store_error)
 static const gchar account_dir_domain[] = "groundhog/v1/account-dir";
 static const gchar *const store_sidecars[] = { "-wal", "-shm", "-journal" };
 
+/* Only fixed statements on the admission/outbox hot paths are retained. */
+typedef enum {
+  ST_SEEN_INSERT, ST_TAKE_DELETION, ST_ROOM_LOOKUP, ST_ROOM_INSERT,
+  ST_ADMIT_MESSAGE, ST_ADMIT_ACTIVITY, ST_ADMIT_PARTICIPANT,
+  ST_ENQUEUE_LOOKUP, ST_ENQUEUE_ROOM, ST_ENQUEUE_OUTBOX, ST_ENQUEUE_MESSAGE,
+  ST_ENQUEUE_CHAT, ST_ENQUEUE_OTHER,
+  ST_SEAL_LOOKUP, ST_SEAL_EVENT, ST_SEAL_TARGET, ST_SEAL_STATE,
+  ST_COUNT
+} StoreStatementId;
+
 struct _GhStore {
   struct sqlite3 *db;
+  sqlite3_stmt *statements[ST_COUNT]; /* idle statements owned by this connection */
   gchar *account_pubkey;
   gchar *store_id;
   gchar *data_dir;        /* canonical; NULL when ephemeral */
@@ -102,6 +113,13 @@ static gchar *armed_cut;
 static guint armed_nth;
 static guint armed_hits;
 static gint64 test_uid = -1;
+static gboolean test_uncached;
+
+void
+gh_store_test_set_uncached(gboolean uncached)
+{
+  test_uncached = uncached;
+}
 static gchar *fail_cursor_prefix;
 
 void
@@ -870,6 +888,47 @@ store_prepare(GhStore *store, const char *sql, GError **error)
   return NULL;
 }
 
+typedef struct {
+  sqlite3_stmt *stmt;
+  sqlite3_stmt **slot;
+} StoreStatement;
+
+static void
+store_statement_clear(StoreStatement *handle)
+{
+  if (!handle->stmt)
+    return;
+  if (handle->slot && !*handle->slot) {
+    /* reset returns the previous step error, already reported by the caller. */
+    sqlite3_reset(handle->stmt);
+    sqlite3_clear_bindings(handle->stmt);
+    *handle->slot = handle->stmt;
+  } else {
+    sqlite3_finalize(handle->stmt);
+  }
+  *handle = (StoreStatement){ 0 };
+}
+
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(StoreStatement, store_statement_clear)
+
+static sqlite3_stmt *
+store_cached_prepare(GhStore *store, StoreStatement *handle, StoreStatementId id,
+                     const char *sql, GError **error)
+{
+#ifdef GH_STORE_TEST_HOOKS
+  if (!test_uncached)
+#endif
+    handle->slot = &store->statements[id];
+  if (handle->slot && *handle->slot) {
+    if (!store_txn_alive(store, error))
+      return NULL;
+    handle->stmt = g_steal_pointer(handle->slot);
+  } else {
+    handle->stmt = store_prepare(store, sql, error);
+  }
+  return handle->stmt;
+}
+
 /* Steps a statement that returns no rows. */
 static gboolean
 store_step_done(GhStore *store, sqlite3_stmt *stmt, const gchar *what, GError **error)
@@ -1604,6 +1663,8 @@ static void
 store_free(GhStore *store)
 {
   if (store->db) {
+    for (guint i = 0; i < ST_COUNT; i++)
+      g_clear_pointer(&store->statements[i], sqlite3_finalize);
     if (sqlite3_close(store->db) != SQLITE_OK) {
       g_critical("GhStore closed with unfinalized statements");
       sqlite3_close_v2(store->db);
@@ -2194,8 +2255,9 @@ static gboolean
 conversation_lookup(GhStore *store, GhStoreBackend backend, const gchar *backend_key,
                     gboolean *found, gint64 *id, gint64 *forgotten_before, GError **error)
 {
+  g_auto(StoreStatement) handle = { 0 };
   *found = FALSE;
-  sqlite3_stmt *stmt = store_prepare(store,
+  sqlite3_stmt *stmt = store_cached_prepare(store, &handle, ST_ROOM_LOOKUP,
     "SELECT id, forgotten_before FROM conversations WHERE backend = ?1 AND backend_key = ?2",
     error);
   if (!stmt)
@@ -2208,10 +2270,8 @@ conversation_lookup(GhStore *store, GhStoreBackend backend, const gchar *backend
     if (forgotten_before)
       *forgotten_before = sqlite3_column_int64(stmt, 1);
   }
-  sqlite3_finalize(stmt);
   return ok;
 fail:
-  sqlite3_finalize(stmt);
   return FALSE;
 }
 
@@ -2220,7 +2280,8 @@ conversation_insert(GhStore *store, GhStoreBackend backend, const gchar *backend
                     gint64 created_at, gint64 last_activity, GhStoreRequestState state,
                     gint64 *id, GError **error)
 {
-  sqlite3_stmt *stmt = store_prepare(store,
+  g_auto(StoreStatement) handle = { 0 };
+  sqlite3_stmt *stmt = store_cached_prepare(store, &handle, ST_ROOM_INSERT,
     "INSERT INTO conversations (backend, backend_key, created_at, last_activity, "
     "request_state, disappearing_s) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", error);
   if (!stmt)
@@ -2238,10 +2299,8 @@ conversation_insert(GhStore *store, GhStoreBackend backend, const gchar *backend
   gboolean ok = store_step_done(store, stmt, "Creating a conversation", error);
   if (ok)
     *id = sqlite3_last_insert_rowid(store->db);
-  sqlite3_finalize(stmt);
   return ok;
 fail:
-  sqlite3_finalize(stmt);
   return FALSE;
 }
 
@@ -2839,7 +2898,8 @@ static gboolean
 seen_insert(GhStore *store, GhStoreSeenNs ns, const gchar *id, gint64 now,
             gboolean *inserted, GError **error)
 {
-  sqlite3_stmt *stmt = store_prepare(store,
+  g_auto(StoreStatement) handle = { 0 };
+  sqlite3_stmt *stmt = store_cached_prepare(store, &handle, ST_SEEN_INSERT,
     "INSERT INTO seen (ns, id, first_seen) VALUES (?1, ?2, ?3) "
     "ON CONFLICT (ns, id) DO NOTHING", error);
   if (!stmt)
@@ -2850,10 +2910,8 @@ seen_insert(GhStore *store, GhStoreSeenNs ns, const gchar *id, gint64 now,
   gboolean ok = store_step_done(store, stmt, "Recording a seen id", error);
   if (ok && inserted)
     *inserted = sqlite3_changes(store->db) > 0;
-  sqlite3_finalize(stmt);
   return ok;
 fail:
-  sqlite3_finalize(stmt);
   return FALSE;
 }
 
@@ -3012,9 +3070,10 @@ take_deletion_marker(GhStore *store, GhStoreBackend backend, const gchar *backen
                      const gchar *msg_id, const gchar *author, gboolean *out_found,
                      GError **error)
 {
+  g_auto(StoreStatement) handle = { 0 };
   *out_found = FALSE;
   g_autofree gchar *room = marker_room(backend, backend_key);
-  sqlite3_stmt *stmt = store_prepare(store,
+  sqlite3_stmt *stmt = store_cached_prepare(store, &handle, ST_TAKE_DELETION,
     "DELETE FROM reaction_tombstones WHERE reaction_msg_id = ?1 AND room_id = ?2 "
     "AND sender_pubkey = ?3", error);
   if (!stmt)
@@ -3025,10 +3084,8 @@ take_deletion_marker(GhStore *store, GhStoreBackend backend, const gchar *backen
   gboolean ok = store_step_done(store, stmt, "Looking up a deletion request", error);
   if (ok)
     *out_found = sqlite3_changes(store->db) > 0;
-  sqlite3_finalize(stmt);
   return ok;
 fail:
-  sqlite3_finalize(stmt);
   return FALSE;
 }
 
@@ -3205,6 +3262,7 @@ static gboolean
 admit_locked(GhStore *store, const GhStoreMessage *m, gint64 now,
              GhStoreAdmitResult *result, gint64 *message_id, GError **error)
 {
+  g_auto(StoreStatement) handle = { 0 };
   sqlite3_stmt *stmt = NULL;
   gboolean fresh = FALSE;
   gboolean found = FALSE;
@@ -3257,7 +3315,7 @@ admit_locked(GhStore *store, const GhStoreMessage *m, gint64 now,
     return FALSE;
   STORE_CUT("admit", "conversation");
 
-  stmt = store_prepare(store,
+  stmt = store_cached_prepare(store, &handle, ST_ADMIT_MESSAGE,
     "INSERT INTO messages (conversation_id, backend_msg_id, sender_pubkey, kind, "
     "created_at, received_at, direction, body, raw_json, reply_to, expires_at, mls_epoch, social_hidden, social_content_hidden, social_subject, buzz_thread_parent) "
     "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15) "
@@ -3282,7 +3340,7 @@ admit_locked(GhStore *store, const GhStoreMessage *m, gint64 now,
   BIND(bind_text(stmt, 15, m->buzz_thread_parent));
   if (!store_step_done(store, stmt, "Storing a message", error))
     goto fail;
-  g_clear_pointer(&stmt, sqlite3_finalize);
+  store_statement_clear(&handle);
   if (sqlite3_changes(store->db) == 0) {
     /* Stored before its seen row existed (e.g. imported); now consistent. */
     *result = GH_STORE_ADMIT_DUPLICATE;
@@ -3296,7 +3354,7 @@ admit_locked(GhStore *store, const GhStoreMessage *m, gint64 now,
   if (!m->social_hidden) {
   /* The title follows the newest stored message (this one is already in),
    * however late older ones arrive through backfill. */
-  stmt = store_prepare(store,
+  stmt = store_cached_prepare(store, &handle, ST_ADMIT_ACTIVITY,
     "UPDATE conversations SET unread_count = unread_count + ?1, "
     "title = CASE WHEN ?2 IS NOT NULL AND ?3 >= (SELECT max(created_at) FROM messages "
     "WHERE conversation_id = ?4 AND social_hidden = 0) THEN ?2 ELSE title END, "
@@ -3310,12 +3368,12 @@ admit_locked(GhStore *store, const GhStoreMessage *m, gint64 now,
   BIND(sqlite3_bind_int64(stmt, 4, conversation_id));
   if (!store_step_done(store, stmt, "Updating a conversation", error))
     goto fail;
-  g_clear_pointer(&stmt, sqlite3_finalize);
+  store_statement_clear(&handle);
   }
   STORE_CUT("admit", "conversation-updated");
 
   if (m->participants && m->participants[0]) {
-    stmt = store_prepare(store,
+    stmt = store_cached_prepare(store, &handle, ST_ADMIT_PARTICIPANT,
       "INSERT INTO participants (conversation_id, pubkey) VALUES (?1, ?2) "
       "ON CONFLICT (conversation_id, pubkey) DO NOTHING", error);
     if (!stmt)
@@ -3327,14 +3385,13 @@ admit_locked(GhStore *store, const GhStoreMessage *m, gint64 now,
       if (!store_step_done(store, stmt, "Recording a participant", error))
         goto fail;
     }
-    g_clear_pointer(&stmt, sqlite3_finalize);
+    store_statement_clear(&handle);
   }
   STORE_CUT("admit", "participants");
   *result = GH_STORE_ADMIT_STORED;
   return TRUE;
 
 fail:
-  sqlite3_finalize(stmt);
   return FALSE;
 }
 
@@ -3410,13 +3467,14 @@ static gboolean
 enqueue_locked(GhStore *store, const GhStoreOutgoing *o, gint64 now,
                gint64 *outbox_id, gint64 *message_id, GError **error)
 {
+  g_auto(StoreStatement) handle = { 0 };
   sqlite3_stmt *stmt = NULL;
   gboolean has_row = FALSE;
   gint64 backend = 0;
   g_autofree gchar *seen_key = NULL;
 
   /* Idempotent on op_id: a repeat after a crash or retry changes nothing. */
-  stmt = store_prepare(store,
+  stmt = store_cached_prepare(store, &handle, ST_ENQUEUE_LOOKUP,
     "SELECT o.id, (SELECT m.id FROM messages m WHERE m.outbox_id = o.id) "
     "FROM outbox o WHERE o.op_id = ?1", error);
   if (!stmt)
@@ -3427,12 +3485,11 @@ enqueue_locked(GhStore *store, const GhStoreOutgoing *o, gint64 now,
   if (has_row) {
     *outbox_id = sqlite3_column_int64(stmt, 0);
     *message_id = sqlite3_column_int64(stmt, 1);
-    sqlite3_finalize(stmt);
     return TRUE;
   }
-  g_clear_pointer(&stmt, sqlite3_finalize);
+  store_statement_clear(&handle);
 
-  stmt = store_prepare(store, "SELECT backend, backend_key FROM conversations WHERE id = ?1",
+  stmt = store_cached_prepare(store, &handle, ST_ENQUEUE_ROOM, "SELECT backend, backend_key FROM conversations WHERE id = ?1",
                        error);
   if (!stmt)
     return FALSE;
@@ -3449,7 +3506,7 @@ enqueue_locked(GhStore *store, const GhStoreOutgoing *o, gint64 now,
   if (backend == GH_STORE_BACKEND_NIP29 &&
       !buzz_seen_key(store, key, o->backend_msg_id, &seen_key, error))
     goto fail;
-  g_clear_pointer(&stmt, sqlite3_finalize);
+  store_statement_clear(&handle);
   if (o->buzz_thread_parent && backend != GH_STORE_BACKEND_NIP29) {
     g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_INVALID,
                         "Only NIP-29 messages support a Buzz parent");
@@ -3466,7 +3523,7 @@ enqueue_locked(GhStore *store, const GhStoreOutgoing *o, gint64 now,
       !check_hex("The event id", o->backend_msg_id, 64, 64, FALSE, error))
     return FALSE;
 
-  stmt = store_prepare(store,
+  stmt = store_cached_prepare(store, &handle, ST_ENQUEUE_OUTBOX,
     "INSERT INTO outbox (conversation_id, op_id, backend, state, rumor_json, created_at) "
     "VALUES (?1, ?2, ?3, ?4, ?5, ?6)", error);
   if (!stmt)
@@ -3479,11 +3536,11 @@ enqueue_locked(GhStore *store, const GhStoreOutgoing *o, gint64 now,
   BIND(sqlite3_bind_int64(stmt, 6, now));
   if (!store_step_done(store, stmt, "Queueing a message", error))
     goto fail;
-  g_clear_pointer(&stmt, sqlite3_finalize);
+  store_statement_clear(&handle);
   *outbox_id = sqlite3_last_insert_rowid(store->db);
   STORE_CUT("enqueue", "outbox");
 
-  stmt = store_prepare(store,
+  stmt = store_cached_prepare(store, &handle, ST_ENQUEUE_MESSAGE,
     "INSERT INTO messages (conversation_id, backend_msg_id, sender_pubkey, kind, "
     "created_at, received_at, direction, body, raw_json, reply_to, expires_at, outbox_id, mls_epoch, buzz_thread_parent) "
     "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)", error);
@@ -3506,7 +3563,7 @@ enqueue_locked(GhStore *store, const GhStoreOutgoing *o, gint64 now,
   BIND(bind_text(stmt, 14, o->buzz_thread_parent));
   if (!store_step_done(store, stmt, "Storing an outgoing message", error))
     goto fail;
-  g_clear_pointer(&stmt, sqlite3_finalize);
+  store_statement_clear(&handle);
   *message_id = sqlite3_last_insert_rowid(store->db);
   if (!insert_media_ids(store, *message_id, o->media_ids, error))
     return FALSE;
@@ -3526,7 +3583,7 @@ enqueue_locked(GhStore *store, const GhStoreOutgoing *o, gint64 now,
    * not something written there: the draft and the last activity stay
    * (nostrc-knbkr). */
   gboolean chat = o->kind != 5 && o->kind != 7;
-  stmt = store_prepare(store, chat
+  stmt = store_cached_prepare(store, &handle, chat ? ST_ENQUEUE_CHAT : ST_ENQUEUE_OTHER, chat
     ? "UPDATE conversations SET draft = NULL, last_activity = MAX(last_activity, ?1), "
       "request_state = 0 WHERE id = ?2"
     : "UPDATE conversations SET request_state = 0 WHERE id = ?2", error);
@@ -3536,7 +3593,7 @@ enqueue_locked(GhStore *store, const GhStoreOutgoing *o, gint64 now,
   BIND(sqlite3_bind_int64(stmt, 2, o->conversation_id));
   if (!store_step_done(store, stmt, "Clearing a draft", error))
     goto fail;
-  g_clear_pointer(&stmt, sqlite3_finalize);
+  store_statement_clear(&handle);
   /* The cleared draft's sync tombstone and the blank events its known
    * identifiers are owed (plan §3.7 "Atomic clear at send") commit with the
    * message or not at all. */
@@ -3546,7 +3603,6 @@ enqueue_locked(GhStore *store, const GhStoreOutgoing *o, gint64 now,
   return TRUE;
 
 fail:
-  sqlite3_finalize(stmt);
   return FALSE;
 }
 
@@ -3617,12 +3673,14 @@ static gboolean
 seal_locked(GhStore *store, gint64 outbox_id, const GhStoreSealedEvent *events,
             gsize n_events, GError **error)
 {
+  g_auto(StoreStatement) handle = { 0 };
+  g_auto(StoreStatement) target_handle = { 0 };
   sqlite3_stmt *stmt = NULL;
   sqlite3_stmt *targets = NULL;
   gboolean has_row = FALSE;
   gint64 state = 0;
 
-  stmt = store_prepare(store, "SELECT state FROM outbox WHERE id = ?1", error);
+  stmt = store_cached_prepare(store, &handle, ST_SEAL_LOOKUP, "SELECT state FROM outbox WHERE id = ?1", error);
   if (!stmt)
     return FALSE;
   BIND(sqlite3_bind_int64(stmt, 1, outbox_id));
@@ -3633,7 +3691,7 @@ seal_locked(GhStore *store, gint64 outbox_id, const GhStoreSealedEvent *events,
     goto fail;
   }
   state = sqlite3_column_int64(stmt, 0);
-  g_clear_pointer(&stmt, sqlite3_finalize);
+  store_statement_clear(&handle);
   if (state != GH_STORE_OUTBOX_QUEUED && state != GH_STORE_OUTBOX_SEALING) {
     g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_STATE,
                         "This message is already sealed: its stored events are "
@@ -3641,10 +3699,10 @@ seal_locked(GhStore *store, gint64 outbox_id, const GhStoreSealedEvent *events,
     return FALSE;
   }
 
-  stmt = store_prepare(store,
+  stmt = store_cached_prepare(store, &handle, ST_SEAL_EVENT,
     "INSERT INTO outbox_events (outbox_id, role, target_pubkey, event_id, event_json, "
     "not_before, no_inbox) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", error);
-  targets = stmt ? store_prepare(store,
+  targets = stmt ? store_cached_prepare(store, &target_handle, ST_SEAL_TARGET,
     "INSERT INTO outbox_targets (outbox_event_id, relay_url) VALUES (?1, ?2) "
     "ON CONFLICT (outbox_event_id, relay_url) DO NOTHING", error) : NULL;
   if (!stmt || !targets)
@@ -3673,23 +3731,21 @@ seal_locked(GhStore *store, gint64 outbox_id, const GhStoreSealedEvent *events,
     }
     STORE_CUT("seal", "targets");
   }
-  g_clear_pointer(&stmt, sqlite3_finalize);
-  g_clear_pointer(&targets, sqlite3_finalize);
+  store_statement_clear(&handle);
+  store_statement_clear(&target_handle);
 
-  stmt = store_prepare(store, "UPDATE outbox SET state = ?1 WHERE id = ?2", error);
+  stmt = store_cached_prepare(store, &handle, ST_SEAL_STATE, "UPDATE outbox SET state = ?1 WHERE id = ?2", error);
   if (!stmt)
     return FALSE;
   BIND(sqlite3_bind_int64(stmt, 1, GH_STORE_OUTBOX_SEALED));
   BIND(sqlite3_bind_int64(stmt, 2, outbox_id));
   if (!store_step_done(store, stmt, "Marking a message sealed", error))
     goto fail;
-  g_clear_pointer(&stmt, sqlite3_finalize);
+  store_statement_clear(&handle);
   STORE_CUT("seal", "state");
   return TRUE;
 
 fail:
-  sqlite3_finalize(stmt);
-  sqlite3_finalize(targets);
   return FALSE;
 }
 

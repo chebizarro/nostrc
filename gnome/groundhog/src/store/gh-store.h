@@ -855,6 +855,7 @@ GStrv gh_store_test_list_cut_points(const gchar *prefix);
 void gh_store_test_set_uid(gint64 uid);
 /* Fail one matching cursor write, as a full/read-only store would. */
 void gh_store_test_fail_cursor_once(const gchar *scope_prefix);
+void gh_store_test_set_uncached(gboolean uncached);
 #endif
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(GhStore, gh_store_close)
