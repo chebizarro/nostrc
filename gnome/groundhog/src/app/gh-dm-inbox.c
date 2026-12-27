@@ -5,6 +5,9 @@
 #include "gh-identity.h"
 #include "gh-nip17-inbox.h"
 #include "gh-signer.h"
+#ifdef GH_DM_INBOX_NIP11
+#include "gh-nip11.h"
+#endif
 
 #include <errno.h>
 #include <glib/gstdio.h>
@@ -25,6 +28,8 @@ enum { BACKFILL_UNKNOWN, BACKFILL_PAGING, BACKFILL_COMPLETE, BACKFILL_INCOMPLETE
 typedef struct {
   GhDmInbox *inbox;       /* owner; an endpoint dies with its session */
   gchar *url;
+  guint limit;            /* this endpoint's effective REQ limit */
+  gboolean advertised_limit;
   /* The live REQ {since, limit} on its own scope, so that what it delivers
    * is this relay's alone (a shared scope dedups across relays). */
   GhRelayScope *live;
@@ -82,6 +87,9 @@ struct _GhDmInbox {
   gboolean custom_auth;
   guint max_in_flight;
   guint req_limit;
+#ifdef GH_DM_INBOX_NIP11
+  GhNetHttp *nip11_http;
+#endif
   guint max_pages;
   /* Storage mode (gh_dm_inbox_new_with_storage): no files of its own; runs
    * only with a grant for the current generation. */
@@ -676,7 +684,7 @@ inbox_filters(const gchar *pubkey_hex, gint64 since, gint64 until, guint limit)
 static GhRelayScope *
 new_scope(GhDmInbox *self, Endpoint *endpoint, gint64 until, GhRelayScopeFunc callback)
 {
-  NostrFilters *filters = inbox_filters(self->pubkey_hex, self->since, until, self->limit);
+  NostrFilters *filters = inbox_filters(self->pubkey_hex, self->since, until, endpoint->limit);
   if (!filters)
     return NULL;
   GhRelayScope *scope = self->custom_transport
@@ -825,9 +833,11 @@ finish_page(GhDmInbox *self, Endpoint *endpoint)
    * exceed the relay's real cap (live wraps before EOSE, caps by time), and
    * a page that made progress but is smaller than that may still be cut. */
   guint most = endpoint->run_max;
-  endpoint->run_max = MIN(MAX(most, events), self->limit);
+  endpoint->run_max = MIN(MAX(most, events), endpoint->limit);
   gboolean stuck = oldest >= until;
-  if (events < gh_relay_page_threshold(self->limit) || (stuck && events < most)) {
+  guint threshold = endpoint->advertised_limit ? endpoint->limit
+                                               : gh_relay_page_threshold(endpoint->limit);
+  if (events < threshold || (!endpoint->advertised_limit && stuck && events < most)) {
     end_run(self, endpoint, TRUE); /* nothing older remains */
     return;
   }
@@ -856,7 +866,9 @@ finish_page(GhDmInbox *self, Endpoint *endpoint)
 static void
 judge_live(GhDmInbox *self, Endpoint *endpoint)
 {
-  if (endpoint->live_events < gh_relay_page_threshold(self->limit)) {
+  guint threshold = endpoint->advertised_limit ? endpoint->limit
+                                               : gh_relay_page_threshold(endpoint->limit);
+  if (endpoint->live_events < threshold) {
     endpoint->backfill = BACKFILL_COMPLETE;
     return;
   }
@@ -1002,6 +1014,7 @@ endpoint_new(GhDmInbox *self, const gchar *url)
   Endpoint *endpoint = g_new0(Endpoint, 1);
   endpoint->inbox = self;
   endpoint->url = g_strdup(url);
+  endpoint->limit = self->limit;
   endpoint->round_oldest = G_MAXINT64;
   return endpoint;
 }
@@ -1122,6 +1135,56 @@ teardown_session(GhDmInbox *self)
 }
 
 static void
+start_live(GhDmInbox *self, Endpoint *endpoint)
+{
+  endpoint->live = new_scope(self, endpoint, 0, on_live_update);
+  if (endpoint->live)
+    gh_relay_scope_start(endpoint->live);
+  else
+    set_failed(endpoint, "Could not open the inbox subscription", FALSE);
+}
+
+#ifdef GH_DM_INBOX_NIP11
+typedef struct {
+  GWeakRef inbox;
+  guint64 session;
+  gchar *url;
+} LimitProbe;
+
+static void
+limit_probed(GObject *source G_GNUC_UNUSED, GAsyncResult *result, gpointer data)
+{
+  LimitProbe *probe = data;
+  g_autoptr(GhNip11Document) doc = gh_nip11_fetch_document_finish(result, NULL);
+  g_autoptr(GhDmInbox) self = g_weak_ref_get(&probe->inbox);
+  if (self && self->session == probe->session) {
+    Endpoint *endpoint = g_hash_table_lookup(self->endpoints, probe->url);
+    if (endpoint) {
+      guint limit = doc ? gh_nip11_document_get_max_limit(doc) : 0;
+      if (limit > 0) {
+        endpoint->limit = MIN(endpoint->limit, limit);
+        endpoint->advertised_limit = TRUE;
+      }
+      start_live(self, endpoint);
+      refresh(self);
+    }
+  }
+  g_weak_ref_clear(&probe->inbox);
+  g_free(probe->url);
+  g_free(probe);
+}
+
+void
+gh_dm_inbox_set_nip11_http(GhDmInbox *self, GhNetHttp *http)
+{
+  g_return_if_fail(GH_IS_DM_INBOX(self));
+  g_return_if_fail(GH_IS_NET_HTTP(http));
+  g_return_if_fail(!self->urls);
+  g_set_object(&self->nip11_http, http);
+}
+#endif
+
+static void
 start_session(GhDmInbox *self, GStrv urls)
 {
   self->urls = urls;
@@ -1129,20 +1192,26 @@ start_session(GhDmInbox *self, GStrv urls)
   self->limit = self->req_limit;
   self->cancellable = g_cancellable_new();
   requeue_carry(self);
-  /* Every endpoint and its scope exist before any scope starts, so a
-   * synchronous open failure lands on its own endpoint. */
+  /* Establish the complete endpoint set before any synchronous open
+   * failure or asynchronously reported limit can affect the inbox state. */
   for (guint i = 0; urls[i]; i++) {
     Endpoint *endpoint = endpoint_new(self, urls[i]);
-    endpoint->live = new_scope(self, endpoint, 0, on_live_update);
-    if (endpoint->live)
-      g_hash_table_insert(self->endpoints, endpoint->url, endpoint);
-    else
-      endpoint_free(endpoint);
+    g_hash_table_insert(self->endpoints, endpoint->url, endpoint);
   }
   for (guint i = 0; urls[i]; i++) {
     Endpoint *endpoint = g_hash_table_lookup(self->endpoints, urls[i]);
-    if (endpoint && endpoint->live)
-      gh_relay_scope_start(endpoint->live);
+#ifdef GH_DM_INBOX_NIP11
+    if (self->nip11_http) {
+      LimitProbe *probe = g_new0(LimitProbe, 1);
+      g_weak_ref_init(&probe->inbox, self);
+      probe->session = self->session;
+      probe->url = g_strdup(endpoint->url);
+      gh_nip11_fetch_document_async(self->nip11_http, endpoint->url, self->cancellable,
+                                    limit_probed, probe);
+      continue;
+    }
+#endif
+    start_live(self, endpoint);
   }
   pump(self);
 }
@@ -1670,6 +1739,9 @@ gh_dm_inbox_dispose(GObject *object)
     g_signal_handlers_disconnect_by_data(self->policy, self);
     g_clear_object(&self->policy);
   }
+#ifdef GH_DM_INBOX_NIP11
+  g_clear_object(&self->nip11_http);
+#endif
   G_OBJECT_CLASS(gh_dm_inbox_parent_class)->dispose(object);
 }
 

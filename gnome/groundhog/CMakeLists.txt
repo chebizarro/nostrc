@@ -2949,6 +2949,10 @@ if (TARGET groundhog-net AND TARGET groundhog-relay AND NOT GROUNDHOG_WITHOUT_TO
   target_compile_options(groundhog-net-relay PRIVATE -Wall -Wextra -Werror)
   target_link_libraries(groundhog PRIVATE groundhog-net-relay)
   target_compile_definitions(groundhog PRIVATE GROUNDHOG_HAVE_TOR=1)
+  if (TARGET groundhog-dm-inbox)
+    target_link_libraries(groundhog-dm-inbox PUBLIC groundhog-net)
+    target_compile_definitions(groundhog-dm-inbox PUBLIC GH_DM_INBOX_NIP11=1)
+  endif()
   if (BUILD_TESTING AND TARGET groundhog-test-schemas)
     # NT-5..NT-9, PT-5 and the mode switch, on the SOCKS5 fixture (H3,
     # tests/net/socks5-fixture.c: records method, ATYP, host and credentials),

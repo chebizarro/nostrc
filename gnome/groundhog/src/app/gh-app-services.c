@@ -552,6 +552,10 @@ inbox_init(GhAppServices *self, GError **error)
   self->inbox = gh_dm_inbox_new(self->accounts, self->relays, self->conversations, NULL, NULL,
                                 NULL, NULL);
 #endif
+#ifdef GH_DM_INBOX_NIP11
+  g_autoptr(GhNetHttp) nip11_http = gh_net_http_new(self->settings);
+  gh_dm_inbox_set_nip11_http(self->inbox, nip11_http);
+#endif
 #if GROUNDHOG_HAVE_OUTBOX
   /* Welcomes arrive in the inbox; the MLS service takes them (qp24.13). */
   gh_app_outbox_set_inbox(self->outbox, G_OBJECT(self->inbox));
