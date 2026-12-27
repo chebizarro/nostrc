@@ -3969,7 +3969,7 @@ lookup_cancellation_clear(LookupCancellation *cancel)
   g_clear_object(&cancel->combined);
 }
 
-typedef enum { OP_CREATE, OP_ADD, OP_REMOVE, OP_METADATA, OP_DEPARTURES } OpKind;
+typedef enum { OP_CREATE, OP_ADD, OP_REMOVE, OP_METADATA, OP_DEPARTURES, OP_STEP_DOWN } OpKind;
 
 typedef struct {
   OpKind kind;
@@ -3986,6 +3986,7 @@ typedef struct {
   gint expected;              /* create: the format the user was shown (-1: any) */
   MarmotGroupBlossomImage image; /* picture: the new 0x8002 state (present FALSE: clear) */
   gboolean clear_avatar_url;  /* picture: clear 0x8007 instead */
+  guint64 step_down_epoch;    /* do not overwrite a changed admin roster */
   guint rate_retries;         /* stagings libmarmot refused with MARMOT_ERR_EVENT_RATE */
   guint lookups;              /* in flight */
   GError *error;              /* the first lookup failure */
@@ -4465,6 +4466,13 @@ stage_change(GTask *task, GhMlsGroup *group, GhMlsCommitProducer producer, gpoin
   GhMlsService *self = group->service;
   g_autoptr(GError) error = NULL;
   if (op_return_if_stopped(task)) {
+    g_object_unref(task);
+    return;
+  }
+  Op *op = g_task_get_task_data(task);
+  if (op->kind == OP_STEP_DOWN && group->epoch != op->step_down_epoch) {
+    g_task_return_new_error(task, GH_MLS_SERVICE_ERROR, GH_MLS_SERVICE_ERROR_SUPERSEDED,
+                            "Another member changed the group first");
     g_object_unref(task);
     return;
   }
@@ -7621,6 +7629,92 @@ gh_mls_service_leave(GhMlsService *self, GhMlsGroup *group, GError **error)
   group_unsubscribe(group);
   group_refresh(group);
   return TRUE;
+}
+
+static void
+step_down_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GTask) task = data;
+  GhMlsService *self = GH_MLS_SERVICE(source);
+  Op *op = g_task_get_task_data(task);
+  g_autoptr(GError) error = NULL;
+  if (!gh_mls_service_change_finish(self, result, &error)) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  if (op_return_if_stopped(task))
+    return;
+
+  /* Never fall back to leaving locally after the admin change. The group
+   * may have changed again before this callback runs. */
+  GhMlsLeave kind = gh_mls_service_leave_kind(self, op->group);
+  if (kind != GH_MLS_LEAVE_EVERYONE && kind != GH_MLS_LEAVE_ADMINS) {
+    g_task_return_new_error(task, GH_MLS_SERVICE_ERROR, GH_MLS_SERVICE_ERROR_REFUSED,
+                            "The admin role changed, but a group leave is not available");
+    return;
+  }
+  if (!gh_mls_service_leave(self, op->group, &error))
+    g_task_return_error(task, g_steal_pointer(&error));
+  else
+    g_task_return_boolean(task, TRUE);
+}
+
+void
+gh_mls_service_step_down_and_leave_async(GhMlsService *self, GhMlsGroup *group,
+                                         const gchar *successor, GAsyncReadyCallback callback,
+                                         gpointer user_data)
+{
+  g_return_if_fail(GH_IS_MLS_SERVICE(self));
+  GTask *task = op_task(self, OP_STEP_DOWN, group, NULL, callback, user_data,
+                       gh_mls_service_change_finish);
+  GError *error = NULL;
+  if (!check_change(self, group, &error)) {
+    g_task_return_error(task, error);
+    g_object_unref(task);
+    return;
+  }
+  if (gh_mls_service_leave_kind(self, group) != GH_MLS_LEAVE_DEVICE_ADMIN) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                            "Not an admin leave");
+    g_object_unref(task);
+    return;
+  }
+  MarmotGroup *current = NULL;
+  MarmotError read = marmot_get_group(self->marmot, &group->gid, &current);
+  if (read != MARMOT_OK) {
+    marmot_fail(self, read, "Could not read the group admins", &error);
+    g_task_return_error(task, error);
+    g_object_unref(task);
+    return;
+  }
+  g_autoptr(GArray) keys = g_array_new(FALSE, FALSE, 32);
+  guint8 key[32];
+  for (size_t i = 0; i < current->admin_count; i++)
+    if (memcmp(current->admin_pubkeys[i], self->account_key, sizeof key) != 0)
+      g_array_append_vals(keys, current->admin_pubkeys[i], 1);
+  marmot_group_free(current);
+  if (keys->len == 0) {
+    if (!successor || g_str_equal(successor, self->account) ||
+        !g_strv_contains((const gchar *const *)group->members, successor) ||
+        !nostr_hex2bin(key, successor, sizeof key)) {
+      g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                              "Choose a current member as the next admin");
+      g_object_unref(task);
+      return;
+    }
+    g_array_append_vals(keys, key, 1);
+  } else if (successor) {
+    g_task_return_new_error(task, GH_MLS_SERVICE_ERROR, GH_MLS_SERVICE_ERROR_SUPERSEDED,
+                            "The group already has another admin");
+    g_object_unref(task);
+    return;
+  }
+  GTask *commit = op_task(self, OP_STEP_DOWN, group, NULL, step_down_done, task,
+                         gh_mls_service_change_finish);
+  Op *op = g_task_get_task_data(commit);
+  op->step_down_epoch = group->epoch;
+  op->keys = g_steal_pointer(&keys);
+  stage_change(commit, group, produce_metadata, op);
 }
 
 GhMlsLeave

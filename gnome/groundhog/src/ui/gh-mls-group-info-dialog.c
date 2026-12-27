@@ -192,6 +192,7 @@ struct _GhMlsGroupInfoDialog {
   GPtrArray *member_rows;   /* GtkWidget in members_group */
   GPtrArray *relay_rows;    /* GtkWidget in relays_group */
   gchar *removing;          /* the pubkey the remove confirmation asks about */
+  gboolean leave_step_down;
   GhMlsLeave leave_kind;    /* what the shown leave confirmation said (nostrc-2um6) */
   gchar *verifying;         /* the pubkey the verify confirmation asks about */
   gchar *last_toast;
@@ -436,7 +437,7 @@ sync_status(GhMlsGroupInfoDialog *self)
   gtk_widget_action_set_enabled(GTK_WIDGET(self), "mls-group.save-rename", manage);
   sync_media_policy(self);
   gtk_widget_set_visible(self->leave_button, active);
-  gtk_widget_action_set_enabled(GTK_WIDGET(self), "mls-group.leave", active);
+  gtk_widget_action_set_enabled(GTK_WIDGET(self), "mls-group.leave", active && self->pending == 0);
 }
 
 static void
@@ -1231,28 +1232,101 @@ on_remove_picture_response(AdwAlertDialog *dialog, const gchar *response, gpoint
 }
 
 static void
+leave_successor_changed(AdwComboRow *row, GParamSpec *pspec, AdwAlertDialog *dialog)
+{
+  (void)pspec;
+  adw_alert_dialog_set_response_enabled(dialog, "leave-confirm",
+    adw_combo_row_get_selected(row) != GTK_INVALID_LIST_POSITION);
+}
+
+static void
 action_leave(GtkWidget *widget, const gchar *action, GVariant *parameter)
 {
   (void)action;
   (void)parameter;
   GhMlsGroupInfoDialog *self = GH_MLS_GROUP_INFO_DIALOG(widget);
-  if (!gh_mls_group_get_active(self->group) || !self->context.service)
+  if (!gh_mls_group_get_active(self->group) || !self->context.service || self->pending)
     return;
-  /* Say what Leave will do: for everyone, or on this device only and why
-   * (nostrc-2um6). */
+
+  AdwAlertDialog *dialog = self->leave_dialog;
   self->leave_kind = gh_mls_service_leave_kind(self->context.service, self->group);
-  adw_alert_dialog_set_body(self->leave_dialog, gh_mls_leave_copy(self->leave_kind));
-  adw_dialog_present(ADW_DIALOG(self->leave_dialog), GTK_WIDGET(self));
+  self->leave_step_down = FALSE;
+  adw_alert_dialog_set_extra_child(dialog, NULL);
+  adw_alert_dialog_set_response_enabled(dialog, "leave-confirm", TRUE);
+  adw_alert_dialog_set_response_label(dialog, "leave-confirm", _("_Leave"));
+  adw_alert_dialog_set_body(dialog, gh_mls_leave_copy(self->leave_kind));
+
+  if (self->leave_kind == GH_MLS_LEAVE_DEVICE_ADMIN) {
+    const gchar *account = gh_mls_service_get_account(self->context.service);
+    g_auto(GStrv) admins = gh_mls_group_dup_admins(self->group);
+    g_auto(GStrv) members = gh_mls_group_dup_members(self->group);
+    self->leave_step_down = g_strv_length(members) > 1;
+    if (self->leave_step_down) {
+      adw_alert_dialog_set_response_label(dialog, "leave-confirm", _("_Step Down and Leave"));
+      adw_alert_dialog_set_body(dialog,
+        _("Your admin role will be removed before the group receives your request to leave."));
+      if (g_strv_length(admins) <= 1) {
+        adw_alert_dialog_set_body(dialog,
+          _("Choose who will become an admin before your request to leave is sent."));
+        GtkStringList *names = gtk_string_list_new(NULL);
+        GPtrArray *keys = g_ptr_array_new_with_free_func(g_free);
+        for (guint i = 0; members[i]; i++) {
+          if (g_str_equal(members[i], account))
+            continue;
+          const gchar *name = display_name(self, members[i]);
+          g_autofree gchar *npub = gh_recipient_npub_short(members[i]);
+          g_autofree gchar *label = name && *name ? g_strdup_printf("%s · %s", name, npub) : NULL;
+          gtk_string_list_append(names, label ? label : npub);
+          g_ptr_array_add(keys, g_strdup(members[i]));
+        }
+        AdwComboRow *row = ADW_COMBO_ROW(adw_combo_row_new());
+        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), _("New Admin"));
+        adw_combo_row_set_model(row, G_LIST_MODEL(names));
+        g_object_unref(names);
+        adw_combo_row_set_selected(row, GTK_INVALID_LIST_POSITION);
+        g_object_set_data_full(G_OBJECT(row), "successor-keys", keys,
+                               (GDestroyNotify)g_ptr_array_unref);
+        g_signal_connect_object(row, "notify::selected", G_CALLBACK(leave_successor_changed),
+                                dialog, 0);
+        GtkWidget *list = gtk_list_box_new();
+        gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+        gtk_widget_add_css_class(list, "boxed-list");
+        gtk_list_box_append(GTK_LIST_BOX(list), GTK_WIDGET(row));
+        adw_alert_dialog_set_extra_child(dialog, list);
+        leave_successor_changed(row, NULL, dialog);
+      }
+    }
+  }
+  adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(self));
 }
 
 static void
 on_leave_response(AdwAlertDialog *dialog, const gchar *response, gpointer data)
 {
-  (void)dialog;
   GhMlsGroupInfoDialog *self = data;
-  if (g_strcmp0(response, "leave-confirm") != 0 || !self->context.service ||
+  if (g_strcmp0(response, "leave-confirm") != 0 || !self->context.service || self->pending ||
       !gh_mls_group_get_active(self->group))
     return;
+  if (self->leave_kind != gh_mls_service_leave_kind(self->context.service, self->group)) {
+    toast(self, _("The group changed. Review the leave options again."));
+    return;
+  }
+  if (self->leave_step_down) {
+    const gchar *successor = NULL;
+    GtkWidget *list = adw_alert_dialog_get_extra_child(dialog);
+    if (list) {
+      AdwComboRow *row = ADW_COMBO_ROW(gtk_list_box_get_row_at_index(GTK_LIST_BOX(list), 0));
+      GPtrArray *keys = g_object_get_data(G_OBJECT(row), "successor-keys");
+      guint selected = adw_combo_row_get_selected(row);
+      if (selected >= keys->len)
+        return;
+      successor = keys->pdata[selected];
+    }
+    gh_mls_service_step_down_and_leave_async(self->context.service, self->group, successor,
+      change_done, change_new(self, _("Leaving the group…")));
+    sync_status(self);
+    return;
+  }
   g_autoptr(GError) error = NULL;
   if (!gh_mls_service_leave(self->context.service, self->group, &error)) {
     g_message("Groundhog could not leave an encrypted group: %s", error->message);

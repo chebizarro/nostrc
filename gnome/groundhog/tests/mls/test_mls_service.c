@@ -5333,6 +5333,48 @@ member_leaves(gboolean legacy)
   world_down(&w);
 }
 
+#if GH_MLS_ADOPTED_KEY_PACKAGES
+static void
+admin_leaves(gboolean transfer)
+{
+  World w;
+  world_up(&w, TRIO, 2);
+  App *alice = &w.apps[ALICE], *bob = &w.apps[BOB];
+  wait_key_packages(&w, TRIO, 2);
+  accept_contact(alice, BOB);
+  GhMlsGroup *ga = create_group(alice, "Admin departure", (const guint[]){ BOB }, 1);
+  GhMlsGroup *gb = join(bob, ALICE);
+  wait_live(ga);
+
+  if (!transfer) {
+    const gchar *admins[] = { hex[ALICE], hex[BOB], NULL };
+    OpWait promoted = {0};
+    gh_mls_service_set_admins_async(alice->service, ga, admins, NULL, on_changed, &promoted);
+    change(alice, &promoted);
+    spin_until(became_admin, gb, "Bob becoming an admin");
+  }
+
+  guint64 epoch = gh_mls_group_get_epoch(ga);
+  OpWait leave = {0};
+  gh_mls_service_step_down_and_leave_async(alice->service, ga, transfer ? hex[BOB] : NULL,
+                                           on_changed, &leave);
+  change(alice, &leave);
+  g_assert_false(gh_mls_group_get_is_admin(ga));
+  g_assert_false(gh_mls_group_get_leave_via_admin(ga));
+  spin_until(group_ended, ga, "admin departure confirmed");
+  g_assert_cmpint(gh_mls_group_get_end(ga), ==, GH_MLS_GROUP_END_LEFT);
+  wait_members(gb, 1);
+  g_assert_true(gh_mls_group_get_is_admin(gb));
+  g_assert_cmpuint(gh_mls_group_get_epoch(gb), ==, epoch + 2);
+  g_auto(GStrv) members = gh_mls_group_dup_members(gb);
+  g_assert_cmpstr(members[0], ==, hex[BOB]);
+  world_down(&w);
+}
+
+static void test_coadmin_leaves(void) { admin_leaves(FALSE); }
+static void test_last_admin_leaves(void) { admin_leaves(TRUE); }
+#endif
+
 static void
 test_member_leaves(void)
 {
@@ -5834,6 +5876,10 @@ main(int argc, char **argv)
 #endif
   g_test_add_func("/groundhog/mls-service/hidden-inviter-declined", test_hidden_inviter);
   g_test_add_func("/groundhog/mls-service/hide-preserves-ratchet-and-commits", test_hide_preserves_ratchet_and_commits);
+#if GH_MLS_ADOPTED_KEY_PACKAGES
+  g_test_add_func("/groundhog/mls-service/coadmin-leaves", test_coadmin_leaves);
+  g_test_add_func("/groundhog/mls-service/last-admin-leaves", test_last_admin_leaves);
+#endif
   gint rc = g_test_run();
   mls_world_finish();
   return rc;

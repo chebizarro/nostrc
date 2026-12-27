@@ -965,6 +965,14 @@ GhMlsMemberIdentity gh_mls_service_verify_member_finish(GhMlsService *self,
  * only, at once (the group turns inactive and is not read any more; its room
  * and history stay). */
 gboolean gh_mls_service_leave(GhMlsService *self, GhMlsGroup *group, GError **error);
+/* Merge an admin metadata Commit, then request a leave. A sole admin must
+ * name a current member as successor; otherwise pass NULL. Finish with
+ * gh_mls_service_change_finish(). Success means the leave was requested,
+ * not yet confirmed. On a second-step error the admin change may stand. */
+void gh_mls_service_step_down_and_leave_async(GhMlsService *self, GhMlsGroup *group,
+                                              const gchar *successor,
+                                              GAsyncReadyCallback callback,
+                                              gpointer user_data);
 /* What gh_mls_service_leave() would do now (for the confirmation copy). */
 GhMlsLeave gh_mls_service_leave_kind(GhMlsService *self, GhMlsGroup *group);
 
