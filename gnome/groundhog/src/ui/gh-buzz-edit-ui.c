@@ -1,3 +1,4 @@
+#include "gh-dialog-close.h"
 #include "gh-buzz-edit-ui.h"
 
 #include <glib/gi18n.h>
@@ -146,7 +147,7 @@ access_changed(GObject *source, GParamSpec *pspec, AdwDialog *dialog)
   EditPane *pane = g_object_get_data(G_OBJECT(dialog), EDIT_PANE);
   if (!gh_nip29_room_get_buzz_access(pane->room) || gh_nip29_room_get_buzz_read_only(pane->room)) {
     gh_buzz_edit_ui_cancel(dialog);
-    adw_dialog_force_close(dialog);
+    gh_dialog_force_close(dialog);
   }
 }
 

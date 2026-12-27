@@ -1,3 +1,4 @@
+#include "gh-dialog-close.h"
 #include "gh-mls-group-info-dialog.h"
 #include "gh-picture-cache.h"
 #include "../app/gh-test-async-control.h"
@@ -1186,7 +1187,7 @@ on_service_gone(gpointer data, GObject *where)
   GhMlsGroupInfoDialog *self = data;
   (void)where;
   self->context.service = NULL;
-  adw_dialog_force_close(ADW_DIALOG(self));
+  gh_dialog_force_close(ADW_DIALOG(self));
 }
 
 GhMlsGroupInfoDialog *

@@ -1,3 +1,4 @@
+#include "gh-dialog-close.h"
 #include "gh-preferences-dialog.h"
 #include "gh-hidden-page.h"
 #include "gh-qr-code.h"
@@ -2197,10 +2198,10 @@ social_changed(GObject *owner, GhPreferencesDialog *self)
     return;
   guint64 generation = self->social.generation(self->social.owner);
   if (generation != self->social_generation) {
-    if (self->social_import_dialog) adw_dialog_force_close(ADW_DIALOG(self->social_import_dialog));
-    if (self->server_publish_dialog) adw_dialog_force_close(ADW_DIALOG(self->server_publish_dialog));
+    if (self->social_import_dialog) gh_dialog_force_close(ADW_DIALOG(self->social_import_dialog));
+    if (self->server_publish_dialog) gh_dialog_force_close(ADW_DIALOG(self->server_publish_dialog));
     if (self->server_publication) g_cancellable_cancel(self->server_publication);
-    adw_dialog_force_close(ADW_DIALOG(self));
+    gh_dialog_force_close(ADW_DIALOG(self));
     gtk_widget_set_sensitive(GTK_WIDGET(self->social_lists_row), FALSE);
     gtk_widget_set_sensitive(GTK_WIDGET(self->hidden_row), FALSE);
     return;
@@ -2426,7 +2427,7 @@ gh_preferences_dialog_set_drafts_backend(GhPreferencesDialog *self, const GhDraf
 {
   if (self->drafts.owner) {
     g_signal_handlers_disconnect_by_data(self->drafts.owner, self);
-    adw_dialog_force_close(ADW_DIALOG(self));
+    gh_dialog_force_close(ADW_DIALOG(self));
   }
   g_clear_object(&self->drafts.owner);
   self->drafts = backend ? *backend : (GhDraftsBackend){0};
@@ -2463,7 +2464,7 @@ gh_preferences_dialog_set_badges_backend(GhPreferencesDialog *self, const GhBadg
 {
   if (self->badges.owner) {
     g_signal_handlers_disconnect_by_data(self->badges.owner, self);
-    adw_dialog_force_close(ADW_DIALOG(self));
+    gh_dialog_force_close(ADW_DIALOG(self));
   }
   g_clear_object(&self->badges.owner);
   self->badges = backend ? *backend : (GhBadgesBackend){0};
@@ -2489,11 +2490,11 @@ hidden_open(AdwActionRow *row, GhPreferencesDialog *self)
 void
 gh_preferences_dialog_set_social_backend(GhPreferencesDialog *self, const GhListsBackend *backend)
 {
-  if (self->server_publish_dialog) adw_dialog_force_close(ADW_DIALOG(self->server_publish_dialog));
+  if (self->server_publish_dialog) gh_dialog_force_close(ADW_DIALOG(self->server_publish_dialog));
   if (self->server_publication) g_cancellable_cancel(self->server_publication);
   if (self->social.owner) {
     g_signal_handlers_disconnect_by_data(self->social.owner, self);
-    adw_dialog_force_close(ADW_DIALOG(self));
+    gh_dialog_force_close(ADW_DIALOG(self));
   }
   g_clear_object(&self->social.owner);
   self->social = backend ? *backend : (GhListsBackend){0};
@@ -2518,9 +2519,9 @@ gh_preferences_dialog_dispose(GObject *object)
   self->disposed = TRUE;
   if (self->server_publication) g_cancellable_cancel(self->server_publication);
   g_clear_object(&self->server_publication);
-  if (self->server_publish_dialog) adw_dialog_force_close(ADW_DIALOG(self->server_publish_dialog));
+  if (self->server_publish_dialog) gh_dialog_force_close(ADW_DIALOG(self->server_publish_dialog));
   g_clear_weak_pointer(&self->server_publish_dialog);
-  if (self->social_import_dialog) adw_dialog_force_close(ADW_DIALOG(self->social_import_dialog));
+  if (self->social_import_dialog) gh_dialog_force_close(ADW_DIALOG(self->social_import_dialog));
   g_clear_weak_pointer(&self->social_import_dialog);
   g_clear_pointer(&self->social_import_revision, g_free);
   if (self->social.owner)

@@ -1,3 +1,4 @@
+#include "gh-dialog-close.h"
 #include "gh-emoji-images.h"
 #include "gh-link-policy.h"
 #include <nostr/nip30/nip30.h>
@@ -33,7 +34,7 @@ gh_emoji_images_revoke(GhEmojiImages *self)
   self->epoch++;
   if (self->cancel) g_cancellable_cancel(self->cancel);
   g_clear_object(&self->cancel);
-  if (self->dialog) adw_dialog_force_close(ADW_DIALOG(self->dialog));
+  if (self->dialog) gh_dialog_force_close(ADW_DIALOG(self->dialog));
   g_clear_object(&self->dialog);
   self->pending = 0;
   g_hash_table_remove_all(self->textures);
@@ -207,7 +208,7 @@ dispose(GObject *object)
   self->epoch++;
   if (self->cancel) g_cancellable_cancel(self->cancel);
   g_clear_object(&self->cancel);
-  if (self->dialog) adw_dialog_force_close(ADW_DIALOG(self->dialog));
+  if (self->dialog) gh_dialog_force_close(ADW_DIALOG(self->dialog));
   g_clear_object(&self->dialog);
   g_clear_object(&self->web);
   if (self->settings) g_signal_handlers_disconnect_by_data(self->settings, self);

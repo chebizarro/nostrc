@@ -1,3 +1,4 @@
+#include "gh-dialog-close.h"
 #include "gh-buzz-admin-ui.h"
 #include "gh-buzz-admin.h"
 #include "gh-buzz-dm-ui.h"
@@ -577,7 +578,7 @@ invite_authority(GtkWidget *page)
   g_autoptr(AdwAlertDialog) dialog = g_weak_ref_get(&p->secret_dialog);
   if (dialog) {
     adw_alert_dialog_set_body(dialog, "");
-    adw_dialog_force_close(ADW_DIALOG(dialog));
+    gh_dialog_force_close(ADW_DIALOG(dialog));
   }
   g_cancellable_cancel(p->cancel);
   g_clear_object(&p->cancel);

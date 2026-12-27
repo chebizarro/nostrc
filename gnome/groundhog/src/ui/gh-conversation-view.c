@@ -1,3 +1,4 @@
+#include "gh-dialog-close.h"
 #include "gh-timeline-merge.h"
 #include "gh-conversation-view.h"
 #include "gh-emoji.h"
@@ -1816,7 +1817,7 @@ static void
 close_dialog(AdwDialog *dialog)
 {
   if (gtk_widget_get_root(GTK_WIDGET(dialog)))
-    adw_dialog_force_close(dialog);
+    gh_dialog_force_close(dialog);
 }
 
 static void

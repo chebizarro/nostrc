@@ -1472,6 +1472,30 @@ test_gui_closes_with_account(void)
   account_clear(a);
 }
 
+static void
+test_gui_closes_before_first_frame(void)
+{
+  Gui g = { 0 };
+  Account *a = &g.account;
+  account_init(a);
+  GhConversation *conversation = receive(a, PEER[0], T0 - 60, "hello");
+  gui_window(&g, 900, 760, conversation);
+
+  GhConversationInfoServices services = services_of(a);
+  g.dialog = g_object_ref_sink(gh_conversation_info_dialog_new(conversation, &services));
+  g_signal_connect(g.dialog, "closed", G_CALLBACK(on_closed), &g);
+  adw_dialog_present(ADW_DIALOG(g.dialog), GTK_WIDGET(g.window));
+  /* No main-loop iteration between presentation and removal. */
+  g_assert_nonnull(gtk_widget_get_parent(GTK_WIDGET(g.dialog)));
+  account_close(a);
+  spin_until(is_closed, &g);
+  g_assert_true(gtk_widget_get_sensitive(GTK_WIDGET(g.dialog)));
+  g_assert_cmpfloat(gtk_widget_get_opacity(GTK_WIDGET(g.dialog)), ==, 1.0);
+  gui_close(&g);
+  account_open(a);
+  account_clear(a);
+}
+
 /* The content page's info button and win.conversation-info (charter §7.4). */
 static void
 test_gui_header_button(void)
@@ -1707,6 +1731,8 @@ main(int argc, char **argv)
     g_test_add_func("/groundhog/conversation-info-gui/ephemeral", test_gui_ephemeral);
     g_test_add_func("/groundhog/conversation-info-gui/closes-with-account",
                     test_gui_closes_with_account);
+    g_test_add_func("/groundhog/conversation-info-gui/closes-before-first-frame",
+                    test_gui_closes_before_first_frame);
     g_test_add_func("/groundhog/conversation-info-gui/header-button", test_gui_header_button);
     g_test_add_func("/groundhog/conversation-info-gui/screenshots", test_gui_screenshots);
     status = g_test_run();
