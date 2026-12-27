@@ -807,6 +807,42 @@ gh_nip29_role_policy_set_role(GhNip29RolePolicy *policy, const gchar *role,
   return TRUE;
 }
 
+/* The last path segment of a URL-style software value, without ".git". */
+static gchar *
+software_name(const gchar *software)
+{
+  g_autofree gchar *name = g_strstrip(g_strdup(software));
+  gsize len = strlen(name);
+  while (len > 0 && name[len - 1] == '/')
+    name[--len] = '\0';
+  if (g_str_has_suffix(name, ".git"))
+    name[len - 4] = '\0';
+  const gchar *slash = strrchr(name, '/');
+  return g_strdup(slash ? slash + 1 : name);
+}
+
+GhNip29RolePolicy *
+gh_nip29_role_policy_new_for_software(const gchar *software)
+{
+  if (!software)
+    return NULL;
+  g_autofree gchar *name = software_name(software);
+  if (g_strcmp0(name, "groups_relay") != 0)
+    return NULL;
+  /* verse-pbc/groups_relay src/group.rs: can_edit_members, can_edit_metadata,
+   * can_create_invites and can_delete_event (also used for kind 9008) all
+   * test GroupRole::Admin only. */
+  static const nostr_permission_t admin[] = {
+    NOSTR_PERMISSION_PUT_USER, NOSTR_PERMISSION_REMOVE_USER, NOSTR_PERMISSION_EDIT_METADATA,
+    NOSTR_PERMISSION_DELETE_EVENT, NOSTR_PERMISSION_DELETE_GROUP,
+    NOSTR_PERMISSION_CREATE_INVITE,
+  };
+  GhNip29RolePolicy *policy = gh_nip29_role_policy_new();
+  gh_nip29_role_policy_set_role(policy, "admin", admin, G_N_ELEMENTS(admin), NULL);
+  gh_nip29_role_policy_set_role(policy, "member", NULL, 0, NULL);
+  return policy;
+}
+
 GhNip29Authz
 gh_nip29_group_check_permission(const GhNip29Group *group, const GhNip29RolePolicy *policy,
                                 const gchar *pubkey, nostr_permission_t permission)

@@ -1195,6 +1195,67 @@ test_admin_and_non_admin(void)
   nip29_relay_clear(&relay);
 }
 
+/* nostrc-i1sk: the role policy comes from the relay's own NIP-11
+ * "software" (fetched with its key), so a groups_relay admin's rights are
+ * ALLOWED without any caller policy; what the software does not grant is
+ * DENIED_BY_POLICY, and a role it does not define stays unknown. */
+static void
+test_role_policy_from_nip11(void)
+{
+  Fixture f;
+  fixture_up(&f);
+  Nip29Relay relay;
+  nip29_relay_init(&relay);
+  relay.nip11_software = "https://github.com/verse-pbc/groups_relay";
+  Nip29TestGroup *kitchen = nip29_add_group(&relay, "kitchen", "Kitchen");
+  nip29_set_member(&relay, kitchen, hex_alice, "admin");
+  Nip29TestGroup *cafe = nip29_add_group(&relay, "cafe", "Cafe");
+  nip29_set_member(&relay, cafe, hex_carol, "admin");
+  nip29_set_member(&relay, cafe, hex_alice, "moderator");
+
+  g_autoptr(GhNip29Room) kitchen_room = join(&f, &relay, "kitchen", NULL);
+  g_autoptr(GhNip29Room) cafe_room = join(&f, &relay, "cafe", NULL);
+  wait_join(kitchen_room, GH_NIP29_JOIN_MEMBER);
+  wait_join(cafe_room, GH_NIP29_JOIN_MEMBER);
+  gh_test_spin_until(admins_known, kitchen_room);
+  gh_test_spin_until(admins_known, cafe_room);
+  g_assert_cmpuint(relay.nip11_gets, ==, 1);
+
+  const nostr_permission_t granted[] = { NOSTR_PERMISSION_PUT_USER, NOSTR_PERMISSION_REMOVE_USER,
+                                         NOSTR_PERMISSION_EDIT_METADATA,
+                                         NOSTR_PERMISSION_DELETE_EVENT,
+                                         NOSTR_PERMISSION_CREATE_INVITE };
+  for (gsize i = 0; i < G_N_ELEMENTS(granted); i++)
+    g_assert_cmpint(gh_nip29_room_check_permission(kitchen_room, granted[i]), ==,
+                    GH_NIP29_AUTHZ_ALLOWED);
+  g_assert_cmpint(gh_nip29_room_check_permission(kitchen_room, NOSTR_PERMISSION_UPDATE_PIN_LIST),
+                  ==, GH_NIP29_AUTHZ_DENIED_BY_POLICY);
+  g_assert_cmpint(gh_nip29_room_check_permission(cafe_room, NOSTR_PERMISSION_DELETE_EVENT), ==,
+                  GH_NIP29_AUTHZ_UNKNOWN_POLICY);
+
+  /* ALLOWED is acted on: the operation is signed, sent and accepted. */
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNip29Op) put = gh_nip29_service_put_user(f.service, kitchen_room, hex_carol, NULL,
+                                                       NULL, &error);
+  g_assert_no_error(error);
+  wait_relay_ok(&f, put);
+  MemberWait carol = { kitchen_room, hex_carol };
+  gh_test_spin_until(member_listed, &carol);
+
+  /* A caller's policy for the relay wins; clearing it restores the learnt one. */
+  GhNip29RolePolicy *policy = gh_nip29_role_policy_new();
+  const nostr_permission_t delete_only[] = { NOSTR_PERMISSION_DELETE_EVENT };
+  g_assert_true(gh_nip29_role_policy_set_role(policy, "admin", delete_only, 1, NULL));
+  gh_nip29_service_set_role_policy(f.service, relay.url, policy);
+  g_assert_cmpint(gh_nip29_room_check_permission(kitchen_room, NOSTR_PERMISSION_PUT_USER), ==,
+                  GH_NIP29_AUTHZ_DENIED_BY_POLICY);
+  gh_nip29_service_set_role_policy(f.service, relay.url, NULL);
+  g_assert_cmpint(gh_nip29_room_check_permission(kitchen_room, NOSTR_PERMISSION_PUT_USER), ==,
+                  GH_NIP29_AUTHZ_ALLOWED);
+  fixture_down(&f);
+  nip29_relay_clear(&relay);
+}
+
 /* A 39002 that does not list the account is never "not a member". */
 static void
 test_partial_member_list(void)
@@ -2548,6 +2609,8 @@ main(int argc, char **argv)
                   test_refused_state_after_eose);
   g_test_add_func("/groundhog/nip29-service/duplicate", test_duplicate);
   g_test_add_func("/groundhog/nip29-service/admin-and-non-admin", test_admin_and_non_admin);
+  g_test_add_func("/groundhog/nip29-service/role-policy-from-nip11",
+                  test_role_policy_from_nip11);
   g_test_add_func("/groundhog/nip29-service/partial-member-list", test_partial_member_list);
   g_test_add_func("/groundhog/nip29-service/auth-and-closed", test_auth_and_closed);
   g_test_add_func("/groundhog/nip29-service/restart-restores", test_restart_restores);

@@ -224,6 +224,15 @@ gboolean gh_nip29_role_policy_set_role(GhNip29RolePolicy *policy,
                                        const nostr_permission_t *permissions,
                                        gsize n_permissions,
                                        GError **error);
+/* The role capabilities a relay implementation fixes in code, keyed by its
+ * NIP-11 "software" (the name, or a URL whose last path segment is the
+ * name). NULL when unknown, and for relay29/khatru29: their operators
+ * configure roles per deployment, so the software name says nothing.
+ * Known: groups_relay (verse-pbc), whose only privileged role "admin" may
+ * put and remove users, edit metadata, delete events, delete the group and
+ * create invites (not pins: it does not implement kind 9010), and whose
+ * "member" role grants nothing. */
+GhNip29RolePolicy *gh_nip29_role_policy_new_for_software(const gchar *software);
 
 typedef enum {
   /* A listed role is granted the permission by the supplied policy. */

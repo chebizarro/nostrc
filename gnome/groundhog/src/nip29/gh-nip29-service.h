@@ -321,7 +321,9 @@ GhNip29Op *gh_nip29_service_create_invite(GhNip29Service *self, GhNip29Room *roo
                                           GError **error);
 
 /* The relay's role capabilities, when known (e.g. from its implementation);
- * NULL clears. Takes ownership of policy. */
+ * NULL clears. Takes ownership of policy. Without one, the service uses the
+ * policy of the relay's NIP-11 "software" from the relay key fetch
+ * (gh_nip29_role_policy_new_for_software()), if that software is known. */
 void gh_nip29_service_set_role_policy(GhNip29Service *self, const gchar *relay_url,
                                       GhNip29RolePolicy *policy);
 
