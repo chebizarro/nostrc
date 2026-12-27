@@ -711,8 +711,9 @@ on_send_uploaded(GObject *source, GAsyncResult *result, gpointer data)
   (void)source;
   GError *error = NULL;
   g_clear_pointer(&op->server, g_free);
+  g_autofree gchar *cleanup_auth = NULL;
   g_autoptr(GhMlsAttachment) uploaded = gh_mls_media_upload_finish_full(result, &op->server,
-                                                                        &error);
+                                                                        &cleanup_auth, &error);
   if (send_stale(task)) {
     g_clear_error(&error);
     return;
@@ -735,6 +736,8 @@ on_send_uploaded(GObject *source, GAsyncResult *result, gpointer data)
       op->tries < GH_MLS_ATTACHMENTS_SEND_TRIES) {
     /* A Commit came during the upload: the file is bound to the old epoch,
      * so it is sealed and uploaded again; nothing stale was sent. */
+    g_autofree gchar *sha = gh_mls_attachment_dup_ciphertext_sha256(uploaded);
+    gh_blossom_client_cleanup(client_of(self), op->server, sha, cleanup_auth, NULL);
     g_clear_error(&error);
     send_try(task);
     return;
@@ -1049,6 +1052,9 @@ typedef struct {
   guint64 generation;
   GhMlsGroup *group;
   MarmotGroupBlossomImage image;
+  MarmotGroupComponents previous;
+  GStrv remove_servers;
+  gchar *upload_server;
   GBytes *ciphertext;
 } SetPictureOp;
 
@@ -1058,8 +1064,22 @@ set_picture_op_free(gpointer data)
   SetPictureOp *op = data;
   g_clear_object(&op->group);
   marmot_group_blossom_image_clear(&op->image);
+  marmot_group_components_clear(&op->previous);
+  g_strfreev(op->remove_servers);
+  g_free(op->upload_server);
   g_clear_pointer(&op->ciphertext, g_bytes_unref);
   g_free(op);
+}
+
+static void
+cleanup_picture(GhBlossomClient *client, const gchar *server, const MarmotGroupBlossomImage *image)
+{
+  if (!server || !image->present)
+    return;
+  gchar hash[65];
+  for (guint i = 0; i < 32; i++)
+    g_snprintf(hash + i * 2, 3, "%02x", image->image_hash[i]);
+  gh_blossom_client_cleanup(client, server, hash, NULL, image->image_upload_key);
 }
 
 static void
@@ -1070,10 +1090,17 @@ on_picture_committed(GObject *source, GAsyncResult *result, gpointer data)
   SetPictureOp *op = g_task_get_task_data(task);
   GError *error = NULL;
   if (!gh_mls_service_change_finish(GH_MLS_SERVICE(source), result, &error)) {
+    /* A staged Commit may already be visible to peers. Only a rejection
+     * before staging proves that deleting the new blob is safe. */
+    if (op->generation == self->generation && !gh_mls_service_change_was_staged(result))
+      cleanup_picture(client_of(self), op->upload_server, &op->image);
     g_task_return_error(task, error);
     g_object_unref(task);
     return;
   }
+  if (op->generation == self->generation)
+    for (guint i = 0; op->remove_servers && op->remove_servers[i]; i++)
+      cleanup_picture(client_of(self), op->remove_servers[i], &op->previous.image);
   /* The admin sees the new picture at once (decrypted from what was sent). */
   GhStore *store = store_of(self);
   if (op->ciphertext && store && !gh_store_is_read_only(store) &&
@@ -1107,9 +1134,10 @@ static void
 on_picture_uploaded(GObject *source, GAsyncResult *result, gpointer data)
 {
   GTask *task = data;
+  SetPictureOp *op = g_task_get_task_data(task);
   GError *error = NULL;
   g_autofree gchar *url = gh_blossom_client_upload_finish(GH_BLOSSOM_CLIENT(source), result,
-                                                          NULL, &error);
+                                                          &op->upload_server, &error);
   if (!url) {
     g_task_return_error(task, error);
     g_object_unref(task);
@@ -1142,7 +1170,18 @@ gh_mls_attachments_set_picture_async(GhMlsAttachments *self, GhMlsGroup *group, 
     return;
   }
   if (!file) {
-    commit_picture(task);   /* remove */
+    /* 0x8002 has no origin URL. DELETE may only contact the current public
+     * media servers shown when the admin confirmed Remove Picture. */
+    if (confirmed_hosts && gh_mls_service_get_components(self->service, group,
+                                                         &op->previous, NULL) &&
+        op->previous.image.present) {
+      g_auto(GStrv) named = gh_mls_media_dup_servers(&op->previous);
+      g_auto(GStrv) hosts = public_hosts(self, (const gchar *const *)named);
+      if (g_strv_equal((const gchar *const *)hosts, confirmed_hosts))
+        op->remove_servers = gh_blossom_client_dup_public_servers(
+          client_of(self), (const gchar *const *)named);
+    }
+    commit_picture(task);
     return;
   }
   MarmotGroupComponents c;

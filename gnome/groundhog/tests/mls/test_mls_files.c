@@ -419,6 +419,24 @@ upload_held(gpointer data)
   return blossom_fixture_held(data) > 0;
 }
 
+static const BlossomRequest *
+request_n(BlossomFixture *fixture, const gchar *method, guint index)
+{
+  GPtrArray *requests = blossom_fixture_requests(fixture);
+  for (guint i = 0; i < requests->len; i++) {
+    const BlossomRequest *request = g_ptr_array_index(requests, i);
+    if (g_str_equal(request->method, method) && index-- == 0)
+      return request;
+  }
+  g_assert_not_reached();
+}
+
+static gboolean
+cleanup_received(gpointer data)
+{
+  return blossom_fixture_count(data, "DELETE") > 0;
+}
+
 /* A Commit lands while the file is uploading: the file was sealed for the
  * old epoch, so it is sealed and uploaded again and sent in the new one;
  * Bob opens it. */
@@ -458,6 +476,13 @@ test_epoch_change_reseals(void)
   spin_until(send_done, &sent, "the file sent");
   g_assert_no_error(sent.error);
   g_assert_cmpuint(blossom_fixture_count(blossom, "PUT"), ==, 2);
+  spin_until(cleanup_received, blossom, "the old-epoch blob deleted");
+  const BlossomRequest *first = request_n(blossom, "PUT", 0);
+  const BlossomRequest *removed = request_n(blossom, "DELETE", 0);
+  g_assert_true(removed->auth_valid);
+  g_assert_cmpstr(removed->auth_pubkey, ==, first->auth_pubkey);
+  g_assert_cmpstr(removed->auth_x, ==, first->auth_x);
+  g_assert_null(blossom_fixture_get_blob(blossom, removed->auth_x));
   guint64 epoch = 0;
   g_assert_true(gh_message_get_mls_epoch(sent.message, &epoch));
   g_assert_cmpuint(epoch, ==, before + 1);
@@ -1045,10 +1070,17 @@ test_adopted_picture(void)
   g_autofree gchar *second_id = current_picture_id(bob, gb);
 
   /* Removed: nothing to show, and the copy is gone. */
-  gh_mls_attachments_set_picture_async(fa.files, ga, NULL, NULL, NULL, NULL, on_picture_set,
-                                       &set);
+  const BlossomRequest *picture_upload = request_n(blossom, "PUT", 1);
+  gh_mls_attachments_set_picture_async(fa.files, ga, NULL, NULL, (const gchar *const *)hosts,
+                                       NULL, on_picture_set, &set);
   spin_until(picture_done, &set, "the picture removed");
   g_assert_no_error(set.error);
+  spin_until(cleanup_received, blossom, "the old picture blob deleted");
+  const BlossomRequest *deleted = request_n(blossom, "DELETE", 0);
+  g_assert_true(deleted->auth_valid);
+  g_assert_cmpstr(deleted->auth_pubkey, ==, picture_upload->auth_pubkey);
+  g_assert_cmpstr(deleted->auth_x, ==, picture_upload->auth_x);
+  g_assert_null(blossom_fixture_get_blob(blossom, deleted->auth_x));
   picture_wait_clear(&set);
   wait_epoch(gb, (gint)gh_mls_group_get_epoch(ga));
   g_assert_cmpint(gh_mls_attachments_get_picture(fb.files, gb, NULL, NULL), ==,

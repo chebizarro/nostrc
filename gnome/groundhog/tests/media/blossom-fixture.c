@@ -10,6 +10,7 @@ struct _BlossomFixture {
   SoupServer *server;
   gchar *url;
   guint16 port;
+  GHashTable *owners;       /* sha256 -> upload signer */
   GHashTable *blobs;        /* sha256 -> GBytes */
   GPtrArray *requests;      /* BlossomRequest */
   gchar *required_pubkey;
@@ -56,9 +57,10 @@ tag_value(NostrTags *tags, const gchar *key)
 }
 
 /* Parses "Nostr <base64 event>" into request; TRUE when it is a valid
- * upload authorization for body_sha256. */
+ * authorization for the given action and blob hash. */
 static gboolean
-check_auth(BlossomRequest *request, const gchar *header, const gchar *body_sha256)
+check_auth(BlossomRequest *request, const gchar *header, const gchar *body_sha256,
+           const gchar *action)
 {
   if (!header)
     return FALSE;
@@ -93,7 +95,7 @@ check_auth(BlossomRequest *request, const gchar *header, const gchar *body_sha25
     const gchar *expiration = tag_value(tags, "expiration");
     request->auth_expiration = expiration ? g_ascii_strtoll(expiration, NULL, 10) : 0;
     valid = valid && nostr_event_get_kind(event) == 24242 &&
-            g_strcmp0(tag_value(tags, "t"), "upload") == 0 &&
+            g_strcmp0(tag_value(tags, "t"), action) == 0 &&
             g_strcmp0(request->auth_x, body_sha256) == 0 &&
             request->auth_expiration > g_get_real_time() / G_USEC_PER_SEC;
   }
@@ -138,7 +140,7 @@ on_put(BlossomFixture *f, SoupServerMessage *message, BlossomRequest *request)
   request->content_type = g_strdup(soup_message_headers_get_content_type(headers, NULL));
   request->x_sha256 = g_strdup(soup_message_headers_get_one(headers, "X-SHA-256"));
   const gchar *auth = soup_message_headers_get_one(headers, "Authorization");
-  if (!check_auth(request, auth, sha256)) {
+  if (!check_auth(request, auth, sha256, "upload")) {
     refuse(message, SOUP_STATUS_UNAUTHORIZED, "Invalid upload authorization");
     return;
   }
@@ -157,6 +159,7 @@ on_put(BlossomFixture *f, SoupServerMessage *message, BlossomRequest *request)
     return;
   }
   g_hash_table_replace(f->blobs, g_strdup(sha256), g_bytes_ref(bytes));
+  g_hash_table_replace(f->owners, g_strdup(sha256), g_strdup(request->auth_pubkey));
   /* As BUD-02 servers do: the url may carry an extension for the type. */
   g_autofree gchar *descriptor = g_strdup_printf(
     "{\"url\":\"%s/%s%s%s\",\"sha256\":\"%s\",\"size\":%" G_GSIZE_FORMAT ","
@@ -169,6 +172,24 @@ on_put(BlossomFixture *f, SoupServerMessage *message, BlossomRequest *request)
   soup_server_message_set_status(message, SOUP_STATUS_OK, NULL);
   soup_server_message_set_response(message, "application/json", SOUP_MEMORY_COPY, descriptor,
                                    strlen(descriptor));
+}
+
+static void
+on_delete(BlossomFixture *f, SoupServerMessage *message, BlossomRequest *request, const gchar *path)
+{
+  const gchar *hash = strrchr(path, '/');
+  hash = hash ? hash + 1 : path;
+  SoupMessageHeaders *headers = soup_server_message_get_request_headers(message);
+  const gchar *owner = g_hash_table_lookup(f->owners, hash);
+  if (!check_auth(request, soup_message_headers_get_one(headers, "Authorization"), hash,
+                  "delete") || !owner || g_strcmp0(owner, request->auth_pubkey) != 0 ||
+      g_strcmp0(request->auth_server, f->url) != 0) {
+    refuse(message, SOUP_STATUS_UNAUTHORIZED, "Invalid delete authorization");
+    return;
+  }
+  g_hash_table_remove(f->owners, hash);
+  g_hash_table_remove(f->blobs, hash);
+  soup_server_message_set_status(message, SOUP_STATUS_NO_CONTENT, NULL);
 }
 
 static void
@@ -224,6 +245,8 @@ on_request(SoupServer *server, SoupServerMessage *message, const char *path, GHa
     on_put(f, message, request);
   else if (g_str_equal(request->method, "GET") && strlen(path) > 1)
     on_get(f, message, path);
+  else if (g_str_equal(request->method, "DELETE"))
+    on_delete(f, message, request, path);
   else
     refuse(message, SOUP_STATUS_NOT_FOUND, "No such endpoint");
   if (f->hold && !f->stall) {
@@ -236,6 +259,7 @@ BlossomFixture *
 blossom_fixture_new(void)
 {
   BlossomFixture *f = g_new0(BlossomFixture, 1);
+  f->owners = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
   f->blobs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                    (GDestroyNotify)g_bytes_unref);
   f->requests = g_ptr_array_new_with_free_func(request_free);
@@ -282,6 +306,7 @@ blossom_fixture_free(BlossomFixture *f)
   g_ptr_array_unref(f->held);
   g_ptr_array_unref(f->requests);
   g_hash_table_unref(f->blobs);
+  g_hash_table_unref(f->owners);
   g_free(f->required_pubkey);
   g_free(f->lie);
   g_free(f->descriptor_base);
@@ -359,6 +384,7 @@ void
 blossom_fixture_put_blob(BlossomFixture *f, const gchar *sha256, GBytes *bytes)
 {
   g_hash_table_replace(f->blobs, g_strdup(sha256), g_bytes_ref(bytes));
+  g_hash_table_remove(f->owners, sha256);
 }
 
 GBytes *

@@ -165,6 +165,19 @@ gchar *gh_blossom_client_upload_finish(GhBlossomClient *self, GAsyncResult *resu
  * connection itself is public-only (GhNetHttpRequest.public_only). With no
  * server left: GH_BLOSSOM_ERROR_NO_SERVER, before any request. Finishes with
  * gh_blossom_client_upload_finish(). */
+/* MLS orphan cleanup: capture a short-lived, hash- and server-bound DELETE
+ * authorization only when the upload uses a throwaway signer. */
+void gh_blossom_client_upload_with_cleanup_async(GhBlossomClient *self,
+                                               const gchar *const *servers,
+                                               GBytes *ciphertext, const gchar *sha256_hex,
+                                               GCancellable *cancellable,
+                                               GAsyncReadyCallback callback, gpointer user_data);
+gchar *gh_blossom_client_dup_cleanup_auth(GAsyncResult *upload_result);
+/* Best effort, no account signer, retries or completion dependency. Pass
+ * either the captured authorization or the image's existing upload key. */
+void gh_blossom_client_cleanup(GhBlossomClient *self, const gchar *server, const gchar *hash,
+                               const gchar *signed_auth, const guint8 *key);
+
 void gh_blossom_client_upload_keyed_async(GhBlossomClient *self, const gchar *const *servers,
                                           GBytes *ciphertext, const gchar *sha256_hex,
                                           const guint8 upload_key[32],

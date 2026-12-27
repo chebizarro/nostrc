@@ -1190,13 +1190,26 @@ action_remove_picture(GtkWidget *widget, const gchar *action, GVariant *paramete
   (void)parameter;
   if (!self->files || self->picture_op || !can_manage(self))
     return;
+  gboolean web = self->picture_state == GH_MLS_PICTURE_WEB ||
+                 self->picture_state == GH_MLS_PICTURE_WEB_UNVERIFIED;
+  GStrv hosts = !web ? gh_mls_attachments_dup_picture_upload_hosts(self->files, self->group) : NULL;
+  g_object_set_data_full(G_OBJECT(self->remove_picture_dialog), "remove-picture-hosts", hosts,
+                         (GDestroyNotify)g_strfreev);
+  const gchar *note = _("Every member will see the group’s initials instead. To bring the picture back, choose it again.");
+  g_autofree gchar *body = NULL;
+  if (hosts && hosts[0]) {
+    g_autofree gchar *list = g_strjoinv(", ", hosts);
+    /* TRANSLATORS: %s is the list of the group's media server hostnames. */
+    body = g_strdup_printf(_("%s\n\nGroundhog will also ask these media servers to delete the encrypted file: %s"), note, list);
+  }
+  adw_alert_dialog_set_body(self->remove_picture_dialog, body ? body : note);
   adw_dialog_present(ADW_DIALOG(self->remove_picture_dialog), widget);
 }
 
 static void
 on_remove_picture_response(AdwAlertDialog *dialog, const gchar *response, gpointer data)
 {
-  (void)dialog;
+  g_auto(GStrv) hosts = g_object_steal_data(G_OBJECT(dialog), "remove-picture-hosts");
   GhMlsGroupInfoDialog *self = data;
   if (g_strcmp0(response, "remove-picture-confirm") != 0 || !self->files ||
       self->picture_op || !can_manage(self))
@@ -1209,7 +1222,8 @@ on_remove_picture_response(AdwAlertDialog *dialog, const gchar *response, gpoint
     gh_mls_service_clear_avatar_url_async(self->context.service, self->group, self->picture_op,
                                           on_picture_removed, g_object_ref(self));
   else
-    gh_mls_attachments_set_picture_async(self->files, self->group, NULL, NULL, NULL,
+    gh_mls_attachments_set_picture_async(self->files, self->group, NULL, NULL,
+                                         (const gchar *const *)hosts,
                                          self->picture_op, on_picture_removed,
                                          g_object_ref(self));
   sync_picture(self);

@@ -444,7 +444,6 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
   </object>
   <object class="AdwAlertDialog" id="remove_picture_dialog">
     <property name="heading" translatable="yes">Remove the Picture for Everyone?</property>
-    <property name="body" translatable="yes">Every member will see the group’s initials instead. To bring the picture back, choose it again.</property>
     <property name="default-response">remove-picture-cancel</property>
     <property name="close-response">remove-picture-cancel</property>
     <responses>
