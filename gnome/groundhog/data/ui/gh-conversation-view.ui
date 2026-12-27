@@ -31,6 +31,13 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
             <property name="use-markup">false</property>
           </object>
         </child>
+        <child type="top">
+          <object class="AdwBanner" id="group_banner">
+            <property name="revealed">false</property>
+            <property name="use-markup">false</property>
+            <signal name="button-clicked" handler="on_group_retry"/>
+          </object>
+        </child>
         <property name="content">
           <object class="GtkOverlay">
             <property name="child">
