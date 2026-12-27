@@ -533,13 +533,13 @@ settle(Fixture *f)
 
 /* The account's own inbox list, published through the discovery scope. */
 static void
-publish_inbox_list(Fixture *f, guint key)
+publish_inbox_list_at(Fixture *f, guint key, const gchar *url)
 {
   NostrEvent *event = nostr_event_new();
   nostr_event_set_kind(event, 10050);
   nostr_event_set_created_at(event, ++f->list_time);
   nostr_event_set_content(event, "");
-  nostr_event_set_tags(event, nostr_tags_new(1, nostr_tag_new("relay", INBOX_A, NULL)));
+  nostr_event_set_tags(event, nostr_tags_new(1, nostr_tag_new("relay", url, NULL)));
   g_assert_cmpint(nostr_event_sign(event, gh_test_secret[key]), ==, 0);
   char *json = nostr_event_serialize_compact(event);
   nostr_event_free(event);
@@ -548,6 +548,12 @@ publish_inbox_list(Fixture *f, guint key)
                        DISCOVERY, json);
   free(json);
   gh_test_run_until_idle();
+}
+
+static void
+publish_inbox_list(Fixture *f, guint key)
+{
+  publish_inbox_list_at(f, key, INBOX_A);
 }
 
 static void
@@ -1200,7 +1206,7 @@ test_remote_cache_gate_and_offline_restart(void)
   req = open_req(&f.rec, INBOX_A);
   g_assert_nonnull(req);
   gh_relay_scope_event(req->scope, INBOX_A, first);
-  gh_test_run_until_idle();
+  gh_test_spin_until(inbox_idle, f.inbox);
   g_assert_cmpuint(f.bunker.publishes->len, ==, 3);
   g_autoptr(GhStatus) status = gh_status_new();
   gh_status_set_account_active(status, TRUE);
@@ -1316,7 +1322,7 @@ test_remote_relogin_same_account(void)
   req = open_req(&f.rec, INBOX_A);
   g_assert_nonnull(req);
   gh_relay_scope_event(req->scope, INBOX_A, wrap);
-  gh_test_run_until_idle();
+  gh_test_spin_until(inbox_idle, f.inbox);
   g_assert_cmpuint(f.bunker.publishes->len, ==, decrypts);
   fixture_down(&f);
 }
@@ -1489,6 +1495,12 @@ admission_barrier_entered(gpointer data)
 }
 
 static gboolean
+inbox_waiting_on_signer(gpointer data)
+{
+  return ((Fixture *)data)->signer.held->len > 0;
+}
+
+static gboolean
 inbox_waiting_for_commit(gpointer data)
 {
   Fixture *f = data;
@@ -1519,10 +1531,7 @@ test_inbox_worker_checkpoint(gconstpointer data)
   AdmissionBarrier barrier = { .owner = g_thread_self() };
   g_mutex_init(&barrier.mutex);
   g_cond_init(&barrier.cond);
-  gh_store_submit(store, hold_admission_worker, admission_barrier_done,
-                  &barrier, NULL);
-  gh_test_spin_until(admission_barrier_entered, &barrier);
-  g_assert_cmpuint(gh_store_get_transaction_depth(store), ==, 0);
+  f.signer.hold = TRUE;
 
   Req *req = open_req(&f.rec, INBOX_A);
   g_assert_nonnull(req);
@@ -1532,6 +1541,14 @@ test_inbox_worker_checkpoint(gconstpointer data)
   g_autofree gchar *wrap_id = wrap_id_of(wrap);
   gh_relay_scope_event(req->scope, INBOX_A, wrap);
   gh_relay_scope_eose(req->scope, INBOX_A);
+  gh_test_spin_until(inbox_waiting_on_signer, &f);
+  /* The seen check finished, but the first signer reply is still parked.
+   * Hold only the admission stage so this still tests the commit boundary. */
+  gh_store_submit(store, hold_admission_worker, admission_barrier_done, &barrier, NULL);
+  gh_test_spin_until(admission_barrier_entered, &barrier);
+  g_assert_cmpuint(gh_store_get_transaction_depth(store), ==, 0);
+  f.signer.hold = FALSE;
+  gh_test_signer_release_all(&f.signer);
   gh_test_spin_until(inbox_waiting_for_commit, &f);
   g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox), ==, 0);
   gint64 persisted = -1;
@@ -1553,6 +1570,104 @@ test_inbox_worker_checkpoint(gconstpointer data)
   g_assert_cmpint(persisted, ==, gh_dm_inbox_get_checkpoint(f.inbox));
   g_assert_cmpint(gh_conversation_store_has_message(f.model, rumor_id), ==, !fail_write && !rebind);
   g_assert_cmpint(store_seen(&f, GH_STORE_SEEN_WRAP, wrap_id), ==, !fail_write);
+  g_cond_clear(&barrier.cond);
+  g_mutex_clear(&barrier.mutex);
+  fixture_down(&f);
+}
+
+static void
+test_inbox_worker_seen(gconstpointer data)
+{
+  gboolean fail_read = GPOINTER_TO_INT(data);
+  Fixture f = { 0 };
+  fixture_up(&f, 2);
+  stack_up(&f);
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  publish_inbox_list(&f, 2);
+  GhStore *store = gh_account_store_get_store(f.store);
+  Req *req = open_req(&f.rec, INBOX_A);
+  g_assert_nonnull(req);
+  gint64 at = g_get_real_time() / G_USEC_PER_SEC - 60;
+  g_autofree gchar *seen = craft_wrap(1, 2, at, "worker seen", NULL);
+  g_autofree gchar *rejected = craft_wrap(1, 2, at, "worker rejected", NULL);
+  g_autofree gchar *seen_id = wrap_id_of(seen);
+  g_autofree gchar *rejected_id = wrap_id_of(rejected);
+  g_assert_true(gh_store_seen_add(store, GH_STORE_SEEN_WRAP, seen_id, NULL));
+  g_assert_true(gh_store_seen_add(store, GH_STORE_SEEN_REJECTED_WRAP, rejected_id, NULL));
+  if (fail_read)
+    g_assert_true(gh_store_exec(store, "ALTER TABLE seen RENAME TO held_seen", NULL));
+  AdmissionBarrier barrier = { .owner = g_thread_self() };
+  g_mutex_init(&barrier.mutex);
+  g_cond_init(&barrier.cond);
+  gh_store_submit(store, hold_admission_worker, admission_barrier_done, &barrier, NULL);
+  gh_test_spin_until(admission_barrier_entered, &barrier);
+  gh_relay_scope_event(req->scope, INBOX_A, seen);
+  gh_relay_scope_event(req->scope, INBOX_A, rejected);
+  gh_relay_scope_eose(req->scope, INBOX_A);
+  GhDmInboxCounters counters;
+  gh_dm_inbox_get_counters(f.inbox, &counters);
+  g_assert_cmpuint(counters.pending, ==, 2);
+  g_assert_cmpuint(counters.skipped, ==, 0);
+  g_assert_cmpuint(f.signer.calls, ==, 0);
+  g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox), ==, 0);
+  g_mutex_lock(&barrier.mutex);
+  barrier.release = TRUE;
+  g_cond_signal(&barrier.cond);
+  g_mutex_unlock(&barrier.mutex);
+  gh_test_spin_until(inbox_live_and_settled, f.inbox);
+  g_assert_true(barrier.completed);
+  gh_dm_inbox_get_counters(f.inbox, &counters);
+  g_assert_cmpuint(counters.skipped, ==, fail_read ? 0 : 2);
+  g_assert_cmpuint(counters.deferred, ==, fail_read ? 2 : 0);
+  g_assert_cmpuint(f.signer.calls, ==, 0);
+  g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox) > 0, ==, !fail_read);
+  if (fail_read)
+    g_assert_true(gh_store_exec(store, "ALTER TABLE held_seen RENAME TO seen", NULL));
+  g_cond_clear(&barrier.cond);
+  g_mutex_clear(&barrier.mutex);
+  fixture_down(&f);
+}
+
+/* A replacement relay need not have a verified wrap already received from
+ * the old one. It must survive the session change before the signer call. */
+static void
+test_inbox_worker_seen_carry(void)
+{
+  Fixture f = { 0 };
+  fixture_up(&f, 2);
+  stack_up(&f);
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  publish_inbox_list(&f, 2);
+  Req *req = open_req(&f.rec, INBOX_A);
+  g_assert_nonnull(req);
+  GhStore *store = gh_account_store_get_store(f.store);
+  AdmissionBarrier barrier = { .owner = g_thread_self() };
+  g_mutex_init(&barrier.mutex);
+  g_cond_init(&barrier.cond);
+  gh_store_submit(store, hold_admission_worker, admission_barrier_done, &barrier, NULL);
+  gh_test_spin_until(admission_barrier_entered, &barrier);
+  g_autofree gchar *rumor_id = NULL;
+  g_autofree gchar *wrap = craft_wrap(1, 2, g_get_real_time() / G_USEC_PER_SEC - 60,
+                                      "carry during seen lookup", &rumor_id);
+  gh_relay_scope_event(req->scope, INBOX_A, wrap);
+  g_assert_cmpuint(f.signer.calls, ==, 0);
+  const gchar *other = "wss://inbox-b.test.invalid";
+  publish_inbox_list_at(&f, 2, other);
+  g_assert_true(req->closed);
+  Req *replacement = open_req(&f.rec, other);
+  g_assert_nonnull(replacement);
+  GhDmInboxCounters counters;
+  gh_dm_inbox_get_counters(f.inbox, &counters);
+  g_assert_cmpuint(counters.pending, ==, 1);
+  gh_relay_scope_eose(replacement->scope, other);
+  g_mutex_lock(&barrier.mutex);
+  barrier.release = TRUE;
+  g_cond_signal(&barrier.cond);
+  g_mutex_unlock(&barrier.mutex);
+  gh_test_spin_until(inbox_live_and_settled, f.inbox);
+  g_assert_true(barrier.completed);
+  g_assert_true(gh_conversation_store_has_message(f.model, rumor_id));
+  g_assert_cmpuint(f.signer.calls, ==, 2);
   g_cond_clear(&barrier.cond);
   g_mutex_clear(&barrier.mutex);
   fixture_down(&f);
@@ -3181,6 +3296,11 @@ main(int argc, char **argv)
                        GINT_TO_POINTER(INBOX_FAIL_WRITE), test_inbox_worker_checkpoint);
   g_test_add_data_func("/groundhog/account-store/worker-rebind",
                        GINT_TO_POINTER(INBOX_REBIND_MODEL), test_inbox_worker_checkpoint);
+  g_test_add_data_func("/groundhog/account-store/worker-seen", GINT_TO_POINTER(FALSE),
+                       test_inbox_worker_seen);
+  g_test_add_data_func("/groundhog/account-store/worker-seen-failure", GINT_TO_POINTER(TRUE),
+                       test_inbox_worker_seen);
+  g_test_add_func("/groundhog/account-store/worker-seen-carry", test_inbox_worker_seen_carry);
   g_test_add_func("/groundhog/account-store/ephemeral-restart-refetches",
                   test_ephemeral_restart_refetches);
   g_test_add_func("/groundhog/account-store/kc2-locked", test_kc2_locked);

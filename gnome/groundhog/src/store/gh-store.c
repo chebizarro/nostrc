@@ -1982,6 +1982,7 @@ gh_store_thread_release_crypto(void)
 typedef struct {
   StoreWorker *worker;
   gint revision;
+  gboolean write;
   GhStoreWorkFunc run;
   GhStoreWorkDone done;
   gpointer data;
@@ -2030,6 +2031,11 @@ run_work(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
   if (!store) {
     g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
                         "The store worker was retired");
+  } else if (!work->write) {
+    if (!work->run(store, work->data, &error) && !error)
+      g_set_error_literal(&error, GH_STORE_ERROR, GH_STORE_ERROR_FAILED,
+                          "The store read failed");
+    g_assert_cmpuint(store->depth, ==, 0);
   } else if (gh_store_begin(store, &error)) {
     /* Check after acquiring the writer lock. A policy projection which
      * overtook this job must not be followed by writes using the old policy. */
@@ -2082,7 +2088,8 @@ work_done(GObject *source, GAsyncResult *result, gpointer unused)
   g_task_propagate_boolean(G_TASK(result), &error);
   if (!error && worker->owner)
     gh_store_note_committed_expiry(worker->owner, work->expiry);
-  if (!error && (!worker->owner || work->revision != g_atomic_int_get(&worker->revision)))
+  if (!error && (!worker->owner ||
+                 (work->write && work->revision != g_atomic_int_get(&worker->revision))))
     g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
                         "The store worker binding changed before publication");
   work->done(work->data, error);
@@ -2123,19 +2130,34 @@ gh_store_has_worker(GhStore *store)
   return store && store->worker;
 }
 
-void
-gh_store_submit(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
-                gpointer data, GDestroyNotify destroy)
+static void
+submit_work(GhStore *store, gboolean write, GhStoreWorkFunc run, GhStoreWorkDone done,
+            gpointer data, GDestroyNotify destroy)
 {
   g_return_if_fail(gh_store_has_worker(store));
   StoreWorker *worker = store->worker;
   StoreWork *work = g_new0(StoreWork, 1);
   g_atomic_ref_count_inc(&worker->refs);
-  *work = (StoreWork){ worker, g_atomic_int_get(&worker->revision), run, done, data, destroy, 0 };
+  *work = (StoreWork){ worker, g_atomic_int_get(&worker->revision), write,
+    run, done, data, destroy, 0 };
   GTask *task = g_task_new(NULL, NULL, work_done, NULL);
   g_task_set_task_data(task, work, work_free);
   g_queue_push_tail(&worker->queue, task);
   start_work(worker);
+}
+
+void
+gh_store_submit(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
+                gpointer data, GDestroyNotify destroy)
+{
+  submit_work(store, TRUE, run, done, data, destroy);
+}
+
+void
+gh_store_submit_read(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
+                     gpointer data, GDestroyNotify destroy)
+{
+  submit_work(store, FALSE, run, done, data, destroy);
 }
 
 void

@@ -184,10 +184,16 @@ GhDmInbox *gh_dm_inbox_new(GhAccountController *accounts,
  * pending unwraps and their signer approvals cancelled), so the caller may
  * detach and close the store right after it returns. An account switch
  * withdraws the grant the same way. The storage data is borrowed until then. */
+typedef void (*GhDmInboxSeenDone)(gboolean seen, const GError *error, gpointer data);
+
 typedef struct {
   /* The checkpoint saved for the account (unix seconds), or 0 for none. */
   gint64 (*load_checkpoint)(gpointer data);
   gboolean (*save_checkpoint)(gpointer data, gint64 checkpoint, GError **error);
+  /* Optional durable lookup before requesting a signer approval. Calls done
+   * exactly once on the inbox context, including on cancellation or failure. */
+  void (*check_seen)(gpointer data, const gchar *id, GCancellable *cancellable,
+                     GhDmInboxSeenDone done, gpointer done_data);
 } GhDmInboxStorage;
 
 GhDmInbox *gh_dm_inbox_new_with_storage(GhAccountController *accounts,

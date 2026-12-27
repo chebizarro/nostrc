@@ -2166,7 +2166,10 @@ test_store_rumor_bounds_replay(void)
   g_autoptr(GBytes) key = g_bytes_new_static(raw_key, sizeof raw_key);
   g_autofree gchar *store_id = g_uuid_string_random();
   g_autoptr(GError) error = NULL;
-  const GhDmInboxStorage storage = { bounds_load_checkpoint, bounds_save_checkpoint };
+  const GhDmInboxStorage storage = {
+    .load_checkpoint = bounds_load_checkpoint,
+    .save_checkpoint = bounds_save_checkpoint,
+  };
   Craft layers = { .author = 1, .to = 2, .created_at = 1000 };
   g_autofree gchar *prefix = g_strdup_printf("{\"kind\":14,\"created_at\":1000,\"pubkey\":\"%s\","
                                              "\"content\":", hex[1]);

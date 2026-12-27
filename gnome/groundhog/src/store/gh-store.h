@@ -241,6 +241,10 @@ typedef void (*GhStoreWorkDone)(gpointer data, const GError *error);
  * completion returns. Retiring the store cancels unstarted jobs. */
 void gh_store_submit(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
                      gpointer data, GDestroyNotify destroy);
+/* Same FIFO, but for read-only jobs that neither acquire the writer lock
+ * nor depend on a captured write-policy revision. */
+void gh_store_submit_read(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
+                          gpointer data, GDestroyNotify destroy);
 /* Retire snapshots queued before a change to the main-context write policy. */
 void gh_store_invalidate_work(GhStore *store);
 /* Forget account at the store level (§3.8 steps 2-3): closes @store, destroys
