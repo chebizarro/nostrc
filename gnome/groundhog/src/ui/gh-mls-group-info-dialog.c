@@ -1235,8 +1235,9 @@ static void
 leave_successor_changed(AdwComboRow *row, GParamSpec *pspec, AdwAlertDialog *dialog)
 {
   (void)pspec;
+  guint selected = adw_combo_row_get_selected(row);
   adw_alert_dialog_set_response_enabled(dialog, "leave-confirm",
-    adw_combo_row_get_selected(row) != GTK_INVALID_LIST_POSITION);
+    selected != 0 && selected != GTK_INVALID_LIST_POSITION);
 }
 
 static void
@@ -1273,6 +1274,8 @@ action_leave(GtkWidget *widget, const gchar *action, GVariant *parameter)
           _("Choose who will become an admin before your request to leave is sent."));
         GtkStringList *names = gtk_string_list_new(NULL);
         GPtrArray *keys = g_ptr_array_new_with_free_func(g_free);
+        gtk_string_list_append(names, _("Select a Member"));
+        g_ptr_array_add(keys, NULL);
         for (guint i = 0; members[i]; i++) {
           if (g_str_equal(members[i], account))
             continue;
@@ -1286,7 +1289,7 @@ action_leave(GtkWidget *widget, const gchar *action, GVariant *parameter)
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), _("New Admin"));
         adw_combo_row_set_model(row, G_LIST_MODEL(names));
         g_object_unref(names);
-        adw_combo_row_set_selected(row, GTK_INVALID_LIST_POSITION);
+        adw_combo_row_set_selected(row, 0);
         g_object_set_data_full(G_OBJECT(row), "successor-keys", keys,
                                (GDestroyNotify)g_ptr_array_unref);
         g_signal_connect_object(row, "notify::selected", G_CALLBACK(leave_successor_changed),
@@ -1321,7 +1324,7 @@ on_leave_response(AdwAlertDialog *dialog, const gchar *response, gpointer data)
       AdwComboRow *row = ADW_COMBO_ROW(gtk_list_box_get_row_at_index(GTK_LIST_BOX(list), 0));
       GPtrArray *keys = g_object_get_data(G_OBJECT(row), "successor-keys");
       guint selected = adw_combo_row_get_selected(row);
-      if (selected >= keys->len)
+      if (selected == 0 || selected >= keys->len)
         return;
       successor = keys->pdata[selected];
     }
