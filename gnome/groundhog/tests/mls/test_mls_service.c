@@ -3162,12 +3162,17 @@ test_account_proof_enrollment(void)
   g_assert_cmpuint(held_proofs(&w.signer), ==, 0);
   g_assert_cmpint(gh_mls_service_get_identity_state(alice->service), ==,
                   GH_MLS_IDENTITY_DECLINED);
-  /* An explicit retry asks again, once: declined once more, then allowed. */
+  /* An explicit retry asks again, once. Expiry is distinct from a decline
+   * and still permits a fresh request. */
   g_assert_true(gh_mls_service_retry_identity(alice->service, NULL));
   wait_identity(alice->service, GH_MLS_IDENTITY_WAITING);
   wait_proofs(&w.signer, 1);
-  gh_test_signer_release_all(&w.signer);
-  wait_identity(alice->service, GH_MLS_IDENTITY_DECLINED);
+  g_autoptr(GDBusMethodInvocation) approval = g_ptr_array_steal_index(w.signer.held, 0);
+  g_dbus_method_invocation_return_dbus_error(approval,
+    "org.nostr.Signer.Error.ApprovalTimedOut", "test expiry");
+  wait_identity(alice->service, GH_MLS_IDENTITY_EXPIRED);
+  g_assert_cmpint(gh_mls_service_get_key_package_state(alice->service), ==,
+                  GH_MLS_KEY_PACKAGE_NONE);
   w.signer.deny = FALSE;
   g_assert_true(gh_mls_service_retry_identity(alice->service, NULL));
   wait_identity(alice->service, GH_MLS_IDENTITY_WAITING);

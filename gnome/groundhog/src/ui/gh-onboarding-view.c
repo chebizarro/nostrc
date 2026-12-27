@@ -382,6 +382,7 @@ struct _GhOnboardingView {
   GtkImage *publish_icon;
   GtkLabel *publish_title;
   GtkLabel *publish_description;
+  GtkLabel *invitation_key_status;
   GtkListBox *result_list;
   GtkWidget *publish_cancel;
   GtkWidget *publish_continue;
@@ -1235,7 +1236,7 @@ update_later_offer(GhOnboardingView *self)
       subtitle = _("Publishing your relay list…");
       break;
     case GH_RELAY_LIST_SETUP_DONE:
-      subtitle = _("People can now invite you to encrypted groups.");
+      subtitle = _("Your relay list was published.");
       break;
     case GH_RELAY_LIST_SETUP_SKIPPED:
       subtitle = _("You already have a relay list, so it was left as it is.");
@@ -1333,7 +1334,7 @@ relay_list_text(GhInboxSetup *setup)
 {
   switch (gh_inbox_setup_get_relay_list_state(setup)) {
   case GH_INBOX_SETUP_RELAY_LIST_DONE:
-    return _("People can now invite you to encrypted groups.");
+    return _("Your relay list was published.");
   case GH_INBOX_SETUP_RELAY_LIST_FAILED:
     return _("Your relay list wasn't published, so people can't invite you to encrypted "
              "groups yet. You can try again from Preferences.");
@@ -1347,6 +1348,15 @@ relay_list_text(GhInboxSetup *setup)
   default:
     return "";
   }
+}
+
+void
+gh_onboarding_view_set_invitation_key_status(GhOnboardingView *self, const gchar *text)
+{
+  g_return_if_fail(GH_IS_ONBOARDING_VIEW(self));
+  gtk_label_set_text(self->invitation_key_status, text ? text : "");
+  gtk_widget_set_visible(GTK_WIDGET(self->invitation_key_status),
+                         self->config.offer_relay_list && text && *text);
 }
 
 static void
@@ -1857,6 +1867,7 @@ gh_onboarding_view_class_init(GhOnboardingViewClass *klass)
   BIND(publish_icon);
   BIND(publish_title);
   BIND(publish_description);
+  BIND(invitation_key_status);
   BIND(result_list);
   BIND(publish_cancel);
   BIND(publish_continue);

@@ -1314,6 +1314,12 @@ sync_key_package(GhPreferencesDialog *self)
     subtitle = _("You declined the account proof. Without it, people can't invite you to "
                  "encrypted groups. Try again when you're ready.");
     break;
+  case GH_PREFERENCES_KEY_PACKAGE_NONE:
+    subtitle = _("Your invitation key hasn't been published yet.");
+    break;
+  case GH_PREFERENCES_KEY_PACKAGE_IDENTITY_EXPIRED:
+    subtitle = _("Your account proof request expired. Try again to ask your signer.");
+    break;
   case GH_PREFERENCES_KEY_PACKAGE_IDENTITY_FAILED:
     subtitle = _("The account proof couldn't be completed. People can't invite you to "
                  "encrypted groups until it succeeds. Try again to ask your signer.");
@@ -1326,11 +1332,15 @@ sync_key_package(GhPreferencesDialog *self)
     adw_action_row_set_subtitle(self->key_package_row, subtitle);
   gboolean fix = self->key_package == GH_PREFERENCES_KEY_PACKAGE_NO_RELAYS ||
                  self->key_package == GH_PREFERENCES_KEY_PACKAGE_NO_WRITE_RELAYS;
-  gboolean retry = self->key_package == GH_PREFERENCES_KEY_PACKAGE_IDENTITY_DECLINED ||
+  gboolean retry = self->key_package == GH_PREFERENCES_KEY_PACKAGE_NONE ||
+                   self->key_package == GH_PREFERENCES_KEY_PACKAGE_IDENTITY_EXPIRED ||
+                   self->key_package == GH_PREFERENCES_KEY_PACKAGE_IDENTITY_DECLINED ||
                    self->key_package == GH_PREFERENCES_KEY_PACKAGE_IDENTITY_FAILED;
   const gchar *label;
   if (self->key_package == GH_PREFERENCES_KEY_PACKAGE_NO_WRITE_RELAYS)
     label = _("_Add Relays");
+  else if (self->key_package == GH_PREFERENCES_KEY_PACKAGE_NONE)
+    label = _("_Request Approval");
   else if (retry)
     label = _("_Try Again");
   else

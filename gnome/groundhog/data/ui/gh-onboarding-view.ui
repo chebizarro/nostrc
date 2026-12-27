@@ -806,6 +806,13 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
                                   </object>
                                 </child>
                                 <child>
+                                  <object class="GtkLabel" id="invitation_key_status">
+                                    <property name="visible">false</property>
+                                    <property name="wrap">true</property>
+                                    <property name="justify">2</property>
+                                  </object>
+                                </child>
+                                <child>
                                   <object class="GtkListBox" id="result_list">
                                     <property name="selection-mode">0</property>
                                     <style>

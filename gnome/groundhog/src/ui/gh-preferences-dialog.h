@@ -195,9 +195,10 @@ typedef enum {
   GH_PREFERENCES_KEY_PACKAGE_IDENTITY_WAITING,
   /* The user declined the account-proof request (nostrc-q74l). */
   GH_PREFERENCES_KEY_PACKAGE_IDENTITY_DECLINED,
-  /* The signer failed or returned something else for the account proof
-   * (e.g. the daemon's 300 s TTL expired; nostrc-q74l). */
+  /* The signer failed or returned something else for the account proof. */
   GH_PREFERENCES_KEY_PACKAGE_IDENTITY_FAILED,
+  GH_PREFERENCES_KEY_PACKAGE_NONE,
+  GH_PREFERENCES_KEY_PACKAGE_IDENTITY_EXPIRED,
 } GhPreferencesKeyPackage;
 
 /* Network › Encrypted Groups, shown with the ENCRYPTED_GROUPS feature unless

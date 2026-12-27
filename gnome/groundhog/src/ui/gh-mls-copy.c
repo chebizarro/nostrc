@@ -85,6 +85,11 @@ gh_mls_identity_copy(GhMlsIdentityState state)
     copy.description = _("Encrypted groups on this device need your approval in your signer.");
     copy.can_retry = TRUE;
     break;
+  case GH_MLS_IDENTITY_EXPIRED:
+    copy.title = _("Account proof request expired");
+    copy.description = _("Try again to ask your signer for approval.");
+    copy.can_retry = TRUE;
+    break;
   case GH_MLS_IDENTITY_FAILED:
   default:
     copy.title = _("Your signer couldn’t approve this device");
@@ -475,10 +480,12 @@ gh_mls_device_key_copy(GhMlsKeyPackageState state, gboolean held, GhMlsIdentityS
     return _("Not published yet: waiting for your signer to approve this device.");
   case GH_MLS_IDENTITY_DECLINED:
     return _("Not published: this device was declined in your signer.");
+  case GH_MLS_IDENTITY_EXPIRED:
+    return _("Your account proof request expired. Try again from Preferences.");
   case GH_MLS_IDENTITY_FAILED:
     return _("Not published: your signer couldn’t approve this device.");
   default:
-    return _("Not published yet: it is published once this account is online and its signer "
+    return _("Your invitation key hasn’t been published yet. It is published once this account is online and its signer "
              "answers.");
   }
 }

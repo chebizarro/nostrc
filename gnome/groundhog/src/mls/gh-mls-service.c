@@ -400,6 +400,7 @@ gh_mls_identity_state_get_type(void)
       { GH_MLS_IDENTITY_WAITING, "GH_MLS_IDENTITY_WAITING", "waiting" },
       { GH_MLS_IDENTITY_ENROLLED, "GH_MLS_IDENTITY_ENROLLED", "enrolled" },
       { GH_MLS_IDENTITY_DECLINED, "GH_MLS_IDENTITY_DECLINED", "declined" },
+      { GH_MLS_IDENTITY_EXPIRED, "GH_MLS_IDENTITY_EXPIRED", "expired" },
       { GH_MLS_IDENTITY_FAILED, "GH_MLS_IDENTITY_FAILED", "failed" },
       { 0, NULL, NULL }
     };
@@ -7565,9 +7566,16 @@ identity_signed(GObject *source, GAsyncResult *result, gpointer data)
      * retry. Temporary unavailability leaves enrollment pending so a remote
      * signer can connect after the account becomes active. */
     g_message("Groundhog's encrypted groups wait for the signer: %s", error->message);
-    identity_set_state(self, g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED) ||
-                               g_error_matches(error, GH_SIGNER_ERROR, GH_SIGNER_ERROR_UNAVAILABLE)
-                               ? GH_MLS_IDENTITY_NONE : GH_MLS_IDENTITY_DECLINED);
+    GhMlsIdentityState state = GH_MLS_IDENTITY_FAILED;
+    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED) ||
+        g_error_matches(error, GH_SIGNER_ERROR, GH_SIGNER_ERROR_CANCELLED) ||
+        g_error_matches(error, GH_SIGNER_ERROR, GH_SIGNER_ERROR_UNAVAILABLE))
+      state = GH_MLS_IDENTITY_NONE;
+    else if (g_error_matches(error, GH_SIGNER_ERROR, GH_SIGNER_ERROR_TIMED_OUT))
+      state = GH_MLS_IDENTITY_EXPIRED;
+    else if (g_error_matches(error, GH_SIGNER_ERROR, GH_SIGNER_ERROR_DENIED))
+      state = GH_MLS_IDENTITY_DECLINED;
+    identity_set_state(self, state);
     identity_job_free(job);
     return;
   }
@@ -7664,9 +7672,11 @@ gh_mls_service_retry_identity(GhMlsService *self, GError **error)
   g_return_val_if_fail(GH_IS_MLS_SERVICE(self), FALSE);
   if (!check_running(self, error))
     return FALSE;
-  if (self->identity == GH_MLS_IDENTITY_DECLINED || self->identity == GH_MLS_IDENTITY_FAILED)
+  if (self->identity == GH_MLS_IDENTITY_DECLINED || self->identity == GH_MLS_IDENTITY_FAILED || self->identity == GH_MLS_IDENTITY_EXPIRED)
     identity_set_state(self, GH_MLS_IDENTITY_NONE);
   identity_enroll(self);
+  if (self->key_package == GH_MLS_KEY_PACKAGE_NONE)
+    key_package_maybe_publish(self);
   return TRUE;
 }
 
@@ -7687,7 +7697,7 @@ identity_new_generation(GhMlsService *self, guint64 generation)
   if (generation)
     self->identity_cancellable = g_cancellable_new();
   if (self->identity == GH_MLS_IDENTITY_WAITING || self->identity == GH_MLS_IDENTITY_DECLINED ||
-      self->identity == GH_MLS_IDENTITY_FAILED)
+      self->identity == GH_MLS_IDENTITY_FAILED || self->identity == GH_MLS_IDENTITY_EXPIRED)
     identity_set_state(self, GH_MLS_IDENTITY_NONE);
 }
 

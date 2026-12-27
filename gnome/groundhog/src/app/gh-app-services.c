@@ -73,6 +73,9 @@
 #endif
 #if GROUNDHOG_HAVE_ONBOARDING
 #include "gh-onboarding-view.h"
+#if GROUNDHOG_HAVE_MLS_UI
+#include "gh-mls-copy.h"
+#endif
 #endif
 #if GROUNDHOG_HAVE_RELAYS
 #include "gh-relay-list-setup.h"
@@ -1884,12 +1887,16 @@ preferences_key_package(GhMlsService *service, GhAccountRelays *relays)
     /* When the key package is NONE, the identity state says why: waiting
      * for the account proof, declined or failed (nostrc-q74l). */
     if (service) {
+      state = GH_PREFERENCES_KEY_PACKAGE_NONE;
       switch (gh_mls_service_get_identity_state(service)) {
       case GH_MLS_IDENTITY_WAITING:
         state = GH_PREFERENCES_KEY_PACKAGE_IDENTITY_WAITING;
         break;
       case GH_MLS_IDENTITY_DECLINED:
         state = GH_PREFERENCES_KEY_PACKAGE_IDENTITY_DECLINED;
+        break;
+      case GH_MLS_IDENTITY_EXPIRED:
+        state = GH_PREFERENCES_KEY_PACKAGE_IDENTITY_EXPIRED;
         break;
       case GH_MLS_IDENTITY_FAILED:
         state = GH_PREFERENCES_KEY_PACKAGE_IDENTITY_FAILED;
@@ -2700,6 +2707,34 @@ mls_ui_service(gpointer data)
   GObject *service = gh_app_outbox_get_mls_service(self->outbox);
   return GH_IS_MLS_SERVICE(service) ? GH_MLS_SERVICE(service) : NULL;
 }
+#if GROUNDHOG_HAVE_ONBOARDING
+static void
+sync_onboarding_invitation_key(GhMlsService *mls, GParamSpec *pspec, GhOnboardingView *view)
+{
+  (void)pspec;
+  gh_onboarding_view_set_invitation_key_status(view, mls ? gh_mls_device_key_copy(
+    gh_mls_service_get_key_package_state(mls), gh_mls_service_get_key_package_held(mls),
+    gh_mls_service_get_identity_state(mls)) : NULL);
+}
+
+static void
+onboarding_store_changed(GhAccountStore *store, GhOnboardingView *view)
+{
+  (void)store;
+  GhAppServices *self = g_object_get_data(G_OBJECT(view), "gh-app-services");
+  GhMlsService *mls = mls_ui_service(self);
+  if (mls) {
+    g_signal_handlers_disconnect_by_func(mls, sync_onboarding_invitation_key, view);
+    g_signal_connect_object(mls, "notify::identity-state",
+                            G_CALLBACK(sync_onboarding_invitation_key), view, 0);
+    g_signal_connect_object(mls, "notify::key-package-state",
+                            G_CALLBACK(sync_onboarding_invitation_key), view, 0);
+    g_signal_connect_object(mls, "notify::key-package-held",
+                            G_CALLBACK(sync_onboarding_invitation_key), view, 0);
+  }
+  sync_onboarding_invitation_key(mls, NULL, view);
+}
+#endif
 #endif
 
 /* Store-backed pages for private and encrypted-group rooms. Relay groups
@@ -3034,7 +3069,17 @@ gh_app_services_attach_window(GhAppServices *self, GhWindow *window)
     .offer_relay_list = GH_FEATURE_ENCRYPTED_GROUPS,
     .tor_available = GH_FEATURE_TOR,
   };
+#if GROUNDHOG_HAVE_MLS_UI
+  GhOnboardingView *onboarding_view = gh_onboarding_attach(window, &onboarding);
+  if (onboarding.offer_relay_list && self->account_store) {
+    g_object_set_data(G_OBJECT(onboarding_view), "gh-app-services", self);
+    g_signal_connect_object(self->account_store, "changed",
+                            G_CALLBACK(onboarding_store_changed), onboarding_view, 0);
+    onboarding_store_changed(self->account_store, onboarding_view);
+  }
+#else
   gh_onboarding_attach(window, &onboarding);
+#endif
 #endif
 #if GROUNDHOG_HAVE_NOTIFIER
   gh_notifier_attach_window(self->notifier, window);

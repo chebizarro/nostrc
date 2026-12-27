@@ -57,6 +57,7 @@ G_DECLARE_FINAL_TYPE(GhOnboardingView, gh_onboarding_view, GH, ONBOARDING_VIEW, 
 /* config->accounts and config->settings are required; the rest is passed to
  * each GhInboxSetup and GhInboxProbe (custom transports are for tests). */
 GhOnboardingView *gh_onboarding_view_new(const GhInboxSetupConfig *config);
+void gh_onboarding_view_set_invitation_key_status(GhOnboardingView *self, const gchar *text);
 /* From the welcome page. */
 void gh_onboarding_view_show_welcome(GhOnboardingView *self);
 /* Only the inbox step (from the "no inbox relays" banner); the welcome page

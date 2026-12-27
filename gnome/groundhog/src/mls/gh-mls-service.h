@@ -476,7 +476,8 @@ typedef enum {
   GH_MLS_IDENTITY_WAITING,      /* the signer is asking the user */
   GH_MLS_IDENTITY_ENROLLED,     /* the proof is set for this start */
   GH_MLS_IDENTITY_DECLINED,     /* the user declined; asked again at the next start */
-  GH_MLS_IDENTITY_FAILED        /* the signer failed or returned something else */
+  GH_MLS_IDENTITY_FAILED,       /* the signer failed or returned something else */
+  GH_MLS_IDENTITY_EXPIRED       /* the approval request timed out */
 } GhMlsIdentityState;
 
 GType gh_mls_identity_state_get_type(void);

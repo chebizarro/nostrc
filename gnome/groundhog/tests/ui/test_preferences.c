@@ -1126,6 +1126,20 @@ test_key_package_row(Fixture *f, gconstpointer data)
   g_assert_nonnull(strstr(adw_action_row_get_subtitle(row),
                           "account proof couldn't be completed"));
 
+  gh_preferences_dialog_set_key_package_state(f->dialog, GH_PREFERENCES_KEY_PACKAGE_NONE);
+  g_assert_true(gtk_widget_get_visible(group));
+  g_assert_true(gtk_widget_get_visible(setup));
+  g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(setup)), ==, "_Request Approval");
+  g_assert_nonnull(strstr(adw_action_row_get_subtitle(row), "hasn't been published"));
+
+  gh_preferences_dialog_set_key_package_state(f->dialog,
+                                              GH_PREFERENCES_KEY_PACKAGE_IDENTITY_EXPIRED);
+  g_assert_true(gtk_widget_get_visible(group));
+  g_assert_true(gtk_widget_get_visible(setup));
+  g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(setup)), ==, "_Try Again");
+  g_assert_cmpstr(gtk_actionable_get_action_name(GTK_ACTIONABLE(setup)), ==, "prefs.retry-identity");
+  g_assert_nonnull(strstr(adw_action_row_get_subtitle(row), "account proof request expired"));
+
   /* [Set Up] runs the window's relay step and closes the dialog. */
   gh_preferences_dialog_set_key_package_state(f->dialog, GH_PREFERENCES_KEY_PACKAGE_NO_RELAYS);
   present(f, 800, 700);

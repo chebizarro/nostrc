@@ -1154,7 +1154,15 @@ test_relay_list_offered(Fixture *f, gconstpointer data)
   g_assert_cmpint(gh_inbox_setup_get_relay_list_state(setup), ==,
                   GH_INBOX_SETUP_RELAY_LIST_DONE);
   g_assert_nonnull(strstr(gtk_label_get_text(child(f, "publish_description")),
-                          "People can now invite you to encrypted groups."));
+                          "Your relay list was published."));
+  GtkLabel *status = child(f, "invitation_key_status");
+  g_assert_false(gtk_widget_get_visible(GTK_WIDGET(status)));
+  gh_onboarding_view_set_invitation_key_status(f->view, "Invitation key not published yet.");
+  g_assert_true(gtk_widget_get_visible(GTK_WIDGET(status)));
+  g_assert_cmpstr(gtk_label_get_text(status), ==, "Invitation key not published yet.");
+  gh_onboarding_view_set_invitation_key_status(f->view, "Your account proof request expired.");
+  g_assert_true(gtk_widget_get_visible(GTK_WIDGET(status)));
+  g_assert_cmpstr(gtk_label_get_text(status), ==, "Your account proof request expired.");
 }
 
 static gboolean
@@ -1228,7 +1236,7 @@ later_done(gpointer data)
 {
   Fixture *f = data;
   const gchar *text = adw_action_row_get_subtitle(child(f, "relay_list_later_row"));
-  return text && strstr(text, "People can now invite you to encrypted groups.");
+  return text && strstr(text, "Your relay list was published.");
 }
 
 /* nostrc-0bdg re-review R2: a real first run (discovery-relays empty, the
