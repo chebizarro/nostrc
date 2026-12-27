@@ -26,6 +26,15 @@ gboolean gh_message_policy_classify(GhMessagePolicy *self, GhMessage *message,
 gboolean gh_message_policy_classify_event(GhMessagePolicy *self, const gchar *account,
     const gchar *author, const gchar *room, const gchar *id, const gchar *json,
     const gchar *edit_wire, GhMessageDisposition *out, GError **error);
+/* Capture on the owner context. The immutable classifier can be used and
+ * freed on a worker; it holds neither the store nor the model. */
+typedef struct _GhMessagePolicyClassifier GhMessagePolicyClassifier;
+GhMessagePolicyClassifier *gh_message_policy_capture_classifier(GhMessagePolicy *self);
+void gh_message_policy_classifier_free(GhMessagePolicyClassifier *classifier);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(GhMessagePolicyClassifier, gh_message_policy_classifier_free)
+gboolean gh_message_policy_classifier_classify(const GhMessagePolicyClassifier *classifier,
+    GhMessage *message, GhMessageDisposition *out, GError **error);
+
 gboolean gh_message_policy_hides_author(GhMessagePolicy *self, const gchar *pubkey);
 gboolean gh_message_policy_is_loaded(GhMessagePolicy *self);
 gboolean gh_message_policy_is_updating(GhMessagePolicy *self);

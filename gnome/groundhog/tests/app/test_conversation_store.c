@@ -666,8 +666,10 @@ fake_has_rumor(gpointer data, const gchar *rumor_id)
 
 static gboolean
 fake_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
-           GhMessageDisposition disposition, GhConversationCommit *commit, GError **error)
+           GhMessageDisposition disposition, const GhMessagePolicyClassifier *classifier,
+           GhConversationCommit *commit, GError **error)
 {
+  (void)classifier;
   FakeDelegate *fake = data;
   g_assert_false(commit->hidden);
   g_assert_cmpint(commit->unread, ==, -1);

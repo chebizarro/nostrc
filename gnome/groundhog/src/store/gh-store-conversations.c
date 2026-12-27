@@ -353,8 +353,10 @@ admit_blocked(GhStore *store, GhMessage *message, const gchar *wrap_id, GError *
  * seen keys and the room's read state. */
 static gboolean
 delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
-               GhMessageDisposition disposition, GhConversationCommit *commit, GError **error)
+               GhMessageDisposition disposition, const GhMessagePolicyClassifier *classifier,
+               GhConversationCommit *commit, GError **error)
 {
+  (void)classifier;
   GhStoreConversations *self = data;
   if (!check_open(self, error))
     return FALSE;

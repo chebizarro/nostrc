@@ -508,7 +508,16 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
     !gh_conversation_store_lookup_message(self, gh_message_get_rumor_id(message)) &&
     delegate->has_rumor(delegate_data, gh_message_get_rumor_id(message));
   GhConversationCommit commit = { .unread = -1, .seq = -1 };
-  if (delegate && !delegate->admit(delegate_data, message, wrap_id, disposition, &commit, error))
+  const GhMessagePolicyClassifier *classifier = NULL;
+#if GROUNDHOG_HAVE_MESSAGE_POLICY
+  g_autoptr(GhMessagePolicyClassifier) captured = NULL;
+  if (delegate && self->policy && gh_message_is_buzz(message) && gh_message_is_signed(message)) {
+    captured = gh_message_policy_capture_classifier(self->policy);
+    classifier = captured;
+  }
+#endif
+  if (delegate && !delegate->admit(delegate_data, message, wrap_id, disposition, classifier, &commit,
+                                   error))
     return GH_CONVERSATION_ADD_FAILED;
   if (!delegate && disposition != GH_MESSAGE_INCLUDE)
     commit.hidden = TRUE;
