@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <SmokeFramework Condition="'$(SmokeFramework)' == ''">net8.0</SmokeFramework>
+    <TargetFramework>$(SmokeFramework)</TargetFramework>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+</Project>
