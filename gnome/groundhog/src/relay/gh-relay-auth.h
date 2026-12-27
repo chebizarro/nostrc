@@ -36,18 +36,22 @@ G_BEGIN_DECLS
  * optional generation cancellable being cancelled) never signs again, cancels
  * the sign operations in flight and fails the AUTH attempts they belong to.
  *
- * Groundhog builds the event itself (["relay", <url>], ["challenge", <c>],
- * current created_at, empty content), and verifies the signed result before
- * it is sent: valid id and signature, kind 22242, the same relay and
- * challenge tags, created_at within GH_RELAY_AUTH_MAX_SKEW_SECONDS and, when
- * the signer names one, the expected pubkey. Anything else is rejected
- * locally and never reaches the relay.
+ * The NIP-42 state machine of each scope or publish connection is libnostr's
+ * transport-neutral session (nostr-auth-session.h, nostrc-090as), the same
+ * rules NostrRelay applies: it builds the template (["relay", <url>],
+ * ["challenge", <c>], a per-attempt ["nonce", <n>], current created_at,
+ * empty content) and verifies the signed result before it is sent: valid id
+ * and signature, kind 22242, the same relay, challenge and nonce tags, empty
+ * content, created_at within GH_RELAY_AUTH_MAX_SKEW_SECONDS and, when the
+ * signer names one, the expected pubkey. Anything else is rejected locally
+ * and never reaches the relay. This file keeps Groundhog's identity policy:
+ * which key signs that template.
  *
- * AUTH is lazy: a challenge alone is only recorded. Groundhog authenticates
- * once the relay refuses a REQ (CLOSED "auth-required:") or an EVENT
- * (OK false "auth-required:") on a connection that has sent a challenge, at
- * most once per challenge, and retries that REQ/EVENT once after the relay's
- * OK true for the AUTH event.
+ * AUTH is lazy (NOSTR_RELAY_AUTH_ON_DEMAND): a challenge alone is only
+ * recorded. Groundhog authenticates once the relay refuses a REQ (CLOSED
+ * "auth-required:") or an EVENT (OK false "auth-required:") on a connection
+ * that has sent a challenge, at most once per challenge, and retries that
+ * REQ/EVENT once after the relay's OK true for the AUTH event.
  */
 
 #define GH_RELAY_AUTH_KIND 22242
@@ -93,21 +97,14 @@ void gh_relay_auth_signer_unref(GhRelayAuthSigner *signer);
 void gh_relay_auth_signer_revoke(GhRelayAuthSigner *signer);
 gboolean gh_relay_auth_signer_is_revoked(const GhRelayAuthSigner *signer);
 guint64 gh_relay_auth_signer_get_generation(const GhRelayAuthSigner *signer);
+/* The pubkey the signer's results must carry, or NULL. */
+const gchar *gh_relay_auth_signer_get_expected_pubkey(const GhRelayAuthSigner *signer);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(GhRelayAuthSigner, gh_relay_auth_signer_unref)
 
 /* NIP-01 "auth-required:" machine-readable prefix (CLOSED and OK). */
 gboolean gh_relay_auth_is_required(const gchar *message);
 
-/* A kind-22242 event for (@relay_url, @challenge) signed with a freshly
- * generated keypair whose secret is wiped before this returns. Every call
- * uses a new key. */
-gchar *gh_relay_auth_sign_ephemeral(const gchar *relay_url, const gchar *challenge,
-                                    gint64 created_at, GError **error);
-
-/* The unsigned kind-22242 template; @pubkey is nullable. */
-gchar *gh_relay_auth_build_unsigned(const gchar *relay_url, const gchar *challenge,
-                                    const gchar *pubkey, gint64 created_at);
 /* Local check of a signed AUTH event against what was asked for; fills
  * @event_id (65 bytes) on success, G_IO_ERROR_INVALID_DATA otherwise. */
 gboolean gh_relay_auth_verify_signed(const gchar *signed_json,
@@ -118,18 +115,20 @@ gboolean gh_relay_auth_verify_signed(const gchar *signed_json,
                                      gchar *event_id,
                                      GError **error);
 
-/* Internal: one sign-and-verify attempt for one (URL, challenge) with the
- * identity @mode names (EPHEMERAL or ACCOUNT; NONE is refused). The sign
- * call starts from an idle on the caller's thread-default context, so the
- * owner has stored the returned attempt before anything can complete. The
- * callback runs at most once, on that context, with either the verified
- * signed JSON and its id or an error; the owner must forget the attempt in
- * it (the attempt releases itself). gh_relay_auth_attempt_drop() cancels
- * the attempt; its callback then never runs. */
+/* Internal: signs one session template (nostr_auth_session_attempt_template())
+ * with the identity @mode names (EPHEMERAL or ACCOUNT; NONE is refused).
+ * EPHEMERAL signs it with a freshly generated keypair whose secret is wiped
+ * once signed, a new key for every attempt; ACCOUNT asks the account signer.
+ * The sign call starts from an idle on the caller's thread-default context,
+ * so the owner has stored the returned attempt before anything can
+ * complete. The callback runs at most once, on that context, with either the
+ * signed JSON (verified by the session, not here) or an error; the owner
+ * must forget the attempt in it (the attempt releases itself).
+ * gh_relay_auth_attempt_drop() cancels the attempt; its callback then never
+ * runs. */
 typedef struct _GhRelayAuthAttempt GhRelayAuthAttempt;
 typedef void (*GhRelayAuthAttemptFunc)(gpointer owner,
                                        const gchar *signed_json,
-                                       const gchar *event_id,
                                        const GError *error);
 /* ACCOUNT refuses (NULL, G_IO_ERROR_PERMISSION_DENIED) a missing or revoked
  * @account_signer or one bound to another generation than
@@ -137,8 +136,7 @@ typedef void (*GhRelayAuthAttemptFunc)(gpointer owner,
 GhRelayAuthAttempt *gh_relay_auth_attempt_start(GhRelayAuthMode mode,
                                                 GhRelayAuthSigner *account_signer,
                                                 guint64 account_generation,
-                                                const gchar *relay_url,
-                                                const gchar *challenge,
+                                                const gchar *unsigned_json,
                                                 GhRelayAuthAttemptFunc callback,
                                                 gpointer owner,
                                                 GError **error);

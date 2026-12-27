@@ -35,7 +35,11 @@ G_BEGIN_DECLS
  * single authenticated retry. OKs for Groundhog's own AUTH events are never
  * reported. A lost connection, cancellation, signer revocation or a change
  * of the URL's identity choice drops a pending AUTH; nothing is ever signed
- * as the account for a stale generation.
+ * as the account for a stale generation. A new challenge while the AUTH is
+ * being signed or awaits its OK replaces it: the held REQ is answered with
+ * one AUTH for the new challenge. The state machine is libnostr's
+ * transport-neutral NIP-42 session (nostr-auth-session.h), one per URL
+ * connection, so every transport (GNostrRelay, libsoup/Tor) follows it.
  */
 
 /*

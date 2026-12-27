@@ -7,6 +7,12 @@ All notable changes to this project will be documented in this file.
 - libnostr 2.6.0: opt-in dial admission for discovered relays. Resolve and
   check each candidate on every connection attempt, then dial a checked
   numeric address without changing the verified TLS hostname (nostrc-09y76).
+- libnostr 2.7.0: `nostr-auth-session.h`, the NIP-42 client session without a
+  connection, for transports that do not use NostrRelay. It holds refused
+  requests per subscription or event id and retries each once after the
+  relay accepts the AUTH. Groundhog's relay scopes and publishes now use it,
+  so its libsoup/Tor and libwebsockets connections authenticate the same way;
+  their AUTH events gain a per-attempt `nonce` tag (nostrc-090as).
 
 ### Groundhog 0.14.0
 

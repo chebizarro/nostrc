@@ -1,6 +1,7 @@
 /* Remote-account feature paths use the real account controller and NIP-46
  * adapter. The fake bunker checks every requested method and event author. */
 #include "gh-account-auth.h"
+#include "gh-test-auth-template.h"
 #include "gh-nip17-envelope.h"
 #include "gh-nip17-inbox.h"
 #include "gh-test-bunker.h"
@@ -248,13 +249,12 @@ run_until(Fixture *f, Result *result)
 }
 
 static void
-auth_done(gpointer owner, const gchar *signed_json,
-          const gchar *event_id, const GError *error)
+auth_done(gpointer owner, const gchar *signed_json, const GError *error)
 {
   Result *result = owner;
   result->value = g_strdup(signed_json);
   if (error) result->error = g_error_copy(error);
-  g_assert_true(error != NULL || event_id != NULL);
+  g_assert_true(error != NULL || signed_json != NULL);
   result->done = TRUE;
 }
 
@@ -294,9 +294,11 @@ test_remote_auth_dm_and_nip04(void)
   g_assert_nonnull(auth);
   Result result = { 0 };
   g_autoptr(GError) error = NULL;
+  g_autofree gchar *template_json = gh_test_auth_template(RELAY, "matrix-challenge",
+    gh_relay_auth_signer_get_expected_pubkey(gh_account_auth_get_signer(auth)));
   GhRelayAuthAttempt *attempt = gh_relay_auth_attempt_start(GH_RELAY_AUTH_ACCOUNT,
     gh_account_auth_get_signer(auth), gh_account_controller_get_generation(f.accounts),
-    RELAY, "matrix-challenge", auth_done, &result, &error);
+    template_json, auth_done, &result, &error);
   g_assert_no_error(error);
   g_assert_nonnull(attempt);
   run_until(&f, &result);

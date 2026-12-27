@@ -24,6 +24,7 @@
 #include "nostr-tag.h"
 #include "nostr-kinds.h"
 #include "relay-private.h"
+#include "auth-private.h"
 #include "go.h"
 #include "channel.h"
 #include "error.h"
@@ -34,8 +35,7 @@
 #include <string.h>
 #include <time.h>
 
-#define AUTH_MAX_SKEW_SECONDS 600
-#define AUTH_REQUIRED_PREFIX "auth-required:"
+#define AUTH_REQUIRED_PREFIX NOSTR_AUTH_REQUIRED_PREFIX
 
 struct NostrRelayAuthSigner {
     atomic_int refs;
@@ -200,52 +200,6 @@ bool nostr_relay_get_auth_status(NostrRelay *relay, NostrRelayAuthStatus *out) {
     return true;
 }
 
-/* ---- verification ---------------------------------------------------- */
-
-static const char *tag_value(const NostrEvent *ev, const char *key, size_t *count) {
-    const char *value = NULL;
-    *count = 0;
-    size_t n = ev->tags ? nostr_tags_size(ev->tags) : 0;
-    for (size_t i = 0; i < n; i++) {
-        NostrTag *tag = nostr_tags_get(ev->tags, i);
-        const char *k = tag ? nostr_tag_get_key(tag) : NULL;
-        if (k && strcmp(k, key) == 0) {
-            if (!(*count)++) value = nostr_tag_get_value(tag);
-        }
-    }
-    return value;
-}
-
-/* Equal, or equal but for one trailing '/'. */
-static bool same_relay_url(const char *a, const char *b) {
-    if (!a || !b) return false;
-    size_t la = strlen(a), lb = strlen(b);
-    if (la && a[la - 1] == '/') la--;
-    if (lb && b[lb - 1] == '/') lb--;
-    return la == lb && strncmp(a, b, la) == 0;
-}
-
-/* Returns NULL when @ev is a valid answer to (@url, @challenge), else why. */
-static const char *auth_event_problem(const NostrEvent *ev, const char *url,
-                                      const char *challenge, const char *expected_pubkey,
-                                      char id_out[65]) {
-    if (!ev) return "no event";
-    if (ev->kind != NOSTR_KIND_CLIENT_AUTHENTICATION) return "not kind 22242";
-    if (nostr_event_validate(ev, id_out) != NOSTR_EVENT_VALIDATION_OK)
-        return "invalid id or signature";
-    size_t n = 0;
-    const char *relay = tag_value(ev, "relay", &n);
-    if (n != 1 || !same_relay_url(relay, url)) return "relay tag does not name this relay";
-    const char *ch = tag_value(ev, "challenge", &n);
-    if (n != 1 || !ch || !challenge || strcmp(ch, challenge) != 0)
-        return "challenge tag does not answer the current challenge";
-    int64_t now = (int64_t)time(NULL);
-    if (ev->created_at > now + AUTH_MAX_SKEW_SECONDS || ev->created_at < now - AUTH_MAX_SKEW_SECONDS)
-        return "created_at too far from now";
-    if (expected_pubkey && (!ev->pubkey || strcmp(ev->pubkey, expected_pubkey) != 0))
-        return "signed by another pubkey";
-    return NULL;
-}
 
 /* ---- results ----------------------------------------------------------- */
 
@@ -366,7 +320,7 @@ uint64_t nostr_relay_auth_observe_frame(NostrRelay *r, const char *frame,
     uint64_t generation = r->priv->auth_generation;
     nsync_mu_unlock(&r->priv->mutex);
     char id[65];
-    if (ev && challenge && !auth_event_problem(ev, r->url, challenge, NULL, id)) {
+    if (ev && challenge && !nostr_auth_event_problem(ev, r->url, challenge, NULL, id)) {
         nsync_mu_lock(&r->priv->mutex);
         bool known = r->priv->auth_state == NOSTR_RELAY_AUTH_STATE_SENT &&
                      strcmp(r->priv->auth_event_id, id) == 0; /* our own transmit */
@@ -405,7 +359,7 @@ bool nostr_relay_send_auth(NostrRelay *relay, const NostrEvent *signed_event,
     char *challenge = relay->priv->challenge ? strdup(relay->priv->challenge) : NULL;
     nsync_mu_unlock(&relay->priv->mutex);
     char id[65];
-    const char *why = challenge ? auth_event_problem(signed_event, relay->url, challenge, NULL, id)
+    const char *why = challenge ? nostr_auth_event_problem(signed_event, relay->url, challenge, NULL, id)
                                 : "no AUTH challenge on this connection";
     NostrRelayAuthRequest *stolen = NULL;
     bool admitted = false;
@@ -444,14 +398,14 @@ bool nostr_relay_auth_request_complete(NostrRelayAuthRequest *request,
     uint64_t identity = nostr_relay_auth_request_get_identity_generation(request);
     char id[65] = "";
     const char *why = signed_event
-        ? auth_event_problem(signed_event, request->url, request->challenge, expected, id)
+        ? nostr_auth_event_problem(signed_event, request->url, request->challenge, expected, id)
         : (error_message && *error_message ? error_message : "signer refused");
     bool admitted = false, failed = false;
     NostrRelayFrameInfo failure_frame = {0};
     if (!why) {
         size_t count = 0, template_count = 0;
-        const char *nonce = tag_value(signed_event, "nonce", &count);
-        const char *expected_nonce = tag_value(request->template, "nonce", &template_count);
+        const char *nonce = nostr_auth_tag_value(signed_event, "nonce", &count);
+        const char *expected_nonce = nostr_auth_tag_value(request->template, "nonce", &template_count);
         if (count != 1 || !nonce || !expected_nonce || strcmp(nonce, expected_nonce))
             why = "signer did not preserve the attempt nonce";
     }
@@ -512,8 +466,7 @@ static void *sign_thread(void *arg) {
 
 static NostrRelayAuthRequest *request_new_locked(NostrRelay *r) {
     NostrRelayAuthRequest *request = calloc(1, sizeof(*request));
-    NostrEvent *ev = request ? nostr_event_new() : NULL;
-    if (!ev) { free(request); return NULL; }
+    if (!request) return NULL;
     atomic_init(&request->refs, 1);
     pthread_mutex_init(&request->mu, NULL);
     request->url = strdup(r->url ? r->url : "");
@@ -522,18 +475,10 @@ static NostrRelayAuthRequest *request_new_locked(NostrRelay *r) {
     request->connection_generation = r->priv->connection_generation;
     request->attempt = ++r->priv->auth_attempt;
     request->signer = signer_ref(r->priv->auth_signer);
-    ev->kind = NOSTR_KIND_CLIENT_AUTHENTICATION;
-    ev->created_at = (int64_t)time(NULL);
-    char nonce[32];
-    snprintf(nonce, sizeof(nonce), "%llu", (unsigned long long)request->attempt);
-    nostr_event_set_tags(ev, nostr_tags_new(3, nostr_tag_new("relay", request->url, NULL),
-                                            nostr_tag_new("challenge", request->challenge, NULL),
-                                            nostr_tag_new("nonce", nonce, NULL)));
-    nostr_event_set_content(ev, "");
-    if (request->signer->expected_pubkey) nostr_event_set_pubkey(ev, request->signer->expected_pubkey);
-    request->template = ev;
+    request->template = nostr_auth_template_new(request->url, request->challenge, request->attempt,
+                                                request->signer->expected_pubkey);
     request->relay = r;
-    if (!request->url || !request->challenge || !ev->tags) {
+    if (!request->url || !request->challenge || !request->template) {
         nostr_relay_auth_request_unref(request);
         return NULL;
     }

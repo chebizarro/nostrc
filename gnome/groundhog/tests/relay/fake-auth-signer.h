@@ -129,6 +129,22 @@ fake_signer_release(FakeSigner *signer)
   return cancelled;
 }
 
+/* A sent AUTH event signed the relay layer's template: libnostr's NIP-42
+ * session puts exactly one per-attempt ["nonce", n] in it (nostrc-090as). */
+static G_GNUC_UNUSED void
+assert_auth_from_session_template(const gchar *signed_json)
+{
+  NostrEvent *event = nostr_event_new();
+  g_assert_cmpint(nostr_event_deserialize_compact(event, signed_json, NULL), ==, 1);
+  NostrTags *tags = nostr_event_get_tags(event);
+  guint nonces = 0;
+  for (size_t i = 0; tags && i < nostr_tags_size(tags); i++)
+    if (g_strcmp0(nostr_tag_get_key(nostr_tags_get(tags, i)), "nonce") == 0)
+      nonces++;
+  nostr_event_free(event);
+  g_assert_cmpuint(nonces, ==, 1);
+}
+
 /* The pubkey the fake ACCOUNT signer signs as. */
 static G_GNUC_UNUSED gchar *
 fake_account_pubkey(void)

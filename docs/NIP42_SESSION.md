@@ -40,6 +40,30 @@ authoritative; this page shows how the pieces fit.
   already handed to the connection cannot be recalled. A full AUTH write queue
   fails immediately rather than blocking signing or the relay reader.
 
+## Transport-neutral session (`NostrAuthSession`)
+
+`libnostr/include/nostr-auth-session.h` (nostrc-090as) is the same state
+machine without the connection, for transports that do not use NostrRelay
+(Groundhog's libsoup/Tor transport, test doubles). It does no I/O and has no
+threads or locks: the owner serializes calls, feeds it the relay's frames and
+performs the writes it asks for.
+
+| Input | Call | Result |
+|-------|------|--------|
+| new connection | `nostr_auth_session_new_connection()` | forgets challenge, attempt, holds |
+| `["AUTH",challenge]` | `nostr_auth_session_challenge()` | attempt to sign (ON_CHALLENGE, or refusals waiting) |
+| CLOSED / OK false | `nostr_auth_session_refused(key, reason)` | REPORT, HELD (maybe an attempt) or REPORT_RETRY_PENDING |
+| signer finished | `nostr_auth_session_signed()` | verified: send `["AUTH",event]`; else FAILED |
+| `["OK",id,...]` | `nostr_auth_session_ok()` | ACCEPTED / REJECTED only for the AUTH id in flight; SUPERSEDED (inert, not another OK) for one this connection dropped |
+| write failed, deadline | `nostr_auth_session_fail()` | FAILED; holds REPORT |
+
+Held requests are keyed by the caller (a subscription id or an event id) and
+come back through `nostr_auth_session_pop_resolution()`: RETRY once after OK
+true, otherwise REPORT with the held refusal and why the AUTH ended. Frames
+carry a connection generation, and frames from an earlier connection change
+nothing. Templates carry the per-attempt nonce, and the verifier is the one
+NostrRelay uses.
+
 ## Wire order (`NostrRelayFrameInfo`)
 
 Every control frame (AUTH, OK, CLOSED, EOSE, NOTICE, COUNT) is stamped on the
@@ -96,8 +120,10 @@ When NIP-11 says authentication is required, publish returns `AUTH_REQUIRED`
 until AUTH is accepted (including while signing or awaiting OK); retry from
 `auth-result`. It does not silently queue or resend the EVENT.
 
-Groundhog's GNostrRelay-backed scope and publish transports call
-`nostr_relay_send_auth()`. Its higher-level GhRelayScope/GhRelayPublish signer
-and recovery state machines remain app-owned, because its soup/Tor transport
-cannot yet use the core relay session; full migration is `nostrc-090as`.
-The legacy synchronous callbacks remain deprecated compatibility adapters.
+Groundhog's GhRelayScope and GhRelayPublish run their NIP-42 handling on a
+`NostrAuthSession` per URL connection (nostrc-090as), so the GNostrRelay and
+libsoup/Tor transports authenticate identically. Groundhog keeps only its
+identity policy (none, a fresh ephemeral key per connection, or the account
+signer for that generation) and its reporting. Its GNostrRelay transport still
+writes the verified event through `nostr_relay_send_auth()`. The legacy
+synchronous callbacks remain deprecated compatibility adapters.
