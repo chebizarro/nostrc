@@ -6200,6 +6200,78 @@ add_group_message(GhConversationStore *store, gboolean mls, guint author, gint64
   return message;
 }
 
+static GhMessage *
+add_stream_anchor(Fixture *f, guint author, gint kind, gint64 at, const gchar *body,
+                  NostrTags *tags)
+{
+  NostrEvent *event = nostr_event_new();
+  nostr_event_set_kind(event, kind);
+  nostr_event_set_pubkey(event, hex[author]);
+  nostr_event_set_created_at(event, at);
+  nostr_event_set_content(event, body);
+  nostr_event_set_tags(event, tags);
+  event->id = nostr_event_get_id(event);
+  g_autofree gchar *wire = nostr_event_serialize_compact(event);
+  nostr_event_free(event);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhMessage) message = gh_message_new_from_mls(hex[1], "0123456789abcdef", wire, &error);
+  g_assert_no_error(error);
+  g_assert_cmpint(gh_conversation_store_admit(f->store, message, NULL, &error), ==,
+                  GH_CONVERSATION_ADD_NEW);
+  g_assert_no_error(error);
+  return message;
+}
+
+static NostrTags *
+stream_start_tags(const gchar *stream, const gchar *expires)
+{
+  NostrTags *tags = nostr_tags_new(4, nostr_tag_new("stream", stream, NULL),
+    nostr_tag_new("stream-type", "text", NULL), nostr_tag_new("final-kind", "9", NULL),
+    nostr_tag_new("route", "quic", NULL));
+  if (expires)
+    nostr_tags_append(tags, nostr_tag_new("expiration", expires, NULL));
+  return tags;
+}
+
+static gboolean
+timeline_dropped_expired_stream(gpointer data)
+{
+  return timeline_length(GH_CONVERSATION_VIEW(data)) == 2;
+}
+
+static void
+test_stream_pending(Fixture *f, gconstpointer data)
+{
+  (void)data;
+  gint64 now = now_seconds();
+  const gchar *stream = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  GhMessage *start = add_stream_anchor(f, 2, 1200, now, "{}", stream_start_tags(stream, NULL));
+  GhConversation *room = room_of(f->store, start);
+  gh_conversation_view_set_conversation(f->view, room);
+  g_assert_cmpuint(timeline_length(f->view), ==, 1);
+  g_assert_cmpstr(gh_timeline_item_get_event_text(timeline_item(f->view, 0)), ==, "Agent is writing…");
+  const gchar *start_id = gh_message_get_rumor_id(start);
+
+  /* A different member cannot dismiss the pending stream. */
+  add_stream_anchor(f, 3, 9, now, "Other member",
+    nostr_tags_new(2, nostr_tag_new("stream", stream, NULL),
+                      nostr_tag_new("stream-start", start_id, NULL)));
+  g_assert_cmpuint(timeline_length(f->view), ==, 2);
+  add_stream_anchor(f, 2, 9, now, "Durable answer",
+    nostr_tags_new(2, nostr_tag_new("stream", stream, NULL),
+                      nostr_tag_new("stream-start", start_id, NULL)));
+  g_assert_cmpuint(timeline_length(f->view), ==, 2);
+  for (guint i = 0; i < 2; ++i)
+    g_assert_nonnull(gh_timeline_item_get_message(timeline_item(f->view, i)));
+
+  add_stream_anchor(f, 2, 1200, now - 120, "{}", stream_start_tags(stream, NULL));
+  g_assert_cmpuint(timeline_length(f->view), ==, 2);
+  g_autofree gchar *expires = g_strdup_printf("%" G_GINT64_FORMAT, now_seconds() + 2);
+  add_stream_anchor(f, 2, 1200, now_seconds(), "{}", stream_start_tags(stream, expires));
+  g_assert_cmpuint(timeline_length(f->view), ==, 3);
+  spin_until(timeline_dropped_expired_stream, f->view);
+}
+
 static gboolean
 can_ask_group(GhConversation *conversation, gpointer data)
 {
@@ -6400,6 +6472,7 @@ main(int argc, char **argv)
   g_test_add("/groundhog/conversation-view/" path, Fixture, NULL, fixture_setup, func, \
              fixture_teardown)
   ADD("agent-activity-rows", test_agent_activity_rows);
+  ADD("stream-pending", test_stream_pending);
   ADD("live-activity-row", test_live_activity_row);
   ADD("bubbles-runs-and-days", test_bubbles_runs_and_days);
   ADD("multi-party-senders", test_multi_party_senders);
