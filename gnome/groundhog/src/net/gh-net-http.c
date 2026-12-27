@@ -4,6 +4,11 @@
 
 #include <libsoup/soup.h>
 #include <string.h>
+#ifdef G_OS_UNIX
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#endif
 
 struct _GhNetHttp {
   GObject parent_instance;
@@ -163,17 +168,68 @@ report(Request *request, gboolean connected)
 
 /* ---- public addresses (nostrc-qi5e) ---------------------------------------------- */
 
+#ifdef G_OS_UNIX
+static gboolean address_public(GInetAddress *address, const struct ifaddrs *interfaces);
+
 static gboolean
-ipv4_public(const guint8 *bytes)
+ipv4_public(const guint8 *bytes, const struct ifaddrs *interfaces)
 {
   g_autoptr(GInetAddress) v4 = g_inet_address_new_from_bytes(bytes, G_SOCKET_FAMILY_IPV4);
-  return gh_net_address_is_public(v4);
+  return address_public(v4, interfaces);
 }
 
-gboolean
-gh_net_address_is_public(GInetAddress *address)
+static const guint8 *
+sockaddr_bytes(const struct sockaddr *address, int family)
 {
-  g_return_val_if_fail(G_IS_INET_ADDRESS(address), FALSE);
+  if (!address || address->sa_family != family)
+    return NULL;
+  if (family == AF_INET)
+    return (const guint8 *)&((const struct sockaddr_in *)address)->sin_addr;
+  return (const guint8 *)&((const struct sockaddr_in6 *)address)->sin6_addr;
+}
+
+static gboolean
+on_local_interface(GInetAddress *address, const struct ifaddrs *interfaces)
+{
+  const guint8 *bytes = g_inet_address_to_bytes(address);
+  gboolean ipv4 = g_inet_address_get_family(address) == G_SOCKET_FAMILY_IPV4;
+  int family = ipv4 ? AF_INET : AF_INET6;
+  gsize length = ipv4 ? 4 : 16;
+  for (const struct ifaddrs *it = interfaces; it; it = it->ifa_next) {
+    const guint8 *own = sockaddr_bytes(it->ifa_addr, family);
+    if (!own)
+      continue;
+    /* Check configured addresses even on interfaces which are down. */
+    if (memcmp(bytes, own, length) == 0)
+      return TRUE;
+    if (!(it->ifa_flags & IFF_UP))
+      continue;
+    if (it->ifa_flags & IFF_POINTOPOINT) {
+      const guint8 *peer = sockaddr_bytes(it->ifa_dstaddr, family);
+      if (peer && memcmp(bytes, peer, length) == 0)
+        return TRUE;
+      continue;
+    }
+    const guint8 *mask = sockaddr_bytes(it->ifa_netmask, family);
+    if (!mask)
+      continue;
+    guint8 different = 0, mask_bits = 0;
+    for (gsize i = 0; i < length; i++) {
+      different |= (bytes[i] ^ own[i]) & mask[i];
+      mask_bits |= mask[i];
+    }
+    /* A zero mask doesn't describe an on-link subnet. */
+    if (!different && mask_bits)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static gboolean
+address_public(GInetAddress *address, const struct ifaddrs *interfaces)
+{
+  if (on_local_interface(address, interfaces))
+    return FALSE;
   if (g_inet_address_get_is_loopback(address) || g_inet_address_get_is_link_local(address) ||
       g_inet_address_get_is_site_local(address) || g_inet_address_get_is_multicast(address) ||
       g_inet_address_get_is_any(address))
@@ -189,22 +245,22 @@ gh_net_address_is_public(GInetAddress *address)
   if (memcmp(b, zero, 10) == 0 &&
       ((b[10] == 0 && b[11] == 0) ||       /* ::a.b.c.d, IPv4-compatible */
        (b[10] == 0xff && b[11] == 0xff)))  /* ::ffff:a.b.c.d, IPv4-mapped */
-    return ipv4_public(b + 12);
+    return ipv4_public(b + 12, interfaces);
   if (memcmp(b, zero, 8) == 0 && b[8] == 0xff && b[9] == 0xff && b[10] == 0 && b[11] == 0)
-    return ipv4_public(b + 12);            /* ::ffff:0:a.b.c.d, SIIT */
+    return ipv4_public(b + 12, interfaces);            /* ::ffff:0:a.b.c.d, SIIT */
   if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b) {
     if (memcmp(b + 4, zero, 8) == 0)
-      return ipv4_public(b + 12);          /* 64:ff9b::/96, NAT64 */
+      return ipv4_public(b + 12, interfaces);          /* 64:ff9b::/96, NAT64 */
     /* The local-use /48 is not globally reachable (RFC 8215). Its actual
      * translation prefix/suffix cannot be inferred safely from a URL. */
     return FALSE;                          /* the rest of 64:ff9b::/32 */
   }
   if (b[0] == 0x20 && b[1] == 0x02)
-    return ipv4_public(b + 2);             /* 2002::/16, 6to4 */
+    return ipv4_public(b + 2, interfaces);             /* 2002::/16, 6to4 */
   if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0) {
     /* 2001::/32, Teredo: the server's address, and the client's inverted. */
     const guint8 client[4] = { b[12] ^ 0xff, b[13] ^ 0xff, b[14] ^ 0xff, b[15] ^ 0xff };
-    return ipv4_public(b + 4) && ipv4_public(client);
+    return ipv4_public(b + 4, interfaces) && ipv4_public(client, interfaces);
   }
   /* IANA's IPv6 special-purpose registry: 2001::/23 is not globally
    * reachable except for its more-specific allocations (Teredo above).
@@ -225,6 +281,32 @@ gh_net_address_is_public(GInetAddress *address)
   /* Global unicast is 2000::/3. Outside it: unique local fc00::/7,
    * link-local, multicast, discard-only 100::/64 and the reserved ::/8. */
   return (b[0] & 0xe0) == 0x20;
+}
+
+gboolean
+gh_net_address_is_public_on_interfaces(GInetAddress *address, const struct ifaddrs *interfaces)
+{
+  g_return_val_if_fail(G_IS_INET_ADDRESS(address), FALSE);
+  return address_public(address, interfaces);
+}
+#endif
+
+gboolean
+gh_net_address_is_public(GInetAddress *address)
+{
+  g_return_val_if_fail(G_IS_INET_ADDRESS(address), FALSE);
+#ifdef G_OS_UNIX
+  struct ifaddrs *interfaces = NULL;
+  /* Snapshot local interface configuration only; no DNS or remote probes. */
+  if (getifaddrs(&interfaces) != 0)
+    return FALSE;
+  gboolean public = address_public(address, interfaces);
+  freeifaddrs(interfaces);
+  return public;
+#else
+  /* No interface enumeration on this platform: never assume public. */
+  return FALSE;
+#endif
 }
 
 /* The addresses of a host name as a connection tries them, without any that
@@ -704,7 +786,7 @@ request_start_hops(GhNetHttp *self, const GhNetHttpRequest *send, const gchar *u
   /* Public only: checked where the connection is made, in System and No
    * Proxy modes; through Tor (or a desktop proxy) the proxy resolves. */
   gboolean require_public = public_only && !gh_net_http_allows_local_network(self);
-  if (source_tag && require_public && gh_net_host_is_local(g_uri_get_host(parsed))) {
+  if (require_public && gh_net_host_is_local(g_uri_get_host(parsed))) {
     g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
                             "Local network access is disabled for this request");
     return;

@@ -1704,6 +1704,57 @@ test_no_session_refuses(void)
   g_free(seen.last_error);
 }
 
+#ifdef G_OS_UNIX
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+
+static void
+test_local_interface_policy(void)
+{
+  /* Public-looking host addresses and connected networks; no host routing
+   * changes, DNS or external services are needed to exercise these cases. */
+  struct sockaddr_in6 v6 = { .sin6_family = AF_INET6 };
+  struct sockaddr_in6 mask6 = { .sin6_family = AF_INET6 };
+  struct sockaddr_in v4 = { .sin_family = AF_INET };
+  struct sockaddr_in mask4 = { .sin_family = AF_INET };
+  g_autoptr(GInetAddress) ip6 = g_inet_address_new_from_string("2a01:2345:6789:abcd::42");
+  g_autoptr(GInetAddress) ip4 = g_inet_address_new_from_string("93.184.216.34");
+  memcpy(&v6.sin6_addr, g_inet_address_to_bytes(ip6), 16);
+  memcpy(&v4.sin_addr, g_inet_address_to_bytes(ip4), 4);
+  memset(&mask6.sin6_addr, 255, 8); /* /64 */
+  memset(&mask4.sin_addr, 255, 3); /* /24 */
+  struct ifaddrs v4_link = {
+    .ifa_flags = IFF_UP, .ifa_addr = (struct sockaddr *)&v4,
+    .ifa_netmask = (struct sockaddr *)&mask4,
+  };
+  struct ifaddrs v6_link = {
+    .ifa_next = &v4_link, .ifa_flags = IFF_UP, .ifa_addr = (struct sockaddr *)&v6,
+    .ifa_netmask = (struct sockaddr *)&mask6,
+  };
+  static const struct { const char *literal; gboolean allowed; } cases[] = {
+    { "2a01:2345:6789:abcd::42", FALSE }, { "2a01:2345:6789:abcd::1", FALSE },
+    { "2a01:2345:6789:abce::1", TRUE },
+    { "93.184.216.34", FALSE }, { "93.184.216.1", FALSE }, { "93.184.217.1", TRUE },
+    { "::ffff:93.184.216.1", FALSE }, { "64:ff9b::93.184.216.1", FALSE },
+    { "::ffff:93.184.217.1", TRUE },
+  };
+  for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+    g_autoptr(GInetAddress) address = g_inet_address_new_from_string(cases[i].literal);
+    g_test_message("check %s", cases[i].literal);
+    g_assert_cmpint(gh_net_address_is_public_on_interfaces(address, &v6_link), ==,
+                    cases[i].allowed);
+  }
+  v6_link.ifa_flags = 0;
+  g_assert_false(gh_net_address_is_public_on_interfaces(ip6, &v6_link));
+  g_autoptr(GInetAddress) neighbor = g_inet_address_new_from_string("2a01:2345:6789:abcd::1");
+  g_assert_true(gh_net_address_is_public_on_interfaces(neighbor, &v6_link));
+  v6_link.ifa_flags = IFF_UP;
+  memset(&mask6.sin6_addr, 0, sizeof mask6.sin6_addr);
+  g_assert_true(gh_net_address_is_public_on_interfaces(neighbor, &v6_link));
+}
+#endif
+
 /* ---- nostrc-qi5e: downloads reach public addresses only ------------------------------- */
 
 /* gh_net_address_is_public(), including every IPv6 form carrying an IPv4
@@ -2361,6 +2412,9 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/net/structured-post", test_post_json);
   g_test_add_func("/groundhog/net/user-selected-relay-policy", test_selected_relay_policy);
   g_test_add_func("/groundhog/net/allow-local-network", test_allow_local_network);
+#ifdef G_OS_UNIX
+  g_test_add_func("/groundhog/net/local-interface-policy", test_local_interface_policy);
+#endif
   g_test_add_func("/groundhog/net/special-purpose-addresses", test_special_purpose_addresses);
   g_test_add_func("/groundhog/net/public-address", test_public_address);
   g_test_add_func("/groundhog/net/public-only", test_public_only);
