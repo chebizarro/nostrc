@@ -124,16 +124,21 @@ key store returns `BACKEND` (D-Bus `Internal`). Secret keys enter through
   shared; prompts are the same `ApprovalRequested`.
 - **Approval** — without a grant: `ApprovalRequested(principal, npub, kind,
   preview, id)`; identical queued calls from one connection share it;
-  `ApproveRequest` only from `<bindir>/grotto` (or its Flatpak), fails
+  `ApproveRequest` only from `<bindir>/grotto`, the `grotto` next to the
+  daemon's own executable (relocatable bundles such as AppImage; path plus
+  device/inode pinned at daemon start), or its Flatpak; fails
   fast when no approval UI owns `org.nostr.Grotto`, expires after 300 s.
 - **Defaults** — first-party headless services (nostr-homed helpers,
   `nostr-notify-daemon`) are granted `get_public_key`/`get_relays`, and
   `nostr-homectl` `nip44_decrypt`, by executable (CMake `NIP55L_DEFAULT_GRANTS`).
 - **Trust lists** (CMake cache): `NIP55L_ORIGIN_BRIDGE_PATHS`,
-  `NIP55L_APPROVAL_UI_PATHS`, `NIP55L_APPROVAL_UI_FLATPAK_ID`,
-  `NIP55L_APPROVAL_UI_BUS_NAME`. Test builds (`NIP55L_TEST_TRUST_ENV`, default
-  `BUILD_TESTING`) honour `NOSTR_SIGNER_TEST_ORIGIN_BRIDGES` /
-  `NOSTR_SIGNER_TEST_APPROVERS`.
+  `NIP55L_APPROVAL_UI_PATHS`, `NIP55L_APPROVAL_UI_SIBLING` (file name trusted
+  next to the daemon executable, default `grotto`, empty = off),
+  `NIP55L_APPROVAL_UI_FLATPAK_ID`, `NIP55L_APPROVAL_UI_BUS_NAME`. Test builds
+  (`NIP55L_TEST_TRUST_ENV`, default `BUILD_TESTING`) honour
+  `NOSTR_SIGNER_TEST_ORIGIN_BRIDGES` / `NOSTR_SIGNER_TEST_APPROVERS` /
+  `NOSTR_SIGNER_TEST_APPROVER_SIBLING`. See `docs/dbus-interface.md`
+  (*Relocatable bundles*).
 - **macOS** — the bus reports no client PIDs, so callers are keyed as
   `claimed:<app_id>` and any same-user process may approve (unverified).
   Named claims are not verified app identities. Empty `claimed:` callers may

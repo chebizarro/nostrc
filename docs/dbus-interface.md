@@ -62,8 +62,8 @@ cache or environment fallbacks.
 ### Authentication and compatibility
 
 Every management dispatch uses **fresh** caller identification. The approver
-uses `signer_caller_is_approver()` (installed path + device/inode, or attested
-approval-UI app). The narrow **manager** uses `signer_caller_is_manager()`:
+uses `signer_caller_is_approver()` (installed path + device/inode, the
+approval UI next to the daemon's own executable, or attested approval-UI app). The narrow **manager** uses `signer_caller_is_manager()`:
 Linux bus PID, same UID, EXE or systemd-scope principal and the exact installed
 `<bindir>/nostr-settings` path plus current device/inode. Owning
 `org.nostr.Settings`, a claimed app ID, an arbitrary same-UID binary, a replaced
@@ -426,9 +426,11 @@ is emitted with `app_id` = principal and `identity` = resolved npub.
 Only identical principal + pinned identity + operation + canonical argument
 digest calls join a pending request; different payloads/peers do not share
 consent. A disconnect removes its continuations, not another connection's
-joined work. Request IDs are opaque CSPRNG values. Only the installed
-approval UI — `<bindir>/grotto` (path + inode) or attested `org.nostr.Grotto`
-Flatpak — may answer/read approvals; others get `Error.PermissionDenied`.
+joined work. Request IDs are opaque CSPRNG values. Only the trusted
+approval UI — `<bindir>/grotto` (path + inode), the `grotto` next to the
+daemon's own executable (see *Relocatable bundles* below) or attested
+`org.nostr.Grotto` Flatpak — may answer/read approvals; others get
+`Error.PermissionDenied`.
 If `org.nostr.Grotto` has no owner, the daemon asynchronously asks the bus
 to start it; failed activation returns `Error.NoApprovalAgent` to opted-in
 clients (`ApprovalDenied` otherwise). Unanswered requests expire after
@@ -436,6 +438,29 @@ clients (`ApprovalDenied` otherwise). Unanswered requests expire after
 serializes backend work off its owner context, rechecks pinned identity and
 denies before execution, and suppresses in-flight results on pause/revoke.
 The session pause/generation hook is internal until G04 adds Control1.
+
+**Relocatable bundles (AppImage, nostrc-mevv).** An AppImage is mounted
+at a new path on every run, so no fixed `NIP55L_APPROVAL_UI_PATHS` entry can
+name its approval UI. The daemon therefore also trusts the approval UI as the
+*sibling of its own executable*: at startup (`signer_export`) it resolves its
+own executable (`/proc/self/exe`, which must still name the running file and
+not be `(deleted)`; `proc_pidpath` on macOS) and pins the file named
+`NIP55L_APPROVAL_UI_SIBLING` (CMake, default `grotto`; empty disables it) in
+that directory by path and device/inode. A caller is that approval UI only if
+it is an unsandboxed same-user EXE or systemd-scope caller whose
+`/proc/<pid>/exe` is exactly that path **and** the pinned device/inode, and
+the path still names that file at call time. Fails closed: an unresolvable
+own executable, a symlinked or non-regular sibling, or a sibling or directory
+that is group/other-writable or owned by neither root nor the daemon's user
+gives no sibling trust. A binary of the same name elsewhere (including a hard
+link to the bundle's file), a sibling replaced or relinked after the daemon
+started, and a caller whose executable cannot be resolved are refused. This
+is in addition to the installed-path list and the Flatpak id, not a
+replacement: a host install still matches `<bindir>/grotto` by path. The
+sibling is exactly as trustworthy as the daemon binary beside it. Test builds
+take the name from `NOSTR_SIGNER_TEST_APPROVER_SIBLING` (set, even empty,
+replaces it). A Grotto Flatpak (daemon inside the sandbox, or portal/D-Bus
+app-id attestation) is not covered and remains open in `nostrc-mevv`.
 
 **Limits of the model.** An unsandboxed process of the same user can also
 edit the grants file or ptrace other processes, so for those callers the
@@ -750,8 +775,8 @@ Stores a private key in the secure backend (libsecret/Keychain).
 - `org.nostr.Signer.InvalidKey`: Invalid private key format
 - `org.nostr.Signer.SecretServiceUnavailable`: Backend unavailable
 
-**Security**: Trusted approval UI only (fresh path/inode or attested Flatpak
-identity check; unattested callers refused). Other callers require the
+**Security**: Trusted approval UI only (fresh path/inode, daemon-sibling or
+attested Flatpak identity check; unattested callers refused). Other callers require the
 explicit daemon tests/scripts override `NOSTR_SIGNER_ALLOW_KEY_MUTATIONS=1`.
 
 ---

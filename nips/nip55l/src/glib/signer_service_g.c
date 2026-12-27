@@ -718,6 +718,8 @@ guint signer_pending_count(void){
 
 guint signer_export(GDBusConnection *conn, const char *object_path) {
   if (signer_skel) return 1;
+  /* Pin the approval UI next to this executable before any caller is seen. */
+  (void)signer_caller_approver_sibling();
   signer_skel = nostr_signer_skeleton_new();
   /* Connect gdbus-codegen handler signals */
   static const struct { const char *signal; GCallback cb; } handlers[] = {

@@ -222,6 +222,11 @@ if (GIO_FOUND AND ENABLE_NIP55L)
   # and must not be picked up.
   set(NIP55L_APPROVAL_UI_PATHS "${CMAKE_INSTALL_FULL_BINDIR}/grotto"
       CACHE STRING "Executables allowed to call ApproveRequest (colon-separated)")
+  # Relocatable bundles (AppImage, nostrc-mevv): also trust the approval UI
+  # by this file name in the directory of the daemon's own executable, pinned
+  # by path and device/inode at daemon start. In addition to the paths above.
+  set(NIP55L_APPROVAL_UI_SIBLING "grotto"
+      CACHE STRING "Approval UI file name trusted next to the daemon executable (empty = off)")
   set(NIP55L_APPROVAL_UI_FLATPAK_ID "org.nostr.Grotto"
       CACHE STRING "Flatpak app id allowed to call ApproveRequest (empty = none)")
   # Bus name the approval UI owns; without an owner, calls that need a prompt
@@ -240,6 +245,7 @@ if (GIO_FOUND AND ENABLE_NIP55L)
     "NIP55L_ORIGIN_BRIDGE_PATHS=\"${NIP55L_ORIGIN_BRIDGE_PATHS}\""
     "NIP55L_APPROVER_PATHS=\"${NIP55L_APPROVAL_UI_PATHS}\""
     "NIP55L_MANAGER_PATHS=\"${CMAKE_INSTALL_FULL_BINDIR}/nostr-settings\""
+    "NIP55L_APPROVER_SIBLING=\"${NIP55L_APPROVAL_UI_SIBLING}\""
     "NIP55L_APPROVER_FLATPAK_ID=\"${NIP55L_APPROVAL_UI_FLATPAK_ID}\""
     "NIP55L_APPROVER_BUS_NAME=\"${NIP55L_APPROVAL_UI_BUS_NAME}\""
     "NIP55L_DEFAULT_GRANTS=\"${NIP55L_DEFAULT_GRANTS}\"")

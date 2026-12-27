@@ -24,6 +24,9 @@ All five need source-grounded and installed-system negative/positive evidence:
 No gate has installed acceptance attached in G12. See `nostrc-mevv`, `nostrc-9z5w`,
 the [packaging plan](../../../../docs/designs/groundhog-packaging-plan-2026-10-05.md)
 and [manual matrix](../../../../docs/testing/grotto-manual-acceptance.md).
-AppImage additionally has a changing mount path; `nostrc-h3kh` remains deferred.
+AppImage's changing mount path is handled for the approval UI by daemon-sibling
+trust (see [AppImage](../appimage/README.md)); `nostrc-h3kh` remains deferred.
+That does not cover a Flatpak: a daemon inside the sandbox cannot resolve host
+callers, so Flatpak caller identification remains open in `nostrc-mevv`.
 Snap is only on owner demand. An experimental build is not permission to bypass
 any identity/custody check, add a fallback signer, or claim publication success.
