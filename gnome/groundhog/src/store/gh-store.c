@@ -3109,17 +3109,22 @@ fail:
 }
 
 GVariant *
-gh_store_mls_load_departures(GhStore *store, const gchar *group_id, GError **error)
+gh_store_mls_load_departures(GhStore *store, const gchar *group_id, gint64 first, gint64 last,
+                              guint limit, GError **error)
 {
   sqlite3_stmt *stmt = store_prepare(store,
     "SELECT d.pubkey, d.created_at FROM mls_departures d"
     " JOIN conversations c ON c.id = d.conversation_id"
-    " WHERE c.backend = ?1 AND c.backend_key = ?2 ORDER BY d.created_at, d.epoch, d.pubkey", error);
+    " WHERE c.backend = ?1 AND c.backend_key = ?2 AND d.created_at BETWEEN ?3 AND ?4"
+    " ORDER BY d.created_at DESC, d.epoch DESC, d.pubkey DESC LIMIT ?5", error);
   if (!stmt)
     return NULL;
   g_auto(GVariantBuilder) rows = G_VARIANT_BUILDER_INIT(G_VARIANT_TYPE("a(sx)"));
   BIND(sqlite3_bind_int(stmt, 1, GH_STORE_BACKEND_MLS));
   BIND(bind_text(stmt, 2, group_id));
+  BIND(sqlite3_bind_int64(stmt, 3, first));
+  BIND(sqlite3_bind_int64(stmt, 4, last));
+  BIND(sqlite3_bind_int(stmt, 5, MIN(limit, GH_STORE_MLS_DEPARTURE_LIMIT)));
   for (;;) {
     gboolean row = FALSE;
     if (!store_step_row(store, stmt, &row, "Reading MLS departures", error))

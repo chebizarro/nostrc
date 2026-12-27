@@ -18,6 +18,7 @@
 #include "gh-mls-poll.h"
 #include "gh-store-reactions.h"
 #include "gh-reaction-store.h"
+#include "gh-conversation-private.h"
 #if GH_MLS_SERVICE_ACCOUNT_PROOF
 #include "mls-forge.h"
 #include "convergence.h"
@@ -330,6 +331,81 @@ test_live_receive_worker(void)
   /* The old subscription did not consume this message's ratchet key or
    * advance the cursor beyond it. The real relay can replay it after restart. */
   wait_message(bob, room, "retry MLS chat");
+  world_down(&w);
+}
+
+static int
+deny_owner_departure_reads(void *data, int action, const char *table, const char *column,
+                           const char *schema, const char *trigger)
+{
+  (void)column;
+  (void)schema;
+  (void)trigger;
+  if (action != SQLITE_READ || g_strcmp0(table, "mls_departures") != 0)
+    return SQLITE_OK;
+  (*(guint *)data)++;
+  return SQLITE_DENY;
+}
+
+static gboolean
+departure_window_arrived(gpointer data)
+{
+  g_autoptr(GVariant) rows = gh_conversation_load_departures(data);
+  return rows && g_variant_n_children(rows) == GH_STORE_MLS_DEPARTURE_LIMIT;
+}
+
+static void
+test_departure_window_worker(void)
+{
+  World w;
+  const guint keys[] = { ALICE, BOB };
+  world_up(&w, keys, G_N_ELEMENTS(keys));
+  App *alice = &w.apps[ALICE];
+  wait_key_packages(&w, keys, G_N_ELEMENTS(keys));
+  accept_contact(alice, BOB);
+  GhMlsGroup *ga = create_group(alice, "Departure window", (const guint[]){ BOB }, 1);
+  const gchar *room_id = gh_mls_group_get_room_id(ga);
+  GhConversation *room = gh_conversation_store_lookup(alice->model, room_id);
+  g_assert_nonnull(room);
+  send_text(alice, ga, "window anchor");
+  wait_message(alice, room_id, "window anchor");
+  GhMessage *anchor = find_message(alice, room_id, "window anchor");
+  gint64 at = gh_message_get_created_at(anchor);
+  g_autofree gchar *gid = NULL;
+  g_assert_true(gh_message_mls_room_split(room_id, &gid));
+  g_assert_true(gh_store_mls_record_departure(alice->store, gid, 1, hex[BOB], at - 1, NULL));
+  for (guint i = 0; i < GH_STORE_MLS_DEPARTURE_LIMIT + 12; i++)
+    g_assert_true(gh_store_mls_record_departure(alice->store, gid, i + 2, hex[BOB], at, NULL));
+  g_assert_true(gh_store_mls_record_departure(alice->store, gid, 1000, hex[BOB], at + 1, NULL));
+  g_autoptr(GVariant) before = gh_store_mls_load_departures(alice->store, gid, 0, at - 1, 120, NULL);
+  g_assert_cmpuint(g_variant_n_children(before), ==, 1);
+
+  GhConversationState middle = { .accepted = TRUE, .has_older = TRUE, .floor_created_at = at,
+    .floor_id = gh_message_get_rumor_id(anchor) };
+  g_autoptr(GPtrArray) no_new_messages = g_ptr_array_new();
+  gh_conversation_restore(room, no_new_messages, &middle);
+  gh_conversation_window_set_has_newer(room, TRUE);
+  guint8 key[GH_STORE_KEY_SIZE];
+  app_store_key(alice, key);
+  g_autoptr(GBytes) bytes = g_bytes_new(key, sizeof key);
+  g_assert_true(gh_store_enable_worker(alice->store, bytes, NULL));
+  guint owner_reads = 0;
+  sqlite3 *db = gh_store_get_db(alice->store);
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_departure_reads, &owner_reads), ==, SQLITE_OK);
+  g_autoptr(GVariant) pending = gh_conversation_load_departures(room);
+  g_assert_cmpuint(g_variant_n_children(pending), ==, 0);
+  spin_until(departure_window_arrived, room, "the bounded departure window");
+  g_autoptr(GVariant) rows = gh_conversation_load_departures(room);
+  GVariantIter iter;
+  g_variant_iter_init(&iter, rows);
+  const gchar *pubkey;
+  gint64 when;
+  while (g_variant_iter_next(&iter, "(&sx)", &pubkey, &when)) {
+    g_assert_cmpstr(pubkey, ==, hex[BOB]);
+    g_assert_cmpint(when, ==, at);
+  }
+  g_assert_cmpuint(owner_reads, ==, 0);
+  g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
   world_down(&w);
 }
 
@@ -5953,6 +6029,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/mls-service/create-in-format", test_create_in_format);
 #endif
   g_test_add_func("/groundhog/mls-service/worker-live-receive", test_live_receive_worker);
+  g_test_add_func("/groundhog/mls-service/departure-window-worker", test_departure_window_worker);
   g_test_add_func("/groundhog/mls-service/group-lifecycle", test_group_lifecycle);
   g_test_add_func("/groundhog/mls-service/group-lifecycle-legacy", test_group_lifecycle_legacy);
   g_test_add_func("/groundhog/mls-service/member-leaves", test_member_leaves);

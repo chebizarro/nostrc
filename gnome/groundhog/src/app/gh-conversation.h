@@ -86,6 +86,8 @@ gboolean gh_conversation_mark_unread(GhConversation *self);
  * store's conversations.pinned_rank, never in GSettings (PD-11). */
 gboolean gh_conversation_get_pinned(GhConversation *self);
 /* Local departure timeline rows (owned a(sx): pubkey and timestamp). */
+typedef void (*GhConversationDeparturesDone)(GVariant *rows, const GError *error, gpointer data);
+/* Visible-window cache; a pending load publishes via departures-changed. */
 GVariant *gh_conversation_load_departures(GhConversation *self);
 void gh_conversation_departures_changed(GhConversation *self);
 

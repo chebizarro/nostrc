@@ -753,12 +753,14 @@ timeline_rebuild(GhTimeline *self)
     gtk_section_model_sections_changed(GTK_SECTION_MODEL(self), 0, self->items->len);
 }
 
-static void
-timeline_sync_departures(GhTimeline *self)
+static gboolean
+timeline_read_departures(GhTimeline *self)
 {
+  if (!GH_IS_CONVERSATION(self->source))
+    return FALSE;
   g_autoptr(GVariant) rows = gh_conversation_load_departures(GH_CONVERSATION(self->source));
   if (!rows || (self->departure_state && g_variant_equal(rows, self->departure_state)))
-    return;
+    return FALSE;
   g_clear_pointer(&self->departure_state, g_variant_unref);
   self->departure_state = g_variant_ref(rows);
   g_clear_pointer(&self->departures, g_ptr_array_unref);
@@ -773,6 +775,20 @@ timeline_sync_departures(GhTimeline *self)
     gchar *text = g_strdup_printf(_("%s left the group"), name);
     g_ptr_array_add(self->departures, timeline_item_new_event(text, at, NULL));
   }
+  return TRUE;
+}
+
+static void
+timeline_sync_departures(GhTimeline *self)
+{
+  if (timeline_read_departures(self))
+    timeline_rebuild(self);
+}
+
+static void
+timeline_source_changed(GhTimeline *self)
+{
+  timeline_read_departures(self);
   timeline_rebuild(self);
 }
 
@@ -817,12 +833,16 @@ timeline_new(GListModel *source, gboolean multi_party, GhReactionStore *reaction
                             self, G_CONNECT_SWAPPED);
     g_signal_connect_object(source, "departures-changed", G_CALLBACK(timeline_sync_departures),
                             self, G_CONNECT_SWAPPED);
-    timeline_sync_departures(self);
+    g_signal_connect_object(source, "notify::has-older", G_CALLBACK(timeline_sync_departures),
+                            self, G_CONNECT_SWAPPED);
+    g_signal_connect_object(source, "notify::has-newer", G_CALLBACK(timeline_sync_departures),
+                            self, G_CONNECT_SWAPPED);
+    timeline_read_departures(self);
     timeline_sync_event(self);
   } else {
     timeline_rebuild(self);
   }
-  g_signal_connect_object(source, "items-changed", G_CALLBACK(timeline_rebuild), self,
+  g_signal_connect_object(source, "items-changed", G_CALLBACK(timeline_source_changed), self,
                           G_CONNECT_SWAPPED);
   return self;
 }

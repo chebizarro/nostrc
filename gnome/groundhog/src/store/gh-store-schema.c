@@ -573,6 +573,9 @@ static const gchar schema_v18[] =
   " PRIMARY KEY (conversation_id, epoch, pubkey)"
   ") WITHOUT ROWID;";
 
+static const gchar schema_v19[] =
+  "CREATE INDEX mls_departures_window ON mls_departures(conversation_id, created_at, epoch, pubkey);";
+
 static const GhStoreMigration migrations[] = {
   { 1, "Groundhog store schema v1 (privacy charter §3.3)", schema_v1 },
   { 2, "MLS state for libmarmot's MarmotStorage (charter §3.9, G23)", schema_v2 },
@@ -592,6 +595,7 @@ static const GhStoreMigration migrations[] = {
   { 16, "Buzz Workspace state and thread relations (nostrc-dsdu3.3)", schema_v16 },
   { 17, "Durable agent activity sidecar", schema_v17 },
   { 18, "Local MLS departure history", schema_v18 },
+  { 19, "MLS departure window index", schema_v19 },
 };
 
 G_STATIC_ASSERT(G_N_ELEMENTS(migrations) == GH_STORE_SCHEMA_VERSION);

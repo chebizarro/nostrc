@@ -189,20 +189,21 @@ delegate_for(GhConversationStore *self, GhConversationBackend backend, gpointer 
   return self->has_delegate ? &self->delegate : NULL;
 }
 
-GVariant *
-gh_conversation_store_load_departures(GhConversationStore *self, GhConversation *conversation)
+void
+gh_conversation_store_load_departures(GhConversationStore *self, GhConversation *conversation,
+                                      gint64 first, gint64 last, GhConversationDeparturesDone done,
+                                      gpointer data, GDestroyNotify destroy)
 {
-  gpointer data = NULL;
+  gpointer delegate_data = NULL;
   const GhConversationDelegate *delegate =
-    delegate_for(self, gh_conversation_get_backend(conversation), &data);
-  if (!delegate || !delegate->load_departures)
-    return NULL;
-  g_autoptr(GError) error = NULL;
-  GVariant *rows = delegate->load_departures(data, gh_conversation_get_room_id(conversation),
-                                              &error);
-  if (error)
-    g_message("Groundhog could not read group departures: %s", error->message);
-  return rows;
+    delegate_for(self, gh_conversation_get_backend(conversation), &delegate_data);
+  if (delegate && delegate->load_departures) {
+    delegate->load_departures(delegate_data, gh_conversation_get_room_id(conversation),
+                              first, last, done, data, destroy);
+    return;
+  }
+  done(NULL, NULL, data);
+  destroy(data);
 }
 
 

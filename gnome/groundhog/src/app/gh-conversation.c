@@ -55,6 +55,10 @@ struct _GhConversation {
   gint64 pinned_rank;        /* 0: not pinned; else its place among pins (nostrc-qp24.86) */
   gint64 timer_seconds;      /* the disappearing timer after its last change */
   gint64 timer_changed_at;   /* when it last changed (0: never; nostrc-qp24.83) */
+  GVariant *departures;
+  gint64 departures_first, departures_last;
+  guint64 departures_revision;
+  gboolean departures_loaded, departures_pending, departures_starting;
   /* Durable paging: stored messages before the floor are not loaded. */
   gboolean has_older;
   gboolean has_newer;
@@ -597,15 +601,81 @@ gh_conversation_insert(GhConversation *self, GhMessage *message, gboolean delive
   return TRUE;
 }
 
+typedef struct {
+  GWeakRef room;
+  guint64 revision;
+} DepartureWindow;
+
+static void
+departure_window_free(gpointer data)
+{
+  DepartureWindow *window = data;
+  g_weak_ref_clear(&window->room);
+  g_free(window);
+}
+
+static void
+departure_window_ready(GVariant *rows, const GError *error, gpointer data)
+{
+  DepartureWindow *window = data;
+  g_autoptr(GhConversation) self = g_weak_ref_get(&window->room);
+  if (!self)
+    return;
+  self->departures_pending = FALSE;
+  if (!self->store)
+    return;
+  if (window->revision == self->departures_revision) {
+    self->departures_loaded = error == NULL;
+    if (!error && rows) {
+      g_clear_pointer(&self->departures, g_variant_unref);
+      self->departures = g_variant_ref(rows);
+    }
+    if (error) {
+      if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        g_message("Groundhog could not read group departures: %s", error->message);
+      return; /* retry on the next refresh, not a self-triggered loop */
+    }
+  }
+  if (!self->departures_starting)
+    g_signal_emit(self, departures_changed_signal, 0);
+}
+
 GVariant *
 gh_conversation_load_departures(GhConversation *self)
 {
-  return self->store ? gh_conversation_store_load_departures(self->store, self) : NULL;
+  if (!self->store || gh_conversation_get_backend(self) != GH_CONVERSATION_BACKEND_MLS)
+    return NULL;
+  gint64 first = 0, last = G_MAXINT64;
+  guint count = self->messages->len;
+  if (count && gh_conversation_get_has_older(self))
+    first = gh_message_get_created_at(self->messages->pdata[0]);
+  if (count && gh_conversation_get_has_newer(self))
+    last = gh_message_get_created_at(self->messages->pdata[count - 1]);
+  if (first != self->departures_first || last != self->departures_last) {
+    self->departures_first = first;
+    self->departures_last = last;
+    self->departures_revision++;
+    self->departures_loaded = FALSE;
+    g_clear_pointer(&self->departures, g_variant_unref);
+  }
+  if (!self->departures_loaded && !self->departures_pending) {
+    DepartureWindow *window = g_new0(DepartureWindow, 1);
+    g_weak_ref_init(&window->room, self);
+    window->revision = self->departures_revision;
+    self->departures_pending = self->departures_starting = TRUE;
+    gh_conversation_store_load_departures(self->store, self, first, last, departure_window_ready,
+                                          window, departure_window_free);
+    self->departures_starting = FALSE;
+  }
+  return self->departures ? g_variant_ref(self->departures) :
+    g_variant_ref_sink(g_variant_new_array(G_VARIANT_TYPE("(sx)"), NULL, 0));
 }
 
 void
 gh_conversation_departures_changed(GhConversation *self)
 {
+  self->departures_revision++;
+  self->departures_loaded = FALSE;
   g_signal_emit(self, departures_changed_signal, 0);
 }
 
@@ -620,9 +690,14 @@ void
 gh_conversation_set_store(GhConversation *self, GhConversationStore *store)
 {
   g_return_if_fail(GH_IS_CONVERSATION(self));
-  if (self->store && self->store != store)
-    gh_agent_activity_model_detach_room(gh_conversation_store_get_activity(self->store), self);
-  self->store = store;
+  if (self->store != store) {
+    if (self->store)
+      gh_agent_activity_model_detach_room(gh_conversation_store_get_activity(self->store), self);
+    self->departures_revision++;
+    self->departures_loaded = FALSE;
+    g_clear_pointer(&self->departures, g_variant_unref);
+    self->store = store;
+  }
 }
 
 gboolean
@@ -1498,6 +1573,7 @@ static void
 gh_conversation_finalize(GObject *object)
 {
   GhConversation *self = GH_CONVERSATION(object);
+  g_clear_pointer(&self->departures, g_variant_unref);
   g_hash_table_unref(self->by_id);
   g_ptr_array_unref(self->messages);
   g_free(self->account);

@@ -416,14 +416,68 @@ activity_window(gpointer data, const gchar *room, gint64 first, gint64 last,
 
 static const GhAgentActivityStorage activity_storage = { .window = activity_window };
 
-static GVariant *
-delegate_load_departures(gpointer data, const gchar *room, GError **error)
+typedef struct {
+  gchar *group;
+  gint64 first, last;
+  GVariant *rows;
+  GhStoreMls *delegate;
+  GhConversationDeparturesDone done;
+  gpointer data;
+  GDestroyNotify destroy;
+} DepartureRead;
+
+static gboolean
+read_departures(GhStore *store, gpointer data, GError **error)
+{
+  DepartureRead *read = data;
+  read->rows = gh_store_mls_load_departures(store, read->group, read->first, read->last,
+                                            GH_STORE_MLS_DEPARTURE_LIMIT, error);
+  return read->rows != NULL;
+}
+
+static void
+finish_departures(gpointer data, const GError *error)
+{
+  DepartureRead *read = data;
+  g_autoptr(GError) retired = NULL;
+  if (!error)
+    check_open(read->delegate, &retired);
+  read->done(read->rows, error ? error : retired, read->data);
+}
+
+static void
+free_departures(gpointer data)
+{
+  DepartureRead *read = data;
+  read->destroy(read->data);
+  g_clear_pointer(&read->rows, g_variant_unref);
+  g_object_unref(read->delegate);
+  g_free(read->group);
+  g_free(read);
+}
+
+static void
+delegate_load_departures(gpointer data, const gchar *room, gint64 first, gint64 last,
+                         GhConversationDeparturesDone done, gpointer user_data, GDestroyNotify destroy)
 {
   GhStoreMls *self = data;
   g_autofree gchar *group = NULL;
-  if (!check_open(self, error) || !gh_message_mls_room_split(room, &group))
-    return NULL;
-  return gh_store_mls_load_departures(self->store, group, error);
+  g_autoptr(GError) error = NULL;
+  if (!check_open(self, &error) || !gh_message_mls_room_split(room, &group)) {
+    done(NULL, error, user_data);
+    destroy(user_data);
+    return;
+  }
+  DepartureRead *read = g_new0(DepartureRead, 1);
+  *read = (DepartureRead){ g_steal_pointer(&group), first, last, NULL, g_object_ref(self),
+    done, user_data, destroy };
+  if (gh_store_has_worker(self->store)) {
+    gh_store_submit_read(self->store, read_departures, finish_departures, read, free_departures);
+    return;
+  }
+  read_departures(self->store, read, &error);
+  finish_departures(read, error);
+  free_departures(read);
 }
 
 static const GhConversationDelegate mls_delegate = {
