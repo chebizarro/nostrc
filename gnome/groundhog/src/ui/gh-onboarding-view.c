@@ -1508,10 +1508,12 @@ nav_action(GtkWidget *widget, const char *name, GVariant *parameter)
     adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(self));
   } else if (g_str_equal(name, "onboarding.read-only")) {
     g_autoptr(GError) error = NULL;
-    if (gh_account_controller_select(self->config.accounts, "", &error))
+    if (gh_account_controller_select(self->config.accounts, "", &error)) {
+      g_settings_set_boolean(self->config.settings, "onboarding-read-only-chosen", TRUE);
       finish(self);
-    else
+    } else {
       toast(self, error->message);
+    }
   } else if (g_str_equal(name, "onboarding.account-continue")) {
     update_signer_status(self);
     push(self, "signer");
@@ -1991,9 +1993,9 @@ gh_onboarding_attach(GhWindow *window, const GhInboxSetupConfig *config)
   g_autoptr(GSimpleAction) setup = g_simple_action_new("setup-inbox", NULL);
   g_signal_connect_object(setup, "activate", G_CALLBACK(on_setup_inbox), view, 0);
   g_action_map_add_action(G_ACTION_MAP(window), G_ACTION(setup));
-  /* First run: no Groundhog account has been chosen yet. */
+  /* An empty identity alone cannot distinguish first run from Read-Only. */
   g_autofree gchar *current = g_settings_get_string(config->settings, "current-npub");
-  if (!*current) {
+  if (!*current && !g_settings_get_boolean(config->settings, "onboarding-read-only-chosen")) {
     gh_onboarding_view_show_welcome(view);
     show_onboarding(view);
   }

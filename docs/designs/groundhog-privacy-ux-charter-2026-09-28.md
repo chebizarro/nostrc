@@ -1177,6 +1177,7 @@ Each page is reachable again from Preferences. The window stays usable at 360×2
 
 | Page / group | Rows | GSettings key (type, default) |
 |---|---|---|
+| Onboarding (local app state, no Preferences row) | Skip Welcome after explicitly choosing read-only without an account | `onboarding-read-only-chosen` (b, false); holds no identity or credentials |
 | Privacy / Notifications | Enable; Content (Hidden / Sender Name / Sender and Message); Sound; lock-screen footer | `notifications-enabled` (b, true once onboarding chooses background, else false), `notification-privacy` (s, `hidden`), `sound-enabled` (b, false) |
 | Privacy / Web Content | Load Images in Messages; Link Previews; Load Profile Pictures; footer "Loading anything from the web shows your IP address to that website unless you use Tor." | `load-remote-images` (b, false), `link-previews` (b, false), `load-profile-pictures` (b, false) |
 | Privacy / Local Diagnostics | Enable Local Diagnostics; Clear Diagnostics; disclosure that records contain only daily counts of reviewed operational events, stay on this device, are readable by other same-user processes, and never enter an issue without explicit preview and Publish | `diagnostics-enabled` (b, false) |

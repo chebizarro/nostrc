@@ -901,6 +901,10 @@ test_read_only(Fixture *f, gconstpointer data)
   act(f, "onboarding.start");
   act(f, "onboarding.read-only");
   g_assert_cmpstr(root_page(f), ==, "main");
+  g_assert_true(g_settings_get_boolean(f->settings, "onboarding-read-only-chosen"));
+  window_down(f);
+  window_up(f);
+  g_assert_cmpstr(root_page(f), ==, "main");
   gh_test_spin_until(is_unselected, f->accounts);
   g_autofree gchar *current = g_settings_get_string(f->settings, "current-npub");
   g_assert_cmpstr(current, ==, "");
