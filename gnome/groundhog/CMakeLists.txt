@@ -2260,6 +2260,12 @@ set(GROUNDHOG_CONVERSATION_INFO_SOURCES src/ui/gh-conversation-info-dialog.c
 if (TARGET groundhog-account-store AND TARGET groundhog-notifier AND GROUNDHOG_EXPIRY_SOURCES AND
     GROUNDHOG_OUTBOX_SOURCES)
   message(STATUS "Groundhog conversation info: enabled")
+  if (TARGET test-groundhog-privacy-e2e AND TARGET groundhog-conversation-ui)
+    target_sources(test-groundhog-privacy-e2e PRIVATE src/app/gh-send-ui.c
+      ${GROUNDHOG_CONVERSATION_INFO_SOURCES})
+    target_link_libraries(test-groundhog-privacy-e2e PRIVATE groundhog-conversation-ui)
+    target_compile_definitions(test-groundhog-privacy-e2e PRIVATE GH_PRIVACY_GUI=1)
+  endif()
   target_sources(groundhog PRIVATE ${GROUNDHOG_CONVERSATION_INFO_SOURCES})
   target_compile_definitions(groundhog PRIVATE GROUNDHOG_HAVE_CONVERSATION_INFO=1)
   if (BUILD_TESTING AND TARGET groundhog-test-schemas)

@@ -13,7 +13,11 @@ from pathlib import Path
 GUI_INIT = re.compile(r"\b(?:gtk_test_init|gtk_init|gtk_init_check|adw_init)\s*\(")
 TEST_INIT = re.compile(r"\b(?:g_test_init|gtk_test_init)\s*\(")
 INCLUDE = re.compile(r'^\s*#\s*include\s+"nostrc-test-gdk-frame\.h"\s*$', re.M)
-TOLERATE = re.compile(r"\bnostrc_test_tolerate_gdk_frame_warning\s*\(\s*\)\s*;")
+TOLERATE = re.compile(
+    r"\bnostrc_test_tolerate_gdk_frame_warning\s*\(\s*\)\s*;"
+    r"|\bcanary_log_capture_install_with_warning_writer\s*\(\s*"
+    r"nostrc_test_gdk_frame_warning_writer\s*\(\s*\)\s*\)\s*;"
+)
 def c_tokens(text, blank_strings=True):
     """Blank C comments and optionally quoted literals, preserving offsets."""
     out = []
@@ -87,6 +91,10 @@ int main(void) { gtk_test_init(NULL, NULL, NULL);
   nostrc_test_tolerate_gdk_frame_warning(); gtk_window_new(); }
 '''
     assert not violations(good)
+    assert not violations(good.replace(
+        "nostrc_test_tolerate_gdk_frame_warning();",
+        "canary_log_capture_install_with_warning_writer(nostrc_test_gdk_frame_warning_writer());",
+    ))
     assert violations(good.replace('#include "nostrc-test-gdk-frame.h"', ""))
     assert violations(good.replace('  nostrc_test_tolerate_gdk_frame_warning();', ""))
     assert violations(good.replace('gtk_test_init(NULL, NULL, NULL);', 'gtk_init();'))

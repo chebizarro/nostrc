@@ -360,6 +360,8 @@ printerr_handler(const gchar *string)
   write_all(tees[1].original, string, strlen(string));
 }
 
+static GLogWriterFunc capture_warning_writer;
+
 static GLogWriterOutput
 capture_writer(GLogLevelFlags level, const GLogField *fields, gsize n_fields, gpointer data)
 {
@@ -376,6 +378,8 @@ capture_writer(GLogLevelFlags level, const GLogField *fields, gsize n_fields, gp
   capture_append(line->str, line->len);
   if (level & (G_LOG_LEVEL_DEBUG | G_LOG_LEVEL_INFO))
     return G_LOG_WRITER_HANDLED;
+  if (capture_warning_writer && (level & G_LOG_LEVEL_WARNING))
+    return capture_warning_writer(level, fields, n_fields, NULL);
   /* Warnings and worse reach the real stderr at once. */
   g_autofree gchar *formatted = g_log_writer_format_fields(level, fields, n_fields, FALSE);
   write_all(tees[1].original, formatted, strlen(formatted));
@@ -384,7 +388,7 @@ capture_writer(GLogLevelFlags level, const GLogField *fields, gsize n_fields, gp
 }
 
 void
-canary_log_capture_install(void)
+canary_log_capture_install_with_warning_writer(GLogWriterFunc warning_writer)
 {
   g_return_if_fail(!installed);
   installed = TRUE;
@@ -407,10 +411,17 @@ canary_log_capture_install(void)
   }
   g_set_print_handler(print_handler);
   g_set_printerr_handler(printerr_handler);
+  capture_warning_writer = warning_writer;
   g_log_set_writer_func(capture_writer, NULL, NULL);
   /* g_test_init() prints every g_log() message itself; GLib's own default
    * handler hands each to the writer above instead. */
   g_log_set_default_handler(g_log_default_handler, NULL);
+}
+
+void
+canary_log_capture_install(void)
+{
+  canary_log_capture_install_with_warning_writer(NULL);
 }
 
 void
