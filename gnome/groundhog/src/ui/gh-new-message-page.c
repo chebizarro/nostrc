@@ -1097,8 +1097,8 @@ on_relay_search_done(GObject *source, GAsyncResult *result, gpointer data)
     item_set_status(item, added ? _("Relay results below") : _("No new people found"));
   }
   if (item->status)
-    gtk_accessible_announce(GTK_ACCESSIBLE(self), item->status,
-                            GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+    gh_accessible_announce(GTK_ACCESSIBLE(self), item->status,
+                           GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
   pending_free(pending);
 }
 
