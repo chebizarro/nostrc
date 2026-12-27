@@ -35,6 +35,8 @@
 #include "gh-conversation-row.h"
 #include "gh-conversation-view.h"
 #include "gh-features.h"
+#include "gh-notifier.h"
+#include "fake-gtk-notifications.h"
 #include "gh-group-ui.h"
 #include "gh-mls-copy.h"
 #include "gh-mls-group-info-dialog.h"
@@ -828,6 +830,83 @@ test_dm_shape(void)
   world_down(&w);
 }
 
+static gboolean
+invite_room_state(gpointer data, const gchar *room_id, GhNotifierRoomState *state)
+{
+  GhStoreNotifyState stored = { 0 };
+  if (!gh_store_conversations_get_notify_state(data, room_id, &stored, NULL))
+    return FALSE;
+  state->muted_until = stored.muted_until;
+  state->blocked = stored.blocked;
+  return TRUE;
+}
+
+static void
+test_invitation_notification(void)
+{
+  World w;
+  const guint keys[] = { ALICE, BOB };
+  world_up(&w, keys, G_N_ELEMENTS(keys));
+  App *alice = &w.apps[ALICE], *bob = &w.apps[BOB];
+  wait_published(&w, keys, G_N_ELEMENTS(keys));
+  accept_contact(alice, BOB);
+  FakeGtkNotifications *fake = fake_gtk_notifications_new(test_bus.owner);
+  g_autoptr(GApplication) app = g_application_new("org.nostr.GroundhogTest.Invitation", 0);
+  g_autoptr(GError) error = NULL;
+  g_assert_true(g_application_register(app, NULL, &error));
+  g_assert_no_error(error);
+  g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
+  g_assert_no_error(error);
+  g_assert_cmpstr(g_dbus_connection_get_guid(bus), ==, g_dbus_connection_get_guid(test_bus.owner));
+  g_settings_set_string(bob->settings, "notification-privacy", "preview");
+  g_settings_set_boolean(bob->settings, "sound-enabled", FALSE);
+  GhNotifierConfig config = { .settings = bob->settings, .conversations = bob->model,
+    .room_state = invite_room_state, .room_state_data = bob->rooms };
+  g_autoptr(GhNotifier) notifier = gh_notifier_new(app, &config);
+  gh_mls_ui_bind_notifications(bob->service, notifier);
+  gh_mls_ui_bind_notifications(bob->service, notifier);
+  const gchar *peers[] = { hex[ALICE], NULL };
+  GhConversation *dm = gh_conversation_store_open_room(bob->model, peers, &error);
+  g_assert_no_error(error);
+  g_autofree gchar *dm_room = g_strdup(gh_conversation_get_room_id(dm));
+  g_assert_true(gh_store_ensure_conversation(bob->store, GH_STORE_BACKEND_NIP17, dm_room,
+                                             GH_STORE_REQUEST_ACCEPTED, NULL, &error));
+  g_assert_no_error(error);
+
+  for (guint i = 0; i < 4; i++) {
+    g_settings_set_boolean(bob->settings, "notifications-enabled", i != 0);
+    g_assert_true(gh_store_conversations_set_muted_until(bob->rooms, dm_room,
+      i == 1 ? g_get_real_time() / G_USEC_PER_SEC + 3600 : 0, &error));
+    g_assert_no_error(error);
+    g_assert_true(gh_store_conversations_set_blocked(bob->rooms, dm_room, i == 2, &error));
+    g_assert_no_error(error);
+    create_group(alice, "private garden canary", (const guint[]){ BOB }, 1);
+    spin_until(has_invite, bob, "the incoming Welcome was admitted");
+    fake_gtk_notifications_sync(fake, bus);
+    g_assert_cmpuint(fake_gtk_notifications_count(fake, TRUE, NULL), ==, i == 3 ? 1 : 0);
+    if (i == 3) {
+      GVariant *payload = fake_gtk_notifications_lookup(fake, GH_NOTIFIER_ID_GROUP_INVITATION);
+      g_assert_nonnull(payload);
+      const gchar *title = NULL;
+      g_assert_true(g_variant_lookup(payload, "title", "&s", &title));
+      g_assert_cmpstr(title, ==, "New group invitation");
+      g_autofree gchar *dump = fake_gtk_notifications_dump(fake);
+      g_assert_null(strstr(dump, "private garden canary"));
+      g_assert_null(strstr(dump, hex[ALICE]));
+      g_assert_null(strstr(dump, npub[ALICE]));
+    }
+    g_autofree gchar *wrapper = the_invite(bob, ALICE);
+    g_assert_true(gh_mls_service_decline_invite(bob->service, wrapper, &error));
+    g_assert_no_error(error);
+    bob->invites = 0;
+  }
+  fake_gtk_notifications_sync(fake, bus);
+  g_assert_null(fake_gtk_notifications_lookup(fake, GH_NOTIFIER_ID_GROUP_INVITATION));
+  g_clear_object(&notifier);
+  fake_gtk_notifications_free(fake);
+  world_down(&w);
+}
+
 /* ---- --gui helpers ------------------------------------------------------------------- */
 
 static gboolean
@@ -1101,6 +1180,32 @@ find_type(GtkWidget *widget, GType type, const gchar *title)
     GtkWidget *found = find_type(c, type, title);
     if (found)
       return found;
+  }
+  return NULL;
+}
+
+typedef struct {
+  const GhSendUiDelegate *delegate;
+  gpointer data;
+} TestDelivery;
+
+static GhDeliveryReport *
+registered_delivery_report(GhMessage *message, gpointer data)
+{
+  TestDelivery *delivery = data;
+  return delivery->delegate->report(message, delivery->data);
+}
+
+static GhDeliveryIndicator *
+indicator_for(GtkWidget *widget, GhMessage *message)
+{
+  if (GH_IS_DELIVERY_INDICATOR(widget) && gtk_widget_get_mapped(widget) &&
+      gh_delivery_indicator_get_message(GH_DELIVERY_INDICATOR(widget)) == message)
+    return GH_DELIVERY_INDICATOR(widget);
+  for (GtkWidget *c = gtk_widget_get_first_child(widget); c; c = gtk_widget_get_next_sibling(c)) {
+    GhDeliveryIndicator *indicator = indicator_for(c, message);
+    if (indicator)
+      return indicator;
   }
   return NULL;
 }
@@ -1540,6 +1645,33 @@ test_gui_new_group(void)
   g_assert_cmpstr(((gchar **)g_ptr_array_index(sent_tags, 0))[2], ==, "https://example.com/face.png");
   MessageWait delivered = { alice, room, "Hello, Book Club :test-face:" };
   spin_until(sent, &delivered, "the message sent");
+  g_assert_nonnull(delegate->report);
+  g_autoptr(GhDeliveryReport) report = delegate->report(mine, data);
+  g_assert_nonnull(report);
+  g_assert_cmpuint(report->targets->len, ==, 1);
+  GhDeliveryTarget *target = g_ptr_array_index(report->targets, 0);
+  g_assert_cmpstr(target->relay_url, ==, w.g.url);
+  g_assert_true(target->accepted);
+  g_assert_cmpstr(target->outcome, ==, "Accepted by this relay.");
+  TestDelivery details = { delegate, data };
+  GhConversationView *view = view_of(window);
+  gh_conversation_view_set_delivery_report_func(view, registered_delivery_report, &details, NULL);
+  drain();
+  GhDeliveryIndicator *indicator = indicator_for(GTK_WIDGET(view), mine);
+  g_assert_nonnull(indicator);
+  gh_delivery_indicator_show_details(indicator);
+  GtkMenuButton *button = GTK_MENU_BUTTON(gtk_widget_get_template_child(GTK_WIDGET(indicator),
+    GH_TYPE_DELIVERY_INDICATOR, "button"));
+  GtkPopover *popover = gtk_menu_button_get_popover(button);
+  spin_until(is_mapped, popover, "Delivery Details mapped");
+  GtkWidget *row_detail = find_type(GTK_WIDGET(popover), ADW_TYPE_ACTION_ROW, NULL);
+  g_assert_nonnull(row_detail);
+  g_assert_cmpstr(adw_action_row_get_subtitle(ADW_ACTION_ROW(row_detail)), ==, target->outcome);
+  GtkWidget *heading = gtk_list_box_row_get_header(GTK_LIST_BOX_ROW(row_detail));
+  g_assert_nonnull(heading);
+  g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(heading)), ==, "Group relays · 1 of 1 relay accepted");
+  gh_delivery_indicator_hide_details(indicator);
+  gh_conversation_view_set_delivery_report_func(view, NULL, NULL, NULL);
   g_assert_true(gh_mls_service_send_reaction_with_tags(alice->service, ga,
     gh_message_get_rumor_id(mine), gh_message_get_sender(mine), "9", ":test-face:", emoji_tags, &error));
   g_assert_no_error(error);
@@ -2248,6 +2380,72 @@ test_gui_contact_pictures(void)
   g_object_unref(info);
   gtk_window_destroy(GTK_WINDOW(window));
   drain();
+  world_down(&w);
+}
+
+static void
+test_gui_group_admin_and_relays(void)
+{
+  World w;
+  const guint keys[] = { ALICE, BOB };
+  world_up(&w, keys, G_N_ELEMENTS(keys));
+  wait_published(&w, keys, G_N_ELEMENTS(keys));
+  App *alice = &w.apps[ALICE], *bob = &w.apps[BOB];
+  accept_contact(alice, BOB);
+  GhMlsGroup *ga = create_group(alice, "Group settings", (const guint[]){ BOB }, 1);
+  GhMlsGroup *gb = join(bob, ALICE);
+  UpgradeWait upgraded = { bob, ga, gb };
+  spin_until(self_remove_settled, &upgraded, "the group requiring SelfRemove");
+  const gchar *room = gh_mls_group_get_room_id(ga);
+  GhWindow *wa = app_window(alice, NULL);
+  GhWindow *wb = app_window(bob, NULL);
+  GhConversation *ca = gh_conversation_store_lookup(alice->model, room);
+  GhConversation *cb = gh_conversation_store_lookup(bob->model, room);
+  g_assert_true(gh_window_open_item(wa, ca));
+  g_assert_true(gh_window_open_item(wb, cb));
+  GhMlsGroupInfoDialog *info = show_info(wb, cb);
+  g_assert_null(action_button(GTK_WIDGET(info), "mls-group.set-member-admin"));
+  g_assert_null(find_type(GTK_WIDGET(info), ADW_TYPE_ENTRY_ROW, "Relay URLs (space-separated)"));
+  gtk_widget_activate_action(GTK_WIDGET(info), "mls-group.set-relays", "s", w.w.url);
+  g_assert_cmpuint(gh_mls_group_info_dialog_get_pending(info), ==, 0);
+  adw_dialog_force_close(ADW_DIALOG(info));
+  drain();
+
+  info = show_info(wa, ca);
+  GtkWidget *admin = action_button(GTK_WIDGET(info), "mls-group.set-member-admin");
+  g_assert_nonnull(admin);
+  g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(admin)), ==, "Make Admin");
+  g_signal_emit_by_name(admin, "clicked");
+  spin_until(nothing_pending, info, "promotion published");
+  wait_epoch(gb, (gint)gh_mls_group_get_epoch(ga));
+  g_assert_true(gh_mls_group_get_is_admin(gb));
+  admin = action_button(GTK_WIDGET(info), "mls-group.set-member-admin");
+  g_assert_nonnull(admin);
+  g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(admin)), ==, "Remove Admin Role");
+  g_signal_emit_by_name(admin, "clicked");
+  spin_until(nothing_pending, info, "demotion published");
+  wait_epoch(gb, (gint)gh_mls_group_get_epoch(ga));
+  g_assert_false(gh_mls_group_get_is_admin(gb));
+
+  GtkWidget *editor = find_type(GTK_WIDGET(info), ADW_TYPE_ENTRY_ROW,
+                                 "Relay URLs (space-separated)");
+  g_assert_nonnull(editor);
+  gtk_editable_set_text(GTK_EDITABLE(editor), w.w.url);
+  g_signal_emit_by_name(editor, "apply");
+  spin_until(nothing_pending, info, "relay change published");
+  wait_epoch(gb, (gint)gh_mls_group_get_epoch(ga));
+  g_auto(GStrv) ra = gh_mls_group_dup_relays(ga);
+  g_auto(GStrv) rb = gh_mls_group_dup_relays(gb);
+  g_assert_cmpuint(g_strv_length(ra), ==, 1);
+  g_assert_cmpuint(g_strv_length(rb), ==, 1);
+  g_assert_cmpstr(ra[0], ==, w.w.url);
+  g_assert_cmpstr(rb[0], ==, w.w.url);
+  wait_live(gb);
+  send_text(alice, ga, "on the new relay");
+  wait_message(bob, room, "on the new relay");
+  adw_dialog_force_close(ADW_DIALOG(info));
+  close_window(wb);
+  close_window(wa);
   world_down(&w);
 }
 
@@ -3464,6 +3662,7 @@ main(int argc, char **argv)
     g_test_add_func("/groundhog/mls-ui-gui/refused-invitation", test_gui_refused_invitation);
     g_test_add_func("/groundhog/mls-ui-gui/remove-old-keys", test_gui_remove_old_keys);
     g_test_add_func("/groundhog/mls-ui-gui/group-info", test_gui_group_info);
+    g_test_add_func("/groundhog/mls-ui-gui/group-admin-and-relays", test_gui_group_admin_and_relays);
     g_test_add_func("/groundhog/mls-ui-gui/contact-pictures", test_gui_contact_pictures);
     g_test_add_func("/groundhog/mls-ui-gui/left-group-delete", test_gui_left_group_delete);
     g_test_add_func("/groundhog/mls-ui-gui/group-files", test_gui_group_files);
@@ -3475,7 +3674,9 @@ main(int argc, char **argv)
 #endif
   } else {
     g_test_init(&argc, &argv, NULL);
+    g_setenv("GNOTIFICATION_BACKEND", "gtk", TRUE);
     mls_world_init();
+    g_test_add_func("/groundhog/mls-ui/invitation-notification", test_invitation_notification);
     g_test_add_func("/groundhog/mls-ui/release-flag", test_release_flag);
     g_test_add_func("/groundhog/mls-ui/copy", test_copy);
     g_test_add_func("/groundhog/mls-ui/view-model", test_view_model);

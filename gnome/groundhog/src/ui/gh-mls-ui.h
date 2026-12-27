@@ -8,6 +8,12 @@
 
 G_BEGIN_DECLS
 
+typedef struct _GhNotifier GhNotifier;
+
+/* Watch newly admitted invitations for this service's lifetime, with or
+ * without a window. Calling again for the same service and notifier is safe. */
+void gh_mls_ui_bind_notifications(GhMlsService *service, GhNotifier *notifier);
+
 /*
  * The window's encrypted groups (Marmot MLS; privacy charter §7.5, §7.6,
  * §7.7, §7.9, §7.10, §7.15 #13; nostrc-9xf5, qp24.13 part 2), over the open
@@ -20,9 +26,9 @@ G_BEGIN_DECLS
  *    adds the "Encrypted Group" page (GhMlsNewGroupPage) to each New Group page while
  *    a service exists; Open Group opens its conversation.
  *  - Invitations: the sidebar's "Group Invitations · N" entry
- *    (gh_sidebar_page_set_invitations()) and a new invitation's toast run win.group-invitations, which slides the sidebar
- *    to the Group Invitations panel (GhMlsInvitesPage); a new invitation is
- *    a toast with View, never a notification with a name (PD-8). Nothing
+ *    (gh_sidebar_page_set_invitations()) opens the Group Invitations panel
+ *    (GhMlsInvitesPage). GhNotifier handles new invitations with request-level
+ *    privacy (PD-8), without a duplicate toast. Nothing
  *    joins before Accept; Accept closes the panels and opens the group.
  *  - The composer (gh_send_ui_add_delegate()): an encrypted group's messages
  *    go to gh_mls_service_send() (stored and ratcheted in one transaction,

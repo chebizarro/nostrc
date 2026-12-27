@@ -1792,6 +1792,63 @@ test_join_reads_from_welcome(void)
   world_down(&w);
 }
 
+typedef struct {
+  App *app;
+  const gchar *room;
+  World *world;
+} DeliveryWait;
+
+static gboolean
+delivery_has_relay_outcomes(gpointer data)
+{
+  DeliveryWait *wait = data;
+  GhMessage *message = find_message(wait->app, wait->room, "mixed relay outcomes");
+  if (!message)
+    return FALSE;
+  g_autoptr(GPtrArray) targets = gh_mls_service_dup_message_targets(wait->app->service, message);
+  if (!targets || targets->len != 3)
+    return FALSE;
+  gboolean accepted = FALSE, refused = FALSE, pending = FALSE;
+  for (guint i = 0; i < targets->len; i++) {
+    GhStoreOutboxTarget *target = g_ptr_array_index(targets, i);
+    if (g_str_equal(target->relay_url, wait->world->g.url))
+      accepted = target->outcome == GH_RELAY_PUBLISH_ACCEPTED;
+    else if (g_str_equal(target->relay_url, wait->world->h.url))
+      refused = target->outcome == GH_RELAY_PUBLISH_REJECTED &&
+                target->ok_prefix == GH_RELAY_OK_PREFIX_BLOCKED;
+    else if (g_str_equal(target->relay_url, wait->world->r.url))
+      pending = target->outcome == GH_RELAY_PUBLISH_PENDING;
+  }
+  return accepted && refused && pending && wait->world->r.held_oks->len > 0;
+}
+
+static void
+test_delivery_relay_outcomes(void)
+{
+  World w;
+  const guint keys[] = { ALICE, BOB };
+  world_up(&w, keys, G_N_ELEMENTS(keys));
+  App *alice = &w.apps[ALICE], *bob = &w.apps[BOB];
+  wait_key_packages(&w, keys, G_N_ELEMENTS(keys));
+  accept_contact(alice, BOB);
+  const gchar *relays[] = { w.g.url, w.h.url, w.r.url, NULL };
+  GhMlsGroup *group = create_group_on(alice, "Delivery", relays, (const guint[]){ BOB }, 1);
+  GhMlsGroup *other = join(bob, ALICE);
+  wait_epoch(other, (gint)gh_mls_group_get_epoch(group));
+  wait_live(group);
+  const gchar *room = gh_mls_group_get_room_id(group);
+  w.h.refuse_events = TRUE;
+  w.r.hold_oks = TRUE;
+  send_text(alice, group, "mixed relay outcomes");
+  DeliveryWait wait = { alice, room, &w };
+  spin_until(delivery_has_relay_outcomes, &wait, "accepted, refused and unanswered targets");
+  wire_relay_release_oks(&w.r);
+  wait_message(bob, room, "mixed relay outcomes");
+  g_assert_null(gh_mls_service_dup_message_targets(
+    bob->service, find_message(bob, room, "mixed relay outcomes")));
+  world_down(&w);
+}
+
 /* M4: a send whose relay answer was lost is republished after a restart,
  * byte for byte (the same kind 445), and delivered. */
 static void
@@ -5628,6 +5685,7 @@ main(int argc, char **argv)
                   test_contested_removal_stops_listening);
   g_test_add_func("/groundhog/mls-service/join-reads-from-welcome",
                   test_join_reads_from_welcome);
+  g_test_add_func("/groundhog/mls-service/delivery-relay-outcomes", test_delivery_relay_outcomes);
   g_test_add_func("/groundhog/mls-service/send-republished-after-restart",
                   test_send_republished_after_restart);
   g_test_add_data_func("/groundhog/mls-service/poll-retried", GINT_TO_POINTER(FALSE), test_poll_vote_retried);

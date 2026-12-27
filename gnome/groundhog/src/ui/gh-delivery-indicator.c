@@ -184,10 +184,10 @@ update_header(GtkListBoxRow *row, GtkListBoxRow *before, gpointer data)
 }
 
 static gchar *
-group_title(const gchar *recipient, guint accepted, guint total)
+group_title(const gchar *recipient, gboolean mls, guint accepted, guint total)
 {
   g_autofree gchar *who = recipient ? gh_message_row_display_name(recipient)
-                                    : g_strdup(_("Your other devices"));
+                                    : g_strdup(mls ? _("Group relays") : _("Your other devices"));
   if (total == 0)
     /* TRANSLATORS: a recipient the message could not be sent to at all,
      * e.g. "npub1abcde…wxyz · No message relays". */
@@ -201,7 +201,7 @@ group_title(const gchar *recipient, guint accepted, guint total)
 }
 
 static void
-fill_relays(GhDeliveryDetails *details, GhDeliveryReport *report)
+fill_relays(GhDeliveryDetails *details, GhDeliveryReport *report, gboolean mls)
 {
   clear_relays(details);
   /* Per receiver ("" is the self-copy): accepted and total relays. */
@@ -235,7 +235,7 @@ fill_relays(GhDeliveryDetails *details, GhDeliveryReport *report)
       gtk_widget_set_tooltip_text(row, target->relay_url);
     g_object_set_data_full(G_OBJECT(row), "groundhog-group", g_strdup(key), g_free);
     g_object_set_data_full(G_OBJECT(row), "groundhog-header",
-                           group_title(target->recipient,
+                           group_title(target->recipient, mls,
                                        GPOINTER_TO_UINT(g_hash_table_lookup(accepted, key)),
                                        GPOINTER_TO_UINT(g_hash_table_lookup(totals, key))),
                            g_free);
@@ -271,7 +271,7 @@ fill_details(GhDeliveryIndicator *self)
                            status, n_recipients(self->message)));
   gboolean relays = report && report->targets->len > 0;
   if (relays)
-    fill_relays(details, report);
+    fill_relays(details, report, gh_message_is_mls(self->message));
   else
     clear_relays(details);
   gtk_widget_set_visible(GTK_WIDGET(details->relay_list), relays);

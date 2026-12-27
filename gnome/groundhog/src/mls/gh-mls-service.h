@@ -890,6 +890,11 @@ void gh_mls_service_update_metadata_async(GhMlsService *self, GhMlsGroup *group,
                                           const gchar *name, const gchar *description,
                                           GCancellable *cancellable,
                                           GAsyncReadyCallback callback, gpointer user_data);
+/* Update routing in a group Commit; finish with change_finish(). */
+void gh_mls_service_set_relays_async(GhMlsService *self, GhMlsGroup *group,
+                                    const gchar *const *relays, GCancellable *cancellable,
+                                    GAsyncReadyCallback callback, gpointer user_data);
+
 /* Replaces the GroupData admins (charter §7.10 owner/admin) with admins:
  * 1 to 1000 hex pubkeys of current members. */
 void gh_mls_service_set_admins_async(GhMlsService *self, GhMlsGroup *group,
@@ -897,6 +902,10 @@ void gh_mls_service_set_admins_async(GhMlsService *self, GhMlsGroup *group,
                                      GAsyncReadyCallback callback, gpointer user_data);
 gboolean gh_mls_service_change_finish(GhMlsService *self, GAsyncResult *result,
                                       GError **error);
+
+/* Latest persisted relay outcomes (GhStoreOutboxTarget, transfer full), or
+ * NULL if this device has no outgoing entry for the message. */
+GPtrArray *gh_mls_service_dup_message_targets(GhMlsService *self, GhMessage *message);
 
 /* Whether group is an adopted-profile group (MDK 0.11, White Noise), whose
  * settings are app components; FALSE for a legacy (MIP-01) group. */

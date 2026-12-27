@@ -12,7 +12,7 @@ G_BEGIN_DECLS
  * gh_outbox_item_dup_targets(). */
 typedef struct {
   gchar *recipient;    /* lowercase hex pubkey of the wrap's receiver; NULL
-                        * for the self-copy (your other devices) */
+                        * for the self-copy (your other devices) or MLS group relays */
   gchar *relay_url;    /* NULL: the recipient has no message relay to send to
                         * (W17: nothing went out for them; outcome says why) */
   gboolean accepted;   /* the relay answered OK true (or "duplicate:") */
@@ -30,9 +30,10 @@ typedef struct {
 } GhDeliveryReport;
 
 GhDeliveryReport *gh_delivery_report_new(void);
-/* Appends a target (copies the strings). recipient NULL: the self-copy.
- * relay_url NULL (a recipient only): that recipient has no message relay,
- * shown as one row saying so with outcome as its explanation. */
+/* Appends a target (copies the strings). recipient NULL: the self-copy for
+ * NIP-17 or the group for MLS. relay_url NULL (a recipient only): that
+ * recipient has no message relay, shown as one row with the outcome as its
+ * explanation. */
 void gh_delivery_report_add(GhDeliveryReport *report, const gchar *recipient,
                             const gchar *relay_url, gboolean accepted, const gchar *outcome);
 void gh_delivery_report_free(GhDeliveryReport *report);

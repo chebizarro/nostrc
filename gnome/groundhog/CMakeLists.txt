@@ -3217,6 +3217,7 @@ if (TARGET groundhog-mls-service AND TARGET groundhog-group-ui)
     # its copy), the header's member count, "Unable to decrypt N messages
     # yet", the row's lock glyph; it self-skips (77) without a display.
     add_executable(test-groundhog-mls-ui tests/ui/test_mls_ui.c tests/ui/group-send-stub.c
+      tests/app/fake-gtk-notifications.c
       src/ui/gh-group-ui.c src/ui/gh-mls-ui.c src/store/gh-store-conversations.c
       src/app/gh-nip17-envelope.c ${GROUNDHOG_DM_SEND_SOURCES} tests/media/blossom-fixture.c)
     target_include_directories(test-groundhog-mls-ui PRIVATE
@@ -3224,7 +3225,7 @@ if (TARGET groundhog-mls-service AND TARGET groundhog-group-ui)
       ${CMAKE_CURRENT_SOURCE_DIR}/src/app ${CMAKE_CURRENT_SOURCE_DIR}/src/identity
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/mls ${CMAKE_CURRENT_SOURCE_DIR}/tests/ui
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/media ${CMAKE_CURRENT_SOURCE_DIR}/src/app)
-    target_link_libraries(test-groundhog-mls-ui PRIVATE groundhog-mls-ui marmot
+    target_link_libraries(test-groundhog-mls-ui PRIVATE groundhog-mls-ui groundhog-notifier marmot
       nostr_nip17_core nostr_nip59_core nostrc-test-bus PkgConfig::GROUNDHOG_RELAY_WIRE_TEST)
     target_compile_options(test-groundhog-mls-ui PRIVATE -Wall -Wextra -Werror)
     groundhog_store_link_sqlcipher_first(test-groundhog-mls-ui)
