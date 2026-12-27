@@ -27,6 +27,7 @@
  * Waits iterate the main context; their deadlines are failure bounds only. */
 #include "gh-conversation-list.h"
 #include "gh-conversation-row.h"
+#include "gh-conversation-view.h"
 #include "gh-conversation-private.h"
 
 #include "nostrc-test-gdk-frame.h"
@@ -1727,6 +1728,9 @@ test_gui_window(void)
 
   /* Group Info for the shown group (the conversation-info group handler). */
   g_assert_true(gh_window_open_item(window, conversation));
+  GtkWidget *view = gh_content_page_get_view(gh_window_get_content(window));
+  AdwBanner *banner = ADW_BANNER(child_of(view, GH_TYPE_CONVERSATION_VIEW, "group_banner"));
+  g_assert_false(adw_banner_get_revealed(banner));
   g_assert_true(gh_group_ui_show_info(window, conversation, NULL));
   AdwDialog *visible = adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window));
   g_assert_true(GH_IS_GROUP_INFO_DIALOG(visible));
@@ -1744,6 +1748,10 @@ test_gui_window(void)
   g_autofree gchar *reason = delegate->reason(conversation, data);
   g_assert_nonnull(strstr(reason, "You left this group"));
 
+  g_assert_true(adw_banner_get_revealed(banner));
+  g_assert_cmpstr(adw_banner_get_title(banner), ==, "You Left This Group");
+  g_assert_null(adw_banner_get_button_label(banner));
+
   /* win.join-group slides the sidebar to Join Group (no New Message in
    * this window: over the list). */
   g_action_group_activate_action(G_ACTION_GROUP(window), "join-group", NULL);
@@ -1754,6 +1762,46 @@ test_gui_window(void)
   drain();
   g_assert_null(visible_panel(GTK_WINDOW(window)));
 
+  gtk_window_destroy(GTK_WINDOW(window));
+  drain();
+  fixture_down(&f);
+  nip29_relay_clear(&relay);
+}
+
+static void
+test_gui_retry_join_banner(void)
+{
+  Fixture f;
+  fixture_up(&f);
+  Nip29Relay relay;
+  nip29_relay_init(&relay);
+  nip29_add_group(&relay, "retry", "Retry");
+  f.mock.deny = TRUE;
+  g_autofree gchar *address = reference(&relay, "retry", NULL);
+  g_autoptr(GhNip29Room) room = join_ref(&f, address, NULL);
+  wait_join(room, GH_NIP29_JOIN_NOT_SENT);
+
+  GhWindow *window = GH_WINDOW(test_window());
+  GhGroupUiConfig config = { .conversations = f.model, .service = fixture_service,
+                             .service_data = &f };
+  gh_conversation_list_attach(window, f.model, NULL);
+  gh_group_ui_attach(window, &config);
+  GhConversation *conversation = gh_conversation_store_lookup(f.model, gh_nip29_room_get_room_id(room));
+  g_assert_true(gh_window_open_item(window, conversation));
+  GtkWidget *view = gh_content_page_get_view(gh_window_get_content(window));
+  AdwBanner *banner = ADW_BANNER(child_of(view, GH_TYPE_CONVERSATION_VIEW, "group_banner"));
+  g_assert_true(adw_banner_get_revealed(banner));
+  g_assert_true(g_str_has_prefix(adw_banner_get_title(banner), "Request Not Sent"));
+  g_assert_cmpstr(adw_banner_get_button_label(banner), ==, "Retry");
+
+  f.mock.deny = FALSE;
+  g_autoptr(GhNip29Op) original = gh_nip29_room_dup_request_op(room);
+  g_signal_emit_by_name(banner, "button-clicked");
+  wait_join(room, GH_NIP29_JOIN_MEMBER);
+  wait_read(room, GH_NIP29_READ_LIVE);
+  g_autoptr(GhNip29Op) retried = gh_nip29_room_dup_request_op(room);
+  g_assert_true(original == retried);
+  g_assert_false(adw_banner_get_revealed(banner));
   gtk_window_destroy(GTK_WINDOW(window));
   drain();
   fixture_down(&f);
@@ -2278,6 +2326,7 @@ main(int argc, char **argv)
     g_test_add_func("/groundhog/group-ui-gui/group-info", test_gui_group_info);
     g_test_add_func("/groundhog/group-ui-gui/new-group", test_gui_new_group);
     g_test_add_func("/groundhog/group-ui-gui/window", test_gui_window);
+    g_test_add_func("/groundhog/group-ui-gui/retry-join-banner", test_gui_retry_join_banner);
     g_test_add_func("/groundhog/group-ui-gui/restore", test_gui_restore);
     g_test_add_func("/groundhog/group-ui-gui/screenshots", test_gui_screenshots);
 #if GH_TEST_HAVE_NEW_MESSAGE

@@ -401,5 +401,9 @@ GSettings *gh_conversation_view_get_emoji_settings(GhConversationView *self);
 GhWebContent *gh_conversation_view_get_emoji_web(GhConversationView *self);
 void gh_conversation_view_react_custom(GhConversationView *self, GhMessage *message,
     const gchar *emoji, GPtrArray *tags);
+/* NULL title hides the banner; the optional button emits "group-retry". */
+void gh_conversation_view_set_group_banner(GhConversationView *self, const gchar *title,
+                                           gboolean can_retry);
+
 G_END_DECLS
 #endif

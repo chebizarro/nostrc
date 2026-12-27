@@ -75,6 +75,66 @@ sync_mention_members(GhWindow *window)
 }
 
 
+static GhNip29Room *
+shown_room(GhConversationView *view, GroupUi *ui)
+{
+  GhConversation *conversation = gh_conversation_view_get_conversation(view);
+  GhNip29Service *service = ui ? current(ui) : NULL;
+  if (!service || !conversation ||
+      gh_conversation_get_backend(conversation) != GH_CONVERSATION_BACKEND_NIP29)
+    return NULL;
+  return gh_nip29_service_lookup_room(service, gh_conversation_get_room_id(conversation));
+}
+
+static void
+sync_group_banner(GhWindow *window)
+{
+  GhContentPage *content = gh_window_get_content(window);
+  GtkWidget *widget = content ? gh_content_page_get_view(content) : NULL;
+  if (!GH_IS_CONVERSATION_VIEW(widget))
+    return;
+  GhConversationView *view = GH_CONVERSATION_VIEW(widget);
+  g_autoptr(GhNip29Room) room = shown_room(view, ui_of(window));
+  g_autofree gchar *title = NULL;
+  gboolean retry = FALSE;
+  if (room) {
+    GhNip29JoinState join = gh_nip29_room_get_join_state(room);
+    GhNip29ReadState read = gh_nip29_room_get_read_state(room);
+    const gchar *detail = gh_nip29_room_get_detail(room);
+    if (join != GH_NIP29_JOIN_MEMBER) {
+      g_autoptr(GhNip29Op) op = gh_nip29_room_dup_request_op(room);
+      g_autofree gchar *host = gh_group_relay_host(gh_nip29_room_get_relay_url(room));
+      g_autoptr(GhGroupStateCopy) copy = gh_group_join_copy(join, op, FALSE, detail, host);
+      g_autofree gchar *reason = join == GH_NIP29_JOIN_NOT_SENT || join == GH_NIP29_JOIN_DENIED ||
+        join == GH_NIP29_JOIN_REMOVED ? gh_group_relay_reason(detail) : NULL;
+      title = reason ? g_strdup_printf(_("%s: %s"), copy->title, reason) : g_strdup(copy->title);
+      retry = join == GH_NIP29_JOIN_NOT_SENT && op && gh_nip29_op_get_can_retry(op);
+    } else if (read != GH_NIP29_READ_LIVE) {
+      g_autofree gchar *reason = read == GH_NIP29_READ_REFUSED || read == GH_NIP29_READ_AUTH_REQUIRED
+        ? gh_group_relay_reason(detail) : NULL;
+      title = reason ? g_strdup_printf(_("%s. The relay said: “%s”"), gh_group_read_copy(read), reason)
+                     : g_strdup(gh_group_read_copy(read));
+    }
+  }
+  gh_conversation_view_set_group_banner(view, title, retry);
+}
+
+static void
+on_group_retry(GhConversationView *view, GhWindow *window)
+{
+  GroupUi *ui = ui_of(window);
+  g_autoptr(GhNip29Room) room = shown_room(view, ui);
+  if (!room || gh_nip29_room_get_join_state(room) != GH_NIP29_JOIN_NOT_SENT)
+    return;
+  g_autoptr(GhNip29Op) op = gh_nip29_room_dup_request_op(room);
+  if (!op || !gh_nip29_op_get_can_retry(op))
+    return;
+  g_autoptr(GError) error = NULL;
+  if (!gh_nip29_outbox_retry(gh_nip29_service_get_outbox(current(ui)), op, &error))
+    adw_toast_overlay_add_toast(gh_window_get_toasts(window),
+                              adw_toast_new(_("The join request couldn’t be retried")));
+}
+
 static void
 refresh_composer(GhWindow *window)
 {
@@ -96,6 +156,13 @@ watch_rooms(GroupUi *ui)
                             ui->window, G_CONNECT_SWAPPED);
     g_signal_connect_object(room, "notify::buzz-read-only", G_CALLBACK(refresh_composer),
                             ui->window, G_CONNECT_SWAPPED);
+    g_signal_handlers_disconnect_by_func(room, sync_group_banner, ui->window);
+    g_signal_connect_object(room, "notify::join-state", G_CALLBACK(sync_group_banner),
+                            ui->window, G_CONNECT_SWAPPED);
+    g_signal_connect_object(room, "notify::read-state", G_CALLBACK(sync_group_banner),
+                            ui->window, G_CONNECT_SWAPPED);
+    g_signal_connect_object(room, "notify::detail", G_CALLBACK(sync_group_banner),
+                            ui->window, G_CONNECT_SWAPPED);
     g_signal_handlers_disconnect_by_func(room, sync_mention_members, ui->window);
     g_signal_connect_object(room, "group-changed", G_CALLBACK(sync_mention_members),
                             ui->window, G_CONNECT_SWAPPED);
@@ -110,6 +177,7 @@ on_rooms_changed(GhWindow *window)
     watch_rooms(ui);
     gh_send_ui_refresh(window);
     sync_mention_members(window);
+    sync_group_banner(window);
   }
 }
 
@@ -247,6 +315,7 @@ sync_service(GroupUi *ui)
   sync_list(ui);
   gh_send_ui_refresh(ui->window);
   sync_mention_members(ui->window);
+  sync_group_banner(ui->window);
 }
 
 static void
@@ -584,6 +653,9 @@ gh_group_ui_attach(GhWindow *window, const GhGroupUiConfig *config)
   if (GH_IS_CONVERSATION_VIEW(view)) {
     g_signal_connect_object(view, "notify::conversation", G_CALLBACK(sync_mention_members),
                             window, G_CONNECT_SWAPPED);
+    g_signal_connect_object(view, "notify::conversation", G_CALLBACK(sync_group_banner),
+                            window, G_CONNECT_SWAPPED);
+    g_signal_connect_object(view, "group-retry", G_CALLBACK(on_group_retry), window, 0);
     g_signal_connect_object(view, "open-nostr-link", G_CALLBACK(on_open_nostr_link), window, 0);
   }
   sync_service(ui);

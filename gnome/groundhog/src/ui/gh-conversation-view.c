@@ -813,6 +813,7 @@ struct _GhConversationView {
   AdwBanner *banner;
   AdwBanner *visibility_banner;
   AdwBanner *history_banner;
+  AdwBanner *group_banner;
   GtkScrolledWindow *scroller;
   GtkListView *message_list;
   GtkWidget *loading_box;
@@ -931,7 +932,7 @@ struct _GhConversationView {
 enum { PROP_0, PROP_CONVERSATION, PROP_COMPACT, PROP_SETTINGS, PROP_RECIPIENT_WITHOUT_INBOX, N_PROPS };
 static GParamSpec *props[N_PROPS];
 
-enum { SIGNAL_RETRY_REQUESTED, SIGNAL_UNLOCK_REQUESTED, SIGNAL_OPEN_URI, SIGNAL_OPEN_NOSTR_LINK, SIGNAL_COPY_TEXT,
+enum { SIGNAL_GROUP_RETRY, SIGNAL_RETRY_REQUESTED, SIGNAL_UNLOCK_REQUESTED, SIGNAL_OPEN_URI, SIGNAL_OPEN_NOSTR_LINK, SIGNAL_COPY_TEXT,
        SIGNAL_PREVIEW_CHANGED, SIGNAL_RENDER_CHANGED, SIGNAL_ACTIONS_CHANGED,
        SIGNAL_PUBLIC_REFERENCE_ACTION, N_SIGNALS };
 static guint signals[N_SIGNALS];
@@ -1882,6 +1883,23 @@ leave_conversation_previews(GhConversationView *self)
   }
   g_clear_pointer(&self->pending_preview, g_free);
   g_clear_pointer(&self->pending_link, g_free);
+}
+
+void
+gh_conversation_view_set_group_banner(GhConversationView *self, const gchar *title,
+                                      gboolean can_retry)
+{
+  g_return_if_fail(GH_IS_CONVERSATION_VIEW(self));
+  adw_banner_set_title(self->group_banner, title ? title : "");
+  adw_banner_set_button_label(self->group_banner, can_retry ? _("Retry") : NULL);
+  adw_banner_set_revealed(self->group_banner, title != NULL);
+}
+
+static void
+on_group_retry(AdwBanner *banner, GhConversationView *self)
+{
+  (void)banner;
+  g_signal_emit(self, signals[SIGNAL_GROUP_RETRY], 0);
 }
 
 static void
@@ -3808,6 +3826,8 @@ gh_conversation_view_class_init(GhConversationViewClass *klass)
     NULL, G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS);
   g_object_class_install_properties(object_class, N_PROPS, props);
 
+  signals[SIGNAL_GROUP_RETRY] = g_signal_new("group-retry", G_TYPE_FROM_CLASS(klass),
+    G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
   signals[SIGNAL_RETRY_REQUESTED] = g_signal_new("retry-requested", G_TYPE_FROM_CLASS(klass),
     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, GH_TYPE_MESSAGE);
   signals[SIGNAL_UNLOCK_REQUESTED] = g_signal_new("unlock-requested", G_TYPE_FROM_CLASS(klass),
@@ -3843,6 +3863,8 @@ gh_conversation_view_class_init(GhConversationViewClass *klass)
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, loading_box);
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, visibility_banner);
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, history_banner);
+  gtk_widget_class_bind_template_child(widget_class, GhConversationView, group_banner);
+  gtk_widget_class_bind_template_callback(widget_class, on_group_retry);
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, jump_button);
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, jump_count);
   gtk_widget_class_bind_template_child(widget_class, GhConversationView, locked_row);
