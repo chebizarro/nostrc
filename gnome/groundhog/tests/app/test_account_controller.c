@@ -551,6 +551,13 @@ test_signer_availability(void)
 }
 
 static void
+count_owner_lost(GhAccountController *controller, guint *lost)
+{
+  (void)controller;
+  (*lost)++;
+}
+
+static void
 test_signer_activatable(void)
 {
   BusFixture fixture = { 0 };
@@ -563,6 +570,18 @@ test_signer_activatable(void)
   g_assert_cmpint(gh_account_controller_get_signer_availability(controller), ==,
                   GH_SIGNER_AVAILABILITY_ACTIVATABLE);
   spin_until(listed, controller);
+  guint lost = 0;
+  g_signal_connect(controller, "signer-owner-lost", G_CALLBACK(count_owner_lost), &lost);
+  guint owner = g_bus_own_name_on_connection(fixture.owner, "org.nostr.Signer",
+                                             G_BUS_NAME_OWNER_FLAGS_NONE,
+                                             NULL, NULL, NULL, NULL);
+  AvailabilityWait wait = { controller, GH_SIGNER_AVAILABILITY_RUNNING };
+  spin_until(availability_is, &wait);
+  g_assert_cmpuint(lost, ==, 0);
+  g_bus_unown_name(owner);
+  wait.want = GH_SIGNER_AVAILABILITY_ACTIVATABLE;
+  spin_until(availability_is, &wait);
+  g_assert_cmpuint(lost, ==, 1);
   release_controller(controller);
   bus_down(&fixture);
 }

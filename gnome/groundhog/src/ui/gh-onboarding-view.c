@@ -1572,15 +1572,17 @@ on_accounts_changed(GhOnboardingView *self)
   if (self->signer_test_cancellable &&
       gh_account_controller_get_state(self->config.accounts) != GH_ACCOUNT_STATE_ACTIVE)
     signer_test_cancel(self);
-  /* Signer vanished while its approval is pending (nostrc-a4po): cancel the
-   * publish so the user isn't stuck on "Waiting for Grotto" forever. */
-  if (self->setup &&
-      gh_inbox_setup_get_state(self->setup) == GH_INBOX_SETUP_SIGNING &&
-      gh_account_controller_get_signer_availability(self->config.accounts) ==
-        GH_SIGNER_AVAILABILITY_ABSENT)
-    gh_inbox_setup_cancel(self->setup);
   update_identities(self);
   update_signer_status(self);
+}
+
+static void
+on_signer_owner_lost(GhOnboardingView *self)
+{
+  if (self->setup &&
+      gh_account_controller_get_active_backend(self->config.accounts) == GH_SIGNER_BACKEND_GROTTO &&
+      gh_inbox_setup_get_state(self->setup) == GH_INBOX_SETUP_SIGNING)
+    gh_inbox_setup_cancel(self->setup);
 }
 
 static void
@@ -1759,6 +1761,8 @@ gh_onboarding_view_new(const GhInboxSetupConfig *config)
 
   g_signal_connect_object(self->config.accounts, "changed", G_CALLBACK(on_accounts_changed), self,
                           G_CONNECT_SWAPPED);
+  g_signal_connect_object(self->config.accounts, "signer-owner-lost",
+                          G_CALLBACK(on_signer_owner_lost), self, G_CONNECT_SWAPPED);
   if (self->config.account_relays)
     g_signal_connect_object(self->config.account_relays, "changed",
                             G_CALLBACK(on_account_relays_changed), self, G_CONNECT_SWAPPED);

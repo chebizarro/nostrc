@@ -78,7 +78,7 @@ struct _GhAccountController {
   GCancellable *signer_cancel;
 };
 
-enum { SIGNAL_CHANGED, SIGNAL_AUTH_URL, N_SIGNALS };
+enum { SIGNAL_CHANGED, SIGNAL_AUTH_URL, SIGNAL_SIGNER_OWNER_LOST, N_SIGNALS };
 static guint signals[N_SIGNALS];
 
 G_DEFINE_FINAL_TYPE(GhAccountController, gh_account_controller, G_TYPE_OBJECT)
@@ -747,6 +747,10 @@ signer_vanished(GDBusConnection *bus, const gchar *name, gpointer user_data)
   GhAccountController *self = user_data;
   (void)name;
   self->signer_serial++;
+  /* Availability answers whether a new request can start. The old owner's
+   * pending approval is gone even when D-Bus can activate a replacement. */
+  if (self->availability == GH_SIGNER_AVAILABILITY_RUNNING)
+    g_signal_emit(self, signals[SIGNAL_SIGNER_OWNER_LOST], 0);
   if (!bus || g_dbus_connection_is_closed(bus)) {
     set_availability(self, GH_SIGNER_AVAILABILITY_NO_BUS);
     return;
@@ -1601,6 +1605,8 @@ gh_account_controller_class_init(GhAccountControllerClass *klass)
   signals[SIGNAL_CHANGED] = g_signal_new("changed", G_TYPE_FROM_CLASS(klass),
                                          G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
                                          G_TYPE_NONE, 0);
+  signals[SIGNAL_SIGNER_OWNER_LOST] = g_signal_new("signer-owner-lost", G_TYPE_FROM_CLASS(klass),
+    G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
   signals[SIGNAL_AUTH_URL] = g_signal_new("auth-url", G_TYPE_FROM_CLASS(klass),
     G_SIGNAL_RUN_LAST, 0, g_signal_accumulator_true_handled, NULL, NULL,
     G_TYPE_BOOLEAN, 1, G_TYPE_STRING);
