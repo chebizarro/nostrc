@@ -26,6 +26,7 @@
 #include "store_passkeys_schema.h"
 #include "store_connect_private.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -628,6 +629,218 @@ static const char *SIGNET_SCHEMA_SQL =
 
 /* ------------------------------ public API -------------------------------- */
 
+/* ---- SQLCipher 3 -> 4 store format ---------------------------------------
+ *
+ * SQLCipher 4 changed its defaults (page size, KDF iterations, HMAC and KDF
+ * algorithms). A store written by a Signet linked against SQLCipher 3 (Debian
+ * bookworm) therefore fails its first keyed read under SQLCipher 4 (Debian
+ * trixie) with "file is not a database", exactly as a wrong key does. The two
+ * are told apart by reading the file with the version-3 parameters. */
+
+static bool signet_store_keyed_read_ok(sqlite3 *db) {
+  return sqlite3_exec(db, "SELECT count(*) FROM sqlite_master;",
+                      NULL, NULL, NULL) == SQLITE_OK;
+}
+
+/* Open @path and key it, optionally with SQLCipher 3 parameters. Returns NULL
+ * on failure. The key never outlives the pragma string, which is wiped. */
+static sqlite3 *signet_store_open_keyed(const char *path, int flags,
+                                        const char *master_key, bool sqlcipher3) {
+  sqlite3 *db = NULL;
+  if (sqlite3_open_v2(path, &db, flags, NULL) != SQLITE_OK || !db) {
+    if (db) sqlite3_close(db);
+    return NULL;
+  }
+  sqlite3_busy_timeout(db, 5000);
+  char *pragma = sqlite3_mprintf("PRAGMA key = '%q';", master_key);
+  if (!pragma) {
+    sqlite3_close(db);
+    return NULL;
+  }
+  int rc = sqlite3_exec(db, pragma, NULL, NULL, NULL);
+  sodium_memzero(pragma, strlen(pragma));
+  sqlite3_free(pragma);
+  if (rc == SQLITE_OK && sqlcipher3) {
+    rc = sqlite3_exec(db, "PRAGMA cipher_compatibility = 3;", NULL, NULL, NULL);
+  }
+  if (rc != SQLITE_OK) {
+    sqlite3_close(db);
+    return NULL;
+  }
+  return db;
+}
+
+/* True when @path is a SQLCipher 3 format database for @master_key. */
+static bool signet_store_file_is_sqlcipher3(const char *path, const char *master_key) {
+  sqlite3 *db = signet_store_open_keyed(
+      path, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, master_key, true);
+  if (!db) return false;
+  bool ok = signet_store_keyed_read_ok(db);
+  sqlite3_close(db);
+  return ok;
+}
+
+/* Byte copy of @src to a new owner-only file @dst (which must not exist),
+ * flushed to disk. The copy is still encrypted with the same key. */
+static int signet_store_copy_file_excl(const char *src, const char *dst) {
+  int in = open(src, O_RDONLY | O_CLOEXEC);
+  if (in < 0) return -1;
+  int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (out < 0) {
+    close(in);
+    return -1;
+  }
+  char buf[65536];
+  int rc = 0;
+  for (;;) {
+    ssize_t n = read(in, buf, sizeof buf);
+    if (n == 0) break;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      rc = -1;
+      break;
+    }
+    for (ssize_t off = 0; off < n;) {
+      ssize_t w = write(out, buf + off, (size_t)(n - off));
+      if (w < 0) {
+        if (errno == EINTR) continue;
+        rc = -1;
+        break;
+      }
+      off += w;
+    }
+    if (rc != 0) break;
+  }
+  if (rc == 0 && fsync(out) != 0) rc = -1;
+  close(in);
+  if (close(out) != 0) rc = -1;
+  if (rc != 0) unlink(dst);
+  return rc;
+}
+
+/* Convert a SQLCipher 3 format store to the linked library's format, in place.
+ *
+ * The store is taken exclusively, its write-ahead log folded into the main
+ * file, and that file copied to "<db>.sqlcipher3-backup" (kept if one already
+ * exists from an earlier attempt). The contents are then exported into a new
+ * database with the library's default parameters, verified, and renamed over
+ * the original. Until that rename the original is untouched; after it the
+ * backup still holds it. Returns 0 on success. */
+static int signet_store_migrate_sqlcipher3(const char *db_path, const char *master_key) {
+  int result = -1;
+  const char *step = "open";
+  g_autofree char *detail = NULL;
+  bool attached = false;
+  sqlite3 *src = NULL;
+  g_autofree char *backup = g_strdup_printf("%s.sqlcipher3-backup", db_path);
+  g_autofree char *tmp_path = g_strdup_printf("%s.sqlcipher-migrating", db_path);
+  remove(tmp_path); /* leftover of an aborted run */
+
+  /* CREATE is for the attached output file: an attached database is opened
+   * with the connection's flags and could not be created without it. The
+   * store itself exists (the caller has just read it). */
+  src = signet_store_open_keyed(
+      db_path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+      master_key, true);
+  if (!src) goto done;
+  /* One self-contained file, and proof no other process has the store open. */
+  if (sqlite3_exec(src, "PRAGMA locking_mode=EXCLUSIVE;", NULL, NULL, NULL) != SQLITE_OK ||
+      sqlite3_exec(src, "BEGIN IMMEDIATE; COMMIT;", NULL, NULL, NULL) != SQLITE_OK ||
+      sqlite3_exec(src, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL) != SQLITE_OK) {
+    g_critical("[signet] cannot take '%s' exclusively for format conversion: %s",
+               db_path, sqlite3_errmsg(src));
+    goto done;
+  }
+  (void)sqlite3_exec(src, "PRAGMA journal_mode=DELETE;", NULL, NULL, NULL);
+
+  if (g_file_test(backup, G_FILE_TEST_EXISTS)) {
+    g_message("[signet] keeping existing backup '%s'", backup);
+  } else if (signet_store_copy_file_excl(db_path, backup) != 0) {
+    g_critical("[signet] cannot write backup '%s': %s. Not converting.",
+               backup, g_strerror(errno));
+    goto done;
+  }
+
+  step = "read user_version";
+  int user_version = 0;
+  {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(src, "PRAGMA user_version;", -1, &st, NULL) != SQLITE_OK) goto done;
+    if (sqlite3_step(st) == SQLITE_ROW) user_version = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+  }
+
+  /* An attached database takes the library's default parameters, not the
+   * version-3 ones set on this connection's main database. */
+  {
+    char *attach = sqlite3_mprintf("ATTACH DATABASE %Q AS converted KEY '%q';",
+                                   tmp_path, master_key);
+    int arc = attach ? sqlite3_exec(src, attach, NULL, NULL, NULL) : SQLITE_ERROR;
+    if (attach) { sodium_memzero(attach, strlen(attach)); sqlite3_free(attach); }
+    if (arc != SQLITE_OK) { step = "attach"; goto done; }
+    attached = true;
+  }
+  step = "export";
+  if (sqlite3_exec(src, "SELECT sqlcipher_export('converted');", NULL, NULL, NULL) != SQLITE_OK)
+    goto done;
+  step = "finish export";
+  {
+    char *uv = sqlite3_mprintf("PRAGMA converted.user_version = %d;", user_version);
+    int urc = uv ? sqlite3_exec(src, uv, NULL, NULL, NULL) : SQLITE_ERROR;
+    sqlite3_free(uv);
+    if (urc != SQLITE_OK) goto done;
+  }
+  if (sqlite3_exec(src, "DETACH DATABASE converted;", NULL, NULL, NULL) != SQLITE_OK) goto done;
+  attached = false;
+  sqlite3_close(src);
+  src = NULL;
+
+  step = "verify";
+  /* The new file must read with the library's defaults and pass a full
+   * integrity check before it replaces anything. */
+  {
+    sqlite3 *chk = signet_store_open_keyed(
+        tmp_path, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, master_key, false);
+    bool ok = false;
+    if (chk && signet_store_keyed_read_ok(chk)) {
+      sqlite3_stmt *ic = NULL;
+      if (sqlite3_prepare_v2(chk, "PRAGMA integrity_check;", -1, &ic, NULL) == SQLITE_OK) {
+        if (sqlite3_step(ic) == SQLITE_ROW) {
+          const unsigned char *r = sqlite3_column_text(ic, 0);
+          ok = r && strcmp((const char *)r, "ok") == 0;
+        }
+        sqlite3_finalize(ic);
+      }
+    }
+    if (chk) sqlite3_close(chk);
+    if (!ok) {
+      g_critical("[signet] converted copy of '%s' failed verification", db_path);
+      goto done;
+    }
+  }
+  signet_fsync_file(tmp_path);
+
+  /* Version-3 sidecars must not be paired with the converted file. */
+  { g_autofree char *w = g_strdup_printf("%s-wal", db_path); remove(w);
+    g_autofree char *m = g_strdup_printf("%s-shm", db_path); remove(m); }
+  step = "rename";
+  if (rename(tmp_path, db_path) != 0) goto done;
+  signet_fsync_parent_dir(db_path);
+  result = 0;
+
+done:
+  if (result != 0 && src) detail = g_strdup(sqlite3_errmsg(src));
+  if (attached && src) (void)sqlite3_exec(src, "DETACH DATABASE converted;", NULL, NULL, NULL);
+  if (src) sqlite3_close(src);
+  if (result != 0) {
+    remove(tmp_path);
+    g_critical("[signet] SQLCipher format conversion of '%s' failed at %s%s%s; "
+               "the store is unchanged (pre-conversion copy, if written: '%s').",
+               db_path, step, detail ? ": " : "", detail ? detail : "", backup);
+  }
+  return result;
+}
+
 SignetStore *signet_store_open(const SignetStoreConfig *cfg) {
   if (!cfg || !cfg->db_path || !cfg->master_key) return NULL;
 
@@ -734,13 +947,46 @@ SignetStore *signet_store_open(const SignetStoreConfig *cfg) {
     /* Validate the key with a keyed read: a wrong SIGNET_DB_KEY makes the very
      * first read fail with "file is not a database". Refuse rather than create
      * a second, divergent database. */
-    if (sqlite3_exec(store->db, "SELECT count(*) FROM sqlite_master;",
-                     NULL, NULL, NULL) != SQLITE_OK) {
-      g_critical("[signet] keyed read failed for '%s': %s "
-                 "(wrong SIGNET_DB_KEY or database locked?). Refusing to open.",
-                 cfg->db_path, sqlite3_errmsg(store->db));
-      signet_store_close(store);
-      return NULL;
+    if (!signet_store_keyed_read_ok(store->db)) {
+      g_autofree char *read_error = g_strdup(sqlite3_errmsg(store->db));
+      if (!signet_store_file_is_sqlcipher3(cfg->db_path, cfg->master_key)) {
+        g_critical("[signet] keyed read failed for '%s': %s "
+                   "(wrong SIGNET_DB_KEY or database locked?). Refusing to open.",
+                   cfg->db_path, read_error);
+        signet_store_close(store);
+        return NULL;
+      }
+      /* Right key, SQLCipher 3 format. */
+      sqlite3_close(store->db);
+      store->db = NULL;
+      if (cfg->read_only) {
+        /* Introspection never rewrites the store: read it as version 3. */
+        store->db = signet_store_open_keyed(cfg->db_path, open_flags,
+                                            cfg->master_key, true);
+      } else if (signet_env_falsey("SIGNET_MIGRATE_SQLCIPHER3_DB")) {
+        g_critical("[signet] '%s' is in SQLCipher 3 format, this build links a "
+                   "newer SQLCipher, and SIGNET_MIGRATE_SQLCIPHER3_DB=false. "
+                   "Refusing to open. Unset the flag to convert it in place.",
+                   cfg->db_path);
+      } else {
+        g_message("[signet] converting '%s' from SQLCipher 3 format...", cfg->db_path);
+        if (signet_store_migrate_sqlcipher3(cfg->db_path, cfg->master_key) == 0) {
+          store->db = signet_store_open_keyed(cfg->db_path, open_flags,
+                                              cfg->master_key, false);
+          if (store->db) {
+            g_message("[signet] conversion complete. The pre-conversion store "
+                      "(encrypted with the same key) is kept at "
+                      "'%s.sqlcipher3-backup'; remove it once the upgrade is "
+                      "verified.", cfg->db_path);
+          }
+        }
+      }
+      if (!store->db || !signet_store_keyed_read_ok(store->db)) {
+        g_critical("[signet] cannot open SQLCipher 3 format store '%s'. "
+                   "Refusing to open.", cfg->db_path);
+        signet_store_close(store);
+        return NULL;
+      }
     }
   } else {
     /* Not SQLCipher: the database is plaintext at rest. Only per-record

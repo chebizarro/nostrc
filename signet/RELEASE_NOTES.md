@@ -2,6 +2,15 @@
 
 ## 0.10.0 (Unreleased)
 
+- A store written by a Signet linked against SQLCipher 3 (images built on
+  Debian bookworm) now opens under SQLCipher 4 (trixie images). On the first
+  writable open it is converted in place: the write-ahead log is folded in,
+  the original is copied to `<db>.sqlcipher3-backup` (still encrypted with the
+  same key), the contents are exported with current parameters, verified with
+  an integrity check and renamed over the original. Read-only opens read the
+  old format without converting. Set `SIGNET_MIGRATE_SQLCIPHER3_DB=false` to
+  refuse instead. Remove the backup once the upgrade is verified. Before this,
+  such a store failed with "file is not a database", like a wrong key.
 - **Permissions requested at connect.** The third NIP-46 `connect` parameter is
   parsed. An identity policy with `connect_perms = pairing` grants the named
   methods and kinds on the connect that consumes its pairing secret; requests
