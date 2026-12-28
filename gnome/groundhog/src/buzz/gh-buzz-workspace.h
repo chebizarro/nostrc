@@ -96,6 +96,9 @@ void gh_buzz_workspace_lookup_channel_async(GhBuzzWorkspace *, const gchar *id, 
 GhBuzzChannelItem *gh_buzz_workspace_lookup_channel_finish(GhBuzzWorkspace *, GAsyncResult *,
                                                           GError **);
 GhNip29Op *gh_buzz_workspace_join_channel(GhBuzzWorkspace *, const gchar *id, GError **);
+void gh_buzz_workspace_join_channel_async(GhBuzzWorkspace *, const gchar *id,
+                                          GAsyncReadyCallback, gpointer);
+GhNip29Op *gh_buzz_workspace_join_channel_finish(GhBuzzWorkspace *, GAsyncResult *, GError **);
 
 gboolean gh_buzz_workspace_supports_extension(GhBuzzWorkspace *, const gchar *extension);
 GhNip29Room *gh_buzz_workspace_dup_channel_room(GhBuzzWorkspace *, const gchar *id);

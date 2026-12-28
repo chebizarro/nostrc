@@ -253,6 +253,10 @@ GhNip29Room *gh_nip29_service_create_group(GhNip29Service *self, const gchar *re
 /* Asks to leave (kind 9022). G_IO_ERROR_INVALID_ARGUMENT when not joined. */
 GhNip29Op *gh_nip29_service_leave(GhNip29Service *self, GhNip29Room *room,
                                   const gchar *reason, GError **error);
+void gh_nip29_service_leave_async(GhNip29Service *, GhNip29Room *, const gchar *reason,
+                                   GAsyncReadyCallback, gpointer);
+GhNip29Op *gh_nip29_service_leave_finish(GhNip29Service *, GAsyncResult *, GError **);
+
 /* Sends a chat message (kind 9); it is listed at once. Refused
  * (G_IO_ERROR_NOT_CONNECTED) unless the room is MEMBER, PENDING or
  * REQUESTING: the relay decides whether a non-member may write. */
@@ -373,6 +377,10 @@ gboolean gh_nip29_room_apply_buzz_edit_head(GhNip29Room *, const gchar *verified
 GhNip29Op *gh_nip29_room_enqueue_buzz_edit(GhNip29Room *, const NostrEvent *original,
                                         const NostrEvent *head, const gchar *body,
                                         gboolean clear_media, GError **);
+void gh_nip29_service_join_managed_async(GhNip29Service *, const gchar *url, guint64 generation,
+                                         guint64 epoch, const gchar *metadata,
+                                         GAsyncReadyCallback, gpointer);
+GhNip29Op *gh_nip29_service_join_managed_finish(GhNip29Service *, GAsyncResult *, GError **);
 gint64 gh_nip29_room_get_store_id(GhNip29Room *);
 GhConversation *gh_nip29_room_dup_buzz_conversation(GhNip29Room *);
 /* Page the selected managed room through the normal history path. A pending

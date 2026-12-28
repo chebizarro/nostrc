@@ -1027,21 +1027,17 @@ on_network_changed(GNetworkMonitor *monitor, gboolean available, gpointer data)
 /* ---- Public ------------------------------------------------------------------------ */
 
 static GhNip29Op *
-op_new(GhNip29Outbox *self, GhStoreOutboxEntry *entry, GError **error)
+op_new_for_room(GhNip29Outbox *self, GhStoreOutboxEntry *entry, const gchar *relay_url,
+                const gchar *room_group, GError **error)
 {
   gint kind = 0;
   gchar id[65] = { 0 };
   g_autofree gchar *group_id = NULL;
-  g_autofree gchar *relay_url = NULL;
-  g_autofree gchar *room_group = NULL;
 
   if (!parse_unsigned(entry->rumor_json, self->account, &kind, id, &group_id) ||
-      !gh_store_nip29_get_room(self->store, entry->conversation_id, &relay_url, &room_group,
-                               error) ||
       g_strcmp0(group_id, room_group) != 0) {
-    if (error && !*error)
-      g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-                          "Not an unsigned group event of this account for this group");
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                        "Not an unsigned group event of this account for this group");
     return NULL;
   }
   GhNip29Op *op = g_object_new(GH_TYPE_NIP29_OP, NULL);
@@ -1049,11 +1045,34 @@ op_new(GhNip29Outbox *self, GhStoreOutboxEntry *entry, GError **error)
   op->entry = entry;
   op->kind = kind;
   memcpy(op->event_id, id, sizeof op->event_id);
-  op->relay_url = g_steal_pointer(&relay_url);
+  op->relay_url = g_strdup(relay_url);
   op->group_id = g_steal_pointer(&group_id);
   op->result = GH_NIP29_OP_QUEUED;
   g_hash_table_insert(self->ops, g_memdup2(&entry->id, sizeof entry->id), op);
   op_refresh(op);
+  return op;
+}
+
+static GhNip29Op *
+op_new(GhNip29Outbox *self, GhStoreOutboxEntry *entry, GError **error)
+{
+  g_autofree gchar *relay_url = NULL, *group = NULL;
+  if (!gh_store_nip29_get_room(self->store, entry->conversation_id, &relay_url, &group, error))
+    return NULL;
+  return op_new_for_room(self, entry, relay_url, group, error);
+}
+
+GhNip29Op *
+gh_nip29_outbox_track_committed(GhNip29Outbox *self, GhStoreOutboxEntry *entry,
+                               const gchar *relay, const gchar *group, GError **error)
+{
+  GhNip29Op *op = op_new_for_room(self, entry, relay, group, error);
+  if (!op)
+    return NULL;
+  g_object_ref(op);
+  g_signal_emit(self, signals[SIGNAL_OP_ADDED], 0, op);
+  if (!op->dropped)
+    op_queue_eval(op);
   return op;
 }
 
@@ -1194,12 +1213,8 @@ gh_nip29_outbox_enqueue(GhNip29Outbox *self, gint64 conversation_id,
   entry->rumor_json = g_strdup(unsigned_json);
   entry->created_at = now_unix(self);
   entry->events = g_ptr_array_new();
-  GhNip29Op *op = op_new(self, entry, NULL);
+  GhNip29Op *op = gh_nip29_outbox_track_committed(self, entry, room_relay, room_group, NULL);
   g_assert(op != NULL); /* validated above */
-  g_object_ref(op);
-  g_signal_emit(self, signals[SIGNAL_OP_ADDED], 0, op);
-  if (!op->dropped)
-    op_queue_eval(op);
   return op;
 }
 

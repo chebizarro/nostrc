@@ -145,6 +145,10 @@ gboolean gh_nip29_outbox_is_active(GhNip29Outbox *self);
  * fails. Nothing is signed or published before this returns. */
 GhNip29Op *gh_nip29_outbox_enqueue(GhNip29Outbox *self, gint64 conversation_id,
                                    const gchar *unsigned_json, GError **error);
+/* Publish a worker-committed operation into the owner outbox, without SQL.
+ * Takes entry on success. The target gate still runs before signing/publishing. */
+GhNip29Op *gh_nip29_outbox_track_committed(GhNip29Outbox *, GhStoreOutboxEntry *entry,
+                                          const gchar *relay, const gchar *group, GError **);
 /* The operation (loaded from the store if needed), or NULL. */
 GhNip29Op *gh_nip29_outbox_lookup(GhNip29Outbox *self, gint64 outbox_id);
 /* Every operation this outbox holds, oldest first. */

@@ -921,13 +921,18 @@ join_changed(AdwNavigationPage *page)
 }
 
 static void
-join_response(AdwAlertDialog *dialog, const gchar *response, AdwNavigationPage *page)
+join_enqueued(GObject *source, GAsyncResult *result, gpointer data)
 {
-  Page *p = page_of(page);
-  const gchar *id = g_object_get_data(G_OBJECT(dialog), "channel-id");
-  if (g_strcmp0(response, "confirm") || !ready(p))
+  GWeakRef *ref = data;
+  g_autoptr(AdwNavigationPage) page = g_weak_ref_get(ref);
+  g_weak_ref_clear(ref);
+  g_free(ref);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNip29Op) op =
+    gh_buzz_workspace_join_channel_finish(GH_BUZZ_WORKSPACE(source), result, &error);
+  Page *p = page ? page_of(page) : NULL;
+  if (!p || p->workspace != GH_BUZZ_WORKSPACE(source))
     return;
-  g_autoptr(GhNip29Op) op = gh_buzz_workspace_join_channel(p->workspace, id, NULL);
   if (!op) {
     p->notice = _("Could not request to join this channel");
     sync_page(page);
@@ -938,6 +943,18 @@ join_response(AdwAlertDialog *dialog, const gchar *response, AdwNavigationPage *
   p->join_handler = g_signal_connect_object(op, "notify::result", G_CALLBACK(join_changed),
                                             page, G_CONNECT_SWAPPED);
   join_changed(page);
+}
+
+static void
+join_response(AdwAlertDialog *dialog, const gchar *response, AdwNavigationPage *page)
+{
+  Page *p = page_of(page);
+  const gchar *id = g_object_get_data(G_OBJECT(dialog), "channel-id");
+  if (g_strcmp0(response, "confirm") || !ready(p))
+    return;
+  GWeakRef *ref = g_new0(GWeakRef, 1);
+  g_weak_ref_init(ref, page);
+  gh_buzz_workspace_join_channel_async(p->workspace, id, join_enqueued, ref);
 }
 
 static void

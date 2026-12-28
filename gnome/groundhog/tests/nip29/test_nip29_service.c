@@ -2438,6 +2438,90 @@ test_incomplete_backfill_holds_cursor(void)
   nip29_relay_clear(&relay);
 }
 
+typedef struct {
+  gboolean done;
+  GhNip29Op *op;
+  GError *error;
+} LeaveWait;
+
+static void
+leave_queued(GObject *source, GAsyncResult *result, gpointer data)
+{
+  LeaveWait *wait = data;
+  wait->op = gh_nip29_service_leave_finish(GH_NIP29_SERVICE(source), result, &wait->error);
+  wait->done = TRUE;
+}
+
+static gboolean
+leave_commit_done(gpointer data)
+{
+  return ((LeaveWait *)data)->done;
+}
+
+static int
+deny_owner_lifecycle_insert(void *data, int action, const char *table, const char *column,
+                            const char *db, const char *trigger)
+{
+  (void)column; (void)db; (void)trigger;
+  if (action == SQLITE_INSERT &&
+      (g_strcmp0(table, "nip29_groups") == 0 || g_strcmp0(table, "outbox") == 0)) {
+    ++*(guint *)data;
+    return SQLITE_DENY;
+  }
+  return SQLITE_OK;
+}
+
+static void
+test_lifecycle_worker(void)
+{
+  Fixture f;
+  fixture_up(&f);
+  Nip29Relay relay;
+  nip29_relay_init(&relay);
+  relay.allow_create = TRUE;
+  nip29_add_group(&relay, "join-worker", "Join worker");
+  nip29_add_group(&relay, "abort-worker", "Abort worker");
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GBytes) key = fixture_key();
+  g_assert_true(gh_store_enable_worker(f.store, key, &error));
+  g_assert_no_error(error);
+  g_assert_true(gh_store_exec(f.store,
+    "CREATE TRIGGER fail_worker_join BEFORE INSERT ON outbox WHEN NEW.rumor_json LIKE '%abort-worker%' "
+    "BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END", &error));
+
+  sqlite3 *db = gh_store_get_db(f.store);
+  guint owner_inserts = 0;
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_lifecycle_insert, &owner_inserts), ==, SQLITE_OK);
+  g_autoptr(GhNip29Room) abort = join(&f, &relay, "abort-worker", NULL);
+  wait_join(abort, GH_NIP29_JOIN_NOT_SENT);
+  g_assert_null(gh_nip29_service_lookup(f.service, relay.url, "abort-worker"));
+  g_autoptr(GPtrArray) rows = gh_store_nip29_list_groups(f.store, &error);
+  g_assert_no_error(error);
+  g_assert_cmpuint(rows->len, ==, 0);
+  g_assert_null(nip29_last_received(&relay, NOSTR_KIND_SIMPLE_GROUP_JOIN_REQUEST));
+
+  g_autoptr(GhNip29Room) room = join(&f, &relay, "join-worker", NULL);
+  wait_join(room, GH_NIP29_JOIN_MEMBER);
+  g_autoptr(GhNip29Room) created = gh_nip29_service_create_group(f.service, relay.url,
+                                                                "new-worker", NULL, &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(created);
+  wait_join(created, GH_NIP29_JOIN_MEMBER);
+
+  LeaveWait wait = { 0 };
+  gh_nip29_service_leave_async(f.service, room, "leaving", leave_queued, &wait);
+  g_assert_false(wait.done);
+  gh_test_spin_until(leave_commit_done, &wait);
+  g_assert_no_error(wait.error);
+  g_autoptr(GhNip29Op) leave = wait.op;
+  g_assert_nonnull(leave);
+  wait_join(room, GH_NIP29_JOIN_LEFT);
+  g_assert_cmpuint(owner_inserts, ==, 0);
+  g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
+  fixture_down(&f);
+  nip29_relay_clear(&relay);
+}
+
 static void
 test_leave_and_removed(void)
 {
@@ -3006,6 +3090,7 @@ main(int argc, char **argv)
                    test_backfill_paged_past_relay_cap);
   g_test_add_func("/groundhog/nip29-service/incomplete-backfill-holds-cursor",
                   test_incomplete_backfill_holds_cursor);
+  g_test_add_func("/groundhog/nip29-service/lifecycle-worker", test_lifecycle_worker);
   g_test_add_func("/groundhog/nip29-service/leave-and-removed", test_leave_and_removed);
   g_test_add_func("/groundhog/nip29-service/delete-messages", test_delete_messages);
   g_test_add_func("/groundhog/nip29-service/hide-admission", test_hide_admission);

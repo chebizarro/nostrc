@@ -805,17 +805,31 @@ action_leave(GtkWidget *widget, const gchar *name, GVariant *parameter)
 }
 
 static void
+room_leave_queued(GObject *source, GAsyncResult *result, gpointer data)
+{
+  GWeakRef *ref = data;
+  g_autoptr(GhGroupInfoDialog) self = g_weak_ref_get(ref);
+  g_weak_ref_clear(ref);
+  g_free(ref);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNip29Op) op =
+    gh_nip29_service_leave_finish(GH_NIP29_SERVICE(source), result, &error);
+  if (!op && self && !self->closing && self->service == GH_NIP29_SERVICE(source) &&
+      !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+    g_message("Groundhog could not leave a group: %s", error->message);
+    toast(self, _("The leave request couldn’t be sent"));
+  }
+}
+
+static void
 on_leave_response(AdwAlertDialog *dialog, const gchar *response, GhGroupInfoDialog *self)
 {
   (void)dialog;
   if (g_strcmp0(response, "leave-confirm") != 0 || !self->service)
     return;
-  g_autoptr(GError) error = NULL;
-  g_autoptr(GhNip29Op) op = gh_nip29_service_leave(self->service, self->room, NULL, &error);
-  if (!op) {
-    g_message("Groundhog could not leave a group: %s", error->message);
-    toast(self, _("The leave request couldn’t be sent"));
-  }
+  GWeakRef *ref = g_new0(GWeakRef, 1);
+  g_weak_ref_init(ref, self);
+  gh_nip29_service_leave_async(self->service, self->room, NULL, room_leave_queued, ref);
 }
 
 static void

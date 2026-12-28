@@ -186,6 +186,9 @@ struct _GhNip29Room {
   gint64 leave_op;
   gint64 create_op;            /* the create-group request (G20b); 0 = none */
   gchar *create_meta;          /* its metadata, sent (9002) once the relay created it */
+  gboolean adoption_waiting;
+  GCancellable *intent;
+  GhNip29JoinState intent_state;
   gboolean removing;           /* storage removal queued; do not recreate the snapshot */
   guint discard_idle;          /* a group the relay did not create leaves (G20b) */
   gchar *detail;
@@ -285,6 +288,7 @@ static GParamSpec *room_props[ROOM_N_PROPS];
 enum { ROOM_SIGNAL_GROUP_CHANGED, ROOM_SIGNAL_BUZZ_PROJECTION, ROOM_SIGNAL_HISTORY_PAGE, ROOM_N_SIGNALS };
 static guint room_signals[ROOM_N_SIGNALS];
 static guint managed_auth_refused, managed_membership_changed, managed_live_message;
+static guint managed_room_prepared;
 
 static void gh_nip29_service_list_model_init(GListModelInterface *iface);
 
@@ -299,9 +303,13 @@ static void relay_ensure_key(Relay *relay, gboolean force);
 static void room_save(GhNip29Room *room);
 static void room_show(GhNip29Service *, GhNip29Room *, gboolean);
 static GhNip29Op *room_enqueue(GhNip29Room *room, const gchar *unsigned_json, GError **error);
+static void queue_room_intent(GhNip29Room *, GhNip29JoinState, const gchar *wire,
+                              gint64 at, gboolean invite, gboolean new_room, GTask *);
 static void room_recover_edit(GhNip29Room *, const gchar *id);
 static void room_show_projection(GhNip29Room *, GhMessage *, gboolean visibility_changed);
 static void room_context(GhNip29Room *room, GhNip29TemplateContext *context);
+
+static Relay *managed_relay(GhNip29Service *, const gchar *url, guint64 generation, guint64 epoch);
 
 /* ---- Small helpers ------------------------------------------------------------ */
 
@@ -719,7 +727,7 @@ room_save_now(gpointer data)
 static void
 room_save(GhNip29Room *room)
 {
-  if (room->save_idle || !room->service || room->removing)
+  if (room->save_idle || !room->service || room->removing || room->intent)
     return;
   room->save_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, room_save_now, g_object_ref(room),
                                     g_object_unref);
@@ -2969,6 +2977,10 @@ room_send_create_meta(GhNip29Room *room)
   room_context(room, &context);
   g_autofree gchar *edit = gh_nip29_template_edit_metadata(room->key, &context, metadata, NULL,
                                                            &error);
+  if (edit && gh_store_has_worker(room->service->store) && !room->intent) {
+    queue_room_intent(room, GH_NIP29_JOIN_NONE, edit, context.created_at, FALSE, FALSE, NULL);
+    return;
+  }
   g_autoptr(GhNip29Op) op = edit ? room_enqueue(room, edit, &error) : NULL;
   if (!op)
     g_message("Groundhog could not name a new group: %s", error ? error->message : "unknown");
@@ -3149,6 +3161,18 @@ room_context(GhNip29Room *room, GhNip29TemplateContext *context)
   context->n_recent = n;
 }
 
+static void
+room_remember_operation(GhNip29Room *room, GhNip29Op *op, const gchar *unsigned_json)
+{
+  /* Own events occupy slots of the timeline window (gh-nip29-template.h). */
+  const gchar *id = gh_nip29_op_get_event_id(op);
+  NostrEvent *event = nostr_event_new();
+  if (nostr_event_deserialize_unsigned(event, unsigned_json, NULL) == NOSTR_EVENT_VALIDATION_OK &&
+      gh_nip29_timeline_add(room->timeline, id, room->service->account, nostr_event_get_created_at(event)))
+    room_save(room);
+  nostr_event_free(event);
+}
+
 static GhNip29Op *
 room_enqueue(GhNip29Room *room, const gchar *unsigned_json, GError **error)
 {
@@ -3161,13 +3185,7 @@ room_enqueue(GhNip29Room *room, const gchar *unsigned_json, GError **error)
                                           error);
   if (!op)
     return NULL;
-  /* Own events occupy slots of the timeline window (gh-nip29-template.h). */
-  const gchar *id = gh_nip29_op_get_event_id(op);
-  NostrEvent *event = nostr_event_new();
-  if (nostr_event_deserialize_unsigned(event, unsigned_json, NULL) == NOSTR_EVENT_VALIDATION_OK &&
-      gh_nip29_timeline_add(room->timeline, id, self->account, nostr_event_get_created_at(event)))
-    room_save(room);
-  nostr_event_free(event);
+  room_remember_operation(room, op, unsigned_json);
   return op;
 }
 
@@ -3356,6 +3374,8 @@ update_activity(GhNip29Service *self)
       GhNip29Room *room = g_ptr_array_index(self->rooms, i);
       thread_cancel(room);
       history_close(room);
+      if (room->intent)
+        g_cancellable_cancel(room->intent);
     }
   } else if (!online) {
     for (guint i = 0; i < self->rooms->len; i++) {
@@ -3559,6 +3579,224 @@ gh_nip29_service_lookup_room(GhNip29Service *self, const gchar *room_id)
   return room && room->listed ? g_object_ref(room) : NULL;
 }
 
+/* The room snapshot and operation id must survive the same crash cut.
+ * Only immutable values below the owner references are used by the worker. */
+typedef struct {
+  GhNip29Room *room;
+  GTask *task;
+  GCancellable *cancel;
+  guint64 generation, managed_epoch;
+  gint64 evidence_at;
+  gchar *relay, *group, *pubkey, *title, *record, *wire, *op_id;
+  GhNip29JoinState state;
+  gint64 at, room_id;
+  gboolean invite, new_room, managed_join;
+  GhStoreOutboxEntry *entry;
+} RoomIntent;
+
+static gboolean
+persist_room_intent(GhStore *store, gpointer data, GError **error)
+{
+  RoomIntent *intent = data;
+  if (g_cancellable_set_error_if_cancelled(intent->cancel, error))
+    return FALSE;
+  if (!intent->room_id &&
+      !gh_store_nip29_save_room_snapshot(store, intent->relay, intent->group, intent->pubkey,
+        intent->record, intent->title, &intent->room_id, error))
+    return FALSE;
+  if (!intent->wire)
+    return !g_cancellable_set_error_if_cancelled(intent->cancel, error);
+  gint64 id = 0;
+  if (!gh_store_nip29_enqueue_operation(store, intent->room_id, intent->op_id, intent->wire,
+                                        &id, error))
+    return FALSE;
+
+  g_autoptr(JsonParser) parser = json_parser_new();
+  if (!json_parser_load_from_data(parser, intent->record, -1, error))
+    return FALSE;
+  JsonNode *root = json_parser_get_root(parser);
+  JsonObject *record = json_node_get_object(root);
+  if (intent->state != GH_NIP29_JOIN_NONE)
+    json_object_remove_member(record, "detail");
+  if (intent->state == GH_NIP29_JOIN_LEAVING) {
+    json_object_set_string_member(record, "join", "leaving");
+    json_object_set_int_member(record, "leave_op", id);
+    json_object_set_int_member(record, "left_at", intent->at);
+  } else if (intent->state != GH_NIP29_JOIN_NONE) {
+    gboolean create = intent->state == GH_NIP29_JOIN_CREATING;
+    json_object_set_string_member(record, "join", create ? "creating" : "requesting");
+    json_object_set_int_member(record, create ? "create_op" : "join_op", id);
+    json_object_set_int_member(record, "joined_at", intent->at);
+    if (!create)
+      json_object_set_boolean_member(record, "join_code", intent->invite);
+  } else if (intent->managed_join) {
+    json_object_set_int_member(record, "join_op", id);
+  }
+  g_autofree gchar *updated = json_to_string(root, FALSE);
+  if (!gh_store_nip29_save_room_snapshot(store, intent->relay, intent->group, intent->pubkey,
+                                         updated, intent->title, NULL, error))
+    return FALSE;
+  intent->entry = gh_store_outbox_load(store, id, error);
+  return intent->entry && !g_cancellable_set_error_if_cancelled(intent->cancel, error);
+}
+
+static void
+room_intent_free(gpointer data)
+{
+  RoomIntent *intent = data;
+  g_clear_object(&intent->task);
+  g_object_unref(intent->cancel);
+  g_object_unref(intent->room);
+  g_free(intent->relay);
+  g_free(intent->group);
+  g_free(intent->pubkey);
+  g_free(intent->title);
+  g_free(intent->record);
+  g_free(intent->wire);
+  g_free(intent->op_id);
+  if (intent->entry)
+    gh_store_outbox_entry_free(intent->entry);
+  g_free(intent);
+}
+
+static void
+room_intent_done(gpointer data, const GError *error)
+{
+  RoomIntent *intent = data;
+  GhNip29Room *room = intent->room;
+  if (room->intent == intent->cancel)
+    g_clear_object(&room->intent);
+  g_autoptr(GhNip29Service) self = room->service ? g_object_ref(room->service) : NULL;
+  g_autoptr(GError) stale = NULL;
+  if (!self || self->generation != intent->generation || !self->outbox ||
+      (intent->managed_epoch ?
+        (!managed_relay(self, intent->relay, intent->generation, intent->managed_epoch) ||
+         (intent->wire &&
+          (intent->managed_join ? !room->buzz_join_id[0] : !room->buzz_access))) :
+        gh_nip29_service_is_managed(self, intent->relay)) ||
+      g_cancellable_is_cancelled(intent->cancel)) {
+    g_set_error_literal(&stale, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                        "The group request no longer belongs to the active account");
+    error = stale;
+  }
+
+  g_autoptr(GhNip29Op) op = NULL;
+  if (!error)
+    room->conversation_id = intent->room_id;
+  if (!error && intent->wire) {
+    gint64 id = intent->entry->id;
+    if (intent->state == GH_NIP29_JOIN_LEAVING) {
+      room->leave_op = id;
+      room->left_at = intent->at;
+    } else if (intent->state != GH_NIP29_JOIN_NONE) {
+      room->joined_at = intent->at;
+      if (intent->state == GH_NIP29_JOIN_CREATING)
+        room->create_op = id;
+      else {
+        room->join_op = id;
+        room->join_with_code = intent->invite;
+      }
+    } else if (intent->managed_join) {
+      room->join_op = id;
+    }
+    g_autoptr(GError) bad = NULL;
+    op = gh_nip29_outbox_track_committed(self->outbox, intent->entry, intent->relay,
+                                        intent->group, &bad);
+    if (op) {
+      intent->entry = NULL;
+      if (room->service) {
+        room_remember_operation(room, op, intent->wire);
+        if (intent->state == GH_NIP29_JOIN_REQUESTING)
+          gh_conversation_store_ensure_group(self->conversations, room->room_id, room->name);
+        /* New relay evidence can have completed a leave while storage worked. */
+        if (intent->state != GH_NIP29_JOIN_NONE && room->evidence_at == intent->evidence_at)
+          room_set_join(room, intent->state, 0, NULL);
+        else
+          room_save(room);
+      }
+    } else {
+      stale = g_steal_pointer(&bad);
+      error = stale;
+    }
+  }
+  if (error && room->service) {
+    gboolean cancelled = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    if (intent->managed_join)
+      room->buzz_join_id[0] = 0;
+    if (intent->new_room) {
+      project_room_removal(room); /* the transaction rolled back */
+      room->join = GH_NIP29_JOIN_NOT_SENT;
+    } else if (!cancelled && intent->state == GH_NIP29_JOIN_REQUESTING) {
+      room_set_join(room, GH_NIP29_JOIN_NOT_SENT, 0, NULL);
+    } else if (!cancelled) {
+      room_save(room); /* resume writes coalesced during the operation */
+    }
+    if (!cancelled)
+      g_message("Groundhog could not save a group request: %s", error->message);
+  }
+  room_notify(room, ROOM_PROP_JOIN_STATE);
+  if (room->adoption_waiting && self && intent->managed_epoch) {
+    room->adoption_waiting = FALSE;
+    if (managed_relay(self, intent->relay, intent->generation, intent->managed_epoch))
+      g_signal_emit(self, managed_room_prepared, 0, intent->relay, intent->group, !error);
+  }
+  if (intent->task) {
+    if (error)
+      g_task_return_error(intent->task, g_error_copy(error));
+    else
+      g_task_return_pointer(intent->task, g_steal_pointer(&op), g_object_unref);
+  }
+}
+
+static void
+queue_room_intent(GhNip29Room *room, GhNip29JoinState state, const gchar *wire,
+                  gint64 at, gboolean invite, gboolean new_room, GTask *task)
+{
+  GhNip29Service *self = room->service;
+  RoomIntent *intent = g_new0(RoomIntent, 1);
+  intent->room = g_object_ref(room);
+  intent->task = task ? g_object_ref(task) : NULL;
+  intent->cancel = g_cancellable_new();
+  intent->generation = self->generation;
+  if (room->buzz_managed) {
+    Relay *relay = g_hash_table_lookup(self->relays, room_relay(room));
+    intent->managed_epoch = relay ? relay->epoch : 0;
+    intent->managed_join = state == GH_NIP29_JOIN_NONE && room->buzz_join_id[0];
+  }
+  intent->evidence_at = room->evidence_at;
+  intent->relay = g_strdup(room_relay(room));
+  intent->group = g_strdup(room_group_id(room));
+  intent->pubkey = g_strdup(room->relay_pubkey);
+  intent->title = g_strdup(room->name);
+  intent->record = room_record(room);
+  intent->op_id = gh_store_new_op_id();
+  intent->wire = g_strdup(wire);
+  intent->state = state;
+  intent->at = at;
+  intent->room_id = room->conversation_id;
+  intent->invite = invite;
+  intent->new_room = new_room;
+  room_save_cancel(room);
+  room->intent = g_object_ref(intent->cancel);
+  room->intent_state = state == GH_NIP29_JOIN_NONE ? room->join : state;
+  gh_store_submit_metadata(self->store, persist_room_intent, room_intent_done, intent,
+                           room_intent_free);
+  room_notify(room, ROOM_PROP_JOIN_STATE);
+}
+
+static gboolean
+relay_at_room_limit(Relay *relay)
+{
+  g_autoptr(GPtrArray) rooms = relay_rooms(relay);
+  guint n = rooms->len;
+  for (guint i = 0; i < relay->service->rooms->len; i++) {
+    GhNip29Room *room = g_ptr_array_index(relay->service->rooms, i);
+    if (room->intent && !room_reads(room) && g_str_equal(room_relay(room), relay->url))
+      n++;
+  }
+  return n >= GH_NIP29_SERVICE_MAX_GROUPS_PER_RELAY;
+}
+
 GhNip29Room *
 gh_nip29_service_join(GhNip29Service *self, const gchar *relay_url, const gchar *group_id,
                       const gchar *reason, const gchar *invite_code, GError **error)
@@ -3579,22 +3817,34 @@ gh_nip29_service_join(GhNip29Service *self, const gchar *relay_url, const gchar 
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PENDING, "This group is being removed");
     return NULL;
   }
-  if (room && (room->join == GH_NIP29_JOIN_MEMBER || room->join == GH_NIP29_JOIN_REQUESTING ||
+  if (room && (room->intent || room->join == GH_NIP29_JOIN_MEMBER || room->join == GH_NIP29_JOIN_REQUESTING ||
                room->join == GH_NIP29_JOIN_PENDING))
     return g_object_ref(room);
   Relay *relay = g_hash_table_lookup(self->relays, gh_nip29_group_key_get_relay_url(key));
-  if (relay) {
-    g_autoptr(GPtrArray) rooms = relay_rooms(relay);
-    if (rooms->len >= GH_NIP29_SERVICE_MAX_GROUPS_PER_RELAY) {
-      g_set_error(error, G_IO_ERROR, G_IO_ERROR_TOO_MANY_OPEN_FILES,
-                  "Groundhog follows at most %d groups on one relay",
-                  GH_NIP29_SERVICE_MAX_GROUPS_PER_RELAY);
-      return NULL;
-    }
+  if (relay && relay_at_room_limit(relay)) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_TOO_MANY_OPEN_FILES,
+                "Groundhog follows at most %d groups on one relay",
+                GH_NIP29_SERVICE_MAX_GROUPS_PER_RELAY);
+    return NULL;
   }
   gboolean created = room == NULL;
   if (created)
     room = room_new(self, key);
+  if (gh_store_has_worker(self->store)) {
+    GhNip29TemplateContext context;
+    room_context(room, &context);
+    g_autofree gchar *wire = gh_nip29_template_join_request(room->key, &context, reason,
+                                                            invite_code, error);
+    if (!wire) {
+      if (created)
+        project_room_removal(room);
+      return NULL;
+    }
+    g_object_ref(room);
+    queue_room_intent(room, GH_NIP29_JOIN_REQUESTING, wire, context.created_at,
+                      invite_code && *invite_code, created, NULL);
+    return room;
+  }
   /* The group and its conversation are stored before anything is sent. */
   g_autofree gchar *record = room_record(room);
   gint64 conversation_id = 0;
@@ -3681,16 +3931,14 @@ gh_nip29_service_create_group(GhNip29Service *self, const gchar *relay_url,
     return NULL;
   }
   Relay *relay = g_hash_table_lookup(self->relays, gh_nip29_group_key_get_relay_url(key));
-  if (relay) {
-    g_autoptr(GPtrArray) rooms = relay_rooms(relay);
-    if (rooms->len >= GH_NIP29_SERVICE_MAX_GROUPS_PER_RELAY) {
-      g_set_error(error, G_IO_ERROR, G_IO_ERROR_TOO_MANY_OPEN_FILES,
-                  "Groundhog follows at most %d groups on one relay",
-                  GH_NIP29_SERVICE_MAX_GROUPS_PER_RELAY);
-      return NULL;
-    }
+  if (relay && relay_at_room_limit(relay)) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_TOO_MANY_OPEN_FILES,
+                "Groundhog follows at most %d groups on one relay",
+                GH_NIP29_SERVICE_MAX_GROUPS_PER_RELAY);
+    return NULL;
   }
-  GhNip29Room *room = room_create_stored(self, key, error);
+  gboolean worker = gh_store_has_worker(self->store);
+  GhNip29Room *room = worker ? room_new(self, key) : room_create_stored(self, key, error);
   if (!room)
     return NULL;
   if (metadata) {
@@ -3716,6 +3964,16 @@ gh_nip29_service_create_group(GhNip29Service *self, const gchar *relay_url,
   room_context(room, &context);
   room->joined_at = context.created_at;
   g_autofree gchar *request = gh_nip29_template_create_group(room->key, &context, NULL, error);
+  if (worker) {
+    if (!request) {
+      project_room_removal(room);
+      return NULL;
+    }
+    g_object_ref(room);
+    queue_room_intent(room, GH_NIP29_JOIN_CREATING, request, context.created_at,
+                      FALSE, TRUE, NULL);
+    return room;
+  }
   g_autoptr(GhNip29Op) op = request ? room_enqueue(room, request, error) : NULL;
   if (!op) {
     room->join = GH_NIP29_JOIN_NONE;
@@ -3764,6 +4022,61 @@ gh_nip29_service_leave(GhNip29Service *self, GhNip29Room *room, const gchar *rea
   room_set_join(room, GH_NIP29_JOIN_LEAVING, 0, NULL);
   apply_leave_result(room, op);
   return op;
+}
+
+void
+gh_nip29_service_leave_async(GhNip29Service *self, GhNip29Room *room, const gchar *reason,
+                             GAsyncReadyCallback callback, gpointer data)
+{
+  g_return_if_fail(GH_IS_NIP29_SERVICE(self));
+  g_autoptr(GTask) task = g_task_new(self, NULL, callback, data);
+  g_task_set_source_tag(task, gh_nip29_service_leave_async);
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *wire = NULL;
+  if (!check_room(self, room, &error))
+    goto fail;
+  if (room->intent || room->removing || !join_subscribed(room->join) ||
+      room->join == GH_NIP29_JOIN_LEAVING || room->join == GH_NIP29_JOIN_CREATING) {
+    g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                        "The account cannot leave this group now");
+    goto fail;
+  }
+  if (!gh_store_has_worker(self->store)) {
+    GhNip29Op *op = gh_nip29_service_leave(self, room, reason, &error);
+    if (!op)
+      goto fail;
+    g_task_return_pointer(task, op, g_object_unref);
+    return;
+  }
+  if (room->buzz_managed) {
+    Relay *relay = g_hash_table_lookup(self->relays, room_relay(room));
+    if (!room->buzz_access || !relay ||
+        !managed_relay(self, room_relay(room), self->generation, relay->epoch)) {
+      g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                          "Workspace access changed");
+      goto fail;
+    }
+  }
+  GhNip29TemplateContext context;
+  room_context(room, &context);
+  wire = gh_nip29_template_leave_request(room->key, &context, reason, &error);
+  if (wire) {
+    queue_room_intent(room, GH_NIP29_JOIN_LEAVING, wire, context.created_at,
+                      FALSE, FALSE, task);
+    return;
+  }
+  g_task_return_error(task, g_steal_pointer(&error));
+  return;
+fail:
+  g_task_return_error(task, g_steal_pointer(&error));
+}
+
+GhNip29Op *
+gh_nip29_service_leave_finish(GhNip29Service *self, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, self) &&
+                        g_async_result_is_tagged(result, gh_nip29_service_leave_async), NULL);
+  return g_task_propagate_pointer(G_TASK(result), error);
 }
 
 static gboolean
@@ -5428,7 +5741,7 @@ can_forget_room(GhNip29Service *self, GhNip29Room *room, GError **error)
                         "Leave the group before forgetting it");
     return FALSE;
   }
-  if (room->removing) {
+  if (room->removing || room->intent) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PENDING, "This group is being removed");
     return FALSE;
   }
@@ -5488,6 +5801,8 @@ managed_hide(GhNip29Service *self, GhNip29Room *room)
 {
   room->buzz_managed = TRUE;
   room->buzz_join_id[0] = 0;
+  if (room->intent)
+    g_cancellable_cancel(room->intent);
   gboolean had_access = room->buzz_access;
   if (had_access)
     room->admission_generation++;
@@ -5705,7 +6020,21 @@ gh_nip29_service_adopt_managed(GhNip29Service *self, const gchar *url, guint64 g
       gh_nip29_group_admit_at(verified, list, now_unix(self)) != GH_NIP29_ADMISSION_ACCEPTED ||
       gh_nip29_group_lookup_member(verified, self->account) != GH_NIP29_MEMBERSHIP_LISTED)
     goto unverified;
-  GhNip29Room *room = managed_room(self, key, error);
+  GhNip29Room *room = g_hash_table_lookup(self->by_key, key);
+  if (gh_store_has_worker(self->store) && (!room || room->conversation_id <= 0)) {
+    gboolean created = !room;
+    if (!room)
+      room = room_new(self, key);
+    g_object_ref(room);
+    /* Don't grant access or put it in a REQ until the room row is durable.
+     * The Workspace rechecks its current snapshots at completion. */
+    room->adoption_waiting = TRUE;
+    if (!room->intent)
+      queue_room_intent(room, GH_NIP29_JOIN_NONE, NULL, 0, FALSE, created, NULL);
+    return room;
+  }
+  if (!room)
+    room = managed_room(self, key, error);
   if (!room)
     return NULL;
   gboolean first = !room->buzz_access;
@@ -5756,9 +6085,10 @@ gh_nip29_service_suspend_managed_room(GhNip29Service *self, const gchar *url, co
   gh_nip29_outbox_access_changed(self->outbox, url);
 }
 
-GhNip29Op *
-gh_nip29_service_join_managed(GhNip29Service *self, const gchar *url, guint64 generation,
-                              guint64 epoch, const gchar *metadata, GError **error)
+static GhNip29Room *
+prepare_managed_join(GhNip29Service *self, const gchar *url, guint64 generation, guint64 epoch,
+                     const gchar *metadata, gboolean worker, gchar **out_wire,
+                     gboolean *created, gint64 *at, GError **error)
 {
   Relay *relay = managed_relay(self, url, generation, epoch);
   g_autoptr(NostrEvent) meta = nostr_event_new();
@@ -5779,28 +6109,87 @@ gh_nip29_service_join_managed(GhNip29Service *self, const gchar *url, guint64 ge
                         "This Workspace channel cannot be joined here");
     return NULL;
   }
-  GhNip29Room *room = managed_room(self, key, error);
+  GhNip29Room *room = g_hash_table_lookup(self->by_key, key);
+  *created = room == NULL;
+  if (!room)
+    room = worker ? room_new(self, key) : managed_room(self, key, error);
   if (!room)
     return NULL;
-  if (room->buzz_access || room->buzz_join_id[0]) {
+  if (room->intent || room->buzz_access || room->buzz_join_id[0]) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PENDING, "This channel is joined or pending");
     return NULL;
   }
   GhNip29TemplateContext context;
   room_context(room, &context);
   g_autofree gchar *request = gh_nip29_template_join_request(key, &context, NULL, NULL, error);
-  if (!request)
-    return NULL;
   g_autoptr(NostrEvent) event = nostr_event_new();
-  if (nostr_event_deserialize_unsigned(event, request, NULL) != NOSTR_EVENT_VALIDATION_OK ||
-      nostr_event_compute_id(event, room->buzz_join_id) != NOSTR_EVENT_VALIDATION_OK)
+  if (!request ||
+      nostr_event_deserialize_unsigned(event, request, NULL) != NOSTR_EVENT_VALIDATION_OK ||
+      nostr_event_compute_id(event, room->buzz_join_id) != NOSTR_EVENT_VALIDATION_OK) {
+    if (worker && *created)
+      project_room_removal(room);
+    if (error && !*error)
+      g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid join request");
     return NULL;
-  GhNip29Op *op = room_enqueue(room, request, error);
+  }
+  *out_wire = g_steal_pointer(&request);
+  *at = context.created_at;
+  return room;
+}
+
+GhNip29Op *
+gh_nip29_service_join_managed(GhNip29Service *self, const gchar *url, guint64 generation,
+                              guint64 epoch, const gchar *metadata, GError **error)
+{
+  g_autofree gchar *wire = NULL;
+  gboolean created;
+  gint64 at;
+  GhNip29Room *room = prepare_managed_join(self, url, generation, epoch, metadata,
+                                         FALSE, &wire, &created, &at, error);
+  if (!room)
+    return NULL;
+  GhNip29Op *op = room_enqueue(room, wire, error);
   if (!op)
     room->buzz_join_id[0] = 0;
   if (op)
     room->join_op = gh_nip29_op_get_outbox_id(op);
   return op;
+}
+
+void
+gh_nip29_service_join_managed_async(GhNip29Service *self, const gchar *url, guint64 generation,
+                                    guint64 epoch, const gchar *metadata,
+                                    GAsyncReadyCallback callback, gpointer data)
+{
+  g_autoptr(GTask) task = g_task_new(self, NULL, callback, data);
+  g_task_set_source_tag(task, gh_nip29_service_join_managed_async);
+  g_autoptr(GError) error = NULL;
+  if (!gh_store_has_worker(self->store)) {
+    GhNip29Op *op = gh_nip29_service_join_managed(self, url, generation, epoch, metadata, &error);
+    if (op)
+      g_task_return_pointer(task, op, g_object_unref);
+    else
+      g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  g_autofree gchar *wire = NULL;
+  gboolean created;
+  gint64 at;
+  GhNip29Room *room = prepare_managed_join(self, url, generation, epoch, metadata,
+                                         TRUE, &wire, &created, &at, &error);
+  if (!room) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  queue_room_intent(room, GH_NIP29_JOIN_NONE, wire, at, FALSE, created, task);
+}
+
+GhNip29Op *
+gh_nip29_service_join_managed_finish(GhNip29Service *self, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, self) &&
+                      g_async_result_is_tagged(result, gh_nip29_service_join_managed_async), NULL);
+  return g_task_propagate_pointer(G_TASK(result), error);
 }
 
 gint64 gh_nip29_room_get_store_id(GhNip29Room *room) { return room->conversation_id; }
@@ -5852,7 +6241,7 @@ GhNip29JoinState
 gh_nip29_room_get_join_state(GhNip29Room *self)
 {
   g_return_val_if_fail(GH_IS_NIP29_ROOM(self), GH_NIP29_JOIN_NONE);
-  return self->join;
+  return self->intent ? self->intent_state : self->join;
 }
 
 GhNip29ReadState
@@ -5917,6 +6306,8 @@ gh_nip29_room_dup_request_op(GhNip29Room *self)
   g_return_val_if_fail(GH_IS_NIP29_ROOM(self), NULL);
   gint64 id = self->join == GH_NIP29_JOIN_CREATING || (self->create_op && !self->join_op)
                 ? self->create_op : self->join_op;
+  if (self->intent)
+    return NULL;
   if (!self->service || !self->service->outbox || id <= 0)
     return NULL;
   return gh_nip29_outbox_lookup(self->service->outbox, id);
@@ -5955,7 +6346,7 @@ gh_nip29_room_get_property(GObject *object, guint prop_id, GValue *value, GParam
     g_value_set_string(value, self->name);
     break;
   case ROOM_PROP_JOIN_STATE:
-    g_value_set_enum(value, self->join);
+    g_value_set_enum(value, gh_nip29_room_get_join_state(self));
     break;
   case ROOM_PROP_READ_STATE:
     g_value_set_enum(value, self->read);
@@ -5993,6 +6384,7 @@ static void
 gh_nip29_room_finalize(GObject *object)
 {
   GhNip29Room *self = GH_NIP29_ROOM(object);
+  g_clear_object(&self->intent);
   g_assert(self->save_idle == 0);
   g_clear_object(&self->save_cancel);
   gh_nip29_group_key_free(self->key);
@@ -6112,7 +6504,10 @@ gh_nip29_service_dispose(GObject *object)
       g_cancellable_cancel(room->buzz_edit_lookup);
       g_clear_object(&room->buzz_edit_lookup);
     }
-    room_save_flush(room); /* the store is still open (see the header) */
+    if (room->intent)
+      g_cancellable_cancel(room->intent);
+    else
+      room_save_flush(room); /* the store is still open (see the header) */
     room->service = NULL;
   }
   if (self->outbox) {
@@ -6156,6 +6551,9 @@ gh_nip29_service_class_init(GhNip29ServiceClass *klass)
 {
   GObjectClass *object_class = G_OBJECT_CLASS(klass);
   managed_membership_changed = g_signal_new("managed-membership-changed", G_TYPE_FROM_CLASS(klass),
+    G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 3,
+    G_TYPE_STRING, G_TYPE_STRING, G_TYPE_BOOLEAN);
+  managed_room_prepared = g_signal_new("managed-room-prepared", G_TYPE_FROM_CLASS(klass),
     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 3,
     G_TYPE_STRING, G_TYPE_STRING, G_TYPE_BOOLEAN);
   managed_live_message = g_signal_new("managed-live-message", G_TYPE_FROM_CLASS(klass),
