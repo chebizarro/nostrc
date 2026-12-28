@@ -234,7 +234,6 @@ void gh_store_close(GhStore *store);
 void gh_store_debug_guard_gtk_thread(GhStore *store);
 typedef enum {
   GH_STORE_GTK_ACCOUNT_LIFECYCLE = 1, /* connection retirement after consumers detach */
-  GH_STORE_GTK_HISTORY_PAGING,       /* pending history admission/paging */
 } GhStoreGtkPhase;
 typedef struct { GhStore *previous_store; GhStoreGtkPhase previous_phase; } GhStoreGtkAllowance;
 GhStoreGtkAllowance gh_store_gtk_allow(GhStore *store, GhStoreGtkPhase phase);

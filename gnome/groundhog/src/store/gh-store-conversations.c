@@ -1196,7 +1196,6 @@ restore_room(GhStoreConversations *self, GhConversationStore *model, gint64 conv
              const gchar *room_id, GhConversation *conversation, guint limit,
              gboolean reset, guint *out_listed, GError **error)
 {
-  g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_HISTORY_PAGING);
   const gchar *floor = NULL;
   gint64 floor_at = 0;
   *out_listed = 0;

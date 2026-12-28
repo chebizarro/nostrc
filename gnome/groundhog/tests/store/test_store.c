@@ -2280,7 +2280,8 @@ test_gtk_thread_guard(gconstpointer data)
     gh_store_debug_guard_gtk_thread(store);
     gint64 cursor = 0;
     {
-      g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(store, GH_STORE_GTK_HISTORY_PAGING);
+      /* Exercise the allowance machinery independently of startup/retirement. */
+      g_auto(GhStoreGtkAllowance) retirement = gh_store_gtk_allow(store, GH_STORE_GTK_ACCOUNT_LIFECYCLE);
       g_assert_true(gh_store_get_cursor(store, "history", "", &cursor, &error));
       g_assert_no_error(error);
     }

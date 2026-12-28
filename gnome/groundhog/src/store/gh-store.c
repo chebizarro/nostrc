@@ -115,7 +115,6 @@ static GPrivate gtk_allowed_store = G_PRIVATE_INIT(NULL);
  * allowances as their production call sites move to the worker. */
 static const gchar *const gtk_phase_name[] = {
   [GH_STORE_GTK_ACCOUNT_LIFECYCLE] = "account-lifecycle",
-  [GH_STORE_GTK_HISTORY_PAGING] = "history-admission/paging",
 };
 
 static gboolean
