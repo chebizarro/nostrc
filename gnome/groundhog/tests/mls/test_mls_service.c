@@ -1278,6 +1278,8 @@ test_retained_commit_retries_held(void)
   g_autofree gchar *room = NULL;
   trio_two_admins(&w, &ga, &gb, &gc, &room);
 
+  enable_mls_receive_probe(&w.apps[CAROL]);
+
   w.g.withhold_new = TRUE;
   rename_group(alice, ga, "Alice's");
   g_autofree gchar *alice_rename = g_strdup(last_stored_445(&w.g)->id);
@@ -1783,6 +1785,8 @@ test_losing_removal_reactivates(void)
   spin_until(epoch_is, &carol_epoch, "Carol in Alice's epoch");
   wait_live(gc);
 
+  enable_mls_receive_probe(carol);
+
   /* One epoch, neither seeing the other's: Bob removes Carol, Alice renames. */
   w.g.withhold_new = TRUE;
   const gchar *carol_only[] = { hex[CAROL], NULL };
@@ -1870,6 +1874,7 @@ test_contested_removal_stops_listening(void)
   GroupWait carol_epoch = { gc, (gint)gh_mls_group_get_epoch(ga) };
   spin_until(epoch_is, &carol_epoch, "Carol in Alice's epoch");
   wait_live(gc);
+  enable_mls_receive_probe(carol);
   send_text(alice, ga, "before removal");
   wait_message(carol, room, "before removal");
   g_assert_cmpint(social_scalar(carol, "SELECT count(*) FROM mls_messages"), >, 0);
@@ -4226,6 +4231,7 @@ test_refused_change_honest(void)
   g_autofree gchar *room = g_strdup(gh_mls_group_get_room_id(gb));
   g_settings_set_boolean(bob->settings, VERIFIED_ONLY, TRUE);
   g_settings_set_boolean(carol->settings, VERIFIED_ONLY, TRUE);
+  enable_mls_receive_probe(bob);
   guint64 epoch = gh_mls_group_get_epoch(gb);
 
   g_autofree gchar *stranger_kp = inject_legacy_key_package(&w, STRANGER);
@@ -4295,6 +4301,8 @@ test_forged_member_refused(void)
   g_autofree gchar *h = g_strdup(h_of(last_stored_445(&w.g)));
   guint64 epoch = gh_mls_group_get_epoch(gb);
   guint base = gh_mls_group_get_unreadable(gb);
+
+  enable_mls_receive_probe(bob);
 
   g_autofree gchar *forged = forge_add_with_bad_proof(alice, ga, CAROL, ALICE);
   wire_relay_inject(&w.g, forged);
@@ -4477,6 +4485,8 @@ test_routing_rotation(void)
   g_and_h(&w, &first, &second);
   send_text(alice, ga, "before the rotation");
   wait_text(bob, room, "before the rotation");
+
+  enable_mls_receive_probe(bob);
 
   guint8 to[32];
   randombytes_buf(to, sizeof to);
@@ -5848,7 +5858,7 @@ test_commit_before_proposal(gconstpointer data)
   wire_relay_release(&w.g, proposal_id);
   wait_members(gb, 2);
   g_assert_cmpuint(gh_mls_group_get_epoch(gb), ==, gh_mls_group_get_epoch(ga));
-  g_assert_cmpuint(gh_mls_group_get_unreadable(gb), ==, held - 1);   /* the Commit applied */
+  wait_unreadable(gb, (gint)held - 1);   /* the held pass finished after applying the Commit */
   if (GPOINTER_TO_INT(data)) {
     sqlite3_stmt *stmt = NULL;
     g_assert_cmpint(sqlite3_prepare_v2(gh_store_get_db(bob->store),
