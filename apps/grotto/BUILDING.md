@@ -123,7 +123,7 @@ Add the Flathub repository and install the GNOME SDK:
 
 ```bash
 flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-flatpak install flathub org.gnome.Platform//46 org.gnome.Sdk//46
+flatpak install flathub org.gnome.Platform//51 org.gnome.Sdk//51
 ```
 
 ### Building the Flatpak
@@ -141,6 +141,10 @@ flatpak-builder --force-clean build-dir org.nostr.Grotto.yaml
 ```
 
 ### Running the Flatpak
+
+The Flatpak is the client and approval UI only: the signer daemon
+(`org.nostr.Signer`) must be installed on the host from the native package
+(see [flatpak/README.md](flatpak/README.md)).
 
 Open in-app **Preferences** from the primary menu (**Ctrl+,**) or run
 `flatpak run org.nostr.Grotto --preferences`. Native builds use
