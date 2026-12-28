@@ -132,6 +132,19 @@ gboolean gh_store_nip29_attach(GhStoreNip29 *self, GhConversationStore *model,
                                guint page_size, GError **error);
 /* Lists up to limit (1 to 1000) older messages of an attached group room;
  * *out_loaded (nullable) is how many. Nothing older is success with 0. */
+typedef enum {
+  GH_STORE_NIP29_PAGE_OLDER,
+  GH_STORE_NIP29_PAGE_NEWER,
+  GH_STORE_NIP29_PAGE_LATEST,
+} GhStoreNip29PageDirection;
+
+typedef gboolean (*GhStoreNip29ValidatePage)(gpointer);
+/* The validation function is owner-context only. On success the boolean
+ * task also carries the number of loaded rows in its task data. */
+gboolean gh_store_nip29_try_page_worker(GhStoreNip29 *, GhConversation *, GhStoreNip29PageDirection,
+                                        guint limit, GCancellable *, GhStoreNip29ValidatePage,
+                                        gpointer validation_data, GAsyncReadyCallback, gpointer);
+
 gboolean gh_store_nip29_load_older(GhStoreNip29 *self, GhConversation *conversation, guint limit,
                                    guint *out_loaded, GError **error);
 gboolean gh_store_nip29_load_newer(GhStoreNip29 *self, GhConversation *conversation, guint limit,

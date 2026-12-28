@@ -2522,6 +2522,102 @@ test_lifecycle_worker(void)
   nip29_relay_clear(&relay);
 }
 
+typedef struct {
+  gboolean done;
+  gboolean ok;
+  guint loaded;
+  GError *error;
+} TimelineWait;
+
+static void
+timeline_loaded(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  TimelineWait *wait = data;
+  wait->ok = g_task_propagate_boolean(G_TASK(result), &wait->error);
+  wait->loaded = GPOINTER_TO_UINT(g_task_get_task_data(G_TASK(result)));
+  wait->done = TRUE;
+}
+
+static gboolean
+timeline_done(gpointer data)
+{
+  return ((TimelineWait *)data)->done;
+}
+
+static guint
+load_timeline(Fixture *f, GhConversation *conversation, GhStoreNip29PageDirection direction)
+{
+  TimelineWait wait = { 0 };
+  g_assert_true(gh_nip29_service_try_page_worker(f->service, conversation, direction, NULL,
+                                                 timeline_loaded, &wait));
+  g_assert_false(wait.done);
+  gh_test_spin_until(timeline_done, &wait);
+  g_assert_no_error(wait.error);
+  g_assert_true(wait.ok);
+  return wait.loaded;
+}
+
+static int
+deny_owner_timeline(void *data, int action, const char *table, const char *column,
+                    const char *db, const char *trigger)
+{
+  (void)data; (void)db; (void)trigger;
+  return action == SQLITE_READ && g_strcmp0(table, "messages") == 0 &&
+         g_strcmp0(column, "raw_json") == 0 ? SQLITE_DENY : SQLITE_OK;
+}
+
+static void
+test_timeline_worker(void)
+{
+  Fixture f;
+  fixture_up(&f);
+  Nip29Relay relay;
+  nip29_relay_init(&relay);
+  Nip29TestGroup *group = nip29_add_group(&relay, "page-worker", "Worker pages");
+  nip29_set_member(&relay, group, hex_bob, NULL);
+  gint64 at = nip29_past(&relay);
+  post_at(&relay, KEY_BOB, "page-worker", "first page", at);
+  post_at(&relay, KEY_BOB, "page-worker", "second page", at + 1);
+  g_autoptr(GhNip29Room) room = join(&f, &relay, "page-worker", NULL);
+  wait_join(room, GH_NIP29_JOIN_MEMBER);
+  wait_read(room, GH_NIP29_READ_LIVE);
+  wait_messages(f.model, gh_nip29_room_get_room_id(room), 2);
+  GhConversation *conversation = room_conversation(&f, room);
+  g_autoptr(GhMessage) first = g_list_model_get_item(G_LIST_MODEL(conversation), 0);
+  g_autoptr(GhMessage) second = g_list_model_get_item(G_LIST_MODEL(conversation), 1);
+  g_assert_nonnull(first);
+  g_assert_nonnull(second);
+  g_autoptr(GBytes) key = fixture_key();
+  g_assert_true(gh_store_enable_worker(f.store, key, NULL));
+
+  sqlite3 *db = gh_store_get_db(f.store);
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_timeline, NULL), ==, SQLITE_OK);
+  gh_conversation_window_clear(conversation);
+  g_assert_cmpuint(load_timeline(&f, conversation, GH_STORE_NIP29_PAGE_LATEST), ==, 2);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
+
+  gh_conversation_window_clear(conversation);
+  g_autoptr(GPtrArray) one = g_ptr_array_new();
+  g_ptr_array_add(one, first);
+  gh_conversation_window_add_newer(conversation, one, TRUE);
+  g_assert_cmpuint(load_timeline(&f, conversation, GH_STORE_NIP29_PAGE_NEWER), ==, 1);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
+
+  gh_conversation_window_clear(conversation);
+  one->pdata[0] = second;
+  GhConversationState tail = {
+    .accepted = TRUE, .has_older = TRUE, .floor_created_at = gh_message_get_created_at(second),
+    .floor_id = gh_message_get_rumor_id(second),
+  };
+  gh_conversation_restore(conversation, one, &tail);
+  g_assert_cmpuint(load_timeline(&f, conversation, GH_STORE_NIP29_PAGE_OLDER), ==, 1);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
+  g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
+  fixture_down(&f);
+  nip29_relay_clear(&relay);
+}
+
 static void
 test_leave_and_removed(void)
 {
@@ -3090,6 +3186,7 @@ main(int argc, char **argv)
                    test_backfill_paged_past_relay_cap);
   g_test_add_func("/groundhog/nip29-service/incomplete-backfill-holds-cursor",
                   test_incomplete_backfill_holds_cursor);
+  g_test_add_func("/groundhog/nip29-service/timeline-worker", test_timeline_worker);
   g_test_add_func("/groundhog/nip29-service/lifecycle-worker", test_lifecycle_worker);
   g_test_add_func("/groundhog/nip29-service/leave-and-removed", test_leave_and_removed);
   g_test_add_func("/groundhog/nip29-service/delete-messages", test_delete_messages);

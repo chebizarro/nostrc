@@ -166,6 +166,7 @@ typedef struct {
   GtkLabel *status;
   GtkListBox *list;
   GhNip29Op *post;
+  gboolean loading_local;
 } ForumPage;
 
 static ForumPage *page_of(GtkWidget *box) { return g_object_get_data(G_OBJECT(box), FORUM_DATA); }
@@ -294,7 +295,7 @@ refresh_page(GtkWidget *box)
   ForumPage *page = page_of(box);
   gtk_widget_set_visible(page->create, writable(page->room));
   gtk_widget_set_sensitive(page->older, gh_conversation_get_has_older(page->conversation) &&
-                            !gh_nip29_room_history_pending(page->room));
+                            !page->loading_local && !gh_nip29_room_history_pending(page->room));
   gtk_widget_set_sensitive(page->publish, writable(page->room) && !page->post &&
                             gtk_text_buffer_get_char_count(page->draft) > 0);
   if (!writable(page->room))
@@ -310,13 +311,34 @@ history_done(GhNip29Room *room, gboolean committed, GtkWidget *box)
 }
 
 static void
+older_loaded(GObject *source, GAsyncResult *result, gpointer data)
+{
+  GWeakRef *ref = data;
+  g_autoptr(GtkWidget) box = g_weak_ref_get(ref);
+  g_weak_ref_clear(ref);
+  g_free(ref);
+  gint loaded = gh_nip29_room_page_history_finish(GH_NIP29_ROOM(source), result, NULL);
+  if (!box)
+    return;
+  ForumPage *page = page_of(box);
+  page->loading_local = FALSE;
+  gtk_label_set_text(page->status, loaded < 0 ? _("Could not load older posts") :
+    gh_nip29_room_history_pending(page->room) ? _("Loading older posts…") : "");
+  refresh_page(box);
+}
+
+static void
 load_older(GtkWidget *box)
 {
   ForumPage *page = page_of(box);
-  guint loaded = 0;
-  gboolean ok = gh_nip29_room_page_history(page->room, page->conversation, FALSE, &loaded, NULL);
-  gtk_label_set_text(page->status, !ok ? _("Could not load older posts") :
-    gh_nip29_room_history_pending(page->room) ? _("Loading older posts…") : "");
+  if (page->loading_local || gh_nip29_room_history_pending(page->room))
+    return;
+  page->loading_local = TRUE;
+  GWeakRef *ref = g_new0(GWeakRef, 1);
+  g_weak_ref_init(ref, box);
+  gtk_label_set_text(page->status, _("Loading older posts…"));
+  gh_nip29_room_page_history_async(page->room, page->conversation, FALSE, NULL,
+                                   older_loaded, ref);
   refresh_page(box);
 }
 

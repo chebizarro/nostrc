@@ -23,7 +23,7 @@ typedef struct {
   gchar *thread_root;
   GHashTable *ancestors;
   guint jump_idle, pages;
-  gboolean closed, tried_lookup, lookup_pending;
+  gboolean closed, tried_lookup, lookup_pending, paging;
 } SearchPane;
 
 typedef struct {
@@ -58,6 +58,7 @@ pending_take_dialog(Pending *pending)
 static void
 stop(SearchPane *pane)
 {
+  pane->paging = FALSE;
   g_clear_handle_id(&pane->jump_idle, g_source_remove);
   if (pane->request)
     g_cancellable_cancel(pane->request);
@@ -414,12 +415,31 @@ lookup_or_unavailable(AdwDialog *dialog)
   return G_SOURCE_REMOVE;
 }
 
+static void
+jump_page_loaded(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(AdwDialog) dialog = pending_take_dialog(data);
+  gint loaded = gh_nip29_room_page_history_finish(GH_NIP29_ROOM(source), result, NULL);
+  if (!dialog)
+    return;
+  SearchPane *pane = pane_of(dialog);
+  pane->paging = FALSE;
+  if (loaded < 0)
+    jump_unavailable(pane);
+  else if (loaded)
+    queue_jump(dialog);
+  else if (!gh_nip29_room_history_pending(pane->room))
+    lookup_or_unavailable(dialog);
+}
+
 static gboolean
 jump_page(gpointer data)
 {
   AdwDialog *dialog = data;
   SearchPane *pane = pane_of(dialog);
   pane->jump_idle = 0;
+  if (pane->paging)
+    return G_SOURCE_REMOVE;
   g_autoptr(GhConversationView) view = g_weak_ref_get(&pane->view);
   if (!view || gh_conversation_view_get_conversation(view) != pane->conversation ||
       !gh_buzz_workspace_can_search(pane->workspace, pane->room))
@@ -452,13 +472,9 @@ jump_page(gpointer data)
   if (!newer && (!gh_conversation_get_has_older(pane->conversation) ||
       (first && gh_message_compare(pane->hit, first) >= 0)))
     return lookup_or_unavailable(dialog);
-  guint loaded = 0;
-  if (!gh_nip29_room_page_history(pane->room, pane->conversation, newer, &loaded, NULL))
-    return jump_unavailable(pane);
-  if (loaded)
-    queue_jump(dialog);
-  else if (!gh_nip29_room_history_pending(pane->room))
-    return lookup_or_unavailable(dialog);
+  pane->paging = TRUE;
+  gh_nip29_room_page_history_async(pane->room, pane->conversation, newer, pane->request,
+                                  jump_page_loaded, pending_new(dialog));
   return G_SOURCE_REMOVE;
 }
 

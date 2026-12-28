@@ -4,6 +4,7 @@
 #include "gh-conversation-store.h"
 #include "gh-nip29-group.h"
 #include "gh-nip29-outbox.h"
+#include "gh-store-nip29.h"
 #include "gh-relay-scope.h"
 
 G_BEGIN_DECLS
@@ -333,6 +334,9 @@ void gh_nip29_service_set_role_policy(GhNip29Service *self, const gchar *relay_u
 
 /* Lists up to limit (1 to 1000) older stored messages of a group room of the
  * model; see gh_store_nip29_load_older(). */
+gboolean gh_nip29_service_try_page_worker(GhNip29Service *, GhConversation *,
+                                           GhStoreNip29PageDirection, GCancellable *,
+                                           GAsyncReadyCallback, gpointer);
 gboolean gh_nip29_service_load_older(GhNip29Service *self, GhConversation *conversation, guint limit,
                                      guint *out_loaded, GError **error);
 gboolean gh_nip29_service_load_newer(GhNip29Service *self, GhConversation *conversation, guint limit,
@@ -389,6 +393,9 @@ gboolean gh_nip29_room_history_pending(GhNip29Room *room);
 /* Apply a separately fetched and verified ID lookup as explicit history. Do
  * not pass a hit from the search response itself. */
 gboolean gh_nip29_room_admit_history_lookup(GhNip29Room *room, GhMessage *message, GError **error);
+void gh_nip29_room_page_history_async(GhNip29Room *, GhConversation *, gboolean newer,
+                                       GCancellable *, GAsyncReadyCallback, gpointer);
+gint gh_nip29_room_page_history_finish(GhNip29Room *, GAsyncResult *, GError **);
 gboolean gh_nip29_room_page_history(GhNip29Room *room, GhConversation *conversation,
                                      gboolean newer, guint *loaded, GError **error);
 

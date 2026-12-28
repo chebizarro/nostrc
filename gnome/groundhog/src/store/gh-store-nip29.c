@@ -954,22 +954,21 @@ typedef struct {
  * NULL) or those before the listed room's floor, as gh-store-conversations.c
  * does for NIP-17 rooms. */
 static GhMessage *
-restore_message(GhStoreNip29 *self, const gchar *room_id, const gchar *relay_url, gint64 room, sqlite3_stmt *stmt,
+restore_message(GhStore *store, const gchar *pin, const gchar *relay_url, gint64 room,
+                sqlite3_stmt *stmt,
                 int json_column, int managed_column, int seq_column, int kind_column,
                 int body_column, GError **error)
 {
   const gchar *json = (const gchar *)sqlite3_column_text(stmt, json_column);
   gint kind = sqlite3_column_int(stmt, kind_column);
   gboolean buzz = sqlite3_column_int(stmt, managed_column) && !(kind >= 10 && kind <= 12);
-  const gchar *pin = buzz && self->workflow_pin_lookup
-    ? self->workflow_pin_lookup(room_id, self->workflow_pin_data) : NULL;
-  GhMessage *message = buzz ? gh_message_new_from_managed_buzz_event(self->account, relay_url,
+  GhMessage *message = buzz ? gh_message_new_from_managed_buzz_event(gh_store_get_account_pubkey(store), relay_url,
                                                                     json, pin, error)
-                           : gh_message_new_from_nip29_event(self->account, relay_url, json, error);
+                           : gh_message_new_from_nip29_event(gh_store_get_account_pubkey(store), relay_url, json, error);
   if (message && buzz) {
     if (sqlite3_column_type(stmt, body_column) == SQLITE_NULL)
       gh_message_set_buzz_edit_unavailable(message, TRUE);
-    else if (!gh_buzz_edit_restore(self->store, room, message, error))
+    else if (!gh_buzz_edit_restore(store, room, message, error))
       g_clear_object(&message);
   }
   if (message) {
@@ -985,30 +984,12 @@ restore_message(GhStoreNip29 *self, const gchar *room_id, const gchar *relay_url
   "JOIN buzz_workspaces w USING(relay_url) WHERE g.conversation_id=?1) "
 
 static gboolean
-restore_room(GhStoreNip29 *self, GhConversationStore *model, gint64 conversation_id,
-             const gchar *room_id, GhConversation *conversation, guint limit,
-             gboolean reset, guint *out_listed, GError **error)
+read_older_rows(GhStore *store, gint64 conversation_id, const gchar *room_id,
+                const gchar *relay_url, const gchar *pin, Place *cursor, gboolean latest,
+                guint limit, GPtrArray *messages, gboolean *out_more, GError **error)
 {
-  GhStore *store = self->store;
-  const gint64 now = gh_clock_get_unix(gh_store_get_clock(store));
-  g_autofree gchar *relay_url = NULL;
-  Place cursor = { 0 };
-  GhStoreReadState read = { 0 };
-  g_autofree gchar *title = NULL;
-  gint64 pinned_rank = 0;
-  g_autoptr(GPtrArray) messages = g_ptr_array_new_with_free_func(g_object_unref);
-  sqlite3_stmt *stmt = NULL;
-  *out_listed = 0;
-  if (!gh_message_nip29_room_split(room_id, &relay_url, NULL))
-    return TRUE; /* not a room this build can list */
-  if (conversation) {
-    const gchar *floor_id = NULL;
-    if (!gh_conversation_get_floor(conversation, &cursor.created_at, &floor_id))
-      return TRUE; /* nothing older */
-    cursor.has = TRUE;
-    cursor.id = g_strdup(floor_id);
-  }
-  stmt = prepare(store,
+  gint64 now = gh_clock_get_unix(gh_store_get_clock(store));
+  sqlite3_stmt *stmt = prepare(store,
     "SELECT created_at, backend_msg_id, raw_json, expires_at, seq, kind, " MANAGED_ROOM_SQL
     ", body FROM messages "
     "WHERE conversation_id = ?1 AND social_hidden = 0 AND (?2 = 0 OR created_at < ?3 OR "
@@ -1020,9 +1001,9 @@ restore_room(GhStoreNip29 *self, GhConversationStore *model, gint64 conversation
   do {
     sqlite3_reset(stmt);
     BIND(sqlite3_bind_int64(stmt, 1, conversation_id));
-    BIND(sqlite3_bind_int(stmt, 2, cursor.has));
-    BIND(sqlite3_bind_int64(stmt, 3, cursor.created_at));
-    BIND(bind_text(stmt, 4, cursor.has ? cursor.id : ""));
+    BIND(sqlite3_bind_int(stmt, 2, cursor->has));
+    BIND(sqlite3_bind_int64(stmt, 3, cursor->created_at));
+    BIND(bind_text(stmt, 4, cursor->has ? cursor->id : ""));
     BIND(sqlite3_bind_int64(stmt, 5, (gint64)limit + 1));
     guint rows = 0;
     more = FALSE;
@@ -1036,82 +1017,141 @@ restore_room(GhStoreNip29 *self, GhConversationStore *model, gint64 conversation
         more = TRUE;
         break;
       }
-      cursor.has = TRUE;
-      cursor.created_at = sqlite3_column_int64(stmt, 0);
-      g_free(cursor.id);
-      cursor.id = column_text(stmt, 1);
+      cursor->has = TRUE;
+      cursor->created_at = sqlite3_column_int64(stmt, 0);
+      g_free(cursor->id);
+      cursor->id = column_text(stmt, 1);
       gint64 expires_at = sqlite3_column_int64(stmt, 3);
       if (expires_at > 0 && expires_at <= now)
         continue;
       g_autoptr(GError) bad = NULL;
-      GhMessage *message = restore_message(self, room_id, relay_url, conversation_id, stmt, 2, 6, 4, 5, 7, &bad);
+      GhMessage *message = restore_message(store, pin, relay_url, conversation_id, stmt, 2, 6, 4, 5, 7, &bad);
       if (!message || g_strcmp0(gh_message_get_room_id(message), room_id) != 0) {
         g_warning("Groundhog skipped a stored group message that failed verification: %s",
                   bad ? bad->message : "it belongs to another group");
         g_clear_object(&message);
         continue;
       }
+      gh_message_set_expires_at(message, expires_at);
       g_ptr_array_add(messages, message);
     }
-  } while (!conversation && messages->len == 0 && more);
+  } while (latest && messages->len == 0 && more);
   g_clear_pointer(&stmt, sqlite3_finalize);
-  if (!conversation && messages->len == 0) {
-    GhConversation *existing = gh_conversation_store_lookup(model, room_id);
-    if (existing)
-      gh_conversation_window_clear(existing);
-    else
-      gh_conversation_store_ensure_group(model, room_id, NULL);
-  }
+  *out_more = more;
+  return TRUE;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
 
-  stmt = prepare(store,
-    "SELECT title, pinned_rank FROM conversations WHERE id = ?1", error);
+typedef struct {
+  GhStoreReadState read;
+  gchar *title;
+  gint64 pinned_rank;
+} GroupState;
+
+static void
+group_state_clear(GroupState *state)
+{
+  g_free(state->title);
+  gh_store_read_state_clear(&state->read);
+}
+
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(GroupState, group_state_clear)
+
+static gboolean
+read_group_state(GhStore *store, gint64 conversation_id, GroupState *state, GError **error)
+{
+  sqlite3_stmt *stmt = prepare(store, "SELECT title, pinned_rank FROM conversations WHERE id = ?1",
+                               error);
   if (!stmt)
-    goto fail;
+    return FALSE;
   BIND(sqlite3_bind_int64(stmt, 1, conversation_id));
   gboolean has_row = FALSE;
   if (!step_row(store, stmt, &has_row, "Reading a group room", error))
     goto fail;
   if (has_row) {
-    title = column_text(stmt, 0);
-    pinned_rank = sqlite3_column_type(stmt, 1) == SQLITE_NULL
-                    ? 0 : MAX(sqlite3_column_int64(stmt, 1), 1);
+    state->title = column_text(stmt, 0);
+    state->pinned_rank = sqlite3_column_type(stmt, 1) == SQLITE_NULL
+                           ? 0 : MAX(sqlite3_column_int64(stmt, 1), 1);
   }
-  g_clear_pointer(&stmt, sqlite3_finalize);
-  if (!gh_store_read_state_load(store, conversation_id, &read, error))
-    goto fail;
+  sqlite3_finalize(stmt);
+  return gh_store_read_state_load(store, conversation_id, &state->read, error);
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
+static void
+project_room(GhConversationStore *model, const gchar *room_id, GPtrArray *messages,
+             const GroupState *stored, const Place *floor, gboolean more, gboolean replace)
+{
+  const GhStoreReadState *read = &stored->read;
   GhConversationState state = {
     .accepted = TRUE,
-    .has_marker = read.has_marker,
-    .marker_created_at = read.marker_created_at,
-    .marker_id = read.marker_id,
-    .subject = title,
-    .unread = (guint)CLAMP(read.unread, 0, (gint64)G_MAXUINT),
-    .has_older = more && cursor.has,
-    .floor_created_at = cursor.created_at,
-    .floor_id = cursor.id,
-    .read_seq = (guint64)MAX(read.read_seq, 0),
-    .has_reply = read.has_reply,
-    .reply_created_at = read.reply_created_at,
-    .reply_id = read.reply_id,
-    .pinned_rank = pinned_rank,
+    .has_marker = read->has_marker,
+    .marker_created_at = read->marker_created_at,
+    .marker_id = read->marker_id,
+    .subject = stored->title,
+    .unread = (guint)CLAMP(read->unread, 0, (gint64)G_MAXUINT),
+    .has_older = more && floor->has,
+    .floor_created_at = floor->created_at,
+    .floor_id = floor->id,
+    .read_seq = (guint64)MAX(read->read_seq, 0),
+    .has_reply = read->has_reply,
+    .reply_created_at = read->reply_created_at,
+    .reply_id = read->reply_id,
+    .pinned_rank = stored->pinned_rank,
   };
-  if (reset) {
+  if (replace) {
     GhConversation *existing = gh_conversation_store_lookup(model, room_id);
     if (existing)
       gh_conversation_window_clear(existing);
+    else if (!messages->len)
+      gh_conversation_store_ensure_group(model, room_id, NULL);
   }
   GhConversation *listed = gh_conversation_store_restore(model, room_id, messages, &state);
   if (listed)
     gh_conversation_window_enable(listed);
-  *out_listed = messages->len;
+}
+
+static const gchar *
+workflow_pin(GhStoreNip29 *self, const gchar *room_id)
+{
+  return self->workflow_pin_lookup ? self->workflow_pin_lookup(room_id, self->workflow_pin_data) : NULL;
+}
+
+static gboolean
+restore_room(GhStoreNip29 *self, GhConversationStore *model, gint64 conversation_id,
+             const gchar *room_id, GhConversation *conversation, guint limit,
+             gboolean reset, guint *out_listed, GError **error)
+{
+  g_autofree gchar *relay = NULL;
+  *out_listed = 0;
+  if (!gh_message_nip29_room_split(room_id, &relay, NULL))
+    return TRUE;
+  Place cursor = { 0 };
+  if (conversation) {
+    const gchar *floor_id = NULL;
+    if (!gh_conversation_get_floor(conversation, &cursor.created_at, &floor_id))
+      return TRUE;
+    cursor.has = TRUE;
+    cursor.id = g_strdup(floor_id);
+  }
+  g_autoptr(GPtrArray) messages = g_ptr_array_new_with_free_func(g_object_unref);
+  gboolean more = FALSE;
+  g_auto(GroupState) stored = { 0 };
+  gboolean ok = read_older_rows(self->store, conversation_id, room_id, relay,
+                   workflow_pin(self, room_id), &cursor, !conversation,
+                   limit, messages, &more, error) &&
+                read_group_state(self->store, conversation_id, &stored, error);
+  if (ok) {
+    project_room(model, room_id, messages, &stored, &cursor, more,
+                 reset || (!conversation && messages->len == 0));
+    *out_listed = messages->len;
+  }
   g_free(cursor.id);
-  gh_store_read_state_clear(&read);
-  return TRUE;
-fail:
-  sqlite3_finalize(stmt);
-  g_free(cursor.id);
-  gh_store_read_state_clear(&read);
-  return FALSE;
+  return ok;
 }
 
 gboolean
@@ -1197,6 +1237,55 @@ gh_store_nip29_load_older(GhStoreNip29 *self, GhConversation *conversation, guin
   return TRUE;
 }
 
+static gboolean
+read_newer_rows(GhStore *store, gint64 id, const gchar *room_id, const gchar *relay_url,
+                const gchar *pin, gint64 at, const gchar *edge_id,
+                guint limit, GPtrArray *messages, gboolean *out_more, GError **error)
+{
+  sqlite3_stmt *stmt = prepare(store,
+    "SELECT raw_json, expires_at, seq, kind, " MANAGED_ROOM_SQL
+    ", body FROM messages WHERE conversation_id = ?1 AND social_hidden = 0 "
+    "AND (created_at > ?2 OR (created_at = ?2 AND backend_msg_id > ?3)) "
+    "ORDER BY created_at ASC, backend_msg_id ASC", error);
+  if (!stmt)
+    return FALSE;
+  BIND(sqlite3_bind_int64(stmt, 1, id));
+  BIND(sqlite3_bind_int64(stmt, 2, at));
+  BIND(bind_text(stmt, 3, edge_id));
+  gboolean more = FALSE;
+  gint64 now = gh_clock_get_unix(gh_store_get_clock(store));
+  while (TRUE) {
+    gboolean has_row = FALSE;
+    if (!step_row(store, stmt, &has_row, "Reading newer group messages", error))
+      goto fail;
+    if (!has_row)
+      break;
+    if (messages->len == limit) {
+      more = TRUE;
+      break;
+    }
+    gint64 expires_at = sqlite3_column_int64(stmt, 1);
+    if (expires_at > 0 && expires_at <= now)
+      continue;
+    g_autoptr(GError) bad = NULL;
+    GhMessage *message = restore_message(store, pin, relay_url, id, stmt, 0, 4, 2, 3, 5, &bad);
+    if (!message || g_strcmp0(gh_message_get_room_id(message), room_id) != 0) {
+      g_warning("Groundhog skipped a stored group message that failed verification: %s",
+                bad ? bad->message : "it belongs to another group");
+      g_clear_object(&message);
+      continue;
+    }
+    gh_message_set_expires_at(message, expires_at);
+    g_ptr_array_add(messages, message);
+  }
+  sqlite3_finalize(stmt);
+  *out_more = more;
+  return TRUE;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
 gboolean
 gh_store_nip29_load_newer(GhStoreNip29 *self, GhConversation *conversation, guint limit,
                           guint *out_loaded, GError **error)
@@ -1225,51 +1314,15 @@ gh_store_nip29_load_newer(GhStoreNip29 *self, GhConversation *conversation, guin
   g_autofree gchar *relay_url = NULL;
   if (!gh_message_nip29_room_split(room_id, &relay_url, NULL))
     return invalid(error, "Invalid group room");
-  GhStore *store = self->store;
   g_autoptr(GPtrArray) messages = g_ptr_array_new_with_free_func(g_object_unref);
-  sqlite3_stmt *stmt = prepare(store,
-    "SELECT raw_json, expires_at, seq, kind, " MANAGED_ROOM_SQL
-    ", body FROM messages WHERE conversation_id = ?1 AND social_hidden = 0 "
-    "AND (created_at > ?2 OR (created_at = ?2 AND backend_msg_id > ?3)) "
-    "ORDER BY created_at ASC, backend_msg_id ASC", error);
-  if (!stmt)
-    return FALSE;
-  BIND(sqlite3_bind_int64(stmt, 1, id));
-  BIND(sqlite3_bind_int64(stmt, 2, at));
-  BIND(bind_text(stmt, 3, edge_id));
   gboolean more = FALSE;
-  gint64 now = gh_clock_get_unix(gh_store_get_clock(self->store));
-  while (TRUE) {
-    gboolean has_row = FALSE;
-    if (!step_row(self->store, stmt, &has_row, "Reading newer group messages", error))
-      goto fail;
-    if (!has_row)
-      break;
-    if (messages->len == limit) {
-      more = TRUE;
-      break;
-    }
-    gint64 expires_at = sqlite3_column_int64(stmt, 1);
-    if (expires_at > 0 && expires_at <= now)
-      continue;
-    g_autoptr(GError) bad = NULL;
-    GhMessage *message = restore_message(self, room_id, relay_url, id, stmt, 0, 4, 2, 3, 5, &bad);
-    if (!message || g_strcmp0(gh_message_get_room_id(message), room_id) != 0) {
-      g_warning("Groundhog skipped a stored group message that failed verification: %s",
-                bad ? bad->message : "it belongs to another group");
-      g_clear_object(&message);
-      continue;
-    }
-    g_ptr_array_add(messages, message);
-  }
-  sqlite3_finalize(stmt);
+  if (!read_newer_rows(self->store, id, room_id, relay_url, workflow_pin(self, room_id),
+                       at, edge_id, limit, messages, &more, error))
+    return FALSE;
   gh_conversation_window_add_newer(conversation, messages, more);
   if (out_loaded)
     *out_loaded = messages->len;
   return TRUE;
-fail:
-  sqlite3_finalize(stmt);
-  return FALSE;
 }
 
 gboolean
@@ -1302,6 +1355,178 @@ gh_store_nip29_restore_managed(GhStoreNip29 *self, GhConversationStore *model,
   guint listed = 0;
   return check_open(self, error) &&
     restore_room(self, model, id, room_id, NULL, GH_STORE_NIP29_PAGE_SIZE, TRUE, &listed, error);
+}
+
+typedef struct {
+  GTask *task;
+  GhConversation *conversation;
+  GhStoreNip29PageDirection direction;
+  gchar *room_id, *relay, *pin, *floor_id, *edge_id;
+  GhStoreNip29ValidatePage validate;
+  gpointer validation_data;
+  gint64 floor_at, edge_at, pinned_rank;
+  guint64 read_seq;
+  guint unread, count, limit;
+  Place cursor;
+  GPtrArray *messages;
+  GroupState state;
+  gboolean more;
+} RoomPage;
+
+static gboolean
+read_page(GhStore *store, gpointer data, GError **error)
+{
+  RoomPage *page = data;
+  if (g_cancellable_set_error_if_cancelled(g_task_get_cancellable(page->task), error))
+    return FALSE;
+  gint64 id = 0;
+  gboolean found = FALSE;
+  if (!lookup_room(store, page->room_id, &found, &id, error))
+    return FALSE;
+  if (!found) {
+    g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_NOT_FOUND, "No such group");
+    return FALSE;
+  }
+  page->messages = g_ptr_array_new_with_free_func(g_object_unref);
+  if (page->direction == GH_STORE_NIP29_PAGE_NEWER)
+    return read_newer_rows(store, id, page->room_id, page->relay, page->pin, page->edge_at, page->edge_id,
+                           page->limit, page->messages, &page->more, error);
+  gboolean latest = page->direction == GH_STORE_NIP29_PAGE_LATEST;
+  if (!latest)
+    page->cursor = (Place){ TRUE, page->floor_at, g_strdup(page->floor_id) };
+  return read_older_rows(store, id, page->room_id, page->relay, page->pin,
+                         &page->cursor, latest, page->limit,
+                         page->messages, &page->more, error) &&
+         (!latest || read_group_state(store, id, &page->state, error));
+}
+
+static void
+page_done(gpointer data, const GError *error)
+{
+  RoomPage *page = data;
+  if (g_task_return_error_if_cancelled(page->task))
+    return;
+  if (error) {
+    g_task_return_error(page->task, g_error_copy(error));
+    return;
+  }
+  GhStoreNip29 *self = g_task_get_source_object(page->task);
+  g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
+  gint64 floor_at = 0, edge_at = 0;
+  const gchar *floor_id = NULL, *edge_id = NULL;
+  gh_conversation_get_floor(page->conversation, &floor_at, &floor_id);
+  gh_conversation_get_newer_cursor(page->conversation, &edge_at, &edge_id);
+  if (!self->store || !model || g_strcmp0(gh_conversation_store_get_account(model), self->account) ||
+      gh_conversation_store_lookup(model, page->room_id) != page->conversation ||
+      (page->validate && !page->validate(page->validation_data)) ||
+      g_strcmp0(page->pin, workflow_pin(self, page->room_id)) ||
+      (page->direction != GH_STORE_NIP29_PAGE_NEWER &&
+       (floor_at != page->floor_at || g_strcmp0(floor_id, page->floor_id))) ||
+      (page->direction != GH_STORE_NIP29_PAGE_OLDER &&
+       (edge_at != page->edge_at || g_strcmp0(edge_id, page->edge_id))) ||
+      (page->direction == GH_STORE_NIP29_PAGE_LATEST &&
+       (page->read_seq != gh_conversation_get_read_seq(page->conversation) ||
+        page->unread != gh_conversation_get_unread_count(page->conversation) ||
+        page->pinned_rank != gh_conversation_get_pinned_rank(page->conversation) ||
+        page->count != g_list_model_get_n_items(G_LIST_MODEL(page->conversation))))) {
+    g_task_return_new_error(page->task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                            "The group window changed before history arrived");
+    return;
+  }
+  const gint64 now = gh_clock_get_unix(gh_store_get_clock(self->store));
+  for (guint i = 0; i < page->messages->len;) {
+    GhMessage *message = g_ptr_array_index(page->messages, i);
+    GhMessageDisposition disposition;
+    if (!gh_conversation_store_classify(model, message, &disposition, NULL) ||
+        disposition != GH_MESSAGE_INCLUDE ||
+        (gh_message_get_expires_at(message) > 0 && gh_message_get_expires_at(message) <= now))
+      g_ptr_array_remove_index(page->messages, i);
+    else
+      i++;
+  }
+  switch (page->direction) {
+  case GH_STORE_NIP29_PAGE_OLDER:
+    gh_conversation_window_add_older(page->conversation, page->messages,
+      page->more && page->cursor.has, page->cursor.created_at, page->cursor.id);
+    break;
+  case GH_STORE_NIP29_PAGE_NEWER:
+    gh_conversation_window_add_newer(page->conversation, page->messages, page->more);
+    break;
+  case GH_STORE_NIP29_PAGE_LATEST:
+    project_room(model, page->room_id, page->messages, &page->state, &page->cursor,
+                 page->more, TRUE);
+    break;
+  }
+  g_task_set_task_data(page->task, GUINT_TO_POINTER(page->messages->len), NULL);
+  g_task_return_boolean(page->task, TRUE);
+}
+
+static void
+page_free(gpointer data)
+{
+  RoomPage *page = data;
+  g_object_unref(page->task);
+  g_object_unref(page->conversation);
+  g_free(page->room_id);
+  g_free(page->relay);
+  g_free(page->pin);
+  g_free(page->floor_id);
+  g_free(page->edge_id);
+  g_free(page->cursor.id);
+  group_state_clear(&page->state);
+  g_clear_pointer(&page->messages, g_ptr_array_unref);
+  g_free(page);
+}
+
+gboolean
+gh_store_nip29_try_page_worker(GhStoreNip29 *self, GhConversation *conversation,
+                             GhStoreNip29PageDirection direction, guint limit,
+                             GCancellable *cancel, GhStoreNip29ValidatePage validate,
+                             gpointer validation_data, GAsyncReadyCallback callback, gpointer data)
+{
+  g_return_val_if_fail(GH_IS_STORE_NIP29(self) && GH_IS_CONVERSATION(conversation), FALSE);
+  if (!gh_store_has_worker(self->store))
+    return FALSE;
+  g_autoptr(GTask) task = g_task_new(self, cancel, callback, data);
+  g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
+  const gchar *room_id = gh_conversation_get_room_id(conversation);
+  g_autofree gchar *relay = NULL;
+  if (!limit || limit > MAX_PAGE || !model ||
+      gh_conversation_store_lookup(model, room_id) != conversation ||
+      !gh_message_nip29_room_split(room_id, &relay, NULL)) {
+    g_task_return_new_error(task, GH_STORE_ERROR, GH_STORE_ERROR_INVALID,
+                            "Invalid group history scope");
+    return TRUE;
+  }
+  gint64 floor_at = 0, edge_at = 0;
+  const gchar *floor_id = NULL, *edge_id = NULL;
+  gboolean has_floor = gh_conversation_get_floor(conversation, &floor_at, &floor_id);
+  gboolean has_edge = gh_conversation_get_newer_cursor(conversation, &edge_at, &edge_id);
+  if ((direction == GH_STORE_NIP29_PAGE_OLDER && !has_floor) ||
+      (direction == GH_STORE_NIP29_PAGE_NEWER && !has_edge)) {
+    g_task_return_boolean(task, TRUE);
+    return TRUE;
+  }
+  RoomPage *page = g_new0(RoomPage, 1);
+  page->task = g_steal_pointer(&task);
+  page->conversation = g_object_ref(conversation);
+  page->direction = direction;
+  page->room_id = g_strdup(room_id);
+  page->relay = g_steal_pointer(&relay);
+  page->pin = g_strdup(workflow_pin(self, room_id));
+  page->validate = validate;
+  page->validation_data = validation_data;
+  page->floor_id = g_strdup(floor_id);
+  page->floor_at = floor_at;
+  page->edge_id = g_strdup(edge_id);
+  page->edge_at = edge_at;
+  page->pinned_rank = gh_conversation_get_pinned_rank(conversation);
+  page->read_seq = gh_conversation_get_read_seq(conversation);
+  page->unread = gh_conversation_get_unread_count(conversation);
+  page->count = g_list_model_get_n_items(G_LIST_MODEL(conversation));
+  page->limit = direction == GH_STORE_NIP29_PAGE_LATEST ? GH_CONVERSATION_WINDOW_OPEN : limit;
+  gh_store_submit_read(self->store, read_page, page_done, page, page_free);
+  return TRUE;
 }
 
 /* ---- Object ---------------------------------------------------------------------- */

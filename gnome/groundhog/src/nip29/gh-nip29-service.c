@@ -5641,16 +5641,9 @@ recover_loaded_projection(GhNip29Service *self, GhConversation *conversation)
   }
 }
 
-gboolean
-gh_nip29_service_load_older(GhNip29Service *self, GhConversation *conversation, guint limit,
-                            guint *out_loaded, GError **error)
+static gboolean
+after_older_page(GhNip29Service *self, GhConversation *conversation, guint loaded, GError **error)
 {
-  g_return_val_if_fail(GH_IS_NIP29_SERVICE(self), FALSE);
-  guint loaded = 0;
-  if (!gh_store_nip29_load_older(self->rooms_store, conversation, limit, &loaded, error))
-    return FALSE;
-  if (out_loaded)
-    *out_loaded = loaded;
   if (loaded > 0)
     recover_loaded_projection(self, conversation);
   if (loaded > 0 || gh_conversation_get_floor(conversation, NULL, NULL))
@@ -5668,6 +5661,119 @@ gh_nip29_service_load_older(GhNip29Service *self, GhConversation *conversation, 
   }
   room->history_pages = 0;
   return history_start_page(room);
+}
+
+gboolean
+gh_nip29_service_load_older(GhNip29Service *self, GhConversation *conversation, guint limit,
+                            guint *out_loaded, GError **error)
+{
+  g_return_val_if_fail(GH_IS_NIP29_SERVICE(self), FALSE);
+  guint loaded = 0;
+  if (!gh_store_nip29_load_older(self->rooms_store, conversation, limit, &loaded, error))
+    return FALSE;
+  if (out_loaded)
+    *out_loaded = loaded;
+  return after_older_page(self, conversation, loaded, error);
+}
+
+typedef struct {
+  GTask *task;
+  GhNip29Room *room;
+  GhConversation *conversation;
+  GhStoreNip29PageDirection direction;
+  guint64 generation, admission_generation;
+  gboolean managed, forum, stream;
+} TimelinePage;
+
+static gboolean
+timeline_page_current(gpointer data)
+{
+  TimelinePage *page = data;
+  GhNip29Service *self = g_task_get_source_object(page->task);
+  GhNip29Room *room = page->room;
+  return room->service == self && self->store && self->generation == page->generation &&
+    !room->removing && room->admission_generation == page->admission_generation &&
+    room->buzz_managed == page->managed && (!page->managed || room->buzz_access) &&
+    room->buzz_forum == page->forum && room->buzz_stream == page->stream &&
+    gh_conversation_store_lookup(self->conversations, room->room_id) == page->conversation;
+}
+
+static void
+timeline_page_free(TimelinePage *page)
+{
+  g_object_unref(page->task);
+  g_object_unref(page->room);
+  g_object_unref(page->conversation);
+  g_free(page);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(TimelinePage, timeline_page_free)
+
+static void
+timeline_page_ready(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  g_autoptr(TimelinePage) page = data;
+  GhNip29Service *self = g_task_get_source_object(page->task);
+  if (g_task_return_error_if_cancelled(page->task))
+    return;
+  if (!timeline_page_current(page)) {
+    g_task_return_new_error(page->task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Group access changed");
+    return;
+  }
+  g_autoptr(GError) error = NULL;
+  if (!g_task_propagate_boolean(G_TASK(result), &error)) {
+    g_task_return_error(page->task, g_steal_pointer(&error));
+    return;
+  }
+  guint loaded = GPOINTER_TO_UINT(g_task_get_task_data(G_TASK(result)));
+  if (page->direction == GH_STORE_NIP29_PAGE_OLDER) {
+    if (!after_older_page(self, page->conversation, loaded, &error)) {
+      if (error)
+        g_task_return_error(page->task, g_steal_pointer(&error));
+      else
+        g_task_return_new_error(page->task, G_IO_ERROR, G_IO_ERROR_FAILED,
+                                "Could not request older group messages");
+      return;
+    }
+  } else {
+    recover_loaded_projection(self, page->conversation);
+  }
+  g_task_set_task_data(page->task, GUINT_TO_POINTER(loaded), NULL);
+  g_task_return_boolean(page->task, TRUE);
+}
+
+gboolean
+gh_nip29_service_try_page_worker(GhNip29Service *self, GhConversation *conversation,
+                                  GhStoreNip29PageDirection direction, GCancellable *cancel,
+                                  GAsyncReadyCallback callback, gpointer data)
+{
+  g_return_val_if_fail(GH_IS_NIP29_SERVICE(self) && GH_IS_CONVERSATION(conversation), FALSE);
+  if (!self->rooms_store || !gh_store_has_worker(self->store))
+    return FALSE;
+  g_autoptr(GTask) task = g_task_new(self, cancel, callback, data);
+  GhNip29Room *room = g_hash_table_lookup(self->by_room_id,
+                                         gh_conversation_get_room_id(conversation));
+  if (!room || room->removing || (room->buzz_managed && !room->buzz_access)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Group access changed");
+    return TRUE;
+  }
+  TimelinePage *page = g_new0(TimelinePage, 1);
+  page->task = g_steal_pointer(&task);
+  page->room = g_object_ref(room);
+  page->conversation = g_object_ref(conversation);
+  page->direction = direction;
+  page->generation = self->generation;
+  page->admission_generation = room->admission_generation;
+  page->managed = room->buzz_managed;
+  page->forum = room->buzz_forum;
+  page->stream = room->buzz_stream;
+  if (!gh_store_nip29_try_page_worker(self->rooms_store, conversation, direction,
+        GH_CONVERSATION_WINDOW_PAGE, cancel, timeline_page_current, page, timeline_page_ready, page)) {
+    timeline_page_free(page);
+    return FALSE;
+  }
+  return TRUE;
 }
 
 gboolean
@@ -5719,6 +5825,54 @@ gh_nip29_room_page_history(GhNip29Room *room, GhConversation *conversation,
                                             GH_CONVERSATION_WINDOW_PAGE, loaded, error) :
                  gh_nip29_service_load_older(room->service, conversation,
                                             GH_CONVERSATION_WINDOW_PAGE, loaded, error);
+}
+
+static void
+page_history_ready(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  g_autoptr(GTask) task = data;
+  g_autoptr(GError) error = NULL;
+  if (g_task_propagate_boolean(G_TASK(result), &error))
+    g_task_return_int(task, GPOINTER_TO_UINT(g_task_get_task_data(G_TASK(result))));
+  else
+    g_task_return_error(task, g_steal_pointer(&error));
+}
+
+void
+gh_nip29_room_page_history_async(GhNip29Room *room, GhConversation *conversation,
+                                 gboolean newer, GCancellable *cancel,
+                                 GAsyncReadyCallback callback, gpointer data)
+{
+  g_autoptr(GTask) task = g_task_new(room, cancel, callback, data);
+  g_task_set_source_tag(task, gh_nip29_room_page_history_async);
+  if (!room->service || !room->buzz_access ||
+      g_strcmp0(room->room_id, gh_conversation_get_room_id(conversation)) != 0) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Room access changed");
+    return;
+  }
+  if (gh_nip29_service_try_page_worker(room->service, conversation,
+        newer ? GH_STORE_NIP29_PAGE_NEWER : GH_STORE_NIP29_PAGE_OLDER,
+        cancel, page_history_ready, task)) {
+    g_steal_pointer(&task);
+    return;
+  }
+  g_autoptr(GError) error = NULL;
+  guint loaded = 0;
+  if (gh_nip29_room_page_history(room, conversation, newer, &loaded, &error))
+    g_task_return_int(task, loaded);
+  else if (error)
+    g_task_return_error(task, g_steal_pointer(&error));
+  else
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "Could not load group history");
+}
+
+gint
+gh_nip29_room_page_history_finish(GhNip29Room *room, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, room) &&
+                       g_async_result_is_tagged(result, gh_nip29_room_page_history_async), -1);
+  return (gint)g_task_propagate_int(G_TASK(result), error);
 }
 
 gboolean
