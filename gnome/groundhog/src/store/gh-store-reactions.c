@@ -393,10 +393,14 @@ delegate_remove_by_sender(gpointer data, const gchar *target_rumor_id,
   return TRUE;
 }
 
+static gboolean try_worker_reload(GhStoreReactions *, GhReactionStore *, const gchar *,
+                                  const gchar *, gboolean);
+
 static gboolean
 delegate_reload(gpointer data, GhReactionStore *model, GError **error)
 {
-  return gh_store_reactions_attach(data, model, error);
+  return try_worker_reload(data, model, NULL, NULL, TRUE) ||
+         gh_store_reactions_attach(data, model, error);
 }
 
 static const GhReactionDelegate store_delegate = {
@@ -407,19 +411,12 @@ static const GhReactionDelegate store_delegate = {
   .reload = delegate_reload,
 };
 
-gboolean
-gh_store_reactions_reconcile(GhStoreReactions *self, GhReactionStore *model,
-                             const gchar *room_id, const gchar *target_id, GError **error)
+static GPtrArray *
+read_pending_reactions(GhStore *store, const gchar *room_id, const gchar *target_id, GError **error)
 {
-  g_return_val_if_fail(GH_IS_STORE_REACTIONS(self), FALSE);
-  g_return_val_if_fail(GH_IS_REACTION_STORE(model), FALSE);
-  sqlite3 *db = self->closed ? NULL : gh_store_get_db(self->store);
-  if (!db) {
-    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CLOSED, "Reaction store closed");
-    return FALSE;
-  }
-  if (!gh_store_prune_deferred(self->store, error))
-    return FALSE;
+  sqlite3 *db = gh_store_get_db(store);
+  if (!gh_store_prune_deferred(store, error))
+    return NULL;
   sqlite3_stmt *stmt = NULL;
   int rc = sqlite3_prepare_v2(db,
     "SELECT p.target_msg_id, p.reaction_msg_id, p.sender_pubkey, p.emoji, "
@@ -429,7 +426,7 @@ gh_store_reactions_reconcile(GhStoreReactions *self, GhReactionStore *model,
     "WHERE (?1 IS NULL OR p.room_id = ?1) AND (?2 IS NULL OR p.target_msg_id = ?2) "
     "ORDER BY p.created_at, p.reaction_msg_id", -1, &stmt, NULL);
   if (!sql_error(db, rc, "prepare pending reconciliation", error))
-    return FALSE;
+    return NULL;
   sqlite3_bind_text(stmt, 1, room_id, -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 2, target_id, -1, SQLITE_TRANSIENT);
   g_autoptr(GPtrArray) ready = g_ptr_array_new_with_free_func(g_object_unref);
@@ -446,6 +443,24 @@ gh_store_reactions_reconcile(GhStoreReactions *self, GhReactionStore *model,
   }
   sqlite3_finalize(stmt);
   if (!sql_error(db, rc, "read pending reactions", error))
+    return NULL;
+  return g_steal_pointer(&ready);
+}
+
+gboolean
+gh_store_reactions_reconcile(GhStoreReactions *self, GhReactionStore *model,
+                             const gchar *room_id, const gchar *target_id, GError **error)
+{
+  g_return_val_if_fail(GH_IS_STORE_REACTIONS(self), FALSE);
+  g_return_val_if_fail(GH_IS_REACTION_STORE(model), FALSE);
+  if (self->closed) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CLOSED, "Reaction store closed");
+    return FALSE;
+  }
+  if (try_worker_reload(self, model, room_id, target_id, FALSE))
+    return TRUE;
+  g_autoptr(GPtrArray) ready = read_pending_reactions(self->store, room_id, target_id, error);
+  if (!ready)
     return FALSE;
   for (guint i = 0; i < ready->len; i++) {
     g_autoptr(GError) admit_error = NULL;
@@ -459,6 +474,151 @@ gh_store_reactions_reconcile(GhStoreReactions *self, GhReactionStore *model,
 }
 
 /* ---- Restore --------------------------------------------------------------- */
+
+static GPtrArray *
+read_saved_reactions(GhStore *store, const gchar *account, GError **error)
+{
+  sqlite3 *db = gh_store_get_db(store);
+  sqlite3_stmt *stmt = NULL;
+  int rc = sqlite3_prepare_v2(db,
+    "SELECT r.target_msg_id, r.reaction_msg_id, r.sender_pubkey, r.emoji, "
+    "r.created_at, r.room_id FROM reactions r "
+    "JOIN conversations c ON c.id = r.conversation_id "
+    "JOIN messages m ON m.conversation_id = c.id AND m.backend_msg_id = r.target_msg_id "
+    "WHERE " CONVERSATION_ROOM_SQL " = r.room_id AND m.social_hidden=0 "
+    "AND (r.sender_pubkey=?1 OR NOT EXISTS (SELECT 1 FROM social_mutes s "
+    "WHERE s.tag_name='p' AND s.value=r.sender_pubkey)) "
+    "ORDER BY r.created_at ASC, r.reaction_msg_id ASC",
+    -1, &stmt, NULL);
+  if (rc != SQLITE_OK) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "prepare: %s", sqlite3_errmsg(db));
+    return NULL;
+  }
+
+  g_autoptr(GPtrArray) rows = g_ptr_array_new_with_free_func(g_object_unref);
+  sqlite3_bind_text(stmt, 1, account, -1, SQLITE_STATIC);
+  while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    const gchar *target_msg_id = (const gchar *)sqlite3_column_text(stmt, 0);
+    const gchar *reaction_msg_id = (const gchar *)sqlite3_column_text(stmt, 1);
+    const gchar *sender_pubkey = (const gchar *)sqlite3_column_text(stmt, 2);
+    const gchar *emoji = (const gchar *)sqlite3_column_text(stmt, 3);
+    gint64 created_at = sqlite3_column_int64(stmt, 4);
+    const gchar *room_id = (const gchar *)sqlite3_column_text(stmt, 5);
+
+    if (!target_msg_id || !reaction_msg_id || !sender_pubkey || !emoji || !room_id)
+      continue;
+
+    GhReaction *reaction = gh_reaction_new(target_msg_id, reaction_msg_id, sender_pubkey,
+                                           emoji, created_at, room_id);
+    if (reaction)
+      g_ptr_array_add(rows, reaction);
+  }
+  sqlite3_finalize(stmt);
+  if (!sql_error(db, rc, "read stored reactions", error))
+    return NULL;
+  return g_steal_pointer(&rows);
+}
+
+typedef struct {
+  GhStoreReactions *adapter;
+  GhReactionStore *model;
+  gboolean restore;
+  gchar *room, *target;
+  GPtrArray *visible;
+} ReactionReload;
+
+static gboolean
+read_reaction_reload(GhStore *store, gpointer data, GError **error)
+{
+  ReactionReload *reload = data;
+  g_autoptr(GPtrArray) pending = read_pending_reactions(store, reload->room, reload->target, error);
+  if (!pending)
+    return FALSE;
+  reload->visible = g_ptr_array_new_with_free_func(g_object_unref);
+  for (guint i = 0; i < pending->len; i++) {
+    GhReaction *reaction = pending->pdata[i];
+    gboolean show = FALSE;
+    if (!gh_store_reactions_write_wrap(store, reaction, NULL, &show, error))
+      return FALSE;
+    if (show && !reload->restore)
+      g_ptr_array_add(reload->visible, g_object_ref(reaction));
+  }
+  if (reload->restore) {
+    g_ptr_array_unref(reload->visible);
+    reload->visible = read_saved_reactions(store, gh_store_get_account_pubkey(store), error);
+  }
+  return reload->visible != NULL;
+}
+
+static gboolean
+check_reaction_reload(GhStore *store, gpointer data, GError **error)
+{
+  ReactionReload *reload = data;
+  if (reload->restore) {
+    g_clear_pointer(&reload->visible, g_ptr_array_unref);
+    reload->visible = read_saved_reactions(store, gh_store_get_account_pubkey(store), error);
+    return reload->visible != NULL;
+  }
+  for (guint i = reload->visible->len; i > 0; i--) {
+    GhReaction *reaction = reload->visible->pdata[i - 1];
+    g_autoptr(GError) local = NULL;
+    if (!gh_store_reactions_publishable(store, reaction, &local)) {
+      if (local) {
+        g_propagate_error(error, g_steal_pointer(&local));
+        return FALSE;
+      }
+      g_ptr_array_remove_index(reload->visible, i - 1);
+    }
+  }
+  return TRUE;
+}
+
+static void
+reaction_reload_done(gpointer data, const GError *error)
+{
+  ReactionReload *reload = data;
+  if (reload->adapter->closed || !gh_reaction_store_is_bound_to(reload->model, reload->adapter))
+    return;
+  if (error) {
+    if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      g_warning("Could not reload reactions: %s", error->message);
+    return;
+  }
+  if (reload->restore)
+    gh_reaction_store_clear_projection(reload->model);
+  for (guint i = 0; i < reload->visible->len && !reload->adapter->closed &&
+       gh_reaction_store_is_bound_to(reload->model, reload->adapter); i++)
+    gh_reaction_store_publish_committed(reload->model, reload->visible->pdata[i]);
+}
+
+static void
+reaction_reload_free(gpointer data)
+{
+  ReactionReload *reload = data;
+  g_object_unref(reload->adapter);
+  g_object_unref(reload->model);
+  g_free(reload->room);
+  g_free(reload->target);
+  g_clear_pointer(&reload->visible, g_ptr_array_unref);
+  g_free(reload);
+}
+
+static gboolean
+try_worker_reload(GhStoreReactions *self, GhReactionStore *model, const gchar *room_id,
+                  const gchar *target, gboolean restore)
+{
+  if (self->closed || !gh_store_has_worker(self->store))
+    return FALSE;
+  ReactionReload *reload = g_new0(ReactionReload, 1);
+  reload->adapter = g_object_ref(self);
+  reload->model = g_object_ref(model);
+  reload->room = g_strdup(room_id);
+  reload->target = g_strdup(target);
+  reload->restore = restore;
+  gh_store_submit_checked(self->store, read_reaction_reload, check_reaction_reload,
+                           reaction_reload_done, reload, reaction_reload_free);
+  return TRUE;
+}
 
 gboolean
 gh_store_reactions_attach(GhStoreReactions *self, GhReactionStore *model, GError **error)
@@ -475,54 +635,11 @@ gh_store_reactions_attach(GhStoreReactions *self, GhReactionStore *model, GError
   gh_reaction_store_set_account(model, account, &store_delegate, self, NULL);
   gh_reaction_store_clear_projection(model);
 
-  /* Load stored reactions. */
-  sqlite3 *db = gh_store_get_db(self->store);
-  if (!db)
-    return TRUE;  /* no reactions to restore */
-
-  sqlite3_stmt *stmt = NULL;
-  int rc = sqlite3_prepare_v2(db,
-    "SELECT r.target_msg_id, r.reaction_msg_id, r.sender_pubkey, r.emoji, "
-    "r.created_at, r.room_id FROM reactions r "
-    "JOIN conversations c ON c.id = r.conversation_id "
-    "JOIN messages m ON m.conversation_id = c.id AND m.backend_msg_id = r.target_msg_id "
-    "WHERE " CONVERSATION_ROOM_SQL " = r.room_id AND m.social_hidden=0 "
-    "AND (r.sender_pubkey=?1 OR NOT EXISTS (SELECT 1 FROM social_mutes s "
-    "WHERE s.tag_name='p' AND s.value=r.sender_pubkey)) "
-    "ORDER BY r.created_at ASC, r.reaction_msg_id ASC",
-    -1, &stmt, NULL);
-  if (rc != SQLITE_OK) {
-    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "prepare: %s", sqlite3_errmsg(db));
+  g_autoptr(GPtrArray) rows = read_saved_reactions(self->store, account, error);
+  if (!rows)
     return FALSE;
-  }
-
-  /* W26 slice B review fix (F5): suspend the delegate so the restore loop
-   * does not issue redundant INSERT OR IGNORE statements for every stored
-   * reaction. The reactions are already persisted. */
-  gh_reaction_store_suspend_delegate(model);
-  sqlite3_bind_text(stmt, 1, account, -1, SQLITE_STATIC);
-
-  while (sqlite3_step(stmt) == SQLITE_ROW) {
-    const gchar *target_msg_id = (const gchar *)sqlite3_column_text(stmt, 0);
-    const gchar *reaction_msg_id = (const gchar *)sqlite3_column_text(stmt, 1);
-    const gchar *sender_pubkey = (const gchar *)sqlite3_column_text(stmt, 2);
-    const gchar *emoji = (const gchar *)sqlite3_column_text(stmt, 3);
-    gint64 created_at = sqlite3_column_int64(stmt, 4);
-    const gchar *room_id = (const gchar *)sqlite3_column_text(stmt, 5);
-
-    if (!target_msg_id || !reaction_msg_id || !sender_pubkey || !emoji || !room_id)
-      continue;
-
-    g_autoptr(GhReaction) reaction = gh_reaction_new(
-      target_msg_id, reaction_msg_id, sender_pubkey, emoji, created_at, room_id);
-    if (reaction) {
-      g_autoptr(GError) admit_error = NULL;
-      gh_reaction_store_admit(model, reaction, &admit_error);
-    }
-  }
-  sqlite3_finalize(stmt);
-
-  gh_reaction_store_resume_delegate(model);
+  for (guint i = 0; i < rows->len; i++)
+    gh_reaction_store_publish_committed(model, rows->pdata[i]);
   return gh_store_reactions_reconcile(self, model, NULL, NULL, error);
 }
 

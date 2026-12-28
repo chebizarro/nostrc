@@ -36,6 +36,8 @@ GhReactionStore *gh_reaction_store_new(void);
 void gh_reaction_store_set_policy(GhReactionStore *self, GhMessagePolicy *policy);
 /* Clears chips without deleting durable rows; live summary objects survive. */
 void gh_reaction_store_clear_projection(GhReactionStore *self);
+/* A worker completion may publish only to the delegate that submitted it. */
+gboolean gh_reaction_store_is_bound_to(GhReactionStore *, gpointer delegate_data);
 
 /* Binds to account_pubkey (lowercase hex) or to none (NULL). A different
  * account clears everything. The delegate persists reactions; NULL for

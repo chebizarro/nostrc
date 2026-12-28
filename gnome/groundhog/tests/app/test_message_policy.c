@@ -764,6 +764,79 @@ test_visibility_worker(Fixture *f, gconstpointer variant)
     g_free(check.ids[i]);
 }
 
+static int
+deny_owner_reactions(void *data, int action, const char *table, const char *column,
+                     const char *db, const char *trigger)
+{
+  (void)column; (void)db; (void)trigger;
+  if ((action == SQLITE_READ || action == SQLITE_INSERT || action == SQLITE_DELETE) &&
+      (!g_strcmp0(table, "reactions") || !g_strcmp0(table, "pending_reactions"))) {
+    ++*(guint *)data;
+    return SQLITE_DENY;
+  }
+  return SQLITE_OK;
+}
+
+static gboolean
+worker_barrier(GhStore *store, gpointer data, GError **error)
+{
+  (void)store; (void)data; (void)error;
+  return TRUE;
+}
+
+static void
+wait_reactions(Fixture *f)
+{
+  gboolean ready = FALSE;
+  gh_store_submit_read(f->store, worker_barrier, visibility_fixture_ready, &ready, NULL);
+  while (!ready)
+    g_main_context_iteration(NULL, TRUE);
+}
+
+static void
+test_worker_reaction_reconcile(Fixture *f, gconstpointer unused)
+{
+  (void)unused;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhMessage) initial = message(3, "room exists", 9000, NULL);
+  g_autoptr(GhMessage) target = message(3, "deferred reaction target", 9001, NULL);
+  g_assert_cmpint(gh_conversation_store_admit(f->model, initial, WRAP, &error), ==,
+                  GH_CONVERSATION_ADD_NEW);
+  g_autoptr(GhStoreReactions) adapter = gh_store_reactions_new(f->store);
+  g_autoptr(GhReactionStore) reactions = gh_reaction_store_new();
+  g_assert_true(gh_store_reactions_attach(adapter, reactions, &error));
+  gh_reaction_store_set_policy(reactions, f->policy);
+  const gchar *id = gh_message_get_rumor_id(target);
+  const gchar *room = gh_message_get_room_id(target);
+  g_autoptr(GhReaction) pending = gh_reaction_new(id,
+    "1111111111111111111111111111111111111111111111111111111111111111", BOB, "+", 9002, room);
+  g_assert_false(gh_reaction_store_admit(reactions, pending, &error));
+  g_assert_cmpint(scalar(f, "SELECT count(*) FROM pending_reactions"), ==, 1);
+  g_assert_cmpint(gh_conversation_store_admit(f->model, target, WRAP, &error), ==,
+                  GH_CONVERSATION_ADD_NEW);
+  g_assert_true(gh_store_enable_worker(f->store, f->key, &error));
+  g_assert_no_error(error);
+  GhReactionSummary *summary = gh_reaction_store_lookup(reactions, id);
+  sqlite3 *db = gh_store_get_db(f->store);
+  guint owner_sql = 0;
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_reactions, &owner_sql), ==, SQLITE_OK);
+
+  g_assert_true(gh_store_reactions_reconcile(adapter, reactions, room, id, &error));
+  g_assert_cmpuint(gh_reaction_summary_get_total_count(summary), ==, 0);
+  wait_reactions(f);
+  g_assert_cmpuint(gh_reaction_summary_get_total_count(summary), ==, 1);
+  policy(f, "p", BOB, TRUE);
+  wait_reactions(f);
+  g_assert_cmpuint(gh_reaction_summary_get_total_count(summary), ==, 0);
+  policy(f, NULL, NULL, TRUE);
+  wait_reactions(f);
+  g_assert_cmpuint(gh_reaction_summary_get_total_count(summary), ==, 1);
+  g_assert_cmpuint(owner_sql, ==, 0);
+  g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
+  gh_reaction_store_set_account(reactions, NULL, NULL, NULL, NULL);
+  gh_store_reactions_close(adapter);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -794,6 +867,8 @@ main(int argc, char **argv)
              test_visibility_worker, teardown);
   g_test_add("/groundhog/message-policy/visibility-worker-failed-backend", Fixture,
              GINT_TO_POINTER(2), setup, test_visibility_worker, teardown);
+  g_test_add("/groundhog/message-policy/reactions-worker", Fixture, GINT_TO_POINTER(1), setup,
+             test_worker_reaction_reconcile, teardown);
   g_test_add_func("/groundhog/message-policy/unloaded", test_unloaded);
   return g_test_run();
 }

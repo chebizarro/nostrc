@@ -137,6 +137,12 @@ gh_reaction_store_resume_delegate(GhReactionStore *self)
   self->suspended_data = NULL;
 }
 
+gboolean
+gh_reaction_store_is_bound_to(GhReactionStore *self, gpointer delegate_data)
+{
+  return self->delegate && self->delegate_data == delegate_data;
+}
+
 void
 gh_reaction_store_clear_projection(GhReactionStore *self)
 {
