@@ -927,6 +927,14 @@ key_package_replaced(gpointer data)
            GH_MLS_KEY_PACKAGE_PUBLISHED;
 }
 
+static void
+on_invite_accepted(GObject *source, GAsyncResult *result, gpointer data)
+{
+  OpWait *wait = data;
+  wait->result = gh_mls_service_accept_invite_finish(GH_MLS_SERVICE(source), result, &wait->error);
+  wait->done = TRUE;
+}
+
 /* `app` accepts its one invitation from `inviter` and reads the group. The
  * join's KeyPackage replacement (nostrc-0bdg) -- of the format the group
  * used (nostrc-lf62) -- is awaited too, so a later invitation is made with
@@ -940,10 +948,13 @@ join(App *app, guint inviter)
   gchar *kp_before[GH_MLS_KEY_PACKAGE_N_FORMATS];
   for (guint f = 0; f < GH_MLS_KEY_PACKAGE_N_FORMATS; f++)
     kp_before[f] = g_strdup(gh_mls_service_get_key_package_id_for_format(app->service, f));
-  g_autoptr(GError) error = NULL;
-  GhMlsGroup *group = gh_mls_service_accept_invite(app->service, wrapper, &error);
-  g_assert_no_error(error);
-  g_assert_nonnull(group);
+  OpWait accepted = { 0 };
+  gh_mls_service_accept_invite_async(app->service, wrapper, NULL, on_invite_accepted, &accepted);
+  spin_until(op_done, &accepted, "accepting the invitation");
+  g_assert_no_error(accepted.error);
+  g_assert_nonnull(accepted.result);
+  GhMlsGroup *group = accepted.result;
+  g_object_unref(group); /* the service retains a reference */
   app->invites = 0;
   wait_live(group);
   GhMlsKeyPackageFormat format = gh_mls_group_get_adopted(group)

@@ -1067,6 +1067,12 @@ GPtrArray *gh_mls_service_list_invites(GhMlsService *self, GError **error);
  * Transfer none. */
 GhMlsGroup *gh_mls_service_accept_invite(GhMlsService *self, const gchar *wrapper_id,
                                          GError **error);
+/* Worker-backed accept; finish returns a full group reference. */
+void gh_mls_service_accept_invite_async(GhMlsService *self, const gchar *wrapper_id,
+                                       GCancellable *cancellable, GAsyncReadyCallback callback,
+                                       gpointer user_data);
+GhMlsGroup *gh_mls_service_accept_invite_finish(GhMlsService *self, GAsyncResult *result,
+                                               GError **error);
 gboolean gh_mls_service_decline_invite(GhMlsService *self, const gchar *wrapper_id,
                                        GError **error);
 /* Invitations that could not be opened (GhMlsRefusedInvite), oldest first;

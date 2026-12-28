@@ -1,7 +1,8 @@
-# Grotto AppImage — experimental / deferred
+# Grotto in the Groundhog AppImage — experimental
 
-`nostrc-h3kh` (Groundhog AppImage bundling GUI, daemon and GStreamer) remains
-open and deferred. Launch-on-login is unsupported for this format.
+`nostrc-h3kh` (Groundhog AppImage bundling GUI, daemon and GStreamer) is
+built by the [Groundhog AppImage recipe](../../../../gnome/groundhog/packaging/appimage/README.md).
+Launch-on-login is unsupported for this format.
 The desktop file here is not the canonical native desktop asset.
 
 ## Approval-UI trust in a relocatable bundle

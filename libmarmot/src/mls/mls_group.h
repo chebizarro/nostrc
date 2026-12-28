@@ -240,6 +240,12 @@ typedef struct {
 
     /* ── Configuration ────────────────────────────────────────────────── */
     uint32_t max_forward_distance;      /**< Max forward ratchet for decryption */
+    /** Skipped generations kept per sender chain for late messages
+     *  (MlsSecretTree.out_of_order_window, capped there).  Not persisted:
+     *  a new or loaded group has MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS,
+     *  and libmarmot sets both fields from MarmotConfig whenever it loads a
+     *  group (nostrc-dxb9). */
+    uint32_t out_of_order_window;
 } MlsGroup;
 
 /* ──────────────────────────────────────────────────────────────────────────

@@ -48,6 +48,19 @@ typedef enum {
   GH_DM_INBOX_RELAY_FAILED         /* unreachable, or it refused the REQ */
 } GhDmInboxRelayState;
 
+/* Why a FAILED or AUTH_REQUIRED inbox relay no longer holds the checkpoint
+ * (nostrc-qp24.10.18; see "Since policy"). */
+typedef enum {
+  GH_DM_INBOX_EXCLUSION_NONE,          /* not excluded: waited for, or not failed */
+  GH_DM_INBOX_EXCLUSION_AUTH_DECLINED, /* sign-in required, and the user declined it
+                                        * for this account generation */
+  GH_DM_INBOX_EXCLUSION_REFUSED,       /* the relay closed the REQ for a reason that
+                                        * does not pass with time (blocked:,
+                                        * restricted:, invalid:, unsupported:, pow:) */
+  GH_DM_INBOX_EXCLUSION_SKIPPED        /* never dialled: the URL is refused here
+                                        * (invalid, insecure ws://, .onion without Tor) */
+} GhDmInboxExclusion;
+
 /* Since policy. NIP-59 wraps carry a created_at randomized up to two days
  * into the past, so a wrap published at time T can claim T - 2d. The inbox
  * keeps a per-account checkpoint C: a wall-clock time by which every wrap the
@@ -73,7 +86,17 @@ typedef enum {
  * answer is discarded. An INCOMPLETE relay holds the checkpoint for the
  * session, and its next EOSE (after a reconnect) pages it again. Only fully
  * paged relays let the checkpoint advance. Replayed wraps cost no signer
- * call: the seen-set skips them first. */
+ * call: the seen-set skips them first.
+ *
+ * Excluded relays (nostrc-qp24.10.18). A relay that refuses for good does not
+ * hold the checkpoint: one whose sign-in the user declined, one that closed
+ * the REQ with a non-retryable reason, and one whose URL is refused here (see
+ * GhDmInboxExclusion). Wraps only such a relay holds may be missed once the
+ * checkpoint moves past them. A transient failure (a connection error, no
+ * EOSE yet, "rate-limited:", "error:", any other or no reason, or a sign-in
+ * that failed without being declined) still holds it. An excluded relay
+ * rejoins when it next connects: its re-issued REQ holds the checkpoint again
+ * until EOSE. At least one relay must reach EOSE for the checkpoint to move. */
 #define GH_DM_INBOX_WRAP_SKEW        ((gint64)(2 * 24 + 1) * 3600)
 #define GH_DM_INBOX_INITIAL_BACKFILL ((gint64)30 * 24 * 3600)
 #define GH_DM_INBOX_REQ_LIMIT        1000
@@ -281,6 +304,9 @@ const gchar *const *gh_dm_inbox_get_relays(GhDmInbox *self);
  * next change) is the relay's own reason or an explanation, or NULL. */
 GhDmInboxRelayState gh_dm_inbox_get_relay_state(GhDmInbox *self, const gchar *url,
                                                 const gchar **detail);
+/* Whether that relay is excluded from the checkpoint, and why ("Since
+ * policy"); GH_DM_INBOX_EXCLUSION_NONE for a relay outside the session. */
+GhDmInboxExclusion gh_dm_inbox_get_relay_exclusion(GhDmInbox *self, const gchar *url);
 /* Whether the relay accepted account AUTH on the current live connection. */
 gboolean gh_dm_inbox_relay_is_authenticated(GhDmInbox *self, const gchar *url);
 /* The since of the current REQs; 0 without them. */

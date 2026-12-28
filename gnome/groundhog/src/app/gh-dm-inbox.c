@@ -40,6 +40,8 @@ typedef struct {
   gboolean answered;      /* sent EOSE or a backfill event */
   gchar *detail;          /* the relay's reason once FAILED */
   gboolean auth_required; /* FAILED with "auth-required:" */
+  guint exclusion;        /* FAILED for good: GH_DM_INBOX_EXCLUSION_REFUSED or
+                           * _SKIPPED (a declined sign-in is the policy's) */
   guint live_events;      /* distinct events the live REQ delivered */
   guint round_events;     /* its backfill events on the current connection */
   gint64 round_oldest;    /* their oldest created_at */
@@ -317,9 +319,41 @@ checkpoint_write(GhDmInbox *self, gboolean withdrawing)
   self->checkpoint_written = self->checkpoint;
 }
 
+/* A CLOSED reason that waiting will not change (NIP-01 machine-readable
+ * prefixes). "rate-limited:", "error:", "auth-required:" and any other or no
+ * reason may pass, so such a relay keeps holding the checkpoint. */
+static gboolean
+closed_is_final(const gchar *reason)
+{
+  static const gchar *const prefixes[] = {
+    "blocked:", "restricted:", "invalid:", "unsupported:", "pow:"
+  };
+  for (guint i = 0; reason && i < G_N_ELEMENTS(prefixes); i++)
+    if (g_str_has_prefix(reason, prefixes[i]))
+      return TRUE;
+  return FALSE;
+}
+
+/* Whether a failed relay refuses for good, so the checkpoint no longer waits
+ * for it (nostrc-qp24.10.18). A sign-in refusal counts only once the user has
+ * declined it; failing to sign in otherwise may pass. */
+static GhDmInboxExclusion
+endpoint_exclusion(GhDmInbox *self, const Endpoint *endpoint)
+{
+  if (endpoint->status != ENDPOINT_FAILED)
+    return GH_DM_INBOX_EXCLUSION_NONE;
+  if (endpoint->auth_required)
+    return self->policy &&
+           gh_auth_policy_get_account_state(self->policy, endpoint->url) ==
+             GH_AUTH_ACCOUNT_STATE_DECLINED
+      ? GH_DM_INBOX_EXCLUSION_AUTH_DECLINED : GH_DM_INBOX_EXCLUSION_NONE;
+  return endpoint->exclusion;
+}
+
 /* Advances the checkpoint only once everything any inbox relay holds has
  * been fetched and settled: every endpoint at EOSE and fully paged, nothing
- * queued or in flight, and no wrap deferred during this session. */
+ * queued or in flight, and no wrap deferred during this session. An excluded
+ * relay is not waited for; LIVE means at least one relay reached EOSE. */
 static void
 maybe_advance_checkpoint(GhDmInbox *self)
 {
@@ -331,6 +365,8 @@ maybe_advance_checkpoint(GhDmInbox *self)
   g_hash_table_iter_init(&iter, self->endpoints);
   while (g_hash_table_iter_next(&iter, NULL, &value)) {
     Endpoint *endpoint = value;
+    if (endpoint_exclusion(self, endpoint) != GH_DM_INBOX_EXCLUSION_NONE)
+      continue;
     if (endpoint->status != ENDPOINT_EOSE || endpoint->check_pending ||
         endpoint->backfill != BACKFILL_COMPLETE)
       return;
@@ -1032,12 +1068,14 @@ schedule_settle(Endpoint *endpoint)
 }
 
 static void
-set_failed(Endpoint *endpoint, const gchar *detail, gboolean auth_required)
+set_failed(Endpoint *endpoint, const gchar *detail, gboolean auth_required,
+           GhDmInboxExclusion exclusion)
 {
   endpoint->status = ENDPOINT_FAILED;
   g_free(endpoint->detail);
   endpoint->detail = g_strdup(detail);
   endpoint->auth_required = auth_required;
+  endpoint->exclusion = exclusion;
 }
 
 static void start_page(GhDmInbox *self, Endpoint *endpoint, gint64 until);
@@ -1237,15 +1275,20 @@ on_live_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
     end_eose(endpoint);
     /* A relay that already answered stays answered while it redials. */
     if (endpoint->status == ENDPOINT_PENDING)
-      set_failed(endpoint, update->detail, FALSE);
+      set_failed(endpoint, update->detail, FALSE,
+                 update->refused ? GH_DM_INBOX_EXCLUSION_SKIPPED : GH_DM_INBOX_EXCLUSION_NONE);
     break;
-  case GH_RELAY_NOTICE_CLOSED:
+  case GH_RELAY_NOTICE_CLOSED: {
     endpoint->authenticated = FALSE;
     end_eose(endpoint);
     /* With AUTH, the scope reports an "auth-required:" CLOSED only once
      * signing in was refused, failed, or the relay refused the retry. */
-    set_failed(endpoint, update->detail, gh_relay_auth_is_required(update->detail));
+    gboolean auth_required = gh_relay_auth_is_required(update->detail);
+    set_failed(endpoint, update->detail, auth_required,
+               !auth_required && closed_is_final(update->detail)
+                 ? GH_DM_INBOX_EXCLUSION_REFUSED : GH_DM_INBOX_EXCLUSION_NONE);
     break;
+  }
   case GH_RELAY_NOTICE_AUTH_REFUSED:
     endpoint->authenticated = FALSE;
     end_eose(endpoint);
@@ -1450,7 +1493,8 @@ start_live(GhDmInbox *self, Endpoint *endpoint)
   if (endpoint->live)
     gh_relay_scope_start(endpoint->live);
   else
-    set_failed(endpoint, "Could not open the inbox subscription", FALSE);
+    set_failed(endpoint, "Could not open the inbox subscription", FALSE,
+               GH_DM_INBOX_EXCLUSION_SKIPPED);
 }
 
 #ifdef GH_DM_INBOX_NIP11
@@ -1569,8 +1613,10 @@ wanted_urls(GhDmInbox *self)
 static void
 on_auth_changed(GhDmInbox *self, const gchar *url)
 {
+  /* A relay state (waiting for approval, declined); a decline may also
+   * release the checkpoint from that relay. */
   if (g_hash_table_contains(self->endpoints, url))
-    emit_changed(self); /* a relay state (waiting for approval, declined) */
+    refresh(self);
 }
 
 /* Saves the latest checkpoint through the grant, tears the session down and
@@ -1938,6 +1984,14 @@ gh_dm_inbox_relay_is_authenticated(GhDmInbox *self, const gchar *url)
   g_return_val_if_fail(GH_IS_DM_INBOX(self), FALSE);
   Endpoint *endpoint = url && current(self) ? g_hash_table_lookup(self->endpoints, url) : NULL;
   return endpoint && endpoint->authenticated;
+}
+
+GhDmInboxExclusion
+gh_dm_inbox_get_relay_exclusion(GhDmInbox *self, const gchar *url)
+{
+  g_return_val_if_fail(GH_IS_DM_INBOX(self), GH_DM_INBOX_EXCLUSION_NONE);
+  Endpoint *endpoint = url ? g_hash_table_lookup(self->endpoints, url) : NULL;
+  return endpoint ? endpoint_exclusion(self, endpoint) : GH_DM_INBOX_EXCLUSION_NONE;
 }
 
 GhDmInboxRelayState

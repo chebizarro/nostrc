@@ -1265,12 +1265,16 @@ MARMOT_API MarmotError marmot_get_group_left(Marmot *m, const MarmotGroupId *mls
  * removal that beats it replaces it.  The removal also becomes final once
  * MARMOT_REMOVAL_FINAL_AFTER distinct kind:445 events of the group arrived
  * that none of our epochs' secrets opens (W22 review B2); a Commit that
- * could still beat the removal opens and is never counted itself.  A
- * winning Commit that reaches us only after MARMOT_REMOVAL_FINAL_AFTER such
+ * could still beat the removal opens and is never counted itself, and
+ * neither is an event processed with MARMOT_PROCESS_RELAYS_UNSETTLED
+ * (marmot_process_message_ex(), since 0.14.1, nostrc-6njv).  A winning
+ * Commit that reaches us only after MARMOT_REMOVAL_FINAL_AFTER counted
  * events -- which may be the winner's own later messages, or junk anyone
  * can post with the group's h -- is refused: we then stay ended while the
- * group keeps our leaf (review B3; an application processing each relay's
- * stored answer oldest first narrows this).  Once final, the removed
+ * group keeps our leaf (review B3).  An application that processes each
+ * relay's stored answer oldest first and counts only once every group
+ * relay has answered narrows this to a winner published after that many
+ * events of the group were.  Once final, the removed
  * epoch's secrets are deleted.  A later Welcome into the same group
  * clears it.
  * Without a removal (never removed, or left), *out_removed is FALSE.
@@ -1655,8 +1659,10 @@ MARMOT_API MarmotError marmot_save_created_message(Marmot *m,
  *   as undecryptable (MARMOT_ERR_NIP44) again.  Offered again, a retained
  *   Commit is MARMOT_ERR_WRONG_EPOCH; the same Commit as one applied is
  *   MARMOT_RESULT_OWN_MESSAGE (e.g. our own, echoed).  When another branch
- *   becomes canonical, result->convergence says which Commits it superseded
- *   and which delivered messages it withdrew (see MarmotMessageResult); the
+ *   becomes canonical, result->convergence says which Commits it superseded,
+ *   which delivered messages it withdrew and which messages withdrawn
+ *   earlier it restored, their branch being canonical again (since 0.14.1,
+ *   nostrc-su0v; see MarmotMessageResult); the
  *   group's epoch may then go down -- offer held events again then too.  A
  *   Commit older than the retained epochs is MARMOT_ERR_WRONG_EPOCH.  The
  *   retained competing Commits are bounded (32, 4 per committer), the
@@ -1684,10 +1690,11 @@ MARMOT_API MarmotError marmot_save_created_message(Marmot *m,
  * is stored with the group state, so a generation decrypts once -- a message
  * re-published in a new envelope (another event id) fails with
  * MARMOT_ERR_MLS, in the current epoch and through the retained parent.  A
- * message's generation may be up to 32 below the newest one read from its
- * sender (it arrived late: its key was kept) or up to the group's
- * max_forward_distance (1000) above it; outside that window it fails with
- * MARMOT_ERR_MLS.  A message that fails to decrypt, or whose storage fails
+ * message's generation may be up to MarmotConfig.out_of_order_tolerance
+ * (at most 32) below the newest one read from its sender (it arrived late:
+ * its key was kept) or up to MarmotConfig.max_forward_distance (default
+ * 1000) above it; outside that window it fails with MARMOT_ERR_MLS (since
+ * 0.14.1 both come from the configuration, nostrc-dxb9).  A message that fails to decrypt, or whose storage fails
  * later in the operation, consumes nothing.
  *
  * Sender authentication (since 0.9.0, nostrc-we6g): an application message
@@ -1701,6 +1708,10 @@ MARMOT_API MarmotError marmot_save_created_message(Marmot *m,
  * delivered (the same NIP-01 id, in another envelope) is
  * MARMOT_RESULT_OWN_MESSAGE: a duplicate, not stored again.
  *
+ * The kind:445 pubkey is not checked against the members' account keys: a
+ * fresh ephemeral key is a sender rule (transports/nostr.md), and the
+ * sender is the MLS one (nostrc-q3tj).
+ *
  * MIP-03 messages require MLS PrivateMessage framing by default. The legacy
  * raw-JSON NIP-44 fallback is accepted only when
  * MarmotConfig.allow_legacy_raw_messages is enabled.
@@ -1710,6 +1721,42 @@ MARMOT_API MarmotError marmot_save_created_message(Marmot *m,
 MARMOT_API MarmotError marmot_process_message(Marmot *m,
                                     const char *group_event_json,
                                     MarmotMessageResult *result);
+
+/**
+ * MarmotProcessFlags:
+ * @MARMOT_PROCESS_RELAYS_UNSETTLED: not every relay of the group has
+ *   answered yet (its stored events, up to EOSE): an earlier event -- a
+ *   Commit that beats a removal of our leaf, say -- may still come from one
+ *   that has not.  Such an event never counts toward the finality of a
+ *   contested removal (marmot_get_group_removal()); it is refused as usual.
+ *
+ * Flags of marmot_process_message_ex() (since 0.14.1, nostrc-6njv).
+ */
+typedef enum {
+    MARMOT_PROCESS_RELAYS_UNSETTLED = 1u << 0,
+} MarmotProcessFlags;
+
+/**
+ * marmot_process_message_ex:
+ * @m: Marmot instance
+ * @group_event_json: a relay-delivered kind:445 event, as for
+ *   marmot_process_message()
+ * @flags: MarmotProcessFlags (0: marmot_process_message())
+ * @result: (out caller-allocates): as for marmot_process_message()
+ *
+ * marmot_process_message() with flags (since 0.14.1, nostrc-6njv).  Pass
+ * MARMOT_PROCESS_RELAYS_UNSETTLED while catching up, until every group
+ * relay has answered: a removed member then counts only events received
+ * after that toward the removal's finality, so a winning Commit held by a
+ * relay that answers late still re-activates it.
+ *
+ * Returns: as marmot_process_message(); MARMOT_ERR_INVALID_ARG for an
+ *   unknown flag
+ */
+MARMOT_API MarmotError marmot_process_message_ex(Marmot *m,
+                                       const char *group_event_json,
+                                       uint32_t flags,
+                                       MarmotMessageResult *result);
 
 /** Scheduling metadata, not sender authentication or message admission. */
 typedef struct {

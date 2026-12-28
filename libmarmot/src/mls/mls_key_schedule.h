@@ -105,13 +105,13 @@ MARMOT_TEST_API int mls_psk_secret_compute(const MlsPskInput *psks, size_t psk_c
  * ──────────────────────────────────────────────────────────────────────── */
 
 /**
- * The out-of-order window of every sender ratchet chain (RFC 9420 §15.3
+ * The largest out-of-order window of a sender ratchet chain (RFC 9420 §15.3
  * policy, nostrc-ai04).  The keys of skipped generations are retained only
- * while they are among the MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS
- * generations just below the newest generation read from that chain, and
- * only until used: a message older than that, or one whose key was
- * consumed, fails closed.  The cache holds at most this many keys per chain,
- * persisted with the group state.
+ * while they are among the window's generations just below the newest
+ * generation read from that chain (MlsSecretTree.out_of_order_window, at
+ * most this many; nostrc-dxb9), and only until used: a message older than
+ * that, or one whose key was consumed, fails closed.  The cache holds at
+ * most this many keys per chain, persisted with the group state.
  */
 #define MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS 32
 
@@ -172,6 +172,10 @@ typedef struct {
     uint32_t n_leaves;
     MlsSenderRatchet *senders;             /**< Per-leaf sender ratchets */
     bool *sender_initialized;              /**< Whether sender ratchet is initialized */
+    /** Skipped generations kept below a chain's newest one read (capped at
+     *  MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS, which a new tree starts
+     *  with).  Not persisted: the group sets it before each decryption. */
+    uint32_t out_of_order_window;
 } MlsSecretTree;
 
 /* A sender ratchet chain gives out generations 0 .. MLS_RATCHET_GENERATION_MAX;

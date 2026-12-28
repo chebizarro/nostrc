@@ -301,11 +301,12 @@ fail:
  * (gh_store_enqueue()), which stored the message before its local echo gets
  * here. A self-copy a relay delivers (replayed, older, or written on another
  * device, which knows nothing of this device's block, P8) leaves the room
- * blocked. */
+ * blocked. With keep_read (unread history not listed yet, nostrc-xn4b) the
+ * local echo moves nothing: the unread count is recounted. */
 static gboolean
 admit_read_state(GhStore *store, const gchar *room_id, gint64 message_row, gint64 seq,
                  GhMessage *message, const gchar *wrap_id, gboolean stored_now,
-                 gint64 *out_unread, GError **error)
+                 gboolean keep_read, gint64 *out_unread, GError **error)
 {
   gboolean found = FALSE;
   gint64 conversation_id = 0;
@@ -318,8 +319,8 @@ admit_read_state(GhStore *store, const gchar *room_id, gint64 message_row, gint6
   GhStoreReadMove move = GH_STORE_READ_RECOUNT;
   gboolean ok = TRUE;
   if (gh_message_is_self(message)) {
-    move = !wrap_id ? GH_STORE_READ_LISTED : stored_now ? GH_STORE_READ_REPLY
-                                                        : GH_STORE_READ_RECOUNT;
+    move = !wrap_id ? (keep_read ? GH_STORE_READ_RECOUNT : GH_STORE_READ_LISTED)
+           : stored_now ? GH_STORE_READ_REPLY : GH_STORE_READ_RECOUNT;
     sqlite3_stmt *stmt = prepare(store,
       "UPDATE conversations SET request_state = 0 WHERE id = ?1 AND request_state = 1", error);
     ok = stmt && sqlite3_bind_int64(stmt, 1, conversation_id) == SQLITE_OK &&
@@ -462,7 +463,8 @@ persist_admission(GhStore *store, GhMessage *message, const gchar *wrap_id,
     if (!gh_store_message_seq(store, message_row, &seq, error) ||
         (disposition == GH_MESSAGE_INCLUDE &&
          !admit_read_state(store, room_id, message_row, seq, message, wrap_id,
-                           result == GH_STORE_ADMIT_STORED, &commit->unread, error)))
+                           result == GH_STORE_ADMIT_STORED, commit->keep_read,
+                           &commit->unread, error)))
       goto fail;
     commit->seq = seq;
     /* Someone else's message in a blocked room returned above. An own one

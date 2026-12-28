@@ -427,6 +427,23 @@ tc_handle_create_group(GDBusMethodInvocation *invocation, GVariant *parameters)
 }
 
 static void
+tc_on_invite_accepted(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GDBusMethodInvocation) invocation = data;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhMlsGroup) group =
+    gh_mls_service_accept_invite_finish(GH_MLS_SERVICE(source), result, &error);
+  if (!group) {
+    g_dbus_method_invocation_return_dbus_error(invocation,
+      "org.nostr.Groundhog.TestControl.Error", error->message);
+    return;
+  }
+  tc_invites = 0;
+  g_dbus_method_invocation_return_value(invocation,
+    g_variant_new("(s)", gh_mls_group_get_room_id(group)));
+}
+
+static void
 tc_handle_accept_invite(GDBusMethodInvocation *invocation)
 {
   tc_spin_until(tc_has_invite, NULL, "an invitation", 90);
@@ -440,16 +457,8 @@ tc_handle_accept_invite(GDBusMethodInvocation *invocation)
   }
 
   GhMlsInvite *invite = g_ptr_array_index(invites, 0);
-  GhMlsGroup *group = gh_mls_service_accept_invite(tc_mls, invite->wrapper_id, &error);
-  if (!group) {
-    g_dbus_method_invocation_return_dbus_error(invocation,
-      "org.nostr.Groundhog.TestControl.Error", error->message);
-    return;
-  }
-
-  tc_invites = 0;
-  const gchar *room_id = gh_mls_group_get_room_id(group);
-  g_dbus_method_invocation_return_value(invocation, g_variant_new("(s)", room_id));
+  gh_mls_service_accept_invite_async(tc_mls, invite->wrapper_id, NULL,
+                                     tc_on_invite_accepted, g_object_ref(invocation));
 }
 
 static void

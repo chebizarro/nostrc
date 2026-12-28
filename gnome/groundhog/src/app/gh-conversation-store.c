@@ -526,6 +526,10 @@ gh_conversation_store_admit(GhConversationStore *self, GhMessage *message,
     !gh_conversation_store_lookup_message(self, gh_message_get_rumor_id(message)) &&
     delegate->has_rumor(delegate_data, gh_message_get_rumor_id(message));
   GhConversationCommit commit = { .unread = -1, .seq = -1 };
+  if (!wrap_id && gh_message_is_self(message)) {
+    GhConversation *room = g_hash_table_lookup(self->rooms, gh_message_get_room_id(message));
+    commit.keep_read = room && gh_conversation_get_unread_older(room) > 0;
+  }
   const GhMessagePolicyClassifier *classifier = NULL;
 #if GROUNDHOG_HAVE_MESSAGE_POLICY
   g_autoptr(GhMessagePolicyClassifier) captured = NULL;

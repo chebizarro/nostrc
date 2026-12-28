@@ -248,6 +248,12 @@ MARMOT_TEST_API MarmotError marmot_tree_members_bound(const MlsGroup *g, uint32_
  */
 MARMOT_TEST_API int marmot_mls_sender_identity(const MlsGroup *g, uint32_t leaf, uint8_t out[32]);
 
+/* nostrc-dxb9: bound `g`'s sender ratchets by @m's MarmotConfig
+ * (max_forward_distance; out_of_order_tolerance, capped at
+ * MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS).  Every MLS state libmarmot loads
+ * to read messages with goes through this. */
+MARMOT_TEST_API void marmot_mls_apply_config(const Marmot *m, MlsGroup *g);
+
 /** Mirror the committed GroupData (name, description, admins) into `group`. */
 MARMOT_TEST_API MarmotError marmot_group_apply_group_data(MarmotGroup *group,
                                           const MarmotGroupDataExtension *gde);

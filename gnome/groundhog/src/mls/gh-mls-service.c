@@ -158,6 +158,7 @@ struct _GhMlsGroup {
   GQueue junk_order;         /* the same ids, oldest first (owned here) */
   gint64 pinned;             /* oldest created_at dropped unread this session; 0: none */
   gint64 floor;              /* when the account joined (or made) the group; 0: unknown */
+  guint held_processing;       /* an asynchronous held pass still owns these records */
   gboolean retrying;         /* retry_held() runs: a nested Commit only asks again */
   gboolean retry_again;
   guint64 order_revision; /* canonical state/secrets changed, including same-epoch reorg */
@@ -189,6 +190,7 @@ struct _GhMlsGroup {
   guint64 upgrade_epoch;
   /* Review M1: an automatic Commit of ours (the upgrade, a departure) is out;
    * the admin's own changes made meanwhile wait behind it (QueuedChange). */
+  gboolean staging;            /* a local change is queued on the store worker */
   gboolean auto_change;
   GQueue queued;
   /* Review L2: url -> failures in a row of a relay read only for an earlier
@@ -312,6 +314,7 @@ struct _GhMlsService {
   GPtrArray *groups;               /* GhMlsGroup, oldest first */
 
   guint64 generation;              /* 0: not running */
+  guint64 resume_run;          /* nonzero while a Commit resume job is queued */
   guint64 run;                     /* bumped whenever a run stops */
   gboolean online;
   GCancellable *cancellable;       /* of the running generation */
@@ -960,7 +963,7 @@ guint
 gh_mls_group_get_unreadable(GhMlsGroup *self)
 {
   g_return_val_if_fail(GH_IS_MLS_GROUP(self), 0);
-  return g_queue_get_length(&self->held);
+  return g_queue_get_length(&self->held) + self->held_processing;
 }
 
 gboolean
@@ -1131,7 +1134,7 @@ gh_mls_group_get_property(GObject *object, guint id, GValue *value, GParamSpec *
   case GROUP_PROP_IS_ADMIN: g_value_set_boolean(value, self->is_admin); break;
   case GROUP_PROP_PENDING_COMMIT: g_value_set_boolean(value, self->pending_commit); break;
   case GROUP_PROP_UNSENT_WELCOMES: g_value_set_uint(value, self->unsent_welcomes); break;
-  case GROUP_PROP_UNREADABLE: g_value_set_uint(value, g_queue_get_length(&self->held)); break;
+  case GROUP_PROP_UNREADABLE: g_value_set_uint(value, gh_mls_group_get_unreadable(self)); break;
   case GROUP_PROP_DECRYPT_PENDING: g_value_set_boolean(value, self->decrypt_pending); break;
   case GROUP_PROP_UNVERIFIED_MEMBERS: g_value_set_uint(value, self->unverified); break;
   case GROUP_PROP_CHANGE_REFUSED: g_value_set_boolean(value, self->refused_json != NULL); break;
@@ -1730,31 +1733,46 @@ event_created_at(const gchar *json)
  * (`refusal`; for a proof, whether proofs are required decides) until a
  * Commit moves the group on, and the read cursor stays behind it (W24
  * review L2). event_json NULL clears it. */
-static void
-set_refused(GhMlsGroup *group, const gchar *event_json, GhMlsRefusal refusal)
+static GhMlsRefusal
+refusal_reason(gboolean allow_unproven, GhMlsRefusal refusal)
 {
-  GhMlsService *self = group->service;
-  gboolean was = group->refused_json != NULL;
+  return refusal == GH_MLS_REFUSAL_UNFOLLOWABLE ? GH_MLS_REFUSAL_UNFOLLOWABLE
+           : allow_unproven ? GH_MLS_REFUSAL_BROKEN_PROOF : GH_MLS_REFUSAL_UNPROVEN;
+}
+
+static guint
+refusal_cause(GhMlsRefusal refusal)
+{
+  return refusal == GH_MLS_REFUSAL_UNFOLLOWABLE ? 2 : refusal == GH_MLS_REFUSAL_UNPROVEN ? 1 : 0;
+}
+
+static void
+project_refused(GhMlsGroup *group, const gchar *event_json, GhMlsRefusal refusal)
+{
   gboolean same = event_json && g_strcmp0(group->refused_json, event_json) == 0;
   if (!same) {
     g_hash_table_remove_all(group->refusal_witnesses);
     g_free(group->refused_json);
-    group->refused_json = event_json ? g_strdup(event_json) : NULL;
+    group->refused_json = g_strdup(event_json);
     group->refused_at = event_created_at(event_json);
-    group->refusal = !event_json ? GH_MLS_REFUSAL_NONE
-                     : refusal == GH_MLS_REFUSAL_UNFOLLOWABLE ? GH_MLS_REFUSAL_UNFOLLOWABLE
-                     : self->allow_unproven ? GH_MLS_REFUSAL_BROKEN_PROOF
-                                            : GH_MLS_REFUSAL_UNPROVEN;
-    guint cause = group->refusal == GH_MLS_REFUSAL_UNFOLLOWABLE ? 2
-                  : group->refusal == GH_MLS_REFUSAL_UNPROVEN ? 1 : 0;
+    group->refusal = event_json ? refusal : GH_MLS_REFUSAL_NONE;
+    g_object_notify_by_pspec(G_OBJECT(group), group_props[GROUP_PROP_CHANGE_REFUSED]);
+  }
+  sync_decrypt_pending(group);
+}
+
+static void
+set_refused(GhMlsGroup *group, const gchar *event_json, GhMlsRefusal refusal)
+{
+  GhMlsService *self = group->service;
+  refusal = refusal_reason(self->allow_unproven, refusal);
+  if (g_strcmp0(group->refused_json, event_json) != 0) {
     g_autoptr(GError) error = NULL;
-    if ((event_json || was) &&
-        !gh_store_mls_refused_save(self->store, group->gid_hex, event_json, cause, &error))
+    if (!gh_store_mls_refused_save(self->store, group->gid_hex, event_json,
+                                   refusal_cause(refusal), &error))
       g_message("Groundhog could not store a group's refused change: %s", error->message);
   }
-  if (was != (event_json != NULL) || !same)
-    g_object_notify_by_pspec(G_OBJECT(group), group_props[GROUP_PROP_CHANGE_REFUSED]);
-  sync_decrypt_pending(group);
+  project_refused(group, event_json, refusal);
 }
 
 /* Whether every member but us has been read at the group's epoch after its
@@ -1892,40 +1910,41 @@ routing_load(GhMlsGroup *group)
  * longer lists at the same address -- is read a while longer. Called in the
  * Commit's store transaction, before the refresh moves group->relays on,
  * so the record lands with the Commit (a crash keeps both or neither). */
-static void
-routing_retire(GhMlsGroup *group, const MarmotMessageResult *result)
+static gboolean
+routing_retire_into(Marmot *engine, const MarmotGroupId *gid,
+                    GStrv relays, GPtrArray *addresses, guint64 epoch,
+                    gint64 cursor, gint64 floor, gint64 now, const MarmotMessageResult *result)
 {
-  GhMlsService *self = group->service;
   uint8_t current[32];
   char **signed_urls = NULL;
   size_t n_signed = 0;
-  if (marmot_get_group_routing(self->marmot, &group->gid, current, &signed_urls, &n_signed, NULL,
+  if (marmot_get_group_routing(engine, gid, current, &signed_urls, &n_signed, NULL,
                                NULL) != MARMOT_OK) {
     g_message("Groundhog could not read an encrypted group's new routing; its earlier address "
               "is not read any more");
-    return;
+    return FALSE;
   }
   g_autofree gchar *left_id = to_hex(result->commit.previous_nostr_group_id, 32);
   g_autofree gchar *now_id = to_hex(current, 32);
   gboolean same = g_str_equal(left_id, now_id);
   GPtrArray *left = g_ptr_array_new();
-  for (guint i = 0; group->relays[i]; i++) {
+  for (guint i = 0; relays[i]; i++) {
     gboolean kept = FALSE;
     for (size_t k = 0; same && k < n_signed && !kept; k++)
-      kept = g_strcmp0(signed_urls[k], group->relays[i]) == 0;
+      kept = g_strcmp0(signed_urls[k], relays[i]) == 0;
     if (!kept)
-      g_ptr_array_add(left, g_strdup(group->relays[i]));
+      g_ptr_array_add(left, g_strdup(relays[i]));
   }
   for (size_t k = 0; k < n_signed; k++)
     free(signed_urls[k]);
   free(signed_urls);
   if (left->len == 0) {
     g_ptr_array_unref(left);
-    return;
+    return FALSE;
   }
   Address *a = NULL;
-  for (guint i = 0; i < group->addresses->len && !a; i++) {
-    Address *b = g_ptr_array_index(group->addresses, i);
+  for (guint i = 0; i < addresses->len && !a; i++) {
+    Address *b = g_ptr_array_index(addresses, i);
     if (g_str_equal(b->id, left_id))
       a = b;
   }
@@ -1936,21 +1955,30 @@ routing_retire(GhMlsGroup *group, const MarmotMessageResult *result)
         g_ptr_array_add(left, g_strdup(a->relays[k]));
     g_strfreev(a->relays);
   } else {
-    if (group->addresses->len >= MAX_GROUP_ADDRESSES)
-      g_ptr_array_remove_index(group->addresses, 0);   /* the oldest */
+    if (addresses->len >= MAX_GROUP_ADDRESSES)
+      g_ptr_array_remove_index(addresses, 0);   /* the oldest */
     a = g_new0(Address, 1);
     g_strlcpy(a->id, left_id, sizeof a->id);
-    g_ptr_array_add(group->addresses, a);
+    g_ptr_array_add(addresses, a);
     /* Late events there may be dated before the cursor: from it, less the
      * overlap, as a re-subscription reads. */
-    gint64 since = group->cursor > 0 ? group->cursor - GH_MLS_SERVICE_CURSOR_OVERLAP : 0;
-    a->since = group->floor > 0 ? MAX(since, group->floor) : MAX(since, 0);
+    gint64 since = cursor > 0 ? cursor - GH_MLS_SERVICE_CURSOR_OVERLAP : 0;
+    a->since = floor > 0 ? MAX(since, floor) : MAX(since, 0);
   }
   a->relays = sorted_strv(left);
   MarmotGroup *updated = result->commit.updated_group;
-  a->epoch = updated ? updated->epoch : group->epoch + 1;
-  a->retired_at = now_s(self);
-  routing_save(group);
+  a->epoch = updated ? updated->epoch : epoch + 1;
+  a->retired_at = now;
+  return TRUE;
+}
+
+static void
+routing_retire(GhMlsGroup *group, const MarmotMessageResult *result)
+{
+  GhMlsService *self = group->service;
+  if (routing_retire_into(self->marmot, &group->gid, group->relays, group->addresses,
+                          group->epoch, group->cursor, group->floor, now_s(self), result))
+    routing_save(group);
 }
 
 static gboolean
@@ -2751,11 +2779,9 @@ current_relays_settled(GhMlsGroup *group)
  * their kind 445s; GhStoreMarmot keeps the inner event's id for each
  * (gh-store-marmot.h, "Messages keep no plaintext"). */
 static GPtrArray *
-withdrawn_messages(GhMlsGroup *group, const MarmotMessageResult *result, GError **error)
+withdrawn_messages(MarmotStorage *st, const MarmotMessageResult *result, GError **error)
 {
-  GhMlsService *self = group->service;
   g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
-  MarmotStorage *st = self->storage;
   for (size_t i = 0; st && st->find_message_by_id && i < result->convergence.invalidated_count;
        i++) {
     const gchar *hex = result->convergence.invalidated_message_ids[i];
@@ -2773,7 +2799,12 @@ withdrawn_messages(GhMlsGroup *group, const MarmotMessageResult *result, GError 
       continue;
     MarmotError err = st->find_message_by_id(st->ctx, id, &stored);
     if (err != MARMOT_OK) {
-      marmot_fail(self, err, "Reading withdrawn group messages", error);
+      GError *cause = gh_store_marmot_take_error(st);
+      if (cause)
+        g_propagate_prefixed_error(error, cause, "Reading withdrawn group messages: ");
+      else
+        g_set_error(error, GH_MLS_COMMIT_ERROR, err, "Reading withdrawn group messages: %s",
+                    marmot_error_string(err));
       return NULL;
     }
     if (!stored)
@@ -2812,15 +2843,14 @@ checksum_optional(GChecksum *sum, const void *data, gsize len)
 }
 
 static gchar *
-commit_visible_state(GhMlsGroup *group)
+commit_visible_state(Marmot *m, const MarmotGroupId *gid)
 {
-  Marmot *m = group->service->marmot;
   MarmotGroup *state = NULL;
   MarmotMemberIdentity *leaves = NULL;
   size_t count = 0;
-  if (marmot_get_group(m, &group->gid, &state) != MARMOT_OK || !state)
+  if (marmot_get_group(m, gid, &state) != MARMOT_OK || !state)
     return NULL;
-  if (marmot_get_group_member_identities(m, &group->gid, &leaves, &count) != MARMOT_OK) {
+  if (marmot_get_group_member_identities(m, gid, &leaves, &count) != MARMOT_OK) {
     marmot_group_free(state);
     return NULL;
   }
@@ -2847,7 +2877,7 @@ commit_visible_state(GhMlsGroup *group)
    * MarmotGroup. In particular, image, avatar and media-policy updates are
    * nonempty admin Commits even when the member list is unchanged. */
   MarmotGroupComponents components = { 0 };
-  MarmotError cerr = marmot_get_group_components(m, &group->gid, &components);
+  MarmotError cerr = marmot_get_group_components(m, gid, &components);
   guint8 adopted = cerr == MARMOT_OK;
   if (cerr != MARMOT_OK && cerr != MARMOT_ERR_UNSUPPORTED) {
     free(leaves);
@@ -2982,7 +3012,7 @@ project_received_poll(GhMlsGroup *group, GhMessage *message)
 
 static void
 project_received_commit(GhMlsGroup *group, const MarmotMessageResult *result,
-                        gboolean own_commit)
+                        gboolean own_commit, gboolean retire_routing)
 {
   GhMlsService *self = group->service;
   /* Who left on their own request, proposal seen or not (review L4):
@@ -3003,7 +3033,7 @@ project_received_commit(GhMlsGroup *group, const MarmotMessageResult *result,
                                    ? result->commit.committer_leaf : G_MAXUINT32;
   }
   /* nostrc-ms4d: what a routing change left is still read a while. */
-  if (result->commit.routing_changed)
+  if (retire_routing && result->commit.routing_changed)
     routing_retire(group, result);
 }
 
@@ -3028,6 +3058,68 @@ parse_group_reaction(NostrEvent *inner, const gchar *sender, const gchar *room)
   const gchar *emoji = nostr_event_get_content(inner);
   return gh_reaction_new(target, id, sender, emoji && *emoji ? emoji : "+",
                          nostr_event_get_created_at(inner), room);
+}
+
+static void
+project_withdrawn(GhMlsGroup *group, GPtrArray *withdrawn)
+{
+  GhMlsService *self = group->service;
+  if (withdrawn && account_matches_model(self))
+    for (guint i = 0; i < withdrawn->len; i++) {
+      GhMessage *shown = gh_conversation_store_lookup_message(self->conversations,
+                                                              withdrawn->pdata[i]);
+      if (shown && gh_message_is_mls(shown) &&
+          g_strcmp0(gh_message_get_group_id(shown), group->gid_hex) == 0)
+        gh_message_set_withdrawn(shown, TRUE);
+    }
+  /* F5: clear in-memory poll state for withdrawn messages so tallies stay
+   * consistent within the session (on restart, rebuild_polls rescans and
+   * the withdrawn messages are absent). */
+  if (withdrawn)
+    for (guint i = 0; i < withdrawn->len; i++) {
+      const gchar *rumor_id = withdrawn->pdata[i];
+      g_autofree gchar *poll_key = g_strdup_printf("%s:%s", group->gid_hex, rumor_id);
+      /* A withdrawn poll: remove the whole projection. */
+      if (g_hash_table_remove(self->polls, poll_key))
+        continue;
+      /* A withdrawn vote: find the poll it targeted and remove the voter
+       * by the vote's inner event id.  The voter record stores the
+       * vote_event_id set at apply time; scan each poll in this group
+       * and remove the matching record.  O(polls × voters) but
+       * withdrawals are rare (convergence events). */
+      GHashTableIter poll_iter;
+      g_hash_table_iter_init(&poll_iter, self->polls);
+      const gchar *pk;
+      GhMlsPoll *p;
+      while (g_hash_table_iter_next(&poll_iter, (gpointer *) &pk, (gpointer *) &p)) {
+        if (!g_str_has_prefix(pk, group->gid_hex))
+          continue;
+        if (gh_mls_poll_remove_voter_by_event_id(p, rumor_id))
+          break;   /* a vote belongs to exactly one poll */
+      }
+    }
+}
+
+static EventOutcome
+project_held_event(GhMlsGroup *group, const gchar *envelope_id, const gchar *event_json,
+                   gint64 created_at, gboolean stored, Held *retry, gboolean awaits_proposal)
+{
+  /* Before the account joined, nothing can be of a later epoch: it is of
+   * one the account never had (the Add Commit that admitted it, say), and
+   * is not kept (review N4). One in the join's own second may be either
+   * (the Add Commit, or a later epoch's in a fast group): it is kept, but
+   * never holds the cursor back (save_cursor()). */
+  if (group->floor > 0 && created_at < group->floor)
+    return EVENT_OTHER;
+  /* Aged out before: held again, silently (remember_junk()). */
+  gboolean aged = envelope_id && g_hash_table_contains(group->junk_ids, envelope_id);
+  if (!retry)
+    hold_event(group, envelope_id, event_json, created_at,
+               !aged && !(stored && group->floor > 0 && created_at <= group->floor),
+               awaits_proposal);
+  else if (awaits_proposal)
+    retry->awaits_proposal = TRUE;
+  return EVENT_HELD;
 }
 
 /* One kind-445 envelope from a group relay: libmarmot's relay path (id and
@@ -3062,10 +3154,16 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
     nostr_event_free(envelope);
   gboolean own_commit = own_pending_commit(group, envelope_id);
   g_autofree gchar *before_commit =
-    group->leaving && group->leave_via_admin ? commit_visible_state(group) : NULL;
+    group->leaving && group->leave_via_admin ? commit_visible_state(self->marmot, &group->gid) : NULL;
   MarmotMessageResult result;
   memset(&result, 0, sizeof result);
-  MarmotError err = marmot_process_message(self->marmot, event_json, &result);
+  /* nostrc-6njv: until every group relay has answered, an event the account
+   * cannot open says nothing final about a contested removal of its leaf:
+   * the Commit that beats it may be held by a relay still to answer. */
+  MarmotError err = marmot_process_message_ex(self->marmot, event_json,
+                                              all_relays_answered(group)
+                                                ? 0 : MARMOT_PROCESS_RELAYS_UNSETTLED,
+                                              &result);
   gboolean commit = FALSE, held = FALSE, accepted = FALSE, check_final = FALSE, refused = FALSE;
   GhMlsRefusal refusal = GH_MLS_REFUSAL_BROKEN_PROOF;   /* or UNPROVEN: set_refused() */
   gboolean proposal = FALSE, awaits_proposal = FALSE;
@@ -3196,11 +3294,11 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
     if (group->leaving && group->leave_via_admin && before_commit &&
         result.commit.committer_pubkey_hex && result.commit.departed_count == 0 &&
         g_strv_contains((const gchar *const *)group->admins, result.commit.committer_pubkey_hex)) {
-      g_autofree gchar *after_commit = commit_visible_state(group);
+      g_autofree gchar *after_commit = commit_visible_state(self->marmot, &group->gid);
       if (after_commit && g_str_equal(before_commit, after_commit))
         group->leave_admin_commit = TRUE;
     }
-    project_received_commit(group, &result, own_commit);
+    project_received_commit(group, &result, own_commit, TRUE);
   } else if (err == MARMOT_OK && result.type == MARMOT_RESULT_PROPOSAL) {
     /* nostrc-2um6: a member's standalone proposal, which libmarmot keeps for
      * the Commit that references it; a leave is committed after a delay. */
@@ -3258,7 +3356,7 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
     /* nostrc-xrza: its messages that the group withdrew are marked, in
      * the same transaction (convergence.md: a change that lost branch
      * selection must not stay visible as completed). */
-    withdrawn = withdrawn_messages(group, &result, &error);
+    withdrawn = withdrawn_messages(self->storage, &result, &error);
     if (!withdrawn) {
       g_message("Groundhog could not read withdrawn group messages: %s", error->message);
       gh_store_rollback(self->store);
@@ -3314,24 +3412,9 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
       group_refresh(group);   /* final: the subscription closes */
     return EVENT_OTHER;
   }
-  if (held) {
-    /* Before the account joined, nothing can be of a later epoch: it is of
-     * one the account never had (the Add Commit that admitted it, say), and
-     * is not kept (review N4). One in the join's own second may be either
-     * (the Add Commit, or a later epoch's in a fast group): it is kept, but
-     * never holds the cursor back (save_cursor()). */
-    if (group->floor > 0 && created_at < group->floor)
-      return EVENT_OTHER;
-    /* Aged out before: held again, silently (remember_junk()). */
-    gboolean aged = envelope_id && g_hash_table_contains(group->junk_ids, envelope_id);
-    if (!retry)
-      hold_event(group, envelope_id, event_json, created_at,
-                 !aged && !(stored && group->floor > 0 && created_at <= group->floor),
-                 awaits_proposal);
-    else if (awaits_proposal)
-      retry->awaits_proposal = TRUE;
-    return EVENT_HELD;
-  }
+  if (held)
+    return project_held_event(group, envelope_id, event_json, created_at, stored, retry,
+                              awaits_proposal);
   if (!accepted)
     return EVENT_OTHER;   /* rejected, duplicate, own echo: no clock of ours */
   /* Only what libmarmot accepted and the store kept moves the cursor, and
@@ -3341,40 +3424,7 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
   group->newest = MAX(group->newest, bounded);
   if (group->read == GH_MLS_READ_LIVE && all_relays_answered(group))
     save_cursor(group, bounded);
-  if (withdrawn && account_matches_model(self))
-    for (guint i = 0; i < withdrawn->len; i++) {
-      GhMessage *shown = gh_conversation_store_lookup_message(self->conversations,
-                                                              withdrawn->pdata[i]);
-      if (shown && gh_message_is_mls(shown) &&
-          g_strcmp0(gh_message_get_group_id(shown), group->gid_hex) == 0)
-        gh_message_set_withdrawn(shown, TRUE);
-    }
-  /* F5: clear in-memory poll state for withdrawn messages so tallies stay
-   * consistent within the session (on restart, rebuild_polls rescans and
-   * the withdrawn messages are absent). */
-  if (withdrawn)
-    for (guint i = 0; i < withdrawn->len; i++) {
-      const gchar *rumor_id = withdrawn->pdata[i];
-      g_autofree gchar *poll_key = g_strdup_printf("%s:%s", group->gid_hex, rumor_id);
-      /* A withdrawn poll: remove the whole projection. */
-      if (g_hash_table_remove(self->polls, poll_key))
-        continue;
-      /* A withdrawn vote: find the poll it targeted and remove the voter
-       * by the vote's inner event id.  The voter record stores the
-       * vote_event_id set at apply time; scan each poll in this group
-       * and remove the matching record.  O(polls × voters) but
-       * withdrawals are rare (convergence events). */
-      GHashTableIter poll_iter;
-      g_hash_table_iter_init(&poll_iter, self->polls);
-      const gchar *pk;
-      GhMlsPoll *p;
-      while (g_hash_table_iter_next(&poll_iter, (gpointer *) &pk, (gpointer *) &p)) {
-        if (!g_str_has_prefix(pk, group->gid_hex))
-          continue;
-        if (gh_mls_poll_remove_voter_by_event_id(p, rumor_id))
-          break;   /* a vote belongs to exactly one poll */
-      }
-    }
+  project_withdrawn(group, withdrawn);
   if (commit) {
     g_autofree gchar *name_before = recovered ? g_strdup(group->name) : NULL;
     g_auto(GStrv) members_before = recovered ? g_strdupv(group->members) : NULL;
@@ -3781,9 +3831,23 @@ typedef struct {
   sqlite3_int64 changes;
   gint64 created_at;
   gboolean persisted;
-  gboolean try_commit;
+  gboolean own_commit;
   gboolean committed_epoch;
+  gboolean proposal;
+  gboolean deferred, waits_for_proposal;
+  gboolean retained;
+  gboolean active;
+  gboolean leaving_via_admin, ignored_leave;
+  gboolean removal_checked, removal_final;
+  GhMlsRefusal refusal;
+  gchar *proposal_leaver;
   MarmotMessageResult commit;
+  guint64 result_epoch;
+  GPtrArray *withdrawn;
+  GPtrArray *addresses;
+  GStrv relays;
+  gint64 cursor, floor, refused_at;
+  gchar *witness;
   gboolean activity_changed;
   gint64 activity_expiry;
   GhReactionStore *reactions; /* owner context only; captures the original projection */
@@ -3827,6 +3891,11 @@ mls_live_read_free(gpointer data)
   g_clear_pointer(&read->deleted_messages, g_ptr_array_unref);
   g_strfreev(read->deletion_targets);
   g_free(read->deletion_sender);
+  g_free(read->proposal_leaver);
+  g_free(read->witness);
+  g_clear_pointer(&read->withdrawn, g_ptr_array_unref);
+  g_clear_pointer(&read->addresses, g_ptr_array_unref);
+  g_strfreev(read->relays);
   g_free(read->room_id);
   g_free(read);
 }
@@ -3920,18 +3989,61 @@ out:
   return ok;
 }
 
-/* A normal incoming Commit keeps this account active and does not change
- * routing or recover a competing branch. Leave, routing and convergence
- * still need the legacy state machine. Speculative results are rolled
- * back before going there. */
 static gboolean
-worker_can_apply_commit(MlsLiveRead *read, const MarmotMessageResult *result)
+write_receive_transition(GhStore *store, Marmot *engine, MarmotStorage *storage,
+                         const MarmotGroupId *gid, MlsLiveRead *read,
+                         const MarmotMessageResult *result, GError **error)
 {
-  const MarmotGroup *updated = result->commit.updated_group;
-  return result->type == MARMOT_RESULT_COMMIT && !result->convergence.branch_recovered &&
-    result->commit.committer_pubkey_hex && !result->commit.routing_changed && updated &&
-    updated->epoch > read->epoch && updated->epoch - read->epoch == 1 &&
-    updated->state == MARMOT_GROUP_STATE_ACTIVE;
+  if (result->convergence.branch_recovered) {
+    read->withdrawn = withdrawn_messages(storage, result, error);
+    if (!read->withdrawn)
+      return FALSE;
+    for (guint i = 0; i < read->withdrawn->len; i++)
+      if (!gh_store_mls_withdraw_message(store, read->id, read->withdrawn->pdata[i], error))
+        return FALSE;
+  }
+  if (result->type == MARMOT_RESULT_COMMIT && result->commit.routing_changed) {
+    g_autofree gchar *previous = NULL;
+    if (!gh_store_mls_routing_load(store, read->id, &previous, error))
+      return FALSE;
+    g_autoptr(GPtrArray) addresses = g_ptr_array_new_with_free_func(address_free);
+    addresses_parse(addresses, previous);
+    if (routing_retire_into(engine, gid, read->relays, addresses, read->epoch, read->cursor,
+                            read->floor, gh_clock_get_unix(gh_store_get_clock(store)), result)) {
+      g_autofree gchar *record = addresses_serialize(addresses);
+      if (!gh_store_mls_routing_save(store, read->id, record, error))
+        return FALSE;
+      read->addresses = g_steal_pointer(&addresses);
+    } else {
+      GError *cause = gh_store_marmot_take_error(storage);
+      if (cause) {
+        g_propagate_error(error, cause);
+        return FALSE;
+      }
+    }
+  }
+  return gh_mls_commit_store_departures(store, engine, storage, read->id, result,
+                                       read->created_at, error);
+}
+
+static Marmot *
+worker_marmot_new(GhStore *store, const MarmotConfig *config, MarmotStorage **out_storage,
+                  GError **error)
+{
+  MarmotStorage *storage = gh_store_marmot_new(store, error);
+  if (!storage)
+    return NULL;
+  MarmotError (*prune)(void *, uint64_t, size_t *) = storage->prune_expired_snapshots;
+  storage->prune_expired_snapshots = NULL;
+  Marmot *engine = marmot_new_with_config(storage, config);
+  storage->prune_expired_snapshots = prune;
+  if (!engine) {
+    marmot_storage_free(storage);
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Could not open MLS worker storage");
+    return NULL;
+  }
+  *out_storage = storage;  /* borrowed from the transient engine */
+  return engine;
 }
 
 static gboolean
@@ -3941,62 +4053,117 @@ write_live_mls_message(GhStore *store, gpointer data, GError **error)
   GhConversationAdmission *a = read->admission;
   if (g_cancellable_set_error_if_cancelled(a->cancellable, error))
     return FALSE;
-  MarmotStorage *storage = gh_store_marmot_new(store, error);
-  if (!storage)
+  MarmotStorage *storage = NULL;
+  Marmot *engine = worker_marmot_new(store, &read->config, &storage, error);
+  if (!engine)
     return FALSE;
-  MarmotError (*prune)(void *, uint64_t, size_t *) = storage->prune_expired_snapshots;
-  storage->prune_expired_snapshots = NULL;
-  Marmot *engine = marmot_new_with_config(storage, &read->config);
-  storage->prune_expired_snapshots = prune;
-  if (!engine) {
-    marmot_storage_free(storage);
-    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Could not open MLS receive storage");
-    return FALSE;
-  }
   MarmotGroupId gid = { 0 };
-  MarmotMessageOrder order = { 0 };
   gboolean ok = TRUE;
   gboolean valid_gid = gid_from_hex(read->id, &gid);
-  MarmotError inspection = valid_gid
-    ? marmot_inspect_message_order(engine, &gid, read->json, &order) : MARMOT_ERR_INVALID_ARG;
-  gboolean application = inspection == MARMOT_OK && order.epoch == read->epoch;
-  gboolean incoming_commit = valid_gid && inspection != MARMOT_OK && read->try_commit;
-  if (application || incoming_commit) {
+  if (valid_gid) {
     if (!gh_store_begin(store, error)) {
       ok = FALSE;
     } else {
-      if (incoming_commit) {
-        char *pending = NULL;
-        MarmotError status = marmot_get_pending_commit(engine, &gid, &pending, NULL);
-        gboolean blocked = status != MARMOT_OK || pending != NULL;
-        free(pending);
-        if (blocked) {
-          gh_store_rollback(store);
-          goto done;
-        }
+      char *pending = NULL;
+      MarmotError status = marmot_get_pending_commit(engine, &gid, &pending, NULL);
+      if (status == MARMOT_OK && pending) {
+        g_autofree gchar *id = event_id_of(pending);
+        read->own_commit = id && g_strcmp0(id, a->wrap_id) == 0;
       }
+      free(pending);
+      if (status != MARMOT_OK) {
+        GError *cause = gh_store_marmot_take_error(storage);
+        if (cause)
+          g_propagate_error(error, cause);
+        else
+          g_set_error(error, GH_MLS_COMMIT_ERROR, status, "Reading a pending MLS Commit: %s",
+                      marmot_error_string(status));
+        gh_store_rollback(store);
+        ok = FALSE;
+        goto done;
+      }
+      g_autofree gchar *before = read->leaving_via_admin ? commit_visible_state(engine, &gid) : NULL;
       MarmotMessageResult result = { 0 };
       MarmotError rc = marmot_process_message(engine, read->json, &result);
       g_autoptr(GError) cause = rc == MARMOT_OK ? NULL : gh_store_marmot_take_error(storage);
-      if (application && rc == MARMOT_OK && result.type == MARMOT_RESULT_APPLICATION_MESSAGE &&
-          result.app_msg.epoch == read->epoch && !result.convergence.branch_recovered) {
+      if (rc == MARMOT_OK && result.type == MARMOT_RESULT_APPLICATION_MESSAGE) {
+        if (read->refused_at && result.app_msg.epoch == read->epoch &&
+            read->created_at > read->refused_at &&
+            g_strcmp0(result.app_msg.sender_pubkey_hex, gh_store_get_account_pubkey(store)) != 0)
+          read->witness = g_strdup(result.app_msg.sender_pubkey_hex);
         a->message = gh_message_new_from_mls(gh_store_get_account_pubkey(store), read->id,
                                              result.app_msg.inner_event_json, NULL);
         if (a->message &&
-            g_strcmp0(gh_message_get_sender(a->message), result.app_msg.sender_pubkey_hex) == 0) {
+            g_strcmp0(gh_message_get_sender(a->message), result.app_msg.sender_pubkey_hex) != 0)
+          g_clear_object(&a->message);
+        if (a->message) {
           read->persisted = TRUE;
           ok = write_current_application(store, read, result.app_msg.epoch, error);
-        } else if (!a->message) {
+        } else {
           ok = write_application_edit(store, read, result.app_msg.inner_event_json,
                                       result.app_msg.sender_pubkey_hex, error);
         }
-      } else if (incoming_commit && rc == MARMOT_OK && worker_can_apply_commit(read, &result)) {
-        read->committed_epoch = read->persisted = TRUE;
-        read->commit = result;
-        result = (MarmotMessageResult){0};
-        ok = gh_mls_commit_store_departures(store, engine, storage, read->id,
-                                            &read->commit, read->created_at, error) &&
+      } else if (rc == MARMOT_OK && result.type == MARMOT_RESULT_PROPOSAL &&
+                 !result.convergence.branch_recovered) {
+        read->proposal = read->persisted = TRUE;
+        if (result.proposal.leave)
+          read->proposal_leaver = g_strdup(result.proposal.sender_pubkey_hex);
+        /* A proposal's processed receipt is best-effort in libmarmot;
+         * don't publish if its storage reported a write failure. */
+        cause = gh_store_marmot_take_error(storage);
+        ok = !cause && !g_cancellable_set_error_if_cancelled(a->cancellable, error);
+      }
+      if (ok && rc == MARMOT_OK && (result.type == MARMOT_RESULT_COMMIT ||
+                                   result.convergence.branch_recovered)) {
+        if (before && result.type == MARMOT_RESULT_COMMIT && result.commit.departed_count == 0) {
+          g_autofree gchar *after = commit_visible_state(engine, &gid);
+          read->ignored_leave = after && g_str_equal(before, after);
+        }
+        MarmotGroup *updated = NULL;
+        MarmotError status = marmot_get_group(engine, &gid, &updated);
+        if (status != MARMOT_OK || !updated) {
+          g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_FAILED,
+                              "Could not read the received MLS group transition");
+          ok = FALSE;
+        } else {
+          read->result_epoch = updated->epoch;
+          read->committed_epoch = read->persisted = TRUE;
+          ok = write_receive_transition(store, engine, storage, &gid, read, &result, error) &&
+               (!read->refused_at || gh_store_mls_refused_save(store, read->id, NULL, 0, error)) &&
+               !g_cancellable_set_error_if_cancelled(a->cancellable, error);
+          read->commit = result;
+          result = (MarmotMessageResult){0};
+        }
+        marmot_group_free(updated);
+      }
+      if (!cause && read->active &&
+          (rc == MARMOT_ERR_KEY_PACKAGE_IDENTITY || rc == MARMOT_ERR_COMMIT_REFUSED)) {
+        read->refusal = refusal_reason(read->config.allow_unproven_members,
+          rc == MARMOT_ERR_COMMIT_REFUSED ? GH_MLS_REFUSAL_UNFOLLOWABLE :
+                                           GH_MLS_REFUSAL_BROKEN_PROOF);
+        read->persisted = TRUE;
+        ok = gh_store_mls_refused_save(store, read->id, read->json, refusal_cause(read->refusal),
+                                       error) &&
              !g_cancellable_set_error_if_cancelled(a->cancellable, error);
+      } else if (!cause && rc == MARMOT_ERR_COMMIT_RETAINED) {
+        read->retained = read->persisted = TRUE;
+        ok = !g_cancellable_set_error_if_cancelled(a->cancellable, error);
+      } else if (!cause && rc == MARMOT_ERR_USE_AFTER_EVICTION) {
+        bool removed = false, final = false;
+        MarmotError removal = marmot_get_group_removal(engine, &gid, &removed, NULL, NULL, &final);
+        if (removal == MARMOT_OK) {
+          read->removal_checked = read->persisted = TRUE;
+          read->removal_final = removed && final;
+          ok = !g_cancellable_set_error_if_cancelled(a->cancellable, error);
+        }
+      }
+      if (!cause && (rc == MARMOT_ERR_NIP44 || rc == MARMOT_ERR_RESOURCE_REFUSED ||
+                     rc == MARMOT_ERR_PROPOSAL_UNKNOWN)) {
+        /* Keep libmarmot's deliberate outcomes, but don't advance the
+         * cursor over an event waiting for keys, capacity or a proposal. */
+        read->persisted = read->deferred = TRUE;
+        read->waits_for_proposal = rc == MARMOT_ERR_PROPOSAL_UNKNOWN;
+        ok = !g_cancellable_set_error_if_cancelled(a->cancellable, error);
       }
       marmot_message_result_free(&result);
       if (read->persisted && ok)
@@ -4053,10 +4220,45 @@ project_worker_epoch(MlsLiveRead *read)
    * worker obtained the writer lock. Only skip a transition if the
    * owner already projected this epoch or advanced further. */
   if (group->order_revision != read->order_revision &&
-      group->epoch >= read->commit.commit.updated_group->epoch)
+      group->epoch >= read->result_epoch)
     return;
-  project_received_commit(group, &read->commit, FALSE);
+  gboolean recovered = read->commit.convergence.branch_recovered;
+  g_autofree gchar *name = recovered ? g_strdup(group->name) : NULL;
+  g_auto(GStrv) members = recovered ? g_strdupv(group->members) : NULL;
+  g_auto(GStrv) admins = recovered ? g_strdupv(group->admins) : NULL;
+  if (read->commit.type == MARMOT_RESULT_COMMIT) {
+    if (group->leaving && group->leave_via_admin && read->ignored_leave &&
+        read->commit.commit.committer_pubkey_hex &&
+        g_strv_contains((const gchar *const *)group->admins, read->commit.commit.committer_pubkey_hex))
+      group->leave_admin_commit = TRUE;
+    project_received_commit(group, &read->commit, read->own_commit, FALSE);
+  }
+  if (read->refused_at && group->refused_at == read->refused_at)
+    project_refused(group, NULL, GH_MLS_REFUSAL_NONE);
+  if (read->addresses) {
+    g_ptr_array_unref(group->addresses);
+    group->addresses = g_steal_pointer(&read->addresses);
+  }
+  project_withdrawn(group, read->withdrawn);
+  if (read->withdrawn && read->withdrawn->len && account_matches_model(group->service))
+    gh_agent_activity_model_invalidate(gh_conversation_store_get_activity(group->service->conversations),
+                                       group->room_id);
   after_commit(group);
+  if (recovered)
+    g_signal_emit(group, group_signals[GROUP_SIGNAL_CONFLICT_RESOLVED], 0,
+                  read->withdrawn ? read->withdrawn->len : 0u,
+                  undone_since(group, name, members, admins));
+}
+
+static gboolean
+worker_receive_is_processed(GhMlsService *self, MlsLiveRead *read)
+{
+  guint8 wrapper[32];
+  bool processed = false;
+  return read->admission->wrap_id && strlen(read->admission->wrap_id) == 64 &&
+    nostr_hex2bin(wrapper, read->admission->wrap_id, sizeof wrapper) &&
+    self->storage->is_message_processed(self->storage->ctx, wrapper, &processed) == MARMOT_OK &&
+    processed;
 }
 
 static gboolean
@@ -4064,19 +4266,88 @@ worker_commit_is_durable(GhMlsService *self, MlsLiveRead *read)
 {
   /* A policy revision can fence the completion after its SQL transaction
    * committed. A replay then sees a duplicate, not another epoch change. */
-  guint8 wrapper[32];
-  bool processed = false;
-  if (!read->admission->wrap_id || strlen(read->admission->wrap_id) != 64 ||
-      !nostr_hex2bin(wrapper, read->admission->wrap_id, sizeof wrapper) ||
-      self->storage->is_message_processed(self->storage->ctx, wrapper, &processed) != MARMOT_OK ||
-      !processed)
+  if (!worker_receive_is_processed(self, read))
     return FALSE;
   MarmotGroup *durable = NULL;
   gboolean matches = self->storage->find_group_by_mls_id(self->storage->ctx, &read->group->gid,
                                                           &durable) == MARMOT_OK &&
-    durable && durable->epoch == read->commit.commit.updated_group->epoch;
+    durable && durable->epoch == read->result_epoch;
   marmot_group_free(durable);
   return matches;
+}
+
+static void
+project_worker_proposal(MlsLiveRead *read, GhMlsService *self)
+{
+  GhMlsGroup *group = read->group;
+  if (!group->active || group->leaving || group->order_revision != read->order_revision)
+    return;
+  if (read->proposal_leaver)
+    g_hash_table_add(group->leavers, g_strdup(read->proposal_leaver));
+  record_worker_receive(read, self);
+  retry_held(group);
+  departures_schedule(group);
+}
+
+typedef struct {
+  GWeakRef service;
+  GhMlsGroup *group;
+  guint64 generation;
+  gchar *id, *json;
+  gboolean cleared;
+} RefusalClear;
+
+static gboolean
+write_refusal_clear(GhStore *store, gpointer data, GError **error)
+{
+  RefusalClear *clear = data;
+  g_autofree gchar *present = NULL;
+  guint cause = 0;
+  if (!gh_store_mls_refused_load(store, clear->id, &present, &cause, error))
+    return FALSE;
+  if (g_strcmp0(present, clear->json) != 0)
+    return TRUE;
+  clear->cleared = gh_store_mls_refused_save(store, clear->id, NULL, 0, error);
+  return clear->cleared;
+}
+
+static void
+refusal_clear_done(gpointer data, const GError *error)
+{
+  RefusalClear *clear = data;
+  g_autoptr(GhMlsService) self = g_weak_ref_get(&clear->service);
+  if (!self || self->disposed || self->generation != clear->generation || !account_matches_model(self))
+    return;
+  if (error) {
+    g_message("Groundhog could not clear a group's refused change: %s", error->message);
+  } else if (clear->cleared && g_strcmp0(clear->group->refused_json, clear->json) == 0) {
+    project_refused(clear->group, NULL, GH_MLS_REFUSAL_NONE);
+  }
+}
+
+static void
+refusal_clear_free(gpointer data)
+{
+  RefusalClear *clear = data;
+  g_weak_ref_clear(&clear->service);
+  g_object_unref(clear->group);
+  g_free(clear->id);
+  g_free(clear->json);
+  g_free(clear);
+}
+
+static void
+queue_refusal_clear(GhMlsGroup *group)
+{
+  GhMlsService *self = group->service;
+  RefusalClear *clear = g_new0(RefusalClear, 1);
+  g_weak_ref_init(&clear->service, self);
+  clear->group = g_object_ref(group);
+  clear->generation = self->generation;
+  clear->id = g_strdup(group->gid_hex);
+  clear->json = g_strdup(group->refused_json);
+  gh_store_submit_metadata(self->store, write_refusal_clear, refusal_clear_done, clear,
+                           refusal_clear_free);
 }
 
 static void
@@ -4091,11 +4362,46 @@ live_mls_read_done(gpointer data, const GError *error)
   gboolean replay = FALSE;
   EventOutcome held_outcome = EVENT_ACCEPTED;
   if (current && !error && read->persisted &&
-      (read->committed_epoch || (group->active && !group->leaving))) {
+      (read->committed_epoch || read->removal_checked || group->active)) {
     GhConversationAdmission *a = read->admission;
+    if (read->witness && group->refused_json && group->refused_at == read->refused_at &&
+        group->order_revision == read->order_revision) {
+      g_hash_table_add(group->refusal_witnesses, g_strdup(read->witness));
+      if (!read->committed_epoch && refused_by_everyone(group))
+        queue_refusal_clear(group);
+    }
     if (read->committed_epoch) {
       record_worker_receive(read, self);
       project_worker_epoch(read);
+    }
+    if (read->committed_epoch && read->commit.type != MARMOT_RESULT_APPLICATION_MESSAGE) {
+      /* The group transition is the only projection. */
+    } else if (read->removal_checked) {
+      if (read->removal_final && group->order_revision == read->order_revision)
+        group_refresh(group);
+    } else if (read->refusal != GH_MLS_REFUSAL_NONE) {
+      if (group->order_revision == read->order_revision)
+        project_refused(group, read->json, read->refusal);
+    } else if (read->retained) {
+      record_worker_receive(read, self);
+      retry_held_retained(group, !read->held && !(read->backfill && read->backfill->retry));
+    } else if (read->deferred) {
+      Held *retry = read->backfill ? read->backfill->retry : read->held;
+      if (same_subscription && !group->live_overflow) {
+        held_outcome = project_held_event(group, a->wrap_id, read->json, read->created_at,
+          read->backfill && read->backfill->stored, retry, read->waits_for_proposal);
+        if (read->backfill && held_outcome == EVENT_HELD)
+          backfill_return_held(group, read->backfill);
+      } else if (retry) {
+        /* A replacement subscription may not include the relay that
+         * supplied this retry. Do not lose the original held record. */
+        if (read->backfill)
+          backfill_return_held(group, read->backfill);
+        else
+          held_pass_requeue(group, g_steal_pointer(&read->held));
+      }
+    } else if (read->proposal) {
+      project_worker_proposal(read, self);
     } else if (a->message) {
       g_autoptr(GError) validation = NULL;
       if (!a->commit.hidden && read->changes != gh_store_get_change_count(self->store))
@@ -4136,6 +4442,8 @@ live_mls_read_done(gpointer data, const GError *error)
       replay = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
       if (replay && read->committed_epoch && worker_commit_is_durable(self, read))
         project_worker_epoch(read);
+      if (replay && read->proposal && worker_receive_is_processed(self, read))
+        project_worker_proposal(read, self);
       if (!replay)
         g_message("Groundhog could not store an encrypted group message: %s", error->message);
       group->live_overflow = TRUE; /* don't advance the ratchet past this failed receive */
@@ -4161,6 +4469,7 @@ live_mls_read_done(gpointer data, const GError *error)
     }
   }
   if (read->held_pass) {
+    group->held_processing = 0;
     HeldPass *pass = g_steal_pointer(&read->held_pass);
     if (same_subscription && !error && !group->live_overflow) {
       held_pass_result(group, pass, g_steal_pointer(&read->held), held_outcome,
@@ -4210,7 +4519,7 @@ can_submit_mls_read(GhMlsGroup *group)
 {
   GhMlsService *self = group->service;
   return !group->live_read && gh_store_has_worker(self->store) &&
-    account_matches_model(self) && group->active && !group->leaving && !group->refused_json;
+    account_matches_model(self) && listening(group);
 }
 
 static void
@@ -4232,13 +4541,18 @@ submit_mls_read(GhMlsGroup *group, GhRelayScope *scope, const gchar *json,
   read->url = g_strdup(url);
   read->generation = self->generation;
   read->epoch = group->epoch;
+  read->active = group->active;
+  read->leaving_via_admin = group->leaving && group->leave_via_admin;
+  read->refused_at = group->refused_at;
+  read->relays = g_strdupv(group->relays);
+  read->cursor = group->cursor;
+  read->floor = group->floor;
   read->backfill = backfill;
   read->remaining = remaining;
   read->held_pass = held_pass;
   read->held = held;
   read->retry_before = group->retry_again;
   read->order_revision = group->order_revision;
-  read->try_commit = !group->pending_commit && !group->round;
   read->changes = gh_store_get_change_count(self->store);
   read->config = marmot_config_default();
   read->config.allow_unproven_members = self->allow_unproven;
@@ -4273,9 +4587,7 @@ submit_live_mls_read(GhMlsGroup *group, GhRelayScope *scope, const GhRelayUpdate
 static gboolean
 submit_backfill_read(GhMlsGroup *group, Stored *stored, GList *remaining)
 {
-  if (!can_submit_mls_read(group) || !group->scopes->len || !stored->id ||
-      (stored->order.known && stored->order.key.epoch != group->epoch) ||
-      (!stored->order.known && (group->pending_commit || group->round)))
+  if (!can_submit_mls_read(group) || !group->scopes->len || !stored->id)
     return FALSE;
   GhRelayScope *scope = g_ptr_array_index(group->scopes, 0);
   submit_mls_read(group, scope, stored->json, stored->id, stored->url,
@@ -4286,9 +4598,9 @@ submit_backfill_read(GhMlsGroup *group, Stored *stored, GList *remaining)
 static gboolean
 submit_held_read(GhMlsGroup *group, HeldPass *pass, Held *held)
 {
-  if (!can_submit_mls_read(group) || !group->scopes->len || !held->id ||
-      !held->order.known || held->order.key.epoch != group->epoch)
+  if (!can_submit_mls_read(group) || !group->scopes->len || !held->id)
     return FALSE;
+  group->held_processing = 1 + g_list_length(pass->pending);
   submit_mls_read(group, g_ptr_array_index(group->scopes, 0), held->json, held->id,
                   NULL, held->created_at, NULL, NULL, pass, held);
   return TRUE;
@@ -4938,18 +5250,10 @@ write_round_answer(GhStore *store, gpointer data, GError **error)
   Round *round = answer->round;
   if (g_cancellable_set_error_if_cancelled(round->cancel, error))
     return FALSE;
-  MarmotStorage *storage = gh_store_marmot_new(store, error);
-  if (!storage)
+  MarmotStorage *storage = NULL;
+  Marmot *engine = worker_marmot_new(store, &answer->config, &storage, error);
+  if (!engine)
     return FALSE;
-  MarmotError (*prune)(void *, uint64_t, size_t *) = storage->prune_expired_snapshots;
-  storage->prune_expired_snapshots = NULL;
-  Marmot *engine = marmot_new_with_config(storage, &answer->config);
-  storage->prune_expired_snapshots = prune;
-  if (!engine) {
-    marmot_storage_free(storage);
-    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Could not open MLS Commit storage");
-    return FALSE;
-  }
   gboolean ok = gh_mls_commit_record_answer_with_results(store, engine, storage, round->publish,
     answer->url, answer->accepted, answer->detail, &answer->state, &answer->applied,
     &answer->n_applied, error) && !g_cancellable_set_error_if_cancelled(round->cancel, error);
@@ -5270,7 +5574,7 @@ queued_flush(GhMlsGroup *group)
     stage_change(queued->task, group, queued->producer, queued->data);
   }
   g_free(queued);
-  if (!group->round && !group->pending_commit)
+  if (!group->staging && !group->round && !group->pending_commit)
     queued_flush(group);   /* that one failed at once: the next */
 }
 
@@ -5284,6 +5588,126 @@ queued_cancel(GhMlsGroup *group, const GError *error)
     g_free(queued);
   }
   group->auto_change = FALSE;
+}
+
+static void
+finish_staged_change(GTask *task, GhMlsGroup *group, GhMlsCommitProducer producer, gpointer data,
+                     GhMlsCommitPublish *publish, const GError *error)
+{
+  GhMlsService *self = group->service;
+  if (!publish) {
+    Op *op = g_task_get_task_data(task);
+    if (error->domain == GH_MLS_COMMIT_ERROR && error->code == MARMOT_ERR_EVENT_RATE &&
+        op->rate_retries < RATE_RETRIES) {
+      op->rate_retries++;
+#ifdef GH_MLS_TEST_HOOKS
+      test_rate_retries++;
+#endif
+      drop_stale_error(self);
+      RateRetry *retry = g_new0(RateRetry, 1);
+      retry->task = task;                 /* our reference */
+      retry->producer = producer;
+      retry->data = data;
+      gh_clock_timeout_add(self->clock, RATE_RETRY_MS, rate_retry_fired, retry, NULL);
+      return;
+    }
+    if (error->domain == GH_MLS_COMMIT_ERROR) {
+      GError *mapped = NULL;
+      marmot_fail(self, (MarmotError)error->code, "The change could not be made", &mapped);
+      g_task_return_error(task, mapped);
+    } else {
+      g_task_return_error(task, g_error_copy(error));
+    }
+    g_object_unref(task);
+    return;
+  }
+  g_object_set_data(G_OBJECT(task), "gh-mls-change-staged", GINT_TO_POINTER(TRUE));
+  g_ptr_array_add(group->waiters, task);   /* takes the reference */
+  group_refresh(group);
+  round_start(group, publish);
+}
+
+
+typedef struct {
+  GTask *task;
+  GhMlsCommitProducer producer;
+  gpointer producer_data; /* in task data, immutable until this job finishes */
+  GhMlsCommitPublish *publish;
+  GCancellable *activity;
+  MarmotConfig config;
+  MarmotGroupId gid;
+  GStrv expected_admins;
+  gboolean step_down;
+} CommitStage;
+
+static gboolean
+write_commit_stage(GhStore *store, gpointer data, GError **error)
+{
+  CommitStage *stage = data;
+  GCancellable *caller = g_task_get_cancellable(stage->task);
+  if (g_cancellable_set_error_if_cancelled(stage->activity, error) ||
+      g_cancellable_set_error_if_cancelled(caller, error))
+    return FALSE;
+  MarmotStorage *storage = NULL;
+  Marmot *engine = worker_marmot_new(store, &stage->config, &storage, error);
+  if (!engine)
+    return FALSE;
+  if (stage->step_down) {
+    /* Recheck the roster in this transaction, not merely before enqueue:
+     * a received or recovered Commit can precede this stage in the queue. */
+    MarmotGroup *group = NULL;
+    gboolean matches = marmot_get_group(engine, &stage->gid, &group) == MARMOT_OK && group &&
+      group->admin_count == g_strv_length(stage->expected_admins);
+    for (size_t i = 0; matches && i < group->admin_count; i++) {
+      g_autofree gchar *key = to_hex(group->admin_pubkeys[i], 32);
+      matches = g_strv_contains((const gchar *const *)stage->expected_admins, key);
+    }
+    marmot_group_free(group);
+    if (!matches) {
+      g_set_error_literal(error, GH_MLS_SERVICE_ERROR, GH_MLS_SERVICE_ERROR_SUPERSEDED,
+                          "Another member changed the group first");
+      marmot_free(engine);
+      return FALSE;
+    }
+  }
+  stage->publish = gh_mls_commit_stage(store, engine, storage, &stage->gid,
+    gh_store_get_account_pubkey(store), stage->producer, stage->producer_data, error);
+  marmot_free(engine);
+  return stage->publish && !g_cancellable_set_error_if_cancelled(stage->activity, error) &&
+         !g_cancellable_set_error_if_cancelled(caller, error);
+}
+
+static void
+commit_stage_done(gpointer data, const GError *error)
+{
+  CommitStage *stage = data;
+  GTask *task = g_steal_pointer(&stage->task);
+  Op *op = g_task_get_task_data(task);
+  g_autoptr(GhMlsGroup) group = g_object_ref(op->group);
+  g_autoptr(GhMlsService) self = g_object_ref(group->service);
+  group->staging = FALSE;
+  if (op_return_if_stopped(task)) {
+    if (!error && stage->publish && running(self))
+      schedule_retry(self); /* durable, but this caller can no longer publish it */
+    g_object_unref(task);
+  } else {
+    finish_staged_change(task, group, stage->producer, stage->producer_data,
+                         error ? NULL : g_steal_pointer(&stage->publish), error);
+  }
+  if (!self->disposed && !group->round && !group->pending_commit && !group->staging)
+    queued_flush(group);
+}
+
+static void
+commit_stage_free(gpointer data)
+{
+  CommitStage *stage = data;
+  g_clear_object(&stage->task);
+  g_clear_object(&stage->activity);
+  g_strfreev(stage->expected_admins);
+  marmot_group_id_free(&stage->gid);
+  gh_mls_commit_publish_free(stage->publish);
+  g_free(stage);
 }
 
 /* Stages the change (T-mls) and publishes it; task completes with it. */
@@ -5303,7 +5727,7 @@ stage_change(GTask *task, GhMlsGroup *group, GhMlsCommitProducer producer, gpoin
     g_object_unref(task);
     return;
   }
-  if (group->round || group->pending_commit) {
+  if (group->staging || group->round || group->pending_commit) {
     /* Review M1: behind a Commit Groundhog made on its own (the SelfRemove
      * upgrade, a member's leave) the admin's change waits and is made once
      * that one is through, instead of failing for a change they never made. */
@@ -5328,38 +5752,28 @@ stage_change(GTask *task, GhMlsGroup *group, GhMlsCommitProducer producer, gpoin
                 "Could not stage the change", marmot_error_string(MARMOT_ERR_EVENT_RATE));
   } else
 #endif
+  if (gh_store_has_worker(self->store)) {
+    CommitStage *stage = g_new0(CommitStage, 1);
+    stage->task = task;
+    stage->producer = producer;
+    stage->producer_data = data;
+    stage->gid = marmot_group_id_new(group->gid.data, group->gid.len);
+    stage->activity = self->cancellable ? g_object_ref(self->cancellable) : NULL;
+    stage->config = marmot_config_default();
+    stage->config.allow_unproven_members = self->allow_unproven;
+    stage->config.keep_first_add_permissive = upgrade_permissive();
+    stage->step_down = op->kind == OP_STEP_DOWN;
+    if (stage->step_down)
+      stage->expected_admins = g_strdupv(group->admins);
+    group->staging = TRUE;
+    gh_store_submit_metadata(self->store, write_commit_stage, commit_stage_done, stage,
+                             commit_stage_free);
+    return;
+  } else {
     publish = gh_mls_commit_stage(self->store, self->marmot, self->storage, &group->gid,
                                   self->account, producer, data, &error);
-  if (!publish) {
-    Op *op = g_task_get_task_data(task);
-    if (error->domain == GH_MLS_COMMIT_ERROR && error->code == MARMOT_ERR_EVENT_RATE &&
-        op->rate_retries < RATE_RETRIES) {
-      op->rate_retries++;
-#ifdef GH_MLS_TEST_HOOKS
-      test_rate_retries++;
-#endif
-      drop_stale_error(self);
-      RateRetry *retry = g_new0(RateRetry, 1);
-      retry->task = task;                 /* our reference */
-      retry->producer = producer;
-      retry->data = data;
-      gh_clock_timeout_add(self->clock, RATE_RETRY_MS, rate_retry_fired, retry, NULL);
-      return;
-    }
-    if (error->domain == GH_MLS_COMMIT_ERROR) {
-      GError *mapped = NULL;
-      marmot_fail(self, (MarmotError)error->code, "The change could not be made", &mapped);
-      g_task_return_error(task, mapped);
-    } else {
-      g_task_return_error(task, g_steal_pointer(&error));
-    }
-    g_object_unref(task);
-    return;
   }
-  g_object_set_data(G_OBJECT(task), "gh-mls-change-staged", GINT_TO_POINTER(TRUE));
-  g_ptr_array_add(group->waiters, task);   /* takes the reference */
-  group_refresh(group);
-  round_start(group, publish);
+  finish_staged_change(task, group, producer, data, publish, error);
 }
 
 /* ---- Leaving and others' leaves (nostrc-2um6) ------------------------------------------ */
@@ -5440,7 +5854,7 @@ departures_fired(gpointer data)
                         gh_mls_service_change_finish);
   group->auto_change = TRUE;   /* the admin's own changes queue behind it (M1) */
   stage_change(task, group, produce_departures, NULL);
-  if (!group->round && !group->pending_commit)
+  if (!group->staging && !group->round && !group->pending_commit)
     group->auto_change = FALSE;   /* not staged */
   return G_SOURCE_REMOVE;
 }
@@ -5492,7 +5906,7 @@ departures_blocked(GhMlsGroup *group)
 {
   /* A receive completion may have deferred the pass; some held proposals
    * are detached from the visible queue until that pass settles. */
-  return group->round || group->pending_commit || group->retrying ||
+  return group->staging || group->round || group->pending_commit || group->retrying ||
     group->retry_again || held_awaits_proposal(group);
 }
 
@@ -5665,7 +6079,7 @@ upgrade_fired(gpointer data)
                         gh_mls_service_change_finish);
   group->auto_change = TRUE;
   stage_change(task, group, produce_require_self_remove, NULL);
-  if (!group->round && !group->pending_commit)
+  if (!group->staging && !group->round && !group->pending_commit)
     group->auto_change = FALSE;   /* not staged */
   return G_SOURCE_REMOVE;
 }
@@ -7560,6 +7974,97 @@ welcome_job_service(WelcomeJob *job)
   return self;
 }
 
+typedef struct {
+  WelcomeJob *job;
+  GCancellable *cancel;
+  gchar *group_id, *recipient, *op_id;
+  GhNip17Envelope *envelope;
+  GhStoreOutboxEntry *entry;
+  gint64 outbox_id;
+} WelcomeSealWrite;
+
+static void
+welcome_seal_write_free(gpointer data)
+{
+  WelcomeSealWrite *write = data;
+  welcome_job_free(write->job);
+  g_clear_object(&write->cancel);
+  g_free(write->group_id);
+  g_free(write->recipient);
+  g_free(write->op_id);
+  gh_nip17_envelope_free(write->envelope);
+  gh_store_outbox_entry_free(write->entry);
+  g_free(write);
+}
+
+static gboolean
+write_sealed_welcome(GhStore *store, gpointer data, GError **error)
+{
+  WelcomeSealWrite *write = data;
+  WelcomeJob *job = write->job;
+  if (g_cancellable_set_error_if_cancelled(write->cancel, error))
+    return FALSE;
+  const gchar *wrap = write->envelope->recipient_wrap_json;
+  g_autofree gchar *wrap_id = wrap ? event_id_of(wrap) : NULL;
+  if (!wrap_id) {
+    g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_INVALID, "Invalid sealed invitation");
+    return FALSE;
+  }
+  if (!gh_store_begin(store, error))
+    return FALSE;
+  gint64 message_id = 0;
+  GhStoreOutgoing outgoing = {
+    .op_id = write->op_id,
+    .backend_msg_id = job->rumor_id,
+    .sender_pubkey = gh_store_get_account_pubkey(store),
+    .kind = GH_NIP17_WELCOME_KIND,
+    .created_at = gh_clock_get_unix(gh_store_get_clock(store)),
+    .rumor_json = job->rumor_json,
+  };
+  GhStoreSealedEvent sealed = {
+    .role = GH_STORE_OUTBOX_ROLE_WELCOME_WRAP,
+    .target_pubkey = write->recipient,
+    .event_id = wrap_id,
+    .event_json = wrap,
+    .relay_urls = (const gchar *const *)job->inbox,
+  };
+  if (!gh_store_mls_save_room(store, write->group_id, NULL, &outgoing.conversation_id, error) ||
+      !gh_store_enqueue(store, &outgoing, &write->outbox_id, &message_id, error) ||
+      !gh_store_seal(store, write->outbox_id, &sealed, 1, error)) {
+    gh_store_rollback(store);
+    return FALSE;
+  }
+  write->entry = gh_store_outbox_load(store, write->outbox_id, error);
+  if (!write->entry) {
+    gh_store_rollback(store);
+    return FALSE;
+  }
+  return gh_store_commit(store, error);
+}
+
+static void
+sealed_welcome_done(gpointer data, const GError *error)
+{
+  WelcomeSealWrite *write = data;
+  WelcomeJob *job = write->job;
+  g_autoptr(GhMlsService) self = welcome_job_service(job);
+  if (!self)
+    return;
+  Delivery *delivery = job->delivery;
+  if (error || !write->entry || write->entry->events->len != 1) {
+    g_message("Groundhog could not store an invitation: %s", error ? error->message : "not sealed");
+    delivery_abandon(delivery);
+    return;
+  }
+  GhStoreOutboxEvent *event = g_ptr_array_index(write->entry->events, 0);
+  delivery->outbox_id = write->outbox_id;
+  delivery->outbox_event_id = event->id;
+  /* §4.3: a recipient's inbox never learns the sender (ephemeral AUTH). */
+  if (!delivery_publish(delivery, event->event_json, (const gchar *const *)job->inbox,
+                        GH_AUTH_PURPOSE_RECIPIENT_WRAP))
+    delivery_abandon(delivery);
+}
+
 static void
 welcome_sealed(GObject *source, GAsyncResult *result, gpointer data)
 {
@@ -7581,55 +8086,21 @@ welcome_sealed(GObject *source, GAsyncResult *result, gpointer data)
     schedule_retry(self);
     return;
   }
-  const gchar *wrap = envelope->recipient_wrap_json;
-  g_autofree gchar *wrap_id = wrap ? event_id_of(wrap) : NULL;
-  g_autofree gchar *op_id = welcome_op_id(delivery->welcome_id);
-  gint64 conversation_id = 0, message_id = 0;
-  g_autoptr(GhStoreOutboxEntry) entry = NULL;
-  gboolean stored = wrap_id && gh_store_begin(self->store, &error);
-  if (stored) {
-    GhStoreOutgoing outgoing = {
-      .op_id = op_id,
-      .backend_msg_id = job->rumor_id,
-      .sender_pubkey = self->account,
-      .kind = GH_NIP17_WELCOME_KIND,
-      .created_at = now_s(self),
-      .rumor_json = job->rumor_json,
-    };
-    GhStoreSealedEvent sealed = {
-      .role = GH_STORE_OUTBOX_ROLE_WELCOME_WRAP,
-      .target_pubkey = delivery->recipient,
-      .event_id = wrap_id,
-      .event_json = wrap,
-      .relay_urls = (const gchar *const *)job->inbox,
-    };
-    stored = gh_store_mls_save_room(self->store, delivery->group->gid_hex, NULL,
-                                    &conversation_id, &error);
-    outgoing.conversation_id = conversation_id;
-    stored = stored &&
-             gh_store_enqueue(self->store, &outgoing, &delivery->outbox_id, &message_id,
-                              &error) &&
-             gh_store_seal(self->store, delivery->outbox_id, &sealed, 1, &error) &&
-             gh_store_commit(self->store, &error);
-    if (!stored)
-      gh_store_rollback(self->store);
-  }
-  if (stored)
-    entry = gh_store_outbox_load(self->store, delivery->outbox_id, &error);
-  if (!entry || entry->events->len != 1) {
-    g_message("Groundhog could not store an invitation: %s",
-              error ? error->message : "not sealed");
-    delivery_abandon(delivery);
+  WelcomeSealWrite *write = g_new0(WelcomeSealWrite, 1);
+  write->job = job;
+  write->cancel = self->cancellable ? g_object_ref(self->cancellable) : NULL;
+  write->group_id = g_strdup(delivery->group->gid_hex);
+  write->recipient = g_strdup(delivery->recipient);
+  write->op_id = welcome_op_id(delivery->welcome_id);
+  write->envelope = envelope;
+  if (gh_store_has_worker(self->store)) {
+    gh_store_submit_metadata(self->store, write_sealed_welcome, sealed_welcome_done, write,
+                             welcome_seal_write_free);
   } else {
-    GhStoreOutboxEvent *event = g_ptr_array_index(entry->events, 0);
-    delivery->outbox_event_id = event->id;
-    /* §4.3: a recipient's inbox never learns the sender (ephemeral AUTH). */
-    if (!delivery_publish(delivery, event->event_json, (const gchar *const *)job->inbox,
-                          GH_AUTH_PURPOSE_RECIPIENT_WRAP))
-      delivery_abandon(delivery);
+    write_sealed_welcome(self->store, write, &error);
+    sealed_welcome_done(write, error);
+    welcome_seal_write_free(write);
   }
-  gh_nip17_envelope_free(envelope);
-  welcome_job_free(job);
 }
 
 static void
@@ -7925,7 +8396,7 @@ typedef struct {
   MarmotGroup *joined;
   gint64 join_cursor, join_floor;
   gboolean rotate_adopted, accept_verdict;
-  gchar *join_error;
+  GError *join_error;
 } WelcomeResult;
 
 static gboolean
@@ -8041,7 +8512,7 @@ persist_welcome_dm(GhStore *store, MarmotStorage *storage, Marmot *engine, Welco
 {
   g_autoptr(GError) error = NULL;
   if (!gh_store_begin(store, &error)) {
-    result->join_error = g_strdup(error->message);
+    result->join_error = g_steal_pointer(&error);
     return;
   }
   MarmotGroup *joined = NULL;
@@ -8049,13 +8520,20 @@ persist_welcome_dm(GhStore *store, MarmotStorage *storage, Marmot *engine, Welco
   if (verdict != MARMOT_OK || !joined) {
     marmot_group_free(joined);
     g_autoptr(GError) store_error = gh_store_marmot_take_error(storage);
-    result->join_error = g_strdup(store_error ? store_error->message :
-      marmot_error_string(verdict != MARMOT_OK ? verdict : MARMOT_ERR_WELCOME_NOT_FOUND));
-    result->accept_verdict = TRUE;
-    if (store_error)
+    result->accept_verdict = !store_error;
+    if (store_error) {
       gh_store_rollback(store);
-    else
-      gh_store_commit(store, NULL); /* keep deliberate libmarmot refusal outcomes */
+      result->join_error = g_steal_pointer(&store_error);
+    } else if (!gh_store_commit(store, &error)) {
+      result->join_error = g_steal_pointer(&error);
+    } else if (verdict == MARMOT_ERR_PROTOCOL_GROUP_MISMATCH) {
+      result->join_error = g_error_new(GH_MLS_SERVICE_ERROR, GH_MLS_SERVICE_ERROR_ADDRESS_TAKEN,
+        "The invitation could not be accepted: %s", marmot_error_string(verdict));
+    } else {
+      MarmotError why = verdict != MARMOT_OK ? verdict : MARMOT_ERR_WELCOME_NOT_FOUND;
+      result->join_error = g_error_new(GH_MLS_COMMIT_ERROR, why,
+        "The invitation could not be accepted: %s", marmot_error_string(why));
+    }
     return;
   }
   const MarmotGroupId *gid = &joined->mls_group_id;
@@ -8081,7 +8559,7 @@ persist_welcome_dm(GhStore *store, MarmotStorage *storage, Marmot *engine, Welco
     ready = gh_store_commit(store, &error);
   if (!ready) {
     marmot_group_free(joined);
-    result->join_error = g_strdup(error ? error->message : "could not save the local group");
+    result->join_error = g_steal_pointer(&error);
     return;
   }
   result->joined = joined;
@@ -8115,20 +8593,10 @@ write_welcome(GhStore *store, gpointer data, GError **error)
   WelcomeAdmission *admission = data;
   if (g_cancellable_set_error_if_cancelled(admission->cancellable, error))
     return FALSE;
-  MarmotStorage *storage = gh_store_marmot_new(store, error);
-  if (!storage)
+  MarmotStorage *storage = NULL;
+  Marmot *engine = worker_marmot_new(store, &admission->config, &storage, error);
+  if (!engine)
     return FALSE;
-  /* A transient engine doesn't perform service startup housekeeping. Its
-   * storage, transactions and key-package lookups belong only to this job. */
-  MarmotError (*prune)(void *, uint64_t, size_t *) = storage->prune_expired_snapshots;
-  storage->prune_expired_snapshots = NULL;
-  Marmot *engine = marmot_new_with_config(storage, &admission->config);
-  storage->prune_expired_snapshots = prune;
-  if (!engine) {
-    marmot_storage_free(storage);
-    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Could not open invitation storage");
-    return FALSE;
-  }
   gboolean ok = persist_welcome(store, storage, engine, &admission->message, &admission->result, error);
   if (ok && admission->result.verdict == MARMOT_OK && admission->result.dm)
     persist_welcome_dm(store, storage, engine, &admission->result);
@@ -8171,7 +8639,7 @@ welcome_write_done(gpointer data, const GError *error)
         g_signal_emit(self, signals[SIGNAL_INVITES_CHANGED], 0);
     } else if (result->verdict == MARMOT_OK) {
       if (result->join_error)
-        g_message("Groundhog could not open a Marmot message request: %s", result->join_error);
+        g_message("Groundhog could not open a Marmot message request: %s", result->join_error->message);
       if (result->accept_verdict) {
         {
           g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_MLS_ADMISSION);
@@ -8203,7 +8671,7 @@ welcome_admission_free(gpointer data)
     g_free(admission->message.rumor_json);
   }
   marmot_group_free(admission->result.joined);
-  g_free(admission->result.join_error);
+  g_clear_error(&admission->result.join_error);
   g_free(admission);
 }
 
@@ -8445,6 +8913,135 @@ gh_mls_service_accept_invite(GhMlsService *self, const gchar *wrapper_id, GError
                              : GH_MLS_KEY_PACKAGE_FORMAT_LEGACY);
   g_signal_emit(self, signals[SIGNAL_INVITES_CHANGED], 0);
   return group;
+}
+
+typedef struct {
+  GTask *task;
+  guint64 generation;
+  MarmotConfig config;
+  WelcomeResult result;
+} AcceptInvite;
+
+static gboolean
+write_accept_invite(GhStore *store, gpointer data, GError **error)
+{
+  AcceptInvite *accept = data;
+  if (g_cancellable_set_error_if_cancelled(g_task_get_cancellable(accept->task), error))
+    return FALSE;
+  MarmotStorage *storage = NULL;
+  Marmot *engine = worker_marmot_new(store, &accept->config, &storage, error);
+  if (!engine)
+    return FALSE;
+  persist_welcome_dm(store, storage, engine, &accept->result);
+  marmot_free(engine);
+  /* A deliberate refusal can have a durable verdict even though the
+   * operation reports failure to its caller. Finish the outer transaction. */
+  return TRUE;
+}
+
+static void
+accept_invite_free(gpointer data)
+{
+  AcceptInvite *accept = data;
+  marmot_group_free(accept->result.joined);
+  g_clear_error(&accept->result.join_error);
+  g_object_unref(accept->task);
+  g_free(accept);
+}
+
+static void
+accept_invite_done(gpointer data, const GError *error)
+{
+  AcceptInvite *accept = data;
+  GhMlsService *self = g_task_get_source_object(accept->task);
+  WelcomeResult *result = &accept->result;
+  if (self->disposed || self->generation != accept->generation || !account_matches_model(self)) {
+    g_task_return_new_error(accept->task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                            "The account changed before the invitation completed");
+    return;
+  }
+  if (error) {
+    g_task_return_error(accept->task, g_error_copy(error));
+    return;
+  }
+  if (!result->joined) {
+    if (result->accept_verdict) {
+      key_package_maybe_publish(self);
+      g_signal_emit(self, signals[SIGNAL_INVITES_CHANGED], 0);
+    }
+    if (result->join_error)
+      g_task_return_error(accept->task, g_steal_pointer(&result->join_error));
+    else
+      g_task_return_new_error(accept->task, G_IO_ERROR, G_IO_ERROR_FAILED,
+                              "Could not save the joined group");
+    return;
+  }
+  GhMlsGroup *group = ensure_group(self, &result->joined->mls_group_id);
+  if (self->disposed || self->generation != accept->generation || !account_matches_model(self)) {
+    g_task_return_new_error(accept->task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                            "The account changed before the invitation completed");
+    return;
+  }
+  g_autoptr(GhMlsGroup) hold = g_object_ref(group);
+  if (group->cursor == 0)
+    group->cursor = result->join_cursor;
+  if (group->floor == 0)
+    group->floor = result->join_floor;
+  group_refresh(group);
+  if (group->active)
+    group_list_room(group);
+  group_subscribe(group);
+  key_package_rotate(self, result->rotate_adopted ? GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED
+                                                  : GH_MLS_KEY_PACKAGE_FORMAT_LEGACY);
+  g_signal_emit(self, signals[SIGNAL_INVITES_CHANGED], 0);
+  g_task_return_pointer(accept->task, g_steal_pointer(&hold), g_object_unref);
+}
+
+void
+gh_mls_service_accept_invite_async(GhMlsService *self, const gchar *wrapper_id,
+                                   GCancellable *cancellable, GAsyncReadyCallback callback,
+                                   gpointer user_data)
+{
+  g_return_if_fail(GH_IS_MLS_SERVICE(self));
+  g_autoptr(GTask) task = g_task_new(self, cancellable, callback, user_data);
+  g_task_set_source_tag(task, gh_mls_service_accept_invite_async);
+  g_autoptr(GError) error = NULL;
+  if (g_task_return_error_if_cancelled(task))
+    return;
+  if (!check_running(self, &error)) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  guint8 wrapper[32];
+  if (!lower_hex64(wrapper_id) || !nostr_hex2bin(wrapper, wrapper_id, sizeof wrapper)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Bad invitation id");
+    return;
+  }
+  if (!gh_store_has_worker(self->store)) {
+    GhMlsGroup *group = gh_mls_service_accept_invite(self, wrapper_id, &error);
+    if (group)
+      g_task_return_pointer(task, g_object_ref(group), g_object_unref);
+    else
+      g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  AcceptInvite *accept = g_new0(AcceptInvite, 1);
+  accept->task = g_steal_pointer(&task);
+  accept->generation = self->generation;
+  memcpy(accept->result.wrapper, wrapper, sizeof wrapper);
+  accept->config = marmot_config_default();
+  accept->config.allow_unproven_members = self->allow_unproven;
+  accept->config.keep_first_add_permissive = upgrade_permissive();
+  gh_store_submit_metadata(self->store, write_accept_invite, accept_invite_done, accept,
+                           accept_invite_free);
+}
+
+GhMlsGroup *
+gh_mls_service_accept_invite_finish(GhMlsService *self, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+  g_return_val_if_fail(g_async_result_is_tagged(result, gh_mls_service_accept_invite_async), NULL);
+  return g_task_propagate_pointer(G_TASK(result), error);
 }
 
 gboolean
@@ -11243,21 +11840,10 @@ group_of_envelope(GhMlsService *self, const gchar *event_json)
   return NULL;
 }
 
-/* After a start, a reconnect or a retry: pending Commits, unsent Welcomes and
- * unfinished sends, each republished exactly as stored. */
+/* Publish only after the current-account resume transaction commits. */
 static void
-resume_all(GhMlsService *self)
+project_resumed_commits(GhMlsService *self, GPtrArray *commits)
 {
-  if (!running(self))
-    return;
-  g_autoptr(GError) error = NULL;
-  drop_stale_error(self);
-  g_autoptr(GPtrArray) commits = gh_mls_commit_resume(self->store, self->marmot, self->storage,
-                                                      self->account, &error);
-  if (!commits) {
-    g_message("Groundhog could not resume its group changes: %s", error->message);
-    g_clear_error(&error);
-  }
   while (commits && commits->len) {
     GhMlsCommitPublish *publish = g_ptr_array_steal_index(commits, 0);
     MarmotGroupId gid = { 0 };
@@ -11269,6 +11855,12 @@ resume_all(GhMlsService *self)
     else
       gh_mls_commit_publish_free(publish);
   }
+}
+
+static void
+resume_other_work(GhMlsService *self)
+{
+  g_autoptr(GError) error = NULL;
   g_autoptr(GArray) ids = gh_store_outbox_list_unfinished(self->store, GH_STORE_BACKEND_MLS,
                                                           &error);
   for (guint i = 0; ids && i < ids->len; i++) {
@@ -11295,6 +11887,91 @@ resume_all(GhMlsService *self)
   }
   key_package_sweep(self);
   key_package_maybe_publish(self);
+}
+
+typedef struct {
+  GWeakRef service;
+  GCancellable *cancel;
+  guint64 generation, run;
+  MarmotConfig config;
+  GPtrArray *commits;
+} CommitResume;
+
+static gboolean
+write_commit_resume(GhStore *store, gpointer data, GError **error)
+{
+  CommitResume *resume = data;
+  if (g_cancellable_set_error_if_cancelled(resume->cancel, error))
+    return FALSE;
+  MarmotStorage *storage = NULL;
+  Marmot *engine = worker_marmot_new(store, &resume->config, &storage, error);
+  if (!engine)
+    return FALSE;
+  resume->commits = gh_mls_commit_resume(store, engine, storage, gh_store_get_account_pubkey(store),
+                                         error);
+  marmot_free(engine);
+  return resume->commits && !g_cancellable_set_error_if_cancelled(resume->cancel, error);
+}
+
+static void
+commit_resume_free(gpointer data)
+{
+  CommitResume *resume = data;
+  g_weak_ref_clear(&resume->service);
+  g_clear_object(&resume->cancel);
+  g_clear_pointer(&resume->commits, g_ptr_array_unref);
+  g_free(resume);
+}
+
+static void
+commit_resume_done(gpointer data, const GError *error)
+{
+  CommitResume *resume = data;
+  g_autoptr(GhMlsService) self = g_weak_ref_get(&resume->service);
+  if (!self)
+    return;
+  if (self->resume_run == resume->run)
+    self->resume_run = 0;
+  if (!running(self) || self->generation != resume->generation || self->run != resume->run)
+    return;
+  if (error)
+    g_message("Groundhog could not resume its group changes: %s", error->message);
+  else
+    project_resumed_commits(self, resume->commits);
+  if (running(self) && self->generation == resume->generation && self->run == resume->run)
+    resume_other_work(self);
+}
+
+/* After a start, reconnect or retry, republish stored bytes. */
+static void
+resume_all(GhMlsService *self)
+{
+  if (!running(self))
+    return;
+  if (gh_store_has_worker(self->store)) {
+    if (self->resume_run == self->run)
+      return;
+    CommitResume *resume = g_new0(CommitResume, 1);
+    g_weak_ref_init(&resume->service, self);
+    resume->cancel = self->cancellable ? g_object_ref(self->cancellable) : NULL;
+    resume->generation = self->generation;
+    self->resume_run = resume->run = self->run;
+    resume->config = marmot_config_default();
+    resume->config.allow_unproven_members = self->allow_unproven;
+    resume->config.keep_first_add_permissive = upgrade_permissive();
+    gh_store_submit_metadata(self->store, write_commit_resume, commit_resume_done, resume,
+                             commit_resume_free);
+    return;
+  }
+  g_autoptr(GError) error = NULL;
+  drop_stale_error(self);
+  g_autoptr(GPtrArray) commits = gh_mls_commit_resume(self->store, self->marmot, self->storage,
+                                                      self->account, &error);
+  if (!commits)
+    g_message("Groundhog could not resume its group changes: %s", error->message);
+  else
+    project_resumed_commits(self, commits);
+  resume_other_work(self);
 }
 
 /* ---- Generation ----------------------------------------------------------------------- */

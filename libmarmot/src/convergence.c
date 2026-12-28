@@ -24,11 +24,15 @@
  *   u8  n, then n witnesses: u64 epoch, [32] tag, [32] sender, u32 leaf
  *   u8  n, then n branch secrets: u64 epoch, [32] tag, [32] exporter,
  *       [32] sender_data
+ *   -- since 0.14.1 (nostrc-su0v), only when there are any:
+ *   u8  CONV_TRAILER_WITHDRAWN, u16 n, then n withdrawn messages:
+ *       [32] event id, [32] digest, u64 epoch, u8 state
  *
  * libmarmot 0.10.0 and 0.11.0 refuse a record with the trailer (their
  * reader wants the end after the pending list): after a downgrade, late
  * messages and competing Commits of the retained epochs fail closed until
- * the next Commit, as for every earlier trailer.
+ * the next Commit, as for every earlier trailer; libmarmot 0.12.0 to 0.14.0
+ * likewise refuse a record that has withdrawn messages.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -44,6 +48,7 @@
 #define CONV_TIER_READER    1
 /* 0xC1 was this branch's first layout (never released, not read). */
 #define CONV_TRAILER_V2     0xC2
+#define CONV_TRAILER_WITHDRAWN 0xC3
 
 #define CONV_PRIVILEGED  0x01
 #define CONV_OWN         0x02
@@ -121,7 +126,7 @@ conv_history_encode(const ConvHistory *h, uint8_t **out, size_t *out_len)
     *out_len = 0;
     if (!h || h->n_entries == 0 || h->n_entries > CONV_MAX_REWIND_COMMITS ||
         h->n_cands > CONV_MAX_CANDIDATES || h->n_wits > CONV_MAX_WITNESSES ||
-        h->n_secrets > CONV_MAX_CANDIDATES)
+        h->n_secrets > CONV_MAX_CANDIDATES || h->n_withdrawn > CONV_MAX_WITHDRAWN)
         return -1;
     MlsTlsBuf buf;
     if (mls_tls_buf_init(&buf, 4096) != 0) return -1;
@@ -174,6 +179,14 @@ conv_history_encode(const ConvHistory *h, uint8_t **out, size_t *out_len)
              mls_tls_buf_append(&buf, h->secrets[i].tag, 32) == 0 &&
              mls_tls_buf_append(&buf, h->secrets[i].exporter, 32) == 0 &&
              mls_tls_buf_append(&buf, h->secrets[i].sender_data, 32) == 0;
+    if (ok && h->n_withdrawn > 0)
+        ok = mls_tls_write_u8(&buf, CONV_TRAILER_WITHDRAWN) == 0 &&
+             mls_tls_write_u16(&buf, (uint16_t)h->n_withdrawn) == 0;
+    for (size_t i = 0; ok && i < h->n_withdrawn; i++)
+        ok = mls_tls_buf_append(&buf, h->withdrawn[i].id, 32) == 0 &&
+             mls_tls_buf_append(&buf, h->withdrawn[i].digest, 32) == 0 &&
+             mls_tls_write_u64(&buf, h->withdrawn[i].epoch) == 0 &&
+             mls_tls_write_u8(&buf, h->withdrawn[i].state) == 0;
     if (!ok) {
         if (buf.data) sodium_memzero(buf.data, buf.len);
         mls_tls_buf_free(&buf);
@@ -285,6 +298,20 @@ read_trailer(MlsTlsReader *r, ConvHistory *out)
             mls_tls_read_fixed(r, s->exporter, 32) != 0 ||
             mls_tls_read_fixed(r, s->sender_data, 32) != 0)
             return false;
+    }
+    if (!mls_tls_reader_done(r)) {
+        uint8_t marker = 0;
+        uint16_t nw = 0;
+        if (mls_tls_read_u8(r, &marker) != 0 || marker != CONV_TRAILER_WITHDRAWN ||
+            mls_tls_read_u16(r, &nw) != 0 || nw == 0 || nw > CONV_MAX_WITHDRAWN)
+            return false;
+        for (uint16_t i = 0; i < nw; i++) {
+            ConvWithdrawn *w = &out->withdrawn[out->n_withdrawn++];
+            if (mls_tls_read_fixed(r, w->id, 32) != 0 ||
+                mls_tls_read_fixed(r, w->digest, 32) != 0 ||
+                mls_tls_read_u64(r, &w->epoch) != 0 || mls_tls_read_u8(r, &w->state) != 0)
+                return false;
+        }
     }
     return mls_tls_reader_done(r);
 }

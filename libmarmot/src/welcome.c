@@ -1009,18 +1009,23 @@ accept_welcome_internal(Marmot *m, const MarmotWelcome *welcome, MarmotGroup **o
         return open_reason ? refuse_welcome(m, welcome, open_reason, open_err) : open_err;
 
     /* A duplicate Welcome for a group we already joined: keep our state
-     * (it may be epochs ahead) and retire this copy as accepted. */
+     * (it may be epochs ahead) and retire this copy as accepted.  It opened
+     * with one of our KeyPackages, so it is successful Welcome processing:
+     * a single-use one is consumed as by a join (nostrc-izss;
+     * foundation/key-packages.md).  A last-resort one is left as it is: the
+     * join already recorded it, and a duplicate asks for no rotation. */
     if (already_member_of(m, &mls_group)) {
         mls_group_free(&mls_group);
         MarmotWelcome retired = *welcome;
         retired.state = MARMOT_WELCOME_STATE_ACCEPTED;
-        /* Retiring the copy is the outcome: keep it (both writes or neither). */
+        /* Retiring the copy is the outcome: keep it (all writes or none). */
         if (m->storage->save_welcome(m->storage->ctx, &retired) == MARMOT_OK &&
             m->storage->save_processed_welcome(m->storage->ctx,
                                                welcome->wrapper_event_id, welcome->id,
                                                marmot_now(),
                                                MARMOT_WELCOME_STATE_ACCEPTED,
-                                               "already a member") == MARMOT_OK)
+                                               "already a member") == MARMOT_OK &&
+            (used.last_resort || marmot_kp_lifecycle_consumed(m, &used) == MARMOT_OK))
             marmot_txn_keep(m);
         return MARMOT_ERR_WELCOME_ALREADY_ACCEPTED;
     }

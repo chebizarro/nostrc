@@ -63,7 +63,9 @@ gint64 gh_conversation_get_last_activity(GhConversation *self);
  * B1): while some remain in the unloaded older history, mark_read counts only
  * the listed messages as read, for this session, and neither moves nor
  * persists the marker, so the unloaded ones stay unread (after a restart
- * too) until a later mark_read once they are listed. */
+ * too) until a later mark_read once they are listed. An own message written
+ * on this device meanwhile reads the same way: only what is listed, for this
+ * session (nostrc-xn4b). */
 guint gh_conversation_get_unread_count(GhConversation *self);
 void gh_conversation_mark_read(GhConversation *self);
 /* The unread messages that are listed, and in *out_first (nullable) the
