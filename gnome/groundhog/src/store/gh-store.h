@@ -46,9 +46,14 @@ G_BEGIN_DECLS
  * Deleted content is zeroed (secure_delete) and leaves the WAL at the next
  * TRUNCATE checkpoint (purge, forget, close).
  *
- * Threading: a GhStore is used from one thread at a time (open it in a GTask
- * worker, then hand it over). The key provider is called on the opening
- * thread and may block. */
+ * Threading: opening and key lookup can block, so open off the GTK thread.
+ * The account opener keys a second SQLCipher connection for the serialized
+ * store worker. Ingest, history paging, conversation open and scrolling
+ * submit detached inputs to that worker; completions return to the owning
+ * main context in queue order, after commit for writes. The caller checks
+ * its account/room binding before updating a GTK model. Do not call SQL on
+ * the owner connection from these paths. Debug/test guards can enroll it
+ * and fail on SQL entry; the hot-path tests keep it armed through completion. */
 
 struct sqlite3;
 
@@ -229,8 +234,8 @@ GhStore *gh_store_open_ephemeral(const gchar *account_pubkey, GhClock *clock,
 void gh_store_close(GhStore *store);
 
 /* Debug/test strict mode. Enroll the connection on its GTK owner thread;
- * SQLite entry on that thread then requires a named transitional allowance.
- * Release builds leave the guard off. No allowance is implicit. */
+ * SQLite entry on that thread then requires a named phase allowance.
+ * Non-test release builds compile out the guard. No allowance is implicit. */
 void gh_store_debug_guard_gtk_thread(GhStore *store);
 /* Arm an entire asynchronous test phase, including its owner completion.
  * Cleanup restores the previous enrollment; it grants no SQL allowance. */
@@ -249,9 +254,8 @@ G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(GhStoreGtkAllowance, gh_store_gtk_allowance_cle
 /* Connection-local counter; executes no SQL and does not expose a handle. */
 gint64 gh_store_get_change_count(GhStore *store);
 
-/* Staged migration: the account opener keys a second connection while it
- * still has the key. The worker alone uses that connection; synchronous
- * callers keep the original one and never join the worker's transactions. */
+/* The worker alone uses the second connection. Owner-side lifecycle
+ * operations never join worker transactions. */
 gboolean gh_store_enable_worker(GhStore *store, GBytes *key, GError **error);
 gboolean gh_store_has_worker(GhStore *store);
 typedef gboolean (*GhStoreWorkFunc)(GhStore *connection, gpointer data, GError **error);
