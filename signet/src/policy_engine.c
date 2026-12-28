@@ -43,6 +43,10 @@ SignetPolicyEngine *signet_policy_engine_new(SignetPolicyStore *store,
   return pe;
 }
 
+struct SignetPolicyStore *signet_policy_engine_get_store(SignetPolicyEngine *pe) {
+  return pe ? pe->store : NULL;
+}
+
 void signet_policy_engine_free(SignetPolicyEngine *pe) {
   if (!pe) return;
   free(pe);

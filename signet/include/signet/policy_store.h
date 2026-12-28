@@ -17,6 +17,7 @@
 extern "C" {
 #endif
 
+#include <glib.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -135,6 +136,57 @@ bool signet_policy_store_has_exact_method_grant(
     SignetPolicyStore *ps, const char *identity, const char *client_pubkey_hex,
     const char *method, int64_t now);
 
+/* Permissions a NIP-46 client names in its connect request
+ * (connect params[2]: "sign_event:1,nip44_encrypt,..."). */
+#define SIGNET_CONNECT_PERMS_MAX 128
+
+typedef struct {
+  GPtrArray *methods;  /* gchar*; each distinct method named */
+  GArray *kinds;       /* gint64; each distinct sign_event:<kind> */
+  bool sign_any_kind;  /* a bare "sign_event": every kind */
+} SignetConnectPerms;
+
+/* Parse a connect permission string. NULL or "" is an empty request. Returns
+ * false, with @out cleared, for anything else that is not a comma-separated
+ * list of method names ([a-z0-9_], at most 64 bytes), where only sign_event
+ * may carry ":<kind>" (0..65535), at most SIGNET_CONNECT_PERMS_MAX entries.
+ * A well-formed name parses whether or not it can be granted. On success
+ * release with signet_connect_perms_clear(). */
+bool signet_connect_perms_parse(const char *raw, SignetConnectPerms *out);
+void signet_connect_perms_clear(SignetConnectPerms *perms);
+
+/* Whether @identity's policy has connect_perms = "pairing" (and was read
+ * without loss) right now. */
+bool signet_policy_store_grants_connect_perms(SignetPolicyStore *ps, const char *identity);
+
+/* Add the requested methods and kinds to @identity's allow lists and persist.
+ * Does nothing unless that policy has connect_perms = "pairing", was read
+ * without loss, and is default-deny with a method allow list (the shape in
+ * which appending can only add; see the implementation note). Only signing, encryption and relay methods are granted;
+ * management, credential, WebAuthn and unknown methods are skipped, as are
+ * entries on a deny list, and a bare "sign_event" never becomes a kind
+ * wildcard. The caller invokes this only for a connect
+ * that consumed a pairing secret. sign_event itself is added only when signing
+ * then reaches the requested kinds and no others; otherwise neither it nor the
+ * kinds are added. The allow lists belong to the identity, so a grant applies
+ * to every client bound to it. Returns the number of entries added, 0 when
+ * nothing was granted, -1 on bad arguments. If the policy file cannot be
+ * written the grant is undone, 0 is returned and @out_error (g_free) says why. */
+int signet_policy_store_grant_connect_perms(SignetPolicyStore *ps,
+                                            const char *identity,
+                                            const SignetConnectPerms *perms,
+                                            char **out_error);
+
+/* The part of @perms that @client_pubkey_hex would be refused on @identity
+ * today, as a permission string (g_free), or NULL when all of it is allowed.
+ * Each entry is evaluated exactly as a request would be, so an operator can
+ * add everything a client needs in one step. */
+char *signet_policy_store_connect_perms_missing(SignetPolicyStore *ps,
+                                                const char *identity,
+                                                const char *client_pubkey_hex,
+                                                const SignetConnectPerms *perms,
+                                                int64_t now);
+
 /* Free the policy store. Safe on NULL. */
 /**
  * signet_policy_store_free:
@@ -159,7 +211,8 @@ void signet_policy_store_free(SignetPolicyStore *ps);
  *     "deny_methods":  [...],
  *     "allow_kinds":   [1, 4, ...] or ["*"],
  *     "deny_kinds":    [...],
- *     "ttl_seconds":   3600
+ *     "ttl_seconds":   3600,
+ *     "connect_perms": "pairing"|"ignore"
  *   }
  *
  * Returns 0 on success, -1 on error.  out_error receives a heap string on
