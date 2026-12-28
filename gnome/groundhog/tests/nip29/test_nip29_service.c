@@ -877,6 +877,35 @@ test_pending_then_admission(void)
   nip29_relay_clear(&relay);
 }
 
+typedef struct {
+  gboolean done;
+  gboolean ok;
+  GError *error;
+} ForgetResult;
+
+static void
+forget_done(GObject *service, GAsyncResult *result, gpointer data)
+{
+  ForgetResult *out = data;
+  out->ok = gh_nip29_service_forget_finish(GH_NIP29_SERVICE(service), result, &out->error);
+  out->done = TRUE;
+}
+
+static gboolean
+forget_completed(gpointer data)
+{
+  return ((ForgetResult *)data)->done;
+}
+
+static gint
+deny_owner_group_delete(gpointer data, gint action, const gchar *table,
+                        const gchar *column, const gchar *db, const gchar *trigger)
+{
+  (void)data; (void)column; (void)db; (void)trigger;
+  return action == SQLITE_DELETE && g_strcmp0(table, "nip29_groups") == 0
+    ? SQLITE_DENY : SQLITE_OK;
+}
+
 static void
 test_denied_and_closed(void)
 {
@@ -914,8 +943,22 @@ test_denied_and_closed(void)
   g_assert_false(gh_nip29_service_forget(f.service, closed, &error));
   g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
   g_clear_error(&error);
-  g_assert_true(gh_nip29_service_forget(f.service, denied, &error));
+  g_autoptr(GBytes) key = fixture_key();
+  g_assert_true(gh_store_enable_worker(f.store, key, &error));
   g_assert_no_error(error);
+  sqlite3 *db = gh_store_get_db(f.store);
+  sqlite3_set_authorizer(db, deny_owner_group_delete, NULL);
+  ForgetResult result = { 0 };
+  gh_nip29_service_forget_async(f.service, denied, forget_done, &result);
+  g_assert_nonnull(room_conversation(&f, denied));
+  gh_test_spin_until(forget_completed, &result);
+  g_assert_no_error(result.error);
+  g_assert_true(result.ok);
+  sqlite3_set_authorizer(db, NULL, NULL);
+  g_autoptr(GPtrArray) rows = gh_store_nip29_list_groups(f.store, &error);
+  g_assert_no_error(error);
+  g_assert_cmpuint(rows->len, ==, 1);
+  g_assert_cmpstr(((GhStoreNip29Group *)g_ptr_array_index(rows, 0))->group_id, ==, "club");
   g_assert_null(room_conversation(&f, denied));
   g_autoptr(GhNip29Room) gone = gh_nip29_service_lookup(f.service, relay.url, "vip");
   g_assert_null(gone);

@@ -186,6 +186,7 @@ struct _GhNip29Room {
   gint64 leave_op;
   gint64 create_op;            /* the create-group request (G20b); 0 = none */
   gchar *create_meta;          /* its metadata, sent (9002) once the relay created it */
+  gboolean removing;           /* storage removal queued; do not recreate the snapshot */
   guint discard_idle;          /* a group the relay did not create leaves (G20b) */
   gchar *detail;
   GhNip29ReadState read;
@@ -337,7 +338,7 @@ join_subscribed(GhNip29JoinState join)
 static gboolean
 room_reads(GhNip29Room *room)
 {
-  if (room->buzz_managed && !room->buzz_access)
+  if (room->removing || (room->buzz_managed && !room->buzz_access))
     return FALSE;
   return join_subscribed(room->join) || room->awaiting_state;
 }
@@ -402,6 +403,8 @@ static void history_refresh_availability(GhNip29Room *room);
 static void
 room_set_join(GhNip29Room *room, GhNip29JoinState join, gint64 at, const gchar *detail)
 {
+  if (room->removing)
+    return;
   gboolean was_subscribed = join_subscribed(room->join);
   gboolean was_reading = room_reads(room);
   if (at > room->evidence_at)
@@ -716,7 +719,7 @@ room_save_now(gpointer data)
 static void
 room_save(GhNip29Room *room)
 {
-  if (room->save_idle || !room->service)
+  if (room->save_idle || !room->service || room->removing)
     return;
   room->save_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, room_save_now, g_object_ref(room),
                                     g_object_unref);
@@ -2825,23 +2828,33 @@ apply_leave_result(GhNip29Room *room, GhNip29Op *op)
   }
 }
 
-/* A group the relay did not create is not kept: its record, its (empty)
- * conversation and its room go, from an idle after the answer. */
+/* The worker does not access the live room or model. Forget before deleting
+ * the group row, so the store can still scope its read-state cleanup. */
 static gboolean
-room_discard_now(gpointer data)
+persist_room_removal(GhStore *store, gint64 id, GError **error)
 {
-  GhNip29Room *room = data;
-  room->discard_idle = 0;
-  GhNip29Service *self = room->service;
-  if (!self || room->join != GH_NIP29_JOIN_NONE)
-    return G_SOURCE_REMOVE;
-  room_save_cancel(room);
-  g_autoptr(GError) error = NULL;
-  if (room->conversation_id > 0 && self->store &&
-      (!gh_store_nip29_delete_group(self->store, room->conversation_id, &error) ||
-       !gh_store_forget_conversation(self->store, room->conversation_id, &error)))
-    g_message("Groundhog could not drop a group the relay did not create: %s", error->message);
-  gh_conversation_store_remove(self->conversations, room->room_id);
+  if (id <= 0)
+    return TRUE;
+  if (!gh_store_begin(store, error))
+    return FALSE;
+  if (!gh_store_forget_conversation(store, id, error) ||
+      !gh_store_nip29_delete_group(store, id, error)) {
+    gh_store_rollback(store);
+    return FALSE;
+  }
+  return gh_store_commit(store, error);
+}
+
+static void
+project_room_removal(GhNip29Room *room)
+{
+  if (!room->service)
+    return;
+  g_autoptr(GhNip29Service) self = g_object_ref(room->service);
+  g_autoptr(GhNip29Room) hold = g_object_ref(room);
+  g_autofree gchar *url = g_strdup(room_relay(room));
+  gboolean awaiting = room->awaiting_state;
+  room->awaiting_state = FALSE;
   guint position = 0;
   if (g_ptr_array_find(self->rooms, room, &position)) {
     g_hash_table_remove(self->by_key, room->key);
@@ -2849,8 +2862,87 @@ room_discard_now(gpointer data)
     thread_cancel(room);
     room->service = NULL;
     room_show(self, room, FALSE);
-    g_ptr_array_remove_index(self->rooms, position);
+    g_ptr_array_remove(self->rooms, room);
   }
+  if (self->conversations)
+    gh_conversation_store_remove(self->conversations, room->room_id);
+  Relay *relay = awaiting && self->relays ? g_hash_table_lookup(self->relays, url) : NULL;
+  if (relay)
+    relay_resubscribe(relay);
+}
+
+typedef struct {
+  GhNip29Room *room;
+  GTask *task;
+  gint64 id;
+} RoomRemoval;
+
+static gboolean
+write_room_removal(GhStore *store, gpointer data, GError **error)
+{
+  RoomRemoval *removal = data;
+  return persist_room_removal(store, removal->id, error);
+}
+
+static void
+room_removal_done(gpointer data, const GError *error)
+{
+  RoomRemoval *removal = data;
+  GhNip29Room *room = removal->room;
+  room->removing = FALSE;
+  if (!error)
+    project_room_removal(room);
+  else if (room->service)
+    room_save(room); /* restore the coalesced save canceled by removal */
+  if (removal->task) {
+    if (error)
+      g_task_return_error(removal->task, g_error_copy(error));
+    else
+      g_task_return_boolean(removal->task, TRUE);
+  } else if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+    g_message("Groundhog could not drop a group the relay did not create: %s", error->message);
+  }
+}
+
+static void
+room_removal_free(gpointer data)
+{
+  RoomRemoval *removal = data;
+  g_clear_object(&removal->task);
+  g_object_unref(removal->room);
+  g_free(removal);
+}
+
+static void
+queue_room_removal(GhNip29Room *room, GTask *task)
+{
+  GhStore *store = room->service->store;
+  room_save_cancel(room);
+  room->removing = TRUE;
+  RoomRemoval *removal = g_new0(RoomRemoval, 1);
+  removal->task = task ? g_object_ref(task) : NULL;
+  removal->room = g_object_ref(room);
+  removal->id = room->conversation_id;
+  if (gh_store_has_worker(store)) {
+    gh_store_submit_metadata(store, write_room_removal, room_removal_done, removal,
+                             room_removal_free);
+  } else {
+    g_autoptr(GError) error = NULL;
+    write_room_removal(store, removal, &error);
+    room_removal_done(removal, error);
+    room_removal_free(removal);
+  }
+}
+
+/* A group the relay did not create is not kept: its record and room go
+ * after the store worker commits their removal. */
+static gboolean
+room_discard_now(gpointer data)
+{
+  GhNip29Room *room = data;
+  room->discard_idle = 0;
+  if (room->service && room->service->store && !room->removing && room->join == GH_NIP29_JOIN_NONE)
+    queue_room_removal(room, NULL);
   return G_SOURCE_REMOVE;
 }
 
@@ -3483,6 +3575,10 @@ gh_nip29_service_join(GhNip29Service *self, const gchar *relay_url, const gchar 
     return NULL;
   }
   GhNip29Room *room = g_hash_table_lookup(self->by_key, key);
+  if (room && room->removing) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PENDING, "This group is being removed");
+    return NULL;
+  }
   if (room && (room->join == GH_NIP29_JOIN_MEMBER || room->join == GH_NIP29_JOIN_REQUESTING ||
                room->join == GH_NIP29_JOIN_PENDING))
     return g_object_ref(room);
@@ -5323,38 +5419,58 @@ gh_nip29_service_reset_latest(GhNip29Service *self, GhConversation *conversation
   return TRUE;
 }
 
-gboolean
-gh_nip29_service_forget(GhNip29Service *self, GhNip29Room *room, GError **error)
+static gboolean
+can_forget_room(GhNip29Service *self, GhNip29Room *room, GError **error)
 {
-  g_return_val_if_fail(GH_IS_NIP29_SERVICE(self), FALSE);
-  if (!GH_IS_NIP29_ROOM(room) || room->service != self || join_subscribed(room->join)) {
+  if (!GH_IS_NIP29_ROOM(room) || room->service != self || !self->store ||
+      join_subscribed(room->join)) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
                         "Leave the group before forgetting it");
     return FALSE;
   }
-  room_save_cancel(room);
-  gint64 id = room->conversation_id;
-  if (id > 0 && (!gh_store_nip29_delete_group(self->store, id, error) ||
-                 !gh_store_forget_conversation(self->store, id, error)))
+  if (room->removing) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PENDING, "This group is being removed");
     return FALSE;
-  gh_conversation_store_remove(self->conversations, room->room_id);
-  gboolean was_reading = room->awaiting_state;
-  room->awaiting_state = FALSE;
-  g_autofree gchar *url = g_strdup(room_relay(room));
-  guint position = 0;
-  if (g_ptr_array_find(self->rooms, room, &position)) {
-    g_hash_table_remove(self->by_key, room->key);
-    g_hash_table_remove(self->by_room_id, room->room_id);
-    thread_cancel(room);
-    room->service = NULL;
-    room_show(self, room, FALSE);
-    g_ptr_array_remove_index(self->rooms, position);
   }
-  /* Its state is no longer asked for. */
-  Relay *relay = was_reading ? g_hash_table_lookup(self->relays, url) : NULL;
-  if (relay)
-    relay_resubscribe(relay);
   return TRUE;
+}
+
+gboolean
+gh_nip29_service_forget(GhNip29Service *self, GhNip29Room *room, GError **error)
+{
+  g_return_val_if_fail(GH_IS_NIP29_SERVICE(self), FALSE);
+  if (!can_forget_room(self, room, error))
+    return FALSE;
+  room_save_cancel(room);
+  if (!persist_room_removal(self->store, room->conversation_id, error)) {
+    room_save(room);
+    return FALSE;
+  }
+  project_room_removal(room);
+  return TRUE;
+}
+
+void
+gh_nip29_service_forget_async(GhNip29Service *self, GhNip29Room *room,
+                             GAsyncReadyCallback callback, gpointer data)
+{
+  g_return_if_fail(GH_IS_NIP29_SERVICE(self));
+  g_autoptr(GTask) task = g_task_new(self, NULL, callback, data);
+  g_task_set_source_tag(task, gh_nip29_service_forget_async);
+  g_autoptr(GError) error = NULL;
+  if (!can_forget_room(self, room, &error)) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  queue_room_removal(room, task);
+}
+
+gboolean
+gh_nip29_service_forget_finish(GhNip29Service *self, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, self) &&
+                        g_async_result_is_tagged(result, gh_nip29_service_forget_async), FALSE);
+  return g_task_propagate_boolean(G_TASK(result), error);
 }
 
 /* ---- Workspace admission --------------------------------------------------- */

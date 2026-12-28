@@ -340,6 +340,8 @@ gboolean gh_nip29_service_reset_latest(GhNip29Service *self, GhConversation *con
  * REMOVED): its record, its conversation (a tombstone keeps backfill out,
  * charter ST-9) and its room. G_IO_ERROR_INVALID_ARGUMENT otherwise. */
 gboolean gh_nip29_service_forget(GhNip29Service *self, GhNip29Room *room, GError **error);
+void gh_nip29_service_forget_async(GhNip29Service *, GhNip29Room *, GAsyncReadyCallback, gpointer);
+gboolean gh_nip29_service_forget_finish(GhNip29Service *, GAsyncResult *, GError **);
 
 GhNip29Op *gh_nip29_service_send_with_tags(GhNip29Service *self, GhNip29Room *room,
     const gchar *text, GPtrArray *tags, GError **error);

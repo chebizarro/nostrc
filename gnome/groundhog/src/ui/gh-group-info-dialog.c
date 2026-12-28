@@ -830,16 +830,29 @@ action_forget(GtkWidget *widget, const gchar *name, GVariant *parameter)
 }
 
 static void
+room_forgotten(GObject *source, GAsyncResult *result, gpointer data)
+{
+  GWeakRef *ref = data;
+  g_autoptr(GhGroupInfoDialog) self = g_weak_ref_get(ref);
+  g_weak_ref_clear(ref);
+  g_free(ref);
+  g_autoptr(GError) error = NULL;
+  if (!gh_nip29_service_forget_finish(GH_NIP29_SERVICE(source), result, &error) &&
+      self && !self->closing && self->service == GH_NIP29_SERVICE(source)) {
+    g_message("Groundhog could not remove a group: %s", error->message);
+    toast(self, _("This group couldn’t be removed"));
+  }
+}
+
+static void
 on_forget_response(AdwAlertDialog *dialog, const gchar *response, GhGroupInfoDialog *self)
 {
   (void)dialog;
   if (g_strcmp0(response, "forget-confirm") != 0 || !self->service)
     return;
-  g_autoptr(GError) error = NULL;
-  if (!gh_nip29_service_forget(self->service, self->room, &error)) {
-    g_message("Groundhog could not remove a group: %s", error->message);
-    toast(self, _("This group couldn’t be removed"));
-  }
+  GWeakRef *ref = g_new0(GWeakRef, 1);
+  g_weak_ref_init(ref, self);
+  gh_nip29_service_forget_async(self->service, self->room, room_forgotten, ref);
   /* The room left the service: on_rooms_changed() closes the dialog. */
 }
 
