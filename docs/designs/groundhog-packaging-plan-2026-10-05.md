@@ -68,6 +68,12 @@ unstable/24.11+.
 
 ## Targets
 
+> AppImage update (nostrc-h3kh): the [experimental Groundhog recipe](../../gnome/groundhog/packaging/appimage/README.md)
+> uses same-mount sibling trust (nostrc-mevv). Its opt-in bundled signer mode
+> starts Grotto and the daemon for that launch instead of registering native
+> D-Bus services. The older blocker and activation plan below are historical;
+> release acceptance remains separate.
+
 ### Flatpak (primary)
 - Manifest `gnome/groundhog/packaging/flatpak/org.nostr.Groundhog.yml`,
   GNOME 47 runtime (48 when it ships libadwaita we need nothing newer from).
