@@ -1655,8 +1655,10 @@ MARMOT_API MarmotError marmot_save_created_message(Marmot *m,
  *   as undecryptable (MARMOT_ERR_NIP44) again.  Offered again, a retained
  *   Commit is MARMOT_ERR_WRONG_EPOCH; the same Commit as one applied is
  *   MARMOT_RESULT_OWN_MESSAGE (e.g. our own, echoed).  When another branch
- *   becomes canonical, result->convergence says which Commits it superseded
- *   and which delivered messages it withdrew (see MarmotMessageResult); the
+ *   becomes canonical, result->convergence says which Commits it superseded,
+ *   which delivered messages it withdrew and which messages withdrawn
+ *   earlier it restored, their branch being canonical again (since 0.14.1,
+ *   nostrc-su0v; see MarmotMessageResult); the
  *   group's epoch may then go down -- offer held events again then too.  A
  *   Commit older than the retained epochs is MARMOT_ERR_WRONG_EPOCH.  The
  *   retained competing Commits are bounded (32, 4 per committer), the

@@ -8490,6 +8490,83 @@ test_depth2_branch_child_first(void)
     trio_clear(&t);
 }
 
+static bool
+result_restores(const MarmotMessageResult *r, const char *event_json)
+{
+    NostrEvent *ev = nostr_event_new();
+    CHECK(ev && nostr_event_deserialize_compact(ev, event_json, NULL), "event");
+    char *id_hex = nostr_event_get_id(ev);
+    CHECK(id_hex, "event id");
+    bool found = false;
+    for (size_t i = 0; i < r->convergence.restored_count; i++)
+        found = found || strcmp(r->convergence.restored_message_ids[i], id_hex) == 0;
+    free(id_hex);
+    nostr_event_free(ev);
+    return found;
+}
+
+/* nostrc-su0v: a branch that lost and wins again gets its delivered
+ * messages back (convergence.md: messages that decrypt on the selected
+ * branch are accepted).  Bob reads Alice's E+1 message on her rename's
+ * branch; Charlie's deeper branch withdraws it, and Bob reads Charlie's
+ * message there; Alice -- who saw none of it -- goes on, and her branch
+ * wins again (depth 2 each; her privileged rename beats Charlie's
+ * self-update): her message is restored, Charlie's withdrawn.  Across a
+ * restart, so the record is stored. */
+static void
+test_reorg_back_restores_withdrawn(void)
+{
+    Trio t;
+    trio_init(&t);
+    char *rename = rename_group(&t.alice, &t.gid, "Alice's");
+    char *c1 = self_update(&t.charlie, &t.gid);
+    char *c2 = self_update(&t.charlie, &t.gid);
+    expect_commit(&t.bob, rename, "Bob applies Alice's rename");
+    char *ma = app_message(&t.alice, &t.gid, "Alice at E+1");
+    expect_app(&t.bob, ma, "Bob reads Alice's E+1 message");
+    expect_lost(&t.bob, &t.gid, c1, "depth 1 each: the privileged rename wins");
+    MarmotMessageResult r;
+    MarmotError err = deliver_result(&t.bob, c2, &r);
+    CHECK(err == MARMOT_OK && r.convergence.branch_recovered && result_invalidates(&r, ma) &&
+              r.convergence.restored_count == 0,
+          "Charlie's deeper branch withdraws Alice's message: %d", err);
+    marmot_message_result_free(&r);
+    char *mc = app_message(&t.charlie, &t.gid, "Charlie at E+2");
+    expect_app(&t.bob, mc, "Bob reads Charlie's message on his branch");
+
+    restart(&t.bob);
+    char *a2 = rename_group(&t.alice, &t.gid, "Alice again");
+    err = deliver_result(&t.bob, a2, &r);
+    CHECK(err == MARMOT_OK && r.type == MARMOT_RESULT_COMMIT && r.convergence.branch_recovered,
+          "Alice's branch wins again: %d", err);
+    CHECK(result_invalidates(&r, mc) && !result_invalidates(&r, ma), "Charlie's message withdrawn");
+    CHECK(result_restores(&r, ma) && r.convergence.restored_count == 1,
+          "Alice's message restored (%zu restored)", r.convergence.restored_count);
+    marmot_message_result_free(&r);
+    CHECK(stored_message_state(&t.bob, ma) == MARMOT_MSG_STATE_PROCESSED, "ma processed again");
+    CHECK(stored_message_state(&t.bob, mc) == MARMOT_MSG_STATE_EPOCH_INVALIDATED,
+          "mc invalidated");
+    CHECK(deliver(&t.bob, ma, &err, NULL) == MARMOT_RESULT_OWN_MESSAGE && err == MARMOT_OK,
+          "ma offered again is a duplicate: %d", err);
+
+    /* And back once more: Charlie's message returns, Alice's goes. */
+    char *c3 = self_update(&t.charlie, &t.gid);
+    err = deliver_result(&t.bob, c3, &r);
+    CHECK(err == MARMOT_OK && r.convergence.branch_recovered, "Charlie's deeper again: %d", err);
+    CHECK(result_restores(&r, mc) && result_invalidates(&r, ma) && r.convergence.restored_count == 1,
+          "the swap reverses");
+    marmot_message_result_free(&r);
+    CHECK(stored_message_state(&t.bob, mc) == MARMOT_MSG_STATE_PROCESSED, "mc processed again");
+    free(c3);
+    free(a2);
+    free(mc);
+    free(ma);
+    free(rename);
+    free(c1);
+    free(c2);
+    trio_clear(&t);
+}
+
 /* The kind:445 `event` of `epoch` (as `sealer` holds it) with its MLS bytes
  * changed by `edit` (NULL: unchanged) and sealed again under `exporter`. */
 static char *
@@ -9258,6 +9335,7 @@ main(int argc, char **argv)
     RUN(test_witnesses_count_accounts);
     RUN(test_three_concurrent_commits);
     RUN(test_depth2_branch_child_first);
+    RUN(test_reorg_back_restores_withdrawn);
     RUN(test_lost_ack_recovered_by_branch);
     RUN(test_branch_flood_is_bounded);
     RUN(test_linear_commit_after_committer_cap);

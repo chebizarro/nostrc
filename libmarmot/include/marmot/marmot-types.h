@@ -625,7 +625,8 @@ typedef struct {
      *  is in commit.updated_group for a COMMIT result, else read it again),
      *  and the application messages delivered on the losing branch are
      *  withdrawn -- their stored copies are MARMOT_MSG_STATE_EPOCH_INVALIDATED.
-     *  A losing branch stays retained and may still win later. */
+     *  A losing branch stays retained and may still win later: then the
+     *  messages it had delivered are restored (restored_message_ids). */
     struct {
         /** Another branch became canonical. */
         bool branch_recovered;
@@ -639,6 +640,14 @@ typedef struct {
          *  messages withdrawn. */
         char **invalidated_message_ids;
         size_t invalidated_count;
+        /** Since 0.14.1 (nostrc-su0v): outer kind:445 event ids (hex,
+         *  caller-owned) of stored messages an earlier branch change
+         *  withdrew whose branch is canonical again: they are delivered
+         *  again -- their stored copies have their earlier state back
+         *  (read them from storage; their processed markers stay, so the
+         *  same events offered again are MARMOT_RESULT_OWN_MESSAGE). */
+        char **restored_message_ids;
+        size_t restored_count;
     } convergence;
 
     /** Since 0.14.1 (nostrc-8gbp): the roster immediately after this

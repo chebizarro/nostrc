@@ -138,6 +138,18 @@ typedef struct {
                                    of it, without rebuilding it (M1) */
 } ConvBranchSecret;
 
+/* nostrc-su0v: a stored message a branch change withdrew, with the Commit
+ * that entered the epoch it was read in on its branch: it is restored when
+ * that Commit's branch is canonical again.  Kept while its epoch is
+ * retained, at most CONV_MAX_WITHDRAWN (the newest epochs). */
+#define CONV_MAX_WITHDRAWN 512
+typedef struct {
+    uint8_t  id[32];       /* outer kind:445 event id */
+    uint8_t  digest[32];   /* SHA-256 of the Commit that entered `epoch` there */
+    uint64_t epoch;
+    uint8_t  state;        /* its MarmotMessageState before the withdrawal */
+} ConvWithdrawn;
+
 /* The retained-parent record, whole. */
 typedef struct {
     ConvEntry        entries[CONV_MAX_REWIND_COMMITS];  /* [0]: tip-1, [1]: tip-2, ... */
@@ -148,6 +160,8 @@ typedef struct {
     size_t           n_wits;
     ConvBranchSecret secrets[CONV_MAX_CANDIDATES];
     size_t           n_secrets;
+    ConvWithdrawn    withdrawn[CONV_MAX_WITHDRAWN];
+    size_t           n_withdrawn;
 } ConvHistory;
 
 MARMOT_TEST_API void conv_history_clear(ConvHistory *h);

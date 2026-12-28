@@ -534,6 +534,19 @@ unreleased 0.14.1 declaration; no libmarmot release tag exists.
   capped at 32, the persisted cache, so the defaults (1000 / 100) behave as
   before. A smaller configured window also stops older cached keys from
   being used. No state format change.
+- **A branch that wins again gets its messages back (nostrc-su0v).**
+  `MarmotMessageResult.convergence` adds `restored_message_ids` /
+  `restored_count` (rebuild consumers). When a reorg makes a branch canonical
+  again, the stored messages an earlier reorg withdrew from that branch get
+  their earlier state back and are listed there. Their processed markers stay,
+  so offering the same events again is `MARMOT_RESULT_OWN_MESSAGE`.
+  Applications that hid `invalidated_message_ids` should show these again.
+  Each withdrawn message is recorded in the retained-parent record
+  (`mls_group_parent`, an optional trailer written only while there are any)
+  with the Commit that entered its epoch on its branch. At most 512 are kept,
+  for retained epochs only. libmarmot 0.12.0 to 0.14.0 refuse a record that
+  has the trailer, as with earlier trailers: after a downgrade, late messages
+  and competing Commits fail closed until the next Commit.
 - **A duplicate Welcome consumes a single-use KeyPackage (nostrc-izss).** A
   Welcome for a group we already joined (`MARMOT_ERR_WELCOME_ALREADY_ACCEPTED`)
   that opened with a non-last-resort KeyPackage now deletes that init key in

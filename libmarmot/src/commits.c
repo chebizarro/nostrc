@@ -1301,6 +1301,8 @@ history_advance(ConvHistory *old, const MlsGroup *pre, const MlsGroup *post,
         if (old->wits[i].epoch >= anchor) h->wits[h->n_wits++] = old->wits[i];
     for (size_t i = 0; old && i < old->n_secrets; i++)
         if (old->secrets[i].epoch >= anchor) h->secrets[h->n_secrets++] = old->secrets[i];
+    for (size_t i = 0; old && i < old->n_withdrawn; i++)
+        if (old->withdrawn[i].epoch >= anchor) h->withdrawn[h->n_withdrawn++] = old->withdrawn[i];
     *out = h;
     return MARMOT_OK;
 }
@@ -3680,6 +3682,10 @@ conv_retained(const ConvTree *t, const ConvHistory *h, int sel, int fork, bool d
         memcpy(s->exporter, nd->state->epoch_secrets.exporter_secret, 32);
         memcpy(s->sender_data, nd->state->epoch_secrets.sender_data_secret, 32);
     }
+    /* Withdrawn messages of epochs still retained (nostrc-su0v). */
+    out->n_withdrawn = 0;
+    for (size_t i = 0; i < h->n_withdrawn; i++)
+        if (h->withdrawn[i].epoch >= anchor) out->withdrawn[out->n_withdrawn++] = h->withdrawn[i];
     return MARMOT_OK;
 }
 
@@ -3932,6 +3938,91 @@ invalidate_messages(Marmot *m, const MarmotGroupId *gid, uint64_t after, uint64_
     return MARMOT_OK;
 }
 
+/* nostrc-su0v: after a reorg's withdrawal (the UNDO_MESSAGE records from
+ * `first_undo` on), give back the messages an earlier reorg withdrew from
+ * the branch now selected -- each recorded with the Commit that entered
+ * its epoch there, so only that branch's -- and record the ones withdrawn
+ * now, each with the losing branch's Commit of its epoch, in `nh`.  The
+ * restored messages' outer ids go to `restored`; their copies are kept in
+ * `pages` for the undo log. */
+static MarmotError
+conv_withdrawals(Marmot *m, const ConvTree *t, const int *path, size_t plen, size_t fork_at,
+                 int fork, UndoLog *u, size_t first_undo, ConvHistory *nh,
+                 MarmotMessage ****pages, size_t **page_lens, size_t *n_pages,
+                 char ***restored, size_t *n_restored)
+{
+    MarmotStorage *s = m->storage;
+    size_t withdrawn_end = u->n;
+    size_t keep = 0;
+    for (size_t i = 0; i < nh->n_withdrawn; i++) {
+        const ConvWithdrawn w = nh->withdrawn[i];
+        bool selected = false;
+        for (size_t k = fork_at + 1; k < plen && !selected; k++) {
+            const ConvNode *nd = &t->nodes[path[k]];
+            selected = nd->epoch == w.epoch && memcmp(nd->key.digest, w.digest, 32) == 0;
+        }
+        if (!selected) {
+            nh->withdrawn[keep++] = w;
+            continue;
+        }
+        if (!s->find_message_by_id) continue;
+        MarmotMessage *msg = NULL;
+        MarmotError err = s->find_message_by_id(s->ctx, w.id, &msg);
+        if (err == MARMOT_ERR_STORAGE_NOT_FOUND || (err == MARMOT_OK && !msg)) continue;
+        if (err != MARMOT_OK) return err;
+        if (msg->state != MARMOT_MSG_STATE_EPOCH_INVALIDATED) {   /* deleted since */
+            marmot_message_free(msg);
+            continue;
+        }
+        MarmotMessage **one = malloc(sizeof(*one));
+        if (!one) {
+            marmot_message_free(msg);
+            return MARMOT_ERR_MEMORY;
+        }
+        one[0] = msg;
+        err = page_keep(one, 1, pages, page_lens, n_pages);
+        if (err != MARMOT_OK) return err;
+        UndoRec *r = undo_push(u);
+        if (!r) return MARMOT_ERR_MEMORY;
+        r->kind = UNDO_MESSAGE;
+        r->msg = msg;
+        r->state = msg->state;
+        msg->state = (MarmotMessageState)w.state;
+        err = s->save_message(s->ctx, msg);
+        if (err != MARMOT_OK) {
+            msg->state = r->state;
+            u->n--;
+            return err;
+        }
+        if (list_add(restored, n_restored, marmot_hex_encode(msg->id, 32)) != 0)
+            return MARMOT_ERR_MEMORY;
+    }
+    nh->n_withdrawn = keep;
+    for (size_t i = first_undo; i < withdrawn_end; i++) {
+        const UndoRec *r = &u->recs[i];
+        if (r->kind != UNDO_MESSAGE) continue;
+        const ConvNode *lost = NULL;
+        for (int k = t->tip; k >= 0 && k != fork && !lost; k = t->nodes[k].parent)
+            if (t->nodes[k].epoch == r->msg->epoch) lost = &t->nodes[k];
+        if (!lost) continue;
+        size_t at = nh->n_withdrawn;
+        if (at == CONV_MAX_WITHDRAWN) {   /* full: the oldest epoch's goes */
+            at = 0;
+            for (size_t j = 1; j < nh->n_withdrawn; j++)
+                if (nh->withdrawn[j].epoch < nh->withdrawn[at].epoch) at = j;
+            if (nh->withdrawn[at].epoch > r->msg->epoch) continue;
+        } else {
+            nh->n_withdrawn++;
+        }
+        ConvWithdrawn *w = &nh->withdrawn[at];
+        memcpy(w->id, r->msg->id, 32);
+        memcpy(w->digest, lost->key.digest, 32);
+        w->epoch = r->msg->epoch;
+        w->state = (uint8_t)r->state;
+    }
+    return MARMOT_OK;
+}
+
 /* convergence.md "Applying the selected branch": make the branch ending at
  * node `sel` (a state) canonical in one observer-atomic step -- its states
  * and exporter secrets, the retained history, the group record and, for a
@@ -3966,8 +4057,8 @@ conv_install(Marmot *m, MarmotGroup *group, const MlsGroup *cur, const ConvHisto
     UndoLog undo = { 0 };
     MarmotMessage ***pages = NULL;
     size_t *page_lens = NULL, n_pages = 0;
-    char **invalidated = NULL, **superseded = NULL;
-    size_t n_invalidated = 0, n_superseded = 0;
+    char **invalidated = NULL, **superseded = NULL, **restored = NULL;
+    size_t n_invalidated = 0, n_superseded = 0, n_restored = 0;
     uint8_t *state_blob = NULL, *rec_blob = NULL;
     size_t state_len = 0, rec_len = 0;
     MarmotGroupDataExtension *gde = NULL;
@@ -4081,11 +4172,26 @@ conv_install(Marmot *m, MarmotGroup *group, const MlsGroup *cur, const ConvHisto
     }
     if (err == MARMOT_OK) err = s->save_group(s->ctx, group);
     if (err == MARMOT_OK && reorg) {
+        size_t first_undo = undo.n;
         err = invalidate_messages(m, gid, t->nodes[fork].epoch, cur->epoch, &undo, &pages,
                                   &page_lens, &n_pages, &invalidated, &n_invalidated);
         for (int k = t->tip; err == MARMOT_OK && k != fork; k = t->nodes[k].parent)
             if (list_add(&superseded, &n_superseded, marmot_hex_encode(t->nodes[k].key.digest, 32)) != 0)
                 err = MARMOT_ERR_MEMORY;
+        /* nostrc-su0v: give back what this branch delivered before, and
+         * remember what goes now; the record is written again with them. */
+        size_t had = nh->n_withdrawn;
+        if (err == MARMOT_OK)
+            err = conv_withdrawals(m, t, path, plen, fork_at, fork, &undo, first_undo, nh, &pages,
+                                   &page_lens, &n_pages, &restored, &n_restored);
+        if (err == MARMOT_OK && (had > 0 || nh->n_withdrawn > 0)) {
+            free_secret(rec_blob, rec_len);
+            rec_blob = NULL;
+            if (conv_history_encode(nh, &rec_blob, &rec_len) != 0)
+                err = MARMOT_ERR_SERIALIZATION;
+            else
+                err = s->mls_store(s->ctx, PARENT_LABEL, gid->data, gid->len, rec_blob, rec_len);
+        }
     }
     if (err != MARMOT_OK) goto fail;
 
@@ -4122,8 +4228,10 @@ conv_install(Marmot *m, MarmotGroup *group, const MlsGroup *cur, const ConvHisto
         result->convergence.superseded_count = n_superseded;
         result->convergence.invalidated_message_ids = invalidated;
         result->convergence.invalidated_count = n_invalidated;
-        superseded = invalidated = NULL;
-        n_superseded = n_invalidated = 0;
+        result->convergence.restored_message_ids = restored;
+        result->convergence.restored_count = n_restored;
+        superseded = invalidated = restored = NULL;
+        n_superseded = n_invalidated = n_restored = 0;
     }
     goto out;
 
@@ -4157,6 +4265,8 @@ out:
     free(page_lens);
     for (size_t i = 0; i < n_invalidated; i++) free(invalidated[i]);
     free(invalidated);
+    for (size_t i = 0; i < n_restored; i++) free(restored[i]);
+    free(restored);
     for (size_t i = 0; i < n_superseded; i++) free(superseded[i]);
     free(superseded);
     free_secret(state_blob, state_len);
@@ -4196,6 +4306,8 @@ conv_keep(Marmot *m, const MarmotGroupId *gid, const MlsGroup *cur, ConvHistory 
         h->n_wits = nh->n_wits;
         memcpy(h->secrets, nh->secrets, sizeof(h->secrets));
         h->n_secrets = nh->n_secrets;
+        memcpy(h->withdrawn, nh->withdrawn, sizeof(h->withdrawn));
+        h->n_withdrawn = nh->n_withdrawn;
         nh->n_cands = 0;
         err = h->n_entries > 0 ? history_store(m, gid->data, gid->len, h) : MARMOT_OK;
     }
