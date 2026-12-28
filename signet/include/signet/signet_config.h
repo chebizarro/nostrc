@@ -110,6 +110,9 @@ typedef enum {
  * @n_allowed_kinds: n allowed kinds value.
  * @rate_limit_rpm: 0 = unlimited.
  * @replay_max_entries: replay max entries value.
+ * @replay_max_entries_per_client: most unexpired NIP-46 request ids one bound
+ *   client may hold within the retention window; further requests are refused
+ *   with replay_full until older ids expire.
  * @replay_ttl_seconds: replay ttl seconds value.
  * @replay_skew_seconds: replay skew seconds value.
  * @audit_path: audit path value.
@@ -182,6 +185,7 @@ typedef struct {
 
   /* --- [replay] --- */
   size_t replay_max_entries;
+  size_t replay_max_entries_per_client;
   uint32_t replay_ttl_seconds;
   uint32_t replay_skew_seconds;
 

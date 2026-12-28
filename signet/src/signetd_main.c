@@ -689,7 +689,8 @@ int main(int argc, char **argv) {
     .max_entries = cfg.replay_max_entries,
     .ttl_seconds = cfg.replay_ttl_seconds,
     .skew_seconds = cfg.replay_skew_seconds,
-    .max_entries_per_scope = 512,
+    /* One client can never hold more than the whole cache. */
+    .max_entries_per_scope = MIN(cfg.replay_max_entries_per_client, cfg.replay_max_entries),
     .refuse_when_full = true,
   };
   SignetReplayCache *replay = signet_replay_cache_new(&replay_cfg);

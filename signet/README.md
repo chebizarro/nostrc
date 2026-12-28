@@ -281,6 +281,10 @@ rate_limit_rpm = 0
 # Supported deployment: preflight narrows this to 1..120.
 [replay]
 max_entries = 50000
+# Most request ids one bound client may hold within ttl_seconds; a client
+# above it is refused with replay_full until older ids expire. Size it to an
+# agent's signer calls per ttl_seconds (a gift-wrapped message costs three).
+max_entries_per_client = 4096
 ttl_seconds = 600
 skew_seconds = 120
 

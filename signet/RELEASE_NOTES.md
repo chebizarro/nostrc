@@ -2,6 +2,11 @@
 
 ## 0.10.0 (Unreleased)
 
+- `[replay] max_entries_per_client` (default 4096) replaces the fixed limit of
+  512 request ids per bound client per retention window. With the default
+  `ttl_seconds = 600` the fixed limit allowed a client under one signer call a
+  second and refused working agents with `replay_full`. Unbound senders keep
+  their separate, smaller budget.
 - A store written by a Signet linked against SQLCipher 3 (images built on
   Debian bookworm) now opens under SQLCipher 4 (trixie images). On the first
   writable open it is converted in place: the write-ahead log is folded in,
