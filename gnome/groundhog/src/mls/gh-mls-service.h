@@ -14,6 +14,7 @@
 #include "gh-dm-inbox.h"
 #include "gh-inbox-resolver.h"
 #include "gh-store.h"
+#include "gh-store-mls.h"
 #include "gh-store-social.h"
 
 G_BEGIN_DECLS
@@ -1083,6 +1084,8 @@ gboolean gh_mls_service_dismiss_refused_invite(GhMlsService *self, const gchar *
                                                GError **error);
 
 /* Store-backed directional paging of an open encrypted-group conversation. */
+gboolean gh_mls_service_try_page_worker(GhMlsService *, GhConversation *, GhStoreMlsPageDirection,
+                                        guint limit, GCancellable *, GAsyncReadyCallback, gpointer);
 gboolean gh_mls_service_load_older(GhMlsService *self, GhConversation *conversation,
                                    guint limit, guint *out_loaded, GError **error);
 gboolean gh_mls_service_load_newer(GhMlsService *self, GhConversation *conversation,

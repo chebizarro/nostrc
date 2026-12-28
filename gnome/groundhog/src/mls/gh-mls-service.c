@@ -13355,6 +13355,16 @@ gh_mls_service_init(GhMlsService *self)
 }
 
 gboolean
+gh_mls_service_try_page_worker(GhMlsService *self, GhConversation *conversation,
+                               GhStoreMlsPageDirection direction, guint limit,
+                               GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)
+{
+  g_return_val_if_fail(GH_IS_MLS_SERVICE(self), FALSE);
+  return self->rooms && gh_store_mls_try_page_worker(self->rooms, conversation, direction,
+                                                     limit, cancel, callback, data);
+}
+
+gboolean
 gh_mls_service_load_older(GhMlsService *self, GhConversation *conversation,
                           guint limit, guint *out_loaded, GError **error)
 {

@@ -2855,6 +2855,39 @@ onboarding_store_changed(GhAccountStore *store, GhOnboardingView *view)
 #endif
 #endif
 
+#if GROUNDHOG_HAVE_MLS_UI
+static gboolean
+group_ui_try_older_worker(GhConversation *conversation, GCancellable *cancel,
+                         GAsyncReadyCallback callback, gpointer callback_data, gpointer data)
+{
+  GhAppServices *self = data;
+  if (gh_conversation_get_backend(conversation) == GH_CONVERSATION_BACKEND_MLS) {
+    GhMlsService *service = mls_ui_service(self);
+    return service && gh_mls_service_try_page_worker(service, conversation, GH_STORE_MLS_PAGE_OLDER,
+      GH_CONVERSATION_WINDOW_PAGE, cancel, callback, callback_data);
+  }
+  GhStoreConversations *rooms = gh_account_store_get_conversations(self->account_store);
+  return rooms && gh_store_conversations_try_load_older_worker(rooms, conversation,
+    GH_CONVERSATION_WINDOW_PAGE, cancel, callback, callback_data);
+}
+
+static gboolean
+group_ui_try_navigation_worker(GhConversation *conversation, gboolean latest, GCancellable *cancel,
+                              GAsyncReadyCallback callback, gpointer callback_data, gpointer data)
+{
+  GhAppServices *self = data;
+  if (gh_conversation_get_backend(conversation) == GH_CONVERSATION_BACKEND_MLS) {
+    GhMlsService *service = mls_ui_service(self);
+    return service && gh_mls_service_try_page_worker(service, conversation,
+      latest ? GH_STORE_MLS_PAGE_LATEST : GH_STORE_MLS_PAGE_NEWER,
+      GH_CONVERSATION_WINDOW_PAGE, cancel, callback, callback_data);
+  }
+  GhStoreConversations *rooms = gh_account_store_get_conversations(self->account_store);
+  return rooms && gh_store_conversations_try_navigate_worker(rooms, conversation, latest,
+    GH_CONVERSATION_WINDOW_PAGE, cancel, callback, callback_data);
+}
+#endif
+
 /* Store-backed pages for private and encrypted-group rooms. Relay groups
  * are dispatched by gh-group-ui.c. */
 static gboolean
@@ -3310,6 +3343,8 @@ gh_app_services_attach_window(GhAppServices *self, GhWindow *window)
   gh_group_ui_attach(window, &groups);
   sync_workspace_window(self, window);
 #if GROUNDHOG_HAVE_MLS_UI
+  gh_conversation_list_set_worker_history_source(window, group_ui_try_older_worker, self, NULL);
+  gh_conversation_list_set_worker_window_source(window, group_ui_try_navigation_worker, self, NULL);
   /* Encrypted groups (qp24.13 part 2), only while the flag is on
    * (gh-features.h; the guard is gh_mls_ui_attach_if_enabled(), tested):
    * after the group UI, whose New Group it extends. */

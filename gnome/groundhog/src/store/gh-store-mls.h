@@ -71,6 +71,16 @@ gboolean gh_store_mls_attach(GhStoreMls *self, GhConversationStore *model, guint
                              GError **error);
 /* Lists up to limit (1 to 1000) older messages of an attached group room;
  * *out_loaded (nullable) is how many. Nothing older is success with 0. */
+typedef enum {
+  GH_STORE_MLS_PAGE_OLDER,
+  GH_STORE_MLS_PAGE_NEWER,
+  GH_STORE_MLS_PAGE_LATEST,
+} GhStoreMlsPageDirection;
+
+/* FALSE means no worker; otherwise callback receives a boolean GTask. */
+gboolean gh_store_mls_try_page_worker(GhStoreMls *, GhConversation *, GhStoreMlsPageDirection,
+                                      guint limit, GCancellable *, GAsyncReadyCallback, gpointer);
+
 gboolean gh_store_mls_load_older(GhStoreMls *self, GhConversation *conversation, guint limit,
                                  guint *out_loaded, GError **error);
 gboolean gh_store_mls_load_newer(GhStoreMls *self, GhConversation *conversation, guint limit,

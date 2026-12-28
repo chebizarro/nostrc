@@ -304,6 +304,48 @@ enable_mls_receive_probe(App *app)
   spin_until(mls_receive_probe_ready, &installed, "the worker SQL probe");
 }
 
+typedef struct {
+  gboolean done;
+  gboolean ok;
+  GError *error;
+} MlsPageWait;
+
+static void
+mls_page_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  MlsPageWait *wait = data;
+  wait->ok = g_task_propagate_boolean(G_TASK(result), &wait->error);
+  wait->done = TRUE;
+}
+
+static gboolean
+mls_page_completed(gpointer data)
+{
+  return ((MlsPageWait *)data)->done;
+}
+
+static int
+deny_owner_mls_page(void *data, int action, const char *table, const char *column,
+                   const char *db, const char *trigger)
+{
+  (void)data; (void)db; (void)trigger;
+  return action == SQLITE_READ && g_strcmp0(table, "messages") == 0 &&
+         g_strcmp0(column, "raw_json") == 0 ? SQLITE_DENY : SQLITE_OK;
+}
+
+static void
+page_history(App *app, GhConversation *conversation, GhStoreMlsPageDirection direction)
+{
+  MlsPageWait wait = { 0 };
+  g_assert_true(gh_mls_service_try_page_worker(app->service, conversation, direction, 5,
+                                               NULL, mls_page_done, &wait));
+  g_assert_false(wait.done);
+  spin_until(mls_page_completed, &wait, "an encrypted-group page");
+  g_assert_no_error(wait.error);
+  g_assert_true(wait.ok);
+}
+
 static void rename_group(App *alice, GhMlsGroup *ga, const gchar *name);
 
 static void
@@ -336,6 +378,37 @@ test_receive_worker(gconstpointer data)
   }
   wait_message(bob, room, "worker MLS chat");
   g_assert_cmpstr(gh_message_get_sender(find_message(bob, room, "worker MLS chat")), ==, hex[ALICE]);
+
+  /* Exercise latest, older and newer through the service with owner-side
+   * raw payload access denied. Keep a loaded edge for both adjacent reads. */
+  send_text(alice, ga, "worker MLS next");
+  wait_message(bob, room, "worker MLS next");
+  GhConversation *conversation = gh_conversation_store_lookup(bob->model, room);
+  g_autoptr(GhMessage) first = g_list_model_get_item(G_LIST_MODEL(conversation), 0);
+  g_autoptr(GhMessage) second = g_list_model_get_item(G_LIST_MODEL(conversation), 1);
+  g_assert_nonnull(first);
+  g_assert_nonnull(second);
+  sqlite3 *db = gh_store_get_db(bob->store);
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_mls_page, NULL), ==, SQLITE_OK);
+  gh_conversation_window_clear(conversation);
+  page_history(bob, conversation, GH_STORE_MLS_PAGE_LATEST);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
+  gh_conversation_window_clear(conversation);
+  g_autoptr(GPtrArray) one = g_ptr_array_new();
+  g_ptr_array_add(one, first);
+  gh_conversation_window_add_newer(conversation, one, TRUE);
+  page_history(bob, conversation, GH_STORE_MLS_PAGE_NEWER);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
+  gh_conversation_window_clear(conversation);
+  one->pdata[0] = second;
+  GhConversationState tail = {
+    .accepted = TRUE, .has_older = TRUE, .floor_created_at = gh_message_get_created_at(second),
+    .floor_id = gh_message_get_rumor_id(second),
+  };
+  gh_conversation_restore(conversation, one, &tail);
+  page_history(bob, conversation, GH_STORE_MLS_PAGE_OLDER);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
+  g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
 
   wait_live(gb);
   g_assert_true(gh_store_exec(bob->store, "CREATE TRIGGER worker_commit BEFORE UPDATE "
