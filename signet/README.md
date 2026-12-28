@@ -520,6 +520,11 @@ With `connect_perms = pairing` (JSON: `"connect_perms":"pairing"`), the methods
 and kinds named in the connect **that consumes the one-time pairing secret** are
 added to the identity's allow lists and written back to the policy file. The
 secret is the operator's authorization; nothing is granted on a later connect.
+Grants are made only into a policy shaped like the one above: `default = deny`
+with an `allow_methods` list. Under `default = allow`, or with no method list,
+everything not denied is allowed already and a first list entry would narrow
+the policy, so it is left untouched. Likewise kinds are added only where
+signing is confined to a kind list or is being granted by this request.
 The allow lists belong to the identity, so a grant applies to every client
 bound to it: give clients that need different rights separate identities.
 `sign_event` is added only when signing then reaches the requested kinds and no
