@@ -6250,9 +6250,12 @@ test_rival_removal_replaces(void)
  * - 1) it still re-activates him; behind 5 the
  * removal is final first and the winner is refused -- Charlie stays ended
  * while the group, on the winner, keeps his leaf.  Changing the constant
- * must be a visible decision. */
+ * must be a visible decision.  `unsettled`: the branch messages arrive
+ * while not every group relay has answered (MARMOT_PROCESS_RELAYS_UNSETTLED):
+ * they never count, and the winner, from a relay that answers later, still
+ * re-activates him however many there were. */
 static void
-winner_after_its_branch(int behind, bool reactivates)
+winner_after_its_branch(int behind, bool reactivates, bool unsettled)
 {
     Trio t;
     trio_init(&t);
@@ -6265,7 +6268,11 @@ winner_after_its_branch(int behind, bool reactivates)
           err == MARMOT_OK, "the losing removal first: err=%d", err);
     for (int i = 0; i < behind; i++) {
         char *msg = app_message(&t.bob, &t.gid, "on the winner");
-        deliver(&t.charlie, msg, &err, NULL);
+        MarmotMessageResult r;
+        memset(&r, 0, sizeof(r));
+        err = marmot_process_message_ex(t.charlie.m, msg,
+                                        unsettled ? MARMOT_PROCESS_RELAYS_UNSETTLED : 0, &r);
+        marmot_message_result_free(&r);
         CHECK(err == MARMOT_ERR_USE_AFTER_EVICTION, "branch message %d: %d", i, err);
         free(msg);
     }
@@ -6290,8 +6297,51 @@ static void
 test_winner_after_its_branch(void)
 {
     /* Literal on purpose: the tolerance the README states. */
-    winner_after_its_branch(4, true);
-    winner_after_its_branch(5, false);
+    winner_after_its_branch(4, true, false);
+    winner_after_its_branch(5, false, false);
+    winner_after_its_branch(8, true, true);
+}
+
+/* nostrc-6njv: events processed before every group relay has answered do
+ * not count toward a contested removal's finality (nor are they remembered);
+ * the same events after that do.  An unknown flag is refused. */
+static void
+test_unsettled_events_do_not_finalize(void)
+{
+    Trio t;
+    trio_init(&t);
+    char *rm = NULL;
+    OK(marmot_remove_members(t.alice.m, &t.gid, (const uint8_t (*)[32]) t.charlie.pk, 1, &rm));
+    merge(&t.alice, &t.gid);
+    expect_commit(&t.bob, rm, "Bob applies the removal");
+    MarmotError err;
+    CHECK(deliver_state(&t.charlie, rm, &err, NULL) == MARMOT_GROUP_STATE_INACTIVE &&
+          err == MARMOT_OK, "removed: err=%d", err);
+    char *later[MARMOT_REMOVAL_FINAL_AFTER];
+    for (int i = 0; i < MARMOT_REMOVAL_FINAL_AFTER; i++) {
+        later[i] = later_event(&t, i);
+        MarmotMessageResult r;
+        memset(&r, 0, sizeof(r));
+        err = marmot_process_message_ex(t.charlie.m, later[i], MARMOT_PROCESS_RELAYS_UNSETTLED, &r);
+        marmot_message_result_free(&r);
+        CHECK(err == MARMOT_ERR_USE_AFTER_EVICTION, "unsettled event %d: %d", i, err);
+    }
+    CHECK(!removal_final(&t.charlie, &t.gid), "unsettled events do not make it final");
+    CHECK(has_state(&t.charlie, &t.gid, "mls_group"), "the keys are kept");
+    MarmotMessageResult r;
+    memset(&r, 0, sizeof(r));
+    CHECK(marmot_process_message_ex(t.charlie.m, later[0], 1u << 7, &r) == MARMOT_ERR_INVALID_ARG,
+          "an unknown flag");
+    for (int i = 0; i < MARMOT_REMOVAL_FINAL_AFTER; i++) {
+        deliver(&t.charlie, later[i], &err, NULL);
+        CHECK(err == MARMOT_ERR_USE_AFTER_EVICTION, "settled event %d: %d", i, err);
+        bool last = i + 1 == MARMOT_REMOVAL_FINAL_AFTER;
+        CHECK(removal_final(&t.charlie, &t.gid) == last, "final after %d settled: %d", i + 1, !last);
+        free(later[i]);
+    }
+    CHECK(!has_state(&t.charlie, &t.gid, "mls_group"), "the keys are gone");
+    free(rm);
+    trio_clear(&t);
 }
 
 /* ── Commits as PrivateMessages (RFC 9420 section 6.3; nostrc-dkiq) ─────
@@ -9365,6 +9415,7 @@ main(int argc, char **argv)
     RUN(test_removal_final_waits_for_parent);
     RUN(test_rival_removal_replaces);
     RUN(test_winner_after_its_branch);
+    RUN(test_unsettled_events_do_not_finalize);
     RUN(test_self_remove_leaves_for_everyone);
     RUN(test_self_remove_admin_and_authorization);
     RUN(test_self_remove_is_epoch_bound);

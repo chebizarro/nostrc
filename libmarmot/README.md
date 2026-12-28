@@ -534,6 +534,11 @@ unreleased 0.14.1 declaration; no libmarmot release tag exists.
   capped at 32, the persisted cache, so the defaults (1000 / 100) behave as
   before. A smaller configured window also stops older cached keys from
   being used. No state format change.
+- **Removal finality counts settled events only (nostrc-6njv).** New
+  `marmot_process_message_ex()` with `MarmotProcessFlags`;
+  `MARMOT_PROCESS_RELAYS_UNSETTLED` marks an event received before every group
+  relay answered, which never counts toward a contested removal's finality.
+  `marmot_process_message()` is unchanged.
 - **A branch that wins again gets its messages back (nostrc-su0v).**
   `MarmotMessageResult.convergence` adds `restored_message_ids` /
   `restored_count` (rebuild consumers). When a reorg makes a branch canonical
@@ -1817,10 +1822,15 @@ kind:445 failed as undecryptable.
   which is on the winner, keeps our leaf (as in N2 below). Only the removed
   member refuses it, so this is a divergence, not a case the one-epoch
   horizon covers for everyone. A winner behind 4 of its branch's messages
-  still re-activates us; behind 5 it does not (tested). Groundhog narrows
-  the window by applying each relay's stored answer oldest first, so a
-  winner a relay holds is applied before its branch's later messages.
-  Tracked as nostrc-6njv.
+  still re-activates us; behind 5 it does not (tested). Without the keys an
+  unopenable event's epoch cannot be told, so the narrowing is the
+  caller's: since 0.14.1 (nostrc-6njv) an event processed with
+  `marmot_process_message_ex(..., MARMOT_PROCESS_RELAYS_UNSETTLED, ...)` --
+  while not every group relay has answered -- never counts. Groundhog
+  passes it until every group relay has sent its stored events (EOSE), and
+  applies each relay's stored answer oldest first, so a winner any relay
+  holds re-activates us however many of its branch's messages came first;
+  what remains is a winner published after five later events of the group.
 - **Final: the keys go** (review N1). A removal nobody can beat deletes the
   removed epoch's MLS state, the retained parent and the group's exporter
   secrets, so a stolen store no longer opens them. The group record stays.

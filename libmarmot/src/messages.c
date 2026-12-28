@@ -882,12 +882,14 @@ static MarmotError branch_app_message(Marmot *m, MarmotGroup *group, uint64_t ep
                                       const uint8_t *msg, size_t msg_len,
                                       MarmotMessageResult *result, bool *restart);
 
-/* `depth`: 1 when re-reading a message whose branch it made canonical. */
+/* `depth`: 1 when re-reading a message whose branch it made canonical.
+ * `flags`: MarmotProcessFlags. */
 static MarmotError
 process_group_event_at(Marmot *m, const char *group_event_json,
-                       GroupEventOrigin origin, MarmotMessageResult *result, int depth)
+                       GroupEventOrigin origin, uint32_t flags, MarmotMessageResult *result,
+                       int depth)
 {
-    if (!m || !group_event_json || !result)
+    if (!m || !group_event_json || !result || (flags & ~(uint32_t)MARMOT_PROCESS_RELAYS_UNSETTLED))
         return MARMOT_ERR_INVALID_ARG;
     if (!m->storage || !m->storage->find_group_by_nostr_id ||
         !m->storage->get_exporter_secret || !m->storage->save_message ||
@@ -1040,7 +1042,11 @@ process_group_event_at(Marmot *m, const char *group_event_json,
     }
 
     if (!decrypted_ok) {
+        /* Counted only once every group relay has answered: until then a
+         * Commit that beats the removal may still come from one that has
+         * not (nostrc-6njv; W22 review B3). */
         if (contested_removal && parsed.event_id &&
+            !(flags & MARMOT_PROCESS_RELAYS_UNSETTLED) &&
             marmot_commit_removal_note_later(m, group, parsed.event_id, NULL) == MARMOT_OK)
             marmot_txn_keep(m);   /* counted, though the event is refused */
         marmot_group_free(group);
@@ -1103,7 +1109,7 @@ process_group_event_at(Marmot *m, const char *group_event_json,
         conv.type = MARMOT_RESULT_UNPROCESSABLE;
         conv.convergence = result->convergence;
         memset(&result->convergence, 0, sizeof(result->convergence));
-        err = process_group_event_at(m, group_event_json, origin, result, depth + 1);
+        err = process_group_event_at(m, group_event_json, origin, flags, result, depth + 1);
         if (err == MARMOT_OK && !result->convergence.branch_recovered) {
             result->convergence = conv.convergence;
             memset(&conv.convergence, 0, sizeof(conv.convergence));
@@ -1446,9 +1452,9 @@ process_group_event_at(Marmot *m, const char *group_event_json,
 
 static MarmotError
 process_group_event(Marmot *m, const char *group_event_json,
-                    GroupEventOrigin origin, MarmotMessageResult *result)
+                    GroupEventOrigin origin, uint32_t flags, MarmotMessageResult *result)
 {
-    return process_group_event_at(m, group_event_json, origin, result, 0);
+    return process_group_event_at(m, group_event_json, origin, flags, result, 0);
 }
 
 /* An application message `msg` of the candidate state `tag` of `epoch`
@@ -1519,12 +1525,12 @@ branch_app_message(Marmot *m, MarmotGroup *group, uint64_t epoch, const uint8_t 
 /* A received event: its ratchet step, processed marker, message and group
  * record (or a whole epoch transition) land together or not at all. */
 static MarmotError
-process_group_event_txn(Marmot *m, const char *json, GroupEventOrigin origin,
+process_group_event_txn(Marmot *m, const char *json, GroupEventOrigin origin, uint32_t flags,
                         MarmotMessageResult *result)
 {
     MarmotError err = marmot_txn_begin(m);
     if (err != MARMOT_OK) return err;
-    err = process_group_event(m, json, origin, result);
+    err = process_group_event(m, json, origin, flags, result);
     MarmotError end = marmot_txn_end(m, err);
     if (err == MARMOT_OK && end != MARMOT_OK) marmot_message_result_free(result);
     return end;
@@ -1535,7 +1541,16 @@ marmot_process_message(Marmot *m,
                         const char *group_event_json,
                         MarmotMessageResult *result)
 {
-    return process_group_event_txn(m, group_event_json, GROUP_EVENT_SIGNED, result);
+    return process_group_event_txn(m, group_event_json, GROUP_EVENT_SIGNED, 0, result);
+}
+
+MarmotError
+marmot_process_message_ex(Marmot *m,
+                           const char *group_event_json,
+                           uint32_t flags,
+                           MarmotMessageResult *result)
+{
+    return process_group_event_txn(m, group_event_json, GROUP_EVENT_SIGNED, flags, result);
 }
 
 MarmotError
@@ -1543,7 +1558,7 @@ marmot_process_rumor_message(Marmot *m,
                               const char *rumor_json,
                               MarmotMessageResult *result)
 {
-    return process_group_event_txn(m, rumor_json, GROUP_EVENT_RUMOR, result);
+    return process_group_event_txn(m, rumor_json, GROUP_EVENT_RUMOR, 0, result);
 }
 
 /* The sender's ratchet step is stored before the event is returned: a

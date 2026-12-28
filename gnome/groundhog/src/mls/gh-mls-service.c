@@ -3065,7 +3065,13 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
     group->leaving && group->leave_via_admin ? commit_visible_state(group) : NULL;
   MarmotMessageResult result;
   memset(&result, 0, sizeof result);
-  MarmotError err = marmot_process_message(self->marmot, event_json, &result);
+  /* nostrc-6njv: until every group relay has answered, an event the account
+   * cannot open says nothing final about a contested removal of its leaf:
+   * the Commit that beats it may be held by a relay still to answer. */
+  MarmotError err = marmot_process_message_ex(self->marmot, event_json,
+                                              all_relays_answered(group)
+                                                ? 0 : MARMOT_PROCESS_RELAYS_UNSETTLED,
+                                              &result);
   gboolean commit = FALSE, held = FALSE, accepted = FALSE, check_final = FALSE, refused = FALSE;
   GhMlsRefusal refusal = GH_MLS_REFUSAL_BROKEN_PROOF;   /* or UNPROVEN: set_refused() */
   gboolean proposal = FALSE, awaits_proposal = FALSE;

@@ -1265,12 +1265,16 @@ MARMOT_API MarmotError marmot_get_group_left(Marmot *m, const MarmotGroupId *mls
  * removal that beats it replaces it.  The removal also becomes final once
  * MARMOT_REMOVAL_FINAL_AFTER distinct kind:445 events of the group arrived
  * that none of our epochs' secrets opens (W22 review B2); a Commit that
- * could still beat the removal opens and is never counted itself.  A
- * winning Commit that reaches us only after MARMOT_REMOVAL_FINAL_AFTER such
+ * could still beat the removal opens and is never counted itself, and
+ * neither is an event processed with MARMOT_PROCESS_RELAYS_UNSETTLED
+ * (marmot_process_message_ex(), since 0.14.1, nostrc-6njv).  A winning
+ * Commit that reaches us only after MARMOT_REMOVAL_FINAL_AFTER counted
  * events -- which may be the winner's own later messages, or junk anyone
  * can post with the group's h -- is refused: we then stay ended while the
- * group keeps our leaf (review B3; an application processing each relay's
- * stored answer oldest first narrows this).  Once final, the removed
+ * group keeps our leaf (review B3).  An application that processes each
+ * relay's stored answer oldest first and counts only once every group
+ * relay has answered narrows this to a winner published after that many
+ * events of the group were.  Once final, the removed
  * epoch's secrets are deleted.  A later Welcome into the same group
  * clears it.
  * Without a removal (never removed, or left), *out_removed is FALSE.
@@ -1717,6 +1721,42 @@ MARMOT_API MarmotError marmot_save_created_message(Marmot *m,
 MARMOT_API MarmotError marmot_process_message(Marmot *m,
                                     const char *group_event_json,
                                     MarmotMessageResult *result);
+
+/**
+ * MarmotProcessFlags:
+ * @MARMOT_PROCESS_RELAYS_UNSETTLED: not every relay of the group has
+ *   answered yet (its stored events, up to EOSE): an earlier event -- a
+ *   Commit that beats a removal of our leaf, say -- may still come from one
+ *   that has not.  Such an event never counts toward the finality of a
+ *   contested removal (marmot_get_group_removal()); it is refused as usual.
+ *
+ * Flags of marmot_process_message_ex() (since 0.14.1, nostrc-6njv).
+ */
+typedef enum {
+    MARMOT_PROCESS_RELAYS_UNSETTLED = 1u << 0,
+} MarmotProcessFlags;
+
+/**
+ * marmot_process_message_ex:
+ * @m: Marmot instance
+ * @group_event_json: a relay-delivered kind:445 event, as for
+ *   marmot_process_message()
+ * @flags: MarmotProcessFlags (0: marmot_process_message())
+ * @result: (out caller-allocates): as for marmot_process_message()
+ *
+ * marmot_process_message() with flags (since 0.14.1, nostrc-6njv).  Pass
+ * MARMOT_PROCESS_RELAYS_UNSETTLED while catching up, until every group
+ * relay has answered: a removed member then counts only events received
+ * after that toward the removal's finality, so a winning Commit held by a
+ * relay that answers late still re-activates it.
+ *
+ * Returns: as marmot_process_message(); MARMOT_ERR_INVALID_ARG for an
+ *   unknown flag
+ */
+MARMOT_API MarmotError marmot_process_message_ex(Marmot *m,
+                                       const char *group_event_json,
+                                       uint32_t flags,
+                                       MarmotMessageResult *result);
 
 /** Scheduling metadata, not sender authentication or message admission. */
 typedef struct {
