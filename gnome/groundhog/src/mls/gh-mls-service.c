@@ -162,6 +162,7 @@ struct _GhMlsGroup {
   guint held_processing;       /* an asynchronous held pass still owns these records */
   gboolean retrying;         /* retry_held() runs: a nested Commit only asks again */
   gboolean retry_again;
+  gboolean epoch_snapshot_valid, epoch_departures, epoch_upgrade;
   guint64 order_revision; /* canonical state/secrets changed, including same-epoch reorg */
   guint backfill_draining; /* held and buffered apps share one generation-ordered pass */
   gint64 retained_retry_us;  /* the last retry for a retained Commit (monotonic) */
@@ -1515,11 +1516,11 @@ sync_unverified(GhMlsGroup *group)
 
 /* The device of `account` in leaf `leaf` before the Commit just applied. */
 static Device *
-device_at(GhMlsGroup *group, const gchar *account, guint32 leaf)
+device_at(GHashTable *devices, const gchar *account, guint32 leaf)
 {
   GHashTableIter iter;
   gpointer value;
-  g_hash_table_iter_init(&iter, group->devices);
+  g_hash_table_iter_init(&iter, devices);
   while (g_hash_table_iter_next(&iter, NULL, &value)) {
     Device *device = value;
     if (device->leaf.leaf_index == leaf && g_strcmp0(device->account, account) == 0)
@@ -1593,9 +1594,10 @@ device_new(GhStore *store, const gchar *group_id, const MarmotMemberIdentity *le
 /* Reads the group's devices from libmarmot; TRUE when what it shows changed.
  * Devices that left are forgotten in the store (W24 review N3). */
 static gboolean
-refresh_devices_from(GhMlsGroup *group, const MarmotMemberIdentity *leaves, size_t n)
+fold_device_roster(GhStore *store, const gchar *group_id, GHashTable **devices,
+                   gboolean loaded, const gchar *committer, guint32 committer_leaf,
+                   const MarmotMemberIdentity *leaves, size_t n)
 {
-  GhMlsService *self = group->service;
   gboolean changed = FALSE;
   GHashTable *next = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, device_free);
   for (size_t i = 0; i < n; i++) {
@@ -1604,7 +1606,7 @@ refresh_devices_from(GhMlsGroup *group, const MarmotMemberIdentity *leaves, size
     gchar *key = g_strconcat(account, ":", signature_key, NULL);
     gpointer old_key = NULL, value = NULL;
     Device *device = NULL;
-    if (g_hash_table_steal_extended(group->devices, key, &old_key, &value)) {
+    if (g_hash_table_steal_extended(*devices, key, &old_key, &value)) {
       g_free(old_key);
       device = value;
       device->leaf = leaves[i];
@@ -1618,27 +1620,35 @@ refresh_devices_from(GhMlsGroup *group, const MarmotMemberIdentity *leaves, size
       /* Only the committer's own leaf is renewed in place; any other new
        * key is a device someone added (libmarmot, W24 review B1). */
       const Device *renewed_from =
-        leaves[i].leaf_index == group->last_committer_leaf &&
-            g_strcmp0(account, group->last_committer) == 0
-          ? device_at(group, account, leaves[i].leaf_index) : NULL;
-      device = device_new(self->store, group->gid_hex, &leaves[i], account, signature_key,
-                          renewed_from, group->devices_loaded ? group->last_committer : NULL);
+        leaves[i].leaf_index == committer_leaf &&
+            g_strcmp0(account, committer) == 0
+          ? device_at(*devices, account, leaves[i].leaf_index) : NULL;
+      device = device_new(store, group_id, &leaves[i], account, signature_key,
+                          renewed_from, loaded ? committer : NULL);
       changed = TRUE;
     }
     g_hash_table_replace(next, key, device);
   }
   GHashTableIter iter;
   gpointer value;
-  g_hash_table_iter_init(&iter, group->devices);
+  g_hash_table_iter_init(&iter, *devices);
   while (g_hash_table_iter_next(&iter, NULL, &value)) {
     Device *gone = value;
     changed = TRUE;
     if (gone->state != GH_MLS_MEMBER_PROVEN)
-      gh_store_mls_member_delete(self->store, group->gid_hex, gone->account,
+      gh_store_mls_member_delete(store, group_id, gone->account,
                                  gone->signature_key, NULL);
   }
-  g_hash_table_unref(group->devices);
-  group->devices = next;
+  g_hash_table_unref(*devices);
+  *devices = next;
+  return changed;
+}
+
+static gboolean
+refresh_devices_from(GhMlsGroup *group, const MarmotMemberIdentity *leaves, size_t n)
+{
+  gboolean changed = fold_device_roster(group->service->store, group->gid_hex, &group->devices,
+    group->devices_loaded, group->last_committer, group->last_committer_leaf, leaves, n);
   group->devices_loaded = TRUE;
   g_clear_pointer(&group->last_committer, g_free);
   group->last_committer_leaf = G_MAXUINT32;
@@ -2073,15 +2083,210 @@ read_relays_of(GhMlsGroup *group)
 
 static void outgoing_end(GhMlsGroup *group);
 
+typedef struct {
+  MarmotGroup *group;
+  GStrv members, relays;
+  GHashTable *devices;
+  GPtrArray *addresses;
+  gchar *removed_by;
+  GhMlsGroupEnd end;
+  gboolean removal_final, leaving, leave_via_admin, pending;
+  gboolean devices_changed, departures, upgrade;
+  guint unsent;
+} EpochSnapshot;
+
+static void
+epoch_snapshot_clear(EpochSnapshot *snapshot)
+{
+  marmot_group_free(snapshot->group);
+  g_strfreev(snapshot->members);
+  g_strfreev(snapshot->relays);
+  g_clear_pointer(&snapshot->devices, g_hash_table_unref);
+  g_clear_pointer(&snapshot->addresses, g_ptr_array_unref);
+  g_free(snapshot->removed_by);
+}
+
+static const gchar *
+display_group_name(const gchar *name)
+{
+  const gchar *trimmed = name;
+  while (trimmed && g_ascii_isspace(*trimmed))
+    trimmed++;
+  return trimmed && *trimmed ? name : NULL;
+}
+
+#define ORIGIN_CREATED 1
+
+static gchar *origin_scope(GhMlsGroup *group);
+static gboolean device_matches(const Device *device, GPtrArray *candidates);
+
+/* The caller's receive transaction owns both this read and the room title
+ * write. Nothing in this snapshot refers to the worker connection. */
+static gboolean
+load_epoch_snapshot(GhStore *store, Marmot *engine, MarmotStorage *storage,
+                    const MarmotGroupId *gid, const gchar *id, const gchar *origin_key,
+                    gboolean devices_loaded, const gchar *committer, guint32 committer_leaf,
+                    GPtrArray *evidence, EpochSnapshot *snapshot, GError **error)
+{
+  MarmotError rc = marmot_get_group(engine, gid, &snapshot->group);
+  if (rc != MARMOT_OK || !snapshot->group)
+    goto failure;
+  MarmotGroup *info = snapshot->group;
+  gboolean active = info->state == MARMOT_GROUP_STATE_ACTIVE;
+
+  uint8_t (*keys)[32] = NULL;
+  size_t count = 0;
+  rc = marmot_get_group_members(engine, gid, &keys, &count);
+  if (rc == MARMOT_OK) {
+    GPtrArray *members = g_ptr_array_new();
+    for (size_t i = 0; i < count; i++)
+      g_ptr_array_add(members, to_hex(keys[i], 32));
+    snapshot->members = sorted_strv(members);
+  }
+  free(keys);
+
+  MarmotMemberIdentity *leaves = NULL;
+  count = 0;
+  if (marmot_get_group_member_identities(engine, gid, &leaves, &count) == MARMOT_OK) {
+    snapshot->devices_changed = fold_device_roster(store, id, &snapshot->devices, devices_loaded,
+                                                   committer, committer_leaf, leaves, count);
+    GHashTableIter iter;
+    gpointer value;
+    g_hash_table_iter_init(&iter, snapshot->devices);
+    while (active && g_hash_table_iter_next(&iter, NULL, &value)) {
+      Device *device = value;
+      if (device->state == GH_MLS_MEMBER_UNVERIFIED && device_matches(device, evidence)) {
+        device->state = GH_MLS_MEMBER_VERIFIED;
+        device_save_to(store, id, device, GH_STORE_MLS_MEMBER_VERIFIED);
+        snapshot->devices_changed = TRUE;
+      }
+    }
+  }
+  free(leaves);
+
+  if (!active) {
+    bool removed = false, final = false, left = false;
+    uint8_t by[32];
+    rc = marmot_get_group_removal(engine, gid, &removed, by, NULL, &final);
+    if (rc == MARMOT_OK && removed)
+      rc = marmot_get_group_left(engine, gid, &left);
+    if (rc != MARMOT_OK)
+      snapshot->end = GH_MLS_GROUP_END_UNKNOWN;
+    else if (!removed)
+      snapshot->end = GH_MLS_GROUP_END_LEFT_DEVICE;
+    else {
+      snapshot->end = left ? GH_MLS_GROUP_END_LEFT : GH_MLS_GROUP_END_REMOVED;
+      snapshot->removal_final = final;
+      if (!left)
+        snapshot->removed_by = to_hex(by, 32);
+    }
+    if ((!removed || final) && !gh_store_mls_member_forget_group(store, id, error))
+      return FALSE;
+  }
+  bool leaving = false;
+  snapshot->leaving = active && marmot_is_leaving(engine, gid, &leaving) == MARMOT_OK && leaving;
+  MarmotLeaveKind leave_kind = MARMOT_LEAVE_SELF_REMOVE;
+  snapshot->leave_via_admin = snapshot->leaving &&
+    marmot_can_self_remove(engine, gid, &leave_kind) == MARMOT_OK &&
+    leave_kind == MARMOT_LEAVE_REMOVE_REQUEST;
+
+  {
+    g_autofree gchar *earlier = NULL;
+    if (!gh_store_mls_routing_load(store, id, &earlier, error))
+      return FALSE;
+    snapshot->addresses = g_ptr_array_new_with_free_func(address_free);
+    addresses_parse(snapshot->addresses, earlier);
+    g_autoptr(GPtrArray) urls = g_ptr_array_new_with_free_func(g_free);
+    uint8_t current[32], (*previous)[32] = NULL;
+    size_t n_previous = 0, n_urls = 0;
+    char **signed_urls = NULL;
+    rc = marmot_get_group_routing(engine, gid, current, &signed_urls, &n_urls, &previous, &n_previous);
+    g_autofree gpointer previous_owned = previous;
+    if (rc == MARMOT_OK) {
+      for (size_t i = 0; i < n_urls; i++) {
+        if (signed_urls[i] && !g_ptr_array_find_with_equal_func(urls, signed_urls[i], g_str_equal, NULL))
+          g_ptr_array_add(urls, g_strdup(signed_urls[i]));
+        free(signed_urls[i]);
+      }
+      free(signed_urls);
+    } else if (rc == MARMOT_ERR_UNSUPPORTED || rc == MARMOT_ERR_GROUP_NOT_FOUND) {
+      MarmotGroupRelay *rows = NULL;
+      size_t n_rows = 0;
+      rc = marmot_get_group_relay_urls(engine, gid, &rows, &n_rows);
+      if (rc != MARMOT_OK)
+        goto failure;
+      for (size_t i = 0; i < n_rows; i++) {
+        if (rows[i].relay_url && !g_ptr_array_find_with_equal_func(urls, rows[i].relay_url, g_str_equal, NULL))
+          g_ptr_array_add(urls, g_strdup(rows[i].relay_url));
+        free(rows[i].relay_url);
+        marmot_group_id_free(&rows[i].mls_group_id);
+      }
+      free(rows);
+    } else {
+      goto failure;
+    }
+    g_ptr_array_set_free_func(urls, NULL);
+    snapshot->relays = sorted_strv(g_steal_pointer(&urls));
+    g_autofree gchar *current_hex = to_hex(info->nostr_group_id, 32);
+    if (routing_prune_addresses(snapshot->addresses, current_hex, snapshot->relays, info->epoch,
+          gh_clock_get_unix(gh_store_get_clock(store)), (const uint8_t (*)[32])previous, n_previous)) {
+      g_autofree gchar *record = snapshot->addresses->len ? addresses_serialize(snapshot->addresses) : NULL;
+      if (!gh_store_mls_routing_save(store, id, record, error))
+        return FALSE;
+    }
+  }
+  char *pending = NULL;
+  snapshot->pending = marmot_get_pending_commit(engine, gid, &pending, NULL) == MARMOT_OK && pending;
+  free(pending);
+  MarmotUnsentWelcome *unsent = NULL;
+  size_t n = 0;
+  if (marmot_get_unsent_welcomes(engine, gid, &unsent, &n) == MARMOT_OK) {
+    snapshot->unsent = (guint)n;
+    marmot_unsent_welcomes_free(unsent, n);
+  }
+  MarmotPendingProposal *proposals = NULL;
+  n = 0;
+  if (active && marmot_get_pending_proposals(engine, gid, &proposals, &n) == MARMOT_OK) {
+    for (size_t i = 0; i < n; i++)
+      snapshot->departures |= proposals[i].committable;
+    marmot_pending_proposals_free(proposals);
+  }
+  bool required = false, upgradable = false;
+  if (active && marmot_get_self_remove_requirement(engine, gid, &required, &upgradable) == MARMOT_OK &&
+      upgradable) {
+    gint64 origin = 0;
+    if (!gh_store_get_cursor(store, origin_key, "", &origin, error))
+      return FALSE;
+    snapshot->upgrade = origin == ORIGIN_CREATED;
+  }
+
+  GError *cause = gh_store_marmot_take_error(storage);
+  if (cause) {
+    g_propagate_error(error, cause);
+    return FALSE;
+  }
+  const gchar *name = display_group_name(info->name);
+  return !active || gh_store_mls_save_room(store, id, name ? name : "", NULL, error);
+
+failure:;
+  GError *cause_reading = gh_store_marmot_take_error(storage);
+  if (cause_reading)
+    g_propagate_error(error, cause_reading);
+  else
+    g_set_error(error, GH_MLS_COMMIT_ERROR, rc, "Reading the encrypted group: %s",
+                marmot_error_string(rc));
+  return FALSE;
+}
+
 /* Reads everything the group shows from libmarmot and notifies what changed.
  * A changed routing (relays or nostr group id) re-subscribes. */
 static void
-group_refresh(GhMlsGroup *group)
+group_apply_refresh(GhMlsGroup *group, EpochSnapshot *snapshot)
 {
   GhMlsService *self = group->service;
   Marmot *m = self->marmot;
-  MarmotGroup *g = NULL;
-  if (marmot_get_group(m, &group->gid, &g) != MARMOT_OK || !g) {
+  MarmotGroup *g = snapshot ? snapshot->group : NULL;
+  if (!snapshot && (marmot_get_group(m, &group->gid, &g) != MARMOT_OK || !g)) {
     drop_stale_error(self);
     return;
   }
@@ -2097,10 +2302,7 @@ group_refresh(GhMlsGroup *group)
     g_free(group->name);
     /* Normalise empty and whitespace-only names to NULL, matching WN's
      * name.trim().is_empty() in groups.rs (N1, review w26-wn-dms). */
-    const gchar *trimmed = g->name;
-    while (trimmed && g_ascii_isspace(*trimmed))
-      trimmed++;
-    group->name = g_strdup(trimmed && *trimmed ? g->name : NULL);
+    group->name = g_strdup(display_group_name(g->name));
     name_changed = TRUE;
     g_object_notify_by_pspec(object, group_props[GROUP_PROP_NAME]);
   }
@@ -2133,17 +2335,21 @@ group_refresh(GhMlsGroup *group)
     group->is_admin = admin;
     g_object_notify_by_pspec(object, group_props[GROUP_PROP_IS_ADMIN]);
   }
-  marmot_group_free(g);
+  if (!snapshot)
+    marmot_group_free(g);
 
   uint8_t (*keys)[32] = NULL;
   size_t n_keys = 0;
   /* nostrc-2um6: members who asked to leave and are gone now. */
   g_autoptr(GPtrArray) left = g_ptr_array_new_with_free_func(g_free);
-  if (marmot_get_group_members(m, &group->gid, &keys, &n_keys) == MARMOT_OK) {
+  GStrv list = snapshot ? g_strdupv(snapshot->members) : NULL;
+  if (!snapshot && marmot_get_group_members(m, &group->gid, &keys, &n_keys) == MARMOT_OK) {
     GPtrArray *members = g_ptr_array_new();
     for (size_t i = 0; i < n_keys; i++)
       g_ptr_array_add(members, to_hex(keys[i], 32));
-    GStrv list = sorted_strv(members);
+    list = sorted_strv(members);
+  }
+  if (list) {
     if (!strv_equal((const gchar *const *)list, (const gchar *const *)group->members)) {
       g_strfreev(group->members);
       group->members = list;
@@ -2164,7 +2370,19 @@ group_refresh(GhMlsGroup *group)
   free(keys);
   members_changed |= group->devices_changed;
   group->devices_changed = FALSE;
-  members_changed |= refresh_devices(group);
+  if (snapshot) {
+    if (snapshot->devices) {
+      g_hash_table_unref(group->devices);
+      group->devices = g_hash_table_ref(snapshot->devices);
+      group->devices_loaded = TRUE;
+      g_clear_pointer(&group->last_committer, g_free);
+      group->last_committer_leaf = G_MAXUINT32;
+      sync_unverified(group);
+      members_changed |= snapshot->devices_changed;
+    }
+  } else {
+    members_changed |= refresh_devices(group);
+  }
 
   /* nostrc-xrya: why the group is not active. libmarmot keeps who removed
    * the account, and whether a competing Commit could still undo it; a
@@ -2172,7 +2390,11 @@ group_refresh(GhMlsGroup *group)
   GhMlsGroupEnd end = GH_MLS_GROUP_END_NONE;
   g_autofree gchar *removed_by = NULL;
   gboolean removal_final = FALSE;
-  if (!active) {
+  if (snapshot) {
+    end = snapshot->end;
+    removed_by = g_strdup(snapshot->removed_by);
+    removal_final = snapshot->removal_final;
+  } else if (!active) {
     bool removed = false, final = false, left_group = false;
     uint8_t by[32];
     MarmotError rerr = marmot_get_group_removal(m, &group->gid, &removed, by, NULL, &final);
@@ -2193,10 +2415,12 @@ group_refresh(GhMlsGroup *group)
     }
   }
   bool leave_waits = false;
-  gboolean leaving = active && marmot_is_leaving(m, &group->gid, &leave_waits) == MARMOT_OK &&
-                     leave_waits;
+  gboolean leaving = snapshot ? snapshot->leaving :
+    active && marmot_is_leaving(m, &group->gid, &leave_waits) == MARMOT_OK && leave_waits;
   MarmotLeaveKind leave_kind = MARMOT_LEAVE_SELF_REMOVE;
-  if (leaving && marmot_can_self_remove(m, &group->gid, &leave_kind) == MARMOT_OK)
+  if (snapshot)
+    group->leave_via_admin = snapshot->leave_via_admin;
+  else if (leaving && marmot_can_self_remove(m, &group->gid, &leave_kind) == MARMOT_OK)
     group->leave_via_admin = leave_kind == MARMOT_LEAVE_REMOVE_REQUEST;
   if (group->leaving != leaving) {
     group->leaving = leaving;
@@ -2228,56 +2452,69 @@ group_refresh(GhMlsGroup *group)
   /* Routing (nostrc-ms4d): an adopted group's address and relays are its
    * signed 0x8004 state (libmarmot does not rewrite the relay table on a
    * Commit); a legacy group's are its record's and its relay table. */
-  GPtrArray *urls = g_ptr_array_new();
-  uint8_t current_id[32];
-  char **signed_urls = NULL;
-  size_t n_signed = 0, n_previous = 0;
-  uint8_t (*previous)[32] = NULL;
-  MarmotError rerr = marmot_get_group_routing(m, &group->gid, current_id, &signed_urls,
-                                              &n_signed, &previous, &n_previous);
-  /* Known: an adopted group's routing, or a legacy group (UNSUPPORTED) or
-   * one without MLS state, whose relays are the table's. Anything else (a
-   * busy store) keeps what the group had: never the table's stale list,
-   * and no earlier address dropped. */
-  gboolean known = rerr == MARMOT_OK || rerr == MARMOT_ERR_UNSUPPORTED ||
-                   rerr == MARMOT_ERR_GROUP_NOT_FOUND;
-  if (rerr == MARMOT_OK) {
-    for (size_t i = 0; i < n_signed; i++) {
-      if (signed_urls[i] &&
-          !g_ptr_array_find_with_equal_func(urls, signed_urls[i], g_str_equal, NULL))
-        g_ptr_array_add(urls, g_strdup(signed_urls[i]));
-      free(signed_urls[i]);
+  if (snapshot) {
+    if (!strv_equal((const gchar *const *)snapshot->relays, (const gchar *const *)group->relays)) {
+      g_strfreev(group->relays);
+      group->relays = g_strdupv(snapshot->relays);
+      routing_changed = TRUE;
     }
-    free(signed_urls);
-  } else if (!known) {
-    drop_stale_error(self);
-    for (guint i = 0; group->relays[i]; i++)
-      g_ptr_array_add(urls, g_strdup(group->relays[i]));
+    g_autofree gchar *old = addresses_serialize(group->addresses);
+    g_autofree gchar *next = addresses_serialize(snapshot->addresses);
+    routing_changed |= g_strcmp0(old, next) != 0;
+    g_ptr_array_unref(group->addresses);
+    group->addresses = g_ptr_array_ref(snapshot->addresses);
   } else {
-    MarmotGroupRelay *relays = NULL;
-    size_t n_relays = 0;
-    if (marmot_get_group_relay_urls(m, &group->gid, &relays, &n_relays) == MARMOT_OK) {
-      for (size_t i = 0; i < n_relays; i++) {
-        if (relays[i].relay_url &&
-            !g_ptr_array_find_with_equal_func(urls, relays[i].relay_url, g_str_equal, NULL))
-          g_ptr_array_add(urls, g_strdup(relays[i].relay_url));
-        free(relays[i].relay_url);
-        marmot_group_id_free(&relays[i].mls_group_id);
+    GPtrArray *urls = g_ptr_array_new();
+    uint8_t current_id[32];
+    char **signed_urls = NULL;
+    size_t n_signed = 0, n_previous = 0;
+    uint8_t (*previous)[32] = NULL;
+    MarmotError rerr = marmot_get_group_routing(m, &group->gid, current_id, &signed_urls,
+                                                &n_signed, &previous, &n_previous);
+    /* Known: an adopted group's routing, or a legacy group (UNSUPPORTED) or
+     * one without MLS state, whose relays are the table's. Anything else (a
+     * busy store) keeps what the group had: never the table's stale list,
+     * and no earlier address dropped. */
+    gboolean known = rerr == MARMOT_OK || rerr == MARMOT_ERR_UNSUPPORTED ||
+                     rerr == MARMOT_ERR_GROUP_NOT_FOUND;
+    if (rerr == MARMOT_OK) {
+      for (size_t i = 0; i < n_signed; i++) {
+        if (signed_urls[i] &&
+            !g_ptr_array_find_with_equal_func(urls, signed_urls[i], g_str_equal, NULL))
+          g_ptr_array_add(urls, g_strdup(signed_urls[i]));
+        free(signed_urls[i]);
       }
-      free(relays);
+      free(signed_urls);
+    } else if (!known) {
+      drop_stale_error(self);
+      for (guint i = 0; group->relays[i]; i++)
+        g_ptr_array_add(urls, g_strdup(group->relays[i]));
+    } else {
+      MarmotGroupRelay *relays = NULL;
+      size_t n_relays = 0;
+      if (marmot_get_group_relay_urls(m, &group->gid, &relays, &n_relays) == MARMOT_OK) {
+        for (size_t i = 0; i < n_relays; i++) {
+          if (relays[i].relay_url &&
+              !g_ptr_array_find_with_equal_func(urls, relays[i].relay_url, g_str_equal, NULL))
+            g_ptr_array_add(urls, g_strdup(relays[i].relay_url));
+          free(relays[i].relay_url);
+          marmot_group_id_free(&relays[i].mls_group_id);
+        }
+        free(relays);
+      }
     }
+    list = sorted_strv(urls);
+    if (!strv_equal((const gchar *const *)list, (const gchar *const *)group->relays)) {
+      g_strfreev(group->relays);
+      group->relays = list;
+      routing_changed = TRUE;
+    } else {
+      g_strfreev(list);
+    }
+    if (known)
+      routing_changed |= routing_prune(group, (const uint8_t (*)[32])previous, n_previous);
+    free(previous);
   }
-  GStrv list = sorted_strv(urls);
-  if (!strv_equal((const gchar *const *)list, (const gchar *const *)group->relays)) {
-    g_strfreev(group->relays);
-    group->relays = list;
-    routing_changed = TRUE;
-  } else {
-    g_strfreev(list);
-  }
-  if (known)
-    routing_changed |= routing_prune(group, (const uint8_t (*)[32])previous, n_previous);
-  free(previous);
   GStrv read = read_relays_of(group);
   if (!strv_equal((const gchar *const *)read, (const gchar *const *)group->read_relays)) {
     g_strfreev(group->read_relays);
@@ -2288,8 +2525,8 @@ group_refresh(GhMlsGroup *group)
   }
 
   char *pending_json = NULL;
-  gboolean pending = marmot_get_pending_commit(m, &group->gid, &pending_json, NULL) == MARMOT_OK &&
-                     pending_json != NULL;
+  gboolean pending = snapshot ? snapshot->pending :
+    marmot_get_pending_commit(m, &group->gid, &pending_json, NULL) == MARMOT_OK && pending_json;
   free(pending_json);
   if (group->pending_commit != pending) {
     group->pending_commit = pending;
@@ -2297,29 +2534,47 @@ group_refresh(GhMlsGroup *group)
   }
   MarmotUnsentWelcome *unsent = NULL;
   size_t n_unsent = 0;
-  if (marmot_get_unsent_welcomes(m, &group->gid, &unsent, &n_unsent) == MARMOT_OK) {
-    marmot_unsent_welcomes_free(unsent, n_unsent);
+  if (snapshot || marmot_get_unsent_welcomes(m, &group->gid, &unsent, &n_unsent) == MARMOT_OK) {
+    if (snapshot)
+      n_unsent = snapshot->unsent;
+    else
+      marmot_unsent_welcomes_free(unsent, n_unsent);
     if (group->unsent_welcomes != n_unsent) {
       group->unsent_welcomes = (guint)n_unsent;
       g_object_notify_by_pspec(object, group_props[GROUP_PROP_UNSENT_WELCOMES]);
     }
   }
-  drop_stale_error(self);
+  if (snapshot) {
+    group->epoch_snapshot_valid = TRUE;
+    group->epoch_departures = snapshot->departures;
+    group->epoch_upgrade = snapshot->upgrade;
+  } else {
+    group->epoch_snapshot_valid = FALSE;
+    drop_stale_error(self);
+  }
   g_object_thaw_notify(object);
   if (members_changed)
     g_signal_emit(group, group_signals[GROUP_SIGNAL_MEMBERS_CHANGED], 0);
   for (guint i = 0; i < left->len; i++)
     g_signal_emit(group, group_signals[GROUP_SIGNAL_MEMBER_LEFT], 0,
                   (const gchar *)g_ptr_array_index(left, i));
-  verify_group(group);
-  if (name_changed && group->active)
-    group_list_room(group);
+  if (!snapshot)
+    verify_group(group);
+  if (group->active && (name_changed || (snapshot && members_changed))) {
+    if (snapshot)
+      group_project_room(group);
+    else
+      group_list_room(group);
+  }
   if (!group->active) {
     drop_held(group);
     /* A removal that may still lose keeps listening for the winner. */
     if (!listening(group)) {
       group_unsubscribe(group);
-      forget_group_records(group);
+      if (snapshot)
+        group->records_forgotten = TRUE;
+      else
+        forget_group_records(group);
     }
   } else if (reactivated) {
     /* A winning Commit undid the removal (review B1): read again from the
@@ -2328,6 +2583,12 @@ group_refresh(GhMlsGroup *group)
   } else if (routing_changed && group->scopes->len > 0) {
     group_subscribe(group);
   }
+}
+
+static void
+group_refresh(GhMlsGroup *group)
+{
+  group_apply_refresh(group, NULL);
 }
 
 static GhMlsGroup *
@@ -2801,6 +3062,7 @@ retry_held_retained(GhMlsGroup *group, gboolean fresh)
 }
 
 static void after_commit(GhMlsGroup *group);
+static void after_commit_with_snapshot(GhMlsGroup *group, EpochSnapshot *snapshot);
 static void queued_flush(GhMlsGroup *group);
 static gchar *event_id_of(const gchar *json);
 
@@ -3951,6 +4213,10 @@ typedef struct {
   gboolean removal_checked, removal_final;
   GhMlsRefusal refusal;
   gchar *proposal_leaver;
+  EpochSnapshot snapshot;
+  gchar *origin_key;
+  GPtrArray *device_evidence;
+  gboolean devices_loaded, proposal_ready;
   MarmotMessageResult commit;
   guint64 result_epoch;
   GPtrArray *withdrawn, *restored;
@@ -4008,6 +4274,9 @@ mls_live_read_clear(gpointer data)
   g_clear_pointer(&read->addresses, g_ptr_array_unref);
   g_strfreev(read->relays);
   g_free(read->room_id);
+  g_free(read->origin_key);
+  g_clear_pointer(&read->device_evidence, g_ptr_array_unref);
+  epoch_snapshot_clear(&read->snapshot);
 }
 
 static void
@@ -4225,6 +4494,13 @@ write_live_mls_message(GhStore *store, gpointer data, GError **error)
           read->proposal_leaver = g_strdup(result.proposal.sender_pubkey_hex);
         /* A proposal's processed receipt is best-effort in libmarmot;
          * don't publish if its storage reported a write failure. */
+        MarmotPendingProposal *proposals = NULL;
+        size_t n = 0;
+        if (marmot_get_pending_proposals(engine, &gid, &proposals, &n) == MARMOT_OK) {
+          for (size_t i = 0; i < n; i++)
+            read->proposal_ready |= proposals[i].committable;
+          marmot_pending_proposals_free(proposals);
+        }
         cause = gh_store_marmot_take_error(storage);
         ok = !cause && !g_cancellable_set_error_if_cancelled(a->cancellable, error);
       }
@@ -4283,6 +4559,19 @@ write_live_mls_message(GhStore *store, gpointer data, GError **error)
       marmot_message_result_free(&result);
       /* A duplicate or own echo may still have repaired epoch metadata
        * during the receive. Keep it without touching the message cursor. */
+      if (!cause && ok && (read->committed_epoch || read->removal_final)) {
+        const gchar *committer = NULL;
+        guint32 leaf = G_MAXUINT32;
+        if (read->committed_epoch && read->commit.type == MARMOT_RESULT_COMMIT) {
+          committer = read->commit.commit.committer_pubkey_hex;
+          if (committer)
+            leaf = read->commit.commit.committer_leaf;
+          else if (read->own_commit)
+            committer = gh_store_get_account_pubkey(store);
+        }
+        ok = load_epoch_snapshot(store, engine, storage, &gid, read->id, read->origin_key,
+          read->devices_loaded, committer, leaf, read->device_evidence, &read->snapshot, error);
+      }
       if (!cause && ok && !g_cancellable_set_error_if_cancelled(a->cancellable, error))
         ok = gh_store_commit(store, error);
       else {
@@ -4354,16 +4643,12 @@ project_worker_epoch(MlsLiveRead *read)
   }
   if (read->refused_at && group->refused_at == read->refused_at)
     project_refused(group, NULL, GH_MLS_REFUSAL_NONE);
-  if (read->addresses) {
-    g_ptr_array_unref(group->addresses);
-    group->addresses = g_steal_pointer(&read->addresses);
-  }
   project_withdrawn(group, read->withdrawn);
   project_withdrawal_flag(group, read->restored, FALSE);
   if (read->withdrawn && read->withdrawn->len && account_matches_model(group->service))
     gh_agent_activity_model_invalidate(gh_conversation_store_get_activity(group->service->conversations),
                                        group->room_id);
-  after_commit(group);
+  after_commit_with_snapshot(group, &read->snapshot);
   if (recovered)
     g_signal_emit(group, group_signals[GROUP_SIGNAL_CONFLICT_RESOLVED], 0,
                   read->withdrawn ? read->withdrawn->len : 0u,
@@ -4413,6 +4698,8 @@ project_worker_proposal(MlsLiveRead *read, GhMlsService *self)
     return;
   if (read->proposal_leaver)
     g_hash_table_add(group->leavers, g_strdup(read->proposal_leaver));
+  if (group->epoch_snapshot_valid)
+    group->epoch_departures = read->proposal_ready;
   record_worker_receive(read, self);
   retry_held(group);
   departures_schedule(group);
@@ -4546,7 +4833,7 @@ live_mls_read_done(gpointer data, const GError *error)
       /* The group transition is the only projection. */
     } else if (read->removal_checked) {
       if (read->removal_final && group->order_revision == read->order_revision)
-        group_refresh(group);
+        group_apply_refresh(group, &read->snapshot);
     } else if (read->refusal != GH_MLS_REFUSAL_NONE) {
       if (group->order_revision == read->order_revision)
         project_refused(group, read->json, read->refusal);
@@ -4850,6 +5137,24 @@ submit_mls_read(GhMlsGroup *group, GhRelayScope *scope, const gchar *json,
   read->scope = gh_relay_scope_ref(scope);
   read->id = g_strdup(group->gid_hex);
   read->room_id = g_strdup(group->room_id);
+  read->origin_key = origin_scope(group);
+  read->devices_loaded = group->devices_loaded;
+  read->snapshot.devices = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, device_free);
+  GHashTableIter iter;
+  gpointer key, value;
+  g_hash_table_iter_init(&iter, group->devices);
+  while (g_hash_table_iter_next(&iter, &key, &value)) {
+    Device *copy = g_memdup2(value, sizeof *copy);
+    copy->account = g_strdup(copy->account);
+    copy->signature_key = g_strdup(copy->signature_key);
+    copy->added_by = g_strdup(copy->added_by);
+    g_hash_table_insert(read->snapshot.devices, g_strdup(key), copy);
+  }
+  read->device_evidence = g_ptr_array_new_with_free_func(g_free);
+  for (guint i = 0; i < group->own_evidence->len; i++)
+    g_ptr_array_add(read->device_evidence, g_strdup(group->own_evidence->pdata[i]));
+  for (guint i = 0; i < self->known_key_packages->len; i++)
+    g_ptr_array_add(read->device_evidence, g_strdup(self->known_key_packages->pdata[i]));
   if (self->reactions)
     read->reactions = g_object_ref(self->reactions);
   read->json = g_strdup(json);
@@ -5428,13 +5733,13 @@ complete_waiters(GhMlsGroup *group, const GError *error)
 static void leave_continue(GhMlsGroup *group);
 
 static void
-after_commit(GhMlsGroup *group)
+after_commit_with_snapshot(GhMlsGroup *group, EpochSnapshot *snapshot)
 {
   group->order_revision++;
   /* The group moved on: a refused Commit lost its epoch (nostrc-prrl). */
-  if (group->refused_json)
+  if (!snapshot && group->refused_json)
     set_refused(group, NULL, GH_MLS_REFUSAL_NONE);
-  group_refresh(group);
+  group_apply_refresh(group, snapshot);
   if (account_matches_model(group->service)) {
     GhConversation *room = gh_conversation_store_lookup(group->service->conversations,
                                                         group->room_id);
@@ -5442,12 +5747,19 @@ after_commit(GhMlsGroup *group)
       gh_conversation_departures_changed(room);
   }
   retry_held(group);
-  welcomes_pump(group);
+  if (!snapshot || snapshot->unsent)
+    welcomes_pump(group);
   /* nostrc-2um6: a new epoch makes a leave proposal stale (ours is made
    * again); others' leaves may be committable now. */
   leave_continue(group);
   departures_schedule(group);
   upgrade_schedule(group);
+}
+
+static void
+after_commit(GhMlsGroup *group)
+{
+  after_commit_with_snapshot(group, NULL);
 }
 
 /* The Commit reached a final state for the account's change. */
@@ -6249,7 +6561,8 @@ departures_schedule(GhMlsGroup *group)
     group->departures_after_held = TRUE;
     return;
   }
-  if (departures_blocked(group) || !departures_committable(group))
+  if (departures_blocked(group) || !(group->epoch_snapshot_valid ? group->epoch_departures
+                                                                 : departures_committable(group)))
     return;
   gint64 ms = gh_clock_random_range(self->clock, GH_MLS_SERVICE_DEPARTURE_JITTER_MIN_MS,
                                     departures_window_ms(group));
@@ -6279,7 +6592,6 @@ departures_schedule(GhMlsGroup *group)
  * with no invitee permissive on purpose). The admin's own changes made
  * while it is out wait behind it (review M1). */
 
-#define ORIGIN_CREATED 1
 #define ORIGIN_JOINED 2
 
 /* Where the group's origin is kept: "mls/o/" + 32 hex of SHA-256(domain ||
@@ -6350,6 +6662,8 @@ upgrade_wanted(GhMlsGroup *group)
       group->leaving || group->upgrade_epoch == group->epoch + 1 || !group->members ||
       g_strv_length(group->members) < 2)
     return FALSE;
+  if (group->epoch_snapshot_valid)
+    return group->epoch_upgrade;
   bool required = false, upgradable = false;
   return marmot_get_self_remove_requirement(self->marmot, &group->gid, &required, &upgradable) ==
            MARMOT_OK && upgradable && created_here(group);

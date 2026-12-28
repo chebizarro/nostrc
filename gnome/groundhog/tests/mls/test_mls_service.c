@@ -491,13 +491,19 @@ test_receive_worker(gconstpointer data)
   g_assert_true(gh_store_exec(bob->store, "CREATE TRIGGER worker_commit BEFORE UPDATE "
     "ON mls_group_info WHEN NEW.epoch>OLD.epoch "
     "BEGIN SELECT test_mls_receive_on_worker(); END", NULL));
+  g_assert_true(gh_store_exec(bob->store, "CREATE TRIGGER worker_group_title BEFORE UPDATE OF title "
+    "ON conversations WHEN NEW.title='Worker Commit' "
+    "BEGIN SELECT test_mls_receive_on_worker(); END", NULL));
   guint64 epoch = gh_mls_group_get_epoch(gb);
   if (backfill)
     set_online(bob, FALSE);
+  else
+    guard = gh_store_gtk_guard(bob->store);
   rename_group(alice, ga, "Worker Commit");
   if (backfill)
     set_online(bob, TRUE);
   wait_epoch(gb, epoch + 1);
+  gh_store_gtk_guard_clear(&guard);
   g_assert_cmpstr(gh_mls_group_get_name(gb), ==, "Worker Commit");
   /* Withhold the relay echo so only its OK can merge Alice's local Commit.
    * The test SQL function is available only on her worker connection. */
@@ -513,7 +519,7 @@ test_receive_worker(gconstpointer data)
   g_assert_true(gh_store_exec(alice->store, "DROP TRIGGER worker_ack", NULL));
   wire_relay_release(&w.g, last_stored_445(&w.g)->id);
   wait_epoch(gb, epoch + 2);
-  g_assert_true(gh_store_exec(bob->store, "DROP TRIGGER worker_commit", NULL));
+  g_assert_true(gh_store_exec(bob->store, "DROP TRIGGER worker_commit; DROP TRIGGER worker_group_title", NULL));
 
   wait_live(gb);
   g_assert_true(gh_store_exec(bob->store, "CREATE TRIGGER fail_receive BEFORE INSERT ON messages "
@@ -1845,6 +1851,12 @@ message_withdrawn(gpointer data)
   return gh_message_get_withdrawn(data);
 }
 
+static gboolean
+activity_withdrawn(gpointer data)
+{
+  return g_list_model_get_n_items(data) == 0;
+}
+
 /* nostrc-xrza (W25 review M3; convergence.md): a change that lost the
  * group's branch selection does not stay visible as done, and the messages
  * of its branch -- which the other members never saw -- are marked
@@ -1895,6 +1907,10 @@ test_conflict_withdraws_messages(void)
   g_assert_true(gh_mls_service_test_receive_event(gc, envelope));
   g_assert_cmpuint(g_list_model_get_n_items(activity), ==, 1);
 
+  enable_mls_receive_probe(carol);
+  enable_mls_receive_probe(bob);
+  g_auto(GhStoreGtkGuard) carol_guard = gh_store_gtk_guard(carol->store);
+  g_auto(GhStoreGtkGuard) bob_guard = gh_store_gtk_guard(bob->store);
   wire_relay_release(&w.g, alice_rename);
   wire_relay_release(&w.g, alice_message);
   NameWait carol_alice = { gc, "Alice's" }, bob_alice = { gb, "Alice's" };
@@ -1910,12 +1926,15 @@ test_conflict_withdraws_messages(void)
   g_assert_null(find_message(alice, room, "bob on his branch"));   /* never hers to see */
   g_assert_cmpuint(at_carol.fired, ==, 1);
   g_assert_cmpuint(at_carol.withdrawn, ==, 2);
-  g_assert_cmpuint(g_list_model_get_n_items(activity), ==, 0);
+  spin_until(activity_withdrawn, activity, "the committed branch withdrawal in the activity model");
   g_assert_true(at_carol.undone & GH_MLS_UNDONE_NAME);
   g_assert_cmpuint(at_bob.fired, ==, 1);
   g_assert_cmpuint(at_bob.withdrawn, ==, 1);
   g_assert_true(at_bob.undone & GH_MLS_UNDONE_NAME);
   g_assert_cmpuint(at_alice.fired, ==, 0);   /* she never left her branch */
+
+  gh_store_gtk_guard_clear(&bob_guard);
+  gh_store_gtk_guard_clear(&carol_guard);
 
   /* Stored so: listed withdrawn after a restart. */
   g_autofree gchar *rumor = g_strdup(gh_message_get_rumor_id(at_carol_msg));
