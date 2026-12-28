@@ -471,6 +471,7 @@ struct _GhNewMessagePage {
   GListStore *people_items;
   GCancellable *cancellable; /* lookups and checks; cancelled on close */
   guint checks_pending;
+  gboolean checking_block, opening_dm;
   guint check_round; /* reset_cancellable() starts a new one */
   GActionGroup *window_actions; /* the root's, while rooted (not ref'd) */
 };
@@ -882,11 +883,16 @@ finish_start(GhNewMessagePage *self, GhConversation *room)
 }
 
 static void
-start_nip17(GhNewMessagePage *self, GStrv peers)
+nip17_opened(GObject *source, GAsyncResult *result, gpointer data)
 {
+  g_autoptr(GhNewMessagePage) self = data;
+  self->opening_dm = FALSE;
+  gtk_widget_action_set_enabled(GTK_WIDGET(self), "new-message.start", !self->checking_block);
   g_autoptr(GError) error = NULL;
-  GhConversation *room = gh_conversation_store_open_room(self->config.conversations,
-                                                         (const gchar *const *)peers, &error);
+  g_autoptr(GhConversation) room = gh_conversation_store_open_room_finish(
+    GH_CONVERSATION_STORE(source), result, &error);
+  if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    return;
   if (!room) {
     g_message("Groundhog could not start a conversation: %s", error->message);
     show_error(self, g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED)
@@ -896,6 +902,15 @@ start_nip17(GhNewMessagePage *self, GStrv peers)
     return;
   }
   finish_start(self, room);
+}
+
+static void
+start_nip17(GhNewMessagePage *self, GStrv peers)
+{
+  self->opening_dm = TRUE;
+  gtk_widget_action_set_enabled(GTK_WIDGET(self), "new-message.start", FALSE);
+  gh_conversation_store_open_room_async(self->config.conversations, (const gchar *const *)peers,
+                                        self->cancellable, nip17_opened, g_object_ref(self));
 }
 
 static void
@@ -946,6 +961,8 @@ marmot_dm_done(GObject *source, GAsyncResult *result, gpointer data)
 static void
 start(GhNewMessagePage *self, gboolean note_to_self)
 {
+  if (self->opening_dm || (!note_to_self && self->checking_block))
+    return;
   g_autoptr(GStrvBuilder) builder = g_strv_builder_new();
   guint n = note_to_self ? 0 : g_list_model_get_n_items(G_LIST_MODEL(self->recipients));
   for (guint i = 0; i < n; i++) {
@@ -1236,6 +1253,38 @@ reset_cancellable(GhNewMessagePage *self)
   self->check_round++;
 }
 
+typedef struct {
+  GhNewMessagePage *self;
+  gchar *note;
+  guint round;
+} BlockNote;
+
+static void
+block_checked(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autofree BlockNote *pending = data;
+  g_autoptr(GhNewMessagePage) self = pending->self;
+  g_autofree gchar *note = pending->note;
+  g_autoptr(GError) error = NULL;
+  gboolean blocked = gh_conversation_store_is_blocked_finish(
+    GH_CONVERSATION_STORE(source), result, &error);
+  if (pending->round != self->check_round ||
+      g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    return;
+  self->checking_block = FALSE;
+  if (error) {
+    show_error(self, _("The conversation couldn't be started."));
+    adw_navigation_view_pop_to_tag(self->navigation, "pick");
+  } else if (blocked) {
+    g_autofree gchar *text = g_strconcat(
+      _("You blocked this conversation. Starting it unblocks it: their new "
+        "messages show and notify again. Messages they sent while it was blocked "
+        "aren't shown."), "\n\n", note, NULL);
+    gtk_label_set_text(self->start_note, text);
+  }
+  gtk_widget_action_set_enabled(GTK_WIDGET(self), "new-message.start", !self->opening_dm);
+}
+
 static void
 on_next(GtkWidget *widget, const gchar *action, GVariant *parameter)
 {
@@ -1267,8 +1316,6 @@ on_next(GtkWidget *widget, const gchar *action, GVariant *parameter)
   for (guint i = 0; i < items->len; i++)
     g_strv_builder_add(chosen_keys, ((GhNewMessageItem *)g_ptr_array_index(items, i))->pubkey);
   g_auto(GStrv) peers = g_strv_builder_end(chosen_keys);
-  gboolean blocked = gh_conversation_store_is_blocked(self->config.conversations,
-                                                      (const gchar *const *)peers);
   /* Honest state (P4, W17): a room message is encrypted separately for each
    * person, and each of them sees who else is in the conversation (the
    * rumor names everyone). */
@@ -1276,12 +1323,15 @@ on_next(GtkWidget *widget, const gchar *action, GVariant *parameter)
     ? _("Nothing is sent until you write a message. Each message is encrypted separately "
         "for each person, and everyone in the conversation can see who else is in it.")
     : _("Nothing is sent until you write a message.");
-  g_autofree gchar *text = blocked
-    ? g_strconcat(_("You blocked this conversation. Starting it unblocks it: their new "
-                    "messages show and notify again. Messages they sent while it was blocked "
-                    "aren't shown."), "\n\n", note, NULL)
-    : g_strdup(note);
-  gtk_label_set_text(self->start_note, text);
+  gtk_label_set_text(self->start_note, note);
+  self->checking_block = TRUE;
+  gtk_widget_action_set_enabled(GTK_WIDGET(self), "new-message.start", FALSE);
+  BlockNote *pending = g_new0(BlockNote, 1);
+  pending->self = g_object_ref(self);
+  pending->note = g_strdup(note);
+  pending->round = self->check_round;
+  gh_conversation_store_is_blocked_async(self->config.conversations, (const gchar *const *)peers,
+                                         self->cancellable, block_checked, pending);
   gtk_widget_set_visible(GTK_WIDGET(self->add_people_row), !recipients_full(self));
   if (adw_navigation_view_get_visible_page(self->navigation) != self->confirm_page)
     adw_navigation_view_push(self->navigation, self->confirm_page);
@@ -1294,6 +1344,8 @@ on_add_people(GtkWidget *widget, const gchar *action, GVariant *parameter)
   GhNewMessagePage *self = GH_NEW_MESSAGE_PAGE(widget);
   (void)action;
   (void)parameter;
+  reset_cancellable(self);
+  self->checking_block = FALSE;
   adw_navigation_view_pop_to_tag(self->navigation, "pick");
   gtk_widget_grab_focus(GTK_WIDGET(self->entry));
 }
@@ -1413,9 +1465,11 @@ static void
 go_back(GhNewMessagePage *self)
 {
   AdwNavigationPage *visible = adw_navigation_view_get_visible_page(self->navigation);
-  if (visible == self->confirm_page)
+  if (visible == self->confirm_page) {
+    reset_cancellable(self);
+    self->checking_block = FALSE;
     adw_navigation_view_pop(self->navigation);
-  else
+  } else
     gh_new_message_page_close(self);
 }
 

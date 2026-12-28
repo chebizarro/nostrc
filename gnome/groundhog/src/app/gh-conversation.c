@@ -1547,7 +1547,7 @@ gh_conversation_get_is_request(GhConversation *self)
 }
 
 void
-gh_conversation_accept(GhConversation *self)
+gh_conversation_accept_committed(GhConversation *self)
 {
   g_return_if_fail(GH_IS_CONVERSATION(self));
   gboolean was_request = gh_conversation_get_is_request(self);
@@ -1559,7 +1559,15 @@ gh_conversation_accept(GhConversation *self)
   if (gh_conversation_get_subject(self))
     g_object_notify_by_pspec(G_OBJECT(self), props[PROP_TITLE]);
   g_object_thaw_notify(G_OBJECT(self));
-  if (self->store)
+}
+
+void
+gh_conversation_accept(GhConversation *self)
+{
+  g_return_if_fail(GH_IS_CONVERSATION(self));
+  gboolean was_request = gh_conversation_get_is_request(self);
+  gh_conversation_accept_committed(self);
+  if (was_request && self->store)
     gh_conversation_store_persist_accept(self->store, self);
 }
 

@@ -18,6 +18,7 @@ struct _GhAddContactPage {
   GhAddContactConfig config;
   gchar *resolved_pubkey;   /* hex, once resolved */
   GCancellable *lookup_cancellable;
+  GCancellable *add_cancellable;
 };
 
 enum { SIGNAL_CONTACT_ADDED, N_SIGNALS };
@@ -167,25 +168,35 @@ on_input_apply(AdwEntryRow *entry, gpointer data)
 }
 
 static void
+contact_opened(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GhAddContactPage) self = data;
+  g_clear_object(&self->add_cancellable);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhConversation) room = gh_conversation_store_open_room_finish(
+    GH_CONVERSATION_STORE(source), result, &error);
+  if (room)
+    g_signal_emit(self, signals[SIGNAL_CONTACT_ADDED], 0, room);
+  else if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    show_error(self, error ? error->message : _("Could not add contact."));
+}
+
+static void
 on_add(GtkWidget *widget, const gchar *action, GVariant *parameter)
 {
   (void)action;
   (void)parameter;
   GhAddContactPage *self = GH_ADD_CONTACT_PAGE(widget);
-  if (!self->resolved_pubkey)
+  if (!self->resolved_pubkey || self->add_cancellable)
     return;
   /* "Adding a contact" = opening an accepted DM conversation with them.
    * The conversation store creates the room if it doesn't exist and marks
    * it accepted, which the contact directory picks up. */
-  g_autoptr(GError) error = NULL;
   const gchar *peers[] = { self->resolved_pubkey, NULL };
-  GhConversation *room = gh_conversation_store_open_room(
-    self->config.conversations, peers, &error);
-  if (!room) {
-    show_error(self, error ? error->message : _("Could not add contact."));
-    return;
-  }
-  g_signal_emit(self, signals[SIGNAL_CONTACT_ADDED], 0, room);
+  self->add_cancellable = g_cancellable_new();
+  gtk_widget_set_sensitive(GTK_WIDGET(self->add_button), FALSE);
+  gh_conversation_store_open_room_async(self->config.conversations, peers, self->add_cancellable,
+                                        contact_opened, g_object_ref(self));
 }
 
 /* Back and Escape: to the page under this one (New Message). */
@@ -204,6 +215,8 @@ gh_add_contact_page_close(GhAddContactPage *self)
   g_return_if_fail(GH_IS_ADD_CONTACT_PAGE(self));
   if (self->lookup_cancellable)
     g_cancellable_cancel(self->lookup_cancellable);
+  if (self->add_cancellable)
+    g_cancellable_cancel(self->add_cancellable);
   gh_sidebar_panel_leave(ADW_NAVIGATION_PAGE(self));
 }
 
@@ -224,6 +237,8 @@ gh_add_contact_page_unroot(GtkWidget *widget)
   GhAddContactPage *self = GH_ADD_CONTACT_PAGE(widget);
   if (self->lookup_cancellable)
     g_cancellable_cancel(self->lookup_cancellable);
+  if (self->add_cancellable)
+    g_cancellable_cancel(self->add_cancellable);
   GTK_WIDGET_CLASS(gh_add_contact_page_parent_class)->unroot(widget);
 }
 
@@ -235,6 +250,7 @@ gh_add_contact_page_dispose(GObject *object)
     g_cancellable_cancel(self->lookup_cancellable);
     g_clear_object(&self->lookup_cancellable);
   }
+  g_clear_object(&self->add_cancellable);
   g_clear_object(&self->config.conversations);
   g_clear_object(&self->config.nip05);
   gtk_widget_dispose_template(GTK_WIDGET(object), GH_TYPE_ADD_CONTACT_PAGE);

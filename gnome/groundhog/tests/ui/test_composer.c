@@ -2379,6 +2379,12 @@ fallback_suggestion(gpointer data)
          g_strcmp0(gh_new_message_item_get_pubkey(item), stack_hex[2]) == 0;
 }
 
+static gboolean
+fallback_room_selected(gpointer data)
+{
+  return gh_sidebar_page_get_selected(GH_SIDEBAR_PAGE(data)) != NULL;
+}
+
 static void
 test_nip17_fallback_send(void)
 {
@@ -2402,6 +2408,7 @@ test_nip17_fallback_send(void)
   gtk_editable_set_text(GTK_EDITABLE(entry), stack_npub[2]);
   gh_test_spin_until(fallback_suggestion, page);
   g_signal_emit_by_name(entry, "activate");
+  while (g_main_context_iteration(NULL, FALSE));
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(page), "new-message.start", NULL));
 
   g_autofree gchar *copy = g_strdup_printf(
@@ -2409,6 +2416,7 @@ test_nip17_fallback_send(void)
     stack_hex[2]);
   ToastWait wait = { GTK_WIDGET(f.s.window), copy };
   gh_test_spin_until(toast_visible, &wait);
+  gh_test_spin_until(fallback_room_selected, sidebar);
   GhConversation *room = gh_sidebar_page_get_selected(sidebar);
   g_assert_nonnull(room);
   g_assert_cmpint(gh_conversation_get_backend(room), ==, GH_CONVERSATION_BACKEND_NIP17);

@@ -920,6 +920,94 @@ deny_owner_conversation_reads(void *data, int action, const char *table, const c
     ? SQLITE_DENY : SQLITE_OK;
 }
 
+typedef struct {
+  GMainLoop *loop;
+  gboolean blocked;
+  GhConversation *room;
+  GError *error;
+} OpenWait;
+
+static void
+blocked_worker_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  OpenWait *wait = data;
+  wait->blocked = gh_conversation_store_is_blocked_finish(GH_CONVERSATION_STORE(source), result,
+                                                          &wait->error);
+  g_main_loop_quit(wait->loop);
+}
+
+static void
+open_worker_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  OpenWait *wait = data;
+  wait->room = gh_conversation_store_open_room_finish(GH_CONVERSATION_STORE(source), result,
+                                                       &wait->error);
+  g_main_loop_quit(wait->loop);
+}
+
+static int
+deny_owner_open_dm(void *data, int action, const char *table, const char *column,
+                  const char *db, const char *trigger)
+{
+  if ((action == SQLITE_READ && (g_strcmp0(table, "conversations") == 0 ||
+                                g_strcmp0(table, "messages") == 0)) ||
+      (action == SQLITE_UPDATE && g_strcmp0(table, "contacts") == 0)) {
+    ++*(guint *)data;
+    return SQLITE_DENY;
+  }
+  (void)column; (void)db; (void)trigger;
+  return SQLITE_OK;
+}
+
+static void
+test_worker_open_dm(gconstpointer data)
+{
+  gboolean rebind = GPOINTER_TO_INT(data);
+  Fixture f;
+  fixture_init(&f, ACCOUNT_A, 0);
+  const gchar *peers[] = { PEER_P, NULL };
+  g_autofree gchar *id = room_of(ACCOUNT_A, PEER_P, NULL);
+  Rumor initial = { .author = PEER_P, .to = { ACCOUNT_A }, .created_at = T0 - 30,
+                    .content = "retained while blocked" };
+  g_assert_cmpint(deliver(f.model, &initial, "worker-unblock/initial"), ==, GH_CONVERSATION_ADD_NEW);
+  g_autoptr(GError) error = NULL;
+  g_assert_true(gh_store_conversations_set_blocked(f.conversations, id, TRUE, &error));
+  g_assert_true(gh_store_enable_worker(f.store, f.account.key, &error));
+  g_assert_no_error(error);
+  g_assert_null(room(&f, id));
+
+  sqlite3 *db = gh_store_get_db(f.store);
+  guint owner_sql = 0;
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_open_dm, &owner_sql), ==, SQLITE_OK);
+  OpenWait wait = { .loop = g_main_loop_new(NULL, FALSE) };
+  gh_conversation_store_is_blocked_async(f.model, peers, NULL, blocked_worker_done, &wait);
+  g_main_loop_run(wait.loop);
+  g_assert_no_error(wait.error);
+  g_assert_true(wait.blocked);
+  gh_conversation_store_open_room_async(f.model, peers, NULL, open_worker_done, &wait);
+  g_assert_null(room(&f, id)); /* no empty or partially restored room was listed */
+  if (rebind)
+    gh_conversation_store_set_account(f.model, ACCOUNT_B, NULL, NULL, NULL);
+  g_main_loop_run(wait.loop);
+  g_main_loop_unref(wait.loop);
+  if (rebind) {
+    g_assert_error(wait.error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    g_clear_error(&wait.error);
+    g_assert_null(wait.room);
+    g_assert_cmpuint(n_items(f.model), ==, 0);
+  } else {
+    g_assert_no_error(wait.error);
+    g_assert_nonnull(wait.room);
+    g_assert_true(wait.room == room(&f, id));
+    g_assert_cmpuint(n_items(wait.room), ==, 1);
+    g_assert_false(gh_conversation_get_is_request(wait.room));
+    g_object_unref(wait.room);
+  }
+  g_assert_cmpuint(owner_sql, ==, 0);
+  g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
+  fixture_clear(&f);
+}
+
 static void
 test_worker_composer_state(void)
 {
@@ -2648,6 +2736,10 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/store-conversations/delete-before-message",
                   test_delete_before_message);
   g_test_add_func("/groundhog/store-conversations/notify-state", test_notify_state);
+  g_test_add_data_func("/groundhog/store-conversations/worker-open-dm", GINT_TO_POINTER(FALSE),
+                       test_worker_open_dm);
+  g_test_add_data_func("/groundhog/store-conversations/worker-open-stale", GINT_TO_POINTER(TRUE),
+                       test_worker_open_dm);
   g_test_add_func("/groundhog/store-conversations/list-blocked", test_list_blocked);
   g_test_add_func("/groundhog/store-conversations/sender-block", test_sender_block);
   g_test_add_func("/groundhog/store-conversations/ex4-ex6/expiry", test_expiry);

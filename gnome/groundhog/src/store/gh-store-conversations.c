@@ -190,11 +190,11 @@ fail:
 
 /* A checked one-to-one room names exactly one person to block. */
 static const gchar *
-direct_peer(GhStoreConversations *self, const gchar *room_id, gchar peer[65])
+direct_peer(const gchar *account, const gchar *room_id, gchar peer[65])
 {
   if (strlen(room_id) != 129)
     return NULL;
-  const gchar *other = strncmp(room_id, self->account, 64) == 0 ? room_id + 65 : room_id;
+  const gchar *other = strncmp(room_id, account, 64) == 0 ? room_id + 65 : room_id;
   memcpy(peer, other, 64);
   peer[64] = '\0';
   return peer;
@@ -217,13 +217,12 @@ fail:
 }
 
 static gboolean
-set_direct_peer_block(GhStoreConversations *self, const gchar *room_id, gboolean blocked,
+set_direct_peer_block(GhStore *store, const gchar *account, const gchar *room_id, gboolean blocked,
                       GError **error)
 {
   gchar peer[65];
-  if (!direct_peer(self, room_id, peer))
+  if (!direct_peer(account, room_id, peer))
     return TRUE;
-  GhStore *store = self->store;
   sqlite3_stmt *stmt = prepare(store, blocked
     ? "INSERT INTO contacts (pubkey, blocked) VALUES (?1, 1) "
       "ON CONFLICT(pubkey) DO UPDATE SET blocked = 1"
@@ -687,6 +686,9 @@ delegate_unblock(gpointer data, const gchar *room_id, GError **error)
   return unblock_room(data, room_id, TRUE, error);
 }
 
+static gboolean delegate_submit_open(gpointer data, const gchar *id, gboolean probe,
+                                     gboolean restore, GTask *task);
+
 static gboolean
 delegate_reset_latest(gpointer data, GhConversation *conversation, GError **error)
 {
@@ -965,6 +967,7 @@ static const GhConversationDelegate store_delegate = {
   .accept = delegate_accept,
   .is_blocked = delegate_is_blocked,
   .unblock = delegate_unblock,
+  .submit_open = delegate_submit_open,
   .mark_unread = delegate_mark_unread,
   .reset_latest = delegate_reset_latest,
   .reload = delegate_reload,
@@ -1985,7 +1988,7 @@ gh_store_conversations_block_and_forget(GhStoreConversations *self, const gchar 
     goto fail;
   g_clear_pointer(&stmt, sqlite3_finalize);
   /* Nested: the forget is part of this transaction. */
-  if (!set_direct_peer_block(self, room_id, TRUE, error) ||
+  if (!set_direct_peer_block(store, self->account, room_id, TRUE, error) ||
       !gh_store_forget_conversation(store, id, error) || !gh_store_commit(store, error))
     goto fail;
   unlist_blocked(self, room_id);
@@ -2653,6 +2656,84 @@ fail:
   return FALSE;
 }
 
+typedef struct {
+  GTask *task;
+  gchar *id, *account;
+  gboolean probe, restore, blocked;
+  GhConversation *restored;
+} OpenDm;
+
+static void
+open_dm_free(gpointer data)
+{
+  OpenDm *open = data;
+  g_object_unref(open->task);
+  g_free(open->id);
+  g_free(open->account);
+  g_clear_object(&open->restored);
+  g_free(open);
+}
+
+static gboolean
+read_open_dm(GhStore *store, gpointer data, GError **error)
+{
+  OpenDm *open = data;
+  GCancellable *cancel = g_task_get_cancellable(open->task);
+  gboolean found = FALSE;
+  gint64 id = 0;
+  if (g_cancellable_set_error_if_cancelled(cancel, error) ||
+      !lookup_room(store, open->id, &found, &id, error))
+    return FALSE;
+  if (!found)
+    return TRUE;
+  if (!room_blocked(store, open->id, &open->blocked, error))
+    return FALSE;
+  if (open->probe)
+    return TRUE;
+  if (!update_block(store, id, FALSE, TRUE, error) ||
+      (open->blocked && !set_direct_peer_block(store, open->account, open->id, FALSE, error)))
+    return FALSE;
+  if (open->restore) {
+    g_autoptr(RestoredRoom) page = read_restored_room(store, id, open->id,
+      GH_STORE_CONVERSATIONS_PAGE_SIZE, NULL, 0, error);
+    if (!page)
+      return FALSE;
+    g_auto(GStrv) members = g_strsplit(open->id, ",", -1);
+    open->restored = gh_conversation_new_for_room(open->account, (const gchar *const *)members, 0);
+    GhConversationState state = conversation_state(&page->state, page->more && page->cursor.has,
+                                                   page->cursor.created_at, page->cursor.id);
+    gh_conversation_restore(open->restored, page->messages, &state);
+    gh_conversation_window_enable(open->restored);
+  }
+  return !g_cancellable_set_error_if_cancelled(cancel, error);
+}
+
+static void
+open_dm_done(gpointer data, const GError *error)
+{
+  OpenDm *open = data;
+  gh_conversation_store_complete_open(open->task, open->blocked, open->restored, error);
+}
+
+static gboolean
+delegate_submit_open(gpointer data, const gchar *id, gboolean probe, gboolean restore, GTask *task)
+{
+  GhStoreConversations *self = data;
+  if (!gh_store_has_worker(self->store))
+    return FALSE;
+  OpenDm *open = g_new0(OpenDm, 1);
+  open->task = g_object_ref(task);
+  open->id = g_strdup(id);
+  open->account = g_strdup(self->account);
+  open->probe = probe;
+  open->restore = restore;
+  if (probe)
+    gh_store_submit_read(self->store, read_open_dm, open_dm_done, open, open_dm_free);
+  else
+    gh_store_submit_metadata(self->store, read_open_dm, open_dm_done, open, open_dm_free);
+  return TRUE;
+}
+
 /* Sets or lifts the block of a stored room and brings the attached model in
  * line: a blocked room leaves it, an unblocked one is listed again with its
  * newest page (none when nothing of it is stored, e.g. after Block on a
@@ -2678,7 +2759,7 @@ change_block(GhStoreConversations *self, const gchar *room_id, gboolean blocked,
    * one-to-one room lifts both blocks, as sending in it does (T-enqueue). */
   gchar peer[65];
   gboolean contact_blocked = FALSE;
-  if (!found && !blocked && !accept && direct_peer(self, room_id, peer) &&
+  if (!found && !blocked && !accept && direct_peer(self->account, room_id, peer) &&
       !sender_blocked(store, peer, &contact_blocked, error))
     goto fail;
   if (!found && !contact_blocked) {
@@ -2688,7 +2769,7 @@ change_block(GhStoreConversations *self, const gchar *room_id, gboolean blocked,
   }
   gboolean update_room = found && (blocked || was_blocked || accept);
   if ((update_room && !update_block(store, id, blocked, accept, error)) ||
-      ((!accept || was_blocked) && !set_direct_peer_block(self, room_id, blocked, error)))
+      ((!accept || was_blocked) && !set_direct_peer_block(store, self->account, room_id, blocked, error)))
     goto fail;
   if (!gh_store_commit(store, error))
     return FALSE;

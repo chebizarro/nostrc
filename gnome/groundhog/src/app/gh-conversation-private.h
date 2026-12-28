@@ -5,6 +5,7 @@
 
 G_BEGIN_DECLS
 
+void gh_conversation_accept_committed(GhConversation *self);
 void gh_conversation_set_visibility_updating(GhConversation *self, gboolean updating);
 
 /* Store-only: the conversation of message's room for its account. */
@@ -80,6 +81,10 @@ typedef struct {
   gint64 timer_seconds;      /* the timer after its last change (nostrc-qp24.83) */
   gint64 timer_changed_at;   /* 0: never changed */
 } GhConversationState;
+
+/* Owner-context completion from a persistence delegate, after commit. */
+void gh_conversation_store_complete_open(GTask *, gboolean blocked, GhConversation *restored,
+                                         const GError *);
 
 /* Store-only: inserts restored messages (committed earlier; no read-marker
  * movement), then applies state. Emits items-changed and property

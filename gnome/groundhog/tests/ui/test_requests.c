@@ -1343,6 +1343,7 @@ test_gui_new_message_consent(void)
   g_assert_cmpuint(f.rec.reqs->len, ==, reqs);
   /* Honest about what a room means (P4, W17): it sends, one wrap per
    * person, and everyone sees who else is in it. */
+  drain();
   GtkLabel *note = template_child(dialog, GH_TYPE_NEW_MESSAGE_PAGE, "start_note");
   g_assert_nonnull(strstr(gtk_label_get_text(note),
                           "Each message is encrypted separately for each person"));
@@ -1378,6 +1379,7 @@ test_gui_new_message_consent(void)
   g_assert_nonnull(strstr(carol_status, "ws://insecure.test.invalid — Insecure relay skipped"));
 
   /* Start: the room opens (empty, accepted) and nothing was sent. */
+  drain();
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(dialog), "new-message.start", NULL));
   drain();
   const gchar *peers[] = { bob->pk, carol->pk, NULL };
@@ -1540,11 +1542,13 @@ test_gui_new_message_unblocks(void)
   g_assert_cmpuint(n_recipients(dialog), ==, 1);
   /* One person picked: the confirm page at once, the warning on it. */
   g_assert_true(on_confirm(dialog));
+  drain();
   GtkLabel *note = template_child(dialog, GH_TYPE_NEW_MESSAGE_PAGE, "start_note");
   g_assert_true(g_str_has_prefix(gtk_label_get_text(note),
                                  "You blocked this conversation. Starting it unblocks it"));
   g_assert_true(blocked(&f, v)); /* nothing changes before Start */
 
+  drain();
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(dialog), "new-message.start", NULL));
   drain();
   GhConversation *opened = room_of(&f, v);
@@ -1930,6 +1934,7 @@ test_gui_new_chat_panel(void)
   g_assert_cmpuint(n_recipients(panel), ==, 1);
   press_enter(panel);
   g_assert_true(on_confirm(panel));
+  drain();
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(panel), "new-message.start", NULL));
   drain();
   GhConversation *dave_room = room_of(&f, dave);

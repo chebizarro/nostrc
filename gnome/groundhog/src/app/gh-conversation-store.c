@@ -911,6 +911,154 @@ gh_conversation_store_open_room(GhConversationStore *self, const gchar *const *p
   return created; /* the store holds it */
 }
 
+typedef struct {
+  gchar *id;
+  GPtrArray *members;
+  guint64 generation;
+  gboolean probe;
+} OpenRoom;
+
+static void
+open_room_free(gpointer data)
+{
+  OpenRoom *open = data;
+  g_free(open->id);
+  g_ptr_array_unref(open->members);
+  g_free(open);
+}
+
+void
+gh_conversation_store_complete_open(GTask *task, gboolean blocked, GhConversation *restored,
+                                    const GError *error)
+{
+  GhConversationStore *self = g_task_get_source_object(task);
+  OpenRoom *open = g_task_get_task_data(task);
+  if (g_task_return_error_if_cancelled(task))
+    return;
+  if (self->binding_generation != open->generation ||
+      (!open->probe && self->visibility_updating)) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Conversation binding changed");
+    return;
+  }
+  if (error) {
+    g_task_return_error(task, g_error_copy(error));
+    return;
+  }
+  if (open->probe) {
+    g_task_return_boolean(task, blocked);
+    return;
+  }
+
+  g_hash_table_add(self->explicit_rooms, g_strdup(open->id));
+  GhConversation *room = gh_conversation_store_lookup(self, open->id);
+  if (!room) {
+    g_autoptr(GhConversation) created = restored ? g_object_ref(restored) :
+      gh_conversation_new_for_room(self->account, (const gchar *const *)open->members->pdata,
+                                   g_get_real_time() / G_USEC_PER_SEC);
+    index_messages(self, created);
+    list_new(self, created);
+  } else {
+    g_autoptr(GhConversation) keep = g_object_ref(room);
+    gh_conversation_accept_committed(keep);
+  }
+  if (self->binding_generation == open->generation && !self->visibility_updating) {
+    room = gh_conversation_store_lookup(self, open->id);
+    if (room) {
+      g_task_return_pointer(task, g_object_ref(room), g_object_unref);
+      return;
+    }
+  }
+  g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Conversation binding changed");
+}
+
+static void
+request_open_room(GhConversationStore *self, const gchar *const *peers, gboolean probe,
+                  GCancellable *cancel, GAsyncReadyCallback callback, gpointer data)
+{
+  g_autoptr(GTask) task = g_task_new(self, cancel, callback, data);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GPtrArray) members = NULL;
+  g_autofree gchar *id = peers_room_id(self, peers, &members, &error);
+  if (!id) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  if (g_task_return_error_if_cancelled(task))
+    return;
+  if (!probe && self->visibility_updating) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PENDING, "History is being refreshed");
+    return;
+  }
+  OpenRoom *open = g_new0(OpenRoom, 1);
+  open->id = g_steal_pointer(&id);
+  open->members = g_steal_pointer(&members);
+  open->generation = self->binding_generation;
+  open->probe = probe;
+  g_task_set_task_data(task, open, open_room_free);
+  GhConversation *room = gh_conversation_store_lookup(self, open->id);
+  if (room && (probe || !gh_conversation_get_is_request(room))) {
+    gh_conversation_store_complete_open(task, FALSE, NULL, NULL);
+    return;
+  }
+  if (self->has_delegate && self->delegate.submit_open &&
+      self->delegate.submit_open(self->delegate_data, open->id, probe, !room, task))
+    return;
+  if (probe) {
+    gh_conversation_store_complete_open(task, room_is_blocked(self, open->id), NULL, NULL);
+  } else {
+    room = gh_conversation_store_open_room(self, peers, &error);
+    if (room && open->generation == self->binding_generation)
+      g_task_return_pointer(task, g_object_ref(room), g_object_unref);
+    else if (error)
+      g_task_return_error(task, g_steal_pointer(&error));
+    else
+      g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Conversation binding changed");
+  }
+}
+
+void
+gh_conversation_store_open_room_async(GhConversationStore *self, const gchar *const *peers,
+                                     GCancellable *cancel, GAsyncReadyCallback callback,
+                                     gpointer data)
+{
+  request_open_room(self, peers, FALSE, cancel, callback, data);
+}
+
+GhConversation *
+gh_conversation_store_open_room_finish(GhConversationStore *self, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+  OpenRoom *open = g_task_get_task_data(G_TASK(result));
+  g_autoptr(GhConversation) room = g_task_propagate_pointer(G_TASK(result), error);
+  if (room && (!open || self->binding_generation != open->generation ||
+               self->visibility_updating || gh_conversation_store_lookup(self, open->id) != room)) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Conversation binding changed");
+    return NULL;
+  }
+  return g_steal_pointer(&room);
+}
+
+void
+gh_conversation_store_is_blocked_async(GhConversationStore *self, const gchar *const *peers,
+                                      GCancellable *cancel, GAsyncReadyCallback callback,
+                                      gpointer data)
+{
+  request_open_room(self, peers, TRUE, cancel, callback, data);
+}
+
+gboolean
+gh_conversation_store_is_blocked_finish(GhConversationStore *self, GAsyncResult *result,
+                                       GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+  OpenRoom *open = g_task_get_task_data(G_TASK(result));
+  if (open && self->binding_generation != open->generation) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Conversation binding changed");
+    return FALSE;
+  }
+  return g_task_propagate_boolean(G_TASK(result), error);
+}
+
 gboolean
 gh_conversation_store_remove(GhConversationStore *self, const gchar *room_id)
 {

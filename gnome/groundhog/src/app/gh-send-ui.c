@@ -1104,6 +1104,17 @@ gh_send_ui_set_draft_hooks(GhWindow *window, const GhSendUiDraftHooks *hooks, gp
     ui->draft_hooks.shown(sync_draft_room(ui), ui->draft_hooks_data);
 }
 
+static void
+draft_room_opened(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)data;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhConversation) room = gh_conversation_store_open_room_finish(
+    GH_CONVERSATION_STORE(source), result, &error);
+  if (!room && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    g_message("Groundhog could not list a conversation with a synced draft: %s", error->message);
+}
+
 void
 gh_send_ui_apply_remote_draft(GhWindow *window, const gchar *room_key, const gchar *text)
 {
@@ -1124,9 +1135,8 @@ gh_send_ui_apply_remote_draft(GhWindow *window, const gchar *room_key, const gch
       if (g_strv_length(members) == 1 || g_strcmp0(members[i], account))
         g_strv_builder_add(peers, members[i]);
     g_auto(GStrv) list = g_strv_builder_end(peers);
-    g_autoptr(GError) error = NULL;
-    if (!gh_conversation_store_open_room(ui->model, (const gchar *const *) list, &error))
-      g_message("Groundhog could not list a conversation with a synced draft: %s", error->message);
+    gh_conversation_store_open_room_async(ui->model, (const gchar *const *)list, NULL,
+                                          draft_room_opened, NULL);
   }
   if (!ui->draft_room || g_strcmp0(ui->draft_room, room_key))
     return; /* not shown: the store already holds it for when it is */

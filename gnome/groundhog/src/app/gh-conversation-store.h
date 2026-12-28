@@ -91,6 +91,10 @@ typedef struct {
   gboolean (*accept)(gpointer data, GhConversation *conversation, GError **error);
   gboolean (*is_blocked)(gpointer data, const gchar *room_id);
   gboolean (*unblock)(gpointer data, const gchar *room_id, GError **error);
+  /* Return FALSE only for a workerless store. TRUE takes a reference to
+   * the task and completes it on the model's context. */
+  gboolean (*submit_open)(gpointer data, const gchar *room_id, gboolean probe,
+                          gboolean restore, GTask *task);
   gboolean (*mark_unread)(gpointer data, GhConversation *conversation,
                           GhMessage *first_unread, GError **error);
   /* Recent-page recenter after an own local send in older history. */
@@ -224,6 +228,14 @@ GhConversation *gh_conversation_store_open_room(GhConversationStore *self,
                                                 GError **error);
 /* Whether gh_conversation_store_open_room() with peers would unblock a room
  * the user blocked. FALSE without such a delegate or for invalid peers. */
+void gh_conversation_store_open_room_async(GhConversationStore *, const gchar *const *peers,
+                                           GCancellable *, GAsyncReadyCallback, gpointer);
+GhConversation *gh_conversation_store_open_room_finish(GhConversationStore *, GAsyncResult *,
+                                                       GError **);
+void gh_conversation_store_is_blocked_async(GhConversationStore *, const gchar *const *peers,
+                                            GCancellable *, GAsyncReadyCallback, gpointer);
+gboolean gh_conversation_store_is_blocked_finish(GhConversationStore *, GAsyncResult *, GError **);
+
 gboolean gh_conversation_store_is_blocked(GhConversationStore *self,
                                           const gchar *const *peers);
 

@@ -98,7 +98,9 @@ message_uri(const char *uri, const char *expected, gboolean via_application)
   /* Opening a link adds a chip, not a contact, accepted request or room. */
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(store)), ==, 0);
   gtk_widget_activate_action(GTK_WIDGET(dialog), "new-message.next", NULL);
+  drain();
   gtk_widget_activate_action(GTK_WIDGET(dialog), "new-message.start", NULL);
+  drain();
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(store)), ==, 1);
   g_autoptr(GhConversation) room = g_list_model_get_item(G_LIST_MODEL(store), 0);
   g_assert_cmpint(gh_conversation_get_backend(room), ==, GH_CONVERSATION_BACKEND_NIP17);

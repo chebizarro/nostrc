@@ -371,6 +371,20 @@ tc_handle_wait_ready(GDBusMethodInvocation *invocation, GVariant *parameters)
 }
 
 static void
+tc_contact_opened(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GDBusMethodInvocation) invocation = data;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhConversation) room = gh_conversation_store_open_room_finish(
+    GH_CONVERSATION_STORE(source), result, &error);
+  if (room)
+    g_dbus_method_invocation_return_value(g_steal_pointer(&invocation), NULL);
+  else
+    g_dbus_method_invocation_return_dbus_error(g_steal_pointer(&invocation),
+      "org.nostr.Groundhog.TestControl.Error", error->message);
+}
+
+static void
 tc_handle_accept_contact(GDBusMethodInvocation *invocation, GVariant *parameters)
 {
   const gchar *peer_hex;
@@ -383,15 +397,8 @@ tc_handle_accept_contact(GDBusMethodInvocation *invocation, GVariant *parameters
   }
 
   const gchar *peers[] = { peer_hex, NULL };
-  g_autoptr(GError) error = NULL;
-  GhConversation *room = gh_conversation_store_open_room(tc_conversations, peers, &error);
-  if (!room) {
-    g_dbus_method_invocation_return_dbus_error(invocation,
-      "org.nostr.Groundhog.TestControl.Error",
-      error ? error->message : "failed to open contact room");
-    return;
-  }
-  g_dbus_method_invocation_return_value(invocation, NULL);
+  gh_conversation_store_open_room_async(tc_conversations, peers, NULL, tc_contact_opened,
+                                       invocation);
 }
 
 static void
