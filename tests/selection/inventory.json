@@ -22691,6 +22691,85 @@
       "requirement": "blocking",
       "runtime_inputs": []
     },
+    "supported.nips.nip82": {
+      "nodes": [
+        "execution.core",
+        "execution.grotto",
+        "execution.groundhog",
+        "nip82",
+        "nip82.test_inputs"
+      ],
+      "profiles": [
+        "core.linux",
+        "grotto.linux",
+        "grotto.linux.asan_ubsan",
+        "groundhog.linux",
+        "groundhog.mdk011",
+        "groundhog.mdk08"
+      ],
+      "kind": "ctest",
+      "cost": "ordinary",
+      "requirement": "blocking",
+      "expected_outcome": "pass",
+      "ctest_tests": {
+        "core.linux": [
+          "test_nip82",
+          "test_nip82_dpkg"
+        ],
+        "grotto.linux": [
+          "test_nip82",
+          "test_nip82_dpkg"
+        ],
+        "grotto.linux.asan_ubsan": [
+          "test_nip82",
+          "test_nip82_dpkg"
+        ],
+        "groundhog.linux": [
+          "test_nip82",
+          "test_nip82_dpkg"
+        ],
+        "groundhog.mdk011": [
+          "test_nip82",
+          "test_nip82_dpkg"
+        ],
+        "groundhog.mdk08": [
+          "test_nip82",
+          "test_nip82_dpkg"
+        ]
+      },
+      "build_targets": [
+        "test_nip82"
+      ],
+      "runtime_inputs": []
+    },
+    "root.asan.nip82": {
+      "build_targets": [
+        "test_nip82"
+      ],
+      "cost": "ordinary",
+      "ctest_tests": {
+        "core.macos.asan": [
+          "test_nip82"
+        ],
+        "core.linux.asan": [
+          "test_nip82",
+          "test_nip82_dpkg"
+        ]
+      },
+      "expected_outcome": "pass",
+      "kind": "ctest",
+      "nodes": [
+        "execution.core",
+        "nip82",
+        "nip82.test_inputs"
+      ],
+      "profiles": [
+        "core.macos.asan",
+        "core.linux.asan"
+      ],
+      "requirement": "blocking",
+      "runtime_inputs": []
+    },
     "groundhog.calls": {
       "build_targets": [
         "test-groundhog-calls"
@@ -25967,6 +26046,23 @@
       "depends_on": [],
       "owner_paths": [
         "nips/nip78/tests"
+      ]
+    },
+    "nip82": {
+      "id": "nip82",
+      "depends_on": [
+        "libnostr"
+      ],
+      "owner_paths": [
+        "nips/nip82"
+      ],
+      "rationale": "NIP-82 software application codec links libnostr only; test_nip82_dpkg cross-checks version precedence with dpkg where it is installed (not on macOS)."
+    },
+    "nip82.test_inputs": {
+      "id": "nip82.test_inputs",
+      "depends_on": [],
+      "owner_paths": [
+        "nips/nip82/tests"
       ]
     }
   },
@@ -31231,6 +31327,30 @@
     },
     {
       "prefix": "nips/nip78/TestInventory.cmake",
+      "nodes": [
+        "selection.contract"
+      ],
+      "effect": "global",
+      "reason": "Authored CTest ownership metadata changes require broad selection validation."
+    },
+    {
+      "effect": "impact",
+      "nodes": [
+        "nip82"
+      ],
+      "prefix": "nips/nip82",
+      "reason": "Component-owned inputs; reverse impact selects consumers, not prerequisite tests."
+    },
+    {
+      "effect": "impact",
+      "nodes": [
+        "nip82.test_inputs"
+      ],
+      "prefix": "nips/nip82/tests",
+      "reason": "Component-owned inputs; reverse impact selects consumers, not prerequisite tests."
+    },
+    {
+      "prefix": "nips/nip82/TestInventory.cmake",
       "nodes": [
         "selection.contract"
       ],
