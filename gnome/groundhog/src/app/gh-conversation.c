@@ -460,6 +460,11 @@ note_own(GhConversation *self, GhMessage *message, gboolean delivered)
     set_reply(self, gh_message_get_created_at(message), gh_message_get_rumor_id(message));
     return TRUE;
   }
+  /* Unread messages are still in the unloaded older history: the marker
+   * stays before them (nostrc-xn4b); gh_conversation_insert() reads what is
+   * listed for this session only, as gh_conversation_mark_read() does. */
+  if (self->unread_older > 0)
+    return FALSE;
   gboolean later = after_marker(self, message);
   if (!later && compare_place(message, self->marker_created_at, self->marker_id) != 0)
     return FALSE; /* written before what was read: nothing new is read */
@@ -468,6 +473,37 @@ note_own(GhConversation *self, GhMessage *message, gboolean delivered)
   self->read_seq = MAX(self->read_seq, gh_message_get_seq(message));
   absorb_seen(self);
   return TRUE;
+}
+
+/* The newest arrival among the listed messages. */
+static guint64
+listed_seq(GhConversation *self)
+{
+  guint64 seq = 0;
+  for (guint i = 0; i < self->messages->len; i++)
+    seq = MAX(seq, gh_message_get_seq(g_ptr_array_index(self->messages, i)));
+  return seq;
+}
+
+/* Reads exactly the listed messages for this session (W13b review B1): the
+ * marker is neither moved nor persisted. The caller updates the count. */
+static void
+see_listed(GhConversation *self)
+{
+  if (self->messages->len == 0)
+    return;
+  GhMessage *first = g_ptr_array_index(self->messages, 0);
+  GhMessage *last = g_ptr_array_index(self->messages, self->messages->len - 1);
+  gchar *first_id = g_strdup(gh_message_get_rumor_id(first));
+  gchar *last_id = g_strdup(gh_message_get_rumor_id(last));
+  guint64 seq = listed_seq(self);
+  clear_seen(self);
+  self->has_seen = TRUE;
+  self->seen_first_created_at = gh_message_get_created_at(first);
+  self->seen_first_id = first_id;
+  self->seen_last_created_at = gh_message_get_created_at(last);
+  self->seen_last_id = last_id;
+  self->seen_seq = seq;
 }
 
 /* First index whose message sorts after message. */
@@ -577,10 +613,12 @@ gh_conversation_insert(GhConversation *self, GhMessage *message, gboolean delive
       (self->window_active ? GH_CONVERSATION_WINDOW_MAX - GH_CONVERSATION_WINDOW_PAGE :
                              GH_CONVERSATION_WINDOW_OPEN - 1));
   guint position = place_message(self, message);
-  /* Replying implies having read what came before. */
+  /* Replying implies having read what came before, but only what is listed
+   * while unread older history is not (nostrc-xn4b). */
   if (gh_message_is_self(message) &&
-      !gh_agent_event_is_kind(gh_message_get_kind(message)))
-    note_own(self, message, delivered);
+      !gh_agent_event_is_kind(gh_message_get_kind(message)) &&
+      !note_own(self, message, delivered) && !delivered && self->unread_older > 0)
+    see_listed(self);
   gboolean subject_changed = g_strcmp0(old_subject, gh_conversation_get_subject(self)) != 0;
   gboolean newest = g_strcmp0(gh_message_get_rumor_id(message), self->latest_id) == 0;
 
@@ -1164,15 +1202,6 @@ gh_conversation_get_unread_count(GhConversation *self)
   return self->unread;
 }
 
-/* The newest arrival among the listed messages. */
-static guint64
-listed_seq(GhConversation *self)
-{
-  guint64 seq = 0;
-  for (guint i = 0; i < self->messages->len; i++)
-    seq = MAX(seq, gh_message_get_seq(g_ptr_array_index(self->messages, i)));
-  return seq;
-}
 
 void
 gh_conversation_mark_read(GhConversation *self)
@@ -1183,7 +1212,6 @@ gh_conversation_mark_read(GhConversation *self)
     return;
   if (self->messages->len == 0)
     return;
-  GhMessage *first = g_ptr_array_index(self->messages, 0);
   GhMessage *last = g_ptr_array_index(self->messages, self->messages->len - 1);
   /* Exactly what is listed now is read: a message that arrives later is
    * unread wherever it sorts (nostrc-qp24.75). */
@@ -1192,15 +1220,7 @@ gh_conversation_mark_read(GhConversation *self)
     /* Unread messages are still in the unloaded older history: only what is
      * listed is read. The marker stays before the unloaded ones, so they stay
      * unread (here and after a restart) until they are listed too. */
-    gchar *first_id = g_strdup(gh_message_get_rumor_id(first));
-    gchar *last_id = g_strdup(gh_message_get_rumor_id(last));
-    clear_seen(self);
-    self->has_seen = TRUE;
-    self->seen_first_created_at = gh_message_get_created_at(first);
-    self->seen_first_id = first_id;
-    self->seen_last_created_at = gh_message_get_created_at(last);
-    self->seen_last_id = last_id;
-    self->seen_seq = seq;
+    see_listed(self);
     update_unread(self);
     return;
   }
@@ -1279,6 +1299,13 @@ gh_conversation_get_read_seq(GhConversation *self)
 {
   g_return_val_if_fail(GH_IS_CONVERSATION(self), 0);
   return self->read_seq;
+}
+
+guint
+gh_conversation_get_unread_older(GhConversation *self)
+{
+  g_return_val_if_fail(GH_IS_CONVERSATION(self), 0);
+  return self->unread_older;
 }
 
 gboolean

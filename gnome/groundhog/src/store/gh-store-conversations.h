@@ -19,7 +19,9 @@ G_BEGIN_DECLS
  *     rumor was seen before, the message and its room (created as a request
  *     for someone else's message, accepted for an own one), participants,
  *     title and last activity;
- *   - the read state: an own message moves the read marker to itself and
+ *   - the read state: an own message moves the read marker to itself (not
+ *     while its room has unread history that is not listed, keep_read in
+ *     GhConversationCommit, nostrc-xn4b) and
  *     accepts a message request (it never lifts a block: only T-enqueue and
  *     New Message do, see gh_store_conversations_set_blocked()); unread_count
  *     is recomputed as the messages from others after the marker.

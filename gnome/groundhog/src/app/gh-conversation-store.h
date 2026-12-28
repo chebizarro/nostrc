@@ -24,7 +24,7 @@ typedef enum {
 } GhConversationAddResult;
 
 /* What one delegate commit did, beyond success. The store initializes it to
- * { FALSE, -1, -1 } before calling admit(). */
+ * { FALSE, -1, -1 } before calling admit(), with keep_read set as below. */
 typedef struct {
   /* The rumor is recorded as seen but stored as no visible message (expired
    * on arrival, forgotten room, purged): the model must not show it. */
@@ -37,6 +37,11 @@ typedef struct {
    * numbers it itself (gh_message_get_seq()). */
   gint64 seq;
   gboolean duplicate; /* backend-scoped identity already seen (MLS included) */
+  /* In: an own message written on this device (no wrap id) while its room
+   * still has unread messages that are not listed. It must not move the
+   * durable read state past them; only the unread count is recounted
+   * (nostrc-xn4b, as gh_conversation_mark_read() does). */
+  gboolean keep_read;
 } GhConversationCommit;
 
 /* Persistence delegate: where admitted messages and the NIP-17 seen keys
