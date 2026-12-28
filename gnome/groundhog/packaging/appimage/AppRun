@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -e
+
+export APPDIR="$(dirname "$(readlink -f "$0")")"
+bin="$APPDIR/usr/bin"
+export PATH="$bin:$PATH"
+export LD_LIBRARY_PATH="$APPDIR/usr/lib"
+export XDG_DATA_DIRS="$APPDIR/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export GSETTINGS_SCHEMA_DIR="$APPDIR/usr/share/glib-2.0/schemas"
+export GIO_EXTRA_MODULES="$APPDIR/usr/lib/gio/modules"
+export GTK_PATH="$APPDIR/usr/lib/gtk-4.0"
+export GDK_PIXBUF_MODULE_FILE="$APPDIR/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+export GDK_PIXBUF_MODULEDIR="$APPDIR/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders"
+# Use only the image's version-matched GStreamer plugins and scanner.
+unset GST_PLUGIN_PATH GST_PLUGIN_PATH_1_0 GST_PLUGIN_SYSTEM_PATH GST_PLUGIN_SCANNER
+export GST_PLUGIN_SYSTEM_PATH_1_0="$APPDIR/usr/lib/gstreamer-1.0"
+export GST_PLUGIN_SCANNER_1_0="$APPDIR/usr/libexec/gst-plugin-scanner"
+
+if [[ "${1:-}" != --with-signer ]]; then
+    exec "$bin/groundhog" "$@"
+fi
+shift
+mount_options=$(env -u LD_LIBRARY_PATH findmnt -n -o VFS-OPTIONS --target "$bin")
+if [[ ",$mount_options," != *,ro,* ]]; then
+    echo "Bundled signer mode requires a read-only AppImage mount." >&2
+    exit 1
+fi
+
+# Never register a transient mount path for activation on the user's bus.
+# Grotto's two real executables must stay on this same read-only mount.
+session_bus() {
+    # These commands are host tools, not payload executables.
+    env -u LD_LIBRARY_PATH -u GIO_EXTRA_MODULES gdbus "$@"
+}
+for name in org.nostr.Signer org.nostr.Grotto; do
+    owned=$(session_bus call --session --timeout 5 --dest org.freedesktop.DBus \
+        --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.NameHasOwner "$name")
+    if [[ "$owned" != "(false,)" ]]; then
+        echo "$name is already running. Launch without --with-signer to use the existing signer." >&2
+        exit 1
+    fi
+done
+
+children=()
+cleanup() {
+    if (("${#children[@]}")); then
+        kill "${children[@]}" 2>/dev/null || :
+        wait "${children[@]}" 2>/dev/null || :
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+wait_for_owner() {
+    local name=$1 pid=$2 owner
+    # Watch NameOwnerChanged without activating a native service. Check the
+    # owning PID so a racing native activation cannot satisfy readiness.
+    session_bus wait --session --timeout 10 "$name"
+    owner=$(session_bus call --session --timeout 5 --dest org.freedesktop.DBus \
+        --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.GetConnectionUnixProcessID "$name")
+    if [[ "$owner" != "(uint32 $pid,)" ]]; then
+        echo "$name was claimed by another process; bundled signer did not start." >&2
+        exit 1
+    fi
+}
+
+"$bin/grotto-daemon" & children+=("$!")
+wait_for_owner org.nostr.Signer "${children[0]}"
+"$bin/grotto" & children+=("$!")
+wait_for_owner org.nostr.Grotto "${children[1]}"
+"$bin/groundhog" "$@" & children+=("$!")
+# Closing either UI ends this explicitly shared session; a daemon failure
+# must also end the session rather than silently falling back to another one.
+wait -n "${children[@]}"

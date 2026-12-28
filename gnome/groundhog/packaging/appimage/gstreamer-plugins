@@ -1,0 +1,32 @@
+# Required WebRTC/ICE, DTLS/SRTP, RTP, and Opus/VP8 factories.
+coreelements
+webrtc
+nice
+dtls
+srtp
+rtpmanager
+rtp
+opus
+vpx
+audioconvert
+audioresample
+videoconvertscale
+# Voice notes, camera, and automatic audio devices on Ubuntu.
+app
+playback
+typefindfunctions
+audiofx
+autodetect
+level
+ogg
+isomp4
+libav
+pulseaudio
+alsa
+video4linux2
+jpeg
+png
+volume
+# Synthetic devices for the shipped runtime loopback check.
+audiotestsrc
+videotestsrc
