@@ -489,6 +489,20 @@ gh_message_policy_classifier_free(GhMessagePolicyClassifier *classifier)
 }
 
 gboolean
+gh_message_policy_classifier_classify_event(const GhMessagePolicyClassifier *classifier,
+    const gchar *account, const gchar *author, const gchar *room, const gchar *id,
+    const gchar *json, GhMessageDisposition *out, GError **error)
+{
+  if (g_strcmp0(classifier->account, account)) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                        "Activity belongs to another account");
+    return FALSE;
+  }
+  return classify_event(classifier->snapshot, classifier->threads, account, author,
+                        room, id, json, NULL, out, error);
+}
+
+gboolean
 gh_message_policy_classifier_classify(const GhMessagePolicyClassifier *classifier,
     GhMessage *message, GhMessageDisposition *out, GError **error)
 {

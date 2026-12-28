@@ -10,17 +10,34 @@ typedef struct _GhAgentActivityModel GhAgentActivityModel;
 typedef void (*GhAgentActivityWriteDone)(gboolean changed, gboolean inserted,
                                          const GError *error, gpointer data);
 
+typedef struct {
+  const gchar *room, *first_id, *last_id;
+  gint64 first, last;
+  GHashTable *post_eose_ids; /* immutable set of admitted live IDs */
+} GhAgentActivityWindow;
+typedef GPtrArray *(*GhAgentActivityReadTurn)(gpointer, const gchar *, const gchar *,
+                                             const gchar *, const gchar *, gint64, GError **);
+typedef void (*GhAgentActivityReadDone)(GHashTable *projection, const GError *error, gpointer);
+
+/* Build a presentation without a live model. The result owns its items and
+ * can be handed to the watch's context after all storage reads are finished. */
+GHashTable *gh_agent_activity_read_projection(const GhAgentActivityWindow *, GPtrArray *events,
+    gboolean mls, GhAgentActivityReadTurn, gpointer, gint64 now, GCancellable *, GError **);
+
 /* GTK-free storage seam. Loads return owned, currently visible parsed events. */
 typedef struct {
   GPtrArray *(*window)(gpointer, const gchar *, gint64, gint64, gint64, GError **);
   GPtrArray *(*chain)(gpointer, const gchar *, const gchar *, const gchar *, gint64, GError **);
-  GPtrArray *(*turn)(gpointer, const gchar *, const gchar *, const gchar *,
-                    const gchar *, gint64, GError **);
+  GhAgentActivityReadTurn turn;
   gboolean (*admit)(gpointer, const GhAgentActivityEvent *, const gchar *,
                     gboolean *changed, gboolean *inserted, GError **);
   /* TRUE takes the completion; caller keeps the event alive until it runs. */
   gboolean (*submit)(gpointer, const GhAgentActivityEvent *, const gchar *,
                      GhAgentActivityWriteDone, gpointer);
+  /* TRUE takes the completion; the caller keeps the immutable window and
+   * cancellable alive until then. The returned projection is borrowed. */
+  gboolean (*try_read)(gpointer, const GhAgentActivityWindow *, GCancellable *,
+                       GhAgentActivityReadDone, gpointer);
 } GhAgentActivityStorage;
 
 GhAgentActivityModel *gh_agent_activity_model_new(void);

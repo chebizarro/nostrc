@@ -375,19 +375,14 @@ delegate_reload(gpointer data, GhConversationStore *model, GError **error)
 }
 
 static GPtrArray *
-activity_window(gpointer data, const gchar *room, gint64 first, gint64 last,
-                gint64 now, GError **error)
+activity_load_from(GhStore *store, const gchar *room, gint64 first, gint64 last, gint64 now,
+                   GhConversationStore *model, GhConversationAdmission *filter, GError **error)
 {
-  GhStoreMls *self = data;
-  if (!check_open(self, error))
-    return NULL;
   g_autoptr(GPtrArray) events = g_ptr_array_new_with_free_func((GDestroyNotify)gh_agent_activity_event_free);
-  g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
   g_autofree gchar *group = NULL;
-  if (!model || !gh_message_mls_room_split(room, &group))
+  if (!gh_message_mls_room_split(room, &group))
     return g_steal_pointer(&events);
-  now = gh_clock_get_unix(gh_store_get_clock(self->store));
-  g_autoptr(GPtrArray) rows = gh_store_agent_activity_query_window(self->store,
+  g_autoptr(GPtrArray) rows = gh_store_agent_activity_query_window(store,
     GH_STORE_BACKEND_MLS, group, first, last, now, error);
   if (!rows)
     return NULL;
@@ -395,7 +390,7 @@ activity_window(gpointer data, const gchar *room, gint64 first, gint64 last,
     const GhStoreAgentActivityRow *row = rows->pdata[i];
     if (!row->has_mls_epoch || row->mls_epoch < 0)
       continue;
-    g_autoptr(GhMessage) message = gh_message_new_from_mls(self->account, group, row->raw_json, NULL);
+    g_autoptr(GhMessage) message = gh_message_new_from_mls(gh_store_get_account_pubkey(store), group, row->raw_json, NULL);
     if (!message || g_strcmp0(row->author, gh_message_get_sender(message)) ||
         g_strcmp0(row->event_id, gh_message_get_rumor_id(message)))
       continue;
@@ -404,17 +399,102 @@ activity_window(gpointer data, const gchar *room, gint64 first, gint64 last,
         g_strcmp0(row->root_id, event->root_id))
       continue;
     gboolean withdrawn;
-    GhMessageDisposition disposition;
-    if (!gh_store_mls_is_withdrawn(self->store, group, row->event_id, &withdrawn, error) ||
-        !gh_conversation_store_classify(model, message, &disposition, error))
+    if (!gh_store_mls_is_withdrawn(store, group, row->event_id, &withdrawn, error))
       return NULL;
-    if (!withdrawn && disposition == GH_MESSAGE_INCLUDE)
+    if (withdrawn)
+      continue;
+    GhMessageDisposition disposition = GH_MESSAGE_INCLUDE;
+    if (filter) {
+      g_set_object(&filter->message, message);
+      filter->disposition = GH_MESSAGE_INCLUDE;
+      if (!gh_conversation_admission_classify(filter, error))
+        return NULL;
+      disposition = filter->disposition;
+    } else if (!gh_conversation_store_classify(model, message, &disposition, error)) {
+      return NULL;
+    }
+    if (disposition == GH_MESSAGE_INCLUDE)
       g_ptr_array_add(events, g_steal_pointer(&event));
   }
   return g_steal_pointer(&events);
 }
 
-static const GhAgentActivityStorage activity_storage = { .window = activity_window };
+static GPtrArray *
+activity_window(gpointer data, const gchar *room, gint64 first, gint64 last,
+                gint64 now, GError **error)
+{
+  GhStoreMls *self = data;
+  if (!check_open(self, error))
+    return NULL;
+  g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
+  if (!model)
+    return NULL;
+  now = gh_clock_get_unix(gh_store_get_clock(self->store));
+  return activity_load_from(self->store, room, first, last, now, model, NULL, error);
+}
+
+typedef struct {
+  const GhAgentActivityWindow *window;
+  GCancellable *cancel;
+  GhConversationAdmission *filter;
+  GhAgentActivityReadDone done;
+  gpointer data;
+  GHashTable *projection;
+} MlsActivityRead;
+
+static gboolean
+read_activity_window(GhStore *store, gpointer data, GError **error)
+{
+  MlsActivityRead *read = data;
+  if (g_cancellable_set_error_if_cancelled(read->cancel, error))
+    return FALSE;
+  const GhAgentActivityWindow *window = read->window;
+  gint64 now = gh_clock_get_unix(gh_store_get_clock(store));
+  g_autoptr(GPtrArray) events = activity_load_from(store, window->room, window->first,
+                                                   window->last, now, NULL, read->filter, error);
+  if (!events)
+    return FALSE;
+  read->projection = gh_agent_activity_read_projection(window, events, TRUE, NULL, NULL,
+                                                        now, read->cancel, error);
+  return read->projection != NULL;
+}
+
+static void
+activity_read_done(gpointer data, const GError *error)
+{
+  MlsActivityRead *read = data;
+  read->done(read->projection, error, read->data);
+}
+
+static void
+activity_read_free(gpointer data)
+{
+  MlsActivityRead *read = data;
+  gh_conversation_admission_free(read->filter);
+  g_clear_pointer(&read->projection, g_hash_table_unref);
+  g_free(read);
+}
+
+static gboolean
+activity_try_read(gpointer data, const GhAgentActivityWindow *window, GCancellable *cancel,
+                  GhAgentActivityReadDone done, gpointer done_data)
+{
+  GhStoreMls *self = data;
+  g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
+  if (!model || !gh_store_has_worker(self->store))
+    return FALSE;
+  MlsActivityRead *read = g_new0(MlsActivityRead, 1);
+  read->window = window;
+  read->cancel = cancel;
+  read->filter = gh_conversation_admission_capture(model, TRUE);
+  read->done = done;
+  read->data = done_data;
+  gh_store_submit_read(self->store, read_activity_window, activity_read_done, read,
+                       activity_read_free);
+  return TRUE;
+}
+
+static const GhAgentActivityStorage activity_storage = { .window = activity_window, .try_read = activity_try_read };
 
 typedef struct {
   gchar *group;

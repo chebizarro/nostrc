@@ -950,6 +950,53 @@ test_worker_composer_state(void)
   fixture_clear(&f);
 }
 
+static gboolean
+refresh_barrier_read(GhStore *store, gpointer data, GError **error)
+{
+  (void)store; (void)data; (void)error;
+  return TRUE;
+}
+
+static void
+refresh_barrier_done(gpointer data, const GError *error)
+{
+  g_assert_no_error(error);
+  g_main_loop_quit(data);
+}
+
+static void
+test_worker_refresh(void)
+{
+  Fixture f;
+  fixture_init(&f, ACCOUNT_A, 10);
+  g_autofree gchar *ap = room_of(ACCOUNT_A, PEER_P, NULL);
+  Rumor rumor = { .author = PEER_P, .to = { ACCOUNT_A }, .created_at = T0 - 10,
+                  .content = "removed from this device" };
+  g_assert_cmpint(deliver(f.model, &rumor, "refresh/one"), ==, GH_CONVERSATION_ADD_NEW);
+  g_autoptr(GhMessage) loaded = g_list_model_get_item(G_LIST_MODEL(room(&f, ap)), 0);
+  const gchar *id = gh_message_get_rumor_id(loaded);
+  g_autoptr(GError) error = NULL;
+  gboolean deleted = FALSE;
+  g_assert_true(gh_store_delete_message(f.store, GH_STORE_BACKEND_NIP17, ap, id, NULL,
+                                        &deleted, &error));
+  g_assert_true(deleted);
+  g_assert_true(gh_store_enable_worker(f.store, f.account.key, &error));
+  g_assert_no_error(error);
+  sqlite3 *db = gh_store_get_db(f.store);
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_conversation_reads, NULL), ==, SQLITE_OK);
+  g_autoptr(GPtrArray) ids = g_ptr_array_new();
+  g_ptr_array_add(ids, (gpointer)id);
+  gh_store_conversations_publish_deletions(f.conversations, ap, ids);
+  g_assert_nonnull(gh_conversation_store_lookup(f.model, ap));
+  GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+  gh_store_submit_read(f.store, refresh_barrier_read, refresh_barrier_done, loop, NULL);
+  g_main_loop_run(loop);
+  g_main_loop_unref(loop);
+  g_assert_null(gh_conversation_store_lookup(f.model, ap));
+  g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
+  fixture_clear(&f);
+}
+
 static void
 test_worker_paging(void)
 {
@@ -2590,6 +2637,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/store-conversations/restart/paging", test_paging);
   g_test_add_func("/groundhog/store-conversations/restart/bounded-window",
                   test_bounded_window_paging);
+  g_test_add_func("/groundhog/store-conversations/worker-refresh", test_worker_refresh);
   g_test_add_func("/groundhog/store-conversations/worker-composer-state",
                   test_worker_composer_state);
   g_test_add_func("/groundhog/store-conversations/search-stored-message-bodies",

@@ -32,6 +32,9 @@ typedef struct _GhMessagePolicyClassifier GhMessagePolicyClassifier;
 GhMessagePolicyClassifier *gh_message_policy_capture_classifier(GhMessagePolicy *self);
 void gh_message_policy_classifier_free(GhMessagePolicyClassifier *classifier);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(GhMessagePolicyClassifier, gh_message_policy_classifier_free)
+gboolean gh_message_policy_classifier_classify_event(const GhMessagePolicyClassifier *,
+    const gchar *account, const gchar *author, const gchar *room, const gchar *id,
+    const gchar *json, GhMessageDisposition *, GError **);
 gboolean gh_message_policy_classifier_classify(const GhMessagePolicyClassifier *classifier,
     GhMessage *message, GhMessageDisposition *out, GError **error);
 

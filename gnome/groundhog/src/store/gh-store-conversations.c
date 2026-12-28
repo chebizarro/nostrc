@@ -789,22 +789,22 @@ activity_submit(gpointer data, const GhAgentActivityEvent *event, const gchar *w
 }
 
 static GPtrArray *
-activity_load(GhStoreConversations *self, const gchar *room, const gchar *author,
+activity_load_from(GhStore *store, const GhMessagePolicyClassifier *classifier,
+              const gchar *room, const gchar *author,
               const gchar *request, const gchar *turn, const gchar *root, gint64 first, gint64 last,
               gint64 now, GError **error)
 {
-  g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_CONVERSATION_READS);
   gboolean blocked;
-  if (!gh_store_conversations_is_blocked(self, room, &blocked, error))
+  if (!room_blocked(store, room, &blocked, error))
     return NULL;
   g_autoptr(GPtrArray) events = g_ptr_array_new_with_free_func((GDestroyNotify)gh_agent_activity_event_free);
   if (blocked)
     return g_steal_pointer(&events);
-  now = gh_clock_get_unix(gh_store_get_clock(self->store));
+  now = gh_clock_get_unix(gh_store_get_clock(store));
   g_autoptr(GPtrArray) rows = root ?
-    gh_store_agent_activity_query_chain(self->store, GH_STORE_BACKEND_NIP17, room, author, root, now, error) :
-    turn ? gh_store_agent_activity_query_dm_turn(self->store, room, author, request, turn, now, error) :
-    gh_store_agent_activity_query_window(self->store, GH_STORE_BACKEND_NIP17, room, first, last, now, error);
+    gh_store_agent_activity_query_chain(store, GH_STORE_BACKEND_NIP17, room, author, root, now, error) :
+    turn ? gh_store_agent_activity_query_dm_turn(store, room, author, request, turn, now, error) :
+    gh_store_agent_activity_query_window(store, GH_STORE_BACKEND_NIP17, room, first, last, now, error);
   if (!rows)
     return NULL;
   g_autoptr(GHashTable) hidden_roots = g_hash_table_new(g_str_hash, g_str_equal);
@@ -812,12 +812,12 @@ activity_load(GhStoreConversations *self, const gchar *room, const gchar *author
   for (guint i = 0; i < rows->len; i++) {
     const GhStoreAgentActivityRow *row = rows->pdata[i];
     g_autoptr(GhAgentActivityEvent) event =
-      gh_agent_activity_dm_parse(row->raw_json, row->author, self->account, NULL);
+      gh_agent_activity_dm_parse(row->raw_json, row->author, gh_store_get_account_pubkey(store), NULL);
     GhMessageDisposition disposition = GH_MESSAGE_DROP;
     if (event && !g_strcmp0(event->room_key, room) &&
         !g_strcmp0(event->event_id, row->event_id) && !g_strcmp0(event->root_id, row->root_id)) {
-      if (!gh_message_policy_classify_event(self->policy, self->account, row->author, room,
-          row->event_id, row->raw_json, NULL, &disposition, error))
+      if (!gh_message_policy_classifier_classify_event(classifier, gh_store_get_account_pubkey(store),
+          row->author, room, row->event_id, row->raw_json, &disposition, error))
         return NULL;
     } else {
       invalid++;
@@ -835,6 +835,89 @@ activity_load(GhStoreConversations *self, const gchar *room, const gchar *author
   if (invalid)
     g_debug("Groundhog skipped %u invalid stored private activity events", invalid);
   return g_steal_pointer(&events);
+}
+
+static GPtrArray *
+activity_load(GhStoreConversations *self, const gchar *room, const gchar *author,
+              const gchar *request, const gchar *turn, const gchar *root, gint64 first, gint64 last,
+              gint64 now, GError **error)
+{
+  if (!check_open(self, error) || !check_room(self, room, error))
+    return NULL;
+  g_autoptr(GhMessagePolicyClassifier) classifier = gh_message_policy_capture_classifier(self->policy);
+  return activity_load_from(self->store, classifier, room, author, request, turn, root,
+                            first, last, now, error);
+}
+
+typedef struct {
+  const GhAgentActivityWindow *window;
+  GCancellable *cancel;
+  GhMessagePolicyClassifier *classifier;
+  GhStore *store; /* only set and used by the worker */
+  GhAgentActivityReadDone done;
+  gpointer data;
+  GHashTable *projection;
+} DmActivityRead;
+
+static GPtrArray *
+read_activity_turn(gpointer data, const gchar *room, const gchar *author, const gchar *request,
+                   const gchar *turn, gint64 now, GError **error)
+{
+  DmActivityRead *read = data;
+  return activity_load_from(read->store, read->classifier, room, author, request, turn, NULL,
+                            0, 0, now, error);
+}
+
+static gboolean
+read_activity_window(GhStore *store, gpointer data, GError **error)
+{
+  DmActivityRead *read = data;
+  if (g_cancellable_set_error_if_cancelled(read->cancel, error))
+    return FALSE;
+  read->store = store;
+  const GhAgentActivityWindow *window = read->window;
+  gint64 now = gh_clock_get_unix(gh_store_get_clock(store));
+  g_autoptr(GPtrArray) events = activity_load_from(store, read->classifier, window->room,
+    NULL, NULL, NULL, NULL, window->first, window->last, now, error);
+  if (!events)
+    return FALSE;
+  read->projection = gh_agent_activity_read_projection(window, events, FALSE, read_activity_turn,
+                                                        read, now, read->cancel, error);
+  return read->projection != NULL;
+}
+
+static void
+activity_read_done(gpointer data, const GError *error)
+{
+  DmActivityRead *read = data;
+  read->done(read->projection, error, read->data);
+}
+
+static void
+activity_read_free(gpointer data)
+{
+  DmActivityRead *read = data;
+  gh_message_policy_classifier_free(read->classifier);
+  g_clear_pointer(&read->projection, g_hash_table_unref);
+  g_free(read);
+}
+
+static gboolean
+activity_try_read(gpointer data, const GhAgentActivityWindow *window, GCancellable *cancel,
+                  GhAgentActivityReadDone done, gpointer done_data)
+{
+  GhStoreConversations *self = data;
+  if (!gh_store_has_worker(self->store))
+    return FALSE;
+  DmActivityRead *read = g_new0(DmActivityRead, 1);
+  read->window = window;
+  read->cancel = cancel;
+  read->classifier = gh_message_policy_capture_classifier(self->policy);
+  read->done = done;
+  read->data = done_data;
+  gh_store_submit_read(self->store, read_activity_window, activity_read_done, read,
+                       activity_read_free);
+  return TRUE;
 }
 
 static GPtrArray *
@@ -859,7 +942,7 @@ activity_chain(gpointer data, const gchar *room, const gchar *author, const gcha
 
 static const GhAgentActivityStorage activity_storage = {
   .window = activity_window, .chain = activity_chain, .turn = activity_turn, .admit = activity_admit,
-  .submit = activity_submit,
+  .submit = activity_submit, .try_read = activity_try_read,
 };
 
 static void
@@ -1865,50 +1948,164 @@ fail:
   return FALSE;
 }
 
-/* A listed room after a purge: unlisted when nothing of it is stored any
- * more (as a restart would), otherwise given its durable state again (read
- * marker, unread count, name) with the history floor it has, and when every
- * loaded message went, its newest remaining page. */
+/* Deletion removes loaded messages immediately. Reconcile the surviving
+ * room from one worker read without consulting its model on that thread. */
+typedef struct {
+  GhStoreConversations *owner;
+  GhConversation *conversation;
+  gchar *account, *room_id, *floor_id, *edge_id;
+  gint64 floor_at, edge_at, changes;
+  guint count, unread;
+  guint64 read_seq;
+  RoomState state;
+  Place cursor;
+  GPtrArray *messages;
+  gboolean found, older;
+} RoomRefresh;
+
+static RoomRefresh *
+room_refresh_new(GhStoreConversations *self, GhConversation *conversation)
+{
+  RoomRefresh *read = g_new0(RoomRefresh, 1);
+  read->owner = g_object_ref(self);
+  read->conversation = g_object_ref(conversation);
+  read->account = g_strdup(self->account);
+  read->room_id = g_strdup(gh_conversation_get_room_id(conversation));
+  const gchar *floor_id = NULL, *edge_id = NULL;
+  gh_conversation_get_floor(conversation, &read->floor_at, &floor_id);
+  gh_conversation_get_newer_cursor(conversation, &read->edge_at, &edge_id);
+  read->floor_id = g_strdup(floor_id);
+  read->edge_id = g_strdup(edge_id);
+  read->count = g_list_model_get_n_items(G_LIST_MODEL(conversation));
+  read->unread = gh_conversation_get_unread_count(conversation);
+  read->read_seq = gh_conversation_get_read_seq(conversation);
+  read->changes = gh_store_get_change_count(self->store);
+  return read;
+}
+
+static void
+room_refresh_free(gpointer data)
+{
+  RoomRefresh *read = data;
+  g_object_unref(read->owner);
+  g_object_unref(read->conversation);
+  g_free(read->account);
+  g_free(read->room_id);
+  g_free(read->floor_id);
+  g_free(read->edge_id);
+  room_state_clear(&read->state);
+  place_clear(&read->cursor);
+  g_clear_pointer(&read->messages, g_ptr_array_unref);
+  g_free(read);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(RoomRefresh, room_refresh_free)
+
+static gboolean
+read_room_refresh(GhStore *store, gpointer data, GError **error)
+{
+  RoomRefresh *read = data;
+  gboolean listed = FALSE;
+  gint64 id = 0;
+  if (!lookup_room(store, read->room_id, &listed, &id, error) ||
+      (listed && !room_has_messages(store, id, 0, NULL, &read->found, error)))
+    return FALSE;
+  if (!read->found)
+    return TRUE;
+  if (!load_room_state(store, id, &read->state, error))
+    return FALSE;
+  if (read->floor_id) {
+    place_set(&read->cursor, 0, read->floor_at, read->floor_id);
+    if (!room_has_messages(store, id, read->floor_at, read->floor_id, &read->older, error))
+      return FALSE;
+  }
+  if (!read->count && read->older) {
+    read->messages = g_ptr_array_new_with_free_func(g_object_unref);
+    return read_older_rows(store, read->account, id, read->room_id, &read->cursor, FALSE,
+                           GH_STORE_CONVERSATIONS_PAGE_SIZE, read->messages, &read->older, error);
+  }
+  return TRUE;
+}
+
+static void
+apply_room_refresh(RoomRefresh *read, GhConversationStore *model)
+{
+  if (!read->found) {
+    gh_conversation_store_remove(model, read->room_id);
+    return;
+  }
+  GhConversationState state = conversation_state(&read->state, read->older && read->cursor.has,
+    read->cursor.created_at, read->cursor.id);
+  gh_conversation_store_restore(model, read->room_id, read->messages, &state);
+}
+
+static void room_refresh_done(gpointer data, const GError *error);
+
+static void
+queue_room_refresh(GhStoreConversations *self, GhConversation *conversation)
+{
+  gh_store_submit_read(self->store, read_room_refresh, room_refresh_done,
+                       room_refresh_new(self, conversation), room_refresh_free);
+}
+
+static void
+room_refresh_done(gpointer data, const GError *error)
+{
+  RoomRefresh *read = data;
+  GhStoreConversations *self = read->owner;
+  g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
+  if (!self->store || !model || g_strcmp0(gh_conversation_store_get_account(model), read->account) ||
+      gh_conversation_store_lookup(model, read->room_id) != read->conversation)
+    return;
+  if (error) {
+    if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      g_warning("Groundhog could not reconcile a deleted message: %s", error->message);
+    return;
+  }
+  GhConversation *conversation = read->conversation;
+  gint64 floor_at = 0, edge_at = 0;
+  const gchar *floor_id = NULL, *edge_id = NULL;
+  gh_conversation_get_floor(conversation, &floor_at, &floor_id);
+  gh_conversation_get_newer_cursor(conversation, &edge_at, &edge_id);
+  if (read->changes != gh_store_get_change_count(self->store) ||
+      read->count != g_list_model_get_n_items(G_LIST_MODEL(conversation)) ||
+      read->read_seq != gh_conversation_get_read_seq(conversation) ||
+      read->unread != gh_conversation_get_unread_count(conversation) ||
+      read->floor_at != floor_at || g_strcmp0(read->floor_id, floor_id) ||
+      read->edge_at != edge_at || g_strcmp0(read->edge_id, edge_id)) {
+    /* A different result is needed after an actual model or store change. */
+    queue_room_refresh(self, conversation);
+    return;
+  }
+  for (guint i = 0; read->messages && i < read->messages->len;) {
+    GhMessage *message = g_ptr_array_index(read->messages, i);
+    GhMessageDisposition disposition;
+    if (!gh_conversation_store_classify(model, message, &disposition, NULL) ||
+        disposition != GH_MESSAGE_INCLUDE ||
+        (gh_message_get_expires_at(message) > 0 &&
+         gh_message_get_expires_at(message) <= gh_clock_get_unix(gh_store_get_clock(self->store))))
+      g_ptr_array_remove_index(read->messages, i);
+    else
+      i++;
+  }
+  apply_room_refresh(read, model);
+}
+
 static gboolean
 refresh_room(GhStoreConversations *self, GhConversationStore *model, const gchar *room_id,
              GError **error)
 {
-  g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_CONVERSATION_READS);
-  GhStore *store = self->store;
   GhConversation *conversation = gh_conversation_store_lookup(model, room_id);
   if (!conversation)
     return TRUE;
-  gboolean found = FALSE, has_messages = FALSE;
-  gint64 id = 0;
-  if (!lookup_room(store, room_id, &found, &id, error) ||
-      (found && !room_has_messages(store, id, 0, NULL, &has_messages, error)))
-    return FALSE;
-  if (!has_messages) {
-    gh_conversation_store_remove(model, room_id);
+  if (gh_store_has_worker(self->store)) {
+    queue_room_refresh(self, conversation);
     return TRUE;
   }
-  const gchar *floor_ref = NULL;
-  gint64 floor_created_at = 0;
-  gboolean has_older = gh_conversation_get_floor(conversation, &floor_created_at, &floor_ref);
-  /* Restoring the state replaces the room's own copy of the floor id. */
-  g_autofree gchar *floor_id = g_strdup(floor_ref);
-  if (has_older &&
-      !room_has_messages(store, id, floor_created_at, floor_id, &has_older, error))
+  g_autoptr(RoomRefresh) read = room_refresh_new(self, conversation);
+  if (!read_room_refresh(self->store, read, error))
     return FALSE;
-  RoomState state = { 0 };
-  if (!load_room_state(store, id, &state, error)) {
-    room_state_clear(&state);
-    return FALSE;
-  }
-  GhConversationState restored = conversation_state(&state, has_older, floor_created_at,
-                                                    floor_id);
-  gh_conversation_store_restore(model, room_id, NULL, &restored);
-  room_state_clear(&state);
-  guint listed = 0;
-  if (g_list_model_get_n_items(G_LIST_MODEL(conversation)) == 0 && has_older &&
-      !restore_room(self, model, id, room_id, conversation, GH_STORE_CONVERSATIONS_PAGE_SIZE,
-                    FALSE, &listed, error))
-    return FALSE;
+  apply_room_refresh(read, model);
   return TRUE;
 }
 

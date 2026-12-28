@@ -939,6 +939,46 @@ inbox_idle(gpointer data)
   return counters.pending == 0;
 }
 
+typedef struct {
+  GListModel *list;
+  guint count;
+} ActivityCount;
+
+static gboolean
+activity_count_is(gpointer data)
+{
+  ActivityCount *count = data;
+  return g_list_model_get_n_items(count->list) == count->count;
+}
+
+static void
+wait_activity_count(GListModel *list, guint n)
+{
+  ActivityCount count = { list, n };
+  gh_test_spin_until(activity_count_is, &count);
+}
+
+static gboolean
+activity_is_done(gpointer data)
+{
+  return gh_agent_activity_item_get_presentation(data)->state == GH_AGENT_ACTIVITY_DONE;
+}
+
+static gboolean
+activity_is_unknown(gpointer data)
+{
+  return gh_agent_activity_item_get_presentation(data)->outcome_unknown;
+}
+
+static int
+deny_owner_activity_reads(void *data, int action, const char *table, const char *column,
+                          const char *db, const char *trigger)
+{
+  (void)data; (void)column; (void)db; (void)trigger;
+  return action == SQLITE_READ && g_strcmp0(table, "agent_activity_events") == 0
+    ? SQLITE_DENY : SQLITE_OK;
+}
+
 static void
 test_agent_activity_roundtrip(gconstpointer data)
 {
@@ -986,8 +1026,11 @@ test_agent_activity_roundtrip(gconstpointer data)
   RoomWait listed = { f.model, room_key };
   gh_test_spin_until(room_listed, &listed);
   GhConversation *room = gh_conversation_store_lookup(f.model, room_key);
+  sqlite3 *db = gh_store_get_db(store);
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_activity_reads, NULL), ==, SQLITE_OK);
   g_autoptr(GListModel) activity = gh_conversation_watch_agent_activity(room);
-  g_assert_cmpuint(g_list_model_get_n_items(activity), ==, 1);
+  wait_activity_count(activity, 1);
+  g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
   g_autoptr(GhAgentActivityItem) item = g_list_model_get_item(activity, 0);
   g_assert_true(gh_agent_activity_item_get_presentation(item)->outcome_unknown);
   guint unread = gh_conversation_get_unread_count(room);
@@ -1013,7 +1056,7 @@ test_agent_activity_roundtrip(gconstpointer data)
     reply_remote_decrypt(&f, 8);
   }
   gh_test_spin_until(inbox_idle, f.inbox);
-  g_assert_cmpuint(g_list_model_get_n_items(activity), ==, 2);
+  wait_activity_count(activity, 2);
   g_autoptr(GhAgentActivityItem) turn = g_list_model_get_item(activity, 1);
   g_assert_false(gh_agent_activity_item_get_presentation(turn)->outcome_unknown);
 
@@ -1026,7 +1069,7 @@ test_agent_activity_roundtrip(gconstpointer data)
   }
   gh_test_spin_until(inbox_idle, f.inbox);
   g_assert_cmpuint(g_list_model_get_n_items(activity), ==, 2);
-  g_assert_cmpint(gh_agent_activity_item_get_presentation(item)->state, ==, GH_AGENT_ACTIVITY_DONE);
+  gh_test_spin_until(activity_is_done, item);
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(room)), ==, 1);
   g_assert_cmpuint(gh_conversation_get_unread_count(room), ==, unread);
 
@@ -1096,7 +1139,7 @@ test_agent_activity_roundtrip(gconstpointer data)
     g_autofree gchar *over = activity_wire(0, now - 20, NULL, boundary + 1, FALSE, NULL);
     g_assert_null(wrap_rumor(1, 2, now - 20, over));
     gh_relay_scope_notice(req->scope, INBOX_A, GH_RELAY_NOTICE_DISCONNECTED, NULL, FALSE, NULL);
-    g_assert_true(gh_agent_activity_item_get_presentation(turn)->outcome_unknown);
+    gh_test_spin_until(activity_is_unknown, turn);
   }
 
   stack_down(&f);
@@ -1105,7 +1148,7 @@ test_agent_activity_roundtrip(gconstpointer data)
   g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
   room = gh_conversation_store_lookup(f.model, room_key);
   g_autoptr(GListModel) replay = gh_conversation_watch_agent_activity(room);
-  g_assert_cmpuint(g_list_model_get_n_items(replay), ==, 2);
+  wait_activity_count(replay, 2);
   for (guint i = 0; i < 2; i++) {
     g_autoptr(GhAgentActivityItem) restored = g_list_model_get_item(replay, i);
     const GhAgentActivityPresentation *p = gh_agent_activity_item_get_presentation(restored);
