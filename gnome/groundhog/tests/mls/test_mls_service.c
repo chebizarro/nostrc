@@ -907,6 +907,8 @@ test_network_flap_is_not_account_change(void)
   wait_key_packages(&w, keys, G_N_ELEMENTS(keys));
   accept_contact(alice, BOB);
   GhMlsGroup *ga = create_group(alice, "Before network flap", (const guint[]){ BOB }, 1);
+  enable_mls_receive_probe(alice);
+  enable_mls_receive_probe(bob);
   GhMlsGroup *gb = join(bob, ALICE);
   guint64 generation = gh_account_controller_get_generation(alice->accounts);
   w.g.hold_oks = TRUE;

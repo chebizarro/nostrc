@@ -463,29 +463,43 @@ action_review_keys(GtkWidget *widget, const gchar *action, GVariant *parameter)
 }
 
 static void
-action_accept(GtkWidget *widget, const gchar *action, GVariant *parameter)
+invite_accepted(GObject *source, GAsyncResult *result, gpointer data)
 {
-  (void)action;
-  GhMlsInvitesPage *self = GH_MLS_INVITES_PAGE(widget);
-  const gchar *wrapper = g_variant_get_string(parameter, NULL);
-  if (!self->context.service)
-    return;
+  GWeakRef *page = data;
+  g_autoptr(GhMlsInvitesPage) self = g_weak_ref_get(page);
+  g_weak_ref_clear(page);
+  g_free(page);
   g_autoptr(GError) error = NULL;
-  GhMlsGroup *group = gh_mls_service_accept_invite(self->context.service, wrapper, &error);
+  g_autoptr(GhMlsGroup) group =
+    gh_mls_service_accept_invite_finish(GH_MLS_SERVICE(source), result, &error);
+  if (!self || self->context.service != GH_MLS_SERVICE(source))
+    return;
   if (!group) {
-    g_message("Groundhog could not accept an encrypted-group invitation: %s", error->message);
-    g_autofree gchar *words = gh_mls_error_copy(error);
-    show_toast(self, adw_toast_new(words));
+    if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+      g_message("Groundhog could not accept an encrypted-group invitation: %s", error->message);
+      g_autofree gchar *words = gh_mls_error_copy(error);
+      show_toast(self, adw_toast_new(words));
+    }
     refresh(self);
     return;
   }
   refresh(self);
   /* Joined: the panels close and the group opens (gh-mls-ui.c), with the
    * window's "You joined" toast. */
-  g_autoptr(GhMlsGroup) held = g_object_ref(group);
-  g_object_ref(self);
-  g_signal_emit(self, signals[SIGNAL_OPEN_GROUP], 0, held);
-  g_object_unref(self);
+  g_signal_emit(self, signals[SIGNAL_OPEN_GROUP], 0, group);
+}
+
+static void
+action_accept(GtkWidget *widget, const gchar *action, GVariant *parameter)
+{
+  (void)action;
+  GhMlsInvitesPage *self = GH_MLS_INVITES_PAGE(widget);
+  if (!self->context.service)
+    return;
+  GWeakRef *page = g_new0(GWeakRef, 1);
+  g_weak_ref_init(page, self);
+  gh_mls_service_accept_invite_async(self->context.service, g_variant_get_string(parameter, NULL),
+                                     NULL, invite_accepted, page);
 }
 
 static void
