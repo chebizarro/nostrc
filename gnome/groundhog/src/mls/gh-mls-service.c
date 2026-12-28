@@ -2779,12 +2779,11 @@ current_relays_settled(GhMlsGroup *group)
  * their kind 445s; GhStoreMarmot keeps the inner event's id for each
  * (gh-store-marmot.h, "Messages keep no plaintext"). */
 static GPtrArray *
-withdrawn_messages(MarmotStorage *st, const MarmotMessageResult *result, GError **error)
+convergence_message_ids(MarmotStorage *st, char *const *wrappers, size_t count, GError **error)
 {
   g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
-  for (size_t i = 0; st && st->find_message_by_id && i < result->convergence.invalidated_count;
-       i++) {
-    const gchar *hex = result->convergence.invalidated_message_ids[i];
+  for (size_t i = 0; st && st->find_message_by_id && i < count; i++) {
+    const gchar *hex = wrappers[i];
     uint8_t id[32];
     if (!hex || strlen(hex) != 64)
       continue;
@@ -2801,9 +2800,9 @@ withdrawn_messages(MarmotStorage *st, const MarmotMessageResult *result, GError 
     if (err != MARMOT_OK) {
       GError *cause = gh_store_marmot_take_error(st);
       if (cause)
-        g_propagate_prefixed_error(error, cause, "Reading withdrawn group messages: ");
+        g_propagate_prefixed_error(error, cause, "Reading group convergence message ids: ");
       else
-        g_set_error(error, GH_MLS_COMMIT_ERROR, err, "Reading withdrawn group messages: %s",
+        g_set_error(error, GH_MLS_COMMIT_ERROR, err, "Reading group convergence message ids: %s",
                     marmot_error_string(err));
       return NULL;
     }
@@ -2818,6 +2817,28 @@ withdrawn_messages(MarmotStorage *st, const MarmotMessageResult *result, GError 
     marmot_message_free(stored);
   }
   return g_steal_pointer(&ids);
+}
+
+static gboolean
+write_message_convergence(GhStore *store, MarmotStorage *storage, const gchar *group,
+                          const MarmotMessageResult *result, GPtrArray **withdrawn,
+                          GPtrArray **restored, GError **error)
+{
+  *withdrawn = convergence_message_ids(storage, result->convergence.invalidated_message_ids,
+                                      result->convergence.invalidated_count, error);
+  if (!*withdrawn)
+    return FALSE;
+  *restored = convergence_message_ids(storage, result->convergence.restored_message_ids,
+                                      result->convergence.restored_count, error);
+  if (!*restored)
+    return FALSE;
+  for (guint i = 0; i < (*withdrawn)->len; i++)
+    if (!gh_store_mls_withdraw_message(store, group, (*withdrawn)->pdata[i], error))
+      return FALSE;
+  for (guint i = 0; i < (*restored)->len; i++)
+    if (!gh_store_mls_clear_withdrawn(store, group, (*restored)->pdata[i], error))
+      return FALSE;
+  return TRUE;
 }
 
 /* Ignore the epoch and last-message bookkeeping: an empty Commit advances
@@ -3061,17 +3082,24 @@ parse_group_reaction(NostrEvent *inner, const gchar *sender, const gchar *room)
 }
 
 static void
+project_withdrawal_flag(GhMlsGroup *group, GPtrArray *ids, gboolean flag)
+{
+  GhMlsService *self = group->service;
+  if (ids && account_matches_model(self))
+    for (guint i = 0; i < ids->len; i++) {
+      GhMessage *shown = gh_conversation_store_lookup_message(self->conversations,
+                                                              ids->pdata[i]);
+      if (shown && gh_message_is_mls(shown) &&
+          g_strcmp0(gh_message_get_group_id(shown), group->gid_hex) == 0)
+        gh_message_set_withdrawn(shown, flag);
+    }
+}
+
+static void
 project_withdrawn(GhMlsGroup *group, GPtrArray *withdrawn)
 {
   GhMlsService *self = group->service;
-  if (withdrawn && account_matches_model(self))
-    for (guint i = 0; i < withdrawn->len; i++) {
-      GhMessage *shown = gh_conversation_store_lookup_message(self->conversations,
-                                                              withdrawn->pdata[i]);
-      if (shown && gh_message_is_mls(shown) &&
-          g_strcmp0(gh_message_get_group_id(shown), group->gid_hex) == 0)
-        gh_message_set_withdrawn(shown, TRUE);
-    }
+  project_withdrawal_flag(group, withdrawn, TRUE);
   /* F5: clear in-memory poll state for withdrawn messages so tallies stay
    * consistent within the session (on restart, rebuild_polls rescans and
    * the withdrawn messages are absent). */
@@ -3350,27 +3378,17 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
    * processing this event -- a competing Commit, or a message witnessing a
    * competing branch: the group changed as after a Commit. */
   g_autoptr(GPtrArray) withdrawn = NULL;
+  g_autoptr(GPtrArray) restored = NULL;
   gboolean recovered = err == MARMOT_OK && result.convergence.branch_recovered;
   if (recovered) {
     commit = TRUE;
-    /* nostrc-xrza: its messages that the group withdrew are marked, in
-     * the same transaction (convergence.md: a change that lost branch
-     * selection must not stay visible as completed). */
-    withdrawn = withdrawn_messages(self->storage, &result, &error);
-    if (!withdrawn) {
-      g_message("Groundhog could not read withdrawn group messages: %s", error->message);
+    if (!write_message_convergence(self->store, self->storage, group->gid_hex, &result,
+                                   &withdrawn, &restored, &error)) {
+      g_message("Groundhog could not store group message convergence: %s", error->message);
       gh_store_rollback(self->store);
       marmot_message_result_free(&result);
       return EVENT_OTHER;
     }
-    for (guint i = 0; i < withdrawn->len; i++)
-      if (!gh_store_mls_withdraw_message(self->store, group->gid_hex, withdrawn->pdata[i],
-                                       &error)) {
-        g_message("Groundhog could not mark a withdrawn group message: %s", error->message);
-        gh_store_rollback(self->store);
-        marmot_message_result_free(&result);
-        return EVENT_OTHER;
-      }
   }
   if (commit && !gh_mls_commit_store_departures(self->store, self->marmot, self->storage,
                                                group->gid_hex, &result, created_at, &error)) {
@@ -3425,6 +3443,7 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
   if (group->read == GH_MLS_READ_LIVE && all_relays_answered(group))
     save_cursor(group, bounded);
   project_withdrawn(group, withdrawn);
+  project_withdrawal_flag(group, restored, FALSE);
   if (commit) {
     g_autofree gchar *name_before = recovered ? g_strdup(group->name) : NULL;
     g_auto(GStrv) members_before = recovered ? g_strdupv(group->members) : NULL;
@@ -3843,7 +3862,7 @@ typedef struct {
   gchar *proposal_leaver;
   MarmotMessageResult commit;
   guint64 result_epoch;
-  GPtrArray *withdrawn;
+  GPtrArray *withdrawn, *restored;
   GPtrArray *addresses;
   GStrv relays;
   gint64 cursor, floor, refused_at;
@@ -3894,6 +3913,7 @@ mls_live_read_free(gpointer data)
   g_free(read->proposal_leaver);
   g_free(read->witness);
   g_clear_pointer(&read->withdrawn, g_ptr_array_unref);
+  g_clear_pointer(&read->restored, g_ptr_array_unref);
   g_clear_pointer(&read->addresses, g_ptr_array_unref);
   g_strfreev(read->relays);
   g_free(read->room_id);
@@ -3994,14 +4014,10 @@ write_receive_transition(GhStore *store, Marmot *engine, MarmotStorage *storage,
                          const MarmotGroupId *gid, MlsLiveRead *read,
                          const MarmotMessageResult *result, GError **error)
 {
-  if (result->convergence.branch_recovered) {
-    read->withdrawn = withdrawn_messages(storage, result, error);
-    if (!read->withdrawn)
-      return FALSE;
-    for (guint i = 0; i < read->withdrawn->len; i++)
-      if (!gh_store_mls_withdraw_message(store, read->id, read->withdrawn->pdata[i], error))
-        return FALSE;
-  }
+  if (result->convergence.branch_recovered &&
+      !write_message_convergence(store, storage, read->id, result, &read->withdrawn,
+                                 &read->restored, error))
+    return FALSE;
   if (result->type == MARMOT_RESULT_COMMIT && result->commit.routing_changed) {
     g_autofree gchar *previous = NULL;
     if (!gh_store_mls_routing_load(store, read->id, &previous, error))
@@ -4240,6 +4256,7 @@ project_worker_epoch(MlsLiveRead *read)
     group->addresses = g_steal_pointer(&read->addresses);
   }
   project_withdrawn(group, read->withdrawn);
+  project_withdrawal_flag(group, read->restored, FALSE);
   if (read->withdrawn && read->withdrawn->len && account_matches_model(group->service))
     gh_agent_activity_model_invalidate(gh_conversation_store_get_activity(group->service->conversations),
                                        group->room_id);

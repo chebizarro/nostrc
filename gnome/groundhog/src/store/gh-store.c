@@ -3544,6 +3544,25 @@ gh_store_mls_mark_withdrawn(GhStore *store, const gchar *group_id_hex, const gch
 }
 
 gboolean
+gh_store_mls_clear_withdrawn(GhStore *store, const gchar *group_id_hex, const gchar *message_id,
+                             GError **error)
+{
+  g_return_val_if_fail(store != NULL && gh_store_get_transaction_depth(store) > 0, FALSE);
+  if (!check_mls_message_ref(group_id_hex, message_id, error) || !store_writable(store, error))
+    return FALSE;
+  g_autofree gchar *key = seen_key_for(GH_STORE_BACKEND_MLS, group_id_hex, message_id);
+  sqlite3_stmt *stmt = store_prepare(store, "DELETE FROM seen WHERE ns=?1 AND id=?2", error);
+  if (!stmt)
+    return FALSE;
+  sqlite3_bind_int(stmt, 1, GH_STORE_SEEN_MLS_WITHDRAWN);
+  sqlite3_bind_text(stmt, 2, key, -1, SQLITE_STATIC);
+  int rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  return rc == SQLITE_DONE || gh_store_set_sqlite_error(store, rc, "Restoring encrypted group message",
+                                                        error);
+}
+
+gboolean
 gh_store_mls_is_withdrawn(GhStore *store, const gchar *group_id_hex, const gchar *message_id,
                           gboolean *out_withdrawn, GError **error)
 {

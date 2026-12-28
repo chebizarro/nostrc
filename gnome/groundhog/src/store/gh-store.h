@@ -568,9 +568,11 @@ gboolean gh_store_seen_add(GhStore *store, GhStoreSeenNs ns, const gchar *id,
 /* nostrc-xrza (W25 review M3): the encrypted-group message message_id (its
  * inner event id) of group_id_hex was withdrawn -- its epoch lost the
  * group's branch selection (Marmot convergence.md) -- and stays marked so
- * (withdrawal is final, as in MDK). Inside the caller's transaction if any. */
+ * until a later convergence result restores it. Inside the caller's transaction if any. */
 gboolean gh_store_mls_mark_withdrawn(GhStore *store, const gchar *group_id_hex,
                                      const gchar *message_id, GError **error);
+gboolean gh_store_mls_clear_withdrawn(GhStore *store, const gchar *group_id_hex,
+                                      const gchar *message_id, GError **error);
 gboolean gh_store_mls_is_withdrawn(GhStore *store, const gchar *group_id_hex,
                                    const gchar *message_id, gboolean *out_withdrawn,
                                    GError **error);

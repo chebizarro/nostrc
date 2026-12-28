@@ -1764,6 +1764,80 @@ test_conflict_withdraws_messages(void)
   world_down(&w);
 }
 
+static int
+deny_owner_seen_deletes(void *data, int action, const char *table, const char *column,
+                       const char *db, const char *trigger)
+{
+  (void)data;
+  (void)column;
+  (void)db;
+  (void)trigger;
+  return action == SQLITE_DELETE && g_strcmp0(table, "seen") == 0 ? SQLITE_DENY : SQLITE_OK;
+}
+
+static void
+test_conflict_restores_messages(void)
+{
+  World w;
+  world_up(&w, TRIO, G_N_ELEMENTS(TRIO));
+  App *alice = &w.apps[ALICE], *bob = &w.apps[BOB], *carol = &w.apps[CAROL];
+  GhMlsGroup *ga, *gb, *gc;
+  g_autofree gchar *room = NULL;
+  trio_two_admins(&w, &ga, &gb, &gc, &room);
+  enable_mls_receive_probe(carol);
+
+  w.g.withhold_new = TRUE;
+  rename_group(bob, gb, "Bob first");
+  g_autofree gchar *b1 = g_strdup(last_stored_445(&w.g)->id);
+  send_text(bob, gb, "Bob's retained message");
+  StatusWait sent_bob = { bob, room, "Bob's retained message" };
+  spin_until(sent, &sent_bob, "Bob's first-branch message sent");
+  g_autofree gchar *bm = g_strdup(last_stored_445(&w.g)->id);
+  rename_group(bob, gb, "Bob returns");
+  g_autofree gchar *b2 = g_strdup(last_stored_445(&w.g)->id);
+
+  rename_group(alice, ga, "Alice wins the tie");
+  g_autofree gchar *a1 = g_strdup(last_stored_445(&w.g)->id);
+  send_text(alice, ga, "Alice's losing message");
+  StatusWait sent_alice = { alice, room, "Alice's losing message" };
+  spin_until(sent, &sent_alice, "Alice's first-branch message sent");
+  g_autofree gchar *am = g_strdup(last_stored_445(&w.g)->id);
+  w.g.withhold_new = FALSE;
+
+  wire_relay_release(&w.g, b1);
+  wire_relay_release(&w.g, bm);
+  wait_message(carol, room, "Bob's retained message");
+  GhMessage *message = find_message(carol, room, "Bob's retained message");
+  g_assert_false(gh_message_get_withdrawn(message));
+  g_autofree gchar *rumor = g_strdup(gh_message_get_rumor_id(message));
+  g_autofree gchar *group = g_strdup(gh_mls_group_get_group_id(gc));
+
+  wire_relay_release(&w.g, a1);
+  wire_relay_release(&w.g, am);
+  spin_until(message_withdrawn, message, "Carol withdrawing Bob's message");
+  wait_message(carol, room, "Alice's losing message");
+  gboolean withdrawn = FALSE;
+  g_assert_true(gh_store_mls_is_withdrawn(carol->store, group, rumor, &withdrawn, NULL));
+  g_assert_true(withdrawn);
+
+  sqlite3 *owner = gh_store_get_db(carol->store);
+  g_assert_cmpint(sqlite3_set_authorizer(owner, deny_owner_seen_deletes, NULL), ==, SQLITE_OK);
+  wire_relay_release(&w.g, b2);
+  NameWait returned = { gc, "Bob returns" };
+  spin_until(name_is, &returned, "Carol rejoining Bob's deeper branch");
+  g_assert_true(gh_store_mls_is_withdrawn(carol->store, group, rumor, &withdrawn, NULL));
+  g_assert_false(withdrawn);
+  g_assert_false(gh_message_get_withdrawn(message));
+  g_assert_true(gh_message_get_withdrawn(find_message(carol, room, "Alice's losing message")));
+
+  g_assert_cmpint(sqlite3_set_authorizer(owner, NULL, NULL), ==, SQLITE_OK);
+  app_restart(carol);
+  GhMessage *loaded = find_message(carol, room, "Bob's retained message");
+  g_assert_nonnull(loaded);
+  g_assert_false(gh_message_get_withdrawn(loaded));
+  world_down(&w);
+}
+
 static void
 test_losing_removal_reactivates(void)
 {
@@ -6225,6 +6299,7 @@ main(int argc, char **argv)
                   test_branch_event_outlives_commits);
   g_test_add_func("/groundhog/mls-service/capacity-refusal-held-not-junk",
                   test_capacity_refusal_held_not_junk);
+  g_test_add_func("/groundhog/mls-service/conflict-restores-messages", test_conflict_restores_messages);
   g_test_add_func("/groundhog/mls-agent-activity/withdrawal", test_conflict_withdraws_messages);
   g_test_add_func("/groundhog/mls-agent-activity/codec", test_activity_codec);
   g_test_add_func("/groundhog/mls-agent-activity/reducer", test_activity_reducer);
