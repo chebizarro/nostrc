@@ -162,7 +162,8 @@ struct _GhMlsGroup {
   guint held_processing;       /* an asynchronous held pass still owns these records */
   gboolean retrying;         /* retry_held() runs: a nested Commit only asks again */
   gboolean retry_again;
-  gboolean epoch_snapshot_valid, epoch_departures, epoch_upgrade;
+  gboolean departures_known, upgrade_known, epoch_departures, epoch_upgrade;
+  guint eligibility_pending; /* bit set per outstanding worker eligibility check */
   gboolean welcome_reading, leave_work_pending;
   guint64 order_revision; /* canonical state/secrets changed, including same-epoch reorg */
   guint backfill_draining; /* held and buffered apps share one generation-ordered pass */
@@ -2555,11 +2556,11 @@ group_apply_refresh(GhMlsGroup *group, EpochSnapshot *snapshot)
     }
   }
   if (snapshot) {
-    group->epoch_snapshot_valid = TRUE;
+    group->departures_known = group->upgrade_known = TRUE;
     group->epoch_departures = snapshot->departures;
     group->epoch_upgrade = snapshot->upgrade;
   } else {
-    group->epoch_snapshot_valid = FALSE;
+    group->departures_known = group->upgrade_known = FALSE;
     drop_stale_error(self);
   }
   g_object_thaw_notify(object);
@@ -4709,8 +4710,8 @@ project_worker_proposal(MlsLiveRead *read, GhMlsService *self)
     return;
   if (read->proposal_leaver)
     g_hash_table_add(group->leavers, g_strdup(read->proposal_leaver));
-  if (group->epoch_snapshot_valid)
-    group->epoch_departures = read->proposal_ready;
+  group->departures_known = TRUE;
+  group->epoch_departures = read->proposal_ready;
   record_worker_receive(read, self);
   retry_held(group);
   departures_schedule(group);
@@ -6474,28 +6475,61 @@ departures_done(GObject *source, GAsyncResult *result, gpointer data)
   }
 }
 
+typedef enum {
+  DEPARTURES_SCHEDULE_READ, DEPARTURES_FIRE_READ, UPGRADE_SCHEDULE_READ, UPGRADE_FIRE_READ,
+} EligibilityAction;
+
+typedef struct {
+  GWeakRef service;
+  GhMlsGroup *group;         /* owner context only */
+  gchar *id, *origin_key;
+  guint64 generation, run, epoch, revision;
+  MarmotConfig config;
+  EligibilityAction action;
+  gboolean ready;
+  GPtrArray *leavers;
+} EligibilityRead;
+
+static void submit_eligibility(GhMlsGroup *group, EligibilityAction action);
+
 static gboolean
-departures_fired(gpointer data)
+departures_ready_to_act(GhMlsGroup *group)
 {
-  GhMlsGroup *group = data;
-  GhMlsService *self = group->service;
-  group->departures_source = 0;
-  /* Re-checked now: another member's Commit may have consumed it, or a
-   * change of ours is still out (after_commit() schedules again). */
-  if (!running(self) || !group->active || group->leaving)
-    return G_SOURCE_REMOVE;
+  if (!running(group->service) || !group->active || group->leaving)
+    return FALSE;
   if (group->retrying || group->retry_again) {
     group->departures_after_held = TRUE;
-    return G_SOURCE_REMOVE;
+    return FALSE;
   }
-  if (departures_blocked(group) || !departures_committable(group))
-    return G_SOURCE_REMOVE;
+  return !departures_blocked(group);
+}
+
+static void
+stage_eligible_departure(GhMlsGroup *group)
+{
+  if (!departures_ready_to_act(group))
+    return;
+  GhMlsService *self = group->service;
   GTask *task = op_task(self, OP_DEPARTURES, group, NULL, departures_done, NULL,
                         gh_mls_service_change_finish);
   group->auto_change = TRUE;   /* the admin's own changes queue behind it (M1) */
   stage_change(task, group, produce_departures, NULL);
   if (!group->staging && !group->round && !group->pending_commit)
     group->auto_change = FALSE;   /* not staged */
+}
+
+static gboolean
+departures_fired(gpointer data)
+{
+  GhMlsGroup *group = data;
+  group->departures_source = 0;
+  /* Another member's Commit may have consumed it by now. */
+  if (departures_ready_to_act(group)) {
+    if (gh_store_has_worker(group->service->store))
+      submit_eligibility(group, DEPARTURES_FIRE_READ);
+    else if (departures_committable(group))
+      stage_eligible_departure(group);
+  }
   return G_SOURCE_REMOVE;
 }
 
@@ -6572,8 +6606,13 @@ departures_schedule(GhMlsGroup *group)
     group->departures_after_held = TRUE;
     return;
   }
-  if (departures_blocked(group) || !(group->epoch_snapshot_valid ? group->epoch_departures
-                                                                 : departures_committable(group)))
+  if (departures_blocked(group))
+    return;
+  if (gh_store_has_worker(self->store) && !group->departures_known) {
+    submit_eligibility(group, DEPARTURES_SCHEDULE_READ);
+    return;
+  }
+  if (!(group->departures_known ? group->epoch_departures : departures_committable(group)))
     return;
   gint64 ms = gh_clock_random_range(self->clock, GH_MLS_SERVICE_DEPARTURE_JITTER_MIN_MS,
                                     departures_window_ms(group));
@@ -6664,20 +6703,22 @@ produce_require_self_remove(Marmot *marmot, const MarmotGroupId *gid, gpointer d
   return marmot_require_self_remove(marmot, gid, out);
 }
 
-/* The group could take the requirement from us now, caught up or not. */
+static gboolean
+upgrade_candidate(GhMlsGroup *group)
+{
+  return !upgrade_permissive() && running(group->service) && group->active && group->is_admin &&
+    !group->leaving && group->upgrade_epoch != group->epoch + 1 && group->members &&
+    g_strv_length(group->members) >= 2;
+}
+
+/* Workerless compatibility path. */
 static gboolean
 upgrade_wanted(GhMlsGroup *group)
 {
-  GhMlsService *self = group->service;
-  if (upgrade_permissive() || !running(self) || !group->active || !group->is_admin ||
-      group->leaving || group->upgrade_epoch == group->epoch + 1 || !group->members ||
-      g_strv_length(group->members) < 2)
-    return FALSE;
-  if (group->epoch_snapshot_valid)
-    return group->epoch_upgrade;
   bool required = false, upgradable = false;
-  return marmot_get_self_remove_requirement(self->marmot, &group->gid, &required, &upgradable) ==
-           MARMOT_OK && upgradable && created_here(group);
+  return marmot_get_self_remove_requirement(group->service->marmot, &group->gid,
+                                             &required, &upgradable) == MARMOT_OK &&
+    upgradable && created_here(group);
 }
 
 static gboolean
@@ -6706,15 +6747,11 @@ upgrade_done(GObject *source, GAsyncResult *result, gpointer data)
     g_debug("Groundhog did not require SelfRemove in a group: %s", error->message);
 }
 
-static gboolean
-upgrade_fired(gpointer data)
+static void
+stage_eligible_upgrade(GhMlsGroup *group)
 {
-  GhMlsGroup *group = data;
-  group->upgrade_source = 0;
-  /* Not caught up (any more): going live schedules it again; a change of
-   * ours still out: its outcome does (after_commit()). */
-  if (!upgrade_wanted(group) || !caught_up(group) || group->round || group->pending_commit)
-    return G_SOURCE_REMOVE;
+  if (!upgrade_candidate(group) || !caught_up(group) || group->round || group->pending_commit)
+    return;
   group->upgrade_epoch = group->epoch + 1;
   GhMlsService *self = group->service;
   GTask *task = op_task(self, OP_METADATA, group, NULL, upgrade_done, NULL,
@@ -6722,7 +6759,22 @@ upgrade_fired(gpointer data)
   group->auto_change = TRUE;
   stage_change(task, group, produce_require_self_remove, NULL);
   if (!group->staging && !group->round && !group->pending_commit)
-    group->auto_change = FALSE;   /* not staged */
+    group->auto_change = FALSE;
+}
+
+static gboolean
+upgrade_fired(gpointer data)
+{
+  GhMlsGroup *group = data;
+  group->upgrade_source = 0;
+  /* Not caught up (any more): going live schedules it again; an ongoing
+   * Commit's outcome does too. */
+  if (upgrade_candidate(group) && caught_up(group) && !group->round && !group->pending_commit) {
+    if (gh_store_has_worker(group->service->store))
+      submit_eligibility(group, UPGRADE_FIRE_READ);
+    else if (upgrade_wanted(group))
+      stage_eligible_upgrade(group);
+  }
   return G_SOURCE_REMOVE;
 }
 
@@ -6744,9 +6796,15 @@ upgrade_window(guint64 *min_ms, guint64 *max_ms, guint64 *stagger_ms)
 static void
 upgrade_schedule(GhMlsGroup *group)
 {
-  if (group->upgrade_source || !caught_up(group) || !upgrade_wanted(group))
+  if (group->upgrade_source || !caught_up(group) || !upgrade_candidate(group))
     return;
   GhMlsService *self = group->service;
+  if (gh_store_has_worker(self->store) && !group->upgrade_known) {
+    submit_eligibility(group, UPGRADE_SCHEDULE_READ);
+    return;
+  }
+  if (!(group->upgrade_known ? group->epoch_upgrade : upgrade_wanted(group)))
+    return;
   guint64 min_ms, max_ms, stagger_ms;
   upgrade_window(&min_ms, &max_ms, &stagger_ms);
   gint64 now_ms = now_s(self) * 1000;
@@ -6757,6 +6815,135 @@ upgrade_schedule(GhMlsGroup *group)
   self->upgrade_slot = at_ms;
   group->upgrade_source = gh_clock_timeout_add(self->clock, (guint64)(at_ms - now_ms),
                                                upgrade_fired, group, NULL);
+}
+
+static void
+eligibility_free(gpointer data)
+{
+  EligibilityRead *read = data;
+  g_weak_ref_clear(&read->service);
+  g_object_unref(read->group);
+  g_free(read->id);
+  g_free(read->origin_key);
+  g_clear_pointer(&read->leavers, g_ptr_array_unref);
+  g_free(read);
+}
+
+static gboolean
+is_upgrade_read(EligibilityAction action)
+{
+  return action == UPGRADE_SCHEDULE_READ || action == UPGRADE_FIRE_READ;
+}
+
+static gboolean
+read_eligibility(GhStore *store, gpointer data, GError **error)
+{
+  EligibilityRead *read = data;
+  MarmotStorage *storage = NULL;
+  Marmot *engine = worker_marmot_new(store, &read->config, &storage, error);
+  if (!engine)
+    return FALSE;
+  MarmotGroupId gid = {0};
+  gboolean ok = TRUE;
+  if (gid_from_hex(read->id, &gid)) {
+    if (is_upgrade_read(read->action)) {
+      bool required = false, upgradable = false;
+      if (marmot_get_self_remove_requirement(engine, &gid, &required, &upgradable) == MARMOT_OK &&
+          upgradable) {
+        gint64 origin = 0;
+        ok = gh_store_get_cursor(store, read->origin_key, "", &origin, error);
+        read->ready = ok && origin == ORIGIN_CREATED;
+      }
+    } else {
+      MarmotPendingProposal *proposals = NULL;
+      size_t n = 0;
+      if (marmot_get_pending_proposals(engine, &gid, &proposals, &n) == MARMOT_OK) {
+        read->leavers = g_ptr_array_new_with_free_func(g_free);
+        for (size_t i = 0; i < n; i++) {
+          if (proposals[i].leave && !proposals[i].own)
+            g_ptr_array_add(read->leavers, to_hex(proposals[i].sender, 32));
+          read->ready |= proposals[i].committable;
+        }
+        marmot_pending_proposals_free(proposals);
+      }
+    }
+  }
+  GError *cause = gh_store_marmot_take_error(storage);
+  if (cause) {
+    if (ok)
+      g_propagate_error(error, cause);
+    else
+      g_error_free(cause);
+    ok = FALSE;
+  }
+  marmot_group_id_free(&gid);
+  marmot_free(engine);
+  return ok;
+}
+
+static void
+eligibility_read(gpointer data, const GError *error)
+{
+  EligibilityRead *read = data;
+  GhMlsGroup *group = read->group;
+  group->eligibility_pending &= ~(1u << read->action);
+  g_autoptr(GhMlsService) self = g_weak_ref_get(&read->service);
+  if (!self || self->disposed || group->service != self || self->generation != read->generation ||
+      !running(self) || !account_matches_model(self) || !group->active)
+    return;
+  gboolean upgrade = is_upgrade_read(read->action);
+  if (self->run != read->run || group->epoch != read->epoch || group->order_revision != read->revision) {
+    if (upgrade)
+      upgrade_schedule(group);
+    else
+      departures_schedule(group);
+    return;
+  }
+  if (error) {
+    if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      g_debug("Groundhog could not read group change eligibility: %s", error->message);
+    return;
+  }
+  if (upgrade) {
+    group->upgrade_known = TRUE;
+    group->epoch_upgrade = read->ready;
+    if (read->action == UPGRADE_SCHEDULE_READ)
+      upgrade_schedule(group);
+    else if (read->ready)
+      stage_eligible_upgrade(group);
+  } else {
+    group->departures_known = TRUE;
+    group->epoch_departures = read->ready;
+    for (guint i = 0; read->leavers && i < read->leavers->len; i++)
+      g_hash_table_add(group->leavers, g_strdup(read->leavers->pdata[i]));
+    if (read->action == DEPARTURES_SCHEDULE_READ)
+      departures_schedule(group);
+    else if (read->ready)
+      stage_eligible_departure(group);
+  }
+}
+
+static void
+submit_eligibility(GhMlsGroup *group, EligibilityAction action)
+{
+  if (group->eligibility_pending & (1u << action))
+    return;
+  GhMlsService *self = group->service;
+  EligibilityRead *read = g_new0(EligibilityRead, 1);
+  g_weak_ref_init(&read->service, self);
+  read->group = g_object_ref(group);
+  read->id = g_strdup(group->gid_hex);
+  read->origin_key = is_upgrade_read(action) ? origin_scope(group) : NULL;
+  read->generation = self->generation;
+  read->run = self->run;
+  read->epoch = group->epoch;
+  read->revision = group->order_revision;
+  read->action = action;
+  read->config = marmot_config_default();
+  read->config.allow_unproven_members = self->allow_unproven;
+  read->config.keep_first_add_permissive = upgrade_permissive();
+  group->eligibility_pending |= 1u << action;
+  gh_store_submit_read(self->store, read_eligibility, eligibility_read, read, eligibility_free);
 }
 
 static void

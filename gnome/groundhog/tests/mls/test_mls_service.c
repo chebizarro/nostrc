@@ -399,6 +399,47 @@ worker_resume_barrier_done(gpointer data, const GError *error)
 }
 
 static void
+test_worker_eose_upgrade_eligibility(void)
+{
+  World w;
+  const guint keys[] = { ALICE, BOB };
+  world_up(&w, keys, G_N_ELEMENTS(keys));
+  App *alice = &w.apps[ALICE], *bob = &w.apps[BOB];
+  wait_key_packages(&w, keys, G_N_ELEMENTS(keys));
+  accept_contact(alice, BOB);
+  GhMlsGroup *group = create_group(alice, "Guarded catch-up", (const guint[]){ BOB }, 1);
+  join(bob, ALICE);
+  wait_live(group);
+  enable_mls_receive_probe(alice);
+
+  /* The founder is an eligible scheduler and has no worker epoch snapshot.
+   * Hold the REQ's answer until reconnect housekeeping has finished. */
+  set_online(alice, FALSE);
+  w.g.late_kind = MARMOT_KIND_GROUP_MESSAGE;
+  g_autoptr(GHashTable) previous = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  HeldGroupAnswer held = { .relay = &w.g, .previous = previous, .capture = TRUE };
+  held_group_subscription(&held);
+  held.capture = FALSE;
+  set_online(alice, TRUE);
+  gh_store_submit_read(alice->store, worker_resume_barrier, worker_resume_barrier_done, &held, NULL);
+  spin_until(held_group_subscription, &held, "the founder's resumed group REQ");
+  spin_until(key_package_published, alice, "the founder's reconnect KeyPackage maintenance");
+
+  g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(alice->store);
+  w.g.late_kind = 0;
+  held.answer = TRUE;
+  g_assert_true(held_group_subscription(&held));
+  wait_live(group);
+  /* The EOSE scheduled eligibility before this barrier. */
+  held.resumed = FALSE;
+  held.answer = FALSE;
+  gh_store_submit_read(alice->store, worker_resume_barrier, worker_resume_barrier_done, &held, NULL);
+  spin_until(held_group_subscription, &held, "EOSE's eligibility read completed");
+  gh_store_gtk_guard_clear(&guard);
+  world_down(&w);
+}
+
+static void
 test_receive_worker(gconstpointer data)
 {
   gboolean backfill = GPOINTER_TO_INT(data);
@@ -6213,10 +6254,14 @@ test_commit_before_proposal(gconstpointer data)
   guint stored = w.g.stored->len;
   guint held = gh_mls_group_get_unreadable(gb);
 
+  g_auto(GhStoreGtkGuard) guard = {0};
+  if (GPOINTER_TO_INT(data))
+    guard = gh_store_gtk_guard(bob->store);
   wire_relay_release(&w.g, proposal_id);
   wait_members(gb, 2);
   g_assert_cmpuint(gh_mls_group_get_epoch(gb), ==, gh_mls_group_get_epoch(ga));
   wait_unreadable(gb, (gint)held - 1);   /* the held pass finished after applying the Commit */
+  gh_store_gtk_guard_clear(&guard);
   if (GPOINTER_TO_INT(data)) {
     sqlite3_stmt *stmt = NULL;
     g_assert_cmpint(sqlite3_prepare_v2(gh_store_get_db(bob->store),
@@ -6550,6 +6595,8 @@ main(int argc, char **argv)
 #if GH_MLS_ADOPTED_KEY_PACKAGES
   g_test_add_func("/groundhog/mls-service/create-in-format", test_create_in_format);
 #endif
+  g_test_add_func("/groundhog/mls-service/worker-eose-upgrade-eligibility",
+                  test_worker_eose_upgrade_eligibility);
   g_test_add_data_func("/groundhog/mls-service/worker-live-receive", GINT_TO_POINTER(FALSE),
                        test_receive_worker);
   g_test_add_data_func("/groundhog/mls-service/worker-backfill-receive", GINT_TO_POINTER(TRUE),
