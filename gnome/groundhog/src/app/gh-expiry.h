@@ -120,6 +120,7 @@ gint gh_expiry_get_retention_days(GhExpiry *self);
  * valid timer; anything else turns it off). One someone else starts (a
  * message request) begins with the timer off (gh_store_set_default_
  * disappearing(); nostrc-qp24.83). */
+gint64 gh_expiry_get_default_timer(GhExpiry *self);
 void gh_expiry_set_default_timer(GhExpiry *self, gint64 seconds);
 
 /* The timer of the NIP-17 room @room_id (a canonical room id of the store's

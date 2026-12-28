@@ -93,6 +93,11 @@ gboolean gh_store_conversations_try_load_older_worker(GhStoreConversations *, Gh
                                                        guint limit, GCancellable *,
                                                        GAsyncReadyCallback, gpointer);
 gboolean gh_store_conversations_load_older_finish(GhStoreConversations *, GAsyncResult *, GError **);
+/* The same contract as the older worker route. Latest replaces the window. */
+gboolean gh_store_conversations_try_navigate_worker(GhStoreConversations *, GhConversation *,
+                                                     gboolean latest, guint limit, GCancellable *,
+                                                     GAsyncReadyCallback, gpointer);
+gboolean gh_store_conversations_navigate_finish(GhStoreConversations *, GAsyncResult *, GError **);
 gboolean gh_store_conversations_load_newer(GhStoreConversations *self,
                                            GhConversation *conversation, guint limit,
                                            guint *out_loaded, GError **error);
@@ -104,6 +109,17 @@ gboolean gh_store_conversations_reset_latest(GhStoreConversations *self,
  * must already exist and its draft never syncs. NULL or "" clears. */
 gboolean gh_store_conversations_get_draft(GhStoreConversations *self, const gchar *room_id,
                                           gchar **out_draft, GError **error);
+typedef struct {
+  gchar *draft;
+  gint64 timer; /* -1: no stored NIP-17 timer */
+} GhStoreComposerState;
+void gh_store_composer_state_free(GhStoreComposerState *);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(GhStoreComposerState, gh_store_composer_state_free)
+gboolean gh_store_conversations_try_read_composer_worker(GhStoreConversations *, const gchar *room_id,
+                                                         GCancellable *, GAsyncReadyCallback,
+                                                         gpointer);
+GhStoreComposerState *gh_store_conversations_read_composer_finish(GhStoreConversations *,
+                                                                  GAsyncResult *, GError **);
 gboolean gh_store_conversations_set_draft(GhStoreConversations *self, const gchar *room_id,
                                           const gchar *draft, GError **error);
 

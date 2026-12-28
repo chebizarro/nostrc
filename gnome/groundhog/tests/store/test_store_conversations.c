@@ -896,6 +896,60 @@ deny_owner_page_reads(void *data, int action, const char *table, const char *col
   return action == SQLITE_READ && g_strcmp0(table, "messages") == 0 ? SQLITE_DENY : SQLITE_OK;
 }
 
+typedef struct {
+  GMainLoop *loop;
+  GhStoreComposerState *state;
+  GError *error;
+} ComposerWait;
+
+static void
+composer_worker_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  ComposerWait *wait = data;
+  wait->state = gh_store_conversations_read_composer_finish(GH_STORE_CONVERSATIONS(source),
+                                                           result, &wait->error);
+  g_main_loop_quit(wait->loop);
+}
+
+static int
+deny_owner_conversation_reads(void *data, int action, const char *table, const char *column,
+                              const char *db, const char *trigger)
+{
+  (void)data; (void)column; (void)db; (void)trigger;
+  return action == SQLITE_READ && g_strcmp0(table, "conversations") == 0
+    ? SQLITE_DENY : SQLITE_OK;
+}
+
+static void
+test_worker_composer_state(void)
+{
+  Fixture f;
+  fixture_init(&f, ACCOUNT_A, 10);
+  g_autofree gchar *ap = room_of(ACCOUNT_A, PEER_P, NULL);
+  g_autoptr(GError) error = NULL;
+  g_assert_true(gh_store_conversations_set_draft(f.conversations, ap, "account draft", &error));
+  gint64 id = 0;
+  g_assert_true(gh_store_find_conversation(f.store, GH_STORE_BACKEND_NIP17, ap, &id, &error));
+  g_assert_true(gh_store_set_disappearing(f.store, id, 3600, &error));
+  g_assert_true(gh_store_enable_worker(f.store, f.account.key, &error));
+  g_assert_no_error(error);
+
+  sqlite3 *db = gh_store_get_db(f.store);
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_conversation_reads, NULL), ==, SQLITE_OK);
+  ComposerWait wait = { .loop = g_main_loop_new(NULL, FALSE) };
+  g_assert_true(gh_store_conversations_try_read_composer_worker(f.conversations, ap, NULL,
+    composer_worker_done, &wait));
+  g_main_loop_run(wait.loop);
+  g_main_loop_unref(wait.loop);
+  g_assert_no_error(wait.error);
+  g_assert_nonnull(wait.state);
+  g_assert_cmpstr(wait.state->draft, ==, "account draft");
+  g_assert_cmpint(wait.state->timer, ==, 3600);
+  gh_store_composer_state_free(wait.state);
+  g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
+  fixture_clear(&f);
+}
+
 static void
 test_worker_paging(void)
 {
@@ -1018,6 +1072,32 @@ test_paging(void)
 }
 
 static void
+navigation_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  PageWait *wait = data;
+  wait->ok = gh_store_conversations_navigate_finish(GH_STORE_CONVERSATIONS(source), result,
+                                                     &wait->error);
+  wait->done = TRUE;
+  g_main_loop_quit(wait->loop);
+}
+
+static void
+navigate_worker(Fixture *f, GhConversation *conversation, gboolean latest)
+{
+  sqlite3 *db = gh_store_get_db(f->store);
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_page_reads, NULL), ==, SQLITE_OK);
+  PageWait wait = { .loop = g_main_loop_new(NULL, FALSE) };
+  g_assert_true(gh_store_conversations_try_navigate_worker(f->conversations, conversation, latest,
+    GH_CONVERSATION_WINDOW_PAGE, NULL, navigation_done, &wait));
+  g_assert_false(wait.done);
+  g_main_loop_run(wait.loop);
+  g_main_loop_unref(wait.loop);
+  g_assert_no_error(wait.error);
+  g_assert_true(wait.ok);
+  g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
+}
+
+static void
 test_bounded_window_paging(void)
 {
   Fixture f;
@@ -1036,6 +1116,8 @@ test_bounded_window_paging(void)
                    GH_CONVERSATION_WINDOW_OPEN);
   gh_conversation_window_set_active(conversation, TRUE);
   g_autoptr(GError) error = NULL;
+  g_assert_true(gh_store_enable_worker(f.store, f.account.key, &error));
+  g_assert_no_error(error);
   guint loaded = 0;
   for (guint i = 0; i < 6; i++) {
     g_assert_true(gh_store_conversations_load_older(f.conversations, conversation,
@@ -1048,10 +1130,7 @@ test_bounded_window_paging(void)
   g_assert_false(gh_conversation_get_has_older(conversation));
   g_assert_true(gh_conversation_get_has_newer(conversation));
   for (guint i = 0; gh_conversation_get_has_newer(conversation) && i < 8; i++) {
-    g_assert_true(gh_store_conversations_load_newer(f.conversations, conversation,
-      GH_CONVERSATION_WINDOW_PAGE, &loaded, &error));
-    g_assert_no_error(error);
-    g_assert_cmpuint(loaded, >, 0);
+    navigate_worker(&f, conversation, FALSE);
     g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), <=,
                      GH_CONVERSATION_WINDOW_MAX);
   }
@@ -1077,8 +1156,7 @@ test_bounded_window_paging(void)
   gh_conversation_window_set_active(conversation, FALSE);
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==,
                    GH_CONVERSATION_WINDOW_OPEN);
-  g_assert_true(gh_store_conversations_reset_latest(f.conversations, conversation, &error));
-  g_assert_no_error(error);
+  navigate_worker(&f, conversation, TRUE);
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==,
                    GH_CONVERSATION_WINDOW_OPEN);
   fixture_clear(&f);
@@ -2512,6 +2590,8 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/store-conversations/restart/paging", test_paging);
   g_test_add_func("/groundhog/store-conversations/restart/bounded-window",
                   test_bounded_window_paging);
+  g_test_add_func("/groundhog/store-conversations/worker-composer-state",
+                  test_worker_composer_state);
   g_test_add_func("/groundhog/store-conversations/search-stored-message-bodies",
                   test_search_stored_message_bodies);
   g_test_add_func("/groundhog/store-conversations/restart/verifies", test_restore_verifies);

@@ -38,6 +38,10 @@ typedef struct {
   GhConversation *shown;
   GhStoreConversations *drafts; /* where the shown conversation's draft lives */
   gchar *draft_room;
+  GCancellable *composer_read;
+  guint draft_revision, timer_revision;
+  gint64 room_timer;         /* -1 until read or when the room uses the default */
+  gboolean draft_unknown;
   gchar *draft_saved;         /* the stored draft, as far as this knows */
   gchar *no_inbox_rumor;      /* the shown room's newest own message if "Can't send" */
   GSimpleAction *check_inbox;
@@ -81,6 +85,8 @@ send_ui_free(gpointer data)
   g_clear_object(&ui->outbox);
   g_clear_object(&ui->expiry);
   g_clear_object(&ui->shown);
+  g_cancellable_cancel(ui->composer_read);
+  g_clear_object(&ui->composer_read);
   g_clear_object(&ui->drafts);
   g_clear_object(&ui->accounts);
   g_clear_object(&ui->model);
@@ -353,14 +359,18 @@ static void
 update_timer(GhSendUi *ui)
 {
   gint64 seconds = 0;
-  if (ui->expiry && ui->shown) {
-    g_autoptr(GError) error = NULL;
-    if (!gh_expiry_get_timer(ui->expiry, gh_conversation_get_room_id(ui->shown), &seconds,
-                             &error)) {
-      /* Not a NIP-17 room of the account (nothing to show), or unreadable. */
-      if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT))
+  if (ui->expiry && ui->shown &&
+      gh_conversation_get_backend(ui->shown) == GH_CONVERSATION_BACKEND_NIP17) {
+    if (gh_store_has_worker(gh_account_store_get_store(ui->store))) {
+      /* Timer changes already committed and projected into the room are
+       * newer than the composer snapshot (including while expiry was absent). */
+      if (!gh_conversation_get_timer_change(ui->shown, &seconds))
+        seconds = ui->room_timer >= 0 ? ui->room_timer : gh_expiry_get_default_timer(ui->expiry);
+    } else {
+      g_autoptr(GError) error = NULL;
+      if (!gh_expiry_get_timer(ui->expiry, gh_conversation_get_room_id(ui->shown), &seconds,
+                               &error))
         g_message("Groundhog could not read a disappearing timer: %s", error->message);
-      seconds = 0;
     }
   }
   gh_composer_set_disappearing_timer(ui->composer, seconds);
@@ -371,8 +381,11 @@ on_timer_changed(GhExpiry *expiry, const gchar *room_id, gint64 seconds, GhCompo
 {
   GhSendUi *ui = ui_of(composer);
   if (expiry == ui->expiry && ui->shown &&
-      g_strcmp0(room_id, gh_conversation_get_room_id(ui->shown)) == 0)
+      g_strcmp0(room_id, gh_conversation_get_room_id(ui->shown)) == 0) {
+    ui->timer_revision++;
+    ui->room_timer = seconds;
     gh_composer_set_disappearing_timer(ui->composer, seconds);
+  }
 }
 
 static void
@@ -398,8 +411,10 @@ on_draft_changed(GhComposer *composer, const gchar *text, gpointer data)
   GhSendUi *ui = data;
   (void)composer;
   const gchar *draft = text && *text ? text : NULL;
-  if (!ui->drafts || !ui->draft_room || g_strcmp0(draft, ui->draft_saved) == 0)
+  if (!ui->drafts || !ui->draft_room ||
+      (!ui->draft_unknown && g_strcmp0(draft, ui->draft_saved) == 0))
     return;
+  ui->draft_revision++;
   g_autoptr(GError) error = NULL;
   if (!gh_store_conversations_set_draft(ui->drafts, ui->draft_room, draft, &error)) {
     g_message("Groundhog could not save a draft: %s", error->message);
@@ -407,6 +422,7 @@ on_draft_changed(GhComposer *composer, const gchar *text, gpointer data)
   }
   g_free(ui->draft_saved);
   ui->draft_saved = g_strdup(draft);
+  ui->draft_unknown = FALSE;
 }
 
 /* The shown conversation's draft, from the account's store. */
@@ -417,20 +433,80 @@ sync_draft_room(GhSendUi *ui)
     ? ui->draft_room : NULL;
 }
 
+typedef struct {
+  GWeakRef composer;
+  guint draft_revision, timer_revision;
+} ComposerRead;
+
+static void
+composer_read_free(ComposerRead *read)
+{
+  g_weak_ref_clear(&read->composer);
+  g_free(read);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ComposerRead, composer_read_free)
+
+static void
+composer_read_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(ComposerRead) read = data;
+  g_autoptr(GhComposer) composer = g_weak_ref_get(&read->composer);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhStoreComposerState) state = gh_store_conversations_read_composer_finish(
+    GH_STORE_CONVERSATIONS(source), result, &error);
+  GhSendUi *ui = composer ? ui_of(composer) : NULL;
+  if (!ui || ui->composer_read != g_task_get_cancellable(G_TASK(result)))
+    return;
+  g_clear_object(&ui->composer_read);
+  if (!state) {
+    if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      g_message("Groundhog could not read the composer state: %s", error->message);
+    return;
+  }
+  if (read->draft_revision == ui->draft_revision) {
+    ui->draft_unknown = FALSE;
+    ui->draft_saved = g_steal_pointer(&state->draft);
+    if (!gh_composer_get_draft_pending(composer))
+      gh_composer_set_text(composer, ui->draft_saved);
+  }
+  if (read->timer_revision == ui->timer_revision) {
+    ui->room_timer = state->timer;
+    update_timer(ui);
+  }
+}
+
 static void
 load_draft(GhSendUi *ui)
 {
+  g_cancellable_cancel(ui->composer_read);
+  g_clear_object(&ui->composer_read);
   g_clear_object(&ui->drafts);
   g_clear_pointer(&ui->draft_room, g_free);
   g_clear_pointer(&ui->draft_saved, g_free);
+  ui->draft_unknown = FALSE;
+  ui->room_timer = -1;
   GhConversationBackend backend = ui->shown ? gh_conversation_get_backend(ui->shown) : 0;
   GhStoreConversations *drafts = (backend == GH_CONVERSATION_BACKEND_NIP17 ||
                                   backend == GH_CONVERSATION_BACKEND_NIP29)
     ? gh_account_store_get_conversations(ui->store) : NULL;
   if (drafts) {
-    g_autoptr(GError) error = NULL;
     ui->drafts = g_object_ref(drafts);
     ui->draft_room = g_strdup(gh_conversation_get_room_id(ui->shown));
+    g_autoptr(ComposerRead) read = g_new0(ComposerRead, 1);
+    g_weak_ref_init(&read->composer, ui->composer);
+    read->draft_revision = ui->draft_revision;
+    read->timer_revision = ui->timer_revision;
+    ui->composer_read = g_cancellable_new();
+    if (gh_store_conversations_try_read_composer_worker(drafts, ui->draft_room,
+          ui->composer_read, composer_read_done, read)) {
+      g_steal_pointer(&read);
+      ui->draft_unknown = TRUE;
+      gh_composer_set_text(ui->composer, NULL);
+      return;
+    }
+    g_clear_object(&ui->composer_read);
+    g_autoptr(GError) error = NULL;
     if (!gh_store_conversations_get_draft(drafts, ui->draft_room, &ui->draft_saved, &error))
       g_message("Groundhog could not read a draft: %s", error->message);
   }
@@ -653,6 +729,8 @@ on_send(GhComposer *composer, const gchar *text, gpointer data)
                                                 "kept here."));
       return FALSE;
     }
+    ui->draft_revision++;
+    ui->draft_unknown = FALSE;
     g_clear_pointer(&ui->draft_saved, g_free);
     return TRUE;
   }
@@ -672,6 +750,8 @@ on_send(GhComposer *composer, const gchar *text, gpointer data)
     gh_composer_set_error(composer, send_error(error));
     return FALSE;
   }
+  ui->draft_revision++;
+  ui->draft_unknown = FALSE;
   g_clear_pointer(&ui->draft_saved, g_free);
   track_item(ui, item, TRUE);
   return TRUE;
@@ -893,6 +973,7 @@ gh_send_ui_attach(GhWindow *window, const GhSendUiConfig *config)
   g_return_if_fail(GH_IS_CONVERSATION_VIEW(view));
 
   GhSendUi *ui = g_new0(GhSendUi, 1);
+  ui->room_timer = -1;
   ui->window = GTK_WIDGET(window);
   ui->composer = gh_content_page_get_composer(content);
   ui->view = GH_CONVERSATION_VIEW(view);
@@ -1051,6 +1132,8 @@ gh_send_ui_apply_remote_draft(GhWindow *window, const gchar *room_key, const gch
     return; /* not shown: the store already holds it for when it is */
   /* A programmatic update: no draft-changed, and the saved-draft memory
    * follows so a later edit back to this text is still saved. */
+  ui->draft_revision++;
+  ui->draft_unknown = FALSE;
   gh_composer_set_text(ui->composer, text);
   g_free(ui->draft_saved);
   ui->draft_saved = g_strdup(text);

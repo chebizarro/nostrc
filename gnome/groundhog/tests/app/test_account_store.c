@@ -3279,6 +3279,24 @@ listed_and_idle(gpointer data)
 #define HISTORY_UNREAD 80 /* then received: more than a page of each */
 #define PAGE           GH_STORE_CONVERSATIONS_PAGE_SIZE
 
+static int
+deny_owner_window_payload(void *data, int action, const char *table, const char *column,
+                          const char *db, const char *trigger)
+{
+  (void)data; (void)db; (void)trigger;
+  return action == SQLITE_READ && g_strcmp0(table, "messages") == 0 &&
+         g_strcmp0(column, "raw_json") == 0 ? SQLITE_DENY : SQLITE_OK;
+}
+
+static gboolean
+window_returned_to_latest(gpointer data)
+{
+  ListedWait *wait = data;
+  return !gh_conversation_view_get_loading_newer(wait->view) &&
+         !gh_conversation_get_has_newer(wait->room) &&
+         g_list_model_get_n_items(G_LIST_MODEL(wait->room)) == wait->listed;
+}
+
 /* W13b review B1 on the executable's wiring, over the same directories as a
  * new process would use: after a restart a room lists its newest page;
  * opening it reads only what is listed (the unloaded unread stay unread,
@@ -3366,6 +3384,14 @@ test_restart_pages_history(void)
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(room)), ==,
                    HISTORY_READ + HISTORY_UNREAD);
   g_assert_false(gh_conversation_get_has_older(room));
+  gh_conversation_window_trim(room, TRUE, GH_CONVERSATION_WINDOW_OPEN);
+  g_assert_true(gh_conversation_get_has_newer(room));
+  sqlite3 *db = gh_store_get_db(gh_account_store_get_store(f.store));
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_window_payload, NULL), ==, SQLITE_OK);
+  g_assert_true(gtk_widget_activate_action(GTK_WIDGET(view), "conversation.jump-to-latest", NULL));
+  ListedWait latest = { room, view, GH_CONVERSATION_WINDOW_OPEN };
+  gh_test_spin_until(window_returned_to_latest, &latest);
+  g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
   window_down(window);
   stack_down(&f);
 

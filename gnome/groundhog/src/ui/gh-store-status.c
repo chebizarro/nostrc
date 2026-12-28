@@ -108,6 +108,16 @@ try_load_older_worker(GhConversation *conversation, GCancellable *cancel,
     GH_CONVERSATION_WINDOW_PAGE, cancel, callback, callback_data);
 }
 
+static gboolean
+try_navigate_worker(GhConversation *conversation, gboolean latest, GCancellable *cancel,
+                    GAsyncReadyCallback callback, gpointer callback_data, gpointer data)
+{
+  g_autoptr(GhAccountStore) store = g_weak_ref_get(data);
+  GhStoreConversations *rooms = store ? gh_account_store_get_conversations(store) : NULL;
+  return rooms && gh_store_conversations_try_navigate_worker(rooms, conversation, latest,
+    GH_CONVERSATION_WINDOW_PAGE, cancel, callback, callback_data);
+}
+
 void
 gh_store_status_attach_history(GhWindow *window, GhAccountStore *store)
 {
@@ -121,6 +131,9 @@ gh_store_status_attach_history(GhWindow *window, GhAccountStore *store)
   gh_conversation_list_set_worker_history_source(window, try_load_older_worker, worker, weak_ref_free);
   GWeakRef *window_ref = g_new0(GWeakRef, 1);
   g_weak_ref_init(window_ref, store);
+  GWeakRef *navigation = g_new0(GWeakRef, 1);
+  g_weak_ref_init(navigation, store);
+  gh_conversation_list_set_worker_window_source(window, try_navigate_worker, navigation, weak_ref_free);
   gh_conversation_list_set_window_source(window, load_newer_page, reset_latest_page,
                                          window_ref, weak_ref_free);
 }

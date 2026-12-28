@@ -24,6 +24,7 @@
 #include "gh-test-active.h"
 
 #include <string.h>
+#include <sqlite3.h>
 
 #include "nostrc-test-gdk-frame.h"
 
@@ -1108,6 +1109,36 @@ assert_composer_text(GhComposer *composer, const gchar *expected)
   g_assert_cmpstr(text, ==, expected);
 }
 
+typedef struct {
+  GhComposer *composer;
+  const gchar *text;
+} ComposerTextWait;
+
+static gboolean
+composer_has_text(gpointer data)
+{
+  ComposerTextWait *wait = data;
+  g_autofree gchar *text = gh_composer_dup_text(wait->composer);
+  return g_strcmp0(text, wait->text) == 0;
+}
+
+static void
+wait_composer_text(GhComposer *composer, const gchar *text)
+{
+  ComposerTextWait wait = { composer, text };
+  gh_test_spin_until(composer_has_text, &wait);
+}
+
+static int
+deny_owner_draft_read(void *data, int action, const char *table, const char *column,
+                     const char *db, const char *trigger)
+{
+  (void)data; (void)db; (void)trigger;
+  return action == SQLITE_READ && g_strcmp0(table, "conversations") == 0 &&
+         (g_strcmp0(column, "draft") == 0 || g_strcmp0(column, "disappearing_s") == 0)
+    ? SQLITE_DENY : SQLITE_OK;
+}
+
 /* UX-7: a draft is saved 1 s after the last edit and on a switch, restored on
  * return, and survives a restart of the encrypted store. */
 static void
@@ -1156,7 +1187,7 @@ test_drafts(void)
   assert_composer_text(composer, "");
   stack_type(composer, "Carol draft");
   send_stack_select(&f.s, bob);
-  assert_composer_text(composer, "Draft for Bob (more)");
+  wait_composer_text(composer, "Draft for Bob (more)");
   g_autofree gchar *carol_draft = send_stack_draft(&f.s, carol_room);
   g_assert_cmpstr(carol_draft, ==, "Carol draft");
 
@@ -1168,10 +1199,15 @@ test_drafts(void)
   carol = gh_conversation_store_lookup(f.s.model, carol_room);
   g_assert_nonnull(bob);
   g_assert_nonnull(carol);
+  GhStore *store = gh_account_store_get_store(f.s.store);
+  g_assert_true(gh_store_has_worker(store));
+  sqlite3 *db = gh_store_get_db(store);
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_draft_read, NULL), ==, SQLITE_OK);
   send_stack_select(&f.s, carol);
-  assert_composer_text(composer, "Carol draft");
+  wait_composer_text(composer, "Carol draft");
   send_stack_select(&f.s, bob);
-  assert_composer_text(composer, "Draft for Bob (more)");
+  wait_composer_text(composer, "Draft for Bob (more)");
+  g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
   fixture_clear(&f);
 }
 

@@ -316,6 +316,13 @@ gh_expiry_get_retention_days(GhExpiry *self)
   return self->retention_days;
 }
 
+gint64
+gh_expiry_get_default_timer(GhExpiry *self)
+{
+  g_return_val_if_fail(GH_IS_EXPIRY(self), 0);
+  return self->default_timer;
+}
+
 void
 gh_expiry_set_default_timer(GhExpiry *self, gint64 seconds)
 {

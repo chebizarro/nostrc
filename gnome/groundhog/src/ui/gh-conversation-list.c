@@ -48,6 +48,11 @@ typedef struct {
   GhConversationListLoadOlder reset_latest;
   gpointer window_data;
   GDestroyNotify window_destroy;
+  GhConversationListTryWorkerNavigation navigate_worker;
+  gpointer navigate_worker_data;
+  GDestroyNotify navigate_worker_destroy;
+  GCancellable *navigate_cancel;
+  GCancellable *target_cancel;
   guint navigate_idle;
   GhConversation *navigating;
   GhConversationWindowNavigation navigation;
@@ -62,14 +67,23 @@ typedef struct {
 } GhConversationList;
 
 static void
+cancel_read(GCancellable **cancel)
+{
+  g_cancellable_cancel(*cancel);
+  g_clear_object(cancel);
+}
+
+static void
 list_free(gpointer data)
 {
   GhConversationList *list = data;
   if (list->pictures)
     gh_picture_cache_close(list->pictures);
-  if (list->load_cancel)
-    g_cancellable_cancel(list->load_cancel);
-  g_clear_object(&list->load_cancel);
+  cancel_read(&list->load_cancel);
+  cancel_read(&list->navigate_cancel);
+  cancel_read(&list->target_cancel);
+  if (list->navigate_worker_destroy)
+    list->navigate_worker_destroy(list->navigate_worker_data);
   if (list->load_older_worker_destroy)
     list->load_older_worker_destroy(list->load_older_worker_data);
   g_clear_handle_id(&list->load_idle, g_source_remove);
@@ -353,6 +367,17 @@ mark_read_if_seen(GhWindow *window, GhConversationList *list)
 }
 
 static void
+inactive_reset_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  (void)data;
+  g_autoptr(GError) error = NULL;
+  if (!g_task_propagate_boolean(G_TASK(result), &error) &&
+      !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    g_message("Groundhog could not reset an inactive conversation: %s", error->message);
+}
+
+static void
 on_selected(GhWindow *window)
 {
   GhConversationList *list = list_of(window);
@@ -360,9 +385,12 @@ on_selected(GhWindow *window)
   GhConversation *conversation = GH_IS_CONVERSATION(selected) ? selected : NULL;
   if (conversation == list->shown)
     return;
-  if (list->load_cancel)
-    g_cancellable_cancel(list->load_cancel);
-  g_clear_object(&list->load_cancel);
+  cancel_read(&list->load_cancel);
+  cancel_read(&list->navigate_cancel);
+  cancel_read(&list->target_cancel);
+  g_clear_handle_id(&list->target_idle, g_source_remove);
+  g_clear_object(&list->target_room);
+  g_clear_pointer(&list->target_id, g_free);
   g_autoptr(GhConversation) previous = list->shown ? g_object_ref(list->shown) : NULL;
   g_set_object(&list->shown, conversation);
   /* A message request opens in the Message Requests page (charter §7.9,
@@ -373,7 +401,9 @@ on_selected(GhWindow *window)
   gh_requests_view_set_request(list->requests_view, request ? conversation : NULL);
   /* Before marking it read: the unread count decides where the view opens. */
   gh_conversation_view_set_conversation(list->view, request ? NULL : conversation);
-  if (previous && gh_conversation_get_has_newer(previous) && list->reset_latest) {
+  if (previous && gh_conversation_get_has_newer(previous) &&
+      !(list->navigate_worker && list->navigate_worker(previous, TRUE, NULL,
+         inactive_reset_done, NULL, list->navigate_worker_data)) && list->reset_latest) {
     g_autoptr(GError) error = NULL;
     if (!list->reset_latest(previous, &error, list->window_data))
       g_message("Groundhog could not reset an inactive conversation: %s",
@@ -481,6 +511,51 @@ on_load_older(GhConversationView *view, GhConversation *conversation, gpointer d
     list->load_idle = g_idle_add(run_load_older, list);
 }
 
+typedef struct {
+  GWeakRef window;
+  GhConversationWindowNavigation navigation;
+  gchar *before;
+  gboolean check_advance;
+} WindowRead;
+
+static WindowRead *
+window_read_new(GhConversationList *list)
+{
+  WindowRead *read = g_new0(WindowRead, 1);
+  g_weak_ref_init(&read->window, list->window);
+  read->navigation = list->navigation;
+  return read;
+}
+
+static void
+window_read_free(WindowRead *read)
+{
+  g_weak_ref_clear(&read->window);
+  g_free(read->before);
+  g_free(read);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(WindowRead, window_read_free)
+
+static void
+worker_navigation_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  g_autoptr(WindowRead) read = data;
+  g_autoptr(GhWindow) window = g_weak_ref_get(&read->window);
+  g_autoptr(GError) error = NULL;
+  gboolean ok = g_task_propagate_boolean(G_TASK(result), &error);
+  GhConversationList *list = window ? list_of(window) : NULL;
+  if (!list || list->navigate_cancel != g_task_get_cancellable(G_TASK(result)))
+    return;
+  g_clear_object(&list->navigate_cancel);
+  if (!ok && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    g_message("Groundhog could not navigate the message window: %s", error->message);
+  gh_conversation_view_finish_window_navigation(list->view, read->navigation, ok);
+  if (ok)
+    mark_read_if_visible(window, list);
+}
+
 static gboolean
 run_window_navigation(gpointer data)
 {
@@ -490,6 +565,17 @@ run_window_navigation(gpointer data)
   if (!conversation || conversation != gh_conversation_view_get_conversation(list->view) ||
       !gh_conversation_view_get_loading_newer(list->view))
     return G_SOURCE_REMOVE;
+  if (list->navigate_worker) {
+    g_autoptr(WindowRead) read = window_read_new(list);
+    cancel_read(&list->navigate_cancel);
+    list->navigate_cancel = g_cancellable_new();
+    if (list->navigate_worker(conversation, list->navigation == GH_CONVERSATION_WINDOW_LATEST,
+         list->navigate_cancel, worker_navigation_done, read, list->navigate_worker_data)) {
+      g_steal_pointer(&read);
+      return G_SOURCE_REMOVE;
+    }
+    g_clear_object(&list->navigate_cancel);
+  }
   GhConversationListLoadOlder loader = list->navigation == GH_CONVERSATION_WINDOW_LATEST
     ? list->reset_latest : list->load_newer;
   g_autoptr(GError) error = NULL;
@@ -515,6 +601,67 @@ on_window_navigation(GhConversationView *view, GhConversation *conversation,
     list->navigate_idle = g_idle_add(run_window_navigation, list);
 }
 
+static gboolean run_load_target(gpointer data);
+
+static void
+finish_load_target(GhConversationList *list)
+{
+  g_clear_object(&list->target_room);
+  g_clear_pointer(&list->target_id, g_free);
+}
+
+static void
+worker_target_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  g_autoptr(WindowRead) read = data;
+  g_autoptr(GhWindow) window = g_weak_ref_get(&read->window);
+  g_autoptr(GError) error = NULL;
+  gboolean ok = g_task_propagate_boolean(G_TASK(result), &error);
+  GhConversationList *list = window ? list_of(window) : NULL;
+  if (!list || list->target_cancel != g_task_get_cancellable(G_TASK(result)))
+    return;
+  g_clear_object(&list->target_cancel);
+  if (!ok)
+    goto done;
+  if (read->check_advance) {
+    if (gh_conversation_view_scroll_to_message(list->view, list->target_id))
+      goto done;
+    g_autoptr(GhMessage) next = g_list_model_get_item(G_LIST_MODEL(list->target_room), 0);
+    if (!next || g_strcmp0(read->before, gh_message_get_rumor_id(next)) == 0)
+      goto done;
+  }
+  if (!list->target_idle)
+    list->target_idle = g_idle_add(run_load_target, list);
+  return;
+done:
+  if (!ok && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    g_message("Groundhog could not load a reply target: %s", error->message);
+  finish_load_target(list);
+}
+
+static gboolean
+try_worker_target(GhConversationList *list, GhConversation *conversation, gboolean reset,
+                  const gchar *before)
+{
+  if (reset ? !list->navigate_worker : !list->load_older_worker)
+    return FALSE;
+  g_autoptr(WindowRead) read = window_read_new(list);
+  read->check_advance = !reset;
+  read->before = g_strdup(before);
+  list->target_cancel = g_cancellable_new();
+  if (reset
+      ? list->navigate_worker(conversation, TRUE, list->target_cancel, worker_target_done, read,
+                              list->navigate_worker_data)
+      : list->load_older_worker(conversation, list->target_cancel, worker_target_done, read,
+                                list->load_older_worker_data)) {
+    g_steal_pointer(&read);
+    return TRUE;
+  }
+  g_clear_object(&list->target_cancel);
+  return FALSE;
+}
+
 static gboolean
 run_load_target(gpointer data)
 {
@@ -529,6 +676,8 @@ run_load_target(gpointer data)
     goto done;
   if (!list->target_started) {
     list->target_started = TRUE;
+    if (try_worker_target(list, conversation, TRUE, NULL))
+      return G_SOURCE_REMOVE;
     if (!list->reset_latest ||
         !list->reset_latest(conversation, &error, list->window_data))
       goto fail;
@@ -540,6 +689,8 @@ run_load_target(gpointer data)
   first = g_list_model_get_item(G_LIST_MODEL(conversation), 0);
   if (first)
     before = g_strdup(gh_message_get_rumor_id(first));
+  if (try_worker_target(list, conversation, FALSE, before))
+    return G_SOURCE_REMOVE;
   if (!list->load_older(conversation, &error, list->load_older_data))
     goto fail;
   if (gh_conversation_view_scroll_to_message(list->view, list->target_id))
@@ -553,8 +704,7 @@ fail:
   g_message("Groundhog could not load a reply target: %s",
             error ? error->message : "no message storage is available");
 done:
-  g_clear_object(&list->target_room);
-  g_clear_pointer(&list->target_id, g_free);
+  finish_load_target(list);
   return G_SOURCE_REMOVE;
 }
 
@@ -564,12 +714,27 @@ on_load_target(GhConversationView *view, GhConversation *conversation,
 {
   (void)view;
   GhConversationList *list = data;
+  cancel_read(&list->target_cancel);
   g_set_object(&list->target_room, conversation);
   g_free(list->target_id);
   list->target_id = g_strdup(rumor_id);
   list->target_started = FALSE;
   if (!list->target_idle)
     list->target_idle = g_idle_add(run_load_target, list);
+}
+
+void
+gh_conversation_list_set_worker_window_source(GhWindow *window,
+                                              GhConversationListTryWorkerNavigation navigate,
+                                              gpointer data, GDestroyNotify destroy)
+{
+  GhConversationList *list = list_of(window);
+  g_return_if_fail(list != NULL);
+  if (list->navigate_worker_destroy)
+    list->navigate_worker_destroy(list->navigate_worker_data);
+  list->navigate_worker = navigate;
+  list->navigate_worker_data = data;
+  list->navigate_worker_destroy = destroy;
 }
 
 void
