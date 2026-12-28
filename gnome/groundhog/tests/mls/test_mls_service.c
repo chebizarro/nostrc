@@ -265,7 +265,7 @@ mls_receive_worker_probe(sqlite3_context *ctx, int argc, sqlite3_value **argv)
 {
   (void)argc;
   (void)argv;
-  sqlite3_result_int(ctx, 1);
+  sqlite3_result_int(ctx, sqlite3_user_data(ctx) == NULL);
 }
 
 static gboolean
@@ -1042,6 +1042,7 @@ test_held_until_commit(void)
    * he never had (it ages out as junk after a few Commits). */
   gint base = (gint)gh_mls_group_get_unreadable(gb);
 
+  enable_mls_receive_probe(bob);
   set_online(bob, FALSE);
   OpWait renamed = { 0 };
   gh_mls_service_update_metadata_async(alice->service, ga, "Next", NULL, NULL, on_changed,
@@ -1412,6 +1413,8 @@ test_capacity_refusal_held_not_junk(void)
   GroupWait bob_epoch = { gb, (gint)gh_mls_group_get_epoch(ga) };
   spin_until(epoch_is, &bob_epoch, "Bob in Alice's epoch");
   wait_live(gb);
+
+  enable_mls_receive_probe(bob);
 
   /* Carol's flood from this epoch, then Alice's (privileged) rename, which
    * every one of them loses to. */
@@ -2277,6 +2280,9 @@ test_poll_restored_after_restart(void)
   GhMlsPoll *state = gh_mls_service_lookup_poll(
     alice->service, group_id, gh_message_get_rumor_id(poll));
   g_assert_nonnull(state);
+  /* Separate publishes can arrive in either order. A voter who has
+   * seen the poll has a committed definition before casting a vote. */
+  wait_message(bob, room, "What to drink?");
   const gchar *choices[] = { gh_mls_poll_get_option(state, 0)->id };
   g_autoptr(GhMessage) vote = gh_mls_service_cast_vote(
     alice->service, group, gh_message_get_rumor_id(poll), choices, 1, &error);
@@ -5785,7 +5791,7 @@ leave_failed(gpointer data)
  * G until Bob caught up). He keeps the Commit, applies it once the proposal
  * arrives, and publishes no competing Commit of his own. */
 static void
-test_commit_before_proposal(void)
+test_commit_before_proposal(gconstpointer data)
 {
   World w;
   world_up(&w, TRIO, G_N_ELEMENTS(TRIO));
@@ -5802,6 +5808,19 @@ test_commit_before_proposal(void)
   change(alice, &promoted);
   spin_until(is_admin, gb, "Bob becoming an admin");
   wait_epoch(gc, (gint)gh_mls_group_get_epoch(ga));
+
+  if (GPOINTER_TO_INT(data)) {
+    enable_mls_receive_probe(bob);
+    /* Observe the first actual proposal insert. Both connections need
+     * the function at statement-prepare time, even for unrelated labels. */
+    g_assert_cmpint(sqlite3_create_function(gh_store_get_db(bob->store),
+      "test_mls_receive_on_worker", 0, SQLITE_UTF8 | SQLITE_INNOCUOUS, bob,
+      mls_receive_worker_probe, NULL, NULL), ==, SQLITE_OK);
+    g_assert_true(gh_store_exec(bob->store, "CREATE TABLE test_proposal_writer (worker INTEGER);"
+      "CREATE TRIGGER worker_proposal AFTER INSERT ON mls_kv "
+      "WHEN NEW.label='mls_group_proposal_slot' "
+      "BEGIN INSERT INTO test_proposal_writer VALUES(test_mls_receive_on_worker()); END", NULL));
+  }
 
   set_online(bob, FALSE);
   StoredAtLeast on_g = { &w.g, w.g.stored->len + 1 };
@@ -5830,6 +5849,15 @@ test_commit_before_proposal(void)
   wait_members(gb, 2);
   g_assert_cmpuint(gh_mls_group_get_epoch(gb), ==, gh_mls_group_get_epoch(ga));
   g_assert_cmpuint(gh_mls_group_get_unreadable(gb), ==, held - 1);   /* the Commit applied */
+  if (GPOINTER_TO_INT(data)) {
+    sqlite3_stmt *stmt = NULL;
+    g_assert_cmpint(sqlite3_prepare_v2(gh_store_get_db(bob->store),
+      "SELECT worker FROM test_proposal_writer ORDER BY rowid LIMIT 1",
+      -1, &stmt, NULL), ==, SQLITE_OK);
+    g_assert_cmpint(sqlite3_step(stmt), ==, SQLITE_ROW);
+    g_assert_cmpint(sqlite3_column_int(stmt, 0), ==, 1);
+    sqlite3_finalize(stmt);
+  }
   /* Past Bob's longest jitter: still no Commit of his. */
   gint64 until = g_get_monotonic_time() +
                  (GH_MLS_SERVICE_DEPARTURE_JITTER_MIN_MS + 4 * GH_MLS_SERVICE_DEPARTURE_JITTER_PER_MEMBER_MS +
@@ -6160,7 +6188,10 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/mls-service/group-lifecycle-legacy", test_group_lifecycle_legacy);
   g_test_add_func("/groundhog/mls-service/member-leaves", test_member_leaves);
   g_test_add_func("/groundhog/mls-service/member-leaves-legacy", test_member_leaves_legacy);
-  g_test_add_func("/groundhog/mls-service/commit-before-proposal", test_commit_before_proposal);
+  g_test_add_data_func("/groundhog/mls-service/commit-before-proposal", NULL,
+                       test_commit_before_proposal);
+  g_test_add_data_func("/groundhog/mls-service/commit-before-proposal-worker", GINT_TO_POINTER(TRUE),
+                       test_commit_before_proposal);
   g_test_add_func("/groundhog/mls-service/leave-failed", test_leave_failed);
   g_test_add_func("/groundhog/mls-service/restart-mid-commit", test_restart_mid_commit);
   g_test_add_func("/groundhog/mls-service/account-switch", test_account_switch);

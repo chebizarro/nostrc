@@ -3030,6 +3030,28 @@ parse_group_reaction(NostrEvent *inner, const gchar *sender, const gchar *room)
                          nostr_event_get_created_at(inner), room);
 }
 
+static EventOutcome
+project_held_event(GhMlsGroup *group, const gchar *envelope_id, const gchar *event_json,
+                   gint64 created_at, gboolean stored, Held *retry, gboolean awaits_proposal)
+{
+  /* Before the account joined, nothing can be of a later epoch: it is of
+   * one the account never had (the Add Commit that admitted it, say), and
+   * is not kept (review N4). One in the join's own second may be either
+   * (the Add Commit, or a later epoch's in a fast group): it is kept, but
+   * never holds the cursor back (save_cursor()). */
+  if (group->floor > 0 && created_at < group->floor)
+    return EVENT_OTHER;
+  /* Aged out before: held again, silently (remember_junk()). */
+  gboolean aged = envelope_id && g_hash_table_contains(group->junk_ids, envelope_id);
+  if (!retry)
+    hold_event(group, envelope_id, event_json, created_at,
+               !aged && !(stored && group->floor > 0 && created_at <= group->floor),
+               awaits_proposal);
+  else if (awaits_proposal)
+    retry->awaits_proposal = TRUE;
+  return EVENT_HELD;
+}
+
 /* One kind-445 envelope from a group relay: libmarmot's relay path (id and
  * signature first) and, for a chat message, its admission, in one
  * transaction. @retry: the held record when this is a retry (it is not held
@@ -3314,24 +3336,9 @@ process_event(GhMlsGroup *group, const gchar *event_json, const gchar *url, gboo
       group_refresh(group);   /* final: the subscription closes */
     return EVENT_OTHER;
   }
-  if (held) {
-    /* Before the account joined, nothing can be of a later epoch: it is of
-     * one the account never had (the Add Commit that admitted it, say), and
-     * is not kept (review N4). One in the join's own second may be either
-     * (the Add Commit, or a later epoch's in a fast group): it is kept, but
-     * never holds the cursor back (save_cursor()). */
-    if (group->floor > 0 && created_at < group->floor)
-      return EVENT_OTHER;
-    /* Aged out before: held again, silently (remember_junk()). */
-    gboolean aged = envelope_id && g_hash_table_contains(group->junk_ids, envelope_id);
-    if (!retry)
-      hold_event(group, envelope_id, event_json, created_at,
-                 !aged && !(stored && group->floor > 0 && created_at <= group->floor),
-                 awaits_proposal);
-    else if (awaits_proposal)
-      retry->awaits_proposal = TRUE;
-    return EVENT_HELD;
-  }
+  if (held)
+    return project_held_event(group, envelope_id, event_json, created_at, stored, retry,
+                              awaits_proposal);
   if (!accepted)
     return EVENT_OTHER;   /* rejected, duplicate, own echo: no clock of ours */
   /* Only what libmarmot accepted and the store kept moves the cursor, and
@@ -3783,6 +3790,9 @@ typedef struct {
   gboolean persisted;
   gboolean try_commit;
   gboolean committed_epoch;
+  gboolean proposal;
+  gboolean deferred, waits_for_proposal;
+  gchar *proposal_leaver;
   MarmotMessageResult commit;
   gboolean activity_changed;
   gint64 activity_expiry;
@@ -3827,6 +3837,7 @@ mls_live_read_free(gpointer data)
   g_clear_pointer(&read->deleted_messages, g_ptr_array_unref);
   g_strfreev(read->deletion_targets);
   g_free(read->deletion_sender);
+  g_free(read->proposal_leaver);
   g_free(read->room_id);
   g_free(read);
 }
@@ -3990,6 +4001,15 @@ write_live_mls_message(GhStore *store, gpointer data, GError **error)
           ok = write_application_edit(store, read, result.app_msg.inner_event_json,
                                       result.app_msg.sender_pubkey_hex, error);
         }
+      } else if (rc == MARMOT_OK && result.type == MARMOT_RESULT_PROPOSAL &&
+                 !result.convergence.branch_recovered) {
+        read->proposal = read->persisted = TRUE;
+        if (result.proposal.leave)
+          read->proposal_leaver = g_strdup(result.proposal.sender_pubkey_hex);
+        /* A proposal's processed receipt is best-effort in libmarmot;
+         * don't publish if its storage reported a write failure. */
+        cause = gh_store_marmot_take_error(storage);
+        ok = !cause && !g_cancellable_set_error_if_cancelled(a->cancellable, error);
       } else if (incoming_commit && rc == MARMOT_OK && worker_can_apply_commit(read, &result)) {
         read->committed_epoch = read->persisted = TRUE;
         read->commit = result;
@@ -3997,6 +4017,14 @@ write_live_mls_message(GhStore *store, gpointer data, GError **error)
         ok = gh_mls_commit_store_departures(store, engine, storage, read->id,
                                             &read->commit, read->created_at, error) &&
              !g_cancellable_set_error_if_cancelled(a->cancellable, error);
+      }
+      if (!cause && (rc == MARMOT_ERR_NIP44 || rc == MARMOT_ERR_RESOURCE_REFUSED ||
+                     rc == MARMOT_ERR_PROPOSAL_UNKNOWN)) {
+        /* Keep libmarmot's deliberate outcomes, but don't advance the
+         * cursor over an event waiting for keys, capacity or a proposal. */
+        read->persisted = read->deferred = TRUE;
+        read->waits_for_proposal = rc == MARMOT_ERR_PROPOSAL_UNKNOWN;
+        ok = !g_cancellable_set_error_if_cancelled(a->cancellable, error);
       }
       marmot_message_result_free(&result);
       if (read->persisted && ok)
@@ -4060,16 +4088,22 @@ project_worker_epoch(MlsLiveRead *read)
 }
 
 static gboolean
+worker_receive_is_processed(GhMlsService *self, MlsLiveRead *read)
+{
+  guint8 wrapper[32];
+  bool processed = false;
+  return read->admission->wrap_id && strlen(read->admission->wrap_id) == 64 &&
+    nostr_hex2bin(wrapper, read->admission->wrap_id, sizeof wrapper) &&
+    self->storage->is_message_processed(self->storage->ctx, wrapper, &processed) == MARMOT_OK &&
+    processed;
+}
+
+static gboolean
 worker_commit_is_durable(GhMlsService *self, MlsLiveRead *read)
 {
   /* A policy revision can fence the completion after its SQL transaction
    * committed. A replay then sees a duplicate, not another epoch change. */
-  guint8 wrapper[32];
-  bool processed = false;
-  if (!read->admission->wrap_id || strlen(read->admission->wrap_id) != 64 ||
-      !nostr_hex2bin(wrapper, read->admission->wrap_id, sizeof wrapper) ||
-      self->storage->is_message_processed(self->storage->ctx, wrapper, &processed) != MARMOT_OK ||
-      !processed)
+  if (!worker_receive_is_processed(self, read))
     return FALSE;
   MarmotGroup *durable = NULL;
   gboolean matches = self->storage->find_group_by_mls_id(self->storage->ctx, &read->group->gid,
@@ -4077,6 +4111,19 @@ worker_commit_is_durable(GhMlsService *self, MlsLiveRead *read)
     durable && durable->epoch == read->commit.commit.updated_group->epoch;
   marmot_group_free(durable);
   return matches;
+}
+
+static void
+project_worker_proposal(MlsLiveRead *read, GhMlsService *self)
+{
+  GhMlsGroup *group = read->group;
+  if (!group->active || group->leaving || group->order_revision != read->order_revision)
+    return;
+  if (read->proposal_leaver)
+    g_hash_table_add(group->leavers, g_strdup(read->proposal_leaver));
+  record_worker_receive(read, self);
+  retry_held(group);
+  departures_schedule(group);
 }
 
 static void
@@ -4096,6 +4143,23 @@ live_mls_read_done(gpointer data, const GError *error)
     if (read->committed_epoch) {
       record_worker_receive(read, self);
       project_worker_epoch(read);
+    } else if (read->deferred) {
+      Held *retry = read->backfill ? read->backfill->retry : read->held;
+      if (same_subscription && !group->live_overflow) {
+        held_outcome = project_held_event(group, a->wrap_id, read->json, read->created_at,
+          read->backfill && read->backfill->stored, retry, read->waits_for_proposal);
+        if (read->backfill && held_outcome == EVENT_HELD)
+          backfill_return_held(group, read->backfill);
+      } else if (retry) {
+        /* A replacement subscription may not include the relay that
+         * supplied this retry. Do not lose the original held record. */
+        if (read->backfill)
+          backfill_return_held(group, read->backfill);
+        else
+          held_pass_requeue(group, g_steal_pointer(&read->held));
+      }
+    } else if (read->proposal) {
+      project_worker_proposal(read, self);
     } else if (a->message) {
       g_autoptr(GError) validation = NULL;
       if (!a->commit.hidden && read->changes != gh_store_get_change_count(self->store))
@@ -4136,6 +4200,8 @@ live_mls_read_done(gpointer data, const GError *error)
       replay = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
       if (replay && read->committed_epoch && worker_commit_is_durable(self, read))
         project_worker_epoch(read);
+      if (replay && read->proposal && worker_receive_is_processed(self, read))
+        project_worker_proposal(read, self);
       if (!replay)
         g_message("Groundhog could not store an encrypted group message: %s", error->message);
       group->live_overflow = TRUE; /* don't advance the ratchet past this failed receive */
