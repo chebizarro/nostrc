@@ -1440,8 +1440,6 @@ test_remote_memory_only_refused(void)
 static gboolean
 store_seen(Fixture *f, GhStoreSeenNs ns, const gchar *id)
 {
-  g_auto(GhStoreGtkAllowance) inspect = gh_store_gtk_allow(gh_account_store_get_store(f->store),
-    GH_STORE_GTK_CONVERSATION_READS);
   gboolean has = FALSE;
   g_autoptr(GError) error = NULL;
   g_assert_true(gh_store_seen_contains(gh_account_store_get_store(f->store), ns, id, &has,
@@ -1569,13 +1567,33 @@ inbox_checkpoint_committed(gpointer data)
   return checkpoint > 0 && gh_account_store_notifier_last_seen(f->store, hex[2]) == checkpoint;
 }
 
-static gint64
-inspect_inbox_checkpoint(GhStore *store)
+typedef struct {
+  Fixture *fixture;
+  const gchar *wrap_id;
+  gint64 checkpoint;
+  gboolean seen;
+} InboxObservation;
+
+static gpointer
+read_inbox_observation(gpointer data)
 {
-  g_auto(GhStoreGtkAllowance) inspect = gh_store_gtk_allow(store, GH_STORE_GTK_CONVERSATION_READS);
-  gint64 persisted = -1;
-  g_assert_true(gh_store_get_cursor(store, GH_ACCOUNT_STORE_INBOX_CURSOR, "", &persisted, NULL));
-  return persisted;
+  InboxObservation *observation = data;
+  GhStore *store = gh_account_store_get_store(observation->fixture->store);
+  g_assert_true(gh_store_get_cursor(store, GH_ACCOUNT_STORE_INBOX_CURSOR, "",
+                                   &observation->checkpoint, NULL));
+  observation->seen = store_seen(observation->fixture, GH_STORE_SEEN_WRAP, observation->wrap_id);
+  return NULL;
+}
+
+static InboxObservation
+inspect_inbox(Fixture *fixture, const gchar *wrap_id)
+{
+  InboxObservation observation = { .fixture = fixture, .wrap_id = wrap_id, .checkpoint = -1 };
+  /* The SQLite owner handle is idle for this fixture observation. The store
+   * worker uses a separate handle and may be parked at the admission barrier. */
+  GThread *observer = g_thread_new("inbox-observer", read_inbox_observation, &observation);
+  g_thread_join(observer);
+  return observation;
 }
 
 enum { INBOX_COMMIT, INBOX_FAIL_WRITE, INBOX_REBIND_MODEL };
@@ -1596,8 +1614,8 @@ test_inbox_worker_checkpoint(gconstpointer data)
   if (fail_write)
     g_assert_true(gh_store_exec(store, "CREATE TRIGGER fail_inbox_insert BEFORE INSERT ON messages "
       "BEGIN SELECT RAISE(ABORT, 'test admission failure'); END", NULL));
-  /* The inbox itself gets no legacy allowance. The reads below are only
-   * explicit fixture observations outside the relay and completion paths. */
+  /* Guard the entire main-context admission path. Fixture assertions read
+   * the committed state on their observer thread, not on this context. */
   gh_store_debug_guard_gtk_thread(store);
   AdmissionBarrier barrier = { .owner = g_thread_self() };
   g_mutex_init(&barrier.mutex);
@@ -1622,9 +1640,10 @@ test_inbox_worker_checkpoint(gconstpointer data)
   gh_test_signer_release_all(&f.signer);
   gh_test_spin_until(inbox_waiting_for_commit, &f);
   g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox), ==, 0);
-  g_assert_cmpint(inspect_inbox_checkpoint(store), ==, 0);
+  InboxObservation observed = inspect_inbox(&f, wrap_id);
+  g_assert_cmpint(observed.checkpoint, ==, 0);
   g_assert_false(gh_conversation_store_has_message(f.model, rumor_id));
-  g_assert_false(store_seen(&f, GH_STORE_SEEN_WRAP, wrap_id));
+  g_assert_false(observed.seen);
   if (rebind)
     gh_conversation_store_set_account(f.model, hex[1], NULL, NULL, NULL);
   g_mutex_lock(&barrier.mutex);
@@ -1637,9 +1656,10 @@ test_inbox_worker_checkpoint(gconstpointer data)
   g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox) > 0, ==, !fail_write && !rebind);
   if (!fail_write && !rebind)
     gh_test_spin_until(inbox_checkpoint_committed, &f);
-  g_assert_cmpint(inspect_inbox_checkpoint(store), ==, gh_dm_inbox_get_checkpoint(f.inbox));
+  observed = inspect_inbox(&f, wrap_id);
+  g_assert_cmpint(observed.checkpoint, ==, gh_dm_inbox_get_checkpoint(f.inbox));
   g_assert_cmpint(gh_conversation_store_has_message(f.model, rumor_id), ==, !fail_write && !rebind);
-  g_assert_cmpint(store_seen(&f, GH_STORE_SEEN_WRAP, wrap_id), ==, !fail_write);
+  g_assert_cmpint(observed.seen, ==, !fail_write);
   g_cond_clear(&barrier.cond);
   g_mutex_clear(&barrier.mutex);
   fixture_down(&f);

@@ -116,7 +116,6 @@ static GPrivate gtk_allowed_store = G_PRIVATE_INIT(NULL);
 static const gchar *const gtk_phase_name[] = {
   [GH_STORE_GTK_ACCOUNT_LIFECYCLE] = "account-lifecycle",
   [GH_STORE_GTK_HISTORY_PAGING] = "history-admission/paging",
-  [GH_STORE_GTK_CONVERSATION_READS] = "conversation-open/scroll-reads",
 };
 
 static gboolean
