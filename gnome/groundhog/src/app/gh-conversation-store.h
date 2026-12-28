@@ -10,6 +10,17 @@ G_BEGIN_DECLS
 typedef struct _GhConversationStore GhConversationStore;
 typedef struct _GhConversationAdmission GhConversationAdmission;
 
+typedef struct {
+  gpointer (*capture)(gpointer backend, GhConversationStore *model);
+  gboolean (*read)(GhStore *connection, gpointer snapshot, GError **error);
+  void (*project)(GhConversationStore *model, gpointer snapshot, guint64 binding,
+                  GCancellable *cancel);
+  GDestroyNotify destroy;
+  gboolean (*validate)(gpointer snapshot); /* optional owner-input freshness check */
+} GhConversationReloadOps;
+
+typedef void (*GhConversationReloadDone)(const GError *error, gpointer data);
+
 typedef enum {
   GH_CONVERSATION_ADD_REJECTED,  /* another account's message, or no account */
   GH_CONVERSATION_ADD_NEW,       /* committed and inserted into its room */
@@ -103,6 +114,7 @@ typedef struct {
    * An account-bound, unloaded policy fails admission before any seen mutation. */
   GhMessagePolicy *policy;
   gboolean (*reload)(gpointer data, GhConversationStore *model, GError **error);
+  const GhConversationReloadOps *reload_worker;
   const GhAgentActivityStorage *activity;
   /* Takes admission when TRUE; FALSE keeps the synchronous fallback. */
   gboolean (*submit_admission)(gpointer data, GhConversationAdmission *admission);
@@ -147,6 +159,12 @@ gboolean gh_conversation_store_is_restoring_visibility(GhConversationStore *self
 /* Policy coordinator only; reload never emits message-added or replays alerts. */
 void gh_conversation_store_set_visibility_updating(GhConversationStore *self, gboolean updating);
 gboolean gh_conversation_store_refresh_visibility(GhConversationStore *self, GError **error);
+#if GROUNDHOG_HAVE_MESSAGE_POLICY
+void gh_conversation_store_reload_visibility(GhConversationStore *, GhStore *, GCancellable *,
+                                              GhConversationReloadDone, gpointer, GDestroyNotify);
+#endif
+gboolean gh_conversation_store_reload_is_current(GhConversationStore *, guint64 binding,
+                                                GCancellable *);
 gboolean gh_conversation_store_is_explicitly_opened(GhConversationStore *self, const gchar *room_id);
 
 /* The single admission call, for inbound messages (with the verified wrap id

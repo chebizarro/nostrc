@@ -6,6 +6,7 @@
 #include "gh-store-reactions.h"
 #include "gh-reaction-store.h"
 #include <jansson.h>
+#include <glib/gstdio.h>
 #include <sqlite3.h>
 #include <stdlib.h>
 #include <nostr-event.h>
@@ -23,14 +24,25 @@ typedef struct {
   GhStoreNip29 *nip29;
   GhStoreMls *mls;
   GhMessagePolicy *policy;
+  gchar *root;
+  GBytes *key;
 } Fixture;
 
 static void
 setup(Fixture *f, gconstpointer unused)
 {
-  (void)unused;
   GError *error = NULL;
-  f->store = gh_store_open_ephemeral(ALICE, NULL, &error);
+  if (unused) {
+    f->root = g_dir_make_tmp("groundhog-visibility-XXXXXX", &error);
+    g_assert_no_error(error);
+    static const guint8 raw[GH_STORE_KEY_SIZE] = { 73 };
+    f->key = g_bytes_new_static(raw, sizeof raw);
+    GhStoreConfig config = { .data_dir = f->root, .account_pubkey = ALICE };
+    f->store = gh_store_open_with_key(&config, f->key, "0b8f3c2e-5d1a-4e6f-9a7b-2c3d4e5f6a7b",
+                                     GH_STORE_OPEN_CREATE, &error);
+  } else {
+    f->store = gh_store_open_ephemeral(ALICE, NULL, &error);
+  }
   g_assert_no_error(error);
   g_assert_nonnull(f->store);
   f->model = gh_conversation_store_new();
@@ -45,6 +57,23 @@ setup(Fixture *f, gconstpointer unused)
   g_assert_true(gh_message_policy_is_loaded(f->policy));
 }
 static void
+remove_tree(const gchar *path)
+{
+  g_autoptr(GDir) dir = g_dir_open(path, 0, NULL);
+  if (!dir) {
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    return;
+  }
+  const gchar *name;
+  while ((name = g_dir_read_name(dir))) {
+    g_autofree gchar *child = g_build_filename(path, name, NULL);
+    remove_tree(child);
+  }
+  g_clear_pointer(&dir, g_dir_close);
+  g_assert_cmpint(g_rmdir(path), ==, 0);
+}
+
+static void
 teardown(Fixture *f, gconstpointer unused)
 {
   (void)unused;
@@ -57,6 +86,11 @@ teardown(Fixture *f, gconstpointer unused)
   g_object_unref(f->mls);
   g_object_unref(f->model);
   gh_store_close(f->store);
+  if (f->root) {
+    remove_tree(f->root);
+    g_free(f->root);
+    g_bytes_unref(f->key);
+  }
   while (g_main_context_iteration(NULL, FALSE))
     ;
 }
@@ -632,6 +666,104 @@ test_captured_classifier(Fixture *f, gconstpointer unused)
   g_thread_join(g_thread_new("policy-classifier", classify_captured, &call));
 }
 
+static int
+deny_owner_history(void *data, int action, const char *table, const char *column,
+                   const char *db, const char *trigger)
+{
+  (void)db; (void)trigger;
+  if (action == SQLITE_READ && !g_strcmp0(table, "messages") && !g_strcmp0(column, "raw_json")) {
+    ++*(guint *)data;
+    return SQLITE_DENY;
+  }
+  return SQLITE_OK;
+}
+
+typedef struct {
+  GhConversationStore *model;
+  gchar *ids[3];
+  guint expected, projected;
+} VisibilityCheck;
+
+static void
+all_backends_projected(GhMessagePolicy *policy_now, gpointer data)
+{
+  VisibilityCheck *check = data;
+  g_assert_false(gh_message_policy_is_updating(policy_now));
+  g_assert_false(gh_conversation_store_get_visibility_updating(check->model));
+  for (guint i = 0; i < G_N_ELEMENTS(check->ids); i++)
+    g_assert_cmpint(gh_conversation_store_has_message(check->model, check->ids[i]), ==,
+                    check->expected);
+  check->projected++;
+}
+
+static gboolean
+make_mls_reload_fail(GhStore *store, gpointer data, GError **error)
+{
+  (void)data;
+  return gh_store_exec(store, "CREATE TEMP VIEW mls_departures AS SELECT * FROM nonexistent", error);
+}
+
+static void
+visibility_fixture_ready(gpointer data, const GError *error)
+{
+  g_assert_no_error(error);
+  *(gboolean *)data = TRUE;
+}
+
+static void
+test_visibility_worker(Fixture *f, gconstpointer variant)
+{
+  gboolean failed_backend = GPOINTER_TO_INT(variant) == 2;
+  VisibilityCheck check = { .model = f->model };
+  g_autoptr(GError) error = NULL;
+  for (guint i = 0; i < G_N_ELEMENTS(check.ids); i++) {
+    g_autoptr(GhMessage) item = message(i + 1, "retained payload", 1000 + i, NULL);
+    g_assert_cmpint(gh_conversation_store_admit(f->model, item, WRAP, &error), ==,
+                    GH_CONVERSATION_ADD_NEW);
+    check.ids[i] = g_strdup(gh_message_get_rumor_id(item));
+  }
+  g_assert_true(gh_store_enable_worker(f->store, f->key, &error));
+  g_assert_no_error(error);
+  sqlite3 *db = gh_store_get_db(f->store);
+  guint owner_reads = 0;
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_history, &owner_reads), ==, SQLITE_OK);
+  g_signal_connect(f->policy, "projected", G_CALLBACK(all_backends_projected), &check);
+  policy(f, "p", BOB, FALSE);
+  g_assert_true(gh_message_policy_is_updating(f->policy));
+  g_assert_cmpuint(check.projected, ==, 0);
+  drain_projection(f);
+  g_assert_cmpuint(check.projected, ==, 1);
+
+  if (failed_backend) {
+    gboolean ready = FALSE;
+    gh_store_submit_read(f->store, make_mls_reload_fail, visibility_fixture_ready, &ready, NULL);
+    while (!ready)
+      g_main_context_iteration(NULL, TRUE);
+  }
+  check.expected = 1;
+  policy(f, NULL, NULL, FALSE);
+  g_assert_true(gh_conversation_store_get_visibility_updating(f->model));
+  for (guint i = 0; i < G_N_ELEMENTS(check.ids); i++)
+    g_assert_false(gh_conversation_store_has_message(f->model, check.ids[i]));
+  g_assert_cmpuint(check.projected, ==, 1);
+  if (failed_backend) {
+    while (!gh_message_policy_get_error(f->policy))
+      g_main_context_iteration(NULL, TRUE);
+    g_assert_true(gh_conversation_store_get_visibility_updating(f->model));
+    g_assert_cmpuint(check.projected, ==, 1);
+    for (guint i = 0; i < G_N_ELEMENTS(check.ids); i++)
+      g_assert_false(gh_conversation_store_has_message(f->model, check.ids[i]));
+  } else {
+    drain_projection(f);
+    g_assert_cmpuint(check.projected, ==, 2);
+  }
+  g_assert_cmpuint(owner_reads, ==, 0);
+  g_signal_handlers_disconnect_by_data(f->policy, &check);
+  g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
+  for (guint i = 0; i < G_N_ELEMENTS(check.ids); i++)
+    g_free(check.ids[i]);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -658,6 +790,10 @@ main(int argc, char **argv)
              test_indexed_author_cache, teardown);
   g_test_add("/groundhog/message-policy/captured-classifier", Fixture, NULL, setup,
              test_captured_classifier, teardown);
+  g_test_add("/groundhog/message-policy/visibility-worker", Fixture, GINT_TO_POINTER(1), setup,
+             test_visibility_worker, teardown);
+  g_test_add("/groundhog/message-policy/visibility-worker-failed-backend", Fixture,
+             GINT_TO_POINTER(2), setup, test_visibility_worker, teardown);
   g_test_add_func("/groundhog/message-policy/unloaded", test_unloaded);
   return g_test_run();
 }

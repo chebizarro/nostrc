@@ -1,5 +1,8 @@
 #include "gh-conversation-store.h"
 #include "gh-conversation-private.h"
+#if GROUNDHOG_HAVE_MESSAGE_POLICY
+#include "gh-store.h"
+#endif
 
 #include <string.h>
 
@@ -1249,6 +1252,140 @@ gh_conversation_store_refresh_visibility(GhConversationStore *self, GError **err
   g_signal_emit(self, signals[SIGNAL_VISIBILITY_CHANGED], 0);
   return TRUE;
 }
+
+gboolean
+gh_conversation_store_reload_is_current(GhConversationStore *self, guint64 binding,
+                                        GCancellable *cancel)
+{
+  return self->binding_generation == binding && !g_cancellable_is_cancelled(cancel);
+}
+
+#if GROUNDHOG_HAVE_MESSAGE_POLICY
+typedef struct {
+  const GhConversationReloadOps *ops;
+  gpointer snapshot;
+} ReloadSlot;
+
+typedef struct {
+  GhConversationStore *model;
+  GhStore *store;
+  GCancellable *cancel;
+  guint64 binding;
+  gint64 owner_changes;
+  ReloadSlot slots[N_GROUP_BACKENDS + 1];
+  GhConversationReloadDone done;
+  gpointer data;
+  GDestroyNotify destroy;
+} VisibilityReload;
+
+static void
+visibility_reload_free(gpointer data)
+{
+  VisibilityReload *reload = data;
+  for (guint i = 0; i < G_N_ELEMENTS(reload->slots); i++)
+    if (reload->slots[i].ops)
+      reload->slots[i].ops->destroy(reload->slots[i].snapshot);
+  g_clear_object(&reload->cancel);
+  g_object_unref(reload->model);
+  if (reload->destroy)
+    reload->destroy(reload->data);
+  g_free(reload);
+}
+
+static gboolean
+read_visibility_reload(GhStore *connection, gpointer data, GError **error)
+{
+  VisibilityReload *reload = data;
+  for (guint i = 0; i < G_N_ELEMENTS(reload->slots); i++) {
+    if (g_cancellable_set_error_if_cancelled(reload->cancel, error))
+      return FALSE;
+    ReloadSlot *slot = &reload->slots[i];
+    if (slot->ops && !slot->ops->read(connection, slot->snapshot, error))
+      return FALSE;
+  }
+  return !g_cancellable_set_error_if_cancelled(reload->cancel, error);
+}
+
+static void
+visibility_reload_done(gpointer data, const GError *error)
+{
+  VisibilityReload *reload = data;
+  GhConversationStore *self = reload->model;
+  g_autoptr(GError) local = NULL;
+  if (!error && gh_conversation_store_reload_is_current(self, reload->binding, reload->cancel)) {
+    gboolean unchanged = reload->owner_changes == gh_store_get_change_count(reload->store);
+    for (guint i = 0; unchanged && i < G_N_ELEMENTS(reload->slots); i++) {
+      ReloadSlot *slot = &reload->slots[i];
+      if (slot->ops && slot->ops->validate)
+        unchanged = slot->ops->validate(slot->snapshot);
+    }
+    if (!unchanged) {
+      gh_conversation_store_reload_visibility(self, reload->store, reload->cancel,
+        reload->done, reload->data, reload->destroy);
+      reload->destroy = NULL; /* the replacement job owns the callback data */
+      return;
+    }
+    self->restoring_visibility = TRUE;
+    for (guint i = 0; i < G_N_ELEMENTS(reload->slots); i++) {
+      ReloadSlot *slot = &reload->slots[i];
+      if (slot->ops)
+        slot->ops->project(self, slot->snapshot, reload->binding, reload->cancel);
+      if (!gh_conversation_store_reload_is_current(self, reload->binding, reload->cancel))
+        break;
+    }
+    self->restoring_visibility = FALSE;
+    if (gh_conversation_store_reload_is_current(self, reload->binding, reload->cancel))
+      g_signal_emit(self, signals[SIGNAL_VISIBILITY_CHANGED], 0);
+  }
+  if (!error && !gh_conversation_store_reload_is_current(self, reload->binding, reload->cancel)) {
+    g_set_error_literal(&local, G_IO_ERROR, G_IO_ERROR_CANCELLED, "History binding changed");
+    error = local;
+  }
+  reload->done(error, reload->data);
+}
+
+void
+gh_conversation_store_reload_visibility(GhConversationStore *self, GhStore *store,
+                                        GCancellable *cancel, GhConversationReloadDone done,
+                                        gpointer data, GDestroyNotify destroy)
+{
+  VisibilityReload *reload = g_new0(VisibilityReload, 1);
+  reload->model = g_object_ref(self);
+  reload->store = store;
+  reload->cancel = cancel ? g_object_ref(cancel) : NULL;
+  reload->binding = self->binding_generation;
+  reload->owner_changes = gh_store_get_change_count(store);
+  reload->done = done;
+  reload->data = data;
+  reload->destroy = destroy;
+  const GhConversationBackend backends[] = {
+    GH_CONVERSATION_BACKEND_NIP17, GH_CONVERSATION_BACKEND_NIP29, GH_CONVERSATION_BACKEND_MLS,
+  };
+  G_STATIC_ASSERT(G_N_ELEMENTS(backends) == G_N_ELEMENTS(reload->slots));
+  for (guint i = 0; i < G_N_ELEMENTS(backends); i++) {
+    gpointer backend = NULL;
+    const GhConversationDelegate *delegate = delegate_for(self, backends[i], &backend);
+    if (!delegate)
+      continue;
+    const GhConversationReloadOps *ops = delegate->reload_worker;
+    if (!ops && delegate->reload) {
+      g_autoptr(GError) error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+        "A backend cannot reload history on the store worker");
+      done(error, data);
+      visibility_reload_free(reload);
+      return;
+    }
+    if (ops) {
+      reload->slots[i].ops = ops;
+      reload->slots[i].snapshot = ops->capture(backend, self);
+    }
+  }
+  /* One job and one transaction: all backends read the same visibility
+   * epoch. Nothing is applied to the model if any backend fails. */
+  gh_store_submit_metadata(store, read_visibility_reload, visibility_reload_done, reload,
+                           visibility_reload_free);
+}
+#endif
 
 gboolean
 gh_conversation_store_is_explicitly_opened(GhConversationStore *self, const gchar *room_id)

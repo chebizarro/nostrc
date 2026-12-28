@@ -368,10 +368,47 @@ delegate_reset_latest(gpointer data, GhConversation *conversation, GError **erro
   return gh_store_mls_reset_latest(data, conversation, error);
 }
 
+static guint poll_history_restored;
+
+static gboolean
+read_visible_polls(GhStore *store, GPtrArray *polls, GError **error)
+{
+  const gchar *account = gh_store_get_account_pubkey(store);
+  sqlite3_stmt *stmt = prepare(store,
+    "SELECT c.backend_key,m.raw_json FROM messages m JOIN conversations c ON c.id=m.conversation_id "
+    "WHERE c.backend=3 AND m.social_hidden=0 AND m.kind IN (?1,?2) "
+    "ORDER BY CASE WHEN m.kind=?1 THEN 0 ELSE 1 END,m.created_at,m.backend_msg_id", error);
+  if (!stmt)
+    return FALSE;
+  BIND(sqlite3_bind_int(stmt, 1, GH_MESSAGE_MLS_POLL_KIND));
+  BIND(sqlite3_bind_int(stmt, 2, GH_MESSAGE_MLS_POLL_VOTE_KIND));
+  for (;;) {
+    gboolean row = FALSE;
+    if (!step_row(store, stmt, &row, "Reading visible group polls", error))
+      goto fail;
+    if (!row)
+      break;
+    GhMessage *message = gh_message_new_from_mls(account, (const gchar *)sqlite3_column_text(stmt, 0),
+                                                (const gchar *)sqlite3_column_text(stmt, 1), NULL);
+    if (message)
+      g_ptr_array_add(polls, message);
+  }
+  sqlite3_finalize(stmt);
+  return TRUE;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
 static gboolean
 delegate_reload(gpointer data, GhConversationStore *model, GError **error)
 {
-  return gh_store_mls_attach(data, model, 0, error);
+  GhStoreMls *self = data;
+  g_autoptr(GPtrArray) polls = g_ptr_array_new_with_free_func(g_object_unref);
+  if (!gh_store_mls_attach(self, model, 0, error) || !read_visible_polls(self->store, polls, error))
+    return FALSE;
+  g_signal_emit(self, poll_history_restored, 0, polls);
+  return TRUE;
 }
 
 static GPtrArray *
@@ -560,6 +597,8 @@ delegate_load_departures(gpointer data, const gchar *room, gint64 first, gint64 
   free_departures(read);
 }
 
+static const GhConversationReloadOps group_reload_ops;
+
 static const GhConversationDelegate mls_delegate = {
   .activity = &activity_storage,
   .load_departures = delegate_load_departures,
@@ -569,6 +608,7 @@ static const GhConversationDelegate mls_delegate = {
   .mark_read = delegate_mark_read,
   .reset_latest = delegate_reset_latest,
   .reload = delegate_reload,
+  .reload_worker = &group_reload_ops,
 };
 
 /* ---- Restore ------------------------------------------------------------------------ */
@@ -766,27 +806,9 @@ restore_room(GhStoreMls *self, GhConversationStore *model, gint64 conversation_i
   return ok;
 }
 
-gboolean
-gh_store_mls_attach(GhStoreMls *self, GhConversationStore *model, guint page_size,
-                    GError **error)
+static gboolean
+list_history_rooms(GhStore *store, GArray *ids, GPtrArray *groups, GError **error)
 {
-  g_return_val_if_fail(GH_IS_STORE_MLS(self), FALSE);
-  g_return_val_if_fail(GH_IS_CONVERSATION_STORE(model), FALSE);
-  if (!check_open(self, error))
-    return FALSE;
-  GhStore *store = self->store;
-  guint limit = page_size ? MIN(page_size, MAX_PAGE) : GH_STORE_MLS_PAGE_SIZE;
-  if (!gh_conversation_store_set_backend_delegate(model, GH_CONVERSATION_BACKEND_MLS,
-                                                  self->account, &mls_delegate,
-                                                  g_object_ref(self), g_object_unref)) {
-    g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_STATE,
-                        "The conversation list belongs to another account");
-    return FALSE;
-  }
-  g_weak_ref_set(&self->model, model);
-  gh_agent_activity_model_invalidate(gh_conversation_store_get_activity(model), NULL);
-  g_autoptr(GArray) ids = g_array_new(FALSE, FALSE, sizeof(gint64));
-  g_autoptr(GPtrArray) groups = g_ptr_array_new_with_free_func(g_free);
   sqlite3_stmt *stmt = prepare(store,
     "SELECT id, backend_key FROM conversations c WHERE backend = 3 AND ("
     "EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id "
@@ -815,6 +837,159 @@ gh_store_mls_attach(GhStoreMls *self, GhConversationStore *model, guint page_siz
     g_ptr_array_add(groups, column_text(stmt, 1));
   }
   sqlite3_finalize(stmt);
+  return TRUE;
+}
+
+typedef struct {
+  gchar *room_id;
+  Place floor;
+  GroupState stored;
+  GPtrArray *messages;
+  gboolean more;
+} GroupReloadPage;
+
+typedef struct {
+  GHashTable *listed; /* existing owner-side room identities */
+  GPtrArray *pages, *polls;
+  GhStoreMls *adapter;
+} GroupReload;
+
+static void
+group_reload_page_free(gpointer data)
+{
+  GroupReloadPage *page = data;
+  g_free(page->room_id);
+  g_free(page->floor.id);
+  group_state_clear(&page->stored);
+  g_ptr_array_unref(page->messages);
+  g_free(page);
+}
+
+static gpointer
+group_reload_capture(gpointer backend, GhConversationStore *model)
+{
+  GroupReload *reload = g_new0(GroupReload, 1);
+  reload->adapter = g_object_ref(backend);
+  reload->polls = g_ptr_array_new_with_free_func(g_object_unref);
+  reload->listed = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+  reload->pages = g_ptr_array_new_with_free_func(group_reload_page_free);
+  for (guint i = 0; i < g_list_model_get_n_items(G_LIST_MODEL(model)); i++) {
+    g_autoptr(GhConversation) room = g_list_model_get_item(G_LIST_MODEL(model), i);
+    if (gh_conversation_get_backend(room) != GH_CONVERSATION_BACKEND_MLS)
+      continue;
+    const gchar *id = gh_conversation_get_room_id(room);
+    g_hash_table_insert(reload->listed, g_strdup(id), g_steal_pointer(&room));
+  }
+  return reload;
+}
+
+static gboolean
+group_reload_read_room(GhStore *store, GroupReload *reload, gint64 id, const gchar *room_id,
+                       GError **error)
+{
+  g_autofree gchar *group = NULL;
+  if (!gh_message_mls_room_split(room_id, &group))
+    return invalid(error, "Invalid encrypted room id");
+  GroupReloadPage *page = g_new0(GroupReloadPage, 1);
+  page->room_id = g_strdup(room_id);
+  page->messages = g_ptr_array_new_with_free_func(g_object_unref);
+  g_ptr_array_add(reload->pages, page);
+  return read_older_rows(store, id, group, &page->floor, TRUE, GH_STORE_MLS_PAGE_SIZE,
+                         page->messages, &page->more, error) &&
+         read_group_state(store, id, &page->stored, error);
+}
+
+static gboolean
+group_reload_read(GhStore *store, gpointer data, GError **error)
+{
+  GroupReload *reload = data;
+  g_autoptr(GArray) ids = g_array_new(FALSE, FALSE, sizeof(gint64));
+  g_autoptr(GPtrArray) rooms = g_ptr_array_new_with_free_func(g_free);
+  if (!list_history_rooms(store, ids, rooms, error))
+    return FALSE;
+  g_autoptr(GHashTable) captured = g_hash_table_new(g_str_hash, g_str_equal);
+  for (guint i = 0; i < rooms->len; i++) {
+    g_autofree gchar *room = gh_message_mls_room_id(rooms->pdata[i]);
+    if (!room)
+      return invalid(error, "Invalid encrypted room id");
+    if (!group_reload_read_room(store, reload, g_array_index(ids, gint64, i), room, error))
+      return FALSE;
+    g_hash_table_add(captured, ((GroupReloadPage *)reload->pages->pdata[reload->pages->len-1])->room_id);
+  }
+  /* Also clear rooms whose visible history is now empty, and reload only
+   * managed Workspace rooms that were already admitted and listed. */
+  GHashTableIter iter;
+  gpointer key;
+  g_hash_table_iter_init(&iter, reload->listed);
+  while (g_hash_table_iter_next(&iter, &key, NULL)) {
+    if (g_hash_table_contains(captured, key))
+      continue;
+    gboolean exists = FALSE;
+    gint64 id = 0;
+    if (!lookup_room(store, key, &exists, &id, error) ||
+        (exists && !group_reload_read_room(store, reload, id, key, error)))
+      return FALSE;
+  }
+  return read_visible_polls(store, reload->polls, error);
+}
+
+static void
+group_reload_project(GhConversationStore *model, gpointer data, guint64 binding, GCancellable *cancel)
+{
+  GroupReload *reload = data;
+  for (guint i = 0; i < reload->pages->len &&
+       gh_conversation_store_reload_is_current(model, binding, cancel); i++) {
+    GroupReloadPage *page = reload->pages->pdata[i];
+    if (gh_conversation_store_lookup(model, page->room_id) !=
+        g_hash_table_lookup(reload->listed, page->room_id))
+      continue; /* the service changed this room's membership while SQL ran */
+    project_room(model, page->room_id, page->messages, &page->stored, &page->floor, page->more, TRUE);
+  }
+  if (gh_conversation_store_reload_is_current(model, binding, cancel))
+    g_signal_emit(reload->adapter, poll_history_restored, 0, reload->polls);
+}
+
+static void
+group_reload_free(gpointer data)
+{
+  GroupReload *reload = data;
+  g_hash_table_unref(reload->listed);
+  g_ptr_array_unref(reload->pages);
+  g_ptr_array_unref(reload->polls);
+  g_object_unref(reload->adapter);
+  g_free(reload);
+}
+
+static const GhConversationReloadOps group_reload_ops = {
+  .capture = group_reload_capture,
+  .read = group_reload_read,
+  .project = group_reload_project,
+  .destroy = group_reload_free,
+};
+
+gboolean
+gh_store_mls_attach(GhStoreMls *self, GhConversationStore *model, guint page_size,
+                    GError **error)
+{
+  g_return_val_if_fail(GH_IS_STORE_MLS(self), FALSE);
+  g_return_val_if_fail(GH_IS_CONVERSATION_STORE(model), FALSE);
+  if (!check_open(self, error))
+    return FALSE;
+  GhStore *store = self->store;
+  guint limit = page_size ? MIN(page_size, MAX_PAGE) : GH_STORE_MLS_PAGE_SIZE;
+  if (!gh_conversation_store_set_backend_delegate(model, GH_CONVERSATION_BACKEND_MLS,
+                                                  self->account, &mls_delegate,
+                                                  g_object_ref(self), g_object_unref)) {
+    g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_STATE,
+                        "The conversation list belongs to another account");
+    return FALSE;
+  }
+  g_weak_ref_set(&self->model, model);
+  gh_agent_activity_model_invalidate(gh_conversation_store_get_activity(model), NULL);
+  g_autoptr(GArray) ids = g_array_new(FALSE, FALSE, sizeof(gint64));
+  g_autoptr(GPtrArray) groups = g_ptr_array_new_with_free_func(g_free);
+  if (!list_history_rooms(store, ids, groups, error))
+    return FALSE;
   for (guint i = 0; i < ids->len; i++) {
     guint listed = 0;
     if (!restore_room(self, model, g_array_index(ids, gint64, i), g_ptr_array_index(groups, i),
@@ -1179,6 +1354,8 @@ static void
 gh_store_mls_class_init(GhStoreMlsClass *klass)
 {
   G_OBJECT_CLASS(klass)->finalize = gh_store_mls_finalize;
+  poll_history_restored = g_signal_new("poll-history-restored", G_TYPE_FROM_CLASS(klass),
+    G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_PTR_ARRAY);
 }
 
 static void

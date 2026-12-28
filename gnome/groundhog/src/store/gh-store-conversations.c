@@ -955,6 +955,8 @@ activity_invalidate(GhStoreConversations *self)
     gh_agent_activity_model_invalidate(gh_conversation_store_get_activity(model), NULL);
 }
 
+static const GhConversationReloadOps dm_reload_ops;
+
 static const GhConversationDelegate store_delegate = {
   .activity = &activity_storage,
   .has_wrap = delegate_has_wrap,
@@ -971,6 +973,7 @@ static const GhConversationDelegate store_delegate = {
   .mark_unread = delegate_mark_unread,
   .reset_latest = delegate_reset_latest,
   .reload = delegate_reload,
+  .reload_worker = &dm_reload_ops,
 };
 
 /* ---- Restore ------------------------------------------------------------------------ */
@@ -1298,23 +1301,75 @@ startup_restore_free(gpointer data)
 }
 
 static gboolean
-read_startup_restore(GhStore *store, gpointer data, GError **error)
+read_dm_snapshots(GhStore *store, GPtrArray *pages, GError **error)
 {
-  StartupRestore *restore = data;
   g_autoptr(GArray) ids = g_array_new(FALSE, FALSE, sizeof(gint64));
   g_autoptr(GPtrArray) rooms = g_ptr_array_new_with_free_func(g_free);
   if (!list_restorable_rooms(store, ids, rooms, error))
     return FALSE;
-  restore->pages = g_ptr_array_new_with_free_func(restored_room_free);
   for (guint i = 0; i < ids->len; i++) {
     RestoredRoom *page = read_restored_room(store, g_array_index(ids, gint64, i), rooms->pdata[i],
                                             GH_STORE_CONVERSATIONS_PAGE_SIZE, NULL, 0, error);
     if (!page)
       return FALSE;
-    g_ptr_array_add(restore->pages, page);
+    g_ptr_array_add(pages, page);
   }
   return TRUE;
 }
+
+static gboolean
+read_startup_restore(GhStore *store, gpointer data, GError **error)
+{
+  StartupRestore *restore = data;
+  restore->pages = g_ptr_array_new_with_free_func(restored_room_free);
+  return read_dm_snapshots(store, restore->pages, error);
+}
+
+typedef struct {
+  GhStoreConversations *adapter; /* only consulted on the owner context */
+  GPtrArray *pages;
+} DmReload;
+
+static gpointer
+dm_reload_capture(gpointer backend, GhConversationStore *model)
+{
+  (void)model;
+  DmReload *reload = g_new0(DmReload, 1);
+  reload->adapter = g_object_ref(backend);
+  reload->pages = g_ptr_array_new_with_free_func(restored_room_free);
+  return reload;
+}
+
+static gboolean
+dm_reload_read(GhStore *store, gpointer data, GError **error)
+{
+  return read_dm_snapshots(store, ((DmReload *)data)->pages, error);
+}
+
+static void
+dm_reload_project(GhConversationStore *model, gpointer data, guint64 binding, GCancellable *cancel)
+{
+  DmReload *reload = data;
+  for (guint i = 0; i < reload->pages->len &&
+       gh_conversation_store_reload_is_current(model, binding, cancel); i++)
+    project_restored_room(reload->adapter, model, reload->pages->pdata[i], TRUE, TRUE);
+}
+
+static void
+dm_reload_free(gpointer data)
+{
+  DmReload *reload = data;
+  g_object_unref(reload->adapter);
+  g_ptr_array_unref(reload->pages);
+  g_free(reload);
+}
+
+static const GhConversationReloadOps dm_reload_ops = {
+  .capture = dm_reload_capture,
+  .read = dm_reload_read,
+  .project = dm_reload_project,
+  .destroy = dm_reload_free,
+};
 
 static void queue_startup_restore(GhStoreConversations *self, GTask *task);
 

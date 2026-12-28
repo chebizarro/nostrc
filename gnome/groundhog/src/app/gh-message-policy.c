@@ -39,6 +39,7 @@ struct _GhMessagePolicy {
   /* room + id -> explicit root/reply parents; never q tags. */
   GHashTable *parents, *threads;
   guint source;
+  GCancellable *reload;
   guint64 epoch;
   gint64 cursor;
   gboolean loaded, updating, closed;
@@ -585,12 +586,6 @@ save_revision(GhMessagePolicy *self, GError **error)
   sqlite3_finalize(stmt);
   return ok;
 }
-static gboolean
-refresh_model(GhMessagePolicy *self, GError **error)
-{
-  g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
-  return !model || gh_conversation_store_refresh_visibility(model, error);
-}
 static void
 projected(GhMessagePolicy *self)
 {
@@ -799,6 +794,66 @@ projection_failed(GhMessagePolicy *self)
   self->error = g_strdup("Hidden messages could not be updated");
   g_signal_emit(self, signals[FAILED], 0);
 }
+static void
+mask_history(GhMessagePolicy *self, GhConversationStore *model)
+{
+  self->updating = TRUE;
+  gh_store_set_visibility_updating(self->store, TRUE);
+  if (model)
+    gh_conversation_store_set_visibility_updating(model, TRUE);
+}
+
+typedef struct {
+  GhMessagePolicy *policy;
+  guint64 epoch;
+} PolicyReload;
+
+static void
+policy_reload_free(gpointer data)
+{
+  PolicyReload *reload = data;
+  g_object_unref(reload->policy);
+  g_free(reload);
+}
+
+static void
+policy_reloaded(const GError *error, gpointer data)
+{
+  PolicyReload *reload = data;
+  GhMessagePolicy *self = reload->policy;
+  if (!self->store || self->epoch != reload->epoch)
+    return;
+  g_clear_object(&self->reload);
+  if (error) {
+    self->loaded = FALSE;
+    projection_failed(self);
+  } else {
+    projected(self);
+  }
+}
+
+static gboolean
+complete_projection(GhMessagePolicy *self, GError **error)
+{
+  g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
+#if GROUNDHOG_HAVE_MESSAGE_POLICY
+  if (model && gh_store_has_worker(self->store)) {
+    mask_history(self, model);
+    PolicyReload *reload = g_new0(PolicyReload, 1);
+    reload->policy = g_object_ref(self);
+    reload->epoch = self->epoch;
+    self->reload = g_cancellable_new();
+    gh_conversation_store_reload_visibility(model, self->store, self->reload, policy_reloaded,
+                                             reload, policy_reload_free);
+    return TRUE;
+  }
+#endif
+  if (model && !gh_conversation_store_refresh_visibility(model, error))
+    return FALSE;
+  projected(self);
+  return TRUE;
+}
+
 static gboolean
 projection_idle(gpointer data)
 {
@@ -808,10 +863,8 @@ projection_idle(gpointer data)
   if (result > 0)
     return G_SOURCE_CONTINUE;
   self->source = 0;
-  if (result < 0 || !refresh_model(self, &error))
+  if (result < 0 || !complete_projection(self, &error))
     projection_failed(self);
-  else
-    projected(self);
   return G_SOURCE_REMOVE;
 }
 
@@ -830,13 +883,18 @@ gh_message_policy_refresh(GhMessagePolicy *self, GError **error)
   gboolean content_changed
       = !self->projected_snapshot
         || strcmp(self->projected_snapshot->content_revision, next->content_revision);
-  if (old && self->loaded && !strcmp(old->revision, next->revision) && !self->updating) {
+  if (old && self->loaded && !strcmp(old->revision, next->revision) &&
+      (!self->updating || self->source || self->reload)) {
     snapshot_free(next);
     return TRUE;
   }
   if (self->source) {
     g_source_remove(self->source);
     self->source = 0;
+  }
+  if (self->reload) {
+    g_cancellable_cancel(self->reload);
+    g_clear_object(&self->reload);
   }
   gboolean was_updating = self->updating;
   gh_store_invalidate_work(self->store);
@@ -846,28 +904,25 @@ gh_message_policy_refresh(GhMessagePolicy *self, GError **error)
   self->cursor = 0;
   g_clear_pointer(&self->error, g_free);
   thread_closure(self);
+  g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
+  if (model && gh_store_has_worker(self->store))
+    mask_history(self, model);
   g_signal_emit(self, signals[CHANGED], 0);
   gboolean has_content = g_hash_table_size(next->events) || g_hash_table_size(next->hashtags)
                          || next->words->len > 1;
   if ((!content_changed && !was_updating) || (!self->projected_snapshot && !has_content)) {
     gboolean ok = indexed_projection(self, self->projected_snapshot, error);
     if (ok)
-      ok = refresh_model(self, error);
+      ok = complete_projection(self, error);
     snapshot_free(old);
-    if (ok)
-      projected(self);
-    else {
+    if (!ok) {
       self->loaded = FALSE;
       projection_failed(self);
     }
     return ok;
   }
   snapshot_free(old);
-  self->updating = TRUE;
-  gh_store_set_visibility_updating(self->store, TRUE);
-  g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
-  if (model)
-    gh_conversation_store_set_visibility_updating(model, TRUE);
+  mask_history(self, model);
   if (!gh_store_exec(self->store, "DELETE FROM social_visibility_work", error)) {
     projection_failed(self);
     return FALSE;
@@ -981,6 +1036,10 @@ gh_message_policy_close(GhMessagePolicy *self)
   if (self->source) {
     g_source_remove(self->source);
     self->source = 0;
+  }
+  if (self->reload) {
+    g_cancellable_cancel(self->reload);
+    g_clear_object(&self->reload);
   }
   if (self->store)
     gh_store_set_visibility_updating(self->store, FALSE);

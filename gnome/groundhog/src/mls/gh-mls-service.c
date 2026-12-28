@@ -12734,28 +12734,16 @@ hide_policy_changed(GhConversationStore *model, GhMlsService *self)
 }
 
 static void
-visible_polls_changed(GhConversationStore *model, GhMlsService *self)
+poll_history_restored(GhStoreMls *rooms, GPtrArray *polls, GhMlsService *self)
 {
-  (void)model;
-  if (!self->store)
-    return;
-  sqlite3_stmt *stmt = NULL;
-  if (sqlite3_prepare_v2(gh_store_get_db(self->store),
-      "SELECT c.backend_key,m.raw_json FROM messages m JOIN conversations c ON c.id=m.conversation_id "
-      "WHERE c.backend=3 AND m.social_hidden=0 AND m.kind IN (?1,?2) "
-      "ORDER BY CASE WHEN m.kind=?1 THEN 0 ELSE 1 END,m.created_at,m.backend_msg_id",
-      -1, &stmt, NULL) != SQLITE_OK)
-    return;
-  sqlite3_bind_int(stmt, 1, GH_MLS_POLL_KIND);
-  sqlite3_bind_int(stmt, 2, GH_MLS_POLL_VOTE_KIND);
-  while (sqlite3_step(stmt) == SQLITE_ROW) {
-    const gchar *gid = (const gchar *)sqlite3_column_text(stmt, 0);
-    g_autoptr(GhMessage) message = gh_message_new_from_mls(self->account, gid,
-      (const gchar *)sqlite3_column_text(stmt, 1), NULL);
-    if (message)
+  (void)rooms;
+  g_hash_table_remove_all(self->polls);
+  for (guint i = 0; i < polls->len; i++) {
+    GhMessage *message = polls->pdata[i];
+    g_autofree gchar *gid = NULL;
+    if (gh_message_mls_room_split(gh_message_get_room_id(message), &gid))
       gh_mls_service_rebuild_poll_from_stored(self, gid, message);
   }
-  sqlite3_finalize(stmt);
 }
 
 GhMlsService *
@@ -12806,7 +12794,6 @@ gh_mls_service_new(const GhMlsServiceConfig *config, GError **error)
   self->pending_shown_us = (gint64)GH_MLS_SERVICE_PENDING_SHOWN_S * G_USEC_PER_SEC;
   self->conversations = g_object_ref(config->conversations);
   g_signal_connect_object(self->conversations, "policy-changed", G_CALLBACK(hide_policy_changed), self, 0);
-  g_signal_connect_object(self->conversations, "visibility-changed", G_CALLBACK(visible_polls_changed), self, 0);
   self->reactions = config->reactions ? g_object_ref(config->reactions) : NULL;
   self->account_relays = config->account_relays ? g_object_ref(config->account_relays) : NULL;
   self->inboxes = config->inboxes ? g_object_ref(config->inboxes) : NULL;
@@ -12832,6 +12819,7 @@ gh_mls_service_new(const GhMlsServiceConfig *config, GError **error)
 
   /* Stored rooms first, then every group libmarmot holds. */
   self->rooms = gh_store_mls_new(config->store);
+  g_signal_connect_object(self->rooms, "poll-history-restored", G_CALLBACK(poll_history_restored), self, 0);
   if (!gh_store_mls_attach(self->rooms, config->conversations, 0, error))
     return NULL;
   MarmotGroup **groups = NULL;
