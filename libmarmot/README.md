@@ -534,6 +534,11 @@ unreleased 0.14.1 declaration; no libmarmot release tag exists.
   capped at 32, the persisted cache, so the defaults (1000 / 100) behave as
   before. A smaller configured window also stops older cached keys from
   being used. No state format change.
+- **A duplicate Welcome consumes a single-use KeyPackage (nostrc-izss).** A
+  Welcome for a group we already joined (`MARMOT_ERR_WELCOME_ALREADY_ACCEPTED`)
+  that opened with a non-last-resort KeyPackage now deletes that init key in
+  the same transaction, as a join does. libmarmot itself publishes only
+  last-resort KeyPackages, so its own producers are unaffected.
 - **Legacy Welcome incompatibility.** Every imported ratchet-tree leaf is now
   validated (nostrc-3hzu), including the account binding required by its group
   profile. Legacy unbound leaves from <= 0.3.6 are rejected rather than admitted,

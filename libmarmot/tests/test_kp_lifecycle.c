@@ -345,6 +345,45 @@ test_single_use_consumed(void)
     member_free(&bob); member_free(&alice); member_free(&carol); member_free(&dave);
 }
 
+/* nostrc-izss: a duplicate Welcome -- one for a group Bob is already in --
+ * that opened with a single-use KeyPackage of his is successful Welcome
+ * processing too (foundation/key-packages.md): that init key goes, as it
+ * would with the first join.  Alice puts two of Bob's KeyPackages (a
+ * last-resort one and a single-use one) in one group; the Welcome carries
+ * secrets for both and opens with the first Bob holds: the last-resort one
+ * for the join.  That one is then retired (its Lifetime, say), so the copy
+ * that arrives later opens with the single-use one. */
+static void
+test_duplicate_welcome_consumes_single_use(void)
+{
+    Member bob, alice;
+    member_init(&bob);
+    member_init(&alice);
+    Kp lr = adopted_kp(&bob, true);
+    Kp once = adopted_kp(&bob, false);
+    MarmotGroupConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    const char *relays[] = {"wss://group.example.com"};
+    cfg.name = "Two devices";
+    cfg.relay_urls = (char **)relays;
+    cfg.relay_count = 1;
+    MarmotCreateGroupResult r;
+    memset(&r, 0, sizeof(r));
+    const char *kps[] = {lr.json, once.json};
+    OK(marmot_create_group_for_profile(alice.m, MARMOT_GROUP_PROFILE_ADOPTED, alice.pk, alice.sk,
+                                       NULL, NULL, kps, 2, &cfg, &r));
+    CHECK(r.welcome_count == 2, "two Welcomes");
+    OK(join(&bob, r.welcome_rumor_jsons[0]));
+    CHECK(has_key(&bob, &lr) && has_key(&bob, &once), "the last-resort join keeps both");
+    OK(bob.m->storage->mls_delete(bob.m->storage->ctx, "kp_priv", lr.ref, 32));
+    CHECK(!has_key(&bob, &lr), "the last-resort key retired");
+    EXPECT_ERR(join(&bob, r.welcome_rumor_jsons[1]), MARMOT_ERR_WELCOME_ALREADY_ACCEPTED);
+    CHECK(!has_key(&bob, &once), "the duplicate consumed the single-use init key");
+    marmot_create_group_result_free(&r);
+    free(lr.json); free(once.json);
+    member_free(&bob); member_free(&alice);
+}
+
 /* Failed Welcome processing changes nothing: the key stays and the
  * inviter's retry joins. */
 static void
@@ -735,6 +774,7 @@ main(void)
     RUN(test_unconfirmed_replacement);
     RUN(test_last_resort_delayed_welcome);
     RUN(test_single_use_consumed);
+    RUN(test_duplicate_welcome_consumes_single_use);
     RUN(test_failed_welcome_preserves);
     RUN(test_lifetime_sweep);
     RUN(test_seeded_from_store);
