@@ -952,8 +952,12 @@ test_buzz_ui(void)
   g_assert_cmpstr(gtk_label_get_text(snippet), ==, "<b>Earlier search hit</b>");
   g_assert_false(gtk_label_get_use_markup(snippet));
   g_assert_null(gh_nip29_room_get_thread_message(room, nip29_event_id(archived_reply), NULL));
-  g_signal_emit_by_name(hits, "row-activated", hit);
-  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+  g_assert_true(gh_store_has_worker(f.core.store));
+  {
+    g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(f.core.store);
+    g_signal_emit_by_name(hits, "row-activated", hit);
+    UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+  }
   GhMessage *jumped = gh_conversation_lookup_message(conversation, older_id);
   g_assert_nonnull(jumped);
   g_assert_cmpstr(gh_message_get_buzz_workflow_owner(jumped), ==, hex_alice);
@@ -985,18 +989,24 @@ test_buzz_ui(void)
   gtk_editable_set_text(GTK_EDITABLE(search_entry), "history");
   g_signal_emit_by_name(search_entry, "activate");
   UI_WAIT(f.relay.buzz_search_reqs == 3);
-  buzz_search_event(&f.relay, gone);
-  buzz_search_event(&f.relay, gap);
-  buzz_search_frame(&f.relay, "EOSE", "");
-  hits = GTK_LIST_BOX(buzz_widget(search, "buzz_search_results"));
-  UI_WAIT(gtk_list_box_get_row_at_index(hits, 1));
-  g_signal_emit_by_name(hits, "row-activated", gtk_list_box_get_row_at_index(hits, 0));
-  UI_WAIT(has_label(search, "Message unavailable"));
+  {
+    g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(f.core.store);
+    buzz_search_event(&f.relay, gone);
+    buzz_search_event(&f.relay, gap);
+    buzz_search_frame(&f.relay, "EOSE", "");
+    hits = GTK_LIST_BOX(buzz_widget(search, "buzz_search_results"));
+    UI_WAIT(gtk_list_box_get_row_at_index(hits, 1));
+    g_signal_emit_by_name(hits, "row-activated", gtk_list_box_get_row_at_index(hits, 0));
+    UI_WAIT(has_label(search, "Message unavailable"));
+  }
   g_assert_null(gh_nip29_room_get_thread_message(room, nip29_event_id(gone), NULL));
   g_assert_null(gh_nip29_room_get_thread_message(room, gap_id, NULL));
   nostr_event_free(gone);
-  g_signal_emit_by_name(hits, "row-activated", gtk_list_box_get_row_at_index(hits, 1));
-  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+  {
+    g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(f.core.store);
+    g_signal_emit_by_name(hits, "row-activated", gtk_list_box_get_row_at_index(hits, 1));
+    UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) == NULL);
+  }
   g_assert_nonnull(gh_conversation_lookup_message(conversation, gap_id));
 
   g_assert_true(gtk_widget_activate_action(search_button, "win.buzz-search", NULL));

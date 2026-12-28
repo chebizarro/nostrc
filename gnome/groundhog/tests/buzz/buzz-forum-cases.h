@@ -235,8 +235,10 @@ buzz_test_forum(gconstpointer worker)
   sqlite3 *owner = gh_store_get_db(f.core.store);
   if (worker)
     g_assert_cmpint(sqlite3_set_authorizer(owner, deny_owner_thread_reads, NULL), ==, SQLITE_OK);
+  g_auto(GhStoreGtkGuard) guard = worker ? gh_store_gtk_guard(f.core.store) : (GhStoreGtkGuard){0};
   gh_nip29_room_read_stored_thread_async(room, root, FALSE, NULL, forum_thread_ready, &thread);
   gh_test_spin_until(forum_thread_done, &thread);
+  gh_store_gtk_guard_clear(&guard);
   if (worker)
     g_assert_cmpint(sqlite3_set_authorizer(owner, NULL, NULL), ==, SQLITE_OK);
   g_assert_no_error(thread.error);

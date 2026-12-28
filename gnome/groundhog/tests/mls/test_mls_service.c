@@ -348,6 +348,56 @@ page_history(App *app, GhConversation *conversation, GhStoreMlsPageDirection dir
 
 static void rename_group(App *alice, GhMlsGroup *ga, const gchar *name);
 
+typedef struct {
+  WireRelay *relay;
+  GHashTable *previous;
+  gboolean capture, resumed, answer;
+} HeldGroupAnswer;
+
+static gboolean
+held_group_subscription(gpointer data)
+{
+  HeldGroupAnswer *held = data;
+  if (!held->capture && !held->resumed)
+    return FALSE;
+  gboolean found = FALSE;
+  for (guint i = 0; i < held->relay->connections->len; i++) {
+    SoupWebsocketConnection *connection = held->relay->connections->pdata[i];
+    if (soup_websocket_connection_get_state(connection) != SOUP_WEBSOCKET_STATE_OPEN)
+      continue;
+    GHashTableIter iter;
+    gpointer id, filters;
+    g_hash_table_iter_init(&iter, wire_subs(connection));
+    while (g_hash_table_iter_next(&iter, &id, &filters)) {
+      if (!wire_filters_want_kind(filters, MARMOT_KIND_GROUP_MESSAGE))
+        continue;
+      g_autofree gchar *key = g_strdup_printf("%p:%s", (void *)connection, (gchar *)id);
+      if (held->capture)
+        g_hash_table_add(held->previous, g_steal_pointer(&key));
+      else if (!g_hash_table_contains(held->previous, key)) {
+        if (held->answer)
+          wire_answer_req(held->relay, connection, id, filters);
+        found = TRUE;
+      }
+    }
+  }
+  return found;
+}
+
+static gboolean
+worker_resume_barrier(GhStore *store, gpointer data, GError **error)
+{
+  (void)store; (void)data; (void)error;
+  return TRUE;
+}
+
+static void
+worker_resume_barrier_done(gpointer data, const GError *error)
+{
+  g_assert_no_error(error);
+  ((HeldGroupAnswer *)data)->resumed = TRUE;
+}
+
 static void
 test_receive_worker(gconstpointer data)
 {
@@ -369,14 +419,32 @@ test_receive_worker(gconstpointer data)
     "WHEN NEW.body='worker MLS chat' BEGIN SELECT test_mls_receive_on_worker(); END", NULL));
   if (backfill)
     set_online(bob, FALSE);
+  g_auto(GhStoreGtkGuard) guard = {0};
+  if (!backfill)
+    guard = gh_store_gtk_guard(bob->store);
   send_text(alice, ga, "worker MLS chat");
   if (backfill) {
     StatusWait sent_chat = { alice, room, "worker MLS chat" };
     spin_until(sent, &sent_chat, "the stored MLS chat");
     g_assert_null(find_message(bob, room, "worker MLS chat"));
+    /* Hold the relay's stored answer until startup outbox resume finishes.
+     * Nothing from that answer runs outside the receive guard. */
+    w.g.late_kind = MARMOT_KIND_GROUP_MESSAGE;
+    g_autoptr(GHashTable) previous = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    HeldGroupAnswer held = { .relay = &w.g, .previous = previous, .capture = TRUE };
+    held_group_subscription(&held);
+    held.capture = FALSE;
     set_online(bob, TRUE);
+    gh_store_submit_read(bob->store, worker_resume_barrier, worker_resume_barrier_done, &held, NULL);
+    spin_until(held_group_subscription, &held, "the resumed group REQ and the store barrier");
+    spin_until(key_package_published, bob, "reconnect KeyPackage maintenance");
+    guard = gh_store_gtk_guard(bob->store);
+    w.g.late_kind = 0;
+    held.answer = TRUE;
+    g_assert_true(held_group_subscription(&held));
   }
   wait_message(bob, room, "worker MLS chat");
+  gh_store_gtk_guard_clear(&guard);
   g_assert_cmpstr(gh_message_get_sender(find_message(bob, room, "worker MLS chat")), ==, hex[ALICE]);
 
   /* Exercise latest, older and newer through the service with owner-side
@@ -390,6 +458,7 @@ test_receive_worker(gconstpointer data)
   g_assert_nonnull(second);
   sqlite3 *db = gh_store_get_db(bob->store);
   g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_mls_page, NULL), ==, SQLITE_OK);
+  guard = gh_store_gtk_guard(bob->store);
   gh_conversation_window_clear(conversation);
   page_history(bob, conversation, GH_STORE_MLS_PAGE_LATEST);
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
@@ -408,6 +477,7 @@ test_receive_worker(gconstpointer data)
   gh_conversation_restore(conversation, one, &tail);
   page_history(bob, conversation, GH_STORE_MLS_PAGE_OLDER);
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
+  gh_store_gtk_guard_clear(&guard);
   g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
 
   wait_live(gb);

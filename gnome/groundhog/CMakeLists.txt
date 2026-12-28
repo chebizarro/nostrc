@@ -1281,6 +1281,8 @@ if (TARGET PkgConfig::GROUNDHOG_SQLCIPHER AND TARGET PkgConfig::GROUNDHOG_STORE_
   target_compile_definitions(groundhog PRIVATE GROUNDHOG_HAVE_STORE=1)
 
   if (BUILD_TESTING)
+    # Keep the enrollment available to integration tests even with NDEBUG.
+    target_compile_definitions(groundhog-store PRIVATE GH_STORE_GTK_GUARD=1)
     # The same sources with the H8 crash cut points and the ownership hook;
     # never linked into the application.
     groundhog_store_library(groundhog-store-testhooks)

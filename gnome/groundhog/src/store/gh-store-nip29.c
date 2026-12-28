@@ -907,6 +907,11 @@ delegate_mark_read(gpointer data, GhConversation *conversation, GhMessage *last_
   if (!check_open(self, error))
     return FALSE;
   GhStore *store = self->store;
+  const gchar *room_id = gh_conversation_get_room_id(conversation);
+  if (gh_store_try_queue_read_marker(store, GH_STORE_BACKEND_NIP29, room_id,
+      gh_message_get_rumor_id(last_read), GH_STORE_READ_LISTED,
+      (gint64)MIN(gh_conversation_get_read_seq(conversation), (guint64)G_MAXINT64)))
+    return TRUE;
   gboolean found = FALSE;
   gint64 conversation_id = 0, row = 0;
   if (!gh_store_begin(store, error))

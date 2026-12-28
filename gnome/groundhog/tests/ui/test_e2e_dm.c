@@ -820,6 +820,8 @@ test_two_accounts(void)
   const guint members[] = { 1, 2, 0 };
   g_autofree gchar *room = stack_room(members);
 
+  /* Guard B's entire receive; A's explicit send enqueue uses a different store. */
+  g_auto(GhStoreGtkGuard) receiving = gh_store_gtk_guard(gh_account_store_get_store(b.store));
   /* 1. A starts the conversation (G18's New Message will make this call). */
   GhOutbox *outbox_a = GH_OUTBOX(gh_account_store_get_outbox(a.store));
   g_autoptr(GError) error = NULL;
@@ -837,6 +839,7 @@ test_two_accounts(void)
 
   /* 2. B receives it, sees it, accepts (G19's Accept) and replies. */
   wait_message(&b, room, "Hello B, it's A");
+  gh_store_gtk_guard_clear(&receiving);
   GhConversation *room_b = gh_conversation_store_lookup(b.model, room);
   g_assert_true(gh_conversation_get_is_request(room_b));
   gh_conversation_accept(room_b);

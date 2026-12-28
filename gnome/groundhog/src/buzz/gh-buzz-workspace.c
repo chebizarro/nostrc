@@ -1708,6 +1708,18 @@ typedef struct {
 } Search;
 
 static void
+search_projected(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GTask) task = data;
+  g_autoptr(GError) error = NULL;
+  GPtrArray *hits = gh_nip29_room_project_search_hits_finish(GH_NIP29_ROOM(source), result, &error);
+  if (hits)
+    g_task_return_pointer(task, hits, (GDestroyNotify)g_ptr_array_unref);
+  else
+    g_task_return_error(task, g_steal_pointer(&error));
+}
+
+static void
 search_complete(GTask *task, gint code)
 {
   Search *search = g_object_steal_data(G_OBJECT(task), "search");
@@ -1718,24 +1730,18 @@ search_complete(GTask *task, gint code)
   g_signal_handler_disconnect(search->room, search->access);
   g_hash_table_unref(search->seen);
   if (code < 0) {
-    /* A deletion or edit can commit after an EVENT but before this EOSE. */
-    for (guint i = search->hits->len; i > 0; i--) {
-      GhMessage *prior = g_ptr_array_index(search->hits, i - 1);
-      GhMessage *fresh = gh_nip29_room_decode_buzz_hit(search->room, gh_message_get_rumor_json(prior));
-      if (!fresh)
-        g_ptr_array_remove_index(search->hits, i - 1);
-      else {
-        g_ptr_array_index(search->hits, i - 1) = fresh;
-        g_object_unref(prior);
-      }
-    }
-    g_task_return_pointer(task, g_steal_pointer(&search->hits), (GDestroyNotify)g_ptr_array_unref);
-  } else
+    /* Project only at EOSE: a deletion or edit may have committed after an
+     * EVENT. Only verified and bounded candidates reach the store worker. */
+    Request *r = g_task_get_task_data(task);
+    gh_nip29_room_project_search_hits_async(search->room, search->hits, r->cancel,
+                                           search_projected, task);
+  } else {
     g_task_return_new_error(task, G_IO_ERROR, code, "Workspace search did not complete");
-  g_clear_pointer(&search->hits, g_ptr_array_unref);
+    g_object_unref(task);
+  }
+  g_ptr_array_unref(search->hits);
   g_free(search->id);
   g_free(search);
-  g_object_unref(task);
 }
 
 static gboolean
@@ -1775,7 +1781,7 @@ search_update(GhRelayScope *scope, const GhRelayUpdate *update, gpointer data)
     search_complete(task, G_IO_ERROR_FAILED);
   } else if (update->notice == GH_RELAY_NOTICE_EVENT && update->authenticated && update->stored &&
              search->hits->len < search->limit) {
-    g_autoptr(GhMessage) hit = gh_nip29_room_decode_buzz_hit(search->room, update->event_json);
+    g_autoptr(GhMessage) hit = gh_nip29_room_decode_search_event(search->room, update->event_json);
     gint kind = hit ? gh_message_get_kind(hit) : 0;
     gboolean forum = gh_nip29_room_get_buzz_forum(search->room);
     if (hit && (forum ? (kind == GH_BUZZ_KIND_FORUM_POST || kind == GH_BUZZ_KIND_FORUM_COMMENT)

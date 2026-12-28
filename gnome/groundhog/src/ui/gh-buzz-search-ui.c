@@ -13,7 +13,7 @@ typedef struct {
   GhNip29Room *room;
   GhConversation *conversation;
   GWeakRef window, view;
-  GCancellable *request;
+  GCancellable *request, *projection;
   GtkSearchEntry *entry;
   GtkWidget *progress, *results;
   GtkLabel *progress_text, *feedback;
@@ -29,7 +29,7 @@ typedef struct {
 typedef struct {
   GWeakRef dialog;
   GCancellable *request;
-  gboolean checked_relay;
+  gboolean checked_relay, projection;
 } Pending;
 
 static SearchPane *pane_of(AdwDialog *dialog) { return g_object_get_data(G_OBJECT(dialog), SEARCH_DATA); }
@@ -47,8 +47,11 @@ static AdwDialog *
 pending_take_dialog(Pending *pending)
 {
   AdwDialog *dialog = g_weak_ref_get(&pending->dialog);
-  if (dialog && pane_of(dialog)->request != pending->request)
-    g_clear_object(&dialog);
+  if (dialog) {
+    SearchPane *pane = pane_of(dialog);
+    if ((pending->projection ? pane->projection : pane->request) != pending->request)
+      g_clear_object(&dialog);
+  }
   g_object_unref(pending->request);
   g_weak_ref_clear(&pending->dialog);
   g_free(pending);
@@ -63,6 +66,9 @@ stop(SearchPane *pane)
   if (pane->request)
     g_cancellable_cancel(pane->request);
   g_clear_object(&pane->request);
+  if (pane->projection)
+    g_cancellable_cancel(pane->projection);
+  g_clear_object(&pane->projection);
   g_clear_object(&pane->hit);
   g_clear_pointer(&pane->thread_root, g_free);
   g_clear_pointer(&pane->ancestors, g_hash_table_unref);
@@ -116,21 +122,59 @@ update_hit_text(GtkLabel *label, GhMessage *hit)
 }
 
 static void
-projection_changed(GhNip29Room *room, AdwDialog *dialog)
+projection_ready(GObject *source, GAsyncResult *result, gpointer data)
 {
+  g_autoptr(GPtrArray) hits = gh_nip29_room_project_search_hits_finish(GH_NIP29_ROOM(source), result, NULL);
+  g_autoptr(AdwDialog) dialog = pending_take_dialog(data);
+  if (!dialog)
+    return;
   SearchPane *pane = pane_of(dialog);
+  g_clear_object(&pane->projection);
   for (GtkWidget *row = gtk_widget_get_first_child(GTK_WIDGET(pane->list)), *next;
        row; row = next) {
     next = gtk_widget_get_next_sibling(row);
     GhMessage *hit = g_object_get_data(G_OBJECT(row), "hit");
-    g_autoptr(GhMessage) current = gh_nip29_room_decode_buzz_hit(room, gh_message_get_rumor_json(hit));
+    GhMessage *current = NULL;
+    for (guint i = 0; hits && i < hits->len; i++) {
+      GhMessage *candidate = hits->pdata[i];
+      if (g_str_equal(gh_message_get_rumor_id(candidate), gh_message_get_rumor_id(hit))) {
+        current = candidate;
+        break;
+      }
+    }
     if (!current)
       gtk_list_box_remove(pane->list, row);
     else {
       update_hit_text(g_object_get_data(G_OBJECT(row), "snippet"), current);
-      g_object_set_data_full(G_OBJECT(row), "hit", g_steal_pointer(&current), g_object_unref);
+      g_object_set_data_full(G_OBJECT(row), "hit", g_object_ref(current), g_object_unref);
     }
   }
+  gtk_widget_set_visible(GTK_WIDGET(pane->list), TRUE);
+}
+
+static void
+projection_changed(GhNip29Room *room, AdwDialog *dialog)
+{
+  SearchPane *pane = pane_of(dialog);
+  if (pane->closed)
+    return;
+  g_autoptr(GPtrArray) hits = g_ptr_array_new();
+  for (GtkWidget *row = gtk_widget_get_first_child(GTK_WIDGET(pane->list)); row;
+       row = gtk_widget_get_next_sibling(row))
+    g_ptr_array_add(hits, g_object_get_data(G_OBJECT(row), "hit"));
+  if (!hits->len)
+    return;
+  /* Do not expose stale snippets while a hide or deletion is being read. */
+  gtk_widget_set_visible(GTK_WIDGET(pane->list), FALSE);
+  if (pane->projection)
+    g_cancellable_cancel(pane->projection);
+  g_clear_object(&pane->projection);
+  pane->projection = g_cancellable_new();
+  Pending *pending = g_new0(Pending, 1);
+  g_weak_ref_init(&pending->dialog, dialog);
+  pending->request = g_object_ref(pane->projection);
+  pending->projection = TRUE;
+  gh_nip29_room_project_search_hits_async(room, hits, pane->projection, projection_ready, pending);
 }
 
 static void
@@ -149,10 +193,7 @@ search_done(GObject *source, GAsyncResult *result, gpointer data)
     return;
   }
   for (guint i = 0; i < hits->len; i++) {
-    GhMessage *candidate = g_ptr_array_index(hits, i);
-    g_autoptr(GhMessage) hit = gh_nip29_room_decode_buzz_hit(pane->room, gh_message_get_rumor_json(candidate));
-    if (!hit)
-      continue;
+    GhMessage *hit = g_ptr_array_index(hits, i);
     GtkWidget *label = gtk_label_new(NULL);
     update_hit_text(GTK_LABEL(label), hit);
     gtk_label_set_xalign(GTK_LABEL(label), 0);
@@ -192,6 +233,7 @@ submit(GtkSearchEntry *entry, AdwDialog *dialog)
   if (pane->closed || !*g_strstrip(query))
     return;
   stop(pane);
+  gtk_widget_set_visible(GTK_WIDGET(pane->list), TRUE);
   GtkWidget *row;
   while ((row = gtk_widget_get_first_child(GTK_WIDGET(pane->list))))
     gtk_list_box_remove(pane->list, row);
@@ -382,6 +424,21 @@ history_page(GhNip29Room *room, gboolean committed, AdwDialog *dialog)
 }
 
 static void
+lookup_admitted(GObject *source, GAsyncResult *result, gpointer data)
+{
+  gboolean admitted = gh_nip29_room_admit_history_lookup_finish(GH_NIP29_ROOM(source), result, NULL);
+  g_autoptr(AdwDialog) dialog = pending_take_dialog(data);
+  if (!dialog)
+    return;
+  SearchPane *pane = pane_of(dialog);
+  pane->lookup_pending = FALSE;
+  if (admitted)
+    queue_jump(dialog);
+  else
+    unavailable(pane);
+}
+
+static void
 lookup_done(GObject *source, GAsyncResult *result, gpointer data)
 {
   g_autoptr(GPtrArray) rows = gh_buzz_workspace_search_finish(GH_BUZZ_WORKSPACE(source), result, NULL);
@@ -389,11 +446,13 @@ lookup_done(GObject *source, GAsyncResult *result, gpointer data)
   if (!dialog)
     return;
   SearchPane *pane = pane_of(dialog);
-  pane->lookup_pending = FALSE;
-  if (rows && rows->len && gh_nip29_room_admit_history_lookup(pane->room, g_ptr_array_index(rows, 0), NULL))
-    queue_jump(dialog);
-  else
+  if (rows && rows->len) {
+    gh_nip29_room_admit_history_lookup_async(pane->room, rows->pdata[0], pane->request,
+                                           lookup_admitted, pending_new(dialog));
+  } else {
+    pane->lookup_pending = FALSE;
     unavailable(pane);
+  }
 }
 
 static gboolean
@@ -483,7 +542,7 @@ activate_hit(GtkListBox *list, GtkListBoxRow *row, AdwDialog *dialog)
 {
   (void)list;
   SearchPane *pane = pane_of(dialog);
-  if (pane->request || pane->closed)
+  if (pane->request || pane->projection || pane->closed)
     return;
   pane->hit = g_object_ref(g_object_get_data(G_OBJECT(row), "hit"));
   pane->request = g_cancellable_new();

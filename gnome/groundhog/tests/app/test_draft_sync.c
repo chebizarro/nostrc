@@ -770,6 +770,48 @@ test_no_identifier_before_eose(void)
 /* Two devices converge: a revision published here is applied there, an
  * edit there comes back under the same identifier, and a clear at send
  * empties the other device's draft. */
+typedef struct {
+  gboolean done;
+  GhStoreComposerState *state;
+  GError *error;
+} OpenSyncedDraft;
+
+static void
+synced_draft_opened(GObject *source, GAsyncResult *result, gpointer data)
+{
+  OpenSyncedDraft *wait = data;
+  wait->state = gh_store_conversations_read_composer_finish(GH_STORE_CONVERSATIONS(source), result,
+                                                           &wait->error);
+  wait->done = TRUE;
+}
+
+static gboolean
+synced_draft_ready(gpointer data)
+{
+  return ((OpenSyncedDraft *)data)->done;
+}
+
+static void
+assert_synced_draft_opens_on_worker(Device *device, const gchar *room_key, const gchar *text)
+{
+  /* Guard the composer read of a real synced draft, not NIP-37 publishing
+   * or setup of the draft sync fixture. This is the window's open path. */
+  static const guint8 raw[GH_STORE_KEY_SIZE] = {7};
+  g_autoptr(GBytes) key = g_bytes_new_static(raw, sizeof raw);
+  g_autoptr(GError) error = NULL;
+  g_assert_true(gh_store_enable_worker(device->store, key, &error));
+  g_assert_no_error(error);
+  g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(device->store);
+  OpenSyncedDraft wait = {0};
+  g_assert_true(gh_store_conversations_try_read_composer_worker(device->conversations, room_key,
+                                                                NULL, synced_draft_opened, &wait));
+  gh_test_spin_until(synced_draft_ready, &wait);
+  g_assert_no_error(wait.error);
+  g_assert_nonnull(wait.state);
+  g_assert_cmpstr(wait.state->draft, ==, text);
+  gh_store_composer_state_free(wait.state);
+}
+
 static void
 test_two_devices_converge(void)
 {
@@ -782,6 +824,7 @@ test_two_devices_converge(void)
   gh_test_spin_until(draft_is, &on_b);
   g_assert_cmpuint(b.applied->len, ==, 1);
   assert_applied(&b, 0, room, "from a");
+  assert_synced_draft_opens_on_worker(&b, room, "from a");
   g_autoptr(GhStoreDraftState) sa = state(&a, room);
   g_autoptr(GhStoreDraftState) sb = state(&b, room);
   g_assert_cmpstr(sa->draft_d, ==, sb->draft_d);

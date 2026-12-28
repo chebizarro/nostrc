@@ -979,6 +979,7 @@ test_worker_open_dm(gconstpointer data)
   sqlite3 *db = gh_store_get_db(f.store);
   guint owner_sql = 0;
   g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_open_dm, &owner_sql), ==, SQLITE_OK);
+  g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(f.store);
   OpenWait wait = { .loop = g_main_loop_new(NULL, FALSE) };
   gh_conversation_store_is_blocked_async(f.model, peers, NULL, blocked_worker_done, &wait);
   g_main_loop_run(wait.loop);
@@ -1004,6 +1005,7 @@ test_worker_open_dm(gconstpointer data)
     g_object_unref(wait.room);
   }
   g_assert_cmpuint(owner_sql, ==, 0);
+  gh_store_gtk_guard_clear(&guard);
   g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
   fixture_clear(&f);
 }
@@ -1024,6 +1026,7 @@ test_worker_composer_state(void)
 
   sqlite3 *db = gh_store_get_db(f.store);
   g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_conversation_reads, NULL), ==, SQLITE_OK);
+  g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(f.store);
   ComposerWait wait = { .loop = g_main_loop_new(NULL, FALSE) };
   g_assert_true(gh_store_conversations_try_read_composer_worker(f.conversations, ap, NULL,
     composer_worker_done, &wait));
@@ -1034,6 +1037,7 @@ test_worker_composer_state(void)
   g_assert_cmpstr(wait.state->draft, ==, "account draft");
   g_assert_cmpint(wait.state->timer, ==, 3600);
   gh_store_composer_state_free(wait.state);
+  gh_store_gtk_guard_clear(&guard);
   g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
   fixture_clear(&f);
 }
@@ -1072,6 +1076,7 @@ test_worker_refresh(void)
   g_assert_no_error(error);
   sqlite3 *db = gh_store_get_db(f.store);
   g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_conversation_reads, NULL), ==, SQLITE_OK);
+  g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(f.store);
   g_autoptr(GPtrArray) ids = g_ptr_array_new();
   g_ptr_array_add(ids, (gpointer)id);
   gh_store_conversations_publish_deletions(f.conversations, ap, ids);
@@ -1081,6 +1086,7 @@ test_worker_refresh(void)
   g_main_loop_run(loop);
   g_main_loop_unref(loop);
   g_assert_null(gh_conversation_store_lookup(f.model, ap));
+  gh_store_gtk_guard_clear(&guard);
   g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
   fixture_clear(&f);
 }
@@ -1108,6 +1114,7 @@ test_worker_paging(void)
 
   sqlite3 *db = gh_store_get_db(f.store);
   g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_page_reads, NULL), ==, SQLITE_OK);
+  g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(f.store);
   PageWait wait = { .loop = g_main_loop_new(NULL, FALSE) };
   g_assert_true(gh_store_conversations_try_load_older_worker(f.conversations, conversation, 8,
                         NULL, older_worker_done, &wait));
@@ -1116,6 +1123,7 @@ test_worker_paging(void)
   g_main_loop_unref(wait.loop);
   g_assert_no_error(wait.error);
   g_assert_true(wait.ok);
+  gh_store_gtk_guard_clear(&guard);
   g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
   assert_room(&f, ap, 18, 24, TRUE);
   g_autoptr(GhMessage) first = g_list_model_get_item(G_LIST_MODEL(conversation), 0);

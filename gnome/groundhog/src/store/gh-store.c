@@ -74,7 +74,7 @@ typedef struct {
 
 struct _GhStore {
   struct sqlite3 *db;
-#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS)
+#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS) || defined(GH_STORE_GTK_GUARD)
   GThread *guard_gtk_thread;
 #endif
   StoreWorker *worker;
@@ -107,7 +107,7 @@ struct _GhStore {
   GDestroyNotify expiry_destroy;
 };
 
-#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS)
+#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS) || defined(GH_STORE_GTK_GUARD)
 static GPrivate gtk_phase = G_PRIVATE_INIT(NULL);
 static GPrivate gtk_allowed_store = G_PRIVATE_INIT(NULL);
 
@@ -144,15 +144,38 @@ void
 gh_store_debug_guard_gtk_thread(GhStore *store)
 {
   g_return_if_fail(store != NULL);
-#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS)
+#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS) || defined(GH_STORE_GTK_GUARD)
   store->guard_gtk_thread = g_thread_self();
 #endif
+}
+
+GhStoreGtkGuard
+gh_store_gtk_guard(GhStore *store)
+{
+  g_return_val_if_fail(store != NULL, ((GhStoreGtkGuard){0}));
+#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS) || defined(GH_STORE_GTK_GUARD)
+  GhStoreGtkGuard guard = { store, store->guard_gtk_thread };
+  gh_store_debug_guard_gtk_thread(store);
+  return guard;
+#else
+  return (GhStoreGtkGuard){0};
+#endif
+}
+
+void
+gh_store_gtk_guard_clear(GhStoreGtkGuard *guard)
+{
+#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS) || defined(GH_STORE_GTK_GUARD)
+  if (guard->store)
+    guard->store->guard_gtk_thread = guard->previous_thread;
+#endif
+  *guard = (GhStoreGtkGuard){0};
 }
 
 GhStoreGtkAllowance
 gh_store_gtk_allow(GhStore *store, GhStoreGtkPhase phase)
 {
-#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS)
+#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS) || defined(GH_STORE_GTK_GUARD)
   g_assert(allowed_gtk_phase(phase));
   GhStoreGtkAllowance allowance = { g_private_get(&gtk_allowed_store),
     GPOINTER_TO_INT(g_private_get(&gtk_phase)) };
@@ -169,7 +192,7 @@ gh_store_gtk_allow(GhStore *store, GhStoreGtkPhase phase)
 void
 gh_store_gtk_allowance_clear(GhStoreGtkAllowance *allowance)
 {
-#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS)
+#if !defined(NDEBUG) || defined(GH_STORE_TEST_HOOKS) || defined(GH_STORE_GTK_GUARD)
   g_private_set(&gtk_allowed_store, allowance->previous_store);
   g_private_set(&gtk_phase, GINT_TO_POINTER(allowance->previous_phase));
 #else
@@ -3424,6 +3447,92 @@ gh_store_read_state_update(GhStore *store, gint64 conversation_id, GhStoreReadMo
   g_autofree gchar *sql = g_strdup_printf(
     "SELECT unread_count FROM conversations WHERE id = %" G_GINT64_FORMAT, conversation_id);
   return store_query_int64(store, sql, out_unread, error);
+}
+
+typedef struct {
+  GhStoreBackend backend;
+  gchar *key, *message_id;
+  GhStoreReadMove move;
+  gint64 seq;
+} WindowReadMarker;
+
+static gboolean
+write_window_read_marker(GhStore *store, gpointer data, GError **error)
+{
+  WindowReadMarker *marker = data;
+  gint64 conversation = 0, row = 0;
+  g_autoptr(GError) local = NULL;
+  if (!gh_store_find_conversation(store, marker->backend, marker->key, &conversation, &local)) {
+    if (g_error_matches(local, GH_STORE_ERROR, GH_STORE_ERROR_NOT_FOUND))
+      return TRUE; /* room was removed or only exists in memory */
+    g_propagate_error(error, g_steal_pointer(&local));
+    return FALSE;
+  }
+  sqlite3_stmt *stmt = store_prepare(store,
+    "SELECT id FROM messages WHERE conversation_id=?1 AND backend_msg_id=?2", error);
+  if (!stmt)
+    return FALSE;
+  BIND(sqlite3_bind_int64(stmt, 1, conversation));
+  BIND(bind_text(stmt, 2, marker->message_id));
+  int rc = sqlite3_step(stmt);
+  if (rc == SQLITE_ROW)
+    row = sqlite3_column_int64(stmt, 0);
+  else if (rc != SQLITE_DONE) {
+    gh_store_set_sqlite_error(store, rc, "Looking up a read marker", error);
+    goto fail;
+  }
+  g_clear_pointer(&stmt, sqlite3_finalize);
+  if (!row && marker->backend == GH_STORE_BACKEND_NIP17 && marker->move == GH_STORE_READ_LISTED) {
+    stmt = store_prepare(store,
+      "SELECT id FROM messages WHERE conversation_id=?1 AND social_hidden=0 "
+      "ORDER BY created_at DESC, backend_msg_id DESC LIMIT 1", error);
+    if (!stmt)
+      return FALSE;
+    BIND(sqlite3_bind_int64(stmt, 1, conversation));
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW)
+      row = sqlite3_column_int64(stmt, 0);
+    else if (rc != SQLITE_DONE) {
+      gh_store_set_sqlite_error(store, rc, "Looking up a read marker", error);
+      goto fail;
+    }
+    g_clear_pointer(&stmt, sqlite3_finalize);
+  }
+  return !row || gh_store_read_state_update(store, conversation, marker->move, row, marker->seq,
+                                             NULL, error);
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
+static void
+window_read_marker_done(gpointer data, const GError *error)
+{
+  (void)data;
+  if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    g_warning("Groundhog could not save a conversation read position: %s", error->message);
+}
+
+static void
+window_read_marker_free(gpointer data)
+{
+  WindowReadMarker *marker = data;
+  g_free(marker->key);
+  g_free(marker->message_id);
+  g_free(marker);
+}
+
+gboolean
+gh_store_try_queue_read_marker(GhStore *store, GhStoreBackend backend, const gchar *key,
+                               const gchar *message_id, GhStoreReadMove move, gint64 read_seq)
+{
+  if (!gh_store_has_worker(store))
+    return FALSE;
+  WindowReadMarker *marker = g_new0(WindowReadMarker, 1);
+  *marker = (WindowReadMarker){ backend, g_strdup(key), g_strdup(message_id), move, read_seq };
+  gh_store_submit_metadata(store, write_window_read_marker, window_read_marker_done, marker,
+                           window_read_marker_free);
+  return TRUE;
 }
 
 gboolean

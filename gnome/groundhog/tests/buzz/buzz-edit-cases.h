@@ -1,3 +1,39 @@
+typedef struct {
+  gboolean done;
+  GPtrArray *hits;
+} BuzzProjectedHit;
+
+static void
+buzz_projected_hit_ready(GObject *source, GAsyncResult *result, gpointer data)
+{
+  BuzzProjectedHit *projected = data;
+  g_autoptr(GError) error = NULL;
+  projected->hits = gh_nip29_room_project_search_hits_finish(GH_NIP29_ROOM(source), result, &error);
+  g_assert_no_error(error);
+  projected->done = TRUE;
+}
+
+static gboolean
+buzz_projected_hit_done(gpointer data)
+{
+  return ((BuzzProjectedHit *)data)->done;
+}
+
+static GhMessage *
+buzz_project_hit(GhNip29Room *room, const gchar *wire)
+{
+  g_autoptr(GhMessage) raw = gh_nip29_room_decode_search_event(room, wire);
+  if (!raw)
+    return NULL;
+  g_autoptr(GPtrArray) input = g_ptr_array_new();
+  g_ptr_array_add(input, raw);
+  BuzzProjectedHit projected = {0};
+  gh_nip29_room_project_search_hits_async(room, input, NULL, buzz_projected_hit_ready, &projected);
+  gh_test_spin_until(buzz_projected_hit_done, &projected);
+  g_autoptr(GPtrArray) hits = projected.hits;
+  return hits->len ? g_object_ref(hits->pdata[0]) : NULL;
+}
+
 /* Included after the Buzz relay/service and thread fixtures. */
 #include "gh-store-buzz.h"
 
@@ -133,6 +169,16 @@ buzz_test_edit_visibility_worker(void)
 
   sqlite3 *db = gh_store_get_db(f.core.store);
   g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_edit_reads, NULL), ==, SQLITE_OK);
+  g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(f.core.store);
+  NostrEvent *hidden = buzz_edit_signed(9, now - 4, BUZZ_CHAN, NULL, "filtered", FALSE, KEY_BOB);
+  g_autofree gchar *hidden_id = g_strdup(nip29_event_id(hidden));
+  nip29_store(&f.relay, hidden);
+  NostrEvent *fence = buzz_edit_signed(9, now - 4, BUZZ_CHAN, NULL, "after hidden", FALSE, KEY_BOB);
+  BuzzEditWait settled = { conversation, nip29_event_id(fence), "after hidden", NULL };
+  nip29_store(&f.relay, fence);
+  gh_test_spin_until(buzz_edit_visible, &settled);
+  g_assert_null(gh_conversation_lookup_message(conversation, hidden_id));
+
   gboolean projected = FALSE;
   gulong handler = g_signal_connect(room, "buzz-projection-changed", G_CALLBACK(edit_projection_published),
                                      &projected);
@@ -149,6 +195,7 @@ buzz_test_edit_visibility_worker(void)
   visible.edit = edit_id;
   g_assert_true(buzz_edit_visible(&visible));
   g_signal_handler_disconnect(room, handler);
+  gh_store_gtk_guard_clear(&guard);
   g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
   gh_store_conversations_close(direct);
   buzz_down(&f);
@@ -246,7 +293,7 @@ buzz_test_edit_fold(void)
   g_assert_true(gh_message_get_buzz_edit_unavailable(withheld));
   g_assert_null(gh_message_get_buzz_effective_json(withheld));
   g_autofree gchar *search_wire = nip29_event_json(original);
-  g_autoptr(GhMessage) hit = gh_nip29_room_decode_buzz_hit(room, search_wire);
+  g_autoptr(GhMessage) hit = buzz_project_hit(room, search_wire);
   g_assert_nonnull(hit);
   g_assert_true(gh_message_get_buzz_edit_unavailable(hit));
   g_clear_object(&hit);
@@ -264,7 +311,7 @@ buzz_test_edit_fold(void)
   g_assert_cmpuint(commits, ==, 0);
   g_autoptr(GhStoreNip29BuzzMessage) stored = gh_store_nip29_get_buzz_message(f.core.store, pending.room, id, NULL);
   g_assert_cmpstr(stored->body, ==, other_body);
-  hit = gh_nip29_room_decode_buzz_hit(room, search_wire);
+  hit = buzz_project_hit(room, search_wire);
   g_assert_nonnull(hit);
   g_assert_cmpstr(gh_message_get_content(hit), ==, other_body);
   g_assert_true(gh_nip29_service_reset_latest(f.core.service, model, NULL));
@@ -293,7 +340,7 @@ buzz_test_edit_fold(void)
   g_assert_true(gh_store_buzz_has_tombstone(f.core.store, pending.room, id, &deleted, NULL));
   g_assert_true(deleted);
   g_assert_null(gh_store_buzz_lookup_edit(f.core.store, pending.room, id, NULL));
-  g_assert_null(gh_nip29_room_decode_buzz_hit(room, search_wire));
+  g_assert_null(buzz_project_hit(room, search_wire));
   NostrEvent *not_loaded = buzz_edit_signed(9, at, BUZZ_CHAN, NULL, "deleted before search", FALSE, KEY_BOB);
   g_autofree gchar *not_loaded_id = g_strdup(nip29_event_id(not_loaded));
   g_autofree gchar *not_loaded_wire = nip29_event_json(not_loaded);
@@ -301,7 +348,7 @@ buzz_test_edit_fold(void)
   nip29_store(&f.relay, buzz_edit_signed(5, at + 5, BUZZ_CHAN, not_loaded_id, "", FALSE, KEY_BOB));
   BuzzPendingWait before_search = {f.core.store, pending.room, not_loaded_id};
   gh_test_spin_until(buzz_edit_pending, &before_search);
-  g_assert_null(gh_nip29_room_decode_buzz_hit(room, not_loaded_wire));
+  g_assert_null(buzz_project_hit(room, not_loaded_wire));
   g_assert_false(buzz_edit_tombstoned(&before_search)); /* Search did not promote evidence. */
 
   NostrEvent *late = buzz_edit_signed(9, at, BUZZ_CHAN, NULL, "late original", FALSE, KEY_BOB);

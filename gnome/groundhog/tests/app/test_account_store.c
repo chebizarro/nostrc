@@ -3481,10 +3481,12 @@ test_restart_pages_history(void)
 
   /* Opening it reads the listed page and nothing that is not listed. */
   GhWindow *window = window_up(&f);
+  g_auto(GhStoreGtkGuard) window_guard = gh_store_gtk_guard(gh_account_store_get_store(f.store));
   g_assert_true(gh_sidebar_page_select_relative(gh_window_get_sidebar(window), 1));
   g_assert_true(gh_conversation_view_get_conversation(view_of(window)) == room);
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(room)), ==, PAGE);
   g_assert_cmpuint(gh_conversation_get_unread_count(room), ==, HISTORY_UNREAD - PAGE);
+  gh_store_gtk_guard_clear(&window_guard);
   /* Nothing of that was written: after a restart all of it is unread. */
   window_down(window);
   stack_down(&f);
@@ -3501,6 +3503,7 @@ test_restart_pages_history(void)
   g_assert_cmpuint(gh_conversation_get_unread_count(room), ==, HISTORY_UNREAD - PAGE);
   GtkScrolledWindow *scroller = GTK_SCROLLED_WINDOW(
     gtk_widget_get_template_child(GTK_WIDGET(view), GH_TYPE_CONVERSATION_VIEW, "scroller"));
+  window_guard = gh_store_gtk_guard(gh_account_store_get_store(f.store));
   gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(scroller), 0);
   ListedWait two_pages = { room, view, PAGE + GH_CONVERSATION_WINDOW_PAGE };
   gh_test_spin_until(listed_and_idle, &two_pages);
@@ -3520,6 +3523,7 @@ test_restart_pages_history(void)
   ListedWait third_page = { room, view, PAGE + 2 * GH_CONVERSATION_WINDOW_PAGE };
   gh_test_spin_until(listed_and_idle, &third_page);
   g_assert_cmpuint(gh_conversation_get_unread_count(room), ==, 0);
+  gh_store_gtk_guard_clear(&window_guard);
   g_autoptr(GError) paging_error = NULL;
   while (gh_conversation_get_has_older(room)) {
     guint loaded = 0;
@@ -3535,9 +3539,11 @@ test_restart_pages_history(void)
   g_assert_true(gh_conversation_get_has_newer(room));
   sqlite3 *db = gh_store_get_db(gh_account_store_get_store(f.store));
   g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_window_payload, NULL), ==, SQLITE_OK);
+  window_guard = gh_store_gtk_guard(gh_account_store_get_store(f.store));
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(view), "conversation.jump-to-latest", NULL));
   ListedWait latest = { room, view, GH_CONVERSATION_WINDOW_OPEN };
   gh_test_spin_until(window_returned_to_latest, &latest);
+  gh_store_gtk_guard_clear(&window_guard);
   g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
   window_down(window);
   stack_down(&f);

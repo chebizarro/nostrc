@@ -136,6 +136,7 @@ struct _GhMlsGroup {
   guint retain_source;       /* GhClock: the next address to age out */
   GHashTable *settled;       /* url -> GINT_TO_POINTER(1 eose / 2 failed / 3 never
                               * subscribed / 4 eose, older events missing) */
+  gint64 cursor_pending;   /* highest advance queued on the worker */
   gint64 cursor;             /* everything before it was processed */
   gint64 newest;             /* newest accepted created_at this session (bounded) */
   GCancellable *live_read;   /* current serialized receive, if any */
@@ -2458,6 +2459,47 @@ group_unsubscribe(GhMlsGroup *group)
  * everything, and any allowance ahead of now would eat into the overlap),
  * never past an event held unread or dropped unread this session (so a
  * re-subscribe fetches it again). */
+typedef struct {
+  GWeakRef service;
+  GhMlsGroup *group;
+  gchar *scope;
+  gint64 cursor;
+  guint64 generation;
+} MlsCursor;
+
+static void
+mls_cursor_free(gpointer data)
+{
+  MlsCursor *save = data;
+  g_weak_ref_clear(&save->service);
+  g_object_unref(save->group);
+  g_free(save->scope);
+  g_free(save);
+}
+
+static gboolean
+write_mls_cursor(GhStore *store, gpointer data, GError **error)
+{
+  MlsCursor *save = data;
+  gint64 previous = 0;
+  return gh_store_get_cursor(store, save->scope, "", &previous, error) &&
+    (previous >= save->cursor || gh_store_set_cursor(store, save->scope, "", save->cursor, error));
+}
+
+static void
+mls_cursor_done(gpointer data, const GError *error)
+{
+  MlsCursor *save = data;
+  GhMlsGroup *group = save->group;
+  if (group->cursor_pending == save->cursor)
+    group->cursor_pending = 0;
+  g_autoptr(GhMlsService) self = g_weak_ref_get(&save->service);
+  if (!error && self && !self->disposed && self->generation == save->generation)
+    group->cursor = MAX(group->cursor, save->cursor);
+  else if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    g_message("Groundhog could not save an encrypted group's cursor: %s", error->message);
+}
+
 static void
 save_cursor(GhMlsGroup *group, gint64 cursor)
 {
@@ -2473,8 +2515,20 @@ save_cursor(GhMlsGroup *group, gint64 cursor)
   /* A refused Commit is fetched again after a restart (W24 review L2). */
   if (group->refused_json && group->refused_at > 0)
     cursor = MIN(cursor, group->refused_at);
-  if (cursor <= group->cursor)
+  if (cursor <= MAX(group->cursor, group->cursor_pending))
     return;
+  if (gh_store_has_worker(group->service->store)) {
+    MlsCursor *save = g_new0(MlsCursor, 1);
+    g_weak_ref_init(&save->service, group->service);
+    save->group = g_object_ref(group);
+    save->scope = cursor_scope(group);
+    save->cursor = cursor;
+    save->generation = group->service->generation;
+    group->cursor_pending = cursor;
+    gh_store_submit_metadata(group->service->store, write_mls_cursor, mls_cursor_done,
+                             save, mls_cursor_free);
+    return;
+  }
   g_autoptr(GError) error = NULL;
   g_autofree gchar *scope = cursor_scope(group);
   if (gh_store_set_cursor(group->service->store, scope, "", cursor, &error))
@@ -2575,6 +2629,7 @@ typedef struct {
 } HeldPass;
 
 static gboolean submit_held_read(GhMlsGroup *group, HeldPass *pass, Held *held);
+static gboolean submit_order_read(GhMlsGroup *group, GList *stored, HeldPass *held);
 static void departures_schedule(GhMlsGroup *group);
 
 static void
@@ -2588,24 +2643,27 @@ held_pass_requeue(GhMlsGroup *group, Held *held)
   g_hash_table_add(group->held_ids, held->id);
 }
 
-static void
+static gboolean
 held_pass_result(GhMlsGroup *group, HeldPass *pass, Held *held,
                  EventOutcome result, guint64 revision, gboolean retry_before)
 {
   if (result == EVENT_HELD) {
     held_pass_requeue(group, held);
-    return;
+    return FALSE;
   }
   if (!retry_before && group->retry_again)
     pass->ends = held->created_at;
+  held_free(held);
   if (revision != group->order_revision) {
+    if (submit_order_read(group, NULL, pass))
+      return TRUE;
     for (GList *l = pass->pending; l; l = l->next) {
       Held *next = l->data;
       inspect_event_order(group, next->json, &next->order);
     }
     pass->pending = g_list_sort(pass->pending, held_older_first);
   }
-  held_free(held);
+  return FALSE;
 }
 
 static void
@@ -2662,7 +2720,8 @@ continue_held_pass(GhMlsGroup *group, HeldPass *pass)
         guint64 revision = group->order_revision;
         gboolean before = group->retry_again;
         EventOutcome outcome = process_event(group, held->json, NULL, FALSE, held);
-        held_pass_result(group, pass, held, outcome, revision, before);
+        if (held_pass_result(group, pass, held, outcome, revision, before))
+          return;
       }
     }
     if (!group->retry_again)
@@ -2675,6 +2734,8 @@ continue_held_pass(GhMlsGroup *group, HeldPass *pass)
     pass->pending = group->held.head;
     g_queue_init(&group->held);
     g_hash_table_remove_all(group->held_ids);
+    if (submit_order_read(group, NULL, pass))
+      return;
     for (GList *l = pass->pending; l; l = l->next) {
       Held *held = l->data;
       inspect_event_order(group, held->json, &held->order);
@@ -3600,17 +3661,18 @@ join_held_backfill(GhMlsGroup *group, GList *mine)
  * (backfill_quiet()). */
 static gboolean submit_backfill_read(GhMlsGroup *group, Stored *stored, GList *remaining);
 
-static GList *
-backfill_after_event(GhMlsGroup *group, GList *remaining, guint64 revision)
+static void drain_backfill(GhMlsGroup *group, GList *mine);
+
+static void
+order_backfill(GhMlsGroup *group, GList *events)
 {
-  if (revision == group->order_revision)
-    return remaining;
-  remaining = join_held_backfill(group, remaining);
-  for (GList *l = remaining; l; l = l->next) {
-    Stored *next = l->data;
-    inspect_event_order(group, next->json, &next->order);
+  if (submit_order_read(group, events, NULL))
+    return;
+  for (GList *l = events; l; l = l->next) {
+    Stored *stored = l->data;
+    inspect_event_order(group, stored->json, &stored->order);
   }
-  return sort_backfill(remaining);
+  drain_backfill(group, sort_backfill(events));
 }
 
 static void
@@ -3645,7 +3707,10 @@ drain_backfill(GhMlsGroup *group, GList *mine)
       backfill_apply_legacy(group, stored);
     }
     stored_free(stored);
-    mine = backfill_after_event(group, mine, revision);
+    if (revision != group->order_revision) {
+      order_backfill(group, join_held_backfill(group, mine));
+      return;
+    }
   }
   group->backfill_draining--;
   if (!group->backfill_draining && group->retry_again)
@@ -3663,14 +3728,10 @@ flush_backfill(GhMlsGroup *group)
   group->backfill_bytes = 0;
   group->backfill_draining++;
   mine = join_held_backfill(group, mine);
-  for (GList *l = mine; l; l = l->next) {
-    Stored *stored = l->data;
-    inspect_event_order(group, stored->json, &stored->order);
-  }
   /* A Commit may change the subscription meanwhile. An asynchronous
    * continuation takes its own reference before returning. */
   g_autoptr(GhMlsGroup) keep = g_object_ref(group);
-  drain_backfill(group, sort_backfill(mine));
+  order_backfill(group, mine);
 }
 
 /* history-incomplete: some relay of this subscription ended its backfill
@@ -4403,6 +4464,19 @@ check_mls_admission(GhStore *store, gpointer data, GError **error)
 }
 
 static void
+resume_mls_updates(GhMlsGroup *group, GhMlsService *self)
+{
+  if (self && !self->disposed && group->scopes->len && !group->live_overflow && group->retry_again)
+    retry_held(group);
+  while (self && !self->disposed && !group->live_read && !g_queue_is_empty(&group->live_updates)) {
+    MlsQueuedUpdate *queued = g_queue_pop_head(&group->live_updates);
+    group->live_update_bytes -= queued->bytes;
+    apply_group_update(queued->scope, &queued->update, group, queued->backfill_flushed);
+    mls_queued_update_free(queued);
+  }
+}
+
+static void
 live_mls_read_done(gpointer data, const GError *error)
 {
   MlsLiveRead *read = data;
@@ -4500,7 +4574,10 @@ live_mls_read_done(gpointer data, const GError *error)
   if (read->backfill) {
     if (same_subscription && !error && !group->live_overflow && listening(group)) {
       GList *remaining = g_steal_pointer(&read->remaining);
-      drain_backfill(group, backfill_after_event(group, remaining, read->order_revision));
+      if (read->order_revision != group->order_revision)
+        order_backfill(group, join_held_backfill(group, remaining));
+      else
+        drain_backfill(group, remaining);
       if (group->live_read)
         return;
     } else {
@@ -4519,8 +4596,9 @@ live_mls_read_done(gpointer data, const GError *error)
     group->held_processing = 0;
     HeldPass *pass = g_steal_pointer(&read->held_pass);
     if (same_subscription && !error && !group->live_overflow) {
-      held_pass_result(group, pass, g_steal_pointer(&read->held), held_outcome,
-                       read->order_revision, read->retry_before);
+      if (held_pass_result(group, pass, g_steal_pointer(&read->held), held_outcome,
+                           read->order_revision, read->retry_before))
+        return;
       continue_held_pass(group, pass);
       if (group->live_read)
         return;
@@ -4550,15 +4628,8 @@ live_mls_read_done(gpointer data, const GError *error)
       group_set_read(group, GH_MLS_READ_DISCONNECTED);
     }
   }
-  if (self && !self->disposed && !error && group->scopes->len &&
-      !group->live_overflow && group->retry_again)
-    retry_held(group);
-  while (self && !self->disposed && !group->live_read && !g_queue_is_empty(&group->live_updates)) {
-    MlsQueuedUpdate *queued = g_queue_pop_head(&group->live_updates);
-    group->live_update_bytes -= queued->bytes;
-    apply_group_update(queued->scope, &queued->update, group, queued->backfill_flushed);
-    mls_queued_update_free(queued);
-  }
+  if (!error)
+    resume_mls_updates(group, self);
 }
 
 static gboolean
@@ -4567,6 +4638,161 @@ can_submit_mls_read(GhMlsGroup *group)
   GhMlsService *self = group->service;
   return !group->live_read && gh_store_has_worker(self->store) &&
     account_matches_model(self) && listening(group);
+}
+
+/* Order inspection reads Marmot's current epoch and retained secrets. Keep
+ * the batch private until the worker finishes, then resume the same receive
+ * queue; a relay EOSE cannot overtake it. */
+typedef struct {
+  GWeakRef service;
+  GhMlsGroup *group;
+  GCancellable *cancel;
+  guint64 generation, revision;
+  GList *stored;
+  HeldPass *pass;
+  gchar *id;
+  MarmotConfig config;
+} MlsOrderRead;
+
+static void
+mls_order_read_free(gpointer data)
+{
+  MlsOrderRead *job = data;
+  g_weak_ref_clear(&job->service);
+  g_object_unref(job->group);
+  g_object_unref(job->cancel);
+  g_list_free_full(job->stored, stored_free);
+  if (job->pass) {
+    g_list_free_full(job->pass->pending, held_free);
+    g_free(job->pass);
+  }
+  g_free(job->id);
+  g_free(job);
+}
+
+static gboolean
+read_mls_order(GhStore *store, gpointer data, GError **error)
+{
+  MlsOrderRead *job = data;
+  MarmotStorage *storage = NULL;
+  Marmot *engine = worker_marmot_new(store, &job->config, &storage, error);
+  if (!engine)
+    return FALSE;
+  MarmotGroupId gid = { 0 };
+  if (gid_from_hex(job->id, &gid)) {
+    for (GList *l = job->pass ? job->pass->pending : job->stored;
+         l && !g_cancellable_is_cancelled(job->cancel); l = l->next) {
+      Held *held = job->pass ? l->data : NULL;
+      Stored *stored = job->pass ? NULL : l->data;
+      EventOrder *order = held ? &held->order : &stored->order;
+      if (order->known || (order->inspected && order->revision == job->revision))
+        continue;
+      order->inspected = TRUE;
+      order->revision = job->revision;
+      order->known = marmot_inspect_message_order(engine, &gid,
+        held ? held->json : stored->json, &order->key) == MARMOT_OK;
+    }
+  }
+  GError *cause = gh_store_marmot_take_error(storage);
+  marmot_group_id_free(&gid);
+  marmot_free(engine);
+  if (cause) {
+    g_propagate_error(error, cause);
+    return FALSE;
+  }
+  return !g_cancellable_set_error_if_cancelled(job->cancel, error);
+}
+
+static void
+mls_order_read_done(gpointer data, const GError *error)
+{
+  MlsOrderRead *job = data;
+  GhMlsGroup *group = job->group;
+  g_autoptr(GhMlsService) self = g_weak_ref_get(&job->service);
+  gboolean current = self && !self->disposed && self->generation == job->generation &&
+    account_matches_model(self);
+  g_clear_object(&group->live_read);
+  if (job->pass)
+    group->held_processing = 0;
+  if (current && !error && !group->live_overflow && listening(group)) {
+    /* Discard peeks from a state superseded while the worker was running. */
+    if (job->revision != group->order_revision) {
+      for (GList *l = job->pass ? job->pass->pending : job->stored; l; l = l->next) {
+        EventOrder *order = job->pass ? &((Held *)l->data)->order : &((Stored *)l->data)->order;
+        if (order->revision == job->revision)
+          *order = (EventOrder){ 0 };
+      }
+    }
+    if (job->pass) {
+      HeldPass *pass = g_steal_pointer(&job->pass);
+      if (job->revision == group->order_revision || !submit_order_read(group, NULL, pass)) {
+        pass->pending = g_list_sort(pass->pending, held_older_first);
+        continue_held_pass(group, pass);
+      }
+    } else if (job->revision == group->order_revision) {
+      drain_backfill(group, sort_backfill(g_steal_pointer(&job->stored)));
+    } else {
+      order_backfill(group, g_steal_pointer(&job->stored));
+    }
+  } else {
+    if (current && group->active) {
+      if (job->pass) {
+        for (GList *l = job->pass->pending; l; l = l->next)
+          held_pass_requeue(group, l->data);
+        g_clear_pointer(&job->pass->pending, g_list_free);
+      } else {
+        for (GList *l = job->stored; l; l = l->next)
+          backfill_return_held(group, l->data);
+      }
+    }
+    if (job->pass)
+      group->retrying = FALSE;
+    else
+      group->backfill_draining--;
+    if (current && error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+      g_message("Groundhog could not order encrypted group history: %s", error->message);
+      group_unsubscribe(group);
+      group_set_read(group, GH_MLS_READ_DISCONNECTED);
+      return;
+    }
+  }
+  if (!group->live_read)
+    resume_mls_updates(group, self);
+}
+
+static gboolean
+submit_order_read(GhMlsGroup *group, GList *stored, HeldPass *held)
+{
+  if (!can_submit_mls_read(group))
+    return FALSE;
+  gboolean needs_inspection = FALSE;
+  for (GList *l = held ? held->pending : stored; l; l = l->next) {
+    const EventOrder *order = held ? &((Held *)l->data)->order : &((Stored *)l->data)->order;
+    if (!order->known && (!order->inspected || order->revision != group->order_revision)) {
+      needs_inspection = TRUE;
+      break;
+    }
+  }
+  if (!needs_inspection)
+    return FALSE;
+  GhMlsService *self = group->service;
+  MlsOrderRead *job = g_new0(MlsOrderRead, 1);
+  g_weak_ref_init(&job->service, self);
+  job->group = g_object_ref(group);
+  job->generation = self->generation;
+  job->revision = group->order_revision;
+  job->stored = stored;
+  job->pass = held;
+  if (held)
+    group->held_processing = g_list_length(held->pending);
+  job->id = g_strdup(group->gid_hex);
+  job->config = marmot_config_default();
+  job->config.allow_unproven_members = self->allow_unproven;
+  job->config.keep_first_add_permissive = upgrade_permissive();
+  group->live_read = g_cancellable_new();
+  job->cancel = g_object_ref(group->live_read);
+  gh_store_submit_read(self->store, read_mls_order, mls_order_read_done, job, mls_order_read_free);
+  return TRUE;
 }
 
 static void

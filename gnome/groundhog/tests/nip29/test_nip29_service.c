@@ -1778,6 +1778,7 @@ test_live_worker(gconstpointer data)
   /* Hold the SQLite writer while dispatching the ordered frames directly
    * through the scope. Neither publication nor the later notices can settle. */
   g_assert_true(gh_store_begin(f.store, NULL));
+  g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(f.store);
   gh_relay_scope_event(tap.scope, relay.url, post_json);
   gh_relay_scope_event(tap.scope, relay.url, remove_json);
   if (catchup)
@@ -1785,12 +1786,16 @@ test_live_worker(gconstpointer data)
   else
     gh_relay_scope_notice(tap.scope, relay.url, GH_RELAY_NOTICE_DISCONNECTED, NULL, FALSE, NULL);
   g_assert_cmpuint(published, ==, 0);
-  g_assert_cmpint(stored_group_cursor(f.store), ==, baseline);
+
   g_assert_cmpint(gh_nip29_room_get_read_state(room), ==,
                   catchup ? GH_NIP29_READ_SYNCING : GH_NIP29_READ_LIVE);
+  gh_store_gtk_guard_clear(&guard);
+  g_assert_cmpint(stored_group_cursor(f.store), ==, baseline);
   gh_store_rollback(f.store);
 
+  guard = gh_store_gtk_guard(f.store);
   wait_read(room, catchup ? GH_NIP29_READ_LIVE : GH_NIP29_READ_DISCONNECTED);
+  gh_store_gtk_guard_clear(&guard);
   if (fail_write)
     g_test_assert_expected_messages();
   g_assert_cmpuint(published, ==, fail_write ? 0 : 1);
@@ -1812,9 +1817,7 @@ test_live_worker(gconstpointer data)
 }
 
 typedef struct {
-  GhStore *store;
   guint settled;
-  gboolean complete;
 } WorkerHistoryResult;
 
 static void
@@ -1833,16 +1836,6 @@ on_worker_history_page(GhNip29Room *room, gboolean committed, gpointer data)
   (void)room;
   WorkerHistoryResult *result = data;
   result->settled = committed ? 1 : 2;
-  g_autoptr(GError) error = NULL;
-  g_autoptr(GPtrArray) records = gh_store_nip29_list_groups(result->store, &error);
-  g_assert_no_error(error);
-  g_assert_cmpuint(records->len, ==, 1);
-  GhStoreNip29Group *record = g_ptr_array_index(records, 0);
-  json_t *snapshot = json_loads(record->state_json, 0, NULL);
-  g_assert_nonnull(snapshot);
-  result->complete = g_strcmp0(json_string_value(json_object_get(snapshot, "history_state")),
-                               "complete") == 0;
-  json_decref(snapshot);
 }
 
 static void
@@ -1889,7 +1882,7 @@ test_history_worker(gconstpointer data)
   g_assert_nonnull(conversation);
   g_assert_nonnull(tap.scope);
   GhRelayScope *live_scope = gh_relay_scope_ref(tap.scope);
-  WorkerHistoryResult result = { .store = f.store };
+  WorkerHistoryResult result = {0};
   guint published = 0;
   g_signal_connect(room, "history-page", G_CALLBACK(on_worker_history_page), &result);
   g_signal_connect(f.model, "message-added", G_CALLBACK(count_worker_message), &published);
@@ -1910,13 +1903,17 @@ test_history_worker(gconstpointer data)
   nostr_event_free(post);
 
   g_assert_true(gh_store_begin(f.store, NULL));
+  g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(f.store);
   gh_relay_scope_event(tap.scope, relay.url, json);
   gh_relay_scope_eose(tap.scope, relay.url);
   g_assert_cmpuint(published, ==, 0);
   g_assert_cmpuint(result.settled, ==, 0);
   g_assert_true(gh_nip29_room_history_pending(room));
+  gh_store_gtk_guard_clear(&guard);
   gh_store_rollback(f.store);
 
+  /* The overlap case intentionally grabs the writer in a fixture signal
+   * handler. The ordinary and rollback cases guard the complete page. */
   if (overlap) {
     wait_count(&published, 1);
     /* Admission has committed and its completion has submitted the page's
@@ -1925,11 +1922,12 @@ test_history_worker(gconstpointer data)
     gh_relay_scope_eose(live_scope, relay.url);
     gh_store_rollback(f.store);
   }
+  guard = gh_store_gtk_guard(f.store);
   wait_count(&result.settled, 1);
+  gh_store_gtk_guard_clear(&guard);
   if (fail_checkpoint)
     g_test_assert_expected_messages();
   g_assert_cmpuint(result.settled, ==, fail_checkpoint ? 2 : 1);
-  g_assert_cmpint(result.complete, ==, overlap);
   g_assert_cmpuint(published, ==, 1);
   g_clear_pointer(&records, g_ptr_array_unref);
   records = gh_store_nip29_list_groups(f.store, &error);
@@ -1937,6 +1935,8 @@ test_history_worker(gconstpointer data)
   record = g_ptr_array_index(records, 0);
   json_t *snapshot = json_loads(record->state_json, 0, NULL);
   g_assert_nonnull(snapshot);
+  g_assert_cmpint(g_strcmp0(json_string_value(json_object_get(snapshot, "history_state")),
+                            "complete") == 0, ==, overlap);
   g_assert_cmpint(json_integer_value(json_object_get(snapshot, "oldest_until")), ==,
                   fail_checkpoint ? at + 1 : at);
   json_decref(snapshot);
@@ -2596,6 +2596,7 @@ test_timeline_worker(void)
 
   sqlite3 *db = gh_store_get_db(f.store);
   g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_timeline, NULL), ==, SQLITE_OK);
+  g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(f.store);
   gh_conversation_window_clear(conversation);
   g_assert_cmpuint(load_timeline(&f, conversation, GH_STORE_NIP29_PAGE_LATEST), ==, 2);
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
@@ -2616,6 +2617,7 @@ test_timeline_worker(void)
   gh_conversation_restore(conversation, one, &tail);
   g_assert_cmpuint(load_timeline(&f, conversation, GH_STORE_NIP29_PAGE_OLDER), ==, 1);
   g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
+  gh_store_gtk_guard_clear(&guard);
   g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
   fixture_down(&f);
   nip29_relay_clear(&relay);

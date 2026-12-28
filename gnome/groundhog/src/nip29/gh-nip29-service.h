@@ -393,6 +393,9 @@ gboolean gh_nip29_room_history_pending(GhNip29Room *room);
 /* Apply a separately fetched and verified ID lookup as explicit history. Do
  * not pass a hit from the search response itself. */
 gboolean gh_nip29_room_admit_history_lookup(GhNip29Room *room, GhMessage *message, GError **error);
+void gh_nip29_room_admit_history_lookup_async(GhNip29Room *, GhMessage *, GCancellable *,
+                                             GAsyncReadyCallback, gpointer);
+gboolean gh_nip29_room_admit_history_lookup_finish(GhNip29Room *, GAsyncResult *, GError **);
 void gh_nip29_room_page_history_async(GhNip29Room *, GhConversation *, gboolean newer,
                                        GCancellable *, GAsyncReadyCallback, gpointer);
 gint gh_nip29_room_page_history_finish(GhNip29Room *, GAsyncResult *, GError **);
@@ -434,8 +437,12 @@ GhNip29Op *gh_nip29_service_enqueue_buzz_admin_finish(GhNip29Service *, GAsyncRe
 gboolean gh_nip29_room_get_buzz_dm(GhNip29Room *);
 GStrv gh_nip29_room_dup_buzz_dm_peers(GhNip29Room *);
 void gh_nip29_room_set_buzz_dm_names(GhNip29Room *, GHashTable *names);
-/* Decode a read-only hit with the same authority as the managed timeline. */
-GhMessage *gh_nip29_room_decode_buzz_hit(GhNip29Room *, const gchar *json);
+/* Verify a signed candidate without store I/O, then project its current
+ * visibility and edits on the account worker before showing it. */
+GhMessage *gh_nip29_room_decode_search_event(GhNip29Room *, const gchar *json);
+void gh_nip29_room_project_search_hits_async(GhNip29Room *, GPtrArray *, GCancellable *,
+                                             GAsyncReadyCallback, gpointer);
+GPtrArray *gh_nip29_room_project_search_hits_finish(GhNip29Room *, GAsyncResult *, GError **);
 /* "managed-auth-refused" (url, raw detail) is matched AUTH evidence. */
 G_END_DECLS
 #endif

@@ -232,6 +232,12 @@ void gh_store_close(GhStore *store);
  * SQLite entry on that thread then requires a named transitional allowance.
  * Release builds leave the guard off. No allowance is implicit. */
 void gh_store_debug_guard_gtk_thread(GhStore *store);
+/* Arm an entire asynchronous test phase, including its owner completion.
+ * Cleanup restores the previous enrollment; it grants no SQL allowance. */
+typedef struct { GhStore *store; GThread *previous_thread; } GhStoreGtkGuard;
+GhStoreGtkGuard gh_store_gtk_guard(GhStore *store);
+void gh_store_gtk_guard_clear(GhStoreGtkGuard *guard);
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(GhStoreGtkGuard, gh_store_gtk_guard_clear)
 typedef enum {
   GH_STORE_GTK_ACCOUNT_LIFECYCLE = 1, /* connection retirement after consumers detach */
 } GhStoreGtkPhase;
@@ -539,6 +545,11 @@ gboolean gh_store_read_state_update(GhStore *store, gint64 conversation_id,
                                     gint64 *out_unread, GError **error);
 /* The message's arrival sequence in its room (messages.seq; 0 for a row
  * stored before schema v4). NOT_FOUND if absent. */
+/* Queue a read position captured from a displayed window. FALSE means
+ * workerless; the caller may then use the synchronous compatibility path. */
+gboolean gh_store_try_queue_read_marker(GhStore *, GhStoreBackend, const gchar *backend_key,
+                                       const gchar *message_id, GhStoreReadMove, gint64 read_seq);
+
 gboolean gh_store_message_seq(GhStore *store, gint64 message_row, gint64 *out_seq,
                               GError **error);
 
