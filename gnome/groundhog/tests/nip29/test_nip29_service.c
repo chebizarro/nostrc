@@ -1532,12 +1532,16 @@ test_reactions_after_account_switch(void)
   g_assert_nonnull(message);
   g_autofree gchar *target_id = g_strdup(gh_message_get_rumor_id(message));
   g_autofree gchar *target_pubkey = g_strdup(gh_message_get_sender(message));
+  g_autoptr(GBytes) key = fixture_key();
+  g_assert_true(gh_store_enable_worker(f.store, key, NULL));
+  g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(f.store);
   post_peer_reaction(&relay, target_id, "👍", nip29_now(&relay));
   Nip29ReactionWait first_wait = { &reactions, target_id, 1 };
   gh_test_spin_until(nip29_reaction_reached, &first_wait);
   /* The reaction checkpoint is independent of the chat cursor. */
   live_post(&relay, KEY_BOB, "switch-reactions", "newer chat cursor");
   wait_messages(f.model, room_id, 2);
+  gh_store_gtk_guard_clear(&guard);
   g_autoptr(GError) error = NULL;
 
   g_settings_set_string(f.settings, "current-npub", npub_bob);
@@ -1683,7 +1687,7 @@ count_worker_message(GhConversationStore *model, GhConversation *room, GhMessage
 }
 
 static gint64
-stored_group_cursor(GhStore *store)
+stored_group_position(GhStore *store, const gchar *field)
 {
   g_autoptr(GError) error = NULL;
   g_autoptr(GPtrArray) groups = gh_store_nip29_list_groups(store, &error);
@@ -1692,23 +1696,31 @@ stored_group_cursor(GhStore *store)
   GhStoreNip29Group *group = g_ptr_array_index(groups, 0);
   json_t *record = json_loads(group->state_json, 0, NULL);
   g_assert_nonnull(record);
-  json_t *cursor = json_object_get(record, "cursor");
+  json_t *cursor = json_object_get(record, field);
   g_assert_true(json_is_integer(cursor));
   gint64 result = json_integer_value(cursor);
   json_decref(record);
   return result;
 }
 
+static gint64
+stored_group_cursor(GhStore *store)
+{
+  return stored_group_position(store, "cursor");
+}
+
 typedef struct {
   gboolean done;
   gint64 cursor;
+  const gchar *field;
 } RoomSaveBarrier;
 
 static gboolean
 read_saved_room_cursor(GhStore *store, gpointer data, GError **error)
 {
   (void)error;
-  ((RoomSaveBarrier *)data)->cursor = stored_group_cursor(store);
+  RoomSaveBarrier *barrier = data;
+  barrier->cursor = stored_group_position(store, barrier->field ? barrier->field : "cursor");
   return TRUE;
 }
 
@@ -2795,6 +2807,9 @@ test_delete_messages(void)
   g_autofree gchar *never_id = g_strdup(nip29_event_id(never));
   TextWait never_wait = { &f, room, "never mind" };
   gh_test_spin_until(text_listed, &never_wait);
+  g_autoptr(GBytes) key = fixture_key();
+  g_assert_true(gh_store_enable_worker(f.store, key, NULL));
+  g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(f.store);
   member_deletes(&relay, KEY_BOB, "pizza", mine_id);
   member_deletes(&relay, KEY_BOB, "pizza", never_id);
   gh_test_spin_until(text_unlisted, &never_wait);
@@ -2806,13 +2821,16 @@ test_delete_messages(void)
                                         "deleted before it came");
   g_autofree gchar *late_id = g_strdup(nip29_event_id(late));
   member_deletes(&relay, KEY_BOB, "pizza", late_id);
-  MarkerWait marker = { f.store, hex_bob };
-  gh_test_spin_until(marker_kept, &marker);
   nip29_store(&relay, late);
   live_post(&relay, KEY_BOB, "pizza", "after the late one");
   TextWait after_late = { &f, room, "after the late one" };
   gh_test_spin_until(text_listed, &after_late);
   g_assert_null(listed_text(&f, room, "deleted before it came"));
+
+  gh_store_gtk_guard_clear(&guard);
+
+  MarkerWait marker = { f.store, hex_bob };
+  g_assert_true(marker_kept(&marker));
 
   /* Delete for Me of Bob's message: here only; the relay keeps it. */
   g_assert_true(gh_nip29_service_delete_message(f.service, room, old_note_id, FALSE, &error));
@@ -3210,6 +3228,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/buzz-service/admission", buzz_test_admission);
   g_test_add_func("/groundhog/buzz-service/thread-paths", buzz_test_thread_paths);
   g_test_add_func("/groundhog/buzz-service/edit-fold", buzz_test_edit_fold);
+  g_test_add_func("/groundhog/buzz-service/live-control-worker", buzz_test_live_control_worker);
   g_test_add_func("/groundhog/buzz-service/edit-visibility-worker", buzz_test_edit_visibility_worker);
   g_test_add_func("/groundhog/buzz-service/edit-save", buzz_test_edit_save);
   g_test_add_func("/groundhog/buzz-service/edit-archive", buzz_test_edit_archive);

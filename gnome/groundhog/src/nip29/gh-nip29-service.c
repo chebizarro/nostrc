@@ -12,6 +12,7 @@
 #include "gh-store-nip29.h"
 #include "gh-reaction.h"
 #include "gh-reaction-store.h"
+#include "gh-store-reactions.h"
 
 #include <glib/gi18n.h>
 #include <json-glib/json-glib.h>
@@ -173,6 +174,7 @@ struct _GhNip29Room {
                                 * back incomplete: the cursor stays */
   gboolean catchup_partial;    /* a gap at or after the pinned live cursor */
   gboolean backfilled;         /* the group's first EOSE ever came */
+  guint live_controls_pending; /* worker transactions authorized by this room */
   guint64 admission_generation; /* invalidate publication across room-access changes */
   gint64 joined_at;            /* local time of the last join request: older is history */
   gint64 left_at;              /* local time of the last leave request */
@@ -420,8 +422,11 @@ room_set_join(GhNip29Room *room, GhNip29JoinState join, gint64 at, const gchar *
     room->evidence_at = at;
   room_set_detail(room, detail);
   if (room->join != join) {
-    if (was_subscribed != join_subscribed(join))
+    if (was_subscribed != join_subscribed(join)) {
+      if (room->live_controls_pending)
+        gh_store_invalidate_work(room->service->store);
       room->admission_generation++;
+    }
     room->join = join;
     room_notify(room, ROOM_PROP_JOIN_STATE);
   }
@@ -705,7 +710,7 @@ room_save_now(gpointer data)
   GhNip29Service *self = room->service;
   if (!self || !self->store)
     return G_SOURCE_REMOVE;
-  if (!gh_store_has_worker(self->store) || room->conversation_id <= 0) {
+  if (!gh_store_has_worker(self->store)) {
     room_save_sync(room);
     return G_SOURCE_REMOVE;
   }
@@ -1030,30 +1035,6 @@ room_forget_event(GhNip29Room *room, const gchar *event_id)
   g_autoptr(GError) error = NULL;
   if (self->store && !gh_store_nip29_delete_message(self->store, room->room_id, event_id, &error))
     g_warning("Groundhog could not delete a removed group message: %s", error->message);
-}
-
-/* A member's NIP-09 request (groundhog/deletion): @event_id leaves the room,
- * the timeline ring and the store only if @author wrote it in this group;
- * the relay deleted it too if it honours NIP-09, so it is no longer cited
- * as `previous`. A request whose message is not stored yet is kept by the
- * store for when it comes (nostrc-419wf). */
-static gboolean
-room_honour_deletion(GhNip29Room *room, const gchar *event_id, const gchar *author,
-                     GError **error)
-{
-  GhNip29Service *self = room->service;
-  if (!self->store || !gh_nip29_is_hex64(event_id))
-    return TRUE;
-  gboolean deleted = FALSE;
-  if (!gh_store_delete_message(self->store, GH_STORE_BACKEND_NIP29, room->room_id, event_id,
-                               author, &deleted, error))
-    return FALSE;
-  if (deleted) {
-    if (gh_nip29_timeline_remove(room->timeline, event_id))
-      room_save(room);
-    gh_conversation_store_remove_message(self->conversations, event_id);
-  }
-  return TRUE;
 }
 
 static void
@@ -2639,71 +2620,173 @@ room_recover_edit(GhNip29Room *room, const gchar *id)
     room_relay(room), room_group_id(room), id, read->cancel, recovery_ready, read);
 }
 
-static gboolean
-room_buzz_delete_target(GhNip29Room *room, const NostrEvent *event, const gchar *wire,
-                        const gchar *target, gboolean moderator, GError **error)
+typedef struct {
+  RoomAdmission binding;  /* room is used only by the owner context */
+  gchar *key, *channel, *relay, *pin;
+  gint64 row, now;
+  gboolean managed, forum, stream, edit_incomplete;
+  GhMessagePolicyClassifier *classifier;
+} ControlRoom;
+
+static void
+control_room_free(gpointer data)
+{
+  ControlRoom *copy = data;
+  g_object_unref(copy->binding.room);
+  g_free(copy->key);
+  g_free(copy->channel);
+  g_free(copy->relay);
+  g_free(copy->pin);
+  g_clear_pointer(&copy->classifier, gh_message_policy_classifier_free);
+  g_free(copy);
+}
+
+static ControlRoom *
+control_room_new(GhNip29Room *room, gboolean edits)
 {
   GhNip29Service *self = room->service;
-  gboolean deleted = FALSE, evicted = FALSE, changed = FALSE, was_winner = FALSE;
+  ControlRoom *copy = g_new0(ControlRoom, 1);
+  copy->binding = (RoomAdmission){ .room = g_object_ref(room), .joined_at = room->joined_at,
+    .left_at = room->left_at, .managed_epoch = room_managed_epoch(room),
+    .generation = room->admission_generation };
+  copy->key = g_strdup(room->room_id);
+  copy->channel = g_strdup(room_group_id(room));
+  copy->relay = g_strdup(room_relay(room));
+  copy->pin = g_strdup(workflow_pin_for_room(room->room_id, self));
+  copy->row = room->conversation_id;
+  copy->now = now_unix(self);
+  copy->managed = room->buzz_managed;
+  copy->forum = room->buzz_forum;
+  copy->stream = room->buzz_stream;
+  copy->edit_incomplete = room->buzz_edit_incomplete;
+  GhMessagePolicy *policy = edits ? gh_conversation_store_get_policy(self->conversations) : NULL;
+  if (policy && !(copy->classifier = gh_message_policy_capture_classifier(policy))) {
+    control_room_free(copy);
+    return NULL;
+  }
+  return copy;
+}
+
+typedef struct {
+  ControlRoom *room;
+  gchar *target;
+  GhMessage *message;
+  gboolean deleted, evicted, changed, notify, reaction_deleted;
+} ControlDeletion;
+
+static void
+control_deletion_free(gpointer data)
+{
+  ControlDeletion *deletion = data;
+  g_free(deletion->target);
+  g_clear_object(&deletion->message);
+  g_free(deletion);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ControlRoom, control_room_free)
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ControlDeletion, control_deletion_free)
+
+/* The caller owns the transaction, including any reaction tombstone. */
+static gboolean
+write_buzz_deletion(GhStore *store, const NostrEvent *event, const gchar *wire,
+                   const gchar *event_id, gboolean moderator, ControlDeletion *deletion,
+                   GError **error)
+{
+  ControlRoom *room = deletion->room;
+  const gchar *target = deletion->target;
+  gboolean was_winner = FALSE;
   g_autofree gchar *original_id = NULL;
-  g_autoptr(GhMessage) message = NULL;
-  g_autoptr(GhStoreNip29BuzzMessage) row = NULL;
-  g_autoptr(GError) lookup_error = NULL;
-  if (!gh_store_begin(self->store, error))
+  if (!gh_buzz_edit_delete(store, room->row, room->channel, event, wire,
+        event_id, target, moderator, &original_id, &deletion->deleted, &deletion->evicted,
+        room->edit_incomplete ? &was_winner : NULL, error))
     return FALSE;
-  gchar id[65];
-  if (nostr_event_compute_id(event, id) != NOSTR_EVENT_VALIDATION_OK ||
-      !gh_buzz_edit_delete(self->store, room->conversation_id, room_group_id(room), event, wire,
-       id, target, moderator, &original_id, &deleted, &evicted,
-       room->buzz_edit_incomplete ? &was_winner : NULL, error))
-    goto fail;
-  if (deleted && !gh_store_nip29_delete_message(self->store, room->room_id, target, error))
-    goto fail;
+  if (deletion->deleted && !gh_store_nip29_delete_message(store, room->key, target, error))
+    return FALSE;
   if (original_id) {
-    row = gh_store_nip29_get_buzz_message(self->store, room->conversation_id, original_id, &lookup_error);
+    g_autoptr(GError) lookup_error = NULL;
+    g_autoptr(GhStoreNip29BuzzMessage) row =
+      gh_store_nip29_get_buzz_message(store, room->row, original_id, &lookup_error);
     if (lookup_error) {
       g_propagate_error(error, g_steal_pointer(&lookup_error));
-      goto fail;
+      return FALSE;
     }
     if (row) {
-      message = room_new_message(room, row->raw_json, error);
-      if (!message)
-        goto fail;
+      deletion->message = decode_room_message(gh_store_get_account_pubkey(store), room->relay,
+        room->key, room->pin, TRUE, room->forum, room->stream, room->now, row->raw_json, NULL, error);
+      if (!deletion->message)
+        return FALSE;
       if (was_winner || !row->body) {
-        if (!gh_store_buzz_withhold_projection(self->store, room->conversation_id, original_id, error))
-          goto fail;
-        gh_message_set_buzz_edit_unavailable(message, TRUE);
-      } else if (!gh_buzz_edit_restore(self->store, room->conversation_id, message, error) ||
-                 !room_store_projection(room, message, &changed, error)) {
-        goto fail;
+        if (!gh_store_buzz_withhold_projection(store, room->row, original_id, error))
+          return FALSE;
+        gh_message_set_buzz_edit_unavailable(deletion->message, TRUE);
+      } else {
+        GhMessageDisposition disposition = GH_MESSAGE_INCLUDE;
+        if (!gh_buzz_edit_restore(store, room->row, deletion->message, error) ||
+            (room->classifier && !gh_message_policy_classifier_classify(room->classifier,
+                deletion->message, &disposition, error)) ||
+            !store_buzz_projection(store, room->row, deletion->message, disposition,
+                                   &deletion->changed, error))
+          return FALSE;
       }
     }
   }
-  if (!gh_store_commit(self->store, error))
-    return FALSE;
-  if (evicted)
+  deletion->notify = deletion->deleted || deletion->message ||
+    gh_buzz_edit_channel_matches(event, room->channel, FALSE);
+  return TRUE;
+}
+
+static void
+publish_control_deletion(GhNip29Service *self, ControlDeletion *deletion)
+{
+  GhNip29Room *room = deletion->room->binding.room;
+  if (deletion->evicted)
     for (guint i = 0; i < self->rooms->len; i++) {
-      GhNip29Room *candidate = g_ptr_array_index(self->rooms, i);
-      if (g_str_equal(room_relay(candidate), room_relay(room)))
+      GhNip29Room *candidate = self->rooms->pdata[i];
+      if (g_str_equal(room_relay(candidate), deletion->room->relay))
         candidate->buzz_edit_incomplete = TRUE;
     }
-  if (deleted) {
-    gh_conversation_store_remove_room_message(self->conversations, room->room_id, target);
-    if (gh_nip29_timeline_remove(room->timeline, target))
+  if (deletion->deleted) {
+    if (gh_nip29_timeline_remove(room->timeline, deletion->target))
       room_save(room);
+    gh_conversation_store_remove_room_message(self->conversations, room->room_id, deletion->target);
+    if (room->service != self)
+      return;
   }
   gboolean refreshing = FALSE;
+  GhMessage *message = deletion->message;
   if (message) {
-    refreshing = room_show_projection(room, message, changed);
+    refreshing = room_show_projection(room, message, deletion->changed);
     if (gh_message_get_buzz_edit_unavailable(message))
-      room_recover_edit(room, original_id);
+      room_recover_edit(room, gh_message_get_rumor_id(message));
   }
-  if (!refreshing && (deleted || message || gh_buzz_edit_channel_matches(event, room_group_id(room), FALSE)))
+  if (!refreshing && deletion->notify && room->service == self)
     g_signal_emit(room, room_signals[ROOM_SIGNAL_BUZZ_PROJECTION], 0);
+}
+
+/* The explicit local-operation path, not relay delivery. */
+static gboolean
+room_buzz_delete_target(GhNip29Room *room, const NostrEvent *event, const gchar *wire,
+                       const gchar *target, gboolean moderator, GError **error)
+{
+  g_autoptr(ControlRoom) copy = control_room_new(room, TRUE);
+  if (!copy)
+    return FALSE;
+  g_autoptr(ControlDeletion) deletion = g_new0(ControlDeletion, 1);
+  deletion->room = copy;
+  deletion->target = g_strdup(target);
+  g_autoptr(GhNip29Service) self = g_object_ref(room->service);
+  gchar id[65];
+  if (nostr_event_compute_id(event, id) != NOSTR_EVENT_VALIDATION_OK ||
+      !gh_store_begin(self->store, error))
+    return FALSE;
+  if (!write_buzz_deletion(self->store, event, wire, id, moderator, deletion, error)) {
+    gh_store_rollback(self->store);
+    return FALSE;
+  }
+  if (!gh_store_commit(self->store, error))
+    return FALSE;
+  publish_control_deletion(self, deletion);
   return TRUE;
-fail:
-  gh_store_rollback(self->store);
-  return FALSE;
 }
 
 static void
@@ -2726,46 +2809,288 @@ room_buzz_moderation(GhNip29Room *room, const NostrEvent *event, const gchar *wi
   }
 }
 
+typedef struct {
+  GPtrArray *rooms, *deletions;
+  LiveDelivery *delivery;
+  GhReactionStore *reactions;  /* publication only */
+  NostrEvent *event;
+  gchar *wire;
+  gchar id[65];
+  gboolean tagless, backfill;
+  ControlRoom *advance;
+  GhReaction *reaction;
+  gboolean publish_reaction;
+} LiveControl;
+
 static void
-relay_buzz_tagless_deletion(Relay *relay, const NostrEvent *event, const gchar *wire)
+live_control_free(gpointer data)
 {
-  const NostrTags *tags = nostr_event_get_tags(event);
-  for (gsize i = 0; i < nostr_tags_size(tags); i++) {
-    const NostrTag *tag = nostr_tags_get(tags, i);
-    if (g_strcmp0(nostr_tag_get_key(tag), "e") != 0 || !nostr_tag_get_value(tag))
-      continue;
-    g_autofree gchar *id = g_ascii_strdown(nostr_tag_get_value(tag), -1);
-    if (!gh_nip29_is_hex64(id))
-      continue;
-    GhNip29Room *match = NULL;
-    g_autoptr(GError) error = NULL;
-    for (guint j = 0; j < relay->batch_rooms->len; j++) {
-      GhNip29Room *room = g_ptr_array_index(relay->batch_rooms, j);
-      if (!room->buzz_access)
-        continue;
-      g_autoptr(GhStoreNip29BuzzMessage) target =
-        gh_store_nip29_get_buzz_message(relay->service->store, room->conversation_id, id, &error);
-      g_autofree gchar *edit = !error && !target
-        ? gh_store_buzz_lookup_edit_event(relay->service->store, room->conversation_id, id, &error) : NULL;
-      if (!error && !target && !edit)
-        edit = gh_store_buzz_lookup_pending_edit_event(relay->service->store, room->conversation_id, id, &error);
-      if (error) {
-        room->reaction_sync_failed = TRUE;
-        match = NULL;
-        break;
+  LiveControl *work = data;
+  if (work->delivery) {
+    for (guint i = 0; i < work->rooms->len; i++) {
+      ControlRoom *room = work->rooms->pdata[i];
+      room->binding.room->live_controls_pending--;
+    }
+    live_delivery_unref(work->delivery);
+  }
+  g_ptr_array_unref(work->rooms);
+  g_ptr_array_unref(work->deletions);
+  g_clear_object(&work->reactions);
+  g_clear_object(&work->reaction);
+  nostr_event_free(work->event);
+  g_free(work->wire);
+  g_free(work);
+}
+
+/* A tagless event only has authority in a unique target room of this REQ.
+ * Edit evidence is a deletion target too; reactions still require a message. */
+static gboolean
+resolve_control_room(GhStore *store, LiveControl *work, const gchar *target, gboolean deletion,
+                     ControlRoom **match, GError **error)
+{
+  *match = NULL;
+  for (guint i = 0; i < work->rooms->len; i++) {
+    ControlRoom *room = work->rooms->pdata[i];
+    g_autoptr(GError) local = NULL;
+    g_autoptr(GhStoreNip29BuzzMessage) row =
+      gh_store_nip29_get_buzz_message(store, room->row, target, &local);
+    g_autofree gchar *edit = !local && !row && deletion
+      ? gh_store_buzz_lookup_edit_event(store, room->row, target, &local) : NULL;
+    if (!local && !row && !edit && deletion)
+      edit = gh_store_buzz_lookup_pending_edit_event(store, room->row, target, &local);
+    if (local) {
+      g_propagate_error(error, g_steal_pointer(&local));
+      return FALSE;
+    }
+    if (row || edit) {
+      if (*match) {
+        *match = NULL;
+        return TRUE;
       }
-      if (target || edit) {
-        if (match) {
-          match = NULL;
-          break;
-        }
-        match = room;
+      *match = room;
+    }
+  }
+  return TRUE;
+}
+
+static gboolean
+write_control_target(GhStore *store, LiveControl *work, const gchar *target, GError **error)
+{
+  const NostrEvent *event = work->event;
+  gint kind = nostr_event_get_kind(event);
+  ControlRoom *room = work->tagless ? NULL : work->rooms->pdata[0];
+  if (work->tagless && !resolve_control_room(store, work, target, kind == NOSTR_KIND_DELETION,
+                                            &room, error))
+    return FALSE;
+  if (!room)
+    return TRUE;
+  const gchar *sender = nostr_event_get_pubkey(event);
+  if (kind == NOSTR_KIND_REACTION) {
+    const gchar *emoji = nostr_event_get_content(event);
+    work->advance = room;
+    work->reaction = gh_reaction_new(target, work->id, sender, emoji && *emoji ? emoji : "+",
+                                     nostr_event_get_created_at(event), room->key);
+    return !work->reaction ||
+      gh_store_reactions_write_wrap(store, work->reaction, NULL, &work->publish_reaction, error);
+  }
+
+  g_autoptr(ControlDeletion) deletion = g_new0(ControlDeletion, 1);
+  deletion->room = room;
+  deletion->target = g_strdup(target);
+  /* Tagless deletions only affect the resolved Buzz target, as before. */
+  if (kind == NOSTR_KIND_DELETION && work->reactions && !work->tagless) {
+    if (!gh_store_reactions_persist_deletion(store, target, sender, room->key, error))
+      return FALSE;
+    deletion->reaction_deleted = TRUE;
+  }
+  if (room->managed) {
+    if (!write_buzz_deletion(store, event, work->wire, work->id, kind != NOSTR_KIND_DELETION,
+                             deletion, error))
+      return FALSE;
+    if (deletion->evicted)
+      for (guint i = 0; i < work->rooms->len; i++)
+        ((ControlRoom *)work->rooms->pdata[i])->edit_incomplete = TRUE;
+  } else if (!gh_store_delete_message(store, GH_STORE_BACKEND_NIP29, room->key, target, sender,
+                                       &deletion->deleted, error)) {
+    return FALSE;
+  }
+  g_ptr_array_add(work->deletions, g_steal_pointer(&deletion));
+  return TRUE;
+}
+
+static gboolean
+write_live_control(GhStore *store, gpointer data, GError **error)
+{
+  LiveControl *work = data;
+  GCancellable *cancel = work->delivery ? work->delivery->cancellable : NULL;
+  if (g_cancellable_set_error_if_cancelled(cancel, error))
+    return FALSE;
+  gint kind = nostr_event_get_kind(work->event);
+  ControlRoom *room = work->tagless ? NULL : work->rooms->pdata[0];
+  if (kind != NOSTR_KIND_SIMPLE_GROUP_DELETE_EVENT)
+    work->advance = room;
+  if (kind == GH_BUZZ_KIND_SYSTEM) {
+    gchar target[65];
+    if (gh_buzz_wire_moderated_target(work->event, target) &&
+        !write_control_target(store, work, target, error))
+      return FALSE;
+  } else if (!room || !room->managed || kind == NOSTR_KIND_REACTION ||
+             gh_buzz_edit_channel_matches(work->event, room->channel, kind == NOSTR_KIND_DELETION)) {
+    const NostrTags *tags = nostr_event_get_tags(work->event);
+    for (gsize i = 0; tags && i < nostr_tags_size(tags); i++) {
+      const NostrTag *tag = nostr_tags_get(tags, i);
+      const gchar *id = nostr_tag_get_value(tag);
+      if (!id || g_strcmp0(nostr_tag_get_key(tag), "e") != 0)
+        continue;
+      g_autofree gchar *lower = kind != NOSTR_KIND_REACTION && (work->tagless || room->managed)
+        ? g_ascii_strdown(id, -1) : NULL;
+      const gchar *target = lower ? lower : id;
+      if (gh_nip29_is_hex64(target) && !write_control_target(store, work, target, error))
+        return FALSE;
+      if (kind == NOSTR_KIND_REACTION)
+        break;
+    }
+  }
+  return !g_cancellable_set_error_if_cancelled(cancel, error);
+}
+
+static gboolean
+check_live_control(GhStore *store, gpointer data, GError **error)
+{
+  LiveControl *work = data;
+  if (!work->publish_reaction)
+    return TRUE;
+  g_autoptr(GError) local = NULL;
+  work->publish_reaction = gh_store_reactions_publishable(store, work->reaction, &local);
+  if (local) {
+    g_propagate_error(error, g_steal_pointer(&local));
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static gboolean
+control_room_current(LiveControl *work, ControlRoom *room)
+{
+  return (!work->delivery || work->delivery->relay) && room_admission_current(&room->binding);
+}
+
+static void
+live_control_done(gpointer data, const GError *error)
+{
+  LiveControl *work = data;
+  LiveDelivery *delivery = work->delivery;
+  gboolean delivering = delivery && delivery->delivering;
+  if (delivery) {
+    delivery->delivering = TRUE;
+    delivery->pending = FALSE;
+  }
+  if (error) {
+    gboolean moderation = nostr_event_get_kind(work->event) == NOSTR_KIND_SIMPLE_GROUP_DELETE_EVENT;
+    gboolean current = FALSE;
+    for (guint i = 0; i < work->rooms->len; i++) {
+      ControlRoom *room = work->rooms->pdata[i];
+      if (!control_room_current(work, room))
+        continue;
+      current = TRUE;
+      if (moderation)
+        room->binding.room->sync_failed = TRUE;
+      else
+        room->binding.room->reaction_sync_failed = TRUE;
+    }
+    if (current && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      g_message("Groundhog could not store a group reaction or deletion: %s", error->message);
+  } else {
+    for (guint i = 0; i < work->deletions->len; i++) {
+      ControlDeletion *deletion = work->deletions->pdata[i];
+      ControlRoom *room = deletion->room;
+      if (!control_room_current(work, room))
+        continue;
+      g_autoptr(GhNip29Service) self = g_object_ref(room->binding.room->service);
+      if (deletion->reaction_deleted && self->reactions == work->reactions)
+        gh_reaction_store_publish_deletion(work->reactions, deletion->target,
+                                            nostr_event_get_pubkey(work->event), room->key);
+      if (control_room_current(work, room))
+        publish_control_deletion(self, deletion);
+    }
+    if (work->advance && control_room_current(work, work->advance)) {
+      GhNip29Room *room = work->advance->binding.room;
+      if (work->publish_reaction && room->service->reactions == work->reactions)
+        gh_reaction_store_publish_committed(work->reactions, work->reaction);
+      if (control_room_current(work, work->advance))
+        room_advance_reaction_cursor(room, nostr_event_get_created_at(work->event), work->backfill);
+    }
+  }
+  if (delivery) {
+    delivery->delivering = delivering;
+    drain_live_delivery(delivery);
+  }
+}
+
+/* Take ownership of the verified event, and put resolution and writes in one
+ * queue slot. A later EOSE or moderation event can't pass this transaction. */
+static void
+submit_live_control(Relay *relay, GhNip29Room *room, NostrEvent *event, const gchar *wire,
+                    gboolean backfill)
+{
+  gint kind = nostr_event_get_kind(event);
+  gboolean tagless = room == NULL;
+  LiveControl *work = g_new0(LiveControl, 1);
+  work->event = event;
+  work->wire = g_strdup(wire);
+  work->rooms = g_ptr_array_new_with_free_func(control_room_free);
+  work->deletions = g_ptr_array_new_with_free_func(control_deletion_free);
+  work->tagless = tagless;
+  work->backfill = backfill;
+  GhNip29Service *self = relay->service;
+  if (self->reactions)
+    work->reactions = g_object_ref(self->reactions);
+  if (nostr_event_compute_id(event, work->id) != NOSTR_EVENT_VALIDATION_OK) {
+    live_control_free(work);
+    return;
+  }
+  for (guint i = 0; i < (tagless ? relay->batch_rooms->len : 1); i++) {
+    GhNip29Room *candidate = tagless ? relay->batch_rooms->pdata[i] : room;
+    if (tagless && !candidate->buzz_access)
+      continue;
+    ControlRoom *copy = control_room_new(candidate, candidate->buzz_managed && kind != NOSTR_KIND_REACTION);
+    if (!copy) {
+      candidate->reaction_sync_failed = TRUE;
+      if (kind == NOSTR_KIND_SIMPLE_GROUP_DELETE_EVENT)
+        candidate->sync_failed = TRUE;
+      live_control_free(work);
+      return;
+    }
+    g_ptr_array_add(work->rooms, copy);
+  }
+  if (!work->rooms->len) {
+    live_control_free(work);
+    return;
+  }
+  if (relay->delivery) {
+    work->delivery = live_delivery_ref(relay->delivery);
+    for (guint i = 0; i < work->rooms->len; i++) {
+      ControlRoom *binding = work->rooms->pdata[i];
+      binding->binding.room->live_controls_pending++;
+    }
+    work->delivery->pending = TRUE;
+    gh_relay_scope_pause_backfill(relay->scope, TRUE);
+    gh_store_submit_checked(self->store, write_live_control,
+      kind == NOSTR_KIND_REACTION ? check_live_control : NULL,
+      live_control_done, work, live_control_free);
+  } else {
+    g_autoptr(GError) error = NULL;
+    if (gh_store_begin(self->store, &error)) {
+      if (write_live_control(self->store, work, &error))
+        gh_store_commit(self->store, &error);
+      else {
+        gh_store_rollback(self->store);
+        if (!error)
+          g_set_error_literal(&error, GH_STORE_ERROR, GH_STORE_ERROR_FAILED, "Group control write failed");
       }
     }
-    if (match && !room_buzz_delete_target(match, event, wire, id, FALSE, &error))
-      match->reaction_sync_failed = TRUE;
-    if (error)
-      g_message("Groundhog could not store a Workspace deletion: %s", error->message);
+    live_control_done(work, error);
+    live_control_free(work);
   }
 }
 
@@ -2875,27 +3200,10 @@ relay_event(Relay *relay, const gchar *json, const gchar *verified_id, gboolean 
   } else {
     const gchar *channel = first_tag_value(event, "h");
     GhNip29Room *room = relay_room(relay, channel, FALSE);
-    if (relay->batch_rooms && !channel && kind == NOSTR_KIND_DELETION)
-      relay_buzz_tagless_deletion(relay, event, json);
-    if (relay->batch_rooms && !channel && kind == NOSTR_KIND_REACTION) {
-      /* Buzz can deliver a tagless reaction using the target's channel.
-       * Resolve only among this REQ's admitted rooms, never by global ID. */
-      const gchar *target_id = first_tag_value(event, "e");
-      for (guint i = 0; target_id && i < relay->batch_rooms->len; i++) {
-        GhNip29Room *candidate = g_ptr_array_index(relay->batch_rooms, i);
-        if (!candidate->buzz_access)
-          continue;
-        GhStoreNip29BuzzMessage *target = gh_store_nip29_get_buzz_message(
-          relay->service->store, candidate->conversation_id, target_id, NULL);
-        if (!target)
-          continue;
-        gh_store_nip29_buzz_message_free(target);
-        if (room) {
-          room = NULL;
-          break;
-        }
-        room = candidate;
-      }
+    if ((room || (!channel && relay->batch_rooms)) &&
+        (kind == NOSTR_KIND_DELETION || (kind == NOSTR_KIND_REACTION && relay->service->reactions))) {
+      submit_live_control(relay, room, event, json, backfill);
+      return;
     }
     if (room && (relay->managed
         ? (kind == NOSTR_KIND_SIMPLE_GROUP_CHAT_MESSAGE || kind == GH_BUZZ_KIND_RICH ||
@@ -2921,13 +3229,8 @@ relay_event(Relay *relay, const gchar *json, const gchar *verified_id, gboolean 
       gchar target[65];
       if (room->relay_pubkey && g_str_equal(room->relay_pubkey, nostr_event_get_pubkey(event)) &&
           gh_buzz_wire_moderated_target(event, target)) {
-        g_autoptr(GError) error = NULL;
-        if (room_buzz_delete_target(room, event, json, target, TRUE, &error))
-          room_advance_reaction_cursor(room, nostr_event_get_created_at(event), backfill);
-        else {
-          room->reaction_sync_failed = TRUE;
-          g_message("Groundhog could not store a Workspace tombstone: %s", error ? error->message : "missing target");
-        }
+        submit_live_control(relay, room, event, json, backfill);
+        return;
       }
     } else if (room && relay->managed && kind == GH_BUZZ_KIND_EDIT) {
       g_autoptr(GError) error = NULL;
@@ -2946,76 +3249,6 @@ relay_event(Relay *relay, const gchar *json, const gchar *verified_id, gboolean 
           g_message("Groundhog could not store a Workspace edit: %s", error ? error->message : "missing target");
         }
       }
-    } else if (room && room->service->reactions && kind == NOSTR_KIND_REACTION) {
-      /* W26 slice B (nostrc-191r): NIP-25 reaction in a NIP-29 group. */
-      g_autoptr(GError) reaction_error = NULL;
-      NostrTags *tags = (NostrTags *)nostr_event_get_tags(event);
-      const gchar *target_id = NULL;
-      if (tags) {
-        for (size_t ti = 0; ti < nostr_tags_size(tags); ti++) {
-          NostrTag *tag = nostr_tags_get(tags, ti);
-          if (tag && g_strcmp0(nostr_tag_get_key(tag), "e") == 0 && nostr_tag_get_value(tag)) {
-            target_id = nostr_tag_get_value(tag);
-            break;
-          }
-        }
-      }
-      if (target_id) {
-        const gchar *emoji = nostr_event_get_content(event);
-        if (!emoji || !*emoji)
-          emoji = "+";
-        gchar id[65] = { 0 };
-        if (nostr_event_compute_id(event, id) == NOSTR_EVENT_VALIDATION_OK) {
-          g_autoptr(GhReaction) reaction =
-            gh_reaction_new(target_id, id, nostr_event_get_pubkey(event),
-                            emoji, nostr_event_get_created_at(event), room->room_id);
-          if (reaction)
-            gh_reaction_store_admit(room->service->reactions, reaction, &reaction_error);
-        }
-      }
-      if (reaction_error) {
-        room->reaction_sync_failed = TRUE;
-        g_message("Groundhog could not store a group reaction: %s", reaction_error->message);
-      } else {
-        room_advance_reaction_cursor(room, nostr_event_get_created_at(event), backfill);
-      }
-    } else if (room && kind == NOSTR_KIND_DELETION) {
-      /* W26 slice B: a NIP-09 deletion in a NIP-29 group, of a reaction or
-       * (groundhog/deletion) a message. W26 slice B review fix (F3): only
-       * its author may delete it; the event's pubkey is the deletion
-       * sender. One whose message is not here yet is kept (nostrc-419wf). */
-      const gchar *deletion_sender = nostr_event_get_pubkey(event);
-      g_autoptr(GError) deletion_error = NULL;
-      NostrTags *tags = (NostrTags *)nostr_event_get_tags(event);
-      if (tags && deletion_sender) {
-        for (size_t ti = 0; ti < nostr_tags_size(tags); ti++) {
-          NostrTag *tag = nostr_tags_get(tags, ti);
-          if (tag && g_strcmp0(nostr_tag_get_key(tag), "e") == 0 && nostr_tag_get_value(tag)) {
-            const gchar *rid = nostr_tag_get_value(tag);
-            g_autofree gchar *normalized = room->buzz_managed ? g_ascii_strdown(rid, -1) : NULL;
-            if (room->buzz_managed && (!gh_nip29_is_hex64(normalized) ||
-                !gh_buzz_edit_channel_matches(event, room_group_id(room), TRUE)))
-              continue;
-            if (room->buzz_managed)
-              rid = normalized;
-            if (room->service->reactions &&
-                !gh_reaction_store_delete_event(room->service->reactions, rid,
-                                                deletion_sender, room->room_id, &deletion_error))
-              break;
-            if (!(room->buzz_managed
-                  ? room_buzz_delete_target(room, event, json, rid, FALSE, &deletion_error)
-                  : room_honour_deletion(room, rid, deletion_sender, &deletion_error)))
-              break;
-          }
-        }
-      }
-      if (deletion_error) {
-        room->reaction_sync_failed = TRUE;
-        g_message("Groundhog could not store a group reaction deletion: %s",
-                  deletion_error->message);
-      } else {
-        room_advance_reaction_cursor(room, nostr_event_get_created_at(event), backfill);
-      }
     } else if (room && (kind == NOSTR_KIND_SIMPLE_GROUP_ADD_USER ||
                         kind == NOSTR_KIND_SIMPLE_GROUP_REMOVE_USER ||
                         kind == NOSTR_KIND_SIMPLE_GROUP_DELETE_EVENT)) {
@@ -3030,8 +3263,10 @@ relay_event(Relay *relay, const gchar *json, const gchar *verified_id, gboolean 
             submit_moderation(room, event, relay->delivery);
           else
             room_deletion_event(room, event);
-        } else if (room->relay_pubkey && g_str_equal(room->relay_pubkey, nostr_event_get_pubkey(event)))
-          room_buzz_moderation(room, event, json);
+        } else if (room->relay_pubkey && g_str_equal(room->relay_pubkey, nostr_event_get_pubkey(event))) {
+          submit_live_control(relay, room, event, json, backfill);
+          return;
+        }
       }
       else
         room_membership_event(room, event);
@@ -6560,8 +6795,13 @@ managed_hide(GhNip29Service *self, GhNip29Room *room)
   if (room->intent)
     g_cancellable_cancel(room->intent);
   gboolean had_access = room->buzz_access;
-  if (had_access)
+  if (had_access) {
+    /* Serialize a revocation against a control's commit, not just against
+     * publication. A tagless job may still own another room of this REQ. */
+    if (room->live_controls_pending)
+      gh_store_invalidate_work(self->store);
     room->admission_generation++;
+  }
   room->buzz_access = FALSE;
   Relay *relay = forum_relay(room);
   for (GList *link = relay ? relay->forum_pending.head : NULL; link;) {

@@ -13,9 +13,14 @@ typedef struct {
 } BuzzFixture;
 
 static void
-buzz_up(BuzzFixture *f)
+buzz_up_with_reactions(BuzzFixture *f, Nip29Reactions *reactions)
 {
   fixture_up(&f->core);
+  if (reactions) {
+    service_down(&f->core);
+    nip29_reactions_open(&f->core, reactions);
+    service_up(&f->core);
+  }
   g_settings_set_boolean(f->core.settings, "allow-local-network", TRUE);
   f->network = gh_net_session_new(f->core.settings);
   gh_relay_net_install(f->network);
@@ -25,6 +30,12 @@ buzz_up(BuzzFixture *f)
   f->service = gh_buzz_service_new(f->core.store, f->core.accounts, f->core.service, http, &error);
   g_assert_no_error(error);
   g_assert_nonnull(f->service);
+}
+
+static void
+buzz_up(BuzzFixture *f)
+{
+  buzz_up_with_reactions(f, NULL);
 }
 
 static void

@@ -38,9 +38,9 @@ buzz_project_hit(GhNip29Room *room, const gchar *wire)
 #include "gh-store-buzz.h"
 
 static GhNip29Room *
-buzz_edit_up(BuzzFixture *f, GhBuzzWorkspace **workspace)
+buzz_edit_up_with_reactions(BuzzFixture *f, GhBuzzWorkspace **workspace, Nip29Reactions *reactions)
 {
-  buzz_up(f);
+  buzz_up_with_reactions(f, reactions);
   f->relay.buzz_member = TRUE;
   f->relay.buzz_edits = TRUE;
   Nip29TestGroup *group = nip29_add_group(&f->relay, BUZZ_CHAN, "Edit channel");
@@ -53,6 +53,12 @@ buzz_edit_up(BuzzFixture *f, GhBuzzWorkspace **workspace)
   GhNip29Room *room = gh_nip29_service_lookup(f->core.service, f->relay.url, BUZZ_CHAN);
   wait_read(room, GH_NIP29_READ_LIVE);
   return room;
+}
+
+static GhNip29Room *
+buzz_edit_up(BuzzFixture *f, GhBuzzWorkspace **workspace)
+{
+  return buzz_edit_up_with_reactions(f, workspace, NULL);
 }
 
 static NostrEvent *
@@ -198,6 +204,113 @@ buzz_test_edit_visibility_worker(void)
   gh_store_gtk_guard_clear(&guard);
   g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
   gh_store_conversations_close(direct);
+  buzz_down(&f);
+}
+
+/* The relay can route by the target's channel even when there is no h tag
+ * in the signed event. Send the real EVENT frame on the matching REQ. */
+static void
+buzz_send_tagless(Nip29Relay *relay, NostrEvent *event, NostrEvent *routing)
+{
+  g_autofree gchar *wire = nip29_event_json(event);
+  guint sent = 0;
+  for (guint i = 0; i < relay->subs->len; i++) {
+    Nip29Sub *sub = relay->subs->pdata[i];
+    if (nostr_filters_match(sub->filters, routing)) {
+      g_autofree gchar *frame = g_strdup_printf("[\"EVENT\",\"%s\",%s]", sub->sub_id, wire);
+      nip29_send(sub->connection, frame);
+      sent++;
+    }
+  }
+  g_assert_cmpuint(sent, >, 0);
+}
+
+static gint64
+buzz_live_reaction_cursor(GhStore *store)
+{
+  drain(); /* dispatch the model completion's idle room snapshot */
+  RoomSaveBarrier barrier = { .field = "reaction_cursor" };
+  gh_store_submit_read(store, read_saved_room_cursor, room_cursor_read_done, &barrier, NULL);
+  gh_test_spin_until(room_cursor_read_complete, &barrier);
+  return barrier.cursor;
+}
+
+static void
+buzz_test_live_control_worker(void)
+{
+  BuzzFixture f = {0};
+  Nip29Reactions reactions = {0};
+  g_autoptr(GhBuzzWorkspace) workspace = NULL;
+  g_autoptr(GhNip29Room) room = buzz_edit_up_with_reactions(&f, &workspace, &reactions);
+  g_autoptr(GBytes) key = fixture_key();
+  g_assert_true(gh_store_enable_worker(f.core.store, key, NULL));
+
+  gint64 at = gh_clock_get_unix(f.core.clock);
+  NostrEvent *first = live_post(&f.relay, KEY_BOB, BUZZ_CHAN, "tagless target");
+  NostrEvent *second = live_post(&f.relay, KEY_BOB, BUZZ_CHAN, "managed moderation target");
+  NostrEvent *third = live_post(&f.relay, KEY_BOB, BUZZ_CHAN, "failed moderation target");
+  NostrEvent *fourth = live_post(&f.relay, KEY_BOB, BUZZ_CHAN, "system moderation target");
+  TextWait ready = { &f.core, room, "system moderation target" };
+  gh_test_spin_until(text_listed, &ready);
+  const gchar *first_id = nip29_event_id(first);
+  const gchar *second_id = nip29_event_id(second);
+  const gchar *third_id = nip29_event_id(third);
+
+  g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(f.core.store);
+  g_autoptr(NostrEvent) routed = buzz_edit_signed(7, at + 1, BUZZ_CHAN, first_id, "+", FALSE, KEY_BOB);
+  g_autoptr(NostrEvent) tagless = buzz_edit_signed(7, at + 1, NULL, first_id, "+", FALSE, KEY_BOB);
+  buzz_send_tagless(&f.relay, tagless, routed);
+  Nip29ReactionWait wait = { &reactions, first_id, 1 };
+  gh_test_spin_until(nip29_reaction_reached, &wait);
+  member_deletes(&f.relay, KEY_BOB, BUZZ_CHAN, nip29_event_id(tagless));
+  wait.count = 0;
+  gh_test_spin_until(nip29_reaction_reached, &wait);
+  g_clear_pointer(&routed, nostr_event_free);
+  g_clear_pointer(&tagless, nostr_event_free);
+
+  routed = buzz_edit_signed(5, at + 2, BUZZ_CHAN, first_id, "", FALSE, KEY_BOB);
+  tagless = buzz_edit_signed(5, at + 2, NULL, first_id, "", FALSE, KEY_BOB);
+  buzz_send_tagless(&f.relay, tagless, routed);
+  TextWait deleted = { &f.core, room, "tagless target" };
+  gh_test_spin_until(text_unlisted, &deleted);
+
+  /* Delivery commits the earlier EVENT before applying the relay's 9005. */
+  NostrEvent *moderated = nip29_relay_sign(&f.relay, NOSTR_KIND_SIMPLE_GROUP_DELETE_EVENT,
+    nostr_tags_new(2, nostr_tag_new("h", BUZZ_CHAN, NULL), nostr_tag_new("e", second_id, NULL)), NULL);
+  nip29_store(&f.relay, moderated);
+  TextWait moderated_wait = { &f.core, room, "managed moderation target" };
+  gh_test_spin_until(text_unlisted, &moderated_wait);
+  g_autofree gchar *system_notice = g_strdup_printf(
+    "{\"type\":\"message_deleted\",\"target_event_id\":\"%s\"}", nip29_event_id(fourth));
+  NostrEvent *successful = buzz_edit_signed(40099, at + 2, BUZZ_CHAN, NULL, system_notice, FALSE, KEY_BOB);
+  g_assert_cmpint(nostr_event_sign(successful, f.relay.sk), ==, 0);
+  nip29_store(&f.relay, successful);
+  gh_test_spin_until(text_unlisted, &ready);
+  gint64 baseline = buzz_live_reaction_cursor(f.core.store);
+  g_assert_cmpint(baseline, >=, at + 2);
+  gh_store_gtk_guard_clear(&guard);
+
+  /* A failed write publishes nothing and freezes this REQ's reaction
+   * checkpoint even if a later live event commits on the same REQ. */
+  g_assert_true(gh_store_exec(f.core.store, "CREATE TRIGGER fail_buzz_control "
+    "BEFORE INSERT ON buzz_event_tombstones "
+    "BEGIN SELECT RAISE(ABORT, 'test moderation failure'); END", NULL));
+  g_autofree gchar *notice =
+    g_strdup_printf("{\"type\":\"message_deleted\",\"target_event_id\":\"%s\"}", third_id);
+  NostrEvent *system = buzz_edit_signed(40099, baseline + 1, BUZZ_CHAN, NULL, notice, FALSE, KEY_BOB);
+  g_assert_cmpint(nostr_event_sign(system, f.relay.sk), ==, 0);
+  g_test_expect_message(NULL, G_LOG_LEVEL_MESSAGE, "*could not store a group reaction or deletion*");
+  guard = gh_store_gtk_guard(f.core.store);
+  nip29_store(&f.relay, system);
+  nip29_store(&f.relay, buzz_edit_signed(7, baseline + 2, BUZZ_CHAN, third_id, "+", FALSE, KEY_BOB));
+  Nip29ReactionWait later = { &reactions, third_id, 1 };
+  gh_test_spin_until(nip29_reaction_reached, &later);
+  g_test_assert_expected_messages();
+  g_assert_nonnull(listed_text(&f.core, room, "failed moderation target"));
+  g_assert_cmpint(buzz_live_reaction_cursor(f.core.store), ==, baseline);
+  gh_store_gtk_guard_clear(&guard);
+
+  nip29_reactions_close(&f.core, &reactions);
   buzz_down(&f);
 }
 
