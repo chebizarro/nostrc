@@ -5759,6 +5759,88 @@ test_delete_not_resent_after_leaving(void)
   world_down(&w);
 }
 
+static gboolean
+welcome_waiting_retry(gpointer data)
+{
+  App *app = data;
+  g_autoptr(GArray) ids = gh_store_outbox_list_unfinished(app->store, GH_STORE_BACKEND_MLS, NULL);
+  for (guint i = 0; ids && i < ids->len; i++) {
+    g_autoptr(GhStoreOutboxEntry) entry =
+      gh_store_outbox_load(app->store, g_array_index(ids, gint64, i), NULL);
+    if (entry && entry->state == GH_STORE_OUTBOX_WAITING_RETRY && entry->events->len == 1) {
+      GhStoreOutboxEvent *event = entry->events->pdata[0];
+      if (event->role == GH_STORE_OUTBOX_ROLE_WELCOME_WRAP)
+        return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static gboolean
+welcome_ok_held(gpointer data)
+{
+  WireRelay *relay = data;
+  return relay->held_oks->len > 0;
+}
+
+static void
+test_worker_post_commit_welcome(void)
+{
+  World w;
+  world_fake_clock = TRUE;
+  world_up(&w, TRIO, G_N_ELEMENTS(TRIO));
+  App *alice = &w.apps[ALICE], *bob = &w.apps[BOB], *carol = &w.apps[CAROL];
+  wait_key_packages(&w, TRIO, G_N_ELEMENTS(TRIO));
+  accept_contact(alice, BOB);
+  accept_contact(alice, CAROL);
+  GhMlsGroup *ga = create_group(alice, "Pending Welcome", (const guint[]){ BOB }, 1);
+  GhMlsGroup *gb = join(bob, ALICE);
+  const gchar *admins[] = { hex[ALICE], hex[BOB], NULL };
+  OpWait promoted = {0};
+  gh_mls_service_set_admins_async(alice->service, ga, admins, NULL, on_changed, &promoted);
+  change(alice, &promoted);
+  spin_until(became_admin, gb, "Bob becoming an admin");
+  wait_live(ga);
+  wait_live(gb);
+
+  w.x.close_on_event = TRUE;
+  const gchar *invitees[] = { hex[CAROL], NULL };
+  OpWait added = {0};
+  gh_mls_service_add_members_async(alice->service, ga, invitees, NULL, on_changed, &added);
+  change(alice, &added);
+  wait_members(gb, 3);
+  spin_until(welcome_waiting_retry, alice, "the sealed Welcome saved for retry");
+  g_autoptr(GPtrArray) prior = published(&w.x, 1059);
+  g_assert_cmpuint(prior->len, >, 0);
+  g_autofree gchar *saved_wrap = event_id_dup(prior->pdata[prior->len - 1]);
+
+  /* Bob's inbound Commit, not a timer or restart, retries the stored wrap.
+   * The publish OK is deliberately outside this store-read phase. */
+  enable_mls_receive_probe(alice);
+  w.x.close_on_event = FALSE;
+  w.x.hold_oks = TRUE;
+  g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(alice->store);
+  rename_group(bob, gb, "Retry the pending Welcome");
+  NameWait renamed = { ga, "Retry the pending Welcome" };
+  spin_until(name_is, &renamed, "Alice applying the inbound rename");
+  spin_until(welcome_ok_held, &w.x, "the stored Welcome offered by the Commit continuation");
+  g_autoptr(GPtrArray) retried = published(&w.x, 1059);
+  g_autofree gchar *retried_id = event_id_dup(retried->pdata[retried->len - 1]);
+  g_assert_cmpstr(retried_id, ==, saved_wrap);
+  gh_store_gtk_guard_clear(&guard);
+  wire_relay_release_oks(&w.x);
+  join(carol, ALICE);
+  world_down(&w);
+}
+
+static gboolean
+pending_chat_stopped(gpointer data)
+{
+  StatusWait *wait = data;
+  GhMessage *message = find_message(wait->app, wait->room_id, wait->text);
+  return message && gh_message_get_status(message) == GH_MESSAGE_STATUS_NOT_SENT;
+}
+
 /* nostrc-49tse: leaving or removal stops pending chat, but an already
  * accepted message stays sent. Both outcomes survive a restart. */
 static void
@@ -5766,6 +5848,8 @@ test_pending_chat_not_sent_when_group_ends(gconstpointer data)
 {
   gboolean removed = GPOINTER_TO_INT(data);
   World w;
+  if (removed)
+    world_fake_clock = TRUE;
   const guint keys[] = { ALICE, BOB };
   world_up(&w, keys, G_N_ELEMENTS(keys));
   App *alice = &w.apps[ALICE], *bob = &w.apps[BOB];
@@ -5786,7 +5870,10 @@ test_pending_chat_not_sent_when_group_ends(gconstpointer data)
   g_autoptr(GPtrArray) attempts = published(&w.g, 445);
   g_autofree gchar *envelope = event_id_dup(g_ptr_array_index(attempts, attempts->len - 1));
   g_autoptr(GError) error = NULL;
+  g_auto(GhStoreGtkGuard) guard = {0};
   if (removed) {
+    enable_mls_receive_probe(bob);
+    guard = gh_store_gtk_guard(bob->store);
     w.g.close_on_event = FALSE;
     const gchar *bob_only[] = { hex[BOB], NULL };
     OpWait removal = { 0 };
@@ -5804,7 +5891,9 @@ test_pending_chat_not_sent_when_group_ends(gconstpointer data)
   GhMessage *message = find_message(bob, room, "cannot send later");
   g_assert_nonnull(message);
   g_assert_cmpint(gh_message_get_status(message), ==, GH_MESSAGE_STATUS_NOT_SENT);
+  g_assert_true(pending_chat_stopped(&pending));
   g_assert_true(sent(&accepted));
+  gh_store_gtk_guard_clear(&guard);
   app_restart(bob);
   message = find_message(bob, room, "cannot send later");
   g_assert_nonnull(message);
@@ -6167,11 +6256,14 @@ test_leave_failed(void)
   g_autoptr(GError) error = NULL;
   g_assert_true(gh_mls_service_leave(carol->service, gc, &error));
   g_assert_true(gh_mls_group_get_leaving(gc));
+  enable_mls_receive_probe(carol);
+  g_auto(GhStoreGtkGuard) guard = gh_store_gtk_guard(carol->store);
   const gchar *admins[] = { hex[ALICE], hex[CAROL], NULL };
   OpWait promoted = { 0 };
   gh_mls_service_set_admins_async(alice->service, ga, admins, NULL, on_changed, &promoted);
   change(alice, &promoted);
   spin_until(leave_failed, gc, "Carol's leave dropped");
+  gh_store_gtk_guard_clear(&guard);
   g_assert_false(gh_mls_group_get_leaving(gc));
   g_assert_true(gh_mls_group_get_active(gc));
   send_text(carol, gc, "staying after all");
@@ -6511,6 +6603,7 @@ main(int argc, char **argv)
   g_test_add_data_func("/groundhog/mls-service/vote-retried", GINT_TO_POINTER(TRUE), test_poll_vote_retried);
   g_test_add_data_func("/groundhog/mls-service/pending-chat-not-sent-when-group-ends",
                        GINT_TO_POINTER(FALSE), test_pending_chat_not_sent_when_group_ends);
+  g_test_add_func("/groundhog/mls-service/worker-post-commit-welcome", test_worker_post_commit_welcome);
   g_test_add_data_func("/groundhog/mls-service/pending-chat-not-sent-when-removed",
                        GINT_TO_POINTER(TRUE), test_pending_chat_not_sent_when_group_ends);
   g_test_add_func("/groundhog/mls-service/poll-restored-after-restart",

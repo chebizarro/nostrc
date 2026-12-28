@@ -163,6 +163,7 @@ struct _GhMlsGroup {
   gboolean retrying;         /* retry_held() runs: a nested Commit only asks again */
   gboolean retry_again;
   gboolean epoch_snapshot_valid, epoch_departures, epoch_upgrade;
+  gboolean welcome_reading, leave_work_pending;
   guint64 order_revision; /* canonical state/secrets changed, including same-epoch reorg */
   guint backfill_draining; /* held and buffered apps share one generation-ordered pass */
   gint64 retained_retry_us;  /* the last retry for a retained Commit (monotonic) */
@@ -2081,13 +2082,15 @@ read_relays_of(GhMlsGroup *group)
   return sorted_strv(urls);
 }
 
+static gboolean settle_ended_sends(GhStore *, const gchar *, GPtrArray **, GError **);
+static void project_ended_sends(GhMlsGroup *, GPtrArray *);
 static void outgoing_end(GhMlsGroup *group);
 
 typedef struct {
   MarmotGroup *group;
   GStrv members, relays;
   GHashTable *devices;
-  GPtrArray *addresses;
+  GPtrArray *addresses, *ended_sends;
   gchar *removed_by;
   GhMlsGroupEnd end;
   gboolean removal_final, leaving, leave_via_admin, pending;
@@ -2103,6 +2106,7 @@ epoch_snapshot_clear(EpochSnapshot *snapshot)
   g_strfreev(snapshot->relays);
   g_clear_pointer(&snapshot->devices, g_hash_table_unref);
   g_clear_pointer(&snapshot->addresses, g_ptr_array_unref);
+  g_clear_pointer(&snapshot->ended_sends, g_ptr_array_unref);
   g_free(snapshot->removed_by);
 }
 
@@ -2125,8 +2129,8 @@ static gboolean device_matches(const Device *device, GPtrArray *candidates);
 static gboolean
 load_epoch_snapshot(GhStore *store, Marmot *engine, MarmotStorage *storage,
                     const MarmotGroupId *gid, const gchar *id, const gchar *origin_key,
-                    gboolean devices_loaded, const gchar *committer, guint32 committer_leaf,
-                    GPtrArray *evidence, EpochSnapshot *snapshot, GError **error)
+                    gboolean devices_loaded, gboolean was_active,
+                    const gchar *committer, guint32 committer_leaf, GPtrArray *evidence, EpochSnapshot *snapshot, GError **error)
 {
   MarmotError rc = marmot_get_group(engine, gid, &snapshot->group);
   if (rc != MARMOT_OK || !snapshot->group)
@@ -2181,6 +2185,8 @@ load_epoch_snapshot(GhStore *store, Marmot *engine, MarmotStorage *storage,
         snapshot->removed_by = to_hex(by, 32);
     }
     if ((!removed || final) && !gh_store_mls_member_forget_group(store, id, error))
+      return FALSE;
+    if (was_active && !settle_ended_sends(store, id, &snapshot->ended_sends, error))
       return FALSE;
   }
   bool leaving = false;
@@ -2441,8 +2447,12 @@ group_apply_refresh(GhMlsGroup *group, EpochSnapshot *snapshot)
     group->end = end;
     g_object_notify_by_pspec(object, group_props[GROUP_PROP_END]);
   }
-  if (ended_now && end != GH_MLS_GROUP_END_NONE)
-    outgoing_end(group);
+  if (ended_now && end != GH_MLS_GROUP_END_NONE) {
+    if (snapshot)
+      project_ended_sends(group, snapshot->ended_sends);
+    else
+      outgoing_end(group);
+  }
   if (g_strcmp0(group->removed_by, removed_by) != 0) {
     g_free(group->removed_by);
     group->removed_by = g_steal_pointer(&removed_by);
@@ -4570,7 +4580,8 @@ write_live_mls_message(GhStore *store, gpointer data, GError **error)
             committer = gh_store_get_account_pubkey(store);
         }
         ok = load_epoch_snapshot(store, engine, storage, &gid, read->id, read->origin_key,
-          read->devices_loaded, committer, leaf, read->device_evidence, &read->snapshot, error);
+          read->devices_loaded, read->active, committer, leaf, read->device_evidence,
+          &read->snapshot, error);
       }
       if (!cause && ok && !g_cancellable_set_error_if_cancelled(a->cancellable, error))
         ok = gh_store_commit(store, error);
@@ -6858,12 +6869,179 @@ leave_give_up(GhMlsGroup *group, GhMlsLeaveFailure why)
   group_refresh(group);
 }
 
+typedef struct {
+  GWeakRef service;
+  GhMlsGroup *group;          /* owner context only */
+  gchar *id, *counter, *json;
+  guint64 generation, run, epoch, revision;
+  MarmotConfig config;
+  gboolean count_miss, applied;
+  guint misses;
+  GhMlsLeaveFailure failure;
+  MarmotError verdict;
+} LeaveRetry;
+
+static void
+leave_retry_free(gpointer data)
+{
+  LeaveRetry *retry = data;
+  g_weak_ref_clear(&retry->service);
+  g_object_unref(retry->group);
+  g_free(retry->id);
+  g_free(retry->counter);
+  free(retry->json);
+  g_free(retry);
+}
+
+static gboolean
+leave_cannot_continue(MarmotError error)
+{
+  return error == MARMOT_ERR_ADMIN_CANNOT_LEAVE || error == MARMOT_ERR_UNSUPPORTED ||
+    error == MARMOT_ERR_USE_AFTER_EVICTION || error == MARMOT_ERR_OWN_LEAF_NOT_FOUND ||
+    error == MARMOT_ERR_GROUP_NOT_FOUND || error == MARMOT_ERR_DESERIALIZATION;
+}
+
+static gboolean
+write_leave_retry(GhStore *store, gpointer data, GError **error)
+{
+  LeaveRetry *retry = data;
+  MarmotStorage *storage = NULL;
+  Marmot *engine = worker_marmot_new(store, &retry->config, &storage, error);
+  if (!engine)
+    return FALSE;
+  gboolean ok = TRUE;
+  MarmotGroupId gid = {0};
+  MarmotGroup *info = NULL;
+  if (!gid_from_hex(retry->id, &gid))
+    goto done;
+  MarmotError rc = marmot_get_group(engine, &gid, &info);
+  if (rc == MARMOT_ERR_GROUP_NOT_FOUND)
+    goto done;
+  if (rc != MARMOT_OK) {
+    g_set_error(error, GH_MLS_COMMIT_ERROR, rc, "Reading the group for its leave: %s",
+                marmot_error_string(rc));
+    ok = FALSE;
+    goto done;
+  }
+  if (!info || info->epoch != retry->epoch || info->state != MARMOT_GROUP_STATE_ACTIVE)
+    goto done;
+
+  if (retry->count_miss && retry->misses >= GH_MLS_SERVICE_LEAVE_REQUESTS) {
+    retry->failure = GH_MLS_LEAVE_FAILURE_NOT_PROCESSED;
+  } else {
+    /* The counter and the new epoch's Leave are durable before publishing. */
+    if (retry->count_miss && !gh_store_set_cursor(store, retry->counter, "", retry->misses, error)) {
+      ok = FALSE;
+      goto done;
+    }
+    retry->verdict = marmot_self_remove(engine, &gid, &retry->json);
+    if (leave_cannot_continue(retry->verdict))
+      retry->failure = GH_MLS_LEAVE_FAILURE_CANNOT_CONTINUE;
+  }
+  if (retry->failure != GH_MLS_LEAVE_FAILURE_NONE) {
+    rc = marmot_cancel_leave(engine, &gid);
+    if (rc != MARMOT_OK) {
+      g_set_error(error, GH_MLS_COMMIT_ERROR, rc, "Cancelling the group's leave: %s",
+                  marmot_error_string(rc));
+      ok = FALSE;
+      goto done;
+    }
+    ok = gh_store_set_cursor(store, retry->counter, "", 0, error);
+  }
+  retry->applied = ok;
+done:;
+  GError *cause = gh_store_marmot_take_error(storage);
+  if (cause) {
+    if (ok)
+      g_propagate_error(error, cause);
+    else
+      g_error_free(cause);
+    ok = FALSE;
+  }
+  marmot_group_free(info);
+  marmot_group_id_free(&gid);
+  marmot_free(engine);
+  return ok;
+}
+
+static void
+leave_retry_written(gpointer data, const GError *error)
+{
+  LeaveRetry *retry = data;
+  GhMlsGroup *group = retry->group;
+  group->leave_work_pending = FALSE;
+  g_autoptr(GhMlsService) self = g_weak_ref_get(&retry->service);
+  if (!self || self->disposed || group->service != self ||
+      self->generation != retry->generation || !account_matches_model(self) || !group->active || !group->leaving)
+    return;
+  if (!error && retry->applied && retry->count_miss)
+    group->leave_misses = MAX(group->leave_misses, retry->misses);
+  if (group->order_revision != retry->revision || group->epoch != retry->epoch) {
+    leave_continue(group);
+    return;
+  }
+  if (error || !retry->applied) {
+    if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      g_message("Groundhog could not continue its encrypted-group leave: %s", error->message);
+    schedule_retry(self);
+    return;
+  }
+  if (retry->failure != GH_MLS_LEAVE_FAILURE_NONE) {
+    leave_cancel(group);
+    group->leave_misses = 0;
+    group->leave_admin_commit = FALSE;
+    group->leave_failure = retry->failure;
+    group->leaving = FALSE;
+    g_object_notify_by_pspec(G_OBJECT(group), group_props[GROUP_PROP_LEAVING]);
+    g_object_notify_by_pspec(G_OBJECT(group), group_props[GROUP_PROP_LEAVE_FAILED]);
+    return;
+  }
+  if (retry->count_miss)
+    group->leave_admin_commit = FALSE;
+  if (!running(self) || self->run != retry->run) {
+    leave_continue(group);
+    return;
+  }
+  if (retry->verdict == MARMOT_OK && retry->json)
+    leave_start(group, retry->json);
+  else
+    schedule_retry(self);
+}
+
+static void
+submit_leave_retry(GhMlsGroup *group)
+{
+  if (group->leave_work_pending)
+    return;
+  GhMlsService *self = group->service;
+  LeaveRetry *retry = g_new0(LeaveRetry, 1);
+  g_weak_ref_init(&retry->service, self);
+  retry->group = g_object_ref(group);
+  retry->id = g_strdup(group->gid_hex);
+  retry->counter = leave_misses_scope(group);
+  retry->generation = self->generation;
+  retry->run = self->run;
+  retry->epoch = group->epoch;
+  retry->revision = group->order_revision;
+  retry->count_miss = group->leave_admin_commit && group->leave_via_admin;
+  retry->misses = group->leave_misses + retry->count_miss;
+  retry->config = marmot_config_default();
+  retry->config.allow_unproven_members = self->allow_unproven;
+  retry->config.keep_first_add_permissive = upgrade_permissive();
+  group->leave_work_pending = TRUE;
+  gh_store_submit_metadata(self->store, write_leave_retry, leave_retry_written, retry, leave_retry_free);
+}
+
 static void
 leave_continue(GhMlsGroup *group)
 {
   GhMlsService *self = group->service;
   if (!running(self) || !group->active || !group->leaving)
     return;
+  if (gh_store_has_worker(self->store)) {
+    submit_leave_retry(group);
+    return;
+  }
   /* Re-review R1: an admin's Commit moved the group on and kept us -- our
    * Remove request was not acted on (MDK 0.8's admin auto-commit drops it
    * and commits nothing). Request once more; after a second such Commit,
@@ -6894,9 +7072,7 @@ leave_continue(GhMlsGroup *group)
   MarmotError err = marmot_self_remove(self->marmot, &group->gid, &json);
   if (err == MARMOT_OK && json) {
     leave_start(group, json);
-  } else if (err == MARMOT_ERR_ADMIN_CANNOT_LEAVE || err == MARMOT_ERR_UNSUPPORTED ||
-             err == MARMOT_ERR_USE_AFTER_EVICTION || err == MARMOT_ERR_OWN_LEAF_NOT_FOUND ||
-             err == MARMOT_ERR_GROUP_NOT_FOUND || err == MARMOT_ERR_DESERIALIZATION) {
+  } else if (leave_cannot_continue(err)) {
     /* Definitive (review L3, N4, F4): this leave cannot go on.  The last
      * three are persistent in practice (our leaf was blanked, the group
      * was dropped, or the leave record is corrupted).  Say so and stop
@@ -7702,6 +7878,7 @@ struct _Delivery {
   GhRelayPublish *relay;
   gboolean accepted;
   gboolean terminal_only;    /* every answer so far was a final refusal */
+  guint welcome_attempts;    /* the attempt count when the sealed wrap was loaded */
 };
 
 static void
@@ -7842,6 +8019,40 @@ delivery_done(GhRelayPublish *publish, const GhRelayPublishSummary *summary, gpo
   delivery_drop(delivery);
 }
 
+typedef struct {
+  gint64 id;
+  guint attempts;
+} WelcomeStarted;
+
+static gboolean
+write_welcome_started(GhStore *store, gpointer data, GError **error)
+{
+  WelcomeStarted *started = data;
+  g_autoptr(GError) lookup_error = NULL;
+  g_autoptr(GhStoreOutboxEntry) entry = gh_store_outbox_load(store, started->id, &lookup_error);
+  if (!entry) {
+    if (g_error_matches(lookup_error, GH_STORE_ERROR, GH_STORE_ERROR_NOT_FOUND))
+      return TRUE;
+    g_propagate_error(error, g_steal_pointer(&lookup_error));
+    return FALSE;
+  }
+  /* An immediate relay answer can finish the round before this queued
+   * metadata write runs. Never reopen that round. */
+  if (entry->attempts != started->attempts || entry->state == GH_STORE_OUTBOX_SETTLED ||
+      entry->state == GH_STORE_OUTBOX_CANCELLED)
+    return TRUE;
+  GhStoreOutboxUpdate update = { .state = GH_STORE_OUTBOX_PUBLISHING };
+  return gh_store_outbox_update(store, started->id, &update, error);
+}
+
+static void
+welcome_started_written(gpointer data, const GError *error)
+{
+  (void)data;
+  if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    g_debug("Groundhog could not record the Welcome publish start: %s", error->message);
+}
+
 /* Publishes a stored event to urls (purpose: the AUTH identity). FALSE when
  * nothing could start (the delivery is then dropped). */
 static gboolean
@@ -7871,7 +8082,13 @@ delivery_publish(Delivery *delivery, const gchar *event_json, const gchar *const
     return FALSE;
   }
   set_status(delivery, GH_MESSAGE_STATUS_SENDING);
-  outbox_set(self, delivery->outbox_id, GH_STORE_OUTBOX_PUBLISHING, NULL, FALSE);
+  if (delivery->welcome && gh_store_has_worker(self->store)) {
+    WelcomeStarted *started = g_new(WelcomeStarted, 1);
+    *started = (WelcomeStarted){ delivery->outbox_id, delivery->welcome_attempts };
+    gh_store_submit_metadata(self->store, write_welcome_started, welcome_started_written, started, g_free);
+  } else {
+    outbox_set(self, delivery->outbox_id, GH_STORE_OUTBOX_PUBLISHING, NULL, FALSE);
+  }
   return TRUE;
 }
 
@@ -8466,6 +8683,86 @@ send_end(GhMlsService *self, GhStoreOutboxEntry *entry, const gchar *inner_id,
   }
 }
 
+typedef struct {
+  gint64 outbox_id;
+  gchar *inner_id;
+  gboolean request, accepted;
+} EndedSend;
+
+static void
+ended_send_free(gpointer data)
+{
+  EndedSend *send = data;
+  g_free(send->inner_id);
+  g_free(send);
+}
+
+static gboolean
+settle_ended_sends(GhStore *store, const gchar *group_id, GPtrArray **out, GError **error)
+{
+  gint64 conversation_id = 0;
+  g_autoptr(GError) lookup_error = NULL;
+  if (!gh_store_find_conversation(store, GH_STORE_BACKEND_MLS, group_id, &conversation_id, &lookup_error)) {
+    if (g_error_matches(lookup_error, GH_STORE_ERROR, GH_STORE_ERROR_NOT_FOUND))
+      return TRUE;
+    g_propagate_error(error, g_steal_pointer(&lookup_error));
+    return FALSE;
+  }
+  g_autoptr(GArray) ids = gh_store_outbox_list_unfinished(store, GH_STORE_BACKEND_MLS, error);
+  if (!ids)
+    return FALSE;
+  g_autoptr(GPtrArray) ended = g_ptr_array_new_with_free_func(ended_send_free);
+  for (guint i = 0; i < ids->len; i++) {
+    gint64 id = g_array_index(ids, gint64, i);
+    g_autoptr(GhStoreOutboxEntry) entry = gh_store_outbox_load(store, id, error);
+    if (!entry)
+      return FALSE;
+    if (entry->conversation_id != conversation_id || entry->events->len != 1)
+      continue;
+    GhStoreOutboxEvent *event = entry->events->pdata[0];
+    if (event->role != GH_STORE_OUTBOX_ROLE_MLS_MESSAGE)
+      continue;
+    gint kind = 0;
+    g_autofree gchar *inner_id = unsigned_id_of(entry->rumor_json, &kind);
+    if (!inner_id)
+      continue;
+    gboolean accepted = FALSE, request = kind == 5 || kind == 7;
+    for (guint j = 0; j < event->targets->len; j++) {
+      GhStoreOutboxTarget *target = event->targets->pdata[j];
+      accepted |= target->outcome == OUTCOME_ACCEPTED;
+    }
+    GhStoreOutboxUpdate update = {
+      .state = request ? GH_STORE_OUTBOX_CANCELLED : accepted ? GH_STORE_OUTBOX_SETTLED
+                                                             : GH_STORE_OUTBOX_NEEDS_ATTENTION,
+      .last_error = "mls-group-ended",
+    };
+    if (!gh_store_outbox_update(store, id, &update, error))
+      return FALSE;
+    EndedSend *send = g_new0(EndedSend, 1);
+    *send = (EndedSend){ id, g_steal_pointer(&inner_id), request, accepted };
+    g_ptr_array_add(ended, send);
+  }
+  *out = g_steal_pointer(&ended);
+  return TRUE;
+}
+
+static void
+project_ended_sends(GhMlsGroup *group, GPtrArray *ended)
+{
+  GhMlsService *self = group->service;
+  for (guint i = 0; ended && i < ended->len; i++) {
+    EndedSend *send = ended->pdata[i];
+    g_autofree gchar *key = outbox_key(send->outbox_id);
+    g_hash_table_remove(self->deliveries, key);
+    if (!send->request && account_matches_model(self)) {
+      GhMessage *message = gh_conversation_store_lookup_message(self->conversations, send->inner_id);
+      if (message)
+        gh_message_set_status(message, send->accepted ? GH_MESSAGE_STATUS_SENT
+                                                      : GH_MESSAGE_STATUS_NOT_SENT);
+    }
+  }
+}
+
 static void
 outgoing_end(GhMlsGroup *group)
 {
@@ -8538,14 +8835,14 @@ send_resume(GhMlsService *self, GhStoreOutboxEntry *entry, GhMlsGroup *group, gb
 /* libmarmot's kind-444 rumor with the account as its author (the seal binds
  * the rumor's author, NIP-59) and its canonical id. */
 static gchar *
-welcome_rumor(GhMlsService *self, const gchar *marmot_rumor, gchar **out_id)
+welcome_rumor(const gchar *account, const gchar *marmot_rumor, gchar **out_id)
 {
   NostrEvent *event = nostr_event_new();
   gchar *json = NULL;
   gchar id[65] = { 0 };
   if (event && nostr_event_deserialize_compact(event, marmot_rumor, NULL) == 1 &&
       nostr_event_get_kind(event) == GH_NIP17_WELCOME_KIND && !event->sig) {
-    nostr_event_set_pubkey(event, self->account);
+    nostr_event_set_pubkey(event, account);
     free(event->id);
     event->id = NULL;
     if (nostr_event_compute_id(event, id) == NOSTR_EVENT_VALIDATION_OK) {
@@ -8764,30 +9061,88 @@ welcome_resolved(GObject *source, GAsyncResult *result, gpointer data)
                                        welcome_sealed, job);
 }
 
+typedef struct {
+  guint8 id[32], recipient[32];
+  gchar *rumor, *rumor_id;
+  GhStoreOutboxEntry *entry;
+} PendingWelcome;
+
 static void
-welcome_start(GhMlsGroup *group, const MarmotUnsentWelcome *welcome)
+pending_welcome_free(gpointer data)
+{
+  PendingWelcome *welcome = data;
+  g_free(welcome->rumor);
+  g_free(welcome->rumor_id);
+  gh_store_outbox_entry_free(welcome->entry);
+  g_free(welcome);
+}
+
+static GPtrArray *
+read_pending_welcomes(GhStore *store, Marmot *engine, MarmotStorage *storage,
+                      const MarmotGroupId *gid, const gchar *group_id, GError **error)
+{
+  MarmotUnsentWelcome *welcomes = NULL;
+  size_t n = 0;
+  MarmotError rc = marmot_get_unsent_welcomes(engine, gid, &welcomes, &n);
+  if (rc != MARMOT_OK) {
+    GError *cause = gh_store_marmot_take_error(storage);
+    if (cause)
+      g_propagate_error(error, cause);
+    else
+      g_set_error(error, GH_MLS_COMMIT_ERROR, rc, "Reading pending Welcomes: %s", marmot_error_string(rc));
+    return NULL;
+  }
+  g_autoptr(GPtrArray) rows = g_ptr_array_new_with_free_func(pending_welcome_free);
+  g_autoptr(GError) local = NULL;
+  gint64 conversation_id = 0;
+  if (n && !gh_store_find_conversation(store, GH_STORE_BACKEND_MLS, group_id, &conversation_id, &local)) {
+    if (!g_error_matches(local, GH_STORE_ERROR, GH_STORE_ERROR_NOT_FOUND))
+      goto fail;
+    g_clear_error(&local);
+  }
+  for (size_t i = 0; i < n; i++) {
+    MarmotUnsentWelcome *raw = &welcomes[i];
+    PendingWelcome *welcome = g_new0(PendingWelcome, 1);
+    g_ptr_array_add(rows, welcome);
+    memcpy(welcome->id, raw->id, sizeof welcome->id);
+    memcpy(welcome->recipient, raw->recipient, sizeof welcome->recipient);
+    welcome->rumor = welcome_rumor(gh_store_get_account_pubkey(store), raw->rumor_json, &welcome->rumor_id);
+    if (!welcome->rumor || !conversation_id)
+      continue;
+    gint64 outbox_id = 0;
+    if (gh_store_outbox_find_by_rumor(store, conversation_id, welcome->rumor_id, &outbox_id, &local)) {
+      welcome->entry = gh_store_outbox_load(store, outbox_id, &local);
+      if (!welcome->entry)
+        goto fail;
+    } else if (g_error_matches(local, GH_STORE_ERROR, GH_STORE_ERROR_NOT_FOUND)) {
+      g_clear_error(&local);
+    } else {
+      goto fail;
+    }
+  }
+  marmot_unsent_welcomes_free(welcomes, n);
+  return g_steal_pointer(&rows);
+fail:
+  marmot_unsent_welcomes_free(welcomes, n);
+  g_propagate_error(error, g_steal_pointer(&local));
+  return NULL;
+}
+
+static void
+welcome_start(GhMlsGroup *group, const PendingWelcome *welcome)
 {
   GhMlsService *self = group->service;
   g_autofree gchar *key = to_hex(welcome->id, 32);
-  if (g_hash_table_contains(self->deliveries, key))
-    return;
-  g_autofree gchar *rumor_id = NULL;
-  g_autofree gchar *rumor = welcome_rumor(self, welcome->rumor_json, &rumor_id);
-  if (!rumor)
+  if (!welcome->rumor || g_hash_table_contains(self->deliveries, key))
     return;
   Delivery *delivery = delivery_new(self, key, group, TRUE);
   memcpy(delivery->welcome_id, welcome->id, 32);
   delivery->recipient = to_hex(welcome->recipient, 32);
-  /* Sealed before (a restart): the stored wrap, byte for byte. */
-  gint64 conversation_id = 0, outbox_id = 0;
-  g_autoptr(GhStoreOutboxEntry) entry = NULL;
-  if (gh_store_find_conversation(self->store, GH_STORE_BACKEND_MLS, group->gid_hex,
-                                 &conversation_id, NULL) &&
-      gh_store_outbox_find_by_rumor(self->store, conversation_id, rumor_id, &outbox_id, NULL))
-    entry = gh_store_outbox_load(self->store, outbox_id, NULL);
+  GhStoreOutboxEntry *entry = welcome->entry;
   if (entry && entry->events->len == 1) {
     GhStoreOutboxEvent *event = g_ptr_array_index(entry->events, 0);
     delivery->outbox_id = entry->id;
+    delivery->welcome_attempts = entry->attempts;
     delivery->outbox_event_id = event->id;
     g_auto(GStrv) urls = unaccepted_targets(event);
     if (entry->state == GH_STORE_OUTBOX_SETTLED || !urls[0] || !event->event_json) {
@@ -8808,10 +9163,71 @@ welcome_start(GhMlsGroup *group, const MarmotUnsentWelcome *welcome)
   job->key = g_strdup(delivery->key);
   g_weak_ref_init(&job->service, self);
   job->run = self->run;
-  job->rumor_json = g_steal_pointer(&rumor);
-  job->rumor_id = g_steal_pointer(&rumor_id);
+  job->rumor_json = g_strdup(welcome->rumor);
+  job->rumor_id = g_strdup(welcome->rumor_id);
   gh_inbox_resolver_resolve_async(self->inboxes, delivery->recipient, self->cancellable,
                                   welcome_resolved, job);
+}
+
+typedef struct {
+  GWeakRef service;
+  GhMlsGroup *group;          /* owner context only */
+  gchar *id;
+  guint64 generation, run, revision;
+  MarmotConfig config;
+  GPtrArray *welcomes;
+} WelcomeRead;
+
+static void
+welcome_read_free(gpointer data)
+{
+  WelcomeRead *read = data;
+  g_weak_ref_clear(&read->service);
+  g_object_unref(read->group);
+  g_free(read->id);
+  g_clear_pointer(&read->welcomes, g_ptr_array_unref);
+  g_free(read);
+}
+
+static gboolean
+read_welcomes_worker(GhStore *store, gpointer data, GError **error)
+{
+  WelcomeRead *read = data;
+  MarmotStorage *storage = NULL;
+  Marmot *engine = worker_marmot_new(store, &read->config, &storage, error);
+  if (!engine)
+    return FALSE;
+  MarmotGroupId gid = {0};
+  if (gid_from_hex(read->id, &gid))
+    read->welcomes = read_pending_welcomes(store, engine, storage, &gid, read->id, error);
+  marmot_group_id_free(&gid);
+  marmot_free(engine);
+  return read->welcomes != NULL;
+}
+
+static void
+welcomes_read(gpointer data, const GError *error)
+{
+  WelcomeRead *read = data;
+  GhMlsGroup *group = read->group;
+  group->welcome_reading = FALSE;
+  g_autoptr(GhMlsService) self = g_weak_ref_get(&read->service);
+  if (!self || self->disposed || group->service != self || !running(self) ||
+      self->generation != read->generation || !account_matches_model(self) || !group->active)
+    return;
+  if (self->run != read->run || group->order_revision != read->revision) {
+    welcomes_pump(group);
+    return;
+  }
+  if (error) {
+    if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+      g_message("Groundhog could not read pending invitations: %s", error->message);
+      schedule_retry(self);
+    }
+    return;
+  }
+  for (guint i = 0; i < read->welcomes->len && running(self) && self->run == read->run && group->active; i++)
+    welcome_start(group, read->welcomes->pdata[i]);
 }
 
 /* Every Welcome of a merged Add not yet delivered (libmarmot's outbox). */
@@ -8819,17 +9235,28 @@ static void
 welcomes_pump(GhMlsGroup *group)
 {
   GhMlsService *self = group->service;
-  if (!running(self) || !group->active)
+  if (!running(self) || !group->active || group->welcome_reading)
     return;
-  MarmotUnsentWelcome *welcomes = NULL;
-  size_t n = 0;
-  if (marmot_get_unsent_welcomes(self->marmot, &group->gid, &welcomes, &n) != MARMOT_OK) {
-    drop_stale_error(self);
+  if (gh_store_has_worker(self->store)) {
+    WelcomeRead *read = g_new0(WelcomeRead, 1);
+    g_weak_ref_init(&read->service, self);
+    read->group = g_object_ref(group);
+    read->id = g_strdup(group->gid_hex);
+    read->generation = self->generation;
+    read->run = self->run;
+    read->revision = group->order_revision;
+    read->config = marmot_config_default();
+    read->config.allow_unproven_members = self->allow_unproven;
+    read->config.keep_first_add_permissive = upgrade_permissive();
+    group->welcome_reading = TRUE;
+    gh_store_submit_read(self->store, read_welcomes_worker, welcomes_read, read, welcome_read_free);
     return;
   }
-  for (size_t i = 0; i < n; i++)
-    welcome_start(group, &welcomes[i]);
-  marmot_unsent_welcomes_free(welcomes, n);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GPtrArray) welcomes =
+    read_pending_welcomes(self->store, self->marmot, self->storage, &group->gid, group->gid_hex, &error);
+  for (guint i = 0; welcomes && i < welcomes->len; i++)
+    welcome_start(group, welcomes->pdata[i]);
 }
 
 /* ---- Welcomes in: the inbox sink and invitations -------------------------------------- */
