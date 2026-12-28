@@ -1424,8 +1424,10 @@ page_done(gpointer data, const GError *error)
   g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
   gint64 floor_at = 0, edge_at = 0;
   const gchar *floor_id = NULL, *edge_id = NULL;
-  gh_conversation_get_floor(page->conversation, &floor_at, &floor_id);
-  gh_conversation_get_newer_cursor(page->conversation, &edge_at, &edge_id);
+  if (page->conversation) {
+    gh_conversation_get_floor(page->conversation, &floor_at, &floor_id);
+    gh_conversation_get_newer_cursor(page->conversation, &edge_at, &edge_id);
+  }
   if (!self->store || !model || g_strcmp0(gh_conversation_store_get_account(model), self->account) ||
       gh_conversation_store_lookup(model, page->room_id) != page->conversation ||
       (page->validate && !page->validate(page->validation_data)) ||
@@ -1434,7 +1436,7 @@ page_done(gpointer data, const GError *error)
        (floor_at != page->floor_at || g_strcmp0(floor_id, page->floor_id))) ||
       (page->direction != GH_STORE_NIP29_PAGE_OLDER &&
        (edge_at != page->edge_at || g_strcmp0(edge_id, page->edge_id))) ||
-      (page->direction == GH_STORE_NIP29_PAGE_LATEST &&
+      (page->conversation && page->direction == GH_STORE_NIP29_PAGE_LATEST &&
        (page->read_seq != gh_conversation_get_read_seq(page->conversation) ||
         page->unread != gh_conversation_get_unread_count(page->conversation) ||
         page->pinned_rank != gh_conversation_get_pinned_rank(page->conversation) ||
@@ -1476,7 +1478,7 @@ page_free(gpointer data)
 {
   RoomPage *page = data;
   g_object_unref(page->task);
-  g_object_unref(page->conversation);
+  g_clear_object(&page->conversation);
   g_free(page->room_id);
   g_free(page->relay);
   g_free(page->pin);
@@ -1486,6 +1488,32 @@ page_free(gpointer data)
   group_state_clear(&page->state);
   g_clear_pointer(&page->messages, g_ptr_array_unref);
   g_free(page);
+}
+
+gboolean
+gh_store_nip29_try_hydrate_worker(GhStoreNip29 *self, const gchar *room_id, GCancellable *cancel,
+                                  GhStoreNip29ValidatePage validate, gpointer validation_data,
+                                  GAsyncReadyCallback callback, gpointer data)
+{
+  if (!gh_store_has_worker(self->store))
+    return FALSE;
+  g_autoptr(GTask) task = g_task_new(self, cancel, callback, data);
+  g_autofree gchar *relay = NULL;
+  if (!gh_message_nip29_room_split(room_id, &relay, NULL)) {
+    g_task_return_new_error(task, GH_STORE_ERROR, GH_STORE_ERROR_INVALID, "Invalid group room");
+    return TRUE;
+  }
+  RoomPage *page = g_new0(RoomPage, 1);
+  page->task = g_steal_pointer(&task);
+  page->direction = GH_STORE_NIP29_PAGE_LATEST;
+  page->room_id = g_strdup(room_id);
+  page->relay = g_steal_pointer(&relay);
+  page->pin = g_strdup(workflow_pin(self, room_id));
+  page->validate = validate;
+  page->validation_data = validation_data;
+  page->limit = GH_STORE_NIP29_PAGE_SIZE;
+  gh_store_submit_read(self->store, read_page, page_done, page, page_free);
+  return TRUE;
 }
 
 gboolean

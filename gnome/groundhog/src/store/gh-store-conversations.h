@@ -81,6 +81,10 @@ GhStoreConversations *gh_store_conversations_new(GhStore *store);
 gboolean gh_store_conversations_attach(GhStoreConversations *self,
                                        GhConversationStore *model, guint page_size,
                                        GError **error);
+/* Account startup: binds the model and restores on the store worker.
+ * FALSE means there is no worker; otherwise callback receives a boolean GTask. */
+gboolean gh_store_conversations_try_attach_worker(GhStoreConversations *, GhConversationStore *,
+                                                    GAsyncReadyCallback, gpointer);
 /* Lists up to @limit (1 to GH_STORE_CONVERSATIONS_MAX_PAGE_SIZE) older
  * messages of a room of the attached model; *out_loaded (nullable) is how
  * many were listed. Nothing to do (no older messages) is success with 0. */

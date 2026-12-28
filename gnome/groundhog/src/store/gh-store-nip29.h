@@ -145,6 +145,10 @@ gboolean gh_store_nip29_try_page_worker(GhStoreNip29 *, GhConversation *, GhStor
                                         guint limit, GCancellable *, GhStoreNip29ValidatePage,
                                         gpointer validation_data, GAsyncReadyCallback, gpointer);
 
+/* Initial hydration of a verified managed room not yet in the model. */
+gboolean gh_store_nip29_try_hydrate_worker(GhStoreNip29 *, const gchar *room_id, GCancellable *,
+                                           GhStoreNip29ValidatePage, gpointer validation_data,
+                                           GAsyncReadyCallback, gpointer);
 gboolean gh_store_nip29_load_older(GhStoreNip29 *self, GhConversation *conversation, guint limit,
                                    guint *out_loaded, GError **error);
 gboolean gh_store_nip29_load_newer(GhStoreNip29 *self, GhConversation *conversation, guint limit,

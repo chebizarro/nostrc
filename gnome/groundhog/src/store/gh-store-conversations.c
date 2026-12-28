@@ -1110,89 +1110,106 @@ fail:
   return FALSE;
 }
 
-/* Lists a page of a stored room: its newest messages (conversation NULL) or
- * those before the listed room's floor. Pages past messages that cannot be
- * listed (expired, or failing verification) so a new room gets at least one
- * message when it has any. */
+typedef struct {
+  gchar *room_id;
+  GPtrArray *messages;
+  RoomState state;
+  Place cursor;
+  gboolean more, has_draft;
+} RestoredRoom;
+
+static void
+restored_room_free(gpointer data)
+{
+  RestoredRoom *room = data;
+  g_free(room->room_id);
+  g_clear_pointer(&room->messages, g_ptr_array_unref);
+  room_state_clear(&room->state);
+  place_clear(&room->cursor);
+  g_free(room);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(RestoredRoom, restored_room_free)
+
+static RestoredRoom *
+read_restored_room(GhStore *store, gint64 id, const gchar *room_id, guint limit,
+                   const gchar *floor, gint64 floor_at, GError **error)
+{
+  g_autoptr(RestoredRoom) page = g_new0(RestoredRoom, 1);
+  page->room_id = g_strdup(room_id);
+  page->messages = g_ptr_array_new_with_free_func(g_object_unref);
+  if (floor)
+    place_set(&page->cursor, 0, floor_at, floor);
+  if (!read_older_rows(store, gh_store_get_account_pubkey(store), id, room_id,
+                       &page->cursor, !floor, limit, page->messages, &page->more, error))
+    return NULL;
+  if (!floor && !page->messages->len) {
+    g_autofree gchar *draft = NULL;
+    if (!gh_store_get_draft(store, id, &draft, error))
+      return NULL;
+    page->has_draft = draft != NULL;
+  }
+  if (!load_room_state(store, id, &page->state, error))
+    return NULL;
+  return g_steal_pointer(&page);
+}
+
+static guint
+project_restored_room(GhStoreConversations *self, GhConversationStore *model,
+                      RestoredRoom *page, gboolean initial, gboolean reset)
+{
+  const gchar *room_id = page->room_id;
+  GhConversation *existing = gh_conversation_store_lookup(model, room_id);
+  if (initial && page->messages->len == 0) {
+    if (!page->has_draft && !gh_conversation_store_is_explicitly_opened(model, room_id)) {
+      if (existing)
+        gh_conversation_store_remove(model, room_id);
+      return 0;
+    }
+    if (existing)
+      gh_conversation_window_clear(existing);
+    else {
+      g_auto(GStrv) members = g_strsplit(room_id, ",", -1);
+      g_autoptr(GhConversation) empty = gh_conversation_new_for_room(self->account,
+        (const gchar *const *)members, 0);
+      gh_conversation_store_restore_empty(model, empty);
+    }
+  } else if (reset && existing) {
+    gh_conversation_window_clear(existing);
+  }
+  GhConversationState restored = conversation_state(&page->state, page->more && page->cursor.has,
+                                                     page->cursor.created_at, page->cursor.id);
+  GhConversation *listed = gh_conversation_store_restore(model, room_id, page->messages, &restored);
+  if (listed)
+    gh_conversation_window_enable(listed);
+  return page->messages->len;
+}
+
 static gboolean
 restore_room(GhStoreConversations *self, GhConversationStore *model, gint64 conversation_id,
              const gchar *room_id, GhConversation *conversation, guint limit,
              gboolean reset, guint *out_listed, GError **error)
 {
   g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_HISTORY_PAGING);
-  GhStore *store = self->store;
-  Place cursor = { 0 };
-  const gchar *floor_id = NULL;
-  gint64 floor_created_at = 0;
-  if (conversation) {
-    if (!gh_conversation_get_floor(conversation, &floor_created_at, &floor_id)) {
-      *out_listed = 0;
-      return TRUE; /* nothing older */
-    }
-    place_set(&cursor, 0, floor_created_at, floor_id);
-  }
-  g_autoptr(GPtrArray) messages = g_ptr_array_new_with_free_func(g_object_unref);
-  RoomState state = { 0 };
-  gboolean more = FALSE;
-  if (!read_older_rows(store, self->account, conversation_id, room_id, &cursor, !conversation,
-                       limit, messages, &more, error))
-    goto fail;
-
-  if (!conversation && messages->len == 0) {
-    g_autofree gchar *draft = NULL;
-    if (!gh_store_get_draft(store, conversation_id, &draft, error))
-      goto fail;
-    GhConversation *existing = gh_conversation_store_lookup(model, room_id);
-    if (existing && !draft && !gh_conversation_store_is_explicitly_opened(model, room_id))
-      gh_conversation_store_remove(model, room_id);
-    else if (existing)
-      gh_conversation_window_clear(existing);
-    if (!draft && !gh_conversation_store_is_explicitly_opened(model, room_id)) {
-      place_clear(&cursor);
-      *out_listed = 0;
-      return TRUE;
-    }
-    if (!existing) {
-      g_auto(GStrv) members = g_strsplit(room_id, ",", -1);
-      g_autoptr(GhConversation) empty = gh_conversation_new_for_room(self->account,
-        (const gchar *const *)members, 0);
-      gh_conversation_store_restore_empty(model, empty);
-    }
-  }
-  if (!load_room_state(store, conversation_id, &state, error))
-    goto fail;
-  GhConversationState restored = conversation_state(&state, more && cursor.has,
-                                                    cursor.created_at, cursor.id);
-  if (reset) {
-    GhConversation *existing = gh_conversation_store_lookup(model, room_id);
-    if (existing)
-      gh_conversation_window_clear(existing);
-  }
-  GhConversation *listed = gh_conversation_store_restore(model, room_id, messages, &restored);
-  if (listed)
-    gh_conversation_window_enable(listed);
-  *out_listed = messages->len;
-  room_state_clear(&state);
-  place_clear(&cursor);
+  const gchar *floor = NULL;
+  gint64 floor_at = 0;
+  *out_listed = 0;
+  if (conversation && !gh_conversation_get_floor(conversation, &floor_at, &floor))
+    return TRUE;
+  g_autoptr(RestoredRoom) page = read_restored_room(self->store, conversation_id, room_id,
+                                                   limit, floor, floor_at, error);
+  if (!page)
+    return FALSE;
+  *out_listed = project_restored_room(self, model, page, !conversation, reset);
   return TRUE;
-
-fail:
-  room_state_clear(&state);
-  place_clear(&cursor);
-  return FALSE;
 }
 
-gboolean
-gh_store_conversations_attach(GhStoreConversations *self, GhConversationStore *model,
-                              guint page_size, GError **error)
+static gboolean
+bind_conversation_delegate(GhStoreConversations *self, GhConversationStore *model, GError **error)
 {
-  g_return_val_if_fail(GH_IS_STORE_CONVERSATIONS(self), FALSE);
-  g_return_val_if_fail(GH_IS_CONVERSATION_STORE(model), FALSE);
   if (!check_open(self, error))
     return FALSE;
   GhStore *store = self->store;
-  guint limit = page_size ? MIN(page_size, GH_STORE_CONVERSATIONS_MAX_PAGE_SIZE)
-                          : GH_STORE_CONVERSATIONS_PAGE_SIZE;
   if (!self->policy) {
     self->policy = gh_message_policy_new(self->account);
   }
@@ -1211,8 +1228,12 @@ gh_store_conversations_attach(GhStoreConversations *self, GhConversationStore *m
                                     g_object_ref(self), g_object_unref);
   g_weak_ref_set(&self->model, model);
 
-  g_autoptr(GArray) ids = g_array_new(FALSE, FALSE, sizeof(gint64));
-  g_autoptr(GPtrArray) rooms = g_ptr_array_new_with_free_func(g_free);
+  return TRUE;
+}
+
+static gboolean
+list_restorable_rooms(GhStore *store, GArray *ids, GPtrArray *rooms, GError **error)
+{
   sqlite3_stmt *stmt = prepare(store,
     "SELECT id, backend_key FROM conversations c WHERE backend = 1 AND request_state != 2 AND "
     "(EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id) OR c.draft IS NOT NULL) "
@@ -1232,12 +1253,121 @@ gh_store_conversations_attach(GhStoreConversations *self, GhConversationStore *m
     g_ptr_array_add(rooms, column_text(stmt, 1));
   }
   sqlite3_finalize(stmt);
+  return TRUE;
+}
+
+gboolean
+gh_store_conversations_attach(GhStoreConversations *self, GhConversationStore *model,
+                              guint page_size, GError **error)
+{
+  g_return_val_if_fail(GH_IS_STORE_CONVERSATIONS(self), FALSE);
+  g_return_val_if_fail(GH_IS_CONVERSATION_STORE(model), FALSE);
+  if (!bind_conversation_delegate(self, model, error))
+    return FALSE;
+  guint limit = page_size ? MIN(page_size, GH_STORE_CONVERSATIONS_MAX_PAGE_SIZE)
+                          : GH_STORE_CONVERSATIONS_PAGE_SIZE;
+  g_autoptr(GArray) ids = g_array_new(FALSE, FALSE, sizeof(gint64));
+  g_autoptr(GPtrArray) rooms = g_ptr_array_new_with_free_func(g_free);
+  if (!list_restorable_rooms(self->store, ids, rooms, error))
+    return FALSE;
   for (guint i = 0; i < ids->len; i++) {
     guint listed = 0;
     if (!restore_room(self, model, g_array_index(ids, gint64, i),
                       g_ptr_array_index(rooms, i), NULL, limit, TRUE, &listed, error))
       return FALSE;
   }
+  return TRUE;
+}
+
+typedef struct {
+  GTask *task;
+  GPtrArray *pages;
+  gint64 owner_changes;
+} StartupRestore;
+
+static void
+startup_restore_free(gpointer data)
+{
+  StartupRestore *restore = data;
+  g_object_unref(restore->task);
+  g_clear_pointer(&restore->pages, g_ptr_array_unref);
+  g_free(restore);
+}
+
+static gboolean
+read_startup_restore(GhStore *store, gpointer data, GError **error)
+{
+  StartupRestore *restore = data;
+  g_autoptr(GArray) ids = g_array_new(FALSE, FALSE, sizeof(gint64));
+  g_autoptr(GPtrArray) rooms = g_ptr_array_new_with_free_func(g_free);
+  if (!list_restorable_rooms(store, ids, rooms, error))
+    return FALSE;
+  restore->pages = g_ptr_array_new_with_free_func(restored_room_free);
+  for (guint i = 0; i < ids->len; i++) {
+    RestoredRoom *page = read_restored_room(store, g_array_index(ids, gint64, i), rooms->pdata[i],
+                                            GH_STORE_CONVERSATIONS_PAGE_SIZE, NULL, 0, error);
+    if (!page)
+      return FALSE;
+    g_ptr_array_add(restore->pages, page);
+  }
+  return TRUE;
+}
+
+static void queue_startup_restore(GhStoreConversations *self, GTask *task);
+
+static void
+startup_restore_done(gpointer data, const GError *error)
+{
+  StartupRestore *restore = data;
+  GhStoreConversations *self = g_task_get_source_object(restore->task);
+  g_autoptr(GhConversationStore) model = g_weak_ref_get(&self->model);
+  if (!self->store || !model || g_strcmp0(gh_conversation_store_get_account(model), self->account)) {
+    g_task_return_new_error(restore->task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Store binding changed");
+    return;
+  }
+  if (!error && restore->owner_changes != gh_store_get_change_count(self->store)) {
+    queue_startup_restore(self, restore->task);
+    return;
+  }
+  for (guint i = 0; restore->pages && i < restore->pages->len; i++) {
+    if (!self->store || g_strcmp0(gh_conversation_store_get_account(model), self->account)) {
+      g_task_return_new_error(restore->task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Store binding changed");
+      return;
+    }
+    project_restored_room(self, model, restore->pages->pdata[i], TRUE, TRUE);
+  }
+  if (error)
+    g_task_return_error(restore->task, g_error_copy(error));
+  else
+    g_task_return_boolean(restore->task, TRUE);
+}
+
+static void
+queue_startup_restore(GhStoreConversations *self, GTask *task)
+{
+  StartupRestore *restore = g_new0(StartupRestore, 1);
+  restore->task = g_object_ref(task);
+  restore->owner_changes = gh_store_get_change_count(self->store);
+  gh_store_submit_read(self->store, read_startup_restore, startup_restore_done, restore,
+                       startup_restore_free);
+}
+
+gboolean
+gh_store_conversations_try_attach_worker(GhStoreConversations *self, GhConversationStore *model,
+                                         GAsyncReadyCallback callback, gpointer data)
+{
+  g_return_val_if_fail(GH_IS_STORE_CONVERSATIONS(self) && GH_IS_CONVERSATION_STORE(model), FALSE);
+  if (!gh_store_has_worker(self->store))
+    return FALSE;
+  g_autoptr(GTask) task = g_task_new(self, NULL, callback, data);
+  g_task_set_source_tag(task, gh_store_conversations_try_attach_worker);
+  g_autoptr(GError) error = NULL;
+  if (!bind_conversation_delegate(self, model, &error))
+    g_task_return_error(task, g_steal_pointer(&error));
+  else if (!gh_store_has_worker(self->store))
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Store binding changed");
+  else
+    queue_startup_restore(self, task);
   return TRUE;
 }
 

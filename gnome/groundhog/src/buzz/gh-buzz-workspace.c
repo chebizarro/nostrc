@@ -804,10 +804,8 @@ room_prepared(GhNip29Service *groups, const gchar *url, const gchar *channel, gb
     set_incomplete(self, TRUE);
   gboolean pending = FALSE;
   if (ok) {
-    g_autoptr(GhNip29Room) old = gh_nip29_service_lookup(groups, url, channel);
-    gboolean had_access = old && gh_nip29_room_get_buzz_access(old);
     ok = adopt_one(self, channel, &pending);
-    if (ok && !had_access)
+    if (ok)
       gh_buzz_read_state_refresh(self->read_state, channel);
     rebuild_channels(self);
   }

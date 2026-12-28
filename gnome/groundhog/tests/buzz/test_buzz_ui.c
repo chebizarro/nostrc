@@ -1,5 +1,6 @@
 /* Included by the NIP-29 integration driver: real account controller, mock
  * signer on a private bus, encrypted store and loopback Buzz relay double. */
+#include <sqlite3.h>
 #include "gh-buzz-ui.h"
 #include "gh-conversation-list.h"
 #include "gh-conversation-view.h"
@@ -248,6 +249,19 @@ buzz_ack_write(Nip29Relay *relay)
   g_clear_object(&relay->held_write_connection);
   relay->hold_write_kind = 0;
   return event;
+}
+
+static int
+deny_owner_hydration(void *data, int action, const char *table, const char *column,
+                     const char *db, const char *trigger)
+{
+  (void)db; (void)trigger;
+  if (action == SQLITE_READ && g_strcmp0(table, "messages") == 0 &&
+      g_strcmp0(column, "raw_json") == 0) {
+    ++*(guint *)data;
+    return SQLITE_DENY;
+  }
+  return SQLITE_OK;
 }
 
 static void
@@ -1108,9 +1122,15 @@ test_buzz_ui(void)
     if (g_str_equal(gh_buzz_member_get_pubkey(member), hex_bob))
       g_assert_true(gtk_selection_model_select_item(picks, i, TRUE));
   }
+  sqlite3 *owner_db = gh_store_get_db(f.core.store);
+  guint owner_hydration_reads = 0;
+  g_assert_cmpint(sqlite3_set_authorizer(owner_db, deny_owner_hydration, &owner_hydration_reads),
+                  ==, SQLITE_OK);
   click_response(window, "_Open");
   UI_WAIT(gh_sidebar_page_get_selected(sidebar) != NULL);
   UI_WAIT(g_list_model_get_n_items(gh_buzz_workspace_get_dms(workspace)) == 1);
+  g_assert_cmpint(sqlite3_set_authorizer(owner_db, NULL, NULL), ==, SQLITE_OK);
+  g_assert_cmpuint(owner_hydration_reads, ==, 0);
   GhConversation *selected_dm = gh_sidebar_page_get_selected(sidebar);
   g_assert_nonnull(strstr(gh_conversation_get_room_id(selected_dm), BUZZ_DM));
   g_autoptr(GhNip29Room) dm_room = gh_nip29_service_lookup(f.core.service, f.relay.url, BUZZ_DM);

@@ -187,6 +187,7 @@ struct _GhNip29Room {
   gint64 create_op;            /* the create-group request (G20b); 0 = none */
   gchar *create_meta;          /* its metadata, sent (9002) once the relay created it */
   gboolean adoption_waiting;
+  GCancellable *hydration;
   GCancellable *intent;
   GhNip29JoinState intent_state;
   gboolean removing;           /* storage removal queued; do not recreate the snapshot */
@@ -346,7 +347,7 @@ join_subscribed(GhNip29JoinState join)
 static gboolean
 room_reads(GhNip29Room *room)
 {
-  if (room->removing || (room->buzz_managed && !room->buzz_access))
+  if (room->removing || room->hydration || (room->buzz_managed && !room->buzz_access))
     return FALSE;
   return join_subscribed(room->join) || room->awaiting_state;
 }
@@ -1133,7 +1134,7 @@ relay_room(Relay *relay, const gchar *group_id, gboolean state_only)
     return NULL;
   g_autoptr(GhNip29GroupKey) key = gh_nip29_group_key_new(relay->url, group_id, NULL);
   GhNip29Room *room = key ? g_hash_table_lookup(relay->service->by_key, key) : NULL;
-  if (!room || (relay->managed && (!room->buzz_access || room->batch != relay)))
+  if (!room || room->hydration || (relay->managed && (!room->buzz_access || room->batch != relay)))
     return NULL;
   return (state_only ? room_reads(room) : join_subscribed(room->join)) ? room : NULL;
 }
@@ -5953,6 +5954,10 @@ gh_nip29_service_is_managed(GhNip29Service *self, const gchar *url)
 static void
 managed_hide(GhNip29Service *self, GhNip29Room *room)
 {
+  if (room->hydration) {
+    g_cancellable_cancel(room->hydration);
+    g_clear_object(&room->hydration);
+  }
   room->buzz_managed = TRUE;
   room->buzz_join_id[0] = 0;
   if (room->intent)
@@ -6149,6 +6154,74 @@ gh_nip29_room_get_buzz_dm(GhNip29Room *room)
   return room->buzz_managed && room->buzz_dm;
 }
 
+static void
+show_managed_room(GhNip29Service *self, GhNip29Room *room)
+{
+  gh_conversation_store_ensure_group(self->conversations, room->room_id, room->name);
+  room_show(self, room, TRUE);
+  room_notify(room, ROOM_PROP_BUZZ_ACCESS);
+  room_set_read(room, GH_NIP29_READ_SYNCING, NULL);
+  batch_schedule(room->batch);
+  room_save(room);
+}
+
+typedef struct {
+  GhNip29Room *room;
+  GCancellable *cancel;
+  guint64 generation, epoch, admission;
+} ManagedHydration;
+
+static gboolean
+managed_hydration_current(gpointer data)
+{
+  ManagedHydration *hydration = data;
+  GhNip29Room *room = hydration->room;
+  return room->service && room->hydration == hydration->cancel && room->buzz_access &&
+    room->admission_generation == hydration->admission &&
+    managed_relay(room->service, room_relay(room), hydration->generation, hydration->epoch);
+}
+
+static void
+managed_hydrated(GObject *source, GAsyncResult *result, gpointer data)
+{
+  (void)source;
+  g_autofree ManagedHydration *hydration = data;
+  g_autoptr(GhNip29Room) room = hydration->room;
+  g_autoptr(GCancellable) cancel = hydration->cancel;
+  g_autoptr(GError) error = NULL;
+  gboolean ok = g_task_propagate_boolean(G_TASK(result), &error);
+  if (!managed_hydration_current(hydration))
+    return;
+  g_autoptr(GhNip29Service) self = g_object_ref(room->service);
+  g_clear_object(&room->hydration);
+  if (ok)
+    show_managed_room(self, room);
+  else {
+    if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      g_message("Groundhog could not restore a Workspace channel: %s", error->message);
+    managed_hide(self, room);
+  }
+  if (managed_relay(self, room_relay(room), hydration->generation, hydration->epoch))
+    g_signal_emit(self, managed_room_prepared, 0, room_relay(room), room_group_id(room), ok);
+}
+
+static gboolean
+try_managed_hydration(GhNip29Service *self, GhNip29Room *room, guint64 epoch)
+{
+  if (!gh_store_has_worker(self->store))
+    return FALSE;
+  ManagedHydration *read = g_new0(ManagedHydration, 1);
+  room->hydration = g_cancellable_new();
+  read->room = g_object_ref(room);
+  read->cancel = g_object_ref(room->hydration);
+  read->generation = self->generation;
+  read->epoch = epoch;
+  read->admission = room->admission_generation;
+  gh_store_nip29_try_hydrate_worker(self->rooms_store, room->room_id, read->cancel,
+                                   managed_hydration_current, read, managed_hydrated, read);
+  return TRUE;
+}
+
 GhNip29Room *
 gh_nip29_service_adopt_managed(GhNip29Service *self, const gchar *url, guint64 generation,
                              guint64 epoch, const gchar *metadata, const gchar *members,
@@ -6207,14 +6280,11 @@ gh_nip29_service_adopt_managed(GhNip29Service *self, const gchar *url, guint64 g
     room->awaiting_state = FALSE;
     room->join = GH_NIP29_JOIN_MEMBER;
     room_notify(room, ROOM_PROP_JOIN_STATE);
+    if (try_managed_hydration(self, room, epoch))
+      return g_object_ref(room);
     gh_store_nip29_restore_managed(self->rooms_store, self->conversations,
                                   room->conversation_id, room->room_id, NULL);
-    gh_conversation_store_ensure_group(self->conversations, room->room_id, room->name);
-    room_show(self, room, TRUE);
-    room_notify(room, ROOM_PROP_BUZZ_ACCESS);
-    room_set_read(room, GH_NIP29_READ_SYNCING, NULL);
-    batch_schedule(room->batch);
-    room_save(room);
+    show_managed_room(self, room);
   }
   gh_nip29_outbox_access_changed(self->outbox, url);
   return g_object_ref(room);
@@ -6357,7 +6427,7 @@ gh_nip29_room_dup_buzz_conversation(GhNip29Room *room)
   return conversation ? g_object_ref(conversation) : NULL;
 }
 
-gboolean gh_nip29_room_get_buzz_access(GhNip29Room *room) { return room->buzz_access; }
+gboolean gh_nip29_room_get_buzz_access(GhNip29Room *room) { return room->buzz_access && !room->hydration; }
 gboolean gh_nip29_room_get_buzz_read_only(GhNip29Room *room) { return room->buzz_read_only; }
 gboolean gh_nip29_room_get_buzz_forum(GhNip29Room *room) { return room->buzz_forum; }
 
@@ -6521,7 +6591,7 @@ gh_nip29_room_get_property(GObject *object, guint prop_id, GValue *value, GParam
     g_value_set_boolean(value, self->restricted);
     break;
   case ROOM_PROP_BUZZ_ACCESS:
-    g_value_set_boolean(value, self->buzz_access);
+    g_value_set_boolean(value, gh_nip29_room_get_buzz_access(self));
     break;
   case ROOM_PROP_BUZZ_READ_ONLY:
     g_value_set_boolean(value, self->buzz_read_only);
@@ -6539,6 +6609,7 @@ gh_nip29_room_finalize(GObject *object)
 {
   GhNip29Room *self = GH_NIP29_ROOM(object);
   g_clear_object(&self->intent);
+  g_clear_object(&self->hydration);
   g_assert(self->save_idle == 0);
   g_clear_object(&self->save_cancel);
   gh_nip29_group_key_free(self->key);

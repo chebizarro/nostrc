@@ -442,34 +442,26 @@ import_legacy(GhStoreConversations *conversations, GPtrArray *paths)
 /* ---- bind ------------------------------------------------------------------ */
 
 static void
-bind_store(GhAccountStore *self, GhStore *store, gboolean corrupt, gint64 inbox_checkpoint)
+start_bound_services(GhAccountStore *self, GhStore *store, gboolean corrupt,
+                     gboolean restored, const GError *restore_error)
 {
-  g_autoptr(GError) error = NULL;
   gboolean ephemeral = gh_store_is_ephemeral(store);
-  self->store = store;
-  self->inbox_checkpoint = inbox_checkpoint;
-  self->conversations = gh_store_conversations_new(store);
-  /* Social state binds before restoration/network startup, sharing the exact
-   * policy which attach() installs with the persistence delegate. */
-  g_signal_emit(self, signals[SIGNAL_STORE_BOUND], 0);
-  gboolean restored = gh_store_conversations_attach(self->conversations, self->model, 0,
-                                                       &error);
   if (!restored) {
     /* The rooms restored so far stay listed and the delegate stays bound. */
-    g_warning("Groundhog could not restore every stored conversation: %s", error->message);
+    g_warning("Groundhog could not restore every stored conversation: %s", restore_error->message);
   }
   if (remote_account(self)) {
     if (corrupt || !restored || ephemeral) {
       set_state(self, corrupt || !restored ? GH_ACCOUNT_STORE_CORRUPT :
                 GH_ACCOUNT_STORE_UNAVAILABLE,
                 corrupt ? "The message storage failed its integrity check and is read-only" :
-                !restored ? error->message :
+                !restored ? restore_error->message :
                 "Remote signer accounts require encrypted message storage");
       return;
     }
     set_remote_storage_ready(self, TRUE);
   }
-  g_clear_error(&error);
+  g_autoptr(GError) error = NULL;
   if (!corrupt && self->create_outbox) {
     self->outbox = self->create_outbox(store, self->outbox_data, &error);
     if (!self->outbox) {
@@ -487,6 +479,41 @@ bind_store(GhAccountStore *self, GhStore *store, gboolean corrupt, gint64 inbox_
               "The message storage failed its integrity check and is read-only");
   else
     set_state(self, ephemeral ? GH_ACCOUNT_STORE_EPHEMERAL : GH_ACCOUNT_STORE_OPEN, NULL);
+}
+
+static void
+on_startup_restored(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GhAccountStore) self = data;
+  if (!self->store || self->conversations != GH_STORE_CONVERSATIONS(source))
+    return;
+  g_autoptr(GError) error = NULL;
+  gboolean restored = g_task_propagate_boolean(G_TASK(result), &error);
+  start_bound_services(self, self->store, FALSE, restored, error);
+}
+
+static void
+bind_store(GhAccountStore *self, GhStore *store, gboolean corrupt, gint64 inbox_checkpoint)
+{
+  self->store = store;
+  self->inbox_checkpoint = inbox_checkpoint;
+  self->conversations = gh_store_conversations_new(store);
+  /* Social state binds before restoration/network startup, sharing the exact
+   * policy which attach() installs with the persistence delegate. */
+  g_signal_emit(self, signals[SIGNAL_STORE_BOUND], 0);
+  if (self->store != store || !self->conversations)
+    return;
+  g_autoptr(GhAccountStore) hold = g_object_ref(self);
+  if (gh_store_conversations_try_attach_worker(self->conversations, self->model,
+                                                on_startup_restored, hold)) {
+    g_steal_pointer(&hold);
+    return;
+  }
+  g_autoptr(GhStoreConversations) binding = g_object_ref(self->conversations);
+  g_autoptr(GError) error = NULL;
+  gboolean restored = gh_store_conversations_attach(binding, self->model, 0, &error);
+  if (self->store == store && self->conversations == binding)
+    start_bound_services(self, store, corrupt, restored, error);
 }
 
 /* ---- open ------------------------------------------------------------------ */
