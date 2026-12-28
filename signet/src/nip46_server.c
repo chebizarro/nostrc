@@ -20,6 +20,7 @@
 
 #include "signet/relay_pool.h"
 #include "signet/policy_engine.h"
+#include "signet/policy_store.h"
 #include "signet/key_store.h"
 #include "key_store_private.h" /* cache-only NIP-46 client bindings */
 #include "signet/store.h"      /* persistent NIP-46 client bindings */
@@ -555,10 +556,72 @@ typedef struct {
   const char *event_id;
   int64_t created_at;
   SignetReplayResult *replay_result;
+  bool *grant_perms;  /* out (may be NULL): connect_perms = pairing at admission */
 } SignetConnectAdmission;
 
 /* The backend supplies the resolved identity, without spending its secret.
  * Never re-enter the key store here: its pairing lock is held. */
+/* A client may name the permissions it needs in its connect (NIP-46
+ * params[2]). On the connect that consumed a pairing secret they are granted
+ * where the identity's policy says connect_perms = "pairing"; whatever the
+ * policy still does not allow is recorded once, so an operator can add all of
+ * it in one step instead of meeting one refusal at a time. */
+static void signet_nip46_apply_connect_perms(SignetNip46Server *s,
+                                             const char *agent_id,
+                                             const char *client_pubkey_hex,
+                                             const SignetConnectPerms *perms,
+                                             bool paired_now, int64_t now) {
+  struct SignetPolicyStore *store = s->policy ? signet_policy_engine_get_store(s->policy) : NULL;
+  if (!store || !agent_id || !client_pubkey_hex || !perms) return;
+
+  int granted = 0;
+  g_autofree char *persist_error = NULL;
+  if (paired_now) {
+    granted = signet_policy_store_grant_connect_perms(store, agent_id, perms, &persist_error);
+  }
+  g_autofree char *missing = signet_policy_store_connect_perms_missing(
+      store, agent_id, client_pubkey_hex, perms, now);
+  if (granted <= 0 && !missing && !persist_error) return;
+
+  if (missing) {
+    g_warning("[signetd] nip46 connect: %s asked for permissions its policy does not allow: %s",
+              agent_id, missing);
+  }
+  if (persist_error) {
+    g_warning("[signetd] nip46 connect: %s: %s", agent_id, persist_error);
+  }
+  if (!s->audit) return;
+
+  JsonBuilder *b = json_builder_new();
+  if (!b) return;
+  json_builder_begin_object(b);
+  json_builder_set_member_name(b, "event");
+  json_builder_add_string_value(b, "connect_perms");
+  json_builder_set_member_name(b, "identity");
+  json_builder_add_string_value(b, agent_id);
+  if (client_pubkey_hex) {
+    json_builder_set_member_name(b, "client_pubkey");
+    json_builder_add_string_value(b, client_pubkey_hex);
+  }
+  json_builder_set_member_name(b, "granted");
+  json_builder_add_int_value(b, granted > 0 ? granted : 0);
+  if (missing) {
+    json_builder_set_member_name(b, "not_allowed");
+    json_builder_add_string_value(b, missing);
+  }
+  json_builder_end_object(b);
+  JsonGenerator *g = json_generator_new();
+  JsonNode *root = json_builder_get_root(b);
+  if (g && root) {
+    json_generator_set_root(g, root);
+    g_autofree char *json = json_generator_to_data(g, NULL);
+    if (json) (void)signet_audit_log_json(s->audit, SIGNET_AUDIT_EVENT_POLICY_DECISION, json);
+  }
+  if (root) json_node_unref(root);
+  if (g) g_object_unref(g);
+  g_object_unref(b);
+}
+
 static bool signet_nip46_admit_connect(const char *agent_id,
                                        const char *agent_pubkey, void *data) {
   SignetConnectAdmission *w = data;
@@ -578,6 +641,12 @@ static bool signet_nip46_admit_connect(const char *agent_id,
     *w->code = !*w->policy_ok ? "policy_error" : "policy_denied";
     *w->error = g_strdup(w->policy->reason_code ? w->policy->reason_code : "denied");
     return false;
+  }
+  /* The opt-in that authorizes a grant is the one in force when the pairing
+   * was admitted, not one set between admission and the grant. */
+  if (w->grant_perms) {
+    *w->grant_perms = signet_policy_store_grants_connect_perms(
+        signet_policy_engine_get_store(w->server->policy), agent_id);
   }
   if (w->durable_budget) {
     *w->replay_result = signet_replay_mark_in_connect_tx(w->durable_budget,
@@ -705,6 +774,9 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
     if (strcmp(method, "connect") == 0) {
       const char *requested_signer = (req.params && req.n_params >= 1) ? req.params[0] : NULL;
       const char *provided_secret = (req.params && req.n_params >= 2) ? req.params[1] : NULL;
+      const char *requested_perms = (req.params && req.n_params >= 3) ? req.params[2] : NULL;
+      SignetConnectPerms connect_perms = {0};
+      bool grant_perms_at_admission = false;
 
       if (!requested_signer || !requested_signer[0]) {
         pre_code = "invalid_params";
@@ -712,6 +784,12 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
       } else if (g_ascii_strcasecmp(requested_signer, remote_signer_pubkey_hex) != 0) {
         pre_code = "wrong_signer";
         pre_err = g_strdup("connect target does not match bunker pubkey");
+      } else if (!signet_connect_perms_parse(requested_perms, &connect_perms)) {
+        /* Refused before the pairing secret is looked at, so a client with a
+         * malformed request keeps its one-time secret. */
+        pre_code = "invalid_params";
+        pre_err = g_strdup("connect permissions must be a comma-separated list of "
+                           "methods; only sign_event takes :<kind>");
       } else {
         /* Resolve, admit, then consume-and-bind under one backend lock.
          * A deny/policy/storage refusal leaves all pairing authority intact. */
@@ -723,6 +801,7 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
             .policy = &pres, .policy_ok = &policy_ok, .code = &pre_code, .error = &pre_err,
             .durable_budget = durable ? budget : NULL, .event_id = event_id_hex,
             .created_at = created_at, .replay_result = &rr,
+            .grant_perms = &grant_perms_at_admission,
           };
           int rc = signet_key_store_admit_connect_client(s->keys, provided_secret,
               client_pubkey_hex, now, signet_nip46_admit_connect, &admission,
@@ -780,6 +859,13 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
         }
 
         if (session_agent_id) policy_identity = session_agent_id;
+        if (session_agent_id && !pre_err && connect_perms.methods &&
+            connect_perms.methods->len > 0) {
+          signet_nip46_apply_connect_perms(s, session_agent_id, client_pubkey_hex,
+                                           &connect_perms,
+                                           pairing_admitted && grant_perms_at_admission, now);
+        }
+        signet_connect_perms_clear(&connect_perms);
       }
     } else {
       /* Resolve the requesting client to its agent through the same binding

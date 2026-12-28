@@ -100,6 +100,9 @@ SignetPolicyEngine *signet_policy_engine_new(struct SignetPolicyStore *store,
  */
 void signet_policy_engine_free(SignetPolicyEngine *pe);
 
+/* The store this engine evaluates against (borrowed; may be NULL). */
+struct SignetPolicyStore *signet_policy_engine_get_store(SignetPolicyEngine *pe);
+
 /**
  * signet_policy_engine_set_default_decision:
  * @pe: (nullable): a #SignetPolicyEngine

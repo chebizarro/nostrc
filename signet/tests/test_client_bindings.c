@@ -677,6 +677,85 @@ static void test_pair_once_reconnect_freely(void) {
   printf("test_pair_once_reconnect_freely: PASS\n");
 }
 
+static const char *n46_mode_name(bool cache_only);
+
+/* NIP-46 connect params[2]: the client names the permissions it needs. */
+static bool n46_connect_perms(N46Fixture *f, const char *secret_or_empty,
+                              const char *perms, const char *event_id, int64_t now) {
+  char *req = g_strdup_printf(
+      "{\"id\":\"c\",\"method\":\"connect\",\"params\":[\"%s\",\"%s\",\"%s\"]}",
+      f->bunker_pk_hex, secret_or_empty ? secret_or_empty : "", perms);
+  bool allowed = n46_send(f, f->client_sk_hex, f->client_pk_hex, req, event_id, now);
+  g_free(req);
+  return allowed;
+}
+
+static bool n46_policy_allows(N46Fixture *f, const char *method, int kind, int64_t now) {
+  SignetPolicyResult r;
+  CHECK(signet_policy_engine_eval(f->pe, "stew", f->client_pk_hex, method, kind, now, &r));
+  return r.decision == SIGNET_POLICY_DECISION_ALLOW;
+}
+
+/* Permissions named in the pairing connect are granted when the identity's
+ * policy says so, and only then; later requests are recorded, not granted. */
+static void test_connect_perms(bool cache_only, bool grant_at_pairing) {
+  N46Fixture f;
+  n46_setup_mode(&f, cache_only);
+  int64_t now = 1752380000;
+  char *err = NULL;
+  CHECK(signet_policy_store_set_identity_json(f.ps, "stew",
+      grant_at_pairing
+          ? "{\"default\":\"deny\",\"allow_clients\":[\"*\"],"
+            "\"allow_methods\":[\"connect\",\"get_public_key\"],"
+            "\"connect_perms\":\"pairing\"}"
+          : "{\"default\":\"deny\",\"allow_clients\":[\"*\"],"
+            "\"allow_methods\":[\"connect\",\"get_public_key\"]}",
+      now, &err) == 0);
+  CHECK(err == NULL);
+  CHECK(!n46_policy_allows(&f, "sign_event", 1632, now));
+
+  /* A malformed request is refused and does not spend the pairing secret. */
+  CHECK(n46_connect_perms(&f, "one-time-secret", "sign_event:*", "p0", now) == false);
+  n46_expect_last_audit(&f, "connect", "error", "invalid_params");
+  CHECK(n46_read_binding(&f, f.client_pk_hex, now) == NULL);
+
+  CHECK(n46_connect_perms(&f, "one-time-secret",
+      "sign_event:1632,sign_event:1111,nip44_encrypt,sign_event", "p1", now) == true);
+  char *bound = n46_read_binding(&f, f.client_pk_hex, now);
+  CHECK(bound && strcmp(bound, "stew") == 0);
+  g_free(bound);
+
+  CHECK(n46_policy_allows(&f, "sign_event", 1632, now) == grant_at_pairing);
+  CHECK(n46_policy_allows(&f, "sign_event", 1111, now) == grant_at_pairing);
+  CHECK(n46_policy_allows(&f, "nip44_encrypt", -1, now) == grant_at_pairing);
+  /* A bare sign_event never opens every kind. */
+  CHECK(!n46_policy_allows(&f, "sign_event", 1, now));
+  CHECK(!n46_policy_allows(&f, "nip44_decrypt", -1, now));
+
+  gchar *audit = NULL;
+  CHECK(g_file_get_contents(f.audit_path, &audit, NULL, NULL));
+  CHECK(strstr(audit, "\"event\":\"connect_perms\"") != NULL);
+  CHECK(strstr(audit, grant_at_pairing ? "\"granted\":4" : "\"granted\":0") != NULL);
+  CHECK(strstr(audit, grant_at_pairing
+                          ? "\"not_allowed\":\"sign_event\""
+                          : "\"not_allowed\":\"nip44_encrypt,sign_event,sign_event:1632,sign_event:1111\"") != NULL);
+  g_free(audit);
+
+  /* A bound client that asks for more on a later connect is connected as
+   * before, gains nothing, and the request is on record. */
+  CHECK(n46_connect_perms(&f, "", "sign_event:7", "p2", now) == true);
+  CHECK(!n46_policy_allows(&f, "sign_event", 7, now));
+  CHECK(g_file_get_contents(f.audit_path, &audit, NULL, NULL));
+  CHECK(strstr(audit, "\"granted\":0,\"not_allowed\":\"sign_event:7\"") != NULL ||
+        strstr(audit, "\"not_allowed\":\"sign_event,sign_event:7\"") != NULL ||
+        strstr(audit, "\"not_allowed\":\"sign_event:7\"") != NULL);
+  g_free(audit);
+
+  n46_teardown(&f);
+  printf("test_connect_perms[%s,%s]: PASS\n", n46_mode_name(cache_only),
+         grant_at_pairing ? "pairing" : "ignore");
+}
+
 /* 6: unbound clients cannot connect without a valid secret or do requests. */
 static void test_unbound_client_rejected(void) {
   N46Fixture f;
@@ -1723,6 +1802,10 @@ int main(int argc, char **argv) {
 #ifdef SIGNET_ENABLE_TEST_HOOKS
     test_re_adopt_between_lookup_and_custody(cache_only);
 #endif
+  }
+  for (int cache_only = 0; cache_only <= 1; cache_only++) {
+    test_connect_perms(cache_only != 0, true);
+    test_connect_perms(cache_only != 0, false);
   }
   test_cache_only_identity_change_invalidates();
   test_cache_only_restart_requires_pairing();

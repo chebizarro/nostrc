@@ -501,6 +501,42 @@ ttl_seconds = 3600
 
 Policies can be updated at runtime via the SET_POLICY management command or by editing the policy file and sending SIGHUP.
 
+### Permissions requested at connect
+
+A NIP-46 client may name what it needs in the third `connect` parameter, as the
+spec describes: a comma-separated list of methods, where `sign_event` may carry
+one kind, for example `sign_event:1632,sign_event:1111,nip44_encrypt`. Clients
+should always send the full list they will use.
+
+```ini
+[identity.my-agent]
+default = deny
+allow_clients = ["<client-pubkey-hex>"]
+allow_methods = ["connect", "get_public_key"]
+connect_perms = pairing
+```
+
+With `connect_perms = pairing` (JSON: `"connect_perms":"pairing"`), the methods
+and kinds named in the connect **that consumes the one-time pairing secret** are
+added to the identity's allow lists and written back to the policy file. The
+secret is the operator's authorization; nothing is granted on a later connect.
+The allow lists belong to the identity, so a grant applies to every client
+bound to it: give clients that need different rights separate identities.
+`sign_event` is added only when signing then reaches the requested kinds and no
+others (a policy that would open further kinds is left as it is and the request
+is reported). If the policy file cannot be written, nothing is granted.
+Entries on a deny list are skipped, a bare `sign_event` never becomes a kind
+wildcard, and only signing, encryption and relay methods are granted
+(management, credential, WebAuthn and unknown methods never are). Without the setting, or with
+`"ignore"`, the request grants nothing.
+
+In every case, whatever the client asked for that the policy does not allow is
+logged once per connect and written to the audit log as
+`{"event":"connect_perms","identity":…,"granted":N,"not_allowed":"…"}`, so the
+whole list can be added in one `set-policy` instead of one refusal at a time.
+A malformed list is refused with `invalid_params` before the pairing secret is
+examined, so the secret is not spent.
+
 Provisioner authority follows **D2: config is desired state**. On first boot the
 list seeds the store; on SIGHUP listed keys are granted and omitted keys revoked.
 Runtime `grant-provisioner` / `revoke-provisioner` commits to the store before

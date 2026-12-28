@@ -2,6 +2,13 @@
 
 ## 0.10.0 (Unreleased)
 
+- **Permissions requested at connect.** The third NIP-46 `connect` parameter is
+  parsed. An identity policy with `connect_perms = pairing` grants the named
+  methods and kinds on the connect that consumes its pairing secret; requests
+  the policy does not allow are logged and audited as one list. Default
+  behaviour is unchanged: without the setting nothing is granted. A malformed
+  permission list now fails the connect with `invalid_params` (it was ignored).
+
 Release candidate `signet-v0.10.0-rc.6` was published on 2026-12-04 from
 `5485180e0` (release run 47417687691):
 `ghcr.io/chebizarro/nostrc-signet@sha256:291ba126a083d5580d782a11e7f082001dedba8410e36ed41a1586ad5c5eb8a4`

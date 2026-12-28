@@ -38,6 +38,10 @@ typedef struct {
   gboolean allow_kinds_any; /* wildcard */
   gboolean deny_kinds_any;  /* wildcard */
 
+  /* connect_perms = "pairing": the permissions a client names in its
+   * first, secret-bearing NIP-46 connect are added to the allow lists. */
+  gboolean grant_connect_perms;
+
   guint32 ttl_seconds; /* if >0: reload TTL for this identity policy */
   int64_t loaded_at;   /* unix seconds; when parsed */
 
@@ -552,6 +556,16 @@ static gboolean signet_policy_store_load_file_locked(SignetPolicyStore *ps, int6
       }
     }
 
+    /* connect_perms: only the literal "pairing" grants; anything else is off. */
+    g_autofree gchar *connect_perms_raw = g_key_file_get_string(kf, grp, "connect_perms", NULL);
+    if (connect_perms_raw) {
+      g_autofree char *connect_perms = signet_strip_quotes_dup(connect_perms_raw);
+      if (connect_perms) {
+        g_strstrip(connect_perms);
+        p->grant_connect_perms = strcmp(connect_perms, "pairing") == 0;
+      }
+    }
+
     /* allow/deny clients */
     g_autofree gchar *allow_clients_raw = g_key_file_get_string(kf, grp, "allow_clients", NULL);
     GPtrArray *allow_clients = signet_parse_string_list(allow_clients_raw, &p->lossy);
@@ -857,6 +871,8 @@ static void signet_policy_identity_to_keyfile(GKeyFile *kf,
     g_key_file_set_string(kf, grp, "ttl_seconds", ttl);
   }
 
+  if (p->grant_connect_perms) g_key_file_set_string(kf, grp, "connect_perms", "pairing");
+
   /* Serialize string list as JSON array. */
   /* JSON-escaped, so a kept placeholder (any text) reads back unchanged. */
   #define WRITE_STR_LIST(field, key_name)                                         \
@@ -897,6 +913,35 @@ static void signet_policy_identity_to_keyfile(GKeyFile *kf,
   WRITE_KIND_LIST(allow_kinds, allow_kinds_any, "allow_kinds")
   WRITE_KIND_LIST(deny_kinds,  deny_kinds_any,  "deny_kinds")
   #undef WRITE_KIND_LIST
+}
+
+/* Write every in-memory identity policy to the backing file. Caller holds
+ * ps->mu. Returns NULL on success or when not file-backed, else a heap error
+ * string (g_free). */
+static char *signet_policy_store_persist_locked(SignetPolicyStore *ps) {
+  if (ps->backend != SIGNET_POLICY_STORE_BACKEND_FILE || !ps->file_path) return NULL;
+
+  GKeyFile *kf = g_key_file_new();
+  GHashTableIter it;
+  gpointer k, v;
+  g_hash_table_iter_init(&it, ps->identities);
+  while (g_hash_table_iter_next(&it, &k, &v)) {
+    signet_policy_identity_to_keyfile(kf, (const char *)k, (const SignetIdentityPolicy *)v);
+  }
+
+  gsize len = 0;
+  g_autofree gchar *data = g_key_file_to_data(kf, &len, NULL);
+  g_key_file_free(kf);
+  if (!data) return NULL;
+
+  GError *err = NULL;
+  if (!g_file_set_contents(ps->file_path, data, (gssize)len, &err)) {
+    char *msg = g_strdup_printf("policy applied in memory but failed to persist: %s",
+                                err ? err->message : "unknown error");
+    if (err) g_error_free(err);
+    return msg;
+  }
+  return NULL;
 }
 
 /* Parse a JSON string list member into a canonicalized GPtrArray. */
@@ -1022,6 +1067,21 @@ int signet_policy_store_set_identity_json(SignetPolicyStore *ps,
     if (ttl > 0 && ttl <= G_MAXUINT32) p->ttl_seconds = (guint32)ttl;
   }
 
+  /* "connect_perms": "pairing"|"ignore" */
+  if (json_object_has_member(o, "connect_perms")) {
+    JsonNode *cpn = json_object_get_member(o, "connect_perms");
+    const char *cpv = (cpn && JSON_NODE_HOLDS_VALUE(cpn) &&
+                       json_node_get_value_type(cpn) == G_TYPE_STRING)
+                          ? json_node_get_string(cpn) : NULL;
+    if (cpv && strcmp(cpv, "pairing") == 0) {
+      p->grant_connect_perms = TRUE;
+    } else if (!cpv || strcmp(cpv, "ignore") != 0) {
+      signet_identity_policy_free(p);
+      if (out_error) *out_error = g_strdup("connect_perms must be \"pairing\" or \"ignore\"");
+      return -1;
+    }
+  }
+
   /* Client lists (canonicalize pubkeys). */
   gboolean dropped = FALSE;
   p->allow_clients = signet_parse_json_string_array(o, "allow_clients", TRUE, &dropped);
@@ -1065,39 +1125,277 @@ int signet_policy_store_set_identity_json(SignetPolicyStore *ps,
   g_hash_table_replace(ps->identities, g_strdup(identity), p);
   /* p is now owned by the hash table. */
 
-  /* Persist to file if file-backed. */
-  if (ps->backend == SIGNET_POLICY_STORE_BACKEND_FILE && ps->file_path) {
-    /* Rebuild the entire GKeyFile from the in-memory table. */
-    GKeyFile *kf = g_key_file_new();
-
-    GHashTableIter it;
-    gpointer k, v;
-    g_hash_table_iter_init(&it, ps->identities);
-    while (g_hash_table_iter_next(&it, &k, &v)) {
-      signet_policy_identity_to_keyfile(kf, (const char *)k, (const SignetIdentityPolicy *)v);
-    }
-
-    gsize len = 0;
-    g_autofree gchar *data = g_key_file_to_data(kf, &len, NULL);
-    g_key_file_free(kf);
-
-    if (data) {
-      GError *err = NULL;
-      if (!g_file_set_contents(ps->file_path, data, (gssize)len, &err)) {
-        g_mutex_unlock(&ps->mu);
-        if (out_error) {
-          *out_error = g_strdup_printf("policy applied in memory but failed to persist: %s",
-                                       err ? err->message : "unknown error");
-        }
-        if (err) g_error_free(err);
-        /* Return 0 — the in-memory update succeeded; persistence is best-effort. */
-        return 0;
-      }
-    }
+  /* Persist to file if file-backed. The in-memory update has succeeded;
+   * persistence is best-effort and reported through out_error. */
+  char *persist_error = signet_policy_store_persist_locked(ps);
+  if (persist_error) {
+    g_mutex_unlock(&ps->mu);
+    if (out_error) *out_error = persist_error; else g_free(persist_error);
+    return 0;
   }
 
   g_mutex_unlock(&ps->mu);
   return 0;
+}
+
+/* A method token in a connect permission list: lower-case letters, digits
+ * and "_". Any such name parses; whether it can be granted is separate. */
+static gboolean signet_connect_perm_method_wellformed(const char *m) {
+  gsize n = m ? strlen(m) : 0;
+  if (n == 0 || n > 64) return FALSE;
+  for (gsize i = 0; i < n; i++) {
+    if (!((m[i] >= 'a' && m[i] <= 'z') || (m[i] >= '0' && m[i] <= '9') || m[i] == '_')) return FALSE;
+  }
+  return TRUE;
+}
+
+/* Methods a connect may be granted. Management, credential and WebAuthn
+ * methods, and anything unknown, are never granted this way. */
+static gboolean signet_connect_perm_method_grantable(const char *m) {
+  static const char *const ok[] = {
+    "sign_event", "get_public_key", "ping", "nip04_encrypt", "nip04_decrypt",
+    "nip44_encrypt", "nip44_decrypt", "nip44_encrypt_b64", "nip44_decrypt_b64",
+    "get_relays", "switch_relays",
+  };
+  for (gsize i = 0; i < G_N_ELEMENTS(ok); i++) {
+    if (strcmp(m, ok[i]) == 0) return TRUE;
+  }
+  return FALSE;
+}
+
+void signet_connect_perms_clear(SignetConnectPerms *perms) {
+  if (!perms) return;
+  g_clear_pointer(&perms->methods, g_ptr_array_unref);
+  g_clear_pointer(&perms->kinds, g_array_unref);
+  perms->sign_any_kind = false;
+}
+
+bool signet_connect_perms_parse(const char *raw, SignetConnectPerms *out) {
+  if (!out) return false;
+  out->methods = g_ptr_array_new_with_free_func(g_free);
+  out->kinds = g_array_new(FALSE, FALSE, sizeof(gint64));
+  out->sign_any_kind = false;
+  if (!raw || !raw[0]) return true;
+  if (strlen(raw) > 4096) {
+    signet_connect_perms_clear(out);
+    return false;
+  }
+
+  g_auto(GStrv) parts = g_strsplit(raw, ",", -1);
+  guint n = g_strv_length(parts);
+  if (n > SIGNET_CONNECT_PERMS_MAX) goto fail;
+  for (guint i = 0; i < n; i++) {
+    const char *entry = parts[i];
+    const char *colon = strchr(entry, ':');
+    g_autofree char *method = colon ? g_strndup(entry, (gsize)(colon - entry)) : g_strdup(entry);
+    if (!signet_connect_perm_method_wellformed(method)) goto fail;
+    if (colon) {
+      /* Only sign_event takes a parameter, and it is one kind number. */
+      if (strcmp(method, "sign_event") != 0) goto fail;
+      const char *digits = colon + 1;
+      gsize dl = strlen(digits);
+      if (dl == 0 || dl > 5) goto fail;
+      gint64 kind = 0;
+      for (gsize j = 0; j < dl; j++) {
+        if (digits[j] < '0' || digits[j] > '9') goto fail;
+        kind = kind * 10 + (digits[j] - '0');
+      }
+      if (kind > 65535) goto fail;
+      gboolean seen = FALSE;
+      for (guint j = 0; j < out->kinds->len; j++) {
+        if (g_array_index(out->kinds, gint64, j) == kind) seen = TRUE;
+      }
+      if (!seen) g_array_append_val(out->kinds, kind);
+    } else if (strcmp(method, "sign_event") == 0) {
+      out->sign_any_kind = true;
+    }
+    gboolean have = FALSE;
+    for (guint j = 0; j < out->methods->len; j++) {
+      if (strcmp(g_ptr_array_index(out->methods, j), method) == 0) have = TRUE;
+    }
+    if (!have) g_ptr_array_add(out->methods, g_steal_pointer(&method));
+  }
+  return true;
+
+fail:
+  signet_connect_perms_clear(out);
+  return false;
+}
+
+char *signet_policy_store_connect_perms_missing(SignetPolicyStore *ps,
+                                                const char *identity,
+                                                const char *client_pubkey_hex,
+                                                const SignetConnectPerms *perms,
+                                                int64_t now) {
+  if (!ps || !identity || !client_pubkey_hex || !perms) return NULL;
+
+  /* Each entry is put to the same decision a request would get, so the
+   * report cannot disagree with what the signer will actually refuse. */
+  GString *missing = g_string_new(NULL);
+  for (guint i = 0; perms->methods && i < perms->methods->len; i++) {
+    const char *m = g_ptr_array_index(perms->methods, i);
+    if (strcmp(m, "sign_event") == 0) continue; /* reported with its kinds */
+    SignetPolicyKeyView key = {
+      .identity = identity, .client_pubkey_hex = client_pubkey_hex,
+      .method = m, .event_kind = -1,
+    };
+    SignetPolicyValue v = {0};
+    if (signet_policy_store_get(ps, &key, now, &v) == 0 &&
+        v.decision == SIGNET_POLICY_RULE_ALLOW) continue;
+    g_string_append_printf(missing, "%s%s", missing->len ? "," : "", m);
+  }
+  if (perms->sign_any_kind) {
+    /* Every kind: allowed only if signing is, with no kind allow list to
+     * confine it and no kind deny list to cut into it. */
+    SignetPolicyKeyView key = {
+      .identity = identity, .client_pubkey_hex = client_pubkey_hex,
+      .method = "sign_event", .event_kind = -1,
+    };
+    SignetPolicyValue v = {0};
+    gboolean method_ok = signet_policy_store_get(ps, &key, now, &v) == 0 &&
+                         v.decision == SIGNET_POLICY_RULE_ALLOW;
+    g_mutex_lock(&ps->mu);
+    const SignetIdentityPolicy *p =
+        ps->identities ? g_hash_table_lookup(ps->identities, identity) : NULL;
+    gboolean every_kind = p && !signet_kinds_has_any(p, FALSE) &&
+        (p->allow_kinds_any || !signet_kinds_has_any(p, TRUE));
+    g_mutex_unlock(&ps->mu);
+    if (!method_ok || !every_kind) {
+      g_string_append_printf(missing, "%ssign_event", missing->len ? "," : "");
+    }
+  }
+  for (guint i = 0; perms->kinds && i < perms->kinds->len; i++) {
+    gint64 kind = g_array_index(perms->kinds, gint64, i);
+    SignetPolicyKeyView key = {
+      .identity = identity, .client_pubkey_hex = client_pubkey_hex,
+      .method = "sign_event", .event_kind = (int)kind,
+    };
+    SignetPolicyValue v = {0};
+    if (signet_policy_store_get(ps, &key, now, &v) == 0 &&
+        v.decision == SIGNET_POLICY_RULE_ALLOW) continue;
+    g_string_append_printf(missing, "%ssign_event:%" G_GINT64_FORMAT,
+                           missing->len ? "," : "", kind);
+  }
+  if (missing->len == 0) {
+    g_string_free(missing, TRUE);
+    return NULL;
+  }
+  return g_string_free(missing, FALSE);
+}
+
+bool signet_policy_store_grants_connect_perms(SignetPolicyStore *ps, const char *identity) {
+  if (!ps || !identity) return false;
+  g_mutex_lock(&ps->mu);
+  const SignetIdentityPolicy *p =
+      ps->identities ? g_hash_table_lookup(ps->identities, identity) : NULL;
+  bool on = p && p->grant_connect_perms && !p->lossy;
+  g_mutex_unlock(&ps->mu);
+  return on;
+}
+
+int signet_policy_store_grant_connect_perms(SignetPolicyStore *ps,
+                                            const char *identity,
+                                            const SignetConnectPerms *perms,
+                                            char **out_error) {
+  if (out_error) *out_error = NULL;
+  if (!ps || !identity || !perms) return -1;
+
+  g_mutex_lock(&ps->mu);
+  SignetIdentityPolicy *p =
+      ps->identities ? g_hash_table_lookup(ps->identities, identity) : NULL;
+  /* Grant only where the operator said so, and never into a policy that
+   * could not be read in full: a write-back must not launder a typo. */
+  if (!p || !p->grant_connect_perms || p->lossy) {
+    g_mutex_unlock(&ps->mu);
+    return 0;
+  }
+  /* The allow dimensions are conjunctive and an unconfigured one is
+   * unrestricted, so the first entry of a list can narrow a policy. Grants
+   * are therefore made only into the shape provisioning produces: default
+   * deny with a method allow list. Then appending a method only adds; and
+   * under default allow everything not denied is allowed already. */
+  if (p->default_allow || !signet_list_has_any_strings(p->allow_methods)) {
+    g_mutex_unlock(&ps->mu);
+    return 0;
+  }
+
+  /* Everything below is appended, so a failed write is undone by length. */
+  const gboolean had_methods = p->allow_methods != NULL;
+  const gboolean had_kinds = p->allow_kinds != NULL;
+  const guint methods_before = had_methods ? p->allow_methods->len : 0;
+  const guint kinds_before = had_kinds ? p->allow_kinds->len : 0;
+
+  /* sign_event is the one method whose reach depends on the kind list: with
+   * no kind allow list it signs every kind. Where the policy does not allow
+   * it yet, it is added only if signing then reaches the requested kinds and
+   * nothing else: no kind wildcard, at least one requested kind that is not
+   * denied, and no kind already listed that the client did not name. A bare
+   * "sign_event" (every kind) is never granted. */
+  const gboolean sign_denied = signet_list_match_string(p->deny_methods, "sign_event");
+  const gboolean sign_allowed =
+      !sign_denied && signet_list_match_string(p->allow_methods, "sign_event");
+  const gboolean kinds_listed = signet_kinds_has_any(p, TRUE) && !p->allow_kinds_any;
+  gboolean sign_grantable = FALSE;
+  if (!sign_allowed && !sign_denied && !p->allow_kinds_any) {
+    gboolean any_requested = FALSE;
+    for (guint i = 0; perms->kinds && i < perms->kinds->len; i++) {
+      if (!signet_kinds_match(p, FALSE, g_array_index(perms->kinds, gint64, i))) any_requested = TRUE;
+    }
+    gboolean existing_all_requested = TRUE;
+    for (guint i = 0; p->allow_kinds && i < p->allow_kinds->len; i++) {
+      gint64 have = g_array_index(p->allow_kinds, gint64, i);
+      gboolean requested = FALSE;
+      for (guint j = 0; perms->kinds && j < perms->kinds->len; j++) {
+        if (g_array_index(perms->kinds, gint64, j) == have) requested = TRUE;
+      }
+      if (!requested) existing_all_requested = FALSE;
+    }
+    sign_grantable = any_requested && existing_all_requested;
+  }
+  /* Kinds are appended where signing is newly granted (the list is created
+   * if need be: signing was not allowed, so nothing is narrowed), or where it
+   * is already allowed AND already confined to a kind list. Already allowed
+   * with no kind list means every kind: a first entry would narrow it. */
+  const gboolean add_kinds = sign_grantable || (sign_allowed && kinds_listed);
+
+  int added = 0;
+  for (guint i = 0; perms->methods && i < perms->methods->len; i++) {
+    const char *m = g_ptr_array_index(perms->methods, i);
+    if (!signet_connect_perm_method_grantable(m)) continue;
+    if (strcmp(m, "sign_event") == 0 && !sign_grantable) continue;
+    if (signet_list_match_string(p->deny_methods, m)) continue;
+    if (signet_list_match_string(p->allow_methods, m)) continue;
+    g_ptr_array_add(p->allow_methods, g_strdup(m));
+    added++;
+  }
+  for (guint i = 0; add_kinds && perms->kinds && i < perms->kinds->len; i++) {
+    gint64 kind = g_array_index(perms->kinds, gint64, i);
+    if (signet_kinds_match(p, FALSE, kind)) continue;
+    if (signet_kinds_match(p, TRUE, kind)) continue;
+    if (!p->allow_kinds) p->allow_kinds = g_array_new(FALSE, FALSE, sizeof(gint64));
+    g_array_append_val(p->allow_kinds, kind);
+    added++;
+  }
+
+  if (added > 0) {
+    char *persist_error = signet_policy_store_persist_locked(ps);
+    if (persist_error) {
+      /* A grant that is not on disk would vanish at the next reload while
+       * being enforced until then: take it back and report none. */
+      if (p->allow_methods) {
+        g_ptr_array_set_size(p->allow_methods, (gint)methods_before);
+        if (!had_methods) g_clear_pointer(&p->allow_methods, g_ptr_array_unref);
+      }
+      if (p->allow_kinds) {
+        g_array_set_size(p->allow_kinds, kinds_before);
+        if (!had_kinds) g_clear_pointer(&p->allow_kinds, g_array_unref);
+      }
+      added = 0;
+      if (out_error) *out_error = persist_error; else g_free(persist_error);
+    }
+  }
+  g_mutex_unlock(&ps->mu);
+  return added;
 }
 
 void signet_policy_store_free(SignetPolicyStore *ps) {
