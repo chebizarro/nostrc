@@ -248,6 +248,10 @@ void signet_config_init(SignetConfig *cfg) {
   cfg->rate_limit_rpm = 0;
 
   cfg->replay_max_entries = 50000;
+  /* An agent's ordinary traffic is several signer calls per message (a gift
+   * wrap is two NIP-44 calls and a signature). 512 per ten minutes, the
+   * former fixed value, refused working agents. */
+  cfg->replay_max_entries_per_client = 4096;
   cfg->replay_ttl_seconds = 600;
   cfg->replay_skew_seconds = 120;
 
@@ -402,6 +406,12 @@ static int signet_config_load_keyfile(GKeyFile *kf, SignetConfig *cfg) {
                                       1, SIGNET_REPLAY_MAX_ENTRIES_LIMIT, &rv) != 0)
       return -1;
     cfg->replay_max_entries = (size_t)rv;
+  }
+  if (g_key_file_has_key(kf, "replay", "max_entries_per_client", NULL)) {
+    if (signet_config_get_bounded_int(kf, "replay", "max_entries_per_client",
+                                      1, SIGNET_REPLAY_MAX_ENTRIES_LIMIT, &rv) != 0)
+      return -1;
+    cfg->replay_max_entries_per_client = (size_t)rv;
   }
   if (g_key_file_has_key(kf, "replay", "ttl_seconds", NULL)) {
     if (signet_config_get_bounded_int(kf, "replay", "ttl_seconds",

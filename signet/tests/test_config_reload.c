@@ -662,6 +662,35 @@ static void test_reconnect_interval_ignored(void) {
   g_free(path);
 }
 
+/* The per-client replay quota is configuration, with a default sized for an
+ * agent's ordinary traffic; zero or absurd values are refused. */
+static void test_replay_client_quota_config(void) {
+  char *path = tmp_path("replay-quota.conf");
+  const char *base = "[nostr]\nrelays=wss://127.0.0.1:1\n";
+  SignetConfig cfg;
+  write_file(path, base);
+  CHECK(signet_config_load(path, &cfg) == 0);
+  CHECK(cfg.replay_max_entries_per_client == 4096);
+  signet_config_clear(&cfg);
+
+  char *contents = g_strconcat(base, "[replay]\nmax_entries_per_client=9000\n", NULL);
+  write_file(path, contents);
+  g_free(contents);
+  CHECK(signet_config_load(path, &cfg) == 0);
+  CHECK(cfg.replay_max_entries_per_client == 9000);
+  signet_config_clear(&cfg);
+
+  const char *bad[] = {"0", "-5", "99999999999", "many"};
+  for (size_t i = 0; i < G_N_ELEMENTS(bad); i++) {
+    contents = g_strconcat(base, "[replay]\nmax_entries_per_client=", bad[i], "\n", NULL);
+    write_file(path, contents);
+    g_free(contents);
+    CHECK(signet_config_load(path, &cfg) != 0);
+  }
+  g_unlink(path);
+  g_free(path);
+}
+
 static void test_signed_d2_writeback(void) {
   const char *sk_a = "2222222222222222222222222222222222222222222222222222222222222222";
   const char *sk_b = "3333333333333333333333333333333333333333333333333333333333333333";
@@ -851,6 +880,7 @@ int main(void) {
 
   printf("test_config_reload:\n");
   test_reconnect_interval_ignored();
+  test_replay_client_quota_config();
   test_production_relays_require_tls();
   test_protected_passkey_psk();
   test_adoption_write_failure_retries();

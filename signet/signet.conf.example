@@ -96,6 +96,7 @@ rate_limit_rpm = 0
 # disables the NIP-46 time check; do not use zero with the 270-second stop rule.
 [replay]
 max_entries = 50000
+max_entries_per_client = 4096
 ttl_seconds = 600
 skew_seconds = 120
 

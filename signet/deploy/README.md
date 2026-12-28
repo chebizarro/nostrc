@@ -504,6 +504,7 @@ not a production deployment profile.
 
 NIP-46 replay protection retains unexpired ids even at capacity: a full cache
 or client quota is refused, never evicted to admit another request. Each signed
-client may hold at most 512 ids within the replay retention window; the total
+client may hold at most `[replay] max_entries_per_client` ids (default 4096)
+within the replay retention window; the total
 remains bounded by `[replay] max_entries`. Undecryptable or malformed requests
 are not marked. Capacity refusal does not authorize a pairing.

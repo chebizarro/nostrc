@@ -67,6 +67,9 @@ static size_t reload_warn_restart_only(const SignetConfig *live,
                        cand->policy_file_path);
   n += reload_warn_int("[replay] max_entries", (long long)live->replay_max_entries,
                        (long long)cand->replay_max_entries);
+  n += reload_warn_int("[replay] max_entries_per_client",
+                       (long long)live->replay_max_entries_per_client,
+                       (long long)cand->replay_max_entries_per_client);
   n += reload_warn_int("[replay] ttl_seconds", (long long)live->replay_ttl_seconds,
                        (long long)cand->replay_ttl_seconds);
   n += reload_warn_int("[replay] skew_seconds", (long long)live->replay_skew_seconds,
