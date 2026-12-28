@@ -91,6 +91,7 @@ mls_clone(const MlsGroup *src, MlsGroup *dst)
     memset(dst, 0, sizeof(*dst));
     int rc = (mls_group_serialize(src, &blob, &len) == 0 &&
               mls_group_deserialize(blob, len, dst) == 0) ? 0 : -1;
+    if (rc == 0) dst->out_of_order_window = src->out_of_order_window;   /* not persisted */
     free_secret(blob, len);
     return rc;
 }
@@ -146,6 +147,23 @@ leaf_at(const MlsGroup *g, uint32_t leaf)
     if (leaf >= g->tree.n_leaves) return NULL;
     const MlsNode *n = &g->tree.nodes[mls_tree_leaf_to_node(leaf)];
     return n->type == MLS_NODE_LEAF ? &n->leaf : NULL;
+}
+
+void
+marmot_mls_apply_config(const Marmot *m, MlsGroup *g)
+{
+    if (!m || !g) return;
+    g->max_forward_distance = m->config.max_forward_distance;
+    g->out_of_order_window =
+        m->config.out_of_order_tolerance < MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS
+            ? m->config.out_of_order_tolerance : MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS;
+}
+
+/* ...and every state of a decoded retained history. */
+static void
+history_apply_config(const Marmot *m, ConvHistory *h)
+{
+    for (size_t i = 0; h && i < h->n_entries; i++) marmot_mls_apply_config(m, &h->entries[i].state);
 }
 
 int
@@ -786,6 +804,7 @@ history_load(Marmot *m, const uint8_t *gid, size_t gid_len, ConvHistory **out)
         free(h);   /* cleared by the decoder */
         h = NULL;
     }
+    history_apply_config(m, h);
     free_secret(data, len);
     *out = h;
     return MARMOT_OK;
@@ -897,6 +916,7 @@ marmot_commit_decrypt_late(Marmot *m, const MarmotGroupId *gid, uint64_t epoch,
         free_secret(probe, probe_len);
         return MARMOT_ERR_DESERIALIZATION;
     }
+    history_apply_config(m, h);
     /* Any retained epoch: the app-payload window (five epochs back) is the
      * rollback horizon's. */
     ConvEntry *e = conv_history_entry(h, epoch);
@@ -1884,6 +1904,7 @@ load_current(Marmot *m, const MarmotGroupId *gid, MlsGroup *cur)
     if (err == MARMOT_OK && (!blob || mls_group_deserialize(blob, len, cur) != 0))
         err = MARMOT_ERR_MLS;
     free_secret(blob, len);
+    if (err == MARMOT_OK) marmot_mls_apply_config(m, cur);
     return err;
 }
 
@@ -3261,8 +3282,9 @@ conv_attach(const Marmot *m, ConvTree *t, const ConvHistory *h, size_t i, int p,
     if (c->own) {
         /* Ours: we cannot process our own Commit (its UpdatePath is not
          * encrypted to us); its result and priority were kept. */
-        if (mls_group_deserialize(c->own_post, c->own_post_len, &n->own_state) != 0 ||
-            n->own_state.epoch != n->epoch ||
+        bool decoded = mls_group_deserialize(c->own_post, c->own_post_len, &n->own_state) == 0;
+        if (decoded) marmot_mls_apply_config(m, &n->own_state);
+        if (!decoded || n->own_state.epoch != n->epoch ||
             n->own_state.group_id_len != parent->group_id_len ||
             memcmp(n->own_state.group_id, parent->group_id, parent->group_id_len) != 0 ||
             marmot_mls_sender_identity(parent, parent->own_leaf_index, n->key.committer) != 0) {

@@ -66,6 +66,7 @@ load_mls_group(Marmot *m, const MarmotGroupId *gid, MlsGroup *out)
     int rc = mls_group_deserialize(state_data, state_len, out);
     sodium_memzero(state_data, state_len);   /* epoch secrets */
     free(state_data);
+    if (rc == 0) marmot_mls_apply_config(m, out);
     return rc;
 }
 
@@ -1102,6 +1103,7 @@ clone_mls_group(const MlsGroup *src, MlsGroup *dst)
     memset(dst, 0, sizeof(*dst));
     int rc = (mls_group_serialize(src, &blob, &len) == 0 &&
               mls_group_deserialize(blob, len, dst) == 0) ? 0 : -1;
+    if (rc == 0) dst->out_of_order_window = src->out_of_order_window;   /* not persisted */
     if (blob) {
         sodium_memzero(blob, len);
         free(blob);

@@ -528,6 +528,12 @@ unreleased 0.14.1 declaration; no libmarmot release tag exists.
   `mls_send_hwm` label. Snapshots must exclude both that high-water mark and
   processed-message markers. Built-in SQLite storage adds a column on open;
   nostrdb writes group record v2, which older readers cannot read.
+- **Ratchet bounds follow `MarmotConfig` (nostrc-dxb9).** `max_forward_distance`
+  and `out_of_order_tolerance` were ignored (every group used 1000 and 32).
+  They now bound every group the instance reads; the out-of-order window is
+  capped at 32, the persisted cache, so the defaults (1000 / 100) behave as
+  before. A smaller configured window also stops older cached keys from
+  being used. No state format change.
 - **Legacy Welcome incompatibility.** Every imported ratchet-tree leaf is now
   validated (nostrc-3hzu), including the account binding required by its group
   profile. Legacy unbound leaves from <= 0.3.6 are rejected rather than admitted,

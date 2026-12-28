@@ -325,6 +325,7 @@ secret_tree_alloc(MlsSecretTree *st, uint32_t n_leaves)
 {
     memset(st, 0, sizeof(*st));
     st->n_leaves = n_leaves;
+    st->out_of_order_window = MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS;
     uint32_t n_nodes = mls_tree_node_width(n_leaves);
 
     st->tree_secrets = calloc(n_nodes, MLS_HASH_LEN);
@@ -484,14 +485,21 @@ ratchet_skipped_cache(MlsSenderRatchet *ratchet, bool is_handshake)
                         : ratchet->application_skipped;
 }
 
-/* The lowest generation a chain whose next generation is `next` still keeps
- * a skipped key for: the MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS
- * generations below the newest one read (next - 1), i.e. [floor, next - 1). */
+/* The tree's out-of-order window, capped by the cache. */
 static uint32_t
-skipped_window_floor(uint32_t next)
+skipped_window(const MlsSecretTree *st)
 {
-    return next > MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS
-               ? next - 1 - MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS : 0;
+    return st->out_of_order_window < MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS
+               ? st->out_of_order_window : MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS;
+}
+
+/* The lowest generation a chain whose next generation is `next` still keeps
+ * a skipped key for: the `window` generations below the newest one read
+ * (next - 1), i.e. [floor, next - 1). */
+static uint32_t
+skipped_window_floor(uint32_t next, uint32_t window)
+{
+    return next > window + 1 ? next - 1 - window : 0;
 }
 
 static uint8_t
@@ -563,8 +571,13 @@ mls_secret_tree_get_keys_for_generation(MlsSecretTree *st, uint32_t leaf_index,
     /* Past generations are only accepted if they were retained as skipped
      * keys.  Taking a cached key wipes it, so replaying that generation fails;
      * so does one that left the out-of-order window. */
-    if (generation < *gen)
+    uint32_t window = skipped_window(st);
+    if (generation < *gen) {
+        /* A window narrowed since the key was kept (a group loaded with
+         * another configuration) does not reach back to it any more. */
+        if (generation < skipped_window_floor(*gen, window)) return MARMOT_ERR_MESSAGE;
         return skipped_cache_take(cache, generation, out);
+    }
 
     /* Forward: bounded work (RFC 9420 §15.3), checked before any change. */
     uint32_t distance = generation - *gen;
@@ -576,7 +589,7 @@ mls_secret_tree_get_keys_for_generation(MlsSecretTree *st, uint32_t leaf_index,
      * deriving a key, the others are cached (at most
      * MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS generations lie in
      * [floor, generation), so the cache never overflows). */
-    uint32_t floor = skipped_window_floor(generation + 1);
+    uint32_t floor = skipped_window_floor(generation + 1, window);
     skipped_cache_prune(cache, floor);
     while (*gen < generation) {
         if (*gen < floor) {
@@ -712,7 +725,8 @@ chain_deserialize(MlsTlsReader *r, uint8_t secret[MLS_HASH_LEN], uint32_t *next,
         mls_tls_read_u8(r, &count) != 0 ||
         count > MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS)
         return -1;
-    uint32_t floor = skipped_window_floor(*next);
+    /* Any window a state may have been saved with (the cap). */
+    uint32_t floor = skipped_window_floor(*next, MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS);
     for (uint8_t i = 0; i < count; i++) {
         MlsMessageKeys *k = &cache[i].keys;
         if (mls_tls_read_u32(r, &k->generation) != 0 ||

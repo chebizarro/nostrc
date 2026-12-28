@@ -121,14 +121,18 @@ typedef struct {
 
     /**
      * Number of past message decryption secrets to retain
-     * for out-of-order delivery handling.
+     * for out-of-order delivery handling: per sender chain, the skipped
+     * generations kept just below the newest one read.  Applied to every
+     * group this instance reads (since 0.14.1, nostrc-dxb9), capped at 32
+     * (the persisted cache): the default reads 32 behind.
      * Default: 100
      */
     uint32_t out_of_order_tolerance;
 
     /**
      * Maximum number of messages that can be skipped before
-     * decryption fails (forward ratchet distance).
+     * decryption fails (forward ratchet distance).  Applied to every group
+     * this instance reads (since 0.14.1, nostrc-dxb9; before, always 1000).
      * Default: 1000
      */
     uint32_t max_forward_distance;

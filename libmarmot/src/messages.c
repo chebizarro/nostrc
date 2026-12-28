@@ -229,6 +229,7 @@ msg_load_mls_group(Marmot *m, const MarmotGroupId *gid, MlsGroup *out)
     int rc = mls_group_deserialize(state_data, state_len, out);
     sodium_memzero(state_data, state_len);   /* epoch secrets */
     free(state_data);
+    if (rc == 0) marmot_mls_apply_config(m, out);
     return rc;
 }
 

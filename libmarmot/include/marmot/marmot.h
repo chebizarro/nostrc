@@ -1684,10 +1684,11 @@ MARMOT_API MarmotError marmot_save_created_message(Marmot *m,
  * is stored with the group state, so a generation decrypts once -- a message
  * re-published in a new envelope (another event id) fails with
  * MARMOT_ERR_MLS, in the current epoch and through the retained parent.  A
- * message's generation may be up to 32 below the newest one read from its
- * sender (it arrived late: its key was kept) or up to the group's
- * max_forward_distance (1000) above it; outside that window it fails with
- * MARMOT_ERR_MLS.  A message that fails to decrypt, or whose storage fails
+ * message's generation may be up to MarmotConfig.out_of_order_tolerance
+ * (at most 32) below the newest one read from its sender (it arrived late:
+ * its key was kept) or up to MarmotConfig.max_forward_distance (default
+ * 1000) above it; outside that window it fails with MARMOT_ERR_MLS (since
+ * 0.14.1 both come from the configuration, nostrc-dxb9).  A message that fails to decrypt, or whose storage fails
  * later in the operation, consumes nothing.
  *
  * Sender authentication (since 0.9.0, nostrc-we6g): an application message
