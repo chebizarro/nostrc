@@ -232,6 +232,9 @@ marmot_message_result_free(MarmotMessageResult *result)
     for (size_t i = 0; i < result->convergence.invalidated_count; i++)
         free(result->convergence.invalidated_message_ids[i]);
     free(result->convergence.invalidated_message_ids);
+    for (size_t i = 0; i < result->convergence.restored_count; i++)
+        free(result->convergence.restored_message_ids[i]);
+    free(result->convergence.restored_message_ids);
     free(result->commit_roster.members);
     memset(result, 0, sizeof(*result));
 }

@@ -570,7 +570,10 @@ open_endpoint(GhRelayScope *scope, GhEndpoint *endpoint)
   } else {
     GhRelayUpdate update = { .notice = GH_RELAY_NOTICE_ERROR,
                              .url = endpoint->url,
-                             .detail = error ? error->message : "relay open failed" };
+                             .detail = error ? error->message : "relay open failed",
+                             .refused = error &&
+                               (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED) ||
+                                g_error_matches(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT)) };
     emit_update(scope, &update);
   }
   gh_relay_scope_unref(scope);

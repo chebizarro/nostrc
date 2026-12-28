@@ -587,6 +587,7 @@ load_mls(Marmot *m, const MarmotGroupId *gid, MlsGroup *out)
     if (err == MARMOT_OK && (!blob || mls_group_deserialize(blob, len, out) != 0))
         err = MARMOT_ERR_MLS;
     free_secret(blob, len);
+    if (err == MARMOT_OK) marmot_mls_apply_config(m, out);
     return err;
 }
 

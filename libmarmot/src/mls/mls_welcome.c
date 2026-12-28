@@ -655,6 +655,7 @@ welcome_process_impl(const MlsWelcome *welcome,
     group_out->group_id_len = gi.group_id_len;
     group_out->epoch = gi.epoch;
     group_out->max_forward_distance = 1000;
+    group_out->out_of_order_window = MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS;
 
     /* Copy transcript hash from GroupInfo */
     memcpy(group_out->confirmed_transcript_hash,

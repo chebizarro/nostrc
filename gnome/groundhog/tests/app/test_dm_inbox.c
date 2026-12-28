@@ -61,6 +61,7 @@ typedef struct {
   GPtrArray *reqs;      /* Req: every DM inbox REQ ever opened */
   GPtrArray *discovery; /* GhRelayScope: every relay-list discovery REQ */
   GPtrArray *legacy;    /* Req: every NIP-04 (kind 4) REQ; p NULL = authors */
+  const gchar *refuse;  /* an inbox URL refused locally, as for insecure ws:// */
 } Recorder;
 
 static gchar discovery_handle;
@@ -115,7 +116,6 @@ recorder_open(GhRelayScope *scope, const gchar *url, const NostrFilters *filters
               gpointer data, GError **error)
 {
   Recorder *rec = data;
-  (void)error;
   g_assert_cmpuint(filters->count, ==, 1);
   const NostrFilter *filter = &filters->filters[0];
   if (nostr_filter_kinds_len(filter) == 2) {
@@ -137,6 +137,12 @@ recorder_open(GhRelayScope *scope, const gchar *url, const NostrFilters *filters
     req->auth = g_ptr_array_new_with_free_func(g_free);
     g_ptr_array_add(rec->legacy, req);
     return req;
+  }
+  if (g_strcmp0(url, rec->refuse) == 0) {
+    /* What gh-relay-net reports for a URL it never dials. */
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                        "Insecure relay skipped: ws:// is only used for this computer");
+    return NULL;
   }
   Req *req = record_inbox_req(rec, scope, url, filters);
   g_assert_cmpint(req->until, ==, 0);   /* older pages never get a connection */
@@ -1980,6 +1986,154 @@ test_auth_own_inbox(void)
   fixture_down(&f);
 }
 
+/* ---- excluded relays and the checkpoint (nostrc-qp24.10.18) ----------------- */
+
+/* Two inbox relays; A answers in full, B is the one under test. */
+static Req *
+exclusion_up(Fixture *f, const gchar *refuse)
+{
+  fixture_up(f);
+  f->rec.refuse = refuse;
+  publish_list(f, 2, 10050, INBOX_A, INBOX_B, NULL);
+  eose(f, INBOX_A);
+  return refuse ? NULL : open_req(&f->rec, INBOX_B);
+}
+
+typedef struct {
+  const gchar *reason;
+  GhDmInboxExclusion exclusion;
+} ClosedCase;
+
+/* A CLOSED that waiting will not change excludes the relay, and the
+ * checkpoint advances without it; any other CLOSED still holds it. */
+static void
+test_exclusion_closed_reasons(void)
+{
+  static const ClosedCase cases[] = {
+    { "blocked: not on the allow list", GH_DM_INBOX_EXCLUSION_REFUSED },
+    { "restricted: members only", GH_DM_INBOX_EXCLUSION_REFUSED },
+    { "invalid: bad filter", GH_DM_INBOX_EXCLUSION_REFUSED },
+    { "unsupported: #p filters", GH_DM_INBOX_EXCLUSION_REFUSED },
+    { "pow: difficulty 20 required", GH_DM_INBOX_EXCLUSION_REFUSED },
+    { "rate-limited: slow down", GH_DM_INBOX_EXCLUSION_NONE },
+    { "error: internal failure", GH_DM_INBOX_EXCLUSION_NONE },
+    { "shutting down for maintenance", GH_DM_INBOX_EXCLUSION_NONE },
+    { "", GH_DM_INBOX_EXCLUSION_NONE },
+    /* Refused before any challenge: nobody declined anything. */
+    { "auth-required: sign in first", GH_DM_INBOX_EXCLUSION_NONE },
+  };
+  for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+    Fixture f = { 0 };
+    Req *b = exclusion_up(&f, NULL);
+    gh_relay_scope_notice(b->scope, INBOX_B, GH_RELAY_NOTICE_CLOSED, NULL, FALSE,
+                          cases[i].reason);
+    gh_test_spin_until(live_and_settled, f.inbox);
+    drain();
+    g_assert_cmpint(gh_dm_inbox_get_relay_exclusion(f.inbox, INBOX_B), ==, cases[i].exclusion);
+    g_assert_cmpint(gh_dm_inbox_get_relay_exclusion(f.inbox, INBOX_A), ==,
+                    GH_DM_INBOX_EXCLUSION_NONE);
+    g_assert_cmpint(has_checkpoint(&f), ==, cases[i].exclusion != GH_DM_INBOX_EXCLUSION_NONE);
+    fixture_down(&f);
+  }
+
+  /* Every relay excluded: nothing reached EOSE, so nothing advances. */
+  Fixture f = { 0 };
+  fixture_up(&f);
+  publish_list(&f, 2, 10050, INBOX_A, INBOX_B, NULL);
+  gh_relay_scope_notice(open_req(&f.rec, INBOX_A)->scope, INBOX_A, GH_RELAY_NOTICE_CLOSED,
+                        NULL, FALSE, "blocked: a");
+  gh_relay_scope_notice(open_req(&f.rec, INBOX_B)->scope, INBOX_B, GH_RELAY_NOTICE_CLOSED,
+                        NULL, FALSE, "restricted: b");
+  drain();
+  g_assert_cmpint(gh_dm_inbox_get_state(f.inbox), ==, GH_DM_INBOX_ERROR);
+  g_assert_false(has_checkpoint(&f));
+  fixture_down(&f);
+}
+
+/* Transient failures hold the checkpoint: a connection error, and a relay
+ * that has not reached EOSE (the REQ is outstanding, no timer closes it). */
+static void
+test_exclusion_transient_holds(void)
+{
+  Fixture f = { 0 };
+  Req *b = exclusion_up(&f, NULL);
+  gh_relay_scope_notice(b->scope, INBOX_B, GH_RELAY_NOTICE_ERROR, NULL, FALSE,
+                        "connection refused");
+  gh_test_spin_until(live_and_settled, f.inbox);
+  drain();
+  g_assert_cmpint(relay_state(f.inbox, INBOX_B, NULL), ==, GH_DM_INBOX_RELAY_FAILED);
+  g_assert_cmpint(gh_dm_inbox_get_relay_exclusion(f.inbox, INBOX_B), ==,
+                  GH_DM_INBOX_EXCLUSION_NONE);
+  g_assert_false(has_checkpoint(&f));
+  fixture_down(&f);
+
+  Fixture g = { 0 };
+  exclusion_up(&g, NULL);
+  RelayWait a_live = { g.inbox, INBOX_A, GH_DM_INBOX_RELAY_LIVE };
+  gh_test_spin_until(relay_reached, &a_live);
+  drain();
+  g_assert_cmpint(relay_state(g.inbox, INBOX_B, NULL), ==, GH_DM_INBOX_RELAY_CONNECTING);
+  g_assert_cmpint(gh_dm_inbox_get_relay_exclusion(g.inbox, INBOX_B), ==,
+                  GH_DM_INBOX_EXCLUSION_NONE);
+  g_assert_false(has_checkpoint(&g));
+  fixture_down(&g);
+}
+
+/* A URL this client refuses to dial (insecure ws:// here) is excluded. */
+static void
+test_exclusion_skipped_url(void)
+{
+  Fixture f = { 0 };
+  exclusion_up(&f, INBOX_B);
+  gh_test_spin_until(live_and_settled, f.inbox);
+  drain();
+  const gchar *detail = NULL;
+  g_assert_cmpint(relay_state(f.inbox, INBOX_B, &detail), ==, GH_DM_INBOX_RELAY_FAILED);
+  g_assert_nonnull(strstr(detail, "Insecure"));
+  g_assert_cmpint(gh_dm_inbox_get_relay_exclusion(f.inbox, INBOX_B), ==,
+                  GH_DM_INBOX_EXCLUSION_SKIPPED);
+  g_assert_true(has_checkpoint(&f));
+  g_assert_null(find_req(&f.rec, INBOX_B, FALSE)); /* never dialled */
+  fixture_down(&f);
+}
+
+/* A declined sign-in excludes the relay; its next connection brings it back,
+ * holding the checkpoint again until that connection's EOSE. */
+static void
+test_exclusion_auth_declined_rejoins(void)
+{
+  Fixture f = { 0 };
+  Req *b = exclusion_up(&f, NULL);
+  f.signer.deny = TRUE;
+  require_auth(b, "challenge-b");
+  RelayWait refused = { f.inbox, INBOX_B, GH_DM_INBOX_RELAY_AUTH_REQUIRED };
+  gh_test_spin_until(relay_reached, &refused);
+  gh_test_spin_until(live_and_settled, f.inbox);
+  drain();
+  g_assert_cmpint(gh_dm_inbox_get_relay_exclusion(f.inbox, INBOX_B), ==,
+                  GH_DM_INBOX_EXCLUSION_AUTH_DECLINED);
+  g_assert_true(has_checkpoint(&f));
+  gint64 checkpoint = gh_dm_inbox_get_checkpoint(f.inbox);
+
+  /* Reconnected: the re-issued REQ is waited for again. */
+  gh_relay_scope_notice(b->scope, INBOX_B, GH_RELAY_NOTICE_DISCONNECTED, NULL, FALSE, NULL);
+  drain();
+  g_assert_cmpint(gh_dm_inbox_get_relay_exclusion(f.inbox, INBOX_B), ==,
+                  GH_DM_INBOX_EXCLUSION_NONE);
+  g_assert_cmpint(gh_dm_inbox_get_state(f.inbox), !=, GH_DM_INBOX_LIVE);
+  g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox), ==, checkpoint);
+
+  /* This time it serves the REQ: it is a full member again. */
+  eose(&f, INBOX_B);
+  gh_test_spin_until(live_and_settled, f.inbox);
+  drain();
+  g_assert_cmpint(relay_state(f.inbox, INBOX_B, NULL), ==, GH_DM_INBOX_RELAY_LIVE);
+  g_assert_cmpint(gh_dm_inbox_get_relay_exclusion(f.inbox, INBOX_B), ==,
+                  GH_DM_INBOX_EXCLUSION_NONE);
+  g_assert_cmpint(gh_dm_inbox_get_checkpoint(f.inbox), >=, checkpoint);
+  fixture_down(&f);
+}
+
 typedef struct {
   gboolean done;
   gchar *signed_json;
@@ -2508,6 +2662,11 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/dm-inbox/backfill-tied-second", test_backfill_tied_second);
   g_test_add_func("/groundhog/dm-inbox/rejected-not-reprompted", test_rejected_not_reprompted);
   g_test_add_func("/groundhog/dm-inbox/auth-own-inbox", test_auth_own_inbox);
+  g_test_add_func("/groundhog/dm-inbox/exclusion-closed-reasons", test_exclusion_closed_reasons);
+  g_test_add_func("/groundhog/dm-inbox/exclusion-transient-holds", test_exclusion_transient_holds);
+  g_test_add_func("/groundhog/dm-inbox/exclusion-skipped-url", test_exclusion_skipped_url);
+  g_test_add_func("/groundhog/dm-inbox/exclusion-auth-declined-rejoins",
+                  test_exclusion_auth_declined_rejoins);
   g_test_add_func("/groundhog/dm-inbox/nip04-read-only", test_nip04_read_only);
 #if GROUNDHOG_HAVE_MESSAGE_POLICY
   g_test_add_func("/groundhog/dm-inbox/nip04-hide-policy", test_nip04_hide_policy);

@@ -144,6 +144,10 @@ typedef struct {
                             * EOSE, or an older page's; FALSE for live traffic, which
                             * can still be backfill while older pages come (iihf) */
   gboolean incomplete;     /* EOSE of a paging scope: older events are missing */
+  gboolean refused;        /* ERROR of the open itself: the transport refused this
+                            * URL locally (G_IO_ERROR_PERMISSION_DENIED or
+                            * _INVALID_ARGUMENT: invalid, insecure ws://, .onion
+                            * without Tor) and never dialled it */
 } GhRelayUpdate;
 
 typedef void (*GhRelayScopeFunc)(GhRelayScope *scope,

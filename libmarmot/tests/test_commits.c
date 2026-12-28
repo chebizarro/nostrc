@@ -2176,6 +2176,102 @@ test_unauthenticated_events_rejected(void)
     trio_clear(&t);
 }
 
+/* nostrc-q3tj: transports/nostr.md makes the fresh ephemeral kind:445 key a
+ * sender rule ("MUST NOT be the sender's Marmot account identity") and sets
+ * no receiver rule; MDK checks it only when sending.  The sender identity
+ * comes from the MLS layer, so an envelope signed with a member's account
+ * key is processed like any other (refusing it would drop a genuine message
+ * without undoing the public link it already made).  Pinned so that a
+ * change is a visible decision. */
+static char *
+resigned_by(const char *event_json, const uint8_t sk[32])
+{
+    NostrEvent *ev = nostr_event_new();
+    CHECK(ev && nostr_event_deserialize_compact(ev, event_json, NULL), "parse");
+    char *sk_hex = marmot_hex_encode(sk, 32);
+    CHECK(sk_hex && nostr_event_sign(ev, sk_hex) == 0 && nostr_event_check_signature(ev),
+          "sign with the account key");
+    free(sk_hex);
+    char *json = nostr_event_serialize_compact(ev);
+    nostr_event_free(ev);
+    CHECK(json, "serialize");
+    return json;
+}
+
+static void
+test_account_key_envelope_processed(void)
+{
+    Trio t;
+    trio_init(&t);
+    char *hex = marmot_hex_encode(t.alice.pk, 32);
+    CHECK(hex, "hex");
+
+    char *msg = app_message(&t.alice, &t.gid, "account-signed");
+    char *own = resigned_by(msg, t.alice.sk);
+    CHECK(strstr(own, hex) != NULL, "the envelope names Alice's account key");
+    MarmotError err;
+    CHECK(deliver(&t.bob, own, &err, NULL) == MARMOT_RESULT_APPLICATION_MESSAGE &&
+          err == MARMOT_OK, "a message under the sender's account key: %d", err);
+    free(own);
+    free(msg);
+
+    /* Another member's account key (Bob's) on Alice's message: the same. */
+    msg = app_message(&t.alice, &t.gid, "signed by Bob's key");
+    char *other = resigned_by(msg, t.bob.sk);
+    CHECK(deliver(&t.charlie, other, &err, NULL) == MARMOT_RESULT_APPLICATION_MESSAGE &&
+          err == MARMOT_OK, "a message under another member's account key: %d", err);
+    free(other);
+    free(msg);
+
+    char *commit = rename_group(&t.alice, &t.gid, "Account-signed");
+    char *own_commit = resigned_by(commit, t.alice.sk);
+    expect_commit(&t.bob, own_commit, "a Commit under the committer's account key");
+    expect_commit(&t.charlie, commit, "Charlie follows");
+    free(own_commit);
+    free(commit);
+    free(hex);
+    expect_converged(t.all, 3, &t.gid, "Account-signed", t.epoch + 1);
+    trio_clear(&t);
+}
+
+/* nostrc-dxb9: MarmotConfig.max_forward_distance and out_of_order_tolerance
+ * bound every sender ratchet of the instance's groups (the window is capped
+ * by the 32-key cache).  Bob reads with 3 / 2, Charlie with the defaults. */
+static void
+test_config_bounds_sender_ratchets(void)
+{
+    Trio t;
+    trio_init(&t);
+    t.bob.m->config.max_forward_distance = 3;
+    t.bob.m->config.out_of_order_tolerance = 2;
+    char *msg[6];
+    for (int i = 0; i < 6; i++) {
+        char text[16];
+        snprintf(text, sizeof(text), "numbered %d", i);
+        msg[i] = app_message(&t.alice, &t.gid, text);
+    }
+
+    MarmotError err;
+    expect_rejected(&t.bob, &t.gid, msg[4], MARMOT_ERR_MLS, "4 ahead, past the forward distance");
+    CHECK(deliver(&t.bob, msg[3], &err, NULL) == MARMOT_RESULT_APPLICATION_MESSAGE &&
+          err == MARMOT_OK, "3 ahead, at the forward distance: %d", err);
+    expect_rejected(&t.bob, &t.gid, msg[0], MARMOT_ERR_MLS, "3 behind, out of the window of 2");
+    for (int i = 1; i < 6; i++) {
+        if (i == 3) continue;
+        CHECK(deliver(&t.bob, msg[i], &err, NULL) == MARMOT_RESULT_APPLICATION_MESSAGE &&
+              err == MARMOT_OK, "Bob reads message %d: %d", i, err);
+    }
+
+    /* The defaults: 1000 ahead, 32 behind. */
+    CHECK(deliver(&t.charlie, msg[5], &err, NULL) == MARMOT_RESULT_APPLICATION_MESSAGE &&
+          err == MARMOT_OK, "Charlie reads 5 ahead: %d", err);
+    for (int i = 0; i < 5; i++)
+        CHECK(deliver(&t.charlie, msg[i], &err, NULL) == MARMOT_RESULT_APPLICATION_MESSAGE &&
+              err == MARMOT_OK, "Charlie reads message %d late: %d", i, err);
+    for (int i = 0; i < 6; i++) free(msg[i]);
+    trio_clear(&t);
+}
+
 /* The gift-wrap route: an unsigned kind:445 rumor (its seal authenticated
  * it) is processed by marmot_process_rumor_message(), with or without an
  * id; a declared id must still be canonical; the relay path refuses it. */
@@ -6154,9 +6250,12 @@ test_rival_removal_replaces(void)
  * - 1) it still re-activates him; behind 5 the
  * removal is final first and the winner is refused -- Charlie stays ended
  * while the group, on the winner, keeps his leaf.  Changing the constant
- * must be a visible decision. */
+ * must be a visible decision.  `unsettled`: the branch messages arrive
+ * while not every group relay has answered (MARMOT_PROCESS_RELAYS_UNSETTLED):
+ * they never count, and the winner, from a relay that answers later, still
+ * re-activates him however many there were. */
 static void
-winner_after_its_branch(int behind, bool reactivates)
+winner_after_its_branch(int behind, bool reactivates, bool unsettled)
 {
     Trio t;
     trio_init(&t);
@@ -6169,7 +6268,11 @@ winner_after_its_branch(int behind, bool reactivates)
           err == MARMOT_OK, "the losing removal first: err=%d", err);
     for (int i = 0; i < behind; i++) {
         char *msg = app_message(&t.bob, &t.gid, "on the winner");
-        deliver(&t.charlie, msg, &err, NULL);
+        MarmotMessageResult r;
+        memset(&r, 0, sizeof(r));
+        err = marmot_process_message_ex(t.charlie.m, msg,
+                                        unsettled ? MARMOT_PROCESS_RELAYS_UNSETTLED : 0, &r);
+        marmot_message_result_free(&r);
         CHECK(err == MARMOT_ERR_USE_AFTER_EVICTION, "branch message %d: %d", i, err);
         free(msg);
     }
@@ -6194,8 +6297,51 @@ static void
 test_winner_after_its_branch(void)
 {
     /* Literal on purpose: the tolerance the README states. */
-    winner_after_its_branch(4, true);
-    winner_after_its_branch(5, false);
+    winner_after_its_branch(4, true, false);
+    winner_after_its_branch(5, false, false);
+    winner_after_its_branch(8, true, true);
+}
+
+/* nostrc-6njv: events processed before every group relay has answered do
+ * not count toward a contested removal's finality (nor are they remembered);
+ * the same events after that do.  An unknown flag is refused. */
+static void
+test_unsettled_events_do_not_finalize(void)
+{
+    Trio t;
+    trio_init(&t);
+    char *rm = NULL;
+    OK(marmot_remove_members(t.alice.m, &t.gid, (const uint8_t (*)[32]) t.charlie.pk, 1, &rm));
+    merge(&t.alice, &t.gid);
+    expect_commit(&t.bob, rm, "Bob applies the removal");
+    MarmotError err;
+    CHECK(deliver_state(&t.charlie, rm, &err, NULL) == MARMOT_GROUP_STATE_INACTIVE &&
+          err == MARMOT_OK, "removed: err=%d", err);
+    char *later[MARMOT_REMOVAL_FINAL_AFTER];
+    for (int i = 0; i < MARMOT_REMOVAL_FINAL_AFTER; i++) {
+        later[i] = later_event(&t, i);
+        MarmotMessageResult r;
+        memset(&r, 0, sizeof(r));
+        err = marmot_process_message_ex(t.charlie.m, later[i], MARMOT_PROCESS_RELAYS_UNSETTLED, &r);
+        marmot_message_result_free(&r);
+        CHECK(err == MARMOT_ERR_USE_AFTER_EVICTION, "unsettled event %d: %d", i, err);
+    }
+    CHECK(!removal_final(&t.charlie, &t.gid), "unsettled events do not make it final");
+    CHECK(has_state(&t.charlie, &t.gid, "mls_group"), "the keys are kept");
+    MarmotMessageResult r;
+    memset(&r, 0, sizeof(r));
+    CHECK(marmot_process_message_ex(t.charlie.m, later[0], 1u << 7, &r) == MARMOT_ERR_INVALID_ARG,
+          "an unknown flag");
+    for (int i = 0; i < MARMOT_REMOVAL_FINAL_AFTER; i++) {
+        deliver(&t.charlie, later[i], &err, NULL);
+        CHECK(err == MARMOT_ERR_USE_AFTER_EVICTION, "settled event %d: %d", i, err);
+        bool last = i + 1 == MARMOT_REMOVAL_FINAL_AFTER;
+        CHECK(removal_final(&t.charlie, &t.gid) == last, "final after %d settled: %d", i + 1, !last);
+        free(later[i]);
+    }
+    CHECK(!has_state(&t.charlie, &t.gid, "mls_group"), "the keys are gone");
+    free(rm);
+    trio_clear(&t);
 }
 
 /* ── Commits as PrivateMessages (RFC 9420 section 6.3; nostrc-dkiq) ─────
@@ -8394,6 +8540,83 @@ test_depth2_branch_child_first(void)
     trio_clear(&t);
 }
 
+static bool
+result_restores(const MarmotMessageResult *r, const char *event_json)
+{
+    NostrEvent *ev = nostr_event_new();
+    CHECK(ev && nostr_event_deserialize_compact(ev, event_json, NULL), "event");
+    char *id_hex = nostr_event_get_id(ev);
+    CHECK(id_hex, "event id");
+    bool found = false;
+    for (size_t i = 0; i < r->convergence.restored_count; i++)
+        found = found || strcmp(r->convergence.restored_message_ids[i], id_hex) == 0;
+    free(id_hex);
+    nostr_event_free(ev);
+    return found;
+}
+
+/* nostrc-su0v: a branch that lost and wins again gets its delivered
+ * messages back (convergence.md: messages that decrypt on the selected
+ * branch are accepted).  Bob reads Alice's E+1 message on her rename's
+ * branch; Charlie's deeper branch withdraws it, and Bob reads Charlie's
+ * message there; Alice -- who saw none of it -- goes on, and her branch
+ * wins again (depth 2 each; her privileged rename beats Charlie's
+ * self-update): her message is restored, Charlie's withdrawn.  Across a
+ * restart, so the record is stored. */
+static void
+test_reorg_back_restores_withdrawn(void)
+{
+    Trio t;
+    trio_init(&t);
+    char *rename = rename_group(&t.alice, &t.gid, "Alice's");
+    char *c1 = self_update(&t.charlie, &t.gid);
+    char *c2 = self_update(&t.charlie, &t.gid);
+    expect_commit(&t.bob, rename, "Bob applies Alice's rename");
+    char *ma = app_message(&t.alice, &t.gid, "Alice at E+1");
+    expect_app(&t.bob, ma, "Bob reads Alice's E+1 message");
+    expect_lost(&t.bob, &t.gid, c1, "depth 1 each: the privileged rename wins");
+    MarmotMessageResult r;
+    MarmotError err = deliver_result(&t.bob, c2, &r);
+    CHECK(err == MARMOT_OK && r.convergence.branch_recovered && result_invalidates(&r, ma) &&
+              r.convergence.restored_count == 0,
+          "Charlie's deeper branch withdraws Alice's message: %d", err);
+    marmot_message_result_free(&r);
+    char *mc = app_message(&t.charlie, &t.gid, "Charlie at E+2");
+    expect_app(&t.bob, mc, "Bob reads Charlie's message on his branch");
+
+    restart(&t.bob);
+    char *a2 = rename_group(&t.alice, &t.gid, "Alice again");
+    err = deliver_result(&t.bob, a2, &r);
+    CHECK(err == MARMOT_OK && r.type == MARMOT_RESULT_COMMIT && r.convergence.branch_recovered,
+          "Alice's branch wins again: %d", err);
+    CHECK(result_invalidates(&r, mc) && !result_invalidates(&r, ma), "Charlie's message withdrawn");
+    CHECK(result_restores(&r, ma) && r.convergence.restored_count == 1,
+          "Alice's message restored (%zu restored)", r.convergence.restored_count);
+    marmot_message_result_free(&r);
+    CHECK(stored_message_state(&t.bob, ma) == MARMOT_MSG_STATE_PROCESSED, "ma processed again");
+    CHECK(stored_message_state(&t.bob, mc) == MARMOT_MSG_STATE_EPOCH_INVALIDATED,
+          "mc invalidated");
+    CHECK(deliver(&t.bob, ma, &err, NULL) == MARMOT_RESULT_OWN_MESSAGE && err == MARMOT_OK,
+          "ma offered again is a duplicate: %d", err);
+
+    /* And back once more: Charlie's message returns, Alice's goes. */
+    char *c3 = self_update(&t.charlie, &t.gid);
+    err = deliver_result(&t.bob, c3, &r);
+    CHECK(err == MARMOT_OK && r.convergence.branch_recovered, "Charlie's deeper again: %d", err);
+    CHECK(result_restores(&r, mc) && result_invalidates(&r, ma) && r.convergence.restored_count == 1,
+          "the swap reverses");
+    marmot_message_result_free(&r);
+    CHECK(stored_message_state(&t.bob, mc) == MARMOT_MSG_STATE_PROCESSED, "mc processed again");
+    free(c3);
+    free(a2);
+    free(mc);
+    free(ma);
+    free(rename);
+    free(c1);
+    free(c2);
+    trio_clear(&t);
+}
+
 /* The kind:445 `event` of `epoch` (as `sealer` holds it) with its MLS bytes
  * changed by `edit` (NULL: unchanged) and sealed again under `exporter`. */
 static char *
@@ -9132,6 +9355,8 @@ main(int argc, char **argv)
     RUN(test_duplicate_welcome_does_not_roll_back);
     RUN(test_unauthenticated_events_rejected);
     RUN(test_rumor_path_accepts_unsigned);
+    RUN(test_account_key_envelope_processed);
+    RUN(test_config_bounds_sender_ratchets);
     RUN(test_late_messages_use_retained_parent);
     RUN(test_media_source_epoch_of_late_message);
     RUN(test_media_check_epoch_reconciles);
@@ -9160,6 +9385,7 @@ main(int argc, char **argv)
     RUN(test_witnesses_count_accounts);
     RUN(test_three_concurrent_commits);
     RUN(test_depth2_branch_child_first);
+    RUN(test_reorg_back_restores_withdrawn);
     RUN(test_lost_ack_recovered_by_branch);
     RUN(test_branch_flood_is_bounded);
     RUN(test_linear_commit_after_committer_cap);
@@ -9189,6 +9415,7 @@ main(int argc, char **argv)
     RUN(test_removal_final_waits_for_parent);
     RUN(test_rival_removal_replaces);
     RUN(test_winner_after_its_branch);
+    RUN(test_unsettled_events_do_not_finalize);
     RUN(test_self_remove_leaves_for_everyone);
     RUN(test_self_remove_admin_and_authorization);
     RUN(test_self_remove_is_epoch_bound);

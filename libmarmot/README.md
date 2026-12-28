@@ -528,6 +528,35 @@ unreleased 0.14.1 declaration; no libmarmot release tag exists.
   `mls_send_hwm` label. Snapshots must exclude both that high-water mark and
   processed-message markers. Built-in SQLite storage adds a column on open;
   nostrdb writes group record v2, which older readers cannot read.
+- **Ratchet bounds follow `MarmotConfig` (nostrc-dxb9).** `max_forward_distance`
+  and `out_of_order_tolerance` were ignored (every group used 1000 and 32).
+  They now bound every group the instance reads; the out-of-order window is
+  capped at 32, the persisted cache, so the defaults (1000 / 100) behave as
+  before. A smaller configured window also stops older cached keys from
+  being used. No state format change.
+- **Removal finality counts settled events only (nostrc-6njv).** New
+  `marmot_process_message_ex()` with `MarmotProcessFlags`;
+  `MARMOT_PROCESS_RELAYS_UNSETTLED` marks an event received before every group
+  relay answered, which never counts toward a contested removal's finality.
+  `marmot_process_message()` is unchanged.
+- **A branch that wins again gets its messages back (nostrc-su0v).**
+  `MarmotMessageResult.convergence` adds `restored_message_ids` /
+  `restored_count` (rebuild consumers). When a reorg makes a branch canonical
+  again, the stored messages an earlier reorg withdrew from that branch get
+  their earlier state back and are listed there. Their processed markers stay,
+  so offering the same events again is `MARMOT_RESULT_OWN_MESSAGE`.
+  Applications that hid `invalidated_message_ids` should show these again.
+  Each withdrawn message is recorded in the retained-parent record
+  (`mls_group_parent`, an optional trailer written only while there are any)
+  with the Commit that entered its epoch on its branch. At most 512 are kept,
+  for retained epochs only. libmarmot 0.12.0 to 0.14.0 refuse a record that
+  has the trailer, as with earlier trailers: after a downgrade, late messages
+  and competing Commits fail closed until the next Commit.
+- **A duplicate Welcome consumes a single-use KeyPackage (nostrc-izss).** A
+  Welcome for a group we already joined (`MARMOT_ERR_WELCOME_ALREADY_ACCEPTED`)
+  that opened with a non-last-resort KeyPackage now deletes that init key in
+  the same transaction, as a join does. libmarmot itself publishes only
+  last-resort KeyPackages, so its own producers are unaffected.
 - **Legacy Welcome incompatibility.** Every imported ratchet-tree leaf is now
   validated (nostrc-3hzu), including the account binding required by its group
   profile. Legacy unbound leaves from <= 0.3.6 are rejected rather than admitted,
@@ -1793,10 +1822,15 @@ kind:445 failed as undecryptable.
   which is on the winner, keeps our leaf (as in N2 below). Only the removed
   member refuses it, so this is a divergence, not a case the one-epoch
   horizon covers for everyone. A winner behind 4 of its branch's messages
-  still re-activates us; behind 5 it does not (tested). Groundhog narrows
-  the window by applying each relay's stored answer oldest first, so a
-  winner a relay holds is applied before its branch's later messages.
-  Tracked as nostrc-6njv.
+  still re-activates us; behind 5 it does not (tested). Without the keys an
+  unopenable event's epoch cannot be told, so the narrowing is the
+  caller's: since 0.14.1 (nostrc-6njv) an event processed with
+  `marmot_process_message_ex(..., MARMOT_PROCESS_RELAYS_UNSETTLED, ...)` --
+  while not every group relay has answered -- never counts. Groundhog
+  passes it until every group relay has sent its stored events (EOSE), and
+  applies each relay's stored answer oldest first, so a winner any relay
+  holds re-activates us however many of its branch's messages came first;
+  what remains is a winner published after five later events of the group.
 - **Final: the keys go** (review N1). A removal nobody can beat deletes the
   removed epoch's MLS state, the retained parent and the group's exporter
   secrets, so a stolen store no longer opens them. The group record stays.
@@ -2192,7 +2226,11 @@ signature before decrypting it. libmarmot now does.
   persists in the same way.
 - **What the signature proves.** It is made by a fresh ephemeral key, so it
   authenticates only the envelope. Sender authenticity still comes from the
-  exporter-keyed NIP-44 layer and MLS.
+  exporter-keyed NIP-44 layer and MLS. "Never the account key" is a sender
+  rule (transports/nostr.md sets no receiver rule, and MDK checks it only on
+  send), so an envelope signed with a member's account key is processed like
+  any other: refusing it would drop a genuine message without undoing the
+  public link (nostrc-q3tj).
 - **Migration.**
   - Callers no longer need to verify kind:445 events themselves.
   - Callers that fed hand-built or unsigned events to

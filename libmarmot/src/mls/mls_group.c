@@ -1049,6 +1049,7 @@ group_stage_clone(const MlsGroup *group, MlsGroup *staged)
     memset(staged, 0, sizeof(*staged));
     int rc = (mls_group_serialize(group, &blob, &blob_len) == 0 &&
               mls_group_deserialize(blob, blob_len, staged) == 0) ? 0 : -1;
+    if (rc == 0) staged->out_of_order_window = group->out_of_order_window;   /* not persisted */
     if (blob) {
         sodium_memzero(blob, blob_len);
         free(blob);
@@ -1296,6 +1297,7 @@ mls_group_create_with_leaf_extensions(MlsGroup *group,
     group->epoch = 0;
     group->own_leaf_index = 0;
     group->max_forward_distance = 1000;
+    group->out_of_order_window = MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS;
 
     /* Store signing key */
     memcpy(group->own_signature_key, signature_key_private, MLS_SIG_SK_LEN);
@@ -3558,6 +3560,7 @@ private_handshake_open(const MlsGroup *group, const MlsPrivateMessage *pm, uint8
         return -1;
     /* The tree is the caller's (const here): borrowed and put back as it was. */
     MlsSecretTree *st = (MlsSecretTree *)&group->secret_tree;
+    st->out_of_order_window = group->out_of_order_window;
     MlsSenderSnapshot before;
     if (mls_secret_tree_sender_save(st, sd.leaf_index, &before) != 0) return -1;
     uint8_t *content = NULL;
@@ -5297,6 +5300,7 @@ mls_group_decrypt(MlsGroup *group,
     }
 
     /* Step 2: Full decrypt (content keys + AEAD) using sender data already parsed above. */
+    group->secret_tree.out_of_order_window = group->out_of_order_window;
     uint8_t *content = NULL;
     size_t content_len = 0;
     int rc = mls_private_message_decrypt_with_sender_data(msg,
@@ -6175,6 +6179,7 @@ mls_group_deserialize(const uint8_t *data, size_t len, MlsGroup *group)
 
     /* Config */
     if (mls_tls_read_u32(&reader, &group->max_forward_distance) != 0) goto fail;
+    group->out_of_order_window = MLS_SECRET_TREE_MAX_SKIPPED_MESSAGE_KEYS;
 
     /* Version 3 always has the caches and the secret tree after them. */
     if (!legacy || mls_tls_reader_remaining(&reader) > 0) {

@@ -2358,6 +2358,14 @@ sync_preferences_inbox_status(GhDmInbox *inbox, GhPreferencesDialog *dialog)
     case GH_DM_INBOX_RELAY_FAILED: label = _("Connection or subscription failed"); break;
     default: label = _("Not connected"); break;
     }
+    /* The inbox no longer waits for a relay that refuses for good
+     * (nostrc-qp24.10.18): say so, and why. */
+    switch (gh_dm_inbox_get_relay_exclusion(inbox, urls[i])) {
+    case GH_DM_INBOX_EXCLUSION_AUTH_DECLINED: label = _("Skipped: sign-in declined"); break;
+    case GH_DM_INBOX_EXCLUSION_REFUSED: label = _("Skipped: the relay refused access"); break;
+    case GH_DM_INBOX_EXCLUSION_SKIPPED: label = _("Skipped: this address can't be used"); break;
+    default: break;
+    }
     g_ptr_array_add(states, (gpointer)label);
     gboolean authenticated = gh_dm_inbox_relay_is_authenticated(inbox, urls[i]);
     g_array_append_val(signed_in, authenticated);
