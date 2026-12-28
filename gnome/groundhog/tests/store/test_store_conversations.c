@@ -869,6 +869,71 @@ test_restart_restores(void)
 
 /* ---- Paged history --------------------------------------------------------------------------- */
 
+typedef struct {
+  GMainLoop *loop;
+  gboolean done, ok;
+  GError *error;
+} PageWait;
+
+static void
+older_worker_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  PageWait *wait = data;
+  wait->ok = gh_store_conversations_load_older_finish(GH_STORE_CONVERSATIONS(source), result,
+                                                       &wait->error);
+  wait->done = TRUE;
+  g_main_loop_quit(wait->loop);
+}
+
+static int
+deny_owner_page_reads(void *data, int action, const char *table, const char *column,
+                      const char *db, const char *trigger)
+{
+  (void)data;
+  (void)column;
+  (void)db;
+  (void)trigger;
+  return action == SQLITE_READ && g_strcmp0(table, "messages") == 0 ? SQLITE_DENY : SQLITE_OK;
+}
+
+static void
+test_worker_paging(void)
+{
+  Fixture f;
+  fixture_init(&f, ACCOUNT_A, 10);
+  g_autofree gchar *ap = room_of(ACCOUNT_A, PEER_P, NULL);
+  for (guint i = 0; i < 24; i++) {
+    g_autofree gchar *text = g_strdup_printf("worker page %u", i);
+    g_autofree gchar *wrap = g_strdup_printf("worker/%u", i);
+    Rumor r = { .author = PEER_P, .to = { ACCOUNT_A }, .created_at = T0 - 1000 + i,
+                .content = text };
+    g_assert_cmpint(deliver(f.model, &r, wrap), ==, GH_CONVERSATION_ADD_NEW);
+  }
+  fixture_restart(&f);
+  GhConversation *conversation = room(&f, ap);
+  gh_conversation_window_set_active(conversation, TRUE);
+  g_autoptr(GError) error = NULL;
+  g_assert_true(gh_store_enable_worker(f.store, f.account.key, &error));
+  g_assert_no_error(error);
+  assert_room(&f, ap, 10, 24, TRUE);
+
+  sqlite3 *db = gh_store_get_db(f.store);
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_page_reads, NULL), ==, SQLITE_OK);
+  PageWait wait = { .loop = g_main_loop_new(NULL, FALSE) };
+  g_assert_true(gh_store_conversations_try_load_older_worker(f.conversations, conversation, 8,
+                        NULL, older_worker_done, &wait));
+  g_assert_false(wait.done);
+  g_main_loop_run(wait.loop);
+  g_main_loop_unref(wait.loop);
+  g_assert_no_error(wait.error);
+  g_assert_true(wait.ok);
+  g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
+  assert_room(&f, ap, 18, 24, TRUE);
+  g_autoptr(GhMessage) first = g_list_model_get_item(G_LIST_MODEL(conversation), 0);
+  g_assert_cmpstr(gh_message_get_content(first), ==, "worker page 6");
+  fixture_clear(&f);
+}
+
 static void
 test_paging(void)
 {
@@ -2443,6 +2508,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/store-conversations/read-by-arrival", test_read_by_arrival);
   g_test_add_func("/groundhog/store-conversations/pins", test_pins);
   g_test_add_func("/groundhog/store-conversations/timer-change", test_timer_change);
+  g_test_add_func("/groundhog/store-conversations/restart/worker-paging", test_worker_paging);
   g_test_add_func("/groundhog/store-conversations/restart/paging", test_paging);
   g_test_add_func("/groundhog/store-conversations/restart/bounded-window",
                   test_bounded_window_paging);

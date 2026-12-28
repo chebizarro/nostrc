@@ -114,6 +114,8 @@ void gh_conversation_window_enable(GhConversation *self);
 void gh_conversation_window_set_active(GhConversation *self, gboolean active);
 void gh_conversation_window_trim(GhConversation *self, gboolean keep_older, guint limit);
 void gh_conversation_window_clear(GhConversation *self);
+void gh_conversation_window_add_older(GhConversation *, GPtrArray *messages, gboolean has_older,
+                                      gint64 floor_created_at, const gchar *floor_id);
 void gh_conversation_window_add_newer(GhConversation *self, GPtrArray *messages,
                                       gboolean has_newer);
 gboolean gh_conversation_get_newer_cursor(GhConversation *self, gint64 *created_at,

@@ -1,4 +1,5 @@
 #include "gh-store-status.h"
+#include "gh-store-conversations.h"
 #include "gh-conversation-list.h"
 
 #include <glib/gi18n.h>
@@ -97,6 +98,16 @@ reset_latest_page(GhConversation *conversation, GError **error, gpointer data)
   return gh_account_store_reset_latest(store, conversation, error);
 }
 
+static gboolean
+try_load_older_worker(GhConversation *conversation, GCancellable *cancel,
+                      GAsyncReadyCallback callback, gpointer callback_data, gpointer data)
+{
+  g_autoptr(GhAccountStore) store = g_weak_ref_get(data);
+  GhStoreConversations *rooms = store ? gh_account_store_get_conversations(store) : NULL;
+  return rooms && gh_store_conversations_try_load_older_worker(rooms, conversation,
+    GH_CONVERSATION_WINDOW_PAGE, cancel, callback, callback_data);
+}
+
 void
 gh_store_status_attach_history(GhWindow *window, GhAccountStore *store)
 {
@@ -105,6 +116,9 @@ gh_store_status_attach_history(GhWindow *window, GhAccountStore *store)
   GWeakRef *ref = g_new0(GWeakRef, 1);
   g_weak_ref_init(ref, store);
   gh_conversation_list_set_history_source(window, load_older_page, ref, weak_ref_free);
+  GWeakRef *worker = g_new0(GWeakRef, 1);
+  g_weak_ref_init(worker, store);
+  gh_conversation_list_set_worker_history_source(window, try_load_older_worker, worker, weak_ref_free);
   GWeakRef *window_ref = g_new0(GWeakRef, 1);
   g_weak_ref_init(window_ref, store);
   gh_conversation_list_set_window_source(window, load_newer_page, reset_latest_page,

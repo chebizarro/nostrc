@@ -1046,6 +1046,41 @@ gh_conversation_window_set_active(GhConversation *self, gboolean active)
     gh_conversation_window_trim(self, FALSE, GH_CONVERSATION_WINDOW_OPEN);
 }
 
+/* Merge a worker-read historical page without restoring stale room metadata
+ * or replacing the read marker the user moved while SQL was in flight. */
+void
+gh_conversation_window_add_older(GhConversation *self, GPtrArray *messages, gboolean has_older,
+                                 gint64 floor_at, const gchar *floor_id)
+{
+  g_return_if_fail(GH_IS_CONVERSATION(self));
+  g_return_if_fail(!has_older || floor_id);
+  gboolean had_older = gh_conversation_get_has_older(self);
+  guint limit = self->window_active ? GH_CONVERSATION_WINDOW_MAX : GH_CONVERSATION_WINDOW_OPEN;
+  g_object_freeze_notify(G_OBJECT(self));
+  for (guint i = 0; messages && i < messages->len; i++) {
+    GhMessage *message = g_ptr_array_index(messages, i);
+    if (!belongs(self, message) ||
+        g_hash_table_contains(self->by_id, gh_message_get_rumor_id(message)))
+      continue;
+    if (self->window_enabled && self->messages->len >= limit)
+      gh_conversation_window_trim(self, self->window_active, limit - GH_CONVERSATION_WINDOW_PAGE);
+    guint position = place_message(self, message);
+    if (is_unread(self, message) && !in_seen(self, message) && self->unread_older)
+      self->unread_older--;
+    visible_items_changed(self, position, 0, 1);
+  }
+  self->has_older = has_older;
+  self->floor_created_at = has_older ? floor_at : 0;
+  g_free(self->floor_id);
+  self->floor_id = has_older ? g_strdup(floor_id) : NULL;
+  if (had_older != gh_conversation_get_has_older(self))
+    g_object_notify_by_pspec(G_OBJECT(self), props[PROP_HAS_OLDER]);
+  update_unread(self);
+  g_object_thaw_notify(G_OBJECT(self));
+  if (self->store)
+    gh_conversation_store_reindex_window(self->store, self);
+}
+
 void
 gh_conversation_window_add_newer(GhConversation *self, GPtrArray *messages,
                                  gboolean has_newer)

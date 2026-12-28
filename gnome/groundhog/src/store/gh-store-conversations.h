@@ -88,6 +88,11 @@ gboolean gh_store_conversations_load_older(GhStoreConversations *self,
                                            GhConversation *conversation, guint limit,
                                            guint *out_loaded, GError **error);
 /* Adjacent stored messages after the visible window, oldest first. */
+/* FALSE means no worker route; otherwise callback is delivered exactly once. */
+gboolean gh_store_conversations_try_load_older_worker(GhStoreConversations *, GhConversation *,
+                                                       guint limit, GCancellable *,
+                                                       GAsyncReadyCallback, gpointer);
+gboolean gh_store_conversations_load_older_finish(GhStoreConversations *, GAsyncResult *, GError **);
 gboolean gh_store_conversations_load_newer(GhStoreConversations *self,
                                            GhConversation *conversation, guint limit,
                                            guint *out_loaded, GError **error);

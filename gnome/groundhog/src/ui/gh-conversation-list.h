@@ -64,6 +64,11 @@ GhPictureCache *gh_conversation_list_get_picture_cache(GhWindow *window);
 void gh_conversation_list_set_history_source(GhWindow *window,
                                              GhConversationListLoadOlder load_older,
                                              gpointer user_data, GDestroyNotify destroy);
+typedef gboolean (*GhConversationListTryWorkerOlder)(GhConversation *, GCancellable *,
+                                                      GAsyncReadyCallback, gpointer callback_data,
+                                                      gpointer user_data);
+void gh_conversation_list_set_worker_history_source(GhWindow *, GhConversationListTryWorkerOlder,
+                                                     gpointer data, GDestroyNotify destroy);
 /* Newer adjacent page and direct reset to the newest 30, from one provider. */
 void gh_conversation_list_set_window_source(GhWindow *window,
                                             GhConversationListLoadOlder load_newer,

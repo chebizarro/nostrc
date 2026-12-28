@@ -38,6 +38,10 @@ typedef struct {
   GhConversationListLoadOlder load_older;
   gpointer load_older_data;
   GDestroyNotify load_older_destroy;
+  GhConversationListTryWorkerOlder load_older_worker;
+  gpointer load_older_worker_data;
+  GDestroyNotify load_older_worker_destroy;
+  GCancellable *load_cancel;
   guint load_idle;
   GhConversation *loading; /* the room whose older page load_idle lists */
   GhConversationListLoadOlder load_newer;
@@ -63,6 +67,11 @@ list_free(gpointer data)
   GhConversationList *list = data;
   if (list->pictures)
     gh_picture_cache_close(list->pictures);
+  if (list->load_cancel)
+    g_cancellable_cancel(list->load_cancel);
+  g_clear_object(&list->load_cancel);
+  if (list->load_older_worker_destroy)
+    list->load_older_worker_destroy(list->load_older_worker_data);
   g_clear_handle_id(&list->load_idle, g_source_remove);
   g_clear_handle_id(&list->navigate_idle, g_source_remove);
   g_clear_handle_id(&list->target_idle, g_source_remove);
@@ -351,6 +360,9 @@ on_selected(GhWindow *window)
   GhConversation *conversation = GH_IS_CONVERSATION(selected) ? selected : NULL;
   if (conversation == list->shown)
     return;
+  if (list->load_cancel)
+    g_cancellable_cancel(list->load_cancel);
+  g_clear_object(&list->load_cancel);
   g_autoptr(GhConversation) previous = list->shown ? g_object_ref(list->shown) : NULL;
   g_set_object(&list->shown, conversation);
   /* A message request opens in the Message Requests page (charter §7.9,
@@ -396,6 +408,30 @@ on_active_changed(GhWindow *window)
 
 /* ---- older history ----------------------------------------------------------- */
 
+static void
+worker_older_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  GWeakRef *ref = data;
+  g_autoptr(GhWindow) window = g_weak_ref_get(ref);
+  g_weak_ref_clear(ref);
+  g_free(ref);
+  g_autoptr(GError) error = NULL;
+  (void)source;
+  gboolean ok = g_task_propagate_boolean(G_TASK(result), &error);
+  GhConversationList *list = window ? list_of(window) : NULL;
+  if (!list || list->load_cancel != g_task_get_cancellable(G_TASK(result)))
+    return;
+  g_clear_object(&list->load_cancel);
+  if (ok) {
+    gh_conversation_view_finish_loading_older(list->view);
+    mark_read_if_visible(window, list);
+  } else {
+    if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      g_message("Groundhog could not list earlier messages: %s", error->message);
+    gh_conversation_view_fail_loading_older(list->view);
+  }
+}
+
 /* In an idle: the view asks while it lays out or scrolls, and listing the
  * page changes its model. */
 static gboolean
@@ -408,6 +444,17 @@ run_load_older(gpointer data)
   if (!conversation || conversation != gh_conversation_view_get_conversation(list->view) ||
       !gh_conversation_view_get_loading_older(list->view))
     return G_SOURCE_REMOVE;
+  if (list->load_older_worker) {
+    GWeakRef *window = g_new0(GWeakRef, 1);
+    g_weak_ref_init(window, list->window);
+    list->load_cancel = g_cancellable_new();
+    if (list->load_older_worker(conversation, list->load_cancel, worker_older_done, window,
+                                list->load_older_worker_data))
+      return G_SOURCE_REMOVE;
+    g_clear_object(&list->load_cancel);
+    g_weak_ref_clear(window);
+    g_free(window);
+  }
   g_autoptr(GError) error = NULL;
   if (!list->load_older || !list->load_older(conversation, &error, list->load_older_data)) {
     g_message("Groundhog could not list earlier messages: %s",
@@ -607,6 +654,19 @@ gh_conversation_list_get_picture(GhWindow *window, const gchar *pubkey)
     return NULL;
   g_autofree gchar *uri = gh_conversation_view_dup_picture_uri_for(list->view, pubkey);
   return gh_picture_cache_get(list->pictures, pubkey, uri);
+}
+
+void
+gh_conversation_list_set_worker_history_source(GhWindow *window, GhConversationListTryWorkerOlder older,
+                                               gpointer data, GDestroyNotify destroy)
+{
+  GhConversationList *list = list_of(window);
+  g_return_if_fail(list != NULL);
+  if (list->load_older_worker_destroy)
+    list->load_older_worker_destroy(list->load_older_worker_data);
+  list->load_older_worker = older;
+  list->load_older_worker_data = data;
+  list->load_older_worker_destroy = destroy;
 }
 
 void
