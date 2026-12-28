@@ -3208,6 +3208,7 @@ main(int argc, char **argv)
   g_test_add_func("/groundhog/buzz-service/admission", buzz_test_admission);
   g_test_add_func("/groundhog/buzz-service/thread-paths", buzz_test_thread_paths);
   g_test_add_func("/groundhog/buzz-service/edit-fold", buzz_test_edit_fold);
+  g_test_add_func("/groundhog/buzz-service/edit-visibility-worker", buzz_test_edit_visibility_worker);
   g_test_add_func("/groundhog/buzz-service/edit-save", buzz_test_edit_save);
   g_test_add_func("/groundhog/buzz-service/edit-archive", buzz_test_edit_archive);
   g_test_add_func("/groundhog/buzz-read-state/edit-no-refresh", read_test_edit_does_not_refresh);

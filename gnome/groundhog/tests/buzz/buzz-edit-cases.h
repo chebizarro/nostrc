@@ -86,6 +86,74 @@ buzz_edit_visible(gpointer data)
          !g_strcmp0(wait->edit, gh_message_get_buzz_edit_id(message));
 }
 
+static void
+edit_projection_published(GhNip29Room *room, gpointer data)
+{
+  (void)room;
+  *(gboolean *)data = TRUE;
+}
+
+static gboolean
+edit_projection_finished(gpointer data)
+{
+  return *(gboolean *)data;
+}
+
+static int
+deny_owner_edit_reads(void *data, int action, const char *table, const char *column,
+                     const char *db, const char *trigger)
+{
+  (void)data; (void)column; (void)db; (void)trigger;
+  return action == SQLITE_READ && !g_strcmp0(table, "messages") ? SQLITE_DENY : SQLITE_OK;
+}
+
+static void
+buzz_test_edit_visibility_worker(void)
+{
+  BuzzFixture f = {0};
+  g_autoptr(GhBuzzWorkspace) workspace = NULL;
+  g_autoptr(GhNip29Room) room = buzz_edit_up(&f, &workspace);
+  g_autoptr(GError) error = NULL;
+  g_assert_true(gh_store_exec(f.core.store,
+    "INSERT INTO social_mutes(entry_key,tag_name,value,position,is_private) "
+    "VALUES('word:filtered','word','filtered',0,1)", &error));
+  g_autoptr(GhStoreConversations) direct = gh_store_conversations_new(f.core.store);
+  g_assert_true(gh_store_conversations_attach(direct, f.core.model, 0, &error));
+  g_autoptr(GBytes) key = fixture_key();
+  g_assert_true(gh_store_enable_worker(f.core.store, key, &error));
+  g_assert_no_error(error);
+
+  GhConversation *conversation = gh_conversation_store_lookup(f.core.model, gh_nip29_room_get_room_id(room));
+  gint64 now = gh_clock_get_unix(f.core.clock);
+  NostrEvent *original = buzz_edit_signed(9, now - 5, BUZZ_CHAN, NULL, "original", FALSE, KEY_BOB);
+  g_autofree gchar *id = g_strdup(nip29_event_id(original));
+  nip29_store(&f.relay, original);
+  BuzzEditWait visible = { conversation, id, "original", NULL };
+  gh_test_spin_until(buzz_edit_visible, &visible);
+
+  sqlite3 *db = gh_store_get_db(f.core.store);
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_edit_reads, NULL), ==, SQLITE_OK);
+  gboolean projected = FALSE;
+  gulong handler = g_signal_connect(room, "buzz-projection-changed", G_CALLBACK(edit_projection_published),
+                                     &projected);
+  nip29_store(&f.relay, buzz_edit_signed(40003, now - 4, BUZZ_CHAN, id, "filtered", FALSE, KEY_BOB));
+  gh_test_spin_until(edit_projection_finished, &projected);
+  g_assert_null(gh_conversation_lookup_message(conversation, id));
+
+  projected = FALSE;
+  NostrEvent *revealed = buzz_edit_signed(40003, now - 3, BUZZ_CHAN, id, "changed", FALSE, KEY_BOB);
+  g_autofree gchar *edit_id = g_strdup(nip29_event_id(revealed));
+  nip29_store(&f.relay, revealed);
+  gh_test_spin_until(edit_projection_finished, &projected);
+  visible.body = "changed";
+  visible.edit = edit_id;
+  g_assert_true(buzz_edit_visible(&visible));
+  g_signal_handler_disconnect(room, handler);
+  g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
+  gh_store_conversations_close(direct);
+  buzz_down(&f);
+}
+
 static gchar *buzz_edit_envelope(NostrEvent *original, NostrEvent *edit);
 
 static gboolean
