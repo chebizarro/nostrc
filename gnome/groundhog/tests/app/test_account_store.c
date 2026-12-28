@@ -3379,6 +3379,109 @@ test_restart_pages_history(void)
   fixture_down(&f);
 }
 
+/* The local echo of a message this device wrote to peer 1 (gh-send-ui.c
+ * admits it with no wrap id). */
+static void
+reply_from_self(Fixture *f, gint64 created_at, guint n)
+{
+  NostrEvent *rumor = nostr_event_new();
+  nostr_event_set_kind(rumor, 14);
+  nostr_event_set_pubkey(rumor, hex[2]);
+  nostr_event_set_created_at(rumor, created_at);
+  g_autofree gchar *content = g_strdup_printf(CANARY " reply %u", n);
+  nostr_event_set_content(rumor, content);
+  nostr_event_set_tags(rumor, nostr_tags_new(1, nostr_tag_new("p", hex[1], NULL)));
+  rumor->id = nostr_event_get_id(rumor);
+  char *json = nostr_event_serialize_compact(rumor);
+  nostr_event_free(rumor);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhMessage) message = gh_message_new_from_rumor(hex[2], json, &error);
+  free(json);
+  g_assert_no_error(error);
+  g_assert_cmpint(gh_conversation_store_add_message(f->model, message, &error), ==,
+                  GH_CONVERSATION_ADD_NEW);
+  g_assert_no_error(error);
+}
+
+/* nostrc-xn4b on the executable's wiring: replying in a room with more unread
+ * messages than are listed reads only what is listed, for this session (as
+ * opening it does), and the unloaded unread stay unread, after a restart
+ * too. Once every unread message is listed, a reply reads all before it,
+ * durably. In the window the room is opened first, as a reply would be. */
+static void
+reply_keeps_unloaded_unread(gboolean gui)
+{
+  Fixture f = { 0 };
+  fixture_up(&f, 2);
+  stack_up(&f);
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  gint64 start = g_get_real_time() / G_USEC_PER_SEC - 100000;
+  for (guint i = 0; i < HISTORY_UNREAD; i++)
+    admit_from_peer(&f, start + i * 60, i);
+  GhConversation *room = history_room(&f);
+  gh_conversation_accept(room);
+  g_assert_cmpuint(gh_conversation_get_unread_count(room), ==, HISTORY_UNREAD);
+  stack_down(&f);
+
+  stack_up(&f);
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  room = history_room(&f);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(room)), ==, PAGE);
+  g_assert_true(gh_conversation_get_has_older(room));
+  GhWindow *window = NULL;
+  if (gui) {
+    window = window_up(&f);
+    g_assert_true(gh_sidebar_page_select_relative(gh_window_get_sidebar(window), 1));
+    g_assert_true(gh_conversation_view_get_conversation(view_of(window)) == room);
+  } else {
+    gh_conversation_window_set_active(room, TRUE); /* shown, as the view does */
+  }
+  reply_from_self(&f, start + HISTORY_UNREAD * 60, 1);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(room)), ==, PAGE + 1);
+  g_assert_cmpuint(gh_conversation_get_unread_count(room), ==, HISTORY_UNREAD - PAGE);
+  if (gui)
+    window_down(window);
+  stack_down(&f);
+
+  /* Nothing was written past the unloaded ones. */
+  stack_up(&f);
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  room = history_room(&f);
+  g_assert_cmpuint(gh_conversation_get_unread_count(room), ==, HISTORY_UNREAD);
+
+  /* Everything listed: a reply reads what came before it, for good. */
+  gh_conversation_window_set_active(room, TRUE);
+  g_autoptr(GError) error = NULL;
+  while (gh_conversation_get_has_older(room)) {
+    guint loaded = 0;
+    g_assert_true(gh_account_store_load_older(f.store, room, GH_CONVERSATION_WINDOW_PAGE,
+                                              &loaded, &error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(loaded, >, 0);
+  }
+  g_assert_cmpuint(gh_conversation_get_unread_count(room), ==, HISTORY_UNREAD);
+  reply_from_self(&f, start + (HISTORY_UNREAD + 1) * 60, 2);
+  g_assert_cmpuint(gh_conversation_get_unread_count(room), ==, 0);
+  stack_down(&f);
+  stack_up(&f);
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  room = history_room(&f);
+  g_assert_cmpuint(gh_conversation_get_unread_count(room), ==, 0);
+  fixture_down(&f);
+}
+
+static void
+test_reply_keeps_unloaded_unread(void)
+{
+  reply_keeps_unloaded_unread(FALSE);
+}
+
+static void
+test_reply_keeps_unloaded_unread_window(void)
+{
+  reply_keeps_unloaded_unread(TRUE);
+}
+
 /* W13b review, non-blocking #3: KEY_MISSING's "Start Fresh on This Device…"
  * asks first (charter §3.4 copy, Cancel by default, Try Again offered), and
  * only its destructive response crypto-shreds the store and opens a new one. */
@@ -3626,6 +3729,8 @@ main(int argc, char **argv)
     g_test_add_func("/groundhog/account-store-gui/restart-pages-history",
                     test_restart_pages_history);
     g_test_add_func("/groundhog/account-store-gui/start-fresh-dialog", test_start_fresh_dialog);
+    g_test_add_func("/groundhog/account-store-gui/reply-keeps-unloaded-unread",
+                    test_reply_keeps_unloaded_unread_window);
     g_test_add_func("/groundhog/account-store-gui/reactions-switch-view",
                     test_reactions_switch_view);
     g_test_add_func("/groundhog/account-store-gui/switch-grotto-to-remote-window",
@@ -3636,6 +3741,8 @@ main(int argc, char **argv)
   }
   g_test_add_func("/privacy/social/account-teardown", test_social_account_teardown);
   g_test_add_func("/groundhog/account-store/status-mapping", test_status_mapping);
+  g_test_add_func("/groundhog/account-store/reply-keeps-unloaded-unread",
+                  test_reply_keeps_unloaded_unread);
   g_test_add_func("/groundhog/account-store/open-receive-restore", test_open_receive_restore);
   g_test_add_data_func("/groundhog/account-store/agent-activity-local", GINT_TO_POINTER(FALSE),
                        test_agent_activity_roundtrip);

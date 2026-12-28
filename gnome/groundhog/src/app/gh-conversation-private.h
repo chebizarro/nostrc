@@ -96,6 +96,8 @@ void gh_conversation_add_older_history(GhConversation *self, GhMessage *message,
 /* The newest arrival (gh_message_get_seq()) the read marker covers, for a
  * durable delegate's mark_read(). */
 guint64 gh_conversation_get_read_seq(GhConversation *self);
+/* Unread messages in the unloaded older history of a durably stored room. */
+guint gh_conversation_get_unread_older(GhConversation *self);
 /* Store-only: the pin rank (0 unpins); notifies "pinned" when it turns on
  * or off. The store orders pinned rooms first (gh_conversation_store_pin()). */
 void gh_conversation_set_pinned_rank(GhConversation *self, gint64 rank);
